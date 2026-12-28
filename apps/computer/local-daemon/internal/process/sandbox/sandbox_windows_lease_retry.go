@@ -146,11 +146,9 @@ func persistWindowsJournalAliases(key windowsSealKey, journalDir, journalEntryID
 	}
 	if err := openWindowsACLJournalStore(journalDir).recordAliases(journalEntryID, aliases...); err != nil {
 		windowsJournalAliasWarnFn(journalEntryID, err)
-		// Non-retryable cap/budget or missing-journal errors are logged and
-		// surfaced without spinning an infinite async retry loop.
-		if errors.Is(err, errWindowsJournalAliasCapExceeded) ||
-			errors.Is(err, errWindowsJournalOversize) ||
-			errors.Is(err, errWindowsJournalMissing) {
+		// Non-retryable terminal journal or missing-journal errors are logged
+		// without spinning an infinite async retry loop.
+		if isTerminalWindowsJournalError(err) || errors.Is(err, errWindowsJournalMissing) {
 			return
 		}
 		enqueuePendingJournalOp(windowsPendingJournalOp{
@@ -230,7 +228,7 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 			windowsJournalAliasWarnFn(op.entryID, err)
 			return err
 		}
-		if errors.Is(err, errWindowsJournalAliasCapExceeded) || errors.Is(err, errWindowsJournalOversize) {
+		if isTerminalWindowsJournalError(err) {
 			windowsJournalAliasWarnFn(op.entryID, err)
 			clearIfUnchanged()
 			return err
@@ -246,8 +244,8 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 		}
 		windowsSealMu.Unlock()
 		if _, err := store.removeOwnerOnly(op.entryID, op.owner, windowsProcessLivenessFn); err != nil {
-			if errors.Is(err, errWindowsJournalOversize) {
-				windowsPendingRetryWarnFn(err)
+			if isTerminalWindowsJournalError(err) {
+				markTerminalJournalBlockedOnRetry(op.key, err)
 				clearIfUnchanged()
 			}
 			return err
@@ -294,8 +292,8 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 			},
 		)
 		if err != nil {
-			if errors.Is(err, errWindowsJournalOversize) {
-				windowsPendingRetryWarnFn(err)
+			if isTerminalWindowsJournalError(err) {
+				markTerminalJournalBlockedOnRetry(op.key, err)
 				clearIfUnchanged()
 			}
 			return err
@@ -309,8 +307,8 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 		if !ok || state.refCount == 0 {
 			windowsSealMu.Unlock()
 			if _, err := store.removeOwnerOnly(op.entryID, op.owner, windowsProcessLivenessFn); err != nil {
-				if errors.Is(err, errWindowsJournalOversize) {
-					windowsPendingRetryWarnFn(err)
+				if isTerminalWindowsJournalError(err) {
+					markTerminalJournalBlockedOnRetry(op.key, err)
 					clearIfUnchanged()
 				}
 				return err
@@ -351,8 +349,8 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 		}
 		effMode, err := store.updateOwnerMode(op.entryID, owner, desired, windowsProcessLivenessFn, applyFn)
 		if err != nil && !errors.Is(err, errWindowsJournalMissing) {
-			if errors.Is(err, errWindowsJournalOversize) {
-				windowsPendingRetryWarnFn(err)
+			if isTerminalWindowsJournalError(err) {
+				markTerminalJournalBlockedOnRetry(op.key, err)
 				clearIfUnchanged()
 			}
 			return err
@@ -377,6 +375,17 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 		clearIfUnchanged()
 		return nil
 	}
+}
+
+func markTerminalJournalBlockedOnRetry(key windowsSealKey, err error) {
+	windowsPendingRetryWarnFn(err)
+	windowsSealMu.Lock()
+	if cur, exists := windowsSealState[key]; exists {
+		cur.terminalJournalBlocked = true
+		cur.awaitingPeerAncestor = false
+		cur.pendingRestore = false
+	}
+	windowsSealMu.Unlock()
 }
 
 // reconcilePeerWatchedAncestors checks every directory carrying an active
@@ -458,11 +467,20 @@ func reconcilePeerWatchedAncestors() error {
 		windowsSealMu.Unlock()
 
 		peerStillReadOnly := false
+		terminalJournalErr := false
 		if strings.TrimSpace(jDir) != "" && strings.TrimSpace(jEntryID) != "" {
 			peerMode, err := openWindowsACLJournalStore(jDir).inspectEffectiveMode(jEntryID, windowsProcessLivenessFn)
 			if err != nil {
 				errs = append(errs, err)
 				peerStillReadOnly = true
+				if isTerminalWindowsJournalError(err) {
+					terminalJournalErr = true
+					slog.Default().Warn(
+						"process.sandbox.windows_peer_watch_terminal_journal_error",
+						"entry_id", jEntryID,
+						"error", err,
+					)
+				}
 			} else {
 				peerStillReadOnly = peerMode == windowsSealModeReadOnly
 			}
@@ -471,6 +489,12 @@ func reconcilePeerWatchedAncestors() error {
 		windowsSealMu.Lock()
 		if cur, exists := windowsSealState[w.key]; exists && cur.awaitingPeerAncestor {
 			switch {
+			case terminalJournalErr:
+				// Preserve fail-closed ancestor blocking while terminating
+				// background auto-retry on an oversized/corrupt journal.
+				cur.terminalJournalBlocked = true
+				cur.awaitingPeerAncestor = false
+				cur.pendingRestore = false
 			case cur.pendingRestore:
 				cur.awaitingPeerAncestor = false
 			case cur.effectiveReadOnlyRefs() > 0:
@@ -634,7 +658,7 @@ func runWindowsPendingRetryWorker(schedule []time.Duration, wakeCh chan struct{}
 
 func hasActivePeerAncestorWatchLocked() bool {
 	for key, state := range windowsSealState {
-		if !state.awaitingPeerAncestor {
+		if !state.awaitingPeerAncestor || state.terminalJournalBlocked {
 			continue
 		}
 		if state.desiredMode() == windowsSealModeParentPin || hasLocalDeferredDescendantLocked(key, state) {
@@ -649,6 +673,9 @@ func hasPendingRestoresLocked() bool {
 		return true
 	}
 	for key, state := range windowsSealState {
+		if state.terminalJournalBlocked {
+			continue
+		}
 		if state.desiredMode() != state.effectiveAppliedMode() &&
 			(state.pendingRestore || state.deferredByAncestor) &&
 			!hasActiveSealedAncestorLocked(key, state) {

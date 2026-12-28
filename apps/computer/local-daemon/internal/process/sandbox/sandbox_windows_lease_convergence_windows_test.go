@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -647,10 +648,17 @@ func TestWindowsMissingJournalUpgradeRollbackAndAliasRetryConvergence(t *testing
 			t.Fatalf("expected retry queue cleared once unlink succeeded, got %d", remOpsB2)
 		}
 
-		// P2-6: Non-retryable alias cap exceeded and missing journal warn and never
-		// spin in windowsPendingJournalOps.
+		// P2-6 / P3-1: Non-retryable alias cap exceeded and missing journal warn
+		// with exact per-entry typed errors and never spin in windowsPendingJournalOps.
 		var aliasWarns atomic.Int32
-		windowsJournalAliasWarnFn = func(string, error) { aliasWarns.Add(1) }
+		var aliasWarnMu sync.Mutex
+		aliasWarnErrs := make(map[string]error)
+		windowsJournalAliasWarnFn = func(entryID string, warnErr error) {
+			aliasWarns.Add(1)
+			aliasWarnMu.Lock()
+			aliasWarnErrs[entryID] = warnErr
+			aliasWarnMu.Unlock()
+		}
 		fCap := filepath.Join(root, "p26-cap.txt")
 		if err := os.WriteFile(fCap, []byte("cap"), 0o600); err != nil {
 			t.Fatal(err)
@@ -677,10 +685,23 @@ func TestWindowsMissingJournalUpgradeRollbackAndAliasRetryConvergence(t *testing
 				t.Fatalf("fill %d remaining alias slots (initial=%d): %v", remainingSlots, len(capEntry.Aliases), err)
 			}
 		}
+		if err := store.recordAliases(capEntryID, `C:\cap\direct-overflow-33`); !errors.Is(err, errWindowsJournalAliasCapExceeded) {
+			t.Fatalf("33rd direct alias err = %v, want errWindowsJournalAliasCapExceeded", err)
+		}
 		persistWindowsJournalAliases(lCap.key, journalDir, capEntryID, `C:\cap\overflow`)
 		persistWindowsJournalAliases(lCap.key, journalDir, "missing-entry-id", `C:\cap\missing`)
 		if aliasWarns.Load() != 2 {
 			t.Fatalf("expected 2 alias warnings for cap exceeded + missing journal, got %d", aliasWarns.Load())
+		}
+		aliasWarnMu.Lock()
+		capWarnErr := aliasWarnErrs[capEntryID]
+		missingWarnErr := aliasWarnErrs["missing-entry-id"]
+		aliasWarnMu.Unlock()
+		if !errors.Is(capWarnErr, errWindowsJournalAliasCapExceeded) {
+			t.Fatalf("capEntryID warning err = %v, want errWindowsJournalAliasCapExceeded", capWarnErr)
+		}
+		if !errors.Is(missingWarnErr, errWindowsJournalMissing) {
+			t.Fatalf("missing-entry-id warning err = %v, want errWindowsJournalMissing", missingWarnErr)
 		}
 		windowsSealMu.Lock()
 		queuedCapOps := len(windowsPendingJournalOps)
@@ -689,8 +710,9 @@ func TestWindowsMissingJournalUpgradeRollbackAndAliasRetryConvergence(t *testing
 			t.Fatalf("terminal alias cap/missing errors must not enqueue infinite retries, got %d ops", queuedCapOps)
 		}
 
-		// P2-3: Checked alias merge in enqueuePendingJournalOp drops overflowing
-		// SyncAliases ops from the queue and warns once instead of truncating.
+		// P2-3 / P3-1: Checked alias merge in enqueuePendingJournalOp drops
+		// overflowing SyncAliases ops from the queue and warns with
+		// errWindowsJournalAliasCapExceeded instead of truncating.
 		prevAliasWarns := aliasWarns.Load()
 		basePendingAliases := make([]string, 0, maxWindowsACLJournalAliases)
 		for i := range maxWindowsACLJournalAliases {
@@ -712,6 +734,12 @@ func TestWindowsMissingJournalUpgradeRollbackAndAliasRetryConvergence(t *testing
 		})
 		if aliasWarns.Load() != prevAliasWarns+1 {
 			t.Fatalf("expected 1 warning on enqueuePendingJournalOp alias overflow, got %d", aliasWarns.Load()-prevAliasWarns)
+		}
+		aliasWarnMu.Lock()
+		pendingCapWarnErr := aliasWarnErrs["pending-cap-entry"]
+		aliasWarnMu.Unlock()
+		if !errors.Is(pendingCapWarnErr, errWindowsJournalAliasCapExceeded) {
+			t.Fatalf("pending-cap-entry warning err = %v, want errWindowsJournalAliasCapExceeded", pendingCapWarnErr)
 		}
 		windowsSealMu.Lock()
 		remOverflowOps := len(windowsPendingJournalOps)

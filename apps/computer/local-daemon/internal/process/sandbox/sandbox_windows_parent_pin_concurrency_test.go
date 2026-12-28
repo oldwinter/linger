@@ -385,7 +385,11 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 		// transient failure on the first child ParentPin reconciliation write
 		// to prove bounded retry reconciles cleanly without leaving child stuck!
 		childApplying := make(chan struct{})
+		cancelCh := make(chan struct{})
+		var cancelOnce sync.Once
+		cancel := func() { cancelOnce.Do(func() { close(cancelCh) }) }
 		var triggered atomic.Bool
+		var pollTimedOut atomic.Bool
 		var reconcileAttempts atomic.Int32
 
 		origApply := applyWindowsSDDLToHandleFn
@@ -394,15 +398,30 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 			err := origApply(handle, sddl, flag)
 			if err == nil && triggered.CompareAndSwap(false, true) {
 				close(childApplying)
+				cleared := false
 				deadline := time.Now().Add(5 * time.Second)
 				for time.Now().Before(deadline) {
+					select {
+					case <-cancelCh:
+						return err
+					default:
+					}
 					windowsSealMu.Lock()
 					_, stillSealed := windowsSealState[roHomeLease.key]
 					windowsSealMu.Unlock()
 					if !stillSealed {
+						cleared = true
 						break
 					}
-					time.Sleep(time.Millisecond)
+					select {
+					case <-cancelCh:
+						return err
+					case <-time.After(time.Millisecond):
+					}
+				}
+				if !cleared {
+					pollTimedOut.Store(true)
+					t.Errorf("timed out waiting for interleaved ancestor ReadOnly entry %s to clear", runtimeHome)
 				}
 			}
 			return err
@@ -415,25 +434,26 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 			}
 			return origRestore(handle, cleanPath, sddl, protected)
 		}
-		t.Cleanup(func() {
-			applyWindowsSDDLToHandleFn = origApply
-			restoreWindowsDACLHandleFn = origRestore
-		})
 
 		ancErrCh := make(chan error, 1)
-		var ancJoined atomic.Bool
+		workerDone := make(chan struct{})
 		t.Cleanup(func() {
-			if !ancJoined.Load() {
-				select {
-				case <-ancErrCh:
-				case <-time.After(5 * time.Second):
-					t.Errorf("timed out joining interleaved ancestor release worker during cleanup")
-				}
+			cancel()
+			select {
+			case <-workerDone:
+				applyWindowsSDDLToHandleFn = origApply
+				restoreWindowsDACLHandleFn = origRestore
+			case <-time.After(5 * time.Second):
+				t.Errorf("timed out joining interleaved ancestor release worker during cleanup; skipping global hook restore")
 			}
 		})
 		go func() {
+			defer close(workerDone)
 			select {
 			case <-childApplying:
+			case <-cancelCh:
+				ancErrCh <- errors.New("interleaved ancestor worker canceled during cleanup")
+				return
 			case <-time.After(5 * time.Second):
 				t.Errorf("interleaved ancestor worker timed out waiting for childApplying")
 				ancErrCh <- errors.New("timed out waiting for childApplying")
@@ -446,9 +466,12 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 		if pinErr != nil {
 			t.Fatalf("sealParentPinPathLease(interleaved): %v", pinErr)
 		}
+		if pollTimedOut.Load() {
+			_ = releaseWindowsSealLease(pinClaudeLease)
+			t.Fatal("interleaved ancestor-clear poll timed out")
+		}
 		select {
 		case ancErr := <-ancErrCh:
-			ancJoined.Store(true)
 			if ancErr != nil {
 				_ = releaseWindowsSealLease(pinClaudeLease)
 				t.Fatalf("concurrent ancestor release err = %v", ancErr)
@@ -568,9 +591,6 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 		ancApplyErr := errors.New("simulated ancestor SetSecurityInfo failure")
 		var hooked atomic.Bool
 		origApply := applyWindowsSDDLToHandleFn
-		// Register hook restore FIRST so LIFO cleanup unblocks and joins the
-		// spawned goroutine BEFORE mutating applyWindowsSDDLToHandleFn back.
-		t.Cleanup(func() { applyWindowsSDDLToHandleFn = origApply })
 		applyWindowsSDDLToHandleFn = func(handle windows.Handle, sddl string, flag windows.SECURITY_INFORMATION) error {
 			if hooked.CompareAndSwap(false, true) {
 				close(ancEnteredApply)
@@ -585,18 +605,18 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 		}
 
 		ancErrCh := make(chan error, 1)
-		var ancJoined atomic.Bool
+		workerDone := make(chan struct{})
 		t.Cleanup(func() {
 			unblock()
-			if !ancJoined.Load() {
-				select {
-				case <-ancErrCh:
-				case <-time.After(syncTimeout):
-					t.Errorf("timed out joining paused ancestor seal worker during cleanup")
-				}
+			select {
+			case <-workerDone:
+				applyWindowsSDDLToHandleFn = origApply
+			case <-time.After(syncTimeout):
+				t.Errorf("timed out joining paused ancestor seal worker during cleanup; skipping global hook restore")
 			}
 		})
 		go func() {
+			defer close(workerDone)
 			_, _, err := sealReadOnlyPathLease(runtimeHome)
 			ancErrCh <- err
 		}()
@@ -620,7 +640,6 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 		unblock()
 		select {
 		case err := <-ancErrCh:
-			ancJoined.Store(true)
 			if !errors.Is(err, ancApplyErr) {
 				t.Fatalf("ancestor seal err = %v, want wrapped %v", err, ancApplyErr)
 			}

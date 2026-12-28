@@ -30,6 +30,16 @@ var (
 	errWindowsJournalLegacyV1MissingFileID = errors.New("legacy v1 Windows ACL journal entry is missing NTFS file identity; manual migration required")
 )
 
+// isTerminalWindowsJournalError reports non-retryable journal corruption or
+// budget errors (oversized file > 64 KiB, alias cap exceeded on merge or
+// decode, or legacy v1 missing NTFS File-ID) that must stop background
+// auto-retry while preserving fail-closed blocking state.
+func isTerminalWindowsJournalError(err error) bool {
+	return errors.Is(err, errWindowsJournalOversize) ||
+		errors.Is(err, errWindowsJournalAliasCapExceeded) ||
+		errors.Is(err, errWindowsJournalLegacyV1MissingFileID)
+}
+
 type windowsSealMode uint8
 
 const (
@@ -81,6 +91,7 @@ const (
 	windowsTransitionDeleteEntry
 	windowsTransitionMarkApplied
 	windowsTransitionScheduleRetry
+	windowsTransitionTerminalBlock
 )
 
 type windowsTransitionOutcome struct {
@@ -256,12 +267,12 @@ func parseWindowsACLJournalEntry(data []byte) (windowsACLJournalEntry, error) {
 				entry.Owners[i].Mode = windowsSealModeReadOnly.String()
 			}
 		}
-		mergedAliases, aliasErr := mergeWindowsJournalAliasesChecked(entry.Aliases, entry.CanonicalPath)
-		if aliasErr != nil {
-			return windowsACLJournalEntry{}, aliasErr
-		}
-		entry.Aliases = mergedAliases
 	}
+	mergedAliases, aliasErr := mergeWindowsJournalAliasesChecked(entry.Aliases, entry.CanonicalPath)
+	if aliasErr != nil {
+		return windowsACLJournalEntry{}, aliasErr
+	}
+	entry.Aliases = mergedAliases
 	if err := validateWindowsACLJournalEntry(entry); err != nil {
 		return windowsACLJournalEntry{}, err
 	}
@@ -334,6 +345,9 @@ func validateWindowsACLJournalEntry(entry windowsACLJournalEntry) error {
 			return fmt.Errorf("%w: %s", errWindowsJournalLegacyV1MissingFileID, entry.CanonicalPath)
 		}
 		return errInvalidWindowsFileIdentity
+	}
+	if len(entry.Aliases) > maxWindowsACLJournalAliases {
+		return fmt.Errorf("%w (limit %d)", errWindowsJournalAliasCapExceeded, maxWindowsACLJournalAliases)
 	}
 	if len(entry.Owners) == 0 {
 		return errors.New("Windows ACL journal entry has no owners")

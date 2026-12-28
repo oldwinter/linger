@@ -196,6 +196,7 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 			windowsSealMu.Lock()
 			state.addRef(mode)
 			state.appliedMode = windowsSealModeReadOnly
+			state.terminalJournalBlocked = false
 			state.awaitingPeerAncestor = false
 			state.journalOwner = state.journalOwner.withMode(windowsSealModeReadOnly)
 			state.pendingRestore = false
@@ -212,7 +213,19 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 			return lease, false, nil
 
 		case newLocalMode == currentApplied:
+			terminalBlocked := state.terminalJournalBlocked
 			windowsSealMu.Unlock()
+			if terminalBlocked && hasJournal {
+				if _, err := openWindowsACLJournalStore(journalDir).updateOwnerMode(
+					journalEntryID,
+					journalOwner,
+					newLocalMode,
+					windowsProcessLivenessFn,
+					nil,
+				); err != nil {
+					return windowsSealLease{}, false, err
+				}
+			}
 			if needPersistAlias {
 				persistWindowsJournalAliases(key, journalDir, journalEntryID, target.cleanPath, longAlias)
 			}
@@ -226,6 +239,9 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 			}
 			windowsSealMu.Lock()
 			state.addRef(mode)
+			if terminalBlocked {
+				state.terminalJournalBlocked = false
+			}
 			if pinHandle != 0 {
 				if state.pinHandle == 0 {
 					state.pinHandle = pinHandle
@@ -339,7 +355,25 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 					},
 				)
 				if uErr != nil {
-					clearReconciling()
+					if isTerminalWindowsJournalError(uErr) {
+						slog.Default().Warn(
+							"process.sandbox.windows_journal_terminal_error_retry_stopped",
+							"op", "acquire_downgrade",
+							"path", target.cleanPath,
+							"entry_id", journalEntryID,
+							"error", uErr,
+						)
+						windowsSealMu.Lock()
+						if cur, ok := windowsSealState[key]; ok {
+							cur.reconcilingReadOnly = false
+							cur.terminalJournalBlocked = true
+							cur.awaitingPeerAncestor = false
+							cur.pendingRestore = false
+						}
+						windowsSealMu.Unlock()
+					} else {
+						clearReconciling()
+					}
 					if pinHandle != 0 {
 						_ = windows.CloseHandle(pinHandle)
 					}
@@ -356,6 +390,7 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 
 			windowsSealMu.Lock()
 			state.reconcilingReadOnly = false
+			state.terminalJournalBlocked = false
 			state.addRef(mode)
 			if pinHandle != 0 {
 				if state.pinHandle == 0 {

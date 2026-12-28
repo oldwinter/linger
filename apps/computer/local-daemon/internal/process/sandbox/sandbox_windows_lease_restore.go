@@ -5,6 +5,7 @@ package sandbox
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"sort"
 	"strings"
@@ -31,45 +32,6 @@ func RetryPendingUnlocks() error {
 		errs = append(errs, unlockErr)
 	}
 	return errors.Join(errs...)
-}
-
-type windowsClearedAncestorFilter struct {
-	excludeKey windowsSealKey
-	normPaths  []string
-}
-
-func collectNormalizedAncestorPathsLocked(state *windowsSealedState) []string {
-	if state == nil {
-		return nil
-	}
-	seen := make(map[string]struct{}, 1+len(state.aliases))
-	out := make([]string, 0, 1+len(state.aliases))
-	add := func(p string) {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return
-		}
-		if _, dup := seen[p]; dup {
-			return
-		}
-		seen[p] = struct{}{}
-		out = append(out, p)
-	}
-	add(state.normPath)
-	for alias := range state.aliases {
-		add(alias)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func matchesAnyClearedAncestorLocked(cleared []string, child *windowsSealedState) bool {
-	for _, ancNorm := range cleared {
-		if ancestorMatchesChildLocked(ancNorm, child) {
-			return true
-		}
-	}
-	return false
 }
 
 // releaseDeferredChildren synchronously wakes ONLY deferred descendant keys
@@ -105,7 +67,7 @@ func drainReadyUnlocks(filter *windowsClearedAncestorFilter) error {
 			if _, failed := failedKeys[key]; failed {
 				continue
 			}
-			if state.awaitingPeerAncestor || state.reconcilingReadOnly {
+			if state.awaitingPeerAncestor || state.reconcilingReadOnly || state.terminalJournalBlocked {
 				continue
 			}
 			if state.desiredMode() == state.effectiveAppliedMode() {
@@ -152,8 +114,13 @@ func drainReadyUnlocks(filter *windowsClearedAncestorFilter) error {
 			return compareWindowsSealKeys(ready[i].key, ready[j].key) < 0
 		})
 		progressed := false
+		deferredOnly := filter != nil
+		var ancestorFilter []string
+		if deferredOnly {
+			ancestorFilter = append([]string(nil), clearedAncestors...)
+		}
 		for _, entry := range ready {
-			unblocked, err := releaseReadyKey(entry.key, entry.path)
+			unblocked, err := releaseReadyKey(entry.key, entry.path, deferredOnly, ancestorFilter)
 			if err != nil {
 				failedKeys[entry.key] = struct{}{}
 				errs = append(errs, fmt.Errorf("unlock %s: %w", entry.path, err))
@@ -161,7 +128,7 @@ func drainReadyUnlocks(filter *windowsClearedAncestorFilter) error {
 			}
 			if unblocked {
 				progressed = true
-				if filter != nil && len(entry.normPaths) > 0 {
+				if deferredOnly && len(entry.normPaths) > 0 {
 					clearedAncestors = append(clearedAncestors, entry.normPaths...)
 				}
 			}
@@ -179,18 +146,6 @@ func releaseWindowsSealLease(lease windowsSealLease) error {
 		mode = windowsSealModeReadOnly
 	}
 	return releaseWindowsSealKey(lease.key, lease.path, mode)
-}
-
-func snapshotAliasesLocked(state *windowsSealedState) []string {
-	if state == nil || len(state.aliases) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(state.aliases))
-	for alias := range state.aliases {
-		out = append(out, alias)
-	}
-	sort.Strings(out)
-	return out
 }
 
 func releaseWindowsSealKey(key windowsSealKey, targetPath string, mode windowsSealMode) error {
@@ -269,7 +224,7 @@ func releaseWindowsSealKey(key windowsSealKey, targetPath string, mode windowsSe
 	return trErr
 }
 
-func releaseReadyKey(key windowsSealKey, targetPath string) (bool, error) {
+func releaseReadyKey(key windowsSealKey, targetPath string, deferredOnly bool, clearedAncestors []string) (bool, error) {
 	releaseSlot := acquireWindowsSealKeySlot(key)
 	defer releaseSlot()
 
@@ -281,8 +236,20 @@ func releaseReadyKey(key windowsSealKey, targetPath string) (bool, error) {
 	}
 	desired := state.desiredMode()
 	currentApplied := state.effectiveAppliedMode()
-	if state.reconcilingReadOnly || desired == currentApplied || hasActiveSealedAncestorLocked(key, state) ||
-		(!state.pendingRestore && !state.deferredByAncestor) {
+	if state.awaitingPeerAncestor || state.reconcilingReadOnly || state.terminalJournalBlocked ||
+		desired == currentApplied || hasActiveSealedAncestorLocked(key, state) {
+		windowsSealMu.Unlock()
+		return false, nil
+	}
+	// When draining for a cleared ancestor, re-verify under lock after slot
+	// acquisition that this entry is STILL deferred, has NOT transitioned to a
+	// normal pending retry, and STILL matches the cleared ancestor path/aliases.
+	if deferredOnly {
+		if !state.deferredByAncestor || state.pendingRestore || !matchesAnyClearedAncestorLocked(clearedAncestors, state) {
+			windowsSealMu.Unlock()
+			return false, nil
+		}
+	} else if !state.pendingRestore && !state.deferredByAncestor {
 		windowsSealMu.Unlock()
 		return false, nil
 	}
@@ -367,6 +334,21 @@ func finishTransitionWithSlot(
 				triggerDeferred: wasReadOnlyDir && remainingMode != windowsSealModeReadOnly,
 				err:             jErr,
 			}
+		} else if isTerminalWindowsJournalError(jErr) {
+			// Terminal oversized/corrupt journal: preserve fail-closed ancestor
+			// blocking and stop background auto-retry instead of looping.
+			slog.Default().Warn(
+				"process.sandbox.windows_journal_terminal_error_retry_stopped",
+				"op", "release",
+				"path", restorePath,
+				"entry_id", journalEntryID,
+				"error", jErr,
+			)
+			outcome = windowsTransitionOutcome{
+				action:          windowsTransitionTerminalBlock,
+				triggerDeferred: false,
+				err:             jErr,
+			}
 		} else if errors.Is(jErr, errWindowsJournalUnlinkFailed) || errors.Is(jErr, errWindowsJournalWriteFailed) {
 			// Journal write or unlink failed: schedule async retry (NEVER
 			// synchronously recurse on the same directory via triggerDeferred)
@@ -409,9 +391,24 @@ func finishTransitionWithSlot(
 				triggerDeferred: false,
 				err:             nil,
 			}
+		} else if isTerminalWindowsJournalError(uErr) {
+			// Terminal oversized/corrupt journal on downgrade: preserve
+			// fail-closed ancestor blocking and stop infinite auto-retry.
+			slog.Default().Warn(
+				"process.sandbox.windows_journal_terminal_error_retry_stopped",
+				"op", "downgrade",
+				"path", restorePath,
+				"entry_id", journalEntryID,
+				"error", uErr,
+			)
+			outcome = windowsTransitionOutcome{
+				action:          windowsTransitionTerminalBlock,
+				triggerDeferred: false,
+				err:             uErr,
+			}
 		} else if uErr != nil && (outcome.err == nil || errors.Is(uErr, errWindowsJournalWriteFailed) || errors.Is(uErr, errWindowsJournalMissing)) {
-			// Retain ancestor blocking and async retry on any downgrade/journal
-			// error (including missing journal) until disk/journal converges.
+			// Retain ancestor blocking and async retry on any recoverable
+			// downgrade/journal error until disk/journal converges.
 			outcome = windowsTransitionOutcome{
 				action:          windowsTransitionScheduleRetry,
 				triggerDeferred: false,
@@ -426,7 +423,7 @@ func finishTransitionWithSlot(
 		outcome = resolveWindowsTransitionOutcome(restorePath, desired, wasReadOnlyDir, gone, err, errors.Is(err, errSealIdentityMismatch))
 	}
 
-	if outcome.action == windowsTransitionScheduleRetry {
+	if outcome.action == windowsTransitionScheduleRetry || outcome.action == windowsTransitionTerminalBlock {
 		outcome.triggerDeferred = false
 	}
 
@@ -436,6 +433,7 @@ func finishTransitionWithSlot(
 		state.reconcilingReadOnly = false
 		switch outcome.action {
 		case windowsTransitionDeleteEntry:
+			state.terminalJournalBlocked = false
 			if keepPeerAncestorWatch && (state.refCount > 0 || hasLocalDeferredDescendantLocked(key, state)) {
 				if state.parentPinRefs == 0 {
 					state.closePinHandle()
@@ -459,6 +457,7 @@ func finishTransitionWithSlot(
 			}
 		case windowsTransitionMarkApplied:
 			newlyWatched := markPeerAncestorWatch && !state.awaitingPeerAncestor
+			state.terminalJournalBlocked = false
 			state.appliedMode = appliedModeOverride
 			if desired != windowsSealModeNone {
 				state.journalOwner = state.journalOwner.withMode(desired)
@@ -479,6 +478,16 @@ func finishTransitionWithSlot(
 			if hasPendingRetryWorkLocked() {
 				ensurePendingRestoreRetryRunningLocked()
 			}
+		case windowsTransitionTerminalBlock:
+			// Preserve fail-closed ancestor blocking (terminalJournalBlocked)
+			// while removing the entry from auto-retry and peer-watch queues.
+			if state.parentPinRefs == 0 {
+				state.closePinHandle()
+			}
+			state.terminalJournalBlocked = true
+			state.awaitingPeerAncestor = false
+			state.pendingRestore = false
+			state.deferredByAncestor = false
 		case windowsTransitionScheduleRetry:
 			// Clear peer-watch on a failed local restore/downgrade so
 			// reconcilePeerWatchedAncestors can NEVER delete this uncommitted
@@ -502,58 +511,6 @@ func finishTransitionWithSlot(
 	releaseSlot()
 
 	return outcome.triggerDeferred, outcome.err
-}
-
-func hasLocalDeferredDescendantLocked(ancKey windowsSealKey, anc *windowsSealedState) bool {
-	if anc == nil || !anc.isDir {
-		return false
-	}
-	for childKey, child := range windowsSealState {
-		if childKey == ancKey || child.awaitingPeerAncestor {
-			continue
-		}
-		if !child.deferredByAncestor && child.desiredMode() == child.effectiveAppliedMode() {
-			continue
-		}
-		if ancestorMatchesChildLocked(anc.normPath, child) {
-			return true
-		}
-		for ancAlias := range anc.aliases {
-			if ancestorMatchesChildLocked(ancAlias, child) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func hasActiveSealedAncestorLocked(selfKey windowsSealKey, child *windowsSealedState) bool {
-	for candKey, cand := range windowsSealState {
-		if candKey == selfKey || !cand.blocksDescendants() {
-			continue
-		}
-		if ancestorMatchesChildLocked(cand.normPath, child) {
-			return true
-		}
-		for candAlias := range cand.aliases {
-			if ancestorMatchesChildLocked(candAlias, child) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func ancestorMatchesChildLocked(ancestorNorm string, child *windowsSealedState) bool {
-	if isStrictWindowsAncestor(ancestorNorm, child.normPath) {
-		return true
-	}
-	for childAlias := range child.aliases {
-		if isStrictWindowsAncestor(ancestorNorm, childAlias) {
-			return true
-		}
-	}
-	return false
 }
 
 func handleDeletedAlias(normPath string) error {
@@ -677,13 +634,23 @@ func handleStaleAliasUnlock(key windowsSealKey, normPath string, isMismatch bool
 	if strings.TrimSpace(journalDir) != "" && strings.TrimSpace(journalEntryID) != "" {
 		_, rmErr = openWindowsACLJournalStore(journalDir).removeOwnerOnly(journalEntryID, journalOwner, windowsProcessLivenessFn)
 		if rmErr != nil {
-			enqueuePendingJournalOp(windowsPendingJournalOp{
-				kind:       windowsPendingJournalOpRemoveOwner,
-				key:        key,
-				journalDir: journalDir,
-				entryID:    journalEntryID,
-				owner:      journalOwner,
-			})
+			if isTerminalWindowsJournalError(rmErr) {
+				slog.Default().Warn(
+					"process.sandbox.windows_journal_terminal_error_retry_stopped",
+					"op", "stale_alias_remove_owner",
+					"path", normPath,
+					"entry_id", journalEntryID,
+					"error", rmErr,
+				)
+			} else {
+				enqueuePendingJournalOp(windowsPendingJournalOp{
+					kind:       windowsPendingJournalOpRemoveOwner,
+					key:        key,
+					journalDir: journalDir,
+					entryID:    journalEntryID,
+					owner:      journalOwner,
+				})
+			}
 		}
 	}
 	releaseSlot()

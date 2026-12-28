@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -333,5 +334,79 @@ func TestWindowsACLJournalMissingUpgradeRollbackTaggedAndRecordAliasesErrors(t *
 	store.writeFn = nil
 	if !errors.Is(err, applyErr) || !errors.Is(err, errWindowsJournalRollbackFailed) || !errors.Is(err, rbWriteErr) {
 		t.Fatalf("updateOwnerMode rollback err = %v, want applyErr + errWindowsJournalRollbackFailed + rbWriteErr", err)
+	}
+}
+
+func TestWindowsACLJournalSchemaAliasCapAndTerminalClassification(t *testing.T) {
+	t.Parallel()
+
+	// Verify shared terminal error classification and transition action enum.
+	if windowsTransitionTerminalBlock == windowsTransitionScheduleRetry {
+		t.Fatal("windowsTransitionTerminalBlock must be distinct from windowsTransitionScheduleRetry")
+	}
+	for _, termErr := range []error{
+		errWindowsJournalOversize,
+		errWindowsJournalAliasCapExceeded,
+		errWindowsJournalLegacyV1MissingFileID,
+	} {
+		if !isTerminalWindowsJournalError(termErr) {
+			t.Fatalf("expected isTerminalWindowsJournalError(%v) == true", termErr)
+		}
+	}
+	for _, nonTermErr := range []error{
+		nil,
+		errWindowsJournalWriteFailed,
+		errWindowsJournalUnlinkFailed,
+		errWindowsJournalMissing,
+		errors.New("transient io error"),
+	} {
+		if isTerminalWindowsJournalError(nonTermErr) {
+			t.Fatalf("expected isTerminalWindowsJournalError(%v) == false", nonTermErr)
+		}
+	}
+
+	overflowAliases := make([]string, 0, maxWindowsACLJournalAliases+1)
+	for i := range maxWindowsACLJournalAliases + 1 {
+		overflowAliases = append(overflowAliases, `C:\cap-parse\`+strings.Repeat("x", i+1))
+	}
+
+	// Both v1 and v2 schema decode MUST reject > maxWindowsACLJournalAliases
+	// with errWindowsJournalAliasCapExceeded.
+	for _, tc := range []struct {
+		name    string
+		version int
+	}{
+		{name: "v1", version: windowsACLJournalSchemaVersionV1},
+		{name: "v2", version: windowsACLJournalSchemaVersion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := windowsACLJournalEntry{
+				Version:            tc.version,
+				CanonicalPath:      `C:\rh\settings.json`,
+				NormalizedPath:     `c:\rh\settings.json`,
+				Aliases:            overflowAliases,
+				VolumeSerialNumber: 0xAA11,
+				FileIndexLow:       0x77,
+				OriginalSDDL:       "D:",
+				Owners: []windowsACLLeaseJournalOwner{{
+					PID:          1234,
+					CreationTime: 5678,
+					InstanceID:   "inst-cap",
+					Mode:         windowsSealModeReadOnly.String(),
+				}},
+			}
+			raw, err := json.Marshal(entry)
+			if err != nil {
+				t.Fatalf("json.Marshal(%s): %v", tc.name, err)
+			}
+			if _, err := parseWindowsACLJournalEntry(raw); !errors.Is(err, errWindowsJournalAliasCapExceeded) {
+				t.Fatalf("parseWindowsACLJournalEntry(%s) err = %v, want errWindowsJournalAliasCapExceeded", tc.name, err)
+			}
+			if tc.version == windowsACLJournalSchemaVersion {
+				if _, err := marshalWindowsACLJournalEntry(entry); !errors.Is(err, errWindowsJournalAliasCapExceeded) {
+					t.Fatalf("marshalWindowsACLJournalEntry(v2) err = %v, want errWindowsJournalAliasCapExceeded", err)
+				}
+			}
+		})
 	}
 }

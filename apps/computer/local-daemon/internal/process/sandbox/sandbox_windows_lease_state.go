@@ -5,6 +5,8 @@ package sandbox
 import (
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 
 	"golang.org/x/sys/windows"
 )
@@ -20,28 +22,29 @@ type windowsSealLease struct {
 }
 
 type windowsSealedState struct {
-	refCount             int
-	readOnlyRefs         int
-	parentPinRefs        int
-	appliedMode          windowsSealMode
-	pendingRestore       bool
-	deferredByAncestor   bool
-	awaitingPeerAncestor bool
-	reconcilingReadOnly  bool
-	origSDDL             string
-	wasProtected         bool
-	readOnlySDDL         string
-	parentPinSDDL        string
-	isDir                bool
-	fileID               windowsFileIdentity
-	hasFileID            bool
-	path                 string
-	normPath             string
-	aliases              map[string]struct{}
-	pinHandle            windows.Handle
-	journalDir           string
-	journalEntryID       string
-	journalOwner         windowsACLLeaseJournalOwner
+	refCount               int
+	readOnlyRefs           int
+	parentPinRefs          int
+	appliedMode            windowsSealMode
+	pendingRestore         bool
+	deferredByAncestor     bool
+	awaitingPeerAncestor   bool
+	reconcilingReadOnly    bool
+	terminalJournalBlocked bool
+	origSDDL               string
+	wasProtected           bool
+	readOnlySDDL           string
+	parentPinSDDL          string
+	isDir                  bool
+	fileID                 windowsFileIdentity
+	hasFileID              bool
+	path                   string
+	normPath               string
+	aliases                map[string]struct{}
+	pinHandle              windows.Handle
+	journalDir             string
+	journalEntryID         string
+	journalOwner           windowsACLLeaseJournalOwner
 }
 
 func (s *windowsSealedState) effectiveReadOnlyRefs() int {
@@ -81,7 +84,7 @@ func (s *windowsSealedState) blocksDescendants() bool {
 	if s.effectiveReadOnlyRefs() > 0 || s.awaitingPeerAncestor || s.reconcilingReadOnly {
 		return true
 	}
-	return (s.pendingRestore || s.deferredByAncestor) && s.effectiveAppliedMode() == windowsSealModeReadOnly
+	return (s.pendingRestore || s.deferredByAncestor || s.terminalJournalBlocked) && s.effectiveAppliedMode() == windowsSealModeReadOnly
 }
 
 func (s *windowsSealedState) addRef(mode windowsSealMode) {
@@ -135,4 +138,107 @@ func (s *windowsSealedState) closePinHandle() {
 	}
 	_ = windows.CloseHandle(s.pinHandle)
 	s.pinHandle = 0
+}
+
+type windowsClearedAncestorFilter struct {
+	excludeKey windowsSealKey
+	normPaths  []string
+}
+
+func collectNormalizedAncestorPathsLocked(state *windowsSealedState) []string {
+	if state == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, 1+len(state.aliases))
+	out := make([]string, 0, 1+len(state.aliases))
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	add(state.normPath)
+	for alias := range state.aliases {
+		add(alias)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func matchesAnyClearedAncestorLocked(cleared []string, child *windowsSealedState) bool {
+	for _, ancNorm := range cleared {
+		if ancestorMatchesChildLocked(ancNorm, child) {
+			return true
+		}
+	}
+	return false
+}
+
+func snapshotAliasesLocked(state *windowsSealedState) []string {
+	if state == nil || len(state.aliases) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(state.aliases))
+	for alias := range state.aliases {
+		out = append(out, alias)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func hasLocalDeferredDescendantLocked(ancKey windowsSealKey, anc *windowsSealedState) bool {
+	if anc == nil || !anc.isDir {
+		return false
+	}
+	for childKey, child := range windowsSealState {
+		if childKey == ancKey || child.awaitingPeerAncestor {
+			continue
+		}
+		if !child.deferredByAncestor && child.desiredMode() == child.effectiveAppliedMode() {
+			continue
+		}
+		if ancestorMatchesChildLocked(anc.normPath, child) {
+			return true
+		}
+		for ancAlias := range anc.aliases {
+			if ancestorMatchesChildLocked(ancAlias, child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasActiveSealedAncestorLocked(selfKey windowsSealKey, child *windowsSealedState) bool {
+	for candKey, cand := range windowsSealState {
+		if candKey == selfKey || !cand.blocksDescendants() {
+			continue
+		}
+		if ancestorMatchesChildLocked(cand.normPath, child) {
+			return true
+		}
+		for candAlias := range cand.aliases {
+			if ancestorMatchesChildLocked(candAlias, child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func ancestorMatchesChildLocked(ancestorNorm string, child *windowsSealedState) bool {
+	if isStrictWindowsAncestor(ancestorNorm, child.normPath) {
+		return true
+	}
+	for childAlias := range child.aliases {
+		if isStrictWindowsAncestor(ancestorNorm, childAlias) {
+			return true
+		}
+	}
+	return false
 }
