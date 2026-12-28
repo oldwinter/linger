@@ -10,6 +10,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ValidateWorkflow parses and validates a candidate .linger-workflow.yaml
@@ -300,36 +301,48 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 				nextWires = append(nextWires, w)
 			}
 
-			exactSpecKeys := make(map[string]struct{}, len(specs))
 			stepPairSpecKeys := make(map[string]struct{}, len(specs))
-			for _, sp := range specs {
-				exactSpecKeys[wireEndpointTriggerKey(sp.source, sp.target, sp.handoff.Trigger)] = struct{}{}
+			specWireIdx := make([]int, len(specs))
+			for k, sp := range specs {
 				stepPairSpecKeys[wireStepPairTriggerKey(sp.handoff.From, sp.handoff.To, sp.handoff.Trigger)] = struct{}{}
+				specWireIdx[k] = -1
 			}
 
-			var (
-				createdCount int
-				updatedCount int
-				touchedIDs   []string
-			)
+			// Resolve the entire batch of incoming handoffs onto nextWires first
+			// (exact endpoint matches, then same-workflow step-pair retargets),
+			// then validate DAG acyclicity on the complete final graph so valid
+			// acyclic rewires never fail due to handoff declaration order.
 			matchedWireIndices := make(map[int]bool, len(specs))
-			for _, sp := range specs {
-				existingIdx := -1
+			claimedEndpointIdx := make(map[string]int, len(specs))
+			for k, sp := range specs {
+				epKey := wireEndpointTriggerKey(sp.source, sp.target, sp.handoff.Trigger)
+				if idx, ok := claimedEndpointIdx[epKey]; ok {
+					specWireIdx[k] = idx
+					continue
+				}
 				for i := range nextWires {
 					w := nextWires[i]
 					if w.AccountID == scope.AccountID &&
 						w.Source.Normalize() == sp.source &&
 						w.Target.Normalize() == sp.target &&
 						w.Trigger == sp.handoff.Trigger {
-						existingIdx = i
+						specWireIdx[k] = i
+						matchedWireIndices[i] = true
+						claimedEndpointIdx[epKey] = i
 						break
 					}
 				}
-				// When a step's assignee_hint or binding retargets an existing
-				// workflow handoff to a different endpoint, match the owned wire
-				// by its workflow step-pair identity so it updates in place and
-				// invalidates pending runs instead of leaving a stale duplicate.
-				if existingIdx < 0 && tpl.ID != "" && sp.handoff.From != "" && sp.handoff.To != "" {
+			}
+			if tpl.ID != "" {
+				for k, sp := range specs {
+					if specWireIdx[k] >= 0 || sp.handoff.From == "" || sp.handoff.To == "" {
+						continue
+					}
+					epKey := wireEndpointTriggerKey(sp.source, sp.target, sp.handoff.Trigger)
+					if idx, ok := claimedEndpointIdx[epKey]; ok {
+						specWireIdx[k] = idx
+						continue
+					}
 					for i := range nextWires {
 						if matchedWireIndices[i] {
 							continue
@@ -342,25 +355,25 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 							w.Trigger != sp.handoff.Trigger {
 							continue
 						}
-						if _, claimed := exactSpecKeys[wireEndpointTriggerKey(w.Source, w.Target, w.Trigger)]; claimed {
-							continue
-						}
-						existingIdx = i
+						specWireIdx[k] = i
+						matchedWireIndices[i] = true
+						claimedEndpointIdx[epKey] = i
 						break
 					}
 				}
-				excludeID := ""
-				if existingIdx >= 0 {
-					excludeID = nextWires[existingIdx].WireID
-				}
-				if cycle, selfLoop := findWireCyclePath(nextWires, excludeID, sp.source.CanonicalNodeID(), sp.target.CanonicalNodeID(), aliases); len(cycle) > 0 {
-					sanitizedPath, sanitizeErr := s.handoff.sanitizeCyclePath(lookupCtx, scope, cycle, visibleNodes)
-					if sanitizeErr != nil {
-						return sanitizeErr
-					}
-					return &WireCycleError{
-						SelfLoop: selfLoop,
-						Path:     sanitizedPath,
+			}
+
+			var (
+				createdCount int
+				updatedCount int
+				touchedIDs   []string
+			)
+			for k, sp := range specs {
+				existingIdx := specWireIdx[k]
+				epKey := wireEndpointTriggerKey(sp.source, sp.target, sp.handoff.Trigger)
+				if existingIdx < 0 {
+					if idx, ok := claimedEndpointIdx[epKey]; ok {
+						existingIdx = idx
 					}
 				}
 
@@ -399,15 +412,35 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 						prevTemplateID == tpl.ID &&
 						((prevSourceStepID != "" && prevSourceStepID != sp.handoff.From) ||
 							(prevTargetStepID != "" && prevTargetStepID != sp.handoff.To))
-					policyChanged := prevSource != sp.source ||
-						prevTarget != sp.target ||
-						prevTrigger != sp.handoff.Trigger ||
-						prevPrompt != sp.prompt ||
-						prevYouReview != sp.youReview ||
-						prevRequireOwnerApproval != sp.youReview ||
-						prevSendBackLimit != sp.sendBackLimit ||
-						prevMaxHops != sp.maxHops ||
-						stepBindingChanged
+					changedPolicyFields := make([]string, 0, 4)
+					if prevSource != sp.source {
+						changedPolicyFields = append(changedPolicyFields, "source")
+					}
+					if prevTarget != sp.target {
+						changedPolicyFields = append(changedPolicyFields, "target")
+					}
+					if prevTrigger != sp.handoff.Trigger {
+						changedPolicyFields = append(changedPolicyFields, "trigger")
+					}
+					if prevPrompt != sp.prompt {
+						changedPolicyFields = append(changedPolicyFields, "prompt")
+					}
+					if prevYouReview != sp.youReview {
+						changedPolicyFields = append(changedPolicyFields, "you_review")
+					}
+					if prevRequireOwnerApproval != sp.youReview {
+						changedPolicyFields = append(changedPolicyFields, "require_owner_approval")
+					}
+					if prevSendBackLimit != sp.sendBackLimit {
+						changedPolicyFields = append(changedPolicyFields, "send_back_limit")
+					}
+					if prevMaxHops != sp.maxHops {
+						changedPolicyFields = append(changedPolicyFields, "max_hops")
+					}
+					if stepBindingChanged {
+						changedPolicyFields = append(changedPolicyFields, "step_binding")
+					}
+					policyChanged := len(changedPolicyFields) > 0
 					wireChanged := policyChanged ||
 						!prevEnabled ||
 						prevTemplateID != tpl.ID ||
@@ -421,13 +454,15 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 						w.ConfigRevision++
 					}
 					if policyChanged {
-						invalidateAwaitingApprovalRuns(&w, now)
+						invalidateWorkflowAwaitingRuns(&w, now, changedPolicyFields)
 						w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 					}
 					w.UpdatedAt = now
 					nextWires[existingIdx] = w
 					updatedCount++
-					touchedIDs = append(touchedIDs, w.WireID)
+					if !containsString(touchedIDs, w.WireID) {
+						touchedIDs = append(touchedIDs, w.WireID)
+					}
 				} else {
 					if len(nextWires) >= MaxHandoffWiresPerTenant {
 						return fmt.Errorf("%w: tenant handoff wire cap (%d) reached", ErrWireLimitExceeded, MaxHandoffWiresPerTenant)
@@ -454,7 +489,9 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 						UpdatedAt:             now,
 					}
 					nextWires = append(nextWires, created)
-					matchedWireIndices[len(nextWires)-1] = true
+					newIdx := len(nextWires) - 1
+					matchedWireIndices[newIdx] = true
+					claimedEndpointIdx[epKey] = newIdx
 					createdCount++
 					touchedIDs = append(touchedIDs, created.WireID)
 				}
@@ -475,12 +512,30 @@ func (s *Service) ImportWorkflow(ctx context.Context, scope Scope, input Workflo
 					if _, redirected := stepPairSpecKeys[wireStepPairTriggerKey(w.SourceStepID, w.TargetStepID, w.Trigger)]; !redirected {
 						continue
 					}
-					invalidateAwaitingApprovalRuns(w, now)
+					invalidateWorkflowAwaitingRuns(w, now, []string{"step_binding"})
 					w.Runs = trimPersistedHandoffRuns(w.Runs, MaxTerminalHandoffRunsRetained)
 					w.WorkflowTemplateID = ""
 					w.SourceStepID = ""
 					w.TargetStepID = ""
 					w.UpdatedAt = now
+				}
+			}
+
+			// Validate acyclicity on the complete final graph so genuine cycles
+			// fail closed atomically without false rejections on rewired DAGs.
+			for _, w := range nextWires {
+				if w.AccountID != scope.AccountID || !w.Enabled || !containsString(touchedIDs, w.WireID) {
+					continue
+				}
+				if cycle, selfLoop := findWireCyclePath(nextWires, w.WireID, w.Source.CanonicalNodeID(), w.Target.CanonicalNodeID(), aliases); len(cycle) > 0 {
+					sanitizedPath, sanitizeErr := s.handoff.sanitizeCyclePath(lookupCtx, scope, cycle, visibleNodes)
+					if sanitizeErr != nil {
+						return sanitizeErr
+					}
+					return &WireCycleError{
+						SelfLoop: selfLoop,
+						Path:     sanitizedPath,
+					}
 				}
 			}
 
@@ -666,6 +721,41 @@ func parseEndpointFromAssigneeHint(hint string) (HandoffEndpoint, bool) {
 		return HandoffEndpoint{}, false
 	}
 	return ep, true
+}
+
+func invalidateWorkflowAwaitingRuns(wire *persistedHandoffWire, now time.Time, changedFields []string) int {
+	msg := "Cancelled because workflow handoff configuration changed while awaiting approval"
+	if len(changedFields) > 0 {
+		msg = fmt.Sprintf("Cancelled because workflow handoff %s changed while awaiting approval", strings.Join(changedFields, ", "))
+	}
+	var (
+		cancelled      int
+		lastRec        *HandoffRunReceipt
+		cancelledOpIDs []string
+	)
+	for i := range wire.Runs {
+		r := &wire.Runs[i]
+		if r.Status != HandoffRunStatusAwaitingApproval && r.Status != HandoffRunStatusAwaitingReview {
+			continue
+		}
+		r.Status = HandoffRunStatusCancelled
+		r.ReasonCode = "wire_config_changed"
+		r.Message = SanitizeSingleLine(msg, MaxSummaryRunes)
+		r.CancelledAt = &now
+		r.UpdatedAt = now
+		clearQueuedRunMetadata(r)
+		rec := r.toReceipt()
+		lastRec = &rec
+		cancelledOpIDs = append(cancelledOpIDs, r.OperationID)
+		cancelled++
+	}
+	for _, opID := range cancelledOpIDs {
+		wire.Runs = stripQueuedLeaseSupersededSentinels(wire.Runs, opID)
+	}
+	if lastRec != nil {
+		wire.LastRunReceipt = lastRec
+	}
+	return cancelled
 }
 
 func wireEndpointTriggerKey(src, dst HandoffEndpoint, trigger HandoffTrigger) string {
