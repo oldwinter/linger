@@ -253,6 +253,20 @@ interface GalleryAuthTracker {
   unsubscribePinCache: (() => void) | null;
 }
 
+const queryClientInstanceIds = new WeakMap<QueryClient, number>();
+let nextQueryClientInstanceId = 1;
+
+/** Returns a monotonic per-QueryClient instance ID (GC-safe via WeakMap) so persisted scope tokens never collide across fresh QueryClient lifetimes. */
+export function getQueryClientInstanceId(queryClient: QueryClient): number {
+  let id = queryClientInstanceIds.get(queryClient);
+  if (id === undefined) {
+    id = nextQueryClientInstanceId;
+    nextQueryClientInstanceId += 1;
+    queryClientInstanceIds.set(queryClient, id);
+  }
+  return id;
+}
+
 const galleryAuthTrackers = new WeakMap<QueryClient, GalleryAuthTracker>();
 
 function syncAuthTracker(queryClient: QueryClient): GalleryAuthTracker {

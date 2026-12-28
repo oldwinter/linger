@@ -5914,4 +5914,356 @@ describe("LibraryGalleryView", () => {
 
     view.unmount();
   });
+
+  // ---------------------------------------------------------------------------
+  // R21 Plan A-2 Final Closure Regression Tests (#6535841269: P2-1, P2-2, P2-3)
+  // ---------------------------------------------------------------------------
+
+  it("[R21 P2-1] isolates gallerySearchOwner across brand-new QueryClient lifetimes (Account A searches -> chat -> Account B fresh QueryClient -> Back issues 0 GET ?q=artwork-1) in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let activeAccount: "A" | "B" = "A";
+    const accountBQueries: string[] = [];
+    const items = [
+      makeGalleryItem(1, { filename: "artwork-1.png", room_id: "room-studio" }),
+      makeGalleryItem(2, {
+        filename: "landscape-2.png",
+        room_id: "room-studio",
+      }),
+    ];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/gallery",
+      ({ query }) => {
+        const q = query.get("q") ?? "";
+        if (activeAccount === "B") accountBQueries.push(q);
+        const filtered = q
+          ? items.filter((item) => item.filename.includes(q))
+          : items;
+        return {
+          hidden_count: 0,
+          items: filtered,
+          page: { has_more: false },
+          rooms: [],
+          total_count: filtered.length,
+        };
+      },
+    );
+
+    const queryClientA = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClientA.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "alice@example.test",
+          id: "account-alice",
+        },
+        actors: [],
+      },
+    );
+
+    const queryClientB = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClientB.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "bob@example.test",
+          id: "account-bob",
+        },
+        actors: [],
+      },
+    );
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <LibraryGalleryView tenantId="tenant-northstar" />,
+          path: "/t/:tenantId/library",
+        },
+        {
+          element: <div data-testid="room-chat-target">Room chat target</div>,
+          path: "/t/:tenantId/rooms/:roomId/chat",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library?tab=gallery"] },
+    );
+
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClientA}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(2);
+    fireEvent.change(screen.getByTestId("gallery-search-input"), {
+      target: { value: "artwork-1" },
+    });
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?tab=gallery&q=artwork-1");
+      expect(screen.getAllByTestId("gallery-card")).toHaveLength(1);
+    });
+
+    // Navigate to chat, swap to brand-new QueryClient B (same initial [tenant,0,"resolved"] scope key!), then click Back!
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-studio/chat");
+    });
+    expect(await screen.findByTestId("room-chat-target")).toBeVisible();
+
+    activeAccount = "B";
+    view.rerender(
+      <StrictMode>
+        <QueryClientProvider client={queryClientB}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?tab=gallery");
+      expect(screen.getAllByTestId("gallery-card")).toHaveLength(2);
+    });
+    expect(accountBQueries).not.toContain("artwork-1");
+    expect(accountBQueries.every((q) => q === "")).toBe(true);
+
+    view.unmount();
+    expect(getGalleryScopeStateCountForTest(queryClientA)).toBe(0);
+    expect(getGalleryScopeStateCountForTest(queryClientB)).toBe(0);
+  });
+
+  it("[R21 P2-2] canonicalizes control chars (tab) and >200-char search queries in gallerySearchOwner across overlapping account and tenant switches (4/4 zero foreign GET ?q=) in StrictMode", async () => {
+    const rawInputs = [
+      { label: "tab", raw: "artwork\t-1" },
+      { label: "over200", raw: `${"a".repeat(201)}` },
+    ] as const;
+
+    for (const { raw } of rawInputs) {
+      for (const switchKind of ["account", "tenant"] as const) {
+        const runtime = createTestTeamHubRuntime();
+        let switched = false;
+        const replacementQueries: string[] = [];
+        const items = [
+          makeGalleryItem(1, { filename: `${"a".repeat(200)}.png` }),
+          makeGalleryItem(2, { filename: "artwork-1.png" }),
+        ];
+
+        runtime.server.on(
+          "GET",
+          "/v0/tenants/{tenantId}/library/gallery",
+          ({ params, query }) => {
+            const q = query.get("q") ?? "";
+            if (
+              (switchKind === "account" && switched) ||
+              (switchKind === "tenant" && params.tenantId === "tenant-other")
+            ) {
+              replacementQueries.push(q);
+            }
+            return {
+              hidden_count: 0,
+              items,
+              page: { has_more: false },
+              rooms: [],
+              total_count: items.length,
+            };
+          },
+        );
+
+        const queryClient = new QueryClient({
+          defaultOptions: {
+            mutations: { retry: false },
+            queries: { retry: false },
+          },
+        });
+        queryClient.setQueryData(
+          teamHubIdentityQueryOptions(runtime.client).queryKey,
+          {
+            account: {
+              created_at: "2026-12-25T00:00:00Z",
+              email: "alice@example.test",
+              id: "account-alice",
+            },
+            actors: [],
+          },
+        );
+
+        let setHostTenant!: (next: string) => void;
+        function SwitchHost() {
+          const [activeTenant, setTenant] = useState("tenant-northstar");
+          setHostTenant = setTenant;
+          return (
+            <LibraryGalleryView key={activeTenant} tenantId={activeTenant} />
+          );
+        }
+
+        const router = createMemoryRouter(
+          [
+            {
+              element: <SwitchHost />,
+              path: "/t/:tenantId/library",
+            },
+          ],
+          { initialEntries: ["/t/tenant-northstar/library?tab=gallery"] },
+        );
+        const view = render(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <RouterProvider router={router} />
+                <ToastViewport />
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+
+        expect(await screen.findAllByTestId("gallery-card")).toHaveLength(2);
+        fireEvent.change(screen.getByTestId("gallery-search-input"), {
+          target: { value: raw },
+        });
+        await waitFor(() => {
+          expect(router.state.location.search).toContain("q=");
+        });
+
+        // Switch immediately upon URL publication (overlapping commit) -> replacement scope MUST see 0 foreign GET ?q=...
+        switched = true;
+        if (switchKind === "account") {
+          act(() => {
+            queryClient.setQueryData(
+              teamHubIdentityQueryOptions(runtime.client).queryKey,
+              {
+                account: {
+                  created_at: "2026-12-25T00:00:00Z",
+                  email: "bob@example.test",
+                  id: "account-bob",
+                },
+                actors: [],
+              },
+            );
+            queryClient.setQueryData(teamHubSessionQueryKey, {
+              account_id: "account-bob",
+              id: "session-bob",
+            });
+          });
+        } else {
+          act(() => {
+            setHostTenant("tenant-other");
+          });
+        }
+
+        await waitFor(() => {
+          expect(router.state.location.search).toBe("?tab=gallery");
+          expect(screen.getAllByTestId("gallery-card")).toHaveLength(2);
+        });
+        expect(replacementQueries.every((q) => q === "")).toBe(true);
+
+        view.unmount();
+        expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
+      }
+    }
+  });
+
+  it("[R21 P2-3] persists stateless deep-link ownership into location.state so >200 subsequent deep links never let Account B reclaim Account A first deep link on Back (0 GET ?q=artwork-1) in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let activeAccount: "A" | "B" = "A";
+    const accountBQueries: string[] = [];
+    const items = [
+      makeGalleryItem(1, { filename: "artwork-1.png" }),
+      makeGalleryItem(2, { filename: "landscape-2.png" }),
+    ];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/gallery",
+      ({ query }) => {
+        const q = query.get("q") ?? "";
+        if (activeAccount === "B") accountBQueries.push(q);
+        const filtered = q
+          ? items.filter((item) => item.filename.includes(q))
+          : items;
+        return {
+          hidden_count: 0,
+          items: filtered,
+          page: { has_more: false },
+          rooms: [],
+          total_count: filtered.length,
+        };
+      },
+    );
+
+    const { queryClient, router, view } = renderGalleryInStrictMode(
+      runtime,
+      "/t/tenant-northstar/library?tab=gallery&q=artwork-1",
+    );
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(1);
+    // Verify stateless entry #1 was stamped into location.state cleanly!
+    await waitFor(() => {
+      expect(
+        (router.state.location.state as Record<string, unknown> | null)
+          ?.gallerySearchOwner,
+      ).toBeDefined();
+    });
+
+    // Visit 205 more stateless deep links to evict entry #1 from the 200-entry bounded Map!
+    for (let i = 1; i <= 205; i += 1) {
+      await act(async () => {
+        await router.navigate(
+          `/t/tenant-northstar/library?tab=gallery&q=deep-${i}`,
+        );
+      });
+    }
+
+    // Switch to Account B and navigate Back all the way to Account A's first deep link!
+    activeAccount = "B";
+    act(() => {
+      queryClient.setQueryData(
+        teamHubIdentityQueryOptions(runtime.client).queryKey,
+        {
+          account: {
+            created_at: "2026-12-25T00:00:00Z",
+            email: "bob@example.test",
+            id: "account-bob",
+          },
+          actors: [],
+        },
+      );
+      queryClient.setQueryData(teamHubSessionQueryKey, {
+        account_id: "account-bob",
+        id: "session-bob",
+      });
+    });
+
+    await act(async () => {
+      await router.navigate(-205);
+    });
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?tab=gallery");
+      expect(screen.getAllByTestId("gallery-card")).toHaveLength(2);
+    });
+    expect(accountBQueries).not.toContain("artwork-1");
+    expect(accountBQueries.every((q) => q === "")).toBe(true);
+
+    view.unmount();
+    expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
+  });
 });
