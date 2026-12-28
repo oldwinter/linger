@@ -106,9 +106,23 @@ type discreteCutoff struct {
 	seq uint64
 }
 
+func maxCutoff(a, b discreteCutoff) discreteCutoff {
+	if b.at.IsZero() {
+		return a
+	}
+	if a.at.IsZero() || b.at.After(a.at) {
+		return b
+	}
+	if b.at.Equal(a.at) && b.seq > a.seq {
+		return b
+	}
+	return a
+}
+
 // discreteCutoffs stores up to maxDiscreteCutoffs exact sorted timestamps.
 // On overflow the oldest-accepted discrete point (smallest seq) is evicted;
-// gaps between distinct timestamps are never coalesced into ranges.
+// an older-accepted entry never evicts a newer-accepted entry, and gaps
+// between distinct timestamps are never coalesced into ranges.
 type discreteCutoffs struct {
 	entries []discreteCutoff
 }
@@ -117,13 +131,6 @@ func (c *discreteCutoffs) clear() {
 	if c != nil {
 		c.entries = nil
 	}
-}
-
-func (c *discreteCutoffs) add(ts time.Time, seq uint64) {
-	if c == nil || ts.IsZero() {
-		return
-	}
-	c.addEntry(discreteCutoff{at: ts, seq: seq})
 }
 
 func (c *discreteCutoffs) addEntry(entry discreteCutoff) {
@@ -139,20 +146,26 @@ func (c *discreteCutoffs) addEntry(entry discreteCutoff) {
 		}
 		return
 	}
-	c.entries = append(c.entries, discreteCutoff{})
-	copy(c.entries[idx+1:], c.entries[idx:])
-	c.entries[idx] = entry
-	if len(c.entries) > maxDiscreteCutoffs {
+	if len(c.entries) >= maxDiscreteCutoffs {
 		evictIdx := 0
 		for i := 1; i < len(c.entries); i++ {
 			if c.entries[i].seq < c.entries[evictIdx].seq {
 				evictIdx = i
 			}
 		}
+		if entry.seq <= c.entries[evictIdx].seq {
+			return
+		}
 		copy(c.entries[evictIdx:], c.entries[evictIdx+1:])
 		c.entries[len(c.entries)-1] = discreteCutoff{}
 		c.entries = c.entries[:len(c.entries)-1]
+		if evictIdx < idx {
+			idx--
+		}
 	}
+	c.entries = append(c.entries, discreteCutoff{})
+	copy(c.entries[idx+1:], c.entries[idx:])
+	c.entries[idx] = entry
 }
 
 func (c *discreteCutoffs) matchesCaughtUp(ts, now time.Time) bool {
@@ -172,14 +185,14 @@ func (c *discreteCutoffs) matchesCaughtUp(ts, now time.Time) bool {
 
 // heartbeatFloor enforces monotonic peer-level LastSeenAt freshness across
 // expiries, live writes, supersessions, and nested clock rollbacks using exact
-// discrete cutoff timestamps evicted by acceptance recency (never filling gaps).
+// discrete cutoff timestamps with immutable acceptance seq (never filling gaps).
 type heartbeatFloor struct {
-	floorAt         time.Time       // monotonic current-window floor (<= now)
-	lastLiveAt      time.Time       // latest active untimestamped live write (<= now)
+	floorAt         discreteCutoff  // monotonic current-window floor (<= now)
+	lastLiveAt      discreteCutoff  // latest active untimestamped live write (<= now)
 	recentCutoffs   discreteCutoffs // discrete cutoffs <= now (for rewind splitting)
 	futureCutoffs   discreteCutoffs // pre-rewind discrete cutoffs > now (waiting for catch-up)
-	maxFutureCutoff time.Time       // greatest pre-rewind discrete cutoff > now (preserved across overflow)
-	nextSeq         uint64          // monotonic acceptance sequence for recency-based eviction
+	maxFutureCutoff discreteCutoff  // greatest pre-rewind discrete cutoff > now (preserved across overflow)
+	nextSeq         uint64          // monotonic acceptance sequence, incremented ONLY on genuine acceptance
 }
 
 func (f *heartbeatFloor) allocSeq() uint64 {
@@ -190,40 +203,33 @@ func (f *heartbeatFloor) allocSeq() uint64 {
 	return f.nextSeq
 }
 
-func (f *heartbeatFloor) addCutoff(ts, now time.Time) {
-	if f == nil || ts.IsZero() {
-		return
-	}
-	f.addCutoffEntry(discreteCutoff{at: ts, seq: f.allocSeq()}, now)
-}
-
 func (f *heartbeatFloor) addCutoffEntry(entry discreteCutoff, now time.Time) {
 	if f == nil || entry.at.IsZero() {
 		return
 	}
 	if !now.IsZero() && entry.at.After(now) {
 		f.futureCutoffs.addEntry(entry)
-		f.maxFutureCutoff = maxTime(f.maxFutureCutoff, entry.at)
+		f.maxFutureCutoff = maxCutoff(f.maxFutureCutoff, entry)
 		return
 	}
 	f.recentCutoffs.addEntry(entry)
-	f.floorAt = maxTime(f.floorAt, entry.at)
+	f.floorAt = maxCutoff(f.floorAt, entry)
 }
 
 func (f *heartbeatFloor) needsReconcile(now time.Time) bool {
 	if f == nil || now.IsZero() {
 		return false
 	}
-	if !f.lastLiveAt.IsZero() && now.Before(f.lastLiveAt) {
+	if !f.lastLiveAt.at.IsZero() && now.Before(f.lastLiveAt.at) {
 		return true
 	}
-	if !f.floorAt.IsZero() && f.floorAt.After(now) {
+	if !f.floorAt.at.IsZero() && f.floorAt.at.After(now) {
 		return true
 	}
 	if len(f.futureCutoffs.entries) > 0 && !f.futureCutoffs.entries[0].at.After(now) {
 		return true
 	}
-	if !f.maxFutureCutoff.IsZero() && !f.maxFutureCutoff.After(now) {
+	if !f.maxFutureCutoff.at.IsZero() && !f.maxFutureCutoff.at.After(now) {
 		return true
 	}
 	return false
@@ -233,30 +239,30 @@ func (f *heartbeatFloor) reconcile(now time.Time) {
 	if f == nil || now.IsZero() {
 		return
 	}
-	if !f.lastLiveAt.IsZero() && now.Before(f.lastLiveAt) {
-		f.futureCutoffs.add(f.lastLiveAt, f.allocSeq())
-		f.maxFutureCutoff = maxTime(f.maxFutureCutoff, f.lastLiveAt)
-		f.lastLiveAt = time.Time{}
+	if !f.lastLiveAt.at.IsZero() && now.Before(f.lastLiveAt.at) {
+		f.futureCutoffs.addEntry(f.lastLiveAt)
+		f.maxFutureCutoff = maxCutoff(f.maxFutureCutoff, f.lastLiveAt)
+		f.lastLiveAt = discreteCutoff{}
 	}
-	if !f.floorAt.IsZero() && f.floorAt.After(now) {
+	if !f.floorAt.at.IsZero() && f.floorAt.at.After(now) {
 		kept := f.recentCutoffs.entries[:0]
-		var newFloor time.Time
+		var newFloor discreteCutoff
 		foundFloor := false
 		for _, pt := range f.recentCutoffs.entries {
 			if pt.at.After(now) {
-				if pt.at.Equal(f.floorAt) {
+				if pt.at.Equal(f.floorAt.at) {
 					foundFloor = true
 				}
 				f.futureCutoffs.addEntry(pt)
-				f.maxFutureCutoff = maxTime(f.maxFutureCutoff, pt.at)
+				f.maxFutureCutoff = maxCutoff(f.maxFutureCutoff, pt)
 			} else {
 				kept = append(kept, pt)
-				newFloor = maxTime(newFloor, pt.at)
+				newFloor = maxCutoff(newFloor, pt)
 			}
 		}
 		if !foundFloor {
-			f.futureCutoffs.add(f.floorAt, f.allocSeq())
-			f.maxFutureCutoff = maxTime(f.maxFutureCutoff, f.floorAt)
+			f.futureCutoffs.addEntry(f.floorAt)
+			f.maxFutureCutoff = maxCutoff(f.maxFutureCutoff, f.floorAt)
 		}
 		if len(kept) == 0 {
 			f.recentCutoffs.entries = nil
@@ -270,7 +276,7 @@ func (f *heartbeatFloor) reconcile(now time.Time) {
 		for _, pt := range f.futureCutoffs.entries {
 			if !pt.at.After(now) {
 				f.recentCutoffs.addEntry(pt)
-				f.floorAt = maxTime(f.floorAt, pt.at)
+				f.floorAt = maxCutoff(f.floorAt, pt)
 			} else {
 				kept = append(kept, pt)
 			}
@@ -281,37 +287,31 @@ func (f *heartbeatFloor) reconcile(now time.Time) {
 			f.futureCutoffs.entries = kept
 		}
 	}
-	if !f.maxFutureCutoff.IsZero() && !f.maxFutureCutoff.After(now) {
-		f.recentCutoffs.add(f.maxFutureCutoff, f.allocSeq())
-		f.floorAt = maxTime(f.floorAt, f.maxFutureCutoff)
-		f.maxFutureCutoff = time.Time{}
+	if !f.maxFutureCutoff.at.IsZero() && !f.maxFutureCutoff.at.After(now) {
+		f.recentCutoffs.addEntry(f.maxFutureCutoff)
+		f.floorAt = maxCutoff(f.floorAt, f.maxFutureCutoff)
+		f.maxFutureCutoff = discreteCutoff{}
 	}
-	if !f.lastLiveAt.IsZero() && !f.floorAt.Before(f.lastLiveAt) {
-		f.lastLiveAt = time.Time{}
+	if !f.lastLiveAt.at.IsZero() && !f.floorAt.at.Before(f.lastLiveAt.at) {
+		f.lastLiveAt = discreteCutoff{}
 	}
 }
 
-func (f *heartbeatFloor) recordSupersession(prevAt time.Time, rollbacks *discreteCutoffs, maxRollback, now time.Time) {
+func (f *heartbeatFloor) recordSupersession(prev discreteCutoff, rollbacks *discreteCutoffs, maxRollback discreteCutoff, now time.Time) {
 	if f == nil {
 		return
 	}
 	f.reconcile(now)
-	f.addCutoff(prevAt, now)
-	foundMaxRollback := false
+	f.addCutoffEntry(prev, now)
 	if rollbacks != nil {
 		for _, pt := range rollbacks.entries {
-			if !maxRollback.IsZero() && pt.at.Equal(maxRollback) {
-				foundMaxRollback = true
-			}
 			f.addCutoffEntry(pt, now)
 		}
 	}
-	if !foundMaxRollback {
-		f.addCutoff(maxRollback, now)
-	}
+	f.addCutoffEntry(maxRollback, now)
 	// Once floorAt reaches or exceeds lastLiveAt, floorAt subsumes the live cutoff.
-	if !f.lastLiveAt.IsZero() && !f.floorAt.Before(f.lastLiveAt) {
-		f.lastLiveAt = time.Time{}
+	if !f.lastLiveAt.at.IsZero() && !f.floorAt.at.Before(f.lastLiveAt.at) {
+		f.lastLiveAt = discreteCutoff{}
 	}
 }
 
@@ -336,16 +336,16 @@ func (f *heartbeatFloor) admits(
 		return false
 	}
 	if f != nil {
-		if !f.floorAt.IsZero() && !ts.After(f.floorAt) {
+		if !f.floorAt.at.IsZero() && !ts.After(f.floorAt.at) {
 			return false
 		}
-		if !f.lastLiveAt.IsZero() && !ts.After(f.lastLiveAt) {
+		if !f.lastLiveAt.at.IsZero() && !ts.After(f.lastLiveAt.at) {
 			return false
 		}
 		if f.futureCutoffs.matchesCaughtUp(ts, now) {
 			return false
 		}
-		if !f.maxFutureCutoff.IsZero() && !f.maxFutureCutoff.After(now) && !ts.After(f.maxFutureCutoff) {
+		if !f.maxFutureCutoff.at.IsZero() && !f.maxFutureCutoff.at.After(now) && !ts.After(f.maxFutureCutoff.at) {
 			return false
 		}
 	}
@@ -376,8 +376,8 @@ func wouldRejectExplicitHeartbeat(rec *peerRecord, ts, now time.Time, ttl time.D
 	}
 
 	var effFloorAt time.Time
-	if !rec.heartbeatFloor.floorAt.IsZero() && !rec.heartbeatFloor.floorAt.After(now) {
-		effFloorAt = rec.heartbeatFloor.floorAt
+	if !rec.heartbeatFloor.floorAt.at.IsZero() && !rec.heartbeatFloor.floorAt.at.After(now) {
+		effFloorAt = rec.heartbeatFloor.floorAt.at
 	} else {
 		for _, pt := range rec.heartbeatFloor.recentCutoffs.entries {
 			if !pt.at.After(now) {
@@ -391,13 +391,13 @@ func wouldRejectExplicitHeartbeat(rec *peerRecord, ts, now time.Time, ttl time.D
 		}
 		effFloorAt = maxTime(effFloorAt, pt.at)
 	}
-	if !rec.heartbeatFloor.maxFutureCutoff.IsZero() && !rec.heartbeatFloor.maxFutureCutoff.After(now) {
-		effFloorAt = maxTime(effFloorAt, rec.heartbeatFloor.maxFutureCutoff)
+	if !rec.heartbeatFloor.maxFutureCutoff.at.IsZero() && !rec.heartbeatFloor.maxFutureCutoff.at.After(now) {
+		effFloorAt = maxTime(effFloorAt, rec.heartbeatFloor.maxFutureCutoff.at)
 	}
 	if !effFloorAt.IsZero() && !ts.After(effFloorAt) {
 		return true
 	}
-	if !rec.heartbeatFloor.lastLiveAt.IsZero() && !rec.heartbeatFloor.lastLiveAt.After(now) && !ts.After(rec.heartbeatFloor.lastLiveAt) {
+	if !rec.heartbeatFloor.lastLiveAt.at.IsZero() && !rec.heartbeatFloor.lastLiveAt.at.After(now) && !ts.After(rec.heartbeatFloor.lastLiveAt.at) {
 		return true
 	}
 
@@ -405,19 +405,19 @@ func wouldRejectExplicitHeartbeat(rec *peerRecord, ts, now time.Time, ttl time.D
 		if rec.heartbeatRollbacks.matchesCaughtUp(ts, now) {
 			return true
 		}
-		if !rec.maxRollbackLastSeen.IsZero() && !rec.maxRollbackLastSeen.After(now) && !ts.After(rec.maxRollbackLastSeen) {
+		if !rec.maxRollbackLastSeen.at.IsZero() && !rec.maxRollbackLastSeen.at.After(now) && !ts.After(rec.maxRollbackLastSeen.at) {
 			return true
 		}
 		if now.Before(rec.ttlAnchorAt) {
-			// Synthetic rollback re-anchor clears acceptedLastSeenAt so the first
+			// Synthetic rollback re-anchor clears acceptedLastSeen so the first
 			// genuine heartbeat stamped at the rewound clock is admitted.
 			return false
 		}
 		if ttl > 0 && now.Sub(rec.ttlAnchorAt) > ttl {
-			// Expiry at now promotes only genuine acceptedLastSeenAt (never synthetic ttlAnchorAt).
-			return !rec.acceptedLastSeenAt.IsZero() && !ts.After(rec.acceptedLastSeenAt)
+			// Expiry at now promotes only genuine acceptedLastSeen (never synthetic ttlAnchorAt).
+			return !rec.acceptedLastSeen.at.IsZero() && !ts.After(rec.acceptedLastSeen.at)
 		}
-		if !rec.acceptedLastSeenAt.IsZero() && !ts.After(rec.acceptedLastSeenAt) {
+		if !rec.acceptedLastSeen.at.IsZero() && !ts.After(rec.acceptedLastSeen.at) {
 			return true
 		}
 	}
@@ -437,11 +437,11 @@ type trackedEndpoint struct {
 type peerRecord struct {
 	node                  PeerNode
 	endpoints             []trackedEndpoint
-	acceptedLastSeenAt    time.Time // actual accepted heartbeat timestamp; cleared on synthetic rollback re-anchor
-	ttlAnchorAt           time.Time // internal TTL countdown anchor; moves backward on clock rewind, never exported or added to heartbeatFloor
+	acceptedLastSeen      discreteCutoff // actual accepted heartbeat timestamp + original seq; cleared on synthetic rollback re-anchor
+	ttlAnchorAt           time.Time      // internal TTL countdown anchor; moves backward on clock rewind, never exported or added to heartbeatFloor
 	heartbeatExpired      bool
 	heartbeatRollbacks    discreteCutoffs
-	maxRollbackLastSeen   time.Time
+	maxRollbackLastSeen   discreteCutoff
 	heartbeatFloor        heartbeatFloor
 	circuitState          CircuitState
 	consecutiveFailures   int
@@ -571,9 +571,9 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 			maxActiveRollback time.Time
 		)
 		if !existing.heartbeatExpired {
-			curActive = existing.acceptedLastSeenAt
+			curActive = existing.acceptedLastSeen.at
 			activeRollbacks = &existing.heartbeatRollbacks
-			maxActiveRollback = existing.maxRollbackLastSeen
+			maxActiveRollback = existing.maxRollbackLastSeen.at
 		}
 		if !existing.heartbeatFloor.admits(rawIncomingLastSeen, curActive, activeRollbacks, maxActiveRollback, now, r.cfg.PeerStaleTTL) {
 			return nil
@@ -601,25 +601,26 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 		target = &peerRecord{circuitState: CircuitClosed}
 	}
 	if hasExisting && !existing.heartbeatExpired {
-		target.heartbeatFloor.recordSupersession(existing.acceptedLastSeenAt, &existing.heartbeatRollbacks, existing.maxRollbackLastSeen, now)
+		target.heartbeatFloor.recordSupersession(existing.acceptedLastSeen, &existing.heartbeatRollbacks, existing.maxRollbackLastSeen, now)
 	}
+	acceptedCutoff := discreteCutoff{at: hbEff, seq: target.heartbeatFloor.allocSeq()}
 	if hbLive {
-		target.heartbeatFloor.lastLiveAt = now
+		target.heartbeatFloor.lastLiveAt = acceptedCutoff
 	}
 	if hbExpired {
-		target.heartbeatFloor.addCutoff(hbEff, now)
+		target.heartbeatFloor.addCutoffEntry(acceptedCutoff, now)
 	}
 	target.heartbeatRollbacks.clear()
-	target.maxRollbackLastSeen = time.Time{}
+	target.maxRollbackLastSeen = discreteCutoff{}
 
 	nextNode := sanitizeClonedPeer(clonePeerNode(peer))
 	nextNode.LastSeenAt = hbEff
 	target.heartbeatExpired = hbExpired
 	if hbExpired {
-		target.acceptedLastSeenAt = time.Time{}
+		target.acceptedLastSeen = discreteCutoff{}
 		target.ttlAnchorAt = time.Time{}
 	} else {
-		target.acceptedLastSeenAt = hbEff
+		target.acceptedLastSeen = acceptedCutoff
 		target.ttlAnchorAt = hbEff
 	}
 	applyEndpointProjection(&nextNode, chosen, validRTT, endpoints, now, r.cfg.PeerStaleTTL)
@@ -669,7 +670,7 @@ func applyEndpointProjection(
 		node.RTTMs = 0
 		node.RTTInvalid = !node.IsLocal
 	}
-	node.AltEndpoints, _ = buildCanonicalAltEndpoints(endpoints, node.EndpointURL, node.DiscoverySource, now, ttl)
+	node.AltEndpoints, _ = buildCanonicalAltEndpoints(endpoints, node.EndpointURL, node.DiscoverySource, now, ttl, time.Time{})
 }
 
 // evictOneRemotePeerLocked removes one remote peer to keep r.peers bounded,
@@ -732,15 +733,18 @@ func (r *MeshRouter) UpdateTelemetry(peerID string, snap wire.SystemTelemetrySna
 	r.reconcileAnchorsAndExpiryLocked(now)
 	if !rec.node.IsLocal {
 		if !rec.heartbeatExpired {
-			rec.heartbeatFloor.recordSupersession(rec.acceptedLastSeenAt, &rec.heartbeatRollbacks, rec.maxRollbackLastSeen, now)
+			rec.heartbeatFloor.recordSupersession(rec.acceptedLastSeen, &rec.heartbeatRollbacks, rec.maxRollbackLastSeen, now)
 		}
 		rec.heartbeatRollbacks.clear()
-		rec.maxRollbackLastSeen = time.Time{}
-		rec.heartbeatFloor.lastLiveAt = now
+		rec.maxRollbackLastSeen = discreteCutoff{}
+		liveCutoff := discreteCutoff{at: now, seq: rec.heartbeatFloor.allocSeq()}
+		rec.heartbeatFloor.lastLiveAt = liveCutoff
+		rec.acceptedLastSeen = liveCutoff
+	} else {
+		rec.acceptedLastSeen = discreteCutoff{at: now}
 	}
 	rec.node.Telemetry = cloneTelemetrySnapshot(snap)
 	rec.node.LastSeenAt = now
-	rec.acceptedLastSeenAt = now
 	rec.ttlAnchorAt = now
 	rec.heartbeatExpired = false
 	rec.node.Online = true
@@ -894,6 +898,7 @@ func (r *MeshRouter) buildPeerRuntimeStatusLocked(rec *peerRecord, now time.Time
 	}
 	nodeSnap := clonePeerNode(rec.node)
 	if !rec.node.IsLocal {
+		exportLastSeen := nodeSnap.LastSeenAt
 		var oldestValidRTTAt time.Time
 		trackValidAt := func(ts time.Time) {
 			if ts.IsZero() {
@@ -903,14 +908,14 @@ func (r *MeshRouter) buildPeerRuntimeStatusLocked(rec *peerRecord, now time.Time
 				oldestValidRTTAt = ts
 			}
 		}
-		if overrideEP != nil {
+		if overrideEP != nil && !isCrossRewindEndpoint(*overrideEP, exportLastSeen) {
 			nodeSnap.EndpointURL = overrideEP.url
 			nodeSnap.DiscoverySource = overrideEP.source
 			nodeSnap.RTTMs = overrideEP.rttMs
 			nodeSnap.RTTInvalid = false
 			trackValidAt(overrideEP.observedRTTAt)
 		} else if ep, found := findTrackedEndpoint(rec.endpoints, nodeSnap.EndpointURL, nodeSnap.DiscoverySource); found {
-			if ep.rttInvalid || !isValidRTT(ep.rttMs) || isEndpointExpired(ep, now, r.cfg.PeerStaleTTL) {
+			if ep.rttInvalid || !isValidRTT(ep.rttMs) || isEndpointExpired(ep, now, r.cfg.PeerStaleTTL) || isCrossRewindEndpoint(ep, exportLastSeen) {
 				nodeSnap.RTTInvalid = true
 				nodeSnap.RTTMs = 0
 			} else {
@@ -926,6 +931,7 @@ func (r *MeshRouter) buildPeerRuntimeStatusLocked(rec *peerRecord, now time.Time
 			nodeSnap.DiscoverySource,
 			now,
 			r.cfg.PeerStaleTTL,
+			exportLastSeen,
 		)
 		trackValidAt(oldestAltAt)
 		if !oldestValidRTTAt.IsZero() && (nodeSnap.LastSeenAt.IsZero() || oldestValidRTTAt.Before(nodeSnap.LastSeenAt)) {
@@ -1280,11 +1286,11 @@ func (r *MeshRouter) retireElapsedTargetDeadlinesLocked(rec *peerRecord, now tim
 	}
 	if !rec.heartbeatExpired && !rec.ttlAnchorAt.IsZero() && now.Sub(rec.ttlAnchorAt) > r.cfg.PeerStaleTTL {
 		rec.heartbeatExpired = true
-		rec.heartbeatFloor.recordSupersession(rec.acceptedLastSeenAt, &rec.heartbeatRollbacks, rec.maxRollbackLastSeen, now)
-		rec.acceptedLastSeenAt = time.Time{}
+		rec.heartbeatFloor.recordSupersession(rec.acceptedLastSeen, &rec.heartbeatRollbacks, rec.maxRollbackLastSeen, now)
+		rec.acceptedLastSeen = discreteCutoff{}
 		rec.ttlAnchorAt = time.Time{}
 		rec.heartbeatRollbacks.clear()
-		rec.maxRollbackLastSeen = time.Time{}
+		rec.maxRollbackLastSeen = discreteCutoff{}
 	}
 	anyExpired := false
 	for i := range rec.endpoints {
@@ -1328,19 +1334,19 @@ func (r *MeshRouter) reconcileAnchorsAndExpiryLocked(now time.Time) {
 			rec.heartbeatFloor.reconcile(now)
 			if !rec.heartbeatExpired && !rec.ttlAnchorAt.IsZero() {
 				if now.Before(rec.ttlAnchorAt) {
-					if !rec.acceptedLastSeenAt.IsZero() {
-						rec.heartbeatRollbacks.add(rec.acceptedLastSeenAt, rec.heartbeatFloor.allocSeq())
-						rec.maxRollbackLastSeen = maxTime(rec.maxRollbackLastSeen, rec.acceptedLastSeenAt)
-						rec.acceptedLastSeenAt = time.Time{}
+					if !rec.acceptedLastSeen.at.IsZero() {
+						rec.heartbeatRollbacks.addEntry(rec.acceptedLastSeen)
+						rec.maxRollbackLastSeen = maxCutoff(rec.maxRollbackLastSeen, rec.acceptedLastSeen)
+						rec.acceptedLastSeen = discreteCutoff{}
 					}
 					rec.ttlAnchorAt = now
 				} else if now.Sub(rec.ttlAnchorAt) > r.cfg.PeerStaleTTL {
 					rec.heartbeatExpired = true
-					rec.heartbeatFloor.recordSupersession(rec.acceptedLastSeenAt, &rec.heartbeatRollbacks, rec.maxRollbackLastSeen, now)
-					rec.acceptedLastSeenAt = time.Time{}
+					rec.heartbeatFloor.recordSupersession(rec.acceptedLastSeen, &rec.heartbeatRollbacks, rec.maxRollbackLastSeen, now)
+					rec.acceptedLastSeen = discreteCutoff{}
 					rec.ttlAnchorAt = time.Time{}
 					rec.heartbeatRollbacks.clear()
-					rec.maxRollbackLastSeen = time.Time{}
+					rec.maxRollbackLastSeen = discreteCutoff{}
 				}
 			}
 			anyExpired := false
@@ -2007,12 +2013,17 @@ func updateActiveEndpointRTT(rec *peerRecord, rttMs float64, now time.Time) {
 	}
 }
 
+func isCrossRewindEndpoint(ep trackedEndpoint, exportLastSeen time.Time) bool {
+	return !exportLastSeen.IsZero() && !ep.observedRTTAt.IsZero() && ep.observedRTTAt.After(exportLastSeen)
+}
+
 func buildCanonicalAltEndpoints(
 	eps []trackedEndpoint,
 	primaryURL string,
 	primarySrc DiscoverySource,
 	now time.Time,
 	ttl time.Duration,
+	exportLastSeen time.Time,
 ) ([]PeerEndpoint, time.Time) {
 	if len(eps) <= 1 {
 		return nil, time.Time{}
@@ -2023,7 +2034,7 @@ func buildCanonicalAltEndpoints(
 		if ep.url == primaryURL && ep.source == primarySrc {
 			continue
 		}
-		if ep.rttInvalid || !isValidRTT(ep.rttMs) || isEndpointExpired(ep, now, ttl) {
+		if ep.rttInvalid || !isValidRTT(ep.rttMs) || isEndpointExpired(ep, now, ttl) || isCrossRewindEndpoint(ep, exportLastSeen) {
 			continue
 		}
 		alts = append(alts, PeerEndpoint{
