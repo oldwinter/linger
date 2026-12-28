@@ -844,8 +844,13 @@ export class LocalVaultsBridge {
         ? `setx PATH "%PATH%;${targetDir}"`
         : `export PATH="${targetDir}:$PATH"`;
 
+    const supported =
+      platform === "win32" && isWindowsDeviceNamespacePath(daemonPath)
+        ? false
+        : existsSync(daemonPath);
+
     return {
-      supported: existsSync(daemonPath),
+      supported,
       installed,
       targetDir,
       lingerPath,
@@ -860,6 +865,19 @@ export class LocalVaultsBridge {
     DesktopCliStatus & DesktopLocalVaultActionResult
   > {
     const status = await this.getCliStatus();
+    const platform = this.#options.platform ?? process.platform;
+    if (
+      platform === "win32" &&
+      isWindowsDeviceNamespacePath(status.daemonPath)
+    ) {
+      return {
+        ...status,
+        ok: false,
+        code: "CLI_INSTALL_FAILED",
+        message:
+          "Refusing to generate Windows CLI wrapper for Win32 device namespace daemon path.",
+      };
+    }
     if (!status.supported) {
       return {
         ...status,
@@ -868,7 +886,6 @@ export class LocalVaultsBridge {
         message: "Local Computer Daemon binary was not found.",
       };
     }
-    const platform = this.#options.platform ?? process.platform;
     const env = this.#options.resolveEnv
       ? await this.#options.resolveEnv()
       : (this.#options.env ?? process.env);
@@ -1301,8 +1318,9 @@ export function planWindowsCliWrapper(
   // Select the Node executable into LINGER_NODE and invoke it as the single
   // final command at EOF (no parentheses around %*, no `call`, no `goto :eof`)
   // so cmd.exe propagates exact exit codes (0, 2, 6, 1) and never double-expands.
-  // The `if not exist "...\NUL"` guard prevents cmd.exe from treating a
-  // directory at the bundled node.exe path as an executable file.
+  // The trailing-backslash `if not exist "...\"` guard prevents cmd.exe on all
+  // Windows versions (including Windows 11 26200+) from treating a directory at
+  // the bundled node.exe path as an executable file.
   const cmdContent = nodeExpr
     ? [
         "@echo off",
@@ -1315,7 +1333,7 @@ export function planWindowsCliWrapper(
         "@echo off",
         "setlocal DisableDelayedExpansion",
         'set "LINGER_NODE=node.exe"',
-        `if exist "${bundledNodeExpr}" if not exist "${bundledNodeExpr}\\NUL" set "LINGER_NODE=${bundledNodeExpr}"`,
+        `if exist "${bundledNodeExpr}" if not exist "${bundledNodeExpr}\\" set "LINGER_NODE=${bundledNodeExpr}"`,
         `"%LINGER_NODE%" "%~dp0${WINDOWS_CLI_LAUNCHER_NAME}" %*`,
         "",
       ].join("\r\n");
@@ -1427,8 +1445,9 @@ export function parseOwnedWindowsCliWrapper(
     };
   }
 
-  // Tier 3 5-line bundled+PATH Node template (v1 with \NUL directory guard,
-  // or legacy unguarded form recognized only for ownership upgrade):
+  // Tier 3 5-line bundled+PATH Node template (v1 with trailing-backslash
+  // directory guard, or legacy unguarded / \NUL forms recognized only for
+  // ownership upgrade):
   if (lines.length === 5) {
     const expectedBundled = `%~dp0${WINDOWS_BUNDLED_NODE_REL}`;
     if (
@@ -1439,7 +1458,7 @@ export function parseOwnedWindowsCliWrapper(
     }
     if (
       lines[3] ===
-      `if exist "${expectedBundled}" if not exist "${expectedBundled}\\NUL" set "LINGER_NODE=${expectedBundled}"`
+      `if exist "${expectedBundled}" if not exist "${expectedBundled}\\" set "LINGER_NODE=${expectedBundled}"`
     ) {
       return {
         kind: "node-launcher",
@@ -1450,7 +1469,9 @@ export function parseOwnedWindowsCliWrapper(
     }
     if (
       lines[3] ===
-      `if exist "${expectedBundled}" set "LINGER_NODE=${expectedBundled}"`
+        `if exist "${expectedBundled}" set "LINGER_NODE=${expectedBundled}"` ||
+      lines[3] ===
+        `if exist "${expectedBundled}" if not exist "${expectedBundled}\\NUL" set "LINGER_NODE=${expectedBundled}"`
     ) {
       return {
         kind: "node-launcher",

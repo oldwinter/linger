@@ -333,7 +333,7 @@ describe("LocalVaultsBridge security and native interop", () => {
             "@echo off",
             "setlocal DisableDelayedExpansion",
             'set "LINGER_NODE=node.exe"',
-            'if exist "%~dp0..\\resources\\runtime\\bin\\node.exe" if not exist "%~dp0..\\resources\\runtime\\bin\\node.exe\\NUL" set "LINGER_NODE=%~dp0..\\resources\\runtime\\bin\\node.exe"',
+            'if exist "%~dp0..\\resources\\runtime\\bin\\node.exe" if not exist "%~dp0..\\resources\\runtime\\bin\\node.exe\\" set "LINGER_NODE=%~dp0..\\resources\\runtime\\bin\\node.exe"',
             '"%LINGER_NODE%" "%~dp0.linger-cli-launch.cjs" %*',
             "",
           ].join("\r\n"),
@@ -431,24 +431,31 @@ describe("LocalVaultsBridge security and native interop", () => {
       writeFileSync(existingLinger, sentinel, "ascii");
       writeFileSync(existingLingerx, sentinel, "ascii");
 
-      // \\.\NUL exists on every Windows host (so status.supported === true)
-      // and must be rejected as a Win32 device namespace BEFORE touching files.
-      const bridge = new LocalVaultsBridge({
-        requestDaemon: async () => ({ status: 200, body: {} }),
-        pickDirectory: async () => undefined,
-        openObsidianUri: async () => {},
-        showItemInFolder: () => {},
-        resolveDaemonExecutable: () => "\\\\.\\NUL",
-        platform: "win32",
-        env: { LOCALAPPDATA: work, PATH: targetDir },
-        homeDir: work,
-      });
+      // Win32 device namespaces (e.g. \\.\NUL, \\?\Volume{...}) must be rejected
+      // with CLI_INSTALL_FAILED BEFORE existsSync/statSync or touching files.
+      for (const deviceDaemon of [
+        "\\\\.\\NUL",
+        "\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}\\LingerX\\linger-computer-daemon.exe",
+      ]) {
+        const bridge = new LocalVaultsBridge({
+          requestDaemon: async () => ({ status: 200, body: {} }),
+          pickDirectory: async () => undefined,
+          openObsidianUri: async () => {},
+          showItemInFolder: () => {},
+          resolveDaemonExecutable: () => deviceDaemon,
+          platform: "win32",
+          env: { LOCALAPPDATA: work, PATH: targetDir },
+          homeDir: work,
+        });
 
-      const result = await bridge.installCli();
-      expect(result.ok).toBe(false);
-      expect(result.code).toBe("CLI_INSTALL_FAILED");
-      expect(readFileSync(existingLinger, "utf8")).toBe(sentinel);
-      expect(readFileSync(existingLingerx, "utf8")).toBe(sentinel);
+        const result = await bridge.installCli();
+        expect(result.ok, deviceDaemon).toBe(false);
+        expect(result.supported, deviceDaemon).toBe(false);
+        expect(result.code, deviceDaemon).toBe("CLI_INSTALL_FAILED");
+        expect(result.message, deviceDaemon).toMatch(/device namespace/i);
+        expect(readFileSync(existingLinger, "utf8")).toBe(sentinel);
+        expect(readFileSync(existingLingerx, "utf8")).toBe(sentinel);
+      }
     } else {
       const existingPosixFile = path.join(work, "non-windows-daemon");
       writeFileSync(existingPosixFile, "stub", "utf8");
@@ -460,21 +467,27 @@ describe("LocalVaultsBridge security and native interop", () => {
         "bin",
       );
 
-      const bridge = new LocalVaultsBridge({
-        requestDaemon: async () => ({ status: 200, body: {} }),
-        pickDirectory: async () => undefined,
-        openObsidianUri: async () => {},
-        showItemInFolder: () => {},
-        resolveDaemonExecutable: () => existingPosixFile,
-        platform: "win32",
-        env: { LOCALAPPDATA: fakeWinAppData, PATH: fakeWinTarget },
-        homeDir: work,
-      });
+      for (const badDaemon of [
+        existingPosixFile,
+        "\\\\.\\NUL",
+        "\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}\\LingerX\\linger-computer-daemon.exe",
+      ]) {
+        const bridge = new LocalVaultsBridge({
+          requestDaemon: async () => ({ status: 200, body: {} }),
+          pickDirectory: async () => undefined,
+          openObsidianUri: async () => {},
+          showItemInFolder: () => {},
+          resolveDaemonExecutable: () => badDaemon,
+          platform: "win32",
+          env: { LOCALAPPDATA: fakeWinAppData, PATH: fakeWinTarget },
+          homeDir: work,
+        });
 
-      const result = await bridge.installCli();
-      expect(result.ok).toBe(false);
-      expect(result.code).toBe("CLI_INSTALL_FAILED");
-      expect(existsSync(fakeWinTarget)).toBe(false);
+        const result = await bridge.installCli();
+        expect(result.ok, badDaemon).toBe(false);
+        expect(result.code, badDaemon).toBe("CLI_INSTALL_FAILED");
+        expect(existsSync(fakeWinTarget)).toBe(false);
+      }
     }
   });
 
@@ -1345,7 +1358,7 @@ describe("LocalVaultsBridge security and native interop", () => {
 
     // 3. P2-2: Bundled node.exe being a directory must NOT satisfy preflight or
     //    status, and when PATH has a real node.exe the generated .cmd guards with
-    //    `if not exist "...\NUL"` so cmd.exe skips the directory.
+    //    trailing-backslash `if not exist "...\"` so Win11 26200+ cmd.exe skips the directory.
     const dirNodeEnv = makeWinFixture("linger-r4-p2-2-nodedir-");
     unlinkSync(dirNodeEnv.bundledNode);
     mkdirSync(dirNodeEnv.bundledNode); // bundled node.exe is now a DIRECTORY!
@@ -1370,7 +1383,7 @@ describe("LocalVaultsBridge security and native interop", () => {
       rawPath: pathNodeBin,
     });
     expect(dirNodePlan.cmdContent).toContain(
-      'if exist "%~dp0..\\resources\\runtime\\bin\\node.exe" if not exist "%~dp0..\\resources\\runtime\\bin\\node.exe\\NUL" set "LINGER_NODE=%~dp0..\\resources\\runtime\\bin\\node.exe"',
+      'if exist "%~dp0..\\resources\\runtime\\bin\\node.exe" if not exist "%~dp0..\\resources\\runtime\\bin\\node.exe\\" set "LINGER_NODE=%~dp0..\\resources\\runtime\\bin\\node.exe"',
     );
     const dirNodeStatus = {
       targetDir: winTargetDir,
@@ -1383,32 +1396,35 @@ describe("LocalVaultsBridge security and native interop", () => {
     // Removing PATH node.exe flips installed -> false even though bundled node.exe dir exists!
     unlinkSync(pathNodeExe);
     expect(isWindowsCliInstalled(dirNodeStatus)).toBe(false);
-    // Legacy unguarded 5-line wrapper (without \NUL guard) is owned for upgrade
-    // yet reports installed: false so it gets upgraded.
-    const unguardedLegacy5Line = [
-      "@echo off",
-      "setlocal DisableDelayedExpansion",
-      'set "LINGER_NODE=node.exe"',
+    // Legacy unguarded or \NUL 5-line wrappers are owned for upgrade yet report
+    // installed: false so they get upgraded to the Win11 trailing-backslash guard.
+    for (const legacyLine3 of [
       'if exist "%~dp0..\\resources\\runtime\\bin\\node.exe" set "LINGER_NODE=%~dp0..\\resources\\runtime\\bin\\node.exe"',
-      '"%LINGER_NODE%" "%~dp0.linger-cli-launch.cjs" %*',
-      "",
-    ].join("\r\n");
-    writeFileSync(pathNodeExe, "MZ", "ascii");
-    writeFileSync(dirNodeStatus.lingerPath, unguardedLegacy5Line, "ascii");
-    writeFileSync(dirNodeStatus.lingerxPath, unguardedLegacy5Line, "ascii");
-    expect(parseOwnedWindowsCliWrapper(unguardedLegacy5Line)?.version).toBe(
-      "legacy",
-    );
-    expect(isWindowsCliInstalled(dirNodeStatus)).toBe(false);
-    expect(() =>
-      installWindowsCliWrappers({
-        targetDir: winTargetDir,
-        fsTargetDir: dirNodeEnv.binDir,
-        daemonPath: "\\\\server\\\u5171\u4eab\\linger-computer-daemon.exe",
-        rawPath: pathNodeBin,
-      }),
-    ).not.toThrow();
-    expect(isWindowsCliInstalled(dirNodeStatus)).toBe(true);
+      'if exist "%~dp0..\\resources\\runtime\\bin\\node.exe" if not exist "%~dp0..\\resources\\runtime\\bin\\node.exe\\NUL" set "LINGER_NODE=%~dp0..\\resources\\runtime\\bin\\node.exe"',
+    ]) {
+      const legacy5Line = [
+        "@echo off",
+        "setlocal DisableDelayedExpansion",
+        'set "LINGER_NODE=node.exe"',
+        legacyLine3,
+        '"%LINGER_NODE%" "%~dp0.linger-cli-launch.cjs" %*',
+        "",
+      ].join("\r\n");
+      writeFileSync(pathNodeExe, "MZ", "ascii");
+      writeFileSync(dirNodeStatus.lingerPath, legacy5Line, "ascii");
+      writeFileSync(dirNodeStatus.lingerxPath, legacy5Line, "ascii");
+      expect(parseOwnedWindowsCliWrapper(legacy5Line)?.version).toBe("legacy");
+      expect(isWindowsCliInstalled(dirNodeStatus)).toBe(false);
+      expect(() =>
+        installWindowsCliWrappers({
+          targetDir: winTargetDir,
+          fsTargetDir: dirNodeEnv.binDir,
+          daemonPath: "\\\\server\\\u5171\u4eab\\linger-computer-daemon.exe",
+          rawPath: pathNodeBin,
+        }),
+      ).not.toThrow();
+      expect(isWindowsCliInstalled(dirNodeStatus)).toBe(true);
+    }
 
     // 4. P2-3: Temp/backup unlink EACCES must be surfaced (never silently swallowed)
     //    alongside the primary error and exact surviving file path.
@@ -1961,7 +1977,7 @@ describe("LocalVaultsBridge security and native interop", () => {
       // All 4 Tier 3 runtime resolution paths on real Windows 11 cmd.exe:
       // A: Bundled node.exe at ..\resources\runtime\bin\node.exe (uninjected, NOT on PATH)
       // B: PATH node.exe (uninjected, NO bundled node.exe)
-      // C: Bundled node.exe is a DIRECTORY -> `if not exist "...\NUL"` skips dir & uses PATH node.exe
+      // C: Bundled node.exe is a DIRECTORY -> `if not exist "...\"` skips dir & uses PATH node.exe
       // D: Explicit nodeExecutable (4-line LINGER_NODE template)
       const scenarios = [
         {
