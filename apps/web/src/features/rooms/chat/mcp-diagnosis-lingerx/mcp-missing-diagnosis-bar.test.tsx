@@ -2664,4 +2664,403 @@ describe("McpMissingDiagnosisBar", () => {
       vi.useRealTimers();
     }
   });
+
+  it("synchronizes current run timestamp before recovery eviction so healthy B@10:15 never erases active A updated 10:10 -> 10:20 in the same render (settled & pending) in StrictMode", async () => {
+    const degradedAEvents: readonly TeamHubRuntimePresentationEventRecord[] = [
+      {
+        event: {
+          mcp_diagnosis: {
+            retryable: true,
+            servers: [
+              {
+                display_name: "GitHub",
+                reason: "start_failed",
+                retryable: true,
+                server_id: "github",
+              },
+            ],
+            settings_route: "/settings/services#mcp",
+            status: "degraded",
+          },
+          status: "working",
+          type: "status.changed",
+        },
+        event_ordinal: "1",
+        segment_id: "seg_ts_a",
+      },
+    ];
+    const healthyBEvents: readonly TeamHubRuntimePresentationEventRecord[] = [
+      {
+        event: {
+          mcp_diagnosis: { retryable: false, servers: [], status: "healthy" },
+          status: "working",
+          type: "status.changed",
+        },
+        event_ordinal: "1",
+        segment_id: "seg_ts_b",
+      },
+    ];
+
+    for (const mode of ["settled", "pending"] as const) {
+      const queryClient = new QueryClient();
+      const runAAt1010 = makeRunStatus({
+        created_at: "2026-12-26T10:00:00Z",
+        id: "rs_ts_a",
+        room_id: "room_ts_sync",
+        run_id: "run_ts_a",
+        status: "active",
+        updated_at: "2026-12-26T10:10:00Z",
+      });
+      const runAAt1020 = makeRunStatus({
+        created_at: "2026-12-26T10:00:00Z",
+        id: "rs_ts_a",
+        room_id: "room_ts_sync",
+        run_id: "run_ts_a",
+        status: "active",
+        updated_at: "2026-12-26T10:20:00Z",
+      });
+      const healthyBAt1015 = makeRunStatus({
+        created_at: "2026-12-26T10:12:00Z",
+        id: "rs_ts_b",
+        room_id: "room_ts_sync",
+        run_id: "run_ts_b",
+        status: "completed",
+        updated_at: "2026-12-26T10:15:00Z",
+      });
+
+      let rejectPending!: (reason?: unknown) => void;
+      const redeliver =
+        mode === "settled"
+          ? vi.fn().mockRejectedValueOnce(
+              new TeamHubError({
+                code: "INTERNAL_ERROR",
+                message: "Fail A at 10:10",
+                status: 500,
+              }),
+            )
+          : vi.fn(
+              () =>
+                new Promise<void>((_resolve, reject) => {
+                  rejectPending = reject;
+                }),
+            );
+
+      const view = render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter>
+              <McpMissingDiagnosisHost
+                redeliverRoomRun={redeliver}
+                runStatuses={[runAAt1010]}
+                runtimePresentationEventsByRunStatusId={{
+                  rs_ts_a: degradedAEvents,
+                }}
+                tenantId="tenant_acme"
+              />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+      fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+      if (mode === "settled") {
+        await waitFor(() => {
+          expect(
+            screen.getByTestId("mcp-diagnosis-retry-error"),
+          ).toHaveTextContent("Something went wrong on the server. Try again.");
+        });
+      } else {
+        expect(screen.getByTestId("mcp-diagnosis-retry")).toBeDisabled();
+      }
+
+      // Single render: update A to 10:20 with identical diagnosis AND introduce healthy B@10:15!
+      view.rerender(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter>
+              <McpMissingDiagnosisHost
+                redeliverRoomRun={redeliver}
+                runStatuses={[healthyBAt1015, runAAt1020]}
+                runtimePresentationEventsByRunStatusId={{
+                  rs_ts_a: degradedAEvents,
+                  rs_ts_b: healthyBEvents,
+                }}
+                tenantId="tenant_acme"
+              />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+      if (mode === "pending") {
+        await act(async () => {
+          rejectPending(
+            new TeamHubError({
+              code: "INTERNAL_ERROR",
+              message: "Pending failure after 10:20 update",
+              status: 500,
+            }),
+          );
+          await Promise.resolve();
+        });
+      }
+
+      await waitFor(() => {
+        expect(
+          screen.getByTestId("mcp-diagnosis-retry-error"),
+        ).toHaveTextContent("Something went wrong on the server. Try again.");
+      });
+      view.unmount();
+    }
+  });
+
+  it("requires affirmative healthy-event evidence before a completed replacement run C supersedes omitted failing Run A across all 4 settled/pending x empty/omitted cases (with affirmative positive control) in StrictMode", async () => {
+    const degradedEvents = (
+      segId: string,
+    ): readonly TeamHubRuntimePresentationEventRecord[] => [
+      {
+        event: {
+          mcp_diagnosis: {
+            retryable: true,
+            servers: [
+              {
+                display_name: "GitHub",
+                reason: "timeout",
+                retryable: true,
+                server_id: "github",
+              },
+            ],
+            settings_route: "/settings/services#mcp",
+            status: "degraded",
+          },
+          status: "working",
+          type: "status.changed",
+        },
+        event_ordinal: "1",
+        segment_id: segId,
+      },
+    ];
+    const degradedAEvents = degradedEvents("seg_p23_a");
+    const degradedCEvents = degradedEvents("seg_p23_c");
+
+    const runCDegraded = makeRunStatus({
+      created_at: "2026-12-26T09:50:00Z",
+      id: "rs_p23_c",
+      room_id: "room_p23",
+      run_id: "run_p23_c",
+      status: "active",
+      updated_at: "2026-12-26T09:55:00Z",
+    });
+    const runAFailing = makeRunStatus({
+      created_at: "2026-12-26T10:00:00Z",
+      id: "rs_p23_a",
+      room_id: "room_p23",
+      run_id: "run_p23_a",
+      status: "active",
+      updated_at: "2026-12-26T10:01:00Z",
+    });
+    const runCCompletedLater = makeRunStatus({
+      created_at: "2026-12-26T09:50:00Z",
+      id: "rs_p23_c",
+      room_id: "room_p23",
+      run_id: "run_p23_c",
+      status: "completed",
+      updated_at: "2026-12-26T10:05:00Z",
+    });
+
+    // 4/4 negative cases: C transitions to completed with [] or omitted events while A is omitted -> MUST preserve A's feedback!
+    for (const mode of ["settled", "pending"] as const) {
+      for (const gapKind of ["empty-array", "omitted-key"] as const) {
+        const queryClient = new QueryClient();
+        let rejectPending!: (reason?: unknown) => void;
+        const redeliver =
+          mode === "settled"
+            ? vi.fn().mockRejectedValueOnce(
+                new TeamHubError({
+                  code: "INTERNAL_ERROR",
+                  message: "A settled failure",
+                  status: 500,
+                }),
+              )
+            : vi.fn(
+                () =>
+                  new Promise<void>((_resolve, reject) => {
+                    rejectPending = reject;
+                  }),
+              );
+
+        const view = render(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <MemoryRouter>
+                <McpMissingDiagnosisHost
+                  redeliverRoomRun={redeliver}
+                  runStatuses={[runCDegraded, runAFailing]}
+                  runtimePresentationEventsByRunStatusId={{
+                    rs_p23_a: degradedAEvents,
+                    rs_p23_c: degradedCEvents,
+                  }}
+                  tenantId="tenant_acme"
+                />
+              </MemoryRouter>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+
+        fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+        if (mode === "settled") {
+          await waitFor(() => {
+            expect(
+              screen.getByTestId("mcp-diagnosis-retry-error"),
+            ).toBeVisible();
+          });
+        } else {
+          expect(screen.getByTestId("mcp-diagnosis-retry")).toBeDisabled();
+        }
+
+        // Omit A while C transitions to completed with empty [] or omitted events!
+        const gapMap: Record<
+          string,
+          readonly TeamHubRuntimePresentationEventRecord[]
+        > = gapKind === "empty-array" ? { rs_p23_c: [] } : {};
+        view.rerender(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <MemoryRouter>
+                <McpMissingDiagnosisHost
+                  redeliverRoomRun={redeliver}
+                  runStatuses={[runCCompletedLater]}
+                  runtimePresentationEventsByRunStatusId={gapMap}
+                  tenantId="tenant_acme"
+                />
+              </MemoryRouter>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+        expect(screen.queryByTestId("mcp-missing-diagnosis-bar")).toBeNull();
+
+        if (mode === "pending") {
+          await act(async () => {
+            rejectPending(
+              new TeamHubError({
+                code: "INTERNAL_ERROR",
+                message: "A pending failure during gap",
+                status: 500,
+              }),
+            );
+            await Promise.resolve();
+          });
+        }
+
+        // Replay A -> BOTH settled and pending feedback MUST be preserved!
+        view.rerender(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <MemoryRouter>
+                <McpMissingDiagnosisHost
+                  redeliverRoomRun={redeliver}
+                  runStatuses={[runCDegraded, runAFailing]}
+                  runtimePresentationEventsByRunStatusId={{
+                    rs_p23_a: degradedAEvents,
+                    rs_p23_c: degradedCEvents,
+                  }}
+                  tenantId="tenant_acme"
+                />
+              </MemoryRouter>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+        await waitFor(() => {
+          expect(
+            screen.getByTestId("mcp-diagnosis-retry-error"),
+          ).toHaveTextContent("Something went wrong on the server. Try again.");
+        });
+        view.unmount();
+      }
+    }
+
+    // Positive control: when C has affirmative healthy-event evidence, A's stale failure IS suppressed!
+    {
+      const queryClient = new QueryClient();
+      const redeliver = vi.fn().mockRejectedValueOnce(
+        new TeamHubError({
+          code: "INTERNAL_ERROR",
+          message: "A failure before genuine recovery",
+          status: 500,
+        }),
+      );
+      const view = render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter>
+              <McpMissingDiagnosisHost
+                redeliverRoomRun={redeliver}
+                runStatuses={[runAFailing]}
+                runtimePresentationEventsByRunStatusId={{
+                  rs_p23_a: degradedAEvents,
+                }}
+                tenantId="tenant_acme"
+              />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+      await waitFor(() => {
+        expect(screen.getByTestId("mcp-diagnosis-retry-error")).toBeVisible();
+      });
+
+      view.rerender(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter>
+              <McpMissingDiagnosisHost
+                redeliverRoomRun={redeliver}
+                runStatuses={[runCCompletedLater]}
+                runtimePresentationEventsByRunStatusId={{
+                  rs_p23_c: [
+                    {
+                      event: {
+                        mcp_diagnosis: {
+                          retryable: false,
+                          servers: [],
+                          status: "healthy",
+                        },
+                        status: "working",
+                        type: "status.changed",
+                      },
+                      event_ordinal: "1",
+                      segment_id: "seg_p23_healthy",
+                    },
+                  ],
+                }}
+                tenantId="tenant_acme"
+              />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      expect(screen.queryByTestId("mcp-missing-diagnosis-bar")).toBeNull();
+
+      view.rerender(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter>
+              <McpMissingDiagnosisHost
+                redeliverRoomRun={redeliver}
+                runStatuses={[runAFailing]}
+                runtimePresentationEventsByRunStatusId={{
+                  rs_p23_a: degradedAEvents,
+                }}
+                tenantId="tenant_acme"
+              />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      expect(screen.getByTestId("mcp-missing-diagnosis-bar")).toBeVisible();
+      expect(screen.queryByTestId("mcp-diagnosis-retry-error")).toBeNull();
+      view.unmount();
+    }
+  });
 });

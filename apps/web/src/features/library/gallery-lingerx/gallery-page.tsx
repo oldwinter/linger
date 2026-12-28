@@ -797,7 +797,6 @@ export function LibraryGalleryView({
         targetTenantId: originTenantId,
       });
       if (!isStillOriginScope()) return;
-      dismissAllGalleryUndoToasts();
       setClearDialogSession((current) =>
         current.sessionKey === originSessionKey
           ? { open: false, sessionKey: originSessionKey }
@@ -838,7 +837,6 @@ export function LibraryGalleryView({
     }
   }, [
     clearMutation,
-    dismissAllGalleryUndoToasts,
     origin,
     queryClient,
     roomId,

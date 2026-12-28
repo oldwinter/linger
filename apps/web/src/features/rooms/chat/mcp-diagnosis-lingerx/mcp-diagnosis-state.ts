@@ -105,10 +105,17 @@ export interface ConfirmedMcpRunRecovery {
   readonly updatedAtMs: number;
 }
 
+export interface LiveMcpRunTimestamp {
+  readonly runId?: string;
+  readonly runStatusId: string;
+  readonly updatedAtMs: number;
+}
+
 export interface RoomMcpDiagnosisSelectionResult {
   readonly confirmedRecoveries: readonly ConfirmedMcpRunRecovery[];
   readonly diagnosis: ActiveRoomMcpDiagnosis | null;
   readonly hasConfirmedRecovery: boolean;
+  readonly liveRunTimestamps: readonly LiveMcpRunTimestamp[];
   readonly recoveredRunKeys: readonly string[];
 }
 
@@ -361,6 +368,7 @@ export function createRoomMcpDiagnosisSelector(): RoomMcpDiagnosisSelector {
         confirmedRecoveries: [],
         diagnosis: null,
         hasConfirmedRecovery: false,
+        liveRunTimestamps: [],
         recoveredRunKeys: [],
       };
     }
@@ -388,12 +396,13 @@ export function createRoomMcpDiagnosisSelector(): RoomMcpDiagnosisSelector {
       },
     );
 
-    // Associate confirmed healthy recovery strictly with runs that have
-    // affirmative recovery evidence (never treating a completed run with empty
-    // or missing events as self-recovered!), while also emitting bounded
-    // `(agentKey, roomKey, updatedAtMs)` descriptors so a newer healthy run
-    // supersedes older Retry entries even when those older runs are omitted
-    // from `runStatuses`.
+    // Associate confirmed healthy recovery STRICTLY with runs that carry
+    // affirmative healthy-event evidence (`mcp_diagnosis.status === "healthy"`
+    // or explicit non-degraded `stopped/completed` event) — NEVER allowing a
+    // completed run with empty `[]` or omitted events to confirm recovery over
+    // itself OR over another run's Retry entry. Also emit live run timestamps
+    // (0 extra event reads) so existing Retry entries refresh their timestamps
+    // before supersession checks.
     const orderedRuns = [...input.runStatuses].sort((left, right) => {
       const leftTime = parseTimestampMs(left.updated_at ?? left.created_at);
       const rightTime = parseTimestampMs(right.updated_at ?? right.created_at);
@@ -402,40 +411,43 @@ export function createRoomMcpDiagnosisSelector(): RoomMcpDiagnosisSelector {
     });
     const recoveredRunKeySet = new Set<string>();
     const confirmedRecoveries: ConfirmedMcpRunRecovery[] = [];
+    const liveRunTimestamps: LiveMcpRunTimestamp[] = [];
     const earlierRunsByAgent = new Map<string, TeamHubRunStatus[]>();
 
     for (const runStatus of orderedRuns) {
       const cached = perRunCache.get(runStatus.id);
       const agentId = runStatus.agent.id;
+      const updatedAtMs = parseTimestampMs(
+        runStatus.updated_at ?? runStatus.created_at,
+      );
+      liveRunTimestamps.push({
+        runId: runStatus.run_id,
+        runStatusId: runStatus.id,
+        updatedAtMs,
+      });
       const hasExplicitEventEvidence = Boolean(cached?.summary.runCleared);
-      const isCompletedWithoutDegraded =
-        runStatus.status === "completed" && !cached?.summary.runHasDegraded;
-      if (hasExplicitEventEvidence || isCompletedWithoutDegraded) {
+      if (hasExplicitEventEvidence) {
         const runRoomKey =
           (typeof runStatus.room_id === "string" && runStatus.room_id) ||
           effectiveRoomKey ||
           "";
         confirmedRecoveries.push({
           agentKey: agentId,
-          hasExplicitEventEvidence,
+          hasExplicitEventEvidence: true,
           roomKey: runRoomKey,
           runId: runStatus.run_id,
           runStatusId: runStatus.id,
-          updatedAtMs: parseTimestampMs(
-            runStatus.updated_at ?? runStatus.created_at,
-          ),
+          updatedAtMs,
         });
-        if (hasExplicitEventEvidence) {
-          if (runStatus.run_id) recoveredRunKeySet.add(runStatus.run_id);
-          if (runStatus.id) recoveredRunKeySet.add(runStatus.id);
-          const priorForAgent = earlierRunsByAgent.get(agentId);
-          if (priorForAgent) {
-            for (const earlier of priorForAgent) {
-              if (earlier.run_id) recoveredRunKeySet.add(earlier.run_id);
-              if (earlier.id) recoveredRunKeySet.add(earlier.id);
-            }
-            priorForAgent.length = 0;
+        if (runStatus.run_id) recoveredRunKeySet.add(runStatus.run_id);
+        if (runStatus.id) recoveredRunKeySet.add(runStatus.id);
+        const priorForAgent = earlierRunsByAgent.get(agentId);
+        if (priorForAgent) {
+          for (const earlier of priorForAgent) {
+            if (earlier.run_id) recoveredRunKeySet.add(earlier.run_id);
+            if (earlier.id) recoveredRunKeySet.add(earlier.id);
           }
+          priorForAgent.length = 0;
         }
       } else {
         let priorForAgent = earlierRunsByAgent.get(agentId);
@@ -459,6 +471,7 @@ export function createRoomMcpDiagnosisSelector(): RoomMcpDiagnosisSelector {
       diagnosis,
       hasConfirmedRecovery:
         diagnosis === null && confirmedRecoveries.length > 0,
+      liveRunTimestamps,
       recoveredRunKeys,
     };
   }
@@ -1046,9 +1059,30 @@ export function evictRecoveredMcpRetryEntries(
   tenantId: string,
   recoveredRunKeys: readonly string[],
   confirmedRecoveries: readonly ConfirmedMcpRunRecovery[] = [],
+  liveRunTimestamps: readonly LiveMcpRunTimestamp[] = [],
 ): void {
   const store = syncMcpRetryStoreAuth(owner);
   let changed = false;
+
+  // Synchronize live run timestamps BEFORE supersession comparisons so an
+  // active run updated in the same render (e.g. A@10:10 -> A@10:20 alongside
+  // healthy B@10:15) is never compared against its stale Retry timestamp.
+  for (const live of liveRunTimestamps) {
+    const keys = [
+      ...(live.runId ? [buildMcpRetryEntryKey(tenantId, live.runId)] : []),
+      buildMcpRetryEntryKey(tenantId, live.runStatusId),
+    ];
+    for (const key of keys) {
+      const entry = store.entries.get(key);
+      if (
+        entry &&
+        entry.authGeneration === store.authGeneration &&
+        live.updatedAtMs > entry.runUpdatedAtMs
+      ) {
+        entry.runUpdatedAtMs = live.updatedAtMs;
+      }
+    }
+  }
 
   const evictKey = (entryKey: string) => {
     const entry = store.entries.get(entryKey);
@@ -1068,32 +1102,24 @@ export function evictRecoveredMcpRetryEntries(
   }
 
   for (const recovery of confirmedRecoveries) {
+    // Require affirmative healthy-event evidence (`mcp_diagnosis.status ===
+    // "healthy"` or explicit non-degraded `stopped/completed` event) before
+    // evicting either this run itself OR superseding another run's Retry entry.
+    if (!recovery.hasExplicitEventEvidence) {
+      continue;
+    }
+
     const recRunIdKey = recovery.runId
       ? buildMcpRetryEntryKey(tenantId, recovery.runId)
       : null;
     const recStatusKey = buildMcpRetryEntryKey(tenantId, recovery.runStatusId);
 
-    // Self-recovery of a previously degraded run requires affirmative event
-    // evidence (`mcp_diagnosis.status === "healthy"` or explicit non-degraded
-    // `stopped/completed` event), NEVER transient `[]` or omitted events.
-    if (recovery.hasExplicitEventEvidence) {
-      if (recRunIdKey) evictKey(recRunIdKey);
-      evictKey(recStatusKey);
-    }
-
-    // If this recovery run itself has an existing Retry entry without explicit
-    // event evidence, it is a previously degraded completed run with a
-    // transient event gap—never let it supersede other runs either.
-    const selfHasRetryEntry =
-      (recRunIdKey !== null && store.entries.has(recRunIdKey)) ||
-      store.entries.has(recStatusKey);
-    if (!recovery.hasExplicitEventEvidence && selfHasRetryEntry) {
-      continue;
-    }
+    if (recRunIdKey) evictKey(recRunIdKey);
+    evictKey(recStatusKey);
 
     // Supersede older omitted (or present) Retry entries for the same
     // `(tenantId, roomKey, agentKey)` whose timestamp/ID precedes this newer
-    // confirmed healthy run.
+    // affirmatively confirmed healthy run.
     if (!recovery.roomKey || !recovery.agentKey) continue;
     for (const [entryKey, entry] of [...store.entries]) {
       if (entry.authGeneration !== store.authGeneration) continue;

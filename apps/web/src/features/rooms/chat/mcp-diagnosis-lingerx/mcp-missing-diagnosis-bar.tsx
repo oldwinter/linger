@@ -147,7 +147,12 @@ export function McpMissingDiagnosisHost({
       }),
     [roomId, runStatuses, runtimePresentationEventsByRunStatusId, selector],
   );
-  const { confirmedRecoveries, diagnosis, recoveredRunKeys } = selection;
+  const {
+    confirmedRecoveries,
+    diagnosis,
+    liveRunTimestamps,
+    recoveredRunKeys,
+  } = selection;
 
   const effectiveRoomKey =
     roomId ??
@@ -185,18 +190,10 @@ export function McpMissingDiagnosisHost({
   const currentRunStatusId = diagnosis?.retryRunStatusId;
   const currentRunUpdatedAtMs = diagnosis?.runUpdatedAtMs;
 
-  // Sync genuinely different non-null diagnosis transitions and evict settled
-  // failed entries immediately on confirmed healthy recovery (pure during
-  // render; committed in useLayoutEffect).
+  // Synchronize active diagnosis metadata FIRST so current run timestamps
+  // (e.g. A updated 10:10 -> 10:20 in the same render as older healthy B@10:15)
+  // are up-to-date before recovery eviction runs.
   useLayoutEffect(() => {
-    if (recoveredRunKeys.length > 0 || confirmedRecoveries.length > 0) {
-      evictRecoveredMcpRetryEntries(
-        storeOwner,
-        tenantId,
-        recoveredRunKeys,
-        confirmedRecoveries,
-      );
-    }
     if (currentSignature !== null && storeEntryKey !== null) {
       syncActiveMcpDiagnosisTransition(
         storeOwner,
@@ -211,6 +208,15 @@ export function McpMissingDiagnosisHost({
         },
       );
     }
+    if (recoveredRunKeys.length > 0 || confirmedRecoveries.length > 0) {
+      evictRecoveredMcpRetryEntries(
+        storeOwner,
+        tenantId,
+        recoveredRunKeys,
+        confirmedRecoveries,
+        liveRunTimestamps,
+      );
+    }
   }, [
     confirmedRecoveries,
     currentRunAgentId,
@@ -218,6 +224,7 @@ export function McpMissingDiagnosisHost({
     currentRunUpdatedAtMs,
     currentSignature,
     effectiveRoomKey,
+    liveRunTimestamps,
     recoveredRunKeys,
     storeEntryKey,
     storeOwner,

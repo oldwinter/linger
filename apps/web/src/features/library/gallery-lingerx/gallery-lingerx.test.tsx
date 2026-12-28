@@ -1,6 +1,10 @@
 // Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone, ref b2511c5411ecae7a0f8262b4f86868805a6c8c7c).
 
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  type InfiniteData,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import {
   act,
   fireEvent,
@@ -49,6 +53,7 @@ import {
   parseGalleryUrlState,
 } from "./gallery-url-state";
 import {
+  getGalleryActiveClearRefetchHashCountForTest,
   getGalleryCoordinatorCountForTest,
   getGalleryPendingReconcileCountForTest,
   getGalleryProtectedHashCountForTest,
@@ -144,11 +149,15 @@ function renderGallery(
   runtime: ReturnType<typeof createTestTeamHubRuntime>,
   initialPath = "/t/tenant-northstar/library?tab=gallery",
   tenantId = "tenant-northstar",
+  options?: { readonly gcTime?: number; readonly strictMode?: boolean },
 ) {
   const queryClient = new QueryClient({
     defaultOptions: {
       mutations: { retry: false },
-      queries: { retry: false },
+      queries: {
+        ...(options?.gcTime !== undefined ? { gcTime: options.gcTime } : {}),
+        retry: false,
+      },
     },
   });
   queryClient.setQueryData(
@@ -188,15 +197,30 @@ function renderGallery(
     { initialEntries: [initialPath] },
   );
 
-  const view = render(
+  const tree = (
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
         <RouterProvider router={router} />
         <ToastViewport />
       </TeamHubRuntimeProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
+  );
+  const view = render(
+    options?.strictMode ? <StrictMode>{tree}</StrictMode> : tree,
   );
   return { queryClient, router, view };
+}
+
+function renderGalleryInStrictMode(
+  runtime: ReturnType<typeof createTestTeamHubRuntime>,
+  initialPath = "/t/tenant-northstar/library?tab=gallery",
+  tenantId = "tenant-northstar",
+  options?: { readonly gcTime?: number },
+) {
+  return renderGallery(runtime, initialPath, tenantId, {
+    ...options,
+    strictMode: true,
+  });
 }
 
 describe("LibraryGalleryView", () => {
@@ -6029,7 +6053,7 @@ describe("LibraryGalleryView", () => {
           },
         );
 
-      const { view } = renderGallery(
+      const { view } = renderGalleryInStrictMode(
         runtime,
         "/t/tenant-northstar/library?tab=gallery&origin=all",
       );
@@ -6056,14 +6080,21 @@ describe("LibraryGalleryView", () => {
       fireEvent.click(within(card1).getByTestId("gallery-card-hide"));
       await waitFor(() => expect(hidden.has("ver-1")).toBe(true));
 
+      const expectedExactIds = uploadedItems
+        .filter((item) => item.document_version_id !== "ver-1")
+        .map((item) => item.document_version_id);
+
       // Release page 2 -> corrective GET is either held or rejected.
-      // ver-1 MUST NEVER reappear in the DOM in either case!
+      // Complete exact 32/32 ID set (including ver-31, excluding ver-1) and Hidden (3) MUST be preserved!
       resolveHeldPage2();
       if (correctiveOutcome === "held") {
         await waitFor(() => expect(resolveCorrectiveGet).toBeDefined());
         const idsWhileHeld = screen
           .getAllByTestId("gallery-card")
           .map((el) => el.getAttribute("data-gallery-version-id"));
+        expect(idsWhileHeld).toHaveLength(32);
+        expect([...idsWhileHeld].sort()).toEqual([...expectedExactIds].sort());
+        expect(idsWhileHeld).toContain("ver-31");
         expect(idsWhileHeld).not.toContain("ver-1");
         expect(screen.getByTestId("gallery-hidden-toggle")).toHaveTextContent(
           "Hidden (3)",
@@ -6074,7 +6105,7 @@ describe("LibraryGalleryView", () => {
             .getAllByTestId("gallery-card")
             .map((el) => el.getAttribute("data-gallery-version-id"));
           expect(idsFinal).toHaveLength(32);
-          expect(idsFinal).not.toContain("ver-1");
+          expect([...idsFinal].sort()).toEqual([...expectedExactIds].sort());
         });
       } else {
         expect(
@@ -6083,6 +6114,11 @@ describe("LibraryGalleryView", () => {
         const idsAfterReject = screen
           .getAllByTestId("gallery-card")
           .map((el) => el.getAttribute("data-gallery-version-id"));
+        expect(idsAfterReject).toHaveLength(32);
+        expect([...idsAfterReject].sort()).toEqual(
+          [...expectedExactIds].sort(),
+        );
+        expect(idsAfterReject).toContain("ver-31");
         expect(idsAfterReject).not.toContain("ver-1");
         expect(screen.getByTestId("gallery-hidden-toggle")).toHaveTextContent(
           "Hidden (3)",
@@ -6134,7 +6170,7 @@ describe("LibraryGalleryView", () => {
           return { hidden_count: 1 };
         });
 
-      const { queryClient, view } = renderGallery(
+      const { queryClient, view } = renderGalleryInStrictMode(
         runtime,
         "/t/tenant-northstar/library?tab=gallery&origin=all",
       );
@@ -6209,7 +6245,7 @@ describe("LibraryGalleryView", () => {
         return { hidden_count: 33 };
       });
 
-    const { view } = renderGallery(runtime);
+    const { view } = renderGalleryInStrictMode(runtime);
     // Load 30 of 33 on Generated AND 30 of 33 on All.
     expect(await screen.findAllByTestId("gallery-card")).toHaveLength(30);
     fireEvent.click(screen.getByRole("tab", { name: "All images" }));
@@ -6217,7 +6253,8 @@ describe("LibraryGalleryView", () => {
     fireEvent.click(screen.getByRole("tab", { name: "AI generated" }));
     expect(await screen.findAllByTestId("gallery-card")).toHaveLength(30);
 
-    // Clear all 33 while refresh GET rejects -> BOTH tabs MUST display Hidden (33), not Hidden (30)!
+    // Clear all 33 while refresh GET rejects -> BOTH tabs MUST display Hidden (33), not Hidden (30),
+    // and clear the phantom Shared Studio (3) conversation filter option!
     fireEvent.click(screen.getByTestId("gallery-clear-button"));
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(
@@ -6229,6 +6266,7 @@ describe("LibraryGalleryView", () => {
         "Hidden (33)",
       );
     });
+    expect(screen.queryByText("Shared Studio (3)")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("tab", { name: "All images" }));
     await waitFor(() => {
@@ -6236,6 +6274,7 @@ describe("LibraryGalleryView", () => {
         "Hidden (33)",
       );
     });
+    expect(screen.queryByText("Shared Studio (3)")).not.toBeInTheDocument();
     view.unmount();
     clearToasts();
   });
@@ -6386,6 +6425,396 @@ describe("LibraryGalleryView", () => {
           .getQueryCache()
           .find({ exact: true, queryKey: teamHubSessionQueryKey }),
       ).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves exact IDs and coherent first-page counts across offset and keyset pagination for both page-1 Hide A and page-2 Hide ver-33 during held and rejected corrective GETs (plus Undo) in StrictMode", async () => {
+    for (const paginationMode of ["offset", "keyset"] as const) {
+      for (const hideTarget of ["ver-1", "ver-33"] as const) {
+        for (const correctiveOutcome of ["held", "rejected"] as const) {
+          const runtime = createTestTeamHubRuntime();
+          const uploadedA = makeGalleryItem(1, {
+            filename: `coh-${paginationMode}-${hideTarget}-${correctiveOutcome}-a.png`,
+            origin: "uploaded",
+          });
+          const generatedB = makeGalleryItem(2, {
+            filename: `coh-${paginationMode}-${hideTarget}-${correctiveOutcome}-b.png`,
+            origin: "generated",
+          });
+          const generatedC = makeGalleryItem(3, {
+            filename: `coh-${paginationMode}-${hideTarget}-${correctiveOutcome}-c.png`,
+            origin: "generated",
+          });
+          const otherUploads = Array.from({ length: 30 }, (_, index) =>
+            makeGalleryItem(index + 4, {
+              filename: `coh-${paginationMode}-${hideTarget}-${correctiveOutcome}-${index + 4}.png`,
+              origin: "uploaded",
+            }),
+          );
+          const freshUploadU99 = makeGalleryItem(99, {
+            filename: `coh-${paginationMode}-${hideTarget}-${correctiveOutcome}-u99.png`,
+            origin: "uploaded",
+          });
+
+          const hidden = new Set<string>();
+          let clearCommitted = false;
+          let holdPostClearPage2 = false;
+          let resolvePostClearPage2!: () => void;
+          let holdCorrectiveGet = false;
+          let resolveCorrectiveGet: (() => void) | undefined;
+
+          const visiblePool = (origin: string) => {
+            const base = clearCommitted
+              ? [uploadedA, ...otherUploads, freshUploadU99]
+              : [uploadedA, generatedB, generatedC, ...otherUploads];
+            return base.filter(
+              (item) =>
+                !hidden.has(item.document_version_id) &&
+                (origin === "all" || item.origin === origin),
+            );
+          };
+
+          runtime.server
+            .on(
+              "GET",
+              "/v0/tenants/{tenantId}/library/gallery",
+              async ({ query }) => {
+                const origin = query.get("origin") ?? "generated";
+                const cursor = query.get("cursor");
+                if (origin === "all" && cursor && holdPostClearPage2) {
+                  holdPostClearPage2 = false;
+                  await new Promise<void>((resolve) => {
+                    resolvePostClearPage2 = resolve;
+                  });
+                }
+                if (origin === "all" && !cursor && holdCorrectiveGet) {
+                  holdCorrectiveGet = false;
+                  if (correctiveOutcome === "rejected") {
+                    return teamHubErrorResponse(
+                      500,
+                      "INTERNAL_ERROR",
+                      "Corrective GET rejected",
+                    );
+                  }
+                  await new Promise<void>((resolve) => {
+                    resolveCorrectiveGet = resolve;
+                  });
+                }
+                const visible = visiblePool(origin);
+                let start = 0;
+                if (cursor) {
+                  if (paginationMode === "offset") {
+                    start = Number(cursor.replace("off:", ""));
+                  } else {
+                    const idx = visible.findIndex(
+                      (item) =>
+                        item.document_version_id ===
+                        cursor.replace("after:", ""),
+                    );
+                    start = idx >= 0 ? idx + 1 : visible.length;
+                  }
+                }
+                const slice = visible.slice(start, start + 30);
+                const hasMore = start + 30 < visible.length;
+                const nextCursor = hasMore
+                  ? paginationMode === "offset"
+                    ? `off:${start + 30}`
+                    : `after:${slice[slice.length - 1]!.document_version_id}`
+                  : undefined;
+                return {
+                  hidden_count: hidden.size,
+                  items: slice,
+                  page: {
+                    has_more: hasMore,
+                    ...(nextCursor ? { next_cursor: nextCursor } : {}),
+                  },
+                  rooms:
+                    visible.length > 0
+                      ? [
+                          {
+                            id: "room-studio",
+                            image_count: visible.length,
+                            name: "Shared Studio",
+                          },
+                        ]
+                      : [],
+                  total_count: visible.length,
+                };
+              },
+            )
+            .on("POST", "/v0/tenants/{tenantId}/library/gallery/clear", () => {
+              clearCommitted = true;
+              hidden.add("ver-2");
+              hidden.add("ver-3");
+              holdPostClearPage2 = true;
+              return { hidden_count: 2 };
+            })
+            .on(
+              "DELETE",
+              "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+              ({ params }) => {
+                hidden.add(params.documentVersionId!);
+                holdCorrectiveGet = true;
+                return { hidden_count: hidden.size };
+              },
+            )
+            .on(
+              "POST",
+              "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore",
+              ({ params }) => {
+                hidden.delete(params.documentVersionId!);
+                return {
+                  document_version_id: params.documentVersionId!,
+                  restored: true,
+                };
+              },
+            );
+
+          const { view } = renderGalleryInStrictMode(
+            runtime,
+            "/t/tenant-northstar/library?tab=gallery&origin=all",
+          );
+          expect(await screen.findAllByTestId("gallery-card")).toHaveLength(30);
+          fireEvent.click(screen.getByTestId("gallery-load-more-button"));
+          await waitFor(() => {
+            expect(screen.getAllByTestId("gallery-card")).toHaveLength(33);
+          });
+
+          fireEvent.click(screen.getByRole("tab", { name: "AI generated" }));
+          expect(await screen.findAllByTestId("gallery-card")).toHaveLength(2);
+          fireEvent.click(screen.getByTestId("gallery-clear-button"));
+          const dialog = await screen.findByRole("dialog");
+          fireEvent.click(
+            within(dialog).getByRole("button", { name: /Clear gallery/i }),
+          );
+
+          fireEvent.click(screen.getByRole("tab", { name: "All images" }));
+          await waitFor(() => expect(resolvePostClearPage2).toBeDefined());
+
+          const targetCard = screen
+            .getAllByTestId("gallery-card")
+            .find(
+              (el) => el.getAttribute("data-gallery-version-id") === hideTarget,
+            )!;
+          fireEvent.click(within(targetCard).getByTestId("gallery-card-hide"));
+          const undoBtn = await screen.findByRole("button", { name: "Undo" });
+          expect(hidden.has(hideTarget)).toBe(true);
+
+          const expectedIds = [uploadedA, ...otherUploads, freshUploadU99]
+            .filter((item) => item.document_version_id !== hideTarget)
+            .map((item) => item.document_version_id);
+
+          resolvePostClearPage2();
+          if (correctiveOutcome === "held") {
+            await waitFor(() => expect(resolveCorrectiveGet).toBeDefined());
+          } else {
+            expect(
+              await screen.findByTestId("gallery-refresh-error"),
+            ).toBeVisible();
+          }
+
+          // Complete exact 31/31 ID set AND coherent 31 images / Hidden (3) MUST hold
+          // during held corrective GET AND after rejected corrective GET!
+          const actualIds = screen
+            .getAllByTestId("gallery-card")
+            .map((el) => el.getAttribute("data-gallery-version-id"));
+          expect(actualIds).toHaveLength(31);
+          expect([...actualIds].sort()).toEqual([...expectedIds].sort());
+          expect(actualIds).not.toContain(hideTarget);
+          expect(actualIds).toContain("ver-99");
+          expect(screen.getByTestId("gallery-hidden-toggle")).toHaveTextContent(
+            "Hidden (3)",
+          );
+          if (correctiveOutcome === "held") {
+            expect(screen.getByTestId("gallery-total-count")).toHaveTextContent(
+              "31 images",
+            );
+          }
+
+          // Undo restores the hidden item cleanly back to exact 32/32 and Hidden (2)!
+          fireEvent.click(undoBtn);
+          resolveCorrectiveGet?.();
+          const expectedRestoredIds = [
+            uploadedA,
+            ...otherUploads,
+            freshUploadU99,
+          ].map((item) => item.document_version_id);
+          await waitFor(() => {
+            const restoredIds = screen
+              .getAllByTestId("gallery-card")
+              .map((el) => el.getAttribute("data-gallery-version-id"));
+            expect(restoredIds).toHaveLength(32);
+            expect([...restoredIds].sort()).toEqual(
+              [...expectedRestoredIds].sort(),
+            );
+            expect(
+              screen.getByTestId("gallery-hidden-toggle"),
+            ).toHaveTextContent("Hidden (2)");
+          });
+
+          view.unmount();
+          clearToasts();
+        }
+      }
+    }
+  });
+
+  it("reconciles unloaded Clear totals, pagination, and room filter counts even when pre-commit GETs complete while Clear POST is held in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const all33: TeamHubLibraryGalleryItem[] = Array.from(
+      { length: 33 },
+      (_, i) =>
+        makeGalleryItem(i + 1, {
+          filename: `precommit-${i + 1}.png`,
+          origin: "generated",
+        }),
+    );
+    let clearCommitted = false;
+    let resolveClearPost!: () => void;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", () => {
+        if (clearCommitted) {
+          return teamHubErrorResponse(
+            500,
+            "INTERNAL_ERROR",
+            "Authoritative post-Clear GET failed",
+          );
+        }
+        return {
+          hidden_count: 0,
+          items: all33.slice(0, 30),
+          page: { has_more: true, next_cursor: "off:30" },
+          rooms: [
+            { id: "room-studio", image_count: 33, name: "Shared Studio" },
+          ],
+          total_count: 33,
+        };
+      })
+      .on("POST", "/v0/tenants/{tenantId}/library/gallery/clear", async () => {
+        await new Promise<void>((resolve) => {
+          resolveClearPost = resolve;
+        });
+        clearCommitted = true;
+        return { hidden_count: 33 };
+      });
+
+    const { queryClient, view } = renderGalleryInStrictMode(runtime);
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(30);
+    fireEvent.click(screen.getByRole("tab", { name: "All images" }));
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(30);
+    fireEvent.click(screen.getByRole("tab", { name: "AI generated" }));
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(30);
+
+    // 1. Start Clear POST and hold it before server commits.
+    fireEvent.click(screen.getByTestId("gallery-clear-button"));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Clear gallery/i }),
+    );
+    await waitFor(() => expect(resolveClearPost).toBeDefined());
+
+    // 2. Refetch BOTH tabs BEFORE server commits Clear (pre-commit GETs complete while Clear POST is held!).
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: libraryGalleryTenantQueryKey("tenant-northstar"),
+        type: "all",
+      });
+    });
+
+    // 3. Complete Clear POST while authoritative post-Clear GETs reject ->
+    //    BOTH tabs MUST reconcile to Hidden (33), total_count=0, has_more=false, and 0 phantom Shared Studio (3)!
+    resolveClearPost();
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(screen.getByTestId("gallery-hidden-toggle")).toHaveTextContent(
+        "Hidden (33)",
+      );
+    });
+    expect(screen.queryByText("Shared Studio (3)")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("gallery-load-more-button")).toBeNull();
+
+    fireEvent.click(screen.getByRole("tab", { name: "All images" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("gallery-hidden-toggle")).toHaveTextContent(
+        "Hidden (33)",
+      );
+    });
+    expect(screen.queryByText("Shared Studio (3)")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("gallery-load-more-button")).toBeNull();
+
+    for (const [, data] of queryClient.getQueriesData<
+      InfiniteData<TeamHubLibraryGalleryPage>
+    >({ queryKey: libraryGalleryTenantQueryKey("tenant-northstar") })) {
+      const page0 = data?.pages[0];
+      expect(page0?.hidden_count).toBe(33);
+      expect(page0?.total_count).toBe(0);
+      expect(page0?.page.has_more).toBe(false);
+      expect(page0?.rooms).toEqual([]);
+    }
+
+    view.unmount();
+    clearToasts();
+  });
+
+  it("retains 0 orphaned fetch-tracking hashes after visiting 80 distinct searches and expiring inactive queries while mounted in StrictMode", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    try {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/library/gallery",
+        ({ query }) => {
+          const q = query.get("q") ?? "initial";
+          return {
+            hidden_count: 0,
+            items: [makeGalleryItem(1, { filename: `search-${q}.png` })],
+            page: { has_more: false },
+            rooms: [
+              { id: "room-studio", image_count: 1, name: "Shared Studio" },
+            ],
+            total_count: 1,
+          };
+        },
+      );
+
+      const { queryClient, router, view } = renderGalleryInStrictMode(
+        runtime,
+        "/t/tenant-northstar/library?tab=gallery",
+        "tenant-northstar",
+        { gcTime: 1_000 },
+      );
+
+      for (let i = 0; i < 4; i += 1) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+
+      for (let i = 1; i <= 80; i += 1) {
+        await act(async () => {
+          await router.navigate(
+            `/t/tenant-northstar/library?tab=gallery&q=term-${i}`,
+          );
+          await Promise.resolve();
+        });
+      }
+
+      // Let all inactive search queries expire while Gallery stays mounted!
+      act(() => {
+        vi.advanceTimersByTime(2_000);
+      });
+
+      const liveGalleryQueries = queryClient.getQueryCache().findAll({
+        queryKey: libraryGalleryTenantQueryKey("tenant-northstar"),
+      });
+      expect(liveGalleryQueries).toHaveLength(1);
+      expect(getGalleryActiveClearRefetchHashCountForTest(queryClient)).toBe(0);
+
+      view.unmount();
+      clearToasts();
     } finally {
       vi.useRealTimers();
     }
