@@ -110,28 +110,26 @@ function resolveDirectoryRewritePrefix(
 function parseValidatedBaseContext(
   rawHref: string | undefined,
 ): ValidatedBaseContext | null {
-  if (!rawHref) return null;
-  const trimmed = rawHref.trim();
   if (
-    !trimmed ||
-    hasUnsafeBaseHrefChars(trimmed) ||
-    hasEncodedTraversalOrBackslash(trimmed)
+    !rawHref ||
+    hasUnsafeBaseHrefChars(rawHref) ||
+    hasEncodedTraversalOrBackslash(rawHref)
   ) {
     return null;
   }
 
   let parsed: URL;
   try {
-    if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    if (rawHref.startsWith("/") && !rawHref.startsWith("//")) {
       if (
         typeof window === "undefined" ||
         typeof window.location?.href !== "string"
       ) {
         return null;
       }
-      parsed = new URL(trimmed, window.location.href);
+      parsed = new URL(rawHref, window.location.href);
     } else {
-      parsed = new URL(trimmed);
+      parsed = new URL(rawHref);
     }
   } catch {
     return null;

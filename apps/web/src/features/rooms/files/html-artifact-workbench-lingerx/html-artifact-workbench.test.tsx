@@ -747,13 +747,17 @@ describe("html-sandbox-bridge", () => {
     const probeHtml =
       '<img alt="Local" src="./a.png"><img alt="Escape" src="../../api/v1/secret">';
 
-    // P1-1: Malformed preview-session / credentialed / delimiter-bearing baseHref values fail closed completely.
+    // P1-1 + P3-1: Malformed preview-session / credentialed / delimiter-bearing / leading-or-trailing whitespace baseHref values fail closed completely.
     const malformedBases = [
       "http://127.0.0.1:8080/v0/document-previews/tok;evil/index.html",
       "/v0/document-previews/..%2fadmin/index.html",
       "http://user:pass@localhost:8080/v0/document-previews/tok/index.html",
       "http://127.0.0.1:8080/v0/document-previews/tok,evil/index.html",
       "http://127.0.0.1:8080/v0/document-previews/tok evil/index.html",
+      " https://127.0.0.1:8089/v0/document-previews/tok/index.html",
+      "https://127.0.0.1:8089/v0/document-previews/tok/index.html ",
+      " http://127.0.0.1:8080/v0/document-previews/tok/index.html",
+      "http://127.0.0.1:8080/v0/document-previews/tok/index.html\t",
     ];
     for (const badBase of malformedBases) {
       const csp = buildWorkbenchSandboxCsp(badBase);
@@ -2063,7 +2067,16 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
         account: { id: "acct-p24" },
       });
       const renderTree = (
-        modalVariant: "none" | "role-only" | "aria-modal-only",
+        modalVariant:
+          | "none"
+          | "role-only"
+          | "aria-modal-only"
+          | "open-native-dialog"
+          | "closed-native-dialog"
+          | "hidden-display-none"
+          | "hidden-ancestor-display-none"
+          | "hidden-visibility"
+          | "hidden-aria",
       ) => (
         <StrictMode>
           <QueryClientProvider client={queryClient}>
@@ -2079,6 +2092,42 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
             ) : modalVariant === "aria-modal-only" ? (
               <div aria-modal="true" data-testid="aria-modal-only-dialog">
                 Aria Modal Only Dialog
+              </div>
+            ) : modalVariant === "open-native-dialog" ? (
+              <dialog data-testid="open-native-dialog" open>
+                Open Native Dialog
+              </dialog>
+            ) : modalVariant === "closed-native-dialog" ? (
+              <dialog aria-modal="true" data-testid="closed-native-dialog">
+                Closed Native Dialog
+              </dialog>
+            ) : modalVariant === "hidden-display-none" ? (
+              <div
+                data-testid="hidden-display-none"
+                role="dialog"
+                style={{ display: "none" }}
+              >
+                Hidden Display None Dialog
+              </div>
+            ) : modalVariant === "hidden-ancestor-display-none" ? (
+              <div style={{ display: "none" }}>
+                <div aria-modal="true" role="dialog">
+                  Hidden Ancestor Dialog
+                </div>
+              </div>
+            ) : modalVariant === "hidden-visibility" ? (
+              <div
+                aria-modal="true"
+                role="dialog"
+                style={{ visibility: "hidden" }}
+              >
+                Hidden Visibility Dialog
+              </div>
+            ) : modalVariant === "hidden-aria" ? (
+              <div aria-hidden="true">
+                <div aria-modal="true" role="dialog">
+                  Aria Hidden Ancestor Dialog
+                </div>
               </div>
             ) : null}
           </QueryClientProvider>
@@ -2097,46 +2146,53 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
         "annotate",
       );
 
-      // P2-4: Foreground <div role="dialog"> without aria-modal="true" receives Escape unintercepted.
-      const escRoleOnly = new KeyboardEvent("keydown", {
-        bubbles: true,
-        cancelable: true,
-        key: "Escape",
-      });
-      act(() => {
-        window.dispatchEvent(escRoleOnly);
-      });
-      expect(escRoleOnly.defaultPrevented).toBe(false);
-      expect(outerEscHandler).toHaveBeenCalledTimes(1);
-      expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
-        "data-html-workbench-mode",
-        "annotate",
-      );
+      // P2-4: Visible foreground <div role="dialog">, <div aria-modal="true">, and <dialog open>
+      // all receive Escape unintercepted while workbench stays in Annotate mode.
+      for (const visibleVariant of [
+        "role-only",
+        "aria-modal-only",
+        "open-native-dialog",
+      ] as const) {
+        rerender(renderTree(visibleVariant));
+        const prevCalls = outerEscHandler.mock.calls.length;
+        const escEv = new KeyboardEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          key: "Escape",
+        });
+        act(() => {
+          window.dispatchEvent(escEv);
+        });
+        expect(escEv.defaultPrevented).toBe(false);
+        expect(outerEscHandler).toHaveBeenCalledTimes(prevCalls + 1);
+        expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+          "data-html-workbench-mode",
+          "annotate",
+        );
+      }
 
-      // P2-4: Foreground <div aria-modal="true"> without role="dialog" receives Escape unintercepted.
-      rerender(renderTree("aria-modal-only"));
-      const escAriaOnly = new KeyboardEvent("keydown", {
-        bubbles: true,
-        cancelable: true,
-        key: "Escape",
-      });
-      act(() => {
-        window.dispatchEvent(escAriaOnly);
-      });
-      expect(escAriaOnly.defaultPrevented).toBe(false);
-      expect(outerEscHandler).toHaveBeenCalledTimes(2);
-      expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
-        "data-html-workbench-mode",
-        "annotate",
-      );
-
-      // With no foreground modal open, Escape exits Annotate mode normally.
-      rerender(renderTree("none"));
-      fireEvent.keyDown(document.body, { key: "Escape", keyCode: 27 });
-      expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
-        "data-html-workbench-mode",
-        "view",
-      );
+      // R5 P2-1: Closed native <dialog aria-modal="true"> and hidden dialogs (display:none,
+      // hidden ancestor, visibility:hidden, aria-hidden="true") MUST NOT block Escape from exiting Annotate.
+      for (const inactiveVariant of [
+        "closed-native-dialog",
+        "hidden-display-none",
+        "hidden-ancestor-display-none",
+        "hidden-visibility",
+        "hidden-aria",
+        "none",
+      ] as const) {
+        rerender(renderTree(inactiveVariant));
+        fireEvent.click(screen.getByTestId("html-workbench-mode-annotate"));
+        expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+          "data-html-workbench-mode",
+          "annotate",
+        );
+        fireEvent.keyDown(document.body, { key: "Escape", keyCode: 27 });
+        expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+          "data-html-workbench-mode",
+          "view",
+        );
+      }
 
       // P3-2: Transient throw during pin ID allocation unlocks committingPinRef so retry succeeds,
       // while rapid double-click on the succeeding save still deduplicates to strictly 1 pin.

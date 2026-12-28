@@ -43,7 +43,6 @@ import type { TeamHubCurrentIdentity } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
-import { hasOpenModalDialog } from "@/lib/modal-presence";
 
 import { verifyArtifactDownloadIntegrity } from "../artifact-download-integrity";
 import { formatSafePreviewLoadError } from "../artifact-preview-loader";
@@ -572,28 +571,37 @@ const FOREGROUND_MODAL_SELECTOR =
 function isVisibleModalElement(element: Element): boolean {
   if (!element.isConnected) return false;
   if (element instanceof HTMLElement && element.hidden) return false;
-  if (element.closest("[hidden], [aria-hidden='true']")) return false;
+  if (element.closest("[hidden], [aria-hidden='true'], [inert]")) return false;
+  if (
+    typeof window !== "undefined" &&
+    typeof window.getComputedStyle === "function"
+  ) {
+    let cur: Element | null = element;
+    while (cur && cur instanceof HTMLElement) {
+      const cs = window.getComputedStyle(cur);
+      if (
+        cs.display === "none" ||
+        cs.visibility === "hidden" ||
+        cs.visibility === "collapse"
+      ) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+  }
   return true;
 }
 
 function hasForegroundModalDialog(workbenchRoot: HTMLElement | null): boolean {
   if (typeof document === "undefined") return false;
-  if (hasOpenModalDialog()) {
-    const candidates = document.querySelectorAll(FOREGROUND_MODAL_SELECTOR);
-    for (const el of candidates) {
-      if (!isVisibleModalElement(el)) continue;
-      if (workbenchRoot && el.contains(workbenchRoot)) continue;
-      return true;
-    }
-    return false;
-  }
   const candidates = document.querySelectorAll(FOREGROUND_MODAL_SELECTOR);
   for (const el of candidates) {
-    if (!isVisibleModalElement(el)) continue;
-    if (el.tagName === "DIALOG" && el.getAttribute("role") === "group") {
-      continue;
+    if (el.tagName === "DIALOG") {
+      if (!el.hasAttribute("open")) continue;
+      if (el.getAttribute("role") === "group") continue;
     }
     if (workbenchRoot && el.contains(workbenchRoot)) continue;
+    if (!isVisibleModalElement(el)) continue;
     return true;
   }
   return false;
