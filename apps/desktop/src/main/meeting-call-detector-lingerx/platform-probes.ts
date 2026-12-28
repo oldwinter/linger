@@ -32,7 +32,6 @@ export const DEFAULT_PROBE_EXIT_WAIT_MS = 1_000;
 export const DEFAULT_WIN32_TREE_KILL_TIMEOUT_MS = 1_500;
 const MAX_PROBE_OUTPUT_BYTES = 256 * 1024;
 const MAX_DND_FILE_BYTES = 128 * 1024;
-const MAX_DIAGNOSTIC_SNIPPET_CHARS = 512;
 
 export class CallProbeAbortedError extends Error {
   constructor(message = "Meeting call probe was aborted.") {
@@ -606,12 +605,58 @@ export function parseMacDndAssertions(rawJson: string): boolean {
   }
 }
 
-function truncateDiagnosticSnippet(raw: string): string {
-  const collapsed = raw.replace(/\s+/gu, " ").trim();
-  if (collapsed.length <= MAX_DIAGNOSTIC_SNIPPET_CHARS) {
-    return collapsed;
+export type WindowsProbeFailureReason =
+  | "exit_nonzero"
+  | "empty_stdout"
+  | "invalid_json"
+  | "spawn_error"
+  | "timeout";
+
+// Strictly allowlisted .NET / PowerShell exception type tokens ordered from
+// most specific to most general. Diagnostic logs only ever emit a compile-time
+// literal from this list (or "unknown") — never free-form stderr/stdout text.
+const ALLOWLISTED_POWERSHELL_ERROR_CLASSES = [
+  "ArgumentNullException",
+  "ArgumentException",
+  "UnauthorizedAccessException",
+  "PSSecurityException",
+  "SecurityException",
+  "CommandNotFoundException",
+  "IncompleteParseException",
+  "ParseException",
+  "ItemNotFoundException",
+  "PropertyNotFoundException",
+  "InvalidOperationException",
+  "TimeoutException",
+  "OutOfMemoryException",
+  "Win32Exception",
+  "IOException",
+  "MethodInvocationException",
+  "RuntimeException",
+] as const;
+
+export type WindowsProbeErrorClass =
+  | (typeof ALLOWLISTED_POWERSHELL_ERROR_CLASSES)[number]
+  | "unknown";
+
+const ALLOWLISTED_ERROR_CLASS_PATTERNS: ReadonlyArray<{
+  readonly token: (typeof ALLOWLISTED_POWERSHELL_ERROR_CLASSES)[number];
+  readonly pattern: RegExp;
+}> = ALLOWLISTED_POWERSHELL_ERROR_CLASSES.map((token) => ({
+  token,
+  pattern: new RegExp(`(?:^|[^A-Za-z0-9_])${token}(?:$|[^A-Za-z0-9_])`),
+}));
+
+export function classifyWindowsProbeErrorClass(
+  stderr: string,
+): WindowsProbeErrorClass {
+  if (!stderr) return "unknown";
+  for (const entry of ALLOWLISTED_ERROR_CLASS_PATTERNS) {
+    if (entry.pattern.test(stderr)) {
+      return entry.token;
+    }
   }
-  return `${collapsed.slice(0, MAX_DIAGNOSTIC_SNIPPET_CHARS - 3)}...`;
+  return "unknown";
 }
 
 type ParsedWindowsCallProbe =
@@ -821,6 +866,40 @@ const MAC_RUNNING_APPS_JXA = [
   "JSON.stringify(out);",
 ].join(" ");
 
+// High-confidence packaged MSIX/UWP package-name -> normalized process-name
+// allowlist used ONLY when a running process's `.Path` is unreadable (e.g.
+// elevated/PPL). Short/generic single-token PFNs (e.g. `teams_...`, `app_...`,
+// `chat_...`, `meet_...`) are intentionally excluded so unrelated pathless
+// processes can never cause false-positive active-call detection.
+export const WINDOWS_PACKAGED_PATHLESS_ALLOWLIST: Readonly<
+  Record<string, readonly string[]>
+> = {
+  msteams: ["msteams"],
+  microsoftteams: ["msteams", "microsoftteams"],
+  "microsoft.teams": ["msteams", "microsoftteams"],
+  "zoomvideocommunications.zoomworkplace": ["zoom", "zoomworkplace"],
+  "zoom.workplace": ["zoom", "zoomworkplace"],
+  "zoomvideocommunications.zoommeetings": ["zoom", "zoommeetings"],
+  ciscowebexmeetings: ["webex", "ciscowebexstart", "ciscocollabhost"],
+  "cisco.webex": ["webex", "ciscowebexstart", "ciscocollabhost"],
+  webex: ["webex", "ciscowebexstart", "ciscocollabhost"],
+  "91750d7e.slack": ["slack"],
+  "com.slack.slack": ["slack"],
+  "microsoft.skypeapp": ["skype", "skypeapp"],
+};
+
+const WINDOWS_PATHLESS_DOTTED_PACKAGE_PATTERN =
+  "^[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+$";
+const WINDOWS_PATHLESS_MIN_NORM_LENGTH = 10;
+const WINDOWS_PATHLESS_GENERIC_LEAF_PATTERN =
+  "^(application|background|backgroundhost|backgroundtask|runtimebroker|servicehost|desktopapp|clientapp|helperapp|launcherapp|messenger|connector|framework|extension|component)$";
+
+const WINDOWS_KNOWN_PACKAGED_PROC_MAP_PS = Object.entries(
+  WINDOWS_PACKAGED_PATHLESS_ALLOWLIST,
+)
+  .map(([pkg, procs]) => `'${pkg}' = '${procs.join(",")}'`)
+  .join("; ");
+
 // Read-only Windows PowerShell 5.1-safe query of CapabilityAccessManager
 // microphone consent store (LastUsedTimeStop == 0 indicates an active mic
 // consumer) plus live process confirmation for BOTH NonPackaged Win32 apps and
@@ -838,9 +917,9 @@ const MAC_RUNNING_APPS_JXA = [
 // - NEVER opens any audio device or capture stream.
 export const WINDOWS_CALL_PROBE_PS = [
   "$base = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone';",
+  "function Has-Prop($o, [string]$n) { return ($null -ne $o -and $null -ne $o.PSObject.Properties[$n]) };",
   "$script:candidates = New-Object System.Collections.Generic.List[object];",
   "function Collect-MicCandidates([string]$root, [bool]$nonPackaged) {",
-  "  if (-not (Test-Path -LiteralPath $root -ErrorAction SilentlyContinue)) { return };",
   "  $children = Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue;",
   "  if ($null -eq $children) { return };",
   "  foreach ($child in $children) {",
@@ -848,13 +927,11 @@ export const WINDOWS_CALL_PROBE_PS = [
   "    if (-not $rawKey -or -not $child.PSPath) { continue };",
   "    if (-not $nonPackaged -and $rawKey -eq 'NonPackaged') { continue };",
   "    $props = Get-ItemProperty -LiteralPath $child.PSPath -ErrorAction SilentlyContinue;",
-  "    if ($null -eq $props) { continue };",
-  "    if ($null -eq $props.PSObject.Properties['LastUsedTimeStart']) { continue };",
-  "    $start = [int64]0;",
-  "    $stop = [int64]-1;",
+  "    if (-not (Has-Prop $props 'LastUsedTimeStart')) { continue };",
+  "    $start = [int64]0; $stop = [int64]-1;",
   "    try {",
   "      $start = [int64]$props.LastUsedTimeStart;",
-  "      if ($null -ne $props.PSObject.Properties['LastUsedTimeStop']) { $stop = [int64]$props.LastUsedTimeStop } else { $stop = [int64]0 }",
+  "      if (Has-Prop $props 'LastUsedTimeStop') { $stop = [int64]$props.LastUsedTimeStop } else { $stop = [int64]0 }",
   "    } catch { continue };",
   "    if ($start -gt 0 -and $stop -eq 0) {",
   "      $cand = [PSCustomObject]@{ rawKey = $rawKey; nonPackaged = $nonPackaged };",
@@ -868,35 +945,29 @@ export const WINDOWS_CALL_PROBE_PS = [
   "if ($script:candidates.Count -gt 0) {",
   "  $hasPackaged = $false;",
   "  foreach ($c in $script:candidates) { if (-not $c.nonPackaged) { $hasPackaged = $true; break } };",
-  "  $runningByName = @{};",
+  "  $byName = @{};",
   "  $userProcs = New-Object System.Collections.Generic.List[object];",
-  "  $curSession = [int]0;",
-  "  try { $curSession = [System.Diagnostics.Process]::GetCurrentProcess().SessionId } catch { $curSession = 0 };",
+  "  $curSid = [int]0;",
+  "  try { $curSid = [System.Diagnostics.Process]::GetCurrentProcess().SessionId } catch {};",
   "  $rawProcs = Get-Process -ErrorAction SilentlyContinue;",
   "  if ($null -ne $rawProcs) {",
   "    foreach ($p in $rawProcs) {",
-  "      $pName = '';",
-  "      try { $pName = [string]$p.ProcessName } catch { $pName = '' };",
+  "      $pName = ''; try { $pName = [string]$p.ProcessName } catch {};",
   "      if (-not $pName) { continue };",
-  "      $pSid = [int]-1;",
-  "      try { $pSid = [int]$p.SessionId } catch { $pSid = -1 };",
-  "      $inUserSession = ($curSession -eq 0 -or $pSid -eq $curSession -or $pSid -lt 0);",
-  "      if (-not $inUserSession) { continue };",
-  "      $wt = '';",
-  "      try { $wt = [string]$p.MainWindowTitle } catch { $wt = '' };",
+  "      $pSid = [int]-1; try { $pSid = [int]$p.SessionId } catch {};",
+  "      if ($curSid -ne 0 -and $pSid -ge 0 -and $pSid -ne $curSid) { continue };",
+  "      $wt = ''; try { $wt = [string]$p.MainWindowTitle } catch {};",
   "      $pPath = '';",
-  "      if ($hasPackaged) {",
-  "        try { if ($null -ne $p.Path) { $pPath = [string]$p.Path } } catch { $pPath = '' };",
-  "      };",
+  "      if ($hasPackaged) { try { if ($null -ne $p.Path) { $pPath = [string]$p.Path } } catch {} };",
   "      $pInfo = [PSCustomObject]@{ name = $pName; path = $pPath; title = $wt };",
   "      $k = $pName.ToLowerInvariant();",
-  "      if (-not $runningByName.ContainsKey($k)) { $runningByName[$k] = New-Object System.Collections.Generic.List[object] };",
-  "      $runningByName[$k].Add($pInfo);",
+  "      if (-not $byName.ContainsKey($k)) { $byName[$k] = New-Object System.Collections.Generic.List[object] };",
+  "      $byName[$k].Add($pInfo);",
   "      if ($hasPackaged) { $userProcs.Add($pInfo) };",
   "    };",
   "  };",
-  "  $repoLoaded = $false;",
-  "  $repoPkgKeys = $null;",
+  "  $repoLoaded = $false; $repoPkgKeys = $null;",
+  `  $knownPkgProcs = @{ ${WINDOWS_KNOWN_PACKAGED_PROC_MAP_PS} };`,
   "  foreach ($cand in $script:candidates) {",
   "    $rawKey = [string]$cand.rawKey;",
   "    if ($cand.nonPackaged) {",
@@ -904,8 +975,8 @@ export const WINDOWS_CALL_PROBE_PS = [
   "      $leaf = ($exe -replace '[/\\\\]+$', '') -replace '^.*[/\\\\]', '';",
   "      $cleanName = $leaf -replace '(?i)\\.(exe|com|bat|cmd|msi|msix)$', '';",
   "      $procKey = $cleanName.ToLowerInvariant();",
-  "      if (-not $procKey -or -not $runningByName.ContainsKey($procKey)) { continue };",
-  "      $matched = $runningByName[$procKey];",
+  "      if (-not $procKey -or -not $byName.ContainsKey($procKey)) { continue };",
+  "      $matched = $byName[$procKey];",
   "      if ($matched.Count -eq 0) { continue };",
   "      $title = '';",
   "      foreach ($mp in $matched) { if ($mp.title) { $title = $mp.title; break } };",
@@ -913,111 +984,77 @@ export const WINDOWS_CALL_PROBE_PS = [
   "      $script:apps.Add($entry);",
   "      continue;",
   "    };",
-  "    $idx = $rawKey.LastIndexOf('_');",
-  "    $pkgName = $rawKey;",
-  "    $pubId = '';",
+  "    $idx = $rawKey.LastIndexOf('_'); $pkgName = $rawKey; $pubId = '';",
   "    if ($idx -gt 0 -and $idx -lt ($rawKey.Length - 1)) {",
-  "      $pkgName = $rawKey.Substring(0, $idx);",
-  "      $pubId = $rawKey.Substring($idx + 1);",
+  "      $pkgName = $rawKey.Substring(0, $idx); $pubId = $rawKey.Substring($idx + 1);",
   "    };",
   "    $cleanName = $pkgName -replace '(?i)\\.(exe|com|bat|cmd|msi|msix)$', '';",
   "    $matched = New-Object System.Collections.Generic.List[object];",
   "    $escPkg = [regex]::Escape($pkgName);",
-  "    if ($pubId) {",
-  "      $winAppsPattern = '(?i)\\\\WindowsApps\\\\' + $escPkg + '(?:_[^\\\\]*)?_' + [regex]::Escape($pubId) + '\\\\';",
-  "    } else {",
-  "      $winAppsPattern = '(?i)\\\\WindowsApps\\\\' + $escPkg + '(?:_[^\\\\]*)?\\\\';",
-  "    };",
-  "    foreach ($up in $userProcs) {",
-  "      if ($up.path -and ($up.path -match $winAppsPattern)) { $matched.Add($up) };",
-  "    };",
+  "    if ($pubId) { $winAppsRe = '(?i)\\\\WindowsApps\\\\' + $escPkg + '(?:_[^\\\\]*)?_' + [regex]::Escape($pubId) + '\\\\' } else { $winAppsRe = '(?i)\\\\WindowsApps\\\\' + $escPkg + '(?:_[^\\\\]*)?\\\\' };",
+  "    foreach ($up in $userProcs) { if ($up.path -and ($up.path -match $winAppsRe)) { $matched.Add($up) } };",
   "    if ($matched.Count -eq 0) {",
   "      if (-not $repoLoaded) {",
   "        $repoLoaded = $true;",
-  "        $repoRoot = 'HKCU:\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages';",
-  "        if (Test-Path -LiteralPath $repoRoot -ErrorAction SilentlyContinue) {",
-  "          $repoPkgKeys = Get-ChildItem -LiteralPath $repoRoot -ErrorAction SilentlyContinue;",
-  "        };",
+  "        $repoPkgKeys = Get-ChildItem -LiteralPath 'HKCU:\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages' -ErrorAction SilentlyContinue;",
   "      };",
   "      if ($null -ne $repoPkgKeys) {",
-  "        if ($pubId) {",
-  "          $fullNamePattern = '(?i)^' + $escPkg + '(?:_.*)?_' + [regex]::Escape($pubId) + '$';",
-  "        } else {",
-  "          $fullNamePattern = '(?i)^' + $escPkg + '(?:_|$)';",
-  "        };",
-  "        $rootPrefixes = New-Object System.Collections.Generic.List[string];",
+  "        if ($pubId) { $fullRe = '(?i)^' + $escPkg + '(?:_.*)?_' + [regex]::Escape($pubId) + '$' } else { $fullRe = '(?i)^' + $escPkg + '(?:_|$)' };",
+  "        $prefixes = New-Object System.Collections.Generic.List[string];",
   "        foreach ($rk in $repoPkgKeys) {",
-  "          if (-not $rk.PSPath) { continue };",
-  "          if ([string]$rk.PSChildName -match $fullNamePattern) {",
-  "            $rProps = Get-ItemProperty -LiteralPath $rk.PSPath -ErrorAction SilentlyContinue;",
-  "            if ($null -ne $rProps -and $null -ne $rProps.PSObject.Properties['PackageRootFolder']) {",
-  "              $rf = [string]$rProps.PackageRootFolder;",
-  "              if ($rf) { $rootPrefixes.Add(($rf -replace '\\\\+$', '') + '\\') };",
-  "            };",
+  "          if (-not $rk.PSPath -or ([string]$rk.PSChildName -notmatch $fullRe)) { continue };",
+  "          $rProps = Get-ItemProperty -LiteralPath $rk.PSPath -ErrorAction SilentlyContinue;",
+  "          if (Has-Prop $rProps 'PackageRootFolder') {",
+  "            $rf = [string]$rProps.PackageRootFolder;",
+  "            if ($rf) { $prefixes.Add(($rf -replace '\\\\+$', '') + '\\') };",
   "          };",
   "        };",
-  "        if ($rootPrefixes.Count -gt 0) {",
+  "        if ($prefixes.Count -gt 0) {",
   "          foreach ($up in $userProcs) {",
   "            if (-not $up.path) { continue };",
-  "            foreach ($pref in $rootPrefixes) {",
-  "              if ($up.path.StartsWith($pref, [System.StringComparison]::OrdinalIgnoreCase)) {",
-  "                $matched.Add($up);",
-  "                break;",
-  "              };",
+  "            foreach ($pref in $prefixes) {",
+  "              if ($up.path.StartsWith($pref, [System.StringComparison]::OrdinalIgnoreCase)) { $matched.Add($up); break };",
   "            };",
   "          };",
   "        };",
   "      };",
   "    };",
   "    if ($matched.Count -eq 0) {",
-  "      $normFull = ($cleanName -replace '[^A-Za-z0-9]+', '').ToLowerInvariant();",
-  "      $normLeaf = '';",
-  "      if ($cleanName.IndexOf('.') -ge 0) {",
+  "      $allowedNorms = New-Object System.Collections.Generic.List[string];",
+  "      $pkgLower = $cleanName.ToLowerInvariant();",
+  "      if ($knownPkgProcs.ContainsKey($pkgLower)) {",
+  "        foreach ($tok in ([string]$knownPkgProcs[$pkgLower]).Split(',')) { if ($tok) { $allowedNorms.Add($tok) } };",
+  `      } elseif ($cleanName -match '${WINDOWS_PATHLESS_DOTTED_PACKAGE_PATTERN}') {`,
+  "        $normFull = ($cleanName -replace '[^A-Za-z0-9]+', '').ToLowerInvariant();",
+  `        if ($normFull.Length -ge ${WINDOWS_PATHLESS_MIN_NORM_LENGTH}) { $allowedNorms.Add($normFull) };`,
   "        $candLeaf = (($cleanName -replace '^.*\\.', '') -replace '[^A-Za-z0-9]+', '').ToLowerInvariant();",
-  "        if ($candLeaf.Length -ge 4 -and ($candLeaf -notmatch '^(app|apps|client|desktop|host|main|core|service|helper|launcher|shell|runtime)$')) {",
-  "          $normLeaf = $candLeaf;",
-  "        };",
+  `        if ($candLeaf.Length -ge ${WINDOWS_PATHLESS_MIN_NORM_LENGTH} -and ($candLeaf -notmatch '${WINDOWS_PATHLESS_GENERIC_LEAF_PATTERN}')) { $allowedNorms.Add($candLeaf) };`,
   "      };",
-  "      foreach ($up in $userProcs) {",
-  "        if ($up.path) { continue };",
-  "        $upNorm = ($up.name -replace '[^A-Za-z0-9]+', '').ToLowerInvariant();",
-  "        if ($upNorm -and ($upNorm -eq $normFull -or ($normLeaf -and $upNorm -eq $normLeaf))) {",
-  "          $matched.Add($up);",
+  "      if ($allowedNorms.Count -gt 0) {",
+  "        foreach ($up in $userProcs) {",
+  "          if ($up.path) { continue };",
+  "          $upNorm = ($up.name -replace '[^A-Za-z0-9]+', '').ToLowerInvariant();",
+  "          if ($upNorm -and $allowedNorms.Contains($upNorm)) { $matched.Add($up) };",
   "        };",
   "      };",
   "    };",
   "    if ($matched.Count -eq 0) { continue };",
-  "    $title = '';",
-  "    $exeOut = '';",
+  "    $title = ''; $exeOut = '';",
   "    foreach ($mp in $matched) {",
-  "      if ($mp.title) {",
-  "        $title = $mp.title;",
-  "        if ($mp.path) { $exeOut = $mp.path } elseif ($mp.name) { $exeOut = $mp.name };",
-  "        break;",
-  "      };",
+  "      if ($mp.title) { $title = $mp.title; if ($mp.path) { $exeOut = $mp.path } elseif ($mp.name) { $exeOut = $mp.name }; break };",
   "    };",
-  "    if (-not $exeOut) {",
-  "      foreach ($mp in $matched) { if ($mp.path) { $exeOut = $mp.path; break } };",
-  "    };",
-  "    if (-not $exeOut) {",
-  "      foreach ($mp in $matched) { if ($mp.name) { $exeOut = $mp.name; break } };",
-  "    };",
+  "    if (-not $exeOut) { foreach ($mp in $matched) { if ($mp.path) { $exeOut = $mp.path; break } } };",
+  "    if (-not $exeOut) { foreach ($mp in $matched) { if ($mp.name) { $exeOut = $mp.name; break } } };",
   "    if (-not $exeOut) { $exeOut = $rawKey };",
   "    $entry = [PSCustomObject]@{ name = $cleanName; bundleId = $rawKey; executable = $exeOut; windowTitle = $title };",
   "    $script:apps.Add($entry);",
   "  };",
   "};",
   "$dnd = $false;",
-  "$notifPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings';",
-  "if (Test-Path -LiteralPath $notifPath -ErrorAction SilentlyContinue) {",
-  "  $notif = Get-ItemProperty -LiteralPath $notifPath -ErrorAction SilentlyContinue;",
-  "  if ($null -ne $notif -and $null -ne $notif.PSObject.Properties['NOC_GLOBAL_SETTING_TOASTS_ENABLED'] -and 0 -eq $notif.NOC_GLOBAL_SETTING_TOASTS_ENABLED) { $dnd = $true };",
-  "};",
-  "$qhPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\QuietHours';",
-  "if (Test-Path -LiteralPath $qhPath -ErrorAction SilentlyContinue) {",
-  "  $qh = Get-ItemProperty -LiteralPath $qhPath -ErrorAction SilentlyContinue;",
-  "  if ($null -ne $qh -and $null -ne $qh.PSObject.Properties['Enable'] -and 1 -eq $qh.Enable) { $dnd = $true };",
-  "};",
+  "$notif = Get-ItemProperty -LiteralPath 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings' -ErrorAction SilentlyContinue;",
+  "if ((Has-Prop $notif 'NOC_GLOBAL_SETTING_TOASTS_ENABLED') -and 0 -eq $notif.NOC_GLOBAL_SETTING_TOASTS_ENABLED) { $dnd = $true };",
+  "$qh = Get-ItemProperty -LiteralPath 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\QuietHours' -ErrorAction SilentlyContinue;",
+  "if ((Has-Prop $qh 'Enable') -and 1 -eq $qh.Enable) { $dnd = $true };",
   "[object[]]$appsArr = $script:apps.ToArray();",
   "[PSCustomObject]@{ micActive = ($appsArr.Length -gt 0); apps = $appsArr; dndActive = [bool]$dnd } | ConvertTo-Json -Compress -Depth 4;",
 ]
@@ -1188,14 +1225,25 @@ export function createDefaultMeetingCallProbe(
     };
     let lastFailureKey: string | undefined;
 
-    const logWin32FailureOnce = (
-      event: string,
-      key: string,
-      fields: Record<string, unknown>,
-    ): void => {
+    const logWin32FailureOnce = (fields: {
+      readonly reason: WindowsProbeFailureReason;
+      readonly exitCode: number | null;
+      readonly stdoutBytes: number;
+      readonly stderrBytes: number;
+      readonly errorClass?: WindowsProbeErrorClass;
+    }): void => {
+      const key = `${fields.reason}:${fields.exitCode ?? "null"}:${fields.errorClass ?? "none"}`;
       if (lastFailureKey === key) return;
       lastFailureKey = key;
-      log?.warn(event, fields);
+      log?.warn("meeting_call_detector.win32_probe_failed", {
+        reason: fields.reason,
+        exitCode: fields.exitCode,
+        stdoutBytes: fields.stdoutBytes,
+        stderrBytes: fields.stderrBytes,
+        ...(fields.errorClass !== undefined
+          ? { errorClass: fields.errorClass }
+          : {}),
+      });
     };
 
     return {
@@ -1206,7 +1254,7 @@ export function createDefaultMeetingCallProbe(
       },
       probe: async (signal?: AbortSignal): Promise<MeetingCallProbeResult> => {
         if (disposed || signal?.aborted) throw new CallProbeAbortedError();
-        let runError: string | undefined;
+        let runnerFailureReason: "timeout" | "spawn_error" | undefined;
         const res = await runner
           .run(
             "powershell.exe",
@@ -1222,39 +1270,57 @@ export function createDefaultMeetingCallProbe(
           )
           .catch((error: unknown) => {
             if (error instanceof CallProbeAbortedError) throw error;
-            runError = error instanceof Error ? error.message : String(error);
-            return { stdout: "", stderr: "", exitCode: 1 };
+            runnerFailureReason =
+              error instanceof CallProbeTimeoutError
+                ? "timeout"
+                : "spawn_error";
+            return { stdout: "", stderr: "", exitCode: null };
           });
+        const stdoutBytes = Buffer.byteLength(res.stdout, "utf8");
+        const stderrBytes = Buffer.byteLength(res.stderr, "utf8");
+        const errorClass =
+          stderrBytes > 0
+            ? classifyWindowsProbeErrorClass(res.stderr)
+            : undefined;
+        if (runnerFailureReason !== undefined) {
+          logWin32FailureOnce({
+            reason: runnerFailureReason,
+            exitCode: null,
+            stdoutBytes: 0,
+            stderrBytes: 0,
+          });
+          return EMPTY_CALL_PROBE_RESULT;
+        }
         const stdoutTrimmed = res.stdout.trim();
-        if (res.exitCode !== 0 || !stdoutTrimmed) {
-          const stderrSnippet = truncateDiagnosticSnippet(res.stderr);
-          const errorSnippet = runError
-            ? truncateDiagnosticSnippet(runError)
-            : "";
-          logWin32FailureOnce(
-            "meeting_call_detector.win32_probe_failed",
-            `exit:${res.exitCode ?? "null"}:${stderrSnippet}:${errorSnippet}:${stdoutTrimmed ? "stdout" : "empty"}`,
-            {
-              exitCode: res.exitCode,
-              hasStdout: stdoutTrimmed.length > 0,
-              ...(stderrSnippet ? { stderr: stderrSnippet } : {}),
-              ...(errorSnippet ? { error: errorSnippet } : {}),
-            },
-          );
+        if (res.exitCode !== 0) {
+          logWin32FailureOnce({
+            reason: "exit_nonzero",
+            exitCode: res.exitCode,
+            stdoutBytes,
+            stderrBytes,
+            errorClass: errorClass ?? "unknown",
+          });
+          return EMPTY_CALL_PROBE_RESULT;
+        }
+        if (!stdoutTrimmed) {
+          logWin32FailureOnce({
+            reason: "empty_stdout",
+            exitCode: res.exitCode,
+            stdoutBytes,
+            stderrBytes,
+            ...(errorClass !== undefined ? { errorClass } : {}),
+          });
           return EMPTY_CALL_PROBE_RESULT;
         }
         const parsed = tryParseWindowsCallProbeOutput(res.stdout);
         if (!parsed.ok) {
-          const stderrSnippet = truncateDiagnosticSnippet(res.stderr);
-          const stdoutSnippet = truncateDiagnosticSnippet(stdoutTrimmed);
-          logWin32FailureOnce(
-            "meeting_call_detector.win32_probe_invalid_json",
-            `json:${stdoutSnippet}:${stderrSnippet}`,
-            {
-              stdoutSnippet,
-              ...(stderrSnippet ? { stderr: stderrSnippet } : {}),
-            },
-          );
+          logWin32FailureOnce({
+            reason: "invalid_json",
+            exitCode: res.exitCode,
+            stdoutBytes,
+            stderrBytes,
+            ...(errorClass !== undefined ? { errorClass } : {}),
+          });
           return parsed.result;
         }
         lastFailureKey = undefined;

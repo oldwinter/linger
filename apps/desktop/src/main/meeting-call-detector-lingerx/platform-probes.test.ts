@@ -11,6 +11,8 @@ import {
   CallProbeAbortedError,
   CallProbeTimeoutError,
   WINDOWS_CALL_PROBE_PS,
+  WINDOWS_PACKAGED_PATHLESS_ALLOWLIST,
+  classifyWindowsProbeErrorClass,
   createBoundedCommandRunner,
   createDefaultMeetingCallProbe,
   parseMacDndAssertions,
@@ -1224,13 +1226,17 @@ describe("Windows 11 PowerShell 5.1 probe script invariants and diagnostics (#29
 
     // 3. Secondary Defect A: NO bypass skipping live-process verification for packaged
     // UWP/MSIX apps; must verify against `\WindowsApps\`, `AppModel\Repository\Packages`
-    // (`PackageRootFolder`), and normalized process-name fallback, filtering when empty.
+    // (`PackageRootFolder`), and tightened pathless fallback, filtering when empty.
     expect(WINDOWS_CALL_PROBE_PS).not.toMatch(
       /if\s*\(\s*\$nonPackaged\s+-and/i,
     );
     expect(WINDOWS_CALL_PROBE_PS).toContain("\\\\WindowsApps\\\\");
     expect(WINDOWS_CALL_PROBE_PS).toContain("AppModel\\Repository\\Packages");
     expect(WINDOWS_CALL_PROBE_PS).toContain("PackageRootFolder");
+    expect(WINDOWS_CALL_PROBE_PS).toContain("$knownPkgProcs = @{");
+    expect(WINDOWS_CALL_PROBE_PS).toContain("$normFull.Length -ge 10");
+    expect(WINDOWS_CALL_PROBE_PS).toContain("$candLeaf.Length -ge 10");
+    expect(WINDOWS_CALL_PROBE_PS).not.toContain("$candLeaf.Length -ge 4");
     expect(WINDOWS_CALL_PROBE_PS).toContain(
       "if ($matched.Count -eq 0) { continue }",
     );
@@ -1378,11 +1384,189 @@ describe("Windows 11 PowerShell 5.1 probe script invariants and diagnostics (#29
     ).toBe(false);
   });
 
-  it("fails closed and logs deduplicated diagnostics on Windows probe non-zero exit, empty stdout, timeout, or invalid JSON", async () => {
+  it("rejects short or generic PFN tokens in the pathless UWP/MSIX fallback while preserving known packaged apps and specific dotted packages", () => {
+    // Extract the exact allowlist, dotted-package regex, min-length threshold,
+    // and generic-leaf stopword regex embedded in WINDOWS_CALL_PROBE_PS so this
+    // test tracks the shipped PowerShell logic directly.
+    const dottedReMatch = /elseif \(\$cleanName -match '([^']+)'\)/u.exec(
+      WINDOWS_CALL_PROBE_PS,
+    );
+    const minLenMatch = /\$normFull\.Length -ge (\d+)/u.exec(
+      WINDOWS_CALL_PROBE_PS,
+    );
+    const genericLeafMatch = /\$candLeaf -notmatch '([^']+)'/u.exec(
+      WINDOWS_CALL_PROBE_PS,
+    );
+    expect(dottedReMatch).not.toBeNull();
+    expect(minLenMatch).not.toBeNull();
+    expect(genericLeafMatch).not.toBeNull();
+
+    const dottedPackageRe = new RegExp(dottedReMatch![1]!, "i");
+    const minNormLength = Number.parseInt(minLenMatch![1]!, 10);
+    const genericLeafRe = new RegExp(genericLeafMatch![1]!, "i");
+    expect(minNormLength).toBeGreaterThanOrEqual(10);
+
+    // Every allowlist entry must be present verbatim inside WINDOWS_CALL_PROBE_PS.
+    for (const [pkg, procs] of Object.entries(
+      WINDOWS_PACKAGED_PATHLESS_ALLOWLIST,
+    )) {
+      expect(WINDOWS_CALL_PROBE_PS).toContain(
+        `'${pkg}' = '${procs.join(",")}'`,
+      );
+    }
+    // Generic bare words must NEVER be present in the allowlist.
+    for (const generic of ["teams", "app", "chat", "meet", "call", "voice"]) {
+      expect(
+        Object.prototype.hasOwnProperty.call(
+          WINDOWS_PACKAGED_PATHLESS_ALLOWLIST,
+          generic,
+        ),
+      ).toBe(false);
+    }
+
+    const matchesPathlessFallback = (
+      rawPfn: string,
+      processName: string,
+    ): boolean => {
+      const idx = rawPfn.lastIndexOf("_");
+      const pkgName =
+        idx > 0 && idx < rawPfn.length - 1 ? rawPfn.slice(0, idx) : rawPfn;
+      const cleanName = pkgName.replace(
+        /\.(?:exe|com|bat|cmd|msi|msix)$/iu,
+        "",
+      );
+      const pkgLower = cleanName.toLowerCase();
+      const allowed = new Set<string>();
+
+      const known = WINDOWS_PACKAGED_PATHLESS_ALLOWLIST[pkgLower];
+      if (known) {
+        for (const tok of known) allowed.add(tok);
+      } else if (dottedPackageRe.test(cleanName)) {
+        const normFull = cleanName.replace(/[^A-Za-z0-9]+/gu, "").toLowerCase();
+        if (normFull.length >= minNormLength) allowed.add(normFull);
+        const candLeaf = cleanName
+          .replace(/^.*\./u, "")
+          .replace(/[^A-Za-z0-9]+/gu, "")
+          .toLowerCase();
+        if (candLeaf.length >= minNormLength && !genericLeafRe.test(candLeaf)) {
+          allowed.add(candLeaf);
+        }
+      }
+
+      const procNorm = processName.replace(/[^A-Za-z0-9]+/gu, "").toLowerCase();
+      return procNorm.length > 0 && allowed.has(procNorm);
+    };
+
+    // Short / generic bare PFN tokens MUST be rejected against unrelated pathless processes.
+    expect(matchesPathlessFallback("teams_8wekyb3d8bbwe", "teams")).toBe(false);
+    expect(matchesPathlessFallback("app_8wekyb3d8bbwe", "app")).toBe(false);
+    expect(matchesPathlessFallback("chat_8wekyb3d8bbwe", "chat")).toBe(false);
+    expect(matchesPathlessFallback("meet_8wekyb3d8bbwe", "meet")).toBe(false);
+    expect(matchesPathlessFallback("Foo.Bar_abc123", "foobar")).toBe(false);
+    expect(matchesPathlessFallback("Foo.Bar_abc123", "bar")).toBe(false);
+    expect(matchesPathlessFallback("SomeVendor.Teams_abc123", "teams")).toBe(
+      false,
+    );
+    expect(matchesPathlessFallback("SomeVendor.App_abc123", "app")).toBe(false);
+    expect(
+      matchesPathlessFallback("SomeVendor.Application_abc123", "application"),
+    ).toBe(false);
+
+    // Known packaged meeting apps MUST still match their real process names.
+    expect(matchesPathlessFallback("MSTeams_8wekyb3d8bbwe", "ms-teams")).toBe(
+      true,
+    );
+    expect(matchesPathlessFallback("MSTeams_8wekyb3d8bbwe", "MSTeams")).toBe(
+      true,
+    );
+    expect(matchesPathlessFallback("MSTeams_8wekyb3d8bbwe", "teams")).toBe(
+      false,
+    );
+    expect(
+      matchesPathlessFallback("Microsoft.Teams_8wekyb3d8bbwe", "ms-teams"),
+    ).toBe(true);
+    expect(
+      matchesPathlessFallback(
+        "Microsoft.Teams_8wekyb3d8bbwe",
+        "MicrosoftTeams",
+      ),
+    ).toBe(true);
+    expect(
+      matchesPathlessFallback("Microsoft.Teams_8wekyb3d8bbwe", "teams"),
+    ).toBe(false);
+    expect(
+      matchesPathlessFallback(
+        "ZoomVideoCommunications.ZoomWorkplace_abc123",
+        "Zoom",
+      ),
+    ).toBe(true);
+    expect(
+      matchesPathlessFallback("Zoom.Workplace_abc123", "ZoomWorkplace"),
+    ).toBe(true);
+    expect(
+      matchesPathlessFallback("CiscoWebexMeetings_abc123", "CiscoWebexStart"),
+    ).toBe(true);
+    expect(
+      matchesPathlessFallback("91750D7E.Slack_8she8kybcnzg4", "slack"),
+    ).toBe(true);
+
+    // Other sufficiently specific dotted packages (>= 10 normalized chars) match exact full/leaf names.
+    expect(
+      matchesPathlessFallback(
+        "Contoso.SuperConference_abc123",
+        "SuperConference",
+      ),
+    ).toBe(true);
+    expect(
+      matchesPathlessFallback(
+        "Contoso.SuperConference_abc123",
+        "ContosoSuperConference",
+      ),
+    ).toBe(true);
+    expect(
+      matchesPathlessFallback("Contoso.SuperConference_abc123", "conference"),
+    ).toBe(false);
+  });
+
+  it("classifies strictly allowlisted PowerShell error classes without leaking arbitrary text", () => {
+    expect(
+      classifyWindowsProbeErrorClass(
+        "System.ArgumentException: Argument types do not match at C:\\Users\\alice\\SecretApp.exe",
+      ),
+    ).toBe("ArgumentException");
+    expect(
+      classifyWindowsProbeErrorClass(
+        "MethodInvocationException: Exception calling method: System.UnauthorizedAccessException: Access to HKCU:\\Software\\Microsoft denied",
+      ),
+    ).toBe("UnauthorizedAccessException");
+    expect(
+      classifyWindowsProbeErrorClass("ParserError: ParseException at line 1"),
+    ).toBe("ParseException");
+    expect(
+      classifyWindowsProbeErrorClass("CustomArgumentException: synthetic"),
+    ).toBe("unknown");
+    expect(
+      classifyWindowsProbeErrorClass(
+        "Confidential Board Sync - Zoom C:\\Users\\alice\\SecretApp.exe",
+      ),
+    ).toBe("unknown");
+    expect(classifyWindowsProbeErrorClass("")).toBe("unknown");
+  });
+
+  it("fails closed and logs strictly privacy-safe deduplicated structured diagnostics with zero raw stdout/stderr leakage", async () => {
     const warnings: Array<{
       readonly event: string;
       readonly fields?: Record<string, unknown>;
     }> = [];
+    const sensitiveStderr1 =
+      "System.ArgumentException: Argument types do not match while reading C:\\Users\\alice\\SecretApp.exe under HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager";
+    const sensitiveStderr1Repeat =
+      "System.ArgumentException: Argument types do not match while reading C:\\Users\\alice\\SecretApp.exe (Confidential Board Sync - Zoom)";
+    const sensitiveStdoutInvalid =
+      '{"windowTitle":"Confidential Board Sync - Zoom","executable":"C:\\\\Users\\\\alice\\\\SecretApp.exe"';
+    const sensitiveStderrInvalid =
+      "Warning reading HKCU:\\Software\\Microsoft\\ConsentStore for C:\\Users\\alice\\SecretApp.exe";
+
     const responses: Array<
       | {
           readonly type: "result";
@@ -1392,45 +1576,60 @@ describe("Windows 11 PowerShell 5.1 probe script invariants and diagnostics (#29
         }
       | { readonly type: "throw"; readonly error: Error }
     > = [
-      // 1. Non-zero exit with stderr (e.g. PowerShell crash).
+      // 1. Non-zero exit with allowlisted exception + sensitive paths in stderr.
       {
         type: "result",
         stdout: "",
-        stderr: "Argument types do not match\r\nAt line:1 char:1",
+        stderr: sensitiveStderr1,
         exitCode: 1,
       },
-      // 2. Identical consecutive failure must be deduplicated (no log spam).
+      // 2. Repeated identical structured failure must be deduplicated (no log spam).
       {
         type: "result",
         stdout: "",
-        stderr: "Argument types do not match\r\nAt line:1 char:1",
+        stderr: sensitiveStderr1Repeat,
         exitCode: 1,
       },
-      // 3. Recovery poll succeeds cleanly.
+      // 3. Recovery poll succeeds cleanly and resets deduplication state.
       {
         type: "result",
         stdout: JSON.stringify({ micActive: false, apps: [], dndActive: true }),
         stderr: "",
         exitCode: 0,
       },
-      // 4. Empty stdout even with exitCode 0 fails closed and logs.
+      // 4. Same failure after recovery MUST log again.
+      {
+        type: "result",
+        stdout: "",
+        stderr: sensitiveStderr1,
+        exitCode: 1,
+      },
+      // 5. Empty stdout even with exitCode 0 fails closed and logs structured metadata.
       {
         type: "result",
         stdout: "   ",
         stderr: "",
         exitCode: 0,
       },
-      // 5. Invalid JSON fails closed and logs snippet.
+      // 6. Invalid JSON with sensitive stdout/stderr fails closed without leaking text.
       {
         type: "result",
-        stdout: "not-json-output",
-        stderr: "warning text",
+        stdout: sensitiveStdoutInvalid,
+        stderr: sensitiveStderrInvalid,
         exitCode: 0,
       },
-      // 6. Runner throws a timeout error -> fails closed and logs error message.
+      // 7. Runner throws a timeout error -> logs structured timeout reason only.
       {
         type: "throw",
-        error: new CallProbeTimeoutError("powershell.exe", 2_500),
+        error: new CallProbeTimeoutError(
+          "C:\\Users\\alice\\powershell.exe",
+          2_500,
+        ),
+      },
+      // 8. Runner throws a spawn error with sensitive path -> logs structured spawn_error only.
+      {
+        type: "throw",
+        error: new Error("spawn C:\\Users\\alice\\SecretApp.exe ENOENT"),
       },
     ];
 
@@ -1471,19 +1670,21 @@ describe("Windows 11 PowerShell 5.1 probe script invariants and diagnostics (#29
       rawClientCount: 0,
     };
 
-    // Call 1: fails closed + logs once.
+    // Call 1: fails closed + logs allowlisted errorClass and byte counts only.
     expect(await probe.probe()).toEqual(failClosed);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toEqual({
       event: "meeting_call_detector.win32_probe_failed",
       fields: {
+        reason: "exit_nonzero",
         exitCode: 1,
-        hasStdout: false,
-        stderr: "Argument types do not match At line:1 char:1",
+        stdoutBytes: 0,
+        stderrBytes: Buffer.byteLength(sensitiveStderr1, "utf8"),
+        errorClass: "ArgumentException",
       },
     });
 
-    // Call 2: same failure deduplicated.
+    // Call 2: same structured failure deduplicated.
     expect(await probe.probe()).toEqual(failClosed);
     expect(warnings).toHaveLength(1);
 
@@ -1496,38 +1697,93 @@ describe("Windows 11 PowerShell 5.1 probe script invariants and diagnostics (#29
     });
     expect(warnings).toHaveLength(1);
 
-    // Call 4: empty stdout with exitCode 0 fails closed and logs.
+    // Call 4: same failure after recovery logs again.
     expect(await probe.probe()).toEqual(failClosed);
     expect(warnings).toHaveLength(2);
-    expect(warnings[1]).toEqual({
-      event: "meeting_call_detector.win32_probe_failed",
-      fields: {
-        exitCode: 0,
-        hasStdout: false,
-      },
-    });
+    expect(warnings[1]).toEqual(warnings[0]);
 
-    // Call 5: invalid JSON fails closed and logs diagnostic snippet.
+    // Call 5: empty stdout with exitCode 0 fails closed and logs.
     expect(await probe.probe()).toEqual(failClosed);
     expect(warnings).toHaveLength(3);
     expect(warnings[2]).toEqual({
-      event: "meeting_call_detector.win32_probe_invalid_json",
+      event: "meeting_call_detector.win32_probe_failed",
       fields: {
-        stdoutSnippet: "not-json-output",
-        stderr: "warning text",
+        reason: "empty_stdout",
+        exitCode: 0,
+        stdoutBytes: 3,
+        stderrBytes: 0,
       },
     });
 
-    // Call 6: timeout error fails closed and logs error message.
+    // Call 6: invalid JSON fails closed with byte counts + unknown errorClass only.
     expect(await probe.probe()).toEqual(failClosed);
     expect(warnings).toHaveLength(4);
     expect(warnings[3]).toEqual({
       event: "meeting_call_detector.win32_probe_failed",
       fields: {
-        exitCode: 1,
-        hasStdout: false,
-        error: 'Meeting call probe "powershell.exe" timed out after 2500ms.',
+        reason: "invalid_json",
+        exitCode: 0,
+        stdoutBytes: Buffer.byteLength(sensitiveStdoutInvalid, "utf8"),
+        stderrBytes: Buffer.byteLength(sensitiveStderrInvalid, "utf8"),
+        errorClass: "unknown",
       },
     });
+
+    // Call 7: timeout error fails closed with structured reason only.
+    expect(await probe.probe()).toEqual(failClosed);
+    expect(warnings).toHaveLength(5);
+    expect(warnings[4]).toEqual({
+      event: "meeting_call_detector.win32_probe_failed",
+      fields: {
+        reason: "timeout",
+        exitCode: null,
+        stdoutBytes: 0,
+        stderrBytes: 0,
+      },
+    });
+
+    // Call 8: spawn error fails closed with structured reason only.
+    expect(await probe.probe()).toEqual(failClosed);
+    expect(warnings).toHaveLength(6);
+    expect(warnings[5]).toEqual({
+      event: "meeting_call_detector.win32_probe_failed",
+      fields: {
+        reason: "spawn_error",
+        exitCode: null,
+        stdoutBytes: 0,
+        stderrBytes: 0,
+      },
+    });
+
+    // Privacy invariant: zero sensitive paths, registry keys, usernames,
+    // window titles, or raw stdout/stderr lines anywhere in logged output.
+    const serializedWarnings = JSON.stringify(warnings);
+    for (const forbidden of [
+      "alice",
+      "SecretApp",
+      "HKCU",
+      "Confidential Board Sync",
+      "Argument types do not match",
+      "ConsentStore",
+      "Warning reading",
+      "ENOENT",
+      "powershell.exe",
+      "stdoutSnippet",
+    ]) {
+      expect(serializedWarnings).not.toContain(forbidden);
+    }
+    const allowedFieldKeys = new Set([
+      "reason",
+      "exitCode",
+      "stdoutBytes",
+      "stderrBytes",
+      "errorClass",
+    ]);
+    for (const entry of warnings) {
+      expect(entry.fields).toBeDefined();
+      for (const key of Object.keys(entry.fields ?? {})) {
+        expect(allowedFieldKeys.has(key)).toBe(true);
+      }
+    }
   });
 });
