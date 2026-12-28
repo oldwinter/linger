@@ -394,7 +394,7 @@ func TestDecisionRunWorkerPostgresR8LegacyBaseNoticeDedup(t *testing.T) {
 		pool := setupRestartResumeHandlerPool(t)
 		f := newR8DelegatedSkillFixture(t, pool, 0)
 		decisionID, _, _ := f.createApprovedDelegatedDecision(t, "op_r8_base_fail")
-		if _, err := pool.Exec(ctx, `UPDATE decisions SET status = 'failed', finished_at = clock_timestamp(), result = '{"outcome":"policy conflict"}'::jsonb WHERE id = $1`, decisionID); err != nil {
+		if _, err := pool.Exec(ctx, `UPDATE decisions SET status = 'failed', finished_at = clock_timestamp(), result = '{"outcome":"policy conflict","fence_status":"confirmed"}'::jsonb WHERE id = $1`, decisionID); err != nil {
 			t.Fatal(err)
 		}
 		baseEffects := f.countSubmitEffects(t)

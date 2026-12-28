@@ -373,7 +373,7 @@ func allStagedKeysDeleted(requiredKeys []string, deletedSet map[string]struct{})
 	return true
 }
 
-func hasConfirmedFenceStatus(resultJSON json.RawMessage) bool {
+func hasFenceStatus(resultJSON json.RawMessage, want string) bool {
 	if len(resultJSON) == 0 {
 		return false
 	}
@@ -382,7 +382,11 @@ func hasConfirmedFenceStatus(resultJSON json.RawMessage) bool {
 		return false
 	}
 	fs, _ := env["fence_status"].(string)
-	return strings.TrimSpace(fs) == "confirmed"
+	return strings.TrimSpace(fs) == want
+}
+
+func hasConfirmedFenceStatus(resultJSON json.RawMessage) bool {
+	return hasFenceStatus(resultJSON, "confirmed")
 }
 
 func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult json.RawMessage) ([]byte, error) {
@@ -595,13 +599,17 @@ WHERE id = $1
 		// legacy unverified failed rows) so Room and delegated Task notices
 		// advance to definitive non-application only after replay verification.
 		if dbStatus == "failed" && !hasConfirmedFenceStatus(dbResult) {
+			patch := `{"fence_status":"confirmed"}`
+			if hasFenceStatus(dbResult, "pending") {
+				patch = `{"fence_status":"confirmed","had_pending_confirmation":true}`
+			}
 			if _, execErr := tx.Exec(batchCtx, `UPDATE decisions
 SET result = CASE
 		WHEN jsonb_typeof(result) = 'object' THEN result
 		ELSE '{}'::jsonb
-	END || '{"fence_status":"confirmed"}'::jsonb
+	END || $2::jsonb
 WHERE id = $1
-  AND status = 'failed'`, decisionID); execErr != nil {
+  AND status = 'failed'`, decisionID, patch); execErr != nil {
 				return typedcard.DecisionCleanupOutcomeSkipped, execErr
 			}
 			confirmedPendingFence = true

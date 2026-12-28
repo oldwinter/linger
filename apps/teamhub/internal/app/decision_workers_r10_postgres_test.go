@@ -287,7 +287,8 @@ func TestDecisionRunWorkerPostgresR10RoomSweepBroadCatchupAfterDiscard(t *testin
 					t.Fatalf("direct-replayed blobs = %d / 2, want 2 / 2 INTACT", rem)
 				}
 			} else {
-				if dbStatus != "failed" || stats1.Cleaned != 1 || resObj["fence_status"] != "confirmed" || resObj["staged_cleanup_completed_at"] == "" {
+				completedAt, ok := resObj["staged_cleanup_completed_at"].(string)
+				if dbStatus != "failed" || stats1.Cleaned != 1 || resObj["fence_status"] != "confirmed" || !ok || strings.TrimSpace(completedAt) == "" {
 					t.Fatalf("normal recovered failed state after sweep 1: status=%q stats=%+v result=%s", dbStatus, stats1, string(resJSON))
 				}
 				if rem := f.countReadableBlobs(t, refs); rem != 0 {

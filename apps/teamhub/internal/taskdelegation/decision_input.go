@@ -37,14 +37,36 @@ func decisionNoticeRank(status string) int {
 	}
 }
 
+func decisionFenceStatus(dbResult json.RawMessage) string {
+	if len(dbResult) == 0 {
+		return ""
+	}
+	var env map[string]any
+	if json.Unmarshal(dbResult, &env) != nil || env == nil {
+		return ""
+	}
+	if fs, ok := env["fence_status"].(string); ok {
+		return strings.TrimSpace(fs)
+	}
+	return ""
+}
+
+func isSkillPublishDecision(dbKind string, dbView json.RawMessage) bool {
+	if dbKind != "agent_change" || len(dbView) == 0 {
+		return false
+	}
+	var view struct {
+		Action string `json:"action"`
+	}
+	if json.Unmarshal(dbView, &view) != nil {
+		return false
+	}
+	return view.Action == "skill_publish" || view.Action == "skill_install"
+}
+
 func liveDecisionNoticeStatus(dbStatus string, dbResult json.RawMessage) string {
-	if dbStatus == "failed" && len(dbResult) > 0 {
-		var env map[string]any
-		if json.Unmarshal(dbResult, &env) == nil && env != nil {
-			if fs, ok := env["fence_status"].(string); ok && strings.TrimSpace(fs) == "pending" {
-				return "failed_pending_confirmation"
-			}
-		}
+	if dbStatus == "failed" && decisionFenceStatus(dbResult) == "pending" {
+		return "failed_pending_confirmation"
 	}
 	return dbStatus
 }
@@ -76,7 +98,19 @@ func isDelegatedStatusAlreadyNotified(current, target string) bool {
 	return decisionNoticeRank(current) >= decisionNoticeRank(target)
 }
 
-func isLiveDecisionStatusPermitted(dbKind, dbStatus string, dbResult json.RawMessage, targetStatus string) bool {
+func isLiveDecisionStatusPermitted(dbKind, dbStatus string, dbView, dbResult json.RawMessage, targetStatus string) bool {
+	if isSkillPublishDecision(dbKind, dbView) && dbStatus == "failed" {
+		switch decisionFenceStatus(dbResult) {
+		case "confirmed":
+			return targetStatus == "failed"
+		case "pending":
+			return targetStatus == "failed_pending_confirmation"
+		default:
+			// Unverified failed Skill publish rows (no fence_status) must never
+			// emit definitive "not applied" until cleanup verifies command_replays.
+			return false
+		}
+	}
 	live := liveDecisionNoticeStatus(dbStatus, dbResult)
 	if live == targetStatus {
 		return true
@@ -182,19 +216,20 @@ func (s *Service) SendDecisionSystemInput(
 	var (
 		dbKind      string
 		dbStatus    string
+		dbView      json.RawMessage
 		dbResult    json.RawMessage
 		dbCreatedAt time.Time
 	)
-	if err := tx.QueryRow(ctx, `SELECT kind, status, result, created_at
+	if err := tx.QueryRow(ctx, `SELECT kind, status, view, result, created_at
 FROM decisions
 WHERE id = $1
-FOR UPDATE`, decisionID).Scan(&dbKind, &dbStatus, &dbResult, &dbCreatedAt); errors.Is(err, pgx.ErrNoRows) {
+FOR UPDATE`, decisionID).Scan(&dbKind, &dbStatus, &dbView, &dbResult, &dbCreatedAt); errors.Is(err, pgx.ErrNoRows) {
 		return ChangeResult{}, ErrNotFound
 	} else if err != nil {
 		return ChangeResult{}, err
 	}
 
-	if !isLiveDecisionStatusPermitted(dbKind, dbStatus, dbResult, noticeStatus) {
+	if !isLiveDecisionStatusPermitted(dbKind, dbStatus, dbView, dbResult, noticeStatus) {
 		if err := tx.Commit(ctx); err != nil {
 			return ChangeResult{}, err
 		}

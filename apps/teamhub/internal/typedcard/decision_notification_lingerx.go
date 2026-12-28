@@ -37,16 +37,51 @@ func decisionNotificationRank(status string) int {
 	}
 }
 
+func fenceStatus(resultJSON json.RawMessage) string {
+	if len(resultJSON) == 0 {
+		return ""
+	}
+	var env map[string]any
+	if json.Unmarshal(resultJSON, &env) != nil || env == nil {
+		return ""
+	}
+	fs, _ := env["fence_status"].(string)
+	return strings.TrimSpace(fs)
+}
+
 func decisionNoticeStatus(status string, resultJSON json.RawMessage) string {
-	if status == "failed" && len(resultJSON) > 0 {
-		var env map[string]any
-		if json.Unmarshal(resultJSON, &env) == nil && env != nil {
-			if fs, ok := env["fence_status"].(string); ok && strings.TrimSpace(fs) == "pending" {
-				return "failed_pending_confirmation"
-			}
-		}
+	if status == "failed" && fenceStatus(resultJSON) == "pending" {
+		return "failed_pending_confirmation"
 	}
 	return status
+}
+
+func isUnverifiedSkillPublishFailed(kind string, viewJSON, resultJSON json.RawMessage, status string) bool {
+	if status != "failed" || !isSkillPublishView(kind, viewJSON) {
+		return false
+	}
+	fs := fenceStatus(resultJSON)
+	return fs != "confirmed" && fs != "pending"
+}
+
+func hadPendingConfirmation(resultJSON json.RawMessage) bool {
+	if len(resultJSON) == 0 {
+		return false
+	}
+	var env map[string]any
+	if json.Unmarshal(resultJSON, &env) != nil || env == nil {
+		return false
+	}
+	if had, _ := env["had_pending_confirmation"].(bool); had {
+		return true
+	}
+	if fs, _ := env["fence_status"].(string); strings.TrimSpace(fs) == "pending" {
+		return true
+	}
+	if rns, _ := env["room_notified_status"].(string); strings.TrimSpace(rns) == "failed_pending_confirmation" {
+		return true
+	}
+	return false
 }
 
 func currentDelegatedNotifiedStatus(resultJSON json.RawMessage) string {
@@ -134,19 +169,20 @@ func decisionStatusHandoffMessageID(decisionID, noticeStatus string) string {
 }
 
 // decisionRoomHandoffMessageID preserves BASE's exact decisionHandoffMessageID
-// for normal first terminal outcomes (direct succeeded, confirmed failed,
-// denied, expired, and all non-Skill decisions) so mixed-version BASE/new
-// deliveries never emit duplicate Room messages. Distinct status-scoped IDs
-// are used strictly for failed_pending_confirmation and for reconciled
-// failed->succeeded corrections (deterministic across retries and never blocked
-// when legacy BASE failed already occupied decisionHandoffMessageID).
+// for initial terminal/pending Room handoffs (failed_pending_confirmation,
+// direct succeeded, direct confirmed failed, denied, expired, and all
+// non-Skill decisions) so an unmodified BASE worker resuming Room handoff
+// always sees originalID occupied and never emits a wrong or duplicate notice.
+// Distinct deterministic status-scoped IDs are used strictly for follow-up
+// transitions: reconciled failed->succeeded corrections and confirmed failed
+// finalizations after an earlier failed_pending_confirmation notice.
 func decisionRoomHandoffMessageID(decisionID, kind string, viewJSON, resultJSON json.RawMessage, noticeStatus string) string {
 	if isSkillPublishView(kind, viewJSON) {
-		if noticeStatus == "failed_pending_confirmation" {
-			return decisionStatusHandoffMessageID(decisionID, noticeStatus)
-		}
 		if noticeStatus == "succeeded" && isReconciledFromFailed(resultJSON) {
-			return decisionStatusHandoffMessageID(decisionID, "succeeded")
+			return decisionStatusHandoffMessageID(decisionID, "reconciled_succeeded")
+		}
+		if noticeStatus == "failed" && hadPendingConfirmation(resultJSON) {
+			return decisionStatusHandoffMessageID(decisionID, "confirmed_failed")
 		}
 	}
 	return decisionHandoffMessageID(decisionID)
@@ -215,6 +251,9 @@ func recordRoomNotifiedStatusInTx(ctx context.Context, tx pgx.Tx, decisionID str
 		"room_notified_status": targetStatus,
 		"room_notified_at":     stamp,
 	}
+	if targetStatus == "failed_pending_confirmation" {
+		patch["had_pending_confirmation"] = true
+	}
 	if targetStatus == "succeeded" {
 		patch["reconciled_notice_delivered_at"] = stamp
 	}
@@ -252,13 +291,18 @@ func (s *Service) MarkDelegatedNoticeDelivered(ctx context.Context, decisionID, 
 	defer tx.Rollback(ctx)
 
 	var (
+		dbKind   string
 		dbStatus string
+		dbView   json.RawMessage
 		dbResult json.RawMessage
 	)
-	if err := tx.QueryRow(ctx, `SELECT status, result FROM decisions WHERE id = $1 AND alter_ego_task_id IS NOT NULL FOR UPDATE`, decisionID).Scan(&dbStatus, &dbResult); errors.Is(err, pgx.ErrNoRows) {
+	if err := tx.QueryRow(ctx, `SELECT kind, status, view, result FROM decisions WHERE id = $1 AND alter_ego_task_id IS NOT NULL FOR UPDATE`, decisionID).Scan(&dbKind, &dbStatus, &dbView, &dbResult); errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	} else if err != nil {
 		return err
+	}
+	if isUnverifiedSkillPublishFailed(dbKind, dbView, dbResult, dbStatus) {
+		return tx.Commit(ctx)
 	}
 	liveStatus := decisionNoticeStatus(dbStatus, dbResult)
 	if liveStatus != noticeStatus || hasNotifiedDelegatedStatus(dbResult, noticeStatus) {

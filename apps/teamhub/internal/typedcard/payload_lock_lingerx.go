@@ -883,12 +883,15 @@ func (s *Service) checkClaimedDecisionPayloadLock(ctx context.Context, decisionI
 	if VerifyApprovedDecisionPayloadLock(claim.Kind, claim.View, claim.Request, claim.Answer) == nil {
 		return DecisionNotice{}, true, nil
 	}
-	_, _, cleanupErr, err := s.finishDecisionWithCleanup(ctx, claim, DecisionResult{
+	_, _, ownershipLost, cleanupErr, err := s.finishDecisionWithCleanup(ctx, claim, DecisionResult{
 		Status:  "failed",
 		Outcome: "payload_digest_mismatch: the approved payload changed before execution, so nothing ran. Request a fresh approval.",
 	})
 	if err != nil {
 		return DecisionNotice{}, false, err
+	}
+	if ownershipLost && isSkillPublishView(claim.Kind, claim.View) {
+		return DecisionNotice{}, false, cleanupErr
 	}
 	notice, err := s.HandOffDecision(ctx, decisionID)
 	if err != nil {
