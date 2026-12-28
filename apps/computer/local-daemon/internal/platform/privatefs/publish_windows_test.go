@@ -330,6 +330,84 @@ func TestWindowsPinParentsBlocksAncestorRenameAndDelete(t *testing.T) {
 	}
 }
 
+func TestWindowsPinnedHandleAccessFallbacks(t *testing.T) {
+	sid, err := CurrentSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := sid.String()
+	restoreFull := func(path string, isDir bool) {
+		sddl := "D:P(A;;FA;;;" + user + ")(A;;FA;;;SY)"
+		if isDir {
+			sddl = "D:P(A;OICI;FA;;;" + user + ")(A;OICI;FA;;;SY)"
+		}
+		sd, sdErr := windows.SecurityDescriptorFromString(sddl)
+		if sdErr != nil {
+			return
+		}
+		acl, _, aclErr := sd.DACL()
+		if aclErr != nil || acl == nil {
+			return
+		}
+		_ = windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
+	}
+
+	// 1. Traverse-only ancestor (denies FILE_LIST_DIRECTORY, grants
+	// FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC |
+	// SYNCHRONIZE = 0x1600A0): pinParents falls back to FILE_TRAVERSE and still
+	// engages IoCheckShareAccess to block renaming the ancestor.
+	root := t.TempDir()
+	traverseOnly := filepath.Join(root, "traverse-only")
+	childDir := filepath.Join(traverseOnly, "private")
+	secret := filepath.Join(childDir, "secret.json")
+	if err := EnsureDir(traverseOnly); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFile(secret, []byte("ok"), true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { restoreFull(traverseOnly, true) })
+	setSDDLForTest(t, traverseOnly, "D:P(A;;0x1600A0;;;"+user+")(A;;FA;;;SY)", true)
+
+	release, err := pinParents(secret)
+	if err != nil {
+		t.Fatalf("pinParents under traverse-only ancestor failed: %v", err)
+	}
+	if err := os.Rename(traverseOnly, traverseOnly+".moved"); err == nil {
+		release()
+		t.Fatal("traverse-only pinned ancestor directory was renamed")
+	}
+	release()
+	if got, err := ReadFile(secret, 0); err != nil || string(got) != "ok" {
+		t.Fatalf("ReadFile under traverse-only ancestor = (%q, %v), want (\"ok\", nil)", got, err)
+	}
+
+	// 2. File whose broken DACL strips owner FILE_READ_DATA and FILE_EXECUTE
+	// (leaving FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE =
+	// 0x160080): ProtectFile falls back to the caller-requested rights and
+	// repairs the DACL to owner-only FullControl.
+	brokenDir := filepath.Join(root, "broken-file-dir")
+	if err := EnsureDir(brokenDir); err != nil {
+		t.Fatal(err)
+	}
+	brokenFile := filepath.Join(brokenDir, "broken.json")
+	if err := WriteFile(brokenFile, []byte("repaired"), true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { restoreFull(brokenFile, false) })
+	setSDDLForTest(t, brokenFile, "D:P(A;;0x160080;;;"+user+")(A;;FA;;;SY)(A;;FR;;;AU)", true)
+
+	if err := ProtectFile(brokenFile); err != nil {
+		t.Fatalf("ProtectFile failed to repair file without owner FILE_READ_DATA: %v", err)
+	}
+	if err := CheckPath(brokenFile, "file", true); err != nil {
+		t.Fatalf("CheckPath after ProtectFile repair: %v", err)
+	}
+	if got, err := ReadFile(brokenFile, 0); err != nil || string(got) != "repaired" {
+		t.Fatalf("ReadFile after ProtectFile repair = (%q, %v), want (\"repaired\", nil)", got, err)
+	}
+}
+
 func TestWindowsProtectFileAndStagingHandlesOmitShareDelete(t *testing.T) {
 	root := t.TempDir()
 	target := filepath.Join(root, "credential.json")

@@ -16,7 +16,47 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const shareReadWrite = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE
+const (
+	shareReadWrite = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE
+
+	// shareAccessRights is the set of Win32 access bits that cause
+	// ntoskrnl!IoCheckShareAccess to enforce dwShareMode on an open handle.
+	// Handles opened with only metadata/security rights (FILE_READ_ATTRIBUTES,
+	// READ_CONTROL, WRITE_DAC, SYNCHRONIZE) bypass IoCheckShareAccess, so
+	// omitting FILE_SHARE_DELETE alone does not block rename or delete.
+	shareAccessRights = windows.FILE_READ_DATA |
+		windows.FILE_WRITE_DATA |
+		windows.FILE_APPEND_DATA |
+		windows.FILE_EXECUTE |
+		windows.DELETE |
+		windows.GENERIC_READ |
+		windows.GENERIC_WRITE |
+		windows.GENERIC_EXECUTE |
+		windows.GENERIC_ALL
+)
+
+// createPinnedHandle opens name with shareMode (omitting FILE_SHARE_DELETE)
+// while ensuring dwDesiredAccess engages NTFS IoCheckShareAccess. When access
+// only asks for metadata/security rights, it first tries
+// FILE_LIST_DIRECTORY/FILE_READ_DATA (0x0001), falls back to
+// FILE_TRAVERSE/FILE_EXECUTE (0x0020) on ERROR_ACCESS_DENIED (still enforced by
+// IoCheckShareAccess on traverse-only ancestors), and falls back to access
+// alone only if both are denied (e.g. locked-down ancestors or repairing a
+// DACL that stripped owner read access).
+func createPinnedHandle(name *uint16, access, shareMode, disposition uint32, sa *windows.SecurityAttributes, flags uint32) (windows.Handle, error) {
+	if access&shareAccessRights != 0 {
+		return windows.CreateFile(name, access, shareMode, sa, disposition, flags, 0)
+	}
+	handle, err := windows.CreateFile(name, access|windows.FILE_LIST_DIRECTORY, shareMode, sa, disposition, flags, 0)
+	if err == nil || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return handle, err
+	}
+	handle, err = windows.CreateFile(name, access|windows.FILE_TRAVERSE, shareMode, sa, disposition, flags, 0)
+	if err == nil || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return handle, err
+	}
+	return windows.CreateFile(name, access, shareMode, sa, disposition, flags, 0)
+}
 
 var (
 	openReadHandle     = openReadFileHandle
@@ -120,7 +160,7 @@ func pinParents(path string) (func(), error) {
 			closeAll()
 			return nil, err
 		}
-		handle, err := windows.CreateFile(name, windows.FILE_READ_ATTRIBUTES, shareReadWrite, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		handle, err := createPinnedHandle(name, windows.FILE_READ_ATTRIBUTES, shareReadWrite, windows.OPEN_EXISTING, nil, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT)
 		if err != nil {
 			closeAll()
 			return nil, &os.PathError{Op: "open private ancestor", Path: paths[i], Err: err}
@@ -153,7 +193,13 @@ func openHandleWithShare(path string, access, shareMode, disposition uint32, sa 
 	if err != nil {
 		return nil, err
 	}
-	handle, err := windows.CreateFile(name, access|windows.READ_CONTROL, shareMode, sa, disposition, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	const openFlags = windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.FILE_FLAG_BACKUP_SEMANTICS
+	var handle windows.Handle
+	if shareMode&windows.FILE_SHARE_DELETE == 0 {
+		handle, err = createPinnedHandle(name, access|windows.READ_CONTROL, shareMode, disposition, sa, openFlags)
+	} else {
+		handle, err = windows.CreateFile(name, access|windows.READ_CONTROL, shareMode, sa, disposition, openFlags, 0)
+	}
 	if err != nil {
 		return nil, &os.PathError{Op: "open private path", Path: path, Err: err}
 	}
