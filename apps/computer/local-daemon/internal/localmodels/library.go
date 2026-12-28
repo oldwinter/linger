@@ -5084,10 +5084,10 @@ func (l *Library) startLibraryStreamWithFence(
 		}
 		return nil, &refusal
 	}
-	exited := legacyExit(cmd)
+	exited, done := legacyExitWithDone(cmd)
 	ok = true
 	return func(consume func([]byte) bool) jobTailResult {
-		return l.tailLegacy(action, output.Name(), exited, consume)
+		return l.tailLegacyWithDone(action, output.Name(), exited, done, consume)
 	}, nil
 }
 
@@ -5197,7 +5197,11 @@ type jobTailResult struct {
 
 // Older installed Kits publish both upgrades and model actions to JSONL.
 func (l *Library) tailLegacy(action Action, path string, exited <-chan int, consume func([]byte) bool) jobTailResult {
-	defer func() { _ = os.Remove(path) }()
+	return l.tailLegacyWithDone(action, path, exited, nil, consume)
+}
+
+func (l *Library) tailLegacyWithDone(action Action, path string, exited <-chan int, done <-chan struct{}, consume func([]byte) bool) jobTailResult {
+	defer removeLegacyFiles(done, path)
 	var (
 		stderrRing []string
 		logged     int

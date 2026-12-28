@@ -4,6 +4,7 @@ import compileall
 import hashlib
 import io
 import json
+import os
 import pathlib
 import re
 import sys
@@ -43,15 +44,34 @@ def unpack(source, archive, destination):
 def ensure_bytecode(root):
     # Precompile bytecode for the current Python interpreter so tests that run
     # localmodels with PYTHONDONTWRITEBYTECODE=1 do not re-parse every module
-    # from source on each subprocess launch.
+    # from source on each subprocess launch. Write the completion marker
+    # atomically after compileall finishes so partial runs are retried and
+    # published caches are never rewritten while other test binaries read.
     cache_tag = sys.implementation.cache_tag
     if not cache_tag:
         return
     pkg_dir = root / "localmodels"
-    sentinel = pkg_dir / "__pycache__" / f"model_server.{cache_tag}.pyc"
-    if sentinel.is_file():
+    cache_dir = pkg_dir / "__pycache__"
+    marker = cache_dir / f".bytecode-ready.{cache_tag}"
+    if marker.is_file():
         return
     compileall.compile_dir(str(pkg_dir), quiet=1)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=cache_dir, prefix=".bytecode-ready.", delete=False
+        ) as tmp:
+            tmp.write(b"ok\n")
+            tmp_path = tmp.name
+        os.replace(tmp_path, marker)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def prepare(source, cache):
