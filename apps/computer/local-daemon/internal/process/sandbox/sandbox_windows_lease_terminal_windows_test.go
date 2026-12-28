@@ -169,10 +169,9 @@ func TestWindowsNonAliasRetryOpsTerminateOnSchemaAliasCapError(t *testing.T) {
 	owner := windowsACLLeaseJournalOwner{PID: 99101, CreationTime: 991010, InstanceID: "cap-inst", Mode: windowsSealModeReadOnly.String()}
 	rmKey := windowsSealKey{fallbackPath: `c:\p22-cap-rm`}
 	rbKey := windowsSealKey{fallbackPath: `c:\p22-cap-rb`}
-	writeOverflowJournal(windowsACLJournalSchemaVersion, "cap-remove-entry", fRemove, false, windowsFileIdentity{volumeSerial: 1, fileIndexLow: 11}, "D:", false, owner)
-	writeOverflowJournal(windowsACLJournalSchemaVersionV1, "cap-rollback-entry", fRollback, false, windowsFileIdentity{volumeSerial: 1, fileIndexLow: 12}, "D:", false, owner)
 
-	// Seed a real sealed directory for SyncOwnerMode so we also verify
+	// Seed a real sealed directory for SyncOwnerMode first so journalDir is
+	// created on disk before writing overflow fixtures, and so we also verify
 	// terminalJournalBlocked preserves fail-closed descendant blocking.
 	roDirLease, _, err := sealReadOnlyPathLease(dirSync)
 	if err != nil {
@@ -205,6 +204,8 @@ func TestWindowsNonAliasRetryOpsTerminateOnSchemaAliasCapError(t *testing.T) {
 		_, _ = verifyAndRestoreWindowsDACL(dirSync, syncOrigSDDL, syncOrigProt, syncFID, true, true, true)
 	})
 	_ = pinDirLease
+	writeOverflowJournal(windowsACLJournalSchemaVersion, "cap-remove-entry", fRemove, false, windowsFileIdentity{volumeSerial: 1, fileIndexLow: 11}, "D:", false, owner)
+	writeOverflowJournal(windowsACLJournalSchemaVersionV1, "cap-rollback-entry", fRollback, false, windowsFileIdentity{volumeSerial: 1, fileIndexLow: 12}, "D:", false, owner)
 	writeOverflowJournal(windowsACLJournalSchemaVersion, syncEntryID, dirSync, true, syncFID, syncOrigSDDL, syncOrigProt, syncOwner)
 
 	enqueuePendingJournalOp(windowsPendingJournalOp{
@@ -511,6 +512,115 @@ func TestWindowsOversizedJournalStopsAutoRetryAndPreservesBlocking(t *testing.T)
 		}
 		if err := RetryPendingUnlocks(); err != nil {
 			t.Fatalf("second RetryPendingUnlocks() should be clean no-op after peer-watch terminal block, got %v", err)
+		}
+	})
+
+	t.Run("repaired_terminal_downgrade_transient_final_release_clears_terminal_block_and_converges", func(t *testing.T) {
+		journalDir := useIsolatedWindowsJournalDir(t)
+		resetPendingJournalOpsForTest(t)
+
+		origSchedule := windowsPendingRetrySchedule
+		origBackoffs := restoreRetryBackoffs
+		windowsPendingRetrySchedule = nil
+		restoreRetryBackoffs = nil
+		t.Cleanup(func() {
+			windowsPendingRetrySchedule = origSchedule
+			restoreRetryBackoffs = origBackoffs
+		})
+
+		root := t.TempDir()
+		ancDir := filepath.Join(root, "rh-repaired-dg")
+		childDir := filepath.Join(ancDir, ".claude")
+		if err := os.MkdirAll(childDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sibling := filepath.Join(childDir, "sib.txt")
+		if err := os.WriteFile(sibling, []byte("init"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origAncDACL := captureExactDACL(t, ancDir)
+
+		roLease, _, err := sealReadOnlyPathLease(ancDir)
+		if err != nil {
+			t.Fatalf("sealReadOnlyPathLease: %v", err)
+		}
+		pinLease, _, err := sealParentPinPathLease(ancDir)
+		if err != nil {
+			_ = releaseWindowsSealLease(roLease)
+			t.Fatalf("sealParentPinPathLease: %v", err)
+		}
+		windowsSealMu.Lock()
+		st := windowsSealState[roLease.key]
+		entryID, origSDDL, origProt, fid := st.journalEntryID, st.origSDDL, st.wasProtected, st.fileID
+		windowsSealMu.Unlock()
+		var childLeaseRef *windowsSealLease
+		cleanupTerminalHierarchy(t, ancDir, roLease.key, origSDDL, origProt, fid, &childLeaseRef)
+
+		journalPath := filepath.Join(journalDir, entryID+".json")
+		validJournalBytes, err := os.ReadFile(journalPath)
+		if err != nil {
+			t.Fatalf("read valid journal before oversize: %v", err)
+		}
+
+		// Step 1: Oversized journal during downgrade sets terminalJournalBlocked.
+		if err := os.WriteFile(journalPath, oversizedPayload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := releaseWindowsSealLease(roLease); !errors.Is(err, errWindowsJournalOversize) {
+			t.Fatalf("downgrade releaseWindowsSealLease(oversized) = %v, want errWindowsJournalOversize", err)
+		}
+		childLease, _, err := sealParentPinPathLease(childDir)
+		if err != nil {
+			t.Fatalf("sealParentPinPathLease(childDir): %v", err)
+		}
+		childLeaseRef = &childLease
+
+		// Step 2: Repair the journal file back to valid JSON, then inject a
+		// transient non-terminal restore error during final ParentPin release.
+		if err := os.WriteFile(journalPath, validJournalBytes, 0o600); err != nil {
+			t.Fatalf("restore valid journal bytes: %v", err)
+		}
+		transientErr := errors.New("simulated transient final restore error")
+		var failRestore atomic.Bool
+		failRestore.Store(true)
+		origRestore := restoreWindowsDACLHandleFn
+		restoreWindowsDACLHandleFn = func(handle windows.Handle, cleanPath, sddl string, protected bool) error {
+			if failRestore.Load() && matchesWindowsTestPath(cleanPath, ancDir) {
+				return transientErr
+			}
+			return origRestore(handle, cleanPath, sddl, protected)
+		}
+		t.Cleanup(func() {
+			failRestore.Store(false)
+			restoreWindowsDACLHandleFn = origRestore
+		})
+		if err := releaseWindowsSealLease(pinLease); !errors.Is(err, transientErr) {
+			t.Fatalf("final releaseWindowsSealLease(transient) = %v, want %v", err, transientErr)
+		}
+
+		// Step 3: Stale terminalJournalBlocked MUST be cleared so pendingRestore
+		// stays queued and retries cleanly while still blocking descendants.
+		windowsSealMu.Lock()
+		stMid := windowsSealState[roLease.key]
+		midOK := stMid != nil && !stMid.terminalJournalBlocked && stMid.pendingRestore && stMid.blocksDescendants()
+		hasWork := hasPendingRetryWorkLocked()
+		windowsSealMu.Unlock()
+		if !midOK {
+			t.Fatal("expected stale terminalJournalBlocked cleared with pendingRestore=true and blocksDescendants=true")
+		}
+		if !hasWork {
+			t.Fatal("expected pendingRestore visible to retry queue after clearing stale terminalJournalBlocked")
+		}
+
+		// Step 4: Clearing the transient fault allows RetryPendingUnlocks to
+		// restore ancDir and wake the deferred child cleanly.
+		failRestore.Store(false)
+		if err := RetryPendingUnlocks(); err != nil {
+			t.Fatalf("RetryPendingUnlocks(after transient fault cleared): %v", err)
+		}
+		assertExactDACLEqual(t, "ancDir restored after repaired downgrade + transient retry", origAncDACL, captureExactDACL(t, ancDir))
+		if err := os.WriteFile(sibling, []byte("writable-after-converge"), 0o600); err != nil {
+			t.Fatalf("expected child sibling writable after ancestor converged: %v", err)
 		}
 	})
 }

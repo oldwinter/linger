@@ -489,10 +489,15 @@ func finishTransitionWithSlot(
 			state.pendingRestore = false
 			state.deferredByAncestor = false
 		case windowsTransitionScheduleRetry:
-			// Clear peer-watch on a failed local restore/downgrade so
+			// Clear peer-watch and any stale terminalJournalBlocked flag on a
+			// non-terminal/transient failure so pendingRestore is never
+			// stranded behind a previously repaired terminal downgrade, and
 			// reconcilePeerWatchedAncestors can NEVER delete this uncommitted
 			// pendingRestore entry before it commits cleanly.
 			newlyQueued := !state.pendingRestore
+			if !isTerminalWindowsJournalError(outcome.err) {
+				state.terminalJournalBlocked = false
+			}
 			state.awaitingPeerAncestor = false
 			state.pendingRestore = true
 			state.deferredByAncestor = false

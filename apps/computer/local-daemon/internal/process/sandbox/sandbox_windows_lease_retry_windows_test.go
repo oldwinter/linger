@@ -562,12 +562,6 @@ func TestWindowsRetryWorkerKeepsNormalRetriesInitialBackoffAndDeterministicDedup
 		origRetryFn := retryPendingUnlocksFn
 		origWarnFn := windowsPendingRetryWarnFn
 		origSchedule := windowsPendingRetrySchedule
-		t.Cleanup(func() {
-			retryPendingUnlocksFn = origRetryFn
-			windowsPendingRetryWarnFn = origWarnFn
-			windowsPendingRetrySchedule = origSchedule
-		})
-
 		windowsPendingRetrySchedule = []time.Duration{50 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond}
 		windowsPendingRetryWarnFn = func(error) {}
 
@@ -579,7 +573,13 @@ func TestWindowsRetryWorkerKeepsNormalRetriesInitialBackoffAndDeterministicDedup
 			delete(windowsSealState, peerKey)
 			delete(windowsSealState, normalKey)
 			delete(windowsSealState, childKey)
+			wakePendingRetryWorkerLocked()
 			windowsSealMu.Unlock()
+			if waitForWindowsRetryWorkerIdle(t) {
+				retryPendingUnlocksFn = origRetryFn
+				windowsPendingRetryWarnFn = origWarnFn
+				windowsPendingRetrySchedule = origSchedule
+			}
 		})
 
 		var ticks atomic.Int32
