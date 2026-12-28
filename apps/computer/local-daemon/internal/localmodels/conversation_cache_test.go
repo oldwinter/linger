@@ -64,6 +64,7 @@ func observeCacheModel(lib *Library, id string) *PiModelInstance {
 }
 
 func TestKitCacheLifecycle(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.tool.Python = kitfixture.Python(t)
 	module := filepath.Join(fake.tool.ModuleDirectory, "localmodels")
@@ -191,6 +192,7 @@ sys.stdin.read()
 }
 
 func TestHasConversationCacheSlowStartupSurvivesProbeTimeout(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.tool.Python = kitfixture.Python(t)
 	module := filepath.Join(fake.tool.ModuleDirectory, "localmodels")

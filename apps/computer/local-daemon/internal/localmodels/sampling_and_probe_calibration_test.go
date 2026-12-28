@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -641,5 +642,20 @@ func TestAtomicSameLayerEndpointKeyBindingNeverCrossesEndpoints(t *testing.T) {
 	}
 	if targets[0].apiKeyFile != "" || targets[0].apiKey != "" {
 		t.Fatalf("engine_telemetry inherited endpointA key onto endpointB: file=%q key=%q", targets[0].apiKeyFile, targets[0].apiKey)
+	}
+
+	bindings := scan.records[0].resolveEndpointKeyBindings()
+	if len(bindings) != 2 {
+		t.Fatalf("resolveEndpointKeyBindings = %d bindings, want 2: %+v", len(bindings), bindings)
+	}
+	bBinding, aBinding := bindings[0], bindings[1]
+	if !sameEndpointRoot(bBinding.baseURL, endpointB) || bBinding.apiKeyFile != "" || bBinding.requestModel != "Spark-B" {
+		t.Fatalf("endpointB binding = %+v, want baseURL=%q empty apiKeyFile requestModel=Spark-B", bBinding, endpointB)
+	}
+	if !sameEndpointRoot(aBinding.baseURL, endpointA) || aBinding.apiKeyFile != filepath.Clean(keyPathA) || aBinding.requestModel != "spark-cross-layer" {
+		t.Fatalf("endpointA binding = %+v, want baseURL=%q apiKeyFile=%q requestModel=spark-cross-layer", aBinding, endpointA, filepath.Clean(keyPathA))
+	}
+	if slices.Contains(aBinding.aliases, "Spark-B") || slices.Contains(aBinding.aliases, "localmodels-lib-spark/Spark-B") {
+		t.Fatalf("endpointA binding inherited endpointB aliases: %+v", aBinding.aliases)
 	}
 }

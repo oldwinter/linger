@@ -30,7 +30,10 @@ type tarFixtureEntry struct {
 func writeTarGzFixture(t *testing.T, path string, entries []tarFixtureEntry) (shaHex string, size int64) {
 	t.Helper()
 	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
+	gz, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		t.Fatalf("create gzip writer: %v", err)
+	}
 	tw := tar.NewWriter(gz)
 	for _, entry := range entries {
 		typeflag := entry.Typeflag
