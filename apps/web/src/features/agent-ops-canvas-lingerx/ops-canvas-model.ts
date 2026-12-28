@@ -436,10 +436,20 @@ export function areGroupGeometriesEqual(
   b: readonly OpsCanvasGroupGeometry[],
 ): boolean {
   if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    const ga = a[i]!;
-    const gb = b[i]!;
+  const safeA = Array.isArray(a)
+    ? a.filter((g): g is OpsCanvasGroupGeometry =>
+        Boolean(g && typeof g === "object" && typeof g.id === "string"),
+      )
+    : [];
+  const safeB = Array.isArray(b)
+    ? b.filter((g): g is OpsCanvasGroupGeometry =>
+        Boolean(g && typeof g === "object" && typeof g.id === "string"),
+      )
+    : [];
+  if (safeA.length !== safeB.length) return false;
+  for (let i = 0; i < safeA.length; i += 1) {
+    const ga = safeA[i]!;
+    const gb = safeB[i]!;
     if (
       ga.id !== gb.id ||
       ga.label !== gb.label ||

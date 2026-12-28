@@ -106,6 +106,30 @@ function upsertZoneInSnapshot(
   };
 }
 
+function upsertExistingZoneInSnapshot(
+  snapshot: OpsCanvasSnapshotResponse,
+  rawZone: OpsCanvasProjectZone | null | undefined,
+): OpsCanvasSnapshotResponse {
+  if (!snapshot || typeof snapshot !== "object") return snapshot;
+  const zone = normalizeProjectZone(rawZone);
+  if (!zone) return snapshot;
+  const existing = safeActiveZones(snapshot.zones);
+  const index = existing.findIndex((item) => item.zoneId === zone.zoneId);
+  // P1-08: Never resurrect a zone deleted by SSE while an add/remove member
+  // request was in flight.
+  if (index < 0) return snapshot;
+  if (zone.archivedAt) {
+    return {
+      ...snapshot,
+      zones: existing.filter((item) => item.zoneId !== zone.zoneId),
+    };
+  }
+  return {
+    ...snapshot,
+    zones: existing.map((item, idx) => (idx === index ? zone : item)),
+  };
+}
+
 function removeZoneFromSnapshot(
   snapshot: OpsCanvasSnapshotResponse,
   zoneId: string,
@@ -748,7 +772,7 @@ export function useAddOpsCanvasZoneMember(defaultTenantId: string) {
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
           current && res && typeof res === "object"
-            ? upsertZoneInSnapshot(current, res.zone)
+            ? upsertExistingZoneInSnapshot(current, res.zone)
             : current,
       );
     },
@@ -845,7 +869,7 @@ export function useRemoveOpsCanvasZoneMember(defaultTenantId: string) {
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
           current && res && typeof res === "object"
-            ? upsertZoneInSnapshot(current, res.zone)
+            ? upsertExistingZoneInSnapshot(current, res.zone)
             : current,
       );
     },

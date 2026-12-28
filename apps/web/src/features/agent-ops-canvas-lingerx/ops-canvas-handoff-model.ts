@@ -263,14 +263,10 @@ export function resolveWireEndpointNodeId(
   geometries: ReadonlyMap<string, OpsCanvasNodeGeometry>,
   nodes: readonly OpsCanvasNode[],
 ): string | null {
-  if (
-    !endpoint ||
-    typeof endpoint !== "object" ||
-    typeof endpoint.id !== "string"
-  ) {
+  if (!endpoint || typeof endpoint !== "object") {
     return null;
   }
-  const id = endpoint.id.trim();
+  const id = safeIdString(endpoint.id);
   if (!id) return null;
 
   if (endpoint.kind === "room") {
@@ -280,8 +276,9 @@ export function resolveWireEndpointNodeId(
     if (geometries.has(sideChatKey)) return sideChatKey;
     for (const node of nodes) {
       if (
+        node &&
         (node.kind === "room" || node.kind === "side_chat") &&
-        node.roomId === id &&
+        safeIdString(node.roomId) === id &&
         geometries.has(node.id)
       ) {
         return node.id;
@@ -295,8 +292,9 @@ export function resolveWireEndpointNodeId(
     if (geometries.has(agentKey)) return agentKey;
     for (const node of nodes) {
       if (
+        node &&
         node.kind === "agent" &&
-        node.agentId === id &&
+        safeIdString(node.agentId) === id &&
         geometries.has(node.id)
       ) {
         return node.id;
@@ -308,7 +306,12 @@ export function resolveWireEndpointNodeId(
   const taskKey = `task:${id}`;
   if (geometries.has(taskKey)) return taskKey;
   for (const node of nodes) {
-    if (node.kind === "task" && node.taskId === id && geometries.has(node.id)) {
+    if (
+      node &&
+      node.kind === "task" &&
+      safeIdString(node.taskId) === id &&
+      geometries.has(node.id)
+    ) {
       return node.id;
     }
   }
@@ -603,6 +606,8 @@ export function computeHandoffWireGeometry(
 }
 
 const WIRE_PILL_CANDIDATE_T = [0.5, 0.34, 0.66, 0.24, 0.76, 0.18, 0.82];
+const WIRE_PILL_OFFCURVE_T = [0.5, 0.34, 0.66];
+const WIRE_PILL_NORMAL_OFFSETS = [28, -28, 48, -48, 72, -72, 96, -96];
 
 function evaluateCubicBezierPoint(
   curve: HandoffWireCurveGeometry,
@@ -627,14 +632,64 @@ function evaluateCubicBezierPoint(
   };
 }
 
+function evaluateCubicBezierNormal(
+  curve: HandoffWireCurveGeometry,
+  t: number,
+): { readonly nx: number; readonly ny: number } {
+  const u = 1 - t;
+  const dx =
+    3 * u * u * (curve.p1x - curve.fromX) +
+    6 * u * t * (curve.p2x - curve.p1x) +
+    3 * t * t * (curve.toX - curve.p2x);
+  const dy =
+    3 * u * u * (curve.p1y - curve.fromY) +
+    6 * u * t * (curve.p2y - curve.p1y) +
+    3 * t * t * (curve.toY - curve.p2y);
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-4) {
+    return { nx: 0, ny: -1 };
+  }
+  return { nx: -dy / len, ny: dx / len };
+}
+
+function computePillOverlapArea(
+  pt: { readonly x: number; readonly y: number },
+  obstacleRects: readonly {
+    readonly left: number;
+    readonly right: number;
+    readonly top: number;
+    readonly bottom: number;
+  }[],
+  pillHalfW: number,
+  pillHalfH: number,
+  margin: number,
+): number {
+  const pillLeft = pt.x - pillHalfW - margin;
+  const pillRight = pt.x + pillHalfW + margin;
+  const pillTop = pt.y - pillHalfH - margin;
+  const pillBottom = pt.y + pillHalfH + margin;
+  let totalArea = 0;
+  for (const rect of obstacleRects) {
+    const overlapW =
+      Math.min(pillRight, rect.right) - Math.max(pillLeft, rect.left);
+    if (overlapW <= 0) continue;
+    const overlapH =
+      Math.min(pillBottom, rect.bottom) - Math.max(pillTop, rect.top);
+    if (overlapH <= 0) continue;
+    totalArea += overlapW * overlapH;
+  }
+  return totalArea;
+}
+
 /**
  * Picks a collision-free point along a cubic handoff curve so wire pills
- * (especially actionable approval pills) do not land on top of intermediate
- * cards when a cross-board wire passes behind another card.
+ * (especially actionable approval pills) avoid overlapping cards, live resize
+ * handles, and previously placed pills (P2-11). Falls back to deterministic
+ * off-curve normal offsets in dense gaps, or minimum overlap area if packed.
  */
 export function findClearWirePillPosition(
   curve: HandoffWireCurveGeometry,
-  cardRects: readonly {
+  obstacleRects: readonly {
     readonly left: number;
     readonly right: number;
     readonly top: number;
@@ -643,36 +698,62 @@ export function findClearWirePillPosition(
   pillHalfW: number,
   pillHalfH: number,
 ): { readonly x: number; readonly y: number } {
-  if (cardRects.length === 0) {
+  if (obstacleRects.length === 0) {
     return { x: curve.midX, y: curve.midY };
   }
   const margin = 8;
+  let bestPt: { readonly x: number; readonly y: number } = {
+    x: curve.midX,
+    y: curve.midY,
+  };
+  let bestOverlap = Infinity;
+
   for (const t of WIRE_PILL_CANDIDATE_T) {
     const pt =
       t === 0.5
         ? { x: curve.midX, y: curve.midY }
         : evaluateCubicBezierPoint(curve, t);
-    const pillLeft = pt.x - pillHalfW - margin;
-    const pillRight = pt.x + pillHalfW + margin;
-    const pillTop = pt.y - pillHalfH - margin;
-    const pillBottom = pt.y + pillHalfH + margin;
-    let collides = false;
-    for (const rect of cardRects) {
-      if (
-        pillLeft < rect.right &&
-        pillRight > rect.left &&
-        pillTop < rect.bottom &&
-        pillBottom > rect.top
-      ) {
-        collides = true;
-        break;
-      }
-    }
-    if (!collides) {
-      return pt;
+    const overlap = computePillOverlapArea(
+      pt,
+      obstacleRects,
+      pillHalfW,
+      pillHalfH,
+      margin,
+    );
+    if (overlap === 0) return pt;
+    if (overlap < bestOverlap) {
+      bestOverlap = overlap;
+      bestPt = pt;
     }
   }
-  return { x: curve.midX, y: curve.midY };
+
+  for (const offset of WIRE_PILL_NORMAL_OFFSETS) {
+    for (const t of WIRE_PILL_OFFCURVE_T) {
+      const base =
+        t === 0.5
+          ? { x: curve.midX, y: curve.midY }
+          : evaluateCubicBezierPoint(curve, t);
+      const normal = evaluateCubicBezierNormal(curve, t);
+      const pt = {
+        x: Math.round((base.x + normal.nx * offset) * 100) / 100,
+        y: Math.round((base.y + normal.ny * offset) * 100) / 100,
+      };
+      const overlap = computePillOverlapArea(
+        pt,
+        obstacleRects,
+        pillHalfW,
+        pillHalfH,
+        margin,
+      );
+      if (overlap === 0) return pt;
+      if (overlap < bestOverlap) {
+        bestOverlap = overlap;
+        bestPt = pt;
+      }
+    }
+  }
+
+  return bestPt;
 }
 
 /** Returns valid pending run entries even when a wire payload omits `pendingRuns`. */

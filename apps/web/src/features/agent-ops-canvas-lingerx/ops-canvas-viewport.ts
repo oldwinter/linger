@@ -123,18 +123,9 @@ export function clampGroupGeometry(
 export function clampViewportForUi(
   viewport: Partial<OpsCanvasViewport> | null | undefined,
 ): OpsCanvasViewport {
-  return {
-    x: clampCoordinate(viewport?.x ?? OPS_CANVAS_DEFAULT_VIEWPORT.x, 0),
-    y: clampCoordinate(viewport?.y ?? OPS_CANVAS_DEFAULT_VIEWPORT.y, 0),
-    zoom: roundCoord(
-      clampFinite(
-        viewport?.zoom ?? OPS_CANVAS_DEFAULT_VIEWPORT.zoom,
-        OPS_CANVAS_UI_ZOOM_MIN,
-        OPS_CANVAS_UI_ZOOM_MAX,
-        1,
-      ),
-    ),
-  };
+  // P2-08: Preserve full floating-point zoom & translation precision through
+  // hydration, state updates, and keyboard panning (round only for HUD % text).
+  return clampViewportLive(viewport);
 }
 
 /**

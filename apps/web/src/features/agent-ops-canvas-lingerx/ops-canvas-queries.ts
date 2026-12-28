@@ -25,6 +25,11 @@ import {
   generateQueueOperationId,
   sanitizeDetailReason,
 } from "./ops-canvas-model";
+import {
+  getOpsCanvasTenantSyncStore,
+  normalizeOpsCanvasSnapshot,
+  opsCanvasSnapshotQueryKey,
+} from "./ops-canvas-sync-store";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type {
   ObsidianJsonCanvasDocument,
@@ -38,9 +43,7 @@ import type {
 
 const OPS_CANVAS_SSE_COALESCE_MS = 250;
 
-export function opsCanvasSnapshotQueryKey(tenantId: string) {
-  return ["teamhub", tenantId, "ops-canvas-snapshot"] as const;
-}
+export { opsCanvasSnapshotQueryKey };
 
 const OPS_CANVAS_RELEVANT_RESOURCES = new Set<string>([
   "ops-canvas",
@@ -117,12 +120,15 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
       if (!runtime) {
         throw new Error("TeamHub runtime is unavailable.");
       }
-      return await teamHubData(
+      const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+      const readStartEpoch = store.getWriteEpoch();
+      const raw = await teamHubData(
         runtime.client.api.GET("/v0/tenants/{tenantId}/ops-canvas/snapshot", {
           params: { path: { tenantId } },
           signal,
         }),
       );
+      return store.reconcileIncomingSnapshot(raw, readStartEpoch);
     },
     queryKey: opsCanvasSnapshotQueryKey(tenantId),
     refetchInterval: false,
@@ -130,6 +136,7 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
     refetchOnWindowFocus: visible,
     retry: (failureCount, error) =>
       !isOpsCanvasFallbackError(error) && failureCount < 1,
+    select: (data) => normalizeOpsCanvasSnapshot(data),
     staleTime: 4_000,
   });
 
@@ -317,20 +324,29 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
       ) {
         return;
       }
+      const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+      store.advanceWriteEpoch(layout);
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(tenantId),
         (current) => {
           if (!current) return current;
+          const normalizedCurrent = normalizeOpsCanvasSnapshot(current);
+          const normalizedBase = context?.baseSnapshot
+            ? normalizeOpsCanvasSnapshot(context.baseSnapshot)
+            : undefined;
           // If a newer SSE snapshot with a different layout arrived while this PUT was in flight,
           // do not regress the newer remote snapshot layout with this older response.
           if (
-            context?.baseSnapshot &&
-            current !== context.baseSnapshot &&
-            !areCanvasLayoutsEqual(context.baseSnapshot.layout, current.layout)
+            normalizedBase &&
+            current !== context?.baseSnapshot &&
+            !areCanvasLayoutsEqual(
+              normalizedBase.layout,
+              normalizedCurrent.layout,
+            )
           ) {
-            return current;
+            return normalizedCurrent;
           }
-          return { ...current, layout };
+          return { ...normalizedCurrent, layout };
         },
       );
     },

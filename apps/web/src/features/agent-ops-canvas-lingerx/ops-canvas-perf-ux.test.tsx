@@ -1159,7 +1159,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       "ops-canvas-handoff-pill-hw-approval",
     );
     expect(approvalPill.className).toContain("pointer-events-auto");
-    expect(approvalPill.className).toContain("z-[22]");
+    expect(approvalPill.className).toContain("z-[26]");
     expect(approvalPill.className).toContain("opacity-90");
 
     // [P2-9] Hover spotlight clears on Escape and when hovered node is removed
@@ -1839,6 +1839,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     let resolveAdd!: (val: unknown) => void;
     let rejectAdd!: (err: Error) => void;
     let addCallCount = 0;
+    let removeCallCount = 0;
     const savedLayouts: OpsCanvasSnapshotResponse["layout"][] = [];
 
     const serverState = makePerfSnapshot();
@@ -1854,6 +1855,21 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
           resolveAdd = resolve;
           rejectAdd = reject;
         });
+      },
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members/{memberKind}/{memberId}",
+      () => {
+        removeCallCount += 1;
+        return {
+          mountedRefCount: 0,
+          revokedRefCount: 1,
+          zone: {
+            ...serverState.zones![0]!,
+            memberRoomIds: ["r1"],
+          },
+        };
       },
     );
     runtime.server.on(
@@ -1978,10 +1994,16 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       resolveAdd({
         mountedRefCount: 1,
         revokedRefCount: 0,
-        zone: makePerfSnapshot().zones![0]!,
+        zone: {
+          ...makePerfSnapshot().zones![0]!,
+          memberRoomIds: ["r1", "r2"],
+        },
       });
     });
-    await new Promise((r) => setTimeout(r, 30));
+    // [P1-07] Because room:r2 was dragged out while add-member was in flight,
+    // resolving add-member MUST automatically fire the inverse remove-member call
+    // AND keep room:r2 at Y=540 without firing a stale Y=220 layout PUT!
+    await waitFor(() => expect(removeCallCount).toBe(1));
     expect(savedLayouts.length).toBe(savesBeforeResolve);
     expect(room2.style.transform).toContain("540px");
   });
@@ -2405,6 +2427,416 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
         "data-ops-node-spotlight",
         "normal",
       );
+    });
+  });
+
+  it("[P1-01, P1-05, P2-01, P2-04, P2-05, P2-06, P2-07, P2-08, P2-11, P3-01] covers live SSE zone expansion preview, remount-safe PUT queue, rejected member DOM restore, HUD live-zoom flush, mid-pan pinch continuity, unmeasured tall SSE culling, compact 2nd-pointer click guard, float zoom hydration, off-curve dense pill fallback, and Ctrl+click resize guard", async () => {
+    // [P2-11] Dense 20px card gap blocks all on-curve points -> off-curve normal offset finds zero-overlap placement!
+    const denseCurve = {
+      d: "M 100 200 C 260 200, 440 200, 600 200",
+      fromX: 100,
+      fromY: 200,
+      maxX: 600,
+      maxY: 200,
+      midX: 350,
+      midY: 200,
+      minX: 100,
+      minY: 200,
+      p1x: 260,
+      p1y: 200,
+      p2x: 440,
+      p2y: 200,
+      toX: 600,
+      toY: 200,
+      wireId: "hw-dense",
+    };
+    const denseObstacles = [
+      { bottom: 260, left: 100, right: 340, top: 140 },
+      { bottom: 260, left: 360, right: 600, top: 140 },
+    ];
+    const clearDensePos = findClearWirePillPosition(
+      denseCurve,
+      denseObstacles,
+      78,
+      16,
+    );
+    expect(Math.abs(clearDensePos.y - 200)).toBeGreaterThanOrEqual(48);
+
+    const runtime = createTestTeamHubRuntime();
+    const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+    const putResolvers: Array<
+      (layout: OpsCanvasSnapshotResponse["layout"]) => void
+    > = [];
+    let addMemberCalls = 0;
+
+    const base = makePerfSnapshot();
+    const initialSnap: OpsCanvasSnapshotResponse = {
+      ...base,
+      layout: {
+        ...base.layout,
+        nodes: {
+          ...base.layout.nodes,
+          // [P2-06] Unmeasured tall SSE card (height=240, Y=-225 at 2x zoom -> 30px visible!)
+          "task:tall-top": { height: 240, width: 300, x: 100, y: -225 },
+        },
+        viewport: { x: 40, y: 40, zoom: 1 },
+      },
+      nodes: [
+        ...base.nodes,
+        {
+          blockedBy: [],
+          id: "task:tall-top",
+          kind: "task",
+          status: "waiting",
+          summary: "Tall top card",
+          title: "Tall Top Card",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+      ],
+    };
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => initialSnap,
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const layout = body as OpsCanvasSnapshotResponse["layout"];
+        putBodies.push(layout);
+        return new Promise((resolve) => {
+          putResolvers.push(resolve);
+        });
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members",
+      ({ body }) => {
+        addMemberCalls += 1;
+        const member = body as { id: string; kind: string };
+        return {
+          mountedRefCount: 1,
+          revokedRefCount: 0,
+          zone: {
+            ...initialSnap.zones![0]!,
+            memberRoomIds: ["r1", member.id],
+          },
+        };
+      },
+    );
+
+    const { queryClient, tenantId, view } = renderPerfCanvas(runtime);
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+      bottom: 800,
+      height: 800,
+      left: 0,
+      right: 1200,
+      toJSON: () => ({}),
+      top: 0,
+      width: 1200,
+      x: 0,
+      y: 0,
+    });
+
+    // [P2-06] Unmeasured tall SSE card at Y=-225 stays mounted!
+    expect(
+      screen.getByTestId("ops-canvas-node-task:tall-top"),
+    ).toBeInTheDocument();
+
+    // [P1-01] Drag room:r2 (y=320) to y=355 (outside Alpha height=360 -> no preview),
+    // then SSE expands Alpha Zone height 360 -> 460 mid-drag -> preview lights up IMMEDIATELY!
+    const room2 = screen.getByTestId("ops-canvas-node-room:r2");
+    fireEvent.pointerDown(room2, {
+      button: 0,
+      clientX: 200,
+      clientY: 340,
+      pointerId: 101,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 200,
+      clientY: 375,
+      pointerId: 101,
+    });
+    expect(
+      screen.queryByTestId("ops-canvas-zone-drop-enter-pzone_alpha"),
+    ).toBeNull();
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            layout: {
+              ...prev.layout,
+              groups: prev.layout.groups.map((g) =>
+                g.id === "pzone_alpha" ? { ...g, height: 460 } : g,
+              ),
+            },
+          };
+        },
+      );
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("ops-canvas-zone-drop-enter-pzone_alpha"),
+      ).toBeInTheDocument();
+    });
+    fireEvent.pointerUp(stage, { clientX: 200, clientY: 375, pointerId: 101 });
+    await waitFor(() => expect(addMemberCalls).toBe(1));
+    await waitFor(() => expect(putBodies.length).toBe(1));
+    act(() => {
+      putResolvers[0]!({ ...putBodies[0]!, updatedAt: "2026-12-28T10:30:01Z" });
+    });
+
+    // [P2-01] Drag pzone_alpha right +100px while SSE removes agent:a1 (keeping X=420 unchanged)
+    // -> releasing MUST synchronously restore agent:a1's DOM transform back to 420px!
+    const alphaHeader = screen
+      .getByTestId("ops-canvas-zone-pzone_alpha")
+      .querySelector("header")!;
+    const agent1 = screen.getByTestId("ops-canvas-node-agent:a1");
+    fireEvent.pointerDown(alphaHeader, {
+      button: 0,
+      clientX: 120,
+      clientY: 60,
+      pointerId: 102,
+    });
+    fireEvent.pointerMove(stage, { clientX: 220, clientY: 60, pointerId: 102 });
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                zones: (prev.zones ?? []).map((z) =>
+                  z.zoneId === "pzone_alpha" ? { ...z, memberAgentIds: [] } : z,
+                ),
+              }
+            : prev,
+      );
+    });
+    fireEvent.pointerUp(stage, { clientX: 220, clientY: 60, pointerId: 102 });
+    expect(agent1.style.transform).toContain("420px");
+    await waitFor(() => expect(putBodies.length).toBe(2));
+    act(() => {
+      putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-28T10:30:02Z" });
+    });
+
+    // [P2-05] Background pan + mid-pan pinch + 1px move MUST NOT jump back to pre-pinch pan origin!
+    const world = screen.getByTestId("ops-canvas-world");
+    fireEvent.pointerDown(stage, {
+      button: 0,
+      clientX: 1100,
+      clientY: 700,
+      pointerId: 103,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 1120,
+      clientY: 720,
+      pointerId: 103,
+    });
+    act(() => {
+      stage.dispatchEvent(
+        new WheelEvent("wheel", {
+          bubbles: true,
+          cancelable: true,
+          clientX: 400,
+          clientY: 300,
+          ctrlKey: true,
+          deltaMode: 0,
+          deltaY: -40,
+        }),
+      );
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const postPinchX = Number(
+      /translate3d\(([-\d.]+)px/.exec(world.style.transform)?.[1] ?? "NaN",
+    );
+    fireEvent.pointerMove(stage, {
+      clientX: 1121,
+      clientY: 720,
+      pointerId: 103,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const after1pxX = Number(
+      /translate3d\(([-\d.]+)px/.exec(world.style.transform)?.[1] ?? "NaN",
+    );
+    expect(Math.abs(after1pxX - (postPinchX + 1))).toBeLessThan(2);
+    fireEvent.pointerUp(stage, { clientX: 1121, clientY: 720, pointerId: 103 });
+
+    // [P2-04] Ctrl-wheel then click HUD New Group 20ms later -> persists live zoom (NOT stale 1.0)!
+    act(() => {
+      stage.dispatchEvent(
+        new WheelEvent("wheel", {
+          bubbles: true,
+          cancelable: true,
+          clientX: 400,
+          clientY: 300,
+          ctrlKey: true,
+          deltaMode: 0,
+          deltaY: -25,
+        }),
+      );
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const expectedZoom = Number(
+      /scale\(([-\d.]+)\)/.exec(world.style.transform)?.[1] ?? "1",
+    );
+    const putsBeforeGroup = putBodies.length;
+    fireEvent.click(screen.getByTestId("ops-canvas-new-group"));
+    await waitFor(() => expect(putBodies.length).toBe(putsBeforeGroup + 1));
+    expect(
+      Math.abs(
+        (putBodies[putBodies.length - 1]!.viewport?.zoom ?? 0) - expectedZoom,
+      ),
+    ).toBeLessThan(0.01);
+    act(() => {
+      putResolvers[putResolvers.length - 1]!({
+        ...putBodies[putBodies.length - 1]!,
+        updatedAt: "2026-12-28T10:30:03Z",
+      });
+    });
+
+    // [P2-08] Hydrating 0.254032 + ArrowDown pan preserves full float precision (never truncating to 0.25!)
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                layout: {
+                  ...prev.layout,
+                  viewport: { x: -10000, y: 0, zoom: 0.254032 },
+                },
+              }
+            : prev,
+      );
+    });
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    await waitFor(() => {
+      expect(world.style.transform).toContain("scale(0.254032)");
+    });
+
+    // [P3-01] Ctrl-modified zero-detail click on resize handle is ignored (0 PUTs)
+    const plainHandle = screen.getByTestId("ops-canvas-group-resize-grp_plain");
+    const putsBeforeCtrlClick = putBodies.length;
+    fireEvent.click(plainHandle, { ctrlKey: true, detail: 0 });
+    expect(putBodies.length).toBe(putsBeforeCtrlClick);
+
+    // [P2-07] Compact mode: pan cards back into view at compact zoom (0.5) so 2nd-pointer click guard runs on visible compact cards!
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                layout: {
+                  ...prev.layout,
+                  viewport: { x: 40, y: 40, zoom: 0.5 },
+                },
+              }
+            : prev,
+      );
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("ops-canvas-node-agent:a1")).toHaveAttribute(
+        "data-ops-node-tier",
+        "compact",
+      ),
+    );
+    const compactAgent = screen.getByTestId("ops-canvas-node-agent:a1");
+    const compactTask = screen.getByTestId("ops-canvas-node-task:t1");
+    fireEvent.pointerDown(compactAgent, {
+      button: 0,
+      clientX: 450,
+      clientY: 120,
+      pointerId: 104,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 470,
+      clientY: 120,
+      pointerId: 104,
+    });
+    const compactTaskBtn = compactTask.querySelector("button")!;
+    fireEvent.pointerDown(compactTaskBtn, {
+      button: 0,
+      clientX: 820,
+      clientY: 120,
+      pointerId: 105,
+    });
+    fireEvent.click(compactTaskBtn, { detail: 1 });
+    expect(compactTask.className).not.toContain("border-app-ink/60");
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // [P1-05] Remount Tenant A while PUT #1 + queued ArrowRight resize are in flight:
+    // ZERO concurrent 2nd PUT, remounted UI preserves pending edits, PUT #1 ack drains PUT #2!
+    const putsBeforeRemount = putBodies.length;
+    fireEvent.pointerDown(plainHandle, {
+      button: 0,
+      clientX: 460,
+      clientY: 320,
+      pointerId: 106,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 560,
+      clientY: 320,
+      pointerId: 106,
+    });
+    fireEvent.pointerUp(stage, { clientX: 560, clientY: 320, pointerId: 106 });
+    await waitFor(() => expect(putBodies.length).toBe(putsBeforeRemount + 1));
+
+    fireEvent.keyDown(plainHandle, { key: "ArrowRight" });
+    expect(putBodies.length).toBe(putsBeforeRemount + 1);
+
+    view.unmount();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext.Provider
+            value={
+              { simple: true } as unknown as NonNullable<
+                React.ContextType<typeof InterfaceContext>
+              >
+            }
+          >
+            <MemoryRouter initialEntries={[`/t/${tenantId}/studio#canvas`]}>
+              <Routes>
+                <Route
+                  element={
+                    <OpsCanvasView StudioApprovalDrawer={StubApprovalDrawer} />
+                  }
+                  path="/t/:tenantId/studio"
+                />
+              </Routes>
+            </MemoryRouter>
+          </InterfaceContext.Provider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    await screen.findByTestId("ops-canvas-stage");
+    expect(putBodies.length).toBe(putsBeforeRemount + 1);
+
+    act(() => {
+      putResolvers[putResolvers.length - 1]!({
+        ...putBodies[putBodies.length - 1]!,
+        updatedAt: "2026-12-28T10:30:04Z",
+      });
+    });
+    await waitFor(() => expect(putBodies.length).toBe(putsBeforeRemount + 2));
+    act(() => {
+      putResolvers[putResolvers.length - 1]!({
+        ...putBodies[putBodies.length - 1]!,
+        updatedAt: "2026-12-28T10:30:05Z",
+      });
     });
   });
 });

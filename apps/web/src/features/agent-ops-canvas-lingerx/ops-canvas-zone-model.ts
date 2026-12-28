@@ -685,7 +685,12 @@ export function buildFallbackMobileOutline(
     }
   }
 
-  const resolveNodeZones = (roomId?: string, agentId?: string): string[] => {
+  const resolveNodeZones = (
+    rawRoomId?: unknown,
+    rawAgentId?: unknown,
+  ): string[] => {
+    const roomId = safeIdString(rawRoomId);
+    const agentId = safeIdString(rawAgentId);
     const matched = new Set<string>();
     if (roomId) {
       for (const zid of roomToZones.get(roomId) ?? []) matched.add(zid);
@@ -814,15 +819,18 @@ export function buildFallbackMobileOutline(
     if (node.kind === "approval" || seenApprovalNodeIds.has(node.id)) {
       continue;
     }
-    const matchedZones = resolveNodeZones(node.roomId, node.agentId);
+    const normalizedRoomId = safeIdString(node.roomId) || undefined;
+    const normalizedAgentId = safeIdString(node.agentId) || undefined;
+    const normalizedTaskId = safeIdString(node.taskId) || undefined;
+    const matchedZones = resolveNodeZones(normalizedRoomId, normalizedAgentId);
     const item: OpsCanvasMobileOutlineItem = {
-      agentId: node.agentId,
+      agentId: normalizedAgentId,
       kind: node.kind,
       nodeId: node.id,
-      roomId: node.roomId,
+      roomId: normalizedRoomId,
       status: node.status,
       summary: truncateCodePoints(node.summary, 120),
-      taskId: node.taskId,
+      taskId: normalizedTaskId,
       title: truncateCodePoints(node.title || node.id, 120),
       updatedAt: node.updatedAt,
     };

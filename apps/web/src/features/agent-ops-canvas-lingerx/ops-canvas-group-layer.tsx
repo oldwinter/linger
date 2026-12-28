@@ -702,8 +702,13 @@ export const OpsCanvasGroupResizeOverlay = memo(
               onClick={(event) => {
                 event.stopPropagation();
                 // Assistive / keyboard click activation (detail === 0) nudges size
-                // without interfering with pointer drag sessions.
-                if (event.detail === 0) {
+                // without interfering with pointer drag sessions or modifier shortcuts.
+                if (
+                  event.detail === 0 &&
+                  !event.ctrlKey &&
+                  !event.altKey &&
+                  !event.metaKey
+                ) {
                   stepGroupSize(
                     group,
                     isZone,

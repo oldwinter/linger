@@ -20,6 +20,7 @@ import {
 import { truncateCodePoints } from "./ops-canvas-model";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type {
+  OpsCanvasGroupGeometry,
   OpsCanvasHandoffRunReceipt,
   OpsCanvasHandoffWire,
   OpsCanvasNode,
@@ -113,6 +114,7 @@ export interface OpsCanvasHandoffWireLayerProps {
   readonly nodes: readonly OpsCanvasNode[];
   readonly projectedById: ReadonlyMap<string, OpsCanvasProjectedNode>;
   readonly geometries: ReadonlyMap<string, OpsCanvasNodeGeometry>;
+  readonly groups?: readonly OpsCanvasGroupGeometry[];
   readonly measuredHeights?: ReadonlyMap<string, number>;
   readonly visibleBounds?: OpsCanvasWorldRect;
   readonly spotlightNodeId?: string | null;
@@ -231,8 +233,8 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
                   "absolute flex size-[18px] items-center justify-center rounded-full border shadow-sm transition-opacity duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                   isActionableApproval
                     ? isDimmed
-                      ? "pointer-events-auto z-[22] opacity-90"
-                      : "pointer-events-auto z-[22] opacity-100"
+                      ? "pointer-events-auto z-[26] opacity-90"
+                      : "pointer-events-auto z-[26] opacity-100"
                     : isDimmed
                       ? "pointer-events-none z-[5] opacity-25"
                       : isSelected ||
@@ -288,8 +290,8 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
                 "group absolute flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-2xs font-medium text-app-ink shadow-sm transition-[opacity,box-shadow] duration-150 hover:shadow-md motion-reduce:transition-none",
                 isActionableApproval
                   ? isDimmed
-                    ? "pointer-events-auto z-[22] opacity-90"
-                    : "pointer-events-auto z-[22] opacity-100"
+                    ? "pointer-events-auto z-[26] opacity-90"
+                    : "pointer-events-auto z-[26] opacity-100"
                   : isDimmed
                     ? "pointer-events-none z-[5] opacity-20"
                     : isSelected ||
@@ -391,6 +393,7 @@ export const OpsCanvasHandoffWireLayer = memo(
     cardWidth,
     compact,
     geometries,
+    groups,
     measuredHeights,
     nodes,
     onInspectWire,
@@ -438,7 +441,7 @@ export const OpsCanvasHandoffWireLayer = memo(
         pairTotals.set(item.pairKey, (pairTotals.get(item.pairKey) ?? 0) + 1);
       }
 
-      const cardRects: {
+      const obstacleRects: {
         readonly left: number;
         readonly right: number;
         readonly top: number;
@@ -448,12 +451,24 @@ export const OpsCanvasHandoffWireLayer = memo(
         const h = compact
           ? cardHeight
           : (measuredHeights?.get(nodeId) ?? cardHeight);
-        cardRects.push({
+        obstacleRects.push({
           bottom: geom.y + h,
           left: geom.x,
           right: geom.x + cardWidth,
           top: geom.y,
         });
+      }
+      // P2-11: Avoid live 20x20 group/zone corner resize handles too
+      if (!readOnly && Array.isArray(groups)) {
+        for (const group of groups) {
+          if (!group || typeof group !== "object") continue;
+          obstacleRects.push({
+            bottom: group.y + group.height,
+            left: group.x + group.width - 20,
+            right: group.x + group.width,
+            top: group.y + group.height - 20,
+          });
+        }
       }
 
       const pairCursor = new Map<string, number>();
@@ -494,12 +509,25 @@ export const OpsCanvasHandoffWireLayer = memo(
               run.status === "awaiting_approval" &&
               Boolean(run.approvalRequestId),
           ) ?? null;
+        const pillHalfW = compact
+          ? 12
+          : visualState === "awaiting_approval"
+            ? 78
+            : 54;
+        const pillHalfH = compact ? 12 : 16;
         const pillPosition = findClearWirePillPosition(
           curve,
-          cardRects,
-          compact ? 12 : visualState === "awaiting_approval" ? 78 : 54,
-          compact ? 12 : 16,
+          obstacleRects,
+          pillHalfW,
+          pillHalfH,
         );
+        // Reserve placed pill rect so subsequent wire pills never stack atop it
+        obstacleRects.push({
+          bottom: pillPosition.y + pillHalfH,
+          left: pillPosition.x - pillHalfW,
+          right: pillPosition.x + pillHalfW,
+          top: pillPosition.y - pillHalfH,
+        });
         out.push({
           ...item,
           curve,
@@ -514,8 +542,10 @@ export const OpsCanvasHandoffWireLayer = memo(
       cardWidth,
       compact,
       geometries,
+      groups,
       measuredHeights,
       nodes,
+      readOnly,
       selectedWireId,
       visibleBounds,
       wires,
