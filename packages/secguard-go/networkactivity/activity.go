@@ -96,6 +96,14 @@ type Ledger struct {
 	events     []Event
 	nextSinkID uint64
 	sinks      []sinkEntry
+	nowMilli   func() int64
+}
+
+func (l *Ledger) currentTimeMilli() int64 {
+	if l.nowMilli != nil {
+		return l.nowMilli()
+	}
+	return time.Now().UnixMilli()
 }
 
 type key struct{}
@@ -125,7 +133,7 @@ func (l *Ledger) prune(now int64) {
 func (l *Ledger) Snapshot(owner string) []Event {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.prune(time.Now().UnixMilli())
+	l.prune(l.currentTimeMilli())
 	out := make([]Event, 0)
 	for _, e := range l.events {
 		if e.owner == owner {
@@ -259,7 +267,7 @@ func (l *Ledger) BlockedCount(owner, reason string) int {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.prune(time.Now().UnixMilli())
+	l.prune(l.currentTimeMilli())
 	count := 0
 	for _, e := range l.events {
 		if owner != "" && e.owner != owner {
@@ -278,7 +286,7 @@ func (l *Ledger) BlockedCount(owner, reason string) int {
 
 func (l *Ledger) record(e Event) {
 	l.mu.Lock()
-	e.At = time.Now().UnixMilli()
+	e.At = l.currentTimeMilli()
 	obs := ObservedEvent{Owner: e.owner, Event: e}
 	sinks := l.snapshotSinksLocked()
 	l.prune(e.At)

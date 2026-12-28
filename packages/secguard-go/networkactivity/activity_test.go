@@ -59,12 +59,11 @@ func TestStreamRedirectRetryAndMinimization(t *testing.T) {
 	if up != sent.Load() || down != 20 || len(ids) != 4 {
 		t.Fatalf("got %d/%d over %d, expected %d/20 over four sends", up, down, len(ids), sent.Load())
 	}
-	b, _ := json.Marshal(events)
-	for _, canary := range []string{"secret", "private", "prompt text", "hello", "Authorization", "account", "second", "pdf"} {
-		if strings.Contains(string(b), canary) {
-			t.Errorf("retained %s", canary)
-		}
+	b, err := json.Marshal(events)
+	if err != nil {
+		t.Fatal(err)
 	}
+	assertNoSensitiveLeaks(t, b, []string{"secret", "private", "prompt text", "hello", "Authorization", "account", "second", "pdf"}, 0)
 	if len(l.Snapshot("other")) != 0 {
 		t.Error("leaked account activity")
 	}

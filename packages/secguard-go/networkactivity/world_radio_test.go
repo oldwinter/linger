@@ -2,8 +2,6 @@ package networkactivity
 
 import (
 	"encoding/json"
-	"fmt"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -111,7 +109,7 @@ func TestSanitizeWorldRadioHost(t *testing.T) {
 }
 
 func TestRecordWorldRadioDownstreamAndBlocked(t *testing.T) {
-	l := &Ledger{}
+	l := &Ledger{nowMilli: func() int64 { return pinnedTimestampWithPort8443 }}
 	l.RecordWorldRadioDownstream("https://user:pw@ICE1.SomaFM.com:8000/groovesalad?token=leak#frag", 65536, "active")
 	l.RecordWorldRadioDownstream("ice1.somafm.com", 4096, "done")
 	l.RecordWorldRadioDownstream("bad host !!", -10, "error")
@@ -163,32 +161,8 @@ func TestRecordWorldRadioDownstreamAndBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var decoded []map[string]any
-	if err := json.Unmarshal(encoded, &decoded); err != nil {
-		t.Fatal(err)
-	}
-	hexOrUUIDPattern := regexp.MustCompile(`^[0-9a-fA-F-]+$`)
 	secrets := []string{"user", "pw", "groovesalad", "leak", "frag", "secret", "nope", "8000", "8443"}
-	for i, item := range decoded {
-		id, ok := item["id"].(string)
-		if !ok || id == "" || !hexOrUUIDPattern.MatchString(id) {
-			t.Fatalf("event[%d] expected strict hex/UUID id, got %#v", i, item["id"])
-		}
-		if at, ok := item["at"].(float64); !ok || at <= 0 {
-			t.Fatalf("event[%d] missing positive timestamp: %+v", i, item)
-		}
-		for field, value := range item {
-			if field == "id" || field == "at" {
-				continue
-			}
-			rendered := fmt.Sprint(value)
-			for _, secret := range secrets {
-				if strings.Contains(rendered, secret) {
-					t.Fatalf("event[%d].%s leaked sensitive URL component %q: %q", i, field, secret, rendered)
-				}
-			}
-		}
-	}
+	assertNoSensitiveLeaks(t, encoded, secrets, pinnedTimestampWithPort8443)
 }
 
 func TestDeviceWorldRadioConvenienceWrappers(t *testing.T) {
