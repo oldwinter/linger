@@ -18,8 +18,10 @@ var windowsResolveLongPath = windowsResolveLongPathOS
 
 var windowsIndirectLauncherTokens = map[string]bool{
 	"cmd":               true,
+	"comspec":           true,
 	"commandprompt":     true,
 	"powershell":        true,
+	"powershellise":     true,
 	"windowspowershell": true,
 	"pwsh":              true,
 	"explorer":          true,
@@ -29,12 +31,22 @@ var windowsIndirectLauncherTokens = map[string]bool{
 	"cscript":           true,
 	"mshta":             true,
 	"rundll32":          true,
+	"regsvr32":          true,
+	"control":           true,
 	"conhost":           true,
 	"wt":                true,
 	"windowsterminal":   true,
 	"start":             true,
 	"bash":              true,
 	"wsl":               true,
+	"forfiles":          true,
+	"pcalua":            true,
+	"wmic":              true,
+	"msiexec":           true,
+	"bitsadmin":         true,
+	"certutil":          true,
+	"schtasks":          true,
+	"runas":             true,
 }
 
 var windowsIndirectLauncher83Prefixes = []string{
@@ -45,9 +57,12 @@ var windowsIndirectLauncher83Prefixes = []string{
 	"cscrip~",
 	"rundll~",
 	"conhos~",
+	"bitsad~",
 }
 
-var windowsEmbeddedPathPattern = regexp.MustCompile(`(?i)(?:[a-z]:[\\/]|\\\\)[^\r\n"'&|;<>]+?\.(?:appref-ms|exe|lnk|url|com|scr|pif|bat|cmd|msi)\b`)
+var windowsEmbeddedPathPattern = regexp.MustCompile(`(?i)(?:[a-z]:[\\/]|\\\\|%[a-z0-9_()]+%[\\/])[^\r\n"'&|;<>]+?\.(?:appref-ms|exe|lnk|url|com|scr|pif|bat|cmd|msi|vbs|vbe|ps1|hta|wsf|wsh|js|jse)\b`)
+
+var windowsForfilesHexQuotePattern = regexp.MustCompile(`(?i)0x22`)
 
 var windowsExecOrShortcutSuffixes = []string{
 	".appref-ms",
@@ -60,6 +75,43 @@ var windowsExecOrShortcutSuffixes = []string{
 	".bat",
 	".cmd",
 	".msi",
+	".vbs",
+	".vbe",
+	".ps1",
+	".hta",
+	".wsf",
+	".wsh",
+	".js",
+	".jse",
+}
+
+func stripWindowsEnvVarWrapper(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 3 && s[0] == '%' && s[len(s)-1] == '%' {
+		return strings.TrimSpace(s[1 : len(s)-1])
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "${env:") && strings.HasSuffix(low, "}") {
+		return strings.TrimSpace(s[6 : len(s)-1])
+	}
+	if strings.HasPrefix(low, "$env:") {
+		return strings.TrimSpace(s[5:])
+	}
+	return s
+}
+
+func isWindowsComSpecToken(raw string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
+	if trimmed == "" {
+		return false
+	}
+	firstTok := trimmed
+	if fields := tokenizeWindowsShellString(trimmed); len(fields) > 0 {
+		firstTok = fields[0]
+	}
+	unescaped := stripWindowsShellEscapes(firstTok)
+	inner := strings.TrimRight(strings.ToLower(stripWindowsEnvVarWrapper(unescaped)), ". \t")
+	return normalizeWindowsAppToken(inner) == "comspec"
 }
 
 func isWindowsIndirectLauncher(raw string) bool {
@@ -71,16 +123,23 @@ func isWindowsIndirectLauncher(raw string) bool {
 	if fields := tokenizeWindowsShellString(trimmed); len(fields) > 0 {
 		firstTok = fields[0]
 	}
-	if spec := resolveCanonicalWindowsAppSpec(firstTok); spec != nil {
-		switch spec.canonicalName {
-		case "Command Prompt", "PowerShell", "File Explorer", "Windows Terminal":
-			return true
+	unescaped := stripWindowsShellEscapes(firstTok)
+	if isWindowsComSpecToken(unescaped) {
+		return true
+	}
+	for _, candidate := range []string{firstTok, unescaped} {
+		if spec := resolveCanonicalWindowsAppSpec(candidate); spec != nil {
+			switch spec.canonicalName {
+			case "Command Prompt", "PowerShell", "File Explorer", "Windows Terminal":
+				return true
+			}
 		}
 	}
-	base := strings.ToLower(permission.NormalizeWindowsAppPathBase(firstTok))
+	base := strings.ToLower(permission.NormalizeWindowsAppPathBase(unescaped))
 	if base == "" {
-		base = strings.ToLower(strings.Trim(firstTok, `"'`))
+		base = strings.ToLower(strings.Trim(unescaped, `"'`))
 	}
+	base = strings.TrimRight(strings.ToLower(stripWindowsEnvVarWrapper(base)), ". \t")
 	for {
 		stripped := false
 		for _, suffix := range windowsExecOrShortcutSuffixes {
@@ -149,6 +208,13 @@ func windowsDesktopCandidatesFromResolvedPath(raw string, expandCanonical bool) 
 }
 
 func windowsExtraCandidatesFromString(raw string, expandCanonical bool) []*permission.Desktop {
+	return windowsExtraCandidatesFromStringDepth(raw, expandCanonical, 0)
+}
+
+func windowsExtraCandidatesFromStringDepth(raw string, expandCanonical bool, depth int) []*permission.Desktop {
+	if depth > 4 {
+		return nil
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil
@@ -184,13 +250,18 @@ func windowsExtraCandidatesFromString(raw string, expandCanonical bool) []*permi
 		}
 	}
 	unquoted := strings.Trim(trimmed, `"'`)
+	if isWindowsComSpecToken(unquoted) {
+		if spec := resolveCanonicalWindowsAppSpec("cmd"); spec != nil {
+			out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
+		}
+	}
 	if strings.Contains(unquoted, "~") {
 		if longPath := strings.TrimSpace(windowsResolveLongPath(unquoted)); longPath != "" && !strings.EqualFold(longPath, unquoted) {
 			out = append(out, windowsDesktopCandidatesFromResolvedPath(longPath, expandCanonical)...)
 		}
 	}
 	if strings.ContainsAny(unquoted, " \t") && isWindowsIndirectLauncher(unquoted) {
-		out = append(out, extractWindowsCommandArgCandidates(unquoted, true, 0)...)
+		out = append(out, extractWindowsCommandArgCandidates(unquoted, true, depth+1)...)
 	}
 	return out
 }
@@ -357,7 +428,7 @@ func looksLikeWindowsExecutableOrShortcutRef(tok string) bool {
 }
 
 func extractWindowsCommandArgCandidates(raw string, isIndirect bool, depth int) []*permission.Desktop {
-	if depth > 2 {
+	if depth > 4 {
 		return nil
 	}
 	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
@@ -403,6 +474,13 @@ func extractWindowsCommandArgCandidates(raw string, isIndirect bool, depth int) 
 		}
 	}
 
+	if isIndirect && windowsForfilesHexQuotePattern.MatchString(raw) {
+		decodedQuotes := windowsForfilesHexQuotePattern.ReplaceAllString(raw, `"`)
+		if decodedQuotes != raw {
+			out = append(out, extractWindowsCommandArgCandidates(decodedQuotes, true, depth+1)...)
+		}
+	}
+
 	tokens := tokenizeWindowsShellString(raw)
 	for i := 0; i < len(tokens); i++ {
 		tok := strings.TrimSpace(tokens[i])
@@ -416,6 +494,11 @@ func extractWindowsCommandArgCandidates(raw string, isIndirect bool, depth int) 
 			i++
 			continue
 		}
+		if isIndirect && (tok[0] == '-' || tok[0] == '/') {
+			if flagName, flagVal, hasColon := strings.Cut(tok, ":"); hasColon && flagVal != "" && !strings.ContainsAny(flagName[1:], `/\.`) {
+				out = append(out, extractWindowsCommandArgCandidates(flagVal, true, depth+1)...)
+			}
+		}
 		if isWindowsShellFlagToken(tok) || permission.IsGenericWebURI(tok) {
 			if exeBase := permission.ExtractGenericWebURIExeBase(tok); exeBase != "" {
 				out = append(out, windowsDesktopCandidatesFromResolvedPath(exeBase, true)...)
@@ -427,16 +510,15 @@ func extractWindowsCommandArgCandidates(raw string, isIndirect bool, depth int) 
 			if variant == "" {
 				continue
 			}
-			if variant == unescaped && unescaped == tok && tok != "" {
-				if isIndirect || looksLikeWindowsExecutableOrShortcutRef(variant) {
-					out = append(out, windowsDesktopCandidatesFromResolvedPath(variant, true)...)
-					out = append(out, windowsExtraCandidatesFromString(variant, true)...)
-				}
-				break
-			}
 			if isIndirect || looksLikeWindowsExecutableOrShortcutRef(variant) {
 				out = append(out, windowsDesktopCandidatesFromResolvedPath(variant, true)...)
-				out = append(out, windowsExtraCandidatesFromString(variant, true)...)
+				out = append(out, windowsExtraCandidatesFromStringDepth(variant, true, depth+1)...)
+				if isIndirect && depth < 4 && variant != raw && strings.ContainsAny(variant, " \t&|;<>\"'") {
+					out = append(out, extractWindowsCommandArgCandidates(variant, true, depth+1)...)
+				}
+			}
+			if unescaped == tok {
+				break
 			}
 		}
 	}

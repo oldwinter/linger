@@ -28,10 +28,33 @@ type jsToken struct {
 	isInt bool
 }
 
+type jsDynamicRefKind int
+
+const (
+	jsRefNone jsDynamicRefKind = iota
+	jsRefCuaObject
+	jsRefCuaMethod
+	jsRefStringObject
+	jsRefStringFromCharCode
+	jsRefStringFromCodePoint
+	jsRefUnresolved
+)
+
+type jsBoundRef struct {
+	kind       jsDynamicRefKind
+	methodName string
+}
+
+type jsPartialString struct {
+	fragments []string
+}
+
 const (
 	maxRunScriptTokens   = 4096
-	maxRunScriptEnv      = 64
-	maxRunScriptValDepth = 8
+	maxRunScriptEnv      = 128
+	maxRunScriptValDepth = 10
+	maxRunScriptCharArgs = 1024
+	jsDynamicKeySentinel = "\x00__dynamic_key__"
 )
 
 func unescapeJSStringBody(raw string) string {
@@ -105,18 +128,59 @@ func isJSIdentPart(ch byte) bool {
 	return isJSIdentStart(ch) || (ch >= '0' && ch <= '9')
 }
 
-func lexJSScript(src string) []jsToken {
+func isJSHexDigit(ch byte) bool {
+	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+}
+
+func lexJSScript(src string) ([]jsToken, bool) {
 	return lexJSScriptDepth(src, 0)
 }
 
-func lexJSScriptDepth(src string, depth int) []jsToken {
+func lexJSIntPrefix(src string, i int) (jsToken, int, bool) {
+	n := len(src)
+	if i+2 >= n || src[i] != '0' {
+		return jsToken{}, i, false
+	}
+	var base int
+	var valid func(byte) bool
+	switch src[i+1] {
+	case 'x', 'X':
+		base, valid = 16, isJSHexDigit
+	case 'o', 'O':
+		base, valid = 8, func(b byte) bool { return b >= '0' && b <= '7' }
+	case 'b', 'B':
+		base, valid = 2, func(b byte) bool { return b == '0' || b == '1' }
+	default:
+		return jsToken{}, i, false
+	}
+	start := i + 2
+	j := start
+	for j < n && valid(src[j]) {
+		j++
+	}
+	if j == start {
+		return jsToken{}, i, false
+	}
+	u, err := strconv.ParseUint(src[start:j], base, 64)
+	if err != nil {
+		return jsToken{}, i, false
+	}
+	return jsToken{kind: jsTokNumber, text: src[i:j], num: float64(u), isInt: true}, j, true
+}
+
+func lexJSScriptDepth(src string, depth int) ([]jsToken, bool) {
 	if depth > maxRunScriptValDepth {
-		return nil
+		return nil, true
 	}
 	tokens := make([]jsToken, 0, 64)
+	truncated := false
 	n := len(src)
 	i := 0
-	for i < n && len(tokens) < maxRunScriptTokens {
+	for i < n {
+		if len(tokens) >= maxRunScriptTokens {
+			truncated = true
+			break
+		}
 		ch := src[i]
 		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
 			i++
@@ -166,14 +230,20 @@ func lexJSScriptDepth(src string, depth int) []jsToken {
 			i++
 			segStart := i
 			emittedAny := false
-			for i < n && len(tokens) < maxRunScriptTokens {
+			for i < n {
+				if len(tokens) >= maxRunScriptTokens {
+					truncated = true
+					break
+				}
 				if src[i] == '\\' && i+1 < n {
 					i += 2
 					continue
 				}
 				if src[i] == '$' && i+1 < n && src[i+1] == '{' {
 					part := unescapeJSStringBody(src[segStart:i])
-					if emittedAny {
+					if !emittedAny {
+						tokens = append(tokens, jsToken{kind: jsTokPunct, text: "("})
+					} else {
 						tokens = append(tokens, jsToken{kind: jsTokPunct, text: "+"})
 					}
 					tokens = append(tokens, jsToken{kind: jsTokString, text: part})
@@ -202,10 +272,14 @@ func lexJSScriptDepth(src string, depth int) []jsToken {
 							i++
 						}
 					}
-					inner := lexJSScriptDepth(src[exprStart:min(i, n)], depth+1)
+					inner, innerTrunc := lexJSScriptDepth(src[exprStart:min(i, n)], depth+1)
+					if innerTrunc {
+						truncated = true
+					}
 					if len(inner) > 0 {
-						tokens = append(tokens, jsToken{kind: jsTokPunct, text: "+"})
+						tokens = append(tokens, jsToken{kind: jsTokPunct, text: "+"}, jsToken{kind: jsTokPunct, text: "("})
 						tokens = append(tokens, inner...)
+						tokens = append(tokens, jsToken{kind: jsTokPunct, text: ")"})
 					}
 					if i < n && src[i] == '}' {
 						i++
@@ -223,6 +297,7 @@ func lexJSScriptDepth(src string, depth int) []jsToken {
 				if tail != "" {
 					tokens = append(tokens, jsToken{kind: jsTokPunct, text: "+"}, jsToken{kind: jsTokString, text: tail})
 				}
+				tokens = append(tokens, jsToken{kind: jsTokPunct, text: ")"})
 			} else {
 				tokens = append(tokens, jsToken{kind: jsTokString, text: tail})
 			}
@@ -249,6 +324,11 @@ func lexJSScriptDepth(src string, depth int) []jsToken {
 			continue
 		}
 		if ch >= '0' && ch <= '9' {
+			if tok, next, ok := lexJSIntPrefix(src, i); ok {
+				tokens = append(tokens, tok)
+				i = next
+				continue
+			}
 			start := i
 			hasDot := false
 			for i < n && ((src[i] >= '0' && src[i] <= '9') || (src[i] == '.' && !hasDot)) {
@@ -262,319 +342,325 @@ func lexJSScriptDepth(src string, depth int) []jsToken {
 			tokens = append(tokens, jsToken{kind: jsTokNumber, text: rawNum, num: numVal, isInt: !hasDot})
 			continue
 		}
+		if ch == '.' && i+2 < n && src[i+1] == '.' && src[i+2] == '.' {
+			tokens = append(tokens, jsToken{kind: jsTokPunct, text: "..."})
+			i += 3
+			continue
+		}
 		tokens = append(tokens, jsToken{kind: jsTokPunct, text: string(ch)})
 		i++
 	}
-	return tokens
+	return tokens, truncated
 }
 
-type jsScriptParser struct {
-	tokens []jsToken
-	env    map[string]any
+func isWindowsRunScriptLaunchOrShellTool(tool string) bool {
+	switch strings.ToLower(strings.TrimSpace(tool)) {
+	case "open_app", "launch_app", "open_application", "open_url",
+		"activate_app", "focus_window", "bring_to_front", "quit_app", "close_app",
+		"shell", "exec", "run_command", "run_cmd", "run_actions", "run_script",
+		"get_app", "app", "application":
+		return true
+	default:
+		return false
+	}
 }
 
-func (p *jsScriptParser) parseValue(pos, depth int) (any, int, bool) {
-	if pos >= len(p.tokens) || depth > maxRunScriptValDepth {
-		return nil, pos, false
+func isWindowsRunScriptShellTool(tool string) bool {
+	switch strings.ToLower(strings.TrimSpace(tool)) {
+	case "shell", "exec", "run_command", "run_cmd":
+		return true
+	default:
+		return false
 	}
-	val, next, ok := p.parsePrimary(pos, depth)
-	if !ok {
-		return nil, pos, false
-	}
-	// Support string concatenation (`"1Pass" + "word.exe"` or template chunks).
-	if s, isStr := val.(string); isStr {
-		var b strings.Builder
-		b.WriteString(s)
-		cur := next
-		for cur < len(p.tokens) && p.tokens[cur].kind == jsTokPunct && p.tokens[cur].text == "+" {
-			rhs, afterRHS, rhsOK := p.parsePrimary(cur+1, depth+1)
-			if !rhsOK {
-				// Skip an unknown identifier in template interpolation while
-				// preserving subsequent static string chunks.
-				if cur+1 < len(p.tokens) && p.tokens[cur+1].kind == jsTokIdent {
-					cur += 2
-					continue
-				}
-				break
-			}
-			if rs, ok := rhs.(string); ok {
-				b.WriteString(rs)
-			}
-			cur = afterRHS
-		}
-		return b.String(), cur, true
-	}
-	return val, next, true
 }
 
-func (p *jsScriptParser) parsePrimary(pos, depth int) (any, int, bool) {
-	if pos >= len(p.tokens) || depth > maxRunScriptValDepth {
-		return nil, pos, false
+func isWindowsRunScriptUnambiguousAppMethod(method string) bool {
+	switch strings.ToLower(strings.TrimSpace(method)) {
+	case "getapp", "launchapp", "openapp", "openurl", "focuswindow", "runcommand", "runcmd":
+		return true
+	default:
+		return false
 	}
-	tok := p.tokens[pos]
-	switch tok.kind {
-	case jsTokString:
-		return tok.text, pos + 1, true
-	case jsTokBool:
-		return tok.bval, pos + 1, true
-	case jsTokNumber:
-		return tok.num, pos + 1, true
-	case jsTokIdent:
-		if bound, ok := p.env[tok.text]; ok {
-			return bound, pos + 1, true
-		}
-		return nil, pos, false
-	case jsTokPunct:
-		switch tok.text {
-		case "{":
-			return p.parseObject(pos, depth+1)
-		case "[":
-			return p.parseArray(pos, depth+1)
-		case "-":
-			if pos+1 < len(p.tokens) && p.tokens[pos+1].kind == jsTokNumber {
-				return -p.tokens[pos+1].num, pos + 2, true
-			}
-		}
-	}
-	return nil, pos, false
 }
 
-func (p *jsScriptParser) skipExpr(pos int, stopPuncts string) int {
-	depth := 0
-	for pos < len(p.tokens) {
-		tok := p.tokens[pos]
-		if tok.kind == jsTokPunct {
-			switch tok.text {
-			case "(", "[", "{":
-				depth++
-			case ")", "]", "}":
-				if depth == 0 && strings.Contains(stopPuncts, tok.text) {
-					return pos
-				}
-				if depth > 0 {
-					depth--
-				}
-			default:
-				if depth == 0 && strings.Contains(stopPuncts, tok.text) {
-					return pos
-				}
+func isWindowsRunScriptKnownUITool(tool string) bool {
+	switch strings.ToLower(strings.TrimSpace(tool)) {
+	case "click", "double_click", "right_click", "move_cursor", "drag",
+		"type_text", "set_value", "scroll", "press_key", "hotkey",
+		"get_window_state", "get_desktop_state", "screenshot", "list_windows":
+		return true
+	default:
+		return false
+	}
+}
+
+func isWindowsRunScriptUITargetKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "app", "app_name", "appname", "application",
+		"exe", "executable", "process", "process_name", "processname",
+		"path", "launch_path", "launchpath",
+		"aumid", "bundle_id", "bundleid", "app_id", "appid",
+		"pid", "window_id", "windowid",
+		"element_token", "elementtoken", "target":
+		return true
+	default:
+		return false
+	}
+}
+
+func isWindowsRunScriptLaunchKey(key string) bool {
+	if isWindowsRunScriptUITargetKey(key) {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "name", "url", "urls", "command", "cmd",
+		"args", "arguments", "additional_arguments",
+		"actions", "read", "script", "script_file":
+		return true
+	default:
+		return false
+	}
+}
+
+func valueHasUnresolvedJS(v any, depth int) bool {
+	if depth > maxRunScriptValDepth || isUnresolvedJSValue(v) {
+		return true
+	}
+	switch typed := v.(type) {
+	case []any:
+		for _, elem := range typed {
+			if valueHasUnresolvedJS(elem, depth+1) {
+				return true
 			}
 		}
-		pos++
-	}
-	return pos
-}
-
-func (p *jsScriptParser) parseArray(pos, depth int) ([]any, int, bool) {
-	if pos >= len(p.tokens) || p.tokens[pos].kind != jsTokPunct || p.tokens[pos].text != "[" {
-		return nil, pos, false
-	}
-	pos++
-	out := make([]any, 0)
-	for pos < len(p.tokens) {
-		if p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == "]" {
-			return out, pos + 1, true
-		}
-		val, next, ok := p.parseValue(pos, depth)
-		if ok {
-			out = append(out, val)
-			pos = next
-		} else {
-			pos = p.skipExpr(pos, ",]")
-		}
-		if pos < len(p.tokens) && p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == "," {
-			pos++
-		}
-	}
-	return out, pos, true
-}
-
-func (p *jsScriptParser) parseObject(pos, depth int) (map[string]any, int, bool) {
-	if pos >= len(p.tokens) || p.tokens[pos].kind != jsTokPunct || p.tokens[pos].text != "{" {
-		return nil, pos, false
-	}
-	pos++
-	out := make(map[string]any)
-	for pos < len(p.tokens) {
-		if p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == "}" {
-			return out, pos + 1, true
-		}
-		var key string
-		var keyOK bool
-		switch p.tokens[pos].kind {
-		case jsTokIdent, jsTokString:
-			key = p.tokens[pos].text
-			keyOK = true
-			pos++
-		case jsTokPunct:
-			if p.tokens[pos].text == "[" {
-				if kv, nextPos, ok := p.parseValue(pos+1, depth); ok {
-					if ks, isStr := kv.(string); isStr && nextPos < len(p.tokens) && p.tokens[nextPos].kind == jsTokPunct && p.tokens[nextPos].text == "]" {
-						key = ks
-						keyOK = true
-						pos = nextPos + 1
-					}
-				}
+	case map[string]any:
+		for k, elem := range typed {
+			if k == jsDynamicKeySentinel || valueHasUnresolvedJS(elem, depth+1) {
+				return true
 			}
 		}
-		if !keyOK {
-			pos = p.skipExpr(pos, ",}")
-			if pos < len(p.tokens) && p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == "," {
-				pos++
+	}
+	return false
+}
+
+func payloadHasUnresolvedFields(m map[string]any, launchMode bool, depth int) bool {
+	if m == nil || depth > maxRunScriptValDepth {
+		return depth > maxRunScriptValDepth
+	}
+	for k, v := range m {
+		if k == jsDynamicKeySentinel {
+			return true
+		}
+		relevant := isWindowsRunScriptUITargetKey(k)
+		if launchMode {
+			relevant = isWindowsRunScriptLaunchKey(k)
+		}
+		if !relevant {
+			continue
+		}
+		if subMap, ok := v.(map[string]any); ok {
+			if payloadHasUnresolvedFields(subMap, launchMode, depth+1) {
+				return true
 			}
 			continue
 		}
-		if pos < len(p.tokens) && p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == ":" {
-			pos++
-			val, next, ok := p.parseValue(pos, depth)
-			if ok {
-				out[key] = val
-				pos = next
-			} else {
-				pos = p.skipExpr(pos, ",}")
-			}
-		} else if bound, ok := p.env[key]; ok {
-			// Shorthand object property `{ path }`.
-			out[key] = bound
-		}
-		if pos < len(p.tokens) && p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == "," {
-			pos++
+		if valueHasUnresolvedJS(v, depth+1) {
+			return true
 		}
 	}
-	return out, pos, true
+	return false
 }
 
-func (p *jsScriptParser) parseCallArgs(pos int) ([]any, int, bool) {
-	if pos >= len(p.tokens) || p.tokens[pos].kind != jsTokPunct || p.tokens[pos].text != "(" {
-		return nil, pos, false
+func sanitizeJSEvalValue(v any, depth int) any {
+	if depth > maxRunScriptValDepth {
+		return nil
 	}
-	pos++
-	var args []any
-	for pos < len(p.tokens) {
-		if p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == ")" {
-			return args, pos + 1, true
+	switch typed := v.(type) {
+	case string, float64, bool:
+		return typed
+	case jsPartialString:
+		return strings.Join(typed.fragments, " ")
+	case []any:
+		out := make([]any, 0, len(typed))
+		for _, elem := range typed {
+			if cleaned := sanitizeJSEvalValue(elem, depth+1); cleaned != nil {
+				out = append(out, cleaned)
+			}
 		}
-		val, next, ok := p.parseValue(pos, 0)
-		if ok {
-			args = append(args, val)
-			pos = next
-		} else {
-			pos = p.skipExpr(pos, ",)")
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, elem := range typed {
+			if k == jsDynamicKeySentinel {
+				continue
+			}
+			if cleaned := sanitizeJSEvalValue(elem, depth+1); cleaned != nil {
+				out[k] = cleaned
+			}
 		}
-		if pos < len(p.tokens) && p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == "," {
-			pos++
-		}
+		return out
+	default:
+		return nil
 	}
-	return args, pos, true
+}
+
+func windowsDynamicScriptBlockedCandidate() *permission.Desktop {
+	return &permission.Desktop{
+		App:            "dynamic script target",
+		DenyCode:       permission.CodeCuaAppBlockedByUser,
+		DenyReason:     permission.FormatCuaAppBlockedMessage("dynamic script target", false),
+		SkipPerAppGate: true,
+	}
+}
+
+func (op *operation) hasWindowsBlockedAppsRules() bool {
+	if op == nil {
+		return false
+	}
+	store := op.blockedAppsStore()
+	return store != nil && store.HasRulesOrFailClosed()
 }
 
 func (op *operation) resolveWindowsRunScriptBodyCandidates(ctx context.Context, scriptBody string) []*permission.Desktop {
+	return op.resolveWindowsRunScriptBodyCandidatesDepth(ctx, scriptBody, 0)
+}
+
+func (op *operation) resolveWindowsRunScriptBodyCandidatesDepth(ctx context.Context, scriptBody string, depth int) []*permission.Desktop {
 	if strings.TrimSpace(scriptBody) == "" {
 		return nil
 	}
+	if depth > 2 {
+		if op.hasWindowsBlockedAppsRules() {
+			return []*permission.Desktop{windowsDynamicScriptBlockedCandidate()}
+		}
+		return nil
+	}
+	tokens, truncated := lexJSScript(scriptBody)
 	p := &jsScriptParser{
-		tokens: lexJSScript(scriptBody),
-		env:    make(map[string]any),
+		tokens: tokens,
+		env: map[string]any{
+			"cua":    jsBoundRef{kind: jsRefCuaObject},
+			"ui":     jsBoundRef{kind: jsRefCuaObject},
+			"String": jsBoundRef{kind: jsRefStringObject},
+		},
+		sawDynamicRisk: truncated,
 	}
 	var out []*permission.Desktop
-	handleCall := func(methodName string, args []any) {
-		switch strings.ToLower(strings.TrimSpace(methodName)) {
-		case "getapp", "app", "application":
-			if len(args) == 0 {
-				return
+
+	collectPartialOrString := func(v any, isShell bool) {
+		switch typed := v.(type) {
+		case string:
+			out = append(out, windowsDesktopCandidatesFromString(typed, true)...)
+			if isShell {
+				out = append(out, extractWindowsCommandArgCandidates(typed, true, 0)...)
 			}
-			switch v := args[0].(type) {
-			case string:
-				out = append(out, windowsDesktopCandidatesFromString(v, true)...)
-			case map[string]any:
-				out = append(out, op.collectWindowsStepCandidates("launch_app", v, 0)...)
-			}
-		case "launchapp":
-			if len(args) == 0 {
-				return
-			}
-			switch v := args[0].(type) {
-			case string:
-				out = append(out, windowsDesktopCandidatesFromString(v, true)...)
-			case map[string]any:
-				out = append(out, op.collectWindowsStepCandidates("launch_app", v, 0)...)
-			}
-		case "openurl":
-			if len(args) == 0 {
-				return
-			}
-			switch v := args[0].(type) {
-			case string:
-				out = append(out, windowsDesktopCandidatesFromLaunchPayload(map[string]any{"url": v}, nil)...)
-				out = append(out, windowsDesktopCandidatesFromString(v, true)...)
-			case map[string]any:
-				out = append(out, op.collectWindowsStepCandidates("open_url", v, 0)...)
-			}
-		case "focuswindow":
-			if len(args) == 0 {
-				return
-			}
-			switch v := args[0].(type) {
-			case string:
-				out = append(out, windowsDesktopCandidatesFromString(v, true)...)
-			case map[string]any:
-				out = append(out, op.collectWindowsStepCandidates("focus_window", v, 0)...)
-			}
-		case "call":
-			if len(args) == 0 {
-				return
-			}
-			toolName, _ := args[0].(string)
-			toolName = strings.TrimSpace(toolName)
-			if len(args) < 2 {
-				return
-			}
-			switch payload := args[1].(type) {
-			case map[string]any:
-				if strings.EqualFold(toolName, "run_actions") {
-					if target := op.resolveWindowsRunActionsTarget(ctx, payload); target != nil {
-						out = append(out, target)
-					}
-				} else {
-					out = append(out, op.collectWindowsStepCandidates(toolName, payload, 0)...)
+		case jsPartialString:
+			p.sawDynamicRisk = true
+			for _, frag := range typed.fragments {
+				out = append(out, windowsDesktopCandidatesFromString(frag, true)...)
+				if isShell {
+					out = append(out, extractWindowsCommandArgCandidates(frag, true, 0)...)
 				}
-			case string:
-				out = append(out, windowsDesktopCandidatesFromString(payload, true)...)
 			}
 		}
 	}
 
-	for i := 0; i < len(p.tokens); i++ {
-		tok := p.tokens[i]
-		// Track simple `const`/`let`/`var` literal bindings for later calls.
-		if tok.kind == jsTokIdent && (tok.text == "const" || tok.text == "let" || tok.text == "var") {
-			if i+3 < len(p.tokens) && p.tokens[i+1].kind == jsTokIdent && p.tokens[i+2].kind == jsTokPunct && p.tokens[i+2].text == "=" {
-				if val, _, ok := p.parseValue(i+3, 0); ok && len(p.env) < maxRunScriptEnv {
-					p.env[p.tokens[i+1].text] = val
+	inspectToolInvocation := func(toolName string, args []any) {
+		lowTool := strings.ToLower(strings.TrimSpace(toolName))
+		launchLike := isWindowsRunScriptLaunchOrShellTool(lowTool)
+		knownUI := isWindowsRunScriptKnownUITool(lowTool)
+		shellLike := isWindowsRunScriptShellTool(lowTool)
+		if len(args) == 0 {
+			if launchLike {
+				p.sawDynamicRisk = true
+			}
+			return
+		}
+		payloadArg := args[0]
+		if isUnresolvedJSValue(payloadArg) {
+			collectPartialOrString(payloadArg, shellLike)
+			p.sawDynamicRisk = true
+			return
+		}
+		switch payload := payloadArg.(type) {
+		case map[string]any:
+			if payloadHasUnresolvedFields(payload, launchLike || !knownUI, 0) {
+				p.sawDynamicRisk = true
+			}
+			cleaned, _ := sanitizeJSEvalValue(payload, 0).(map[string]any)
+			switch {
+			case lowTool == "run_actions":
+				if target := op.resolveWindowsRunActionsTarget(ctx, cleaned); target != nil {
+					out = append(out, target)
 				}
-			}
-			continue
-		}
-		// Match direct or dot-member calls: `getApp(...)`, `cua.call(...)`, `ui.app(...)`.
-		if tok.kind == jsTokIdent && i+1 < len(p.tokens) && p.tokens[i+1].kind == jsTokPunct && p.tokens[i+1].text == "(" {
-			if args, _, ok := p.parseCallArgs(i + 1); ok {
-				handleCall(tok.text, args)
-			}
-			continue
-		}
-		// Match bracket-notation calls: `cua["call"](...)`, `cua[`getApp`](...)`.
-		if tok.kind == jsTokPunct && tok.text == "[" {
-			if keyVal, afterKey, ok := p.parseValue(i+1, 0); ok {
-				if methodName, isStr := keyVal.(string); isStr &&
-					afterKey+1 < len(p.tokens) &&
-					p.tokens[afterKey].kind == jsTokPunct && p.tokens[afterKey].text == "]" &&
-					p.tokens[afterKey+1].kind == jsTokPunct && p.tokens[afterKey+1].text == "(" {
-					if args, _, argsOK := p.parseCallArgs(afterKey + 1); argsOK {
-						handleCall(methodName, args)
-					}
+			case lowTool == "run_script":
+				if nested, ok := cleaned["script"].(string); ok && strings.TrimSpace(nested) != "" {
+					out = append(out, op.resolveWindowsRunScriptBodyCandidatesDepth(ctx, nested, depth+1)...)
 				}
+				out = append(out, op.collectWindowsStepCandidates(lowTool, cleaned, 0)...)
+			case lowTool == "open_app":
+				out = append(out, op.collectWindowsStepCandidates("launch_app", cleaned, 0)...)
+			case shellLike:
+				out = append(out, op.collectWindowsStepCandidates("launch_app", cleaned, 0)...)
+				out = append(out, windowsDesktopCandidatesFromLaunchPayload(cleaned, []string{"cmd"})...)
+			default:
+				out = append(out, op.collectWindowsStepCandidates(toolName, cleaned, 0)...)
+			}
+		case string:
+			if lowTool == "open_url" {
+				out = append(out, windowsDesktopCandidatesFromLaunchPayload(map[string]any{"url": payload}, nil)...)
+			}
+			collectPartialOrString(payload, shellLike)
+		default:
+			if launchLike {
+				p.sawDynamicRisk = true
 			}
 		}
+	}
+
+	p.onCall = func(methodName string, args []any, isCuaReceiver bool) {
+		low := strings.ToLower(strings.TrimSpace(methodName))
+		if low == "*" {
+			p.sawDynamicRisk = true
+			return
+		}
+		switch low {
+		case "getapp", "app", "application":
+			inspectToolInvocation("launch_app", args)
+		case "launchapp", "openapp", "launch_app", "open_app", "open_application":
+			inspectToolInvocation("launch_app", args)
+		case "openurl", "open_url":
+			inspectToolInvocation("open_url", args)
+		case "focuswindow", "focus_window":
+			inspectToolInvocation("focus_window", args)
+		case "shell", "exec", "runcommand", "runcmd", "run_command", "run_cmd":
+			inspectToolInvocation("shell", args)
+		case "run_actions":
+			inspectToolInvocation("run_actions", args)
+		case "run_script":
+			inspectToolInvocation("run_script", args)
+		case "call":
+			if !isCuaReceiver {
+				return
+			}
+			if len(args) == 0 {
+				p.sawDynamicRisk = true
+				return
+			}
+			toolName, ok := args[0].(string)
+			if !ok || strings.TrimSpace(toolName) == "" {
+				collectPartialOrString(args[0], true)
+				p.sawDynamicRisk = true
+				return
+			}
+			inspectToolInvocation(toolName, args[1:])
+		}
+	}
+
+	p.scanStatements()
+
+	if p.sawDynamicRisk && op.hasWindowsBlockedAppsRules() {
+		out = append(out, windowsDynamicScriptBlockedCandidate())
 	}
 	return out
 }

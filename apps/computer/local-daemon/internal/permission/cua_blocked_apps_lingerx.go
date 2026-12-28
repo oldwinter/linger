@@ -709,6 +709,9 @@ func (s *CuaBlockedAppsStore) MatchDesktop(target *Desktop) (matched bool, label
 		}
 		return false, "", false, false
 	}
+	if target.DenyCode == CodeCuaAppBlockedByUser && s != nil && s.HasRulesOrFailClosed() {
+		return true, firstNonEmpty(target.App, "dynamic script target"), s.IsFailClosed(), false
+	}
 	return s.MatchIdentity(CuaAppIdentity{
 		AppName:       target.App,
 		BundleID:      target.BundleID,
