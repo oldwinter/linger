@@ -316,7 +316,7 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     });
     expect(screen.getByText("4 / 200 words")).toBeVisible();
     const removeAlpha = screen.getByRole("button", { name: "Remove Alpha" });
-    expect(removeAlpha).not.toHaveAttribute("data-voice-risk");
+    expect(removeAlpha).toHaveAttribute("data-voice-risk", "never");
     fireEvent.click(removeAlpha);
     await waitFor(() => expect(patchBodies).toHaveLength(2));
     expect(patchBodies[1]).toEqual({
@@ -633,8 +633,12 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     expect(screen.getByRole("button", { name: "Portuguese" })).toBeDisabled();
     expect(screen.getByRole("button", { name: /Chinese/ })).toBeEnabled();
 
-    // Reset to auto sends ONLY { spoken_languages: [] }.
-    fireEvent.click(screen.getByRole("button", { name: "Reset to auto" }));
+    // Reset to auto sends ONLY { spoken_languages: [] } and carries voice-risk="confirm".
+    const resetSpokenBtn = screen.getByRole("button", {
+      name: "Reset to auto",
+    });
+    expect(resetSpokenBtn).toHaveAttribute("data-voice-risk", "confirm");
+    fireEvent.click(resetSpokenBtn);
     await waitFor(() => expect(patchBodies).toHaveLength(2));
     expect(Object.keys(patchBodies[1]!)).toEqual(["spoken_languages"]);
     expect(patchBodies[1]).toEqual({ spoken_languages: [] });

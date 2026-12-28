@@ -136,6 +136,7 @@ export function VoiceLanguagesSection({
           </div>
           {spokenLanguages.length > 0 ? (
             <Button
+              data-voice-risk="confirm"
               disabled={controlsDisabled}
               onClick={() => {
                 void onUpdateSpokenLanguages([]);

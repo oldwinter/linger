@@ -106,6 +106,7 @@ function WikiSuggestionsFilterBar({
           <button
             aria-label={t(commonMessages.close)}
             className="absolute inset-y-0 right-2 inline-flex items-center justify-center rounded-md px-1 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+            data-voice-close=""
             onClick={() => onSearchChange("")}
             type="button"
           >

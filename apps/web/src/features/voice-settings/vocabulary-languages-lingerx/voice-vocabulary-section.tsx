@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { voiceVocabularyLanguagesMessages as m } from "./voice-vocabulary-languages.messages";
@@ -25,9 +26,37 @@ import {
   removeVocabularyTerm,
   VOCABULARY_COLLAPSE_THRESHOLD,
   VOCABULARY_WARNING_THRESHOLD,
+  type VocabularyAddPlan,
 } from "./voice-vocabulary-model";
 
 import { WikiVocabularyImportDialog } from "./wiki-vocabulary-import-dialog";
+
+function describeVocabularyAddError(
+  plan: Extract<VocabularyAddPlan, { readonly ok: false }>,
+  t: Translate,
+): string {
+  switch (plan.reason) {
+    case "empty":
+      return t(m.vocabErrorEmpty);
+    case "invalid_chars":
+      return t(m.vocabErrorInvalidChars);
+    case "too_long":
+      return t(m.vocabErrorTooLong, { max: MAX_CUSTOM_VOCABULARY_TERM_RUNES });
+    case "duplicate_only":
+      return t(m.vocabErrorDuplicateOnly);
+    case "limit_reached":
+      return t(m.vocabErrorLimitReached, { max: MAX_CUSTOM_VOCABULARY_TERMS });
+    case "exceeds_limit":
+      return t(m.vocabErrorExceedsLimit, {
+        max: MAX_CUSTOM_VOCABULARY_TERMS,
+        remaining: plan.remaining ?? 0,
+      });
+    default: {
+      const _exhaustive: never = plan.reason;
+      return _exhaustive;
+    }
+  }
+}
 
 export interface VoiceVocabularySectionProps {
   readonly busy: boolean;
@@ -68,39 +97,8 @@ export function VoiceVocabularySection({
     if (controlsDisabled) return;
     const plan = planVocabularyAddition(terms, draft);
     if (!plan.ok) {
-      switch (plan.reason) {
-        case "empty":
-          setValidationError(t(m.vocabErrorEmpty));
-          return;
-        case "invalid_chars":
-          setValidationError(t(m.vocabErrorInvalidChars));
-          return;
-        case "too_long":
-          setValidationError(
-            t(m.vocabErrorTooLong, { max: MAX_CUSTOM_VOCABULARY_TERM_RUNES }),
-          );
-          return;
-        case "duplicate_only":
-          setValidationError(t(m.vocabErrorDuplicateOnly));
-          return;
-        case "limit_reached":
-          setValidationError(
-            t(m.vocabErrorLimitReached, { max: MAX_CUSTOM_VOCABULARY_TERMS }),
-          );
-          return;
-        case "exceeds_limit":
-          setValidationError(
-            t(m.vocabErrorExceedsLimit, {
-              max: MAX_CUSTOM_VOCABULARY_TERMS,
-              remaining: plan.remaining ?? 0,
-            }),
-          );
-          return;
-        default: {
-          const _exhaustive: never = plan.reason;
-          return _exhaustive;
-        }
-      }
+      setValidationError(describeVocabularyAddError(plan, t));
+      return;
     }
 
     setValidationError(null);
@@ -286,6 +284,7 @@ export function VoiceVocabularySection({
                 <button
                   aria-label={t(m.vocabRemoveAria, { term })}
                   className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none"
+                  data-voice-risk="never"
                   disabled={controlsDisabled}
                   onClick={() => {
                     void handleRemoveTerm(term);
