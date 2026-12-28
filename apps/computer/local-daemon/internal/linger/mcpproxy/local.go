@@ -37,6 +37,12 @@ type LocalBinding struct {
 	ResolveTarget func(ctx context.Context, tool string, input json.RawMessage) *permission.Desktop
 	// Timeout bounds an orchestration call; zero uses the ordinary tool limit.
 	Timeout time.Duration
+	// Exposure optionally sets the MCP server exposure mode ("direct" or
+	// "deferred") written into the managed MCP configuration.
+	Exposure string
+	// Description optionally describes a deferred MCP server for tool_search
+	// discovery.
+	Description string
 }
 
 func (s *Set) AddLocal(binding LocalBinding) error {
@@ -61,7 +67,18 @@ func (s *Set) AddLocal(binding LocalBinding) error {
 	if timeout == 0 {
 		timeout = LocalToolTimeout
 	}
-	server, err := json.Marshal(map[string]any{"type": "http", "url": binding.URL, "tool_timeout_sec": int(timeout / time.Second)})
+	entry := map[string]any{
+		"type":             "http",
+		"url":              binding.URL,
+		"tool_timeout_sec": int(timeout / time.Second),
+	}
+	if exposure := strings.TrimSpace(binding.Exposure); exposure != "" {
+		entry["exposure"] = exposure
+	}
+	if description := strings.TrimSpace(binding.Description); description != "" {
+		entry["description"] = description
+	}
+	server, err := json.Marshal(entry)
 	if err != nil {
 		return err
 	}

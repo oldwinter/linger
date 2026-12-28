@@ -31,11 +31,104 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
 
 const unifiedToolTimeout = 10 * time.Minute
 const uiImageBudget = 12 * 1024 * 1024
+
+const (
+	// computerMCPDeferMaxContextWindow matches DEFER_COMPUTER_MCP_MAX_CONTEXT_WINDOW
+	// in apps/computer/tools/pi-mcp.mjs so non-UI constrained local Pi turns
+	// defer computer GUI tool schemas behind tool_search.
+	computerMCPDeferMaxContextWindow  = 64 * 1024
+	deferredComputerServerDescription = "Live browser and desktop GUI automation (ui_exec, ui_reset). Load via tool_search when GUI or browser interaction is needed."
+)
+
+var structuredUIPromptMarkers = []string{
+	"mcp__computer__",
+	"ui_exec",
+	"ui_reset",
+	"humanlike-browse",
+	"ui.page(",
+	"ui.humanpage(",
+	"ui.app(",
+	"ui.window(",
+	"ui.computer.",
+	"http://",
+	"https://",
+	"file:///",
+}
+
+func isLocalComputerModel(spec provider.OperationSpec) bool {
+	if !strings.EqualFold(strings.TrimSpace(spec.Provider), "pi") {
+		return false
+	}
+	if spec.ExternalGateway != nil {
+		return false
+	}
+	effective := strings.TrimSpace(spec.Model)
+	if effective == "" || strings.EqualFold(effective, "pi-default") || strings.EqualFold(effective, "default") {
+		effective = strings.TrimSpace(spec.DefaultModel)
+	}
+	if effective != "" {
+		lower := strings.ToLower(effective)
+		if lower == "localmodels-byok" || strings.HasPrefix(lower, "localmodels-byok/") || strings.HasSuffix(lower, "/localmodels-byok") {
+			return false
+		}
+		if prov, _, ok := strings.Cut(effective, "/"); ok {
+			if native.IsByokPiProvider(prov) || strings.EqualFold(strings.TrimSpace(prov), "extgw-magpie") {
+				return false
+			}
+			return native.IsLocalManagedPiModel(effective) || native.IsOMLXPiModel(effective)
+		}
+		if native.IsOMLXPiModel(effective) {
+			return true
+		}
+		return false
+	}
+	return strings.TrimSpace(spec.LocalEngine) != ""
+}
+
+func hasStructuredUIIntent(prompt string) bool {
+	if prompt == "" {
+		return false
+	}
+	lower := strings.ToLower(prompt)
+	for _, marker := range structuredUIPromptMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// computerMCPExposureForSpec selects initial exposure for the local computer
+// MCP server. Fresh non-UI turns on constrained (<= 64K) local Pi models defer
+// computer tools behind tool_search to save static schema tokens while keeping
+// UI-active runs, resumed sessions, large windows, BYOK, and cloud models direct.
+func computerMCPExposureForSpec(spec provider.OperationSpec) (string, string) {
+	if !isLocalComputerModel(spec) {
+		return "", ""
+	}
+	if raw, ok := spec.Environment["LINGER_PI_DEFER_EXTERNAL_MCP"]; ok {
+		trimmed := strings.TrimSpace(strings.ToLower(raw))
+		if trimmed == "0" || trimmed == "false" {
+			return "", ""
+		}
+	}
+	if strings.TrimSpace(spec.ResumeSessionID) != "" || spec.PreviousSession != nil || spec.ResumeAfterYield {
+		return "", ""
+	}
+	if spec.ContextWindow <= 0 || spec.ContextWindow > computerMCPDeferMaxContextWindow {
+		return "", ""
+	}
+	if hasStructuredUIIntent(spec.Prompt) {
+		return "", ""
+	}
+	return "deferred", deferredComputerServerDescription
+}
 
 // maxReturnedTextBytes caps a single returned observation or text value sent
 // back to the model (~3K tokens for YAML/AX trees) so multi-step browsing and
@@ -276,7 +369,18 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 	if u.pauseGate != nil {
 		bindingTimeout += defaultMaxPauseBudget
 	}
-	if err = set.AddLocal(mcpproxy.LocalBinding{Name: "computer", URL: server.url, ToolNames: []string{"ui_exec", "ui_reset"}, WaitReady: server.waitReady, Close: u.close, Timeout: bindingTimeout, WaitingForHuman: u.waitingForPhone.Load}); err != nil {
+	exposure, description := computerMCPExposureForSpec(spec)
+	if err = set.AddLocal(mcpproxy.LocalBinding{
+		Name:            "computer",
+		URL:             server.url,
+		ToolNames:       []string{"ui_exec", "ui_reset"},
+		WaitReady:       server.waitReady,
+		Close:           u.close,
+		Timeout:         bindingTimeout,
+		WaitingForHuman: u.waitingForPhone.Load,
+		Exposure:        exposure,
+		Description:     description,
+	}); err != nil {
 		return errors.Join(err, u.close())
 	}
 	return nil

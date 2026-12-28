@@ -1,0 +1,1226 @@
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
+
+interface LoadedServerEntry {
+  name: string;
+  config: {
+    type: string;
+    url: string;
+    exposure: "direct" | "deferred";
+    description?: string;
+    timeout: number;
+  };
+}
+
+interface RawToolCallBlock {
+  kind: string;
+  start: number;
+  end: number;
+  raw: string;
+}
+
+interface RawToolCallScan {
+  blocks: RawToolCallBlock[];
+  malformed: boolean;
+  exceededBounds: boolean;
+}
+
+interface RepairedToolCall {
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+interface RepairedMessageResult {
+  message: {
+    role: string;
+    stopReason: string;
+    content: Array<Record<string, unknown>>;
+  };
+  repairedCount: number;
+}
+
+interface ManagedMcpHandle {
+  sync: (opts?: Record<string, unknown>) => Promise<unknown>;
+  needsSyncForTurn: (opts?: Record<string, unknown>) => boolean;
+}
+
+interface PiMcpModule {
+  default: (pi: Record<string, unknown>) => Promise<void>;
+  DEFERRED_COMPUTER_SERVER_DESCRIPTION: string;
+  DEFER_COMPUTER_MCP_MAX_CONTEXT_WINDOW: number;
+  MCP_SYNC_COMMAND: string;
+  RAW_TOOL_CALL_MAX_BLOCK_CHARS: number;
+  RAW_TOOL_CALL_MAX_CALLS: number;
+  RAW_TOOL_CALL_MAX_JSON_DEPTH: number;
+  RAW_TOOL_CALL_MAX_SCAN_CHARS: number;
+  extractRawToolCallBlocks: (
+    text: string,
+    opts?: Record<string, unknown>,
+  ) => RawToolCallScan;
+  hasStructuredUiContext: (opts?: Record<string, unknown>) => boolean;
+  isLocalModelForContextAwareMcp: (model: unknown) => boolean;
+  isLocalModelForRawToolCallRepair: (model: unknown) => boolean;
+  loadManagedMcpConfig: (
+    configPath: string,
+    opts?: Record<string, unknown>,
+  ) => { servers: LoadedServerEntry[] };
+  managedServerExposure: (
+    name: string,
+    opts?: Record<string, unknown>,
+  ) => "direct" | "deferred";
+  mountManagedMcp: (
+    pi: Record<string, unknown>,
+    configPath: string,
+    mountExtension?: (pi: Record<string, unknown>) => Promise<void>,
+    opts?: { onAdoptedSync?: () => void },
+  ) => Promise<ManagedMcpHandle>;
+  registerLocalRawToolCallRepair: (pi: Record<string, unknown>) => boolean;
+  repairRawToolCallJson: (
+    raw: string,
+    opts?: Record<string, unknown>,
+  ) => RepairedToolCall[] | null;
+  repairRawToolCallsFromMessage: (
+    message: unknown,
+    pi: Record<string, unknown>,
+    opts?: Record<string, unknown>,
+  ) => RepairedMessageResult | undefined;
+  resolveDeferComputerMcp: (opts?: Record<string, unknown>) => boolean;
+}
+
+let piMcp: PiMcpModule;
+
+beforeAll(async () => {
+  const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+  piMcp = (await import(entry)) as PiMcpModule;
+});
+
+interface FakeToolDef {
+  name: string;
+  description?: string;
+  parameters?: Record<string, unknown>;
+}
+
+interface FakePiHarness {
+  pi: Record<string, unknown>;
+  handlers: Map<string, Array<(event: unknown, ctx: unknown) => unknown>>;
+  commands: Map<
+    string,
+    { handler: (args: unknown, ctx: unknown) => Promise<void> }
+  >;
+  servers: Map<string, Record<string, unknown>>;
+  getActiveTools: () => string[];
+  setActiveTools: (next: string[]) => void;
+  emit: (eventName: string, event: unknown, ctx: unknown) => Promise<unknown[]>;
+  getMcpPromptSection: () => string;
+}
+
+const tempDirs: string[] = [];
+
+function createTempMcpConfig(mcpServers: Record<string, unknown>): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "linger-p18-mcp-"));
+  tempDirs.push(dir);
+  const configPath = path.join(dir, "mcp.json");
+  writeFileSync(configPath, JSON.stringify({ mcpServers }), { mode: 0o600 });
+  if (process.platform !== "win32") {
+    chmodSync(configPath, 0o600);
+  }
+  return configPath;
+}
+
+// Realistic static OpenAI tool declarations matching localtools/ui_runtime.go
+// compact (micro_prefix=true) and full (micro_prefix=false) computer tools.
+function buildComputerToolSchemas(compact: boolean): FakeToolDef[] {
+  const uiExecDesc = compact
+    ? [
+        "Run async JS against desktop GUI and browser. API: ui.page(url?), ui.humanPage(url?), ui.app(name), ui.window(id?), ui.computer.listWindows()/focusWindow(id)/screenshot(), ui.wait(ms), ui.help(topic?).",
+        "Prefer ui.humanPage for sites needing owner cookies/login; prefer ui.page for fresh pages.",
+        "Assign each awaited action back to v; stop on completion or ambiguity and return what you read.",
+        "Avoid redundant screenshots when v.text already answers the question; do not loop forever.",
+        "One-step tasks need no loop. Call ui.help() if you need detailed API signatures or selector syntax.",
+      ].join(" ")
+    : [
+        "Run async JavaScript against desktop GUI applications and browsers via the local computer runtime.",
+        "Primary handles: ui.page(url?) opens or reuses a managed headless/Playwright browser page; ui.humanPage(url?) attaches to the owner's real Chrome session for authenticated sites; ui.app(name) and ui.window(id?) drive native desktop applications; ui.computer provides listWindows(), focusWindow(id), screenshot(), and desktop inspection; ui.wait(ms) pauses; ui.help(topic?) prints API documentation.",
+        "Workflow rules: inspect v.text and v.elements after each step; put repeated navigation or multi-step form fills in a bounded for loop; assign each awaited action back to v; stop immediately on completion, verification failure, login wall, CAPTCHA, or ambiguity; return the final view or extracted structured result.",
+        "Security & efficiency: every nested interaction is reviewed according to operation policy; avoid repeated identical actions that do not change state; never fabricate unseen fields; prefer deterministic element refs over blind coordinates; avoid unnecessary full-screen screenshots when structured accessibility text already suffices; call ui.help('browser') or ui.help('desktop') when unsure of helper methods.",
+      ].join(" ");
+  return [
+    {
+      name: "mcp__computer__ui_exec",
+      description: uiExecDesc,
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["code"],
+        properties: {
+          code: {
+            type: "string",
+            minLength: 1,
+            maxLength: 65536,
+            description:
+              "Async JavaScript body. Put repeated decisions in a for loop: inspect v.text, stop on completion or ambiguity, derive values from that view, then assign each awaited action back to v. Return what you read, e.g. return v (or extracted data). Do not yield between known stages. Single-step tasks need no loop.",
+          },
+          summary: {
+            type: "string",
+            description:
+              "Optional brief plain-text progress note in the user's language (one short sentence, <= 80 chars, no URLs or @mentions) describing what this step is doing, shown above throttled progress screenshots in chat.",
+          },
+          timeout_ms: {
+            type: "integer",
+            minimum: 5000,
+            maximum: 540000,
+          },
+        },
+      },
+    },
+    {
+      name: "mcp__computer__ui_reset",
+      description:
+        "Discard this Operation's persistent JavaScript state and image handles. Call it only after an image-budget note or when state holds values you no longer trust; it is not a finish step, so when the task is done answer the user without it. Does not close user apps, clear unknown action records, or replay actions. Re-read target state after resetting.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {},
+      },
+    },
+  ];
+}
+
+function buildBaseBuiltInSchemas(): FakeToolDef[] {
+  return [
+    {
+      name: "read",
+      description: "Read a file from disk.",
+      parameters: {
+        type: "object",
+        required: ["path"],
+        properties: { path: { type: "string" } },
+      },
+    },
+    {
+      name: "bash",
+      description: "Run a shell command.",
+      parameters: {
+        type: "object",
+        required: ["command"],
+        properties: { command: { type: "string" } },
+      },
+    },
+    {
+      name: "tool_search",
+      description: "Search and load deferred MCP tools on demand.",
+      parameters: {
+        type: "object",
+        required: ["query"],
+        properties: { query: { type: "string" } },
+      },
+    },
+  ];
+}
+
+function createFakePiHarness(compactComputerTools = true): FakePiHarness {
+  const handlers = new Map<
+    string,
+    Array<(event: unknown, ctx: unknown) => unknown>
+  >();
+  const commands = new Map<
+    string,
+    { handler: (args: unknown, ctx: unknown) => Promise<void> }
+  >();
+  const servers = new Map<string, Record<string, unknown>>();
+  const registeredTools = new Map<string, FakeToolDef>();
+  for (const tool of buildBaseBuiltInSchemas()) {
+    registeredTools.set(tool.name, tool);
+  }
+  const computerTools = buildComputerToolSchemas(compactComputerTools);
+  let activeTools = ["read", "bash"];
+  let renderedMcpSection = "";
+
+  const emit = async (
+    eventName: string,
+    event: unknown,
+    ctx: unknown,
+  ): Promise<unknown[]> => {
+    const list = handlers.get(eventName) ?? [];
+    const results: unknown[] = [];
+    for (const fn of list) {
+      results.push(await fn(event, ctx));
+    }
+    return results;
+  };
+
+  const pi: Record<string, unknown> = {
+    on(eventName: string, handler: (event: unknown, ctx: unknown) => unknown) {
+      const list = handlers.get(eventName) ?? [];
+      list.push(handler);
+      handlers.set(eventName, list);
+    },
+    registerTool(tool: FakeToolDef) {
+      registeredTools.set(tool.name, tool);
+      if (!activeTools.includes(tool.name)) {
+        activeTools = [...activeTools, tool.name];
+      }
+    },
+    registerCommand(
+      name: string,
+      spec: { handler: (args: unknown, ctx: unknown) => Promise<void> },
+    ) {
+      commands.set(name, spec);
+    },
+    getAllTools() {
+      return [...registeredTools.values()];
+    },
+    getActiveTools() {
+      return [...activeTools];
+    },
+    setActiveTools(next: string[]) {
+      activeTools = [...next];
+    },
+    getMcpServers() {
+      return [...servers.entries()].map(([name, config]) => ({
+        name,
+        config,
+      }));
+    },
+    registerMcpServer(name: string, config: Record<string, unknown>) {
+      servers.set(name, config);
+      void emit(
+        "mcp_servers_change",
+        { added: [name] },
+        { ui: { notify: () => {} } },
+      );
+    },
+    unregisterMcpServer(name: string) {
+      servers.delete(name);
+      void emit(
+        "mcp_servers_change",
+        { removed: [name] },
+        { ui: { notify: () => {} } },
+      );
+    },
+  };
+
+  // Fake createMcpExtension behavior mirroring Pi's MCP extension:
+  // registers direct computer tools on connect and renders mcp_servers during
+  // before_agent_start.
+  const fakeMcpExtension = async (mcpPi: Record<string, unknown>) => {
+    const syncToolsFromServers = () => {
+      const computer = servers.get("computer");
+      if (computer && computer.exposure === "direct") {
+        for (const tool of computerTools) {
+          (mcpPi.registerTool as (t: FakeToolDef) => void)(tool);
+        }
+      } else {
+        for (const tool of computerTools) {
+          registeredTools.delete(tool.name);
+        }
+      }
+    };
+    (mcpPi.on as (e: string, h: () => Promise<void>) => void)(
+      "mcp_servers_change",
+      async () => {
+        syncToolsFromServers();
+      },
+    );
+    (mcpPi.on as (e: string, h: () => void) => void)(
+      "before_agent_start",
+      () => {
+        const lines: string[] = [];
+        for (const [name, cfg] of servers.entries()) {
+          if (cfg.exposure === "deferred") {
+            const desc =
+              typeof cfg.description === "string" ? cfg.description : "";
+            lines.push(`- ${name} (tool_search): ${desc}`);
+          } else {
+            lines.push(`- ${name} (direct)`);
+          }
+        }
+        renderedMcpSection = lines.join("\n");
+      },
+    );
+  };
+
+  return {
+    pi: { ...pi, fakeMcpExtension },
+    handlers,
+    commands,
+    servers,
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (next: string[]) => {
+      activeTools = [...next];
+    },
+    emit,
+    getMcpPromptSection: () => renderedMcpSection,
+  };
+}
+
+afterEach(() => {
+  delete process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
+  delete process.env.LINGER_PI_MANAGED_MCP_CONFIG;
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("Gap A: context-aware computer MCP exposure", () => {
+  const localQwen32k = {
+    provider: "localmodels-lib-qwen3-8b",
+    id: "qwen3-8b",
+    contextWindow: 32768,
+  };
+  const localOmlx64k = {
+    provider: "omlx",
+    id: "omlx/qwen3.5-9b",
+    contextWindow: 65536,
+  };
+  const localLarge128k = {
+    provider: "localmodels-lib-qwen3-32b",
+    id: "qwen3-32b",
+    contextWindow: 131072,
+  };
+  const cloudClaude = {
+    provider: "anthropic",
+    id: "claude-sonnet-4-5",
+    contextWindow: 32768,
+  };
+  const cloudOpenAi = {
+    provider: "openai",
+    id: "gpt-5",
+    contextWindow: 32768,
+  };
+  const byokOmlxAlias = {
+    provider: "localmodels-byok",
+    id: "omlx/custom-qwen",
+    contextWindow: 32768,
+  };
+  const extGateway = {
+    provider: "extgw-magpie",
+    id: "qwen3-8b",
+    contextWindow: 32768,
+  };
+
+  it("classifies local managed/oMLX models while strictly excluding cloud, BYOK, and gateways", () => {
+    expect(piMcp.isLocalModelForContextAwareMcp(localQwen32k)).toBe(true);
+    expect(piMcp.isLocalModelForContextAwareMcp(localOmlx64k)).toBe(true);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "localmodels",
+        id: "llama3-8b",
+      }),
+    ).toBe(true);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "localmodels-library",
+        id: "qwen3-14b",
+      }),
+    ).toBe(true);
+
+    expect(piMcp.isLocalModelForContextAwareMcp(cloudClaude)).toBe(false);
+    expect(piMcp.isLocalModelForContextAwareMcp(cloudOpenAi)).toBe(false);
+    expect(piMcp.isLocalModelForContextAwareMcp(byokOmlxAlias)).toBe(false);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "localmodels-byok-custom",
+        id: "qwen3",
+      }),
+    ).toBe(false);
+    expect(piMcp.isLocalModelForContextAwareMcp(extGateway)).toBe(false);
+    expect(piMcp.isLocalModelForContextAwareMcp(undefined)).toBe(false);
+  });
+
+  it("detects structured UI context without matching natural-language wording", () => {
+    expect(
+      piMcp.hasStructuredUiContext({ prompt: "Refactor src/math.ts" }),
+    ).toBe(false);
+    expect(
+      piMcp.hasStructuredUiContext({
+        prompt: "\u8bf7\u5e2e\u6211\u603b\u7ed3\u8fd9\u6bb5\u4ee3\u7801",
+      }),
+    ).toBe(false);
+    expect(piMcp.hasStructuredUiContext({ uiModeActive: true })).toBe(true);
+    expect(
+      piMcp.hasStructuredUiContext({
+        images: [{ type: "image", data: "abc" }],
+      }),
+    ).toBe(true);
+    expect(
+      piMcp.hasStructuredUiContext({
+        prompt: "Inspect https://example.com/status",
+      }),
+    ).toBe(true);
+    expect(
+      piMcp.hasStructuredUiContext({
+        prompt: "Check file:///tmp/report.html",
+      }),
+    ).toBe(true);
+    expect(
+      piMcp.hasStructuredUiContext({
+        prompt: "Run mcp__computer__ui_exec to verify layout",
+      }),
+    ).toBe(true);
+    expect(
+      piMcp.hasStructuredUiContext({
+        messages: [
+          {
+            type: "message",
+            message: {
+              role: "assistant",
+              content: [
+                {
+                  type: "toolCall",
+                  name: "mcp__computer__ui_exec",
+                  arguments: { code: "return ui.computer.listWindows()" },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      piMcp.hasStructuredUiContext({
+        messages: [
+          {
+            role: "toolResult",
+            toolName: "read",
+            details: { lingerUiObsMeta: { generation: 1 } },
+          },
+        ],
+      }),
+    ).toBe(true);
+  });
+
+  it("defers computer on non-UI constrained local turns while preserving direct exposure for UI, large windows, cloud, BYOK, and explicit grants", () => {
+    expect(piMcp.DEFER_COMPUTER_MCP_MAX_CONTEXT_WINDOW).toBe(65536);
+    expect(
+      piMcp.resolveDeferComputerMcp({ model: localQwen32k, uiActive: false }),
+    ).toBe(true);
+    expect(
+      piMcp.resolveDeferComputerMcp({ model: localOmlx64k, uiActive: false }),
+    ).toBe(true);
+    expect(
+      piMcp.resolveDeferComputerMcp({ model: localQwen32k, uiActive: true }),
+    ).toBe(false);
+    expect(
+      piMcp.resolveDeferComputerMcp({ model: localLarge128k, uiActive: false }),
+    ).toBe(false);
+    expect(
+      piMcp.resolveDeferComputerMcp({ model: cloudClaude, uiActive: false }),
+    ).toBe(false);
+    expect(
+      piMcp.resolveDeferComputerMcp({ model: byokOmlxAlias, uiActive: false }),
+    ).toBe(false);
+    expect(
+      piMcp.resolveDeferComputerMcp({ model: extGateway, uiActive: false }),
+    ).toBe(false);
+    expect(
+      piMcp.resolveDeferComputerMcp({
+        model: localQwen32k,
+        exposure: "direct",
+        uiActive: false,
+      }),
+    ).toBe(false);
+    expect(
+      piMcp.resolveDeferComputerMcp({
+        model: cloudClaude,
+        exposure: "deferred",
+        uiActive: true,
+      }),
+    ).toBe(true);
+
+    // Global kill switch disables automatic computer deferral.
+    process.env.LINGER_PI_DEFER_EXTERNAL_MCP = "0";
+    expect(
+      piMcp.resolveDeferComputerMcp({ model: localQwen32k, uiActive: false }),
+    ).toBe(false);
+    delete process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
+
+    // Backwards-compatible default when model is omitted remains "direct".
+    expect(
+      piMcp.managedServerExposure("computer", { contextWindow: 32768 }),
+    ).toBe("direct");
+    expect(
+      piMcp.managedServerExposure("computer", {
+        model: localQwen32k,
+        uiActive: false,
+      }),
+    ).toBe("deferred");
+
+    const cfgPath = createTempMcpConfig({
+      computer: {
+        type: "http",
+        url: "http://127.0.0.1:41234/mcp/computer",
+        tool_timeout_sec: 600,
+      },
+      github: {
+        type: "http",
+        url: "http://127.0.0.1:41234/mcp/github",
+      },
+    });
+    const localNonUi = piMcp.loadManagedMcpConfig(cfgPath, {
+      model: localQwen32k,
+      uiActive: false,
+    });
+    const localByName = Object.fromEntries(
+      localNonUi.servers.map((s) => [s.name, s.config]),
+    );
+    expect(localByName.computer?.exposure).toBe("deferred");
+    expect(localByName.computer?.description).toBe(
+      piMcp.DEFERRED_COMPUTER_SERVER_DESCRIPTION,
+    );
+    expect(localByName.github?.exposure).toBe("deferred");
+
+    const localUiActive = piMcp.loadManagedMcpConfig(cfgPath, {
+      model: localQwen32k,
+      uiActive: true,
+    });
+    const uiByName = Object.fromEntries(
+      localUiActive.servers.map((s) => [s.name, s.config]),
+    );
+    expect(uiByName.computer?.exposure).toBe("direct");
+
+    const cloudNonUi = piMcp.loadManagedMcpConfig(cfgPath, {
+      model: cloudClaude,
+      uiActive: false,
+    });
+    const cloudByName = Object.fromEntries(
+      cloudNonUi.servers.map((s) => [s.name, s.config]),
+    );
+    expect(cloudByName.computer?.exposure).toBe("direct");
+  });
+
+  it("cuts static computer schema overhead by >= 350 tokens (compact) and >= 600 tokens (full) on non-UI local turns and switches cleanly on UI turns", async () => {
+    const cfgPath = createTempMcpConfig({
+      computer: {
+        type: "http",
+        url: "http://127.0.0.1:41235/mcp/computer",
+        tool_timeout_sec: 600,
+      },
+    });
+
+    for (const [label, compact, minSavedTokens] of [
+      ["compact", true, 350],
+      ["full", false, 600],
+    ] as const) {
+      const harness = createFakePiHarness(compact);
+      const fakeMcpExtension = harness.pi.fakeMcpExtension as (
+        pi: Record<string, unknown>,
+      ) => Promise<void>;
+      let uiModeActive = false;
+      let handle: ManagedMcpHandle | null = null;
+
+      // Mirror managedExtension pre-MCP before_agent_start registration order.
+      (
+        harness.pi.on as (
+          e: string,
+          h: (ev: unknown, ctx: unknown) => unknown,
+        ) => void
+      )("before_agent_start", async (event, ctx) => {
+        if (!handle) return;
+        const ev = event as { prompt?: string; images?: unknown[] };
+        const c = ctx as {
+          model?: { provider?: string; id?: string; contextWindow?: number };
+          sessionManager?: { getBranch?: () => unknown[] };
+        };
+        const uiActive = piMcp.hasStructuredUiContext({
+          prompt: ev?.prompt,
+          images: ev?.images,
+          messages: c?.sessionManager?.getBranch?.(),
+          uiModeActive,
+        });
+        if (
+          handle.needsSyncForTurn({
+            model: c?.model,
+            contextWindow: c?.model?.contextWindow,
+            uiActive,
+          })
+        ) {
+          await handle.sync({
+            model: c?.model,
+            contextWindow: c?.model?.contextWindow,
+            uiActive,
+          });
+        }
+      });
+
+      handle = await piMcp.mountManagedMcp(
+        harness.pi,
+        cfgPath,
+        fakeMcpExtension,
+        {
+          onAdoptedSync: () => {
+            uiModeActive = false;
+          },
+        },
+      );
+
+      const activeSchemaChars = () => {
+        const all = new Map(
+          (harness.pi.getAllTools as () => FakeToolDef[])().map((t) => [
+            t.name,
+            t,
+          ]),
+        );
+        const active = harness
+          .getActiveTools()
+          .map((n) => all.get(n))
+          .filter(Boolean);
+        return JSON.stringify(active).length;
+      };
+
+      // Turn 0a: cloud model keeps computer direct.
+      await harness.emit(
+        "before_agent_start",
+        { prompt: "Summarize main.go" },
+        { model: cloudClaude },
+      );
+      expect(harness.servers.get("computer")?.exposure).toBe("direct");
+      expect(harness.getActiveTools()).toContain("mcp__computer__ui_exec");
+      expect(harness.getActiveTools()).toContain("mcp__computer__ui_reset");
+      const directChars = activeSchemaChars();
+
+      // Turn 0b: constrained local 32K model on non-UI coding prompt defers computer
+      // BEFORE createMcpExtension renders mcp_servers.
+      await harness.emit(
+        "before_agent_start",
+        { prompt: "Write a unit test for sort.go" },
+        { model: localQwen32k },
+      );
+      expect(harness.servers.get("computer")?.exposure).toBe("deferred");
+      expect(harness.getActiveTools()).not.toContain("mcp__computer__ui_exec");
+      expect(harness.getActiveTools()).not.toContain("mcp__computer__ui_reset");
+      expect(harness.getActiveTools()).toContain("tool_search");
+      expect(harness.getMcpPromptSection()).toContain(
+        "computer (tool_search):",
+      );
+      const deferredChars = activeSchemaChars();
+
+      // Measure net static schema token savings (~4 chars/token for English JSON).
+      const computerOnlyChars = JSON.stringify(
+        buildComputerToolSchemas(compact),
+      ).length;
+      const netSavedChars = directChars - deferredChars;
+      const estimatedGrossSavedTokens = Math.floor(computerOnlyChars / 4);
+      const estimatedNetSavedTokens = Math.floor(netSavedChars / 4);
+      expect(
+        estimatedGrossSavedTokens,
+        `${label}: gross computer schema tokens saved`,
+      ).toBeGreaterThanOrEqual(minSavedTokens);
+      expect(
+        estimatedNetSavedTokens,
+        `${label}: net active tool schema tokens saved (after adding tool_search)`,
+      ).toBeGreaterThanOrEqual(minSavedTokens - 50);
+
+      // Turn 1: UI-active local turn (URL or prior computer history) promotes computer back to direct.
+      await harness.emit(
+        "before_agent_start",
+        { prompt: "Verify https://example.com" },
+        { model: localQwen32k },
+      );
+      expect(harness.servers.get("computer")?.exposure).toBe("direct");
+      expect(harness.getActiveTools()).toContain("mcp__computer__ui_exec");
+      expect(harness.getActiveTools()).toContain("mcp__computer__ui_reset");
+      expect(harness.getMcpPromptSection()).toContain("- computer (direct)");
+
+      // Resident adoption resets uiModeActive so next non-UI Run returns to deferred.
+      uiModeActive = true;
+      const syncCmd = harness.commands.get(piMcp.MCP_SYNC_COMMAND);
+      expect(syncCmd).toBeDefined();
+      await syncCmd!.handler("", {
+        model: localQwen32k,
+        ui: { input: async () => "" },
+      });
+      expect(uiModeActive).toBe(false);
+      expect(harness.servers.get("computer")?.exposure).toBe("deferred");
+    }
+  });
+
+  it("never prunes explicit exposure: direct grants on computer even for non-UI local turns", async () => {
+    const cfgPath = createTempMcpConfig({
+      computer: {
+        type: "http",
+        url: "http://127.0.0.1:41236/mcp/computer",
+        exposure: "direct",
+      },
+    });
+    const loaded = piMcp.loadManagedMcpConfig(cfgPath, {
+      model: localQwen32k,
+      uiActive: false,
+    });
+    expect(loaded.servers[0]?.config.exposure).toBe("direct");
+  });
+});
+
+describe("Gap B: local raw <tool_call> emission repair", () => {
+  const localQwen = {
+    provider: "localmodels-lib-qwen3-8b",
+    id: "qwen3-8b",
+    contextWindow: 32768,
+  };
+  const localOmlx = {
+    provider: "omlx",
+    id: "qwen3.5-9b",
+    contextWindow: 32768,
+  };
+  const cloudClaude = {
+    provider: "anthropic",
+    id: "claude-sonnet-4-5",
+  };
+  const cloudOpenAi = {
+    provider: "openai",
+    id: "gpt-5",
+  };
+  const cloudGemini = {
+    provider: "google",
+    id: "gemini-2.5-pro",
+  };
+  const byokModel = {
+    provider: "localmodels-byok",
+    id: "qwen3-8b",
+  };
+
+  function makeMockPi(
+    active: string[] = ["read", "write", "bash", "tool_search"],
+    all: string[] = [
+      "read",
+      "write",
+      "bash",
+      "tool_search",
+      "mcp__computer__ui_exec",
+    ],
+  ) {
+    const handlers = new Map<
+      string,
+      Array<(event: unknown, ctx: unknown) => unknown>
+    >();
+    return {
+      handlers,
+      pi: {
+        on(eventName: string, fn: (event: unknown, ctx: unknown) => unknown) {
+          const list = handlers.get(eventName) ?? [];
+          list.push(fn);
+          handlers.set(eventName, list);
+        },
+        getActiveTools: () => [...active],
+        getAllTools: () => all.map((name) => ({ name })),
+      },
+    };
+  }
+
+  it("repairs valid <tool_call>, <|tool_call|>, fenced ```tool_call, multiple calls, and preserves prose/thinking", () => {
+    const { pi } = makeMockPi();
+
+    // Single valid XML <tool_call> with leading prose and thinking block.
+    const single = piMcp.repairRawToolCallsFromMessage(
+      {
+        role: "assistant",
+        stopReason: "stop",
+        content: [
+          { type: "thinking", thinking: "Check package.json first." },
+          {
+            type: "text",
+            text: 'Let me inspect the manifest.\n\n<tool_call>{"name": "read", "arguments": {"path": "package.json"}}</tool_call>',
+          },
+        ],
+      },
+      pi,
+      { model: localQwen, turnSeq: 2 },
+    );
+    expect(single).toBeDefined();
+    expect(single!.repairedCount).toBe(1);
+    expect(single!.message.stopReason).toBe("toolUse");
+    expect(single!.message.content).toEqual([
+      { type: "thinking", thinking: "Check package.json first." },
+      { type: "text", text: "Let me inspect the manifest." },
+      {
+        type: "toolCall",
+        id: "repaired_tc_2_1",
+        name: "read",
+        arguments: { path: "package.json" },
+      },
+    ]);
+
+    // Multiple calls across XML, special tokens, and fenced tool_call blocks.
+    const multi = piMcp.repairRawToolCallsFromMessage(
+      {
+        role: "assistant",
+        stopReason: "stop",
+        content: [
+          {
+            type: "text",
+            text: [
+              '<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+              '<|tool_call|>{"function": {"name": "bash", "arguments": "{\\"command\\": \\"git status\\"}"}}<|/tool_call|>',
+              "```tool_call",
+              '{"name": "tool_search", "parameters": {"query": "computer"}}',
+              "```",
+            ].join("\n"),
+          },
+        ],
+      },
+      pi,
+      { model: localOmlx, turnSeq: 3 },
+    );
+    expect(multi).toBeDefined();
+    expect(multi!.repairedCount).toBe(3);
+    expect(multi!.message.stopReason).toBe("toolUse");
+    expect(multi!.message.content).toEqual([
+      {
+        type: "toolCall",
+        id: "repaired_tc_3_1",
+        name: "read",
+        arguments: { path: "a.ts" },
+      },
+      {
+        type: "toolCall",
+        id: "repaired_tc_3_2",
+        name: "bash",
+        arguments: { command: "git status" },
+      },
+      {
+        type: "toolCall",
+        id: "repaired_tc_3_3",
+        name: "tool_search",
+        arguments: { query: "computer" },
+      },
+    ]);
+  });
+
+  it("repairs minor malformed JSON (trailing commas, unescaped newlines/tabs, inner json fence, embedded closing tag in string)", () => {
+    const { pi } = makeMockPi();
+
+    const trailingComma = piMcp.repairRawToolCallsFromMessage(
+      {
+        role: "assistant",
+        stopReason: "stop",
+        content: [
+          {
+            type: "text",
+            text: '<tool_call>\n```json\n{"name": "write", "arguments": {"path": "notes.txt", "content": "line 1\nline 2\tend",},}\n```\n</tool_call>',
+          },
+        ],
+      },
+      pi,
+      { model: localQwen },
+    );
+    expect(trailingComma).toBeDefined();
+    expect(trailingComma!.message.content).toEqual([
+      {
+        type: "toolCall",
+        id: "repaired_tc_1_1",
+        name: "write",
+        arguments: { path: "notes.txt", content: "line 1\nline 2\tend" },
+      },
+    ]);
+
+    // Quote-aware scanner keeps literal "</tool_call>" inside JSON string arguments intact.
+    const embeddedTag = piMcp.repairRawToolCallsFromMessage(
+      {
+        role: "assistant",
+        stopReason: "stop",
+        content: [
+          {
+            type: "text",
+            text: '<tool_call>{"name": "write", "arguments": {"path": "doc.md", "content": "literal </tool_call> tag"}}</tool_call>',
+          },
+        ],
+      },
+      pi,
+      { model: localQwen },
+    );
+    expect(embeddedTag).toBeDefined();
+    expect(embeddedTag!.message.content).toEqual([
+      {
+        type: "toolCall",
+        id: "repaired_tc_1_1",
+        name: "write",
+        arguments: { path: "doc.md", content: "literal </tool_call> tag" },
+      },
+    ]);
+  });
+
+  it("strictly ignores <tool_call> inside markdown code fences, inline backticks, and blockquotes", () => {
+    const { pi } = makeMockPi();
+    const examples = [
+      'Example XML:\n```xml\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>\n```',
+      'Example JSON:\n```json\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>\n```',
+      'Bare fence:\n```\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>\n```',
+      'Tilde fence:\n~~~\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>\n~~~',
+      'Nested 4-backtick fence:\n````markdown\n```tool_call\n{"name": "read", "arguments": {"path": "a.ts"}}\n```\n````',
+      'Inline code: `<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>`',
+      '> <tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+    ];
+
+    for (const text of examples) {
+      expect(piMcp.extractRawToolCallBlocks(text).blocks).toEqual([]);
+      expect(
+        piMcp.repairRawToolCallsFromMessage(
+          {
+            role: "assistant",
+            stopReason: "stop",
+            content: [{ type: "text", text }],
+          },
+          pi,
+          { model: localQwen },
+        ),
+      ).toBeUndefined();
+    }
+  });
+
+  it("fails closed on unregistered tools, deferred/inactive tools, invalid_tool_call, prototype pollution, malformed/truncated/oversized/over-depth payloads, and non-stop turns", () => {
+    const { pi } = makeMockPi(
+      ["read", "bash", "tool_search"],
+      ["read", "bash", "tool_search", "mcp__computer__ui_exec"],
+    );
+
+    const rejectedPayloads = [
+      // Unregistered hallucinated tool
+      '<tool_call>{"name": "shell_destroy", "arguments": {}}</tool_call>',
+      // Registered but currently deferred / inactive tool (cannot bypass Gap A!)
+      '<tool_call>{"name": "mcp__computer__ui_exec", "arguments": {"code": "return 1"}}</tool_call>',
+      // Synthetic invalid_tool_call
+      '<tool_call>{"name": "invalid_tool_call", "arguments": {}}</tool_call>',
+      // Prototype pollution key
+      '<tool_call>{"name": "read", "arguments": {"path": "a.ts", "__proto__": {"isAdmin": true}}}</tool_call>',
+      '<tool_call>{"name": "read", "arguments": {"constructor": {}}}</tool_call>',
+      // Arbitrary non-JSON prose
+      "<tool_call>read(path='a.ts')</tool_call>",
+      // Empty payload
+      "<tool_call>   </tool_call>",
+      // Unclosed tag
+      '<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}',
+      // Nested tag outside string
+      '<tool_call><tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call></tool_call>',
+      // Invalid trailing garbage / double comma
+      '<tool_call>{"name": "read", "arguments": {"path": "a.ts",,}}</tool_call>',
+      // Non-object arguments
+      '<tool_call>{"name": "read", "arguments": [1, 2, 3]}</tool_call>',
+      // Mixed valid + disallowed call in same message must fail closed completely
+      '<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>\n<tool_call>{"name": "unknown_tool", "arguments": {}}</tool_call>',
+    ];
+
+    for (const text of rejectedPayloads) {
+      expect(
+        piMcp.repairRawToolCallsFromMessage(
+          {
+            role: "assistant",
+            stopReason: "stop",
+            content: [{ type: "text", text }],
+          },
+          pi,
+          { model: localQwen },
+        ),
+        `should reject: ${text}`,
+      ).toBeUndefined();
+    }
+
+    // Exceeding call count (> RAW_TOOL_CALL_MAX_CALLS)
+    const tooManyCalls = Array.from(
+      { length: piMcp.RAW_TOOL_CALL_MAX_CALLS + 1 },
+      (_, idx) =>
+        `<tool_call>{"name": "read", "arguments": {"path": "f${idx}.ts"}}</tool_call>`,
+    ).join("\n");
+    expect(
+      piMcp.repairRawToolCallsFromMessage(
+        {
+          role: "assistant",
+          stopReason: "stop",
+          content: [{ type: "text", text: tooManyCalls }],
+        },
+        pi,
+        { model: localQwen },
+      ),
+    ).toBeUndefined();
+
+    // Exceeding JSON nesting depth (> RAW_TOOL_CALL_MAX_JSON_DEPTH)
+    const deepOpen = '{"a":'.repeat(piMcp.RAW_TOOL_CALL_MAX_JSON_DEPTH + 2);
+    const deepClose = "}".repeat(piMcp.RAW_TOOL_CALL_MAX_JSON_DEPTH + 2);
+    expect(
+      piMcp.repairRawToolCallJson(
+        `{"name": "read", "arguments": ${deepOpen}1${deepClose}}`,
+      ),
+    ).toBeNull();
+
+    // Oversized block (> RAW_TOOL_CALL_MAX_BLOCK_CHARS)
+    const bigPad = "x".repeat(piMcp.RAW_TOOL_CALL_MAX_BLOCK_CHARS + 128);
+    expect(
+      piMcp.repairRawToolCallsFromMessage(
+        {
+          role: "assistant",
+          stopReason: "stop",
+          content: [
+            {
+              type: "text",
+              text: `<tool_call>{"name": "read", "arguments": {"path": "${bigPad}"}}</tool_call>`,
+            },
+          ],
+        },
+        pi,
+        { model: localQwen },
+      ),
+    ).toBeUndefined();
+
+    // Oversized text (> RAW_TOOL_CALL_MAX_SCAN_CHARS)
+    const hugeText =
+      "a".repeat(piMcp.RAW_TOOL_CALL_MAX_SCAN_CHARS + 16) +
+      '<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>';
+    expect(piMcp.extractRawToolCallBlocks(hugeText).exceededBounds).toBe(true);
+
+    // Non-stop stopReason (e.g. truncated length) and existing toolCall blocks pass through untouched.
+    expect(
+      piMcp.repairRawToolCallsFromMessage(
+        {
+          role: "assistant",
+          stopReason: "length",
+          content: [
+            {
+              type: "text",
+              text: '<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+            },
+          ],
+        },
+        pi,
+        { model: localQwen },
+      ),
+    ).toBeUndefined();
+    expect(
+      piMcp.repairRawToolCallsFromMessage(
+        {
+          role: "assistant",
+          stopReason: "stop",
+          content: [
+            {
+              type: "toolCall",
+              id: "existing-1",
+              name: "read",
+              arguments: { path: "b.ts" },
+            },
+            {
+              type: "text",
+              text: '<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+            },
+          ],
+        },
+        pi,
+        { model: localQwen },
+      ),
+    ).toBeUndefined();
+  });
+
+  it("never alters cloud models or BYOK models and wires cleanly through registerLocalRawToolCallRepair", () => {
+    expect(piMcp.isLocalModelForRawToolCallRepair(cloudClaude)).toBe(false);
+    expect(piMcp.isLocalModelForRawToolCallRepair(cloudOpenAi)).toBe(false);
+    expect(piMcp.isLocalModelForRawToolCallRepair(cloudGemini)).toBe(false);
+    expect(piMcp.isLocalModelForRawToolCallRepair(byokModel)).toBe(false);
+    expect(piMcp.isLocalModelForRawToolCallRepair(localQwen)).toBe(true);
+
+    const { pi, handlers } = makeMockPi();
+    expect(piMcp.registerLocalRawToolCallRepair(pi)).toBe(true);
+    const onMessageEnd = handlers.get("message_end")?.[0];
+    expect(onMessageEnd).toBeTypeOf("function");
+
+    const rawMessage = {
+      role: "assistant",
+      stopReason: "stop",
+      content: [
+        {
+          type: "text",
+          text: '<tool_call>{"name": "read", "arguments": {"path": "README.md"}}</tool_call>',
+        },
+      ],
+    };
+
+    for (const nonLocal of [cloudClaude, cloudOpenAi, cloudGemini, byokModel]) {
+      expect(
+        onMessageEnd!({ message: rawMessage }, { model: nonLocal }),
+      ).toBeUndefined();
+    }
+
+    const hookResult = onMessageEnd!(
+      { message: rawMessage },
+      { model: localQwen },
+    ) as { message: { stopReason: string; content: unknown[] } } | undefined;
+    expect(hookResult).toBeDefined();
+    expect(hookResult!.message.stopReason).toBe("toolUse");
+    expect(hookResult!.message.content).toEqual([
+      {
+        type: "toolCall",
+        id: "repaired_tc_1_1",
+        name: "read",
+        arguments: { path: "README.md" },
+      },
+    ]);
+  });
+
+  it("maintains linear-time performance on large adversarial inputs without ReDoS", () => {
+    const { pi } = makeMockPi();
+    const adversarialInputs = [
+      `${"`".repeat(1)}${"a".repeat(200_000)}`,
+      `<tool_call>${",   ".repeat(8_000)}</tool_call>`,
+      `${"```xml\n".repeat(1)}${'<tool_call>{"name":"read"}</tool_call>\n'.repeat(4_000)}\`\`\``,
+      `${'> <tool_call>{"name":"read"}</tool_call>\n'.repeat(4_000)}`,
+      `${"[".repeat(10_000)}${"]".repeat(10_000)}`,
+    ];
+
+    const startMs = performance.now();
+    for (const input of adversarialInputs) {
+      piMcp.repairRawToolCallsFromMessage(
+        {
+          role: "assistant",
+          stopReason: "stop",
+          content: [{ type: "text", text: input }],
+        },
+        pi,
+        { model: localQwen },
+      );
+      piMcp.repairRawToolCallJson(input);
+    }
+    const elapsedMs = performance.now() - startMs;
+    expect(elapsedMs).toBeLessThan(250);
+  });
+
+  it("managedExtension wires registerLocalRawToolCallRepair on non-warmup runs", async () => {
+    const harness = createFakePiHarness(true);
+    await piMcp.default(harness.pi);
+    const messageEndHandlers = harness.handlers.get("message_end") ?? [];
+    expect(messageEndHandlers.length).toBeGreaterThan(0);
+
+    const results = await harness.emit(
+      "message_end",
+      {
+        message: {
+          role: "assistant",
+          stopReason: "stop",
+          content: [
+            {
+              type: "text",
+              text: '<tool_call>{"name": "read", "arguments": {"path": "go.mod"}}</tool_call>',
+            },
+          ],
+        },
+      },
+      { model: localQwen },
+    );
+    const repaired = results.find(
+      (
+        r,
+      ): r is {
+        message: {
+          stopReason: string;
+          content: Array<{ type: string; name?: string }>;
+        };
+      } => Boolean(r && typeof r === "object" && "message" in r),
+    );
+    expect(repaired).toBeDefined();
+    expect(repaired!.message.stopReason).toBe("toolUse");
+    expect(repaired!.message.content[0]).toMatchObject({
+      type: "toolCall",
+      name: "read",
+    });
+  });
+});

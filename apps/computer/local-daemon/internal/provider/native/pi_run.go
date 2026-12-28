@@ -98,6 +98,7 @@ type piTurnState struct {
 	lengthTruncated           bool
 	truncatedReason           string
 	invalidToolCall           bool
+	rawToolCallLeak           bool
 	assistantStopReason       string
 	requestMaxTokens          int
 	failure                   string
@@ -280,6 +281,7 @@ func (t *piTurn) resetForContinuation() {
 	t.lengthTruncated = false
 	t.truncatedReason = ""
 	t.invalidToolCall = false
+	t.rawToolCallLeak = false
 	t.requestMaxTokens = 0
 	t.turnIndex = 0
 	t.sawTurnStart = false

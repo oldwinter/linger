@@ -6,8 +6,10 @@ import { isAbsolute, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registerNetworkObservation } from "./pi-network-activity.mjs";
 import {
+  UI_OBS_DETAILS_KEY,
   buildUiObservationMaskStub,
   extractUiExecObservationMeta,
+  isLocalManagedModel,
   isManagedLocalLibraryProviderId,
   isPlainRecord,
   positiveInt,
@@ -66,6 +68,170 @@ delete process.env.LINGER_PI_OMLX_CACHE_OFF;
 // explicit opt-out ("0"/"false") or dynamic recomputation across model switches.
 export const DEFER_EXTERNAL_MCP_BY_DEFAULT = true;
 export const DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW = Number.POSITIVE_INFINITY;
+// Constrained local models defer the computer GUI server behind tool_search
+// on non-UI turns to keep token-0 static tool schemas lean.
+export const DEFER_COMPUTER_MCP_MAX_CONTEXT_WINDOW = 64 * 1024;
+export const DEFERRED_COMPUTER_SERVER_DESCRIPTION =
+  "Live browser and desktop GUI automation (ui_exec, ui_reset). Load via tool_search when GUI or browser interaction is needed.";
+
+const STRUCTURED_UI_PROMPT_MARKERS = [
+  "mcp__computer__",
+  "ui_exec",
+  "ui_reset",
+  "humanlike-browse",
+  "ui.page(",
+  "ui.humanpage(",
+  "ui.app(",
+  "ui.window(",
+  "ui.computer.",
+  "http://",
+  "https://",
+  "file:///",
+];
+
+function isByokOrGatewayModel(model) {
+  const provider =
+    typeof model?.provider === "string"
+      ? model.provider.trim().toLowerCase()
+      : "";
+  const id = typeof model?.id === "string" ? model.id.trim().toLowerCase() : "";
+  return (
+    provider === "localmodels-byok" ||
+    provider.startsWith("localmodels-byok-") ||
+    provider === "extgw-magpie" ||
+    id === "localmodels-byok" ||
+    id.startsWith("localmodels-byok/") ||
+    id.endsWith("/localmodels-byok") ||
+    id.startsWith("extgw-magpie/")
+  );
+}
+
+/**
+ * Reports whether a Pi model targets a Linger-managed local inference runtime
+ * (excluding cloud providers, BYOK endpoints, and external gateways).
+ */
+export function isLocalModelForContextAwareMcp(model) {
+  if (!isPlainRecord(model) || isByokOrGatewayModel(model)) {
+    return false;
+  }
+  return isLocalManagedModel(model) || isOMLXModel(model);
+}
+
+function isComputerUiToolName(name) {
+  return (
+    typeof name === "string" &&
+    (name.startsWith("mcp__computer__") ||
+      name === "ui_exec" ||
+      name === "ui_reset")
+  );
+}
+
+function messageEntryHasUiActivity(entry) {
+  if (!isPlainRecord(entry)) {
+    return false;
+  }
+  const msg =
+    entry.type === "message" && isPlainRecord(entry.message)
+      ? entry.message
+      : entry;
+  if (!isPlainRecord(msg)) {
+    return false;
+  }
+  if (isComputerUiToolName(msg.toolName)) {
+    return true;
+  }
+  if (isPlainRecord(msg.details) && UI_OBS_DETAILS_KEY in msg.details) {
+    return true;
+  }
+  if (Array.isArray(msg.content)) {
+    for (const block of msg.content) {
+      if (!isPlainRecord(block)) continue;
+      if (block.type === "toolCall" && isComputerUiToolName(block.name)) {
+        return true;
+      }
+      if (msg.role === "user" && block.type === "image") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Reports whether structured turn signals (active UI mode, attached images,
+ * prior computer tool transcript entries, or language-agnostic technical UI
+ * tool/URI markers) indicate that computer GUI tools should be exposed
+ * directly on this turn.
+ */
+export function hasStructuredUiContext({
+  prompt,
+  images,
+  messages,
+  uiModeActive,
+} = {}) {
+  if (uiModeActive === true) {
+    return true;
+  }
+  if (Array.isArray(images) && images.length > 0) {
+    return true;
+  }
+  if (Array.isArray(messages)) {
+    for (const entry of messages) {
+      if (messageEntryHasUiActivity(entry)) {
+        return true;
+      }
+    }
+  }
+  if (typeof prompt === "string" && prompt.length > 0) {
+    const lower = prompt.toLowerCase();
+    for (const marker of STRUCTURED_UI_PROMPT_MARKERS) {
+      if (lower.includes(marker)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves whether the local `computer` MCP server should be deferred behind
+ * `tool_search` on the current turn. Honors explicit config exposure, global
+ * deferral opt-out, active UI signals, and restricts automatic deferral to
+ * constrained (<= 64K) local models only.
+ */
+export function resolveDeferComputerMcp({
+  deferComputer,
+  model,
+  contextWindow,
+  exposure,
+  uiActive,
+} = {}) {
+  if (exposure === "deferred") {
+    return true;
+  }
+  if (exposure === "direct") {
+    return false;
+  }
+  if (deferComputer !== undefined) {
+    return Boolean(deferComputer);
+  }
+  const envRaw = process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
+  if (envRaw === "0" || envRaw === "false") {
+    return false;
+  }
+  if (uiActive === true) {
+    return false;
+  }
+  if (!isLocalModelForContextAwareMcp(model)) {
+    return false;
+  }
+  const effectiveWindow =
+    positiveInt(contextWindow) ?? positiveInt(model?.contextWindow);
+  if (!effectiveWindow) {
+    return false;
+  }
+  return effectiveWindow <= DEFER_COMPUTER_MCP_MAX_CONTEXT_WINDOW;
+}
 
 export function resolveDeferExternalMcp({ contextWindow, fallback } = {}) {
   const envRaw = process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
@@ -309,15 +475,22 @@ export function registerWindowsBashTool(
 
 // This explicit extension uses Pi's public MCP implementation. It does not
 // discover ambient configuration or create another Agent execution loop.
-// Managed loopback MCP servers (including `computer`) default to direct
-// exposure so tool declarations stay identical across prefix warm-up and every
-// turn of a Run, while honoring explicit `exposure: "deferred"` and
-// `exposure: "direct"` entries. Non-core external MCP servers defer behind
-// `tool_search` across all context windows by default so token-0 schemas
-// remain lean while staying discoverable on demand.
+// Managed loopback MCP servers honor explicit `exposure: "deferred"` and
+// `exposure: "direct"` entries. On non-UI turns of constrained local models,
+// `computer` defers behind `tool_search` to trim static schema overhead while
+// staying direct on UI-active turns, larger windows, BYOK, and cloud models.
+// Non-core external MCP servers defer behind `tool_search` across all context
+// windows by default.
 export function managedServerExposure(
   name,
-  { deferExternal, contextWindow, exposure } = {},
+  {
+    deferExternal,
+    deferComputer,
+    contextWindow,
+    exposure,
+    model,
+    uiActive,
+  } = {},
 ) {
   if (exposure === "deferred") {
     return "deferred";
@@ -325,11 +498,22 @@ export function managedServerExposure(
   if (exposure === "direct") {
     return "direct";
   }
+  if (name === "computer") {
+    return resolveDeferComputerMcp({
+      deferComputer,
+      model,
+      contextWindow,
+      exposure,
+      uiActive,
+    })
+      ? "deferred"
+      : "direct";
+  }
   const effectiveDefer =
     deferExternal === undefined
       ? resolveDeferExternalMcp({ contextWindow })
       : Boolean(deferExternal);
-  if (effectiveDefer && name !== "computer") {
+  if (effectiveDefer) {
     return "deferred";
   }
   return "direct";
@@ -346,7 +530,7 @@ function deferredExternalServerDescription(name, config) {
 // discover ambient configuration or create another Agent execution loop.
 export function loadManagedMcpConfig(
   configPath,
-  { deferExternal, contextWindow } = {},
+  { deferExternal, deferComputer, contextWindow, model, uiActive } = {},
 ) {
   const effectiveDefer =
     deferExternal === undefined
@@ -382,6 +566,10 @@ export function loadManagedMcpConfig(
       }
       const exposure = managedServerExposure(name, {
         deferExternal: effectiveDefer,
+        deferComputer,
+        contextWindow,
+        model,
+        uiActive,
         exposure: config.exposure,
       });
       const explicitDescription =
@@ -390,8 +578,12 @@ export function loadManagedMcpConfig(
           : undefined;
       const description =
         explicitDescription ??
-        (exposure === "deferred" && effectiveDefer && name !== "computer"
-          ? deferredExternalServerDescription(name, config)
+        (exposure === "deferred"
+          ? name === "computer"
+            ? DEFERRED_COMPUTER_SERVER_DESCRIPTION
+            : effectiveDefer
+              ? deferredExternalServerDescription(name, config)
+              : undefined
           : undefined);
       return {
         name,
@@ -1208,6 +1400,7 @@ export async function mountManagedMcp(
   pi,
   configPath,
   mountExtension = managedMcpExtension,
+  { onAdoptedSync } = {},
 ) {
   const pendingChanges = [];
   let syncError = "";
@@ -1279,6 +1472,10 @@ export async function mountManagedMcp(
   const initialConfig = loadManagedMcpConfig(configPath, {
     deferExternal: lastDeferExternal,
   });
+  let lastDeferComputer = initialConfig.servers.some(
+    (entry) =>
+      entry.name === "computer" && entry.config.exposure === "deferred",
+  );
   const effectiveMountExtension =
     mountExtension === managedMcpExtension &&
     initialConfig.startupWaitMs !== undefined
@@ -1308,13 +1505,27 @@ export async function mountManagedMcp(
     await Promise.all(pendingChanges.splice(0));
   };
 
-  const sync = async ({ contextWindow } = {}) => {
+  const sync = async ({ model, contextWindow, uiActive } = {}) => {
     const deferExternal = resolveDeferExternalMcp({ contextWindow });
+    const deferComputer = resolveDeferComputerMcp({
+      model,
+      contextWindow,
+      uiActive,
+    });
     lastDeferExternal = deferExternal;
+    const loaded = loadManagedMcpConfig(configPath, {
+      deferExternal,
+      deferComputer,
+      contextWindow,
+      model,
+      uiActive,
+    });
+    lastDeferComputer = loaded.servers.some(
+      (entry) =>
+        entry.name === "computer" && entry.config.exposure === "deferred",
+    );
     const desired = new Map(
-      loadManagedMcpConfig(configPath, { deferExternal }).servers.map(
-        (entry) => [entry.name, entry.config],
-      ),
+      loaded.servers.map((entry) => [entry.name, entry.config]),
     );
     pendingChanges.length = 0;
     let removed = 0;
@@ -1376,12 +1587,42 @@ export async function mountManagedMcp(
     return true;
   };
 
+  const needsSyncForTurn = ({ model, contextWindow, uiActive } = {}) => {
+    if (needsSyncForContextWindow(contextWindow)) {
+      return true;
+    }
+    const nextDeferComputer = resolveDeferComputerMcp({
+      model,
+      contextWindow,
+      uiActive,
+    });
+    if (nextDeferComputer === lastDeferComputer) {
+      return false;
+    }
+    const servers =
+      typeof pi.getMcpServers === "function" ? pi.getMcpServers() : [];
+    if (!servers.some((server) => server?.name === "computer")) {
+      lastDeferComputer = nextDeferComputer;
+      return false;
+    }
+    return true;
+  };
+
   pi.registerCommand(MCP_SYNC_COMMAND, {
     description: "Synchronize managed MCP servers for the adopted Run",
     handler: async (_args, ctx) => {
       let verdict;
       try {
-        verdict = await sync({ contextWindow: ctx?.model?.contextWindow });
+        onAdoptedSync?.();
+        const uiActive = hasStructuredUiContext({
+          messages: ctx?.sessionManager?.getBranch?.(),
+          uiModeActive: false,
+        });
+        verdict = await sync({
+          model: ctx?.model,
+          contextWindow: ctx?.model?.contextWindow,
+          uiActive,
+        });
       } catch (error) {
         verdict = {
           ok: false,
@@ -1392,7 +1633,7 @@ export async function mountManagedMcp(
     },
   });
 
-  return { sync, needsSyncForContextWindow };
+  return { sync, needsSyncForContextWindow, needsSyncForTurn };
 }
 
 // The Daemon binds host-owned strings before spawning this one-shot process.
@@ -5597,6 +5838,826 @@ export function refuseNonSeekableStdinRead(
   };
 }
 
+export const RAW_TOOL_CALL_MAX_SCAN_CHARS = 256 * 1024;
+export const RAW_TOOL_CALL_MAX_BLOCK_CHARS = 32 * 1024;
+export const RAW_TOOL_CALL_MAX_CALLS = 8;
+export const RAW_TOOL_CALL_MAX_JSON_DEPTH = 16;
+
+const RAW_TOOL_CALL_MAX_NAME_CHARS = 128;
+const RAW_TOOL_CALL_FORBIDDEN_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+const RAW_TOOL_CALL_OPEN_TAG = "<tool_call>";
+const RAW_TOOL_CALL_CLOSE_TAG = "</tool_call>";
+const RAW_SPECIAL_TOOL_CALL_OPEN_TAG = "<|tool_call|>";
+const RAW_SPECIAL_TOOL_CALL_CLOSE_TAG = "<|/tool_call|>";
+
+/**
+ * Reports whether raw textual `<tool_call>` recovery is enabled for a model.
+ * Strictly restricted to local managed/oMLX models; cloud and BYOK models
+ * always pass through untouched.
+ */
+export function isLocalModelForRawToolCallRepair(model) {
+  return isLocalModelForContextAwareMcp(model);
+}
+
+function asciiLowerCharCode(code) {
+  return code >= 65 && code <= 90 ? code + 32 : code;
+}
+
+function matchesAsciiCaseInsensitiveAt(text, pos, lowerTarget) {
+  const len = lowerTarget.length;
+  if (pos < 0 || pos + len > text.length) {
+    return false;
+  }
+  for (let i = 0; i < len; i += 1) {
+    if (
+      asciiLowerCharCode(text.charCodeAt(pos + i)) !== lowerTarget.charCodeAt(i)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function findLineEnd(text, pos) {
+  const idx = text.indexOf("\n", pos);
+  return idx === -1 ? text.length : idx;
+}
+
+function matchFenceOpenAtLineStart(text, lineStart) {
+  const len = text.length;
+  let i = lineStart;
+  let spaces = 0;
+  while (i < len && text.charCodeAt(i) === 32 && spaces < 3) {
+    i += 1;
+    spaces += 1;
+  }
+  if (i >= len) {
+    return null;
+  }
+  const ch = text[i];
+  if (ch !== "`" && ch !== "~") {
+    return null;
+  }
+  let count = 0;
+  while (i + count < len && text[i + count] === ch) {
+    count += 1;
+  }
+  if (count < 3) {
+    return null;
+  }
+  const lineEnd = findLineEnd(text, i + count);
+  const infoRaw = text.slice(i + count, lineEnd).replace(/\r$/u, "");
+  // CommonMark rejects backtick info strings that contain another backtick.
+  if (ch === "`" && infoRaw.includes("`")) {
+    return null;
+  }
+  return {
+    fenceChar: ch,
+    fenceLen: count,
+    info: infoRaw.trim().toLowerCase(),
+    contentStart: lineEnd < len ? lineEnd + 1 : len,
+  };
+}
+
+function isMatchingFenceCloseAtLineStart(text, lineStart, fenceChar, fenceLen) {
+  const len = text.length;
+  let i = lineStart;
+  let spaces = 0;
+  while (i < len && text.charCodeAt(i) === 32 && spaces < 3) {
+    i += 1;
+    spaces += 1;
+  }
+  let count = 0;
+  while (i + count < len && text[i + count] === fenceChar) {
+    count += 1;
+  }
+  if (count < fenceLen) {
+    return -1;
+  }
+  let j = i + count;
+  while (j < len) {
+    const c = text.charCodeAt(j);
+    if (c === 32 || c === 9 || c === 13) {
+      j += 1;
+      continue;
+    }
+    if (c === 10) {
+      return j + 1;
+    }
+    return -1;
+  }
+  return len;
+}
+
+function isBlockquoteAtLineStart(text, lineStart) {
+  const len = text.length;
+  let i = lineStart;
+  let spaces = 0;
+  while (i < len && text.charCodeAt(i) === 32 && spaces < 3) {
+    i += 1;
+    spaces += 1;
+  }
+  return i < len && text[i] === ">";
+}
+
+function findInlineCodeSpanEnd(text, start) {
+  const len = text.length;
+  let tickLen = 0;
+  while (start + tickLen < len && text[start + tickLen] === "`") {
+    tickLen += 1;
+  }
+  let i = start + tickLen;
+  while (i < len) {
+    if (text[i] === "\n") {
+      // Inline code spans do not cross paragraph breaks.
+      let j = i + 1;
+      while (
+        j < len &&
+        (text[j] === " " || text[j] === "\t" || text[j] === "\r")
+      ) {
+        j += 1;
+      }
+      if (j < len && text[j] === "\n") {
+        return -1;
+      }
+      i += 1;
+      continue;
+    }
+    if (text[i] === "`") {
+      let run = 0;
+      while (i + run < len && text[i + run] === "`") {
+        run += 1;
+      }
+      if (run === tickLen) {
+        return i + run;
+      }
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function findTagBlockClose(
+  text,
+  contentStart,
+  openLower,
+  closeLower,
+  maxBlockChars,
+) {
+  const limit = Math.min(
+    text.length,
+    contentStart + maxBlockChars + closeLower.length,
+  );
+  let inString = false;
+  let escaped = false;
+  let fallbackClose = -1;
+  for (let i = contentStart; i < limit; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      } else if (
+        fallbackClose === -1 &&
+        ch === "<" &&
+        matchesAsciiCaseInsensitiveAt(text, i, closeLower)
+      ) {
+        fallbackClose = i;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "<") {
+      if (matchesAsciiCaseInsensitiveAt(text, i, closeLower)) {
+        return { closePos: i, nested: false };
+      }
+      if (matchesAsciiCaseInsensitiveAt(text, i, openLower)) {
+        return { closePos: -1, nested: true };
+      }
+    }
+  }
+  if (fallbackClose !== -1) {
+    return { closePos: fallbackClose, nested: false };
+  }
+  return { closePos: -1, nested: false };
+}
+
+/**
+ * Single-pass linear-time scanner for top-level raw `<tool_call>...</tool_call>`,
+ * `<|tool_call|>...<|/tool_call|>`, and fenced `tool_call` blocks. Skips
+ * opaque markdown code fences, inline backtick spans, and `>` blockquotes so
+ * documentation examples are never treated as executable tool calls.
+ */
+export function extractRawToolCallBlocks(
+  text,
+  {
+    maxScanChars = RAW_TOOL_CALL_MAX_SCAN_CHARS,
+    maxBlockChars = RAW_TOOL_CALL_MAX_BLOCK_CHARS,
+  } = {},
+) {
+  if (typeof text !== "string" || text.length === 0) {
+    return { blocks: [], malformed: false, exceededBounds: false };
+  }
+  if (text.length > maxScanChars) {
+    return { blocks: [], malformed: false, exceededBounds: true };
+  }
+  const blocks = [];
+  let malformed = false;
+  let exceededBounds = false;
+  const len = text.length;
+  let i = 0;
+  let atLineStart = true;
+
+  while (i < len) {
+    if (atLineStart) {
+      if (isBlockquoteAtLineStart(text, i)) {
+        const lineEnd = findLineEnd(text, i);
+        i = lineEnd < len ? lineEnd + 1 : len;
+        atLineStart = true;
+        continue;
+      }
+      const fence = matchFenceOpenAtLineStart(text, i);
+      if (fence) {
+        const blockStart = i;
+        let lineCursor = fence.contentStart;
+        let closeEnd = -1;
+        let closeLineStart = -1;
+        while (lineCursor < len) {
+          const matchedEnd = isMatchingFenceCloseAtLineStart(
+            text,
+            lineCursor,
+            fence.fenceChar,
+            fence.fenceLen,
+          );
+          if (matchedEnd !== -1) {
+            closeLineStart = lineCursor;
+            closeEnd = matchedEnd;
+            break;
+          }
+          const nextEnd = findLineEnd(text, lineCursor);
+          lineCursor = nextEnd < len ? nextEnd + 1 : len;
+        }
+        if (fence.info === "tool_call") {
+          if (closeEnd === -1) {
+            malformed = true;
+            break;
+          }
+          const raw = text.slice(fence.contentStart, closeLineStart);
+          if (raw.length > maxBlockChars) {
+            exceededBounds = true;
+            break;
+          }
+          blocks.push({
+            kind: "fenced_tool_call",
+            start: blockStart,
+            end: closeEnd,
+            raw,
+          });
+          i = closeEnd;
+          atLineStart = true;
+          continue;
+        }
+        // Opaque non-tool_call markdown code fence: skip completely.
+        i = closeEnd === -1 ? len : closeEnd;
+        atLineStart = true;
+        continue;
+      }
+    }
+
+    const ch = text[i];
+    if (ch === "`") {
+      const spanEnd = findInlineCodeSpanEnd(text, i);
+      if (spanEnd !== -1) {
+        i = spanEnd;
+        atLineStart = i > 0 && text[i - 1] === "\n";
+        continue;
+      }
+      while (i < len && text[i] === "`") {
+        i += 1;
+      }
+      atLineStart = false;
+      continue;
+    }
+
+    if (ch === "<") {
+      let openLower = "";
+      let closeLower = "";
+      let kind = "";
+      if (matchesAsciiCaseInsensitiveAt(text, i, RAW_TOOL_CALL_OPEN_TAG)) {
+        openLower = RAW_TOOL_CALL_OPEN_TAG;
+        closeLower = RAW_TOOL_CALL_CLOSE_TAG;
+        kind = "xml_tool_call";
+      } else if (
+        matchesAsciiCaseInsensitiveAt(text, i, RAW_SPECIAL_TOOL_CALL_OPEN_TAG)
+      ) {
+        openLower = RAW_SPECIAL_TOOL_CALL_OPEN_TAG;
+        closeLower = RAW_SPECIAL_TOOL_CALL_CLOSE_TAG;
+        kind = "special_tool_call";
+      }
+      if (kind) {
+        const contentStart = i + openLower.length;
+        const { closePos, nested } = findTagBlockClose(
+          text,
+          contentStart,
+          openLower,
+          closeLower,
+          maxBlockChars,
+        );
+        if (nested || closePos === -1) {
+          if (!nested && text.length - contentStart > maxBlockChars) {
+            exceededBounds = true;
+          } else {
+            malformed = true;
+          }
+          break;
+        }
+        const raw = text.slice(contentStart, closePos);
+        if (raw.length > maxBlockChars) {
+          exceededBounds = true;
+          break;
+        }
+        const blockEnd = closePos + closeLower.length;
+        blocks.push({ kind, start: i, end: blockEnd, raw });
+        i = blockEnd;
+        atLineStart = false;
+        continue;
+      }
+    }
+
+    atLineStart = ch === "\n";
+    i += 1;
+  }
+
+  return { blocks, malformed, exceededBounds };
+}
+
+function unwrapSingleInnerJsonFence(body) {
+  if (!body.startsWith("```") || !body.endsWith("```") || body.length < 7) {
+    return body;
+  }
+  const firstNewline = body.indexOf("\n");
+  if (firstNewline === -1) {
+    return body;
+  }
+  const header = body
+    .slice(3, firstNewline)
+    .replace(/\r$/u, "")
+    .trim()
+    .toLowerCase();
+  if (header !== "" && header !== "json") {
+    return body;
+  }
+  const closeIdx = body.lastIndexOf("\n```");
+  if (closeIdx === -1 || closeIdx + 4 !== body.length) {
+    return body;
+  }
+  return body.slice(firstNewline + 1, closeIdx).trim();
+}
+
+function normalizeAndBoundJsonText(body, maxDepth) {
+  const len = body.length;
+  const out = [];
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+
+  for (let i = 0; i < len; i += 1) {
+    const ch = body[i];
+    const code = body.charCodeAt(i);
+    if (inString) {
+      if (escaped) {
+        out.push(ch);
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out.push(ch);
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        out.push(ch);
+        inString = false;
+        continue;
+      }
+      if (ch === "\n") {
+        out.push("\\n");
+        continue;
+      }
+      if (ch === "\r") {
+        out.push("\\r");
+        continue;
+      }
+      if (ch === "\t") {
+        out.push("\\t");
+        continue;
+      }
+      if (code < 0x20) {
+        return null;
+      }
+      out.push(ch);
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out.push(ch);
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      depth += 1;
+      if (depth > maxDepth) {
+        return null;
+      }
+      out.push(ch);
+      continue;
+    }
+    if (ch === "}" || ch === "]") {
+      depth -= 1;
+      if (depth < 0) {
+        return null;
+      }
+      out.push(ch);
+      continue;
+    }
+    if (ch === ",") {
+      let nextIdx = i + 1;
+      while (nextIdx < len) {
+        const ws = body.charCodeAt(nextIdx);
+        if (ws === 32 || ws === 9 || ws === 10 || ws === 13) {
+          nextIdx += 1;
+          continue;
+        }
+        break;
+      }
+      if (nextIdx < len && (body[nextIdx] === "}" || body[nextIdx] === "]")) {
+        // Drop a single trailing comma before a closing container delimiter.
+        continue;
+      }
+    }
+    out.push(ch);
+  }
+
+  if (inString || depth !== 0) {
+    return null;
+  }
+  return out.join("");
+}
+
+function hasForbiddenPrototypeKeys(value, maxDepth) {
+  const stack = [{ value, depth: 0 }];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current.depth > maxDepth) {
+      return true;
+    }
+    const val = current.value;
+    if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i += 1) {
+        const item = val[i];
+        if (item && typeof item === "object") {
+          stack.push({ value: item, depth: current.depth + 1 });
+        }
+      }
+      continue;
+    }
+    if (val && typeof val === "object") {
+      for (const key of Object.keys(val)) {
+        if (RAW_TOOL_CALL_FORBIDDEN_KEYS.has(key)) {
+          return true;
+        }
+        const child = val[key];
+        if (child && typeof child === "object") {
+          stack.push({ value: child, depth: current.depth + 1 });
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function parseSafeJsonObject(raw, { maxBlockChars, maxDepth }) {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  let body = raw.trim();
+  if (body.length === 0 || body.length > maxBlockChars) {
+    return null;
+  }
+  body = unwrapSingleInnerJsonFence(body);
+  if (body.length === 0 || body.length > maxBlockChars) {
+    return null;
+  }
+  if (body[0] !== "{" && body[0] !== "[") {
+    return null;
+  }
+  const normalized = normalizeAndBoundJsonText(body, maxDepth);
+  if (normalized === null) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(normalized);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return null;
+  }
+  if (hasForbiddenPrototypeKeys(parsed, maxDepth)) {
+    return null;
+  }
+  return parsed;
+}
+
+function normalizeParsedToolCallEntry(entry, { maxBlockChars, maxDepth }) {
+  if (!isPlainRecord(entry)) {
+    return null;
+  }
+  let target = entry;
+  if (isPlainRecord(entry.function) && typeof entry.name !== "string") {
+    target = entry.function;
+  }
+  if (typeof target.name !== "string") {
+    return null;
+  }
+  const name = target.name.trim();
+  if (!name || name.length > RAW_TOOL_CALL_MAX_NAME_CHARS || /\s/u.test(name)) {
+    return null;
+  }
+  let rawArgs;
+  if ("arguments" in target) {
+    rawArgs = target.arguments;
+  } else if ("args" in target) {
+    rawArgs = target.args;
+  } else if ("parameters" in target) {
+    rawArgs = target.parameters;
+  }
+  let args;
+  if (rawArgs === undefined || rawArgs === null) {
+    args = {};
+  } else if (typeof rawArgs === "string") {
+    const trimmedArgs = rawArgs.trim();
+    if (!trimmedArgs) {
+      args = {};
+    } else {
+      const parsedArgs = parseSafeJsonObject(trimmedArgs, {
+        maxBlockChars,
+        maxDepth: Math.max(1, maxDepth - 1),
+      });
+      if (!isPlainRecord(parsedArgs)) {
+        return null;
+      }
+      args = parsedArgs;
+    }
+  } else if (isPlainRecord(rawArgs)) {
+    args = rawArgs;
+  } else {
+    return null;
+  }
+  return { name, arguments: args };
+}
+
+/**
+ * Validates and minimally repairs a JSON tool-call payload extracted from a
+ * raw `<tool_call>` block (handling trailing commas, unescaped newlines/tabs
+ * in string literals, and stringified argument objects). Enforces strict byte,
+ * depth, count, and prototype-pollution bounds and fails closed on non-JSON.
+ */
+export function repairRawToolCallJson(
+  raw,
+  {
+    maxBlockChars = RAW_TOOL_CALL_MAX_BLOCK_CHARS,
+    maxDepth = RAW_TOOL_CALL_MAX_JSON_DEPTH,
+    maxCalls = RAW_TOOL_CALL_MAX_CALLS,
+  } = {},
+) {
+  const parsed = parseSafeJsonObject(raw, { maxBlockChars, maxDepth });
+  if (!parsed) {
+    return null;
+  }
+  const rawEntries = Array.isArray(parsed) ? parsed : [parsed];
+  if (rawEntries.length === 0 || rawEntries.length > maxCalls) {
+    return null;
+  }
+  const normalized = [];
+  for (const entry of rawEntries) {
+    const call = normalizeParsedToolCallEntry(entry, {
+      maxBlockChars,
+      maxDepth,
+    });
+    if (!call) {
+      return null;
+    }
+    normalized.push(call);
+  }
+  return normalized;
+}
+
+function spliceOutTextSpans(text, spans) {
+  let out = "";
+  let cursor = 0;
+  for (const span of spans) {
+    out += text.slice(cursor, span.start);
+    cursor = span.end;
+  }
+  out += text.slice(cursor);
+  return out.replace(/\n{3,}/gu, "\n\n").trim();
+}
+
+function buildAllowedToolNameSet(pi) {
+  const active =
+    typeof pi?.getActiveTools === "function" ? pi.getActiveTools() : undefined;
+  if (!Array.isArray(active) || active.length === 0) {
+    return null;
+  }
+  const allTools =
+    typeof pi?.getAllTools === "function" ? pi.getAllTools() : undefined;
+  const registered =
+    Array.isArray(allTools) && allTools.length > 0
+      ? new Set(
+          allTools
+            .map((tool) => (typeof tool?.name === "string" ? tool.name : ""))
+            .filter(Boolean),
+        )
+      : null;
+  const allowed = new Set();
+  for (const name of active) {
+    if (typeof name !== "string" || !name || name === "invalid_tool_call") {
+      continue;
+    }
+    if (registered && !registered.has(name)) {
+      continue;
+    }
+    allowed.add(name);
+  }
+  return allowed.size > 0 ? allowed : null;
+}
+
+/**
+ * Repairs raw `<tool_call>` blocks emitted in assistant text by a local model
+ * into structured Pi `toolCall` content blocks so Pi executes them through the
+ * normal `tool_call` guard and permission-review pipeline. Fails closed on any
+ * cloud/BYOK model, unregistered or inactive tool name, malformed payload, or
+ * bound violation.
+ */
+export function repairRawToolCallsFromMessage(
+  message,
+  pi,
+  {
+    model,
+    turnSeq = 1,
+    maxScanChars = RAW_TOOL_CALL_MAX_SCAN_CHARS,
+    maxBlockChars = RAW_TOOL_CALL_MAX_BLOCK_CHARS,
+    maxCalls = RAW_TOOL_CALL_MAX_CALLS,
+    maxDepth = RAW_TOOL_CALL_MAX_JSON_DEPTH,
+  } = {},
+) {
+  if (!isLocalModelForRawToolCallRepair(model)) {
+    return undefined;
+  }
+  if (
+    !isPlainRecord(message) ||
+    message.role !== "assistant" ||
+    message.stopReason !== "stop" ||
+    !Array.isArray(message.content) ||
+    message.content.length === 0
+  ) {
+    return undefined;
+  }
+  for (const block of message.content) {
+    if (isPlainRecord(block) && block.type === "toolCall") {
+      return undefined;
+    }
+  }
+  const allowedTools = buildAllowedToolNameSet(pi);
+  if (!allowedTools) {
+    return undefined;
+  }
+
+  const repairedCalls = [];
+  const spansByBlockIndex = new Map();
+  for (let idx = 0; idx < message.content.length; idx += 1) {
+    const block = message.content[idx];
+    if (
+      !isPlainRecord(block) ||
+      block.type !== "text" ||
+      typeof block.text !== "string" ||
+      block.text.length === 0
+    ) {
+      continue;
+    }
+    const scan = extractRawToolCallBlocks(block.text, {
+      maxScanChars,
+      maxBlockChars,
+    });
+    if (scan.exceededBounds || scan.malformed) {
+      return undefined;
+    }
+    if (scan.blocks.length === 0) {
+      continue;
+    }
+    for (const candidate of scan.blocks) {
+      const parsedCalls = repairRawToolCallJson(candidate.raw, {
+        maxBlockChars,
+        maxDepth,
+        maxCalls: maxCalls - repairedCalls.length,
+      });
+      if (!parsedCalls || parsedCalls.length === 0) {
+        return undefined;
+      }
+      for (const call of parsedCalls) {
+        if (!allowedTools.has(call.name)) {
+          return undefined;
+        }
+        repairedCalls.push(call);
+        if (repairedCalls.length > maxCalls) {
+          return undefined;
+        }
+      }
+    }
+    spansByBlockIndex.set(idx, scan.blocks);
+  }
+
+  if (repairedCalls.length === 0) {
+    return undefined;
+  }
+
+  const nextContent = [];
+  for (let idx = 0; idx < message.content.length; idx += 1) {
+    const block = message.content[idx];
+    const spans = spansByBlockIndex.get(idx);
+    if (!spans) {
+      nextContent.push(block);
+      continue;
+    }
+    const remainingText = spliceOutTextSpans(block.text, spans);
+    if (remainingText.length > 0) {
+      nextContent.push({ ...block, text: remainingText });
+    }
+  }
+
+  const safeTurnSeq = positiveInt(turnSeq) ?? 1;
+  for (let idx = 0; idx < repairedCalls.length; idx += 1) {
+    const call = repairedCalls[idx];
+    nextContent.push({
+      type: "toolCall",
+      id: `repaired_tc_${safeTurnSeq}_${idx + 1}`,
+      name: call.name,
+      arguments: call.arguments,
+    });
+  }
+
+  return {
+    message: {
+      ...message,
+      content: nextContent,
+      stopReason: "toolUse",
+    },
+    repairedCount: repairedCalls.length,
+  };
+}
+
+/**
+ * Registers the `message_end` hook that recovers valid raw `<tool_call>` text
+ * blocks emitted by local models into structured Pi tool calls before the
+ * agent loop inspects `message.content`.
+ */
+export function registerLocalRawToolCallRepair(pi) {
+  if (typeof pi?.on !== "function") {
+    return false;
+  }
+  let turnSeq = 0;
+  pi.on("session_start", () => {
+    turnSeq = 0;
+    return undefined;
+  });
+  pi.on("message_end", (event, ctx) => {
+    const repaired = repairRawToolCallsFromMessage(event?.message, pi, {
+      model: ctx?.model,
+      turnSeq: turnSeq + 1,
+    });
+    if (!repaired) {
+      return undefined;
+    }
+    turnSeq += 1;
+    return { message: repaired.message };
+  });
+  return true;
+}
+
 // The Daemon loads this extension for every Pi Run to enforce bash pipefail,
 // the shell-text-hook check (POSIX bash and Windows PowerShell), the
 // consecutive shell failure loop guard, permission review, managed MCP
@@ -5642,10 +6703,23 @@ export default async function managedExtension(
     if (omlxCacheOffEnabled) {
       registerOMLXCacheOffHooks(pi);
     }
+    registerLocalRawToolCallRepair(pi);
     registerIncompleteResponseGuard(pi);
     registerUiObservationMasking(pi, { hookOut: uiMaskHooks });
     registerThinkingBudgetGears(pi);
   }
+  let uiModeActive = false;
+  pi.on("session_start", (event) => {
+    if (
+      !event?.reason ||
+      event.reason === "new" ||
+      event.reason === "fork" ||
+      event.reason === "startup"
+    ) {
+      uiModeActive = false;
+    }
+    return undefined;
+  });
   const failureLoop = createFailureLoopTracker();
   let cachedPowerShell51;
   const isPowerShell51 = () => {
@@ -5671,6 +6745,9 @@ export default async function managedExtension(
       failureLoop.beforeToolCall(event) ??
       (await reviewToolCall(event, ctx.ui, ctx.signal));
     if (blocked) return blocked;
+    if (isComputerUiToolName(event?.toolName)) {
+      uiModeActive = true;
+    }
     enablePipefail(event);
     uiMaskHooks.onToolCall?.(event);
     return undefined;
@@ -5678,6 +6755,39 @@ export default async function managedExtension(
   pi.on("tool_result", (event) => failureLoop.onToolResult(event));
   let managedMcpHandle = null;
   if (process.env.LINGER_PI_MANAGED_MCP_CONFIG) {
+    // Register before mountManagedMcp so context-aware computer server
+    // exposure updates before createMcpExtension's before_agent_start waits
+    // for direct servers and renders the mcp_servers prompt section.
+    pi.on("before_agent_start", (event, ctx) => {
+      if (!managedMcpHandle) {
+        return undefined;
+      }
+      const modelWindow = positiveInt(ctx?.model?.contextWindow);
+      const uiActive =
+        !isPrefixWarmup &&
+        hasStructuredUiContext({
+          prompt: event?.prompt,
+          images: event?.images,
+          messages: ctx?.sessionManager?.getBranch?.(),
+          uiModeActive,
+        });
+      if (
+        managedMcpHandle.needsSyncForTurn({
+          model: ctx?.model,
+          contextWindow: modelWindow,
+          uiActive,
+        })
+      ) {
+        return managedMcpHandle
+          .sync({
+            model: ctx?.model,
+            contextWindow: modelWindow,
+            uiActive,
+          })
+          .then(() => undefined);
+      }
+      return undefined;
+    });
     if (
       typeof createToolSearchExtension === "function" &&
       typeof pi.registerTool === "function"
@@ -5687,12 +6797,18 @@ export default async function managedExtension(
     managedMcpHandle = await mountManagedMcp(
       pi,
       process.env.LINGER_PI_MANAGED_MCP_CONFIG,
+      managedMcpExtension,
+      {
+        onAdoptedSync: () => {
+          uiModeActive = false;
+        },
+      },
     );
   }
   // Register after mountManagedMcp so createMcpExtension's before_agent_start
   // (waitForDirectServers) finishes initialize + tools/list + registerTool
   // before we sort active tool names or validate warm-up readiness.
-  pi.on("before_agent_start", (_event, ctx) => {
+  pi.on("before_agent_start", (event, ctx) => {
     failureLoop.reset();
     const applyActiveTools = () => {
       if (
@@ -5735,12 +6851,28 @@ export default async function managedExtension(
       return undefined;
     };
     const modelWindow = positiveInt(ctx?.model?.contextWindow);
+    const uiActive =
+      !isPrefixWarmup &&
+      hasStructuredUiContext({
+        prompt: event?.prompt,
+        images: event?.images,
+        messages: ctx?.sessionManager?.getBranch?.(),
+        uiModeActive,
+      });
     if (
       managedMcpHandle &&
-      managedMcpHandle.needsSyncForContextWindow(modelWindow)
+      managedMcpHandle.needsSyncForTurn({
+        model: ctx?.model,
+        contextWindow: modelWindow,
+        uiActive,
+      })
     ) {
       return managedMcpHandle
-        .sync({ contextWindow: modelWindow })
+        .sync({
+          model: ctx?.model,
+          contextWindow: modelWindow,
+          uiActive,
+        })
         .then(() => applyActiveTools());
     }
     return applyActiveTools();
