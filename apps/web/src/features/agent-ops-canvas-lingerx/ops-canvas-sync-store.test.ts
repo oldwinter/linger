@@ -2992,4 +2992,328 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     ).listeners;
     expect(cacheListeners.size).toBe(0);
   });
+
+  it("[R9-01, R9-02, R9-03, R9-04] enforces monotonic fetchEpoch, idempotent eviction epoch, abandoned idle-SSE release, and companion-invalidation anti-starvation", async () => {
+    const tenantId = "t_r9_unit";
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const baseSnap = makeBaseSnapshot();
+    const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+    const unsub = store.subscribe(() => {});
+    commitAuthoritativeGet(store, queryClient, key, baseSnap);
+
+    const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+    const putResolvers: Array<
+      (layout: OpsCanvasSnapshotResponse["layout"]) => void
+    > = [];
+    const getHandlers: Array<{
+      resolve: (snap: OpsCanvasSnapshotResponse) => void;
+      reject: (err: Error) => void;
+    }> = [];
+    const postHandlers: Array<(res: unknown) => void> = [];
+    const deleteHandlers: Array<{
+      zoneId: string;
+      resolve: (res: unknown) => void;
+      reject: (err: Error) => void;
+    }> = [];
+
+    const mockClient = {
+      api: {
+        DELETE: (
+          _path: string,
+          opts: { params: { path: { zoneId: string } } },
+        ) =>
+          new Promise((resolve, reject) => {
+            deleteHandlers.push({
+              reject,
+              resolve: (data) => resolve({ data }),
+              zoneId: opts.params.path.zoneId,
+            });
+          }),
+        GET: () =>
+          new Promise((resolve, reject) => {
+            getHandlers.push({
+              reject,
+              resolve: (data) => resolve({ data }),
+            });
+          }),
+        POST: () =>
+          new Promise((resolve) => {
+            postHandlers.push((data) => resolve({ data }));
+          }),
+        PUT: (_path: string, opts: { body: unknown }) => {
+          const layout = opts.body as OpsCanvasSnapshotResponse["layout"];
+          putBodies.push(layout);
+          return new Promise((resolve) => {
+            putResolvers.push((data) => resolve({ data }));
+          });
+        },
+      },
+    } as unknown as Parameters<
+      OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+    >[0]["client"];
+
+    const ctx = {
+      client: mockClient,
+      fallbackLens: "topology" as const,
+      fallbackViewport: { x: 0, y: 0, zoom: 1 },
+      onError: () => {},
+      queryClient,
+      stageSize: { height: 800, width: 1200 },
+    };
+
+    // [R9-01] Hold resync GET #1 after PUT 900 -> queue 950 -> emit another
+    // invalidation -> complete newer authoritative GET #2 (width 580) FIRST ->
+    // then resolve older GET #1 (width 440) -> cache keeps 580 & PUT is 950/580!
+    store.recordNodePos("task:t1", 900, 80);
+    store.scheduleLayoutPut(ctx);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(1);
+    store.markPendingResync();
+    store.recordNodePos("task:t1", 950, 80);
+    store.scheduleLayoutPut(ctx);
+    putResolvers[0]!({ ...putBodies[0]!, updatedAt: "2026-12-28T16:00:00Z" });
+    await flushMicrotasks();
+    expect(getHandlers.length).toBe(1);
+    expect(putBodies.length).toBe(1);
+
+    // Emit second invalidation while GET #1 is held, then run GET #2 (580) FIRST
+    store.markPendingResync();
+    const snap580: OpsCanvasSnapshotResponse = {
+      ...baseSnap,
+      layout: {
+        ...baseSnap.layout,
+        groups: baseSnap.layout.groups.map((g) =>
+          g.id === "grp_plain" ? { ...g, width: 580 } : g,
+        ),
+        nodes: {
+          ...baseSnap.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 900, y: 80 },
+        },
+      },
+      revision: "rev-r901-get2-580",
+    };
+    commitAuthoritativeGet(store, queryClient, key, snap580);
+    await flushMicrotasks();
+
+    // Now resolve OLDER GET #1 returning stale 440 -> MUST be ignored!
+    getHandlers[0]!.resolve({
+      ...baseSnap,
+      layout: {
+        ...baseSnap.layout,
+        groups: baseSnap.layout.groups.map((g) =>
+          g.id === "grp_plain" ? { ...g, width: 440 } : g,
+        ),
+        nodes: {
+          ...baseSnap.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 900, y: 80 },
+        },
+      },
+      revision: "rev-r901-get1-stale-440",
+    });
+    await flushMicrotasks();
+    expect(
+      queryClient
+        .getQueryData<OpsCanvasSnapshotResponse>(key)
+        ?.layout?.groups?.find((g) => g.id === "grp_plain")?.width,
+    ).toBe(580);
+    expect(putBodies.length).toBe(2);
+    expect(putBodies[1]!.nodes["task:t1"]?.x).toBe(950);
+    expect(putBodies[1]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      580,
+    );
+    putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-28T16:00:01Z" });
+    await flushMicrotasks();
+
+    // [R9-04] Continuous companion `ops-canvas` invalidations during EVERY GET
+    // (changing revision/status, unchanged layout/zone topology) MUST NOT starve
+    // queued layout PUTs — dispatches after 2 GETs!
+    store.recordNodePos("task:t1", 960, 80);
+    store.scheduleLayoutPut(ctx);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(3);
+    store.markPendingResync();
+    store.recordNodePos("task:t1", 975, 80);
+    store.scheduleLayoutPut(ctx);
+    putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-28T16:00:02Z" });
+    await flushMicrotasks();
+    const getsBeforeR904 = getHandlers.length;
+    expect(getsBeforeR904).toBe(2); // GET #1 of R9-04 is now held
+
+    // Emit companion invalidation during GET #1 -> resolve with unchanged layout
+    store.markPendingResync();
+    getHandlers[1]!.resolve({
+      ...snap580,
+      layout: {
+        ...snap580.layout,
+        nodes: {
+          ...snap580.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 960, y: 80 },
+        },
+      },
+      revision: "rev-r904-companion-1",
+    });
+    await flushMicrotasks();
+    expect(getHandlers.length).toBe(3); // GET #2 runs to verify
+
+    // Emit ANOTHER companion invalidation during GET #2 -> resolve with same layout
+    store.markPendingResync();
+    getHandlers[2]!.resolve({
+      ...snap580,
+      layout: {
+        ...snap580.layout,
+        nodes: {
+          ...snap580.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 960, y: 80 },
+        },
+      },
+      revision: "rev-r904-companion-2",
+    });
+    await flushMicrotasks();
+    // Anti-starvation breaker flushes PUT 975/580 immediately after GET #2!
+    expect(putBodies.length).toBe(4);
+    expect(putBodies[3]!.nodes["task:t1"]?.x).toBe(975);
+    expect(putBodies[3]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      580,
+    );
+    putResolvers[3]!({ ...putBodies[3]!, updatedAt: "2026-12-28T16:00:03Z" });
+    await flushMicrotasks();
+
+    // [R9-02] Idempotent eviction epoch: after eviction + active rehydration GET,
+    // late POST acceptance while rehydration GET is in flight MUST NOT strand DELETE!
+    const snapWithZones: OpsCanvasSnapshotResponse = {
+      ...snap580,
+      nodes: [
+        ...snap580.nodes,
+        {
+          blockedBy: [],
+          id: "room:r2",
+          kind: "room",
+          roomId: "r2",
+          status: "waiting",
+          summary: "Room 2",
+          title: "Room 2",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+      ],
+      zones: [
+        {
+          archivedAt: undefined,
+          color: "#6366f1",
+          createdAt: "2026-12-28T10:00:00Z",
+          memberAgentIds: [],
+          memberRoomIds: [],
+          mountedSlotCount: 0,
+          paused: false,
+          sharedWikiRefs: [],
+          title: "Alpha",
+          updatedAt: "2026-12-28T10:00:00Z",
+          zoneId: "pzone_alpha",
+        },
+        {
+          archivedAt: undefined,
+          color: "#10b981",
+          createdAt: "2026-12-28T10:00:00Z",
+          memberAgentIds: [],
+          memberRoomIds: ["r2"],
+          mountedSlotCount: 1,
+          paused: false,
+          sharedWikiRefs: [],
+          title: "Beta",
+          updatedAt: "2026-12-28T10:00:00Z",
+          zoneId: "pzone_beta",
+        },
+      ],
+    };
+    commitAuthoritativeGet(store, queryClient, key, snapWithZones);
+    await flushMicrotasks();
+
+    store.runZoneMembershipDrop({
+      client: mockClient,
+      droppedPos: { x: 120, y: 160 },
+      enteredZoneIds: ["pzone_alpha"],
+      fallbackLens: "topology",
+      fallbackViewport: { x: 0, y: 0, zoom: 1 },
+      leftZoneIds: ["pzone_beta"],
+      member: { id: "r2", kind: "room" },
+      nodeGen: store.bumpNodeGen("room:r2"),
+      nodeId: "room:r2",
+      onError: () => {},
+      queryClient,
+      stageSize: { height: 800, width: 1200 },
+    });
+    await flushMicrotasks();
+    expect(postHandlers.length).toBe(1);
+
+    // Evict cache, start rehydration GET (epoch N), then settle POST while GET is still in flight!
+    queryClient.removeQueries({ exact: true, queryKey: key });
+    const rehydrateTokens = store.beginAuthoritativeSnapshotFetch();
+    postHandlers.shift()!({
+      mountedRefCount: 1,
+      revokedRefCount: 0,
+      zone: { ...snapWithZones.zones![0]!, memberRoomIds: ["r2"] },
+    });
+    await flushMicrotasks();
+    // Suspended while evicted — 0 DELETEs yet
+    expect(deleteHandlers.length).toBe(0);
+
+    // Now rehydration GET (started BEFORE POST settled!) completes confirming Alpha ->
+    // MUST immediately resume and emit source DELETE Beta!
+    const rehydratedSnap: OpsCanvasSnapshotResponse = {
+      ...snapWithZones,
+      revision: "rev-r902-rehydrate",
+      zones: [
+        { ...snapWithZones.zones![0]!, memberRoomIds: ["r2"] },
+        snapWithZones.zones![1]!,
+      ],
+    };
+    const ingestedRehydrate = store.ingestAuthoritativeSnapshot(
+      rehydratedSnap,
+      rehydrateTokens,
+    );
+    store.endAuthoritativeSnapshotFetch();
+    queryClient.setQueryData(key, ingestedRehydrate);
+    await flushMicrotasks();
+    expect(deleteHandlers.length).toBe(1);
+    expect(deleteHandlers[0]!.zoneId).toBe("pzone_beta");
+
+    // Also test late DELETE rejection while a 2nd eviction's rehydration GET is in flight!
+    queryClient.removeQueries({ exact: true, queryKey: key });
+    const rehydrateTokens2 = store.beginAuthoritativeSnapshotFetch();
+    deleteHandlers
+      .shift()!
+      .reject(new Error("delete beta failed mid-rehydrate"));
+    await flushMicrotasks();
+    const putsBeforeRehydrate2 = putBodies.length;
+    const ingestedRehydrate2 = store.ingestAuthoritativeSnapshot(
+      { ...rehydratedSnap, revision: "rev-r902-rehydrate-2" },
+      rehydrateTokens2,
+    );
+    store.endAuthoritativeSnapshotFetch();
+    queryClient.setQueryData(key, ingestedRehydrate2);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(putsBeforeRehydrate2 + 1);
+    expect(putBodies[putBodies.length - 1]!.nodes["room:r2"]?.y).toBe(160);
+    putResolvers[putResolvers.length - 1]!({
+      ...putBodies[putBodies.length - 1]!,
+      updatedAt: "2026-12-28T16:00:04Z",
+    });
+    await flushMicrotasks();
+
+    // [R9-03] Abandoned idle-SSE release cleans up store & QueryCache listeners
+    const idleSeq = store.markIdleSsePendingResync();
+    expect(store.hasPendingResync()).toBe(true);
+    expect(store.releaseAbandonedIdleSseResync(idleSeq)).toBe(true);
+    expect(store.hasPendingResync()).toBe(false);
+    unsub();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(peekOpsCanvasTenantSyncStore(queryClient, tenantId)).toBeUndefined();
+    expect(
+      (queryClient.getQueryCache() as unknown as { listeners: Set<unknown> })
+        .listeners.size,
+    ).toBe(0);
+  });
 });

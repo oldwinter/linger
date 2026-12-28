@@ -4858,6 +4858,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     const postMemberHandlers: Array<(res: unknown) => void> = [];
     const deleteMemberHandlers: Array<{
       zoneId: string;
+      resolve: (res: unknown) => void;
       reject: (err: Error) => void;
     }> = [];
     const archiveRejects: Array<(err: Error) => void> = [];
@@ -4903,8 +4904,12 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       "DELETE",
       "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members/{memberKind}/{memberId}",
       ({ params }) =>
-        new Promise((_resolve, reject) => {
-          deleteMemberHandlers.push({ reject, zoneId: String(params.zoneId) });
+        new Promise((resolve, reject) => {
+          deleteMemberHandlers.push({
+            reject,
+            resolve,
+            zoneId: String(params.zoneId),
+          });
         }),
     );
     runtime.server.on(
@@ -5202,9 +5207,10 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       });
     }
 
-    // [R8-03] Hold Alpha membership POST -> optimistically archive Alpha ->
-    // complete unrelated Beta PATCH (snapshot GETs held) -> reject archive ->
-    // accept POST -> Alpha restores AND emits placement PUT Y=150!
+    // [R8-03 & R9-05] Hold Alpha membership POST -> optimistically archive Alpha ->
+    // complete unrelated Beta PATCH with a genuinely changed updatedAt (snapshot
+    // GETs held) -> reject archive -> accept POST & DELETE Beta -> Alpha restores
+    // AND emits final placement PUT Y=160!
     const room2 = screen.getByTestId("ops-canvas-node-room:r2");
     fireEvent.pointerDown(room2, {
       button: 0,
@@ -5214,10 +5220,10 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     });
     fireEvent.pointerMove(stage, {
       clientX: 120,
-      clientY: 170,
+      clientY: 180,
       pointerId: 605,
     });
-    fireEvent.pointerUp(stage, { clientX: 120, clientY: 170, pointerId: 605 });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 180, pointerId: 605 });
     await waitFor(() => expect(postMemberHandlers.length).toBe(1));
 
     // Optimistically archive Alpha
@@ -5231,7 +5237,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     );
     await waitFor(() => expect(archiveRejects.length).toBe(1));
 
-    // Complete unrelated Beta PATCH while snapshot GETs stay held!
+    // Complete unrelated Beta PATCH with genuinely changed updatedAt while GETs stay held!
     fireEvent.click(screen.getByTestId("ops-canvas-zone-rename-pzone_beta"));
     const betaRenameInput = screen.getByDisplayValue("Beta Zone");
     fireEvent.change(betaRenameInput, {
@@ -5241,12 +5247,16 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     await waitFor(() => expect(patchZoneHandlers.length).toBe(1));
     act(() => {
       patchZoneHandlers.shift()!.resolve({
-        zone: { ...initialSnap.zones![1]!, title: "Beta Renamed" },
+        zone: {
+          ...initialSnap.zones![1]!,
+          title: "Beta Renamed",
+          updatedAt: "2026-12-28T15:02:00Z",
+        },
       });
     });
     await new Promise((r) => setTimeout(r, 20));
 
-    // Reject archive -> Alpha MUST restore! Then accept POST -> emits PUT Y=150!
+    // Reject archive -> Alpha MUST restore! Then accept POST + DELETE Beta -> emits PUT Y=160!
     act(() => {
       archiveRejects.shift()!(new Error("archive rejected r803"));
     });
@@ -5265,11 +5275,71 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       });
     });
     await waitFor(() => expect(deleteMemberHandlers.length).toBe(1));
+    const putsBeforeR803Complete = putBodies.length;
+    act(() => {
+      deleteMemberHandlers.shift()!.resolve({
+        mountedRefCount: 0,
+        revokedRefCount: 1,
+        zone: {
+          ...initialSnap.zones![1]!,
+          memberRoomIds: [],
+          title: "Beta Renamed",
+          updatedAt: "2026-12-28T15:02:01Z",
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(putBodies.length).toBe(putsBeforeR803Complete + 1),
+    );
+    expect(putBodies[putBodies.length - 1]!.nodes["room:r2"]?.y).toBe(160);
+    act(() => {
+      putResolvers[putResolvers.length - 1]!({
+        ...putBodies[putBodies.length - 1]!,
+        updatedAt: "2026-12-28T15:02:02Z",
+      });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    while (heldGets.length > 0) {
+      act(() => {
+        heldGets
+          .shift()!
+          .resolve(
+            queryClient.getQueryData<OpsCanvasSnapshotResponse>(key) ??
+              initialSnap,
+          );
+      });
+    }
 
-    // [R8-04] Now membership POST accepted & DELETE Beta is held! Also trigger
+    // [R8-04] Drag room:r2 back into Beta (POST accepted, DELETE Alpha held) +
     // optimistic wire deletion (held), unmount with gcTime: 0 -> evict cache ->
     // reject wire DELETE + reject membership DELETE -> cache MUST stay undefined
-    // AND 0 un-rehydrated Y=150 PUTs may fire!
+    // AND 0 un-rehydrated PUTs may fire!
+    const room2Again = screen.getByTestId("ops-canvas-node-room:r2");
+    fireEvent.pointerDown(room2Again, {
+      button: 0,
+      clientX: 120,
+      clientY: 180,
+      pointerId: 606,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 120,
+      clientY: 570,
+      pointerId: 606,
+    });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 570, pointerId: 606 });
+    await waitFor(() => expect(postMemberHandlers.length).toBe(1));
+    act(() => {
+      postMemberHandlers.shift()!({
+        mountedRefCount: 1,
+        revokedRefCount: 0,
+        zone: {
+          ...initialSnap.zones![1]!,
+          memberRoomIds: ["r2"],
+          title: "Beta Renamed",
+        },
+      });
+    });
+    await waitFor(() => expect(deleteMemberHandlers.length).toBe(1));
     const wirePill = screen.getByTestId("ops-canvas-handoff-pill-body-hw_r9_1");
     fireEvent.click(wirePill);
     const deleteWireBtn = await screen.findByTestId(
@@ -5377,5 +5447,641 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       strictQc.getQueryCache() as unknown as { listeners: Set<unknown> }
     ).listeners;
     expect(strictCacheListeners.size).toBe(0);
+  });
+
+  it("[R9-01, R9-02, R9-03, R9-04] mounted view guards monotonic GET ordering, idempotent mid-rehydration settlements, immediate-unmount idle SSE cleanup + warm remount refresh, and companion ops-canvas anti-starvation", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+
+    const initialSnap: OpsCanvasSnapshotResponse = {
+      conflicts: [],
+      edges: [],
+      generatedAt: "2026-12-28T10:00:00Z",
+      handoffWires: [],
+      layout: {
+        groups: [
+          {
+            color: "#6366f1",
+            height: 360,
+            id: "pzone_alpha",
+            label: "Alpha Zone",
+            nodeIds: ["room:r1"],
+            width: 420,
+            x: 40,
+            y: 40,
+          },
+          {
+            color: "#10b981",
+            height: 360,
+            id: "pzone_beta",
+            label: "Beta Zone",
+            nodeIds: ["room:r2"],
+            width: 420,
+            x: 40,
+            y: 440,
+          },
+          {
+            height: 260,
+            id: "grp_plain",
+            label: "Plain Group",
+            nodeIds: ["task:t1"],
+            width: 440,
+            x: 560,
+            y: 40,
+          },
+        ],
+        nodes: {
+          "room:r1": { height: 144, width: 300, x: 80, y: 120 },
+          "room:r2": { height: 144, width: 300, x: 80, y: 550 },
+          "task:t1": { height: 144, width: 300, x: 850, y: 80 },
+        },
+        updatedAt: "2026-12-28T10:00:00Z",
+        version: 1,
+        viewMode: "topology",
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+      nodes: [
+        {
+          blockedBy: [],
+          id: "room:r1",
+          kind: "room",
+          roomId: "r1",
+          status: "waiting",
+          summary: "Room 1",
+          title: "Room 1",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+        {
+          blockedBy: [],
+          id: "room:r2",
+          kind: "room",
+          roomId: "r2",
+          status: "waiting",
+          summary: "Room 2",
+          title: "Room 2",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+        {
+          blockedBy: [],
+          id: "task:t1",
+          kind: "task",
+          status: "working",
+          summary: "Task 1",
+          title: "Task 1",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+      ],
+      queueRules: [],
+      revision: "rev-r10-initial",
+      zones: [
+        {
+          archivedAt: undefined,
+          color: "#6366f1",
+          createdAt: "2026-12-28T10:00:00Z",
+          memberAgentIds: [],
+          memberRoomIds: ["r1"],
+          mountedSlotCount: 1,
+          paused: false,
+          sharedWikiRefs: [],
+          title: "Alpha Zone",
+          updatedAt: "2026-12-28T10:00:00Z",
+          zoneId: "pzone_alpha",
+        },
+        {
+          archivedAt: undefined,
+          color: "#10b981",
+          createdAt: "2026-12-28T10:00:00Z",
+          memberAgentIds: [],
+          memberRoomIds: ["r2"],
+          mountedSlotCount: 1,
+          paused: false,
+          sharedWikiRefs: [],
+          title: "Beta Zone",
+          updatedAt: "2026-12-28T10:00:00Z",
+          zoneId: "pzone_beta",
+        },
+      ],
+    };
+
+    let getCount = 0;
+    const heldGets: Array<{
+      id: number;
+      resolve: (snap: OpsCanvasSnapshotResponse) => void;
+      reject: (err: Error) => void;
+    }> = [];
+    const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+    const putResolvers: Array<
+      (layout: OpsCanvasSnapshotResponse["layout"]) => void
+    > = [];
+    const pauseZoneHandlers: Array<(res: unknown) => void> = [];
+    const postMemberHandlers: Array<(res: unknown) => void> = [];
+    const deleteMemberHandlers: Array<{
+      zoneId: string;
+      resolve: (res: unknown) => void;
+      reject: (err: Error) => void;
+    }> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => {
+        getCount += 1;
+        const id = getCount;
+        if (id === 1) return initialSnap;
+        return new Promise((resolve, reject) => {
+          heldGets.push({ id, reject, resolve });
+        });
+      },
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const layout = body as OpsCanvasSnapshotResponse["layout"];
+        putBodies.push(layout);
+        return new Promise((resolve) => {
+          putResolvers.push(resolve);
+        });
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/pause",
+      () =>
+        new Promise((resolve) => {
+          pauseZoneHandlers.push(resolve);
+        }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members",
+      () =>
+        new Promise((resolve) => {
+          postMemberHandlers.push(resolve);
+        }),
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members/{memberKind}/{memberId}",
+      ({ params }) =>
+        new Promise((resolve, reject) => {
+          deleteMemberHandlers.push({
+            reject,
+            resolve,
+            zoneId: String(params.zoneId),
+          });
+        }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const mountCanvas = () =>
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <InterfaceContext.Provider
+              value={
+                { simple: true } as unknown as NonNullable<
+                  React.ContextType<typeof InterfaceContext>
+                >
+              }
+            >
+              <MemoryRouter initialEntries={[`/t/${tenantId}/studio#canvas`]}>
+                <Routes>
+                  <Route
+                    element={
+                      <OpsCanvasView
+                        StudioApprovalDrawer={StubApprovalDrawer}
+                      />
+                    }
+                    path="/t/:tenantId/studio"
+                  />
+                </Routes>
+              </MemoryRouter>
+            </InterfaceContext.Provider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+    let view = mountCanvas();
+    const mockStageRect = (el: HTMLElement) =>
+      vi.spyOn(el, "getBoundingClientRect").mockReturnValue({
+        bottom: 800,
+        height: 800,
+        left: 0,
+        right: 1200,
+        toJSON: () => ({}),
+        top: 0,
+        width: 1200,
+        x: 0,
+        y: 0,
+      });
+    let stage = await screen.findByTestId("ops-canvas-stage");
+    mockStageRect(stage);
+
+    const dragTaskByDx = (dx: number, pointerId: number) => {
+      const task1 = screen.getByTestId("ops-canvas-node-task:t1");
+      fireEvent.pointerDown(task1, {
+        button: 0,
+        clientX: 860,
+        clientY: 100,
+        pointerId,
+      });
+      fireEvent.pointerMove(stage, {
+        clientX: 860 + dx,
+        clientY: 100,
+        pointerId,
+      });
+      fireEvent.pointerUp(stage, {
+        clientX: 860 + dx,
+        clientY: 100,
+        pointerId,
+      });
+    };
+
+    // [R9-01a] Zone-pause-triggered GET #2 (width 580) completes BEFORE older
+    // held resync GET #1 (width 440) -> cache keeps 580 & PUT is 950/580!
+    dragTaskByDx(50, 701); // 850 -> 900
+    await waitFor(() => expect(putBodies.length).toBe(1));
+    act(() => {
+      runtime.events.emitSignal({
+        hint: { id: "r10-inv", resource: "ops-canvas", tenant_id: tenantId },
+        type: "resource.invalidated",
+      });
+    });
+    dragTaskByDx(50, 702); // 900 -> 950
+    act(() => {
+      putResolvers[0]!({ ...putBodies[0]!, updatedAt: "2026-12-28T17:00:00Z" });
+    });
+    await waitFor(() => expect(heldGets.length).toBe(1));
+    const r901aGet1 = heldGets.shift()!;
+
+    // Emit another invalidation while GET #1 is held, then trigger zone pause -> GET #2
+    act(() => {
+      runtime.events.emitSignal({
+        hint: { id: "r10-inv", resource: "ops-canvas", tenant_id: tenantId },
+        type: "resource.invalidated",
+      });
+    });
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-settings-pzone_beta"));
+    await screen.findByTestId("ops-canvas-zone-inspector");
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-inspector-pause"));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: /pause/i,
+      }),
+    );
+    await waitFor(() => expect(pauseZoneHandlers.length).toBe(1));
+    act(() => {
+      pauseZoneHandlers.shift()!({
+        paused: true,
+        zone: { ...initialSnap.zones![1]!, paused: true },
+      });
+    });
+    await waitFor(() => expect(heldGets.length).toBe(1));
+    const r901aGet2 = heldGets.shift()!;
+
+    // Complete NEWER GET #2 (width 580) FIRST!
+    const snap580: OpsCanvasSnapshotResponse = {
+      ...initialSnap,
+      layout: {
+        ...initialSnap.layout,
+        groups: initialSnap.layout.groups.map((g) =>
+          g.id === "grp_plain" ? { ...g, width: 580 } : g,
+        ),
+        nodes: {
+          ...initialSnap.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 900, y: 80 },
+        },
+      },
+      revision: "rev-r901a-get2-580",
+    };
+    act(() => {
+      r901aGet2.resolve(snap580);
+    });
+    await waitFor(() =>
+      expect(
+        queryClient
+          .getQueryData<OpsCanvasSnapshotResponse>(key)
+          ?.layout?.groups?.find((g) => g.id === "grp_plain")?.width,
+      ).toBe(580),
+    );
+
+    // Now resolve OLDER GET #1 returning stale 440 -> MUST NOT overwrite 580!
+    act(() => {
+      r901aGet1.resolve({
+        ...initialSnap,
+        layout: {
+          ...initialSnap.layout,
+          nodes: {
+            ...initialSnap.layout.nodes,
+            "task:t1": { height: 144, width: 300, x: 900, y: 80 },
+          },
+        },
+        revision: "rev-r901a-get1-stale-440",
+      });
+    });
+    await waitFor(() => expect(putBodies.length).toBe(2));
+    expect(putBodies[1]!.nodes["task:t1"]?.x).toBe(950);
+    expect(putBodies[1]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      580,
+    );
+    expect(
+      queryClient
+        .getQueryData<OpsCanvasSnapshotResponse>(key)
+        ?.layout?.groups?.find((g) => g.id === "grp_plain")?.width,
+    ).toBe(580);
+    act(() => {
+      putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-28T17:00:01Z" });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // [R9-01b] Direct invalidateQueries-triggered GET #2 (width 600) completes
+    // BEFORE older held resync GET #1 (width 440) -> cache keeps 600 & PUT is 980/600!
+    dragTaskByDx(10, 703); // 950 -> 960
+    await waitFor(() => expect(putBodies.length).toBe(3));
+    act(() => {
+      runtime.events.emitSignal({
+        hint: { id: "r10-inv", resource: "ops-canvas", tenant_id: tenantId },
+        type: "resource.invalidated",
+      });
+    });
+    dragTaskByDx(20, 704); // 960 -> 980
+    act(() => {
+      putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-28T17:00:02Z" });
+    });
+    await waitFor(() => expect(heldGets.length).toBe(1));
+    const r901bGet1 = heldGets.shift()!;
+    act(() => {
+      runtime.events.emitSignal({
+        hint: { id: "r10-inv", resource: "ops-canvas", tenant_id: tenantId },
+        type: "resource.invalidated",
+      });
+    });
+    void queryClient.invalidateQueries({ exact: true, queryKey: key });
+    await waitFor(() => expect(heldGets.length).toBe(1));
+    const r901bGet2 = heldGets.shift()!;
+    const snap600: OpsCanvasSnapshotResponse = {
+      ...snap580,
+      layout: {
+        ...snap580.layout,
+        groups: snap580.layout.groups.map((g) =>
+          g.id === "grp_plain" ? { ...g, width: 600 } : g,
+        ),
+        nodes: {
+          ...snap580.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 960, y: 80 },
+        },
+      },
+      revision: "rev-r901b-get2-600",
+    };
+    act(() => {
+      r901bGet2.resolve(snap600);
+    });
+    await waitFor(() =>
+      expect(
+        queryClient
+          .getQueryData<OpsCanvasSnapshotResponse>(key)
+          ?.layout?.groups?.find((g) => g.id === "grp_plain")?.width,
+      ).toBe(600),
+    );
+    act(() => {
+      r901bGet1.resolve({
+        ...initialSnap,
+        revision: "rev-r901b-get1-stale-440",
+      });
+    });
+    await waitFor(() => expect(putBodies.length).toBe(4));
+    expect(putBodies[3]!.nodes["task:t1"]?.x).toBe(980);
+    expect(putBodies[3]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      600,
+    );
+    act(() => {
+      putResolvers[3]!({ ...putBodies[3]!, updatedAt: "2026-12-28T17:00:03Z" });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // [R9-04] Continuous work_item.changed + companion ops-canvas invalidations
+    // emitted during EVERY GET (changing revision/status, unchanged layout/zones)
+    // MUST NOT starve queued layout PUT — dispatches within <= 2 GETs!
+    dragTaskByDx(10, 705); // 980 -> 990
+    await waitFor(() => expect(putBodies.length).toBe(5));
+    act(() => {
+      runtime.events.emitSignal({
+        event: { event_type: "work_item.changed" },
+        type: "room.event",
+      } as unknown as Parameters<typeof runtime.events.emitSignal>[0]);
+      runtime.events.emitSignal({
+        hint: { id: "r10-inv", resource: "ops-canvas", tenant_id: tenantId },
+        type: "resource.invalidated",
+      });
+    });
+    dragTaskByDx(15, 706); // 990 -> 1005
+    act(() => {
+      putResolvers[4]!({ ...putBodies[4]!, updatedAt: "2026-12-28T17:00:04Z" });
+    });
+    const r904BaseSnap: OpsCanvasSnapshotResponse = {
+      ...snap600,
+      layout: {
+        ...snap600.layout,
+        nodes: {
+          ...snap600.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 990, y: 80 },
+        },
+      },
+    };
+    let r904Gets = 0;
+    for (let step = 1; step <= 3 && putBodies.length < 6; step += 1) {
+      await waitFor(() => expect(heldGets.length).toBeGreaterThanOrEqual(1));
+      const g = heldGets.shift()!;
+      r904Gets += 1;
+      // Mirror real backend: emit BOTH work_item.changed + companion ops-canvas
+      // during EVERY GET while layout/zone topology stays identical!
+      act(() => {
+        runtime.events.emitSignal({
+          event: { event_type: "work_item.changed" },
+          type: "room.event",
+        } as unknown as Parameters<typeof runtime.events.emitSignal>[0]);
+        runtime.events.emitSignal({
+          hint: { id: "r10-inv", resource: "ops-canvas", tenant_id: tenantId },
+          type: "resource.invalidated",
+        });
+        g.resolve({
+          ...r904BaseSnap,
+          revision: `rev-r904-tick-${step}`,
+        });
+      });
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(r904Gets).toBeLessThanOrEqual(2);
+    await waitFor(() => expect(putBodies.length).toBe(6));
+    expect(putBodies[5]!.nodes["task:t1"]?.x).toBe(1005);
+    expect(putBodies[5]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      600,
+    );
+    act(() => {
+      putResolvers[5]!({ ...putBodies[5]!, updatedAt: "2026-12-28T17:00:05Z" });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    while (heldGets.length > 0) {
+      act(() => {
+        heldGets.shift()!.resolve({
+          ...r904BaseSnap,
+          layout: {
+            ...r904BaseSnap.layout,
+            nodes: {
+              ...r904BaseSnap.layout.nodes,
+              "task:t1": { height: 144, width: 300, x: 1005, y: 80 },
+            },
+          },
+          revision: "rev-r904-settled",
+        });
+      });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+
+    // [R9-03b] Warm remount after immediate unmount before 250ms idle layout SSE
+    // debounce MUST immediately trigger a replacement GET on remount!
+    const getsBeforeR903b = getCount;
+    act(() => {
+      runtime.events.emitSignal({
+        hint: { id: "r10-inv", resource: "ops-canvas", tenant_id: tenantId },
+        type: "resource.invalidated",
+      });
+    });
+    // Unmount immediately BEFORE 250ms debounce fires!
+    view.unmount();
+    expect(getCount).toBe(getsBeforeR903b);
+    // Warm remount immediately -> MUST fire replacement GET right away!
+    view = mountCanvas();
+    await waitFor(() => expect(getCount).toBe(getsBeforeR903b + 1));
+    await waitFor(() => expect(heldGets.length).toBeGreaterThanOrEqual(1));
+    act(() => {
+      heldGets
+        .shift()!
+        .resolve(
+          queryClient.getQueryData<OpsCanvasSnapshotResponse>(key) ?? snap600,
+        );
+    });
+    stage = await screen.findByTestId("ops-canvas-stage");
+    mockStageRect(stage);
+
+    // [R9-02] Evict cache -> remount starts rehydration GET -> settle POST
+    // while rehydration GET is STILL in flight -> rehydration GET completing
+    // MUST immediately emit source DELETE Beta (not stranded!)
+    const room2 = screen.getByTestId("ops-canvas-node-room:r2");
+    fireEvent.pointerDown(room2, {
+      button: 0,
+      clientX: 120,
+      clientY: 570,
+      pointerId: 707,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 120,
+      clientY: 180,
+      pointerId: 707,
+    });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 180, pointerId: 707 });
+    await waitFor(() => expect(postMemberHandlers.length).toBe(1));
+
+    view.unmount();
+    queryClient.removeQueries({ exact: true, queryKey: key });
+    expect(queryClient.getQueryData(key)).toBeUndefined();
+
+    // Remount -> starts rehydration GET (held!)
+    view = mountCanvas();
+    await waitFor(() => expect(heldGets.length).toBe(1));
+    const rehydrateGet = heldGets.shift()!;
+
+    // Settle POST while rehydration GET is STILL in flight!
+    act(() => {
+      postMemberHandlers.shift()!({
+        mountedRefCount: 1,
+        revokedRefCount: 0,
+        zone: { ...initialSnap.zones![0]!, memberRoomIds: ["r1", "r2"] },
+      });
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(deleteMemberHandlers.length).toBe(0);
+
+    // Resolve rehydration GET confirming Alpha -> MUST emit source DELETE Beta!
+    act(() => {
+      rehydrateGet.resolve({
+        ...snap600,
+        revision: "rev-r902-mounted-rehydrate",
+        zones: [
+          { ...initialSnap.zones![0]!, memberRoomIds: ["r1", "r2"] },
+          initialSnap.zones![1]!,
+        ],
+      });
+    });
+    await waitFor(() => expect(deleteMemberHandlers.length).toBe(1));
+    expect(deleteMemberHandlers[0]!.zoneId).toBe("pzone_beta");
+    view.unmount();
+
+    // [R9-03a] 32 distinct tenants under StrictMode (gcTime: 0): emit idle
+    // layout SSE and immediately unmount before 250ms debounce ->
+    // 0/32 queries, 0/32 mutations, 0/32 QueryCache listeners!
+    const idleQc = new QueryClient({
+      defaultOptions: { queries: { gcTime: 0, retry: false } },
+    });
+    const idleRuntime = createTestTeamHubRuntime();
+    idleRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => initialSnap,
+    );
+    for (let i = 0; i < 32; i += 1) {
+      const tid = `idle_sse_tenant_${i}`;
+      const v = render(
+        <StrictMode>
+          <QueryClientProvider client={idleQc}>
+            <TeamHubRuntimeProvider runtime={idleRuntime}>
+              <InterfaceContext.Provider
+                value={
+                  { simple: true } as unknown as NonNullable<
+                    React.ContextType<typeof InterfaceContext>
+                  >
+                }
+              >
+                <MemoryRouter initialEntries={[`/t/${tid}/studio#canvas`]}>
+                  <Routes>
+                    <Route
+                      element={
+                        <OpsCanvasView
+                          StudioApprovalDrawer={StubApprovalDrawer}
+                        />
+                      }
+                      path="/t/:tenantId/studio"
+                    />
+                  </Routes>
+                </MemoryRouter>
+              </InterfaceContext.Provider>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      await screen.findByTestId("ops-canvas-stage");
+      act(() => {
+        idleRuntime.events.emitSignal({
+          hint: { id: `r10-idle-${i}`, resource: "ops-canvas", tenant_id: tid },
+          type: "resource.invalidated",
+        });
+      });
+      // Unmount immediately BEFORE 250ms debounce fires!
+      v.unmount();
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    expect(idleQc.getQueryCache().getAll().length).toBe(0);
+    expect(idleQc.getMutationCache().getAll().length).toBe(0);
+    expect(
+      (idleQc.getQueryCache() as unknown as { listeners: Set<unknown> })
+        .listeners.size,
+    ).toBe(0);
   });
 });

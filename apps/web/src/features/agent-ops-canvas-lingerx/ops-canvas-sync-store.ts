@@ -479,6 +479,74 @@ function advanceFieldTracker<T>(
   return "unchanged";
 }
 
+function computeLayoutTopologySignature(
+  snapshot: OpsCanvasSnapshotResponse,
+): string {
+  const normalized = normalizeOpsCanvasSnapshot(snapshot);
+  const nodeIds = normalized.nodes
+    .map((n) => `${n.kind}:${n.id}`)
+    .sort()
+    .join(",");
+
+  const layout = normalized.layout;
+  const viewMode = layout?.viewMode ?? "";
+  const vp = layout?.viewport;
+  const vpPart = vp ? `${vp.x},${vp.y},${vp.zoom}` : "";
+
+  const nodeGeomEntries = Object.entries(layout?.nodes ?? {})
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, g]) => `${id}:${g.x},${g.y},${g.width ?? ""},${g.height ?? ""}`)
+    .join(";");
+
+  const groupEntries = (Array.isArray(layout?.groups) ? layout.groups : [])
+    .map((g) => ({
+      color: g.color ?? "",
+      height: g.height,
+      id: g.id,
+      label: g.label,
+      nodeIds: [...safeStringArray(g.nodeIds)].sort().join(","),
+      width: g.width,
+      x: g.x,
+      y: g.y,
+    }))
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map(
+      (g) =>
+        `${g.id}:${g.x},${g.y},${g.width},${g.height},${g.label},${g.color},[${g.nodeIds}]`,
+    )
+    .join(";");
+
+  const zoneEntries = safeActiveZones(normalized.zones)
+    .map((z) => ({
+      archivedAt: z.archivedAt ?? "",
+      color: z.color ?? "",
+      memberAgentIds: [...safeStringList(z.memberAgentIds)].sort().join(","),
+      memberRoomIds: [...safeStringList(z.memberRoomIds)].sort().join(","),
+      paused: z.paused ? "1" : "0",
+      title: z.title ?? "",
+      zoneId: z.zoneId,
+    }))
+    .sort((a, b) => a.zoneId.localeCompare(b.zoneId))
+    .map(
+      (z) =>
+        `${z.zoneId}:${z.title},${z.color},${z.archivedAt},${z.paused},r[${z.memberRoomIds}],a[${z.memberAgentIds}]`,
+    )
+    .join(";");
+
+  const wireParts: string[] = [];
+  if (Array.isArray(normalized.handoffWires)) {
+    for (const w of normalized.handoffWires) {
+      if (!w || typeof w.wireId !== "string") continue;
+      wireParts.push(
+        `${w.wireId}:${w.source?.kind ?? ""}:${w.source?.id ?? ""}->${w.target?.kind ?? ""}:${w.target?.id ?? ""}:${w.enabled ? "1" : "0"}`,
+      );
+    }
+  }
+  const wireEntries = wireParts.sort().join(";");
+
+  return `${nodeIds}|${viewMode}|${vpPart}|${nodeGeomEntries}|${groupEntries}|${zoneEntries}|${wireEntries}`;
+}
+
 /**
  * QueryClient-scoped per-tenant synchronization store (R4-R6).
  *
@@ -503,10 +571,13 @@ export class OpsCanvasTenantSyncStore {
 
   private opSeq = 0;
   private writeEpoch = 0;
-  // Pillar 1 (R8-01, R8-02, R8-03, R8-04): Explicit monotonic full-GET fetchEpoch
-  // counters (100% independent of JS object identity / TanStack structuralSharing).
+  // Pillar 1 (R8-01, R8-02, R8-03, R8-04) & R9-01: Explicit monotonic full-GET
+  // fetchEpoch counters (100% independent of JS object identity / TanStack structuralSharing).
   private fetchSeq = 0;
   private latestActiveFetchEpoch = 0;
+  private lastAcceptedAuthoritativeFetchEpoch = 0;
+  private lastAcceptedAuthoritativeSnapshot: OpsCanvasSnapshotResponse | null =
+    null;
   private activeAuthoritativeFetchCount = 0;
   private activeFetchSettledResolvers: Array<() => void> = [];
   private requiredResyncFetchEpoch = 0;
@@ -674,6 +745,12 @@ export class OpsCanvasTenantSyncStore {
   }
 
   private markCacheEvicted(): void {
+    // R9-02: Strictly idempotent for the same eviction episode so late
+    // membership settlements while post-eviction rehydration GET is in flight
+    // NEVER bump evictionFetchEpoch past the active rehydration GET!
+    if (this.cacheEvictedAwaitingAuthoritativeGet) {
+      return;
+    }
     this.cacheEvictedAwaitingAuthoritativeGet = true;
     this.evictionFetchEpoch = Math.max(
       this.evictionFetchEpoch,
@@ -811,6 +888,11 @@ export class OpsCanvasTenantSyncStore {
   }
 
   failAuthoritativeSnapshotFetch(fetchEpoch: number): void {
+    // R9-01: A late failure from a superseded GET older than an already-accepted
+    // authoritative GET must NEVER re-arm resyncBlockedByFailure.
+    if (fetchEpoch < this.lastAcceptedAuthoritativeFetchEpoch) {
+      return;
+    }
     if (
       this.hasPendingResync() &&
       fetchEpoch >= this.requiredResyncFetchEpoch &&
@@ -856,6 +938,48 @@ export class OpsCanvasTenantSyncStore {
       this.requiredResyncFetchEpoch,
       this.fetchSeq + 1,
     );
+  }
+
+  /**
+   * R9-03: Arms resync demand for a debounced idle layout-critical SSE signal
+   * and returns its sequence token so immediate unmount before the 250ms
+   * debounce fires can release abandoned idle demand cleanly (0/32 listeners).
+   */
+  markIdleSsePendingResync(): number {
+    this.cancelPendingEviction();
+    this.resyncRequestedSeq += 1;
+    this.requiredResyncFetchEpoch = Math.max(
+      this.requiredResyncFetchEpoch,
+      this.fetchSeq + 1,
+    );
+    return this.resyncRequestedSeq;
+  }
+
+  /**
+   * R9-03: Releases an unserviced idle-SSE resync token on unmount/hide ONLY
+   * when no write-queue work, local deltas, or newer resync demand exists.
+   * Returns `true` when an unserviced idle-SSE demand was released so callers
+   * can mark warm cached queries stale (`refetchType: "none"`) for immediate
+   * replacement GET on remount.
+   */
+  releaseAbandonedIdleSseResync(armedSeq: number): boolean {
+    if (this.resyncServicedSeq >= armedSeq) {
+      this.scheduleIdleEvictionIfIdle();
+      return false;
+    }
+    if (
+      this.putInFlight ||
+      this.resyncInFlight ||
+      this.pendingPut ||
+      this.resyncBlockedByFailure ||
+      this.hasUnconfirmedLayoutDeltas() ||
+      this.resyncRequestedSeq !== armedSeq
+    ) {
+      return false;
+    }
+    this.resyncServicedSeq = Math.max(this.resyncServicedSeq, armedSeq);
+    this.scheduleIdleEvictionIfIdle();
+    return true;
   }
 
   markPendingNonLayoutRefresh(): void {
@@ -1014,6 +1138,7 @@ export class OpsCanvasTenantSyncStore {
       this.unsubscribeQueryCache = null;
       this.lastPutContext = null;
       this.lastConfirmedSnapshot = null;
+      this.lastAcceptedAuthoritativeSnapshot = null;
       this.lastObservedRawSnapshot = null;
       this.nodeGen.clear();
       this.nodeIdToMemberKey.clear();
@@ -1178,21 +1303,43 @@ export class OpsCanvasTenantSyncStore {
   }
 
   /**
-   * Pillar 1 (R8-01, R8-02, R8-03, R8-04): Explicit full-snapshot GET
+   * Pillar 1 (R8-01, R8-02, R8-03, R8-04) & R9-01: Explicit full-snapshot GET
    * ingestion keyed by monotonic integer `fetchEpoch` (100% immune to TanStack
-   * Query `structuralSharing` object reallocation and partial `setQueryData`
-   * mutations).
+   * Query `structuralSharing` object reallocation, partial `setQueryData`
+   * mutations, and out-of-order overlapping GET completions).
    */
-  ingestAuthoritativeSnapshot(
+  private ingestAuthoritativeSnapshotWithStatus(
     raw: OpsCanvasSnapshotResponse,
     tokens: { readonly fetchEpoch: number; readonly writeEpoch: number },
-  ): OpsCanvasSnapshotResponse {
+  ): {
+    readonly snapshot: OpsCanvasSnapshotResponse;
+    readonly superseded: boolean;
+  } {
     const normalized = normalizeOpsCanvasSnapshot(raw);
+    const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
+
+    // R9-01: Enforce monotonic fetchEpoch acceptance so an older overlapping
+    // GET (e.g. held resync GET #1 returning 440) can NEVER overwrite newer
+    // authoritative state (e.g. GET #2 returning 580) or drive resync drain.
+    if (tokens.fetchEpoch < this.lastAcceptedAuthoritativeFetchEpoch) {
+      const liveCached =
+        this.queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
+      return {
+        snapshot:
+          liveCached ??
+          this.lastAcceptedAuthoritativeSnapshot ??
+          this.lastConfirmedSnapshot ??
+          normalized,
+        superseded: true,
+      };
+    }
+
+    this.lastAcceptedAuthoritativeFetchEpoch = tokens.fetchEpoch;
     const isFreshForResync = tokens.fetchEpoch >= this.requiredResyncFetchEpoch;
     const isFreshAfterEviction = tokens.fetchEpoch >= this.evictionFetchEpoch;
 
-    // R8-04: ONLY a genuine authoritative full-snapshot GET started after
-    // eviction may clear cacheEvictedAwaitingAuthoritativeGet.
+    // R8-04 & R9-02: ONLY a genuine authoritative full-snapshot GET started
+    // after eviction may clear cacheEvictedAwaitingAuthoritativeGet.
     if (this.cacheEvictedAwaitingAuthoritativeGet && isFreshAfterEviction) {
       this.cacheEvictedAwaitingAuthoritativeGet = false;
       this.pendingResumeAfterAuthoritativeCommit = true;
@@ -1203,6 +1350,7 @@ export class OpsCanvasTenantSyncStore {
         ...normalized,
         layout: this.lastConfirmedLayout,
       };
+      this.lastAcceptedAuthoritativeSnapshot = preservedLayoutSnapshot;
       // R7-07 & R8-03: Even when an older GET's layout is superseded by a newer
       // writeEpoch, a complete server snapshot omitting a zone still proves
       // authoritative server deletion (while NEVER clearing resyncBlockedByFailure
@@ -1212,7 +1360,7 @@ export class OpsCanvasTenantSyncStore {
         new Map(),
         { authoritativeFullSnapshot: true, observeFrameRemovals: false },
       );
-      return preservedLayoutSnapshot;
+      return { snapshot: preservedLayoutSnapshot, superseded: false };
     }
 
     const preciseVp = this.resolveEchoedViewportPrecision(
@@ -1229,6 +1377,8 @@ export class OpsCanvasTenantSyncStore {
           }
         : normalized;
 
+    this.lastAcceptedAuthoritativeSnapshot = withPreciseVp;
+
     if (isFreshForResync) {
       this.resyncServicedSeq = Math.max(
         this.resyncServicedSeq,
@@ -1240,7 +1390,14 @@ export class OpsCanvasTenantSyncStore {
       allowClearResyncFailure: isFreshForResync,
       authoritativeFullSnapshot: true,
     });
-    return withPreciseVp;
+    return { snapshot: withPreciseVp, superseded: false };
+  }
+
+  ingestAuthoritativeSnapshot(
+    raw: OpsCanvasSnapshotResponse,
+    tokens: { readonly fetchEpoch: number; readonly writeEpoch: number },
+  ): OpsCanvasSnapshotResponse {
+    return this.ingestAuthoritativeSnapshotWithStatus(raw, tokens).snapshot;
   }
 
   /**
@@ -1253,7 +1410,7 @@ export class OpsCanvasTenantSyncStore {
   ): OpsCanvasSnapshotResponse {
     const syntheticFetchEpoch =
       readStartEpoch !== undefined && readStartEpoch < this.writeEpoch
-        ? 0
+        ? this.fetchSeq + 1
         : Math.max(
             this.fetchSeq + 1,
             this.requiredResyncFetchEpoch,
@@ -2450,7 +2607,11 @@ export class OpsCanvasTenantSyncStore {
 
   private async performEpochGuardedResync(
     ctx: PendingLayoutPutContext,
-  ): Promise<boolean> {
+  ): Promise<{
+    readonly ok: boolean;
+    readonly snapshot?: OpsCanvasSnapshotResponse;
+    readonly superseded: boolean;
+  }> {
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
     const fetchTokens = this.beginAuthoritativeSnapshotFetch();
     try {
@@ -2459,41 +2620,56 @@ export class OpsCanvasTenantSyncStore {
           params: { path: { tenantId: this.tenantId } },
         }),
       );
-      const reconciled = this.ingestAuthoritativeSnapshot(raw, fetchTokens);
-      this.lastConfirmedSnapshot = reconciled;
-      if (ctx.queryClient.getQueryData(queryKey) !== undefined) {
-        this.setCacheInternally(ctx.queryClient, () => reconciled);
+      const result = this.ingestAuthoritativeSnapshotWithStatus(
+        raw,
+        fetchTokens,
+      );
+      if (!result.superseded) {
+        this.lastConfirmedSnapshot = result.snapshot;
+        if (ctx.queryClient.getQueryData(queryKey) !== undefined) {
+          this.setCacheInternally(ctx.queryClient, () => result.snapshot);
+        }
+        this.notify();
       }
-      this.notify();
-      return true;
+      return {
+        ok: true,
+        snapshot: result.snapshot,
+        superseded: result.superseded,
+      };
     } catch {
-      // R6-03 & R7-04: Refresh failed — preserve pending edits without sending
-      // a stale PUT over unknown remote state.
+      // R6-03, R7-04 & R9-01: Refresh failed — preserve pending edits without
+      // sending a stale PUT over unknown remote state, unless a newer GET
+      // already superseded this fetchEpoch.
+      const superseded =
+        fetchTokens.fetchEpoch < this.lastAcceptedAuthoritativeFetchEpoch;
       this.failAuthoritativeSnapshotFetch(fetchTokens.fetchEpoch);
-      return false;
+      return { ok: false, superseded };
     } finally {
       this.endAuthoritativeSnapshotFetch();
     }
   }
 
   /**
-   * Invariant B & Pillar 3 (R7-02, R7-03, R8-05, Idle-SSE): Single exclusive
-   * resync drain loop.
+   * Invariant B, Pillar 3 & R9-01/R9-04: Single exclusive resync drain loop.
    * - Holds `resyncInFlight = true` continuously across chained layout-critical
    *   resync signals (`resyncRequestedSeq > resyncServicedSeq`).
-   * - If an authoritative GET covering `requiredResyncFetchEpoch` is ALREADY in
-   *   flight (e.g. Idle-SSE race), awaits it instead of firing a duplicate GET.
-   * - If GET #1 rejects after a newer resync signal arrived during GET #1
-   *   (`resyncRequestedSeq > targetSeq`), immediately dispatches GET #2 within
-   *   a bounded failure budget (`MAX_CONSECUTIVE_RESYNC_FAILURES = 2`) before
-   *   arming `resyncBlockedByFailure`.
+   * - Awaits an already-in-flight authoritative GET covering `requiredResyncFetchEpoch`
+   *   instead of firing a duplicate GET (Idle-SSE race).
+   * - Ignores superseded GET completions/failures (`fetchEpoch < lastAcceptedAuthoritativeFetchEpoch`)
+   *   so an older GET #1 can NEVER overwrite a newer GET #2 (R9-01).
+   * - Prevents starvation when continuous companion `ops-canvas` invalidations
+   *   arrive with unchanged layout/zone topology signature across consecutive GETs
+   *   (R9-04), while always allowing GET #2 when layout/zones genuinely change (R7-02).
    */
   private async drainPendingResyncs(
     ctx: PendingLayoutPutContext,
   ): Promise<boolean> {
     if (!this.hasPendingResync()) return true;
     const MAX_CONSECUTIVE_RESYNC_FAILURES = 2;
+    const MAX_RESYNC_REDRAINS_PER_WRITE = 3;
     let consecutiveFailures = 0;
+    let redrainCount = 0;
+    let lastResyncLayoutSig: string | null = null;
     this.resyncInFlight = true;
     try {
       while (this.hasPendingResync()) {
@@ -2510,25 +2686,78 @@ export class OpsCanvasTenantSyncStore {
             this.resyncFailedAtMs = 0;
             return true;
           }
-          // In-flight GET failed or a newer signal arrived during it
-          consecutiveFailures += 1;
-          if (
-            this.resyncRequestedSeq > targetSeq &&
-            consecutiveFailures < MAX_CONSECUTIVE_RESYNC_FAILURES
-          ) {
-            continue;
-          }
           if (this.resyncBlockedByFailure) {
+            consecutiveFailures += 1;
+            if (
+              this.resyncRequestedSeq > targetSeq &&
+              consecutiveFailures < MAX_CONSECUTIVE_RESYNC_FAILURES
+            ) {
+              continue;
+            }
             return false;
+          }
+          if (
+            lastResyncLayoutSig === null &&
+            this.lastAcceptedAuthoritativeSnapshot
+          ) {
+            lastResyncLayoutSig = computeLayoutTopologySignature(
+              this.lastAcceptedAuthoritativeSnapshot,
+            );
+            redrainCount += 1;
           }
         }
 
-        const ok = await this.performEpochGuardedResync(ctx);
-        if (ok) {
+        const resyncResult = await this.performEpochGuardedResync(ctx);
+        if (resyncResult.ok) {
           consecutiveFailures = 0;
-          this.resyncServicedSeq = Math.max(this.resyncServicedSeq, targetSeq);
+          if (!resyncResult.superseded) {
+            this.resyncServicedSeq = Math.max(
+              this.resyncServicedSeq,
+              targetSeq,
+            );
+          }
+          if (!this.hasPendingResync()) {
+            break;
+          }
+          if (resyncResult.superseded) {
+            continue;
+          }
+          // R9-04: Always allow GET #2 when a signal arrives during GET #1
+          // (preserving R7-02: GET #1 (440) -> GET #2 (580) -> PUT (950/580)).
+          // If a follow-up GET returns the EXACT same layout/zone topology
+          // signature as the previous GET (companion work-item churn) OR we
+          // hit MAX_RESYNC_REDRAINS_PER_WRITE, stop deferring and flush the
+          // queued PUT now, scheduling a non-blocking post-idle refresh.
+          const currentSig = resyncResult.snapshot
+            ? computeLayoutTopologySignature(resyncResult.snapshot)
+            : null;
+          if (
+            (lastResyncLayoutSig !== null &&
+              currentSig !== null &&
+              currentSig === lastResyncLayoutSig) ||
+            redrainCount >= MAX_RESYNC_REDRAINS_PER_WRITE
+          ) {
+            this.resyncServicedSeq = Math.max(
+              this.resyncServicedSeq,
+              this.resyncRequestedSeq,
+            );
+            this.pendingNonLayoutRefresh = true;
+            break;
+          }
+          lastResyncLayoutSig = currentSig;
+          redrainCount += 1;
           continue;
         }
+
+        // R9-01: If a newer authoritative GET already satisfied resync (or
+        // superseded this failing older GET), do NOT treat it as a failure!
+        if (!this.hasPendingResync()) {
+          break;
+        }
+        if (resyncResult.superseded) {
+          continue;
+        }
+
         consecutiveFailures += 1;
         if (
           this.resyncRequestedSeq > targetSeq &&

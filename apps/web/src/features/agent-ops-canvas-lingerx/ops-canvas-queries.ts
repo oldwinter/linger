@@ -168,6 +168,7 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
   const visibleRef = useRef(visible);
   const wasHiddenRef = useRef(!visible);
   const debounceTimerRef = useRef<number | undefined>(undefined);
+  const pendingDebouncedIdleSseSeqRef = useRef<number | null>(null);
 
   useEffect(() => {
     visibleRef.current = visible;
@@ -183,6 +184,20 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
         window.clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = undefined;
       }
+      const abandonedSeq = pendingDebouncedIdleSseSeqRef.current;
+      pendingDebouncedIdleSseSeqRef.current = null;
+      if (abandonedSeq !== null) {
+        const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
+        const released = store?.releaseAbandonedIdleSseResync(abandonedSeq);
+        const key = opsCanvasSnapshotQueryKey(tenantId);
+        if (released && queryClient.getQueryData(key) !== undefined) {
+          void queryClient.invalidateQueries({
+            exact: true,
+            queryKey: key,
+            refetchType: "none",
+          });
+        }
+      }
     }
   }, [enabled, queryClient, tenantId, visible]);
 
@@ -192,30 +207,36 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
     const scheduleRefresh = (category: "layout-critical" | "status-only") => {
       if (!visibleRef.current) return;
       if (category === "layout-critical") {
-        // Pillar 3 & Idle-SSE alignment (R7-02, R8-05, R8-06): Synchronously
-        // arm layout resync demand on every layout-critical signal (whether
-        // queue is busy OR idle) so an immediate drag waits for the fresh GET!
+        // Pillar 3, Idle-SSE & R9-03: Synchronously arm layout resync demand on
+        // every layout-critical signal (whether queue is busy OR idle) so an
+        // immediate drag waits for the fresh GET; track idle-debounced token so
+        // immediate unmount before 250ms releases abandoned demand cleanly.
         const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
-        store.markPendingResync();
         if (store.isQueueBusy()) {
+          store.markPendingResync();
           return;
         }
+        pendingDebouncedIdleSseSeqRef.current =
+          store.markIdleSsePendingResync();
       }
       if (debounceTimerRef.current !== undefined) {
         window.clearTimeout(debounceTimerRef.current);
       }
       debounceTimerRef.current = window.setTimeout(() => {
         debounceTimerRef.current = undefined;
+        const armedIdleSeq = pendingDebouncedIdleSseSeqRef.current;
+        pendingDebouncedIdleSseSeqRef.current = null;
         if (!visibleRef.current) return;
         const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
         if (store?.isQueueBusy()) {
-          if (category === "status-only") {
+          if (category === "status-only" && armedIdleSeq === null) {
             store.markPendingNonLayoutRefresh();
           }
           return;
         }
         if (
           category === "layout-critical" &&
+          armedIdleSeq !== null &&
           store &&
           !store.hasPendingResync()
         ) {
@@ -240,6 +261,24 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
       if (debounceTimerRef.current !== undefined) {
         window.clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = undefined;
+      }
+      // R9-03: Release abandoned idle-SSE resync demand if unmounting before
+      // the 250ms debounce fired, so idle eviction cleans up 0/32 listeners AND
+      // marks any warm cached query stale (`refetchType: "none"`) for immediate
+      // replacement GET on warm remount.
+      const abandonedSeq = pendingDebouncedIdleSseSeqRef.current;
+      pendingDebouncedIdleSseSeqRef.current = null;
+      if (abandonedSeq !== null) {
+        const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
+        const released = store?.releaseAbandonedIdleSseResync(abandonedSeq);
+        const key = opsCanvasSnapshotQueryKey(tenantId);
+        if (released && queryClient.getQueryData(key) !== undefined) {
+          void queryClient.invalidateQueries({
+            exact: true,
+            queryKey: key,
+            refetchType: "none",
+          });
+        }
       }
     };
   }, [enabled, queryClient, runtime, tenantId]);
