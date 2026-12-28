@@ -362,49 +362,7 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 		t.prefillActive = false
 		t.mu.Unlock()
 		t.abandonCompositions("canceled")
-		diagnostic, ok := piStructuredErrorFromDiagnostics(event.Diagnostics)
-		if !ok {
-			diagnostic, _ = decodeAPIErrorData(event.Error)
-			if diagnostic.Code == "" {
-				diagnostic.Code = structuredDiagnosticCode(event.Error)
-			}
-		}
-		if diagnostic.Code == "" && diagnostic.StatusCode == nil {
-			// Pi 1.5 carries structured provider errors inside errorMessage.
-			if nested, ok := decodeAPIErrorData(json.RawMessage(event.ErrorMessage)); ok {
-				diagnostic = nested
-			} else if nested, ok := ParseStructuredAPIError(event.ErrorMessage); ok {
-				diagnostic = nested
-			}
-		} else if diagnostic.StatusCode != nil && *diagnostic.StatusCode == 503 {
-			if nested, ok := ParseStructuredAPIError(event.ErrorMessage); ok {
-				if nested.StatusCode != nil && *nested.StatusCode == 413 {
-					diagnostic.StatusCode = intPointer(413)
-				} else if nested.StatusCode != nil && *nested.StatusCode != 503 {
-					// Explicit outer non-503 status on errorMessage takes
-					// precedence over a conflicting diagnostic 503.
-					diagnostic.StatusCode = intPointer(*nested.StatusCode)
-				} else if allowlistedOMLXMetalOOMCode(diagnostic.Code, diagnostic.Type) == "" {
-					if oomCode := allowlistedOMLXMetalOOMCode(nested.Code, nested.Type); oomCode != "" {
-						diagnostic.Code = oomCode
-					}
-				}
-			}
-		}
-		if event.StatusCode != nil {
-			switch {
-			case diagnostic.StatusCode == nil:
-				diagnostic.StatusCode = intPointer(*event.StatusCode)
-			case *diagnostic.StatusCode == 413:
-				// Preserve HTTP 413 context-overflow precedence.
-			case *event.StatusCode == 413:
-				diagnostic.StatusCode = intPointer(413)
-			case *event.StatusCode != 503 && *diagnostic.StatusCode == 503:
-				// Explicit outer retry-frame HTTP status (e.g. 500) must not be
-				// overridden by a conflicting nested or diagnostic 503.
-				diagnostic.StatusCode = intPointer(*event.StatusCode)
-			}
-		}
+		diagnostic := resolveAutoRetryDiagnostic(event)
 		t.emit(Event{Kind: EventRetry, Diagnostics: retryDiagnostics(diagnostic), ObservedAt: observed})
 	case "auto_retry_end":
 		outcome := "succeeded"
@@ -490,6 +448,130 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 		t.abandonCompositions("failed")
 		t.noteFailure(piText(event.Message))
 	}
+}
+
+// resolveAutoRetryDiagnostic gathers ALL structured error/status sources on an
+// auto_retry_start frame (event.statusCode, event.error, event.errorMessage,
+// and event.diagnostics) upfront without short-circuiting, then resolves HTTP
+// status precedence and metal_oom consistency once before classification.
+func resolveAutoRetryDiagnostic(event piEventFrame) StructuredAPIError {
+	diagErr, hasDiag := piStructuredErrorFromDiagnostics(event.Diagnostics)
+
+	errObj, hasErrObj := decodeAPIErrorData(event.Error)
+	if !hasErrObj {
+		var rawErrStr string
+		if len(event.Error) > 0 && json.Unmarshal(event.Error, &rawErrStr) == nil && strings.TrimSpace(rawErrStr) != "" {
+			if parsed, ok := ParseStructuredAPIError(rawErrStr); ok {
+				errObj = parsed
+				hasErrObj = true
+			}
+		}
+	}
+	if errObj.Code == "" {
+		if code := structuredDiagnosticCode(event.Error); code != "" {
+			errObj.Code = code
+			hasErrObj = true
+		}
+	}
+
+	var (
+		msgErr    StructuredAPIError
+		hasMsgErr bool
+	)
+	if strings.TrimSpace(event.ErrorMessage) != "" {
+		if nested, ok := decodeAPIErrorData(json.RawMessage(event.ErrorMessage)); ok {
+			msgErr = nested
+			hasMsgErr = true
+		} else if nested, ok := ParseStructuredAPIError(event.ErrorMessage); ok {
+			msgErr = nested
+			hasMsgErr = true
+		}
+	}
+
+	validStatus := func(p *int) *int {
+		if p != nil && isHTTPErrorStatus(int64(*p)) {
+			return intPointer(*p)
+		}
+		return nil
+	}
+	eventStatus := validStatus(event.StatusCode)
+	errStatus := validStatus(errObj.StatusCode)
+	msgStatus := validStatus(msgErr.StatusCode)
+	diagStatus := validStatus(diagErr.StatusCode)
+
+	// Start from highest-precedence error identity (diagnostics -> error -> errorMessage)
+	// while still inspecting every source for status evidence.
+	var merged StructuredAPIError
+	switch {
+	case hasDiag:
+		merged = diagErr
+	case hasErrObj:
+		merged = errObj
+	case hasMsgErr:
+		merged = msgErr
+	}
+	if merged.Code == "" {
+		if errObj.Code != "" {
+			merged.Code = errObj.Code
+		} else if msgErr.Code != "" {
+			merged.Code = msgErr.Code
+		}
+	}
+	if merged.Type == "" {
+		if errObj.Type != "" {
+			merged.Type = errObj.Type
+		} else if msgErr.Type != "" {
+			merged.Type = msgErr.Type
+		}
+	}
+
+	// Collect all explicit status candidates across every source.
+	outerToInner := []*int{eventStatus, errStatus, msgStatus, diagStatus}
+	has413 := structuredErrorMessageIndicatesHTTP413(event.ErrorMessage)
+	has503 := false
+	var firstNon503 *int
+	for _, st := range outerToInner {
+		if st == nil {
+			continue
+		}
+		if *st == 413 {
+			has413 = true
+		}
+		if *st == 503 {
+			has503 = true
+		} else if firstNon503 == nil {
+			firstNon503 = intPointer(*st)
+		}
+	}
+
+	switch {
+	case has413:
+		merged.StatusCode = intPointer(413)
+	case has503 && firstNon503 != nil:
+		// Any explicit non-503 status from event.statusCode, event.error,
+		// event.errorMessage, or diagnostics contradicts 503 and prevents
+		// unsafe promotion to 503 metal_oom.
+		merged.StatusCode = firstNon503
+	case has503:
+		merged.StatusCode = intPointer(503)
+		if allowlistedOMLXMetalOOMCode(merged.Code, merged.Type) == "" {
+			for _, src := range []StructuredAPIError{diagErr, errObj, msgErr} {
+				if oomCode := allowlistedOMLXMetalOOMCode(src.Code, src.Type); oomCode != "" {
+					merged.Code = oomCode
+					break
+				}
+			}
+		}
+	default:
+		// Consistent non-503 status resolution preserving diagnostics -> error -> errorMessage -> event.statusCode.
+		for _, st := range []*int{diagStatus, errStatus, msgStatus, eventStatus} {
+			if st != nil {
+				merged.StatusCode = intPointer(*st)
+				break
+			}
+		}
+	}
+	return merged
 }
 
 func (t *piTurn) noteFailure(message string) {

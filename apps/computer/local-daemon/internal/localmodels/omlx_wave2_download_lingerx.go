@@ -204,6 +204,140 @@ func ResolveSelectiveDownloadModelDir(weightsDir, modelID string, row *wire.Loca
 	return filepath.Join(cleanWeights, filepath.FromSlash(subdir)), subdir, nil
 }
 
+// selectiveVolumeCaseInsensitiveFn reports whether cleanWeights resides on a
+// case-insensitive volume. Tests may override this hook to verify macOS/Windows
+// case-insensitive volume semantics deterministically on case-sensitive Linux.
+var selectiveVolumeCaseInsensitiveFn = detectVolumeCaseInsensitive
+
+func togglePathLetterCase(absPath string) (string, bool) {
+	dir := filepath.Dir(absPath)
+	base := filepath.Base(absPath)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return "", false
+	}
+	b := []byte(base)
+	for i, c := range b {
+		if c >= 'a' && c <= 'z' {
+			b[i] = c - ('a' - 'A')
+			return filepath.Join(dir, string(b)), true
+		}
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+			return filepath.Join(dir, string(b)), true
+		}
+	}
+	return "", false
+}
+
+func detectVolumeCaseInsensitive(cleanWeights string) bool {
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	probeDir := filepath.Clean(strings.TrimSpace(cleanWeights))
+	for probeDir != "" {
+		info, err := os.Stat(probeDir)
+		if err == nil && info.IsDir() {
+			if swapped, ok := togglePathLetterCase(probeDir); ok {
+				if swappedInfo, sErr := os.Stat(swapped); sErr == nil && os.SameFile(info, swappedInfo) {
+					return true
+				}
+				return false
+			}
+		}
+		parent := filepath.Dir(probeDir)
+		if parent == probeDir {
+			break
+		}
+		probeDir = parent
+	}
+	return runtime.GOOS == "darwin"
+}
+
+// resolveExistingPrefix resolves symlinks on the deepest existing ancestor of
+// absPath and re-attaches any non-existing trailing segments cleanly.
+func resolveExistingPrefix(absPath string) string {
+	cur := filepath.Clean(absPath)
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			out := filepath.Clean(resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return out
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(absPath)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func splitVolumeAndSegments(absPath string) (string, []string) {
+	cleaned := filepath.Clean(absPath)
+	vol := filepath.VolumeName(cleaned)
+	rest := strings.TrimPrefix(cleaned, vol)
+	slashed := strings.Trim(filepath.ToSlash(rest), "/")
+	if slashed == "" {
+		return vol, nil
+	}
+	return vol, strings.Split(slashed, "/")
+}
+
+func caseInsensitiveRelPath(base, target string) (posixRel string, inside bool, sameAsRoot bool) {
+	baseVol, baseSegs := splitVolumeAndSegments(base)
+	targetVol, targetSegs := splitVolumeAndSegments(target)
+	if !strings.EqualFold(baseVol, targetVol) {
+		return "", false, false
+	}
+	if len(targetSegs) < len(baseSegs) {
+		return "", false, false
+	}
+	for i := range baseSegs {
+		if !strings.EqualFold(baseSegs[i], targetSegs[i]) {
+			return "", false, false
+		}
+	}
+	if len(targetSegs) == len(baseSegs) {
+		return "", false, true
+	}
+	norm := path.Clean(strings.Join(targetSegs[len(baseSegs):], "/"))
+	if norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+		return "", false, false
+	}
+	return norm, true, false
+}
+
+func sameFileAncestorRelPath(weightsInfo os.FileInfo, candidate string) (posixRel string, inside bool, sameAsRoot bool) {
+	if weightsInfo == nil {
+		return "", false, false
+	}
+	cur := filepath.Clean(candidate)
+	var tail []string
+	for {
+		if curInfo, err := os.Stat(cur); err == nil && os.SameFile(weightsInfo, curInfo) {
+			if len(tail) == 0 {
+				return "", false, true
+			}
+			slices.Reverse(tail)
+			norm := path.Clean(strings.Join(tail, "/"))
+			if norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+				return "", false, false
+			}
+			return norm, true, false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+	return "", false, false
+}
+
 func relativePathUnderWeights(cleanWeights, rawPath string) (posixRel string, inside bool, sameAsRoot bool) {
 	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
 	if cleaned == "" || !filepath.IsAbs(cleaned) {
@@ -226,12 +360,65 @@ func relativePathUnderWeights(cleanWeights, rawPath string) (posixRel string, in
 	if rel, ok, same := checkRel(cleanWeights, cleaned); ok || same {
 		return rel, ok, same
 	}
-	evalWeights, err1 := filepath.EvalSymlinks(cleanWeights)
-	evalTarget, err2 := filepath.EvalSymlinks(cleaned)
-	if err1 == nil && err2 == nil {
-		return checkRel(filepath.Clean(evalWeights), filepath.Clean(evalTarget))
+	resolvedWeights := resolveExistingPrefix(cleanWeights)
+	resolvedCleaned := resolveExistingPrefix(cleaned)
+	if rel, ok, same := checkRel(resolvedWeights, resolvedCleaned); ok || same {
+		return rel, ok, same
+	}
+	// Physical ancestor matching via os.SameFile detects case-variant paths on
+	// case-insensitive volumes (e.g. /models/shared vs /Models/shared on macOS
+	// APFS / Windows NTFS) as well as symlinked or bind-mounted ancestors.
+	weightsInfo, wErr := os.Stat(cleanWeights)
+	if wErr != nil && resolvedWeights != cleanWeights {
+		weightsInfo, _ = os.Stat(resolvedWeights)
+	}
+	if rel, ok, same := sameFileAncestorRelPath(weightsInfo, cleaned); ok || same {
+		return rel, ok, same
+	}
+	if resolvedCleaned != cleaned {
+		if rel, ok, same := sameFileAncestorRelPath(weightsInfo, resolvedCleaned); ok || same {
+			return rel, ok, same
+		}
+	}
+	// Volume case-insensitivity fallback for non-existing case-variant ancestors
+	// on macOS/Windows (and deterministic Linux CI testing via volume hook).
+	if selectiveVolumeCaseInsensitiveFn(cleanWeights) {
+		if rel, ok, same := caseInsensitiveRelPath(cleanWeights, cleaned); ok || same {
+			return rel, ok, same
+		}
+		if resolvedWeights != cleanWeights || resolvedCleaned != cleaned {
+			if rel, ok, same := caseInsensitiveRelPath(resolvedWeights, resolvedCleaned); ok || same {
+				return rel, ok, same
+			}
+		}
 	}
 	return "", false, false
+}
+
+func sameResolvedModelDir(weightsDir, dirA, dirB string) bool {
+	cleanA := filepath.Clean(strings.TrimSpace(dirA))
+	cleanB := filepath.Clean(strings.TrimSpace(dirB))
+	if cleanA == "" || cleanB == "" {
+		return false
+	}
+	if cleanA == cleanB {
+		return true
+	}
+	if infoA, errA := os.Stat(cleanA); errA == nil {
+		if infoB, errB := os.Stat(cleanB); errB == nil && os.SameFile(infoA, infoB) {
+			return true
+		}
+	}
+	cleanWeights := filepath.Clean(strings.TrimSpace(weightsDir))
+	relA, inA, _ := relativePathUnderWeights(cleanWeights, cleanA)
+	relB, inB, _ := relativePathUnderWeights(cleanWeights, cleanB)
+	if !inA || !inB {
+		return false
+	}
+	if selectiveVolumeCaseInsensitiveFn(cleanWeights) {
+		return strings.EqualFold(relA, relB)
+	}
+	return relA == relB
 }
 
 func selectiveRelPathsOverlap(a, b string) bool {
@@ -247,6 +434,9 @@ func selectiveRelPathsOverlap(a, b string) bool {
 // destination directory inside weightsDir and proves that no other distinct
 // catalog row in snap owns, shares, contains, or nests inside that directory
 // (checking both explicit storage paths and canonical per-model destinations).
+// Whenever snap is non-nil, snap MUST be Available and contain modelID exactly
+// once (count == 1); unavailable snapshots and missing or duplicate rows fail
+// closed so a model can never silently fall back to a canonical directory.
 func ValidateUniqueModelDestinationInSnapshot(
 	weightsDir string,
 	modelID string,
@@ -255,6 +445,9 @@ func ValidateUniqueModelDestinationInSnapshot(
 ) (destDir string, relSubdir string, err error) {
 	id := strings.TrimSpace(modelID)
 	if snap != nil {
+		if !snap.Available {
+			return "", "", fmt.Errorf("%w: catalog snapshot is unavailable for destination ownership verification", ErrInvalidSelectedDownloadFiles)
+		}
 		var (
 			matched *wire.LocalModel
 			count   int
@@ -268,12 +461,13 @@ func ValidateUniqueModelDestinationInSnapshot(
 				}
 			}
 		}
+		if count == 0 || matched == nil {
+			return "", "", fmt.Errorf("%w: owning model %q is absent from catalog snapshot", ErrInvalidSelectedDownloadFiles, id)
+		}
 		if count > 1 {
 			return "", "", fmt.Errorf("%w: ambiguous duplicate catalog entries for %q", ErrInvalidSelectedDownloadFiles, id)
 		}
-		if row == nil && matched != nil {
-			row = matched
-		}
+		row = matched
 	}
 	destDir, relSubdir, err = ResolveSelectiveDownloadModelDir(weightsDir, id, row)
 	if err != nil {
@@ -417,44 +611,64 @@ func FilterSelectedDownloadFiles(weightsDir string, available []string, selected
 	return filtered, nil
 }
 
-// PlaceSelectedDownloadFileAtomic writes a validated selective model file
-// atomically inside weightsDir using a sibling temporary file, fsync, 0600
-// permissions, symlink verification, and rename so partial files never pollute
-// the shared weights directory.
-func PlaceSelectedDownloadFileAtomic(weightsDir, relPath string, data io.Reader, maxBytes int64) (string, error) {
-	if data == nil {
-		return "", fmt.Errorf("%w: data reader is required", ErrInvalidSelectedDownloadFiles)
+type preparedSelectedDownloadFile struct {
+	rel     string
+	tmpPath string
+	target  string
+	renamed bool
+}
+
+type preparedSelectedDownloadBatch struct {
+	destDir       string
+	validSelected []string
+	files         []preparedSelectedDownloadFile
+}
+
+func (b *preparedSelectedDownloadBatch) Cleanup() {
+	if b == nil {
+		return
 	}
-	cleanDir := filepath.Clean(strings.TrimSpace(weightsDir))
+	for i := range b.files {
+		if !b.files[i].renamed && b.files[i].tmpPath != "" {
+			_ = os.Remove(b.files[i].tmpPath)
+		}
+	}
+}
+
+func prepareSelectedDownloadTempFile(destDir, relPath string, data io.Reader, maxBytes int64) (preparedSelectedDownloadFile, error) {
+	if data == nil {
+		return preparedSelectedDownloadFile{}, fmt.Errorf("%w: data reader is required", ErrInvalidSelectedDownloadFiles)
+	}
+	cleanDir := filepath.Clean(strings.TrimSpace(destDir))
 	if cleanDir == "" || cleanDir == "." {
-		return "", fmt.Errorf("%w: weights directory is required", ErrInvalidSelectedDownloadFiles)
+		return preparedSelectedDownloadFile{}, fmt.Errorf("%w: weights directory is required", ErrInvalidSelectedDownloadFiles)
 	}
 	valid, err := ValidateSelectedDownloadFiles([]string{relPath})
 	if err != nil || len(valid) != 1 {
 		if err != nil {
-			return "", err
+			return preparedSelectedDownloadFile{}, err
 		}
-		return "", ErrInvalidSelectedDownloadFiles
+		return preparedSelectedDownloadFile{}, ErrInvalidSelectedDownloadFiles
 	}
 	rel := valid[0]
 	if err := ValidateSelectedDownloadTargetsInDir(cleanDir, []string{rel}); err != nil {
-		return "", err
+		return preparedSelectedDownloadFile{}, err
 	}
 	target, err := resolveSafeSelectedTargetInDir(cleanDir, rel)
 	if err != nil {
-		return "", err
+		return preparedSelectedDownloadFile{}, err
 	}
 	parentDir := filepath.Dir(target)
 	if err := os.MkdirAll(parentDir, 0o700); err != nil {
-		return "", fmt.Errorf("create selected file parent directory: %w", err)
+		return preparedSelectedDownloadFile{}, fmt.Errorf("create selected file parent directory: %w", err)
 	}
 	// Re-verify after MkdirAll so no symlink was raced into place.
 	if err := ValidateSelectedDownloadTargetsInDir(cleanDir, []string{rel}); err != nil {
-		return "", err
+		return preparedSelectedDownloadFile{}, err
 	}
 	tmp, err := os.CreateTemp(parentDir, ".omlx-selected-*.tmp")
 	if err != nil {
-		return "", fmt.Errorf("create selected file temp: %w", err)
+		return preparedSelectedDownloadFile{}, fmt.Errorf("create selected file temp: %w", err)
 	}
 	tmpPath := tmp.Name()
 	cleanup := true
@@ -465,7 +679,7 @@ func PlaceSelectedDownloadFileAtomic(weightsDir, relPath string, data io.Reader,
 	}()
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return "", err
+		return preparedSelectedDownloadFile{}, err
 	}
 	src := data
 	if maxBytes > 0 {
@@ -474,30 +688,54 @@ func PlaceSelectedDownloadFileAtomic(weightsDir, relPath string, data io.Reader,
 	n, copyErr := io.Copy(tmp, src)
 	if copyErr != nil {
 		_ = tmp.Close()
-		return "", copyErr
+		return preparedSelectedDownloadFile{}, copyErr
 	}
 	if maxBytes > 0 && n > maxBytes {
 		_ = tmp.Close()
-		return "", fmt.Errorf("%w: downloaded file exceeds %d byte cap", ErrInvalidSelectedDownloadFiles, maxBytes)
+		return preparedSelectedDownloadFile{}, fmt.Errorf("%w: downloaded file exceeds %d byte cap", ErrInvalidSelectedDownloadFiles, maxBytes)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return "", err
+		return preparedSelectedDownloadFile{}, err
 	}
 	if err := tmp.Close(); err != nil {
+		return preparedSelectedDownloadFile{}, err
+	}
+	cleanup = false
+	return preparedSelectedDownloadFile{
+		rel:     rel,
+		tmpPath: tmpPath,
+		target:  target,
+	}, nil
+}
+
+// PlaceSelectedDownloadFileAtomic writes a validated selective model file
+// atomically inside weightsDir using a sibling temporary file, fsync, 0600
+// permissions, symlink verification, and rename so partial files never pollute
+// the shared weights directory.
+func PlaceSelectedDownloadFileAtomic(weightsDir, relPath string, data io.Reader, maxBytes int64) (string, error) {
+	prep, err := prepareSelectedDownloadTempFile(weightsDir, relPath, data, maxBytes)
+	if err != nil {
 		return "", err
 	}
-	if err := ValidateSelectedDownloadTargetsInDir(cleanDir, []string{rel}); err != nil {
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(prep.tmpPath)
+		}
+	}()
+	cleanDir := filepath.Clean(strings.TrimSpace(weightsDir))
+	if err := ValidateSelectedDownloadTargetsInDir(cleanDir, []string{prep.rel}); err != nil {
 		return "", err
 	}
-	if err := os.Rename(tmpPath, target); err != nil {
+	if err := os.Rename(prep.tmpPath, prep.target); err != nil {
 		return "", err
 	}
 	cleanup = false
 	if runtime.GOOS != "windows" {
-		_ = os.Chmod(target, 0o600)
+		_ = os.Chmod(prep.target, 0o600)
 	}
-	return target, nil
+	return prep.target, nil
 }
 
 // NormalizeOMLXActionSelectedFiles strictly validates selective download
@@ -595,49 +833,51 @@ func CommitStagedSelectedDownloadFilesForModel(
 	return CommitStagedSelectedDownloadFilesForModelWithSnapshot(stageModelsDir, weightsDir, modelID, row, nil, selected)
 }
 
-// CommitStagedSelectedDownloadFilesForModelWithSnapshot proves unique target
-// directory ownership across snap, verifies a complete 1-to-1 regular file
-// manifest for every requested file inside stageModelsDir under a single
-// catalog-backed owning stage root for modelID, rejects ANY foreign file or
-// sibling directory (including under the same Hugging Face owner namespace)
-// and ANY symlink/non-regular entry before touching destination weights, and
-// atomically places ONLY the requested files into modelID's owning destination.
-func CommitStagedSelectedDownloadFilesForModelWithSnapshot(
+// PrepareStagedSelectedDownloadFilesForModelWithSnapshot performs all off-lock
+// manifest verification, root confinement proof, and temp-file copy + fsync
+// preparation without renaming any target file yet. Callers fence final
+// ownership re-verification and atomic os.Rename under the catalog lock,
+// calling Cleanup on abort so destination bytes are never touched.
+func PrepareStagedSelectedDownloadFilesForModelWithSnapshot(
 	stageModelsDir string,
 	weightsDir string,
 	modelID string,
 	row *wire.LocalModel,
 	snap *wire.LocalModelsSnapshot,
+	pinnedDestDir string,
 	selected []string,
-) (int, string, error) {
+) (*preparedSelectedDownloadBatch, error) {
 	validSelected, err := ValidateSelectedDownloadFiles(selected)
 	if err != nil {
-		return 0, "", err
+		return nil, err
 	}
 	if len(validSelected) == 0 {
-		return 0, "", fmt.Errorf("%w: selected_files must not be empty for staged commit", ErrInvalidSelectedDownloadFiles)
+		return nil, fmt.Errorf("%w: selected_files must not be empty for staged commit", ErrInvalidSelectedDownloadFiles)
 	}
 	destDir, relSubdir, err := ValidateUniqueModelDestinationInSnapshot(weightsDir, modelID, row, snap)
 	if err != nil {
-		return 0, "", err
+		return nil, err
+	}
+	if strings.TrimSpace(pinnedDestDir) != "" && !sameResolvedModelDir(weightsDir, destDir, pinnedDestDir) {
+		return nil, fmt.Errorf("%w: model destination changed from pinned preflight directory", ErrInvalidSelectedDownloadFiles)
 	}
 	if err := ValidateSelectedDownloadTargetsInDir(destDir, validSelected); err != nil {
-		return 0, "", err
+		return nil, err
 	}
 	cleanWeights := filepath.Clean(strings.TrimSpace(weightsDir))
 	cleanStage := filepath.Clean(strings.TrimSpace(stageModelsDir))
 	if cleanStage == "" || cleanStage == "." {
-		return 0, "", fmt.Errorf("%w: selective download stage directory is required", ErrInvalidSelectedDownloadFiles)
+		return nil, fmt.Errorf("%w: selective download stage directory is required", ErrInvalidSelectedDownloadFiles)
 	}
 	info, statErr := os.Lstat(cleanStage)
 	if statErr != nil {
-		return 0, "", fmt.Errorf("%w: selective download stage directory is missing or unreadable", ErrInvalidSelectedDownloadFiles)
+		return nil, fmt.Errorf("%w: selective download stage directory is missing or unreadable", ErrInvalidSelectedDownloadFiles)
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return 0, "", fmt.Errorf("%w: selective download stage directory is invalid or a symlink", ErrInvalidSelectedDownloadFiles)
+		return nil, fmt.Errorf("%w: selective download stage directory is invalid or a symlink", ErrInvalidSelectedDownloadFiles)
 	}
 
-	if row == nil && snap != nil {
+	if snap != nil {
 		row = catalogRowInSnapshot(snap, modelID)
 	}
 	allow := make(map[string]struct{}, len(validSelected))
@@ -738,38 +978,38 @@ func CommitStagedSelectedDownloadFilesForModelWithSnapshot(
 		return nil
 	}
 	if err := walkStage(cleanStage, "", 0); err != nil {
-		return 0, "", err
+		return nil, err
 	}
 
 	// Complete 1-to-1 manifest check BEFORE placing any file: fail closed if
 	// any requested file is missing (including partial or ignored staging).
 	for _, rel := range validSelected {
 		if _, ok := matchedByRel[rel]; !ok {
-			return 0, "", fmt.Errorf("%w: missing requested staged file %q", ErrInvalidSelectedDownloadFiles, rel)
+			return nil, fmt.Errorf("%w: missing requested staged file %q", ErrInvalidSelectedDownloadFiles, rel)
 		}
 	}
 	if len(matchedRoots) != 1 {
-		return 0, "", fmt.Errorf("%w: selective download stage did not resolve to a unique owning root", ErrInvalidSelectedDownloadFiles)
+		return nil, fmt.Errorf("%w: selective download stage did not resolve to a unique owning root", ErrInvalidSelectedDownloadFiles)
 	}
 	var uniqueRoot string
 	for r := range matchedRoots {
 		uniqueRoot = r
 	}
 
-	// Full stage root confinement proof BEFORE touching any destination file:
+	// Full stage root confinement proof BEFORE writing any temp file:
 	// reject ANY foreign file or sibling directory anywhere in stageModelsDir,
 	// including foreign sibling repositories under the same HF owner namespace.
 	if uniqueRoot == "" {
 		for _, d := range allDirs {
 			if _, ok := allowedFlatDirs[d]; !ok {
-				return 0, "", fmt.Errorf("%w: foreign subdirectory %q refused inside flat selective download stage", ErrInvalidSelectedDownloadFiles, d)
+				return nil, fmt.Errorf("%w: foreign subdirectory %q refused inside flat selective download stage", ErrInvalidSelectedDownloadFiles, d)
 			}
 		}
 		for _, f := range allFiles {
 			if strings.Contains(f, "/") {
 				parent := path.Dir(f)
 				if _, ok := allowedFlatDirs[parent]; !ok {
-					return 0, "", fmt.Errorf("%w: foreign nested file %q refused inside flat selective download stage", ErrInvalidSelectedDownloadFiles, f)
+					return nil, fmt.Errorf("%w: foreign nested file %q refused inside flat selective download stage", ErrInvalidSelectedDownloadFiles, f)
 				}
 			}
 		}
@@ -787,34 +1027,80 @@ func CommitStagedSelectedDownloadFilesForModelWithSnapshot(
 			if _, isAnc := rootAncestors[d]; isAnc {
 				continue
 			}
-			return 0, "", fmt.Errorf("%w: foreign directory %q outside owning stage root %q", ErrInvalidSelectedDownloadFiles, d, uniqueRoot)
+			return nil, fmt.Errorf("%w: foreign directory %q outside owning stage root %q", ErrInvalidSelectedDownloadFiles, d, uniqueRoot)
 		}
 		for _, f := range allFiles {
 			if !strings.HasPrefix(f, rootWithSlash) {
-				return 0, "", fmt.Errorf("%w: foreign file %q outside owning stage root %q", ErrInvalidSelectedDownloadFiles, f, uniqueRoot)
+				return nil, fmt.Errorf("%w: foreign file %q outside owning stage root %q", ErrInvalidSelectedDownloadFiles, f, uniqueRoot)
 			}
 		}
 	}
 
-	placed := 0
+	batch := &preparedSelectedDownloadBatch{
+		destDir:       destDir,
+		validSelected: validSelected,
+		files:         make([]preparedSelectedDownloadFile, 0, len(validSelected)),
+	}
 	for _, rel := range validSelected {
 		m := matchedByRel[rel]
 		srcInfo, lstatErr := os.Lstat(m.srcAbs)
 		if lstatErr != nil || srcInfo.Mode()&os.ModeSymlink != 0 || !srcInfo.Mode().IsRegular() {
-			return placed, destDir, fmt.Errorf("%w: staged file %q became unsafe before placement", ErrInvalidSelectedDownloadFiles, rel)
+			batch.Cleanup()
+			return nil, fmt.Errorf("%w: staged file %q became unsafe before placement", ErrInvalidSelectedDownloadFiles, rel)
 		}
 		f, openErr := os.Open(m.srcAbs)
 		if openErr != nil {
-			return placed, destDir, fmt.Errorf("open staged selected file: %w", openErr)
+			batch.Cleanup()
+			return nil, fmt.Errorf("open staged selected file: %w", openErr)
 		}
-		_, placeErr := PlaceSelectedDownloadFileAtomic(destDir, rel, f, 0)
+		prep, prepErr := prepareSelectedDownloadTempFile(destDir, rel, f, 0)
 		_ = f.Close()
-		if placeErr != nil {
-			return placed, destDir, placeErr
+		if prepErr != nil {
+			batch.Cleanup()
+			return nil, prepErr
+		}
+		batch.files = append(batch.files, prep)
+	}
+	return batch, nil
+}
+
+// CommitStagedSelectedDownloadFilesForModelWithSnapshot proves unique target
+// directory ownership across snap, verifies a complete 1-to-1 regular file
+// manifest for every requested file inside stageModelsDir under a single
+// catalog-backed owning stage root for modelID, rejects ANY foreign file or
+// sibling directory (including under the same Hugging Face owner namespace)
+// and ANY symlink/non-regular entry before touching destination weights, and
+// atomically places ONLY the requested files into modelID's owning destination.
+func CommitStagedSelectedDownloadFilesForModelWithSnapshot(
+	stageModelsDir string,
+	weightsDir string,
+	modelID string,
+	row *wire.LocalModel,
+	snap *wire.LocalModelsSnapshot,
+	selected []string,
+) (int, string, error) {
+	batch, err := PrepareStagedSelectedDownloadFilesForModelWithSnapshot(
+		stageModelsDir, weightsDir, modelID, row, snap, "", selected,
+	)
+	if err != nil {
+		return 0, "", err
+	}
+	defer batch.Cleanup()
+	if err := ValidateSelectedDownloadTargetsInDir(batch.destDir, batch.validSelected); err != nil {
+		return 0, batch.destDir, err
+	}
+	placed := 0
+	for i := range batch.files {
+		if err := os.Rename(batch.files[i].tmpPath, batch.files[i].target); err != nil {
+			return placed, batch.destDir, err
+		}
+		batch.files[i].renamed = true
+		if runtime.GOOS != "windows" {
+			_ = os.Chmod(batch.files[i].target, 0o600)
 		}
 		placed++
 	}
-	return placed, destDir, nil
+	return placed, batch.destDir, nil
 }
 
 func catalogRowInSnapshot(snap *wire.LocalModelsSnapshot, modelID string) *wire.LocalModel {

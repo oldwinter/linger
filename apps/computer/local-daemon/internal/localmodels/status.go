@@ -148,20 +148,28 @@ func mapStatus(encoded []byte, now time.Time) (wire.LocalModelsSnapshot, error) 
 // extensible display/diagnostic enums degrade forward-compatibly so a newer
 // localmodels catalog or diagnostic release never bricks the entire library.
 func mapStatusWithSpecs(encoded []byte, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
-	return mapStatusWithPolicy(encoded, now, kitpolicy.Current())
+	snapshot, specs, _, err := mapStatusWithPolicyAndDuplicates(encoded, now, kitpolicy.Current())
+	return snapshot, specs, err
 }
 
-func mapStatusWithPolicy(encoded []byte, now time.Time, policy *kitpolicy.Policy) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
+// mapStatusWithSpecsAndDuplicates preserves any pre-deduplication duplicate
+// model IDs observed while mapping status.json (for example a valid oMLX row
+// followed by a same-ID llama.cpp row) before duplicate rows are skipped.
+func mapStatusWithSpecsAndDuplicates(encoded []byte, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, map[string]bool, error) {
+	return mapStatusWithPolicyAndDuplicates(encoded, now, kitpolicy.Current())
+}
+
+func mapStatusWithPolicyAndDuplicates(encoded []byte, now time.Time, policy *kitpolicy.Policy) (wire.LocalModelsSnapshot, []DirectPiModelSpec, map[string]bool, error) {
 	catalog := policy.Catalog
 	var status libraryStatus
 	if err := json.Unmarshal(encoded, &status); err != nil {
-		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("decode library status: %w", err)
+		return wire.LocalModelsSnapshot{}, nil, nil, fmt.Errorf("decode library status: %w", err)
 	}
 	if status.Schema != statusSchema {
-		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("library status schema is %q", status.Schema)
+		return wire.LocalModelsSnapshot{}, nil, nil, fmt.Errorf("library status schema is %q", status.Schema)
 	}
 	if status.Host == nil {
-		return wire.LocalModelsSnapshot{}, nil, errors.New("library status has no host")
+		return wire.LocalModelsSnapshot{}, nil, nil, errors.New("library status has no host")
 	}
 	host := *status.Host
 	// The tool reports the machine's own architecture name; the wire knows two.
@@ -172,7 +180,7 @@ func mapStatusWithPolicy(encoded []byte, now time.Time, policy *kitpolicy.Policy
 		host.Arch = "arm64"
 	}
 	if !slices.Contains([]string{"linux", "darwin", "windows"}, host.Platform) || (host.Arch != "x86_64" && host.Arch != "arm64") {
-		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("library status host %s/%s is outside the contract", status.Host.Platform, status.Host.Arch)
+		return wire.LocalModelsSnapshot{}, nil, nil, fmt.Errorf("library status host %s/%s is outside the contract", status.Host.Platform, status.Host.Arch)
 	}
 	host.OsLabel, host.EngineLabel = clip(host.OsLabel, 200), clip(host.EngineLabel, 200)
 	host.ModelsDir = clip(strings.TrimSpace(host.ModelsDir), 4096)
@@ -241,6 +249,7 @@ func mapStatusWithPolicy(encoded []byte, now time.Time, policy *kitpolicy.Policy
 	}
 	var specs []DirectPiModelSpec
 	seenModels := make(map[string]struct{}, len(status.Models))
+	var duplicateIDs map[string]bool
 	for _, rawModel := range status.Models {
 		if len(snapshot.Models) >= maxLocalModelsSnapshotModels {
 			slog.Warn("local_models.row_skipped_incompatible", "model_id", extractRawID(rawModel), "reason", "model count exceeds contract limit")
@@ -267,6 +276,10 @@ func mapStatusWithPolicy(encoded []byte, now time.Time, policy *kitpolicy.Policy
 			continue
 		}
 		if _, dup := seenModels[model.ID]; dup {
+			if duplicateIDs == nil {
+				duplicateIDs = make(map[string]bool)
+			}
+			duplicateIDs[model.ID] = true
 			slog.Warn("local_models.row_skipped_incompatible", "model_id", model.ID, "reason", "duplicate model id")
 			continue
 		}
@@ -302,9 +315,9 @@ func mapStatusWithPolicy(encoded []byte, now time.Time, policy *kitpolicy.Policy
 		snapshot.Models = append(snapshot.Models, model)
 	}
 	if len(status.Models) > 0 && len(snapshot.Models) == 0 {
-		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("library status dropped all %d model rows during mapping", len(status.Models))
+		return wire.LocalModelsSnapshot{}, nil, nil, fmt.Errorf("library status dropped all %d model rows during mapping", len(status.Models))
 	}
-	return snapshot, specs, nil
+	return snapshot, specs, duplicateIDs, nil
 }
 
 func sanitizeStorage(raw json.RawMessage, state string) *wire.LocalModelStorage {

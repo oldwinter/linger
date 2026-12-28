@@ -898,13 +898,14 @@ type OMLXBackend struct {
 	// lastAsyncOps retains the most recently settled async operation per
 	// wire model so corrective drain can bind to the ORIGINAL load's
 	// (generation, exited) even after the tracker settles and unregisters.
-	lastAsyncOps map[string]*omlxAsyncLoadOp
-	startEnv     map[string]string
-	lastLoaded   []wire.LocalModel
-	lastCrashIDs []string
-	lastHost     *wire.LocalModelHost
-	lastPools    []wire.LocalModelPool
-	restartFence func(reason string) (func(), error)
+	lastAsyncOps     map[string]*omlxAsyncLoadOp
+	startEnv         map[string]string
+	lastLoaded       []wire.LocalModel
+	lastCrashIDs     []string
+	lastAmbiguousIDs []string
+	lastHost         *wire.LocalModelHost
+	lastPools        []wire.LocalModelPool
+	restartFence     func(reason string) (func(), error)
 	// shutdownCh is the backend-lifetime cancellation signal: Close
 	// closes it in ALL modes (managed and BaseURL-only attached), so
 	// trackers and waiters stop polling/POSTing even when there is no
@@ -6863,6 +6864,19 @@ func (b *OMLXBackend) TransientCrashModelIDs() []string {
 	return append([]string(nil), b.lastCrashIDs...)
 }
 
+// AmbiguousSnapshotModelIDs returns any normalized wire model IDs that
+// collided across multiple upstream oMLX catalog entries during the most
+// recent healthy Snapshot (for example "org/model" and "org--model" both
+// normalizing to "org--model").
+func (b *OMLXBackend) AmbiguousSnapshotModelIDs() []string {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.lastAmbiguousIDs...)
+}
+
 // Snapshot queries oMLX's loopback /v1/models/status (falling back to
 // /admin/api/models, then /v1/models) and telemetry endpoints, filters out
 // non-LLM auxiliary models from Pi chat exposure, applies 24 GiB context
@@ -6949,6 +6963,8 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	models := make([]wire.LocalModel, 0, len(entries))
 	specs := make([]DirectPiModelSpec, 0, len(entries))
 	seenIDs := make(map[string]struct{}, len(entries))
+	seenServedByWireID := make(map[string]string, len(entries))
+	ambiguousWireIDs := make(map[string]struct{})
 	servedByWireID := make(map[string]string, len(entries))
 	configTypes := make(map[string]string, len(entries))
 	pinnedByID := make(map[string]bool, len(entries))
@@ -6978,6 +6994,13 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			continue
 		}
 		wireID := normalizeOMLXWireModelID(servedID)
+		if wireID != "" {
+			if prevServed, exists := seenServedByWireID[wireID]; exists && prevServed != servedID {
+				ambiguousWireIDs[wireID] = struct{}{}
+			} else if !exists {
+				seenServedByWireID[wireID] = servedID
+			}
+		}
 		if entry.Pinned {
 			pinnedByID[servedID] = true
 			if wireID != "" {
@@ -7064,6 +7087,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			continue
 		}
 		if _, dup := seenIDs[wireID]; dup {
+			ambiguousWireIDs[wireID] = struct{}{}
 			continue
 		}
 		seenIDs[wireID] = struct{}{}
@@ -7314,9 +7338,19 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		UpdatedAt:      now.UTC().Format(time.RFC3339),
 	}
 
+	var nextAmbiguousIDs []string
+	if len(ambiguousWireIDs) > 0 {
+		nextAmbiguousIDs = make([]string, 0, len(ambiguousWireIDs))
+		for id := range ambiguousWireIDs {
+			nextAmbiguousIDs = append(nextAmbiguousIDs, id)
+		}
+		slices.Sort(nextAmbiguousIDs)
+	}
+
 	var contentChanged bool
 	descriptorPath := strings.TrimSpace(cfg.RuntimeDescriptorPath)
 	b.mu.Lock()
+	b.lastAmbiguousIDs = nextAmbiguousIDs
 	snapStillCurrent := b.processGeneration == snapGen && (!managed || !b.deliberateStop) && !b.backendClosedLocked()
 	if snapStillCurrent {
 		// Merge (do not replace): a model temporarily omitted from the

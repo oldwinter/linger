@@ -188,7 +188,9 @@ func ParseStructuredAPIError(text string) (StructuredAPIError, bool) {
 				nested.StatusCode = intPointer(*statusCode)
 			} else if outerBodyStatus != nil {
 				if *outerBodyStatus == 503 && allowlistedOMLXMetalOOMCode(nested.Code, nested.Type) != "" {
-					nested.StatusCode = intPointer(503)
+					if nested.StatusCode == nil || *nested.StatusCode == 503 {
+						nested.StatusCode = intPointer(503)
+					}
 				} else if *outerBodyStatus >= 500 ||
 					allowlistedOMLXMetalOOMCode(nested.Code, nested.Type) != "" ||
 					(nested.StatusCode != nil && *nested.StatusCode == 503) {
@@ -314,8 +316,10 @@ func decodeAPIErrorObject(raw json.RawMessage) (StructuredAPIError, bool) {
 	if apiErrorPayloadHasHTTPStatus(payload, 413) {
 		out.StatusCode = intPointer(413)
 		ok = true
-	} else if ok && apiErrorPayloadHasHTTPStatus(payload, 503) && allowlistedOMLXMetalOOMCode(out.Code, out.Type) != "" {
-		out.StatusCode = intPointer(503)
+	} else if ok && allowlistedOMLXMetalOOMCode(out.Code, out.Type) != "" {
+		if status := apiErrorPayloadHTTPStatus(payload); status != nil {
+			out.StatusCode = status
+		}
 	} else if !ok {
 		if status := apiErrorPayloadHTTPStatus(payload); status != nil {
 			out.StatusCode = status

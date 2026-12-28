@@ -812,6 +812,47 @@ func TestOMLXHTTP503MetalOOMRawPiEventsAndClassification(t *testing.T) {
 					},
 				},
 			},
+			{
+				name: "r6_retry_structured_event_error_500_beats_diag_503_metal_oom",
+				payload: map[string]any{
+					"type":  "auto_retry_start",
+					"error": map[string]any{"status": 500},
+					"diagnostics": []any{
+						map[string]any{
+							"type":    "provider_error",
+							"error":   map[string]any{"code": "metal_oom"},
+							"details": map[string]any{"status": 503},
+						},
+					},
+				},
+			},
+			{
+				name: "r6_retry_code_only_diag_metal_oom_reads_errorMessage_500",
+				payload: map[string]any{
+					"type":         "auto_retry_start",
+					"errorMessage": `500 {"error":{"code":"metal_oom"}}`,
+					"diagnostics": []any{
+						map[string]any{
+							"type":  "provider_error",
+							"error": map[string]any{"code": "metal_oom"},
+						},
+					},
+				},
+			},
+			{
+				name: "r6_retry_code_only_diag_metal_oom_with_statusCode_503_beaten_by_errorMessage_500",
+				payload: map[string]any{
+					"type":         "auto_retry_start",
+					"statusCode":   503,
+					"errorMessage": `{"status":500,"error":{"status":503,"code":"metal_oom"}}`,
+					"diagnostics": []any{
+						map[string]any{
+							"type":  "provider_error",
+							"error": map[string]any{"code": "metal_oom"},
+						},
+					},
+				},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				turnR := newTestPiTurn(t)
@@ -837,32 +878,81 @@ func TestOMLXHTTP503MetalOOMRawPiEventsAndClassification(t *testing.T) {
 			})
 		}
 
-		// 11. R5 P2-3: HTTP 413 precedence preserved on retry frame even with outer statusCode=500.
-		turn413 := newTestPiTurn(t)
-		raw413, _ := json.Marshal(map[string]any{
-			"type":       "auto_retry_start",
-			"statusCode": 500,
+		// 11. R6 P2-3: Genuine consistent 503 across code-only diagnostic + errorMessage
+		// STILL classifies as 503 metal_oom, and nested 500 disagrees with outer 503.
+		turnConsistent := newTestPiTurn(t)
+		rawConsistent, _ := json.Marshal(map[string]any{
+			"type":         "auto_retry_start",
+			"errorMessage": `503 {"error":{"message":"Metal OOM"}}`,
 			"diagnostics": []any{
 				map[string]any{
-					"type":    "provider_error",
-					"details": map[string]any{"status": 413},
+					"type":  "provider_error",
+					"error": map[string]any{"code": "metal_oom"},
 				},
 			},
 		})
-		var frame413 piEventFrame
-		if err := json.Unmarshal(raw413, &frame413); err != nil {
+		var frameConsistent piEventFrame
+		if err := json.Unmarshal(rawConsistent, &frameConsistent); err != nil {
 			t.Fatal(err)
 		}
-		turn413.apply(frame413, time.Unix(1_700_000_000, 0))
+		turnConsistent.apply(frameConsistent, time.Unix(1_700_000_000, 0))
 		select {
-		case ev := <-turn413.events:
+		case ev := <-turnConsistent.events:
 			if ev.Kind != EventRetry || ev.Diagnostics == nil ||
-				ev.Diagnostics.Code != "contextWindowExceeded" ||
-				ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != 413 {
-				t.Fatalf("413 precedence retry event = %+v diag=%+v", ev, ev.Diagnostics)
+				ev.Diagnostics.Code != "metal_oom" ||
+				ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != 503 {
+				t.Fatalf("consistent code-only diag + 503 errorMessage got %+v diag=%+v", ev, ev.Diagnostics)
 			}
 		default:
-			t.Fatal("expected EventRetry for 413 precedence test")
+			t.Fatal("expected EventRetry for consistent 503 test")
+		}
+
+		if parsedDisagree, ok := ParseStructuredAPIError(`{"status":503,"error":{"status":500,"code":"metal_oom"}}`); !ok ||
+			parsedDisagree.StatusCode == nil || *parsedDisagree.StatusCode != 500 {
+			t.Fatalf("disagreeing outer 503 / nested 500 parsed = (%+v, %v), want status=500", parsedDisagree, ok)
+		}
+
+		// 12. R5/R6 P2-3: HTTP 413 precedence preserved across statusCode, event.error, and diagnostics.
+		for _, payload := range []map[string]any{
+			{
+				"type":       "auto_retry_start",
+				"statusCode": 500,
+				"diagnostics": []any{
+					map[string]any{
+						"type":    "provider_error",
+						"details": map[string]any{"status": 413},
+					},
+				},
+			},
+			{
+				"type":  "auto_retry_start",
+				"error": map[string]any{"status": 413},
+				"diagnostics": []any{
+					map[string]any{
+						"type":    "provider_error",
+						"error":   map[string]any{"code": "metal_oom"},
+						"details": map[string]any{"status": 503},
+					},
+				},
+			},
+		} {
+			turn413 := newTestPiTurn(t)
+			raw413, _ := json.Marshal(payload)
+			var frame413 piEventFrame
+			if err := json.Unmarshal(raw413, &frame413); err != nil {
+				t.Fatal(err)
+			}
+			turn413.apply(frame413, time.Unix(1_700_000_000, 0))
+			select {
+			case ev := <-turn413.events:
+				if ev.Kind != EventRetry || ev.Diagnostics == nil ||
+					ev.Diagnostics.Code != "contextWindowExceeded" ||
+					ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != 413 {
+					t.Fatalf("413 precedence retry event = %+v diag=%+v", ev, ev.Diagnostics)
+				}
+			default:
+				t.Fatal("expected EventRetry for 413 precedence test")
+			}
 		}
 	})
 }
