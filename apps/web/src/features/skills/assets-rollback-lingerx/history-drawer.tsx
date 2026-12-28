@@ -28,6 +28,7 @@ import { packSkill, snapshotsKey, type Snapshot } from "./package-files";
 
 interface RestoreRequest {
   readonly attemptId: number;
+  readonly expectedBindingVersion?: number;
   readonly idempotencyKey: string;
   readonly manifestVersion: string;
 }
@@ -37,15 +38,7 @@ interface RestoreKeyState {
   readonly target: string;
 }
 
-export function HistoryDrawer({
-  tenantId,
-  skillId,
-  version,
-  agentId,
-  canEdit,
-  close,
-  restored,
-}: {
+interface HistoryDrawerProps {
   tenantId: string;
   skillId: string;
   version: string;
@@ -56,7 +49,31 @@ export function HistoryDrawer({
     manifest: TeamHubSkillManifest,
     binding?: TeamHubAgentSkillBinding,
   ) => void;
-}) {
+}
+
+export function HistoryDrawer(props: HistoryDrawerProps) {
+  return (
+    <ScopedHistoryDrawer
+      key={JSON.stringify([
+        props.tenantId,
+        props.skillId,
+        props.version,
+        props.agentId ?? "",
+      ])}
+      {...props}
+    />
+  );
+}
+
+function ScopedHistoryDrawer({
+  tenantId,
+  skillId,
+  version,
+  agentId,
+  canEdit,
+  close,
+  restored,
+}: HistoryDrawerProps) {
   const { client } = useTeamHubRuntime();
   const { t, language } = useTranslation();
   const cache = useQueryClient();
@@ -115,16 +132,14 @@ export function HistoryDrawer({
   });
   const restore = useMutation({
     networkMode: "always",
-    mutationFn: async ({ idempotencyKey, manifestVersion }: RestoreRequest) => {
-      const revision = bindings.data?.binding_version;
-      if (
-        agentId &&
-        (!revision ||
-          !bindings.data?.items?.some(
-            (item) => item.skill.skill_id === skillId,
-          ))
-      )
+    mutationFn: async ({
+      expectedBindingVersion,
+      idempotencyKey,
+      manifestVersion,
+    }: RestoreRequest) => {
+      if (agentId && !expectedBindingVersion) {
         throw new Error("Missing selected binding");
+      }
       return teamHubData(
         client.api.POST(
           "/v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/restore",
@@ -134,7 +149,10 @@ export function HistoryDrawer({
               header: idempotencyHeader(idempotencyKey),
             },
             body: agentId
-              ? { agent_id: agentId, expected_binding_version: revision }
+              ? {
+                  agent_id: agentId,
+                  expected_binding_version: expectedBindingVersion,
+                }
               : {},
           },
         ),
@@ -176,11 +194,18 @@ export function HistoryDrawer({
     ) {
       return;
     }
+    const revision = bindings.data?.binding_version;
+    const hasBinding = Boolean(
+      bindings.data?.items?.some((item) => item.skill.skill_id === skillId),
+    );
+    const expectedBindingVersion =
+      agentId && revision && hasBinding ? revision : undefined;
     const target = JSON.stringify([
       tenantId,
       skillId,
       agentId ?? "",
       manifestVersion,
+      expectedBindingVersion ?? null,
     ]);
     const idempotencyKey =
       restoreKeyRef.current?.target === target
@@ -190,7 +215,12 @@ export function HistoryDrawer({
     const attemptId = ++attemptSeqRef.current;
     activeAttemptRef.current = attemptId;
     try {
-      restore.mutate({ attemptId, idempotencyKey, manifestVersion });
+      restore.mutate({
+        attemptId,
+        expectedBindingVersion,
+        idempotencyKey,
+        manifestVersion,
+      });
     } catch (error) {
       if (activeAttemptRef.current === attemptId) {
         activeAttemptRef.current = null;

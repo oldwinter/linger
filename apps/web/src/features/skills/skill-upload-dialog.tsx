@@ -45,26 +45,7 @@ export interface SkillUploadResultMeta {
   readonly name: string;
 }
 
-interface UploadSubmitRequest {
-  readonly attemptId: number;
-  readonly idempotencyKey: string;
-}
-
-interface SubmitKeyState {
-  readonly file: File | null;
-  readonly fingerprint: string;
-  readonly key: string;
-}
-
-export function SkillUploadDialog({
-  agents,
-  fixedAgentId,
-  initialMode = "write",
-  onClose,
-  onManifestPublished,
-  onUploaded,
-  tenantId,
-}: {
+interface SkillUploadDialogProps {
   readonly agents: readonly TeamHubTenantAgent[];
   readonly fixedAgentId?: string;
   readonly initialMode?: SkillUploadDialogMode;
@@ -78,26 +59,71 @@ export function SkillUploadDialog({
     meta?: SkillUploadResultMeta,
   ) => void;
   readonly tenantId: string;
-}) {
+}
+
+interface PartialBindRetryState {
+  readonly displayName: string;
+  readonly failedAgentIds: readonly string[];
+  readonly fingerprint: string;
+  readonly manifest: TeamHubSkillManifest;
+}
+
+interface UploadSubmitRequest {
+  readonly attemptId: number;
+  readonly draftGen: number;
+  readonly fingerprint: string;
+  readonly idempotencyKey: string;
+  readonly partialRetry: PartialBindRetryState | null;
+  readonly targetAgentIds: readonly string[];
+}
+
+interface SubmitKeyState {
+  readonly file: File | null;
+  readonly fingerprint: string;
+  readonly key: string;
+}
+
+export function SkillUploadDialog(props: SkillUploadDialogProps) {
+  return (
+    <ScopedSkillUploadDialog
+      key={JSON.stringify([props.tenantId, props.fixedAgentId ?? ""])}
+      {...props}
+    />
+  );
+}
+
+function ScopedSkillUploadDialog({
+  agents,
+  fixedAgentId,
+  initialMode = "write",
+  onClose,
+  onManifestPublished,
+  onUploaded,
+  tenantId,
+}: SkillUploadDialogProps) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(false);
   const attemptSeqRef = useRef(0);
+  const draftGenRef = useRef(0);
   const activeAttemptRef = useRef<number | null>(null);
   const submitKeyRef = useRef<SubmitKeyState | null>(null);
+  const partialRetryRef = useRef<PartialBindRetryState | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     attemptSeqRef.current += 1;
     activeAttemptRef.current = null;
     submitKeyRef.current = null;
+    partialRetryRef.current = null;
     return () => {
       mountedRef.current = false;
       attemptSeqRef.current += 1;
       activeAttemptRef.current = null;
       submitKeyRef.current = null;
+      partialRetryRef.current = null;
     };
   }, [tenantId, fixedAgentId]);
 
@@ -113,15 +139,77 @@ export function SkillUploadDialog({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [partialWarning, setPartialWarning] = useState<string | null>(null);
 
+  const availableAgentIds = new Set(agents.map((agent) => agent.actor.id));
+  const activeSelectedAgentIds = fixedAgentId
+    ? [fixedAgentId]
+    : selectedAgentIds.filter((id) => availableAgentIds.has(id)).sort();
+
+  function markDraftChanged(clearRetryKey = false) {
+    draftGenRef.current += 1;
+    partialRetryRef.current = null;
+    setPartialWarning(null);
+    if (clearRetryKey) {
+      submitKeyRef.current = null;
+    }
+  }
+
   function handleClose() {
     attemptSeqRef.current += 1;
     activeAttemptRef.current = null;
     submitKeyRef.current = null;
+    partialRetryRef.current = null;
     onClose();
   }
 
   const submitMutation = useMutation({
-    mutationFn: async ({ idempotencyKey }: UploadSubmitRequest) => {
+    mutationFn: async ({
+      idempotencyKey,
+      partialRetry,
+      targetAgentIds,
+    }: UploadSubmitRequest) => {
+      if (partialRetry) {
+        let firstBinding: TeamHubAgentSkillBinding | undefined;
+        const failedAgentIds: string[] = [];
+        const failedExtras: string[] = [];
+        for (const extraAgentId of partialRetry.failedAgentIds) {
+          try {
+            const current = await queryClient.fetchQuery(
+              agentSkillBindingsQueryOptions(client, tenantId, extraAgentId),
+            );
+            const createdBinding = await putAgentSkillBinding(
+              client,
+              tenantId,
+              extraAgentId,
+              partialRetry.manifest.skill_id,
+              {
+                config: {},
+                enabled: true,
+                expected_binding_version: current.binding_version,
+                manifest_version: partialRetry.manifest.manifest_version,
+              },
+            );
+            if (!firstBinding) firstBinding = createdBinding;
+          } catch (error) {
+            failedAgentIds.push(extraAgentId);
+            const label =
+              agents.find((agent) => agent.actor.id === extraAgentId)?.actor
+                .display_name ?? extraAgentId;
+            failedExtras.push(
+              error instanceof Error ? `${label} (${error.message})` : label,
+            );
+          }
+        }
+        await invalidateSkillQueries(queryClient, tenantId);
+        return {
+          binding: firstBinding,
+          displayName: partialRetry.displayName,
+          failedAgentIds,
+          failedExtras,
+          manifest: partialRetry.manifest,
+          newlyPublishedManifest: false,
+        };
+      }
+
       let fileToUpload: File;
       let displayName: string;
       if (mode === "write") {
@@ -163,8 +251,10 @@ export function SkillUploadDialog({
         return {
           binding,
           displayName,
+          failedAgentIds: [] as string[],
           failedExtras: [] as string[],
           manifest: undefined as TeamHubSkillManifest | undefined,
+          newlyPublishedManifest: false,
         };
       }
 
@@ -175,8 +265,9 @@ export function SkillUploadDialog({
         { idempotencyKey },
       );
       let firstBinding: TeamHubAgentSkillBinding | undefined;
+      const failedAgentIds: string[] = [];
       const failedExtras: string[] = [];
-      for (const extraAgentId of selectedAgentIds) {
+      for (const extraAgentId of targetAgentIds) {
         try {
           const current = await queryClient.fetchQuery(
             agentSkillBindingsQueryOptions(client, tenantId, extraAgentId),
@@ -195,6 +286,7 @@ export function SkillUploadDialog({
           );
           if (!firstBinding) firstBinding = createdBinding;
         } catch (error) {
+          failedAgentIds.push(extraAgentId);
           const label =
             agents.find((agent) => agent.actor.id === extraAgentId)?.actor
               .display_name ?? extraAgentId;
@@ -208,12 +300,21 @@ export function SkillUploadDialog({
       return {
         binding: firstBinding,
         displayName: manifest.package_name || displayName,
+        failedAgentIds,
         failedExtras,
         manifest,
+        newlyPublishedManifest: true,
       };
     },
     onSuccess: (
-      { binding, displayName, failedExtras, manifest },
+      {
+        binding,
+        displayName,
+        failedAgentIds,
+        failedExtras,
+        manifest,
+        newlyPublishedManifest,
+      },
       variables,
     ) => {
       if (submitKeyRef.current?.key === variables.idempotencyKey) {
@@ -221,28 +322,37 @@ export function SkillUploadDialog({
       }
       if (
         !mountedRef.current ||
-        attemptSeqRef.current !== variables.attemptId
+        attemptSeqRef.current !== variables.attemptId ||
+        draftGenRef.current !== variables.draftGen
       ) {
         return;
       }
-      if (manifest) {
+      if (manifest && newlyPublishedManifest) {
         onManifestPublished?.(manifest, { name: displayName });
       }
       if (binding) {
         onUploaded?.(binding, { name: displayName });
       }
-      if (failedExtras.length > 0) {
+      if (failedExtras.length > 0 && manifest) {
+        partialRetryRef.current = {
+          displayName,
+          failedAgentIds,
+          fingerprint: variables.fingerprint,
+          manifest,
+        };
         setPartialWarning(
           t(m.uploadPartialBindWarning, { detail: failedExtras.join(", ") }),
         );
         return;
       }
+      partialRetryRef.current = null;
       handleClose();
     },
     onError: (error, variables) => {
       if (
         !mountedRef.current ||
-        attemptSeqRef.current !== variables.attemptId
+        attemptSeqRef.current !== variables.attemptId ||
+        draftGenRef.current !== variables.draftGen
       ) {
         return;
       }
@@ -272,6 +382,7 @@ export function SkillUploadDialog({
             normalizeSkillSlug(name),
             description,
             body,
+            activeSelectedAgentIds,
           ])
         : JSON.stringify([
             tenantId,
@@ -280,7 +391,16 @@ export function SkillUploadDialog({
             selectedFile?.name ?? "",
             selectedFile?.size ?? -1,
             selectedFile?.lastModified ?? -1,
+            activeSelectedAgentIds,
           ]);
+    const activePartialRetry =
+      partialRetryRef.current !== null &&
+      partialRetryRef.current.fingerprint === fingerprint
+        ? partialRetryRef.current
+        : null;
+    if (!activePartialRetry) {
+      partialRetryRef.current = null;
+    }
     const sameTarget =
       submitKeyRef.current !== null &&
       submitKeyRef.current.fingerprint === fingerprint &&
@@ -294,9 +414,17 @@ export function SkillUploadDialog({
       key: idempotencyKey,
     };
     const attemptId = ++attemptSeqRef.current;
+    const draftGen = draftGenRef.current;
     activeAttemptRef.current = attemptId;
     try {
-      submitMutation.mutate({ attemptId, idempotencyKey });
+      submitMutation.mutate({
+        attemptId,
+        draftGen,
+        fingerprint,
+        idempotencyKey,
+        partialRetry: activePartialRetry,
+        targetAgentIds: activeSelectedAgentIds,
+      });
     } catch (error) {
       if (activeAttemptRef.current === attemptId) {
         activeAttemptRef.current = null;
@@ -306,6 +434,8 @@ export function SkillUploadDialog({
   }
 
   function toggleAgentSelection(agentId: string) {
+    if (submitMutation.isPending || activeAttemptRef.current !== null) return;
+    markDraftChanged();
     setSelectedAgentIds((current) =>
       current.includes(agentId)
         ? current.filter((id) => id !== agentId)
@@ -314,12 +444,15 @@ export function SkillUploadDialog({
   }
 
   function handleChosenFile(file: File | undefined) {
-    if (!file) return;
+    if (!file || submitMutation.isPending || activeAttemptRef.current !== null)
+      return;
+    markDraftChanged(true);
     setSelectedFile(file);
     setValidationError(null);
   }
 
   function openFilePicker() {
+    if (submitMutation.isPending || activeAttemptRef.current !== null) return;
     fileInputRef.current?.click();
   }
 
@@ -371,7 +504,7 @@ export function SkillUploadDialog({
           >
             {submitMutation.isPending
               ? t(m.publishing)
-              : fixedAgentId || selectedAgentIds.length > 0
+              : fixedAgentId || activeSelectedAgentIds.length > 0
                 ? mode === "write"
                   ? t(m.createAndBindButton)
                   : t(m.uploadAndBindButton)
@@ -390,6 +523,14 @@ export function SkillUploadDialog({
           items={modeTabs}
           label={t(m.uploadModeTabsLabel)}
           onChange={(nextMode) => {
+            if (
+              submitMutation.isPending ||
+              activeAttemptRef.current !== null ||
+              nextMode === mode
+            ) {
+              return;
+            }
+            markDraftChanged(true);
             setMode(nextMode);
             setValidationError(null);
           }}
@@ -407,10 +548,12 @@ export function SkillUploadDialog({
               </label>
               <div className="mt-1 flex items-center gap-2">
                 <input
-                  className="w-full rounded-lg border border-app-border bg-background px-3 py-2 font-mono text-sm text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
+                  className="w-full rounded-lg border border-app-border bg-background px-3 py-2 font-mono text-sm text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                  disabled={submitMutation.isPending}
                   id="skill-create-name"
                   maxLength={64}
                   onChange={(event) => {
+                    markDraftChanged();
                     setName(event.target.value);
                     setValidationError(null);
                   }}
@@ -443,10 +586,12 @@ export function SkillUploadDialog({
                 {t(m.skillDescriptionLabel)}
               </label>
               <input
-                className="mt-1 w-full rounded-lg border border-app-border bg-background px-3 py-2 text-sm text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
+                className="mt-1 w-full rounded-lg border border-app-border bg-background px-3 py-2 text-sm text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                disabled={submitMutation.isPending}
                 id="skill-create-description"
                 maxLength={1024}
                 onChange={(event) => {
+                  markDraftChanged();
                   setDescription(event.target.value);
                   setValidationError(null);
                 }}
@@ -464,9 +609,13 @@ export function SkillUploadDialog({
                 {t(m.skillBodyLabel)}
               </label>
               <textarea
-                className="mt-1 min-h-48 w-full resize-y rounded-lg border border-app-border bg-background p-3 font-mono text-xs leading-5 text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
+                className="mt-1 min-h-48 w-full resize-y rounded-lg border border-app-border bg-background p-3 font-mono text-xs leading-5 text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                disabled={submitMutation.isPending}
                 id="skill-create-body"
-                onChange={(event) => setBody(event.target.value)}
+                onChange={(event) => {
+                  markDraftChanged();
+                  setBody(event.target.value);
+                }}
                 placeholder={t(m.skillBodyPlaceholder)}
                 rows={9}
                 value={body}
@@ -483,11 +632,12 @@ export function SkillUploadDialog({
             onDragLeave={() => setDragActive(false)}
             onDragOver={(event) => {
               event.preventDefault();
-              setDragActive(true);
+              if (!submitMutation.isPending) setDragActive(true);
             }}
             onDrop={(event) => {
               event.preventDefault();
               setDragActive(false);
+              if (submitMutation.isPending) return;
               handleChosenFile(event.dataTransfer.files[0]);
             }}
           >
@@ -502,6 +652,7 @@ export function SkillUploadDialog({
               accept=".zip,.md,text/markdown,application/zip"
               aria-label={t(m.choosePackageFile)}
               className="sr-only"
+              disabled={submitMutation.isPending}
               onChange={(event) => handleChosenFile(event.target.files?.[0])}
               ref={fileInputRef}
               type="file"
@@ -509,6 +660,7 @@ export function SkillUploadDialog({
             <Button
               className="mt-4"
               data-voice-risk="never"
+              disabled={submitMutation.isPending}
               onClick={openFilePicker}
               size="compact"
               tone="secondary"
@@ -541,7 +693,9 @@ export function SkillUploadDialog({
             {agents.length > 0 ? (
               <div className="flex flex-wrap gap-2">
                 {agents.map((agent) => {
-                  const checked = selectedAgentIds.includes(agent.actor.id);
+                  const checked = activeSelectedAgentIds.includes(
+                    agent.actor.id,
+                  );
                   return (
                     <label
                       className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
@@ -554,6 +708,7 @@ export function SkillUploadDialog({
                       <input
                         checked={checked}
                         className="accent-foreground"
+                        disabled={submitMutation.isPending}
                         onChange={() => toggleAgentSelection(agent.actor.id)}
                         type="checkbox"
                       />

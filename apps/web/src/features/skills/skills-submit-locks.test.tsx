@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -7,10 +8,12 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import JSZip from "jszip";
 import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
@@ -39,9 +42,23 @@ function deferred<T>(): Deferred<T> {
   return { promise, reject, resolve };
 }
 
+async function flushMutations(queryClient: QueryClient): Promise<void> {
+  await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
 const CATALOG_ROUTE = "/v0/tenants/{tenantId}/skill-manifests";
 const VERSION_ROUTE =
   "/v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}";
+const BINDINGS_ROUTE = "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings";
+const BINDING_PUT_ROUTE =
+  "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}";
+const AGENT_PACKAGES_ROUTE =
+  "/v0/tenants/{tenantId}/agents/{agentId}/skill-packages";
+
 const VALID_SKILL_MD =
   '---\nname: qa-skill\ndescription: "Deterministic QA skill."\n---\n\n# QA Skill\n';
 
@@ -59,9 +76,24 @@ const BASE_MANIFEST = {
   skill_md: VALID_SKILL_MD,
 };
 
+function makeAgent(id: string, displayName: string): TeamHubTenantAgent {
+  return {
+    actor: {
+      display_name: displayName,
+      id,
+      kind: "agent",
+      tenant_id: "tenant-qa",
+    },
+    runtime: {
+      model: "model-1",
+      placement: { type: "cloud" },
+    },
+  } as unknown as TeamHubTenantAgent;
+}
+
 describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<StrictMode>)", () => {
   describe("HistoryDrawer restore", () => {
-    it("blocks rapid double-click and cross-row clicks synchronously, reuses key on retry, and rotates key on success or version change", async () => {
+    it("blocks rapid double-click and cross-row clicks synchronously, reuses key on same-version retry, and rotates key after a failed attempt when switching versions or after success", async () => {
       const runtime = createTestTeamHubRuntime();
       const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false } },
@@ -91,7 +123,7 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
         .on("POST", `${VERSION_ROUTE}/restore`, ({ request }) => {
           attempt += 1;
           keys.push(request.headers.get("Idempotency-Key") ?? "");
-          if (attempt === 1) {
+          if (attempt <= 2) {
             pendingRestore = deferred();
             return pendingRestore.promise;
           }
@@ -126,7 +158,7 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
       });
       expect(buttons).toHaveLength(2);
 
-      // Rapid synchronous double-click on 1.0.1 + click on 1.0.0 must fire only 1 POST.
+      // Rapid synchronous double-click on 1.0.1 + click on 1.0.0 fires only 1 POST.
       fireEvent.click(buttons[0]!);
       fireEvent.click(buttons[0]!);
       fireEvent.click(buttons[1]!);
@@ -137,41 +169,44 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
       ).toHaveLength(1);
       expect(keys[0]).toBeTruthy();
 
-      // Fail attempt 1 so the lock unlocks while preserving the logical key for 1.0.1.
+      // Fail attempt 1 (1.0.1): lock unlocks while preserving logical key for 1.0.1.
       pendingRestore!.resolve(
         teamHubErrorResponse(503, "UNAVAILABLE", "Try again"),
       );
       await waitFor(() => expect(buttons[0]!).toBeEnabled());
 
-      // Retry the same version (1.0.1): must reuse the exact same Idempotency-Key.
+      // Retry the same version (1.0.1) -> must reuse K1, then fail again.
       fireEvent.click(buttons[0]!);
-      await waitFor(() => expect(restored).toHaveBeenCalledTimes(1));
-      expect(keys).toHaveLength(2);
+      await waitFor(() => expect(keys).toHaveLength(2));
       expect(keys[1]).toBe(keys[0]);
+      pendingRestore!.resolve(
+        teamHubErrorResponse(503, "UNAVAILABLE", "Still failing"),
+      );
+      await waitFor(() => expect(buttons[1]!).toBeEnabled());
 
-      // After success, restoring again must rotate to a fresh Idempotency-Key.
-      await waitFor(() => expect(buttons[0]!).toBeEnabled());
-      fireEvent.click(buttons[0]!);
-      await waitFor(() => expect(restored).toHaveBeenCalledTimes(2));
+      // Switch to version 1.0.0 directly after failed 1.0.1 -> MUST rotate key immediately.
+      fireEvent.click(buttons[1]!);
+      await waitFor(() => expect(restored).toHaveBeenCalledTimes(1));
       expect(keys).toHaveLength(3);
       expect(keys[2]).not.toBe(keys[1]);
 
-      // Switching target version (1.0.0) must also use a fresh Idempotency-Key.
+      // After success, restoring 1.0.0 again must also rotate to a fresh key.
       await waitFor(() => expect(buttons[1]!).toBeEnabled());
       fireEvent.click(buttons[1]!);
-      await waitFor(() => expect(restored).toHaveBeenCalledTimes(3));
+      await waitFor(() => expect(restored).toHaveBeenCalledTimes(2));
       expect(keys).toHaveLength(4);
       expect(keys[3]).not.toBe(keys[2]);
     });
 
-    it("suppresses stale restored callback when drawer closes or unmounts mid-flight", async () => {
+    it("snapshots expected_binding_version at lock acquisition and rotates Idempotency-Key when binding revision advances 7 -> 8", async () => {
       const runtime = createTestTeamHubRuntime();
       const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false } },
       });
-      const restored = vi.fn();
-      const close = vi.fn();
-      const pendingRestore = deferred<unknown>();
+      let bindingRevision = 7;
+      const recorded: Array<{ readonly body: unknown; readonly key: string }> =
+        [];
+      let attempt = 0;
 
       runtime.server
         .on("GET", CATALOG_ROUTE, () => ({
@@ -185,16 +220,33 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
           ],
           page: { has_more: false },
         }))
-        .on("POST", `${VERSION_ROUTE}/restore`, () => pendingRestore.promise);
+        .on("GET", BINDINGS_ROUTE, () => ({
+          binding_version: bindingRevision,
+          items: [{ id: "bind-1", skill: BASE_MANIFEST }],
+        }))
+        .on("POST", `${VERSION_ROUTE}/restore`, ({ body, request }) => {
+          attempt += 1;
+          recorded.push({
+            body,
+            key: request.headers.get("Idempotency-Key") ?? "",
+          });
+          if (attempt === 1) {
+            return teamHubErrorResponse(409, "CONFLICT", "Stale revision");
+          }
+          return {
+            manifest: { ...BASE_MANIFEST, manifest_version: "1.0.3" },
+          };
+        });
 
-      const { unmount } = render(
+      render(
         <StrictMode>
           <QueryClientProvider client={queryClient}>
             <TeamHubRuntimeProvider runtime={runtime}>
               <HistoryDrawer
+                agentId="agent-1"
                 canEdit
-                close={close}
-                restored={restored}
+                close={vi.fn()}
+                restored={vi.fn()}
                 skillId="skill-qa"
                 tenantId="tenant-qa"
                 version="1.0.2"
@@ -207,24 +259,142 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
       const restoreBtn = await screen.findByRole("button", {
         name: "Restore this version",
       });
+      await waitFor(() => expect(restoreBtn).toBeEnabled());
+
+      // Attempt 1 sends expected_binding_version: 7 and fails with 409.
       fireEvent.click(restoreBtn);
+      await waitFor(() => expect(recorded).toHaveLength(1));
+      expect(recorded[0]!.body).toEqual({
+        agent_id: "agent-1",
+        expected_binding_version: 7,
+      });
+
+      // Advance server binding revision to 8 and click Refresh in alert to refetch bindings.
+      bindingRevision = 8;
+      fireEvent.click(await screen.findByRole("button", { name: "Refresh" }));
+      await waitFor(() =>
+        expect(
+          runtime.server.requestsTo("GET", BINDINGS_ROUTE).length,
+        ).toBeGreaterThanOrEqual(2),
+      );
+      await waitFor(() => expect(restoreBtn).toBeEnabled());
+
+      // Retrying same manifestVersion with revision 8 must rotate Idempotency-Key.
+      fireEvent.click(restoreBtn);
+      await waitFor(() => expect(recorded).toHaveLength(2));
+      expect(recorded[1]!.body).toEqual({
+        agent_id: "agent-1",
+        expected_binding_version: 8,
+      });
+      expect(recorded[1]!.key).not.toBe(recorded[0]!.key);
+    });
+
+    it("suppresses stale restored callback on unmount and keeps overlapping skill-B attempt locked when skill-A settles", async () => {
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const restored = vi.fn();
+      const pendingA = deferred<unknown>();
+      const pendingB = deferred<unknown>();
+
+      runtime.server
+        .on("GET", CATALOG_ROUTE, () => ({
+          items: [
+            BASE_MANIFEST,
+            {
+              ...BASE_MANIFEST,
+              created_at: "2026-12-22T09:00:00Z",
+              manifest_version: "1.0.0",
+            },
+            {
+              ...BASE_MANIFEST,
+              skill_id: "skill-b",
+            },
+            {
+              ...BASE_MANIFEST,
+              created_at: "2026-12-22T09:00:00Z",
+              manifest_version: "1.0.0",
+              skill_id: "skill-b",
+            },
+          ],
+          page: { has_more: false },
+        }))
+        .on("POST", `${VERSION_ROUTE}/restore`, ({ params }) =>
+          params.skillId === "skill-qa" ? pendingA.promise : pendingB.promise,
+        );
+
+      const drawer = (skillId: string) => (
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <HistoryDrawer
+                canEdit
+                close={vi.fn()}
+                restored={restored}
+                skillId={skillId}
+                tenantId="tenant-qa"
+                version="1.0.2"
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>
+      );
+
+      const { rerender, unmount } = render(drawer("skill-qa"));
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Restore this version" }),
+      );
       await waitFor(() =>
         expect(
           runtime.server.requestsTo("POST", `${VERSION_ROUTE}/restore`),
         ).toHaveLength(1),
       );
 
-      unmount();
-      pendingRestore.resolve({
+      // Switch to skill-b and start attempt B while attempt A is still pending.
+      rerender(drawer("skill-b"));
+      const btnB = await screen.findByRole("button", {
+        name: "Restore this version",
+      });
+      fireEvent.click(btnB);
+      await waitFor(() =>
+        expect(
+          runtime.server.requestsTo("POST", `${VERSION_ROUTE}/restore`),
+        ).toHaveLength(2),
+      );
+
+      // Settle old attempt A: must NOT invoke restored or unlock active attempt B.
+      pendingA.resolve({
         manifest: { ...BASE_MANIFEST, manifest_version: "1.0.3" },
       });
-      await new Promise((resolve) => window.setTimeout(resolve, 25));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(restored).not.toHaveBeenCalled();
+
+      // Clicking B again while B is still in-flight must remain blocked.
+      fireEvent.click(btnB);
+      expect(
+        runtime.server.requestsTo("POST", `${VERSION_ROUTE}/restore`),
+      ).toHaveLength(2);
+
+      // Unmount while B is still pending, then settle B -> no stale callback.
+      unmount();
+      pendingB.resolve({
+        manifest: {
+          ...BASE_MANIFEST,
+          manifest_version: "1.0.4",
+          skill_id: "skill-b",
+        },
+      });
+      await flushMutations(queryClient);
       expect(restored).not.toHaveBeenCalled();
     });
   });
 
   describe("SkillContentViewer publish", () => {
-    it("blocks rapid double-click synchronously, reuses Idempotency-Key on retry of same draft, and unlocks after validation error", async () => {
+    it("blocks rapid double-click synchronously, disables editor during publish, reuses Idempotency-Key on retry, and unlocks after validation error", async () => {
       const runtime = createTestTeamHubRuntime();
       const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false } },
@@ -270,7 +440,7 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
       );
       const editor = screen.getByRole("textbox", { name: "SKILL.md" });
 
-      // First trigger a validation error (missing frontmatter) to verify lock never wedges.
+      // Validation error unlocks immediately.
       fireEvent.change(editor, { target: { value: "# Missing frontmatter" } });
       fireEvent.click(
         screen.getByRole("button", { name: "Publish new version" }),
@@ -278,7 +448,7 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
       expect(await screen.findByRole("alert")).toBeVisible();
       expect(keys).toHaveLength(0);
 
-      // Restore valid frontmatter and rapidly double-click Publish new version.
+      // Valid draft rapid double-click fires only 1 POST and disables textarea while pending.
       const updatedDraft = `${VALID_SKILL_MD}\nExtra check.\n`;
       fireEvent.change(editor, { target: { value: updatedDraft } });
       const publishBtn = screen.getByRole("button", {
@@ -288,10 +458,10 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
       fireEvent.click(publishBtn);
 
       await waitFor(() => expect(keys).toHaveLength(1));
+      expect(editor).toBeDisabled();
       expect(runtime.server.requestsTo("POST", CATALOG_ROUTE)).toHaveLength(1);
-      expect(keys[0]).toBeTruthy();
 
-      // Fail attempt 1, then retry the exact same draft -> must reuse Idempotency-Key.
+      // Fail attempt 1 -> retry exact same draft reuses Idempotency-Key.
       pendingPublish!.resolve(
         teamHubErrorResponse(503, "UNAVAILABLE", "Temporary outage"),
       );
@@ -304,7 +474,7 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
       expect(keys[1]).toBe(keys[0]);
     });
 
-    it("suppresses stale publish callback when switching skills mid-flight", async () => {
+    it("resets version-dependent draft and edit state on manifestVersion change and suppresses stale callbacks", async () => {
       const runtime = createTestTeamHubRuntime();
       const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false } },
@@ -315,19 +485,23 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
       runtime.server
         .on("GET", `${VERSION_ROUTE}/content`, ({ params }) => ({
           ...BASE_MANIFEST,
-          skill_id: params.skillId ?? "skill-qa",
+          manifest_version: params.manifestVersion ?? "1.0.2",
+          skill_md:
+            params.manifestVersion === "2.0.0"
+              ? '---\nname: qa-skill\ndescription: "Version 2."\n---\n\n# Version Two\n'
+              : VALID_SKILL_MD,
         }))
         .on("POST", CATALOG_ROUTE, () => pendingPublish.promise);
 
-      const view = (skillId: string) => (
+      const view = (manifestVersion: string) => (
         <StrictMode>
           <QueryClientProvider client={queryClient}>
             <TeamHubRuntimeProvider runtime={runtime}>
               <SkillContentViewer
                 allowStandalonePublish
-                manifestVersion="1.0.2"
+                manifestVersion={manifestVersion}
                 onManifestPublished={onManifestPublished}
-                skillId={skillId}
+                skillId="skill-qa"
                 tenantId="tenant-qa"
               />
             </TeamHubRuntimeProvider>
@@ -335,10 +509,14 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
         </StrictMode>
       );
 
-      const { rerender } = render(view("skill-qa"));
+      const { rerender } = render(view("1.0.2"));
       fireEvent.click(
         await screen.findByRole("button", { name: "Edit SKILL.md" }),
       );
+      const editor = screen.getByRole("textbox", { name: "SKILL.md" });
+      fireEvent.change(editor, {
+        target: { value: `${VALID_SKILL_MD}\nStale v1 draft\n` },
+      });
       fireEvent.click(
         screen.getByRole("button", { name: "Publish new version" }),
       );
@@ -348,15 +526,100 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
         ),
       );
 
-      rerender(view("skill-other"));
+      // Switching manifestVersion must discard v1 edit mode & draft and suppress v1 callback.
+      rerender(view("2.0.0"));
+      expect(await screen.findByText("Version Two")).toBeVisible();
+      expect(screen.queryByRole("textbox", { name: "SKILL.md" })).toBeNull();
+
       pendingPublish.resolve({ ...BASE_MANIFEST, manifest_version: "1.0.3" });
-      await new Promise((resolve) => window.setTimeout(resolve, 25));
+      await flushMutations(queryClient);
       expect(onManifestPublished).not.toHaveBeenCalled();
+    });
+
+    it("rotates Idempotency-Key after asset-editor cancellation and clones Uint8Array asset bytes defensively", async () => {
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const assetContent = {
+        ...BASE_MANIFEST,
+        file_count: 2,
+        files: [
+          { path: "SKILL.md", size_bytes: VALID_SKILL_MD.length },
+          { path: "assets/report.txt", size_bytes: 4 },
+        ],
+      };
+      const keys: string[] = [];
+      let postCount = 0;
+
+      runtime.server
+        .on("GET", `${VERSION_ROUTE}/content`, () => assetContent)
+        .on("GET", `${VERSION_ROUTE}/file`, () => ({
+          content_base64: btoa("Plan"),
+        }))
+        .on("POST", CATALOG_ROUTE, ({ request }) => {
+          postCount += 1;
+          keys.push(request.headers.get("Idempotency-Key") ?? "");
+          if (postCount === 1) {
+            return teamHubErrorResponse(503, "UNAVAILABLE", "Try again");
+          }
+          return { ...assetContent, manifest_version: "1.0.3" };
+        });
+
+      const appendSpy = vi.spyOn(FormData.prototype, "append");
+
+      render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <SkillContentViewer
+                allowStandalonePublish
+                manifestVersion="1.0.2"
+                onManifestPublished={vi.fn()}
+                skillId="skill-qa"
+                tenantId="tenant-qa"
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Manage files" }),
+      );
+      expect(await screen.findByDisplayValue("Plan")).toBeVisible();
+      fireEvent.change(screen.getByDisplayValue("Plan"), {
+        target: { value: "Updated plan" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save files" }));
+      await waitFor(() => expect(keys).toHaveLength(1));
+      expect(await screen.findByRole("alert")).toBeVisible();
+
+      // Cancel asset editor, reopen, and save identical edits -> key MUST rotate.
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Manage files" }),
+      );
+      expect(await screen.findByDisplayValue("Plan")).toBeVisible();
+      fireEvent.change(screen.getByDisplayValue("Plan"), {
+        target: { value: "Updated plan" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save files" }));
+      await waitFor(() => expect(keys).toHaveLength(2));
+      expect(keys[1]).not.toBe(keys[0]);
+
+      const uploadedFile = appendSpy.mock.calls
+        .filter(([field]) => field === "package")
+        .at(-1)?.[1] as File;
+      const zip = await JSZip.loadAsync(uploadedFile);
+      expect(await zip.file("assets/report.txt")?.async("string")).toBe(
+        "Updated plan",
+      );
     });
   });
 
   describe("SkillUploadDialog create/upload", () => {
-    it("blocks rapid double-click synchronously, reuses Idempotency-Key on retry, and releases lock on validation error", async () => {
+    it("blocks rapid double-click synchronously, reuses key on retry, rotates key on mode switch or file replacement, and unlocks on validation error or synchronous throw", async () => {
       const runtime = createTestTeamHubRuntime();
       const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false } },
@@ -373,6 +636,9 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
         if (postCount === 1) {
           pendingCreate = deferred();
           return pendingCreate.promise;
+        }
+        if (postCount === 2 || postCount === 3 || postCount === 4) {
+          return teamHubErrorResponse(503, "UNAVAILABLE", "Temporary error");
         }
         return {
           ...BASE_MANIFEST,
@@ -397,11 +663,9 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
         </StrictMode>,
       );
 
-      const submitBtn = screen.getByRole("button", {
-        name: "Create Skill",
-      });
+      const submitBtn = screen.getByRole("button", { name: "Create Skill" });
 
-      // Empty form validation error must unlock immediately.
+      // Empty validation error unlocks immediately.
       fireEvent.click(submitBtn);
       expect(await screen.findByRole("alert")).toBeVisible();
       expect(keys).toHaveLength(0);
@@ -413,15 +677,15 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
         target: { value: "Verify release checklist before shipping." },
       });
 
-      // Rapid synchronous double-click fires only 1 POST.
+      // Rapid double-click fires only 1 POST and disables inputs while pending.
       fireEvent.click(submitBtn);
       fireEvent.click(submitBtn);
 
       await waitFor(() => expect(keys).toHaveLength(1));
+      expect(screen.getByLabelText("Skill name (slash slug)")).toBeDisabled();
       expect(runtime.server.requestsTo("POST", CATALOG_ROUTE)).toHaveLength(1);
-      expect(keys[0]).toBeTruthy();
 
-      // Transient server error unlocks and preserves logical Idempotency-Key for retry.
+      // Fail attempt 1 -> retry same draft reuses key 0 (attempt 2 also fails).
       pendingCreate!.resolve(
         teamHubErrorResponse(503, "UNAVAILABLE", "Temporary error"),
       );
@@ -429,13 +693,205 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
       await waitFor(() => expect(submitBtn).toBeEnabled());
 
       fireEvent.click(submitBtn);
-      await waitFor(() => expect(onManifestPublished).toHaveBeenCalledTimes(1));
-      expect(keys).toHaveLength(2);
+      await waitFor(() => expect(keys).toHaveLength(2));
       expect(keys[1]).toBe(keys[0]);
+
+      // Toggle mode away and back -> MUST rotate Idempotency-Key.
+      await waitFor(() => expect(submitBtn).toBeEnabled());
+      fireEvent.click(screen.getByRole("tab", { name: "Upload File" }));
+      fireEvent.click(screen.getByRole("tab", { name: "Write SKILL.md" }));
+      fireEvent.click(submitBtn);
+      await waitFor(() => expect(keys).toHaveLength(3));
+      expect(keys[2]).not.toBe(keys[1]);
+
+      // Upload mode: fail with fileA, replace with fileB (same filename), key MUST rotate and succeed.
+      await waitFor(() => expect(submitBtn).toBeEnabled());
+      fireEvent.click(screen.getByRole("tab", { name: "Upload File" }));
+      const fileInput =
+        document.querySelector<HTMLInputElement>('input[type="file"]')!;
+      const uploadBtn = screen.getByRole("button", {
+        name: "Upload to Library",
+      });
+      const fileA = new File([VALID_SKILL_MD], "SKILL.md", {
+        lastModified: 1_700_000_000_000,
+        type: "text/markdown",
+      });
+      fireEvent.change(fileInput, { target: { files: [fileA] } });
+      fireEvent.click(uploadBtn);
+      await waitFor(() => expect(keys).toHaveLength(4));
+      expect(keys[3]).not.toBe(keys[2]);
+
+      await waitFor(() => expect(uploadBtn).toBeEnabled());
+      const fileB = new File([VALID_SKILL_MD], "SKILL.md", {
+        lastModified: 1_700_000_000_000,
+        type: "text/markdown",
+      });
+      fireEvent.change(fileInput, { target: { files: [fileB] } });
+      fireEvent.click(uploadBtn);
+      await waitFor(() => expect(onManifestPublished).toHaveBeenCalledTimes(1));
+      expect(keys).toHaveLength(5);
+      expect(keys[4]).not.toBe(keys[3]);
       expect(onClose).toHaveBeenCalledTimes(1);
     });
 
-    it("suppresses stale callbacks when unmounted mid-flight", async () => {
+    it("resets fixed-agent state when tenantId or fixedAgentId changes so old agent bindings are never sent", async () => {
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const bindingPuts: string[] = [];
+
+      runtime.server
+        .on("POST", CATALOG_ROUTE, () => ({
+          ...BASE_MANIFEST,
+          manifest_version: "1.0.0",
+          skill_id: "skill-tenant-b",
+        }))
+        .on("PUT", BINDING_PUT_ROUTE, ({ params }) => {
+          bindingPuts.push(`${params.tenantId}:${params.agentId}`);
+          return { id: "bind-unexpected", skill: BASE_MANIFEST };
+        });
+
+      const renderDialog = (props: {
+        readonly fixedAgentId?: string;
+        readonly tenantId: string;
+      }) => (
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <SkillUploadDialog
+                agents={[]}
+                fixedAgentId={props.fixedAgentId}
+                onClose={vi.fn()}
+                onManifestPublished={vi.fn()}
+                tenantId={props.tenantId}
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>
+      );
+
+      const { rerender } = render(
+        renderDialog({ fixedAgentId: "agent-a", tenantId: "tenant-a" }),
+      );
+      fireEvent.change(screen.getByLabelText("Skill name (slash slug)"), {
+        target: { value: "old-draft" },
+      });
+      fireEvent.change(screen.getByLabelText("Description"), {
+        target: { value: "Draft for tenant A" },
+      });
+
+      // Switch to tenant-b with no fixed agent -> form resets completely.
+      rerender(renderDialog({ tenantId: "tenant-b" }));
+      expect(screen.getByLabelText("Skill name (slash slug)")).toHaveValue("");
+      expect(screen.getByLabelText("Description")).toHaveValue("");
+
+      fireEvent.change(screen.getByLabelText("Skill name (slash slug)"), {
+        target: { value: "fresh-skill" },
+      });
+      fireEvent.change(screen.getByLabelText("Description"), {
+        target: { value: "Fresh tenant B skill" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Create Skill" }));
+
+      await waitFor(() =>
+        expect(runtime.server.requestsTo("POST", CATALOG_ROUTE)).toHaveLength(
+          1,
+        ),
+      );
+      await flushMutations(queryClient);
+      expect(bindingPuts).toEqual([]);
+      expect(
+        runtime.server.requestsTo("POST", AGENT_PACKAGES_ROUTE),
+      ).toHaveLength(0);
+    });
+
+    it("retains published manifest on partial optional agent-binding failure so retry only retries failed bindings without a second manifest POST", async () => {
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const onManifestPublished = vi.fn();
+      const onUploaded = vi.fn();
+      const onClose = vi.fn();
+      const putAttempts: string[] = [];
+      let failAgentB = true;
+
+      runtime.server
+        .on("POST", CATALOG_ROUTE, () => ({
+          ...BASE_MANIFEST,
+          manifest_version: "1.0.0",
+          package_name: "release-check",
+          skill_id: "skill-release-check",
+        }))
+        .on("GET", BINDINGS_ROUTE, () => ({
+          binding_version: 3,
+          items: [],
+        }))
+        .on("PUT", BINDING_PUT_ROUTE, ({ params }) => {
+          putAttempts.push(params.agentId ?? "");
+          if (params.agentId === "agent-b" && failAgentB) {
+            return teamHubErrorResponse(503, "UNAVAILABLE", "Agent B busy");
+          }
+          return {
+            id: `binding-${params.agentId}`,
+            skill: {
+              ...BASE_MANIFEST,
+              manifest_version: "1.0.0",
+              skill_id: "skill-release-check",
+            },
+          };
+        });
+
+      render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <SkillUploadDialog
+                agents={[
+                  makeAgent("agent-a", "Alpha"),
+                  makeAgent("agent-b", "Beta"),
+                ]}
+                onClose={onClose}
+                onManifestPublished={onManifestPublished}
+                onUploaded={onUploaded}
+                tenantId="tenant-qa"
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+      fireEvent.change(screen.getByLabelText("Skill name (slash slug)"), {
+        target: { value: "release-check" },
+      });
+      fireEvent.change(screen.getByLabelText("Description"), {
+        target: { value: "Verify release checklist." },
+      });
+      fireEvent.click(screen.getByLabelText("Alpha"));
+      fireEvent.click(screen.getByLabelText("Beta"));
+
+      const submitBtn = screen.getByRole("button", { name: "Create & Bind" });
+      fireEvent.click(submitBtn);
+
+      // Manifest published once, Alpha bound, Beta failed -> dialog stays open with warning.
+      expect(await screen.findByRole("status")).toHaveTextContent("Beta");
+      expect(runtime.server.requestsTo("POST", CATALOG_ROUTE)).toHaveLength(1);
+      expect(putAttempts).toEqual(["agent-a", "agent-b"]);
+      expect(onManifestPublished).toHaveBeenCalledTimes(1);
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Retry without editing draft -> ZERO second manifest POST, retries ONLY agent-b.
+      failAgentB = false;
+      fireEvent.click(submitBtn);
+      await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+      expect(runtime.server.requestsTo("POST", CATALOG_ROUTE)).toHaveLength(1);
+      expect(putAttempts).toEqual(["agent-a", "agent-b", "agent-b"]);
+      expect(onManifestPublished).toHaveBeenCalledTimes(1);
+      expect(onUploaded).toHaveBeenCalledTimes(2);
+    });
+
+    it("suppresses stale callbacks when unmounted mid-flight without fixed timers", async () => {
       const runtime = createTestTeamHubRuntime();
       const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false } },
@@ -476,7 +932,7 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
 
       unmount();
       pendingCreate.resolve(BASE_MANIFEST);
-      await new Promise((resolve) => window.setTimeout(resolve, 25));
+      await flushMutations(queryClient);
       expect(onManifestPublished).not.toHaveBeenCalled();
       expect(onClose).not.toHaveBeenCalled();
     });

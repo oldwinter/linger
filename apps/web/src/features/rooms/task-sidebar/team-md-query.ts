@@ -66,7 +66,7 @@ export function normalizeTeamMdDocument(
   const revision =
     typeof raw.revision === "number" && Number.isFinite(raw.revision)
       ? raw.revision
-      : (undefined as unknown as number);
+      : 0;
   return {
     collaborate_pattern: (typeof raw.collaborate_pattern === "string"
       ? raw.collaborate_pattern

@@ -96,6 +96,7 @@ describe("workMoves & team-md normalization hardening", () => {
       report_to: [],
     });
     expect(normalized?.task_goal).toBe("");
+    expect(normalized?.revision).toBe(0);
     expect(normalized?.members).toHaveLength(2);
     expect(normalized?.members[1]).toEqual({
       actor_id: "actor-worker",
@@ -240,18 +241,26 @@ describe("WorkMovesPage (<StrictMode>)", () => {
     expect(screen.queryByRole("list", { name: "Work path" })).toBeNull();
   });
 
-  it("renders empty state when /team-md returns null or a non-object root payload", async () => {
-    const runtime = createTestTeamHubRuntime();
-    runtime.server.on("GET", "/v0/rooms/{roomId}/team-md", () => null);
+  it.each([
+    { label: "null", payload: null },
+    { label: "string", payload: "malformed-root" },
+    { label: "number", payload: 42 },
+    { label: "array", payload: [] },
+  ])(
+    "renders empty state when /team-md returns non-object root payload ($label)",
+    async ({ payload }) => {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/rooms/{roomId}/team-md", () => payload);
 
-    renderWorkMovesPage(runtime);
+      renderWorkMovesPage(runtime);
 
-    expect(
-      await screen.findByText(
-        "No collaboration plan yet. When an agent publishes one, the path shows up here.",
-      ),
-    ).toBeVisible();
-  });
+      expect(
+        await screen.findByText(
+          "No collaboration plan yet. When an agent publishes one, the path shows up here.",
+        ),
+      ).toBeVisible();
+    },
+  );
 
   it("preserves known pattern titles and accounts for standard team.md documents", async () => {
     const runtime = createTestTeamHubRuntime();

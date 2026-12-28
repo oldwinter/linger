@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { clearToasts } from "@/components/ui/toast-store";
@@ -67,8 +67,16 @@ export function useLogout({ returnTo }: { returnTo?: string } = {}) {
   const navigate = useNavigate();
   const pending = useRef(false);
   const confirmationRef = useRef<PendingLogoutConfirmation | null>(null);
+  const returnToRef = useRef<string | undefined>(returnTo);
   const [confirmingUnsavedDocuments, setConfirmingUnsavedDocuments] =
     useState(false);
+
+  useLayoutEffect(() => {
+    returnToRef.current = returnTo;
+    return () => {
+      returnToRef.current = undefined;
+    };
+  }, [returnTo]);
 
   const mutation = useMutation({
     retry: false,
@@ -104,7 +112,9 @@ export function useLogout({ returnTo }: { returnTo?: string } = {}) {
         }
         clearInterruptedPage();
         resetRoutineProvisioningNotices();
-        const safeReturnTo = safeAuthenticationReturnTo(returnTo ?? null);
+        const safeReturnTo = safeAuthenticationReturnTo(
+          returnToRef.current ?? null,
+        );
         await navigate(
           safeReturnTo
             ? `/login?return_to=${encodeURIComponent(safeReturnTo)}`
@@ -177,7 +187,12 @@ export function useLogout({ returnTo }: { returnTo?: string } = {}) {
     if (pending.current) return;
     clearConfirmation();
     pending.current = true;
-    mutation.mutate(confirmed);
+    try {
+      mutation.mutate(confirmed);
+    } catch (error) {
+      pending.current = false;
+      throw error;
+    }
   }
 
   return {

@@ -6,7 +6,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -36,19 +36,25 @@ interface ConnectRequest {
   readonly state: string;
 }
 
+interface VerifiedSession {
+  readonly accountId: string;
+  readonly sessionId: string;
+}
+
 interface ActiveAction {
   readonly attemptId: number;
   readonly kind: "enroll" | "switch";
 }
 
 interface EnrollmentAttempt {
-  readonly accountId: string | null;
+  readonly accountId: string;
   readonly attemptId: number;
   readonly codeChallenge: string;
   readonly contextKey: string;
   readonly displayName: string;
   readonly existingComputerId?: string;
   readonly redirectUri: string;
+  readonly sessionId: string;
   readonly state: string;
   readonly tenantId: string;
 }
@@ -59,9 +65,27 @@ interface ReplacementState {
 }
 
 interface LatestConnectContext {
-  readonly accountId: string | null;
   readonly contextKey: string | null;
-  readonly sessionFailed: boolean;
+}
+
+function extractVerifiedSession(data: unknown): VerifiedSession | null {
+  if (typeof data !== "object" || data === null) return null;
+  const record = data as {
+    readonly id?: unknown;
+    readonly identity?: {
+      readonly account?: { readonly id?: unknown };
+    };
+  };
+  const sessionId =
+    typeof record.id === "string" && record.id.trim().length > 0
+      ? record.id
+      : null;
+  const accountId =
+    typeof record.identity?.account?.id === "string" &&
+    record.identity.account.id.trim().length > 0
+      ? record.identity.account.id
+      : null;
+  return sessionId && accountId ? { accountId, sessionId } : null;
 }
 
 export function ConnectComputerPage({
@@ -83,13 +107,18 @@ export function ConnectComputerPage({
   const tenants = useQuery(teamHubTenantsQueryOptions(client));
   const [requestedTenantId, setRequestedTenantId] = useState("");
   const [replacement, setReplacement] = useState<ReplacementState | null>(null);
+  const [enrollmentErrorContext, setEnrollmentErrorContext] = useState<
+    string | null
+  >(null);
   const [switchEpoch, setSwitchEpoch] = useState(0);
   const selectedTenant =
     tenants.data?.items.find(({ id }) => id === requestedTenantId) ??
     tenants.data?.items[0];
 
+  const verifiedSession =
+    session.status === "success" ? extractVerifiedSession(session.data) : null;
   const contextKey =
-    request && selectedTenant
+    request && selectedTenant && verifiedSession
       ? JSON.stringify([
           request.codeChallenge,
           request.redirectUri.toString(),
@@ -97,21 +126,24 @@ export function ConnectComputerPage({
           request.displayName,
           request.existingComputerId ?? "",
           selectedTenant.id,
+          verifiedSession.sessionId,
+          verifiedSession.accountId,
         ])
       : null;
-  const sessionAccountId = session.data?.identity.account.id ?? null;
   const replacementReason =
     replacement && replacement.contextKey === contextKey
       ? replacement.reason
       : null;
+  const hasScopedEnrollmentError =
+    enrollmentErrorContext !== null &&
+    enrollmentErrorContext === contextKey &&
+    replacementReason === null;
 
   const mountedRef = useRef(false);
   const attemptSeqRef = useRef(0);
   const activeActionRef = useRef<ActiveAction | null>(null);
   const latestContextRef = useRef<LatestConnectContext>({
-    accountId: null,
     contextKey: null,
-    sessionFailed: false,
   });
 
   useEffect(() => {
@@ -123,23 +155,56 @@ export function ConnectComputerPage({
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const prev = latestContextRef.current;
     const contextChanged = prev.contextKey !== contextKey;
-    const accountChanged =
-      prev.accountId !== null && prev.accountId !== sessionAccountId;
-    const sessionNewlyFailed = !prev.sessionFailed && session.isError;
-    latestContextRef.current = {
-      accountId: sessionAccountId,
-      contextKey,
-      sessionFailed: session.isError,
-    };
-    if (contextChanged || accountChanged || sessionNewlyFailed) {
+    latestContextRef.current = { contextKey };
+    if (contextChanged) {
       // Invalidate any in-flight enrollment tied to prior PKCE params, tenant, or session.
       attemptSeqRef.current += 1;
-      activeActionRef.current = null;
+      if (activeActionRef.current?.kind === "enroll") {
+        activeActionRef.current = null;
+      }
     }
-  }, [contextKey, sessionAccountId, session.isError]);
+  }, [contextKey]);
+
+  async function verifyLiveSessionForAttempt(
+    attempt: EnrollmentAttempt,
+  ): Promise<boolean> {
+    const isAttemptStillCurrent = () =>
+      mountedRef.current &&
+      attemptSeqRef.current === attempt.attemptId &&
+      latestContextRef.current.contextKey === attempt.contextKey;
+
+    if (!isAttemptStillCurrent()) return false;
+
+    const readLiveState = () =>
+      queryClient.getQueryState(sessionQueryOptions.queryKey);
+
+    let liveState = readLiveState();
+    while (liveState?.fetchStatus === "fetching") {
+      const query = queryClient
+        .getQueryCache()
+        .find({ queryKey: sessionQueryOptions.queryKey, exact: true });
+      if (!query?.promise) break;
+      try {
+        await query.promise;
+      } catch {
+        // Failure is checked via liveState.status below.
+      }
+      if (!isAttemptStillCurrent()) return false;
+      liveState = readLiveState();
+    }
+
+    if (!liveState || liveState.status !== "success") return false;
+    const liveSession = extractVerifiedSession(liveState.data);
+    if (!liveSession) return false;
+    return (
+      liveSession.sessionId === attempt.sessionId &&
+      liveSession.accountId === attempt.accountId &&
+      isAttemptStillCurrent()
+    );
+  }
 
   const enrollment = useMutation({
     mutationFn: async (attempt: EnrollmentAttempt) => {
@@ -157,24 +222,11 @@ export function ConnectComputerPage({
         }),
       );
     },
-    onSuccess: (authorization, attempt) => {
-      const current = latestContextRef.current;
-      const cachedSession = queryClient.getQueryData(
-        sessionQueryOptions.queryKey,
-      );
-      const cachedAccountId = cachedSession?.identity?.account?.id ?? null;
-      if (
-        !mountedRef.current ||
-        attemptSeqRef.current !== attempt.attemptId ||
-        current.contextKey !== attempt.contextKey ||
-        current.sessionFailed ||
-        (attempt.accountId !== null &&
-          (current.accountId !== attempt.accountId ||
-            (cachedAccountId !== null &&
-              cachedAccountId !== attempt.accountId)))
-      ) {
+    onSuccess: async (authorization, attempt) => {
+      if (!(await verifyLiveSessionForAttempt(attempt))) {
         return;
       }
+      setEnrollmentErrorContext(null);
       publishLocalComputerEnrollment({
         computerId: authorization.computer_id,
         tenantId: attempt.tenantId,
@@ -186,23 +238,25 @@ export function ConnectComputerPage({
       callback.searchParams.set("code", authorization.authorization_code);
       navigateToCallback(callback.toString());
     },
-    onError: (error, attempt) => {
-      if (
-        !mountedRef.current ||
-        attemptSeqRef.current !== attempt.attemptId ||
-        latestContextRef.current.contextKey !== attempt.contextKey ||
-        !attempt.existingComputerId ||
-        !requiresLocalIdentityReplacement(error)
-      ) {
+    onError: async (error, attempt) => {
+      if (!(await verifyLiveSessionForAttempt(attempt))) {
         return;
       }
-      setReplacement({
-        contextKey: attempt.contextKey,
-        reason:
-          error instanceof TeamHubError && error.status === 410
-            ? "removed"
-            : "wrong-account",
-      });
+      if (
+        attempt.existingComputerId &&
+        requiresLocalIdentityReplacement(error)
+      ) {
+        setEnrollmentErrorContext(null);
+        setReplacement({
+          contextKey: attempt.contextKey,
+          reason:
+            error instanceof TeamHubError && error.status === 410
+              ? "removed"
+              : "wrong-account",
+        });
+        return;
+      }
+      setEnrollmentErrorContext(attempt.contextKey);
     },
     onSettled: (_data, _error, attempt) => {
       if (activeActionRef.current?.attemptId === attempt.attemptId) {
@@ -211,41 +265,43 @@ export function ConnectComputerPage({
     },
   });
   const switchAccount = useLogout({
-    returnTo: `${location.pathname}${location.search}`,
+    returnTo: request ? `${location.pathname}${location.search}` : undefined,
   });
+  const switchInProgress =
+    switchAccount.isPending || switchAccount.confirmingUnsavedDocuments;
 
   useEffect(() => {
-    if (
-      !switchAccount.isPending &&
-      activeActionRef.current?.kind === "switch"
-    ) {
+    if (!switchInProgress && activeActionRef.current?.kind === "switch") {
       activeActionRef.current = null;
     }
-  }, [switchAccount.isPending, switchEpoch]);
+  }, [switchInProgress, switchEpoch]);
 
   function handleEnroll() {
     if (
       activeActionRef.current !== null ||
       !request ||
       !selectedTenant ||
+      !verifiedSession ||
       !contextKey ||
       enrollment.isPending ||
-      switchAccount.isPending ||
+      switchInProgress ||
       replacementReason !== null
     ) {
       return;
     }
+    setEnrollmentErrorContext(null);
     const attemptId = ++attemptSeqRef.current;
     activeActionRef.current = { attemptId, kind: "enroll" };
     try {
       enrollment.mutate({
-        accountId: sessionAccountId,
+        accountId: verifiedSession.accountId,
         attemptId,
         codeChallenge: request.codeChallenge,
         contextKey,
         displayName: request.displayName,
         existingComputerId: request.existingComputerId,
         redirectUri: request.redirectUri.toString(),
+        sessionId: verifiedSession.sessionId,
         state: request.state,
         tenantId: selectedTenant.id,
       });
@@ -260,8 +316,8 @@ export function ConnectComputerPage({
   function handleSwitchAccount() {
     if (
       activeActionRef.current !== null ||
-      !session.data ||
-      switchAccount.isPending ||
+      !verifiedSession ||
+      switchInProgress ||
       enrollment.isPending
     ) {
       return;
@@ -425,7 +481,7 @@ export function ConnectComputerPage({
                 </Button>
               </div>
             </div>
-          ) : enrollment.error ? (
+          ) : hasScopedEnrollmentError ? (
             <p
               className="rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2.5 text-sm text-app-danger"
               role="alert"
@@ -444,7 +500,7 @@ export function ConnectComputerPage({
         <footer className="flex flex-wrap items-center justify-between gap-2 bg-muted/40 px-6 py-4">
           <Button
             disabled={
-              !session.data || switchAccount.isPending || enrollment.isPending
+              !verifiedSession || switchInProgress || enrollment.isPending
             }
             onClick={handleSwitchAccount}
             tone="ghost"
@@ -457,7 +513,8 @@ export function ConnectComputerPage({
           <Button
             disabled={
               !selectedTenant ||
-              switchAccount.isPending ||
+              !verifiedSession ||
+              switchInProgress ||
               enrollment.isPending ||
               replacementReason !== null
             }

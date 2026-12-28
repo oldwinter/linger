@@ -1,4 +1,8 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  MutationCache,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -19,7 +23,12 @@ import {
 } from "@/test/teamhub-test-server";
 
 import { browserRoomMessageOutbox } from "@/features/rooms/chat/room-message-outbox";
+import {
+  deleteRoomDocumentLocalCopies,
+  registerOpenDocumentSession,
+} from "@/features/rooms/documents/room-document-local-copies";
 import { teamHubSessionQueryKey } from "@/features/rooms/room-queries";
+import { LogoutConfirmationDialog } from "@/features/auth/account-menu";
 
 import { ConnectComputerPage } from "./connect-computer-page";
 
@@ -413,7 +422,15 @@ describe("ConnectComputerPage", () => {
     await waitFor(() => expect(createEnrollment).toHaveBeenCalledTimes(1));
   });
 
-  it("suppresses late enrollment redirect after unmount, OAuth param change, or session account change under StrictMode", async () => {
+  it("suppresses late enrollment redirect after unmount, OAuth param change, same-account session swap, session cache removal, immediate account-switch race, or failed session refetch under StrictMode", async () => {
+    const flushPending = async (queryClient: QueryClient) => {
+      await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
     // Case 1: unmount mid-flight
     {
       const runtime = createTestTeamHubRuntime();
@@ -426,10 +443,15 @@ describe("ConnectComputerPage", () => {
           }),
       );
       const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
       const { unmount } = renderStrictPage(
         runtime,
         navigateToCallback,
         validConnectPath(),
+        false,
+        queryClient,
       );
       const connectButton = await screen.findByRole("button", {
         name: "Connect computer",
@@ -445,7 +467,7 @@ describe("ConnectComputerPage", () => {
         enrollment_id: "enrollment-1",
         expires_at: "2026-07-30T12:00:00Z",
       });
-      await new Promise((resolve) => window.setTimeout(resolve, 25));
+      await flushPending(queryClient);
       expect(navigateToCallback).not.toHaveBeenCalled();
     }
 
@@ -501,12 +523,12 @@ describe("ConnectComputerPage", () => {
         enrollment_id: "enrollment-1",
         expires_at: "2026-07-30T12:00:00Z",
       });
-      await new Promise((resolve) => window.setTimeout(resolve, 25));
+      await flushPending(queryClient);
       expect(navigateToCallback).not.toHaveBeenCalled();
       cleanup();
     }
 
-    // Case 3: account/session changes mid-flight
+    // Case 3: immediate cache-update account-switch race (without waiting for re-render)
     {
       const runtime = createTestTeamHubRuntime();
       let resolveEnrollment!: (value: unknown) => void;
@@ -529,41 +551,477 @@ describe("ConnectComputerPage", () => {
         queryClient,
       );
 
-      expect(await screen.findByText(/Signed in as/)).toBeVisible();
-      const connectButton = screen.getByRole("button", {
+      const connectButton = await screen.findByRole("button", {
         name: "Connect computer",
       });
       await waitFor(() => expect(connectButton).toBeEnabled());
       fireEvent.click(connectButton);
       await waitFor(() => expect(resolveEnrollment).toBeDefined());
 
-      act(() => {
-        queryClient.setQueryData(teamHubSessionQueryKey, {
-          account_id: "account-other",
-          created_at: "2026-10-15T00:00:00Z",
-          expires_at: "2026-10-16T00:00:00Z",
-          id: "session-other",
-          identity: {
-            ...structuredClone(runtime.seed.identity),
-            account: {
-              ...structuredClone(runtime.seed.identity.account),
-              email: "other@example.com",
-              id: "account-other",
-            },
+      // Swap cached session immediately before resolving enrollment without awaiting render.
+      queryClient.setQueryData(teamHubSessionQueryKey, {
+        account_id: "account-other",
+        created_at: "2026-10-15T00:00:00Z",
+        expires_at: "2026-10-16T00:00:00Z",
+        id: "session-other",
+        identity: {
+          ...structuredClone(runtime.seed.identity),
+          account: {
+            ...structuredClone(runtime.seed.identity.account),
+            email: "other@example.com",
+            id: "account-other",
           },
-        });
+        },
       });
-      expect(await screen.findByText("other@example.com")).toBeVisible();
-
       resolveEnrollment({
         authorization_code: "c".repeat(43),
         computer_id: "computer-1",
         enrollment_id: "enrollment-1",
         expires_at: "2026-07-30T12:00:00Z",
       });
-      await new Promise((resolve) => window.setTimeout(resolve, 25));
+      await flushPending(queryClient);
+      expect(navigateToCallback).not.toHaveBeenCalled();
+      cleanup();
+    }
+
+    // Case 4: same-account session swap (same account.id, different session.id)
+    {
+      const runtime = createTestTeamHubRuntime();
+      let resolveEnrollment!: (value: unknown) => void;
+      serveEnrollment(
+        runtime,
+        () =>
+          new Promise((resolve) => {
+            resolveEnrollment = resolve;
+          }),
+      );
+      const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      renderStrictPage(
+        runtime,
+        navigateToCallback,
+        validConnectPath(),
+        false,
+        queryClient,
+      );
+
+      const connectButton = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() => expect(connectButton).toBeEnabled());
+      fireEvent.click(connectButton);
+      await waitFor(() => expect(resolveEnrollment).toBeDefined());
+
+      queryClient.setQueryData(teamHubSessionQueryKey, {
+        account_id: runtime.seed.identity.account.id,
+        created_at: "2026-10-15T00:00:00Z",
+        expires_at: "2026-10-16T00:00:00Z",
+        id: "session-rotated-same-account",
+        identity: structuredClone(runtime.seed.identity),
+      });
+      resolveEnrollment({
+        authorization_code: "c".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-1",
+        expires_at: "2026-07-30T12:00:00Z",
+      });
+      await flushPending(queryClient);
+      expect(navigateToCallback).not.toHaveBeenCalled();
+      cleanup();
+    }
+
+    // Case 5: session cache entry removed mid-flight
+    {
+      const runtime = createTestTeamHubRuntime();
+      let resolveEnrollment!: (value: unknown) => void;
+      serveEnrollment(
+        runtime,
+        () =>
+          new Promise((resolve) => {
+            resolveEnrollment = resolve;
+          }),
+      );
+      const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      renderStrictPage(
+        runtime,
+        navigateToCallback,
+        validConnectPath(),
+        false,
+        queryClient,
+      );
+
+      const connectButton = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() => expect(connectButton).toBeEnabled());
+      fireEvent.click(connectButton);
+      await waitFor(() => expect(resolveEnrollment).toBeDefined());
+
+      queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
+      resolveEnrollment({
+        authorization_code: "c".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-1",
+        expires_at: "2026-07-30T12:00:00Z",
+      });
+      await flushPending(queryClient);
+      expect(navigateToCallback).not.toHaveBeenCalled();
+      cleanup();
+    }
+
+    // Case 6: in-flight session refetch fails with 401 before redirect decision
+    {
+      const runtime = createTestTeamHubRuntime();
+      let holdNextSessionRefetch = false;
+      let resolveSessionRefetch!: (value: unknown) => void;
+      runtime.server.on("GET", "/v0/session", () => {
+        if (!holdNextSessionRefetch) {
+          return {
+            account_id: runtime.seed.identity.account.id,
+            created_at: "2026-10-15T00:00:00Z",
+            expires_at: "2026-10-16T00:00:00Z",
+            id: "session-initial",
+            identity: runtime.seed.identity,
+          };
+        }
+        return new Promise((resolve) => {
+          resolveSessionRefetch = resolve;
+        });
+      });
+      let resolveEnrollment!: (value: unknown) => void;
+      serveEnrollment(
+        runtime,
+        () =>
+          new Promise((resolve) => {
+            resolveEnrollment = resolve;
+          }),
+      );
+      const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      renderStrictPage(
+        runtime,
+        navigateToCallback,
+        validConnectPath(),
+        false,
+        queryClient,
+      );
+
+      const connectButton = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() => expect(connectButton).toBeEnabled());
+      fireEvent.click(connectButton);
+      await waitFor(() => expect(resolveEnrollment).toBeDefined());
+
+      // Start an in-flight session refetch, resolve enrollment, then fail the session refetch.
+      holdNextSessionRefetch = true;
+      void queryClient.refetchQueries({ queryKey: teamHubSessionQueryKey });
+      await waitFor(() => expect(resolveSessionRefetch).toBeDefined());
+      resolveEnrollment({
+        authorization_code: "c".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-1",
+        expires_at: "2026-07-30T12:00:00Z",
+      });
+      resolveSessionRefetch(
+        teamHubErrorResponse(401, "UNAUTHENTICATED", "Session expired"),
+      );
+      await flushPending(queryClient);
       expect(navigateToCallback).not.toHaveBeenCalled();
     }
+  });
+
+  it("blocks enrollment when session is failed and clears stale replacement confirmation and error across account/session switches", async () => {
+    // Failed session disables Connect computer and fires 0 POSTs.
+    {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/session", () =>
+        teamHubErrorResponse(401, "UNAUTHENTICATED", "Sign in required"),
+      );
+      const createEnrollment = serveEnrollment(runtime, () => ({
+        authorization_code: "c".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-1",
+        expires_at: "2026-07-30T12:00:00Z",
+      }));
+      renderStrictPage(runtime, vi.fn(), validConnectPath());
+      const connectButton = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() =>
+        expect(
+          runtime.server.requestsTo("GET", "/v0/session").length,
+        ).toBeGreaterThanOrEqual(1),
+      );
+      expect(connectButton).toBeDisabled();
+      fireEvent.click(connectButton);
+      expect(createEnrollment).not.toHaveBeenCalled();
+      cleanup();
+    }
+
+    // Account A hits INVALID_ENROLLMENT; switching to Account B clears confirmation and allows enrollment.
+    {
+      const runtime = createTestTeamHubRuntime();
+      let failFirst = true;
+      const createEnrollment = serveEnrollment(runtime, () => {
+        if (failFirst) {
+          failFirst = false;
+          return teamHubErrorResponse(
+            404,
+            "INVALID_ENROLLMENT",
+            "Enrollment belongs to another account",
+          );
+        }
+        return {
+          authorization_code: "e".repeat(43),
+          computer_id: "computer-existing",
+          enrollment_id: "enrollment-account-b",
+          expires_at: "2026-07-30T12:00:00Z",
+        };
+      });
+      const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      renderStrictPage(
+        runtime,
+        navigateToCallback,
+        `${validConnectPath()}&computer_id=computer-existing`,
+        false,
+        queryClient,
+      );
+
+      const reconnectButton = await screen.findByRole("button", {
+        name: "Reconnect computer",
+      });
+      await waitFor(() => expect(reconnectButton).toBeEnabled());
+      fireEvent.click(reconnectButton);
+
+      expect(
+        await screen.findByText("Confirm Local Computer replacement"),
+      ).toBeVisible();
+      expect(reconnectButton).toBeDisabled();
+
+      act(() => {
+        queryClient.setQueryData(teamHubSessionQueryKey, {
+          account_id: "account-b",
+          created_at: "2026-10-15T00:00:00Z",
+          expires_at: "2026-10-16T00:00:00Z",
+          id: "session-b",
+          identity: {
+            ...structuredClone(runtime.seed.identity),
+            account: {
+              ...structuredClone(runtime.seed.identity.account),
+              email: "account-b@example.com",
+              id: "account-b",
+            },
+          },
+        });
+      });
+
+      expect(await screen.findByText("account-b@example.com")).toBeVisible();
+      expect(
+        screen.queryByText("Confirm Local Computer replacement"),
+      ).toBeNull();
+      await waitFor(() => expect(reconnectButton).toBeEnabled());
+
+      fireEvent.click(reconnectButton);
+      await waitFor(() => expect(createEnrollment).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(navigateToCallback).toHaveBeenCalledOnce());
+    }
+  });
+
+  it("holds mutual exclusion across unsaved-documents logout confirmation and resolves updated returnTo when navigating from request A to B mid-logout", async () => {
+    // Part 1: Unsaved-documents confirmation blocks Connect computer until user clicks Stay.
+    {
+      const runtime = createTestTeamHubRuntime();
+      const unregister = registerOpenDocumentSession({
+        actorId: runtime.seed.identity.actors[0]!.id,
+        close: async () => undefined,
+        documentId: "unsaved-doc",
+        hasUnsavedChanges: () => true,
+      }).unregister;
+      try {
+        const createEnrollment = serveEnrollment(runtime, () => ({
+          authorization_code: "c".repeat(43),
+          computer_id: "computer-1",
+          enrollment_id: "enrollment-after-stay",
+          expires_at: "2026-07-30T12:00:00Z",
+        }));
+        const logout = vi.fn(() => undefined);
+        runtime.server.on("POST", "/v0/auth/logout", logout);
+        const navigateToCallback = vi.fn();
+        const queryClient = new QueryClient({
+          defaultOptions: { queries: { retry: false } },
+        });
+
+        render(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <MemoryRouter initialEntries={[validConnectPath()]}>
+                  <ConnectComputerPage
+                    navigateToCallback={navigateToCallback}
+                  />
+                  <LogoutConfirmationDialog />
+                </MemoryRouter>
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+
+        const switchButton = await screen.findByRole("button", {
+          name: "Use another account",
+        });
+        const connectButton = screen.getByRole("button", {
+          name: "Connect computer",
+        });
+        await waitFor(() => {
+          expect(switchButton).toBeEnabled();
+          expect(connectButton).toBeEnabled();
+        });
+
+        fireEvent.click(switchButton);
+        expect(
+          await screen.findByRole("dialog", { name: "Unsaved Document edits" }),
+        ).toBeVisible();
+        expect(connectButton).toBeDisabled();
+        fireEvent.click(connectButton);
+        expect(createEnrollment).not.toHaveBeenCalled();
+
+        // Canceling logout ("Stay") releases mutual exclusion so enrollment succeeds.
+        fireEvent.click(screen.getByRole("button", { name: "Stay" }));
+        await waitFor(() => expect(connectButton).toBeEnabled());
+        fireEvent.click(connectButton);
+        await waitFor(() => expect(createEnrollment).toHaveBeenCalledTimes(1));
+        expect(logout).not.toHaveBeenCalled();
+      } finally {
+        unregister();
+        await deleteRoomDocumentLocalCopies({
+          actorIds: [runtime.seed.identity.actors[0]!.id],
+          documentId: "unsaved-doc",
+        });
+        cleanup();
+      }
+    }
+
+    // Part 2: Navigating from request A to request B during in-flight logout redirects with B's return_to.
+    {
+      const runtime = createTestTeamHubRuntime();
+      let resolveLogout!: (value: unknown) => void;
+      runtime.server.on(
+        "POST",
+        "/v0/auth/logout",
+        () =>
+          new Promise((resolve) => {
+            resolveLogout = resolve;
+          }),
+      );
+      vi.spyOn(browserRoomMessageOutbox, "clearAccount").mockResolvedValue();
+      const routeA = validConnectPath("http://127.0.0.1:45123/callback");
+      const routeB = `/connect-computer?${new URLSearchParams({
+        code_challenge: "b".repeat(43),
+        display_name: "Second Mac",
+        redirect_uri: "http://127.0.0.1:45199/callback",
+        state: "z".repeat(43),
+      }).toString()}`;
+      let navigateRoute!: (to: string) => void;
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter initialEntries={[routeA]}>
+                <ConnectComputerPage navigateToCallback={vi.fn()} />
+                <LocationProbe />
+                <RouteNavigator onReady={(fn) => (navigateRoute = fn)} />
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+      const switchButton = await screen.findByRole("button", {
+        name: "Use another account",
+      });
+      await waitFor(() => expect(switchButton).toBeEnabled());
+      fireEvent.click(switchButton);
+      await waitFor(() => expect(resolveLogout).toBeDefined());
+
+      // Navigate to request B before logout completes.
+      act(() => {
+        navigateRoute(routeB);
+      });
+      expect(await screen.findByText("Connect Second Mac")).toBeVisible();
+
+      resolveLogout(undefined);
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent("/login"),
+      );
+      const loc = new URL(
+        screen.getByTestId("location").textContent ?? "",
+        "http://localhost",
+      );
+      expect(loc.pathname).toBe("/login");
+      expect(loc.searchParams.get("return_to")).toBe(routeB);
+    }
+  });
+
+  it("releases locks cleanly when mutation dispatch throws synchronously so retry succeeds", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const createEnrollment = serveEnrollment(runtime, () => ({
+      authorization_code: "f".repeat(43),
+      computer_id: "computer-1",
+      enrollment_id: "enrollment-after-throw",
+      expires_at: "2026-07-30T12:00:00Z",
+    }));
+    const navigateToCallback = vi.fn();
+    renderStrictPage(runtime, navigateToCallback, validConnectPath());
+
+    const connectButton = await screen.findByRole("button", {
+      name: "Connect computer",
+    });
+    await waitFor(() => expect(connectButton).toBeEnabled());
+
+    const originalBuild = MutationCache.prototype.build;
+    let threwOnce = false;
+    vi.spyOn(MutationCache.prototype, "build").mockImplementation(function (
+      this: MutationCache,
+      ...args
+    ) {
+      if (!threwOnce) {
+        threwOnce = true;
+        throw new Error("Simulated synchronous dispatch failure");
+      }
+      return originalBuild.apply(this, args);
+    });
+
+    const onWindowError = (event: ErrorEvent) => event.preventDefault();
+    window.addEventListener("error", onWindowError);
+    try {
+      fireEvent.click(connectButton);
+    } catch {
+      // Expected synchronous throw on first click.
+    } finally {
+      window.removeEventListener("error", onWindowError);
+    }
+    expect(threwOnce).toBe(true);
+    expect(createEnrollment).not.toHaveBeenCalled();
+
+    // Lock must have been released so the retry succeeds immediately.
+    fireEvent.click(connectButton);
+    await waitFor(() => expect(createEnrollment).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(navigateToCallback).toHaveBeenCalledOnce());
   });
 });
 
