@@ -54,7 +54,7 @@ type replyAuthorityPreparer func(
 	*store.Queries,
 	string,
 	[]string,
-) ([]store.ListCurrentRoomDocumentCommentReferenceActorsRow, error)
+) (string, []store.ListCurrentRoomDocumentCommentReferenceActorsRow, error)
 
 type CommentResult struct {
 	Comment Comment
@@ -131,11 +131,21 @@ func (s *CommentService) Reply(ctx context.Context, input ReplyInput) (CommentRe
 	return s.reply(ctx, replyMutationInput{
 		PrincipalID: input.AccountID, ThreadID: input.ThreadID, ParentCommentID: input.ParentCommentID,
 		Segments: input.Segments, DurableHead: input.DurableHead, CurrentContext: input.CurrentContext,
-	}, func(ctx context.Context, queries *store.Queries, documentID string, referenceActorIDs []string) ([]store.ListCurrentRoomDocumentCommentReferenceActorsRow, error) {
-		return prepareHumanAgentMentionReferences(
-			ctx, queries, documentID, input.CurrentContext,
+	}, func(ctx context.Context, queries *store.Queries, threadID string, referenceActorIDs []string) (string, []store.ListCurrentRoomDocumentCommentReferenceActorsRow, error) {
+		thread, err := queries.GetRoomDocumentCommentThreadForAccount(ctx, store.GetRoomDocumentCommentThreadForAccountParams{
+			AccountID: input.AccountID, ThreadID: threadID,
+		})
+		if err != nil {
+			return "", nil, err
+		}
+		referenceActors, err := prepareHumanAgentMentionReferences(
+			ctx, queries, thread.DocumentID, input.CurrentContext,
 			mentionPrincipal{Kind: "human", ID: input.AccountID}, referenceActorIDs,
 		)
+		if err != nil {
+			return "", nil, err
+		}
+		return thread.DocumentID, referenceActors, nil
 	}, func(ctx context.Context, queries *store.Queries, threadID string) (replyAuthority, error) {
 		record, err := queries.GetRoomDocumentCommentReplyAuthority(ctx, store.GetRoomDocumentCommentReplyAuthorityParams{
 			AccountID: input.AccountID, ThreadID: threadID,
@@ -190,22 +200,20 @@ func (s *CommentService) reply(
 		}
 		return replay, nil
 	}
+	var preflightDocumentID string
+	var referenceActors []store.ListCurrentRoomDocumentCommentReferenceActorsRow
+	if prepare != nil && len(referenceActorIDs) > 0 {
+		preflightDocumentID, referenceActors, err = prepare(ctx, queries, input.ThreadID, referenceActorIDs)
+		if err != nil {
+			return CommentResult{}, err
+		}
+	}
 	authority, err := resolve(ctx, queries, input.ThreadID)
 	if err != nil {
 		return CommentResult{}, err
 	}
-	var referenceActors []store.ListCurrentRoomDocumentCommentReferenceActorsRow
-	if prepare != nil {
-		referenceActors, err = prepare(ctx, queries, authority.DocumentID, referenceActorIDs)
-		if err != nil {
-			return CommentResult{}, err
-		}
-		if len(referenceActors) > 0 {
-			authority, err = resolve(ctx, queries, input.ThreadID)
-			if err != nil {
-				return CommentResult{}, err
-			}
-		}
+	if preflightDocumentID != "" && authority.DocumentID != preflightDocumentID {
+		return CommentResult{}, pgx.ErrNoRows
 	}
 	roomID, err := resolveMentionRoomID(ctx, tx, authority.TenantID, authority.DocumentID, authority.ActorID, input.CurrentContext)
 	if err != nil {
