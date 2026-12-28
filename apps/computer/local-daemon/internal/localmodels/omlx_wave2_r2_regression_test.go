@@ -2374,3 +2374,775 @@ func TestOMLXWave2DownloadPreDispatchCatalogValidation(t *testing.T) {
 		t.Fatalf("pre-dispatch rejected downloads must perform 0 Act/tool calls, saw: %s", calls)
 	}
 }
+
+func testNonAbsentStorageRow(id, engine, dir, fileName string, dedicated bool) map[string]any {
+	row := model(id, "idle")
+	row["engine"] = engine
+	primaryPath := filepath.Join(dir, fileName)
+	row["storage"] = map[string]any{
+		"dir":           dir,
+		"primary_path":  primaryPath,
+		"dedicated_dir": dedicated,
+		"disk_bytes":    128,
+		"files_present": true,
+		"files": []map[string]any{
+			{
+				"path":       primaryPath,
+				"role":       "other",
+				"size_bytes": 128,
+				"present":    true,
+			},
+		},
+	}
+	return row
+}
+
+// TestOMLXWave2R5UniqueTargetDirectoryOwnershipNonAbsentRows verifies R5 P1-1:
+// unique target directory ownership is proved across all catalog rows BOTH
+// before starting download AND right before atomic publish using real
+// non-absent catalog rows with populated storage.
+func TestOMLXWave2R5UniqueTargetDirectoryOwnershipNonAbsentRows(t *testing.T) {
+	t.Run("shared_dedicated_dir_between_two_non_absent_rows_fails_closed", func(t *testing.T) {
+		fake := newFakeTool(t)
+		modelsDir := filepath.Join(fake.tool.BaseDirectory, "models")
+		sharedDir := filepath.Join(modelsDir, "shared-dedicated")
+		if err := os.MkdirAll(sharedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		origPath := filepath.Join(sharedDir, "config.json")
+		if err := os.WriteFile(origPath, []byte("modelA-original"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rowA := testNonAbsentStorageRow("model-a:4bit", EngineOMLX, sharedDir, "config.json", true)
+		rowB := testNonAbsentStorageRow("model-b:4bit", EngineOMLX, sharedDir, "config.json", true)
+		fake.write("status.json", status(rowA, rowB))
+
+		lib := newLibrary(t, fake, &recorder{}, 10*time.Second)
+		handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+			Library:      lib,
+			HostPlatform: "darwin",
+			HostArch:     "arm64",
+		})
+
+		// Pre-download gate MUST fail closed with 400 and 0 tool download calls.
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPost,
+			"/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"model-b:4bit","selected_files":["config.json"]}`),
+		))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_selected_files") {
+			t.Fatalf("shared dedicated dir download expected 400 invalid_selected_files, got %d %s", rec.Code, rec.Body.String())
+		}
+		if calls := strings.Join(fake.calls(), "\n"); strings.Contains(calls, "download") {
+			t.Fatalf("shared dedicated dir collision must perform 0 download calls, saw: %s", calls)
+		}
+
+		// Publish-time gate MUST ALSO fail closed right before atomic rename!
+		stageDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(stageDir, "config.json"), []byte("modelB-overwrite"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snap := lib.Snapshot()
+		if _, _, err := CommitStagedSelectedDownloadFilesForModelWithSnapshot(stageDir, modelsDir, "model-b:4bit", catalogRowInSnapshot(snap, "model-b:4bit"), snap, []string{"config.json"}); !errors.Is(err, ErrInvalidSelectedDownloadFiles) {
+			t.Fatalf("publish-time shared dedicated dir err=%v, want ErrInvalidSelectedDownloadFiles", err)
+		}
+		if got, err := os.ReadFile(origPath); err != nil || string(got) != "modelA-original" {
+			t.Fatalf("existing config.json was modified: %q err=%v", string(got), err)
+		}
+	})
+
+	t.Run("row_b_claiming_row_a_canonical_dir_fails_closed", func(t *testing.T) {
+		fake := newFakeTool(t)
+		modelsDir := filepath.Join(fake.tool.BaseDirectory, "models")
+		canonA, err := CanonicalSelectiveDownloadModelSubdir("model-a:4bit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonADir := filepath.Join(modelsDir, canonA)
+		if err := os.MkdirAll(canonADir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		origPath := filepath.Join(canonADir, "config.json")
+		if err := os.WriteFile(origPath, []byte("rowA-canonical-original"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Row A uses canonical destination (non-dedicated storage); Row B explicitly claims Row A's canonical dir!
+		rowA := testNonAbsentStorageRow("model-a:4bit", EngineOMLX, modelsDir, "rowA-base.bin", false)
+		rowB := testNonAbsentStorageRow("model-b:4bit", EngineOMLX, canonADir, "config.json", true)
+		fake.write("status.json", status(rowA, rowB))
+
+		lib := newLibrary(t, fake, &recorder{}, 10*time.Second)
+		handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+			Library:      lib,
+			HostPlatform: "darwin",
+			HostArch:     "arm64",
+		})
+
+		// Both Row B (claiming Row A's canonical dir) and Row A (colliding with Row B's storage dir) MUST fail closed!
+		for _, targetID := range []string{"model-b:4bit", "model-a:4bit"} {
+			rec := httptest.NewRecorder()
+			body := fmt.Sprintf(`{"model_id":%q,"selected_files":["config.json"]}`, targetID)
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download", strings.NewReader(body)))
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_selected_files") {
+				t.Fatalf("canonical dir collision for %s expected 400 invalid_selected_files, got %d %s", targetID, rec.Code, rec.Body.String())
+			}
+		}
+		if calls := strings.Join(fake.calls(), "\n"); strings.Contains(calls, "download") {
+			t.Fatalf("canonical dir collision must perform 0 download calls, saw: %s", calls)
+		}
+		if got, err := os.ReadFile(origPath); err != nil || string(got) != "rowA-canonical-original" {
+			t.Fatalf("existing canonical config.json was modified: %q err=%v", string(got), err)
+		}
+	})
+
+	t.Run("isolated_non_absent_models_succeed_without_touching_each_other", func(t *testing.T) {
+		fake := newFakeTool(t)
+		modelsDir := filepath.Join(fake.tool.BaseDirectory, "models")
+		dirA := filepath.Join(modelsDir, "iso-model-a")
+		dirB := filepath.Join(modelsDir, "iso-model-b")
+		if err := os.MkdirAll(dirA, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dirB, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dirA, "keep-a.bin"), []byte("keep-a"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dirB, "keep-b.bin"), []byte("keep-b"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rowA := testNonAbsentStorageRow("iso-a:4bit", EngineOMLX, dirA, "keep-a.bin", true)
+		rowB := testNonAbsentStorageRow("iso-b:4bit", EngineOMLX, dirB, "keep-b.bin", true)
+		fake.write("status.json", status(rowA, rowB))
+
+		lib := newLibrary(t, fake, &recorder{}, 10*time.Second)
+		handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+			Library:      lib,
+			HostPlatform: "darwin",
+			HostArch:     "arm64",
+		})
+
+		fake.script("download", fakeScript{
+			AvailableFiles:    []string{"config.json"},
+			FileContentPrefix: "isoA:",
+			Lines: []fakeLine{
+				{Line: progressLine("iso-a:4bit", "download", 1, 1)},
+				{Line: resultLine("iso-a:4bit")},
+			},
+		})
+		recA := httptest.NewRecorder()
+		handler.ServeHTTP(recA, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"iso-a:4bit","selected_files":["config.json"]}`)))
+		if recA.Code != http.StatusOK {
+			t.Fatalf("isolated model A download status=%d body=%s", recA.Code, recA.Body.String())
+		}
+		waitFor(t, "iso-a config.json placed", func() bool {
+			_, err := os.Stat(filepath.Join(dirA, "config.json"))
+			return err == nil && lib.ActiveJobCount() == 0
+		})
+
+		fake.script("download", fakeScript{
+			AvailableFiles:    []string{"config.json"},
+			FileContentPrefix: "isoB:",
+			Lines: []fakeLine{
+				{Line: progressLine("iso-b:4bit", "download", 1, 1)},
+				{Line: resultLine("iso-b:4bit")},
+			},
+		})
+		recB := httptest.NewRecorder()
+		handler.ServeHTTP(recB, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"iso-b:4bit","selected_files":["config.json"]}`)))
+		if recB.Code != http.StatusOK {
+			t.Fatalf("isolated model B download status=%d body=%s", recB.Code, recB.Body.String())
+		}
+		waitFor(t, "iso-b config.json placed", func() bool {
+			_, err := os.Stat(filepath.Join(dirB, "config.json"))
+			return err == nil && lib.ActiveJobCount() == 0
+		})
+
+		if rawA, err := os.ReadFile(filepath.Join(dirA, "config.json")); err != nil || string(rawA) != "isoA:config.json" {
+			t.Fatalf("iso-a config.json = %q err=%v", string(rawA), err)
+		}
+		if rawB, err := os.ReadFile(filepath.Join(dirB, "config.json")); err != nil || string(rawB) != "isoB:config.json" {
+			t.Fatalf("iso-b config.json = %q err=%v", string(rawB), err)
+		}
+		if keepA, err := os.ReadFile(filepath.Join(dirA, "keep-a.bin")); err != nil || string(keepA) != "keep-a" {
+			t.Fatalf("iso-a keep-a.bin modified: %q err=%v", string(keepA), err)
+		}
+		if keepB, err := os.ReadFile(filepath.Join(dirB, "keep-b.bin")); err != nil || string(keepB) != "keep-b" {
+			t.Fatalf("iso-b keep-b.bin modified: %q err=%v", string(keepB), err)
+		}
+	})
+}
+
+// TestOMLXWave2R5StageRootExactCatalogValidationNoAliasesOrForeignSiblings
+// verifies R5 P1-2: cross-row sanitized aliases (qwen3-8b:4bit vs qwen3-8b-4bit)
+// and foreign siblings under the same HF owner namespace (mlx-community/other-model
+// alongside mlx-community/wanted-model) MUST both fail closed before any rename.
+func TestOMLXWave2R5StageRootExactCatalogValidationNoAliasesOrForeignSiblings(t *testing.T) {
+	t.Run("cross_row_colon_dash_alias_stage_rejected_without_overwrite", func(t *testing.T) {
+		fake := newFakeTool(t)
+		modelsDir := filepath.Join(fake.tool.BaseDirectory, "models")
+		dirColon := filepath.Join(modelsDir, "dir-colon-model")
+		dirDash := filepath.Join(modelsDir, "dir-dash-model")
+		if err := os.MkdirAll(dirColon, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dirDash, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		colonConfig := filepath.Join(dirColon, "config.json")
+		if err := os.WriteFile(colonConfig, []byte("original-colon-model"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dirDash, "config.json"), []byte("original-dash-model"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rowColon := testNonAbsentStorageRow("qwen3-8b:4bit", EngineOMLX, dirColon, "config.json", true)
+		rowDash := testNonAbsentStorageRow("qwen3-8b-4bit", EngineOMLX, dirDash, "config.json", true)
+		fake.write("status.json", status(rowColon, rowDash))
+		// Fake CLI stages under sibling ID qwen3-8b-4bit/ instead of qwen3-8b:4bit/!
+		fake.script("download", fakeScript{
+			AvailableFiles:    []string{"config.json"},
+			StageSubdir:       "qwen3-8b-4bit",
+			FileContentPrefix: "wrong-sibling:",
+			Lines: []fakeLine{
+				{Line: progressLine("qwen3-8b:4bit", "download", 1, 1)},
+				{Line: resultLine("qwen3-8b:4bit")},
+			},
+		})
+
+		lib := newLibrary(t, fake, &recorder{}, 10*time.Second)
+		snap := lib.Snapshot()
+
+		// 1. Direct commit check MUST fail closed.
+		stageDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(stageDir, "qwen3-8b-4bit"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stageDir, "qwen3-8b-4bit", "config.json"), []byte("poison"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := CommitStagedSelectedDownloadFilesForModelWithSnapshot(
+			stageDir, modelsDir, "qwen3-8b:4bit", catalogRowInSnapshot(snap, "qwen3-8b:4bit"), snap, []string{"config.json"},
+		); !errors.Is(err, ErrInvalidSelectedDownloadFiles) {
+			t.Fatalf("cross-row alias stage err=%v, want ErrInvalidSelectedDownloadFiles", err)
+		}
+
+		// 2. End-to-end production download MUST fail closed with DOWNLOAD_FAILED and preserve original file!
+		handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+			Library:      lib,
+			HostPlatform: "darwin",
+			HostArch:     "arm64",
+		})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"qwen3-8b:4bit","selected_files":["config.json"]}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("download start status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		waitFor(t, "alias-staged download failed closed", func() bool {
+			row := lib.catalogRowForModel("qwen3-8b:4bit")
+			return lib.ActiveJobCount() == 0 && row != nil && row.State == "failed" && row.Error != nil && row.Error.Code == "DOWNLOAD_FAILED"
+		})
+		if got, err := os.ReadFile(colonConfig); err != nil || string(got) != "original-colon-model" {
+			t.Fatalf("qwen3-8b:4bit config.json was overwritten by alias stage: %q err=%v", string(got), err)
+		}
+	})
+
+	t.Run("foreign_sibling_under_same_hf_owner_rejected_before_any_rename", func(t *testing.T) {
+		modelsDir := filepath.Join(t.TempDir(), "models")
+		wantedDir := filepath.Join(modelsDir, "wanted-dest")
+		if err := os.MkdirAll(wantedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wantedConfig := filepath.Join(wantedDir, "config.json")
+		if err := os.WriteFile(wantedConfig, []byte("original-wanted"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		wantedRow := &wire.LocalModel{
+			ID:        "wanted-model:4bit",
+			Engine:    EngineOMLX,
+			State:     "idle",
+			SourceURL: "https://huggingface.co/mlx-community/wanted-model",
+			Storage: &wire.LocalModelStorage{
+				Dir:          wantedDir,
+				PrimaryPath:  wantedConfig,
+				DedicatedDir: true,
+			},
+		}
+		snap := &wire.LocalModelsSnapshot{
+			Available: true,
+			Models:    []wire.LocalModel{*wantedRow},
+		}
+
+		// Stage contains BOTH mlx-community/wanted-model/config.json AND
+		// foreign sibling mlx-community/other-model/config.json under the same HF owner!
+		stageWithForeignSibling := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(stageWithForeignSibling, "mlx-community", "wanted-model"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(stageWithForeignSibling, "mlx-community", "other-model"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stageWithForeignSibling, "mlx-community", "wanted-model", "config.json"), []byte("new-wanted"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stageWithForeignSibling, "mlx-community", "other-model", "config.json"), []byte("foreign-sibling"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, _, err := CommitStagedSelectedDownloadFilesForModelWithSnapshot(
+			stageWithForeignSibling, modelsDir, wantedRow.ID, wantedRow, snap, []string{"config.json"},
+		); !errors.Is(err, ErrInvalidSelectedDownloadFiles) {
+			t.Fatalf("foreign sibling under same HF owner err=%v, want ErrInvalidSelectedDownloadFiles", err)
+		}
+		if got, err := os.ReadFile(wantedConfig); err != nil || string(got) != "original-wanted" {
+			t.Fatalf("foreign sibling stage modified existing config.json before failing: %q err=%v", string(got), err)
+		}
+
+		// Clean stage containing ONLY mlx-community/wanted-model/config.json MUST succeed!
+		stageClean := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(stageClean, "mlx-community", "wanted-model"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stageClean, "mlx-community", "wanted-model", "config.json"), []byte("clean-wanted"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		placed, _, err := CommitStagedSelectedDownloadFilesForModelWithSnapshot(
+			stageClean, modelsDir, wantedRow.ID, wantedRow, snap, []string{"config.json"},
+		)
+		if err != nil || placed != 1 {
+			t.Fatalf("clean HF repo stage placed=%d err=%v, want placed=1 err=nil", placed, err)
+		}
+		if got, err := os.ReadFile(wantedConfig); err != nil || string(got) != "clean-wanted" {
+			t.Fatalf("clean HF repo stage content=%q err=%v", string(got), err)
+		}
+	})
+}
+
+// TestOMLXWave2R5CoherentPostRefreshEligibilityAndColdRequests verifies R5 P2-1:
+// WITHOUT pre-refreshing, cold ambiguous duplicate oMLX producers, carried rows
+// after backend read failures, and mixed-owner catalogs (non-oMLX base row +
+// identically named oMLX backend row) are ALL rejected pre-dispatch with HTTP
+// 400 and ZERO Act/tool calls.
+func TestOMLXWave2R5CoherentPostRefreshEligibilityAndColdRequests(t *testing.T) {
+	newMockOMLX := func(modelID string, failRead *atomic.Bool) *OMLXBackend {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if failRead != nil && failRead.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"backend read failed"}`))
+				return
+			}
+			switch r.URL.Path {
+			case "/health":
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case "/admin/api/models":
+				_, _ = fmt.Fprintf(w, `{"models":[{"id":%q,"loaded":false,"context_length":32768}]}`, modelID)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		b, err := NewOMLXBackend(OMLXConfig{BaseURL: srv.URL, TotalMemoryBytes: 24 << 30})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	t.Run("cold_ambiguous_duplicate_omlx_producers_rejected_without_prerefresh", func(t *testing.T) {
+		b1 := newMockOMLX("cold-dup:4bit", nil)
+		b2 := newMockOMLX("cold-dup:4bit", nil)
+		fake := newFakeTool(t)
+		otherRow := model("other-base:4bit", "absent")
+		otherRow["engine"] = "llama.cpp"
+		fake.write("status.json", status(otherRow))
+
+		// Deliberately DO NOT call lib.Refresh before serving the HTTP request!
+		lib := New(Options{
+			Tool:              &fake.tool,
+			Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+			StateDirectory:    t.TempDir(),
+			Backends:          []LocalModelBackend{b1, b2},
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+		if lib.Snapshot() != nil {
+			t.Fatal("expected cold library snapshot == nil before first request")
+		}
+
+		handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+			Library:      lib,
+			HostPlatform: "darwin",
+			HostArch:     "arm64",
+		})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPost,
+			"/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"cold-dup:4bit","selected_files":["config.json"]}`),
+		))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "ambiguous_model_id") {
+			t.Fatalf("cold ambiguous oMLX request expected 400 ambiguous_model_id, got %d %s", rec.Code, rec.Body.String())
+		}
+		if calls := strings.Join(fake.calls(), "\n"); strings.Contains(calls, "download") {
+			t.Fatalf("cold ambiguous oMLX request must perform 0 download calls, saw: %s", calls)
+		}
+	})
+
+	t.Run("carried_row_after_backend_read_failure_rejected_predispatch", func(t *testing.T) {
+		var failRead atomic.Bool
+		b := newMockOMLX("carried-omlx:4bit", &failRead)
+		fake := newFakeTool(t)
+		baseRow := model("healthy-base:4bit", "absent")
+		baseRow["engine"] = "llama.cpp"
+		fake.write("status.json", status(baseRow))
+
+		lib := New(Options{
+			Tool:              &fake.tool,
+			Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+			StateDirectory:    t.TempDir(),
+			Backends:          []LocalModelBackend{b},
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+
+		// First refresh populates carried-omlx:4bit from healthy backend.
+		lib.Refresh(context.Background())
+		// Now fail backend read so Refresh preserves carried-omlx:4bit in carriedRows.
+		failRead.Store(true)
+		lib.Refresh(context.Background())
+		lib.mu.Lock()
+		isCarried := lib.carriedRows["carried-omlx:4bit"]
+		lib.mu.Unlock()
+		if !isCarried {
+			t.Fatal("expected carried-omlx:4bit to be marked carried after backend read failure")
+		}
+
+		handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+			Library:      lib,
+			HostPlatform: "darwin",
+			HostArch:     "arm64",
+		})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPost,
+			"/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"carried-omlx:4bit","selected_files":["config.json"]}`),
+		))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "model_stale_unavailable") {
+			t.Fatalf("carried row download expected 400 model_stale_unavailable, got %d %s", rec.Code, rec.Body.String())
+		}
+		if calls := strings.Join(fake.calls(), "\n"); strings.Contains(calls, "download") {
+			t.Fatalf("carried row download must perform 0 download calls, saw: %s", calls)
+		}
+	})
+
+	t.Run("cold_mixed_owner_non_omlx_base_and_omlx_backend_rejected_predispatch", func(t *testing.T) {
+		b := newMockOMLX("mixed-owner:4bit", nil)
+		fake := newFakeTool(t)
+		nonOMLXBase := model("mixed-owner:4bit", "absent")
+		nonOMLXBase["engine"] = "llama.cpp"
+		fake.write("status.json", status(nonOMLXBase))
+
+		// Cold request WITHOUT pre-refreshing!
+		lib := New(Options{
+			Tool:              &fake.tool,
+			Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+			StateDirectory:    t.TempDir(),
+			Backends:          []LocalModelBackend{b},
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+
+		handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+			Library:      lib,
+			HostPlatform: "darwin",
+			HostArch:     "arm64",
+		})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPost,
+			"/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"mixed-owner:4bit","selected_files":["config.json"]}`),
+		))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "ambiguous_model_id") {
+			t.Fatalf("cold mixed-owner download expected 400 ambiguous_model_id, got %d %s", rec.Code, rec.Body.String())
+		}
+		if calls := strings.Join(fake.calls(), "\n"); strings.Contains(calls, "download") {
+			t.Fatalf("mixed-owner download must perform 0 download calls, saw: %s", calls)
+		}
+	})
+}
+
+// TestOMLXWave2R5RecommendationCatalogIDMatchesFreshUniqueOMLXEligibility
+// verifies R5 P2-2: recommendations omit catalog_model_id whenever the only
+// matching row is generic MLX, llama.cpp, carried, ambiguous, or mixed-owner,
+// while populating catalog_model_id for a fresh unique oMLX row that succeeds
+// end-to-end on download.
+func TestOMLXWave2R5RecommendationCatalogIDMatchesFreshUniqueOMLXEligibility(t *testing.T) {
+	recPayload := `{
+		"chip": "Apple M4 Max",
+		"memory_gb": 64,
+		"recommendations": [
+			{"id": "mlx-community/MLX-Generic-8B", "name": "Generic MLX", "quantization": "4bit"},
+			{"id": "mlx-community/Llama-Only-8B", "name": "Llama Only", "quantization": "Q4_K_M"},
+			{"id": "llama-only:Q4_K_M", "name": "Exact Llama ID", "quantization": "Q4_K_M"},
+			{"id": "carried-rec:4bit", "name": "Carried Row", "quantization": "4bit"},
+			{"id": "ambig-rec:4bit", "name": "Ambiguous Row", "quantization": "4bit"},
+			{"id": "mixed-rec:4bit", "name": "Mixed Owner Row", "quantization": "4bit"},
+			{"id": "mlx-community/Fresh-OMLX-14B", "name": "Fresh oMLX", "quantization": "oQe", "selected_files": ["config.json"]}
+		]
+	}`
+
+	var failCarriedBackend atomic.Bool
+	// Primary oMLX backend serves /admin/api/hf/recommendations + ambig-rec:4bit + mixed-rec:4bit.
+	srvPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/admin/api/models":
+			_, _ = w.Write([]byte(`{"models":[{"id":"ambig-rec:4bit","loaded":false,"context_length":32768},{"id":"mixed-rec:4bit","loaded":false,"context_length":32768}]}`))
+		case "/admin/api/hf/recommendations":
+			_, _ = w.Write([]byte(recPayload))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srvPrimary.Close)
+
+	// Secondary oMLX backend also serves ambig-rec:4bit (creating ambiguity!).
+	srvSecond := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/admin/api/models":
+			_, _ = w.Write([]byte(`{"models":[{"id":"ambig-rec:4bit","loaded":false,"context_length":32768}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srvSecond.Close)
+
+	// Third oMLX backend serves carried-rec:4bit initially, then fails read so it becomes carried.
+	srvCarried := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if failCarriedBackend.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"read failed"}`))
+			return
+		}
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/admin/api/models":
+			_, _ = w.Write([]byte(`{"models":[{"id":"carried-rec:4bit","loaded":false,"context_length":32768}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srvCarried.Close)
+
+	bPrimary, err := NewOMLXBackend(OMLXConfig{BaseURL: srvPrimary.URL, TotalMemoryBytes: 64 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bSecond, err := NewOMLXBackend(OMLXConfig{BaseURL: srvSecond.URL, TotalMemoryBytes: 64 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bCarried, err := NewOMLXBackend(OMLXConfig{BaseURL: srvCarried.URL, TotalMemoryBytes: 64 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake := newFakeTool(t)
+	mlxRow := model("mlx-generic:4bit", "absent")
+	mlxRow["engine"] = EngineMLX
+	mlxRow["source_url"] = "https://huggingface.co/mlx-community/MLX-Generic-8B"
+
+	llamaRow := model("llama-only:Q4_K_M", "absent")
+	llamaRow["engine"] = "llama.cpp"
+	llamaRow["source_url"] = "https://huggingface.co/mlx-community/Llama-Only-8B"
+
+	mixedBase := model("mixed-rec:4bit", "absent")
+	mixedBase["engine"] = "llama.cpp"
+
+	freshOMLX := model("fresh-omlx:oQe", "absent")
+	freshOMLX["engine"] = EngineOMLX
+	freshOMLX["quant"] = "oQe"
+	freshOMLX["source_url"] = "https://huggingface.co/mlx-community/Fresh-OMLX-14B"
+
+	fake.write("status.json", status(mlxRow, llamaRow, mixedBase, freshOMLX))
+	fake.script("download", fakeScript{
+		AvailableFiles: []string{"config.json"},
+		Lines: []fakeLine{
+			{Line: progressLine("fresh-omlx:oQe", "download", 1, 1)},
+			{Line: resultLine("fresh-omlx:oQe")},
+		},
+	})
+
+	lib := New(Options{
+		Tool:              &fake.tool,
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		StateDirectory:    t.TempDir(),
+		Backends:          []LocalModelBackend{bPrimary, bSecond, bCarried},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+
+	lib.Refresh(context.Background())
+	failCarriedBackend.Store(true)
+	lib.Refresh(context.Background())
+
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		Library:      lib,
+		HostPlatform: "darwin",
+		HostArch:     "arm64",
+	})
+
+	recGet := httptest.NewRecorder()
+	handler.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/v1/local-models/omlx/hf-recommendations", nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("hf-recommendations status=%d body=%s", recGet.Code, recGet.Body.String())
+	}
+	var recEnv struct {
+		OK   bool                        `json:"ok"`
+		Data OMLXHFRecommendationsResult `json:"data"`
+	}
+	if err := json.Unmarshal(recGet.Body.Bytes(), &recEnv); err != nil {
+		t.Fatal(err)
+	}
+	if !recEnv.OK || !recEnv.Data.Supported || len(recEnv.Data.Recommendations) != 7 {
+		t.Fatalf("unexpected recommendations envelope: %+v", recEnv)
+	}
+
+	wantCatalogID := map[string]string{
+		"mlx-community/MLX-Generic-8B": "",
+		"mlx-community/Llama-Only-8B":  "",
+		"llama-only:Q4_K_M":            "",
+		"carried-rec:4bit":             "",
+		"ambig-rec:4bit":               "",
+		"mixed-rec:4bit":               "",
+		"mlx-community/Fresh-OMLX-14B": "fresh-omlx:oQe",
+	}
+	for _, item := range recEnv.Data.Recommendations {
+		want, ok := wantCatalogID[item.ID]
+		if !ok {
+			t.Fatalf("unexpected recommendation item ID %q", item.ID)
+		}
+		if item.CatalogModelID != want {
+			t.Fatalf("recommendation %q catalog_model_id=%q, want %q", item.ID, item.CatalogModelID, want)
+		}
+	}
+
+	// End-to-end download with the one eligible recommendation's catalog_model_id succeeds!
+	freshItem := recEnv.Data.Recommendations[6]
+	dlBody, _ := json.Marshal(OMLXSelectiveDownloadRequest{
+		ModelID:       freshItem.CatalogModelID,
+		SelectedFiles: freshItem.SelectedFiles,
+	})
+	recDL := httptest.NewRecorder()
+	handler.ServeHTTP(recDL, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download", bytes.NewReader(dlBody)))
+	if recDL.Code != http.StatusOK {
+		t.Fatalf("fresh eligible catalog_model_id download status=%d body=%s", recDL.Code, recDL.Body.String())
+	}
+	destDir, _, err := ResolveSelectiveDownloadModelDir(lib.ModelsDir(), freshItem.CatalogModelID, lib.catalogRowForModel(freshItem.CatalogModelID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "fresh eligible recommendation config.json placed", func() bool {
+		_, err := os.Stat(filepath.Join(destDir, "config.json"))
+		return err == nil && lib.ActiveJobCount() == 0
+	})
+}
+
+// TestOMLXWave2R5WireFilename256ByteBudgetNotPenalizedByModelPrefix verifies R5
+// P2-4: the public 256-byte filename limit is enforced ONCE on the normalized
+// wire relative filename, NOT on internal modelSubdir + "/" + filename.
+func TestOMLXWave2R5WireFilename256ByteBudgetNotPenalizedByModelPrefix(t *testing.T) {
+	fake := newFakeTool(t)
+	omlxRow := model("qwen3-8b:4bit", "absent")
+	omlxRow["engine"] = EngineOMLX
+	fake.write("status.json", status(omlxRow))
+
+	longValidName := strings.Repeat("x", 228) + ".safetensors" // 240 bytes (<= 256)
+	if len(longValidName) != 240 {
+		t.Fatalf("expected 240-byte filename, got %d", len(longValidName))
+	}
+	canonSubdir, err := CanonicalSelectiveDownloadModelSubdir("qwen3-8b:4bit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(canonSubdir)+1+len(longValidName) <= maxSelectedDownloadFileLen {
+		t.Fatalf("expected prefixed path length > %d to exercise R5 P2-4, got %d", maxSelectedDownloadFileLen, len(canonSubdir)+1+len(longValidName))
+	}
+
+	fake.script("download", fakeScript{
+		AvailableFiles: []string{longValidName},
+		Lines: []fakeLine{
+			{Line: progressLine("qwen3-8b:4bit", "download", 1, 1)},
+			{Line: resultLine("qwen3-8b:4bit")},
+		},
+	})
+
+	lib := newLibrary(t, fake, &recorder{}, 10*time.Second)
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		Library:      lib,
+		HostPlatform: "darwin",
+		HostArch:     "arm64",
+	})
+
+	// 1. Valid 240-byte basename MUST succeed with HTTP 200 and place file cleanly!
+	okBody, _ := json.Marshal(OMLXSelectiveDownloadRequest{
+		ModelID:       "qwen3-8b:4bit",
+		SelectedFiles: []string{longValidName},
+	})
+	recOK := httptest.NewRecorder()
+	handler.ServeHTTP(recOK, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download", bytes.NewReader(okBody)))
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("240-byte wire filename expected 200 OK, got %d %s", recOK.Code, recOK.Body.String())
+	}
+	destDir, _, err := ResolveSelectiveDownloadModelDir(lib.ModelsDir(), "qwen3-8b:4bit", lib.catalogRowForModel("qwen3-8b:4bit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "240-byte selected file committed", func() bool {
+		_, err := os.Stat(filepath.Join(destDir, longValidName))
+		return err == nil && lib.ActiveJobCount() == 0
+	})
+
+	// 2. 257-byte relative wire filename MUST still be rejected with HTTP 400!
+	tooLongName := strings.Repeat("a", 120) + "/" + strings.Repeat("b", 136) // 257 bytes
+	if len(tooLongName) != maxSelectedDownloadFileLen+1 {
+		t.Fatalf("expected 257-byte filename, got %d", len(tooLongName))
+	}
+	badBody, _ := json.Marshal(OMLXSelectiveDownloadRequest{
+		ModelID:       "qwen3-8b:4bit",
+		SelectedFiles: []string{tooLongName},
+	})
+	recBad := httptest.NewRecorder()
+	handler.ServeHTTP(recBad, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download", bytes.NewReader(badBody)))
+	if recBad.Code != http.StatusBadRequest || !strings.Contains(recBad.Body.String(), "invalid_selected_files") {
+		t.Fatalf("257-byte wire filename expected 400 invalid_selected_files, got %d %s", recBad.Code, recBad.Body.String())
+	}
+}

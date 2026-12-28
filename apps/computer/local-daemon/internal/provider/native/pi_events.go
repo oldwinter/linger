@@ -376,15 +376,34 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 			} else if nested, ok := ParseStructuredAPIError(event.ErrorMessage); ok {
 				diagnostic = nested
 			}
-		} else if diagnostic.StatusCode != nil && *diagnostic.StatusCode == 503 && allowlistedOMLXMetalOOMCode(diagnostic.Code, diagnostic.Type) == "" {
+		} else if diagnostic.StatusCode != nil && *diagnostic.StatusCode == 503 {
 			if nested, ok := ParseStructuredAPIError(event.ErrorMessage); ok {
-				if oomCode := allowlistedOMLXMetalOOMCode(nested.Code, nested.Type); oomCode != "" {
-					diagnostic.Code = oomCode
+				if nested.StatusCode != nil && *nested.StatusCode == 413 {
+					diagnostic.StatusCode = intPointer(413)
+				} else if nested.StatusCode != nil && *nested.StatusCode != 503 {
+					// Explicit outer non-503 status on errorMessage takes
+					// precedence over a conflicting diagnostic 503.
+					diagnostic.StatusCode = intPointer(*nested.StatusCode)
+				} else if allowlistedOMLXMetalOOMCode(diagnostic.Code, diagnostic.Type) == "" {
+					if oomCode := allowlistedOMLXMetalOOMCode(nested.Code, nested.Type); oomCode != "" {
+						diagnostic.Code = oomCode
+					}
 				}
 			}
 		}
-		if diagnostic.StatusCode == nil {
-			diagnostic.StatusCode = event.StatusCode
+		if event.StatusCode != nil {
+			switch {
+			case diagnostic.StatusCode == nil:
+				diagnostic.StatusCode = intPointer(*event.StatusCode)
+			case *diagnostic.StatusCode == 413:
+				// Preserve HTTP 413 context-overflow precedence.
+			case *event.StatusCode == 413:
+				diagnostic.StatusCode = intPointer(413)
+			case *event.StatusCode != 503 && *diagnostic.StatusCode == 503:
+				// Explicit outer retry-frame HTTP status (e.g. 500) must not be
+				// overridden by a conflicting nested or diagnostic 503.
+				diagnostic.StatusCode = intPointer(*event.StatusCode)
+			}
 		}
 		t.emit(Event{Kind: EventRetry, Diagnostics: retryDiagnostics(diagnostic), ObservedAt: observed})
 	case "auto_retry_end":
@@ -602,9 +621,21 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 				if errorDiagnostics.StatusCode == nil && diagDiag.StatusCode != nil {
 					errorDiagnostics.StatusCode = intPointer(*diagDiag.StatusCode)
 				}
-				if errorFailureCode == "model_service_error" &&
+				if diagDiag.StatusCode != nil && *diagDiag.StatusCode == 413 {
+					errorFailureCode = "context_too_long"
+					errorDiagnostics = RuntimeFailureDiagnostics{Code: "contextWindowExceeded", StatusCode: intPointer(413)}
+				} else if errorFailureCode == "model_service_error" &&
 					errorDiagnostics.StatusCode != nil && *errorDiagnostics.StatusCode == 503 &&
-					canonicalAllowlistedOMLXMetalOOMCode(errorDiagnostics.Code) == "" {
+					canonicalAllowlistedOMLXMetalOOMCode(errorDiagnostics.Code) != "" &&
+					diagDiag.StatusCode != nil && *diagDiag.StatusCode != 503 {
+					// Diagnostic transport status disagrees with 503; do not
+					// promote an inconsistent status to metal_oom.
+					apiErr.StatusCode = intPointer(*diagDiag.StatusCode)
+					errorFailureCode, errorDiagnostics = ClassifyStructuredAPIError(apiErr)
+				} else if errorFailureCode == "model_service_error" &&
+					errorDiagnostics.StatusCode != nil && *errorDiagnostics.StatusCode == 503 &&
+					canonicalAllowlistedOMLXMetalOOMCode(errorDiagnostics.Code) == "" &&
+					(diagErr.StatusCode == nil || *diagErr.StatusCode == 503) {
 					if oomCode := allowlistedOMLXMetalOOMCode(diagErr.Code, diagErr.Type); oomCode != "" {
 						errorDiagnostics.Code = oomCode
 					}
@@ -613,9 +644,11 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 				if errorDiagnostics.StatusCode != nil {
 					if diagErr.StatusCode == nil {
 						diagErr.StatusCode = intPointer(*errorDiagnostics.StatusCode)
-					} else if *errorDiagnostics.StatusCode != 503 && *diagErr.StatusCode == 503 && allowlistedOMLXMetalOOMCode(diagErr.Code, diagErr.Type) != "" {
-						// Outer transport HTTP status (e.g. 500) must not be
-						// overridden by a conflicting nested 503 diagnostic.
+					} else if *errorDiagnostics.StatusCode == 413 {
+						diagErr.StatusCode = intPointer(413)
+					} else if *errorDiagnostics.StatusCode != 503 && *diagErr.StatusCode == 503 {
+						// Explicit outer transport HTTP status (e.g. 500) must
+						// not be overridden by a conflicting diagnostic 503.
 						diagErr.StatusCode = intPointer(*errorDiagnostics.StatusCode)
 					}
 				}

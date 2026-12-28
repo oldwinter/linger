@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net/url"
 	"os"
@@ -325,6 +326,7 @@ type Library struct {
 	nextPresetGen         uint64
 	modelBackends         map[string]LocalModelBackend
 	ambiguousModelIDs     map[string]bool
+	mixedOwnerModelIDs    map[string]bool
 	selectiveCommitErrors map[string]*wire.LocalModelError
 	restoreCancels        map[uint64]context.CancelFunc
 	nextRestoreID         uint64
@@ -869,6 +871,118 @@ func (l *Library) IsAmbiguousModelID(modelID string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.ambiguousModelIDs != nil && l.ambiguousModelIDs[id]
+}
+
+// IsMixedOwnerModelID reports whether a base catalog row and a pluggable
+// backend claimed modelID with conflicting engine ownership (for example a
+// non-oMLX base row colliding with an identically named oMLX backend row).
+func (l *Library) IsMixedOwnerModelID(modelID string) bool {
+	if l == nil {
+		return false
+	}
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.mixedOwnerModelIDs != nil && l.mixedOwnerModelIDs[id]
+}
+
+// omlxCatalogEligibilityView captures a single coherent post-refresh snapshot
+// together with raw pre-collapse ambiguity, mixed-owner conflicts, carried
+// freshness markers, and backend producer ownership under one mutex hold.
+type omlxCatalogEligibilityView struct {
+	snap       *wire.LocalModelsSnapshot
+	ambiguous  map[string]bool
+	mixedOwner map[string]bool
+	carried    map[string]bool
+	backends   map[string]LocalModelBackend
+}
+
+func (l *Library) freshUniqueOMLXCatalogView(ctx context.Context) omlxCatalogEligibilityView {
+	if l == nil {
+		return omlxCatalogEligibilityView{}
+	}
+	if l.Snapshot() == nil {
+		l.Refresh(ctx)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var snapCopy *wire.LocalModelsSnapshot
+	if l.current != nil {
+		cloned := cloneSnapshot(*l.current)
+		snapCopy = &cloned
+	}
+	return omlxCatalogEligibilityView{
+		snap:       snapCopy,
+		ambiguous:  maps.Clone(l.ambiguousModelIDs),
+		mixedOwner: maps.Clone(l.mixedOwnerModelIDs),
+		carried:    maps.Clone(l.carriedRows),
+		backends:   maps.Clone(l.modelBackends),
+	}
+}
+
+func evaluateOMLXCatalogEligibility(view omlxCatalogEligibilityView, modelID string) (*wire.LocalModel, string, string) {
+	id := strings.TrimSpace(modelID)
+	if id == "" || view.snap == nil || !view.snap.Available {
+		return nil, "invalid_model_id", "Model identifier is not present in the local model catalog."
+	}
+	if view.ambiguous != nil && view.ambiguous[id] {
+		return nil, "ambiguous_model_id", "Model identifier is served by multiple local model entries."
+	}
+	if view.mixedOwner != nil && view.mixedOwner[id] {
+		return nil, "ambiguous_model_id", "Model identifier has conflicting engine ownership across local catalog sources."
+	}
+	if view.carried != nil && view.carried[id] {
+		return nil, "model_stale_unavailable", "Model catalog entry is stale after a local backend read failure."
+	}
+	var (
+		matched *wire.LocalModel
+		count   int
+	)
+	for i := range view.snap.Models {
+		if view.snap.Models[i].ID == id {
+			count++
+			if matched == nil {
+				copied := view.snap.Models[i]
+				matched = &copied
+			}
+		}
+	}
+	if count > 1 {
+		return nil, "ambiguous_model_id", "Model identifier is ambiguous across multiple local catalog entries."
+	}
+	if count == 0 || matched == nil {
+		return nil, "invalid_model_id", "Model identifier is not present in the local model catalog."
+	}
+	if view.backends != nil {
+		if producer := view.backends[id]; producer != nil {
+			if _, isOMLX := producer.(*OMLXBackend); !isOMLX {
+				return nil, "model_not_omlx", "Model identifier is owned by a non-oMLX engine."
+			}
+			if !isStrictOMLXEngine(matched.Engine) {
+				return nil, "ambiguous_model_id", "Model identifier has conflicting non-oMLX catalog metadata."
+			}
+			return matched, "", ""
+		}
+	}
+	if !isStrictOMLXEngine(matched.Engine) {
+		return nil, "model_not_omlx", "Model identifier is not an oMLX-owned catalog entry."
+	}
+	return matched, "", ""
+}
+
+// resolveFreshUniqueOMLXModel evaluates freshness, raw pre-collapse ambiguity,
+// mixed-owner conflicts, and exclusive oMLX ownership from a single coherent
+// post-refresh view of the library.
+func (l *Library) resolveFreshUniqueOMLXModel(ctx context.Context, modelID string) (*wire.LocalModel, *wire.LocalModelsSnapshot, string, string) {
+	if l == nil {
+		return nil, nil, "invalid_model_id", "Local model catalog is unavailable."
+	}
+	view := l.freshUniqueOMLXCatalogView(ctx)
+	row, errCode, errMsg := evaluateOMLXCatalogEligibility(view, modelID)
+	return row, view.snap, errCode, errMsg
 }
 
 func (l *Library) backendProducerForModel(modelID string) LocalModelBackend {
@@ -2862,17 +2976,34 @@ func (l *Library) mergeConfiguredBackends(
 		transientIDs[id] = true
 	}
 	if len(l.backends) == 0 {
-		l.mu.Lock()
-		l.modelBackends = nil
-		l.ambiguousModelIDs = nil
-		l.mu.Unlock()
-		l.recordProducerSignals(baseSnapshot, transientIDs, nil)
+		baseDupIDs := make(map[string]bool)
+		if baseSnapshot.Available {
+			seenBase := make(map[string]struct{}, len(baseSnapshot.Models))
+			for _, row := range baseSnapshot.Models {
+				if _, dup := seenBase[row.ID]; dup {
+					baseDupIDs[row.ID] = true
+				}
+				seenBase[row.ID] = struct{}{}
+			}
+		}
+		l.recordProducerSignalsWithOwnership(baseSnapshot, transientIDs, nil, nil, baseDupIDs, nil)
 		return baseSnapshot, baseSpecs, transientIDs
 	}
 	backendSnapshots := make([]wire.LocalModelsSnapshot, 0, len(l.backends))
 	backendSpecs := make([][]DirectPiModelSpec, 0, len(l.backends))
 	producerByID := make(map[string]LocalModelBackend)
 	ambiguousIDs := make(map[string]bool)
+	mixedOwnerIDs := make(map[string]bool)
+	baseRowsByID := make(map[string]wire.LocalModel, len(baseSnapshot.Models))
+	if baseSnapshot.Available {
+		for _, row := range baseSnapshot.Models {
+			if _, dup := baseRowsByID[row.ID]; dup {
+				ambiguousIDs[row.ID] = true
+				continue
+			}
+			baseRowsByID[row.ID] = row
+		}
+	}
 	recordProducer := func(id string, backend LocalModelBackend) {
 		if id == "" || backend == nil {
 			return
@@ -2881,6 +3012,22 @@ func (l *Library) mergeConfiguredBackends(
 			producerByID[id] = backend
 		} else if existing != backend {
 			ambiguousIDs[id] = true
+		}
+	}
+	checkMixedOwner := func(row wire.LocalModel, backend LocalModelBackend) {
+		if row.ID == "" || backend == nil {
+			return
+		}
+		_, backendIsOMLX := backend.(*OMLXBackend)
+		rowIsOMLX := isStrictOMLXEngine(row.Engine)
+		if backendIsOMLX != rowIsOMLX {
+			mixedOwnerIDs[row.ID] = true
+		}
+		if baseRow, hasBase := baseRowsByID[row.ID]; hasBase {
+			baseIsOMLX := isStrictOMLXEngine(baseRow.Engine)
+			if baseIsOMLX != backendIsOMLX || baseIsOMLX != rowIsOMLX {
+				mixedOwnerIDs[row.ID] = true
+			}
 		}
 	}
 	var failedBackends []LocalModelBackend
@@ -2896,8 +3043,14 @@ func (l *Library) mergeConfiguredBackends(
 				transientIDs[id] = true
 			}
 		}
+		seenInBackend := make(map[string]struct{}, len(snap.Models))
 		for _, row := range snap.Models {
+			if _, dup := seenInBackend[row.ID]; dup {
+				ambiguousIDs[row.ID] = true
+			}
+			seenInBackend[row.ID] = struct{}{}
 			recordProducer(row.ID, backend)
+			checkMixedOwner(row, backend)
 		}
 		backendSnapshots = append(backendSnapshots, snap)
 		backendSpecs = append(backendSpecs, specs)
@@ -2925,6 +3078,7 @@ func (l *Library) mergeConfiguredBackends(
 						continue
 					}
 					recordProducer(row.ID, backend)
+					checkMixedOwner(row, backend)
 					if _, exists := present[row.ID]; exists {
 						continue
 					}
@@ -2935,33 +3089,39 @@ func (l *Library) mergeConfiguredBackends(
 			}
 		}
 	}
-	l.mu.Lock()
-	l.modelBackends = producerByID
-	l.ambiguousModelIDs = ambiguousIDs
-	l.mu.Unlock()
-	l.recordProducerSignals(merged, transientIDs, preservedIDs)
+	l.recordProducerSignalsWithOwnership(merged, transientIDs, preservedIDs, producerByID, ambiguousIDs, mixedOwnerIDs)
 	return merged, specs, transientIDs
 }
 
-// recordProducerSignals updates per-model typed failure kinds and carried
-// (stale-preserved) row freshness from a merged snapshot. Fresh rows come
-// from the base snapshot or a successful backend snapshot this pass;
-// preserved rows (previous snapshot carried forward after a backend read
-// failure) are marked carried until a fresh successful read.
-func (l *Library) recordProducerSignals(merged wire.LocalModelsSnapshot, transientIDs map[string]bool, preservedIDs []string) {
+// recordProducerSignalsWithOwnership atomically updates per-model backend
+// ownership, pre-collapse ambiguity, mixed-owner conflict flags, typed failure
+// kinds, and carried (stale-preserved) row freshness under one mutex hold.
+func (l *Library) recordProducerSignalsWithOwnership(
+	merged wire.LocalModelsSnapshot,
+	transientIDs map[string]bool,
+	preservedIDs []string,
+	producerByID map[string]LocalModelBackend,
+	ambiguousIDs map[string]bool,
+	mixedOwnerIDs map[string]bool,
+) {
 	preserved := make(map[string]bool, len(preservedIDs))
 	for _, id := range preservedIDs {
 		preserved[id] = true
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.modelBackends = producerByID
+	l.ambiguousModelIDs = ambiguousIDs
+	l.mixedOwnerModelIDs = mixedOwnerIDs
 	if l.crashFailureKinds == nil {
 		l.crashFailureKinds = make(map[string]crashFailureKind)
 	}
 	if l.carriedRows == nil {
 		l.carriedRows = make(map[string]bool)
 	}
+	presentIDs := make(map[string]struct{}, len(merged.Models))
 	for _, row := range merged.Models {
+		presentIDs[row.ID] = struct{}{}
 		if preserved[row.ID] {
 			l.carriedRows[row.ID] = true
 		} else {
@@ -2978,6 +3138,11 @@ func (l *Library) recordProducerSignals(merged wire.LocalModelsSnapshot, transie
 			l.crashFailureKinds[row.ID] = kind
 		} else {
 			delete(l.crashFailureKinds, row.ID)
+		}
+	}
+	for id := range l.carriedRows {
+		if _, ok := presentIDs[id]; !ok {
+			delete(l.carriedRows, id)
 		}
 	}
 }
@@ -3360,21 +3525,15 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 		l.mu.Lock()
 		delete(l.selectiveCommitErrors, action.Model)
 		l.mu.Unlock()
+		var cleanedFiles []string
 		if len(action.SelectedFiles) > 0 {
-			cleanedFiles, filesErr := NormalizeOMLXActionSelectedFiles(action.SelectedFiles)
+			var filesErr error
+			cleanedFiles, filesErr = NormalizeOMLXActionSelectedFiles(action.SelectedFiles)
 			if filesErr != nil {
 				return &wire.LocalModelActionRefusal{
 					Code:   "INVALID_SELECTED_FILES",
 					Detail: "selected_files contains an invalid, duplicate, or disallowed relative filename",
 				}, true
-			}
-			if modelsDir := l.ModelsDir(); modelsDir != "" {
-				if _, targetErr := ValidateSelectedDownloadTargetsForModel(modelsDir, action.Model, l.catalogRowForModel(action.Model), cleanedFiles); targetErr != nil {
-					return &wire.LocalModelActionRefusal{
-						Code:   "INVALID_SELECTED_FILES",
-						Detail: "selected_files resolves outside the owning model weights directory or through a symlink",
-					}, true
-				}
 			}
 			action.SelectedFiles = cleanedFiles
 		}
@@ -3385,6 +3544,17 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 		if !known {
 			// Progress lines update the last snapshot; read one first.
 			l.Refresh(ctx)
+		}
+		if len(cleanedFiles) > 0 {
+			if modelsDir := l.ModelsDir(); modelsDir != "" {
+				snap := l.Snapshot()
+				if _, targetErr := ValidateSelectedDownloadTargetsForModelWithSnapshot(modelsDir, action.Model, catalogRowInSnapshot(snap, action.Model), snap, cleanedFiles); targetErr != nil {
+					return &wire.LocalModelActionRefusal{
+						Code:   "INVALID_SELECTED_FILES",
+						Detail: "selected_files resolves outside the owning model weights directory, collides with another model, or traverses a symlink",
+					}, true
+				}
+			}
 		}
 		return l.startJob(ctx, action, deadline)
 	case ActionLoad:
@@ -5101,10 +5271,11 @@ func (l *Library) startLibraryStreamWithFence(
 		if modelsDir == "" {
 			return nil, &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "selective download requires a configured weights directory"}
 		}
-		if _, targetErr := ValidateSelectedDownloadTargetsForModel(modelsDir, action.Model, l.catalogRowForModel(action.Model), action.SelectedFiles); targetErr != nil {
+		snap := l.Snapshot()
+		if _, targetErr := ValidateSelectedDownloadTargetsForModelWithSnapshot(modelsDir, action.Model, catalogRowInSnapshot(snap, action.Model), snap, action.SelectedFiles); targetErr != nil {
 			return nil, &wire.LocalModelActionRefusal{
 				Code:   "INVALID_SELECTED_FILES",
-				Detail: "selected_files resolves outside the owning model weights directory or through a symlink",
+				Detail: "selected_files resolves outside the owning model weights directory, collides with another model, or traverses a symlink",
 			}
 		}
 		stageDir, mkErr := os.MkdirTemp(tool.BaseDirectory, ".omlx-selective-stage-*")
@@ -5555,17 +5726,23 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	if action.Name == ActionDownload && len(action.SelectedFiles) > 0 && final != nil && final.Event == "result" {
 		weightsDir := l.ModelsDir()
 		var commitErr error
+		snap := l.Snapshot()
 		switch {
 		case weightsDir == "":
 			commitErr = fmt.Errorf("%w: weights directory unavailable for selective download commit", ErrInvalidSelectedDownloadFiles)
 		case tailRes.selectiveStageDir == "":
 			commitErr = fmt.Errorf("%w: private staging directory missing for selective download commit", ErrInvalidSelectedDownloadFiles)
+		case snap == nil:
+			commitErr = fmt.Errorf("%w: catalog snapshot unavailable for selective download ownership verification", ErrInvalidSelectedDownloadFiles)
+		case l.IsAmbiguousModelID(action.Model) || l.IsMixedOwnerModelID(action.Model):
+			commitErr = fmt.Errorf("%w: model %q has ambiguous or conflicting catalog ownership before commit", ErrInvalidSelectedDownloadFiles, action.Model)
 		default:
-			_, _, commitErr = CommitStagedSelectedDownloadFilesForModel(
+			_, _, commitErr = CommitStagedSelectedDownloadFilesForModelWithSnapshot(
 				filepath.Join(tailRes.selectiveStageDir, "models"),
 				weightsDir,
 				action.Model,
-				l.catalogRowForModel(action.Model),
+				catalogRowInSnapshot(snap, action.Model),
+				snap,
 				action.SelectedFiles,
 			)
 		}

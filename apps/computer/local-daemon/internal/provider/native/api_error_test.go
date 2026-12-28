@@ -693,5 +693,176 @@ func TestOMLXHTTP503MetalOOMRawPiEventsAndClassification(t *testing.T) {
 		if turnConflict.diagnostics.Code == "metal_oom" || turnConflict.diagnostics.StatusCode == nil || *turnConflict.diagnostics.StatusCode != 500 {
 			t.Fatalf("outer 500 message_end overridden by nested 503 diagnostic: fc=%q diag=%+v", turnConflict.failureCode, turnConflict.diagnostics)
 		}
+
+		// 9. R5 P2-3: JSON errorMessage with outer status=500 + nested status=503 metal_oom
+		// COMBINED WITH simultaneous provider diagnostic status=503 MUST preserve explicit
+		// status=500 and NEVER promote to model_service_error / metal_oom.
+		for _, tc := range []struct {
+			name        string
+			errMsg      string
+			diagnostics []any
+			wantFailure string
+		}{
+			{
+				name:   "json_outer_500_nested_503_oom_plus_status_only_503_diag",
+				errMsg: `{"status":500,"error":{"status":503,"code":"metal_oom"}}`,
+				diagnostics: []any{
+					map[string]any{
+						"type":    "provider_error",
+						"details": map[string]any{"status": 503},
+					},
+				},
+				wantFailure: "",
+			},
+			{
+				name:   "json_outer_500_nested_503_oom_plus_oom_503_diag",
+				errMsg: `{"status":500,"error":{"status":503,"code":"metal_oom"}}`,
+				diagnostics: []any{
+					map[string]any{
+						"type":    "provider_error",
+						"error":   map[string]any{"code": "metal_oom"},
+						"details": map[string]any{"status": 503},
+					},
+				},
+				wantFailure: "",
+			},
+			{
+				name:   "json_outer_500_service_unavailable_plus_oom_503_diag",
+				errMsg: `{"status":500,"error":{"code":"service_unavailable"}}`,
+				diagnostics: []any{
+					map[string]any{
+						"type":    "provider_error",
+						"error":   map[string]any{"code": "metal_oom"},
+						"details": map[string]any{"status": 503},
+					},
+				},
+				wantFailure: "model_service_error",
+			},
+			{
+				name:   "nested_503_oom_plus_conflicting_500_diag",
+				errMsg: `{"error":{"status":503,"code":"metal_oom"}}`,
+				diagnostics: []any{
+					map[string]any{
+						"type":    "provider_error",
+						"details": map[string]any{"status": 500},
+					},
+				},
+				wantFailure: "",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				turnCombined := newTestPiTurn(t)
+				msgCombined := parseMsg(map[string]any{
+					"role":         "assistant",
+					"model":        "omlx/qwen3-8b:4bit",
+					"stopReason":   "error",
+					"errorMessage": tc.errMsg,
+					"diagnostics":  tc.diagnostics,
+				})
+				turnCombined.applyMessageEnd(msgCombined, time.Unix(1_700_000_000, 0))
+				if turnCombined.failureCode != tc.wantFailure ||
+					turnCombined.diagnostics.Code != "" ||
+					turnCombined.diagnostics.StatusCode == nil ||
+					*turnCombined.diagnostics.StatusCode != 500 {
+					t.Fatalf("%s got failureCode=%q diag=%+v, want failureCode=%q code=\"\" status=500",
+						tc.name, turnCombined.failureCode, turnCombined.diagnostics, tc.wantFailure)
+				}
+			})
+		}
+
+		// 10. R5 P2-3: auto_retry_start with explicit event.statusCode=500 + diagnostic 503 metal_oom
+		// (and JSON outer 500 errorMessage + diagnostic 503) MUST preserve status=500 and NEVER promote.
+		for _, tc := range []struct {
+			name    string
+			payload map[string]any
+		}{
+			{
+				name: "retry_event_status_500_beats_diag_503_metal_oom",
+				payload: map[string]any{
+					"type":       "auto_retry_start",
+					"statusCode": 500,
+					"diagnostics": []any{
+						map[string]any{
+							"type":    "provider_error",
+							"error":   map[string]any{"code": "metal_oom"},
+							"details": map[string]any{"status": 503},
+						},
+					},
+				},
+			},
+			{
+				name: "retry_event_status_500_beats_errorMessage_503_metal_oom",
+				payload: map[string]any{
+					"type":         "auto_retry_start",
+					"statusCode":   500,
+					"errorMessage": `{"status":503,"error":{"code":"metal_oom"}}`,
+				},
+			},
+			{
+				name: "retry_json_outer_500_errorMessage_beats_diag_503",
+				payload: map[string]any{
+					"type":         "auto_retry_start",
+					"errorMessage": `{"status":500,"error":{"status":503,"code":"metal_oom"}}`,
+					"diagnostics": []any{
+						map[string]any{
+							"type":    "provider_error",
+							"error":   map[string]any{"code": "metal_oom"},
+							"details": map[string]any{"status": 503},
+						},
+					},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				turnR := newTestPiTurn(t)
+				raw, err := json.Marshal(tc.payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var frame piEventFrame
+				if err := json.Unmarshal(raw, &frame); err != nil {
+					t.Fatal(err)
+				}
+				turnR.apply(frame, time.Unix(1_700_000_000, 0))
+				select {
+				case ev := <-turnR.events:
+					if ev.Kind != EventRetry || ev.Diagnostics == nil ||
+						ev.Diagnostics.Code == "metal_oom" ||
+						ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != 500 {
+						t.Fatalf("%s emitted unexpected retry event: %+v diag=%+v", tc.name, ev, ev.Diagnostics)
+					}
+				default:
+					t.Fatalf("%s expected EventRetry", tc.name)
+				}
+			})
+		}
+
+		// 11. R5 P2-3: HTTP 413 precedence preserved on retry frame even with outer statusCode=500.
+		turn413 := newTestPiTurn(t)
+		raw413, _ := json.Marshal(map[string]any{
+			"type":       "auto_retry_start",
+			"statusCode": 500,
+			"diagnostics": []any{
+				map[string]any{
+					"type":    "provider_error",
+					"details": map[string]any{"status": 413},
+				},
+			},
+		})
+		var frame413 piEventFrame
+		if err := json.Unmarshal(raw413, &frame413); err != nil {
+			t.Fatal(err)
+		}
+		turn413.apply(frame413, time.Unix(1_700_000_000, 0))
+		select {
+		case ev := <-turn413.events:
+			if ev.Kind != EventRetry || ev.Diagnostics == nil ||
+				ev.Diagnostics.Code != "contextWindowExceeded" ||
+				ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != 413 {
+				t.Fatalf("413 precedence retry event = %+v diag=%+v", ev, ev.Diagnostics)
+			}
+		default:
+			t.Fatal("expected EventRetry for 413 precedence test")
+		}
 	})
 }

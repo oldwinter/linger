@@ -412,19 +412,54 @@ func normalizeHFRepoSlug(raw string) string {
 }
 
 // ResolveOMLXRecommendationCatalogModelIDs maps each HF recommendation item to
-// its canonical local catalog model ID (satisfying ValidModelID) using the
-// live catalog snapshot while preserving repo_id intact. Unmapped or ambiguous
-// recommendations keep CatalogModelID empty so callers never pass unvalidated
-// Hugging Face slugs directly to download endpoints.
+// its canonical local catalog model ID (satisfying ValidModelID) using only
+// strictly oMLX-owned catalog rows while preserving repo_id intact.
 func ResolveOMLXRecommendationCatalogModelIDs(res OMLXHFRecommendationsResult, snap *wire.LocalModelsSnapshot) OMLXHFRecommendationsResult {
-	if !res.Supported || len(res.Recommendations) == 0 || snap == nil || len(snap.Models) == 0 {
+	return ResolveOMLXRecommendationCatalogModelIDsWithFilter(res, snap, func(m wire.LocalModel) bool {
+		return isStrictOMLXEngine(m.Engine)
+	})
+}
+
+// ResolveOMLXRecommendationCatalogModelIDsWithFilter maps each HF recommendation
+// item to its canonical local catalog model ID using only rows that satisfy
+// eligible (which enforces fresh, non-carried, unique, exclusive oMLX ownership
+// matching POST /v1/local-models/omlx/download pre-dispatch validation).
+// Non-oMLX, carried, ambiguous, mixed-owner, or unmapped recommendations leave
+// CatalogModelID empty.
+func ResolveOMLXRecommendationCatalogModelIDsWithFilter(
+	res OMLXHFRecommendationsResult,
+	snap *wire.LocalModelsSnapshot,
+	eligible func(wire.LocalModel) bool,
+) OMLXHFRecommendationsResult {
+	if !res.Supported || len(res.Recommendations) == 0 {
 		return res
+	}
+	resolved := make([]OMLXHFRecommendationItem, len(res.Recommendations))
+	copy(resolved, res.Recommendations)
+	for i := range resolved {
+		resolved[i].CatalogModelID = ""
+	}
+	if snap == nil || !snap.Available || len(snap.Models) == 0 {
+		res.Recommendations = resolved
+		return res
+	}
+	if eligible == nil {
+		eligible = func(m wire.LocalModel) bool { return isStrictOMLXEngine(m.Engine) }
+	}
+	idCounts := make(map[string]int, len(snap.Models))
+	for _, m := range snap.Models {
+		if id := strings.TrimSpace(m.ID); id != "" {
+			idCounts[id]++
+		}
 	}
 	byExactID := make(map[string][]wire.LocalModel, len(snap.Models))
 	byRepo := make(map[string][]wire.LocalModel, len(snap.Models))
 	for _, m := range snap.Models {
 		id := strings.TrimSpace(m.ID)
-		if !ValidModelID(id) {
+		if !ValidModelID(id) || idCounts[id] != 1 {
+			continue
+		}
+		if !eligible(m) {
 			continue
 		}
 		byExactID[id] = append(byExactID[id], m)
@@ -434,11 +469,8 @@ func ResolveOMLXRecommendationCatalogModelIDs(res OMLXHFRecommendationsResult, s
 		}
 	}
 
-	resolved := make([]OMLXHFRecommendationItem, len(res.Recommendations))
-	copy(resolved, res.Recommendations)
 	for i := range resolved {
 		item := &resolved[i]
-		item.CatalogModelID = ""
 		if ValidModelID(item.ID) {
 			if exact := byExactID[item.ID]; len(exact) == 1 {
 				item.CatalogModelID = exact[0].ID
@@ -455,15 +487,6 @@ func ResolveOMLXRecommendationCatalogModelIDs(res OMLXHFRecommendationsResult, s
 		candidates := byRepo[strings.ToLower(slug)]
 		if len(candidates) == 0 {
 			continue
-		}
-		var omlxOnly []wire.LocalModel
-		for _, c := range candidates {
-			if isStrictOMLXEngine(c.Engine) {
-				omlxOnly = append(omlxOnly, c)
-			}
-		}
-		if len(omlxOnly) > 0 {
-			candidates = omlxOnly
 		}
 		if len(candidates) == 1 {
 			item.CatalogModelID = candidates[0].ID

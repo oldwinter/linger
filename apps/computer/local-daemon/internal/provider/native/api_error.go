@@ -178,8 +178,6 @@ func ParseStructuredAPIError(text string) (StructuredAPIError, bool) {
 	scanAPIErrorEnvelopes(rest, func(body apiErrorEnvelope) bool {
 		has413 := (statusCode != nil && *statusCode == 413) || apiErrorPayloadHasHTTPStatus(body.apiErrorPayload, 413)
 		outerBodyStatus := apiErrorPayloadHTTPStatus(body.apiErrorPayload)
-		hasConsistentOuter503 := (statusCode != nil && *statusCode == 503) ||
-			(statusCode == nil && outerBodyStatus != nil && *outerBodyStatus == 503)
 		if nested, ok := decodeAPIErrorObject(body.Error); ok {
 			if has413 || (nested.StatusCode != nil && *nested.StatusCode == 413) {
 				nested.StatusCode = intPointer(413)
@@ -191,9 +189,13 @@ func ParseStructuredAPIError(text string) (StructuredAPIError, bool) {
 			} else if outerBodyStatus != nil {
 				if *outerBodyStatus == 503 && allowlistedOMLXMetalOOMCode(nested.Code, nested.Type) != "" {
 					nested.StatusCode = intPointer(503)
-				} else if nested.StatusCode != nil && *nested.StatusCode == 503 && *outerBodyStatus != 503 {
-					// Outer JSON status disagrees with nested 503; do not promote.
-					nested.StatusCode = nil
+				} else if *outerBodyStatus >= 500 ||
+					allowlistedOMLXMetalOOMCode(nested.Code, nested.Type) != "" ||
+					(nested.StatusCode != nil && *nested.StatusCode == 503) {
+					// Preserve explicit outer HTTP status (e.g. 500) rather than
+					// clearing it to nil so downstream diagnostic merges cannot
+					// overwrite it with a conflicting diagnostic 503.
+					nested.StatusCode = intPointer(*outerBodyStatus)
 				}
 			}
 			parsed = nested
@@ -204,8 +206,8 @@ func ParseStructuredAPIError(text string) (StructuredAPIError, bool) {
 			effStatus := statusCode
 			if has413 {
 				effStatus = intPointer(413)
-			} else if effStatus == nil && hasConsistentOuter503 {
-				effStatus = intPointer(503)
+			} else if effStatus == nil && outerBodyStatus != nil {
+				effStatus = intPointer(*outerBodyStatus)
 			}
 			parsed = StructuredAPIError{Code: errCode, StatusCode: effStatus}
 			matched = true
@@ -216,8 +218,8 @@ func ParseStructuredAPIError(text string) (StructuredAPIError, bool) {
 				top.StatusCode = intPointer(413)
 			} else if statusCode != nil {
 				top.StatusCode = intPointer(*statusCode)
-			} else if hasConsistentOuter503 && allowlistedOMLXMetalOOMCode(top.Code, top.Type) != "" {
-				top.StatusCode = intPointer(503)
+			} else if outerBodyStatus != nil && (*outerBodyStatus >= 500 || allowlistedOMLXMetalOOMCode(top.Code, top.Type) != "") {
+				top.StatusCode = intPointer(*outerBodyStatus)
 			}
 			parsed = top
 			matched = true
@@ -289,8 +291,8 @@ func decodeAPIErrorData(raw json.RawMessage) (StructuredAPIError, bool) {
 	}
 	if out.StatusCode == nil || (top.StatusCode != nil && *top.StatusCode == 413) {
 		out.StatusCode = top.StatusCode
-	} else if top.StatusCode != nil && *top.StatusCode != 503 && *out.StatusCode == 503 && allowlistedOMLXMetalOOMCode(out.Code, out.Type) != "" {
-		// Conflicting outer transport status takes precedence over nested 503 for metal_oom.
+	} else if top.StatusCode != nil && *top.StatusCode != 503 && *out.StatusCode == 503 {
+		// Conflicting outer transport status (e.g. 500) takes precedence over nested 503.
 		out.StatusCode = top.StatusCode
 	}
 	if out.Code == "" && out.Type == "" && out.StatusCode == nil {

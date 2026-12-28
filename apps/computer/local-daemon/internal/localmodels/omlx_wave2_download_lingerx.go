@@ -184,17 +184,12 @@ func ResolveSelectiveDownloadModelDir(weightsDir, modelID string, row *wire.Loca
 	}
 
 	if row != nil && row.Storage != nil && row.Storage.DedicatedDir && strings.TrimSpace(row.Storage.Dir) != "" {
-		rawDir := filepath.Clean(strings.TrimSpace(row.Storage.Dir))
-		if filepath.IsAbs(rawDir) {
-			rel, relErr := filepath.Rel(cleanWeights, rawDir)
-			if relErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
-				posixRel := filepath.ToSlash(rel)
-				if validRel, vErr := ValidateSelectedDownloadFiles([]string{posixRel}); vErr == nil && len(validRel) == 1 {
-					if err := verifyRelativeSubdirNoSymlinks(cleanWeights, validRel[0]); err != nil {
-						return "", "", err
-					}
-					return filepath.Join(cleanWeights, filepath.FromSlash(validRel[0])), validRel[0], nil
+		if posixRel, inside, _ := relativePathUnderWeights(cleanWeights, row.Storage.Dir); inside && posixRel != "" {
+			if validRel, vErr := ValidateSelectedDownloadFiles([]string{posixRel}); vErr == nil && len(validRel) == 1 {
+				if err := verifyRelativeSubdirNoSymlinks(cleanWeights, validRel[0]); err != nil {
+					return "", "", err
 				}
+				return filepath.Join(cleanWeights, filepath.FromSlash(validRel[0])), validRel[0], nil
 			}
 		}
 	}
@@ -207,6 +202,127 @@ func ResolveSelectiveDownloadModelDir(weightsDir, modelID string, row *wire.Loca
 		return "", "", err
 	}
 	return filepath.Join(cleanWeights, filepath.FromSlash(subdir)), subdir, nil
+}
+
+func relativePathUnderWeights(cleanWeights, rawPath string) (posixRel string, inside bool, sameAsRoot bool) {
+	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
+	if cleaned == "" || !filepath.IsAbs(cleaned) {
+		return "", false, false
+	}
+	checkRel := func(base, target string) (string, bool, bool) {
+		rel, err := filepath.Rel(base, target)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return "", false, false
+		}
+		if rel == "." {
+			return "", false, true
+		}
+		norm := path.Clean(filepath.ToSlash(rel))
+		if norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+			return "", false, false
+		}
+		return norm, true, false
+	}
+	if rel, ok, same := checkRel(cleanWeights, cleaned); ok || same {
+		return rel, ok, same
+	}
+	evalWeights, err1 := filepath.EvalSymlinks(cleanWeights)
+	evalTarget, err2 := filepath.EvalSymlinks(cleaned)
+	if err1 == nil && err2 == nil {
+		return checkRel(filepath.Clean(evalWeights), filepath.Clean(evalTarget))
+	}
+	return "", false, false
+}
+
+func selectiveRelPathsOverlap(a, b string) bool {
+	na := strings.ToLower(strings.Trim(path.Clean(strings.TrimSpace(a)), "/"))
+	nb := strings.ToLower(strings.Trim(path.Clean(strings.TrimSpace(b)), "/"))
+	if na == "" || na == "." || nb == "" || nb == "." {
+		return false
+	}
+	return na == nb || strings.HasPrefix(na, nb+"/") || strings.HasPrefix(nb, na+"/")
+}
+
+// ValidateUniqueModelDestinationInSnapshot resolves modelID's owning
+// destination directory inside weightsDir and proves that no other distinct
+// catalog row in snap owns, shares, contains, or nests inside that directory
+// (checking both explicit storage paths and canonical per-model destinations).
+func ValidateUniqueModelDestinationInSnapshot(
+	weightsDir string,
+	modelID string,
+	row *wire.LocalModel,
+	snap *wire.LocalModelsSnapshot,
+) (destDir string, relSubdir string, err error) {
+	id := strings.TrimSpace(modelID)
+	if snap != nil {
+		var (
+			matched *wire.LocalModel
+			count   int
+		)
+		for i := range snap.Models {
+			if strings.TrimSpace(snap.Models[i].ID) == id {
+				count++
+				if matched == nil {
+					copied := snap.Models[i]
+					matched = &copied
+				}
+			}
+		}
+		if count > 1 {
+			return "", "", fmt.Errorf("%w: ambiguous duplicate catalog entries for %q", ErrInvalidSelectedDownloadFiles, id)
+		}
+		if row == nil && matched != nil {
+			row = matched
+		}
+	}
+	destDir, relSubdir, err = ResolveSelectiveDownloadModelDir(weightsDir, id, row)
+	if err != nil {
+		return "", "", err
+	}
+	if snap == nil {
+		return destDir, relSubdir, nil
+	}
+	cleanWeights := filepath.Clean(strings.TrimSpace(weightsDir))
+	for _, other := range snap.Models {
+		otherID := strings.TrimSpace(other.ID)
+		if otherID == "" || otherID == id {
+			continue
+		}
+		if otherCanon, canonErr := CanonicalSelectiveDownloadModelSubdir(otherID); canonErr == nil {
+			if selectiveRelPathsOverlap(relSubdir, otherCanon) {
+				return "", "", fmt.Errorf("%w: destination directory collides with canonical directory of model %q", ErrInvalidSelectedDownloadFiles, otherID)
+			}
+		}
+		if other.Storage == nil {
+			continue
+		}
+		if rawDir := strings.TrimSpace(other.Storage.Dir); rawDir != "" {
+			otherRel, inside, sameAsRoot := relativePathUnderWeights(cleanWeights, rawDir)
+			if sameAsRoot && other.Storage.DedicatedDir {
+				return "", "", fmt.Errorf("%w: another catalog model %q claims entire weights directory", ErrInvalidSelectedDownloadFiles, otherID)
+			}
+			if inside && otherRel != "" && selectiveRelPathsOverlap(relSubdir, otherRel) {
+				return "", "", fmt.Errorf("%w: destination directory collides with storage directory of model %q", ErrInvalidSelectedDownloadFiles, otherID)
+			}
+		}
+		if rawPrimary := strings.TrimSpace(other.Storage.PrimaryPath); rawPrimary != "" {
+			if otherFileRel, inside, _ := relativePathUnderWeights(cleanWeights, rawPrimary); inside && otherFileRel != "" {
+				if selectiveRelPathsOverlap(relSubdir, otherFileRel) {
+					return "", "", fmt.Errorf("%w: destination directory collides with primary storage path of model %q", ErrInvalidSelectedDownloadFiles, otherID)
+				}
+			}
+		}
+		for _, f := range other.Storage.Files {
+			if rawFile := strings.TrimSpace(f.Path); rawFile != "" {
+				if otherFileRel, inside, _ := relativePathUnderWeights(cleanWeights, rawFile); inside && otherFileRel != "" {
+					if selectiveRelPathsOverlap(relSubdir, otherFileRel) {
+						return "", "", fmt.Errorf("%w: destination directory collides with storage file of model %q", ErrInvalidSelectedDownloadFiles, otherID)
+					}
+				}
+			}
+		}
+	}
+	return destDir, relSubdir, nil
 }
 
 func verifyRelativeSubdirNoSymlinks(cleanWeights, relSubdir string) error {
@@ -230,22 +346,33 @@ func verifyRelativeSubdirNoSymlinks(cleanWeights, relSubdir string) error {
 // ValidateSelectedDownloadTargetsForModel validates every selected relative
 // path inside modelID's owning destination directory under weightsDir.
 func ValidateSelectedDownloadTargetsForModel(weightsDir, modelID string, row *wire.LocalModel, selected []string) (string, error) {
-	destDir, relSubdir, err := ResolveSelectiveDownloadModelDir(weightsDir, modelID, row)
+	return ValidateSelectedDownloadTargetsForModelWithSnapshot(weightsDir, modelID, row, nil, selected)
+}
+
+// ValidateSelectedDownloadTargetsForModelWithSnapshot validates every selected
+// relative wire path ONCE against the public 256-byte filename limit (never
+// penalizing the wire filename with the internal model directory prefix),
+// proves unique destination directory ownership across snap, and enforces
+// containment and symlink safety inside the resolved destination directory.
+func ValidateSelectedDownloadTargetsForModelWithSnapshot(
+	weightsDir string,
+	modelID string,
+	row *wire.LocalModel,
+	snap *wire.LocalModelsSnapshot,
+	selected []string,
+) (string, error) {
+	validSelected, err := ValidateSelectedDownloadFiles(selected)
 	if err != nil {
 		return "", err
 	}
-	validSelected, err := ValidateSelectedDownloadFiles(selected)
+	destDir, _, err := ValidateUniqueModelDestinationInSnapshot(weightsDir, modelID, row, snap)
 	if err != nil {
 		return "", err
 	}
 	if len(validSelected) == 0 {
 		return destDir, nil
 	}
-	prefixed := make([]string, len(validSelected))
-	for i, rel := range validSelected {
-		prefixed[i] = relSubdir + "/" + rel
-	}
-	if err := ValidateSelectedDownloadTargetsInDir(weightsDir, prefixed); err != nil {
+	if err := ValidateSelectedDownloadTargetsInDir(destDir, validSelected); err != nil {
 		return "", err
 	}
 	return destDir, nil
@@ -386,43 +513,101 @@ func NormalizeOMLXActionSelectedFiles(files []string) ([]string, error) {
 
 const maxSelectiveStageWalkDepth = 8
 
-func allowedSelectiveStagePrefixes(modelID, relSubdir string, row *wire.LocalModel) map[string]struct{} {
-	prefixes := make(map[string]struct{}, 8)
-	add := func(p string) {
-		p = strings.Trim(strings.TrimSpace(p), "/")
-		if p != "" {
-			prefixes[p] = struct{}{}
+func allowedSelectiveStagePrefixes(
+	cleanWeights string,
+	modelID string,
+	relSubdir string,
+	row *wire.LocalModel,
+	snap *wire.LocalModelsSnapshot,
+) map[string]struct{} {
+	prefixes := make(map[string]struct{}, 6)
+	add := func(dst map[string]struct{}, p string) {
+		p = strings.Trim(path.Clean(strings.TrimSpace(p)), "/")
+		if p != "" && p != "." && p != ".." && !strings.HasPrefix(p, "../") {
+			dst[p] = struct{}{}
 		}
 	}
-	add(relSubdir)
-	add(modelID)
-	if strings.Contains(modelID, ":") {
-		add(strings.ReplaceAll(modelID, ":", "_"))
-		add(strings.ReplaceAll(modelID, ":", "-"))
-	}
+	// Only exact catalog-backed roots are accepted; never synthesize cross-row
+	// aliases such as ":" -> "-" or ":" -> "_" that can match another valid ID.
+	add(prefixes, relSubdir)
+	add(prefixes, modelID)
 	if row != nil {
 		if slug := normalizeHFRepoSlug(row.SourceURL); slug != "" {
-			add(slug)
+			add(prefixes, slug)
 			if owner, repo, ok := strings.Cut(slug, "/"); ok {
-				add(repo)
-				add("models--" + owner + "--" + repo)
+				add(prefixes, repo)
+				add(prefixes, "models--"+owner+"--"+repo)
 			}
+		}
+	}
+	if snap == nil {
+		return prefixes
+	}
+	// Exclude any prefix claimed by any other distinct catalog row.
+	foreignLower := make(map[string]struct{}, len(snap.Models)*4)
+	addForeign := func(p string) {
+		p = strings.Trim(path.Clean(strings.TrimSpace(p)), "/")
+		if p != "" && p != "." && p != ".." && !strings.HasPrefix(p, "../") {
+			foreignLower[strings.ToLower(p)] = struct{}{}
+		}
+	}
+	id := strings.TrimSpace(modelID)
+	for _, other := range snap.Models {
+		otherID := strings.TrimSpace(other.ID)
+		if otherID == "" || otherID == id {
+			continue
+		}
+		addForeign(otherID)
+		if otherCanon, err := CanonicalSelectiveDownloadModelSubdir(otherID); err == nil {
+			addForeign(otherCanon)
+		}
+		if other.Storage != nil && strings.TrimSpace(other.Storage.Dir) != "" {
+			if otherRel, inside, _ := relativePathUnderWeights(cleanWeights, other.Storage.Dir); inside && otherRel != "" {
+				addForeign(otherRel)
+			}
+		}
+		if otherSlug := normalizeHFRepoSlug(other.SourceURL); otherSlug != "" {
+			addForeign(otherSlug)
+			if owner, repo, ok := strings.Cut(otherSlug, "/"); ok {
+				addForeign(repo)
+				addForeign("models--" + owner + "--" + repo)
+			}
+		}
+	}
+	for p := range prefixes {
+		if _, claimedByOther := foreignLower[strings.ToLower(p)]; claimedByOther {
+			delete(prefixes, p)
 		}
 	}
 	return prefixes
 }
 
-// CommitStagedSelectedDownloadFilesForModel verifies a complete 1-to-1 regular
-// file manifest for every requested file inside stageModelsDir under a unique
-// owning stage root for modelID, rejects any foreign or ambiguous staged root
-// and any symlink/non-regular entry, and atomically places ONLY the requested
-// files into modelID's dedicated destination directory inside weightsDir
-// without touching or overwriting any other model's files.
+// CommitStagedSelectedDownloadFilesForModel verifies and atomically commits
+// staged selective download files without a full catalog snapshot (standalone
+// helper; production Library paths call CommitStagedSelectedDownloadFilesForModelWithSnapshot).
 func CommitStagedSelectedDownloadFilesForModel(
 	stageModelsDir string,
 	weightsDir string,
 	modelID string,
 	row *wire.LocalModel,
+	selected []string,
+) (int, string, error) {
+	return CommitStagedSelectedDownloadFilesForModelWithSnapshot(stageModelsDir, weightsDir, modelID, row, nil, selected)
+}
+
+// CommitStagedSelectedDownloadFilesForModelWithSnapshot proves unique target
+// directory ownership across snap, verifies a complete 1-to-1 regular file
+// manifest for every requested file inside stageModelsDir under a single
+// catalog-backed owning stage root for modelID, rejects ANY foreign file or
+// sibling directory (including under the same Hugging Face owner namespace)
+// and ANY symlink/non-regular entry before touching destination weights, and
+// atomically places ONLY the requested files into modelID's owning destination.
+func CommitStagedSelectedDownloadFilesForModelWithSnapshot(
+	stageModelsDir string,
+	weightsDir string,
+	modelID string,
+	row *wire.LocalModel,
+	snap *wire.LocalModelsSnapshot,
 	selected []string,
 ) (int, string, error) {
 	validSelected, err := ValidateSelectedDownloadFiles(selected)
@@ -432,13 +617,14 @@ func CommitStagedSelectedDownloadFilesForModel(
 	if len(validSelected) == 0 {
 		return 0, "", fmt.Errorf("%w: selected_files must not be empty for staged commit", ErrInvalidSelectedDownloadFiles)
 	}
-	destDir, relSubdir, err := ResolveSelectiveDownloadModelDir(weightsDir, modelID, row)
+	destDir, relSubdir, err := ValidateUniqueModelDestinationInSnapshot(weightsDir, modelID, row, snap)
 	if err != nil {
 		return 0, "", err
 	}
-	if _, err := ValidateSelectedDownloadTargetsForModel(weightsDir, modelID, row, validSelected); err != nil {
+	if err := ValidateSelectedDownloadTargetsInDir(destDir, validSelected); err != nil {
 		return 0, "", err
 	}
+	cleanWeights := filepath.Clean(strings.TrimSpace(weightsDir))
 	cleanStage := filepath.Clean(strings.TrimSpace(stageModelsDir))
 	if cleanStage == "" || cleanStage == "." {
 		return 0, "", fmt.Errorf("%w: selective download stage directory is required", ErrInvalidSelectedDownloadFiles)
@@ -451,23 +637,19 @@ func CommitStagedSelectedDownloadFilesForModel(
 		return 0, "", fmt.Errorf("%w: selective download stage directory is invalid or a symlink", ErrInvalidSelectedDownloadFiles)
 	}
 
+	if row == nil && snap != nil {
+		row = catalogRowInSnapshot(snap, modelID)
+	}
 	allow := make(map[string]struct{}, len(validSelected))
-	selectedNestedDirs := make(map[string]struct{})
+	allowedFlatDirs := make(map[string]struct{})
 	for _, rel := range validSelected {
 		allow[rel] = struct{}{}
-		if first, _, hasSlash := strings.Cut(rel, "/"); hasSlash && first != "" {
-			selectedNestedDirs[first] = struct{}{}
+		parts := strings.Split(rel, "/")
+		for i := 1; i < len(parts); i++ {
+			allowedFlatDirs[strings.Join(parts[:i], "/")] = struct{}{}
 		}
 	}
-	owningPrefixes := allowedSelectiveStagePrefixes(modelID, relSubdir, row)
-	owningTopSegments := make(map[string]struct{}, len(owningPrefixes))
-	for p := range owningPrefixes {
-		if first, _, hasSlash := strings.Cut(p, "/"); hasSlash {
-			owningTopSegments[first] = struct{}{}
-		} else {
-			owningTopSegments[p] = struct{}{}
-		}
-	}
+	owningPrefixes := allowedSelectiveStagePrefixes(cleanWeights, modelID, relSubdir, row, snap)
 
 	type stagedMatch struct {
 		srcAbs  string
@@ -476,35 +658,10 @@ func CommitStagedSelectedDownloadFilesForModel(
 	}
 	matchedByRel := make(map[string]stagedMatch, len(validSelected))
 	matchedRoots := make(map[string]struct{})
-
-	// Inspect top-level stage entries first to reject any foreign model
-	// subdirectory immediately (unless it is a declared nested path component
-	// of selected_files or belongs to the owning model's allowed prefixes).
-	topEntries, readTopErr := os.ReadDir(cleanStage)
-	if readTopErr != nil {
-		return 0, "", fmt.Errorf("%w: cannot read selective download stage directory", ErrInvalidSelectedDownloadFiles)
-	}
-	for _, te := range topEntries {
-		name := te.Name()
-		if name == "" || name == "." || name == ".." || strings.Contains(name, "..") {
-			return 0, "", fmt.Errorf("%w: invalid entry inside selective download stage", ErrInvalidSelectedDownloadFiles)
-		}
-		childAbs := filepath.Join(cleanStage, name)
-		childInfo, lstatErr := os.Lstat(childAbs)
-		if lstatErr != nil {
-			return 0, "", fmt.Errorf("%w: cannot inspect staged entry", ErrInvalidSelectedDownloadFiles)
-		}
-		if childInfo.Mode()&os.ModeSymlink != 0 {
-			return 0, "", fmt.Errorf("%w: symlink refused inside selective download stage", ErrInvalidSelectedDownloadFiles)
-		}
-		if childInfo.IsDir() {
-			_, isOwnTop := owningTopSegments[name]
-			_, isSelectedNested := selectedNestedDirs[name]
-			if !isOwnTop && !isSelectedNested {
-				return 0, "", fmt.Errorf("%w: foreign model subdirectory %q refused inside selective download stage", ErrInvalidSelectedDownloadFiles, name)
-			}
-		}
-	}
+	var (
+		allFiles []string
+		allDirs  []string
+	)
 
 	recordMatch := func(rootKey, rel, absPath string) error {
 		if prev, dup := matchedByRel[rel]; dup {
@@ -549,6 +706,7 @@ func CommitStagedSelectedDownloadFilesForModel(
 				if _, isTarget := allow[childRel]; isTarget {
 					return fmt.Errorf("%w: staged path %q is a directory, expected regular file", ErrInvalidSelectedDownloadFiles, childRel)
 				}
+				allDirs = append(allDirs, childRel)
 				if err := walkStage(childAbs, childRel, depth+1); err != nil {
 					return err
 				}
@@ -557,14 +715,14 @@ func CommitStagedSelectedDownloadFilesForModel(
 			if !childInfo.Mode().IsRegular() {
 				return fmt.Errorf("%w: non-regular staged file %q refused", ErrInvalidSelectedDownloadFiles, childRel)
 			}
+			allFiles = append(allFiles, childRel)
 			if _, ok := allow[childRel]; ok {
 				if err := recordMatch("", childRel, childAbs); err != nil {
 					return err
 				}
-				continue
 			}
-			// Match owning model subdirectory prefixes (e.g. <relSubdir>/<rel>,
-			// <modelID>/<rel>, or verified <owner>/<repo>/<rel>).
+			// Match exact catalog-backed owning model subdirectory prefixes
+			// (e.g. <relSubdir>/<rel>, <modelID>/<rel>, or verified <owner>/<repo>/<rel>).
 			for prefix := range owningPrefixes {
 				withSlash := prefix + "/"
 				if strings.HasPrefix(childRel, withSlash) {
@@ -573,7 +731,6 @@ func CommitStagedSelectedDownloadFilesForModel(
 						if err := recordMatch(prefix, rest, childAbs); err != nil {
 							return err
 						}
-						break
 					}
 				}
 			}
@@ -589,6 +746,53 @@ func CommitStagedSelectedDownloadFilesForModel(
 	for _, rel := range validSelected {
 		if _, ok := matchedByRel[rel]; !ok {
 			return 0, "", fmt.Errorf("%w: missing requested staged file %q", ErrInvalidSelectedDownloadFiles, rel)
+		}
+	}
+	if len(matchedRoots) != 1 {
+		return 0, "", fmt.Errorf("%w: selective download stage did not resolve to a unique owning root", ErrInvalidSelectedDownloadFiles)
+	}
+	var uniqueRoot string
+	for r := range matchedRoots {
+		uniqueRoot = r
+	}
+
+	// Full stage root confinement proof BEFORE touching any destination file:
+	// reject ANY foreign file or sibling directory anywhere in stageModelsDir,
+	// including foreign sibling repositories under the same HF owner namespace.
+	if uniqueRoot == "" {
+		for _, d := range allDirs {
+			if _, ok := allowedFlatDirs[d]; !ok {
+				return 0, "", fmt.Errorf("%w: foreign subdirectory %q refused inside flat selective download stage", ErrInvalidSelectedDownloadFiles, d)
+			}
+		}
+		for _, f := range allFiles {
+			if strings.Contains(f, "/") {
+				parent := path.Dir(f)
+				if _, ok := allowedFlatDirs[parent]; !ok {
+					return 0, "", fmt.Errorf("%w: foreign nested file %q refused inside flat selective download stage", ErrInvalidSelectedDownloadFiles, f)
+				}
+			}
+		}
+	} else {
+		rootAncestors := make(map[string]struct{})
+		parts := strings.Split(uniqueRoot, "/")
+		for i := 1; i < len(parts); i++ {
+			rootAncestors[strings.Join(parts[:i], "/")] = struct{}{}
+		}
+		rootWithSlash := uniqueRoot + "/"
+		for _, d := range allDirs {
+			if d == uniqueRoot || strings.HasPrefix(d, rootWithSlash) {
+				continue
+			}
+			if _, isAnc := rootAncestors[d]; isAnc {
+				continue
+			}
+			return 0, "", fmt.Errorf("%w: foreign directory %q outside owning stage root %q", ErrInvalidSelectedDownloadFiles, d, uniqueRoot)
+		}
+		for _, f := range allFiles {
+			if !strings.HasPrefix(f, rootWithSlash) {
+				return 0, "", fmt.Errorf("%w: foreign file %q outside owning stage root %q", ErrInvalidSelectedDownloadFiles, f, uniqueRoot)
+			}
 		}
 	}
 
@@ -611,4 +815,25 @@ func CommitStagedSelectedDownloadFilesForModel(
 		placed++
 	}
 	return placed, destDir, nil
+}
+
+func catalogRowInSnapshot(snap *wire.LocalModelsSnapshot, modelID string) *wire.LocalModel {
+	if snap == nil {
+		return nil
+	}
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		return nil
+	}
+	var matched *wire.LocalModel
+	for i := range snap.Models {
+		if snap.Models[i].ID == id {
+			if matched != nil {
+				return nil
+			}
+			copied := snap.Models[i]
+			matched = &copied
+		}
+	}
+	return matched
 }

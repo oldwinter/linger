@@ -2,7 +2,6 @@ package localmodels
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -137,7 +136,7 @@ func resolveOMLXWave2ModelOwner(opts OMLXWave2HTTPOptions, modelID string) (*OML
 	if id == "" {
 		return nil, OMLXDegradeReasonNotRunning
 	}
-	if opts.Library.IsAmbiguousModelID(id) {
+	if opts.Library.IsAmbiguousModelID(id) || opts.Library.IsMixedOwnerModelID(id) {
 		return nil, OMLXDegradeReasonAmbiguousModelOwner
 	}
 
@@ -267,7 +266,11 @@ func handleOMLXHFRecommendations(w http.ResponseWriter, r *http.Request, opts OM
 		return
 	}
 	if opts.Library != nil && res.Supported {
-		res = ResolveOMLXRecommendationCatalogModelIDs(res, opts.Library.Snapshot())
+		view := opts.Library.freshUniqueOMLXCatalogView(r.Context())
+		res = ResolveOMLXRecommendationCatalogModelIDsWithFilter(res, view.snap, func(m wire.LocalModel) bool {
+			_, errCode, _ := evaluateOMLXCatalogEligibility(view, m.ID)
+			return errCode == ""
+		})
 	}
 	writeLocalModelsControlOK(w, res)
 }
@@ -574,7 +577,7 @@ func handleOMLXSelectiveDownload(w http.ResponseWriter, r *http.Request, opts OM
 		writeLocalModelsControlError(w, http.StatusServiceUnavailable, "library_unavailable", "Local model library is unavailable on this computer.")
 		return
 	}
-	catalogRow, errCode, errMsg := resolveOMLXDownloadCatalogRow(r.Context(), opts.Library, modelID)
+	catalogRow, catalogSnap, errCode, errMsg := opts.Library.resolveFreshUniqueOMLXModel(r.Context(), modelID)
 	if errCode != "" {
 		writeLocalModelsControlError(w, http.StatusBadRequest, errCode, errMsg)
 		return
@@ -582,9 +585,9 @@ func handleOMLXSelectiveDownload(w http.ResponseWriter, r *http.Request, opts OM
 	modelsDir := opts.Library.ModelsDir()
 	destDir := modelsDir
 	if modelsDir != "" && len(validFiles) > 0 {
-		resolvedDir, targetErr := ValidateSelectedDownloadTargetsForModel(modelsDir, modelID, catalogRow, validFiles)
+		resolvedDir, targetErr := ValidateSelectedDownloadTargetsForModelWithSnapshot(modelsDir, modelID, catalogRow, catalogSnap, validFiles)
 		if targetErr != nil {
-			writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_selected_files", "selected_files resolves outside the owning model weights directory or through a symlink.")
+			writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_selected_files", "selected_files resolves outside the owning model weights directory, collides with another model, or traverses a symlink.")
 			return
 		}
 		destDir = resolvedDir
@@ -636,52 +639,4 @@ func handleOMLXSelectiveDownload(w http.ResponseWriter, r *http.Request, opts OM
 		SelectedFiles: validFiles,
 		WeightsDir:    destDir,
 	})
-}
-
-// resolveOMLXDownloadCatalogRow verifies pre-dispatch that modelID uniquely
-// matches an oMLX-eligible entry in the live local model catalog before Act.
-func resolveOMLXDownloadCatalogRow(ctx context.Context, lib *Library, modelID string) (*wire.LocalModel, string, string) {
-	if lib == nil {
-		return nil, "invalid_model_id", "Local model catalog is unavailable."
-	}
-	if lib.IsAmbiguousModelID(modelID) {
-		return nil, "ambiguous_model_id", "Model identifier is served by multiple local model entries."
-	}
-	snap := lib.Snapshot()
-	if snap == nil {
-		lib.Refresh(ctx)
-		snap = lib.Snapshot()
-	}
-	if snap == nil {
-		return nil, "invalid_model_id", "Model identifier is not present in the local model catalog."
-	}
-	var (
-		matched *wire.LocalModel
-		count   int
-	)
-	for i := range snap.Models {
-		if snap.Models[i].ID == modelID {
-			count++
-			if matched == nil {
-				copied := snap.Models[i]
-				matched = &copied
-			}
-		}
-	}
-	if count > 1 {
-		return nil, "ambiguous_model_id", "Model identifier is ambiguous across multiple local catalog entries."
-	}
-	if count == 0 || matched == nil {
-		return nil, "invalid_model_id", "Model identifier is not present in the local model catalog."
-	}
-	if producer := lib.backendProducerForModel(modelID); producer != nil {
-		if _, isOMLX := producer.(*OMLXBackend); !isOMLX {
-			return nil, "model_not_omlx", "Model identifier is owned by a non-oMLX engine."
-		}
-		return matched, "", ""
-	}
-	if !isStrictOMLXEngine(matched.Engine) {
-		return nil, "model_not_omlx", "Model identifier is not an oMLX-owned catalog entry."
-	}
-	return matched, "", ""
 }
