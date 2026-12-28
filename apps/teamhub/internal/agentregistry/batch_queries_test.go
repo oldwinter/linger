@@ -111,6 +111,7 @@ func (db *batchTestFakeDB) Query(_ context.Context, sql string, args ...any) (pg
 				c.RuntimeInventory, c.WorkspaceGrants, c.RuntimeDiagnostics, c.LastSeenAt, c.RemovedAt,
 				c.CreatedAt, c.UpdatedAt, c.DaemonID, c.DaemonPublicKey, c.DaemonIdentityVersion,
 				c.Platform, c.DaemonVersion, c.RecommendedVersion, c.OwnerTenantID, c.OwnerActorID,
+				c.PluginInventory,
 			})
 		}
 		return &batchTestRows{values: rows}, nil
