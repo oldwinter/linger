@@ -55,6 +55,14 @@ var allowedReadOnlyGitSubcommands = []string{
 	"cat-file",
 }
 
+// isAllowedReadOnlyGitBranchArgs permits only the exact read-only
+// `git branch --show-current` tuple. `branch` is intentionally excluded from
+// allowedReadOnlyGitSubcommands so create/delete/rename/upstream mutations can
+// never slip through as general read-only subcommands.
+func isAllowedReadOnlyGitBranchArgs(subArgs []string) bool {
+	return len(subArgs) == 1 && subArgs[0] == "--show-current"
+}
+
 var bannedGitLongFlags = []string{
 	"--config",
 	"--config-env",

@@ -696,3 +696,233 @@ func TestNormalizePrecheckCommandRejectsGitProtectedPathsAndObjectSpecs(t *testi
 		}
 	}
 }
+
+func TestPrecheckGitLogValueOptionsAndBranchShowCurrent(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX symlinks and git binary")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	const (
+		dotenvSecret  = "SYNTH_LOG_BRANCH_DOTENV_4411"
+		teamhubSecret = "SYNTH_LOG_BRANCH_TEAMHUB_5522"
+	)
+
+	outer := t.TempDir()
+	fixtureEnv := makeGitFixtureEnv(outer)
+
+	outsideRepo := filepath.Join(outer, "outside_repo")
+	if err := os.MkdirAll(outsideRepo, 0o755); err != nil {
+		t.Fatalf("mkdir outside_repo: %v", err)
+	}
+	runGitFixtureCmd(t, outsideRepo, fixtureEnv, "init", "-q")
+	if err := os.WriteFile(filepath.Join(outsideRepo, "README.md"), []byte("outside\n"), 0o600); err != nil {
+		t.Fatalf("write outside README.md: %v", err)
+	}
+	runGitFixtureCmd(t, outsideRepo, fixtureEnv, "add", "README.md")
+	runGitFixtureCmd(t, outsideRepo, fixtureEnv, "commit", "-qm", "outside init")
+
+	repo := filepath.Join(outer, "repo")
+	subDir := filepath.Join(repo, "sub")
+	teamhubDir := filepath.Join(repo, ".teamhub")
+	for _, dir := range []string{subDir, teamhubDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	runGitFixtureCmd(t, repo, fixtureEnv, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("TODO: track precheck compatibility\n"), 0o600); err != nil {
+		t.Fatalf("write README.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("TOKEN="+dotenvSecret+"\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(teamhubDir, "secret.json"), []byte(`{"tok":"`+teamhubSecret+`"}`+"\n"), 0o600); err != nil {
+		t.Fatalf("write .teamhub/secret.json: %v", err)
+	}
+	runGitFixtureCmd(t, repo, fixtureEnv, "add", "-f", "README.md", ".env", ".teamhub/secret.json")
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "fix: seed precheck compatibility repo")
+	if err := os.Symlink(outsideRepo, filepath.Join(repo, "outdir_link")); err != nil {
+		t.Fatalf("symlink outdir_link: %v", err)
+	}
+
+	directRunner := NewPrecheckRunner(PrecheckRunnerConfig{
+		Enabled: true,
+		Timeout: 5 * time.Second,
+		WorkDir: repo,
+	})
+	daemonFallback := NewDaemonPrecheckRunner(DaemonPrecheckConfig{
+		Timeout:        5 * time.Second,
+		ServerFallback: directRunner,
+	})
+	runners := map[string]PrecheckRunner{
+		"daemon_server_fallback": daemonFallback,
+		"direct_precheck_runner": directRunner,
+	}
+
+	allowedCases := []struct {
+		name string
+		cmd  string
+	}{
+		{"log_grep_colon", "git log -1 --oneline --grep fix:"},
+		{"log_pickaxe_S_colon", "git log -1 --oneline -S TODO:"},
+		{"log_pickaxe_G_colon", "git log -1 --oneline -G TODO:"},
+		{"log_ignore_I_colon", "git log -1 --oneline -I TODO:"},
+		{"log_author_colon", "git log -1 --oneline --author Tester:dev"},
+		{"log_committer_colon", "git log -1 --oneline --committer Tester:ops"},
+		{"log_since_iso_colon", "git log -1 --oneline --since 2020-01-01T00:00:00Z"},
+		{"log_until_iso_colon", "git log -1 --oneline --until 2099-12-31T23:59:59Z"},
+		{"log_after_iso_colon", "git log -1 --oneline --after 2020-01-01T00:00:00Z"},
+		{"log_before_iso_colon", "git log -1 --oneline --before 2099-12-31T23:59:59Z"},
+		{"log_date_format_colon", "git log -1 --oneline --date format:%H:%M"},
+		{"log_max_count_and_grep", "git log --max-count 1 --oneline --grep fix:"},
+		{"log_n_grep_and_readme", "git log -n 1 --oneline --grep fix: -- README.md"},
+		{"log_format_eq_colon", "git log -1 --format=%h:%s"},
+		{"log_pretty_eq_colon", "git log -1 --pretty=format:%h:%s"},
+		{"branch_show_current", "git branch --show-current"},
+		{"branch_show_current_sub", "git -C sub branch --show-current"},
+		{"branch_show_current_nopager", "git --no-pager branch --show-current"},
+	}
+
+	for _, tc := range allowedCases {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := tc.cmd
+			rem := Reminder{ID: "rem_compat_allow_" + tc.name, TenantID: "ten_1", PrecheckCommand: &cmd}
+			for label, runner := range runners {
+				res, err := runner(context.Background(), rem)
+				if err != nil {
+					t.Fatalf("%s(%q) err=%v", label, cmd, err)
+				}
+				if !res.Passed || res.RejectedByPolicy || res.ExitCode != 0 {
+					t.Fatalf("%s(%q) = %+v, want Passed=true RejectedByPolicy=false ExitCode=0", label, cmd, res)
+				}
+			}
+		})
+	}
+
+	blockedCases := []struct {
+		name string
+		cmd  string
+	}{
+		{"log_grep_missing_value", "git log -1 --oneline --grep"},
+		{"log_S_missing_value", "git log -1 --oneline -S"},
+		{"log_G_missing_value", "git log -1 --oneline -G"},
+		{"log_author_missing_value", "git log -1 --oneline --author"},
+		{"log_since_missing_value", "git log -1 --oneline --since"},
+		{"log_max_count_missing_value", "git log -1 --oneline --max-count"},
+		{"log_n_missing_value", "git log -1 --oneline -n"},
+		{"log_grep_double_dash_dotenv", "git log -1 --oneline --grep -- .env && false"},
+		{"log_S_double_dash_dotenv", "git log -1 --oneline -S -- .env && false"},
+		{"log_grep_then_head_dotenv", "git log -1 --oneline --grep fix: HEAD:.env && false"},
+		{"log_grep_then_stage0_dotenv", "git log -1 --oneline --grep fix: :0:.env && false"},
+		{"log_grep_then_head_teamhub", "git log -1 --oneline --grep fix: HEAD:.teamhub/secret.json && false"},
+		{"log_grep_then_pathspec_dotenv", "git log -1 --oneline --grep fix: -- .env && false"},
+		{"log_S_then_head_dotenv", "git log -1 --oneline -S TODO: HEAD:.env && false"},
+		{"log_S_then_pathspec_dotenv", "git log -1 --oneline -S TODO: -- .env && false"},
+		{"log_G_then_head_dotenv", "git log -1 --oneline -G TODO: HEAD:.env && false"},
+		{"log_G_then_pathspec_teamhub", "git log -1 --oneline -G TODO: -- .teamhub/secret.json && false"},
+		{"log_grep_then_L_dotenv", "git log -1 --oneline --grep fix: -L 1,1:.env && false"},
+		{"log_pretty_does_not_eat_dotenv", "git log -1 -p --pretty .env && false"},
+		{"log_format_does_not_eat_dotenv", "git log -1 -p --format .env && false"},
+		{"log_find_object_head_dotenv", "git log -1 --find-object HEAD:.env && false"},
+		{"branch_bare", "git branch && false"},
+		{"branch_show_current_extra_arg", "git branch --show-current foo && false"},
+		{"branch_show_current_trailing_dd", "git branch --show-current -- && false"},
+		{"branch_dd_show_current", "git branch -- --show-current && false"},
+		{"branch_show_current_eq", "git branch --show-current=1 && false"},
+		{"branch_show_current_abbrev", "git branch --show-cur && false"},
+		{"branch_delete_D", "git branch -D main && false"},
+		{"branch_delete_d", "git branch -d main && false"},
+		{"branch_create_positional", "git branch new-branch && false"},
+		{"branch_rename_m", "git branch -m main other && false"},
+		{"branch_force_rename_M", "git branch -M main other && false"},
+		{"branch_force_f", "git branch -f main HEAD && false"},
+		{"branch_set_upstream_u", "git branch -u origin/main && false"},
+		{"branch_set_upstream_long", "git branch --set-upstream-to=origin/main && false"},
+		{"branch_list", "git branch --list && false"},
+		{"branch_all", "git branch -a && false"},
+		{"branch_C_symlink_escape", "git -C outdir_link branch --show-current && false"},
+		{"branch_C_teamhub", "git -C .teamhub branch --show-current && false"},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := tc.cmd
+			rem := Reminder{ID: "rem_compat_block_" + tc.name, TenantID: "ten_1", PrecheckCommand: &cmd}
+			for label, runner := range runners {
+				res, err := runner(context.Background(), rem)
+				if err != nil {
+					t.Fatalf("%s(%q) err=%v", label, cmd, err)
+				}
+				if res.Passed || !res.RejectedByPolicy || res.ExitCode != -1 {
+					t.Fatalf("%s(%q) = %+v, want Passed=false RejectedByPolicy=true ExitCode=-1", label, cmd, res)
+				}
+				combined := res.Output + "\n" + res.Detail
+				for _, secret := range []string{dotenvSecret, teamhubSecret} {
+					if strings.Contains(combined, secret) {
+						t.Fatalf("%s(%q) leaked %q: %q", label, cmd, secret, combined)
+					}
+				}
+			}
+		})
+	}
+
+	// Verify git branch --show-current still enforces WorkDir / .git confinement
+	// outside a Git repository on both runners.
+	nonGitDir := filepath.Join(outer, "non_git")
+	if err := os.MkdirAll(nonGitDir, 0o755); err != nil {
+		t.Fatalf("mkdir non_git: %v", err)
+	}
+	nestedNonGit := filepath.Join(outsideRepo, "nested_non_git")
+	if err := os.MkdirAll(nestedNonGit, 0o755); err != nil {
+		t.Fatalf("mkdir nested_non_git: %v", err)
+	}
+	escapingGitDir := filepath.Join(outer, "escaping_gitdir_branch")
+	if err := os.MkdirAll(escapingGitDir, 0o755); err != nil {
+		t.Fatalf("mkdir escaping_gitdir_branch: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(escapingGitDir, ".git"), []byte("gitdir: "+filepath.Join(outsideRepo, ".git")+"\n"), 0o600); err != nil {
+		t.Fatalf("write escaping .git pointer: %v", err)
+	}
+	for _, wdCase := range []struct {
+		name    string
+		workDir string
+	}{
+		{"empty_workdir", ""},
+		{"nongit_workdir", nonGitDir},
+		{"nested_nongit_inside_parent_repo", nestedNonGit},
+		{"escaping_gitdir_file", escapingGitDir},
+	} {
+		t.Run("outside_git/"+wdCase.name, func(t *testing.T) {
+			t.Parallel()
+			direct := NewPrecheckRunner(PrecheckRunnerConfig{
+				Enabled: true,
+				Timeout: 5 * time.Second,
+				WorkDir: wdCase.workDir,
+			})
+			fallback := NewDaemonPrecheckRunner(DaemonPrecheckConfig{
+				Timeout:        5 * time.Second,
+				ServerFallback: direct,
+			})
+			cmd := "git branch --show-current"
+			rem := Reminder{ID: "rem_branch_outside_" + wdCase.name, TenantID: "ten_1", PrecheckCommand: &cmd}
+			for label, runner := range map[string]PrecheckRunner{
+				"daemon_server_fallback": fallback,
+				"direct_precheck_runner": direct,
+			} {
+				res, err := runner(context.Background(), rem)
+				if err != nil {
+					t.Fatalf("%s(%q) err=%v", label, cmd, err)
+				}
+				if res.Passed || !res.RejectedByPolicy || res.ExitCode != -1 {
+					t.Fatalf("%s(%q) = %+v, want Passed=false RejectedByPolicy=true ExitCode=-1", label, cmd, res)
+				}
+			}
+		})
+	}
+}

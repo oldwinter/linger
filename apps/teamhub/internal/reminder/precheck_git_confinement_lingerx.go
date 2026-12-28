@@ -56,6 +56,16 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 		return parsedReadOnlyGitInvocation{}, false
 	}
 	subcommand := args[idx]
+	if subcommand == "branch" {
+		subArgs := args[idx+1:]
+		if !isAllowedReadOnlyGitBranchArgs(subArgs) {
+			return parsedReadOnlyGitInvocation{}, false
+		}
+		inv.subcommandIdx = idx
+		inv.subcommand = subcommand
+		inv.subArgs = subArgs
+		return inv, true
+	}
 	if !slices.Contains(allowedReadOnlyGitSubcommands, subcommand) {
 		return parsedReadOnlyGitInvocation{}, false
 	}
@@ -95,6 +105,9 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 		}
 		if expectNonPathVal {
 			expectNonPathVal = false
+			if strings.ContainsRune(arg, '\x00') || (subcommand == "log" && arg == "--") {
+				return parsedReadOnlyGitInvocation{}, false
+			}
 			continue
 		}
 		if !afterDoubleDash && arg == "--" {
@@ -135,6 +148,10 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 				continue
 			}
 			if subcommand == "blame" && arg == "-L" {
+				expectNonPathVal = true
+				continue
+			}
+			if subcommand == "log" && isGitLogNonPathValueFlag(arg) {
 				expectNonPathVal = true
 				continue
 			}
@@ -193,6 +210,32 @@ func parseGitGrepOption(arg string) (setsPattern, needsNextArg bool) {
 		}
 	}
 	return false, false
+}
+
+// isGitLogNonPathValueFlag reports whether arg is an allowed `git log` option
+// that unconditionally requires and consumes the next argv token as a non-path
+// text/pattern/date/count/format value. Options with optional or `=`-only
+// values (such as --pretty, --format, --decorate, --abbrev, --stat) and
+// object-resolving options (such as --find-object or -L) are intentionally
+// excluded so a following pathspec or object spec can never bypass confinement.
+func isGitLogNonPathValueFlag(arg string) bool {
+	switch arg {
+	case "-S", "-G", "-I", "-n", "-l",
+		"--grep", "--grep-reflog",
+		"--author", "--committer",
+		"--since", "--until", "--after", "--before", "--since-as-filter",
+		"--max-count", "--skip", "--max-age", "--min-age",
+		"--date", "--encoding", "--diff-filter", "--diff-merges",
+		"--ignore-matching-lines", "--anchored", "--word-diff-regex",
+		"--decorate-refs", "--decorate-refs-exclude", "--glob",
+		"--diff-algorithm", "--ws-error-highlight", "--inter-hunk-context",
+		"--src-prefix", "--dst-prefix", "--line-prefix",
+		"--stat-width", "--stat-name-width", "--stat-count", "--stat-graph-width",
+		"--output-indicator-new", "--output-indicator-old", "--output-indicator-context":
+		return true
+	default:
+		return false
+	}
 }
 
 func isGitPathValueFlag(name string) bool {
