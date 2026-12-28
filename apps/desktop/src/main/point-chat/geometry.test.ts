@@ -12,6 +12,7 @@ import {
   buildPointOverlayWindowOptions,
   computeAnchoredCardBounds,
   computeMorphedCardBounds,
+  matchesRegionDisplay,
   pointChatCardShadowInset,
   pointChatCardSurface,
   selectTargetDisplay,
@@ -20,6 +21,31 @@ import {
 const WORK_AREA = { x: 0, y: 25, width: 1440, height: 875 };
 
 describe("point-chat geometry", () => {
+  it("requires an exact display and a fully contained crop, including negative origins", () => {
+    const bounds = { x: -1280, y: -100, width: 1280, height: 800 };
+    const display = { id: 7, bounds, workArea: bounds, scaleFactor: 2 };
+    expect(matchesRegionDisplay(display, bounds, [display])).toBe(true);
+    for (const delta of [
+      { x: -1281 },
+      { y: -101 },
+      { width: 1281 },
+      { height: 801 },
+      { width: 0 },
+    ]) {
+      expect(
+        matchesRegionDisplay(display, { ...bounds, ...delta }, [display]),
+      ).toBe(false);
+    }
+    expect(matchesRegionDisplay(display, bounds, [{ ...display, id: 8 }])).toBe(
+      false,
+    );
+    expect(
+      matchesRegionDisplay(display, bounds, [
+        { ...display, workArea: WORK_AREA },
+      ]),
+    ).toBe(true);
+  });
+
   it("anchors compact composer 12 DIP below target and centers horizontally", () => {
     const res = computeAnchoredCardBounds({
       target: { x: 500, y: 200, width: 200, height: 60 },

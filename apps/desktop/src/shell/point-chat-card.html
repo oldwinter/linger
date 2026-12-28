@@ -429,6 +429,52 @@
       }
 
       /* ── Inline Context Inspector Drawer ── */
+      .region-preview {
+        margin: 0 12px 6px;
+        color: var(--secondary);
+        font: 500 11px/1.4 var(--font-sans);
+        overflow: auto;
+        min-height: 32px;
+      }
+      .region-actions,
+      .region-pair {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 3px 1px;
+      }
+      .region-actions .toggle-pill {
+        color: var(--secondary);
+      }
+      .region-actions .toggle-pill:first-child {
+        background: var(--surface-soft);
+        color: var(--ink);
+      }
+      .region-pair figure {
+        flex: 1;
+        min-width: 0;
+        margin: 0;
+      }
+      .region-pair img {
+        display: block;
+        width: 100%;
+        height: 88px;
+        object-fit: contain;
+        background: var(--surface-soft);
+        border: 1px solid var(--divider);
+        border-radius: 8px;
+        margin-bottom: 4px;
+      }
+      .region-pair figure:last-child figcaption {
+        color: var(--ok);
+      }
+      #region-notice {
+        color: var(--warn);
+        background: var(--warn-bg);
+        border-radius: 6px;
+        padding: 6px 8px;
+      }
+
       .context-inspector {
         padding: 9px 12px 10px;
         border-bottom: 1px solid var(--divider);
@@ -1653,6 +1699,33 @@
         </div>
       </header>
 
+      <section class="region-preview" id="region-preview" hidden>
+        <div class="region-actions">
+          <button
+            type="button"
+            class="toggle-pill"
+            id="region-recapture"
+          ></button>
+          <button
+            type="button"
+            class="toggle-pill"
+            id="region-discard"
+            hidden
+          ></button>
+        </div>
+        <div class="region-pair" id="region-pair" hidden>
+          <figure>
+            <img alt="" />
+            <figcaption></figcaption>
+          </figure>
+          <figure>
+            <img alt="" />
+            <figcaption></figcaption>
+          </figure>
+        </div>
+        <div id="region-notice" role="status" hidden></div>
+      </section>
+
       <!-- Auth / Air-Gap / Error Guard Banner -->
       <div class="guard-banner" id="guard-banner" role="alert" hidden></div>
 
@@ -2291,7 +2364,8 @@
       };
 
       const canSubmitPrompt = (options = {}) => {
-        if (submitting || isTranscribing) return false;
+        if (submitting || isTranscribing || cardState.regionPreview?.busy)
+          return false;
         if (cardState.signedIn === false || cardState.connected === false) {
           return false;
         }
@@ -2910,14 +2984,66 @@
         parent.appendChild(row);
       };
 
+      const regionPreview = document.getElementById("region-preview");
+      const regionRecapture = document.getElementById("region-recapture");
+      const regionDiscard = document.getElementById("region-discard");
+      const regionPair = document.getElementById("region-pair");
+      const regionNotice = document.getElementById("region-notice");
+      const renderRegionPreview = () => {
+        const preview = cardState.regionPreview;
+        const labels = api()?.regionLabels?.[MESSAGES.language];
+        regionPreview.hidden = !preview || !labels;
+        const before = safeDataImageUrl(preview?.beforeDataUrl);
+        const after = safeDataImageUrl(cardState.capture?.screenshotDataUrl);
+        regionPair.hidden = regionPreview.hidden || !before || !after;
+        for (const [index, img] of regionPair
+          .querySelectorAll("img")
+          .entries()) {
+          if (regionPair.hidden) {
+            img.removeAttribute("src");
+            continue;
+          }
+          const url = index === 0 ? before : after;
+          if (img.getAttribute("src") !== url) img.src = url;
+          img.nextElementSibling.textContent =
+            index === 0
+              ? labels.before
+              : cardState.pendingTurnCapture
+                ? labels.pending
+                : labels.after;
+        }
+        if (regionPreview.hidden) return;
+        regionRecapture.disabled = regionDiscard.disabled =
+          preview.busy || submitting;
+        regionRecapture.textContent =
+          preview.error === "displayChanged"
+            ? labels.reselect
+            : labels.recapture;
+        regionDiscard.hidden =
+          regionPair.hidden || !cardState.pendingTurnCapture;
+        regionDiscard.textContent = labels.discard;
+        regionNotice.hidden = !preview.error;
+        regionNotice.textContent = labels[preview.error] || "";
+      };
+      regionRecapture.addEventListener("click", () =>
+        runCardIpc(() =>
+          cardState.regionPreview?.error === "displayChanged"
+            ? api()?.repoint?.()
+            : api()?.recaptureRegion?.(),
+        ),
+      );
+      regionDiscard.addEventListener("click", () =>
+        runCardIpc(() => api()?.discardRecapture?.()),
+      );
+
       const renderContextInspector = () => {
         contextInspector.hidden = !inspectorOpen || cardState.stage === "chat";
         contextChipBtn.setAttribute(
           "aria-expanded",
           inspectorOpen ? "true" : "false",
         );
-        if (contextInspector.hidden) return;
         contextInspector.textContent = "";
+        if (contextInspector.hidden) return;
         const cap = cardState.capture;
         if (!cap) return;
 
@@ -4186,6 +4312,7 @@
             : 0;
         const measured =
           (contextStrip.offsetHeight || (isCompact ? 28 : 36)) +
+          (regionPreview.hidden ? 0 : regionPreview.scrollHeight + 6) +
           (contextInspector.hidden
             ? 0
             : Math.min(256, contextInspector.scrollHeight || 180)) +
@@ -4253,6 +4380,7 @@
           : t("askPlaceholder");
 
         renderTopStrip();
+        renderRegionPreview();
         renderContextInspector();
         renderAgentIdentity();
         renderGuardBanner();

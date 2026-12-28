@@ -1357,6 +1357,7 @@ export type RegionCaptureVerificationResult =
       readonly safe: true;
       readonly approvedWindows: readonly ApprovedWindowWithBounds[];
       readonly intersectingIdentities: readonly HoverIdentityRecord[];
+      readonly primaryHit?: NativePointHit | null;
     }
   | {
       readonly safe: false;
@@ -1400,8 +1401,10 @@ async function tryNativeApprovedRegionCapture(params: {
   readonly approvedWindows: readonly ApprovedWindowWithBounds[];
   readonly cropBounds: PointChatBounds;
   readonly target?: NativeWindowCaptureTarget;
+  readonly canCapture?: () => boolean;
 }): Promise<CroppedScreenshot | null> {
-  if (params.approvedWindows.length === 0) return null;
+  if (params.approvedWindows.length === 0 || params.canCapture?.() === false)
+    return null;
   if (
     params.approvedWindows.length === 1 &&
     rectContainsRect(params.approvedWindows[0]!.bounds, params.cropBounds)
@@ -1414,7 +1417,8 @@ async function tryNativeApprovedRegionCapture(params: {
     });
     if (single) return single;
   }
-  if (!params.target?.captureApprovedRegion) return null;
+  if (!params.target?.captureApprovedRegion || params.canCapture?.() === false)
+    return null;
   try {
     return await params.target.captureApprovedRegion({
       approvedWindows: params.approvedWindows.map(({ windowId, pid }) => ({
@@ -1527,6 +1531,7 @@ export async function captureCommitScreenshot(params: {
     target: params.nativeWindowTarget,
   });
   if (params.isAborted()) {
+    regionShot?.bytes.fill(0);
     return { screenshot: null, unavailableReason: "capture_failed" };
   }
   if (!regionShot) {
@@ -2055,6 +2060,7 @@ export function findOverlayBySender(
 }
 
 export async function captureScreenshotOnDemandForCard(params: {
+  readonly canCaptureRegion?: () => boolean;
   readonly capture: PointChatTargetCapture;
   readonly platform: PointChatPlatform;
   readonly screenRecordingGranted: boolean;
@@ -2075,6 +2081,7 @@ export async function captureScreenshotOnDemandForCard(params: {
       readonly kind: "captured";
       readonly shot: CroppedScreenshot | null;
       readonly capturedIdentities?: readonly HoverIdentityRecord[];
+      readonly primaryHit?: NativePointHit | null;
     }
 > {
   if (
@@ -2152,11 +2159,13 @@ export async function captureScreenshotOnDemandForCard(params: {
       approvedWindows: verdict.approvedWindows,
       cropBounds: params.capture.bounds,
       target: params.nativeWindowTarget,
+      canCapture: params.canCaptureRegion,
     });
   } finally {
     restoreCardIfActive();
   }
   if (params.isAborted()) {
+    regionShot?.bytes.fill(0);
     return { kind: "captured", shot: null };
   }
   if (!regionShot) {
@@ -2166,5 +2175,6 @@ export async function captureScreenshotOnDemandForCard(params: {
     kind: "captured",
     shot: regionShot,
     capturedIdentities: verdict.intersectingIdentities,
+    primaryHit: verdict.primaryHit,
   };
 }

@@ -50,6 +50,33 @@ export interface PointChatDisplaySummary {
   readonly scaleFactor: number;
 }
 
+export function matchesRegionDisplay(
+  saved: PointChatDisplaySummary,
+  crop: PointChatBounds,
+  displays: readonly PointChatDisplaySummary[],
+): boolean {
+  const live = displays.find((d) => d.id === saved.id);
+  if (
+    !live ||
+    live.scaleFactor !== saved.scaleFactor ||
+    !(live.scaleFactor > 0)
+  )
+    return false;
+  const { x, y, width, height } = live.bounds;
+  return (
+    x === saved.bounds.x &&
+    y === saved.bounds.y &&
+    width === saved.bounds.width &&
+    height === saved.bounds.height &&
+    crop.width > 0 &&
+    crop.height > 0 &&
+    crop.x >= x &&
+    crop.y >= y &&
+    crop.x + crop.width <= x + width &&
+    crop.y + crop.height <= y + height
+  );
+}
+
 export function selectTargetDisplay<T extends PointChatDisplaySummary>(
   bounds: PointChatBounds,
   displays: readonly T[],

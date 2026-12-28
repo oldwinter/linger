@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 
+import regionLabels from "../i18n/locales/point-chat-card.json" with { type: "json" };
 import {
   POINT_CHAT_IPC,
   type LingerPointChatCardApi,
@@ -88,6 +89,10 @@ const api: LingerPointChatCardApi = {
     ) as Promise<PointChatLocalActionResult>,
   cancelRun: () =>
     ipcRenderer.invoke(POINT_CHAT_IPC.cardCancelRun) as Promise<void>,
+  recaptureRegion: () =>
+    ipcRenderer.invoke(POINT_CHAT_IPC.cardRecaptureRegion) as Promise<void>,
+  discardRecapture: () =>
+    ipcRenderer.invoke(POINT_CHAT_IPC.cardDiscardRecapture) as Promise<void>,
   repoint: () =>
     ipcRenderer.invoke(POINT_CHAT_IPC.cardRepoint) as Promise<void>,
   openInMain: () =>
@@ -118,4 +123,7 @@ const api: LingerPointChatCardApi = {
   close: () => ipcRenderer.send(POINT_CHAT_IPC.cardClose),
 };
 
-contextBridge.exposeInMainWorld("lingerPointChatCard", api);
+contextBridge.exposeInMainWorld("lingerPointChatCard", {
+  ...api,
+  regionLabels,
+});

@@ -557,7 +557,18 @@ export interface PointChatLocalActionResult {
   readonly error?: string;
 }
 
+export type RegionCaptureError =
+  | "displayChanged"
+  | "permissionDenied"
+  | "privacyBlocked"
+  | "captureFailed";
+
 export interface PointChatCardState {
+  readonly regionPreview?: {
+    readonly beforeDataUrl?: string;
+    readonly busy: boolean;
+    readonly error?: RegionCaptureError;
+  } | null;
   readonly stage: PointChatStage;
   readonly theme: "light" | "dark";
   readonly platform: PointChatPlatform;
@@ -692,6 +703,8 @@ export interface LingerPointChatCardApi {
     kind: "local_copy" | "local_note";
   }): Promise<PointChatLocalActionResult>;
   cancelRun(): Promise<void>;
+  recaptureRegion(): Promise<void>;
+  discardRecapture(): Promise<void>;
   repoint(): Promise<void>;
   openInMain(): Promise<{ readonly ok: boolean; readonly error?: string }>;
   openSettings(): void;
@@ -738,6 +751,8 @@ export const POINT_CHAT_IPC = {
   cardSubmit: "point-chat.card.submit",
   cardRunLocalAction: "point-chat.card.run-local-action",
   cardCancelRun: "point-chat.card.cancel-run",
+  cardRecaptureRegion: "point-chat.card.recapture-region",
+  cardDiscardRecapture: "point-chat.card.discard-recapture",
   cardRepoint: "point-chat.card.repoint",
   cardOpenInMain: "point-chat.card.open-in-main",
   cardOpenSettings: "point-chat.card.open-settings",

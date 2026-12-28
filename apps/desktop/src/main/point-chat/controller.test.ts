@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { readdirSync } from "node:fs";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -472,7 +473,8 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     }[];
     inspectResult?: Record<string, unknown>;
   }) => {
-    const config = new ConfigStore(path.join(tempDirectory(), "config.json"), {
+    const directory = tempDirectory();
+    const config = new ConfigStore(path.join(directory, "config.json"), {
       serverUrl: "http://127.0.0.1:4100",
       tenantId: "t_1",
     });
@@ -746,6 +748,8 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
 
     return {
       host,
+      directory,
+      permissions,
       config,
       bus,
       controller,
@@ -761,6 +765,200 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
       promoteSideChat,
     };
   };
+
+  const crop = { x: 103, y: 119, width: 301, height: 187 };
+  const startRegion = async () => {
+    const h = createHarness();
+    await h.host.start();
+    await h.controller.startSession();
+    const sender = mockState.createdWindows[0]!.webContents;
+    expect(
+      await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitRegion)!(
+        { sender, senderFrame: sender.mainFrame },
+        { bounds: crop },
+      ),
+    ).toEqual({ ok: true });
+    const card = mockState.createdWindows[2]!;
+    const invoke = (channel: string, payload?: unknown) =>
+      mockState.ipcHandlers.get(channel)!(
+        {
+          sender: card.webContents,
+          senderFrame: card.webContents.mainFrame,
+        },
+        payload,
+      );
+    const recapture = () => invoke(POINT_CHAT_IPC.cardRecaptureRegion);
+    const state = () => h.controller.getCardState();
+    const before = await h.nativeBridge.captureWindow.mock.results[0]!.value;
+    const bytes = Buffer.alloc(512, 0x42);
+    const after = {
+      ...before,
+      bytes,
+      dataUrl: `data:image/png;base64,${bytes.toString("base64")}`,
+    };
+    h.nativeBridge.captureWindow.mockResolvedValueOnce(after);
+    expect(state().capture?.screenshotDataUrl).toEqual(before.dataUrl);
+    expect(state().regionPreview).toMatchObject({ busy: false });
+    return { ...h, card, invoke, recapture, state, before, after };
+  };
+
+  it("compares the same exact crop, only attaches After on submit and wipes both buffers on close", async () => {
+    const h = await startRegion();
+    expect(() =>
+      mockState.ipcHandlers.get(POINT_CHAT_IPC.cardRecaptureRegion)!({
+        sender: mockState.createdWindows[0]!.webContents,
+      }),
+    ).toThrow("Not allowed");
+    expect(h.nativeBridge.captureWindow).toHaveBeenCalledTimes(1);
+    await h.recapture();
+    expect(h.nativeBridge.captureWindow).toHaveBeenCalledTimes(2);
+    for (const n of [1, 2])
+      expect(h.nativeBridge.captureWindow).toHaveBeenNthCalledWith(
+        n,
+        expect.objectContaining({ cropBounds: crop }),
+      );
+    expect(h.before.dataUrl).not.toEqual(h.after.dataUrl);
+    expect(h.state().regionPreview?.beforeDataUrl).toEqual(h.before.dataUrl);
+    expect(h.state().capture?.screenshotDataUrl).toEqual(h.after.dataUrl);
+    expect(h.getSources).not.toHaveBeenCalled();
+    expect(h.startSideChatTurn).not.toHaveBeenCalled();
+    expect(readdirSync(h.directory)).toEqual([]);
+    expect(
+      await h.invoke(POINT_CHAT_IPC.cardSubmit, { prompt: "Review" }),
+    ).toEqual({ ok: true });
+    expect(h.startSideChatTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attachment: expect.objectContaining({ bytes: h.after.bytes }),
+      }),
+    );
+    h.card.destroy();
+    expect(h.state()).toMatchObject({ capture: null, regionPreview: null });
+    for (const shot of [h.before, h.after])
+      expect(shot.bytes.equals(Buffer.alloc(512))).toBe(true);
+    await h.host.stop("quit");
+  });
+
+  it("discards only the update and cancels without saving or sending anything", async () => {
+    const h = await startRegion();
+    await h.recapture();
+    await h.invoke(POINT_CHAT_IPC.cardDiscardRecapture);
+    expect(h.state().regionPreview?.beforeDataUrl).toBeUndefined();
+    expect(h.state().capture?.screenshotDataUrl).toEqual(h.before.dataUrl);
+    expect(h.after.bytes.equals(Buffer.alloc(512))).toBe(true);
+    h.controller.cancelSession();
+    expect(h.state()).toMatchObject({ capture: null, regionPreview: null });
+    expect(h.before.bytes.equals(Buffer.alloc(512))).toBe(true);
+    expect(h.startSideChatTurn).not.toHaveBeenCalled();
+    expect(readdirSync(h.directory)).toEqual([]);
+    await h.host.stop("quit");
+  });
+
+  it.each(["scale", "bounds", "disconnect", "mid-probe"])(
+    "requires re-selection after %s without any wrong crop",
+    async (change) => {
+      const h = await startRegion();
+      const [display, second] = mockState.getDisplays();
+      if (change === "disconnect") mockState.setDisplays([second!]);
+      else if (change === "bounds") display!.bounds.x -= 10;
+      else if (change === "scale") display!.scaleFactor = 1;
+      else {
+        const snapshot = await h.nativeBridge.listVisibleWindows();
+        h.nativeBridge.listVisibleWindows.mockImplementationOnce(async () => {
+          display!.scaleFactor = 1;
+          return snapshot;
+        });
+      }
+      await h.recapture();
+      expect(h.state().regionPreview?.error).toBe("displayChanged");
+      expect(h.state().capture?.screenshotDataUrl).toEqual(h.before.dataUrl);
+      expect(h.nativeBridge.captureWindow).toHaveBeenCalledTimes(1);
+      expect(h.nativeBridge.captureApprovedRegion).not.toHaveBeenCalled();
+      await h.host.stop("quit");
+    },
+  );
+
+  it.each(["permission", "secure", "block_all", "no_screenshot", "incomplete"])(
+    "rechecks %s before any second native capture",
+    async (reason) => {
+      const h = await startRegion();
+      const snapshot = await h.nativeBridge.listVisibleWindows();
+      if (reason === "permission")
+        h.permissions.permissions.status.mockReturnValue([]);
+      else if (reason === "incomplete") snapshot.complete = false;
+      else if (reason === "secure") snapshot.windows[0]!.isSecure = true;
+      else if (reason === "block_all" || reason === "no_screenshot") {
+        h.controller.updateSettings({
+          privacyExclusions: [
+            { id: "vault", pattern: "PrivateVault", policy: reason },
+          ],
+        });
+        snapshot.windows.push({
+          ...snapshot.windows[0]!,
+          windowId: 123,
+          appName: "PrivateVault",
+          bounds: { x: 99, y: 110, width: 12, height: 12 },
+        });
+      }
+      h.nativeBridge.listVisibleWindows.mockResolvedValueOnce(snapshot);
+      await h.recapture();
+      expect(h.state().regionPreview?.error).toBe(
+        reason === "permission"
+          ? "permissionDenied"
+          : reason === "incomplete"
+            ? "captureFailed"
+            : "privacyBlocked",
+      );
+      expect(h.nativeBridge.captureWindow).toHaveBeenCalledTimes(1);
+      expect(h.nativeBridge.captureApprovedRegion).not.toHaveBeenCalled();
+      expect(h.state().capture?.screenshotDataUrl).toEqual(h.before.dataUrl);
+      await h.host.stop("quit");
+    },
+  );
+
+  it("scrubs the pair on a privacy change and on switching regions", async () => {
+    const h = await startRegion();
+    await h.recapture();
+    await h.invoke(POINT_CHAT_IPC.cardRepoint);
+    const sender = mockState.createdWindows[3]!.webContents;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitRegion)!(
+      { sender, senderFrame: sender.mainFrame },
+      { bounds: { ...crop, x: crop.x + 30 } },
+    );
+    for (const shot of [h.before, h.after])
+      expect(shot.bytes.equals(Buffer.alloc(512))).toBe(true);
+    expect(h.state().regionPreview?.beforeDataUrl).toBeUndefined();
+    await h.recapture();
+    expect(h.state().regionPreview?.beforeDataUrl).toBeTruthy();
+    h.controller.updateSettings({
+      privacyExclusions: [
+        { id: "browser", pattern: "Safari", policy: "no_screenshot" },
+      ],
+    });
+    expect(h.state().regionPreview).toBeNull();
+    expect(h.state().capture?.screenshotDataUrl).toBeUndefined();
+    await h.host.stop("quit");
+  });
+
+  it("drops a late frame after cancel and ignores overlapping requests", async () => {
+    const h = await startRegion();
+    let finish!: (shot: typeof h.after) => void;
+    const gate = new Promise<typeof h.after>((resolve) => {
+      finish = resolve;
+    });
+    h.nativeBridge.captureWindow.mockReset().mockReturnValueOnce(gate);
+    const attempt = h.recapture();
+    await vi.waitFor(() =>
+      expect(h.nativeBridge.captureWindow).toHaveBeenCalledTimes(1),
+    );
+    await h.recapture();
+    expect(h.nativeBridge.captureWindow).toHaveBeenCalledTimes(1);
+    h.controller.cancelSession();
+    finish(h.after);
+    await attempt;
+    expect(h.after.bytes.equals(Buffer.alloc(512))).toBe(true);
+    expect(h.state()).toMatchObject({ capture: null, regionPreview: null });
+    await h.host.stop("quit");
+  });
 
   it("handles dual-window overlay->locked handoff, 1-frame hide during capture, Quick Panel hide, morph on submit, and cleanup on card close", async () => {
     const h = createHarness();
