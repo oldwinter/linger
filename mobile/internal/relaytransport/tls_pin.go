@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +28,12 @@ var (
 	// ErrPlaintextPinnedRelay is returned when a pinned Relay endpoint uses
 	// plaintext ws:// or http:// instead of wss:// or https://.
 	ErrPlaintextPinnedRelay = errors.New("relaytransport: pinned relay endpoint requires wss://")
+	// ErrConflictingRelaySPKIPins is returned when multiple raw endpoint URLs
+	// normalize to the same canonical key with different SPKI pin sets.
+	ErrConflictingRelaySPKIPins = errors.New("relaytransport: conflicting SPKI pins for canonical relay endpoint")
+	// ErrConflictingRelayStaticKey is returned when multiple raw endpoint URLs
+	// normalize to the same canonical key with different static identity public keys.
+	ErrConflictingRelayStaticKey = errors.New("relaytransport: conflicting static public keys for canonical relay endpoint")
 )
 
 // ComputeSPKIPin returns the canonical 43-character unpadded base64url SHA-256
@@ -96,21 +103,109 @@ func parseSPKIPins(pins []string) ([][]byte, error) {
 	return out, nil
 }
 
+func canonicalSPKIPinSet(digests [][]byte) []string {
+	seen := make(map[string]struct{}, len(digests))
+	out := make([]string, 0, len(digests))
+	for _, digest := range digests {
+		encoded := base64.RawURLEncoding.EncodeToString(digest)
+		if _, dup := seen[encoded]; dup {
+			continue
+		}
+		seen[encoded] = struct{}{}
+		out = append(out, encoded)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// NormalizeRelaySPKIPinsMap canonicalizes raw Relay endpoint -> SPKI pin entries
+// deterministically. Equivalent endpoint aliases with identical canonical pin sets
+// are deduplicated; conflicting pin sets fail closed with ErrConflictingRelaySPKIPins.
+func NormalizeRelaySPKIPinsMap(raw map[string][]string) (map[string][]string, error) {
+	if len(raw) == 0 {
+		return map[string][]string{}, nil
+	}
+	rawURLs := make([]string, 0, len(raw))
+	for rawURL := range raw {
+		rawURLs = append(rawURLs, rawURL)
+	}
+	slices.Sort(rawURLs)
+
+	out := make(map[string][]string, len(raw))
+	canonSets := make(map[string][]string, len(raw))
+	for _, rawURL := range rawURLs {
+		pins := raw[rawURL]
+		key := NormalizeRelayEndpointKey(rawURL)
+		if key == "" || len(pins) == 0 {
+			continue
+		}
+		parsed, err := parseSPKIPins(pins)
+		if err != nil {
+			return nil, fmt.Errorf("invalid relay SPKI pin for %q: %w", rawURL, err)
+		}
+		canonSet := canonicalSPKIPinSet(parsed)
+		if existingSet, exists := canonSets[key]; exists {
+			if !slices.Equal(existingSet, canonSet) {
+				return nil, fmt.Errorf("%w: %s", ErrConflictingRelaySPKIPins, key)
+			}
+			continue
+		}
+		canonSets[key] = canonSet
+		out[key] = append([]string(nil), pins...)
+	}
+	return out, nil
+}
+
+// NormalizeRelayStaticPublicKeysMap canonicalizes raw Relay endpoint -> Ed25519
+// static public key entries deterministically. Equivalent endpoint aliases with the
+// same canonical key are deduplicated; conflicting keys fail closed with
+// ErrConflictingRelayStaticKey.
+func NormalizeRelayStaticPublicKeysMap(raw map[string]string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return map[string]string{}, nil
+	}
+	rawURLs := make([]string, 0, len(raw))
+	for rawURL := range raw {
+		rawURLs = append(rawURLs, rawURL)
+	}
+	slices.Sort(rawURLs)
+
+	out := make(map[string]string, len(raw))
+	for _, rawURL := range rawURLs {
+		key := NormalizeRelayEndpointKey(rawURL)
+		trimmed := strings.TrimSpace(raw[rawURL])
+		if key == "" || trimmed == "" {
+			continue
+		}
+		decoded, err := ParseKey(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("invalid relay static public key for %q: %w", rawURL, err)
+		}
+		canonical := EncodeKey(decoded)
+		if existing, exists := out[key]; exists {
+			if existing != canonical {
+				return nil, fmt.Errorf("%w: %s", ErrConflictingRelayStaticKey, key)
+			}
+			continue
+		}
+		out[key] = canonical
+	}
+	return out, nil
+}
+
 // NormalizeRelayEndpointKey normalizes a Relay endpoint URL to a canonical map
 // key (lowercase scheme with http(s) mapped to ws(s), canonical IPv6 or FQDN
 // without trailing root dot, default ports omitted, no path/trailing slash) so
 // SPKI pins and static public keys match regardless of formatting differences.
+// Hostless or malformed inputs return "".
 func NormalizeRelayEndpointKey(raw string) string {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
 		return ""
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil {
+	if err != nil || parsed.Host == "" {
 		return ""
-	}
-	if parsed.Host == "" {
-		return strings.ToLower(trimmed)
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	switch scheme {

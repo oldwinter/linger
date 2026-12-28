@@ -415,7 +415,8 @@ func FormatRelayPairingURI(p RelayPairingPayload) (string, error) {
 }
 
 // ValidateRelayURL checks that raw is a valid ws://, wss://, http://, or
-// https:// endpoint with a host and no embedded credentials.
+// https:// endpoint with a host, optional valid port (1..65535), and no
+// embedded credentials.
 func ValidateRelayURL(raw string) error {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
@@ -426,11 +427,47 @@ func ValidateRelayURL(raw string) error {
 	default:
 		return fmt.Errorf("discovery: unsupported relay URL scheme %q", parsed.Scheme)
 	}
-	if parsed.Host == "" {
+	if parsed.Host == "" || parsed.Hostname() == "" {
 		return errors.New("discovery: relay URL is missing host")
 	}
 	if parsed.User != nil {
 		return errors.New("discovery: relay URL must not contain userinfo")
+	}
+	if err := validateRelayURLPort(parsed.Host); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateRelayURLPort(authority string) error {
+	var afterHost string
+	if strings.HasPrefix(authority, "[") {
+		closeIdx := strings.IndexByte(authority, ']')
+		if closeIdx < 0 {
+			return errors.New("discovery: relay URL has unclosed IPv6 literal")
+		}
+		afterHost = authority[closeIdx+1:]
+	} else if colonIdx := strings.IndexByte(authority, ':'); colonIdx >= 0 {
+		afterHost = authority[colonIdx:]
+	}
+	if afterHost == "" {
+		return nil
+	}
+	if !strings.HasPrefix(afterHost, ":") {
+		return fmt.Errorf("discovery: relay URL has invalid authority %q", authority)
+	}
+	portPart := afterHost[1:]
+	if portPart == "" {
+		return errors.New("discovery: relay URL has empty port")
+	}
+	for i := 0; i < len(portPart); i++ {
+		if portPart[i] < '0' || portPart[i] > '9' {
+			return fmt.Errorf("discovery: relay URL has non-numeric port %q", portPart)
+		}
+	}
+	port, err := strconv.Atoi(portPart)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("discovery: relay URL port %q out of range 1..65535", portPart)
 	}
 	return nil
 }

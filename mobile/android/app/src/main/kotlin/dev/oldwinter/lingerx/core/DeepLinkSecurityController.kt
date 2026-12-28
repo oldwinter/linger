@@ -273,6 +273,32 @@ object PairUriPreviewParser {
         return target.isNotBlank() && host?.matchesNotificationHost(target) == true
     }
 
+    private fun readOptionalJsonString(obj: JsonObject, key: String): Pair<Boolean, String?> {
+        val raw = obj[key] ?: return true to null
+        if (raw is JsonNull) return true to null
+        val prim = raw as? JsonPrimitive ?: return false to null
+        if (!prim.isString) return false to null
+        return true to prim.content
+    }
+
+    private fun readStrictJsonInt(obj: JsonObject, key: String): Int? {
+        val raw = obj[key] as? JsonPrimitive ?: return null
+        if (raw.isString) return null
+        return raw.intOrNull
+    }
+
+    private fun isRetiredRelayOrigin(rawUrl: String): Boolean {
+        val host = extractUrlHost(rawUrl).trimEnd('.').lowercase(Locale.ROOT)
+        return host == "relay.heylinger.com" || host == "120.26.232.218"
+    }
+
+    private fun isEligibleAdvertisedRelay(id: String, url: String): Boolean {
+        if (url.isEmpty() || id.startsWith("relay_official_")) return false
+        if (id == "relay_companion" && !url.lowercase(Locale.ROOT).startsWith("wss://")) return false
+        if (isRetiredRelayOrigin(url) && (!id.startsWith("relay_") || id == "relay_companion")) return false
+        return true
+    }
+
     private fun parseRelayPayload(rawUri: String, encoded: String): PendingPairConfirmation? {
         if (encoded.isBlank()) return null
         val decodedBytes = decodeBase64Url(encoded) ?: return null
@@ -280,28 +306,79 @@ object PairUriPreviewParser {
         val obj = runCatching { CoreBridgeJson.parseToJsonElement(jsonText) as? JsonObject }.getOrNull()
             ?: return null
 
-        val version = (obj["v"] as? JsonPrimitive)?.intOrNull ?: return null
+        val version = readStrictJsonInt(obj, "v") ?: return null
         if (version != 1) return null
 
-        val rawHostKey = ((obj["host_key"] ?: obj["hk"]) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val (hostKeyOk, hostKeyRaw) = if (obj.containsKey("host_key")) {
+            readOptionalJsonString(obj, "host_key")
+        } else {
+            readOptionalJsonString(obj, "hk")
+        }
+        if (!hostKeyOk) return null
+        val rawHostKey = hostKeyRaw.orEmpty().trim()
         if (containsUnsafeChars(rawHostKey)) return null
         val hostKeyBytes = decode32ByteKey(rawHostKey) ?: return null
 
-        val invite = (obj["invite"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val (inviteOk, inviteRaw) = readOptionalJsonString(obj, "invite")
+        if (!inviteOk) return null
+        val invite = inviteRaw.orEmpty().trim()
         if (!isSafeToken(invite)) return null
 
+        val (nameOk, nameRaw) = readOptionalJsonString(obj, "name")
+        if (!nameOk) return null
+        val rawName = nameRaw.orEmpty().trim()
+        if (containsUnsafeChars(rawName)) return null
+
+        val (expiresOk, _) = readOptionalJsonString(obj, "expires_at")
+        if (!expiresOk) return null
+
+        val (singleRelayOk, singleRelayRaw) = readOptionalJsonString(obj, "relay")
+        if (!singleRelayOk) return null
+        val singleRelay = singleRelayRaw.orEmpty().trim().trimEnd('/')
+        if (singleRelay.isNotEmpty() && !isValidEndpointUrl(singleRelay)) return null
+
+        val rawRelays = obj["relays"]
+        if (rawRelays != null && rawRelays !is JsonNull && rawRelays !is JsonArray) return null
         val relayUrls = mutableListOf<String>()
-        (obj["relays"] as? JsonArray)?.forEach { item ->
-            val url = ((item as? JsonObject)?.get("url") as? JsonPrimitive)?.contentOrNull?.trim()?.trimEnd('/')
-            if (!url.isNullOrEmpty()) {
+        if (rawRelays is JsonArray) {
+            for (item in rawRelays) {
+                if (item is JsonNull) continue
+                val entry = item as? JsonObject ?: return null
+                val (idOk, idRaw) = readOptionalJsonString(entry, "id")
+                val (labelOk, _) = readOptionalJsonString(entry, "label")
+                val (urlOk, urlRaw) = readOptionalJsonString(entry, "url")
+                val (staticKeyOk, staticKeyRaw) = readOptionalJsonString(entry, "static_public_key")
+                if (!idOk || !labelOk || !urlOk || !staticKeyOk) return null
+
+                val rawPins = entry["spki_pins"]
+                if (rawPins != null && rawPins !is JsonNull && rawPins !is JsonArray) return null
+                val hasPins = (rawPins as? JsonArray)?.let { pinsArr ->
+                    for (pinItem in pinsArr) {
+                        val pinPrim = pinItem as? JsonPrimitive ?: return null
+                        if (!pinPrim.isString || pinPrim.content.trim().isEmpty()) return null
+                    }
+                    pinsArr.isNotEmpty()
+                } == true
+
+                val id = idRaw.orEmpty().trim()
+                val url = urlRaw.orEmpty().trim().trimEnd('/')
+                val staticKey = staticKeyRaw.orEmpty().trim()
+                if (url.isEmpty()) {
+                    if (hasPins || staticKey.isNotEmpty()) return null
+                    continue
+                }
                 if (!isValidEndpointUrl(url)) return null
-                if (url !in relayUrls) relayUrls += url
+                if (hasPins) {
+                    val lower = url.lowercase(Locale.ROOT)
+                    if (!lower.startsWith("wss://") && !lower.startsWith("https://")) return null
+                }
+                if (staticKey.isNotEmpty() && decode32ByteKey(staticKey) == null) return null
+                if (isEligibleAdvertisedRelay(id, url) && url !in relayUrls) {
+                    relayUrls += url
+                }
             }
-        }
-        val singleRelay = (obj["relay"] as? JsonPrimitive)?.contentOrNull?.trim()?.trimEnd('/').orEmpty()
-        if (singleRelay.isNotEmpty()) {
-            if (!isValidEndpointUrl(singleRelay)) return null
-            if (singleRelay !in relayUrls) relayUrls += singleRelay
+        } else if (singleRelay.isNotEmpty() && isEligibleAdvertisedRelay("", singleRelay)) {
+            relayUrls += singleRelay
         }
 
         val rawLan = obj["lan"]
@@ -334,8 +411,6 @@ object PairUriPreviewParser {
 
         if (relayUrls.isEmpty() && lanUrls.isEmpty() && vpnUrls.isEmpty()) return null
 
-        val rawName = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-        if (containsUnsafeChars(rawName)) return null
         val hostName = rawName.ifBlank { "Desktop" }.take(128)
         val keyShortCode = formatGroupedHex(sha256(hostKeyBytes))
 

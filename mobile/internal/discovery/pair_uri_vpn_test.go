@@ -185,4 +185,54 @@ func TestRelayPairingURIVPNBackwardCompatibilityAndValidation(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("rejects malformed json types and invalid ports while matching explicit empty relays precedence", func(t *testing.T) {
+		encodeRaw := func(raw string) string {
+			return "lingerx://pair?d=" + base64.RawURLEncoding.EncodeToString([]byte(raw))
+		}
+
+		// Non-array relays with valid vpn must fail closed.
+		nonArrayRelays := encodeRaw(`{"v":1,"name":"Bad Relays","host_key":"` + hostKey + `","invite":"inv_1","relays":123,"vpn":["ws://10.66.0.5:48220"]}`)
+		if _, err := ParseRelayPairingURI(nonArrayRelays); err == nil {
+			t.Fatalf("expected non-array relays payload to be rejected")
+		}
+
+		// Explicit empty relays array takes precedence over legacy singular relay.
+		emptyRelaysWithVPN := encodeRaw(`{"v":1,"name":"VPN Override","host_key":"` + hostKey + `","invite":"inv_2","relays":[],"relay":"wss://legacy.example.com","vpn":["ws://10.66.0.5:48220"]}`)
+		parsed, err := ParseRelayPairingURI(emptyRelaysWithVPN)
+		if err != nil {
+			t.Fatalf("ParseRelayPairingURI(empty relays + vpn): %v", err)
+		}
+		if len(parsed.RelayURLs()) != 0 {
+			t.Fatalf("RelayURLs = %v, want empty when explicit relays=[]", parsed.RelayURLs())
+		}
+		if !slices.Equal(parsed.VPNEndpoints(), []string{"ws://10.66.0.5:48220"}) {
+			t.Fatalf("VPNEndpoints = %v", parsed.VPNEndpoints())
+		}
+
+		// Explicit empty relays with only legacy relay and no lan/vpn must fail closed.
+		emptyRelaysOnly := encodeRaw(`{"v":1,"name":"No Routes","host_key":"` + hostKey + `","invite":"inv_3","relays":[],"relay":"wss://legacy.example.com"}`)
+		if _, err := ParseRelayPairingURI(emptyRelaysOnly); err == nil {
+			t.Fatalf("expected explicit empty relays without lan/vpn to fail closed")
+		}
+
+		// Invalid ports (:0, :65536, empty trailing :) must be rejected across vpn, lan, and relay.
+		badPorts := []string{
+			"ws://10.66.0.5:0",
+			"ws://10.66.0.5:65536",
+			"ws://10.66.0.5:",
+			"ws://[::1]:",
+			"ws://[::1]:0",
+			"ws://10.66.0.5:abc",
+		}
+		for _, badURL := range badPorts {
+			if err := ValidateRelayURL(badURL); err == nil {
+				t.Errorf("ValidateRelayURL(%q) succeeded, want error", badURL)
+			}
+			uri := encodeRaw(`{"v":1,"name":"Bad Port","host_key":"` + hostKey + `","invite":"inv_port","vpn":["` + badURL + `"]}`)
+			if _, err := ParseRelayPairingURI(uri); err == nil {
+				t.Errorf("ParseRelayPairingURI with bad vpn port %q succeeded, want error", badURL)
+			}
+		}
+	})
 }

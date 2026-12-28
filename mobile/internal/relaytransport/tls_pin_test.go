@@ -58,9 +58,13 @@ func TestNormalizeRelayEndpointKeyCanonicalForms(t *testing.T) {
 		{name: "ipv4-mapped ipv6 hex form", raw: "wss://[::ffff:c000:0201]:443", want: "wss://[::ffff:192.0.2.1]"},
 		{name: "ipv4-mapped ipv6 dotted form", raw: "wss://[::ffff:192.0.2.1]", want: "wss://[::ffff:192.0.2.1]"},
 
-		// Empty and malformed inputs rejected cleanly.
+		// Empty, hostless, and malformed inputs rejected cleanly.
 		{name: "empty", raw: "", want: ""},
 		{name: "whitespace only", raw: "   ", want: ""},
+		{name: "hostless wss path rejected", raw: "wss:///path", want: ""},
+		{name: "hostless https rejected", raw: "https://", want: ""},
+		{name: "hostless http path rejected", raw: "http:///v1/connect", want: ""},
+		{name: "schemeless bare host rejected", raw: "relay.example.com", want: ""},
 		{name: "port zero rejected", raw: "wss://relay.example.com:0", want: ""},
 		{name: "port overflow rejected", raw: "wss://relay.example.com:65536", want: ""},
 		{name: "non-numeric port rejected", raw: "wss://relay.example.com:abc", want: ""},
@@ -262,4 +266,122 @@ func TestTransportDialEnforcesPinsAcrossEquivalentEndpointSpellings(t *testing.T
 	if got := trFail.SPKIPinsFor(strings.ToUpper(regEquivalent)); !slices.Equal(got, []string{goodPin}) {
 		t.Fatalf("SPKIPinsFor(%q) = %v, want [%s]", regEquivalent, got, goodPin)
 	}
+}
+
+func TestTransportDeterministicAliasConflictRejectionAndDeduplication(t *testing.T) {
+	t.Parallel()
+
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinA := ComputeSPKIPin([]byte("relay-spki-pin-a"))
+	pinB := ComputeSPKIPin([]byte("relay-spki-pin-b"))
+
+	staticPubA, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staticPubB, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyA := EncodeKey(staticPubA)
+	keyB := EncodeKey(staticPubB)
+
+	// 64 repeated trials eliminate map iteration nondeterminism.
+	const trials = 64
+
+	t.Run("identical_aliases_deduplicate_cleanly", func(t *testing.T) {
+		for i := 0; i < trials; i++ {
+			tr, err := NewTransport(TransportConfig{
+				HostPublicKey: hostKey.Public,
+				PhoneKey:      phoneKey,
+				RelaySPKIPins: map[string][]string{
+					"wss://relay.example.com":         {pinA, pinB},
+					"wss://relay.example.com:443":     {"sha256//" + pinB, pinA},
+					"https://RELAY.EXAMPLE.COM.:443/": {pinA, pinB},
+				},
+				RelayStaticPublicKeys: map[string]string{
+					"wss://relay.example.com":     keyA,
+					"wss://relay.example.com:443": keyA,
+					"wss://relay.example.com.":    keyA,
+				},
+			})
+			if err != nil {
+				t.Fatalf("trial %d: identical aliases rejected unexpectedly: %v", i, err)
+			}
+			if got := tr.StaticPublicKeyFor("wss://relay.example.com"); got != keyA {
+				_ = tr.Close()
+				t.Fatalf("trial %d: StaticPublicKeyFor = %q, want %q", i, got, keyA)
+			}
+			if gotPins := tr.SPKIPinsFor("wss://relay.example.com:443"); len(gotPins) != 2 {
+				_ = tr.Close()
+				t.Fatalf("trial %d: SPKIPinsFor = %v, want 2 pins", i, gotPins)
+			}
+			_ = tr.Close()
+		}
+	})
+
+	t.Run("conflicting_spki_pins_fail_closed_deterministically", func(t *testing.T) {
+		for i := 0; i < trials; i++ {
+			tr, err := NewTransport(TransportConfig{
+				HostPublicKey: hostKey.Public,
+				PhoneKey:      phoneKey,
+				RelaySPKIPins: map[string][]string{
+					"wss://relay.example.com":     {pinA},
+					"wss://relay.example.com:443": {pinB},
+				},
+			})
+			if tr != nil {
+				_ = tr.Close()
+			}
+			if !errors.Is(err, ErrConflictingRelaySPKIPins) {
+				t.Fatalf("trial %d: NewTransport err = %v, want ErrConflictingRelaySPKIPins", i, err)
+			}
+		}
+	})
+
+	t.Run("conflicting_static_keys_fail_closed_deterministically", func(t *testing.T) {
+		for i := 0; i < trials; i++ {
+			tr, err := NewTransport(TransportConfig{
+				HostPublicKey: hostKey.Public,
+				PhoneKey:      phoneKey,
+				RelayStaticPublicKeys: map[string]string{
+					"wss://relay.example.com":     keyA,
+					"https://relay.example.com./": keyB,
+				},
+			})
+			if tr != nil {
+				_ = tr.Close()
+			}
+			if !errors.Is(err, ErrConflictingRelayStaticKey) {
+				t.Fatalf("trial %d: NewTransport err = %v, want ErrConflictingRelayStaticKey", i, err)
+			}
+		}
+	})
+
+	t.Run("hostless_inputs_rejected_by_setters", func(t *testing.T) {
+		tr, err := NewTransport(TransportConfig{
+			HostPublicKey: hostKey.Public,
+			PhoneKey:      phoneKey,
+		})
+		if err != nil {
+			t.Fatalf("NewTransport: %v", err)
+		}
+		defer func() { _ = tr.Close() }()
+
+		for _, hostless := range []string{"wss:///path", "https://", "http:///v1", ""} {
+			if err := tr.SetRelaySPKIPins(hostless, []string{pinA}); err == nil {
+				t.Fatalf("SetRelaySPKIPins(%q) succeeded, want error", hostless)
+			}
+			if err := tr.SetRelayStaticPublicKey(hostless, keyA); err == nil {
+				t.Fatalf("SetRelayStaticPublicKey(%q) succeeded, want error", hostless)
+			}
+		}
+	})
 }

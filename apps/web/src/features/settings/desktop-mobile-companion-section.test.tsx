@@ -592,10 +592,10 @@ describe("DesktopMobileCompanionSection lifecycle", () => {
     });
 
     expect(screen.getByText("Pixel Null Platform")).toBeVisible();
-    expect(screen.getByText("Unknown · v1.4.0")).toBeVisible();
+    expect(screen.getByText("Unknown platform · v1.4.0")).toBeVisible();
     expect(screen.getByText("Last seen unavailable")).toBeVisible();
     expect(screen.getByText("Legacy Phone")).toBeVisible();
-    expect(screen.getByText("Unknown")).toBeVisible();
+    expect(screen.getByText("Unknown platform")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Copy PIN" })).toBeNull();
 
     // Revoking a device with null platform must succeed cleanly.
@@ -701,5 +701,69 @@ describe("DesktopMobileCompanionSection lifecycle", () => {
     expect(afterRun.devices).toEqual([]);
     expect(afterRun.config.port).toBe(48210);
     expect(normalizeDesktopMobileCompanionState(undefined).devices).toEqual([]);
+  });
+
+  it("localizes unknown platform fallback in zh-CN and keeps device revoke working", async () => {
+    await setLanguage("zh-CN");
+    try {
+      const malformedZh = {
+        ...makeCompanionState(),
+        devices: [
+          {
+            deviceId: "dev-zh-null",
+            deviceName: "Phone ZH Null",
+            platform: null,
+            appVersion: "1.4.0",
+            activeSse: false,
+            lastSeenAt: null,
+          },
+          {
+            deviceId: "dev-zh-omitted",
+            deviceName: "Phone ZH Omitted",
+            activeSse: true,
+          },
+        ],
+      } as unknown as DesktopMobileCompanionState;
+      const run = vi.fn(async () => makeCompanionState({ devices: [] }));
+      const bridge: DesktopMobileCompanionBridge = {
+        getState: vi.fn(async () => malformedZh),
+        onState: vi.fn(() => () => undefined),
+        run,
+        openWindow: vi.fn(async () => undefined),
+      };
+
+      render(<DesktopMobileCompanionSection bridge={bridge} />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const zhUnknownPlatform = "\u672a\u77e5\u5e73\u53f0";
+      const zhUnknownLastSeen =
+        "\u4e0a\u6b21\u5728\u7ebf\u65f6\u95f4\u672a\u77e5";
+      expect(
+        screen.getByText(`${zhUnknownPlatform} \u00b7 v1.4.0`),
+      ).toBeVisible();
+      expect(screen.getByText(zhUnknownPlatform)).toBeVisible();
+      expect(screen.getByText(zhUnknownLastSeen)).toBeVisible();
+      expect(screen.queryByText(/Unknown/u)).toBeNull();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "\u64a4\u9500 Phone ZH Null" }),
+      );
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: "\u786e\u8ba4\u64a4\u9500 Phone ZH Null",
+          }),
+        );
+        await Promise.resolve();
+      });
+      expect(run).toHaveBeenCalledWith({
+        op: "device.revoke",
+        deviceId: "dev-zh-null",
+      });
+    } finally {
+      resetLanguageForTest();
+    }
   });
 });

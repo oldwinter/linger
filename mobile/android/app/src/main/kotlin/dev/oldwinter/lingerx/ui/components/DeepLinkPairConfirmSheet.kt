@@ -9,8 +9,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -26,6 +28,32 @@ import dev.oldwinter.lingerx.core.PairConfirmationMode
 import dev.oldwinter.lingerx.core.PairIdentityKind
 import dev.oldwinter.lingerx.core.PendingPairConfirmation
 import dev.oldwinter.lingerx.ui.theme.TownTheme
+
+internal object PairConfirmEndpointDisplayPolicy {
+    const val ENDPOINT_MAX_LINES: Int = Int.MAX_VALUE
+    const val ENDPOINT_SOFT_WRAP: Boolean = true
+    val ENDPOINT_OVERFLOW: TextOverflow = TextOverflow.Clip
+}
+
+internal data class PairConfirmEndpointDisplay(
+    val primaryTarget: String,
+    val secondaryRoutes: List<String>,
+    val vpnRoutes: List<String>,
+) {
+    fun allRenderedUrls(): List<String> = buildList {
+        if (primaryTarget.isNotBlank()) add(primaryTarget)
+        addAll(secondaryRoutes)
+        addAll(vpnRoutes)
+    }
+}
+
+internal fun buildPairConfirmEndpointDisplay(
+    pending: PendingPairConfirmation,
+): PairConfirmEndpointDisplay = PairConfirmEndpointDisplay(
+    primaryTarget = pending.targetAddress,
+    secondaryRoutes = pending.secondaryNonVpnEndpoints(),
+    vpnRoutes = pending.visibleAdditionalVpnEndpoints(),
+)
 
 /**
  * Explicit confirmation sheet required for every external `lingerx://pair` / `linger://pair`
@@ -48,6 +76,7 @@ fun DeepLinkPairConfirmSheet(
         PairConfirmationMode.RELAY -> stringResource(R.string.pair_confirm_mode_relay)
         PairConfirmationMode.DIRECT -> stringResource(R.string.pair_confirm_mode_direct)
     }
+    val endpointDisplay = buildPairConfirmEndpointDisplay(pending)
     val activeHostLabel = activeHost?.let { host ->
         host.name.trim().ifBlank { host.id.trim() }
     }.orEmpty()
@@ -63,7 +92,7 @@ fun DeepLinkPairConfirmSheet(
         },
         title = stringResource(R.string.pair_confirm_title),
         subtitle = stringResource(R.string.pair_confirm_subtitle),
-        scrollable = true,
+        scrollable = false,
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),
@@ -72,135 +101,141 @@ fun DeepLinkPairConfirmSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.muted)
-                    .border(0.75.dp, colors.borderHairline, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.muted)
+                        .border(0.75.dp, colors.borderHairline, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(colors.surface),
-                        contentAlignment = Alignment.Center,
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        TownIcon(
-                            resId = R.drawable.ic_town_shield,
-                            contentDescription = null,
-                            size = 17.dp,
-                            tint = colors.ink,
-                        )
-                    }
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text(
-                            text = pending.hostName,
-                            style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.ink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = stringResource(R.string.pair_confirm_mode_label, modeLabel),
-                            style = TownTheme.typography.badge,
-                            color = colors.inkMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(colors.surface)
-                            .border(0.75.dp, colors.borderHairline, CircleShape)
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                    ) {
-                        Text(
-                            text = modeLabel,
-                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
-                            color = colors.inkSecondary,
-                            maxLines = 1,
-                        )
-                    }
-                }
-
-                PairDetailLine(
-                    label = stringResource(R.string.pair_confirm_address_label),
-                    value = pending.targetAddress,
-                    monospace = true,
-                )
-
-                val secondaryRoutes = pending.secondaryNonVpnEndpoints()
-                if (secondaryRoutes.isNotEmpty()) {
-                    PairEndpointListLine(
-                        label = stringResource(R.string.pair_confirm_fallback_label),
-                        endpoints = secondaryRoutes,
-                    )
-                }
-
-                val additionalVpnRoutes = pending.visibleAdditionalVpnEndpoints()
-                if (additionalVpnRoutes.isNotEmpty()) {
-                    PairEndpointListLine(
-                        label = stringResource(R.string.pair_confirm_vpn_routes_label),
-                        endpoints = additionalVpnRoutes,
-                    )
-                }
-
-                when (pending.identityKind) {
-                    PairIdentityKind.TLS_FINGERPRINT -> {
-                        PairDetailLine(
-                            label = stringResource(R.string.pair_confirm_fp_label),
-                            value = pending.identitySummary,
-                            monospace = true,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(colors.surface),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            TownIcon(
+                                resId = R.drawable.ic_town_shield,
+                                contentDescription = null,
+                                size = 17.dp,
+                                tint = colors.ink,
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = pending.hostName,
+                                style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = stringResource(R.string.pair_confirm_mode_label, modeLabel),
+                                style = TownTheme.typography.badge,
+                                color = colors.inkMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.surface)
+                                .border(0.75.dp, colors.borderHairline, CircleShape)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        ) {
+                            Text(
+                                text = modeLabel,
+                                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
+                                color = colors.inkSecondary,
+                                maxLines = 1,
+                            )
+                        }
                     }
 
-                    PairIdentityKind.RELAY_HOST_KEY -> {
-                        PairDetailLine(
-                            label = stringResource(R.string.pair_confirm_relay_key_label),
-                            value = pending.identitySummary,
-                            monospace = true,
-                        )
-                    }
-
-                    PairIdentityKind.NONE -> {
-                        PairDetailLine(
-                            label = stringResource(R.string.pair_confirm_security_label),
-                            value = stringResource(R.string.pair_confirm_unencrypted_value),
-                            monospace = false,
-                        )
-                    }
-                }
-
-                if (!pending.secondaryIdentitySummary.isNullOrBlank()) {
                     PairDetailLine(
-                        label = stringResource(R.string.pair_confirm_relay_key_label),
-                        value = pending.secondaryIdentitySummary,
+                        label = stringResource(R.string.pair_confirm_address_label),
+                        value = endpointDisplay.primaryTarget,
                         monospace = true,
                     )
-                }
-            }
 
-            if (!pending.tlsEnabled) {
+                    if (endpointDisplay.secondaryRoutes.isNotEmpty()) {
+                        PairEndpointListLine(
+                            label = stringResource(R.string.pair_confirm_fallback_label),
+                            endpoints = endpointDisplay.secondaryRoutes,
+                        )
+                    }
+
+                    if (endpointDisplay.vpnRoutes.isNotEmpty()) {
+                        PairEndpointListLine(
+                            label = stringResource(R.string.pair_confirm_vpn_routes_label),
+                            endpoints = endpointDisplay.vpnRoutes,
+                        )
+                    }
+
+                    when (pending.identityKind) {
+                        PairIdentityKind.TLS_FINGERPRINT -> {
+                            PairDetailLine(
+                                label = stringResource(R.string.pair_confirm_fp_label),
+                                value = pending.identitySummary,
+                                monospace = true,
+                            )
+                        }
+
+                        PairIdentityKind.RELAY_HOST_KEY -> {
+                            PairDetailLine(
+                                label = stringResource(R.string.pair_confirm_relay_key_label),
+                                value = pending.identitySummary,
+                                monospace = true,
+                            )
+                        }
+
+                        PairIdentityKind.NONE -> {
+                            PairDetailLine(
+                                label = stringResource(R.string.pair_confirm_security_label),
+                                value = stringResource(R.string.pair_confirm_unencrypted_value),
+                                monospace = false,
+                            )
+                        }
+                    }
+
+                    if (!pending.secondaryIdentitySummary.isNullOrBlank()) {
+                        PairDetailLine(
+                            label = stringResource(R.string.pair_confirm_relay_key_label),
+                            value = pending.secondaryIdentitySummary,
+                            monospace = true,
+                        )
+                    }
+                }
+
+                if (!pending.tlsEnabled) {
+                    TownNoticeBanner(
+                        message = stringResource(R.string.pair_confirm_plain_http_warning),
+                        isError = true,
+                    )
+                }
+
                 TownNoticeBanner(
-                    message = stringResource(R.string.pair_confirm_plain_http_warning),
-                    isError = true,
+                    message = switchWarning,
+                    isError = false,
+                    isWarning = true,
                 )
             }
-
-            TownNoticeBanner(
-                message = switchWarning,
-                isError = false,
-                isWarning = true,
-            )
 
             Row(
                 modifier = Modifier
@@ -248,8 +283,9 @@ private fun PairEndpointListLine(
                 text = endpoint,
                 style = TownTheme.typography.code,
                 color = colors.ink,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
+                softWrap = PairConfirmEndpointDisplayPolicy.ENDPOINT_SOFT_WRAP,
+                maxLines = PairConfirmEndpointDisplayPolicy.ENDPOINT_MAX_LINES,
+                overflow = PairConfirmEndpointDisplayPolicy.ENDPOINT_OVERFLOW,
             )
         }
     }
@@ -277,8 +313,9 @@ private fun PairDetailLine(
             text = value,
             style = if (monospace) TownTheme.typography.code else TownTheme.typography.meta,
             color = colors.ink,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
+            softWrap = PairConfirmEndpointDisplayPolicy.ENDPOINT_SOFT_WRAP,
+            maxLines = PairConfirmEndpointDisplayPolicy.ENDPOINT_MAX_LINES,
+            overflow = PairConfirmEndpointDisplayPolicy.ENDPOINT_OVERFLOW,
         )
     }
 }

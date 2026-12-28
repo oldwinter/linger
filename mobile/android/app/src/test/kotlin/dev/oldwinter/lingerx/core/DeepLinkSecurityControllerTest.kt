@@ -1,6 +1,9 @@
 package dev.oldwinter.lingerx.core
 
+import androidx.compose.ui.text.style.TextOverflow
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.ui.components.PairConfirmEndpointDisplayPolicy
+import dev.oldwinter.lingerx.ui.components.buildPairConfirmEndpointDisplay
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -1125,5 +1128,98 @@ class DeepLinkSecurityControllerTest {
             assertNull("Expected malformed VPN payload to fail closed: $payload", PairUriPreviewParser.parse(uri))
             assertFalse("Expected isAcceptableDeepLink to reject malformed VPN payload: $payload", PairUriPreviewParser.isAcceptableDeepLink(uri))
         }
+    }
+
+    @Test
+    fun `relay pair parser enforces strict JSON field types and matches Go AdvertisedRelays precedence`() {
+        val vpnUrl = "ws://10.66.0.5:48220"
+        val legacyRelay = "wss://legacy.example.com"
+
+        // Non-array relays, string version, numeric strings, and malformed entries must fail closed even with valid vpn.
+        val malformedTypePayloads = listOf(
+            """{"v":1,"name":"Bad Relays","host_key":"$sampleHostKey","invite":"inv","relays":123,"vpn":["$vpnUrl"]}""",
+            """{"v":1,"name":"String Relays","host_key":"$sampleHostKey","invite":"inv","relays":["$legacyRelay"],"vpn":["$vpnUrl"]}""",
+            """{"v":"1","name":"String Ver","host_key":"$sampleHostKey","invite":"inv","vpn":["$vpnUrl"]}""",
+            """{"v":1,"name":123,"host_key":"$sampleHostKey","invite":"inv","vpn":["$vpnUrl"]}""",
+            """{"v":1,"name":"Bad Invite","host_key":"$sampleHostKey","invite":123,"vpn":["$vpnUrl"]}""",
+            """{"v":1,"name":"Bad HostKey","host_key":123,"hk":"$sampleHostKey","invite":"inv","vpn":["$vpnUrl"]}""",
+            """{"v":1,"name":"Bad Legacy Relay","host_key":"$sampleHostKey","invite":"inv","relay":123,"vpn":["$vpnUrl"]}""",
+            """{"v":1,"name":"Bad Expires","host_key":"$sampleHostKey","invite":"inv","expires_at":999,"vpn":["$vpnUrl"]}""",
+            """{"v":1,"name":"Bad LAN Type","host_key":"$sampleHostKey","invite":"inv","lan":"ws://192.168.1.5:48220","vpn":["$vpnUrl"]}""",
+            """{"v":1,"name":"Bad Pins Type","host_key":"$sampleHostKey","invite":"inv","relays":[{"url":"$legacyRelay","spki_pins":"bad"}]}""",
+            """{"v":1,"name":"Bad Legacy Relay URL","host_key":"$sampleHostKey","invite":"inv","relays":[],"relay":"ws://bad.example:0","vpn":["$vpnUrl"]}""",
+        )
+        for (payload in malformedTypePayloads) {
+            val uri = encodeRelayPairPayload(payload)
+            assertNull("Expected malformed JSON types to fail closed: $payload", PairUriPreviewParser.parse(uri))
+        }
+
+        // Explicit empty relays:[] takes precedence over legacy singular relay (matches Go AdvertisedRelays).
+        val emptyRelaysWithVpn = PairUriPreviewParser.parse(
+            encodeRelayPairPayload(
+                """{"v":1,"name":"Empty Relays VPN","host_key":"$sampleHostKey","invite":"inv_1","relays":[],"relay":"$legacyRelay","vpn":["$vpnUrl"]}""",
+            ),
+        )
+        assertNotNull(emptyRelaysWithVpn)
+        assertEquals(PairConfirmationMode.VPN, emptyRelaysWithVpn!!.mode)
+        assertEquals(vpnUrl, emptyRelaysWithVpn.targetAddress)
+        assertEquals(listOf(vpnUrl), emptyRelaysWithVpn.allDisplayedEndpoints())
+
+        // Explicit empty relays:[] with only legacy relay and no lan/vpn fails closed (matches Go).
+        assertNull(
+            PairUriPreviewParser.parse(
+                encodeRelayPairPayload(
+                    """{"v":1,"name":"Empty Relays Only","host_key":"$sampleHostKey","invite":"inv_2","relays":[],"relay":"$legacyRelay"}""",
+                ),
+            ),
+        )
+
+        // Null relays falls back to legacy singular relay (matches Go nil slice).
+        val nullRelaysFallback = PairUriPreviewParser.parse(
+            encodeRelayPairPayload(
+                """{"v":1,"name":"Null Relays","host_key":"$sampleHostKey","invite":"inv_3","relays":null,"relay":"$legacyRelay","vpn":["$vpnUrl"]}""",
+            ),
+        )
+        assertNotNull(nullRelaysFallback)
+        assertEquals(PairConfirmationMode.RELAY, nullRelaysFallback!!.mode)
+        assertEquals(legacyRelay, nullRelaysFallback.targetAddress)
+        assertEquals(listOf(legacyRelay, vpnUrl), nullRelaysFallback.allDisplayedEndpoints())
+
+        // Filtered official relay inside explicit relays does not fall back to legacy relay.
+        val filteredOfficial = PairUriPreviewParser.parse(
+            encodeRelayPairPayload(
+                """{"v":1,"name":"Filtered Official","host_key":"$sampleHostKey","invite":"inv_4","relays":[{"id":"relay_official_us","url":"wss://official.example.com"}],"relay":"$legacyRelay","vpn":["$vpnUrl"]}""",
+            ),
+        )
+        assertNotNull(filteredOfficial)
+        assertEquals(PairConfirmationMode.VPN, filteredOfficial!!.mode)
+        assertEquals(vpnUrl, filteredOfficial.targetAddress)
+        assertEquals(listOf(vpnUrl), filteredOfficial.allDisplayedEndpoints())
+    }
+
+    @Test
+    fun `confirmation sheet display model preserves long multi-label endpoint URLs without truncation`() {
+        val longRelay = "wss://gateway-alpha-01.branch-office-west-region.internal-relay.example.net:48220/ws"
+        val longLan = "wss://workstation-studio-01.home-lan-segment-alpha.local-office.example.net:48220/ws"
+        val longVpn1 = "wss://wireguard-peer-01.corporate-mesh-west-zone.private-tunnel.example.net:48220/ws"
+        val longVpn2 = "wss://easytier-node-02.backup-overlay-east-zone.private-tunnel.example.net:48220/ws"
+
+        val parsed = PairUriPreviewParser.parse(
+            encodeRelayPairPayload(
+                """{"v":1,"name":"Long Domain Host","host_key":"$sampleHostKey","invite":"inv_long","relays":[{"id":"r1","url":"$longRelay"}],"lan":["$longLan"],"vpn":["$longVpn1","$longVpn2"]}""",
+            ),
+        )
+        assertNotNull(parsed)
+
+        val display = buildPairConfirmEndpointDisplay(parsed!!)
+        assertEquals(longRelay, display.primaryTarget)
+        assertEquals(listOf(longLan), display.secondaryRoutes)
+        assertEquals(listOf(longVpn1, longVpn2), display.vpnRoutes)
+        assertEquals(listOf(longRelay, longLan, longVpn1, longVpn2), display.allRenderedUrls())
+
+        // Confirm endpoint text rendering policy never truncates or ellipsizes URLs on narrow viewports.
+        assertEquals(Int.MAX_VALUE, PairConfirmEndpointDisplayPolicy.ENDPOINT_MAX_LINES)
+        assertTrue(PairConfirmEndpointDisplayPolicy.ENDPOINT_SOFT_WRAP)
+        assertTrue(PairConfirmEndpointDisplayPolicy.ENDPOINT_OVERFLOW != TextOverflow.Ellipsis)
     }
 }

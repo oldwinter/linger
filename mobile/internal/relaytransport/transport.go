@@ -181,29 +181,13 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 	if len(cfg.PhoneKey.Private) != 32 || len(cfg.PhoneKey.Public) != 32 {
 		return nil, errors.New("phone key pair must be 32 bytes")
 	}
-	relayPins := make(map[string][]string, len(cfg.RelaySPKIPins))
-	for rawURL, pins := range cfg.RelaySPKIPins {
-		key := NormalizeRelayEndpointKey(rawURL)
-		if key == "" || len(pins) == 0 {
-			continue
-		}
-		if _, err := parseSPKIPins(pins); err != nil {
-			return nil, fmt.Errorf("invalid relay SPKI pin for %q: %w", rawURL, err)
-		}
-		relayPins[key] = append([]string(nil), pins...)
+	relayPins, err := NormalizeRelaySPKIPinsMap(cfg.RelaySPKIPins)
+	if err != nil {
+		return nil, err
 	}
-	relayStaticKeys := make(map[string]string, len(cfg.RelayStaticPublicKeys))
-	for rawURL, rawStaticKey := range cfg.RelayStaticPublicKeys {
-		key := NormalizeRelayEndpointKey(rawURL)
-		trimmed := strings.TrimSpace(rawStaticKey)
-		if key == "" || trimmed == "" {
-			continue
-		}
-		decoded, err := ParseKey(trimmed)
-		if err != nil {
-			return nil, fmt.Errorf("invalid relay static public key for %q: %w", rawURL, err)
-		}
-		relayStaticKeys[key] = EncodeKey(decoded)
+	relayStaticKeys, err := NormalizeRelayStaticPublicKeysMap(cfg.RelayStaticPublicKeys)
+	if err != nil {
+		return nil, err
 	}
 	dialTimeout := cfg.DialTimeout
 	if dialTimeout <= 0 {

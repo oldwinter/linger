@@ -105,10 +105,10 @@ function formatPin(pin: unknown): string {
   return pin.length === 6 ? `${pin.slice(0, 3)} ${pin.slice(3)}` : pin;
 }
 
-function formatPlatform(platform: unknown): string {
-  if (typeof platform !== "string") return "Unknown";
+function formatPlatform(platform: unknown, unknownLabel: string): string {
+  if (typeof platform !== "string") return unknownLabel;
   const trimmed = platform.trim();
-  if (!trimmed) return "Unknown";
+  if (!trimmed) return unknownLabel;
   const normalized = trimmed.toLowerCase();
   if (normalized === "ios") return "iOS";
   if (normalized === "android") return "Android";
@@ -1107,7 +1107,7 @@ function CompanionDeviceRow({
   readonly translation: ReturnType<typeof useTranslation>;
 }) {
   const { t } = translation;
-  const platformLabel = formatPlatform(device.platform);
+  const platformLabel = formatPlatform(device.platform, t(ux.unknownPlatform));
   const appVersion =
     typeof device.appVersion === "string" ? device.appVersion.trim() : "";
   const versionPart = appVersion

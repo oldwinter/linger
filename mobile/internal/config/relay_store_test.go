@@ -5,6 +5,8 @@ import (
 	"errors"
 	"slices"
 	"testing"
+
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
 func TestStoreRelayProfileAndKeychainSecretLifecycle(t *testing.T) {
@@ -308,4 +310,121 @@ func TestUpdateHostVPNNoiseURLsDistinguishesOmittedFromExplicitEmpty(t *testing.
 	if len(reloaded.VPNNoiseURLs) != 0 {
 		t.Fatalf("explicit empty slice did not clear VPNNoiseURLs: %v", reloaded.VPNNoiseURLs)
 	}
+}
+
+func TestHostRelayPinAndKeyAliasNormalizationAndConflictSafety(t *testing.T) {
+	pinA := relaytransport.ComputeSPKIPin([]byte("stored-relay-pin-a"))
+	pinB := relaytransport.ComputeSPKIPin([]byte("stored-relay-pin-b"))
+	kpA, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kpB, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyA := relaytransport.EncodeKey(kpA.Public)
+	keyB := relaytransport.EncodeKey(kpB.Public)
+
+	t.Run("load deduplicates identical persisted alias entries", func(t *testing.T) {
+		prefs := NewMemoryPreferencesBackend()
+		secrets := NewMemorySecretsBackend()
+		store := NewStore(prefs, secrets)
+		h := HostProfile{
+			ID:            "alias_dedupe",
+			Mode:          HostModeRelay,
+			HostPublicKey: keyA,
+			RelayURL:      "wss://relay.example.test",
+			RelaySPKIPins: map[string][]string{
+				"wss://relay.example.test":     {pinA},
+				"wss://relay.example.test:443": {"sha256//" + pinA},
+			},
+			RelayStaticPublicKeys: map[string]string{
+				"wss://relay.example.test":   keyA,
+				"https://relay.example.test": keyA,
+			},
+		}
+		if err := store.UpsertHost(h); err != nil {
+			t.Fatal(err)
+		}
+
+		reloaded, ok := NewStore(prefs, secrets).Host(h.ID)
+		if !ok {
+			t.Fatal("host not found after reload")
+		}
+		if len(reloaded.RelaySPKIPins) != 1 || len(reloaded.RelaySPKIPins["wss://relay.example.test"]) != 1 {
+			t.Fatalf("expected deduplicated canonical SPKI pins, got %v", reloaded.RelaySPKIPins)
+		}
+		if len(reloaded.RelayStaticPublicKeys) != 1 || reloaded.RelayStaticPublicKeys["wss://relay.example.test"] != keyA {
+			t.Fatalf("expected deduplicated canonical static key, got %v", reloaded.RelayStaticPublicKeys)
+		}
+	})
+
+	t.Run("conflicting persisted aliases remain fail-closed and conflicting updates are rejected", func(t *testing.T) {
+		prefs := NewMemoryPreferencesBackend()
+		secrets := NewMemorySecretsBackend()
+		store := NewStore(prefs, secrets)
+		h := HostProfile{
+			ID:            "alias_conflict",
+			Mode:          HostModeRelay,
+			HostPublicKey: keyA,
+			RelayURL:      "wss://relay.example.test",
+			RelaySPKIPins: map[string][]string{
+				"wss://relay.example.test":     {pinA},
+				"wss://relay.example.test:443": {pinB},
+			},
+			RelayStaticPublicKeys: map[string]string{
+				"wss://relay.example.test":  keyA,
+				"wss://relay.example.test.": keyB,
+			},
+		}
+		if err := store.UpsertHost(h); err != nil {
+			t.Fatal(err)
+		}
+
+		reloaded, ok := NewStore(prefs, secrets).Host(h.ID)
+		if !ok {
+			t.Fatal("host not found after reload")
+		}
+		// Conflicting persisted entries must never be silently collapsed to A or B.
+		if _, err := relaytransport.NormalizeRelaySPKIPinsMap(reloaded.RelaySPKIPins); err == nil {
+			t.Fatalf("expected conflicting persisted SPKI pins to fail closed, got %v", reloaded.RelaySPKIPins)
+		}
+		if _, err := relaytransport.NormalizeRelayStaticPublicKeysMap(reloaded.RelayStaticPublicKeys); err == nil {
+			t.Fatalf("expected conflicting persisted static keys to fail closed, got %v", reloaded.RelayStaticPublicKeys)
+		}
+
+		// Conflicting updates must fail closed.
+		if _, err := store.UpdateHostRelaySPKIPins(h.ID, map[string][]string{
+			"wss://relay.example.test":     {pinA},
+			"wss://relay.example.test:443": {pinB},
+		}); err == nil {
+			t.Fatal("expected UpdateHostRelaySPKIPins to reject conflicting aliases")
+		}
+		if _, err := store.UpdateHostRelayStaticPublicKeys(h.ID, map[string]string{
+			"wss://relay.example.test":  keyA,
+			"wss://relay.example.test.": keyB,
+		}); err == nil {
+			t.Fatal("expected UpdateHostRelayStaticPublicKeys to reject conflicting aliases")
+		}
+
+		// Authoritative rotation replaces stale alias keys cleanly with one canonical entry.
+		if changed, err := store.UpdateHostRelaySPKIPins(h.ID, map[string][]string{
+			"https://relay.example.test:443/": {pinB},
+		}); err != nil || !changed {
+			t.Fatalf("UpdateHostRelaySPKIPins rotation: changed=%v err=%v", changed, err)
+		}
+		if changed, err := store.UpdateHostRelayStaticPublicKeys(h.ID, map[string]string{
+			"https://relay.example.test./": keyB,
+		}); err != nil || !changed {
+			t.Fatalf("UpdateHostRelayStaticPublicKeys rotation: changed=%v err=%v", changed, err)
+		}
+		rotated, _ := NewStore(prefs, secrets).Host(h.ID)
+		if len(rotated.RelaySPKIPins) != 1 || !slices.Equal(rotated.RelaySPKIPins["wss://relay.example.test"], []string{pinB}) {
+			t.Fatalf("expected rotated canonical SPKI pin only, got %v", rotated.RelaySPKIPins)
+		}
+		if len(rotated.RelayStaticPublicKeys) != 1 || rotated.RelayStaticPublicKeys["wss://relay.example.test"] != keyB {
+			t.Fatalf("expected rotated canonical static key only, got %v", rotated.RelayStaticPublicKeys)
+		}
+	})
 }

@@ -491,6 +491,9 @@ func (s *Store) Load() {
 
 	var hosts []HostProfile
 	if s.prefs.Get(prefsHostsKey, &hosts) {
+		for i := range hosts {
+			normalizeLoadedHostRelayMaps(&hosts[i])
+		}
 		s.hosts = hosts
 	} else {
 		s.hosts = nil
@@ -532,6 +535,19 @@ func (s *Store) Load() {
 		}
 	}
 	s.roomOrgs = orgs
+}
+
+func normalizeLoadedHostRelayMaps(h *HostProfile) {
+	if len(h.RelaySPKIPins) > 0 {
+		if normalized, err := relaytransport.NormalizeRelaySPKIPinsMap(h.RelaySPKIPins); err == nil && len(normalized) > 0 {
+			h.RelaySPKIPins = normalized
+		}
+	}
+	if len(h.RelayStaticPublicKeys) > 0 {
+		if normalized, err := relaytransport.NormalizeRelayStaticPublicKeysMap(h.RelayStaticPublicKeys); err == nil && len(normalized) > 0 {
+			h.RelayStaticPublicKeys = normalized
+		}
+	}
 }
 
 func cloneHostProfile(h HostProfile) HostProfile {
@@ -906,6 +922,13 @@ func (s *Store) UpdateHostRelaySPKIPins(id string, relayPins map[string][]string
 	if len(relayPins) == 0 {
 		return false, nil
 	}
+	normalized, err := relaytransport.NormalizeRelaySPKIPinsMap(relayPins)
+	if err != nil {
+		return false, err
+	}
+	if len(normalized) == 0 {
+		return false, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.hosts {
@@ -913,9 +936,11 @@ func (s *Store) UpdateHostRelaySPKIPins(id string, relayPins map[string][]string
 			if s.hosts[i].RelaySPKIPins == nil {
 				s.hosts[i].RelaySPKIPins = map[string][]string{}
 			}
-			for key, pins := range relayPins {
-				if key == "" || len(pins) == 0 {
-					continue
+			for key, pins := range normalized {
+				for existingKey := range s.hosts[i].RelaySPKIPins {
+					if existingKey != key && relaytransport.NormalizeRelayEndpointKey(existingKey) == key {
+						delete(s.hosts[i].RelaySPKIPins, existingKey)
+					}
 				}
 				s.hosts[i].RelaySPKIPins[key] = append([]string(nil), pins...)
 			}
@@ -932,6 +957,13 @@ func (s *Store) UpdateHostRelayStaticPublicKeys(id string, relayKeys map[string]
 	if len(relayKeys) == 0 {
 		return false, nil
 	}
+	normalized, err := relaytransport.NormalizeRelayStaticPublicKeysMap(relayKeys)
+	if err != nil {
+		return false, err
+	}
+	if len(normalized) == 0 {
+		return false, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.hosts {
@@ -939,12 +971,13 @@ func (s *Store) UpdateHostRelayStaticPublicKeys(id string, relayKeys map[string]
 			if s.hosts[i].RelayStaticPublicKeys == nil {
 				s.hosts[i].RelayStaticPublicKeys = map[string]string{}
 			}
-			for key, staticKey := range relayKeys {
-				trimmed := strings.TrimSpace(staticKey)
-				if key == "" || trimmed == "" {
-					continue
+			for key, staticKey := range normalized {
+				for existingKey := range s.hosts[i].RelayStaticPublicKeys {
+					if existingKey != key && relaytransport.NormalizeRelayEndpointKey(existingKey) == key {
+						delete(s.hosts[i].RelayStaticPublicKeys, existingKey)
+					}
 				}
-				s.hosts[i].RelayStaticPublicKeys[key] = trimmed
+				s.hosts[i].RelayStaticPublicKeys[key] = staticKey
 			}
 			return true, s.prefs.Set(prefsHostsKey, s.hosts)
 		}

@@ -29,6 +29,11 @@ import java.net.URLEncoder
 class PhonePiBridgeClient {
     private val json = Json { ignoreUnknownKeys = true }
 
+    private fun isRedirectStatus(code: Int): Boolean = code in 300..399
+
+    private fun redirectRejectedMessage(code: Int): String =
+        "Loopback redirects are disallowed (HTTP $code)"
+
     fun normalizeBaseUrl(rawUrl: String): String =
         LoopbackUrlGuard.validateAndNormalize(rawUrl, DEFAULT_PORT)
             ?: throw IllegalArgumentException("Phone Pi bridge URL must point to loopback (127.0.0.1 or localhost)")
@@ -57,12 +62,12 @@ class PhonePiBridgeClient {
             }
             val code = conn.responseCode
             val latency = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
-            if (code in 300..399) {
+            if (isRedirectStatus(code)) {
                 return@withContext ProbeStatus(
                     probing = false,
                     reachable = false,
                     latencyMs = latency,
-                    error = "Loopback redirects are disallowed (HTTP $code)",
+                    error = redirectRejectedMessage(code),
                 )
             }
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -150,8 +155,8 @@ class PhonePiBridgeClient {
                 out.flush()
             }
             val code = conn.responseCode
-            if (code in 300..399) {
-                throw IOException("Loopback redirects are disallowed (HTTP $code)")
+            if (isRedirectStatus(code)) {
+                throw IOException(redirectRejectedMessage(code))
             }
             if (code !in 200..299) {
                 val errBody = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
@@ -288,8 +293,8 @@ class PhonePiBridgeClient {
         )
     }
 
-    suspend fun abort(rawUrl: String, bearerToken: String, sessionId: String) = withContext(Dispatchers.IO) {
-        val base = runCatching { normalizeBaseUrl(rawUrl) }.getOrNull() ?: return@withContext
+    suspend fun abort(rawUrl: String, bearerToken: String, sessionId: String): Boolean = withContext(Dispatchers.IO) {
+        val base = runCatching { normalizeBaseUrl(rawUrl) }.getOrNull() ?: return@withContext false
         var conn: HttpURLConnection? = null
         try {
             conn = LoopbackUrlGuard.openLoopbackConnection(
@@ -306,16 +311,20 @@ class PhonePiBridgeClient {
             }
             val payload = buildJsonObject { put("session_id", sessionId) }.toString()
             conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-            conn.responseCode
+            val code = conn.responseCode
+            if (isRedirectStatus(code)) {
+                return@withContext false
+            }
+            code in 200..299
         } catch (_: Throwable) {
-            // Best-effort abort signal.
+            false
         } finally {
             runCatching { conn?.disconnect() }
         }
     }
 
-    suspend fun deleteSession(rawUrl: String, bearerToken: String, sessionId: String) = withContext(Dispatchers.IO) {
-        val base = runCatching { normalizeBaseUrl(rawUrl) }.getOrNull() ?: return@withContext
+    suspend fun deleteSession(rawUrl: String, bearerToken: String, sessionId: String): Boolean = withContext(Dispatchers.IO) {
+        val base = runCatching { normalizeBaseUrl(rawUrl) }.getOrNull() ?: return@withContext false
         var conn: HttpURLConnection? = null
         try {
             val encoded = URLEncoder.encode(sessionId, "UTF-8")
@@ -329,9 +338,13 @@ class PhonePiBridgeClient {
                     setRequestProperty("Authorization", "Bearer ${bearerToken.trim()}")
                 }
             }
-            conn.responseCode
+            val code = conn.responseCode
+            if (isRedirectStatus(code)) {
+                return@withContext false
+            }
+            code in 200..299
         } catch (_: Throwable) {
-            // Ignore cleanup failure when bridge is offline.
+            false
         } finally {
             runCatching { conn?.disconnect() }
         }
