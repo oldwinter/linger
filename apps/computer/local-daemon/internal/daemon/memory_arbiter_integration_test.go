@@ -737,9 +737,9 @@ func TestP2_3_P2_4_DaemonModelSourceSpeechTtsAndMediaArbiterErrors(t *testing.T)
 			}
 		}
 
-		// Verify safeLocalMediaError strips raw byte counts and internal model names.
+		// Verify safeLocalMediaError maps arbiter budget denials to typed 503 and strips raw byte counts.
 		status, code, safeMsg := safeLocalMediaError(fmt.Errorf("%w: pinned=1395864371 + requested=14500000000 exceeds safe_budget=16642998272", multimodal.ErrExceedsMemoryBudget))
-		if status != http.StatusConflict || code != "MEMORY_BUDGET_EXCEEDED" || strings.Contains(safeMsg, "1395864371") || strings.Contains(safeMsg, "14500000000") {
+		if status != http.StatusServiceUnavailable || code != localmodels.CodeMemoryArbiterInsufficientHeadroom || strings.Contains(safeMsg, "1395864371") || strings.Contains(safeMsg, "14500000000") {
 			t.Fatalf("safeLocalMediaError(ErrExceedsMemoryBudget) = (%d, %q, %q)", status, code, safeMsg)
 		}
 		status2, code2, safeMsg2 := safeLocalMediaError(&localmodels.LocalModelLoadError{
@@ -936,4 +936,153 @@ func TestR3_P2_11_LocalMediaOCRAndArbiter503IncludeRetryAfterAndRetryable(t *tes
 	if doc.Error.Message != localmodels.MemoryArbiterSafeMessage(localmodels.CodeMemoryArbiterExclusiveLeaseActive) {
 		t.Fatalf("OCR 503 message = %q, want safe message", doc.Error.Message)
 	}
+}
+
+func TestR4_P2_7_LocalMediaHTTPBudgetAndDisallowedYieldReturnTyped503(t *testing.T) {
+	t.Parallel()
+
+	mockMFlux := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a})
+		}
+	}))
+	defer mockMFlux.Close()
+
+	assertTyped503 := func(t *testing.T, label string, rec *httptest.ResponseRecorder, wantCode string) {
+		t.Helper()
+		raw := rec.Body.String()
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s status = %d, want 503 (never 409); body=%s", label, rec.Code, raw)
+		}
+		if rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("%s missing Retry-After header", label)
+		}
+		var doc struct {
+			Error struct {
+				Code      string `json:"code"`
+				Message   string `json:"message"`
+				Retryable bool   `json:"retryable"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+			t.Fatalf("%s decode JSON: %v (body=%s)", label, err, raw)
+		}
+		if doc.Error.Code != wantCode || !doc.Error.Retryable {
+			t.Fatalf("%s error = %+v, want code=%s retryable=true", label, doc.Error, wantCode)
+		}
+		if doc.Error.Message != localmodels.MemoryArbiterSafeMessage(wantCode) {
+			t.Fatalf("%s message = %q, want safe message %q", label, doc.Error.Message, localmodels.MemoryArbiterSafeMessage(wantCode))
+		}
+		for _, leak := range []string{"safe_budget", "pinned=", "requested=", "2147483648", "10737418240", "secret-llm"} {
+			if strings.Contains(raw, leak) {
+				t.Fatalf("%s leaked raw diagnostic token %q in body: %s", label, leak, raw)
+			}
+		}
+	}
+
+	t.Run("ImageBudgetRefusalReturnsTyped503", func(t *testing.T) {
+		t.Parallel()
+		arb := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+			HostTotalMemoryBytes: 24 << 30,
+			SafeBudgetBytes:      2 << 30, // Smaller than z-image-turbo peak.
+			PinnedBytes:          1 << 30,
+		})
+		t.Cleanup(arb.Close)
+
+		mflux, err := multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
+			BaseURL:    mockMFlux.URL,
+			HTTPClient: mockMFlux.Client(),
+			Arbiter:    arb,
+		})
+		if err != nil {
+			t.Fatalf("NewMFluxAdapter: %v", err)
+		}
+		svc, err := NewLocalMediaService(LocalMediaOptions{
+			Arbiter:        arb,
+			MFlux:          mflux,
+			StateDirectory: t.TempDir(),
+			BearerToken:    "tok-budget-503-test-1234567890",
+		})
+		if err != nil {
+			t.Fatalf("NewLocalMediaService: %v", err)
+		}
+		t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+		req := httptest.NewRequest(
+			http.MethodPost,
+			"http://127.0.0.1/v1/local-media/images/generations",
+			strings.NewReader(`{"model":"z-image-turbo","prompt":"mountain sunrise"}`),
+		)
+		req.Host = "127.0.0.1"
+		req.Header.Set("Authorization", "Bearer tok-budget-503-test-1234567890")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		svc.Handler().ServeHTTP(rec, req)
+
+		assertTyped503(t, "image budget refusal", rec, localmodels.CodeMemoryArbiterInsufficientHeadroom)
+	})
+
+	t.Run("DisallowedSoftYieldReturnsTyped503", func(t *testing.T) {
+		t.Parallel()
+		snapCtrl := multimodal.NewSnapshotLLMController(
+			func() *wire.LocalModelsSnapshot {
+				return &wire.LocalModelsSnapshot{
+					Available: true,
+					Models: []wire.LocalModel{
+						{
+							ID:          "secret-llm-8gb",
+							Engine:      localmodels.EngineOMLX,
+							State:       "loaded",
+							MemoryBytes: 8 << 30,
+						},
+					},
+				}
+			},
+			func(context.Context, string) error { return nil },
+		)
+		arb := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+			HostTotalMemoryBytes: 24 << 30,
+			SafeBudgetBytes:      10 << 30, // Fits z-image-turbo alone, requires SoftYield with 8 GiB LLM loaded.
+			PinnedBytes:          1 << 30,
+			LLM:                  snapCtrl,
+		})
+		t.Cleanup(arb.Close)
+
+		mflux, err := multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
+			BaseURL:    mockMFlux.URL,
+			HTTPClient: mockMFlux.Client(),
+			Arbiter:    arb,
+		})
+		if err != nil {
+			t.Fatalf("NewMFluxAdapter: %v", err)
+		}
+		svc, err := NewLocalMediaService(LocalMediaOptions{
+			Arbiter:        arb,
+			MFlux:          mflux,
+			StateDirectory: t.TempDir(),
+			BearerToken:    "tok-yield-503-test-1234567890",
+		})
+		if err != nil {
+			t.Fatalf("NewLocalMediaService: %v", err)
+		}
+		t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+		req := httptest.NewRequest(
+			http.MethodPost,
+			"http://127.0.0.1/v1/local-media/images/generations",
+			strings.NewReader(`{"model":"z-image-turbo","prompt":"mountain sunrise","disallow_soft_yield":true}`),
+		)
+		req.Host = "127.0.0.1"
+		req.Header.Set("Authorization", "Bearer tok-yield-503-test-1234567890")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		svc.Handler().ServeHTTP(rec, req)
+
+		assertTyped503(t, "disallowed soft yield refusal", rec, localmodels.CodeMemoryArbiterInsufficientHeadroom)
+	})
 }

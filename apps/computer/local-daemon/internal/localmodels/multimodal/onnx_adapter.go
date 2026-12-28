@@ -96,6 +96,8 @@ var (
 	ErrOCRPayloadTooLarge = errors.New("local OCR payload exceeds size limit")
 	// ErrONNXServerFailed reports a loopback ONNX server launch or inference failure.
 	ErrONNXServerFailed = errors.New("local ONNX inference server failed")
+
+	errONNXArbiterRebound = errors.New("onnx adapter arbiter binding changed")
 )
 
 // ONNXConfig configures an ONNXAdapter managing the loopback onnx_server.py worker.
@@ -191,6 +193,11 @@ func (w *onnxWorkerInstance) waitChan() chan struct{} {
 	return w.drained
 }
 
+type onnxArbiterBinding struct {
+	arbiter *MemoryArbiter
+	epoch   uint64
+}
+
 // ONNXAdapter manages the isolated loopback onnx_server.py worker with lazy
 // start, idle reclamation, per-process Bearer auth, offline inference isolation,
 // hardware acceleration hot-reload, and an authenticated loopback retrieval
@@ -214,10 +221,11 @@ type ONNXAdapter struct {
 	extractErr         error
 
 	// Lock hierarchy:
-	//   launchMu -> mu -> arbiter.mu
+	//   launchMu -> mu
 	//   arbiterMu -> arbiter.mu
 	// mu and arbiterMu are strictly disjoint and must never be nested in either
-	// direction. closed, workersReaped, and arbiterPtr provide lock-free reads.
+	// direction; arbiter methods are never invoked while holding mu. closed,
+	// workersReaped, and arbiterBinding provide lock-free reads.
 	launchMu      sync.Mutex
 	arbiterMu     sync.Mutex
 	mu            sync.Mutex
@@ -225,7 +233,8 @@ type ONNXAdapter struct {
 	workersReaped atomic.Bool
 
 	arbiter           *MemoryArbiter
-	arbiterPtr        atomic.Pointer[MemoryArbiter]
+	arbiterBindEpoch  uint64
+	arbiterBinding    atomic.Pointer[onnxArbiterBinding]
 	unregisterArbiter func()
 	evictEpoch        uint64
 
@@ -346,7 +355,8 @@ func (a *ONNXAdapter) AttachArbiter(arbiter *MemoryArbiter) {
 			a.unregisterArbiter()
 			a.arbiter = nil
 			a.unregisterArbiter = nil
-			a.arbiterPtr.Store(nil)
+			a.arbiterBindEpoch++
+			a.arbiterBinding.Store(&onnxArbiterBinding{arbiter: nil, epoch: a.arbiterBindEpoch})
 		}
 		return
 	}
@@ -360,7 +370,8 @@ func (a *ONNXAdapter) AttachArbiter(arbiter *MemoryArbiter) {
 		}
 		a.arbiter = nil
 		a.unregisterArbiter = nil
-		a.arbiterPtr.Store(nil)
+		a.arbiterBindEpoch++
+		a.arbiterBinding.Store(&onnxArbiterBinding{arbiter: nil, epoch: a.arbiterBindEpoch})
 		return
 	}
 	// Register the replacement arbiter BEFORE unregistering the previous one so
@@ -381,7 +392,8 @@ func (a *ONNXAdapter) AttachArbiter(arbiter *MemoryArbiter) {
 		newUnregister()
 		a.arbiter = nil
 		a.unregisterArbiter = nil
-		a.arbiterPtr.Store(nil)
+		a.arbiterBindEpoch++
+		a.arbiterBinding.Store(&onnxArbiterBinding{arbiter: nil, epoch: a.arbiterBindEpoch})
 		if oldUnregister != nil {
 			oldUnregister()
 		}
@@ -389,19 +401,29 @@ func (a *ONNXAdapter) AttachArbiter(arbiter *MemoryArbiter) {
 	}
 	a.arbiter = arbiter
 	a.unregisterArbiter = newUnregister
-	a.arbiterPtr.Store(arbiter)
+	a.arbiterBindEpoch++
+	a.arbiterBinding.Store(&onnxArbiterBinding{arbiter: arbiter, epoch: a.arbiterBindEpoch})
 	if oldUnregister != nil {
 		oldUnregister()
 	}
 }
 
+func (a *ONNXAdapter) currentArbiterBinding() (*MemoryArbiter, uint64) {
+	if a == nil {
+		return nil, 0
+	}
+	b := a.arbiterBinding.Load()
+	if b == nil {
+		return nil, 0
+	}
+	return b.arbiter, b.epoch
+}
+
 // Arbiter returns the MemoryArbiter currently attached to this ONNXAdapter
 // without acquiring a.arbiterMu or a.mu.
 func (a *ONNXAdapter) Arbiter() *MemoryArbiter {
-	if a == nil {
-		return nil
-	}
-	return a.arbiterPtr.Load()
+	arb, _ := a.currentArbiterBinding()
+	return arb
 }
 
 func (a *ONNXAdapter) detachArbiter() {
@@ -412,7 +434,8 @@ func (a *ONNXAdapter) detachArbiter() {
 	unregister := a.unregisterArbiter
 	a.arbiter = nil
 	a.unregisterArbiter = nil
-	a.arbiterPtr.Store(nil)
+	a.arbiterBindEpoch++
+	a.arbiterBinding.Store(&onnxArbiterBinding{arbiter: nil, epoch: a.arbiterBindEpoch})
 	a.arbiterMu.Unlock()
 	if unregister != nil {
 		unregister()
@@ -477,7 +500,8 @@ func (a *ONNXAdapter) residentArbiterSnapshotDetail() ResidentProviderSnapshot {
 	b, hasUntaggedWorker := a.residentMemoryBreakdownLocked()
 	var reusableGen string
 	var reusableModels []string
-	collectReusable := func(inst *onnxWorkerInstance) {
+	var reusableBytes uint64
+	collectReusable := func(inst *onnxWorkerInstance, countBytes bool) {
 		if inst == nil || inst.stale || inst.stopping || inst.reaped {
 			return
 		}
@@ -495,21 +519,35 @@ func (a *ONNXAdapter) residentArbiterSnapshotDetail() ResidentProviderSnapshot {
 		}
 		for id := range seen {
 			reusableModels = append(reusableModels, id)
+			if countBytes {
+				reusableBytes = saturatingAddUint64(reusableBytes, onnxModelEstimatedBytes(id))
+			}
+		}
+		if countBytes && reusableBytes == 0 {
+			if fallback := strings.TrimSpace(inst.lastRequestedModel); fallback != "" {
+				reusableBytes = onnxModelEstimatedBytes(fallback)
+			} else if inst.cmd != nil || inst.serverURL != "" || inst.inFlight > 0 {
+				reusableBytes = onnxConservativeWorkerFloorBytes
+			}
 		}
 	}
 	if a.activeInst != nil && !a.activeInst.stale && !a.activeInst.stopping && !a.activeInst.reaped {
-		collectReusable(a.activeInst)
+		collectReusable(a.activeInst, true)
 	} else if a.cmd != nil && a.serverURL != "" && a.hasRunningAccel {
 		reusableGen = onnxResidentGeneration(a.runningAccel, a.evictEpoch)
 		for id, loaded := range a.loadedModels {
 			if loaded && strings.TrimSpace(id) != "" {
 				reusableModels = append(reusableModels, id)
+				reusableBytes = saturatingAddUint64(reusableBytes, onnxModelEstimatedBytes(id))
 			}
+		}
+		if reusableBytes == 0 {
+			reusableBytes = onnxConservativeWorkerFloorBytes
 		}
 	} else {
 		for inst := range a.starting {
 			if inst != nil && !inst.stale && !inst.stopping && !inst.reaped {
-				collectReusable(inst)
+				collectReusable(inst, false)
 				break
 			}
 		}
@@ -525,6 +563,8 @@ func (a *ONNXAdapter) residentArbiterSnapshotDetail() ResidentProviderSnapshot {
 		return ResidentProviderSnapshot{
 			ModelID:            modelID,
 			Bytes:              b.TotalBytes,
+			ReusableBytes:      min(reusableBytes, b.TotalBytes),
+			Active:             true,
 			ActiveModels:       b.ActiveModels,
 			ReusableGeneration: reusableGen,
 			ReusableModels:     reusableModels,
@@ -534,6 +574,8 @@ func (a *ONNXAdapter) residentArbiterSnapshotDetail() ResidentProviderSnapshot {
 		return ResidentProviderSnapshot{
 			ModelID:            ONNXEngineID,
 			Bytes:              onnxConservativeWorkerFloorBytes,
+			ReusableBytes:      min(reusableBytes, onnxConservativeWorkerFloorBytes),
+			Active:             true,
 			ReusableGeneration: reusableGen,
 			ReusableModels:     reusableModels,
 		}
@@ -1868,25 +1910,35 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 
 	// Determine whether this request needs incremental ONNX memory (cold start
 	// or loading a new model ID onto an already-running worker) and atomically
-	// reserve with MemoryArbiter BEFORE spawning or executing the first request.
+	// reserve with the currently bound MemoryArbiter BEFORE spawning or
+	// executing the first request. Track the exact arbiter instance and binding
+	// epoch so AttachArbiter rebinding always releases stale admissions and
+	// re-admits against the replacement arbiter.
 	var (
-		resAdm        *ResidentAdmission
-		admittedDelta uint64
-		admittedGen   string
+		resAdm            *ResidentAdmission
+		admittedArb       *MemoryArbiter
+		admittedBindEpoch uint64
+		admittedDelta     uint64
+		admittedGen       string
 	)
-	defer func() {
-		if resAdm != nil {
-			resAdm.Release()
-		}
-	}()
-
-	admitDelta := func(arb *MemoryArbiter, delta uint64, gen string) error {
+	releaseAdm := func() {
 		if resAdm != nil {
 			resAdm.Release()
 			resAdm = nil
-			admittedDelta = 0
-			admittedGen = ""
 		}
+		admittedArb = nil
+		admittedBindEpoch = 0
+		admittedDelta = 0
+		admittedGen = ""
+	}
+	defer releaseAdm()
+
+	bindingMatches := func(arb *MemoryArbiter, bindEpoch uint64) bool {
+		return arb == admittedArb && bindEpoch == admittedBindEpoch
+	}
+
+	admitDelta := func(arb *MemoryArbiter, bindEpoch uint64, delta uint64, gen string) error {
+		releaseAdm()
 		adm, admErr := arb.AdmitResident(ctx, ResidentAdmissionRequest{
 			ProviderName:     ONNXResidentProviderName,
 			Modality:         ModalityONNX,
@@ -1898,13 +1950,14 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 			return fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
 		}
 		resAdm = adm
+		admittedArb = arb
+		admittedBindEpoch = bindEpoch
 		admittedDelta = delta
 		admittedGen = gen
 		return nil
 	}
 
-	arb := a.Arbiter()
-	if arb != nil {
+	if curArb, curEpoch := a.currentArbiterBinding(); curArb != nil {
 		a.mu.Lock()
 		evictEpoch := a.evictEpoch
 		compatibleActive := a.activeInst != nil && !a.activeInst.stale && !a.activeInst.stopping &&
@@ -1922,55 +1975,83 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 			if alreadyAccounted {
 				delta = 0
 			}
-			if err := admitDelta(arb, delta, onnxResidentGeneration(desiredAccel, evictEpoch)); err != nil {
+			if err := admitDelta(curArb, curEpoch, delta, onnxResidentGeneration(desiredAccel, evictEpoch)); err != nil {
 				return "", "", nil, nil, err
 			}
 		}
 	}
 
 	// Fast path: reuse healthy running child if hardware accel setting matches
-	// and our arbiter admission covers any incremental footprint for targetModelID.
-	a.mu.Lock()
-	if a.closed.Load() {
-		a.mu.Unlock()
-		return "", "", nil, nil, errors.New("onnx adapter is closed")
-	}
-	if a.cmd != nil && a.serverURL != "" && a.hasRunningAccel && a.runningAccel == desiredAccel {
-		active := a.activeInst
-		curGen := onnxResidentGeneration(desiredAccel, a.evictEpoch)
-		modelAlreadyAccounted := active != nil && !active.stale && !active.stopping && trimmedModel != "" &&
-			(active.loadedModels[trimmedModel] || active.pendingModels[trimmedModel] > 0)
-		if arb == nil || (admittedGen == curGen && (admittedDelta >= requiredDelta || modelAlreadyAccounted)) {
-			if arb != nil {
-				if admErr := arb.CheckResidentAdmission(ModalityONNX); admErr != nil {
-					a.mu.Unlock()
-					return "", "", nil, nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
-				}
+	// and our arbiter admission covers the currently bound arbiter instance,
+	// binding epoch, and incremental footprint for targetModelID. Never call
+	// arbiter methods while holding a.mu.
+	if curArb, curEpoch := a.currentArbiterBinding(); curArb == nil || bindingMatches(curArb, curEpoch) {
+		if curArb != nil {
+			if admErr := curArb.CheckResidentAdmission(ModalityONNX); admErr != nil {
+				return "", "", nil, nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
 			}
-			a.inFlight++
-			if active != nil {
-				active.inFlight++
-				if trimmedModel != "" {
-					if active.pendingModels == nil {
-						active.pendingModels = make(map[string]int)
-					}
-					active.pendingModels[trimmedModel]++
-					active.lastRequestedModel = trimmedModel
-				}
-			}
-			a.stopIdleTimerLocked()
-			u, tok := a.serverURL, a.serverToken
+		}
+		var (
+			fastURL    string
+			fastTok    string
+			fastActive *onnxWorkerInstance
+			fastTaken  bool
+		)
+		a.mu.Lock()
+		if a.closed.Load() {
 			a.mu.Unlock()
-			return u, tok, active, func() { a.releaseCall(active, trimmedModel) }, nil
+			return "", "", nil, nil, errors.New("onnx adapter is closed")
+		}
+		liveArb, liveEpoch := a.currentArbiterBinding()
+		if a.cmd != nil && a.serverURL != "" && a.hasRunningAccel && a.runningAccel == desiredAccel &&
+			liveArb == curArb && liveEpoch == curEpoch {
+			active := a.activeInst
+			curGen := onnxResidentGeneration(desiredAccel, a.evictEpoch)
+			modelAlreadyAccounted := active != nil && !active.stale && !active.stopping && trimmedModel != "" &&
+				(active.loadedModels[trimmedModel] || active.pendingModels[trimmedModel] > 0)
+			if liveArb == nil || (bindingMatches(liveArb, liveEpoch) && admittedGen == curGen && (admittedDelta >= requiredDelta || modelAlreadyAccounted)) {
+				a.inFlight++
+				if active != nil {
+					active.inFlight++
+					if trimmedModel != "" {
+						if active.pendingModels == nil {
+							active.pendingModels = make(map[string]int)
+						}
+						active.pendingModels[trimmedModel]++
+						active.lastRequestedModel = trimmedModel
+					}
+				}
+				a.stopIdleTimerLocked()
+				fastURL, fastTok, fastActive, fastTaken = a.serverURL, a.serverToken, active, true
+			}
+		}
+		a.mu.Unlock()
+		if fastTaken {
+			afterArb, afterEpoch := a.currentArbiterBinding()
+			if afterArb != nil {
+				if !bindingMatches(afterArb, afterEpoch) {
+					a.releaseCall(fastActive, trimmedModel)
+					releaseAdm()
+				} else if admErr := afterArb.CheckResidentAdmission(ModalityONNX); admErr != nil {
+					a.releaseCall(fastActive, trimmedModel)
+					return "", "", nil, nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
+				} else {
+					return fastURL, fastTok, fastActive, func() { a.releaseCall(fastActive, trimmedModel) }, nil
+				}
+			} else {
+				return fastURL, fastTok, fastActive, func() { a.releaseCall(fastActive, trimmedModel) }, nil
+			}
 		}
 	}
-	a.mu.Unlock()
 
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
 
 	for {
 		desiredAccel = GetHardwareAccel(a.stateDir).Enabled
+		if curArb, _ := a.currentArbiterBinding(); curArb == nil && resAdm != nil {
+			releaseAdm()
+		}
 		a.mu.Lock()
 		if a.closed.Load() {
 			a.mu.Unlock()
@@ -1978,26 +2059,21 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 		}
 		if a.cmd != nil && a.serverURL != "" {
 			if a.hasRunningAccel && a.runningAccel == desiredAccel {
+				liveArb, liveEpoch := a.currentArbiterBinding()
 				curGen := onnxResidentGeneration(desiredAccel, a.evictEpoch)
 				active := a.activeInst
 				modelAlreadyAccounted := active != nil && !active.stale && !active.stopping && trimmedModel != "" &&
 					(active.loadedModels[trimmedModel] || active.pendingModels[trimmedModel] > 0)
-				if arb != nil && (admittedGen != curGen || (!modelAlreadyAccounted && admittedDelta < requiredDelta)) {
+				if liveArb != nil && (!bindingMatches(liveArb, liveEpoch) || admittedGen != curGen || (!modelAlreadyAccounted && admittedDelta < requiredDelta)) {
 					delta := requiredDelta
 					if modelAlreadyAccounted {
 						delta = 0
 					}
 					a.mu.Unlock()
-					if err := admitDelta(arb, delta, curGen); err != nil {
+					if err := admitDelta(liveArb, liveEpoch, delta, curGen); err != nil {
 						return "", "", nil, nil, err
 					}
 					continue
-				}
-				if arb != nil {
-					if admErr := arb.CheckResidentAdmission(ModalityONNX); admErr != nil {
-						a.mu.Unlock()
-						return "", "", nil, nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
-					}
 				}
 				a.inFlight++
 				if active != nil {
@@ -2013,6 +2089,18 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 				a.stopIdleTimerLocked()
 				u, tok := a.serverURL, a.serverToken
 				a.mu.Unlock()
+				afterArb, afterEpoch := a.currentArbiterBinding()
+				if afterArb != nil {
+					if !bindingMatches(afterArb, afterEpoch) {
+						a.releaseCall(active, trimmedModel)
+						releaseAdm()
+						continue
+					}
+					if admErr := afterArb.CheckResidentAdmission(ModalityONNX); admErr != nil {
+						a.releaseCall(active, trimmedModel)
+						return "", "", nil, nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
+					}
+				}
 				return u, tok, active, func() { a.releaseCall(active, trimmedModel) }, nil
 			}
 			// Hardware acceleration preference toggled: detach current worker to stop
@@ -2035,24 +2123,67 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 			a.mu.Unlock()
 		}
 
-		// Ensure our reservation explicitly covers a new worker generation
-		// (never deduplicating against draining/stopping older generations).
-		if arb != nil {
+		// Ensure our reservation explicitly covers the currently bound arbiter
+		// instance, binding epoch, and new worker generation (never
+		// deduplicating against draining/stopping older generations).
+		curArb, curEpoch := a.currentArbiterBinding()
+		if curArb != nil {
 			a.mu.Lock()
 			curGen := onnxResidentGeneration(desiredAccel, a.evictEpoch)
 			a.mu.Unlock()
-			if admittedGen != curGen || admittedDelta < requiredDelta {
-				if err := admitDelta(arb, requiredDelta, curGen); err != nil {
+			if !bindingMatches(curArb, curEpoch) || admittedGen != curGen || admittedDelta < requiredDelta {
+				if err := admitDelta(curArb, curEpoch, requiredDelta, curGen); err != nil {
 					return "", "", nil, nil, err
 				}
 			}
-			if admErr := arb.CheckResidentAdmission(ModalityONNX); admErr != nil {
+			if admErr := curArb.CheckResidentAdmission(ModalityONNX); admErr != nil {
 				return "", "", nil, nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
 			}
+		} else if resAdm != nil {
+			releaseAdm()
 		}
-		started, err := a.startServerLocked(ctx, desiredAccel, trimmedModel)
+		started, err := a.startServerLocked(ctx, desiredAccel, trimmedModel, admittedArb, admittedBindEpoch)
+		if errors.Is(err, errONNXArbiterRebound) {
+			releaseAdm()
+			continue
+		}
 		if err != nil {
 			return "", "", nil, nil, err
+		}
+		afterArb, afterEpoch := a.currentArbiterBinding()
+		if afterArb != nil && !bindingMatches(afterArb, afterEpoch) {
+			// Arbiter rebound right after startup installed started: detach it
+			// if we are its only caller, release stale admission, and re-admit
+			// against the replacement arbiter.
+			var stopInst *onnxWorkerInstance
+			a.mu.Lock()
+			if a.activeInst == started && started.inFlight == 1 && !started.stopping {
+				a.clearServerLocked()
+				started.stale = true
+				started.inFlight = 0
+				delete(started.pendingModels, trimmedModel)
+				a.markStoppingLocked(started)
+				a.stopWg.Add(1)
+				stopInst = started
+			}
+			a.mu.Unlock()
+			if stopInst != nil {
+				stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
+				_ = a.stopProcess(stopCtx, stopInst.cmd, stopInst.exited)
+				cancel()
+				a.finishStoppingWorker(stopInst)
+				a.stopWg.Done()
+			} else {
+				a.releaseCall(started, trimmedModel)
+			}
+			releaseAdm()
+			continue
+		}
+		if afterArb != nil {
+			if admErr := afterArb.CheckResidentAdmission(ModalityONNX); admErr != nil {
+				a.releaseCall(started, trimmedModel)
+				return "", "", nil, nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
+			}
 		}
 		return started.serverURL, started.serverToken, started, func() { a.releaseCall(started, trimmedModel) }, nil
 	}
@@ -2208,7 +2339,13 @@ func (a *ONNXAdapter) resolveModuleDir() (string, error) {
 	return a.extractedModuleDir, nil
 }
 
-func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnabled bool, targetModelID string) (*onnxWorkerInstance, error) {
+func (a *ONNXAdapter) startServerLocked(
+	ctx context.Context,
+	hardwareAccelEnabled bool,
+	targetModelID string,
+	admittedArb *MemoryArbiter,
+	admittedBindEpoch uint64,
+) (*onnxWorkerInstance, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2276,14 +2413,21 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 	stderrBuf := newBoundedOutputBuffer(maxCapturedCLIOutputBytes)
 	cmd.Stderr = stderrBuf
 
-	// Check a.closed under a.mu immediately before process.Start and register
-	// this startup attempt with stopWg so a concurrent Close cannot return nil
-	// before this launch either aborts or terminates and reaps its child.
+	// Check a.closed and arbiter binding under a.mu immediately before
+	// process.Start and register this startup attempt with stopWg so a
+	// concurrent Close cannot return nil before this launch either aborts or
+	// terminates and reaps its child, and a concurrent AttachArbiter forces
+	// re-admission before spawning.
 	a.mu.Lock()
 	if a.closed.Load() {
 		a.mu.Unlock()
 		_ = stdoutPipe.Close()
 		return nil, errors.New("onnx adapter is closed")
+	}
+	if liveArb, liveEpoch := a.currentArbiterBinding(); liveArb != nil && (liveArb != admittedArb || liveEpoch != admittedBindEpoch) {
+		a.mu.Unlock()
+		_ = stdoutPipe.Close()
+		return nil, errONNXArbiterRebound
 	}
 	startEvictEpoch := a.evictEpoch
 	closeCtx, _ := a.ensureCloseContextLocked()
@@ -2474,17 +2618,24 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 		return nil, fmt.Errorf("%w: server reported non-loopback address", ErrONNXServerFailed)
 	}
 
-	arb := a.Arbiter()
+	var arbBlockedErr error
+	preArb, preEpoch := a.currentArbiterBinding()
+	if preArb != nil {
+		if preArb != admittedArb || preEpoch != admittedBindEpoch {
+			moveStartingToStopping()
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
+			_ = a.stopProcess(stopCtx, cmd, exited)
+			stopCancel()
+			a.finishStoppingWorker(inst)
+			return nil, errONNXArbiterRebound
+		}
+		arbBlockedErr = preArb.CheckResidentAdmission(ModalityONNX)
+	}
 	a.mu.Lock()
 	delete(a.starting, inst)
-	if arb == nil {
-		arb = a.Arbiter()
-	}
-	var arbBlockedErr error
-	if arb != nil {
-		arbBlockedErr = arb.CheckResidentAdmission(ModalityONNX)
-	}
-	if a.closed.Load() || inst.stopping || inst.reaped || a.evictEpoch != startEvictEpoch || arbBlockedErr != nil {
+	curArb, curEpoch := a.currentArbiterBinding()
+	rebound := curArb != nil && (curArb != admittedArb || curEpoch != admittedBindEpoch)
+	if a.closed.Load() || inst.stopping || inst.reaped || a.evictEpoch != startEvictEpoch || arbBlockedErr != nil || rebound {
 		closedNow := a.closed.Load()
 		a.markStoppingLocked(inst)
 		a.mu.Unlock()
@@ -2492,6 +2643,9 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
 		a.finishStoppingWorker(inst)
+		if rebound {
+			return nil, errONNXArbiterRebound
+		}
 		if arbBlockedErr != nil {
 			return nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, arbBlockedErr)
 		}

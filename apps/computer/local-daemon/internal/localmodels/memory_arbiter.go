@@ -29,6 +29,28 @@ const (
 	DefaultAuxiliaryModelFallbackBytes uint64 = 750_000_000
 )
 
+type memoryArbiterUnloadTokenKey struct{}
+
+// WithMemoryArbiterUnloadToken attaches an arbiter-owned unload barrier token
+// to ctx so downstream Library unload handlers executing on behalf of
+// MemoryArbiter join the same atomic unload barrier without self-rejecting.
+func WithMemoryArbiterUnloadToken(ctx context.Context, token uint64) context.Context {
+	if ctx == nil || token == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, memoryArbiterUnloadTokenKey{}, token)
+}
+
+// MemoryArbiterUnloadToken extracts an arbiter-owned unload barrier token from
+// ctx, returning 0 when absent.
+func MemoryArbiterUnloadToken(ctx context.Context) uint64 {
+	if ctx == nil {
+		return 0
+	}
+	tok, _ := ctx.Value(memoryArbiterUnloadTokenKey{}).(uint64)
+	return tok
+}
+
 // MemoryAdmissionRequest describes an incoming local model load admission
 // request evaluated by the centralized unified-memory arbiter.
 type MemoryAdmissionRequest struct {
@@ -244,55 +266,96 @@ func isWeightFileExt(name string) bool {
 	}
 }
 
+// DiskFootprintCandidateNames expands model IDs into candidate relative
+// directory names (preserving exact IDs, normalized oMLX IDs, and slash forms
+// corresponding to "--" normalized segments) for disk footprint lookup.
+func DiskFootprintCandidateNames(rawIDs ...string) []string {
+	if len(rawIDs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(rawIDs)*2)
+	out := make([]string, 0, len(rawIDs)*2)
+	add := func(s string) {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			return
+		}
+		if _, dup := seen[trimmed]; dup {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	for _, raw := range rawIDs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		add(trimmed)
+		if strings.Contains(trimmed, "--") {
+			add(strings.ReplaceAll(trimmed, "--", "/"))
+		}
+		if norm := NormalizeOMLXModelID(trimmed); norm != "" {
+			add(norm)
+		}
+	}
+	return out
+}
+
 func sumRegularModelDirBytes(rootDir string) (uint64, bool) {
 	var weightSum uint64
 	var anySum uint64
 	visited := 0
-	hasSymlink := false
-	truncated := false
+	failed := false
 	var walk func(dir string, depth int)
 	walk = func(dir string, depth int) {
-		if hasSymlink || truncated {
+		if failed {
 			return
 		}
 		if depth > maxDiskFootprintWalkDepth {
-			truncated = true
+			failed = true
 			return
 		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			truncated = true
+			failed = true
 			return
 		}
 		for _, entry := range entries {
-			if hasSymlink || truncated {
+			if failed {
 				return
 			}
 			if visited >= maxDiskFootprintWalkEntries {
-				truncated = true
+				failed = true
 				return
 			}
 			visited++
 			name := entry.Name()
 			if entry.Type()&os.ModeSymlink != 0 {
-				hasSymlink = true
+				failed = true
 				return
 			}
 			full := filepath.Join(dir, name)
 			info, err := os.Lstat(full)
 			if err != nil {
-				truncated = true
+				failed = true
 				return
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
-				hasSymlink = true
+				failed = true
 				return
 			}
-			if strings.HasPrefix(name, ".") || strings.HasSuffix(strings.ToLower(name), ".part") || strings.HasSuffix(strings.ToLower(name), ".part.meta.json") {
-				continue
-			}
+			// Always descend into subdirectories, including hidden directories,
+			// so nested symlinks, unreadable dirs, or weights cannot be skipped.
 			if info.IsDir() {
 				walk(full, depth+1)
+				continue
+			}
+			lowerName := strings.ToLower(name)
+			if strings.HasSuffix(lowerName, ".part") || strings.HasSuffix(lowerName, ".part.meta.json") {
+				continue
+			}
+			if strings.HasPrefix(name, ".") && !isWeightFileExt(name) {
 				continue
 			}
 			if !info.Mode().IsRegular() || info.Size() <= 0 {
@@ -306,23 +369,21 @@ func sumRegularModelDirBytes(rootDir string) (uint64, bool) {
 		}
 	}
 	walk(rootDir, 0)
-	if hasSymlink {
-		return 0, true
-	}
-	if truncated {
+	if failed {
 		return 0, false
 	}
 	if weightSum > 0 {
-		return weightSum, false
+		return weightSum, true
 	}
-	return anySum, false
+	return anySum, true
 }
 
 // EstimateLocalModelDiskBytes resolves a model's on-disk byte footprint by
 // inspecting verified non-symlink model directories under dirs for a
-// .complete.json manifest or regular weight files. Returns 0 when no matching
-// directory or weight files exist, when any symlink is encountered inside a
-// candidate directory or root, or when the directory walk is truncated.
+// .complete.json manifest or regular weight files. Returns 0 fail-closed when
+// no matching directory or weight files exist, when any symlink is encountered
+// at any depth (including hidden subdirectories), or when any directory walk
+// hits an error, depth limit, or entry cap.
 func EstimateLocalModelDiskBytes(dirs []string, candidateNames ...string) uint64 {
 	if len(dirs) == 0 || len(candidateNames) == 0 {
 		return 0
@@ -380,7 +441,17 @@ func EstimateLocalModelDiskBytes(dirs []string, candidateNames ...string) uint64
 			for _, seg := range strings.Split(strings.ReplaceAll(rel, `\`, "/"), "/") {
 				cur = filepath.Join(cur, seg)
 				info, err := os.Lstat(cur)
-				if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				if err != nil {
+					if !os.IsNotExist(err) {
+						return 0
+					}
+					valid = false
+					break
+				}
+				if info.Mode()&os.ModeSymlink != 0 {
+					return 0
+				}
+				if !info.IsDir() {
 					valid = false
 					break
 				}
@@ -388,9 +459,9 @@ func EstimateLocalModelDiskBytes(dirs []string, candidateNames ...string) uint64
 			if !valid {
 				continue
 			}
-			dBytes, hasSymlink := sumRegularModelDirBytes(candidate)
-			if hasSymlink {
-				continue
+			dBytes, walkOK := sumRegularModelDirBytes(candidate)
+			if !walkOK {
+				return 0
 			}
 			if mBytes := readModelManifestBytes(candidate); mBytes > best {
 				best = mBytes
@@ -494,7 +565,7 @@ func (l *Library) LoadedAuxiliaryModels() []AuxiliaryModelFootprint {
 			seen[id] = struct{}{}
 			memBytes := EstimateEmbeddingMemoryBytes(em)
 			if memBytes == 0 {
-				memBytes = EstimateLocalModelDiskBytes(searchDirs, em.ServedModel, id)
+				memBytes = EstimateLocalModelDiskBytes(searchDirs, DiskFootprintCandidateNames(em.ServedModel, id)...)
 			}
 			if memBytes == 0 {
 				memBytes = DefaultAuxiliaryModelFallbackBytes
@@ -611,7 +682,7 @@ func (l *Library) estimateModelMemoryBytesForID(modelID string) (estimatedBytes 
 		if !pinned {
 			pinned = l.isModelPinnedByBackend(matched.ID)
 		}
-		candidateNames = append(candidateNames, matched.ID)
+		candidateNames = append(candidateNames, matched.ID, matched.Name)
 		if est := EstimateModelMemoryBytes(*matched); est > estimatedBytes {
 			estimatedBytes = est
 		}
@@ -644,7 +715,7 @@ func (l *Library) estimateModelMemoryBytesForID(modelID string) (estimatedBytes 
 		}
 	}
 	if estimatedBytes == 0 {
-		if diskBytes := EstimateLocalModelDiskBytes(l.modelDiskSearchDirs(), candidateNames...); diskBytes > estimatedBytes {
+		if diskBytes := EstimateLocalModelDiskBytes(l.modelDiskSearchDirs(), DiskFootprintCandidateNames(candidateNames...)...); diskBytes > estimatedBytes {
 			estimatedBytes = diskBytes
 		}
 	}
@@ -766,13 +837,23 @@ func (l *Library) AcquireAuxiliaryUseCheckedWithError(modelID string) (func(), e
 		return func() {}, errors.New("local model library is closing")
 	}
 	for _, id := range ids {
-		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
+		if l.isUnloadingLocked(id) || l.isArbiterUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
 			l.mu.Unlock()
 			return func() {}, errors.New("auxiliary model is unloading or restarting")
 		}
 	}
+	var arbRelease func()
 	if arb = l.memoryArbiter(); arb != nil {
-		if err := arb.AllowModelExecution(resolved.canonID, resolved.pinned); err != nil {
+		if leaseReg, ok := arb.(interface {
+			AcquireModelUseLease(keys []string, pinned bool) (func(), error)
+		}); ok {
+			rel, arbErr := leaseReg.AcquireModelUseLease(ids, resolved.pinned)
+			if arbErr != nil {
+				l.mu.Unlock()
+				return func() {}, wrapArbiterLoadError(resolved.canonID, arbErr)
+			}
+			arbRelease = rel
+		} else if err := arb.AllowModelExecution(resolved.canonID, resolved.pinned); err != nil {
 			l.mu.Unlock()
 			return func() {}, wrapArbiterLoadError(resolved.canonID, err)
 		}
@@ -797,6 +878,9 @@ func (l *Library) AcquireAuxiliaryUseCheckedWithError(modelID string) (func(), e
 			l.mu.Lock()
 			handoff := func() leaseIdleHandoff {
 				defer l.mu.Unlock()
+				if arbRelease != nil {
+					arbRelease()
+				}
 				return l.releaseLeasesLocked(ids, true)
 			}()
 			l.dispatchIdleHandoff(handoff)

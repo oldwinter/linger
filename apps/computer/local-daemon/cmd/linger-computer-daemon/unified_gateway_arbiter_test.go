@@ -1100,3 +1100,165 @@ func TestR3_P2_10_LoadedEmbeddingViaGatewayUnderExclusiveLeaseReturnsTyped503(t 
 		t.Fatalf("embeddings 503 leaked internal model ID: %s", string(raw))
 	}
 }
+
+func TestR4_P1_1_LibraryUnloadBarrierBlocksStandaloneGatewayLease(t *testing.T) {
+	t.Parallel()
+
+	var loaded atomic.Bool
+	loaded.Store(true)
+	unloadEntered := make(chan struct{})
+	releaseUnload := make(chan struct{})
+	var unloadOnce sync.Once
+	var unloadCalls atomic.Int32
+	const embedBytes uint64 = 2 << 30
+
+	omlxServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && (r.URL.Path == "/health" || r.URL.Path == "/v1/health"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models/status":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{
+					{
+						"id":           "team/heavy-embedding",
+						"model_type":   "embedding",
+						"loaded":       loaded.Load(),
+						"memory_bytes": embedBytes,
+					},
+				},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/unload"):
+			unloadCalls.Add(1)
+			unloadOnce.Do(func() { close(unloadEntered) })
+			<-releaseUnload
+			loaded.Store(false)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"unloaded"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer omlxServer.Close()
+
+	modelsDir := t.TempDir()
+	backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+		BaseURL:               omlxServer.URL,
+		APIKey:                "test-omlx-key",
+		RuntimeDescriptorPath: filepath.Join(modelsDir, "omlx-runtime.json"),
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+
+	lib := localmodels.New(localmodels.Options{
+		StateDirectory: modelsDir,
+		Backends:       []localmodels.LocalModelBackend{backend},
+		Publish:        func(wire.LocalModelsSnapshot) {},
+		RuntimeChanged: func() {},
+		IdleUnloadTTL:  -1,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	arbiter := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		SafeBudgetBytes:      15*1024*1024*1024 + 512*1024*1024,
+		PinnedBytes:          1 << 30,
+	})
+	t.Cleanup(arbiter.Close)
+	lib.SetMemoryArbiter(arbiter)
+
+	localMedia, err := daemon.NewLocalMediaService(daemon.LocalMediaOptions{
+		Arbiter:        arbiter,
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	t.Cleanup(func() { _ = localMedia.Close(context.Background()) })
+
+	// Standalone adapter (library == nil) acquires leases via arbiter.AcquireModelUseLease.
+	standalone := &localModelsCatalogAdapter{
+		omlxBackend:    func() *localmodels.OMLXBackend { return backend },
+		localMedia:     localMedia,
+		localModelsDir: modelsDir,
+	}
+
+	// 1. Start Library unload and block it mid-flight inside backend UnloadModel.
+	unloadDone := make(chan struct {
+		refusal  *wire.LocalModelActionRefusal
+		answered bool
+	}, 1)
+	go func() {
+		ref, ans := lib.Act(context.Background(), localmodels.Action{
+			Name:  localmodels.ActionUnload,
+			Model: "team--heavy-embedding",
+		}, time.Now().Add(10*time.Second))
+		unloadDone <- struct {
+			refusal  *wire.LocalModelActionRefusal
+			answered bool
+		}{refusal: ref, answered: ans}
+	}()
+
+	select {
+	case <-unloadEntered:
+	case <-time.After(5 * time.Second):
+		close(releaseUnload)
+		t.Fatal("timed out waiting for Library unload to enter backend /unload")
+	}
+
+	// 2. While Library unload is blocked mid-flight, standalone gateway lease
+	// acquisition and direct AcquireModelUseLease MUST be refused 3/3 times.
+	for i := range 3 {
+		if rel, leaseErr := standalone.AcquireLeaseWithError("omlx-embed:team--heavy-embedding"); !errors.Is(leaseErr, multimodal.ErrModelUseLeaseBusy) {
+			if rel != nil {
+				rel()
+			}
+			close(releaseUnload)
+			<-unloadDone
+			t.Fatalf("attempt %d: standalone AcquireLeaseWithError during Library unload err = %v, want ErrModelUseLeaseBusy", i+1, leaseErr)
+		}
+		if rel, leaseErr := arbiter.AcquireModelUseLease([]string{"team--heavy-embedding", "team/heavy-embedding"}, false); !errors.Is(leaseErr, multimodal.ErrModelUseLeaseBusy) {
+			if rel != nil {
+				rel()
+			}
+			close(releaseUnload)
+			<-unloadDone
+			t.Fatalf("attempt %d: AcquireModelUseLease during Library unload err = %v, want ErrModelUseLeaseBusy", i+1, leaseErr)
+		}
+	}
+
+	// 3. Unblock Library unload -> completes cleanly and releases the shared barrier.
+	close(releaseUnload)
+	res := <-unloadDone
+	if !res.answered || res.refusal != nil {
+		t.Fatalf("Library ActionUnload failed: answered=%v refusal=%+v", res.answered, res.refusal)
+	}
+	if unloadCalls.Load() != 1 {
+		t.Fatalf("unloadCalls = %d, want 1", unloadCalls.Load())
+	}
+
+	// 4. After Library unload finishes, AcquireModelUseLease succeeds again.
+	relAfter, err := arbiter.AcquireModelUseLease([]string{"team--heavy-embedding", "team/heavy-embedding"}, false)
+	if err != nil {
+		t.Fatalf("AcquireModelUseLease after Library unload finished failed: %v", err)
+	}
+	// While that use lease is held, a new Library unload MUST be refused atomically.
+	loaded.Store(true)
+	lib.Refresh(context.Background())
+	refBusy, ansBusy := lib.Act(context.Background(), localmodels.Action{
+		Name:  localmodels.ActionUnload,
+		Model: "team--heavy-embedding",
+	}, time.Now().Add(5*time.Second))
+	if !ansBusy || refBusy == nil || refBusy.Code != localmodels.CodeModelBusy {
+		relAfter()
+		t.Fatalf("Library ActionUnload while standalone lease held got answered=%v refusal=%+v, want MODEL_BUSY", ansBusy, refBusy)
+	}
+	if unloadCalls.Load() != 1 {
+		relAfter()
+		t.Fatalf("unloadCalls increased to %d while standalone lease held, want 1", unloadCalls.Load())
+	}
+	relAfter()
+}

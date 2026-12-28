@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1216,4 +1217,119 @@ func TestR3_P2_7_LoadedDiskOnlyManifestRetainsFullFootprint(t *testing.T) {
 		t.Fatalf("loaded disk-only manifest MemoryBytes = %d, want %d (must not drop to 750 MB fallback %d)",
 			aux[0].MemoryBytes, wantBytes, DefaultAuxiliaryModelFallbackBytes)
 	}
+}
+
+func TestR4_P2_5_DiskFootprintWalkFailsClosedOnPartialWalkAndHiddenDirSymlink(t *testing.T) {
+	t.Parallel()
+
+	const partialBytes = 65536
+	writeBaselineModel := func(t *testing.T, modelDir string) {
+		t.Helper()
+		if err := os.MkdirAll(modelDir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", modelDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(modelDir, "model.safetensors"), make([]byte, partialBytes), 0o600); err != nil {
+			t.Fatalf("write model.safetensors: %v", err)
+		}
+		manifest := fmt.Sprintf(`{"schema_version":2,"bytes_total":%d}`, partialBytes)
+		if err := os.WriteFile(filepath.Join(modelDir, ".complete.json"), []byte(manifest), 0o600); err != nil {
+			t.Fatalf("write .complete.json: %v", err)
+		}
+	}
+
+	t.Run("EntryCapHitAfterPartialBytesAndManifest", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		modelDir := filepath.Join(root, "cap-model")
+		writeBaselineModel(t, modelDir)
+		for i := range maxDiskFootprintWalkEntries + 10 {
+			name := fmt.Sprintf("extra-%04d.txt", i)
+			if err := os.WriteFile(filepath.Join(modelDir, name), []byte("x"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", name, err)
+			}
+		}
+		if got := EstimateLocalModelDiskBytes([]string{root}, "cap-model"); got != 0 {
+			t.Fatalf("EstimateLocalModelDiskBytes(entry cap exceeded) = %d, want 0 (never partial %d)", got, partialBytes)
+		}
+	})
+
+	t.Run("DepthLimitHitAfterPartialBytesAndManifest", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		modelDir := filepath.Join(root, "depth-model")
+		writeBaselineModel(t, modelDir)
+		deepDir := filepath.Join(modelDir, "d1", "d2", "d3", "d4", "d5")
+		if err := os.MkdirAll(deepDir, 0o700); err != nil {
+			t.Fatalf("mkdir deepDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(deepDir, "leaf.bin"), []byte("1234"), 0o600); err != nil {
+			t.Fatalf("write deep leaf: %v", err)
+		}
+		if got := EstimateLocalModelDiskBytes([]string{root}, "depth-model"); got != 0 {
+			t.Fatalf("EstimateLocalModelDiskBytes(depth limit exceeded) = %d, want 0 (never partial %d)", got, partialBytes)
+		}
+	})
+
+	t.Run("HiddenDirectoryNestedSymlinkFailsClosed", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		modelDir := filepath.Join(root, "hidden-sym-model")
+		writeBaselineModel(t, modelDir)
+		hiddenDir := filepath.Join(modelDir, ".cache")
+		if err := os.MkdirAll(hiddenDir, 0o700); err != nil {
+			t.Fatalf("mkdir .cache: %v", err)
+		}
+		external := filepath.Join(t.TempDir(), "external.safetensors")
+		if err := os.WriteFile(external, make([]byte, 128), 0o600); err != nil {
+			t.Fatalf("write external: %v", err)
+		}
+		if err := os.Symlink(external, filepath.Join(hiddenDir, "weights.safetensors")); err != nil {
+			t.Fatalf("symlink inside .cache: %v", err)
+		}
+		if got := EstimateLocalModelDiskBytes([]string{root}, "hidden-sym-model"); got != 0 {
+			t.Fatalf("EstimateLocalModelDiskBytes(hidden-dir symlink) = %d, want 0 (never partial %d)", got, partialBytes)
+		}
+	})
+
+	t.Run("UnreadableSubdirAfterPartialBytesFailsClosed", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("chmod 000 read-error test requires non-root POSIX environment")
+		}
+		root := t.TempDir()
+		modelDir := filepath.Join(root, "unreadable-model")
+		writeBaselineModel(t, modelDir)
+		blockedDir := filepath.Join(modelDir, "zz_blocked")
+		if err := os.MkdirAll(blockedDir, 0o700); err != nil {
+			t.Fatalf("mkdir blockedDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(blockedDir, "part.bin"), []byte("1234"), 0o600); err != nil {
+			t.Fatalf("write part.bin: %v", err)
+		}
+		if err := os.Chmod(blockedDir, 0o000); err != nil {
+			t.Fatalf("chmod 000: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(blockedDir, 0o700) })
+
+		if got := EstimateLocalModelDiskBytes([]string{root}, "unreadable-model"); got != 0 {
+			t.Fatalf("EstimateLocalModelDiskBytes(unreadable subdir) = %d, want 0 (never partial %d)", got, partialBytes)
+		}
+	})
+
+	t.Run("CleanHiddenSubdirStillSucceeds", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		modelDir := filepath.Join(root, "clean-hidden-model")
+		writeBaselineModel(t, modelDir)
+		hiddenDir := filepath.Join(modelDir, ".meta")
+		if err := os.MkdirAll(hiddenDir, 0o700); err != nil {
+			t.Fatalf("mkdir .meta: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(hiddenDir, "info.json"), []byte(`{}`), 0o600); err != nil {
+			t.Fatalf("write .meta/info.json: %v", err)
+		}
+		if got := EstimateLocalModelDiskBytes([]string{root}, "clean-hidden-model"); got != partialBytes {
+			t.Fatalf("EstimateLocalModelDiskBytes(clean hidden subdir) = %d, want %d", got, partialBytes)
+		}
+	})
 }

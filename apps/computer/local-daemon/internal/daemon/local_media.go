@@ -2072,24 +2072,26 @@ func parseGenerateImageHTTPRequest(w http.ResponseWriter, r *http.Request) (mult
 }
 
 func safeLocalMediaError(err error) (int, string, string) {
-	status, code := classifyLocalMediaError(err)
-	switch {
-	case errors.Is(err, multimodal.ErrExceedsMemoryBudget):
-		return status, code, "Requested local media workload exceeds available unified memory budget."
-	case errors.Is(err, multimodal.ErrSoftYieldDisallowed):
-		return status, code, "Local media workload requires unloading an active local model, which is disallowed by this request."
-	case errors.Is(err, multimodal.ErrSoftYieldFailed):
-		return status, code, "Local media workload is temporarily unavailable while freeing unified memory; retry shortly."
-	case errors.Is(err, multimodal.ErrArbiterClosed):
-		return http.StatusServiceUnavailable, "LOCAL_MEDIA_UNAVAILABLE", "Local media service is shutting down."
-	}
 	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
 		return http.StatusServiceUnavailable, arbCode, localmodels.MemoryArbiterSafeMessage(arbCode)
 	}
+	if arbCode, _, isArb := multimodal.ArbiterErrorCode(err); isArb {
+		return http.StatusServiceUnavailable, arbCode, localmodels.MemoryArbiterSafeMessage(arbCode)
+	}
+	if errors.Is(err, multimodal.ErrArbiterClosed) {
+		return http.StatusServiceUnavailable, "LOCAL_MEDIA_UNAVAILABLE", "Local media service is shutting down."
+	}
+	status, code := classifyLocalMediaError(err)
 	return status, code, err.Error()
 }
 
 func classifyLocalMediaError(err error) (int, string) {
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		return http.StatusServiceUnavailable, arbCode
+	}
+	if arbCode, _, isArb := multimodal.ArbiterErrorCode(err); isArb {
+		return http.StatusServiceUnavailable, arbCode
+	}
 	switch {
 	case errors.Is(err, multimodal.ErrONNXAirgapBlocked):
 		return http.StatusConflict, airgap.ErrorCodeBlocked
@@ -2107,17 +2109,10 @@ func classifyLocalMediaError(err error) (int, string) {
 		errors.Is(err, multimodal.ErrONNXNotInstalled),
 		errors.Is(err, multimodal.ErrONNXModelNotInstalled):
 		return http.StatusServiceUnavailable, "LOCAL_MEDIA_NOT_INSTALLED"
-	case errors.Is(err, multimodal.ErrMemoryArbiterExclusiveLeaseActive):
-		return http.StatusServiceUnavailable, multimodal.CodeArbiterExclusiveLeaseActive
-	case errors.Is(err, multimodal.ErrMemoryArbiterInsufficientHeadroom):
-		return http.StatusServiceUnavailable, multimodal.CodeArbiterInsufficientHeadroom
-	case errors.Is(err, multimodal.ErrExceedsMemoryBudget),
-		errors.Is(err, multimodal.ErrUnsupportedHeavyVideoModel):
+	case errors.Is(err, multimodal.ErrUnsupportedHeavyVideoModel):
 		return http.StatusConflict, "MEMORY_BUDGET_EXCEEDED"
-	case errors.Is(err, multimodal.ErrSoftYieldDisallowed):
-		return http.StatusConflict, "SOFT_YIELD_DISALLOWED"
-	case errors.Is(err, multimodal.ErrSoftYieldFailed):
-		return http.StatusServiceUnavailable, "SOFT_YIELD_FAILED"
+	case errors.Is(err, multimodal.ErrArbiterClosed):
+		return http.StatusServiceUnavailable, "LOCAL_MEDIA_UNAVAILABLE"
 	case errors.Is(err, context.DeadlineExceeded):
 		return http.StatusGatewayTimeout, "LOCAL_MEDIA_TIMEOUT"
 	default:

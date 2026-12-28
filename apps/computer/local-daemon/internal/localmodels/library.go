@@ -267,6 +267,7 @@ type Library struct {
 	// and when an unload is confirmed so a slow pre-unload Refresh never
 	// overwrites confirmed idle state back to loaded.
 	unloading            map[string]int
+	unloadingArb         map[string][]func()
 	unloadEpoch          map[string]uint64
 	unloadConfirmedEpoch map[string]uint64
 	loadCommitEpoch      map[string]uint64
@@ -2396,7 +2397,7 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 				slog.Info("local_models.unload_all_skipped_busy", "model", modelID)
 				return false
 			}
-			releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, false)
+			releaseUnload, reserveErr := l.tryReserveUnloadContextLocked(ctx, []string{modelID}, false)
 			if reserveErr != nil {
 				l.mu.Unlock()
 				slog.Info("local_models.unload_all_skipped_busy", "model", modelID)
@@ -3621,7 +3622,7 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 				}
 			}
 			var reserveErr error
-			releaseUnload, reserveErr = l.tryReserveUnloadLocked([]string{action.Model}, force)
+			releaseUnload, reserveErr = l.tryReserveUnloadContextLocked(ctx, []string{action.Model}, force)
 			if reserveErr != nil {
 				l.mu.Unlock()
 				answer.give(&wire.LocalModelActionRefusal{
@@ -4552,7 +4553,7 @@ func (l *Library) runBackendUnloadAction(
 			})
 			return
 		}
-		releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, action.Force || action.ForceTerminate)
+		releaseUnload, reserveErr := l.tryReserveUnloadContextLocked(ctx, []string{modelID}, action.Force || action.ForceTerminate)
 		if reserveErr != nil {
 			l.mu.Unlock()
 			answer.give(&wire.LocalModelActionRefusal{
