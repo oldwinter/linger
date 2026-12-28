@@ -322,28 +322,17 @@ class WorldRadioController(
     }
 
     fun setAirGappedMode(enabled: Boolean) {
+        if (!enabled) {
+            refreshNetworkStatus()
+        }
         // Update controller state first so any error emitted when in-flight sockets cancel
         // observes airGappedMode=true, then propagate fail-closed to the playback service
         // BEFORE stopping ExoPlayer so sockets abort immediately and MediaSession cannot resume.
-        _state.update { st ->
-            st.copy(
-                airGappedMode = enabled,
-                playbackReason = if (enabled) WorldRadioPlaybackReason.OFFLINE_AIRGAPPED else WorldRadioPlaybackReason.NONE,
-            )
-        }
+        _state.update { st -> WorldRadioPlaybackMachine.applyAirGappedMode(st, enabled) }
         WorldRadioPlaybackBus.setAirGapped(enabled)
         if (enabled) {
             stopExoPlayerOnly()
             bufferWatchdogJob?.cancel()
-            if (!_state.value.ambientPlaying) {
-                _state.update {
-                    it.copy(
-                        playbackStatus = WorldRadioPlaybackStatus.OFFLINE_BLOCKED,
-                        playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
-                        networkMode = WorldRadioNetworkMode.OFFLINE_BLOCKED,
-                    )
-                }
-            }
             syncTimersLoop()
         }
     }
@@ -1018,19 +1007,7 @@ class WorldRadioController(
                 caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
             }.getOrDefault(true)
         }
-        _state.update { st ->
-            if (st.isOnline == online) st
-            else st.copy(
-                isOnline = online,
-                playbackReason = if (!online && !st.ambientPlaying) {
-                    WorldRadioPlaybackReason.OFFLINE_AIRGAPPED
-                } else if (online && st.playbackReason == WorldRadioPlaybackReason.OFFLINE_AIRGAPPED && !st.airGappedMode) {
-                    WorldRadioPlaybackReason.NONE
-                } else {
-                    st.playbackReason
-                },
-            )
-        }
+        _state.update { st -> WorldRadioPlaybackMachine.applyNetworkOnlineChange(st, online) }
     }
 
     private fun buildFallbackExportJson(prefs: WorldRadioPreferencesDto): String {

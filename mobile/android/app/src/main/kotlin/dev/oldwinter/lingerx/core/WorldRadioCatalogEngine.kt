@@ -405,4 +405,113 @@ object WorldRadioPlaybackMachine {
             failedUuids = nextFailed,
         )
     }
+
+    /**
+     * Pure state transition for toggling Air-Gap mode:
+     * - Enabling blocks HTTPS playback (unless local ambient sound is active, which is preserved).
+     * - Disabling while online & idle resets `OFFLINE_BLOCKED` back to `IDLE`, while preserving
+     *   active ambient playback or genuine offline state when `state.isOnline` is false.
+     */
+    fun applyAirGappedMode(
+        state: WorldRadioUiState,
+        enabled: Boolean,
+    ): WorldRadioUiState {
+        if (enabled) {
+            return if (state.ambientPlaying) {
+                state.copy(
+                    airGappedMode = true,
+                    playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
+                )
+            } else {
+                state.copy(
+                    airGappedMode = true,
+                    playbackStatus = WorldRadioPlaybackStatus.OFFLINE_BLOCKED,
+                    playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
+                    networkMode = WorldRadioNetworkMode.OFFLINE_BLOCKED,
+                )
+            }
+        }
+        if (state.ambientPlaying) {
+            return state.copy(
+                airGappedMode = false,
+                playbackReason = if (state.playbackReason == WorldRadioPlaybackReason.OFFLINE_AIRGAPPED) {
+                    defaultIdleReason(state)
+                } else {
+                    state.playbackReason
+                },
+            )
+        }
+        if (!state.isOnline) {
+            return state.copy(
+                airGappedMode = false,
+                playbackStatus = WorldRadioPlaybackStatus.OFFLINE_BLOCKED,
+                playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
+                networkMode = WorldRadioNetworkMode.OFFLINE_BLOCKED,
+            )
+        }
+        return state.copy(
+            airGappedMode = false,
+            playbackStatus = if (state.playbackStatus == WorldRadioPlaybackStatus.OFFLINE_BLOCKED) {
+                WorldRadioPlaybackStatus.IDLE
+            } else {
+                state.playbackStatus
+            },
+            playbackReason = if (state.playbackReason == WorldRadioPlaybackReason.OFFLINE_AIRGAPPED) {
+                defaultIdleReason(state)
+            } else {
+                state.playbackReason
+            },
+            networkMode = if (state.networkMode == WorldRadioNetworkMode.OFFLINE_BLOCKED) {
+                WorldRadioNetworkMode.IDLE
+            } else {
+                state.networkMode
+            },
+        )
+    }
+
+    /** Pure state transition when device network connectivity changes. */
+    fun applyNetworkOnlineChange(
+        state: WorldRadioUiState,
+        online: Boolean,
+    ): WorldRadioUiState {
+        if (state.isOnline == online) return state
+        if (!online) {
+            return state.copy(
+                isOnline = false,
+                playbackReason = if (!state.ambientPlaying) {
+                    WorldRadioPlaybackReason.OFFLINE_AIRGAPPED
+                } else {
+                    state.playbackReason
+                },
+            )
+        }
+        if (state.airGappedMode || state.ambientPlaying) {
+            return state.copy(isOnline = true)
+        }
+        return state.copy(
+            isOnline = true,
+            playbackStatus = if (state.playbackStatus == WorldRadioPlaybackStatus.OFFLINE_BLOCKED) {
+                WorldRadioPlaybackStatus.IDLE
+            } else {
+                state.playbackStatus
+            },
+            networkMode = if (state.networkMode == WorldRadioNetworkMode.OFFLINE_BLOCKED) {
+                WorldRadioNetworkMode.IDLE
+            } else {
+                state.networkMode
+            },
+            playbackReason = if (state.playbackReason == WorldRadioPlaybackReason.OFFLINE_AIRGAPPED) {
+                defaultIdleReason(state)
+            } else {
+                state.playbackReason
+            },
+        )
+    }
+
+    private fun defaultIdleReason(state: WorldRadioUiState): WorldRadioPlaybackReason =
+        if (!state.publicDirectoryEnabled) {
+            WorldRadioPlaybackReason.DIRECTORY_DISABLED_BYO_ONLY
+        } else {
+            WorldRadioPlaybackReason.NONE
+        }
 }
