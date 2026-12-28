@@ -2,6 +2,7 @@ package localtools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -3908,16 +3909,11 @@ func TestMCPClientPollablePipeInterruptibleWriteAndPostAdmitCancel(t *testing.T)
 			_ = serverConn.Close()
 		})
 
-		armedPast := make(chan struct{})
-		var armedOnce sync.Once
+		var writeCalls atomic.Int32
 		obs := &deadlineObserverWriter{
 			dst:       clientConn,
 			deadliner: clientConn,
-			onDeadline: func(dl time.Time) {
-				if !dl.IsZero() {
-					armedOnce.Do(func() { close(armedPast) })
-				}
-			},
+			onWrite:   func() { writeCalls.Add(1) },
 		}
 
 		// Drain any bytes that ever reach serverConn so Write cannot falsely fail
@@ -3957,13 +3953,11 @@ func TestMCPClientPollablePipeInterruptibleWriteAndPostAdmitCancel(t *testing.T)
 
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
+		// Cancel during afterWriteAdmit without waiting for AfterFunc:
+		// writeSyncWithDeadline must abort synchronously at write admission
+		// before calling stdin.Write.
 		client.setAfterWriteAdmit(func() {
 			cancel()
-			select {
-			case <-armedPast:
-			case <-time.After(5 * time.Second):
-				t.Error("AfterFunc did not arm past write deadline")
-			}
 		})
 
 		_, callErr := c.call(ctx, "click", json.RawMessage(`{}`))
@@ -3972,6 +3966,9 @@ func TestMCPClientPollablePipeInterruptibleWriteAndPostAdmitCancel(t *testing.T)
 		}
 		if errors.Is(callErr, errOutcomeUnknown) {
 			t.Fatalf("post-admit cancel with 0 bytes written must not report errOutcomeUnknown: %v", callErr)
+		}
+		if writeCalls.Load() != 0 {
+			t.Fatalf("post-admit cancel still invoked stdin.Write %d time(s), want 0", writeCalls.Load())
 		}
 		if journal.blocked() {
 			t.Fatal("post-admit cancel with 0 bytes written falsely blocked journal")
@@ -4002,16 +3999,11 @@ func TestMCPClientPollablePipeInterruptibleWriteAndPostAdmitCancel(t *testing.T)
 			_ = stdinW.Close()
 		})
 
-		armedPast := make(chan struct{})
-		var armedOnce sync.Once
+		var writeCalls atomic.Int32
 		obs := &deadlineObserverWriter{
 			dst:       stdinW,
 			deadliner: stdinW,
-			onDeadline: func(dl time.Time) {
-				if !dl.IsZero() {
-					armedOnce.Do(func() { close(armedPast) })
-				}
-			},
+			onWrite:   func() { writeCalls.Add(1) },
 		}
 
 		client := &mcpClient{
@@ -4043,13 +4035,11 @@ func TestMCPClientPollablePipeInterruptibleWriteAndPostAdmitCancel(t *testing.T)
 
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
+		// Cancel during afterWriteAdmit without waiting for AfterFunc:
+		// writeSyncWithDeadline must abort synchronously at write admission
+		// before calling stdin.Write.
 		client.setAfterWriteAdmit(func() {
 			cancel()
-			select {
-			case <-armedPast:
-			case <-time.After(5 * time.Second):
-				t.Error("AfterFunc did not arm past write deadline on os.Pipe")
-			}
 		})
 
 		_, callErr := c.call(ctx, "click", json.RawMessage(`{}`))
@@ -4058,6 +4048,9 @@ func TestMCPClientPollablePipeInterruptibleWriteAndPostAdmitCancel(t *testing.T)
 		}
 		if errors.Is(callErr, errOutcomeUnknown) {
 			t.Fatalf("os.Pipe post-admit cancel must not report errOutcomeUnknown: %v", callErr)
+		}
+		if writeCalls.Load() != 0 {
+			t.Fatalf("os.Pipe post-admit cancel still invoked stdin.Write %d time(s), want 0", writeCalls.Load())
 		}
 		if journal.blocked() {
 			t.Fatal("os.Pipe post-admit cancel falsely blocked journal")
@@ -4230,8 +4223,8 @@ func TestMCPClientPollablePipeInterruptibleWriteAndPostAdmitCancel(t *testing.T)
 
 		select {
 		case callErr := <-callDone:
-			if !errors.Is(callErr, errOutcomeUnknown) || !errors.Is(callErr, context.Canceled) {
-				t.Fatalf("os.Pipe partial write cancel err = %v, want errOutcomeUnknown + Canceled", callErr)
+			if !errors.Is(callErr, errOutcomeUnknown) || !errors.Is(callErr, context.Canceled) || !errors.Is(callErr, os.ErrDeadlineExceeded) {
+				t.Fatalf("os.Pipe partial write cancel err = %v, want errOutcomeUnknown + Canceled + os.ErrDeadlineExceeded", callErr)
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("os.Pipe partial write did not unblock on cancel")
@@ -4684,11 +4677,12 @@ func TestSecureFormCheckoutEvictsNonReusableIdleBrowserOutsideLock(t *testing.T)
 			exited:    exited,
 			stop: func() {
 				stopCalled.Store(true)
-				// Acquiring m.mu inside stop() deadlocks if eviction called
-				// close() while still holding m.mu.
-				m.mu.Lock()
-				stopSawUnlocked.Store(true)
-				m.mu.Unlock()
+				// Use non-blocking TryLock so a regression that calls close()
+				// while holding m.mu fails immediately instead of deadlocking.
+				if m.mu.TryLock() {
+					stopSawUnlocked.Store(true)
+					m.mu.Unlock()
+				}
 				_ = stdinR.Close()
 				_ = stdoutW.Close()
 				exitOnce.Do(func() { close(exited) })
@@ -4699,7 +4693,11 @@ func TestSecureFormCheckoutEvictsNonReusableIdleBrowserOutsideLock(t *testing.T)
 			_ = client.close()
 			_ = stdinR.Close()
 			_ = stdoutR.Close()
-			<-client.done
+			select {
+			case <-client.done:
+			case <-time.After(5 * time.Second):
+				t.Error("client.read did not exit during cleanup")
+			}
 		})
 
 		// Trigger async server-initiated request reply while client is idle.
@@ -4745,7 +4743,9 @@ func TestSecureFormCheckoutEvictsNonReusableIdleBrowserOutsideLock(t *testing.T)
 		if !stopCalled.Load() || !stopSawUnlocked.Load() {
 			t.Fatalf("tainted idle userChrome session was not closed outside m.mu: stop=%v unlocked=%v", stopCalled.Load(), stopSawUnlocked.Load())
 		}
-		m.mu.Lock()
+		if !m.mu.TryLock() {
+			t.Fatal("acquireSecureFormBrowserClient returned with m.mu still locked")
+		}
 		remaining := len(m.userChromeSessions)
 		m.mu.Unlock()
 		if remaining != 0 {
@@ -4774,11 +4774,567 @@ func TestSecureFormCheckoutEvictsNonReusableIdleBrowserOutsideLock(t *testing.T)
 		if !stopCalled.Load() || !stopSawUnlocked.Load() {
 			t.Fatalf("tainted idle agentBrowser session was not closed outside m.mu: stop=%v unlocked=%v", stopCalled.Load(), stopSawUnlocked.Load())
 		}
-		m.mu.Lock()
+		if !m.mu.TryLock() {
+			t.Fatal("acquireSecureFormBrowserClient returned with m.mu still locked")
+		}
 		remaining := len(m.agentBrowserSessions)
 		m.mu.Unlock()
 		if remaining != 0 {
 			t.Fatalf("tainted idle agentBrowser session remained in pool: len=%d", remaining)
+		}
+	})
+}
+
+func TestCuaDrainFullPollablePipeReclaimsClientAndFailsFastOnRetry(t *testing.T) {
+	// Mutates package-level cleanupTimeout; must remain non-parallel.
+	shortenForTest(t, &cleanupTimeout, 140*time.Millisecond)
+
+	t.Run("full_os_pipe_zero_progress_reclaims_and_fails_fast", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows anonymous os.Pipe does not support SetWriteDeadline")
+		}
+		stdinR, stdinW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdoutR, stdoutW, err := os.Pipe()
+		if err != nil {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			t.Fatal(err)
+		}
+		exited := make(chan struct{})
+		var exitOnce sync.Once
+		var stopCalled atomic.Bool
+		client := &mcpClient{
+			pending:   map[uint64]chan rpcReply{},
+			stdin:     stdinW,
+			stdout:    stdoutR,
+			writeSlot: make(chan struct{}, 1),
+			done:      make(chan struct{}),
+			exited:    exited,
+			stop: func() {
+				stopCalled.Store(true)
+				_ = stdinR.Close()
+				_ = stdoutW.Close()
+				exitOnce.Do(func() { close(exited) })
+			},
+		}
+		go client.read()
+		t.Cleanup(func() {
+			_ = client.close()
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			exitOnce.Do(func() { close(exited) })
+			select {
+			case <-client.done:
+			case <-time.After(5 * time.Second):
+				t.Error("client.read did not exit during cleanup")
+			}
+		})
+
+		// Fill the kernel pipe buffer completely so the next write blocks with
+		// n == 0 bytes accepted, without marking writeCorrupted on client.
+		chunk := bytes.Repeat([]byte("z"), 4096)
+		for {
+			if err := stdinW.SetWriteDeadline(time.Now().Add(10 * time.Millisecond)); err != nil {
+				t.Fatalf("SetWriteDeadline(fill): %v", err)
+			}
+			_, werr := stdinW.Write(chunk)
+			if errors.Is(werr, os.ErrDeadlineExceeded) {
+				break
+			}
+			if werr != nil {
+				t.Fatalf("fill os.Pipe: %v", werr)
+			}
+		}
+		// Fill any remaining sub-page space down to 0 free bytes.
+		oneByte := []byte{'x'}
+		for {
+			if err := stdinW.SetWriteDeadline(time.Now().Add(5 * time.Millisecond)); err != nil {
+				t.Fatalf("SetWriteDeadline(fill 1B): %v", err)
+			}
+			_, werr := stdinW.Write(oneByte)
+			if errors.Is(werr, os.ErrDeadlineExceeded) {
+				break
+			}
+			if werr != nil {
+				t.Fatalf("fill os.Pipe 1B: %v", werr)
+			}
+		}
+		if err := stdinW.SetWriteDeadline(time.Time{}); err != nil {
+			t.Fatalf("SetWriteDeadline(clear): %v", err)
+		}
+
+		journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := journal.begin(t.Context(), actionIdentity{AgentID: "a", OperationID: "op", Session: "full-os-pipe"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := receipt.finish(false); err != nil {
+			t.Fatal(err)
+		}
+		m := &Manager{journal: journal, operations: map[*operation]bool{}}
+		op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+		c := &cuaSession{
+			op:           op,
+			client:       client,
+			label:        "full-os-pipe",
+			permitted:    true,
+			started:      true,
+			mutated:      true,
+			unknown:      receipt,
+			desktopCheck: func() error { return nil },
+		}
+		op.cua = c
+
+		if client.isWriteCorrupted() || client.activeWriteID() != 0 {
+			t.Fatalf("precondition failed: corrupted=%v activeWriteID=%d", client.isWriteCorrupted(), client.activeWriteID())
+		}
+
+		// First drain blocks for cleanupTimeout on the completely full pipe
+		// (n == 0, errWriteBlockedTimeout) and must reclaim client immediately.
+		firstErr := c.drain()
+		if !errors.Is(firstErr, mcpproxy.ErrCleanupUnconfirmed) {
+			t.Fatalf("first drain err = %v, want ErrCleanupUnconfirmed", firstErr)
+		}
+		if !stopCalled.Load() || !client.isClosing() {
+			t.Fatalf("full-budget zero-progress pipe stall did not reclaim client: stop=%v closing=%v", stopCalled.Load(), client.isClosing())
+		}
+		if !journal.blocked() || c.ended {
+			t.Fatalf("reclaimed full-pipe drain cleared state: blocked=%v ended=%v", journal.blocked(), c.ended)
+		}
+
+		// Second drain retry must fail fast instead of stalling another cleanupTimeout.
+		retryStart := time.Now()
+		retryErr := c.drain()
+		if !errors.Is(retryErr, mcpproxy.ErrCleanupUnconfirmed) {
+			t.Fatalf("retry drain err = %v, want ErrCleanupUnconfirmed", retryErr)
+		}
+		if elapsed := time.Since(retryStart); elapsed >= cleanupTimeout/2 {
+			t.Fatalf("retry drain stalled for %v after full-pipe reclaim (cleanupTimeout=%v)", elapsed, cleanupTimeout)
+		}
+		if !journal.blocked() || c.ended {
+			t.Fatalf("retry drain cleared state: blocked=%v ended=%v", journal.blocked(), c.ended)
+		}
+	})
+
+	t.Run("responsive_pollable_pipe_late_poll_timeout_not_killed", func(t *testing.T) {
+		clientConn, serverConn := net.Pipe()
+		exited := make(chan struct{})
+		var exitOnce sync.Once
+		var stopCalled atomic.Bool
+		client := &mcpClient{
+			pending:   map[uint64]chan rpcReply{},
+			stdin:     clientConn,
+			stdout:    clientConn,
+			writeSlot: make(chan struct{}, 1),
+			done:      make(chan struct{}),
+			exited:    exited,
+			stop: func() {
+				stopCalled.Store(true)
+				_ = clientConn.Close()
+				_ = serverConn.Close()
+				exitOnce.Do(func() { close(exited) })
+			},
+		}
+		go client.read()
+		t.Cleanup(func() {
+			_ = client.close()
+			_ = clientConn.Close()
+			_ = serverConn.Close()
+			exitOnce.Do(func() { close(exited) })
+			select {
+			case <-client.done:
+			case <-time.After(5 * time.Second):
+				t.Error("client.read did not exit during cleanup")
+			}
+		})
+
+		poll1Replied := make(chan struct{})
+		resumeServer := make(chan struct{})
+		var resumeOnce sync.Once
+		t.Cleanup(func() { resumeOnce.Do(func() { close(resumeServer) }) })
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			dec, enc := json.NewDecoder(serverConn), json.NewEncoder(serverConn)
+			// Poll 1: reply session_cleanup_pending so wroteAny becomes true.
+			var req1 struct{ ID uint64 }
+			if dec.Decode(&req1) != nil {
+				return
+			}
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req1.ID,
+				"result":  map[string]any{"isError": true, "structuredContent": map[string]any{"code": "session_cleanup_pending"}},
+			})
+			close(poll1Replied)
+
+			// Pause reading so poll 2 blocks in net.Pipe.Write until cleanupTimeout
+			// expires with n == 0 (errWriteBlockedTimeout).
+			<-resumeServer
+
+			// Retry drain poll: reply active=false to confirm cleanup.
+			var req2 struct{ ID uint64 }
+			if dec.Decode(&req2) != nil {
+				return
+			}
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req2.ID,
+				"result":  map[string]any{"structuredContent": map[string]any{"session": "responsive-pollable", "active": false}},
+			})
+		}()
+
+		journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := journal.begin(t.Context(), actionIdentity{AgentID: "a", OperationID: "op", Session: "responsive-pollable"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := receipt.finish(false); err != nil {
+			t.Fatal(err)
+		}
+		m := &Manager{journal: journal, operations: map[*operation]bool{}}
+		op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+		c := &cuaSession{
+			op:           op,
+			client:       client,
+			label:        "responsive-pollable",
+			permitted:    true,
+			started:      true,
+			mutated:      true,
+			unknown:      receipt,
+			desktopCheck: func() error { return nil },
+		}
+		op.cua = c
+
+		firstErr := c.drain()
+		if !errors.Is(firstErr, mcpproxy.ErrCleanupUnconfirmed) {
+			t.Fatalf("first drain err = %v, want ErrCleanupUnconfirmed", firstErr)
+		}
+		select {
+		case <-poll1Replied:
+		case <-time.After(5 * time.Second):
+			t.Fatal("poll 1 did not run")
+		}
+		if stopCalled.Load() || client.isClosing() {
+			t.Fatalf("drain killed responsive pollable driver after poll 1 succeeded: stop=%v closing=%v", stopCalled.Load(), client.isClosing())
+		}
+		if !journal.blocked() || c.ended {
+			t.Fatalf("unconfirmed drain cleared state: blocked=%v ended=%v", journal.blocked(), c.ended)
+		}
+
+		resumeOnce.Do(func() { close(resumeServer) })
+		if retryErr := c.drain(); retryErr != nil {
+			t.Fatalf("retry drain failed on responsive pollable driver: %v", retryErr)
+		}
+		if journal.blocked() || !c.ended {
+			t.Fatalf("confirmed retry drain did not release host: blocked=%v ended=%v", journal.blocked(), c.ended)
+		}
+		select {
+		case <-serverDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("server goroutine did not exit")
+		}
+	})
+}
+
+func TestMCPClientCustomCancelCausePreservesContextCanceledForCuaRead(t *testing.T) {
+	t.Parallel()
+	customPauseErr := errors.New("human takeover pause budget exceeded")
+
+	newReadSession := func(t *testing.T, stdin io.WriteCloser, stdout io.ReadCloser) (*mcpClient, *cuaSession, *actionJournal) {
+		t.Helper()
+		exited := make(chan struct{})
+		client := &mcpClient{
+			pending:   map[uint64]chan rpcReply{},
+			stdin:     stdin,
+			stdout:    stdout,
+			writeSlot: make(chan struct{}, 1),
+			done:      make(chan struct{}),
+			exited:    exited,
+			stop:      func() {},
+		}
+		go client.read()
+		t.Cleanup(func() {
+			_ = stdin.Close()
+			_ = stdout.Close()
+			close(exited)
+			select {
+			case <-client.done:
+			case <-time.After(5 * time.Second):
+				t.Error("client.read did not exit during cleanup")
+			}
+		})
+		journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &Manager{journal: journal, operations: map[*operation]bool{}}
+		op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+		c := &cuaSession{
+			op:           op,
+			client:       client,
+			label:        "custom-cancel-cause-read",
+			permitted:    true,
+			started:      true,
+			desktopCheck: func() error { return nil },
+		}
+		op.cua = c
+		return client, c, journal
+	}
+
+	t.Run("write_stage_custom_cancel_cause", func(t *testing.T) {
+		t.Parallel()
+		clientConn, serverConn := net.Pipe()
+		t.Cleanup(func() { _ = serverConn.Close() })
+		client, c, journal := newReadSession(t, clientConn, clientConn)
+
+		ctx, cancelCause := context.WithCancelCause(t.Context())
+		defer cancelCause(nil)
+		client.setAfterWriteAdmit(func() {
+			cancelCause(customPauseErr)
+		})
+
+		_, callErr := c.call(ctx, "get_window_state", json.RawMessage(`{}`))
+		if !errors.Is(callErr, customPauseErr) || !errors.Is(callErr, context.Canceled) {
+			t.Fatalf("write-stage custom cancel err = %v, want customPauseErr + context.Canceled", callErr)
+		}
+		if journal.blocked() {
+			t.Fatal("cancelled read-only CUA call with custom cause falsely blocked action journal")
+		}
+	})
+
+	t.Run("response_stage_custom_cancel_cause", func(t *testing.T) {
+		t.Parallel()
+		clientConn, serverConn := net.Pipe()
+		t.Cleanup(func() { _ = serverConn.Close() })
+		_, c, journal := newReadSession(t, clientConn, clientConn)
+
+		reqRead := make(chan struct{})
+		go func() {
+			dec := json.NewDecoder(serverConn)
+			var req json.RawMessage
+			if dec.Decode(&req) == nil {
+				close(reqRead)
+			}
+		}()
+
+		ctx, cancelCause := context.WithCancelCause(t.Context())
+		defer cancelCause(nil)
+		callDone := make(chan error, 1)
+		go func() {
+			_, err := c.call(ctx, "get_window_state", json.RawMessage(`{}`))
+			callDone <- err
+		}()
+
+		select {
+		case <-reqRead:
+		case <-time.After(5 * time.Second):
+			t.Fatal("server did not receive read request")
+		}
+		cancelCause(customPauseErr)
+
+		select {
+		case callErr := <-callDone:
+			if !errors.Is(callErr, customPauseErr) || !errors.Is(callErr, context.Canceled) {
+				t.Fatalf("response-stage custom cancel err = %v, want customPauseErr + context.Canceled", callErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("read call did not return after custom cancelCause")
+		}
+		if journal.blocked() {
+			t.Fatal("cancelled read-only CUA call awaiting reply with custom cause falsely blocked action journal")
+		}
+	})
+
+	t.Run("closed_transport_with_custom_cancel_cause", func(t *testing.T) {
+		t.Parallel()
+		clientConn, serverConn := net.Pipe()
+		t.Cleanup(func() { _ = serverConn.Close() })
+		_, c, journal := newReadSession(t, clientConn, clientConn)
+
+		reqRead := make(chan struct{})
+		go func() {
+			dec := json.NewDecoder(serverConn)
+			var req json.RawMessage
+			if dec.Decode(&req) == nil {
+				close(reqRead)
+			}
+		}()
+
+		ctx, cancelCause := context.WithCancelCause(t.Context())
+		defer cancelCause(nil)
+		callDone := make(chan error, 1)
+		go func() {
+			_, err := c.call(ctx, "get_window_state", json.RawMessage(`{}`))
+			callDone <- err
+		}()
+
+		select {
+		case <-reqRead:
+		case <-time.After(5 * time.Second):
+			t.Fatal("server did not receive read request")
+		}
+		// Cancel with custom cause and immediately close transport so <-c.done
+		// can win the select alongside <-ctx.Done().
+		cancelCause(customPauseErr)
+		_ = serverConn.Close()
+
+		select {
+		case callErr := <-callDone:
+			if !errors.Is(callErr, customPauseErr) || !errors.Is(callErr, context.Canceled) {
+				t.Fatalf("closed-transport custom cancel err = %v, want customPauseErr + context.Canceled", callErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("read call did not return after cancel + transport close")
+		}
+		if journal.blocked() {
+			t.Fatal("cancelled read-only CUA call with custom cause + closed transport falsely blocked action journal")
+		}
+	})
+}
+
+func TestMCPClientOverlappingCloseSharesSingleDeadline(t *testing.T) {
+	// Mutates package-level clientCloseTimeout; must remain non-parallel.
+	t.Run("overlapping_callers_share_single_timeout", func(t *testing.T) {
+		shortenForTest(t, &clientCloseTimeout, 200*time.Millisecond)
+		stdinR, stdinW := io.Pipe()
+		exited := make(chan struct{})
+		t.Cleanup(func() {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			close(exited)
+		})
+
+		firstStarted := make(chan struct{})
+		client := &mcpClient{
+			stdin:  stdinW,
+			done:   make(chan struct{}),
+			exited: exited, // stays open so close() hits the shared deadline
+			stop:   func() { close(firstStarted) },
+		}
+
+		type closeResult struct {
+			err error
+			at  time.Time
+		}
+		res1Ch := make(chan closeResult, 1)
+		res2Ch := make(chan closeResult, 1)
+		start := time.Now()
+		go func() {
+			err := client.close()
+			res1Ch <- closeResult{err: err, at: time.Now()}
+		}()
+		select {
+		case <-firstStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first close did not invoke stop")
+		}
+
+		// Launch a second overlapping close halfway through clientCloseTimeout.
+		// It must share the first caller's deadline rather than starting a fresh
+		// 200ms timer.
+		time.Sleep(100 * time.Millisecond)
+		go func() {
+			err := client.close()
+			res2Ch <- closeResult{err: err, at: time.Now()}
+		}()
+
+		var r1, r2 closeResult
+		select {
+		case r1 = <-res1Ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first close did not return")
+		}
+		select {
+		case r2 = <-res2Ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("second overlapping close did not return")
+		}
+
+		if !errors.Is(r1.err, mcpproxy.ErrCleanupUnconfirmed) || !errors.Is(r2.err, mcpproxy.ErrCleanupUnconfirmed) {
+			t.Fatalf("overlapping close errs = (%v, %v), want both ErrCleanupUnconfirmed", r1.err, r2.err)
+		}
+		skew := r2.at.Sub(r1.at)
+		if skew < 0 {
+			skew = -skew
+		}
+		if skew >= 75*time.Millisecond {
+			t.Fatalf("overlapping close callers did not wake together: skew=%v (r1=%v, r2=%v)", skew, r1.at.Sub(start), r2.at.Sub(start))
+		}
+		if elapsed2 := r2.at.Sub(start); elapsed2 >= 280*time.Millisecond {
+			t.Fatalf("second overlapping close started a separate timer: elapsed=%v, want ~200ms", elapsed2)
+		}
+
+		// A third call after the shared deadline must return instantaneously.
+		retryStart := time.Now()
+		if err := client.close(); !errors.Is(err, mcpproxy.ErrCleanupUnconfirmed) {
+			t.Fatalf("third close err = %v, want ErrCleanupUnconfirmed", err)
+		}
+		if retryElapsed := time.Since(retryStart); retryElapsed >= 50*time.Millisecond {
+			t.Fatalf("post-timeout close retry stalled for %v, want instant return", retryElapsed)
+		}
+	})
+
+	t.Run("overlapping_callers_wake_together_on_exit", func(t *testing.T) {
+		shortenForTest(t, &clientCloseTimeout, 2*time.Second)
+		stdinR, stdinW := io.Pipe()
+		exited := make(chan struct{})
+		t.Cleanup(func() {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+		})
+
+		firstStarted := make(chan struct{})
+		client := &mcpClient{
+			stdin:  stdinW,
+			done:   make(chan struct{}),
+			exited: exited,
+			stop:   func() { close(firstStarted) },
+		}
+
+		res1Ch := make(chan error, 1)
+		res2Ch := make(chan error, 1)
+		go func() { res1Ch <- client.close() }()
+		select {
+		case <-firstStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first close did not invoke stop")
+		}
+		go func() { res2Ch <- client.close() }()
+		time.Sleep(25 * time.Millisecond)
+
+		exitAt := time.Now()
+		close(exited)
+
+		select {
+		case err := <-res1Ch:
+			if err != nil {
+				t.Fatalf("first close err = %v, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("first close did not wake on exited")
+		}
+		select {
+		case err := <-res2Ch:
+			if err != nil {
+				t.Fatalf("second close err = %v, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("second close did not wake on exited")
+		}
+		if elapsed := time.Since(exitAt); elapsed >= 500*time.Millisecond {
+			t.Fatalf("overlapping callers took %v to wake after exit", elapsed)
 		}
 	})
 }

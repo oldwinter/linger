@@ -23,8 +23,9 @@ import (
 const maxMCPBytes = 24 * 1024 * 1024
 
 var (
-	errOutcomeUnknown  = errors.New("local tool outcome is unknown")
-	clientCloseTimeout = 10 * time.Second
+	errOutcomeUnknown      = errors.New("local tool outcome is unknown")
+	errWriteBlockedTimeout = errors.New("local tool stdin write blocked until deadline")
+	clientCloseTimeout     = 10 * time.Second
 )
 
 type rpcReply struct {
@@ -44,8 +45,8 @@ type mcpClient struct {
 	exited          chan struct{}
 	stop            context.CancelFunc
 	closeOnce       sync.Once
+	closeDone       chan struct{}
 	closing         atomic.Bool
-	closeTimedOut   atomic.Bool
 	err             error
 	onClose         func()
 	rejectReason    string
@@ -224,7 +225,7 @@ func startClientWith(ctx context.Context, run func(context.Context, *exec.Cmd, t
 	processCtx, stop := context.WithCancel(context.Background())
 	cmd := exec.Command(command, args...)
 	cmd.Dir, cmd.Env = cwd, env
-	stdin, err := cmd.StdinPipe()
+	stdin, closeChildStdin, err := attachMCPStdinPipe(cmd)
 	if err != nil {
 		stop()
 		return nil, err
@@ -232,6 +233,7 @@ func startClientWith(ctx context.Context, run func(context.Context, *exec.Cmd, t
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		stop()
+		closeChildStdin()
 		_ = stdin.Close()
 		return nil, err
 	}
@@ -242,6 +244,7 @@ func startClientWith(ctx context.Context, run func(context.Context, *exec.Cmd, t
 		writeSlot: make(chan struct{}, 1), done: make(chan struct{}), exited: make(chan struct{}), stop: stop}
 	go c.read()
 	go func() {
+		defer closeChildStdin()
 		err := run(processCtx, cmd, time.Second)
 		c.mu.Lock()
 		c.err = err
@@ -255,6 +258,10 @@ func startClientWith(ctx context.Context, run func(context.Context, *exec.Cmd, t
 		"clientInfo": map[string]string{"name": "linger-computer", "version": transport.ReleaseVersion},
 	})
 	if err == nil {
+		// Once the child has replied to initialize, cmd.Start has already
+		// duplicated the stdin read handle into the child; release the parent
+		// copy immediately (no-op on Unix where exec.Cmd.StdinPipe owns it).
+		closeChildStdin()
 		var result struct {
 			ProtocolVersion string          `json:"protocolVersion"`
 			Capabilities    json.RawMessage `json:"capabilities"`
@@ -359,17 +366,39 @@ type writeResult struct {
 	aborted bool
 }
 
+// ctxCancelErr returns ctx's cancellation cause while always preserving the
+// standard ctx.Err() sentinel (context.Canceled / context.DeadlineExceeded),
+// even when context.WithCancelCause was given a custom error that does not
+// wrap ctx.Err().
+func ctxCancelErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	err := ctx.Err()
+	if err == nil {
+		return nil
+	}
+	cause := context.Cause(ctx)
+	if cause == nil {
+		return err
+	}
+	if errors.Is(cause, err) {
+		return cause
+	}
+	return errors.Join(cause, err)
+}
+
 func (c *mcpClient) closedErr(ctx context.Context) error {
-	if ctx != nil && ctx.Err() != nil {
-		return errors.Join(context.Cause(ctx), io.ErrClosedPipe)
+	if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
+		return errors.Join(cancelErr, io.ErrClosedPipe)
 	}
 	return io.ErrClosedPipe
 }
 
 func classifyWriteResult(ctx context.Context, res writeResult) error {
 	if res.aborted {
-		if ctx != nil && ctx.Err() != nil {
-			return context.Cause(ctx)
+		if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
+			return cancelErr
 		}
 		return io.ErrClosedPipe
 	}
@@ -377,34 +406,36 @@ func classifyWriteResult(ctx context.Context, res writeResult) error {
 		return nil
 	}
 	if res.n > 0 {
-		if ctx != nil && ctx.Err() != nil {
-			return errors.Join(errOutcomeUnknown, context.Cause(ctx), res.err)
+		if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
+			return errors.Join(errOutcomeUnknown, cancelErr, res.err)
 		}
 		return errors.Join(errOutcomeUnknown, res.err)
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return errors.Join(context.Cause(ctx), res.err)
+	if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
+		return errors.Join(cancelErr, res.err)
 	}
 	return res.err
 }
 
 func classifyCancelledWriteResult(ctx context.Context, res writeResult) error {
+	cancelErr := ctxCancelErr(ctx)
 	if res.aborted {
-		return context.Cause(ctx)
+		return cancelErr
 	}
 	if res.err == nil {
 		return nil
 	}
 	if res.n > 0 {
-		return errors.Join(errOutcomeUnknown, context.Cause(ctx), res.err)
+		return errors.Join(errOutcomeUnknown, cancelErr, res.err)
 	}
-	return errors.Join(context.Cause(ctx), res.err)
+	return errors.Join(cancelErr, res.err)
 }
 
 func classifyClosedWriteResult(ctx context.Context, res writeResult) error {
+	cancelErr := ctxCancelErr(ctx)
 	if res.aborted {
-		if ctx != nil && ctx.Err() != nil {
-			return errors.Join(context.Cause(ctx), io.ErrClosedPipe)
+		if cancelErr != nil {
+			return errors.Join(cancelErr, io.ErrClosedPipe)
 		}
 		return io.ErrClosedPipe
 	}
@@ -412,22 +443,22 @@ func classifyClosedWriteResult(ctx context.Context, res writeResult) error {
 		return nil
 	}
 	if res.n > 0 {
-		if ctx != nil && ctx.Err() != nil {
+		if cancelErr != nil {
 			if errors.Is(res.err, io.ErrClosedPipe) {
-				return errors.Join(errOutcomeUnknown, context.Cause(ctx), res.err)
+				return errors.Join(errOutcomeUnknown, cancelErr, res.err)
 			}
-			return errors.Join(errOutcomeUnknown, context.Cause(ctx), io.ErrClosedPipe, res.err)
+			return errors.Join(errOutcomeUnknown, cancelErr, io.ErrClosedPipe, res.err)
 		}
 		if errors.Is(res.err, io.ErrClosedPipe) {
 			return errors.Join(errOutcomeUnknown, res.err)
 		}
 		return errors.Join(errOutcomeUnknown, io.ErrClosedPipe, res.err)
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if cancelErr != nil {
 		if errors.Is(res.err, io.ErrClosedPipe) {
-			return errors.Join(context.Cause(ctx), res.err)
+			return errors.Join(cancelErr, res.err)
 		}
-		return errors.Join(context.Cause(ctx), io.ErrClosedPipe, res.err)
+		return errors.Join(cancelErr, io.ErrClosedPipe, res.err)
 	}
 	if errors.Is(res.err, io.ErrClosedPipe) {
 		return res.err
@@ -436,10 +467,12 @@ func classifyClosedWriteResult(ctx context.Context, res writeResult) error {
 }
 
 // writeSyncWithDeadline performs a synchronous, deadline-interruptible write on
-// pollable writers (Linux/macOS os.Pipe from exec.Cmd.StdinPipe and net.Pipe).
-// Because Write runs synchronously on the caller goroutine and Go's poller
-// checks the write deadline before syscall.Write, cancellation cannot return
-// before Write has settled and cannot trigger a first Write after cancel returns.
+// pollable writers (Linux/macOS os.Pipe from exec.Cmd.StdinPipe, Windows
+// overlapped named pipe from attachMCPStdinPipe, and net.Pipe).
+// Because Write runs synchronously on the caller goroutine, cancellation is
+// re-checked at admission immediately before stdin.Write, and Go's poller
+// checks the write deadline before writing, cancellation cannot return before
+// Write has settled and cannot trigger a first Write after cancel returns.
 func (c *mcpClient) writeSyncWithDeadline(ctx context.Context, wd writeDeadliner, payload []byte) (handled bool, err error) {
 	if probeErr := wd.SetWriteDeadline(time.Time{}); probeErr != nil {
 		if errors.Is(probeErr, os.ErrClosed) || errors.Is(probeErr, io.ErrClosedPipe) {
@@ -485,9 +518,9 @@ func (c *mcpClient) writeSyncWithDeadline(ctx context.Context, wd writeDeadliner
 	if hook := c.getBeforeWrite(); hook != nil {
 		hook()
 	}
-	if ctx.Err() != nil {
+	if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
 		cleanupWatchers()
-		return true, context.Cause(ctx)
+		return true, cancelErr
 	}
 	if c.closed() || c.closing.Load() || c.isWriteCorrupted() {
 		cleanupWatchers()
@@ -497,7 +530,20 @@ func (c *mcpClient) writeSyncWithDeadline(ctx context.Context, wd writeDeadliner
 		hook()
 	}
 
+	// Re-check cancellation and transport health at actual write admission
+	// (after all hooks and after deadline watchers are registered) so an
+	// already-cancelled context never races ahead of AfterFunc into Write.
 	c.mu.Lock()
+	if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
+		c.mu.Unlock()
+		cleanupWatchers()
+		return true, cancelErr
+	}
+	if c.closed() || c.closing.Load() || c.writeCorrupted {
+		c.mu.Unlock()
+		cleanupWatchers()
+		return true, c.closedErr(ctx)
+	}
 	c.nextWriteID++
 	writeID := c.nextWriteID
 	c.inFlightWriteID = writeID
@@ -524,32 +570,39 @@ func (c *mcpClient) writeSyncWithDeadline(ctx context.Context, wd writeDeadliner
 	if writeErr == nil {
 		return true, nil
 	}
+	cancelErr := ctxCancelErr(ctx)
 	if n > 0 {
 		if errors.Is(writeErr, os.ErrDeadlineExceeded) {
-			if ctx.Err() != nil && (c.closed() || c.closing.Load()) {
-				return true, errors.Join(errOutcomeUnknown, context.Cause(ctx), io.ErrClosedPipe)
+			if cancelErr != nil && (c.closed() || c.closing.Load()) {
+				return true, errors.Join(errOutcomeUnknown, cancelErr, io.ErrClosedPipe, writeErr)
 			}
-			if ctx.Err() != nil {
-				return true, errors.Join(errOutcomeUnknown, context.Cause(ctx))
+			if cancelErr != nil {
+				return true, errors.Join(errOutcomeUnknown, cancelErr, writeErr)
 			}
-			return true, errors.Join(errOutcomeUnknown, io.ErrClosedPipe)
+			return true, errors.Join(errOutcomeUnknown, io.ErrClosedPipe, writeErr)
 		}
-		if ctx.Err() != nil {
-			return true, errors.Join(errOutcomeUnknown, context.Cause(ctx), writeErr)
+		if cancelErr != nil {
+			return true, errors.Join(errOutcomeUnknown, cancelErr, writeErr)
 		}
 		return true, errors.Join(errOutcomeUnknown, writeErr)
 	}
 	if errors.Is(writeErr, os.ErrDeadlineExceeded) {
-		if ctx.Err() != nil && (c.closed() || c.closing.Load()) {
-			return true, errors.Join(context.Cause(ctx), io.ErrClosedPipe)
+		if cancelErr != nil && (c.closed() || c.closing.Load()) {
+			if errors.Is(cancelErr, context.DeadlineExceeded) {
+				return true, errors.Join(cancelErr, io.ErrClosedPipe, errWriteBlockedTimeout)
+			}
+			return true, errors.Join(cancelErr, io.ErrClosedPipe)
 		}
-		if ctx.Err() != nil {
-			return true, context.Cause(ctx)
+		if cancelErr != nil {
+			if errors.Is(cancelErr, context.DeadlineExceeded) {
+				return true, errors.Join(cancelErr, errWriteBlockedTimeout)
+			}
+			return true, cancelErr
 		}
 		return true, io.ErrClosedPipe
 	}
-	if ctx.Err() != nil {
-		return true, errors.Join(context.Cause(ctx), writeErr)
+	if cancelErr != nil {
+		return true, errors.Join(cancelErr, writeErr)
 	}
 	return true, writeErr
 }
@@ -558,8 +611,8 @@ func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params
 	if len(data) > 1024*1024 {
 		return errors.New("local MCP request is too large")
 	}
-	if err := ctx.Err(); err != nil {
-		return context.Cause(ctx)
+	if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
+		return cancelErr
 	}
 	if c.closed() || c.closing.Load() || c.isWriteCorrupted() {
 		return c.closedErr(ctx)
@@ -573,7 +626,7 @@ func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params
 		select {
 		case c.writeSlot <- struct{}{}:
 		case <-ctx.Done():
-			return context.Cause(ctx)
+			return ctxCancelErr(ctx)
 		case <-c.done:
 			return c.closedErr(ctx)
 		}
@@ -584,8 +637,8 @@ func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params
 			<-c.writeSlot
 		}
 	}()
-	if err := ctx.Err(); err != nil {
-		return context.Cause(ctx)
+	if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
+		return cancelErr
 	}
 	if c.closed() || c.closing.Load() || c.isWriteCorrupted() {
 		return c.closedErr(ctx)
@@ -602,18 +655,19 @@ func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params
 	payload[len(data)] = '\n'
 
 	// Prefer synchronous deadline-interruptible writes on pollable pipes
-	// (Linux/macOS os.Pipe and net.Pipe), eliminating goroutine-spawn and
-	// post-unlock gaps completely while keeping the transport alive on cancel.
+	// (Linux/macOS os.Pipe, Windows overlapped named pipe, and net.Pipe),
+	// eliminating goroutine-spawn and post-unlock gaps completely while keeping
+	// the transport alive on cancel.
 	if wd, ok := c.stdin.(writeDeadliner); ok {
 		if handled, err := c.writeSyncWithDeadline(ctx, wd, payload); handled {
 			return err
 		}
 	}
 
-	// Fallback for non-pollable writers (Windows anonymous pipes and custom
-	// non-deadline io.WriteCloser implementations): coordinate writer admission
-	// and completion publication atomically under c.mu, transferring writeSlot
-	// ownership to the writer goroutine so frames cannot interleave.
+	// Fallback for non-pollable writers (custom non-deadline io.WriteCloser
+	// implementations): coordinate writer admission and completion publication
+	// atomically under c.mu, transferring writeSlot ownership to the writer
+	// goroutine so frames cannot interleave.
 	finished := make(chan writeResult, 1)
 	var started, aborted bool
 	slotOwnedByWriter = true
@@ -685,7 +739,7 @@ func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params
 		if !started {
 			aborted = true
 			c.mu.Unlock()
-			return context.Cause(ctx)
+			return ctxCancelErr(ctx)
 		}
 		select {
 		case res := <-finished:
@@ -694,7 +748,7 @@ func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params
 		default:
 			c.writeAbandoned = true
 			c.mu.Unlock()
-			return errors.Join(errOutcomeUnknown, context.Cause(ctx))
+			return errors.Join(errOutcomeUnknown, ctxCancelErr(ctx))
 		}
 	case <-c.done:
 		c.mu.Lock()
@@ -710,8 +764,8 @@ func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params
 		default:
 			c.writeAbandoned = true
 			c.mu.Unlock()
-			if ctx.Err() != nil {
-				return errors.Join(errOutcomeUnknown, context.Cause(ctx), io.ErrClosedPipe)
+			if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
+				return errors.Join(errOutcomeUnknown, cancelErr, io.ErrClosedPipe)
 			}
 			return errors.Join(errOutcomeUnknown, io.ErrClosedPipe)
 		}
@@ -727,8 +781,8 @@ func (c *mcpClient) requestUnobserved(ctx context.Context, method string, params
 }
 
 func (c *mcpClient) requestWithObserve(ctx context.Context, method string, params any, runObserve bool) (json.RawMessage, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, context.Cause(ctx)
+	if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
+		return nil, cancelErr
 	}
 	c.mu.Lock()
 	c.next++
@@ -764,7 +818,7 @@ func (c *mcpClient) requestWithObserve(ctx context.Context, method string, param
 		}
 		return response.Result, nil
 	case <-ctx.Done():
-		return nil, errors.Join(errOutcomeUnknown, context.Cause(ctx))
+		return nil, errors.Join(errOutcomeUnknown, ctxCancelErr(ctx))
 	case <-c.done:
 		select {
 		case response := <-reply:
@@ -773,8 +827,8 @@ func (c *mcpClient) requestWithObserve(ctx context.Context, method string, param
 			}
 		default:
 		}
-		if ctx.Err() != nil {
-			return nil, errors.Join(errOutcomeUnknown, context.Cause(ctx), io.ErrUnexpectedEOF)
+		if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
+			return nil, errors.Join(errOutcomeUnknown, cancelErr, io.ErrUnexpectedEOF)
 		}
 		return nil, errors.Join(errOutcomeUnknown, io.ErrUnexpectedEOF)
 	}
@@ -816,34 +870,45 @@ func (c *mcpClient) close() error {
 	if c == nil {
 		return nil
 	}
-	firstClose := false
 	c.closeOnce.Do(func() {
-		firstClose = true
 		c.closing.Store(true)
+		c.closeDone = make(chan struct{})
 		c.mu.Lock()
 		onClose := c.onClose
 		c.mu.Unlock()
 		if onClose != nil {
 			onClose()
 		}
-		c.stop()
-		_ = c.stdin.Close()
+		if c.stop != nil {
+			c.stop()
+		}
+		if c.stdin != nil {
+			_ = c.stdin.Close()
+		}
+		// Start one shared close wait/deadline so overlapping callers wake
+		// together and subsequent retries return immediately without starting
+		// another clientCloseTimeout timer.
+		select {
+		case <-c.exited:
+			close(c.closeDone)
+		default:
+			timeout := clientCloseTimeout
+			go func(done chan struct{}, exited <-chan struct{}, wait time.Duration) {
+				defer close(done)
+				timer := time.NewTimer(wait)
+				defer timer.Stop()
+				select {
+				case <-exited:
+				case <-timer.C:
+				}
+			}(c.closeDone, c.exited, timeout)
+		}
 	})
+	<-c.closeDone
 	select {
 	case <-c.exited:
 		return c.confirmExited()
 	default:
-	}
-	if !firstClose && c.closeTimedOut.Load() {
-		return errors.Join(mcpproxy.ErrCleanupUnconfirmed, errors.New("local MCP child did not stop"))
-	}
-	timer := time.NewTimer(clientCloseTimeout)
-	defer timer.Stop()
-	select {
-	case <-c.exited:
-		return c.confirmExited()
-	case <-timer.C:
-		c.closeTimedOut.Store(true)
 		return errors.Join(mcpproxy.ErrCleanupUnconfirmed, errors.New("local MCP child did not stop"))
 	}
 }
