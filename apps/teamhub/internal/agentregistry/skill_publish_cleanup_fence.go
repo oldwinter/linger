@@ -389,13 +389,10 @@ func hasConfirmedFenceStatus(resultJSON json.RawMessage) bool {
 	return hasFenceStatus(resultJSON, "confirmed")
 }
 
-func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult json.RawMessage, originalHandoffExists bool, reconciledAt string) ([]byte, error) {
+func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult json.RawMessage, originalHandoffExists bool) ([]byte, error) {
 	stored := map[string]any{
 		"outcome":                res.Outcome,
 		"reconciled_from_failed": true,
-	}
-	if strings.TrimSpace(reconciledAt) != "" {
-		stored["reconciled_at"] = strings.TrimSpace(reconciledAt)
 	}
 	if res.Data != nil {
 		stored["data"] = res.Data
@@ -418,9 +415,6 @@ func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult jso
 			}
 			if hadPending, ok := prev["had_pending_confirmation"].(bool); ok && hadPending {
 				stored["had_pending_confirmation"] = true
-			}
-			if absentAtSucc, ok := prev["room_original_handoff_absent_at_succeeded"].(bool); ok && absentAtSucc {
-				stored["room_original_handoff_absent_at_succeeded"] = true
 			}
 		}
 	}
@@ -453,16 +447,12 @@ func (s *Service) reconcileFailedDecisionToSucceededInTx(
 	if err != nil || !found {
 		return false, err
 	}
-	var (
-		originalHandoffExists bool
-		reconciledAt          string
-	)
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id = $1),
-       to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-		typedcard.DecisionHandoffMessageID(claim.ID)).Scan(&originalHandoffExists, &reconciledAt); err != nil {
+	var originalHandoffExists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id = $1)`,
+		typedcard.DecisionHandoffMessageID(claim.ID)).Scan(&originalHandoffExists); err != nil {
 		return false, err
 	}
-	encoded, err := encodeReconciledDecisionResult(replayed, prevResult, originalHandoffExists, reconciledAt)
+	encoded, err := encodeReconciledDecisionResult(replayed, prevResult, originalHandoffExists)
 	if err != nil {
 		return false, err
 	}
