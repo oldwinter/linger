@@ -1880,7 +1880,7 @@ WITH null_or_mixed_candidates AS (
             LIMIT 1
         ) latest ON true
     ) p
-    WHERE p.null_seen < $6::integer
+    WHERE p.null_seen < coalesce($6::integer::bigint, 9223372036854775807::bigint)
       AND (
           p.auto_nightly_enabled = true
           OR (

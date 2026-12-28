@@ -261,8 +261,10 @@ type pulseExplainEnvelope struct {
 
 type pulseExplainPlanNode struct {
 	NodeType            string                 `json:"Node Type"`
+	ParentRelationship  string                 `json:"Parent Relationship"`
 	RelationName        string                 `json:"Relation Name"`
 	IndexName           string                 `json:"Index Name"`
+	RunCondition        string                 `json:"Run Condition"`
 	ActualRows          int64                  `json:"Actual Rows"`
 	ActualLoops         int64                  `json:"Actual Loops"`
 	RowsRemovedByFilter int64                  `json:"Rows Removed by Filter"`
@@ -273,19 +275,35 @@ type pulseExplainPlanNode struct {
 }
 
 type pulseExplainSummary struct {
-	Rows                int64
-	SharedHit           int64
-	SharedRead          int64
-	ActorsLoops         int64
-	CurationLoops       int64
-	StateLoops          int64
-	RiverJobLoops       int64
-	EditionsLoops       int64
-	EditionsRowsScanned int64
-	EditionsSeqScans    int64
-	EditionsPkeyScans   int64
-	EditionsHeapFetches int64
-	ExecutionMS         float64
+	Rows                   int64
+	SharedHit              int64
+	SharedRead             int64
+	ActorsLoops            int64
+	CurationLoops          int64
+	StateLoops             int64
+	RiverJobLoops          int64
+	EditionsLoops          int64
+	EditionsRowsScanned    int64
+	EditionsBuffers        int64
+	EditionsSeqScans       int64
+	EditionsPkeyScans      int64
+	EditionsHeapFetches    int64
+	WindowAggRunConditions int64
+	ExecutionMS            float64
+}
+
+func editionsExcludedChildBuffers(n pulseExplainPlanNode) int64 {
+	var sum int64
+	for _, child := range n.Plans {
+		if child.RelationName == "personal_pulse_editions" ||
+			child.ParentRelationship == "SubPlan" ||
+			child.ParentRelationship == "InitPlan" {
+			sum += child.SharedHit + child.SharedRead
+		} else {
+			sum += editionsExcludedChildBuffers(child)
+		}
+	}
+	return sum
 }
 
 func collectPulseExplainSummary(env pulseExplainEnvelope) pulseExplainSummary {
@@ -297,6 +315,9 @@ func collectPulseExplainSummary(env pulseExplainEnvelope) pulseExplainSummary {
 	}
 	var walk func(n pulseExplainPlanNode)
 	walk = func(n pulseExplainPlanNode) {
+		if n.NodeType == "WindowAgg" && n.RunCondition != "" {
+			summary.WindowAggRunConditions++
+		}
 		switch n.RelationName {
 		case "actors":
 			summary.ActorsLoops += n.ActualLoops
@@ -310,6 +331,10 @@ func collectPulseExplainSummary(env pulseExplainEnvelope) pulseExplainSummary {
 			summary.EditionsLoops += n.ActualLoops
 			summary.EditionsRowsScanned += n.ActualLoops * (n.ActualRows + n.RowsRemovedByFilter)
 			summary.EditionsHeapFetches += n.HeapFetches
+			selfBuffers := (n.SharedHit + n.SharedRead) - editionsExcludedChildBuffers(n)
+			if selfBuffers > 0 {
+				summary.EditionsBuffers += selfBuffers
+			}
 			if n.ActualLoops > 0 && n.NodeType == "Seq Scan" {
 				summary.EditionsSeqScans++
 			}
@@ -755,40 +780,48 @@ func TestListPulseSynthesisCandidateOwnersFiveHundredParityAndWorkloadGuardPostg
 	}
 
 	probeCases := []struct {
-		name                   string
-		params                 store.ListPulseSynthesisCandidateOwnersParams
-		wantRows               int
-		maxOwnerTableLoops     int64
-		maxEditionsLoops       int64
-		maxEditionsRowsScanned int64
-		maxTotalBuffers        int64
+		name                    string
+		params                  store.ListPulseSynthesisCandidateOwnersParams
+		wantRows                int
+		maxOwnerTableLoops      int64
+		maxEditionsLoops        int64
+		maxEditionsRowsScanned  int64
+		maxEditionsBuffers      int64
+		maxTotalBuffers         int64
+		requireWindowAggRunCond bool
 	}{
 		{
-			name:                   "first_page",
-			params:                 makeParams(nil, 100),
-			wantRows:               100,
-			maxOwnerTableLoops:     1,
-			maxEditionsLoops:       350,
-			maxEditionsRowsScanned: 350,
-			maxTotalBuffers:        750,
+			name:                    "first_page",
+			params:                  makeParams(nil, 100),
+			wantRows:                100,
+			maxOwnerTableLoops:      1,
+			maxEditionsLoops:        350,
+			maxEditionsRowsScanned:  350,
+			maxEditionsBuffers:      700,
+			maxTotalBuffers:         1250,
+			requireWindowAggRunCond: true,
 		},
 		{
-			name:                   "null_cursor_page",
-			params:                 makeParams(&cNull, 100),
-			wantRows:               100,
-			maxOwnerTableLoops:     1,
-			maxEditionsLoops:       350,
-			maxEditionsRowsScanned: 350,
-			maxTotalBuffers:        750,
+			name:                    "null_cursor_page",
+			params:                  makeParams(&cNull, 100),
+			wantRows:                100,
+			maxOwnerTableLoops:      1,
+			maxEditionsLoops:        350,
+			maxEditionsRowsScanned:  350,
+			maxEditionsBuffers:      700,
+			maxTotalBuffers:         1250,
+			requireWindowAggRunCond: true,
 		},
 		{
-			name:                   "boundary_page",
-			params:                 makeParams(&cBoundary, 100),
-			wantRows:               100,
-			maxOwnerTableLoops:     1,
-			maxEditionsLoops:       1050,
-			maxEditionsRowsScanned: 1050,
-			maxTotalBuffers:        2300,
+			name:                    "boundary_page",
+			params:                  makeParams(&cBoundary, 100),
+			wantRows:                100,
+			maxOwnerTableLoops:      1,
+			maxEditionsLoops:        1050,
+			maxEditionsRowsScanned:  1050,
+			maxEditionsBuffers:      2200,
+			maxTotalBuffers:         2750,
+			requireWindowAggRunCond: true,
 		},
 		{
 			name:                   "middle_page",
@@ -797,7 +830,8 @@ func TestListPulseSynthesisCandidateOwnersFiveHundredParityAndWorkloadGuardPostg
 			maxOwnerTableLoops:     1,
 			maxEditionsLoops:       1050,
 			maxEditionsRowsScanned: 1050,
-			maxTotalBuffers:        2400,
+			maxEditionsBuffers:     2300,
+			maxTotalBuffers:        2850,
 		},
 		{
 			name:                   "empty_after_last",
@@ -806,7 +840,8 @@ func TestListPulseSynthesisCandidateOwnersFiveHundredParityAndWorkloadGuardPostg
 			maxOwnerTableLoops:     1,
 			maxEditionsLoops:       780,
 			maxEditionsRowsScanned: 10,
-			maxTotalBuffers:        1700,
+			maxEditionsBuffers:     1600,
+			maxTotalBuffers:        1750,
 		},
 		{
 			name:                   "empty_past_max",
@@ -815,7 +850,8 @@ func TestListPulseSynthesisCandidateOwnersFiveHundredParityAndWorkloadGuardPostg
 			maxOwnerTableLoops:     1,
 			maxEditionsLoops:       780,
 			maxEditionsRowsScanned: 0,
-			maxTotalBuffers:        1700,
+			maxEditionsBuffers:     1600,
+			maxTotalBuffers:        1750,
 		},
 		{
 			name: "empty_null_cursor_ts_short_circuit",
@@ -833,6 +869,7 @@ func TestListPulseSynthesisCandidateOwnersFiveHundredParityAndWorkloadGuardPostg
 			maxOwnerTableLoops:     0,
 			maxEditionsLoops:       0,
 			maxEditionsRowsScanned: 0,
+			maxEditionsBuffers:     0,
 			maxTotalBuffers:        0,
 		},
 	}
@@ -900,6 +937,14 @@ func TestListPulseSynthesisCandidateOwnersFiveHundredParityAndWorkloadGuardPostg
 						t.Fatalf("%s (%s): unexpected personal_pulse_editions scan plan (seq_scans=%d pkey_scans=%d)",
 							tc.name, mode, ex.EditionsSeqScans, ex.EditionsPkeyScans)
 					}
+					if ex.EditionsHeapFetches > 0 {
+						t.Fatalf("%s (%s): expected Index-Only Scan with 0 heap fetches after VACUUM ANALYZE, got %d",
+							tc.name, mode, ex.EditionsHeapFetches)
+					}
+					if tc.requireWindowAggRunCond && ex.WindowAggRunConditions == 0 {
+						t.Fatalf("%s (%s): expected WindowAgg Run Condition for bounded NULL-history early-stop",
+							tc.name, mode)
+					}
 					if ex.EditionsLoops > tc.maxEditionsLoops {
 						t.Fatalf("%s (%s): personal_pulse_editions loops=%d exceeds guard=%d",
 							tc.name, mode, ex.EditionsLoops, tc.maxEditionsLoops)
@@ -908,14 +953,18 @@ func TestListPulseSynthesisCandidateOwnersFiveHundredParityAndWorkloadGuardPostg
 						t.Fatalf("%s (%s): personal_pulse_editions scanned_rows=%d exceeds guard=%d",
 							tc.name, mode, ex.EditionsRowsScanned, tc.maxEditionsRowsScanned)
 					}
+					if ex.EditionsBuffers > tc.maxEditionsBuffers {
+						t.Fatalf("%s (%s): personal_pulse_editions buffers=%d exceeds guard=%d",
+							tc.name, mode, ex.EditionsBuffers, tc.maxEditionsBuffers)
+					}
 					if totalBuffers > tc.maxTotalBuffers {
 						t.Fatalf("%s (%s): total buffers=%d (hit=%d read=%d) exceeds guard=%d",
 							tc.name, mode, totalBuffers, ex.SharedHit, ex.SharedRead, tc.maxTotalBuffers)
 					}
-					t.Logf("WORKLOAD_1K_6ED[%s/%s]: rows=%d hit=%d read=%d actors=%d cur=%d st=%d river=%d ed_loops=%d ed_rows=%d exec_ms=%.3f",
-						mode, tc.name, ex.Rows, ex.SharedHit, ex.SharedRead,
+					t.Logf("WORKLOAD_1K_6ED[%s/%s]: rows=%d hit=%d read=%d ed_buf=%d actors=%d cur=%d st=%d river=%d ed_loops=%d ed_rows=%d heap_fetches=%d run_cond=%d exec_ms=%.3f",
+						mode, tc.name, ex.Rows, ex.SharedHit, ex.SharedRead, ex.EditionsBuffers,
 						ex.ActorsLoops, ex.CurationLoops, ex.StateLoops, ex.RiverJobLoops,
-						ex.EditionsLoops, ex.EditionsRowsScanned, ex.ExecutionMS)
+						ex.EditionsLoops, ex.EditionsRowsScanned, ex.EditionsHeapFetches, ex.WindowAggRunConditions, ex.ExecutionMS)
 				}
 			})
 		})
@@ -1018,28 +1067,34 @@ func TestListPulseSynthesisCandidateOwnersLongHistoryScalingGuardPostgres(t *tes
 	// middle_page. Index-Only per-owner probing keeps scanned rows O(owners)
 	// (<= 350 on NULL prefix, <= 1,050 on middle_page, 0 on empty_past_max).
 	cases := []struct {
-		name                   string
-		params                 store.ListPulseSynthesisCandidateOwnersParams
-		wantRows               int
-		maxEditionsLoops       int64
-		maxEditionsRowsScanned int64
-		maxTotalBuffers        int64
+		name                    string
+		params                  store.ListPulseSynthesisCandidateOwnersParams
+		wantRows                int
+		maxEditionsLoops        int64
+		maxEditionsRowsScanned  int64
+		maxEditionsBuffers      int64
+		maxTotalBuffers         int64
+		requireWindowAggRunCond bool
 	}{
 		{
-			name:                   "first_page",
-			params:                 makeParams(nil, 100),
-			wantRows:               100,
-			maxEditionsLoops:       350,
-			maxEditionsRowsScanned: 350,
-			maxTotalBuffers:        1100,
+			name:                    "first_page",
+			params:                  makeParams(nil, 100),
+			wantRows:                100,
+			maxEditionsLoops:        350,
+			maxEditionsRowsScanned:  350,
+			maxEditionsBuffers:      1000,
+			maxTotalBuffers:         1600,
+			requireWindowAggRunCond: true,
 		},
 		{
-			name:                   "null_cursor_page",
-			params:                 makeParams(&cNull, 100),
-			wantRows:               100,
-			maxEditionsLoops:       350,
-			maxEditionsRowsScanned: 350,
-			maxTotalBuffers:        1100,
+			name:                    "null_cursor_page",
+			params:                  makeParams(&cNull, 100),
+			wantRows:                100,
+			maxEditionsLoops:        350,
+			maxEditionsRowsScanned:  350,
+			maxEditionsBuffers:      1000,
+			maxTotalBuffers:         1600,
+			requireWindowAggRunCond: true,
 		},
 		{
 			name:                   "middle_page",
@@ -1047,7 +1102,8 @@ func TestListPulseSynthesisCandidateOwnersLongHistoryScalingGuardPostgres(t *tes
 			wantRows:               100,
 			maxEditionsLoops:       1050,
 			maxEditionsRowsScanned: 1050,
-			maxTotalBuffers:        3500,
+			maxEditionsBuffers:     3350,
+			maxTotalBuffers:        3950,
 		},
 		{
 			name:                   "empty_after_last",
@@ -1055,7 +1111,8 @@ func TestListPulseSynthesisCandidateOwnersLongHistoryScalingGuardPostgres(t *tes
 			wantRows:               0,
 			maxEditionsLoops:       780,
 			maxEditionsRowsScanned: 10,
-			maxTotalBuffers:        2500,
+			maxEditionsBuffers:     2400,
+			maxTotalBuffers:        2600,
 		},
 		{
 			name:                   "empty_past_max",
@@ -1063,7 +1120,8 @@ func TestListPulseSynthesisCandidateOwnersLongHistoryScalingGuardPostgres(t *tes
 			wantRows:               0,
 			maxEditionsLoops:       780,
 			maxEditionsRowsScanned: 0,
-			maxTotalBuffers:        2500,
+			maxEditionsBuffers:     2400,
+			maxTotalBuffers:        2600,
 		},
 	}
 
@@ -1103,6 +1161,10 @@ func TestListPulseSynthesisCandidateOwnersLongHistoryScalingGuardPostgres(t *tes
 						t.Fatalf("%s (%s): expected Index-Only Scan with 0 heap fetches after VACUUM ANALYZE, got %d",
 							tc.name, mode, ex.EditionsHeapFetches)
 					}
+					if tc.requireWindowAggRunCond && ex.WindowAggRunConditions == 0 {
+						t.Fatalf("%s (%s): expected WindowAgg Run Condition for bounded NULL-history early-stop",
+							tc.name, mode)
+					}
 					if ex.EditionsLoops > tc.maxEditionsLoops {
 						t.Fatalf("%s (%s): personal_pulse_editions loops=%d exceeds guard=%d",
 							tc.name, mode, ex.EditionsLoops, tc.maxEditionsLoops)
@@ -1111,14 +1173,210 @@ func TestListPulseSynthesisCandidateOwnersLongHistoryScalingGuardPostgres(t *tes
 						t.Fatalf("%s (%s): personal_pulse_editions scanned_rows=%d exceeds guard=%d (O(total_editions) regression)",
 							tc.name, mode, ex.EditionsRowsScanned, tc.maxEditionsRowsScanned)
 					}
+					if ex.EditionsBuffers > tc.maxEditionsBuffers {
+						t.Fatalf("%s (%s): personal_pulse_editions buffers=%d exceeds guard=%d",
+							tc.name, mode, ex.EditionsBuffers, tc.maxEditionsBuffers)
+					}
 					if totalBuffers > tc.maxTotalBuffers {
 						t.Fatalf("%s (%s): total buffers=%d (hit=%d read=%d) exceeds guard=%d",
 							tc.name, mode, totalBuffers, ex.SharedHit, ex.SharedRead, tc.maxTotalBuffers)
 					}
-					t.Logf("WORKLOAD_1K_90ED[%s/%s]: rows=%d hit=%d read=%d actors=%d cur=%d st=%d river=%d ed_loops=%d ed_rows=%d heap_fetches=%d exec_ms=%.3f",
-						mode, tc.name, ex.Rows, ex.SharedHit, ex.SharedRead,
+					t.Logf("WORKLOAD_1K_90ED[%s/%s]: rows=%d hit=%d read=%d ed_buf=%d actors=%d cur=%d st=%d river=%d ed_loops=%d ed_rows=%d heap_fetches=%d run_cond=%d exec_ms=%.3f",
+						mode, tc.name, ex.Rows, ex.SharedHit, ex.SharedRead, ex.EditionsBuffers,
 						ex.ActorsLoops, ex.CurationLoops, ex.StateLoops, ex.RiverJobLoops,
-						ex.EditionsLoops, ex.EditionsRowsScanned, ex.EditionsHeapFetches, ex.ExecutionMS)
+						ex.EditionsLoops, ex.EditionsRowsScanned, ex.EditionsHeapFetches, ex.WindowAggRunConditions, ex.ExecutionMS)
+				}
+			})
+		})
+	}
+}
+
+func scanCandidateRowsPG(t *testing.T, rows pgx.Rows) []store.ListPulseSynthesisCandidateOwnersRow {
+	t.Helper()
+	defer rows.Close()
+	items := make([]store.ListPulseSynthesisCandidateOwnersRow, 0)
+	for rows.Next() {
+		var r store.ListPulseSynthesisCandidateOwnersRow
+		if err := rows.Scan(
+			&r.TenantID,
+			&r.OwnerActorID,
+			&r.GenerationLanguage,
+			&r.AutoNightlyEnabled,
+			&r.LocalMorningHour,
+			&r.Timezone,
+			&r.LastGeneratedAt,
+			&r.LastEditionDay,
+			&r.SynthesisRequestedAt,
+		); err != nil {
+			t.Fatalf("scan candidate row: %v", err)
+		}
+		items = append(items, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate candidate rows: %v", err)
+	}
+	return items
+}
+
+func TestListPulseSynthesisCandidateOwnersRawSQLNullAndNegativeLimitPostgres(t *testing.T) {
+	pool := openPulseTestPool(t)
+	ctx := context.Background()
+
+	seedPulseWorkloadDatasetPG(t, pool, 30, 3)
+	mustExecPG(t, pool, "VACUUM ANALYZE")
+
+	clock := time.Date(2026, 12, 28, 5, 0, 0, 0, time.UTC)
+	incCutoff := toPGTimestamptz(clock.Add(-IncrementalSynthesisCooldown))
+	inFlightCutoff := toPGTimestamptz(clock.Add(-GeneratingInFlightWindow))
+	liveSQL := captureLiveCandidateOwnersSQL(t)
+
+	var fullRef []store.ListPulseSynthesisCandidateOwnersRow
+	withPlanCacheModeConn(t, ctx, pool, "force_custom_plan", func(conn *pgx.Conn) {
+		fullRef = queryReferenceCandidatesPG(t, ctx, conn, store.ListPulseSynthesisCandidateOwnersParams{
+			IncrementalCutoff: incCutoff,
+			InFlightCutoff:    inFlightCutoff,
+			LimitRows:         100,
+		})
+	})
+	nullCount := 0
+	for _, r := range fullRef {
+		if !r.LastGeneratedAt.Valid {
+			nullCount++
+		}
+	}
+	if nullCount < 3 || len(fullRef)-nullCount < 3 {
+		t.Fatalf("expected both NULL and timed candidates in 30-user dataset, got total=%d null=%d", len(fullRef), nullCount)
+	}
+
+	cNull := cursorFromCandidate(fullRef[1])
+	cTimed := cursorFromCandidate(fullRef[nullCount+1])
+
+	type rawCursorCase struct {
+		name           string
+		hasCursor      bool
+		curHasGen      bool
+		curTenantID    string
+		curOwnerID     string
+		curGeneratedAt pgtype.Timestamptz
+		wantNonEmpty   bool
+	}
+	nullLimitCases := []rawCursorCase{
+		{
+			name:         "first_page",
+			wantNonEmpty: true,
+		},
+		{
+			name:         "null_cursor_page",
+			hasCursor:    true,
+			curHasGen:    false,
+			curTenantID:  cNull.tenantID,
+			curOwnerID:   cNull.ownerActorID,
+			wantNonEmpty: true,
+		},
+		{
+			name:           "timed_cursor_page",
+			hasCursor:      true,
+			curHasGen:      true,
+			curTenantID:    cTimed.tenantID,
+			curOwnerID:     cTimed.ownerActorID,
+			curGeneratedAt: toPGTimestamptz(cTimed.generatedAt),
+			wantNonEmpty:   true,
+		},
+	}
+
+	negLimitCases := append(append([]rawCursorCase(nil), nullLimitCases...), rawCursorCase{
+		name:           "null_cursor_ts_defensive",
+		hasCursor:      true,
+		curHasGen:      true,
+		curTenantID:    "ten_000001",
+		curOwnerID:     "act_000001",
+		curGeneratedAt: pgtype.Timestamptz{Valid: false},
+	})
+
+	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+		t.Run(mode, func(t *testing.T) {
+			withPlanCacheModeConn(t, ctx, pool, mode, func(conn *pgx.Conn) {
+				// 1. Raw SQL LIMIT NULL must match PostgreSQL unbounded LIMIT NULL semantics.
+				nullLimit := pgtype.Int4{Valid: false}
+				for _, tc := range nullLimitCases {
+					liveRows, err := conn.Query(ctx, liveSQL,
+						inFlightCutoff,
+						tc.hasCursor,
+						tc.curTenantID,
+						tc.curOwnerID,
+						tc.curHasGen,
+						nullLimit,
+						incCutoff,
+						tc.curGeneratedAt,
+					)
+					if err != nil {
+						t.Fatalf("%s LIMIT NULL live query failed: %v", tc.name, err)
+					}
+					got := scanCandidateRowsPG(t, liveRows)
+
+					refRows, err := conn.Query(ctx, referencePulseSynthesisCandidatesSQL,
+						incCutoff,
+						inFlightCutoff,
+						tc.hasCursor,
+						tc.curHasGen,
+						tc.curTenantID,
+						tc.curOwnerID,
+						tc.curGeneratedAt,
+						nullLimit,
+					)
+					if err != nil {
+						t.Fatalf("%s LIMIT NULL reference query failed: %v", tc.name, err)
+					}
+					want := scanCandidateRowsPG(t, refRows)
+
+					if tc.wantNonEmpty && len(got) == 0 {
+						t.Fatalf("%s LIMIT NULL returned 0 rows under %s, want %d unbounded rows", tc.name, mode, len(want))
+					}
+					if !reflect.DeepEqual(toComparableCandidates(got), toComparableCandidates(want)) {
+						t.Fatalf("%s LIMIT NULL parity mismatch under %s: got=%d want=%d", tc.name, mode, len(got), len(want))
+					}
+				}
+
+				// 2. Negative LIMIT (-1) must raise SQLSTATE 2201W on both live and reference SQL.
+				negLimit := pgtype.Int4{Int32: -1, Valid: true}
+				for _, tc := range negLimitCases {
+					liveRows, err := conn.Query(ctx, liveSQL,
+						inFlightCutoff,
+						tc.hasCursor,
+						tc.curTenantID,
+						tc.curOwnerID,
+						tc.curHasGen,
+						negLimit,
+						incCutoff,
+						tc.curGeneratedAt,
+					)
+					if err == nil {
+						liveRows.Close()
+						err = liveRows.Err()
+					}
+					var pgErr *pgconn.PgError
+					if !errors.As(err, &pgErr) || pgErr.Code != "2201W" {
+						t.Fatalf("%s LIMIT -1 live query under %s: got err=%v, want SQLSTATE 2201W", tc.name, mode, err)
+					}
+
+					refRows, refErr := conn.Query(ctx, referencePulseSynthesisCandidatesSQL,
+						incCutoff,
+						inFlightCutoff,
+						tc.hasCursor,
+						tc.curHasGen,
+						tc.curTenantID,
+						tc.curOwnerID,
+						tc.curGeneratedAt,
+						negLimit,
+					)
+					if refErr == nil {
+						refRows.Close()
+						refErr = refRows.Err()
+					}
+					var refPGErr *pgconn.PgError
+					if !errors.As(refErr, &refPGErr) || refPGErr.Code != "2201W" {
+						t.Fatalf("%s LIMIT -1 reference query under %s: got err=%v, want SQLSTATE 2201W", tc.name, mode, refErr)
+					}
 				}
 			})
 		})

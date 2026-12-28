@@ -1471,7 +1471,7 @@ WITH null_or_mixed_candidates AS (
             LIMIT 1
         ) latest ON true
     ) p
-    WHERE p.null_seen < sqlc.arg(limit_rows)::integer
+    WHERE p.null_seen < coalesce(sqlc.arg(limit_rows)::integer::bigint, 9223372036854775807::bigint)
       AND (
           p.auto_nightly_enabled = true
           OR (
