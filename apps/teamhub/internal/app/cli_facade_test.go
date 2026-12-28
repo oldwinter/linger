@@ -350,6 +350,34 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 			in:   "sig={fixture},token=(secret)",
 			want: "[REDACTED],[REDACTED]",
 		},
+		{
+			in:   "sig=\u2028fixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig=\u2029fixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig=\nfixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig=\r\nfixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig = fixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig\u2028=\u2029fixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "token=`secret1 token=`secret2",
+			want: "[REDACTED] [REDACTED]",
+		},
 	} {
 		if got := SanitizeAgentRationale(tc.in); got != tc.want {
 			t.Fatalf("SanitizeAgentRationale(%q) = %q, want %q", tc.in, got, tc.want)
@@ -357,6 +385,48 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 		if got := SanitizeAgentSensitiveText(tc.in); got != tc.want {
 			t.Fatalf("SanitizeAgentSensitiveText(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+	// Linear-time stress check on 5,000 repeated same-line unclosed wrapped values (strict O(n), zero leaks).
+	const stressCount = 5000
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "unclosed_braces",
+			in:   strings.Repeat("sig={secret ", stressCount),
+			want: strings.Repeat("[REDACTED] ", stressCount),
+		},
+		{
+			name: "unclosed_braces_trailing_close",
+			in:   strings.Repeat("sig={secret ", stressCount) + "}",
+			want: strings.Repeat("[REDACTED] ", stressCount-1) + "[REDACTED]",
+		},
+		{
+			name: "repeated_unclosed_backticks",
+			in:   strings.Repeat("token=`secret ", stressCount),
+			want: strings.Repeat("[REDACTED] ", stressCount),
+		},
+		{
+			name: "single_unclosed_backtick_long_line",
+			in:   "token=`secret " + strings.Repeat("a", stressCount*8),
+			want: "[REDACTED] " + strings.Repeat("a", stressCount*8),
+		},
+	} {
+		started := time.Now()
+		got := redactSignedParams(tc.in)
+		elapsed := time.Since(started)
+		if got != tc.want {
+			t.Fatalf("stress case %s mismatch (len got=%d want=%d, leaked=%v)", tc.name, len(got), len(tc.want), strings.Contains(got, "secret"))
+		}
+		if elapsed > time.Second {
+			t.Fatalf("stress case %s took %v (expected O(n) milliseconds)", tc.name, elapsed)
+		}
+	}
+	// Also verify end-to-end SanitizeAgentSensitiveText on repeated unclosed wrappers.
+	if got := SanitizeAgentSensitiveText(strings.Repeat("sig={secret ", 200) + strings.Repeat("token=`secret ", 200)); strings.Contains(got, "secret") {
+		t.Fatalf("SanitizeAgentSensitiveText leaked repeated unclosed wrapper secret")
 	}
 	// Non-breaking space (\u00a0) acts as a valid key boundary in both helpers.
 	if got, want := SanitizeAgentSensitiveText("note\u00a0X-Amz-Signature=fixture"), "note\u00a0[REDACTED]"; got != want {

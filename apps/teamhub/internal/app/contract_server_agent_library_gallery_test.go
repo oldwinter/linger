@@ -1256,19 +1256,31 @@ func TestAgentLibraryGallerySanitizationControlBidiSecretsAndNonNullArrays(t *te
 	}
 
 	// Confirmation card rationale redacts ALL wrapped value forms (backtick, braces, quotes, parens,
-	// brackets, angles, and unclosed wrappers) while preserving compound keys.
+	// brackets, angles, unclosed wrappers) and Unicode/ASCII whitespace around '=' while preserving compound keys.
 	clearWrappedBody, _ := json.Marshal(map[string]any{
 		"origin":    "all",
 		"room_id":   svc.records["doc_ver_gen_1"].item.RoomID,
-		"rationale": "token=`fixture` sig={fixture} sig=\"fixture\" sig='fixture' sig=(fixture) sig=[fixture] sig=<fixture> token=`fixture sig={fixture show-token=false",
+		"rationale": "token=`fixture` sig={fixture} sig=\"fixture\" sig='fixture' sig=(fixture) sig=[fixture] sig=<fixture> token=`fixture sig={fixture sig=\u2028fixture sig=\u2029fixture sig=\nfixture show-token=false",
 	})
 	clearWrappedRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, clearWrappedBody, nil)
 	if clearWrappedRec.Code != http.StatusOK || cards.count() != 4 {
 		t.Fatalf("clear wrapped rationale card creation failed: status=%d cards=%d body=%s", clearWrappedRec.Code, cards.count(), clearWrappedRec.Body.String())
 	}
-	wantWrappedRationale := "[REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] show-token=false"
+	wantWrappedRationale := "[REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] show-token=false"
 	if got := cards.cardAt(3).command.CliActionConfirmation.View.AgentRationale; got != wantWrappedRationale {
 		t.Fatalf("confirmation card wrapped rationale mismatch: got %q want %q", got, wantWrappedRationale)
+	}
+
+	// Gallery list also redacts Unicode line-separator and newline whitespace around '='.
+	svc.mu.Lock()
+	svc.records["doc_ver_gen_1"].item.RoomName = "sig=\u2028fixture sig=\u2029fixture sig=\nfixture"
+	svc.mu.Unlock()
+	wsListRec := doGalleryHTTP(router, http.MethodGet, "/api/agent/v1/library/gallery", legacyToken, nil, nil)
+	if wsListRec.Code != http.StatusOK {
+		t.Fatalf("GET gallery with whitespace-separated signed params got %d, want 200", wsListRec.Code)
+	}
+	if strings.Contains(wsListRec.Body.String(), "fixture") {
+		t.Fatalf("gallery list leaked whitespace-separated signed param: %s", wsListRec.Body.String())
 	}
 
 	// Empty gallery serializes [] for items and rooms (never JSON null).

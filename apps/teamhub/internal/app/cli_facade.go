@@ -266,7 +266,8 @@ func (a *App) authorizeUserArtifactOwnerAction(
 var (
 	agentSensitiveSecretPatterns = agentruntimestate.SensitiveSecretPatterns()
 	agentURLSignedParamPattern   = regexp.MustCompile(`(?i)[?#&;](?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)=`)
-	agentSignedParamKeyEqPattern = regexp.MustCompile(`(?i)(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)[ \t\p{Zs}]*=[ \t\p{Zs}]*`)
+	// Match all unicode.IsSpace characters (ASCII whitespace, \v, NEL U+0085, and \p{Z} including NBSP/U+2028/U+2029) around '='.
+	agentSignedParamKeyEqPattern = regexp.MustCompile(`(?i)(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)[\s\p{Z}\v\x{0085}]*=[\s\p{Z}\v\x{0085}]*`)
 )
 
 func isASCIIAlphaNum(b byte) bool {
@@ -275,6 +276,10 @@ func isASCIIAlphaNum(b byte) bool {
 
 func isSignedParamKeyChar(b byte) bool {
 	return isASCIIAlphaNum(b) || b == '_' || b == '-'
+}
+
+func isLineBreakRune(r rune) bool {
+	return r == '\n' || r == '\r' || r == '\u2028' || r == '\u2029'
 }
 
 func signedParamWrapperClose(open byte) (byte, bool) {
@@ -298,27 +303,109 @@ func signedParamWrapperClose(open byte) (byte, bool) {
 	}
 }
 
-func scanSignedParamValue(value string, valStart int) int {
+func signedParamQuoteSlot(quote byte) int {
+	switch quote {
+	case '"':
+		return 0
+	case '\'':
+		return 1
+	default:
+		return 2
+	}
+}
+
+type signedParamScanState struct {
+	bracketClosersBuilt bool
+	bracketClosers      map[int]int
+	noCloserUntil       [3]int
+	signedValStarts     map[int]struct{}
+}
+
+func buildSignedParamBracketClosers(value string) map[int]int {
+	closers := make(map[int]int)
+	var braceStack, bracketStack, angleStack, parenStack []int
+	for i := 0; i < len(value); {
+		r, size := utf8.DecodeRuneInString(value[i:])
+		if isLineBreakRune(r) {
+			braceStack = braceStack[:0]
+			bracketStack = bracketStack[:0]
+			angleStack = angleStack[:0]
+			parenStack = parenStack[:0]
+			i += size
+			continue
+		}
+		switch r {
+		case '{':
+			braceStack = append(braceStack, i)
+		case '}':
+			if n := len(braceStack); n > 0 {
+				closers[braceStack[n-1]] = i
+				braceStack = braceStack[:n-1]
+			}
+		case '[':
+			bracketStack = append(bracketStack, i)
+		case ']':
+			if n := len(bracketStack); n > 0 {
+				closers[bracketStack[n-1]] = i
+				bracketStack = bracketStack[:n-1]
+			}
+		case '<':
+			angleStack = append(angleStack, i)
+		case '>':
+			if n := len(angleStack); n > 0 {
+				closers[angleStack[n-1]] = i
+				angleStack = angleStack[:n-1]
+			}
+		case '(':
+			parenStack = append(parenStack, i)
+		case ')':
+			if n := len(parenStack); n > 0 {
+				closers[parenStack[n-1]] = i
+				parenStack = parenStack[:n-1]
+			}
+		}
+		i += size
+	}
+	return closers
+}
+
+func scanSignedParamValue(value string, valStart int, state *signedParamScanState) int {
 	if valStart >= len(value) {
 		return valStart
 	}
 	if closeDelim, wrapped := signedParamWrapperClose(value[valStart]); wrapped {
 		openDelim := value[valStart]
-		nestedPair := openDelim != closeDelim
-		depth := 1
-		for j := valStart + 1; j < len(value); j++ {
-			b := value[j]
-			if b == '\r' || b == '\n' {
-				break
+		if openDelim != closeDelim {
+			if !state.bracketClosersBuilt {
+				state.bracketClosers = buildSignedParamBracketClosers(value)
+				state.bracketClosersBuilt = true
 			}
-			if nestedPair && b == openDelim {
-				depth++
-				continue
+			if closer, ok := state.bracketClosers[valStart]; ok {
+				return closer + 1
 			}
-			if b == closeDelim {
-				depth--
-				if depth == 0 {
-					return j + 1
+		} else {
+			quoteIdx := signedParamQuoteSlot(openDelim)
+			if valStart >= state.noCloserUntil[quoteIdx] {
+				stoppedEarly := false
+				for j := valStart + 1; j < len(value); {
+					r, size := utf8.DecodeRuneInString(value[j:])
+					if isLineBreakRune(r) {
+						state.noCloserUntil[quoteIdx] = j
+						stoppedEarly = true
+						break
+					}
+					if r == rune(closeDelim) {
+						if _, isNextValStart := state.signedValStarts[j]; isNextValStart {
+							// This quote opens the next signed parameter's value, not ours.
+							stoppedEarly = true
+							break
+						}
+						return j + size
+					}
+					j += size
+				}
+				if !stoppedEarly {
+					state.noCloserUntil[quoteIdx] = len(value)
 				}
 			}
 		}
@@ -354,24 +441,37 @@ func scanSignedParamValue(value string, valStart int) int {
 }
 
 func redactSignedParams(value string) string {
+	matches := agentSignedParamKeyEqPattern.FindAllStringIndex(value, -1)
+	if len(matches) == 0 {
+		return value
+	}
+	state := signedParamScanState{
+		signedValStarts: make(map[int]struct{}, len(matches)),
+	}
+	for _, loc := range matches {
+		keyStart, valStart := loc[0], loc[1]
+		if keyStart > 0 && isSignedParamKeyChar(value[keyStart-1]) {
+			continue
+		}
+		if valStart < len(value) {
+			state.signedValStarts[valStart] = struct{}{}
+		}
+	}
 	var out strings.Builder
 	out.Grow(len(value))
 	pos := 0
-	for pos < len(value) {
-		loc := agentSignedParamKeyEqPattern.FindStringIndex(value[pos:])
-		if loc == nil {
-			out.WriteString(value[pos:])
-			break
+	for _, loc := range matches {
+		keyStart, valStart := loc[0], loc[1]
+		if keyStart < pos {
+			continue
 		}
-		keyStart := pos + loc[0]
-		valStart := pos + loc[1]
 		if keyStart > 0 && isSignedParamKeyChar(value[keyStart-1]) {
 			// Compound identifier such as show-token=false or my_sig=1; leave intact.
 			out.WriteString(value[pos:valStart])
 			pos = valStart
 			continue
 		}
-		valEnd := scanSignedParamValue(value, valStart)
+		valEnd := scanSignedParamValue(value, valStart, &state)
 		if valEnd <= valStart {
 			out.WriteString(value[pos:valStart])
 			pos = valStart
@@ -381,6 +481,7 @@ func redactSignedParams(value string) string {
 		out.WriteString("[REDACTED]")
 		pos = valEnd
 	}
+	out.WriteString(value[pos:])
 	return out.String()
 }
 
