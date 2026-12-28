@@ -46,65 +46,151 @@ const stagedSkillObjectStillReferencedSQL = `SELECT
 	)`
 
 // StageSkillPackageFiles stores validated Skill package files in object storage
-// prior to Sponsor confirmation. Nothing is recorded in skills or bindings until
-// the confirmation card is approved.
-func (s *Service) StageSkillPackageFiles(ctx context.Context, pkg skill.Package) ([]typedcard.StagedSkillFileRef, error) {
-	stored, err := s.storeSkillPackageFiles(ctx, pkg)
+// under a dedicated tenant- and batch-scoped namespace prior to Sponsor
+// confirmation. Nothing is recorded in skills or bindings until the
+// confirmation card is approved.
+func (s *Service) StageSkillPackageFiles(ctx context.Context, tenantID string, pkg skill.Package) (string, []typedcard.StagedSkillFileRef, error) {
+	batchID, err := artifactstore.NewStagedSkillBatchID()
 	if err != nil {
-		return nil, internal("stage Skill package for confirmation", err)
+		return "", nil, internal("allocate Skill staging batch ID", err)
+	}
+	stored, err := s.storeStagedSkillPackageFiles(ctx, tenantID, batchID, pkg)
+	if err != nil {
+		return "", nil, internal("stage Skill package for confirmation", err)
 	}
 	refs := make([]typedcard.StagedSkillFileRef, 0, len(stored))
 	for _, item := range stored {
 		refs = append(refs, typedcard.StagedSkillFileRef{
 			Path:      item.File.Path,
 			MediaType: item.File.MediaType,
-			SizeBytes: item.File.SizeBytes,
-			SHA256Hex: hex.EncodeToString(item.File.SHA256[:]),
+			SizeBytes: item.Object.Size,
+			SHA256Hex: hex.EncodeToString(item.Object.SHA256[:]),
 			ObjectKey: item.Object.Key,
 		})
 	}
-	return refs, nil
+	return batchID, refs, nil
 }
 
-// DeleteStagedSkillPackageFiles removes staged objects that are valid
-// artifact keys and are not referenced by any committed Skill manifest,
-// document/media artifact, or live confirmation decision. It deduplicates keys,
-// shares one bounded detached context across the entire batch, and treats
-// already-deleted objects as benign.
-func (s *Service) DeleteStagedSkillPackageFiles(ctx context.Context, refs []typedcard.StagedSkillFileRef) {
-	s.deleteStagedSkillPackageFiles(ctx, "", "", refs)
+func (s *Service) effectiveStagedCleanupTimeout() time.Duration {
+	if s != nil && s.stagedCleanupTimeout > 0 {
+		return s.stagedCleanupTimeout
+	}
+	return stagedSkillCleanupTimeout
 }
 
-func (s *Service) deleteStagedSkillPackageFiles(ctx context.Context, decisionID, status string, refs []typedcard.StagedSkillFileRef) {
+// DeleteStagedSkillPackageFiles removes staged objects from a single tenant and
+// staging batch that are not referenced by any committed Skill manifest,
+// document/media artifact, or live confirmation decision. It detaches from the
+// caller's request cancellation and short HTTP deadlines once for the entire
+// batch, deduplicates keys, and treats already-deleted objects as benign.
+func (s *Service) DeleteStagedSkillPackageFiles(ctx context.Context, tenantID, batchID string, refs []typedcard.StagedSkillFileRef) {
 	if s == nil || s.artifacts == nil || len(refs) == 0 {
 		return
 	}
-	keys := deduplicateStagedObjectKeys(refs)
-	if len(keys) == 0 {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	batchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.effectiveStagedCleanupTimeout())
+	defer cancel()
+	s.deleteValidatedStagedSkillFiles(batchCtx, tenantID, "", "", batchID, refs)
+}
+
+func (s *Service) deleteValidatedStagedSkillFiles(batchCtx context.Context, tenantID, decisionID, status, batchID string, refs []typedcard.StagedSkillFileRef) {
+	validKeys := s.filterOwnedStagedObjectKeys(tenantID, decisionID, status, batchID, refs)
+	if len(validKeys) == 0 {
 		return
 	}
-	batchCtx, cancel := detachedBatchCleanupContext(ctx)
-	defer cancel()
+	deleteKeys, ok := s.resolveUnreferencedStagedKeys(batchCtx, decisionID, status, validKeys)
+	if !ok {
+		return
+	}
+	s.deleteStagedKeysInBatch(batchCtx, decisionID, status, deleteKeys)
+}
+
+func (s *Service) filterOwnedStagedObjectKeys(tenantID, decisionID, status, batchID string, refs []typedcard.StagedSkillFileRef) []string {
+	keys := deduplicateStagedObjectKeys(refs)
+	if len(keys) == 0 {
+		return nil
+	}
+	valid := make([]string, 0, len(keys))
 	for _, key := range keys {
+		if err := artifactstore.ValidateStagedSkillObjectKey(tenantID, batchID, key); err != nil {
+			if s.logger != nil {
+				s.logger.Warn("skip deleting staged Skill confirmation object failing tenant/batch ownership check", "decision_id", decisionID, "status", status, "object_key", key, "error", err)
+			}
+			continue
+		}
+		valid = append(valid, key)
+	}
+	return valid
+}
+
+func (s *Service) resolveUnreferencedStagedKeys(batchCtx context.Context, decisionID, status string, validKeys []string) ([]string, bool) {
+	if s.stagedObjectRefChecker != nil {
+		unreferenced := make([]string, 0, len(validKeys))
+		for _, key := range validKeys {
+			if batchCtx.Err() != nil {
+				if s.logger != nil {
+					s.logger.Error("stop staged Skill cleanup after batch deadline expired", "decision_id", decisionID, "status", status, "object_key", key, "error", batchCtx.Err())
+				}
+				return nil, false
+			}
+			referenced, err := s.stagedObjectRefChecker(batchCtx, decisionID, key)
+			if err != nil {
+				if s.logger != nil {
+					s.logger.Error("check staged Skill confirmation object references before cleanup", "decision_id", decisionID, "status", status, "object_key", key, "error", err)
+				}
+				if batchCtx.Err() != nil {
+					return nil, false
+				}
+				continue
+			}
+			if referenced {
+				if s.logger != nil {
+					s.logger.Warn("skip deleting still-referenced staged Skill confirmation object", "decision_id", decisionID, "status", status, "object_key", key)
+				}
+				continue
+			}
+			unreferenced = append(unreferenced, key)
+		}
+		return unreferenced, true
+	}
+	if s.pool == nil {
+		return validKeys, true
+	}
+	tx, err := s.pool.BeginTx(batchCtx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Error("begin staged Skill cleanup reference check tx", "decision_id", decisionID, "status", status, "error", err)
+		}
+		return nil, false
+	}
+	defer tx.Rollback(batchCtx)
+	return s.collectUnreferencedStagedKeysInTx(batchCtx, tx, decisionID, status, validKeys)
+}
+
+func (s *Service) collectUnreferencedStagedKeysInTx(batchCtx context.Context, tx pgx.Tx, decisionID, status string, validKeys []string) ([]string, bool) {
+	if err := store.New(tx).AcquireUnifiedSkillPolicySharedLock(batchCtx); err != nil {
+		if s.logger != nil {
+			s.logger.Error("lock skill policy for staged Skill cleanup reference check", "decision_id", decisionID, "status", status, "error", err)
+		}
+		return nil, false
+	}
+	unreferenced := make([]string, 0, len(validKeys))
+	for _, key := range validKeys {
 		if batchCtx.Err() != nil {
 			if s.logger != nil {
 				s.logger.Error("stop staged Skill cleanup after batch deadline expired", "decision_id", decisionID, "status", status, "object_key", key, "error", batchCtx.Err())
 			}
-			break
+			return nil, false
 		}
-		if err := artifactstore.ValidateObjectKey(key); err != nil {
-			if s.logger != nil {
-				s.logger.Warn("skip deleting staged Skill confirmation object with invalid key", "decision_id", decisionID, "status", status, "object_key", key, "error", err)
-			}
-			continue
-		}
-		referenced, err := s.stagedSkillObjectStillReferenced(batchCtx, decisionID, key)
-		if err != nil {
+		var referenced bool
+		if err := tx.QueryRow(batchCtx, stagedSkillObjectStillReferencedSQL, key).Scan(&referenced); err != nil {
 			if s.logger != nil {
 				s.logger.Error("check staged Skill confirmation object references before cleanup", "decision_id", decisionID, "status", status, "object_key", key, "error", err)
 			}
 			if batchCtx.Err() != nil {
-				break
+				return nil, false
 			}
 			continue
 		}
@@ -113,6 +199,19 @@ func (s *Service) deleteStagedSkillPackageFiles(ctx context.Context, decisionID,
 				s.logger.Warn("skip deleting still-referenced staged Skill confirmation object", "decision_id", decisionID, "status", status, "object_key", key)
 			}
 			continue
+		}
+		unreferenced = append(unreferenced, key)
+	}
+	return unreferenced, true
+}
+
+func (s *Service) deleteStagedKeysInBatch(batchCtx context.Context, decisionID, status string, keys []string) {
+	for _, key := range keys {
+		if batchCtx.Err() != nil {
+			if s.logger != nil {
+				s.logger.Error("stop staged Skill cleanup after batch deadline expired", "decision_id", decisionID, "status", status, "object_key", key, "error", batchCtx.Err())
+			}
+			break
 		}
 		if err := s.artifacts.Delete(batchCtx, key); err != nil {
 			if errors.Is(err, artifactstore.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
@@ -145,45 +244,38 @@ func deduplicateStagedObjectKeys(refs []typedcard.StagedSkillFileRef) []string {
 	return keys
 }
 
-func detachedBatchCleanupContext(parent context.Context) (context.Context, context.CancelFunc) {
+func batchCleanupContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if parent == nil {
-		return context.WithTimeout(context.Background(), stagedSkillCleanupTimeout)
+		return context.WithTimeout(context.Background(), timeout)
 	}
-	if deadline, ok := parent.Deadline(); ok && parent.Err() == nil && time.Until(deadline) < stagedSkillCleanupTimeout {
+	if deadline, ok := parent.Deadline(); ok && parent.Err() == nil && time.Until(deadline) < timeout {
 		return context.WithDeadline(context.WithoutCancel(parent), deadline)
 	}
-	return context.WithTimeout(context.WithoutCancel(parent), stagedSkillCleanupTimeout)
+	return context.WithTimeout(context.WithoutCancel(parent), timeout)
 }
 
-func (s *Service) stagedSkillObjectStillReferenced(ctx context.Context, decisionID, objectKey string) (bool, error) {
-	if s.stagedObjectRefChecker != nil {
-		return s.stagedObjectRefChecker(ctx, decisionID, objectKey)
-	}
-	if s.pool == nil {
-		return false, nil
-	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return true, err
-	}
-	defer tx.Rollback(ctx)
-	if err := store.New(tx).AcquireUnifiedSkillPolicySharedLock(ctx); err != nil {
-		return true, err
-	}
-	var referenced bool
-	if err := tx.QueryRow(ctx, stagedSkillObjectStillReferencedSQL, objectKey).Scan(&referenced); err != nil {
-		return true, err
-	}
-	return referenced, nil
+func isTerminalCleanupDecisionStatus(status string) bool {
+	return status == "failed" || status == "denied" || status == "expired"
 }
 
 // CleanupSkillPublishDecision removes unreferenced staged Skill package blobs
 // after an agent_change Skill publish or install confirmation decision commits
-// a terminal non-succeeded status (denied, expired, or failed).
-func (s *Service) CleanupSkillPublishDecision(ctx context.Context, decisionID, status string, rawRequest json.RawMessage) {
-	if s == nil || len(rawRequest) == 0 {
+// a terminal non-succeeded status (denied, expired, or failed). When backed by
+// PostgreSQL, it independently verifies the committed decision row's status,
+// authoritative tenant_id, sealed payload_digest, tenant/batch key ownership,
+// and live references in one lock-ordered read-only transaction before deleting.
+func (s *Service) CleanupSkillPublishDecision(ctx context.Context, tenantID, decisionID, status string, rawRequest json.RawMessage) {
+	if s == nil || s.artifacts == nil || (len(rawRequest) == 0 && s.pool == nil) {
 		return
 	}
+	batchCtx, cancel := batchCleanupContext(ctx, s.effectiveStagedCleanupTimeout())
+	defer cancel()
+
+	if s.pool != nil && strings.TrimSpace(decisionID) != "" {
+		s.cleanupCommittedSkillPublishDecision(batchCtx, tenantID, decisionID, status)
+		return
+	}
+
 	var req typedcard.AgentChangeRequest
 	if err := json.Unmarshal(rawRequest, &req); err != nil {
 		if s.logger != nil {
@@ -194,7 +286,76 @@ func (s *Service) CleanupSkillPublishDecision(ctx context.Context, decisionID, s
 	if req.SkillPublish == nil || len(req.SkillPublish.StagedFiles) == 0 {
 		return
 	}
-	s.deleteStagedSkillPackageFiles(ctx, decisionID, status, req.SkillPublish.StagedFiles)
+	s.deleteValidatedStagedSkillFiles(batchCtx, tenantID, decisionID, status, req.SkillPublish.StagingBatchID, req.SkillPublish.StagedFiles)
+}
+
+func (s *Service) cleanupCommittedSkillPublishDecision(batchCtx context.Context, callerTenantID, decisionID, status string) {
+	// SELECT ... FOR SHARE requires a read-write transaction in PostgreSQL
+	// (SQLSTATE 25006 in READ ONLY); this transaction performs no writes and
+	// always rolls back before object storage deletion.
+	tx, err := s.pool.Begin(batchCtx)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Error("begin committed Skill cleanup tx", "decision_id", decisionID, "status", status, "error", err)
+		}
+		return
+	}
+	defer tx.Rollback(batchCtx)
+
+	// Acquire decisions row lock FIRST (before AcquireUnifiedSkillPolicySharedLock)
+	// to match uploadAgentSkillPackageTx's lock order and serialize cleanly.
+	var (
+		dbStatus  string
+		dbTenant  string
+		dbView    json.RawMessage
+		dbRequest json.RawMessage
+	)
+	if err := tx.QueryRow(batchCtx, `SELECT status, tenant_id, view, request FROM decisions WHERE id = $1 FOR SHARE`, decisionID).Scan(
+		&dbStatus, &dbTenant, &dbView, &dbRequest,
+	); err != nil {
+		if s.logger != nil && !errors.Is(err, pgx.ErrNoRows) {
+			s.logger.Error("load decision row for staged Skill cleanup", "decision_id", decisionID, "status", status, "error", err)
+		}
+		return
+	}
+	if !isTerminalCleanupDecisionStatus(dbStatus) {
+		if s.logger != nil {
+			s.logger.Warn("skip staged Skill cleanup because decision is not in terminal non-succeeded status", "decision_id", decisionID, "db_status", dbStatus, "status", status)
+		}
+		return
+	}
+	if strings.TrimSpace(callerTenantID) != "" && callerTenantID != dbTenant {
+		if s.logger != nil {
+			s.logger.Warn("skip staged Skill cleanup due to decision tenant mismatch", "decision_id", decisionID, "status", dbStatus)
+		}
+		return
+	}
+	if err := typedcard.VerifyDecisionPayloadLock(typedcard.DecisionKindAgentChange, dbView, dbRequest, nil); err != nil {
+		if s.logger != nil {
+			s.logger.Warn("skip staged Skill cleanup because stored decision payload lock failed integrity verification", "decision_id", decisionID, "status", dbStatus, "error", err)
+		}
+		return
+	}
+	var req typedcard.AgentChangeRequest
+	if err := json.Unmarshal(dbRequest, &req); err != nil {
+		if s.logger != nil {
+			s.logger.Error("decode stored Skill confirmation decision request for cleanup", "decision_id", decisionID, "status", dbStatus, "error", err)
+		}
+		return
+	}
+	if req.SkillPublish == nil || len(req.SkillPublish.StagedFiles) == 0 {
+		return
+	}
+	validKeys := s.filterOwnedStagedObjectKeys(dbTenant, decisionID, dbStatus, req.SkillPublish.StagingBatchID, req.SkillPublish.StagedFiles)
+	if len(validKeys) == 0 {
+		return
+	}
+	deleteKeys, ok := s.collectUnreferencedStagedKeysInTx(batchCtx, tx, decisionID, dbStatus, validKeys)
+	if !ok {
+		return
+	}
+	_ = tx.Rollback(batchCtx)
+	s.deleteStagedKeysInBatch(batchCtx, decisionID, dbStatus, deleteKeys)
 }
 
 // SkillPublishPreview describes the resolved target Agent and planned manifest
@@ -272,7 +433,7 @@ func (s *Service) CheckAgentSkillPublishPreconditions(ctx context.Context, tenan
 // It never deletes staged blobs directly; post-commit cleanup is owned
 // exclusively by typedcard once a terminal failed decision status commits.
 func (s *Service) runSkillPublishDecision(ctx context.Context, decision typedcard.ClaimedDecision, req typedcard.AgentSkillPublishRequest) (typedcard.DecisionResult, error) {
-	if strings.TrimSpace(req.AgentManagementID) == "" || len(req.PackageSHA256) != 64 || len(req.StagedFiles) == 0 {
+	if strings.TrimSpace(req.AgentManagementID) == "" || strings.TrimSpace(req.StagingBatchID) == "" || len(req.PackageSHA256) != 64 || len(req.StagedFiles) == 0 {
 		return typedcard.DecisionResult{Status: "failed", Outcome: "the staged Skill package request is incomplete."}, nil
 	}
 	if replayed, found, err := s.lookupCommittedSkillPublishReplay(ctx, decision, req); err != nil {
@@ -291,7 +452,7 @@ func (s *Service) runSkillPublishDecision(ctx context.Context, decision typedcar
 		return typedcard.DecisionResult{Status: "failed", Outcome: "the Sponsor no longer has an account."}, nil
 	}
 
-	pkg, storedFiles, err := s.loadVerifiedStagedSkillPackage(ctx, req)
+	pkg, storedFiles, err := s.loadVerifiedStagedSkillPackage(ctx, decision.TenantID, req)
 	if err != nil {
 		var terminalErr terminalSkillPublishError
 		if errors.As(err, &terminalErr) {
@@ -312,9 +473,17 @@ func (s *Service) runSkillPublishDecision(ctx context.Context, decision typedcar
 		"skill-confirm:"+decision.ID,
 		pkg,
 		storedFiles,
-		SkillPackageUploadOptions{},
+		SkillPackageUploadOptions{ConfirmDecisionID: decision.ID},
 	)
 	if err != nil {
+		if errors.Is(err, errSkillPublishDecisionNotExecuting) {
+			if replayed, found, replayErr := s.lookupCommittedSkillPublishReplay(ctx, decision, req); replayErr != nil {
+				return typedcard.DecisionResult{}, replayErr
+			} else if found {
+				return replayed, nil
+			}
+			return typedcard.DecisionResult{Status: "failed", Outcome: "the Skill confirmation decision is no longer executing."}, nil
+		}
 		if !keepSkillPackageObjects(referenced, err) {
 			if reason, terminal := skillPublishDecisionFailure(err); terminal {
 				// Re-check committed replay in case a concurrent attempt committed
@@ -431,13 +600,13 @@ func isPermanentStagedObjectReadError(err error) bool {
 		errors.Is(err, artifactstore.ErrContentMismatch)
 }
 
-func (s *Service) loadVerifiedStagedSkillPackage(ctx context.Context, req typedcard.AgentSkillPublishRequest) (skill.Package, []storedSkillPackageFile, error) {
+func (s *Service) loadVerifiedStagedSkillPackage(ctx context.Context, tenantID string, req typedcard.AgentSkillPublishRequest) (skill.Package, []storedSkillPackageFile, error) {
 	files := make([]skill.PackageFile, 0, len(req.StagedFiles))
 	stored := make([]storedSkillPackageFile, 0, len(req.StagedFiles))
 	var totalBytes int64
 	var skillMD []byte
 	for _, ref := range req.StagedFiles {
-		if !skill.ValidatePackageFilePath(ref.Path) || artifactstore.ValidateObjectKey(ref.ObjectKey) != nil || ref.SizeBytes < 0 {
+		if !skill.ValidatePackageFilePath(ref.Path) || artifactstore.ValidateStagedSkillObjectKey(tenantID, req.StagingBatchID, ref.ObjectKey) != nil || ref.SizeBytes < 0 {
 			return skill.Package{}, nil, terminalSkillPublishError{outcome: "staged Skill file metadata is invalid."}
 		}
 		expectedHash, err := hex.DecodeString(ref.SHA256Hex)

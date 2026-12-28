@@ -23,6 +23,10 @@ import (
 // ErrSkillDefaultNameConflict reports an uploaded Skill whose name belongs to a managed system default.
 var ErrSkillDefaultNameConflict = errors.New("Skill name is a managed system default")
 
+// errSkillPublishDecisionNotExecuting reports that a confirmation-gated Skill
+// publish attempt lost its race because the decision is no longer executing.
+var errSkillPublishDecisionNotExecuting = errors.New("skill confirmation decision is no longer executing")
+
 var emptySkillConfigSchema = json.RawMessage(`{"type":"object","additionalProperties":false}`)
 
 // skillUploadCaller resolves who is publishing this package inside the
@@ -61,6 +65,7 @@ func RuntimeSkillUploadCaller() skillUploadCaller {
 type SkillPackageUploadOptions struct {
 	ExpectedBindingVersion int64
 	ExpectedSkillID        string
+	ConfirmDecisionID      string
 	ConfigSchema           json.RawMessage
 	InitialEnabled         *bool
 	InitialConfig          map[string]any
@@ -87,6 +92,23 @@ func (s *Service) uploadAgentSkillPackageTx(ctx context.Context, caller skillUpl
 		}
 	}
 	q := store.New(tx)
+	// When publishing for an approved confirmation decision, lock the decision
+	// row FIRST (before AcquireUnifiedSkillPolicyExclusiveLock) so concurrent
+	// finishDecision and stale executor attempts strictly serialize without
+	// deadlock, and a stale executor can never commit after the decision left
+	// executing status.
+	if opts.ConfirmDecisionID != "" {
+		var decisionStatus string
+		if err = tx.QueryRow(ctx, `SELECT status FROM decisions WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, tenantID, opts.ConfirmDecisionID).Scan(&decisionStatus); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return idempotency.Result{}, false, errSkillPublishDecisionNotExecuting
+			}
+			return idempotency.Result{}, false, err
+		}
+		if decisionStatus != "executing" {
+			return idempotency.Result{}, false, errSkillPublishDecisionNotExecuting
+		}
+	}
 	if err = q.AcquireUnifiedSkillPolicyExclusiveLock(ctx); err != nil {
 		return idempotency.Result{}, false, err
 	}

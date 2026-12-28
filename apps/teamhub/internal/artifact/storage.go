@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -18,15 +19,21 @@ import (
 )
 
 var (
-	// ErrNotFound reports that no object exists at the requested key.
-	// It aliases os.ErrNotExist so callers checking either sentinel match.
-	ErrNotFound         = os.ErrNotExist
 	ErrTooLarge         = errors.New("artifact content exceeds configured limit")
 	ErrInvalidObjectKey = errors.New("invalid artifact object key")
 	ErrObjectConflict   = errors.New("object key already contains different content")
 	ErrContentMismatch  = errors.New("content does not match declared evidence")
 	ErrInvalidRange     = errors.New("invalid artifact content range")
-	objectKeyPattern    = regexp.MustCompile(`^object_[a-f0-9]{32}$`)
+	objectKeyPattern    = regexp.MustCompile(`^(?:object_[a-f0-9]{32}|object_skillstage_[a-f0-9]{16}_[a-f0-9]{32}_[a-f0-9]{32})$`)
+)
+
+// ErrNotFound reports that no object exists at the requested key.
+// It aliases os.ErrNotExist so callers checking either sentinel match.
+var ErrNotFound = os.ErrNotExist
+
+var (
+	stagedSkillObjectKeyPattern = regexp.MustCompile(`^object_skillstage_([a-f0-9]{16})_([a-f0-9]{32})_([a-f0-9]{32})$`)
+	stagedSkillBatchIDPattern   = regexp.MustCompile(`^[a-f0-9]{32}$`)
 )
 
 // Object describes an opaque content object produced by a successful write.
@@ -73,15 +80,7 @@ func DeleteDetachedWithTimeout(parent context.Context, store ObjectStore, key st
 	if parent == nil {
 		parent = context.Background()
 	}
-	var (
-		ctx    context.Context
-		cancel context.CancelFunc
-	)
-	if deadline, ok := parent.Deadline(); ok && parent.Err() == nil && time.Until(deadline) < timeout {
-		ctx, cancel = context.WithDeadline(context.WithoutCancel(parent), deadline)
-	} else {
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(parent), timeout)
-	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), timeout)
 	defer cancel()
 	return store.Delete(ctx, key)
 }
@@ -406,9 +405,62 @@ func (s *LocalStore) objectPath(key string) (string, error) {
 }
 
 // ValidateObjectKey reports whether key matches TeamHub's canonical immutable
-// artifact object key grammar (`object_<32 lowercase hex>`).
+// artifact object key grammar (`object_<32 lowercase hex>` or a tenant- and
+// batch-scoped staged Skill key).
 func ValidateObjectKey(key string) error {
 	if !objectKeyPattern.MatchString(key) || filepath.Base(key) != key {
+		return ErrInvalidObjectKey
+	}
+	return nil
+}
+
+// StagedSkillTenantTag derives the deterministic 16-hex namespace tag binding
+// staged Skill confirmation objects to tenantID.
+func StagedSkillTenantTag(tenantID string) string {
+	trimmed := strings.TrimSpace(tenantID)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("skill-stage-tenant:" + trimmed))
+	return hex.EncodeToString(sum[:8])
+}
+
+// NewStagedSkillBatchID returns a fresh 128-bit lowercase hex staging batch ID.
+func NewStagedSkillBatchID() (string, error) {
+	value := make([]byte, 16)
+	if _, err := rand.Read(value); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(value), nil
+}
+
+// NewStagedSkillObjectKey builds a unique immutable object key scoped to
+// tenantID and batchID inside the dedicated staged-Skill namespace.
+func NewStagedSkillObjectKey(tenantID, batchID string) (string, error) {
+	tag := StagedSkillTenantTag(tenantID)
+	if tag == "" || !stagedSkillBatchIDPattern.MatchString(batchID) {
+		return "", ErrInvalidObjectKey
+	}
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	return "object_skillstage_" + tag + "_" + batchID + "_" + hex.EncodeToString(nonce), nil
+}
+
+// ValidateStagedSkillObjectKey independently verifies that key belongs to the
+// dedicated staged-Skill namespace AND matches both tenantID and batchID.
+func ValidateStagedSkillObjectKey(tenantID, batchID, key string) error {
+	expectedTag := StagedSkillTenantTag(tenantID)
+	if expectedTag == "" || !stagedSkillBatchIDPattern.MatchString(batchID) || filepath.Base(key) != key {
+		return ErrInvalidObjectKey
+	}
+	matches := stagedSkillObjectKeyPattern.FindStringSubmatch(key)
+	if len(matches) != 4 {
+		return ErrInvalidObjectKey
+	}
+	if subtle.ConstantTimeCompare([]byte(matches[1]), []byte(expectedTag)) != 1 ||
+		subtle.ConstantTimeCompare([]byte(matches[2]), []byte(batchID)) != 1 {
 		return ErrInvalidObjectKey
 	}
 	return nil

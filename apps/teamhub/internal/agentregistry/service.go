@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"regexp"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -69,6 +70,7 @@ type Service struct {
 	skillPublishUploader     func(context.Context, skillUploadCaller, string, string, string, skill.Package, []storedSkillPackageFile, SkillPackageUploadOptions) (idempotency.Result, bool, error)
 	skillPublishReplayLookup func(ctx context.Context, tenantID, agentActorID, decisionID, packageSHA256 string) ([]byte, string, bool, error)
 	stagedObjectRefChecker   func(ctx context.Context, decisionID, objectKey string) (bool, error)
+	stagedCleanupTimeout     time.Duration
 }
 
 // SetZoneContextProvider attaches a live read-only Project Context Zone

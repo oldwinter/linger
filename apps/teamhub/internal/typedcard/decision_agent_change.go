@@ -44,6 +44,7 @@ type StagedSkillFileRef struct {
 type AgentSkillPublishRequest struct {
 	AgentManagementID string               `json:"agent_management_id"`
 	OperationID       string               `json:"operation_id"`
+	StagingBatchID    string               `json:"staging_batch_id,omitempty"`
 	Action            string               `json:"action"`
 	Source            string               `json:"source"`
 	PackageSHA256     string               `json:"package_sha256"`

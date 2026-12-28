@@ -28,10 +28,32 @@ func (s *Service) storeSkillPackageFiles(ctx context.Context, pkg skill.Package)
 	return stored, nil
 }
 
+func (s *Service) storeStagedSkillPackageFiles(ctx context.Context, tenantID, batchID string, pkg skill.Package) ([]storedSkillPackageFile, error) {
+	stored := make([]storedSkillPackageFile, 0, len(pkg.Files))
+	for _, file := range pkg.Files {
+		key, err := artifactstore.NewStagedSkillObjectKey(tenantID, batchID)
+		if err != nil {
+			s.deleteSkillPackageObjects(ctx, stored)
+			return nil, err
+		}
+		size := int64(len(file.Content))
+		digest := sha256.Sum256(file.Content)
+		object, _, err := s.artifacts.PutIfAbsent(ctx, key, bytes.NewReader(file.Content), size, digest)
+		if err != nil {
+			s.deleteSkillPackageObjects(ctx, stored)
+			return nil, err
+		}
+		stored = append(stored, storedSkillPackageFile{File: file, Object: object})
+	}
+	return stored, nil
+}
+
 func (s *Service) deleteSkillPackageObjects(ctx context.Context, files []storedSkillPackageFile) {
 	for _, file := range files {
 		if err := artifactstore.DeleteDetached(ctx, s.artifacts, file.Object.Key); err != nil {
-			s.logger.Error("remove uncommitted Skill Package object", "object_key", file.Object.Key, "error", err)
+			if s.logger != nil {
+				s.logger.Error("remove uncommitted Skill Package object", "object_key", file.Object.Key, "error", err)
+			}
 		}
 	}
 }

@@ -390,22 +390,69 @@ func TestDeleteDetachedIgnoresParentCancellationAndIsBounded(t *testing.T) {
 	}
 }
 
-func TestDeleteDetachedPreservesTighterLiveOuterDeadline(t *testing.T) {
+func TestDeleteDetachedIgnoresTightLiveParentDeadline(t *testing.T) {
+	// Non-batch callers pass HTTP request contexts with short deadlines;
+	// DeleteDetached must detach BOTH cancellation and the short request deadline
+	// so rollback cleanup still completes within its own bounded timeout.
 	parent, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	started := time.Now()
-	err := DeleteDetachedWithTimeout(parent, blockingDeleteStore{}, "object_0123456789abcdef0123456789abcdef", 5*time.Second)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("DeleteDetached error=%v, want deadline exceeded", err)
+	slow := &delayedDeleteStore{delay: 80 * time.Millisecond}
+	if err := DeleteDetachedWithTimeout(parent, slow, "object_0123456789abcdef0123456789abcdef", 2*time.Second); err != nil {
+		t.Fatalf("DeleteDetached truncated by short parent deadline: %v", err)
 	}
-	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
-		t.Fatalf("detached delete ignored tighter outer deadline: %s", elapsed)
+	if !slow.completed {
+		t.Fatal("expected delayed delete to complete past short parent deadline")
 	}
 }
 
-func TestValidateObjectKeyAndErrNotFoundSentinel(t *testing.T) {
+type delayedDeleteStore struct {
+	ObjectStore
+	delay     time.Duration
+	completed bool
+}
+
+func (s *delayedDeleteStore) Delete(ctx context.Context, _ string) error {
+	timer := time.NewTimer(s.delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		s.completed = true
+		return nil
+	}
+}
+
+func TestValidateObjectKeyStagedNamespaceAndErrNotFoundSentinel(t *testing.T) {
 	if err := ValidateObjectKey("object_0123456789abcdef0123456789abcdef"); err != nil {
 		t.Fatalf("ValidateObjectKey rejected valid key: %v", err)
+	}
+	batchA, err := NewStagedSkillBatchID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchB, err := NewStagedSkillBatchID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedKeyA, err := NewStagedSkillObjectKey("tenant_a", batchA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateObjectKey(stagedKeyA); err != nil {
+		t.Fatalf("ValidateObjectKey rejected valid staged key %q: %v", stagedKeyA, err)
+	}
+	if err := ValidateStagedSkillObjectKey("tenant_a", batchA, stagedKeyA); err != nil {
+		t.Fatalf("ValidateStagedSkillObjectKey rejected matching tenant+batch key: %v", err)
+	}
+	if err := ValidateStagedSkillObjectKey("tenant_b", batchA, stagedKeyA); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("ValidateStagedSkillObjectKey accepted foreign tenant: %v", err)
+	}
+	if err := ValidateStagedSkillObjectKey("tenant_a", batchB, stagedKeyA); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("ValidateStagedSkillObjectKey accepted mismatched batch: %v", err)
+	}
+	if err := ValidateStagedSkillObjectKey("tenant_a", batchA, "object_0123456789abcdef0123456789abcdef"); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("ValidateStagedSkillObjectKey accepted generic non-staged key: %v", err)
 	}
 	for _, bad := range []string{"", "../object_0123456789abcdef0123456789abcdef", "tenant/skill/blob", "OBJECT_0123456789abcdef0123456789abcdef", "object_short"} {
 		if err := ValidateObjectKey(bad); !errors.Is(err, ErrInvalidObjectKey) {

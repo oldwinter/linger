@@ -153,7 +153,8 @@ func (command DecisionCommand) draft() (decisionDraft, error) {
 			pub := change.Request.SkillPublish
 			if review == nil || pub == nil || strings.TrimSpace(review.SkillName) == "" ||
 				strings.TrimSpace(review.Source) == "" || len(review.PackageSHA256) != 64 ||
-				len(pub.StagedFiles) == 0 || strings.TrimSpace(pub.AgentManagementID) == "" {
+				len(pub.StagedFiles) == 0 || strings.TrimSpace(pub.AgentManagementID) == "" ||
+				strings.TrimSpace(pub.StagingBatchID) == "" {
 				return decisionDraft{}, ErrInvalid
 			}
 			if change.View.Changes == nil {
@@ -1153,7 +1154,11 @@ func (s *Service) finishDecision(ctx context.Context, claim ClaimedDecision, res
 		return err
 	}
 	if result.Status == "failed" {
-		s.runDecisionCleanup(ctx, claim.Kind, claim.ID, result.Status, claim.Request)
+		// Refuse to run cleanup against a tampered view/request pair whose own
+		// sealed payload_digest failed integrity verification.
+		if VerifyDecisionPayloadLock(claim.Kind, claim.View, claim.Request, nil) == nil {
+			s.runDecisionCleanup(ctx, claim.Kind, claim.TenantID, claim.ID, result.Status, claim.Request)
+		}
 	}
 	return nil
 }
@@ -1229,7 +1234,7 @@ func (s *Service) ExpireDecision(ctx context.Context, decisionID string) (bool, 
 	if err := tx.Commit(ctx); err != nil {
 		return false, 0, err
 	}
-	s.runDecisionCleanup(ctx, kind, decisionID, "expired", request)
+	s.runDecisionCleanup(ctx, kind, location.TenantID, decisionID, "expired", request)
 	s.notifyDecisionSettled(ctx, DecisionSettledEvent{
 		TenantID:           location.TenantID,
 		DecisionID:         decisionID,

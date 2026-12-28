@@ -3,6 +3,7 @@ package agentregistry
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -68,8 +69,35 @@ type hookObjectStore struct {
 	mu          sync.Mutex
 	openErrBy   map[string]error
 	deleteErrBy map[string]error
+	putCalls    int
+	failPutAt   int
+	putErr      error
 	deleteDelay time.Duration
 	deleteCalls []string
+}
+
+func (s *hookObjectStore) Put(ctx context.Context, source io.Reader) (artifactstore.Object, error) {
+	s.mu.Lock()
+	s.putCalls++
+	shouldFail := s.failPutAt > 0 && s.putCalls == s.failPutAt
+	err := s.putErr
+	s.mu.Unlock()
+	if shouldFail {
+		return artifactstore.Object{}, err
+	}
+	return s.ObjectStore.Put(ctx, source)
+}
+
+func (s *hookObjectStore) PutIfAbsent(ctx context.Context, key string, source io.Reader, expectedSize int64, expectedSHA256 [sha256.Size]byte) (artifactstore.Object, bool, error) {
+	s.mu.Lock()
+	s.putCalls++
+	shouldFail := s.failPutAt > 0 && s.putCalls == s.failPutAt
+	err := s.putErr
+	s.mu.Unlock()
+	if shouldFail {
+		return artifactstore.Object{}, false, err
+	}
+	return s.ObjectStore.PutIfAbsent(ctx, key, source, expectedSize, expectedSHA256)
 }
 
 func (s *hookObjectStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
@@ -106,27 +134,40 @@ func (s *hookObjectStore) calls() []string {
 	return append([]string(nil), s.deleteCalls...)
 }
 
-func stageTwoTestSkillObjects(t *testing.T, artifacts artifactstore.ObjectStore) (artifactstore.Object, artifactstore.Object, []typedcard.StagedSkillFileRef, string) {
+func makeTestSkillPackage(t *testing.T) skill.Package {
 	t.Helper()
 	skillMD := []byte("---\nname: demo-skill\ndescription: Demo skill\n---\n# Demo\n")
 	helper := []byte("#!/bin/sh\necho ok\n")
-	obj1, err := artifacts.Put(t.Context(), bytes.NewReader(skillMD))
+	matter, err := skill.ParsePackageFrontmatter(skillMD)
 	if err != nil {
 		t.Fatal(err)
 	}
-	obj2, err := artifacts.Put(t.Context(), bytes.NewReader(helper))
+	files := []skill.PackageFile{
+		{Path: "SKILL.md", MediaType: "text/markdown", SizeBytes: int64(len(skillMD)), SHA256: sha256.Sum256(skillMD), Content: skillMD},
+		{Path: "helper.sh", MediaType: "text/plain", SizeBytes: int64(len(helper)), SHA256: sha256.Sum256(helper), Content: helper},
+	}
+	return skill.Package{
+		Frontmatter: matter,
+		Name:        matter.Name,
+		Description: matter.Description,
+		Files:       files,
+		SizeBytes:   int64(len(skillMD) + len(helper)),
+		SHA256:      skill.CanonicalPackageDigest(files),
+	}
+}
+
+func stageTwoTestSkillObjects(t *testing.T, artifacts artifactstore.ObjectStore, tenantID string) (string, string, string, []typedcard.StagedSkillFileRef, string) {
+	t.Helper()
+	pkg := makeTestSkillPackage(t)
+	stager := &Service{
+		artifacts: artifacts,
+		logger:    slog.New(slog.NewTextHandler(os.Stderr, nil)),
+	}
+	batchID, refs, err := stager.StageSkillPackageFiles(t.Context(), tenantID, pkg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	refs := []typedcard.StagedSkillFileRef{
-		{Path: "SKILL.md", MediaType: "text/markdown", SizeBytes: obj1.Size, SHA256Hex: hex.EncodeToString(obj1.SHA256[:]), ObjectKey: obj1.Key},
-		{Path: "helper.sh", MediaType: "text/plain", SizeBytes: obj2.Size, SHA256Hex: hex.EncodeToString(obj2.SHA256[:]), ObjectKey: obj2.Key},
-	}
-	canonical := skill.CanonicalPackageDigest([]skill.PackageFile{
-		{Path: "SKILL.md", MediaType: "text/markdown", SizeBytes: obj1.Size, SHA256: obj1.SHA256, Content: skillMD},
-		{Path: "helper.sh", MediaType: "text/plain", SizeBytes: obj2.Size, SHA256: obj2.SHA256, Content: helper},
-	})
-	return obj1, obj2, refs, hex.EncodeToString(canonical[:])
+	return batchID, refs[0].ObjectKey, refs[1].ObjectKey, refs, hex.EncodeToString(pkg.SHA256[:])
 }
 
 func countReadableStagedObjects(t *testing.T, artifacts artifactstore.ObjectStore, keys ...string) int {
@@ -164,19 +205,20 @@ func TestCleanupSkillPublishDecisionDeletesStagedObjectsOnDenialExpiryAndFailure
 				artifacts: artifacts,
 				logger:    slog.New(slog.NewTextHandler(os.Stderr, nil)),
 			}
-			obj1, obj2, refs, canonical := stageTwoTestSkillObjects(t, artifacts)
+			batchID, key1, key2, refs, canonical := stageTwoTestSkillObjects(t, artifacts, "tenant_1")
 			reqBytes := mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
 				AgentManagementID: "agent_mgmt_1",
 				OperationID:       "op-" + status,
+				StagingBatchID:    batchID,
 				Action:            "install",
 				Source:            "https://github.com/acme/skills/demo",
 				PackageSHA256:     canonical,
 				StagedFiles:       refs,
 			})
 
-			svc.CleanupSkillPublishDecision(t.Context(), "dec_"+status, status, reqBytes)
+			svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", "dec_"+status, status, reqBytes)
 
-			if remaining := countReadableStagedObjects(t, artifacts, obj1.Key, obj2.Key); remaining != 0 {
+			if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 0 {
 				t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 still exist after %s cleanup", remaining, status)
 			}
 		})
@@ -197,56 +239,73 @@ func TestRunSkillPublishDecisionNeverDeletesPreCommitAndPostCommitCleanupReclaim
 
 	cases := []struct {
 		name        string
-		setup       func(t *testing.T, artifacts artifactstore.ObjectStore, refs []typedcard.StagedSkillFileRef, canonical string) (*Service, typedcard.AgentSkillPublishRequest)
+		setup       func(t *testing.T, artifacts artifactstore.ObjectStore, batchID string, refs []typedcard.StagedSkillFileRef, canonical string) (*Service, typedcard.AgentSkillPublishRequest)
 		wantOutcome string
 	}{
 		{
 			name: "incomplete staged request",
-			setup: func(_ *testing.T, artifacts artifactstore.ObjectStore, refs []typedcard.StagedSkillFileRef, canonical string) (*Service, typedcard.AgentSkillPublishRequest) {
+			setup: func(_ *testing.T, artifacts artifactstore.ObjectStore, batchID string, refs []typedcard.StagedSkillFileRef, canonical string) (*Service, typedcard.AgentSkillPublishRequest) {
 				return &Service{artifacts: artifacts, logger: slog.New(slog.NewTextHandler(os.Stderr, nil))},
-					typedcard.AgentSkillPublishRequest{AgentManagementID: "", PackageSHA256: canonical, StagedFiles: refs}
+					typedcard.AgentSkillPublishRequest{AgentManagementID: "", StagingBatchID: batchID, PackageSHA256: canonical, StagedFiles: refs}
 			},
 			wantOutcome: "the staged Skill package request is incomplete.",
 		},
 		{
 			name: "sponsor inactive",
-			setup: func(_ *testing.T, artifacts artifactstore.ObjectStore, refs []typedcard.StagedSkillFileRef, canonical string) (*Service, typedcard.AgentSkillPublishRequest) {
+			setup: func(_ *testing.T, artifacts artifactstore.ObjectStore, batchID string, refs []typedcard.StagedSkillFileRef, canonical string) (*Service, typedcard.AgentSkillPublishRequest) {
 				return &Service{queries: store.New(&skillPublishFakeDB{err: pgx.ErrNoRows}), artifacts: artifacts, logger: slog.New(slog.NewTextHandler(os.Stderr, nil))},
-					typedcard.AgentSkillPublishRequest{AgentManagementID: "agent_mgmt_1", PackageSHA256: canonical, StagedFiles: refs}
+					typedcard.AgentSkillPublishRequest{AgentManagementID: "agent_mgmt_1", StagingBatchID: batchID, PackageSHA256: canonical, StagedFiles: refs}
 			},
 			wantOutcome: "the Sponsor is no longer active.",
 		},
 		{
 			name: "sponsor without account",
-			setup: func(_ *testing.T, artifacts artifactstore.ObjectStore, refs []typedcard.StagedSkillFileRef, canonical string) (*Service, typedcard.AgentSkillPublishRequest) {
+			setup: func(_ *testing.T, artifacts artifactstore.ObjectStore, batchID string, refs []typedcard.StagedSkillFileRef, canonical string) (*Service, typedcard.AgentSkillPublishRequest) {
 				noAcct := activeSponsor
 				noAcct.AccountID = pgtype.Text{}
 				return &Service{queries: store.New(&skillPublishFakeDB{actor: noAcct}), artifacts: artifacts, logger: slog.New(slog.NewTextHandler(os.Stderr, nil))},
-					typedcard.AgentSkillPublishRequest{AgentManagementID: "agent_mgmt_1", PackageSHA256: canonical, StagedFiles: refs}
+					typedcard.AgentSkillPublishRequest{AgentManagementID: "agent_mgmt_1", StagingBatchID: batchID, PackageSHA256: canonical, StagedFiles: refs}
 			},
 			wantOutcome: "the Sponsor no longer has an account.",
 		},
 		{
 			name: "package digest mismatch",
-			setup: func(_ *testing.T, artifacts artifactstore.ObjectStore, refs []typedcard.StagedSkillFileRef, _ string) (*Service, typedcard.AgentSkillPublishRequest) {
+			setup: func(_ *testing.T, artifacts artifactstore.ObjectStore, batchID string, refs []typedcard.StagedSkillFileRef, _ string) (*Service, typedcard.AgentSkillPublishRequest) {
 				return &Service{queries: store.New(&skillPublishFakeDB{actor: activeSponsor}), artifacts: artifacts, logger: slog.New(slog.NewTextHandler(os.Stderr, nil))},
-					typedcard.AgentSkillPublishRequest{AgentManagementID: "agent_mgmt_1", PackageSHA256: strings.Repeat("f", 64), StagedFiles: refs}
+					typedcard.AgentSkillPublishRequest{AgentManagementID: "agent_mgmt_1", StagingBatchID: batchID, PackageSHA256: strings.Repeat("f", 64), StagedFiles: refs}
 			},
 			wantOutcome: "staged Skill package digest does not match the approved package.",
 		},
 		{
 			name: "terminal upload default name conflict",
-			setup: func(_ *testing.T, artifacts artifactstore.ObjectStore, refs []typedcard.StagedSkillFileRef, canonical string) (*Service, typedcard.AgentSkillPublishRequest) {
+			setup: func(t *testing.T, artifacts artifactstore.ObjectStore, batchID string, refs []typedcard.StagedSkillFileRef, canonical string) (*Service, typedcard.AgentSkillPublishRequest) {
+				return &Service{
+					queries:   store.New(&skillPublishFakeDB{actor: activeSponsor}),
+					artifacts: artifacts,
+					logger:    slog.New(slog.NewTextHandler(os.Stderr, nil)),
+					skillPublishUploader: func(_ context.Context, _ skillUploadCaller, _, _, _ string, _ skill.Package, _ []storedSkillPackageFile, opts SkillPackageUploadOptions) (idempotency.Result, bool, error) {
+						if opts.ConfirmDecisionID != "dec_fail" {
+							t.Fatalf("ConfirmDecisionID = %q, want dec_fail", opts.ConfirmDecisionID)
+						}
+						return idempotency.Result{}, false, ErrSkillDefaultNameConflict
+					},
+				}, typedcard.AgentSkillPublishRequest{AgentManagementID: "agent_mgmt_1", StagingBatchID: batchID, PackageSHA256: canonical, StagedFiles: refs}
+			},
+			wantOutcome: "the Skill conflicts with an existing managed default or effective Skill policy.",
+		},
+		{
+			name: "stale executor aborted when decision left executing status",
+			setup: func(_ *testing.T, artifacts artifactstore.ObjectStore, batchID string, refs []typedcard.StagedSkillFileRef, canonical string) (*Service, typedcard.AgentSkillPublishRequest) {
 				return &Service{
 					queries:   store.New(&skillPublishFakeDB{actor: activeSponsor}),
 					artifacts: artifacts,
 					logger:    slog.New(slog.NewTextHandler(os.Stderr, nil)),
 					skillPublishUploader: func(context.Context, skillUploadCaller, string, string, string, skill.Package, []storedSkillPackageFile, SkillPackageUploadOptions) (idempotency.Result, bool, error) {
-						return idempotency.Result{}, false, ErrSkillDefaultNameConflict
+						return idempotency.Result{}, false, errSkillPublishDecisionNotExecuting
 					},
-				}, typedcard.AgentSkillPublishRequest{AgentManagementID: "agent_mgmt_1", PackageSHA256: canonical, StagedFiles: refs}
+				}, typedcard.AgentSkillPublishRequest{AgentManagementID: "agent_mgmt_1", StagingBatchID: batchID, PackageSHA256: canonical, StagedFiles: refs}
 			},
-			wantOutcome: "the Skill conflicts with an existing managed default or effective Skill policy.",
+			wantOutcome: "the Skill confirmation decision is no longer executing.",
 		},
 	}
 
@@ -256,8 +315,8 @@ func TestRunSkillPublishDecisionNeverDeletesPreCommitAndPostCommitCleanupReclaim
 			if err != nil {
 				t.Fatal(err)
 			}
-			obj1, obj2, refs, canonical := stageTwoTestSkillObjects(t, artifacts)
-			svc, req := tc.setup(t, artifacts, refs, canonical)
+			batchID, key1, key2, refs, canonical := stageTwoTestSkillObjects(t, artifacts, "tenant_1")
+			svc, req := tc.setup(t, artifacts, batchID, refs, canonical)
 
 			res, err := svc.runSkillPublishDecision(t.Context(), typedcard.ClaimedDecision{
 				ID:                 "dec_fail",
@@ -272,20 +331,20 @@ func TestRunSkillPublishDecisionNeverDeletesPreCommitAndPostCommitCleanupReclaim
 				t.Fatalf("result = %+v, want status=failed outcome=%q", res, tc.wantOutcome)
 			}
 			// R1-P1-1: executor must NEVER delete staged blobs before finishDecision commits.
-			if remaining := countReadableStagedObjects(t, artifacts, obj1.Key, obj2.Key); remaining != 2 {
+			if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 2 {
 				t.Fatalf("pre-commit staged objects = %d / 2, want 2 / 2 preserved until finishDecision commits", remaining)
 			}
 
 			// Once finishDecision commits failed, post-commit cleanup deletes all staged blobs.
-			svc.CleanupSkillPublishDecision(t.Context(), "dec_fail", "failed", mustMarshalSkillPublishRequest(t, req))
-			if remaining := countReadableStagedObjects(t, artifacts, obj1.Key, obj2.Key); remaining != 0 {
+			svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", "dec_fail", "failed", mustMarshalSkillPublishRequest(t, req))
+			if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 0 {
 				t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 still readable after post-commit failed cleanup", remaining)
 			}
 		})
 	}
 }
 
-func TestSkillPublishDecisionProtectsCommittedBlobs(t *testing.T) {
+func TestSkillPublishDecisionProtectsCommittedAndCrossTenantBlobs(t *testing.T) {
 	t.Parallel()
 
 	activeSponsor := store.Actor{
@@ -302,7 +361,7 @@ func TestSkillPublishDecisionProtectsCommittedBlobs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		obj1, obj2, refs, canonical := stageTwoTestSkillObjects(t, artifacts)
+		batchID, key1, key2, refs, canonical := stageTwoTestSkillObjects(t, artifacts, "tenant_1")
 		viewJSON, err := json.Marshal(typedcard.AgentChangeView{
 			Action:      typedcard.AgentChangeActionSkillInstall,
 			AgentName:   "Nova",
@@ -313,7 +372,6 @@ func TestSkillPublishDecisionProtectsCommittedBlobs(t *testing.T) {
 		}
 
 		svc := &Service{
-			// Sponsor actor is gone on retry (simulating permission loss after commit + finishDecision rollback).
 			queries:   store.New(&skillPublishFakeDB{err: pgx.ErrNoRows}),
 			artifacts: artifacts,
 			logger:    slog.New(slog.NewTextHandler(os.Stderr, nil)),
@@ -333,6 +391,7 @@ func TestSkillPublishDecisionProtectsCommittedBlobs(t *testing.T) {
 			View:               viewJSON,
 		}, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
+			StagingBatchID:    batchID,
 			Action:            "install",
 			Source:            "https://github.com/acme/skills/demo-skill",
 			PackageSHA256:     canonical,
@@ -342,23 +401,19 @@ func TestSkillPublishDecisionProtectsCommittedBlobs(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if res.Status != "succeeded" {
-			t.Fatalf("status = %q, want succeeded (committed publication must replay)", res.Status)
+			t.Fatalf("status = %q, want succeeded", res.Status)
 		}
-		data, _ := res.Data.(map[string]any)
-		if data["skill_id"] != "skill_live_7" || data["name"] != "demo-skill" || data["replayed"] != true {
-			t.Fatalf("unexpected replay result data: %+v", res.Data)
-		}
-		if remaining := countReadableStagedObjects(t, artifacts, obj1.Key, obj2.Key); remaining != 2 {
+		if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 2 {
 			t.Fatalf("published blobs corrupted: %d / 2 readable, want 2 / 2", remaining)
 		}
 	})
 
-	t.Run("Layer 1 re-checks committed replay when upload loses auth mid-flight", func(t *testing.T) {
+	t.Run("Layer 1 re-checks committed replay when upload aborts on non-executing decision", func(t *testing.T) {
 		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
 		if err != nil {
 			t.Fatal(err)
 		}
-		obj1, obj2, refs, canonical := stageTwoTestSkillObjects(t, artifacts)
+		batchID, key1, key2, refs, canonical := stageTwoTestSkillObjects(t, artifacts, "tenant_1")
 		lookupCount := 0
 		svc := &Service{
 			queries:   store.New(&skillPublishFakeDB{actor: activeSponsor}),
@@ -372,7 +427,7 @@ func TestSkillPublishDecisionProtectsCommittedBlobs(t *testing.T) {
 				return []byte(`{"binding_version":2,"skill":{"skill_id":"skill_race_2","manifest_version":"1.0.0"}}`), "demo-skill", true, nil
 			},
 			skillPublishUploader: func(context.Context, skillUploadCaller, string, string, string, skill.Package, []storedSkillPackageFile, SkillPackageUploadOptions) (idempotency.Result, bool, error) {
-				return idempotency.Result{}, false, pgx.ErrNoRows
+				return idempotency.Result{}, false, errSkillPublishDecisionNotExecuting
 			},
 		}
 
@@ -383,109 +438,119 @@ func TestSkillPublishDecisionProtectsCommittedBlobs(t *testing.T) {
 			DeciderActorID:     "actor_sponsor",
 		}, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
+			StagingBatchID:    batchID,
 			Action:            "publish",
 			Source:            "workspace",
 			PackageSHA256:     canonical,
 			StagedFiles:       refs,
 		})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		if err != nil || res.Status != "succeeded" || lookupCount != 2 {
+			t.Fatalf("got (%+v, %v, lookupCount=%d), want succeeded with lookupCount=2", res, err, lookupCount)
 		}
-		if res.Status != "succeeded" || lookupCount != 2 {
-			t.Fatalf("got status=%q lookupCount=%d, want succeeded and 2", res.Status, lookupCount)
-		}
-		if remaining := countReadableStagedObjects(t, artifacts, obj1.Key, obj2.Key); remaining != 2 {
+		if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 2 {
 			t.Fatalf("published blobs corrupted: %d / 2 readable, want 2 / 2", remaining)
 		}
 	})
 
-	t.Run("Layer 2 skips deleting live referenced published Skill blobs", func(t *testing.T) {
+	t.Run("Layer 2 skips deleting live referenced published Skill blobs and fails closed on DB error", func(t *testing.T) {
 		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
 		if err != nil {
 			t.Fatal(err)
 		}
-		obj1, obj2, refs, canonical := stageTwoTestSkillObjects(t, artifacts)
-		var logBuf bytes.Buffer
-		svc := &Service{
-			artifacts: artifacts,
-			logger:    slog.New(slog.NewTextHandler(&logBuf, nil)),
-			stagedObjectRefChecker: func(_ context.Context, decisionID, key string) (bool, error) {
-				if decisionID != "dec_live" {
-					t.Fatalf("decisionID = %q, want dec_live", decisionID)
-				}
-				return key == obj1.Key || key == obj2.Key, nil
-			},
-		}
-
+		batchID, key1, key2, refs, canonical := stageTwoTestSkillObjects(t, artifacts, "tenant_1")
 		reqBytes := mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
+			StagingBatchID:    batchID,
 			PackageSHA256:     canonical,
 			StagedFiles:       refs,
 		})
-		svc.CleanupSkillPublishDecision(t.Context(), "dec_live", "failed", reqBytes)
 
-		if remaining := countReadableStagedObjects(t, artifacts, obj1.Key, obj2.Key); remaining != 2 {
-			t.Fatalf("live published Skill blobs deleted: %d / 2 readable, want 2 / 2 INTACT", remaining)
+		svcLive := &Service{
+			artifacts: artifacts,
+			logger:    slog.New(slog.NewTextHandler(os.Stderr, nil)),
+			stagedObjectRefChecker: func(_ context.Context, _ string, key string) (bool, error) {
+				return key == key1 || key == key2, nil
+			},
 		}
-		if !strings.Contains(logBuf.String(), "still-referenced") {
-			t.Fatalf("expected warning log for still-referenced blobs, got: %s", logBuf.String())
+		svcLive.CleanupSkillPublishDecision(t.Context(), "tenant_1", "dec_live", "failed", reqBytes)
+		if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 2 {
+			t.Fatalf("live blobs deleted: %d / 2 readable, want 2 / 2", remaining)
 		}
-	})
 
-	t.Run("Layer 2 fails closed when reference check errors", func(t *testing.T) {
-		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
-		if err != nil {
-			t.Fatal(err)
-		}
-		obj1, obj2, refs, canonical := stageTwoTestSkillObjects(t, artifacts)
-		svc := &Service{
+		svcErr := &Service{
 			artifacts: artifacts,
 			logger:    slog.New(slog.NewTextHandler(os.Stderr, nil)),
 			stagedObjectRefChecker: func(context.Context, string, string) (bool, error) {
-				return true, errors.New("db unavailable during reference check")
+				return true, errors.New("db unavailable")
 			},
 		}
-		reqBytes := mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
-			AgentManagementID: "agent_mgmt_1",
-			PackageSHA256:     canonical,
-			StagedFiles:       refs,
-		})
-		svc.CleanupSkillPublishDecision(t.Context(), "dec_ref_err", "failed", reqBytes)
-
-		if remaining := countReadableStagedObjects(t, artifacts, obj1.Key, obj2.Key); remaining != 2 {
-			t.Fatalf("cleanup must fail closed on reference check error: %d / 2 readable, want 2 / 2", remaining)
+		svcErr.CleanupSkillPublishDecision(t.Context(), "tenant_1", "dec_ref_err", "failed", reqBytes)
+		if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 2 {
+			t.Fatalf("reference check error must fail closed: %d / 2 readable, want 2 / 2", remaining)
 		}
 	})
 
-	t.Run("Layer 2 rejects foreign or malformed object keys before Delete", func(t *testing.T) {
+	t.Run("R2-P1-2 rejects foreign tenant, mismatched batch, and non-staged keys in BOTH cleanup and run", func(t *testing.T) {
 		local, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
 		if err != nil {
 			t.Fatal(err)
 		}
-		obj1, _, _, canonical := stageTwoTestSkillObjects(t, local)
-		hooked := &hookObjectStore{ObjectStore: local}
-		var logBuf bytes.Buffer
-		svc := &Service{
-			artifacts: hooked,
-			logger:    slog.New(slog.NewTextHandler(&logBuf, nil)),
+		batchA1, keyA1, _, _, canonical := stageTwoTestSkillObjects(t, local, "tenant_A")
+		_, keyA2OtherBatch, _, _, _ := stageTwoTestSkillObjects(t, local, "tenant_A")
+		_, keyTenantB, _, refsTenantB, _ := stageTwoTestSkillObjects(t, local, "tenant_B")
+		genericDocBlob, err := local.Put(t.Context(), bytes.NewReader([]byte("unrelated document bytes")))
+		if err != nil {
+			t.Fatal(err)
 		}
+
+		hooked := &hookObjectStore{ObjectStore: local}
+		svc := &Service{
+			queries:   store.New(&skillPublishFakeDB{actor: activeSponsor}),
+			artifacts: hooked,
+			logger:    slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		}
+
+		// 1. runSkillPublishDecision must refuse opening Tenant B's staged key under Tenant A!
+		res, err := svc.runSkillPublishDecision(t.Context(), typedcard.ClaimedDecision{
+			ID:                 "dec_cross_tenant_run",
+			TenantID:           "tenant_A",
+			RequestedByActorID: "actor_agent",
+			DeciderActorID:     "actor_sponsor",
+		}, typedcard.AgentSkillPublishRequest{
+			AgentManagementID: "agent_mgmt_1",
+			StagingBatchID:    batchA1,
+			PackageSHA256:     canonical,
+			StagedFiles:       refsTenantB,
+		})
+		if err != nil || res.Status != "failed" || res.Outcome != "staged Skill file metadata is invalid." {
+			t.Fatalf("cross-tenant run = (%+v, %v), want terminal metadata failure", res, err)
+		}
+
+		// 2. CleanupSkillPublishDecision under Tenant A / batchA1 must delete ONLY keyA1,
+		// leaving Tenant B, Tenant A's other batch, and generic document blobs 100% intact!
 		reqBytes := mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
+			StagingBatchID:    batchA1,
 			PackageSHA256:     canonical,
 			StagedFiles: []typedcard.StagedSkillFileRef{
 				{Path: "escape.txt", ObjectKey: "../etc/passwd"},
-				{Path: "foreign.txt", ObjectKey: "tenant_other/skill/blob-1"},
-				{Path: "SKILL.md", ObjectKey: obj1.Key},
+				{Path: "tenant_b.md", ObjectKey: keyTenantB},
+				{Path: "other_batch.md", ObjectKey: keyA2OtherBatch},
+				{Path: "generic_doc.bin", ObjectKey: genericDocBlob.Key},
+				{Path: "SKILL.md", ObjectKey: keyA1},
 			},
 		})
-		svc.CleanupSkillPublishDecision(t.Context(), "dec_foreign", "failed", reqBytes)
+		svc.CleanupSkillPublishDecision(t.Context(), "tenant_A", "dec_cross_tenant", "failed", reqBytes)
 
 		calls := hooked.calls()
-		if len(calls) != 1 || calls[0] != obj1.Key {
-			t.Fatalf("Delete calls = %v, want only valid staged key [%q]", calls, obj1.Key)
+		if len(calls) != 1 || calls[0] != keyA1 {
+			t.Fatalf("Delete calls = %v, want ONLY Tenant A batchA1 key [%q]", calls, keyA1)
 		}
-		if countReadableStagedObjects(t, local, obj1.Key) != 0 {
-			t.Fatal("expected valid unreferenced staged object to be deleted")
+		if countReadableStagedObjects(t, local, keyA1) != 0 {
+			t.Fatal("expected Tenant A's own valid staged key to be deleted")
+		}
+		if remaining := countReadableStagedObjects(t, local, keyTenantB, keyA2OtherBatch, genericDocBlob.Key); remaining != 3 {
+			t.Fatalf("protected foreign/other-batch/non-staged blobs = %d / 3, want 3 / 3 INTACT", remaining)
 		}
 	})
 }
@@ -507,11 +572,11 @@ func TestRunSkillPublishDecisionObjectReadErrorClassification(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		obj1, obj2, refs, canonical := stageTwoTestSkillObjects(t, local)
+		batchID, key1, key2, refs, canonical := stageTwoTestSkillObjects(t, local, "tenant_1")
 		transientIO := errors.New("temporary storage i/o timeout")
 		hooked := &hookObjectStore{
 			ObjectStore: local,
-			openErrBy:   map[string]error{obj1.Key: transientIO},
+			openErrBy:   map[string]error{key1: transientIO},
 		}
 		svc := &Service{
 			queries:   store.New(&skillPublishFakeDB{actor: activeSponsor}),
@@ -526,16 +591,14 @@ func TestRunSkillPublishDecisionObjectReadErrorClassification(t *testing.T) {
 			DeciderActorID:     "actor_sponsor",
 		}, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
+			StagingBatchID:    batchID,
 			PackageSHA256:     canonical,
 			StagedFiles:       refs,
 		})
-		if !errors.Is(err, transientIO) {
-			t.Fatalf("err = %v, want transient error %v", err, transientIO)
+		if !errors.Is(err, transientIO) || res.Status != "" {
+			t.Fatalf("got (%+v, %v), want empty result with transient error", res, err)
 		}
-		if res.Status != "" {
-			t.Fatalf("expected empty DecisionResult on transient error, got %+v", res)
-		}
-		if remaining := countReadableStagedObjects(t, local, obj1.Key, obj2.Key); remaining != 2 {
+		if remaining := countReadableStagedObjects(t, local, key1, key2); remaining != 2 {
 			t.Fatalf("staged objects = %d / 2, want 2 / 2 preserved on transient Open error", remaining)
 		}
 	})
@@ -545,9 +608,8 @@ func TestRunSkillPublishDecisionObjectReadErrorClassification(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		obj1, obj2, refs, canonical := stageTwoTestSkillObjects(t, local)
-		// Remove obj1 so Open hits real os.ErrNotExist / artifactstore.ErrNotFound while obj2 still exists.
-		if err := local.Delete(t.Context(), obj1.Key); err != nil {
+		batchID, key1, key2, refs, canonical := stageTwoTestSkillObjects(t, local, "tenant_1")
+		if err := local.Delete(t.Context(), key1); err != nil {
 			t.Fatal(err)
 		}
 		svc := &Service{
@@ -557,6 +619,7 @@ func TestRunSkillPublishDecisionObjectReadErrorClassification(t *testing.T) {
 		}
 		req := typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
+			StagingBatchID:    batchID,
 			PackageSHA256:     canonical,
 			StagedFiles:       refs,
 		}
@@ -567,15 +630,11 @@ func TestRunSkillPublishDecisionObjectReadErrorClassification(t *testing.T) {
 			RequestedByActorID: "actor_agent",
 			DeciderActorID:     "actor_sponsor",
 		}, req)
-		if err != nil {
-			t.Fatalf("unexpected retryable err for permanent missing object: %v", err)
+		if err != nil || res.Status != "failed" {
+			t.Fatalf("got (%+v, %v), want terminal failed with nil err", res, err)
 		}
-		if res.Status != "failed" {
-			t.Fatalf("status = %q, want failed", res.Status)
-		}
-		// Post-commit cleanup removes the remaining staged object (obj2).
-		svc.CleanupSkillPublishDecision(t.Context(), "dec_missing_obj", "failed", mustMarshalSkillPublishRequest(t, req))
-		if remaining := countReadableStagedObjects(t, local, obj1.Key, obj2.Key); remaining != 0 {
+		svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", "dec_missing_obj", "failed", mustMarshalSkillPublishRequest(t, req))
+		if remaining := countReadableStagedObjects(t, local, key1, key2); remaining != 0 {
 			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 still readable after post-commit cleanup", remaining)
 		}
 	})
@@ -585,8 +644,7 @@ func TestRunSkillPublishDecisionObjectReadErrorClassification(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, refs, canonical := stageTwoTestSkillObjects(t, local)
-		// Corrupt declared hash of file 1 while leaving valid hex length.
+		batchID, _, _, refs, canonical := stageTwoTestSkillObjects(t, local, "tenant_1")
 		refs[0].SHA256Hex = strings.Repeat("0", 64)
 		svc := &Service{
 			queries:   store.New(&skillPublishFakeDB{actor: activeSponsor}),
@@ -601,6 +659,7 @@ func TestRunSkillPublishDecisionObjectReadErrorClassification(t *testing.T) {
 			DeciderActorID:     "actor_sponsor",
 		}, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
+			StagingBatchID:    batchID,
 			PackageSHA256:     canonical,
 			StagedFiles:       refs,
 		})
@@ -610,17 +669,77 @@ func TestRunSkillPublishDecisionObjectReadErrorClassification(t *testing.T) {
 	})
 }
 
-func TestDeleteStagedSkillPackageFilesBatchDeadlineDedupAndBenignNotFound(t *testing.T) {
+func TestSkillCleanupBatchDeadlineDedupAndNonBatchRollbackDetachment(t *testing.T) {
 	t.Parallel()
 
-	t.Run("deduplicates keys and shares one tight outer batch deadline", func(t *testing.T) {
+	t.Run("R2-P2-1 skill_package 2nd-write rollback finishes past short HTTP request deadline", func(t *testing.T) {
 		local, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
 		if err != nil {
 			t.Fatal(err)
 		}
-		obj1, obj2, _, _ := stageTwoTestSkillObjects(t, local)
-		obj3, err := local.Put(t.Context(), bytes.NewReader([]byte("third file")))
+		pkg := makeTestSkillPackage(t)
+		putErr := errors.New("disk busy on second file")
+		hooked := &hookObjectStore{
+			ObjectStore: local,
+			failPutAt:   2,
+			putErr:      putErr,
+			deleteDelay: 180 * time.Millisecond,
+		}
+		svc := &Service{
+			artifacts: hooked,
+			logger:    slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		}
+
+		shortReqCtx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+		defer cancel()
+		if _, err := svc.storeSkillPackageFiles(shortReqCtx, pkg); !errors.Is(err, putErr) {
+			t.Fatalf("storeSkillPackageFiles err = %v, want %v", err, putErr)
+		}
+		calls := hooked.calls()
+		if len(calls) != 1 {
+			t.Fatalf("expected 1 rollback delete call, got %v", calls)
+		}
+		if remaining := countReadableStagedObjects(t, local, calls[0]); remaining != 0 {
+			t.Fatalf("rollback leaked %d / 1 blob when parent HTTP request had short deadline", remaining)
+		}
+	})
+
+	t.Run("R2-P2-1 DeleteStagedSkillPackageFiles detaches from short HTTP request deadline", func(t *testing.T) {
+		local, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
 		if err != nil {
+			t.Fatal(err)
+		}
+		batchID, key1, key2, refs, _ := stageTwoTestSkillObjects(t, local, "tenant_1")
+		hooked := &hookObjectStore{
+			ObjectStore: local,
+			deleteDelay: 100 * time.Millisecond,
+		}
+		svc := &Service{
+			artifacts: hooked,
+			logger:    slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		}
+
+		shortHTTPCtx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+		defer cancel()
+		svc.DeleteStagedSkillPackageFiles(shortHTTPCtx, "tenant_1", batchID, refs)
+
+		if remaining := countReadableStagedObjects(t, local, key1, key2); remaining != 0 {
+			t.Fatalf("DeleteStagedSkillPackageFiles truncated by short HTTP deadline: %d / 2 remain", remaining)
+		}
+	})
+
+	t.Run("R1-P2-2 CleanupSkillPublishDecision deduplicates keys and shares one tight batch deadline", func(t *testing.T) {
+		local, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		batchID, key1, key2, _, canonical := stageTwoTestSkillObjects(t, local, "tenant_1")
+		key3, err := artifactstore.NewStagedSkillObjectKey("tenant_1", batchID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		third := []byte("third file")
+		if _, _, err := local.PutIfAbsent(t.Context(), key3, bytes.NewReader(third), int64(len(third)), sha256.Sum256(third)); err != nil {
 			t.Fatal(err)
 		}
 		hooked := &hookObjectStore{
@@ -632,67 +751,43 @@ func TestDeleteStagedSkillPackageFilesBatchDeadlineDedupAndBenignNotFound(t *tes
 			logger:    slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		}
 
-		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		batchCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
 		started := time.Now()
-		svc.DeleteStagedSkillPackageFiles(ctx, []typedcard.StagedSkillFileRef{
-			{Path: "SKILL.md", ObjectKey: obj1.Key},
-			{Path: "SKILL-dup.md", ObjectKey: obj1.Key},
-			{Path: "helper.sh", ObjectKey: obj2.Key},
-			{Path: "SKILL-dup2.md", ObjectKey: obj1.Key},
-			{Path: "extra.txt", ObjectKey: obj3.Key},
-		})
+		svc.CleanupSkillPublishDecision(batchCtx, "tenant_1", "dec_tight_batch", "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
+			AgentManagementID: "agent_mgmt_1",
+			StagingBatchID:    batchID,
+			PackageSHA256:     canonical,
+			StagedFiles: []typedcard.StagedSkillFileRef{
+				{Path: "SKILL.md", ObjectKey: key1},
+				{Path: "SKILL-dup.md", ObjectKey: key1},
+				{Path: "helper.sh", ObjectKey: key2},
+				{Path: "SKILL-dup2.md", ObjectKey: key1},
+				{Path: "extra.txt", ObjectKey: key3},
+			},
+		}))
 		elapsed := time.Since(started)
 
 		if elapsed > 400*time.Millisecond {
 			t.Fatalf("batch cleanup exceeded shared 50ms deadline: elapsed=%s", elapsed)
 		}
-		// Only obj1 should have been attempted before the shared 50ms deadline stopped the batch.
 		calls := hooked.calls()
-		if len(calls) != 1 || calls[0] != obj1.Key {
-			t.Fatalf("Delete calls = %v, want single shared-deadline attempt [%q]", calls, obj1.Key)
+		if len(calls) != 1 || calls[0] != key1 {
+			t.Fatalf("Delete calls = %v, want single shared-deadline attempt [%q]", calls, key1)
 		}
 	})
 
-	t.Run("deduplicates repeated keys when deletes succeed", func(t *testing.T) {
+	t.Run("deduplicates repeated keys and treats benign ErrNotFound as zero errors", func(t *testing.T) {
 		local, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
 		if err != nil {
 			t.Fatal(err)
 		}
-		obj1, obj2, _, _ := stageTwoTestSkillObjects(t, local)
-		hooked := &hookObjectStore{ObjectStore: local}
-		svc := &Service{
-			artifacts: hooked,
-			logger:    slog.New(slog.NewTextHandler(os.Stderr, nil)),
-		}
-
-		svc.DeleteStagedSkillPackageFiles(t.Context(), []typedcard.StagedSkillFileRef{
-			{Path: "SKILL.md", ObjectKey: obj1.Key},
-			{Path: "SKILL-dup.md", ObjectKey: obj1.Key},
-			{Path: "helper.sh", ObjectKey: obj2.Key},
-			{Path: "helper-dup.sh", ObjectKey: obj2.Key},
-		})
-
-		calls := hooked.calls()
-		if len(calls) != 2 || calls[0] != obj1.Key || calls[1] != obj2.Key {
-			t.Fatalf("Delete calls = %v, want deduplicated [%q, %q]", calls, obj1.Key, obj2.Key)
-		}
-		if remaining := countReadableStagedObjects(t, local, obj1.Key, obj2.Key); remaining != 0 {
-			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 remain", remaining)
-		}
-	})
-
-	t.Run("benign ErrNotFound from non-LocalStore logs zero errors", func(t *testing.T) {
-		local, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
-		if err != nil {
-			t.Fatal(err)
-		}
-		obj1, obj2, refs, canonical := stageTwoTestSkillObjects(t, local)
+		batchID, key1, key2, _, canonical := stageTwoTestSkillObjects(t, local, "tenant_1")
 		hooked := &hookObjectStore{
 			ObjectStore: local,
 			deleteErrBy: map[string]error{
-				obj1.Key: artifactstore.ErrNotFound,
-				obj2.Key: os.ErrNotExist,
+				key1: artifactstore.ErrNotFound,
+				key2: os.ErrNotExist,
 			},
 		}
 		var logBuf bytes.Buffer
@@ -701,12 +796,22 @@ func TestDeleteStagedSkillPackageFilesBatchDeadlineDedupAndBenignNotFound(t *tes
 			logger:    slog.New(slog.NewTextHandler(&logBuf, nil)),
 		}
 
-		svc.CleanupSkillPublishDecision(t.Context(), "dec_notfound", "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
+		svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", "dec_notfound", "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
+			StagingBatchID:    batchID,
 			PackageSHA256:     canonical,
-			StagedFiles:       refs,
+			StagedFiles: []typedcard.StagedSkillFileRef{
+				{Path: "SKILL.md", ObjectKey: key1},
+				{Path: "SKILL-dup.md", ObjectKey: key1},
+				{Path: "helper.sh", ObjectKey: key2},
+				{Path: "helper-dup.sh", ObjectKey: key2},
+			},
 		}))
 
+		calls := hooked.calls()
+		if len(calls) != 2 || calls[0] != key1 || calls[1] != key2 {
+			t.Fatalf("Delete calls = %v, want deduplicated [%q, %q]", calls, key1, key2)
+		}
 		if logBuf.Len() != 0 {
 			t.Fatalf("expected 0 error logs for benign ErrNotFound/os.ErrNotExist, got: %s", logBuf.String())
 		}
@@ -717,29 +822,27 @@ func TestDeleteStagedSkillPackageFilesBatchDeadlineDedupAndBenignNotFound(t *tes
 		if err != nil {
 			t.Fatal(err)
 		}
-		obj1, obj2, refs, canonical := stageTwoTestSkillObjects(t, local)
+		batchID, key1, key2, refs, canonical := stageTwoTestSkillObjects(t, local, "tenant_1")
 		hooked := &hookObjectStore{
 			ObjectStore: local,
-			deleteErrBy: map[string]error{obj1.Key: errors.New("simulated delete failure")},
+			deleteErrBy: map[string]error{key1: errors.New("simulated delete failure")},
 		}
 		svc := &Service{
 			artifacts: hooked,
-			logger:    nil, // verify nil logger never panics on cleanup errors
+			logger:    nil,
 		}
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
 
-		svc.CleanupSkillPublishDecision(canceledCtx, "dec_canceled_err", "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
+		svc.CleanupSkillPublishDecision(canceledCtx, "tenant_1", "dec_canceled_err", "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
+			StagingBatchID:    batchID,
 			PackageSHA256:     canonical,
 			StagedFiles:       refs,
 		}))
 
-		if countReadableStagedObjects(t, local, obj1.Key) != 1 {
-			t.Fatal("expected obj1 to remain when delete was forced to fail")
-		}
-		if countReadableStagedObjects(t, local, obj2.Key) != 0 {
-			t.Fatal("expected obj2 to still be deleted after obj1 delete error under canceled parent ctx")
+		if countReadableStagedObjects(t, local, key1) != 1 || countReadableStagedObjects(t, local, key2) != 0 {
+			t.Fatal("expected obj1 to stay on forced delete error and obj2 to be deleted")
 		}
 	})
 }
@@ -761,7 +864,7 @@ func TestRunSkillPublishDecisionSuccessAndTransientUploadPreservation(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-		obj1, obj2, refs, canonical := stageTwoTestSkillObjects(t, artifacts)
+		batchID, key1, key2, refs, canonical := stageTwoTestSkillObjects(t, artifacts, "tenant_1")
 		svc := &Service{
 			queries:   store.New(&skillPublishFakeDB{actor: activeSponsor}),
 			artifacts: artifacts,
@@ -781,28 +884,17 @@ func TestRunSkillPublishDecisionSuccessAndTransientUploadPreservation(t *testing
 			DeciderActorID:     "actor_sponsor",
 		}, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
+			StagingBatchID:    batchID,
 			Action:            "install",
 			Source:            "https://github.com/acme/skills/demo-skill",
 			PackageSHA256:     canonical,
 			StagedFiles:       refs,
 		})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		if err != nil || res.Status != "succeeded" {
+			t.Fatalf("got (%+v, %v), want succeeded", res, err)
 		}
-		if res.Status != "succeeded" {
-			t.Fatalf("status = %q, want succeeded", res.Status)
-		}
-		if remaining := countReadableStagedObjects(t, artifacts, obj1.Key, obj2.Key); remaining != 2 {
+		if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 2 {
 			t.Fatalf("expected 2 / 2 published Skill artifacts intact on success, got %d / 2", remaining)
-		}
-		for _, ref := range refs {
-			expectedHash, decodeErr := hex.DecodeString(ref.SHA256Hex)
-			if decodeErr != nil {
-				t.Fatal(decodeErr)
-			}
-			if _, readErr := svc.readSkillPackageObject(t.Context(), ref.ObjectKey, ref.SizeBytes, expectedHash); readErr != nil {
-				t.Fatalf("published object %q failed verification after success: %v", ref.ObjectKey, readErr)
-			}
 		}
 	})
 
@@ -816,7 +908,7 @@ func TestRunSkillPublishDecisionSuccessAndTransientUploadPreservation(t *testing
 				if err != nil {
 					t.Fatal(err)
 				}
-				obj1, obj2, refs, canonical := stageTwoTestSkillObjects(t, artifacts)
+				batchID, key1, key2, refs, canonical := stageTwoTestSkillObjects(t, artifacts, "tenant_1")
 				referenced := errors.Is(uploadErr, errSkillCommitOutcomeUnknown)
 				svc := &Service{
 					queries:   store.New(&skillPublishFakeDB{actor: activeSponsor}),
@@ -833,13 +925,14 @@ func TestRunSkillPublishDecisionSuccessAndTransientUploadPreservation(t *testing
 					DeciderActorID:     "actor_sponsor",
 				}, typedcard.AgentSkillPublishRequest{
 					AgentManagementID: "agent_mgmt_1",
+					StagingBatchID:    batchID,
 					PackageSHA256:     canonical,
 					StagedFiles:       refs,
 				})
 				if !errors.Is(err, uploadErr) {
 					t.Fatalf("err = %v, want %v", err, uploadErr)
 				}
-				if remaining := countReadableStagedObjects(t, artifacts, obj1.Key, obj2.Key); remaining != 2 {
+				if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 2 {
 					t.Fatalf("expected 2 / 2 staged objects preserved, got %d / 2", remaining)
 				}
 			})

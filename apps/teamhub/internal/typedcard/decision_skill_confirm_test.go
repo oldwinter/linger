@@ -3,6 +3,7 @@ package typedcard
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -44,6 +45,7 @@ func TestSkillReviewDecisionDraftProjectionAndNotices(t *testing.T) {
 			SkillPublish: &AgentSkillPublishRequest{
 				AgentManagementID: "agent_mgmt_1",
 				OperationID:       "op-1",
+				StagingBatchID:    strings.Repeat("1", 32),
 				Action:            "install",
 				Source:            "https://github.com/acme/skills/release-helper",
 				PackageSHA256:     digest,
@@ -62,15 +64,24 @@ func TestSkillReviewDecisionDraftProjectionAndNotices(t *testing.T) {
 		t.Fatalf("draft = %+v", draft)
 	}
 
-	// Negative: reject skill decision without staged files or review metadata.
+	// Negative: reject skill decision without staged files or staging batch ID.
 	invalidMissingStaged := *validInstall
 	invalidMissingStaged.Request.SkillPublish = &AgentSkillPublishRequest{
 		AgentManagementID: "agent_mgmt_1",
+		StagingBatchID:    strings.Repeat("1", 32),
 		PackageSHA256:     digest,
 	}
 	cmd := DecisionCommand{AgentChange: &invalidMissingStaged}
 	if _, err := cmd.draft(); err == nil {
 		t.Fatal("expected error when staged_files is empty")
+	}
+	invalidMissingBatch := *validInstall
+	batchless := *validInstall.Request.SkillPublish
+	batchless.StagingBatchID = ""
+	invalidMissingBatch.Request.SkillPublish = &batchless
+	cmdBatch := DecisionCommand{AgentChange: &invalidMissingBatch}
+	if _, err := cmdBatch.draft(); err == nil {
+		t.Fatal("expected error when staging_batch_id is empty")
 	}
 
 	// Projection includes skill_review with allowed_tools intact.
@@ -137,6 +148,7 @@ func TestSkillConfirmationCleanupRunsOnBothDenialAndExpiry(t *testing.T) {
 		SkillPublish: &AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
 			OperationID:       "op-clean",
+			StagingBatchID:    strings.Repeat("2", 32),
 			Action:            "install",
 			Source:            "https://github.com/acme/skills/demo",
 			PackageSHA256:     digest,
@@ -198,9 +210,10 @@ func TestSkillConfirmationCleanupRunsOnBothDenialAndExpiry(t *testing.T) {
 		db := newLockOrderFakeDB(t, newState(time.Now().Add(time.Hour)))
 		svc := &Service{txBeginner: db.begin, jobInserter: noopInsertJob}
 
-		var cleanedID, cleanedStatus string
+		var cleanedTenant, cleanedID, cleanedStatus string
 		var cleanedKeys []string
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(_ context.Context, decisionID, status string, raw json.RawMessage) {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(_ context.Context, tenantID, decisionID, status string, raw json.RawMessage) {
+			cleanedTenant = tenantID
 			cleanedID = decisionID
 			cleanedStatus = status
 			var req AgentChangeRequest
@@ -218,8 +231,8 @@ func TestSkillConfirmationCleanupRunsOnBothDenialAndExpiry(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("DecideDecision(deny) error: %v", err)
 		}
-		if cleanedID != "dec_1" || cleanedStatus != "denied" || len(cleanedKeys) != 1 || cleanedKeys[0] != "staged/skill/blob-1" {
-			t.Fatalf("cleanup on denial = (%q, %q, %v)", cleanedID, cleanedStatus, cleanedKeys)
+		if cleanedTenant != "tenant_1" || cleanedID != "dec_1" || cleanedStatus != "denied" || len(cleanedKeys) != 1 || cleanedKeys[0] != "staged/skill/blob-1" {
+			t.Fatalf("cleanup on denial = (%q, %q, %q, %v)", cleanedTenant, cleanedID, cleanedStatus, cleanedKeys)
 		}
 	})
 
@@ -227,9 +240,10 @@ func TestSkillConfirmationCleanupRunsOnBothDenialAndExpiry(t *testing.T) {
 		db := newLockOrderFakeDB(t, newState(time.Now().Add(-time.Minute)))
 		svc := &Service{txBeginner: db.begin}
 
-		var cleanedID, cleanedStatus string
+		var cleanedTenant, cleanedID, cleanedStatus string
 		var cleanedKeys []string
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(_ context.Context, decisionID, status string, raw json.RawMessage) {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(_ context.Context, tenantID, decisionID, status string, raw json.RawMessage) {
+			cleanedTenant = tenantID
 			cleanedID = decisionID
 			cleanedStatus = status
 			var req AgentChangeRequest
@@ -244,8 +258,8 @@ func TestSkillConfirmationCleanupRunsOnBothDenialAndExpiry(t *testing.T) {
 		if err != nil || !expired || wait != 0 {
 			t.Fatalf("ExpireDecision = (%v, %v, %v), want (true, 0, nil)", expired, wait, err)
 		}
-		if cleanedID != "dec_1" || cleanedStatus != "expired" || len(cleanedKeys) != 1 || cleanedKeys[0] != "staged/skill/blob-1" {
-			t.Fatalf("cleanup on expiry = (%q, %q, %v)", cleanedID, cleanedStatus, cleanedKeys)
+		if cleanedTenant != "tenant_1" || cleanedID != "dec_1" || cleanedStatus != "expired" || len(cleanedKeys) != 1 || cleanedKeys[0] != "staged/skill/blob-1" {
+			t.Fatalf("cleanup on expiry = (%q, %q, %q, %v)", cleanedTenant, cleanedID, cleanedStatus, cleanedKeys)
 		}
 	})
 
@@ -254,7 +268,7 @@ func TestSkillConfirmationCleanupRunsOnBothDenialAndExpiry(t *testing.T) {
 		svc := &Service{txBeginner: db.begin, jobInserter: noopInsertJob}
 
 		called := false
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, json.RawMessage) {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) {
 			called = true
 		})
 
@@ -273,13 +287,27 @@ func TestSkillConfirmationCleanupRunsOnBothDenialAndExpiry(t *testing.T) {
 func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 	t.Parallel()
 
-	newApprovedSkillState := func(t *testing.T, artifacts *artifactstore.LocalStore, tamperPayload bool) (*fakeDecisionState, string, string) {
+	newApprovedSkillState := func(t *testing.T, artifacts *artifactstore.LocalStore, tamperAnswer bool) (*fakeDecisionState, string, string) {
 		t.Helper()
-		obj1, err := artifacts.Put(t.Context(), bytes.NewReader([]byte("---\nname: demo\ndescription: demo\n---\n")))
+		batchID, err := artifactstore.NewStagedSkillBatchID()
 		if err != nil {
 			t.Fatal(err)
 		}
-		obj2, err := artifacts.Put(t.Context(), bytes.NewReader([]byte("helper script")))
+		key1, err := artifactstore.NewStagedSkillObjectKey("tenant_1", batchID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key2, err := artifactstore.NewStagedSkillObjectKey("tenant_1", batchID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		skillMD := []byte("---\nname: demo\ndescription: demo\n---\n")
+		helper := []byte("helper script")
+		obj1, _, err := artifacts.PutIfAbsent(t.Context(), key1, bytes.NewReader(skillMD), int64(len(skillMD)), sha256.Sum256(skillMD))
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj2, _, err := artifacts.PutIfAbsent(t.Context(), key2, bytes.NewReader(helper), int64(len(helper)), sha256.Sum256(helper))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -288,6 +316,7 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 			SkillPublish: &AgentSkillPublishRequest{
 				AgentManagementID: "agent_mgmt_1",
 				OperationID:       "op-finish",
+				StagingBatchID:    batchID,
 				Action:            "install",
 				Source:            "https://github.com/acme/skills/demo",
 				PackageSHA256:     digest,
@@ -323,7 +352,7 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 			t.Fatal(err)
 		}
 		approvedDigest := payloadDigest
-		if tamperPayload {
+		if tamperAnswer {
 			approvedDigest = "sha256:" + strings.Repeat("0", 64)
 		}
 		answerJSON, err := json.Marshal(decisionAnswer{
@@ -354,7 +383,7 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 	}
 
 	registerLocalStoreCleanup := func(svc *Service, artifacts *artifactstore.LocalStore, calls *int, gotStatus *string, gotCtxErr *error, gotDeadline *bool) {
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _ string, status string, raw json.RawMessage) {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, tenantID, _ string, status string, raw json.RawMessage) {
 			*calls++
 			*gotStatus = status
 			*gotCtxErr = ctx.Err()
@@ -362,7 +391,9 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 			var req AgentChangeRequest
 			if json.Unmarshal(raw, &req) == nil && req.SkillPublish != nil {
 				for _, f := range req.SkillPublish.StagedFiles {
-					_ = artifactstore.DeleteDetached(ctx, artifacts, f.ObjectKey)
+					if artifactstore.ValidateStagedSkillObjectKey(tenantID, req.SkillPublish.StagingBatchID, f.ObjectKey) == nil {
+						_ = artifacts.Delete(ctx, f.ObjectKey)
+					}
 				}
 			}
 		})
@@ -565,6 +596,43 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 		}
 	})
 
+	t.Run("tampered stored request fails payload lock and skips cleanup fail-closed", func(t *testing.T) {
+		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, key1, key2 := newApprovedSkillState(t, artifacts, false)
+		// Corrupt stored request JSON after sealing so its own payload_digest fails.
+		state.request = bytes.Replace(state.request, []byte("op-finish"), []byte("op-tamper"), 1)
+		db := newLockOrderFakeDB(t, state)
+		svc := &Service{txBeginner: db.begin}
+		svc.RegisterDecisionExecutor(DecisionKindAgentChange, DecisionExecutor{
+			Rerun: true,
+			Run: func(context.Context, ClaimedDecision) (DecisionResult, error) {
+				t.Fatal("executor must not run on tampered request")
+				return DecisionResult{}, nil
+			},
+		})
+		var calls int
+		var gotStatus string
+		var gotCtxErr error
+		var gotDeadline bool
+		registerLocalStoreCleanup(svc, artifacts, &calls, &gotStatus, &gotCtxErr, &gotDeadline)
+
+		if _, err := svc.RunDecision(t.Context(), state.id); err != nil {
+			t.Fatalf("RunDecision error: %v", err)
+		}
+		if snap := db.snapshot(); snap.status != "failed" {
+			t.Fatalf("decision status = %q, want failed", snap.status)
+		}
+		if calls != 0 {
+			t.Fatalf("cleanup must fail closed and skip tampered stored request, got %d calls", calls)
+		}
+		if remaining := countPresent(t, artifacts, key1, key2); remaining != 2 {
+			t.Fatalf("expected 2 / 2 blobs untouched when stored request itself was tampered, got %d / 2", remaining)
+		}
+	})
+
 	t.Run("runDecisionCleanup detaches canceled parent context with bounded deadline", func(t *testing.T) {
 		svc := &Service{}
 		canceledCtx, cancel := context.WithCancel(t.Context())
@@ -572,32 +640,32 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 
 		var gotErr error
 		var hasDeadline bool
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _, _ string, _ json.RawMessage) {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _, _, _ string, _ json.RawMessage) {
 			gotErr = ctx.Err()
 			_, hasDeadline = ctx.Deadline()
 		})
 
-		svc.runDecisionCleanup(canceledCtx, DecisionKindAgentChange, "dec_canceled", "failed", []byte(`{}`))
+		svc.runDecisionCleanup(canceledCtx, DecisionKindAgentChange, "tenant_1", "dec_canceled", "failed", []byte(`{}`))
 		if gotErr != nil || !hasDeadline {
 			t.Fatalf("cleanup ctx = (err=%v, hasDeadline=%v), want (nil, true)", gotErr, hasDeadline)
 		}
 	})
 
-	t.Run("runDecisionCleanup preserves tighter live outer deadline", func(t *testing.T) {
-		svc := &Service{}
-		outerCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	t.Run("runDecisionCleanup detaches short caller HTTP deadline using its own bounded batch timeout", func(t *testing.T) {
+		svc := &Service{cleanupTimeout: 200 * time.Millisecond}
+		shortHTTP, cancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
 		defer cancel()
-		outerDeadline, _ := outerCtx.Deadline()
+		httpDeadline, _ := shortHTTP.Deadline()
 
 		var gotDeadline time.Time
 		var hasDeadline bool
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _, _ string, _ json.RawMessage) {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _, _, _ string, _ json.RawMessage) {
 			gotDeadline, hasDeadline = ctx.Deadline()
 		})
 
-		svc.runDecisionCleanup(outerCtx, DecisionKindAgentChange, "dec_tight", "failed", []byte(`{}`))
-		if !hasDeadline || gotDeadline.After(outerDeadline) {
-			t.Fatalf("cleanup deadline = (%v, %v), want <= outer deadline %v", gotDeadline, hasDeadline, outerDeadline)
+		svc.runDecisionCleanup(shortHTTP, DecisionKindAgentChange, "tenant_1", "dec_http_short", "failed", []byte(`{}`))
+		if !hasDeadline || !gotDeadline.After(httpDeadline) {
+			t.Fatalf("cleanup deadline = (%v, %v), want detached past short HTTP deadline %v", gotDeadline, hasDeadline, httpDeadline)
 		}
 	})
 
@@ -768,9 +836,11 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 		registerLocalStoreCleanup(svc, artifacts, &calls, &gotStatus, &gotCtxErr, &gotDeadline)
 
 		err = svc.finishDecision(t.Context(), ClaimedDecision{
-			ID:      state.id,
-			Kind:    state.kind,
-			Request: state.request,
+			ID:       state.id,
+			TenantID: state.tenantID,
+			Kind:     state.kind,
+			View:     state.view,
+			Request:  state.request,
 		}, DecisionResult{Status: "failed", Outcome: "name conflict"})
 		if !errors.Is(err, commitErr) {
 			t.Fatalf("finishDecision err = %v, want %v", err, commitErr)
@@ -799,9 +869,11 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 		registerLocalStoreCleanup(svc, artifacts, &calls, &gotStatus, &gotCtxErr, &gotDeadline)
 
 		if err := svc.finishDecision(t.Context(), ClaimedDecision{
-			ID:      state.id,
-			Kind:    state.kind,
-			Request: state.request,
+			ID:       state.id,
+			TenantID: state.tenantID,
+			Kind:     state.kind,
+			View:     state.view,
+			Request:  state.request,
 		}, DecisionResult{Status: "failed", Outcome: "stale duplicate finish"}); err != nil {
 			t.Fatalf("finishDecision unexpected err: %v", err)
 		}

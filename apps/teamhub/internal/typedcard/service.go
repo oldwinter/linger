@@ -62,6 +62,8 @@ type Service struct {
 	// cleanups release staged resources when a decision ends without taking effect
 	// (denied, expired, or terminal failed).
 	cleanups map[string]DecisionCleanupHook
+	// cleanupTimeout optionally overrides decisionCleanupTimeout in unit tests.
+	cleanupTimeout time.Duration
 	// herdrDeliverer types herdr answer cards' answers; the app installs it.
 	herdrDeliverer HerdrDeliverer
 	// herdrCoreDeliverer delivers herdr-core answer cards' text or keys; the app installs it.
@@ -92,10 +94,12 @@ type DecisionSettledHook func(ctx context.Context, event DecisionSettledEvent) e
 
 // DecisionCleanupHook releases staged resources after a decision terminates
 // without taking effect (explicit denial, expiry, or terminal failed execution).
-type DecisionCleanupHook func(ctx context.Context, decisionID, status string, request json.RawMessage)
+// tenantID is the authoritative tenant column from the committed decision row.
+type DecisionCleanupHook func(ctx context.Context, tenantID, decisionID, status string, request json.RawMessage)
 
 // decisionCleanupTimeout bounds detached post-commit resource cleanup so
-// request cancellation cannot strand staged objects while shutdown stays bounded.
+// request cancellation or short caller request deadlines cannot strand staged
+// objects while shutdown stays bounded.
 const decisionCleanupTimeout = 30 * time.Second
 
 // RegisterDecisionCleanup installs a post-commit cleanup callback for decisions
@@ -112,7 +116,14 @@ func (s *Service) RegisterDecisionCleanup(kind string, hook DecisionCleanupHook)
 	s.mu.Unlock()
 }
 
-func (s *Service) runDecisionCleanup(ctx context.Context, kind, decisionID, status string, request json.RawMessage) {
+func (s *Service) effectiveDecisionCleanupTimeout() time.Duration {
+	if s != nil && s.cleanupTimeout > 0 {
+		return s.cleanupTimeout
+	}
+	return decisionCleanupTimeout
+}
+
+func (s *Service) runDecisionCleanup(ctx context.Context, kind, tenantID, decisionID, status string, request json.RawMessage) {
 	if s == nil || kind == "" {
 		return
 	}
@@ -125,17 +136,9 @@ func (s *Service) runDecisionCleanup(ctx context.Context, kind, decisionID, stat
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var (
-		cleanupCtx context.Context
-		cancel     context.CancelFunc
-	)
-	if deadline, ok := ctx.Deadline(); ok && ctx.Err() == nil && time.Until(deadline) < decisionCleanupTimeout {
-		cleanupCtx, cancel = context.WithDeadline(context.WithoutCancel(ctx), deadline)
-	} else {
-		cleanupCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), decisionCleanupTimeout)
-	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.effectiveDecisionCleanupTimeout())
 	defer cancel()
-	hook(cleanupCtx, decisionID, status, request)
+	hook(cleanupCtx, tenantID, decisionID, status, request)
 }
 
 // OnDecisionSettled registers a post-commit hook invoked after a Human commits
