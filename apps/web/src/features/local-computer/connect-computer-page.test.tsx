@@ -1132,6 +1132,8 @@ describe("ConnectComputerPage", () => {
         await continuationAttached;
         if (originalDescriptor) {
           Object.defineProperty(sessionQuery, "promise", originalDescriptor);
+        } else {
+          delete (sessionQuery as { promise?: unknown }).promise;
         }
         void sessionPromise.then(() => {
           queryClient.setQueryData(teamHubSessionQueryKey, {
@@ -1156,7 +1158,12 @@ describe("ConnectComputerPage", () => {
       } finally {
         if (originalDescriptor) {
           Object.defineProperty(sessionQuery, "promise", originalDescriptor);
+        } else {
+          delete (sessionQuery as { promise?: unknown }).promise;
         }
+        expect(
+          Object.prototype.hasOwnProperty.call(sessionQuery, "promise"),
+        ).toBe(Boolean(originalDescriptor));
         publishSpy.mockRestore();
       }
       cleanup();
@@ -1250,6 +1257,8 @@ describe("ConnectComputerPage", () => {
         await continuationAttached;
         if (originalDescriptor) {
           Object.defineProperty(sessionQuery, "promise", originalDescriptor);
+        } else {
+          delete (sessionQuery as { promise?: unknown }).promise;
         }
         await act(async () => {
           await queryClient.cancelQueries({ queryKey: teamHubSessionQueryKey });
@@ -1260,7 +1269,12 @@ describe("ConnectComputerPage", () => {
       } finally {
         if (originalDescriptor) {
           Object.defineProperty(sessionQuery, "promise", originalDescriptor);
+        } else {
+          delete (sessionQuery as { promise?: unknown }).promise;
         }
+        expect(
+          Object.prototype.hasOwnProperty.call(sessionQuery, "promise"),
+        ).toBe(Boolean(originalDescriptor));
         publishSpy.mockRestore();
       }
       cleanup();
@@ -1511,6 +1525,259 @@ describe("ConnectComputerPage", () => {
         await flushPending(queryClient);
         expect(publishSpy).not.toHaveBeenCalled();
         expect(navigateToCallback).not.toHaveBeenCalled();
+      } finally {
+        publishSpy.mockRestore();
+      }
+      cleanup();
+    }
+
+    // R6 P1-1: Unmount/remount on the SAME fresh QueryClient preserves quarantine after cancelled refetch,
+    // AND cold pre-mount fetchStatus="fetching" is tracked immediately on mount.
+    {
+      const runtime = createTestTeamHubRuntime();
+      let holdNextRefetch = false;
+      let resolveRefetch: ((value: unknown) => void) | undefined;
+      let sessionGets = 0;
+      runtime.server.on("GET", "/v0/session", () => {
+        sessionGets += 1;
+        if (!holdNextRefetch) {
+          return {
+            account_id: runtime.seed.identity.account.id,
+            created_at: "2026-10-15T00:00:00Z",
+            expires_at: "2026-10-16T00:00:00Z",
+            id: "s1",
+            identity: runtime.seed.identity,
+          };
+        }
+        return new Promise((resolve) => {
+          resolveRefetch = resolve;
+        });
+      });
+      const createEnrollment = serveEnrollment(runtime, () => ({
+        authorization_code: "z".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-remount",
+        expires_at: "2026-07-30T12:00:00Z",
+      }));
+      const publishSpy = vi.spyOn(
+        enrollmentEvents,
+        "publishLocalComputerEnrollment",
+      );
+      const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+      });
+      try {
+        const firstMount = renderStrictPage(
+          runtime,
+          navigateToCallback,
+          validConnectPath(),
+          false,
+          queryClient,
+        );
+        const firstConnect = await screen.findByRole("button", {
+          name: "Connect computer",
+        });
+        await waitFor(() => expect(firstConnect).toBeEnabled());
+        const getsAfterFirstLoad = sessionGets;
+
+        holdNextRefetch = true;
+        void queryClient.refetchQueries({ queryKey: teamHubSessionQueryKey });
+        await waitFor(() => expect(resolveRefetch).toBeDefined());
+        act(() => {
+          queryClient.setQueryData(teamHubSessionQueryKey, (prev) => prev);
+        });
+        await act(async () => {
+          await queryClient.cancelQueries({ queryKey: teamHubSessionQueryKey });
+        });
+
+        // Unmount and remount against the SAME fresh QueryClient (0 automatic new GETs).
+        firstMount.unmount();
+        const secondMount = renderStrictPage(
+          runtime,
+          navigateToCallback,
+          validConnectPath(),
+          false,
+          queryClient,
+        );
+        expect(sessionGets).toBe(getsAfterFirstLoad + 1);
+        const remountedConnect = await screen.findByRole("button", {
+          name: "Connect computer",
+        });
+        expect(remountedConnect).toBeDisabled();
+        expect(screen.getByRole("alert")).toBeVisible();
+        const retryBtn = screen.getByRole("button", { name: "Try again" });
+        fireEvent.click(remountedConnect);
+        await flushPending(queryClient);
+        expect(createEnrollment).not.toHaveBeenCalled();
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(navigateToCallback).not.toHaveBeenCalled();
+
+        // Clicking Try again performs a real matching fetch and restores enrollment.
+        holdNextRefetch = false;
+        fireEvent.click(retryBtn);
+        await waitFor(() => expect(remountedConnect).toBeEnabled());
+        fireEvent.click(remountedConnect);
+        await waitFor(() => expect(createEnrollment).toHaveBeenCalledTimes(1));
+        await waitFor(() => expect(navigateToCallback).toHaveBeenCalledOnce());
+        expect(publishSpy).toHaveBeenCalledTimes(1);
+        secondMount.unmount();
+      } finally {
+        publishSpy.mockRestore();
+      }
+      cleanup();
+
+      // Cold pre-mount fetching: mount while a refetch on stale cache is ALREADY in-flight.
+      const coldRuntime = createTestTeamHubRuntime();
+      let resolvePreMountRefetch: ((value: unknown) => void) | undefined;
+      coldRuntime.server.on(
+        "GET",
+        "/v0/session",
+        () =>
+          new Promise((resolve) => {
+            resolvePreMountRefetch = resolve;
+          }),
+      );
+      const coldClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      coldClient.setQueryData(
+        teamHubSessionQueryKey,
+        {
+          account_id: coldRuntime.seed.identity.account.id,
+          created_at: "2026-10-15T00:00:00Z",
+          expires_at: "2026-10-16T00:00:00Z",
+          id: "s1",
+          identity: coldRuntime.seed.identity,
+        },
+        { updatedAt: Date.now() - 120_000 },
+      );
+      renderStrictPage(
+        coldRuntime,
+        vi.fn(),
+        validConnectPath(),
+        false,
+        coldClient,
+      );
+      await waitFor(() => expect(resolvePreMountRefetch).toBeDefined());
+      act(() => {
+        coldClient.setQueryData(teamHubSessionQueryKey, (prev) => prev);
+      });
+      await act(async () => {
+        await coldClient.cancelQueries({ queryKey: teamHubSessionQueryKey });
+      });
+      expect(
+        screen.getByRole("button", { name: "Connect computer" }),
+      ).toBeDisabled();
+      expect(screen.getByRole("alert")).toBeVisible();
+      expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+      cleanup();
+    }
+
+    // R6 P1-2 + P3-1: Pure mismatch (s1 -> real fetch s9) AND pure malformed (s1 -> real fetch {})
+    // with NO prior cancellation quarantine s1 against both the in-flight attempt AND 2 consecutive
+    // Connect clicks after manual setQueryData(s1) restoration until a fresh real fetch returns s1.
+    for (const pureCase of ["pure-s9", "pure-empty"] as const) {
+      const runtime = createTestTeamHubRuntime();
+      let fetchMode: "s1" | "s9" | "empty" = "s1";
+      runtime.server.on("GET", "/v0/session", () => {
+        if (fetchMode === "s1") {
+          return {
+            account_id: runtime.seed.identity.account.id,
+            created_at: "2026-10-15T00:00:00Z",
+            expires_at: "2026-10-16T00:00:00Z",
+            id: "s1",
+            identity: runtime.seed.identity,
+          };
+        }
+        if (fetchMode === "s9") {
+          return {
+            account_id: runtime.seed.identity.account.id,
+            created_at: "2026-10-15T00:00:00Z",
+            expires_at: "2026-10-16T00:00:00Z",
+            id: "s9",
+            identity: runtime.seed.identity,
+          };
+        }
+        return {};
+      });
+      const enrollmentResolvers: ((value: unknown) => void)[] = [];
+      const createEnrollment = serveEnrollment(
+        runtime,
+        () =>
+          new Promise((resolve) => {
+            enrollmentResolvers.push(resolve);
+          }),
+      );
+      const publishSpy = vi.spyOn(
+        enrollmentEvents,
+        "publishLocalComputerEnrollment",
+      );
+      const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      try {
+        renderStrictPage(
+          runtime,
+          navigateToCallback,
+          validConnectPath(),
+          false,
+          queryClient,
+        );
+        const connectButton = await screen.findByRole("button", {
+          name: "Connect computer",
+        });
+        await waitFor(() => expect(connectButton).toBeEnabled());
+        const savedS1 = queryClient.getQueryData(teamHubSessionQueryKey);
+
+        // Start 1st enrollment under verified s1 (NO prior cancellation).
+        fireEvent.click(connectButton);
+        await waitFor(() => expect(enrollmentResolvers).toHaveLength(1));
+
+        // Real fetch returns s9 or {}, then same-batch manual setQueryData restores s1.
+        fetchMode = pureCase === "pure-s9" ? "s9" : "empty";
+        await act(async () => {
+          await queryClient.refetchQueries({
+            queryKey: teamHubSessionQueryKey,
+          });
+          queryClient.setQueryData(teamHubSessionQueryKey, savedS1);
+        });
+
+        enrollmentResolvers[0]!({
+          authorization_code: "c".repeat(43),
+          computer_id: "computer-1",
+          enrollment_id: `enrollment-${pureCase}-1`,
+          expires_at: "2026-07-30T12:00:00Z",
+        });
+        await flushPending(queryClient);
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(navigateToCallback).not.toHaveBeenCalled();
+
+        // Two consecutive Connect clicks after manual restoration MUST stay blocked (0 new POSTs).
+        expect(connectButton).toBeDisabled();
+        expect(screen.getByRole("alert")).toBeVisible();
+        fireEvent.click(connectButton);
+        fireEvent.click(connectButton);
+        await flushPending(queryClient);
+        expect(createEnrollment).toHaveBeenCalledTimes(1);
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(navigateToCallback).not.toHaveBeenCalled();
+
+        // Fresh matching real fetch returns s1 -> Try again restores enrollment cleanly.
+        fetchMode = "s1";
+        fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+        await waitFor(() => expect(connectButton).toBeEnabled());
+        fireEvent.click(connectButton);
+        await waitFor(() => expect(enrollmentResolvers).toHaveLength(2));
+        enrollmentResolvers[1]!({
+          authorization_code: "d".repeat(43),
+          computer_id: "computer-1",
+          enrollment_id: `enrollment-${pureCase}-2`,
+          expires_at: "2026-07-30T12:00:00Z",
+        });
+        await waitFor(() => expect(navigateToCallback).toHaveBeenCalledOnce());
+        expect(publishSpy).toHaveBeenCalledTimes(1);
       } finally {
         publishSpy.mockRestore();
       }

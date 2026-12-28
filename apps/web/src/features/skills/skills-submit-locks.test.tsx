@@ -1440,6 +1440,190 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
         expect(postKeys).toHaveLength(4);
         expect(postKeys[3]).not.toBe(postKeys[2]);
         cleanup();
+
+        // 4. R6 P2-1: ZIP X partial (A succeeds, B fails) -> ZIP Y publish fails 503 -> switch back to
+        // byte-identical ZIP X (new File instance) -> reuses ZIP X manifest (0 duplicate POST, 0 duplicate A PUT, 1 B PUT).
+        const runtimeP21 = createTestTeamHubRuntime();
+        const queryClientP21 = new QueryClient({
+          defaultOptions: { queries: { retry: false } },
+        });
+        const p21Posts: string[] = [];
+        const p21Puts: string[] = [];
+        const onCloseP21 = vi.fn();
+        const onPublishedP21 = vi.fn();
+        let p21FailPost = false;
+        let p21FailBeta = true;
+        runtimeP21.server
+          .on("POST", CATALOG_ROUTE, ({ request }) => {
+            p21Posts.push(request.headers.get("Idempotency-Key") ?? "");
+            if (p21FailPost) {
+              return teamHubErrorResponse(503, "UNAVAILABLE", "ZIP Y failed");
+            }
+            return {
+              ...BASE_MANIFEST,
+              manifest_version: "3.0.1",
+              package_name: "qa-skill",
+              skill_id: "skill-zip-x",
+            };
+          })
+          .on("GET", BINDINGS_ROUTE, () => ({
+            binding_version: 5,
+            items: [],
+          }))
+          .on("PUT", BINDING_PUT_ROUTE, ({ params }) => {
+            p21Puts.push(params.agentId ?? "");
+            if (params.agentId === "agent-b" && p21FailBeta) {
+              return teamHubErrorResponse(503, "UNAVAILABLE", "Agent B busy");
+            }
+            return {
+              id: `binding-${params.agentId}`,
+              skill: {
+                ...BASE_MANIFEST,
+                manifest_version: "3.0.1",
+                skill_id: "skill-zip-x",
+              },
+            };
+          });
+
+        render(
+          <StrictMode>
+            <QueryClientProvider client={queryClientP21}>
+              <TeamHubRuntimeProvider runtime={runtimeP21}>
+                <SkillUploadDialog
+                  agents={[
+                    makeAgent("agent-a", "Alpha"),
+                    makeAgent("agent-b", "Beta"),
+                  ]}
+                  initialMode="upload"
+                  onClose={onCloseP21}
+                  onManifestPublished={onPublishedP21}
+                  tenantId="tenant-qa"
+                />
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+        const fileInputP21 = document.body.querySelector(
+          'input[type="file"]',
+        ) as HTMLInputElement;
+        fireEvent.click(screen.getByLabelText("Alpha"));
+        fireEvent.click(screen.getByLabelText("Beta"));
+
+        // Upload ZIP X -> manifest published, Alpha bound, Beta fails.
+        fireEvent.change(fileInputP21, {
+          target: {
+            files: [await makeZipFile("zip-x-body", 1_700_000_010_000)],
+          },
+        });
+        fireEvent.click(screen.getByRole("button", { name: "Upload & Bind" }));
+        expect(await screen.findByRole("status")).toHaveTextContent("Beta");
+        expect(p21Posts).toHaveLength(1);
+        expect(p21Puts).toEqual(["agent-a", "agent-b"]);
+
+        // Switch to ZIP Y whose manifest publish fails with 503.
+        p21FailPost = true;
+        fireEvent.change(fileInputP21, {
+          target: {
+            files: [await makeZipFile("zip-y-body", 1_700_000_020_000)],
+          },
+        });
+        fireEvent.click(screen.getByRole("button", { name: "Upload & Bind" }));
+        await waitFor(() => expect(p21Posts).toHaveLength(2));
+        expect(await screen.findByRole("alert")).toBeVisible();
+
+        // Switch back to byte-identical ZIP X (brand-new File instance) -> 0 extra Manifest POST, 0 duplicate Alpha PUT, only Beta retried!
+        p21FailPost = false;
+        p21FailBeta = false;
+        fireEvent.change(fileInputP21, {
+          target: {
+            files: [await makeZipFile("zip-x-body", 1_700_000_030_000)],
+          },
+        });
+        fireEvent.click(screen.getByRole("button", { name: "Upload & Bind" }));
+        await waitFor(() => expect(onCloseP21).toHaveBeenCalledTimes(1));
+        expect(p21Posts).toHaveLength(2);
+        expect(p21Puts).toEqual(["agent-a", "agent-b", "agent-b"]);
+        expect(onPublishedP21).toHaveBeenCalledTimes(1);
+        cleanup();
+
+        // 5. R6 P1-3: Switching tenant OR unmounting while file.arrayBuffer() fingerprinting is pending
+        // MUST abort immediately before ANY Manifest POST or Binding PUT fires against the old tenant.
+        for (const abortMode of ["switch-tenant", "unmount"] as const) {
+          const runtimeP13 = createTestTeamHubRuntime();
+          const queryClientP13 = new QueryClient({
+            defaultOptions: { queries: { retry: false } },
+          });
+          const p13PostTenants: string[] = [];
+          const p13PutTenants: string[] = [];
+          runtimeP13.server
+            .on("POST", CATALOG_ROUTE, ({ params }) => {
+              p13PostTenants.push(params.tenantId ?? "");
+              return {
+                ...BASE_MANIFEST,
+                manifest_version: "4.0.1",
+                skill_id: "skill-aborted",
+              };
+            })
+            .on("GET", BINDINGS_ROUTE, () => ({
+              binding_version: 2,
+              items: [],
+            }))
+            .on("PUT", BINDING_PUT_ROUTE, ({ params }) => {
+              p13PutTenants.push(params.tenantId ?? "");
+              return { id: "bind-aborted", skill: BASE_MANIFEST };
+            });
+
+          const zipBytes = await (
+            await makeZipFile("pending-fp", 1_700_000_040_000)
+          ).arrayBuffer();
+          const pendingBuffer = deferred<ArrayBuffer>();
+          const slowFile = new File([zipBytes], "qa-skill.zip", {
+            type: "application/zip",
+          });
+          Object.defineProperty(slowFile, "arrayBuffer", {
+            configurable: true,
+            value: () => pendingBuffer.promise,
+          });
+
+          const renderP13 = (tenantId: string) => (
+            <StrictMode>
+              <QueryClientProvider client={queryClientP13}>
+                <TeamHubRuntimeProvider runtime={runtimeP13}>
+                  <SkillUploadDialog
+                    agents={[makeAgent("agent-a", "Alpha")]}
+                    initialMode="upload"
+                    onClose={vi.fn()}
+                    onManifestPublished={vi.fn()}
+                    tenantId={tenantId}
+                  />
+                </TeamHubRuntimeProvider>
+              </QueryClientProvider>
+            </StrictMode>
+          );
+
+          const mountedP13 = render(renderP13("tenant-old"));
+          const inputP13 = document.body.querySelector(
+            'input[type="file"]',
+          ) as HTMLInputElement;
+          fireEvent.click(screen.getByLabelText("Alpha"));
+          fireEvent.change(inputP13, { target: { files: [slowFile] } });
+          fireEvent.click(
+            screen.getByRole("button", { name: "Upload & Bind" }),
+          );
+          await waitFor(() => expect(queryClientP13.isMutating()).toBe(1));
+
+          if (abortMode === "switch-tenant") {
+            mountedP13.rerender(renderP13("tenant-new"));
+          } else {
+            mountedP13.unmount();
+          }
+
+          pendingBuffer.resolve(zipBytes);
+          await flushMutations(queryClientP13);
+          expect(p13PostTenants).toEqual([]);
+          expect(p13PutTenants).toEqual([]);
+          cleanup();
+        }
       }
 
       // Part 2: True synchronous MutationCache.prototype.build throw unlocks SkillUploadDialog for retry.

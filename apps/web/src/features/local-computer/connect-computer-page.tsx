@@ -5,7 +5,12 @@ import {
   SecurityCheckIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router";
 
@@ -77,6 +82,38 @@ interface LatestConnectContext {
   readonly contextKey: string | null;
 }
 
+interface SessionVerificationRecord {
+  activeFetchPending: boolean;
+  completedFetchGen: number;
+  fetchTargetSessionKey: string | null;
+  lastNetworkVerifiedKey: string | null;
+  quarantinedKeys: Set<string>;
+  startedFetchGen: number;
+}
+
+const sessionVerificationByClient = new WeakMap<
+  QueryClient,
+  SessionVerificationRecord
+>();
+
+function getSessionVerificationRecord(
+  queryClient: QueryClient,
+): SessionVerificationRecord {
+  let record = sessionVerificationByClient.get(queryClient);
+  if (!record) {
+    record = {
+      activeFetchPending: false,
+      completedFetchGen: 0,
+      fetchTargetSessionKey: null,
+      lastNetworkVerifiedKey: null,
+      quarantinedKeys: new Set<string>(),
+      startedFetchGen: 0,
+    };
+    sessionVerificationByClient.set(queryClient, record);
+  }
+  return record;
+}
+
 function sessionIdentityKey(session: {
   readonly accountId: string;
   readonly sessionId: string;
@@ -137,7 +174,7 @@ export function ConnectComputerPage({
   const [sessionRemoved, setSessionRemoved] = useState(false);
   const [, setSessionCacheEpoch] = useState(0);
   const sessionRemovedRef = useRef(false);
-  const unverifiedSessionKeysRef = useRef(new Set<string>());
+  const verificationRecord = getSessionVerificationRecord(queryClient);
   const session = useQuery({
     ...sessionQueryOptions,
     enabled: !sessionRemoved,
@@ -159,7 +196,9 @@ export function ConnectComputerPage({
       : null;
   const sessionNeedsReverification =
     extractedSession !== null &&
-    unverifiedSessionKeysRef.current.has(sessionIdentityKey(extractedSession));
+    verificationRecord.quarantinedKeys.has(
+      sessionIdentityKey(extractedSession),
+    );
   const verifiedSession = sessionNeedsReverification ? null : extractedSession;
   const sessionStalledWithoutData =
     session.status === "pending" && session.fetchStatus === "idle";
@@ -210,12 +249,6 @@ export function ConnectComputerPage({
   const latestContextRef = useRef<LatestConnectContext>({
     contextKey: null,
   });
-  const sessionRefetchTrackerRef = useRef({
-    activeFetchPending: false,
-    completedFetchGen: 0,
-    fetchTargetSessionKey: null as string | null,
-    startedFetchGen: 0,
-  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -229,6 +262,41 @@ export function ConnectComputerPage({
 
   useEffect(() => {
     const targetKey = sessionQueryOptions.queryKey;
+    const record = getSessionVerificationRecord(queryClient);
+
+    // Initialize tracking from any pre-existing fetch that started before this
+    // component mounted (or settled/cancelled while unmounted).
+    const initialQuery = queryClient
+      .getQueryCache()
+      .find({ queryKey: targetKey, exact: true });
+    if (initialQuery) {
+      const initialState = initialQuery.state;
+      const initialSession = extractVerifiedSession(initialState.data);
+      if (initialState.fetchStatus === "fetching") {
+        if (!record.activeFetchPending) {
+          record.activeFetchPending = true;
+          record.startedFetchGen = Math.max(record.startedFetchGen, 1);
+          record.fetchTargetSessionKey = initialSession
+            ? sessionIdentityKey(initialSession)
+            : record.fetchTargetSessionKey;
+        }
+      } else if (record.activeFetchPending) {
+        // A tracked fetch ended while no subscriber was mounted; fail closed
+        // by quarantining the unconfirmed target/cached identity.
+        record.activeFetchPending = false;
+        if (record.fetchTargetSessionKey) {
+          record.quarantinedKeys.add(record.fetchTargetSessionKey);
+        }
+        if (initialSession) {
+          record.quarantinedKeys.add(sessionIdentityKey(initialSession));
+        }
+        record.lastNetworkVerifiedKey = null;
+        if (mountedRef.current) {
+          setSessionCacheEpoch((epoch) => epoch + 1);
+        }
+      }
+    }
+
     return queryClient.getQueryCache().subscribe((event) => {
       const eventKey = event.query.queryKey;
       if (
@@ -242,7 +310,6 @@ export function ConnectComputerPage({
       const liveQuery = queryClient
         .getQueryCache()
         .find({ queryKey: targetKey, exact: true });
-      const tracker = sessionRefetchTrackerRef.current;
 
       if (event.type === "removed") {
         // Ignore delayed GC of an evicted obsolete query instance when a
@@ -251,13 +318,18 @@ export function ConnectComputerPage({
           return;
         }
         sessionRemovedRef.current = true;
-        if (tracker.activeFetchPending) {
-          tracker.activeFetchPending = false;
-          if (tracker.fetchTargetSessionKey) {
-            unverifiedSessionKeysRef.current.add(tracker.fetchTargetSessionKey);
+        if (record.activeFetchPending) {
+          record.activeFetchPending = false;
+          if (record.fetchTargetSessionKey) {
+            record.quarantinedKeys.add(record.fetchTargetSessionKey);
           }
+          record.lastNetworkVerifiedKey = null;
         }
         if (activeEnrollAttemptRef.current) {
+          record.quarantinedKeys.add(
+            sessionIdentityKey(activeEnrollAttemptRef.current),
+          );
+          record.lastNetworkVerifiedKey = null;
           attemptSeqRef.current += 1;
           activeEnrollAttemptRef.current = null;
         }
@@ -304,9 +376,9 @@ export function ConnectComputerPage({
       const action = event.action;
       if (action.type === "fetch") {
         const current = extractVerifiedSession(state.data);
-        tracker.startedFetchGen += 1;
-        tracker.activeFetchPending = true;
-        tracker.fetchTargetSessionKey = current
+        record.startedFetchGen += 1;
+        record.activeFetchPending = true;
+        record.fetchTargetSessionKey = current
           ? sessionIdentityKey(current)
           : activeEnrollAttemptRef.current
             ? sessionIdentityKey(activeEnrollAttemptRef.current)
@@ -322,37 +394,55 @@ export function ConnectComputerPage({
       if (action.type === "success") {
         const returned = extractVerifiedSession(action.data);
         if (!action.manual) {
-          tracker.activeFetchPending = false;
+          record.activeFetchPending = false;
           if (returned === null) {
-            // Malformed real fetch response permanently invalidates any active
-            // attempt and keeps the previously cached identity unverified.
-            if (tracker.fetchTargetSessionKey) {
-              unverifiedSessionKeysRef.current.add(
-                tracker.fetchTargetSessionKey,
-              );
+            // Malformed real fetch response quarantines displaced identities
+            // and permanently invalidates any active attempt.
+            if (record.fetchTargetSessionKey) {
+              record.quarantinedKeys.add(record.fetchTargetSessionKey);
+            }
+            if (record.lastNetworkVerifiedKey) {
+              record.quarantinedKeys.add(record.lastNetworkVerifiedKey);
             }
             if (activeEnrollAttemptRef.current) {
-              unverifiedSessionKeysRef.current.add(
+              record.quarantinedKeys.add(
                 sessionIdentityKey(activeEnrollAttemptRef.current),
               );
               attemptSeqRef.current += 1;
               activeEnrollAttemptRef.current = null;
             }
+            record.lastNetworkVerifiedKey = null;
           } else {
             const returnedKey = sessionIdentityKey(returned);
-            unverifiedSessionKeysRef.current.delete(returnedKey);
+            // Quarantine every displaced identity so manual setQueryData
+            // cannot restore an unverified old session for subsequent clicks.
+            if (
+              record.fetchTargetSessionKey &&
+              record.fetchTargetSessionKey !== returnedKey
+            ) {
+              record.quarantinedKeys.add(record.fetchTargetSessionKey);
+            }
+            if (
+              record.lastNetworkVerifiedKey &&
+              record.lastNetworkVerifiedKey !== returnedKey
+            ) {
+              record.quarantinedKeys.add(record.lastNetworkVerifiedKey);
+            }
             if (
               activeEnrollAttemptRef.current &&
               sessionIdentityKey(activeEnrollAttemptRef.current) !== returnedKey
             ) {
-              // Real fetch returned a different session identity: permanently
-              // invalidate the old attempt so manual cache writes cannot revive it.
+              record.quarantinedKeys.add(
+                sessionIdentityKey(activeEnrollAttemptRef.current),
+              );
               attemptSeqRef.current += 1;
               activeEnrollAttemptRef.current = null;
             }
-            tracker.completedFetchGen = Math.max(
-              tracker.completedFetchGen + 1,
-              tracker.startedFetchGen,
+            record.quarantinedKeys.delete(returnedKey);
+            record.lastNetworkVerifiedKey = returnedKey;
+            record.completedFetchGen = Math.max(
+              record.completedFetchGen + 1,
+              record.startedFetchGen,
             );
           }
           sessionRemovedRef.current = false;
@@ -362,7 +452,7 @@ export function ConnectComputerPage({
           }
           return;
         }
-        // Manual setQueryData: never clears unverifiedSessionKeysRef or advances
+        // Manual setQueryData: never clears quarantinedKeys or advances
         // completedFetchGen, and permanently invalidates an active attempt if it
         // writes a mismatched/malformed session.
         if (
@@ -380,27 +470,34 @@ export function ConnectComputerPage({
             setSessionRemoved(false);
             setSessionCacheEpoch((epoch) => epoch + 1);
           }
+        } else if (
+          mountedRef.current &&
+          returned !== null &&
+          record.quarantinedKeys.has(sessionIdentityKey(returned))
+        ) {
+          setSessionCacheEpoch((epoch) => epoch + 1);
         }
         return;
       }
 
       if (
         action.type === "error" ||
-        (state.fetchStatus === "idle" && tracker.activeFetchPending)
+        (state.fetchStatus === "idle" && record.activeFetchPending)
       ) {
-        tracker.activeFetchPending = false;
-        if (tracker.fetchTargetSessionKey) {
-          unverifiedSessionKeysRef.current.add(tracker.fetchTargetSessionKey);
+        record.activeFetchPending = false;
+        if (record.fetchTargetSessionKey) {
+          record.quarantinedKeys.add(record.fetchTargetSessionKey);
         }
         const current = extractVerifiedSession(state.data);
         if (current) {
-          unverifiedSessionKeysRef.current.add(sessionIdentityKey(current));
+          record.quarantinedKeys.add(sessionIdentityKey(current));
         }
         if (activeEnrollAttemptRef.current) {
-          unverifiedSessionKeysRef.current.add(
+          record.quarantinedKeys.add(
             sessionIdentityKey(activeEnrollAttemptRef.current),
           );
         }
+        record.lastNetworkVerifiedKey = null;
         if (action.type === "error" && sessionRemovedRef.current) {
           sessionRemovedRef.current = false;
           if (mountedRef.current) {
@@ -440,7 +537,9 @@ export function ConnectComputerPage({
     const extracted = extractVerifiedSession(liveState.data);
     if (
       !extracted ||
-      unverifiedSessionKeysRef.current.has(sessionIdentityKey(extracted))
+      getSessionVerificationRecord(queryClient).quarantinedKeys.has(
+        sessionIdentityKey(extracted),
+      )
     ) {
       return null;
     }
@@ -452,7 +551,9 @@ export function ConnectComputerPage({
       !mountedRef.current ||
       attemptSeqRef.current !== attempt.attemptId ||
       latestContextRef.current.contextKey !== attempt.contextKey ||
-      unverifiedSessionKeysRef.current.has(sessionIdentityKey(attempt))
+      getSessionVerificationRecord(queryClient).quarantinedKeys.has(
+        sessionIdentityKey(attempt),
+      )
     ) {
       return false;
     }
@@ -468,6 +569,7 @@ export function ConnectComputerPage({
     attempt: EnrollmentAttempt,
   ): Promise<boolean> {
     let verificationInconclusive = false;
+    const record = getSessionVerificationRecord(queryClient);
     while (true) {
       if (
         !mountedRef.current ||
@@ -487,8 +589,7 @@ export function ConnectComputerPage({
         );
       }
       if (!query.promise) return false;
-      const completedBefore =
-        sessionRefetchTrackerRef.current.completedFetchGen;
+      const completedBefore = record.completedFetchGen;
       try {
         await query.promise;
         const afterState = queryClient.getQueryState(
@@ -497,11 +598,12 @@ export function ConnectComputerPage({
         // Require a real non-manual fetch success matching a valid session
         // (not merely a manual setQueryData write followed by cancellation).
         const fetchActuallySucceeded =
-          sessionRefetchTrackerRef.current.completedFetchGen >
-            completedBefore && afterState?.status === "success";
+          record.completedFetchGen > completedBefore &&
+          afterState?.status === "success";
         verificationInconclusive = !fetchActuallySucceeded;
         if (verificationInconclusive) {
-          unverifiedSessionKeysRef.current.add(sessionIdentityKey(attempt));
+          record.quarantinedKeys.add(sessionIdentityKey(attempt));
+          record.lastNetworkVerifiedKey = null;
           if (mountedRef.current) {
             setSessionCacheEpoch((epoch) => epoch + 1);
           }
@@ -510,7 +612,8 @@ export function ConnectComputerPage({
         // Cancelled or failed verification; never trust reverted cached success
         // unless a subsequent matching real fetch succeeds.
         verificationInconclusive = true;
-        unverifiedSessionKeysRef.current.add(sessionIdentityKey(attempt));
+        record.quarantinedKeys.add(sessionIdentityKey(attempt));
+        record.lastNetworkVerifiedKey = null;
         if (mountedRef.current) {
           setSessionCacheEpoch((epoch) => epoch + 1);
         }

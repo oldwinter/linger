@@ -4,7 +4,7 @@ import {
   Upload04Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -74,9 +74,18 @@ interface UploadSubmitRequest {
   readonly draftGen: number;
   readonly file: File | null;
   readonly idempotencyKey: string;
+  readonly originFixedAgentId: string | undefined;
+  readonly originTenantId: string;
   readonly submitMode: SkillUploadDialogMode;
   readonly targetAgentIds: readonly string[];
   readonly writeFingerprint: string | null;
+}
+
+class AbortedUploadSubmitError extends Error {
+  constructor() {
+    super("Upload submit aborted");
+    this.name = "AbortedUploadSubmitError";
+  }
 }
 
 interface SubmitKeyState {
@@ -177,20 +186,28 @@ function ScopedSkillUploadDialog({
   const draftGenRef = useRef(0);
   const activeAttemptRef = useRef<number | null>(null);
   const submitKeyRef = useRef<SubmitKeyState | null>(null);
-  const publishedManifestRef = useRef<PublishedManifestState | null>(null);
+  const publishedManifestsRef = useRef(
+    new Map<string, PublishedManifestState>(),
+  );
+  const currentScopeRef = useRef({ fixedAgentId, tenantId });
+
+  useLayoutEffect(() => {
+    currentScopeRef.current = { fixedAgentId, tenantId };
+  }, [fixedAgentId, tenantId]);
 
   useEffect(() => {
+    const publishedManifests = publishedManifestsRef.current;
     mountedRef.current = true;
     attemptSeqRef.current += 1;
     activeAttemptRef.current = null;
     submitKeyRef.current = null;
-    publishedManifestRef.current = null;
+    publishedManifests.clear();
     return () => {
       mountedRef.current = false;
       attemptSeqRef.current += 1;
       activeAttemptRef.current = null;
       submitKeyRef.current = null;
-      publishedManifestRef.current = null;
+      publishedManifests.clear();
     };
   }, [tenantId, fixedAgentId]);
 
@@ -236,19 +253,49 @@ function ScopedSkillUploadDialog({
     attemptSeqRef.current += 1;
     activeAttemptRef.current = null;
     submitKeyRef.current = null;
-    publishedManifestRef.current = null;
+    publishedManifestsRef.current.clear();
     onClose();
   }
 
+  function isSubmitAttemptStillActive(
+    attemptId: number,
+    draftGen: number,
+    originTenantId: string,
+    originFixedAgentId: string | undefined,
+  ): boolean {
+    return (
+      mountedRef.current &&
+      attemptSeqRef.current === attemptId &&
+      draftGenRef.current === draftGen &&
+      currentScopeRef.current.tenantId === originTenantId &&
+      currentScopeRef.current.fixedAgentId === originFixedAgentId
+    );
+  }
+
   const submitMutation = useMutation({
+    retry: false,
     mutationFn: async ({
+      attemptId,
       canonicalWriteMarkdown,
+      draftGen,
       file,
       idempotencyKey,
+      originFixedAgentId,
+      originTenantId,
       submitMode,
       targetAgentIds,
       writeFingerprint,
     }: UploadSubmitRequest) => {
+      if (
+        !isSubmitAttemptStillActive(
+          attemptId,
+          draftGen,
+          originTenantId,
+          originFixedAgentId,
+        )
+      ) {
+        throw new AbortedUploadSubmitError();
+      }
       if (fixedAgentId && !availableAgentIds.has(fixedAgentId)) {
         throw new Error(t(m.bindingActionFailed));
       }
@@ -292,17 +339,23 @@ function ScopedSkillUploadDialog({
         );
       }
 
-      const savedPublication = !fixedAgentId
-        ? publishedManifestRef.current
-        : null;
-      const existingPublication =
-        savedPublication !== null &&
-        savedPublication.contentFingerprint === resolvedContentFingerprint
-          ? savedPublication
-          : null;
-      if (!existingPublication) {
-        publishedManifestRef.current = null;
+      // Synchronously verify mount, tenant scope, attempt ID, and draft
+      // generation right after async fingerprinting and before any network write.
+      if (
+        !isSubmitAttemptStillActive(
+          attemptId,
+          draftGen,
+          originTenantId,
+          originFixedAgentId,
+        )
+      ) {
+        throw new AbortedUploadSubmitError();
       }
+
+      const existingPublication = !fixedAgentId
+        ? (publishedManifestsRef.current.get(resolvedContentFingerprint) ??
+          null)
+        : null;
 
       if (existingPublication) {
         const remainingAgentIds = targetAgentIds.filter(
@@ -324,10 +377,30 @@ function ScopedSkillUploadDialog({
         const succeededAgentIds: string[] = [];
         const failedExtras: string[] = [];
         for (const extraAgentId of remainingAgentIds) {
+          if (
+            !isSubmitAttemptStillActive(
+              attemptId,
+              draftGen,
+              originTenantId,
+              originFixedAgentId,
+            )
+          ) {
+            throw new AbortedUploadSubmitError();
+          }
           try {
             const current = await queryClient.fetchQuery(
               agentSkillBindingsQueryOptions(client, tenantId, extraAgentId),
             );
+            if (
+              !isSubmitAttemptStillActive(
+                attemptId,
+                draftGen,
+                originTenantId,
+                originFixedAgentId,
+              )
+            ) {
+              throw new AbortedUploadSubmitError();
+            }
             const createdBinding = await putAgentSkillBinding(
               client,
               tenantId,
@@ -343,6 +416,9 @@ function ScopedSkillUploadDialog({
             succeededAgentIds.push(extraAgentId);
             if (!firstBinding) firstBinding = createdBinding;
           } catch (error) {
+            if (error instanceof AbortedUploadSubmitError) {
+              throw error;
+            }
             const label =
               agents.find((agent) => agent.actor.id === extraAgentId)?.actor
                 .display_name ?? extraAgentId;
@@ -395,10 +471,30 @@ function ScopedSkillUploadDialog({
       const succeededAgentIds: string[] = [];
       const failedExtras: string[] = [];
       for (const extraAgentId of targetAgentIds) {
+        if (
+          !isSubmitAttemptStillActive(
+            attemptId,
+            draftGen,
+            originTenantId,
+            originFixedAgentId,
+          )
+        ) {
+          throw new AbortedUploadSubmitError();
+        }
         try {
           const current = await queryClient.fetchQuery(
             agentSkillBindingsQueryOptions(client, tenantId, extraAgentId),
           );
+          if (
+            !isSubmitAttemptStillActive(
+              attemptId,
+              draftGen,
+              originTenantId,
+              originFixedAgentId,
+            )
+          ) {
+            throw new AbortedUploadSubmitError();
+          }
           const createdBinding = await putAgentSkillBinding(
             client,
             tenantId,
@@ -414,6 +510,9 @@ function ScopedSkillUploadDialog({
           succeededAgentIds.push(extraAgentId);
           if (!firstBinding) firstBinding = createdBinding;
         } catch (error) {
+          if (error instanceof AbortedUploadSubmitError) {
+            throw error;
+          }
           const label =
             agents.find((agent) => agent.actor.id === extraAgentId)?.actor
               .display_name ?? extraAgentId;
@@ -452,9 +551,12 @@ function ScopedSkillUploadDialog({
         submitKeyRef.current = null;
       }
       if (
-        !mountedRef.current ||
-        attemptSeqRef.current !== variables.attemptId ||
-        draftGenRef.current !== variables.draftGen
+        !isSubmitAttemptStillActive(
+          variables.attemptId,
+          variables.draftGen,
+          variables.originTenantId,
+          variables.originFixedAgentId,
+        )
       ) {
         return;
       }
@@ -469,25 +571,31 @@ function ScopedSkillUploadDialog({
           existingPublication?.boundAgentIds ?? [],
         );
         for (const id of succeededAgentIds) mergedBound.add(id);
-        publishedManifestRef.current = {
+        publishedManifestsRef.current.set(contentFingerprint, {
           boundAgentIds: mergedBound,
           contentFingerprint,
           displayName,
           manifest,
-        };
+        });
         setPartialWarning(
           t(m.uploadPartialBindWarning, { detail: failedExtras.join(", ") }),
         );
         return;
       }
-      publishedManifestRef.current = null;
+      publishedManifestsRef.current.delete(contentFingerprint);
       handleClose();
     },
     onError: (error, variables) => {
+      if (error instanceof AbortedUploadSubmitError) {
+        return;
+      }
       if (
-        !mountedRef.current ||
-        attemptSeqRef.current !== variables.attemptId ||
-        draftGenRef.current !== variables.draftGen
+        !isSubmitAttemptStillActive(
+          variables.attemptId,
+          variables.draftGen,
+          variables.originTenantId,
+          variables.originFixedAgentId,
+        )
       ) {
         return;
       }
@@ -575,6 +683,8 @@ function ScopedSkillUploadDialog({
         draftGen,
         file: currentFile,
         idempotencyKey,
+        originFixedAgentId: fixedAgentId,
+        originTenantId: tenantId,
         submitMode: mode,
         targetAgentIds: activeSelectedAgentIds,
         writeFingerprint,
