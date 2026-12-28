@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/herdrcore/transcript"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/readonlygit"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
@@ -170,27 +171,35 @@ func stripAllGitEnv(base []string) []string {
 	return filtered
 }
 
+func shadowGitBaseArgs() []string {
+	return []string{
+		"-c", "core.autocrlf=false",
+		"-c", "core.eol=lf",
+		"-c", "core.safecrlf=false",
+		"-c", "core.symlinks=false",
+		"-c", "core.attributesfile=",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=" + os.DevNull,
+		"-c", "protocol.ext.allow=never",
+		"-c", "init.templateDir=",
+	}
+}
+
 func ensureShadowRepo(shadowDir, mainObjectsDir string) error {
 	headPath := filepath.Join(shadowDir, "HEAD")
 	if _, err := os.Stat(headPath); errors.Is(err, os.ErrNotExist) {
 		if err := os.MkdirAll(shadowDir, 0700); err != nil {
 			return err
 		}
-		cmd := exec.Command(
-			"git",
-			"-c", "core.autocrlf=false",
-			"-c", "core.eol=lf",
-			"-c", "core.safecrlf=false",
-			"-c", "core.symlinks=false",
-			"-c", "core.attributesfile=",
-			"init", "--bare", shadowDir,
-		)
+		gitArgs := append(shadowGitBaseArgs(), "init", "--bare", shadowDir)
+		cmd := exec.Command("git", gitArgs...)
 		process.Prepare(cmd)
 		cmd.Env = append(stripAllGitEnv(os.Environ()),
 			"GIT_CONFIG_NOSYSTEM=1",
 			"GIT_CONFIG_GLOBAL="+os.DevNull,
 			"GIT_ATTR_NOSYSTEM=1",
 			"GIT_TERMINAL_PROMPT=0",
+			"GIT_ASKPASS=",
 		)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("init shadow repo: %w: %s", err, strings.TrimSpace(string(out)))
@@ -225,6 +234,7 @@ func (s *ShadowCheckpointStore) shadowGitEnv(shadowDir, repoRoot string) []strin
 		"GIT_CONFIG_GLOBAL="+os.DevNull,
 		"GIT_ATTR_NOSYSTEM=1",
 		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=",
 		"GIT_AUTHOR_NAME=Linger Shadow Checkpoint",
 		"GIT_AUTHOR_EMAIL=shadow@linger.local",
 		"GIT_COMMITTER_NAME=Linger Shadow Checkpoint",
@@ -233,16 +243,12 @@ func (s *ShadowCheckpointStore) shadowGitEnv(shadowDir, repoRoot string) []strin
 }
 
 func (s *ShadowCheckpointStore) runShadowGit(ctx context.Context, shadowDir, repoRoot string, args ...string) ([]byte, error) {
-	// Disable line-ending conversion, external attributes, and symlink
-	// materialization so capture and rewind preserve exact raw file bytes.
-	gitArgs := make([]string, 0, len(args)+10)
-	gitArgs = append(gitArgs,
-		"-c", "core.autocrlf=false",
-		"-c", "core.eol=lf",
-		"-c", "core.safecrlf=false",
-		"-c", "core.symlinks=false",
-		"-c", "core.attributesfile=",
-	)
+	// Disable line-ending conversion, external attributes, symlink
+	// materialization, and hooks/fsmonitor/ext-protocol so capture and rewind
+	// preserve exact raw file bytes safely.
+	base := shadowGitBaseArgs()
+	gitArgs := make([]string, 0, len(base)+len(args))
+	gitArgs = append(gitArgs, base...)
 	gitArgs = append(gitArgs, args...)
 	cmd := exec.CommandContext(ctx, "git", gitArgs...)
 	process.Prepare(cmd)
@@ -681,14 +687,20 @@ func findPoint(points []CheckpointPoint, address, messageOrID string) (Checkpoin
 
 func readTrackedFilesReadOnly(ctx context.Context, repoRoot string) map[string]struct{} {
 	out := make(map[string]struct{})
-	cmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "ls-files", "-z")
-	process.Prepare(cmd)
-	cmd.Dir = repoRoot
-	cmd.Env = append(stripAllGitEnv(os.Environ()),
+	env := append(stripAllGitEnv(os.Environ()),
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL="+os.DevNull,
 		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=",
 	)
+	gitArgs, err := readonlygit.Args(ctx, repoRoot, env, []string{"ls-files", "-z"})
+	if err != nil {
+		return out
+	}
+	cmd := exec.CommandContext(ctx, "git", gitArgs...)
+	process.Prepare(cmd)
+	cmd.Dir = repoRoot
+	cmd.Env = env
 	raw, err := cmd.Output()
 	if err != nil {
 		return out

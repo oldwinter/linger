@@ -729,31 +729,12 @@ func probeGitHubDigests(ctx context.Context, slugs []string, deps probeDeps) ([]
 	return digests, nil
 }
 
-var strippedReadOnlyGitEnvKeys = map[string]struct{}{
-	"GIT_EXTERNAL_DIFF":     {},
-	"GIT_CONFIG_PARAMETERS": {},
-	"GIT_CONFIG":            {},
-	"GIT_CONFIG_COUNT":      {},
-	"GIT_CONFIG_GLOBAL":     {},
-	"GIT_CONFIG_SYSTEM":     {},
-	"GIT_CONFIG_NOSYSTEM":   {},
-	"GIT_DIR":               {},
-	"GIT_WORK_TREE":         {},
-	"GIT_COMMON_DIR":        {},
-	"GIT_INDEX_FILE":        {},
-	"GIT_SSH_COMMAND":       {},
-	"GIT_PAGER":             {},
-	"GIT_ASKPASS":           {},
-	"GIT_EXEC_PATH":         {},
-	"GIT_TEMPLATE_DIR":      {},
-}
-
 func sanitizedReadOnlyCommandEnv() []string {
 	raw := os.Environ()
 	env := make([]string, 0, len(raw)+9)
 	for _, entry := range raw {
 		key, _, _ := strings.Cut(entry, "=")
-		if _, strip := strippedReadOnlyGitEnvKeys[strings.ToUpper(key)]; strip {
+		if strings.HasPrefix(strings.ToUpper(key), "GIT_") {
 			continue
 		}
 		env = append(env, entry)

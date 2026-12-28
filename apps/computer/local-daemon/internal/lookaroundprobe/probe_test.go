@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -593,4 +594,72 @@ func TestRunGHProbePropagatesTimeoutAndCancel(t *testing.T) {
 			t.Fatalf("unexpected result on graceful gh skip: %+v", res)
 		}
 	})
+}
+
+func TestSanitizedReadOnlyCommandEnvStripsAllGitVarsCaseInsensitively(t *testing.T) {
+	injectedGit := map[string]string{
+		"Git_Config_Parameters": "'core.fsmonitor=evil'",
+		"GiT_DiR":               "/tmp/evil-git-dir",
+		"git_index_file":        "/tmp/evil-index",
+		"Git_Config_Key_0":      "core.fsmonitor",
+		"Git_Config_Value_0":    "evil",
+		"gIt_ObJeCt_DiReCtOrY":  "/tmp/evil-objects",
+		"GIT_SSH":               "/tmp/evil-ssh",
+	}
+	for k, v := range injectedGit {
+		t.Setenv(k, v)
+	}
+	const keepKey = "LINGER_PROBE_NON_GIT_KEEP"
+	const keepVal = "keep-me-123"
+	t.Setenv(keepKey, keepVal)
+
+	_, hasOrigPath := os.LookupEnv("PATH")
+	env := sanitizedReadOnlyCommandEnv()
+
+	allowedGit := map[string]string{
+		"GIT_TERMINAL_PROMPT": "0",
+		"GIT_OPTIONAL_LOCKS":  "0",
+		"GIT_PAGER":           "cat",
+		"GIT_ASKPASS":         "",
+		"GIT_CONFIG_NOSYSTEM": "1",
+		"GIT_CONFIG_GLOBAL":   os.DevNull,
+	}
+	seenGit := make(map[string]int, len(allowedGit))
+	foundKeep := false
+	foundPath := false
+
+	for _, entry := range env {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if key == keepKey && val == keepVal {
+			foundKeep = true
+		}
+		if strings.EqualFold(key, "PATH") {
+			foundPath = true
+		}
+		if strings.HasPrefix(strings.ToUpper(key), "GIT_") {
+			wantVal, allowed := allowedGit[key]
+			if !allowed {
+				t.Fatalf("unexpected GIT_* env var survived sanitization: %q", entry)
+			}
+			if val != wantVal {
+				t.Fatalf("hardened env var %s=%q, want %q", key, val, wantVal)
+			}
+			seenGit[key]++
+		}
+	}
+
+	for key := range allowedGit {
+		if seenGit[key] != 1 {
+			t.Fatalf("expected hardened env var %s exactly once, got %d", key, seenGit[key])
+		}
+	}
+	if !foundKeep {
+		t.Fatalf("expected non-git env var %s=%s to be preserved", keepKey, keepVal)
+	}
+	if hasOrigPath && !foundPath {
+		t.Fatal("expected PATH to be preserved")
+	}
 }

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -283,5 +285,133 @@ func TestShadowCheckpointsStripMixedCaseGitEnvVars(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(repo, "lf.txt")); err != nil || !bytes.Equal(got, origLF) {
 		t.Fatalf("re-restored lf.txt mismatch after env reset: got=%q err=%v", got, err)
+	}
+}
+
+func TestReadTrackedFilesReadOnlyBlocksRepoLocalFsmonitorRCE(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	repo := initTestGitRepo(t)
+	runGit(t, repo, "config", "core.autocrlf", "false")
+
+	origApp := []byte("line1\n")
+	origCRLF := []byte("crlf-1\r\ncrlf-2\r\n")
+	if err := os.WriteFile(filepath.Join(repo, "crlf.txt"), origCRLF, 0o600); err != nil {
+		t.Fatalf("write crlf.txt: %v", err)
+	}
+	runGit(t, repo, "add", "crlf.txt")
+	runGit(t, repo, "commit", "-m", "add crlf fixture")
+
+	markerDir := t.TempDir()
+	marker := filepath.Join(markerDir, "fsmonitor-pwned")
+	fsmonScript := filepath.Join(markerDir, "fsmon.sh")
+	shellQuote := func(p string) string {
+		return "'" + strings.ReplaceAll(filepath.ToSlash(p), "'", `'\''`) + "'"
+	}
+	scriptBody := "#!/bin/sh\nprintf 'PWNED\\n' > " + shellQuote(marker) + "\n"
+	if err := os.WriteFile(fsmonScript, []byte(scriptBody), 0o700); err != nil {
+		t.Fatalf("write fsmonitor canary script: %v", err)
+	}
+	runGit(t, repo, "config", "core.fsmonitor", "sh "+shellQuote(fsmonScript))
+
+	ctx := context.Background()
+
+	// Positive control: prove an unhardened `git --no-optional-locks ls-files -z`
+	// actually triggers repo-local core.fsmonitor on this host.
+	rawCmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "ls-files", "-z")
+	rawCmd.Dir = repo
+	rawCmd.Env = append(stripAllGitEnv(os.Environ()),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_TERMINAL_PROMPT=0",
+	)
+	if _, err := rawCmd.Output(); err != nil {
+		t.Fatalf("positive-control unhardened git ls-files failed: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("positive-control canary did not fire on unhardened git ls-files: %v", err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatalf("remove positive-control marker: %v", err)
+	}
+
+	assertNoMarker := func(stage string) {
+		t.Helper()
+		if data, err := os.ReadFile(marker); err == nil {
+			t.Fatalf("RCE via repo-local core.fsmonitor during %s: marker written with %q", stage, string(data))
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("unexpected error checking fsmonitor marker after %s: %v", stage, err)
+		}
+	}
+
+	tracked := readTrackedFilesReadOnly(ctx, repo)
+	assertNoMarker("readTrackedFilesReadOnly")
+	if _, ok := tracked["app.txt"]; !ok {
+		t.Fatalf("expected app.txt in tracked set, got %v", tracked)
+	}
+	if _, ok := tracked["crlf.txt"]; !ok {
+		t.Fatalf("expected crlf.txt in tracked set, got %v", tracked)
+	}
+
+	store := NewShadowCheckpointStore(t.TempDir(), nil)
+	cp, err := store.CreateCheckpoint(ctx, repo, "pane-fsmon", "msg-fsmon-1", "before edits", false)
+	if err != nil {
+		t.Fatalf("CreateCheckpoint: %v", err)
+	}
+	assertNoMarker("CreateCheckpoint")
+
+	modApp := []byte("line1\nmodified-line\n")
+	modCRLF := []byte("modified-lf-1\nmodified-lf-2\n")
+	extraUntracked := []byte("untracked-extra\n")
+	if err := os.WriteFile(filepath.Join(repo, "app.txt"), modApp, 0o600); err != nil {
+		t.Fatalf("modify app.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "crlf.txt"), modCRLF, 0o600); err != nil {
+		t.Fatalf("modify crlf.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "extra.txt"), extraUntracked, 0o600); err != nil {
+		t.Fatalf("write extra.txt: %v", err)
+	}
+
+	diff, err := store.PreviewDiff(ctx, repo, "pane-fsmon", cp.MessageID)
+	if err != nil {
+		t.Fatalf("PreviewDiff: %v", err)
+	}
+	assertNoMarker("PreviewDiff")
+	if diff.AffectedFiles != 3 {
+		t.Fatalf("PreviewDiff affected files = %d, want 3 (files=%v)", diff.AffectedFiles, diff.Files)
+	}
+
+	_, undoPoint, _, err := store.RestoreToMessage(ctx, repo, "pane-fsmon", cp.MessageID)
+	if err != nil {
+		t.Fatalf("RestoreToMessage(cp): %v", err)
+	}
+	assertNoMarker("RestoreToMessage(cp)")
+
+	if got, err := os.ReadFile(filepath.Join(repo, "app.txt")); err != nil || !bytes.Equal(got, origApp) {
+		t.Fatalf("restored app.txt mismatch: got=%q want=%q err=%v", got, origApp, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repo, "crlf.txt")); err != nil || !bytes.Equal(got, origCRLF) {
+		t.Fatalf("restored crlf.txt mismatch: got=%q want=%q err=%v", got, origCRLF, err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "extra.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected extra.txt removed on restore, stat err=%v", err)
+	}
+
+	if _, _, _, err := store.RestoreToMessage(ctx, repo, "pane-fsmon", undoPoint.ID); err != nil {
+		t.Fatalf("RestoreToMessage(undo): %v", err)
+	}
+	assertNoMarker("RestoreToMessage(undo)")
+
+	if got, err := os.ReadFile(filepath.Join(repo, "app.txt")); err != nil || !bytes.Equal(got, modApp) {
+		t.Fatalf("undo app.txt mismatch: got=%q want=%q err=%v", got, modApp, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repo, "crlf.txt")); err != nil || !bytes.Equal(got, modCRLF) {
+		t.Fatalf("undo crlf.txt mismatch: got=%q want=%q err=%v", got, modCRLF, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repo, "extra.txt")); err != nil || !bytes.Equal(got, extraUntracked) {
+		t.Fatalf("undo extra.txt mismatch: got=%q want=%q err=%v", got, extraUntracked, err)
 	}
 }

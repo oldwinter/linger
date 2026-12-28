@@ -35,8 +35,12 @@ type Prepared struct {
 }
 
 // Prepare enumerates repo-local filter and diff drivers once for the target
-// worktree and globalArgs (such as --no-pager, --literal-pathspecs, and -C).
+// worktree and allowlisted globalArgs (--no-pager, --literal-pathspecs, and
+// -C <dir>), failing closed on any other global option or dangling -C.
 func Prepare(ctx context.Context, dir string, env, globalArgs []string) (*Prepared, error) {
+	if err := validateGlobalArgs(globalArgs); err != nil {
+		return nil, err
+	}
 	prefix := []string{
 		"--no-pager", "--no-optional-locks",
 		"-c", "core.fsmonitor=false",
@@ -118,23 +122,41 @@ func validateSubcommandArgs(subcommandArgs []string) (string, error) {
 	return sub, nil
 }
 
-// Args accepts only validated commands. Use the same environment and -C chain
-// for enumeration and execution, including worktree config and local includes.
-func Args(ctx context.Context, dir string, env, args []string) ([]string, error) {
+func consumeGlobalArgs(args []string) (int, error) {
 	i := 0
-globals:
 	for i < len(args) {
 		switch args[i] {
 		case "--no-pager", "--literal-pathspecs":
 			i++
 		case "-C":
 			if i+1 >= len(args) {
-				return nil, errors.New("missing -C directory")
+				return 0, errors.New("missing -C directory")
 			}
 			i += 2
 		default:
-			break globals
+			return i, nil
 		}
+	}
+	return i, nil
+}
+
+func validateGlobalArgs(globalArgs []string) error {
+	consumed, err := consumeGlobalArgs(globalArgs)
+	if err != nil {
+		return err
+	}
+	if consumed != len(globalArgs) {
+		return fmt.Errorf("unsupported read-only git global option %q", globalArgs[consumed])
+	}
+	return nil
+}
+
+// Args accepts only validated commands. Use the same environment and -C chain
+// for enumeration and execution, including worktree config and local includes.
+func Args(ctx context.Context, dir string, env, args []string) ([]string, error) {
+	i, err := consumeGlobalArgs(args)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := validateSubcommandArgs(args[i:]); err != nil {
 		return nil, err
