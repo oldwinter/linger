@@ -971,27 +971,81 @@ func TestAntigravityPublishesRedactedToolProgressForOpenCalls(t *testing.T) {
 	}
 }
 
-func failOnPrematureAgyEvent(t *testing.T, run *Run, ev Event, ok bool) {
-	t.Helper()
-	if !ok {
-		select {
-		case out, outOK := <-run.Outcome:
-			if !outOK {
-				t.Fatal("resumed run closed events and outcome prematurely before session resolved")
-			}
-			if out.Diagnostics.ExitCode != nil {
-				t.Fatalf("resumed run closed events prematurely before session resolved (exit_code=%d): outcome=%+v", *out.Diagnostics.ExitCode, out)
-			}
-			t.Fatalf("resumed run closed events prematurely before session resolved: outcome=%+v", out)
-		case <-time.After(5 * time.Second):
-			t.Fatal("resumed run closed events prematurely before session resolved and timed out waiting for outcome")
-		}
-	}
-	t.Fatalf("resumed run emitted premature event before session resolved: %+v", ev)
+type managedAgyRun struct {
+	t               *testing.T
+	run             *Run
+	cancel          context.CancelFunc
+	eventsClosed    bool
+	outcomeConsumed bool
 }
 
-func awaitAgyGateStartedBeforeSessionResolves(t *testing.T, gate string, run *Run, timeout time.Duration) {
+func startManagedAgyRun(t *testing.T, h agyHarness, prompt string, spec RunSpec) *managedAgyRun {
 	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	run, err := h.runtime.Start(ctx, prompt, spec)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	mr := &managedAgyRun{t: t, run: run, cancel: cancel}
+	// Registered after Start (and therefore after shortenForTest / t.TempDir) so
+	// Go's LIFO cleanup always cancels and reaps the fake subprocess before
+	// package globals like antigravityExitWait are restored.
+	t.Cleanup(mr.cleanup)
+	return mr
+}
+
+func (m *managedAgyRun) cleanup() {
+	m.cancel()
+	if m.outcomeConsumed {
+		return
+	}
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for !m.eventsClosed {
+		select {
+		case _, ok := <-m.run.Events:
+			if !ok {
+				m.eventsClosed = true
+			}
+		case <-timer.C:
+			m.t.Errorf("cleanup timed out draining Antigravity events")
+			return
+		}
+	}
+	select {
+	case <-m.run.Outcome:
+		m.outcomeConsumed = true
+	case <-timer.C:
+		m.t.Errorf("cleanup timed out waiting for Antigravity outcome")
+	}
+}
+
+func (m *managedAgyRun) failOnPrematureEvent(ev Event, ok bool) {
+	m.t.Helper()
+	if !ok {
+		m.eventsClosed = true
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case out, outOK := <-m.run.Outcome:
+			m.outcomeConsumed = true
+			if !outOK {
+				m.t.Fatal("resumed run closed events and outcome prematurely before session resolved")
+			}
+			if out.Diagnostics.ExitCode != nil {
+				m.t.Fatalf("resumed run closed events prematurely before session resolved (exit_code=%d): outcome=%+v", *out.Diagnostics.ExitCode, out)
+			}
+			m.t.Fatalf("resumed run closed events prematurely before session resolved: outcome=%+v", out)
+		case <-timer.C:
+			m.t.Fatal("resumed run closed events prematurely before session resolved and timed out waiting for outcome")
+		}
+	}
+	m.t.Fatalf("resumed run emitted premature event before session resolved: %+v", ev)
+}
+
+func (m *managedAgyRun) awaitGateStarted(gate string, timeout time.Duration) {
+	m.t.Helper()
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	ticker := time.NewTicker(5 * time.Millisecond)
@@ -1002,23 +1056,62 @@ func awaitAgyGateStartedBeforeSessionResolves(t *testing.T, gate string, run *Ru
 			return
 		}
 		select {
-		case ev, ok := <-run.Events:
-			failOnPrematureAgyEvent(t, run, ev, ok)
+		case ev, ok := <-m.run.Events:
+			m.failOnPrematureEvent(ev, ok)
 		case <-ticker.C:
 		case <-deadline.C:
-			t.Fatalf("timed out waiting for fake session gate %s", startedPath)
+			m.t.Fatalf("timed out waiting for fake session gate %s", startedPath)
 		}
 	}
 }
 
-func assertNoAgyEventBeforeSessionResolves(t *testing.T, run *Run, hold time.Duration) {
-	t.Helper()
+func (m *managedAgyRun) assertNoEvent(hold time.Duration) {
+	m.t.Helper()
 	timer := time.NewTimer(hold)
 	defer timer.Stop()
 	select {
-	case ev, ok := <-run.Events:
-		failOnPrematureAgyEvent(t, run, ev, ok)
+	case ev, ok := <-m.run.Events:
+		m.failOnPrematureEvent(ev, ok)
 	case <-timer.C:
+	}
+}
+
+func (m *managedAgyRun) assertNoPendingEvent() {
+	m.t.Helper()
+	select {
+	case ev, ok := <-m.run.Events:
+		m.failOnPrematureEvent(ev, ok)
+	default:
+	}
+}
+
+func (m *managedAgyRun) drain() ([]Event, Outcome) {
+	m.t.Helper()
+	var events []Event
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	for !m.eventsClosed {
+		select {
+		case event, ok := <-m.run.Events:
+			if !ok {
+				m.eventsClosed = true
+				break
+			}
+			events = append(events, event)
+		case <-timer.C:
+			m.t.Fatal("Antigravity run did not finish")
+		}
+	}
+	select {
+	case outcome, ok := <-m.run.Outcome:
+		m.outcomeConsumed = true
+		if !ok {
+			m.t.Fatal("outcome closed without a value")
+		}
+		return events, outcome
+	case <-timer.C:
+		m.t.Fatal("Antigravity run closed events without delivering outcome")
+		return nil, Outcome{}
 	}
 }
 
@@ -1026,16 +1119,11 @@ func TestAntigravityResumedRunDefersTurnStartedUntilSessionResolvesAndCancelsCle
 	shortenForTest(t, &antigravityExitWait, 100*time.Millisecond)
 	gate := filepath.Join(t.TempDir(), "load-hang.gate")
 	h := newAgyHarness(t, "load-hang", map[string]string{agyFakeGateEnv: gate})
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	run, err := h.runtime.Start(ctx, "again", RunSpec{Dir: h.dir, ResumeID: "earlier-session", ExposeTurnStarted: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	awaitAgyGateStartedBeforeSessionResolves(t, gate, run, 5*time.Second)
-	assertNoAgyEventBeforeSessionResolves(t, run, 150*time.Millisecond)
-	cancel()
-	events, outcome := drainAgy(t, run)
+	mr := startManagedAgyRun(t, h, "again", RunSpec{Dir: h.dir, ResumeID: "earlier-session", ExposeTurnStarted: true})
+	mr.awaitGateStarted(gate, 5*time.Second)
+	mr.assertNoEvent(150 * time.Millisecond)
+	mr.cancel()
+	events, outcome := mr.drain()
 	if len(events) != 0 || outcome.Status != statusAborted || !outcome.ExitConfirmed {
 		t.Fatalf("events=%+v outcome=%+v, want clean abort with zero premature turn-started events", events, outcome)
 	}
@@ -1066,16 +1154,11 @@ func TestAntigravityResumedRunLoadHangSurvivesSingleProcsAcrossLoadAndResume(t *
 				extra[agyFakeCapabilitiesEnv] = tc.capabilities
 			}
 			h := newAgyHarness(t, "load-hang", extra)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			run, err := h.runtime.Start(ctx, "again", RunSpec{Dir: h.dir, ResumeID: "earlier-session", ExposeTurnStarted: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			awaitAgyGateStartedBeforeSessionResolves(t, gate, run, 5*time.Second)
-			assertNoAgyEventBeforeSessionResolves(t, run, 150*time.Millisecond)
-			cancel()
-			events, outcome := drainAgy(t, run)
+			mr := startManagedAgyRun(t, h, "again", RunSpec{Dir: h.dir, ResumeID: "earlier-session", ExposeTurnStarted: true})
+			mr.awaitGateStarted(gate, 5*time.Second)
+			mr.assertNoEvent(150 * time.Millisecond)
+			mr.cancel()
+			events, outcome := mr.drain()
 			if len(events) != 0 || outcome.Status != statusAborted || !outcome.ExitConfirmed {
 				t.Fatalf("events=%+v outcome=%+v, want clean abort with zero premature turn-started events", events, outcome)
 			}
@@ -1109,17 +1192,20 @@ func TestAntigravityResumedRunEmitsTurnStartedOnlyAfterSessionResolves(t *testin
 				extra[agyFakeCapabilitiesEnv] = tc.capabilities
 			}
 			h := newAgyHarness(t, "load-gate", extra)
-			run, err := h.runtime.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "earlier-session", ExposeTurnStarted: true})
-			if err != nil {
+			mr := startManagedAgyRun(t, h, "again", RunSpec{Dir: h.dir, ResumeID: "earlier-session", ExposeTurnStarted: true})
+			mr.awaitGateStarted(gate, 5*time.Second)
+			mr.assertNoEvent(150 * time.Millisecond)
+			tmpGate := gate + ".tmp"
+			if err := os.WriteFile(tmpGate, []byte("go\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			awaitAgyGateStartedBeforeSessionResolves(t, gate, run, 5*time.Second)
-			assertNoAgyEventBeforeSessionResolves(t, run, 120*time.Millisecond)
+			mr.assertNoPendingEvent()
 			releasedAt := time.Now()
-			if err := os.WriteFile(gate, []byte("go"), 0o600); err != nil {
+			if err := os.Rename(tmpGate, gate); err != nil {
+				_ = os.Remove(tmpGate)
 				t.Fatal(err)
 			}
-			events, outcome := drainAgy(t, run)
+			events, outcome := mr.drain()
 			if outcome.Status != statusCompleted || outcome.SessionID != "earlier-session" || outcome.Output != "Found a.txt" || !outcome.ExitConfirmed {
 				t.Fatalf("outcome=%+v, want completed resumed run on earlier-session", outcome)
 			}

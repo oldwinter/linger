@@ -120,16 +120,26 @@ func agyFakeSignalGateStarted(gate string) error {
 	if err := os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, gate+".started")
+	if err := os.Rename(tmp, gate+".started"); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
-func (f *agyFakeProcess) waitForGate(gate string) bool {
+func (f *agyFakeProcess) signalGateOrFail(id json.RawMessage, gate string) bool {
+	if err := agyFakeSignalGateStarted(gate); err != nil {
+		msg := fmt.Sprintf("write gate started marker: %v", err)
+		fmt.Fprintln(os.Stderr, msg)
+		f.fail(id, -32603, msg)
+		return false
+	}
+	return true
+}
+
+func (f *agyFakeProcess) waitForGateFile(gate string) bool {
 	if gate == "" {
 		return true
-	}
-	if err := agyFakeSignalGateStarted(gate); err != nil {
-		fmt.Fprintf(os.Stderr, "write gate started marker: %v\n", err)
-		return false
 	}
 	for {
 		if _, err := os.Stat(gate); err == nil {
@@ -141,6 +151,11 @@ func (f *agyFakeProcess) waitForGate(gate string) bool {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+}
+
+func (f *agyFakeProcess) emitSessionReplay(sessionID string) {
+	f.update(sessionID, map[string]any{"sessionUpdate": "user_message_chunk", "content": map[string]any{"type": "text", "text": "earlier prompt"}})
+	f.update(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "earlier reply"}})
 }
 
 func (f *agyFakeProcess) send(value any) {
@@ -590,22 +605,24 @@ func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[st
 				return
 			}
 			if f.mode == "load-hang" {
-				if err := agyFakeSignalGateStarted(os.Getenv(agyFakeGateEnv)); err != nil {
-					fmt.Fprintf(os.Stderr, "write gate started marker: %v\n", err)
-					os.Exit(1)
-				}
-				agyFakeHangForever()
-			}
-			if f.mode == "load-gate" {
-				if !f.waitForGate(os.Getenv(agyFakeGateEnv)) {
+				if !f.signalGateOrFail(id, os.Getenv(agyFakeGateEnv)) {
 					return
 				}
+				agyFakeHangForever()
 			}
 			// Loading replays the stored conversation before answering; an
 			// id Antigravity never stored loads with nothing to replay.
 			if f.mode != "unknown-session" {
-				f.update(sessionID, map[string]any{"sessionUpdate": "user_message_chunk", "content": map[string]any{"type": "text", "text": "earlier prompt"}})
-				f.update(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "earlier reply"}})
+				f.emitSessionReplay(sessionID)
+			}
+			if f.mode == "load-gate" {
+				gate := os.Getenv(agyFakeGateEnv)
+				if !f.signalGateOrFail(id, gate) {
+					return
+				}
+				if !f.waitForGateFile(gate) {
+					return
+				}
 			}
 		}
 		if method == "session/resume" {
@@ -627,13 +644,17 @@ func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[st
 				f.failWithData(id, -32603, "Failed to read session "+sessionID, map[string]any{"statusCode": 403, "code": "unauthorized"})
 				return
 			case "load-hang":
-				if err := agyFakeSignalGateStarted(os.Getenv(agyFakeGateEnv)); err != nil {
-					fmt.Fprintf(os.Stderr, "write gate started marker: %v\n", err)
-					os.Exit(1)
+				if !f.signalGateOrFail(id, os.Getenv(agyFakeGateEnv)) {
+					return
 				}
 				agyFakeHangForever()
 			case "load-gate":
-				if !f.waitForGate(os.Getenv(agyFakeGateEnv)) {
+				f.emitSessionReplay(sessionID)
+				gate := os.Getenv(agyFakeGateEnv)
+				if !f.signalGateOrFail(id, gate) {
+					return
+				}
+				if !f.waitForGateFile(gate) {
 					return
 				}
 			}
