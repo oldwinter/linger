@@ -468,4 +468,146 @@ describe("system-monitor chaos resilience (#593)", () => {
       container.querySelector("[data-bandwidth-estimated]"),
     ).toHaveTextContent("est.");
   });
+
+  it("coerces malformed nested objects and NaN values across normalized and direct telemetry renders", () => {
+    const malformedPayloads: readonly unknown[] = [
+      { inference: { loaded_models: [{ id: "a", name: {} }] } },
+      {
+        inference: {
+          loaded_models: [
+            {
+              id: "a",
+              engine: "omlx",
+              memory_guard_mode: {},
+              memory_pressure_level: {},
+            },
+          ],
+        },
+      },
+      {
+        inference: {
+          requests: [{ id: "r", client: {}, model_name: {}, stage: {} }],
+        },
+      },
+      {
+        events: [
+          {
+            id: "e",
+            kind: {},
+            model_id: {},
+            severity: "warn",
+            subsystem: {},
+            summary: {},
+          },
+        ],
+      },
+      {
+        inference: {
+          loaded_models: [
+            {
+              id: "a",
+              slots: 2,
+              active_slots: Number.NaN,
+              vram_bytes: Number.NaN,
+            },
+          ],
+        },
+      },
+    ];
+
+    for (const raw of malformedPayloads) {
+      const normalized = normalizeSystemTelemetrySnapshot(raw);
+      const { container: normContainer } = render(
+        <MagpieCockpit snapshot={normalized} />,
+      );
+      expect(
+        normContainer.querySelector('[data-cockpit="magpie"]'),
+      ).not.toBeNull();
+      expect(normContainer.textContent).not.toContain("NaN");
+      expect(normContainer.textContent).not.toContain("[object Object]");
+      cleanup();
+
+      // Direct render bypassing the normalizer must also stay safe.
+      const { container: rawContainer } = render(
+        <MagpieCockpit snapshot={raw as SystemTelemetrySnapshot} />,
+      );
+      expect(
+        rawContainer.querySelector('[data-cockpit="magpie"]'),
+      ).not.toBeNull();
+      expect(rawContainer.textContent).not.toContain("NaN");
+      expect(rawContainer.textContent).not.toContain("[object Object]");
+      cleanup();
+    }
+
+    // ModelPerfComparisonPanel must not throw on non-string model names or engines.
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", systemTelemetryPerfRollupPath, () => ({
+      computer_id: "comp-1",
+      models: [
+        {
+          decode_tok_s_p50: 40,
+          engine: {},
+          model_id: "a",
+          prefill_tok_s_p50: 100,
+          request_count: 1,
+        },
+        {
+          decode_tok_s_p50: 40,
+          engine: "omlx",
+          model_id: "b",
+          prefill_tok_s_p50: 100,
+          request_count: 1,
+        },
+      ],
+      online: true,
+      supported: true,
+      window: "7d",
+    }));
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const malformedInference = makeInference({
+      loaded_models: [
+        {
+          active_slots: Number.NaN,
+          context_window: 32_768,
+          engine: {} as never,
+          id: "a",
+          name: {} as never,
+          quant: {} as never,
+          slots: 2,
+          status: "serving",
+          vram_bytes: Number.NaN,
+          warm_decode_tok_s: 30,
+        },
+        {
+          active_slots: 1,
+          context_window: 32_768,
+          engine: "omlx",
+          id: "b",
+          name: "Model B",
+          quant: "4bit",
+          slots: 2,
+          status: "serving",
+          vram_bytes: 4 * GiB,
+          warm_decode_tok_s: 30,
+        },
+      ],
+    });
+    const { container: perfContainer } = render(
+      <QueryClientProvider client={qc}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ModelPerfComparisonPanel
+            client={runtime.client}
+            computerId="comp-1"
+            hardware={makeSnapshot(malformedInference, "healthy").hardware}
+            inference={malformedInference}
+            tenantId="tenant-1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    expect(perfContainer.textContent).not.toContain("NaN");
+    expect(perfContainer.textContent).not.toContain("[object Object]");
+  });
 });

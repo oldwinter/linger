@@ -12,6 +12,9 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
+  asNonEmptyString,
+  asRecord,
+  asString,
   clampPct,
   finiteNumber,
   formatDurationCompact,
@@ -427,7 +430,7 @@ function VerboseHardwareDetails({
   const cpuClusters = Array.isArray(hardware?.cpu?.clusters)
     ? hardware.cpu.clusters.filter(
         (cluster): cluster is NonNullable<typeof cluster> =>
-          Boolean(cluster && typeof cluster === "object"),
+          asRecord(cluster) !== null,
       )
     : [];
   const cpuLoadAvg = Array.isArray(hardware?.cpu?.load_avg)
@@ -439,7 +442,7 @@ function VerboseHardwareDetails({
   const loadedModels = Array.isArray(inference?.loaded_models)
     ? inference.loaded_models.filter(
         (model): model is SystemTelemetryLoadedModel =>
-          Boolean(model && typeof model === "object"),
+          asRecord(model) !== null,
       )
     : [];
 
@@ -456,24 +459,28 @@ function VerboseHardwareDetails({
                 {t(m.cpuLoadAvg, {
                   values: cpuLoadAvg
                     .map((value) => value.toFixed(2))
-                    .join(" · "),
+                    .join(" \u00b7 "),
                 })}
               </span>
             ) : null}
           </div>
           <div className="space-y-1.5">
-            {cpuClusters.map((cluster) => {
+            {cpuClusters.map((cluster, index) => {
+              const clusterId =
+                asNonEmptyString(cluster.id) ?? `cluster-${index}`;
+              const clusterName = asString(cluster.name);
+              const clusterCores = finiteNumber(cluster.cores) ?? 0;
               const clusterFreq = finiteNumber(cluster.freq_ghz);
               const clusterLoad = finiteNumber(cluster.load_pct);
               return (
                 <div
                   className="grid grid-cols-[1fr_4.5rem_3rem] items-center gap-2 text-[11px] tabular-nums"
-                  key={cluster.id}
+                  key={clusterId}
                 >
                   <span className="truncate text-muted-foreground">
                     {t(m.cpuClusterCores, {
-                      cores: cluster.cores,
-                      name: cluster.name,
+                      cores: clusterCores,
+                      name: clusterName,
                     })}
                   </span>
                   <span className="font-mono text-right text-muted-foreground">
@@ -563,9 +570,9 @@ function VerboseHardwareDetails({
         </div>
         {loadedModels.length > 0 ? (
           <div className="space-y-2.5">
-            {loadedModels.map((model) => (
+            {loadedModels.map((model, index) => (
               <LoadedModelRuntimeCard
-                key={model.id}
+                key={asNonEmptyString(model.id) ?? `model-${index}`}
                 language={language}
                 model={model}
               />
@@ -584,23 +591,24 @@ function VerboseHardwareDetails({
 function hasOmlxTelemetry(model: SystemTelemetryLoadedModel): boolean {
   return (
     model.engine === "omlx" ||
-    model.hot_cache_used_bytes != null ||
-    model.paged_ssd_cache_used_bytes != null ||
-    model.cache_efficiency != null ||
-    model.ane_prefill_available != null ||
-    model.custom_kernels_total != null ||
-    model.waiting_requests != null ||
-    model.prefilling_requests != null ||
-    model.generating_requests != null ||
-    model.stalled != null ||
-    model.memory_guard_mode != null
+    finiteNumber(model.hot_cache_used_bytes) != null ||
+    finiteNumber(model.paged_ssd_cache_used_bytes) != null ||
+    finiteNumber(model.cache_efficiency) != null ||
+    typeof model.ane_prefill_available === "boolean" ||
+    finiteNumber(model.custom_kernels_total) != null ||
+    finiteNumber(model.waiting_requests) != null ||
+    finiteNumber(model.prefilling_requests) != null ||
+    finiteNumber(model.generating_requests) != null ||
+    typeof model.stalled === "boolean" ||
+    asNonEmptyString(model.memory_guard_mode) != null ||
+    asNonEmptyString(model.memory_pressure_level) != null
   );
 }
 
 function pressureLevelTone(
   level: string | null | undefined,
 ): "danger" | "neutral" | "warning" {
-  const normalized = (level ?? "").toLowerCase();
+  const normalized = typeof level === "string" ? level.toLowerCase() : "";
   if (normalized === "critical" || normalized === "high") return "danger";
   if (normalized === "warning" || normalized === "warn") return "warning";
   return "neutral";
@@ -615,6 +623,13 @@ function LoadedModelRuntimeCard({
 }) {
   const { t } = useTranslation();
   const showOmlx = hasOmlxTelemetry(model);
+  const modelId = asString(model.id);
+  const modelName = asString(model.name);
+  const modelEngine = asString(model.engine);
+  const modelQuant = asString(model.quant);
+  const slotsTotal = finiteNumber(model.slots) ?? 0;
+  const activeSlots = finiteNumber(model.active_slots) ?? 0;
+  const keepAliveRemainingSec = finiteNumber(model.keep_alive_remaining_sec);
   const trainedCtx = finiteNumber(model.trained_context_tokens) ?? 0;
   const activeCtx = finiteNumber(model.context_window) ?? 0;
   const ctxRatioPct =
@@ -652,9 +667,17 @@ function LoadedModelRuntimeCard({
 
   const avgPrefillTps = finiteNumber(model.avg_prefill_tps);
   const avgGenerationTps = finiteNumber(model.avg_generation_tps);
+  const customKernelsAvailable =
+    finiteNumber(model.custom_kernels_available) ?? 0;
   const customKernelsTotal = finiteNumber(model.custom_kernels_total);
+  const preflightRejections = finiteNumber(model.preflight_rejections) ?? 0;
   const oldestActiveSeconds = finiteNumber(model.oldest_active_seconds);
   const memoryGuardGb = finiteNumber(model.memory_guard_gb);
+  const memoryGuardMode = asNonEmptyString(model.memory_guard_mode);
+  const memoryPressureLevel = asNonEmptyString(model.memory_pressure_level);
+  const anePrefillAvailable = model.ane_prefill_available === true;
+  const nativeKernelActive = model.native_kernel_active === true;
+  const isStalled = model.stalled === true;
 
   const hasQueueStages =
     finiteNumber(model.waiting_requests) != null ||
@@ -670,30 +693,30 @@ function LoadedModelRuntimeCard({
   return (
     <div
       className="space-y-2 rounded-lg border border-border/70 bg-card/60 p-2.5 text-[11px] tabular-nums"
-      data-loaded-model={model.id}
+      data-loaded-model={modelId}
     >
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <div className="min-w-0 break-words">
-          <span className="font-medium text-foreground">{model.name}</span>{" "}
+          <span className="font-medium text-foreground">{modelName}</span>{" "}
           <span className="text-muted-foreground">
-            ({model.engine}
-            {model.quant ? ` · ${model.quant}` : ""})
+            ({modelEngine}
+            {modelQuant ? ` \u00b7 ${modelQuant}` : ""})
           </span>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2 font-mono text-muted-foreground">
           <span>{formatGiB(model.vram_bytes, language)}</span>
-          {model.slots > 0 ? (
+          {slotsTotal > 0 ? (
             <span>
               {t(m.modelSlotsSummary, {
-                active: model.active_slots,
-                total: model.slots,
+                active: activeSlots,
+                total: slotsTotal,
               })}
             </span>
           ) : null}
-          {model.keep_alive_remaining_sec != null ? (
+          {keepAliveRemainingSec != null ? (
             <span className="inline-flex items-center gap-0.5 text-foreground">
               <Icon icon={Timer01Icon} size={11} />
-              {formatDurationCompact(model.keep_alive_remaining_sec)}
+              {formatDurationCompact(keepAliveRemainingSec)}
             </span>
           ) : null}
         </div>
@@ -703,7 +726,7 @@ function LoadedModelRuntimeCard({
         <div className="space-y-1">
           <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] text-muted-foreground">
             {ctxRatioPct != null ? (
-              <span data-context-gauge={model.id}>
+              <span data-context-gauge={modelId}>
                 {t(m.modelContextGauge, {
                   active: formatTokenCapacity(activeCtx),
                   trained: formatTokenCapacity(trainedCtx),
@@ -746,7 +769,7 @@ function LoadedModelRuntimeCard({
       {showOmlx ? (
         <div
           className="space-y-2 border-t border-border/60 pt-2"
-          data-omlx-telemetry={model.id}
+          data-omlx-telemetry={modelId}
         >
           {hotUsed != null || ssdUsed != null ? (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -814,31 +837,29 @@ function LoadedModelRuntimeCard({
               {hasThroughput ? (
                 <span className="font-mono">
                   {t(m.omlxAvgThroughput, {
-                    gen: formatRate(model.avg_generation_tps ?? 0, language),
-                    prefill: formatRate(model.avg_prefill_tps ?? 0, language),
+                    gen: formatRate(avgGenerationTps ?? 0, language),
+                    prefill: formatRate(avgPrefillTps ?? 0, language),
                   })}
                 </span>
               ) : null}
             </div>
           ) : null}
 
-          {hasQueueStages ||
-          (model.preflight_rejections ?? 0) > 0 ||
-          model.stalled ? (
+          {hasQueueStages || preflightRejections > 0 || isStalled ? (
             <div className="flex flex-wrap items-center justify-between gap-1.5">
               {hasQueueStages ? (
                 <span className="font-mono text-[10.5px] text-muted-foreground">
                   {t(m.omlxQueueStages, {
                     generating: formatInteger(
-                      model.generating_requests ?? 0,
+                      finiteNumber(model.generating_requests) ?? 0,
                       language,
                     ),
                     prefilling: formatInteger(
-                      model.prefilling_requests ?? 0,
+                      finiteNumber(model.prefilling_requests) ?? 0,
                       language,
                     ),
                     waiting: formatInteger(
-                      model.waiting_requests ?? 0,
+                      finiteNumber(model.waiting_requests) ?? 0,
                       language,
                     ),
                   })}
@@ -847,17 +868,14 @@ function LoadedModelRuntimeCard({
                 <span />
               )}
               <div className="flex flex-wrap items-center gap-1.5">
-                {(model.preflight_rejections ?? 0) > 0 ? (
+                {preflightRejections > 0 ? (
                   <StatusPill tone="warning">
                     {t(m.omlxPreflightRejections, {
-                      count: formatInteger(
-                        model.preflight_rejections ?? 0,
-                        language,
-                      ),
+                      count: formatInteger(preflightRejections, language),
                     })}
                   </StatusPill>
                 ) : null}
-                {model.stalled ? (
+                {isStalled ? (
                   <StatusPill tone="danger">
                     {oldestActiveSeconds != null && oldestActiveSeconds > 0
                       ? t(m.omlxStalledSeconds, {
@@ -873,13 +891,13 @@ function LoadedModelRuntimeCard({
             </div>
           ) : null}
 
-          {model.ane_prefill_available ||
+          {anePrefillAvailable ||
           hasCustomKernels ||
-          model.native_kernel_active ||
-          model.memory_guard_mode ||
-          model.memory_pressure_level ? (
+          nativeKernelActive ||
+          memoryGuardMode !== null ||
+          memoryPressureLevel !== null ? (
             <div className="flex flex-wrap items-center gap-1.5">
-              {model.ane_prefill_available ? (
+              {anePrefillAvailable ? (
                 <span className="town-badge town-badge-neutral">
                   {t(m.omlxAnePrefillBadge)}
                 </span>
@@ -887,40 +905,32 @@ function LoadedModelRuntimeCard({
               {hasCustomKernels ? (
                 <span className="town-badge town-badge-neutral font-mono">
                   {t(m.omlxCustomKernelsBadge, {
-                    available: formatInteger(
-                      model.custom_kernels_available ?? 0,
-                      language,
-                    ),
-                    total: formatInteger(
-                      model.custom_kernels_total ?? 0,
-                      language,
-                    ),
+                    available: formatInteger(customKernelsAvailable, language),
+                    total: formatInteger(customKernelsTotal, language),
                   })}
                 </span>
-              ) : model.native_kernel_active ? (
+              ) : nativeKernelActive ? (
                 <span className="town-badge town-badge-neutral">
                   {t(m.omlxNativeKernelsBadge)}
                 </span>
               ) : null}
-              {model.memory_guard_mode ? (
+              {memoryGuardMode ? (
                 <span className="town-badge town-badge-neutral font-mono">
                   {memoryGuardGb != null && memoryGuardGb > 0
                     ? t(m.omlxMemoryGuardBadge, {
                         gb: memoryGuardGb.toFixed(1),
-                        mode: model.memory_guard_mode,
+                        mode: memoryGuardMode,
                       })
                     : t(m.omlxMemoryGuardModeOnly, {
-                        mode: model.memory_guard_mode,
+                        mode: memoryGuardMode,
                       })}
                 </span>
               ) : null}
-              {model.memory_pressure_level &&
-              model.memory_pressure_level.toLowerCase() !== "normal" ? (
-                <StatusPill
-                  tone={pressureLevelTone(model.memory_pressure_level)}
-                >
+              {memoryPressureLevel &&
+              memoryPressureLevel.toLowerCase() !== "normal" ? (
+                <StatusPill tone={pressureLevelTone(memoryPressureLevel)}>
                   {t(m.omlxPressureBadge, {
-                    level: model.memory_pressure_level,
+                    level: memoryPressureLevel,
                   })}
                 </StatusPill>
               ) : null}

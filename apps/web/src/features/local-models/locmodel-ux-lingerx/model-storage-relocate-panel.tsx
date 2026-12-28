@@ -303,10 +303,16 @@ function RelocationView({
     if (!api?.cancelRelocateModels || cancelInFlightRef.current) return;
     cancelInFlightRef.current = true;
     try {
-      await api.cancelRelocateModels().catch(() => undefined);
-      void refresh();
+      await Promise.resolve(api.cancelRelocateModels());
+    } catch {
+      // Ignore transient cancel IPC failures; refresh reconciles phase.
     } finally {
       cancelInFlightRef.current = false;
+    }
+    try {
+      await refresh();
+    } catch {
+      // Ignore transient refresh failures after cancel attempt.
     }
   }, [api, refresh]);
 

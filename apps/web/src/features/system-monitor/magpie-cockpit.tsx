@@ -23,6 +23,8 @@ import { MemoryPoolPanel } from "./memory-pool-panel";
 import { ModelPerfComparisonPanel } from "./model-perf-comparison-panel";
 import { SiliconInspectorPanel } from "./silicon-inspector-panel";
 import {
+  asNonEmptyString,
+  asRecord,
   finiteNumber,
   formatInteger,
   formatMs,
@@ -166,8 +168,7 @@ export function MagpieCockpit({
   const deferredCount = finiteNumber(inference?.requests_deferred) ?? 0;
   const loadedModels = Array.isArray(inference?.loaded_models)
     ? inference.loaded_models.filter(
-        (model): model is NonNullable<typeof model> =>
-          Boolean(model && typeof model === "object"),
+        (model): model is NonNullable<typeof model> => asRecord(model) !== null,
       )
     : [];
   const stalledModel = loadedModels.find((model) => model.stalled === true);
@@ -177,12 +178,12 @@ export function MagpieCockpit({
   )
     ? snapshot.history.filter(
         (sample): sample is SystemTelemetryHistorySample =>
-          Boolean(sample && typeof sample === "object"),
+          asRecord(sample) !== null,
       )
     : [];
   const events = Array.isArray(snapshot?.events)
-    ? snapshot.events.filter((ev): ev is NonNullable<typeof ev> =>
-        Boolean(ev && typeof ev === "object"),
+    ? snapshot.events.filter(
+        (ev): ev is NonNullable<typeof ev> => asRecord(ev) !== null,
       )
     : [];
 
@@ -393,7 +394,9 @@ export function MagpieCockpit({
                       "font-medium",
                       bottleneckTone(bottleneck?.severity),
                     )}
-                    data-bottleneck-kind={bottleneck?.kind ?? "unknown"}
+                    data-bottleneck-kind={
+                      asNonEmptyString(bottleneck?.kind) ?? "unknown"
+                    }
                   >
                     {bottleneckLabel(bottleneck?.kind)}
                   </span>

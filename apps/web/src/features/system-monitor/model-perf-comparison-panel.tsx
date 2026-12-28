@@ -7,6 +7,9 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
+  asNonEmptyString,
+  asRecord,
+  asString,
   finiteNumber,
   formatInteger,
   formatMs,
@@ -77,20 +80,21 @@ function isKnownLocalEngine(engine: string | null | undefined): boolean {
 }
 
 function formatPerfEngineBadge(row: ComparisonModelRow, t: Translate): string {
-  const normalized = normalizeEngineToken(row.engine);
+  const rawEngine = asString(row.engine).trim();
+  const normalized = normalizeEngineToken(rawEngine);
   if (row.executionTier === "local") {
     if (Object.hasOwn(LOCAL_ENGINE_DISPLAY, normalized)) {
       return LOCAL_ENGINE_DISPLAY[normalized]!;
     }
     if (normalized && normalized !== "local") {
-      return row.engine.trim();
+      return rawEngine;
     }
     return t(m.perfLocalBadge);
   }
   if (GENERIC_PROXY_ENGINES.has(normalized)) {
     return t(m.perfCloudProxyBadge);
   }
-  return t(m.perfCloudProviderBadge, { provider: row.engine.trim() });
+  return t(m.perfCloudProviderBadge, { provider: rawEngine });
 }
 
 interface ComparisonModelRow {
@@ -142,16 +146,22 @@ export function ModelPerfComparisonPanel({
   const rows = useMemo<readonly ComparisonModelRow[]>(() => {
     const byId = new Map<string, ComparisonModelRow>();
     const loadedModels = Array.isArray(loadedModelsInput)
-      ? loadedModelsInput.filter((model): model is NonNullable<typeof model> =>
-          Boolean(model && typeof model.id === "string"),
+      ? loadedModelsInput.filter(
+          (model): model is NonNullable<typeof model> =>
+            asRecord(model) !== null &&
+            typeof model.id === "string" &&
+            model.id.length > 0,
         )
       : [];
     const loadedById = new Map(loadedModels.map((model) => [model.id, model]));
     const rollupModels: readonly LocalModelPerfRollup[] = Array.isArray(
       rollupQuery.data?.models,
     )
-      ? rollupQuery.data.models.filter((item): item is LocalModelPerfRollup =>
-          Boolean(item && typeof item.model_id === "string"),
+      ? rollupQuery.data.models.filter(
+          (item): item is LocalModelPerfRollup =>
+            asRecord(item) !== null &&
+            typeof item.model_id === "string" &&
+            item.model_id.length > 0,
         )
       : [];
 
@@ -171,16 +181,19 @@ export function ModelPerfComparisonPanel({
           ? Math.round((cachedTokens / promptTokens) * 1000) / 10
           : null;
       const loadedMatch = loadedById.get(item.model_id);
-      const isLocal = Boolean(loadedMatch) || isKnownLocalEngine(item.engine);
+      const itemEngine = asString(item.engine);
+      const loadedEngine = asString(loadedMatch?.engine);
+      const loadedName = asNonEmptyString(loadedMatch?.name);
+      const isLocal = Boolean(loadedMatch) || isKnownLocalEngine(itemEngine);
       const resolvedEngine =
         isLocal &&
-        loadedMatch?.engine &&
-        (!item.engine || normalizeEngineToken(item.engine) === "local")
-          ? loadedMatch.engine
-          : item.engine || "";
+        loadedEngine &&
+        (!itemEngine || normalizeEngineToken(itemEngine) === "local")
+          ? loadedEngine
+          : itemEngine;
       byId.set(item.model_id, {
         id: item.model_id,
-        name: loadedMatch?.name || item.model_id,
+        name: loadedName ?? item.model_id,
         engine: resolvedEngine,
         executionTier: isLocal ? "local" : "proxy",
         prefillTokS: prefill,
@@ -198,6 +211,8 @@ export function ModelPerfComparisonPanel({
     }
 
     for (const model of loadedModels) {
+      const modelEngine = asString(model.engine);
+      const modelName = asNonEmptyString(model.name);
       const warmDecode =
         finiteNumber(model.avg_generation_tps) ??
         finiteNumber(model.warm_decode_tok_s) ??
@@ -211,13 +226,13 @@ export function ModelPerfComparisonPanel({
         byId.set(model.id, {
           ...existing,
           engine:
-            model.engine &&
+            modelEngine &&
             (!existing.engine ||
               normalizeEngineToken(existing.engine) === "local")
-              ? model.engine
+              ? modelEngine
               : existing.engine,
           executionTier: "local",
-          name: model.name || existing.name,
+          name: modelName ?? existing.name,
           decodeTokS:
             existing.decodeTokS > 0 ? existing.decodeTokS : warmDecode,
           prefillTokS:
@@ -226,8 +241,8 @@ export function ModelPerfComparisonPanel({
       } else if (warmDecode > 0 || warmPrefill > 0) {
         byId.set(model.id, {
           id: model.id,
-          name: model.name || model.id,
-          engine: model.engine || "",
+          name: modelName ?? model.id,
+          engine: modelEngine,
           executionTier: "local",
           prefillTokS: warmPrefill,
           decodeTokS: warmDecode,
@@ -243,7 +258,7 @@ export function ModelPerfComparisonPanel({
       (a, b) =>
         b.requestCount - a.requestCount ||
         b.decodeTokS - a.decodeTokS ||
-        a.name.localeCompare(b.name),
+        asString(a.name).localeCompare(asString(b.name)),
     );
   }, [loadedModelsInput, rollupQuery.data?.models]);
 

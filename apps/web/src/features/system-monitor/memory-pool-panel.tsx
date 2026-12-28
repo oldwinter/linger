@@ -249,7 +249,11 @@ export function MemoryPoolPanel({
   const [activeSegmentId, setActiveSegmentId] = useState<string>("weights");
 
   const memory = hardware?.memory;
-  const architecture = hardware?.architecture ?? "host";
+  const rawArch = hardware?.architecture;
+  const architecture: "uma" | "discrete" | "host" =
+    rawArch === "uma" || rawArch === "discrete" || rawArch === "host"
+      ? rawArch
+      : "host";
   const vramTotalBytes = finiteNumber(memory?.vram_total_bytes);
   const vramUsedBytes = finiteNumber(memory?.vram_used_bytes);
   const totalBytes = finiteNumber(memory?.total_bytes);
@@ -344,11 +348,18 @@ export function MemoryPoolPanel({
       : null;
 
   const pinnedRetrievalBytes = finiteNumber(memory?.pinned_retrieval_bytes);
+  const rawPinnedSource = memory?.pinned_retrieval_source;
+  const pinnedRetrievalSource =
+    rawPinnedSource === "measured" ||
+    rawPinnedSource === "estimated" ||
+    rawPinnedSource === "unavailable"
+      ? rawPinnedSource
+      : null;
   const pinnedRetrievalState =
-    memory?.pinned_retrieval_source === "unavailable"
+    pinnedRetrievalSource === "unavailable"
       ? "unavailable"
       : (pinnedRetrievalBytes ?? 0) > 0
-        ? (memory?.pinned_retrieval_source ?? "reserved")
+        ? (pinnedRetrievalSource ?? "reserved")
         : "none";
 
   return (

@@ -1252,4 +1252,68 @@ describe("UnifiedGatewayPage", () => {
     });
     await waitFor(() => expect(enter).toHaveBeenCalledTimes(1));
   });
+
+  it("preserves the gateway lifecycle lock across unmount and remount until the in-flight start settles", async () => {
+    for (const remountRunning of [false, true]) {
+      const api = createMockBridge({
+        status: sampleStatus({ running: false }),
+      });
+      let resolveStart!: (val: {
+        ok: true;
+        data: DesktopUnifiedGatewayStatus;
+      }) => void;
+      vi.mocked(api.start).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStart = resolve;
+          }),
+      );
+
+      const first = renderGatewayPage();
+      fireEvent.click(await screen.findByTestId("unified-gateway-start-btn"));
+      await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
+
+      // Simulate switching away from the Settings tab while start() is still pending.
+      first.unmount();
+      vi.mocked(api.getStatus).mockResolvedValue(
+        sampleStatus({ running: remountRunning }),
+      );
+      const second = renderGatewayPage({ queryClient: first.queryClient });
+
+      if (remountRunning) {
+        const stopBtn = await screen.findByTestId("unified-gateway-stop-btn");
+        expect(stopBtn).toHaveAttribute("aria-busy", "true");
+        fireEvent.click(stopBtn);
+        const confirmBtn = screen.getByRole("button", { name: "Stop gateway" });
+        expect(confirmBtn).toBeDisabled();
+        fireEvent.click(confirmBtn);
+      } else {
+        const startBtn = await screen.findByTestId("unified-gateway-start-btn");
+        expect(startBtn).toBeDisabled();
+        fireEvent.click(startBtn);
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(
+        vi.mocked(api.start).mock.calls.length +
+          vi.mocked(api.stop).mock.calls.length,
+      ).toBe(1);
+
+      // Once the original start settles, the cross-mount lock releases cleanly.
+      const finalStatus = sampleStatus({
+        running: true,
+        enabled: true,
+        boundPort: 23333,
+      });
+      vi.mocked(api.getStatus).mockResolvedValue(finalStatus);
+      resolveStart({ ok: true, data: finalStatus });
+
+      await waitFor(() =>
+        expect(
+          screen.getByTestId("unified-gateway-stop-btn"),
+        ).not.toHaveAttribute("aria-busy", "true"),
+      );
+      second.unmount();
+    }
+  });
 });

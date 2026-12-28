@@ -21,7 +21,15 @@ import {
   Wifi01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Link } from "react-router";
 
 import {
@@ -74,6 +82,76 @@ const MAX_PORT = 65535;
 const AUTO_HIDE_API_KEY_MS = 30_000;
 const EMPTY_MODELS: readonly DesktopUnifiedGatewayModelEntry[] = [];
 
+type GatewayLifecycleKind = "start" | "stop";
+
+interface GatewayLifecycleLockEntry {
+  kind: GatewayLifecycleKind | null;
+  token: symbol | null;
+  readonly listeners: Set<() => void>;
+}
+
+interface GatewayLifecycleMutationVars {
+  readonly lockTarget: object;
+  readonly token: symbol;
+}
+
+const gatewayLifecycleLocks = new WeakMap<object, GatewayLifecycleLockEntry>();
+
+function getGatewayLifecycleLockEntry(
+  target: object,
+): GatewayLifecycleLockEntry {
+  let entry = gatewayLifecycleLocks.get(target);
+  if (!entry) {
+    entry = { kind: null, token: null, listeners: new Set() };
+    gatewayLifecycleLocks.set(target, entry);
+  }
+  return entry;
+}
+
+function readGatewayLifecycleLock(target: object): GatewayLifecycleKind | null {
+  return gatewayLifecycleLocks.get(target)?.kind ?? null;
+}
+
+function acquireGatewayLifecycleLock(
+  target: object,
+  kind: GatewayLifecycleKind,
+): symbol | null {
+  const entry = getGatewayLifecycleLockEntry(target);
+  if (entry.token !== null) {
+    return null;
+  }
+  const token = Symbol(kind);
+  entry.kind = kind;
+  entry.token = token;
+  for (const listener of entry.listeners) {
+    listener();
+  }
+  return token;
+}
+
+function releaseGatewayLifecycleLock(target: object, token: symbol): void {
+  const entry = gatewayLifecycleLocks.get(target);
+  if (!entry || entry.token !== token) {
+    return;
+  }
+  entry.kind = null;
+  entry.token = null;
+  for (const listener of entry.listeners) {
+    listener();
+  }
+}
+
+function subscribeGatewayLifecycleLock(
+  target: object,
+  listener: () => void,
+): () => void {
+  const entry = getGatewayLifecycleLockEntry(target);
+  entry.listeners.add(listener);
+  return () => {
+    entry.listeners.delete(listener);
+  };
+}
+
 /** Settings › Unified Gateway: local OpenAI / Responses / Anthropic gateway control surface. */
 export function UnifiedGatewayPage() {
   const t = useT();
@@ -120,17 +198,32 @@ export function UnifiedGatewayPage() {
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
   const secretReqSeqRef = useRef(0);
-  const lifecycleInFlightRef = useRef(false);
+  const [localLifecycleFallback] = useState<object>(() => ({}));
   const configInFlightRef = useRef(false);
   const rotateKeyInFlightRef = useRef(false);
   const enteringGatewayModeRef = useRef(false);
+
+  // Key the cross-mount lifecycle lock by the desktop bridge (falling back to
+  // QueryClient, then a local object) so unmounting during an in-flight start
+  // or stop IPC cannot let a remounted tab fire an overlapping transition.
+  const lifecycleLockTarget: object =
+    bridge ?? queryClient ?? localLifecycleFallback;
+  const subscribeLifecycleLock = useCallback(
+    (onStoreChange: () => void) =>
+      subscribeGatewayLifecycleLock(lifecycleLockTarget, onStoreChange),
+    [lifecycleLockTarget],
+  );
+  const activeLifecycleKind = useSyncExternalStore(
+    subscribeLifecycleLock,
+    () => readGatewayLifecycleLock(lifecycleLockTarget),
+    () => null,
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       secretReqSeqRef.current += 1;
-      lifecycleInFlightRef.current = false;
       configInFlightRef.current = false;
       rotateKeyInFlightRef.current = false;
       enteringGatewayModeRef.current = false;
@@ -242,56 +335,93 @@ export function UnifiedGatewayPage() {
     return formatGatewayErrorCode(result.code, attemptedPort, fallback);
   }
 
-  function applyStatusResult(
+  function syncStatusCache(
     result: DesktopUnifiedGatewayResult<DesktopUnifiedGatewayStatus>,
-    attemptedPort?: number,
-  ): boolean {
+  ) {
     if (result.ok) {
-      setActionError(null);
       queryClient.setQueryData(unifiedGatewayKeys.status(), result.data);
       void queryClient.invalidateQueries({
         queryKey: unifiedGatewayKeys.models(),
       });
-      return true;
-    }
-    if (result.data) {
+    } else if (result.data) {
       queryClient.setQueryData(unifiedGatewayKeys.status(), result.data);
     }
-    setActionError(formatGatewayError(result, attemptedPort));
+  }
+
+  function applyStatusResult(
+    result: DesktopUnifiedGatewayResult<DesktopUnifiedGatewayStatus>,
+    attemptedPort?: number,
+  ): boolean {
+    syncStatusCache(result);
+    if (result.ok) {
+      if (mountedRef.current) {
+        setActionError(null);
+      }
+      return true;
+    }
+    if (mountedRef.current) {
+      setActionError(formatGatewayError(result, attemptedPort));
+    }
     return false;
   }
 
   const startMutation = useMutation({
-    mutationFn: async () => {
-      if (!bridge) throw new Error("Desktop bridge unavailable");
-      return bridge.start();
+    mutationFn: async ({ lockTarget, token }: GatewayLifecycleMutationVars) => {
+      try {
+        if (!bridge) throw new Error("Desktop bridge unavailable");
+        const res = await Promise.resolve(bridge.start());
+        syncStatusCache(res);
+        return res;
+      } finally {
+        releaseGatewayLifecycleLock(lockTarget, token);
+      }
     },
     onSuccess: (res) => {
-      applyStatusResult(res);
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        setActionError(null);
+      } else {
+        setActionError(formatGatewayError(res));
+      }
     },
     onError: () => {
-      setActionError(t(m.errorGeneric));
+      if (mountedRef.current) {
+        setActionError(t(m.errorGeneric));
+      }
     },
-    onSettled: () => {
-      lifecycleInFlightRef.current = false;
+    onSettled: (_data, _error, vars) => {
+      releaseGatewayLifecycleLock(vars.lockTarget, vars.token);
     },
   });
 
   const stopMutation = useMutation({
-    mutationFn: async () => {
-      if (!bridge) throw new Error("Desktop bridge unavailable");
-      return bridge.stop();
+    mutationFn: async ({ lockTarget, token }: GatewayLifecycleMutationVars) => {
+      try {
+        if (!bridge) throw new Error("Desktop bridge unavailable");
+        const res = await Promise.resolve(bridge.stop());
+        syncStatusCache(res);
+        return res;
+      } finally {
+        releaseGatewayLifecycleLock(lockTarget, token);
+      }
     },
     onSuccess: (res) => {
+      if (!mountedRef.current) return;
       setConfirmStopOpen(false);
-      applyStatusResult(res);
+      if (res.ok) {
+        setActionError(null);
+      } else {
+        setActionError(formatGatewayError(res));
+      }
     },
     onError: () => {
-      setConfirmStopOpen(false);
-      setActionError(t(m.errorGeneric));
+      if (mountedRef.current) {
+        setConfirmStopOpen(false);
+        setActionError(t(m.errorGeneric));
+      }
     },
-    onSettled: () => {
-      lifecycleInFlightRef.current = false;
+    onSettled: (_data, _error, vars) => {
+      releaseGatewayLifecycleLock(vars.lockTarget, vars.token);
     },
   });
 
@@ -503,35 +633,43 @@ export function UnifiedGatewayPage() {
 
   function handleStartGateway() {
     if (
-      lifecycleInFlightRef.current ||
       startMutation.isPending ||
       stopMutation.isPending ||
-      !status?.daemonReachable
+      !status?.daemonReachable ||
+      readGatewayLifecycleLock(lifecycleLockTarget) !== null
     ) {
       return;
     }
-    lifecycleInFlightRef.current = true;
+    const lockTarget = lifecycleLockTarget;
+    const token = acquireGatewayLifecycleLock(lockTarget, "start");
+    if (!token) {
+      return;
+    }
     try {
-      startMutation.mutate();
+      startMutation.mutate({ lockTarget, token });
     } catch (err) {
-      lifecycleInFlightRef.current = false;
+      releaseGatewayLifecycleLock(lockTarget, token);
       throw err;
     }
   }
 
   function handleStopGateway() {
     if (
-      lifecycleInFlightRef.current ||
       startMutation.isPending ||
-      stopMutation.isPending
+      stopMutation.isPending ||
+      readGatewayLifecycleLock(lifecycleLockTarget) !== null
     ) {
       return;
     }
-    lifecycleInFlightRef.current = true;
+    const lockTarget = lifecycleLockTarget;
+    const token = acquireGatewayLifecycleLock(lockTarget, "stop");
+    if (!token) {
+      return;
+    }
     try {
-      stopMutation.mutate();
+      stopMutation.mutate({ lockTarget, token });
     } catch (err) {
-      lifecycleInFlightRef.current = false;
+      releaseGatewayLifecycleLock(lockTarget, token);
       throw err;
     }
   }
@@ -693,7 +831,9 @@ export function UnifiedGatewayPage() {
   }
 
   const isRunning = status.running;
-  const isBusyToggle = startMutation.isPending || stopMutation.isPending;
+  const isStarting = startMutation.isPending || activeLifecycleKind === "start";
+  const isStopping = stopMutation.isPending || activeLifecycleKind === "stop";
+  const isBusyToggle = isStarting || isStopping;
   const airgapSuspendedLan =
     status.lanEnabled && (status.airgapLanSuspended || airgap.enabled);
   const exposedCount = models.filter((model) => model.exposed).length;
@@ -788,36 +928,29 @@ export function UnifiedGatewayPage() {
         <div className="flex shrink-0 items-center gap-2">
           {isRunning ? (
             <Button
+              aria-busy={isBusyToggle || undefined}
               data-testid="unified-gateway-stop-btn"
               data-voice-risk="never"
-              disabled={!status.daemonReachable || isBusyToggle}
-              loading={stopMutation.isPending}
+              disabled={!status.daemonReachable || isStopping}
+              loading={isStopping}
               onClick={() => setConfirmStopOpen(true)}
               size="default"
               tone="secondary"
             >
-              {!stopMutation.isPending ? (
-                <Icon icon={StopIcon} size={14} />
-              ) : null}
-              <span>
-                {t(stopMutation.isPending ? m.actionStopping : m.actionStop)}
-              </span>
+              {!isStopping ? <Icon icon={StopIcon} size={14} /> : null}
+              <span>{t(isStopping ? m.actionStopping : m.actionStop)}</span>
             </Button>
           ) : (
             <Button
               data-testid="unified-gateway-start-btn"
               disabled={!status.daemonReachable || isBusyToggle}
-              loading={startMutation.isPending}
+              loading={isStarting}
               onClick={handleStartGateway}
               size="default"
               tone="primary"
             >
-              {!startMutation.isPending ? (
-                <Icon icon={PlayIcon} size={14} />
-              ) : null}
-              <span>
-                {t(startMutation.isPending ? m.actionStarting : m.actionStart)}
-              </span>
+              {!isStarting ? <Icon icon={PlayIcon} size={14} /> : null}
+              <span>{t(isStarting ? m.actionStarting : m.actionStart)}</span>
             </Button>
           )}
         </div>
@@ -1480,12 +1613,13 @@ export function UnifiedGatewayPage() {
 
       {confirmStopOpen ? (
         <ConfirmDialog
+          confirmDisabled={isBusyToggle && !isStopping}
           confirmLabel={t(uxr.gatewayStopConfirm)}
           confirmTone="danger"
           description={t(uxr.gatewayStopDescription)}
           onCancel={() => setConfirmStopOpen(false)}
           onConfirm={handleStopGateway}
-          pending={stopMutation.isPending}
+          pending={isStopping}
           title={t(uxr.gatewayStopTitle)}
           voiceRisk="never"
         />

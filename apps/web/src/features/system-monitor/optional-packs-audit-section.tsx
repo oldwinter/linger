@@ -345,8 +345,10 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
       if (!bridge?.install) throw new Error(t(m.packPlanUnavailable));
       return bridge.install(packId, true);
     },
-    onSuccess: () => {
-      setPreviewPlan(null);
+    onSuccess: (_result, packId) => {
+      setPreviewPlan((current) =>
+        current?.packId === packId ? null : current,
+      );
       void queryClient.invalidateQueries({
         queryKey: ["optional-packs-audit"],
       });

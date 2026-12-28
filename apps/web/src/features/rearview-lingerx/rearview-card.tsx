@@ -191,13 +191,17 @@ export function RearviewLedgerCard({
     (filename?: string) => {
       if (!client || openFolderInFlightRef.current) return;
       openFolderInFlightRef.current = true;
-      void Promise.resolve(
-        client.openSnapshotsFolder(filename ? { filename } : undefined),
-      )
-        .catch(() => undefined)
-        .finally(() => {
+      void (async () => {
+        try {
+          await Promise.resolve(
+            client.openSnapshotsFolder(filename ? { filename } : undefined),
+          );
+        } catch {
+          // Quietly ignore transient OS folder reveal failures.
+        } finally {
           openFolderInFlightRef.current = false;
-        });
+        }
+      })();
     },
     [client],
   );

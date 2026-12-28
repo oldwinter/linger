@@ -721,4 +721,112 @@ describe("OptionalPacksAuditSection in NetworkActivityPanel", () => {
     resolveCancel(true);
     await waitFor(() => expect(cancelBtn).not.toBeDisabled());
   });
+
+  it("preserves another pack's open install preview when a different pack install finishes", async () => {
+    const voicePlan: OptionalPackPlanView = {
+      packId: "voice",
+      label: "Voice Calls & Meeting Recorder",
+      description: "Voice runtime",
+      mode: "expert",
+      required: false,
+      version: "0.16.20",
+      target: "darwin-arm64",
+      primaryDomain: "github.com",
+      primaryUrl: "https://github.com/oldwinter/linger/voice.tar.zst",
+      mirrorDomains: [],
+      mirrorUrls: [],
+      sizeBytes: 20_000_000,
+      sha256: "a".repeat(64),
+      format: "tar.zst",
+      extractTo: "extensions/voice",
+      ed25519Verified: true,
+      requiresCodesignVerification: false,
+    };
+
+    const snapshot: OptionalPacksSnapshotView = {
+      profile: "slim",
+      target: "darwin-arm64",
+      packs: [
+        {
+          id: "voice",
+          label: "Voice Calls & Meeting Recorder",
+          description: "Voice runtime",
+          mode: "expert",
+          required: false,
+          state: "not-installed",
+          supported: true,
+          extractTo: "extensions/voice",
+          requiresCodesignVerification: false,
+        },
+        {
+          id: "computer-use",
+          label: "Computer-Use & Browser Agent",
+          description: "Browser agent",
+          mode: "expert",
+          required: false,
+          state: "not-installed",
+          supported: true,
+          extractTo: "extensions/computer-use",
+          requiresCodesignVerification: true,
+        },
+      ],
+      installAudit: null,
+      downloadHistory: [],
+    };
+
+    let resolveInstall!: (val: unknown) => void;
+    const install = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveInstall = resolve;
+        }),
+    );
+    const previewInstall = vi.fn(
+      async (packId: "voice" | "computer-use" | "windows-shell") => ({
+        ...voicePlan,
+        packId,
+        primaryUrl: `https://github.com/oldwinter/linger/${packId}.tar.zst`,
+      }),
+    );
+
+    (window as TestDesktopWindow).lingerDesktop = {
+      optionalPacks: {
+        getSnapshot: vi.fn(async () => snapshot),
+        previewInstall,
+        install,
+        cancel: vi.fn(async () => true),
+      },
+    };
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <OptionalPacksAuditSection local />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    // Start installing pack A (voice).
+    const voiceRow = await screen.findByTestId("optional-pack-voice");
+    fireEvent.click(within(voiceRow).getByRole("button"));
+    fireEvent.click(await screen.findByText("Confirm & download"));
+    await waitFor(() => expect(install).toHaveBeenCalledTimes(1));
+
+    // Open preview for pack B (computer-use) while pack A is still installing.
+    const cuaRow = await screen.findByTestId("optional-pack-computer-use");
+    fireEvent.click(within(cuaRow).getByRole("button"));
+    await screen.findByText(
+      "https://github.com/oldwinter/linger/computer-use.tar.zst",
+    );
+
+    // Completing pack A must NOT wipe out pack B's open preview.
+    resolveInstall({ ...snapshot.packs[0]!, state: "installed" });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(screen.queryByTestId("pack-install-preview")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "https://github.com/oldwinter/linger/computer-use.tar.zst",
+      ),
+    ).toBeVisible();
+  });
 });

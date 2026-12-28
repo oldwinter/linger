@@ -16,6 +16,10 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
+  asNonEmptyString,
+  asRecord,
+  asString,
+  finiteNumber,
   formatInteger,
   formatMs,
   formatPercent,
@@ -42,7 +46,7 @@ function inferHardwareClass(
   hardware: SystemTelemetryHardware | null | undefined,
 ): BenchmarkHardwareClass {
   const combined =
-    `${hardware?.chip_name ?? ""} ${hardware?.gpu_name ?? ""}`.toLowerCase();
+    `${asString(hardware?.chip_name)} ${asString(hardware?.gpu_name)}`.toLowerCase();
   if (
     combined.includes("apple m") ||
     (hardware?.platform === "darwin" && hardware?.architecture === "uma")
@@ -93,8 +97,11 @@ export function BenchmarkLeaderboardPanel({
   const loadedModels = useMemo(
     () =>
       Array.isArray(rawLoadedModels)
-        ? rawLoadedModels.filter((model): model is NonNullable<typeof model> =>
-            Boolean(model && typeof model === "object" && model.id),
+        ? rawLoadedModels.filter(
+            (model): model is NonNullable<typeof model> =>
+              asRecord(model) !== null &&
+              typeof model.id === "string" &&
+              model.id.length > 0,
           )
         : [],
     [rawLoadedModels],
@@ -139,9 +146,13 @@ export function BenchmarkLeaderboardPanel({
 
   const hostHardwareClass = inferHardwareClass(hardware);
   const hostMemoryGb = roundedGb(
-    hardware?.memory?.system_ram_total_bytes || hardware?.memory?.total_bytes,
+    finiteNumber(hardware?.memory?.system_ram_total_bytes) ||
+      finiteNumber(hardware?.memory?.total_bytes),
   );
-  const hostGpuModel = hardware?.gpu_name || hardware?.chip_name || "";
+  const hostGpuModel =
+    asNonEmptyString(hardware?.gpu_name) ??
+    asNonEmptyString(hardware?.chip_name) ??
+    "";
 
   const leaderboardQuery = useQuery(
     benchmarkLeaderboardQueryOptions(client, {
@@ -254,7 +265,12 @@ export function BenchmarkLeaderboardPanel({
       return;
     }
     startInFlightRef.current = true;
-    startMutation.mutate();
+    try {
+      startMutation.mutate();
+    } catch (err) {
+      startInFlightRef.current = false;
+      throw err;
+    }
   }
 
   function handleCancelRun() {
@@ -262,7 +278,12 @@ export function BenchmarkLeaderboardPanel({
       return;
     }
     cancelInFlightRef.current = true;
-    cancelMutation.mutate();
+    try {
+      cancelMutation.mutate();
+    } catch (err) {
+      cancelInFlightRef.current = false;
+      throw err;
+    }
   }
 
   function handleSubmitResult() {
@@ -270,7 +291,12 @@ export function BenchmarkLeaderboardPanel({
       return;
     }
     submitInFlightRef.current = true;
-    submitMutation.mutate();
+    try {
+      submitMutation.mutate();
+    } catch (err) {
+      submitInFlightRef.current = false;
+      throw err;
+    }
   }
 
   function badgeLabel(badge: string): string {
@@ -417,11 +443,18 @@ export function BenchmarkLeaderboardPanel({
               value={effectiveModelId}
               variant="pill"
             >
-              {loadedModels.map((model) => (
-                <SelectItem key={model.id} value={model.id}>
-                  {model.name} ({model.quant || model.engine})
-                </SelectItem>
-              ))}
+              {loadedModels.map((model) => {
+                const modelName = asNonEmptyString(model.name) ?? model.id;
+                const modelMeta =
+                  asNonEmptyString(model.quant) ??
+                  asNonEmptyString(model.engine) ??
+                  "";
+                return (
+                  <SelectItem key={model.id} value={model.id}>
+                    {modelName} ({modelMeta})
+                  </SelectItem>
+                );
+              })}
             </Select>
           ) : null}
 
@@ -486,9 +519,12 @@ export function BenchmarkLeaderboardPanel({
         </div>
       ) : null}
 
-      {runStatus?.state === "failed" && runStatus.error_message ? (
+      {runStatus?.state === "failed" &&
+      asNonEmptyString(runStatus.error_message) ? (
         <div className="mt-2.5">
-          <FormFeedback tone="danger">{runStatus.error_message}</FormFeedback>
+          <FormFeedback tone="danger">
+            {asString(runStatus.error_message)}
+          </FormFeedback>
         </div>
       ) : null}
 
@@ -733,14 +769,19 @@ export function BenchmarkLeaderboardPanel({
 
       {/* Peer Hardware Recommendation Strip */}
       {(() => {
-        const hasSampledRec = Boolean(rec && (rec.sample_count ?? 0) > 0);
+        const recSampleCount = finiteNumber(rec?.sample_count) ?? 0;
+        const recBestQuant = asNonEmptyString(rec?.best_quant);
+        const recEngine = asNonEmptyString(rec?.recommended_engine);
+        const recSlots = finiteNumber(rec?.recommended_slots) ?? 0;
+        const recContextWindow =
+          finiteNumber(rec?.recommended_context_window) ?? 0;
+        const recKvQuant = asNonEmptyString(rec?.recommended_kv_quant);
+        const hasSampledRec = Boolean(rec && recSampleCount > 0);
         const isHeuristicRec = Boolean(
           rec &&
           !hasSampledRec &&
           rec.match_scope === "fallback_heuristic" &&
-          (rec.best_quant ||
-            rec.recommended_engine ||
-            (rec.recommended_slots ?? 0) > 0),
+          (recBestQuant || recEngine || recSlots > 0),
         );
         const showRecommendation = hasSampledRec || isHeuristicRec;
         return (
@@ -754,7 +795,8 @@ export function BenchmarkLeaderboardPanel({
               </h3>
               {hasSampledRec && rec ? (
                 <span className="text-[11px] tabular-nums text-muted-foreground [overflow-wrap:anywhere]">
-                  {t(m.benchmarkRecSamples, { count: rec.sample_count })} ·{" "}
+                  {t(m.benchmarkRecSamples, { count: recSampleCount })}{" "}
+                  {"\u00b7"}{" "}
                   {t(m.benchmarkRecMedianP90, {
                     median: formatRate(rec.median_decode_tok_s, language),
                     p90: formatRate(rec.p90_decode_tok_s, language),
@@ -776,7 +818,7 @@ export function BenchmarkLeaderboardPanel({
                     {t(m.benchmarkRecBestQuant)}
                   </div>
                   <div className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
-                    {rec.best_quant || t(m.unavailableValue)}
+                    {recBestQuant ?? t(m.unavailableValue)}
                   </div>
                 </div>
                 <div className="min-w-0">
@@ -784,7 +826,7 @@ export function BenchmarkLeaderboardPanel({
                     {t(m.benchmarkRecEngine)}
                   </div>
                   <div className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
-                    {rec.recommended_engine || t(m.unavailableValue)}
+                    {recEngine ?? t(m.unavailableValue)}
                   </div>
                 </div>
                 <div className="min-w-0">
@@ -792,7 +834,7 @@ export function BenchmarkLeaderboardPanel({
                     {t(m.benchmarkRecSlots)}
                   </div>
                   <div className="font-mono font-medium text-foreground">
-                    {rec.recommended_slots || t(m.unavailableValue)}
+                    {recSlots > 0 ? recSlots : t(m.unavailableValue)}
                   </div>
                 </div>
                 <div className="min-w-0">
@@ -800,8 +842,8 @@ export function BenchmarkLeaderboardPanel({
                     {t(m.benchmarkRecContext)}
                   </div>
                   <div className="font-mono font-medium text-foreground">
-                    {rec.recommended_context_window
-                      ? formatInteger(rec.recommended_context_window, language)
+                    {recContextWindow > 0
+                      ? formatInteger(recContextWindow, language)
                       : t(m.unavailableValue)}
                   </div>
                 </div>
@@ -810,7 +852,7 @@ export function BenchmarkLeaderboardPanel({
                     {t(m.benchmarkRecKv)}
                   </div>
                   <div className="font-mono font-medium text-foreground [overflow-wrap:anywhere]">
-                    {rec.recommended_kv_quant || t(m.unavailableValue)}
+                    {recKvQuant ?? t(m.unavailableValue)}
                   </div>
                 </div>
               </div>
@@ -913,28 +955,45 @@ export function BenchmarkLeaderboardPanel({
                     }))
                     .filter((item) => item.label.length > 0)
                     .slice(0, 2);
+                  const entryId =
+                    asNonEmptyString(entry.submission.id) ?? `entry-${idx}`;
+                  const entryRank = finiteNumber(entry.rank) ?? idx + 1;
+                  const entryGpu =
+                    asNonEmptyString(entry.submission.gpu_model) ??
+                    t(m.unavailableValue);
+                  const entryMemGb =
+                    finiteNumber(entry.submission.memory_total_gb) ?? 0;
+                  const entryEngine =
+                    asNonEmptyString(entry.submission.engine) ??
+                    t(m.unavailableValue);
+                  const entryModelId =
+                    asNonEmptyString(entry.submission.model_id) ??
+                    t(m.unavailableValue);
+                  const entryQuant =
+                    asNonEmptyString(entry.submission.quant) ??
+                    t(m.unavailableValue);
+                  const entrySlots = finiteNumber(entry.submission.slots) ?? 0;
                   return (
-                    <tr key={entry.submission.id || `entry-${idx}`}>
+                    <tr key={entryId}>
                       <td className="py-2 pr-2 font-mono text-muted-foreground">
-                        #{entry.rank ?? idx + 1}
+                        #{entryRank}
                       </td>
                       <td className="py-2 pr-3">
                         <div className="font-medium text-foreground">
-                          {entry.submission.gpu_model || t(m.unavailableValue)}
+                          {entryGpu}
                         </div>
                         <div className="text-[11px] text-muted-foreground">
-                          {entry.submission.memory_total_gb ?? 0} GB ·{" "}
-                          {entry.submission.engine || t(m.unavailableValue)}
+                          {entryMemGb} GB {"\u00b7"} {entryEngine}
                         </div>
                       </td>
                       <td className="py-2 pr-3">
                         <div className="font-medium text-foreground">
-                          {entry.submission.model_id || t(m.unavailableValue)}
+                          {entryModelId}
                         </div>
                         <div className="font-mono text-[11px] text-muted-foreground">
-                          {entry.submission.quant || t(m.unavailableValue)} ·{" "}
+                          {entryQuant} {"\u00b7"}{" "}
                           {t(m.benchmarkSlotsCount, {
-                            count: entry.submission.slots ?? 0,
+                            count: entrySlots,
                           })}
                         </div>
                       </td>
