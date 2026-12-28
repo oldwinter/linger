@@ -3,6 +3,7 @@
 package process
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 var launchWatcherBackoff = []time.Duration{
@@ -130,8 +133,15 @@ func (h *launchWatcherHub) register(lease *ownership, pgid, rootPID int, rootTok
 	if lease == nil || pgid <= 1 || rootPID <= 1 || rootToken == "" || (tags.OperationID == "" && tags.LaunchID == "") {
 		return
 	}
+	if guard.isRetired() {
+		return
+	}
 	now := h.currentNow()
 	h.mu.Lock()
+	if guard.isRetired() {
+		h.mu.Unlock()
+		return
+	}
 	h.launches[lease] = &watchedLaunch{
 		lease:     lease,
 		pgid:      pgid,
@@ -147,6 +157,10 @@ func (h *launchWatcherHub) register(lease *ownership, pgid, rootPID int, rootTok
 		go h.loop()
 	}
 	h.mu.Unlock()
+	if guard.isRetired() {
+		h.unregister(lease)
+		return
+	}
 	h.notifyWake()
 }
 
@@ -221,6 +235,47 @@ func computePeriodicSweepTimeout(
 		ms = 1
 	}
 	return ms, nextSweepAt
+}
+
+// epollWaitWithDeadline retries wait on EINTR using an absolute monotonic
+// deadline derived once from msec so repeated signal interruptions shrink the
+// remaining wait time monotonically instead of starving periodic sweeps.
+func epollWaitWithDeadline(
+	now func() time.Time,
+	wait func(msec int) (int, error),
+	msec int,
+) (int, error) {
+	if msec <= 0 {
+		for {
+			n, err := wait(msec)
+			if errors.Is(err, unix.EINTR) {
+				if msec == 0 {
+					return 0, nil
+				}
+				continue
+			}
+			return n, err
+		}
+	}
+	if now == nil {
+		now = time.Now
+	}
+	deadline := now().Add(time.Duration(msec) * time.Millisecond)
+	for {
+		rem := deadline.Sub(now())
+		if rem <= 0 {
+			return 0, nil
+		}
+		remMs := int((rem + time.Millisecond - 1) / time.Millisecond)
+		if remMs < 1 {
+			remMs = 1
+		}
+		n, err := wait(remMs)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return n, err
+	}
 }
 
 func collectSortedUniqueGuards(specs []dueLaunchSpec) []*launchGuardState {

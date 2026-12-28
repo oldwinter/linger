@@ -2080,3 +2080,157 @@ func TestR5LocalModelsWhitespacePaddedOversizedCustomSuffixAndGatewayPreservatio
 		}
 	})
 }
+
+// TestR6LocalModelsSelectorRawLengthAndGatewayDefaultBounds covers Codex R6
+// P2-6 (persisted model-source.json raw 120/121-byte selector validation on
+// both write and read for BYOK and self-hosted, including trailing space) and
+// P2-7 (external gateway 120-byte qualified Pi selector bound for both
+// priority default and normal models, preserving bad-JSON refusal and custom
+// fields).
+func TestR6LocalModelsSelectorRawLengthAndGatewayDefaultBounds(t *testing.T) {
+	t.Run("P2_6_model_source_raw_120_121_bounds_for_byok_and_self_hosted", func(t *testing.T) {
+		hostedProvider := byokPiProviderID + "-" + strings.Repeat("a", hostedProviderHashHexLen)
+		cases := []struct {
+			name     string
+			mode     string
+			selector string
+			wantOK   bool
+		}{
+			{
+				name:     "byok_exact_120",
+				mode:     "byok",
+				selector: byokPiProviderID + "/" + strings.Repeat("z", maxRuntimeModelSelectorBytes-len(byokPiProviderID)-1),
+				wantOK:   true,
+			},
+			{
+				name:     "byok_padded_121",
+				mode:     "byok",
+				selector: byokPiProviderID + "/" + strings.Repeat("z", maxRuntimeModelSelectorBytes-len(byokPiProviderID)-1) + " ",
+				wantOK:   false,
+			},
+			{
+				name:     "hosted_exact_120",
+				mode:     hostedDiskMode,
+				selector: hostedProvider + "/" + strings.Repeat("h", maxRuntimeModelSelectorBytes-len(hostedProvider)-1),
+				wantOK:   true,
+			},
+			{
+				name:     "hosted_padded_121",
+				mode:     hostedDiskMode,
+				selector: hostedProvider + "/" + strings.Repeat("h", maxRuntimeModelSelectorBytes-len(hostedProvider)-1) + " ",
+				wantOK:   false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stateDir := t.TempDir()
+				doc := storedModelSourceFile{
+					Schema:       modelSourceSchema,
+					Mode:         tc.mode,
+					Runtime:      "pi",
+					RuntimeModel: tc.selector,
+				}
+				err := WriteModelSourceState(stateDir, doc)
+				if tc.wantOK {
+					if err != nil {
+						t.Fatalf("WriteModelSourceState(%q, len=%d) = %v, want nil", tc.selector, len(tc.selector), err)
+					}
+					if overlay := ReadOverlay(stateDir); overlay == nil {
+						t.Fatalf("ReadOverlay rejected valid 120-byte selector %q", tc.selector)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatalf("WriteModelSourceState accepted oversized raw selector (len=%d)", len(tc.selector))
+				}
+				// Also seed model-source.json directly on disk to prove ReadOverlay rejects it.
+				raw, mErr := json.Marshal(doc)
+				if mErr != nil {
+					t.Fatal(mErr)
+				}
+				path := filepath.Join(stateDir, "model-source.json")
+				if wErr := os.WriteFile(path, raw, 0o600); wErr != nil {
+					t.Fatal(wErr)
+				}
+				overlayFileCache.invalidate(path)
+				if overlay := ReadOverlay(stateDir); overlay != nil {
+					t.Fatalf("ReadOverlay accepted oversized raw selector (len=%d): %+v", len(tc.selector), overlay)
+				}
+			})
+		}
+	})
+
+	t.Run("P2_7_external_gateway_selector_bound_and_default_selection", func(t *testing.T) {
+		for _, totalLen := range []int{120, 121} {
+			stateDir := t.TempDir()
+			piDir := ManagedPiDir(stateDir)
+			if err := os.MkdirAll(piDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			modelsPath := filepath.Join(piDir, "models.json")
+			badJSON := []byte(`{"providers":{`)
+			if err := os.WriteFile(modelsPath, badJSON, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			modelID := strings.Repeat("m", totalLen-len(ExternalGatewayProviderMagpie)-1)
+			if _, _, err := SyncExternalGatewayPiProfile(
+				stateDir, "", []ExternalGatewayModel{{ID: modelID}},
+				"http://127.0.0.1:41235/v1", "", true, modelID,
+			); err == nil {
+				t.Fatalf("totalLen=%d: expected bad JSON refusal, got nil", totalLen)
+			}
+			afterBad, err := os.ReadFile(modelsPath)
+			if err != nil || string(afterBad) != string(badJSON) {
+				t.Fatalf("totalLen=%d: bad JSON was overwritten: %q", totalLen, string(afterBad))
+			}
+
+			seed := `{"tag":9007199254740993,"providers":{"mycustom":{"authHeader":false,"modelOverrides":{"x":{"headers":{"X-Value":"a&b"}}},"models":[{"id":"x","headers":{"X-R6":"ok"},"extra":9007199254740993}]}}}`
+			if err := os.WriteFile(modelsPath, []byte(seed), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, written, err := SyncExternalGatewayPiProfile(
+				stateDir, "", []ExternalGatewayModel{{ID: modelID}},
+				"http://127.0.0.1:41235/v1", "", true, modelID,
+			)
+			if err != nil {
+				t.Fatalf("totalLen=%d: SyncExternalGatewayPiProfile err=%v", totalLen, err)
+			}
+			settings := readManagedPiSettings(piDir)
+			if totalLen == 120 {
+				if written != 1 || settings.DefaultProvider != ExternalGatewayProviderMagpie || settings.DefaultModel != modelID {
+					t.Fatalf("totalLen=120: written=%d settings=%+v", written, settings)
+				}
+			} else {
+				if written != 0 || settings.DefaultModel == modelID {
+					t.Fatalf("totalLen=121: oversized gateway model was written/selected: written=%d settings=%+v", written, settings)
+				}
+			}
+			rawAfter, err := os.ReadFile(modelsPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(rawAfter), "9007199254740993") || !strings.Contains(string(rawAfter), `"authHeader": false`) && !strings.Contains(string(rawAfter), `"authHeader":false`) {
+				t.Fatalf("custom JSON fields/numbers lost: %s", string(rawAfter))
+			}
+		}
+
+		// When an oversized priority default is paired with a valid sibling, only
+		// the valid sibling is written and chosen as default.
+		stateDir := t.TempDir()
+		overID := strings.Repeat("m", 121-len(ExternalGatewayProviderMagpie)-1)
+		validID := "anthropic/claude-sonnet-4-5"
+		_, written, err := SyncExternalGatewayPiProfile(
+			stateDir, "",
+			[]ExternalGatewayModel{{ID: overID}, {ID: validID}},
+			"http://127.0.0.1:41235/v1", "", true, overID,
+		)
+		if err != nil {
+			t.Fatalf("SyncExternalGatewayPiProfile with mixed models: %v", err)
+		}
+		settings := readManagedPiSettings(ManagedPiDir(stateDir))
+		if written != 1 || settings.DefaultProvider != ExternalGatewayProviderMagpie || settings.DefaultModel != validID {
+			t.Fatalf("mixed gateway models: written=%d settings=%+v, want written=1 default=%s", written, settings, validID)
+		}
+	})
+}

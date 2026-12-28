@@ -175,7 +175,7 @@ func ReadOverlay(stateDir string) *OverlayState {
 		overlayFileCache.invalidate(path)
 		return nil
 	}
-	if doc.Mode == "byok" && len(strings.TrimSpace(doc.RuntimeModel)) > maxRuntimeModelSelectorBytes {
+	if doc.Mode == "byok" && len(doc.RuntimeModel) > maxRuntimeModelSelectorBytes {
 		overlayFileCache.invalidate(path)
 		return nil
 	}

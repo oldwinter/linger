@@ -97,16 +97,27 @@ func TestR5P1_2_DarwinBarrierConcurrentWaitersNeverStrandAndLoopExitUnblocksAll(
 	w := newDarwinKqueueWatcher()
 	w.mu.Lock()
 	ok := w.ensureStartedLocked()
+	loopDone := w.loopDone
 	w.mu.Unlock()
 	if !ok {
 		t.Fatal("failed to start isolated darwin kqueue watcher")
 	}
+	var closeKQOnce sync.Once
+	closeKQOnly := func() {
+		closeKQOnce.Do(func() {
+			w.mu.Lock()
+			kq := w.kq
+			w.kq = -1
+			w.mu.Unlock()
+			if kq >= 0 {
+				_ = unix.Close(kq)
+			}
+		})
+	}
 	t.Cleanup(func() {
-		w.mu.Lock()
-		kq := w.kq
-		w.mu.Unlock()
-		if kq >= 0 {
-			_ = unix.Close(kq)
+		closeKQOnly()
+		if loopDone != nil {
+			<-loopDone
 		}
 	})
 
@@ -175,12 +186,13 @@ func TestR5P1_2_DarwinBarrierConcurrentWaitersNeverStrandAndLoopExitUnblocksAll(
 		t.Fatal("watcher loop did not reach handleEvents")
 	}
 
-	// Force kqueue loop exit by closing kq, then release the hook.
-	w.mu.Lock()
-	kq := w.kq
-	w.mu.Unlock()
-	_ = unix.Close(kq)
+	// Force kqueue loop exit by closing kq once, then release the hook and
+	// wait for loopDone so no reused FD can ever be double-closed.
+	closeKQOnly()
 	close(holdCh)
+	if loopDone != nil {
+		<-loopDone
+	}
 
 	pendingDone := make(chan struct{})
 	go func() {
@@ -403,17 +415,25 @@ func TestR5P2_2_DarwinOldUnregisterPreservesNewLeaseKqueueWatch(t *testing.T) {
 	w := newDarwinKqueueWatcher()
 	w.mu.Lock()
 	ok := w.ensureStartedLocked()
+	loopDone := w.loopDone
 	w.mu.Unlock()
 	if !ok {
 		t.Fatal("failed to start isolated darwin kqueue watcher")
 	}
+	var closeKQOnce sync.Once
 	t.Cleanup(func() {
-		w.mu.Lock()
-		kq := w.kq
-		w.mu.Unlock()
-		if kq >= 0 {
-			_ = unix.Close(kq)
-		}
+		closeKQOnce.Do(func() {
+			w.mu.Lock()
+			kq := w.kq
+			w.kq = -1
+			w.mu.Unlock()
+			if kq >= 0 {
+				_ = unix.Close(kq)
+			}
+			if loopDone != nil {
+				<-loopDone
+			}
+		})
 	})
 
 	cmdNew := exec.Command("/bin/sleep", "30")
@@ -440,36 +460,37 @@ func TestR5P2_2_DarwinOldUnregisterPreservesNewLeaseKqueueWatch(t *testing.T) {
 	w.nextWatchToken++
 	oldToken := w.nextWatchToken
 	oldWL := &darwinWatchedLaunch{
-		watchToken:          oldToken,
-		lease:               oldLease,
-		rootPID:             pid,
-		rootToken:           "1600000000.000000",
-		tags:                LineageTags{OperationID: "op-old", LaunchID: "launch-old"},
-		guard:               newLaunchGuardState(),
-		watchedTokens:       map[int]string{pid: "1600000000.000000"},
-		watchedInfo:         make(map[int]lineageProcessInfo),
-		exitedPIDs:          make(map[int]bool),
-		proactiveChildCount: make(map[int]int),
+		watchToken:    oldToken,
+		lease:         oldLease,
+		rootPID:       pid,
+		rootToken:     "1600000000.000000",
+		tags:          LineageTags{OperationID: "op-old", LaunchID: "launch-old"},
+		guard:         newLaunchGuardState(),
+		watchedTokens: map[int]string{pid: "1600000000.000000"},
+		watchedInfo:   make(map[int]lineageProcessInfo),
+		entries:       make(map[int]*darwinWatchedPID),
+		exitedPIDs:    make(map[int]bool),
 	}
 	w.launches[oldLease] = oldWL
 
 	w.nextWatchToken++
 	newToken := w.nextWatchToken
 	newWL := &darwinWatchedLaunch{
-		watchToken:          newToken,
-		lease:               newLease,
-		rootPID:             pid,
-		rootToken:           newTok,
-		tags:                LineageTags{OperationID: "op-new", LaunchID: "launch-new"},
-		guard:               newLaunchGuardState(),
-		watchedTokens:       make(map[int]string),
-		watchedInfo:         make(map[int]lineageProcessInfo),
-		exitedPIDs:          make(map[int]bool),
-		proactiveChildCount: make(map[int]int),
+		watchToken:    newToken,
+		lease:         newLease,
+		rootPID:       pid,
+		rootToken:     newTok,
+		tags:          LineageTags{OperationID: "op-new", LaunchID: "launch-new"},
+		guard:         newLaunchGuardState(),
+		watchedTokens: make(map[int]string),
+		watchedInfo:   make(map[int]lineageProcessInfo),
+		entries:       make(map[int]*darwinWatchedPID),
+		exitedPIDs:    make(map[int]bool),
 	}
 	w.launches[newLease] = newWL
 	info, _ := inspectDarwinBasicProc(pid, false)
-	if err := w.addWatchLocked(newWL, pid, newTok, info); err != nil {
+	ru, ruOK, _ := darwinProcRusage(pid)
+	if err := w.addWatchLocked(newWL, pid, newTok, info, 0, "", ru, ruOK); err != nil {
 		w.mu.Unlock()
 		t.Fatalf("addWatchLocked(newWL, %d): %v", pid, err)
 	}
@@ -482,7 +503,7 @@ func TestR5P2_2_DarwinOldUnregisterPreservesNewLeaseKqueueWatch(t *testing.T) {
 	owner := w.byPID[pid]
 	kq := w.kq
 	w.mu.Unlock()
-	if owner != newWL {
+	if owner == nil || owner.wl != newWL {
 		t.Fatalf("w.byPID[%d] = %v, want newWL", pid, owner)
 	}
 

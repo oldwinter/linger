@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strconv"
 	"sync"
 	"syscall"
 )
@@ -284,11 +285,17 @@ func hasProvenOwnerIdentity(
 	}
 	if tracked && p.envKnown() && p.isManaged() &&
 		!processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) {
-		if ownerLaunchID != "" && p.envValue(EnvLaunchID) == ownerLaunchID {
-			return ownerOpID == "" || p.envValue(EnvOperationID) == ownerOpID
+		if ownerLaunchID != "" {
+			// Launch-scoped ownership requires all four identity fields to match
+			// strictly; never fall back to operation-only matching when LaunchID is set.
+			return p.envValue(EnvLaunchID) == ownerLaunchID &&
+				(ownerOpID == "" || p.envValue(EnvOperationID) == ownerOpID) &&
+				(targetInstance == "" || p.envValue(EnvDaemonInstance) == targetInstance) &&
+				(targetPID <= 1 || p.envValue(EnvDaemonPID) == strconv.Itoa(targetPID))
 		}
-		if ownerOpID != "" && p.envValue(EnvOperationID) == ownerOpID && !hasOtherLaunchEnv(p, ownerLaunchID) {
-			return true
+		if ownerOpID != "" && p.envValue(EnvOperationID) == ownerOpID {
+			return (targetInstance == "" || p.envValue(EnvDaemonInstance) == targetInstance) &&
+				(targetPID <= 1 || p.envValue(EnvDaemonPID) == strconv.Itoa(targetPID))
 		}
 	}
 	return false
@@ -428,10 +435,10 @@ func isProcessProtectedFromGroupOwner(
 		return true
 	}
 	// Fail closed when rootPID was reused (or exited/unverified on a tracked
-	// operation): refuse to expand through the process group to unproven
+	// launch/operation): refuse to expand through the process group to unproven
 	// members such as children spawned by a reused rootPID. Only previously
-	// proven orphans of this operation remain eligible.
-	if (rootReused || (tracked && ownerOpID != "" && rootNotLiveVerified)) && !provenOwner {
+	// proven descendants of this launch/operation remain eligible.
+	if (rootReused || (tracked && (ownerOpID != "" || ownerLaunchID != "") && rootNotLiveVerified)) && !provenOwner {
 		return true
 	}
 	return false

@@ -70,8 +70,11 @@ func start(cmd *exec.Cmd, options runOptions) error {
 		lease.lineageGuard = preGuard
 	}
 	err := lease.resource.create(cmd, options)
+	var gate *startGate
 	if err == nil {
+		gate = prepareStartGatePlatform(cmd, preTracked)
 		err = cmd.Start()
+		gate.afterStart(cmd, err)
 	}
 	var trackedPID int
 	var trackedPGID int
@@ -92,17 +95,24 @@ func start(cmd *exec.Cmd, options runOptions) error {
 				trackedTags = preTags
 				trackedGuard = preGuard
 			}
+		} else {
+			gate.abort()
 		}
 	}
 	lease.mu.Unlock()
 	if trackedPID > 1 && preTracked {
-		// Register the kernel event watcher FIRST so fork/exit events are
-		// captured within microseconds of cmd.Start(), and any missed root
-		// registration is recorded on trackedGuard as an observation gap.
+		// Register the kernel event watcher FIRST while the start gate keeps
+		// the child alive prior to execve, eliminating ESRCH on fast-exiting
+		// roots and ensuring observation begins from instruction 0.
 		registerLaunchWatcherPlatform(lease, trackedPGID, trackedPID, trackedToken, trackedTags, trackedGuard)
 		if trackedToken != "" {
 			trackLineageProcessPlatform(trackedPID, trackedToken, trackedTags)
 		}
+	}
+	if err == nil {
+		err = gate.release()
+	} else {
+		gate.abort()
 	}
 	if err != nil {
 		// Wait must run outside the lock: it may wait for a concurrent Cancel.
@@ -225,7 +235,6 @@ func ReapLaunchLineage(cmd *exec.Cmd, budget time.Duration) ReapReport {
 	if !tracked {
 		return ReapReport{}
 	}
-	syncLaunchWatcherBarrierPlatform(lease)
 	if budget <= 0 {
 		return reapLaunchLineagePlatform(lease)
 	}

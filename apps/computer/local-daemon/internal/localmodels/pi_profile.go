@@ -2531,7 +2531,7 @@ func readNonSecretPiModelsCatalog(piDir string, managedOnly bool, allowProvider 
 			if seen[qualifiedID] || len([]rune(qualifiedID)) > provider.MaxRuntimeModelTextRunes {
 				continue
 			}
-			if (providerID == byokPiProviderID || isHostedPiProvider(providerID)) &&
+			if (providerID == byokPiProviderID || isHostedPiProvider(providerID) || providerID == ExternalGatewayProviderMagpie) &&
 				(len(qualifiedID) > maxRuntimeModelSelectorBytes || len(providerID)+1+len(model.ID) > maxRuntimeModelSelectorBytes) {
 				continue
 			}
@@ -2688,13 +2688,13 @@ func SyncExternalGatewayPiProfile(
 	ordered := make([]ExternalGatewayModel, 0, len(models))
 	if defaultModelID != "" {
 		for _, m := range models {
-			if m.ID == defaultModelID && ValidExternalGatewayModelID(m.ID) {
+			if m.ID == defaultModelID && ValidExternalGatewayPiModelID(m.ID) {
 				ordered = append(ordered, m)
 			}
 		}
 	}
 	for _, m := range models {
-		if !ValidExternalGatewayModelID(m.ID) || (defaultModelID != "" && m.ID == defaultModelID) {
+		if !ValidExternalGatewayPiModelID(m.ID) || (defaultModelID != "" && m.ID == defaultModelID) {
 			continue
 		}
 		ordered = append(ordered, m)
@@ -3003,7 +3003,7 @@ func WriteModelSourceState(stateDir string, doc storedModelSourceFile) error {
 	if stateDir == "" {
 		return &ModelSourceError{Code: CodeToolFailed, Message: "Model source state directory is not configured."}
 	}
-	if (doc.Mode == "byok" || doc.Mode == hostedDiskMode) && len(strings.TrimSpace(doc.RuntimeModel)) > maxRuntimeModelSelectorBytes {
+	if (doc.Mode == "byok" || doc.Mode == hostedDiskMode) && len(doc.RuntimeModel) > maxRuntimeModelSelectorBytes {
 		return &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Model ID exceeds the supported length."}
 	}
 	doc.Schema = modelSourceSchema

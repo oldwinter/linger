@@ -86,6 +86,7 @@ type launchGuardState struct {
 	tainted           bool
 	orphanSweepClosed bool
 	retired           bool
+	retiredAtomic     atomic.Bool
 	orphanEntryKeys   map[string]bool
 	observationGap    atomic.Bool
 	gapReason         atomic.Value
@@ -93,6 +94,10 @@ type launchGuardState struct {
 
 func newLaunchGuardState() *launchGuardState {
 	return &launchGuardState{id: nextGuardID.Add(1)}
+}
+
+func (g *launchGuardState) isRetired() bool {
+	return g != nil && g.retiredAtomic.Load()
 }
 
 func (g *launchGuardState) markObservationGap(reason string) {
