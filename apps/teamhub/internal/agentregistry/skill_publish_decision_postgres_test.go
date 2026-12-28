@@ -234,7 +234,7 @@ func TestSkillPublishDecisionPostgresR2StaleExecutorSerialization(t *testing.T) 
 		}()
 		go func() {
 			defer wg.Done()
-			f.agents.CleanupSkillPublishDecision(ctx, f.tenantID, decisionID, "failed", nil)
+			_ = f.agents.CleanupSkillPublishDecision(ctx, f.tenantID, decisionID, "failed", nil)
 		}()
 		wg.Wait()
 
@@ -288,7 +288,9 @@ func TestSkillPublishDecisionPostgresR2StaleExecutorSerialization(t *testing.T) 
 		if _, err := pool.Exec(ctx, `UPDATE decisions SET status='failed', finished_at=clock_timestamp(), result='{"outcome":"late fail"}'::jsonb WHERE id=$1`, decisionID); err != nil {
 			t.Fatal(err)
 		}
-		f.agents.CleanupSkillPublishDecision(ctx, f.tenantID, decisionID, "failed", nil)
+		if err := f.agents.CleanupSkillPublishDecision(ctx, f.tenantID, decisionID, "failed", nil); err != nil {
+			t.Fatalf("CleanupSkillPublishDecision: %v", err)
+		}
 
 		if remaining := countReadableStagedObjects(t, artifacts, refs[0].ObjectKey, refs[1].ObjectKey); remaining != 2 {
 			t.Fatalf("live published Skill blobs corrupted: %d / 2 readable, want 2 / 2 INTACT", remaining)
@@ -346,7 +348,9 @@ func TestSkillPublishDecisionPostgresR2CrossTenantAndTamperedPayloadProtection(t
 		PackageSHA256:     hex.EncodeToString(pkgB.SHA256[:]),
 		StagedFiles:       refsB,
 	})
-	tenantA.agents.CleanupSkillPublishDecision(ctx, tenantA.tenantID, decA, "failed", forgedReq)
+	if err := tenantA.agents.CleanupSkillPublishDecision(ctx, tenantA.tenantID, decA, "failed", forgedReq); err != nil {
+		t.Fatalf("CleanupSkillPublishDecision(forged): %v", err)
+	}
 	if remaining := countReadableStagedObjects(t, artifacts, refsB[0].ObjectKey, refsB[1].ObjectKey); remaining != 2 {
 		t.Fatalf("Tenant B in-flight staged blobs deleted by direct forged cleanup: %d / 2 remain, want 2 / 2 INTACT", remaining)
 	}
@@ -373,7 +377,9 @@ func TestSkillPublishDecisionPostgresR2CrossTenantAndTamperedPayloadProtection(t
 	if _, err := pool.Exec(ctx, `UPDATE decisions SET request=$2::jsonb WHERE id=$1`, decA, resealedJSON); err != nil {
 		t.Fatal(err)
 	}
-	tenantA.agents.CleanupSkillPublishDecision(ctx, tenantA.tenantID, decA, "failed", resealedJSON)
+	if err := tenantA.agents.CleanupSkillPublishDecision(ctx, tenantA.tenantID, decA, "failed", resealedJSON); err != nil {
+		t.Fatalf("CleanupSkillPublishDecision(resealed): %v", err)
+	}
 	if remaining := countReadableStagedObjects(t, artifacts, refsB[0].ObjectKey, refsB[1].ObjectKey); remaining != 2 {
 		t.Fatalf("Tenant B in-flight staged blobs deleted even with re-sealed Tenant A row: %d / 2 remain, want 2 / 2 INTACT", remaining)
 	}
@@ -384,7 +390,9 @@ func TestSkillPublishDecisionPostgresR2CrossTenantAndTamperedPayloadProtection(t
 	if _, err := pool.Exec(ctx, `UPDATE decisions SET status='failed', finished_at=clock_timestamp(), result='{"outcome":"policy conflict"}'::jsonb WHERE id=$1`, decAClean); err != nil {
 		t.Fatal(err)
 	}
-	tenantA.agents.CleanupSkillPublishDecision(ctx, tenantA.tenantID, decAClean, "failed", nil)
+	if err := tenantA.agents.CleanupSkillPublishDecision(ctx, tenantA.tenantID, decAClean, "failed", nil); err != nil {
+		t.Fatalf("CleanupSkillPublishDecision(clean): %v", err)
+	}
 	if remaining := countReadableStagedObjects(t, artifacts, refsAClean[0].ObjectKey, refsAClean[1].ObjectKey); remaining != 0 {
 		t.Fatalf("Tenant A untampered failed decision leaked %d / 2 staged blobs on real PG17", remaining)
 	}
@@ -407,8 +415,8 @@ func TestSkillPublishDecisionPostgresR2CommittedReplayAfterSponsorLoss(t *testin
 	if _, err := pool.Exec(ctx, `UPDATE decisions SET status='executing' WHERE id=$1`, decisionID); err != nil {
 		t.Fatal(err)
 	}
-	var viewJSON json.RawMessage
-	if err := pool.QueryRow(ctx, `SELECT view FROM decisions WHERE id=$1`, decisionID).Scan(&viewJSON); err != nil {
+	var viewJSON, reqJSON, answerJSON json.RawMessage
+	if err := pool.QueryRow(ctx, `SELECT view, request, answer FROM decisions WHERE id=$1`, decisionID).Scan(&viewJSON, &reqJSON, &answerJSON); err != nil {
 		t.Fatal(err)
 	}
 	res1, err := f.agents.runSkillPublishDecision(ctx, typedcard.ClaimedDecision{
@@ -419,6 +427,8 @@ func TestSkillPublishDecisionPostgresR2CommittedReplayAfterSponsorLoss(t *testin
 		RequestedByActorID: f.agentActorID,
 		DeciderActorID:     f.sponsorActorID,
 		View:               viewJSON,
+		Request:            reqJSON,
+		Answer:             answerJSON,
 	}, publishReq)
 	if err != nil || res1.Status != "succeeded" {
 		t.Fatalf("initial runSkillPublishDecision = (%+v, %v), want succeeded", res1, err)

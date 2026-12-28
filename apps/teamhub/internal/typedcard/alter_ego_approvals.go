@@ -73,7 +73,7 @@ func (s *Service) ExpireStoppedTaskApprovals(ctx context.Context, tenantID, task
 		return err
 	}
 	for _, card := range expired {
-		s.runDecisionCleanup(ctx, card.Kind, tenantID, card.ID, "expired", card.Request)
+		_ = s.runDecisionCleanup(ctx, card.Kind, tenantID, card.ID, "expired", card.Request)
 	}
 	return nil
 }

@@ -104,16 +104,13 @@ func TestSkillPublishDecisionR3RollingUpgradeAndLegacyBaseCompatibility(t *testi
 			PackageSHA256:     canonicalB,
 			StagedFiles:       refsB,
 		}
-		res, err := svc.runSkillPublishDecision(t.Context(), typedcard.ClaimedDecision{
-			ID:                 decA,
-			TenantID:           "tenant_1",
-			RequestedByActorID: "actor_agent",
-			DeciderActorID:     "actor_sponsor",
-		}, reqSwapped)
+		res, err := svc.runSkillPublishDecision(t.Context(), makeApprovedSkillClaim(t, decA, "tenant_1", reqSwapped), reqSwapped)
 		if err != nil || res.Status != "failed" || res.Outcome != "staged Skill file metadata is invalid." {
 			t.Fatalf("same-tenant decision swap run = (%+v, %v), want terminal metadata failure", res, err)
 		}
-		svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decA, "failed", mustMarshalSkillPublishRequest(t, reqSwapped))
+		if err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decA, "failed", mustMarshalSkillPublishRequest(t, reqSwapped)); err != nil {
+			t.Fatalf("CleanupSkillPublishDecision(swapped): %v", err)
+		}
 		if remaining := countReadableStagedObjects(t, local, keyB1, keyB2); remaining != 2 {
 			t.Fatalf("decision B blobs deleted by same-tenant decision A: %d / 2 remain, want 2 / 2 INTACT", remaining)
 		}
@@ -148,12 +145,7 @@ func TestSkillPublishDecisionR3RollingUpgradeAndLegacyBaseCompatibility(t *testi
 			PackageSHA256:     canonical,
 			StagedFiles:       refs,
 		}
-		res, err := svc.runSkillPublishDecision(t.Context(), typedcard.ClaimedDecision{
-			ID:                 decisionID,
-			TenantID:           "tenant_1",
-			RequestedByActorID: "actor_agent",
-			DeciderActorID:     "actor_sponsor",
-		}, req)
+		res, err := svc.runSkillPublishDecision(t.Context(), makeApprovedSkillClaim(t, decisionID, "tenant_1", req), req)
 		if err != nil || res.Status != "succeeded" {
 			t.Fatalf("legacy BASE decision run = (%+v, %v), want succeeded", res, err)
 		}
@@ -168,7 +160,9 @@ func TestSkillPublishDecisionR3RollingUpgradeAndLegacyBaseCompatibility(t *testi
 		}
 
 		// Post-commit CleanupSkillPublishDecision cleans up authentic unreferenced legacy BASE blobs.
-		svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, req))
+		if err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, req)); err != nil {
+			t.Fatalf("CleanupSkillPublishDecision(legacy): %v", err)
+		}
 		if remaining := countReadableStagedObjects(t, local, key1, key2); remaining != 0 {
 			t.Fatalf("legacy BASE failed cleanup leaked %d / 2 blobs", remaining)
 		}

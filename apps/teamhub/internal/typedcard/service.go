@@ -62,6 +62,10 @@ type Service struct {
 	// cleanups release staged resources when a decision ends without taking effect
 	// (denied, expired, or terminal failed).
 	cleanups map[string]DecisionCleanupHook
+	// pendingCleanups holds retryable post-commit cleanups that encountered a
+	// transient lock timeout or storage error until the next RunDecision or
+	// maintenance sweep succeeds.
+	pendingCleanups map[string]pendingDecisionCleanup
 	// failureReconcilers run inside finishDecision's locked transaction before a
 	// failed transition commits so an already-committed domain side effect
 	// promotes the decision to succeeded instead of recording a stale failure.
@@ -99,7 +103,20 @@ type DecisionSettledHook func(ctx context.Context, event DecisionSettledEvent) e
 // DecisionCleanupHook releases staged resources after a decision terminates
 // without taking effect (explicit denial, expiry, or terminal failed execution).
 // tenantID is the authoritative tenant column from the committed decision row.
-type DecisionCleanupHook func(ctx context.Context, tenantID, decisionID, status string, request json.RawMessage)
+// Returning a non-nil error marks the cleanup retryable (for example after lock
+// contention or storage timeouts); already-deleted objects and intentional
+// fail-closed skips return nil.
+type DecisionCleanupHook func(ctx context.Context, tenantID, decisionID, status string, request json.RawMessage) error
+
+type pendingDecisionCleanup struct {
+	kind       string
+	tenantID   string
+	decisionID string
+	status     string
+	request    json.RawMessage
+}
+
+const maxPendingDecisionCleanups = 1024
 
 // DecisionFailureReconciler inspects domain state inside finishDecision's
 // locked transaction (while holding decisions FOR UPDATE) before a terminal
@@ -158,22 +175,43 @@ func (s *Service) effectiveDecisionCleanupTimeout() time.Duration {
 	return decisionCleanupTimeout
 }
 
-func (s *Service) runDecisionCleanup(ctx context.Context, kind, tenantID, decisionID, status string, request json.RawMessage) {
+func (s *Service) runDecisionCleanup(ctx context.Context, kind, tenantID, decisionID, status string, request json.RawMessage) error {
 	if s == nil || kind == "" {
-		return
+		return nil
 	}
 	s.mu.RLock()
 	hook := s.cleanups[kind]
 	s.mu.RUnlock()
 	if hook == nil {
-		return
+		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.effectiveDecisionCleanupTimeout())
 	defer cancel()
-	hook(cleanupCtx, tenantID, decisionID, status, request)
+	err := hook(cleanupCtx, tenantID, decisionID, status, request)
+	if decisionID != "" {
+		s.mu.Lock()
+		if err != nil {
+			if s.pendingCleanups == nil {
+				s.pendingCleanups = make(map[string]pendingDecisionCleanup)
+			}
+			if _, exists := s.pendingCleanups[decisionID]; exists || len(s.pendingCleanups) < maxPendingDecisionCleanups {
+				s.pendingCleanups[decisionID] = pendingDecisionCleanup{
+					kind:       kind,
+					tenantID:   tenantID,
+					decisionID: decisionID,
+					status:     status,
+					request:    append(json.RawMessage(nil), request...),
+				}
+			}
+		} else if s.pendingCleanups != nil {
+			delete(s.pendingCleanups, decisionID)
+		}
+		s.mu.Unlock()
+	}
+	return err
 }
 
 // OnDecisionSettled registers a post-commit hook invoked after a Human commits

@@ -246,6 +246,8 @@ type ClaimedDecision struct {
 	ID, Kind, TenantID, RoomID string
 	RequestedByActorID         string
 	DeciderActorID             string
+	Status                     string
+	ClaimToken                 string
 	Request                    json.RawMessage
 	View                       json.RawMessage
 	Answer                     json.RawMessage
@@ -1083,6 +1085,7 @@ func (s *Service) RunDecision(ctx context.Context, decisionID string) (DecisionN
 	if err != nil {
 		return DecisionNotice{}, err
 	}
+	var cleanupErr error
 	if run {
 		if notice, ok, lockErr := s.checkClaimedDecisionPayloadLock(ctx, decisionID, claim); !ok {
 			return notice, lockErr
@@ -1091,11 +1094,19 @@ func (s *Service) RunDecision(ctx context.Context, decisionID string) (DecisionN
 		if err != nil {
 			return DecisionNotice{}, err
 		}
-		if err := s.finishDecision(ctx, claim, result); err != nil {
+		cleanupErr, err = s.finishDecisionWithCleanup(ctx, claim, result)
+		if err != nil {
 			return DecisionNotice{}, err
 		}
+	} else if isTerminalCleanupStatus(claim.Status) &&
+		shouldRunDecisionCleanup(claim.Kind, claim.Status, claim.View, claim.Request, claim.Answer) {
+		cleanupErr = s.runDecisionCleanup(ctx, claim.Kind, claim.TenantID, claim.ID, claim.Status, claim.Request)
 	}
-	return s.HandOffDecision(ctx, decisionID)
+	notice, err := s.HandOffDecision(ctx, decisionID)
+	if err != nil {
+		return DecisionNotice{}, err
+	}
+	return notice, cleanupErr
 }
 
 // claimDecision marks an approved decision executing before its executor runs
@@ -1119,6 +1130,7 @@ func (s *Service) claimDecision(ctx context.Context, decisionID string) (Claimed
 	if err != nil {
 		return ClaimedDecision{}, DecisionExecutor{}, false, err
 	}
+	claim.Status = status
 	if !decisionRuns(claim.Kind) || status != "approved" && status != "executing" {
 		return claim, DecisionExecutor{}, false, nil
 	}
@@ -1128,8 +1140,11 @@ func (s *Service) claimDecision(ctx context.Context, decisionID string) (Claimed
 	}
 	run := status == "approved" || executor.Rerun
 	if run {
-		_, err = tx.Exec(ctx, `UPDATE decisions SET status='executing' WHERE id=$1`, decisionID)
+		claim.ClaimToken = idgen.New("claim")
+		claim.Status = "executing"
+		_, err = tx.Exec(ctx, `UPDATE decisions SET status='executing', result=jsonb_build_object('claim_token', $2::text) WHERE id=$1`, decisionID, claim.ClaimToken)
 	} else {
+		claim.Status = "unknown"
 		_, err = tx.Exec(ctx, `UPDATE decisions SET status='unknown', finished_at=clock_timestamp(),
  result=jsonb_build_object('outcome', 'TeamHub stopped while running this request, so it may have taken effect.')
  WHERE id=$1`, decisionID)
@@ -1151,40 +1166,73 @@ func encodeDecisionStoredResult(result DecisionResult) ([]byte, error) {
 // finishDecision records how a claimed run ended and triggers post-commit
 // cleanup when the decision terminates in failed status without taking effect.
 func (s *Service) finishDecision(ctx context.Context, claim ClaimedDecision, result DecisionResult) error {
+	cleanupErr, err := s.finishDecisionWithCleanup(ctx, claim, result)
+	if err != nil {
+		return err
+	}
+	return cleanupErr
+}
+
+func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDecision, result DecisionResult) (error, error) {
 	if result.Status != "succeeded" && result.Status != "failed" && result.Status != "unknown" {
-		return ErrInvalid
+		return nil, ErrInvalid
 	}
 	encoded, err := encodeDecisionStoredResult(result)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tx, err := s.beginTx(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	cleanupView, cleanupRequest, cleanupAnswer := claim.View, claim.Request, claim.Answer
 	if result.Status == "failed" {
 		if reconciler := s.decisionFailureReconciler(claim.Kind); reconciler != nil {
-			var currentStatus string
-			err = tx.QueryRow(ctx, `SELECT status FROM decisions WHERE id=$1 FOR UPDATE`, claim.ID).Scan(&currentStatus)
+			var (
+				currentStatus string
+				dbClaimToken  string
+				dbView        json.RawMessage
+				dbRequest     json.RawMessage
+				dbAnswer      json.RawMessage
+			)
+			err = tx.QueryRow(ctx, `SELECT status, coalesce(result->>'claim_token', ''), view, request, answer FROM decisions WHERE id=$1 FOR UPDATE`, claim.ID).Scan(
+				&currentStatus, &dbClaimToken, &dbView, &dbRequest, &dbAnswer,
+			)
 			if errors.Is(err, pgx.ErrNoRows) {
-				return nil
+				return nil, nil
 			}
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if currentStatus != "executing" {
-				return nil
+				return nil, nil
 			}
-			reconciled, ok, reconcileErr := reconciler(ctx, tx, claim)
+			if claim.ClaimToken != "" && dbClaimToken != "" && dbClaimToken != claim.ClaimToken {
+				return nil, nil
+			}
+			claimForReconcile := claim
+			if len(dbView) > 0 {
+				cleanupView = dbView
+				claimForReconcile.View = dbView
+			}
+			if len(dbRequest) > 0 {
+				cleanupRequest = dbRequest
+				claimForReconcile.Request = dbRequest
+			}
+			if len(dbRequest) > 0 {
+				cleanupAnswer = dbAnswer
+				claimForReconcile.Answer = dbAnswer
+			}
+			reconciled, ok, reconcileErr := reconciler(ctx, tx, claimForReconcile)
 			if reconcileErr != nil {
-				return reconcileErr
+				return nil, reconcileErr
 			}
 			if ok && reconciled.Status == "succeeded" {
 				result = reconciled
 				encoded, err = encodeDecisionStoredResult(result)
 				if err != nil {
-					return err
+					return nil, err
 				}
 			}
 		}
@@ -1192,25 +1240,26 @@ func (s *Service) finishDecision(ctx context.Context, claim ClaimedDecision, res
 	tag, err := tx.Exec(ctx, `UPDATE decisions SET status=$2, result=$3, finished_at=clock_timestamp()
  WHERE id=$1 AND status='executing'`, claim.ID, result.Status, encoded)
 	if err != nil || tag.RowsAffected() == 0 {
-		return err
+		return nil, err
 	}
 	if result.Announce != nil && result.Status == "succeeded" {
 		if err := result.Announce(ctx, store.New(tx)); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return err
+		return nil, err
 	}
+	var cleanupErr error
 	if result.Status == "failed" {
-		// Refuse to run cleanup when either the stored payload_digest or the
-		// approved answer digest fails verification so a swapped request can
-		// never trigger deletion of another batch's staged objects.
-		if VerifyDecisionPayloadLock(claim.Kind, claim.View, claim.Request, claim.Answer) == nil {
-			s.runDecisionCleanup(ctx, claim.Kind, claim.TenantID, claim.ID, result.Status, claim.Request)
+		// Refuse to run cleanup unless both the stored payload_digest AND an
+		// explicit approval answer digest pass verification so a swapped or
+		// empty-answer request can never delete another batch's staged objects.
+		if shouldRunDecisionCleanup(claim.Kind, result.Status, cleanupView, cleanupRequest, cleanupAnswer) {
+			cleanupErr = s.runDecisionCleanup(ctx, claim.Kind, claim.TenantID, claim.ID, result.Status, cleanupRequest)
 		}
 	}
-	return nil
+	return cleanupErr, nil
 }
 
 // ExpireDecision expires a decision nobody made in time, or a connection
@@ -1284,7 +1333,7 @@ func (s *Service) ExpireDecision(ctx context.Context, decisionID string) (bool, 
 	if err := tx.Commit(ctx); err != nil {
 		return false, 0, err
 	}
-	s.runDecisionCleanup(ctx, kind, location.TenantID, decisionID, "expired", request)
+	_ = s.runDecisionCleanup(ctx, kind, location.TenantID, decisionID, "expired", request)
 	s.notifyDecisionSettled(ctx, DecisionSettledEvent{
 		TenantID:           location.TenantID,
 		DecisionID:         decisionID,

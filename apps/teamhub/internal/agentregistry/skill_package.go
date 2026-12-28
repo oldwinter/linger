@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"time"
 
@@ -36,7 +37,7 @@ func (s *Service) storeStagedSkillPackageFiles(ctx context.Context, tenantID, de
 		for range 8 {
 			candidate, err := artifactstore.NewDecisionBoundStagedSkillKey(tenantID, decisionID)
 			if err != nil {
-				s.deleteSkillPackageObjects(ctx, stored)
+				s.rollbackStagedSkillPackageObjects(ctx, stored)
 				return nil, err
 			}
 			if _, dup := usedKeys[candidate]; !dup {
@@ -46,19 +47,52 @@ func (s *Service) storeStagedSkillPackageFiles(ctx context.Context, tenantID, de
 			}
 		}
 		if key == "" {
-			s.deleteSkillPackageObjects(ctx, stored)
+			s.rollbackStagedSkillPackageObjects(ctx, stored)
 			return nil, artifactstore.ErrObjectConflict
 		}
 		size := int64(len(file.Content))
 		digest := sha256.Sum256(file.Content)
 		object, _, err := s.artifacts.PutIfAbsent(ctx, key, bytes.NewReader(file.Content), size, digest)
 		if err != nil {
-			s.deleteSkillPackageObjects(ctx, stored)
+			s.rollbackStagedSkillPackageObjects(ctx, stored)
 			return nil, err
 		}
 		stored = append(stored, storedSkillPackageFile{File: file, Object: object})
 	}
 	return stored, nil
+}
+
+func (s *Service) rollbackStagedSkillPackageObjects(ctx context.Context, files []storedSkillPackageFile) {
+	if s == nil || s.artifacts == nil || len(files) == 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Share ONE request-detached deadline across all rolled-back staged files
+	// so short HTTP deadlines cannot truncate cleanup and slow stores cannot
+	// multiply the timeout per file.
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.effectiveStagedCleanupTimeout())
+	defer cancel()
+	for _, file := range files {
+		if rollbackCtx.Err() != nil {
+			if s.logger != nil {
+				s.logger.Error("stop staged Skill rollback after shared deadline expired", "object_key", file.Object.Key, "error", rollbackCtx.Err())
+			}
+			break
+		}
+		if err := s.artifacts.Delete(rollbackCtx, file.Object.Key); err != nil {
+			if errors.Is(err, artifactstore.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if s.logger != nil {
+				s.logger.Error("remove uncommitted staged Skill Package object", "object_key", file.Object.Key, "error", err)
+			}
+			if rollbackCtx.Err() != nil {
+				break
+			}
+		}
+	}
 }
 
 func (s *Service) deleteSkillPackageObjects(ctx context.Context, files []storedSkillPackageFile) {

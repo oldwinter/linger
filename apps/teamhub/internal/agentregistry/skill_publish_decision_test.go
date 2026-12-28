@@ -66,14 +66,16 @@ func (db *skillPublishFakeDB) QueryRow(_ context.Context, sql string, _ ...any) 
 
 type hookObjectStore struct {
 	artifactstore.ObjectStore
-	mu          sync.Mutex
-	openErrBy   map[string]error
-	deleteErrBy map[string]error
-	putCalls    int
-	failPutAt   int
-	putErr      error
-	deleteDelay time.Duration
-	deleteCalls []string
+	mu              sync.Mutex
+	openErrBy       map[string]error
+	onOpen          func(key string)
+	deleteErrBy     map[string]error
+	putCalls        int
+	failPutAt       int
+	putErr          error
+	deleteDelay     time.Duration
+	deleteCalls     []string
+	deleteDeadlines []time.Time
 }
 
 func (s *hookObjectStore) Put(ctx context.Context, source io.Reader) (artifactstore.Object, error) {
@@ -101,6 +103,9 @@ func (s *hookObjectStore) PutIfAbsent(ctx context.Context, key string, source io
 }
 
 func (s *hookObjectStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	if s.onOpen != nil {
+		s.onOpen(key)
+	}
 	if err, ok := s.openErrBy[key]; ok {
 		return nil, err
 	}
@@ -110,6 +115,9 @@ func (s *hookObjectStore) Open(ctx context.Context, key string) (io.ReadCloser, 
 func (s *hookObjectStore) Delete(ctx context.Context, key string) error {
 	s.mu.Lock()
 	s.deleteCalls = append(s.deleteCalls, key)
+	if dl, ok := ctx.Deadline(); ok {
+		s.deleteDeadlines = append(s.deleteDeadlines, dl)
+	}
 	delay := s.deleteDelay
 	err, hasErr := s.deleteErrBy[key]
 	s.mu.Unlock()
@@ -192,6 +200,49 @@ func mustMarshalSkillPublishRequest(t *testing.T, req typedcard.AgentSkillPublis
 	return raw
 }
 
+func makeApprovedSkillClaim(t *testing.T, decisionID, tenantID string, req typedcard.AgentSkillPublishRequest) typedcard.ClaimedDecision {
+	t.Helper()
+	viewJSON, err := json.Marshal(typedcard.AgentChangeView{
+		Action:      typedcard.AgentChangeActionSkillInstall,
+		AgentName:   "Nova",
+		SkillReview: &typedcard.AgentSkillReviewView{SkillName: "demo-skill"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawReq := mustMarshalSkillPublishRequest(t, req)
+	digest, err := typedcard.ComputeDecisionPayloadDigest(typedcard.DecisionKindAgentChange, viewJSON, rawReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reqObj map[string]any
+	if err := json.Unmarshal(rawReq, &reqObj); err != nil {
+		t.Fatal(err)
+	}
+	reqObj["payload_digest"] = digest
+	sealedReq, err := json.Marshal(reqObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answerJSON, err := json.Marshal(map[string]any{
+		"decision":                "approve",
+		"approved_payload_digest": digest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return typedcard.ClaimedDecision{
+		ID:                 decisionID,
+		Kind:               typedcard.DecisionKindAgentChange,
+		TenantID:           tenantID,
+		RequestedByActorID: "actor_agent",
+		DeciderActorID:     "actor_sponsor",
+		View:               viewJSON,
+		Request:            sealedReq,
+		Answer:             answerJSON,
+	}
+}
+
 func TestCleanupSkillPublishDecisionDeletesStagedObjectsOnDenialExpiryAndFailure(t *testing.T) {
 	t.Parallel()
 
@@ -216,7 +267,9 @@ func TestCleanupSkillPublishDecisionDeletesStagedObjectsOnDenialExpiryAndFailure
 				StagedFiles:       refs,
 			})
 
-			svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, status, reqBytes)
+			if err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, status, reqBytes); err != nil {
+				t.Fatalf("CleanupSkillPublishDecision(%s): %v", status, err)
+			}
 
 			if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 0 {
 				t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 still exist after %s cleanup", remaining, status)
@@ -319,12 +372,7 @@ func TestRunSkillPublishDecisionNeverDeletesPreCommitAndPostCommitCleanupReclaim
 			key1, key2, refs, canonical := stageTwoTestSkillObjects(t, artifacts, "tenant_1", decisionID)
 			svc, req := tc.setup(t, artifacts, decisionID, refs, canonical)
 
-			res, err := svc.runSkillPublishDecision(t.Context(), typedcard.ClaimedDecision{
-				ID:                 decisionID,
-				TenantID:           "tenant_1",
-				RequestedByActorID: "actor_agent",
-				DeciderActorID:     "actor_sponsor",
-			}, req)
+			res, err := svc.runSkillPublishDecision(t.Context(), makeApprovedSkillClaim(t, decisionID, "tenant_1", req), req)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -337,7 +385,9 @@ func TestRunSkillPublishDecisionNeverDeletesPreCommitAndPostCommitCleanupReclaim
 			}
 
 			// Once finishDecision commits failed, post-commit cleanup deletes all staged blobs.
-			svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, req))
+			if err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, req)); err != nil {
+				t.Fatalf("CleanupSkillPublishDecision(failed): %v", err)
+			}
 			if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 0 {
 				t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 still readable after post-commit failed cleanup", remaining)
 			}
@@ -433,18 +483,14 @@ func TestSkillPublishDecisionProtectsCommittedAndCrossTenantBlobs(t *testing.T) 
 			},
 		}
 
-		res, err := svc.runSkillPublishDecision(t.Context(), typedcard.ClaimedDecision{
-			ID:                 decisionID,
-			TenantID:           "tenant_1",
-			RequestedByActorID: "actor_agent",
-			DeciderActorID:     "actor_sponsor",
-		}, typedcard.AgentSkillPublishRequest{
+		req := typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
 			Action:            "publish",
 			Source:            "workspace",
 			PackageSHA256:     canonical,
 			StagedFiles:       refs,
-		})
+		}
+		res, err := svc.runSkillPublishDecision(t.Context(), makeApprovedSkillClaim(t, decisionID, "tenant_1", req), req)
 		if err != nil || res.Status != "succeeded" || lookupCount != 2 {
 			t.Fatalf("got (%+v, %v, lookupCount=%d), want succeeded with lookupCount=2", res, err, lookupCount)
 		}
@@ -473,7 +519,9 @@ func TestSkillPublishDecisionProtectsCommittedAndCrossTenantBlobs(t *testing.T) 
 				return key == key1 || key == key2, nil
 			},
 		}
-		svcLive.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", reqBytes)
+		if err := svcLive.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", reqBytes); err != nil {
+			t.Fatalf("CleanupSkillPublishDecision(live): %v", err)
+		}
 		if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 2 {
 			t.Fatalf("live blobs deleted: %d / 2 readable, want 2 / 2", remaining)
 		}
@@ -485,7 +533,9 @@ func TestSkillPublishDecisionProtectsCommittedAndCrossTenantBlobs(t *testing.T) 
 				return true, errors.New("db unavailable")
 			},
 		}
-		svcErr.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", reqBytes)
+		if err := svcErr.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", reqBytes); err == nil {
+			t.Fatal("expected retryable error on reference check failure")
+		}
 		if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 2 {
 			t.Fatalf("reference check error must fail closed: %d / 2 readable, want 2 / 2", remaining)
 		}
@@ -515,16 +565,12 @@ func TestSkillPublishDecisionProtectsCommittedAndCrossTenantBlobs(t *testing.T) 
 		}
 
 		// 1. runSkillPublishDecision must refuse opening Tenant B's staged key under Tenant A!
-		res, err := svc.runSkillPublishDecision(t.Context(), typedcard.ClaimedDecision{
-			ID:                 decA1,
-			TenantID:           "tenant_A",
-			RequestedByActorID: "actor_agent",
-			DeciderActorID:     "actor_sponsor",
-		}, typedcard.AgentSkillPublishRequest{
+		crossReq := typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
 			PackageSHA256:     canonical,
 			StagedFiles:       refsTenantB,
-		})
+		}
+		res, err := svc.runSkillPublishDecision(t.Context(), makeApprovedSkillClaim(t, decA1, "tenant_A", crossReq), crossReq)
 		if err != nil || res.Status != "failed" || res.Outcome != "staged Skill file metadata is invalid." {
 			t.Fatalf("cross-tenant run = (%+v, %v), want terminal metadata failure", res, err)
 		}
@@ -542,7 +588,9 @@ func TestSkillPublishDecisionProtectsCommittedAndCrossTenantBlobs(t *testing.T) 
 				{Path: "SKILL.md", ObjectKey: keyA1},
 			},
 		})
-		svc.CleanupSkillPublishDecision(t.Context(), "tenant_A", decA1, "failed", reqBytes)
+		if err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_A", decA1, "failed", reqBytes); err != nil {
+			t.Fatalf("CleanupSkillPublishDecision(cross-tenant): %v", err)
+		}
 
 		calls := hooked.calls()
 		if len(calls) != 1 || calls[0] != keyA1 {
@@ -587,16 +635,12 @@ func TestRunSkillPublishDecisionObjectReadErrorClassification(t *testing.T) {
 			logger:    slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		}
 
-		res, err := svc.runSkillPublishDecision(t.Context(), typedcard.ClaimedDecision{
-			ID:                 decisionID,
-			TenantID:           "tenant_1",
-			RequestedByActorID: "actor_agent",
-			DeciderActorID:     "actor_sponsor",
-		}, typedcard.AgentSkillPublishRequest{
+		req := typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
 			PackageSHA256:     canonical,
 			StagedFiles:       refs,
-		})
+		}
+		res, err := svc.runSkillPublishDecision(t.Context(), makeApprovedSkillClaim(t, decisionID, "tenant_1", req), req)
 		if !errors.Is(err, transientIO) || res.Status != "" {
 			t.Fatalf("got (%+v, %v), want empty result with transient error", res, err)
 		}
@@ -626,16 +670,13 @@ func TestRunSkillPublishDecisionObjectReadErrorClassification(t *testing.T) {
 			StagedFiles:       refs,
 		}
 
-		res, err := svc.runSkillPublishDecision(t.Context(), typedcard.ClaimedDecision{
-			ID:                 decisionID,
-			TenantID:           "tenant_1",
-			RequestedByActorID: "actor_agent",
-			DeciderActorID:     "actor_sponsor",
-		}, req)
+		res, err := svc.runSkillPublishDecision(t.Context(), makeApprovedSkillClaim(t, decisionID, "tenant_1", req), req)
 		if err != nil || res.Status != "failed" {
 			t.Fatalf("got (%+v, %v), want terminal failed with nil err", res, err)
 		}
-		svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, req))
+		if err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, req)); err != nil {
+			t.Fatalf("CleanupSkillPublishDecision(missing): %v", err)
+		}
 		if remaining := countReadableStagedObjects(t, local, key1, key2); remaining != 0 {
 			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 still readable after post-commit cleanup", remaining)
 		}
@@ -655,16 +696,12 @@ func TestRunSkillPublishDecisionObjectReadErrorClassification(t *testing.T) {
 			logger:    slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		}
 
-		res, err := svc.runSkillPublishDecision(t.Context(), typedcard.ClaimedDecision{
-			ID:                 decisionID,
-			TenantID:           "tenant_1",
-			RequestedByActorID: "actor_agent",
-			DeciderActorID:     "actor_sponsor",
-		}, typedcard.AgentSkillPublishRequest{
+		req := typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
 			PackageSHA256:     canonical,
 			StagedFiles:       refs,
-		})
+		}
+		res, err := svc.runSkillPublishDecision(t.Context(), makeApprovedSkillClaim(t, decisionID, "tenant_1", req), req)
 		if err != nil || res.Status != "failed" {
 			t.Fatalf("got (%+v, %v), want terminal failed with nil err", res, err)
 		}
@@ -758,7 +795,7 @@ func TestSkillCleanupBatchDeadlineDedupAndNonBatchRollbackDetachment(t *testing.
 		batchCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
 		started := time.Now()
-		svc.CleanupSkillPublishDecision(batchCtx, "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
+		if err := svc.CleanupSkillPublishDecision(batchCtx, "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
 			PackageSHA256:     canonical,
 			StagedFiles: []typedcard.StagedSkillFileRef{
@@ -768,7 +805,9 @@ func TestSkillCleanupBatchDeadlineDedupAndNonBatchRollbackDetachment(t *testing.
 				{Path: "SKILL-dup2.md", ObjectKey: key1},
 				{Path: "extra.txt", ObjectKey: key3},
 			},
-		}))
+		})); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("CleanupSkillPublishDecision(tight batch) err = %v, want context.DeadlineExceeded", err)
+		}
 		elapsed := time.Since(started)
 
 		if elapsed > 400*time.Millisecond {
@@ -800,7 +839,7 @@ func TestSkillCleanupBatchDeadlineDedupAndNonBatchRollbackDetachment(t *testing.
 			logger:    slog.New(slog.NewTextHandler(&logBuf, nil)),
 		}
 
-		svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
+		if err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
 			PackageSHA256:     canonical,
 			StagedFiles: []typedcard.StagedSkillFileRef{
@@ -809,7 +848,9 @@ func TestSkillCleanupBatchDeadlineDedupAndNonBatchRollbackDetachment(t *testing.
 				{Path: "helper.sh", ObjectKey: key2},
 				{Path: "helper-dup.sh", ObjectKey: key2},
 			},
-		}))
+		})); err != nil {
+			t.Fatalf("CleanupSkillPublishDecision(notfound): %v", err)
+		}
 
 		calls := hooked.calls()
 		if len(calls) != 2 || calls[0] != key1 || calls[1] != key2 {
@@ -838,11 +879,13 @@ func TestSkillCleanupBatchDeadlineDedupAndNonBatchRollbackDetachment(t *testing.
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
 
-		svc.CleanupSkillPublishDecision(canceledCtx, "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
+		if err := svc.CleanupSkillPublishDecision(canceledCtx, "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
 			PackageSHA256:     canonical,
 			StagedFiles:       refs,
-		}))
+		})); err == nil {
+			t.Fatal("expected delete failure error to be returned")
+		}
 
 		if countReadableStagedObjects(t, local, key1) != 1 || countReadableStagedObjects(t, local, key2) != 0 {
 			t.Fatal("expected obj1 to stay on forced delete error and obj2 to be deleted")
@@ -881,18 +924,14 @@ func TestRunSkillPublishDecisionSuccessAndTransientUploadPreservation(t *testing
 			},
 		}
 
-		res, err := svc.runSkillPublishDecision(t.Context(), typedcard.ClaimedDecision{
-			ID:                 decisionID,
-			TenantID:           "tenant_1",
-			RequestedByActorID: "actor_agent",
-			DeciderActorID:     "actor_sponsor",
-		}, typedcard.AgentSkillPublishRequest{
+		req := typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
 			Action:            "install",
 			Source:            "https://github.com/acme/skills/demo-skill",
 			PackageSHA256:     canonical,
 			StagedFiles:       refs,
-		})
+		}
+		res, err := svc.runSkillPublishDecision(t.Context(), makeApprovedSkillClaim(t, decisionID, "tenant_1", req), req)
 		if err != nil || res.Status != "succeeded" {
 			t.Fatalf("got (%+v, %v), want succeeded", res, err)
 		}
@@ -922,16 +961,12 @@ func TestRunSkillPublishDecisionSuccessAndTransientUploadPreservation(t *testing
 						return idempotency.Result{}, referenced, uploadErr
 					},
 				}
-				_, err = svc.runSkillPublishDecision(t.Context(), typedcard.ClaimedDecision{
-					ID:                 decisionID,
-					TenantID:           "tenant_1",
-					RequestedByActorID: "actor_agent",
-					DeciderActorID:     "actor_sponsor",
-				}, typedcard.AgentSkillPublishRequest{
+				req := typedcard.AgentSkillPublishRequest{
 					AgentManagementID: "agent_mgmt_1",
 					PackageSHA256:     canonical,
 					StagedFiles:       refs,
-				})
+				}
+				_, err = svc.runSkillPublishDecision(t.Context(), makeApprovedSkillClaim(t, decisionID, "tenant_1", req), req)
 				if !errors.Is(err, uploadErr) {
 					t.Fatalf("err = %v, want %v", err, uploadErr)
 				}

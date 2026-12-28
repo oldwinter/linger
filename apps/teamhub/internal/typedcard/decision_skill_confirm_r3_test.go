@@ -22,19 +22,41 @@ type statusLockFakeTx struct {
 }
 
 func (t *statusLockFakeTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
-	if strings.Contains(sql, "SELECT status FROM decisions WHERE id=$1 FOR UPDATE") {
+	if strings.Contains(sql, "SELECT status, coalesce(result->>'claim_token', ''), view, request, answer FROM decisions WHERE id=$1 FOR UPDATE") {
 		snap := t.db.snapshot()
-		return &singleStringFakeRow{value: snap.status}
+		var claimToken string
+		if len(snap.result) > 0 {
+			var res struct {
+				ClaimToken string `json:"claim_token"`
+			}
+			_ = json.Unmarshal(snap.result, &res)
+			claimToken = res.ClaimToken
+		}
+		return &decisionLockFakeRow{
+			status:     snap.status,
+			claimToken: claimToken,
+			view:       snap.view,
+			request:    snap.request,
+			answer:     snap.answer,
+		}
 	}
 	return t.Tx.QueryRow(ctx, sql, args...)
 }
 
-type singleStringFakeRow struct {
-	value string
+type decisionLockFakeRow struct {
+	status     string
+	claimToken string
+	view       json.RawMessage
+	request    json.RawMessage
+	answer     json.RawMessage
 }
 
-func (r *singleStringFakeRow) Scan(dest ...any) error {
-	*(dest[0].(*string)) = r.value
+func (r *decisionLockFakeRow) Scan(dest ...any) error {
+	*(dest[0].(*string)) = r.status
+	*(dest[1].(*string)) = r.claimToken
+	*(dest[2].(*json.RawMessage)) = r.view
+	*(dest[3].(*json.RawMessage)) = r.request
+	*(dest[4].(*json.RawMessage)) = r.answer
 	return nil
 }
 
@@ -196,8 +218,9 @@ func TestDecisionIDValidationAndFailureReconcilerInFinishDecision(t *testing.T) 
 			},
 		})
 		cleanupCalls := 0
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) error {
 			cleanupCalls++
+			return nil
 		})
 		reconcilerCalls := 0
 		svc.RegisterDecisionFailureReconciler(DecisionKindAgentChange, func(_ context.Context, tx pgx.Tx, claim ClaimedDecision) (DecisionResult, bool, error) {
@@ -259,8 +282,9 @@ func TestDecisionIDValidationAndFailureReconcilerInFinishDecision(t *testing.T) 
 			},
 		})
 		cleanupCalls := 0
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) error {
 			cleanupCalls++
+			return nil
 		})
 		svc.RegisterDecisionFailureReconciler(DecisionKindAgentChange, func(context.Context, pgx.Tx, ClaimedDecision) (DecisionResult, bool, error) {
 			return DecisionResult{}, false, reconcileErr
@@ -276,6 +300,123 @@ func TestDecisionIDValidationAndFailureReconcilerInFinishDecision(t *testing.T) 
 			rc, openErr := artifacts.Open(t.Context(), key)
 			if openErr != nil {
 				t.Fatalf("staged blob %q missing after reconciler error: %v", key, openErr)
+			}
+			_ = rc.Close()
+		}
+	})
+
+	t.Run("R4-P2-1 empty {} answer fails VerifyApprovedDecisionPayloadLock and skips execution and failed cleanup", func(t *testing.T) {
+		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, key1, key2 := newExecutingSkillState(t, artifacts)
+		state.answer = []byte(`{}`)
+		for _, badAnswer := range [][]byte{nil, []byte(`{}`), []byte(`{"decision":"deny"}`), []byte(`{"decision":"approve"}`)} {
+			if err := VerifyApprovedDecisionPayloadLock(DecisionKindAgentChange, state.view, state.request, badAnswer); !errors.Is(err, ErrPayloadDigestMismatch) {
+				t.Fatalf("VerifyApprovedDecisionPayloadLock(%s) = %v, want ErrPayloadDigestMismatch", string(badAnswer), err)
+			}
+		}
+		db := newLockOrderFakeDB(t, state)
+		svc := &Service{txBeginner: db.begin}
+		execCalls := 0
+		svc.RegisterDecisionExecutor(DecisionKindAgentChange, DecisionExecutor{
+			Rerun: true,
+			Run: func(context.Context, ClaimedDecision) (DecisionResult, error) {
+				execCalls++
+				return DecisionResult{Status: "succeeded"}, nil
+			},
+		})
+		cleanupCalls := 0
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) error {
+			cleanupCalls++
+			return nil
+		})
+		if _, err := svc.RunDecision(t.Context(), state.id); err != nil {
+			t.Fatalf("RunDecision(empty answer): %v", err)
+		}
+		if snap := db.snapshot(); snap.status != "failed" || execCalls != 0 || cleanupCalls != 0 {
+			t.Fatalf("got status=%q execCalls=%d cleanupCalls=%d, want (failed, 0, 0)", snap.status, execCalls, cleanupCalls)
+		}
+		for _, key := range []string{key1, key2} {
+			rc, openErr := artifacts.Open(t.Context(), key)
+			if openErr != nil {
+				t.Fatalf("blob %q deleted despite {} answer: %v", key, openErr)
+			}
+			_ = rc.Close()
+		}
+	})
+
+	t.Run("R4-P2-2 retryable cleanup error retries on RunDecision and SweepPendingSkillPublishCleanups while succeeded never cleans", func(t *testing.T) {
+		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, key1, key2 := newExecutingSkillState(t, artifacts)
+		db := newLockOrderFakeDB(t, state)
+		svc := &Service{txBeginner: db.begin}
+		svc.RegisterDecisionExecutor(DecisionKindAgentChange, DecisionExecutor{
+			Rerun: true,
+			Run: func(context.Context, ClaimedDecision) (DecisionResult, error) {
+				return DecisionResult{Status: "failed", Outcome: "name conflict"}, nil
+			},
+		})
+		lockErr := errors.New("lock timeout 55P03")
+		failCleanup := true
+		cleanupCalls := 0
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _, _, _ string, raw json.RawMessage) error {
+			cleanupCalls++
+			if failCleanup {
+				return lockErr
+			}
+			var req AgentChangeRequest
+			if json.Unmarshal(raw, &req) == nil && req.SkillPublish != nil {
+				for _, f := range req.SkillPublish.StagedFiles {
+					_ = artifacts.Delete(ctx, f.ObjectKey)
+				}
+			}
+			return nil
+		})
+
+		// First RunDecision commits failed, hands off notice, and returns retryable cleanup error.
+		if _, err := svc.RunDecision(t.Context(), state.id); !errors.Is(err, lockErr) {
+			t.Fatalf("first RunDecision err = %v, want %v", err, lockErr)
+		}
+		if snap := db.snapshot(); snap.status != "failed" {
+			t.Fatalf("status = %q, want failed", snap.status)
+		}
+		// Release lock and retry via SweepPendingSkillPublishCleanups -> cleans 2/2 -> 0/2!
+		failCleanup = false
+		cleaned, err := svc.SweepPendingSkillPublishCleanups(t.Context())
+		if err != nil || cleaned != 1 {
+			t.Fatalf("SweepPendingSkillPublishCleanups = (%d, %v), want (1, nil)", cleaned, err)
+		}
+		for _, key := range []string{key1, key2} {
+			if _, openErr := artifacts.Open(t.Context(), key); openErr == nil {
+				t.Fatalf("blob %q still exists after sweep retry", key)
+			}
+		}
+
+		// Re-running RunDecision on an already-succeeded decision MUST NEVER run cleanup.
+		state2, sk1, sk2 := newExecutingSkillState(t, artifacts)
+		state2.status = "succeeded"
+		db2 := newLockOrderFakeDB(t, state2)
+		svc2 := &Service{txBeginner: db2.begin}
+		succeededCleanupCalls := 0
+		svc2.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) error {
+			succeededCleanupCalls++
+			return nil
+		})
+		if _, err := svc2.RunDecision(t.Context(), state2.id); err != nil {
+			t.Fatalf("RunDecision(succeeded): %v", err)
+		}
+		if succeededCleanupCalls != 0 {
+			t.Fatalf("RunDecision(succeeded) invoked cleanup %d times, want 0", succeededCleanupCalls)
+		}
+		for _, key := range []string{sk1, sk2} {
+			rc, openErr := artifacts.Open(t.Context(), key)
+			if openErr != nil {
+				t.Fatalf("succeeded blob %q missing: %v", key, openErr)
 			}
 			_ = rc.Close()
 		}

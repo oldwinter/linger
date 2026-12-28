@@ -394,6 +394,61 @@ func VerifyDecisionPayloadLock(kind string, viewJSON, requestJSON, answerJSON []
 	return nil
 }
 
+// ApprovedDecisionPayloadDigest extracts the canonical approved_payload_digest
+// from an explicit approval answer (decision == "approve"). Empty, "{}", or
+// non-approval answers return ("", false).
+func ApprovedDecisionPayloadDigest(answerJSON []byte) (string, bool) {
+	if len(bytes.TrimSpace(answerJSON)) == 0 {
+		return "", false
+	}
+	var env map[string]any
+	if json.Unmarshal(answerJSON, &env) != nil || env == nil {
+		return "", false
+	}
+	decision, ok := env["decision"].(string)
+	if !ok || decision != "approve" {
+		return "", false
+	}
+	rawDigest, exists := env["approved_payload_digest"]
+	if !exists {
+		return "", false
+	}
+	digestStr, ok := rawDigest.(string)
+	if !ok {
+		return "", false
+	}
+	digestStr = strings.TrimSpace(digestStr)
+	if !IsValidPayloadDigest(digestStr) {
+		return "", false
+	}
+	return digestStr, true
+}
+
+// VerifyApprovedDecisionPayloadLock enforces both request/view sealing AND an
+// explicit approval answer (decision == "approve" carrying a non-empty valid
+// approved_payload_digest matching the canonical payload digest). Empty, "{}",
+// or non-approval answers fail closed with ErrPayloadDigestMismatch.
+func VerifyApprovedDecisionPayloadLock(kind string, viewJSON, requestJSON, answerJSON []byte) error {
+	if !IsPayloadLockedKind(kind) {
+		return nil
+	}
+	if err := VerifyDecisionPayloadLock(kind, viewJSON, requestJSON, answerJSON); err != nil {
+		return err
+	}
+	approvedDigest, ok := ApprovedDecisionPayloadDigest(answerJSON)
+	if !ok {
+		return ErrPayloadDigestMismatch
+	}
+	actualDigest, err := ComputeDecisionPayloadDigest(kind, viewJSON, requestJSON)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrPayloadDigestMismatch, err)
+	}
+	if !PayloadDigestsEqual(approvedDigest, actualDigest) {
+		return ErrPayloadDigestMismatch
+	}
+	return nil
+}
+
 // sealDecisionRequestEnvelope injects canonical payload_digest and
 // trigger_source metadata into the stored JSONB request object.
 func sealDecisionRequestEnvelope(kind string, viewJSON, requestJSON []byte, triggerSource string) ([]byte, string, error) {
@@ -825,17 +880,21 @@ func updateDecisionAnswerRow(
 }
 
 func (s *Service) checkClaimedDecisionPayloadLock(ctx context.Context, decisionID string, claim ClaimedDecision) (DecisionNotice, bool, error) {
-	if VerifyDecisionPayloadLock(claim.Kind, claim.View, claim.Request, claim.Answer) == nil {
+	if VerifyApprovedDecisionPayloadLock(claim.Kind, claim.View, claim.Request, claim.Answer) == nil {
 		return DecisionNotice{}, true, nil
 	}
-	if err := s.finishDecision(ctx, claim, DecisionResult{
+	cleanupErr, err := s.finishDecisionWithCleanup(ctx, claim, DecisionResult{
 		Status:  "failed",
 		Outcome: "payload_digest_mismatch: the approved payload changed before execution, so nothing ran. Request a fresh approval.",
-	}); err != nil {
+	})
+	if err != nil {
 		return DecisionNotice{}, false, err
 	}
 	notice, err := s.HandOffDecision(ctx, decisionID)
-	return notice, false, err
+	if err != nil {
+		return DecisionNotice{}, false, err
+	}
+	return notice, false, cleanupErr
 }
 
 func populateDecisionCardPayloadMeta(card *decisionCard, decision decisionRecord) {
