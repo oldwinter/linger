@@ -719,6 +719,9 @@ func parseDarwinStringsFile(data []byte) map[string]string {
 		}
 		return values
 	}
+	if len(data) >= 2 && ((data[0] == 0xFE && data[1] == 0xFF) || (data[0] == 0xFF && data[1] == 0xFE)) && len(data)%2 != 0 {
+		return nil
+	}
 	if maybeXML, definiteXML := classifyDarwinStringsXMLPrefix(data); maybeXML {
 		if values, ok := parseDarwinXMLPlistStringMap(data); ok {
 			return values
@@ -779,9 +782,15 @@ func parseDarwinStringsFile(data []byte) map[string]string {
 
 func decodeDarwinStringsText(data []byte) (string, bool) {
 	if len(data) >= 2 && data[0] == 0xFE && data[1] == 0xFF {
+		if len(data)%2 != 0 {
+			return "", false
+		}
 		return decodeUTF16Bytes(data[2:], binary.BigEndian, maxDarwinStringsDecodedBytes)
 	}
 	if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xFE {
+		if len(data)%2 != 0 {
+			return "", false
+		}
 		return decodeUTF16Bytes(data[2:], binary.LittleEndian, maxDarwinStringsDecodedBytes)
 	}
 	if bytes.HasPrefix(data, []byte{0xEF, 0xBB, 0xBF}) {
@@ -791,7 +800,10 @@ func decodeDarwinStringsText(data []byte) (string, bool) {
 }
 
 func decodeUTF16Bytes(b []byte, order binary.ByteOrder, maxOutBytes int) (string, bool) {
-	n := len(b) &^ 1
+	if len(b)%2 != 0 {
+		return "", false
+	}
+	n := len(b)
 	if n == 0 {
 		return "", true
 	}

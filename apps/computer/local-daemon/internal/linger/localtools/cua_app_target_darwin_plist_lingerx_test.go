@@ -967,6 +967,36 @@ func TestParseDarwinXMLPlistUTF16BOMAndCharset(t *testing.T) {
 		if bad := parseDarwinStringsFile(encodeUTF16WithBOMForTest(oversizedXML, binary.BigEndian)); bad != nil {
 			t.Fatalf("expected oversized UTF-16BE XML in .strings to return nil, got %+v", bad)
 		}
+
+		kvText := `"CFBundleDisplayName" = "Localized App";` + "\n"
+		oddCases := []struct {
+			name string
+			data []byte
+		}{
+			{
+				name: "odd_length_utf16le_xml_strings",
+				data: append(encodeUTF16WithBOMForTest(validXML, binary.LittleEndian), 0x00),
+			},
+			{
+				name: "odd_length_utf16be_xml_strings",
+				data: append(encodeUTF16WithBOMForTest(validXML, binary.BigEndian), 0x00),
+			},
+			{
+				name: "odd_length_utf16le_kv_strings",
+				data: append(encodeUTF16WithBOMForTest(kvText, binary.LittleEndian), 0x00),
+			},
+			{
+				name: "odd_length_utf16be_kv_strings",
+				data: append(encodeUTF16WithBOMForTest(kvText, binary.BigEndian), 0x00),
+			},
+		}
+		for _, tc := range oddCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if bad := parseDarwinStringsFile(tc.data); bad != nil {
+					t.Fatalf("parseDarwinStringsFile(%s) = %+v, want nil", tc.name, bad)
+				}
+			})
+		}
 	})
 
 	t.Run("utf8_us_ascii_accepted_and_invalid_utf16_or_mismatched_charset_rejected", func(t *testing.T) {
@@ -1066,10 +1096,11 @@ func TestParseDarwinXMLPlistUTF16BOMAndCharset(t *testing.T) {
 			t.Fatalf("unexpected large UTF-16LE XML parse result: (%+v, %v)", got, ok)
 		}
 		// Streaming UTF-16 decoding avoids full-document pre-allocation and stays
-		// strictly linear in input size (well under 4x input bytes).
-		maxAllowedAlloc := uint64(len(payload)) * 4
+		// strictly below 0.5x input bytes (catching any regression back to
+		// full-buffer decode).
+		maxAllowedAlloc := uint64(len(payload)) / 2
 		if allocBytes >= maxAllowedAlloc {
-			t.Fatalf("TotalAlloc = %d bytes (%.2fx input), want < %d bytes (4x input)", allocBytes, ratio, maxAllowedAlloc)
+			t.Fatalf("TotalAlloc = %d bytes (%.2fx input), want < %d bytes (0.5x input)", allocBytes, ratio, maxAllowedAlloc)
 		}
 		if elapsed >= 2*time.Second {
 			t.Fatalf("elapsed = %v, want < 2s", elapsed)
