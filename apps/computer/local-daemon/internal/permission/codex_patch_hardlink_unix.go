@@ -3,20 +3,26 @@
 package permission
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
 
-func codexPatchTargetSafeLinkCount(_ string, info os.FileInfo) bool {
+func fileLinkCountOS(_ string, info os.FileInfo) (int64, error) {
 	if info == nil {
-		return false
+		return 0, errors.New("missing file info")
 	}
 	if info.IsDir() {
-		return true
+		return 1, nil
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || st == nil {
-		return false
+		return 0, errors.New("missing unix stat metadata")
 	}
-	return st.Nlink == 1
+	return int64(st.Nlink), nil
+}
+
+func codexPatchTargetSafeLinkCount(target string, info os.FileInfo) bool {
+	links, err := fileLinkCountOS(target, info)
+	return err == nil && links == 1
 }
