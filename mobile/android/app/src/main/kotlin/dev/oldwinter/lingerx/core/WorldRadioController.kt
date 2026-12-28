@@ -53,6 +53,17 @@ internal interface WorldRadioPendingControllerConnection {
 }
 
 /**
+ * Identifies a distinct buffering watchdog interval so conflated `pause -> reprepare -> resume`
+ * or superseded-error reprepare cycles rearm a fresh full-duration timer while repeated normal
+ * `BUFFERING` snapshots under the same key never reset the timer.
+ */
+internal data class WorldRadioWatchdogKey(
+    val generation: Long,
+    val pauseAckSeq: Long = 0L,
+    val supersededErrorSeq: Long = 0L,
+)
+
+/**
  * Owns World Radio playback coordination: bus snapshot reduction, conflated error/reset
  * ordering, generation-bound [MediaController] caching/reconnection, withdrawn play intent
  * guards, failure recovery, and offline->online bus reconciliation.
@@ -65,7 +76,7 @@ internal class WorldRadioPlaybackCoordinator(
         connectionId: Long,
         onDisconnected: (Long) -> Unit,
     ) -> WorldRadioPendingControllerConnection,
-    private val onScheduleWatchdog: (station: WorldRadioStation, expectedGeneration: Long) -> Unit,
+    private val onScheduleWatchdog: (station: WorldRadioStation, key: WorldRadioWatchdogKey) -> Unit,
     private val onCancelWatchdog: () -> Unit,
     private val onSyncTimers: (WorldRadioUiState) -> Unit,
     private val sampleOnlineConnectivity: () -> Boolean = { stateFlow.value.isOnline },
@@ -93,6 +104,8 @@ internal class WorldRadioPlaybackCoordinator(
     private var appPauseAlreadyAcked: Boolean = false
     private var bridgePausedGeneration: Long = 0L
     private var bridgePausedAtPlayWhenReadySeq: Long = 0L
+    private var supersededErrorSeqForActiveGen: Long = 0L
+    private var armedWatchdogKey: WorldRadioWatchdogKey? = null
     private var lastObservedErrorSeq: Long = 0L
     private var released: Boolean = false
 
@@ -107,6 +120,21 @@ internal class WorldRadioPlaybackCoordinator(
         appPauseAlreadyAcked = false
         bridgePausedGeneration = 0L
         bridgePausedAtPlayWhenReadySeq = 0L
+        supersededErrorSeqForActiveGen = 0L
+    }
+
+    private fun armWatchdogIfChanged(station: WorldRadioStation, key: WorldRadioWatchdogKey) {
+        if (armedWatchdogKey == key) return
+        if (armedWatchdogKey != null) {
+            onCancelWatchdog()
+        }
+        armedWatchdogKey = key
+        onScheduleWatchdog(station, key)
+    }
+
+    private fun cancelWatchdogInternal() {
+        armedWatchdogKey = null
+        onCancelWatchdog()
     }
 
     private fun isEffectivelyPausedFor(
@@ -159,7 +187,7 @@ internal class WorldRadioPlaybackCoordinator(
         return when (decision) {
             is WorldRadioPlaybackMachine.PlaybackGateDecision.Deny -> {
                 stopPlaybackOnly()
-                onCancelWatchdog()
+                cancelWatchdogInternal()
                 val committed = stateFlow.updateAndGet { st ->
                     WorldRadioPlaybackMachine.applyPlayRequestDenied(st, station, decision)
                 }
@@ -215,14 +243,17 @@ internal class WorldRadioPlaybackCoordinator(
             location = listOf(station.city, station.country).filter { it.isNotBlank() }.joinToString(", "),
         )
         activeStreamGeneration = streamGen
-        onScheduleWatchdog(station, streamGen)
+        armWatchdogIfChanged(
+            station = station,
+            key = WorldRadioWatchdogKey(generation = streamGen, pauseAckSeq = 0L, supersededErrorSeq = 0L),
+        )
         dispatchToMediaController(station, streamGeneration = streamGen)
         onSyncTimers(committed)
         return committed
     }
 
     fun pauseActivePlayback(): WorldRadioUiState {
-        onCancelWatchdog()
+        cancelWatchdogInternal()
         pendingPlayStation = null
         pendingPlayGeneration = null
         val mc = cachedController
@@ -254,7 +285,7 @@ internal class WorldRadioPlaybackCoordinator(
 
     fun switchToAmbientLocal(startAmbientEngine: () -> Boolean): Boolean {
         stopPlaybackOnly()
-        onCancelWatchdog()
+        cancelWatchdogInternal()
         if (!startAmbientEngine()) {
             val committed = stateFlow.updateAndGet { st ->
                 WorldRadioPlaybackMachine.applyStopAmbient(st)
@@ -277,6 +308,7 @@ internal class WorldRadioPlaybackCoordinator(
     }
 
     fun stopPlaybackOnly() {
+        cancelWatchdogInternal()
         pendingPlayStation = null
         pendingPlayGeneration = null
         clearPauseTracking()
@@ -311,13 +343,13 @@ internal class WorldRadioPlaybackCoordinator(
         if (!committed.ambientPlaying) {
             activeStreamGeneration = 0L
             clearPauseTracking()
-            onCancelWatchdog()
+            cancelWatchdogInternal()
         }
         onSyncTimers(committed)
     }
 
     private fun retireUnplayedRequestAsOffline(preserveAmbient: Boolean) {
-        onCancelWatchdog()
+        cancelWatchdogInternal()
         pendingPlayStation = null
         pendingPlayGeneration = null
         clearPauseTracking()
@@ -413,21 +445,31 @@ internal class WorldRadioPlaybackCoordinator(
 
         // 3. Evaluate unseen error sequence for the active, non-paused stream BEFORE provisional
         //    reconnect IDLE or stale UI PAUSED can hide a conflated resume + error.
-        //    Errors recorded while explicitly paused or superseded by a newer confirmed resume are
-        //    consumed without skipping so we fall through to reduce the current bus snapshot.
+        //    - Paused errors (lastErrorExplicitPaused == true) are ALWAYS consumed without skipping.
+        //    - Unpaused errors are superseded ONLY by actual post-error reprepare or active playback
+        //      (playbackActivitySequence > lastErrorActivitySeq && playbackState != STATE_IDLE),
+        //      NEVER solely by playWhenReady=true while the player remains STATE_IDLE!
         val hasNewError = bus.lastErrorSeq > lastObservedErrorSeq
         if (hasNewError) {
             lastObservedErrorSeq = bus.lastErrorSeq
         }
 
         val errorOccurredWhilePaused = bus.lastErrorExplicitPaused
-        val errorSupersededByNewerResume = confirmedResumeOnBus &&
-            bus.playWhenReadySequence > bus.lastErrorPlayWhenReadySeq
+        val errorSupersededByActivity = !bus.explicitPaused &&
+            bus.playbackState != androidx.media3.common.Player.STATE_IDLE &&
+            bus.playbackActivitySequence > bus.lastErrorActivitySeq
+        if (hasNewError &&
+            matchingActiveBus &&
+            bus.lastErrorGeneration == expectedGen &&
+            (errorOccurredWhilePaused || errorSupersededByActivity)
+        ) {
+            supersededErrorSeqForActiveGen = supersededErrorSeqForActiveGen.coerceAtLeast(bus.lastErrorSeq)
+        }
 
         val allowsFailureRecovery = !curState.ambientPlaying &&
             !streamEffectivelyPaused &&
             !errorOccurredWhilePaused &&
-            !errorSupersededByNewerResume &&
+            !errorSupersededByActivity &&
             curState.playbackStatus != WorldRadioPlaybackStatus.ERROR &&
             (curState.playbackStatus != WorldRadioPlaybackStatus.IDLE || matchingActiveBus)
 
@@ -445,9 +487,7 @@ internal class WorldRadioPlaybackCoordinator(
 
         // 4. Apply bus snapshot atomically, passing unified effectivelyPaused so confirmed
         //    bridge/notification pauses also reduce STATE_IDLE/PLAYING to PAUSED cleanly.
-        var previousStatus = WorldRadioPlaybackStatus.IDLE
         val committed = stateFlow.updateAndGet { cur ->
-            previousStatus = cur.playbackStatus
             WorldRadioPlaybackMachine.applyBusSnapshot(
                 state = cur,
                 bus = bus,
@@ -461,15 +501,17 @@ internal class WorldRadioPlaybackCoordinator(
             WorldRadioPlaybackStatus.PAUSED,
             WorldRadioPlaybackStatus.IDLE,
             WorldRadioPlaybackStatus.ERROR,
-            -> onCancelWatchdog()
+            -> cancelWatchdogInternal()
 
             WorldRadioPlaybackStatus.BUFFERING -> {
-                if (previousStatus != WorldRadioPlaybackStatus.BUFFERING &&
-                    expectedGen > 0L &&
-                    !effectivelyPaused
-                ) {
+                if (expectedGen > 0L && !effectivelyPaused) {
+                    val expectedKey = WorldRadioWatchdogKey(
+                        generation = expectedGen,
+                        pauseAckSeq = if (matchingActiveBus) bus.lastExplicitPauseSeq else 0L,
+                        supersededErrorSeq = supersededErrorSeqForActiveGen,
+                    )
                     committed.currentStation?.let { station ->
-                        onScheduleWatchdog(station, expectedGen)
+                        armWatchdogIfChanged(station, expectedKey)
                     }
                 }
             }
@@ -480,33 +522,44 @@ internal class WorldRadioPlaybackCoordinator(
     }
 
     fun onBufferingWatchdogTimeout(station: WorldRadioStation, expectedGeneration: Long) {
-        if (released || expectedGeneration <= 0L) return
-        if (activeStreamGeneration != expectedGeneration) return
+        onBufferingWatchdogTimeout(
+            station = station,
+            expectedKey = WorldRadioWatchdogKey(generation = expectedGeneration, pauseAckSeq = 0L, supersededErrorSeq = 0L),
+        )
+    }
+
+    fun onBufferingWatchdogTimeout(station: WorldRadioStation, expectedKey: WorldRadioWatchdogKey) {
+        if (released || expectedKey.generation <= 0L) return
+        if (activeStreamGeneration != expectedKey.generation) return
+        if (armedWatchdogKey != expectedKey) return
 
         // Reconcile the latest matching bus snapshot on Main FIRST so any queued pause, PLAYING,
-        // bus.reset(), or unseen active-generation error takes precedence over a stale timeout.
+        // bus.reset(), unseen active-generation error, or conflated pause->reprepare->resume
+        // updates state and (if needed) rearms a fresh watchdog under a newer key.
         val latestBus = WorldRadioPlaybackBus.state.value
         val shouldReconcileBus =
-            (!latestBus.streamActive && latestBus.resetGeneration >= expectedGeneration) ||
-                (latestBus.streamActive && latestBus.streamGeneration == expectedGeneration)
+            (!latestBus.streamActive && latestBus.resetGeneration >= expectedKey.generation) ||
+                (latestBus.streamActive && latestBus.streamGeneration == expectedKey.generation)
         if (shouldReconcileBus) {
             processBusSnapshotOnMain(latestBus)
         }
 
-        if (released || activeStreamGeneration != expectedGeneration) return
-        if (isEffectivelyPausedFor(expectedGeneration, WorldRadioPlaybackBus.state.value)) return
+        // Discard immediately if reconciliation cleared, superseded, or rearmed the watchdog!
+        if (released || activeStreamGeneration != expectedKey.generation) return
+        if (armedWatchdogKey != expectedKey) return
+        if (isEffectivelyPausedFor(expectedKey.generation, WorldRadioPlaybackBus.state.value)) return
         val st = stateFlow.value
         if (st.playbackStatus == WorldRadioPlaybackStatus.BUFFERING &&
             st.currentStation?.stationUuid == station.stationUuid
         ) {
-            handleActiveStreamFailure(expectedGeneration = expectedGeneration)
+            handleActiveStreamFailure(expectedGeneration = expectedKey.generation)
         }
     }
 
     fun handleActiveStreamFailure(expectedGeneration: Long) {
         if (released || expectedGeneration <= 0L || expectedGeneration != activeStreamGeneration) return
         if (isEffectivelyPausedFor(expectedGeneration, WorldRadioPlaybackBus.state.value)) return
-        onCancelWatchdog()
+        cancelWatchdogInternal()
         val st = stateFlow.value
         if (st.ambientPlaying) return
         val failed = st.currentStation ?: return
@@ -651,7 +704,7 @@ internal class WorldRadioPlaybackCoordinator(
 
     fun release() {
         released = true
-        onCancelWatchdog()
+        cancelWatchdogInternal()
         stopPlaybackOnly()
         pendingConnection?.let { conn ->
             runCatching { conn.handle.cancel() }
@@ -864,8 +917,8 @@ class WorldRadioController(
         connectController = { connId, onDisconnected ->
             connectRealMediaController(connId, onDisconnected)
         },
-        onScheduleWatchdog = { station, expectedGen ->
-            startBufferingWatchdog(station, expectedGeneration = expectedGen)
+        onScheduleWatchdog = { station, key ->
+            startBufferingWatchdog(station, expectedKey = key)
         },
         onCancelWatchdog = {
             bufferWatchdogJob?.cancel()
@@ -1300,11 +1353,11 @@ class WorldRadioController(
         }
     }
 
-    private fun startBufferingWatchdog(station: WorldRadioStation, expectedGeneration: Long) {
+    private fun startBufferingWatchdog(station: WorldRadioStation, expectedKey: WorldRadioWatchdogKey) {
         bufferWatchdogJob?.cancel()
         bufferWatchdogJob = scope.launch(Dispatchers.Main) {
             delay(WorldRadioPlaybackMachine.BUFFER_TIMEOUT_MS)
-            coordinator.onBufferingWatchdogTimeout(station, expectedGeneration)
+            coordinator.onBufferingWatchdogTimeout(station, expectedKey)
         }
     }
 
