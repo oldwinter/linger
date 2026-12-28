@@ -296,6 +296,74 @@ func TestWindowsSkillScanNTFSJunctionCrossRootDedup(t *testing.T) {
 		}
 	})
 
+	t.Run("case_only_junction_scan_and_package_parity", func(t *testing.T) {
+		home := t.TempDir()
+		agentsRoot := filepath.Join(home, ".agents", "skills")
+		codexRoot := filepath.Join(home, ".codex", "skills")
+
+		// Intra-root case-only junction: "Report" -> "group/report" (manifest name "report").
+		nestedReport := filepath.Join(agentsRoot, "group", "report")
+		writeSkillFile(t, filepath.Join(nestedReport, "SKILL.md"),
+			"---\nname: report\ndescription: Nested report skill\n---\n", 0o600)
+		createMklinkJunction(t, nestedReport, filepath.Join(agentsRoot, "Report"))
+
+		// True name mismatch: "shortcut" -> "group/other" (manifest name "other") must remain unsupported.
+		nestedOther := filepath.Join(agentsRoot, "group", "other")
+		writeSkillFile(t, filepath.Join(nestedOther, "SKILL.md"),
+			"---\nname: other\ndescription: Nested other skill\n---\n", 0o600)
+		createMklinkJunction(t, nestedOther, filepath.Join(agentsRoot, "shortcut"))
+
+		// Cross-root case-only junction: .agents/skills/Cross -> .codex/skills/cross.
+		codexCross := filepath.Join(codexRoot, "cross")
+		writeSkillFile(t, filepath.Join(codexCross, "SKILL.md"),
+			"---\nname: cross\ndescription: Cross-root codex skill\n---\n", 0o600)
+		createMklinkJunction(t, codexCross, filepath.Join(agentsRoot, "Cross"))
+
+		catalog := openTestCatalog(t, home, now)
+		scan := testCommand(now)
+		scan.RuntimeType = "codex"
+		scanned := handleOutcome[scannedOutcome](t, catalog, scan)
+		if scanned.Outcome != wire.OutcomeSucceeded || len(scanned.Items) != 3 {
+			t.Fatalf("scan outcome=%q len=%d items=%+v, want succeeded/3", scanned.Outcome, len(scanned.Items), scanned.Items)
+		}
+		byName := make(map[string]Candidate, len(scanned.Items))
+		for _, item := range scanned.Items {
+			byName[item.Name] = item
+		}
+
+		// Case-only intra-root and cross-root junctions are ready and packageable with and without SHA.
+		for _, name := range []string{"report", "cross"} {
+			cand, ok := byName[name]
+			if !ok || cand.Importability != "ready" || cand.PackageSHA256 == "" {
+				t.Fatalf("case-only junction candidate %q = %+v, want ready", name, cand)
+			}
+			pkgNoSHA := handleOutcome[packagedOutcome](t, catalog, testPackageCommand(now, "codex", name))
+			if pkgNoSHA.Outcome != wire.OutcomeSucceeded || pkgNoSHA.PackageSHA256 != cand.PackageSHA256 {
+				t.Fatalf("package %q without SHA = %+v, want succeeded/%s", name, pkgNoSHA, cand.PackageSHA256)
+			}
+			pkgWithSHACmd := testPackageCommand(now, "codex", name)
+			pkgWithSHACmd.ExpectedPackageSHA256 = cand.PackageSHA256
+			pkgWithSHA := handleOutcome[packagedOutcome](t, catalog, pkgWithSHACmd)
+			if pkgWithSHA.Outcome != wire.OutcomeSucceeded || pkgWithSHA.PackageSHA256 != cand.PackageSHA256 {
+				t.Fatalf("package %q with SHA = %+v, want succeeded/%s", name, pkgWithSHA, cand.PackageSHA256)
+			}
+		}
+
+		// True mismatched entry name ("shortcut" -> "group/other") remains unsupported.
+		otherCand, ok := byName["other"]
+		if !ok || otherCand.Importability != "unsupported" || otherCand.ErrorCode != "LOCAL_SKILL_NAME_MISMATCH" {
+			t.Fatalf("mismatched junction candidate = %+v, want unsupported/LOCAL_SKILL_NAME_MISMATCH", otherCand)
+		}
+		pkgOther := handleOutcome[failedOutcome](t, catalog, testPackageCommand(now, "codex", "other"))
+		if pkgOther.Outcome != wire.OutcomeFailed || pkgOther.Error.Code != "LOCAL_SKILL_NOT_FOUND" {
+			t.Fatalf("package other = %+v, want LOCAL_SKILL_NOT_FOUND", pkgOther)
+		}
+		pkgShortcut := handleOutcome[failedOutcome](t, catalog, testPackageCommand(now, "codex", "shortcut"))
+		if pkgShortcut.Outcome != wire.OutcomeFailed || pkgShortcut.Error.Code != "LOCAL_SKILL_NAME_MISMATCH" {
+			t.Fatalf("package shortcut = %+v, want LOCAL_SKILL_NAME_MISMATCH", pkgShortcut)
+		}
+	})
+
 	t.Run("mixed_case_codex_home_and_drive_letter_normalization_parity", func(t *testing.T) {
 		home := t.TempDir()
 		codexHome := filepath.Join(home, "CustomCodexHome")

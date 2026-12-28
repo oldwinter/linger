@@ -176,7 +176,7 @@ func inspectCandidate(root, source string, currentUID int) *Candidate {
 			defer dir.Close()
 			var inspected *InspectedSkill
 			inspected, inspectErr = inspectSkillDir(dir, currentUID)
-			if inspectErr == nil && filepath.Base(source) != inspected.Name {
+			if inspectErr == nil && !matchesPackageLookupName(root, source, canonicalSource, inspected.Name) {
 				inspectErr = &catalogError{Code: "LOCAL_SKILL_NAME_MISMATCH", Message: "Local Skill name does not match its directory"}
 			}
 			if inspectErr == nil {
@@ -589,6 +589,30 @@ func safeCandidateName(value string) string {
 func isPathInside(root, candidate string) bool {
 	relative, err := filepath.Rel(root, candidate)
 	return err == nil && relative != "." && relative != ".." && !filepath.IsAbs(relative) && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+// matchesPackageLookupName ensures scan only advertises ready when
+// packageSkill's lookup at filepath.Join(root, skillName) resolves to the same
+// validated canonical directory (exact match on case-sensitive filesystems, or
+// verified same-target case-only match on case-insensitive filesystems).
+func matchesPackageLookupName(root, source, canonicalSource, skillName string) bool {
+	base := filepath.Base(source)
+	if base == skillName {
+		return true
+	}
+	if !strings.EqualFold(base, skillName) {
+		return false
+	}
+	lookupPath := filepath.Join(root, skillName)
+	lookupInfo, err := os.Lstat(lookupPath)
+	if err != nil {
+		return false
+	}
+	if !lookupInfo.IsDir() && lookupInfo.Mode()&os.ModeSymlink == 0 && !isDirectoryJunction(lookupPath, lookupInfo) {
+		return false
+	}
+	resolvedLookup, err := resolveCanonicalPath(lookupPath)
+	return err == nil && filepath.Clean(resolvedLookup) == filepath.Clean(canonicalSource)
 }
 
 func containsSkillManifest(source string) bool {
