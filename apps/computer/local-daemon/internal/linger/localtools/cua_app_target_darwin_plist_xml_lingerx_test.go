@@ -580,4 +580,40 @@ func TestParseDarwinXMLPlistDeclStrictGrammar(t *testing.T) {
 			}
 		})
 	}
+
+	wireEncodings := []struct {
+		name   string
+		encode func(string) []byte
+	}{
+		{name: "utf8", encode: func(s string) []byte { return []byte(s) }},
+		{name: "utf8_bom", encode: func(s string) []byte { return append([]byte{0xEF, 0xBB, 0xBF}, s...) }},
+		{name: "utf16le_bom", encode: func(s string) []byte { return encodeUTF16WithBOMForTest(s, binary.LittleEndian) }},
+		{name: "utf16be_bom", encode: func(s string) []byte { return encodeUTF16WithBOMForTest(s, binary.BigEndian) }},
+	}
+	for _, enc := range wireEncodings {
+		t.Run("leading_pi_before_xml_decl_rejected/"+enc.name, func(t *testing.T) {
+			data := enc.encode(`<?pi foo?><?xml version="1.0"?>` + body)
+			if m, ok := parseDarwinXMLPlistStringMap(data); ok || m != nil {
+				t.Fatalf("parseDarwinXMLPlistStringMap(%s) = (%+v, %v), want (nil, false)", enc.name, m, ok)
+			}
+			if m, ok := parseDarwinPlistStringMap(data); ok || m != nil {
+				t.Fatalf("parseDarwinPlistStringMap(%s) = (%+v, %v), want (nil, false)", enc.name, m, ok)
+			}
+			if m := parseDarwinStringsFile(data); m != nil {
+				t.Fatalf("parseDarwinStringsFile(%s) = %+v, want nil", enc.name, m)
+			}
+		})
+		t.Run("leading_pi_without_xml_decl_accepted/"+enc.name, func(t *testing.T) {
+			data := enc.encode(`<?pi foo?>` + body)
+			if m, ok := parseDarwinXMLPlistStringMap(data); !ok || m["CFBundleIdentifier"] != "com.example.decl" || m["CFBundleDisplayName"] != "DeclApp" {
+				t.Fatalf("parseDarwinXMLPlistStringMap(%s) = (%+v, %v), want valid", enc.name, m, ok)
+			}
+			if m, ok := parseDarwinPlistStringMap(data); !ok || m["CFBundleIdentifier"] != "com.example.decl" || m["CFBundleDisplayName"] != "DeclApp" {
+				t.Fatalf("parseDarwinPlistStringMap(%s) = (%+v, %v), want valid", enc.name, m, ok)
+			}
+			if m := parseDarwinStringsFile(data); m["CFBundleIdentifier"] != "com.example.decl" || m["CFBundleDisplayName"] != "DeclApp" {
+				t.Fatalf("parseDarwinStringsFile(%s) = %+v, want valid", enc.name, m)
+			}
+		})
+	}
 }

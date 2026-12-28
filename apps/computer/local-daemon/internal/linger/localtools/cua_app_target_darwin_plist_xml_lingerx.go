@@ -286,7 +286,7 @@ func classifyDarwinStringsXMLPrefix(data []byte) (maybeXML, definiteXML bool) {
 	if len(prefix) == 0 || prefix[0] != '<' {
 		return false, false
 	}
-	definite := (len(prefix) >= 5 && bytes.EqualFold(prefix[:5], []byte("<?xml"))) ||
+	definite := bytes.HasPrefix(prefix, []byte("<?")) ||
 		bytes.HasPrefix(prefix, []byte("<plist")) ||
 		bytes.HasPrefix(prefix, []byte("<!DOCTYPE")) ||
 		bytes.HasPrefix(prefix, []byte("<!--"))
