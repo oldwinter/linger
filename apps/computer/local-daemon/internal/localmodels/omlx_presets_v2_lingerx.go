@@ -567,6 +567,42 @@ func ApplyModelOMLXConflictCapabilities(caps ModelPresetCapabilities, hasActiveL
 	return caps
 }
 
+// ApplyModelOMLXLiveConflictSnapshot applies a tri-state live oMLX settings
+// conflict probe onto caps so bidirectional mutual-exclusion enforcement
+// catches both LoRA/MoE -> speculative and speculative -> LoRA/MoE conflicts,
+// and fails closed when live settings could not be read reliably.
+func ApplyModelOMLXLiveConflictSnapshot(
+	caps ModelPresetCapabilities,
+	snap OMLXLiveConflictSnapshot,
+	failClosedOnUnknown bool,
+) ModelPresetCapabilities {
+	if snap.Readable {
+		if snap.ActiveLoRA == OMLXConflictStatusTrue {
+			caps.HasActiveLoRA = true
+		}
+		if snap.MoEOffload == OMLXConflictStatusTrue {
+			caps.MoEOffloadEnabled = true
+		}
+		if snap.ActiveSpeculative == OMLXConflictStatusTrue {
+			caps.HasActiveSpeculative = true
+		}
+		return caps
+	}
+	if failClosedOnUnknown {
+		caps.LiveConflictsUnknown = true
+		caps.LiveConflictsUnknownReason = snap.Reason
+	}
+	return caps
+}
+
+func presetEnablesMutuallyExclusiveFeature(p ModelPreset) bool {
+	return p.SpeculativeDecoding == ModelPresetSpeculativeDecodingDFlash ||
+		p.SpeculativeDecoding == ModelPresetSpeculativeDecodingMTP ||
+		p.SpeculativeDrafter != "" ||
+		p.LoRAAdapter != "" ||
+		(p.MoEOffloadEnabled != nil && *p.MoEOffloadEnabled)
+}
+
 // BuildOMLXModelSettingsPatch maps preset into the upstream oMLX
 // PUT /admin/api/models/{id}/settings JSON object. When includeClears is true,
 // unset/nil optional limits emit their explicit reset keys (for example
@@ -926,13 +962,15 @@ func (b *OMLXBackend) putModelSettingsRaw(ctx context.Context, servedID string, 
 	if b == nil {
 		return 0, nil, errors.New("omlx backend is nil")
 	}
-	if b.IsExplicitlyStoppedOrClosed() {
-		return 0, nil, errors.New("managed oMLX backend is stopped")
-	}
 	if !ValidOMLXServedModelPathSegment(servedID) {
 		return 0, nil, errors.New("invalid omlx served model path segment")
 	}
-	endpoint := b.baseURL + "/admin/api/models/" + url.PathEscape(servedID) + "/settings"
+	reqCtx, expectGen, exited, baseURL, done, err := b.beginCurrentManagedRequest(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer done()
+	endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/admin/api/models/" + url.PathEscape(servedID) + "/settings"
 	if validatedLoopbackURL(endpoint) == "" {
 		return 0, nil, errors.New("refusing non-loopback omlx settings request")
 	}
@@ -940,7 +978,7 @@ func (b *OMLXBackend) putModelSettingsRaw(ctx context.Context, servedID string, 
 	if err != nil {
 		return 0, nil, errors.New("encode omlx model settings")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(encoded))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, endpoint, bytes.NewReader(encoded))
 	if err != nil {
 		return 0, nil, errors.New("build omlx settings request")
 	}
@@ -951,12 +989,18 @@ func (b *OMLXBackend) putModelSettingsRaw(ctx context.Context, servedID string, 
 	ApplyOMLXCacheStoreOffHeader(req.Header)
 	resp, err := doObserved(b.client, req, "probe", "metadata")
 	if err != nil {
+		if cause := b.terminationCauseForBaseURL(expectGen, exited, baseURL); cause != nil {
+			return 0, nil, cause
+		}
 		return 0, nil, errors.New("omlx settings request failed")
 	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxOMLXSettings422BodyBytes+1))
+	if cause := b.terminationCauseForBaseURL(expectGen, exited, baseURL); cause != nil {
+		return 0, nil, cause
+	}
 	if readErr != nil {
 		return resp.StatusCode, nil, errors.New("failed reading omlx settings response")
 	}
@@ -1029,7 +1073,7 @@ func (b *OMLXBackend) ConfigureModelSettingsWithDegradation(
 			report.Degraded = len(report.UnsupportedFields) > 0
 			return report, nil
 		}
-		if statusCode == http.StatusNotFound || statusCode == http.StatusNotImplemented {
+		if statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed || statusCode == http.StatusNotImplemented {
 			for _, g := range remaining {
 				report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, g.PresetField)
 				report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, g.Capability)
@@ -1088,7 +1132,7 @@ func (b *OMLXBackend) ConfigureModelSettingsWithDegradation(
 			case subCode >= 200 && subCode < 300:
 				report.AppliedFields = appendUniqueSorted(report.AppliedFields, g.PresetField)
 				report.AppliedGroups = appendUniqueSorted(report.AppliedGroups, g.PresetField)
-			case subCode == http.StatusUnprocessableEntity || subCode == http.StatusNotFound || subCode == http.StatusNotImplemented:
+			case subCode == http.StatusUnprocessableEntity || subCode == http.StatusNotFound || subCode == http.StatusMethodNotAllowed || subCode == http.StatusNotImplemented:
 				report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, g.PresetField)
 				report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, g.Capability)
 			default:

@@ -275,7 +275,9 @@ func TestTransportCloneOneShotCallsDoNotLeakGoroutines(t *testing.T) {
 			if prb, err := ProbeOMLXCache(context.Background(), srv.URL, "secret-key", OMLXCacheProbeRequest{Prompt: "hello", ModelID: "qwen-test"}, srv.Client(), 2*time.Second); err != nil || !prb.Supported {
 				t.Fatalf("ProbeOMLXCache: %+v err=%v", prb, err)
 			}
-			_, _ = backend.DetectModelSpeculativeConflicts(context.Background(), "qwen-test")
+			if snap := backend.ProbeModelLiveConflicts(context.Background(), "qwen-test"); !snap.Readable {
+				t.Fatalf("ProbeModelLiveConflicts unreadable: %+v", snap)
+			}
 		}
 
 		waitForBoundedGoroutines(t, "OMLXWave2Endpoints(40 iterations)", baseline, maxDelta, 2*time.Second)

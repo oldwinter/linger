@@ -209,6 +209,9 @@ type fakeScript struct {
 	StatusAfter json.RawMessage `json:"status_after,omitempty"`
 	// MarkCancelled makes this call (a cancel) mark the download cancelled.
 	MarkCancelled bool `json:"mark_cancelled,omitempty"`
+	// AvailableFiles simulates remote repository shards for selective download
+	// tests, placing only files matching --file flags into <base-dir>/models.
+	AvailableFiles []string `json:"available_files,omitempty"`
 }
 
 type fakeLine struct {
@@ -337,6 +340,40 @@ func runFakeToolCore(ioCtx fakeToolIO, args []string) int {
 	}
 	if script.MarkCancelled {
 		_ = os.WriteFile(filepath.Join(state, "cancelled"), nil, 0o600)
+	}
+	if verb == "download" && len(script.AvailableFiles) > 0 {
+		var (
+			selected []string
+			baseDir  string
+		)
+		for i := 6; i < len(args); i++ {
+			switch args[i] {
+			case "--file":
+				if i+1 < len(args) {
+					selected = append(selected, args[i+1])
+					i++
+				}
+			case "--base-dir":
+				if i+1 < len(args) {
+					baseDir = args[i+1]
+					i++
+				}
+			}
+		}
+		if baseDir != "" {
+			weightsDir := filepath.Join(baseDir, "models")
+			filtered, filterErr := FilterSelectedDownloadFiles(weightsDir, script.AvailableFiles, selected)
+			if filterErr != nil {
+				_, _ = fmt.Fprintln(ioCtx.stderr, filterErr.Error())
+				return 2
+			}
+			for _, rel := range filtered {
+				if _, placeErr := PlaceSelectedDownloadFileAtomic(weightsDir, rel, strings.NewReader("shard:"+rel), 4096); placeErr != nil {
+					_, _ = fmt.Fprintln(ioCtx.stderr, placeErr.Error())
+					return 2
+				}
+			}
+		}
 	}
 	for _, line := range script.Lines {
 		if line.WaitFile != "" {

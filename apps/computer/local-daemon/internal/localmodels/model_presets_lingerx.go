@@ -153,6 +153,9 @@ type ModelPresetCapabilities struct {
 	SupportsSpeculativeDecoding               bool              `json:"supports_speculative_decoding"`
 	HasActiveLoRA                             bool              `json:"has_active_lora,omitempty"`
 	MoEOffloadEnabled                         bool              `json:"moe_offload_enabled,omitempty"`
+	HasActiveSpeculative                      bool              `json:"has_active_speculative,omitempty"`
+	LiveConflictsUnknown                      bool              `json:"live_conflicts_unknown,omitempty"`
+	LiveConflictsUnknownReason                string            `json:"live_conflicts_unknown_reason,omitempty"`
 	SupportsReloadApply                       bool              `json:"supports_reload_apply"`
 	KVCacheCompressionRequiresReload          bool              `json:"kv_cache_compression_requires_reload,omitempty"`
 	KVCacheCompressionInvalidatesLegacyPrefix bool              `json:"kv_cache_compression_invalidates_legacy_prefix_cache,omitempty"`
@@ -711,16 +714,35 @@ func ClampAndValidateModelPreset(
 		out.MoEOffloadEnabled = &v
 	}
 
-	// Mandatory server-side mutual-exclusion guard: enabling DFlash or MTP
-	// speculative decoding MUST fail closed when active LoRA or MoE SSD Offload
-	// is enabled on the preset or target model.
-	if out.SpeculativeDecoding == ModelPresetSpeculativeDecodingDFlash || out.SpeculativeDecoding == ModelPresetSpeculativeDecodingMTP {
-		if caps.HasActiveLoRA || out.LoRAAdapter != "" {
+	// Mandatory server-side bidirectional mutual-exclusion guard:
+	// 1. Enabling DFlash or MTP speculative decoding MUST fail closed when
+	//    active LoRA or MoE SSD offload is enabled on the preset or live model.
+	// 2. Enabling LoRA or MoE SSD offload MUST fail closed when DFlash or MTP
+	//    speculative decoding is active on the preset or live model (unless the
+	//    preset explicitly turns speculative decoding off).
+	// 3. When live model conflict state is unknown/unreadable, enabling any
+	//    mutually exclusive feature fails closed rather than bypassing checks.
+	specEnabled := out.SpeculativeDecoding == ModelPresetSpeculativeDecodingDFlash || out.SpeculativeDecoding == ModelPresetSpeculativeDecodingMTP
+	specExplicitlyOff := out.SpeculativeDecoding == ModelPresetSpeculativeDecodingOff
+	enablesLoRA := out.LoRAAdapter != ""
+	enablesMoE := out.MoEOffloadEnabled != nil && *out.MoEOffloadEnabled
+
+	if specEnabled {
+		if caps.HasActiveLoRA || enablesLoRA {
 			return ModelPreset{}, nil, ErrSpeculativeLoRAConflict
 		}
-		if caps.MoEOffloadEnabled || (out.MoEOffloadEnabled != nil && *out.MoEOffloadEnabled) {
+		if caps.MoEOffloadEnabled || enablesMoE {
 			return ModelPreset{}, nil, ErrSpeculativeMoEOffloadConflict
 		}
+	}
+	if enablesLoRA && (specEnabled || (caps.HasActiveSpeculative && !specExplicitlyOff)) {
+		return ModelPreset{}, nil, ErrSpeculativeLoRAConflict
+	}
+	if enablesMoE && (specEnabled || (caps.HasActiveSpeculative && !specExplicitlyOff)) {
+		return ModelPreset{}, nil, ErrSpeculativeMoEOffloadConflict
+	}
+	if caps.LiveConflictsUnknown && (specEnabled || enablesLoRA || enablesMoE) {
+		return ModelPreset{}, nil, ErrSpeculativeConflictStateUnknown
 	}
 
 	out.UpdatedAt = in.UpdatedAt

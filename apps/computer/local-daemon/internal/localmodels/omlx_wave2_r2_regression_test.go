@@ -1,0 +1,1188 @@
+package localmodels
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+)
+
+// TestOMLXWave2SelectiveDownloadEndToEndCLIAndKit verifies P1-1 end-to-end from
+// POST /v1/local-models/omlx/download through Library.Act into BOTH CLI (--file)
+// and Kit HTTP (POST /v1/library/actions selected_files) downloaders, plus
+// symlink/traversal rejection and atomic file placement.
+func TestOMLXWave2SelectiveDownloadEndToEndCLIAndKit(t *testing.T) {
+	t.Run("cli_single_shard_download_and_symlink_safety", func(t *testing.T) {
+		fake := newFakeTool(t)
+		fake.write("status.json", status(model("qwen3-8b:4bit", "absent")))
+		fake.script("download", fakeScript{
+			AvailableFiles: []string{
+				"config.json",
+				"model-00001-of-00002.safetensors",
+				"model-00002-of-00002.safetensors",
+			},
+			Lines: []fakeLine{
+				{Line: progressLine("qwen3-8b:4bit", "download", 1, 2)},
+				{Line: resultLine("qwen3-8b:4bit")},
+			},
+		})
+		lib := newLibrary(t, fake, &recorder{}, 10*time.Second)
+		presets := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{
+			StateDir: t.TempDir(),
+			Library:  lib,
+		})
+		mux := NewUnifiedLocalModelsControlHandler(nil, nil, presets)
+
+		// 1. Traversal filename fails closed before invoking tool.
+		recBad := httptest.NewRecorder()
+		mux.ServeHTTP(recBad, httptest.NewRequest(
+			http.MethodPost,
+			"/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"qwen3-8b:4bit","selected_files":["../escape.safetensors"]}`),
+		))
+		if recBad.Code != http.StatusBadRequest || !strings.Contains(recBad.Body.String(), "invalid_selected_files") {
+			t.Fatalf("traversal download status=%d body=%s", recBad.Code, recBad.Body.String())
+		}
+
+		// 2. Symlink inside weights directory fails closed before invoking tool.
+		modelsDir := lib.ModelsDir()
+		if err := os.MkdirAll(modelsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS != "windows" {
+			outside := filepath.Join(t.TempDir(), "outside.bin")
+			_ = os.WriteFile(outside, []byte("secret"), 0o600)
+			if err := os.Symlink(outside, filepath.Join(modelsDir, "link.safetensors")); err != nil {
+				t.Fatalf("symlink: %v", err)
+			}
+			recSym := httptest.NewRecorder()
+			mux.ServeHTTP(recSym, httptest.NewRequest(
+				http.MethodPost,
+				"/v1/local-models/omlx/download",
+				strings.NewReader(`{"model_id":"qwen3-8b:4bit","selected_files":["link.safetensors"]}`),
+			))
+			if recSym.Code != http.StatusBadRequest || !strings.Contains(recSym.Body.String(), "invalid_selected_files") {
+				t.Fatalf("symlink download status=%d body=%s", recSym.Code, recSym.Body.String())
+			}
+		}
+
+		// 3. Selecting 1 shard downloads ONLY that shard in the exact weightsDir.
+		recOK := httptest.NewRecorder()
+		mux.ServeHTTP(recOK, httptest.NewRequest(
+			http.MethodPost,
+			"/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"qwen3-8b:4bit","selected_files":["model-00001-of-00002.safetensors"]}`),
+		))
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("selective CLI download status=%d body=%s", recOK.Code, recOK.Body.String())
+		}
+		var env struct {
+			OK   bool                        `json:"ok"`
+			Data OMLXSelectiveDownloadResult `json:"data"`
+		}
+		if err := json.Unmarshal(recOK.Body.Bytes(), &env); err != nil {
+			t.Fatalf("decode download response: %v", err)
+		}
+		if !env.OK || !env.Data.Accepted || !slices.Equal(env.Data.SelectedFiles, []string{"model-00001-of-00002.safetensors"}) {
+			t.Fatalf("unexpected download envelope: %+v", env)
+		}
+		waitFor(t, "selected shard placed on disk", func() bool {
+			_, err := os.Stat(filepath.Join(modelsDir, "model-00001-of-00002.safetensors"))
+			return err == nil
+		})
+		if _, err := os.Stat(filepath.Join(modelsDir, "model-00002-of-00002.safetensors")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unselected shard 2 must not be downloaded, stat err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(modelsDir, "config.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unselected config.json must not be downloaded, stat err=%v", err)
+		}
+
+		// 4. Atomic file placement enforces permissions, size cap, and leaves no stray temp files.
+		placed, err := PlaceSelectedDownloadFileAtomic(modelsDir, "sub/piece.bin", strings.NewReader("payload-123"), 64)
+		if err != nil {
+			t.Fatalf("PlaceSelectedDownloadFileAtomic: %v", err)
+		}
+		raw, err := os.ReadFile(placed)
+		if err != nil || string(raw) != "payload-123" {
+			t.Fatalf("placed content=%q err=%v", string(raw), err)
+		}
+		if _, err := PlaceSelectedDownloadFileAtomic(modelsDir, "sub/too-big.bin", strings.NewReader(strings.Repeat("z", 128)), 64); !errors.Is(err, ErrInvalidSelectedDownloadFiles) {
+			t.Fatalf("oversize atomic write err=%v, want ErrInvalidSelectedDownloadFiles", err)
+		}
+	})
+
+	t.Run("kit_http_single_shard_download", func(t *testing.T) {
+		fake := newFakeTool(t)
+		fake.write("status.json", status(model("qwen3-8b:4bit", "absent")))
+		// Enable Kit HTTP management path by creating model_server.py and model_management.py markers.
+		pkgDir := filepath.Join(fake.tool.ModuleDirectory, "localmodels")
+		if err := os.MkdirAll(pkgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pkgDir, "model_server.py"), []byte("# fake kit server\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pkgDir, "model_management.py"), []byte("# fake kit management\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		modelsDir := filepath.Join(fake.tool.BaseDirectory, "models")
+		var (
+			mu          sync.Mutex
+			gotActions  []Action
+			kitAvail    = []string{"config.json", "shard-01.safetensors", "shard-02.safetensors"}
+			mgmtSecret  = strings.Repeat("y", 40)
+			serveSecret = strings.Repeat("x", 40)
+		)
+		kitSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/library/status":
+				data, err := os.ReadFile(filepath.Join(fake.state, "status.json"))
+				if err != nil {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write(data)
+			case r.Method == http.MethodPost && r.URL.Path == libraryActions:
+				if r.Header.Get("Authorization") != "Bearer "+mgmtSecret {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				var act Action
+				if err := json.NewDecoder(r.Body).Decode(&act); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				gotActions = append(gotActions, act)
+				mu.Unlock()
+				filtered, err := FilterSelectedDownloadFiles(modelsDir, kitAvail, act.SelectedFiles)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				for _, rel := range filtered {
+					if _, pErr := PlaceSelectedDownloadFileAtomic(modelsDir, rel, strings.NewReader("kit:"+rel), 4096); pErr != nil {
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+				}
+				jobID := r.Header.Get("X-LocalModels-Request")
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = fmt.Fprintf(w, `{"job_id":%q}`, jobID)
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/jobs/") && strings.HasSuffix(r.URL.Path, "/events"):
+				_, _ = fmt.Fprintf(w, "{\"data\":%s}\n", string(progressLine("qwen3-8b:4bit", "download", 1, 1)))
+				_, _ = fmt.Fprintf(w, "{\"data\":%s}\n", string(resultLine("qwen3-8b:4bit")))
+				_, _ = fmt.Fprintln(w, `{"exit_code":0}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(kitSrv.Close)
+
+		fake.write("handshake.json", map[string]any{
+			"schema":           "localmodels.model-server/v1",
+			"token":            serveSecret,
+			"management_token": mgmtSecret,
+			"capacity":         true,
+			"port":             kitSrv.Listener.Addr().(*net.TCPAddr).Port,
+		})
+
+		lib := newLibrary(t, fake, &recorder{}, 10*time.Second)
+		presets := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{
+			StateDir: t.TempDir(),
+			Library:  lib,
+		})
+		mux := NewUnifiedLocalModelsControlHandler(nil, nil, presets)
+
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPost,
+			"/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"qwen3-8b:4bit","selected_files":["shard-01.safetensors"]}`),
+		))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("selective Kit download status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		mu.Lock()
+		actionsCopy := slices.Clone(gotActions)
+		mu.Unlock()
+		if len(actionsCopy) != 1 || actionsCopy[0].Name != ActionDownload || !slices.Equal(actionsCopy[0].SelectedFiles, []string{"shard-01.safetensors"}) {
+			t.Fatalf("unexpected Kit actions payload: %+v", actionsCopy)
+		}
+		if _, err := os.Stat(filepath.Join(modelsDir, "shard-01.safetensors")); err != nil {
+			t.Fatalf("selected Kit shard missing: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(modelsDir, "shard-02.safetensors")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unselected Kit shard-02 must not be downloaded, stat err=%v", err)
+		}
+	})
+}
+
+// TestOMLXWave2BidirectionalLiveMutualExclusionAndUnknownState verifies P1-2:
+// bidirectional live mutual exclusion (live-only DFlash/MTP vs LoRA/MoE-only
+// save, live-only LoRA/MoE vs DFlash/MTP save) and explicit fail-closed
+// unknown-state handling when live GET /settings fails or returns bad JSON.
+func TestOMLXWave2BidirectionalLiveMutualExclusionAndUnknownState(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		liveSettingsGET = `{"turboquant_kv_enabled":false}`
+		liveStatusCode  = http.StatusOK
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models":
+			_, _ = w.Write([]byte(`{"models":[{"id":"qwen3-8b:4bit","loaded":false,"context_length":32768}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models/qwen3-8b:4bit/settings":
+			mu.Lock()
+			code := liveStatusCode
+			body := liveSettingsGET
+			mu.Unlock()
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(body))
+		case r.Method == http.MethodPut && r.URL.Path == "/admin/api/models/qwen3-8b:4bit/settings":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	stateDir := t.TempDir()
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:       "/usr/local/bin/omlx",
+		BaseURL:          srv.URL,
+		TotalMemoryBytes: 24 << 30,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	lib := New(Options{
+		StateDirectory:    stateDir,
+		Backends:          []LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{
+		StateDir: stateDir,
+		Library:  lib,
+	})
+
+	// 1. Live-only DFlash active on oMLX -> LoRA-only save MUST fail with 409 speculative_lora_conflict.
+	mu.Lock()
+	liveStatusCode = http.StatusOK
+	liveSettingsGET = `{"speculative_decoding":"dflash","speculative_enabled":true}`
+	mu.Unlock()
+
+	recLoRAOnly := httptest.NewRecorder()
+	handler.ServeHTTP(recLoRAOnly, httptest.NewRequest(http.MethodPut, "/v1/local-models/presets", strings.NewReader(`{
+		"model_id":"qwen3-8b:4bit",
+		"preset":{"lora_adapter":"adapter-v1"}
+	}`)))
+	if recLoRAOnly.Code != http.StatusConflict || !strings.Contains(recLoRAOnly.Body.String(), "speculative_lora_conflict") {
+		t.Fatalf("live-only DFlash vs LoRA-only save: status=%d body=%s", recLoRAOnly.Code, recLoRAOnly.Body.String())
+	}
+
+	// 2. Live-only MTP active on oMLX -> MoE-only save MUST fail with 409 speculative_moe_offload_conflict.
+	mu.Lock()
+	liveSettingsGET = `{"speculative_decoding":"mtp","speculative_enabled":true}`
+	mu.Unlock()
+
+	recMoEOnly := httptest.NewRecorder()
+	handler.ServeHTTP(recMoEOnly, httptest.NewRequest(http.MethodPut, "/v1/local-models/presets", strings.NewReader(`{
+		"model_id":"qwen3-8b:4bit",
+		"preset":{"moe_offload_enabled":true}
+	}`)))
+	if recMoEOnly.Code != http.StatusConflict || !strings.Contains(recMoEOnly.Body.String(), "speculative_moe_offload_conflict") {
+		t.Fatalf("live-only MTP vs MoE-only save: status=%d body=%s", recMoEOnly.Code, recMoEOnly.Body.String())
+	}
+
+	// 3. Explicit simultaneous disable of speculative ("off") + LoRA succeeds cleanly.
+	recCombo := httptest.NewRecorder()
+	handler.ServeHTTP(recCombo, httptest.NewRequest(http.MethodPut, "/v1/local-models/presets", strings.NewReader(`{
+		"model_id":"qwen3-8b:4bit",
+		"preset":{"speculative_decoding":"off","lora_adapter":"adapter-v1"}
+	}`)))
+	if recCombo.Code != http.StatusOK {
+		t.Fatalf("explicit speculative=off + lora_adapter should succeed, got %d %s", recCombo.Code, recCombo.Body.String())
+	}
+	// Reset saved preset back to clean.
+	recDel := httptest.NewRecorder()
+	handler.ServeHTTP(recDel, httptest.NewRequest(http.MethodDelete, "/v1/local-models/presets?model_id=qwen3-8b:4bit", nil))
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("delete preset failed: %d %s", recDel.Code, recDel.Body.String())
+	}
+
+	// 4. Failed / invalid live settings probe MUST fail closed with 503 speculative_conflict_check_unavailable
+	// (NEVER collapse to false/false to bypass mutual exclusion!).
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"http_500", http.StatusInternalServerError, `{"detail":"boom"}`},
+		{"http_401", http.StatusUnauthorized, `{"detail":"auth"}`},
+		{"invalid_json", http.StatusOK, `not-json`},
+	} {
+		t.Run("unknown_live_"+tc.name, func(t *testing.T) {
+			mu.Lock()
+			liveStatusCode = tc.status
+			liveSettingsGET = tc.body
+			mu.Unlock()
+
+			snap := backend.ProbeModelLiveConflicts(context.Background(), "qwen3-8b:4bit")
+			if snap.Readable || snap.ActiveLoRA != OMLXConflictStatusUnknown || snap.MoEOffload != OMLXConflictStatusUnknown || snap.ActiveSpeculative != OMLXConflictStatusUnknown {
+				t.Fatalf("expected tri-state Unknown snapshot, got %+v", snap)
+			}
+
+			for _, body := range []string{
+				`{"model_id":"qwen3-8b:4bit","preset":{"speculative_decoding":"dflash"}}`,
+				`{"model_id":"qwen3-8b:4bit","preset":{"lora_adapter":"adapter-v1"}}`,
+				`{"model_id":"qwen3-8b:4bit","preset":{"moe_offload_enabled":true}}`,
+			} {
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/v1/local-models/presets", strings.NewReader(body)))
+				if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "speculative_conflict_check_unavailable") {
+					t.Fatalf("%s (%s): expected 503 speculative_conflict_check_unavailable, got %d %s", tc.name, body, rec.Code, rec.Body.String())
+				}
+			}
+
+			// Turning speculative OFF must still succeed even when live settings are unreadable.
+			recOff := httptest.NewRecorder()
+			handler.ServeHTTP(recOff, httptest.NewRequest(http.MethodPut, "/v1/local-models/presets", strings.NewReader(`{
+				"model_id":"qwen3-8b:4bit",
+				"preset":{"speculative_decoding":"off"}
+			}`)))
+			if recOff.Code != http.StatusOK {
+				t.Fatalf("%s: turning speculative off must succeed, got %d %s", tc.name, recOff.Code, recOff.Body.String())
+			}
+		})
+	}
+
+	// 5. Load-time bidirectional enforcement: saved LoRA preset fails closed if live model has DFlash.
+	mu.Lock()
+	liveStatusCode = http.StatusOK
+	liveSettingsGET = `{"turboquant_kv_enabled":false}`
+	mu.Unlock()
+	caps := ResolveModelPresetCapabilities(EngineOMLX, true, 24<<30, 32768, "qwen3-8b:4bit")
+	if _, _, err := lib.PresetStore().Set("qwen3-8b:4bit", ModelPreset{LoRAAdapter: "adapter-v1"}, caps); err != nil {
+		t.Fatalf("seed LoRA preset: %v", err)
+	}
+	mu.Lock()
+	liveSettingsGET = `{"speculative_decoding":"dflash","speculative_enabled":true}`
+	mu.Unlock()
+	if _, err := lib.applyModelPresetBeforeOMLXLoad(context.Background(), "qwen3-8b:4bit", backend, true); !errors.Is(err, ErrSpeculativeLoRAConflict) {
+		t.Fatalf("load-time LoRA vs live DFlash err=%v, want ErrSpeculativeLoRAConflict", err)
+	}
+
+	// Load-time unknown live settings fails closed too.
+	mu.Lock()
+	liveStatusCode = http.StatusInternalServerError
+	liveSettingsGET = `{"detail":"down"}`
+	mu.Unlock()
+	if _, err := lib.applyModelPresetBeforeOMLXLoad(context.Background(), "qwen3-8b:4bit", backend, true); !errors.Is(err, ErrSpeculativeConflictStateUnknown) {
+		t.Fatalf("load-time unknown live settings err=%v, want ErrSpeculativeConflictStateUnknown", err)
+	}
+}
+
+// TestOMLXWave2Late422DoesNotStripNewerDeferredPreset verifies P1-3: a late
+// HTTP 422 from an older DFlash load MUST NOT strip a newer deferred MTP +
+// drafter preset written to disk while the older load was in flight.
+func TestOMLXWave2Late422DoesNotStripNewerDeferredPreset(t *testing.T) {
+	putEntered := make(chan struct{}, 2)
+	releasePut := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models":
+			_, _ = w.Write([]byte(`{"models":[{"id":"qwen3-8b:4bit","loaded":false,"context_length":32768}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models/qwen3-8b:4bit/settings":
+			_, _ = w.Write([]byte(`{"turboquant_kv_enabled":false}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/admin/api/models/qwen3-8b:4bit/settings":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["speculative_decoding"] == "dflash" {
+				select {
+				case putEntered <- struct{}{}:
+				default:
+				}
+				<-releasePut
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = w.Write([]byte(`{"detail":[{"type":"extra_forbidden","loc":["body","speculative_decoding"]}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	stateDir := t.TempDir()
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:       "/usr/local/bin/omlx",
+		BaseURL:          srv.URL,
+		TotalMemoryBytes: 24 << 30,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	lib := New(Options{
+		StateDirectory:    stateDir,
+		Backends:          []LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	modelID := "qwen3-8b:4bit"
+	caps := ResolveModelPresetCapabilities(EngineOMLX, true, 24<<30, 32768, modelID)
+	store := lib.PresetStore()
+	if _, _, err := store.Set(modelID, ModelPreset{
+		KVCacheCompression:  "affine8",
+		SpeculativeDecoding: "dflash",
+	}, caps); err != nil {
+		t.Fatalf("seed DFlash preset: %v", err)
+	}
+
+	// Start older DFlash preload; pause while PUT /settings is in flight.
+	doneCh := make(chan error, 1)
+	go func() {
+		_, applyErr := lib.applyModelPresetBeforeOMLXLoad(context.Background(), modelID, backend, true)
+		doneCh <- applyErr
+	}()
+
+	select {
+	case <-putEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for DFlash PUT /settings to enter")
+	}
+
+	// Save a newer deferred MTP + drafter preset while DFlash PUT is in flight!
+	handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{StateDir: stateDir, Library: lib})
+	recSave := httptest.NewRecorder()
+	handler.ServeHTTP(recSave, httptest.NewRequest(http.MethodPut, "/v1/local-models/presets", strings.NewReader(`{
+		"model_id":"qwen3-8b:4bit",
+		"apply_now":false,
+		"preset":{"speculative_decoding":"mtp","speculative_drafter":"qwen3-mtp-head:4bit"}
+	}`)))
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("deferred MTP save failed: %d %s", recSave.Code, recSave.Body.String())
+	}
+
+	// Release older DFlash PUT to receive late 422.
+	close(releasePut)
+	if err := <-doneCh; err != nil {
+		t.Fatalf("older DFlash preload returned unexpected error: %v", err)
+	}
+
+	// Newer MTP + drafter MUST remain completely intact on disk!
+	persisted, found, err := store.Get(modelID)
+	if err != nil || !found {
+		t.Fatalf("persisted preset missing: found=%v err=%v", found, err)
+	}
+	if persisted.SpeculativeDecoding != "mtp" || persisted.SpeculativeDrafter != "qwen3-mtp-head:4bit" || persisted.KVCacheCompression != "affine8" {
+		t.Fatalf("late 422 clobbered newer MTP+drafter preset on disk: %+v", persisted)
+	}
+
+	// Also verify explicit candidate path with late 422 does not strip newer MTP + drafter.
+	oldCandidate := &ModelPreset{KVCacheCompression: "affine8", SpeculativeDecoding: "dflash"}
+	if _, _, _, err := lib.applyExplicitPresetBeforeBackendLoad(context.Background(), modelID, backend, oldCandidate, true, false, 0); err != nil {
+		t.Fatalf("explicit candidate preload error: %v", err)
+	}
+	persisted2, found2, err := store.Get(modelID)
+	if err != nil || !found2 || persisted2.SpeculativeDecoding != "mtp" || persisted2.SpeculativeDrafter != "qwen3-mtp-head:4bit" {
+		t.Fatalf("explicit candidate late 422 clobbered newer MTP+drafter preset: found=%v preset=%+v err=%v", found2, persisted2, err)
+	}
+}
+
+// TestOMLXWave2UnexpectedExitRecoveryBeforeSettingsPutAndErrorPropagation
+// verifies P1-4: after an unexpected oMLX process exit, process recovery and
+// readiness complete FIRST, the preset is revalidated and applied to the
+// recovered process generation, and PUT errors are propagated instead of dropped.
+func TestOMLXWave2UnexpectedExitRecoveryBeforeSettingsPutAndErrorPropagation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("managed fake oMLX subprocess recovery test uses POSIX signal/kill semantics")
+	}
+
+	t.Run("recovers_process_first_and_applies_to_recovered_generation", func(t *testing.T) {
+		backend := startFakeManagedOMLXBackendEnv(t, map[string]string{
+			"LINGER_FAKE_OMLX_MODEL_ID": "qwen3-8b:4bit",
+		})
+		stateDir := t.TempDir()
+		lib := New(Options{
+			StateDirectory:    stateDir,
+			Backends:          []LocalModelBackend{backend},
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(context.Background())
+
+		snap := lib.Snapshot()
+		if snap == nil || len(snap.Models) == 0 {
+			t.Fatalf("expected fake oMLX model in snapshot, got %+v", snap)
+		}
+		modelID := snap.Models[0].ID
+		caps := ResolveModelPresetCapabilities(EngineOMLX, true, 24<<30, 32768, modelID)
+		if _, _, err := lib.PresetStore().Set(modelID, ModelPreset{
+			KVCacheCompression:  "affine8",
+			SpeculativeDecoding: "dflash",
+			SpeculativeDrafter:  "draft-v1:4bit",
+		}, caps); err != nil {
+			t.Fatalf("seed preset: %v", err)
+		}
+
+		// Record gen1 PID and simulate an unexpected process crash!
+		gen1 := backend.lifecycleSnapshot().processGeneration
+		backend.mu.Lock()
+		proc := backend.cmd.Process
+		backend.mu.Unlock()
+		if proc == nil {
+			t.Fatal("expected running fake oMLX subprocess")
+		}
+		pid1 := proc.Pid
+		if err := proc.Kill(); err != nil {
+			t.Fatalf("kill fake oMLX: %v", err)
+		}
+		waitFor(t, "unexpected exit observed", func() bool {
+			return backend.NeedsManagedRecovery()
+		})
+
+		// applyModelPresetBeforeOMLXLoad MUST recover first, then revalidate and PUT settings to gen2!
+		applied, err := lib.applyModelPresetBeforeOMLXLoad(context.Background(), modelID, backend, true)
+		if err != nil {
+			t.Fatalf("applyModelPresetBeforeOMLXLoad after unexpected exit: %v", err)
+		}
+		if applied == nil || applied.SpeculativeDecoding != "dflash" || applied.KVCacheCompression != "affine8" {
+			t.Fatalf("unexpected applied preset: %+v", applied)
+		}
+		lc := backend.lifecycleSnapshot()
+		if !lc.running || lc.unexpectedExit || lc.processGeneration <= gen1 {
+			t.Fatalf("expected recovered running process generation > %d, got %+v", gen1, lc)
+		}
+
+		// Inspect the recovered subprocess's /__control__/settings to prove GET + PUT hit the NEW PID!
+		resp, err := http.Get(backend.BaseURL() + "/__control__/settings")
+		if err != nil {
+			t.Fatalf("GET /__control__/settings: %v", err)
+		}
+		defer resp.Body.Close()
+		var ctrl struct {
+			PID          int              `json:"pid"`
+			SettingsGets int              `json:"settings_gets"`
+			SettingsPuts []map[string]any `json:"settings_puts"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&ctrl); err != nil {
+			t.Fatalf("decode /__control__/settings: %v", err)
+		}
+		if ctrl.PID == pid1 || ctrl.PID == 0 {
+			t.Fatalf("expected new recovered PID != %d, got %d", pid1, ctrl.PID)
+		}
+		if ctrl.SettingsGets < 1 {
+			t.Fatalf("expected live conflict GET revalidation on recovered process, got %d", ctrl.SettingsGets)
+		}
+		if len(ctrl.SettingsPuts) < 1 || ctrl.SettingsPuts[0]["speculative_decoding"] != "dflash" || ctrl.SettingsPuts[0]["turboquant_kv_scheme"] != "affine8" {
+			t.Fatalf("expected preset PUT on recovered process generation, got %+v", ctrl.SettingsPuts)
+		}
+	})
+
+	t.Run("settings_put_errors_are_propagated_not_swallowed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/health":
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models":
+				_, _ = w.Write([]byte(`{"models":[{"id":"qwen3-8b:4bit","loaded":false,"context_length":32768}]}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models/qwen3-8b:4bit/settings":
+				_, _ = w.Write([]byte(`{"turboquant_kv_enabled":false}`))
+			case r.Method == http.MethodPut && r.URL.Path == "/admin/api/models/qwen3-8b:4bit/settings":
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"detail":"settings write failed"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		stateDir := t.TempDir()
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BinaryPath:       "/usr/local/bin/omlx",
+			BaseURL:          srv.URL,
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		lib := New(Options{
+			StateDirectory:    stateDir,
+			Backends:          []LocalModelBackend{backend},
+			JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval:  20 * time.Millisecond,
+			IdleSweepInterval: time.Hour,
+		})
+		t.Cleanup(lib.Close)
+		lib.Refresh(context.Background())
+
+		modelID := "qwen3-8b:4bit"
+		caps := ResolveModelPresetCapabilities(EngineOMLX, true, 24<<30, 32768, modelID)
+		preset := ModelPreset{SpeculativeDecoding: "dflash"}
+		if _, _, err := lib.PresetStore().Set(modelID, preset, caps); err != nil {
+			t.Fatalf("seed preset: %v", err)
+		}
+		if _, err := lib.applyModelPresetBeforeOMLXLoad(context.Background(), modelID, backend, true); err == nil {
+			t.Fatal("applyModelPresetBeforeOMLXLoad must propagate PUT 500 error, got nil")
+		}
+		if _, _, _, err := lib.applyExplicitPresetBeforeBackendLoad(context.Background(), modelID, backend, &preset, true, false, 0); err == nil {
+			t.Fatal("applyExplicitPresetBeforeBackendLoad must propagate PUT 500 error, got nil")
+		}
+	})
+}
+
+// TestOMLXWave2Unsupported422CacheClearAnd405SettingsImmediateApply verifies
+// P2-2: hot/SSD cache clear HTTP 422 degrades cleanly to {supported:false}
+// (200 OK instead of 502) and settings HTTP 405 degrades cleanly on immediate apply.
+func TestOMLXWave2Unsupported422CacheClearAnd405SettingsImmediateApply(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models":
+			_, _ = w.Write([]byte(`{"models":[{"id":"qwen3-8b:4bit","loaded":false,"context_length":32768}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models/qwen3-8b:4bit/settings":
+			_, _ = w.Write([]byte(`{"turboquant_kv_enabled":false}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/admin/api/models/qwen3-8b:4bit/settings":
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_, _ = w.Write([]byte(`{"detail":"method not allowed"}`))
+		case r.URL.Path == "/admin/api/hot-cache/clear" || r.URL.Path == "/admin/api/ssd-cache/clear":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"detail":"unsupported schema"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	stateDir := t.TempDir()
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:       "/usr/local/bin/omlx",
+		BaseURL:          srv.URL,
+		TotalMemoryBytes: 24 << 30,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	lib := New(Options{
+		StateDirectory:    stateDir,
+		Backends:          []LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{
+		StateDir:     stateDir,
+		Library:      lib,
+		HostPlatform: "darwin",
+		HostArch:     "arm64",
+	})
+
+	// 1. Hot & SSD cache clear 422 MUST return HTTP 200 {supported: false, reason: "endpoint_unsupported"}.
+	for _, endpoint := range []string{"/v1/local-models/omlx/hot-cache/clear", "/v1/local-models/omlx/ssd-cache/clear"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(`{}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s on upstream 422 returned %d, want 200: %s", endpoint, rec.Code, rec.Body.String())
+		}
+		var env struct {
+			OK   bool                 `json:"ok"`
+			Data OMLXCacheClearResult `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatal(err)
+		}
+		if !env.OK || env.Data.Supported || env.Data.Cleared || env.Data.Reason != OMLXDegradeReasonEndpointUnsupported {
+			t.Fatalf("%s unexpected 422 degrade envelope: %+v", endpoint, env)
+		}
+	}
+
+	// 2. Immediate apply against settings HTTP 405 MUST degrade cleanly (200 OK with unsupported_fields).
+	recPut := httptest.NewRecorder()
+	handler.ServeHTTP(recPut, httptest.NewRequest(http.MethodPut, "/v1/local-models/presets", strings.NewReader(`{
+		"model_id":"qwen3-8b:4bit",
+		"apply_now":true,
+		"preset":{"speculative_decoding":"dflash","speculative_drafter":"draft:4bit"}
+	}`)))
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("settings 405 immediate apply returned %d, want 200: %s", recPut.Code, recPut.Body.String())
+	}
+	var saveEnv struct {
+		OK   bool                    `json:"ok"`
+		Data ModelPresetSaveResponse `json:"data"`
+	}
+	if err := json.Unmarshal(recPut.Body.Bytes(), &saveEnv); err != nil {
+		t.Fatal(err)
+	}
+	if !saveEnv.OK || !slices.Contains(saveEnv.Data.UnsupportedFields, "speculative_decoding") {
+		t.Fatalf("expected speculative_decoding degraded on 405, got %+v", saveEnv.Data)
+	}
+}
+
+// TestOMLXWave2ModelOwnerResolutionNoFallback verifies P2-3: model-scoped
+// calls (moe-offload-fit and model-scoped cache/probe) resolve a unique oMLX
+// owner and return explicit unavailable reasons for non-oMLX models and
+// ambiguous multi-backend model IDs instead of falling through to backends[0].
+func TestOMLXWave2ModelOwnerResolutionNoFallback(t *testing.T) {
+	var hits1, hits2 atomic.Int32
+	newSrv := func(hits *atomic.Int32, models []string, tag string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/health":
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/admin/api/models":
+				rows := make([]map[string]any, 0, len(models))
+				for _, id := range models {
+					rows = append(rows, map[string]any{"id": id, "loaded": true, "context_length": 32768})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"models": rows})
+			case strings.HasSuffix(r.URL.Path, "/moe-offload-fit"):
+				hits.Add(1)
+				_, _ = fmt.Fprintf(w, `{"model_id":%q,"is_moe":true,"ssd_offload_feasible":true,"summary":%q}`, "target", tag)
+			case r.URL.Path == "/admin/api/cache/probe":
+				hits.Add(1)
+				_, _ = w.Write([]byte(`{"total_tokens":10,"hot_ram_tokens":10,"hot_ram_blocks":1}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+	}
+
+	srv1 := newSrv(&hits1, []string{"shared-model:4bit", "only-one:4bit"}, "backend-1")
+	t.Cleanup(srv1.Close)
+	srv2 := newSrv(&hits2, []string{"shared-model:4bit", "only-two:4bit"}, "backend-2")
+	t.Cleanup(srv2.Close)
+
+	b1, err := NewOMLXBackend(OMLXConfig{BinaryPath: "/usr/local/bin/omlx", BaseURL: srv1.URL, TotalMemoryBytes: 24 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := NewOMLXBackend(OMLXConfig{BaseURL: srv2.URL, TotalMemoryBytes: 24 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake := newFakeTool(t)
+	llamaRow := model("llama-model:Q4_K_M", "loaded")
+	llamaRow["engine"] = "llama.cpp"
+	fake.write("status.json", status(llamaRow))
+	lib := New(Options{
+		Tool:              &fake.tool,
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		StateDirectory:    t.TempDir(),
+		Backends:          []LocalModelBackend{b1, b2},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		Library:      lib,
+		HostPlatform: "darwin",
+		HostArch:     "arm64",
+	})
+
+	// 1. Non-oMLX model (llama.cpp) MUST return supported:false reason:model_not_omlx with 0 upstream hits.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/v1/local-models/omlx/moe-offload-fit?model_id=llama-model:Q4_K_M", ""},
+		{http.MethodPost, "/v1/local-models/omlx/cache/probe", `{"model_id":"llama-model:Q4_K_M","prompt":"hello"}`},
+	} {
+		rec := httptest.NewRecorder()
+		var body io.Reader
+		if tc.body != "" {
+			body = strings.NewReader(tc.body)
+		}
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, body))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s status=%d body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		var env struct {
+			OK   bool `json:"ok"`
+			Data struct {
+				Supported bool   `json:"supported"`
+				Reason    string `json:"reason"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatal(err)
+		}
+		if !env.OK || env.Data.Supported || env.Data.Reason != OMLXDegradeReasonModelNotOMLX {
+			t.Fatalf("non-oMLX %s %s got %+v, want reason=%q", tc.method, tc.path, env, OMLXDegradeReasonModelNotOMLX)
+		}
+	}
+
+	// 2. Ambiguous model ID served by BOTH oMLX backends MUST return ambiguous_model_owner with 0 upstream hits.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/v1/local-models/omlx/moe-offload-fit?model_id=shared-model:4bit", ""},
+		{http.MethodPost, "/v1/local-models/omlx/cache/probe", `{"model_id":"shared-model:4bit","prompt":"hello"}`},
+	} {
+		rec := httptest.NewRecorder()
+		var body io.Reader
+		if tc.body != "" {
+			body = strings.NewReader(tc.body)
+		}
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, body))
+		var env struct {
+			OK   bool `json:"ok"`
+			Data struct {
+				Supported bool   `json:"supported"`
+				Reason    string `json:"reason"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatal(err)
+		}
+		if !env.OK || env.Data.Supported || env.Data.Reason != OMLXDegradeReasonAmbiguousModelOwner {
+			t.Fatalf("ambiguous %s %s got %+v, want reason=%q", tc.method, tc.path, env, OMLXDegradeReasonAmbiguousModelOwner)
+		}
+	}
+	if hits1.Load() != 0 || hits2.Load() != 0 {
+		t.Fatalf("non-oMLX/ambiguous requests must hit 0 backends, got b1=%d b2=%d", hits1.Load(), hits2.Load())
+	}
+
+	// 3. Model uniquely owned by backend #2 routes ONLY to backend #2 (never backend #1).
+	recUnique := httptest.NewRecorder()
+	handler.ServeHTTP(recUnique, httptest.NewRequest(http.MethodGet, "/v1/local-models/omlx/moe-offload-fit?model_id=only-two:4bit", nil))
+	if recUnique.Code != http.StatusOK || !strings.Contains(recUnique.Body.String(), `"backend-2"`) {
+		t.Fatalf("unique backend #2 route failed: %d %s", recUnique.Code, recUnique.Body.String())
+	}
+	if hits1.Load() != 0 || hits2.Load() != 1 {
+		t.Fatalf("expected hits b1=0 b2=1, got b1=%d b2=%d", hits1.Load(), hits2.Load())
+	}
+}
+
+// TestOMLXWave2CacheClearGenerationBoundCancelsOnSamePortRestart verifies P2-4:
+// a same-port restart / generation bump mid-flight cancels and rejects stale
+// hot-cache/clear and ssd-cache/clear calls with errOMLXGenerationChanged (HTTP 409).
+func TestOMLXWave2CacheClearGenerationBoundCancelsOnSamePortRestart(t *testing.T) {
+	reqEntered := make(chan struct{}, 2)
+	reqCanceled := make(chan struct{}, 2)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/admin/api/hot-cache/clear" || r.URL.Path == "/admin/api/ssd-cache/clear" {
+			// Drain request body so net/http HTTP/1.1 backgroundRead observes client disconnect.
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case reqEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+				select {
+				case reqCanceled <- struct{}{}:
+				default:
+				}
+				return
+			case <-time.After(3 * time.Second):
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"cleared":true}`))
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:       "/usr/local/bin/omlx",
+		BaseURL:          srv.URL,
+		TotalMemoryBytes: 24 << 30,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		StandaloneBackend: backend,
+		HostPlatform:      "darwin",
+		HostArch:          "arm64",
+	})
+
+	// 1. Direct ClearHotCache cancelled and rejected when processGeneration bumps on the same port.
+	errCh := make(chan error, 1)
+	go func() {
+		_, cErr := backend.ClearHotCache(context.Background())
+		errCh <- cErr
+	}()
+	select {
+	case <-reqEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for hot-cache/clear request to start")
+	}
+
+	// Simulate same-port restart: bump processGeneration and cancel inflight generation requests.
+	backend.mu.Lock()
+	oldGen := backend.processGeneration
+	backend.processGeneration++
+	for id, entry := range backend.inflightCancels {
+		if entry.gen == oldGen {
+			entry.cancel()
+			delete(backend.inflightCancels, id)
+		}
+	}
+	backend.mu.Unlock()
+
+	if cErr := <-errCh; !errors.Is(cErr, errOMLXGenerationChanged) {
+		t.Fatalf("ClearHotCache after same-port restart err=%v, want errOMLXGenerationChanged", cErr)
+	}
+	select {
+	case <-reqCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected upstream HTTP request context to be cancelled on generation bump")
+	}
+
+	// 2. Control-socket POST /v1/local-models/omlx/ssd-cache/clear maps stale generation to HTTP 409.
+	recCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/ssd-cache/clear", strings.NewReader(`{}`)))
+		recCh <- rec
+	}()
+	select {
+	case <-reqEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ssd-cache/clear request to start")
+	}
+	backend.mu.Lock()
+	oldGen = backend.processGeneration
+	backend.processGeneration++
+	for id, entry := range backend.inflightCancels {
+		if entry.gen == oldGen {
+			entry.cancel()
+			delete(backend.inflightCancels, id)
+		}
+	}
+	backend.mu.Unlock()
+
+	rec := <-recCh
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "omlx_generation_changed") {
+		t.Fatalf("expected 409 omlx_generation_changed on mid-flight restart, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestOMLXWave2CacheProbeEscapeAwareEnvelopeAndNoDoubleCounting verifies P2-5
+// and P2-6: 65,536-UTF-8-byte prompts whose JSON-escaped form exceeds 81,920
+// bytes pass cleanly while 65,537 bytes and oversized envelopes fail closed
+// with zero prompt logging, and mixed top-level + block tokens never double-count.
+func TestOMLXWave2CacheProbeEscapeAwareEnvelopeAndNoDoubleCounting(t *testing.T) {
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	var receivedLen atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if p, ok := req["prompt"].(string); ok {
+			receivedLen.Store(int64(len(p)))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"hot_ram_tokens":50,"blocks":[{"state":"hot","tokens":50},{"state":"miss","tokens":50}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	backend, err := NewOMLXBackend(OMLXConfig{BaseURL: srv.URL, TotalMemoryBytes: 24 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		StandaloneBackend: backend,
+		HostPlatform:      "darwin",
+		HostArch:          "arm64",
+	})
+
+	// P2-5: strings.Repeat("foo\n", 16384) == 65,536 UTF-8 bytes == 81,933 JSON bytes MUST PASS!
+	escapedPrompt := strings.Repeat("foo\n", 16384)
+	if len(escapedPrompt) != MaxOMLXCacheProbePromptBytes {
+		t.Fatalf("unexpected prompt byte len %d", len(escapedPrompt))
+	}
+	rawJSON, err := json.Marshal(OMLXCacheProbeRequest{Prompt: escapedPrompt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rawJSON) <= 80<<10 {
+		t.Fatalf("expected JSON escaped length > 80 KiB, got %d", len(rawJSON))
+	}
+
+	recOK := httptest.NewRecorder()
+	handler.ServeHTTP(recOK, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/cache/probe", bytes.NewReader(rawJSON)))
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("legal 65,536-byte escaped prompt failed: status=%d body=%s", recOK.Code, recOK.Body.String())
+	}
+	if receivedLen.Load() != MaxOMLXCacheProbePromptBytes {
+		t.Fatalf("upstream received %d prompt bytes, want %d", receivedLen.Load(), MaxOMLXCacheProbePromptBytes)
+	}
+
+	// P2-6: hot=50 + blocks [hot:50, miss:50] MUST yield total=100 (NOT 150!).
+	var env struct {
+		OK   bool                 `json:"ok"`
+		Data OMLXCacheProbeResult `json:"data"`
+	}
+	if err := json.Unmarshal(recOK.Body.Bytes(), &env); err != nil {
+		t.Fatal(err)
+	}
+	if !env.OK || env.Data.TotalTokens != 100 || env.Data.HotRAMTokens != 50 || env.Data.MissTokens != 50 || env.Data.HotRAMRatio != 0.5 || env.Data.MissRatio != 0.5 {
+		t.Fatalf("cache/probe double-counted tokens: %+v", env.Data)
+	}
+
+	// Explicit total_tokens takes precedence over partial block totals.
+	explicitRes, err := ParseOMLXCacheProbe([]byte(`{
+		"total_tokens": 120,
+		"hot_ram_tokens": 50,
+		"blocks": [
+			{"state": "hot", "tokens": 50},
+			{"state": "ssd", "tokens": 30},
+			{"state": "miss", "tokens": 20}
+		]
+	}`), "qwen3-8b:4bit", time.Now().UTC())
+	if err != nil {
+		t.Fatalf("ParseOMLXCacheProbe explicit total: %v", err)
+	}
+	if explicitRes.TotalTokens != 120 || explicitRes.HotRAMTokens != 50 || explicitRes.ColdSSDTokens != 30 || explicitRes.MissTokens != 20 || explicitRes.TotalBlocks != 3 {
+		t.Fatalf("unexpected explicit-total probe result: %+v", explicitRes)
+	}
+
+	// P2-5 negative: 65,537 UTF-8 bytes fails closed with 413 and zero canary leakage.
+	const canary = "SECRET-ESCAPED-PROBE-CANARY-7731"
+	overPrompt := canary + strings.Repeat("a", MaxOMLXCacheProbePromptBytes+1-len(canary))
+	overJSON, _ := json.Marshal(OMLXCacheProbeRequest{Prompt: overPrompt})
+	recOver := httptest.NewRecorder()
+	handler.ServeHTTP(recOver, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/cache/probe", bytes.NewReader(overJSON)))
+	if recOver.Code != http.StatusRequestEntityTooLarge || !strings.Contains(recOver.Body.String(), "prompt_too_large") {
+		t.Fatalf("65537-byte prompt status=%d body=%s", recOver.Code, recOver.Body.String())
+	}
+
+	// P2-5 negative: raw HTTP envelope exceeding maxOMLXCacheProbeHTTPBodyBytes fails closed with 413.
+	hugeBody := `{"prompt":"` + canary + strings.Repeat("b", maxOMLXCacheProbeHTTPBodyBytes+1024) + `"}`
+	recHuge := httptest.NewRecorder()
+	handler.ServeHTTP(recHuge, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/cache/probe", strings.NewReader(hugeBody)))
+	if recHuge.Code != http.StatusRequestEntityTooLarge || !strings.Contains(recHuge.Body.String(), "prompt_too_large") {
+		t.Fatalf("oversize envelope status=%d body=%s", recHuge.Code, recHuge.Body.String())
+	}
+	if strings.Contains(logBuf.String(), canary) || strings.Contains(recOver.Body.String(), canary) || strings.Contains(recHuge.Body.String(), canary) {
+		t.Fatal("privacy violation: raw prompt canary leaked into logs or error response")
+	}
+}
+
+// TestOMLXWave2ImmediateSaveSingleLiveSettingsProbe verifies P3-1: an immediate
+// PUT /v1/local-models/presets (apply_now=true) on a loaded model issues only
+// ONE live GET /admin/api/models/{id}/settings conflict probe (no discarded
+// pre-lock probe and no redundant reload-time probe).
+func TestOMLXWave2ImmediateSaveSingleLiveSettingsProbe(t *testing.T) {
+	var settingsGets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models":
+			_, _ = w.Write([]byte(`{"models":[{"id":"qwen3-8b:4bit","loaded":true,"context_length":32768}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models/qwen3-8b:4bit/settings":
+			settingsGets.Add(1)
+			_, _ = w.Write([]byte(`{"turboquant_kv_enabled":false}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/admin/api/models/qwen3-8b:4bit/settings":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/load"):
+			_, _ = w.Write([]byte(`{"status":"loaded"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	stateDir := t.TempDir()
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:       "/usr/local/bin/omlx",
+		BaseURL:          srv.URL,
+		TotalMemoryBytes: 24 << 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := New(Options{
+		StateDirectory:    stateDir,
+		Backends:          []LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	handler := NewModelPresetsHTTPHandler(ModelPresetsHTTPOptions{
+		StateDir: stateDir,
+		Library:  lib,
+	})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/v1/local-models/presets", strings.NewReader(`{
+		"model_id":"qwen3-8b:4bit",
+		"apply_now":true,
+		"preset":{"speculative_decoding":"dflash","speculative_drafter":"qwen3-draft:4bit"}
+	}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("immediate speculative save failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := settingsGets.Load(); got != 1 {
+		t.Fatalf("immediate apply issued %d live GET /settings probes, want exactly 1", got)
+	}
+	_ = wire.LocalModel{}
+}

@@ -174,10 +174,11 @@ func (d OMLXRuntimeDescriptor) sameContent(other OMLXRuntimeDescriptor) bool {
 type omlxHTTPStatusError struct {
 	op         string
 	statusCode int
+	body       []byte
 }
 
 func (e *omlxHTTPStatusError) Error() string {
-	if e.statusCode == http.StatusServiceUnavailable {
+	if e != nil && e.IsMetalOOM() {
 		return fmt.Sprintf("omlx %s rejected with HTTP 503 (%s: Apple Silicon Metal memory pressure)", e.op, OMLXFailureCodeMetalOOM)
 	}
 	return fmt.Sprintf("omlx %s returned HTTP %d", e.op, e.statusCode)
@@ -199,10 +200,14 @@ func (e *omlxHTTPStatusError) Op() string {
 	return e.op
 }
 
-// IsMetalOOM reports whether this HTTP status error represents an oMLX HTTP 503
-// Metal memory-pressure / OOM rejection rather than a generic server crash.
+// IsMetalOOM reports whether this HTTP status error represents a verified oMLX
+// inference HTTP 503 Metal memory-pressure / OOM rejection rather than a
+// generic service-unavailable response or server crash.
 func (e *omlxHTTPStatusError) IsMetalOOM() bool {
-	return e != nil && e.statusCode == http.StatusServiceUnavailable
+	if e == nil || e.statusCode != http.StatusServiceUnavailable {
+		return false
+	}
+	return ClassifyOMLXHTTPStatus(e.statusCode, e.body, e.op).IsMetalOOM
 }
 
 func isOMLXIgnorableSettingsStatus(err error) bool {
@@ -3503,6 +3508,32 @@ func (b *OMLXBackend) WaitModelLoadSettled(ctx context.Context, modelID string) 
 // stops are excluded and proceed to the HTTP load as before. A deliberate
 // Stop landing any time before a replacement spawn aborts the restart
 // via the process generation check.
+// NeedsManagedRecovery reports whether this managed oMLX backend requires
+// process restart and readiness recovery (after an unexpected exit or
+// persistent unhealthy state) before live probes, settings writes, or model
+// loads execute.
+func (b *OMLXBackend) NeedsManagedRecovery() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.isManagedLocked() || b.deliberateStop || b.backendClosedLocked() {
+		return false
+	}
+	return (!b.running && (b.unexpectedExit || exitedClosed(b.exited))) || b.consecutiveUnhealthy >= 3
+}
+
+// EnsureManagedProcessReady recovers a managed oMLX backend after an unexpected
+// exit or persistent unhealthy state and waits until the replacement process
+// generation is healthy and ready to accept requests.
+func (b *OMLXBackend) EnsureManagedProcessReady(ctx context.Context) error {
+	if b == nil {
+		return errors.New("omlx backend is nil")
+	}
+	return b.ensureManagedProcessForLoad(ctx)
+}
+
 func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	if b == nil {
 		return nil
@@ -6295,7 +6326,12 @@ func (b *OMLXBackend) postChatCompletionWithCacheMode(ctx context.Context, paylo
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return &omlxHTTPStatusError{op: "chat completion", statusCode: resp.StatusCode}
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxOMLXErrorBodyCaptureBytes))
+		return &omlxHTTPStatusError{
+			op:         "chat completion",
+			statusCode: resp.StatusCode,
+			body:       errBody,
+		}
 	}
 	return nil
 }

@@ -749,6 +749,12 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 	if err := json.Unmarshal(command.Payload, &request); err != nil {
 		return errors.New("invalid local models command")
 	}
+	var selectedFilesExt struct {
+		SelectedFiles []string `json:"selected_files,omitempty"`
+	}
+	if err := json.Unmarshal(command.Payload, &selectedFilesExt); err != nil {
+		return errors.New("invalid local models command selected_files")
+	}
 	expiresAt, err := time.Parse(time.RFC3339Nano, request.ExpiresAt)
 	if err != nil {
 		return errors.New("invalid local models command expiry")
@@ -762,6 +768,7 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 	action := localmodels.Action{
 		Name:           request.Action,
 		Model:          request.ModelID,
+		SelectedFiles:  selectedFilesExt.SelectedFiles,
 		UnloadFirst:    request.UnloadFirst,
 		Force:          request.Force != nil && *request.Force,
 		DeferUntilIdle: request.DeferUntilIdle != nil && *request.DeferUntilIdle,

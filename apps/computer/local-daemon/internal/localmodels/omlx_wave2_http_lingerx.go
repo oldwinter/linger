@@ -7,6 +7,11 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
+
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // OMLXWave2HTTPOptions configures the owner-only control-socket HTTP handler
@@ -22,6 +27,22 @@ type OMLXWave2HTTPOptions struct {
 	HostArch     string
 }
 
+// OMLXSelectiveDownloadRequest is the control-socket payload for
+// POST /v1/local-models/omlx/download.
+type OMLXSelectiveDownloadRequest struct {
+	ModelID       string   `json:"model_id"`
+	SelectedFiles []string `json:"selected_files,omitempty"`
+}
+
+// OMLXSelectiveDownloadResult is the control-socket response payload for
+// POST /v1/local-models/omlx/download.
+type OMLXSelectiveDownloadResult struct {
+	ModelID       string   `json:"model_id"`
+	Accepted      bool     `json:"accepted"`
+	SelectedFiles []string `json:"selected_files,omitempty"`
+	WeightsDir    string   `json:"weights_dir,omitempty"`
+}
+
 // NewOMLXWave2HTTPHandler mounts the owner-only control-socket endpoints for
 // oMLX Wave 2 (OM4 + OM5):
 //
@@ -30,6 +51,7 @@ type OMLXWave2HTTPOptions struct {
 //	POST /v1/local-models/omlx/hot-cache/clear
 //	POST /v1/local-models/omlx/ssd-cache/clear
 //	POST /v1/local-models/omlx/cache/probe
+//	POST /v1/local-models/omlx/download
 func NewOMLXWave2HTTPHandler(opts OMLXWave2HTTPOptions) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -63,23 +85,24 @@ func NewOMLXWave2HTTPHandler(opts OMLXWave2HTTPOptions) http.Handler {
 				return
 			}
 			handleOMLXCacheProbe(w, r, opts)
+		case "/v1/local-models/omlx/download":
+			if r.Method != http.MethodPost {
+				writeLocalModelsControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is allowed for oMLX selective model download.")
+				return
+			}
+			handleOMLXSelectiveDownload(w, r, opts)
 		default:
 			writeLocalModelsControlError(w, http.StatusNotFound, "not_found", "Unknown oMLX control endpoint.")
 		}
 	})
 }
 
-func resolveOMLXWave2Backend(opts OMLXWave2HTTPOptions, modelID string) *OMLXBackend {
+func resolveOMLXWave2HostBackend(opts OMLXWave2HTTPOptions) *OMLXBackend {
 	if opts.StandaloneBackend != nil {
 		return opts.StandaloneBackend
 	}
 	if opts.Library == nil {
 		return nil
-	}
-	if trimmed := strings.TrimSpace(modelID); trimmed != "" {
-		if b := opts.Library.omlxBackendForModel(trimmed, nil); b != nil {
-			return b
-		}
 	}
 	if b := opts.Library.OMLXBackend(); b != nil {
 		return b
@@ -92,6 +115,122 @@ func resolveOMLXWave2Backend(opts OMLXWave2HTTPOptions, modelID string) *OMLXBac
 	return nil
 }
 
+// resolveOMLXWave2ModelOwner resolves the unique oMLX backend that owns
+// modelID for model-scoped Wave 2 calls (moe-offload-fit and model-scoped
+// cache/probe). Non-oMLX models and ambiguous multi-owner IDs return an
+// explicit degradation reason instead of falling through to the first backend.
+func resolveOMLXWave2ModelOwner(opts OMLXWave2HTTPOptions, modelID string) (*OMLXBackend, string) {
+	if opts.StandaloneBackend != nil {
+		if opts.StandaloneBackend.IsExplicitlyStoppedOrClosed() || strings.TrimSpace(opts.StandaloneBackend.BaseURL()) == "" {
+			return nil, OMLXDegradeReasonNotRunning
+		}
+		return opts.StandaloneBackend, ""
+	}
+	if opts.Library == nil {
+		return nil, OMLXDegradeReasonNotRunning
+	}
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		return nil, OMLXDegradeReasonNotRunning
+	}
+	if opts.Library.IsAmbiguousModelID(id) {
+		return nil, OMLXDegradeReasonAmbiguousModelOwner
+	}
+
+	omlxList := opts.Library.OMLXBackends()
+	if producer := opts.Library.backendProducerForModel(id); producer != nil {
+		omlx, ok := producer.(*OMLXBackend)
+		if !ok || omlx == nil {
+			return nil, OMLXDegradeReasonModelNotOMLX
+		}
+		if omlx.IsExplicitlyStoppedOrClosed() || strings.TrimSpace(omlx.BaseURL()) == "" {
+			return nil, OMLXDegradeReasonNotRunning
+		}
+		return omlx, ""
+	}
+
+	var (
+		row        *wire.LocalModel
+		rowMatches int
+	)
+	if snap := opts.Library.Snapshot(); snap != nil {
+		for i := range snap.Models {
+			if snap.Models[i].ID == id {
+				rowMatches++
+				if row == nil {
+					copied := snap.Models[i]
+					row = &copied
+				}
+			}
+		}
+	}
+	if rowMatches > 1 {
+		return nil, OMLXDegradeReasonAmbiguousModelOwner
+	}
+	if row != nil {
+		var matched *OMLXBackend
+		for _, b := range omlxList {
+			if b != nil && b.HandlesModel(*row) {
+				if matched != nil {
+					return nil, OMLXDegradeReasonAmbiguousModelOwner
+				}
+				matched = b
+			}
+		}
+		if matched != nil {
+			if matched.IsExplicitlyStoppedOrClosed() || strings.TrimSpace(matched.BaseURL()) == "" {
+				return nil, OMLXDegradeReasonNotRunning
+			}
+			return matched, ""
+		}
+		if row.Endpoint != nil && strings.TrimSpace(row.Endpoint.BaseURL) != "" {
+			want := normalizeEndpointURL(row.Endpoint.BaseURL)
+			var byURL *OMLXBackend
+			for _, b := range omlxList {
+				if b != nil && normalizeEndpointURL(b.BaseURL()+"/v1") == want {
+					if byURL != nil {
+						return nil, OMLXDegradeReasonAmbiguousModelOwner
+					}
+					byURL = b
+				}
+			}
+			if byURL != nil {
+				if byURL.IsExplicitlyStoppedOrClosed() || strings.TrimSpace(byURL.BaseURL()) == "" {
+					return nil, OMLXDegradeReasonNotRunning
+				}
+				return byURL, ""
+			}
+		}
+		if !isStrictOMLXEngine(row.Engine) {
+			return nil, OMLXDegradeReasonModelNotOMLX
+		}
+		if len(omlxList) == 1 && omlxList[0] != nil {
+			if omlxList[0].IsExplicitlyStoppedOrClosed() || strings.TrimSpace(omlxList[0].BaseURL()) == "" {
+				return nil, OMLXDegradeReasonNotRunning
+			}
+			return omlxList[0], ""
+		}
+		if len(omlxList) > 1 {
+			return nil, OMLXDegradeReasonAmbiguousModelOwner
+		}
+		return nil, OMLXDegradeReasonNotRunning
+	}
+
+	// Uncatalogued model ID (for example pre-download MoE sizing): only safe
+	// when a single unambiguous oMLX backend is registered.
+	if len(omlxList) == 0 {
+		return nil, OMLXDegradeReasonNotRunning
+	}
+	if len(omlxList) > 1 {
+		return nil, OMLXDegradeReasonAmbiguousModelOwner
+	}
+	only := omlxList[0]
+	if only == nil || only.IsExplicitlyStoppedOrClosed() || strings.TrimSpace(only.BaseURL()) == "" {
+		return nil, OMLXDegradeReasonNotRunning
+	}
+	return only, ""
+}
+
 func handleOMLXHFRecommendations(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPOptions) {
 	if !isAppleSiliconPlatform(opts.HostPlatform, opts.HostArch) {
 		writeLocalModelsControlOK(w, OMLXHFRecommendationsResult{
@@ -101,7 +240,7 @@ func handleOMLXHFRecommendations(w http.ResponseWriter, r *http.Request, opts OM
 		})
 		return
 	}
-	backend := resolveOMLXWave2Backend(opts, "")
+	backend := resolveOMLXWave2HostBackend(opts)
 	if backend == nil || backend.IsExplicitlyStoppedOrClosed() || strings.TrimSpace(backend.BaseURL()) == "" {
 		writeLocalModelsControlOK(w, OMLXHFRecommendationsResult{
 			Supported:       false,
@@ -140,11 +279,14 @@ func handleOMLXMoEOffloadFit(w http.ResponseWriter, r *http.Request, opts OMLXWa
 		})
 		return
 	}
-	backend := resolveOMLXWave2Backend(opts, modelID)
-	if backend == nil || backend.IsExplicitlyStoppedOrClosed() || strings.TrimSpace(backend.BaseURL()) == "" {
+	backend, unavailableReason := resolveOMLXWave2ModelOwner(opts, modelID)
+	if backend == nil {
+		if unavailableReason == "" {
+			unavailableReason = OMLXDegradeReasonNotRunning
+		}
 		writeLocalModelsControlOK(w, OMLXMoEOffloadFitResult{
 			Supported: false,
-			Reason:    OMLXDegradeReasonNotRunning,
+			Reason:    unavailableReason,
 			ModelID:   modelID,
 		})
 		return
@@ -190,7 +332,7 @@ func handleOMLXCacheClear(w http.ResponseWriter, r *http.Request, opts OMLXWave2
 		})
 		return
 	}
-	backend := resolveOMLXWave2Backend(opts, "")
+	backend := resolveOMLXWave2HostBackend(opts)
 	if backend == nil || strings.TrimSpace(backend.BaseURL()) == "" {
 		writeLocalModelsControlOK(w, OMLXCacheClearResult{
 			Supported: false,
@@ -228,20 +370,26 @@ func handleOMLXCacheClear(w http.ResponseWriter, r *http.Request, opts OMLXWave2
 		res, err = backend.ClearSSDCache(r.Context())
 	}
 	if err != nil {
-		if errors.Is(err, ErrReadOnlyExternalEngine) {
+		switch {
+		case errors.Is(err, ErrReadOnlyExternalEngine):
 			writeLocalModelsControlError(
 				w,
 				http.StatusForbidden,
 				OMLXDegradeReasonReadOnlyExternalEngine,
 				"External read-only attached oMLX instances cannot have their prefix cache cleared by LingerX.",
 			)
-			return
-		}
-		if errors.Is(err, ErrOMLXRedirectBlocked) {
+		case errors.Is(err, errOMLXGenerationChanged), errors.Is(err, errOMLXProcessExited), errors.Is(err, errOMLXDeliberateStop):
+			writeLocalModelsControlError(
+				w,
+				http.StatusConflict,
+				"omlx_generation_changed",
+				"Local oMLX restarted or stopped while cache clear was in flight; retry against the active instance.",
+			)
+		case errors.Is(err, ErrOMLXRedirectBlocked):
 			writeLocalModelsControlError(w, http.StatusBadGateway, "upstream_redirect_blocked", "Refused upstream redirect from oMLX endpoint.")
-			return
+		default:
+			writeLocalModelsControlError(w, http.StatusBadGateway, "cache_clear_failed", "Local oMLX cache clear request failed.")
 		}
-		writeLocalModelsControlError(w, http.StatusBadGateway, "cache_clear_failed", "Local oMLX cache clear request failed.")
 		return
 	}
 	slog.Info("local_models.omlx_cache_cleared",
@@ -254,31 +402,43 @@ func handleOMLXCacheClear(w http.ResponseWriter, r *http.Request, opts OMLXWave2
 	writeLocalModelsControlOK(w, res)
 }
 
-func handleOMLXCacheProbe(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPOptions) {
-	if r.Body == nil {
-		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_request", "Cache probe request body is required.")
-		return
+func decodeOMLXCacheProbeRequest(body io.Reader) (OMLXCacheProbeRequest, int, string, string) {
+	if body == nil {
+		return OMLXCacheProbeRequest{}, http.StatusBadRequest, "invalid_request", "Cache probe request body is required."
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxOMLXCacheProbeHTTPBodyBytes+1))
-	if err != nil {
-		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_request", "Could not read cache probe request body.")
-		return
-	}
-	if len(raw) > maxOMLXCacheProbeHTTPBodyBytes {
-		writeLocalModelsControlError(w, http.StatusRequestEntityTooLarge, "prompt_too_large", "Cache probe request exceeds maximum allowed size.")
-		return
-	}
+	limited := &io.LimitedReader{R: body, N: maxOMLXCacheProbeHTTPBodyBytes + 1}
+	dec := json.NewDecoder(limited)
 	var req OMLXCacheProbeRequest
-	if json.Unmarshal(raw, &req) != nil {
-		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_json", "Cache probe request body must be a valid JSON object.")
-		return
+	if err := dec.Decode(&req); err != nil {
+		if limited.N == 0 {
+			return OMLXCacheProbeRequest{}, http.StatusRequestEntityTooLarge, "prompt_too_large", "Cache probe request exceeds maximum allowed size."
+		}
+		return OMLXCacheProbeRequest{}, http.StatusBadRequest, "invalid_json", "Cache probe request body must be a valid JSON object."
+	}
+	if limited.N == 0 {
+		return OMLXCacheProbeRequest{}, http.StatusRequestEntityTooLarge, "prompt_too_large", "Cache probe request exceeds maximum allowed size."
+	}
+	// Reject trailing tokens after the JSON object without buffering unbounded input.
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if limited.N == 0 {
+			return OMLXCacheProbeRequest{}, http.StatusRequestEntityTooLarge, "prompt_too_large", "Cache probe request exceeds maximum allowed size."
+		}
+		return OMLXCacheProbeRequest{}, http.StatusBadRequest, "invalid_json", "Cache probe request body must contain a single JSON object."
 	}
 	if len(req.Prompt) > MaxOMLXCacheProbePromptBytes {
-		writeLocalModelsControlError(w, http.StatusRequestEntityTooLarge, "prompt_too_large", "Cache probe prompt exceeds maximum allowed size.")
-		return
+		return OMLXCacheProbeRequest{}, http.StatusRequestEntityTooLarge, "prompt_too_large", "Cache probe prompt exceeds maximum allowed size."
 	}
 	if strings.TrimSpace(req.Prompt) == "" {
-		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_request", "Cache probe prompt must not be empty.")
+		return OMLXCacheProbeRequest{}, http.StatusBadRequest, "invalid_request", "Cache probe prompt must not be empty."
+	}
+	return req, 0, "", ""
+}
+
+func handleOMLXCacheProbe(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPOptions) {
+	req, errStatus, errCode, errMsg := decodeOMLXCacheProbeRequest(r.Body)
+	if errStatus != 0 {
+		writeLocalModelsControlError(w, errStatus, errCode, errMsg)
 		return
 	}
 	modelID := strings.TrimSpace(req.ModelID)
@@ -294,11 +454,26 @@ func handleOMLXCacheProbe(w http.ResponseWriter, r *http.Request, opts OMLXWave2
 		})
 		return
 	}
-	backend := resolveOMLXWave2Backend(opts, modelID)
-	if backend == nil || backend.IsExplicitlyStoppedOrClosed() || strings.TrimSpace(backend.BaseURL()) == "" {
+	var (
+		backend           *OMLXBackend
+		unavailableReason string
+	)
+	if modelID != "" {
+		backend, unavailableReason = resolveOMLXWave2ModelOwner(opts, modelID)
+	} else {
+		backend = resolveOMLXWave2HostBackend(opts)
+		if backend == nil || backend.IsExplicitlyStoppedOrClosed() || strings.TrimSpace(backend.BaseURL()) == "" {
+			backend = nil
+			unavailableReason = OMLXDegradeReasonNotRunning
+		}
+	}
+	if backend == nil {
+		if unavailableReason == "" {
+			unavailableReason = OMLXDegradeReasonNotRunning
+		}
 		writeLocalModelsControlOK(w, OMLXCacheProbeResult{
 			Supported: false,
-			Reason:    OMLXDegradeReasonNotRunning,
+			Reason:    unavailableReason,
 			ModelID:   modelID,
 		})
 		return
@@ -334,4 +509,93 @@ func handleOMLXCacheProbe(w http.ResponseWriter, r *http.Request, opts OMLXWave2
 		"total_blocks", res.TotalBlocks,
 	)
 	writeLocalModelsControlOK(w, res)
+}
+
+func handleOMLXSelectiveDownload(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPOptions) {
+	if r.Body == nil {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_request", "Download request body is required.")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxOMLXDownloadHTTPBodyBytes+1))
+	if err != nil {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_request", "Could not read download request body.")
+		return
+	}
+	if len(raw) > maxOMLXDownloadHTTPBodyBytes {
+		writeLocalModelsControlError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Download request body is too large.")
+		return
+	}
+	var req OMLXSelectiveDownloadRequest
+	if json.Unmarshal(raw, &req) != nil {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_json", "Download request body must be a valid JSON object.")
+		return
+	}
+	modelID := strings.TrimSpace(req.ModelID)
+	if !ValidModelID(modelID) {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_model_id", "Invalid local model identifier.")
+		return
+	}
+	validFiles, filesErr := NormalizeOMLXActionSelectedFiles(req.SelectedFiles)
+	if filesErr != nil {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_selected_files", "selected_files contains an invalid or disallowed relative filename.")
+		return
+	}
+	if airgap.Enabled() {
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "download", modelID)
+		writeLocalModelsControlError(w, http.StatusForbidden, "airgap_blocked", "Air-Gapped Mode is active: downloading local models from the internet is blocked.")
+		return
+	}
+	if opts.Library == nil {
+		writeLocalModelsControlError(w, http.StatusServiceUnavailable, "library_unavailable", "Local model library is unavailable on this computer.")
+		return
+	}
+	modelsDir := opts.Library.ModelsDir()
+	if modelsDir != "" && len(validFiles) > 0 {
+		if targetErr := ValidateSelectedDownloadTargetsInDir(modelsDir, validFiles); targetErr != nil {
+			writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_selected_files", "selected_files resolves outside the weights directory or through a symlink.")
+			return
+		}
+	}
+	deadline := time.Now().Add(45 * time.Second)
+	if d, ok := r.Context().Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	refusal, answered := opts.Library.Act(r.Context(), Action{
+		Name:          ActionDownload,
+		Model:         modelID,
+		SelectedFiles: validFiles,
+	}, deadline)
+	if !answered {
+		writeLocalModelsControlError(w, http.StatusGatewayTimeout, "download_start_timeout", "Timed out waiting for local model download to start.")
+		return
+	}
+	if refusal != nil {
+		status := http.StatusBadGateway
+		code := strings.ToLower(strings.TrimSpace(refusal.Code))
+		switch refusal.Code {
+		case "INVALID_SELECTED_FILES":
+			status = http.StatusBadRequest
+		case "MODEL_UNKNOWN":
+			status = http.StatusNotFound
+		case CodeToolNotInstalled:
+			status = http.StatusServiceUnavailable
+		case CodeModelBusy:
+			status = http.StatusConflict
+		}
+		if code == "" {
+			code = "download_refused"
+		}
+		msg := strings.TrimSpace(refusal.Detail)
+		if msg == "" {
+			msg = "Local model download was refused."
+		}
+		writeLocalModelsControlError(w, status, code, msg)
+		return
+	}
+	writeLocalModelsControlOK(w, OMLXSelectiveDownloadResult{
+		ModelID:       modelID,
+		Accepted:      true,
+		SelectedFiles: validFiles,
+		WeightsDir:    modelsDir,
+	})
 }

@@ -695,6 +695,24 @@ describe("LocalModelsUxBridge model presets IPC", () => {
           },
         };
       }
+      if (requestPath === "/v1/local-models/omlx/download") {
+        const body = (payload ?? {}) as {
+          model_id?: string;
+          selected_files?: string[];
+        };
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              model_id: body.model_id ?? "qwen3-8b:4bit",
+              accepted: true,
+              selected_files: body.selected_files,
+              weights_dir: "/tmp/linger-test/models",
+            },
+          },
+        };
+      }
       return {
         status: 200,
         body: {
@@ -776,6 +794,9 @@ describe("LocalModelsUxBridge model presets IPC", () => {
     const probeHandler = handlers.get(
       LOCAL_MODELS_UX_IPC.localModelsUxProbeOmlxCache,
     );
+    const downloadHandler = handlers.get(
+      LOCAL_MODELS_UX_IPC.localModelsUxDownloadOmlxModel,
+    );
     const saveHandler = handlers.get(
       LOCAL_MODELS_UX_IPC.localModelsUxSaveModelPreset,
     );
@@ -839,6 +860,50 @@ describe("LocalModelsUxBridge model presets IPC", () => {
     expect(probeRes.data?.coldSsdBlocks).toBe(1);
     expect(probeRes.data?.missBlocks).toBe(1);
     expect(probeRes.data?.cacheHitRatio).toBe(0.8);
+
+    // Legal 65,536-UTF-8-byte prompt with heavy JSON escaping passes Zod cleanly.
+    const escaped65536Res = (await probeHandler?.({
+      prompt: "foo\n".repeat(16_384),
+    })) as { ok: boolean };
+    expect(escaped65536Res.ok).toBe(true);
+
+    // Selective file-list download IPC + Zod validation.
+    const dlRes = (await downloadHandler?.({
+      modelId: "qwen3-8b:4bit",
+      selectedFiles: ["config.json", "model-00001-of-00002.safetensors"],
+    })) as {
+      ok: boolean;
+      data?: {
+        modelId: string;
+        accepted: boolean;
+        selectedFiles?: readonly string[];
+        weightsDir?: string;
+      };
+    };
+    expect(dlRes.ok).toBe(true);
+    expect(dlRes.data?.accepted).toBe(true);
+    expect(dlRes.data?.selectedFiles).toEqual([
+      "config.json",
+      "model-00001-of-00002.safetensors",
+    ]);
+    expect(dlRes.data?.weightsDir).toBe("/tmp/linger-test/models");
+
+    for (const badFiles of [
+      ["../evil.safetensors"],
+      ["/etc/passwd"],
+      ["sub\\file.bin"],
+      ["--base-dir"],
+      ["*.safetensors"],
+      ["file.bin?token=1"],
+      Array.from({ length: 65 }, (_, idx) => `shard-${idx}.bin`),
+    ]) {
+      expect(() =>
+        downloadHandler?.({
+          modelId: "qwen3-8b:4bit",
+          selectedFiles: badFiles,
+        }),
+      ).toThrow();
+    }
 
     // Valid speculative preset round-trip.
     const savedSpec = (await saveHandler?.({

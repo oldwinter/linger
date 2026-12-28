@@ -146,15 +146,13 @@ func TestOMLXWave2GracefulDegradationAcrossOlderVersionsAndPlatforms(t *testing.
 				t.Fatalf("probe(%d) = %+v err=%v", code, probe, err)
 			}
 
-			if code != http.StatusUnprocessableEntity {
-				cleared, err := ClearOMLXHotCache(context.Background(), srv.URL, "", true, srv.Client(), 2*time.Second)
-				if err != nil || cleared.Supported || cleared.Cleared || cleared.Reason != OMLXDegradeReasonEndpointUnsupported {
-					t.Fatalf("hotClear(%d) = %+v err=%v", code, cleared, err)
-				}
-				ssdCleared, err := ClearOMLXSSDCache(context.Background(), srv.URL, "", true, srv.Client(), 2*time.Second)
-				if err != nil || ssdCleared.Supported || ssdCleared.Cleared || ssdCleared.Reason != OMLXDegradeReasonEndpointUnsupported {
-					t.Fatalf("ssdClear(%d) = %+v err=%v", code, ssdCleared, err)
-				}
+			cleared, err := ClearOMLXHotCache(context.Background(), srv.URL, "", true, srv.Client(), 2*time.Second)
+			if err != nil || cleared.Supported || cleared.Cleared || cleared.Reason != OMLXDegradeReasonEndpointUnsupported {
+				t.Fatalf("hotClear(%d) = %+v err=%v", code, cleared, err)
+			}
+			ssdCleared, err := ClearOMLXSSDCache(context.Background(), srv.URL, "", true, srv.Client(), 2*time.Second)
+			if err != nil || ssdCleared.Supported || ssdCleared.Cleared || ssdCleared.Reason != OMLXDegradeReasonEndpointUnsupported {
+				t.Fatalf("ssdClear(%d) = %+v err=%v", code, ssdCleared, err)
 			}
 		})
 	}
@@ -863,9 +861,10 @@ func TestOMLXWave2SpeculativeDecodingPresetMutualExclusionAnd422Fallback(t *test
 }
 
 func TestOMLXWave2HTTP503MetalOOMClassificationVs500Crash(t *testing.T) {
-	cls503 := ClassifyOMLXHTTPStatus(http.StatusServiceUnavailable, nil, "decode")
+	oomBody := []byte(`{"error":{"code":"metal_oom","type":"out_of_memory"}}`)
+	cls503 := ClassifyOMLXHTTPStatus(http.StatusServiceUnavailable, oomBody, "decode")
 	if cls503.Code != OMLXFailureCodeMetalOOM || !cls503.IsMetalOOM || cls503.IsServerCrash || !cls503.MemoryPressure || !cls503.Retryable {
-		t.Fatalf("unexpected HTTP 503 classification: %+v", cls503)
+		t.Fatalf("unexpected HTTP 503 Metal OOM classification: %+v", cls503)
 	}
 	if !slices.Contains(cls503.SuggestedActions, OMLXActionEnableKVCacheCompression) ||
 		!slices.Contains(cls503.SuggestedActions, OMLXActionReduceContextLength) ||
@@ -873,16 +872,33 @@ func TestOMLXWave2HTTP503MetalOOMClassificationVs500Crash(t *testing.T) {
 		t.Fatalf("missing actionable downshift suggestions: %+v", cls503.SuggestedActions)
 	}
 
-	cls500 := ClassifyOMLXHTTPStatus(http.StatusInternalServerError, nil, "decode")
+	// Generic 503 without structured OOM evidence or from non-inference admin op must NOT classify as Metal OOM.
+	clsGeneric503 := ClassifyOMLXHTTPStatus(http.StatusServiceUnavailable, []byte(`{"error":{"code":"service_unavailable"}}`), "decode")
+	if clsGeneric503.IsMetalOOM || clsGeneric503.Retryable || clsGeneric503.Code != OMLXFailureCodeServiceUnavailable {
+		t.Fatalf("generic 503 misclassified as Metal OOM: %+v", clsGeneric503)
+	}
+	clsAdmin503 := ClassifyOMLXHTTPStatus(http.StatusServiceUnavailable, oomBody, "settings")
+	if clsAdmin503.IsMetalOOM || clsAdmin503.Retryable || clsAdmin503.Code != OMLXFailureCodeServiceUnavailable {
+		t.Fatalf("admin 503 misclassified as Metal OOM: %+v", clsAdmin503)
+	}
+
+	cls500 := ClassifyOMLXHTTPStatus(http.StatusInternalServerError, oomBody, "decode")
 	if cls500.Code != OMLXFailureCodeServerError || cls500.IsMetalOOM || !cls500.IsServerCrash || cls500.MemoryPressure || cls500.Retryable {
 		t.Fatalf("unexpected HTTP 500 classification: %+v", cls500)
 	}
 
-	// Verify real OMLXBackend.MicroProbe HTTP 503 vs HTTP 500 produces distinct structured errors.
-	var statusToReturn atomic.Int32
+	// Verify real OMLXBackend.MicroProbe HTTP 503 Metal OOM vs generic 503 vs HTTP 500.
+	var (
+		statusToReturn atomic.Int32
+		bodyMu         sync.Mutex
+		bodyToReturn   = `{"error":{"code":"metal_oom"}}`
+	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyMu.Lock()
+		payload := bodyToReturn
+		bodyMu.Unlock()
 		w.WriteHeader(int(statusToReturn.Load()))
-		_, _ = w.Write([]byte(`{"error":"memory limit"}`))
+		_, _ = w.Write([]byte(payload))
 	}))
 	t.Cleanup(srv.Close)
 
@@ -899,7 +915,16 @@ func TestOMLXWave2HTTP503MetalOOMClassificationVs500Crash(t *testing.T) {
 	err503 := backend.MicroProbe(context.Background(), "qwen3-8b:4bit")
 	got503, ok := ClassifyOMLXError(err503)
 	if !ok || !got503.IsMetalOOM || got503.Code != OMLXFailureCodeMetalOOM || got503.IsServerCrash {
-		t.Fatalf("MicroProbe 503 classification = %+v ok=%v err=%v", got503, ok, err503)
+		t.Fatalf("MicroProbe 503 Metal OOM classification = %+v ok=%v err=%v", got503, ok, err503)
+	}
+
+	bodyMu.Lock()
+	bodyToReturn = `{"error":{"code":"service_unavailable"}}`
+	bodyMu.Unlock()
+	errGeneric503 := backend.MicroProbe(context.Background(), "qwen3-8b:4bit")
+	gotGeneric503, ok := ClassifyOMLXError(errGeneric503)
+	if !ok || gotGeneric503.IsMetalOOM || gotGeneric503.Code != OMLXFailureCodeServiceUnavailable {
+		t.Fatalf("MicroProbe generic 503 classification = %+v ok=%v err=%v", gotGeneric503, ok, errGeneric503)
 	}
 
 	statusToReturn.Store(http.StatusInternalServerError)
@@ -909,12 +934,17 @@ func TestOMLXWave2HTTP503MetalOOMClassificationVs500Crash(t *testing.T) {
 		t.Fatalf("MicroProbe 500 classification = %+v ok=%v err=%v", got500, ok, err500)
 	}
 
-	// Non-oMLX engines must not be classified by ClassifyOMLXStructuredFailure.
-	if _, ok := ClassifyOMLXStructuredFailure("llama.cpp", http.StatusServiceUnavailable, "", nil); ok {
-		t.Fatal("llama.cpp 503 must not be classified as oMLX Metal OOM")
+	// Non-oMLX engines (including generic "mlx" and "llama.cpp") must not classify as oMLX Metal OOM.
+	for _, nonOMLX := range []string{"llama.cpp", EngineMLX, "ollama", ""} {
+		if _, ok := ClassifyOMLXStructuredFailure(nonOMLX, http.StatusServiceUnavailable, "metal_oom", oomBody); ok {
+			t.Fatalf("%q 503 must not be classified as oMLX Metal OOM", nonOMLX)
+		}
 	}
-	if cls, ok := ClassifyOMLXStructuredFailure("omlx", http.StatusServiceUnavailable, "", nil); !ok || !cls.IsMetalOOM {
-		t.Fatalf("omlx 503 should classify as Metal OOM, got %+v ok=%v", cls, ok)
+	if cls, ok := ClassifyOMLXStructuredFailure("omlx", http.StatusServiceUnavailable, "metal_oom", nil); !ok || !cls.IsMetalOOM {
+		t.Fatalf("omlx 503 with metal_oom code should classify as Metal OOM, got %+v ok=%v", cls, ok)
+	}
+	if cls, ok := ClassifyOMLXStructuredFailure("omlx", http.StatusServiceUnavailable, "service_unavailable", nil); !ok || cls.IsMetalOOM || cls.Retryable {
+		t.Fatalf("omlx 503 without OOM evidence must not classify as Metal OOM, got %+v ok=%v", cls, ok)
 	}
 	// Ensure Library.Snapshot row shape compatibility compiles cleanly.
 	_ = wire.LocalModel{}
@@ -938,6 +968,7 @@ func TestUnifiedLocalModelsControlHandlerDispatchesOMLXWave2Routes(t *testing.T)
 		{http.MethodPost, "/v1/local-models/omlx/hot-cache/clear", `{}`},
 		{http.MethodPost, "/v1/local-models/omlx/ssd-cache/clear", `{}`},
 		{http.MethodPost, "/v1/local-models/omlx/cache/probe", `{"prompt":"hello"}`},
+		{http.MethodPost, "/v1/local-models/omlx/download", `{"model_id":"qwen3-8b:4bit","selected_files":["config.json"]}`},
 	} {
 		rec := httptest.NewRecorder()
 		var body io.Reader

@@ -2,19 +2,19 @@
 
 **Status**: Draft for `PR-OM3` (`OM4` + `OM5` + `oMLX v0.8.10.dev1` additions; final Wave 2 freeze completes in `PR-OM4`)
 
-**Scope**: Apple Silicon smart model recommendations and MoE offload fit (`OM4`), controlled hot/SSD prefix cache clear, privacy-safe 3-state Cache X-Ray probe, DFlash/MTP speculative decoding presets with LoRA and MoE SSD offload mutual-exclusion guards (`OM5`), HTTP 503 Metal OOM classification (`#6937`), and official Homebrew Cask upgrade guidance (`#7004`).
+**Scope**: Apple Silicon smart model recommendations, MoE offload fit, and selective file-list downloads (`OM4`), controlled generation-bound hot/SSD prefix cache clear, privacy-safe 3-state Cache X-Ray probe, DFlash/MTP speculative decoding presets with bidirectional LoRA and MoE SSD offload mutual-exclusion guards (`OM5`), structured HTTP 503 Metal OOM classification (`#6937`), and official Homebrew Cask upgrade guidance (`#7004`).
 
 **Storage**: Zero SQL migrations. Persisted in owner-only `<stateDir>/local-models/model-presets-lingerx.json` (backward-compatible schema version `1`) and existing `<stateDir>/telemetry/local-health.sqlite`.
 
 ## Authoritative Implementation Files
 
-- Go Wave 2 client, selective file-list download validation, and HTTP 503 Metal OOM classifier: [omlx_wave2_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_wave2_lingerx.go)
+- Go Wave 2 errors, structured 503 Metal OOM classifier, selective download guards, loopback client, and cache/live-conflict probes: [omlx_wave2_errors_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_wave2_errors_lingerx.go), [omlx_wave2_download_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_wave2_download_lingerx.go), [omlx_wave2_client_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_wave2_client_lingerx.go), [omlx_wave2_probe_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_wave2_probe_lingerx.go)
 - Go Wave 2 control-socket HTTP handler: [omlx_wave2_http_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_wave2_http_lingerx.go)
-- Go preset schema, speculative decoding validation, and mutual-exclusion guards: [model_presets_lingerx.go](../apps/computer/local-daemon/internal/localmodels/model_presets_lingerx.go), [omlx_presets_v2_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_presets_v2_lingerx.go), [model_presets_http_lingerx.go](../apps/computer/local-daemon/internal/localmodels/model_presets_http_lingerx.go)
+- Go preset schema, speculative decoding validation, revision-guarded 422 stripping, and bidirectional mutual-exclusion guards: [model_presets_lingerx.go](../apps/computer/local-daemon/internal/localmodels/model_presets_lingerx.go), [omlx_presets_v2_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_presets_v2_lingerx.go), [model_presets_http_lingerx.go](../apps/computer/local-daemon/internal/localmodels/model_presets_http_lingerx.go), [model_presets_runtime_lingerx.go](../apps/computer/local-daemon/internal/localmodels/model_presets_runtime_lingerx.go), [model_presets_store_lingerx.go](../apps/computer/local-daemon/internal/localmodels/model_presets_store_lingerx.go)
 - Go `local-health` Homebrew Cask upgrade hint: [omlx_security_rules_lingerx.go](../apps/computer/local-daemon/internal/localhealth/omlx_security_rules_lingerx.go)
 - Desktop shared TypeScript API: [local-models-ux-api.ts](../apps/desktop/src/shared/local-models-ux-api.ts)
 - Desktop main Zod IPC handlers: [desktop-ipc-local-models-ux.ts](../apps/desktop/src/main/desktop-ipc-local-models-ux.ts)
-- Desktop main control-socket bridge: [local-models-ux-bridge.ts](../apps/desktop/src/main/local-models-ux-bridge.ts)
+- Desktop main control-socket bridge & Wave 2 mappers: [local-models-ux-bridge.ts](../apps/desktop/src/main/local-models-ux-bridge.ts), [local-models-ux-wave2-mappers.ts](../apps/desktop/src/main/local-models-ux-wave2-mappers.ts)
 - Desktop preload bridge: [index.ts](../apps/desktop/src/preload/index.ts)
 
 ---
@@ -23,28 +23,31 @@
 
 All oMLX Wave 2 endpoints enforce direct loopback (`127.0.0.1` / `::1`) URLs with explicit ports, disabled 3xx redirects, Bearer authentication when configured, short bounded timeouts, `io.LimitReader` response caps, and owned-transport cleanup (`wrapOneShotDirectLoopbackHTTPClient` / `closeOwnedHTTPTransport`).
 
-| Control Socket Route                                      | Desktop IPC Channel                           | Preload Method (`window.lingerDesktop.localModelsUx`) | Upstream oMLX Endpoint                       | Access Policy                                         |
-| --------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------------- | -------------------------------------------- | ----------------------------------------------------- |
-| `GET /v1/local-models/omlx/hf-recommendations`            | `local-models-ux.get-omlx-hf-recommendations` | `getOmlxHfRecommendations()`                          | `GET /admin/api/hf/recommendations`          | Read-only; graceful `{ supported: false }`            |
-| `GET /v1/local-models/omlx/moe-offload-fit?model_id=<id>` | `local-models-ux.get-omlx-moe-offload-fit`    | `getOmlxMoeOffloadFit({ modelId })`                   | `GET /admin/api/models/{id}/moe-offload-fit` | Read-only; strict `{id}` validation; graceful degrade |
-| `POST /v1/local-models/omlx/hot-cache/clear`              | `local-models-ux.clear-omlx-hot-cache`        | `clearOmlxHotCache()`                                 | `POST /admin/api/hot-cache/clear`            | Managed / write-authorized loopback only (`403` ext)  |
-| `POST /v1/local-models/omlx/ssd-cache/clear`              | `local-models-ux.clear-omlx-ssd-cache`        | `clearOmlxSsdCache()`                                 | `POST /admin/api/ssd-cache/clear`            | Managed / write-authorized loopback only (`403` ext)  |
-| `POST /v1/local-models/omlx/cache/probe`                  | `local-models-ux.probe-omlx-cache`            | `probeOmlxCache({ prompt, modelId? })`                | `POST /admin/api/cache/probe`                | Read-only; `<= 65536` bytes; zero prompt logging      |
+| Control Socket Route                                      | Desktop IPC Channel                           | Preload Method (`window.lingerDesktop.localModelsUx`) | Upstream / Local Action                      | Access Policy                                                |
+| --------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------------- | -------------------------------------------- | ------------------------------------------------------------ |
+| `GET /v1/local-models/omlx/hf-recommendations`            | `local-models-ux.get-omlx-hf-recommendations` | `getOmlxHfRecommendations()`                          | `GET /admin/api/hf/recommendations`          | Read-only; graceful `{ supported: false }`                   |
+| `GET /v1/local-models/omlx/moe-offload-fit?model_id=<id>` | `local-models-ux.get-omlx-moe-offload-fit`    | `getOmlxMoeOffloadFit({ modelId })`                   | `GET /admin/api/models/{id}/moe-offload-fit` | Read-only; unique oMLX owner; strict `{id}` validation       |
+| `POST /v1/local-models/omlx/hot-cache/clear`              | `local-models-ux.clear-omlx-hot-cache`        | `clearOmlxHotCache()`                                 | `POST /admin/api/hot-cache/clear`            | Managed / write-authorized loopback only; generation-bound   |
+| `POST /v1/local-models/omlx/ssd-cache/clear`              | `local-models-ux.clear-omlx-ssd-cache`        | `clearOmlxSsdCache()`                                 | `POST /admin/api/ssd-cache/clear`            | Managed / write-authorized loopback only; generation-bound   |
+| `POST /v1/local-models/omlx/cache/probe`                  | `local-models-ux.probe-omlx-cache`            | `probeOmlxCache({ prompt, modelId? })`                | `POST /admin/api/cache/probe`                | Read-only; `<= 65536` UTF-8 bytes; zero prompt logging       |
+| `POST /v1/local-models/omlx/download`                     | `local-models-ux.download-omlx-model`         | `downloadOmlxModel({ modelId, selectedFiles? })`      | `Library.Act(ActionDownload)` (Kit & CLI)    | Owner-only; airgap-enforced; symlink-safe weights dir checks |
 
-### Graceful Degradation Rules
+### Graceful Degradation & Ownership Rules
 
 - On non-`darwin/arm64` hosts: returns HTTP `200` with `{ supported: false, reason: "unsupported_platform" }` and performs zero upstream network I/O.
 - When oMLX is not running or stopped: returns HTTP `200` with `{ supported: false, reason: "omlx_not_running" }`.
 - When an older oMLX returns HTTP `404` / `405` / `422` / `501` (or `401` / `403` on read-only endpoints): returns HTTP `200` with `{ supported: false, reason: "endpoint_unsupported" | "admin_auth_required" }`.
+- On model-scoped endpoints (`moe-offload-fit` and model-scoped `cache/probe`), a non-oMLX model returns `{ supported: false, reason: "model_not_omlx" }` and an ambiguous multi-owner model ID returns `{ supported: false, reason: "ambiguous_model_owner" }` with zero upstream calls.
 - When `hot-cache/clear` or `ssd-cache/clear` targets an external read-only attached engine (`!CanAdminWrite()`): strictly refuses with HTTP `403` and `code: "readonly_external_engine"` before constructing any upstream request.
+- When a managed oMLX process restarts or exits on the same port while `hot-cache/clear` or `ssd-cache/clear` is in flight: the generation-bound request is cancelled and rejected with HTTP `409` and `code: "omlx_generation_changed"`.
 
 ### Selective File-List Download Compatibility
 
-`ActionDownload` accepts an optional `selected_files` array of validated POSIX relative filenames (max 64 files, max 256 bytes each; rejecting `..`, absolute paths, backslashes, wildcards, flag-like prefixes, and control characters). Filtered downloads pass `--file <relpath>` while reusing the exact same `--base-dir` weights directory with zero duplicate weights store.
+`POST /v1/local-models/omlx/download` and Gateway `ActionDownload` accept an optional `selected_files` array of validated POSIX relative filenames (max 64 files, max 256 bytes each; rejecting `..`, absolute paths, backslashes, wildcards, flag-like prefixes, control characters, and existing symlinks inside the weights directory). Filtered downloads forward `selected_files` into Kit (`POST /v1/library/actions`) and CLI (`--file <relpath>`) while reusing the exact same `--base-dir` weights directory with zero duplicate weights store.
 
-### Cache Probe Privacy Invariant
+### Cache Probe Privacy & Escape-Aware Budget
 
-`POST /v1/local-models/omlx/cache/probe` enforces a strict `65536`-byte prompt cap (`413 prompt_too_large`), returns only numeric 3-state counts/ratios (`hot_ram_*`, `cold_ssd_*`, `miss_*`, `total_tokens`, `cache_hit_ratio`), and **never** logs, traces, persists, or echoes raw user prompt text in logs or errors.
+`POST /v1/local-models/omlx/cache/probe` uses a bounded escape-aware JSON envelope (`6 * 65536 + 4096` bytes) and enforces an exact `<= 65536` decoded UTF-8 prompt byte cap (`413 prompt_too_large`), returns only numeric 3-state counts/ratios (`hot_ram_*`, `cold_ssd_*`, `miss_*`, `total_tokens`, `cache_hit_ratio`) without double-counting block vs top-level tokens, and **never** logs, traces, persists, or echoes raw user prompt text in logs or errors.
 
 ---
 
@@ -61,19 +64,20 @@ Backward-compatible additive fields on `model-presets-lingerx.json` (`version: 1
 
 ### Mutual-Exclusion Error Codes (`PUT /v1/local-models/presets`)
 
-| HTTP Status | Error Code                         | Meaning                                                                                              |
-| ----------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `409`       | `speculative_lora_conflict`        | Enabling `dflash` or `mtp` conflicts with an active LoRA adapter (preset, capability, or live oMLX). |
-| `409`       | `speculative_moe_offload_conflict` | Enabling `dflash` or `mtp` conflicts with MoE SSD offload (preset, capability, or live oMLX).        |
+| HTTP Status | Error Code                               | Meaning                                                                                                                            |
+| ----------- | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `409`       | `speculative_lora_conflict`              | Bidirectional conflict between `dflash` / `mtp` and an active LoRA adapter (saved preset, capability, or live oMLX settings).      |
+| `409`       | `speculative_moe_offload_conflict`       | Bidirectional conflict between `dflash` / `mtp` and MoE SSD offload (saved preset, capability, or live oMLX settings).             |
+| `503`       | `speculative_conflict_check_unavailable` | Live oMLX settings could not be verified reliably (HTTP error, auth failure, invalid JSON, or unreachable); enabling fails closed. |
 
-Upstream `PUT /admin/api/models/{id}/settings` maps `speculative_decoding` + `speculative_drafter` to `{"speculative_decoding", "speculative_enabled", "speculative_drafter"}` and degrades gracefully on older oMLX HTTP `422` (`extra_forbidden` / `value_error.extra`) or `404`/`501`, stripping unsupported speculative fields without blocking model load.
+Upstream `PUT /admin/api/models/{id}/settings` maps `speculative_decoding` + `speculative_drafter` to `{"speculative_decoding", "speculative_enabled", "speculative_drafter"}` and degrades gracefully on older oMLX HTTP `422` (`extra_forbidden` / `value_error.extra`) or `404`/`405`/`501`, stripping unsupported speculative fields only when the persisted revision under store lock still matches the attempted load. After an unexpected managed oMLX exit, process recovery completes before revalidating and applying presets to the recovered generation.
 
 ---
 
 ## 3. `oMLX v0.8.10.dev1` Additions (`#6937` + `#7004`)
 
 1. **HTTP 503 Metal OOM Classification (`#6937`)**:
-   - Local oMLX HTTP `503` responses are classified as `omlx_metal_oom` (`is_metal_oom: true`, `is_server_crash: false`, `memory_pressure: true`, `retryable: true`) with structured downshift actions (`enable_kv_cache_compression`, `reduce_context_length`, `use_smaller_quantization`), distinct from HTTP `500` (`omlx_server_error`, `is_server_crash: true`, `retryable: false`).
-   - Daemon operation failures on local oMLX HTTP `503` keep wire-compatible failure enum codes, mark the failure retryable with Metal OOM diagnostic detail, and record `localhealth.IncidentOOMStepdown` so checkup rules recommend memory downshifts.
+   - Local oMLX HTTP `503` responses are classified as `omlx_metal_oom` (`is_metal_oom: true`, `is_server_crash: false`, `memory_pressure: true`, `retryable: true`) with structured downshift actions (`enable_kv_cache_compression`, `reduce_context_length`, `use_smaller_quantization`) **only** when both verified oMLX inference provenance (`omlx` / `omlx_attached`, never generic `mlx` or admin/proxy ops) and structured Metal OOM error evidence (`metal_oom`, `omlx_metal_oom`, `out_of_memory`, `memory_limit_exceeded`, `kv_cache_oom`, etc.) are present; non-OOM 503 responses classify as `omlx_service_unavailable` (`retryable: false`), distinct from HTTP `500` (`omlx_server_error`, `is_server_crash: true`, `retryable: false`).
+   - Daemon operation failures resolve the operation's actual local engine binding once and use it consistently for both wire-compatible retryable failure payloads and `localhealth.IncidentOOMStepdown` recording.
 2. **Official Homebrew Cask Upgrade Hint (`#7004`)**:
    - `local-health` rule `omlx_security_version` emits a strictly read-only shell suggestion `brew install --cask omlx` (`label_code: "local_health.manual.omlx_upgrade_brew"`, `benefit_params.brew_command`) alongside the official GitHub DMG releases link and pip command.

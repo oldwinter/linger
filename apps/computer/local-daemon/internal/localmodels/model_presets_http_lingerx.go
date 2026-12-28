@@ -32,11 +32,12 @@ type ModelPresetsHTTPOptions struct {
 	// the requested model is a vision-language model (VLM). Production callers
 	// always derive VLM capability from Library snapshot metadata.
 	StandaloneIsVLM bool
-	// StandaloneHasActiveLoRA and StandaloneMoEOffloadEnabled are used only in
-	// standalone tests without a Library to exercise DFlash/MTP mutual-exclusion
-	// guards against active LoRA or MoE SSD offload state.
-	StandaloneHasActiveLoRA     bool
-	StandaloneMoEOffloadEnabled bool
+	// StandaloneHasActiveLoRA, StandaloneMoEOffloadEnabled, and
+	// StandaloneHasActiveSpeculative are used only in standalone tests without a
+	// Library to exercise bidirectional DFlash/MTP mutual-exclusion guards.
+	StandaloneHasActiveLoRA        bool
+	StandaloneMoEOffloadEnabled    bool
+	StandaloneHasActiveSpeculative bool
 	// HostPlatform and HostArch optionally override runtime.GOOS / runtime.GOARCH
 	// in cross-platform tests for oMLX Wave 2 endpoints.
 	HostPlatform string
@@ -280,6 +281,9 @@ func resolveModelPresetContext(
 	caps = ApplyModelVisionCapability(caps, isVLM)
 	if opts.Library == nil {
 		caps = ApplyModelOMLXConflictCapabilities(caps, opts.StandaloneHasActiveLoRA, opts.StandaloneMoEOffloadEnabled)
+		if opts.StandaloneHasActiveSpeculative {
+			caps.HasActiveSpeculative = true
+		}
 	}
 	defaults = computeModelPresetDefaults(modelID, row, modelContext, caps, totalMemBytes, omlx)
 	return row, totalMemBytes, caps, defaults
@@ -752,6 +756,11 @@ func applyPresetAndReloadLoadedModel(
 	)
 	effectiveTarget := cloneModelPresetPtr(targetPreset)
 	if isManagedOMLXRow {
+		if omlx.NeedsManagedRecovery() {
+			if recErr := omlx.EnsureManagedProcessReady(ctx); recErr != nil {
+				return false, nil, OMLXSettingsApplyReport{}, rollbackAll(recErr)
+			}
+		}
 		applyRes, applyErr := omlx.ApplyEffectivePresetBeforeLoadWithToken(ctx, opts.BaseEnv, modelID, effectiveTarget, true, opts.OMLXRestartOptions)
 		if applyErr != nil {
 			return false, nil, OMLXSettingsApplyReport{}, rollbackAll(applyErr)
@@ -883,25 +892,31 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		if opts.Library == nil || caps.Engine != EngineOMLX || !caps.Managed || caps.ReadOnly {
 			return
 		}
-		needsCheck := incoming.SpeculativeDecoding == ModelPresetSpeculativeDecodingDFlash ||
-			incoming.SpeculativeDecoding == ModelPresetSpeculativeDecodingMTP ||
-			presence.SpeculativeDrafter
-		if !needsCheck {
-			if existing, found, gErr := store.Get(modelID); gErr == nil && found {
-				if (existing.SpeculativeDecoding == ModelPresetSpeculativeDecodingDFlash ||
-					existing.SpeculativeDecoding == ModelPresetSpeculativeDecodingMTP) &&
-					!presence.SpeculativeDecoding {
-					needsCheck = true
-				}
-			}
+		var existing ModelPreset
+		if stored, found, gErr := store.Get(modelID); gErr == nil && found {
+			existing = stored
 		}
-		if !needsCheck {
+		preview := mergeModelPresetPatch(existing, incoming, presence)
+		if !presetEnablesMutuallyExclusiveFeature(preview) {
 			return
 		}
-		if omlx := opts.Library.omlxBackendForModel(modelID, row); omlx != nil && !omlx.IsExplicitlyStoppedOrClosed() {
-			hasLoRA, hasMoE := omlx.DetectModelSpeculativeConflicts(r.Context(), modelID)
-			caps = ApplyModelOMLXConflictCapabilities(caps, hasLoRA, hasMoE)
+		omlx := opts.Library.omlxBackendForModel(modelID, row)
+		if omlx == nil {
+			if req.ApplyNow {
+				caps.LiveConflictsUnknown = true
+				caps.LiveConflictsUnknownReason = OMLXDegradeReasonNotRunning
+			}
+			return
 		}
+		if omlx.IsExplicitlyStoppedOrClosed() || strings.TrimSpace(omlx.BaseURL()) == "" {
+			if req.ApplyNow {
+				caps.LiveConflictsUnknown = true
+				caps.LiveConflictsUnknownReason = OMLXDegradeReasonNotRunning
+			}
+			return
+		}
+		snap := omlx.ProbeModelLiveConflicts(r.Context(), modelID)
+		caps = ApplyModelOMLXLiveConflictSnapshot(caps, snap, true)
 	}
 	if presenceErr := validateOMLXV2FieldPresence(presence, caps); presenceErr != nil {
 		switch {
@@ -916,12 +931,11 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", "This engine is externally managed and read-only; copy the reference configuration instead.")
 		return
 	}
-	enrichLiveSpeculativeConflicts()
 
 	// Serialize all immediate apply operations across the physical state
-	// directory BEFORE capturing pre-tx baselines or writing disk so concurrent
-	// immediate PUTs/resets can never race over the shared oMLX process or
-	// capture uncommitted disk values.
+	// directory BEFORE capturing pre-tx baselines, probing live settings, or
+	// writing disk so concurrent immediate PUTs/resets can never race over the
+	// shared oMLX process or duplicate live settings probes.
 	if req.ApplyNow {
 		releaseTx, txErr := store.AcquireModelImmediateTx(r.Context(), modelID)
 		if txErr != nil {
@@ -947,6 +961,16 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 			writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", "This engine is externally managed and read-only; copy the reference configuration instead.")
 			return
 		}
+		if opts.Library != nil && caps.Engine == EngineOMLX && caps.Managed {
+			if omlx := opts.Library.omlxBackendForModel(modelID, row); omlx != nil && omlx.NeedsManagedRecovery() {
+				if recErr := omlx.EnsureManagedProcessReady(r.Context()); recErr != nil {
+					writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(recErr.Error()))
+					return
+				}
+			}
+		}
+		enrichLiveSpeculativeConflicts()
+	} else {
 		enrichLiveSpeculativeConflicts()
 	}
 
@@ -1001,6 +1025,8 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 			writeLocalModelsControlError(w, http.StatusConflict, "speculative_lora_conflict", err.Error())
 		case errors.Is(err, ErrSpeculativeMoEOffloadConflict):
 			writeLocalModelsControlError(w, http.StatusConflict, "speculative_moe_offload_conflict", err.Error())
+		case errors.Is(err, ErrSpeculativeConflictStateUnknown):
+			writeLocalModelsControlError(w, http.StatusServiceUnavailable, "speculative_conflict_check_unavailable", err.Error())
 		case errors.Is(err, ErrModelPresetsTooLarge):
 			writeLocalModelsControlError(w, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error())
 		default:

@@ -167,12 +167,21 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	if terminalType == protocol.EventOperationCancelled && !yieldRequested && spec.WorktreeIsolation != nil {
 		d.releaseTaskWorktreeOnCancel(context.WithoutCancel(ctx), spec)
 	}
+	// Resolve the operation's actual local serving engine binding ONCE and use
+	// it consistently for both retry/failure payload classification and
+	// local-health Metal OOM incident recording.
+	opModel := nonEmptyString(spec.Model, spec.Provider)
+	opEngine := d.resolveOperationLocalEngine(spec)
+	effectiveSpec := spec
+	if strings.TrimSpace(effectiveSpec.LocalEngine) == "" {
+		effectiveSpec.LocalEngine = opEngine
+	}
 	// Always record canonical failure fields in the ledger so a later compatible
 	// connection receives full detail/quota metadata on replay; live delivery and
 	// replay downgrade a wire copy per current connection capabilities.
-	payload := terminalPayloadForWithQuotaAndWorktree(spec, result, true, true, canonicalUsageProviderFeatures, worktreeSummary)
+	payload := terminalPayloadForWithQuotaAndWorktree(effectiveSpec, result, true, true, canonicalUsageProviderFeatures, worktreeSummary)
 	if terminalType == protocol.EventOperationCancelled {
-		payload = terminalWithUsage(map[string]any{"reason": reason}, spec, result, canonicalUsageProviderFeatures)
+		payload = terminalWithUsage(map[string]any{"reason": reason}, effectiveSpec, result, canonicalUsageProviderFeatures)
 	}
 	terminal := withOperationIdentity(protocol.Event{
 		Type:    terminalType,
@@ -185,7 +194,7 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	}
 	terminal, err := d.ledger.Complete(context.WithoutCancel(ctx), operationIdentity(command), terminal)
 	if errors.Is(err, ErrLedgerCapacity) {
-		terminal = withOperationIdentity(protocol.Event{Type: protocol.EventOperationFailed, SentAt: time.Now().UTC(), Payload: terminalPayloadFor(spec, provider.Result{Status: "failed", Error: "Operation terminal result exceeds its reserved capacity"}, true, canonicalUsageProviderFeatures)}, command)
+		terminal = withOperationIdentity(protocol.Event{Type: protocol.EventOperationFailed, SentAt: time.Now().UTC(), Payload: terminalPayloadFor(effectiveSpec, provider.Result{Status: "failed", Error: "Operation terminal result exceeds its reserved capacity"}, true, canonicalUsageProviderFeatures)}, command)
 		terminal, err = d.ledger.Complete(context.WithoutCancel(ctx), operationIdentity(command), terminal)
 	}
 	if err != nil {
@@ -211,9 +220,7 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	}
 	delete(d.activeOperations, command.OperationID)
 	d.activeMu.Unlock()
-	d.recordOperationTerminalTelemetry(command, spec, result, telemetryResponses, telemetryTokens, telemetryStartedAt)
-	opModel := nonEmptyString(spec.Model, spec.Provider)
-	opEngine := d.resolveLocalPiEngine(spec.Provider, spec.Model)
+	d.recordOperationTerminalTelemetry(command, effectiveSpec, result, telemetryResponses, telemetryTokens, telemetryStartedAt)
 	switch terminalType {
 	case protocol.EventOperationFailed:
 		d.recordHealthTerminal(opModel, opEngine, healthWorkloadInteractive, true, false, yieldRequested)
@@ -225,6 +232,13 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	case protocol.EventOperationCancelled:
 		d.recordHealthTerminal(opModel, opEngine, healthWorkloadInteractive, false, !yieldRequested, yieldRequested)
 	}
+}
+
+func (d *Daemon) resolveOperationLocalEngine(spec provider.OperationSpec) string {
+	if bound := strings.TrimSpace(spec.LocalEngine); bound != "" {
+		return bound
+	}
+	return d.resolveLocalPiEngine(spec.Provider, spec.Model)
 }
 
 func (d *Daemon) handleOperationCancel(command protocol.Command) error {

@@ -896,6 +896,18 @@ func (l *Library) omlxBackendForModel(modelID string, row *wire.LocalModel) *OML
 	if l.IsAmbiguousModelID(modelID) {
 		return nil
 	}
+	if row == nil && strings.TrimSpace(modelID) != "" {
+		if snap := l.Snapshot(); snap != nil {
+			id := strings.TrimSpace(modelID)
+			for i := range snap.Models {
+				if snap.Models[i].ID == id {
+					copied := snap.Models[i]
+					row = &copied
+					break
+				}
+			}
+		}
+	}
 	if producer := l.backendProducerForModel(modelID); producer != nil {
 		if omlx, ok := producer.(*OMLXBackend); ok {
 			return omlx
@@ -3336,6 +3348,14 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 					Code:   "INVALID_SELECTED_FILES",
 					Detail: "selected_files contains an invalid or disallowed relative filename",
 				}, true
+			}
+			if modelsDir := l.ModelsDir(); modelsDir != "" {
+				if targetErr := ValidateSelectedDownloadTargetsInDir(modelsDir, cleanedFiles); targetErr != nil {
+					return &wire.LocalModelActionRefusal{
+						Code:   "INVALID_SELECTED_FILES",
+						Detail: "selected_files resolves outside the weights directory or through a symlink",
+					}, true
+				}
 			}
 			action.SelectedFiles = cleanedFiles
 		}

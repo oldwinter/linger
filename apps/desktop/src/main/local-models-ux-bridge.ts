@@ -30,13 +30,21 @@ import type {
   OmlxCacheClearData,
   OmlxCacheProbeData,
   OmlxCacheProbeRequest,
-  OmlxHfRecommendationItem,
+  OmlxDownloadModelData,
+  OmlxDownloadModelRequest,
   OmlxHfRecommendationsData,
   OmlxMoeOffloadFitData,
   OmlxMoeOffloadFitRequest,
   OmlxWave2Result,
 } from "../shared/local-models-ux-api.js";
 import { redactLocalModelLogLine } from "./local-models-log-privacy.js";
+import {
+  mapOmlxCacheClearData,
+  mapOmlxCacheProbeData,
+  mapOmlxDownloadModelData,
+  mapOmlxHfRecommendationsData,
+  mapOmlxMoeOffloadFitData,
+} from "./local-models-ux-wave2-mappers.js";
 import type { DaemonControlRequester } from "./local-vaults.js";
 import { readSanitizedLogTail } from "./v2-service-logs.js";
 
@@ -351,6 +359,19 @@ function mapPresetCapabilities(raw: unknown): LocalModelPresetCapabilities {
     supportsSpeculativeDecoding: data.supports_speculative_decoding === true,
     ...(data.has_active_lora === true ? { hasActiveLora: true } : {}),
     ...(data.moe_offload_enabled === true ? { moeOffloadEnabled: true } : {}),
+    ...(data.has_active_speculative === true
+      ? { hasActiveSpeculative: true }
+      : {}),
+    ...(data.live_conflicts_unknown === true
+      ? { liveConflictsUnknown: true }
+      : {}),
+    ...(asOptionalNonEmptyString(data.live_conflicts_unknown_reason)
+      ? {
+          liveConflictsUnknownReason: asOptionalNonEmptyString(
+            data.live_conflicts_unknown_reason,
+          ),
+        }
+      : {}),
     supportsReloadApply: data.supports_reload_apply === true,
     ...(data.kv_cache_compression_requires_reload === true
       ? { kvCacheCompressionRequiresReload: true }
@@ -484,160 +505,6 @@ function serializePresetPayload(
     out.moe_offload_enabled = preset.moeOffloadEnabled;
   }
   return out;
-}
-
-function mapOmlxHfRecommendationItem(
-  raw: unknown,
-): OmlxHfRecommendationItem | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
-  const data = raw as Record<string, unknown>;
-  const id = asOptionalNonEmptyString(data.id);
-  if (!id) return undefined;
-  const name = asOptionalNonEmptyString(data.name);
-  const category = asOptionalNonEmptyString(data.category);
-  const quantization = asOptionalNonEmptyString(data.quantization);
-  const estimatedTokS = asOptionalFiniteNumber(data.estimated_tok_s);
-  const estimatedMemoryGb = asOptionalFiniteNumber(data.estimated_memory_gb);
-  const estimatedDiskGb = asOptionalFiniteNumber(data.estimated_disk_gb);
-  const fitTier = asOptionalNonEmptyString(data.fit_tier);
-  const selectedFiles = asOptionalStringList(data.selected_files);
-  const reason = asOptionalNonEmptyString(data.reason);
-  return {
-    id,
-    ...(name ? { name } : {}),
-    ...(category ? { category } : {}),
-    ...(quantization ? { quantization } : {}),
-    ...(estimatedTokS !== undefined ? { estimatedTokS } : {}),
-    ...(estimatedMemoryGb !== undefined ? { estimatedMemoryGb } : {}),
-    ...(estimatedDiskGb !== undefined ? { estimatedDiskGb } : {}),
-    ...(fitTier ? { fitTier } : {}),
-    ...(data.moe_offload_supported === true
-      ? { moeOffloadSupported: true }
-      : {}),
-    ...(selectedFiles ? { selectedFiles } : {}),
-    ...(reason ? { reason } : {}),
-  };
-}
-
-function mapOmlxHfRecommendationsData(
-  data: Record<string, unknown>,
-): OmlxHfRecommendationsData {
-  const rawList = Array.isArray(data.recommendations)
-    ? data.recommendations
-    : [];
-  const recommendations: OmlxHfRecommendationItem[] = [];
-  for (const entry of rawList) {
-    const mapped = mapOmlxHfRecommendationItem(entry);
-    if (mapped) recommendations.push(mapped);
-  }
-  const reason = asOptionalNonEmptyString(data.reason);
-  const chipGeneration = asOptionalNonEmptyString(data.chip_generation);
-  const totalMemoryGb = asOptionalFiniteNumber(data.total_memory_gb);
-  const memoryBandwidthGbps = asOptionalFiniteNumber(
-    data.memory_bandwidth_gbps,
-  );
-  const metalBudgetGb = asOptionalFiniteNumber(data.metal_budget_gb);
-  const hardwareTier = asOptionalNonEmptyString(data.hardware_tier);
-  const observedAt = asOptionalNonEmptyString(data.observed_at);
-  return {
-    supported: data.supported === true,
-    ...(reason ? { reason } : {}),
-    ...(chipGeneration ? { chipGeneration } : {}),
-    ...(totalMemoryGb !== undefined ? { totalMemoryGb } : {}),
-    ...(memoryBandwidthGbps !== undefined ? { memoryBandwidthGbps } : {}),
-    ...(metalBudgetGb !== undefined ? { metalBudgetGb } : {}),
-    ...(hardwareTier ? { hardwareTier } : {}),
-    recommendations,
-    ...(data.truncated === true ? { truncated: true } : {}),
-    ...(observedAt ? { observedAt } : {}),
-  };
-}
-
-function mapOmlxMoeOffloadFitData(
-  data: Record<string, unknown>,
-  fallbackModelId: string,
-): OmlxMoeOffloadFitData {
-  const reason = asOptionalNonEmptyString(data.reason);
-  const modelId = asOptionalNonEmptyString(data.model_id) ?? fallbackModelId;
-  const activeMemoryGb = asOptionalFiniteNumber(data.active_memory_gb);
-  const totalModelSizeGb = asOptionalFiniteNumber(data.total_model_size_gb);
-  const residentMemoryGb = asOptionalFiniteNumber(data.resident_memory_gb);
-  const offloadedMemoryGb = asOptionalFiniteNumber(data.offloaded_memory_gb);
-  const availableMemoryGb = asOptionalFiniteNumber(data.available_memory_gb);
-  const estimatedDecodeTokS = asOptionalFiniteNumber(
-    data.estimated_decode_tok_s,
-  );
-  const recommendedCacheSizeGb = asOptionalFiniteNumber(
-    data.recommended_cache_size_gb,
-  );
-  const summary = asOptionalNonEmptyString(data.summary);
-  const observedAt = asOptionalNonEmptyString(data.observed_at);
-  return {
-    supported: data.supported === true,
-    ...(reason ? { reason } : {}),
-    ...(modelId ? { modelId } : {}),
-    isMoe: data.is_moe === true,
-    fitsInMemory: data.fits_in_memory === true,
-    ssdOffloadFeasible: data.ssd_offload_feasible === true,
-    offloadRecommended: data.offload_recommended === true,
-    expertResidentRatio: asFiniteNumber(data.expert_resident_ratio),
-    ...(activeMemoryGb !== undefined ? { activeMemoryGb } : {}),
-    ...(totalModelSizeGb !== undefined ? { totalModelSizeGb } : {}),
-    ...(residentMemoryGb !== undefined ? { residentMemoryGb } : {}),
-    ...(offloadedMemoryGb !== undefined ? { offloadedMemoryGb } : {}),
-    ...(availableMemoryGb !== undefined ? { availableMemoryGb } : {}),
-    ...(estimatedDecodeTokS !== undefined ? { estimatedDecodeTokS } : {}),
-    ...(recommendedCacheSizeGb !== undefined ? { recommendedCacheSizeGb } : {}),
-    ...(summary ? { summary } : {}),
-    ...(observedAt ? { observedAt } : {}),
-  };
-}
-
-function mapOmlxCacheClearData(
-  data: Record<string, unknown>,
-  fallbackScope: "hot" | "ssd",
-): OmlxCacheClearData {
-  const reason = asOptionalNonEmptyString(data.reason);
-  const message = asOptionalNonEmptyString(data.message);
-  const observedAt = asOptionalNonEmptyString(data.observed_at);
-  return {
-    supported: data.supported === true,
-    cleared: data.cleared === true,
-    scope:
-      data.scope === "ssd" || data.scope === "hot" ? data.scope : fallbackScope,
-    ...(reason ? { reason } : {}),
-    freedBytes: asFiniteNumber(data.freed_bytes),
-    clearedEntries: Math.trunc(asFiniteNumber(data.cleared_entries)),
-    ...(message ? { message } : {}),
-    ...(observedAt ? { observedAt } : {}),
-  };
-}
-
-function mapOmlxCacheProbeData(
-  data: Record<string, unknown>,
-  fallbackModelId?: string,
-): OmlxCacheProbeData {
-  const reason = asOptionalNonEmptyString(data.reason);
-  const modelId = asOptionalNonEmptyString(data.model_id) ?? fallbackModelId;
-  const observedAt = asOptionalNonEmptyString(data.observed_at);
-  return {
-    supported: data.supported === true,
-    ...(reason ? { reason } : {}),
-    ...(modelId ? { modelId } : {}),
-    totalTokens: Math.trunc(asFiniteNumber(data.total_tokens)),
-    totalBlocks: Math.trunc(asFiniteNumber(data.total_blocks)),
-    hotRamBlocks: Math.trunc(asFiniteNumber(data.hot_ram_blocks)),
-    hotRamTokens: Math.trunc(asFiniteNumber(data.hot_ram_tokens)),
-    hotRamRatio: asFiniteNumber(data.hot_ram_ratio),
-    coldSsdBlocks: Math.trunc(asFiniteNumber(data.cold_ssd_blocks)),
-    coldSsdTokens: Math.trunc(asFiniteNumber(data.cold_ssd_tokens)),
-    coldSsdRatio: asFiniteNumber(data.cold_ssd_ratio),
-    missBlocks: Math.trunc(asFiniteNumber(data.miss_blocks)),
-    missTokens: Math.trunc(asFiniteNumber(data.miss_tokens)),
-    missRatio: asFiniteNumber(data.miss_ratio),
-    cacheHitRatio: asFiniteNumber(data.cache_hit_ratio),
-    ...(observedAt ? { observedAt } : {}),
-  };
 }
 
 function asFiniteNumber(value: unknown): number {
@@ -1115,6 +982,26 @@ export class LocalModelsUxBridge implements DesktopLocalModelsUxApi {
       (data) => mapOmlxCacheProbeData(data, modelId),
       "OMLX_CACHE_PROBE_FAILED",
       10_000,
+    );
+  }
+
+  async downloadOmlxModel(
+    request: OmlxDownloadModelRequest,
+  ): Promise<OmlxWave2Result<OmlxDownloadModelData>> {
+    const modelId = request.modelId.trim();
+    const body: Record<string, unknown> = {
+      model_id: modelId,
+      ...(request.selectedFiles && request.selectedFiles.length > 0
+        ? { selected_files: [...request.selectedFiles] }
+        : {}),
+    };
+    return this.#controlCall<OmlxDownloadModelData>(
+      "POST",
+      "/v1/local-models/omlx/download",
+      body,
+      (data) => mapOmlxDownloadModelData(data, modelId),
+      "OMLX_DOWNLOAD_FAILED",
+      60_000,
     );
   }
 

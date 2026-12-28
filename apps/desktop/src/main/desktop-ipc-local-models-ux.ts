@@ -2,6 +2,8 @@ import { z } from "zod";
 
 import {
   LOCAL_MODEL_OMLX_CACHE_PROBE_MAX_PROMPT_BYTES,
+  LOCAL_MODEL_OMLX_SELECTED_FILE_MAX_LEN,
+  LOCAL_MODEL_OMLX_SELECTED_FILES_MAX_COUNT,
   LOCAL_MODEL_PRESET_GPU_POWER_LIMIT_W_MAX,
   LOCAL_MODEL_PRESET_GPU_POWER_LIMIT_W_MIN,
   LOCAL_MODEL_PRESET_LORA_ADAPTER_MAX_LEN,
@@ -202,6 +204,74 @@ const omlxCacheProbeRequestSchema = z
   })
   .strict();
 
+function isSafeSelectedDownloadFile(value: string): boolean {
+  if (
+    value.length === 0 ||
+    value.length > LOCAL_MODEL_OMLX_SELECTED_FILE_MAX_LEN
+  ) {
+    return false;
+  }
+  if (value !== value.trim()) return false;
+  if (
+    value.startsWith("/") ||
+    value.endsWith("/") ||
+    value.startsWith("-") ||
+    value.includes("\\") ||
+    value.includes("//") ||
+    value.includes(":")
+  ) {
+    return false;
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code >= 0x7f) return false;
+    const ch = value[i];
+    if (
+      ch === "?" ||
+      ch === "#" ||
+      ch === "*" ||
+      ch === "[" ||
+      ch === "]" ||
+      ch === "~" ||
+      ch === "$" ||
+      ch === "`" ||
+      ch === '"' ||
+      ch === "'" ||
+      ch === ";" ||
+      ch === "|" ||
+      ch === "&" ||
+      ch === "<" ||
+      ch === ">"
+    ) {
+      return false;
+    }
+  }
+  const segments = value.split("/");
+  for (const seg of segments) {
+    if (seg === "" || seg === "." || seg === ".." || seg.includes("..")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const omlxDownloadModelRequestSchema = z
+  .object({
+    modelId: modelIdFieldSchema,
+    selectedFiles: z
+      .array(
+        z
+          .string()
+          .refine(
+            isSafeSelectedDownloadFile,
+            "Invalid selected_files relative path",
+          ),
+      )
+      .max(LOCAL_MODEL_OMLX_SELECTED_FILES_MAX_COUNT)
+      .optional(),
+  })
+  .strict();
+
 const emptyOmlxRequestSchema = z.object({}).strict().optional();
 
 const saveModelPresetRequestSchema = z
@@ -302,6 +372,13 @@ export function registerLocalModelsUxIpcHandlers(
   handleMainFrame(LOCAL_MODELS_UX_IPC.localModelsUxProbeOmlxCache, (req) => {
     const parsed = omlxCacheProbeRequestSchema.parse(rejectForbiddenKeys(req));
     return bridge.probeOmlxCache(parsed);
+  });
+
+  handleMainFrame(LOCAL_MODELS_UX_IPC.localModelsUxDownloadOmlxModel, (req) => {
+    const parsed = omlxDownloadModelRequestSchema.parse(
+      rejectForbiddenKeys(req),
+    );
+    return bridge.downloadOmlxModel(parsed);
   });
 
   return () => {};

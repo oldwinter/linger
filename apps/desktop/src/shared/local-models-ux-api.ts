@@ -10,6 +10,7 @@ export const LOCAL_MODELS_UX_IPC = {
   localModelsUxClearOmlxHotCache: "local-models-ux.clear-omlx-hot-cache",
   localModelsUxClearOmlxSsdCache: "local-models-ux.clear-omlx-ssd-cache",
   localModelsUxProbeOmlxCache: "local-models-ux.probe-omlx-cache",
+  localModelsUxDownloadOmlxModel: "local-models-ux.download-omlx-model",
   localModelsUxGetModelStorage: "local-models-ux.get-model-storage",
   localModelsUxPreflightRelocate: "local-models-ux.preflight-relocate",
   localModelsUxRelocateModels: "local-models-ux.relocate-models",
@@ -74,6 +75,8 @@ export const LOCAL_MODEL_PRESET_THINKING_BUDGET_TOKENS_MAX = 32_768;
 export const LOCAL_MODEL_PRESET_SPECULATIVE_DRAFTER_MAX_LEN = 160;
 export const LOCAL_MODEL_PRESET_LORA_ADAPTER_MAX_LEN = 160;
 export const LOCAL_MODEL_OMLX_CACHE_PROBE_MAX_PROMPT_BYTES = 65_536;
+export const LOCAL_MODEL_OMLX_SELECTED_FILES_MAX_COUNT = 64;
+export const LOCAL_MODEL_OMLX_SELECTED_FILE_MAX_LEN = 256;
 
 export interface LocalModelRuntimePreset {
   readonly contextLength?: number;
@@ -131,6 +134,9 @@ export interface LocalModelPresetCapabilities {
   readonly supportsSpeculativeDecoding: boolean;
   readonly hasActiveLora?: boolean;
   readonly moeOffloadEnabled?: boolean;
+  readonly hasActiveSpeculative?: boolean;
+  readonly liveConflictsUnknown?: boolean;
+  readonly liveConflictsUnknownReason?: string;
   readonly supportsReloadApply: boolean;
   readonly kvCacheCompressionRequiresReload?: boolean;
   readonly kvCacheCompressionInvalidatesLegacyPrefixCache?: boolean;
@@ -283,6 +289,18 @@ export interface OmlxCacheProbeData {
   readonly observedAt?: string;
 }
 
+export interface OmlxDownloadModelRequest {
+  readonly modelId: string;
+  readonly selectedFiles?: readonly string[];
+}
+
+export interface OmlxDownloadModelData {
+  readonly modelId: string;
+  readonly accepted: boolean;
+  readonly selectedFiles?: readonly string[];
+  readonly weightsDir?: string;
+}
+
 export type OmlxWave2Result<T> =
   | { readonly ok: true; readonly data: T }
   | { readonly ok: false; readonly code: string; readonly message: string };
@@ -377,6 +395,9 @@ export interface DesktopLocalModelsUxApi {
   probeOmlxCache(
     request: OmlxCacheProbeRequest,
   ): Promise<OmlxWave2Result<OmlxCacheProbeData>>;
+  downloadOmlxModel(
+    request: OmlxDownloadModelRequest,
+  ): Promise<OmlxWave2Result<OmlxDownloadModelData>>;
   getModelStorage(): Promise<
     LocalModelStorageResult<LocalModelStorageSnapshot>
   >;
