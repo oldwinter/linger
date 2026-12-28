@@ -755,10 +755,25 @@ object HexagonHtpRuntimeExtractor {
                 LinkOption.NOFOLLOW_LINKS,
             )
             if (sentinelAttrs.isSymbolicLink || !sentinelAttrs.isRegularFile) {
-                SentinelProbeResult.UNINSPECTABLE
-            } else {
-                SentinelProbeResult.PRESENT
+                return SentinelProbeResult.UNINSPECTABLE
             }
+            if (sentinelAttrs.size() > MAX_SENTINEL_BYTES) {
+                return SentinelProbeResult.UNINSPECTABLE
+            }
+            // Verify bounded readability so 0200 unreadable or oversized sentinels fail closed as UNINSPECTABLE.
+            Files.newInputStream(sentinelPath).use { input ->
+                val buf = ByteArray(minOf(STREAM_BUFFER_BYTES, MAX_SENTINEL_BYTES.toInt().coerceAtLeast(1)))
+                var total = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n.toLong()
+                    if (total > MAX_SENTINEL_BYTES) {
+                        return SentinelProbeResult.UNINSPECTABLE
+                    }
+                }
+            }
+            SentinelProbeResult.PRESENT
         } catch (_: NoSuchFileException) {
             if (!Files.isExecutable(canonicalDirPath)) {
                 SentinelProbeResult.UNINSPECTABLE
@@ -1187,8 +1202,21 @@ object HexagonHtpRuntimeExtractor {
         }.getOrDefault(false)
     }
 
+    @Volatile
+    internal var deleteOwnedDirOverrideForTests: ((File) -> Boolean)? = null
+
     private fun deleteOrQuarantineOwnedSibling(dir: File, canonicalParent: File, ownerName: String): Boolean {
-        if (deleteOwnedDirectoryRecursively(dir)) return true
+        val deleted = deleteOwnedDirOverrideForTests?.invoke(dir) ?: deleteOwnedDirectoryRecursively(dir)
+        if (deleted) return true
+        if (!Files.exists(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) return true
+        // Re-probe before quarantining: retain any backup still holding a PRESENT or UNINSPECTABLE
+        // crash sentinel in place instead of moving it into .discarded-*.
+        val remainingSentinel = probeSentinel(dir)
+        if (remainingSentinel == SentinelProbeResult.PRESENT ||
+            remainingSentinel == SentinelProbeResult.UNINSPECTABLE
+        ) {
+            return false
+        }
         val quarantined = newSwapSiblingDir(canonicalParent, ownerName, DISCARDED_MARKER)
         runCatching { moveDirectory(dir, quarantined) }
         return !Files.exists(dir.toPath(), LinkOption.NOFOLLOW_LINKS)
