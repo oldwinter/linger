@@ -115,12 +115,28 @@ func containsUnsafeIdentifierContent(raw string) bool {
 	return false
 }
 
+func stripTrailingDedupSuffix(token string) string {
+	end := len(token)
+	for {
+		i := end
+		for i > 0 && token[i-1] >= '0' && token[i-1] <= '9' {
+			i--
+		}
+		if i == end || i == 0 || token[i-1] != '_' {
+			break
+		}
+		end = i - 1
+	}
+	return token[:end]
+}
+
 func looksLikeOpaqueSecret(token string) bool {
-	if !highEntropyTokenRe.MatchString(token) {
+	core := stripTrailingDedupSuffix(token)
+	if !highEntropyTokenRe.MatchString(core) {
 		return false
 	}
 	hasLower, hasUpper, hasDigit := false, false, false
-	for _, r := range token {
+	for _, r := range core {
 		switch {
 		case r >= 'a' && r <= 'z':
 			hasLower = true
@@ -131,6 +147,36 @@ func looksLikeOpaqueSecret(token string) bool {
 		}
 	}
 	return hasDigit && (hasLower || hasUpper)
+}
+
+func allocateUniqueServerID(base string, used map[string]struct{}) string {
+	if _, exists := used[base]; !exists {
+		used[base] = struct{}{}
+		return base
+	}
+	for n := 2; ; n++ {
+		suffix := fmt.Sprintf("_%d", n)
+		maxPrefix := maxDiagnosisIDLen - len(suffix)
+		if maxPrefix < 1 {
+			maxPrefix = 1
+		}
+		prefix := base
+		if len(prefix) > maxPrefix {
+			prefix = prefix[:maxPrefix]
+		}
+		candidate := prefix + suffix
+		if _, exists := used[candidate]; !exists {
+			used[candidate] = struct{}{}
+			return candidate
+		}
+	}
+}
+
+func deduplicateServerDiagnoses(servers []ServerDiagnosis) {
+	used := make(map[string]struct{}, len(servers))
+	for i := range servers {
+		servers[i].ServerID = allocateUniqueServerID(servers[i].ServerID, used)
+	}
 }
 
 // SanitizeServerID enforces a strict fail-closed identifier allowlist for MCP
@@ -279,13 +325,9 @@ func (s *Set) DiagnoseReadiness(ctx context.Context) DiagnosisSummary {
 		}()
 	}
 	var failed []ServerDiagnosis
-	anyRetryable := false
 	for range total {
 		outcome := <-results
 		if outcome.diag != nil {
-			if outcome.diag.Retryable {
-				anyRetryable = true
-			}
 			failed = append(failed, *outcome.diag)
 		}
 	}
@@ -293,20 +335,29 @@ func (s *Set) DiagnoseReadiness(ctx context.Context) DiagnosisSummary {
 		return DiagnosisSummary{Status: DiagnosisStatusHealthy}
 	}
 	sort.Slice(failed, func(i, j int) bool {
-		return failed[i].ServerID < failed[j].ServerID
+		if failed[i].ServerID != failed[j].ServerID {
+			return failed[i].ServerID < failed[j].ServerID
+		}
+		if failed[i].DisplayName != failed[j].DisplayName {
+			return failed[i].DisplayName < failed[j].DisplayName
+		}
+		if failed[i].Reason != failed[j].Reason {
+			return failed[i].Reason < failed[j].Reason
+		}
+		return !failed[i].Retryable && failed[j].Retryable
 	})
 	if len(failed) > maxDiagnosisServers {
 		failed = failed[:maxDiagnosisServers]
 	}
-	// Deduplicate fallback IDs so downstream validators never reject two
-	// sanitized servers with identical server_id.
-	seen := make(map[string]int, len(failed))
-	for i := range failed {
-		base := failed[i].ServerID
-		count := seen[base]
-		seen[base] = count + 1
-		if count > 0 {
-			failed[i].ServerID = fmt.Sprintf("%s_%d", base, count+1)
+	// Deduplicate fallback and colliding IDs after truncation so downstream
+	// validators never reject duplicate or oversized server_id values, and
+	// derive Retryable strictly from the retained servers.
+	deduplicateServerDiagnoses(failed)
+	anyRetryable := false
+	for _, srv := range failed {
+		if srv.Retryable {
+			anyRetryable = true
+			break
 		}
 	}
 	return DiagnosisSummary{

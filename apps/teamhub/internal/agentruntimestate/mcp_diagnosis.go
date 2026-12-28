@@ -93,12 +93,28 @@ func hasUnsafeMcpIdentifierContent(raw string) bool {
 	return false
 }
 
+func stripTrailingMcpDedupSuffix(token string) string {
+	end := len(token)
+	for {
+		i := end
+		for i > 0 && token[i-1] >= '0' && token[i-1] <= '9' {
+			i--
+		}
+		if i == end || i == 0 || token[i-1] != '_' {
+			break
+		}
+		end = i - 1
+	}
+	return token[:end]
+}
+
 func looksLikeOpaqueMcpSecret(token string) bool {
-	if !mcpHighEntropyTokenRe.MatchString(token) {
+	core := stripTrailingMcpDedupSuffix(token)
+	if !mcpHighEntropyTokenRe.MatchString(core) {
 		return false
 	}
 	hasLower, hasUpper, hasDigit := false, false, false
-	for _, r := range token {
+	for _, r := range core {
 		switch {
 		case r >= 'a' && r <= 'z':
 			hasLower = true
@@ -109,6 +125,29 @@ func looksLikeOpaqueMcpSecret(token string) bool {
 		}
 	}
 	return hasDigit && (hasLower || hasUpper)
+}
+
+func allocateUniqueMcpServerID(base string, used map[string]struct{}) string {
+	if _, exists := used[base]; !exists {
+		used[base] = struct{}{}
+		return base
+	}
+	for n := 2; ; n++ {
+		suffix := fmt.Sprintf("_%d", n)
+		maxPrefix := maxMcpServerIDRunes - len(suffix)
+		if maxPrefix < 1 {
+			maxPrefix = 1
+		}
+		prefix := base
+		if len(prefix) > maxPrefix {
+			prefix = prefix[:maxPrefix]
+		}
+		candidate := prefix + suffix
+		if _, exists := used[candidate]; !exists {
+			used[candidate] = struct{}{}
+			return candidate
+		}
+	}
 }
 
 // SanitizeMcpServerID enforces a strict allowlist for MCP server IDs so paths,
@@ -182,7 +221,8 @@ func ValidateAndNormalizeMcpDiagnosis(input *McpDiagnosis) (*McpDiagnosis, error
 		if normalized.SettingsRoute == "" {
 			normalized.SettingsRoute = DefaultMcpSettingsRoute
 		}
-		seen := make(map[string]int, len(input.Servers))
+		explicitIDs := make(map[string]struct{}, len(input.Servers))
+		usedIDs := make(map[string]struct{}, len(input.Servers))
 		servers := make([]McpServerDiagnosis, 0, len(input.Servers))
 		anyRetryable := false
 		for _, srv := range input.Servers {
@@ -194,14 +234,13 @@ func ValidateAndNormalizeMcpDiagnosis(input *McpDiagnosis) (*McpDiagnosis, error
 			}
 			baseID := SanitizeMcpServerID(srv.ServerID)
 			displayName := SanitizeMcpDisplayName(srv.DisplayName, baseID)
-			serverID := baseID
-			if count := seen[baseID]; count > 0 {
-				if baseID != defaultSafeMcpServerID {
+			if baseID != defaultSafeMcpServerID {
+				if _, dup := explicitIDs[baseID]; dup {
 					return nil, ErrInvalid
 				}
-				serverID = fmt.Sprintf("%s_%d", baseID, count+1)
+				explicitIDs[baseID] = struct{}{}
 			}
-			seen[baseID]++
+			serverID := allocateUniqueMcpServerID(baseID, usedIDs)
 			retryable := srv.Retryable && srv.Reason != McpFailureReasonPolicyBlocked
 			if retryable {
 				anyRetryable = true

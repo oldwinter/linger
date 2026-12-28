@@ -2,6 +2,7 @@ package agentruntimestate
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -260,5 +261,235 @@ func TestPresentationStatusEventCarriesSanitizedMcpDiagnosis(t *testing.T) {
 	}
 	if failure.McpDiagnosis.Servers[0].Detail != "MCP server timed out while starting" {
 		t.Fatalf("terminal failure detail = %q, want canonical template", failure.McpDiagnosis.Servers[0].Detail)
+	}
+}
+
+func assertValidUniqueTeamHubDiagnosisIDs(t *testing.T, servers []McpServerDiagnosis) []string {
+	t.Helper()
+	ids := make([]string, 0, len(servers))
+	seen := make(map[string]struct{}, len(servers))
+	for _, srv := range servers {
+		if len(srv.ServerID) > maxMcpServerIDRunes {
+			t.Fatalf("server_id %q exceeds max len %d (got %d)", srv.ServerID, maxMcpServerIDRunes, len(srv.ServerID))
+		}
+		if !mcpSafeServerIDRegex.MatchString(srv.ServerID) {
+			t.Fatalf("server_id %q violates mcpSafeServerIDRegex", srv.ServerID)
+		}
+		if SanitizeMcpServerID(srv.ServerID) != srv.ServerID {
+			t.Fatalf("server_id %q failed idempotent SanitizeMcpServerID (got %q)", srv.ServerID, SanitizeMcpServerID(srv.ServerID))
+		}
+		if _, dup := seen[srv.ServerID]; dup {
+			t.Fatalf("duplicate persisted server_id %q in %+v", srv.ServerID, servers)
+		}
+		seen[srv.ServerID] = struct{}{}
+		ids = append(ids, srv.ServerID)
+	}
+	return ids
+}
+
+func TestValidateAndNormalizeMcpDiagnosisCollisionParityAndLongSuffixRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		input []string
+		want  []string
+	}{
+		{
+			name:  "two unsafe names followed by literal mcp_server_2",
+			input: []string{"https://a.invalid", "https://b.invalid", "mcp_server_2"},
+			want:  []string{"mcp_server", "mcp_server_2", "mcp_server_2_2"},
+		},
+		{
+			name:  "literal mcp_server_2 followed by two unsafe names",
+			input: []string{"mcp_server_2", "https://a.invalid", "https://b.invalid"},
+			want:  []string{"mcp_server_2", "mcp_server", "mcp_server_3"},
+		},
+		{
+			name:  "idempotent acceptance of mcpproxy and runtime-status dedup output",
+			input: []string{"mcp_server", "mcp_server_2", "mcp_server_2_2"},
+			want:  []string{"mcp_server", "mcp_server_2", "mcp_server_2_2"},
+		},
+		{
+			name: "64-char suffixed IDs across digit boundary round-trip without mcp_server rewrite",
+			input: []string{
+				strings.Repeat("a", 64),
+				strings.Repeat("a", 62) + "_2",
+				strings.Repeat("a", 62) + "_9",
+				strings.Repeat("a", 61) + "_10",
+				strings.Repeat("a", 61) + "_11",
+			},
+			want: []string{
+				strings.Repeat("a", 64),
+				strings.Repeat("a", 62) + "_2",
+				strings.Repeat("a", 62) + "_9",
+				strings.Repeat("a", 61) + "_10",
+				strings.Repeat("a", 61) + "_11",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			servers := make([]McpServerDiagnosis, 0, len(tc.input))
+			for _, id := range tc.input {
+				servers = append(servers, McpServerDiagnosis{
+					ServerID:    id,
+					DisplayName: id,
+					Reason:      McpFailureReasonTimeout,
+					Retryable:   true,
+				})
+			}
+			diag, err := ValidateAndNormalizeMcpDiagnosis(&McpDiagnosis{
+				Status:    McpDiagnosisStatusDegraded,
+				Servers:   servers,
+				Retryable: true,
+			})
+			if err != nil {
+				t.Fatalf("ValidateAndNormalizeMcpDiagnosis error: %v", err)
+			}
+			got := assertValidUniqueTeamHubDiagnosisIDs(t, diag.Servers)
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("got IDs %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// Duplicate explicit literal mcp_server_2 must still be rejected.
+	if _, err := ValidateAndNormalizeMcpDiagnosis(&McpDiagnosis{
+		Status: McpDiagnosisStatusDegraded,
+		Servers: []McpServerDiagnosis{
+			{ServerID: "mcp_server_2", DisplayName: "One", Reason: McpFailureReasonTimeout, Retryable: true},
+			{ServerID: "mcp_server_2", DisplayName: "Two", Reason: McpFailureReasonStartFailed, Retryable: true},
+		},
+		Retryable: true,
+	}); err == nil {
+		t.Fatal("expected duplicate explicit mcp_server_2 to fail validation")
+	}
+}
+
+func TestValidateAndNormalizeMcpDiagnosisServerBoundAndRetryableParity(t *testing.T) {
+	t.Parallel()
+
+	nonRetryable20 := make([]McpServerDiagnosis, 0, maxMcpDiagnosisServers)
+	for i := 1; i <= maxMcpDiagnosisServers; i++ {
+		nonRetryable20 = append(nonRetryable20, McpServerDiagnosis{
+			ServerID:    fmt.Sprintf("s%02d", i),
+			DisplayName: fmt.Sprintf("S%02d", i),
+			Reason:      McpFailureReasonPolicyBlocked,
+			Retryable:   true,
+		})
+	}
+	diagFalse, err := ValidateAndNormalizeMcpDiagnosis(&McpDiagnosis{
+		Status:    McpDiagnosisStatusDegraded,
+		Servers:   nonRetryable20,
+		Retryable: true,
+	})
+	if err != nil {
+		t.Fatalf("20 non-retryable servers unexpected error: %v", err)
+	}
+	if diagFalse.Retryable {
+		t.Fatalf("expected Retryable=false when all 20 servers are policy_blocked")
+	}
+
+	mixed20 := append([]McpServerDiagnosis(nil), nonRetryable20...)
+	mixed20[19] = McpServerDiagnosis{
+		ServerID:    "s20",
+		DisplayName: "S20",
+		Reason:      McpFailureReasonTimeout,
+		Retryable:   true,
+	}
+	diagTrue, err := ValidateAndNormalizeMcpDiagnosis(&McpDiagnosis{
+		Status:    McpDiagnosisStatusDegraded,
+		Servers:   mixed20,
+		Retryable: true,
+	})
+	if err != nil {
+		t.Fatalf("20 servers with retryable #20 unexpected error: %v", err)
+	}
+	if !diagTrue.Retryable {
+		t.Fatalf("expected Retryable=true when server #20 is retryable")
+	}
+
+	tooMany := append(append([]McpServerDiagnosis(nil), nonRetryable20...), McpServerDiagnosis{
+		ServerID:    "s21",
+		DisplayName: "S21",
+		Reason:      McpFailureReasonTimeout,
+		Retryable:   true,
+	})
+	if _, err := ValidateAndNormalizeMcpDiagnosis(&McpDiagnosis{
+		Status:    McpDiagnosisStatusDegraded,
+		Servers:   tooMany,
+		Retryable: true,
+	}); err == nil {
+		t.Fatal("expected >20 servers to fail validation")
+	}
+}
+
+func TestAllocateUniqueMcpServerIDTruncationAndOpaqueSecretSuffixGuard(t *testing.T) {
+	t.Parallel()
+
+	long64 := strings.Repeat("a", 64)
+	prefix62 := strings.Repeat("a", 62)
+	prefix61 := strings.Repeat("a", 61)
+
+	used := make(map[string]struct{})
+	got := make([]string, 0, 11)
+	for range 11 {
+		id := allocateUniqueMcpServerID(long64, used)
+		if len(id) > maxMcpServerIDRunes || !mcpSafeServerIDRegex.MatchString(id) {
+			t.Fatalf("allocated invalid server_id %q (len=%d)", id, len(id))
+		}
+		got = append(got, id)
+	}
+	want := []string{
+		long64,
+		prefix62 + "_2",
+		prefix62 + "_3",
+		prefix62 + "_4",
+		prefix62 + "_5",
+		prefix62 + "_6",
+		prefix62 + "_7",
+		prefix62 + "_8",
+		prefix62 + "_9",
+		prefix61 + "_10",
+		prefix61 + "_11",
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("allocated 64-char IDs = %v, want %v", got, want)
+	}
+
+	// Shared 62-char prefix colliding with literal a*62+"_2" in both orders.
+	for _, tc := range []struct {
+		name   string
+		inputs []string
+		want   []string
+	}{
+		{
+			name:   "shared prefix then literal _2",
+			inputs: []string{prefix62 + "bb", prefix62 + "bb", prefix62 + "_2"},
+			want:   []string{prefix62 + "bb", prefix62 + "_2", prefix62 + "_3"},
+		},
+		{
+			name:   "literal _2 then shared prefix",
+			inputs: []string{prefix62 + "_2", prefix62 + "bb", prefix62 + "bb"},
+			want:   []string{prefix62 + "_2", prefix62 + "bb", prefix62 + "_3"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := make(map[string]struct{}, len(tc.inputs))
+			out := make([]string, 0, len(tc.inputs))
+			for _, in := range tc.inputs {
+				out = append(out, allocateUniqueMcpServerID(in, u))
+			}
+			if strings.Join(out, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("got %v, want %v", out, tc.want)
+			}
+		})
+	}
+
+	// Opaque secrets ending with _2 must remain blocked fail-closed.
+	if got := SanitizeMcpServerID("aB3dE6fG9hI2jK5lM8nO1pQ4_2"); got != defaultSafeMcpServerID {
+		t.Fatalf("SanitizeMcpServerID(opaque_secret_2) = %q, want %q", got, defaultSafeMcpServerID)
 	}
 }
