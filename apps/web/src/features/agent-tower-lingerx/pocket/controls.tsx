@@ -80,12 +80,14 @@ export function EnsembleButton({ onClick }: { onClick: () => void }) {
 export function DeskButtons({
   closeup,
   stowed,
+  zoomDisabled,
   toggle,
   zoom,
   visit,
 }: {
   closeup: boolean;
   stowed?: boolean;
+  zoomDisabled?: boolean;
   toggle: () => void;
   zoom: () => void;
   visit: () => void;
@@ -101,8 +103,14 @@ export function DeskButtons({
     >
       <button
         type="button"
-        className={quiet}
-        onClick={zoom}
+        className={
+          zoomDisabled
+            ? button + " cursor-not-allowed text-app-muted opacity-50"
+            : quiet
+        }
+        disabled={zoomDisabled}
+        aria-disabled={zoomDisabled ? "true" : undefined}
+        onClick={zoomDisabled ? undefined : zoom}
         data-pocket-zoom=""
       >
         <Icon icon={closeup ? ArrowLeft02Icon : ZoomInIcon} size={16} />

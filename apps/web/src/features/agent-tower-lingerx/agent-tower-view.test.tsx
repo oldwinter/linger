@@ -39,7 +39,7 @@ import AgentTowerView from "./agent-tower-view";
 import { plan } from "./plan";
 import * as tower from "./use-tower";
 import type { StudioApprovalDrawer } from "../live-studio/studio-approval-drawer";
-import { StrictMode, type ComponentProps } from "react";
+import { StrictMode, useLayoutEffect, type ComponentProps } from "react";
 
 const stage = vi.hoisted(() => ({
   fail: false,
@@ -2606,12 +2606,14 @@ it("reports fresh=false on first render for a visible tab when navigator.onLine 
     { updatedAt: now - 20_000 },
   );
 
-  // Visible tab with navigator.onLine = false (independent control).
+  // Visible tab with navigator.onLine = false while onlineManager stays online
+  // (P3-R8-03: faithfully reproduces the R6 defect where useRoomActivity stayed
+  // ready on render 1 while navigator.onLine was false).
   let isOnline = false;
   const onLineSpy = vi
     .spyOn(window.navigator, "onLine", "get")
     .mockImplementation(() => isOnline);
-  onlineManager.setOnline(false);
+  onlineManager.setOnline(true);
 
   const observedFresh: boolean[] = [];
   function Probe() {
@@ -2650,7 +2652,6 @@ it("reports fresh=false on first render for a visible tab when navigator.onLine 
     expect(loc.hash).toBe("#tower?actor=a&room=Research");
     act(() => {
       isOnline = true;
-      onlineManager.setOnline(true);
     });
     await waitFor(() => expect(resolveActivity).toBeTypeOf("function"));
     await act(async () => {
@@ -2750,6 +2751,13 @@ it("handles R7 closure cases: authoritative actor removal beats provisional reco
   let nav!: ReturnType<typeof useNavigate>;
   let loc!: ReturnType<typeof useLocation>;
   const splitCommits: Array<{ storeRoom: string | null; hash: string }> = [];
+  const layoutInconsistencies: Array<{
+    hash: string;
+    storeRoom: string | null;
+    hasCard: boolean;
+    selected: string | null;
+  }> = [];
+  let recordLayoutMismatch = false;
   function Harness() {
     nav = useNavigate();
     loc = useLocation();
@@ -2757,6 +2765,27 @@ it("handles R7 closure cases: authoritative actor removal beats provisional reco
     if (cur.roomId === "Research" && loc.hash.includes("room=Design")) {
       splitCommits.push({ storeRoom: cur.roomId ?? null, hash: loc.hash });
     }
+    useLayoutEffect(() => {
+      if (!recordLayoutMismatch) return;
+      const liveStore = store.get();
+      const lastScene = stage.updateScene.mock.calls.at(-1)?.[0] as
+        | { selected?: string | null }
+        | undefined;
+      const hasCard = Boolean(screen.queryByTestId("tower-card"));
+      const selectedKey = lastScene?.selected ?? null;
+      if (
+        loc.hash.includes("room=Research") &&
+        liveStore.roomId === "Research" &&
+        (!hasCard || !selectedKey)
+      ) {
+        layoutInconsistencies.push({
+          hash: loc.hash,
+          storeRoom: liveStore.roomId ?? null,
+          hasCard,
+          selected: selectedKey,
+        });
+      }
+    });
     return (
       <AgentTowerView StudioApprovalDrawer={Drawer} selectionStore={store} />
     );
@@ -2781,21 +2810,33 @@ it("handles R7 closure cases: authoritative actor removal beats provisional reco
     expect(store.get()).toEqual({ actorId: null, roomId: null });
     expect(loc.hash).toBe("#tower");
 
-    // P3-R7-01: Cross-room provisional rebind never exposes store=Research while hash still shows Design.
-    state.snapshotActorIds = new Set(["a", "b"]);
-    state.ready = false;
-    state.fresh = false;
-    app.rerender(tree());
-    fireEvent.click(button("Nova"));
-    expect(loc.hash).toBe("#tower?actor=a&room=Design");
-    state.designRoomPresent = false;
-    state.workBInResearch = true;
-    state.ready = true;
-    state.fresh = true;
-    app.rerender(tree());
-    expect(store.get()).toEqual({ actorId: "a", roomId: "Research" });
-    expect(loc.hash).toBe("#tower?actor=a&room=Research");
+    // P3-R7-01 & P3-R8-02: Cold AND warm cross-room provisional rebind never expose
+    // store=Research while hash still shows Design, nor URL=Research + store=Research
+    // without mounted card & 3D scene selection in parent useLayoutEffect commits!
+    for (const warm of [false, true]) {
+      state.snapshotActorIds = new Set(["a", "b"]);
+      state.designRoomPresent = true;
+      state.workBInResearch = false;
+      state.ready = warm;
+      state.fresh = false;
+      app.rerender(tree());
+      fireEvent.click(button("Nova"));
+      expect(loc.hash).toBe("#tower?actor=a&room=Design");
+      recordLayoutMismatch = true;
+      state.designRoomPresent = false;
+      state.workBInResearch = true;
+      state.ready = true;
+      state.fresh = true;
+      app.rerender(tree());
+      recordLayoutMismatch = false;
+      expect(store.get()).toEqual({ actorId: "a", roomId: "Research" });
+      expect(loc.hash).toBe("#tower?actor=a&room=Research");
+      expect(
+        within(screen.getByTestId("tower-card")).getByRole("heading"),
+      ).toHaveTextContent("Nova");
+    }
     expect(splitCommits).toHaveLength(0);
+    expect(layoutInconsistencies).toHaveLength(0);
 
     // P2-R7-02: Failed visibility-restore refresh MUST clear obsolete A desk & store without
     // resurrecting Nova under a newer pending B/Research or room-only URL!
@@ -2890,5 +2931,280 @@ it("handles R7 closure cases: authoritative actor removal beats provisional reco
     expect(loc.hash).toBe("#tower");
   } finally {
     app.unmount();
+  }
+});
+
+it("never falls back across rooms when suspended and disables See the desk until recovery (P2-R8-01, P3-R8-01)", () => {
+  const store = createStudioSelectionStore({}, "north-r8-01");
+  const state = {
+    ready: true,
+    fresh: true,
+    workA: true,
+  };
+  vi.spyOn(tower, "useTower").mockImplementation(
+    (_tenant, layout) =>
+      ({
+        building: plan(
+          {
+            people: [{ name: "Nova", id: "a", outfit: "codex" }],
+            // Nova is NOT a member_preview of Design, ONLY a member of Research (`rb`)!
+            // Her Design presence comes strictly from running task `w1`.
+            rooms: [
+              { id: "Design", title: "Design", state: "idle", members: [] },
+              {
+                id: "Research",
+                title: "Research",
+                state: "idle",
+                members: ["a"],
+              },
+            ],
+            signals: state.workA
+              ? [{ actor: "a", room: "Design", state: "working", work: "w1" }]
+              : [],
+            home: "Home",
+          },
+          layout,
+        ),
+        inbox: { decisions: [] },
+        online: true,
+        quota: false,
+        routines: 0,
+        visible: true,
+        ready: state.ready,
+        fresh: state.fresh,
+        snapshotActorIds: new Set(["a"]),
+      }) as unknown as ReturnType<typeof tower.useTower>,
+  );
+
+  let loc!: ReturnType<typeof useLocation>;
+  function Harness() {
+    loc = useLocation();
+    return (
+      <AgentTowerView StudioApprovalDrawer={Drawer} selectionStore={store} />
+    );
+  }
+  const tree = () => (
+    <MemoryRouter
+      initialEntries={["/t/north-r8-01/studio#tower?actor=a&room=Design"]}
+    >
+      <Routes>
+        <Route path="/t/:tenantId/studio" element={<Harness />} />
+      </Routes>
+    </MemoryRouter>
+  );
+  const app = render(tree());
+  try {
+    // Validated selection `a/Design/w1` opens with Open room -> Design and See the desk enabled.
+    const card = screen.getByTestId("tower-card");
+    expect(within(card).getByRole("heading")).toHaveTextContent("Nova");
+    expect(
+      within(card)
+        .getByRole("link", { name: "Open room" })
+        .getAttribute("href"),
+    ).toBe("/t/north-r8-01/rooms/Design/chat");
+    const zoomBtnBefore = within(card).getByRole("button", {
+      name: "See the desk",
+    });
+    expect(zoomBtnBefore).not.toBeDisabled();
+
+    // Activity rejects (`ready=false`, `workA=false`): Design slot vanishes while Research slot remains!
+    state.ready = false;
+    state.workA = false;
+    app.rerender(tree());
+
+    const suspendedCard = screen.getByTestId("tower-card");
+    expect(within(suspendedCard).getByRole("heading")).toHaveTextContent(
+      "Nova",
+    );
+    // MUST NOT select `a/Research` in 3D scene or render Open room pointing to Research!
+    const lastScene = stage.updateScene.mock.calls.at(-1)?.[0] as
+      | { selected?: string | null }
+      | undefined;
+    expect(lastScene?.selected).toBeNull();
+    expect(
+      within(suspendedCard).queryByRole("link", { name: "Open room" }),
+    ).toBeNull();
+    // P3-R8-01: See the desk MUST be disabled with aria-disabled="true" while suspended.
+    const zoomBtnSuspended = within(suspendedCard).getByRole("button", {
+      name: "See the desk",
+    });
+    expect(zoomBtnSuspended).toBeDisabled();
+    expect(zoomBtnSuspended).toHaveAttribute("aria-disabled", "true");
+    // Store, URL, and 2D handoff stay aligned on `a/Design`.
+    expect(store.get()).toEqual({ actorId: "a", roomId: "Design" });
+    expect(loc.hash).toBe("#tower?actor=a&room=Design");
+    fireEvent.click(screen.getByRole("link", { name: "2D" }));
+    expect(store.get()).toEqual({ actorId: "a", roomId: "Design" });
+
+    // Recovery: `w1` returns -> Open room -> Design and See the desk re-enables!
+    state.ready = true;
+    state.workA = true;
+    app.rerender(tree());
+    const recoveredCard = screen.getByTestId("tower-card");
+    expect(
+      within(recoveredCard)
+        .getByRole("link", { name: "Open room" })
+        .getAttribute("href"),
+    ).toBe("/t/north-r8-01/rooms/Design/chat");
+    const zoomBtnRecovered = within(recoveredCard).getByRole("button", {
+      name: "See the desk",
+    });
+    expect(zoomBtnRecovered).not.toBeDisabled();
+    expect(zoomBtnRecovered).not.toHaveAttribute("aria-disabled", "true");
+  } finally {
+    app.unmount();
+  }
+});
+
+it("unconditionally disowns suspended desks on ordinary POP and PUSH navigation across all 8 failure-order and target combinations (P2-R8-02)", () => {
+  const navModes = ["POP", "PUSH"] as const;
+  const targets = [
+    { name: "B", hash: "#tower?actor=b&room=Research" },
+    { name: "room-only rb", hash: "#tower?room=Research" },
+  ] as const;
+  const failureOrders = ["before-nav", "after-nav"] as const;
+
+  for (const mode of navModes) {
+    for (const target of targets) {
+      for (const order of failureOrders) {
+        const tenantKey = `north-r8-02-${mode}-${target.name}-${order}`;
+        const store = createStudioSelectionStore({}, tenantKey);
+        const state = {
+          ready: true,
+          fresh: true,
+          workA: true,
+        };
+        const spy = vi.spyOn(tower, "useTower").mockImplementation(
+          (_tenant, layout) =>
+            ({
+              building: plan(
+                {
+                  people: [
+                    { name: "Nova", id: "a", outfit: "codex" },
+                    { name: "Lyra", id: "b", outfit: "claude" },
+                  ],
+                  rooms: [
+                    {
+                      id: "Design",
+                      title: "Design",
+                      state: "idle",
+                      members: ["a"],
+                    },
+                    {
+                      id: "Research",
+                      title: "Research",
+                      state: "idle",
+                      members: ["b"],
+                    },
+                  ],
+                  signals: state.workA
+                    ? [
+                        {
+                          actor: "a",
+                          room: "Design",
+                          state: "working",
+                          work: "w1",
+                        },
+                      ]
+                    : [],
+                  home: "Home",
+                },
+                layout,
+              ),
+              inbox: { decisions: [] },
+              online: true,
+              quota: false,
+              routines: 0,
+              visible: true,
+              ready: state.ready,
+              fresh: state.fresh,
+              snapshotActorIds: new Set(["a", "b"]),
+            }) as unknown as ReturnType<typeof tower.useTower>,
+        );
+
+        let nav!: ReturnType<typeof useNavigate>;
+        let loc!: ReturnType<typeof useLocation>;
+        function Harness() {
+          nav = useNavigate();
+          loc = useLocation();
+          return (
+            <AgentTowerView
+              StudioApprovalDrawer={Drawer}
+              selectionStore={store}
+            />
+          );
+        }
+        const initialEntries =
+          mode === "POP"
+            ? [
+                `/t/${tenantKey}/studio${target.hash}`,
+                `/t/${tenantKey}/studio#tower?actor=a&room=Design`,
+              ]
+            : [`/t/${tenantKey}/studio#tower?actor=a&room=Design`];
+        const tree = () => (
+          <MemoryRouter
+            initialEntries={initialEntries}
+            initialIndex={initialEntries.length - 1}
+          >
+            <Routes>
+              <Route path="/t/:tenantId/studio" element={<Harness />} />
+            </Routes>
+          </MemoryRouter>
+        );
+        const app = render(tree());
+        try {
+          // Confirm validated Nova (`a/Design/w1`) is active initially.
+          expect(
+            within(screen.getByTestId("tower-card")).getByRole("heading"),
+          ).toHaveTextContent("Nova");
+          expect(store.get()).toEqual({ actorId: "a", roomId: "Design" });
+
+          const triggerNav = () => {
+            act(() => {
+              if (mode === "POP") {
+                void nav(-1);
+              } else {
+                void nav(`/t/${tenantKey}/studio${target.hash}`);
+              }
+            });
+          };
+
+          if (order === "before-nav") {
+            // Activity rejects BEFORE ordinary navigation (no visibility transition).
+            state.ready = false;
+            state.workA = false;
+            app.rerender(tree());
+            expect(
+              within(screen.getByTestId("tower-card")).getByRole("heading"),
+            ).toHaveTextContent("Nova");
+            triggerNav();
+          } else {
+            // Start navigation while `!ready` or `!fresh` (before activity rejects), then reject activity!
+            state.fresh = false;
+            app.rerender(tree());
+            triggerNav();
+            state.ready = false;
+            state.workA = false;
+            app.rerender(tree());
+          }
+
+          expect(loc.hash).toBe(target.hash);
+          // Obsolete Nova MUST NOT be rendered under the newer URL!
+          const cardHeading =
+            (screen.queryByTestId("tower-card")
+              ? within(screen.getByTestId("tower-card")).getByRole("heading")
+                  .textContent
+              : "") ?? "";
+          expect(cardHeading).not.toContain("Nova");
+          // Clicking 2D MUST NEVER publish stale `a/Design`!
+          fireEvent.click(screen.getByRole("link", { name: "2D" }));
+          expect(store.get().actorId).not.toBe("a");
+          expect(store.get().roomId).not.toBe("Design");
+        } finally {
+          app.unmount();
+          spy.mockRestore();
+        }
+      }
+    }
   }
 });

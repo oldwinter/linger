@@ -123,6 +123,7 @@ interface ProvisionalOrigin {
 interface TowerPosition {
   focus: Focus;
   desk?: Desk;
+  lastSlot?: Slot;
   provisional?: ProvisionalOrigin;
   zoom?: boolean;
   visit?: Visit;
@@ -217,11 +218,7 @@ function Headquarters({
     hash: string;
     studioGen?: number;
     studioCleared?: boolean;
-    pendingRebind?: {
-      focus: Focus;
-      desk: Desk;
-      canonical: StudioSelectionHandoff;
-    };
+    pendingCanonical?: StudioSelectionHandoff;
   } | null>(null);
   const {
     building,
@@ -260,25 +257,51 @@ function Headquarters({
     (parsedHash.selection.actorId === position.provisional.originActorId &&
       (parsedHash.selection.roomId ?? null) ===
         position.provisional.originRoomId);
+  // Unconditionally validate route ownership for ANY desk (provisional or
+  // validated/suspended): navigating via POP or PUSH to a different actor,
+  // room, or explicitly cleared `#tower` immediately disowns the old desk so
+  // obsolete cards and stale 2D handoffs can never leak under the newer URL.
+  const routeDisagreesWithDesk =
+    Boolean(desk) &&
+    parsedHash.view === "#tower" &&
+    ((parsedHash.hasSelectionParams &&
+      (parsedHash.selection.actorId !== desk!.id ||
+        (Boolean(parsedHash.selection.roomId) &&
+          parsedHash.selection.roomId !== desk!.room))) ||
+      (!parsedHash.hasSelectionParams && Boolean(historyState.studioCleared)));
+  const deskMatchesRoute = !routeDisagreesWithDesk;
+  const activeDesk = desk && deskMatchesRoute ? desk : undefined;
   const actorMissingFromSnapshot =
-    !!desk && snapshotActorIds !== undefined && !snapshotActorIds.has(desk.id);
-  const owner = desk ? findDesk(building, desk) : undefined;
+    !!activeDesk &&
+    snapshotActorIds !== undefined &&
+    !snapshotActorIds.has(activeDesk.id);
+  const owner = activeDesk ? findDesk(building, activeDesk) : undefined;
   // When a previously validated active desk's room-activity query transiently
-  // fails (`!ready`), keep the card mounted via the actor's non-activity slot
-  // (while `pending`/approvals stay withheld via `owner`) so neither the card
-  // nor the 2D handoff is lost before activity recovers.
-  const suspendedOwner =
+  // fails (`!ready`) while staying on the SAME route, keep the card mounted
+  // strictly for the validated `(actor, room)` station (never falling back
+  // across rooms to another room's slot for the same actor!).
+  const sameRoomSuspendedSlot =
+    !owner && activeDesk && !ready && !actorMissingFromSnapshot
+      ? building.slots.find(
+          (s) => s.id === activeDesk.id && s.room === activeDesk.room,
+        )
+      : undefined;
+  const cachedSuspendedSlot =
     !owner &&
-    desk &&
+    !sameRoomSuspendedSlot &&
+    activeDesk &&
     !ready &&
     !actorMissingFromSnapshot &&
-    provisionalMatchesRoute
-      ? (building.slots.find((s) => s.id === desk.id && s.room === desk.room) ??
-        building.slots.find((s) => s.id === desk.id))
+    position.lastSlot &&
+    position.lastSlot.id === activeDesk.id &&
+    position.lastSlot.room === activeDesk.room
+      ? position.lastSlot
       : undefined;
+  const suspendedOwner = sameRoomSuspendedSlot ?? cachedSuspendedSlot;
+  const isSuspendedDesk = !visit && !owner && Boolean(suspendedOwner);
   const actor = visit ? undefined : (owner ?? suspendedOwner);
-  const selected = owner && !visit ? owner.key : (actor?.key ?? null);
-  const closeDesk = !!actor && zoom;
+  const selected = owner && !visit ? owner.key : null;
+  const closeDesk = !!owner && !visit && zoom;
   const cabinet = visit?.stop === "cabinet";
   const checking = visit?.stop === "checking";
   const modal = visit?.stop === "album" || visit?.stop === "theatre";
@@ -340,7 +363,7 @@ function Headquarters({
     !visit &&
     Boolean(position.provisional) &&
     provisionalMatchesRoute &&
-    !!desk &&
+    !!activeDesk &&
     ready &&
     fresh;
   const provisionalHistoricalInvalidated =
@@ -348,31 +371,60 @@ function Headquarters({
     navigationType === "POP" &&
     Boolean(
       selectionStore?.isEntryInvalidated(
-        position.provisional?.originActorId ?? desk.id,
-        position.provisional?.originRoomId ?? desk.room,
+        position.provisional?.originActorId ?? activeDesk.id,
+        position.provisional?.originRoomId ?? activeDesk.room,
         historyState.studioGen ?? 0,
       ),
     );
   const authoritativeProvisionalSlot = provisionalRebind
-    ? ((desk.work || desk.task || desk.decision
-        ? findDesk(building, desk)
+    ? ((activeDesk.work || activeDesk.task || activeDesk.decision
+        ? findDesk(building, activeDesk)
         : undefined) ??
       building.slots.find(
         (s) =>
-          s.id === desk.id &&
-          s.room === desk.room &&
+          s.id === activeDesk.id &&
+          s.room === activeDesk.room &&
           Boolean(s.work || s.task || s.decision),
       ) ??
       (provisionalHistoricalInvalidated
         ? undefined
         : (building.slots.find(
-            (s) => s.id === desk.id && s.room === desk.room,
+            (s) => s.id === activeDesk.id && s.room === activeDesk.room,
           ) ??
           building.slots.find(
-            (s) => s.id === desk.id && Boolean(s.work || s.task || s.decision),
+            (s) =>
+              s.id === activeDesk.id && Boolean(s.work || s.task || s.decision),
           ) ??
-          building.slots.find((s) => s.id === desk.id))))
+          building.slots.find((s) => s.id === activeDesk.id))))
     : undefined;
+
+  // When a cross-room provisional URL replacement (`ra -> rb`) lands on `rb`
+  // with `ready && fresh`, synchronously upgrade `position` during render so
+  // React commits `URL=rb`, `store=rb`, card DOM, and 3D `selected` together
+  // before any parent `useLayoutEffect` runs (zero intermediate empty-desk frame).
+  const crossRoomProvisionalTarget =
+    !visit &&
+    Boolean(position.provisional) &&
+    ready &&
+    fresh &&
+    parsedHash.view === "#tower" &&
+    parsedHash.selection.actorId === position.provisional!.originActorId &&
+    Boolean(parsedHash.selection.roomId) &&
+    parsedHash.selection.roomId !== position.provisional!.originRoomId &&
+    (snapshotActorIds === undefined ||
+      snapshotActorIds.has(position.provisional!.originActorId))
+      ? (building.slots.find(
+          (s) =>
+            s.id === position.provisional!.originActorId &&
+            s.room === parsedHash.selection.roomId &&
+            Boolean(s.work || s.task || s.decision),
+        ) ??
+        building.slots.find(
+          (s) =>
+            s.id === position.provisional!.originActorId &&
+            s.room === parsedHash.selection.roomId,
+        ))
+      : undefined;
 
   // A suspended activity query briefly has no running tasks. Keep the desk
   // identity, not the disappearing projection, until we have a fresh read.
@@ -386,18 +438,26 @@ function Headquarters({
   const deskMissing = !owner && (position.provisional ? ready && fresh : ready);
   const deskRemoved =
     !visit &&
-    !!desk &&
+    !!activeDesk &&
     provisionalMatchesRoute &&
     (actorMissingFromSnapshot || (!provisionalRecovering && deskMissing));
   const roomRemoved =
     !visit &&
-    !desk &&
+    !activeDesk &&
     Boolean(focus.room) &&
     !suite &&
     ready &&
     fresh &&
     explicitRoomSelection.current;
-  if (!visible && desk && !visit && !fallback) {
+  if (crossRoomProvisionalTarget) {
+    setPosition({
+      ...position,
+      focus: roomOf(crossRoomProvisionalTarget),
+      desk: deskIdentity(crossRoomProvisionalTarget),
+      lastSlot: crossRoomProvisionalTarget,
+      provisional: undefined,
+    });
+  } else if (!visible && activeDesk && !visit && !fallback) {
     setPanel(null);
     setPosition({
       ...position,
@@ -405,8 +465,8 @@ function Headquarters({
         stop: "checking",
         guest: soloist(),
         originLocationKey: location.key,
-        originActorId: desk.id,
-        originRoomId: desk.room,
+        originActorId: activeDesk.id,
+        originRoomId: activeDesk.room,
       },
     });
   } else if (deskRemoved) {
@@ -416,8 +476,8 @@ function Headquarters({
     setPanel(null);
     setPendingInvalidation((prev) => ({
       seq: (prev?.seq ?? 0) + 1,
-      actorId: desk.id,
-      roomId: desk.room,
+      actorId: activeDesk.id,
+      roomId: activeDesk.room,
       actorRemoved: actorMissingFromSnapshot,
     }));
   } else if (roomRemoved) {
@@ -490,6 +550,7 @@ function Headquarters({
     setPosition({
       focus: next,
       desk: slot ? deskIdentity(slot) : undefined,
+      lastSlot: slot,
       // Only genuinely unidentified preview desks (no work/task/decision ID)
       // need provisional rebinding; explicit active desks stay pinned.
       provisional:
@@ -525,31 +586,44 @@ function Headquarters({
   );
   // Commit provisional rebinding atomically before paint: when the URL hash
   // changes across rooms (`ra -> rb`), queue `navigate(..., { replace: true })`
-  // first and apply `setPosition` + `selectionStore.set` on the exact commit
-  // where `useLocation().hash` transitions to `rb`, so store and URL never
-  // diverge across an intermediate render.
+  // first; on the commit where `useLocation().hash` transitions to `rb`,
+  // `crossRoomProvisionalTarget` has already updated `position` synchronously
+  // during render, so `selectionStore.set` here aligns URL, store, card DOM,
+  // and 3D scene selection before any parent `useLayoutEffect` runs.
   useLayoutEffect(() => {
     const expected = expectedSyncRef.current;
     if (
-      expected?.pendingRebind &&
+      expected?.pendingCanonical &&
       location.hash === expected.hash &&
       historyState.studioGen === expected.studioGen &&
       Boolean(historyState.studioCleared) === Boolean(expected.studioCleared)
     ) {
-      const {
-        focus: nextFocus,
-        desk: nextDesk,
-        canonical,
-      } = expected.pendingRebind;
-      expected.pendingRebind = undefined;
-      setPosition((prev) => ({
-        ...prev,
-        focus: nextFocus,
-        desk: nextDesk,
-        provisional: undefined,
-      }));
+      const canonical = expected.pendingCanonical;
+      expected.pendingCanonical = undefined;
       selectionStore?.set(canonical);
       return;
+    }
+    // Discard stale local desk and obsolete store state whenever ordinary
+    // navigation (POP or PUSH) moves the route away from the currently held
+    // desk (including during `!ready` activity failures without visibility change).
+    if (desk && routeDisagreesWithDesk && !visit) {
+      const expectedOwnHash = buildTowerHash({
+        actorId: desk.id,
+        roomId: desk.room,
+      });
+      if (expected?.hash !== expectedOwnHash && !expected?.pendingCanonical) {
+        const currentStore = selectionStore?.get();
+        if (
+          currentStore?.actorId === desk.id &&
+          (!currentStore.roomId || currentStore.roomId === desk.room)
+        ) {
+          selectionStore?.set({ actorId: null, roomId: null });
+        }
+        setPosition((prev) =>
+          prev.desk === desk && !prev.visit ? { focus: overview } : prev,
+        );
+        return;
+      }
     }
     if (
       !provisionalRebind ||
@@ -590,7 +664,7 @@ function Headquarters({
           prevHash: location.hash,
           hash: canonicalHash,
           studioGen: nextGen,
-          pendingRebind: { focus: nextFocus, desk: nextDesk, canonical },
+          pendingCanonical: canonical,
         };
         void navigate(buildStudioUrl(location, canonicalHash), {
           replace: true,
@@ -603,12 +677,14 @@ function Headquarters({
       ...prev,
       focus: nextFocus,
       desk: nextDesk,
+      lastSlot: authoritativeProvisionalSlot,
       provisional: undefined,
     }));
     selectionStore?.set(canonical);
   }, [
     actorMissingFromSnapshot,
     authoritativeProvisionalSlot,
+    desk,
     historyState.studioCleared,
     historyState.studioGen,
     location,
@@ -616,7 +692,9 @@ function Headquarters({
     navigate,
     position.provisional,
     provisionalRebind,
+    routeDisagreesWithDesk,
     selectionStore,
+    visit,
   ]);
   // Consume each desk/actor/room invalidation strictly ONCE and ONLY mutate
   // store/URL if they still belong to the invalidated target (never stripping
@@ -827,12 +905,14 @@ function Headquarters({
         prev.desk.work === chosenSlot.work &&
         prev.desk.task === chosenSlot.task &&
         prev.desk.decision === chosenSlot.decision &&
+        prev.lastSlot?.key === chosenSlot.key &&
         prev.provisional?.originActorId === provisionalOrigin?.originActorId &&
         prev.provisional?.originRoomId === provisionalOrigin?.originRoomId
           ? prev
           : {
               focus: roomOf(chosenSlot),
               desk: deskIdentity(chosenSlot),
+              lastSlot: chosenSlot,
               ...(provisionalOrigin ? { provisional: provisionalOrigin } : {}),
             },
       );
@@ -968,6 +1048,7 @@ function Headquarters({
         setPosition({
           focus: roomOf(owner),
           desk,
+          lastSlot: owner,
           ...(position.provisional
             ? { provisional: position.provisional }
             : {}),
@@ -978,6 +1059,7 @@ function Headquarters({
     setPosition({
       focus: owner ? roomOf(owner) : focus,
       desk: owner ? deskIdentity(owner) : desk,
+      lastSlot: owner ?? position.lastSlot,
       ...(position.provisional ? { provisional: position.provisional } : {}),
       visit: {
         stop: target,
@@ -1337,11 +1419,13 @@ function Headquarters({
     <DeskButtons
       closeup={closeDesk}
       stowed={physical ? !figure : undefined}
+      zoomDisabled={!closeDesk && isSuspendedDesk}
       zoom={() =>
         closeDesk
           ? setPosition({
               focus,
               desk,
+              lastSlot: owner ?? position.lastSlot,
               ...(position.provisional
                 ? { provisional: position.provisional }
                 : {}),
@@ -1419,14 +1503,14 @@ function Headquarters({
             <Link
               className={pill}
               onClick={() => {
-                // Only publish active selection (live actor, validated desk
-                // preserved through a temporary activity failure, or explicitly
-                // chosen room) — never republish retained camera focus after a
-                // desk invalidation closed the card.
+                // Only publish active selection (live actor, route-owned
+                // validated desk preserved through a temporary activity
+                // failure, or explicitly chosen room) — never republish
+                // retained camera focus or a disowned desk after navigation.
                 const nextSelection: StudioSelectionHandoff = owner
                   ? { actorId: owner.id, roomId: owner.room }
-                  : desk && !actorMissingFromSnapshot && provisionalMatchesRoute
-                    ? { actorId: desk.id, roomId: desk.room }
+                  : activeDesk && !actorMissingFromSnapshot
+                    ? { actorId: activeDesk.id, roomId: activeDesk.room }
                     : explicitRoomSelection.current && current.room
                       ? { actorId: null, roomId: current.room }
                       : { actorId: null, roomId: null };
@@ -1834,7 +1918,7 @@ function Headquarters({
             </>
           ) : (
             <>
-              {(decision || actor.target) && (
+              {(decision || (owner && actor.target)) && (
                 <div className="flex flex-wrap gap-1">
                   {decision && (
                     <button
@@ -1851,7 +1935,7 @@ function Headquarters({
                       {t(m.handle)}
                     </button>
                   )}
-                  {actor.target && (
+                  {owner && actor.target && (
                     <Link
                       className={choice(!decision) + " min-h-10 flex-1"}
                       to={roomPath(tenant, actor.target)}
@@ -1868,7 +1952,7 @@ function Headquarters({
                 height={144}
                 className="hidden w-full rounded-xl sm:block"
               />
-              {actor.siblings.length > 1 && (
+              {owner && actor.siblings.length > 1 && (
                 <div
                   className="grid shrink-0 grid-cols-2 gap-1"
                   aria-label={t(m.siblings)}
