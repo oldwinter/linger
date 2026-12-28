@@ -15,15 +15,20 @@ import {
   type RoomOutletContext,
 } from "@/features/rooms/room-connectivity";
 import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
+import { digestBlobSha256 } from "@/features/teamhub/sha256-digest";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCnShard from "@/i18n/locales/lingerx/html-artifact-workbench.zh-CN.json";
-import { createDocumentTestRuntime } from "@/test/document-scenarios";
+import {
+  createDocumentTestRuntime,
+  seedUploadedDocument,
+} from "@/test/document-scenarios";
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import { HtmlArtifactWorkbench } from "./html-artifact-workbench";
 import {
   buildInstrumentedHtmlDocument,
+  buildWorkbenchSandboxCsp,
   formatAnnotationsPrompt,
   formatRuntimeErrorsPrompt,
   generateBridgeNonce,
@@ -251,23 +256,80 @@ describe("html-viewport-preference", () => {
 });
 
 describe("html-sandbox-bridge", () => {
-  it("builds instrumented HTML with strict zero-egress CSP, safe base handling, and script-breakout escaping", () => {
+  it("aligns preview CSP with TeamHub policy, permits validated preview origins, and blocks wildcard http:", () => {
     const nonce = generateBridgeNonce();
     expect(nonce).toMatch(/^[0-9a-f]{32}$/u);
 
+    // Default CSP (no previewUrl) disallows wildcard http:, preserves zero-egress directives.
+    expect(HTML_WORKBENCH_SANDBOX_CSP).toContain("default-src 'none'");
+    expect(HTML_WORKBENCH_SANDBOX_CSP).toContain(
+      "script-src 'unsafe-inline' https: data: blob:",
+    );
+    expect(HTML_WORKBENCH_SANDBOX_CSP).toContain(
+      "style-src 'unsafe-inline' https: data: blob:",
+    );
+    expect(HTML_WORKBENCH_SANDBOX_CSP).toContain("img-src data: blob: https:");
+    expect(HTML_WORKBENCH_SANDBOX_CSP).toContain("font-src data: blob: https:");
+    expect(HTML_WORKBENCH_SANDBOX_CSP).toContain(
+      "media-src data: blob: https:",
+    );
+    expect(HTML_WORKBENCH_SANDBOX_CSP).toContain("connect-src 'none'");
+    expect(HTML_WORKBENCH_SANDBOX_CSP).toContain("frame-src 'none'");
+    expect(HTML_WORKBENCH_SANDBOX_CSP).toContain("object-src 'none'");
+    expect(HTML_WORKBENCH_SANDBOX_CSP).toContain("base-uri 'none'");
+    expect(HTML_WORKBENCH_SANDBOX_CSP).toContain("form-action 'none'");
+    expect(HTML_WORKBENCH_SANDBOX_CSP).not.toMatch(/\bhttp:(?!\/\/)/u);
+
     const html =
       "<!doctype html><html><head><title>Demo</title></head><body><h1>Hi</h1></body></html>";
+    const httpsBase = "https://preview.example.test/v0/preview/index.html";
     const instrumented = buildInstrumentedHtmlDocument(html, {
-      baseHref: "https://preview.example.test/v0/preview/index.html",
+      baseHref: httpsBase,
       nonce,
     });
-    expect(instrumented).toContain(HTML_WORKBENCH_SANDBOX_CSP);
-    expect(instrumented).toContain(
-      '<base href="https://preview.example.test/v0/preview/index.html">',
-    );
+    const expectedHttpsCsp = buildWorkbenchSandboxCsp(httpsBase);
+    expect(expectedHttpsCsp).toContain("base-uri https://preview.example.test");
+    expect(expectedHttpsCsp).not.toContain("http:");
+    expect(instrumented).toContain(expectedHttpsCsp);
+    expect(instrumented).toContain(`<base href="${httpsBase}">`);
     expect(instrumented).toContain(nonce);
 
-    // Rejects unsafe baseHref schemes and respects existing <base>.
+    // Local loopback http preview origin is permitted by exact origin (never wildcard http:).
+    const localBase = "http://127.0.0.1:8080/v0/preview/index.html";
+    const localCsp = buildWorkbenchSandboxCsp(localBase);
+    expect(localCsp).toContain(
+      "script-src 'unsafe-inline' http://127.0.0.1:8080 https: data: blob:",
+    );
+    expect(localCsp).toContain(
+      "style-src 'unsafe-inline' http://127.0.0.1:8080 https: data: blob:",
+    );
+    expect(localCsp).toContain(
+      "img-src http://127.0.0.1:8080 data: blob: https:",
+    );
+    expect(localCsp).toContain("base-uri http://127.0.0.1:8080");
+    expect(localCsp).toContain("connect-src 'none'");
+    expect(localCsp).not.toMatch(/\bhttp:(?!\/\/)/u);
+    const localDoc = buildInstrumentedHtmlDocument(html, {
+      baseHref: localBase,
+      nonce,
+    });
+    expect(localDoc).toContain(`<base href="${localBase}">`);
+
+    const localhostCsp = buildWorkbenchSandboxCsp(
+      "http://localhost:4173/v0/preview/index.html",
+    );
+    expect(localhostCsp).toContain("base-uri http://localhost:4173");
+    expect(localhostCsp).not.toMatch(/\bhttp:(?!\/\/)/u);
+
+    // Arbitrary plaintext http: and javascript: baseHref are rejected.
+    const arbitraryHttpDoc = buildInstrumentedHtmlDocument(html, {
+      baseHref: "http://evil.example.com/v0/preview/index.html",
+      nonce,
+    });
+    expect(arbitraryHttpDoc).not.toContain("<base ");
+    expect(arbitraryHttpDoc).not.toContain("http://evil.example.com");
+    expect(arbitraryHttpDoc).toContain("base-uri 'none'");
+
     const unsafeBase = buildInstrumentedHtmlDocument(html, {
       baseHref: "javascript:alert(1)",
       nonce,
@@ -282,6 +344,13 @@ describe("html-sandbox-bridge", () => {
     });
     expect(preservedBase.match(/<base /gu)).toHaveLength(1);
 
+    // Commented or script-embedded <base> does not suppress real <base> injection.
+    const fakeBaseDoc = buildInstrumentedHtmlDocument(
+      '<!doctype html><html><head><!-- <base href="x"> --><script>var s = "<base href=y>";</script></head><body></body></html>',
+      { baseHref: httpsBase, nonce },
+    );
+    expect(fakeBaseDoc).toContain(`<base href="${httpsBase}">`);
+
     // Nonce with script breakout characters is safely JSON-escaped.
     const escaped = buildInstrumentedHtmlDocument("<div>Hi</div>", {
       nonce: "</script><!--alert(1)-->",
@@ -290,6 +359,137 @@ describe("html-sandbox-bridge", () => {
     expect(escaped).toContain(
       "\\u003c/script\\u003e\\u003c!--alert(1)--\\u003e",
     );
+
+    // Probe immediately removes document.currentScript before declaring NONCE or listeners.
+    const removePos = instrumented.indexOf(
+      "if(document.currentScript)document.currentScript.remove()",
+    );
+    const noncePos = instrumented.indexOf(`var NONCE="${nonce}";`);
+    const listenerPos = instrumented.indexOf('window.addEventListener("error"');
+    expect(removePos).toBeGreaterThan(-1);
+    expect(removePos).toBeLessThan(noncePos);
+    expect(noncePos).toBeLessThan(listenerPos);
+  });
+
+  it("resists comment, raw-text, unclosed-comment, and quoted-attribute <head> CSP bypass payloads", () => {
+    const nonce = generateBridgeNonce();
+    const cspMarker = '<meta http-equiv="Content-Security-Policy"';
+    const probeMarker = '<script data-lingerx-probe="1">';
+
+    // 1. Commented fake <head> before real <head>: must inject after real <head>, outside comment.
+    const commentedHeadBeforeReal =
+      "<!doctype html><!-- <head> --><html><head><title>x</title></head><body>hi</body></html>";
+    const out1 = buildInstrumentedHtmlDocument(commentedHeadBeforeReal, {
+      nonce,
+    });
+    const commentEnd1 = out1.indexOf("-->");
+    const realHeadStart1 = out1.indexOf("<head>", commentEnd1);
+    const cspPos1 = out1.indexOf(cspMarker);
+    const probePos1 = out1.indexOf(probeMarker);
+    const titlePos1 = out1.indexOf("<title>x</title>");
+    expect(cspPos1).toBeGreaterThan(realHeadStart1);
+    expect(probePos1).toBeGreaterThan(cspPos1);
+    expect(probePos1).toBeLessThan(titlePos1);
+    expect(out1.slice(0, commentEnd1 + 3)).toBe(
+      "<!doctype html><!-- <head> -->",
+    );
+
+    // 2. Commented fake <head> with no real <head>: must inject outside comment and before <body>.
+    const commentedHeadOnly =
+      "<!doctype html><!-- <head> --><html><body>hi</body></html>";
+    const out2 = buildInstrumentedHtmlDocument(commentedHeadOnly, {
+      baseHref: "https://preview.example.test/v0/doc/index.html",
+      nonce,
+    });
+    const commentEnd2 = out2.indexOf("-->");
+    const cspPos2 = out2.indexOf(cspMarker);
+    const basePos2 = out2.indexOf(
+      '<base href="https://preview.example.test/v0/doc/index.html">',
+    );
+    const probePos2 = out2.indexOf(probeMarker);
+    const bodyPos2 = out2.indexOf("<body>hi</body>");
+    expect(cspPos2).toBeGreaterThan(commentEnd2);
+    expect(basePos2).toBeGreaterThan(cspPos2);
+    expect(probePos2).toBeGreaterThan(basePos2);
+    expect(probePos2).toBeLessThan(bodyPos2);
+
+    // 3. Doctype + commented fake <head> + body (no <html>): inject immediately after <!doctype html>.
+    const doctypeCommentBody = "<!doctype html><!-- <head> --><body>hi</body>";
+    const out3 = buildInstrumentedHtmlDocument(doctypeCommentBody, { nonce });
+    expect(out3.startsWith("<!doctype html><head>")).toBe(true);
+    expect(out3.indexOf(cspMarker)).toBeLessThan(
+      out3.indexOf("<!-- <head> -->"),
+    );
+    expect(out3.indexOf(probeMarker)).toBeLessThan(
+      out3.indexOf("<body>hi</body>"),
+    );
+
+    // 4. Raw-text elements containing fake <head> (or author <script> before <head>):
+    // CSP and probe MUST precede the raw-text element / author script!
+    const rawTextPayloads = [
+      "<title><head></title><html><body>hi</body></html>",
+      '<script>var x = "<head>";</script><head></head><body>hi</body>',
+      "<textarea><head></textarea><head></head><body>hi</body>",
+      "<style>/* <head> */</style><head></head><body>hi</body>",
+      "<xmp><head></xmp><head></head><body>hi</body>",
+      "<noembed><head></noembed><head></head><body>hi</body>",
+      "<noframes><head></noframes><head></head><body>hi</body>",
+      "<iframe><head></iframe><head></head><body>hi</body>",
+    ];
+    for (const payload of rawTextPayloads) {
+      const out = buildInstrumentedHtmlDocument(payload, { nonce });
+      const cspPos = out.indexOf(cspMarker);
+      const probePos = out.indexOf(probeMarker);
+      const payloadPos = out.indexOf(payload);
+      expect(cspPos).toBeGreaterThan(-1);
+      expect(probePos).toBeGreaterThan(cspPos);
+      expect(probePos).toBeLessThan(payloadPos);
+    }
+
+    // 5. Unclosed comments with fake <head> (both with and without <!doctype html>).
+    const unclosedComment = "<!-- <head>";
+    const outUnclosed1 = buildInstrumentedHtmlDocument(unclosedComment, {
+      nonce,
+    });
+    expect(outUnclosed1.indexOf(cspMarker)).toBeLessThan(
+      outUnclosed1.indexOf("<!-- <head>"),
+    );
+    expect(outUnclosed1.indexOf(probeMarker)).toBeLessThan(
+      outUnclosed1.indexOf("<!-- <head>"),
+    );
+
+    const doctypeUnclosedComment = "<!doctype html><!-- <head>";
+    const outUnclosed2 = buildInstrumentedHtmlDocument(doctypeUnclosedComment, {
+      nonce,
+    });
+    expect(outUnclosed2.startsWith("<!doctype html><head>")).toBe(true);
+    expect(outUnclosed2.indexOf(cspMarker)).toBeLessThan(
+      outUnclosed2.indexOf("<!-- <head>"),
+    );
+
+    // 6. Uppercase / whitespace / quoted `>` inside <HEAD> attributes.
+    const quotedHead =
+      "<!doctype html><html><HEAD  data-x=\">\" data-y='>'><script>evil()</script></head><body>hi</body></html>";
+    const outQuoted = buildInstrumentedHtmlDocument(quotedHead, { nonce });
+    const headOpen = "<HEAD  data-x=\">\" data-y='>'>";
+    const headOpenEnd = outQuoted.indexOf(headOpen) + headOpen.length;
+    expect(outQuoted.slice(headOpenEnd, headOpenEnd + cspMarker.length)).toBe(
+      cspMarker,
+    );
+    expect(outQuoted.indexOf(probeMarker)).toBeLessThan(
+      outQuoted.indexOf("<script>evil()</script>"),
+    );
+
+    // 7. Linear-time O(n) resilience on large malformed comment/tag input (no ReDoS).
+    const largeAdversarial = `${"<!-- <head> ".repeat(2000)}<head data-x="${"a".repeat(20000)}`;
+    const t0 = performance.now();
+    const outLarge = buildInstrumentedHtmlDocument(largeAdversarial, { nonce });
+    const elapsedMs = performance.now() - t0;
+    expect(outLarge.indexOf(cspMarker)).toBeGreaterThan(-1);
+    expect(outLarge.indexOf(cspMarker)).toBeLessThan(
+      outLarge.indexOf("<!-- <head>"),
+    );
+    expect(elapsedMs).toBeLessThan(500);
   });
 
   it("enforces 5-layer bridge validation, finite guards, and code-point-safe truncation", () => {
@@ -755,23 +955,138 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
     );
   });
 
-  it("fetches version HTML source and falls back cleanly to previewUrl on oversize or error while preserving host coordinate pinning", async () => {
+  it("ignores forged element-pick messages while in view mode and clips out-of-bounds pins during scroll", () => {
+    mockStageWidth = 800;
+    mockStageHeight = 600;
+    renderWorkbench(
+      <HtmlArtifactWorkbench
+        documentId="doc-clip"
+        filename="scroll.html"
+        textContent="<!doctype html><html><body><main>Long content</main></body></html>"
+      />,
+      { accountId: "acct-alpha" },
+    );
+
+    const frame = screen.getByTitle<HTMLIFrameElement>("Preview scroll.html");
+    const nonce = extractNonceFromIframe(frame);
+
+    // Forged element-pick in view mode must be ignored completely.
+    expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+      "data-html-workbench-mode",
+      "view",
+    );
+    dispatchBridgeMessage(frame, {
+      channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+      nonce,
+      payload: {
+        anchorDocX: 180,
+        anchorDocY: 90,
+        docHeight: 1600,
+        docWidth: 800,
+        scrollX: 0,
+        scrollY: 0,
+        selector: "button.forged",
+        tagName: "button",
+        textExcerpt: "Forged",
+      },
+      type: "element-pick",
+    });
+    expect(screen.queryByTestId("html-workbench-pin-bubble")).toBeNull();
+    expect(screen.queryByTestId("html-workbench-pins-tray")).toBeNull();
+
+    // Enter annotate mode and place two pins: one near top (y=60) and one far below (y=900).
+    fireEvent.click(screen.getByTestId("html-workbench-mode-annotate"));
+    dispatchBridgeMessage(frame, {
+      channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+      nonce,
+      payload: {
+        anchorDocX: 200,
+        anchorDocY: 60,
+        docHeight: 1600,
+        docWidth: 800,
+        scrollX: 0,
+        scrollY: 0,
+        selector: "header > h1",
+        tagName: "h1",
+        textExcerpt: "Top heading",
+      },
+      type: "element-pick",
+    });
+    fireEvent.change(screen.getByTestId("html-workbench-pin-textarea"), {
+      target: { value: "Top note" },
+    });
+    fireEvent.click(screen.getByTestId("html-workbench-pin-save"));
+
+    dispatchBridgeMessage(frame, {
+      channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+      nonce,
+      payload: {
+        anchorDocX: 240,
+        anchorDocY: 900,
+        docHeight: 1600,
+        docWidth: 800,
+        scrollX: 0,
+        scrollY: 500,
+        selector: "footer > p",
+        tagName: "p",
+        textExcerpt: "Bottom note",
+      },
+      type: "element-pick",
+    });
+    fireEvent.change(screen.getByTestId("html-workbench-pin-textarea"), {
+      target: { value: "Bottom note" },
+    });
+    fireEvent.click(screen.getByTestId("html-workbench-pin-save"));
+
+    // Paper and pins layer strictly clip overflow.
+    expect(screen.getByTestId("html-workbench-paper")).toHaveClass(
+      "overflow-hidden",
+    );
+    expect(screen.getByTestId("html-workbench-pins-layer")).toHaveClass(
+      "overflow-hidden",
+    );
+
+    // At scrollY=500: pin #1 (60 - 500 = -440) is hidden; pin #2 (900 - 500 = 400) is visible.
+    expect(screen.queryByTestId("html-workbench-pin-1")).toBeNull();
+    expect(screen.getByTestId("html-workbench-pin-2")).toHaveStyle({
+      top: "400px",
+    });
+
+    // Scrolling back to top (scrollY=0): pin #1 is visible again; pin #2 (900 > 600) is hidden.
+    dispatchBridgeMessage(frame, {
+      channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+      nonce,
+      payload: { docHeight: 1600, docWidth: 800, scrollX: 0, scrollY: 0 },
+      type: "scroll",
+    });
+    expect(screen.getByTestId("html-workbench-pin-1")).toHaveStyle({
+      top: "60px",
+    });
+    expect(screen.queryByTestId("html-workbench-pin-2")).toBeNull();
+
+    // Editing offscreen pin #2 from the tray clamps the popover inside the paper viewport.
+    fireEvent.click(screen.getByTestId("html-workbench-edit-pin-2"));
+    const bubble = screen.getByTestId("html-workbench-pin-bubble");
+    const bubbleTop = Number.parseFloat(bubble.style.top);
+    expect(bubbleTop).toBeGreaterThanOrEqual(8);
+    expect(bubbleTop).toBeLessThanOrEqual(600 - 176);
+  });
+
+  it("verifies download integrity, fails closed on mismatch with retry, and falls back on oversize", async () => {
     const runtime = createDocumentTestRuntime();
-    const downloadSpy = vi
-      .spyOn(runtime.client, "downloadDocumentVersion")
-      .mockResolvedValue({
-        blob: new Blob(["<html><body><h1>Fetched</h1></body></html>"], {
-          type: "text/html",
-        }),
-        mediaType: "text/html",
-      });
+    const validHtml = "<html><body><h1>Fetched</h1></body></html>";
+    const document = await seedUploadedDocument(runtime, "fetched-html", {
+      file: new File([validHtml], "fetched.html", { type: "text/html" }),
+      representationFormat: "binary",
+    });
+    const version = document.current_version!;
 
     const { unmount } = renderWorkbench(
       <HtmlArtifactWorkbench
-        documentId="doc-fetched"
+        documentId={document.id}
         filename="fetched.html"
         previewUrl="https://preview.example.test/v0/fetched/index.html"
-        versionId="ver-fetched"
+        versionId={version.id}
       />,
       { runtime },
     );
@@ -786,17 +1101,80 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
     });
     unmount();
 
-    // Oversize blob (> 2 MiB) falls back to previewUrl and still supports host coordinate pinning.
-    const hugeBlob = new Blob(
-      ["a".repeat(HTML_WORKBENCH_MAX_SOURCE_BYTES + 1)],
-      {
-        type: "text/html",
-      },
+    // Integrity mismatch (tampered bytes with same size -> SHA-256 mismatch) fails closed with no iframe.
+    const tamperedHtml = "<html><body><h1>TAMPER!</h1></body></html>";
+    expect(tamperedHtml.length).toBe(validHtml.length);
+    const validSha = await digestBlobSha256(
+      new Blob([validHtml], { type: "text/html" }),
     );
-    downloadSpy.mockResolvedValue({
-      blob: hugeBlob,
+    expect(version.sha256).toBe(validSha);
+
+    const downloadSpy = vi
+      .spyOn(runtime.client, "downloadDocumentVersion")
+      .mockResolvedValueOnce({
+        blob: new Blob([tamperedHtml], { type: "text/html" }),
+        mediaType: "text/html",
+      });
+
+    const mismatchView = renderWorkbench(
+      <HtmlArtifactWorkbench
+        documentId={document.id}
+        filename="fetched.html"
+        previewUrl="https://preview.example.test/v0/fetched/index.html"
+        versionId={version.id}
+      />,
+      { runtime },
+    );
+
+    const errorPanel = await screen.findByTestId(
+      "html-workbench-integrity-error",
+    );
+    expect(errorPanel).toHaveAttribute("role", "alert");
+    expect(errorPanel).toHaveTextContent(
+      "This file changed while loading. Reload to preview it.",
+    );
+    expect(screen.queryByTitle("Preview fetched.html")).toBeNull();
+
+    // Retrying with valid bytes recovers cleanly.
+    downloadSpy.mockResolvedValueOnce({
+      blob: new Blob([validHtml], { type: "text/html" }),
       mediaType: "text/html",
     });
+    fireEvent.click(screen.getByTestId("html-workbench-retry-load"));
+    await waitFor(() => {
+      const frame = screen.getByTitle("Preview fetched.html");
+      expect(frame.getAttribute("srcdoc")).toContain("<h1>Fetched</h1>");
+    });
+    mismatchView.unmount();
+
+    // Document scope mismatch also fails closed.
+    const wrongScopeView = renderWorkbench(
+      <HtmlArtifactWorkbench
+        documentId="doc-different-scope"
+        filename="fetched.html"
+        previewUrl="https://preview.example.test/v0/fetched/index.html"
+        versionId={version.id}
+      />,
+      { runtime },
+    );
+    expect(
+      await screen.findByTestId("html-workbench-integrity-error"),
+    ).toHaveTextContent("This version can't be previewed here.");
+    expect(screen.queryByTitle("Preview fetched.html")).toBeNull();
+    wrongScopeView.unmount();
+
+    // Oversize version (> 2 MiB) falls back to previewUrl without downloading and still supports host coordinate pinning.
+    runtime.server.on(
+      "GET",
+      "/v0/document-versions/{documentVersionId}",
+      () => ({
+        ...version,
+        id: "ver-huge",
+        document_id: "doc-huge",
+        size_bytes: HTML_WORKBENCH_MAX_SOURCE_BYTES + 1,
+      }),
+    );
+    downloadSpy.mockClear();
     const writeText = vi.fn().mockResolvedValue(undefined);
     defineGlobalProperty(navigator, "clipboard", {
       configurable: true,
@@ -821,6 +1199,7 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
       );
       expect(frame).toHaveAttribute("sandbox", "allow-scripts");
     });
+    expect(downloadSpy).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByTestId("html-workbench-mode-annotate"));
     fireEvent.click(screen.getByTestId("html-workbench-fallback-overlay"), {

@@ -35,11 +35,17 @@ import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import { useRoomOutletContext } from "@/features/rooms/room-connectivity";
 import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { fileTransferMessages } from "@/features/teamhub/teamhub-file-transfer.messages";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubCurrentIdentity } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
+import { verifyArtifactDownloadIntegrity } from "../artifact-download-integrity";
+import { formatSafePreviewLoadError } from "../artifact-preview-loader";
+import { filePreviewErrorMessages } from "../file-preview-errors.messages";
 import { filePreviewMessages } from "../file-preview.messages";
 import { htmlArtifactWorkbenchMessages as m } from "./html-artifact-workbench.messages";
 import {
@@ -87,7 +93,29 @@ type SourceLoadState =
   | { readonly kind: "inline"; readonly html: string }
   | { readonly kind: "loading" }
   | { readonly kind: "loaded"; readonly html: string }
-  | { readonly kind: "fallback" };
+  | { readonly kind: "fallback" }
+  | { readonly kind: "error"; readonly message: string };
+
+class HtmlSourceIntegrityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "HtmlSourceIntegrityError";
+  }
+}
+
+function isIntegrityFailureError(error: unknown): boolean {
+  if (error instanceof HtmlSourceIntegrityError) return true;
+  if (!(error instanceof Error)) return false;
+  const knownIntegrityMessages = new Set([
+    translate(fileTransferMessages.sizeMismatch),
+    translate(filePreviewErrorMessages.versionNotInDocument),
+    translate(filePreviewErrorMessages.noUsableMediaType),
+    translate(filePreviewErrorMessages.mediaTypeChanged),
+    translate(filePreviewErrorMessages.noUsableDigest),
+    translate(filePreviewErrorMessages.digestMismatch),
+  ]);
+  return knownIntegrityMessages.has(error.message);
+}
 
 interface FeedbackNotice {
   readonly id: number;
@@ -151,12 +179,78 @@ export function HtmlArtifactWorkbench(props: HtmlArtifactWorkbenchProps) {
   );
 }
 
+async function loadVerifiedHtmlSource({
+  client,
+  documentId,
+  signal,
+  versionId,
+}: {
+  readonly client: NonNullable<
+    ReturnType<typeof useOptionalTeamHubRuntime>
+  >["client"];
+  readonly documentId?: string;
+  readonly signal: AbortSignal;
+  readonly versionId: string;
+}): Promise<
+  | { readonly kind: "loaded"; readonly html: string }
+  | { readonly kind: "fallback" }
+> {
+  const version = await teamHubData(
+    client.api.GET("/v0/document-versions/{documentVersionId}", {
+      params: { path: { documentVersionId: versionId } },
+      signal,
+    }),
+  );
+  signal.throwIfAborted();
+  if (
+    !version ||
+    typeof version !== "object" ||
+    version.id !== versionId ||
+    (documentId && version.document_id !== documentId)
+  ) {
+    throw new HtmlSourceIntegrityError(
+      translate(filePreviewErrorMessages.versionNotInDocument),
+    );
+  }
+  if (version.size_bytes > HTML_WORKBENCH_MAX_SOURCE_BYTES) {
+    return { kind: "fallback" };
+  }
+
+  const downloaded = await client.downloadDocumentVersion(versionId, {
+    expectedSizeBytes: version.size_bytes,
+    signal,
+  });
+  signal.throwIfAborted();
+
+  let verified: { readonly blob: Blob; readonly mediaType: string };
+  try {
+    verified = await verifyArtifactDownloadIntegrity(version, downloaded);
+  } catch (integrityError) {
+    throw new HtmlSourceIntegrityError(
+      formatSafePreviewLoadError(
+        integrityError,
+        translate(filePreviewMessages.previewLoadFailed),
+      ),
+    );
+  }
+  signal.throwIfAborted();
+  if (verified.blob.size > HTML_WORKBENCH_MAX_SOURCE_BYTES) {
+    return { kind: "fallback" };
+  }
+
+  const html = await decodeBlobAsUtf8(verified.blob);
+  signal.throwIfAborted();
+  return { kind: "loaded", html };
+}
+
 function useHtmlWorkbenchSource({
+  documentId,
   nonce,
   previewUrl,
   textContent,
   versionId,
 }: {
+  readonly documentId?: string;
   readonly nonce: string;
   readonly previewUrl?: string;
   readonly textContent?: string;
@@ -164,6 +258,7 @@ function useHtmlWorkbenchSource({
 }) {
   const runtime = useOptionalTeamHubRuntime();
   const loadGenRef = useRef(0);
+  const [reloadAttempt, setReloadAttempt] = useState(0);
   const [sourceState, setSourceState] = useState<SourceLoadState>(() => {
     if (textContent !== undefined) {
       return { kind: "inline", html: textContent };
@@ -175,45 +270,56 @@ function useHtmlWorkbenchSource({
   });
 
   useEffect(() => {
-    if (textContent !== undefined) return;
-    if (!versionId || !runtime?.client) return;
-
     let cancelled = false;
-    const loadGen = ++loadGenRef.current;
     const controller = new AbortController();
 
-    void runtime.client
-      .downloadDocumentVersion(versionId, { signal: controller.signal })
-      .then((downloaded) => {
-        if (cancelled || loadGen !== loadGenRef.current) return null;
-        if (downloaded.blob.size > HTML_WORKBENCH_MAX_SOURCE_BYTES) {
-          setSourceState({ kind: "fallback" });
-          return null;
+    if (textContent === undefined && versionId && runtime?.client) {
+      const client = runtime.client;
+      const activeVersionId = versionId;
+      const loadGen = ++loadGenRef.current;
+
+      const finish = (nextState: SourceLoadState) => {
+        if (!cancelled && loadGen === loadGenRef.current) {
+          setSourceState(nextState);
         }
-        return decodeBlobAsUtf8(downloaded.blob);
-      })
-      .then((html) => {
-        if (html === null || cancelled || loadGen !== loadGenRef.current) {
-          return;
-        }
-        setSourceState({ kind: "loaded", html });
-      })
-      .catch(() => {
-        if (
-          cancelled ||
-          loadGen !== loadGenRef.current ||
-          controller.signal.aborted
-        ) {
-          return;
-        }
-        setSourceState({ kind: "fallback" });
-      });
+      };
+
+      void loadVerifiedHtmlSource({
+        client,
+        documentId,
+        signal: controller.signal,
+        versionId: activeVersionId,
+      }).then(
+        (nextState) => {
+          finish(nextState);
+        },
+        (loadError: unknown) => {
+          if (controller.signal.aborted) return;
+          if (isIntegrityFailureError(loadError) || !previewUrl) {
+            finish({
+              kind: "error",
+              message: formatSafePreviewLoadError(
+                loadError,
+                translate(filePreviewMessages.previewLoadFailed),
+              ),
+            });
+            return;
+          }
+          finish({ kind: "fallback" });
+        },
+      );
+    }
 
     return () => {
       cancelled = true;
       controller.abort();
     };
-  }, [runtime, textContent, versionId]);
+  }, [documentId, previewUrl, reloadAttempt, runtime, textContent, versionId]);
+
+  const retryLoad = useCallback(() => {
+    setSourceState({ kind: "loading" });
+    setReloadAttempt((count) => count + 1);
+  }, []);
 
   const instrumentedSrcDoc = useMemo(() => {
     if (sourceState.kind === "inline" || sourceState.kind === "loaded") {
@@ -229,6 +335,8 @@ function useHtmlWorkbenchSource({
     instrumentedSrcDoc,
     isInstrumented: instrumentedSrcDoc !== null,
     isLoading: sourceState.kind === "loading",
+    loadError: sourceState.kind === "error" ? sourceState.message : null,
+    retryLoad,
   };
 }
 
@@ -390,6 +498,7 @@ function useWorkbenchBridge({
       onRuntimeError(parsed.payload, runtimeErrorFingerprint(parsed.payload));
       return;
     }
+    if (mode !== "annotate") return;
     const pick = parsed.payload;
     onElementPick(
       {
@@ -636,8 +745,19 @@ function HtmlArtifactWorkbenchInner({
   const noticeTimerRef = useRef<number | null>(null);
 
   const stageSize = useStageSize(stageRef);
-  const { instrumentedSrcDoc, isInstrumented, isLoading } =
-    useHtmlWorkbenchSource({ nonce, previewUrl, textContent, versionId });
+  const {
+    instrumentedSrcDoc,
+    isInstrumented,
+    isLoading,
+    loadError,
+    retryLoad,
+  } = useHtmlWorkbenchSource({
+    documentId,
+    nonce,
+    previewUrl,
+    textContent,
+    versionId,
+  });
 
   const showNotice = useCallback((kind: "info" | "error", text: string) => {
     const id = ++nextIdRef.current;
@@ -698,6 +818,7 @@ function HtmlArtifactWorkbenchInner({
     mode,
     nonce,
     onElementPick: (pick, scroll) => {
+      if (mode !== "annotate") return;
       setScrollState(scroll);
       annotations.openDraftPin(pick);
     },
@@ -744,7 +865,7 @@ function HtmlArtifactWorkbenchInner({
   const bubblePosition = activeBubbleAnchor
     ? computeBubblePosition({
         anchor: activeBubbleAnchor,
-        effectiveBoxHeight: Math.max(stageSize.height, 420),
+        effectiveBoxHeight: scaledBoxHeight,
         effectiveBoxWidth: scaledBoxWidth ?? Math.max(stageSize.width, 320),
         scale,
         scrollState,
@@ -824,12 +945,14 @@ function HtmlArtifactWorkbenchInner({
         instrumentedSrcDoc={instrumentedSrcDoc}
         isInstrumented={isInstrumented}
         isLoading={isLoading}
+        loadError={loadError}
         mode={mode}
         onCancelBubble={annotations.closePinBubble}
         onChangeBubbleText={annotations.setBubbleText}
         onCommitBubble={annotations.commitPinBubble}
         onFallbackSurfaceClick={annotations.handleFallbackSurfaceClick}
         onOpenPin={annotations.openPinForEdit}
+        onRetryLoad={retryLoad}
         pins={annotations.pins}
         previewUrl={previewUrl}
         scale={scale}
@@ -837,6 +960,7 @@ function HtmlArtifactWorkbenchInner({
         scaledBoxWidth={scaledBoxWidth}
         scrollState={scrollState}
         stageRef={stageRef}
+        stageWidth={stageSize.width}
         targetWidth={targetWidth}
       />
 
@@ -932,12 +1056,14 @@ function WorkbenchStage({
   instrumentedSrcDoc,
   isInstrumented,
   isLoading,
+  loadError,
   mode,
   onCancelBubble,
   onChangeBubbleText,
   onCommitBubble,
   onFallbackSurfaceClick,
   onOpenPin,
+  onRetryLoad,
   pins,
   previewUrl,
   scale,
@@ -945,6 +1071,7 @@ function WorkbenchStage({
   scaledBoxWidth,
   scrollState,
   stageRef,
+  stageWidth,
   targetWidth,
 }: {
   readonly activeBubbleAnchor: Pick<DraftPinState, "selector"> | null;
@@ -962,6 +1089,7 @@ function WorkbenchStage({
   readonly instrumentedSrcDoc: string | null;
   readonly isInstrumented: boolean;
   readonly isLoading: boolean;
+  readonly loadError: string | null;
   readonly mode: WorkbenchInteractionMode;
   readonly onCancelBubble: () => void;
   readonly onChangeBubbleText: (value: string) => void;
@@ -970,6 +1098,7 @@ function WorkbenchStage({
     event: ReactMouseEvent<HTMLButtonElement>,
   ) => void;
   readonly onOpenPin: (pin: HtmlWorkbenchPin) => void;
+  readonly onRetryLoad: () => void;
   readonly pins: readonly HtmlWorkbenchPin[];
   readonly previewUrl?: string;
   readonly scale: number;
@@ -977,9 +1106,24 @@ function WorkbenchStage({
   readonly scaledBoxWidth: number | null;
   readonly scrollState: SandboxScrollPayload;
   readonly stageRef: RefObject<HTMLDivElement | null>;
+  readonly stageWidth: number;
   readonly targetWidth: number | null;
 }) {
   const t = useT();
+  const visiblePaperWidth =
+    scaledBoxWidth ?? (stageWidth > 0 ? stageWidth : null);
+  const isPointInsidePaper = (left: number, top: number) =>
+    top >= 0 &&
+    top <= scaledBoxHeight &&
+    left >= 0 &&
+    (visiblePaperWidth === null || left <= visiblePaperWidth);
+  const draftLeft = draftPin
+    ? (draftPin.anchorDocX - scrollState.scrollX) * scale
+    : 0;
+  const draftTop = draftPin
+    ? (draftPin.anchorDocY - scrollState.scrollY) * scale
+    : 0;
+
   return (
     <div
       className={
@@ -998,12 +1142,31 @@ function WorkbenchStage({
           <Spinner size={16} />
           <span>{t(m.loadingSource)}</span>
         </div>
+      ) : loadError ? (
+        <div
+          className="flex h-full min-h-[420px] flex-col items-center justify-center gap-3 p-6 text-center"
+          data-testid="html-workbench-integrity-error"
+          role="alert"
+        >
+          <div className="flex max-w-md flex-col items-center gap-2 rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-4 py-3 text-(--app-status-danger-text)">
+            <Icon icon={AlertCircleIcon} size={18} />
+            <p className="text-sm font-medium">{loadError}</p>
+          </div>
+          <Button
+            data-testid="html-workbench-retry-load"
+            onClick={onRetryLoad}
+            size="compact"
+            tone="secondary"
+          >
+            {t(commonMessages.retry)}
+          </Button>
+        </div>
       ) : (
         <div
           className={
             targetWidth !== null
-              ? "relative mx-auto rounded-md bg-white text-neutral-900 [color-scheme:light] ring-1 ring-border/70 shadow-sm"
-              : "relative h-full min-h-[420px] w-full bg-white text-neutral-900 [color-scheme:light]"
+              ? "relative mx-auto overflow-hidden rounded-md bg-white text-neutral-900 [color-scheme:light] ring-1 ring-border/70 shadow-sm"
+              : "relative h-full min-h-[420px] w-full overflow-hidden bg-white text-neutral-900 [color-scheme:light]"
           }
           data-testid="html-workbench-paper"
           style={
@@ -1038,6 +1201,8 @@ function WorkbenchStage({
                   className="block h-full min-h-0 w-full border-0 bg-white"
                   ref={iframeRef}
                   sandbox="allow-scripts"
+                  // Intentionally retained for upstream preview-session-recovery.test.tsx
+                  // compatibility; per the HTML spec srcDoc always supersedes src.
                   src={previewUrl}
                   srcDoc={instrumentedSrcDoc}
                   title={t(filePreviewMessages.previewFile, { name: filename })}
@@ -1065,13 +1230,16 @@ function WorkbenchStage({
           ) : null}
 
           <div
-            className="pointer-events-none absolute inset-0 z-20"
+            className="pointer-events-none absolute inset-0 z-20 overflow-hidden"
             data-testid="html-workbench-pins-layer"
           >
             {pins.map((pin, index) => {
               const displayNumber = index + 1;
               const left = (pin.anchorDocX - scrollState.scrollX) * scale;
               const top = (pin.anchorDocY - scrollState.scrollY) * scale;
+              if (!isPointInsidePaper(left, top)) {
+                return null;
+              }
               const isSelected = editingPinId === pin.id;
               return (
                 <button
@@ -1097,17 +1265,13 @@ function WorkbenchStage({
               );
             })}
 
-            {draftPin ? (
+            {draftPin && isPointInsidePaper(draftLeft, draftTop) ? (
               <span
                 aria-hidden="true"
                 className="absolute flex size-[22px] items-center justify-center rounded-full bg-neutral-900 text-[11px] font-semibold tabular-nums text-white ring-2 ring-white shadow-md"
                 style={{
-                  left: Math.round(
-                    (draftPin.anchorDocX - scrollState.scrollX) * scale,
-                  ),
-                  top: Math.round(
-                    (draftPin.anchorDocY - scrollState.scrollY) * scale,
-                  ),
+                  left: Math.round(draftLeft),
+                  top: Math.round(draftTop),
                   transform: "translate(-50%, -50%)",
                 }}
               >
@@ -1173,7 +1337,7 @@ function WorkbenchToolbar({
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         <div
           aria-label={t(m.viewportGroupAria)}
-          className="inline-flex items-center rounded-md border border-border/70 bg-app-canvas p-0.5"
+          className="inline-flex max-w-full flex-wrap items-center rounded-md border border-border/70 bg-app-canvas p-0.5"
           role="radiogroup"
         >
           {VIEWPORT_ITEMS.map(({ icon, id }) => {
