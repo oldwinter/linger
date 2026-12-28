@@ -288,6 +288,8 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 			result = localModelInvokeFailure(ctx, failureCode, err)
 			if failureCode == airgap.FailureCodeCloudModelBlocked {
 				invokeFailureCode = failureCode
+			} else if _, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+				invokeFailureCode = localModelArbiterFailureCode(ctx)
 			} else {
 				invokeFailureCode = localModelLoadFailureCode(ctx)
 			}
@@ -575,6 +577,12 @@ func localModelInvokeFailure(ctx context.Context, _ string, err error) provider.
 func modelGatewayInvokeFailure(ctx context.Context, failureCode string, err error) provider.ModelInvokeResult {
 	if ctx.Err() != nil {
 		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeCanceled, Reason: "Model invocation was canceled"}
+	}
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		return provider.ModelInvokeResult{
+			Outcome: provider.ModelInvokeRuntimeUnavailable,
+			Reason:  localmodels.MemoryArbiterSafeMessage(arbCode) + " (" + arbCode + ")",
+		}
 	}
 	reason := "The model gateway could not be started"
 	var sourceErr *localmodels.ModelSourceError

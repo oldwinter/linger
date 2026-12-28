@@ -3,6 +3,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -513,6 +514,239 @@ func TestDaemonArbiterDenialSafeErrorsRetryableAndNotStandby(t *testing.T) {
 		}
 		if errDoc.Error.Code != localmodels.CodeMemoryArbiterExclusiveLeaseActive {
 			t.Fatalf("OCR error code = %q, want %s", errDoc.Error.Code, localmodels.CodeMemoryArbiterExclusiveLeaseActive)
+		}
+	})
+}
+
+type arbiterDeniedSpeechLibrary struct {
+	err error
+}
+
+func (s arbiterDeniedSpeechLibrary) Act(context.Context, localmodels.SpeechAction, time.Time) (*wire.LocalSpeechActionRefusal, bool) {
+	return nil, true
+}
+func (s arbiterDeniedSpeechLibrary) Refresh(context.Context) wire.LocalSpeechSnapshot {
+	return wire.LocalSpeechSnapshot{Available: true}
+}
+func (s arbiterDeniedSpeechLibrary) Transcribe(context.Context, localmodels.SpeechTranscribeRequest) (localmodels.SpeechTranscribeResult, error) {
+	return localmodels.SpeechTranscribeResult{}, s.err
+}
+
+type arbiterDeniedTtsLibrary struct {
+	err error
+}
+
+func (s arbiterDeniedTtsLibrary) Act(context.Context, localmodels.TtsAction, time.Time) (*wire.LocalTtsActionRefusal, bool) {
+	return nil, true
+}
+func (s arbiterDeniedTtsLibrary) Refresh(context.Context) wire.LocalTtsSnapshot {
+	return wire.LocalTtsSnapshot{Available: true}
+}
+func (s arbiterDeniedTtsLibrary) Synthesize(context.Context, localmodels.TtsSynthesizeRequest) (localmodels.TtsSynthesizeResult, error) {
+	return localmodels.TtsSynthesizeResult{}, s.err
+}
+func (s arbiterDeniedTtsLibrary) SynthesizeStream(context.Context, localmodels.TtsSynthesizeRequest, func(localmodels.TtsStreamMeta, []byte) error) (localmodels.TtsStreamResult, error) {
+	return localmodels.TtsStreamResult{}, s.err
+}
+
+func TestP2_3_P2_4_DaemonModelSourceSpeechTtsAndMediaArbiterErrors(t *testing.T) {
+	t.Parallel()
+
+	secretLeak := "secret-internal-model-70b requested=14500000000 active_model=wan2.1-t2v-1.3b /Users/alice/private"
+
+	// 1. Daemon handleModelSourceCommand emits retryable=true and sanitized message
+	// even when ModelSource.Apply returns a raw or wrapped arbiter error.
+	t.Run("ModelSourceCommandEmitsRetryableAndSafeMessage", func(t *testing.T) {
+		t.Parallel()
+		stream := &fakeStream{}
+		manager := &fakeModelSourceManager{
+			applyErr: &localmodels.ModelSourceError{
+				Code:      localmodels.CodeMemoryArbiterInsufficientHeadroom,
+				Message:   secretLeak,
+				Retryable: false,
+			},
+		}
+		d, err := newTestDaemon(t, Options{
+			ComputerID:        "computer-1",
+			ControlPlane:      fakeControlPlane{stream: stream},
+			IdentityStore:     fakeStore{},
+			OperationResolver: prepareOperationResolver{workingDirectory: t.TempDir()},
+			ModelSource:       manager,
+		})
+		if err != nil {
+			t.Fatalf("newTestDaemon: %v", err)
+		}
+		d.owners = []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "actor-1"}}
+
+		cmdPayload := mustJSON(wire.CapabilityModelSource{
+			ProtocolVersion: protocol.Version,
+			CommandID:       "cmd-ms-arb-1",
+			RunnerID:        "computer-1",
+			TenantID:        "tenant-1",
+			OwnerActorID:    "actor-1",
+			ConnectionEpoch: 1,
+			ExpiresAt:       time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano),
+			Action:          "apply",
+			Mode:            "local",
+			Runtime:         "pi",
+			LocalModelID:    "secret-internal-model-70b",
+		})
+		if err := d.handleModelSourceCommand(context.Background(), stream, protocol.Command{
+			ProtocolVersion: protocol.Version,
+			CommandID:       "cmd-ms-arb-1",
+			RunnerID:        "computer-1",
+			ConnectionEpoch: 1,
+			Payload:         cmdPayload,
+		}); err != nil {
+			t.Fatalf("handleModelSourceCommand: %v", err)
+		}
+
+		events := stream.snapshotEvents()
+		if len(events) != 1 || events[0].Type != protocol.EventCapabilityModelSourceFailed {
+			t.Fatalf("expected 1 model_source failed event, got %+v", events)
+		}
+		raw := string(events[0].Payload)
+		for _, secret := range []string{"secret-internal-model-70b", "14500000000", "wan2.1", "/Users/alice"} {
+			if strings.Contains(raw, secret) {
+				t.Fatalf("model_source failed payload leaked %q: %s", secret, raw)
+			}
+		}
+		var failed wire.CapabilityModelSourceFailed
+		if err := json.Unmarshal(events[0].Payload, &failed); err != nil {
+			t.Fatalf("unmarshal failed event: %v", err)
+		}
+		if !failed.Error.Retryable || failed.Error.Code != localmodels.CodeMemoryArbiterInsufficientHeadroom {
+			t.Fatalf("model_source failed error = %+v, want retryable=true code=%s", failed.Error, localmodels.CodeMemoryArbiterInsufficientHeadroom)
+		}
+		if failed.Error.Message != localmodels.MemoryArbiterSafeMessage(localmodels.CodeMemoryArbiterInsufficientHeadroom) {
+			t.Fatalf("model_source failed message = %q, want safe message", failed.Error.Message)
+		}
+	})
+
+	// 2. Daemon speech/TTS command handlers and safeLocalMediaError preserve
+	// retryable=true and sanitized messages with zero internal detail leakage.
+	t.Run("AudioCommandsAndLocalMediaEmitRetryableAndSafeMessage", func(t *testing.T) {
+		t.Parallel()
+		stream := &fakeStream{}
+		speechArbErr := &localmodels.SpeechTranscribeError{
+			Code:      localmodels.CodeMemoryArbiterExclusiveLeaseActive,
+			Message:   secretLeak,
+			Retryable: false,
+		}
+		ttsArbErr := &localmodels.TtsSynthesizeError{
+			Code:      localmodels.CodeMemoryArbiterExclusiveLeaseActive,
+			Message:   secretLeak,
+			Retryable: false,
+		}
+		d, err := newTestDaemon(t, Options{
+			ComputerID:        "computer-1",
+			ControlPlane:      fakeControlPlane{stream: stream},
+			IdentityStore:     fakeStore{},
+			OperationResolver: prepareOperationResolver{workingDirectory: t.TempDir()},
+			LocalSpeech:       arbiterDeniedSpeechLibrary{err: speechArbErr},
+			LocalTts:          arbiterDeniedTtsLibrary{err: ttsArbErr},
+		})
+		if err != nil {
+			t.Fatalf("newTestDaemon: %v", err)
+		}
+		d.owners = []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "actor-1"}}
+		d.localSpeechStream = stream
+		d.localTtsStream = stream
+
+		expires := time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)
+		if err := d.handleLocalAsrTranscribeCommand(context.Background(), stream, protocol.Command{
+			ProtocolVersion: protocol.Version,
+			CommandID:       "cmd-asr-arb-1",
+			RunnerID:        "computer-1",
+			ConnectionEpoch: 1,
+			Payload: mustJSON(wire.CapabilityLocalAsrTranscribeExecute{
+				ProtocolVersion: protocol.Version,
+				CommandID:       "cmd-asr-arb-1",
+				RunnerID:        "computer-1",
+				TenantID:        "tenant-1",
+				OwnerActorID:    "actor-1",
+				ConnectionEpoch: 1,
+				ExpiresAt:       expires,
+				AudioWavBase64:  base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt ")),
+			}),
+		}); err != nil {
+			t.Fatalf("handleLocalAsrTranscribeCommand: %v", err)
+		}
+		if err := d.handleLocalTtsSynthesizeCommand(context.Background(), stream, protocol.Command{
+			ProtocolVersion: protocol.Version,
+			CommandID:       "cmd-tts-arb-1",
+			RunnerID:        "computer-1",
+			ConnectionEpoch: 1,
+			Payload: mustJSON(wire.CapabilityLocalTtsSynthesizeExecute{
+				ProtocolVersion: protocol.Version,
+				CommandID:       "cmd-tts-arb-1",
+				RunnerID:        "computer-1",
+				TenantID:        "tenant-1",
+				OwnerActorID:    "actor-1",
+				ConnectionEpoch: 1,
+				ExpiresAt:       expires,
+				Input:           "hello world",
+			}),
+		}); err != nil {
+			t.Fatalf("handleLocalTtsSynthesizeCommand: %v", err)
+		}
+		if err := d.handleLocalTtsStreamCommand(context.Background(), context.Background(), stream, protocol.Command{
+			ProtocolVersion: protocol.Version,
+			CommandID:       "cmd-tts-stream-arb-1",
+			RunnerID:        "computer-1",
+			ConnectionEpoch: 1,
+			Payload: mustJSON(wire.CapabilityLocalTtsStreamExecute{
+				ProtocolVersion: protocol.Version,
+				CommandID:       "cmd-tts-stream-arb-1",
+				RunnerID:        "computer-1",
+				TenantID:        "tenant-1",
+				OwnerActorID:    "actor-1",
+				ConnectionEpoch: 1,
+				ExpiresAt:       expires,
+				Input:           "hello stream",
+			}),
+		}); err != nil {
+			t.Fatalf("handleLocalTtsStreamCommand: %v", err)
+		}
+
+		events := stream.snapshotEvents()
+		if len(events) != 3 {
+			t.Fatalf("expected 3 failed audio events, got %d (%+v)", len(events), events)
+		}
+		wantSafe := localmodels.MemoryArbiterSafeMessage(localmodels.CodeMemoryArbiterExclusiveLeaseActive)
+		for _, ev := range events {
+			raw := string(ev.Payload)
+			for _, secret := range []string{"secret-internal-model-70b", "14500000000", "wan2.1", "/Users/alice"} {
+				if strings.Contains(raw, secret) {
+					t.Fatalf("audio event %s leaked %q: %s", ev.Type, secret, raw)
+				}
+			}
+			var doc struct {
+				ErrorCode    string `json:"error_code"`
+				ErrorMessage string `json:"error_message"`
+				Retryable    *bool  `json:"retryable"`
+			}
+			if err := json.Unmarshal(ev.Payload, &doc); err != nil {
+				t.Fatalf("unmarshal %s: %v", ev.Type, err)
+			}
+			if doc.ErrorCode != localmodels.CodeMemoryArbiterExclusiveLeaseActive || doc.ErrorMessage != wantSafe || doc.Retryable == nil || !*doc.Retryable {
+				t.Fatalf("event %s got %+v, want retryable=true code=%s safe message", ev.Type, doc, localmodels.CodeMemoryArbiterExclusiveLeaseActive)
+			}
+		}
+
+		// Verify safeLocalMediaError strips raw byte counts and internal model names.
+		status, code, safeMsg := safeLocalMediaError(fmt.Errorf("%w: pinned=1395864371 + requested=14500000000 exceeds safe_budget=16642998272", multimodal.ErrExceedsMemoryBudget))
+		if status != http.StatusConflict || code != "MEMORY_BUDGET_EXCEEDED" || strings.Contains(safeMsg, "1395864371") || strings.Contains(safeMsg, "14500000000") {
+			t.Fatalf("safeLocalMediaError(ErrExceedsMemoryBudget) = (%d, %q, %q)", status, code, safeMsg)
+		}
+		status2, code2, safeMsg2 := safeLocalMediaError(&localmodels.LocalModelLoadError{
+			Code:      localmodels.CodeMemoryArbiterExclusiveLeaseActive,
+			ModelID:   "secret-internal-model-70b",
+			Retryable: true,
+			Cause:     fmt.Errorf("%s", secretLeak),
+		})
+		if status2 != http.StatusServiceUnavailable || code2 != localmodels.CodeMemoryArbiterExclusiveLeaseActive || safeMsg2 != wantSafe {
+			t.Fatalf("safeLocalMediaError(arbiter) = (%d, %q, %q)", status2, code2, safeMsg2)
 		}
 	})
 }

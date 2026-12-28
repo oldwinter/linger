@@ -3,9 +3,11 @@ package unifiedgateway
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -192,4 +194,286 @@ func TestUnifiedGatewayArbiterDenialMapsToSafeHTTP503WithoutLeakingInternals(t *
 	if strings.Contains(ctrlRec2.Body.String(), "secret-internal-model-xyz") || strings.Contains(ctrlRec2.Body.String(), "14500000000") {
 		t.Fatalf("control models/load GatewayError leaked internal details: %s", ctrlRec2.Body.String())
 	}
+}
+
+type arbiterDenyingSpeechProvider struct {
+	err error
+}
+
+func (p arbiterDenyingSpeechProvider) ListSpeechModels(context.Context) []ModelInfo {
+	return []ModelInfo{{
+		ID:           "lx-funasr-nano-int8",
+		Name:         "FunASR Nano",
+		Kind:         ModelKindAudioTranscription,
+		Capabilities: []string{CapabilityAudioTranscription},
+		State:        "idle",
+		Engine:       "sherpa-onnx",
+		Installed:    true,
+	}}
+}
+func (p arbiterDenyingSpeechProvider) Transcribe(context.Context, SpeechTranscribeInput) (SpeechTranscribeOutput, error) {
+	return SpeechTranscribeOutput{}, p.err
+}
+func (p arbiterDenyingSpeechProvider) LoadModel(context.Context, string) error   { return p.err }
+func (p arbiterDenyingSpeechProvider) UnloadModel(context.Context, string) error { return nil }
+
+type arbiterDenyingTTSProvider struct {
+	err error
+}
+
+func (p arbiterDenyingTTSProvider) ListTTSModels(context.Context) []ModelInfo {
+	return []ModelInfo{{
+		ID:           "lx-kokoro-v1.1-multi",
+		Name:         "Kokoro v1.1",
+		Kind:         ModelKindAudioSpeech,
+		Capabilities: []string{CapabilityAudioSpeech},
+		State:        "idle",
+		Engine:       "sherpa-onnx",
+		Installed:    true,
+	}}
+}
+func (p arbiterDenyingTTSProvider) Synthesize(context.Context, TTSSynthesizeInput) (TTSSynthesizeOutput, error) {
+	return TTSSynthesizeOutput{}, p.err
+}
+func (p arbiterDenyingTTSProvider) SynthesizeStream(context.Context, TTSSynthesizeInput, func(TTSStreamChunkMeta, []byte) error) (uint64, error) {
+	return 0, p.err
+}
+func (p arbiterDenyingTTSProvider) LoadModel(context.Context, string) error   { return p.err }
+func (p arbiterDenyingTTSProvider) UnloadModel(context.Context, string) error { return nil }
+
+type arbiterDenyingImageProvider struct {
+	err error
+}
+
+func (p arbiterDenyingImageProvider) ListImageModels(context.Context) []ModelInfo {
+	return []ModelInfo{{
+		ID:           "flux2-klein-4b",
+		Name:         "Flux 2 Klein 4B",
+		Kind:         ModelKindImageGeneration,
+		Capabilities: []string{CapabilityImageGeneration},
+		State:        "idle",
+		Engine:       "mflux",
+		Installed:    true,
+	}}
+}
+func (p arbiterDenyingImageProvider) GenerateImages(context.Context, ImageGenerateInput) (ImageGenerateOutput, error) {
+	return ImageGenerateOutput{}, p.err
+}
+
+type arbiterDenyingOCRProvider struct {
+	err error
+}
+
+func (p arbiterDenyingOCRProvider) ListOCRModels(context.Context) ([]ModelInfo, error) {
+	return []ModelInfo{{
+		ID:           "pp-ocrv6-medium",
+		Name:         "PP-OCRv6 Medium",
+		Kind:         ModelKindOCR,
+		Capabilities: []string{CapabilityOCR},
+		State:        "idle",
+		Engine:       "onnx-runtime",
+		Installed:    true,
+	}}, nil
+}
+func (p arbiterDenyingOCRProvider) Recognize(context.Context, OCRRecognizeInput) (OCRRecognizeOutput, error) {
+	return OCRRecognizeOutput{}, p.err
+}
+
+func TestP2_3_P2_4_UnifiedGatewayAllEndpointsReturn503RetryableSafeOnArbiterDenial(t *testing.T) {
+	t.Parallel()
+
+	rawSecret := "secret-internal-model-70b requested=14500000000 wan2.1-t2v-1.3b /Users/alice/private/weights"
+	arbErr := &stubArbiterError{
+		code:      localmodels.CodeMemoryArbiterExclusiveLeaseActive,
+		retryable: true,
+		msg:       rawSecret,
+	}
+	lowerGatewayErr := &GatewayError{
+		Code:    "memory_arbiter_insufficient_headroom",
+		Message: rawSecret,
+		Status:  http.StatusBadGateway,
+	}
+
+	cat := &fakeCatalog{
+		models: []ModelInfo{
+			{
+				ID:           "qwen3-8b",
+				Name:         "Qwen 3 8B",
+				Kind:         ModelKindLLM,
+				Capabilities: []string{CapabilityChat},
+				PiModel:      "localmodels-omlx/qwen3-8b",
+				State:        "idle",
+				Engine:       "omlx",
+				BaseURL:      "http://127.0.0.1:18100/v1",
+				ServedModel:  "qwen3-8b",
+				Installed:    true,
+			},
+		},
+		loadErr: arbErr,
+	}
+
+	svc, err := NewService(Options{
+		StateDirectory:     t.TempDir(),
+		Catalog:            cat,
+		Speech:             arbiterDenyingSpeechProvider{err: arbErr},
+		TTS:                arbiterDenyingTTSProvider{err: lowerGatewayErr},
+		Images:             arbiterDenyingImageProvider{err: arbErr},
+		OCR:                arbiterDenyingOCRProvider{err: lowerGatewayErr},
+		Lifecycle:          arbiterDenyingLifecycle{err: lowerGatewayErr},
+		AirgapEnabled:      func() bool { return false },
+		DiscoverLANIPs:     func() []string { return nil },
+		LANRefreshInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() { svc.Close(context.Background()) })
+
+	port := freeLoopbackPort(t)
+	if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	status, err := svc.Start()
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	apiKey, _ := svc.SecretAPIKey()
+
+	assertNoLeaks := func(label, body string) {
+		t.Helper()
+		for _, secret := range []string{"secret-internal-model-70b", "14500000000", "wan2.1-t2v-1.3b", "/Users/alice"} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("%s leaked internal detail %q in body: %s", label, secret, body)
+			}
+		}
+	}
+
+	// 1. Control HTTP with lowercase arbiter code & wrong 502 status MUST force 503 + retryable=true + safe message.
+	ctrlReq := httptest.NewRequest(http.MethodPost, "/v1/unified-gateway/models/load", strings.NewReader(`{"model_id":"qwen3-8b"}`))
+	ctrlReq.Header.Set("Content-Type", "application/json")
+	ctrlRec := httptest.NewRecorder()
+	svc.ControlHTTPHandler().ServeHTTP(ctrlRec, ctrlReq)
+	if ctrlRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("control load status = %d, want 503; body=%s", ctrlRec.Code, ctrlRec.Body.String())
+	}
+	if ctrlRec.Header().Get("Retry-After") == "" {
+		t.Fatal("control load missing Retry-After header on 503")
+	}
+	assertNoLeaks("control models/load", ctrlRec.Body.String())
+	var ctrlDoc struct {
+		Error struct {
+			Code      string `json:"code"`
+			Message   string `json:"message"`
+			Retryable bool   `json:"retryable"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(ctrlRec.Body.Bytes(), &ctrlDoc); err != nil {
+		t.Fatalf("decode control error: %v", err)
+	}
+	if !ctrlDoc.Error.Retryable || ctrlDoc.Error.Code != localmodels.CodeMemoryArbiterInsufficientHeadroom {
+		t.Fatalf("control error = %+v, want retryable=true code=%s", ctrlDoc.Error, localmodels.CodeMemoryArbiterInsufficientHeadroom)
+	}
+
+	// 2. Anthropic /v1/messages & OpenAI /v1/responses -> 503 + Retry-After + zero leaks.
+	for _, ep := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "anthropic messages",
+			path: "/messages",
+			body: `{"model":"qwen3-8b","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "openai responses",
+			path: "/responses",
+			body: `{"model":"qwen3-8b","input":"hi"}`,
+		},
+		{
+			name: "tts wav",
+			path: "/audio/speech",
+			body: `{"model":"lx-kokoro-v1.1-multi","input":"hello","response_format":"wav"}`,
+		},
+		{
+			name: "tts pcm stream",
+			path: "/audio/speech",
+			body: `{"model":"lx-kokoro-v1.1-multi","input":"hello","response_format":"pcm","stream":true}`,
+		},
+		{
+			name: "images generations",
+			path: "/images/generations",
+			body: `{"model":"flux2-klein-4b","prompt":"a mountain"}`,
+		},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, status.BaseURL+ep.path, strings.NewReader(ep.body))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s request: %v", ep.name, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("%s status = %d, want 503; body=%s", ep.name, resp.StatusCode, string(raw))
+		}
+		if resp.Header.Get("Retry-After") == "" {
+			t.Fatalf("%s missing Retry-After header", ep.name)
+		}
+		assertNoLeaks(ep.name, string(raw))
+	}
+
+	// 3. POST /v1/audio/transcriptions (multipart) -> 503 + Retry-After + zero leaks.
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	_ = mw.WriteField("model", "lx-funasr-nano-int8")
+	fw, _ := mw.CreateFormFile("file", "clip.wav")
+	_, _ = fw.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	_ = mw.Close()
+	asrReq, _ := http.NewRequest(http.MethodPost, status.BaseURL+"/audio/transcriptions", &mpBuf)
+	asrReq.Header.Set("Authorization", "Bearer "+apiKey)
+	asrReq.Header.Set("Content-Type", mw.FormDataContentType())
+	asrResp, err := http.DefaultClient.Do(asrReq)
+	if err != nil {
+		t.Fatalf("audio/transcriptions: %v", err)
+	}
+	asrRaw, _ := io.ReadAll(asrResp.Body)
+	_ = asrResp.Body.Close()
+	if asrResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("audio/transcriptions status = %d, want 503; body=%s", asrResp.StatusCode, string(asrRaw))
+	}
+	if asrResp.Header.Get("Retry-After") == "" {
+		t.Fatal("audio/transcriptions missing Retry-After header")
+	}
+	assertNoLeaks("audio/transcriptions", string(asrRaw))
+
+	// 4. POST /v1/ocr (JSON with minimal 1x1 PNG) -> 503 + Retry-After + zero leaks.
+	png1x1 := []byte{
+		0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+		0x00, 0x00, 0x00, 0x0c, 'I', 'D', 'A', 'T',
+		0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
+		0x18, 0xdd, 0x8d, 0xb0,
+		0x00, 0x00, 0x00, 0x00, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82,
+	}
+	ocrBody := fmt.Sprintf(`{"model":"pp-ocrv6-medium","image_base64":%q}`, base64.StdEncoding.EncodeToString(png1x1))
+	ocrReq, _ := http.NewRequest(http.MethodPost, status.BaseURL+"/ocr", strings.NewReader(ocrBody))
+	ocrReq.Header.Set("Authorization", "Bearer "+apiKey)
+	ocrReq.Header.Set("Content-Type", "application/json")
+	ocrResp, err := http.DefaultClient.Do(ocrReq)
+	if err != nil {
+		t.Fatalf("POST /v1/ocr: %v", err)
+	}
+	ocrRaw, _ := io.ReadAll(ocrResp.Body)
+	_ = ocrResp.Body.Close()
+	if ocrResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("POST /v1/ocr status = %d, want 503; body=%s", ocrResp.StatusCode, string(ocrRaw))
+	}
+	if ocrResp.Header.Get("Retry-After") == "" {
+		t.Fatal("POST /v1/ocr missing Retry-After header")
+	}
+	assertNoLeaks("POST /v1/ocr", string(ocrRaw))
 }

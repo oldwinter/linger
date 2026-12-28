@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -211,12 +212,19 @@ type ONNXAdapter struct {
 	extractedModuleDir string
 	extractErr         error
 
-	launchMu  sync.Mutex
-	arbiterMu sync.Mutex
-	mu        sync.Mutex
-	closed    bool
+	// Lock hierarchy:
+	//   launchMu -> mu -> arbiter.mu
+	//   arbiterMu -> arbiter.mu
+	// mu and arbiterMu are strictly disjoint and must never be nested in either
+	// direction. closed, workersReaped, and arbiterPtr provide lock-free reads.
+	launchMu      sync.Mutex
+	arbiterMu     sync.Mutex
+	mu            sync.Mutex
+	closed        atomic.Bool
+	workersReaped atomic.Bool
 
 	arbiter           *MemoryArbiter
+	arbiterPtr        atomic.Pointer[MemoryArbiter]
 	unregisterArbiter func()
 	evictEpoch        uint64
 
@@ -323,7 +331,8 @@ func NewONNXAdapter(cfg ONNXConfig) (*ONNXAdapter, error) {
 // AttachArbiter registers ONNXAdapter as an evictable ResidentProvider on
 // arbiter so MemoryArbiter accounts for ONNX worker RAM (including starting,
 // active, draining, and stopping workers) and yields workers cleanly under
-// unified-memory pressure. Passing nil detaches any previous registration.
+// unified-memory pressure. Passing nil detaches any previous registration once
+// closing workers are reaped. Never acquires a.mu under a.arbiterMu.
 func (a *ONNXAdapter) AttachArbiter(arbiter *MemoryArbiter) {
 	if a == nil {
 		return
@@ -331,7 +340,13 @@ func (a *ONNXAdapter) AttachArbiter(arbiter *MemoryArbiter) {
 	a.arbiterMu.Lock()
 	defer a.arbiterMu.Unlock()
 
-	if arbiter != nil && a.isClosed() {
+	if a.closed.Load() {
+		if arbiter == nil && a.workersReaped.Load() && a.unregisterArbiter != nil {
+			a.unregisterArbiter()
+			a.arbiter = nil
+			a.unregisterArbiter = nil
+			a.arbiterPtr.Store(nil)
+		}
 		return
 	}
 	if a.arbiter == arbiter && (arbiter == nil || a.unregisterArbiter != nil) {
@@ -341,8 +356,9 @@ func (a *ONNXAdapter) AttachArbiter(arbiter *MemoryArbiter) {
 		a.unregisterArbiter()
 		a.arbiter = nil
 		a.unregisterArbiter = nil
+		a.arbiterPtr.Store(nil)
 	}
-	if arbiter == nil || a.isClosed() {
+	if arbiter == nil || a.closed.Load() {
 		return
 	}
 	unregister := arbiter.RegisterResidentProvider(ONNXResidentProviderName, ResidentProvider{
@@ -352,22 +368,25 @@ func (a *ONNXAdapter) AttachArbiter(arbiter *MemoryArbiter) {
 		ActiveModels: a.residentArbiterActiveModels,
 		Evict:        a.Evict,
 	})
-	if a.isClosed() {
+	// Only undo a concurrent registration immediately if Close has already
+	// reaped all workers; if Close is still reaping stopping workers, retain
+	// registration so detachArbiter() runs after all child processes exit.
+	if a.workersReaped.Load() {
 		unregister()
 		return
 	}
 	a.arbiter = arbiter
 	a.unregisterArbiter = unregister
+	a.arbiterPtr.Store(arbiter)
 }
 
-// Arbiter returns the MemoryArbiter currently attached to this ONNXAdapter.
+// Arbiter returns the MemoryArbiter currently attached to this ONNXAdapter
+// without acquiring a.arbiterMu or a.mu.
 func (a *ONNXAdapter) Arbiter() *MemoryArbiter {
 	if a == nil {
 		return nil
 	}
-	a.arbiterMu.Lock()
-	defer a.arbiterMu.Unlock()
-	return a.arbiter
+	return a.arbiterPtr.Load()
 }
 
 func (a *ONNXAdapter) detachArbiter() {
@@ -378,6 +397,7 @@ func (a *ONNXAdapter) detachArbiter() {
 	unregister := a.unregisterArbiter
 	a.arbiter = nil
 	a.unregisterArbiter = nil
+	a.arbiterPtr.Store(nil)
 	a.arbiterMu.Unlock()
 	if unregister != nil {
 		unregister()
@@ -476,7 +496,7 @@ func (a *ONNXAdapter) Evict(ctx context.Context) error {
 	}
 
 	a.mu.Lock()
-	if a.closed {
+	if a.closed.Load() {
 		workersDone := a.workersDone
 		a.mu.Unlock()
 		if workersDone == nil {
@@ -1120,7 +1140,7 @@ func (a *ONNXAdapter) StartRetrievalProxy() (baseURL, token string, err error) {
 		return "", "", errors.New("onnx adapter is nil")
 	}
 	a.mu.Lock()
-	if a.closed {
+	if a.closed.Load() {
 		a.mu.Unlock()
 		return "", "", errors.New("onnx adapter is closed")
 	}
@@ -1146,7 +1166,7 @@ func (a *ONNXAdapter) StartRetrievalProxy() (baseURL, token string, err error) {
 	}
 
 	a.mu.Lock()
-	if a.closed {
+	if a.closed.Load() {
 		a.mu.Unlock()
 		_ = ln.Close()
 		return "", "", errors.New("onnx adapter is closed")
@@ -1194,7 +1214,7 @@ func (a *ONNXAdapter) ReloadHardwareAccel(enabled bool) {
 	defer a.launchMu.Unlock()
 
 	a.mu.Lock()
-	if a.closed || a.cmd == nil || (a.hasRunningAccel && a.runningAccel == enabled) {
+	if a.closed.Load() || a.cmd == nil || (a.hasRunningAccel && a.runningAccel == enabled) {
 		a.mu.Unlock()
 		return
 	}
@@ -1328,8 +1348,10 @@ func (a *ONNXAdapter) OCR(ctx context.Context, req OCRRequest) (OCRResult, error
 }
 
 // Close shuts down the retrieval proxy, cancels any in-flight worker startups,
-// and terminates and reaps all starting, active, and draining onnx_server.py
-// child processes and process groups cleanly.
+// and terminates and reaps all starting, active, draining, and stopping
+// onnx_server.py child processes and process groups cleanly. ResidentProvider
+// registration on MemoryArbiter is retained until all child processes have
+// exited and been reaped, while new requests are blocked immediately.
 func (a *ONNXAdapter) Close(ctx context.Context) error {
 	if a == nil {
 		return nil
@@ -1338,30 +1360,47 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	type processRef struct {
+		inst   *onnxWorkerInstance
 		cmd    *exec.Cmd
 		exited chan struct{}
 	}
 	var (
-		firstClose   bool
-		proxySrv     *http.Server
-		toStop       []processRef
-		startingRefs []processRef
-		workersDone  chan struct{}
+		firstClose    bool
+		proxySrv      *http.Server
+		toStop        []processRef
+		startingRefs  []processRef
+		stoppingRefs  []processRef
+		stoppingExits []chan struct{}
+		workersDone   chan struct{}
 	)
 
+	seenExit := make(map[chan struct{}]struct{})
+	addExit := func(ch chan struct{}) {
+		if ch == nil {
+			return
+		}
+		if _, dup := seenExit[ch]; dup {
+			return
+		}
+		seenExit[ch] = struct{}{}
+		stoppingExits = append(stoppingExits, ch)
+	}
+
 	a.mu.Lock()
-	firstClose = !a.closed
-	a.closed = true
+	firstClose = !a.closed.Load()
+	a.closed.Store(true)
 	_, closeCancel := a.ensureCloseContextLocked()
 	closeCancel()
 	if a.workersDone == nil {
 		a.workersDone = make(chan struct{})
 		if !firstClose {
-			// Struct had closed=true set directly without going through Close;
-			// wait on any pre-existing stopWg entries once.
+			// Struct had closed set directly without going through Close;
+			// wait on any pre-existing stopWg entries once before detaching.
 			wd := a.workersDone
 			go func() {
 				a.stopWg.Wait()
+				a.workersReaped.Store(true)
+				a.detachArbiter()
 				close(wd)
 			}()
 		}
@@ -1379,16 +1418,21 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 		if a.activeInst != nil {
 			if !a.activeInst.stopping {
 				a.markStoppingLocked(a.activeInst)
-				toStop = append(toStop, processRef{cmd: a.activeInst.cmd, exited: a.activeInst.exited})
+				toStop = append(toStop, processRef{inst: a.activeInst, cmd: a.activeInst.cmd, exited: a.activeInst.exited})
 			}
+			addExit(a.activeInst.exited)
 		} else if a.cmd != nil {
 			toStop = append(toStop, processRef{cmd: a.cmd, exited: a.exited})
+			addExit(a.exited)
 		}
 		a.clearServerLocked()
 		for inst := range a.draining {
 			if inst != nil && !inst.stopping {
 				a.markStoppingLocked(inst)
-				toStop = append(toStop, processRef{cmd: inst.cmd, exited: inst.exited})
+				toStop = append(toStop, processRef{inst: inst, cmd: inst.cmd, exited: inst.exited})
+			}
+			if inst != nil {
+				addExit(inst.exited)
 			}
 		}
 		a.draining = nil
@@ -1398,10 +1442,19 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 				if inst.evictCancel != nil {
 					inst.evictCancel()
 				}
-				startingRefs = append(startingRefs, processRef{cmd: inst.cmd, exited: inst.exited})
+				startingRefs = append(startingRefs, processRef{inst: inst, cmd: inst.cmd, exited: inst.exited})
+				addExit(inst.exited)
 			}
 		}
 		a.starting = nil
+		for inst := range a.stopping {
+			if inst != nil {
+				addExit(inst.exited)
+				if inst.cmd != nil {
+					stoppingRefs = append(stoppingRefs, processRef{inst: inst, cmd: inst.cmd, exited: inst.exited})
+				}
+			}
+		}
 		if len(toStop) > 0 {
 			a.stopWg.Add(len(toStop))
 		}
@@ -1409,7 +1462,6 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 	a.mu.Unlock()
 
 	if !firstClose {
-		a.detachArbiter()
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1421,15 +1473,14 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 		}
 	}
 
-	a.detachArbiter()
-
-	allRefs := make([]processRef, 0, len(toStop)+len(startingRefs))
+	allRefs := make([]processRef, 0, len(toStop)+len(startingRefs)+len(stoppingRefs))
 	allRefs = append(allRefs, toStop...)
 	allRefs = append(allRefs, startingRefs...)
+	allRefs = append(allRefs, stoppingRefs...)
 
-	// Signal every active, draining, and starting worker immediately before
-	// waiting or shutting down the proxy so termination is triggered even if
-	// ctx is already canceled.
+	// Signal every active, draining, starting, and stopping worker immediately
+	// before waiting or shutting down the proxy so termination is triggered
+	// even if ctx is already canceled.
 	for _, ref := range allRefs {
 		if ref.cmd != nil {
 			_ = process.Signal(ref.cmd, syscall.SIGTERM)
@@ -1445,11 +1496,17 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 			if err := a.stopProcess(stopCtx, r.cmd, r.exited); err != nil {
 				stopErrCh <- err
 			}
+			a.finishStoppingWorker(r.inst)
 		}(ref)
 	}
 
 	go func() {
 		a.stopWg.Wait()
+		for _, ch := range stoppingExits {
+			<-ch
+		}
+		a.workersReaped.Store(true)
+		a.detachArbiter()
 		close(workersDone)
 	}()
 
@@ -1504,7 +1561,7 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 func (a *ONNXAdapter) ensureCloseContextLocked() (context.Context, context.CancelFunc) {
 	if a.closeCtx == nil {
 		a.closeCtx, a.closeCancel = context.WithCancel(context.Background())
-		if a.closed {
+		if a.closed.Load() {
 			a.closeCancel()
 		}
 	}
@@ -1512,9 +1569,7 @@ func (a *ONNXAdapter) ensureCloseContextLocked() (context.Context, context.Cance
 }
 
 func (a *ONNXAdapter) isClosed() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.closed
+	return a.closed.Load()
 }
 
 func (a *ONNXAdapter) effectiveGracefulStopTimeout() time.Duration {
@@ -1680,7 +1735,7 @@ func (a *ONNXAdapter) recordModelLoaded(inst *onnxWorkerInstance, modelID, provi
 }
 
 func (a *ONNXAdapter) detachActiveServerLocked(drainIfBusy bool) (stopInst *onnxWorkerInstance, legacyCmd *exec.Cmd, legacyExited chan struct{}) {
-	if a.closed {
+	if a.closed.Load() {
 		return nil, nil, nil
 	}
 	inst := a.activeInst
@@ -1782,7 +1837,7 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 	// Fast path: reuse healthy running child if hardware accel setting matches
 	// and our arbiter admission covers any incremental footprint for targetModelID.
 	a.mu.Lock()
-	if a.closed {
+	if a.closed.Load() {
 		a.mu.Unlock()
 		return "", "", nil, nil, errors.New("onnx adapter is closed")
 	}
@@ -1830,7 +1885,7 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 
 	desiredAccel = GetHardwareAccel(a.stateDir).Enabled
 	a.mu.Lock()
-	if a.closed {
+	if a.closed.Load() {
 		a.mu.Unlock()
 		return "", "", nil, nil, errors.New("onnx adapter is closed")
 	}
@@ -1910,10 +1965,10 @@ func (a *ONNXAdapter) releaseCall(inst *onnxWorkerInstance, modelID string) {
 		if a.inFlight > 0 {
 			a.inFlight--
 		}
-		if a.inFlight == 0 && !a.closed && a.cmd != nil {
+		if a.inFlight == 0 && !a.closed.Load() && a.cmd != nil {
 			a.resetIdleTimerLocked()
 		}
-	} else if !a.closed && inst != nil && inst.stale && inst.inFlight == 0 && !inst.stopping {
+	} else if !a.closed.Load() && inst != nil && inst.stale && inst.inFlight == 0 && !inst.stopping {
 		a.markStoppingLocked(inst)
 		a.stopWg.Add(1)
 		toStop = inst
@@ -1951,7 +2006,7 @@ func (a *ONNXAdapter) resetIdleTimerLocked() {
 
 func (a *ONNXAdapter) reclaimIfIdle(expectedCmd *exec.Cmd) {
 	a.mu.Lock()
-	if a.closed || a.cmd != expectedCmd || a.inFlight > 0 || (a.activeInst != nil && a.activeInst.inFlight > 0) {
+	if a.closed.Load() || a.cmd != expectedCmd || a.inFlight > 0 || (a.activeInst != nil && a.activeInst.inFlight > 0) {
 		a.mu.Unlock()
 		return
 	}
@@ -2113,7 +2168,7 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 	// this startup attempt with stopWg so a concurrent Close cannot return nil
 	// before this launch either aborts or terminates and reaps its child.
 	a.mu.Lock()
-	if a.closed {
+	if a.closed.Load() {
 		a.mu.Unlock()
 		_ = stdoutPipe.Close()
 		return nil, errors.New("onnx adapter is closed")
@@ -2218,13 +2273,14 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 	// so concurrent Close, Evict, and MemoryArbiter accounting immediately see
 	// its pre-execution footprint and can signal it.
 	a.mu.Lock()
-	if a.closed || a.evictEpoch != startEvictEpoch {
+	if a.closed.Load() || a.evictEpoch != startEvictEpoch {
+		closedNow := a.closed.Load()
 		a.markStoppingLocked(inst)
 		a.mu.Unlock()
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
-		if a.closed {
+		if closedNow {
 			return nil, errors.New("onnx adapter closed during startup")
 		}
 		return nil, fmt.Errorf("%w: evicted during startup", ErrONNXServerFailed)
@@ -2293,14 +2349,18 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 		return nil, fmt.Errorf("%w: server reported non-loopback address", ErrONNXServerFailed)
 	}
 
+	arb := a.Arbiter()
 	a.mu.Lock()
 	delete(a.starting, inst)
+	if arb == nil {
+		arb = a.Arbiter()
+	}
 	var arbBlockedErr error
-	if arb := a.Arbiter(); arb != nil {
+	if arb != nil {
 		arbBlockedErr = arb.CheckResidentAdmission(ModalityONNX)
 	}
-	if a.closed || inst.stopping || a.evictEpoch != startEvictEpoch || arbBlockedErr != nil {
-		closedNow := a.closed
+	if a.closed.Load() || inst.stopping || a.evictEpoch != startEvictEpoch || arbBlockedErr != nil {
+		closedNow := a.closed.Load()
 		a.markStoppingLocked(inst)
 		a.mu.Unlock()
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())

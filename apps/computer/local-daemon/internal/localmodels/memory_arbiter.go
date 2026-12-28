@@ -2,8 +2,12 @@ package localmodels
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -71,9 +75,9 @@ type memoryArbiterHolder struct {
 }
 
 // IsMemoryArbiterRefusalCode reports whether code is a structured MemoryArbiter
-// refusal code.
+// refusal code (matching both canonical UPPER_SNAKE and HTTP lower_snake forms).
 func IsMemoryArbiterRefusalCode(code string) bool {
-	switch strings.TrimSpace(code) {
+	switch strings.ToUpper(strings.TrimSpace(code)) {
 	case CodeMemoryArbiterExclusiveLeaseActive, CodeMemoryArbiterInsufficientHeadroom:
 		return true
 	default:
@@ -83,23 +87,44 @@ func IsMemoryArbiterRefusalCode(code string) bool {
 
 // IsMemoryArbiterError inspects err via structured types (never prose matching)
 // and reports whether it represents a MemoryArbiter denial, returning its
-// structured refusal code and retryability flag.
+// canonical structured refusal code and retryability flag.
 func IsMemoryArbiterError(err error) (code string, retryable bool, ok bool) {
 	if err == nil {
 		return "", false, false
 	}
 	var carrier memoryArbiterErrorCarrier
 	if errors.As(err, &carrier) {
-		c := strings.TrimSpace(carrier.MemoryArbiterCode())
+		c := strings.ToUpper(strings.TrimSpace(carrier.MemoryArbiterCode()))
 		if IsMemoryArbiterRefusalCode(c) {
-			return c, carrier.MemoryArbiterRetryable(), true
+			return c, true, true
 		}
 	}
 	var loadErr *LocalModelLoadError
 	if errors.As(err, &loadErr) {
-		c := strings.TrimSpace(loadErr.Code)
+		c := strings.ToUpper(strings.TrimSpace(loadErr.Code))
 		if IsMemoryArbiterRefusalCode(c) {
-			return c, loadErr.Retryable || c == CodeMemoryArbiterExclusiveLeaseActive, true
+			return c, true, true
+		}
+	}
+	var sourceErr *ModelSourceError
+	if errors.As(err, &sourceErr) {
+		c := strings.ToUpper(strings.TrimSpace(sourceErr.Code))
+		if IsMemoryArbiterRefusalCode(c) {
+			return c, true, true
+		}
+	}
+	var speechErr *SpeechTranscribeError
+	if errors.As(err, &speechErr) {
+		c := strings.ToUpper(strings.TrimSpace(speechErr.Code))
+		if IsMemoryArbiterRefusalCode(c) {
+			return c, true, true
+		}
+	}
+	var ttsErr *TtsSynthesizeError
+	if errors.As(err, &ttsErr) {
+		c := strings.ToUpper(strings.TrimSpace(ttsErr.Code))
+		if IsMemoryArbiterRefusalCode(c) {
+			return c, true, true
 		}
 	}
 	return "", false, false
@@ -109,7 +134,7 @@ func IsMemoryArbiterError(err error) (code string, retryable bool, ok bool) {
 // a MemoryArbiter refusal code without leaking internal model names, byte
 // counts, or host diagnostics.
 func MemoryArbiterSafeMessage(code string) string {
-	switch strings.TrimSpace(code) {
+	switch strings.ToUpper(strings.TrimSpace(code)) {
 	case CodeMemoryArbiterExclusiveLeaseActive:
 		return "Local model is temporarily unavailable while another exclusive local workload is active; retry shortly."
 	case CodeMemoryArbiterInsufficientHeadroom:
@@ -142,6 +167,211 @@ func EstimateEmbeddingMemoryBytes(em OMLXEmbeddingModel) uint64 {
 		return em.VRAMBytes
 	}
 	return em.SizeBytes
+}
+
+const (
+	maxDiskFootprintManifestBytes = 256 << 10
+	maxDiskFootprintWalkEntries   = 512
+	maxDiskFootprintWalkDepth     = 3
+)
+
+func isSafeRelativeModelSubpath(rel string) bool {
+	trimmed := strings.TrimSpace(rel)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return false
+	}
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+		return false
+	}
+	parts := strings.Split(strings.ReplaceAll(trimmed, `\`, "/"), "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func readModelManifestBytes(modelDir string) uint64 {
+	manifestPath := filepath.Join(modelDir, ".complete.json")
+	info, err := os.Lstat(manifestPath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxDiskFootprintManifestBytes {
+		return 0
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil || len(raw) == 0 || len(raw) > maxDiskFootprintManifestBytes {
+		return 0
+	}
+	var doc struct {
+		BytesTotal uint64 `json:"bytes_total"`
+		TotalBytes uint64 `json:"total_bytes"`
+		Files      []struct {
+			Size uint64 `json:"size"`
+		} `json:"files"`
+		Artifacts []struct {
+			BytesTotal uint64 `json:"bytes_total"`
+			TotalBytes uint64 `json:"total_bytes"`
+			Files      []struct {
+				Size uint64 `json:"size"`
+			} `json:"files"`
+		} `json:"artifacts"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return 0
+	}
+	best := max(doc.BytesTotal, doc.TotalBytes)
+	var fileSum uint64
+	for _, f := range doc.Files {
+		fileSum += f.Size
+	}
+	for _, art := range doc.Artifacts {
+		artBest := max(art.BytesTotal, art.TotalBytes)
+		var artFileSum uint64
+		for _, f := range art.Files {
+			artFileSum += f.Size
+		}
+		fileSum += max(artBest, artFileSum)
+	}
+	return max(best, fileSum)
+}
+
+func isWeightFileExt(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".safetensors", ".gguf", ".onnx", ".ort", ".bin", ".npz", ".pt", ".pth", ".mlx", ".weights":
+		return true
+	default:
+		return false
+	}
+}
+
+func sumRegularModelDirBytes(rootDir string) uint64 {
+	var weightSum uint64
+	var anySum uint64
+	visited := 0
+	var walk func(dir string, depth int)
+	walk = func(dir string, depth int) {
+		if depth > maxDiskFootprintWalkDepth || visited >= maxDiskFootprintWalkEntries {
+			return
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, entry := range entries {
+			if visited >= maxDiskFootprintWalkEntries {
+				return
+			}
+			visited++
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") || strings.HasSuffix(strings.ToLower(name), ".part") || strings.HasSuffix(strings.ToLower(name), ".part.meta.json") {
+				continue
+			}
+			if entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			full := filepath.Join(dir, name)
+			info, err := os.Lstat(full)
+			if err != nil || info.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			if info.IsDir() {
+				walk(full, depth+1)
+				continue
+			}
+			if !info.Mode().IsRegular() || info.Size() <= 0 {
+				continue
+			}
+			sz := uint64(info.Size())
+			anySum += sz
+			if isWeightFileExt(name) {
+				weightSum += sz
+			}
+		}
+	}
+	walk(rootDir, 0)
+	if weightSum > 0 {
+		return weightSum
+	}
+	return anySum
+}
+
+// EstimateLocalModelDiskBytes resolves a model's on-disk byte footprint by
+// inspecting verified non-symlink model directories under dirs for a
+// .complete.json manifest or regular weight files. Returns 0 when no matching
+// directory or weight files exist.
+func EstimateLocalModelDiskBytes(dirs []string, candidateNames ...string) uint64 {
+	if len(dirs) == 0 || len(candidateNames) == 0 {
+		return 0
+	}
+	seenRoots := make(map[string]struct{}, len(dirs)*2)
+	cleanRoots := make([]string, 0, len(dirs)*2)
+	addRoot := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		cleaned := filepath.Clean(trimmed)
+		if _, dup := seenRoots[cleaned]; dup {
+			return
+		}
+		info, err := os.Lstat(cleaned)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return
+		}
+		seenRoots[cleaned] = struct{}{}
+		cleanRoots = append(cleanRoots, cleaned)
+	}
+	for _, d := range dirs {
+		addRoot(d)
+		if strings.TrimSpace(d) != "" {
+			addRoot(filepath.Join(strings.TrimSpace(d), "models"))
+		}
+	}
+	if len(cleanRoots) == 0 {
+		return 0
+	}
+
+	seenNames := make(map[string]struct{}, len(candidateNames))
+	names := make([]string, 0, len(candidateNames))
+	for _, raw := range candidateNames {
+		trimmed := strings.TrimSpace(raw)
+		if !isSafeRelativeModelSubpath(trimmed) {
+			continue
+		}
+		if _, dup := seenNames[trimmed]; dup {
+			continue
+		}
+		seenNames[trimmed] = struct{}{}
+		names = append(names, trimmed)
+	}
+
+	var best uint64
+	for _, root := range cleanRoots {
+		for _, rel := range names {
+			candidate := filepath.Join(root, filepath.FromSlash(strings.ReplaceAll(rel, `\`, "/")))
+			// Confirm every path component from root to candidate is a real non-symlink dir.
+			cur := root
+			valid := true
+			for _, seg := range strings.Split(strings.ReplaceAll(rel, `\`, "/"), "/") {
+				cur = filepath.Join(cur, seg)
+				info, err := os.Lstat(cur)
+				if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+					valid = false
+					break
+				}
+			}
+			if !valid {
+				continue
+			}
+			if mBytes := readModelManifestBytes(candidate); mBytes > best {
+				best = mBytes
+			}
+			if dBytes := sumRegularModelDirBytes(candidate); dBytes > best {
+				best = dBytes
+			}
+		}
+	}
+	return best
 }
 
 // SetMemoryArbiter attaches or replaces the centralized MemoryArbiterGuard on
@@ -293,12 +523,45 @@ func (l *Library) allowSpeculativeWarmup() bool {
 	return arb.AllowSpeculativeWarmup()
 }
 
+func (l *Library) modelDiskSearchDirs() []string {
+	if l == nil {
+		return nil
+	}
+	var dirs []string
+	l.mu.Lock()
+	if l.current != nil && l.current.Host != nil && strings.TrimSpace(l.current.Host.ModelsDir) != "" {
+		dirs = append(dirs, strings.TrimSpace(l.current.Host.ModelsDir))
+	}
+	l.mu.Unlock()
+	if tool := l.currentTool(); tool != nil && strings.TrimSpace(tool.BaseDirectory) != "" {
+		dirs = append(dirs, strings.TrimSpace(tool.BaseDirectory))
+	}
+	if strings.TrimSpace(l.stateDirectory) != "" {
+		dirs = append(dirs, strings.TrimSpace(l.stateDirectory))
+	}
+	return dirs
+}
+
+// EstimateModelMemoryBytesForID resolves the best known conservative unified
+// memory footprint for modelID across catalog rows (MemoryBytes,
+// MinimumMemoryBytes, DownloadBytes), auxiliary embedding backends, and
+// verified on-disk manifest/weight files. Returns 0 when genuinely unknown.
+func (l *Library) EstimateModelMemoryBytesForID(modelID string) uint64 {
+	if l == nil {
+		return 0
+	}
+	est, _ := l.estimateModelMemoryBytesForID(modelID)
+	return est
+}
+
 func (l *Library) estimateModelMemoryBytesForID(modelID string) (estimatedBytes uint64, pinned bool) {
 	id := strings.TrimSpace(modelID)
 	if id == "" {
 		return 0, false
 	}
 	pinned = l.isModelPinnedByBackend(id)
+	var candidateNames []string
+	candidateNames = append(candidateNames, id)
 	l.mu.Lock()
 	var matched *wire.LocalModel
 	if l.current != nil && l.current.Available {
@@ -315,7 +578,10 @@ func (l *Library) estimateModelMemoryBytesForID(modelID string) (estimatedBytes 
 		if !pinned {
 			pinned = l.isModelPinnedByBackend(matched.ID)
 		}
-		return EstimateModelMemoryBytes(*matched), pinned
+		candidateNames = append(candidateNames, matched.ID)
+		if est := EstimateModelMemoryBytes(*matched); est > estimatedBytes {
+			estimatedBytes = est
+		}
 	}
 	for _, backend := range l.backends {
 		embProv, ok := backend.(embeddingModelsProvider)
@@ -323,15 +589,174 @@ func (l *Library) estimateModelMemoryBytesForID(modelID string) (estimatedBytes 
 			continue
 		}
 		for _, em := range embProv.EmbeddingModels() {
-			if strings.TrimSpace(em.ID) == id || strings.TrimSpace(em.ServedModel) == id {
-				if !pinned && strings.TrimSpace(em.ServedModel) != "" {
-					pinned = l.isModelPinnedByBackend(em.ServedModel)
+			emID := strings.TrimSpace(em.ID)
+			emServed := strings.TrimSpace(em.ServedModel)
+			if emID == id || emServed == id || (emServed != "" && NormalizeOMLXModelID(emServed) == id) {
+				if !pinned && emServed != "" {
+					pinned = l.isModelPinnedByBackend(emServed)
 				}
-				return EstimateEmbeddingMemoryBytes(em), pinned
+				if !pinned && emID != "" {
+					pinned = l.isModelPinnedByBackend(emID)
+				}
+				if emID != "" {
+					candidateNames = append(candidateNames, emID)
+				}
+				if emServed != "" {
+					candidateNames = append(candidateNames, emServed)
+				}
+				if est := EstimateEmbeddingMemoryBytes(em); est > estimatedBytes {
+					estimatedBytes = est
+				}
 			}
 		}
 	}
-	return 0, pinned
+	if estimatedBytes == 0 {
+		if diskBytes := EstimateLocalModelDiskBytes(l.modelDiskSearchDirs(), candidateNames...); diskBytes > estimatedBytes {
+			estimatedBytes = diskBytes
+		}
+	}
+	return estimatedBytes, pinned
+}
+
+type resolvedAuxiliaryModel struct {
+	found    bool
+	loaded   bool
+	canonID  string
+	servedID string
+	pinned   bool
+}
+
+func (l *Library) resolveAuxiliaryModel(rawID string) resolvedAuxiliaryModel {
+	if l == nil || len(l.backends) == 0 {
+		return resolvedAuxiliaryModel{}
+	}
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rawID), "omlx-embed:"))
+	if trimmed == "" {
+		return resolvedAuxiliaryModel{}
+	}
+	for _, backend := range l.backends {
+		embProv, ok := backend.(embeddingModelsProvider)
+		if !ok {
+			continue
+		}
+		for _, em := range embProv.EmbeddingModels() {
+			emID := strings.TrimSpace(em.ID)
+			emServed := strings.TrimSpace(em.ServedModel)
+			normServed := NormalizeOMLXModelID(emServed)
+			if emID != trimmed && emServed != trimmed && (normServed == "" || normServed != trimmed) {
+				continue
+			}
+			canon := emID
+			if canon == "" {
+				canon = normServed
+			}
+			if canon == "" {
+				canon = emServed
+			}
+			if canon == "" {
+				canon = trimmed
+			}
+			state := strings.TrimSpace(em.State)
+			loaded := state == "" || state == "loaded"
+			pinned := l.isModelPinnedByBackend(canon) || (emServed != "" && l.isModelPinnedByBackend(emServed))
+			return resolvedAuxiliaryModel{
+				found:    true,
+				loaded:   loaded,
+				canonID:  canon,
+				servedID: emServed,
+				pinned:   pinned,
+			}
+		}
+	}
+	return resolvedAuxiliaryModel{}
+}
+
+// HasAuxiliaryModel reports whether any registered backend owns an auxiliary
+// (non-chat embedding) model matching modelID.
+func (l *Library) HasAuxiliaryModel(modelID string) bool {
+	return l.resolveAuxiliaryModel(modelID).found
+}
+
+// AcquireAuxiliaryUseChecked acquires a real reference-counted active use lease
+// for a loaded auxiliary/embedding model (accepting either raw IDs or
+// "omlx-embed:<id>"). Holding the returned lease blocks MemoryArbiter or
+// explicit unloads of that auxiliary model until the idempotent release func
+// runs, and fails closed when unloading, not loaded, closed, or blocked by an
+// active ExclusiveLease.
+func (l *Library) AcquireAuxiliaryUseChecked(modelID string) (func(), bool) {
+	if l == nil {
+		return func() {}, false
+	}
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(modelID), "omlx-embed:"))
+	if trimmed == "" {
+		return func() {}, false
+	}
+	resolved := l.resolveAuxiliaryModel(trimmed)
+	if !resolved.found || !resolved.loaded {
+		return func() {}, false
+	}
+	ids := make([]string, 0, 3)
+	addID := func(s string) {
+		if s == "" {
+			return
+		}
+		for _, existing := range ids {
+			if existing == s {
+				return
+			}
+		}
+		ids = append(ids, s)
+	}
+	addID(resolved.canonID)
+	addID(resolved.servedID)
+	addID(trimmed)
+
+	arb := l.memoryArbiter()
+	if arb != nil && arb.AllowModelExecution(resolved.canonID, resolved.pinned) != nil {
+		return func() {}, false
+	}
+
+	l.mu.Lock()
+	if l.closed || l.stoppingCount > 0 {
+		l.mu.Unlock()
+		return func() {}, false
+	}
+	for _, id := range ids {
+		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
+			l.mu.Unlock()
+			return func() {}, false
+		}
+	}
+	if arb = l.memoryArbiter(); arb != nil && arb.AllowModelExecution(resolved.canonID, resolved.pinned) != nil {
+		l.mu.Unlock()
+		return func() {}, false
+	}
+	l.acquirePrefetchPreemptionLocked()
+	if l.activity == nil {
+		l.activity = make(map[string]*modelActivity)
+	}
+	for _, id := range ids {
+		act := l.activity[id]
+		if act == nil {
+			act = &modelActivity{}
+			l.activity[id] = act
+		}
+		act.activeLeases++
+	}
+	l.mu.Unlock()
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			l.mu.Lock()
+			handoff := func() leaseIdleHandoff {
+				defer l.mu.Unlock()
+				return l.releaseLeasesLocked(ids, true)
+			}()
+			l.dispatchIdleHandoff(handoff)
+		})
+	}
+	return release, true
 }
 
 func (l *Library) admitModelLoadForAction(

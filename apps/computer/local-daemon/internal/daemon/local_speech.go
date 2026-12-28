@@ -394,6 +394,9 @@ func (d *Daemon) handleLocalAsrTranscribeCommand(ctx context.Context, stream tra
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && !expiresAt.After(time.Now()) {
 			return nil
 		}
+		if arbCode, retryable, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+			return sendFailed(arbCode, localmodels.MemoryArbiterSafeMessage(arbCode), retryable)
+		}
 		var speechErr *localmodels.SpeechTranscribeError
 		if errors.As(err, &speechErr) {
 			return sendFailed(speechErr.Code, speechErr.Message, speechErr.Retryable)

@@ -317,6 +317,9 @@ func (d *Daemon) handleLocalTtsSynthesizeCommand(ctx context.Context, stream tra
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && !expiresAt.After(time.Now()) {
 			return nil
 		}
+		if arbCode, retryable, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+			return sendFailed(arbCode, localmodels.MemoryArbiterSafeMessage(arbCode), retryable)
+		}
 		var ttsErr *localmodels.TtsSynthesizeError
 		if errors.As(err, &ttsErr) {
 			return sendFailed(ttsErr.Code, ttsErr.Message, ttsErr.Retryable)
@@ -560,6 +563,9 @@ func (d *Daemon) handleLocalTtsStreamCommand(parentCtx, streamCtx context.Contex
 		}
 		if sendErr != nil {
 			return sendErr
+		}
+		if arbCode, retryable, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+			return sendFailed(arbCode, localmodels.MemoryArbiterSafeMessage(arbCode), retryable)
 		}
 		var ttsErr *localmodels.TtsSynthesizeError
 		if errors.As(err, &ttsErr) {

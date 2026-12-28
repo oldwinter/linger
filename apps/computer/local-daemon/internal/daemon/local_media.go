@@ -1060,12 +1060,7 @@ func (s *LocalMediaService) OCR(ctx context.Context, rawPayload json.RawMessage)
 		Model:      strings.TrimSpace(body.Model),
 	})
 	if err != nil {
-		_, code := classifyLocalMediaError(err)
-		msg := err.Error()
-		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
-			code = arbCode
-			msg = localmodels.MemoryArbiterSafeMessage(arbCode)
-		}
+		_, code, msg := safeLocalMediaError(err)
 		return nil, &multimodal.ManagerActionError{
 			Code:    code,
 			Message: msg,
@@ -1383,8 +1378,8 @@ func (s *LocalMediaService) handleGenerateImage(w http.ResponseWriter, r *http.R
 
 	res, err := s.mflux.Generate(r.Context(), req)
 	if err != nil {
-		status, code := classifyLocalMediaError(err)
-		writeLocalMediaError(w, status, code, err.Error())
+		status, code, msg := safeLocalMediaError(err)
+		writeLocalMediaError(w, status, code, msg)
 		return
 	}
 
@@ -1445,13 +1440,7 @@ func (s *LocalMediaService) handleOCR(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.onnx.OCR(r.Context(), req)
 	if err != nil {
-		status, code := classifyLocalMediaError(err)
-		msg := err.Error()
-		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
-			status = http.StatusServiceUnavailable
-			code = arbCode
-			msg = localmodels.MemoryArbiterSafeMessage(arbCode)
-		}
+		status, code, msg := safeLocalMediaError(err)
 		writeLocalMediaError(w, status, code, msg)
 		return
 	}
@@ -1645,8 +1634,8 @@ func (s *LocalMediaService) handleGenerateVideo(w http.ResponseWriter, r *http.R
 	// synchronously BEFORE queueing or unloading any resident LLM.
 	normalized, preset, err := s.wanVideo.Preflight(req)
 	if err != nil {
-		status, code := classifyLocalMediaError(err)
-		writeLocalMediaError(w, status, code, err.Error())
+		status, code, msg := safeLocalMediaError(err)
+		writeLocalMediaError(w, status, code, msg)
 		return
 	}
 
@@ -1713,10 +1702,11 @@ func (s *LocalMediaService) runAsyncVideoJob(requestID string, req multimodal.Vi
 
 	res, err := s.wanVideo.Generate(s.serviceCtx, req)
 	if err != nil {
+		_, _, safeMsg := safeLocalMediaError(err)
 		s.mu.Lock()
 		if rec, ok := s.jobs[requestID]; ok {
 			rec.Status = "failed"
-			rec.Error = err.Error()
+			rec.Error = safeMsg
 			rec.DurationMs = max(int64(0), s.now().UTC().Sub(startedAt).Milliseconds())
 			s.jobs[requestID] = rec
 		}
@@ -2070,6 +2060,25 @@ func parseGenerateImageHTTPRequest(w http.ResponseWriter, r *http.Request) (mult
 		ReferenceImageBytes: refBytes,
 		DisallowSoftYield:   body.DisallowSoftYield,
 	}, nil
+}
+
+func safeLocalMediaError(err error) (int, string, string) {
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		return http.StatusServiceUnavailable, arbCode, localmodels.MemoryArbiterSafeMessage(arbCode)
+	}
+	status, code := classifyLocalMediaError(err)
+	switch {
+	case errors.Is(err, multimodal.ErrExceedsMemoryBudget):
+		return status, code, "Requested local media workload exceeds available unified memory budget."
+	case errors.Is(err, multimodal.ErrSoftYieldDisallowed):
+		return status, code, "Local media workload requires unloading an active local model, which is disallowed by this request."
+	case errors.Is(err, multimodal.ErrSoftYieldFailed):
+		return status, code, "Local media workload is temporarily unavailable while freeing unified memory; retry shortly."
+	case errors.Is(err, multimodal.ErrArbiterClosed):
+		return http.StatusServiceUnavailable, "LOCAL_MEDIA_UNAVAILABLE", "Local media service is shutting down."
+	default:
+		return status, code, err.Error()
+	}
 }
 
 func classifyLocalMediaError(err error) (int, string) {

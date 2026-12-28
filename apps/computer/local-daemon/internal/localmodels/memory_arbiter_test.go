@@ -140,6 +140,7 @@ type fakeArbiterBackend struct {
 	loadCalls   atomic.Int32
 	unloadCalls atomic.Int32
 	loadHook    func(ctx context.Context, modelID string) error
+	unloadHook  func(ctx context.Context, modelID string) error
 }
 
 func (b *fakeArbiterBackend) Name() string { return b.name }
@@ -184,8 +185,13 @@ func (b *fakeArbiterBackend) LoadModel(ctx context.Context, modelID string) erro
 	return nil
 }
 
-func (b *fakeArbiterBackend) UnloadModel(_ context.Context, modelID string) error {
+func (b *fakeArbiterBackend) UnloadModel(ctx context.Context, modelID string) error {
 	b.unloadCalls.Add(1)
+	if b.unloadHook != nil {
+		if err := b.unloadHook(ctx, modelID); err != nil {
+			return err
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for i := range b.models {
@@ -726,5 +732,372 @@ func TestMemoryArbiterPanicSafeBackendLoadReleasesGrant(t *testing.T) {
 	}
 	if active := arb.activeGrants.Load(); active != 0 {
 		t.Fatalf("active arbiter grants after panic = %d, want 0", active)
+	}
+}
+
+func TestP1_2_LibraryAuxiliaryEmbeddingLeaseBlocksUnloadAndRespectsExclusiveLease(t *testing.T) {
+	t.Parallel()
+
+	var unloadCalls atomic.Int32
+	var activeLeases atomic.Int32
+	var unloadWhileActive atomic.Int32
+
+	backend := &fakeArbiterBackend{
+		name: EngineOMLX,
+		models: []wire.LocalModel{{
+			ID:          "chat-8b",
+			Name:        "Chat 8B",
+			PiModel:     "localmodels-omlx/chat-8b",
+			State:       "loaded",
+			Engine:      EngineOMLX,
+			MemoryBytes: 4 << 30,
+			Endpoint:    &wire.LocalModelEndpoint{BaseURL: "http://127.0.0.1:18011/v1"},
+		}},
+		embeddings: []OMLXEmbeddingModel{{
+			ID:          "team--heavy-embedding",
+			ServedModel: "team/heavy-embedding",
+			BaseURL:     "http://127.0.0.1:18011/v1",
+			State:       "loaded",
+			VRAMBytes:   2 << 30,
+		}},
+		pinnedIDs: map[string]bool{},
+	}
+	backend.unloadHook = func(_ context.Context, _ string) error {
+		if activeLeases.Load() > 0 {
+			unloadWhileActive.Add(1)
+		}
+		unloadCalls.Add(1)
+		return nil
+	}
+
+	arb := newFakeArbiterGuard()
+	lib := New(Options{
+		StateDirectory: t.TempDir(),
+		Backends:       []LocalModelBackend{backend},
+		Publish:        (&recorder{}).publish,
+		RuntimeChanged: (&recorder{}).runtimeChanged,
+		MemoryArbiter:  arb,
+		IdleUnloadTTL:  -1,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	// 1. Acquire auxiliary use lease via AcquireUseChecked("omlx-embed:...")
+	// and verify unload is blocked on BOTH canonical ID and served model ID.
+	leasedKey, release1, ok := lib.AcquireUseChecked("omlx-embed:team--heavy-embedding")
+	if !ok || leasedKey != "omlx-embed:team--heavy-embedding" {
+		t.Fatalf("AcquireUseChecked(omlx-embed:...) = (%q, %v), want ok=true", leasedKey, ok)
+	}
+	activeLeases.Add(1)
+
+	refusal, handled := lib.Act(context.Background(), Action{Name: ActionUnload, Model: "team--heavy-embedding"}, time.Now().Add(5*time.Second))
+	if !handled || refusal == nil || refusal.Code != CodeModelBusy {
+		release1()
+		t.Fatalf("Act(Unload canonID) while auxiliary lease held = (%v, %+v), want MODEL_BUSY", handled, refusal)
+	}
+	refusal2, handled2 := lib.Act(context.Background(), Action{Name: ActionUnload, Model: "team/heavy-embedding"}, time.Now().Add(5*time.Second))
+	if !handled2 || refusal2 == nil || refusal2.Code != CodeModelBusy {
+		release1()
+		t.Fatalf("Act(Unload servedID) while auxiliary lease held = (%v, %+v), want MODEL_BUSY", handled2, refusal2)
+	}
+	if unloadCalls.Load() != 0 {
+		release1()
+		t.Fatalf("unloadCalls = %d while auxiliary lease held, want 0", unloadCalls.Load())
+	}
+
+	// Verify panic-safe defer release + double-release idempotency.
+	release2, ok2 := lib.AcquireAuxiliaryUseChecked("team--heavy-embedding")
+	if !ok2 {
+		release1()
+		t.Fatal("second concurrent AcquireAuxiliaryUseChecked failed")
+	}
+	activeLeases.Add(1)
+	func() {
+		defer func() { _ = recover() }()
+		defer func() {
+			activeLeases.Add(-1)
+			release2()
+			release2() // idempotent second call
+		}()
+		panic("simulated embedding handler panic")
+	}()
+
+	// Still blocked while release1 is held!
+	refusal3, handled3 := lib.Act(context.Background(), Action{Name: ActionUnload, Model: "team--heavy-embedding"}, time.Now().Add(5*time.Second))
+	if !handled3 || refusal3 == nil || refusal3.Code != CodeModelBusy {
+		release1()
+		t.Fatalf("Act(Unload) with 1 remaining auxiliary lease = (%v, %+v), want MODEL_BUSY", handled3, refusal3)
+	}
+
+	// Release final lease -> unload now succeeds!
+	activeLeases.Add(-1)
+	release1()
+	refusal4, handled4 := lib.Act(context.Background(), Action{Name: ActionUnload, Model: "team--heavy-embedding"}, time.Now().Add(5*time.Second))
+	if !handled4 || refusal4 != nil {
+		t.Fatalf("Act(Unload) after all auxiliary leases released = (%v, %+v), want nil refusal", handled4, refusal4)
+	}
+	if unloadCalls.Load() != 1 {
+		t.Fatalf("unloadCalls after release = %d, want 1", unloadCalls.Load())
+	}
+
+	// 2. Active ExclusiveLease blocks new auxiliary embedding leases.
+	backend.mu.Lock()
+	backend.embeddings[0].State = "loaded"
+	backend.mu.Unlock()
+	arb.setExclusive(true)
+	if _, ok := lib.AcquireAuxiliaryUseChecked("omlx-embed:team--heavy-embedding"); ok {
+		t.Fatal("AcquireAuxiliaryUseChecked succeeded during ExclusiveLease")
+	}
+	arb.setExclusive(false)
+
+	// 3. Concurrent -race stress: AcquireAuxiliaryUseChecked + ActionUnload + ExclusiveLease toggle.
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for range 40 {
+			backend.mu.Lock()
+			backend.embeddings[0].State = "loaded"
+			backend.mu.Unlock()
+			rel, acquired := lib.AcquireAuxiliaryUseChecked("omlx-embed:team--heavy-embedding")
+			if acquired {
+				activeLeases.Add(1)
+				time.Sleep(time.Millisecond)
+				activeLeases.Add(-1)
+				rel()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 25 {
+			_, _ = lib.Act(context.Background(), Action{Name: ActionUnload, Model: "team--heavy-embedding"}, time.Now().Add(2*time.Second))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 30 {
+			arb.setExclusive(i%2 == 0)
+			time.Sleep(time.Millisecond)
+		}
+		arb.setExclusive(false)
+	}()
+	wg.Wait()
+	if unloadWhileActive.Load() != 0 {
+		t.Fatalf("auxiliary model was unloaded %d times while active use lease was held, want 0", unloadWhileActive.Load())
+	}
+}
+
+func TestP2_1_EstimateModelMemoryBytesResolvesCatalogManifestAndDiskFootprint(t *testing.T) {
+	t.Parallel()
+
+	modelsDir := t.TempDir()
+	// 1. Model with .complete.json manifest (bytes_total = 1.5 GiB).
+	manifestModelDir := filepath.Join(modelsDir, "team", "embed-manifest")
+	if err := os.MkdirAll(manifestModelDir, 0o700); err != nil {
+		t.Fatalf("mkdir manifestModelDir: %v", err)
+	}
+	const wantManifestBytes uint64 = 1_500_000_000
+	if err := os.WriteFile(filepath.Join(manifestModelDir, ".complete.json"), []byte(`{"schema_version":2,"bytes_total":1500000000}`), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	if got := EstimateLocalModelDiskBytes([]string{modelsDir}, "team/embed-manifest"); got != wantManifestBytes {
+		t.Fatalf("EstimateLocalModelDiskBytes(manifest) = %d, want %d", got, wantManifestBytes)
+	}
+
+	// 2. Model with raw .safetensors weight file (no manifest).
+	rawModelDir := filepath.Join(modelsDir, "embed-raw")
+	if err := os.MkdirAll(rawModelDir, 0o700); err != nil {
+		t.Fatalf("mkdir rawModelDir: %v", err)
+	}
+	weightData := make([]byte, 8192)
+	if err := os.WriteFile(filepath.Join(rawModelDir, "model.safetensors"), weightData, 0o600); err != nil {
+		t.Fatalf("write weights: %v", err)
+	}
+	if got := EstimateLocalModelDiskBytes([]string{modelsDir}, "embed-raw"); got != uint64(len(weightData)) {
+		t.Fatalf("EstimateLocalModelDiskBytes(raw weights) = %d, want %d", got, len(weightData))
+	}
+
+	// 3. Traversal and unknown paths fail closed to 0.
+	if got := EstimateLocalModelDiskBytes([]string{modelsDir}, "../escape", "/abs/path", "nonexistent-model"); got != 0 {
+		t.Fatalf("EstimateLocalModelDiskBytes(invalid/missing) = %d, want 0", got)
+	}
+
+	// 4. Library.EstimateModelMemoryBytesForID resolves MinimumMemoryBytes and disk fallback.
+	minMem := uint64(3 << 30)
+	backend := &fakeArbiterBackend{
+		name: EngineOMLX,
+		models: []wire.LocalModel{{
+			ID:                 "embed-catalog-min",
+			Name:               "Embed Catalog Min",
+			PiModel:            "localmodels-omlx/embed-catalog-min",
+			State:              "idle",
+			Engine:             EngineOMLX,
+			MinimumMemoryBytes: &minMem,
+		}},
+		embeddings: []OMLXEmbeddingModel{{
+			ID:          "team--embed-manifest",
+			ServedModel: "team/embed-manifest",
+			State:       "idle",
+		}},
+		pinnedIDs: map[string]bool{},
+	}
+	lib := New(Options{
+		StateDirectory: modelsDir,
+		Backends:       []LocalModelBackend{backend},
+		Publish:        (&recorder{}).publish,
+		RuntimeChanged: (&recorder{}).runtimeChanged,
+		IdleUnloadTTL:  -1,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	if got := lib.EstimateModelMemoryBytesForID("embed-catalog-min"); got != minMem {
+		t.Fatalf("EstimateModelMemoryBytesForID(catalog min) = %d, want %d", got, minMem)
+	}
+	if got := lib.EstimateModelMemoryBytesForID("team--embed-manifest"); got != wantManifestBytes {
+		t.Fatalf("EstimateModelMemoryBytesForID(disk manifest) = %d, want %d", got, wantManifestBytes)
+	}
+}
+
+func TestP2_3_P2_4_ModelSourceArbiterErrorsRetryableAndSanitized(t *testing.T) {
+	t.Parallel()
+
+	secretLeak := "secret-internal-model-70b requested=14500000000 safe_budget=16642998272 active_model=wan2.1-t2v-1.3b /Users/alice/.linger/models"
+
+	cases := []struct {
+		name     string
+		inputErr error
+		wantCode string
+	}{
+		{
+			name: "ExclusiveLeaseLocalModelLoadError",
+			inputErr: &LocalModelLoadError{
+				Code:      CodeMemoryArbiterExclusiveLeaseActive,
+				ModelID:   "secret-internal-model-70b",
+				Retryable: true,
+				Cause:     errors.New(secretLeak),
+			},
+			wantCode: CodeMemoryArbiterExclusiveLeaseActive,
+		},
+		{
+			name: "InsufficientHeadroomWithoutRetryableFlagSet",
+			inputErr: &LocalModelLoadError{
+				Code:      CodeMemoryArbiterInsufficientHeadroom,
+				ModelID:   "secret-internal-model-70b",
+				Retryable: false,
+				Cause:     errors.New(secretLeak),
+			},
+			wantCode: CodeMemoryArbiterInsufficientHeadroom,
+		},
+		{
+			name: "DirectArbiterCarrierError",
+			inputErr: &fakeArbiterError{
+				code:      CodeMemoryArbiterInsufficientHeadroom,
+				retryable: true,
+				msg:       secretLeak,
+			},
+			wantCode: CodeMemoryArbiterInsufficientHeadroom,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mapped := mapLocalLoadError(tc.inputErr)
+			var msErr *ModelSourceError
+			if !errors.As(mapped, &msErr) {
+				t.Fatalf("mapLocalLoadError returned %T, want *ModelSourceError", mapped)
+			}
+			if !msErr.Retryable {
+				t.Fatalf("ModelSourceError.Retryable = false, want true (err=%+v)", msErr)
+			}
+			if msErr.Code != tc.wantCode {
+				t.Fatalf("ModelSourceError.Code = %q, want %q", msErr.Code, tc.wantCode)
+			}
+			wantSafe := MemoryArbiterSafeMessage(tc.wantCode)
+			if msErr.Message != wantSafe {
+				t.Fatalf("ModelSourceError.Message = %q, want %q", msErr.Message, wantSafe)
+			}
+			for _, forbidden := range []string{"secret-internal-model-70b", "14500000000", "16642998272", "wan2.1", "/Users/alice"} {
+				if strings.Contains(msErr.Message, forbidden) || strings.Contains(tc.inputErr.Error(), forbidden) && errors.As(tc.inputErr, new(*LocalModelLoadError)) {
+					t.Fatalf("error leaked internal token %q: msErr=%q input=%q", forbidden, msErr.Message, tc.inputErr.Error())
+				}
+			}
+			// IsMemoryArbiterError must also recognize *ModelSourceError directly.
+			if code, retryable, ok := IsMemoryArbiterError(msErr); !ok || code != tc.wantCode || !retryable {
+				t.Fatalf("IsMemoryArbiterError(msErr) = (%q, %v, %v), want (%q, true, true)", code, retryable, ok, tc.wantCode)
+			}
+		})
+	}
+
+	// End-to-end ModelSource.Apply(local) when Library's MemoryArbiter denies load.
+	stateDir := t.TempDir()
+	backend := &fakeArbiterBackend{
+		name: EngineOMLX,
+		models: []wire.LocalModel{{
+			ID:          "secret-internal-model-70b",
+			Name:        "Secret Internal Model 70B",
+			PiModel:     "localmodels-omlx/secret-internal-model-70b",
+			State:       "idle",
+			Engine:      EngineOMLX,
+			MemoryBytes: 8 << 30,
+		}},
+		pinnedIDs: map[string]bool{},
+	}
+	arb := newFakeArbiterGuard()
+	arb.mu.Lock()
+	arb.admitErr = &fakeArbiterError{
+		code:      CodeMemoryArbiterExclusiveLeaseActive,
+		retryable: true,
+		msg:       secretLeak,
+	}
+	arb.mu.Unlock()
+	lib := New(Options{
+		StateDirectory: stateDir,
+		Backends:       []LocalModelBackend{backend},
+		Publish:        (&recorder{}).publish,
+		RuntimeChanged: (&recorder{}).runtimeChanged,
+		MemoryArbiter:  arb,
+		IdleUnloadTTL:  -1,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	ms := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		Library:        lib,
+	})
+	t.Cleanup(ms.Close)
+
+	_, applyErr := ms.Apply(context.Background(), ModelSourceApply{
+		Mode:         "local",
+		LocalModelID: "secret-internal-model-70b",
+	})
+	var msErr *ModelSourceError
+	if !errors.As(applyErr, &msErr) {
+		t.Fatalf("ModelSource.Apply err = %v (%T), want *ModelSourceError", applyErr, applyErr)
+	}
+	if !msErr.Retryable || msErr.Code != CodeMemoryArbiterExclusiveLeaseActive {
+		t.Fatalf("ModelSource.Apply err = %+v, want retryable %s", msErr, CodeMemoryArbiterExclusiveLeaseActive)
+	}
+	if msErr.Message != MemoryArbiterSafeMessage(CodeMemoryArbiterExclusiveLeaseActive) {
+		t.Fatalf("ModelSource.Apply message = %q, want safe message", msErr.Message)
+	}
+	if strings.Contains(msErr.Message, "secret-internal-model-70b") || strings.Contains(msErr.Message, "14500000000") || strings.Contains(msErr.Message, "wan2.1") {
+		t.Fatalf("ModelSource.Apply leaked internal details: %q", msErr.Message)
+	}
+
+	// Verify unavailableSnapshotError sanitizes arbiter refusal codes as well.
+	unavailErr := unavailableSnapshotError(wire.LocalModelsSnapshot{
+		Available: false,
+		Reason: &wire.LocalModelsUnavailableReason{
+			Code:   CodeMemoryArbiterInsufficientHeadroom,
+			Detail: secretLeak,
+		},
+	})
+	msErr = nil
+	if !errors.As(unavailErr, &msErr) || !msErr.Retryable || msErr.Code != CodeMemoryArbiterInsufficientHeadroom || msErr.Message != MemoryArbiterSafeMessage(CodeMemoryArbiterInsufficientHeadroom) {
+		t.Fatalf("unavailableSnapshotError = %+v, want retryable sanitized %s", msErr, CodeMemoryArbiterInsufficientHeadroom)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/daemon"
@@ -35,6 +36,12 @@ type localModelsCatalogAdapter struct {
 	tts            unifiedgateway.TTSProvider
 	images         unifiedgateway.ImageProvider
 	localMedia     *daemon.LocalMediaService
+
+	// auxMu protects fallback active-use leases and unload barriers when an
+	// auxiliary oMLX embedding model is served outside Library's backend list.
+	auxMu        sync.Mutex
+	auxLeases    map[string]int
+	auxUnloading map[string]int
 }
 
 func (a *localModelsCatalogAdapter) ListModels(_ context.Context) []unifiedgateway.ModelInfo {
@@ -272,6 +279,84 @@ func refreshOMLXCatalogSnapshot(ctx context.Context, b *localmodels.OMLXBackend)
 	_, _, _ = b.Snapshot(refreshCtx, time.Now())
 }
 
+func (a *localModelsCatalogAdapter) resolveOMLXEmbeddingFootprint(
+	em localmodels.OMLXEmbeddingModel,
+	canonID, served string,
+) uint64 {
+	est := localmodels.EstimateEmbeddingMemoryBytes(em)
+	if a.library != nil {
+		if libEst := a.library.EstimateModelMemoryBytesForID(canonID); libEst > est {
+			est = libEst
+		}
+		if served != "" && served != canonID {
+			if libEst := a.library.EstimateModelMemoryBytesForID(served); libEst > est {
+				est = libEst
+			}
+		}
+	}
+	if est == 0 {
+		var dirs []string
+		if strings.TrimSpace(a.localModelsDir) != "" {
+			dirs = append(dirs, strings.TrimSpace(a.localModelsDir))
+		}
+		if a.library != nil {
+			if snap := a.library.Snapshot(); snap != nil && snap.Host != nil && strings.TrimSpace(snap.Host.ModelsDir) != "" {
+				dirs = append(dirs, strings.TrimSpace(snap.Host.ModelsDir))
+			}
+		}
+		if diskBytes := localmodels.EstimateLocalModelDiskBytes(dirs, served, canonID); diskBytes > est {
+			est = diskBytes
+		}
+	}
+	if est == 0 && strings.EqualFold(strings.TrimSpace(em.State), "loaded") {
+		// Already-loaded auxiliary model (for example discovered via
+		// omlx-runtime.json fallback without size fields): match
+		// Library.LoadedAuxiliaryModels conservative non-zero footprint.
+		est = localmodels.DefaultAuxiliaryModelFallbackBytes
+	}
+	return est
+}
+
+func (a *localModelsCatalogAdapter) auxEmbeddingKeys(b *localmodels.OMLXBackend, embedID string) (keys []string, loaded bool, pinned bool) {
+	trimmed := strings.TrimSpace(embedID)
+	if trimmed == "" {
+		return nil, false, false
+	}
+	addKey := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if !slices.Contains(keys, s) {
+			keys = append(keys, s)
+		}
+	}
+	if b != nil {
+		if em, ok := a.resolveOMLXEmbedding(b, trimmed); ok {
+			canon := strings.TrimSpace(em.ID)
+			served := strings.TrimSpace(em.ServedModel)
+			if canon == "" {
+				canon = localmodels.NormalizeOMLXModelID(served)
+			}
+			if canon == "" {
+				canon = served
+			}
+			addKey(canon)
+			addKey(served)
+			addKey(trimmed)
+			state := strings.TrimSpace(em.State)
+			loaded = state == "" || state == "loaded"
+			pinned = b.IsModelPinned(canon) || (served != "" && b.IsModelPinned(served))
+			return keys, loaded, pinned
+		}
+	}
+	addKey(trimmed)
+	if a.library != nil {
+		pinned = a.library.IsModelPinned(trimmed)
+	}
+	return keys, true, pinned
+}
+
 func (a *localModelsCatalogAdapter) EnsureLoaded(ctx context.Context, modelID string) error {
 	if a == nil {
 		return nil
@@ -282,17 +367,21 @@ func (a *localModelsCatalogAdapter) EnsureLoaded(ctx context.Context, modelID st
 				served := strings.TrimSpace(em.ServedModel)
 				canonID := strings.TrimSpace(em.ID)
 				if canonID == "" {
+					canonID = localmodels.NormalizeOMLXModelID(served)
+				}
+				if canonID == "" {
 					canonID = served
 				}
-				estBytes := localmodels.EstimateEmbeddingMemoryBytes(em)
+				estBytes := a.resolveOMLXEmbeddingFootprint(em, canonID, served)
+				pinned := b.IsModelPinned(canonID) || (served != "" && b.IsModelPinned(served))
 				if arb := a.memoryArbiter(); arb != nil {
 					// Direct oMLX embedding loads are explicitly gated through
-					// MemoryArbiter with their real footprint (blocking during
+					// MemoryArbiter with their resolved footprint (blocking during
 					// active ExclusiveLease and enforcing constrained budgets).
 					grant, admErr := arb.AdmitModelLoad(ctx, localmodels.MemoryAdmissionRequest{
 						ModelID:        canonID,
 						EstimatedBytes: estBytes,
-						Pinned:         false,
+						Pinned:         pinned,
 					})
 					if admErr != nil {
 						return mapArbiterGatewayError(admErr)
@@ -300,7 +389,7 @@ func (a *localModelsCatalogAdapter) EnsureLoaded(ctx context.Context, modelID st
 					defer grant.Release()
 				}
 				if err := b.LoadModel(ctx, served); err != nil {
-					return err
+					return mapArbiterGatewayError(err)
 				}
 				refreshOMLXCatalogSnapshot(ctx, b)
 				return nil
@@ -320,22 +409,82 @@ func (a *localModelsCatalogAdapter) AcquireLease(piModel string) (func(), bool) 
 	if a == nil {
 		return func() {}, false
 	}
-	// Embedding models on oMLX sit outside Library's Pi lease table; still
-	// enforce MemoryArbiter execution rights uniformly (blocking during an
-	// active or pending ExclusiveLease).
+	// Embedding models on oMLX sit outside Library's Pi chat lease table;
+	// hold a real reference-counted auxiliary use lease across the full
+	// request so MemoryArbiter / UnloadModel cannot evict the model mid-request,
+	// while enforcing MemoryArbiter execution rights during ExclusiveLease.
 	if strings.HasPrefix(piModel, "omlx-embed:") {
 		embedID := strings.TrimSpace(strings.TrimPrefix(piModel, "omlx-embed:"))
+		if embedID == "" {
+			return func() {}, false
+		}
+		var b *localmodels.OMLXBackend
+		if a.omlxBackend != nil {
+			b = a.omlxBackend()
+		}
+		keys, loaded, pinned := a.auxEmbeddingKeys(b, embedID)
+		if !loaded {
+			return func() {}, false
+		}
 		if arb := a.memoryArbiter(); arb != nil {
-			if arb.AllowModelExecution(embedID, false) != nil {
+			if arb.AllowModelExecution(embedID, pinned) != nil {
 				return func() {}, false
 			}
+		}
+		if a.library != nil && a.library.HasAuxiliaryModel(embedID) {
+			libRelease, ok := a.library.AcquireAuxiliaryUseChecked(embedID)
+			if !ok {
+				return func() {}, false
+			}
+			if arb := a.memoryArbiter(); arb != nil {
+				if arb.AllowModelExecution(embedID, pinned) != nil {
+					libRelease()
+					return func() {}, false
+				}
+			}
+			return libRelease, true
 		}
 		if a.library != nil {
 			if a.library.CheckModelExecutionAllowed(embedID) != nil {
 				return func() {}, false
 			}
 		}
-		return func() {}, true
+		a.auxMu.Lock()
+		for _, k := range keys {
+			if a.auxUnloading[k] > 0 {
+				a.auxMu.Unlock()
+				return func() {}, false
+			}
+		}
+		if arb := a.memoryArbiter(); arb != nil {
+			if arb.AllowModelExecution(embedID, pinned) != nil {
+				a.auxMu.Unlock()
+				return func() {}, false
+			}
+		}
+		if a.auxLeases == nil {
+			a.auxLeases = make(map[string]int, len(keys))
+		}
+		for _, k := range keys {
+			a.auxLeases[k]++
+		}
+		a.auxMu.Unlock()
+
+		var once sync.Once
+		release := func() {
+			once.Do(func() {
+				a.auxMu.Lock()
+				for _, k := range keys {
+					if a.auxLeases[k] > 1 {
+						a.auxLeases[k]--
+					} else {
+						delete(a.auxLeases, k)
+					}
+				}
+				a.auxMu.Unlock()
+			})
+		}
+		return release, true
 	}
 	if a.library == nil {
 		return func() {}, false
@@ -352,9 +501,63 @@ func (a *localModelsCatalogAdapter) UnloadModel(ctx context.Context, modelID str
 	if a == nil {
 		return errors.New("local model library is unavailable")
 	}
+	if a.library != nil && a.library.HasAuxiliaryModel(modelID) {
+		deadline := time.Now().Add(45 * time.Second)
+		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+			deadline = d
+		}
+		refusal, answered := a.library.Act(ctx, localmodels.Action{
+			Name:  localmodels.ActionUnload,
+			Model: modelID,
+		}, deadline)
+		if !answered {
+			return &unifiedgateway.GatewayError{
+				Code:    "UNLOAD_TIMEOUT",
+				Message: "Timed out waiting for local model unload.",
+				Status:  http.StatusGatewayTimeout,
+			}
+		}
+		if refusal != nil {
+			return mapLibraryRefusalError(refusal)
+		}
+		if a.omlxBackend != nil {
+			refreshOMLXCatalogSnapshot(ctx, a.omlxBackend())
+		}
+		return nil
+	}
 	if a.omlxBackend != nil {
 		if b := a.omlxBackend(); b != nil {
 			if served, ok := a.resolveOMLXEmbeddingServed(b, modelID); ok {
+				keys, _, _ := a.auxEmbeddingKeys(b, modelID)
+				a.auxMu.Lock()
+				for _, k := range keys {
+					if a.auxLeases[k] > 0 || a.auxUnloading[k] > 0 {
+						a.auxMu.Unlock()
+						return &unifiedgateway.GatewayError{
+							Code:    localmodels.CodeModelBusy,
+							Message: "Model has active inference requests or an unload in progress.",
+							Status:  http.StatusConflict,
+						}
+					}
+				}
+				if a.auxUnloading == nil {
+					a.auxUnloading = make(map[string]int, len(keys))
+				}
+				for _, k := range keys {
+					a.auxUnloading[k]++
+				}
+				a.auxMu.Unlock()
+				defer func() {
+					a.auxMu.Lock()
+					for _, k := range keys {
+						if a.auxUnloading[k] > 1 {
+							a.auxUnloading[k]--
+						} else {
+							delete(a.auxUnloading, k)
+						}
+					}
+					a.auxMu.Unlock()
+				}()
 				if err := b.UnloadModel(ctx, served); err != nil {
 					return err
 				}
@@ -375,10 +578,14 @@ func (a *localModelsCatalogAdapter) UnloadModel(ctx context.Context, modelID str
 		Model: modelID,
 	}, deadline)
 	if !answered {
-		return errors.New("timed out waiting for local model unload")
+		return &unifiedgateway.GatewayError{
+			Code:    "UNLOAD_TIMEOUT",
+			Message: "Timed out waiting for local model unload.",
+			Status:  http.StatusGatewayTimeout,
+		}
 	}
 	if refusal != nil {
-		return fmt.Errorf("%s: %s", refusal.Code, refusal.Detail)
+		return mapLibraryRefusalError(refusal)
 	}
 	return nil
 }
@@ -730,8 +937,22 @@ func (a *speechGatewayAdapter) Transcribe(ctx context.Context, req unifiedgatewa
 		AudioWavBase64: base64.StdEncoding.EncodeToString(req.Audio),
 	})
 	if err != nil {
+		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+			return unifiedgateway.SpeechTranscribeOutput{}, &unifiedgateway.GatewayError{
+				Code:    strings.ToLower(arbCode),
+				Message: localmodels.MemoryArbiterSafeMessage(arbCode),
+				Status:  http.StatusServiceUnavailable,
+			}
+		}
 		var spErr *localmodels.SpeechTranscribeError
 		if errors.As(err, &spErr) {
+			if localmodels.IsMemoryArbiterRefusalCode(spErr.Code) {
+				return unifiedgateway.SpeechTranscribeOutput{}, &unifiedgateway.GatewayError{
+					Code:    strings.ToLower(strings.TrimSpace(spErr.Code)),
+					Message: localmodels.MemoryArbiterSafeMessage(spErr.Code),
+					Status:  http.StatusServiceUnavailable,
+				}
+			}
 			status := http.StatusBadGateway
 			if spErr.Code == "INVALID_AUDIO" || spErr.Code == "MODEL_UNKNOWN" {
 				status = http.StatusBadRequest
@@ -779,6 +1000,20 @@ func (a *speechGatewayAdapter) LoadModel(ctx context.Context, modelID string) er
 		return errors.New("timed out waiting for speech model load")
 	}
 	if refusal != nil {
+		if localmodels.IsMemoryArbiterRefusalCode(refusal.Code) {
+			return &unifiedgateway.GatewayError{
+				Code:    strings.ToUpper(strings.TrimSpace(refusal.Code)),
+				Message: localmodels.MemoryArbiterSafeMessage(refusal.Code),
+				Status:  http.StatusServiceUnavailable,
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(refusal.Code), "MEMORY_INSUFFICIENT") {
+			return &unifiedgateway.GatewayError{
+				Code:    "MEMORY_INSUFFICIENT",
+				Message: localmodels.MemoryArbiterSafeMessage(localmodels.CodeMemoryArbiterInsufficientHeadroom),
+				Status:  http.StatusServiceUnavailable,
+			}
+		}
 		return fmt.Errorf("%s: %s", refusal.Code, refusal.Detail)
 	}
 	return nil
@@ -941,6 +1176,20 @@ func (a *ttsGatewayAdapter) LoadModel(ctx context.Context, modelID string) error
 		return errors.New("timed out waiting for TTS model load")
 	}
 	if refusal != nil {
+		if localmodels.IsMemoryArbiterRefusalCode(refusal.Code) {
+			return &unifiedgateway.GatewayError{
+				Code:    strings.ToUpper(strings.TrimSpace(refusal.Code)),
+				Message: localmodels.MemoryArbiterSafeMessage(refusal.Code),
+				Status:  http.StatusServiceUnavailable,
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(refusal.Code), "MEMORY_INSUFFICIENT") {
+			return &unifiedgateway.GatewayError{
+				Code:    "MEMORY_INSUFFICIENT",
+				Message: localmodels.MemoryArbiterSafeMessage(localmodels.CodeMemoryArbiterInsufficientHeadroom),
+				Status:  http.StatusServiceUnavailable,
+			}
+		}
 		return fmt.Errorf("%s: %s", refusal.Code, refusal.Detail)
 	}
 	return nil
@@ -967,8 +1216,22 @@ func (a *ttsGatewayAdapter) UnloadModel(ctx context.Context, _ string) error {
 }
 
 func mapTtsGatewayErr(err error) error {
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		return &unifiedgateway.GatewayError{
+			Code:    strings.ToLower(arbCode),
+			Message: localmodels.MemoryArbiterSafeMessage(arbCode),
+			Status:  http.StatusServiceUnavailable,
+		}
+	}
 	var ttsErr *localmodels.TtsSynthesizeError
 	if errors.As(err, &ttsErr) {
+		if localmodels.IsMemoryArbiterRefusalCode(ttsErr.Code) {
+			return &unifiedgateway.GatewayError{
+				Code:    strings.ToLower(strings.TrimSpace(ttsErr.Code)),
+				Message: localmodels.MemoryArbiterSafeMessage(ttsErr.Code),
+				Status:  http.StatusServiceUnavailable,
+			}
+		}
 		status := http.StatusBadGateway
 		if ttsErr.Code == "INVALID_INPUT" || ttsErr.Code == "MODEL_UNKNOWN" || ttsErr.Code == "VOICE_UNKNOWN" {
 			status = http.StatusBadRequest
@@ -1183,6 +1446,13 @@ func (a *imageGatewayAdapter) GenerateImages(ctx context.Context, req unifiedgat
 }
 
 func mapImageGatewayErr(err error) error {
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		return &unifiedgateway.GatewayError{
+			Code:    strings.ToLower(arbCode),
+			Message: localmodels.MemoryArbiterSafeMessage(arbCode),
+			Status:  http.StatusServiceUnavailable,
+		}
+	}
 	switch {
 	case errors.Is(err, multimodal.ErrMFluxNotInstalled):
 		return &unifiedgateway.GatewayError{

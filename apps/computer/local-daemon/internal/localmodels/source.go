@@ -1327,6 +1327,14 @@ func loadLocalModelOneShotLocked(ctx context.Context, session *Library, modelID 
 	doc := lastJSONDocument(stdout)
 	if event, ok := parseEvent(doc); ok && event.Event == "error" {
 		refusal := event.refusal()
+		if IsMemoryArbiterRefusalCode(refusal.Code) {
+			code := strings.ToUpper(strings.TrimSpace(refusal.Code))
+			return &ModelSourceError{
+				Code:      code,
+				Message:   MemoryArbiterSafeMessage(code),
+				Retryable: true,
+			}
+		}
 		return &ModelSourceError{
 			Code:      refusal.Code,
 			Message:   sanitizeModelSourceMessage(refusal.Detail, "Could not load the local model on this Computer.", ""),
@@ -1340,12 +1348,19 @@ func loadLocalModelOneShotLocked(ctx context.Context, session *Library, modelID 
 }
 
 func mapLocalLoadError(err error) error {
+	if arbCode, retryable, isArb := IsMemoryArbiterError(err); isArb {
+		return &ModelSourceError{
+			Code:      arbCode,
+			Message:   MemoryArbiterSafeMessage(arbCode),
+			Retryable: retryable,
+		}
+	}
 	var loadErr *LocalModelLoadError
 	if errors.As(err, &loadErr) {
 		return &ModelSourceError{
 			Code:      loadErr.Code,
 			Message:   loadErr.Error(),
-			Retryable: loadErr.Code == CodeLoadTimeout,
+			Retryable: loadErr.Retryable || loadErr.Code == CodeLoadTimeout,
 		}
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -1363,6 +1378,14 @@ func unavailableSnapshotError(snapshot wire.LocalModelsSnapshot) error {
 		}
 		if snapshot.Reason.Detail != "" {
 			detail = snapshot.Reason.Detail
+		}
+	}
+	if IsMemoryArbiterRefusalCode(code) {
+		norm := strings.ToUpper(strings.TrimSpace(code))
+		return &ModelSourceError{
+			Code:      norm,
+			Message:   MemoryArbiterSafeMessage(norm),
+			Retryable: true,
 		}
 	}
 	return &ModelSourceError{Code: code, Message: detail, Retryable: code == CodeToolFailed}

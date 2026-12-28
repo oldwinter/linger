@@ -6232,6 +6232,9 @@ func (e *LocalModelLoadError) Error() string {
 	if e.Code == airgap.ErrorCodeCloudModelBlocked {
 		return "Air-Gapped Mode is active: remote Kit endpoints are blocked. Switch to a local loopback model to continue."
 	}
+	if IsMemoryArbiterRefusalCode(e.Code) {
+		return MemoryArbiterSafeMessage(e.Code)
+	}
 	if e.Code == CodeModelNotDownloaded {
 		return fmt.Sprintf("local model %s is not downloaded on this Computer", e.ModelID)
 	}

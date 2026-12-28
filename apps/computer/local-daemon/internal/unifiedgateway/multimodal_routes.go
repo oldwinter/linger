@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
 
 const (
@@ -124,6 +126,11 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 		if errors.As(prepErr, &rErr) {
 			writeProtocolError(cw, protoOpenAIChat, rErr.Status, rErr.ErrType, rErr.Code, rErr.Message)
 			s.recordRequestMetric(started, "embeddings", rErr.MetricTarget, boundary, rErr.Status, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
+		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(prepErr); isArb {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(arbCode), localmodels.MemoryArbiterSafeMessage(arbCode))
+			s.recordRequestMetric(started, "embeddings", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
 		if isClientCancelled(r.Context(), cw) {
@@ -541,13 +548,25 @@ func (s *Service) writeTTSError(
 		s.recordRequestMetric(started, "audio_speech", modelID, boundary, 499, ttftMs, 0, 0, reqBytes, cw.written, "cancelled")
 		return
 	}
-	var gErr *GatewayError
-	if errors.As(err, &gErr) && gErr.Status >= 400 && gErr.Status < 600 {
-		writeProtocolError(cw, protoOpenAIChat, gErr.Status, gatewayErrorType(gErr.Status), gErr.Code, gErr.Message)
-		s.recordRequestMetric(started, "audio_speech", modelID, boundary, gErr.Status, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(arbCode), localmodels.MemoryArbiterSafeMessage(arbCode))
+		s.recordRequestMetric(started, "audio_speech", modelID, boundary, http.StatusServiceUnavailable, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
-	writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "tts_failed", err.Error())
+	var gErr *GatewayError
+	if errors.As(err, &gErr) {
+		if localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(strings.TrimSpace(gErr.Code)), localmodels.MemoryArbiterSafeMessage(gErr.Code))
+			s.recordRequestMetric(started, "audio_speech", modelID, boundary, http.StatusServiceUnavailable, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
+		if gErr.Status >= 400 && gErr.Status < 600 {
+			writeProtocolError(cw, protoOpenAIChat, gErr.Status, gatewayErrorType(gErr.Status), gErr.Code, gErr.Message)
+			s.recordRequestMetric(started, "audio_speech", modelID, boundary, gErr.Status, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
+	}
+	writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "tts_failed", "Local text-to-speech synthesis failed.")
 	s.recordRequestMetric(started, "audio_speech", modelID, boundary, http.StatusBadGateway, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 }
 
@@ -666,11 +685,16 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 			s.recordRequestMetric(started, "audio_transcription", rErr.MetricTarget, boundary, rErr.Status, 0, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
+		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(prepErr); isArb {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(arbCode), localmodels.MemoryArbiterSafeMessage(arbCode))
+			s.recordRequestMetric(started, "audio_transcription", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
 		if r.Context().Err() != nil {
 			s.recordRequestMetric(started, "audio_transcription", "cancelled", boundary, 499, 0, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
-		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "api_error", "speech_unavailable", prepErr.Error())
+		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "api_error", "speech_unavailable", "Local speech transcription engine is temporarily unavailable.")
 		s.recordRequestMetric(started, "audio_transcription", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
@@ -694,11 +718,23 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 			s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, 499, ttftMs, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
-		var gErr *GatewayError
-		if errors.As(transErr, &gErr) && gErr.Status >= 400 && gErr.Status < 600 {
-			writeProtocolError(cw, protoOpenAIChat, gErr.Status, gatewayErrorType(gErr.Status), gErr.Code, gErr.Message)
-			s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, gErr.Status, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(transErr); isArb {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(arbCode), localmodels.MemoryArbiterSafeMessage(arbCode))
+			s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, http.StatusServiceUnavailable, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 			return
+		}
+		var gErr *GatewayError
+		if errors.As(transErr, &gErr) {
+			if localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
+				writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(strings.TrimSpace(gErr.Code)), localmodels.MemoryArbiterSafeMessage(gErr.Code))
+				s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, http.StatusServiceUnavailable, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+				return
+			}
+			if gErr.Status >= 400 && gErr.Status < 600 {
+				writeProtocolError(cw, protoOpenAIChat, gErr.Status, gatewayErrorType(gErr.Status), gErr.Code, gErr.Message)
+				s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, gErr.Status, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+				return
+			}
 		}
 		slog.Warn("unified_gateway.audio_transcription_failed", "model", model.ID, "error", transErr)
 		writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "transcription_failed", "Local speech transcription failed.")
@@ -838,11 +874,16 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 			s.recordRequestMetric(started, "audio_speech", rErr.MetricTarget, boundary, rErr.Status, 0, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
+		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(prepErr); isArb {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(arbCode), localmodels.MemoryArbiterSafeMessage(arbCode))
+			s.recordRequestMetric(started, "audio_speech", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
 		if r.Context().Err() != nil {
 			s.recordRequestMetric(started, "audio_speech", "cancelled", boundary, 499, 0, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
-		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "api_error", "tts_unavailable", prepErr.Error())
+		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "api_error", "tts_unavailable", "Local text-to-speech engine is temporarily unavailable.")
 		s.recordRequestMetric(started, "audio_speech", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}

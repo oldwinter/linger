@@ -767,6 +767,11 @@ func (s *Service) writePrepError(clientCtx context.Context, cw *countingResponse
 		errType = "overloaded_error"
 		code = strings.ToLower(arbCode)
 		msg = localmodels.MemoryArbiterSafeMessage(arbCode)
+	} else if gErr := (*GatewayError)(nil); errors.As(err, &gErr) && localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
+		status = http.StatusServiceUnavailable
+		errType = "overloaded_error"
+		code = strings.ToLower(strings.TrimSpace(gErr.Code))
+		msg = localmodels.MemoryArbiterSafeMessage(gErr.Code)
 	} else if isClientCancelled(clientCtx, cw) {
 		status = 499
 		state = "cancelled"

@@ -779,6 +779,13 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		return "", func() {}, false
 	}
 	trimmed := strings.TrimSpace(piModel)
+	if strings.HasPrefix(trimmed, "omlx-embed:") {
+		rel, ok := l.AcquireAuxiliaryUseChecked(trimmed)
+		if !ok {
+			return "", func() {}, false
+		}
+		return trimmed, rel, true
+	}
 	l.mu.Lock()
 	if l.closed || l.stoppingCount > 0 {
 		l.mu.Unlock()

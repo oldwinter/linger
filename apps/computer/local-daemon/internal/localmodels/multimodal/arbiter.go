@@ -1360,19 +1360,29 @@ func (a *MemoryArbiter) AdmitLLM(ctx context.Context, req LLMAdmissionRequest) (
 		} else {
 			otherLLMBytes -= unloadedCredit
 		}
+		var otherPinnedBytes uint64
+		for id, b := range snap.pinnedMergedByID {
+			if req.Pinned && id == trimmedModel {
+				continue
+			}
+			otherPinnedBytes = saturatingAddUint64(otherPinnedBytes, b)
+		}
 
 		// Fail closed on unknown model size (effectiveBytes == 0) under any
 		// constrained budget — including Coexist, pending/admitting image or
 		// video gen, committed SoftYield, active non-LLM residents, competing
-		// loaded/loading LLMs, or calibrated host budgets.
+		// loaded/loading LLMs, or calibrated host budgets — even when Pinned.
+		// Pinned status may influence eviction priority, never allowing an
+		// unknown-size 0-byte model to bypass unified-memory budget checks.
 		budgetConstrained := mediaActive ||
 			snap.resSummary.totalBytes > 0 ||
 			otherLLMBytes > 0 ||
+			otherPinnedBytes > 0 ||
 			effectiveResident >= a.safeBudgetBytes ||
 			a.hasCalibratedBudget
-		if !req.Pinned && effectiveBytes == 0 && budgetConstrained {
+		if effectiveBytes == 0 && budgetConstrained {
 			canWaitOnMediaOnly := req.WaitForRelease && mediaActive && !a.hasCalibratedBudget &&
-				snap.resSummary.totalBytes == 0 && otherLLMBytes == 0 && effectiveNonMedia < a.safeBudgetBytes
+				snap.resSummary.totalBytes == 0 && otherLLMBytes == 0 && otherPinnedBytes == 0 && effectiveNonMedia < a.safeBudgetBytes
 			if canWaitOnMediaOnly {
 				ch := a.waitChForVersion(snap.version)
 				if ch == nil {

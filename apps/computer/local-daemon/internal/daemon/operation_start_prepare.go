@@ -292,6 +292,10 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		}
 	}
 	logTiming("failed")
+	if arbCode, retryable, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		retryableFailure = retryable
+		publicDetail = localmodels.MemoryArbiterSafeMessage(arbCode)
+	}
 	if publicDetail == "" {
 		publicDetail = err.Error()
 	}

@@ -198,6 +198,10 @@ func (d *Daemon) handleModelSourceCommand(ctx context.Context, stream transport.
 	}
 
 	if actionErr != nil {
+		if arbCode, retryable, isArb := localmodels.IsMemoryArbiterError(actionErr); isArb {
+			slog.Warn("model_source.command_refused", "action", request.Action, "code", arbCode)
+			return sendFailed(arbCode, localmodels.MemoryArbiterSafeMessage(arbCode), retryable)
+		}
 		var typed *localmodels.ModelSourceError
 		if errors.As(actionErr, &typed) {
 			slog.Warn("model_source.command_refused", "action", request.Action, "code", typed.Code)

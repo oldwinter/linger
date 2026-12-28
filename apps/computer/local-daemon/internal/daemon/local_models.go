@@ -803,6 +803,10 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 	}
 	if refusal != nil {
 		wireRefusal := *refusal
+		if localmodels.IsMemoryArbiterRefusalCode(wireRefusal.Code) {
+			wireRefusal.Code = strings.ToUpper(strings.TrimSpace(wireRefusal.Code))
+			wireRefusal.Detail = localmodels.MemoryArbiterSafeMessage(wireRefusal.Code)
+		}
 		if !d.localModelsDiagnostics.Load() {
 			wireRefusal = downgradeLocalModelActionRefusal(wireRefusal)
 		}

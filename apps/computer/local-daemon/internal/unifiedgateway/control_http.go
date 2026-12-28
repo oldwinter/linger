@@ -332,12 +332,14 @@ func writeControlGatewayErr(w http.ResponseWriter, err error, snap StatusSnapsho
 	status := http.StatusInternalServerError
 	code := "internal_error"
 	msg := err.Error()
+	retryable := false
 	var gErr *GatewayError
 	if errors.As(err, &gErr) {
 		if localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
 			status = http.StatusServiceUnavailable
-			code = gErr.Code
-			msg = localmodels.MemoryArbiterSafeMessage(gErr.Code)
+			code = strings.ToUpper(strings.TrimSpace(gErr.Code))
+			msg = localmodels.MemoryArbiterSafeMessage(code)
+			retryable = true
 		} else {
 			if gErr.Status > 0 {
 				status = gErr.Status
@@ -349,23 +351,31 @@ func writeControlGatewayErr(w http.ResponseWriter, err error, snap StatusSnapsho
 				msg = gErr.Message
 			}
 		}
-	} else if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+	} else if arbCode, arbRetryable, isArb := localmodels.IsMemoryArbiterError(err); isArb {
 		status = http.StatusServiceUnavailable
 		code = arbCode
 		msg = localmodels.MemoryArbiterSafeMessage(arbCode)
+		retryable = arbRetryable
+	}
+	errObj := map[string]any{
+		"code":    code,
+		"message": msg,
+	}
+	if retryable {
+		errObj["retryable"] = true
 	}
 	encoded, encErr := marshalJSONResponse(map[string]any{
 		"version": 1,
 		"ok":      false,
 		"data":    snap,
-		"error": map[string]any{
-			"code":    code,
-			"message": msg,
-		},
+		"error":   errObj,
 	})
 	if encErr != nil {
 		writeControlError(w, status, code, msg)
 		return
+	}
+	if status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "2")
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
