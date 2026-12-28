@@ -545,6 +545,7 @@ object WorldRadioPlaybackMachine {
         online: Boolean,
         bus: WorldRadioPlaybackBus.ServiceState? = null,
         activeStreamGeneration: Long = 0L,
+        pausedGeneration: Long = 0L,
     ): WorldRadioUiState {
         if (state.isOnline == online) return state
         if (state.ambientPlaying) {
@@ -592,6 +593,7 @@ object WorldRadioPlaybackMachine {
                 state = onlineBase,
                 bus = bus,
                 activeStreamGeneration = activeStreamGeneration,
+                pausedGeneration = pausedGeneration,
             )
         }
         return onlineBase
@@ -603,12 +605,16 @@ object WorldRadioPlaybackMachine {
      * - Handles service destruction/reset (`bus.resetGeneration >= activeStreamGeneration`) by
      *   clearing stream metadata and returning `IDLE` (or `OFFLINE_BLOCKED` when offline/Air-Gapped)
      *   while preserving terminal `ERROR` states.
+     * - Honors generation-bound user pause ([pausedGeneration]) and confirmed player pauses during
+     *   buffering (`bus.explicitPaused && !bus.playWhenReady`) so stale buffering snapshots never
+     *   resume or rearm watchdogs.
      * - Ignores late snapshots or ICY metadata from stopped or superseded stream generations.
      */
     fun applyBusSnapshot(
         state: WorldRadioUiState,
         bus: WorldRadioPlaybackBus.ServiceState,
         activeStreamGeneration: Long,
+        pausedGeneration: Long = 0L,
     ): WorldRadioUiState {
         if (state.ambientPlaying) return state
 
@@ -655,8 +661,14 @@ object WorldRadioPlaybackMachine {
             return state
         }
 
+        val isGenerationPaused = pausedGeneration > 0L && pausedGeneration == activeStreamGeneration
         val mappedStatus = when {
+            isGenerationPaused -> WorldRadioPlaybackStatus.PAUSED
             bus.isPlaying -> WorldRadioPlaybackStatus.PLAYING
+            bus.explicitPaused && !bus.playWhenReady &&
+                (bus.playbackState == androidx.media3.common.Player.STATE_BUFFERING ||
+                    bus.playbackState == androidx.media3.common.Player.STATE_READY) ->
+                WorldRadioPlaybackStatus.PAUSED
             bus.playbackState == androidx.media3.common.Player.STATE_BUFFERING && bus.playWhenReady ->
                 WorldRadioPlaybackStatus.BUFFERING
             bus.playbackState == androidx.media3.common.Player.STATE_READY &&
@@ -683,12 +695,20 @@ object WorldRadioPlaybackMachine {
         }
         return state.copy(
             playbackStatus = mappedStatus,
-            playbackReason = if (mappedStatus == WorldRadioPlaybackStatus.PLAYING) {
+            playbackReason = if (mappedStatus == WorldRadioPlaybackStatus.PLAYING ||
+                mappedStatus == WorldRadioPlaybackStatus.PAUSED
+            ) {
                 WorldRadioPlaybackReason.NONE
             } else {
                 state.playbackReason
             },
-            retryAttempt = if (mappedStatus == WorldRadioPlaybackStatus.PLAYING) 0 else state.retryAttempt,
+            retryAttempt = if (mappedStatus == WorldRadioPlaybackStatus.PLAYING ||
+                mappedStatus == WorldRadioPlaybackStatus.PAUSED
+            ) {
+                0
+            } else {
+                state.retryAttempt
+            },
             icyTitle = nextIcy,
             networkMode = netMode,
         )

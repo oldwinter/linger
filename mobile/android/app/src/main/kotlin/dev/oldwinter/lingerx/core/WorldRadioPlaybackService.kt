@@ -47,6 +47,7 @@ object WorldRadioPlaybackBus {
         val playbackState: Int = Player.STATE_IDLE,
         val isPlaying: Boolean = false,
         val playWhenReady: Boolean = false,
+        val explicitPaused: Boolean = false,
         val icyTitle: String = "",
         val stationName: String = "",
         val stationLocation: String = "",
@@ -119,6 +120,7 @@ object WorldRadioPlaybackBus {
                 playbackState = Player.STATE_IDLE,
                 isPlaying = false,
                 playWhenReady = false,
+                explicitPaused = false,
                 stationName = name,
                 stationLocation = location,
                 icyTitle = "",
@@ -138,6 +140,7 @@ object WorldRadioPlaybackBus {
                 playbackState = Player.STATE_IDLE,
                 isPlaying = false,
                 playWhenReady = false,
+                explicitPaused = false,
                 icyTitle = "",
                 stationName = "",
                 stationLocation = "",
@@ -158,15 +161,22 @@ object WorldRadioPlaybackBus {
         isPlaying: Boolean,
         playWhenReady: Boolean,
         expectedGeneration: Long,
+        explicitPlayWhenReadyChange: Boolean = false,
     ) {
         if (expectedGeneration <= 0L) return
         _state.update { prev ->
             if (!prev.streamActive || prev.streamGeneration != expectedGeneration) return@update prev
             if (airGappedFlag.get() && (isPlaying || playWhenReady)) return@update prev
+            val nextExplicitPaused = when {
+                isPlaying || playWhenReady -> false
+                explicitPlayWhenReadyChange && !playWhenReady -> true
+                else -> prev.explicitPaused
+            }
             prev.copy(
                 playbackState = playbackState,
                 isPlaying = isPlaying,
                 playWhenReady = playWhenReady,
+                explicitPaused = nextExplicitPaused,
             )
         }
     }
@@ -259,6 +269,21 @@ internal class WorldRadioPlayerEventBridge(
             isPlaying = isPlaying,
             playWhenReady = player.playWhenReady,
             expectedGeneration = originGen,
+        )
+    }
+
+    override fun onPlayWhenReadyChanged(
+        eventTime: AnalyticsListener.EventTime,
+        playWhenReady: Boolean,
+        reason: Int,
+    ) {
+        val originGen = extractOriginGeneration(eventTime) ?: return
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = player.playbackState,
+            isPlaying = player.isPlaying,
+            playWhenReady = playWhenReady,
+            expectedGeneration = originGen,
+            explicitPlayWhenReadyChange = true,
         )
     }
 

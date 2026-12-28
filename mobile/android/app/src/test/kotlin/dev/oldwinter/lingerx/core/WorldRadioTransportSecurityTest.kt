@@ -24,6 +24,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.BeforeClass
@@ -32,6 +34,7 @@ import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FilterInputStream
+import java.io.FilterOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -635,7 +638,7 @@ class WorldRadioTransportSecurityTest {
         val triggerThread = Thread({
             triggerStarted.countDown()
             if (blockingReadEntered.await(5, TimeUnit.SECONDS)) {
-                server.markCancellationInitiated()
+                server.markActiveConnectionsCanceled()
                 WorldRadioPlaybackBus.setAirGapped(true)
             }
         }, "airgap-trigger").apply { isDaemon = true }
@@ -877,7 +880,7 @@ class WorldRadioTransportSecurityTest {
             openAThread.start()
             try {
                 assertTrue("Open A did not reach uriParser", openAEnteredParser.await(5, TimeUnit.SECONDS))
-                server.markCancellationInitiated()
+                server.markActiveConnectionsCanceled()
                 dsSuperseded.close()
 
                 val lenB = dsSuperseded.open(DataSpec(JvmTestUri.of("https://origin.radio.test:${server.port}/second")))
@@ -939,7 +942,7 @@ class WorldRadioTransportSecurityTest {
                     val closerErr = AtomicReference<Throwable?>(null)
                     val t = Thread({
                         try {
-                            server.markCancellationInitiated()
+                            server.markActiveConnectionsCanceled()
                             dsStartClose.close()
                         } catch (e: Throwable) {
                             closerErr.set(e)
@@ -999,7 +1002,7 @@ class WorldRadioTransportSecurityTest {
                     val closerErr = AtomicReference<Throwable?>(null)
                     val t = Thread({
                         try {
-                            server.markCancellationInitiated()
+                            server.markActiveConnectionsCanceled()
                             dsBytesClose.close()
                         } catch (e: Throwable) {
                             closerErr.set(e)
@@ -1051,7 +1054,7 @@ class WorldRadioTransportSecurityTest {
                 }
                 override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
                     syncEventsA.add("bytes")
-                    server.markCancellationInitiated()
+                    server.markActiveConnectionsCanceled()
                     dsSyncClose.close()
                 }
                 override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
@@ -1112,7 +1115,7 @@ class WorldRadioTransportSecurityTest {
             })
             dsStartThrow.addTransferListener(recordingListener(bStartThrow))
             try {
-                server.markCancellationInitiated()
+                server.expectNextClientCancellation(4)
                 dsStartThrow.open(DataSpec(JvmTestUri.of("https://origin.radio.test:${server.port}/a1")))
                 fail("Expected boomStart to propagate")
             } catch (ex: IllegalStateException) {
@@ -1331,7 +1334,7 @@ class WorldRadioTransportSecurityTest {
             }
 
             // (c) Partial or wildcard-total 206 gzip slices MUST fail closed with typed HttpDataSourceException.
-            server.markCancellationInitiated()
+            server.expectNextClientCancellation(3)
             for (path in listOf("/gzip-206-partial-start", "/gzip-206-partial-end", "/gzip-206-wildcard-total")) {
                 val dsPartial = WorldRadioHttpDataSource(streamClient, uriParser = JvmTestUri::of)
                 try {
@@ -1690,7 +1693,7 @@ class WorldRadioTransportSecurityTest {
             readerA.start()
             try {
                 assertTrue("Session A did not reach onBytesTransferred", aEnteredBytes.await(5, TimeUnit.SECONDS))
-                server.markCancellationInitiated()
+                server.markActiveConnectionsCanceled()
                 ds.close()
                 val lenB = ds.open(DataSpec(JvmTestUri.of("https://origin.radio.test:${server.port}/b")))
                 assertEquals(14L, lenB)
@@ -1779,7 +1782,7 @@ class WorldRadioTransportSecurityTest {
             )
 
             // Repro 1 (transparentGzipWildcard): FLAG_ALLOW_GZIP without Range + 206 wildcard Content-Range -> TYPE_OPEN failure!
-            server.markCancellationInitiated()
+            server.expectNextClientCancellation(2)
             val dsWildcard = WorldRadioHttpDataSource(streamClient, uriParser = JvmTestUri::of)
             try {
                 val spec = DataSpec.Builder()
@@ -1843,7 +1846,7 @@ class WorldRadioTransportSecurityTest {
 
             // Repro (eof416Bounded): position=6, length=5, 416 Content-Range: BYTES */6 with body "ERROR":
             // open() returns 5L (Media3 DefaultHttpDataSource contract), read() immediately returns -1 (NEVER leaks "ERROR"!).
-            server.markCancellationInitiated()
+            server.expectNextClientCancellation(1)
             val ds = WorldRadioHttpDataSource(streamClient, uriParser = JvmTestUri::of)
             try {
                 val opened = ds.open(DataSpec(JvmTestUri.of("https://origin.radio.test:${server.port}/eof-416"), 6L, 5L))
@@ -1900,7 +1903,7 @@ class WorldRadioTransportSecurityTest {
             })
             try {
                 // position=4 on HTTP 200 triggers skipFully(4); closing early cancels remaining body bytes.
-                server.markCancellationInitiated()
+                server.expectNextClientCancellation(3)
                 dsSkip.open(DataSpec(JvmTestUri.of("https://origin.radio.test:${server.port}/skip"), 4L, 6L))
                 assertTrue("Expected read() during onTransferStart to throw IllegalStateException", startReadCaught.get() is IllegalStateException)
                 assertTrue("Expected read() during skip onBytesTransferred to throw IllegalStateException", skipBytesReadCaught.get() is IllegalStateException)
@@ -2122,7 +2125,7 @@ class WorldRadioTransportSecurityTest {
         // Server presents a certificate trusted by client TrustManager, but its SAN is ONLY other.radio.test.
         val wrongHostServer = startRawLocalTlsServer(
             sslContext = testTlsFixture.wrongHostServerSslContext,
-            allowClientCancellationIo = true,
+            allowHandshakeFailure = true,
         ) { _, out ->
             out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".toByteArray(StandardCharsets.US_ASCII))
             out.flush()
@@ -2133,7 +2136,6 @@ class WorldRadioTransportSecurityTest {
                 dnsOverrides = mapOf("origin.radio.test" to listOf(SYNTHETIC_PUBLIC_IP)),
             )
             try {
-                wrongHostServer.markCancellationInitiated()
                 streamClient.openStream("https://origin.radio.test:${wrongHostServer.port}/stream")
                 fail("Expected SSLPeerUnverifiedException when dialing origin.radio.test against other.radio.test cert")
             } catch (_: SSLPeerUnverifiedException) {
@@ -2145,71 +2147,98 @@ class WorldRadioTransportSecurityTest {
     }
 
     @Test
-    fun `serverReportsNonCancellationIoError fails close when handler throws unexpected IOException`() {
-        val server = startRawLocalTlsServer(allowClientCancellationIo = false) { _, _ ->
-            throw java.io.IOException("synthetic-handler-io-failure")
+    fun `serverReportsNonCancellationIoError fails close with exact synthetic cause across IO Socket and SSLProtocol exceptions`() {
+        // [P3-1 + P3-2] Strictly use assertThrows around server.close() ONLY (never fail() inside catch),
+        // synchronize handler execution with latches, and assert exact original synthetic cause!
+
+        // 1. allowClientCancellationIo=false + synthetic IOException
+        val ioRan = CountDownLatch(1)
+        val syntheticIo = java.io.IOException("synthetic-handler-io-failure")
+        val serverNoCancel = startRawLocalTlsServer(allowClientCancellationIo = false) { _, _ ->
+            ioRan.countDown()
+            throw syntheticIo
         }
-        val streamClient = buildTestTlsStreamClient(
-            publicServerPort = server.port,
+        val client1 = buildTestTlsStreamClient(
+            publicServerPort = serverNoCancel.port,
             dnsOverrides = mapOf("origin.radio.test" to listOf(SYNTHETIC_PUBLIC_IP)),
         )
-        runCatching {
-            streamClient.openStream("https://origin.radio.test:${server.port}/trigger-error").use {}
-        }
-        try {
-            server.close()
-            fail("Expected server.close() to report non-cancellation handler IOException")
-        } catch (err: AssertionError) {
-            assertTrue(
-                "Expected AssertionError mentioning synthetic-handler-io-failure, got: ${err.message}",
-                err.message.orEmpty().contains("synthetic-handler-io-failure"),
-            )
-        }
-    }
+        runCatching { client1.openStream("https://origin.radio.test:${serverNoCancel.port}/trigger-error").use {} }
+        assertTrue("Handler 1 must have executed", ioRan.await(5, TimeUnit.SECONDS))
+        val err1 = assertThrows(AssertionError::class.java) { serverNoCancel.close() }
+        assertSame("server.close() must expose exact synthetic IOException cause", syntheticIo, err1.cause)
 
-    @Test
-    fun `serverReportsNonCancellationIoError even when allowClientCancellationIo is true and no cancellation occurred`() {
-        // [P3-8] Even with allowClientCancellationIo=true, a handler IOException (and even a SocketException
-        // before markCancellationInitiated()) MUST NOT be suppressed and MUST fail server.close().
+        // 2. allowClientCancellationIo=true + synthetic IOException with NO cancellation initiated
+        val io2Ran = CountDownLatch(1)
+        val unprovokedIo = java.io.IOException("unprovoked-handler-io-failure")
         val serverPlainIo = startRawLocalTlsServer(allowClientCancellationIo = true) { _, _ ->
-            throw java.io.IOException("unprovoked-handler-io-failure")
+            io2Ran.countDown()
+            throw unprovokedIo
         }
-        val streamClient1 = buildTestTlsStreamClient(
+        val client2 = buildTestTlsStreamClient(
             publicServerPort = serverPlainIo.port,
             dnsOverrides = mapOf("origin.radio.test" to listOf(SYNTHETIC_PUBLIC_IP)),
         )
-        runCatching {
-            streamClient1.openStream("https://origin.radio.test:${serverPlainIo.port}/boom").use {}
-        }
-        try {
-            serverPlainIo.close()
-            fail("Expected server.close() to fail with unprovoked-handler-io-failure when cancellation was never initiated")
-        } catch (err: AssertionError) {
-            assertTrue(
-                "Expected AssertionError mentioning unprovoked-handler-io-failure, got: ${err.message}",
-                err.message.orEmpty().contains("unprovoked-handler-io-failure"),
-            )
-        }
+        runCatching { client2.openStream("https://origin.radio.test:${serverPlainIo.port}/boom").use {} }
+        assertTrue("Handler 2 must have executed", io2Ran.await(5, TimeUnit.SECONDS))
+        val err2 = assertThrows(AssertionError::class.java) { serverPlainIo.close() }
+        assertSame("server.close() must expose exact unprovoked IOException cause", unprovokedIo, err2.cause)
 
-        val serverPrematureSocketIo = startRawLocalTlsServer(allowClientCancellationIo = true) { _, _ ->
-            throw java.net.SocketException("premature-socket-error")
+        // 3. allowClientCancellationIo=true + premature SocketException thrown BEFORE server.close()
+        //    (deterministic latch ensures handler threw before shutdown — never races with server.close()!)
+        val sockThrew = CountDownLatch(1)
+        val prematureSocket = java.net.SocketException("premature-socket-error")
+        val serverPrematureSocket = startRawLocalTlsServer(allowClientCancellationIo = true) { _, _ ->
+            try {
+                throw prematureSocket
+            } finally {
+                sockThrew.countDown()
+            }
         }
-        val streamClient2 = buildTestTlsStreamClient(
-            publicServerPort = serverPrematureSocketIo.port,
+        val client3 = buildTestTlsStreamClient(
+            publicServerPort = serverPrematureSocket.port,
             dnsOverrides = mapOf("origin.radio.test" to listOf(SYNTHETIC_PUBLIC_IP)),
         )
-        runCatching {
-            streamClient2.openStream("https://origin.radio.test:${serverPrematureSocketIo.port}/boom-sock").use {}
+        runCatching { client3.openStream("https://origin.radio.test:${serverPrematureSocket.port}/boom-sock").use {} }
+        assertTrue("Premature SocketException handler must have thrown before server.close()", sockThrew.await(5, TimeUnit.SECONDS))
+        val err3 = assertThrows(AssertionError::class.java) { serverPrematureSocket.close() }
+        assertSame("server.close() must expose exact premature SocketException cause", prematureSocket, err3.cause)
+
+        // 4. allowClientCancellationIo=true + synthetic SSLProtocolException thrown AFTER markActiveConnectionsCanceled()
+        //    MUST STILL fail server.close() (never suppressed by cancellation flag!).
+        val sslHandlerEntered = CountDownLatch(1)
+        val releaseSslHandler = CountDownLatch(1)
+        val sslThrew = CountDownLatch(1)
+        val syntheticSslProto = javax.net.ssl.SSLProtocolException("synthetic-ssl-protocol-bug")
+        val serverSslProto = startRawLocalTlsServer(allowClientCancellationIo = true) { _, _ ->
+            sslHandlerEntered.countDown()
+            assertTrue("Timed out waiting for cancellation mark", releaseSslHandler.await(5, TimeUnit.SECONDS))
+            try {
+                throw syntheticSslProto
+            } finally {
+                sslThrew.countDown()
+            }
         }
+        val client4 = buildTestTlsStreamClient(
+            publicServerPort = serverSslProto.port,
+            dnsOverrides = mapOf("origin.radio.test" to listOf(SYNTHETIC_PUBLIC_IP)),
+        )
+        val clientThread = Thread({
+            runCatching { client4.openStream("https://origin.radio.test:${serverSslProto.port}/ssl-proto").use {} }
+        }, "ssl-proto-client").apply { isDaemon = true }
+        clientThread.start()
         try {
-            serverPrematureSocketIo.close()
-            fail("Expected server.close() to fail with premature-socket-error when cancellation was never initiated")
-        } catch (err: AssertionError) {
-            assertTrue(
-                "Expected AssertionError mentioning premature-socket-error, got: ${err.message}",
-                err.message.orEmpty().contains("premature-socket-error"),
-            )
+            assertTrue("SSLProtocolException handler must have entered", sslHandlerEntered.await(5, TimeUnit.SECONDS))
+            serverSslProto.markActiveConnectionsCanceled()
+            releaseSslHandler.countDown()
+            assertTrue("SSLProtocolException handler must have thrown", sslThrew.await(5, TimeUnit.SECONDS))
+            clientThread.join(2_000L)
+            assertFalse(clientThread.isAlive)
+        } finally {
+            releaseSslHandler.countDown()
+            clientThread.join(2_000L)
         }
+        val err4 = assertThrows(AssertionError::class.java) { serverSslProto.close() }
+        assertSame("Synthetic SSLProtocolException after cancellation must never be suppressed", syntheticSslProto, err4.cause)
     }
 
     @Test
@@ -2676,6 +2705,358 @@ class WorldRadioTransportSecurityTest {
         assertFalse(airGapHarness.timersActive)
     }
 
+    @Test
+    fun `paused buffering generation survives reconnect and watchdog without auto skipping and bridge forwards playWhenReadyChanged`() {
+        // [P2-1] Reconnecting after pausing during BUFFERING must keep PAUSED without rearming watchdog
+        // or auto-skipping to station B; bridge onPlayWhenReadyChanged(false) also reduces cleanly to PAUSED.
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3")
+        val stationB = testStation("st-b", "Station B", "https://origin.radio.test/b.mp3")
+
+        // (a) A is BUFFERING on a connected controller; bus holds stale STATE_BUFFERING + playWhenReady=true.
+        // User pauses -> offline -> online -> watchdog tick -> MUST stay PAUSED with zero auto-skip to B!
+        val harness = CoordinatorTestHarness(listOf(stationA, stationB))
+        harness.coordinator.beginHttpsStationPlay(stationA)
+        val genA = harness.coordinator.activeStreamGeneration
+        val ctrl = FakeMediaControllerHandle()
+        harness.connections.single().completeSuccess(ctrl)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_BUFFERING,
+            isPlaying = false,
+            playWhenReady = true,
+            expectedGeneration = genA,
+        )
+        harness.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, harness.state.value.playbackStatus)
+        assertTrue(harness.watchdogActive)
+
+        harness.coordinator.pauseActivePlayback()
+        assertEquals(1, ctrl.pausedCount)
+        assertEquals(WorldRadioPlaybackStatus.PAUSED, harness.state.value.playbackStatus)
+        assertFalse("Watchdog must be canceled on pause", harness.watchdogActive)
+
+        // Brief offline -> online while bus STILL reports stale STATE_BUFFERING + playWhenReady=true!
+        harness.coordinator.onNetworkOnlineChanged(false)
+        harness.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        harness.coordinator.onNetworkOnlineChanged(true)
+        assertEquals("Reconnect after user pause must remain PAUSED", WorldRadioPlaybackStatus.PAUSED, harness.state.value.playbackStatus)
+        assertEquals(WorldRadioNetworkMode.IDLE, harness.state.value.networkMode)
+        assertFalse("Reconnect after pause must NOT rearm watchdog", harness.watchdogActive)
+
+        // Even a stale watchdog timeout MUST NOT auto-skip to station B!
+        harness.coordinator.onBufferingWatchdogTimeout(stationA, genA)
+        assertEquals(WorldRadioPlaybackStatus.PAUSED, harness.state.value.playbackStatus)
+        assertEquals(listOf("st-a"), ctrl.playedCalls.map { it.first.stationUuid })
+
+        // Explicit user play/resume clears pausedGeneration and resumes cleanly.
+        harness.coordinator.beginHttpsStationPlay(stationA)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, harness.state.value.playbackStatus)
+        assertTrue(harness.watchdogActive)
+        assertEquals(listOf("st-a", "st-a"), ctrl.playedCalls.map { it.first.stationUuid })
+
+        // (b) Compiled WorldRadioPlayerEventBridge forwards origin-checked onPlayWhenReadyChanged(false)
+        //     during BUFFERING (dropping empty/invalid EventTimes) -> PAUSED + cancels watchdog!
+        WorldRadioPlaybackBus.resetForTests()
+        val bridgeHarness = CoordinatorTestHarness(listOf(stationA, stationB))
+        bridgeHarness.coordinator.beginHttpsStationPlay(stationA)
+        val genBridge = bridgeHarness.coordinator.activeStreamGeneration
+        bridgeHarness.connections.single().completeSuccess(FakeMediaControllerHandle())
+        val itemA = MediaItem.Builder()
+            .setMediaId(WorldRadioPlaybackBus.encodeStreamMediaId(genBridge, "st-a"))
+            .build()
+        val timelineA = singleWindowTimeline(itemA)
+        val eventTimeA = singleWindowEventTime(itemA)
+        val emptyEventTime = AnalyticsListener.EventTime(1L, Timeline.EMPTY, 0, null, 0L, timelineA, 0, null, 0L, 0L)
+
+        var currentPlayWhenReady = true
+        val fakePlayer = Proxy.newProxyInstance(
+            Player::class.java.classLoader,
+            arrayOf(Player::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "getPlaybackState" -> Player.STATE_BUFFERING
+                "isPlaying" -> false
+                "getPlayWhenReady" -> currentPlayWhenReady
+                "getMediaItemCount" -> 1
+                "getCurrentMediaItem" -> itemA
+                else -> defaultValueForReturnType(method.returnType)
+            }
+        } as Player
+        val bridge = WorldRadioPlayerEventBridge(fakePlayer)
+
+        // Start buffering normally.
+        bridge.onPlaybackStateChanged(eventTimeA, Player.STATE_BUFFERING)
+        bridgeHarness.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, bridgeHarness.state.value.playbackStatus)
+        assertTrue(bridgeHarness.watchdogActive)
+
+        // Empty-timeline onPlayWhenReadyChanged(false) MUST be ignored!
+        bridge.onPlayWhenReadyChanged(emptyEventTime, false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+        bridgeHarness.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, bridgeHarness.state.value.playbackStatus)
+
+        // Origin-checked onPlayWhenReadyChanged(false) transitions BUFFERING -> PAUSED and cancels watchdog!
+        currentPlayWhenReady = false
+        bridge.onPlayWhenReadyChanged(eventTimeA, false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+        bridgeHarness.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PAUSED, bridgeHarness.state.value.playbackStatus)
+        assertFalse("Confirmed pause during BUFFERING must cancel watchdog", bridgeHarness.watchdogActive)
+
+        // Brief offline -> online preserves PAUSED and keeps watchdog canceled!
+        bridgeHarness.coordinator.onNetworkOnlineChanged(false)
+        bridgeHarness.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        bridgeHarness.coordinator.onNetworkOnlineChanged(true)
+        assertEquals(WorldRadioPlaybackStatus.PAUSED, bridgeHarness.state.value.playbackStatus)
+        assertFalse(bridgeHarness.watchdogActive)
+
+        // Confirmed resume via onPlayWhenReadyChanged(true) returns cleanly to BUFFERING.
+        currentPlayWhenReady = true
+        bridge.onPlayWhenReadyChanged(eventTimeA, true, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+        bridgeHarness.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, bridgeHarness.state.value.playbackStatus)
+    }
+
+    @Test
+    fun `unchanged online refresh and background reconnect before reset both reduce UI cleanly without stranding generation`() {
+        // [P2-2] Connectivity reconciliation MUST share the exact main-thread reset reduction path
+        // so it never zeroes activeStreamGeneration without reducing UI state.
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3")
+
+        // (a) Repro 1: Play A ("Now A") -> error -> bus.reset() -> unchanged-online refresh BEFORE bus collection.
+        val harness1 = CoordinatorTestHarness(listOf(stationA))
+        harness1.coordinator.beginHttpsStationPlay(stationA)
+        val gen1 = harness1.coordinator.activeStreamGeneration
+        val ctrl1 = FakeMediaControllerHandle()
+        harness1.connections.single().completeSuccess(ctrl1)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(Player.STATE_READY, isPlaying = true, playWhenReady = true, expectedGeneration = gen1)
+        WorldRadioPlaybackBus.updateIcyTitle("Now A", expectedGeneration = gen1)
+        harness1.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PLAYING, harness1.state.value.playbackStatus)
+        assertEquals("Now A", harness1.state.value.icyTitle)
+        assertTrue(harness1.timersActive)
+
+        WorldRadioPlaybackBus.reportError("ERR_A", expectedGeneration = gen1)
+        WorldRadioPlaybackBus.reset()
+
+        // Unchanged-online refresh runs BEFORE bus collector: MUST reduce UI cleanly to IDLE!
+        harness1.coordinator.onNetworkOnlineChanged(true)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, harness1.state.value.playbackStatus)
+        assertEquals(WorldRadioNetworkMode.IDLE, harness1.state.value.networkMode)
+        assertEquals("", harness1.state.value.icyTitle)
+        assertFalse("Timers must stop after unchanged-online reset reduction", harness1.timersActive)
+        assertFalse(harness1.watchdogActive)
+        assertTrue("Cached controller must be released on reset", ctrl1.released)
+        assertEquals(0L, harness1.coordinator.activeStreamGeneration)
+
+        // Subsequent bus collection stays cleanly IDLE.
+        harness1.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, harness1.state.value.playbackStatus)
+        assertEquals("", harness1.state.value.icyTitle)
+        assertFalse(harness1.timersActive)
+
+        // (b) Repro 2: Reset occurs BETWEEN background reconnect applyNetworkOnlineState(true)
+        //     and Main-thread reconcileConnectivityOnMain() -> MUST reduce to IDLE (never stuck in BUFFERING!).
+        WorldRadioPlaybackBus.resetForTests()
+        val harness2 = CoordinatorTestHarness(listOf(stationA))
+        harness2.coordinator.beginHttpsStationPlay(stationA)
+        val gen2 = harness2.coordinator.activeStreamGeneration
+        val ctrl2 = FakeMediaControllerHandle()
+        harness2.connections.single().completeSuccess(ctrl2)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(Player.STATE_BUFFERING, isPlaying = false, playWhenReady = true, expectedGeneration = gen2)
+        harness2.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+
+        // Go offline -> OFFLINE_BLOCKED.
+        harness2.coordinator.onNetworkOnlineChanged(false)
+        harness2.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, harness2.state.value.playbackStatus)
+
+        // Background ConnectivityThread runs applyNetworkOnlineState(true), then bus.reset() occurs BEFORE Main runs!
+        harness2.coordinator.applyNetworkOnlineState(true)
+        WorldRadioPlaybackBus.reset()
+
+        // Main thread runs reconcileConnectivityOnMain(): re-reads latest bus and reduces cleanly to IDLE!
+        harness2.coordinator.reconcileConnectivityOnMain()
+        assertEquals(WorldRadioPlaybackStatus.IDLE, harness2.state.value.playbackStatus)
+        assertEquals(WorldRadioNetworkMode.IDLE, harness2.state.value.networkMode)
+        assertEquals("", harness2.state.value.icyTitle)
+        assertTrue("ctrl2 must be released on mid-flight reset", ctrl2.released)
+        assertEquals(0L, harness2.coordinator.activeStreamGeneration)
+        assertFalse(harness2.watchdogActive)
+        assertFalse(harness2.timersActive)
+    }
+
+    @Test
+    fun `offline stream error with STATE_IDLE triggers single recovery when reconnect precedes bus collection`() {
+        // [P2-3] Play A -> offline title-clear collected -> A error + STATE_IDLE -> reconnect online BEFORE
+        // collector runs -> unified pipeline MUST recover/auto-skip once (never silently drop active error!).
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3")
+        val stationB = testStation("st-b", "Station B", "https://origin.radio.test/b.mp3")
+
+        // (a) 2-station pool: reconnect runs synchronously on Main BEFORE collector -> auto-skips to B ONCE.
+        val harness = CoordinatorTestHarness(listOf(stationA, stationB))
+        harness.coordinator.beginHttpsStationPlay(stationA)
+        val genA = harness.coordinator.activeStreamGeneration
+        val ctrl = FakeMediaControllerHandle()
+        harness.connections.single().completeSuccess(ctrl)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(Player.STATE_READY, isPlaying = true, playWhenReady = true, expectedGeneration = genA)
+        WorldRadioPlaybackBus.updateIcyTitle("Track A", expectedGeneration = genA)
+        harness.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+
+        // Offline title-clear collected -> OFFLINE_BLOCKED.
+        harness.coordinator.onNetworkOnlineChanged(false)
+        harness.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, harness.state.value.playbackStatus)
+
+        // A fails with errorSequence=1 + STATE_IDLE while offline.
+        WorldRadioPlaybackBus.reportError("ERROR_CODE_IO_NETWORK_CONNECTION_FAILED", expectedGeneration = genA)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(Player.STATE_IDLE, isPlaying = false, playWhenReady = false, expectedGeneration = genA)
+        val errorSnapshot = WorldRadioPlaybackBus.state.value
+
+        // Connectivity returns BEFORE bus collector runs!
+        harness.coordinator.onNetworkOnlineChanged(true)
+        assertEquals("Active stream error must trigger auto-skip to Station B", stationB, harness.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, harness.state.value.playbackStatus)
+        assertEquals(1, harness.state.value.retryAttempt)
+        assertEquals(listOf("st-a", "st-b"), ctrl.playedCalls.map { it.first.stationUuid })
+
+        // Subsequent collector invocation with the already-consumed error snapshot MUST NOT double-recover!
+        harness.coordinator.handleBusSnapshot(errorSnapshot)
+        assertEquals(stationB, harness.state.value.currentStation)
+        assertEquals(listOf("st-a", "st-b"), ctrl.playedCalls.map { it.first.stationUuid })
+
+        // (b) 1-station pool: background applyNetworkOnlineState(true) sets provisional IDLE, then collector
+        //     runs handleBusSnapshot BEFORE reconcileConnectivityOnMain() -> single ERROR transition!
+        WorldRadioPlaybackBus.resetForTests()
+        val harnessSingle = CoordinatorTestHarness(listOf(stationA))
+        harnessSingle.coordinator.beginHttpsStationPlay(stationA)
+        val genSingle = harnessSingle.coordinator.activeStreamGeneration
+        harnessSingle.connections.single().completeSuccess(FakeMediaControllerHandle())
+        WorldRadioPlaybackBus.updatePlayerSnapshot(Player.STATE_READY, isPlaying = true, playWhenReady = true, expectedGeneration = genSingle)
+        WorldRadioPlaybackBus.updateIcyTitle("Solo A", expectedGeneration = genSingle)
+        harnessSingle.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+
+        harnessSingle.coordinator.onNetworkOnlineChanged(false)
+        harnessSingle.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        WorldRadioPlaybackBus.reportError("ERROR_CODE_IO_NETWORK_CONNECTION_FAILED", expectedGeneration = genSingle)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(Player.STATE_IDLE, isPlaying = false, playWhenReady = false, expectedGeneration = genSingle)
+
+        harnessSingle.coordinator.applyNetworkOnlineState(true)
+        harnessSingle.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        harnessSingle.coordinator.reconcileConnectivityOnMain()
+        assertEquals(WorldRadioPlaybackStatus.ERROR, harnessSingle.state.value.playbackStatus)
+        assertEquals(WorldRadioPlaybackReason.ALL_RETRIES_FAILED, harnessSingle.state.value.playbackReason)
+        assertFalse(harnessSingle.timersActive)
+    }
+
+    @Test
+    fun `controller connection completing while offline retires unplayed request cleanly without phantom watchdog error`() {
+        // [P2-4] Start A -> lose network -> controller future completes while offline -> reconnect online
+        // -> advance past watchdog -> 0 play calls, watchdog canceled, UI transitions OFFLINE_BLOCKED -> IDLE (NEVER ERROR!).
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3")
+
+        // (a) Background applyNetworkOnlineState(false) runs before future completes on Main.
+        val harness1 = CoordinatorTestHarness(listOf(stationA))
+        harness1.coordinator.beginHttpsStationPlay(stationA)
+        val genA1 = harness1.coordinator.activeStreamGeneration
+        // Collect initial empty-title bus snapshot while online.
+        harness1.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertTrue(harness1.watchdogActive)
+        assertTrue(harness1.coordinator.hasPendingPlayIntentForTest())
+
+        // Lose network (background callback updates isOnline=false), then controller future completes while offline.
+        harness1.coordinator.applyNetworkOnlineState(false)
+        val ctrl1 = FakeMediaControllerHandle()
+        harness1.connections.single().completeSuccess(ctrl1)
+
+        assertTrue("Offline completion must NOT dispatch playStation", ctrl1.playedCalls.isEmpty())
+        assertFalse("Unplayed request retirement must cancel watchdog", harness1.watchdogActive)
+        assertFalse("Pending play intent must be cleared", harness1.coordinator.hasPendingPlayIntentForTest())
+        assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, harness1.state.value.playbackStatus)
+
+        // Reconnect online and fire original watchdog deadline: MUST stay IDLE, NEVER ERROR!
+        harness1.coordinator.onNetworkOnlineChanged(true)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, harness1.state.value.playbackStatus)
+        assertFalse(harness1.watchdogActive)
+        harness1.coordinator.onBufferingWatchdogTimeout(stationA, genA1)
+        assertEquals("Unplayed retired station must NEVER time out into ERROR", WorldRadioPlaybackStatus.IDLE, harness1.state.value.playbackStatus)
+        assertTrue(ctrl1.playedCalls.isEmpty())
+
+        // (b) Main-thread onNetworkOnlineChanged(false) BEFORE future completes also retires immediately.
+        WorldRadioPlaybackBus.resetForTests()
+        val harness2 = CoordinatorTestHarness(listOf(stationA))
+        harness2.coordinator.beginHttpsStationPlay(stationA)
+        val genA2 = harness2.coordinator.activeStreamGeneration
+        harness2.coordinator.onNetworkOnlineChanged(false)
+        assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, harness2.state.value.playbackStatus)
+        assertFalse(harness2.watchdogActive)
+        assertFalse(harness2.coordinator.hasPendingPlayIntentForTest())
+
+        val ctrl2 = FakeMediaControllerHandle()
+        harness2.connections.single().completeSuccess(ctrl2)
+        assertTrue(ctrl2.playedCalls.isEmpty())
+
+        harness2.coordinator.onNetworkOnlineChanged(true)
+        harness2.coordinator.onBufferingWatchdogTimeout(stationA, genA2)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, harness2.state.value.playbackStatus)
+        assertTrue(ctrl2.playedCalls.isEmpty())
+    }
+
+    @Test
+    fun `failed local ambient startup clears stopped playing or buffering stream state and stops timers`() {
+        // [P2-5] If ambientEngine.start() fails after stopping radio playback, UI must transition to IDLE
+        // (or OFFLINE_BLOCKED when offline), clear title, stop timers, and keep watchdog canceled.
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3")
+
+        // (a) A is PLAYING with title "Now A" and ticker active -> ambient start returns false -> IDLE!
+        val harnessPlaying = CoordinatorTestHarness(listOf(stationA))
+        harnessPlaying.coordinator.beginHttpsStationPlay(stationA)
+        val genPlaying = harnessPlaying.coordinator.activeStreamGeneration
+        val ctrl1 = FakeMediaControllerHandle()
+        harnessPlaying.connections.single().completeSuccess(ctrl1)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(Player.STATE_READY, isPlaying = true, playWhenReady = true, expectedGeneration = genPlaying)
+        WorldRadioPlaybackBus.updateIcyTitle("Now A", expectedGeneration = genPlaying)
+        harnessPlaying.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PLAYING, harnessPlaying.state.value.playbackStatus)
+        assertEquals("Now A", harnessPlaying.state.value.icyTitle)
+        assertTrue(harnessPlaying.timersActive)
+
+        assertFalse(harnessPlaying.coordinator.switchToAmbientLocal { false })
+        assertEquals(1, ctrl1.stoppedCount)
+        assertFalse(harnessPlaying.state.value.ambientPlaying)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, harnessPlaying.state.value.playbackStatus)
+        assertEquals(WorldRadioNetworkMode.IDLE, harnessPlaying.state.value.networkMode)
+        assertEquals("", harnessPlaying.state.value.icyTitle)
+        assertFalse("Timers must stop when ambient startup fails after stopping stream", harnessPlaying.timersActive)
+        assertFalse("Bus streamActive must be cleared", WorldRadioPlaybackBus.state.value.streamActive)
+
+        // (a2) Offline variant -> OFFLINE_BLOCKED.
+        harnessPlaying.coordinator.onNetworkOnlineChanged(false)
+        assertFalse(harnessPlaying.coordinator.switchToAmbientLocal { false })
+        assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, harnessPlaying.state.value.playbackStatus)
+        assertEquals(WorldRadioNetworkMode.OFFLINE_BLOCKED, harnessPlaying.state.value.networkMode)
+        assertFalse(harnessPlaying.timersActive)
+
+        // (b) A is connecting (BUFFERING with pending future and active watchdog) -> ambient fails -> IDLE!
+        WorldRadioPlaybackBus.resetForTests()
+        val harnessBuffering = CoordinatorTestHarness(listOf(stationA))
+        harnessBuffering.coordinator.beginHttpsStationPlay(stationA)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, harnessBuffering.state.value.playbackStatus)
+        assertTrue(harnessBuffering.watchdogActive)
+        assertTrue(harnessBuffering.coordinator.hasPendingPlayIntentForTest())
+
+        assertFalse(harnessBuffering.coordinator.switchToAmbientLocal { false })
+        assertEquals(WorldRadioPlaybackStatus.IDLE, harnessBuffering.state.value.playbackStatus)
+        assertEquals(WorldRadioNetworkMode.IDLE, harnessBuffering.state.value.networkMode)
+        assertFalse("Watchdog must stay canceled after failed ambient startup", harnessBuffering.watchdogActive)
+        assertFalse("Pending play intent must stay cleared", harnessBuffering.coordinator.hasPendingPlayIntentForTest())
+        assertFalse(harnessBuffering.timersActive)
+
+        // Settling the superseded pending future afterwards must NOT start playback.
+        val ctrl2 = FakeMediaControllerHandle()
+        harnessBuffering.connections.single().completeSuccess(ctrl2)
+        assertTrue(ctrl2.playedCalls.isEmpty())
+        assertEquals(WorldRadioPlaybackStatus.IDLE, harnessBuffering.state.value.playbackStatus)
+    }
+
     private fun testStation(uuid: String, name: String, url: String): WorldRadioStation =
         WorldRadioStation(
             stationUuid = uuid,
@@ -3008,11 +3389,14 @@ class WorldRadioTransportSecurityTest {
         val body: ByteArray = ByteArray(0),
     )
 
+    private class SocketWriteIoException(val ioCause: java.io.IOException) : java.io.IOException(ioCause)
+
     private class LocalTlsServer(
         private val serverSocket: SSLServerSocket,
         private val running: AtomicBoolean,
         private val shuttingDown: AtomicBoolean,
-        private val cancellationInitiated: AtomicBoolean,
+        private val activeConnectionCancels: CopyOnWriteArrayList<AtomicBoolean>,
+        private val pendingCancelTokens: AtomicInteger,
         private val acceptThread: Thread,
         private val acceptedSockets: CopyOnWriteArrayList<Socket>,
         private val workerThreads: CopyOnWriteArrayList<Thread>,
@@ -3020,9 +3404,16 @@ class WorldRadioTransportSecurityTest {
     ) : AutoCloseable {
         val port: Int get() = serverSocket.localPort
 
-        /** Explicitly signals that the test is now initiating a client cancellation or abort. */
-        fun markCancellationInitiated() {
-            cancellationInitiated.set(true)
+        /** Marks ONLY currently open connections as intentionally canceled by the client. */
+        fun markActiveConnectionsCanceled() {
+            for (flag in activeConnectionCancels) {
+                flag.set(true)
+            }
+        }
+
+        /** Arms connection-scoped cancellation tolerance for the next [count] accepted connections only. */
+        fun expectNextClientCancellation(count: Int = 1) {
+            pendingCancelTokens.addAndGet(count)
         }
 
         override fun close() {
@@ -3049,12 +3440,18 @@ class WorldRadioTransportSecurityTest {
         }
     }
 
-    private fun isExpectedSocketCloseIo(t: Throwable): Boolean =
-        t is java.net.SocketException ||
-            t is javax.net.ssl.SSLException ||
-            t is java.io.EOFException ||
-            t is java.net.SocketTimeoutException ||
-            (t is java.io.IOException && t.cause?.let(::isExpectedSocketCloseIo) == true)
+    private fun isSocketCloseIo(t: Throwable): Boolean = when (t) {
+        is java.net.SocketException,
+        is java.io.EOFException,
+        is java.nio.channels.ClosedChannelException,
+        is java.net.SocketTimeoutException,
+        -> true
+        is javax.net.ssl.SSLProtocolException,
+        is javax.net.ssl.SSLHandshakeException,
+        -> false
+        is java.io.IOException -> t.cause?.let(::isSocketCloseIo) == true
+        else -> false
+    }
 
     private fun startLocalTlsServer(
         allowClientCancellationIo: Boolean = false,
@@ -3087,6 +3484,7 @@ class WorldRadioTransportSecurityTest {
     private fun startRawLocalTlsServer(
         sslContext: SSLContext = testTlsFixture.serverSslContext,
         allowClientCancellationIo: Boolean = false,
+        allowHandshakeFailure: Boolean = false,
         handler: (reqLine: String, out: OutputStream) -> Unit,
     ): LocalTlsServer {
         val srv = sslContext.serverSocketFactory
@@ -3094,10 +3492,19 @@ class WorldRadioTransportSecurityTest {
         srv.enabledProtocols = arrayOf("TLSv1.3", "TLSv1.2")
         val running = AtomicBoolean(true)
         val shuttingDown = AtomicBoolean(false)
-        val cancellationInitiated = AtomicBoolean(false)
+        val activeConnectionCancels = CopyOnWriteArrayList<AtomicBoolean>()
+        val pendingCancelTokens = AtomicInteger(0)
         val acceptedSockets = CopyOnWriteArrayList<Socket>()
         val workerThreads = CopyOnWriteArrayList<Thread>()
         val workerErrors = CopyOnWriteArrayList<Throwable>()
+
+        fun consumeCancelToken(): Boolean {
+            while (true) {
+                val cur = pendingCancelTokens.get()
+                if (cur <= 0) return false
+                if (pendingCancelTokens.compareAndSet(cur, cur - 1)) return true
+            }
+        }
 
         val acceptThread = Thread({
             while (running.get() && !srv.isClosed) {
@@ -3107,13 +3514,27 @@ class WorldRadioTransportSecurityTest {
                     break
                 }
                 acceptedSockets.add(sock)
+                val connectionCanceled = AtomicBoolean(consumeCancelToken())
+                activeConnectionCancels.add(connectionCanceled)
                 val worker = Thread({
                     try {
-                        sock.use { conn ->
-                            conn.soTimeout = 1_500
-                            val reader = BufferedReader(InputStreamReader(conn.getInputStream(), StandardCharsets.US_ASCII))
-                            val reqLine = reader.readLine() ?: return@use
-                            val headers = LinkedHashMap<String, String>()
+                        sock.soTimeout = 1_500
+                        val reader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.US_ASCII))
+                        val reqLine = try {
+                            reader.readLine()
+                        } catch (t: Throwable) {
+                            val expectedCancel = connectionCanceled.get() || shuttingDown.get()
+                            val expectedHandshake = allowHandshakeFailure && t is javax.net.ssl.SSLException
+                            val expectedReadClose = expectedCancel &&
+                                (shuttingDown.get() || allowClientCancellationIo) &&
+                                isSocketCloseIo(t)
+                            if (!expectedHandshake && !expectedReadClose) {
+                                workerErrors.add(t)
+                            }
+                            return@Thread
+                        } ?: return@Thread
+                        val headers = LinkedHashMap<String, String>()
+                        try {
                             while (true) {
                                 val line = reader.readLine() ?: break
                                 if (line.isEmpty()) break
@@ -3123,21 +3544,64 @@ class WorldRadioTransportSecurityTest {
                                         line.substring(colon + 1).trim()
                                 }
                             }
-                            currentParsedHeaders.set(headers)
-                            currentServerPort.set(srv.localPort)
-                            try {
-                                handler(reqLine, conn.getOutputStream())
-                            } finally {
-                                currentParsedHeaders.remove()
-                                currentServerPort.remove()
+                        } catch (t: Throwable) {
+                            val expectedCancel = connectionCanceled.get() || shuttingDown.get()
+                            val expectedReadClose = expectedCancel &&
+                                (shuttingDown.get() || allowClientCancellationIo) &&
+                                isSocketCloseIo(t)
+                            if (!expectedReadClose) {
+                                workerErrors.add(t)
+                            }
+                            return@Thread
+                        }
+                        val trackedOut = object : FilterOutputStream(sock.getOutputStream()) {
+                            override fun write(b: Int) {
+                                try {
+                                    out.write(b)
+                                } catch (e: java.io.IOException) {
+                                    throw SocketWriteIoException(e)
+                                }
+                            }
+
+                            override fun write(b: ByteArray, off: Int, len: Int) {
+                                try {
+                                    out.write(b, off, len)
+                                } catch (e: java.io.IOException) {
+                                    throw SocketWriteIoException(e)
+                                }
+                            }
+
+                            override fun flush() {
+                                try {
+                                    out.flush()
+                                } catch (e: java.io.IOException) {
+                                    throw SocketWriteIoException(e)
+                                }
                             }
                         }
-                    } catch (t: Throwable) {
-                        val expectedTeardownIo = isExpectedSocketCloseIo(t) &&
-                            (shuttingDown.get() || (allowClientCancellationIo && cancellationInitiated.get()))
-                        if (!expectedTeardownIo) {
-                            workerErrors.add(t)
+                        currentParsedHeaders.set(headers)
+                        currentServerPort.set(srv.localPort)
+                        try {
+                            handler(reqLine, trackedOut)
+                        } catch (t: Throwable) {
+                            // Capture cancellation snapshot IMMEDIATELY BEFORE finally closes the socket.
+                            val cancelSnapshot = connectionCanceled.get() || shuttingDown.get()
+                            val expectedWriteClose = t is SocketWriteIoException &&
+                                cancelSnapshot &&
+                                (shuttingDown.get() || allowClientCancellationIo) &&
+                                isSocketCloseIo(t.ioCause)
+                            if (!expectedWriteClose) {
+                                workerErrors.add(if (t is SocketWriteIoException) t.ioCause else t)
+                            }
+                        } finally {
+                            currentParsedHeaders.remove()
+                            currentServerPort.remove()
                         }
+                    } catch (t: Throwable) {
+                        workerErrors.add(t)
+                    } finally {
+                        activeConnectionCancels.remove(connectionCanceled)
+                        runCatching { sock.close() }
                     }
                 }, "world-radio-tls-worker").apply { isDaemon = true }
                 workerThreads.add(worker)
@@ -3149,7 +3613,8 @@ class WorldRadioTransportSecurityTest {
             serverSocket = srv,
             running = running,
             shuttingDown = shuttingDown,
-            cancellationInitiated = cancellationInitiated,
+            activeConnectionCancels = activeConnectionCancels,
+            pendingCancelTokens = pendingCancelTokens,
             acceptThread = acceptThread,
             acceptedSockets = acceptedSockets,
             workerThreads = workerThreads,
