@@ -29,8 +29,8 @@ const PLANNING_MARKERS = [
 
 const DISABLED_THINKING_RE = /^(?:none|off|disabled)$/iu;
 const STRUCTURED_OUTPUT_RE = /^(?:json_schema|json_object)$/iu;
-const LEADING_UNSUPPORTED_STATUS_RE =
-  /^\s*(?:HTTP(?:\/\d(?:\.\d)?)?\s+|status(?:\s+code)?\s*[:=]?\s*)?(400|422)(?=$|[\s:"'({[])/iu;
+const LEADING_HTTP_STATUS_RE =
+  /^\s*(?:HTTP(?:\/\d(?:\.\d)?)?[\s:]+|status(?:[\s_]+code|Code)?(?:\s*[:=]\s*|\s+))?([1-5]\d{2})(?=$|[\s:"'({[])/iu;
 const isEnumerable = Object.prototype.propertyIsEnumerable;
 
 const isUnsupportedBudgetStatus = (status) => status === 400 || status === 422;
@@ -126,13 +126,14 @@ function shouldSkipBudgetInjection(read, negotiatedField) {
 
 function extractErrorStatusCode(errorMessage, extractStructured) {
   if (typeof errorMessage !== "string" || !errorMessage) return undefined;
+  const match = LEADING_HTTP_STATUS_RE.exec(errorMessage);
+  if (match) return Number(match[1]);
   if (typeof extractStructured === "function") {
     const state = { statusCode: undefined, tokens: new Set() };
     extractStructured(errorMessage, state);
     if (state.statusCode !== undefined) return state.statusCode;
   }
-  const match = LEADING_UNSUPPORTED_STATUS_RE.exec(errorMessage);
-  return match ? Number(match[1]) : undefined;
+  return undefined;
 }
 
 function uiResultNeedsPlanningGear(event) {
@@ -178,26 +179,33 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   let needsPlanning = true;
   let assistantStreaming = false;
   let pendingInjectedModelKey = "";
+  let turnBlockedReaction = false;
   const unsupportedModels = new Set();
 
-  pi.on("agent_start", () => {
+  const enterPlanning = (blockTurn = false) => {
+    needsPlanning = true;
+    if (blockTurn) turnBlockedReaction = true;
+  };
+  const resetSession = () => {
     needsPlanning = true;
     assistantStreaming = false;
     pendingInjectedModelKey = "";
-  });
+    turnBlockedReaction = false;
+  };
 
-  pi.on("agent_end", () => {
-    assistantStreaming = false;
-    pendingInjectedModelKey = "";
-  });
+  pi.on("agent_start", resetSession);
+  pi.on("agent_end", resetSession);
 
   pi.on("message_start", (event) => {
-    if (
-      event?.message?.role === "assistant" &&
-      event.message.stopReason !== "error"
-    ) {
-      assistantStreaming = true;
-      pendingInjectedModelKey = "";
+    const role = event?.message?.role;
+    if (role === "assistant") {
+      turnBlockedReaction = false;
+      if (event.message.stopReason !== "error") {
+        assistantStreaming = true;
+        pendingInjectedModelKey = "";
+      }
+    } else if (role === "user") {
+      enterPlanning(true);
     }
   });
 
@@ -213,23 +221,51 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   });
 
   pi.on("message_end", (event) => {
-    if (event?.message?.role !== "assistant") return;
-    assistantStreaming = false;
-    const status =
-      pendingInjectedModelKey && event.message.stopReason === "error"
-        ? extractErrorStatusCode(
-            event.message.errorMessage,
-            extractStructuredFieldsFromText,
-          )
-        : undefined;
-    if (isUnsupportedBudgetStatus(status)) {
-      unsupportedModels.add(pendingInjectedModelKey);
+    const msg = event?.message;
+    const role = msg?.role;
+    if (role === "assistant") {
+      assistantStreaming = false;
+      const isError = msg.stopReason === "error";
+      const status =
+        pendingInjectedModelKey && isError
+          ? extractErrorStatusCode(
+              msg.errorMessage,
+              extractStructuredFieldsFromText,
+            )
+          : undefined;
+      if (isUnsupportedBudgetStatus(status)) {
+        unsupportedModels.add(pendingInjectedModelKey);
+      }
+      pendingInjectedModelKey = "";
+      if (isError || msg.stopReason === "aborted") {
+        needsPlanning = true;
+        turnBlockedReaction = false;
+      }
+    } else if (
+      role === "user" ||
+      (role === "toolResult" && uiResultNeedsPlanningGear(msg))
+    ) {
+      enterPlanning(true);
     }
-    pendingInjectedModelKey = "";
   });
 
   pi.on("tool_result", (event) => {
-    needsPlanning = uiResultNeedsPlanningGear(event);
+    if (uiResultNeedsPlanningGear(event)) {
+      enterPlanning(true);
+    } else if (!turnBlockedReaction) {
+      needsPlanning = false;
+    }
+  });
+
+  pi.on("turn_end", (event) => {
+    turnBlockedReaction = false;
+    if (!Array.isArray(event?.toolResults)) return;
+    if (
+      event.toolResults.length === 0 ||
+      event.toolResults.some(uiResultNeedsPlanningGear)
+    ) {
+      needsPlanning = true;
+    }
   });
 
   pi.on("before_provider_request", (event, ctx) => {
@@ -246,6 +282,7 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
       pendingInjectedModelKey = prevPending;
       return undefined;
     }
+    turnBlockedReaction = false;
     const model = ctx?.model;
     if (!model?.reasoning) return undefined;
     const hint = budgetFor(model);

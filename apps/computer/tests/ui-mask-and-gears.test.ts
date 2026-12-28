@@ -2592,9 +2592,17 @@ it("auto-disables per model on HTTP 400 and 422 while preserving warmup attribut
         },
       });
 
-      if (testCase.preToolResult) {
-        emit("tool_result", cleanUiResult);
-      }
+      // Post-error recovery stays in planning gear; a fresh clean ui_exec
+      // resumes reaction gear (proving the non-injected error did not disable).
+      expect(
+        emit(
+          "before_provider_request",
+          { payload: { max_tokens: 4096 } },
+          localCtx,
+        ),
+        `recovery planning after ${testCase.name} (${status})`,
+      ).toBeUndefined();
+      emit("tool_result", cleanUiResult);
       const nextTurn = emit(
         "before_provider_request",
         { payload: { max_tokens: 4096 } },
@@ -3008,6 +3016,8 @@ it("preserves single-read eligible payload copies, clears pending attribution on
         errorMessage,
       },
     });
+    emit("agent_start", {});
+    emit("tool_result", cleanUiResult);
     expect(
       emit("before_provider_request", { payload: {} }, localCtx),
       `should disable on ${errorMessage}`,
@@ -3038,9 +3048,264 @@ it("preserves single-read eligible payload copies, clears pending attribution on
         errorMessage,
       },
     });
+    // Immediate post-error turn stays in planning gear; fresh clean ui_exec
+    // resumes reaction gear because the model was not disabled.
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `post-error planning on ${errorMessage}`,
+    ).toBeUndefined();
+    emit("tool_result", cleanUiResult);
     expect(
       emit("before_provider_request", { payload: {} }, localCtx),
       `must not disable on ${errorMessage}`,
+    ).toEqual({ reasoning_budget: THINKING_GEAR_REACTION_TOKENS });
+  }
+});
+
+it("prefers leading HTTP status codes over embedded JSON and enforces turn tool-batch and user-message planning boundaries", async () => {
+  const { THINKING_GEAR_REACTION_TOKENS, registerThinkingBudgetGears } =
+    await loadPiMcp();
+
+  const modelSelector = "localmodels-lib-x/x";
+  const localCtx = {
+    model: {
+      provider: "localmodels-lib-x",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8000/v1",
+      id: "x",
+      reasoning: true,
+    },
+  };
+  const cleanUi = {
+    toolName: "ui_exec",
+    isError: false,
+    content: [],
+  };
+
+  // 1. Leading HTTP status precedence before embedded JSON fallback:
+  // non-400/422 leading statuses MUST NOT let embedded {"status":422} disable,
+  // while leading 400/422 MUST NOT let embedded {"status":500} prevent disable.
+  for (const [errorMessage, shouldDisable] of [
+    ['500 upstream: {"status":422}', false],
+    ['HTTP/1.1 502 Bad Gateway: {"status":422}', false],
+    ['status: 503 {"status":400}', false],
+    ['429 Too Many Requests: {"status":422}', false],
+    ['422 Bad request: {"status":500}', true],
+    ['400 Bad Request: {"status":503}', true],
+    ['HTTP 422 Unprocessable Entity: {"status":500}', true],
+    ['status code: 400 {"status":500}', true],
+    // Non-status numeric tokens like "500px" or "422ms" never count as HTTP
+    // status prefixes, so embedded JSON fallback still governs.
+    ['500px layout error: {"status":422}', true],
+    ["422ms timeout", false],
+    ['{"status":422}', true],
+  ] as const) {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("agent_start", {});
+    emit("tool_result", cleanUi);
+    expect(emit("before_provider_request", { payload: {} }, localCtx)).toEqual({
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    const errMsg = {
+      role: "assistant",
+      stopReason: "error",
+      errorMessage,
+    };
+    emit("message_start", { message: errMsg });
+    emit("message_end", { message: errMsg });
+    // Post-error recovery turn stays in planning gear before a fresh clean ui_exec.
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `post-error planning: ${errorMessage}`,
+    ).toBeUndefined();
+    emit("agent_start", {});
+    emit("tool_result", cleanUi);
+    const after = emit("before_provider_request", { payload: {} }, localCtx);
+    if (shouldDisable) {
+      expect(after, `must disable: ${errorMessage}`).toBeUndefined();
+    } else {
+      expect(after, `must stay enabled: ${errorMessage}`).toEqual({
+        reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+      });
+    }
+  }
+
+  // 2. Blocked/rejected tool call that bypasses tool_result (only message_end
+  // and/or turn_end emit toolResult with isError: true) forces planning gear,
+  // and a subsequent clean ui_exec turn recovers reaction gear.
+  for (const mode of ["both", "message_end_only", "turn_end_only"] as const) {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("agent_start", {});
+    emit("tool_result", cleanUi);
+    expect(emit("before_provider_request", { payload: {} }, localCtx)).toEqual({
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    const assistantMsg = { role: "assistant", stopReason: "toolUse" };
+    emit("message_start", { message: assistantMsg });
+    emit("message_end", { message: assistantMsg });
+    const bad = { ...cleanUi, role: "toolResult", isError: true };
+    if (mode !== "turn_end_only") {
+      emit("message_end", { message: bad });
+    }
+    if (mode !== "message_end_only") {
+      emit("turn_end", { message: assistantMsg, toolResults: [bad] });
+    }
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `blocked tool (${mode})`,
+    ).toBeUndefined();
+
+    // Recovery after blocked turn: planning turn -> clean ui_exec -> reaction gear.
+    emit("message_start", { message: assistantMsg });
+    emit("message_end", { message: assistantMsg });
+    emit("tool_result", cleanUi);
+    emit("message_end", { message: { ...cleanUi, role: "toolResult" } });
+    emit("turn_end", {
+      message: assistantMsg,
+      toolResults: [{ ...cleanUi, role: "toolResult" }],
+    });
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `recovery after blocked (${mode})`,
+    ).toEqual({ reasoning_budget: THINKING_GEAR_REACTION_TOKENS });
+  }
+
+  // 3. Mixed tool batch [bad, ok] (plus [blocked, ok], [bash, ok], and no-turn_end
+  // sequential batch) keeps planning gear; recovery turn restores 96 tokens.
+  for (const variant of [
+    "bad_then_ok_with_turn_end",
+    "bad_then_ok_without_turn_end",
+    "blocked_then_ok",
+    "non_ui_then_ok",
+    "ok_then_bad",
+  ] as const) {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("agent_start", {});
+    emit("tool_result", cleanUi);
+    expect(emit("before_provider_request", { payload: {} }, localCtx)).toEqual({
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    const assistantMsg = { role: "assistant", stopReason: "toolUse" };
+    emit("message_start", { message: assistantMsg });
+    emit("message_end", { message: assistantMsg });
+
+    const bad = { ...cleanUi, role: "toolResult", isError: true };
+    const ok = { ...cleanUi, role: "toolResult" };
+    const bashOk = {
+      role: "toolResult",
+      toolName: "bash",
+      isError: false,
+      content: [{ type: "text", text: "ok" }],
+    };
+
+    if (variant === "bad_then_ok_with_turn_end") {
+      for (const t of [bad, ok]) {
+        emit("tool_result", t);
+        emit("message_end", { message: t });
+      }
+      emit("turn_end", { message: assistantMsg, toolResults: [bad, ok] });
+    } else if (variant === "bad_then_ok_without_turn_end") {
+      emit("tool_result", bad);
+      // An interleaved 1-token warmup must not clear the turn's blocked latch.
+      expect(
+        emit(
+          "before_provider_request",
+          { payload: { max_tokens: 1 } },
+          localCtx,
+        ),
+      ).toBeUndefined();
+      emit("tool_result", ok);
+    } else if (variant === "blocked_then_ok") {
+      emit("message_end", { message: bad });
+      emit("tool_result", ok);
+      emit("message_end", { message: ok });
+      emit("turn_end", { message: assistantMsg, toolResults: [bad, ok] });
+    } else if (variant === "non_ui_then_ok") {
+      for (const t of [bashOk, ok]) {
+        emit("tool_result", t);
+        emit("message_end", { message: t });
+      }
+      emit("turn_end", { message: assistantMsg, toolResults: [bashOk, ok] });
+    } else {
+      for (const t of [ok, bad]) {
+        emit("tool_result", t);
+        emit("message_end", { message: t });
+      }
+      emit("turn_end", { message: assistantMsg, toolResults: [ok, bad] });
+    }
+
+    // Next turn MUST stay in planning gear.
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `mixed batch (${variant})`,
+    ).toBeUndefined();
+
+    // Recovery turn (even without emitting message_start/turn_end) unlocks 96.
+    emit("tool_result", cleanUi);
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `recovery after mixed batch (${variant})`,
+    ).toEqual({ reasoning_budget: THINKING_GEAR_REACTION_TOKENS });
+  }
+
+  // 4. Assistant stop with empty toolResults and queued/new user messages
+  // always reset to planning gear, then recover after the next clean ui_exec.
+  for (const mode of [
+    "turn_end_empty_and_user_start",
+    "turn_end_empty_only",
+    "queued_user_steer_after_clean_ui",
+    "user_message_end_only",
+  ] as const) {
+    const { emit } = makeGearTestHarness(
+      registerThinkingBudgetGears,
+      modelSelector,
+      "reasoning_budget",
+    );
+    emit("agent_start", {});
+    emit("tool_result", cleanUi);
+    expect(emit("before_provider_request", { payload: {} }, localCtx)).toEqual({
+      reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+    });
+    const stopMsg = { role: "assistant", stopReason: "stop" };
+    emit("message_start", { message: stopMsg });
+    emit("message_end", { message: stopMsg });
+    if (mode === "turn_end_empty_and_user_start") {
+      emit("turn_end", { message: stopMsg, toolResults: [] });
+      emit("message_start", { message: { role: "user" } });
+    } else if (mode === "turn_end_empty_only") {
+      emit("turn_end", { message: stopMsg, toolResults: [] });
+    } else if (mode === "queued_user_steer_after_clean_ui") {
+      const ok = { ...cleanUi, role: "toolResult" };
+      emit("tool_result", ok);
+      emit("message_end", { message: ok });
+      emit("turn_end", { message: stopMsg, toolResults: [ok] });
+      emit("message_start", { message: { role: "user" } });
+      emit("message_end", { message: { role: "user" } });
+    } else {
+      emit("message_end", { message: { role: "user" } });
+    }
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `user/stop boundary (${mode})`,
+    ).toBeUndefined();
+
+    // Recovery after user/stop planning turn.
+    emit("tool_result", cleanUi);
+    expect(
+      emit("before_provider_request", { payload: {} }, localCtx),
+      `recovery after user/stop (${mode})`,
     ).toEqual({ reasoning_budget: THINKING_GEAR_REACTION_TOKENS });
   }
 });
