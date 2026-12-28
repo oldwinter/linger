@@ -617,6 +617,11 @@ func (l *Library) applyExplicitPresetBeforeBackendLoad(
 				omlx.NativeContextTokens(modelID),
 				modelID,
 			), l.isModelVLM(modelID))
+			if candidate.SpeculativeDecoding == ModelPresetSpeculativeDecodingDFlash ||
+				candidate.SpeculativeDecoding == ModelPresetSpeculativeDecodingMTP {
+				hasLoRA, hasMoE := omlx.DetectModelSpeculativeConflicts(ctx, modelID)
+				directCaps = ApplyModelOMLXConflictCapabilities(directCaps, hasLoRA, hasMoE)
+			}
 			normalized, _, clampErr := ClampAndValidateModelPreset(*candidate, directCaps)
 			if clampErr != nil {
 				return nil, omlx, OMLXTuningApplyResult{}, fmt.Errorf("validate model preset for %s: %w", modelID, clampErr)
@@ -719,6 +724,11 @@ func (l *Library) applyModelPresetBeforeOMLXLoad(
 				omlx.NativeContextTokens(modelID),
 				modelID,
 			), l.isModelVLM(modelID))
+			if raw.SpeculativeDecoding == ModelPresetSpeculativeDecodingDFlash ||
+				raw.SpeculativeDecoding == ModelPresetSpeculativeDecodingMTP {
+				hasLoRA, hasMoE := omlx.DetectModelSpeculativeConflicts(ctx, modelID)
+				directCaps = ApplyModelOMLXConflictCapabilities(directCaps, hasLoRA, hasMoE)
+			}
 			normalized, _, clampErr := ClampAndValidateModelPreset(raw, directCaps)
 			if clampErr != nil {
 				return nil, fmt.Errorf("read/clamp model preset for %s: %w", modelID, clampErr)

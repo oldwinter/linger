@@ -217,6 +217,11 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	switch terminalType {
 	case protocol.EventOperationFailed:
 		d.recordHealthTerminal(opModel, opEngine, healthWorkloadInteractive, true, false, yieldRequested)
+		if result.Diagnostics.StatusCode != nil {
+			if cls, ok := localmodels.ClassifyOMLXStructuredFailure(opEngine, *result.Diagnostics.StatusCode, result.Diagnostics.Code, nil); ok && cls.IsMetalOOM {
+				d.recordHealthOMLXMetalOOM(opModel, opEngine, cls)
+			}
+		}
 	case protocol.EventOperationCancelled:
 		d.recordHealthTerminal(opModel, opEngine, healthWorkloadInteractive, false, !yieldRequested, yieldRequested)
 	}
@@ -626,14 +631,32 @@ func terminalPayloadForWithQuotaAndWorktree(spec provider.OperationSpec, result 
 				failure.ExecutableOverrideSource = overrideSource
 			}
 		}
+		omlxMetalOOM := false
+		var omlxClass localmodels.OMLXInferenceErrorClassification
+		if result.Diagnostics.StatusCode != nil {
+			if cls, ok := localmodels.ClassifyOMLXStructuredFailure(spec.LocalEngine, *result.Diagnostics.StatusCode, result.Diagnostics.Code, nil); ok && cls.IsMetalOOM {
+				omlxMetalOOM = true
+				omlxClass = cls
+				if failure.Code == "" || failure.Code == "execution_failed" {
+					failure.Code = "model_service_error"
+				}
+			}
+		}
 		if includeDetail {
 			detailSource := result.PublicDetail
-			if detailSource == "" && result.QuotaLimit != nil {
+			if omlxMetalOOM {
+				detailSource = fmt.Sprintf(
+					"%s: %s suggested_actions=%s",
+					omlxClass.Code,
+					omlxClass.Summary,
+					strings.Join(omlxClass.SuggestedActions, ","),
+				)
+			} else if detailSource == "" && result.QuotaLimit != nil {
 				detailSource = provider.FormatQuotaWaitReason(spec.Provider, result.QuotaLimit.ResetsAt)
 			}
 			failure.Detail = provider.FormatFailureDetail(detailSource, result.Diagnostics)
 		}
-		payload := map[string]any{"code": "RUNTIME_EXECUTION_FAILED", "message": "Runtime execution failed", "retryable": false, "failure": failure}
+		payload := map[string]any{"code": "RUNTIME_EXECUTION_FAILED", "message": "Runtime execution failed", "retryable": omlxMetalOOM, "failure": failure}
 		if diagnostics := result.Diagnostics.Sanitized(); diagnostics != nil {
 			payload["diagnostics"] = diagnostics
 			if spec.Provider == "codex" && (diagnostics.Signal != "" || diagnostics.ExitCode != nil) {

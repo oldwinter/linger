@@ -3329,6 +3329,16 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 		}
 		return nil, true
 	case ActionDownload:
+		if len(action.SelectedFiles) > 0 {
+			cleanedFiles, filesErr := NormalizeOMLXActionSelectedFiles(action.SelectedFiles)
+			if filesErr != nil {
+				return &wire.LocalModelActionRefusal{
+					Code:   "INVALID_SELECTED_FILES",
+					Detail: "selected_files contains an invalid or disallowed relative filename",
+				}, true
+			}
+			action.SelectedFiles = cleanedFiles
+		}
 		defer l.beginUserPrefetchPreemption()()
 		l.mu.Lock()
 		known := l.current != nil

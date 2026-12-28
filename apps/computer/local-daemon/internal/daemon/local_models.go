@@ -839,8 +839,18 @@ func validLocalModelAction(action localmodels.Action) bool {
 	switch action.Name {
 	case localmodels.ActionRefresh:
 		return action.Model == "" && len(action.UnloadFirst) == 0 && !action.Force && !action.DeferUntilIdle && !action.ForceTerminate
-	case localmodels.ActionDownload, localmodels.ActionCancel, localmodels.ActionUnload, localmodels.ActionRemove:
-		return localmodels.ValidModelID(action.Model) && len(action.UnloadFirst) == 0 && !action.Force && !action.DeferUntilIdle && !action.ForceTerminate
+	case localmodels.ActionDownload:
+		if !localmodels.ValidModelID(action.Model) || len(action.UnloadFirst) != 0 || action.Force || action.DeferUntilIdle || action.ForceTerminate {
+			return false
+		}
+		if len(action.SelectedFiles) > 0 {
+			if _, err := localmodels.ValidateSelectedDownloadFiles(action.SelectedFiles); err != nil {
+				return false
+			}
+		}
+		return true
+	case localmodels.ActionCancel, localmodels.ActionUnload, localmodels.ActionRemove:
+		return localmodels.ValidModelID(action.Model) && len(action.UnloadFirst) == 0 && len(action.SelectedFiles) == 0 && !action.Force && !action.DeferUntilIdle && !action.ForceTerminate
 	case localmodels.ActionLoad:
 		if !localmodels.ValidModelID(action.Model) || action.DeferUntilIdle || action.ForceTerminate {
 			return false

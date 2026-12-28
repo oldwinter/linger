@@ -59,6 +59,18 @@ func newLoopbackOMLXLeakTestServer(t *testing.T) *httptest.Server {
 			_, _ = w.Write([]byte(`{"data":[{"id":"qwen-test","context_length":32768}]}`))
 		case "/admin/api/models/qwen-test/requests/req-1/abort":
 			_, _ = w.Write([]byte(`{"aborted":true}`))
+		case "/admin/api/hf/recommendations":
+			_, _ = w.Write([]byte(`{"chip_generation":"M4 Pro","recommendations":[{"id":"qwen3-8b:4bit","quantization":"oQe"}]}`))
+		case "/admin/api/models/qwen-test/moe-offload-fit":
+			_, _ = w.Write([]byte(`{"is_moe":true,"ssd_offload_feasible":true,"expert_resident_ratio":0.5}`))
+		case "/admin/api/hot-cache/clear":
+			_, _ = w.Write([]byte(`{"cleared":true,"freed_bytes":1024,"cleared_entries":2}`))
+		case "/admin/api/ssd-cache/clear":
+			_, _ = w.Write([]byte(`{"cleared":true,"freed_bytes":2048,"cleared_entries":4}`))
+		case "/admin/api/cache/probe":
+			_, _ = w.Write([]byte(`{"total_tokens":100,"hot_ram_blocks":1,"cold_ssd_blocks":1,"miss_blocks":0}`))
+		case "/admin/api/models/qwen-test/settings":
+			_, _ = w.Write([]byte(`{"turboquant_kv_enabled":false}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -229,6 +241,44 @@ func TestTransportCloneOneShotCallsDoNotLeakGoroutines(t *testing.T) {
 		}
 
 		waitForBoundedGoroutines(t, "probeOMLXBackendTelemetry(custom HTTPClient)", baseline, maxDelta, 2*time.Second)
+	})
+
+	t.Run("OMLXWave2Endpoints_NoTransportGoroutineLeaks", func(t *testing.T) {
+		srv := newLoopbackOMLXLeakTestServer(t)
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BinaryPath:       "/usr/local/bin/omlx",
+			BaseURL:          srv.URL,
+			APIKey:           "secret-key",
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		t.Cleanup(func() { _ = backend.Close(context.Background()) })
+		backend.client = srv.Client()
+
+		baseline := settleTestGoroutines(4)
+
+		for range iterations {
+			if recs, err := FetchOMLXHFRecommendations(context.Background(), srv.URL, "secret-key", srv.Client(), 2*time.Second); err != nil || !recs.Supported {
+				t.Fatalf("FetchOMLXHFRecommendations: %+v err=%v", recs, err)
+			}
+			if fit, err := FetchOMLXMoEOffloadFit(context.Background(), srv.URL, "secret-key", "qwen-test", srv.Client(), 2*time.Second); err != nil || !fit.Supported {
+				t.Fatalf("FetchOMLXMoEOffloadFit: %+v err=%v", fit, err)
+			}
+			if clr, err := ClearOMLXHotCache(context.Background(), srv.URL, "secret-key", true, srv.Client(), 2*time.Second); err != nil || !clr.Cleared {
+				t.Fatalf("ClearOMLXHotCache: %+v err=%v", clr, err)
+			}
+			if clr, err := ClearOMLXSSDCache(context.Background(), srv.URL, "secret-key", true, srv.Client(), 2*time.Second); err != nil || !clr.Cleared {
+				t.Fatalf("ClearOMLXSSDCache: %+v err=%v", clr, err)
+			}
+			if prb, err := ProbeOMLXCache(context.Background(), srv.URL, "secret-key", OMLXCacheProbeRequest{Prompt: "hello", ModelID: "qwen-test"}, srv.Client(), 2*time.Second); err != nil || !prb.Supported {
+				t.Fatalf("ProbeOMLXCache: %+v err=%v", prb, err)
+			}
+			_, _ = backend.DetectModelSpeculativeConflicts(context.Background(), "qwen-test")
+		}
+
+		waitForBoundedGoroutines(t, "OMLXWave2Endpoints(40 iterations)", baseline, maxDelta, 2*time.Second)
 	})
 
 	t.Run("CustomNonStandardRoundTripperNotClosed", func(t *testing.T) {

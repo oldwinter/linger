@@ -66,7 +66,8 @@ var (
 )
 
 // ModelPreset stores per-model pre-load runtime defaults and, for managed oMLX
-// models, memory, KV cache, vision encoder, power, and thinking budget overrides.
+// models, memory, KV cache, vision encoder, power, thinking budget, and
+// speculative decoding overrides.
 type ModelPreset struct {
 	ContextLength        *uint64  `json:"context_length,omitempty"`
 	Temperature          *float64 `json:"temperature,omitempty"`
@@ -78,6 +79,10 @@ type ModelPreset struct {
 	SkipVisionEncoder    *bool    `json:"skip_vision_encoder,omitempty"`
 	GPUPowerLimitW       *int     `json:"gpu_power_limit_w,omitempty"`
 	ThinkingBudgetTokens *int     `json:"thinking_budget_tokens,omitempty"`
+	SpeculativeDecoding  string   `json:"speculative_decoding,omitempty"`
+	SpeculativeDrafter   string   `json:"speculative_drafter,omitempty"`
+	LoRAAdapter          string   `json:"lora_adapter,omitempty"`
+	MoEOffloadEnabled    *bool    `json:"moe_offload_enabled,omitempty"`
 	UpdatedAt            string   `json:"updated_at,omitempty"`
 }
 
@@ -92,7 +97,11 @@ func (p ModelPreset) IsEmpty() bool {
 		p.KVCacheCompression == "" &&
 		p.SkipVisionEncoder == nil &&
 		p.GPUPowerLimitW == nil &&
-		p.ThinkingBudgetTokens == nil
+		p.ThinkingBudgetTokens == nil &&
+		p.SpeculativeDecoding == "" &&
+		p.SpeculativeDrafter == "" &&
+		p.LoRAAdapter == "" &&
+		p.MoEOffloadEnabled == nil
 }
 
 // ModelPresetFile is the persisted on-disk JSON document at
@@ -141,6 +150,9 @@ type ModelPresetCapabilities struct {
 	SupportsSkipVisionEncoder                 bool              `json:"supports_skip_vision_encoder"`
 	SupportsGPUPowerLimit                     bool              `json:"supports_gpu_power_limit"`
 	SupportsThinkingBudget                    bool              `json:"supports_thinking_budget"`
+	SupportsSpeculativeDecoding               bool              `json:"supports_speculative_decoding"`
+	HasActiveLoRA                             bool              `json:"has_active_lora,omitempty"`
+	MoEOffloadEnabled                         bool              `json:"moe_offload_enabled,omitempty"`
 	SupportsReloadApply                       bool              `json:"supports_reload_apply"`
 	KVCacheCompressionRequiresReload          bool              `json:"kv_cache_compression_requires_reload,omitempty"`
 	KVCacheCompressionInvalidatesLegacyPrefix bool              `json:"kv_cache_compression_invalidates_legacy_prefix_cache,omitempty"`
@@ -426,6 +438,7 @@ func ResolveModelPresetCapabilities(
 		caps.SupportsKVCacheCompression = true
 		caps.SupportsGPUPowerLimit = true
 		caps.SupportsThinkingBudget = true
+		caps.SupportsSpeculativeDecoding = true
 		caps.KVCacheCompressionRequiresReload = true
 		caps.KVCacheCompressionInvalidatesLegacyPrefix = true
 		caps.KVCacheCompressionNote = omlxKVCacheCompressionReloadNoteText
@@ -654,6 +667,62 @@ func ClampAndValidateModelPreset(
 		out.ThinkingBudgetTokens = &v
 	}
 
+	if in.SpeculativeDecoding != "" {
+		normSpec, specErr := NormalizeSpeculativeDecoding(in.SpeculativeDecoding)
+		if specErr != nil {
+			return ModelPreset{}, nil, specErr
+		}
+		if caps.Engine != EngineOMLX || !caps.Managed || !caps.SupportsSpeculativeDecoding {
+			return ModelPreset{}, nil, fmt.Errorf("%w: speculative_decoding", ErrUnsupportedOMLXPresetField)
+		}
+		out.SpeculativeDecoding = normSpec
+	}
+
+	if in.SpeculativeDrafter != "" {
+		validDrafter, drafterErr := ValidateSpeculativeDrafter(in.SpeculativeDrafter)
+		if drafterErr != nil {
+			return ModelPreset{}, nil, drafterErr
+		}
+		if caps.Engine != EngineOMLX || !caps.Managed || !caps.SupportsSpeculativeDecoding {
+			return ModelPreset{}, nil, fmt.Errorf("%w: speculative_drafter", ErrUnsupportedOMLXPresetField)
+		}
+		if out.SpeculativeDecoding != ModelPresetSpeculativeDecodingDFlash && out.SpeculativeDecoding != ModelPresetSpeculativeDecodingMTP {
+			return ModelPreset{}, nil, errors.New("speculative_drafter requires speculative_decoding to be \"dflash\" or \"mtp\"")
+		}
+		out.SpeculativeDrafter = validDrafter
+	}
+
+	if in.LoRAAdapter != "" {
+		validLoRA, loraErr := ValidateOMLXLoRAAdapter(in.LoRAAdapter)
+		if loraErr != nil {
+			return ModelPreset{}, nil, loraErr
+		}
+		if caps.Engine != EngineOMLX || !caps.Managed {
+			return ModelPreset{}, nil, fmt.Errorf("%w: lora_adapter", ErrUnsupportedOMLXPresetField)
+		}
+		out.LoRAAdapter = validLoRA
+	}
+
+	if in.MoEOffloadEnabled != nil {
+		if caps.Engine != EngineOMLX || !caps.Managed {
+			return ModelPreset{}, nil, fmt.Errorf("%w: moe_offload_enabled", ErrUnsupportedOMLXPresetField)
+		}
+		v := *in.MoEOffloadEnabled
+		out.MoEOffloadEnabled = &v
+	}
+
+	// Mandatory server-side mutual-exclusion guard: enabling DFlash or MTP
+	// speculative decoding MUST fail closed when active LoRA or MoE SSD Offload
+	// is enabled on the preset or target model.
+	if out.SpeculativeDecoding == ModelPresetSpeculativeDecodingDFlash || out.SpeculativeDecoding == ModelPresetSpeculativeDecodingMTP {
+		if caps.HasActiveLoRA || out.LoRAAdapter != "" {
+			return ModelPreset{}, nil, ErrSpeculativeLoRAConflict
+		}
+		if caps.MoEOffloadEnabled || (out.MoEOffloadEnabled != nil && *out.MoEOffloadEnabled) {
+			return ModelPreset{}, nil, ErrSpeculativeMoEOffloadConflict
+		}
+	}
+
 	out.UpdatedAt = in.UpdatedAt
 	return out, clamped, nil
 }
@@ -663,6 +732,9 @@ func cloneModelPreset(in ModelPreset) ModelPreset {
 		HotCacheMaxSize:      in.HotCacheMaxSize,
 		PagedSSDCacheMaxSize: in.PagedSSDCacheMaxSize,
 		KVCacheCompression:   in.KVCacheCompression,
+		SpeculativeDecoding:  in.SpeculativeDecoding,
+		SpeculativeDrafter:   in.SpeculativeDrafter,
+		LoRAAdapter:          in.LoRAAdapter,
 		UpdatedAt:            in.UpdatedAt,
 	}
 	if in.ContextLength != nil {
@@ -692,6 +764,10 @@ func cloneModelPreset(in ModelPreset) ModelPreset {
 	if in.ThinkingBudgetTokens != nil {
 		v := *in.ThinkingBudgetTokens
 		out.ThinkingBudgetTokens = &v
+	}
+	if in.MoEOffloadEnabled != nil {
+		v := *in.MoEOffloadEnabled
+		out.MoEOffloadEnabled = &v
 	}
 	return out
 }

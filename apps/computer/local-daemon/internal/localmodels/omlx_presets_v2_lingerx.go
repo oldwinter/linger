@@ -26,6 +26,12 @@ const (
 	ModelPresetKVCacheCompressionAffine8 = "affine8"
 	ModelPresetKVCacheCompressionAffine4 = "affine4"
 
+	ModelPresetSpeculativeDecodingOff    = "off"
+	ModelPresetSpeculativeDecodingDFlash = "dflash"
+	ModelPresetSpeculativeDecodingMTP    = "mtp"
+	MaxOMLXSpeculativeDrafterLen         = 160
+	MaxOMLXLoRAAdapterLen                = 160
+
 	ModelPresetMinGPUPowerLimitW         = 10
 	ModelPresetMaxGPUPowerLimitW         = 120
 	ModelPresetMinThinkingBudgetTokens   = 256
@@ -52,6 +58,14 @@ var (
 	// ErrOMLXUpdateCheckUnsupported indicates the loopback oMLX server does not
 	// expose GET /admin/api/update-check (older oMLX or admin auth disabled).
 	ErrOMLXUpdateCheckUnsupported = errors.New("omlx update-check endpoint is not supported")
+
+	// ErrSpeculativeLoRAConflict indicates DFlash/MTP speculative decoding
+	// cannot be enabled while an active LoRA adapter is configured on the model.
+	ErrSpeculativeLoRAConflict = errors.New("speculative decoding (dflash/mtp) cannot be enabled while a LoRA adapter is active")
+
+	// ErrSpeculativeMoEOffloadConflict indicates DFlash/MTP speculative
+	// decoding cannot be enabled while MoE SSD offload is enabled on the model.
+	ErrSpeculativeMoEOffloadConflict = errors.New("speculative decoding (dflash/mtp) cannot be enabled while MoE SSD offload is enabled")
 )
 
 // ModelPresetFieldPresence records which configurable fields were explicitly
@@ -69,16 +83,25 @@ type ModelPresetFieldPresence struct {
 	SkipVisionEncoder    bool
 	GPUPowerLimitW       bool
 	ThinkingBudgetTokens bool
+	SpeculativeDecoding  bool
+	SpeculativeDrafter   bool
+	LoRAAdapter          bool
+	MoEOffloadEnabled    bool
 }
 
-// OMLXV2ExplicitClears records v0.8.9 preset fields that a caller explicitly
-// cleared (for example via JSON null or empty string) so PUT /admin/api/models/{id}/settings
-// receives the corresponding reset value even when no prior local preset existed.
+// OMLXV2ExplicitClears records v0.8.9/Wave-2 preset fields that a caller
+// explicitly cleared (for example via JSON null or empty string) so
+// PUT /admin/api/models/{id}/settings receives the corresponding reset value
+// even when no prior local preset existed.
 type OMLXV2ExplicitClears struct {
 	ClearKVCacheCompression   bool
 	ClearSkipVisionEncoder    bool
 	ClearGPUPowerLimitW       bool
 	ClearThinkingBudgetTokens bool
+	ClearSpeculativeDecoding  bool
+	ClearSpeculativeDrafter   bool
+	ClearLoRAAdapter          bool
+	ClearMoEOffloadEnabled    bool
 }
 
 // OMLXSettingsFieldGroup binds one LingerX preset field name and capability
@@ -299,17 +322,90 @@ func NormalizeKVCacheCompression(raw string) (string, error) {
 	}
 }
 
-// HasOMLXV2Settings reports whether preset configures any of the four managed
-// oMLX v0.8.9 preset extension fields.
+// NormalizeSpeculativeDecoding strictly validates speculative_decoding against
+// exact lowercase values "", "off", "dflash", or "mtp", failing closed on any
+// unknown spelling, uppercase letters, or leading/trailing whitespace.
+func NormalizeSpeculativeDecoding(raw string) (string, error) {
+	switch raw {
+	case "", ModelPresetSpeculativeDecodingOff, ModelPresetSpeculativeDecodingDFlash, ModelPresetSpeculativeDecodingMTP:
+		return raw, nil
+	default:
+		return "", fmt.Errorf("invalid speculative_decoding %q (expected exact lowercase \"\", \"off\", \"dflash\", or \"mtp\")", raw)
+	}
+}
+
+// ValidateSpeculativeDrafter strictly validates an optional speculative drafter
+// model identifier. Empty string clears the drafter; non-empty values must be
+// bounded safe ASCII identifiers (no whitespace, control characters, path
+// traversal "..", backslashes, percent-encoding, query/fragment, or leading "-").
+func ValidateSpeculativeDrafter(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if raw != strings.TrimSpace(raw) {
+		return "", errors.New("speculative_drafter must not contain leading or trailing whitespace")
+	}
+	if len(raw) > MaxOMLXSpeculativeDrafterLen {
+		return "", fmt.Errorf("speculative_drafter exceeds maximum length of %d bytes", MaxOMLXSpeculativeDrafterLen)
+	}
+	if strings.HasPrefix(raw, "/") || strings.HasSuffix(raw, "/") || strings.HasPrefix(raw, "-") ||
+		strings.Contains(raw, "..") || strings.Contains(raw, "//") {
+		return "", errors.New("speculative_drafter contains disallowed path traversal or prefix characters")
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		isAllowedPunct := c == '.' || c == '_' || c == '-' || c == ':' || c == '/'
+		if !isAlphaNum && !isAllowedPunct {
+			return "", errors.New("speculative_drafter contains disallowed characters")
+		}
+	}
+	return raw, nil
+}
+
+// ValidateOMLXLoRAAdapter strictly validates an optional LoRA adapter
+// identifier without allowing path traversal, control characters, or shell
+// injection syntax.
+func ValidateOMLXLoRAAdapter(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if raw != strings.TrimSpace(raw) {
+		return "", errors.New("lora_adapter must not contain leading or trailing whitespace")
+	}
+	if len(raw) > MaxOMLXLoRAAdapterLen {
+		return "", fmt.Errorf("lora_adapter exceeds maximum length of %d bytes", MaxOMLXLoRAAdapterLen)
+	}
+	if strings.HasPrefix(raw, "/") || strings.HasSuffix(raw, "/") || strings.HasPrefix(raw, "-") ||
+		strings.Contains(raw, "..") || strings.Contains(raw, "//") {
+		return "", errors.New("lora_adapter contains disallowed path traversal or prefix characters")
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		isAllowedPunct := c == '.' || c == '_' || c == '-' || c == ':' || c == '/'
+		if !isAlphaNum && !isAllowedPunct {
+			return "", errors.New("lora_adapter contains disallowed characters")
+		}
+	}
+	return raw, nil
+}
+
+// HasOMLXV2Settings reports whether preset configures any of the managed oMLX
+// v0.8.9 or Wave 2 preset extension fields.
 func (p ModelPreset) HasOMLXV2Settings() bool {
 	return p.KVCacheCompression != "" ||
 		p.SkipVisionEncoder != nil ||
 		p.GPUPowerLimitW != nil ||
-		p.ThinkingBudgetTokens != nil
+		p.ThinkingBudgetTokens != nil ||
+		p.SpeculativeDecoding != "" ||
+		p.SpeculativeDrafter != "" ||
+		p.LoRAAdapter != "" ||
+		p.MoEOffloadEnabled != nil
 }
 
 // validateOMLXV2FieldPresence enforces strict managed-oMLX gating on ALL
-// presence bits for the four oMLX v0.8.9 preset fields (including explicit
+// presence bits for oMLX v0.8.9 and Wave 2 preset fields (including explicit
 // clear values "" and null) before any preset merge or persistence occurs.
 func validateOMLXV2FieldPresence(presence ModelPresetFieldPresence, caps ModelPresetCapabilities) error {
 	var presentV2 []string
@@ -324,6 +420,18 @@ func validateOMLXV2FieldPresence(presence ModelPresetFieldPresence, caps ModelPr
 	}
 	if presence.ThinkingBudgetTokens {
 		presentV2 = append(presentV2, "thinking_budget_tokens")
+	}
+	if presence.SpeculativeDecoding {
+		presentV2 = append(presentV2, "speculative_decoding")
+	}
+	if presence.SpeculativeDrafter {
+		presentV2 = append(presentV2, "speculative_drafter")
+	}
+	if presence.LoRAAdapter {
+		presentV2 = append(presentV2, "lora_adapter")
+	}
+	if presence.MoEOffloadEnabled {
+		presentV2 = append(presentV2, "moe_offload_enabled")
 	}
 	if len(presentV2) == 0 {
 		return nil
@@ -345,6 +453,9 @@ func validateOMLXV2FieldPresence(presence ModelPresetFieldPresence, caps ModelPr
 	}
 	if presence.ThinkingBudgetTokens && !caps.SupportsThinkingBudget {
 		return fmt.Errorf("%w: thinking_budget_tokens", ErrUnsupportedOMLXPresetField)
+	}
+	if (presence.SpeculativeDecoding || presence.SpeculativeDrafter) && !caps.SupportsSpeculativeDecoding {
+		return fmt.Errorf("%w: speculative_decoding", ErrUnsupportedOMLXPresetField)
 	}
 	return nil
 }
@@ -416,6 +527,26 @@ func mergeModelPresetPatch(existing ModelPreset, incoming ModelPreset, presence 
 			out.ThinkingBudgetTokens = nil
 		}
 	}
+	if presence.SpeculativeDecoding {
+		out.SpeculativeDecoding = incoming.SpeculativeDecoding
+		if (incoming.SpeculativeDecoding == "" || incoming.SpeculativeDecoding == ModelPresetSpeculativeDecodingOff) && !presence.SpeculativeDrafter {
+			out.SpeculativeDrafter = ""
+		}
+	}
+	if presence.SpeculativeDrafter {
+		out.SpeculativeDrafter = incoming.SpeculativeDrafter
+	}
+	if presence.LoRAAdapter {
+		out.LoRAAdapter = incoming.LoRAAdapter
+	}
+	if presence.MoEOffloadEnabled {
+		if incoming.MoEOffloadEnabled != nil {
+			v := *incoming.MoEOffloadEnabled
+			out.MoEOffloadEnabled = &v
+		} else {
+			out.MoEOffloadEnabled = nil
+		}
+	}
 	return out
 }
 
@@ -424,6 +555,15 @@ func mergeModelPresetPatch(existing ModelPreset, incoming ModelPreset, presence 
 func ApplyModelVisionCapability(caps ModelPresetCapabilities, isVLM bool) ModelPresetCapabilities {
 	caps.IsVLM = isVLM
 	caps.SupportsSkipVisionEncoder = !caps.ReadOnly && caps.Managed && caps.Engine == EngineOMLX && isVLM
+	return caps
+}
+
+// ApplyModelOMLXConflictCapabilities records whether the target model has an
+// active LoRA adapter or MoE SSD offload enabled so DFlash/MTP speculative
+// decoding mutual-exclusion checks execute fail-closed.
+func ApplyModelOMLXConflictCapabilities(caps ModelPresetCapabilities, hasActiveLoRA, moeOffloadEnabled bool) ModelPresetCapabilities {
+	caps.HasActiveLoRA = caps.HasActiveLoRA || hasActiveLoRA
+	caps.MoEOffloadEnabled = caps.MoEOffloadEnabled || moeOffloadEnabled
 	return caps
 }
 
@@ -567,6 +707,90 @@ func BuildOMLXModelSettingsGroups(
 		})
 	}
 
+	targetSpec := ""
+	targetDrafter := ""
+	if target != nil {
+		targetSpec = target.SpeculativeDecoding
+		targetDrafter = target.SpeculativeDrafter
+	}
+	prevSpec := ""
+	prevDrafter := ""
+	if prev != nil {
+		prevSpec = prev.SpeculativeDecoding
+		prevDrafter = prev.SpeculativeDrafter
+	}
+	if targetSpec != "" || prevSpec != "" || targetDrafter != "" || prevDrafter != "" ||
+		clears.ClearSpeculativeDecoding || clears.ClearSpeculativeDrafter {
+		var patch map[string]any
+		keys := []string{"speculative_decoding", "speculative_enabled", "speculative_drafter"}
+		switch targetSpec {
+		case ModelPresetSpeculativeDecodingDFlash, ModelPresetSpeculativeDecodingMTP:
+			patch = map[string]any{
+				"speculative_decoding": targetSpec,
+				"speculative_enabled":  true,
+			}
+			if targetDrafter != "" {
+				patch["speculative_drafter"] = targetDrafter
+			} else if prevDrafter != "" || clears.ClearSpeculativeDrafter {
+				patch["speculative_drafter"] = nil
+			}
+		case ModelPresetSpeculativeDecodingOff, "":
+			patch = map[string]any{
+				"speculative_decoding": ModelPresetSpeculativeDecodingOff,
+				"speculative_enabled":  false,
+				"speculative_drafter":  nil,
+			}
+		}
+		if len(patch) > 0 {
+			groups = append(groups, OMLXSettingsFieldGroup{
+				PresetField: "speculative_decoding",
+				Capability:  "speculative_decoding",
+				APIKeys:     keys,
+				Patch:       patch,
+			})
+		}
+	}
+
+	targetLoRA := ""
+	if target != nil {
+		targetLoRA = target.LoRAAdapter
+	}
+	prevLoRA := ""
+	if prev != nil {
+		prevLoRA = prev.LoRAAdapter
+	}
+	if targetLoRA != "" || prevLoRA != "" || clears.ClearLoRAAdapter {
+		var val any
+		if targetLoRA != "" {
+			val = targetLoRA
+		}
+		groups = append(groups, OMLXSettingsFieldGroup{
+			PresetField: "lora_adapter",
+			Capability:  "lora_adapter",
+			APIKeys:     []string{"lora_adapter"},
+			Patch:       map[string]any{"lora_adapter": val},
+		})
+	}
+
+	var targetMoE *bool
+	if target != nil && target.MoEOffloadEnabled != nil {
+		v := *target.MoEOffloadEnabled
+		targetMoE = &v
+	}
+	prevMoE := prev != nil && prev.MoEOffloadEnabled != nil
+	if targetMoE != nil || prevMoE || clears.ClearMoEOffloadEnabled {
+		val := false
+		if targetMoE != nil {
+			val = *targetMoE
+		}
+		groups = append(groups, OMLXSettingsFieldGroup{
+			PresetField: "moe_offload_enabled",
+			Capability:  "moe_offload_enabled",
+			APIKeys:     []string{"moe_offload_enabled"},
+			Patch:       map[string]any{"moe_offload_enabled": val},
+		})
+	}
+
 	return groups
 }
 
@@ -665,6 +889,33 @@ func StripUnsupportedPresetFields(preset ModelPreset, fallback *ModelPreset, uns
 				out.ThinkingBudgetTokens = &v
 			} else {
 				out.ThinkingBudgetTokens = nil
+			}
+		case "speculative_decoding":
+			if fallback != nil {
+				out.SpeculativeDecoding = fallback.SpeculativeDecoding
+				out.SpeculativeDrafter = fallback.SpeculativeDrafter
+			} else {
+				out.SpeculativeDecoding = ""
+				out.SpeculativeDrafter = ""
+			}
+		case "speculative_drafter":
+			if fallback != nil {
+				out.SpeculativeDrafter = fallback.SpeculativeDrafter
+			} else {
+				out.SpeculativeDrafter = ""
+			}
+		case "lora_adapter":
+			if fallback != nil {
+				out.LoRAAdapter = fallback.LoRAAdapter
+			} else {
+				out.LoRAAdapter = ""
+			}
+		case "moe_offload_enabled":
+			if fallback != nil && fallback.MoEOffloadEnabled != nil {
+				v := *fallback.MoEOffloadEnabled
+				out.MoEOffloadEnabled = &v
+			} else {
+				out.MoEOffloadEnabled = nil
 			}
 		}
 	}
@@ -892,6 +1143,30 @@ func BuildOMLXCompensationGroups(prev *ModelPreset, appliedGroups []string) []OM
 			} else {
 				clears.ClearThinkingBudgetTokens = true
 			}
+		case "speculative_decoding":
+			if prev != nil && prev.SpeculativeDecoding != "" {
+				filteredPrev.SpeculativeDecoding = prev.SpeculativeDecoding
+				filteredPrev.SpeculativeDrafter = prev.SpeculativeDrafter
+				if prev.SpeculativeDrafter == "" {
+					clears.ClearSpeculativeDrafter = true
+				}
+			} else {
+				clears.ClearSpeculativeDecoding = true
+				clears.ClearSpeculativeDrafter = true
+			}
+		case "lora_adapter":
+			if prev != nil && prev.LoRAAdapter != "" {
+				filteredPrev.LoRAAdapter = prev.LoRAAdapter
+			} else {
+				clears.ClearLoRAAdapter = true
+			}
+		case "moe_offload_enabled":
+			if prev != nil && prev.MoEOffloadEnabled != nil {
+				v := *prev.MoEOffloadEnabled
+				filteredPrev.MoEOffloadEnabled = &v
+			} else {
+				clears.ClearMoEOffloadEnabled = true
+			}
 		}
 	}
 	return BuildOMLXModelSettingsGroups(&filteredPrev, nil, clears)
@@ -949,6 +1224,27 @@ func (b *OMLXBackend) CompensateModelPresetV2Groups(
 				tracked.ThinkingBudgetTokens = &v
 			} else {
 				tracked.ThinkingBudgetTokens = nil
+			}
+		case "speculative_decoding":
+			if prev != nil {
+				tracked.SpeculativeDecoding = prev.SpeculativeDecoding
+				tracked.SpeculativeDrafter = prev.SpeculativeDrafter
+			} else {
+				tracked.SpeculativeDecoding = ""
+				tracked.SpeculativeDrafter = ""
+			}
+		case "lora_adapter":
+			if prev != nil {
+				tracked.LoRAAdapter = prev.LoRAAdapter
+			} else {
+				tracked.LoRAAdapter = ""
+			}
+		case "moe_offload_enabled":
+			if prev != nil && prev.MoEOffloadEnabled != nil {
+				v := *prev.MoEOffloadEnabled
+				tracked.MoEOffloadEnabled = &v
+			} else {
+				tracked.MoEOffloadEnabled = nil
 			}
 		}
 	}
@@ -1623,6 +1919,18 @@ func parsePutModelPresetPatch(raw []byte, req putModelPresetRequest) (ModelPrese
 	if isExplicitNull(nested, "kv_cache_compression") || isExplicitNull(top, "kv_cache_compression") {
 		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, errors.New("kv_cache_compression must be a string (\"\", \"off\", \"affine8\", or \"affine4\") and cannot be null")
 	}
+	if isExplicitNull(nested, "speculative_decoding") || isExplicitNull(top, "speculative_decoding") {
+		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, errors.New("speculative_decoding must be a string (\"\", \"off\", \"dflash\", or \"mtp\") and cannot be null")
+	}
+	if isExplicitNull(nested, "speculative_drafter") || isExplicitNull(top, "speculative_drafter") {
+		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, errors.New("speculative_drafter must be a string and cannot be null")
+	}
+	if isExplicitNull(nested, "lora_adapter") || isExplicitNull(top, "lora_adapter") {
+		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, errors.New("lora_adapter must be a string and cannot be null")
+	}
+	if isExplicitNull(nested, "moe_offload_enabled") || isExplicitNull(top, "moe_offload_enabled") {
+		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, errors.New("moe_offload_enabled must be a boolean and cannot be null")
+	}
 
 	var (
 		incoming ModelPreset
@@ -1781,6 +2089,74 @@ func parsePutModelPresetPatch(raw []byte, req putModelPresetRequest) (ModelPrese
 		} else if req.ThinkingBudgetTokens != nil {
 			v := *req.ThinkingBudgetTokens
 			incoming.ThinkingBudgetTokens = &v
+		}
+	}
+
+	if hasKey(nested, "speculative_decoding") {
+		presence.SpeculativeDecoding = true
+		if req.Preset != nil {
+			incoming.SpeculativeDecoding = req.Preset.SpeculativeDecoding
+		}
+		if incoming.SpeculativeDecoding == "" || incoming.SpeculativeDecoding == ModelPresetSpeculativeDecodingOff {
+			clears.ClearSpeculativeDecoding = true
+		}
+	} else if hasKey(top, "speculative_decoding") {
+		presence.SpeculativeDecoding = true
+		incoming.SpeculativeDecoding = req.SpeculativeDecoding
+		if incoming.SpeculativeDecoding == "" || incoming.SpeculativeDecoding == ModelPresetSpeculativeDecodingOff {
+			clears.ClearSpeculativeDecoding = true
+		}
+	}
+
+	if hasKey(nested, "speculative_drafter") {
+		presence.SpeculativeDrafter = true
+		if req.Preset != nil {
+			incoming.SpeculativeDrafter = req.Preset.SpeculativeDrafter
+		}
+		if incoming.SpeculativeDrafter == "" {
+			clears.ClearSpeculativeDrafter = true
+		}
+	} else if hasKey(top, "speculative_drafter") {
+		presence.SpeculativeDrafter = true
+		incoming.SpeculativeDrafter = req.SpeculativeDrafter
+		if incoming.SpeculativeDrafter == "" {
+			clears.ClearSpeculativeDrafter = true
+		}
+	}
+
+	if hasKey(nested, "lora_adapter") {
+		presence.LoRAAdapter = true
+		if req.Preset != nil {
+			incoming.LoRAAdapter = req.Preset.LoRAAdapter
+		}
+		if incoming.LoRAAdapter == "" {
+			clears.ClearLoRAAdapter = true
+		}
+	} else if hasKey(top, "lora_adapter") {
+		presence.LoRAAdapter = true
+		incoming.LoRAAdapter = req.LoRAAdapter
+		if incoming.LoRAAdapter == "" {
+			clears.ClearLoRAAdapter = true
+		}
+	}
+
+	if hasKey(nested, "moe_offload_enabled") {
+		presence.MoEOffloadEnabled = true
+		if req.Preset != nil && req.Preset.MoEOffloadEnabled != nil {
+			v := *req.Preset.MoEOffloadEnabled
+			incoming.MoEOffloadEnabled = &v
+			if !v {
+				clears.ClearMoEOffloadEnabled = true
+			}
+		}
+	} else if hasKey(top, "moe_offload_enabled") {
+		presence.MoEOffloadEnabled = true
+		if req.MoEOffloadEnabled != nil {
+			v := *req.MoEOffloadEnabled
+			incoming.MoEOffloadEnabled = &v
+			if !v {
+				clears.ClearMoEOffloadEnabled = true
+			}
 		}
 	}
 

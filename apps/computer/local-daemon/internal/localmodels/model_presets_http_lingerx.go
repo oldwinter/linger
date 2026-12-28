@@ -32,6 +32,15 @@ type ModelPresetsHTTPOptions struct {
 	// the requested model is a vision-language model (VLM). Production callers
 	// always derive VLM capability from Library snapshot metadata.
 	StandaloneIsVLM bool
+	// StandaloneHasActiveLoRA and StandaloneMoEOffloadEnabled are used only in
+	// standalone tests without a Library to exercise DFlash/MTP mutual-exclusion
+	// guards against active LoRA or MoE SSD offload state.
+	StandaloneHasActiveLoRA     bool
+	StandaloneMoEOffloadEnabled bool
+	// HostPlatform and HostArch optionally override runtime.GOOS / runtime.GOARCH
+	// in cross-platform tests for oMLX Wave 2 endpoints.
+	HostPlatform string
+	HostArch     string
 	// OMLXRestartOptions allows tests to inject deterministic drain/stop/start
 	// hooks into immediate-apply and single-model reset flows.
 	OMLXRestartOptions OMLXRestartTuningOptions
@@ -55,6 +64,10 @@ type putModelPresetRequest struct {
 	SkipVisionEncoder    *bool    `json:"skip_vision_encoder,omitempty"`
 	GPUPowerLimitW       *int     `json:"gpu_power_limit_w,omitempty"`
 	ThinkingBudgetTokens *int     `json:"thinking_budget_tokens,omitempty"`
+	SpeculativeDecoding  string   `json:"speculative_decoding,omitempty"`
+	SpeculativeDrafter   string   `json:"speculative_drafter,omitempty"`
+	LoRAAdapter          string   `json:"lora_adapter,omitempty"`
+	MoEOffloadEnabled    *bool    `json:"moe_offload_enabled,omitempty"`
 }
 
 func isLocalModelRowVLM(row *wire.LocalModel) bool {
@@ -92,7 +105,16 @@ func NewModelPresetsHTTPHandler(opts ModelPresetsHTTPOptions) http.Handler {
 		}
 		return nil
 	}
+	omlxWave2Handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		Library:      opts.Library,
+		HostPlatform: opts.HostPlatform,
+		HostArch:     opts.HostArch,
+	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/local-models/omlx/") {
+			omlxWave2Handler.ServeHTTP(w, r)
+			return
+		}
 		if r.URL.Path != "/v1/local-models/presets" {
 			writeLocalModelsControlError(w, http.StatusNotFound, "not_found", "Unknown local-models control endpoint.")
 			return
@@ -256,6 +278,9 @@ func resolveModelPresetContext(
 		isVLM = true
 	}
 	caps = ApplyModelVisionCapability(caps, isVLM)
+	if opts.Library == nil {
+		caps = ApplyModelOMLXConflictCapabilities(caps, opts.StandaloneHasActiveLoRA, opts.StandaloneMoEOffloadEnabled)
+	}
 	defaults = computeModelPresetDefaults(modelID, row, modelContext, caps, totalMemBytes, omlx)
 	return row, totalMemBytes, caps, defaults
 }
@@ -350,6 +375,9 @@ func computeModelPresetDefaults(
 		v := false
 		out.SkipVisionEncoder = &v
 	}
+	if caps.SupportsSpeculativeDecoding {
+		out.SpeculativeDecoding = ModelPresetSpeculativeDecodingOff
+	}
 	return out
 }
 
@@ -394,6 +422,22 @@ func mergeEffectivePreset(defaults ModelPreset, override *ModelPreset) ModelPres
 	if override.ThinkingBudgetTokens != nil {
 		v := *override.ThinkingBudgetTokens
 		eff.ThinkingBudgetTokens = &v
+	}
+	if override.SpeculativeDecoding != "" {
+		eff.SpeculativeDecoding = override.SpeculativeDecoding
+	}
+	if override.SpeculativeDrafter != "" {
+		eff.SpeculativeDrafter = override.SpeculativeDrafter
+	}
+	if eff.SpeculativeDecoding == "" || eff.SpeculativeDecoding == ModelPresetSpeculativeDecodingOff {
+		eff.SpeculativeDrafter = ""
+	}
+	if override.LoRAAdapter != "" {
+		eff.LoRAAdapter = override.LoRAAdapter
+	}
+	if override.MoEOffloadEnabled != nil {
+		v := *override.MoEOffloadEnabled
+		eff.MoEOffloadEnabled = &v
 	}
 	if eff.MaxTokens != nil && *eff.MaxTokens > 0 {
 		var effCtx uint64
@@ -503,6 +547,11 @@ func handleGetModelPresets(w http.ResponseWriter, r *http.Request, opts ModelPre
 			}
 			if !normalized.IsEmpty() {
 				savedPtr = &normalized
+				caps = ApplyModelOMLXConflictCapabilities(
+					caps,
+					normalized.LoRAAdapter != "",
+					normalized.MoEOffloadEnabled != nil && *normalized.MoEOffloadEnabled,
+				)
 			}
 		}
 	}
@@ -830,6 +879,30 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		return
 	}
 	row, _, caps, defaults := resolveModelPresetContext(opts, modelID, req.Engine)
+	enrichLiveSpeculativeConflicts := func() {
+		if opts.Library == nil || caps.Engine != EngineOMLX || !caps.Managed || caps.ReadOnly {
+			return
+		}
+		needsCheck := incoming.SpeculativeDecoding == ModelPresetSpeculativeDecodingDFlash ||
+			incoming.SpeculativeDecoding == ModelPresetSpeculativeDecodingMTP ||
+			presence.SpeculativeDrafter
+		if !needsCheck {
+			if existing, found, gErr := store.Get(modelID); gErr == nil && found {
+				if (existing.SpeculativeDecoding == ModelPresetSpeculativeDecodingDFlash ||
+					existing.SpeculativeDecoding == ModelPresetSpeculativeDecodingMTP) &&
+					!presence.SpeculativeDecoding {
+					needsCheck = true
+				}
+			}
+		}
+		if !needsCheck {
+			return
+		}
+		if omlx := opts.Library.omlxBackendForModel(modelID, row); omlx != nil && !omlx.IsExplicitlyStoppedOrClosed() {
+			hasLoRA, hasMoE := omlx.DetectModelSpeculativeConflicts(r.Context(), modelID)
+			caps = ApplyModelOMLXConflictCapabilities(caps, hasLoRA, hasMoE)
+		}
+	}
 	if presenceErr := validateOMLXV2FieldPresence(presence, caps); presenceErr != nil {
 		switch {
 		case errors.Is(presenceErr, ErrNonVLMSkipVisionEncoder):
@@ -843,6 +916,7 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", "This engine is externally managed and read-only; copy the reference configuration instead.")
 		return
 	}
+	enrichLiveSpeculativeConflicts()
 
 	// Serialize all immediate apply operations across the physical state
 	// directory BEFORE capturing pre-tx baselines or writing disk so concurrent
@@ -873,6 +947,7 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 			writeLocalModelsControlError(w, http.StatusBadRequest, "read_only_engine", "This engine is externally managed and read-only; copy the reference configuration instead.")
 			return
 		}
+		enrichLiveSpeculativeConflicts()
 	}
 
 	state := "idle"
@@ -922,6 +997,10 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 			writeLocalModelsControlError(w, http.StatusBadRequest, "non_vlm_skip_vision_encoder", err.Error())
 		case errors.Is(err, ErrUnsupportedOMLXPresetField):
 			writeLocalModelsControlError(w, http.StatusBadRequest, "unsupported_preset_field", err.Error())
+		case errors.Is(err, ErrSpeculativeLoRAConflict):
+			writeLocalModelsControlError(w, http.StatusConflict, "speculative_lora_conflict", err.Error())
+		case errors.Is(err, ErrSpeculativeMoEOffloadConflict):
+			writeLocalModelsControlError(w, http.StatusConflict, "speculative_moe_offload_conflict", err.Error())
 		case errors.Is(err, ErrModelPresetsTooLarge):
 			writeLocalModelsControlError(w, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error())
 		default:

@@ -588,4 +588,338 @@ describe("LocalModelsUxBridge model presets IPC", () => {
       expect(fetched.data.preset?.thinkingBudgetTokens).toBeNull();
     }
   });
+
+  it("wires oMLX Wave 2 IPC channels, Zod bounds, speculative decoding mutual exclusion, and graceful degradation", async () => {
+    const calls: Array<{ method: string; path: string; payload?: unknown }> =
+      [];
+    const requestDaemon: DaemonControlRequester = async (
+      method,
+      requestPath,
+      payload,
+    ) => {
+      calls.push({ method, path: requestPath, payload });
+      if (requestPath === "/v1/local-models/omlx/hf-recommendations") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              supported: true,
+              chip_generation: "M4 Pro",
+              total_memory_gb: 24,
+              memory_bandwidth_gbps: 273,
+              metal_budget_gb: 15.5,
+              hardware_tier: "24gb_unified",
+              recommendations: [
+                {
+                  id: "mlx-community/Qwen3-14B-oQe",
+                  name: "Qwen3 14B",
+                  quantization: "oQe",
+                  estimated_tok_s: 38.4,
+                  estimated_memory_gb: 9.8,
+                  fit_tier: "optimal",
+                  selected_files: ["config.json"],
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (requestPath.startsWith("/v1/local-models/omlx/moe-offload-fit")) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              supported: true,
+              model_id: "qwen3-30b-a3b:4bit",
+              is_moe: true,
+              fits_in_memory: false,
+              ssd_offload_feasible: true,
+              offload_recommended: true,
+              expert_resident_ratio: 0.42,
+              resident_memory_gb: 9.5,
+              offloaded_memory_gb: 8.7,
+            },
+          },
+        };
+      }
+      if (requestPath === "/v1/local-models/omlx/hot-cache/clear") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              supported: true,
+              cleared: true,
+              scope: "hot",
+              freed_bytes: 1048576,
+              cleared_entries: 7,
+            },
+          },
+        };
+      }
+      if (requestPath === "/v1/local-models/omlx/ssd-cache/clear") {
+        return {
+          status: 403,
+          body: {
+            ok: false,
+            error: {
+              code: "readonly_external_engine",
+              message: "External read-only attached oMLX engine.",
+            },
+          },
+        };
+      }
+      if (requestPath === "/v1/local-models/omlx/cache/probe") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              supported: true,
+              model_id: "qwen3-8b:4bit",
+              total_tokens: 1000,
+              total_blocks: 4,
+              hot_ram_blocks: 2,
+              hot_ram_tokens: 500,
+              hot_ram_ratio: 0.5,
+              cold_ssd_blocks: 1,
+              cold_ssd_tokens: 300,
+              cold_ssd_ratio: 0.3,
+              miss_blocks: 1,
+              miss_tokens: 200,
+              miss_ratio: 0.2,
+              cache_hit_ratio: 0.8,
+            },
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          data: {
+            model_id: "qwen3-8b:4bit",
+            model_state: "idle",
+            has_custom_preset: true,
+            preset: {
+              speculative_decoding: "dflash",
+              speculative_drafter: "mlx-community/Qwen3-0.6B-4bit",
+            },
+            defaults: {
+              context_length: 32768,
+              speculative_decoding: "off",
+            },
+            effective: {
+              context_length: 32768,
+              speculative_decoding: "dflash",
+              speculative_drafter: "mlx-community/Qwen3-0.6B-4bit",
+            },
+            capabilities: {
+              engine: "omlx",
+              managed: true,
+              read_only: false,
+              is_vlm: false,
+              supports_common_params: true,
+              supports_context: true,
+              supports_temperature: true,
+              supports_max_tokens: true,
+              supports_memory_guard: true,
+              supports_hot_cache: true,
+              supports_ssd_cache: true,
+              supports_kv_cache_compression: true,
+              supports_skip_vision_encoder: false,
+              supports_gpu_power_limit: true,
+              supports_thinking_budget: true,
+              supports_speculative_decoding: true,
+              supports_reload_apply: true,
+              bounds: {
+                context_length_min: 512,
+                context_length_max: 65536,
+                temperature_min: 0,
+                temperature_max: 2,
+                max_tokens_min: 64,
+                max_tokens_max: 65536,
+              },
+            },
+            applied_mode: "next_load",
+            restarted_omlx: false,
+          },
+        },
+      };
+    };
+
+    const bridge = new LocalModelsUxBridge({
+      requestDaemon,
+      userDataDir: "/tmp/linger-test",
+    });
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    registerLocalModelsUxIpcHandlers(
+      (channel, handler) => handlers.set(channel, handler),
+      (value) => value,
+      bridge,
+    );
+
+    const recsHandler = handlers.get(
+      LOCAL_MODELS_UX_IPC.localModelsUxGetOmlxHfRecommendations,
+    );
+    const moeHandler = handlers.get(
+      LOCAL_MODELS_UX_IPC.localModelsUxGetOmlxMoeOffloadFit,
+    );
+    const hotClearHandler = handlers.get(
+      LOCAL_MODELS_UX_IPC.localModelsUxClearOmlxHotCache,
+    );
+    const ssdClearHandler = handlers.get(
+      LOCAL_MODELS_UX_IPC.localModelsUxClearOmlxSsdCache,
+    );
+    const probeHandler = handlers.get(
+      LOCAL_MODELS_UX_IPC.localModelsUxProbeOmlxCache,
+    );
+    const saveHandler = handlers.get(
+      LOCAL_MODELS_UX_IPC.localModelsUxSaveModelPreset,
+    );
+
+    const recsRes = (await recsHandler?.()) as {
+      ok: boolean;
+      data?: {
+        supported: boolean;
+        chipGeneration?: string;
+        recommendations: readonly { id: string; quantization?: string }[];
+      };
+    };
+    expect(recsRes.ok).toBe(true);
+    expect(recsRes.data?.supported).toBe(true);
+    expect(recsRes.data?.chipGeneration).toBe("M4 Pro");
+    expect(recsRes.data?.recommendations[0]?.quantization).toBe("oQe");
+
+    const moeRes = (await moeHandler?.({
+      modelId: "qwen3-30b-a3b:4bit",
+    })) as {
+      ok: boolean;
+      data?: {
+        supported: boolean;
+        ssdOffloadFeasible: boolean;
+        expertResidentRatio: number;
+      };
+    };
+    expect(moeRes.ok).toBe(true);
+    expect(moeRes.data?.ssdOffloadFeasible).toBe(true);
+    expect(moeRes.data?.expertResidentRatio).toBe(0.42);
+
+    const hotRes = (await hotClearHandler?.()) as {
+      ok: boolean;
+      data?: { cleared: boolean; freedBytes: number };
+    };
+    expect(hotRes.ok).toBe(true);
+    expect(hotRes.data?.cleared).toBe(true);
+    expect(hotRes.data?.freedBytes).toBe(1048576);
+
+    const ssdRes = (await ssdClearHandler?.()) as {
+      ok: boolean;
+      code?: string;
+    };
+    expect(ssdRes.ok).toBe(false);
+    expect(ssdRes.code).toBe("readonly_external_engine");
+
+    const probeRes = (await probeHandler?.({
+      prompt: "inspect prefix cache state",
+      modelId: "qwen3-8b:4bit",
+    })) as {
+      ok: boolean;
+      data?: {
+        hotRamBlocks: number;
+        coldSsdBlocks: number;
+        missBlocks: number;
+        cacheHitRatio: number;
+      };
+    };
+    expect(probeRes.ok).toBe(true);
+    expect(probeRes.data?.hotRamBlocks).toBe(2);
+    expect(probeRes.data?.coldSsdBlocks).toBe(1);
+    expect(probeRes.data?.missBlocks).toBe(1);
+    expect(probeRes.data?.cacheHitRatio).toBe(0.8);
+
+    // Valid speculative preset round-trip.
+    const savedSpec = (await saveHandler?.({
+      modelId: "qwen3-8b:4bit",
+      preset: {
+        speculativeDecoding: "dflash",
+        speculativeDrafter: "mlx-community/Qwen3-0.6B-4bit",
+      },
+    })) as {
+      ok: boolean;
+      data?: {
+        capabilities: { supportsSpeculativeDecoding: boolean };
+        effective: {
+          speculativeDecoding?: string;
+          speculativeDrafter?: string;
+        };
+      };
+    };
+    expect(savedSpec.ok).toBe(true);
+    expect(savedSpec.data?.capabilities.supportsSpeculativeDecoding).toBe(true);
+    expect(savedSpec.data?.effective.speculativeDecoding).toBe("dflash");
+    expect(savedSpec.data?.effective.speculativeDrafter).toBe(
+      "mlx-community/Qwen3-0.6B-4bit",
+    );
+
+    // Negative Zod security & mutual-exclusion assertions.
+    for (const badModelId of [
+      "",
+      "../secret",
+      "a/b",
+      "a?b=1",
+      "a#c",
+      "a%2fb",
+    ]) {
+      expect(() => moeHandler?.({ modelId: badModelId })).toThrow();
+    }
+    expect(() => probeHandler?.({ prompt: "   " })).toThrow();
+    expect(() => probeHandler?.({ prompt: "a".repeat(65_537) })).toThrow();
+    expect(() =>
+      saveHandler?.({
+        modelId: "qwen3-8b:4bit",
+        preset: { speculativeDecoding: "DFLASH" },
+      }),
+    ).toThrow();
+    expect(() =>
+      saveHandler?.({
+        modelId: "qwen3-8b:4bit",
+        preset: {
+          speculativeDecoding: "off",
+          speculativeDrafter: "draft:4bit",
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      saveHandler?.({
+        modelId: "qwen3-8b:4bit",
+        preset: {
+          speculativeDecoding: "dflash",
+          speculativeDrafter: "../evil",
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      saveHandler?.({
+        modelId: "qwen3-8b:4bit",
+        preset: {
+          speculativeDecoding: "dflash",
+          loraAdapter: "my-lora",
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      saveHandler?.({
+        modelId: "qwen3-8b:4bit",
+        preset: {
+          speculativeDecoding: "mtp",
+          moeOffloadEnabled: true,
+        },
+      }),
+    ).toThrow();
+
+    expect(calls.length).toBeGreaterThanOrEqual(6);
+  });
 });

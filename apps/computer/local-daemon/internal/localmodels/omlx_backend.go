@@ -177,7 +177,32 @@ type omlxHTTPStatusError struct {
 }
 
 func (e *omlxHTTPStatusError) Error() string {
+	if e.statusCode == http.StatusServiceUnavailable {
+		return fmt.Sprintf("omlx %s rejected with HTTP 503 (%s: Apple Silicon Metal memory pressure)", e.op, OMLXFailureCodeMetalOOM)
+	}
 	return fmt.Sprintf("omlx %s returned HTTP %d", e.op, e.statusCode)
+}
+
+// StatusCode returns the upstream HTTP status code recorded on the error.
+func (e *omlxHTTPStatusError) StatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.statusCode
+}
+
+// Op returns the logical oMLX operation that failed.
+func (e *omlxHTTPStatusError) Op() string {
+	if e == nil {
+		return ""
+	}
+	return e.op
+}
+
+// IsMetalOOM reports whether this HTTP status error represents an oMLX HTTP 503
+// Metal memory-pressure / OOM rejection rather than a generic server crash.
+func (e *omlxHTTPStatusError) IsMetalOOM() bool {
+	return e != nil && e.statusCode == http.StatusServiceUnavailable
 }
 
 func isOMLXIgnorableSettingsStatus(err error) bool {
@@ -238,14 +263,19 @@ func AdaptiveOMLXMemoryGuard(totalMemoryBytes uint64) OMLXMemoryGuard {
 
 // OMLXConfig configures a managed or attached loopback oMLX engine adapter.
 type OMLXConfig struct {
-	BinaryPath              string
-	BasePath                string
-	ModelDir                string
-	Host                    string
-	Port                    int
-	BaseURL                 string
-	APIKey                  string
-	APIKeyFile              string
+	BinaryPath string
+	BasePath   string
+	ModelDir   string
+	Host       string
+	Port       int
+	BaseURL    string
+	APIKey     string
+	APIKeyFile string
+	// AllowAdminWrite explicitly authorizes controlled local loopback admin
+	// mutations (such as hot/SSD cache clear) for a non-managed loopback
+	// instance. External attached engines leave this false so they stay
+	// strictly read-only.
+	AllowAdminWrite         bool
 	NoHFCache               bool
 	TotalMemoryBytes        uint64
 	MaxContextTokens        uint64
@@ -6126,6 +6156,17 @@ func (b *OMLXBackend) CanAdminAbort() bool {
 	return b.IsManaged() || strings.TrimSpace(b.apiKey) != ""
 }
 
+// CanAdminWrite reports whether this backend is a managed local oMLX instance
+// or was explicitly marked write-authorized for controlled loopback admin
+// cache clears. External read-only attached instances return false even when
+// configured with a read-only admin API key.
+func (b *OMLXBackend) CanAdminWrite() bool {
+	if b == nil {
+		return false
+	}
+	return b.IsManaged() || b.cfg.AllowAdminWrite
+}
+
 // MicroProbe runs a minimal 1-token chat completion with X-oMLX-Cache: off
 // (and X-oMLX-Cache-Store: off for older oMLX builds) to verify the decode
 // loop is genuinely making progress with cold-cache determinism and without
@@ -6254,7 +6295,7 @@ func (b *OMLXBackend) postChatCompletionWithCacheMode(ctx context.Context, paylo
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("omlx chat completion returned HTTP %d", resp.StatusCode)
+		return &omlxHTTPStatusError{op: "chat completion", statusCode: resp.StatusCode}
 	}
 	return nil
 }

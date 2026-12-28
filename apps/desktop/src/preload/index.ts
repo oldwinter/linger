@@ -740,6 +740,16 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.localModelsUxSaveModelPreset, request),
     deleteModelPreset: (request) =>
       ipcRenderer.invoke(IPC.localModelsUxDeleteModelPreset, request),
+    getOmlxHfRecommendations: () =>
+      ipcRenderer.invoke(IPC.localModelsUxGetOmlxHfRecommendations),
+    getOmlxMoeOffloadFit: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxGetOmlxMoeOffloadFit, request),
+    clearOmlxHotCache: () =>
+      ipcRenderer.invoke(IPC.localModelsUxClearOmlxHotCache),
+    clearOmlxSsdCache: () =>
+      ipcRenderer.invoke(IPC.localModelsUxClearOmlxSsdCache),
+    probeOmlxCache: (request) =>
+      ipcRenderer.invoke(IPC.localModelsUxProbeOmlxCache, request),
     getModelStorage: () => ipcRenderer.invoke(IPC.localModelsUxGetModelStorage),
     preflightRelocate: (request) =>
       ipcRenderer.invoke(IPC.localModelsUxPreflightRelocate, request),

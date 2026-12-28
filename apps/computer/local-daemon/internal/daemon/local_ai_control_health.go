@@ -259,6 +259,34 @@ func (d *Daemon) recordHealthStandbyReject(modelID, engine, workloadGroup string
 	}
 }
 
+func (d *Daemon) recordHealthOMLXMetalOOM(modelID, engine string, cls healthlm.OMLXInferenceErrorClassification) {
+	slog.Warn("local_models.omlx_metal_oom",
+		"model", modelID,
+		"engine", engine,
+		"code", cls.Code,
+		"http_status", cls.StatusCode,
+		"suggested_actions", cls.SuggestedActions,
+	)
+	if !isLocalHealthEligibleEngine(engine, modelID) {
+		return
+	}
+	if svc := d.LocalHealth(); svc != nil {
+		if rec := svc.Recorder(); rec != nil {
+			rec.RecordIncident(lh.IncidentSample{
+				Kind:     lh.IncidentOOMStepdown,
+				Severity: lh.FindingSeverityCritical,
+				ModelID:  modelID,
+				Engine:   engine,
+				Detail: map[string]any{
+					"code":              cls.Code,
+					"http_status":       cls.StatusCode,
+					"suggested_actions": cls.SuggestedActions,
+				},
+			})
+		}
+	}
+}
+
 func (d *Daemon) extractQueueWaitMs(payload json.RawMessage) *uint64 {
 	if len(payload) == 0 {
 		return nil
