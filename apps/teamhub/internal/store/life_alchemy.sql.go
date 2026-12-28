@@ -505,6 +505,39 @@ func (q *Queries) ListLifeUndercurrentsByOwner(ctx context.Context, arg ListLife
 }
 
 const listOwnerActivityDatesSince = `-- name: ListOwnerActivityDatesSince :many
+WITH member_rooms AS MATERIALIZED (
+    SELECT room.id, room.parent_room_id
+    FROM public.room_members membership
+    JOIN public.rooms room
+      ON room.id = membership.room_id
+     AND room.tenant_id = membership.tenant_id
+    WHERE membership.tenant_id = $1::text
+      AND membership.actor_id = $2::text
+      AND room.deleted_at IS NULL
+),
+accessible_capture_rooms AS (
+    SELECT mr.id AS room_id
+    FROM member_rooms mr
+    WHERE mr.parent_room_id IS NULL
+    UNION ALL
+    SELECT mr.id AS room_id
+    FROM member_rooms mr
+    WHERE mr.parent_room_id IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1
+          FROM public.rooms parent
+          WHERE parent.id = mr.parent_room_id
+            AND parent.deleted_at IS NULL
+      )
+    UNION ALL
+    SELECT thread.id AS room_id
+    FROM member_rooms mr
+    JOIN public.rooms thread
+      ON thread.parent_room_id = mr.id
+     AND thread.parent_room_id IS NOT NULL
+     AND thread.tenant_id = $1::text
+     AND thread.deleted_at IS NULL
+)
 SELECT activity_date::date AS activity_date, count(*)::bigint AS event_count
 FROM (
     SELECT note_date AS activity_date
@@ -528,26 +561,20 @@ FROM (
       AND source_date >= $3::date
     UNION ALL
     SELECT (capture.created_at AT TIME ZONE 'UTC')::date AS activity_date
-    FROM public.capture_sessions capture
-    JOIN public.rooms room
-      ON room.id = capture.room_id
-     AND room.tenant_id = capture.tenant_id
-     AND room.deleted_at IS NULL
-    JOIN public.room_members membership
-      ON membership.tenant_id = capture.tenant_id
-     AND membership.room_id = public.collaboration_membership_room_id(capture.room_id)
-     AND membership.actor_id = $2::text
-    WHERE capture.tenant_id = $1::text
-      AND capture.status = 'finalized'
-      AND capture.hidden_at IS NULL
-      AND NOT EXISTS (
-          SELECT 1
-          FROM public.hidden_meetings hidden
-          WHERE hidden.tenant_id = capture.tenant_id
-            AND hidden.owner_actor_id = $2::text
-            AND hidden.capture_session_id = capture.id
-      )
-      AND capture.created_at >= $4::timestamptz
+    FROM accessible_capture_rooms accessible
+    JOIN public.capture_sessions capture
+      ON capture.room_id = accessible.room_id
+     AND capture.tenant_id = $1::text
+     AND capture.status = 'finalized'
+     AND capture.hidden_at IS NULL
+     AND capture.created_at >= $4::timestamptz
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM public.hidden_meetings hidden
+        WHERE hidden.tenant_id = capture.tenant_id
+          AND hidden.owner_actor_id = $2::text
+          AND hidden.capture_session_id = capture.id
+    )
 ) events
 GROUP BY activity_date
 ORDER BY activity_date ASC
