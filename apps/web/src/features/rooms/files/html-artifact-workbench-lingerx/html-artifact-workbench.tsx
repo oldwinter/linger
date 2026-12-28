@@ -22,6 +22,7 @@ import {
   useContext,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -57,6 +58,7 @@ import {
   HTML_WORKBENCH_MAX_ERRORS,
   HTML_WORKBENCH_MAX_PINS,
   HTML_WORKBENCH_MAX_SOURCE_BYTES,
+  parseBridgeInitHandshake,
   parseBridgeMessage,
   runtimeErrorFingerprint,
   type CapturedRuntimeError,
@@ -431,6 +433,7 @@ async function deliverPromptWithFallback(options: {
 
 function useWorkbenchBridge({
   iframeRef,
+  instrumentedSrcDoc,
   isInstrumented,
   mode,
   nonce,
@@ -439,6 +442,7 @@ function useWorkbenchBridge({
   onScroll,
 }: {
   readonly iframeRef: RefObject<HTMLIFrameElement | null>;
+  readonly instrumentedSrcDoc: string | null;
   readonly isInstrumented: boolean;
   readonly mode: WorkbenchInteractionMode;
   readonly nonce: string;
@@ -452,38 +456,41 @@ function useWorkbenchBridge({
   ) => void;
   readonly onScroll: (scroll: SandboxScrollPayload) => void;
 }) {
-  const postMode = useCallback(
-    (nextMode: WorkbenchInteractionMode) => {
-      if (!isInstrumented) return;
-      const frameWindow = iframeRef.current?.contentWindow;
-      if (!frameWindow) return;
-      try {
-        frameWindow.postMessage(
-          {
-            channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
-            mode: nextMode,
-            nonce,
-            type: "set-mode",
-          },
-          "*",
-        );
-      } catch {
-        // Sandboxed frame may still be initializing; ready handshake resends mode.
-      }
-    },
-    [iframeRef, isInstrumented, nonce],
-  );
+  const bridgePortRef = useRef<MessagePort | null>(null);
+  const handshakeLockedRef = useRef(false);
+
+  const closeBridgePort = useCallback(() => {
+    const activePort = bridgePortRef.current;
+    if (!activePort) return;
+    activePort.onmessage = null;
+    try {
+      activePort.close();
+    } catch {
+      // Ignore already-closed port errors during teardown.
+    }
+    bridgePortRef.current = null;
+  }, []);
+
+  const postMode = useCallback((nextMode: WorkbenchInteractionMode) => {
+    const port = bridgePortRef.current;
+    if (!port) return;
+    try {
+      port.postMessage({
+        channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+        mode: nextMode,
+        type: "set-mode",
+      });
+    } catch {
+      // Port may close concurrently during reload or unmount.
+    }
+  }, []);
 
   useEffect(() => {
     postMode(mode);
   }, [mode, postMode]);
 
-  const onMessage = useEffectEvent((event: MessageEvent) => {
-    const parsed = parseBridgeMessage(
-      event,
-      iframeRef.current?.contentWindow ?? null,
-      nonce,
-    );
+  const onPortMessage = useEffectEvent((event: MessageEvent) => {
+    const parsed = parseBridgeMessage(event, nonce);
     if (!parsed) return;
     if (parsed.type === "ready") {
       onScroll(parsed.payload);
@@ -518,11 +525,86 @@ function useWorkbenchBridge({
     );
   });
 
-  useEffect(() => {
-    if (!isInstrumented) return;
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, [isInstrumented]);
+  const onHandshake = useEffectEvent((event: MessageEvent) => {
+    if (handshakeLockedRef.current) return;
+    const port = parseBridgeInitHandshake(
+      event,
+      iframeRef.current?.contentWindow ?? null,
+      nonce,
+    );
+    if (!port) return;
+
+    handshakeLockedRef.current = true;
+    window.removeEventListener("message", onHandshake);
+    closeBridgePort();
+    bridgePortRef.current = port;
+    port.onmessage = (portEvent) => {
+      if (bridgePortRef.current !== port) return;
+      onPortMessage(portEvent);
+    };
+    if (typeof port.start === "function") {
+      try {
+        port.start();
+      } catch {
+        // Ignore runtimes where assigning onmessage already started the port.
+      }
+    }
+    postMode(mode);
+  });
+
+  useLayoutEffect(() => {
+    closeBridgePort();
+    handshakeLockedRef.current = false;
+    if (!isInstrumented || !instrumentedSrcDoc) return;
+    window.addEventListener("message", onHandshake);
+    return () => {
+      window.removeEventListener("message", onHandshake);
+      closeBridgePort();
+      handshakeLockedRef.current = false;
+    };
+  }, [closeBridgePort, instrumentedSrcDoc, isInstrumented, nonce]);
+}
+
+const FOREGROUND_MODAL_SELECTOR =
+  'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+
+function isVisibleModalElement(element: Element): boolean {
+  if (!element.isConnected) return false;
+  if (element instanceof HTMLElement && element.hidden) return false;
+  if (element.closest("[hidden], [aria-hidden='true'], [inert]")) return false;
+  if (
+    typeof window !== "undefined" &&
+    typeof window.getComputedStyle === "function"
+  ) {
+    let cur: Element | null = element;
+    while (cur && cur instanceof HTMLElement) {
+      const cs = window.getComputedStyle(cur);
+      if (
+        cs.display === "none" ||
+        cs.visibility === "hidden" ||
+        cs.visibility === "collapse"
+      ) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+  }
+  return true;
+}
+
+function hasForegroundModalDialog(workbenchRoot: HTMLElement | null): boolean {
+  if (typeof document === "undefined") return false;
+  const candidates = document.querySelectorAll(FOREGROUND_MODAL_SELECTOR);
+  for (const el of candidates) {
+    if (el.tagName === "DIALOG") {
+      if (!el.hasAttribute("open")) continue;
+      if (el.getAttribute("role") === "group") continue;
+    }
+    if (workbenchRoot && el.contains(workbenchRoot)) continue;
+    if (!isVisibleModalElement(el)) continue;
+    return true;
+  }
+  return false;
 }
 
 function useWorkbenchShortcuts({
@@ -532,6 +614,7 @@ function useWorkbenchShortcuts({
   onCloseBubble,
   onCloseErrorDrawer,
   onSelectMode,
+  workbenchRef,
 }: {
   readonly errorDrawerOpen: boolean;
   readonly hasOpenBubble: boolean;
@@ -539,9 +622,11 @@ function useWorkbenchShortcuts({
   readonly onCloseBubble: () => void;
   readonly onCloseErrorDrawer: () => void;
   readonly onSelectMode: (mode: WorkbenchInteractionMode) => void;
+  readonly workbenchRef: RefObject<HTMLDivElement | null>;
 }) {
   const onCaptureKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (isImeKeyEvent(event)) return;
+    if (hasForegroundModalDialog(workbenchRef.current)) return;
     if (event.key === "Escape") {
       if (hasOpenBubble) {
         event.preventDefault();
@@ -602,8 +687,10 @@ function useWorkbenchAnnotations({
   const [editingPinId, setEditingPinId] = useState<string | null>(null);
   const [bubbleText, setBubbleText] = useState("");
   const bubbleTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const committingPinRef = useRef(false);
 
   useEffect(() => {
+    committingPinRef.current = false;
     if (draftPin !== null || editingPinId !== null) {
       bubbleTextareaRef.current?.focus();
     }
@@ -620,44 +707,67 @@ function useWorkbenchAnnotations({
       showNotice("error", translate(m.maxPinsReached));
       return;
     }
+    committingPinRef.current = false;
     setEditingPinId(null);
     setDraftPin(pick);
     setBubbleText("");
   };
 
   const openPinForEdit = (pin: HtmlWorkbenchPin) => {
+    committingPinRef.current = false;
     setDraftPin(null);
     setEditingPinId(pin.id);
     setBubbleText(pin.comment);
   };
 
+  const allocatePinId = () => {
+    if (
+      typeof globalThis.crypto !== "undefined" &&
+      typeof globalThis.crypto.randomUUID === "function"
+    ) {
+      return `pin-${globalThis.crypto.randomUUID()}`;
+    }
+    return `pin-${++nextIdRef.current}`;
+  };
+
   const commitPinBubble = () => {
+    if (committingPinRef.current) return;
     const trimmed = bubbleText.trim();
     if (!trimmed) {
       closePinBubble();
       return;
     }
-    if (editingPinId) {
-      setPins((current) =>
-        current.map((pin) =>
-          pin.id === editingPinId ? { ...pin, comment: trimmed } : pin,
-        ),
-      );
-      closePinBubble();
-      return;
-    }
-    if (draftPin) {
-      const nextPin: HtmlWorkbenchPin = {
-        ...draftPin,
-        comment: trimmed,
-        id: `pin-${++nextIdRef.current}`,
-      };
-      setPins((current) =>
-        current.length >= HTML_WORKBENCH_MAX_PINS
-          ? current
-          : [...current, nextPin],
-      );
-      closePinBubble();
+    committingPinRef.current = true;
+    let committed = false;
+    try {
+      if (editingPinId) {
+        setPins((current) =>
+          current.map((pin) =>
+            pin.id === editingPinId ? { ...pin, comment: trimmed } : pin,
+          ),
+        );
+        closePinBubble();
+        committed = true;
+        return;
+      }
+      if (draftPin) {
+        const nextPin: HtmlWorkbenchPin = {
+          ...draftPin,
+          comment: trimmed,
+          id: allocatePinId(),
+        };
+        setPins((current) =>
+          current.length >= HTML_WORKBENCH_MAX_PINS
+            ? current
+            : [...current, nextPin],
+        );
+        closePinBubble();
+        committed = true;
+      }
+    } finally {
+      if (!committed) {
+        committingPinRef.current = false;
+      }
     }
   };
 
@@ -739,6 +849,7 @@ function HtmlArtifactWorkbenchInner({
   const [notice, setNotice] = useState<FeedbackNotice | null>(null);
   const [nonce] = useState<string>(() => generateBridgeNonce());
 
+  const workbenchRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const nextIdRef = useRef(1);
@@ -814,6 +925,7 @@ function HtmlArtifactWorkbenchInner({
 
   useWorkbenchBridge({
     iframeRef,
+    instrumentedSrcDoc,
     isInstrumented,
     mode,
     nonce,
@@ -852,6 +964,7 @@ function HtmlArtifactWorkbenchInner({
     onCloseBubble: annotations.closePinBubble,
     onCloseErrorDrawer: () => setErrorDrawerOpen(false),
     onSelectMode: setMode,
+    workbenchRef,
   });
 
   const activeEditingPin = annotations.editingPinId
@@ -879,6 +992,7 @@ function HtmlArtifactWorkbenchInner({
       data-html-workbench-mode={mode}
       data-html-workbench-preset={preset}
       data-testid="html-artifact-workbench"
+      ref={workbenchRef}
     >
       <WorkbenchToolbar
         errorDrawerOpen={errorDrawerOpen}
