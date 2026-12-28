@@ -19,6 +19,7 @@ const (
 	opaqueTokenEncryptedContent opaqueTokenKind = "encrypted_content"
 	opaqueTokenSignature        opaqueTokenKind = "signature"
 	opaqueTokenEncryptedIndex   opaqueTokenKind = "encrypted_index"
+	opaqueTokenThoughtSignature opaqueTokenKind = "thought_signature"
 
 	defaultMaxOpaqueTokensPerSession = 256
 	maxOpaqueTokenCaptureBytes       = 1 << 20
@@ -280,11 +281,15 @@ func (c *airlockCore) shouldCaptureOpaqueTokens(proto WireProtocol) bool {
 	if c == nil || c.vault == nil || c.sessionIDFunc == nil {
 		return false
 	}
-	return proto == ProtocolAnthropicMessages || proto == ProtocolOpenAIResponses
+	return proto == ProtocolOpenAIChat || proto == ProtocolAnthropicMessages || proto == ProtocolOpenAIResponses
 }
 
 func (c *airlockCore) captureOpaqueTokensFromJSON(sessionID string, proto WireProtocol, body []byte) {
 	if c == nil || c.vault == nil || sessionID == "" || len(body) == 0 {
+		return
+	}
+	if proto == ProtocolOpenAIChat {
+		captureOpenAIChatThoughtSignaturesFromRawJSON(c.vault, sessionID, body)
 		return
 	}
 	var doc map[string]any
@@ -299,6 +304,8 @@ func captureOpaqueTokensFromDoc(vault *Vault, sessionID string, proto WireProtoc
 		return
 	}
 	switch proto {
+	case ProtocolOpenAIChat:
+		captureOpenAIChatThoughtSignatures(vault, sessionID, doc)
 	case ProtocolAnthropicMessages:
 		if content, ok := doc["content"].([]any); ok {
 			for _, item := range content {
@@ -543,11 +550,16 @@ func (o *opaqueTokenSSEObserver) dispatchEvent() {
 	if payload == "" || payload == "[DONE]" || payload[0] != '{' {
 		return
 	}
+	if o.proto == ProtocolOpenAIChat && !strings.Contains(payload, "thought_signature") && !strings.Contains(payload, "thoughtSignature") {
+		return
+	}
 	var frame map[string]any
 	if err := json.Unmarshal([]byte(payload), &frame); err != nil {
 		return
 	}
 	switch o.proto {
+	case ProtocolOpenAIChat:
+		captureOpenAIChatThoughtSignatures(o.vault, o.sessionID, frame)
 	case ProtocolAnthropicMessages:
 		o.processAnthropicFrame(frame)
 	case ProtocolOpenAIResponses:

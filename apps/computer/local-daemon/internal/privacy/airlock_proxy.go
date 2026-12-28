@@ -505,8 +505,8 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		}
 	}
 	if out.action != ActionBlock {
-		// Always re-serialize canonical JSON from the inspected document tree so
-		// uninspected raw bytes (such as shadowed duplicate keys) can never reach upstream.
+		// Sanitize covert data: URI parameters and re-serialize canonical JSON.
+		sanitizeNonStrictDataURIs(doc)
 		encoded, err := encodeCanonicalJSON(doc)
 		if err != nil {
 			return nil, nil, err

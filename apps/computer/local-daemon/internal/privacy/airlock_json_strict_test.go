@@ -647,7 +647,7 @@ func TestAirlockCleanRequestsZeroRegression(t *testing.T) {
 						"type": "function",
 						"function": map[string]any{
 							"name":        "lookup",
-							"description": "Example host 10.0.0.1 and contact support@example.com",
+							"description": "Look up weather forecasts and public reference entries",
 							"parameters":  map[string]any{"type": "object"},
 						},
 					},
