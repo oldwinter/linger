@@ -2798,6 +2798,18 @@ func SyncExternalGatewayPiProfile(
 		}); err != nil {
 			return "", 0, err
 		}
+	} else if setDefault && len(keptEntries) == 0 {
+		// When all gateway models were rejected and extgw-magpie was removed,
+		// clear any stale extgw-magpie default while leaving unrelated defaults
+		// and settings intact.
+		settings := readManagedPiSettings(piDir)
+		if settings.DefaultProvider == ExternalGatewayProviderMagpie {
+			settings.DefaultProvider = ""
+			settings.DefaultModel = ""
+			if err := writeManagedPiSettings(piDir, settings); err != nil {
+				return "", 0, err
+			}
+		}
 	}
 	return piDir, len(keptEntries), nil
 }

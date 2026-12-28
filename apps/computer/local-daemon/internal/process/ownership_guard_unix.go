@@ -427,6 +427,16 @@ func isProcessProtectedFromGroupOwner(
 		}
 	}
 	provenOwner := hasProvenOwnerIdentity(p, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, regIndex)
+	// Launch-scoped group signaling requires positive 4-field launch proof
+	// (verified root, valid pinned birth in lineageRegistry, or all 4 matching
+	// LINGERX_* launch env fields) for EVERY member of the group — even while
+	// the root process is still live — so an unrelated or incomplete-tag
+	// process in the same PGID can never receive a whole-group or fallback
+	// signal. Legacy operation-only callers (ownerLaunchID == "") retain
+	// their existing live-root behavior.
+	if tracked && ownerLaunchID != "" && !provenOwner {
+		return true
+	}
 	// Fail closed when environment read failed/truncated: never pretend an
 	// unreadable environment is a verified untagged process. Only a pinned
 	// birth-verified root or a previously verified (PID, StartToken) registry
@@ -919,7 +929,7 @@ func signalUnverifiedGroupPerPID(
 			if entry.PID <= 1 || entry.StartToken == "" {
 				continue
 			}
-			if ownerLaunchID != "" && entry.LaunchID != "" && entry.LaunchID != ownerLaunchID {
+			if ownerLaunchID != "" && entry.LaunchID != ownerLaunchID {
 				continue
 			}
 			if ownerOpID != "" && entry.OperationID != ownerOpID {
@@ -928,8 +938,14 @@ func signalUnverifiedGroupPerPID(
 			if entry.DaemonPID <= 1 || entry.DaemonPID != targetPID {
 				continue
 			}
-			if hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
-				continue
+			if targetInstance != "" {
+				if ownerLaunchID != "" {
+					if entry.DaemonInstance != targetInstance {
+						continue
+					}
+				} else if hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
+					continue
+				}
 			}
 			if entry.PID == rootPID && (rootStartToken == "" || entry.StartToken != rootStartToken) {
 				continue
@@ -1011,7 +1027,7 @@ func isOwnedGroupEmptyWith(
 		ancInfos := collectAncestorInfos(p.PID, byPID)
 		ancPIDs := collectAncestorsSlice(p.PID, byPID)
 		// If environment could not be read and this member is neither proven
-		// owned by this launch nor proven to belong to a reused root / foreign
+		// owned by this launch nor explicitly vetoed as a reused root / foreign
 		// owner / resident, fail closed so WaitEmpty never falsely confirms
 		// cleanup while an identity-unknown process remains in pgid.
 		if !p.envKnown() && !hasProvenOwnerIdentity(p, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, regIndex) {
@@ -1026,7 +1042,7 @@ func isOwnedGroupEmptyWith(
 				ops.selfPID,
 				selfAncestors,
 				ownerOpID,
-				ownerLaunchID,
+				"",
 				targetInstance,
 				targetPID,
 				tracked,

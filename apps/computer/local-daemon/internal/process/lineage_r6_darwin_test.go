@@ -36,6 +36,9 @@ func closeDarwinWatcherForTest(w *darwinKqueueWatcher) func() {
 			kq := w.kq
 			w.kq = -1
 			w.mu.Unlock()
+			w.barrierMu.Lock()
+			w.barrierKQ = -1
+			w.barrierMu.Unlock()
 			if kq >= 0 {
 				_ = unix.Close(kq)
 			}
@@ -234,9 +237,9 @@ func TestR6P1_2_DarwinBarrierFloodAndChainNeverStarve(t *testing.T) {
 			if i > 193 {
 				return
 			}
-			w.mu.Lock()
+			w.barrierMu.Lock()
 			n := w.barrierSeq
-			w.mu.Unlock()
+			w.barrierMu.Unlock()
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -244,9 +247,9 @@ func TestR6P1_2_DarwinBarrierFloodAndChainNeverStarve(t *testing.T) {
 				finished.Add(1)
 			}()
 			for {
-				w.mu.Lock()
+				w.barrierMu.Lock()
 				added := w.barrierSeq > n
-				w.mu.Unlock()
+				w.barrierMu.Unlock()
 				if added {
 					break
 				}
@@ -267,9 +270,9 @@ func TestR6P1_2_DarwinBarrierFloodAndChainNeverStarve(t *testing.T) {
 			}()
 		}
 		for {
-			w.mu.Lock()
+			w.barrierMu.Lock()
 			added := w.barrierSeq == 24
-			w.mu.Unlock()
+			w.barrierMu.Unlock()
 			if added {
 				break
 			}

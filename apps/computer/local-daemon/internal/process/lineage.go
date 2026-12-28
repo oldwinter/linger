@@ -88,6 +88,7 @@ type launchGuardState struct {
 	retired           bool
 	retiredAtomic     atomic.Bool
 	orphanEntryKeys   map[string]bool
+	revokedOrphanKeys map[string]bool
 	observationGap    atomic.Bool
 	gapReason         atomic.Value
 }

@@ -23,6 +23,8 @@ const (
 	linuxMaxBarrierDrainDuration = 50 * time.Millisecond
 )
 
+var errLinuxCookieExhausted = errors.New("linux epoll registration cookies exhausted")
+
 func linuxDirectChildPIDs(ppid int) (children []int, supported bool, incomplete bool) {
 	if ppid <= 1 {
 		return nil, false, false
@@ -173,7 +175,6 @@ type linuxWatchedLaunch struct {
 	guard         *launchGuardState
 	watchedTokens map[int]string
 	watchedInfo   map[int]lineageProcessInfo
-	exitedPIDs    map[int]bool
 	pidfds        map[int]int // pid -> pidfd
 	unregistered  atomic.Bool
 }
@@ -185,33 +186,47 @@ type linuxWatchedFD struct {
 }
 
 type linuxPidfdWatcher struct {
-	mu             sync.Mutex
-	epfd           int
-	evfd           int
-	started        bool
-	initFailed     bool
-	loopExited     bool
-	nextFDCookie   int32
-	launches       map[*ownership]*linuxWatchedLaunch
-	migrating      map[*ownership]*linuxWatchedLaunch
-	byFD           map[int]linuxWatchedFD
-	barrierSeq     uint64
-	barrierWaiters []linuxBarrierWaiter
-	now            func() time.Time
-	store          *lineageRegistryStore
-	fallbackHub    *launchWatcherHub
+	mu                   sync.Mutex
+	epfd                 int
+	evfd                 int
+	started              bool
+	initFailed           bool
+	loopExited           bool
+	nextFDCookie         int32
+	activeCookies        map[int32]bool
+	quarantinedCookies   map[int32]uint64
+	cleanDrainEpoch      uint64
+	launches             map[*ownership]*linuxWatchedLaunch
+	migrating            map[*ownership]*linuxWatchedLaunch
+	byFD                 map[int]linuxWatchedFD
+	barrierMu            sync.Mutex
+	barrierEvfd          int
+	barrierStarted       bool
+	barrierExited        bool
+	barrierSeq           uint64
+	barrierWaiters       []linuxBarrierWaiter
+	now                  func() time.Time
+	store                *lineageRegistryStore
+	fallbackHub          *launchWatcherHub
+	inspectAllowZombieFn func(int) (lineageProcessInfo, string, bool)
+	directChildPIDsFn    func(int) ([]int, bool, bool)
+	addPidfdFn           func(*linuxWatchedLaunch, int, int, string, bool) error
+	commitDiscoveredFn   func(*linuxWatchedLaunch, []linuxCapturedChild)
 }
 
 func newLinuxPidfdWatcher() *linuxPidfdWatcher {
 	return &linuxPidfdWatcher{
-		epfd:        -1,
-		evfd:        -1,
-		launches:    make(map[*ownership]*linuxWatchedLaunch),
-		migrating:   make(map[*ownership]*linuxWatchedLaunch),
-		byFD:        make(map[int]linuxWatchedFD),
-		now:         time.Now,
-		store:       lineageRegistry,
-		fallbackHub: sharedLaunchWatcher,
+		epfd:               -1,
+		evfd:               -1,
+		barrierEvfd:        -1,
+		activeCookies:      make(map[int32]bool),
+		quarantinedCookies: make(map[int32]uint64),
+		launches:           make(map[*ownership]*linuxWatchedLaunch),
+		migrating:          make(map[*ownership]*linuxWatchedLaunch),
+		byFD:               make(map[int]linuxWatchedFD),
+		now:                time.Now,
+		store:              lineageRegistry,
+		fallbackHub:        sharedLaunchWatcher,
 	}
 }
 
@@ -238,12 +253,52 @@ func (w *linuxPidfdWatcher) currentStore() *lineageRegistryStore {
 	return lineageRegistry
 }
 
-func (w *linuxPidfdWatcher) nextCookieLocked() int32 {
-	w.nextFDCookie++
-	if w.nextFDCookie <= 0 {
-		w.nextFDCookie = 1
+func (w *linuxPidfdWatcher) reclaimQuarantinedCookiesLocked() {
+	for cookie, retireEpoch := range w.quarantinedCookies {
+		if w.cleanDrainEpoch >= retireEpoch+2 {
+			delete(w.quarantinedCookies, cookie)
+		}
 	}
-	return w.nextFDCookie
+}
+
+func (w *linuxPidfdWatcher) retireCookieLocked(cookie int32) {
+	if cookie <= 0 {
+		return
+	}
+	if w.activeCookies != nil {
+		delete(w.activeCookies, cookie)
+	}
+	if w.quarantinedCookies == nil {
+		w.quarantinedCookies = make(map[int32]uint64)
+	}
+	w.quarantinedCookies[cookie] = w.cleanDrainEpoch
+}
+
+func (w *linuxPidfdWatcher) allocCookieLocked() (int32, error) {
+	w.reclaimQuarantinedCookiesLocked()
+	if w.activeCookies == nil {
+		w.activeCookies = make(map[int32]bool)
+	}
+	maxProbes := len(w.activeCookies) + len(w.quarantinedCookies) + 1
+	if maxProbes > 65536 {
+		maxProbes = 65536
+	}
+	for range maxProbes {
+		w.nextFDCookie++
+		if w.nextFDCookie <= 0 {
+			w.nextFDCookie = 1
+		}
+		c := w.nextFDCookie
+		if w.activeCookies[c] {
+			continue
+		}
+		if _, quarantined := w.quarantinedCookies[c]; quarantined {
+			continue
+		}
+		w.activeCookies[c] = true
+		return c, nil
+	}
+	return 0, errLinuxCookieExhausted
 }
 
 func (w *linuxPidfdWatcher) ensureStartedLocked() bool {
@@ -276,6 +331,11 @@ func (w *linuxPidfdWatcher) ensureStartedLocked() bool {
 	w.epfd = epfd
 	w.evfd = evfd
 	w.started = true
+	w.barrierMu.Lock()
+	w.barrierEvfd = evfd
+	w.barrierStarted = true
+	w.barrierExited = false
+	w.barrierMu.Unlock()
 	go w.loop(epfd, evfd)
 	return true
 }
@@ -317,12 +377,17 @@ func (w *linuxPidfdWatcher) addPidfdLocked(
 		_ = unix.Close(pidfd)
 		return errors.New("process parent changed during pidfd_open")
 	}
-	cookie := w.nextCookieLocked()
+	cookie, err := w.allocCookieLocked()
+	if err != nil {
+		_ = unix.Close(pidfd)
+		return err
+	}
 	if err := epollCtlRetryEINTR(w.epfd, unix.EPOLL_CTL_ADD, pidfd, &unix.EpollEvent{
 		Events: unix.EPOLLIN,
 		Fd:     int32(pidfd),
 		Pad:    cookie,
 	}); err != nil {
+		delete(w.activeCookies, cookie)
 		_ = unix.Close(pidfd)
 		return err
 	}
@@ -359,7 +424,6 @@ func (w *linuxPidfdWatcher) register(
 		guard:         guard,
 		watchedTokens: make(map[int]string, 4),
 		watchedInfo:   make(map[int]lineageProcessInfo, 4),
-		exitedPIDs:    make(map[int]bool, 4),
 		pidfds:        make(map[int]int, 4),
 	}
 	if rootToken == "" {
@@ -408,6 +472,9 @@ func (w *linuxPidfdWatcher) unregister(lease *ownership) {
 		ownedPIDs = append(ownedPIDs, pid)
 	}
 	for pid, fd := range wl.pidfds {
+		if item, ok := w.byFD[fd]; ok {
+			w.retireCookieLocked(item.cookie)
+		}
 		delete(w.byFD, fd)
 		if w.epfd >= 0 {
 			_ = epollCtlRetryEINTR(w.epfd, unix.EPOLL_CTL_DEL, fd, nil)
@@ -433,44 +500,60 @@ func (w *linuxPidfdWatcher) syncBarrierBounded(guard *launchGuardState, budget t
 }
 
 func (w *linuxPidfdWatcher) syncBarrierWait(guard *launchGuardState, budget time.Duration, bounded bool) bool {
-	w.mu.Lock()
-	if !w.started || w.evfd < 0 || w.loopExited {
-		exited := w.loopExited
-		w.mu.Unlock()
+	var deadline time.Time
+	if bounded {
+		deadline = w.currentNow().Add(budget)
+	}
+	w.barrierMu.Lock()
+	if !w.barrierStarted || w.barrierEvfd < 0 || w.barrierExited {
+		exited := w.barrierExited
+		w.barrierMu.Unlock()
 		if exited {
 			guard.markObservationGap("linux pidfd watcher loop exited")
 		}
 		return true
 	}
-	if bounded && budget <= 0 {
-		w.mu.Unlock()
+	if bounded && !w.currentNow().Before(deadline) {
+		w.barrierMu.Unlock()
 		return false
 	}
 	w.barrierSeq++
 	seq := w.barrierSeq
 	ch := make(chan struct{})
 	w.barrierWaiters = append(w.barrierWaiters, linuxBarrierWaiter{seq: seq, done: ch, guard: guard})
-	if err := writeEventFDRetryEINTR(w.evfd); err != nil {
+	if err := writeEventFDRetryEINTR(w.barrierEvfd); err != nil {
 		w.removeBarrierWaiterLocked(seq)
-		w.mu.Unlock()
+		w.barrierMu.Unlock()
 		guard.markObservationGap("linux eventfd barrier trigger failed: " + err.Error())
 		return true
 	}
-	w.mu.Unlock()
+	w.barrierMu.Unlock()
 
 	if !bounded {
 		<-ch
 		return true
 	}
-	timer := time.NewTimer(budget)
+	rem := deadline.Sub(w.currentNow())
+	if rem <= 0 {
+		select {
+		case <-ch:
+			return true
+		default:
+			w.barrierMu.Lock()
+			w.removeBarrierWaiterLocked(seq)
+			w.barrierMu.Unlock()
+			return false
+		}
+	}
+	timer := time.NewTimer(rem)
 	defer timer.Stop()
 	select {
 	case <-ch:
 		return true
 	case <-timer.C:
-		w.mu.Lock()
+		w.barrierMu.Lock()
 		w.removeBarrierWaiterLocked(seq)
-		w.mu.Unlock()
+		w.barrierMu.Unlock()
 		return false
 	}
 }
@@ -486,21 +569,25 @@ func (w *linuxPidfdWatcher) removeBarrierWaiterLocked(seq uint64) {
 	w.barrierWaiters = remaining
 }
 
-func (w *linuxPidfdWatcher) markFloodGapUpToLocked(maxSeq uint64) {
+func (w *linuxPidfdWatcher) markFloodGapUpTo(maxSeq uint64) {
+	w.mu.Lock()
 	for _, wl := range w.launches {
 		wl.guard.markObservationGap("linux epoll barrier drain budget exhausted under continuous event flood")
 	}
+	w.mu.Unlock()
+	w.barrierMu.Lock()
 	for _, bw := range w.barrierWaiters {
 		if bw.seq <= maxSeq {
 			bw.guard.markObservationGap("linux epoll barrier drain budget exhausted under continuous event flood")
 		}
 	}
+	w.barrierMu.Unlock()
 }
 
 func (w *linuxPidfdWatcher) releaseBarriersUpTo(maxSeq uint64) {
-	w.mu.Lock()
+	w.barrierMu.Lock()
 	if len(w.barrierWaiters) == 0 {
-		w.mu.Unlock()
+		w.barrierMu.Unlock()
 		return
 	}
 	remaining := w.barrierWaiters[:0]
@@ -513,28 +600,41 @@ func (w *linuxPidfdWatcher) releaseBarriersUpTo(maxSeq uint64) {
 		}
 	}
 	w.barrierWaiters = remaining
-	if len(w.barrierWaiters) > 0 && !w.loopExited && w.evfd >= 0 {
-		_ = writeEventFDRetryEINTR(w.evfd)
+	if len(w.barrierWaiters) > 0 && !w.barrierExited && w.barrierEvfd >= 0 {
+		_ = writeEventFDRetryEINTR(w.barrierEvfd)
 	}
-	w.mu.Unlock()
+	w.barrierMu.Unlock()
 	for _, ch := range toClose {
 		close(ch)
 	}
 }
 
 func (w *linuxPidfdWatcher) scanWatchedChildren(wl *linuxWatchedLaunch) {
+	inspectAllowZombie := inspectLinuxBasicProcAllowZombie
+	if w.inspectAllowZombieFn != nil {
+		inspectAllowZombie = w.inspectAllowZombieFn
+	}
+	directChildren := linuxDirectChildPIDs
+	if w.directChildPIDsFn != nil {
+		directChildren = w.directChildPIDsFn
+	}
+	addPidfd := w.addPidfdLocked
+	if w.addPidfdFn != nil {
+		addPidfd = w.addPidfdFn
+	}
+	commitDiscovered := w.commitDiscovered
+	if w.commitDiscoveredFn != nil {
+		commitDiscovered = w.commitDiscoveredFn
+	}
+
 	w.mu.Lock()
 	tokens := make(map[int]string, len(wl.watchedTokens))
-	exitedSet := make(map[int]bool, len(wl.exitedPIDs))
 	queue := make([]int, 0, len(wl.watchedTokens))
-	seen := make(map[int]bool, len(wl.watchedTokens))
+	visitedParents := make(map[int]bool, len(wl.watchedTokens))
 	for pid, tok := range wl.watchedTokens {
 		tokens[pid] = tok
 		queue = append(queue, pid)
-		seen[pid] = true
-	}
-	for pid := range wl.exitedPIDs {
-		exitedSet[pid] = true
+		visitedParents[pid] = true
 	}
 	w.mu.Unlock()
 
@@ -546,13 +646,13 @@ func (w *linuxPidfdWatcher) scanWatchedChildren(wl *linuxWatchedLaunch) {
 		queue = queue[1:]
 		expectedTok := tokens[ppid]
 		if expectedTok != "" {
-			pInfo, _, pOK := inspectLinuxBasicProcAllowZombie(ppid)
+			pInfo, _, pOK := inspectAllowZombie(ppid)
 			if !pOK || pInfo.StartToken != expectedTok {
 				stalePIDs = append(stalePIDs, ppid)
 				continue
 			}
 		}
-		children, ok, incomplete := linuxDirectChildPIDs(ppid)
+		children, ok, incomplete := directChildren(ppid)
 		if ok {
 			supported = true
 		}
@@ -560,17 +660,24 @@ func (w *linuxPidfdWatcher) scanWatchedChildren(wl *linuxWatchedLaunch) {
 			wl.guard.markObservationGap("incomplete /proc task children inspection")
 		}
 		for _, childPID := range children {
-			if seen[childPID] {
+			info, state, ok := inspectAllowZombie(childPID)
+			if !ok {
+				// Any child listed by /proc/<ppid>/task/*/children that
+				// disappears before birth verification triggers an observation
+				// gap (no PID-only exemption for recycled PIDs).
+				wl.guard.markObservationGap("listed child disappeared before pidfd watch attached")
 				continue
 			}
-			seen[childPID] = true
-			info, ok := inspectLinuxBasicProc(childPID)
-			if !ok {
-				if !exitedSet[childPID] {
-					// A child listed by /proc/<ppid>/task/*/children vanished
-					// or turned zombie before we could verify and attach it.
-					wl.guard.markObservationGap("listed child disappeared or exited before pidfd watch attached")
+			// Skip ONLY a still-verified identical birth (PID, StartToken).
+			if existingTok, known := tokens[childPID]; known && existingTok == info.StartToken {
+				if state != "Z" && !visitedParents[childPID] {
+					visitedParents[childPID] = true
+					queue = append(queue, childPID)
 				}
+				continue
+			}
+			if state == "Z" || state == "X" {
+				wl.guard.markObservationGap("listed child already zombie before pidfd watch attached")
 				continue
 			}
 			if info.PPID != ppid {
@@ -578,12 +685,15 @@ func (w *linuxPidfdWatcher) scanWatchedChildren(wl *linuxWatchedLaunch) {
 				continue
 			}
 			w.mu.Lock()
-			attachErr := error(nil)
 			active := w.launches[wl.lease] == wl && !w.loopExited
+			var attachErr error
 			if active {
-				attachErr = w.addPidfdLocked(wl, childPID, ppid, info.StartToken, false)
+				attachErr = addPidfd(wl, childPID, ppid, info.StartToken, false)
 			}
 			w.mu.Unlock()
+			if !active {
+				continue
+			}
 			if attachErr != nil {
 				wl.guard.markObservationGap("failed to watch child pidfd: " + attachErr.Error())
 				continue
@@ -594,7 +704,10 @@ func (w *linuxPidfdWatcher) scanWatchedChildren(wl *linuxWatchedLaunch) {
 				parentToken: expectedTok,
 			})
 			tokens[childPID] = info.StartToken
-			queue = append(queue, childPID)
+			if !visitedParents[childPID] {
+				visitedParents[childPID] = true
+				queue = append(queue, childPID)
+			}
 		}
 	}
 	if len(stalePIDs) > 0 {
@@ -612,7 +725,7 @@ func (w *linuxPidfdWatcher) scanWatchedChildren(wl *linuxWatchedLaunch) {
 	// immediately so detached children that subsequently reparent to PPID 1 or
 	// strip env tags keep their kernel-verified birth attribution.
 	if len(discovered) > 0 {
-		w.commitDiscovered(wl, discovered)
+		commitDiscovered(wl, discovered)
 	}
 	if !supported {
 		wl.lease.mu.Lock()
@@ -763,6 +876,9 @@ func (w *linuxPidfdWatcher) transitionToPollingFallback() {
 	active := make([]*linuxWatchedLaunch, 0, len(w.launches))
 	for lease, wl := range w.launches {
 		for pid, fd := range wl.pidfds {
+			if item, ok := w.byFD[fd]; ok {
+				w.retireCookieLocked(item.cookie)
+			}
 			delete(w.byFD, fd)
 			_ = unix.Close(fd)
 			delete(wl.pidfds, pid)
@@ -773,17 +889,23 @@ func (w *linuxPidfdWatcher) transitionToPollingFallback() {
 	}
 	clear(w.launches)
 	clear(w.byFD)
-	if w.evfd >= 0 {
-		_ = unix.Close(w.evfd)
-		w.evfd = -1
-	}
+	evfdToClose := w.evfd
+	w.evfd = -1
 	if w.epfd >= 0 {
 		_ = unix.Close(w.epfd)
 		w.epfd = -1
 	}
+	w.mu.Unlock()
+
+	w.barrierMu.Lock()
+	w.barrierExited = true
+	w.barrierEvfd = -1
 	waiters := w.barrierWaiters
 	w.barrierWaiters = nil
-	w.mu.Unlock()
+	w.barrierMu.Unlock()
+	if evfdToClose >= 0 {
+		_ = unix.Close(evfdToClose)
+	}
 
 	hub := w.hub()
 	for _, wl := range active {
@@ -835,12 +957,12 @@ func (w *linuxPidfdWatcher) loop(epfd, evfd int) {
 				continue
 			}
 			delete(w.byFD, fd)
+			w.retireCookieLocked(item.cookie)
 			_ = epollCtlRetryEINTR(epfd, unix.EPOLL_CTL_DEL, fd, nil)
 			_ = unix.Close(fd)
 			if curFD, ok := item.wl.pidfds[item.pid]; ok && curFD == fd {
 				delete(item.wl.pidfds, item.pid)
 			}
-			item.wl.exitedPIDs[item.pid] = true
 			exited = append(exited, item.wl)
 		}
 		return sawWake, exited
@@ -860,8 +982,11 @@ func (w *linuxPidfdWatcher) loop(epfd, evfd int) {
 			return
 		}
 
-		w.mu.Lock()
+		w.barrierMu.Lock()
 		batchTargetSeq := w.barrierSeq
+		w.barrierMu.Unlock()
+
+		w.mu.Lock()
 		sawWake, exitedLaunches := collectEventsLocked(events[:n])
 		var coveredSeq uint64
 		drainedCleanly := false
@@ -870,7 +995,9 @@ func (w *linuxPidfdWatcher) loop(epfd, evfd int) {
 			// eventfd wakes can never starve barrier callers indefinitely.
 			drainDeadline := w.currentNow().Add(linuxMaxBarrierDrainDuration)
 			for pass := 0; pass < linuxMaxBarrierDrainPasses; pass++ {
+				w.barrierMu.Lock()
 				preDrainSeq := w.barrierSeq
+				w.barrierMu.Unlock()
 				w.mu.Unlock()
 				dn, derr := epollWaitRetryEINTR(epfd, drainEvents, 0, w.currentNow)
 				if derr != nil {
@@ -880,6 +1007,8 @@ func (w *linuxPidfdWatcher) loop(epfd, evfd int) {
 				if dn == 0 {
 					coveredSeq = preDrainSeq
 					drainedCleanly = true
+					w.cleanDrainEpoch++
+					w.reclaimQuarantinedCookiesLocked()
 					break
 				}
 				_, moreExited := collectEventsLocked(drainEvents[:dn])
@@ -888,16 +1017,17 @@ func (w *linuxPidfdWatcher) loop(epfd, evfd int) {
 					break
 				}
 			}
-			if !drainedCleanly {
-				w.markFloodGapUpToLocked(batchTargetSeq)
-				coveredSeq = batchTargetSeq
-			}
 		}
 		active := make([]*linuxWatchedLaunch, 0, len(w.launches))
 		for _, wl := range w.launches {
 			active = append(active, wl)
 		}
 		w.mu.Unlock()
+
+		if sawWake && !drainedCleanly {
+			w.markFloodGapUpTo(batchTargetSeq)
+			coveredSeq = batchTargetSeq
+		}
 
 		scanned := make(map[*linuxWatchedLaunch]bool, len(exitedLaunches)+len(active))
 		for _, wl := range exitedLaunches {

@@ -29,6 +29,13 @@ const (
 	darwinMaxBarrierDrainDuration = 50 * time.Millisecond
 )
 
+var errDarwinUdataExhausted = errors.New("darwin kqueue udata slab exhausted")
+
+type darwinQuarantinedSlot struct {
+	slot        uint32
+	retireEpoch uint64
+}
+
 // Static BSS slab for kqueue Udata registration cookies: each watch
 // registration takes a distinct &darwinWatchUdataSlab[slot] pointer, which is
 // non-heap, never moved or freed by GC, requires zero unsafe casts, and lets
@@ -271,6 +278,7 @@ type darwinWatchedPID struct {
 	token                  string
 	parentPID              int
 	parentToken            string
+	udataSlot              uint32
 	udata                  *byte
 	startAbs               uint64
 	accountedChildElapsed  uint64
@@ -278,37 +286,72 @@ type darwinWatchedPID struct {
 	unmeasuredWatchedExits int
 	exited                 bool
 	observedChildren       int
+	forkEventsHandled      int
 }
 
-func (e *darwinWatchedPID) maxAccountableChildElapsed() uint64 {
-	total := e.accountedChildElapsed
+// reconcileExactReaps advances accountedChildElapsed ONLY when the observed
+// increase curChildElapsed - accountedChildElapsed matches an exact measured
+// subset of pendingExactReaps. Any unexplained remainder returns false so the
+// caller retains an observation gap.
+func (e *darwinWatchedPID) reconcileExactReaps(curChildElapsed uint64) bool {
+	if curChildElapsed <= e.accountedChildElapsed {
+		return true
+	}
+	if len(e.pendingExactReaps) == 0 {
+		return false
+	}
+	delta := curChildElapsed - e.accountedChildElapsed
+	var total uint64
 	for _, exact := range e.pendingExactReaps {
 		total += exact
 	}
-	return total
-}
-
-func (e *darwinWatchedPID) reconcileExactReaps(curChildElapsed uint64) {
-	if curChildElapsed <= e.accountedChildElapsed {
-		return
+	if delta > total {
+		return false
 	}
-	maxTotal := e.maxAccountableChildElapsed()
-	if curChildElapsed == maxTotal {
+	if delta == total {
 		e.accountedChildElapsed = curChildElapsed
 		clear(e.pendingExactReaps)
-		return
+		return true
 	}
-	delta := curChildElapsed - e.accountedChildElapsed
 	for childPID, exact := range e.pendingExactReaps {
 		if exact == delta {
 			e.accountedChildElapsed = curChildElapsed
 			delete(e.pendingExactReaps, childPID)
-			return
+			return true
 		}
 	}
-	// Multiple pending exact zombies reaped partially: advance accounted
-	// baseline up to curChildElapsed while clearing consumed exacts only when
-	// total catches up.
+	if len(e.pendingExactReaps) <= 16 {
+		type pidExact struct {
+			pid   int
+			exact uint64
+		}
+		items := make([]pidExact, 0, len(e.pendingExactReaps))
+		for pid, exact := range e.pendingExactReaps {
+			items = append(items, pidExact{pid: pid, exact: exact})
+		}
+		limit := 1 << len(items)
+		for mask := 1; mask < limit; mask++ {
+			var sum uint64
+			for i, it := range items {
+				if mask&(1<<i) != 0 {
+					sum += it.exact
+					if sum > delta {
+						break
+					}
+				}
+			}
+			if sum == delta {
+				e.accountedChildElapsed = curChildElapsed
+				for i, it := range items {
+					if mask&(1<<i) != 0 {
+						delete(e.pendingExactReaps, it.pid)
+					}
+				}
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type darwinWatchedLaunch struct {
@@ -322,7 +365,6 @@ type darwinWatchedLaunch struct {
 	watchedTokens map[int]string
 	watchedInfo   map[int]lineageProcessInfo
 	entries       map[int]*darwinWatchedPID
-	exitedPIDs    map[int]bool
 }
 
 type darwinKqueueWatcher struct {
@@ -333,9 +375,17 @@ type darwinKqueueWatcher struct {
 	loopExited           bool
 	loopDone             chan struct{}
 	nextWatchToken       uint64
-	nextUdataSlot        uint64
+	nextFreshUdata       uint32
+	freeUdataSlots       []uint32
+	activeUdataSlots     map[uint32]bool
+	quarantinedUdata     []darwinQuarantinedSlot
+	cleanDrainEpoch      uint64
 	launches             map[*ownership]*darwinWatchedLaunch
 	byPID                map[int]*darwinWatchedPID
+	barrierMu            sync.Mutex
+	barrierKQ            int
+	barrierStarted       bool
+	barrierExited        bool
 	barrierSeq           uint64
 	barrierWaiters       []darwinBarrierWaiter
 	store                *lineageRegistryStore
@@ -345,19 +395,59 @@ type darwinKqueueWatcher struct {
 
 func newDarwinKqueueWatcher() *darwinKqueueWatcher {
 	return &darwinKqueueWatcher{
-		kq:       -1,
-		launches: make(map[*ownership]*darwinWatchedLaunch),
-		byPID:    make(map[int]*darwinWatchedPID),
-		store:    lineageRegistry,
+		kq:               -1,
+		barrierKQ:        -1,
+		activeUdataSlots: make(map[uint32]bool),
+		launches:         make(map[*ownership]*darwinWatchedLaunch),
+		byPID:            make(map[int]*darwinWatchedPID),
+		store:            lineageRegistry,
 	}
 }
 
 var sharedDarwinWatcher = newDarwinKqueueWatcher()
 
-func (w *darwinKqueueWatcher) allocUdataLocked() *byte {
-	w.nextUdataSlot++
-	idx := w.nextUdataSlot % uint64(len(darwinWatchUdataSlab))
-	return &darwinWatchUdataSlab[idx]
+func (w *darwinKqueueWatcher) reclaimQuarantinedUdataLocked() {
+	if len(w.quarantinedUdata) == 0 {
+		return
+	}
+	kept := w.quarantinedUdata[:0]
+	for _, q := range w.quarantinedUdata {
+		if w.cleanDrainEpoch >= q.retireEpoch+2 {
+			w.freeUdataSlots = append(w.freeUdataSlots, q.slot)
+		} else {
+			kept = append(kept, q)
+		}
+	}
+	w.quarantinedUdata = kept
+}
+
+func (w *darwinKqueueWatcher) retireUdataSlotLocked(slot uint32) {
+	if !w.activeUdataSlots[slot] {
+		return
+	}
+	delete(w.activeUdataSlots, slot)
+	w.quarantinedUdata = append(w.quarantinedUdata, darwinQuarantinedSlot{
+		slot:        slot,
+		retireEpoch: w.cleanDrainEpoch,
+	})
+}
+
+func (w *darwinKqueueWatcher) allocUdataLocked() (uint32, *byte, error) {
+	w.reclaimQuarantinedUdataLocked()
+	if int(w.nextFreshUdata) < len(darwinWatchUdataSlab) {
+		slot := w.nextFreshUdata
+		w.nextFreshUdata++
+		w.activeUdataSlots[slot] = true
+		return slot, &darwinWatchUdataSlab[slot], nil
+	}
+	if len(w.freeUdataSlots) > 0 {
+		last := len(w.freeUdataSlots) - 1
+		slot := w.freeUdataSlots[last]
+		w.freeUdataSlots = w.freeUdataSlots[:last]
+		w.activeUdataSlots[slot] = true
+		return slot, &darwinWatchUdataSlab[slot], nil
+	}
+	return 0, nil, errDarwinUdataExhausted
 }
 
 func (w *darwinKqueueWatcher) ensureStartedLocked() bool {
@@ -387,6 +477,11 @@ func (w *darwinKqueueWatcher) ensureStartedLocked() bool {
 	w.kq = kq
 	w.started = true
 	w.loopDone = make(chan struct{})
+	w.barrierMu.Lock()
+	w.barrierKQ = kq
+	w.barrierStarted = true
+	w.barrierExited = false
+	w.barrierMu.Unlock()
 	go w.loop(kq)
 	return true
 }
@@ -404,13 +499,17 @@ func (w *darwinKqueueWatcher) addWatchLocked(
 	if cur := w.byPID[pid]; cur != nil && cur.wl == wl && cur.token == token {
 		return nil
 	}
-	udata := w.allocUdataLocked()
+	slot, udata, err := w.allocUdataLocked()
+	if err != nil {
+		return err
+	}
 	entry := &darwinWatchedPID{
 		wl:          wl,
 		pid:         pid,
 		token:       token,
 		parentPID:   parentPID,
 		parentToken: parentToken,
+		udataSlot:   slot,
 		udata:       udata,
 	}
 	if ruOK {
@@ -419,7 +518,7 @@ func (w *darwinKqueueWatcher) addWatchLocked(
 	}
 	entry.pendingExactReaps = make(map[int]uint64, 2)
 
-	_, err := keventRetryEINTR(w.kq, []unix.Kevent_t{{
+	_, err = keventRetryEINTR(w.kq, []unix.Kevent_t{{
 		Ident:  uint64(pid),
 		Filter: unix.EVFILT_PROC,
 		Flags:  unix.EV_ADD | unix.EV_ENABLE | unix.EV_CLEAR,
@@ -427,7 +526,13 @@ func (w *darwinKqueueWatcher) addWatchLocked(
 		Udata:  udata,
 	}}, nil, nil)
 	if err != nil {
+		// Registration never entered the kernel kqueue: release immediately.
+		delete(w.activeUdataSlots, slot)
+		w.freeUdataSlots = append(w.freeUdataSlots, slot)
 		return err
+	}
+	if prev := w.byPID[pid]; prev != nil {
+		w.retireUdataSlotLocked(prev.udataSlot)
 	}
 	wl.watchedTokens[pid] = token
 	if info.PID == pid && info.StartToken == token {
@@ -460,19 +565,25 @@ func (w *darwinKqueueWatcher) discoverChildrenLocked(
 			if childPID <= 1 {
 				continue
 			}
-			info, ok := inspectDarwinBasicProc(childPID, false)
-			if !ok || info.StartToken == "" {
-				if !wl.exitedPIDs[childPID] {
-					if existingTok, seen := wl.watchedTokens[childPID]; !seen || existingTok == "" {
-						wl.guard.markObservationGap("child process exited before event watch attached")
-					}
+			infoZ, okZ := inspectDarwinBasicProc(childPID, true)
+			if !okZ || infoZ.StartToken == "" {
+				// Only skip a vanished child if it corresponds to an active
+				// unretired watched entry (whose NOTE_EXIT will still undergo
+				// full Phase 1-3 rusage accounting). Never exempt a recycled PID.
+				if cur := wl.entries[childPID]; cur == nil || cur.exited {
+					wl.guard.markObservationGap("child process exited before event watch attached")
 				}
 				continue
 			}
-			if info.PPID != ppid {
+			if existingTok, seen := wl.watchedTokens[childPID]; seen && existingTok == infoZ.StartToken {
 				continue
 			}
-			if existingTok, seen := wl.watchedTokens[childPID]; seen && existingTok == info.StartToken {
+			if infoZ.PPID != ppid {
+				continue
+			}
+			info, okLive := inspectDarwinBasicProc(childPID, false)
+			if !okLive || info.StartToken != infoZ.StartToken {
+				wl.guard.markObservationGap("newly discovered child already zombie before watch attached")
 				continue
 			}
 
@@ -497,16 +608,17 @@ func (w *darwinKqueueWatcher) discoverChildrenLocked(
 			if pEntry := wl.entries[ppid]; pEntry != nil && pEntry.token == ptok {
 				pEntry.observedChildren++
 			}
-			// Pre-arm recursive walk catches live/zombie grandchildren born
-			// before EV_ADD; post-arm rusage check catches any grandchild born
-			// and reaped across EV_ADD without heuristic fork credits.
-			walk(childPID, info.StartToken)
+			// Arm the kqueue watch first so NOTE_FORK activates immediately and
+			// wl.entries[childPID] exists for observedChildren accounting during
+			// the recursive walk; then verify rusage stayed unchanged across EV_ADD.
 			if err := w.addWatchLocked(wl, childPID, info.StartToken, info, ppid, ptok, ru, ruOK); err != nil {
 				wl.guard.markObservationGap("failed to watch child process: " + err.Error())
+				walk(childPID, info.StartToken)
 				continue
 			}
+			walk(childPID, info.StartToken)
 			if ruOK {
-				if ruAfter, okAfter, _ := darwinProcRusage(childPID); !okAfter || ruAfter.ChildElapsedAbstime > ru.ChildElapsedAbstime {
+				if ruAfter, okAfter, _ := darwinProcRusage(childPID); !okAfter || ruAfter.ProcStartAbstime != ru.ProcStartAbstime || ruAfter.ChildElapsedAbstime > ru.ChildElapsedAbstime {
 					wl.guard.markObservationGap("child reaped a grandchild during watch attachment")
 				}
 			}
@@ -550,6 +662,9 @@ func (w *darwinKqueueWatcher) discoverPGIDMembersLocked(wl *darwinWatchedLaunch)
 			}
 		}
 		parentTok := wl.watchedTokens[info.PPID]
+		if pEntry := wl.entries[info.PPID]; pEntry != nil && pEntry.token == parentTok {
+			pEntry.observedChildren++
+		}
 		out = append(out, darwinCapturedChild{
 			info:        info,
 			parentPID:   info.PPID,
@@ -601,7 +716,6 @@ func (w *darwinKqueueWatcher) register(
 		watchedTokens: make(map[int]string, 4),
 		watchedInfo:   make(map[int]lineageProcessInfo, 4),
 		entries:       make(map[int]*darwinWatchedPID, 4),
-		exitedPIDs:    make(map[int]bool, 4),
 	}
 	w.launches[lease] = wl
 	if rootToken == "" {
@@ -672,6 +786,7 @@ func (w *darwinKqueueWatcher) unregister(lease *ownership) {
 		ownedPIDs = append(ownedPIDs, pid)
 		if cur := w.byPID[pid]; cur != nil && cur.wl.watchToken == wl.watchToken {
 			delete(w.byPID, pid)
+			w.retireUdataSlotLocked(cur.udataSlot)
 			if w.kq >= 0 && !w.loopExited {
 				deleteChanges = append(deleteChanges, unix.Kevent_t{
 					Ident:  uint64(pid),
@@ -707,52 +822,68 @@ func (w *darwinKqueueWatcher) syncBarrierBounded(guard *launchGuardState, budget
 }
 
 func (w *darwinKqueueWatcher) syncBarrierWait(guard *launchGuardState, budget time.Duration, bounded bool) bool {
-	w.mu.Lock()
-	if !w.started || w.kq < 0 || w.loopExited {
-		exited := w.loopExited
-		w.mu.Unlock()
+	var deadline time.Time
+	if bounded {
+		deadline = time.Now().Add(budget)
+	}
+	w.barrierMu.Lock()
+	if !w.barrierStarted || w.barrierKQ < 0 || w.barrierExited {
+		exited := w.barrierExited
+		w.barrierMu.Unlock()
 		if exited {
 			guard.markObservationGap("darwin kqueue watcher loop exited")
 		}
 		return true
 	}
-	if bounded && budget <= 0 {
-		w.mu.Unlock()
+	if bounded && !time.Now().Before(deadline) {
+		w.barrierMu.Unlock()
 		return false
 	}
 	w.barrierSeq++
 	seq := w.barrierSeq
 	ch := make(chan struct{})
 	w.barrierWaiters = append(w.barrierWaiters, darwinBarrierWaiter{seq: seq, done: ch, guard: guard})
-	// NOTE_TRIGGER on EVFILT_USER is non-blocking; executing it under w.mu
-	// guarantees that any drain observing barrierSeq >= seq runs strictly after
-	// this trigger is visible to the kernel kqueue.
-	_, err := keventRetryEINTR(w.kq, []unix.Kevent_t{{
+	// NOTE_TRIGGER on EVFILT_USER is non-blocking; executing it under barrierMu
+	// (independent of w.mu) guarantees bounded callers never block on w.mu
+	// while ensuring any drain observing barrierSeq >= seq runs after trigger.
+	_, err := keventRetryEINTR(w.barrierKQ, []unix.Kevent_t{{
 		Ident:  darwinBarrierUserIdent,
 		Filter: unix.EVFILT_USER,
 		Fflags: unix.NOTE_TRIGGER,
 	}}, nil, nil)
 	if err != nil {
 		w.removeBarrierWaiterLocked(seq)
-		w.mu.Unlock()
+		w.barrierMu.Unlock()
 		guard.markObservationGap("darwin kqueue barrier trigger failed: " + err.Error())
 		return true
 	}
-	w.mu.Unlock()
+	w.barrierMu.Unlock()
 
 	if !bounded {
 		<-ch
 		return true
 	}
-	timer := time.NewTimer(budget)
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		select {
+		case <-ch:
+			return true
+		default:
+			w.barrierMu.Lock()
+			w.removeBarrierWaiterLocked(seq)
+			w.barrierMu.Unlock()
+			return false
+		}
+	}
+	timer := time.NewTimer(rem)
 	defer timer.Stop()
 	select {
 	case <-ch:
 		return true
 	case <-timer.C:
-		w.mu.Lock()
+		w.barrierMu.Lock()
 		w.removeBarrierWaiterLocked(seq)
-		w.mu.Unlock()
+		w.barrierMu.Unlock()
 		return false
 	}
 }
@@ -773,40 +904,45 @@ func (w *darwinKqueueWatcher) markFloodGapUpTo(maxSeq uint64) {
 	for _, wl := range w.launches {
 		wl.guard.markObservationGap("darwin kqueue barrier drain budget exhausted under continuous event flood")
 	}
+	w.mu.Unlock()
+	w.barrierMu.Lock()
 	for _, bw := range w.barrierWaiters {
 		if bw.seq <= maxSeq {
 			bw.guard.markObservationGap("darwin kqueue barrier drain budget exhausted under continuous event flood")
 		}
 	}
-	w.mu.Unlock()
+	w.barrierMu.Unlock()
 }
 
 func (w *darwinKqueueWatcher) verifyLiveRusageOnBarrier() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// Every clean non-blocking drain proves earlier queued events have emptied;
+	// advance the quarantine epoch and reclaim matured retired udata slots.
+	w.cleanDrainEpoch++
+	w.reclaimQuarantinedUdataLocked()
 	for _, wl := range w.launches {
 		for _, entry := range wl.entries {
 			if entry.exited || entry.unmeasuredWatchedExits > 0 {
 				continue
 			}
 			ru, ok, _ := darwinProcRusage(entry.pid)
-			if !ok {
+			if !ok || (entry.startAbs > 0 && ru.ProcStartAbstime != entry.startAbs) {
 				continue
 			}
-			maxAcc := entry.maxAccountableChildElapsed()
-			if ru.ChildElapsedAbstime > maxAcc {
-				wl.guard.markObservationGap("watched process reaped unobserved descendant")
-			} else if ru.ChildElapsedAbstime > entry.accountedChildElapsed {
-				entry.reconcileExactReaps(ru.ChildElapsedAbstime)
+			if ru.ChildElapsedAbstime > entry.accountedChildElapsed {
+				if !entry.reconcileExactReaps(ru.ChildElapsedAbstime) {
+					wl.guard.markObservationGap("watched process reaped unobserved descendant")
+				}
 			}
 		}
 	}
 }
 
 func (w *darwinKqueueWatcher) releaseBarriersUpTo(maxSeq uint64) (retriggerErr error) {
-	w.mu.Lock()
+	w.barrierMu.Lock()
 	if len(w.barrierWaiters) == 0 {
-		w.mu.Unlock()
+		w.barrierMu.Unlock()
 		return nil
 	}
 	remaining := w.barrierWaiters[:0]
@@ -819,14 +955,14 @@ func (w *darwinKqueueWatcher) releaseBarriersUpTo(maxSeq uint64) (retriggerErr e
 		}
 	}
 	w.barrierWaiters = remaining
-	if len(w.barrierWaiters) > 0 && !w.loopExited && w.kq >= 0 {
-		_, retriggerErr = keventRetryEINTR(w.kq, []unix.Kevent_t{{
+	if len(w.barrierWaiters) > 0 && !w.barrierExited && w.barrierKQ >= 0 {
+		_, retriggerErr = keventRetryEINTR(w.barrierKQ, []unix.Kevent_t{{
 			Ident:  darwinBarrierUserIdent,
 			Filter: unix.EVFILT_USER,
 			Fflags: unix.NOTE_TRIGGER,
 		}}, nil, nil)
 	}
-	w.mu.Unlock()
+	w.barrierMu.Unlock()
 	for _, ch := range toClose {
 		close(ch)
 	}
@@ -886,6 +1022,9 @@ func (w *darwinKqueueWatcher) handleEvents(events []unix.Kevent_t) (sawUser bool
 		entry := m.entry
 		wl := entry.wl
 		ru, ruOK, _ := darwinProcRusage(entry.pid)
+		if ruOK && entry.startAbs > 0 && ru.ProcStartAbstime != entry.startAbs {
+			ruOK = false
+		}
 		var pEntry *darwinWatchedPID
 		if entry.parentPID > 0 {
 			if pe := wl.entries[entry.parentPID]; pe != nil && pe.token == entry.parentToken {
@@ -893,8 +1032,10 @@ func (w *darwinKqueueWatcher) handleEvents(events []unix.Kevent_t) (sawUser bool
 			}
 		}
 		if ruOK {
-			if entry.unmeasuredWatchedExits == 0 && ru.ChildElapsedAbstime > entry.maxAccountableChildElapsed() {
-				wl.guard.markObservationGap("watched process reaped unobserved descendant before exit")
+			if entry.unmeasuredWatchedExits == 0 && ru.ChildElapsedAbstime > entry.accountedChildElapsed {
+				if !entry.reconcileExactReaps(ru.ChildElapsedAbstime) {
+					wl.guard.markObservationGap("watched process reaped unobserved descendant before exit")
+				}
 			}
 			if pEntry != nil {
 				if ru.ProcExitAbstime > 0 && ru.ProcExitAbstime >= ru.ProcStartAbstime {
@@ -921,17 +1062,31 @@ func (w *darwinKqueueWatcher) handleEvents(events []unix.Kevent_t) (sawUser bool
 		if pEntry.exited || forkedEntries[pEntry] || pEntry.unmeasuredWatchedExits == 0 {
 			continue
 		}
-		if ru, ruOK, _ := darwinProcRusage(pEntry.pid); ruOK {
+		if ru, ruOK, _ := darwinProcRusage(pEntry.pid); ruOK && (pEntry.startAbs == 0 || ru.ProcStartAbstime == pEntry.startAbs) {
 			if ru.ChildElapsedAbstime > pEntry.accountedChildElapsed {
 				pEntry.accountedChildElapsed = ru.ChildElapsedAbstime
+			}
+			// Drop any pendingExactReaps whose child zombie has already been
+			// reaped into ru.ChildElapsedAbstime so it cannot be double-credited.
+			for zpid := range pEntry.pendingExactReaps {
+				expectedTok := pEntry.wl.watchedTokens[zpid]
+				if zinfo, zOK := inspectDarwinBasicProc(zpid, true); !zOK || (expectedTok != "" && zinfo.StartToken != expectedTok) {
+					delete(pEntry.pendingExactReaps, zpid)
+				}
 			}
 			pEntry.unmeasuredWatchedExits = 0
 		}
 	}
 
-	// Phase 3: Discover newly forked children, enforce kernel rusage accounting
-	// against coalesced/unobserved reaped children, and retire exited watches.
-	for _, m := range matched {
+	// Phase 3a: Run direct child discovery across ALL matched entries FIRST,
+	// before any PGID discovery, so NOTE_EXIT(child) can never consume a
+	// newly forked same-group sibling via PGID discovery before NOTE_FORK(parent).
+	directByMatch := make([][]darwinCapturedChild, len(matched))
+	pgidByMatch := make([][]darwinCapturedChild, len(matched))
+	pgidGenByMatch := make([]uint64, len(matched))
+	batchFoundByParent := make(map[*darwinWatchedPID]int, len(matched))
+
+	for i, m := range matched {
 		ev := m.ev
 		entry := m.entry
 		wl := entry.wl
@@ -939,87 +1094,108 @@ func (w *darwinKqueueWatcher) handleEvents(events []unix.Kevent_t) (sawUser bool
 		if ev.Flags&unix.EV_ERROR != 0 || ev.Fflags&unix.NOTE_TRACKERR != 0 {
 			wl.guard.markObservationGap("kqueue process tracking error")
 		}
-		didFork := ev.Fflags&unix.NOTE_FORK != 0
-		didExit := ev.Fflags&unix.NOTE_EXIT != 0
-
 		directFound, complete := w.discoverChildrenLocked(wl, pid, entry.token)
 		if !complete {
 			wl.guard.markObservationGap("incomplete child process list during event handling")
 		}
-		var pgFound []darwinCapturedChild
-		var pgCaptureGen uint64
+		directByMatch[i] = directFound
+		for _, ch := range directFound {
+			if pe := wl.entries[ch.parentPID]; pe != nil && pe.token == ch.parentToken {
+				batchFoundByParent[pe]++
+			}
+		}
+	}
 
-		if didFork {
-			ru, ruOK, _ := darwinProcRusage(pid)
-			if !ruOK {
-				wl.guard.markObservationGap("forking process disappeared before rusage verification")
-			} else if entry.unmeasuredWatchedExits > 0 {
-				if len(directFound) > 0 {
-					if ru.ChildElapsedAbstime > entry.accountedChildElapsed {
-						entry.accountedChildElapsed = ru.ChildElapsedAbstime
-					}
-					entry.unmeasuredWatchedExits = 0
-				} else {
-					wl.guard.markObservationGap("watched process forked before child could be observed")
-				}
-			} else {
-				maxExact := entry.maxAccountableChildElapsed()
-				if ru.ChildElapsedAbstime > maxExact {
-					wl.guard.markObservationGap("watched process reaped unobserved child during coalesced fork")
-				} else if ru.ChildElapsedAbstime > entry.accountedChildElapsed {
-					entry.reconcileExactReaps(ru.ChildElapsedAbstime)
-				}
+	// Phase 3b: Run PGID discovery for exiting entries AFTER direct discovery,
+	// attributing any newly discovered PGID member to its watched parent in the
+	// same batch so same-group siblings are included in batch matching.
+	for i, m := range matched {
+		didExit := m.ev.Fflags&unix.NOTE_EXIT != 0
+		if !didExit {
+			continue
+		}
+		wl := m.entry.wl
+		if wl.guard != nil {
+			pgidGenByMatch[i] = wl.guard.nextGen.Add(1)
+		}
+		pgFound, pgComplete := w.discoverPGIDMembersLocked(wl)
+		if !pgComplete {
+			wl.guard.markObservationGap("incomplete process-group list on exit")
+		}
+		pgidByMatch[i] = pgFound
+		for _, ch := range pgFound {
+			if pe := wl.entries[ch.parentPID]; pe != nil && pe.token == ch.parentToken {
+				batchFoundByParent[pe]++
 			}
+		}
+	}
 
-			if len(directFound) == 0 {
-				if didExit {
-					if wl.guard != nil {
-						pgCaptureGen = wl.guard.nextGen.Add(1)
-					}
-					var pgComplete bool
-					pgFound, pgComplete = w.discoverPGIDMembersLocked(wl)
-					if !pgComplete {
-						wl.guard.markObservationGap("incomplete process-group list on fork+exit")
-					}
-					if len(pgFound) == 0 {
-						wl.guard.markObservationGap("watched process forked before child could be observed")
-					}
-				} else if entry.observedChildren == 0 {
-					// When the parent is still alive, ruOK succeeded with
-					// ru.ChildElapsedAbstime <= maxExact (zero unaccounted reaped
-					// children), darwinListPIDs was complete, and zero unwatched
-					// zombies exist, an empty directFound on a parent with already
-					// observed children is the benign race where two consecutive
-					// forks were both captured during the first NOTE_FORK scan
-					// before the second NOTE_FORK was dequeued. If the parent has
-					// never had an observed child, fail closed.
-					wl.guard.markObservationGap("watched process forked before child could be observed")
-				}
-			}
-		} else if didExit {
-			if wl.guard != nil {
-				pgCaptureGen = wl.guard.nextGen.Add(1)
-			}
-			var pgComplete bool
-			pgFound, pgComplete = w.discoverPGIDMembersLocked(wl)
-			if !pgComplete {
-				wl.guard.markObservationGap("incomplete process-group list on exit")
+	// Phase 3c: Enforce kernel rusage accounting against coalesced/unobserved
+	// reaped children for every NOTE_FORK event, reconciling ONLY measured
+	// exact exit deltas and retaining a gap for any unexplained remainder.
+	for i, m := range matched {
+		didFork := m.ev.Fflags&unix.NOTE_FORK != 0
+		if !didFork {
+			continue
+		}
+		didExit := m.ev.Fflags&unix.NOTE_EXIT != 0
+		entry := m.entry
+		wl := entry.wl
+		pid := entry.pid
+		entry.forkEventsHandled++
+
+		ru, ruOK, _ := darwinProcRusage(pid)
+		if ruOK && entry.startAbs > 0 && ru.ProcStartAbstime != entry.startAbs {
+			ruOK = false
+		}
+		if !ruOK {
+			wl.guard.markObservationGap("forking process disappeared before rusage verification")
+		} else if entry.unmeasuredWatchedExits > 0 {
+			// A watched child exited and was already reaped (ESRCH, unmeasured)
+			// in the same batch as NOTE_FORK: we cannot prove how much of
+			// ru.ChildElapsedAbstime belongs to the watched child vs an
+			// unobserved coalesced double-fork. Fail closed.
+			wl.guard.markObservationGap("watched process forked alongside unmeasured child reap")
+		} else if ru.ChildElapsedAbstime > entry.accountedChildElapsed {
+			if !entry.reconcileExactReaps(ru.ChildElapsedAbstime) {
+				wl.guard.markObservationGap("watched process reaped unobserved child during coalesced fork")
 			}
 		}
 
+		if batchFoundByParent[entry] == 0 {
+			if didExit {
+				if len(pgidByMatch[i]) == 0 {
+					wl.guard.markObservationGap("watched process forked before child could be observed")
+				}
+			} else if entry.forkEventsHandled > entry.observedChildren {
+				// Only allow an empty direct scan when a prior batch already
+				// captured more direct children than NOTE_FORK events handled
+				// (two consecutive forks captured in one scan). Otherwise fail closed.
+				wl.guard.markObservationGap("watched process forked before child could be observed")
+			}
+		}
+	}
+
+	// Phase 3d: Retire exited watches (quarantining their udata slots) and
+	// gather verified discoveries to commit outside w.mu.
+	for i, m := range matched {
+		didExit := m.ev.Fflags&unix.NOTE_EXIT != 0
+		entry := m.entry
+		wl := entry.wl
+		pid := entry.pid
 		if didExit {
 			entry.exited = true
-			wl.exitedPIDs[pid] = true
 			if w.byPID[pid] == entry {
 				delete(w.byPID, pid)
+				w.retireUdataSlotLocked(entry.udataSlot)
 			}
 		}
-		if len(directFound) > 0 || len(pgFound) > 0 {
+		if len(directByMatch[i]) > 0 || len(pgidByMatch[i]) > 0 {
 			commits = append(commits, darwinPendingCommit{
 				wl:               wl,
-				directDiscovered: directFound,
-				pgidDiscovered:   pgFound,
-				pgidCaptureGen:   pgCaptureGen,
+				directDiscovered: directByMatch[i],
+				pgidDiscovered:   pgidByMatch[i],
+				pgidCaptureGen:   pgidGenByMatch[i],
 			})
 		}
 	}
@@ -1035,13 +1211,19 @@ func (w *darwinKqueueWatcher) loop(kq int) {
 	defer func() {
 		w.mu.Lock()
 		w.loopExited = true
-		waiters := w.barrierWaiters
-		w.barrierWaiters = nil
 		for _, wl := range w.launches {
 			wl.guard.markObservationGap("darwin kqueue watcher loop exited")
 		}
 		loopDone := w.loopDone
 		w.mu.Unlock()
+
+		w.barrierMu.Lock()
+		w.barrierExited = true
+		w.barrierKQ = -1
+		waiters := w.barrierWaiters
+		w.barrierWaiters = nil
+		w.barrierMu.Unlock()
+
 		for _, bw := range waiters {
 			bw.guard.markObservationGap("darwin kqueue watcher loop exited")
 			close(bw.done)
@@ -1059,9 +1241,9 @@ func (w *darwinKqueueWatcher) loop(kq int) {
 		if err != nil {
 			return
 		}
-		w.mu.Lock()
+		w.barrierMu.Lock()
 		batchTargetSeq := w.barrierSeq
-		w.mu.Unlock()
+		w.barrierMu.Unlock()
 
 		sawUser := w.handleEvents(events[:n])
 		if sawUser {
@@ -1074,9 +1256,9 @@ func (w *darwinKqueueWatcher) loop(kq int) {
 			var coveredSeq uint64
 			drainedCleanly := false
 			for pass := 0; pass < darwinMaxBarrierDrainPasses; pass++ {
-				w.mu.Lock()
+				w.barrierMu.Lock()
 				preDrainSeq := w.barrierSeq
-				w.mu.Unlock()
+				w.barrierMu.Unlock()
 				dn, derr := keventRetryEINTR(kq, nil, drainEvents, &zeroTimeout)
 				if derr != nil {
 					return

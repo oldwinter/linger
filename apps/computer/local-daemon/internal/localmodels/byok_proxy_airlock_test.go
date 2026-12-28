@@ -2233,4 +2233,70 @@ func TestR6LocalModelsSelectorRawLengthAndGatewayDefaultBounds(t *testing.T) {
 			t.Fatalf("mixed gateway models: written=%d settings=%+v, want written=1 default=%s", written, settings, validID)
 		}
 	})
+
+	t.Run("R7_P2_6_clears_stale_oversized_gateway_default_and_preserves_unrelated_settings", func(t *testing.T) {
+		stateDir := t.TempDir()
+		piDir := ManagedPiDir(stateDir)
+		if err := os.MkdirAll(piDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		overID := strings.Repeat("m", 121-len(ExternalGatewayProviderMagpie)-1)
+		// Seed settings.json with a stale 121-byte extgw-magpie default plus an
+		// unrelated custom setting that must survive untouched.
+		settingsPath := filepath.Join(piDir, "settings.json")
+		seed, err := json.Marshal(map[string]any{
+			"defaultProvider":      ExternalGatewayProviderMagpie,
+			"defaultModel":         overID,
+			"defaultThinkingLevel": "high",
+			"customFlag":           "keep-me",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(settingsPath, seed, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, written, err := SyncExternalGatewayPiProfile(
+			stateDir, "", []ExternalGatewayModel{{ID: overID}},
+			"http://127.0.0.1:41235/v1", "", true, overID,
+		)
+		if err != nil {
+			t.Fatalf("SyncExternalGatewayPiProfile: %v", err)
+		}
+		if written != 0 {
+			t.Fatalf("written = %d, want 0", written)
+		}
+		settings := readManagedPiSettings(piDir)
+		if settings.DefaultProvider != "" || settings.DefaultModel != "" {
+			t.Fatalf("stale oversized gateway default survived: %+v", settings)
+		}
+		if settings.DefaultThinkingLevel != "high" {
+			t.Fatalf("defaultThinkingLevel lost: %+v", settings)
+		}
+		rawAfter, err := os.ReadFile(settingsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(rawAfter), `"customFlag"`) || !strings.Contains(string(rawAfter), `"keep-me"`) {
+			t.Fatalf("unrelated settings.json key lost: %s", string(rawAfter))
+		}
+
+		// Also verify an unrelated non-gateway default is NOT cleared when 0
+		// gateway models remain.
+		otherSeed := `{"defaultProvider":"anthropic","defaultModel":"claude-sonnet-4-5","customFlag":"still-here"}`
+		if err := os.WriteFile(settingsPath, []byte(otherSeed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, written, err := SyncExternalGatewayPiProfile(
+			stateDir, "", []ExternalGatewayModel{{ID: overID}},
+			"http://127.0.0.1:41235/v1", "", true, overID,
+		); err != nil || written != 0 {
+			t.Fatalf("SyncExternalGatewayPiProfile(other default): written=%d err=%v", written, err)
+		}
+		otherAfter := readManagedPiSettings(piDir)
+		if otherAfter.DefaultProvider != "anthropic" || otherAfter.DefaultModel != "claude-sonnet-4-5" {
+			t.Fatalf("unrelated default provider was overwritten: %+v", otherAfter)
+		}
+	})
 }

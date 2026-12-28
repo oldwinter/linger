@@ -17,11 +17,11 @@ import (
 func TestR6LinuxWatcherCookieAndFallbackHandoff(t *testing.T) {
 	w := newLinuxPidfdWatcher()
 	w.mu.Lock()
-	c1 := w.nextCookieLocked()
-	c2 := w.nextCookieLocked()
+	c1, err1 := w.allocCookieLocked()
+	c2, err2 := w.allocCookieLocked()
 	w.mu.Unlock()
-	if c1 == 0 || c2 == 0 || c1 == c2 {
-		t.Fatalf("invalid epoll registration cookies: c1=%d c2=%d", c1, c2)
+	if err1 != nil || err2 != nil || c1 == 0 || c2 == 0 || c1 == c2 {
+		t.Fatalf("invalid epoll registration cookies: c1=%d err1=%v c2=%d err2=%v", c1, err1, c2, err2)
 	}
 
 	// Verify transitionToPollingFallback marks observation gap and never leaks
@@ -41,7 +41,6 @@ func TestR6LinuxWatcherCookieAndFallbackHandoff(t *testing.T) {
 		guard:         guard,
 		watchedTokens: map[int]string{601: "2000"},
 		watchedInfo:   make(map[int]lineageProcessInfo),
-		exitedPIDs:    make(map[int]bool),
 		pidfds:        make(map[int]int),
 	}
 	w.mu.Lock()
@@ -94,7 +93,6 @@ func TestR6LinuxWatcherCookieAndFallbackHandoff(t *testing.T) {
 		guard:         newLaunchGuardState(),
 		watchedTokens: make(map[int]string),
 		watchedInfo:   make(map[int]lineageProcessInfo),
-		exitedPIDs:    make(map[int]bool),
 		pidfds:        make(map[int]int),
 	}
 	w2.mu.Lock()

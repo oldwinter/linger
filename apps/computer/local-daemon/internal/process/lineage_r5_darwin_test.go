@@ -469,7 +469,6 @@ func TestR5P2_2_DarwinOldUnregisterPreservesNewLeaseKqueueWatch(t *testing.T) {
 		watchedTokens: map[int]string{pid: "1600000000.000000"},
 		watchedInfo:   make(map[int]lineageProcessInfo),
 		entries:       make(map[int]*darwinWatchedPID),
-		exitedPIDs:    make(map[int]bool),
 	}
 	w.launches[oldLease] = oldWL
 
@@ -485,7 +484,6 @@ func TestR5P2_2_DarwinOldUnregisterPreservesNewLeaseKqueueWatch(t *testing.T) {
 		watchedTokens: make(map[int]string),
 		watchedInfo:   make(map[int]lineageProcessInfo),
 		entries:       make(map[int]*darwinWatchedPID),
-		exitedPIDs:    make(map[int]bool),
 	}
 	w.launches[newLease] = newWL
 	info, _ := inspectDarwinBasicProc(pid, false)

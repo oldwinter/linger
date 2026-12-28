@@ -36,18 +36,18 @@ func Prepare(cmd *exec.Cmd) { prepareScriptLauncher(cmd); preparePlatform(cmd) }
 
 // Start registers ownership before exec.Cmd can dispatch cancellation. The
 // per-launch mutex keeps cancellation from racing Windows job assignment.
-func Start(cmd *exec.Cmd) error { return start(cmd, runOptions{}) }
+func Start(cmd *exec.Cmd) error { return start(context.Background(), cmd, runOptions{}) }
 
 // StartDirectChild is Start with silent breakaway. A descendant that must
 // outlive the direct child, such as a loaded inference server, is not killed
 // when the Windows job closes. Unix process-group ownership is unchanged.
 func StartDirectChild(cmd *exec.Cmd) error {
-	return start(cmd, runOptions{directChildOnly: true})
+	return start(context.Background(), cmd, runOptions{directChildOnly: true})
 }
 
 type runOptions struct{ windowed, directChildOnly bool }
 
-func start(cmd *exec.Cmd, options runOptions) error {
+func start(ctx context.Context, cmd *exec.Cmd, options runOptions) error {
 	lease := &ownership{}
 	lease.mu.Lock()
 	if _, exists := launches.LoadOrStore(cmd, lease); exists {
@@ -110,7 +110,7 @@ func start(cmd *exec.Cmd, options runOptions) error {
 		}
 	}
 	if err == nil {
-		err = gate.release()
+		err = gate.release(ctx, trackedPID)
 	} else {
 		gate.abort()
 	}
@@ -119,6 +119,10 @@ func start(cmd *exec.Cmd, options runOptions) error {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 			_ = Wait(cmd)
+			// Keep failed helper Process/ProcessState off the caller's cmd so
+			// failed gated Start matches standard os/exec.Cmd.Start semantics.
+			cmd.Process = nil
+			cmd.ProcessState = nil
 		}
 		Release(cmd)
 		return fmt.Errorf("start owned command: %w", err)
@@ -221,6 +225,7 @@ func HasObservationGap(cmd *exec.Cmd) bool {
 // ReapLaunchLineage terminates verified descendants belonging strictly to cmd's
 // own launch without touching live sibling launches sharing the same OperationID.
 func ReapLaunchLineage(cmd *exec.Cmd, budget time.Duration) ReapReport {
+	startAt := time.Now()
 	if cmd == nil {
 		return ReapReport{}
 	}
@@ -238,7 +243,7 @@ func ReapLaunchLineage(cmd *exec.Cmd, budget time.Duration) ReapReport {
 	if budget <= 0 {
 		return reapLaunchLineagePlatform(lease)
 	}
-	return reapLaunchLineageBoundedPlatform(lease, budget)
+	return reapLaunchLineageBoundedPlatform(lease, max(budget-time.Since(startAt), 0))
 }
 
 // Wait waits for an owned command started via Start or StartDirectChild and
@@ -424,7 +429,7 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 	if cmd.Cancel != nil {
 		cmd.Cancel = func() error { return Signal(cmd, syscall.SIGKILL) }
 	}
-	if err := start(cmd, options); err != nil {
+	if err := start(ctx, cmd, options); err != nil {
 		return err
 	}
 	var lease *ownership
