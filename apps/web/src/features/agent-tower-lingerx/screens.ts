@@ -14,10 +14,15 @@ export const channels = [
   "pulse",
   "arcade",
 ] as const;
+
+const DRAW_HZ = 2.5;
+
 export class Screens {
   readonly atlas = texture(1024, 432, () => {});
   private last = -1;
   private targets = new Map<T.Mesh, number>();
+  uploads = 0;
+
   add(
     parent: T.Object3D,
     x: number,
@@ -33,6 +38,11 @@ export class Screens {
     this.channel(mesh, channel);
     return mesh;
   }
+
+  remove(mesh: T.Mesh) {
+    this.targets.delete(mesh);
+  }
+
   channel(mesh: T.Mesh, index: number) {
     if (this.targets.get(mesh) === index) return;
     this.targets.set(mesh, index);
@@ -45,9 +55,13 @@ export class Screens {
       );
     uv.needsUpdate = true;
   }
-  draw(time: number) {
-    if (Math.floor(time * 8) === this.last) return;
-    this.last = Math.floor(time * 8);
+
+  draw(time: number, visible = true) {
+    const firstPaint = this.last === -1;
+    if (!firstPaint && !visible) return false;
+    const bucket = Math.floor(time * DRAW_HZ);
+    if (!firstPaint && bucket === this.last) return false;
+    this.last = bucket;
     const c = this.atlas.image.getContext("2d")!;
     channels.forEach((_, i) => {
       c.save();
@@ -82,7 +96,10 @@ export class Screens {
       c.restore();
     });
     this.atlas.needsUpdate = true;
+    this.uploads++;
+    return true;
   }
+
   peek(canvas: HTMLCanvasElement, index: number) {
     canvas
       .getContext("2d")
@@ -98,6 +115,7 @@ export class Screens {
         canvas.height,
       );
   }
+
   dispose() {
     this.targets.clear();
     this.atlas.dispose();

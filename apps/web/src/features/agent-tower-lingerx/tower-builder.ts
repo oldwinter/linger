@@ -1,5 +1,5 @@
 import * as T from "three";
-import { Batch, plane, surface, texture } from "./geometry";
+import { Batch, disposeTree, plane, surface, texture } from "./geometry";
 import {
   gardenTree,
   strings,
@@ -412,6 +412,14 @@ export function buildTower(
   const floors: T.Group[] = [],
     signs = new Map<string, ReturnType<typeof suite>>(),
     desks = new Map<string, ReturnType<typeof desk>>();
+  const floorDeskLayers = new Map<
+    number,
+    {
+      layer: T.Group;
+      signature: string;
+      entries: ReturnType<typeof desk>[];
+    }
+  >();
   let energy: ReturnType<typeof vault> | undefined;
   const maps = {};
   const oak = surface("oak", p.oak);
@@ -458,16 +466,68 @@ export function buildTower(
           );
       if (floor === 0) energy = vault(b, w, p, simple);
       if (floor === 1) commons(b, w, d, p, screens);
-      for (const [index, room] of plan.suites
-        .filter((s) => s.floor === floor)
-        .entries()) {
+      const floorSuites = plan.suites.filter((s) => s.floor === floor);
+      for (const [index, room] of floorSuites.entries()) {
         signs.set(room.id, suite(b, room, d, p, index === 0));
-        for (const s of room.slots)
-          desks.set(s.key, desk(b, s, p, screens, desks.size));
+      }
+      if (floor >= 2) {
+        const layer = new T.Group();
+        group.add(layer);
+        floorDeskLayers.set(floor, { layer, signature: "", entries: [] });
       }
     }
     b.finish();
   }
+  function syncDesks(nextPlan: Plan): boolean {
+    let geometryChanged = false;
+    let deskIndex = 0;
+    const nextDesks = new Map<string, ReturnType<typeof desk>>();
+    for (const [floor, state] of floorDeskLayers) {
+      const floorSlots = nextPlan.suites
+        .filter((s) => s.floor === floor)
+        .flatMap((s) => s.slots);
+      const sig = JSON.stringify(
+        floorSlots.map((s) => [
+          Math.round(s.x * 100),
+          Math.round(s.z * 100),
+          s.lead ? 1 : 0,
+        ]),
+      );
+      if (
+        sig === state.signature &&
+        state.entries.length === floorSlots.length
+      ) {
+        floorSlots.forEach((slot, i) => {
+          const entry = state.entries[i]!;
+          entry.index = deskIndex++;
+          nextDesks.set(slot.key, entry);
+        });
+        continue;
+      }
+      geometryChanged = true;
+      for (const old of state.entries) {
+        screens.remove(old.monitor);
+        screens.remove(old.back);
+      }
+      for (const child of [...state.layer.children]) {
+        disposeTree(child);
+      }
+      const deskBatch = new Batch(state.layer, maps);
+      const entries: ReturnType<typeof desk>[] = [];
+      for (const slot of floorSlots) {
+        const entry = desk(deskBatch, slot, p, screens, deskIndex++);
+        entries.push(entry);
+        nextDesks.set(slot.key, entry);
+      }
+      deskBatch.finish();
+      state.entries = entries;
+      state.signature = sig;
+    }
+    desks.clear();
+    for (const [key, entry] of nextDesks) desks.set(key, entry);
+    return geometryChanged;
+  }
+  syncDesks(plan);
   const lift = new T.Group();
   parent.add(lift);
   lift.position.x = w + 1.27;
@@ -487,5 +547,5 @@ export function buildTower(
         o.material.transparent,
     ),
   );
-  return { floors, signs, desks, lift, energy, cabinet, glazing };
+  return { floors, signs, desks, syncDesks, lift, energy, cabinet, glazing };
 }

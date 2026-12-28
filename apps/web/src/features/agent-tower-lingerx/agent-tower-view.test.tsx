@@ -12,27 +12,44 @@ import * as tower from "./use-tower";
 import type { StudioApprovalDrawer } from "../live-studio/studio-approval-drawer";
 import { StrictMode, type ComponentProps } from "react";
 
-const stage = vi.hoisted(() => ({ fail: false, updateScene: vi.fn() }));
+const stage = vi.hoisted(() => ({
+  fail: false,
+  updateScene: vi.fn(),
+  events: undefined as
+    | {
+        loading?: (p: { loaded: number; total: number }) => void;
+        overflow?: (count: number) => void;
+      }
+    | undefined,
+}));
 afterEach(() => {
   stage.fail = false;
   stage.updateScene.mockClear();
+  stage.events = undefined;
   vi.restoreAllMocks();
+  vi.useRealTimers();
   localStorage.removeItem("lingerx:tower:outfits:north");
 });
-vi.mock("./stage-controller", () => ({
-  AgentTowerStageController: class {
-    constructor() {
-      if (stage.fail) throw new Error("WebGL2 graphics context unavailable");
-    }
-    bind(_key: string, el: HTMLElement | null) {
-      if (el) el.hidden = false;
-    }
-    updateScene = stage.updateScene;
-    interact() {}
-    preview() {}
-    dispose() {}
-  },
-}));
+vi.mock("./stage-controller", async (original) => {
+  const actual = await original<typeof import("./stage-controller")>();
+  return {
+    ...actual,
+    AgentTowerStageController: class {
+      constructor(_host: HTMLElement, events: typeof stage.events) {
+        if (stage.fail) throw new Error("WebGL2 graphics context unavailable");
+        stage.events = events;
+      }
+      bind(_key: string, el: HTMLElement | null) {
+        if (el) el.hidden = false;
+      }
+      updateScene = stage.updateScene;
+      interact() {}
+      preview() {}
+      reset() {}
+      dispose() {}
+    },
+  };
+});
 
 it("keeps a failed 3D mount private and can return directly to the original Studio", async () => {
   stage.fail = true;
@@ -258,6 +275,119 @@ it("renders unknown and null agent states under StrictMode without crashing by f
 
     fireEvent.click(within(card).getByRole("button", { name: "See the desk" }));
     expect(screen.getByText("On a break")).toBeVisible();
+  } finally {
+    unmount();
+  }
+});
+
+it("shows per-floor approval badges, jumps approvals via Next Approval button and N key, and inspects 1F without hijacking to cafe", () => {
+  vi.spyOn(tower, "useTower").mockImplementation((_tenant, layout, clothes) => {
+    const building = plan(
+      {
+        people: [
+          { name: "Nova", id: "a", outfit: clothes.a ?? "codex" },
+          { name: "Lyra", id: "b", outfit: clothes.b ?? "claude" },
+        ],
+        rooms: ["Design", "Launch", "Research"].map((title, idx) => ({
+          id: title,
+          title,
+          state: "idle",
+          members: [idx < 2 ? "a" : "b"],
+        })),
+        signals: [
+          {
+            actor: "a",
+            room: "Design",
+            state: "needs_you",
+            decision: "d1",
+            work: "w1",
+          },
+          {
+            actor: "b",
+            room: "Research",
+            state: "needs_you",
+            decision: "d2",
+            work: "w2",
+          },
+        ],
+        home: "Home",
+      },
+      layout,
+    );
+    return {
+      building,
+      inbox: { decisions: [] },
+      online: true,
+      quota: false,
+      routines: 0,
+    } as unknown as ReturnType<typeof tower.useTower>;
+  });
+
+  const { unmount } = render(
+    <MemoryRouter initialEntries={["/t/north/studio#tower"]}>
+      <Routes>
+        <Route
+          path="/t/:tenantId/studio"
+          element={<AgentTowerView StudioApprovalDrawer={Drawer} />}
+        />
+      </Routes>
+    </MemoryRouter>,
+  );
+  try {
+    // Per-floor approval badges appear on 2F (Design) and 3F (Research)
+    expect(screen.getByTestId("floor-approval-badge-2")).toHaveTextContent("1");
+    expect(screen.getByTestId("floor-approval-badge-3")).toHaveTextContent("1");
+
+    // Next approval button selects first approval, then N cycles to the second
+    fireEvent.click(screen.getByTestId("tower-next-approval"));
+    const firstCard = within(screen.getByTestId("tower-card")).getByRole(
+      "heading",
+    ).textContent;
+    expect(firstCard).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "n" });
+    const secondCard = within(screen.getByTestId("tower-card")).getByRole(
+      "heading",
+    ).textContent;
+    expect(secondCard).not.toBe(firstCard);
+
+    // Clicking 1F inspects 1F normally without entering the cafe visit modal/controls
+    fireEvent.click(button("Café & lounge"));
+    expect(stage.updateScene.mock.calls.at(-1)?.[0].focus).toEqual({
+      floor: 1,
+      room: null,
+    });
+    expect(
+      screen.queryByRole("button", { name: "See the cabinet" }),
+    ).toBeNull();
+
+    // Nameplates use theme-aware tokens rather than hardcoded black pills
+    const pin = button("Lyra");
+    expect(pin.className).not.toContain("bg-black/70");
+    expect(pin.className).toContain("bg-app-surface");
+  } finally {
+    unmount();
+  }
+});
+
+it("gates useTime 60s interval when both day and season are fixed", () => {
+  vi.useFakeTimers();
+  const setIntervalSpy = vi.spyOn(window, "setInterval");
+  const clearIntervalSpy = vi.spyOn(window, "clearInterval");
+  const { unmount } = mountTower();
+  try {
+    // Initially day === "auto" && season === "auto" -> 60s timer active
+    expect(setIntervalSpy.mock.calls.some(([, ms]) => ms === 60000)).toBe(true);
+    const clearsBefore = clearIntervalSpy.mock.calls.length;
+
+    click("Theme");
+    click("Morning");
+    // Season is still auto, so interval stays active
+    expect(clearIntervalSpy.mock.calls.length).toBe(clearsBefore);
+
+    click("Spring");
+    // Both day and season are fixed -> 60s interval cleared!
+    expect(clearIntervalSpy.mock.calls.length).toBeGreaterThan(clearsBefore);
   } finally {
     unmount();
   }

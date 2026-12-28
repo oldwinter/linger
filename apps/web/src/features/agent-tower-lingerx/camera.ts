@@ -1,6 +1,7 @@
 import * as T from "three";
 import type { Plan } from "./plan";
 import { elevation } from "./tower-builder";
+
 export interface Focus {
   floor: number | null;
   room: string | null;
@@ -10,6 +11,11 @@ export interface Detail {
   kind: "desk" | "cabinet";
   center: T.Vector3;
 }
+
+export const OVERVIEW_ZOOM_MIN = 0.55;
+export const OVERVIEW_ZOOM_MAX = 4.5;
+export const CLOSEUP_ZOOM_MIN = 0.65;
+export const CLOSEUP_ZOOM_MAX = 1.8;
 
 export function detailFraming(
   detail: Detail,
@@ -25,6 +31,7 @@ export function detailFraming(
     fov: 23,
   };
 }
+
 export function framing(
   plan: Plan,
   focus: Focus,
@@ -32,6 +39,7 @@ export function framing(
   yaw: number,
   pitch: number,
   perspective: boolean,
+  targetCenter?: T.Vector3,
 ) {
   const suite = plan.suites.find((r) => r.id === focus.room);
   const all = focus.floor === null;
@@ -39,7 +47,7 @@ export function framing(
   let w = suite?.width ?? plan.width + 3,
     d = plan.depth + 1;
   const height = all ? elevation(plan.roof) + 8.6 : 4.8;
-  const center = new T.Vector3(
+  const center = (targetCenter ?? new T.Vector3()).set(
     suite?.x ?? 1.03,
     all ? (elevation(plan.roof) - 1.2) / 2 : elevation(focus.floor!) + 1.86,
     0,
@@ -84,11 +92,20 @@ export function framing(
       : 0);
   return { center, size, fov };
 }
+
 export class Camera {
   private ortho = new T.OrthographicCamera(-1, 1, 1, -1, 0.05, 1000);
   private cinema = new T.PerspectiveCamera(33, 1, 0.05, 1000);
   private center = new T.Vector3();
+  private panOffset = new T.Vector3();
+  private desiredPan = new T.Vector3();
+  private panBounds = new T.Vector3(24, 18, 24);
+  private scratchRight = new T.Vector3();
+  private scratchUp = new T.Vector3();
+  private scratchFrameCenter = new T.Vector3();
+  private scratchTargetCenter = new T.Vector3();
   private size = 0;
+  private lastAspect = 1;
   private yaw = 0.19;
   private pitch = 0.19;
   private zoom = 1;
@@ -101,32 +118,82 @@ export class Camera {
     zoom: number;
   };
   private crop = 0;
+  private framingActive = false;
+  private isSettled = true;
   distance = 0;
   focus = overview;
   perspective = false;
+
   get current() {
     return this.perspective ? this.cinema : this.ortho;
   }
   get focused() {
     return !!this.detail && this.crop > 0.97;
   }
+  get settled() {
+    return this.isSettled;
+  }
+  get zoomLevel() {
+    return this.detail?.zoom ?? this.zoom;
+  }
+  get viewSize() {
+    return this.size;
+  }
+  get panPosition(): Readonly<T.Vector3> {
+    return this.panOffset;
+  }
+
+  private clampPan() {
+    const bx = this.detail ? 2.2 : this.panBounds.x;
+    const by = this.detail ? 1.6 : this.panBounds.y;
+    const bz = this.detail ? 2.2 : this.panBounds.z;
+    this.desiredPan.set(
+      T.MathUtils.clamp(this.desiredPan.x, -bx, bx),
+      T.MathUtils.clamp(this.desiredPan.y, -by, by),
+      T.MathUtils.clamp(this.desiredPan.z, -bz, bz),
+    );
+  }
+
   reset(focus: Focus) {
     this.focus = focus;
     this.zoom = 1;
     this.desiredPitch = focus.floor === null ? 0.19 : 0.285;
     this.desiredYaw = focus.room ? 0.13 : 0.19;
+    this.desiredPan.set(0, 0, 0);
+    this.framingActive = true;
+    this.isSettled = false;
   }
+
+  /**
+   * Immediately yield any in-flight automatic floor/agent framing transition
+   * when the user begins orbiting, panning, or zooming.
+   */
+  interrupt() {
+    if (!this.framingActive) return;
+    this.framingActive = false;
+    if (this.detail) {
+      this.detail.yaw = this.yaw;
+      this.detail.pitch = this.pitch;
+    } else {
+      this.desiredYaw = this.yaw;
+      this.desiredPitch = this.pitch;
+    }
+    this.desiredPan.copy(this.panOffset);
+  }
+
   orbit(dx: number, dy: number) {
+    this.interrupt();
+    this.isSettled = false;
     if (this.detail) {
       this.detail.yaw = T.MathUtils.clamp(
         this.detail.yaw - dx * 0.003,
-        -0.2,
-        0.2,
+        -0.25,
+        0.25,
       );
       this.detail.pitch = T.MathUtils.clamp(
         this.detail.pitch + dy * 0.003,
-        0.11,
-        0.4,
+        0.09,
+        0.44,
       );
       return;
     }
@@ -141,21 +208,58 @@ export class Camera {
       1.1,
     );
   }
-  dolly(delta: number) {
-    if (this.detail) {
-      this.detail.zoom = T.MathUtils.clamp(
-        this.detail.zoom * Math.exp(-delta * 0.001),
-        0.8,
-        1.13,
-      );
-      return;
-    }
-    this.zoom = T.MathUtils.clamp(
-      this.zoom * Math.exp(-delta * 0.001),
-      0.72,
-      3.6,
-    );
+
+  pan(dx: number, dy: number, viewportHeight: number) {
+    this.interrupt();
+    this.isSettled = false;
+    const height = Math.max(1, viewportHeight);
+    const scale = (this.size || 16) / height;
+    const cam = this.current;
+    this.scratchRight.setFromMatrixColumn(cam.matrixWorld, 0).normalize();
+    this.scratchUp.setFromMatrixColumn(cam.matrixWorld, 1).normalize();
+    this.desiredPan
+      .addScaledVector(this.scratchRight, -dx * scale)
+      .addScaledVector(this.scratchUp, dy * scale);
+    this.clampPan();
   }
+
+  dolly(delta: number) {
+    this.dollyAt(delta, 0, 0);
+  }
+
+  dollyAt(delta: number, ndcX: number, ndcY: number, sensitivity = 0.001) {
+    this.interrupt();
+    this.isSettled = false;
+    const factor = Math.exp(-delta * sensitivity);
+    const oldZoom = this.detail ? this.detail.zoom : this.zoom;
+    const nextZoom = this.detail
+      ? T.MathUtils.clamp(oldZoom * factor, CLOSEUP_ZOOM_MIN, CLOSEUP_ZOOM_MAX)
+      : T.MathUtils.clamp(
+          oldZoom * factor,
+          OVERVIEW_ZOOM_MIN,
+          OVERVIEW_ZOOM_MAX,
+        );
+    if (this.detail) this.detail.zoom = nextZoom;
+    else this.zoom = nextZoom;
+
+    if (
+      nextZoom !== oldZoom &&
+      this.size > 0 &&
+      (Math.abs(ndcX) > 1e-4 || Math.abs(ndcY) > 1e-4)
+    ) {
+      const ratio = oldZoom / nextZoom;
+      const halfH = this.size * 0.5;
+      const halfW = halfH * this.lastAspect;
+      const cam = this.current;
+      this.scratchRight.setFromMatrixColumn(cam.matrixWorld, 0).normalize();
+      this.scratchUp.setFromMatrixColumn(cam.matrixWorld, 1).normalize();
+      this.desiredPan
+        .addScaledVector(this.scratchRight, ndcX * halfW * (1 - ratio))
+        .addScaledVector(this.scratchUp, ndcY * halfH * (1 - ratio));
+      this.clampPan();
+    }
+  }
+
   update(
     plan: Plan,
     aspect: number,
@@ -163,6 +267,12 @@ export class Camera {
     reduce: boolean,
     detail?: Detail,
   ) {
+    this.lastAspect = aspect;
+    this.panBounds.set(
+      plan.width * 0.75 + 8,
+      elevation(plan.roof) * 0.75 + 6,
+      plan.depth * 0.75 + 8,
+    );
     const k = !this.size || reduce ? 1 : 1 - Math.exp(-dt * 7);
     if (this.detail?.kind !== detail?.kind) {
       const desk = detail?.kind === "desk";
@@ -174,9 +284,15 @@ export class Camera {
             zoom: 1,
           }
         : undefined;
+      this.desiredPan.set(0, 0, 0);
+      if (reduce) this.panOffset.set(0, 0, 0);
+      this.framingActive = true;
     }
-    this.yaw += ((this.detail?.yaw ?? this.desiredYaw) - this.yaw) * k;
-    this.pitch += ((this.detail?.pitch ?? this.desiredPitch) - this.pitch) * k;
+    const targetYaw = this.detail?.yaw ?? this.desiredYaw;
+    const targetPitch = this.detail?.pitch ?? this.desiredPitch;
+    this.yaw += (targetYaw - this.yaw) * k;
+    this.pitch += (targetPitch - this.pitch) * k;
+    this.panOffset.lerp(this.desiredPan, k);
     const { center, size, fov } = detail
       ? detailFraming(detail, aspect, this.perspective)
       : framing(
@@ -186,10 +302,34 @@ export class Camera {
           this.yaw,
           this.pitch,
           this.perspective,
+          this.scratchFrameCenter,
         );
-    this.size += (size / (this.detail?.zoom ?? this.zoom) - this.size) * k;
-    this.center.lerp(center, k);
-    this.crop += ((detail ? 1 : 0) - this.crop) * k;
+    const targetSize = size / (this.detail?.zoom ?? this.zoom);
+    this.size += (targetSize - this.size) * k;
+    this.scratchTargetCenter.copy(center).add(this.panOffset);
+    this.center.lerp(this.scratchTargetCenter, k);
+    const targetCrop = detail ? 1 : 0;
+    this.crop += (targetCrop - this.crop) * k;
+
+    const settled =
+      Math.abs(targetYaw - this.yaw) < 1e-4 &&
+      Math.abs(targetPitch - this.pitch) < 1e-4 &&
+      Math.abs(targetSize - this.size) < 1e-3 &&
+      this.center.distanceToSquared(this.scratchTargetCenter) < 1e-5 &&
+      this.panOffset.distanceToSquared(this.desiredPan) < 1e-5 &&
+      Math.abs(targetCrop - this.crop) < 1e-3 &&
+      Math.abs(fov - this.cinema.fov) < 1e-3;
+    this.isSettled = settled;
+    if (settled) {
+      this.framingActive = false;
+      this.yaw = targetYaw;
+      this.pitch = targetPitch;
+      this.size = targetSize;
+      this.center.copy(this.scratchTargetCenter);
+      this.panOffset.copy(this.desiredPan);
+      this.crop = targetCrop;
+    }
+
     const half = this.size / 2;
     Object.assign(this.ortho, {
       top: half,

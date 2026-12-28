@@ -4,7 +4,6 @@ import {
   Maximize01Icon,
   Minimize01Icon,
   Moon02Icon,
-  MusicNote03Icon,
   Sun01Icon,
   Shirt01Icon,
 } from "@hugeicons/core-free-icons";
@@ -25,7 +24,8 @@ import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import type { StudioApprovalDrawer as ApprovalDrawer } from "../live-studio/studio-approval-drawer";
 import { usePrefersReducedMotion } from "../live-studio/queries";
-import { AgentTowerStageController } from "./stage-controller";
+import { AgentTowerStageController, nextApprovalKey } from "./stage-controller";
+import type { LoadingProgress } from "./crew-director";
 import { overview, type Focus } from "./camera";
 import {
   localSeason,
@@ -114,16 +114,24 @@ const roomPath = (tenant: string, id: string) =>
   "/rooms/" +
   encodeURIComponent(id) +
   "/chat";
-function useTime() {
+function useTime(enabled: boolean) {
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
+    if (!enabled) return;
+    setNow(new Date());
     const id = window.setInterval(() => setNow(new Date()), 60000);
     return () => clearInterval(id);
-  }, []);
+  }, [enabled]);
   return now;
+}
+interface StudioSelectionHandoff {
+  actorId?: string | null;
+  roomId?: string | null;
 }
 interface StudioProps {
   StudioApprovalDrawer: typeof ApprovalDrawer;
+  initialSelection?: StudioSelectionHandoff;
+  onSelectionChange?: (selection: StudioSelectionHandoff) => void;
 }
 export default function AgentTowerView(props: StudioProps) {
   const { tenantId = "" } = useParams();
@@ -132,6 +140,8 @@ export default function AgentTowerView(props: StudioProps) {
 function Headquarters({
   tenant,
   StudioApprovalDrawer,
+  initialSelection,
+  onSelectionChange,
 }: { tenant: string } & StudioProps) {
   const t = useT(),
     { resolved } = useTheme(),
@@ -149,6 +159,12 @@ function Headquarters({
   const { focus, desk, visit, zoom = false } = position;
   const [panel, setPanel] = useState<Panel>(null);
   const [stowed, setStowed] = useState(() => readStowed(tenant));
+  const [loading, setLoading] = useState<LoadingProgress>({
+    loaded: 0,
+    total: 0,
+  });
+  const [hiddenPins, setHiddenPins] = useState(0);
+  const handoffApplied = useRef(false);
   const {
     building,
     inbox,
@@ -162,7 +178,7 @@ function Headquarters({
     refreshDesks,
   } = useTower(tenant, layout, clothes, simple);
   const reduce = usePrefersReducedMotion(),
-    now = useTime();
+    now = useTime(day === "auto" || season === "auto");
   const theme =
     style === "auto" ? (resolved === "dark" ? "midnight" : "loft") : style;
   const daylight =
@@ -188,9 +204,17 @@ function Headquarters({
   const figure = actor && !stowed.has(actor.id) ? physical : undefined;
   const floors: Suite[][] = [];
   const rooms = new Map<string, Suite>();
+  const floorApprovals = new Map<number, number>();
+  const approvalSlots: Slot[] = [];
   for (const room of building.suites) {
     (floors[room.floor] ??= []).push(room);
     rooms.set(room.id, room);
+  }
+  for (const slot of building.slots) {
+    if (slot.state === "needs_you") {
+      floorApprovals.set(slot.floor, (floorApprovals.get(slot.floor) ?? 0) + 1);
+      approvalSlots.push(slot);
+    }
   }
   const suite = focus.room ? rooms.get(focus.room) : undefined;
   const current =
@@ -232,10 +256,6 @@ function Headquarters({
   }
   const popover = panel === "theme" || panel === "layout" || panel === "perks";
   const open = (next: Focus) => {
-    if (next.floor === 1) {
-      travel("cafe");
-      return;
-    }
     setPosition({ focus: next });
     setPanel(next.floor === 0 ? "energy" : null);
   };
@@ -245,6 +265,55 @@ function Headquarters({
     setPosition({ focus: next, desk: slot ? deskIdentity(slot) : undefined });
     setPanel(null);
   };
+  const jumpNextApproval = () => {
+    if (!approvalSlots.length) return;
+    const currentIdx = approvalSlots.findIndex((s) => s.key === selected);
+    const nextSlot = approvalSlots[(currentIdx + 1) % approvalSlots.length]!;
+    select(nextSlot.key, roomOf(nextSlot));
+  };
+  useEffect(() => {
+    if (handoffApplied.current) return;
+    const targetActor = initialSelection?.actorId;
+    const targetRoom = initialSelection?.roomId;
+    if (!targetActor && !targetRoom) {
+      handoffApplied.current = true;
+      return;
+    }
+    if (!building.slots.length && !building.suites.length) return;
+    handoffApplied.current = true;
+    const slot = targetActor
+      ? (building.slots.find(
+          (s) => s.id === targetActor && (!targetRoom || s.room === targetRoom),
+        ) ?? building.slots.find((s) => s.id === targetActor))
+      : undefined;
+    if (slot) {
+      setPosition({ focus: roomOf(slot), desk: deskIdentity(slot) });
+      return;
+    }
+    const matchingRoom = targetRoom
+      ? building.suites.find((s) => s.id === targetRoom)
+      : undefined;
+    if (matchingRoom) {
+      setPosition({
+        focus: { floor: matchingRoom.floor, room: matchingRoom.id },
+      });
+    }
+  }, [
+    building.slots,
+    building.suites,
+    initialSelection?.actorId,
+    initialSelection?.roomId,
+  ]);
+  const notifySelection = useEffectEvent((sel: StudioSelectionHandoff) => {
+    onSelectionChange?.(sel);
+  });
+  useEffect(() => {
+    if (!handoffApplied.current) return;
+    notifySelection({
+      actorId: actor?.id ?? null,
+      roomId: actor?.room ?? current.room ?? null,
+    });
+  }, [actor?.id, actor?.room, current.room]);
   function travel(target: Destination, guest?: string) {
     if (approveOpen) return;
     setPanel(null);
@@ -328,6 +397,8 @@ function Headquarters({
         focus: (next: Focus) => onFocus(next),
         select: (key: string | null) => onSelect(key),
         pocket: (target: Destination) => onPocket(target),
+        loading: (progress: LoadingProgress) => setLoading(progress),
+        overflow: (count: number) => setHiddenPins(count),
         fail,
       };
       const controller = new AgentTowerStageController(host.current, events);
@@ -392,21 +463,31 @@ function Headquarters({
     else return false;
     return true;
   });
+  const nextApprovalAction = useEffectEvent(() => {
+    if (!approvalSlots.length || closeup || visit || approveOpen || modal)
+      return false;
+    jumpNextApproval();
+    return true;
+  });
   useEffect(() => {
-    function escape(e: KeyboardEvent) {
+    function onKeyDown(e: KeyboardEvent) {
       if (
-        e.key !== "Escape" ||
-        e.defaultPrevented ||
-        e.isComposing ||
-        approveOpen ||
-        modal ||
-        hasOpenModalDialog()
-      )
+        e.key === "Escape" &&
+        !e.defaultPrevented &&
+        !e.isComposing &&
+        !approveOpen &&
+        !modal &&
+        !hasOpenModalDialog()
+      ) {
+        if (escapeAction()) e.preventDefault();
         return;
-      if (escapeAction()) e.preventDefault();
+      }
+      if (!approveOpen && !modal && nextApprovalKey(e)) {
+        if (nextApprovalAction()) e.preventDefault();
+      }
     }
-    window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, [approveOpen, modal]);
   function changeOutfit(id: string, outfit?: Outfit) {
     const next = { ...clothes };
@@ -546,33 +627,41 @@ function Headquarters({
       {!closeup &&
         !approveOpen &&
         !visit &&
-        building.slots.map((s) => (
-          <button
-            key={s.key}
-            type="button"
-            className="absolute left-0 top-0 flex min-h-6 max-w-28 items-center gap-1 rounded-full border border-white/20 bg-black/70 px-2 text-xs font-medium text-white shadow-sm hover:bg-black/85 focus-visible:ring-2 focus-visible:ring-ring"
-            hidden
-            ref={(el) => {
-              if (el) pins.current.set(s.key, el);
-              else pins.current.delete(s.key);
-              stage.current?.bind(s.key, el);
-            }}
-            onPointerEnter={() => stage.current?.highlight(s.key)}
-            onPointerLeave={() => stage.current?.highlight(null)}
-            onFocus={() => stage.current?.interact()}
-            onBlur={() => stage.current?.interact()}
-            onClick={() => select(s.key)}
-            aria-label={s.label}
-            aria-pressed={selected === s.key}
-            title={s.label + " · " + t(stateMessage(s.state))}
-          >
-            <span
-              className="size-1.5 shrink-0 rounded-full"
-              style={{ backgroundColor: statusColor(s.state) }}
-            />
-            <SeatName actor={s} />
-          </button>
-        ))}
+        building.slots.map((s) => {
+          const isSelected = selected === s.key;
+          return (
+            <button
+              key={s.key}
+              type="button"
+              className={
+                "absolute left-0 top-0 flex min-h-6 max-w-28 items-center gap-1 rounded-full border px-2 text-xs font-medium shadow-sm backdrop-blur-md focus-visible:ring-2 focus-visible:ring-ring " +
+                (isSelected
+                  ? "border-border bg-app-ink text-app-surface shadow-md"
+                  : "border-border bg-app-surface/90 text-app-ink hover:bg-app-surface")
+              }
+              hidden
+              ref={(el) => {
+                if (el) pins.current.set(s.key, el);
+                else pins.current.delete(s.key);
+                stage.current?.bind(s.key, el);
+              }}
+              onPointerEnter={() => stage.current?.highlight(s.key)}
+              onPointerLeave={() => stage.current?.highlight(null)}
+              onFocus={() => stage.current?.interact()}
+              onBlur={() => stage.current?.interact()}
+              onClick={() => select(s.key)}
+              aria-label={s.label}
+              aria-pressed={isSelected}
+              title={s.label + " · " + t(stateMessage(s.state))}
+            >
+              <span
+                className="size-1.5 shrink-0 rounded-full ring-1 ring-border"
+                style={{ backgroundColor: statusColor(s.state) }}
+              />
+              <SeatName actor={s} />
+            </button>
+          );
+        })}
       {!closeup && !approveOpen && !checking && (
         <div
           data-tower-overlay=""
@@ -588,7 +677,20 @@ function Headquarters({
             <Link className={pill} to={location.pathname}>
               2D
             </Link>
-            <Link className={pill} to="#canvas">
+            <Link
+              className={pill}
+              to={
+                actor?.id || current.room
+                  ? "#canvas?" +
+                    new URLSearchParams({
+                      ...(actor?.id ? { actor: actor.id } : {}),
+                      ...(actor?.room || current.room
+                        ? { room: (actor?.room ?? current.room)! }
+                        : {}),
+                    }).toString()
+                  : "#canvas"
+              }
+            >
               {t(cm.canvasViewTab)}
             </Link>
             <div className="hidden items-center border-l border-border pl-1 md:flex">
@@ -614,7 +716,32 @@ function Headquarters({
               {t(m[layout])}
             </button>
           </div>
-          <div className={glass + " pointer-events-auto flex items-center p-1"}>
+          <div
+            className={
+              glass +
+              " pointer-events-auto flex max-w-full flex-wrap items-center p-1"
+            }
+          >
+            {approvalSlots.length > 0 && !visit && (
+              <button
+                type="button"
+                data-testid="tower-next-approval"
+                aria-label={`${t(m.nextApproval)} (${approvalSlots.length})`}
+                title={`${t(m.nextApproval)} (N)`}
+                className={
+                  pillBase +
+                  " border border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text) hover:opacity-90"
+                }
+                onClick={jumpNextApproval}
+              >
+                <span className="size-1.5 shrink-0 rounded-full bg-current" />
+                <span className="hidden sm:inline">{t(m.nextApproval)}</span>
+                <span className="tabular-nums">{approvalSlots.length}</span>
+                <kbd className="hidden rounded border border-current/25 px-1 text-xs sm:inline">
+                  N
+                </kbd>
+              </button>
+            )}
             <button
               type="button"
               className={choice(panel === "theme")}
@@ -665,6 +792,42 @@ function Headquarters({
               <Icon icon={zen ? Minimize01Icon : Maximize01Icon} size={15} />
             </button>
           </div>
+          {!visit &&
+            ((loading.total > 0 && loading.loaded < loading.total) ||
+              hiddenPins > 0) && (
+              <div className="flex w-full flex-wrap items-center gap-1.5">
+                {loading.total > 0 && loading.loaded < loading.total && (
+                  <div
+                    data-testid="tower-loading-pill"
+                    role="status"
+                    aria-live="polite"
+                    className={
+                      glass +
+                      " flex items-center gap-2 px-3 py-1.5 text-xs font-medium tabular-nums"
+                    }
+                  >
+                    <span className="size-1.5 shrink-0 rounded-full bg-app-ink" />
+                    <span>
+                      {t(m.loadingModels, {
+                        loaded: loading.loaded,
+                        total: loading.total,
+                      })}
+                    </span>
+                  </div>
+                )}
+                {hiddenPins > 0 && (
+                  <div
+                    data-testid="tower-pin-overflow"
+                    className={
+                      glass +
+                      " px-2.5 py-1 text-xs font-medium tabular-nums text-app-muted"
+                    }
+                  >
+                    {t(m.moreAgents, { count: hiddenPins })}
+                  </div>
+                )}
+              </div>
+            )}
         </div>
       )}
       {!approveOpen && !popover && !closeup && !checking && (
@@ -709,8 +872,22 @@ function Headquarters({
                   className={choice(current.floor === floor && !current.room)}
                   onClick={() => open({ floor, room: null })}
                 >
-                  {floor === 1 && <Icon icon={MusicNote03Icon} size={14} />}
-                  {floor === building.roof ? "RT" : floor ? floor + "F" : "B1"}
+                  <span>
+                    {floor === building.roof
+                      ? "RT"
+                      : floor
+                        ? floor + "F"
+                        : "B1"}
+                  </span>
+                  {(floorApprovals.get(floor) ?? 0) > 0 && (
+                    <span
+                      aria-hidden="true"
+                      data-testid={`floor-approval-badge-${floor}`}
+                      className="inline-flex min-w-4 items-center justify-center rounded-full border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-1 text-xs font-semibold tabular-nums text-(--app-status-warning-text)"
+                    >
+                      {floorApprovals.get(floor)}
+                    </span>
+                  )}
                 </button>
                 {floors[floor]?.map((r) => (
                   <button

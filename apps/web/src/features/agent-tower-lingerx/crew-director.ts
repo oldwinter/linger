@@ -11,6 +11,10 @@ type Tower = ReturnType<typeof buildTower>;
 type Body = Awaited<ReturnType<Models["instance"]>>;
 const v = (x: number, y: number, z: number) => new T.Vector3(x, y, z);
 
+const RING_COLOR_SELECTED = new T.Color("#0ea5e9");
+const RING_COLOR_HOVER = new T.Color("#38bdf8");
+const RING_COLOR_SIBLING = new T.Color("#64ffe4");
+
 // A* over the inter-desk aisles, perimeter paths and lift landing.
 export function pathToLift(slot: Slot, plan: Plan) {
   const y = elevation(slot.floor),
@@ -66,6 +70,7 @@ export function pathToLift(slot: Slot, plan: Plan) {
   }
   return path;
 }
+
 function route(slot: Slot, plan: Plan, index: number) {
   const target = index % 5;
   const floor = target === 3 ? plan.roof : 1,
@@ -100,13 +105,22 @@ function route(slot: Slot, plan: Plan, index: number) {
     action: (["sip", "play", "sofa", "stand", "sip"] as const)[target]!,
   };
 }
+
+export interface LoadingProgress {
+  loaded: number;
+  total: number;
+}
+
 interface Person {
   group: T.Group;
   fallback: T.Group;
   body?: Body;
+  baseScale: number;
+  reveal: number;
   outfit: string;
+  settledOutfit: boolean;
   slot: Slot;
-  ring: T.Mesh;
+  ring: T.Mesh<T.RingGeometry, T.MeshBasicMaterial>;
   phase: number;
   elapsed: number;
   path?: ReturnType<typeof route>;
@@ -116,11 +130,15 @@ interface Person {
   channel: number;
   badge: T.Group;
 }
+
 export class Crew {
   readonly people = new Map<string, Person>();
   private closed = false;
   private journey = 0;
   private passenger?: Person;
+  private scratchSphere = new T.Sphere(new T.Vector3(), 2.2);
+  private lastProgress: LoadingProgress = { loaded: 0, total: 0 };
+
   constructor(
     private root: T.Group,
     private models: Models,
@@ -128,101 +146,220 @@ export class Crew {
     private screens: Screens,
     private plan: Plan,
     private modelChanged: () => void,
+    private onProgress?: (progress: LoadingProgress) => void,
   ) {
-    plan.slots.forEach((s, index) => {
-      const group = new T.Group(),
-        fallback = standIn(),
-        badge = new T.Group();
-      group.add(fallback, badge);
-      root.add(group);
-      group.position.set(s.x, elevation(s.floor), s.z);
-      const ring = new T.Mesh(
-        new T.RingGeometry(0.78, 0.86, 48),
-        new T.MeshBasicMaterial({
-          color: "#64ffe4",
-          transparent: true,
-          opacity: 0.78,
-          depthWrite: false,
-          side: T.DoubleSide,
-        }),
-      );
-      ring.rotation.x = -Math.PI / 2;
-      ring.position.y = 0.06;
-      group.add(ring);
-      const mark = new T.Mesh(
-        new T.OctahedronGeometry(0.125),
-        new T.MeshStandardMaterial({
-          color: ["#ffc151", "#88d4ff", "#d1a1fe", "#5de6c5", "#ff9276"][
-            ["cursor", "dsh", "hermes", "pi"].indexOf(s.engine ?? "") + 1
-          ],
-          metalness: 0.55,
-          roughness: 0.25,
-        }),
-      );
-      mark.position.set(-0.54, 1.1, 0.48);
-      badge.add(mark);
-      const person: Person = {
-        group,
-        fallback,
-        badge,
-        ring,
-        outfit: "",
-        slot: s,
-        phase: 0,
-        elapsed: -index * 0.91,
-        step: 0,
-        back: false,
-        pause: 0,
-        channel: 0,
-      };
-      this.people.set(s.key, person);
-    });
     this.update(plan);
   }
-  update(plan: Plan) {
+
+  private createPerson(s: Slot, index: number): Person {
+    const group = new T.Group(),
+      fallback = standIn(),
+      badge = new T.Group();
+    group.add(fallback, badge);
+    this.root.add(group);
+    group.position.set(s.x, elevation(s.floor), s.z);
+    const ring = new T.Mesh(
+      new T.RingGeometry(0.84, 1.0, 48),
+      new T.MeshBasicMaterial({
+        color: "#64ffe4",
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+        toneMapped: false,
+        side: T.DoubleSide,
+      }),
+    );
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.08;
+    ring.visible = false;
+    group.add(ring);
+    const mark = new T.Mesh(
+      new T.OctahedronGeometry(0.125),
+      new T.MeshStandardMaterial({
+        color: ["#ffc151", "#88d4ff", "#d1a1fe", "#5de6c5", "#ff9276"][
+          ["cursor", "dsh", "hermes", "pi"].indexOf(s.engine ?? "") + 1
+        ],
+        metalness: 0.55,
+        roughness: 0.25,
+      }),
+    );
+    mark.position.set(-0.54, 1.1, 0.48);
+    badge.add(mark);
+    return {
+      group,
+      fallback,
+      baseScale: 1,
+      reveal: 1,
+      badge,
+      ring,
+      outfit: "",
+      settledOutfit: false,
+      slot: s,
+      phase: 0,
+      elapsed: -index * 0.91,
+      step: 0,
+      back: false,
+      pause: 0,
+      channel: 0,
+    };
+  }
+
+  private disposePerson(person: Person) {
+    if (this.passenger === person) this.passenger = undefined;
+    if (person.body) {
+      disposeTree(person.body.pivot, true);
+      person.body = undefined;
+    }
+    disposeTree(person.group);
+  }
+
+  progress(): LoadingProgress {
+    let loaded = 0;
+    const total = this.people.size;
+    for (const person of this.people.values()) {
+      if (person.settledOutfit) loaded++;
+    }
+    return { loaded, total };
+  }
+
+  private emitProgress() {
+    if (!this.onProgress) return;
+    const next = this.progress();
+    if (
+      next.loaded !== this.lastProgress.loaded ||
+      next.total !== this.lastProgress.total
+    ) {
+      this.lastProgress = next;
+      this.onProgress(next);
+    }
+  }
+
+  /**
+   * Incrementally diff seats in place when tasks, decisions, or assignments
+   * change, recycling loaded bodies across seat-key transitions instead of
+   * tearing down the entire tower.
+   */
+  update(plan: Plan): boolean {
     this.plan = plan;
+    let membershipChanged = false;
+    const nextKeys = new Set(plan.slots.map((s) => s.key));
+    const outgoing: { key: string; person: Person }[] = [];
+    for (const [key, person] of this.people) {
+      if (!nextKeys.has(key)) outgoing.push({ key, person });
+    }
+    const nextPeople = new Map<string, Person>();
+    for (const [index, slot] of plan.slots.entries()) {
+      let person = this.people.get(slot.key);
+      if (!person) {
+        // Recycle an outgoing seat belonging to the same actor (preferring
+        // the same room and outfit) so loaded GLTF bodies stay intact.
+        const recycleIdx = outgoing.findIndex(
+          (o) =>
+            o.person.slot.id === slot.id &&
+            o.person.slot.room === slot.room &&
+            o.person.outfit === slot.outfit,
+        );
+        const fallbackIdx =
+          recycleIdx >= 0
+            ? recycleIdx
+            : outgoing.findIndex(
+                (o) =>
+                  o.person.slot.id === slot.id &&
+                  o.person.slot.room === slot.room,
+              );
+        if (fallbackIdx >= 0) {
+          const reused = outgoing.splice(fallbackIdx, 1)[0]!;
+          person = reused.person;
+          if (!person.path) {
+            person.group.position.set(slot.x, elevation(slot.floor), slot.z);
+          }
+        } else {
+          person = this.createPerson(slot, index);
+        }
+        membershipChanged = true;
+      } else if (
+        !person.path &&
+        (person.slot.x !== slot.x ||
+          person.slot.z !== slot.z ||
+          person.slot.floor !== slot.floor)
+      ) {
+        person.group.position.set(slot.x, elevation(slot.floor), slot.z);
+        membershipChanged = true;
+      }
+      nextPeople.set(slot.key, person);
+    }
+    for (const { person } of outgoing) {
+      this.disposePerson(person);
+      membershipChanged = true;
+    }
+    this.people.clear();
+    for (const [key, person] of nextPeople) this.people.set(key, person);
+
     for (const slot of plan.slots) {
       const person = this.people.get(slot.key)!;
       person.slot = slot;
-      person.ring.visible = slot.siblings.length > 1;
-      const desk = this.tower.desks.get(slot.key)!;
-      desk.lamp.material.color.set(statusColor(slot.state));
-      person.channel =
-        slot.state === "needs_you"
-          ? 4
-          : slot.state === "error"
-            ? 10
-            : slot.state === "working"
-              ? desk.index % 4
-              : 5 + (desk.index % 6);
-      this.screens.channel(desk.monitor, person.channel);
-      this.screens.channel(desk.back, person.channel);
+      const desk = this.tower.desks.get(slot.key);
+      if (desk) {
+        desk.lamp.material.color.set(statusColor(slot.state));
+        person.channel =
+          slot.state === "needs_you"
+            ? 4
+            : slot.state === "error"
+              ? 10
+              : slot.state === "working"
+                ? desk.index % 4
+                : 5 + (desk.index % 6);
+        this.screens.channel(desk.monitor, person.channel);
+        this.screens.channel(desk.back, person.channel);
+      }
       if (person.outfit === slot.outfit) continue;
       person.outfit = slot.outfit;
+      person.settledOutfit = false;
+      const targetOutfit = slot.outfit;
       void this.models
-        .instance(slot.outfit)
+        .instance(targetOutfit)
         .then((body) => {
-          if (!body) return;
-          if (this.closed || person.outfit !== slot.outfit) {
+          if (!body) {
+            if (!this.closed && person.outfit === targetOutfit) {
+              person.settledOutfit = true;
+              this.emitProgress();
+            }
+            return;
+          }
+          if (
+            this.closed ||
+            person.outfit !== targetOutfit ||
+            !this.people.has(person.slot.key) ||
+            this.people.get(person.slot.key) !== person
+          ) {
             disposeTree(body.pivot, true);
             return;
           }
           if (person.body) disposeTree(person.body.pivot, true);
           person.body = body;
+          person.baseScale = body.pivot.scale.x;
+          person.reveal = 0;
           person.fallback.visible = false;
+          person.settledOutfit = true;
           person.group.add(body.pivot);
+          this.emitProgress();
           this.modelChanged();
         })
         .catch(() => {
-          if (!this.closed && person.outfit === slot.outfit) {
+          if (!this.closed && person.outfit === targetOutfit) {
             if (person.body) disposeTree(person.body.pivot, true);
             person.body = undefined;
             person.fallback.visible = true;
+            person.settledOutfit = true;
+            this.emitProgress();
             this.modelChanged();
           }
         });
     }
+    this.emitProgress();
+    return membershipChanged;
   }
+
   tick(
     time: number,
     dt: number,
@@ -231,12 +368,28 @@ export class Crew {
     perk: Perk | null,
     target: string | null,
     reduce: boolean,
+    options?: {
+      hover?: string | null;
+      detail?: boolean;
+      onlyKey?: string | null;
+      frustum?: T.Frustum;
+      floorVisible?: (floor: number) => boolean;
+    },
   ) {
     let i = 0;
     let moving = false;
+    const hover = options?.hover ?? null;
+    const detail = options?.detail ?? false;
+    const onlyKey = options?.onlyKey;
+    const frustum = options?.frustum;
+    const floorVisible = options?.floorVisible;
+    const selectedPerson = selected ? this.people.get(selected) : undefined;
+    const hoverPerson = hover ? this.people.get(hover) : undefined;
+
     for (const p of this.people.values()) {
       const { group, slot: s } = p,
-        desk = this.tower.desks.get(s.key)!;
+        desk = this.tower.desks.get(s.key);
+      if (!desk) continue;
       const treat = target && target !== s.key ? null : perk;
       const t = reduce ? 0 : time + i++ * 0.72;
       const away =
@@ -322,9 +475,73 @@ export class Crew {
         reduce ? 1 : Math.min(1, dt * 7),
       );
       chair.position.x = s.x + chair.rotation.y * 0.53;
+
+      const onVisibleFloor =
+        !floorVisible || p.path !== undefined || floorVisible(s.floor);
+      const allowedByDetail =
+        onlyKey === undefined || onlyKey === null || s.key === onlyKey;
       group.visible =
-        focus === null || group.position.y <= elevation(focus) + 0.1;
-      if (!group.visible) continue;
+        allowedByDetail &&
+        onVisibleFloor &&
+        (focus === null || group.position.y <= elevation(focus) + 0.1);
+      if (!group.visible) {
+        p.ring.visible = false;
+        continue;
+      }
+
+      // Selection, hover, and sibling rings for all agents (including single-seat).
+      if (detail) {
+        p.ring.visible = false;
+      } else {
+        const isSelected = s.key === selected;
+        const isHovered = s.key === hover && !isSelected;
+        const isSiblingOfActive =
+          s.siblings.length > 1 &&
+          ((selectedPerson && selectedPerson.slot.siblings.includes(s.key)) ||
+            (hoverPerson && hoverPerson.slot.siblings.includes(s.key)));
+        const hasSiblings = s.siblings.length > 1;
+        if (isSelected) {
+          p.ring.visible = true;
+          p.ring.material.color.copy(RING_COLOR_SELECTED);
+          p.ring.material.opacity = reduce
+            ? 0.92
+            : 0.8 + 0.14 * Math.sin(t * 3.2);
+          p.ring.scale.setScalar(
+            reduce ? 1.04 : 1.03 + 0.03 * Math.sin(t * 3.2),
+          );
+        } else if (isHovered) {
+          p.ring.visible = true;
+          p.ring.material.color.copy(RING_COLOR_HOVER);
+          p.ring.material.opacity = 0.62;
+          p.ring.scale.setScalar(0.99);
+        } else if (hasSiblings) {
+          p.ring.visible = true;
+          p.ring.material.color.copy(RING_COLOR_SIBLING);
+          p.ring.material.opacity = isSiblingOfActive ? 0.78 : 0.36;
+          p.ring.scale.setScalar(1);
+        } else {
+          p.ring.visible = false;
+        }
+      }
+
+      // Gentle scale-in reveal when a streamed GLTF body arrives.
+      if (p.body && p.reveal < 1) {
+        p.reveal = reduce ? 1 : Math.min(1, p.reveal + dt * 4.5);
+        const eased = 1 - (1 - p.reveal) ** 3;
+        p.body.pivot.scale.setScalar(p.baseScale * (0.84 + 0.16 * eased));
+        if (p.reveal < 1) moving = true;
+      }
+
+      // Gate CPU bone skinning for agents outside the active camera frustum.
+      if (frustum && !p.path) {
+        this.scratchSphere.center.set(
+          group.position.x,
+          group.position.y + 1.2,
+          group.position.z,
+        );
+        if (!frustum.intersectsSphere(this.scratchSphere)) continue;
+      }
+
       const beat = treat === "vinyl" ? Math.abs(Math.sin(t * 6)) * 0.16 : 0;
       p.badge.visible =
         !!s.lead || ["cursor", "dsh", "pi", "hermes"].includes(s.engine ?? "");
@@ -342,6 +559,7 @@ export class Crew {
     }
     return moving;
   }
+
   dispose() {
     this.closed = true;
     for (const p of this.people.values())

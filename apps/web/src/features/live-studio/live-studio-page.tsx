@@ -4,7 +4,7 @@ import {
   Film02Icon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
-import { lazy, Suspense, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useParams } from "react-router";
 
 import { useTheme } from "@/app/theme";
@@ -42,11 +42,131 @@ const OpsCanvas = lazy(
   () => import("@/features/agent-ops-canvas-lingerx/ops-canvas-view"),
 );
 
+export interface StudioSelectionHandoff {
+  actorId?: string | null;
+  roomId?: string | null;
+}
+
+function parseStudioHash(hash: string): {
+  view: string;
+  selection: StudioSelectionHandoff;
+} {
+  const [view = "", query = ""] = hash.split("?");
+  if (!query) return { view, selection: {} };
+  const params = new URLSearchParams(query);
+  return {
+    view,
+    selection: {
+      actorId: params.get("actor"),
+      roomId: params.get("room"),
+    },
+  };
+}
+
+function studioHashTarget(
+  view: "#tower" | "#canvas",
+  selection: StudioSelectionHandoff,
+) {
+  const params = new URLSearchParams();
+  if (selection.actorId) params.set("actor", selection.actorId);
+  if (selection.roomId) params.set("room", selection.roomId);
+  const query = params.toString();
+  return query ? `${view}?${query}` : view;
+}
+
+function TowerLoadingFallback({
+  pathname,
+  canvasTo,
+  title,
+  canvasLabel,
+}: {
+  pathname: string;
+  canvasTo: string;
+  title: string;
+  canvasLabel: string;
+}) {
+  return (
+    <div
+      aria-busy="true"
+      aria-label={title}
+      className="relative flex h-full min-h-0 w-full flex-1 items-center justify-center overflow-hidden p-4"
+      data-testid="agent-tower-loading-skeleton"
+      role="status"
+    >
+      <div className="absolute left-4 top-4 flex items-center gap-1 rounded-2xl border border-border bg-app-surface/75 p-1 text-app-ink shadow-lg backdrop-blur-md">
+        <span className="inline-flex items-center rounded-full bg-app-ink px-3 py-2 text-xs font-medium text-app-surface">
+          3D
+        </span>
+        <Link
+          aria-label={"2D · " + title}
+          className="inline-flex items-center rounded-full px-3 py-2 text-xs font-medium text-app-ink hover:bg-app-hover"
+          to={pathname}
+        >
+          2D
+        </Link>
+        <Link
+          className="inline-flex items-center rounded-full px-3 py-2 text-xs font-medium text-app-ink hover:bg-app-hover"
+          to={canvasTo}
+        >
+          {canvasLabel}
+        </Link>
+      </div>
+
+      <div className="flex w-full max-w-md flex-col gap-3 rounded-2xl border border-border bg-app-surface/75 p-5 shadow-lg backdrop-blur-md">
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-sm font-semibold text-app-ink">{title}</span>
+          <span className="rounded-full bg-app-surface-soft px-2.5 py-0.5 text-xs font-medium text-app-muted">
+            3D
+          </span>
+        </div>
+        <div className="grid grid-cols-2 gap-2.5">
+          <Skeleton className="h-16 rounded-xl" />
+          <Skeleton className="h-16 rounded-xl" />
+          <Skeleton className="h-16 rounded-xl" />
+          <Skeleton className="h-16 rounded-xl" />
+        </div>
+        <Skeleton className="h-3 w-2/3 rounded-full" />
+      </div>
+
+      <div
+        aria-hidden="true"
+        className="absolute right-4 top-1/2 hidden -translate-y-1/2 flex-col gap-2 rounded-2xl border border-border bg-app-surface/75 p-2 shadow-lg backdrop-blur-md sm:flex"
+      >
+        <Skeleton className="h-7 w-10 rounded-full" />
+        <Skeleton className="h-7 w-10 rounded-full" />
+        <Skeleton className="h-7 w-10 rounded-full" />
+      </div>
+    </div>
+  );
+}
+
 export function LiveStudioPage() {
   const location = useLocation();
   const { resolved } = useTheme();
   const t = useT();
-  if (location.hash === "#canvas") {
+  const [sharedSelection, setSharedSelection] =
+    useState<StudioSelectionHandoff>({});
+  const { view: hashView, selection: hashSelection } = useMemo(
+    () => parseStudioHash(location.hash),
+    [location.hash],
+  );
+  const effectiveSelection = useMemo<StudioSelectionHandoff>(
+    () => ({
+      actorId: hashSelection.actorId ?? sharedSelection.actorId ?? null,
+      roomId: hashSelection.roomId ?? sharedSelection.roomId ?? null,
+    }),
+    [hashSelection.actorId, hashSelection.roomId, sharedSelection],
+  );
+  const handleSelectionChange = useCallback((next: StudioSelectionHandoff) => {
+    setSharedSelection((prev) =>
+      prev.actorId === (next.actorId ?? null) &&
+      prev.roomId === (next.roomId ?? null)
+        ? prev
+        : { actorId: next.actorId ?? null, roomId: next.roomId ?? null },
+    );
+  }, []);
+
+  if (hashView === "#canvas") {
     return (
       <main className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-app-canvas text-app-ink">
         <Suspense fallback={<Link to={location.pathname}>2D</Link>}>
@@ -55,7 +175,7 @@ export function LiveStudioPage() {
       </main>
     );
   }
-  if (location.hash === "#tower") {
+  if (hashView === "#tower") {
     return (
       <main
         className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
@@ -65,31 +185,47 @@ export function LiveStudioPage() {
       >
         <Suspense
           fallback={
-            <Link
-              aria-label={"2D · " + t(m.pageTitle)}
-              className="absolute left-4 top-4 rounded-full bg-app-surface px-3 py-2 text-app-ink"
-              to={location.pathname}
-            >
-              2D
-            </Link>
+            <TowerLoadingFallback
+              canvasLabel={t(cm.canvasViewTab)}
+              canvasTo={studioHashTarget("#canvas", effectiveSelection)}
+              pathname={location.pathname}
+              title={t(m.pageTitle)}
+            />
           }
         >
-          <Tower StudioApprovalDrawer={StudioApprovalDrawer} />
+          <Tower
+            StudioApprovalDrawer={StudioApprovalDrawer}
+            initialSelection={effectiveSelection}
+            onSelectionChange={handleSelectionChange}
+          />
         </Suspense>
       </main>
     );
   }
-  return <StudioCards />;
+  return (
+    <StudioCards
+      initialSelection={effectiveSelection}
+      onSelectionChange={handleSelectionChange}
+    />
+  );
 }
 
-function StudioCards() {
+function StudioCards({
+  initialSelection,
+  onSelectionChange,
+}: {
+  initialSelection: StudioSelectionHandoff;
+  onSelectionChange: (selection: StudioSelectionHandoff) => void;
+}) {
   const t = useT();
   const { tenantId = "" } = useParams();
   const visible = useDocumentVisibility();
   const reducedMotion = usePrefersReducedMotion();
 
   const [redactTimelapse, setRedactTimelapse] = useState(true);
-  const [selectedActorId, setSelectedActorId] = useState<string | null>(null);
+  const [selectedActorId, setSelectedActorId] = useState<string | null>(
+    () => initialSelection.actorId ?? null,
+  );
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [resolvedNotice, setResolvedNotice] = useState<string | null>(null);
   const timelapseHandleRef = useRef<StudioTimelapseHandle>(null);
@@ -123,11 +259,30 @@ function StudioCards() {
     );
   }, [selectedActorId, snapshot, snapshotAgents]);
 
+  const selectActor = useCallback(
+    (nextActorId: string | null, roomId?: string | null) => {
+      setSelectedActorId(nextActorId);
+      onSelectionChange({
+        actorId: nextActorId,
+        roomId: roomId ?? null,
+      });
+    },
+    [onSelectionChange],
+  );
+
   const whip = useStudioWhip({
-    onOpenNeedsYouAgent: (agent) => setSelectedActorId(agent.actor_id),
+    onOpenNeedsYouAgent: (agent) => selectActor(agent.actor_id, agent.room_id),
     suspendEscape: Boolean(selectedAgent),
     tenantId,
   });
+
+  const viewHandoff = useMemo<StudioSelectionHandoff>(
+    () => ({
+      actorId: selectedAgent?.actor_id ?? selectedActorId,
+      roomId: selectedAgent?.room_id ?? initialSelection.roomId ?? null,
+    }),
+    [initialSelection.roomId, selectedActorId, selectedAgent],
+  );
 
   const timelapseEvents = useMemo(
     () =>
@@ -170,14 +325,14 @@ function StudioCards() {
           <Link
             aria-label={t(cm.canvasEntryAria)}
             className="ml-auto rounded-full border border-border bg-app-surface px-4 py-2 text-sm font-medium hover:bg-app-hover"
-            to="#canvas"
+            to={studioHashTarget("#canvas", viewHandoff)}
           >
             {t(cm.canvasViewTab)}
           </Link>
           <Link
             className="rounded-full border border-border bg-app-surface px-4 py-2 text-sm font-medium hover:bg-app-hover"
             aria-label={"3D · " + t(m.pageTitle)}
-            to="#tower"
+            to={studioHashTarget("#tower", viewHandoff)}
           >
             3D
           </Link>
@@ -339,9 +494,9 @@ function StudioCards() {
               handoffEdges={snapshotHandoffEdges}
               lighting={snapshot.studio_lighting}
               onSelectAgent={(agent) => {
-                setSelectedActorId((current) =>
-                  current === agent.actor_id ? null : agent.actor_id,
-                );
+                const next =
+                  selectedActorId === agent.actor_id ? null : agent.actor_id;
+                selectActor(next, next ? agent.room_id : null);
               }}
               quotaResetAt={snapshot.quota_reset_at}
               redact={redactTimelapse}
@@ -355,11 +510,11 @@ function StudioCards() {
             {selectedAgent ? (
               <StudioApprovalDrawer
                 agent={selectedAgent}
-                onClose={() =>
-                  setSelectedActorId((current) =>
-                    current === selectedAgent.actor_id ? null : current,
-                  )
-                }
+                onClose={() => {
+                  if (selectedActorId === selectedAgent.actor_id) {
+                    selectActor(null, null);
+                  }
+                }}
                 onDecisionResolved={(agentName) =>
                   setResolvedNotice(
                     t(m.drawerDecisionResolved, { name: agentName }),
