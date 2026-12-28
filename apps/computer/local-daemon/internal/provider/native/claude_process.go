@@ -26,7 +26,12 @@ var (
 	claudeExtraKillRounds  = 2
 )
 
-const claudeCleanupUnconfirmed = "Claude process cleanup was not confirmed"
+const (
+	claudeCleanupUnconfirmed        = "Claude process cleanup was not confirmed"
+	claudeDetachedReaperProbeBudget = 250 * time.Millisecond
+	claudeDetachedReaperPollInitial = 25 * time.Millisecond
+	claudeDetachedReaperPollCeiling = 500 * time.Millisecond
+)
 
 // claudeGroup is the owned process tree of one CLI process.
 type claudeGroup interface {
@@ -79,6 +84,7 @@ type claudeProcess struct {
 	stderrDone  chan struct{}
 	watcherDone chan struct{}
 	readerDone  chan struct{}
+	releaseDone chan struct{}
 
 	mu         sync.Mutex
 	turn       *claudeTurn
@@ -88,9 +94,11 @@ type claudeProcess struct {
 	// prestartCreated marks a pre-start spawned for a new conversation
 	// (--session-id) rather than a resume.
 	prestartCreated bool
+	owned           bool
 	stopping        bool
 	ended           bool
 	groupConfirmed  bool
+	releasing       bool
 	released        bool
 	waitErr         error
 	state           *os.ProcessState
@@ -113,6 +121,7 @@ func claudeNewProcess(group claudeGroup, logger *slog.Logger) *claudeProcess {
 		stderrDone:  make(chan struct{}),
 		watcherDone: make(chan struct{}),
 		readerDone:  make(chan struct{}),
+		releaseDone: make(chan struct{}),
 	}
 	p.conv = claudeNewConversation(p)
 	p.stderrSnippet = newErrorTail(newDiagnosticLog(slog.New(claudeLogRoute{p}), claudeStderrPrefix), 0)
@@ -147,6 +156,9 @@ func (p *claudeProcess) logger() *slog.Logger {
 // startOwned wires a launched command into the process: it reaps the leader
 // and drains stderr at once. The stdout reader starts with startReader.
 func (p *claudeProcess) startOwned(cmd *exec.Cmd) {
+	p.mu.Lock()
+	p.owned = true
+	p.mu.Unlock()
 	if p.pid <= 0 && cmd.Process != nil {
 		p.pid = cmd.Process.Pid
 	}
@@ -436,10 +448,35 @@ func (p *claudeProcess) watch() {
 	}
 }
 
+func (p *claudeProcess) isReleaseDone() bool {
+	if p.releaseDone != nil {
+		return claudeClosed(p.releaseDone)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.released
+}
+
+func (p *claudeProcess) waitReleaseDone() {
+	if p.releaseDone != nil {
+		<-p.releaseDone
+		return
+	}
+	p.releaseGuard.Do(func() {})
+}
+
 func (p *claudeProcess) releaseResources() {
 	p.releaseGuard.Do(func() {
+		defer func() {
+			p.mu.Lock()
+			p.released = true
+			p.mu.Unlock()
+			if p.releaseDone != nil {
+				close(p.releaseDone)
+			}
+		}()
 		p.mu.Lock()
-		p.released = true
+		p.releasing = true
 		logger := p.lastLogger
 		front := p.front
 		p.mu.Unlock()
@@ -463,18 +500,148 @@ func (p *claudeProcess) releaseResources() {
 			}
 		}
 	})
+	p.waitReleaseDone()
 }
 
 // stop is the serialized, confirm-once stop of the process.
-func (p *claudeProcess) stop() bool { return p.res.stop(p.stopTree) }
+func (p *claudeProcess) stop() bool {
+	confirmed := p.res.stop(p.stopTree)
+	if !confirmed && !p.res.isConfirmedStopped() {
+		p.startDetachedReaper()
+	}
+	return confirmed
+}
+
+// startDetachedReaper schedules at most one background waiter/reaper per
+// claudeProcess (whether keyed in claudeResidents or keyless) when teardown
+// finishes without confirming process-tree exit. It keeps polling until the
+// reader, leader, and full owned process tree are confirmed gone, then runs
+// serialized finalization via residency.finalizeConfirmed so sandboxCleanups,
+// temp dirs, and resident table entries release automatically without releasing
+// early or double-releasing.
+func (p *claudeProcess) startDetachedReaper() {
+	if p.group == nil {
+		return
+	}
+	p.res.reapOnce.Do(func() {
+		go func() {
+			if p.waitDetachedExitConfirmed() {
+				if !p.res.isConfirmedStopped() {
+					_ = p.res.finalizeConfirmed(func() bool {
+						p.releaseResources()
+						return true
+					})
+				}
+				claudeResidents.forget(p)
+				return
+			}
+			if p.res.finalizeConfirmed(func() bool {
+				p.mu.Lock()
+				p.groupConfirmed = true
+				p.mu.Unlock()
+				if p.lineageOpID != "" {
+					_ = process.ReapOperationLineage(p.lineageOpID, p.workDir)
+				}
+				p.releaseResources()
+				return true
+			}) {
+				claudeResidents.forget(p)
+			}
+		}()
+	})
+}
+
+func (p *claudeProcess) waitDetachedExitConfirmed() bool {
+	confirmedCh := p.res.confirmedChan()
+	isAlreadyDone := func() bool {
+		return p.res.isConfirmedStopped() || p.isReleaseDone()
+	}
+	if isAlreadyDone() {
+		return true
+	}
+
+	p.mu.Lock()
+	readerActive := p.readerActive
+	owned := p.owned
+	p.mu.Unlock()
+
+	waitChanWithKill := func(ch <-chan struct{}) bool {
+		if claudeClosed(ch) {
+			return false
+		}
+		backoff := claudeDetachedReaperPollInitial
+		for {
+			if isAlreadyDone() {
+				return true
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ch:
+				timer.Stop()
+				return false
+			case <-confirmedCh:
+				timer.Stop()
+				return true
+			case <-p.releaseDone:
+				timer.Stop()
+				return true
+			case <-timer.C:
+			}
+			_ = p.group.signal(syscall.SIGKILL)
+			if backoff < claudeDetachedReaperPollCeiling {
+				backoff = min(backoff*2, claudeDetachedReaperPollCeiling)
+			}
+		}
+	}
+
+	if readerActive && waitChanWithKill(p.readerDone) {
+		return true
+	}
+	if owned && waitChanWithKill(p.leaderDone) {
+		return true
+	}
+	if isAlreadyDone() {
+		return true
+	}
+
+	probeBudget := min(p.killWait, claudeDetachedReaperProbeBudget)
+	if probeBudget <= 0 {
+		probeBudget = claudeDetachedReaperProbeBudget
+	}
+	backoff := claudeDetachedReaperPollInitial
+	for !isAlreadyDone() {
+		if p.group.waitEmpty(probeBudget) {
+			return isAlreadyDone()
+		}
+		if isAlreadyDone() {
+			return true
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-confirmedCh:
+			timer.Stop()
+			return true
+		case <-p.releaseDone:
+			timer.Stop()
+			return true
+		case <-timer.C:
+		}
+		_ = p.group.signal(syscall.SIGKILL)
+		if backoff < claudeDetachedReaperPollCeiling {
+			backoff = min(backoff*2, claudeDetachedReaperPollCeiling)
+		}
+	}
+	return true
+}
 
 // stopTree cancels the process and confirms that its tree is gone. Later
 // calls spend at most claudeExtraKillRounds extra SIGKILL rounds, then only
 // probe.
 func (p *claudeProcess) stopTree() bool {
 	p.mu.Lock()
-	if p.released {
+	if p.released || p.releasing {
 		p.mu.Unlock()
+		p.waitReleaseDone()
 		return true
 	}
 	p.stopping = true
@@ -489,10 +656,22 @@ func (p *claudeProcess) stopTree() bool {
 		select {
 		case <-p.readerDone:
 		case <-time.After(p.grace + claudeStopReaderSlack):
+			p.mu.Lock()
+			inRelease := p.released || p.releasing
+			p.mu.Unlock()
+			if inRelease {
+				p.waitReleaseDone()
+				return true
+			}
 			return false
 		}
 	}
 	p.mu.Lock()
+	if p.released || p.releasing {
+		p.mu.Unlock()
+		p.waitReleaseDone()
+		return true
+	}
 	confirmed := p.groupConfirmed
 	p.mu.Unlock()
 	if !confirmed {

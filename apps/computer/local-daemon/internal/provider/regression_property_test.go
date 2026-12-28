@@ -146,7 +146,10 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 			Provider:         prov,
 			WorkingDirectory: workDir,
 		}
-		policy, opts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHome, opTemp, sandboxHelper, "", "", nil)
+		policy, opts, err := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHome, opTemp, sandboxHelper, "", "", nil)
+		if err != nil {
+			rt.Fatalf("buildOperationSandboxPolicy failed: %v", err)
+		}
 
 		if !operationUsesRunSandbox(opKind) {
 			if policy != nil {
@@ -161,7 +164,10 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 		if opKind == operationProviderPrepareKind || opKind == operationMCPPrepareKind {
 			runSpec := spec
 			runSpec.OperationKind = "run.start"
-			wantPolicy, wantOpts := buildOperationSandboxPolicy(runSpec, readOnlySweep, hostHome, runtimeHome, opTemp, sandboxHelper, "", "", nil)
+			wantPolicy, wantOpts, wantErr := buildOperationSandboxPolicy(runSpec, readOnlySweep, hostHome, runtimeHome, opTemp, sandboxHelper, "", "", nil)
+			if wantErr != nil {
+				rt.Fatalf("buildOperationSandboxPolicy(run.start) failed: %v", wantErr)
+			}
 			if policy == nil || wantPolicy == nil ||
 				policy.ReadOnlySweep != wantPolicy.ReadOnlySweep ||
 				policy.AllowNetworkOutbound != wantPolicy.AllowNetworkOutbound ||

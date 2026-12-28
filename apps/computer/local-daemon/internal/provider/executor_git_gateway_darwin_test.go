@@ -51,7 +51,10 @@ func TestGitGatewayLeaseGitConfigWorksInsideSeatbelt(t *testing.T) {
 		Environment:      map[string]string{"XDG_CONFIG_HOME": filepath.Join(root, "xdg")},
 		GitGateway:       &GitGatewayBinding{GlobalConfigPath: globalConfig, AuthHeaderPath: authHeader},
 	}
-	policy, _ := buildOperationSandboxPolicy(spec, false, hostHome, filepath.Join(root, "runtime-home"), operationTemp, "", "", "", nil)
+	policy, _, err := buildOperationSandboxPolicy(spec, false, hostHome, filepath.Join(root, "runtime-home"), operationTemp, "", "", "", nil)
+	if err != nil {
+		t.Fatalf("buildOperationSandboxPolicy: %v", err)
+	}
 	if policy == nil {
 		t.Fatal("gateway sandbox policy is nil")
 	}

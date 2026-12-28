@@ -1233,7 +1233,16 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			cleanups[i]()
 		}
 	}
-	sandboxPolicy, sandboxOpts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHomePathForProfile, operationTempPath, e.SandboxHelper, e.StateDirectory, e.DesktopBridgeSocket, logger)
+	sandboxPolicy, sandboxOpts, sandboxErr := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHomePathForProfile, operationTempPath, e.SandboxHelper, e.StateDirectory, e.DesktopBridgeSocket, logger)
+	if sandboxErr != nil {
+		if runtimeHome != nil {
+			_ = runtimeHome.Close()
+		}
+		if operationTemp != nil {
+			_ = operationTemp.Close()
+		}
+		return nil, sandboxErr
+	}
 	if spec.Provider == "dsh" && sandboxPolicy != nil {
 		if dshOverlayPatchPath != "" {
 			sandboxPolicy.ReadOnlyPaths = appendUniqueSandboxPath(sandboxPolicy.ReadOnlyPaths, dshOverlayPatchPath)

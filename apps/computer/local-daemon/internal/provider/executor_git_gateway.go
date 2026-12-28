@@ -293,6 +293,8 @@ func deleteIndexedGitConfigEnvironment(env map[string]string) {
 	}
 }
 
+var claudeSettingsPrepareGOOS = func() string { return runtime.GOOS }
+
 func operationUsesRunSandbox(kind string) bool {
 	return kind == "run.start" || kind == operationProviderPrepareKind || kind == operationMCPPrepareKind
 }
@@ -302,12 +304,12 @@ func buildOperationSandboxPolicy(
 	readOnlySweep bool,
 	hostHome, runtimeHomePath, operationTempPath, sandboxHelper, stateDir, desktopBridgeSocket string,
 	logger *slog.Logger,
-) (*sandbox.Policy, sandbox.ApplyOptions) {
+) (*sandbox.Policy, sandbox.ApplyOptions, error) {
 	// Provider and MCP prepares park resident processes that run.start adopts,
 	// so they must build the identical OS sandbox policy to preserve confinement
 	// parity and prevent prewarming from masking sandbox regressions.
 	if !operationUsesRunSandbox(spec.OperationKind) {
-		return nil, sandbox.ApplyOptions{}
+		return nil, sandbox.ApplyOptions{}, nil
 	}
 	readOnlyPaths := appendManagedRuntimeToolReadOnlyPaths(appendContextWorkspaceReadOnlyPaths(nil, spec, readOnlySweep), spec)
 	if runtimeHomePath != "" && filepath.IsAbs(runtimeHomePath) {
@@ -340,8 +342,11 @@ func buildOperationSandboxPolicy(
 		// SealedFilesInWritableDirs so outer bwrap seals them while inner
 		// Landlock keeps <runtimeHome> and .claude/ writable for sibling files.
 		if !readOnlySweep {
-			if err := ensureManagedClaudeSettingsFilesForOS(runtime.GOOS, runtimeHomePath); err != nil && logger != nil {
-				logger.Warn("process.sandbox.claude_settings_prematerialize_failed", "error", err)
+			if err := ensureManagedClaudeSettingsFilesForOS(claudeSettingsPrepareGOOS(), runtimeHomePath); err != nil {
+				if logger != nil {
+					logger.Warn("process.sandbox.claude_settings_prematerialize_failed", "error", err)
+				}
+				return nil, sandbox.ApplyOptions{}, fmt.Errorf("prepare managed Claude settings: %w", err)
 			}
 			readOnlyPaths, sealedFilesInWritableDirs = appendClaudeSettingsSealPaths(
 				readOnlyPaths, sealedFilesInWritableDirs, runtime.GOOS, runtimeHomePath, spec.Environment,
@@ -416,7 +421,7 @@ func buildOperationSandboxPolicy(
 		RequireEnforcement: runtime.GOOS == "darwin" || sandboxHelper != "",
 		Logger:             logger,
 	}
-	return policy, opts
+	return policy, opts, nil
 }
 
 func gatewayHostGitConfigPaths(hostHome string, env map[string]string) []string {

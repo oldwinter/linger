@@ -99,10 +99,13 @@ func TestP0C93Issue2109DarwinCodex0180ConcurrentSweepSeatbelt(t *testing.T) {
 	}
 	defer func() { _ = homeA.Close() }()
 
-	pol, sandboxOpts := buildOperationSandboxPolicy(
+	pol, sandboxOpts, err := buildOperationSandboxPolicy(
 		OperationSpec{OperationKind: "run.start", Provider: "codex", WorkingDirectory: canonicalWork},
 		true, canonicalRoot, homeA.Path, canonicalOpTemp, "", canonicalRoot, "", nil,
 	)
+	if err != nil {
+		t.Fatalf("buildOperationSandboxPolicy: %v", err)
+	}
 	if pol == nil || !pol.ReadOnlySweep || !slices.Equal(pol.WritablePaths, []string{canonicalOpTemp}) {
 		t.Fatalf("invalid codex read_only_sweep policy: %+v", pol)
 	}

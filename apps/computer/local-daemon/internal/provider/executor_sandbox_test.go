@@ -25,7 +25,7 @@ func TestBuildOperationSandboxPolicyIsolatesDesktopBridge(t *testing.T) {
 		WorkingDirectory: workDir,
 	}
 
-	policy, opts := buildOperationSandboxPolicy(
+	policy, opts, err := buildOperationSandboxPolicy(
 		spec,
 		false,
 		hostHome,
@@ -36,6 +36,9 @@ func TestBuildOperationSandboxPolicyIsolatesDesktopBridge(t *testing.T) {
 		bridgeSock,
 		nil,
 	)
+	if err != nil {
+		t.Fatalf("buildOperationSandboxPolicy: %v", err)
+	}
 	if policy == nil {
 		t.Fatal("expected non-nil sandbox policy for run.start")
 	}
@@ -100,13 +103,19 @@ func TestBuildOperationSandboxPolicyGatewayIsolatesGitConfigAndLease(t *testing.
 			"/opt/homebrew/etc/gitconfig",
 		)
 	}
-	normal, _ := buildOperationSandboxPolicy(OperationSpec{OperationKind: "run.start", Provider: "codex"}, false, hostHome, runtimeHome, opTemp, "", "", "", nil)
+	normal, _, err := buildOperationSandboxPolicy(OperationSpec{OperationKind: "run.start", Provider: "codex"}, false, hostHome, runtimeHome, opTemp, "", "", "", nil)
+	if err != nil {
+		t.Fatalf("buildOperationSandboxPolicy(normal): %v", err)
+	}
 	for _, path := range gatewayDeniedPaths {
 		if slices.Contains(normal.DeniedPaths, path) {
 			t.Fatalf("non-gateway policy denies gateway-only git config %q: %v", path, normal.DeniedPaths)
 		}
 	}
-	policy, _ := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", "", "", nil)
+	policy, _, err := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", "", "", nil)
+	if err != nil {
+		t.Fatalf("buildOperationSandboxPolicy(gateway): %v", err)
+	}
 	if policy == nil {
 		t.Fatal("expected gateway sandbox policy")
 	}
@@ -140,7 +149,7 @@ func TestBuildOperationSandboxPolicyAntigravityReadOnlySweep(t *testing.T) {
 		WorkingDirectory: workDir,
 	}
 
-	policy, opts := buildOperationSandboxPolicy(
+	policy, opts, err := buildOperationSandboxPolicy(
 		spec,
 		true,
 		hostHome,
@@ -151,6 +160,9 @@ func TestBuildOperationSandboxPolicyAntigravityReadOnlySweep(t *testing.T) {
 		"",
 		nil,
 	)
+	if err != nil {
+		t.Fatalf("buildOperationSandboxPolicy: %v", err)
+	}
 	if policy == nil || !policy.ReadOnlySweep {
 		t.Fatalf("expected ReadOnlySweep policy, got %+v", policy)
 	}
@@ -212,7 +224,10 @@ func TestBuildOperationSandboxPolicyCodexProjectedAssetsAndSharedTask(t *testing
 		},
 	}
 
-	policy, _ := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", "", "", nil)
+	policy, _, err := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", "", "", nil)
+	if err != nil {
+		t.Fatalf("buildOperationSandboxPolicy: %v", err)
+	}
 	if policy == nil {
 		t.Fatal("expected non-nil sandbox policy")
 	}
@@ -226,7 +241,10 @@ func TestBuildOperationSandboxPolicyCodexProjectedAssetsAndSharedTask(t *testing
 		t.Fatalf("policy.ReadablePaths missing SharedTask.ReadableTasksRoot %q: %v", sharedReadable, policy.ReadablePaths)
 	}
 
-	sweepPolicy, _ := buildOperationSandboxPolicy(spec, true, hostHome, runtimeHome, opTemp, "", "", "", nil)
+	sweepPolicy, _, err := buildOperationSandboxPolicy(spec, true, hostHome, runtimeHome, opTemp, "", "", "", nil)
+	if err != nil {
+		t.Fatalf("buildOperationSandboxPolicy(sweep): %v", err)
+	}
 	if slices.Contains(sweepPolicy.WritablePaths, sharedWritable) {
 		t.Fatalf("readOnlySweep must not grant writable SharedTask.WritableTaskRoot: %v", sweepPolicy.WritablePaths)
 	}
@@ -279,7 +297,10 @@ func TestBuildOperationSandboxPolicySealsManagedRuntimeToolsReadOnly(t *testing.
 		},
 	}
 
-	policy, opts := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", stateDir, "", nil)
+	policy, opts, err := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", stateDir, "", nil)
+	if err != nil {
+		t.Fatalf("buildOperationSandboxPolicy: %v", err)
+	}
 	if policy == nil {
 		t.Fatal("expected non-nil sandbox policy for codex run.start")
 	}
@@ -327,7 +348,10 @@ func TestBuildOperationSandboxPolicyPrepareMatchesRunStart(t *testing.T) {
 				Provider:         prov,
 				WorkingDirectory: workDir,
 			}
-			runPolicy, runOpts := buildOperationSandboxPolicy(runSpec, false, hostHome, runtimeHome, opTemp, "", stateDir, bridgeSock, nil)
+			runPolicy, runOpts, runErr := buildOperationSandboxPolicy(runSpec, false, hostHome, runtimeHome, opTemp, "", stateDir, bridgeSock, nil)
+			if runErr != nil {
+				t.Fatalf("%s run.start buildOperationSandboxPolicy: %v", prov, runErr)
+			}
 			if runPolicy == nil {
 				t.Fatalf("%s run.start returned nil policy", prov)
 			}
@@ -335,7 +359,10 @@ func TestBuildOperationSandboxPolicyPrepareMatchesRunStart(t *testing.T) {
 			for _, prepareKind := range []string{operationProviderPrepareKind, operationMCPPrepareKind} {
 				prepSpec := runSpec
 				prepSpec.OperationKind = prepareKind
-				prepPolicy, prepOpts := buildOperationSandboxPolicy(prepSpec, false, hostHome, runtimeHome, opTemp, "", stateDir, bridgeSock, nil)
+				prepPolicy, prepOpts, prepErr := buildOperationSandboxPolicy(prepSpec, false, hostHome, runtimeHome, opTemp, "", stateDir, bridgeSock, nil)
+				if prepErr != nil {
+					t.Fatalf("%s %s buildOperationSandboxPolicy: %v", prov, prepareKind, prepErr)
+				}
 				if prepPolicy == nil {
 					t.Fatalf("%s %s returned nil sandbox policy (would mask Seatbelt regressions)", prov, prepareKind)
 				}
@@ -358,13 +385,13 @@ func TestBuildOperationSandboxPolicyPrepareMatchesRunStart(t *testing.T) {
 		})
 	}
 
-	compactPolicy, compactOpts := buildOperationSandboxPolicy(OperationSpec{
+	compactPolicy, compactOpts, compactErr := buildOperationSandboxPolicy(OperationSpec{
 		OperationKind:    "session.compact",
 		Provider:         "antigravity",
 		WorkingDirectory: workDir,
 	}, false, hostHome, runtimeHome, opTemp, "", stateDir, bridgeSock, nil)
-	if compactPolicy != nil || compactOpts.RequireEnforcement {
-		t.Fatalf("session.compact should not receive a run sandbox policy: policy=%+v opts=%+v", compactPolicy, compactOpts)
+	if compactErr != nil || compactPolicy != nil || compactOpts.RequireEnforcement {
+		t.Fatalf("session.compact should not receive a run sandbox policy: err=%v policy=%+v opts=%+v", compactErr, compactPolicy, compactOpts)
 	}
 }
 

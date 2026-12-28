@@ -3,10 +3,12 @@ package native
 import (
 	"context"
 	"errors"
+	"io"
 	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -242,4 +244,332 @@ func TestResidentSandboxFingerprintIncludesSealedFilesInWritableDirs(t *testing.
 	if residentSandboxFingerprint(base) == residentSandboxFingerprint(sealed) {
 		t.Fatal("residentSandboxFingerprint must distinguish policies with different SealedFilesInWritableDirs")
 	}
+}
+
+type controllableClaudeGroup struct {
+	allowEmpty atomic.Bool
+	waitChecks atomic.Int32
+	killCount  atomic.Int32
+	released   atomic.Int32
+}
+
+func (g *controllableClaudeGroup) signal(sig syscall.Signal) error {
+	if sig == syscall.SIGKILL {
+		g.killCount.Add(1)
+	}
+	return nil
+}
+
+func (g *controllableClaudeGroup) waitEmpty(time.Duration) bool {
+	g.waitChecks.Add(1)
+	return g.allowEmpty.Load()
+}
+
+func (g *controllableClaudeGroup) release() {
+	g.released.Add(1)
+}
+
+func TestClaudeDetachedReaperReleasesSandboxCleanupsOnLateExitKeyedAndKeyless(t *testing.T) {
+	prevKillWait := claudeKillWait
+	prevGrace := claudeTerminationGrace
+	prevPipeWait := claudePipeWait
+	claudeKillWait = 20 * time.Millisecond
+	claudeTerminationGrace = 20 * time.Millisecond
+	claudePipeWait = 20 * time.Millisecond
+	t.Cleanup(func() {
+		claudeKillWait = prevKillWait
+		claudeTerminationGrace = prevGrace
+		claudePipeWait = prevPipeWait
+		_, _ = StopAllParkedResidents()
+	})
+
+	cases := []struct {
+		name      string
+		keyed     bool
+		viaReader bool
+	}{
+		{name: "keyed_unconfirmed_reader_exit", keyed: true, viaReader: true},
+		{name: "keyless_unconfirmed_reader_exit", keyed: false, viaReader: true},
+		{name: "keyed_unconfirmed_direct_stop", keyed: true, viaReader: false},
+		{name: "keyless_unconfirmed_direct_stop", keyed: false, viaReader: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withResidentCap(t, claudeResidents, 4)
+
+			group := &controllableClaudeGroup{}
+			t.Cleanup(func() { group.allowEmpty.Store(true) })
+
+			proc := claudeNewProcess(group, claudeQuietLogger())
+			proc.shape = &claudeShape{}
+			sessionRoot := ""
+			if tc.keyed {
+				sessionRoot = filepath.Join(t.TempDir(), "sessions")
+				proc.res.bind(sessionRoot, Profile{})
+				t.Cleanup(func() { claudeResidents.forget(proc) })
+			}
+
+			var cleanupCalls atomic.Int32
+			cleanupDone := make(chan struct{})
+			proc.sandboxCleanups = []func(){
+				func() {
+					if cleanupCalls.Add(1) == 1 {
+						close(cleanupDone)
+					}
+				},
+			}
+
+			if tc.viaReader {
+				outR, outW := io.Pipe()
+				inR, inW := io.Pipe()
+				t.Cleanup(func() {
+					_ = outR.Close()
+					_ = outW.Close()
+					_ = inR.Close()
+					_ = inW.Close()
+				})
+				proc.stdout = outR
+				proc.stdin = inW
+				close(proc.leaderDone)
+				close(proc.stderrDone)
+				proc.startReader()
+				_ = outW.Close()
+				select {
+				case <-proc.readerDone:
+				case <-time.After(3 * time.Second):
+					t.Fatal("timed out waiting for closeEventStream to finish")
+				}
+			} else {
+				if proc.stop() {
+					t.Fatal("expected initial stop() to return false while descendants remain alive")
+				}
+				if tc.keyed {
+					claudeResidents.hold(proc)
+				}
+			}
+
+			// Wait until the detached reaper has polled multiple times while
+			// descendants are still alive, proving leases are NOT released early.
+			pollDeadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(pollDeadline) && group.waitChecks.Load() < 3 {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if group.waitChecks.Load() < 3 {
+				t.Fatalf("expected detached reaper to poll while tree is alive, got waitChecks=%d", group.waitChecks.Load())
+			}
+			if got := cleanupCalls.Load(); got != 0 {
+				t.Fatalf("sandboxCleanups released early while descendants still alive: calls=%d", got)
+			}
+			if tc.keyed {
+				if owner, retiring, ok := residentEntryOf(claudeResidents, sessionRoot); !ok || !retiring || owner != proc {
+					t.Fatalf("keyed unconfirmed resident not held as retiring: owner=%v retiring=%v ok=%v", owner, retiring, ok)
+				}
+			}
+
+			// Now let descendants exit WITHOUT issuing any second stop() or take().
+			group.allowEmpty.Store(true)
+			select {
+			case <-cleanupDone:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("detached reaper did not release sandboxCleanups after late exit (waitChecks=%d kills=%d)", group.waitChecks.Load(), group.killCount.Load())
+			}
+
+			// Wait briefly for finalizeConfirmed + forget to finish after releaseResources.
+			confirmDeadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(confirmDeadline) {
+				tableCleared := !tc.keyed
+				if tc.keyed {
+					_, _, present := residentEntryOf(claudeResidents, sessionRoot)
+					tableCleared = !present
+				}
+				if proc.res.isConfirmedStopped() && tableCleared {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !proc.res.isConfirmedStopped() {
+				t.Fatal("detached reaper did not mark residency confirmed stopped")
+			}
+			if tc.keyed {
+				if _, _, present := residentEntryOf(claudeResidents, sessionRoot); present {
+					t.Fatal("detached reaper did not forget confirmed retiring resident")
+				}
+			}
+			if got := cleanupCalls.Load(); got != 1 {
+				t.Fatalf("sandboxCleanups call count = %d, want 1", got)
+			}
+			// Subsequent stop must return true immediately without double-releasing.
+			if !proc.stop() {
+				t.Fatal("subsequent stop() after detached reap returned false")
+			}
+			if got := cleanupCalls.Load(); got != 1 {
+				t.Fatalf("sandboxCleanups double-released after subsequent stop(): calls=%d", got)
+			}
+		})
+	}
+}
+
+func TestClaudeConcurrentStopWaitsForInFlightSandboxCleanup(t *testing.T) {
+	prevKillWait := claudeKillWait
+	prevGrace := claudeTerminationGrace
+	prevPipeWait := claudePipeWait
+	claudeKillWait = 50 * time.Millisecond
+	claudeTerminationGrace = 50 * time.Millisecond
+	claudePipeWait = 50 * time.Millisecond
+	t.Cleanup(func() {
+		claudeKillWait = prevKillWait
+		claudeTerminationGrace = prevGrace
+		claudePipeWait = prevPipeWait
+	})
+
+	t.Run("two_concurrent_stops_wait_for_blocking_cleanup", func(t *testing.T) {
+		group := &controllableClaudeGroup{}
+		group.allowEmpty.Store(true)
+		proc := claudeNewProcess(group, claudeQuietLogger())
+
+		cleanupEntered := make(chan struct{})
+		releaseCleanup := make(chan struct{})
+		var cleanupFinished atomic.Bool
+		var cleanupCalls atomic.Int32
+		proc.sandboxCleanups = []func(){
+			func() {
+				if cleanupCalls.Add(1) == 1 {
+					close(cleanupEntered)
+				}
+				<-releaseCleanup
+				cleanupFinished.Store(true)
+			},
+		}
+
+		type stopResult struct {
+			confirmed    bool
+			sawCompleted bool
+		}
+		res1 := make(chan stopResult, 1)
+		res2 := make(chan stopResult, 1)
+
+		go func() {
+			ok := proc.stop()
+			res1 <- stopResult{confirmed: ok, sawCompleted: cleanupFinished.Load()}
+		}()
+		select {
+		case <-cleanupEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("first stop() did not enter blocking sandbox cleanup")
+		}
+		go func() {
+			ok := proc.stop()
+			res2 <- stopResult{confirmed: ok, sawCompleted: cleanupFinished.Load()}
+		}()
+
+		select {
+		case r := <-res1:
+			t.Fatalf("first stop() returned before cleanup finished: %+v", r)
+		case r := <-res2:
+			t.Fatalf("second stop() returned before cleanup finished: %+v", r)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		close(releaseCleanup)
+
+		for idx, ch := range []chan stopResult{res1, res2} {
+			select {
+			case r := <-ch:
+				if !r.confirmed || !r.sawCompleted {
+					t.Fatalf("stop caller %d = %+v, want confirmed=true sawCompleted=true", idx+1, r)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("stop caller %d deadlocked after cleanup released", idx+1)
+			}
+		}
+		if got := cleanupCalls.Load(); got != 1 {
+			t.Fatalf("cleanupCalls = %d, want 1", got)
+		}
+	})
+
+	t.Run("concurrent_stops_wait_for_in_flight_closeEventStream_cleanup", func(t *testing.T) {
+		group := &controllableClaudeGroup{}
+		group.allowEmpty.Store(true)
+		proc := claudeNewProcess(group, claudeQuietLogger())
+
+		outR, outW := io.Pipe()
+		inR, inW := io.Pipe()
+		t.Cleanup(func() {
+			_ = outR.Close()
+			_ = outW.Close()
+			_ = inR.Close()
+			_ = inW.Close()
+		})
+		proc.stdout = outR
+		proc.stdin = inW
+		close(proc.leaderDone)
+		close(proc.stderrDone)
+
+		cleanupEntered := make(chan struct{})
+		releaseCleanup := make(chan struct{})
+		var cleanupFinished atomic.Bool
+		var cleanupCalls atomic.Int32
+		proc.sandboxCleanups = []func(){
+			func() {
+				if cleanupCalls.Add(1) == 1 {
+					close(cleanupEntered)
+				}
+				<-releaseCleanup
+				cleanupFinished.Store(true)
+			},
+		}
+
+		proc.startReader()
+		_ = outW.Close()
+		select {
+		case <-cleanupEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("closeEventStream did not enter blocking sandbox cleanup")
+		}
+
+		type stopResult struct {
+			confirmed    bool
+			sawCompleted bool
+		}
+		res1 := make(chan stopResult, 1)
+		res2 := make(chan stopResult, 1)
+		go func() {
+			ok := proc.stop()
+			res1 <- stopResult{confirmed: ok, sawCompleted: cleanupFinished.Load()}
+		}()
+		go func() {
+			ok := proc.stop()
+			res2 <- stopResult{confirmed: ok, sawCompleted: cleanupFinished.Load()}
+		}()
+
+		select {
+		case r := <-res1:
+			t.Fatalf("concurrent stop() #1 returned early while closeEventStream cleanup in flight: %+v", r)
+		case r := <-res2:
+			t.Fatalf("concurrent stop() #2 returned early while closeEventStream cleanup in flight: %+v", r)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		close(releaseCleanup)
+
+		for idx, ch := range []chan stopResult{res1, res2} {
+			select {
+			case r := <-ch:
+				if !r.confirmed || !r.sawCompleted {
+					t.Fatalf("concurrent stop caller %d = %+v, want confirmed=true sawCompleted=true", idx+1, r)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("concurrent stop caller %d deadlocked after closeEventStream cleanup released", idx+1)
+			}
+		}
+		select {
+		case <-proc.readerDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("readerDone did not close after cleanup released")
+		}
+		if got := cleanupCalls.Load(); got != 1 {
+			t.Fatalf("cleanupCalls = %d, want 1", got)
+		}
+	})
 }

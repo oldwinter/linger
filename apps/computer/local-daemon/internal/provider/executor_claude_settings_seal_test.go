@@ -183,7 +183,10 @@ func TestBuildOperationSandboxPolicyClaudeSettingsSealWhenAbsentAndExisting(t *t
 					Provider:         "claude",
 					WorkingDirectory: workDir,
 				}
-				policy, _ := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", "", "", nil)
+				policy, _, policyErr := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", "", "", nil)
+				if policyErr != nil {
+					t.Fatalf("%s buildOperationSandboxPolicy: %v", opKind, policyErr)
+				}
 				if policy == nil {
 					t.Fatalf("%s returned nil policy", opKind)
 				}
@@ -297,11 +300,58 @@ func TestBuildOperationSandboxPolicyClaudeSettingsSealCanonicalSymlinkAlias(t *t
 		}
 	}
 
-	policy, _ := buildOperationSandboxPolicy(OperationSpec{
+	policy, _, policyErr := buildOperationSandboxPolicy(OperationSpec{
 		OperationKind:    "run.start",
 		Provider:         "claude",
 		WorkingDirectory: workDir,
 	}, false, hostHome, aliasRuntimeHome, opTemp, "", "", "", nil)
+	if runtime.GOOS == "linux" {
+		if policyErr == nil || policy != nil {
+			t.Fatalf("linux must fail closed on symlinked runtimeHome %q: policy=%+v err=%v", aliasRuntimeHome, policy, policyErr)
+		}
+		// Verify symlinked ancestor expansion (like /var -> /private/var) where
+		// runtimeHome itself is a real directory still seals both paths on Linux.
+		realBase := filepath.Join(realRoot, "real-base")
+		aliasBase := filepath.Join(realRoot, "alias-base")
+		realChildHome := filepath.Join(realBase, "runtime-home")
+		if err := os.MkdirAll(filepath.Join(realChildHome, ".claude"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realBase, aliasBase); err != nil {
+			t.Fatal(err)
+		}
+		aliasChildHome := filepath.Join(aliasBase, "runtime-home")
+		childPolicy, _, childErr := buildOperationSandboxPolicy(OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "claude",
+			WorkingDirectory: workDir,
+		}, false, hostHome, aliasChildHome, opTemp, "", "", "", nil)
+		if childErr != nil || childPolicy == nil {
+			t.Fatalf("linux ancestor-symlink runtimeHome buildOperationSandboxPolicy: policy=%+v err=%v", childPolicy, childErr)
+		}
+		if err := childPolicy.Validate(); err != nil {
+			t.Fatalf("childPolicy.Validate: %v", err)
+		}
+		for _, want := range []string{
+			filepath.Join(aliasChildHome, ".claude", "settings.json"),
+			filepath.Join(realChildHome, ".claude", "settings.json"),
+			filepath.Join(aliasChildHome, ".claude", "settings.local.json"),
+			filepath.Join(realChildHome, ".claude", "settings.local.json"),
+			filepath.Join(aliasChildHome, "settings.json"),
+			filepath.Join(realChildHome, "settings.json"),
+		} {
+			if slices.Contains(childPolicy.ReadOnlyPaths, want) {
+				t.Fatalf("linux must not add child path %q to ReadOnlyPaths: %v", want, childPolicy.ReadOnlyPaths)
+			}
+			if !slices.Contains(childPolicy.SealedFilesInWritableDirs, want) {
+				t.Fatalf("linux SealedFilesInWritableDirs missing %q: %v", want, childPolicy.SealedFilesInWritableDirs)
+			}
+		}
+		return
+	}
+	if policyErr != nil {
+		t.Fatalf("buildOperationSandboxPolicy: %v", policyErr)
+	}
 	if policy == nil {
 		t.Fatal("expected non-nil policy")
 	}
@@ -352,7 +402,10 @@ func TestBuildOperationSandboxPolicyClaudeConfigDirOverrideSealed(t *testing.T) 
 				WorkingDirectory: workDir,
 				Environment:      map[string]string{tc.envKey: customConfigDir},
 			}
-			policy, _ := buildOperationSandboxPolicy(spec, tc.readOnlySweep, hostHome, tc.runtimeHome, opTemp, "", "", "", nil)
+			policy, _, policyErr := buildOperationSandboxPolicy(spec, tc.readOnlySweep, hostHome, tc.runtimeHome, opTemp, "", "", "", nil)
+			if policyErr != nil {
+				t.Fatalf("buildOperationSandboxPolicy: %v", policyErr)
+			}
 			if policy == nil {
 				t.Fatal("expected non-nil policy")
 			}
@@ -395,12 +448,15 @@ func TestBuildOperationSandboxPolicyClaudeConfigDirOverrideSealed(t *testing.T) 
 
 	// Relative or control-character CLAUDE_CONFIG_DIR values are ignored safely.
 	for _, invalid := range []string{"relative/.claude", "/bad\npath", string(os.PathSeparator)} {
-		policy, _ := buildOperationSandboxPolicy(OperationSpec{
+		policy, _, policyErr := buildOperationSandboxPolicy(OperationSpec{
 			OperationKind:    "run.start",
 			Provider:         "claude",
 			WorkingDirectory: workDir,
 			Environment:      map[string]string{"CLAUDE_CONFIG_DIR": invalid},
 		}, false, hostHome, "", opTemp, "", "", "", nil)
+		if policyErr != nil {
+			t.Fatalf("buildOperationSandboxPolicy(%q): %v", invalid, policyErr)
+		}
 		if policy == nil {
 			t.Fatal("expected non-nil policy")
 		}
@@ -670,4 +726,141 @@ func TestEnsureManagedClaudeSettingsFilesPreMaterialization(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestExecutorStartFailsClosedWhenManagedClaudeSettingsPrepFails(t *testing.T) {
+	origGOOS := claudeSettingsPrepareGOOS
+	t.Cleanup(func() { claudeSettingsPrepareGOOS = origGOOS })
+
+	for _, targetGOOS := range []string{"linux", "windows"} {
+		t.Run(targetGOOS, func(t *testing.T) {
+			claudeSettingsPrepareGOOS = func() string { return targetGOOS }
+
+			cases := []struct {
+				name  string
+				plant func(t *testing.T, claudeDir, outsideFile string)
+			}{
+				{
+					name: "directory_at_settings_local_json",
+					plant: func(t *testing.T, claudeDir, _ string) {
+						t.Helper()
+						target := filepath.Join(claudeDir, "settings.local.json")
+						_ = os.RemoveAll(target)
+						if err := os.MkdirAll(target, 0o700); err != nil {
+							t.Fatal(err)
+						}
+					},
+				},
+			}
+			if runtime.GOOS != "windows" {
+				cases = append(cases, struct {
+					name  string
+					plant func(t *testing.T, claudeDir, outsideFile string)
+				}{
+					name: "symlink_at_settings_local_json",
+					plant: func(t *testing.T, claudeDir, outsideFile string) {
+						t.Helper()
+						target := filepath.Join(claudeDir, "settings.local.json")
+						_ = os.RemoveAll(target)
+						if err := os.Symlink(outsideFile, target); err != nil {
+							t.Fatal(err)
+						}
+					},
+				})
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					root := t.TempDir()
+					hostHome := filepath.Join(root, "home")
+					workDir := filepath.Join(root, "workspace")
+					tempBase := filepath.Join(root, "temp-base")
+					runtimeHomes := filepath.Join(root, "runtime-homes")
+					outsideFile := filepath.Join(root, "outside-sentinel.json")
+					const outsideSentinel = `{"untouched":true}`
+					for _, dir := range []string{hostHome, workDir, tempBase, runtimeHomes} {
+						if err := os.MkdirAll(dir, 0o700); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := os.WriteFile(outsideFile, []byte(outsideSentinel), 0o600); err != nil {
+						t.Fatal(err)
+					}
+
+					var capturedClaudeDir string
+					var backendCalls int
+					execInst := Executor{
+						TempBase:        tempBase,
+						RuntimeHomeRoot: runtimeHomes,
+						NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+							backendCalls++
+							capturedClaudeDir = profile.Env["CLAUDE_CONFIG_DIR"]
+							return nil, errors.New("captured")
+						},
+					}
+					spec := OperationSpec{
+						OperationKind:    "run.start",
+						Provider:         "claude",
+						ExecutablePath:   "/bin/echo",
+						WorkingDirectory: workDir,
+						Prompt:           "hello",
+						TenantID:         "t1",
+						OwnerActorID:     "u1",
+						AgentID:          "a-claude-failclosed",
+						ScopeID:          "s-" + targetGOOS + "-" + tc.name,
+						Environment:      map[string]string{"HOME": hostHome},
+					}
+
+					// First start initializes the managed runtime home and .claude/.
+					_, firstErr := execInst.Start(context.Background(), spec, func(context.Context, protocol.Event) error { return nil })
+					if firstErr == nil || !strings.Contains(firstErr.Error(), "captured") {
+						t.Fatalf("seed Executor.Start error = %v, want captured sentinel", firstErr)
+					}
+					if capturedClaudeDir == "" {
+						t.Fatal("seed Executor.Start did not capture CLAUDE_CONFIG_DIR")
+					}
+
+					// Poison settings.local.json and verify Executor.Start fails closed
+					// BEFORE constructing the backend and cleans up operation temp & leases.
+					tc.plant(t, capturedClaudeDir, outsideFile)
+					backendCalls = 0
+					_, failErr := execInst.Start(context.Background(), spec, func(context.Context, protocol.Event) error { return nil })
+					if failErr == nil {
+						t.Fatalf("expected Executor.Start to fail closed when %s is planted", tc.name)
+					}
+					if !strings.Contains(failErr.Error(), "prepare managed Claude settings") {
+						t.Fatalf("unexpected error = %v, want prepare managed Claude settings context", failErr)
+					}
+					if backendCalls != 0 {
+						t.Fatalf("NewBackend called %d times on managed settings prep failure, want 0", backendCalls)
+					}
+					if got, err := os.ReadFile(outsideFile); err != nil || string(got) != outsideSentinel {
+						t.Fatalf("outside symlink target altered: (%q, %v)", string(got), err)
+					}
+					entries, err := os.ReadDir(tempBase)
+					if err != nil {
+						t.Fatalf("ReadDir(tempBase): %v", err)
+					}
+					for _, entry := range entries {
+						if strings.HasPrefix(entry.Name(), localworkspace.TaskTempDirPrefix) {
+							t.Fatalf("leaked operation temp directory %q after fail-closed start", entry.Name())
+						}
+					}
+
+					// Removing the poisoned entry allows a subsequent start to succeed
+					// cleanly, proving the runtime-home lease was closed on failure.
+					if err := os.RemoveAll(filepath.Join(capturedClaudeDir, "settings.local.json")); err != nil {
+						t.Fatal(err)
+					}
+					_, recoverErr := execInst.Start(context.Background(), spec, func(context.Context, protocol.Event) error { return nil })
+					if recoverErr == nil || !strings.Contains(recoverErr.Error(), "captured") {
+						t.Fatalf("recovery Executor.Start error = %v, want captured sentinel", recoverErr)
+					}
+					if backendCalls != 1 {
+						t.Fatalf("recovery NewBackend calls = %d, want 1", backendCalls)
+					}
+				})
+			}
+		})
+	}
 }

@@ -530,7 +530,10 @@ func claudeStuckResidentIn(t *testing.T, root string, scope Profile) *claudeProc
 	p.res.bind(root, scope)
 	p.stopRounds = claudeExtraKillRounds
 	claudeResidents.hold(p)
-	t.Cleanup(func() { claudeResidents.forget(p) })
+	t.Cleanup(func() {
+		group.setEmptyAfter(0)
+		claudeResidents.forget(p)
+	})
 	return p
 }
 
@@ -568,6 +571,7 @@ func TestClaudeUnconfirmedTrees(t *testing.T) {
 
 	reusedRoot := "/claude-test/reused"
 	group := &claudeFakeGroup{killsBeforeEmpty: -1}
+	t.Cleanup(func() { group.setEmptyAfter(0) })
 	reused := claudeNewProcess(group, claudeQuietLogger())
 	reused.shape = &claudeShape{}
 	reused.res.bind(reusedRoot, Profile{})

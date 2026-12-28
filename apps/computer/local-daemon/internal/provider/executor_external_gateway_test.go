@@ -289,7 +289,7 @@ func TestExternalGatewayHarnessInjectionIsolationAndSandboxXDG(t *testing.T) {
 	t.Run("sandbox DeniedPaths covers host XDG_CONFIG_HOME/magpie", func(t *testing.T) {
 		hostHome := t.TempDir()
 		hostXDG := t.TempDir()
-		policy, _ := buildOperationSandboxPolicy(
+		policy, _, err := buildOperationSandboxPolicy(
 			OperationSpec{
 				OperationKind:    "run.start",
 				Provider:         "opencode",
@@ -298,6 +298,9 @@ func TestExternalGatewayHarnessInjectionIsolationAndSandboxXDG(t *testing.T) {
 			},
 			false, hostHome, "", "", "", "", "", nil,
 		)
+		if err != nil {
+			t.Fatalf("buildOperationSandboxPolicy: %v", err)
+		}
 		wantDefault := filepath.Join(hostHome, ".config", "magpie")
 		wantXDG := filepath.Join(hostXDG, "magpie")
 		if !slices.Contains(policy.DeniedPaths, wantDefault) || !slices.Contains(policy.DeniedPaths, wantXDG) {

@@ -121,7 +121,10 @@ func TestCodexProjectedRuntimeHomeEnforcedUnderDarwinSeatbelt(t *testing.T) {
 			"LINGER_WEB_ACCESS_CONFIG": webAccessConfig,
 		},
 	}
-	policy, opts := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", stateDir, "", nil)
+	policy, opts, err := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", stateDir, "", nil)
+	if err != nil {
+		t.Fatalf("buildOperationSandboxPolicy: %v", err)
+	}
 	if policy == nil {
 		t.Fatal("expected non-nil sandbox policy")
 	}
@@ -327,7 +330,10 @@ requires_openai_auth = true
 				"LINGER_WEB_ACCESS_CONFIG": webAccessConfig,
 			},
 		}
-		policy, opts := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", stateDir, "", nil)
+		policy, opts, err := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", stateDir, "", nil)
+		if err != nil {
+			t.Fatalf("buildOperationSandboxPolicy: %v", err)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		args := native.CodexAppServerArgs(launchArgs...)
 		cmd := exec.CommandContext(ctx, codexBin, args...)

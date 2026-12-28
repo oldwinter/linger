@@ -1171,10 +1171,19 @@ func (t *residentTable[P]) forget(p P) {
 
 // hold keeps p as retiring under its key, unless another process owns the
 // key, so that no spawn on the key starts before p's exit is confirmed.
+// Keyless processes still start their detached reaper so process-owned cleanup
+// leases release once exit is eventually confirmed.
 func (t *residentTable[P]) hold(p P) {
 	res := p.residency()
 	key := res.key
 	if key == "" {
+		if res.isConfirmedStopped() {
+			t.forget(p)
+			return
+		}
+		if reaper, ok := any(p).(asyncResidentReaper); ok {
+			reaper.startDetachedReaper()
+		}
 		return
 	}
 	if res.isConfirmedStopped() {

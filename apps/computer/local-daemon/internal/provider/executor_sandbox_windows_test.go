@@ -124,7 +124,7 @@ func TestWindowsBuildOperationSandboxPolicyAllowsOwnedLaunchAcrossProviders(t *t
 						"LINGER_TOOLS_NODE_PATH": cliNodePath,
 					},
 				}
-				policy, opts := buildOperationSandboxPolicy(
+				policy, opts, err := buildOperationSandboxPolicy(
 					spec,
 					readOnlySweep,
 					hostHome,
@@ -135,6 +135,9 @@ func TestWindowsBuildOperationSandboxPolicyAllowsOwnedLaunchAcrossProviders(t *t
 					"",
 					nil,
 				)
+				if err != nil {
+					t.Fatalf("buildOperationSandboxPolicy: %v", err)
+				}
 				if policy == nil {
 					t.Fatal("expected non-nil SandboxPolicy")
 				}

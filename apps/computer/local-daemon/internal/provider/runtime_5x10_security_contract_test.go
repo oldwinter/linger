@@ -572,18 +572,18 @@ func TestC93FiveByTenRuntimeSecurityContractSuite(t *testing.T) {
 				mustMkdirAll(t, rtHome, opTemp)
 				for _, readOnly := range []bool{false, true} {
 					runSpec := OperationSpec{OperationKind: "run.start", Provider: rt, WorkingDirectory: h.workDir}
-					runPol, runOpts := buildOperationSandboxPolicy(runSpec, readOnly, h.hostHome, rtHome, opTemp, "", "", "", nil)
-					if runPol == nil || runPol.Validate() != nil || runPol.ReadOnlySweep != readOnly {
-						t.Fatalf("%s (ro=%v): invalid sandbox policy: %+v", rt, readOnly, runPol)
+					runPol, runOpts, runErr := buildOperationSandboxPolicy(runSpec, readOnly, h.hostHome, rtHome, opTemp, "", "", "", nil)
+					if runErr != nil || runPol == nil || runPol.Validate() != nil || runPol.ReadOnlySweep != readOnly {
+						t.Fatalf("%s (ro=%v): invalid sandbox policy: err=%v policy=%+v", rt, readOnly, runErr, runPol)
 					}
 					for _, prepKind := range []string{operationProviderPrepareKind, operationMCPPrepareKind} {
 						prepSpec := runSpec
 						prepSpec.OperationKind = prepKind
-						prepPol, prepOpts := buildOperationSandboxPolicy(prepSpec, readOnly, h.hostHome, rtHome, opTemp, "", "", "", nil)
-						if prepPol == nil || !slices.Equal(prepPol.ReadOnlyPaths, runPol.ReadOnlyPaths) ||
+						prepPol, prepOpts, prepErr := buildOperationSandboxPolicy(prepSpec, readOnly, h.hostHome, rtHome, opTemp, "", "", "", nil)
+						if prepErr != nil || prepPol == nil || !slices.Equal(prepPol.ReadOnlyPaths, runPol.ReadOnlyPaths) ||
 							!slices.Equal(prepPol.WritablePaths, runPol.WritablePaths) || !slices.Equal(prepPol.DeniedPaths, runPol.DeniedPaths) ||
 							prepOpts.RequireEnforcement != runOpts.RequireEnforcement {
-							t.Fatalf("%s (ro=%v): %s sandbox policy drifted from run.start", rt, readOnly, prepKind)
+							t.Fatalf("%s (ro=%v): %s sandbox policy drifted from run.start (err=%v)", rt, readOnly, prepKind, prepErr)
 						}
 					}
 					if readOnly {
