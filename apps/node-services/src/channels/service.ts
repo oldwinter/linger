@@ -24,6 +24,7 @@ import {
   createDefaultChannelProviderRegistry,
   type ChannelProviderRegistry,
 } from "./providers/registry.js";
+import { closeSelfHostedDispatchers } from "./providers/selfhosted-url.js";
 import {
   ChannelSupervisor,
   isSupportedChannelProvider,
@@ -187,6 +188,7 @@ export async function startChannelsService(
   let airgapSyncInFlight: Promise<void> | undefined;
   let serviceStarted = false;
   let serviceStopped = false;
+  const shutdownController = new AbortController();
 
   if (requireAirgapSync && getNodeAirgapSnapshot().source === "default") {
     setNodeAirgapSyncState("pending");
@@ -374,12 +376,21 @@ export async function startChannelsService(
         "auth",
       );
       if (blocked) return blocked;
-      try {
-        const result = await plugin.testConnection(
-          body.credentials,
-          cfg,
-          providerDeps,
+      if (serviceStopped || shutdownController.signal.aborted) {
+        return errorResponse(
+          503,
+          "CHANNEL_TEST_UNAVAILABLE",
+          "Channels service is stopping",
         );
+      }
+      const testSignal = request.signal
+        ? AbortSignal.any([shutdownController.signal, request.signal])
+        : shutdownController.signal;
+      try {
+        const result = await plugin.testConnection(body.credentials, cfg, {
+          ...providerDeps,
+          signal: testSignal,
+        });
         return Response.json({
           ok: result.ok,
           ...(result.botId ? { bot_id: result.botId } : {}),
@@ -574,6 +585,11 @@ export async function startChannelsService(
     },
     stopping() {
       serviceStopped = true;
+      if (!shutdownController.signal.aborted) {
+        shutdownController.abort(
+          new DOMException("Channels service stopping.", "AbortError"),
+        );
+      }
       if (airgapSyncTimer) {
         clearInterval(airgapSyncTimer);
         airgapSyncTimer = undefined;
@@ -582,6 +598,11 @@ export async function startChannelsService(
     },
     async stop() {
       serviceStopped = true;
+      if (!shutdownController.signal.aborted) {
+        shutdownController.abort(
+          new DOMException("Channels service stopped.", "AbortError"),
+        );
+      }
       if (airgapSyncTimer) {
         clearInterval(airgapSyncTimer);
         airgapSyncTimer = undefined;
@@ -589,7 +610,11 @@ export async function startChannelsService(
       offAirgap();
       offModules();
       unmount();
-      await supervisor?.stop();
+      try {
+        await supervisor?.stop();
+      } finally {
+        await closeSelfHostedDispatchers();
+      }
     },
   };
 }
