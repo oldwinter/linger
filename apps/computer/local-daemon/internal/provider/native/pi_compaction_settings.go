@@ -28,15 +28,18 @@ const (
 	piMinCompactionKeepRecentTokens = 1024
 	// piMaxCompactionKeepRecentTokens matches Pi's built-in compaction.keepRecentTokens cap.
 	piMaxCompactionKeepRecentTokens = 20000
-	// Local 24 GB Apple Silicon compaction soft-threshold constants: for 32K-64K
-	// local models, trigger gentle rolling compaction at 20K-24K tokens so long
-	// sessions compact before hitting KV cache / prefill latency walls.
-	piLocalSoftCompactionMinWindow     = 16 * 1024
-	piLocalSoftCompactionMaxWindow     = 64 * 1024
-	piLocalSoftCompaction32KWindow     = 32 * 1024
-	piLocalSoftCompaction32KTrigger    = 20 * 1024
-	piLocalSoftCompaction64KTrigger    = 24 * 1024
-	piLocalSoftCompactionMaxKeepRecent = 6144
+	// Local unified-memory / consumer-VRAM compaction soft-threshold constants:
+	// ramp rolling compaction smoothly from 20K at 32K -> 24K at 64K -> 32K cap
+	// at >=128K so >64K local models never fall off a KV-cache / prefill cliff.
+	piLocalSoftCompactionMinWindow         = 16 * 1024
+	piLocalSoftCompactionMaxWindow         = 64 * 1024
+	piLocalSoftCompaction128KWindow        = 128 * 1024
+	piLocalSoftCompaction32KWindow         = 32 * 1024
+	piLocalSoftCompaction32KTrigger        = 20 * 1024
+	piLocalSoftCompaction64KTrigger        = 24 * 1024
+	piLocalSoftCompaction128KTrigger       = 32 * 1024
+	piLocalSoftCompactionMaxKeepRecent     = 6144
+	piLocalSoftCompactionHighMaxKeepRecent = 8192
 	// piMaxSafeJSInt is Number.MAX_SAFE_INTEGER in JavaScript.
 	piMaxSafeJSInt = 9007199254740991
 	// piSettingsLockRetries and piSettingsLockRetryGap bound lock contention (~500ms)
@@ -79,12 +82,12 @@ func IsExternalGatewayPiModel(modelID string) bool {
 
 // IsLocalPiCompactionModel reports whether modelID targets a local inference
 // model (direct llama.cpp, oMLX, MLX, local library alias, or a local backend
-// wrapped behind extgw-magpie/) that benefits from 24 GB Apple Silicon soft
-// compaction triggers in the 32K-64K context window band. Cloud models return
+// wrapped behind extgw-magpie/) that benefits from bounded local KV-budget soft
+// compaction triggers across >16K context windows. Cloud and BYOK models return
 // false and keep standard thresholds.
 func IsLocalPiCompactionModel(modelID string) bool {
 	lower := strings.ToLower(strings.TrimSpace(modelID))
-	if lower == "" {
+	if lower == "" || strings.HasPrefix(lower, "localmodels-byok") {
 		return false
 	}
 	if inner, ok := strings.CutPrefix(lower, "extgw-magpie/"); ok {
@@ -114,33 +117,44 @@ func IsLocalPiCompactionModel(modelID string) bool {
 }
 
 // PiCompactionThresholdsForModel returns Pi's compaction.reserveTokens and
-// compaction.keepRecentTokens for modelID. For local models in the 32K-64K
-// window band, compaction triggers gently at 20K-24K tokens to avoid hitting
-// KV/prefill walls on 24 GB unified memory; <=16K, >64K, and all cloud models
-// preserve PiCompactionThresholds unchanged.
+// compaction.keepRecentTokens for modelID. For local models above 16K context,
+// compaction triggers smoothly along a bounded KV-budget curve (20K at 32K,
+// 24K at 64K, 28K at 96K, and capped at 32K for >=128K) to avoid hitting KV
+// cache memory spikes and prefill latency cliffs on 24 GB unified memory;
+// <=16K and all cloud/BYOK models preserve PiCompactionThresholds unchanged.
 func PiCompactionThresholdsForModel(modelID string, contextWindow int) (reserveTokens, keepRecentTokens int) {
 	if contextWindow <= 0 {
 		return 0, 0
 	}
 	if !IsLocalPiCompactionModel(modelID) ||
-		contextWindow <= piLocalSoftCompactionMinWindow ||
-		contextWindow > piLocalSoftCompactionMaxWindow {
+		contextWindow <= piLocalSoftCompactionMinWindow {
 		return PiCompactionThresholds(contextWindow)
 	}
 	var softTrigger int
-	if contextWindow <= piLocalSoftCompaction32KWindow {
+	switch {
+	case contextWindow <= piLocalSoftCompaction32KWindow:
 		softTrigger = min(piLocalSoftCompaction32KTrigger, max(contextWindow/2, contextWindow-piMinCompactionReserveTokens))
-	} else {
+	case contextWindow <= piLocalSoftCompactionMaxWindow:
 		span := piLocalSoftCompactionMaxWindow - piLocalSoftCompaction32KWindow
 		triggerDelta := piLocalSoftCompaction64KTrigger - piLocalSoftCompaction32KTrigger
 		softTrigger = piLocalSoftCompaction32KTrigger + ((contextWindow-piLocalSoftCompaction32KWindow)*triggerDelta)/span
+	case contextWindow < piLocalSoftCompaction128KWindow:
+		span := piLocalSoftCompaction128KWindow - piLocalSoftCompactionMaxWindow
+		triggerDelta := piLocalSoftCompaction128KTrigger - piLocalSoftCompaction64KTrigger
+		softTrigger = piLocalSoftCompaction64KTrigger + ((contextWindow-piLocalSoftCompactionMaxWindow)*triggerDelta)/span
+	default:
+		softTrigger = piLocalSoftCompaction128KTrigger
 	}
 	reserveTokens = contextWindow - softTrigger
 	if reserveTokens < piMinCompactionReserveTokens {
 		reserveTokens = min(piMinCompactionReserveTokens, contextWindow/2)
 	}
 	headroom := max(0, contextWindow-reserveTokens)
-	keepRecentTokens = min(max(contextWindow/8, piMinCompactionKeepRecentTokens), piLocalSoftCompactionMaxKeepRecent)
+	if contextWindow <= piLocalSoftCompactionMaxWindow {
+		keepRecentTokens = min(max(contextWindow/8, piMinCompactionKeepRecentTokens), piLocalSoftCompactionMaxKeepRecent)
+	} else {
+		keepRecentTokens = min(max(headroom/4, piMinCompactionKeepRecentTokens), piLocalSoftCompactionHighMaxKeepRecent)
+	}
 	if maxKeep := headroom / 2; keepRecentTokens > maxKeep {
 		keepRecentTokens = maxKeep
 	}

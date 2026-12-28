@@ -11,6 +11,64 @@ import {
 
 export const THINKING_GEAR_REACTION_TOKENS = 96;
 
+const REASONING_BUDGET_FIELDS = [
+  "reasoning_budget",
+  "reasoning_budget_tokens",
+  "thinking_budget",
+  "thinking_budget_tokens",
+];
+
+function isRejectedBudgetStatus(status) {
+  return status === 400 || status === 422;
+}
+
+function hasExistingReasoningBudget(payload, negotiatedField) {
+  if (negotiatedField in payload && payload[negotiatedField] !== undefined) {
+    return true;
+  }
+  for (const field of REASONING_BUDGET_FIELDS) {
+    if (field in payload && payload[field] !== undefined) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isThinkingDisabledInPayload(payload) {
+  if (typeof payload.reasoning_effort === "string") {
+    const effort = payload.reasoning_effort.trim().toLowerCase();
+    if (effort === "none" || effort === "off") {
+      return true;
+    }
+  }
+  if (payload.enable_thinking === false) {
+    return true;
+  }
+  if (
+    isPlainRecord(payload.chat_template_kwargs) &&
+    payload.chat_template_kwargs.enable_thinking === false
+  ) {
+    return true;
+  }
+  if (isPlainRecord(payload.thinking)) {
+    const type =
+      typeof payload.thinking.type === "string"
+        ? payload.thinking.type.trim().toLowerCase()
+        : "";
+    if (type === "disabled" || payload.thinking.budget_tokens === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isStructuredJsonSchemaPayload(payload) {
+  return (
+    isPlainRecord(payload.response_format) &&
+    payload.response_format.type === "json_schema"
+  );
+}
+
 function uiResultNeedsPlanningGear(event) {
   if (!event || !isUiExecToolName(event.toolName)) {
     return true;
@@ -19,7 +77,12 @@ function uiResultNeedsPlanningGear(event) {
     return true;
   }
   const meta = extractUiExecObservationMeta(event);
-  if (meta.errorCode || meta.escalation || meta.hasUnknownActions) {
+  if (
+    meta.errorCode ||
+    meta.escalation ||
+    meta.hasUnknownActions ||
+    meta.stateReset
+  ) {
     return true;
   }
   const { textBlocks } = estimateContentCharsAndImages(event.content);
@@ -38,10 +101,11 @@ function uiResultNeedsPlanningGear(event) {
 
 /**
  * Adaptive thinking-budget gear for local inference backends: leaves Turn 0,
- * non-UI Runs, and error/modal/bot-wall planning turns completely untouched
- * (preserving configured reasoning_effort and never sending a budget to
- * cloud BYOK providers), and shifts consecutive clean ui_exec reaction turns to
- * 96 thinking tokens. Auto-disables per (provider, model) on HTTP 400.
+ * non-UI Runs, thinking-disabled/structured turns, and error/modal/bot-wall
+ * planning turns completely untouched (preserving configured reasoning_effort
+ * and never sending a budget to cloud BYOK providers), and shifts consecutive
+ * clean ui_exec reaction turns to 96 thinking tokens. Auto-disables per
+ * (provider, model) on HTTP 400 or HTTP 422.
  */
 export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   const activeUiFeatures = opts.activeUiFeatures ??
@@ -76,6 +140,18 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     return undefined;
   });
 
+  pi.on("agent_end", () => {
+    assistantStreaming = false;
+    lastInjectedModelKey = "";
+    return undefined;
+  });
+
+  pi.on("agent_settled", () => {
+    assistantStreaming = false;
+    lastInjectedModelKey = "";
+    return undefined;
+  });
+
   pi.on("message_start", (event) => {
     if (event?.message?.role === "assistant") {
       assistantStreaming = true;
@@ -84,7 +160,7 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   });
 
   pi.on("after_provider_response", (event) => {
-    if (lastInjectedModelKey && event?.status === 400) {
+    if (lastInjectedModelKey && isRejectedBudgetStatus(event?.status)) {
       unsupportedModels.add(lastInjectedModelKey);
       lastInjectedModelKey = "";
     }
@@ -105,7 +181,7 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
           event.message.errorMessage,
           parsedState,
         );
-        if (parsedState.statusCode === 400) {
+        if (isRejectedBudgetStatus(parsedState.statusCode)) {
           unsupportedModels.add(lastInjectedModelKey);
         }
       }
@@ -126,7 +202,14 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   });
 
   pi.on("before_provider_request", (event, ctx) => {
-    if (assistantStreaming || !isPlainRecord(event?.payload)) {
+    if (assistantStreaming) {
+      return undefined;
+    }
+    // Always clear any prior injection attribution before deciding on this
+    // request so an unrelated HTTP 400/422 on a non-injected turn can never
+    // permanently disable the model.
+    lastInjectedModelKey = "";
+    if (!isPlainRecord(event?.payload)) {
       return undefined;
     }
     if (
@@ -143,7 +226,11 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     if (!hint || unsupportedModels.has(hint.model)) {
       return undefined;
     }
-    if (hint.field in event.payload) {
+    if (
+      hasExistingReasoningBudget(event.payload, hint.field) ||
+      isThinkingDisabledInPayload(event.payload) ||
+      isStructuredJsonSchemaPayload(event.payload)
+    ) {
       return undefined;
     }
     // Only inject the Kit option on UI reaction turns after a clean ui_exec

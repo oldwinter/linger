@@ -715,6 +715,35 @@ describe("BundledPiPrewarmer", () => {
     });
   });
 
+  it("strips ambient LINGER_TOOLS_NODE_PATH and Pi warmup vars and ignores relative toolsNodePath", () => {
+    const child = new FakeChild();
+    const spawn = vi.fn<BundledPiSpawn>(() => child);
+    const { log } = createLog();
+    const sourceEnv: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin",
+      LINGER_TOOLS_NODE_PATH: "/untrusted/ambient/node",
+      LINGER_PI_PREFIX_WARMUP: '{"headers":{"X-Test":"1"}}',
+      LINGER_PI_OMLX_WARMUP: "1",
+      LINGER_PI_WARMUP_READ_ONLY: "1",
+      LINGER_PI_UI_BUDGET: '{"model":"m","field":"reasoning_budget"}',
+    };
+    const prewarmer = new BundledPiPrewarmer({
+      computerToolsDir: "/tools",
+      toolsNodePath: () => "relative/node",
+      platform: "darwin",
+      env: sourceEnv,
+      log,
+      isRegularFile: () => true,
+      spawn,
+    });
+    prewarmer.prewarm("setup:local");
+    expect(spawn).toHaveBeenCalledOnce();
+    const [, , options] = spawn.mock.calls[0]!;
+    expect(options.env).toEqual({ PATH: "/usr/bin" });
+    expect(sourceEnv.LINGER_TOOLS_NODE_PATH).toBe("/untrusted/ambient/node");
+    child.emitClose(0, null);
+  });
+
   it("injects staged toolsNodePath as LINGER_TOOLS_NODE_PATH when provided (P2-4)", () => {
     const child = new FakeChild();
     const spawn = vi.fn<BundledPiSpawn>(() => child);
@@ -726,7 +755,7 @@ describe("BundledPiPrewarmer", () => {
       computerToolsDir: () => stagedToolsDir,
       toolsNodePath: () => stagedNodePath,
       platform: "darwin",
-      env: { PATH: "/usr/bin" },
+      env: { PATH: "/usr/bin", linger_tools_node_path: "/stale/node" },
       log,
       isRegularFile: () => true,
       spawn,
@@ -736,24 +765,62 @@ describe("BundledPiPrewarmer", () => {
     const [command, , options] = spawn.mock.calls[0]!;
     expect(command).toBe(`${stagedToolsDir}/bin/pi`);
     expect(options.env?.LINGER_TOOLS_NODE_PATH).toBe(stagedNodePath);
+    expect(options.env?.linger_tools_node_path).toBeUndefined();
   });
 });
 
-describe("computePiCompactionThresholds (24 GB local soft compaction parity)", () => {
-  it("recognizes local managed Pi model IDs while leaving cloud models untouched", () => {
-    expect(
-      isLocalPiModelId("localmodels-lib-omlx-qwen35/Qwen3.5-9B-oQ4e"),
-    ).toBe(true);
-    expect(isLocalPiModelId("localmodels-library/qwen3.5-9b")).toBe(true);
-    expect(isLocalPiModelId("local-llama/qwen3.5-9b")).toBe(true);
-    expect(isLocalPiModelId("omlx/qwen3.5-9b")).toBe(true);
-    expect(isLocalPiModelId("mlx/qwen3.5-9b")).toBe(true);
-    expect(isLocalPiModelId("anthropic/claude-sonnet-4")).toBe(false);
-    expect(isLocalPiModelId("openrouter/openai/gpt-5")).toBe(false);
+describe("computePiCompactionThresholds (local KV-budget compaction TS/Go parity)", () => {
+  it("matches Go IsLocalPiCompactionModel across direct, alias, extgw-magpie, BYOK, and cloud IDs", () => {
+    for (const localId of [
+      "localmodels-lib-omlx-qwen35/Qwen3.5-9B-oQ4e",
+      "localmodels-library/qwen3.5-9b",
+      "local-llama/qwen3.5-9b",
+      "omlx/qwen3.5-9b",
+      "omlx-local/qwen3.5-9b",
+      "o-mlx/qwen3.5-9b",
+      "o-mlx-local/qwen3.5-9b",
+      "mlx/qwen3.5-9b",
+      "mlx-lm/qwen3.5-9b",
+      "extgw-magpie/omlx/qwen3.5-9b",
+      "extgw-magpie/o-mlx/qwen3.5-9b",
+      "extgw-magpie/omlx-server/qwen3.5-9b",
+      "extgw-magpie/omlx-serve/qwen3.5-9b",
+      "extgw-magpie/mlx/qwen3.5-9b",
+      "extgw-magpie/mlx-lm/qwen3.5-9b",
+      "extgw-magpie/mlx-serve/qwen3.5-9b",
+      "extgw-magpie/ollama/llama3",
+      "extgw-magpie/lmstudio/qwen3",
+      "extgw-magpie/lm-studio/qwen3",
+      "extgw-magpie/local-llama/qwen3",
+      "extgw-magpie/llama.cpp/qwen3",
+      "extgw-magpie/llamacpp/qwen3",
+    ]) {
+      expect(isLocalPiModelId(localId), localId).toBe(true);
+    }
+
+    for (const cloudId of [
+      "",
+      "   ",
+      "localmodels-byok/gpt-5.4",
+      "localmodels-byok/claude-sonnet-4-6",
+      "anthropic/claude-sonnet-4",
+      "openrouter/openai/gpt-5",
+      "extgw-magpie/anthropic/claude-sonnet-4-5",
+      "extgw-magpie/openai/gpt-5.4",
+    ]) {
+      expect(isLocalPiModelId(cloudId), cloudId).toBe(false);
+    }
   });
 
-  it("triggers gentle rolling compaction at 20K-24K for 32K-64K local models and keeps cloud thresholds unchanged", () => {
-    const omlxModel = "localmodels-lib-omlx-qwen35/Qwen3.5-9B-oQ4e";
+  it("ramps local compaction smoothly across 32K-64K-96K-128K-256K without a >64K cliff and keeps cloud thresholds unchanged", () => {
+    const omlxModel = "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B";
+    // Local 16K stays on standard curve.
+    expect(
+      computePiCompactionThresholds(16_384, { modelId: omlxModel }),
+    ).toEqual({
+      reserveTokens: 6_144,
+      keepRecentTokens: 2_048,
+    });
     // Local 32K -> trigger at 20K (reserve 12K, keep 4K).
     expect(
       computePiCompactionThresholds(32_768, { modelId: omlxModel }),
@@ -775,20 +842,44 @@ describe("computePiCompactionThresholds (24 GB local soft compaction parity)", (
       reserveTokens: 40_960,
       keepRecentTokens: 6_144,
     });
-    // Local 16K and 128K preserve standard thresholds.
+    // Local 64K+1 stays continuous (zero cliff jump).
     expect(
-      computePiCompactionThresholds(16_384, { modelId: omlxModel }),
+      computePiCompactionThresholds(65_537, { modelId: omlxModel }),
     ).toEqual({
-      reserveTokens: 6_144,
-      keepRecentTokens: 2_048,
+      reserveTokens: 40_961,
+      keepRecentTokens: 6_144,
     });
+    // Local 96K -> trigger at 28K (reserve 68K, keep 7K).
+    expect(
+      computePiCompactionThresholds(98_304, { modelId: omlxModel }),
+    ).toEqual({
+      reserveTokens: 69_632,
+      keepRecentTokens: 7_168,
+    });
+    // Local 128K -> trigger capped at 32K (reserve 96K, keep 8K) instead of 114.7K cliff.
     expect(
       computePiCompactionThresholds(131_072, { modelId: omlxModel }),
     ).toEqual({
-      reserveTokens: 16_384,
-      keepRecentTokens: 16_384,
+      reserveTokens: 98_304,
+      keepRecentTokens: 8_192,
     });
-    // Cloud models keep original thresholds across all windows.
+    // Local 256K -> trigger remains capped at 32K (reserve 224K, keep 8K).
+    expect(
+      computePiCompactionThresholds(262_144, { modelId: omlxModel }),
+    ).toEqual({
+      reserveTokens: 229_376,
+      keepRecentTokens: 8_192,
+    });
+    // Edge inputs (0, negative, NaN, Infinity) return zero safely.
+    for (const bad of [0, -1024, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        computePiCompactionThresholds(bad, { modelId: omlxModel }),
+      ).toEqual({
+        reserveTokens: 0,
+        keepRecentTokens: 0,
+      });
+    }
+    // Cloud and BYOK models keep original thresholds across all windows.
     expect(
       computePiCompactionThresholds(65_536, {
         modelId: "anthropic/claude-sonnet",
@@ -798,8 +889,24 @@ describe("computePiCompactionThresholds (24 GB local soft compaction parity)", (
       keepRecentTokens: 8_192,
     });
     expect(
+      computePiCompactionThresholds(131_072, {
+        modelId: "localmodels-byok/gpt-5.4",
+      }),
+    ).toEqual({
+      reserveTokens: 16_384,
+      keepRecentTokens: 16_384,
+    });
+    expect(
       computePiCompactionThresholds(200_000, {
         modelId: "openrouter/anthropic/claude-sonnet",
+      }),
+    ).toEqual({
+      reserveTokens: 16_384,
+      keepRecentTokens: 20_000,
+    });
+    expect(
+      computePiCompactionThresholds(262_144, {
+        modelId: "anthropic/claude-opus-4-6",
       }),
     ).toEqual({
       reserveTokens: 16_384,

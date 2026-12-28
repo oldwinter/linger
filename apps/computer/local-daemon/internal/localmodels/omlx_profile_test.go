@@ -258,3 +258,132 @@ func TestOMLXProfileCD06CreateRequestsAndHybridGDNDetection(t *testing.T) {
 		t.Fatalf("invalid think profile create request (CD-06): %+v", thinkReq)
 	}
 }
+
+func TestOMLXFamilyProfileSamplingPresetsAndModeSelection(t *testing.T) {
+	t.Parallel()
+
+	// Qwen3.5/Qwen3.6: non-thinking uses top_k=20, top_p=0.8, mild presence_penalty=0.5;
+	// thinking uses temperature=0.6, top_p=0.95, top_k=20, presence_penalty=0.0.
+	qwen36 := ResolveOMLXProfile("Qwen3.6-35B-A3B-oQ3e", "qwen", 131072)
+	if qwen36.FastSampling.TopK == nil || *qwen36.FastSampling.TopK != 20 {
+		t.Fatalf("qwen3.6 fast top_k = %v, want 20", qwen36.FastSampling.TopK)
+	}
+	if qwen36.FastSampling.MinP == nil || *qwen36.FastSampling.MinP != 0.0 {
+		t.Fatalf("qwen3.6 fast min_p = %v, want 0.0", qwen36.FastSampling.MinP)
+	}
+	if qwen36.FastSampling.PresencePenalty == nil || *qwen36.FastSampling.PresencePenalty != 0.5 {
+		t.Fatalf("qwen3.6 fast presence_penalty = %v, want 0.5", qwen36.FastSampling.PresencePenalty)
+	}
+	if qwen36.ThinkSampling.Temperature != 0.6 || qwen36.ThinkSampling.TopP != 0.95 ||
+		qwen36.ThinkSampling.TopK == nil || *qwen36.ThinkSampling.TopK != 20 ||
+		qwen36.ThinkSampling.PresencePenalty == nil || *qwen36.ThinkSampling.PresencePenalty != 0.0 {
+		t.Fatalf("qwen3.6 think sampling = %+v", qwen36.ThinkSampling)
+	}
+	if got := qwen36.SamplingForThinkingLevel("off"); got.TopP != 0.8 || got.Temperature != 0.7 {
+		t.Fatalf("qwen3.6 SamplingForThinkingLevel(off) = %+v, want FastSampling", got)
+	}
+	if got := qwen36.SamplingForThinkingLevel("none"); got.TopP != 0.8 || got.Temperature != 0.7 {
+		t.Fatalf("qwen3.6 SamplingForThinkingLevel(none) = %+v, want FastSampling", got)
+	}
+	for _, activeLevel := range []string{"minimal", "low", "medium", "high", "xhigh", "max", ""} {
+		if got := qwen36.SamplingForThinkingLevel(activeLevel); got.TopP != 0.95 || got.Temperature != 0.6 {
+			t.Fatalf("qwen3.6 SamplingForThinkingLevel(%q) = %+v, want ThinkSampling", activeLevel, got)
+		}
+	}
+
+	// Non-GDN Qwen3 keeps presence_penalty=0.0 in fast mode.
+	qwen3 := ResolveOMLXProfile("Qwen3-8B-4bit", "qwen", 32768)
+	if qwen3.FastSampling.PresencePenalty == nil || *qwen3.FastSampling.PresencePenalty != 0.0 {
+		t.Fatalf("qwen3 fast presence_penalty = %v, want 0.0", qwen3.FastSampling.PresencePenalty)
+	}
+
+	// Gemma uses Google's official temperature=1.0, top_p=0.95, top_k=64.
+	gemma := ResolveOMLXProfile("Gemma-4-26B-A4B-it-4bit", "", 65536)
+	if gemma.Family != "gemma" || gemma.FastSampling.Temperature != 1.0 || gemma.FastSampling.TopP != 0.95 ||
+		gemma.FastSampling.TopK == nil || *gemma.FastSampling.TopK != 64 {
+		t.Fatalf("gemma sampling = %+v", gemma.FastSampling)
+	}
+
+	// DeepSeek, GLM, Llama, Mistral, and unknown families resolve dedicated profiles.
+	glm := ResolveOMLXProfile("GLM-4.5-Air-4bit", "", 65536)
+	if glm.Family != "glm" || glm.DefaultEffort != "medium" || glm.MaxTokens != 8192 ||
+		glm.FastSampling.TopK == nil || *glm.FastSampling.TopK != 40 {
+		t.Fatalf("glm profile = %+v", glm)
+	}
+	llama := ResolveOMLXProfile("Llama-4-Scout-4bit", "", 32768)
+	if llama.Family != "llama" || llama.FastSampling.Temperature != 0.6 || llama.FastSampling.MinP == nil || *llama.FastSampling.MinP != 0.05 {
+		t.Fatalf("llama profile = %+v", llama)
+	}
+	deepseek := ResolveOMLXProfile("DeepSeek-R1-Distill-14B-4bit", "", 65536)
+	if deepseek.Family != "deepseek" || deepseek.ThinkSampling.RepetitionPenalty == nil || *deepseek.ThinkSampling.RepetitionPenalty != 1.0 {
+		t.Fatalf("deepseek profile = %+v", deepseek)
+	}
+	unknown := ResolveOMLXProfile("custom-edge-model-7b", "", 32768)
+	if unknown.Family != "other" || unknown.FastSampling.TopK == nil || *unknown.FastSampling.TopK != 40 {
+		t.Fatalf("unknown profile = %+v", unknown)
+	}
+
+	// Fast/Think profile requests carry extended sampling settings.
+	fastReq := OMLXFastPathProfileRequest(qwen36)
+	if fastReq.Settings["enable_thinking"] != false ||
+		fastReq.Settings["top_k"] != 20 ||
+		fastReq.Settings["min_p"] != 0.0 ||
+		fastReq.Settings["presence_penalty"] != 0.5 ||
+		fastReq.Settings["repetition_penalty"] != 1.0 {
+		t.Fatalf("fastReq.Settings = %+v", fastReq.Settings)
+	}
+	thinkReq := OMLXThinkPathProfileRequest(qwen36)
+	if thinkReq.Settings["enable_thinking"] != true ||
+		thinkReq.Settings["top_k"] != 20 ||
+		thinkReq.Settings["presence_penalty"] != 0.0 ||
+		thinkReq.Settings["repetition_penalty"] != 1.0 {
+		t.Fatalf("thinkReq.Settings = %+v", thinkReq.Settings)
+	}
+
+	// OMLXMergeSamplingSettings preserves explicit user overrides (including 0.0)
+	// without mutating caller input and skips invalid nil overrides.
+	userOverrides := map[string]any{
+		"temperature": 0.0,
+		"top_k":       10,
+		"ignored":     nil,
+	}
+	merged := OMLXMergeSamplingSettings(qwen36.FastSampling, userOverrides)
+	if merged["temperature"] != 0.0 || merged["top_k"] != 10 || merged["top_p"] != 0.8 || merged["presence_penalty"] != 0.5 {
+		t.Fatalf("merged = %+v", merged)
+	}
+	if _, hasIgnored := merged["ignored"]; hasIgnored {
+		t.Fatalf("merged kept nil override: %+v", merged)
+	}
+	if len(userOverrides) != 3 {
+		t.Fatalf("userOverrides was mutated: %+v", userOverrides)
+	}
+}
+
+func TestOMLXSpecPiAdapterEnablesCanDisableForBufferedStructuredOutput(t *testing.T) {
+	t.Parallel()
+	spec := DirectPiModelSpec{
+		Provider:      "localmodels-lib-omlx-qwen36",
+		Model:         "Qwen3.6-35B-A3B",
+		PiModel:       "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:8000/v1",
+		ContextTokens: 65536,
+		Efforts:       []string{"none", "low", "medium", "high"},
+		DefaultEffort: "medium",
+		Engine:        EngineOMLX,
+		Family:        "qwen",
+	}
+	caps := spec.PiCapabilities()
+	if !caps.Adapter.CanDisable {
+		t.Fatal("expected oMLX PiCapabilities Adapter.CanDisable=true")
+	}
+	if off := caps.Adapter.Levels["off"]; off == nil || *off != "none" {
+		t.Fatalf("oMLX Adapter.Levels[off] = %#v, want \"none\"", off)
+	}
+	if got := caps.InvokeThinking("medium", false, true); got != "none" {
+		t.Fatalf("buffered structured InvokeThinking = %q, want \"none\"", got)
+	}
+	if got := caps.InvokeThinking("medium", true, true); got != "medium" {
+		t.Fatalf("streaming structured InvokeThinking = %q, want \"medium\"", got)
+	}
+}

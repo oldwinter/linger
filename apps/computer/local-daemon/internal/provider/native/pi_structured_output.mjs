@@ -1,6 +1,60 @@
 import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import { readFileSync } from "node:fs";
 
+const BUDGET_FIELD_RE = /^[a-z][a-z0-9_]{0,40}_budget(_tokens)?$/;
+const REASONING_BUDGET_FIELDS = [
+  "reasoning_budget_tokens",
+  "reasoning_budget",
+  "thinking_budget_tokens",
+  "thinking_budget",
+];
+const ENVELOPE_KEYS = [
+  "schema",
+  "messages",
+  "reasoning_budget_tokens",
+  "reasoning_budget",
+  "reasoning_budget_field",
+  "thinking_budget",
+  "thinking_budget_tokens",
+  "temperature",
+  "top_p",
+  "top_k",
+  "min_p",
+  "presence_penalty",
+  "repetition_penalty",
+  "max_tokens",
+  "disable_thinking",
+];
+
+function positiveTruncInt(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return undefined;
+  }
+  const truncated = Math.trunc(value);
+  return truncated > 0 ? truncated : undefined;
+}
+
+function nonNegativeTruncInt(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return undefined;
+  }
+  const truncated = Math.trunc(value);
+  return truncated >= 0 ? truncated : undefined;
+}
+
+function finiteInRange(value, minVal, maxVal, { minExclusive = false } = {}) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return undefined;
+  }
+  if (minExclusive ? value <= minVal : value < minVal) {
+    return undefined;
+  }
+  if (value > maxVal) {
+    return undefined;
+  }
+  return value;
+}
+
 const rawConfig = JSON.parse(
   readFileSync(new URL("./structured.json", import.meta.url), "utf8"),
 );
@@ -11,20 +65,48 @@ const isPlainObject =
 const isEnvelope =
   isPlainObject &&
   (Object.keys(rawConfig).length === 0 ||
-    "schema" in rawConfig ||
-    "messages" in rawConfig ||
-    "reasoning_budget_tokens" in rawConfig ||
-    "temperature" in rawConfig ||
-    "max_tokens" in rawConfig ||
-    "disable_thinking" in rawConfig);
+    ENVELOPE_KEYS.some((key) => key in rawConfig));
+const envelope = isEnvelope ? rawConfig : { schema: rawConfig };
 const {
   schema,
   messages,
-  reasoning_budget_tokens: budget,
-  temperature,
+  reasoning_budget_field: rawBudgetField,
+  temperature: rawTemperature,
+  top_p: rawTopP,
+  top_k: rawTopK,
+  min_p: rawMinP,
+  presence_penalty: rawPresencePenalty,
+  repetition_penalty: rawRepetitionPenalty,
   max_tokens: maxTokens,
   disable_thinking: disableThinking,
-} = isEnvelope ? rawConfig : { schema: rawConfig };
+} = envelope;
+
+const explicitBudgetField =
+  typeof rawBudgetField === "string" && BUDGET_FIELD_RE.test(rawBudgetField)
+    ? rawBudgetField
+    : "";
+
+let configuredBudget;
+let configuredBudgetField = explicitBudgetField || "reasoning_budget_tokens";
+for (const key of REASONING_BUDGET_FIELDS) {
+  const parsed = positiveTruncInt(envelope[key]);
+  if (parsed !== undefined) {
+    configuredBudget = parsed;
+    if (!explicitBudgetField) {
+      configuredBudgetField = key;
+    }
+    break;
+  }
+}
+
+const temperature = finiteInRange(rawTemperature, 0, 2);
+const topP = finiteInRange(rawTopP, 0, 1, { minExclusive: true });
+const topK = nonNegativeTruncInt(rawTopK);
+const minP = finiteInRange(rawMinP, 0, 1);
+const presencePenalty = finiteInRange(rawPresencePenalty, -2, 2);
+const repetitionPenalty = finiteInRange(rawRepetitionPenalty, 0, 2, {
+  minExclusive: true,
+});
 const omlxCacheStoreOff = process.env.LINGER_PI_OMLX_CACHE_STORE_OFF === "1";
 delete process.env.LINGER_PI_OMLX_CACHE_STORE_OFF;
 const omlxCacheOff = process.env.LINGER_PI_OMLX_CACHE_OFF === "1";
@@ -253,9 +335,61 @@ const FIXED_TEMPERATURE_MODEL_RE =
 
 const CLAUDE_MODEL_RE = /(?:^|[/:])claude(?:[-_.\s:]|$)/iu;
 
+function isPayloadThinkingDisabled(payload) {
+  const effort =
+    typeof payload.reasoning_effort === "string"
+      ? payload.reasoning_effort.trim().toLowerCase()
+      : "";
+  if (effort === "none" || effort === "off") {
+    return true;
+  }
+  if (payload.enable_thinking === false) {
+    return true;
+  }
+  if (
+    payload.chat_template_kwargs &&
+    typeof payload.chat_template_kwargs === "object" &&
+    !Array.isArray(payload.chat_template_kwargs) &&
+    payload.chat_template_kwargs.enable_thinking === false
+  ) {
+    return true;
+  }
+  if (
+    payload.thinking &&
+    typeof payload.thinking === "object" &&
+    !Array.isArray(payload.thinking)
+  ) {
+    const thinkingType = String(payload.thinking.type ?? "")
+      .trim()
+      .toLowerCase();
+    if (thinkingType === "disabled" || payload.thinking.budget_tokens === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasPositivePayloadBudget(payload) {
+  for (const key of REASONING_BUDGET_FIELDS) {
+    if (positiveTruncInt(payload[key]) !== undefined) {
+      return true;
+    }
+  }
+  if (
+    explicitBudgetField &&
+    positiveTruncInt(payload[explicitBudgetField]) !== undefined
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function isClaudeTemperatureBlocked(payload, payloadModel, requestedTemp) {
   if (!CLAUDE_MODEL_RE.test(payloadModel)) return false;
-  if (typeof requestedTemp === "number" && requestedTemp > 1.0) {
+  if (
+    (typeof requestedTemp === "number" && requestedTemp > 1.0) ||
+    (typeof payload.temperature === "number" && payload.temperature > 1.0)
+  ) {
     return true;
   }
   const thinkingType =
@@ -265,7 +399,10 @@ function isClaudeTemperatureBlocked(payload, payloadModel, requestedTemp) {
   if (thinkingType === "enabled" || thinkingType === "adaptive") {
     return true;
   }
-  if (typeof budget === "number" && budget > 0) {
+  if (
+    disableThinking !== true &&
+    (configuredBudget !== undefined || hasPositivePayloadBudget(payload))
+  ) {
     return true;
   }
   const effort =
@@ -449,21 +586,46 @@ export default function registerStructuredOutputExtension(pi) {
     }
     const payloadModel =
       typeof event.payload.model === "string" ? event.payload.model : "";
+    const isFixedTempModel = FIXED_TEMPERATURE_MODEL_RE.test(payloadModel);
+    const isClaudeModel = CLAUDE_MODEL_RE.test(payloadModel);
     const temperatureBlocked =
-      FIXED_TEMPERATURE_MODEL_RE.test(payloadModel) ||
+      isFixedTempModel ||
       isClaudeTemperatureBlocked(event.payload, payloadModel, temperature);
-    const allowTemperature =
-      typeof temperature === "number" &&
-      Number.isFinite(temperature) &&
-      !temperatureBlocked;
+    const allowTemperature = temperature !== undefined && !temperatureBlocked;
     const nextPayload = {
       ...event.payload,
       ...(messages ? { messages } : {}),
-      ...(budget ? { reasoning_budget_tokens: budget } : {}),
       ...(allowTemperature ? { temperature } : {}),
     };
     if (temperatureBlocked) {
       delete nextPayload.temperature;
+    }
+    if (!isFixedTempModel) {
+      if (isClaudeModel) {
+        if (
+          !temperatureBlocked &&
+          topP !== undefined &&
+          nextPayload.temperature === undefined
+        ) {
+          nextPayload.top_p = topP;
+        }
+      } else {
+        if (topP !== undefined) {
+          nextPayload.top_p = topP;
+        }
+        if (topK !== undefined) {
+          nextPayload.top_k = topK;
+        }
+        if (minP !== undefined) {
+          nextPayload.min_p = minP;
+        }
+        if (presencePenalty !== undefined) {
+          nextPayload.presence_penalty = presencePenalty;
+        }
+        if (repetitionPenalty !== undefined) {
+          nextPayload.repetition_penalty = repetitionPenalty;
+        }
+      }
     }
     // Emit only a single token-cap field (matching whichever key the provider
     // payload already uses) clamped to the minimum of all positive ceilings so
@@ -514,6 +676,44 @@ export default function registerStructuredOutputExtension(pi) {
       };
       nextPayload.enable_thinking = false;
       delete nextPayload.reasoning_effort;
+      delete nextPayload.thinking;
+      for (const key of REASONING_BUDGET_FIELDS) {
+        delete nextPayload[key];
+      }
+      if (explicitBudgetField) {
+        delete nextPayload[explicitBudgetField];
+      }
+    } else if (
+      configuredBudget !== undefined &&
+      !isPayloadThinkingDisabled(nextPayload)
+    ) {
+      // Emit a single reasoning-budget field clamped to the lowest positive
+      // budget so an existing tighter gear/caller cap is never raised and
+      // conflicting alias keys are never sent together.
+      const budgetKeys = explicitBudgetField
+        ? [explicitBudgetField, ...REASONING_BUDGET_FIELDS]
+        : REASONING_BUDGET_FIELDS;
+      let clampedBudget = configuredBudget;
+      let existingKey = "";
+      for (const key of budgetKeys) {
+        const existing = positiveTruncInt(nextPayload[key]);
+        if (existing !== undefined) {
+          if (!existingKey) {
+            existingKey = key;
+          }
+          if (existing < clampedBudget) {
+            clampedBudget = existing;
+          }
+        }
+      }
+      const targetKey =
+        explicitBudgetField || existingKey || configuredBudgetField;
+      for (const key of budgetKeys) {
+        if (key !== targetKey) {
+          delete nextPayload[key];
+        }
+      }
+      nextPayload[targetKey] = clampedBudget;
     }
     // A warm-up only needs the model to read the prompt. It starts this
     // process, so its request is the first one. The environment holds the mark

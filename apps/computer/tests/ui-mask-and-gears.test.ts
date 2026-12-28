@@ -657,6 +657,191 @@ it("applies reaction-gear thinking budgets only on local reasoning backends afte
   expect(registerThinkingBudgetGears(pi, { enabled: false })).toBe(false);
 });
 
+it("guards thinking gears against cross-alias budgets, disabled thinking, structured JSON, stale 400 attribution, QuickJS state resets, and HTTP 422", async () => {
+  const { THINKING_GEAR_REACTION_TOKENS, registerThinkingBudgetGears } =
+    await loadPiMcp();
+
+  const makeHarness = (modelSelector: string, field = "reasoning_budget") => {
+    const handlers = new Map<string, Handler[]>();
+    const pi = {
+      on(event: string, fn: Handler) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+    };
+    expect(
+      registerThinkingBudgetGears(pi, {
+        enabled: true,
+        budget: { model: modelSelector, field },
+      }),
+    ).toBe(true);
+    const emit = (event: string, payload: unknown, ctx?: unknown) => {
+      let last: unknown;
+      for (const fn of handlers.get(event) ?? []) {
+        last = fn(payload, ctx);
+      }
+      return last;
+    };
+    return { emit };
+  };
+
+  const localCtx = {
+    model: {
+      provider: "localmodels-lib-omlx-qwen36",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8000/v1",
+      id: "Qwen3.6-35B-A3B",
+      reasoning: true,
+    },
+  };
+  const cleanUiResult = {
+    toolName: "mcp__computer__ui_exec",
+    isError: false,
+    content: [
+      { type: "text", text: "window_id=1 ok" },
+      { type: "text", text: JSON.stringify({ generation: 2, receipts: [] }) },
+    ],
+  };
+
+  // 1. Cross-alias budget keys, explicit thinking-disabled controls, and
+  // structured json_schema payloads skip injection without blacklisting.
+  {
+    const { emit } = makeHarness(
+      "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    for (const skippedPayload of [
+      { reasoning_budget_tokens: 512, max_tokens: 4096 },
+      { thinking_budget: 256, max_tokens: 4096 },
+      { thinking_budget_tokens: 256, max_tokens: 4096 },
+      { reasoning_effort: "none", max_tokens: 4096 },
+      { reasoning_effort: "OFF", max_tokens: 4096 },
+      { enable_thinking: false, max_tokens: 4096 },
+      { chat_template_kwargs: { enable_thinking: false }, max_tokens: 4096 },
+      { thinking: { type: "disabled" }, max_tokens: 4096 },
+      { thinking: { type: "enabled", budget_tokens: 0 }, max_tokens: 4096 },
+      {
+        response_format: {
+          type: "json_schema",
+          json_schema: { name: "x", schema: { type: "object" } },
+        },
+        max_tokens: 4096,
+      },
+    ]) {
+      expect(
+        emit("before_provider_request", { payload: skippedPayload }, localCtx),
+      ).toBeUndefined();
+    }
+
+    // Normal reaction turn still injects cleanly after all skipped cases.
+    const injected = emit(
+      "before_provider_request",
+      { payload: { reasoning_effort: "medium", max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(injected.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+
+    // Non-injected request followed by HTTP 400 (without an intervening
+    // message_end) must NOT falsely disable the model via stale attribution.
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: { reasoning_effort: "none", max_tokens: 4096 } },
+        localCtx,
+      ),
+    ).toBeUndefined();
+    emit("after_provider_response", { status: 400, headers: {} });
+    const stillActive = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(stillActive.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+
+    // QuickJS state_reset=true returns to planning gear until next clean turn.
+    emit("tool_result", {
+      toolName: "mcp__computer__ui_exec",
+      isError: false,
+      content: [
+        { type: "text", text: "window_id=1 reset" },
+        {
+          type: "text",
+          text: JSON.stringify({
+            generation: 3,
+            state_reset: true,
+            receipts: [],
+          }),
+        },
+      ],
+    });
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ),
+    ).toBeUndefined();
+  }
+
+  // 2. HTTP 422 (FastAPI/oMLX extra_forbidden) auto-disables via
+  // after_provider_response AND via message_end structured status.
+  {
+    const { emit } = makeHarness(
+      "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+      "reasoning_budget_tokens",
+    );
+    emit("tool_result", cleanUiResult);
+    const first = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(first.reasoning_budget_tokens).toBe(THINKING_GEAR_REACTION_TOKENS);
+    emit("after_provider_response", { status: 422, headers: {} });
+    emit("message_end", {
+      message: { role: "assistant", stopReason: "error" },
+    });
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ),
+    ).toBeUndefined();
+  }
+
+  {
+    const { emit } = makeHarness(
+      "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+      "reasoning_budget_tokens",
+    );
+    emit("tool_result", cleanUiResult);
+    const first = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(first.reasoning_budget_tokens).toBe(THINKING_GEAR_REACTION_TOKENS);
+    emit("message_end", {
+      message: {
+        role: "assistant",
+        stopReason: "error",
+        errorMessage:
+          '{"detail":[{"type":"extra_forbidden","loc":["body","reasoning_budget_tokens"]}],"status":422}',
+      },
+    });
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ),
+    ).toBeUndefined();
+  }
+});
+
 it("skips keepOne masking in real Pi when post-edit fallback would trigger premature threshold auto-compaction", async () => {
   const { registerUiObservationMasking } = await loadPiMcp();
   const piModule = (await import(

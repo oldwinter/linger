@@ -1,6 +1,7 @@
 package localmodels
 
 import (
+	"math"
 	"net/http"
 	"regexp"
 	"slices"
@@ -157,41 +158,97 @@ func IsOMLXHybridGDNModel(modelID string) bool {
 	return strings.Contains(lower, "qwen3.6") || strings.Contains(lower, "qwen3_6") || strings.Contains(lower, "qwen36") || strings.Contains(lower, "gdn")
 }
 
+func omlxIntPtr(v int) *int {
+	return &v
+}
+
+func omlxFloat64Ptr(v float64) *float64 {
+	return &v
+}
+
 // OMLXFastPathProfileRequest returns a valid oMLX v0.8.5 profile creation
 // request for explicitly provisioning `<model>:fast` when desired.
 func OMLXFastPathProfileRequest(profile OMLXFamilyProfile) OMLXProfileCreateRequest {
+	settings := map[string]any{
+		"enable_thinking": false,
+	}
+	profile.FastSampling.ApplyToSettings(settings)
 	return OMLXProfileCreateRequest{
 		Name:          OMLXProfileFast,
 		DisplayName:   "Fast (No Thinking)",
 		ExposeAsModel: true,
-		Settings: map[string]any{
-			"enable_thinking": false,
-			"temperature":     profile.FastSampling.Temperature,
-			"top_p":           profile.FastSampling.TopP,
-		},
+		Settings:      settings,
 	}
 }
 
 // OMLXThinkPathProfileRequest returns a valid oMLX v0.8.5 profile creation
 // request for explicitly provisioning `<model>:think` when desired.
 func OMLXThinkPathProfileRequest(profile OMLXFamilyProfile) OMLXProfileCreateRequest {
+	settings := map[string]any{
+		"enable_thinking": true,
+	}
+	profile.ThinkSampling.ApplyToSettings(settings)
 	return OMLXProfileCreateRequest{
 		Name:          OMLXProfileThink,
 		DisplayName:   "Think (Deep Reasoning)",
 		ExposeAsModel: true,
-		Settings: map[string]any{
-			"enable_thinking": true,
-			"temperature":     profile.ThinkSampling.Temperature,
-			"top_p":           profile.ThinkSampling.TopP,
-		},
+		Settings:      settings,
 	}
 }
 
 // OMLXSamplingDefaults holds recommended sampling parameters for one oMLX
-// reasoning mode on a 24 GB Apple Silicon host.
+// reasoning mode on Apple Silicon hosts. Pointer fields are optional and
+// omitted from upstream settings maps when nil so minimal literals never emit
+// unintended zero overrides.
 type OMLXSamplingDefaults struct {
-	Temperature float64
-	TopP        float64
+	Temperature       float64
+	TopP              float64
+	TopK              *int
+	MinP              *float64
+	PresencePenalty   *float64
+	RepetitionPenalty *float64
+}
+
+// ApplyToSettings copies all finite, in-range sampling defaults onto dst.
+func (s OMLXSamplingDefaults) ApplyToSettings(dst map[string]any) {
+	if dst == nil {
+		return
+	}
+	if !math.IsNaN(s.Temperature) && !math.IsInf(s.Temperature, 0) && s.Temperature >= 0 && s.Temperature <= 2 {
+		dst["temperature"] = s.Temperature
+	}
+	if !math.IsNaN(s.TopP) && !math.IsInf(s.TopP, 0) && s.TopP > 0 && s.TopP <= 1 {
+		dst["top_p"] = s.TopP
+	}
+	if s.TopK != nil && *s.TopK >= 0 {
+		dst["top_k"] = *s.TopK
+	}
+	if s.MinP != nil && !math.IsNaN(*s.MinP) && !math.IsInf(*s.MinP, 0) && *s.MinP >= 0 && *s.MinP <= 1 {
+		dst["min_p"] = *s.MinP
+	}
+	if s.PresencePenalty != nil && !math.IsNaN(*s.PresencePenalty) && !math.IsInf(*s.PresencePenalty, 0) && *s.PresencePenalty >= -2 && *s.PresencePenalty <= 2 {
+		dst["presence_penalty"] = *s.PresencePenalty
+	}
+	if s.RepetitionPenalty != nil && !math.IsNaN(*s.RepetitionPenalty) && !math.IsInf(*s.RepetitionPenalty, 0) && *s.RepetitionPenalty > 0 && *s.RepetitionPenalty <= 2 {
+		dst["repetition_penalty"] = *s.RepetitionPenalty
+	}
+}
+
+// OMLXMergeSamplingSettings constructs a settings map seeded with defaults and
+// overlaid with explicit caller overrides without mutating overrides.
+func OMLXMergeSamplingSettings(defaults OMLXSamplingDefaults, overrides map[string]any) map[string]any {
+	out := make(map[string]any, 6+len(overrides))
+	defaults.ApplyToSettings(out)
+	for k, v := range overrides {
+		if v == nil {
+			continue
+		}
+		if f, ok := v.(float64); ok && (math.IsNaN(f) || math.IsInf(f, 0)) {
+			continue
+		}
+		out[k] = v
+	}
+	return out
 }
 
 // OMLXFamilyProfile defines 24 GB Apple Silicon tuned Pi profile parameters for
@@ -204,6 +261,30 @@ type OMLXFamilyProfile struct {
 	FastSampling          OMLXSamplingDefaults
 	ThinkSampling         OMLXSamplingDefaults
 	SupportsProfileSuffix bool
+}
+
+// SamplingForMode returns ThinkSampling when thinking is enabled and
+// FastSampling when thinking is disabled.
+func (p OMLXFamilyProfile) SamplingForMode(thinking bool) OMLXSamplingDefaults {
+	if thinking {
+		return p.ThinkSampling
+	}
+	return p.FastSampling
+}
+
+// SamplingForThinkingLevel selects deterministic non-thinking sampling for
+// "off"/"none" and thinking sampling for active reasoning levels, falling back
+// to DefaultEffort when level is empty or unrecognized.
+func (p OMLXFamilyProfile) SamplingForThinkingLevel(level string) OMLXSamplingDefaults {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "off", "none":
+		return p.FastSampling
+	case "minimal", "low", "medium", "high", "xhigh", "max":
+		return p.ThinkSampling
+	default:
+		defaultNorm := strings.ToLower(strings.TrimSpace(p.DefaultEffort))
+		return p.SamplingForMode(defaultNorm != "none" && defaultNorm != "off")
+	}
 }
 
 // DetectOMLXModelFamily resolves a canonical model family identifier from an
@@ -252,13 +333,33 @@ func ResolveOMLXProfile(modelID, explicitFamily string, contextWindow uint64) OM
 		case contextWindow >= 65536:
 			capTokens = 8192
 		}
+		fastPresence := 0.0
+		if IsOMLXHybridGDNModel(modelID) || IsOMLXA8PrefillEligibleModel(modelID, "") {
+			// Mild presence penalty curbs quantized Qwen3.5/3.6/3.8 non-thinking
+			// repetition loops while remaining gentle enough for JSON tool keys.
+			fastPresence = 0.5
+		}
 		profile = OMLXFamilyProfile{
-			Family:                "qwen",
-			MaxTokens:             capTokens,
-			Efforts:               []string{"none", "low", "medium", "high"},
-			DefaultEffort:         "medium",
-			FastSampling:          OMLXSamplingDefaults{Temperature: 0.7, TopP: 0.8},
-			ThinkSampling:         OMLXSamplingDefaults{Temperature: 0.6, TopP: 0.95},
+			Family:        "qwen",
+			MaxTokens:     capTokens,
+			Efforts:       []string{"none", "low", "medium", "high"},
+			DefaultEffort: "medium",
+			FastSampling: OMLXSamplingDefaults{
+				Temperature:       0.7,
+				TopP:              0.8,
+				TopK:              omlxIntPtr(20),
+				MinP:              omlxFloat64Ptr(0.0),
+				PresencePenalty:   omlxFloat64Ptr(fastPresence),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
+			ThinkSampling: OMLXSamplingDefaults{
+				Temperature:       0.6,
+				TopP:              0.95,
+				TopK:              omlxIntPtr(20),
+				MinP:              omlxFloat64Ptr(0.0),
+				PresencePenalty:   omlxFloat64Ptr(0.0),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
 			SupportsProfileSuffix: true,
 		}
 	case "openai":
@@ -267,12 +368,24 @@ func ResolveOMLXProfile(modelID, explicitFamily string, contextWindow uint64) OM
 			capTokens = 6144
 		}
 		profile = OMLXFamilyProfile{
-			Family:                "openai",
-			MaxTokens:             capTokens,
-			Efforts:               []string{"none", "low", "medium", "high"},
-			DefaultEffort:         "medium",
-			FastSampling:          OMLXSamplingDefaults{Temperature: 0.7, TopP: 0.9},
-			ThinkSampling:         OMLXSamplingDefaults{Temperature: 0.6, TopP: 0.95},
+			Family:        "openai",
+			MaxTokens:     capTokens,
+			Efforts:       []string{"none", "low", "medium", "high"},
+			DefaultEffort: "medium",
+			FastSampling: OMLXSamplingDefaults{
+				Temperature:       0.7,
+				TopP:              0.9,
+				TopK:              omlxIntPtr(40),
+				MinP:              omlxFloat64Ptr(0.0),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
+			ThinkSampling: OMLXSamplingDefaults{
+				Temperature:       0.6,
+				TopP:              0.95,
+				TopK:              omlxIntPtr(40),
+				MinP:              omlxFloat64Ptr(0.0),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
 			SupportsProfileSuffix: true,
 		}
 	case "gemma":
@@ -281,12 +394,24 @@ func ResolveOMLXProfile(modelID, explicitFamily string, contextWindow uint64) OM
 			capTokens = 6144
 		}
 		profile = OMLXFamilyProfile{
-			Family:                "gemma",
-			MaxTokens:             capTokens,
-			Efforts:               []string{"none", "low", "medium", "high"},
-			DefaultEffort:         "low",
-			FastSampling:          OMLXSamplingDefaults{Temperature: 0.7, TopP: 0.9},
-			ThinkSampling:         OMLXSamplingDefaults{Temperature: 0.6, TopP: 0.95},
+			Family:        "gemma",
+			MaxTokens:     capTokens,
+			Efforts:       []string{"none", "low", "medium", "high"},
+			DefaultEffort: "low",
+			FastSampling: OMLXSamplingDefaults{
+				Temperature:       1.0,
+				TopP:              0.95,
+				TopK:              omlxIntPtr(64),
+				MinP:              omlxFloat64Ptr(0.0),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
+			ThinkSampling: OMLXSamplingDefaults{
+				Temperature:       1.0,
+				TopP:              0.95,
+				TopK:              omlxIntPtr(64),
+				MinP:              omlxFloat64Ptr(0.0),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
 			SupportsProfileSuffix: true,
 		}
 	case "deepseek":
@@ -295,12 +420,105 @@ func ResolveOMLXProfile(modelID, explicitFamily string, contextWindow uint64) OM
 			capTokens = 4096
 		}
 		profile = OMLXFamilyProfile{
-			Family:                "deepseek",
-			MaxTokens:             capTokens,
-			Efforts:               []string{"none", "low", "medium", "high"},
-			DefaultEffort:         "medium",
-			FastSampling:          OMLXSamplingDefaults{Temperature: 0.6, TopP: 0.9},
-			ThinkSampling:         OMLXSamplingDefaults{Temperature: 0.6, TopP: 0.95},
+			Family:        "deepseek",
+			MaxTokens:     capTokens,
+			Efforts:       []string{"none", "low", "medium", "high"},
+			DefaultEffort: "medium",
+			FastSampling: OMLXSamplingDefaults{
+				Temperature:       0.6,
+				TopP:              0.9,
+				TopK:              omlxIntPtr(40),
+				MinP:              omlxFloat64Ptr(0.05),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
+			ThinkSampling: OMLXSamplingDefaults{
+				Temperature:       0.6,
+				TopP:              0.95,
+				TopK:              omlxIntPtr(40),
+				MinP:              omlxFloat64Ptr(0.0),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
+			SupportsProfileSuffix: true,
+		}
+	case "glm":
+		capTokens := uint64(6144)
+		switch {
+		case contextWindow > 0 && contextWindow <= 32768:
+			capTokens = 4096
+		case contextWindow >= 65536:
+			capTokens = 8192
+		}
+		profile = OMLXFamilyProfile{
+			Family:        "glm",
+			MaxTokens:     capTokens,
+			Efforts:       []string{"none", "low", "medium", "high"},
+			DefaultEffort: "medium",
+			FastSampling: OMLXSamplingDefaults{
+				Temperature:       0.7,
+				TopP:              0.9,
+				TopK:              omlxIntPtr(40),
+				MinP:              omlxFloat64Ptr(0.05),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
+			ThinkSampling: OMLXSamplingDefaults{
+				Temperature:       0.6,
+				TopP:              0.95,
+				TopK:              omlxIntPtr(40),
+				MinP:              omlxFloat64Ptr(0.0),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
+			SupportsProfileSuffix: true,
+		}
+	case "llama":
+		capTokens := uint64(4096)
+		if contextWindow >= 65536 {
+			capTokens = 6144
+		}
+		profile = OMLXFamilyProfile{
+			Family:        "llama",
+			MaxTokens:     capTokens,
+			Efforts:       []string{"none", "low", "medium", "high"},
+			DefaultEffort: "low",
+			FastSampling: OMLXSamplingDefaults{
+				Temperature:       0.6,
+				TopP:              0.9,
+				TopK:              omlxIntPtr(40),
+				MinP:              omlxFloat64Ptr(0.05),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
+			ThinkSampling: OMLXSamplingDefaults{
+				Temperature:       0.6,
+				TopP:              0.95,
+				TopK:              omlxIntPtr(40),
+				MinP:              omlxFloat64Ptr(0.0),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
+			SupportsProfileSuffix: true,
+		}
+	case "mistral":
+		capTokens := uint64(4096)
+		if contextWindow >= 65536 {
+			capTokens = 6144
+		}
+		profile = OMLXFamilyProfile{
+			Family:        "mistral",
+			MaxTokens:     capTokens,
+			Efforts:       []string{"none", "low", "medium", "high"},
+			DefaultEffort: "low",
+			FastSampling: OMLXSamplingDefaults{
+				Temperature:       0.7,
+				TopP:              0.9,
+				TopK:              omlxIntPtr(40),
+				MinP:              omlxFloat64Ptr(0.05),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
+			ThinkSampling: OMLXSamplingDefaults{
+				Temperature:       0.6,
+				TopP:              0.95,
+				TopK:              omlxIntPtr(40),
+				MinP:              omlxFloat64Ptr(0.0),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
 			SupportsProfileSuffix: true,
 		}
 	default:
@@ -309,12 +527,24 @@ func ResolveOMLXProfile(modelID, explicitFamily string, contextWindow uint64) OM
 			capTokens = 6144
 		}
 		profile = OMLXFamilyProfile{
-			Family:                family,
-			MaxTokens:             capTokens,
-			Efforts:               []string{"none", "low", "medium", "high"},
-			DefaultEffort:         "low",
-			FastSampling:          OMLXSamplingDefaults{Temperature: 0.7, TopP: 0.9},
-			ThinkSampling:         OMLXSamplingDefaults{Temperature: 0.6, TopP: 0.95},
+			Family:        family,
+			MaxTokens:     capTokens,
+			Efforts:       []string{"none", "low", "medium", "high"},
+			DefaultEffort: "low",
+			FastSampling: OMLXSamplingDefaults{
+				Temperature:       0.7,
+				TopP:              0.9,
+				TopK:              omlxIntPtr(40),
+				MinP:              omlxFloat64Ptr(0.05),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
+			ThinkSampling: OMLXSamplingDefaults{
+				Temperature:       0.6,
+				TopP:              0.95,
+				TopK:              omlxIntPtr(40),
+				MinP:              omlxFloat64Ptr(0.0),
+				RepetitionPenalty: omlxFloat64Ptr(1.0),
+			},
 			SupportsProfileSuffix: true,
 		}
 	}

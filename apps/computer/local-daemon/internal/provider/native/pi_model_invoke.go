@@ -76,7 +76,13 @@ type PiRequestOptions struct {
 	Schema                json.RawMessage     `json:"schema,omitempty"`
 	Messages              []map[string]string `json:"messages,omitempty"`
 	ReasoningBudgetTokens int                 `json:"reasoning_budget_tokens,omitempty"`
+	ReasoningBudgetField  string              `json:"reasoning_budget_field,omitempty"`
 	Temperature           *float64            `json:"temperature,omitempty"`
+	TopP                  *float64            `json:"top_p,omitempty"`
+	TopK                  *int                `json:"top_k,omitempty"`
+	MinP                  *float64            `json:"min_p,omitempty"`
+	PresencePenalty       *float64            `json:"presence_penalty,omitempty"`
+	RepetitionPenalty     *float64            `json:"repetition_penalty,omitempty"`
 	MaxTokens             int                 `json:"max_tokens,omitempty"`
 	DisableThinking       bool                `json:"disable_thinking,omitempty"`
 }
@@ -88,6 +94,11 @@ func (o PiRequestOptions) NeedsExtension() bool {
 		len(o.Messages) > 0 ||
 		o.ReasoningBudgetTokens > 0 ||
 		o.Temperature != nil ||
+		o.TopP != nil ||
+		o.TopK != nil ||
+		o.MinP != nil ||
+		o.PresencePenalty != nil ||
+		o.RepetitionPenalty != nil ||
 		o.MaxTokens > 0 ||
 		o.DisableThinking
 }

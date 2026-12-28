@@ -62,35 +62,67 @@ export const PI_MIN_COMPACTION_KEEP_RECENT_TOKENS = 1_024;
 export const PI_MAX_COMPACTION_KEEP_RECENT_TOKENS = 20_000;
 export const LOCAL_PI_SOFT_COMPACTION_MIN_WINDOW = 16 * 1024;
 export const LOCAL_PI_SOFT_COMPACTION_MAX_WINDOW = 64 * 1024;
+export const LOCAL_PI_128K_WINDOW = 128 * 1024;
 export const LOCAL_PI_32K_WINDOW = 32 * 1024;
 export const LOCAL_PI_32K_SOFT_TRIGGER_TOKENS = 20 * 1024;
 export const LOCAL_PI_64K_SOFT_TRIGGER_TOKENS = 24 * 1024;
+export const LOCAL_PI_128K_SOFT_TRIGGER_TOKENS = 32 * 1024;
 export const LOCAL_PI_SOFT_MAX_KEEP_RECENT_TOKENS = 6_144;
+export const LOCAL_PI_HIGH_MAX_KEEP_RECENT_TOKENS = 8_192;
+
+const EXTGW_MAGPIE_PREFIX = "extgw-magpie/";
+
+const EXTGW_MAGPIE_LOCAL_BACKEND_PREFIXES = [
+  "omlx/",
+  "o-mlx/",
+  "omlx-server/",
+  "omlx-serve/",
+  "mlx/",
+  "mlx-lm/",
+  "mlx-serve/",
+  "ollama/",
+  "lmstudio/",
+  "lm-studio/",
+  "local-llama/",
+  "llama.cpp/",
+  "llamacpp/",
+] as const;
 
 const LOCAL_PI_MODEL_PREFIXES = [
   "localmodels-lib-",
   "localmodels-library/",
   "local-llama/",
   "omlx/",
+  "omlx-",
+  "o-mlx/",
+  "o-mlx-",
   "mlx/",
+  "mlx-",
 ] as const;
 
 /**
  * Reports whether modelId names a managed local inference model (llama.cpp,
- * oMLX, MLX, or local library alias) that uses 24 GB Apple Silicon soft
- * compaction triggers in the 32K-64K window band.
+ * oMLX, MLX, local library alias, or a local backend wrapped behind
+ * extgw-magpie/) matching Go's IsLocalPiCompactionModel.
  */
 export function isLocalPiModelId(modelId: string): boolean {
   const lower = modelId.trim().toLowerCase();
-  if (!lower) return false;
+  if (!lower || lower.startsWith("localmodels-byok")) return false;
+  if (lower.startsWith(EXTGW_MAGPIE_PREFIX)) {
+    const inner = lower.slice(EXTGW_MAGPIE_PREFIX.length);
+    return EXTGW_MAGPIE_LOCAL_BACKEND_PREFIXES.some((prefix) =>
+      inner.startsWith(prefix),
+    );
+  }
   return LOCAL_PI_MODEL_PREFIXES.some((prefix) => lower.startsWith(prefix));
 }
 
 /**
  * Computes Pi compaction thresholds matching Go's PiCompactionThresholdsForModel.
- * For 32K-64K local models, triggers gentle rolling compaction at 20K-24K
- * tokens before hitting KV/prefill latency walls on 24 GB Macs, while leaving
- * <=16K, >64K, and cloud frontier model thresholds unchanged.
+ * For local models above 16K context, ramps rolling compaction smoothly from
+ * 20K at 32K -> 24K at 64K -> 28K at 96K -> 32K cap at >=128K to avoid KV
+ * cache spikes and prefill cliffs on 24 GB unified memory, while leaving
+ * <=16K and cloud/BYOK frontier model thresholds unchanged.
  */
 export function computePiCompactionThresholds(
   contextWindow: number,
@@ -104,11 +136,7 @@ export function computePiCompactionThresholds(
     options?.localModel ??
     (options?.modelId ? isLocalPiModelId(options.modelId) : false);
 
-  if (
-    isLocal &&
-    windowTokens > LOCAL_PI_SOFT_COMPACTION_MIN_WINDOW &&
-    windowTokens <= LOCAL_PI_SOFT_COMPACTION_MAX_WINDOW
-  ) {
+  if (isLocal && windowTokens > LOCAL_PI_SOFT_COMPACTION_MIN_WINDOW) {
     let softTrigger: number;
     if (windowTokens <= LOCAL_PI_32K_WINDOW) {
       softTrigger = Math.min(
@@ -118,7 +146,7 @@ export function computePiCompactionThresholds(
           windowTokens - PI_MIN_COMPACTION_RESERVE_TOKENS,
         ),
       );
-    } else {
+    } else if (windowTokens <= LOCAL_PI_SOFT_COMPACTION_MAX_WINDOW) {
       const span = LOCAL_PI_SOFT_COMPACTION_MAX_WINDOW - LOCAL_PI_32K_WINDOW;
       const triggerDelta =
         LOCAL_PI_64K_SOFT_TRIGGER_TOKENS - LOCAL_PI_32K_SOFT_TRIGGER_TOKENS;
@@ -127,6 +155,19 @@ export function computePiCompactionThresholds(
         Math.trunc(
           ((windowTokens - LOCAL_PI_32K_WINDOW) * triggerDelta) / span,
         );
+    } else if (windowTokens < LOCAL_PI_128K_WINDOW) {
+      const span = LOCAL_PI_128K_WINDOW - LOCAL_PI_SOFT_COMPACTION_MAX_WINDOW;
+      const triggerDelta =
+        LOCAL_PI_128K_SOFT_TRIGGER_TOKENS - LOCAL_PI_64K_SOFT_TRIGGER_TOKENS;
+      softTrigger =
+        LOCAL_PI_64K_SOFT_TRIGGER_TOKENS +
+        Math.trunc(
+          ((windowTokens - LOCAL_PI_SOFT_COMPACTION_MAX_WINDOW) *
+            triggerDelta) /
+            span,
+        );
+    } else {
+      softTrigger = LOCAL_PI_128K_SOFT_TRIGGER_TOKENS;
     }
     let reserveTokens = windowTokens - softTrigger;
     if (reserveTokens < PI_MIN_COMPACTION_RESERVE_TOKENS) {
@@ -136,14 +177,24 @@ export function computePiCompactionThresholds(
       );
     }
     const headroom = Math.max(0, windowTokens - reserveTokens);
-    const keepRecentTokens = Math.min(
-      Math.max(
-        Math.trunc(windowTokens / 8),
-        PI_MIN_COMPACTION_KEEP_RECENT_TOKENS,
-      ),
-      LOCAL_PI_SOFT_MAX_KEEP_RECENT_TOKENS,
-      Math.trunc(headroom / 2),
-    );
+    const keepRecentTokens =
+      windowTokens <= LOCAL_PI_SOFT_COMPACTION_MAX_WINDOW
+        ? Math.min(
+            Math.max(
+              Math.trunc(windowTokens / 8),
+              PI_MIN_COMPACTION_KEEP_RECENT_TOKENS,
+            ),
+            LOCAL_PI_SOFT_MAX_KEEP_RECENT_TOKENS,
+            Math.trunc(headroom / 2),
+          )
+        : Math.min(
+            Math.max(
+              Math.trunc(headroom / 4),
+              PI_MIN_COMPACTION_KEEP_RECENT_TOKENS,
+            ),
+            LOCAL_PI_HIGH_MAX_KEEP_RECENT_TOKENS,
+            Math.trunc(headroom / 2),
+          );
     return { reserveTokens, keepRecentTokens };
   }
 
@@ -167,12 +218,18 @@ export function computePiCompactionThresholds(
   return { reserveTokens, keepRecentTokens };
 }
 
-// Electron and host-shell Node flags must never leak into the bundled Pi CLI
-// or its bundled node executable.
+// Electron, host-shell Node flags, and daemon-owned Pi warmup/runtime env vars
+// must never leak from ambient host environments into the bundled Pi CLI or
+// its bundled node executable.
 const STRIPPED_ENV_KEYS = new Set([
   "electron_run_as_node",
   "node_path",
   "node_options",
+  "linger_tools_node_path",
+  "linger_pi_prefix_warmup",
+  "linger_pi_omlx_warmup",
+  "linger_pi_warmup_read_only",
+  "linger_pi_ui_budget",
 ]);
 
 function defaultIsRegularFile(filePath: string): boolean {
@@ -295,8 +352,9 @@ export class BundledPiPrewarmer implements BundledPiPrewarmHost {
     } catch {
       resolvedToolsNode = undefined;
     }
-    if (resolvedToolsNode?.trim()) {
-      childEnv.LINGER_TOOLS_NODE_PATH = resolvedToolsNode.trim();
+    const trimmedToolsNode = resolvedToolsNode?.trim();
+    if (trimmedToolsNode && platformPath.isAbsolute(trimmedToolsNode)) {
+      childEnv.LINGER_TOOLS_NODE_PATH = trimmedToolsNode;
     }
     let child: BundledPiChild;
     try {

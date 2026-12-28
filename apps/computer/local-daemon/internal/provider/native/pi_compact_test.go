@@ -1265,18 +1265,31 @@ func TestPiCompactionThresholdsForModel24GBLocalSoftWindow(t *testing.T) {
 		wantKeep      int
 		wantTrigger   int
 	}{
+		// Local 16K stays on standard curve.
+		{modelID: "local-llama/qwen3.5-4b", contextWindow: 16384, wantReserve: 6144, wantKeep: 2048, wantTrigger: 10240},
 		// Local 32K triggers gently at 20K (reserve 12K, keep 4K).
 		{modelID: "localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e", contextWindow: 32768, wantReserve: 12288, wantKeep: 4096, wantTrigger: 20480},
 		// Local 48K interpolates smoothly to 22K trigger.
 		{modelID: "localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e", contextWindow: 49152, wantReserve: 26624, wantKeep: 6144, wantTrigger: 22528},
 		// Local 64K triggers gently at 24K instead of 48K (reserve 40K, keep 6K).
 		{modelID: "localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e", contextWindow: 65536, wantReserve: 40960, wantKeep: 6144, wantTrigger: 24576},
-		// Local 16K and 128K stay on standard curve.
-		{modelID: "local-llama/qwen3.5-4b", contextWindow: 16384, wantReserve: 6144, wantKeep: 2048, wantTrigger: 10240},
-		{modelID: "localmodels-lib-omlx-gpt-oss/gpt-oss-20b", contextWindow: 131072, wantReserve: 16384, wantKeep: 16384, wantTrigger: 114688},
-		// Cloud models remain completely unchanged across all windows.
+		// Local 64K+1 stays continuous with zero cliff jump.
+		{modelID: "localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e", contextWindow: 65537, wantReserve: 40961, wantKeep: 6144, wantTrigger: 24576},
+		// Local 96K ramps smoothly to 28K trigger (keep 7K) instead of jumping to 80K.
+		{modelID: "localmodels-lib-omlx-qwen36-35b/Qwen3.6-35B-A3B", contextWindow: 98304, wantReserve: 69632, wantKeep: 7168, wantTrigger: 28672},
+		// Local 128K caps cleanly at 32K trigger (keep 8K) instead of 114.7K cliff.
+		{modelID: "localmodels-lib-omlx-gpt-oss/gpt-oss-20b", contextWindow: 131072, wantReserve: 98304, wantKeep: 8192, wantTrigger: 32768},
+		// Local 256K keeps the 32K KV-budget cap (keep 8K).
+		{modelID: "localmodels-lib-omlx-qwen36-35b/Qwen3.6-35B-A3B", contextWindow: 262144, wantReserve: 229376, wantKeep: 8192, wantTrigger: 32768},
+		// Local backend behind extgw-magpie also receives the >64K KV-budget cap.
+		{modelID: "extgw-magpie/omlx/qwen3.6-35b", contextWindow: 131072, wantReserve: 98304, wantKeep: 8192, wantTrigger: 32768},
+		// Cloud and BYOK models remain completely unchanged across all windows.
 		{modelID: "anthropic/claude-sonnet", contextWindow: 65536, wantReserve: 16384, wantKeep: 8192, wantTrigger: 49152},
+		{modelID: "anthropic/claude-sonnet", contextWindow: 131072, wantReserve: 16384, wantKeep: 16384, wantTrigger: 114688},
+		{modelID: "localmodels-byok/gpt-5.4", contextWindow: 131072, wantReserve: 16384, wantKeep: 16384, wantTrigger: 114688},
+		{modelID: "extgw-magpie/anthropic/claude-sonnet", contextWindow: 131072, wantReserve: 16384, wantKeep: 16384, wantTrigger: 114688},
 		{modelID: "openrouter/anthropic/claude-sonnet", contextWindow: 200000, wantReserve: 16384, wantKeep: 20000, wantTrigger: 183616},
+		{modelID: "anthropic/claude-opus-4-6", contextWindow: 262144, wantReserve: 16384, wantKeep: 20000, wantTrigger: 245760},
 	}
 	for _, tc := range cases {
 		gotReserve, gotKeep := PiCompactionThresholdsForModel(tc.modelID, tc.contextWindow)
@@ -1287,6 +1300,37 @@ func TestPiCompactionThresholdsForModel24GBLocalSoftWindow(t *testing.T) {
 		if trigger := tc.contextWindow - gotReserve; trigger != tc.wantTrigger {
 			t.Fatalf("trigger for (%q, %d) = %d, want %d", tc.modelID, tc.contextWindow, trigger, tc.wantTrigger)
 		}
+	}
+
+	// Monotonicity and continuity sweep: local trigger must never decrease and
+	// must never exceed 32K across 16K..1M windows, while edge inputs <=0 stay 0.
+	if r, k := PiCompactionThresholdsForModel("localmodels-lib-omlx-qwen35/Qwen3.5-9B", 0); r != 0 || k != 0 {
+		t.Fatalf("contextWindow=0 -> (%d, %d), want (0, 0)", r, k)
+	}
+	if r, k := PiCompactionThresholdsForModel("localmodels-lib-omlx-qwen35/Qwen3.5-9B", -4096); r != 0 || k != 0 {
+		t.Fatalf("contextWindow=-4096 -> (%d, %d), want (0, 0)", r, k)
+	}
+	const localModel = "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B"
+	windows := []int{16384, 16385, 24576, 32768, 32769, 49152, 65536, 65537, 81920, 98304, 114688, 131072, 196608, 262144, 1048576}
+	prevTrigger := 0
+	prevKeep := 0
+	for _, w := range windows {
+		res, keep := PiCompactionThresholdsForModel(localModel, w)
+		trigger := w - res
+		if trigger < prevTrigger {
+			t.Fatalf("non-monotonic trigger at %d: %d < %d", w, trigger, prevTrigger)
+		}
+		if keep < prevKeep {
+			t.Fatalf("non-monotonic keepRecentTokens at %d: %d < %d", w, keep, prevKeep)
+		}
+		if trigger > 32768 {
+			t.Fatalf("local trigger at %d exceeded 32K cap: %d", w, trigger)
+		}
+		if keep > trigger/2 {
+			t.Fatalf("keepRecentTokens %d exceeds half trigger %d at window %d", keep, trigger, w)
+		}
+		prevTrigger = trigger
+		prevKeep = keep
 	}
 }
 
