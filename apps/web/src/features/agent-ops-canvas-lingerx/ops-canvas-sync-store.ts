@@ -497,14 +497,22 @@ export class OpsCanvasTenantSyncStore {
   private evictTimer: ReturnType<typeof setTimeout> | null = null;
   private isInternalCacheWrite = false;
   private lastObservedRawSnapshot: OpsCanvasSnapshotResponse | null = null;
-  private staleReadSnapshots = new WeakSet<OpsCanvasSnapshotResponse>();
 
   private version = 0;
   private listeners = new Set<() => void>();
 
   private opSeq = 0;
   private writeEpoch = 0;
-  private activeReadCount = 0;
+  // Pillar 1 (R8-01, R8-02, R8-03, R8-04): Explicit monotonic full-GET fetchEpoch
+  // counters (100% independent of JS object identity / TanStack structuralSharing).
+  private fetchSeq = 0;
+  private latestActiveFetchEpoch = 0;
+  private activeAuthoritativeFetchCount = 0;
+  private activeFetchSettledResolvers: Array<() => void> = [];
+  private requiredResyncFetchEpoch = 0;
+  private evictionFetchEpoch = 0;
+  private cacheEvictedAwaitingAuthoritativeGet = false;
+  private pendingResumeAfterAuthoritativeCommit = false;
   private lastConfirmedLayout: OpsCanvasSnapshotResponse["layout"] | null =
     null;
 
@@ -550,10 +558,14 @@ export class OpsCanvasTenantSyncStore {
   private putInFlight = false;
   private resyncInFlight = false;
   private resyncBlockedByFailure = false;
+  private resyncFailedAtMs = 0;
   private pendingPutResumeOnFreshSnapshot = false;
+  private pendingNonLayoutRefresh = false;
   private inFlightOpId = 0;
   private pendingPut = false;
-  private pendingResyncAfterWrite = false;
+  // Pillar 3 (R8-05, R8-06): Sequence-based layout-critical resync demand
+  private resyncRequestedSeq = 0;
+  private resyncServicedSeq = 0;
   private lastPutContext: PendingLayoutPutContext | null = null;
   private lastConfirmedSnapshot: OpsCanvasSnapshotResponse | null = null;
 
@@ -604,6 +616,9 @@ export class OpsCanvasTenantSyncStore {
     this.tenantId = tenantId;
     this.onIdleEvict = onIdleEvict;
     this.attachQueryCacheObserver();
+    // R8-07: Structural safeguard — any store created without subscribers
+    // arms deferred idle eviction immediately so it can NEVER leak a QueryCache listener.
+    this.scheduleIdleEvictionIfIdle();
   }
 
   private attachQueryCacheObserver(): void {
@@ -611,24 +626,59 @@ export class OpsCanvasTenantSyncStore {
     this.unsubscribeQueryCache = this.queryClient
       .getQueryCache()
       .subscribe((event) => {
+        if (!isMatchingSnapshotKey(event.query.queryKey, this.tenantId)) {
+          return;
+        }
+        // R8-04: Track query cache eviction explicitly so rollback-created
+        // cache entries can NEVER resume suspended writes or promotions without
+        // a genuine authoritative full-snapshot GET completing after eviction.
+        if (event.type === "removed") {
+          if (
+            this.putInFlight ||
+            this.pendingPut ||
+            this.hasAnyActiveMembershipTransition() ||
+            this.suspendedFallbackPromotions.length > 0
+          ) {
+            this.markCacheEvicted();
+          }
+          return;
+        }
         if (this.isInternalCacheWrite) return;
-        if (
-          event.type !== "updated" ||
-          event.action.type !== "success" ||
-          !isMatchingSnapshotKey(event.query.queryKey, this.tenantId)
-        ) {
+        if (event.type !== "updated" || event.action.type !== "success") {
           return;
         }
         const data = event.query.state.data as
           | OpsCanvasSnapshotResponse
           | undefined;
         if (!data || typeof data !== "object") return;
-        const allowClearResyncFailure = !this.staleReadSnapshots.has(data);
-        this.reconcileWithRemoteSnapshot(data, { allowClearResyncFailure });
-        this.resumeSuspendedMemberTransitions();
-        this.resumeSuspendedFallbackPromotions();
+        // Pillar 1 (R8-01, R8-02, R8-03, R8-04): Generic QueryCache `updated`
+        // events (e.g. manual `setQueryData`, partial PATCH/pause/wire updates,
+        // or TanStack structuralSharing commits) NEVER clear resyncBlockedByFailure,
+        // NEVER clear cacheEvictedAwaitingAuthoritativeGet, and NEVER infer
+        // authoritative server deletion of optimistically hidden zones.
+        this.reconcileWithRemoteSnapshot(data, {
+          allowClearResyncFailure: false,
+          authoritativeFullSnapshot: false,
+        });
+        if (!this.cacheEvictedAwaitingAuthoritativeGet) {
+          this.resumeSuspendedMemberTransitions();
+          this.resumeSuspendedFallbackPromotions();
+        }
+        if (this.pendingResumeAfterAuthoritativeCommit) {
+          this.pendingResumeAfterAuthoritativeCommit = false;
+          this.resumeSuspendedMemberTransitions();
+          this.resumeSuspendedFallbackPromotions();
+        }
         this.resumePendingPutAfterFreshSnapshot();
       });
+  }
+
+  private markCacheEvicted(): void {
+    this.cacheEvictedAwaitingAuthoritativeGet = true;
+    this.evictionFetchEpoch = Math.max(
+      this.evictionFetchEpoch,
+      this.fetchSeq + 1,
+    );
   }
 
   private setCacheInternally(
@@ -655,7 +705,7 @@ export class OpsCanvasTenantSyncStore {
   /**
    * Applies a local optimistic cache mutation or optimistic error rollback
    * without triggering authoritative remote snapshot reconciliation (R7-04,
-   * R7-06, R7-07).
+   * R7-06, R7-07, R8-07).
    */
   applyLocalCachePatch(
     queryClient: QueryClient,
@@ -664,6 +714,7 @@ export class OpsCanvasTenantSyncStore {
     ) => OpsCanvasSnapshotResponse | undefined,
   ): void {
     this.setCacheInternally(queryClient, updater);
+    this.scheduleIdleEvictionIfIdle();
   }
 
   cancelPendingEviction(): void {
@@ -732,26 +783,88 @@ export class OpsCanvasTenantSyncStore {
     return this.pendingPut;
   }
 
-  beginSnapshotRead(): number {
-    this.cancelPendingEviction();
-    this.activeReadCount += 1;
-    return this.writeEpoch;
+  hasPendingResync(): boolean {
+    return this.resyncRequestedSeq > this.resyncServicedSeq;
   }
 
-  endSnapshotRead(): void {
-    if (this.activeReadCount > 0) {
-      this.activeReadCount -= 1;
+  isBlockedByResyncFailure(): boolean {
+    return this.resyncBlockedByFailure;
+  }
+
+  /**
+   * Pillar 1 (R8-01, R8-02, R8-03, R8-04): Explicit full-snapshot GET lifecycle
+   * hook returning a monotonic integer `fetchEpoch` and current `writeEpoch`.
+   */
+  beginAuthoritativeSnapshotFetch(): {
+    readonly fetchEpoch: number;
+    readonly writeEpoch: number;
+  } {
+    this.cancelPendingEviction();
+    this.fetchSeq += 1;
+    const fetchEpoch = this.fetchSeq;
+    this.latestActiveFetchEpoch = Math.max(
+      this.latestActiveFetchEpoch,
+      fetchEpoch,
+    );
+    this.activeAuthoritativeFetchCount += 1;
+    return { fetchEpoch, writeEpoch: this.writeEpoch };
+  }
+
+  failAuthoritativeSnapshotFetch(fetchEpoch: number): void {
+    if (
+      this.hasPendingResync() &&
+      fetchEpoch >= this.requiredResyncFetchEpoch &&
+      !this.resyncInFlight
+    ) {
+      this.resyncBlockedByFailure = true;
+      this.resyncFailedAtMs = Date.now();
+      this.requiredResyncFetchEpoch = Math.max(
+        this.requiredResyncFetchEpoch,
+        this.fetchSeq + 1,
+      );
+    }
+  }
+
+  endAuthoritativeSnapshotFetch(): void {
+    if (this.activeAuthoritativeFetchCount > 0) {
+      this.activeAuthoritativeFetchCount -= 1;
+    }
+    if (this.activeFetchSettledResolvers.length > 0) {
+      const waiters = this.activeFetchSettledResolvers.splice(
+        0,
+        this.activeFetchSettledResolvers.length,
+      );
+      queueMicrotask(() => {
+        for (const resolve of waiters) resolve();
+      });
     }
     this.scheduleIdleEvictionIfIdle();
   }
 
+  beginSnapshotRead(): number {
+    return this.beginAuthoritativeSnapshotFetch().writeEpoch;
+  }
+
+  endSnapshotRead(): void {
+    this.endAuthoritativeSnapshotFetch();
+  }
+
   markPendingResync(): void {
     this.cancelPendingEviction();
-    this.pendingResyncAfterWrite = true;
+    this.resyncRequestedSeq += 1;
+    this.requiredResyncFetchEpoch = Math.max(
+      this.requiredResyncFetchEpoch,
+      this.fetchSeq + 1,
+    );
+  }
+
+  markPendingNonLayoutRefresh(): void {
+    this.cancelPendingEviction();
+    this.pendingNonLayoutRefresh = true;
   }
 
   clearPendingResync(): void {
-    this.pendingResyncAfterWrite = false;
+    this.resyncServicedSeq = this.resyncRequestedSeq;
   }
 
   /**
@@ -872,12 +985,13 @@ export class OpsCanvasTenantSyncStore {
   private isCompletelyIdle(): boolean {
     return (
       this.listeners.size === 0 &&
-      this.activeReadCount === 0 &&
+      this.activeAuthoritativeFetchCount === 0 &&
       !this.putInFlight &&
       !this.resyncInFlight &&
       !this.resyncBlockedByFailure &&
       !this.pendingPut &&
-      !this.pendingResyncAfterWrite &&
+      !this.hasPendingResync() &&
+      !this.pendingNonLayoutRefresh &&
       !this.hasUnconfirmedLayoutDeltas() &&
       !this.hasAnyActiveMembershipTransition() &&
       this.suspendedFallbackPromotions.length === 0 &&
@@ -1064,31 +1178,39 @@ export class OpsCanvasTenantSyncStore {
   }
 
   /**
-   * Reconciles a newly fetched snapshot against our write epoch and confirmed
-   * baselines (P1-06, R4-02, F01-F03, F14, R7-04, R7-07).
+   * Pillar 1 (R8-01, R8-02, R8-03, R8-04): Explicit full-snapshot GET
+   * ingestion keyed by monotonic integer `fetchEpoch` (100% immune to TanStack
+   * Query `structuralSharing` object reallocation and partial `setQueryData`
+   * mutations).
    */
-  reconcileIncomingSnapshot(
+  ingestAuthoritativeSnapshot(
     raw: OpsCanvasSnapshotResponse,
-    readStartEpoch?: number,
+    tokens: { readonly fetchEpoch: number; readonly writeEpoch: number },
   ): OpsCanvasSnapshotResponse {
     const normalized = normalizeOpsCanvasSnapshot(raw);
+    const isFreshForResync = tokens.fetchEpoch >= this.requiredResyncFetchEpoch;
+    const isFreshAfterEviction = tokens.fetchEpoch >= this.evictionFetchEpoch;
 
-    if (
-      readStartEpoch !== undefined &&
-      readStartEpoch < this.writeEpoch &&
-      this.lastConfirmedLayout
-    ) {
+    // R8-04: ONLY a genuine authoritative full-snapshot GET started after
+    // eviction may clear cacheEvictedAwaitingAuthoritativeGet.
+    if (this.cacheEvictedAwaitingAuthoritativeGet && isFreshAfterEviction) {
+      this.cacheEvictedAwaitingAuthoritativeGet = false;
+      this.pendingResumeAfterAuthoritativeCommit = true;
+    }
+
+    if (tokens.writeEpoch < this.writeEpoch && this.lastConfirmedLayout) {
       const preservedLayoutSnapshot: OpsCanvasSnapshotResponse = {
         ...normalized,
         layout: this.lastConfirmedLayout,
       };
-      this.staleReadSnapshots.add(preservedLayoutSnapshot);
-      // Even when a pre-write GET's layout is superseded by a newer writeEpoch,
-      // authoritative server zone deletions must still invalidate held ops (R7-07).
+      // R7-07 & R8-03: Even when an older GET's layout is superseded by a newer
+      // writeEpoch, a complete server snapshot omitting a zone still proves
+      // authoritative server deletion (while NEVER clearing resyncBlockedByFailure
+      // because fetchEpoch < requiredResyncFetchEpoch — R8-02).
       this.observeAuthoritativeZoneState(
         safeActiveZones(normalized.zones),
         new Map(),
-        { observeFrameRemovals: false },
+        { authoritativeFullSnapshot: true, observeFrameRemovals: false },
       );
       return preservedLayoutSnapshot;
     }
@@ -1107,31 +1229,75 @@ export class OpsCanvasTenantSyncStore {
           }
         : normalized;
 
+    if (isFreshForResync) {
+      this.resyncServicedSeq = Math.max(
+        this.resyncServicedSeq,
+        this.resyncRequestedSeq,
+      );
+    }
+
     this.reconcileWithRemoteSnapshot(withPreciseVp, {
-      allowClearResyncFailure: true,
+      allowClearResyncFailure: isFreshForResync,
+      authoritativeFullSnapshot: true,
     });
     return withPreciseVp;
   }
 
   /**
-   * Invariant A (R7-06, R7-07): Updates active zone membership observers and
-   * held optimistic lifecycle entries strictly from an authoritative server
-   * snapshot (NEVER invoked by local optimistic cache mutations).
+   * Convenience wrapper used by store tests & direct callers: reconciles an
+   * incoming full snapshot using a fresh synthetic fetchEpoch when none is provided.
+   */
+  reconcileIncomingSnapshot(
+    raw: OpsCanvasSnapshotResponse,
+    readStartEpoch?: number,
+  ): OpsCanvasSnapshotResponse {
+    const syntheticFetchEpoch =
+      readStartEpoch !== undefined && readStartEpoch < this.writeEpoch
+        ? 0
+        : Math.max(
+            this.fetchSeq + 1,
+            this.requiredResyncFetchEpoch,
+            this.evictionFetchEpoch,
+          );
+    if (syntheticFetchEpoch > this.fetchSeq) {
+      this.fetchSeq = syntheticFetchEpoch;
+    }
+    return this.ingestAuthoritativeSnapshot(raw, {
+      fetchEpoch: syntheticFetchEpoch,
+      writeEpoch: readStartEpoch ?? this.writeEpoch,
+    });
+  }
+
+  /**
+   * Invariant A (R7-06, R7-07, R8-03): Updates active zone membership observers
+   * and held optimistic lifecycle entries.
+   * - `authoritativeFullSnapshot === true` (complete snapshot GET ONLY):
+   *   omitting a zone unconditionally proves server deletion (`step.zoneDeleted`
+   *   and `held.authoritativelyDeleted`) regardless of concurrent optimistic hiding.
+   * - `authoritativeFullSnapshot === false` (partial cache mutations / direct
+   *   `setQueryData`): NEVER marks optimistically hidden zones as server-deleted,
+   *   preventing unrelated Beta PATCH / zone pause from killing optimistic Alpha!
    */
   private observeAuthoritativeZoneState(
     liveZones: readonly OpsCanvasProjectZone[],
     remoteGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>,
-    options: { readonly observeFrameRemovals: boolean },
+    options: {
+      readonly authoritativeFullSnapshot: boolean;
+      readonly observeFrameRemovals: boolean;
+    },
   ): void {
     const liveZoneById = new Map<string, OpsCanvasProjectZone>();
     for (const z of liveZones) liveZoneById.set(z.zoneId, z);
 
-    // F03 & R7-07: An authoritative snapshot omitting a zone ALWAYS proves
-    // server deletion regardless of any concurrent local optimistic hide.
     for (const step of this.activeZoneSteps.values()) {
       const liveZone = liveZoneById.get(step.zoneId);
       if (!liveZone) {
-        step.zoneDeleted = true;
+        if (
+          options.authoritativeFullSnapshot ||
+          !this.optimisticLifecycleHiddenZones.has(step.zoneId)
+        ) {
+          step.zoneDeleted = true;
+        }
         continue;
       }
       const actualPresent = isMemberInZone(liveZone, step.member);
@@ -1143,8 +1309,6 @@ export class OpsCanvasTenantSyncStore {
       }
     }
 
-    // R6-06, R7-06 & R7-07: Track authoritative zone presence & explicit
-    // PRESENT vs ABSENT frame state for held optimistic lifecycle entries.
     if (this.optimisticLifecycleHiddenZones.size > 0) {
       for (const [
         zoneId,
@@ -1152,8 +1316,13 @@ export class OpsCanvasTenantSyncStore {
       ] of this.optimisticLifecycleHiddenZones.entries()) {
         const liveZone = liveZoneById.get(zoneId);
         if (!liveZone) {
-          held.authoritativelyDeleted = true;
-          held.frame = { kind: "absent" };
+          // R8-03: Only a complete authoritative GET omitting an optimistically
+          // hidden zone proves server deletion; partial PATCH/pause writes leave
+          // the optimistic hide untouched!
+          if (options.authoritativeFullSnapshot) {
+            held.authoritativelyDeleted = true;
+            held.frame = { kind: "absent" };
+          }
           continue;
         }
         held.authoritativelyDeleted = false;
@@ -1172,8 +1341,8 @@ export class OpsCanvasTenantSyncStore {
             held.frame = { kind: "present", value: remoteGroup };
           }
         } else {
-          // R7-06: Authoritative snapshot keeps the zone active while omitting
-          // saved frame geometry -> explicitly transition held frame to ABSENT!
+          // R7-06: Snapshot keeps the zone active while explicitly omitting
+          // saved frame geometry -> transition held frame to ABSENT!
           held.frame = { kind: "absent" };
         }
       }
@@ -1184,6 +1353,7 @@ export class OpsCanvasTenantSyncStore {
     snapshot: OpsCanvasSnapshotResponse,
     options?: {
       readonly allowClearResyncFailure?: boolean;
+      readonly authoritativeFullSnapshot?: boolean;
       readonly observeZones?: boolean;
     },
   ): void {
@@ -1216,6 +1386,7 @@ export class OpsCanvasTenantSyncStore {
 
     if (options?.observeZones !== false) {
       this.observeAuthoritativeZoneState(liveZones, remoteGroupById, {
+        authoritativeFullSnapshot: options?.authoritativeFullSnapshot === true,
         observeFrameRemovals: true,
       });
     }
@@ -1238,15 +1409,20 @@ export class OpsCanvasTenantSyncStore {
           : normalized;
     }
 
-    // R7-04: ONLY a fresh authoritative remote snapshot completion may clear
-    // the failed-resync protection guard!
+    // Pillar 1 (R8-01, R8-02): ONLY an explicit full-snapshot GET with
+    // fetchEpoch >= requiredResyncFetchEpoch (`allowClearResyncFailure === true`)
+    // may clear the failed-resync protection guard!
     const shouldResumeAfterResyncFailure =
-      options?.allowClearResyncFailure !== false &&
+      options?.allowClearResyncFailure === true &&
       this.resyncBlockedByFailure &&
       !this.resyncInFlight;
     if (shouldResumeAfterResyncFailure) {
       this.resyncBlockedByFailure = false;
-      this.pendingResyncAfterWrite = false;
+      this.resyncFailedAtMs = 0;
+      this.resyncServicedSeq = Math.max(
+        this.resyncServicedSeq,
+        this.resyncRequestedSeq,
+      );
       this.pendingPutResumeOnFreshSnapshot = true;
     }
 
@@ -2207,13 +2383,51 @@ export class OpsCanvasTenantSyncStore {
     if (cached) {
       this.lastConfirmedSnapshot = normalizeOpsCanvasSnapshot(cached);
     }
-    // Invariant B (R7-02, R7-03, R7-04): NEVER clear resyncBlockedByFailure or
-    // bypass an active PUT/resync; queue pendingPut until unblocked!
+    // Invariant B & R8-05: NEVER send a premature PUT while blocked by an active
+    // PUT, active resync GET, or failed-resync guard. After the bounded recovery
+    // cooldown (2s), a fresh user edit triggers an authoritative recovery GET
+    // (holding the lock so 0 premature PUTs can ever fire before GET succeeds).
     if (this.isWriteDispatchBlocked()) {
       this.pendingPut = true;
+      if (
+        this.resyncBlockedByFailure &&
+        !this.putInFlight &&
+        !this.resyncInFlight &&
+        Date.now() - this.resyncFailedAtMs >= 2_000
+      ) {
+        this.resyncFailedAtMs = Date.now();
+        this.resyncRequestedSeq = Math.max(
+          this.resyncRequestedSeq,
+          this.resyncServicedSeq + 1,
+        );
+        void this.drainStandaloneResync(context);
+      }
       return;
     }
     void this.drainLayoutPutQueue();
+  }
+
+  /**
+   * R8-05: Warm remount recovery — if a mounted view attaches onto a store
+   * guarded by an earlier resync failure, kick one authoritative resync GET
+   * immediately so queued edits never stay stranded across navigation.
+   */
+  recoverBlockedResyncOnMount(context: PendingLayoutPutContext): void {
+    if (
+      !this.resyncBlockedByFailure ||
+      this.putInFlight ||
+      this.resyncInFlight
+    ) {
+      return;
+    }
+    this.cancelPendingEviction();
+    this.lastPutContext = context;
+    this.resyncFailedAtMs = Date.now();
+    this.resyncRequestedSeq = Math.max(
+      this.resyncRequestedSeq,
+      this.resyncServicedSeq + 1,
+    );
+    void this.drainStandaloneResync(context);
   }
 
   resumePendingPutIfNeeded(context: PendingLayoutPutContext): void {
@@ -2238,14 +2452,14 @@ export class OpsCanvasTenantSyncStore {
     ctx: PendingLayoutPutContext,
   ): Promise<boolean> {
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
-    const readEpoch = this.beginSnapshotRead();
+    const fetchTokens = this.beginAuthoritativeSnapshotFetch();
     try {
       const raw = await teamHubData(
         ctx.client.api.GET("/v0/tenants/{tenantId}/ops-canvas/snapshot", {
           params: { path: { tenantId: this.tenantId } },
         }),
       );
-      const reconciled = this.reconcileIncomingSnapshot(raw, readEpoch);
+      const reconciled = this.ingestAuthoritativeSnapshot(raw, fetchTokens);
       this.lastConfirmedSnapshot = reconciled;
       if (ctx.queryClient.getQueryData(queryKey) !== undefined) {
         this.setCacheInternally(ctx.queryClient, () => reconciled);
@@ -2255,34 +2469,83 @@ export class OpsCanvasTenantSyncStore {
     } catch {
       // R6-03 & R7-04: Refresh failed — preserve pending edits without sending
       // a stale PUT over unknown remote state.
+      this.failAuthoritativeSnapshotFetch(fetchTokens.fetchEpoch);
       return false;
     } finally {
-      this.endSnapshotRead();
+      this.endAuthoritativeSnapshotFetch();
     }
   }
 
   /**
-   * Invariant B (R7-02, R7-03): Single exclusive resync drain loop. Keeps
-   * `resyncInFlight = true` continuously across any chained resync signals
-   * armed while an earlier resync GET is in flight, NEVER releasing the write
-   * queue lock until all pending resync signals have been cleanly serviced.
+   * Invariant B & Pillar 3 (R7-02, R7-03, R8-05, Idle-SSE): Single exclusive
+   * resync drain loop.
+   * - Holds `resyncInFlight = true` continuously across chained layout-critical
+   *   resync signals (`resyncRequestedSeq > resyncServicedSeq`).
+   * - If an authoritative GET covering `requiredResyncFetchEpoch` is ALREADY in
+   *   flight (e.g. Idle-SSE race), awaits it instead of firing a duplicate GET.
+   * - If GET #1 rejects after a newer resync signal arrived during GET #1
+   *   (`resyncRequestedSeq > targetSeq`), immediately dispatches GET #2 within
+   *   a bounded failure budget (`MAX_CONSECUTIVE_RESYNC_FAILURES = 2`) before
+   *   arming `resyncBlockedByFailure`.
    */
   private async drainPendingResyncs(
     ctx: PendingLayoutPutContext,
   ): Promise<boolean> {
-    if (!this.pendingResyncAfterWrite) return true;
+    if (!this.hasPendingResync()) return true;
+    const MAX_CONSECUTIVE_RESYNC_FAILURES = 2;
+    let consecutiveFailures = 0;
     this.resyncInFlight = true;
     try {
-      while (this.pendingResyncAfterWrite) {
-        this.pendingResyncAfterWrite = false;
-        const ok = await this.performEpochGuardedResync(ctx);
-        if (!ok) {
-          this.pendingResyncAfterWrite = true;
-          this.resyncBlockedByFailure = true;
-          return false;
+      while (this.hasPendingResync()) {
+        const targetSeq = this.resyncRequestedSeq;
+        if (
+          this.activeAuthoritativeFetchCount > 0 &&
+          this.latestActiveFetchEpoch >= this.requiredResyncFetchEpoch
+        ) {
+          await new Promise<void>((resolve) => {
+            this.activeFetchSettledResolvers.push(resolve);
+          });
+          if (!this.hasPendingResync()) {
+            this.resyncBlockedByFailure = false;
+            this.resyncFailedAtMs = 0;
+            return true;
+          }
+          // In-flight GET failed or a newer signal arrived during it
+          consecutiveFailures += 1;
+          if (
+            this.resyncRequestedSeq > targetSeq &&
+            consecutiveFailures < MAX_CONSECUTIVE_RESYNC_FAILURES
+          ) {
+            continue;
+          }
+          if (this.resyncBlockedByFailure) {
+            return false;
+          }
         }
+
+        const ok = await this.performEpochGuardedResync(ctx);
+        if (ok) {
+          consecutiveFailures = 0;
+          this.resyncServicedSeq = Math.max(this.resyncServicedSeq, targetSeq);
+          continue;
+        }
+        consecutiveFailures += 1;
+        if (
+          this.resyncRequestedSeq > targetSeq &&
+          consecutiveFailures < MAX_CONSECUTIVE_RESYNC_FAILURES
+        ) {
+          continue;
+        }
+        this.resyncBlockedByFailure = true;
+        this.resyncFailedAtMs = Date.now();
+        this.requiredResyncFetchEpoch = Math.max(
+          this.requiredResyncFetchEpoch,
+          this.fetchSeq + 1,
+        );
+        return false;
       }
       this.resyncBlockedByFailure = false;
+      this.resyncFailedAtMs = 0;
       return true;
     } finally {
       this.resyncInFlight = false;
@@ -2300,6 +2563,9 @@ export class OpsCanvasTenantSyncStore {
       return;
     }
     if (!this.pendingPut && !this.resyncBlockedByFailure) {
+      const shouldFlushNonLayout = this.pendingNonLayoutRefresh;
+      this.pendingNonLayoutRefresh = false;
+      const savedQueryClient = this.lastPutContext?.queryClient;
       this.lastPutContext = null;
       if (
         !this.hasUnconfirmedLayoutDeltas() &&
@@ -2307,6 +2573,12 @@ export class OpsCanvasTenantSyncStore {
         this.suspendedFallbackPromotions.length === 0
       ) {
         this.lastConfirmedSnapshot = null;
+      }
+      if (shouldFlushNonLayout && savedQueryClient) {
+        void savedQueryClient.invalidateQueries({
+          exact: true,
+          queryKey: opsCanvasSnapshotQueryKey(this.tenantId),
+        });
       }
     }
     this.scheduleIdleEvictionIfIdle();
@@ -2317,9 +2589,9 @@ export class OpsCanvasTenantSyncStore {
     const ctx = this.lastPutContext;
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
 
-    // R6-03 & R7-02: Drain EVERY armed stream.resync refresh under the
-    // exclusive resyncInFlight lock BEFORE projecting the next PUT!
-    if (this.pendingResyncAfterWrite) {
+    // R6-03, R7-02, R8-05 & Idle-SSE: Drain EVERY armed layout-critical resync
+    // refresh under the exclusive resyncInFlight lock BEFORE projecting PUT!
+    if (this.hasPendingResync()) {
       const resyncOk = await this.drainPendingResyncs(ctx);
       if (!resyncOk) {
         this.pendingPut = true;
@@ -2481,7 +2753,9 @@ export class OpsCanvasTenantSyncStore {
     this.pendingPut = false;
 
     if (ctx.queryClient.isFetching({ exact: true, queryKey }) > 0) {
-      this.markPendingResync();
+      // R8-06: Cancelled non-layout status GETs schedule a non-blocking
+      // post-write refresh instead of arming a blocking layout resync.
+      this.markPendingNonLayoutRefresh();
     }
     void ctx.queryClient.cancelQueries({ exact: true, queryKey });
 
@@ -2566,7 +2840,7 @@ export class OpsCanvasTenantSyncStore {
 
       if (
         this.pendingPut ||
-        this.pendingResyncAfterWrite ||
+        this.hasPendingResync() ||
         this.hasUnconfirmedLayoutDeltas() ||
         this.hasAnyActiveMembershipTransition()
       ) {
@@ -2598,16 +2872,19 @@ export class OpsCanvasTenantSyncStore {
       this.inFlightOpId = 0;
       this.clearInFlightTrackers();
 
-      // F06, R6-03, R7-02 & R7-03: Keep the write queue exclusively locked
-      // across any pending stream.resync refresh whether or not another PUT is
-      // already queued!
+      // F06, R6-03, R7-02, R7-03 & R8-06: Keep the write queue exclusively
+      // locked across any pending layout-critical resync whether or not another
+      // PUT is queued; flush non-layout status refreshes non-blockingly only
+      // when idle.
       if (this.pendingPut && this.lastPutContext) {
         this.pendingPut = false;
         void this.drainLayoutPutQueue();
-      } else if (this.pendingResyncAfterWrite && this.lastPutContext) {
+      } else if (this.hasPendingResync() && this.lastPutContext) {
         void this.drainStandaloneResync(this.lastPutContext);
       } else {
-        this.pendingResyncAfterWrite = false;
+        const shouldFlushNonLayout = this.pendingNonLayoutRefresh;
+        this.pendingNonLayoutRefresh = false;
+        const savedQueryClient = this.lastPutContext?.queryClient;
         this.lastPutContext = null;
         if (
           !this.hasUnconfirmedLayoutDeltas() &&
@@ -2615,6 +2892,12 @@ export class OpsCanvasTenantSyncStore {
           this.suspendedFallbackPromotions.length === 0
         ) {
           this.lastConfirmedSnapshot = null;
+        }
+        if (shouldFlushNonLayout && savedQueryClient) {
+          void savedQueryClient.invalidateQueries({
+            exact: true,
+            queryKey,
+          });
         }
         this.scheduleIdleEvictionIfIdle();
       }
@@ -3190,12 +3473,15 @@ export class OpsCanvasTenantSyncStore {
     requiredConfirmedZoneId?: string,
   ): void {
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
-    // Invariant C (R7-05): Require live query-cache presence on ALL placement
-    // promotion paths (including DELETE-failure fallback). If `gcTime: 0`
-    // evicted the cache while unmounted, park until authoritative rehydration!
+    // Invariant C & R8-04: Require live query-cache presence AND no pending
+    // un-rehydrated eviction on ALL placement promotion paths (including
+    // DELETE-failure fallback).
     const liveCached =
       state.latestQueryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
-    if (!liveCached) {
+    if (!liveCached || this.cacheEvictedAwaitingAuthoritativeGet) {
+      if (!liveCached) {
+        this.markCacheEvicted();
+      }
       this.suspendedFallbackPromotions.push({
         client: state.latestClient,
         member: state.member,
@@ -3219,7 +3505,12 @@ export class OpsCanvasTenantSyncStore {
   }
 
   private resumeSuspendedFallbackPromotions(): void {
-    if (this.suspendedFallbackPromotions.length === 0) return;
+    if (
+      this.suspendedFallbackPromotions.length === 0 ||
+      this.cacheEvictedAwaitingAuthoritativeGet
+    ) {
+      return;
+    }
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
     const liveCached =
       this.queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
@@ -3257,13 +3548,14 @@ export class OpsCanvasTenantSyncStore {
     const executeNextStep = async (): Promise<"done" | "suspended"> => {
       const client = state.latestClient;
       const queryClient = state.latestQueryClient;
-      // R6-04: Require a fresh live query-cache snapshot before issuing any
-      // next membership step or placement PUT. If `gcTime: 0` evicted the cache
-      // while unmounted, suspend cleanly until remount/rehydration delivers a
-      // live snapshot!
+      // R6-04 & R8-04: Require a live query-cache snapshot AND no un-rehydrated
+      // eviction before issuing any next membership step or placement PUT!
       const liveSnapshot =
         queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
-      if (!liveSnapshot) {
+      if (!liveSnapshot || this.cacheEvictedAwaitingAuthoritativeGet) {
+        if (!liveSnapshot) {
+          this.markCacheEvicted();
+        }
         return "suspended";
       }
 
@@ -3596,6 +3888,18 @@ const storesByQueryClient = new WeakMap<
   QueryClient,
   Map<string, OpsCanvasTenantSyncStore>
 >();
+
+/**
+ * R8-07: Non-creating lookup for late mutation callbacks / error rollbacks.
+ * Returns `undefined` if no store currently exists for `(queryClient, tenantId)`
+ * without allocating a store or attaching a `QueryCache` listener.
+ */
+export function peekOpsCanvasTenantSyncStore(
+  queryClient: QueryClient,
+  tenantId: string,
+): OpsCanvasTenantSyncStore | undefined {
+  return storesByQueryClient.get(queryClient)?.get(tenantId);
+}
 
 export function getOpsCanvasTenantSyncStore(
   queryClient: QueryClient,

@@ -29,6 +29,7 @@ import {
   getOpsCanvasTenantSyncStore,
   normalizeOpsCanvasSnapshot,
   opsCanvasSnapshotQueryKey,
+  peekOpsCanvasTenantSyncStore,
 } from "./ops-canvas-sync-store";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type {
@@ -45,37 +46,54 @@ const OPS_CANVAS_SSE_COALESCE_MS = 250;
 
 export { opsCanvasSnapshotQueryKey };
 
-const OPS_CANVAS_RELEVANT_RESOURCES = new Set<string>([
+// Pillar 4 (R8-06): Explicitly separate layout/topology-critical signals from
+// non-layout status signals so continuous `work_item.changed` ticks never arm
+// layout resync or starve queued layout PUT persistence.
+const OPS_CANVAS_LAYOUT_CRITICAL_RESOURCES = new Set<string>([
   "ops-canvas",
   "room",
+  "agents",
+]);
+
+const OPS_CANVAS_STATUS_ONLY_RESOURCES = new Set<string>([
   "room-run-status",
   "room-background-tasks",
-  "agents",
   "work-items",
   "computers",
   "herdr-core",
   "directory",
 ]);
 
-function isOpsCanvasRelevantSignal(
+type OpsCanvasSignalCategory = "none" | "layout-critical" | "status-only";
+
+function classifyOpsCanvasSignal(
   signal: TeamHubEventSignal,
   tenantId: string,
-): boolean {
+): OpsCanvasSignalCategory {
   if (signal.type === "stream.resync" || signal.type === "room.resync") {
-    return true;
+    return "layout-critical";
   }
   if (signal.type === "room.event") {
     const kind = signal.event.event_type;
-    return (
+    if (
       kind === "agent_run.status_changed" ||
       kind === "card.changed" ||
       kind === "work_item.changed"
-    );
+    ) {
+      return "status-only";
+    }
+    return "none";
   }
   if (signal.hint.tenant_id && signal.hint.tenant_id !== tenantId) {
-    return false;
+    return "none";
   }
-  return OPS_CANVAS_RELEVANT_RESOURCES.has(signal.hint.resource);
+  if (OPS_CANVAS_LAYOUT_CRITICAL_RESOURCES.has(signal.hint.resource)) {
+    return "layout-critical";
+  }
+  if (OPS_CANVAS_STATUS_ONLY_RESOURCES.has(signal.hint.resource)) {
+    return "status-only";
+  }
+  return "none";
 }
 
 /** True when Track B1 Ops Canvas endpoints are unavailable or not deployed. */
@@ -121,7 +139,7 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
         throw new Error("TeamHub runtime is unavailable.");
       }
       const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
-      const readStartEpoch = store.beginSnapshotRead();
+      const fetchTokens = store.beginAuthoritativeSnapshotFetch();
       try {
         const raw = await teamHubData(
           runtime.client.api.GET("/v0/tenants/{tenantId}/ops-canvas/snapshot", {
@@ -129,12 +147,12 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
             signal,
           }),
         );
-        if (!store.isQueueBusy() && readStartEpoch === store.getWriteEpoch()) {
-          store.clearPendingResync();
-        }
-        return store.reconcileIncomingSnapshot(raw, readStartEpoch);
+        return store.ingestAuthoritativeSnapshot(raw, fetchTokens);
+      } catch (err) {
+        store.failAuthoritativeSnapshotFetch(fetchTokens.fetchEpoch);
+        throw err;
       } finally {
-        store.endSnapshotRead();
+        store.endAuthoritativeSnapshotFetch();
       }
     },
     queryKey: opsCanvasSnapshotQueryKey(tenantId),
@@ -171,16 +189,17 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
   useEffect(() => {
     if (!enabled || !runtime) return;
 
-    const scheduleRefresh = () => {
+    const scheduleRefresh = (category: "layout-critical" | "status-only") => {
       if (!visibleRef.current) return;
-      const immediateStore = getOpsCanvasTenantSyncStore(queryClient, tenantId);
-      // R7-02: When a layout PUT or resync GET is ALREADY in flight, arm
-      // pendingResync immediately (without waiting for the 250ms debounce) so
-      // the active drainPendingResyncs loop services GET #2 before projecting
-      // the next PUT.
-      if (immediateStore.isQueueBusy()) {
-        immediateStore.markPendingResync();
-        return;
+      if (category === "layout-critical") {
+        // Pillar 3 & Idle-SSE alignment (R7-02, R8-05, R8-06): Synchronously
+        // arm layout resync demand on every layout-critical signal (whether
+        // queue is busy OR idle) so an immediate drag waits for the fresh GET!
+        const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+        store.markPendingResync();
+        if (store.isQueueBusy()) {
+          return;
+        }
       }
       if (debounceTimerRef.current !== undefined) {
         window.clearTimeout(debounceTimerRef.current);
@@ -188,12 +207,18 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
       debounceTimerRef.current = window.setTimeout(() => {
         debounceTimerRef.current = undefined;
         if (!visibleRef.current) return;
-        const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
-        // R4-14 & R6-03: If a layout PUT or resync refresh is currently in
-        // flight, record pending resync so the SSE refresh replays cleanly
-        // after the active queue step completes.
-        if (store.isQueueBusy()) {
-          store.markPendingResync();
+        const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
+        if (store?.isQueueBusy()) {
+          if (category === "status-only") {
+            store.markPendingNonLayoutRefresh();
+          }
+          return;
+        }
+        if (
+          category === "layout-critical" &&
+          store &&
+          !store.hasPendingResync()
+        ) {
           return;
         }
         void queryClient.invalidateQueries({
@@ -204,8 +229,9 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
     };
 
     const unsubscribe = runtime.events.subscribeSignals((signal) => {
-      if (isOpsCanvasRelevantSignal(signal, tenantId)) {
-        scheduleRefresh();
+      const category = classifyOpsCanvasSignal(signal, tenantId);
+      if (category !== "none") {
+        scheduleRefresh(category);
       }
     });
 
@@ -348,8 +374,8 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
       ) {
         return;
       }
-      const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
-      store.advanceWriteEpoch(layout);
+      const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
+      store?.advanceWriteEpoch(layout);
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(tenantId),
         (current) => {

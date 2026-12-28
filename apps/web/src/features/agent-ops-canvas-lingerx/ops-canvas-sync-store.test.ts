@@ -9,10 +9,25 @@ import {
   areGroupGeometriesEqual,
 } from "./ops-canvas-model";
 import {
+  type OpsCanvasTenantSyncStore,
   getOpsCanvasTenantSyncStore,
   normalizeOpsCanvasSnapshot,
   opsCanvasSnapshotQueryKey,
+  peekOpsCanvasTenantSyncStore,
 } from "./ops-canvas-sync-store";
+
+function commitAuthoritativeGet(
+  store: OpsCanvasTenantSyncStore,
+  queryClient: QueryClient,
+  key: ReturnType<typeof opsCanvasSnapshotQueryKey>,
+  raw: OpsCanvasSnapshotResponse,
+): OpsCanvasSnapshotResponse {
+  const tokens = store.beginAuthoritativeSnapshotFetch();
+  const ingested = store.ingestAuthoritativeSnapshot(raw, tokens);
+  store.endAuthoritativeSnapshotFetch();
+  queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, ingested);
+  return ingested;
+}
 import type { OpsCanvasSnapshotResponse } from "./ops-canvas-types";
 import { buildFallbackMobileOutline } from "./ops-canvas-zone-model";
 
@@ -1766,8 +1781,8 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     // Zero destructive DELETE or placement PUT while evicted!
     expect(deleteHandlers.length).toBe(0);
     expect(putBodies.length).toBe(putsBeforeEvictTest);
-    // Remount rehydrates fresh live snapshot showing r2 in Alpha and Beta -> NOW converges!
-    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, {
+    // Remount rehydrates via authoritative GET showing r2 in Alpha and Beta -> NOW converges!
+    commitAuthoritativeGet(store, queryClient, key, {
       ...currentServerSnap,
       revision: "rev-f07-rehydrate",
       zones: (currentServerSnap.zones ?? []).map((z) =>
@@ -2145,10 +2160,10 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     store.resumePendingPutIfNeeded(ctx);
     await flushMicrotasks();
     expect(putBodies.length).toBe(5);
-    // Fresh snapshot with remote grp_plain width=580 arrives -> drains PUT (950/580)!
+    // Fresh authoritative GET with remote grp_plain width=580 arrives -> drains PUT (950/580)!
     const curForR603 =
       queryClient.getQueryData<OpsCanvasSnapshotResponse>(key)!;
-    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, {
+    commitAuthoritativeGet(store, queryClient, key, {
       ...curForR603,
       layout: {
         ...curForR603.layout,
@@ -2196,8 +2211,8 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     await flushMicrotasks();
     expect(deleteHandlers.length).toBe(0);
     expect(putBodies.length).toBe(6);
-    // Remount delivers fresh snapshot confirming r2 in Alpha & Beta -> NOW fires DELETE Beta & PUT Y=220!
-    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, {
+    // Remount delivers fresh authoritative GET confirming r2 in Alpha & Beta -> NOW fires DELETE Beta & PUT Y=220!
+    commitAuthoritativeGet(store, queryClient, key, {
       ...snapBeforeR604,
       revision: "rev-r604-rehydrate",
       zones: (snapBeforeR604.zones ?? []).map((z) =>
@@ -2671,10 +2686,10 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     await flushMicrotasks();
     expect(putBodies.length).toBe(7);
     expect(store.hasPendingPut()).toBe(true);
-    // Authoritative remote snapshot arrives with width 640 -> drains 995/640!
+    // Authoritative remote GET arrives with width 640 -> drains 995/640!
     const snapBeforeR704Fresh =
       queryClient.getQueryData<OpsCanvasSnapshotResponse>(key)!;
-    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, {
+    commitAuthoritativeGet(store, queryClient, key, {
       ...snapBeforeR704Fresh,
       layout: {
         ...snapBeforeR704Fresh.layout,
@@ -2724,8 +2739,8 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     deleteHandlers[0]!.reject(new Error("delete beta failed"));
     await flushMicrotasks();
     expect(putBodies.length).toBe(8);
-    // Remount rehydrates live cache (r2 confirmed in Alpha) -> NOW emits fallback Y=220!
-    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, {
+    // Remount rehydrates live cache via authoritative GET (r2 confirmed in Alpha) -> NOW emits fallback Y=220!
+    commitAuthoritativeGet(store, queryClient, key, {
       ...snapBeforeR705,
       revision: "rev-r705-oneway-rehydrate",
       zones: (snapBeforeR705.zones ?? []).map((z) =>
@@ -2790,8 +2805,8 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     deleteHandlers[1]!.reject(new Error("delete alpha failed"));
     await flushMicrotasks();
     expect(putBodies.length).toBe(9);
-    // Rehydration promotes consistent Y=220 placement cleanly!
-    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, {
+    // Rehydration via authoritative GET promotes consistent Y=220 placement cleanly!
+    commitAuthoritativeGet(store, queryClient, key, {
       ...snapInverseBase,
       revision: "rev-r705-inverse-rehydrate",
       zones: (snapInverseBase.zones ?? []).map((z) =>
@@ -2805,5 +2820,176 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     await flushMicrotasks();
 
     unsub();
+  });
+
+  it("[R8-01, R8-02, R8-04, R8-05, R8-07] enforces fetchEpoch provenance under structuralSharing, eviction-gated rehydration, failed chained resync recovery, and zero-leak peekStore", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = "tenant_r9";
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+
+    const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+    const putResolvers: Array<
+      (layout: OpsCanvasSnapshotResponse["layout"]) => void
+    > = [];
+    const getHandlers: Array<{
+      resolve: (snap: OpsCanvasSnapshotResponse) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const layout = body as OpsCanvasSnapshotResponse["layout"];
+        putBodies.push(layout);
+        return new Promise((resolve) => {
+          putResolvers.push(resolve);
+        });
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () =>
+        new Promise((resolve, reject) => {
+          getHandlers.push({ reject, resolve });
+        }),
+    );
+
+    const baseSnap = makeBaseSnapshot();
+    const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+    const unsub = store.subscribe(() => {});
+    const ctx = {
+      client: runtime.client,
+      fallbackLens: "topology" as const,
+      fallbackViewport: DEFAULT_VP,
+      queryClient,
+      stageSize: STAGE_SIZE,
+    };
+
+    commitAuthoritativeGet(store, queryClient, key, baseSnap);
+    await flushMicrotasks();
+
+    // [R8-02] Pre-ACK GET (fetchEpoch 1) held -> PUT 900 -> resync GET #2 rejects ->
+    // queue 995 -> pre-ACK GET resolves with changed revision & cloned object (simulating
+    // TanStack structuralSharing!) -> MUST emit 0 premature 995/440 PUTs!
+    const preAckTokens = store.beginAuthoritativeSnapshotFetch();
+    store.recordNodePos("task:t1", 900, 80);
+    store.scheduleLayoutPut(ctx);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(1);
+    store.markPendingResync();
+    store.recordNodePos("task:t1", 950, 80);
+    store.scheduleLayoutPut(ctx);
+    putResolvers[0]!({ ...putBodies[0]!, updatedAt: "2026-12-28T15:00:01Z" });
+    await flushMicrotasks();
+    expect(getHandlers.length).toBe(1);
+    getHandlers[0]!.reject(new Error("dedicated resync failed"));
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(1);
+
+    store.recordNodePos("task:t1", 995, 80);
+    store.scheduleLayoutPut(ctx);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(1);
+
+    // Resolve older pre-ACK GET with changed revision + distinct cloned object (structuralSharing!)
+    const preAckIngested = store.ingestAuthoritativeSnapshot(
+      { ...baseSnap, revision: "rev-r802-pre-ack-changed" },
+      preAckTokens,
+    );
+    store.endAuthoritativeSnapshotFetch();
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, {
+      ...preAckIngested,
+    });
+    await flushMicrotasks();
+    // [R8-01] Manual setQueryData (e.g. optimistic wire delete or zone pause) also emits 0 premature PUTs!
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, (curr) =>
+      curr ? { ...curr, revision: "rev-r801-manual-set" } : curr,
+    );
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(1);
+
+    // Fresh replacement full GET succeeds with width 580 (keeping confirmed task:t1=900) -> NOW drains 995/580!
+    commitAuthoritativeGet(store, queryClient, key, {
+      ...baseSnap,
+      layout: {
+        ...baseSnap.layout,
+        groups: baseSnap.layout.groups.map((g) =>
+          g.id === "grp_plain" ? { ...g, width: 580 } : g,
+        ),
+        nodes: {
+          ...baseSnap.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 900, y: 80 },
+        },
+      },
+      revision: "rev-r801-fresh-580",
+    });
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(2);
+    expect(putBodies[1]!.nodes["task:t1"]?.x).toBe(995);
+    expect(putBodies[1]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      580,
+    );
+    putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-28T15:00:02Z" });
+    await flushMicrotasks();
+
+    // [R8-05] Second resync signal arrives during GET #1 -> GET #1 rejects ->
+    // GET #2 MUST be dispatched automatically and drain 998/620!
+    store.recordNodePos("task:t1", 996, 80);
+    store.scheduleLayoutPut(ctx);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(3);
+    store.markPendingResync();
+    store.recordNodePos("task:t1", 998, 80);
+    store.scheduleLayoutPut(ctx);
+    putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-28T15:00:03Z" });
+    await flushMicrotasks();
+    expect(getHandlers.length).toBe(2);
+    // Second signal arrives while GET #1 is held, THEN GET #1 rejects -> GET #2 MUST fire!
+    store.markPendingResync();
+    getHandlers[1]!.reject(new Error("get1 failed while get2 demanded"));
+    await flushMicrotasks();
+    expect(getHandlers.length).toBe(3);
+    expect(putBodies.length).toBe(3);
+    getHandlers[2]!.resolve({
+      ...baseSnap,
+      layout: {
+        ...baseSnap.layout,
+        groups: baseSnap.layout.groups.map((g) =>
+          g.id === "grp_plain" ? { ...g, width: 620 } : g,
+        ),
+        nodes: {
+          ...baseSnap.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 996, y: 80 },
+        },
+      },
+      revision: "rev-r805-get2-620",
+    });
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(4);
+    expect(putBodies[3]!.nodes["task:t1"]?.x).toBe(998);
+    expect(putBodies[3]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      620,
+    );
+    putResolvers[3]!({ ...putBodies[3]!, updatedAt: "2026-12-28T15:00:04Z" });
+    await flushMicrotasks();
+
+    // [R8-07] peekOpsCanvasTenantSyncStore NEVER allocates stores or leaks QueryCache listeners!
+    unsub();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(peekOpsCanvasTenantSyncStore(queryClient, tenantId)).toBeUndefined();
+    for (let i = 0; i < 32; i += 1) {
+      expect(
+        peekOpsCanvasTenantSyncStore(queryClient, `evicted_tenant_${i}`),
+      ).toBeUndefined();
+    }
+    const cacheListeners = (
+      queryClient.getQueryCache() as unknown as { listeners: Set<unknown> }
+    ).listeners;
+    expect(cacheListeners.size).toBe(0);
   });
 });

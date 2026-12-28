@@ -1045,16 +1045,16 @@ function OpsCanvasWorkspace({
     const firstInit = !initializedLayoutRef.current;
     initializedLayoutRef.current = true;
     applyRemoteSnapshotLayout(firstInit);
-    // R4-06 & R6-03: If a queued PUT paused while the query cache was evicted
-    // across unmount/remount, resume draining only when the queue is not busy
-    // (never bypassing an active PUT or pending stream.resync refresh).
-    if (!readOnly && syncStore.hasPendingPut() && !syncStore.isQueueBusy()) {
+    // R4-06, R6-03 & R8-05: On warm remount onto a failed-resync-guarded store,
+    // kick one authoritative recovery GET immediately; otherwise resume any
+    // queued PUT paused during eviction when the queue is not busy.
+    if (!readOnly && !syncStore.isQueueBusy()) {
       const requestedTenantId = tenantId;
-      syncStore.resumePendingPutIfNeeded({
+      const putContext = {
         client: runtime.client,
         fallbackLens: lensRef.current,
         fallbackViewport: viewportRef.current,
-        onError: (err) => {
+        onError: (err: OpsCanvasActionError) => {
           if (
             mountedRef.current &&
             activeTenantRef.current === requestedTenantId
@@ -1064,7 +1064,12 @@ function OpsCanvasWorkspace({
         },
         queryClient,
         stageSize: stageSizeRef.current,
-      });
+      };
+      if (firstInit && syncStore.isBlockedByResyncFailure()) {
+        syncStore.recoverBlockedResyncOnMount(putContext);
+      } else if (syncStore.hasPendingPut()) {
+        syncStore.resumePendingPutIfNeeded(putContext);
+      }
     }
   }, [
     applyRemoteSnapshotLayout,

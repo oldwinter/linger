@@ -14,6 +14,7 @@ import {
 import {
   getOpsCanvasTenantSyncStore,
   patchZoneMemberConfirmedInSnapshot,
+  peekOpsCanvasTenantSyncStore,
 } from "./ops-canvas-sync-store";
 import type {
   CreateOpsCanvasProjectZoneRequest,
@@ -613,15 +614,15 @@ export function useUpdateOpsCanvasZone(defaultTenantId: string) {
       );
     },
     onError: (_error, variables, context) => {
-      // R4-11 & F12: Roll back ONLY fields that THIS PATCH optimistically
-      // mutated AND that still carry our optimistic value (never clobbering
-      // unowned fields like `color` or newer SSE `title`!).
+      // R4-11, F12 & R8-07: Roll back ONLY fields that THIS PATCH optimistically
+      // mutated AND that still carry our optimistic value, using non-creating
+      // `peekOpsCanvasTenantSyncStore` so late rejections after eviction NEVER
+      // allocate an orphaned store or QueryCache listener!
       if (!context || (!context.mutatedTitle && !context.mutatedColor)) return;
-      getOpsCanvasTenantSyncStore(
-        queryClient,
-        context.targetTenantId,
-      ).applyLocalCachePatch(queryClient, (current) => {
-        if (!current) return current;
+      const rollbackUpdater = (
+        current: OpsCanvasSnapshotResponse | undefined,
+      ): OpsCanvasSnapshotResponse | undefined => {
+        if (!current) return undefined;
         const existing = safeActiveZones(current.zones);
         const match = existing.find((z) => z.zoneId === variables.zoneId);
         if (!match) return current;
@@ -648,7 +649,19 @@ export function useUpdateOpsCanvasZone(defaultTenantId: string) {
           color: nextColor,
           title: nextTitle,
         });
-      });
+      };
+      const syncStore = peekOpsCanvasTenantSyncStore(
+        queryClient,
+        context.targetTenantId,
+      );
+      if (syncStore) {
+        syncStore.applyLocalCachePatch(queryClient, rollbackUpdater);
+      } else {
+        queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+          opsCanvasSnapshotQueryKey(context.targetTenantId),
+          rollbackUpdater,
+        );
+      }
     },
     onMutate: (variables) => {
       const targetTenantId = variables.tenantId || defaultTenantId;
@@ -681,18 +694,28 @@ export function useUpdateOpsCanvasZone(defaultTenantId: string) {
               previous: match.color,
             };
           }
-          getOpsCanvasTenantSyncStore(
-            queryClient,
-            targetTenantId,
-          ).applyLocalCachePatch(queryClient, (current) =>
+          const optimisticUpdater = (
+            current: OpsCanvasSnapshotResponse | undefined,
+          ): OpsCanvasSnapshotResponse | undefined =>
             current
               ? upsertZoneInSnapshot(current, {
                   ...match,
                   color: mutatedColor ? mutatedColor.optimistic : match.color,
                   title: mutatedTitle ? mutatedTitle.optimistic : match.title,
                 })
-              : current,
+              : undefined;
+          const syncStore = peekOpsCanvasTenantSyncStore(
+            queryClient,
+            targetTenantId,
           );
+          if (syncStore) {
+            syncStore.applyLocalCachePatch(queryClient, optimisticUpdater);
+          } else {
+            queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+              key,
+              optimisticUpdater,
+            );
+          }
         }
       }
       return { mutatedColor, mutatedTitle, targetTenantId };
@@ -753,11 +776,11 @@ export function useDeleteOpsCanvasZone(defaultTenantId: string) {
     onError: (_error, variables, context) => {
       const targetTenantId =
         context?.targetTenantId ?? variables.tenantId ?? defaultTenantId;
-      const syncStore = getOpsCanvasTenantSyncStore(
+      const syncStore = peekOpsCanvasTenantSyncStore(
         queryClient,
         targetTenantId,
       );
-      const held = syncStore.endOptimisticZoneLifecycleHide(
+      const held = syncStore?.endOptimisticZoneLifecycleHide(
         variables.zoneId,
         "reverted",
       );
@@ -775,7 +798,9 @@ export function useDeleteOpsCanvasZone(defaultTenantId: string) {
           : undefined
         : context?.removedFrame;
       const removedIndex = context?.removedIndex ?? -1;
-      syncStore.applyLocalCachePatch(queryClient, (current) =>
+      const restoreUpdater = (
+        current: OpsCanvasSnapshotResponse | undefined,
+      ): OpsCanvasSnapshotResponse | undefined =>
         current
           ? restoreRemovedZoneInSnapshot(
               current,
@@ -783,8 +808,15 @@ export function useDeleteOpsCanvasZone(defaultTenantId: string) {
               removedIndex,
               frameToRestore,
             )
-          : current,
-      );
+          : undefined;
+      if (syncStore) {
+        syncStore.applyLocalCachePatch(queryClient, restoreUpdater);
+      } else {
+        queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+          opsCanvasSnapshotQueryKey(targetTenantId),
+          restoreUpdater,
+        );
+      }
     },
     onMutate: (variables) => {
       const targetTenantId = variables.tenantId || defaultTenantId;
@@ -828,10 +860,10 @@ export function useDeleteOpsCanvasZone(defaultTenantId: string) {
     },
     onSuccess: (_data, variables) => {
       const targetTenantId = variables.tenantId || defaultTenantId;
-      getOpsCanvasTenantSyncStore(
+      peekOpsCanvasTenantSyncStore(
         queryClient,
         targetTenantId,
-      ).endOptimisticZoneLifecycleHide(variables.zoneId, "confirmed");
+      )?.endOptimisticZoneLifecycleHide(variables.zoneId, "confirmed");
     },
   });
 }
@@ -1171,11 +1203,11 @@ export function useArchiveOpsCanvasZone(defaultTenantId: string) {
     onError: (_error, variables, context) => {
       const targetTenantId =
         context?.targetTenantId ?? variables.tenantId ?? defaultTenantId;
-      const syncStore = getOpsCanvasTenantSyncStore(
+      const syncStore = peekOpsCanvasTenantSyncStore(
         queryClient,
         targetTenantId,
       );
-      const held = syncStore.endOptimisticZoneLifecycleHide(
+      const held = syncStore?.endOptimisticZoneLifecycleHide(
         variables.zoneId,
         "reverted",
       );
@@ -1193,7 +1225,9 @@ export function useArchiveOpsCanvasZone(defaultTenantId: string) {
           : undefined
         : context?.removedFrame;
       const removedIndex = context?.removedIndex ?? -1;
-      syncStore.applyLocalCachePatch(queryClient, (current) =>
+      const restoreUpdater = (
+        current: OpsCanvasSnapshotResponse | undefined,
+      ): OpsCanvasSnapshotResponse | undefined =>
         current
           ? restoreRemovedZoneInSnapshot(
               current,
@@ -1201,8 +1235,15 @@ export function useArchiveOpsCanvasZone(defaultTenantId: string) {
               removedIndex,
               frameToRestore,
             )
-          : current,
-      );
+          : undefined;
+      if (syncStore) {
+        syncStore.applyLocalCachePatch(queryClient, restoreUpdater);
+      } else {
+        queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+          opsCanvasSnapshotQueryKey(targetTenantId),
+          restoreUpdater,
+        );
+      }
     },
     onMutate: (variables) => {
       const targetTenantId = variables.tenantId || defaultTenantId;
@@ -1246,10 +1287,10 @@ export function useArchiveOpsCanvasZone(defaultTenantId: string) {
     },
     onSuccess: (_data, variables) => {
       const targetTenantId = variables.tenantId || defaultTenantId;
-      getOpsCanvasTenantSyncStore(
+      peekOpsCanvasTenantSyncStore(
         queryClient,
         targetTenantId,
-      ).endOptimisticZoneLifecycleHide(variables.zoneId, "confirmed");
+      )?.endOptimisticZoneLifecycleHide(variables.zoneId, "confirmed");
     },
   });
 }
