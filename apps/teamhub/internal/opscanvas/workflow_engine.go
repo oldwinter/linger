@@ -659,15 +659,15 @@ func buildExportWorkflowTemplate(
 	// current live owned handoff wires and visible rooms/agents/tasks.
 	roomTitles := make(map[string]string, len(raw.Rooms))
 	for _, rm := range raw.Rooms {
-		roomTitles[rm.ID] = sanitizeExportWorkflowText(rm.Name, false, MaxWorkflowNameRunes, "")
+		mergeExportTitle(roomTitles, rm.ID, rm.Name)
 	}
 	agentTitles := make(map[string]string, len(raw.Agents))
 	for _, ag := range raw.Agents {
-		agentTitles[ag.ActorID] = sanitizeExportWorkflowText(ag.DisplayName, false, MaxWorkflowNameRunes, "")
+		mergeExportTitle(agentTitles, ag.ActorID, ag.DisplayName)
 	}
 	taskTitles := make(map[string]string, len(raw.Tasks))
 	for _, tk := range raw.Tasks {
-		taskTitles[tk.ID] = sanitizeExportWorkflowText(tk.Title, false, MaxWorkflowNameRunes, "")
+		mergeExportTitle(taskTitles, tk.ID, tk.Title)
 	}
 
 	sortedWires := append([]HandoffWire(nil), wires...)
@@ -708,37 +708,7 @@ func buildExportWorkflowTemplate(
 			}
 		}
 	} else {
-		seenStarter := make(map[string]struct{}, 10)
-		for _, rm := range raw.Rooms {
-			if len(starterEndpoints) >= 10 {
-				break
-			}
-			ep := (HandoffEndpoint{Kind: HandoffEndpointKindRoom, ID: rm.ID}).Normalize()
-			key := ep.CanonicalNodeID()
-			if key == "" {
-				continue
-			}
-			if _, dup := seenStarter[key]; dup {
-				continue
-			}
-			seenStarter[key] = struct{}{}
-			starterEndpoints = append(starterEndpoints, ep)
-		}
-		for _, ag := range raw.Agents {
-			if len(starterEndpoints) >= 10 {
-				break
-			}
-			ep := (HandoffEndpoint{Kind: HandoffEndpointKindAgent, ID: ag.ActorID}).Normalize()
-			key := ep.CanonicalNodeID()
-			if key == "" {
-				continue
-			}
-			if _, dup := seenStarter[key]; dup {
-				continue
-			}
-			seenStarter[key] = struct{}{}
-			starterEndpoints = append(starterEndpoints, ep)
-		}
+		starterEndpoints = selectDeterministicStarterEndpoints(raw.Rooms, raw.Agents, maxExportStarterSteps)
 		stepIDByCanonical = buildWorkflowEndpointStepIDs(starterEndpoints)
 	}
 
@@ -865,7 +835,68 @@ func buildExportWorkflowTemplate(
 	})
 }
 
-const workflowStepIDHashHexLen = 12
+const (
+	workflowStepIDHashHexLen = 12
+	maxExportStarterSteps    = 10
+)
+
+func mergeExportTitle(titles map[string]string, rawID, rawName string) {
+	id := strings.TrimSpace(rawID)
+	if id == "" {
+		return
+	}
+	sanitized := sanitizeExportWorkflowText(rawName, false, MaxWorkflowNameRunes, "")
+	existing, exists := titles[id]
+	if !exists || (existing == "" && sanitized != "") || (sanitized != "" && sanitized < existing) {
+		titles[id] = sanitized
+	}
+}
+
+func selectDeterministicStarterEndpoints(rooms []RoomRecord, agents []AgentRecord, limit int) []HandoffEndpoint {
+	if limit <= 0 {
+		return nil
+	}
+	collectSorted := func(kind HandoffEndpointKind, ids []string) []HandoffEndpoint {
+		seen := make(map[string]struct{}, len(ids))
+		eps := make([]HandoffEndpoint, 0, len(ids))
+		for _, id := range ids {
+			ep := (HandoffEndpoint{Kind: kind, ID: id}).Normalize()
+			key := ep.CanonicalNodeID()
+			if key == "" {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			eps = append(eps, ep)
+		}
+		sort.Slice(eps, func(i, j int) bool {
+			return eps[i].CanonicalNodeID() < eps[j].CanonicalNodeID()
+		})
+		return eps
+	}
+
+	roomIDs := make([]string, 0, len(rooms))
+	for _, rm := range rooms {
+		roomIDs = append(roomIDs, rm.ID)
+	}
+	selected := collectSorted(HandoffEndpointKindRoom, roomIDs)
+	if len(selected) >= limit {
+		return selected[:limit]
+	}
+
+	agentIDs := make([]string, 0, len(agents))
+	for _, ag := range agents {
+		agentIDs = append(agentIDs, ag.ActorID)
+	}
+	agentEps := collectSorted(HandoffEndpointKindAgent, agentIDs)
+	remaining := limit - len(selected)
+	if len(agentEps) > remaining {
+		agentEps = agentEps[:remaining]
+	}
+	return append(selected, agentEps...)
+}
 
 func sanitizeWorkflowStepIDRaw(raw string) string {
 	var b strings.Builder

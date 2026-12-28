@@ -789,6 +789,154 @@ func TestExportAndDefaultDiff_LongAndPunctuationCollidingEndpointIDs(t *testing.
 	})
 }
 
+func TestExportAndDefaultDiff_StarterWorkspaceDeterministicAcrossInputPermutations(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	reverseRooms := func(in []RoomRecord) []RoomRecord {
+		out := make([]RoomRecord, len(in))
+		for i := range in {
+			out[len(in)-1-i] = in[i]
+		}
+		return out
+	}
+	reverseAgents := func(in []AgentRecord) []AgentRecord {
+		out := make([]AgentRecord, len(in))
+		for i := range in {
+			out[len(in)-1-i] = in[i]
+		}
+		return out
+	}
+	rotateRooms := func(in []RoomRecord, shift int) []RoomRecord {
+		out := make([]RoomRecord, len(in))
+		for i := range in {
+			out[i] = in[(i+shift)%len(in)]
+		}
+		return out
+	}
+	rotateAgents := func(in []AgentRecord, shift int) []AgentRecord {
+		out := make([]AgentRecord, len(in))
+		for i := range in {
+			out[i] = in[(i+shift)%len(in)]
+		}
+		return out
+	}
+
+	t.Run("over-cap rooms and agents with collisions and duplicate IDs export byte-identical YAML and SHA", func(t *testing.T) {
+		rooms := []RoomRecord{
+			{ID: "ops+1", Name: "Ops Plus", UpdatedAt: now},
+			{ID: "rm_west", Name: "West Branch Operations", UpdatedAt: now},
+			{ID: "ops/1", Name: "Ops Slash", UpdatedAt: now},
+			{ID: "rm_dup", Name: "Zulu Duplicate Room", UpdatedAt: now},
+			{ID: "rm_dup", Name: "", UpdatedAt: now},
+			{ID: "rm_dup", Name: "Alpha Duplicate Room", UpdatedAt: now},
+			{ID: "ops_1", Name: "Ops Underscore", UpdatedAt: now},
+			{ID: "ops-1", Name: "Ops Hyphen", UpdatedAt: now},
+			{ID: "rm_alpha", Name: "Alpha Room", UpdatedAt: now},
+		}
+		agents := []AgentRecord{
+			{ActorID: "act_zulu", DisplayName: "Zulu Writer", UpdatedAt: now},
+			{ActorID: "act_bravo", DisplayName: "Bravo Editor", UpdatedAt: now},
+			{ActorID: "act_alpha", DisplayName: "Alpha Analyst", UpdatedAt: now},
+			{ActorID: "act_alpha", DisplayName: "Omega Analyst", UpdatedAt: now},
+			{ActorID: "act_charlie", DisplayName: "Charlie Reviewer", UpdatedAt: now},
+			{ActorID: "act_delta", DisplayName: "Delta Coordinator", UpdatedAt: now},
+		}
+
+		perms := []RawState{
+			{Rooms: rooms, Agents: agents},
+			{Rooms: reverseRooms(rooms), Agents: reverseAgents(agents)},
+			{Rooms: rotateRooms(rooms, 4), Agents: rotateAgents(agents, 3)},
+		}
+
+		var baseline WorkflowExportResult
+		for i, raw := range perms {
+			svc, scope := newPhase3TestService(t, raw, nil)
+			exp := assertWorkflowExportRoundTripAndDefaultDiff(t, ctx, svc, scope)
+			if len(exp.Template.Steps) != 10 {
+				t.Fatalf("perm %d: expected 10 starter steps, got %d", i, len(exp.Template.Steps))
+			}
+			if i == 0 {
+				baseline = exp
+				// 7 distinct rooms sorted by canonical ID, followed by first 3 sorted agents.
+				wantHints := []string{
+					"room:ops+1",
+					"room:ops-1",
+					"room:ops/1",
+					"room:ops_1",
+					"room:rm_alpha",
+					"room:rm_dup",
+					"room:rm_west",
+					"agent:act_alpha",
+					"agent:act_bravo",
+					"agent:act_charlie",
+				}
+				for idx, want := range wantHints {
+					if exp.Template.Steps[idx].AssigneeHint != want {
+						t.Fatalf("step[%d] assignee_hint=%q, want %q", idx, exp.Template.Steps[idx].AssigneeHint, want)
+					}
+				}
+				if got := findExportedStepByHint(t, exp.Template, "room:rm_dup").Name; got != "Alpha Duplicate Room" {
+					t.Fatalf("expected deterministic duplicate room title Alpha Duplicate Room, got %q", got)
+				}
+				if got := findExportedStepByHint(t, exp.Template, "agent:act_alpha").Name; got != "Alpha Analyst" {
+					t.Fatalf("expected deterministic duplicate agent title Alpha Analyst, got %q", got)
+				}
+			} else if exp.YAML != baseline.YAML || exp.SHA256 != baseline.SHA256 {
+				t.Fatalf("perm %d diverged from baseline (sha=%s vs %s)\ngot:\n%s\nwant:\n%s",
+					i, exp.SHA256, baseline.SHA256, exp.YAML, baseline.YAML)
+			}
+
+			// Default DiffWorkflow against baseline YAML must report zero changes across every permutation.
+			diff, err := svc.DiffWorkflow(ctx, scope, WorkflowDiffInput{
+				PreviousYAML: "",
+				NextYAML:     baseline.YAML,
+			})
+			if err != nil {
+				t.Fatalf("perm %d default DiffWorkflow failed: %v", i, err)
+			}
+			if diff.RiskLevel != WorkflowDiffRiskLow || len(diff.Changes) != 0 || len(diff.Reasons) != 0 {
+				t.Fatalf("perm %d expected zero-change low-risk diff against baseline, got level=%s changes=%+v reasons=%+v",
+					i, diff.RiskLevel, diff.Changes, diff.Reasons)
+			}
+		}
+	})
+
+	t.Run("over-10 rooms with 61-char and punctuation collisions stay byte-identical when reversed", func(t *testing.T) {
+		longPrefix := "rm_" + strings.Repeat("d", 57)
+		rooms := []RoomRecord{
+			{ID: longPrefix + "2", Name: "Long Two", UpdatedAt: now},
+			{ID: longPrefix + "1", Name: "Long One", UpdatedAt: now},
+			{ID: "rm_09", Name: "Room 09", UpdatedAt: now},
+			{ID: "rm_03", Name: "Room 03", UpdatedAt: now},
+			{ID: "rm_11", Name: "Room 11", UpdatedAt: now},
+			{ID: "rm_01", Name: "Room 01", UpdatedAt: now},
+			{ID: "rm_05", Name: "Room 05", UpdatedAt: now},
+			{ID: "rm_12", Name: "Room 12", UpdatedAt: now},
+			{ID: "rm_02", Name: "Room 02", UpdatedAt: now},
+			{ID: "rm_07", Name: "Room 07", UpdatedAt: now},
+			{ID: "rm_04", Name: "Room 04", UpdatedAt: now},
+			{ID: "rm_06", Name: "Room 06", UpdatedAt: now},
+			{ID: "rm_08", Name: "Room 08", UpdatedAt: now},
+			{ID: "rm_10", Name: "Room 10", UpdatedAt: now},
+		}
+
+		svcFwd, scopeFwd := newPhase3TestService(t, RawState{Rooms: rooms}, nil)
+		expFwd := assertWorkflowExportRoundTripAndDefaultDiff(t, ctx, svcFwd, scopeFwd)
+
+		svcRev, scopeRev := newPhase3TestService(t, RawState{Rooms: reverseRooms(rooms)}, nil)
+		expRev := assertWorkflowExportRoundTripAndDefaultDiff(t, ctx, svcRev, scopeRev)
+
+		if len(expFwd.Template.Steps) != 10 {
+			t.Fatalf("expected 10 capped starter steps, got %d", len(expFwd.Template.Steps))
+		}
+		if expFwd.YAML != expRev.YAML || expFwd.SHA256 != expRev.SHA256 {
+			t.Fatalf("reversed >10 room starter export diverged (shaFwd=%s shaRev=%s)\nfwd:\n%s\nrev:\n%s",
+				expFwd.SHA256, expRev.SHA256, expFwd.YAML, expRev.YAML)
+		}
+	})
+}
+
 func TestExportFixesPreserveUntrustedYAMLSecurityInvariants(t *testing.T) {
 	// 1. review_gate_bypass_forbidden must still reject handoff you_review: false when source step has you_review: true.
 	bypassYAML := `schema_version: "1"
