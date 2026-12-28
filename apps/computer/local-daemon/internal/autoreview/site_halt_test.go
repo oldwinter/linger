@@ -1,6 +1,7 @@
 package autoreview
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -134,5 +135,73 @@ func TestSiteDenialAfterBoundedWait(t *testing.T) {
 	}
 	if c := b.CheckAndConsume(site, false); c.Allowed || !c.Halted {
 		t.Fatalf("halt missing: %+v", c)
+	}
+}
+
+func TestDirectSiteReportsDuringCooldown(t *testing.T) {
+	for _, window := range []string{"unadmitted", "pruned"} {
+		t.Run(window, func(t *testing.T) {
+			now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+			b := NewOutboundCircuitBreaker(CircuitBreakerConfig{Enabled: true, ConsecutiveErrorThreshold: 3, BaseCooldownSeconds: 10}, func() time.Time { return now })
+			const site = "example.org"
+			if window == "pruned" {
+				if !b.CheckAndConsume(site, true).Allowed {
+					t.Fatal("initial request blocked")
+				}
+				now = now.Add(2 * time.Hour)
+			}
+			if a := b.RecordOutcome(site, 429, 0); a != nil {
+				t.Fatalf("first wait: %+v", a)
+			}
+			var wg sync.WaitGroup
+			for range 32 {
+				wg.Go(func() {
+					if a := b.RecordOutcome(site, 429, 0); a != nil {
+						t.Errorf("burst emitted alert: %+v", a)
+					}
+				})
+			}
+			wg.Wait()
+			if state := b.TargetStates()[0]; state.Halted || state.ConsecutiveErrors != 1 || state.TripCount != 1 || state.RequestsLastHour != 0 {
+				t.Fatalf("burst amplified: %+v", state)
+			}
+			if a := b.RecordOutcome(site, 403, 0); a == nil || a.Reason != TripReasonExplicitDenial || !a.ShouldNotify {
+				t.Fatalf("denial lost: %+v", a)
+			}
+			now = now.Add(365 * 24 * time.Hour)
+			for range 4 {
+				if c := b.CheckAndConsume(site, true); c.Allowed || !c.Halted || c.Reason != TripReasonExplicitDenial {
+					t.Fatalf("automatic retry: %+v", c)
+				}
+			}
+			t.Log("429_reports=33 consecutive_errors=1 denial_alerts=1 auto_upstream_calls=0 blocked=4")
+		})
+	}
+}
+
+func TestHaltedTargetCapacityAndSnapshot(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	b := NewOutboundCircuitBreaker(CircuitBreakerConfig{Enabled: true}, func() time.Time { return now })
+	for i := range maxTrackedBreakerTargets {
+		if a := b.RecordOutcome(fmt.Sprintf("example-%d.org", i), 403, 0); a == nil {
+			t.Fatalf("target %d did not halt", i)
+		}
+	}
+	if c := b.CheckAndConsume("overflow.org", true); c.Allowed || !c.Halted || c.Reason != "target_capacity" {
+		t.Fatalf("capacity: %+v", c)
+	}
+	now = now.Add(2 * 24 * time.Hour)
+	snap := b.ExportSnapshot()
+	const domain = "example-0.org"
+	// A persisted latch is authoritative even if older counters were cleared.
+	snap.Targets[domain].ConsecutiveErrors = 0
+	b.ImportSnapshot(snap)
+	saved := b.ExportSnapshot()
+	if len(saved.Targets) != maxTrackedBreakerTargets || saved.Targets[domain] == nil {
+		t.Fatalf("lost halted target, saved %d", len(saved.Targets))
+	}
+	b.ImportSnapshot(saved)
+	if c := b.CheckAndConsume(domain, true); c.Allowed || !c.Halted || c.Reason != TripReasonExplicitDenial {
+		t.Fatalf("snapshot lost latch: %+v", c)
 	}
 }

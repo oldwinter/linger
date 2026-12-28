@@ -51,19 +51,19 @@ func TestOutboundGuardWindowAndConsecutive429TripAndReset(t *testing.T) {
 		t.Fatalf("expected allow after manual reset, got %+v", res)
 	}
 
-	// Consecutive 429/403 triggers exponential backoff.
-	if alert := svc.RecordOutcome("t1", "https://api.resy.com/book", 429, 0); alert != nil {
-		t.Fatalf("first 429 should not trip immediately without Retry-After")
+	// A denial during a rate-limit wait must stop all automatic retries.
+	if a := svc.RecordOutcome("t1", "https://api.resy.com/book", 429, 0); a != nil {
+		t.Fatalf("early alert: %+v", a)
 	}
-	if alert := svc.RecordOutcome("t1", "https://api.resy.com/book", 403, 0); alert != nil {
-		t.Fatalf("second 403 should not trip")
+	alert := svc.RecordOutcome("t1", "https://api.resy.com/book", 403, 0)
+	if alert == nil || !alert.ShouldNotify || alert.Reason != TripReasonExplicitDenial || alert.Target != "resy.com" {
+		t.Fatalf("denial should halt immediately: %+v", alert)
 	}
-	alert := svc.RecordOutcome("t1", "https://api.resy.com/book", 429, 0)
-	if alert == nil || alert.Reason != TripReasonConsecutiveHTTP || alert.Target != "resy.com" {
-		t.Fatalf("expected consecutive 429/403 trip on resy.com, got %+v", alert)
+	if a := svc.RecordOutcome("t1", "https://api.resy.com/book", 429, 0); a != nil {
+		t.Fatalf("duplicate alert: %+v", a)
 	}
-	if blocked := svc.CheckAndConsume("t1", "https://resy.com/slots"); blocked.Allowed {
-		t.Fatalf("expected resy.com blocked while circuit open")
+	if blocked := svc.CheckAndConsume("t1", "https://resy.com/slots"); blocked.Allowed || !blocked.Halted {
+		t.Fatalf("denial lost: %+v", blocked)
 	}
 }
 

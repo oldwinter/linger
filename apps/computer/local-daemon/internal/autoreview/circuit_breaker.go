@@ -46,8 +46,7 @@ type CircuitCheckResult struct {
 }
 
 // OutboundCircuitBreaker enforces per-domain and per-service hard rate-limit
-// windows (requests/minute and requests/hour) plus consecutive 429/403
-// exponential-backoff tripping so automated agents cannot get user accounts banned.
+// windows, transient backoff and a manual-resume latch for denied sites.
 type OutboundCircuitBreaker struct {
 	mu      sync.Mutex
 	cfg     CircuitBreakerConfig
@@ -129,7 +128,7 @@ func (b *OutboundCircuitBreaker) CheckAndConsume(rawTarget string, consume bool)
 	now := b.now()
 	bucket := b.ensureBucketLocked(target)
 	if bucket == nil {
-		return CircuitCheckResult{Target: target, Reason: "target_capacity", Message: "Outbound target capacity requires manual reset."}
+		return CircuitCheckResult{Target: target, Halted: true, Reason: "target_capacity", Message: "Outbound target capacity requires manual reset."}
 	}
 	if bucket.halted() {
 		return CircuitCheckResult{Target: target, Reason: bucket.TripReason,
@@ -199,15 +198,11 @@ type SiteOutcome struct {
 
 // RecordOutcome accepts legacy HTTP status reports from browser hooks.
 func (b *OutboundCircuitBreaker) RecordOutcome(rawTarget string, statusCode int, retryAfter time.Duration) *BreakerAlert {
-	return b.record(rawTarget, SiteOutcome{StatusCode: statusCode, RetryAfter: retryAfter}, true)
+	return b.Record(rawTarget, SiteOutcome{StatusCode: statusCode, RetryAfter: retryAfter})
 }
 
 // Record reports a site outcome and returns a notification only on entering halt.
 func (b *OutboundCircuitBreaker) Record(rawTarget string, outcome SiteOutcome) *BreakerAlert {
-	return b.record(rawTarget, outcome, false)
-}
-
-func (b *OutboundCircuitBreaker) record(rawTarget string, outcome SiteOutcome, statusOnly bool) *BreakerAlert {
 	target := NormalizeDomain(rawTarget)
 	if target == "" || isLoopbackTarget(target) {
 		return nil
@@ -227,15 +222,11 @@ func (b *OutboundCircuitBreaker) record(rawTarget string, outcome SiteOutcome, s
 	}
 	pruneBucketTimestamps(bucket, now)
 	status := outcome.StatusCode
-	// Legacy collectors may submit a batch of mixed 429/403 statuses with
-	// no admission or timing data. Keep their aggregate rate-limit semantics.
-	batch := statusOnly && len(bucket.Timestamps) == 0 && outcome.RetryAfter <= 0 &&
-		(status == http.StatusTooManyRequests || (status == http.StatusForbidden && bucket.LastStatusCode == http.StatusTooManyRequests && bucket.CooldownUntil.After(now)))
-	denied := outcome.ExplicitDenial || (!batch && !outcome.RateLimited &&
+	denied := outcome.ExplicitDenial || (!outcome.RateLimited &&
 		(status == http.StatusUnauthorized || status == http.StatusForbidden))
-	limited := batch || outcome.RateLimited || status == http.StatusTooManyRequests
+	limited := outcome.RateLimited || status == http.StatusTooManyRequests
 	transient := limited || outcome.NetworkError || status == http.StatusRequestTimeout || (status >= 500 && status < 600)
-	if !denied && !batch && bucket.CooldownUntil.After(now) {
+	if !denied && bucket.CooldownUntil.After(now) {
 		if transient && outcome.RetryAfter > 0 {
 			until := now.Add(min(outcome.RetryAfter, time.Duration(b.cfg.MaxCooldownSeconds)*time.Second))
 			if until.After(bucket.CooldownUntil) {
@@ -269,9 +260,6 @@ func (b *OutboundCircuitBreaker) record(rawTarget string, outcome SiteOutcome, s
 	}
 	alert := b.alertFromBucketLocked(bucket, now)
 	alert.ShouldNotify = true
-	if batch {
-		alert.Reason = TripReasonConsecutiveHTTP
-	}
 	return &alert
 }
 
@@ -409,7 +397,7 @@ func (b *OutboundCircuitBreaker) ExportSnapshot() CircuitBreakerSnapshot {
 	}
 	for k, v := range b.targets {
 		pruneBucketTimestamps(v, now)
-		if len(v.Timestamps) == 0 && !v.CooldownUntil.After(now) && v.ConsecutiveErrors == 0 {
+		if !v.halted() && len(v.Timestamps) == 0 && !v.CooldownUntil.After(now) && v.ConsecutiveErrors == 0 {
 			continue
 		}
 		cp := *v

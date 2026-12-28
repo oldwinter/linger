@@ -643,18 +643,14 @@ func (s *Service) ReleaseProbe(tenantID, rawTarget string, epoch uint64) {
 // treated as a permission/business error rather than a rate limit; use Record
 // with Outcome{StatusCode: 403, RateLimited: true} when upstream signals rate limiting.
 func (s *Service) RecordOutcome(tenantID, rawTarget string, statusCode int, retryAfter time.Duration) *Alert {
-	return s.record(tenantID, rawTarget, Outcome{
+	return s.Record(tenantID, rawTarget, Outcome{
 		StatusCode: statusCode,
 		RetryAfter: retryAfter,
-	}, true)
+	})
 }
 
 // Record updates circuit state from a structured outbound request Outcome.
 func (s *Service) Record(tenantID, rawTarget string, outcome Outcome) *Alert {
-	return s.record(tenantID, rawTarget, outcome, false)
-}
-
-func (s *Service) record(tenantID, rawTarget string, outcome Outcome, statusOnly bool) *Alert {
 	if s == nil {
 		return nil
 	}
@@ -666,13 +662,13 @@ func (s *Service) record(tenantID, rawTarget string, outcome Outcome, statusOnly
 	var events []logEvent
 	s.mu.Lock()
 	logger := s.logger
-	alert := s.recordLocked(tenantID, target, outcome, statusOnly, &events)
+	alert := s.recordLocked(tenantID, target, outcome, &events)
 	s.mu.Unlock()
 	s.emitLogs(logger, events)
 	return alert
 }
 
-func (s *Service) recordLocked(tenantID, target string, outcome Outcome, statusOnly bool, events *[]logEvent) *Alert {
+func (s *Service) recordLocked(tenantID, target string, outcome Outcome, events *[]logEvent) *Alert {
 	st := s.ensureTenantLocked(tenantID)
 	if !st.cfg.Enabled {
 		return nil
@@ -707,20 +703,13 @@ func (s *Service) recordLocked(tenantID, target string, outcome Outcome, statusO
 	// Provider and authenticated connector buckets have their own quota and
 	// business-error policies. A web open, like a bare domain, names one site.
 	site := isSiteTarget(target)
-	// Legacy collectors may submit a batch of mixed 429/403 statuses with
-	// no admission or timing data. Keep their aggregate rate-limit semantics.
-	batch := statusOnly && len(b.timestamps) == 0 && outcome.RetryAfter <= 0 &&
-		(outcome.StatusCode == http.StatusTooManyRequests || (outcome.StatusCode == http.StatusForbidden && b.lastStatusCode == http.StatusTooManyRequests && b.cooldownUntil.After(now)))
-	if batch && site {
-		class = outcomeRateLimit
-	}
-	denied := outcome.ExplicitDenial || (site && !batch && !outcome.RateLimited &&
+	denied := outcome.ExplicitDenial || (site && !outcome.RateLimited &&
 		(outcome.StatusCode == http.StatusForbidden || outcome.StatusCode == http.StatusUnauthorized))
 	b.lastStatusCode = outcome.StatusCode
 	b.lastRequestAt = now
 
 	if denied || (site && (class == outcomeRateLimit || class == outcomeUpstreamFault)) {
-		if !denied && !batch && state == stateOpen && b.cooldownUntil.After(now) {
+		if !denied && state == stateOpen && b.cooldownUntil.After(now) {
 			return s.recordFailureLocked(st, b, cfg, state, class, outcome, now, events)
 		}
 		b.consecutiveErrors++
@@ -741,9 +730,6 @@ func (s *Service) recordLocked(tenantID, target string, outcome Outcome, statusO
 		}
 		alert := makeAlert(b, cfg, now)
 		alert.ShouldNotify = true
-		if batch {
-			alert.Reason = TripReasonConsecutiveHTTP
-		}
 		return &alert
 	}
 	switch class {
