@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -183,5 +184,113 @@ func TestHandleLookAroundProbeCommandAuthWakeAndFingerprint(t *testing.T) {
 	var timeoutFailed wire.CapabilityLookAroundProbeFailed
 	if err := wire.Decode(evTimeout.Payload, &timeoutFailed); err != nil || timeoutFailed.Error.Code != "LOOK_AROUND_PROBE_TIMEOUT" || !timeoutFailed.Error.Retryable {
 		t.Fatalf("expected retryable LOOK_AROUND_PROBE_TIMEOUT, got %+v err=%v", timeoutFailed, err)
+	}
+}
+
+func TestHandleLookAroundProbeCommandGHTimeoutAndCancel(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	grantRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(grantRoot, "notes.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	binDir := t.TempDir()
+	if runtime.GOOS == "windows" {
+		stubPath := filepath.Join(binDir, "gh.cmd")
+		if err := os.WriteFile(stubPath, []byte("@echo off\r\nping -n 30 127.0.0.1 >nul\r\n"), 0o700); err != nil {
+			t.Fatalf("write gh.cmd stub: %v", err)
+		}
+	} else {
+		stubPath := filepath.Join(binDir, "gh")
+		if err := os.WriteFile(stubPath, []byte("#!/bin/sh\nsleep 30\n"), 0o700); err != nil {
+			t.Fatalf("write gh stub: %v", err)
+		}
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	d := &Daemon{
+		computerID:      "comp-probe-gh",
+		protocolVersion: protocol.Version,
+		owners:          []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},
+		workspaceGrantRoots: map[string]lingercontext.WorkspaceGrant{
+			"grant-1": {
+				GrantID:  "grant-1",
+				TenantID: "tenant-1",
+				Path:     grantRoot,
+			},
+		},
+		lookAroundWakeCheck: func(context.Context) lookaroundprobe.WakeStatus {
+			return lookaroundprobe.WakeStatus{Awake: true}
+		},
+		now: func() time.Time { return now },
+	}
+
+	runCmd := func(ctx context.Context, cmdID string, timeoutMs uint64) protocol.Event {
+		t.Helper()
+		stream := &lockedTestStream{}
+		checkWake := false
+		includeGH := true
+		frame := wire.CapabilityLookAroundProbe{
+			ProtocolVersion:  protocol.Version,
+			CommandID:        cmdID,
+			RunnerID:         "comp-probe-gh",
+			TenantID:         "tenant-1",
+			OwnerActorID:     "owner-1",
+			ConnectionEpoch:  1,
+			ExpiresAt:        now.Add(30 * time.Second).Format(time.RFC3339Nano),
+			Type:             wire.TypeExecute,
+			Kind:             wire.KindLookAroundProbe,
+			WorkspaceGrantID: "grant-1",
+			ScopeRepos:       []string{"oldwinter/linger"},
+			CheckWake:        &checkWake,
+			IncludeGh:        &includeGH,
+			TimeoutMs:        &timeoutMs,
+		}
+		payload, err := json.Marshal(frame)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if err := d.handleLookAroundProbeCommand(ctx, stream, protocol.Command{
+			Type:            protocol.CommandCapabilityLookAroundProbe,
+			ProtocolVersion: protocol.Version,
+			CommandID:       frame.CommandID,
+			RunnerID:        frame.RunnerID,
+			TenantID:        frame.TenantID,
+			OwnerActorID:    frame.OwnerActorID,
+			ConnectionEpoch: frame.ConnectionEpoch,
+			Payload:         payload,
+		}); err != nil {
+			t.Fatalf("handleLookAroundProbeCommand(%s): %v", cmdID, err)
+		}
+		events := stream.snapshot()
+		if len(events) != 1 {
+			t.Fatalf("expected 1 event for %s, got %d", cmdID, len(events))
+		}
+		return events[0]
+	}
+
+	// Hanging gh stub must hit deadline and return retryable LOOK_AROUND_PROBE_TIMEOUT.
+	evTimeout := runCmd(context.Background(), "cmd-gh-timeout", 2000)
+	if evTimeout.Type != protocol.EventCapabilityLookAroundProbeFailed {
+		t.Fatalf("gh timeout event=%s, want failed", evTimeout.Type)
+	}
+	var timeoutFailed wire.CapabilityLookAroundProbeFailed
+	if err := wire.Decode(evTimeout.Payload, &timeoutFailed); err != nil || timeoutFailed.Error.Code != "LOOK_AROUND_PROBE_TIMEOUT" || !timeoutFailed.Error.Retryable {
+		t.Fatalf("expected retryable LOOK_AROUND_PROBE_TIMEOUT, got %+v err=%v", timeoutFailed, err)
+	}
+
+	// Canceling caller context while gh stub is running must return retryable LOOK_AROUND_PROBE_CANCELED.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(250 * time.Millisecond)
+		cancel()
+	}()
+	evCanceled := runCmd(cancelCtx, "cmd-gh-cancel", 5000)
+	if evCanceled.Type != protocol.EventCapabilityLookAroundProbeFailed {
+		t.Fatalf("gh cancel event=%s, want failed", evCanceled.Type)
+	}
+	var cancelFailed wire.CapabilityLookAroundProbeFailed
+	if err := wire.Decode(evCanceled.Payload, &cancelFailed); err != nil || cancelFailed.Error.Code != "LOOK_AROUND_PROBE_CANCELED" || !cancelFailed.Error.Retryable {
+		t.Fatalf("expected retryable LOOK_AROUND_PROBE_CANCELED, got %+v err=%v", cancelFailed, err)
 	}
 }

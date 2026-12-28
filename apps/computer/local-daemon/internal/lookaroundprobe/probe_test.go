@@ -425,3 +425,172 @@ func TestRunEnforcesGitProbeConcurrencyCap(t *testing.T) {
 		})
 	}
 }
+
+func TestRunFailsClosedOnCorruptAndInvalidHead(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	initRepo := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		cmd := exec.Command("git", "init", "-q", "-b", "main")
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init failed: %v\n%s", err, out)
+		}
+		return dir
+	}
+
+	// Baseline: genuine unborn repo succeeds with Head="unborn".
+	unbornDir := initRepo(t)
+	unbornRes, err := Run(context.Background(), Request{GrantRoot: unbornDir})
+	if err != nil {
+		t.Fatalf("Run(genuine unborn) unexpected error: %v", err)
+	}
+	if unbornRes.WorkspaceFingerprint == "" || unbornRes.RepoCount != 1 {
+		t.Fatalf("unexpected genuine unborn result: %+v", unbornRes)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, repoDir string)
+	}{
+		{
+			name: "empty_branch_ref_file",
+			mutate: func(t *testing.T, repoDir string) {
+				t.Helper()
+				refPath := filepath.Join(repoDir, ".git", "refs", "heads", "main")
+				if err := os.WriteFile(refPath, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "malformed_branch_ref_file",
+			mutate: func(t *testing.T, repoDir string) {
+				t.Helper()
+				refPath := filepath.Join(repoDir, ".git", "refs", "heads", "main")
+				if err := os.WriteFile(refPath, []byte("not-a-sha\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "invalid_symbolic_head",
+			mutate: func(t *testing.T, repoDir string) {
+				t.Helper()
+				headPath := filepath.Join(repoDir, ".git", "HEAD")
+				if err := os.WriteFile(headPath, []byte("ref: refs/heads/..bad\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "garbage_head",
+			mutate: func(t *testing.T, repoDir string) {
+				t.Helper()
+				headPath := filepath.Join(repoDir, ".git", "HEAD")
+				if err := os.WriteFile(headPath, []byte("garbage\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "detached_missing_commit_oid",
+			mutate: func(t *testing.T, repoDir string) {
+				t.Helper()
+				headPath := filepath.Join(repoDir, ".git", "HEAD")
+				if err := os.WriteFile(headPath, []byte("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repoDir := initRepo(t)
+			tc.mutate(t, repoDir)
+			res, err := Run(context.Background(), Request{GrantRoot: repoDir})
+			if err == nil {
+				t.Fatalf("expected Run(%s) to fail closed, but got result=%+v (unborn fp=%q)", tc.name, res, unbornRes.WorkspaceFingerprint)
+			}
+			if res.WorkspaceFingerprint != "" {
+				t.Fatalf("expected empty WorkspaceFingerprint on %s, got %q", tc.name, res.WorkspaceFingerprint)
+			}
+		})
+	}
+}
+
+func TestRunGHProbePropagatesTimeoutAndCancel(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "notes.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	req := Request{
+		GrantRoot:  root,
+		ScopeRepos: []string{"oldwinter/linger"},
+		IncludeGH:  true,
+		Timeout:    5 * time.Second,
+	}
+
+	t.Run("deadline_exceeded_propagates", func(t *testing.T) {
+		t.Parallel()
+		deps := probeDeps{
+			lookPathGH: func() (string, error) { return "/usr/bin/gh", nil },
+			runGH: func(_ context.Context, _ time.Duration, args ...string) ([]byte, error) {
+				if len(args) > 0 && args[0] == "pr" {
+					return nil, context.DeadlineExceeded
+				}
+				return []byte("[]"), nil
+			},
+		}
+		res, err := runWithDeps(context.Background(), req, deps)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got err=%v res=%+v", err, res)
+		}
+		if res.WorkspaceFingerprint != "" {
+			t.Fatalf("expected empty fingerprint on gh timeout, got %q", res.WorkspaceFingerprint)
+		}
+	})
+
+	t.Run("canceled_propagates", func(t *testing.T) {
+		t.Parallel()
+		deps := probeDeps{
+			lookPathGH: func() (string, error) { return "/usr/bin/gh", nil },
+			runGH: func(_ context.Context, _ time.Duration, _ ...string) ([]byte, error) {
+				return nil, context.Canceled
+			},
+		}
+		res, err := runWithDeps(context.Background(), req, deps)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got err=%v res=%+v", err, res)
+		}
+		if res.WorkspaceFingerprint != "" {
+			t.Fatalf("expected empty fingerprint on gh cancel, got %q", res.WorkspaceFingerprint)
+		}
+	})
+
+	t.Run("non_timeout_gh_error_skips_gracefully", func(t *testing.T) {
+		t.Parallel()
+		deps := probeDeps{
+			lookPathGH: func() (string, error) { return "/usr/bin/gh", nil },
+			runGH: func(_ context.Context, _ time.Duration, _ ...string) ([]byte, error) {
+				return nil, errors.New("gh not logged in")
+			},
+		}
+		res, err := runWithDeps(context.Background(), req, deps)
+		if err != nil {
+			t.Fatalf("expected graceful skip on non-timeout gh error, got err=%v", err)
+		}
+		if res.WorkspaceFingerprint == "" || res.GHDigestIncluded {
+			t.Fatalf("unexpected result on graceful gh skip: %+v", res)
+		}
+	})
+}

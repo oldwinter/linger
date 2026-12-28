@@ -29,6 +29,10 @@ const (
 	MaxCheckpointUntrackedFiles = 20000
 	// MaxCheckpointsPerRepo caps stored checkpoint metadata records per repository.
 	MaxCheckpointsPerRepo = 256
+
+	// Highest-precedence shadow attributes neutralize repo .gitattributes filters
+	// and EOL rules so checkpoints capture and restore exact raw bytes.
+	shadowGitAttributes = "* -text -eol -ident -filter -diff -working-tree-encoding\n"
 )
 
 var (
@@ -154,6 +158,18 @@ func resolveMainGitObjectsDir(repoRoot string) (string, error) {
 	return objDir, nil
 }
 
+func stripAllGitEnv(base []string) []string {
+	filtered := make([]string, 0, len(base))
+	for _, kv := range base {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(strings.ToUpper(key), "GIT_") {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	return filtered
+}
+
 func ensureShadowRepo(shadowDir, mainObjectsDir string) error {
 	headPath := filepath.Join(shadowDir, "HEAD")
 	if _, err := os.Stat(headPath); errors.Is(err, os.ErrNotExist) {
@@ -166,9 +182,16 @@ func ensureShadowRepo(shadowDir, mainObjectsDir string) error {
 			"-c", "core.eol=lf",
 			"-c", "core.safecrlf=false",
 			"-c", "core.symlinks=false",
+			"-c", "core.attributesfile=",
 			"init", "--bare", shadowDir,
 		)
 		process.Prepare(cmd)
+		cmd.Env = append(stripAllGitEnv(os.Environ()),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL="+os.DevNull,
+			"GIT_ATTR_NOSYSTEM=1",
+			"GIT_TERMINAL_PROMPT=0",
+		)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("init shadow repo: %w: %s", err, strings.TrimSpace(string(out)))
 		}
@@ -181,27 +204,27 @@ func ensureShadowRepo(shadowDir, mainObjectsDir string) error {
 			return err
 		}
 	}
+	attrPath := filepath.Join(shadowDir, "info", "attributes")
+	existingAttr, err := os.ReadFile(attrPath)
+	if err != nil || string(existingAttr) != shadowGitAttributes {
+		if err := transcript.WriteFileAtomic(attrPath, []byte(shadowGitAttributes)); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 func (s *ShadowCheckpointStore) shadowGitEnv(shadowDir, repoRoot string) []string {
 	indexPath := filepath.Join(shadowDir, "shadow.index")
-	base := os.Environ()
-	filtered := make([]string, 0, len(base)+8)
-	for _, kv := range base {
-		key, _, _ := strings.Cut(kv, "=")
-		if strings.EqualFold(key, "GIT_DIR") ||
-			strings.EqualFold(key, "GIT_WORK_TREE") ||
-			strings.EqualFold(key, "GIT_INDEX_FILE") ||
-			strings.EqualFold(key, "GIT_ALTERNATE_OBJECT_DIRECTORIES") {
-			continue
-		}
-		filtered = append(filtered, kv)
-	}
+	filtered := stripAllGitEnv(os.Environ())
 	return append(filtered,
 		"GIT_DIR="+shadowDir,
 		"GIT_WORK_TREE="+repoRoot,
 		"GIT_INDEX_FILE="+indexPath,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_ATTR_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME=Linger Shadow Checkpoint",
 		"GIT_AUTHOR_EMAIL=shadow@linger.local",
 		"GIT_COMMITTER_NAME=Linger Shadow Checkpoint",
@@ -210,14 +233,15 @@ func (s *ShadowCheckpointStore) shadowGitEnv(shadowDir, repoRoot string) []strin
 }
 
 func (s *ShadowCheckpointStore) runShadowGit(ctx context.Context, shadowDir, repoRoot string, args ...string) ([]byte, error) {
-	// Disable line-ending conversion and symlink materialization so capture and
-	// rewind preserve exact raw file bytes regardless of host Git config.
-	gitArgs := make([]string, 0, len(args)+8)
+	// Disable line-ending conversion, external attributes, and symlink
+	// materialization so capture and rewind preserve exact raw file bytes.
+	gitArgs := make([]string, 0, len(args)+10)
 	gitArgs = append(gitArgs,
 		"-c", "core.autocrlf=false",
 		"-c", "core.eol=lf",
 		"-c", "core.safecrlf=false",
 		"-c", "core.symlinks=false",
+		"-c", "core.attributesfile=",
 	)
 	gitArgs = append(gitArgs, args...)
 	cmd := exec.CommandContext(ctx, "git", gitArgs...)
@@ -660,6 +684,11 @@ func readTrackedFilesReadOnly(ctx context.Context, repoRoot string) map[string]s
 	cmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "ls-files", "-z")
 	process.Prepare(cmd)
 	cmd.Dir = repoRoot
+	cmd.Env = append(stripAllGitEnv(os.Environ()),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_TERMINAL_PROMPT=0",
+	)
 	raw, err := cmd.Output()
 	if err != nil {
 		return out
