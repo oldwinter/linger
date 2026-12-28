@@ -1634,6 +1634,61 @@ describe("LocalVaultsBridge security and native interop", () => {
     expect(t3RollbackErr).toContain(".linger-cli-launch.cjs");
     expect(t3RollbackErr).toContain(launcherBackups[0]!);
 
+    // 5a-2. Round 6 P1: Old Tier 3 -> New Tier 3 where EVERY renameSync(..., lingerx.cmd)
+    //       throws EPERM (both staged commit AND backup restore fail, leaving lingerx.cmd ENOENT)
+    //       must ALSO set aliasRollbackFailed and preserve BOTH live new .cjs AND old backup!
+    const t3Alias2RestoreFailEnv = makeWinFixture("linger-r6-p1-alias2-");
+    installWindowsCliWrappers({
+      targetDir: winTargetDir,
+      fsTargetDir: t3Alias2RestoreFailEnv.binDir,
+      daemonPath: oldTier3Daemon,
+    });
+    const oldAlias2Launcher = readFileSync(
+      path.join(t3Alias2RestoreFailEnv.binDir, ".linger-cli-launch.cjs"),
+      "utf8",
+    );
+    let alias2RestoreErr = "";
+    try {
+      installWindowsCliWrappers({
+        targetDir: winTargetDir,
+        fsTargetDir: t3Alias2RestoreFailEnv.binDir,
+        daemonPath: newTier3Daemon,
+        fsOps: {
+          renameSync: (src, dst) => {
+            if (String(dst).endsWith("lingerx.cmd")) {
+              throw Object.assign(new Error("EPERM: lingerx.cmd denied"), {
+                code: "EPERM",
+              });
+            }
+            renameSync(src, dst);
+          },
+        },
+      });
+    } catch (err) {
+      alias2RestoreErr = err instanceof Error ? err.message : String(err);
+    }
+    expect(
+      parseOwnedWindowsLauncher(
+        readFileSync(
+          path.join(t3Alias2RestoreFailEnv.binDir, ".linger-cli-launch.cjs"),
+          "utf8",
+        ),
+      )?.target,
+    ).toBe(newTier3Daemon);
+    const alias2LauncherBackups = readdirSync(
+      t3Alias2RestoreFailEnv.binDir,
+    ).filter((name) => name.startsWith(".linger-cli-launch.cjs.linger-bak-"));
+    expect(alias2LauncherBackups).toHaveLength(1);
+    expect(
+      readFileSync(
+        path.join(t3Alias2RestoreFailEnv.binDir, alias2LauncherBackups[0]!),
+        "utf8",
+      ),
+    ).toBe(oldAlias2Launcher);
+    expect(alias2RestoreErr).toContain("restore lingerx.cmd");
+    expect(alias2RestoreErr).toContain(".linger-cli-launch.cjs");
+    expect(alias2RestoreErr).toContain(alias2LauncherBackups[0]!);
+
     // 5b. Non-destructive displace-and-restore when all aliases roll back cleanly:
     //     direct renameSync throws EEXIST (non-overwriting FS), displace succeeds,
     //     and if restoring backup then throws EIO, displaced live .cjs is put right back!

@@ -1970,7 +1970,7 @@ export function installWindowsCliWrappers(
     }
   } catch (commitError) {
     const rollbackErrors: string[] = [];
-    let newAliasRollbackFailed = false;
+    let aliasRollbackFailed = false;
     for (let i = commitItems.length - 1; i >= 0; i -= 1) {
       const item = commitItems[i]!;
       const isLauncherItem = item.livePath === launcherPath;
@@ -1978,12 +1978,12 @@ export function installWindowsCliWrappers(
         if (item.stagedMovedToLive) {
           if (
             isLauncherItem &&
-            (newAliasRollbackFailed ||
+            (aliasRollbackFailed ||
               hasUnreadableLiveAlias(lingerPath, lingerxPath, fsOps))
           ) {
-            // An alias committed the new Tier 3 wrapper and failed to roll back
-            // (or cannot be read). Keep BOTH the live new .cjs AND the old
-            // backup intact rather than overwriting or deleting the live .cjs.
+            // An alias failed to roll back cleanly (or cannot be read).
+            // Keep BOTH the live new .cjs AND the old backup intact rather
+            // than overwriting or deleting the live .cjs.
             rollbackErrors.push(
               `preserve ${item.livePath} and backup ${item.backupPath}: live alias rollback incomplete or unreadable`,
             );
@@ -2001,7 +2001,7 @@ export function installWindowsCliWrappers(
             item.stagedMovedToLive = false;
           } catch (err) {
             if (!isLauncherItem) {
-              newAliasRollbackFailed = true;
+              aliasRollbackFailed = true;
             }
             rollbackErrors.push(
               `restore ${path.basename(item.livePath)} (${item.backupPath}): ${formatErrorWithCode(err)}`,
@@ -2021,6 +2021,9 @@ export function installWindowsCliWrappers(
             fsOps.renameSync(item.backupPath, item.livePath);
             item.liveMovedToBackup = false;
           } catch (err) {
+            if (!isLauncherItem) {
+              aliasRollbackFailed = true;
+            }
             rollbackErrors.push(
               `restore ${path.basename(item.livePath)} (${item.backupPath}): ${formatErrorWithCode(err)}`,
             );
@@ -2029,7 +2032,7 @@ export function installWindowsCliWrappers(
       } else if (item.stagedMovedToLive) {
         if (
           isLauncherItem &&
-          (newAliasRollbackFailed ||
+          (aliasRollbackFailed ||
             isLauncherReferencedOnDisk(lingerPath, lingerxPath, fsOps))
         ) {
           // Preserve .linger-cli-launch.cjs whenever either live alias still
@@ -2045,7 +2048,7 @@ export function installWindowsCliWrappers(
         } catch (err) {
           if (getErrnoCode(err) !== "ENOENT") {
             if (!isLauncherItem) {
-              newAliasRollbackFailed = true;
+              aliasRollbackFailed = true;
             }
             rollbackErrors.push(
               `remove staged ${item.livePath}: ${formatErrorWithCode(err)}`,
