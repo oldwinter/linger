@@ -266,8 +266,10 @@ func (a *App) authorizeUserArtifactOwnerAction(
 var (
 	agentSensitiveSecretPatterns = agentruntimestate.SensitiveSecretPatterns()
 	agentURLSignedParamPattern   = regexp.MustCompile(`(?i)[?#&;](?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)=`)
-	// Match all unicode.IsSpace characters (ASCII whitespace, \v, NEL U+0085, and \p{Z} including NBSP/U+2028/U+2029) around '='.
-	agentSignedParamKeyEqPattern = regexp.MustCompile(`(?i)(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)[\s\p{Z}\v\x{0085}]*=[\s\p{Z}\v\x{0085}]*`)
+	// Match signed/token key followed by any unicode.IsSpace characters and '='.
+	// Trailing whitespace after '=' is skipped in Go so consecutive empty
+	// assignments (e.g. sig=\u2028token="fixture") never consume the next key.
+	agentSignedParamKeyEqPattern = regexp.MustCompile(`(?i)(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)[\s\p{Z}\v\x{0085}]*=`)
 )
 
 func isASCIIAlphaNum(b byte) bool {
@@ -314,11 +316,33 @@ func signedParamQuoteSlot(quote byte) int {
 	}
 }
 
+type signedParamMatch struct {
+	keyStart int
+	eqEnd    int
+	valStart int
+}
+
 type signedParamScanState struct {
 	bracketClosersBuilt bool
 	bracketClosers      map[int]int
 	noCloserUntil       [3]int
 	signedValStarts     map[int]struct{}
+}
+
+func isQuotedSignedValOpener(value string, quotePos int, quote rune) bool {
+	nextPos := quotePos + utf8.RuneLen(quote)
+	if nextPos >= len(value) {
+		return false
+	}
+	nextR, _ := utf8.DecodeRuneInString(value[nextPos:])
+	if nextR == quote || unicode.IsSpace(nextR) || nextR < 0x20 || nextR == 0x7f {
+		return false
+	}
+	switch nextR {
+	case ')', ']', '}', '>', ',', ';', '&':
+		return false
+	}
+	return true
 }
 
 func buildSignedParamBracketClosers(value string) map[int]int {
@@ -395,7 +419,7 @@ func scanSignedParamValue(value string, valStart int, state *signedParamScanStat
 						break
 					}
 					if r == rune(closeDelim) {
-						if _, isNextValStart := state.signedValStarts[j]; isNextValStart {
+						if _, isNextValStart := state.signedValStarts[j]; isNextValStart && isQuotedSignedValOpener(value, j, r) {
 							// This quote opens the next signed parameter's value, not ours.
 							stoppedEarly = true
 							break
@@ -441,43 +465,67 @@ func scanSignedParamValue(value string, valStart int, state *signedParamScanStat
 }
 
 func redactSignedParams(value string) string {
-	matches := agentSignedParamKeyEqPattern.FindAllStringIndex(value, -1)
-	if len(matches) == 0 {
+	rawMatches := agentSignedParamKeyEqPattern.FindAllStringIndex(value, -1)
+	if len(rawMatches) == 0 {
+		return value
+	}
+	validMatches := make([]signedParamMatch, 0, len(rawMatches))
+	for _, loc := range rawMatches {
+		keyStart, eqEnd := loc[0], loc[1]
+		if keyStart > 0 && isSignedParamKeyChar(value[keyStart-1]) {
+			// Compound identifier such as show-token=false or my_sig=1; leave intact.
+			continue
+		}
+		valStart := eqEnd
+		for valStart < len(value) {
+			r, size := utf8.DecodeRuneInString(value[valStart:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			valStart += size
+		}
+		validMatches = append(validMatches, signedParamMatch{
+			keyStart: keyStart,
+			eqEnd:    eqEnd,
+			valStart: valStart,
+		})
+	}
+	if len(validMatches) == 0 {
 		return value
 	}
 	state := signedParamScanState{
-		signedValStarts: make(map[int]struct{}, len(matches)),
+		signedValStarts: make(map[int]struct{}, len(validMatches)),
 	}
-	for _, loc := range matches {
-		keyStart, valStart := loc[0], loc[1]
-		if keyStart > 0 && isSignedParamKeyChar(value[keyStart-1]) {
+	for i, m := range validMatches {
+		if i+1 < len(validMatches) && validMatches[i+1].keyStart == m.valStart {
 			continue
 		}
-		if valStart < len(value) {
-			state.signedValStarts[valStart] = struct{}{}
+		if m.valStart < len(value) {
+			if closeDelim, wrapped := signedParamWrapperClose(value[m.valStart]); wrapped && closeDelim == value[m.valStart] {
+				state.signedValStarts[m.valStart] = struct{}{}
+			}
 		}
 	}
 	var out strings.Builder
 	out.Grow(len(value))
 	pos := 0
-	for _, loc := range matches {
-		keyStart, valStart := loc[0], loc[1]
-		if keyStart < pos {
+	for i, m := range validMatches {
+		if m.keyStart < pos {
 			continue
 		}
-		if keyStart > 0 && isSignedParamKeyChar(value[keyStart-1]) {
-			// Compound identifier such as show-token=false or my_sig=1; leave intact.
-			out.WriteString(value[pos:valStart])
-			pos = valStart
+		if i+1 < len(validMatches) && validMatches[i+1].keyStart == m.valStart {
+			// Empty assignment immediately followed by another signed assignment
+			// (e.g. sig=\u2028token="fixture"): leave this key= intact so the next
+			// assignment redacts its full value cleanly.
 			continue
 		}
-		valEnd := scanSignedParamValue(value, valStart, &state)
-		if valEnd <= valStart {
-			out.WriteString(value[pos:valStart])
-			pos = valStart
+		valEnd := scanSignedParamValue(value, m.valStart, &state)
+		if valEnd <= m.valStart {
+			out.WriteString(value[pos:m.eqEnd])
+			pos = m.eqEnd
 			continue
 		}
-		out.WriteString(value[pos:keyStart])
+		out.WriteString(value[pos:m.keyStart])
 		out.WriteString("[REDACTED]")
 		pos = valEnd
 	}

@@ -1271,16 +1271,42 @@ func TestAgentLibraryGallerySanitizationControlBidiSecretsAndNonNullArrays(t *te
 		t.Fatalf("confirmation card wrapped rationale mismatch: got %q want %q", got, wantWrappedRationale)
 	}
 
-	// Gallery list also redacts Unicode line-separator and newline whitespace around '='.
+	// Gallery list also redacts Unicode line-separator/newline whitespace around '=', empty assignments
+	// followed by a quoted/wrapped secret, and quoted values ending with 'token='.
 	svc.mu.Lock()
-	svc.records["doc_ver_gen_1"].item.RoomName = "sig=\u2028fixture sig=\u2029fixture sig=\nfixture"
+	svc.records["doc_ver_gen_1"].item.RoomName = "sig=\u2028fixture sig=\u2029fixture sig=\nfixture sig=\u2028token=\"fixture\""
+	svc.records["doc_ver_up_1"].item.RoomName = `sig="left fixture token=", ok (sig="left fixture token=")`
 	svc.mu.Unlock()
 	wsListRec := doGalleryHTTP(router, http.MethodGet, "/api/agent/v1/library/gallery", legacyToken, nil, nil)
 	if wsListRec.Code != http.StatusOK {
 		t.Fatalf("GET gallery with whitespace-separated signed params got %d, want 200", wsListRec.Code)
 	}
 	if strings.Contains(wsListRec.Body.String(), "fixture") {
-		t.Fatalf("gallery list leaked whitespace-separated signed param: %s", wsListRec.Body.String())
+		t.Fatalf("gallery list leaked whitespace-separated or quoted signed param: %s", wsListRec.Body.String())
+	}
+	var wsListResp teamhubagentapi.AgentLibraryGalleryListResponse
+	if err := json.Unmarshal(wsListRec.Body.Bytes(), &wsListResp); err != nil {
+		t.Fatalf("decode ws list response: %v", err)
+	}
+	for _, item := range wsListResp.Items {
+		if item.DocumentVersionId == "doc_ver_up_1" && item.RoomName != "[REDACTED], ok ([REDACTED])" {
+			t.Fatalf("gallery list closing-quote room_name = %q, want %q", item.RoomName, "[REDACTED], ok ([REDACTED])")
+		}
+	}
+
+	// Confirmation card rationale handles empty assignments before quoted secrets and closing quotes after 'token='.
+	clearEdgeBody, _ := json.Marshal(map[string]any{
+		"origin":    "uploaded",
+		"room_id":   svc.records["doc_ver_up_1"].item.RoomID,
+		"rationale": "sig=\u2028token=\"fixture\" sig=\"left fixture token=\", ok (sig=\"left fixture token=\")",
+	})
+	clearEdgeRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, clearEdgeBody, nil)
+	if clearEdgeRec.Code != http.StatusOK || cards.count() != 5 {
+		t.Fatalf("clear edge rationale card creation failed: status=%d cards=%d body=%s", clearEdgeRec.Code, cards.count(), clearEdgeRec.Body.String())
+	}
+	wantEdgeRationale := "sig= [REDACTED] [REDACTED], ok ([REDACTED])"
+	if got := cards.cardAt(4).command.CliActionConfirmation.View.AgentRationale; got != wantEdgeRationale {
+		t.Fatalf("confirmation card edge rationale mismatch: got %q want %q", got, wantEdgeRationale)
 	}
 
 	// Empty gallery serializes [] for items and rooms (never JSON null).

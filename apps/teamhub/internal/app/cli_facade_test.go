@@ -378,12 +378,65 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 			in:   "token=`secret1 token=`secret2",
 			want: "[REDACTED] [REDACTED]",
 		},
+		{
+			in:   `sig= token="fixture"`,
+			want: "sig= [REDACTED]",
+		},
+		{
+			in:   "sig=sig=secret",
+			want: "sig=[REDACTED]",
+		},
+		{
+			in:   `sig="left fixture token="`,
+			want: "[REDACTED]",
+		},
+		{
+			in:   `sig="left fixture token=", ok`,
+			want: "[REDACTED], ok",
+		},
+		{
+			in:   `(sig="left fixture token=")`,
+			want: "([REDACTED])",
+		},
+		{
+			in:   "sig=abc==",
+			want: "[REDACTED]",
+		},
 	} {
 		if got := SanitizeAgentRationale(tc.in); got != tc.want {
 			t.Fatalf("SanitizeAgentRationale(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 		if got := SanitizeAgentSensitiveText(tc.in); got != tc.want {
 			t.Fatalf("SanitizeAgentSensitiveText(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	// Empty assignments separated by line breaks or Unicode separators must not consume the next key=.
+	for _, tc := range []struct {
+		in            string
+		wantSensitive string
+		wantRationale string
+	}{
+		{
+			in:            "sig=\u2028token=\"fixture\"",
+			wantSensitive: "sig=\u2028[REDACTED]",
+			wantRationale: "sig= [REDACTED]",
+		},
+		{
+			in:            "sig=\ntoken=\"fixture\"",
+			wantSensitive: "sig=\n[REDACTED]",
+			wantRationale: "sig= [REDACTED]",
+		},
+		{
+			in:            "sig=\u2029token={fixture}",
+			wantSensitive: "sig=\u2029[REDACTED]",
+			wantRationale: "sig= [REDACTED]",
+		},
+	} {
+		if got := SanitizeAgentSensitiveText(tc.in); got != tc.wantSensitive {
+			t.Fatalf("SanitizeAgentSensitiveText(%q) = %q, want %q", tc.in, got, tc.wantSensitive)
+		}
+		if got := SanitizeAgentRationale(tc.in); got != tc.wantRationale {
+			t.Fatalf("SanitizeAgentRationale(%q) = %q, want %q", tc.in, got, tc.wantRationale)
 		}
 	}
 	// Linear-time stress check on 5,000 repeated same-line unclosed wrapped values (strict O(n), zero leaks).
