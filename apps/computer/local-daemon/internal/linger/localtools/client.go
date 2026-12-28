@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"sync"
 	"sync/atomic"
@@ -21,7 +22,10 @@ import (
 
 const maxMCPBytes = 24 * 1024 * 1024
 
-var errOutcomeUnknown = errors.New("local tool outcome is unknown")
+var (
+	errOutcomeUnknown  = errors.New("local tool outcome is unknown")
+	clientCloseTimeout = 10 * time.Second
+)
 
 type rpcReply struct {
 	ID     uint64          `json:"id"`
@@ -41,14 +45,17 @@ type mcpClient struct {
 	stop            context.CancelFunc
 	closeOnce       sync.Once
 	closing         atomic.Bool
+	closeTimedOut   atomic.Bool
 	err             error
 	onClose         func()
 	rejectReason    string
 	relayClosed     atomic.Bool
-	writeInFlight   bool
+	nextWriteID     uint64
+	inFlightWriteID uint64
 	writeAbandoned  bool
 	writeCorrupted  bool
 	beforeWrite     func()
+	afterWriteAdmit func()
 	onWriteSlotWait func()
 	// observe, when set, sees every completed tool call and its result.
 	observe func(params any, result json.RawMessage)
@@ -133,6 +140,24 @@ func (c *mcpClient) getBeforeWrite() func() {
 	return c.beforeWrite
 }
 
+func (c *mcpClient) setAfterWriteAdmit(fn func()) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.afterWriteAdmit = fn
+	c.mu.Unlock()
+}
+
+func (c *mcpClient) getAfterWriteAdmit() func() {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.afterWriteAdmit
+}
+
 func (c *mcpClient) setOnWriteSlotWait(fn func()) {
 	if c == nil {
 		return
@@ -151,6 +176,13 @@ func (c *mcpClient) getOnWriteSlotWait() func() {
 	return c.onWriteSlotWait
 }
 
+func (c *mcpClient) isClosing() bool {
+	if c == nil {
+		return true
+	}
+	return c.closing.Load()
+}
+
 func (c *mcpClient) isWriteCorrupted() bool {
 	if c == nil {
 		return false
@@ -160,15 +192,15 @@ func (c *mcpClient) isWriteCorrupted() bool {
 	return c.writeCorrupted
 }
 
-// hasUnrecoverableWrite reports whether a writer goroutine is still blocked
-// inside stdin.Write or a partial write already corrupted stdio framing.
-func (c *mcpClient) hasUnrecoverableWrite() bool {
+// activeWriteID returns the non-zero ID of a write currently executing inside
+// stdin.Write, or 0 when no write is in-flight.
+func (c *mcpClient) activeWriteID() uint64 {
 	if c == nil {
-		return false
+		return 0
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.writeInFlight || c.writeCorrupted
+	return c.inFlightWriteID
 }
 
 // reusable reports whether this client is open and has no in-flight,
@@ -179,7 +211,7 @@ func (c *mcpClient) reusable() bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return !c.writeInFlight && !c.writeAbandoned && !c.writeCorrupted
+	return c.inFlightWriteID == 0 && !c.writeAbandoned && !c.writeCorrupted
 }
 
 func startClient(ctx context.Context, command string, args []string, cwd string, env []string) (*mcpClient, error) {
@@ -317,15 +349,26 @@ func (c *mcpClient) write(ctx context.Context, data []byte) error {
 	return c.writeWithPreCheck(ctx, "", nil, data)
 }
 
+type writeDeadliner interface {
+	SetWriteDeadline(time.Time) error
+}
+
 type writeResult struct {
 	n       int
 	err     error
 	aborted bool
 }
 
+func (c *mcpClient) closedErr(ctx context.Context) error {
+	if ctx != nil && ctx.Err() != nil {
+		return errors.Join(context.Cause(ctx), io.ErrClosedPipe)
+	}
+	return io.ErrClosedPipe
+}
+
 func classifyWriteResult(ctx context.Context, res writeResult) error {
 	if res.aborted {
-		if ctx.Err() != nil {
+		if ctx != nil && ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
 		return io.ErrClosedPipe
@@ -334,10 +377,13 @@ func classifyWriteResult(ctx context.Context, res writeResult) error {
 		return nil
 	}
 	if res.n > 0 {
-		if ctx.Err() != nil {
+		if ctx != nil && ctx.Err() != nil {
 			return errors.Join(errOutcomeUnknown, context.Cause(ctx), res.err)
 		}
 		return errors.Join(errOutcomeUnknown, res.err)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return errors.Join(context.Cause(ctx), res.err)
 	}
 	return res.err
 }
@@ -355,18 +401,33 @@ func classifyCancelledWriteResult(ctx context.Context, res writeResult) error {
 	return errors.Join(context.Cause(ctx), res.err)
 }
 
-func classifyClosedWriteResult(res writeResult) error {
+func classifyClosedWriteResult(ctx context.Context, res writeResult) error {
 	if res.aborted {
+		if ctx != nil && ctx.Err() != nil {
+			return errors.Join(context.Cause(ctx), io.ErrClosedPipe)
+		}
 		return io.ErrClosedPipe
 	}
 	if res.err == nil {
 		return nil
 	}
 	if res.n > 0 {
+		if ctx != nil && ctx.Err() != nil {
+			if errors.Is(res.err, io.ErrClosedPipe) {
+				return errors.Join(errOutcomeUnknown, context.Cause(ctx), res.err)
+			}
+			return errors.Join(errOutcomeUnknown, context.Cause(ctx), io.ErrClosedPipe, res.err)
+		}
 		if errors.Is(res.err, io.ErrClosedPipe) {
 			return errors.Join(errOutcomeUnknown, res.err)
 		}
 		return errors.Join(errOutcomeUnknown, io.ErrClosedPipe, res.err)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		if errors.Is(res.err, io.ErrClosedPipe) {
+			return errors.Join(context.Cause(ctx), res.err)
+		}
+		return errors.Join(context.Cause(ctx), io.ErrClosedPipe, res.err)
 	}
 	if errors.Is(res.err, io.ErrClosedPipe) {
 		return res.err
@@ -374,12 +435,134 @@ func classifyClosedWriteResult(res writeResult) error {
 	return errors.Join(io.ErrClosedPipe, res.err)
 }
 
+// writeSyncWithDeadline performs a synchronous, deadline-interruptible write on
+// pollable writers (Linux/macOS os.Pipe from exec.Cmd.StdinPipe and net.Pipe).
+// Because Write runs synchronously on the caller goroutine and Go's poller
+// checks the write deadline before syscall.Write, cancellation cannot return
+// before Write has settled and cannot trigger a first Write after cancel returns.
+func (c *mcpClient) writeSyncWithDeadline(ctx context.Context, wd writeDeadliner, payload []byte) (handled bool, err error) {
+	if probeErr := wd.SetWriteDeadline(time.Time{}); probeErr != nil {
+		if errors.Is(probeErr, os.ErrClosed) || errors.Is(probeErr, io.ErrClosedPipe) {
+			return true, c.closedErr(ctx)
+		}
+		return false, nil
+	}
+	var dlMu sync.Mutex
+	var writeDone bool
+	expire := func() {
+		dlMu.Lock()
+		if !writeDone {
+			_ = wd.SetWriteDeadline(time.Unix(1, 0))
+		}
+		dlMu.Unlock()
+	}
+	stopCtx := context.AfterFunc(ctx, expire)
+	var stopDone, doneExited chan struct{}
+	if c.done != nil {
+		stopDone = make(chan struct{})
+		doneExited = make(chan struct{})
+		go func() {
+			defer close(doneExited)
+			select {
+			case <-c.done:
+				expire()
+			case <-stopDone:
+			}
+		}()
+	}
+	cleanupWatchers := func() {
+		dlMu.Lock()
+		writeDone = true
+		_ = wd.SetWriteDeadline(time.Time{})
+		dlMu.Unlock()
+		stopCtx()
+		if stopDone != nil {
+			close(stopDone)
+			<-doneExited
+		}
+	}
+
+	if hook := c.getBeforeWrite(); hook != nil {
+		hook()
+	}
+	if ctx.Err() != nil {
+		cleanupWatchers()
+		return true, context.Cause(ctx)
+	}
+	if c.closed() || c.closing.Load() || c.isWriteCorrupted() {
+		cleanupWatchers()
+		return true, c.closedErr(ctx)
+	}
+	if hook := c.getAfterWriteAdmit(); hook != nil {
+		hook()
+	}
+
+	c.mu.Lock()
+	c.nextWriteID++
+	writeID := c.nextWriteID
+	c.inFlightWriteID = writeID
+	c.mu.Unlock()
+
+	n, writeErr := c.stdin.Write(payload)
+	if writeErr == nil && n < len(payload) {
+		writeErr = io.ErrShortWrite
+	}
+
+	cleanupWatchers()
+
+	c.mu.Lock()
+	if c.inFlightWriteID == writeID {
+		c.inFlightWriteID = 0
+	}
+	if writeErr != nil && n > 0 {
+		c.writeCorrupted = true
+	} else if writeErr != nil && errors.Is(writeErr, os.ErrDeadlineExceeded) {
+		c.writeAbandoned = true
+	}
+	c.mu.Unlock()
+
+	if writeErr == nil {
+		return true, nil
+	}
+	if n > 0 {
+		if errors.Is(writeErr, os.ErrDeadlineExceeded) {
+			if ctx.Err() != nil && (c.closed() || c.closing.Load()) {
+				return true, errors.Join(errOutcomeUnknown, context.Cause(ctx), io.ErrClosedPipe)
+			}
+			if ctx.Err() != nil {
+				return true, errors.Join(errOutcomeUnknown, context.Cause(ctx))
+			}
+			return true, errors.Join(errOutcomeUnknown, io.ErrClosedPipe)
+		}
+		if ctx.Err() != nil {
+			return true, errors.Join(errOutcomeUnknown, context.Cause(ctx), writeErr)
+		}
+		return true, errors.Join(errOutcomeUnknown, writeErr)
+	}
+	if errors.Is(writeErr, os.ErrDeadlineExceeded) {
+		if ctx.Err() != nil && (c.closed() || c.closing.Load()) {
+			return true, errors.Join(context.Cause(ctx), io.ErrClosedPipe)
+		}
+		if ctx.Err() != nil {
+			return true, context.Cause(ctx)
+		}
+		return true, io.ErrClosedPipe
+	}
+	if ctx.Err() != nil {
+		return true, errors.Join(context.Cause(ctx), writeErr)
+	}
+	return true, writeErr
+}
+
 func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params any, data []byte) error {
 	if len(data) > 1024*1024 {
 		return errors.New("local MCP request is too large")
 	}
+	if err := ctx.Err(); err != nil {
+		return context.Cause(ctx)
+	}
 	if c.closed() || c.closing.Load() || c.isWriteCorrupted() {
-		return io.ErrClosedPipe
+		return c.closedErr(ctx)
 	}
 	select {
 	case c.writeSlot <- struct{}{}:
@@ -392,7 +575,7 @@ func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-c.done:
-			return io.ErrClosedPipe
+			return c.closedErr(ctx)
 		}
 	}
 	slotOwnedByWriter := false
@@ -405,7 +588,7 @@ func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params
 		return context.Cause(ctx)
 	}
 	if c.closed() || c.closing.Load() || c.isWriteCorrupted() {
-		return io.ErrClosedPipe
+		return c.closedErr(ctx)
 	}
 	if method != "" {
 		if check := mcpPreWriteCheckFromContext(ctx); check != nil {
@@ -414,46 +597,61 @@ func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params
 			}
 		}
 	}
-	// Coordinate writer entry with caller cancellation under c.mu so cancel
-	// racing the spawn can never write bytes after cancel returns, while once
-	// stdin.Write starts the writer owns writeSlot and keeps the transport
-	// alive so original-owner cleanup (such as CUA end_session) can drain.
 	payload := make([]byte, len(data)+1)
 	copy(payload, data)
 	payload[len(data)] = '\n'
+
+	// Prefer synchronous deadline-interruptible writes on pollable pipes
+	// (Linux/macOS os.Pipe and net.Pipe), eliminating goroutine-spawn and
+	// post-unlock gaps completely while keeping the transport alive on cancel.
+	if wd, ok := c.stdin.(writeDeadliner); ok {
+		if handled, err := c.writeSyncWithDeadline(ctx, wd, payload); handled {
+			return err
+		}
+	}
+
+	// Fallback for non-pollable writers (Windows anonymous pipes and custom
+	// non-deadline io.WriteCloser implementations): coordinate writer admission
+	// and completion publication atomically under c.mu, transferring writeSlot
+	// ownership to the writer goroutine so frames cannot interleave.
 	finished := make(chan writeResult, 1)
 	var started, aborted bool
 	slotOwnedByWriter = true
 	go func() {
-		inFlight := false
+		var writeID uint64
 		released := false
-		release := func() {
-			if inFlight {
+		defer func() {
+			if writeID != 0 || !released {
 				c.mu.Lock()
-				c.writeInFlight = false
+				if writeID != 0 && c.inFlightWriteID == writeID {
+					c.inFlightWriteID = 0
+					writeID = 0
+				}
+				if !released {
+					released = true
+					<-c.writeSlot
+				}
 				c.mu.Unlock()
-				inFlight = false
 			}
-			if !released {
-				released = true
-				<-c.writeSlot
-			}
-		}
-		defer release()
+		}()
 		if hook := c.getBeforeWrite(); hook != nil {
 			hook()
 		}
 		c.mu.Lock()
 		if aborted || ctx.Err() != nil || c.closed() || c.closing.Load() || c.writeCorrupted {
 			aborted = true
-			c.mu.Unlock()
-			release()
+			if !released {
+				released = true
+				<-c.writeSlot
+			}
 			finished <- writeResult{aborted: true}
+			c.mu.Unlock()
 			return
 		}
 		started = true
-		c.writeInFlight = true
-		inFlight = true
+		c.nextWriteID++
+		writeID = c.nextWriteID
+		c.inFlightWriteID = writeID
 		c.mu.Unlock()
 
 		n, err := c.stdin.Write(payload)
@@ -461,15 +659,23 @@ func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params
 			err = io.ErrShortWrite
 		}
 
+		// Publish completion atomically under c.mu together with clearing
+		// inFlightWriteID, recording partial-write corruption, and releasing
+		// writeSlot (non-blocking: writer owns the sole token; finished has cap 1).
 		c.mu.Lock()
-		c.writeInFlight = false
-		inFlight = false
+		if c.inFlightWriteID == writeID {
+			c.inFlightWriteID = 0
+		}
+		writeID = 0
 		if err != nil && n > 0 {
 			c.writeCorrupted = true
 		}
-		c.mu.Unlock()
-		release()
+		if !released {
+			released = true
+			<-c.writeSlot
+		}
 		finished <- writeResult{n: n, err: err}
+		c.mu.Unlock()
 	}()
 	select {
 	case res := <-finished:
@@ -495,15 +701,18 @@ func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params
 		if !started {
 			aborted = true
 			c.mu.Unlock()
-			return io.ErrClosedPipe
+			return c.closedErr(ctx)
 		}
 		select {
 		case res := <-finished:
 			c.mu.Unlock()
-			return classifyClosedWriteResult(res)
+			return classifyClosedWriteResult(ctx, res)
 		default:
 			c.writeAbandoned = true
 			c.mu.Unlock()
+			if ctx.Err() != nil {
+				return errors.Join(errOutcomeUnknown, context.Cause(ctx), io.ErrClosedPipe)
+			}
 			return errors.Join(errOutcomeUnknown, io.ErrClosedPipe)
 		}
 	}
@@ -564,6 +773,9 @@ func (c *mcpClient) requestWithObserve(ctx context.Context, method string, param
 			}
 		default:
 		}
+		if ctx.Err() != nil {
+			return nil, errors.Join(errOutcomeUnknown, context.Cause(ctx), io.ErrUnexpectedEOF)
+		}
 		return nil, errors.Join(errOutcomeUnknown, io.ErrUnexpectedEOF)
 	}
 }
@@ -586,11 +798,27 @@ func (c *mcpClient) notify(ctx context.Context, method string, params any) error
 	return c.write(ctx, data)
 }
 
+func (c *mcpClient) confirmExited() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// process.Run joins cleanup failures when WaitEmpty fails. Only
+	// cancellation or a bare exit error from an intentionally stopped
+	// child confirms cleanup; a joined or other error remains unknown.
+	if c.err != nil && c.err != context.Canceled { //nolint:errorlint // A wrapped cause may also contain a cleanup failure.
+		if _, ok := c.err.(*exec.ExitError); !ok { //nolint:errorlint // Only a bare exit error confirms cleanup.
+			return errors.Join(mcpproxy.ErrCleanupUnconfirmed, fmt.Errorf("local MCP child cleanup failed: %w", c.err))
+		}
+	}
+	return nil
+}
+
 func (c *mcpClient) close() error {
 	if c == nil {
 		return nil
 	}
+	firstClose := false
 	c.closeOnce.Do(func() {
+		firstClose = true
 		c.closing.Store(true)
 		c.mu.Lock()
 		onClose := c.onClose
@@ -603,18 +831,19 @@ func (c *mcpClient) close() error {
 	})
 	select {
 	case <-c.exited:
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		// process.Run joins cleanup failures when WaitEmpty fails. Only
-		// cancellation or a bare exit error from an intentionally stopped
-		// child confirms cleanup; a joined or other error remains unknown.
-		if c.err != nil && c.err != context.Canceled { //nolint:errorlint // A wrapped cause may also contain a cleanup failure.
-			if _, ok := c.err.(*exec.ExitError); !ok { //nolint:errorlint // Only a bare exit error confirms cleanup.
-				return errors.Join(mcpproxy.ErrCleanupUnconfirmed, fmt.Errorf("local MCP child cleanup failed: %w", c.err))
-			}
-		}
-		return nil
-	case <-time.After(10 * time.Second):
+		return c.confirmExited()
+	default:
+	}
+	if !firstClose && c.closeTimedOut.Load() {
+		return errors.Join(mcpproxy.ErrCleanupUnconfirmed, errors.New("local MCP child did not stop"))
+	}
+	timer := time.NewTimer(clientCloseTimeout)
+	defer timer.Stop()
+	select {
+	case <-c.exited:
+		return c.confirmExited()
+	case <-timer.C:
+		c.closeTimedOut.Store(true)
 		return errors.Join(mcpproxy.ErrCleanupUnconfirmed, errors.New("local MCP child did not stop"))
 	}
 }

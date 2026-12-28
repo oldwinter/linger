@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"math"
@@ -5631,6 +5632,7 @@ func (c *cuaSession) drain() error {
 	if c.ended {
 		return nil
 	}
+	priorWriteID := c.client.activeWriteID()
 	ctx, cancel := cleanupContext()
 	defer cancel()
 	for _, session := range []struct {
@@ -5652,12 +5654,13 @@ func (c *cuaSession) drain() error {
 					c.desktop = false
 					break
 				}
-				if c.client != nil && c.client.hasUnrecoverableWrite() {
-					// A wedged or stream-corrupted write cannot deliver end_session
-					// over this stdio transport. Close the child proxy now so the
-					// blocked writer exits and future retries fail fast instead of
-					// stalling for cleanupTimeout repeatedly, while keeping cleanup
-					// unconfirmed and the action journal blocked.
+				// Reclaim a mutated client only when its stdio stream is corrupted
+				// or a write that was already wedged before drain() started is still
+				// stuck after cleanupTimeout — never kill a responsive driver whose
+				// final end_session poll simply crossed the cleanup deadline, and
+				// never repeat close() once already reclaimed.
+				wedgedPriorWrite := priorWriteID != 0 && c.client.activeWriteID() == priorWriteID
+				if c.client != nil && !c.client.isClosing() && (c.client.isWriteCorrupted() || wedgedPriorWrite) {
 					if closeErr := c.client.close(); closeErr != nil {
 						return errors.Join(err, closeErr)
 					}
@@ -5681,6 +5684,9 @@ func (c *cuaSession) endSessionLocked(ctx context.Context, label string) error {
 	for {
 		if c.driverStoppedLocked() {
 			return nil
+		}
+		if c.client == nil || c.client.closed() || c.client.isClosing() {
+			return errors.Join(mcpproxy.ErrCleanupUnconfirmed, io.ErrClosedPipe)
 		}
 		result, err := c.client.request(ctx, "tools/call", map[string]any{"name": "end_session", "arguments": map[string]string{"session": label}})
 		if err != nil {
