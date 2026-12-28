@@ -11,6 +11,7 @@ import { Link, useLocation, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Select, SelectItem } from "@/components/ui/select";
+import { LogoutConfirmationDialog } from "@/features/auth/account-menu";
 import { authMessages } from "@/features/auth/auth.messages";
 import { useLogout } from "@/features/auth/use-logout";
 import {
@@ -20,6 +21,7 @@ import {
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import { RichMessage, useT } from "@/i18n/use-translation";
 
 import { computerSetupMessages } from "./computer-setup.messages";
@@ -38,6 +40,7 @@ interface ConnectRequest {
 
 interface VerifiedSession {
   readonly accountId: string;
+  readonly email: string | null;
   readonly sessionId: string;
 }
 
@@ -73,7 +76,10 @@ function extractVerifiedSession(data: unknown): VerifiedSession | null {
   const record = data as {
     readonly id?: unknown;
     readonly identity?: {
-      readonly account?: { readonly id?: unknown };
+      readonly account?: {
+        readonly email?: unknown;
+        readonly id?: unknown;
+      };
     };
   };
   const sessionId =
@@ -85,7 +91,12 @@ function extractVerifiedSession(data: unknown): VerifiedSession | null {
     record.identity.account.id.trim().length > 0
       ? record.identity.account.id
       : null;
-  return sessionId && accountId ? { accountId, sessionId } : null;
+  const email =
+    typeof record.identity?.account?.email === "string" &&
+    record.identity.account.email.trim().length > 0
+      ? record.identity.account.email
+      : null;
+  return sessionId && accountId ? { accountId, email, sessionId } : null;
 }
 
 export function ConnectComputerPage({
@@ -117,6 +128,9 @@ export function ConnectComputerPage({
 
   const verifiedSession =
     session.status === "success" ? extractVerifiedSession(session.data) : null;
+  const sessionUnavailable =
+    session.isError ||
+    (session.status === "success" && verifiedSession === null);
   const contextKey =
     request && selectedTenant && verifiedSession
       ? JSON.stringify([
@@ -130,6 +144,18 @@ export function ConnectComputerPage({
           verifiedSession.accountId,
         ])
       : null;
+
+  // Explicitly clear stale replacement/error state on context transitions so
+  // navigating A -> B -> A never resurrects an earlier attempt's outcome.
+  const [prevContextKey, setPrevContextKey] = useState<string | null>(
+    contextKey,
+  );
+  if (prevContextKey !== contextKey) {
+    setPrevContextKey(contextKey);
+    if (replacement !== null) setReplacement(null);
+    if (enrollmentErrorContext !== null) setEnrollmentErrorContext(null);
+  }
+
   const replacementReason =
     replacement && replacement.contextKey === contextKey
       ? replacement.reason
@@ -145,6 +171,11 @@ export function ConnectComputerPage({
   const latestContextRef = useRef<LatestConnectContext>({
     contextKey: null,
   });
+  const sessionRefetchTrackerRef = useRef({
+    fetchStartUpdateCount: 0,
+    inconclusiveAttemptId: null as number | null,
+    sawFetching: false,
+  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -154,6 +185,46 @@ export function ConnectComputerPage({
       activeActionRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    const targetKey = sessionQueryOptions.queryKey;
+    return queryClient.getQueryCache().subscribe((event) => {
+      const eventKey = event.query.queryKey;
+      if (
+        eventKey.length !== targetKey.length ||
+        !eventKey.every(
+          (part: unknown, index: number) => part === targetKey[index],
+        )
+      ) {
+        return;
+      }
+      const tracker = sessionRefetchTrackerRef.current;
+      if (event.type === "removed") {
+        tracker.sawFetching = false;
+        tracker.inconclusiveAttemptId = attemptSeqRef.current;
+        return;
+      }
+      const state = event.query.state;
+      if (state.fetchStatus === "fetching") {
+        if (!tracker.sawFetching) {
+          tracker.sawFetching = true;
+          tracker.fetchStartUpdateCount = state.dataUpdateCount;
+        }
+        return;
+      }
+      if (tracker.sawFetching) {
+        tracker.sawFetching = false;
+        if (
+          state.status !== "success" ||
+          state.dataUpdateCount <= tracker.fetchStartUpdateCount
+        ) {
+          tracker.inconclusiveAttemptId = attemptSeqRef.current;
+        } else if (tracker.inconclusiveAttemptId === attemptSeqRef.current) {
+          tracker.inconclusiveAttemptId = null;
+        }
+      }
+    });
+  }, [queryClient, sessionQueryOptions.queryKey]);
 
   useLayoutEffect(() => {
     const prev = latestContextRef.current;
@@ -168,42 +239,77 @@ export function ConnectComputerPage({
     }
   }, [contextKey]);
 
-  async function verifyLiveSessionForAttempt(
+  function readLiveSettledSession(): VerifiedSession | null {
+    const liveState = queryClient.getQueryState(sessionQueryOptions.queryKey);
+    if (
+      !liveState ||
+      liveState.status !== "success" ||
+      liveState.fetchStatus !== "idle"
+    ) {
+      return null;
+    }
+    return extractVerifiedSession(liveState.data);
+  }
+
+  function isAttemptLiveSessionValidSync(attempt: EnrollmentAttempt): boolean {
+    if (
+      !mountedRef.current ||
+      attemptSeqRef.current !== attempt.attemptId ||
+      latestContextRef.current.contextKey !== attempt.contextKey ||
+      sessionRefetchTrackerRef.current.inconclusiveAttemptId ===
+        attempt.attemptId
+    ) {
+      return false;
+    }
+    const liveSession = readLiveSettledSession();
+    return (
+      liveSession !== null &&
+      liveSession.sessionId === attempt.sessionId &&
+      liveSession.accountId === attempt.accountId
+    );
+  }
+
+  async function awaitPendingSessionRefetches(
     attempt: EnrollmentAttempt,
   ): Promise<boolean> {
-    const isAttemptStillCurrent = () =>
-      mountedRef.current &&
-      attemptSeqRef.current === attempt.attemptId &&
-      latestContextRef.current.contextKey === attempt.contextKey;
-
-    if (!isAttemptStillCurrent()) return false;
-
-    const readLiveState = () =>
-      queryClient.getQueryState(sessionQueryOptions.queryKey);
-
-    let liveState = readLiveState();
-    while (liveState?.fetchStatus === "fetching") {
+    let verificationInconclusive = false;
+    while (true) {
+      if (
+        !mountedRef.current ||
+        attemptSeqRef.current !== attempt.attemptId ||
+        latestContextRef.current.contextKey !== attempt.contextKey
+      ) {
+        return false;
+      }
       const query = queryClient
         .getQueryCache()
         .find({ queryKey: sessionQueryOptions.queryKey, exact: true });
-      if (!query?.promise) break;
+      const liveState = query?.state;
+      if (!liveState) return false;
+      if (liveState.fetchStatus !== "fetching") {
+        return (
+          !verificationInconclusive && isAttemptLiveSessionValidSync(attempt)
+        );
+      }
+      if (!query.promise) return false;
+      const beforeUpdateCount = liveState.dataUpdateCount;
       try {
         await query.promise;
+        const afterState = queryClient.getQueryState(
+          sessionQueryOptions.queryKey,
+        );
+        // Reject if verification failed or reverted (e.g. cancelled query)
+        // without advancing dataUpdateCount via a fresh successful response.
+        verificationInconclusive =
+          !afterState ||
+          afterState.status !== "success" ||
+          afterState.dataUpdateCount <= beforeUpdateCount;
       } catch {
-        // Failure is checked via liveState.status below.
+        // Cancelled or failed verification; never trust reverted cached success
+        // unless a subsequent refetch succeeds.
+        verificationInconclusive = true;
       }
-      if (!isAttemptStillCurrent()) return false;
-      liveState = readLiveState();
     }
-
-    if (!liveState || liveState.status !== "success") return false;
-    const liveSession = extractVerifiedSession(liveState.data);
-    if (!liveSession) return false;
-    return (
-      liveSession.sessionId === attempt.sessionId &&
-      liveSession.accountId === attempt.accountId &&
-      isAttemptStillCurrent()
-    );
   }
 
   const enrollment = useMutation({
@@ -223,7 +329,17 @@ export function ConnectComputerPage({
       );
     },
     onSuccess: async (authorization, attempt) => {
-      if (!(await verifyLiveSessionForAttempt(attempt))) {
+      while (
+        queryClient.getQueryState(sessionQueryOptions.queryKey)?.fetchStatus ===
+        "fetching"
+      ) {
+        if (!(await awaitPendingSessionRefetches(attempt))) {
+          return;
+        }
+      }
+      // Synchronous final check in the exact continuation that runs side effects
+      // (zero awaits between this guard and publish/redirect).
+      if (!isAttemptLiveSessionValidSync(attempt)) {
         return;
       }
       setEnrollmentErrorContext(null);
@@ -239,7 +355,15 @@ export function ConnectComputerPage({
       navigateToCallback(callback.toString());
     },
     onError: async (error, attempt) => {
-      if (!(await verifyLiveSessionForAttempt(attempt))) {
+      while (
+        queryClient.getQueryState(sessionQueryOptions.queryKey)?.fetchStatus ===
+        "fetching"
+      ) {
+        if (!(await awaitPendingSessionRefetches(attempt))) {
+          return;
+        }
+      }
+      if (!isAttemptLiveSessionValidSync(attempt)) {
         return;
       }
       if (
@@ -289,19 +413,33 @@ export function ConnectComputerPage({
     ) {
       return;
     }
+    // Synchronously verify live settled QueryCache session right before dispatch.
+    const liveSession = readLiveSettledSession();
+    if (
+      !liveSession ||
+      liveSession.sessionId !== verifiedSession.sessionId ||
+      liveSession.accountId !== verifiedSession.accountId
+    ) {
+      return;
+    }
     setEnrollmentErrorContext(null);
     const attemptId = ++attemptSeqRef.current;
+    sessionRefetchTrackerRef.current = {
+      fetchStartUpdateCount: 0,
+      inconclusiveAttemptId: null,
+      sawFetching: false,
+    };
     activeActionRef.current = { attemptId, kind: "enroll" };
     try {
       enrollment.mutate({
-        accountId: verifiedSession.accountId,
+        accountId: liveSession.accountId,
         attemptId,
         codeChallenge: request.codeChallenge,
         contextKey,
         displayName: request.displayName,
         existingComputerId: request.existingComputerId,
         redirectUri: request.redirectUri.toString(),
-        sessionId: verifiedSession.sessionId,
+        sessionId: liveSession.sessionId,
         state: request.state,
         tenantId: selectedTenant.id,
       });
@@ -335,8 +473,27 @@ export function ConnectComputerPage({
     }
   }
 
+  function canCompleteReplacementDecision(): boolean {
+    if (
+      !request ||
+      !verifiedSession ||
+      replacementReason === null ||
+      switchInProgress ||
+      enrollment.isPending ||
+      activeActionRef.current !== null
+    ) {
+      return false;
+    }
+    const liveSession = readLiveSettledSession();
+    return (
+      liveSession !== null &&
+      liveSession.sessionId === verifiedSession.sessionId &&
+      liveSession.accountId === verifiedSession.accountId
+    );
+  }
+
   const confirmReplacement = () => {
-    if (!request) return;
+    if (!canCompleteReplacementDecision() || !request) return;
     const callback = safeLoopbackCallback(request.redirectUri.toString());
     if (!callback) return;
     callback.searchParams.set("state", request.state);
@@ -345,7 +502,7 @@ export function ConnectComputerPage({
   };
 
   const cancelReplacement = () => {
-    if (!request) return;
+    if (!canCompleteReplacementDecision() || !request) return;
     const callback = safeLoopbackCallback(request.redirectUri.toString());
     if (!callback) return;
     callback.searchParams.set("state", request.state);
@@ -355,11 +512,14 @@ export function ConnectComputerPage({
 
   if (!request) {
     const computersSettingsTo =
-      session.data && selectedTenant
+      verifiedSession && selectedTenant
         ? `/t/${encodeURIComponent(selectedTenant.id)}/settings/computers`
         : undefined;
     return (
-      <InvalidConnectionRequest computersSettingsTo={computersSettingsTo} />
+      <>
+        <InvalidConnectionRequest computersSettingsTo={computersSettingsTo} />
+        <LogoutConfirmationDialog />
+      </>
     );
   }
 
@@ -434,7 +594,7 @@ export function ConnectComputerPage({
             </div>
           )}
 
-          {session.data ? (
+          {verifiedSession?.email ? (
             <p className="text-sm text-muted-foreground">
               <RichMessage
                 message={computersMessages.signedInAs}
@@ -443,9 +603,33 @@ export function ConnectComputerPage({
                     <span className="font-medium text-foreground">{text}</span>
                   ),
                 }}
-                values={{ email: session.data.identity.account.email }}
+                values={{ email: verifiedSession.email }}
               />
             </p>
+          ) : null}
+
+          {sessionUnavailable ? (
+            <div
+              className="flex items-center justify-between gap-3 rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2.5 text-sm text-app-danger"
+              role="alert"
+            >
+              <span>
+                {t(
+                  session.isError
+                    ? authMessages.sessionExpired
+                    : authMessages.sessionNotEstablished,
+                )}
+              </span>
+              <Button
+                disabled={session.isFetching}
+                onClick={() => void session.refetch()}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {t(commonMessages.tryAgain)}
+              </Button>
+            </div>
           ) : null}
 
           {replacementReason ? (
@@ -473,10 +657,21 @@ export function ConnectComputerPage({
                 </div>
               </div>
               <div className="flex flex-wrap justify-end gap-2">
-                <Button onClick={cancelReplacement}>
+                <Button
+                  disabled={
+                    !verifiedSession || switchInProgress || enrollment.isPending
+                  }
+                  onClick={cancelReplacement}
+                >
                   {t(computersMessages.keepCurrentSetup)}
                 </Button>
-                <Button onClick={confirmReplacement} tone="danger">
+                <Button
+                  disabled={
+                    !verifiedSession || switchInProgress || enrollment.isPending
+                  }
+                  onClick={confirmReplacement}
+                  tone="danger"
+                >
                   {t(computersMessages.replaceLocalIdentity)}
                 </Button>
               </div>
@@ -529,6 +724,7 @@ export function ConnectComputerPage({
           </Button>
         </footer>
       </section>
+      <LogoutConfirmationDialog />
     </main>
   );
 }

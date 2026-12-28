@@ -1,4 +1,8 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  MutationCache,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -363,12 +367,23 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
         ).toHaveLength(2),
       );
 
-      // Settle old attempt A: must NOT invoke restored or unlock active attempt B.
+      // Settle old attempt A with an explicit settlement barrier: must NOT invoke restored or unlock active attempt B.
+      const settledA = deferred<void>();
+      const origUnsub = queryClient.getMutationCache().subscribe((event) => {
+        if (
+          event.type === "updated" &&
+          event.action.type === "success" &&
+          event.mutation.state.status === "success"
+        ) {
+          settledA.resolve();
+        }
+      });
       pendingA.resolve({
         manifest: { ...BASE_MANIFEST, manifest_version: "1.0.3" },
       });
+      await settledA.promise;
+      origUnsub();
       await act(async () => {
-        await Promise.resolve();
         await Promise.resolve();
       });
       expect(restored).not.toHaveBeenCalled();
@@ -567,6 +582,18 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
         });
 
       const appendSpy = vi.spyOn(FormData.prototype, "append");
+      const originalEncode = TextEncoder.prototype.encode;
+      const capturedAssetBuffers: Uint8Array[] = [];
+      vi.spyOn(TextEncoder.prototype, "encode").mockImplementation(function (
+        this: TextEncoder,
+        input?: string,
+      ) {
+        const result = originalEncode.call(this, input);
+        if (input === "Updated plan") {
+          capturedAssetBuffers.push(result);
+        }
+        return result;
+      });
 
       render(
         <StrictMode>
@@ -591,9 +618,23 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
       fireEvent.change(screen.getByDisplayValue("Plan"), {
         target: { value: "Updated plan" },
       });
+      const callerBuffer = capturedAssetBuffers.at(-1);
+      expect(callerBuffer).toBeDefined();
+
+      // Click Save files, then IMMEDIATELY mutate the caller's Uint8Array in place
+      // before async zip packing runs: the uploaded zip must still contain "Updated plan".
       fireEvent.click(screen.getByRole("button", { name: "Save files" }));
+      callerBuffer![0] = callerBuffer![0]! ^ 0xff;
       await waitFor(() => expect(keys).toHaveLength(1));
       expect(await screen.findByRole("alert")).toBeVisible();
+
+      const firstUploadedFile = appendSpy.mock.calls
+        .filter(([field]) => field === "package")
+        .at(-1)?.[1] as File;
+      const firstZip = await JSZip.loadAsync(firstUploadedFile);
+      expect(await firstZip.file("assets/report.txt")?.async("string")).toBe(
+        "Updated plan",
+      );
 
       // Cancel asset editor, reopen, and save identical edits -> key MUST rotate.
       fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -753,6 +794,7 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
         });
 
       const renderDialog = (props: {
+        readonly agents?: readonly TeamHubTenantAgent[];
         readonly fixedAgentId?: string;
         readonly tenantId: string;
       }) => (
@@ -760,7 +802,7 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
           <QueryClientProvider client={queryClient}>
             <TeamHubRuntimeProvider runtime={runtime}>
               <SkillUploadDialog
-                agents={[]}
+                agents={props.agents ?? []}
                 fixedAgentId={props.fixedAgentId}
                 onClose={vi.fn()}
                 onManifestPublished={vi.fn()}
@@ -772,7 +814,11 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
       );
 
       const { rerender } = render(
-        renderDialog({ fixedAgentId: "agent-a", tenantId: "tenant-a" }),
+        renderDialog({
+          agents: [makeAgent("agent-a", "Alpha")],
+          fixedAgentId: "agent-a",
+          tenantId: "tenant-a",
+        }),
       );
       fireEvent.change(screen.getByLabelText("Skill name (slash slug)"), {
         target: { value: "old-draft" },
@@ -781,8 +827,23 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
         target: { value: "Draft for tenant A" },
       });
 
+      // P2-6: if authoritative roster removes fixedAgentId, submit is disabled and fires 0 POSTs.
+      rerender(
+        renderDialog({
+          agents: [],
+          fixedAgentId: "agent-a",
+          tenantId: "tenant-a",
+        }),
+      );
+      const disabledBtn = screen.getByRole("button", { name: "Create & Bind" });
+      expect(disabledBtn).toBeDisabled();
+      fireEvent.click(disabledBtn);
+      expect(
+        runtime.server.requestsTo("POST", AGENT_PACKAGES_ROUTE),
+      ).toHaveLength(0);
+
       // Switch to tenant-b with no fixed agent -> form resets completely.
-      rerender(renderDialog({ tenantId: "tenant-b" }));
+      rerender(renderDialog({ agents: [], tenantId: "tenant-b" }));
       expect(screen.getByLabelText("Skill name (slash slug)")).toHaveValue("");
       expect(screen.getByLabelText("Description")).toHaveValue("");
 
@@ -889,6 +950,255 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
       expect(putAttempts).toEqual(["agent-a", "agent-b", "agent-b"]);
       expect(onManifestPublished).toHaveBeenCalledTimes(1);
       expect(onUploaded).toHaveBeenCalledTimes(2);
+    });
+
+    it("never republishes an identical manifest across selection edits or roster refresh after partial binding failure (P2-7) and unlocks after synchronous cache-build throw", async () => {
+      // Part 1: Partial binding failure -> roster removes A + user adds C / toggles B -> 0 second manifest POST!
+      {
+        const runtime = createTestTeamHubRuntime();
+        const queryClient = new QueryClient({
+          defaultOptions: { queries: { retry: false } },
+        });
+        const onManifestPublished = vi.fn();
+        const onClose = vi.fn();
+        const putAttempts: string[] = [];
+        let failAgentB = true;
+
+        runtime.server
+          .on("POST", CATALOG_ROUTE, () => ({
+            ...BASE_MANIFEST,
+            manifest_version: "1.0.0",
+            package_name: "release-check",
+            skill_id: "skill-release-check",
+          }))
+          .on("GET", BINDINGS_ROUTE, () => ({
+            binding_version: 3,
+            items: [],
+          }))
+          .on("PUT", BINDING_PUT_ROUTE, ({ params }) => {
+            putAttempts.push(params.agentId ?? "");
+            if (params.agentId === "agent-b" && failAgentB) {
+              return teamHubErrorResponse(503, "UNAVAILABLE", "Agent B busy");
+            }
+            return {
+              id: `binding-${params.agentId}`,
+              skill: {
+                ...BASE_MANIFEST,
+                manifest_version: "1.0.0",
+                skill_id: "skill-release-check",
+              },
+            };
+          });
+
+        const view = (agents: readonly TeamHubTenantAgent[]) => (
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <SkillUploadDialog
+                  agents={agents}
+                  onClose={onClose}
+                  onManifestPublished={onManifestPublished}
+                  tenantId="tenant-qa"
+                />
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </StrictMode>
+        );
+
+        const agentA = makeAgent("agent-a", "Alpha");
+        const agentB = makeAgent("agent-b", "Beta");
+        const agentC = makeAgent("agent-c", "Gamma");
+        const { rerender } = render(view([agentA, agentB, agentC]));
+
+        fireEvent.change(screen.getByLabelText("Skill name (slash slug)"), {
+          target: { value: "release-check" },
+        });
+        fireEvent.change(screen.getByLabelText("Description"), {
+          target: { value: "Verify release checklist." },
+        });
+        fireEvent.click(screen.getByLabelText("Alpha"));
+        fireEvent.click(screen.getByLabelText("Beta"));
+
+        const submitBtn = screen.getByRole("button", { name: "Create & Bind" });
+        fireEvent.click(submitBtn);
+        expect(await screen.findByRole("status")).toHaveTextContent("Beta");
+        expect(runtime.server.requestsTo("POST", CATALOG_ROUTE)).toHaveLength(
+          1,
+        );
+
+        // Roster refresh removes Alpha, user toggles Beta off/on and selects Gamma.
+        rerender(view([agentB, agentC]));
+        fireEvent.click(screen.getByLabelText("Beta"));
+        fireEvent.click(screen.getByLabelText("Beta"));
+        fireEvent.click(screen.getByLabelText("Gamma"));
+        failAgentB = false;
+
+        fireEvent.click(screen.getByRole("button", { name: "Create & Bind" }));
+        await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+        expect(runtime.server.requestsTo("POST", CATALOG_ROUTE)).toHaveLength(
+          1,
+        );
+        expect(putAttempts).toEqual([
+          "agent-a",
+          "agent-b",
+          "agent-b",
+          "agent-c",
+        ]);
+        expect(onManifestPublished).toHaveBeenCalledTimes(1);
+        cleanup();
+      }
+
+      // Part 1b: Partial binding failure -> user unchecks failed agent B (0 unbound remain) -> closes cleanly with 0 second manifest POST.
+      {
+        const runtime = createTestTeamHubRuntime();
+        const queryClient = new QueryClient({
+          defaultOptions: { queries: { retry: false } },
+        });
+        const onManifestPublished = vi.fn();
+        const onClose = vi.fn();
+        const putAttempts: string[] = [];
+
+        runtime.server
+          .on("POST", CATALOG_ROUTE, () => ({
+            ...BASE_MANIFEST,
+            manifest_version: "1.0.0",
+            package_name: "uncheck-failed",
+            skill_id: "skill-uncheck-failed",
+          }))
+          .on("GET", BINDINGS_ROUTE, () => ({
+            binding_version: 3,
+            items: [],
+          }))
+          .on("PUT", BINDING_PUT_ROUTE, ({ params }) => {
+            putAttempts.push(params.agentId ?? "");
+            if (params.agentId === "agent-b") {
+              return teamHubErrorResponse(503, "UNAVAILABLE", "Agent B down");
+            }
+            return {
+              id: `binding-${params.agentId}`,
+              skill: {
+                ...BASE_MANIFEST,
+                manifest_version: "1.0.0",
+                skill_id: "skill-uncheck-failed",
+              },
+            };
+          });
+
+        render(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <SkillUploadDialog
+                  agents={[
+                    makeAgent("agent-a", "Alpha"),
+                    makeAgent("agent-b", "Beta"),
+                  ]}
+                  onClose={onClose}
+                  onManifestPublished={onManifestPublished}
+                  tenantId="tenant-qa"
+                />
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+
+        fireEvent.change(screen.getByLabelText("Skill name (slash slug)"), {
+          target: { value: "uncheck-failed" },
+        });
+        fireEvent.change(screen.getByLabelText("Description"), {
+          target: { value: "Uncheck failed binding." },
+        });
+        fireEvent.click(screen.getByLabelText("Alpha"));
+        fireEvent.click(screen.getByLabelText("Beta"));
+        fireEvent.click(screen.getByRole("button", { name: "Create & Bind" }));
+        expect(await screen.findByRole("status")).toHaveTextContent("Beta");
+        expect(runtime.server.requestsTo("POST", CATALOG_ROUTE)).toHaveLength(
+          1,
+        );
+
+        // Uncheck failed Beta -> only already-bound Alpha remains -> 0 extra POSTs, 0 extra PUTs, closes cleanly!
+        fireEvent.click(screen.getByLabelText("Beta"));
+        fireEvent.click(screen.getByRole("button", { name: "Create & Bind" }));
+        await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+        expect(runtime.server.requestsTo("POST", CATALOG_ROUTE)).toHaveLength(
+          1,
+        );
+        expect(putAttempts).toEqual(["agent-a", "agent-b"]);
+        expect(onManifestPublished).toHaveBeenCalledTimes(1);
+        cleanup();
+      }
+
+      // Part 2: True synchronous MutationCache.prototype.build throw unlocks SkillUploadDialog for retry.
+      {
+        const runtime = createTestTeamHubRuntime();
+        const queryClient = new QueryClient({
+          defaultOptions: { queries: { retry: false } },
+        });
+        const onManifestPublished = vi.fn();
+        runtime.server.on("POST", CATALOG_ROUTE, () => ({
+          ...BASE_MANIFEST,
+          manifest_version: "1.0.0",
+          package_name: "sync-throw-skill",
+          skill_id: "skill-sync-throw",
+        }));
+
+        render(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <SkillUploadDialog
+                  agents={[]}
+                  onClose={vi.fn()}
+                  onManifestPublished={onManifestPublished}
+                  tenantId="tenant-qa"
+                />
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+
+        fireEvent.change(screen.getByLabelText("Skill name (slash slug)"), {
+          target: { value: "sync-throw-skill" },
+        });
+        fireEvent.change(screen.getByLabelText("Description"), {
+          target: { value: "Verify synchronous throw unlock." },
+        });
+
+        const originalBuild = MutationCache.prototype.build;
+        let threwOnce = false;
+        vi.spyOn(MutationCache.prototype, "build").mockImplementation(function (
+          this: MutationCache,
+          ...args
+        ) {
+          if (!threwOnce) {
+            threwOnce = true;
+            throw new Error("Simulated synchronous build failure");
+          }
+          return originalBuild.apply(this, args);
+        });
+
+        const submitBtn = screen.getByRole("button", { name: "Create Skill" });
+        const onWindowError = (event: ErrorEvent) => event.preventDefault();
+        window.addEventListener("error", onWindowError);
+        try {
+          fireEvent.click(submitBtn);
+        } catch {
+          // Expected synchronous throw on first click.
+        } finally {
+          window.removeEventListener("error", onWindowError);
+        }
+        expect(threwOnce).toBe(true);
+        expect(runtime.server.requestsTo("POST", CATALOG_ROUTE)).toHaveLength(
+          0,
+        );
+
+        // Lock released -> next click succeeds.
+        fireEvent.click(submitBtn);
+        await waitFor(() => expect(onManifestPublished).toHaveBeenCalledOnce());
+        expect(runtime.server.requestsTo("POST", CATALOG_ROUTE)).toHaveLength(
+          1,
+        );
+      }
     });
 
     it("suppresses stale callbacks when unmounted mid-flight without fixed timers", async () => {

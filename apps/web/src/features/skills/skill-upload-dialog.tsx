@@ -61,25 +61,27 @@ interface SkillUploadDialogProps {
   readonly tenantId: string;
 }
 
-interface PartialBindRetryState {
+interface PublishedManifestState {
+  readonly boundAgentIds: ReadonlySet<string>;
+  readonly contentFingerprint: string;
   readonly displayName: string;
-  readonly failedAgentIds: readonly string[];
-  readonly fingerprint: string;
+  readonly file: File | null;
   readonly manifest: TeamHubSkillManifest;
 }
 
 interface UploadSubmitRequest {
   readonly attemptId: number;
+  readonly contentFingerprint: string;
   readonly draftGen: number;
-  readonly fingerprint: string;
+  readonly existingPublication: PublishedManifestState | null;
+  readonly file: File | null;
   readonly idempotencyKey: string;
-  readonly partialRetry: PartialBindRetryState | null;
   readonly targetAgentIds: readonly string[];
 }
 
 interface SubmitKeyState {
+  readonly contentFingerprint: string;
   readonly file: File | null;
-  readonly fingerprint: string;
   readonly key: string;
 }
 
@@ -110,20 +112,20 @@ function ScopedSkillUploadDialog({
   const draftGenRef = useRef(0);
   const activeAttemptRef = useRef<number | null>(null);
   const submitKeyRef = useRef<SubmitKeyState | null>(null);
-  const partialRetryRef = useRef<PartialBindRetryState | null>(null);
+  const publishedManifestRef = useRef<PublishedManifestState | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     attemptSeqRef.current += 1;
     activeAttemptRef.current = null;
     submitKeyRef.current = null;
-    partialRetryRef.current = null;
+    publishedManifestRef.current = null;
     return () => {
       mountedRef.current = false;
       attemptSeqRef.current += 1;
       activeAttemptRef.current = null;
       submitKeyRef.current = null;
-      partialRetryRef.current = null;
+      publishedManifestRef.current = null;
     };
   }, [tenantId, fixedAgentId]);
 
@@ -140,38 +142,49 @@ function ScopedSkillUploadDialog({
   const [partialWarning, setPartialWarning] = useState<string | null>(null);
 
   const availableAgentIds = new Set(agents.map((agent) => agent.actor.id));
+  const fixedAgentAvailable =
+    !fixedAgentId || availableAgentIds.has(fixedAgentId);
   const activeSelectedAgentIds = fixedAgentId
-    ? [fixedAgentId]
+    ? fixedAgentAvailable
+      ? [fixedAgentId]
+      : []
     : selectedAgentIds.filter((id) => availableAgentIds.has(id)).sort();
 
-  function markDraftChanged(clearRetryKey = false) {
+  function markContentChanged(clearRetryKey = false) {
     draftGenRef.current += 1;
-    partialRetryRef.current = null;
+    publishedManifestRef.current = null;
     setPartialWarning(null);
     if (clearRetryKey) {
       submitKeyRef.current = null;
     }
   }
 
+  function markSelectionChanged() {
+    // Selection-only edits retain the published manifest identity so retrying
+    // bindings never republishes an identical manifest version.
+    draftGenRef.current += 1;
+    setPartialWarning(null);
+  }
+
   function handleClose() {
     attemptSeqRef.current += 1;
     activeAttemptRef.current = null;
     submitKeyRef.current = null;
-    partialRetryRef.current = null;
+    publishedManifestRef.current = null;
     onClose();
   }
 
   const submitMutation = useMutation({
     mutationFn: async ({
+      existingPublication,
       idempotencyKey,
-      partialRetry,
       targetAgentIds,
     }: UploadSubmitRequest) => {
-      if (partialRetry) {
+      if (existingPublication) {
         let firstBinding: TeamHubAgentSkillBinding | undefined;
-        const failedAgentIds: string[] = [];
+        const succeededAgentIds: string[] = [];
         const failedExtras: string[] = [];
-        for (const extraAgentId of partialRetry.failedAgentIds) {
+        for (const extraAgentId of targetAgentIds) {
           try {
             const current = await queryClient.fetchQuery(
               agentSkillBindingsQueryOptions(client, tenantId, extraAgentId),
@@ -180,17 +193,17 @@ function ScopedSkillUploadDialog({
               client,
               tenantId,
               extraAgentId,
-              partialRetry.manifest.skill_id,
+              existingPublication.manifest.skill_id,
               {
                 config: {},
                 enabled: true,
                 expected_binding_version: current.binding_version,
-                manifest_version: partialRetry.manifest.manifest_version,
+                manifest_version: existingPublication.manifest.manifest_version,
               },
             );
+            succeededAgentIds.push(extraAgentId);
             if (!firstBinding) firstBinding = createdBinding;
           } catch (error) {
-            failedAgentIds.push(extraAgentId);
             const label =
               agents.find((agent) => agent.actor.id === extraAgentId)?.actor
                 .display_name ?? extraAgentId;
@@ -202,12 +215,16 @@ function ScopedSkillUploadDialog({
         await invalidateSkillQueries(queryClient, tenantId);
         return {
           binding: firstBinding,
-          displayName: partialRetry.displayName,
-          failedAgentIds,
+          displayName: existingPublication.displayName,
           failedExtras,
-          manifest: partialRetry.manifest,
+          manifest: existingPublication.manifest,
           newlyPublishedManifest: false,
+          succeededAgentIds,
         };
+      }
+
+      if (fixedAgentId && !availableAgentIds.has(fixedAgentId)) {
+        throw new Error(t(m.bindingActionFailed));
       }
 
       let fileToUpload: File;
@@ -251,10 +268,10 @@ function ScopedSkillUploadDialog({
         return {
           binding,
           displayName,
-          failedAgentIds: [] as string[],
           failedExtras: [] as string[],
           manifest: undefined as TeamHubSkillManifest | undefined,
           newlyPublishedManifest: false,
+          succeededAgentIds: [fixedAgentId],
         };
       }
 
@@ -265,7 +282,7 @@ function ScopedSkillUploadDialog({
         { idempotencyKey },
       );
       let firstBinding: TeamHubAgentSkillBinding | undefined;
-      const failedAgentIds: string[] = [];
+      const succeededAgentIds: string[] = [];
       const failedExtras: string[] = [];
       for (const extraAgentId of targetAgentIds) {
         try {
@@ -284,9 +301,9 @@ function ScopedSkillUploadDialog({
               manifest_version: manifest.manifest_version,
             },
           );
+          succeededAgentIds.push(extraAgentId);
           if (!firstBinding) firstBinding = createdBinding;
         } catch (error) {
-          failedAgentIds.push(extraAgentId);
           const label =
             agents.find((agent) => agent.actor.id === extraAgentId)?.actor
               .display_name ?? extraAgentId;
@@ -300,20 +317,20 @@ function ScopedSkillUploadDialog({
       return {
         binding: firstBinding,
         displayName: manifest.package_name || displayName,
-        failedAgentIds,
         failedExtras,
         manifest,
         newlyPublishedManifest: true,
+        succeededAgentIds,
       };
     },
     onSuccess: (
       {
         binding,
         displayName,
-        failedAgentIds,
         failedExtras,
         manifest,
         newlyPublishedManifest,
+        succeededAgentIds,
       },
       variables,
     ) => {
@@ -334,10 +351,15 @@ function ScopedSkillUploadDialog({
         onUploaded?.(binding, { name: displayName });
       }
       if (failedExtras.length > 0 && manifest) {
-        partialRetryRef.current = {
+        const mergedBound = new Set<string>(
+          variables.existingPublication?.boundAgentIds ?? [],
+        );
+        for (const id of succeededAgentIds) mergedBound.add(id);
+        publishedManifestRef.current = {
+          boundAgentIds: mergedBound,
+          contentFingerprint: variables.contentFingerprint,
           displayName,
-          failedAgentIds,
-          fingerprint: variables.fingerprint,
+          file: variables.file,
           manifest,
         };
         setPartialWarning(
@@ -345,7 +367,7 @@ function ScopedSkillUploadDialog({
         );
         return;
       }
-      partialRetryRef.current = null;
+      publishedManifestRef.current = null;
       handleClose();
     },
     onError: (error, variables) => {
@@ -368,12 +390,17 @@ function ScopedSkillUploadDialog({
   });
 
   function handleSubmit() {
-    if (activeAttemptRef.current !== null || submitMutation.isPending) {
+    if (
+      activeAttemptRef.current !== null ||
+      submitMutation.isPending ||
+      !fixedAgentAvailable
+    ) {
       return;
     }
     setValidationError(null);
     setPartialWarning(null);
-    const fingerprint =
+    const currentFile = mode === "upload" ? selectedFile : null;
+    const contentFingerprint =
       mode === "write"
         ? JSON.stringify([
             tenantId,
@@ -382,7 +409,6 @@ function ScopedSkillUploadDialog({
             normalizeSkillSlug(name),
             description,
             body,
-            activeSelectedAgentIds,
           ])
         : JSON.stringify([
             tenantId,
@@ -391,26 +417,37 @@ function ScopedSkillUploadDialog({
             selectedFile?.name ?? "",
             selectedFile?.size ?? -1,
             selectedFile?.lastModified ?? -1,
-            activeSelectedAgentIds,
           ]);
-    const activePartialRetry =
-      partialRetryRef.current !== null &&
-      partialRetryRef.current.fingerprint === fingerprint
-        ? partialRetryRef.current
+    const existingPublication =
+      !fixedAgentId &&
+      publishedManifestRef.current !== null &&
+      publishedManifestRef.current.contentFingerprint === contentFingerprint &&
+      (mode !== "upload" || publishedManifestRef.current.file === currentFile)
+        ? publishedManifestRef.current
         : null;
-    if (!activePartialRetry) {
-      partialRetryRef.current = null;
+    if (!existingPublication) {
+      publishedManifestRef.current = null;
     }
-    const sameTarget =
+    const targetAgentIds = existingPublication
+      ? activeSelectedAgentIds.filter(
+          (id) => !existingPublication.boundAgentIds.has(id),
+        )
+      : activeSelectedAgentIds;
+    if (existingPublication && targetAgentIds.length === 0) {
+      publishedManifestRef.current = null;
+      handleClose();
+      return;
+    }
+    const sameContent =
       submitKeyRef.current !== null &&
-      submitKeyRef.current.fingerprint === fingerprint &&
-      (mode !== "upload" || submitKeyRef.current.file === selectedFile);
-    const idempotencyKey = sameTarget
+      submitKeyRef.current.contentFingerprint === contentFingerprint &&
+      (mode !== "upload" || submitKeyRef.current.file === currentFile);
+    const idempotencyKey = sameContent
       ? submitKeyRef.current!.key
       : createTeamHubIdempotencyKey();
     submitKeyRef.current = {
-      file: mode === "upload" ? selectedFile : null,
-      fingerprint,
+      contentFingerprint,
+      file: currentFile,
       key: idempotencyKey,
     };
     const attemptId = ++attemptSeqRef.current;
@@ -419,11 +456,12 @@ function ScopedSkillUploadDialog({
     try {
       submitMutation.mutate({
         attemptId,
+        contentFingerprint,
         draftGen,
-        fingerprint,
+        existingPublication,
+        file: currentFile,
         idempotencyKey,
-        partialRetry: activePartialRetry,
-        targetAgentIds: activeSelectedAgentIds,
+        targetAgentIds,
       });
     } catch (error) {
       if (activeAttemptRef.current === attemptId) {
@@ -435,7 +473,7 @@ function ScopedSkillUploadDialog({
 
   function toggleAgentSelection(agentId: string) {
     if (submitMutation.isPending || activeAttemptRef.current !== null) return;
-    markDraftChanged();
+    markSelectionChanged();
     setSelectedAgentIds((current) =>
       current.includes(agentId)
         ? current.filter((id) => id !== agentId)
@@ -446,7 +484,7 @@ function ScopedSkillUploadDialog({
   function handleChosenFile(file: File | undefined) {
     if (!file || submitMutation.isPending || activeAttemptRef.current !== null)
       return;
-    markDraftChanged(true);
+    markContentChanged(true);
     setSelectedFile(file);
     setValidationError(null);
   }
@@ -497,7 +535,7 @@ function ScopedSkillUploadDialog({
           </Button>
           <Button
             data-voice-risk="never"
-            disabled={submitMutation.isPending}
+            disabled={submitMutation.isPending || !fixedAgentAvailable}
             onClick={handleSubmit}
             tone="primary"
             type="button"
@@ -530,7 +568,7 @@ function ScopedSkillUploadDialog({
             ) {
               return;
             }
-            markDraftChanged(true);
+            markContentChanged(true);
             setMode(nextMode);
             setValidationError(null);
           }}
@@ -553,7 +591,7 @@ function ScopedSkillUploadDialog({
                   id="skill-create-name"
                   maxLength={64}
                   onChange={(event) => {
-                    markDraftChanged();
+                    markContentChanged();
                     setName(event.target.value);
                     setValidationError(null);
                   }}
@@ -591,7 +629,7 @@ function ScopedSkillUploadDialog({
                 id="skill-create-description"
                 maxLength={1024}
                 onChange={(event) => {
-                  markDraftChanged();
+                  markContentChanged();
                   setDescription(event.target.value);
                   setValidationError(null);
                 }}
@@ -613,7 +651,7 @@ function ScopedSkillUploadDialog({
                 disabled={submitMutation.isPending}
                 id="skill-create-body"
                 onChange={(event) => {
-                  markDraftChanged();
+                  markContentChanged();
                   setBody(event.target.value);
                 }}
                 placeholder={t(m.skillBodyPlaceholder)}
