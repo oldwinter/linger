@@ -8,6 +8,10 @@ export interface SpanCursor {
 
 export interface ScanTagFailCache {
   mask: Uint8Array | null;
+  limit?: number;
+  mode?: "decl" | "raw-tag" | "tag";
+  markdownMode?: boolean;
+  readonly cacheClosed?: boolean;
 }
 
 export type StyleCloseMode = "html-foreign" | "html-rawtext" | "xml";
@@ -194,17 +198,19 @@ function scanTagStateBit(
   return expectQuote ? 2 : 1;
 }
 
-function markFailedTagPath(
+function markTagPath(
   input: string,
   start: number,
   end: number,
   mode: "decl" | "raw-tag" | "tag",
   mask: Uint8Array,
+  bitShift: 0 | 4 = 0,
 ): void {
   let quote: '"' | "'" | null = null;
   let expectQuote = mode === "decl";
   for (let i = start; i < end; i += 1) {
-    mask[i] = (mask[i] ?? 0) | scanTagStateBit(quote, expectQuote);
+    mask[i] =
+      (mask[i] ?? 0) | (scanTagStateBit(quote, expectQuote) << bitShift);
     const ch = input[i]!;
     if (quote) {
       if (ch === quote) quote = null;
@@ -229,25 +235,48 @@ export function scanTagEnd(
   limit = input.length,
   failCache?: ScanTagFailCache,
 ): { readonly end: number; readonly closed: boolean } {
+  const canUseCache =
+    failCache !== undefined &&
+    (failCache.mode === undefined || failCache.mode === mode) &&
+    (failCache.markdownMode === undefined ||
+      failCache.markdownMode === markdownMode) &&
+    (failCache.limit === undefined ||
+      failCache.limit === limit ||
+      start >= failCache.limit);
+  if (canUseCache) {
+    failCache.mode = mode;
+    failCache.markdownMode = markdownMode;
+    failCache.limit = limit;
+  }
+  const cacheClosed = Boolean(canUseCache && failCache.cacheClosed);
+
   let quote: '"' | "'" | null = null;
   let expectQuote = mode === "decl";
-  const failAt = (end: number) => {
+  const recordPath = (end: number, bitShift: 0 | 4) => {
     if (
-      failCache &&
+      canUseCache &&
       (failCache.mask !== null || end - start > FAIL_CACHE_THRESHOLD)
     ) {
       if (failCache.mask === null) {
         failCache.mask = new Uint8Array(input.length);
       }
-      markFailedTagPath(input, start, end, mode, failCache.mask);
+      markTagPath(input, start, end, mode, failCache.mask, bitShift);
     }
+  };
+  const failAt = (end: number) => {
+    recordPath(end, 0);
     return { closed: false, end } as const;
   };
   for (let i = start; i < limit; i += 1) {
-    if (failCache?.mask) {
+    if (canUseCache && failCache.mask) {
       const bit = scanTagStateBit(quote, expectQuote);
-      if ((failCache.mask[i]! & bit) !== 0) {
+      const seen = failCache.mask[i]!;
+      if ((seen & bit) !== 0) {
         return failAt(i);
+      }
+      if (cacheClosed && (seen & (bit << 4)) !== 0) {
+        recordPath(i, 4);
+        return { closed: true, end: i };
       }
     }
     const ch = input[i]!;
@@ -278,7 +307,10 @@ export function scanTagEnd(
       expectQuote = false;
       continue;
     }
-    if (ch === ">") return { closed: true, end: i };
+    if (ch === ">") {
+      if (cacheClosed) recordPath(i, 4);
+      return { closed: true, end: i };
+    }
     if (mode === "decl") continue;
     if (ch === "=") expectQuote = true;
     else if (!isAsciiWhitespace(ch)) expectQuote = false;
@@ -432,7 +464,7 @@ export function scanEndTagEnd(
       if (failCache.mask === null) {
         failCache.mask = new Uint8Array(input.length);
       }
-      markFailedTagPath(input, start, end, "tag", failCache.mask);
+      markTagPath(input, start, end, "tag", failCache.mask, 0);
     }
     return { closed: false, end } as const;
   };

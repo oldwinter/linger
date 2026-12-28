@@ -108,7 +108,7 @@ export function stripUnclosedForbiddenTags(
   while (lastNonWs >= 0 && isAsciiWhitespace(input[lastNonWs]!)) lastNonWs -= 1;
 
   const spanCursor: SpanCursor = { index: 0 };
-  const rawTagFailCache: ScanTagFailCache = { mask: null };
+  const rawTagFailCache: ScanTagFailCache = { cacheClosed: true, mask: null };
   let out = "";
   let copied = 0;
   let lineStart = 0;
