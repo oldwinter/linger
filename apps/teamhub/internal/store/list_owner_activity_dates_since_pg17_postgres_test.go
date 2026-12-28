@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -220,28 +221,167 @@ func laPreparedCounts(ctx context.Context, conn *pgxpool.Conn, stmtName string) 
 	return gen, cus, err
 }
 
-type laTempNode struct {
-	TempWrittenBlks int64        `json:"Temp Written Blocks"`
-	Plans           []laTempNode `json:"Plans"`
+type laExplainNode struct {
+	RelationName              string          `json:"Relation Name"`
+	ActualRows                *float64        `json:"Actual Rows"`
+	ActualLoops               *float64        `json:"Actual Loops"`
+	RowsRemovedByFilter       *float64        `json:"Rows Removed by Filter"`
+	RowsRemovedByIndexRecheck *float64        `json:"Rows Removed by Index Recheck"`
+	RowsRemovedByJoinFilter   *float64        `json:"Rows Removed by Join Filter"`
+	SharedHitBlks             *int64          `json:"Shared Hit Blocks"`
+	SharedReadBlks            *int64          `json:"Shared Read Blocks"`
+	TempWrittenBlks           *int64          `json:"Temp Written Blocks"`
+	Plans                     []laExplainNode `json:"Plans"`
 }
 
-func laSumTempWritten(node laTempNode) int64 {
-	total := node.TempWrittenBlks
-	for _, c := range node.Plans {
-		total += laSumTempWritten(c)
+type laExplainEnvelope struct {
+	Plan *laExplainNode `json:"Plan"`
+}
+
+type laPlanMetrics struct {
+	SharedBlocks     int64
+	TempWritten      int64
+	CaptureScanLoops float64
+	CaptureRowVisits float64
+	CallsLegacyFn    bool
+}
+
+type laPlanBudget struct {
+	MaxSharedBlocks  int64
+	MaxCaptureVisits float64
+	MaxCaptureLoops  float64
+}
+
+func laNonNegFloatOpt(p *float64, field string) (float64, error) {
+	if p == nil {
+		return 0, nil
 	}
-	return total
+	if math.IsNaN(*p) || math.IsInf(*p, 0) || *p < 0 {
+		return 0, fmt.Errorf("invalid %s=%v", field, *p)
+	}
+	return *p, nil
+}
+
+func laNonNegIntOpt(p *int64, field string) (int64, error) {
+	if p == nil {
+		return 0, nil
+	}
+	if *p < 0 {
+		return 0, fmt.Errorf("invalid %s=%d", field, *p)
+	}
+	return *p, nil
+}
+
+func laCollectCaptureWork(node laExplainNode, loopsOut, visitsOut *float64) error {
+	if node.RelationName == "capture_sessions" {
+		if node.ActualLoops == nil {
+			return errors.New("capture_sessions plan node missing Actual Loops")
+		}
+		loops, err := laNonNegFloatOpt(node.ActualLoops, "capture_sessions Actual Loops")
+		if err != nil {
+			return err
+		}
+		if loops > 0 {
+			if node.ActualRows == nil {
+				return errors.New("executed capture_sessions plan node missing Actual Rows")
+			}
+			rows, err := laNonNegFloatOpt(node.ActualRows, "capture_sessions Actual Rows")
+			if err != nil {
+				return err
+			}
+			remFilter, err := laNonNegFloatOpt(node.RowsRemovedByFilter, "Rows Removed by Filter")
+			if err != nil {
+				return err
+			}
+			remRecheck, err := laNonNegFloatOpt(node.RowsRemovedByIndexRecheck, "Rows Removed by Index Recheck")
+			if err != nil {
+				return err
+			}
+			remJoin, err := laNonNegFloatOpt(node.RowsRemovedByJoinFilter, "Rows Removed by Join Filter")
+			if err != nil {
+				return err
+			}
+			*loopsOut += loops
+			*visitsOut += (rows + remFilter + remRecheck + remJoin) * loops
+		}
+	}
+	for _, child := range node.Plans {
+		if err := laCollectCaptureWork(child, loopsOut, visitsOut); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// laParseExplainJSON extracts root-only inclusive buffer/spill totals (avoiding
+// parent-child double counting) and capture_sessions scan workload without
+// binding to node type names.
+func laParseExplainJSON(raw []byte) (laPlanMetrics, error) {
+	var envelopes []laExplainEnvelope
+	if err := json.Unmarshal(raw, &envelopes); err != nil {
+		return laPlanMetrics{}, fmt.Errorf("decode explain json: %w", err)
+	}
+	if len(envelopes) == 0 || envelopes[0].Plan == nil {
+		return laPlanMetrics{}, errors.New("decode explain json: empty plan")
+	}
+	root := envelopes[0].Plan
+	if root.ActualLoops == nil {
+		return laPlanMetrics{}, errors.New("explain root missing ANALYZE field Actual Loops")
+	}
+	if _, err := laNonNegFloatOpt(root.ActualLoops, "root Actual Loops"); err != nil {
+		return laPlanMetrics{}, err
+	}
+	if root.SharedHitBlks == nil && root.SharedReadBlks == nil {
+		return laPlanMetrics{}, errors.New("explain root missing BUFFERS fields")
+	}
+	shHit, err := laNonNegIntOpt(root.SharedHitBlks, "root Shared Hit Blocks")
+	if err != nil {
+		return laPlanMetrics{}, err
+	}
+	shRead, err := laNonNegIntOpt(root.SharedReadBlks, "root Shared Read Blocks")
+	if err != nil {
+		return laPlanMetrics{}, err
+	}
+	tempWritten, err := laNonNegIntOpt(root.TempWrittenBlks, "root Temp Written Blocks")
+	if err != nil {
+		return laPlanMetrics{}, err
+	}
+	var capLoops, capVisits float64
+	if err := laCollectCaptureWork(*root, &capLoops, &capVisits); err != nil {
+		return laPlanMetrics{}, err
+	}
+	return laPlanMetrics{
+		SharedBlocks:     shHit + shRead,
+		TempWritten:      tempWritten,
+		CaptureScanLoops: capLoops,
+		CaptureRowVisits: capVisits,
+		CallsLegacyFn:    strings.Contains(string(raw), "collaboration_membership_room_id"),
+	}, nil
+}
+
+func laCheckPlanBudget(m laPlanMetrics, b laPlanBudget) error {
+	if m.CallsLegacyFn {
+		return errors.New("plan still calls collaboration_membership_room_id")
+	}
+	if m.TempWritten != 0 {
+		return fmt.Errorf("plan spilled %d temp blocks", m.TempWritten)
+	}
+	if b.MaxSharedBlocks > 0 && m.SharedBlocks > b.MaxSharedBlocks {
+		return fmt.Errorf("shared blocks=%d > budget %d", m.SharedBlocks, b.MaxSharedBlocks)
+	}
+	if b.MaxCaptureVisits > 0 && m.CaptureRowVisits > b.MaxCaptureVisits {
+		return fmt.Errorf("capture row visits=%.0f > budget %.0f", m.CaptureRowVisits, b.MaxCaptureVisits)
+	}
+	if b.MaxCaptureLoops > 0 && m.CaptureScanLoops > b.MaxCaptureLoops {
+		return fmt.Errorf("capture scan loops=%.0f > budget %.0f", m.CaptureScanLoops, b.MaxCaptureLoops)
+	}
+	return nil
 }
 
 type laExplainResult struct {
-	Envelope      explainJSONEnvelope
-	RawJSON       string
-	SharedBlocks  int64
-	TempWritten   int64
-	GenericPlans  int64
-	CustomPlans   int64
-	CapturedSeq   bool
-	CallsLegacyFn bool
+	laPlanMetrics
+	GenericPlans int64
+	CustomPlans  int64
 }
 
 func laExplainPrepared(
@@ -289,37 +429,18 @@ func laExplainPrepared(
 	if err := conn.QueryRow(ctx, execExplain, pgx.QueryExecModeSimpleProtocol).Scan(&raw); err != nil {
 		return laExplainResult{}, fmt.Errorf("explain %s (%s): %w", stmtName, mode, err)
 	}
-	var envelopes []explainJSONEnvelope
-	if err := json.Unmarshal(raw, &envelopes); err != nil {
-		return laExplainResult{}, fmt.Errorf("decode explain envelope: %w", err)
-	}
-	if len(envelopes) == 0 {
-		return laExplainResult{}, errors.New("decode explain envelope: empty plan")
-	}
-	var tempEnvelopes []struct {
-		Plan laTempNode `json:"Plan"`
-	}
-	if err := json.Unmarshal(raw, &tempEnvelopes); err != nil {
-		return laExplainResult{}, fmt.Errorf("decode explain temp blocks: %w", err)
-	}
-	if len(tempEnvelopes) == 0 {
-		return laExplainResult{}, errors.New("decode explain temp blocks: empty plan")
+	metrics, err := laParseExplainJSON(raw)
+	if err != nil {
+		return laExplainResult{}, fmt.Errorf("parse explain %s (%s): %w", stmtName, mode, err)
 	}
 	gen, cus, err := laPreparedCounts(ctx, conn, stmtName)
 	if err != nil {
 		return laExplainResult{}, fmt.Errorf("read pg_prepared_statements for %s: %w", stmtName, err)
 	}
-	env := envelopes[0]
-	rawStr := string(raw)
 	return laExplainResult{
-		Envelope:      env,
-		RawJSON:       rawStr,
-		SharedBlocks:  env.Plan.SharedHitBlks + env.Plan.SharedReadBlks,
-		TempWritten:   laSumTempWritten(tempEnvelopes[0].Plan),
+		laPlanMetrics: metrics,
 		GenericPlans:  gen,
 		CustomPlans:   cus,
-		CapturedSeq:   hrExecutedSeqScanOn(env.Plan, "capture_sessions"),
-		CallsLegacyFn: strings.Contains(rawStr, "collaboration_membership_room_id"),
 	}, nil
 }
 
@@ -366,6 +487,135 @@ func TestListOwnerActivityDatesSinceQueryShapeAndSignature(t *testing.T) {
 		if !strings.Contains(liveSQL, wantFrag) {
 			t.Fatalf("ListOwnerActivityDatesSince missing expected clause %q", wantFrag)
 		}
+	}
+}
+
+// TestListOwnerActivityDatesSinceExplainMetrics always runs (even when
+// TEST_DATABASE_URL is unset) to prove root-only inclusive spill/buffer
+// accounting, missing-field rejection, and capture workload guardrails.
+func TestListOwnerActivityDatesSinceExplainMetrics(t *testing.T) {
+	fanoutBudget := laPlanBudget{
+		MaxSharedBlocks:  3500,
+		MaxCaptureVisits: 13500,
+		MaxCaptureLoops:  1200,
+	}
+
+	validCases := []struct {
+		name       string
+		json       string
+		wantBlocks int64
+		wantTemp   int64
+		wantLoops  float64
+		wantVisits float64
+	}{
+		{
+			name: "single_hash_scan_omitted_temp",
+			json: `[{"Plan":{"Actual Loops":1,"Shared Hit Blocks":301,"Shared Read Blocks":0,"Plans":[` +
+				`{"Relation Name":"capture_sessions","Actual Loops":1,"Actual Rows":0,"Rows Removed by Filter":12000,"Shared Hit Blocks":300}]}}]`,
+			wantBlocks: 301, wantTemp: 0, wantLoops: 1, wantVisits: 12000,
+		},
+		{
+			name: "bounded_empty_index_probes",
+			json: `[{"Plan":{"Actual Loops":1,"Shared Hit Blocks":1950,"Shared Read Blocks":50,"Temp Written Blocks":0,"Plans":[` +
+				`{"Relation Name":"capture_sessions","Actual Loops":600,"Actual Rows":0,"Shared Hit Blocks":1800}]}}]`,
+			wantBlocks: 2000, wantTemp: 0, wantLoops: 600, wantVisits: 0,
+		},
+		{
+			name: "unexecuted_node_ignored_and_fractional_avg",
+			json: `[{"Plan":{"Actual Loops":1,"Shared Hit Blocks":612,"Shared Read Blocks":0,"Temp Written Blocks":0,"Plans":[` +
+				`{"Relation Name":"capture_sessions","Actual Loops":0,"Actual Rows":12000},` +
+				`{"Relation Name":"capture_sessions","Actual Loops":45,"Actual Rows":14.4,"Rows Removed by Index Recheck":0.6}]}}]`,
+			wantBlocks: 612, wantTemp: 0, wantLoops: 45, wantVisits: 675,
+		},
+	}
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			m, err := laParseExplainJSON([]byte(tc.json))
+			if err != nil {
+				t.Fatalf("unexpected parse error: %v", err)
+			}
+			if m.SharedBlocks != tc.wantBlocks || m.TempWritten != tc.wantTemp ||
+				m.CaptureScanLoops != tc.wantLoops || m.CaptureRowVisits != tc.wantVisits {
+				t.Fatalf("metrics=%+v, want blocks=%d temp=%d loops=%.0f visits=%.0f",
+					m, tc.wantBlocks, tc.wantTemp, tc.wantLoops, tc.wantVisits)
+			}
+			if err := laCheckPlanBudget(m, fanoutBudget); err != nil {
+				t.Fatalf("valid plan unexpectedly rejected: %v", err)
+			}
+		})
+	}
+
+	t.Run("inclusive_root_no_double_count", func(t *testing.T) {
+		raw := `[{"Plan":{"Actual Loops":1,"Shared Hit Blocks":300,"Shared Read Blocks":10,"Temp Written Blocks":12,"Plans":[` +
+			`{"Actual Loops":1,"Shared Hit Blocks":300,"Shared Read Blocks":10,"Temp Written Blocks":12,"Plans":[` +
+			`{"Relation Name":"capture_sessions","Actual Loops":1,"Actual Rows":10,"Shared Hit Blocks":100,"Temp Written Blocks":0}]}]}}]`
+		m, err := laParseExplainJSON([]byte(raw))
+		if err != nil {
+			t.Fatalf("unexpected parse error: %v", err)
+		}
+		if m.TempWritten != 12 {
+			t.Fatalf("inclusive root TempWritten=%d, want 12 (must not double-count child)", m.TempWritten)
+		}
+		if m.SharedBlocks != 310 {
+			t.Fatalf("inclusive root SharedBlocks=%d, want 310 (must not double-count child)", m.SharedBlocks)
+		}
+		if err := laCheckPlanBudget(m, fanoutBudget); err == nil || !strings.Contains(err.Error(), "spilled 12") {
+			t.Fatalf("expected spill rejection for 12 blocks, got: %v", err)
+		}
+	})
+
+	rejectCases := []struct {
+		name    string
+		json    string
+		wantSub string
+	}{
+		{
+			name: "repeated_full_scan_zero_spill",
+			json: `[{"Plan":{"Actual Loops":1,"Shared Hit Blocks":600,"Shared Read Blocks":0,"Temp Written Blocks":0,"Plans":[` +
+				`{"Relation Name":"capture_sessions","Actual Loops":2,"Actual Rows":0,"Rows Removed by Filter":12000}]}}]`,
+			wantSub: "capture row visits=24000",
+		},
+		{
+			name: "runaway_empty_probes_zero_visits",
+			json: `[{"Plan":{"Actual Loops":1,"Shared Hit Blocks":300,"Shared Read Blocks":0,"Temp Written Blocks":0,"Plans":[` +
+				`{"Relation Name":"capture_sessions","Actual Loops":2000,"Actual Rows":0}]}}]`,
+			wantSub: "capture scan loops=2000",
+		},
+		{
+			name: "shared_blocks_over_budget",
+			json: `[{"Plan":{"Actual Loops":1,"Shared Hit Blocks":3600,"Shared Read Blocks":0,"Temp Written Blocks":0,"Plans":[` +
+				`{"Relation Name":"capture_sessions","Actual Loops":1,"Actual Rows":0}]}}]`,
+			wantSub: "shared blocks=3600",
+		},
+	}
+	for _, tc := range rejectCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			m, err := laParseExplainJSON([]byte(tc.json))
+			if err != nil {
+				t.Fatalf("unexpected parse error: %v", err)
+			}
+			err = laCheckPlanBudget(m, fanoutBudget)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected budget error containing %q, got: %v", tc.wantSub, err)
+			}
+		})
+	}
+
+	missingFieldCases := []struct {
+		name string
+		json string
+	}{
+		{"missing_buffers", `[{"Plan":{"Actual Loops":1}}]`},
+		{"missing_root_loops", `[{"Plan":{"Shared Hit Blocks":10}}]`},
+		{"missing_capture_loops", `[{"Plan":{"Actual Loops":1,"Shared Hit Blocks":10,"Plans":[{"Relation Name":"capture_sessions","Actual Rows":0}]}}]`},
+		{"missing_capture_rows", `[{"Plan":{"Actual Loops":1,"Shared Hit Blocks":10,"Plans":[{"Relation Name":"capture_sessions","Actual Loops":1}]}}]`},
+	}
+	for _, tc := range missingFieldCases {
+		t.Run("missing/"+tc.name, func(t *testing.T) {
+			if _, err := laParseExplainJSON([]byte(tc.json)); err == nil {
+				t.Fatalf("expected parse error for %s, got nil", tc.name)
+			}
+		})
 	}
 }
 
@@ -711,60 +961,64 @@ ANALYZE;
 	// against both independent expected rows and the verbatim legacy oracle.
 	for _, tz := range []string{"UTC", "Asia/Shanghai"} {
 		for _, mode := range []string{"force_custom_plan", "force_generic_plan", "auto"} {
-			if _, err := conn.Exec(ctx, "SET TIME ZONE "+quoteLiteral(tz)+"; SET plan_cache_mode = "+mode, pgx.QueryExecModeSimpleProtocol); err != nil {
-				t.Fatalf("set tz=%s mode=%s: %v", tz, mode, err)
-			}
-			if _, err := conn.Exec(ctx, "PREPARE la_par_live(text, text, date, timestamptz) AS "+liveSQL, pgx.QueryExecModeSimpleProtocol); err != nil {
-				t.Fatalf("prepare parity live: %v", err)
-			}
-			if _, err := conn.Exec(ctx, "PREPARE la_par_leg(text, text, date, timestamptz) AS "+legacyListOwnerActivityDatesSinceSQL, pgx.QueryExecModeSimpleProtocol); err != nil {
-				t.Fatalf("prepare parity legacy: %v", err)
-			}
-			warmups := 0
-			if mode == "auto" {
-				warmups = 6
-				for i := 0; i < warmups; i++ {
-					if _, err := laExecPreparedRows(ctx, conn, "la_par_live", parityCases[0].args); err != nil {
-						t.Fatalf("warmup live (%s/%s): %v", tz, mode, err)
+			t.Run(strings.ReplaceAll(tz, "/", "_")+"/"+mode, func(t *testing.T) {
+				if _, err := conn.Exec(ctx, "SET TIME ZONE "+quoteLiteral(tz)+"; SET plan_cache_mode = "+mode, pgx.QueryExecModeSimpleProtocol); err != nil {
+					t.Fatalf("set tz=%s mode=%s: %v", tz, mode, err)
+				}
+				if _, err := conn.Exec(ctx, "PREPARE la_par_live(text, text, date, timestamptz) AS "+liveSQL, pgx.QueryExecModeSimpleProtocol); err != nil {
+					t.Fatalf("prepare parity live: %v", err)
+				}
+				if _, err := conn.Exec(ctx, "PREPARE la_par_leg(text, text, date, timestamptz) AS "+legacyListOwnerActivityDatesSinceSQL, pgx.QueryExecModeSimpleProtocol); err != nil {
+					t.Fatalf("prepare parity legacy: %v", err)
+				}
+				defer func() {
+					_, _ = conn.Exec(ctx, "DEALLOCATE la_par_live; DEALLOCATE la_par_leg", pgx.QueryExecModeSimpleProtocol)
+				}()
+				warmups := 0
+				if mode == "auto" {
+					warmups = 6
+					for i := 0; i < warmups; i++ {
+						if _, err := laExecPreparedRows(ctx, conn, "la_par_live", parityCases[0].args); err != nil {
+							t.Fatalf("warmup live (%s/%s): %v", tz, mode, err)
+						}
+						if _, err := laExecPreparedRows(ctx, conn, "la_par_leg", parityCases[0].args); err != nil {
+							t.Fatalf("warmup legacy (%s/%s): %v", tz, mode, err)
+						}
 					}
-					if _, err := laExecPreparedRows(ctx, conn, "la_par_leg", parityCases[0].args); err != nil {
-						t.Fatalf("warmup legacy (%s/%s): %v", tz, mode, err)
+				}
+				for _, tc := range parityCases {
+					got, err := laExecPreparedRows(ctx, conn, "la_par_live", tc.args)
+					if err != nil {
+						t.Fatalf("live %s (%s/%s): %v", tc.name, tz, mode, err)
+					}
+					leg, err := laExecPreparedRows(ctx, conn, "la_par_leg", tc.args)
+					if err != nil {
+						t.Fatalf("legacy %s (%s/%s): %v", tc.name, tz, mode, err)
+					}
+					if diff := laDiffDayCounts(got, tc.want); diff != "" {
+						t.Fatalf("live %s (%s/%s) vs expected mismatch: %s", tc.name, tz, mode, diff)
+					}
+					if diff := laDiffDayCounts(got, leg); diff != "" {
+						t.Fatalf("live %s (%s/%s) vs legacy oracle mismatch: %s", tc.name, tz, mode, diff)
 					}
 				}
-			}
-			for _, tc := range parityCases {
-				got, err := laExecPreparedRows(ctx, conn, "la_par_live", tc.args)
+				gen, cus, err := laPreparedCounts(ctx, conn, "la_par_live")
 				if err != nil {
-					t.Fatalf("live %s (%s/%s): %v", tc.name, tz, mode, err)
+					t.Fatalf("prepared counts (%s/%s): %v", tz, mode, err)
 				}
-				leg, err := laExecPreparedRows(ctx, conn, "la_par_leg", tc.args)
-				if err != nil {
-					t.Fatalf("legacy %s (%s/%s): %v", tc.name, tz, mode, err)
+				wantTotal := int64(len(parityCases) + warmups)
+				if gen+cus != wantTotal {
+					t.Fatalf("parity (%s/%s): generic=%d + custom=%d != %d", tz, mode, gen, cus, wantTotal)
 				}
-				if diff := laDiffDayCounts(got, tc.want); diff != "" {
-					t.Fatalf("live %s (%s/%s) vs expected mismatch: %s", tc.name, tz, mode, diff)
+				if mode == "force_generic_plan" && (gen != wantTotal || cus != 0) {
+					t.Fatalf("parity (%s/%s): expected generic=%d custom=0, got %d/%d", tz, mode, wantTotal, gen, cus)
 				}
-				if diff := laDiffDayCounts(got, leg); diff != "" {
-					t.Fatalf("live %s (%s/%s) vs legacy oracle mismatch: %s", tc.name, tz, mode, diff)
+				if mode == "force_custom_plan" && (cus != wantTotal || gen != 0) {
+					t.Fatalf("parity (%s/%s): expected generic=0 custom=%d, got %d/%d", tz, mode, wantTotal, gen, cus)
 				}
-			}
-			gen, cus, err := laPreparedCounts(ctx, conn, "la_par_live")
-			if err != nil {
-				t.Fatalf("prepared counts (%s/%s): %v", tz, mode, err)
-			}
-			wantTotal := int64(len(parityCases) + warmups)
-			if gen+cus != wantTotal {
-				t.Fatalf("parity (%s/%s): generic=%d + custom=%d != %d", tz, mode, gen, cus, wantTotal)
-			}
-			if mode == "force_generic_plan" && (gen != wantTotal || cus != 0) {
-				t.Fatalf("parity (%s/%s): expected generic=%d custom=0, got %d/%d", tz, mode, wantTotal, gen, cus)
-			}
-			if mode == "force_custom_plan" && (cus != wantTotal || gen != 0) {
-				t.Fatalf("parity (%s/%s): expected generic=0 custom=%d, got %d/%d", tz, mode, wantTotal, gen, cus)
-			}
-			t.Logf("parity tz=%s mode=%s cases=%d warmups=%d generic_plans=%d custom_plans=%d",
-				tz, mode, len(parityCases), warmups, gen, cus)
-			_, _ = conn.Exec(ctx, "DEALLOCATE la_par_live; DEALLOCATE la_par_leg", pgx.QueryExecModeSimpleProtocol)
+				t.Logf("parity tz=%s mode=%s cases=%d warmups=%d generic_plans=%d custom_plans=%d",
+					tz, mode, len(parityCases), warmups, gen, cus)
+			})
 		}
 	}
 
@@ -958,36 +1212,52 @@ COMMIT;
 	planCases := []struct {
 		name             string
 		args             laQueryArgs
-		maxLiveBuf       int64
+		budget           laPlanBudget
 		minReductionMult int64 // legacyBuf >= minReductionMult * liveBuf (0 = no ratio gate)
 		lowMemCheck      bool
 		counterexample   bool
 	}{
 		{
-			name:             "active_90d",
-			args:             laQueryArgs{laText("t_large"), laText("u_active"), sinceDate, sinceAt},
-			maxLiveBuf:       2500,
+			name: "active_90d",
+			args: laQueryArgs{laText("t_large"), laText("u_active"), sinceDate, sinceAt},
+			budget: laPlanBudget{
+				MaxSharedBlocks:  2500,
+				MaxCaptureVisits: 13500,
+				MaxCaptureLoops:  120,
+			},
 			minReductionMult: 4,
 			lowMemCheck:      true,
 		},
 		{
-			name:             "sparse_2rooms_0cap",
-			args:             laQueryArgs{laText("t_large"), laText("u_sparse"), sinceDate, sinceAt},
-			maxLiveBuf:       600,
+			name: "sparse_2rooms_0cap",
+			args: laQueryArgs{laText("t_large"), laText("u_sparse"), sinceDate, sinceAt},
+			budget: laPlanBudget{
+				MaxSharedBlocks:  600,
+				MaxCaptureVisits: 13500,
+				MaxCaptureLoops:  30,
+			},
 			minReductionMult: 5,
 		},
 		{
-			name:       "empty_0rooms",
-			args:       laQueryArgs{laText("t_large"), laText("u_empty"), sinceDate, sinceAt},
-			maxLiveBuf: 500,
+			name: "empty_0rooms",
+			args: laQueryArgs{laText("t_large"), laText("u_empty"), sinceDate, sinceAt},
+			budget: laPlanBudget{
+				MaxSharedBlocks:  500,
+				MaxCaptureVisits: 100,
+				MaxCaptureLoops:  5,
+			},
 		},
 		{
-			// Preserved zero-capture empty-room fan-out counterexample: at this 12k
-			// scale PG17 picks Hash Join / Seq Scan parity, while at larger
-			// multi-tenant capture volumes generic plans can incur per-room index
-			// probes. Logged explicitly without hiding or forcing plan selection.
-			name:           "counterexample_empty_fanout_600rm",
-			args:           laQueryArgs{laText("t_fanout"), laText("u_fanout"), sinceDate, sinceAt},
+			// Preserved zero-capture empty-room fan-out counterexample: bounds allow
+			// either a single capture scan (Hash Join) or bounded per-room empty
+			// index probes, while catching repeated full scans or runaway probes.
+			name: "counterexample_empty_fanout_600rm",
+			args: laQueryArgs{laText("t_fanout"), laText("u_fanout"), sinceDate, sinceAt},
+			budget: laPlanBudget{
+				MaxSharedBlocks:  3500,
+				MaxCaptureVisits: 13500,
+				MaxCaptureLoops:  1200,
+			},
 			counterexample: true,
 		},
 	}
@@ -1005,94 +1275,92 @@ COMMIT;
 	}
 
 	for _, tc := range planCases {
-		// Verify ordered result parity on the 12k-row scale fixture too.
-		if _, err := conn.Exec(ctx, "SET TIME ZONE 'UTC'; PREPARE la_scale_live(text, text, date, timestamptz) AS "+liveSQL+"; PREPARE la_scale_leg(text, text, date, timestamptz) AS "+legacyListOwnerActivityDatesSinceSQL, pgx.QueryExecModeSimpleProtocol); err != nil {
-			t.Fatalf("prepare scale parity %s: %v", tc.name, err)
-		}
-		liveRows, err := laExecPreparedRows(ctx, conn, "la_scale_live", tc.args)
-		if err != nil {
-			t.Fatalf("exec scale live %s: %v", tc.name, err)
-		}
-		legRows, err := laExecPreparedRows(ctx, conn, "la_scale_leg", tc.args)
-		if err != nil {
-			t.Fatalf("exec scale legacy %s: %v", tc.name, err)
-		}
-		_, _ = conn.Exec(ctx, "DEALLOCATE la_scale_live; DEALLOCATE la_scale_leg", pgx.QueryExecModeSimpleProtocol)
-		if diff := laDiffDayCounts(liveRows, legRows); diff != "" {
-			t.Fatalf("scale parity %s mismatch: %s", tc.name, diff)
-		}
-		if tc.name == "active_90d" && len(liveRows) == 0 {
-			t.Fatalf("scale parity %s expected non-empty result", tc.name)
-		}
-		if tc.counterexample && len(liveRows) != 0 {
-			t.Fatalf("scale parity %s expected 0 rows, got %d", tc.name, len(liveRows))
-		}
+		t.Run(tc.name+"/scale_parity", func(t *testing.T) {
+			if _, err := conn.Exec(ctx, "SET TIME ZONE 'UTC'; PREPARE la_scale_live(text, text, date, timestamptz) AS "+liveSQL+"; PREPARE la_scale_leg(text, text, date, timestamptz) AS "+legacyListOwnerActivityDatesSinceSQL, pgx.QueryExecModeSimpleProtocol); err != nil {
+				t.Fatalf("prepare scale parity %s: %v", tc.name, err)
+			}
+			defer func() {
+				_, _ = conn.Exec(ctx, "DEALLOCATE la_scale_live; DEALLOCATE la_scale_leg", pgx.QueryExecModeSimpleProtocol)
+			}()
+			liveRows, err := laExecPreparedRows(ctx, conn, "la_scale_live", tc.args)
+			if err != nil {
+				t.Fatalf("exec scale live %s: %v", tc.name, err)
+			}
+			legRows, err := laExecPreparedRows(ctx, conn, "la_scale_leg", tc.args)
+			if err != nil {
+				t.Fatalf("exec scale legacy %s: %v", tc.name, err)
+			}
+			if diff := laDiffDayCounts(liveRows, legRows); diff != "" {
+				t.Fatalf("scale parity %s mismatch: %s", tc.name, diff)
+			}
+			if tc.name == "active_90d" && len(liveRows) == 0 {
+				t.Fatalf("scale parity %s expected non-empty result", tc.name)
+			}
+			if tc.counterexample && len(liveRows) != 0 {
+				t.Fatalf("scale parity %s expected 0 rows, got %d", tc.name, len(liveRows))
+			}
+		})
 
 		for _, m := range modes {
-			legRes, err := laExplainPrepared(ctx, conn, m.mode, "la_leg_"+tc.name+"_"+m.mode, legacyListOwnerActivityDatesSinceSQL, tc.args, m.warmups, nil)
-			if err != nil {
-				t.Fatalf("explain legacy %s (%s): %v", tc.name, m.mode, err)
-			}
-			liveRes, err := laExplainPrepared(ctx, conn, m.mode, "la_live_"+tc.name+"_"+m.mode, liveSQL, tc.args, m.warmups, nil)
-			if err != nil {
-				t.Fatalf("explain live %s (%s): %v", tc.name, m.mode, err)
-			}
-
-			// Verify real pg_prepared_statements counters without forcing auto's choice.
-			if liveRes.GenericPlans+liveRes.CustomPlans != m.wantTotal {
-				t.Fatalf("%s (%s): live plan count gen=%d + cus=%d != %d",
-					tc.name, m.mode, liveRes.GenericPlans, liveRes.CustomPlans, m.wantTotal)
-			}
-			if m.strictGen && (liveRes.GenericPlans != m.wantTotal || liveRes.CustomPlans != 0) {
-				t.Fatalf("%s (%s): expected generic=%d custom=0, got %d/%d",
-					tc.name, m.mode, m.wantTotal, liveRes.GenericPlans, liveRes.CustomPlans)
-			}
-			if m.strictCust && (liveRes.CustomPlans != m.wantTotal || liveRes.GenericPlans != 0) {
-				t.Fatalf("%s (%s): expected generic=0 custom=%d, got %d/%d",
-					tc.name, m.mode, m.wantTotal, liveRes.GenericPlans, liveRes.CustomPlans)
-			}
-
-			t.Logf("plan %s mode=%s | legacy buf=%d seq=%v fn=%v (%dg/%dc) | live buf=%d tmp=%d seq=%v fn=%v (%dg/%dc)",
-				tc.name, m.mode,
-				legRes.SharedBlocks, legRes.CapturedSeq, legRes.CallsLegacyFn, legRes.GenericPlans, legRes.CustomPlans,
-				liveRes.SharedBlocks, liveRes.TempWritten, liveRes.CapturedSeq, liveRes.CallsLegacyFn, liveRes.GenericPlans, liveRes.CustomPlans)
-
-			if liveRes.CallsLegacyFn {
-				t.Fatalf("%s (%s): live plan still calls collaboration_membership_room_id", tc.name, m.mode)
-			}
-			if liveRes.TempWritten != 0 {
-				t.Fatalf("%s (%s): live plan spilled %d temp blocks", tc.name, m.mode, liveRes.TempWritten)
-			}
-			if tc.counterexample {
-				continue
-			}
-			if tc.maxLiveBuf > 0 && liveRes.SharedBlocks > tc.maxLiveBuf {
-				t.Fatalf("%s (%s): live shared blocks=%d > budget %d", tc.name, m.mode, liveRes.SharedBlocks, tc.maxLiveBuf)
-			}
-			if tc.minReductionMult > 0 {
-				// Post-fix negative control: legacy oracle must still exhibit the
-				// workload regression on this fixture.
-				if !legRes.CallsLegacyFn {
-					t.Fatalf("negative control %s (%s): legacy oracle plan did not show collaboration_membership_room_id", tc.name, m.mode)
+			t.Run(tc.name+"/"+m.mode, func(t *testing.T) {
+				legRes, err := laExplainPrepared(ctx, conn, m.mode, "la_leg_"+tc.name+"_"+m.mode, legacyListOwnerActivityDatesSinceSQL, tc.args, m.warmups, nil)
+				if err != nil {
+					t.Fatalf("explain legacy %s (%s): %v", tc.name, m.mode, err)
 				}
-				if legRes.SharedBlocks < liveRes.SharedBlocks*tc.minReductionMult {
-					t.Fatalf("%s (%s): expected >=%dx buffer reduction (legacy=%d live=%d)",
-						tc.name, m.mode, tc.minReductionMult, legRes.SharedBlocks, liveRes.SharedBlocks)
+				liveRes, err := laExplainPrepared(ctx, conn, m.mode, "la_live_"+tc.name+"_"+m.mode, liveSQL, tc.args, m.warmups, nil)
+				if err != nil {
+					t.Fatalf("explain live %s (%s): %v", tc.name, m.mode, err)
 				}
-			}
+
+				// Verify real pg_prepared_statements counters without forcing auto's choice.
+				if liveRes.GenericPlans+liveRes.CustomPlans != m.wantTotal {
+					t.Fatalf("%s (%s): live plan count gen=%d + cus=%d != %d",
+						tc.name, m.mode, liveRes.GenericPlans, liveRes.CustomPlans, m.wantTotal)
+				}
+				if m.strictGen && (liveRes.GenericPlans != m.wantTotal || liveRes.CustomPlans != 0) {
+					t.Fatalf("%s (%s): expected generic=%d custom=0, got %d/%d",
+						tc.name, m.mode, m.wantTotal, liveRes.GenericPlans, liveRes.CustomPlans)
+				}
+				if m.strictCust && (liveRes.CustomPlans != m.wantTotal || liveRes.GenericPlans != 0) {
+					t.Fatalf("%s (%s): expected generic=0 custom=%d, got %d/%d",
+						tc.name, m.mode, m.wantTotal, liveRes.GenericPlans, liveRes.CustomPlans)
+				}
+
+				t.Logf("plan %s mode=%s | legacy buf=%d visits=%.0f loops=%.0f fn=%v (%dg/%dc) | live buf=%d tmp=%d visits=%.0f loops=%.0f fn=%v (%dg/%dc)",
+					tc.name, m.mode,
+					legRes.SharedBlocks, legRes.CaptureRowVisits, legRes.CaptureScanLoops, legRes.CallsLegacyFn, legRes.GenericPlans, legRes.CustomPlans,
+					liveRes.SharedBlocks, liveRes.TempWritten, liveRes.CaptureRowVisits, liveRes.CaptureScanLoops, liveRes.CallsLegacyFn, liveRes.GenericPlans, liveRes.CustomPlans)
+
+				if err := laCheckPlanBudget(liveRes.laPlanMetrics, tc.budget); err != nil {
+					t.Fatalf("%s (%s): %v", tc.name, m.mode, err)
+				}
+				if tc.minReductionMult > 0 {
+					// Post-fix negative control: legacy oracle must still exhibit the
+					// workload regression on this fixture.
+					if !legRes.CallsLegacyFn {
+						t.Fatalf("negative control %s (%s): legacy oracle plan did not show collaboration_membership_room_id", tc.name, m.mode)
+					}
+					if legRes.SharedBlocks < liveRes.SharedBlocks*tc.minReductionMult {
+						t.Fatalf("%s (%s): expected >=%dx buffer reduction (legacy=%d live=%d)",
+							tc.name, m.mode, tc.minReductionMult, legRes.SharedBlocks, liveRes.SharedBlocks)
+					}
+				}
+			})
 		}
 
 		if tc.lowMemCheck {
-			lowRes, err := laExplainPrepared(ctx, conn, "auto", "la_lowmem_"+tc.name, liveSQL, tc.args, 6,
-				[]string{"SET work_mem = '256kB'", "SET hash_mem_multiplier = 1"})
-			if err != nil {
-				t.Fatalf("low-mem explain %s: %v", tc.name, err)
-			}
-			t.Logf("low-mem %s (256kB): live buf=%d tmp=%d (%dg/%dc)",
-				tc.name, lowRes.SharedBlocks, lowRes.TempWritten, lowRes.GenericPlans, lowRes.CustomPlans)
-			if lowRes.TempWritten != 0 {
-				t.Fatalf("low-mem %s spilled %d temp blocks", tc.name, lowRes.TempWritten)
-			}
+			t.Run(tc.name+"/low_mem_256kB_auto", func(t *testing.T) {
+				lowRes, err := laExplainPrepared(ctx, conn, "auto", "la_lowmem_"+tc.name, liveSQL, tc.args, 6,
+					[]string{"SET work_mem = '256kB'", "SET hash_mem_multiplier = 1"})
+				if err != nil {
+					t.Fatalf("low-mem explain %s: %v", tc.name, err)
+				}
+				t.Logf("low-mem %s (256kB): live buf=%d tmp=%d visits=%.0f loops=%.0f (%dg/%dc)",
+					tc.name, lowRes.SharedBlocks, lowRes.TempWritten, lowRes.CaptureRowVisits, lowRes.CaptureScanLoops, lowRes.GenericPlans, lowRes.CustomPlans)
+				if err := laCheckPlanBudget(lowRes.laPlanMetrics, tc.budget); err != nil {
+					t.Fatalf("low-mem %s: %v", tc.name, err)
+				}
+			})
 		}
 	}
 }
