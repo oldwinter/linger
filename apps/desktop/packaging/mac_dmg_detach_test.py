@@ -49,6 +49,34 @@ def _info_plist_for(entries):
     return _plist_bytes({"images": images})
 
 
+def _safe_teardown_dmg_workdir(mac, workdir, image_paths):
+    """Detaches test DMGs and removes workdir only after every image is confirmed detached."""
+    all_confirmed_detached = True
+    for image_path in image_paths:
+        status, dev_entry, _ = mac._query_attached_dmg(image_path)
+        if status == "not_attached":
+            continue
+        if status == "attached" and dev_entry:
+            subprocess.run(
+                ["hdiutil", "detach", "-force", dev_entry],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            post_status, _, _ = mac._query_attached_dmg(image_path)
+            if post_status == "not_attached":
+                continue
+        all_confirmed_detached = False
+    if all_confirmed_detached and os.path.isdir(workdir):
+        for entry in os.listdir(workdir):
+            if os.path.ismount(os.path.join(workdir, entry)):
+                all_confirmed_detached = False
+                break
+    if all_confirmed_detached:
+        shutil.rmtree(workdir, ignore_errors=True)
+    return all_confirmed_detached
+
+
 class ParseAttachedDmgDeviceTest(unittest.TestCase):
     def setUp(self):
         self.mac = _load_mac_package()
@@ -192,6 +220,18 @@ class QueryAttachedDmgTest(unittest.TestCase):
                 status, dev, _ = self.mac._query_attached_dmg(dmg_a)
             self.assertEqual(status, "unknown")
             self.assertIsNone(dev)
+
+    def test_preserves_trailing_whitespace_in_image_path_without_cross_matching(self):
+        dmg_a = os.path.join(self.root, "rw-layout.dmg")
+        dmg_b_space = os.path.join(self.root, "rw-layout.dmg ")
+        payload = _info_plist_for([(os.path.realpath(dmg_b_space), "/dev/disk6")])
+        with mock.patch.object(
+            self.mac.subprocess,
+            "run",
+            return_value=_completed(["hdiutil", "info", "-plist"], stdout=payload),
+        ):
+            self.assertEqual(self.mac._query_attached_dmg(dmg_a), ("not_attached", None, ""))
+            self.assertEqual(self.mac._query_attached_dmg(dmg_b_space), ("attached", "/dev/disk6", ""))
 
 
 class DetachDmgMountTest(unittest.TestCase):
@@ -611,6 +651,29 @@ class DetachDmgMountTest(unittest.TestCase):
             self.mac._detach_dmg_mount(mountpoint, image_path=dmg_path, attempts=2)
             self.assertFalse(state["attached"])
 
+    def test_trailing_space_image_b_not_detached_when_detaching_image_a(self):
+        dmg_a = os.path.join(self.root, "rw-layout.dmg")
+        dmg_b_space = os.path.join(self.root, "rw-layout.dmg ")
+        mountpoint = os.path.join(self.root, "mnt")
+        commands = []
+
+        def fake_subprocess_run(cmd, **kwargs):
+            commands.append(cmd)
+            if cmd == ["hdiutil", "info", "-plist"]:
+                return _completed(cmd, stdout=_info_plist_for([(os.path.realpath(dmg_b_space), "/dev/disk6")]))
+            raise AssertionError(f"Must never detach trailing-space image B: {cmd}")
+
+        with mock.patch.object(self.mac.subprocess, "run", side_effect=fake_subprocess_run):
+            self.mac._detach_dmg_mount(mountpoint, image_path=dmg_a, device="/dev/disk6", attempts=2)
+        self.assertEqual(commands, [["hdiutil", "info", "-plist"]])
+
+    def test_explicit_device_without_image_path_raises_value_error_with_zero_hdiutil_calls(self):
+        mountpoint = os.path.join(self.root, "mnt")
+        with mock.patch.object(self.mac.subprocess, "run") as run_mock:
+            with self.assertRaisesRegex(ValueError, "device requires image_path"):
+                self.mac._detach_dmg_mount(mountpoint, device="/dev/disk6")
+        run_mock.assert_not_called()
+
 
 class BuildDmgUlmoCleanupTest(unittest.TestCase):
     def setUp(self):
@@ -658,6 +721,7 @@ class BuildDmgUlmoCleanupTest(unittest.TestCase):
             mock.patch.object(self.mac, "run", side_effect=fake_run),
             mock.patch.object(self.mac, "_detach_dmg_mount") as detach_mock,
             mock.patch.object(self.mac, "dmg_format_of", return_value="ULMO"),
+            mock.patch.object(sys, "stderr", io.StringIO()),
         ):
             self.mac.build_dmg_ulmo(stage, symlink_work, output, "LingerX 1.0.0")
 
@@ -671,10 +735,252 @@ class BuildDmgUlmoCleanupTest(unittest.TestCase):
             os.path.commonpath([mp, os.path.realpath(real_work)]),
             os.path.realpath(real_work),
         )
-        self.assertFalse(os.path.exists(mp))
+        # Because hdiutil attach is mocked, .background stays in mp so non-recursive
+        # rmdir refuses ENOTEMPTY instead of calling shutil.rmtree; clean up test dir.
+        self.addCleanup(shutil.rmtree, mp, True)
 
         expected_rw = os.path.join(os.path.realpath(real_work), "rw-layout.dmg")
         detach_mock.assert_called_once_with(mp, image_path=expected_rw, device="/dev/disk21")
+
+    def test_remove_empty_mountpoint_refuses_ismount_or_changed_identity_and_never_uses_rmtree(self):
+        mp = os.path.realpath(tempfile.mkdtemp(prefix="linger-mp-guard-", dir=self.root))
+        orig_stat = os.lstat(mp)
+
+        # Case 1: another volume is mounted on mp (ismount=True) -> never rmdir or rmtree.
+        with (
+            mock.patch.object(self.mac.os.path, "ismount", return_value=True),
+            mock.patch.object(self.mac.os, "rmdir") as rmdir_mock,
+            mock.patch.object(self.mac.shutil, "rmtree") as rmtree_mock,
+            mock.patch.object(sys, "stderr", io.StringIO()),
+        ):
+            self.assertFalse(self.mac._remove_empty_mountpoint(mp, orig_stat))
+        rmdir_mock.assert_not_called()
+        rmtree_mock.assert_not_called()
+        self.assertTrue(os.path.isdir(mp))
+
+        # Case 2: directory replaced at same path (changed st_dev/st_ino) -> never rmdir.
+        fake_other_stat = os.stat_result(
+            (
+                orig_stat.st_mode,
+                orig_stat.st_ino + 1,
+                orig_stat.st_dev,
+                orig_stat.st_nlink,
+                orig_stat.st_uid,
+                orig_stat.st_gid,
+                orig_stat.st_size,
+                orig_stat.st_atime,
+                orig_stat.st_mtime,
+                orig_stat.st_ctime,
+            )
+        )
+        with (
+            mock.patch.object(self.mac.os, "lstat", return_value=fake_other_stat),
+            mock.patch.object(self.mac.os.path, "ismount", return_value=False),
+            mock.patch.object(self.mac.os, "rmdir") as rmdir_mock,
+            mock.patch.object(self.mac.shutil, "rmtree") as rmtree_mock,
+            mock.patch.object(sys, "stderr", io.StringIO()),
+        ):
+            self.assertFalse(self.mac._remove_empty_mountpoint(mp, orig_stat))
+        rmdir_mock.assert_not_called()
+        rmtree_mock.assert_not_called()
+        self.assertTrue(os.path.isdir(mp))
+
+        # Case 3: matching unmounted empty directory -> removed via os.rmdir, never rmtree.
+        with mock.patch.object(self.mac.shutil, "rmtree") as rmtree_mock:
+            self.assertTrue(self.mac._remove_empty_mountpoint(mp, orig_stat))
+        rmtree_mock.assert_not_called()
+        self.assertFalse(os.path.exists(mp))
+
+    def test_build_dmg_ulmo_removes_mountpoint_immediately_before_ulmo_conversion_via_rmdir(self):
+        stage = self._make_stage()
+        workdir = os.path.join(self.root, "work")
+        os.makedirs(workdir, exist_ok=True)
+        output = os.path.join(self.root, "out", "LingerX.dmg")
+        seen_mp = []
+        mp_existed_at_convert = []
+
+        def fake_run(*cmd, **kwargs):
+            if cmd[:2] == ("hdiutil", "attach"):
+                seen_mp.append(cmd[cmd.index("-mountpoint") + 1])
+                return _completed(
+                    cmd,
+                    stdout=_plist_bytes(
+                        {"system-entities": [{"content-hint": "GUID_partition_scheme", "dev-entry": "/dev/disk25"}]}
+                    ),
+                )
+            if cmd[:4] == ("diskutil", "image", "create", "from"):
+                mp_existed_at_convert.append(os.path.exists(seen_mp[0]))
+                with open(cmd[-1], "wb") as out:
+                    out.write(b"ULMO")
+            return _completed(cmd)
+
+        def fake_detach(mp, **kwargs):
+            # Simulate real unmount emptying the mountpoint directory without rmtree.
+            for root_dir, dirnames, filenames in os.walk(mp, topdown=False):
+                for name in filenames:
+                    os.unlink(os.path.join(root_dir, name))
+                for name in dirnames:
+                    path = os.path.join(root_dir, name)
+                    if os.path.islink(path):
+                        os.unlink(path)
+                    else:
+                        os.rmdir(path)
+
+        with (
+            mock.patch.object(self.mac, "hdiutil_available", return_value=True),
+            mock.patch.object(self.mac, "_dsstore_python", return_value="/fake/python3"),
+            mock.patch.object(self.mac, "_diskutil_supports_image_create", return_value=True),
+            mock.patch.object(self.mac, "run", side_effect=fake_run),
+            mock.patch.object(self.mac, "_detach_dmg_mount", side_effect=fake_detach),
+            mock.patch.object(self.mac, "dmg_format_of", return_value="ULMO"),
+            mock.patch.object(self.mac.shutil, "rmtree") as rmtree_mock,
+        ):
+            self.mac.build_dmg_ulmo(stage, workdir, output, "LingerX 1.0.0")
+
+        rmtree_mock.assert_not_called()
+        self.assertEqual(mp_existed_at_convert, [False])
+        self.assertFalse(os.path.exists(seen_mp[0]))
+
+    def test_rw_dmg_permission_error_during_attach_failure_preserves_attach_error_and_removes_mountpoint(self):
+        stage = self._make_stage()
+        workdir = os.path.join(self.root, "work")
+        os.makedirs(workdir, exist_ok=True)
+        output = os.path.join(self.root, "out", "LingerX.dmg")
+        expected_rw = os.path.join(os.path.realpath(workdir), "rw-layout.dmg")
+        seen_mp = []
+        attach_err = subprocess.CalledProcessError(1, ("hdiutil", "attach"))
+
+        def fake_run(*cmd, **kwargs):
+            if cmd[:2] == ("hdiutil", "create"):
+                with open(expected_rw, "wb") as out:
+                    out.write(b"rw")
+                return _completed(cmd)
+            if cmd[:2] == ("hdiutil", "attach"):
+                seen_mp.append(cmd[cmd.index("-mountpoint") + 1])
+                raise attach_err
+            return _completed(cmd)
+
+        with (
+            mock.patch.object(self.mac, "hdiutil_available", return_value=True),
+            mock.patch.object(self.mac, "_dsstore_python", return_value="/fake/python3"),
+            mock.patch.object(self.mac, "run", side_effect=fake_run),
+            mock.patch.object(self.mac, "_detach_dmg_mount"),
+            mock.patch.object(self.mac.os, "remove", side_effect=PermissionError("locked")),
+            mock.patch.object(self.mac.shutil, "rmtree") as rmtree_mock,
+            mock.patch.object(sys, "stderr", io.StringIO()),
+        ):
+            with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                self.mac.build_dmg_ulmo(stage, workdir, output, "LingerX 1.0.0")
+
+        self.assertIs(ctx.exception, attach_err)
+        rmtree_mock.assert_not_called()
+        # Even though os.remove(rw_dmg) raised PermissionError, mountpoint was still rmdir'd.
+        self.assertFalse(os.path.exists(seen_mp[0]))
+
+    def test_rw_dmg_permission_error_without_active_exception_still_removes_mountpoint_and_raises(self):
+        stage = self._make_stage()
+        workdir = os.path.join(self.root, "work")
+        os.makedirs(workdir, exist_ok=True)
+        output = os.path.join(self.root, "out", "LingerX.dmg")
+        expected_rw = os.path.join(os.path.realpath(workdir), "rw-layout.dmg")
+        seen_mp = []
+
+        def fake_run(*cmd, **kwargs):
+            if cmd[:2] == ("hdiutil", "create"):
+                with open(expected_rw, "wb") as out:
+                    out.write(b"rw")
+                return _completed(cmd)
+            if cmd[:2] == ("hdiutil", "attach"):
+                seen_mp.append(cmd[cmd.index("-mountpoint") + 1])
+                return _completed(
+                    cmd,
+                    stdout=_plist_bytes(
+                        {"system-entities": [{"content-hint": "GUID_partition_scheme", "dev-entry": "/dev/disk26"}]}
+                    ),
+                )
+            if cmd[:4] == ("diskutil", "image", "create", "from"):
+                with open(cmd[-1], "wb") as out:
+                    out.write(b"ULMO")
+            return _completed(cmd)
+
+        def fake_detach(mp, **kwargs):
+            for root_dir, dirnames, filenames in os.walk(mp, topdown=False):
+                for name in filenames:
+                    os.unlink(os.path.join(root_dir, name))
+                for name in dirnames:
+                    path = os.path.join(root_dir, name)
+                    if os.path.islink(path):
+                        os.unlink(path)
+                    else:
+                        os.rmdir(path)
+
+        with (
+            mock.patch.object(self.mac, "hdiutil_available", return_value=True),
+            mock.patch.object(self.mac, "_dsstore_python", return_value="/fake/python3"),
+            mock.patch.object(self.mac, "_diskutil_supports_image_create", return_value=True),
+            mock.patch.object(self.mac, "run", side_effect=fake_run),
+            mock.patch.object(self.mac, "_detach_dmg_mount", side_effect=fake_detach),
+            mock.patch.object(self.mac, "dmg_format_of", return_value="ULMO"),
+            mock.patch.object(self.mac.os, "remove", side_effect=PermissionError("locked")),
+            mock.patch.object(self.mac.shutil, "rmtree") as rmtree_mock,
+            mock.patch.object(sys, "stderr", io.StringIO()),
+        ):
+            with self.assertRaisesRegex(PermissionError, "locked"):
+                self.mac.build_dmg_ulmo(stage, workdir, output, "LingerX 1.0.0")
+
+        rmtree_mock.assert_not_called()
+        self.assertFalse(os.path.exists(seen_mp[0]))
+
+    def test_safe_teardown_skips_rmtree_when_either_image_a_or_b_unconfirmed(self):
+        dmg_a = os.path.join(self.root, "a.dmg")
+        dmg_b = os.path.join(self.root, "b.dmg")
+
+        # Case 1: A is unknown -> skip rmtree.
+        dir1 = tempfile.mkdtemp(prefix="linger-td-1-", dir=self.root)
+        with (
+            mock.patch.object(
+                self.mac,
+                "_query_attached_dmg",
+                side_effect=[("unknown", None, "info failed"), ("not_attached", None, "")],
+            ),
+            mock.patch.object(shutil, "rmtree") as rmtree_mock,
+        ):
+            self.assertFalse(_safe_teardown_dmg_workdir(self.mac, dir1, [dmg_a, dmg_b]))
+        rmtree_mock.assert_not_called()
+        self.assertTrue(os.path.isdir(dir1))
+
+        # Case 2: A detached, B force-detach fails exit 16 and stays attached -> skip rmtree.
+        dir2 = tempfile.mkdtemp(prefix="linger-td-2-", dir=self.root)
+        with (
+            mock.patch.object(
+                self.mac,
+                "_query_attached_dmg",
+                side_effect=[
+                    ("not_attached", None, ""),
+                    ("attached", "/dev/disk7", ""),
+                    ("attached", "/dev/disk7", ""),
+                ],
+            ),
+            mock.patch.object(
+                subprocess,
+                "run",
+                return_value=_completed(["hdiutil", "detach", "-force", "/dev/disk7"], returncode=16),
+            ),
+            mock.patch.object(shutil, "rmtree") as rmtree_mock,
+        ):
+            self.assertFalse(_safe_teardown_dmg_workdir(self.mac, dir2, [dmg_a, dmg_b]))
+        rmtree_mock.assert_not_called()
+        self.assertTrue(os.path.isdir(dir2))
+
+        # Case 3: Both A and B confirmed not_attached -> rmtree runs.
+        dir3 = tempfile.mkdtemp(prefix="linger-td-3-", dir=self.root)
+        with mock.patch.object(
+            self.mac,
+            "_query_attached_dmg",
+            side_effect=[("not_attached", None, ""), ("not_attached", None, "")],
+        ):
+            self.assertTrue(_safe_teardown_dmg_workdir(self.mac, dir3, [dmg_a, dmg_b]))
+        self.assertFalse(os.path.exists(dir3))
 
     def test_build_dmg_ulmo_still_detaches_by_device_on_copy_error(self):
         stage = self._make_stage()
@@ -705,12 +1011,14 @@ class BuildDmgUlmoCleanupTest(unittest.TestCase):
             mock.patch.object(self.mac, "_dsstore_python", return_value="/fake/python3"),
             mock.patch.object(self.mac, "run", side_effect=fake_run),
             mock.patch.object(self.mac, "_detach_dmg_mount") as detach_mock,
+            mock.patch.object(sys, "stderr", io.StringIO()),
         ):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.mac.build_dmg_ulmo(stage, workdir, output, "LingerX 1.0.0")
 
         expected_rw = os.path.join(os.path.realpath(workdir), "rw-layout.dmg")
         detach_mock.assert_called_once_with(seen_mp[0], image_path=expected_rw, device="/dev/disk22")
+        self.addCleanup(shutil.rmtree, seen_mp[0], True)
 
     def test_partial_attach_failure_detaches_via_image_path_and_preserves_original_error(self):
         stage = self._make_stage()
@@ -840,13 +1148,11 @@ class RealMacOsDmgDetachSmokeTest(unittest.TestCase):
         self.mac = _load_mac_package()
         self.workdir = tempfile.mkdtemp(prefix="linger-real-dmg-smoke-")
         self.rw_dmg = os.path.join(os.path.realpath(self.workdir), "rw-layout.dmg")
+        self.tracked_images = [self.rw_dmg]
         self.addCleanup(self._cleanup_dmg)
 
     def _cleanup_dmg(self):
-        status, dev_entry, _ = self.mac._query_attached_dmg(self.rw_dmg)
-        if status == "attached" and dev_entry:
-            subprocess.run(["hdiutil", "detach", "-force", dev_entry], capture_output=True)
-        shutil.rmtree(self.workdir, ignore_errors=True)
+        _safe_teardown_dmg_workdir(self.mac, self.workdir, self.tracked_images)
 
     def test_real_hfs_dmg_attach_copy_detach_unmounted_recovery_and_busy_force(self):
         mountpoint = os.path.realpath(
@@ -957,6 +1263,7 @@ class RealMacOsDmgDetachSmokeTest(unittest.TestCase):
         # then call `_detach_dmg_mount` for A with the stale device hint and verify
         # B remains attached and untouched.
         dmg_b = os.path.join(os.path.realpath(self.workdir), "unrelated-b.dmg")
+        self.tracked_images.append(dmg_b)
         mnt_b = os.path.realpath(tempfile.mkdtemp(prefix="linger-dmg-mnt-b-", dir=self.workdir))
         self.mac.run(
             "hdiutil",

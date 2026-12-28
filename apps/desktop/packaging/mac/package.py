@@ -1472,7 +1472,7 @@ def _query_attached_dmg(image_path):
                     f"hdiutil info -plist images[{index}] is missing a valid image-path"
                 )
             continue
-        if os.path.realpath(candidate.strip()) == target_real:
+        if os.path.realpath(candidate) == target_real:
             dev_entry = _select_whole_disk_dev_entry(image.get("system-entities"))
             if dev_entry:
                 return (_DMG_STATUS_ATTACHED, dev_entry, "")
@@ -1523,11 +1523,10 @@ def _detach_dmg_mount(mountpoint, attempts=5, *, image_path=None, device=None):
 
     if not image_path:
         if device is not None:
-            target = _normalize_disk_device(device)
-            if not target:
-                raise ValueError(f"Invalid macOS disk device: {device!r}")
-        else:
-            target = _normalize_disk_device(mountpoint) or os.path.realpath(mountpoint)
+            raise ValueError(
+                "device requires image_path so device identity can be verified via hdiutil info"
+            )
+        target = _normalize_disk_device(mountpoint) or os.path.realpath(mountpoint)
         last_error = ""
         for attempt in range(1, total_attempts + 1):
             result = _run_hdiutil_detach(target, force=False)
@@ -1655,6 +1654,50 @@ def _detach_dmg_mount(mountpoint, attempts=5, *, image_path=None, device=None):
     )
 
 
+def _remove_empty_mountpoint(mountpoint, expected_stat):
+    """Non-recursively removes mountpoint only if it is still the same unmounted directory."""
+    try:
+        current_stat = os.lstat(mountpoint)
+    except FileNotFoundError:
+        return True
+    if stat.S_ISLNK(current_stat.st_mode) or not stat.S_ISDIR(current_stat.st_mode):
+        print(
+            f"warning: refusing to remove mountpoint {mountpoint}: path is no longer a directory",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    if os.path.ismount(mountpoint):
+        print(
+            f"warning: refusing to remove mountpoint {mountpoint}: a volume is mounted there",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    if (
+        current_stat.st_dev != expected_stat.st_dev
+        or current_stat.st_ino != expected_stat.st_ino
+    ):
+        print(
+            f"warning: refusing to remove mountpoint {mountpoint}: directory identity changed",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    try:
+        os.rmdir(mountpoint)
+    except FileNotFoundError:
+        return True
+    except OSError as error:
+        print(
+            f"warning: failed to remove empty mountpoint {mountpoint}: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    return True
+
+
 def _diskutil_supports_image_create():
     """Returns True on macOS 26+ where DiskImages2 `diskutil image create` exists."""
     if sys.platform != "darwin" or not shutil.which("diskutil"):
@@ -1731,7 +1774,9 @@ def build_dmg_ulmo(stage, workdir, output, volume_name):
         # Create mountpoint outside workdir so main()'s workdir cleanup can never
         # recursively delete a still-mounted volume if detach fails.
         mountpoint = os.path.realpath(tempfile.mkdtemp(prefix="linger-dmg-mnt-"))
+        mountpoint_stat = os.lstat(mountpoint)
         mount_confirmed_detached = True
+        mountpoint_removed = False
         try:
             run(
                 "hdiutil",
@@ -1806,12 +1851,32 @@ def build_dmg_ulmo(stage, workdir, output, volume_name):
             finally:
                 _detach_dmg_mount(mountpoint, image_path=rw_dmg, device=dev_entry)
                 mount_confirmed_detached = True
+                mountpoint_removed = _remove_empty_mountpoint(
+                    mountpoint, mountpoint_stat
+                )
             _convert_to_ulmo(rw_dmg, output)
         finally:
+            exc_in_flight = sys.exc_info()[0] is not None
             if mount_confirmed_detached:
+                rw_remove_error = None
                 if os.path.exists(rw_dmg):
-                    os.remove(rw_dmg)
-                shutil.rmtree(mountpoint, ignore_errors=True)
+                    try:
+                        os.remove(rw_dmg)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as error:
+                        rw_remove_error = error
+                        print(
+                            f"warning: failed to remove temporary DMG {rw_dmg}: {error}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                if not mountpoint_removed:
+                    mountpoint_removed = _remove_empty_mountpoint(
+                        mountpoint, mountpoint_stat
+                    )
+                if rw_remove_error is not None and not exc_in_flight:
+                    raise rw_remove_error
             else:
                 print(
                     f"warning: skipping removal of {mountpoint} and {rw_dmg} because "
@@ -2053,7 +2118,18 @@ def main():
                 update_archive_format=args.update_archive_format,
             )
         finally:
-            if os.path.exists(os.path.join(os.path.realpath(workdir), "rw-layout.dmg")):
+            try:
+                rw_left = os.path.exists(
+                    os.path.join(os.path.realpath(workdir), "rw-layout.dmg")
+                )
+            except OSError as error:
+                rw_left = True
+                print(
+                    f"warning: keeping {workdir} after cleanup check error: {error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if rw_left:
                 print(
                     f"warning: keeping {workdir} because rw-layout.dmg detach was not confirmed",
                     file=sys.stderr,
