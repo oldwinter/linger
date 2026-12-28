@@ -204,6 +204,18 @@ export function resolveAtlasReleaseVideoAvailability(
 ): AtlasReleaseVideoAvailability {
   if (entry.status !== "ready") return "upcoming";
   if (!daemonVersions) return "ready";
+  const fullEntry =
+    entry.videoKey && entry.posterKey
+      ? {
+          version: entry.version,
+          videoKey: entry.videoKey,
+          posterKey: entry.posterKey,
+          sha256: entry.sha256 ?? "",
+          sizeBytes: entry.sizeBytes ?? 0,
+          posterSha256: entry.posterSha256 ?? "",
+          posterSizeBytes: entry.posterSizeBytes ?? 0,
+        }
+      : ATLAS_RELEASE_VIDEO_BY_VERSION[entry.version];
   const daemonEntry = Object.prototype.hasOwnProperty.call(
     daemonVersions,
     entry.version,
@@ -212,24 +224,17 @@ export function resolveAtlasReleaseVideoAvailability(
     : undefined;
   if (daemonEntry && typeof daemonEntry === "object") {
     if (daemonEntry.status !== "ready") return "daemon_update_required";
-    const fullEntry =
-      entry.videoKey && entry.posterKey
-        ? {
-            version: entry.version,
-            videoKey: entry.videoKey,
-            posterKey: entry.posterKey,
-            sha256: entry.sha256 ?? "",
-            sizeBytes: entry.sizeBytes ?? 0,
-            posterSha256: entry.posterSha256 ?? "",
-            posterSizeBytes: entry.posterSizeBytes ?? 0,
-          }
-        : ATLAS_RELEASE_VIDEO_BY_VERSION[entry.version];
     if (fullEntry && hasDaemonMediaIdentityMismatch(fullEntry, daemonEntry)) {
       return "daemon_update_required";
     }
     return "ready";
   }
-  return "daemon_update_required";
+  if (Object.keys(daemonVersions).length > 0) {
+    return "daemon_update_required";
+  }
+  return fullEntry && requiresStrictDaemonMediaVerification(fullEntry)
+    ? "daemon_update_required"
+    : "ready";
 }
 
 export function filterPlayableAtlasReleaseVideos(

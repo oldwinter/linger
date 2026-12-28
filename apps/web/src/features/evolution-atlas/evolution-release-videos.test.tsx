@@ -29,6 +29,9 @@ import zhShard from "@/i18n/locales/lingerx/atlas-release-videos.zh-CN.json";
 
 import { AtlasReleaseTheaterModal } from "./atlas-release-theater-modal";
 import { EvolutionAtlasPage } from "./evolution-atlas-page";
+import { EvolutionGenesisStrip } from "./evolution-genesis-strip";
+import { EVOLUTION_NODES } from "./evolution-manifest";
+import { EvolutionSpecimenInspector } from "./evolution-specimen-drawer";
 import { setSkipEvolutionStrataCanvasForTest } from "./evolution-strata-canvas";
 import * as releaseVideos from "./evolution-release-videos";
 import {
@@ -4252,5 +4255,184 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
         headers: new Headers({ "content-length": " \t21934433\t " }),
       }),
     ).toBe(21934433);
+  });
+
+  it("keeps the 15 unreplaced releases playable in Genesis Spine and Specimen Inspector under explicit empty versions ({}) while still blocking replaced v0.15.0 and non-empty partial catalogs", () => {
+    const unreplacedVersions = READY_ATLAS_RELEASE_VIDEOS.filter(
+      (entry) => entry.version !== "v0.15.0",
+    );
+    expect(unreplacedVersions).toHaveLength(15);
+
+    // Pure availability checks against explicit empty `{}`
+    for (const entry of unreplacedVersions) {
+      expect(
+        resolveAtlasReleaseVideoAvailability(entry, {}),
+        entry.version,
+      ).toBe("ready");
+    }
+    expect(
+      resolveAtlasReleaseVideoAvailability(
+        resolveAtlasReleaseVideo("v0.15.0")!,
+        {},
+      ),
+    ).toBe("daemon_update_required");
+
+    // Component-level check: EvolutionGenesisStrip with explicit empty `{}`
+    const stripWithEmpty = render(
+      <EvolutionGenesisStrip
+        awakenedCount={10}
+        onJumpEpoch={vi.fn()}
+        onOpenReleaseVideo={vi.fn()}
+        releaseCacheByVersion={{}}
+        showHorizon={false}
+        totalLandedCount={72}
+      />,
+    );
+    for (const entry of unreplacedVersions) {
+      expect(
+        screen.getByTestId(`evolution-spine-video-badge-${entry.version}`),
+        `empty {} badge for ${entry.version}`,
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByTestId(
+          `evolution-spine-video-update-required-${entry.version}`,
+        ),
+        `empty {} update-required for ${entry.version}`,
+      ).not.toBeInTheDocument();
+    }
+    expect(
+      screen.getByTestId("evolution-spine-video-update-required-v0.15.0"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("evolution-spine-video-badge-v0.15.0"),
+    ).not.toBeInTheDocument();
+    stripWithEmpty.unmount();
+
+    // Component-level check: EvolutionSpecimenInspector with explicit empty `{}` across all 15 unreplaced versions + v0.15.0
+    const representativeNodeByVersion = new Map<
+      string,
+      (typeof EVOLUTION_NODES)[number]
+    >();
+    for (const node of EVOLUTION_NODES) {
+      const film = resolveAtlasReleaseVideo(node.version);
+      if (film && !representativeNodeByVersion.has(film.version)) {
+        representativeNodeByVersion.set(film.version, node);
+      }
+    }
+    expect(representativeNodeByVersion.size).toBe(16);
+
+    for (const entry of unreplacedVersions) {
+      const node = representativeNodeByVersion.get(entry.version)!;
+      const inspectorView = render(
+        <EvolutionSpecimenInspector
+          awakening={{ awakened: true, source: "manual" }}
+          desktopOpen
+          isLabEnabled={() => false}
+          isSimpleMode={false}
+          node={node}
+          onCloseDesktop={vi.fn()}
+          onOpenReleaseVideo={vi.fn()}
+          onSelectNode={vi.fn()}
+          onToggleExplored={vi.fn()}
+          onTogglePinned={vi.fn()}
+          onTriggerAction={vi.fn()}
+          pinned={false}
+          releaseCacheByVersion={{}}
+        />,
+      );
+      const inspector = screen.getByTestId("evolution-specimen-inspector");
+      expect(
+        within(inspector).getByTestId("evolution-inspector-watch-film"),
+        `empty {} Watch CTA for ${entry.version}`,
+      ).toBeInTheDocument();
+      expect(
+        within(inspector).queryByTestId(
+          "evolution-inspector-update-required-badge",
+        ),
+        `empty {} Inspector update-required for ${entry.version}`,
+      ).not.toBeInTheDocument();
+      inspectorView.unmount();
+    }
+
+    const v15InspectorView = render(
+      <EvolutionSpecimenInspector
+        awakening={{ awakened: true, source: "manual" }}
+        desktopOpen
+        isLabEnabled={() => false}
+        isSimpleMode={false}
+        node={representativeNodeByVersion.get("v0.15.0")!}
+        onCloseDesktop={vi.fn()}
+        onOpenReleaseVideo={vi.fn()}
+        onSelectNode={vi.fn()}
+        onToggleExplored={vi.fn()}
+        onTogglePinned={vi.fn()}
+        onTriggerAction={vi.fn()}
+        pinned={false}
+        releaseCacheByVersion={{}}
+      />,
+    );
+    const v15Inspector = screen.getByTestId("evolution-specimen-inspector");
+    expect(
+      within(v15Inspector).getByTestId(
+        "evolution-inspector-update-required-badge",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(v15Inspector).queryByTestId("evolution-inspector-watch-film"),
+    ).not.toBeInTheDocument();
+    v15InspectorView.unmount();
+
+    // Non-empty partial daemon catalog omitting versions MUST still mark omitted entries daemon_update_required
+    const partialCatalog = {
+      "v0.14.0": {
+        status: "ready" as const,
+        videoCached: false,
+        videoSizeBytes: 0,
+        posterCached: false,
+        posterSizeBytes: 0,
+      },
+    };
+    expect(
+      resolveAtlasReleaseVideoAvailability(
+        resolveAtlasReleaseVideo("v0.14.0")!,
+        partialCatalog,
+      ),
+    ).toBe("ready");
+    expect(
+      resolveAtlasReleaseVideoAvailability(
+        resolveAtlasReleaseVideo("v0.16.0")!,
+        partialCatalog,
+      ),
+    ).toBe("daemon_update_required");
+    expect(
+      resolveAtlasReleaseVideoAvailability(
+        resolveAtlasReleaseVideo("v0.15.0")!,
+        partialCatalog,
+      ),
+    ).toBe("daemon_update_required");
+
+    const stripWithPartial = render(
+      <EvolutionGenesisStrip
+        awakenedCount={10}
+        onJumpEpoch={vi.fn()}
+        onOpenReleaseVideo={vi.fn()}
+        releaseCacheByVersion={partialCatalog}
+        showHorizon={false}
+        totalLandedCount={72}
+      />,
+    );
+    expect(
+      screen.getByTestId("evolution-spine-video-badge-v0.14.0"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("evolution-spine-video-update-required-v0.15.0"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("evolution-spine-video-update-required-v0.16.0"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("evolution-spine-video-badge-v0.16.0"),
+    ).not.toBeInTheDocument();
+    stripWithPartial.unmount();
   });
 });

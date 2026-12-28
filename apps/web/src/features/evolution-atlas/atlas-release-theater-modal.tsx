@@ -11,7 +11,14 @@ import {
   RefreshIcon,
   SystemUpdate01Icon,
 } from "@hugeicons/core-free-icons";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -152,7 +159,9 @@ export function AtlasReleaseTheaterModal({
     [version],
   );
   const activeVersionRef = useRef(entry.version);
-  activeVersionRef.current = entry.version;
+  useLayoutEffect(() => {
+    activeVersionRef.current = entry.version;
+  }, [entry.version]);
 
   const [autoplayNext, setAutoplayNext] = useState(false);
   const [retryAttempt, setRetryAttempt] = useState<{
@@ -195,7 +204,9 @@ export function AtlasReleaseTheaterModal({
       ? rawEffectiveStatus
       : null;
   const effectiveStatusVersionsRef = useRef(effectiveStatus?.versions);
-  effectiveStatusVersionsRef.current = effectiveStatus?.versions;
+  useLayoutEffect(() => {
+    effectiveStatusVersionsRef.current = effectiveStatus?.versions;
+  }, [effectiveStatus?.versions]);
 
   const retryNonceForEntry =
     retryAttempt.version === entry.version ? retryAttempt.nonce : 0;
@@ -229,7 +240,9 @@ export function AtlasReleaseTheaterModal({
   const totalCacheBytes = effectiveStatus?.cacheDirBytes ?? 0;
 
   const stageRef = useRef(stage);
-  stageRef.current = stage;
+  useLayoutEffect(() => {
+    stageRef.current = stage;
+  }, [stage]);
 
   // Fail closed immediately if a refreshed /status reveals a media identity
   // mismatch after playback already mounted.
