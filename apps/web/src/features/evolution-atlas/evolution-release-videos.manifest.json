@@ -211,6 +211,20 @@
       "posterSha256": "ea119036a7d8149caf2e4a47e4213fb6481e9676f6de99ebd9dda60219494486",
       "posterSizeBytes": 22146,
       "status": "ready"
+    },
+    {
+      "version": "v0.16.0",
+      "baselineVersion": "v0.15.0",
+      "accentHex": "#005EC4",
+      "surfaceHex": "#0D0E10",
+      "durationSec": 36,
+      "videoKey": "v0.16.0/lingerx-v0.16.0-atlas.mp4",
+      "posterKey": "v0.16.0/poster.webp",
+      "sha256": "ad5373c705e902aedf031967322971fbb9c569b9244f53ab582a2dbd7840ca56",
+      "sizeBytes": 7756260,
+      "posterSha256": "92faae3695ea1b6c64ea82bf35a4e4244f7846b74fdcae57464594c12a9da4fd",
+      "posterSizeBytes": 26972,
+      "status": "ready"
     }
   ]
 }

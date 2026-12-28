@@ -67,7 +67,7 @@ function renderAtlas(skipStrata = true) {
 }
 
 describe("evolution release videos manifest & cross-language parity", () => {
-  it("stays in exact parity with the Go local-daemon embedded manifest and covers v0.1.0 through v0.15.0", () => {
+  it("stays in exact parity with the Go local-daemon embedded manifest and covers v0.1.0 through v0.16.0", () => {
     const goManifestRaw = readFileSync(
       path.join(
         repoRoot,
@@ -94,12 +94,14 @@ describe("evolution release videos manifest & cross-language parity", () => {
       "v0.13.0",
       "v0.14.0",
       "v0.15.0",
+      "v0.16.0",
     ]);
     expect(resolveAtlasReleaseVideo("v0.11.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.12.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.13.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.14.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.15.0")?.status).toBe("ready");
+    expect(resolveAtlasReleaseVideo("v0.16.0")?.status).toBe("ready");
     expect(resolveAtlasReleaseVideo("v0.3.3")?.version).toBe("v0.3.0");
     expect(resolveAtlasReleaseVideo("v0.7.1")?.version).toBe("v0.7.0");
     expect(resolveAtlasReleaseVideo("0.10.4")?.version).toBe("v0.10.0");
@@ -218,7 +220,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
 
     const { unmount } = renderAtlas();
 
-    // All 15 ready releases (v0.1.0 through v0.15.0) show spine play micro-badges; no upcoming indicator remains.
+    // All 16 ready releases (v0.1.0 through v0.16.0) show spine play micro-badges; no upcoming indicator remains.
     for (const entry of READY_ATLAS_RELEASE_VIDEOS) {
       expect(
         screen.getByTestId(`evolution-spine-video-badge-${entry.version}`),
@@ -232,6 +234,9 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     ).not.toBeInTheDocument();
     expect(
       screen.queryByTestId("evolution-spine-video-upcoming-v0.15.0"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("evolution-spine-video-upcoming-v0.16.0"),
     ).not.toBeInTheDocument();
     expect(fetchSpy).not.toHaveBeenCalled();
 
@@ -260,7 +265,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     );
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // Switching to v0.15.0 inside Theater streams the newly published R2 film & poster cleanly
+    // Switching to v0.15.0 inside Theater streams the published R2 film & poster cleanly
     fireEvent.click(screen.getByTestId("theater-episode-v0.15.0"));
     expect(await screen.findByTestId("atlas-release-theater")).toHaveAttribute(
       "data-version",
@@ -274,6 +279,22 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     expect(v15VideoEl).toHaveAttribute(
       "poster",
       "https://pub-3a45a933375047509bf4fa4db1ff1112.r2.dev/v0.15.0/poster.webp",
+    );
+
+    // Switching to v0.16.0 inside Theater streams the newly published R2 film & poster cleanly
+    fireEvent.click(screen.getByTestId("theater-episode-v0.16.0"));
+    expect(await screen.findByTestId("atlas-release-theater")).toHaveAttribute(
+      "data-version",
+      "v0.16.0",
+    );
+    const v16VideoEl = await screen.findByTestId("theater-video-element");
+    expect(v16VideoEl).toHaveAttribute(
+      "src",
+      "https://pub-3a45a933375047509bf4fa4db1ff1112.r2.dev/v0.16.0/lingerx-v0.16.0-atlas.mp4",
+    );
+    expect(v16VideoEl).toHaveAttribute(
+      "poster",
+      "https://pub-3a45a933375047509bf4fa4db1ff1112.r2.dev/v0.16.0/poster.webp",
     );
     unmount();
 
@@ -617,6 +638,33 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     );
     expect(
       within(v15Preview).getByTestId("evolution-spine-preview-watch"),
+    ).toBeInTheDocument();
+
+    // Published v0.16.0 node and Genesis spine badge show the localized zh-CN motif preview and Watch CTA
+    fireEvent.click(
+      screen.getByTestId("atlas-node-artifact-diff-offline-export-v016"),
+    );
+    const v16Card = within(inspector).getByTestId(
+      "evolution-inspector-release-film",
+    );
+    expect(v16Card).toHaveAttribute("data-version", "v0.16.0");
+    expect(v16Card).toHaveTextContent(
+      zhShard.evolutionAtlasVideos.release_v0_16_0_motif,
+    );
+    expect(
+      within(v16Card).getByTestId("evolution-inspector-watch-film"),
+    ).toBeInTheDocument();
+
+    fireEvent.mouseEnter(
+      screen.getByTestId("evolution-spine-video-badge-v0.16.0"),
+    );
+    const v16Preview = screen.getByTestId("evolution-spine-video-preview");
+    expect(v16Preview).toHaveAttribute("data-version", "v0.16.0");
+    expect(v16Preview).toHaveTextContent(
+      zhShard.evolutionAtlasVideos.release_v0_16_0_motif,
+    );
+    expect(
+      within(v16Preview).getByTestId("evolution-spine-preview-watch"),
     ).toBeInTheDocument();
   });
 
