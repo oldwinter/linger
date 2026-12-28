@@ -5,13 +5,57 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 )
+
+// deadlockOnlyTracer independently observes PostgreSQL deadlock errors (40P01)
+// across every statement and retry on a dedicated pool, without locking or
+// conflating Serializable retryable conflicts (40001).
+type deadlockOnlyTracer struct {
+	deadlocks      atomic.Int64
+	serializations atomic.Int64
+	queries        atomic.Int64
+}
+
+func (*deadlockOnlyTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return ctx
+}
+
+func (tracer *deadlockOnlyTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+	tracer.queries.Add(1)
+	var pgErr *pgconn.PgError
+	if errors.As(data.Err, &pgErr) {
+		switch pgErr.Code {
+		case "40P01":
+			tracer.deadlocks.Add(1)
+		case "40001":
+			tracer.serializations.Add(1)
+		}
+	}
+}
+
+func (tracer *deadlockOnlyTracer) Deadlocks() int64      { return tracer.deadlocks.Load() }
+func (tracer *deadlockOnlyTracer) Serializations() int64 { return tracer.serializations.Load() }
+func (tracer *deadlockOnlyTracer) Queries() int64        { return tracer.queries.Load() }
+
+func TestCommentDeadlockOnlyTracerCounts40P01Independently(t *testing.T) {
+	tracer := &deadlockOnlyTracer{}
+	tracer.TraceQueryEnd(t.Context(), nil, pgx.TraceQueryEndData{Err: nil})
+	tracer.TraceQueryEnd(t.Context(), nil, pgx.TraceQueryEndData{Err: &pgconn.PgError{Code: "40001"}})
+	tracer.TraceQueryEnd(t.Context(), nil, pgx.TraceQueryEndData{Err: &pgconn.PgError{Code: "40P01"}})
+	tracer.TraceQueryEnd(t.Context(), nil, pgx.TraceQueryEndData{Err: errors.New("other error")})
+	if tracer.Queries() != 4 || tracer.Deadlocks() != 1 || tracer.Serializations() != 1 {
+		t.Fatalf("tracer counts=(queries=%d deadlocks=%d serializations=%d) want (4, 1, 1)",
+			tracer.Queries(), tracer.Deadlocks(), tracer.Serializations())
+	}
+}
 
 func TestCommentResolutionAuthorizationAndRowLockConsistency(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -493,86 +537,198 @@ func TestCommentLifecycleKeyShareOrderPreventsTrashDeadlock(t *testing.T) {
 		t.Fatalf("deterministic Trash lock-order checks triggered %d serialization or deadlock failures", failures)
 	}
 
-	// Concurrent live document.Service.Trash alongside Update/Reply/Resolve/CreateThread
-	// must complete cleanly with zero deadlocks on the comment pool.
-	if _, err := f.pool.Exec(ctx, `UPDATE documents
-		SET status='active',
-		    restored_at=GREATEST(updated_at,clock_timestamp()),
-		    updated_at=GREATEST(updated_at,clock_timestamp())
-		WHERE id=$1 AND status='trashed'`, f.docID); err != nil {
-		t.Fatal(err)
-	}
+	// Concurrent live document.Service.Trash alongside Update/Delete/Reply/Resolve/CreateThread
+	// must complete cleanly with zero deadlocks (40P01) on BOTH the comment pool
+	// and an independent Trash pool tracing every statement across all internal
+	// retries of Trash (without mutating production retry logic or interfering
+	// with the comment pool tracer).
+	trashTracer := &deadlockOnlyTracer{}
 	trashCfg := f.pool.Config().Copy()
-	trashCfg.ConnConfig.Tracer = nil
-	trashCfg.MaxConns = 2
+	trashCfg.ConnConfig.Tracer = trashTracer
+	trashCfg.MaxConns = 4
 	trashPool, err := pgxpool.NewWithConfig(ctx, trashCfg)
 	if err != nil {
 		t.Fatalf("open trash pool: %v", err)
 	}
 	t.Cleanup(trashPool.Close)
 	trashSvc := document.New(trashPool)
-	concCtx, concCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer concCancel()
 	f.tracer.Reset()
+
+	resetActiveRound := func(label string) string {
+		t.Helper()
+		if _, err := f.pool.Exec(ctx, `UPDATE documents
+			SET status='active',
+			    restored_at=GREATEST(updated_at,clock_timestamp()),
+			    updated_at=GREATEST(updated_at,clock_timestamp())
+			WHERE id=$1 AND status='trashed'`, f.docID); err != nil {
+			t.Fatalf("%s restore active doc: %v", label, err)
+		}
+		if _, err := f.pool.Exec(ctx, `UPDATE room_document_comment_threads
+			SET resolved_at=NULL, resolved_by_actor_id=NULL
+			WHERE id=$1`, f.activeThreadID); err != nil {
+			t.Fatalf("%s reset thread open: %v", label, err)
+		}
+		roundSeed, err := f.comments.Reply(ctx, document.ReplyInput{
+			AccountID: f.accDave, ThreadID: f.activeThreadID,
+			Segments: []document.Segment{{Type: "text", Content: "round seed"}},
+		})
+		if err != nil {
+			t.Fatalf("%s seed Dave comment: %v", label, err)
+		}
+		return roundSeed.Comment.ID
+	}
+
+	// 1. Paired live races (1 comment writer vs Serializable Trash with 3 attempts):
+	// Trash must succeed (nil) and never hit 40P01 on any attempt.
+	pairedCases := []struct {
+		name string
+		run  func(context.Context, string) error
+	}{
+		{
+			name: "Update",
+			run: func(callCtx context.Context, commentID string) error {
+				_, callErr := f.comments.Update(callCtx, document.UpdateInput{
+					AccountID: f.accDave, CommentID: commentID, ExpectedVersion: 1,
+					Segments: []document.Segment{{Type: "text", Content: "paired edit vs real trash"}},
+				})
+				return callErr
+			},
+		},
+		{
+			name: "Delete",
+			run: func(callCtx context.Context, commentID string) error {
+				_, callErr := f.comments.Delete(callCtx, document.DeleteInput{
+					AccountID: f.accDave, CommentID: commentID, ExpectedVersion: 1,
+				})
+				return callErr
+			},
+		},
+		{
+			name: "Reply",
+			run: func(callCtx context.Context, _ string) error {
+				_, callErr := f.comments.Reply(callCtx, document.ReplyInput{
+					AccountID: f.accDave, ThreadID: f.activeThreadID,
+					Segments: []document.Segment{{Type: "text", Content: "paired reply vs real trash"}},
+				})
+				return callErr
+			},
+		},
+		{
+			name: "Resolve",
+			run: func(callCtx context.Context, _ string) error {
+				_, callErr := f.comments.Resolve(callCtx, document.ResolutionInput{
+					AccountID: f.accDave, ThreadID: f.activeThreadID,
+				})
+				return callErr
+			},
+		},
+		{
+			name: "CreateThread",
+			run: func(callCtx context.Context, _ string) error {
+				_, callErr := f.comments.CreateThread(callCtx, document.CreateThreadInput{
+					AccountID: f.accDave, DocumentID: f.docID,
+					Anchor:   &document.AnchorInput{QuotedText: "paired trash quote", BlockID: "blk_pair_trash"},
+					Segments: []document.Segment{{Type: "text", Content: "paired create vs real trash"}},
+				})
+				return callErr
+			},
+		},
+	}
+	for _, tc := range pairedCases {
+		roundCommentID := resetActiveRound("paired-" + tc.name)
+		concCtx, concCancel := context.WithTimeout(ctx, 15*time.Second)
+		var wg sync.WaitGroup
+		var trashErr, commentErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			trashErr = trashSvc.Trash(concCtx, document.TrashDocumentInput{AccountID: f.accAlice, DocumentID: f.docID})
+		}()
+		go func() {
+			defer wg.Done()
+			commentErr = tc.run(concCtx, roundCommentID)
+		}()
+		wg.Wait()
+		concCancel()
+		if trashErr != nil {
+			t.Fatalf("paired %s vs Trash: Trash err=%v want nil", tc.name, trashErr)
+		}
+		if commentErr != nil && !errors.Is(commentErr, pgx.ErrNoRows) {
+			t.Fatalf("paired %s vs Trash: comment err=%v want nil or pgx.ErrNoRows", tc.name, commentErr)
+		}
+	}
+
+	// 2. Multi-writer burst (4 comment writers vs Serializable Trash):
+	// Under 4 overlapping document_event_sequences writers, Serializable Trash's
+	// 3-attempt cap may legitimately exhaust on SQLSTATE 40001 (serialization
+	// conflict), never on 40P01 (deadlock).
+	burstCommentID := resetActiveRound("burst")
+	concCtx, concCancel := context.WithTimeout(ctx, 15*time.Second)
 	var wg sync.WaitGroup
-	errCh := make(chan error, 5)
+	var burstTrashErr error
+	commentErrCh := make(chan error, 4)
 	wg.Add(5)
 	go func() {
 		defer wg.Done()
-		errCh <- trashSvc.Trash(concCtx, document.TrashDocumentInput{AccountID: f.accAlice, DocumentID: f.docID})
+		burstTrashErr = trashSvc.Trash(concCtx, document.TrashDocumentInput{AccountID: f.accAlice, DocumentID: f.docID})
 	}()
 	go func() {
 		defer wg.Done()
 		_, callErr := f.comments.Update(concCtx, document.UpdateInput{
-			AccountID: f.accDave, CommentID: daveCommentID, ExpectedVersion: 1,
-			Segments: []document.Segment{{Type: "text", Content: "concurrent edit vs real trash"}},
+			AccountID: f.accDave, CommentID: burstCommentID, ExpectedVersion: 1,
+			Segments: []document.Segment{{Type: "text", Content: "burst edit vs real trash"}},
 		})
-		if errors.Is(callErr, pgx.ErrNoRows) {
-			callErr = nil
-		}
-		errCh <- callErr
+		commentErrCh <- callErr
 	}()
 	go func() {
 		defer wg.Done()
 		_, callErr := f.comments.Reply(concCtx, document.ReplyInput{
 			AccountID: f.accDave, ThreadID: f.activeThreadID,
-			Segments: []document.Segment{{Type: "text", Content: "concurrent reply vs real trash"}},
+			Segments: []document.Segment{{Type: "text", Content: "burst reply vs real trash"}},
 		})
-		if errors.Is(callErr, pgx.ErrNoRows) {
-			callErr = nil
-		}
-		errCh <- callErr
+		commentErrCh <- callErr
 	}()
 	go func() {
 		defer wg.Done()
 		_, callErr := f.comments.Resolve(concCtx, document.ResolutionInput{
 			AccountID: f.accDave, ThreadID: f.activeThreadID,
 		})
-		if errors.Is(callErr, pgx.ErrNoRows) {
-			callErr = nil
-		}
-		errCh <- callErr
+		commentErrCh <- callErr
 	}()
 	go func() {
 		defer wg.Done()
 		_, callErr := f.comments.CreateThread(concCtx, document.CreateThreadInput{
 			AccountID: f.accDave, DocumentID: f.docID,
-			Anchor:   &document.AnchorInput{QuotedText: "conc trash quote", BlockID: "blk_conc_trash"},
-			Segments: []document.Segment{{Type: "text", Content: "concurrent create vs real trash"}},
+			Anchor:   &document.AnchorInput{QuotedText: "burst trash quote", BlockID: "blk_burst_trash"},
+			Segments: []document.Segment{{Type: "text", Content: "burst create vs real trash"}},
 		})
-		if errors.Is(callErr, pgx.ErrNoRows) {
-			callErr = nil
-		}
-		errCh <- callErr
+		commentErrCh <- callErr
 	}()
 	wg.Wait()
-	close(errCh)
-	for callErr := range errCh {
-		if callErr != nil {
-			t.Fatalf("concurrent Trash vs comment writes failed: %v", callErr)
+	concCancel()
+	close(commentErrCh)
+	if burstTrashErr != nil {
+		var pgErr *pgconn.PgError
+		if !errors.As(burstTrashErr, &pgErr) || pgErr.Code != "40001" {
+			t.Fatalf("burst Trash err=%v want nil or SQLSTATE 40001", burstTrashErr)
 		}
+	}
+	for callErr := range commentErrCh {
+		if callErr != nil && !errors.Is(callErr, pgx.ErrNoRows) {
+			t.Fatalf("burst comment vs Trash err=%v want nil or pgx.ErrNoRows", callErr)
+		}
+	}
+
+	if trashTracer.Queries() == 0 {
+		t.Fatal("independent Trash pool tracer observed 0 queries; tracer was not attached")
+	}
+	if deadlocks := trashTracer.Deadlocks(); deadlocks != 0 {
+		t.Fatalf("independent Trash pool observed %d deadlock(s) (40P01) across retries (serializations=%d, queries=%d)",
+			deadlocks, trashTracer.Serializations(), trashTracer.Queries())
 	}
 	if failures := f.tracer.Failures(); failures != 0 {
 		t.Fatalf("concurrent live Trash vs comment writes triggered %d serialization or deadlock failures on comment pool", failures)
 	}
+	t.Logf("live Trash paired=%d burst=1 trashQueries=%d trashDeadlocks=%d trashSerializations=%d commentFailures=%d",
+		len(pairedCases), trashTracer.Queries(), trashTracer.Deadlocks(), trashTracer.Serializations(), f.tracer.Failures())
 }

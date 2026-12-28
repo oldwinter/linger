@@ -299,6 +299,18 @@ func (s *CommentService) reply(
 	}); err != nil {
 		return CommentResult{}, err
 	}
+	commitCheck := commentCommitAuthority{
+		TenantID: authority.TenantID, DocumentID: authority.DocumentID, ThreadID: authority.ThreadID,
+		ActorID: authority.ActorID, ActorKind: authority.ActorKind, CurrentContext: input.CurrentContext,
+	}
+	if authority.ActorKind == "human" {
+		commitCheck.AccountID = input.PrincipalID
+	} else {
+		commitCheck.AgentManagementID = strings.TrimPrefix(input.PrincipalID, "agent:")
+	}
+	if err := confirmCommentCommitAuthority(ctx, tx, queries, commitCheck); err != nil {
+		return CommentResult{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return CommentResult{}, err
 	}

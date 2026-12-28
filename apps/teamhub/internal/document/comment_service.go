@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -213,10 +214,104 @@ func (s *CommentService) CreateThread(ctx context.Context, input CreateThreadInp
 	if err != nil {
 		return Result{}, err
 	}
+	if err := confirmCommentCommitAuthority(ctx, tx, queries, commentCommitAuthority{
+		TenantID: authority.TenantID, DocumentID: authority.DocumentID,
+		ActorID: authority.ActorID, ActorKind: authority.ActorKind,
+		AccountID: input.AccountID, CurrentContext: input.CurrentContext,
+	}); err != nil {
+		return Result{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return Result{}, err
 	}
 	return result, nil
+}
+
+type commentCommitAuthority struct {
+	TenantID          string
+	DocumentID        string
+	ThreadID          string
+	ActorID           string
+	ActorKind         string
+	AccountID         string
+	AgentManagementID string
+	CurrentContext    *CurrentContextSelector
+}
+
+// confirmCommentCommitAuthority runs immediately before tx.Commit after all
+// potentially-blocking write statements (including Document event advisory
+// locks and Room/Runtime writes). Every check is an independent READ COMMITTED
+// statement that acquires no new row locks and verifies only authorization
+// invariants that must remain true after this transaction's own writes (never
+// re-checking pre-write comment versions, deleted_at, or resolved_at).
+//
+// Visibility boundary: under READ COMMITTED, this final statement observes any
+// revocation, Room unbinding, or Enterprise suspension committed before it
+// executes and rolls back all uncommitted writes and events on failure; it does
+// not provide Serializable isolation against a concurrent revocation that
+// commits strictly after this statement completes and before tx.Commit finishes.
+func confirmCommentCommitAuthority(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	check commentCommitAuthority,
+) error {
+	switch check.ActorKind {
+	case "human":
+		if check.ThreadID != "" {
+			thread, err := queries.GetRoomDocumentCommentThreadForAccount(ctx, store.GetRoomDocumentCommentThreadForAccountParams{
+				AccountID: check.AccountID, ThreadID: check.ThreadID,
+			})
+			if err != nil {
+				return err
+			}
+			if thread.DocumentID != check.DocumentID || thread.CreatorTenantID != check.TenantID {
+				return pgx.ErrNoRows
+			}
+		} else {
+			authority, err := queries.GetRoomDocumentCommentCreateAuthority(ctx, store.GetRoomDocumentCommentCreateAuthorityParams{
+				AccountID: check.AccountID, DocumentID: check.DocumentID,
+			})
+			if err != nil {
+				return err
+			}
+			if authority.DocumentID != check.DocumentID ||
+				authority.TenantID != check.TenantID ||
+				authority.ActorID != check.ActorID ||
+				authority.ActorKind != check.ActorKind {
+				return pgx.ErrNoRows
+			}
+		}
+		if err := requireActiveHumanEnterpriseMembership(ctx, tx, check.TenantID, check.AccountID, check.ActorID); err != nil {
+			return err
+		}
+		if check.CurrentContext != nil {
+			if _, err := resolveMentionRoomID(ctx, tx, check.TenantID, check.DocumentID, check.ActorID, check.CurrentContext); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "agent":
+		thread, err := queries.GetRoomDocumentCommentThreadForAgent(ctx, store.GetRoomDocumentCommentThreadForAgentParams{
+			AgentManagementID: check.AgentManagementID, ThreadID: check.ThreadID,
+		})
+		if err != nil {
+			return err
+		}
+		if thread.DocumentID != check.DocumentID || thread.CreatorTenantID != check.TenantID {
+			return pgx.ErrNoRows
+		}
+		if p, ok := agentcredential.PrincipalFromContext(ctx); ok {
+			// RevalidateInTx re-validates credential/registration rows already
+			// held FOR SHARE by this transaction (zero new row locks).
+			if p.AgentID != check.AgentManagementID || agentcredential.RevalidateInTx(ctx, tx, p) != nil {
+				return ErrCommentForbidden
+			}
+		}
+		return requireActiveAgentEnterpriseMembership(ctx, tx, check.TenantID, check.AgentManagementID)
+	default:
+		return ErrCommentForbidden
+	}
 }
 
 // lockCommentScopeRows acquires the Room sequence row lock (when roomID is

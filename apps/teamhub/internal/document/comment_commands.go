@@ -115,7 +115,11 @@ func (s *CommentService) Update(ctx context.Context, input UpdateInput) (Comment
 	if err != nil {
 		return CommentResult{}, err
 	}
-	return finishCommentMutation(ctx, tx, queries, authority.DocumentID, comment)
+	return finishCommentMutation(ctx, tx, queries, commentCommitAuthority{
+		TenantID: authority.TenantID, DocumentID: authority.DocumentID, ThreadID: authority.ThreadID,
+		ActorID: authority.CallerActorID, ActorKind: "human", AccountID: input.AccountID,
+		CurrentContext: input.CurrentContext,
+	}, comment)
 }
 
 // Delete removes one Comment.
@@ -154,7 +158,10 @@ func (s *CommentService) Delete(ctx context.Context, input DeleteInput) (Comment
 	}, nil); err != nil {
 		return CommentResult{}, err
 	}
-	return finishCommentMutation(ctx, tx, queries, authority.DocumentID, comment)
+	return finishCommentMutation(ctx, tx, queries, commentCommitAuthority{
+		TenantID: authority.TenantID, DocumentID: authority.DocumentID, ThreadID: authority.ThreadID,
+		ActorID: authority.CallerActorID, ActorKind: "human", AccountID: input.AccountID,
+	}, comment)
 }
 
 // lockAndConfirmCommentMutationAuthority acquires the canonical row locks
@@ -210,7 +217,7 @@ func finishCommentMutation(
 	ctx context.Context,
 	tx pgx.Tx,
 	queries *store.Queries,
-	documentID string,
+	commitCheck commentCommitAuthority,
 	comment Comment,
 ) (CommentResult, error) {
 	if _, err := queries.TouchRoomDocumentCommentThread(ctx, comment.ThreadID); err != nil {
@@ -220,10 +227,13 @@ func finishCommentMutation(
 	if err != nil {
 		return CommentResult{}, err
 	}
+	if err := confirmCommentCommitAuthority(ctx, tx, queries, commitCheck); err != nil {
+		return CommentResult{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return CommentResult{}, err
 	}
-	return CommentResult{Comment: comment, Body: body, Status: http.StatusOK, DocumentID: documentID}, nil
+	return CommentResult{Comment: comment, Body: body, Status: http.StatusOK, DocumentID: commitCheck.DocumentID}, nil
 }
 
 func commentFromMutation(

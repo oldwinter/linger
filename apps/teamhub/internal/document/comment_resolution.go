@@ -89,6 +89,12 @@ func (s *CommentService) setResolution(
 	if err != nil {
 		return Result{}, err
 	}
+	if err := confirmCommentCommitAuthority(ctx, tx, queries, commentCommitAuthority{
+		TenantID: authority.TenantID, DocumentID: authority.DocumentID, ThreadID: authority.ThreadID,
+		ActorID: authority.ActorID, ActorKind: "human", AccountID: input.AccountID,
+	}); err != nil {
+		return Result{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return Result{}, err
 	}
