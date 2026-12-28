@@ -598,6 +598,82 @@ describe("html-sandbox-bridge", () => {
     expect(elapsedMs).toBeLessThan(500);
   });
 
+  it("scopes TeamHub preview-session CSP to the exact token prefix and rewrites relative folder subresources without allowing session escapes", () => {
+    const nonce = generateBridgeNonce();
+    const sessionPreviewUrl =
+      "http://127.0.0.1:8089/v0/document-previews/tok_abc-123/index.html";
+    const expectedPrefix =
+      "http://127.0.0.1:8089/v0/document-previews/tok_abc-123/";
+
+    const csp = buildWorkbenchSandboxCsp(sessionPreviewUrl);
+    expect(csp).toContain(`img-src ${expectedPrefix} data: blob: https:`);
+    expect(csp).toContain(
+      `style-src 'unsafe-inline' ${expectedPrefix} https: data: blob:`,
+    );
+    expect(csp).toContain(
+      `script-src 'unsafe-inline' ${expectedPrefix} https: data: blob:`,
+    );
+    expect(csp).toContain(`font-src ${expectedPrefix} data: blob: https:`);
+    expect(csp).toContain(`media-src ${expectedPrefix} data: blob: https:`);
+    expect(csp).toContain(`base-uri ${expectedPrefix}`);
+    expect(csp).toContain("connect-src 'none'");
+    expect(csp).toContain("frame-src 'none'");
+    expect(csp).toContain("object-src 'none'");
+    expect(csp).toContain("form-action 'none'");
+    expect(csp).not.toMatch(/\bhttp:(?!\/\/)/u);
+
+    const fragment = [
+      '<link rel="stylesheet" href="./styles.css">',
+      "<style>body { background-image: url('./bg.png'); }</style>",
+      '<img alt="Logo" src="./logo.png" srcset="./logo.png 1x, ./assets/logo@2x.png 2x">',
+      '<div style="background: url(./card.webp)"></div>',
+      '<video poster="./thumb.jpg" src="./clip.mp4"></video>',
+      '<script src="./app.js"></script>',
+      // Escape attempts, external URLs, comments, and script strings must NEVER be rewritten.
+      '<img alt="EscapeUp" src="../../v0/me">',
+      '<img alt="EscapeRoot" src="/v0/me">',
+      '<img alt="EscapeOtherToken" src="../other-tok/secret.png">',
+      '<img alt="External" src="https://evil.invalid/pixel.png">',
+      '<!-- <img src="./commented.png"> -->',
+      `<script>var sample = '<img src="./inside-script.png">';</script>`,
+    ].join("");
+
+    const doc = buildInstrumentedHtmlDocument(fragment, {
+      baseHref: sessionPreviewUrl,
+      nonce,
+    });
+
+    expect(doc).toContain(`href="${expectedPrefix}styles.css"`);
+    expect(doc).toContain(`url("${expectedPrefix}bg.png")`);
+    expect(doc).toContain(`src="${expectedPrefix}logo.png"`);
+    expect(doc).toContain(
+      `srcset="${expectedPrefix}logo.png 1x, ${expectedPrefix}assets/logo@2x.png 2x"`,
+    );
+    expect(doc).toContain(
+      `style="background: url(&quot;${expectedPrefix}card.webp&quot;)"`,
+    );
+    expect(doc).toContain(`poster="${expectedPrefix}thumb.jpg"`);
+    expect(doc).toContain(`src="${expectedPrefix}clip.mp4"`);
+    expect(doc).toContain(`src="${expectedPrefix}app.js"`);
+
+    // Escapes and non-relative / non-markup references remain untouched.
+    expect(doc).toContain('src="../../v0/me"');
+    expect(doc).toContain('src="/v0/me"');
+    expect(doc).toContain('src="../other-tok/secret.png"');
+    expect(doc).toContain('src="https://evil.invalid/pixel.png"');
+    expect(doc).toContain('<!-- <img src="./commented.png"> -->');
+    expect(doc).toContain(`var sample = '<img src="./inside-script.png">';`);
+
+    // Root-relative preview-session URLs resolve against the current local window origin.
+    const relativeSessionCsp = buildWorkbenchSandboxCsp(
+      "/v0/document-previews/tok-rel/index.html",
+    );
+    expect(relativeSessionCsp).toContain(
+      `${window.location.origin}/v0/document-previews/tok-rel/`,
+    );
+    expect(relativeSessionCsp).toContain("connect-src 'none'");
+  });
+
   it("enforces private handshake and bridge validation, finite guards, and code-point-safe truncation", () => {
     const fakeSource = {} as MessageEventSource;
     const otherSource = {} as MessageEventSource;

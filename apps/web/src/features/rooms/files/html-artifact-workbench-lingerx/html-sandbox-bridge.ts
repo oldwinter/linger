@@ -29,7 +29,22 @@ function parseSafeBaseUrl(rawHref: string | undefined): URL | null {
   const trimmed = rawHref.trim();
   if (!trimmed || hasControlChars(trimmed)) return null;
   try {
-    const parsed = new URL(trimmed);
+    let parsed: URL;
+    if (
+      trimmed.startsWith("/") &&
+      !trimmed.startsWith("//") &&
+      !trimmed.startsWith("/\\")
+    ) {
+      if (
+        typeof window === "undefined" ||
+        typeof window.location?.href !== "string"
+      ) {
+        return null;
+      }
+      parsed = new URL(trimmed, window.location.href);
+    } else {
+      parsed = new URL(trimmed);
+    }
     if (parsed.protocol === "https:" || isSafeLocalPreviewOrigin(parsed)) {
       return parsed;
     }
@@ -45,20 +60,52 @@ function sanitizeCspOriginToken(origin: string): string | null {
   return origin;
 }
 
+const PREVIEW_SESSION_PATH_RE =
+  /^\/v0\/document-previews\/([A-Za-z0-9._~%-]+)\//u;
+
+function resolvePreviewSessionCspPrefix(
+  parsed: URL,
+  safeOrigin: string,
+): string | null {
+  const match = PREVIEW_SESSION_PATH_RE.exec(parsed.pathname);
+  if (!match?.[1]) return null;
+  const token = match[1];
+  if (
+    token === "." ||
+    token === ".." ||
+    token.toLowerCase().includes("%2e") ||
+    token.toLowerCase().includes("%2f") ||
+    token.toLowerCase().includes("%5c")
+  ) {
+    return null;
+  }
+  const candidate = `${safeOrigin}/v0/document-previews/${token}/`;
+  if (!/^https?:\/\/[^;\s,]+$/u.test(candidate)) return null;
+  return candidate;
+}
+
 /**
  * Builds the sandboxed HTML preview CSP aligned with TeamHub's document preview
  * policy while strictly preserving zero-egress `connect-src 'none'`,
  * `frame-src 'none'`, `object-src 'none'`, and `form-action 'none'` and
  * disallowing wildcard plaintext `http:`.
+ *
+ * When `baseHref` targets a TeamHub `/v0/document-previews/<token>/` session,
+ * local HTTP subresource sources and `base-uri` are narrowed strictly to that
+ * validated preview-session directory prefix.
  */
 export function buildWorkbenchSandboxCsp(baseHref?: string): string {
   const safeUrl = parseSafeBaseUrl(baseHref);
   const safeOrigin = safeUrl ? sanitizeCspOriginToken(safeUrl.origin) : null;
+  const previewSessionPrefix =
+    safeUrl && safeOrigin
+      ? resolvePreviewSessionCspPrefix(safeUrl, safeOrigin)
+      : null;
   const localHttpPrefix =
     safeUrl && safeUrl.protocol === "http:" && safeOrigin
-      ? `${safeOrigin} `
+      ? `${previewSessionPrefix ?? safeOrigin} `
       : "";
-  const baseUriValue = safeOrigin ?? "'none'";
+  const baseUriValue = previewSessionPrefix ?? safeOrigin ?? "'none'";
   return `${[
     "default-src 'none'",
     `script-src 'unsafe-inline' ${localHttpPrefix}https: data: blob:`,
@@ -379,13 +426,13 @@ function scanStartTagEnd(html: string, startAfterName: number): number {
  * Linear-time raw-text / RCDATA element body scanner up to the matching end
  * tag (or EOF if unclosed). Tracks HTML5 script escaped / double-escaped state.
  */
-function scanRawTextElementEnd(
+function scanRawTextElementRange(
   html: string,
   bodyStart: number,
   lowerTagName: string,
-): number {
+): { readonly bodyEnd: number; readonly closeEnd: number } {
   const len = html.length;
-  if (lowerTagName === "plaintext") return len;
+  if (lowerTagName === "plaintext") return { bodyEnd: len, closeEnd: len };
 
   const tagLen = lowerTagName.length;
   const isScript = lowerTagName === "script";
@@ -435,12 +482,20 @@ function scanRawTextElementEnd(
           continue;
         }
         const closeEnd = scanStartTagEnd(html, afterName);
-        return closeEnd === -1 ? len : closeEnd;
+        return { bodyEnd: i, closeEnd: closeEnd === -1 ? len : closeEnd };
       }
     }
     i += 1;
   }
-  return len;
+  return { bodyEnd: len, closeEnd: len };
+}
+
+function scanRawTextElementEnd(
+  html: string,
+  bodyStart: number,
+  lowerTagName: string,
+): number {
+  return scanRawTextElementRange(html, bodyStart, lowerTagName).closeEnd;
 }
 
 interface HeadInjectionPoint {
@@ -792,10 +847,392 @@ window.addEventListener("load",sendReady,{once:true});
   return `<script data-lingerx-probe="1">${probeSource}</script>`;
 }
 
+const SRC_ATTR_TAGS = new Set([
+  "audio",
+  "embed",
+  "img",
+  "input",
+  "script",
+  "source",
+  "track",
+  "video",
+]);
+const SRCSET_ATTR_TAGS = new Set(["img", "source"]);
+const EXPLICIT_URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
+
+function decodeBasicHtmlEntities(value: string): string {
+  return value
+    .replace(/&amp;/gu, "&")
+    .replace(/&quot;/gu, '"')
+    .replace(/&#39;|&#x27;/giu, "'")
+    .replace(/&lt;/gu, "<")
+    .replace(/&gt;/gu, ">");
+}
+
+function resolveRelativeSubresourceUrl(
+  rawRef: string,
+  baseUrl: URL,
+  allowedPrefix: string | null,
+): string | null {
+  const trimmed = decodeBasicHtmlEntities(rawRef).trim();
+  if (!trimmed || hasControlChars(trimmed)) return null;
+  if (
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("//") ||
+    EXPLICIT_URL_SCHEME_RE.test(trimmed)
+  ) {
+    return null;
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(trimmed, baseUrl);
+  } catch {
+    return null;
+  }
+  if (resolved.origin !== baseUrl.origin) return null;
+  if (allowedPrefix && !resolved.href.startsWith(allowedPrefix)) return null;
+  return resolved.href;
+}
+
+function rewriteSrcsetAttribute(
+  rawSrcset: string,
+  baseUrl: URL,
+  allowedPrefix: string | null,
+): string | null {
+  const decoded = decodeBasicHtmlEntities(rawSrcset);
+  const len = decoded.length;
+  let i = 0;
+  let changed = false;
+  const parts: string[] = [];
+
+  while (i < len) {
+    while (
+      i < len &&
+      (isAsciiWhitespace(decoded.charCodeAt(i)) ||
+        decoded.charCodeAt(i) === 0x2c)
+    ) {
+      i += 1;
+    }
+    if (i >= len) break;
+
+    const urlStart = i;
+    while (i < len && !isAsciiWhitespace(decoded.charCodeAt(i))) {
+      i += 1;
+    }
+    let urlToken = decoded.slice(urlStart, i);
+    let descriptor = "";
+    if (urlToken.endsWith(",")) {
+      urlToken = urlToken.replace(/,+$/u, "");
+    } else {
+      const descStart = i;
+      while (i < len && decoded.charCodeAt(i) !== 0x2c) {
+        i += 1;
+      }
+      descriptor = decoded.slice(descStart, i).trim();
+      if (i < len && decoded.charCodeAt(i) === 0x2c) i += 1;
+    }
+
+    const resolved = resolveRelativeSubresourceUrl(
+      urlToken,
+      baseUrl,
+      allowedPrefix,
+    );
+    if (resolved) {
+      changed = true;
+      parts.push(descriptor ? `${resolved} ${descriptor}` : resolved);
+    } else {
+      parts.push(descriptor ? `${urlToken} ${descriptor}` : urlToken);
+    }
+  }
+
+  return changed ? parts.join(", ") : null;
+}
+
+function rewriteCssRelativeUrls(
+  css: string,
+  baseUrl: URL,
+  allowedPrefix: string | null,
+): string {
+  const len = css.length;
+  let out = "";
+  let lastEmit = 0;
+  let i = 0;
+
+  while (i < len) {
+    if (css.startsWith("/*", i)) {
+      const commentEnd = css.indexOf("*/", i + 2);
+      i = commentEnd === -1 ? len : commentEnd + 2;
+      continue;
+    }
+    const ch = css.charCodeAt(i);
+    if (ch === 0x22 || ch === 0x27) {
+      i += 1;
+      while (i < len) {
+        const q = css.charCodeAt(i);
+        if (q === 0x5c) {
+          i += 2;
+          continue;
+        }
+        if (q === ch) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (
+      (ch === 0x75 || ch === 0x55) &&
+      i + 3 < len &&
+      css.slice(i, i + 4).toLowerCase() === "url("
+    ) {
+      let argStart = i + 4;
+      while (argStart < len && isAsciiWhitespace(css.charCodeAt(argStart))) {
+        argStart += 1;
+      }
+      if (argStart >= len) break;
+      const quote = css.charCodeAt(argStart);
+      let rawUrl = "";
+      let closeParen = -1;
+      if (quote === 0x22 || quote === 0x27) {
+        const valueStart = argStart + 1;
+        let p = valueStart;
+        while (p < len && css.charCodeAt(p) !== quote) {
+          if (css.charCodeAt(p) === 0x5c) p += 2;
+          else p += 1;
+        }
+        if (p < len) {
+          rawUrl = css.slice(valueStart, p);
+          let afterQuote = p + 1;
+          while (
+            afterQuote < len &&
+            isAsciiWhitespace(css.charCodeAt(afterQuote))
+          ) {
+            afterQuote += 1;
+          }
+          if (afterQuote < len && css.charCodeAt(afterQuote) === 0x29) {
+            closeParen = afterQuote;
+          }
+        }
+      } else {
+        const p = css.indexOf(")", argStart);
+        if (p !== -1) {
+          rawUrl = css.slice(argStart, p).trim();
+          closeParen = p;
+        }
+      }
+
+      if (closeParen !== -1 && rawUrl) {
+        const resolved = resolveRelativeSubresourceUrl(
+          rawUrl,
+          baseUrl,
+          allowedPrefix,
+        );
+        if (resolved && !/["'()\\\s]/u.test(resolved)) {
+          out += `${css.slice(lastEmit, i)}url("${resolved}")`;
+          lastEmit = closeParen + 1;
+          i = closeParen + 1;
+          continue;
+        }
+      }
+    }
+    i += 1;
+  }
+
+  return lastEmit === 0 ? css : out + css.slice(lastEmit);
+}
+
+function rewriteStartTagSubresourceAttributes(
+  tagText: string,
+  lowerTagName: string,
+  attrStartOffset: number,
+  baseUrl: URL,
+  allowedPrefix: string | null,
+): string {
+  const len = tagText.length;
+  let i = attrStartOffset;
+  let out = "";
+  let lastEmit = 0;
+
+  while (i < len) {
+    while (
+      i < len &&
+      (isAsciiWhitespace(tagText.charCodeAt(i)) ||
+        tagText.charCodeAt(i) === 0x2f)
+    ) {
+      i += 1;
+    }
+    if (i >= len || tagText.charCodeAt(i) === 0x3e) break;
+
+    const nameStart = i;
+    while (i < len) {
+      const c = tagText.charCodeAt(i);
+      if (isAsciiWhitespace(c) || c === 0x3d || c === 0x3e || c === 0x2f) break;
+      i += 1;
+    }
+    const attrName = tagText.slice(nameStart, i).toLowerCase();
+
+    while (i < len && isAsciiWhitespace(tagText.charCodeAt(i))) i += 1;
+    if (i >= len || tagText.charCodeAt(i) !== 0x3d) continue;
+    i += 1; // skip '='
+    while (i < len && isAsciiWhitespace(tagText.charCodeAt(i))) i += 1;
+    if (i >= len || tagText.charCodeAt(i) === 0x3e) break;
+
+    const valTokenStart = i;
+    const first = tagText.charCodeAt(i);
+    let rawVal: string;
+    let valTokenEnd = i;
+    if (first === 0x22 || first === 0x27) {
+      const close = tagText.indexOf(String.fromCharCode(first), i + 1);
+      if (close === -1) break;
+      rawVal = tagText.slice(i + 1, close);
+      valTokenEnd = close + 1;
+    } else {
+      while (
+        valTokenEnd < len &&
+        !isAsciiWhitespace(tagText.charCodeAt(valTokenEnd)) &&
+        tagText.charCodeAt(valTokenEnd) !== 0x3e
+      ) {
+        valTokenEnd += 1;
+      }
+      rawVal = tagText.slice(valTokenStart, valTokenEnd);
+    }
+    i = valTokenEnd;
+
+    let replacement: string | null = null;
+    if (
+      (attrName === "src" && SRC_ATTR_TAGS.has(lowerTagName)) ||
+      (attrName === "poster" && lowerTagName === "video") ||
+      (attrName === "href" && lowerTagName === "link")
+    ) {
+      replacement = resolveRelativeSubresourceUrl(
+        rawVal,
+        baseUrl,
+        allowedPrefix,
+      );
+    } else if (attrName === "srcset" && SRCSET_ATTR_TAGS.has(lowerTagName)) {
+      replacement = rewriteSrcsetAttribute(rawVal, baseUrl, allowedPrefix);
+    } else if (attrName === "style") {
+      const decodedStyle = decodeBasicHtmlEntities(rawVal);
+      const rewrittenStyle = rewriteCssRelativeUrls(
+        decodedStyle,
+        baseUrl,
+        allowedPrefix,
+      );
+      if (rewrittenStyle !== decodedStyle) {
+        replacement = rewrittenStyle;
+      }
+    }
+
+    if (replacement !== null) {
+      out += `${tagText.slice(lastEmit, valTokenStart)}"${escapeHtmlAttribute(replacement)}"`;
+      lastEmit = valTokenEnd;
+    }
+  }
+
+  return lastEmit === 0 ? tagText : out + tagText.slice(lastEmit);
+}
+
+/**
+ * Resolves relative subresource URLs (`src`, `srcset`, `poster`, `<link href>`,
+ * and CSS `url(...)`) against the validated preview URL in linear time.
+ *
+ * Necessary because `apps/web/static-host.mjs` serves the parent Web document
+ * with `Content-Security-Policy: base-uri 'self'`, which `about:srcdoc` iframes
+ * inherit per CSP3 — blocking cross-origin `<base href>` elements when the
+ * preview host runs on a separate port or origin.
+ */
+function rewriteRelativeSubresourceUrls(
+  html: string,
+  baseUrl: URL,
+  allowedPrefix: string | null,
+): string {
+  const len = html.length;
+  let out = "";
+  let lastEmit = 0;
+  let i = 0;
+
+  while (i < len) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) break;
+    i = lt;
+
+    if (html.startsWith("<!--", i)) {
+      i = scanHtmlCommentEnd(html, i);
+      continue;
+    }
+    if (
+      i + 1 < len &&
+      (html.charCodeAt(i + 1) === 0x21 || html.charCodeAt(i + 1) === 0x3f)
+    ) {
+      const closeGt = html.indexOf(">", i + 2);
+      i = closeGt === -1 ? len : closeGt + 1;
+      continue;
+    }
+    if (i + 1 < len && html.charCodeAt(i + 1) === 0x2f) {
+      const closeGt = html.indexOf(">", i + 2);
+      i = closeGt === -1 ? len : closeGt + 1;
+      continue;
+    }
+    if (i + 1 < len && isAsciiAlpha(html.charCodeAt(i + 1))) {
+      let nameEnd = i + 2;
+      while (nameEnd < len && !isTagNameTerminator(html.charCodeAt(nameEnd))) {
+        nameEnd += 1;
+      }
+      const lowerTagName = html.slice(i + 1, nameEnd).toLowerCase();
+      const tagEnd = scanStartTagEnd(html, nameEnd);
+      if (tagEnd === -1) break;
+
+      const rawTag = html.slice(i, tagEnd);
+      const rewrittenTag = rewriteStartTagSubresourceAttributes(
+        rawTag,
+        lowerTagName,
+        nameEnd - i,
+        baseUrl,
+        allowedPrefix,
+      );
+      if (rewrittenTag !== rawTag) {
+        out += html.slice(lastEmit, i) + rewrittenTag;
+        lastEmit = tagEnd;
+      }
+
+      if (RAW_TEXT_ELEMENTS.has(lowerTagName)) {
+        const { bodyEnd, closeEnd } = scanRawTextElementRange(
+          html,
+          tagEnd,
+          lowerTagName,
+        );
+        if (lowerTagName === "style" && bodyEnd > tagEnd) {
+          const rawCss = html.slice(tagEnd, bodyEnd);
+          const rewrittenCss = rewriteCssRelativeUrls(
+            rawCss,
+            baseUrl,
+            allowedPrefix,
+          );
+          if (rewrittenCss !== rawCss) {
+            out += html.slice(lastEmit, tagEnd) + rewrittenCss;
+            lastEmit = bodyEnd;
+          }
+        }
+        i = closeEnd;
+        continue;
+      }
+
+      i = tagEnd;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return lastEmit === 0 ? html : out + html.slice(lastEmit);
+}
+
 /**
  * Instruments authored HTML with a zero-egress CSP meta tag, an optional safe
- * `<base>` element (only when the source lacks one), and a read-only head probe
- * script bound to the caller's 128-bit nonce.
+ * `<base>` element (only when the source lacks one), resolved relative
+ * subresource URLs confined to the validated preview session, and a read-only
+ * head probe script bound to the caller's 128-bit nonce.
  */
 export function buildInstrumentedHtmlDocument(
   rawHtml: string,
@@ -805,23 +1242,36 @@ export function buildInstrumentedHtmlDocument(
   },
 ): string {
   const safeBaseUrl = parseSafeBaseUrl(options.baseHref);
+  const safeOrigin = safeBaseUrl
+    ? sanitizeCspOriginToken(safeBaseUrl.origin)
+    : null;
+  const sessionPrefix =
+    safeBaseUrl && safeOrigin
+      ? resolvePreviewSessionCspPrefix(safeBaseUrl, safeOrigin)
+      : null;
+  const hasAuthorBase = hasExistingBaseTag(rawHtml);
+  const rewrittenHtml =
+    safeBaseUrl && !hasAuthorBase
+      ? rewriteRelativeSubresourceUrls(rawHtml, safeBaseUrl, sessionPrefix)
+      : rawHtml;
+
   const cspPolicy = buildWorkbenchSandboxCsp(options.baseHref);
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${escapeHtmlAttribute(cspPolicy)}">`;
   const baseTag =
-    safeBaseUrl && !hasExistingBaseTag(rawHtml)
+    safeBaseUrl && !hasAuthorBase
       ? `<base href="${escapeHtmlAttribute(safeBaseUrl.href)}">`
       : "";
   const headInjection = `${cspMeta}${baseTag}${buildProbeScriptTag(options.nonce)}`;
 
-  const target = findHeadInjectionPoint(rawHtml);
+  const target = findHeadInjectionPoint(rewrittenHtml);
   if (target.kind === "inside-head") {
-    return `${rawHtml.slice(0, target.insertAt)}${headInjection}${rawHtml.slice(target.insertAt)}`;
+    return `${rewrittenHtml.slice(0, target.insertAt)}${headInjection}${rewrittenHtml.slice(target.insertAt)}`;
   }
   if (target.kind === "after-html" || target.kind === "after-doctype") {
-    return `${rawHtml.slice(0, target.insertAt)}<head>${headInjection}</head>${rawHtml.slice(target.insertAt)}`;
+    return `${rewrittenHtml.slice(0, target.insertAt)}<head>${headInjection}</head>${rewrittenHtml.slice(target.insertAt)}`;
   }
 
-  return `<!doctype html><html><head><meta charset="utf-8">${headInjection}</head><body>${rawHtml}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8">${headInjection}</head><body>${rewrittenHtml}</body></html>`;
 }
 
 function readBoundedNonNegativeNumber(
