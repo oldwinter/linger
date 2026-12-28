@@ -23,6 +23,7 @@ import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { opsCanvasEntryMessages as cm } from "@/features/agent-ops-canvas-lingerx/ops-canvas-entry.messages";
 import { tenantRoomsQueryKey } from "@/features/rooms/room-queries";
+import { registerTeamHubCacheCleaner } from "@/features/rooms/teamhub-cache-cleanup";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 
@@ -31,6 +32,7 @@ import { liveStudioMessages as m } from "./live-studio.messages";
 import {
   buildStudioUrl,
   buildTowerHash,
+  clearStudioSelectionHistory,
   createStudioSelectionStore,
   isUnmodifiedPrimaryClick,
   parseStudioHash,
@@ -66,14 +68,18 @@ const OpsCanvas = lazy(
   () => import("@/features/agent-ops-canvas-lingerx/ops-canvas-view"),
 );
 
+registerTeamHubCacheCleaner(() => clearStudioSelectionHistory());
+
 export type { StudioSelectionHandoff };
 
 function TowerLoadingFallback({
   pathname,
+  canvasUrl,
   title,
   canvasLabel,
 }: {
   pathname: string;
+  canvasUrl: string;
   title: string;
   canvasLabel: string;
 }) {
@@ -98,7 +104,7 @@ function TowerLoadingFallback({
         </Link>
         <Link
           className="inline-flex items-center rounded-full px-3 py-2 text-xs font-medium text-app-ink hover:bg-app-hover"
-          to="#canvas"
+          to={canvasUrl}
         >
           {canvasLabel}
         </Link>
@@ -153,7 +159,10 @@ export function LiveStudioPage() {
   );
   // Committed selection store starts empty and NEVER ingests unvalidated raw
   // `#tower?...` URL params before Tower verifies and commits them.
-  const [selectionStore] = useState(() => createStudioSelectionStore());
+  const selectionStore = useMemo(
+    () => createStudioSelectionStore({}, tenantId),
+    [tenantId],
+  );
   const sharedSelection = useSyncExternalStore(
     selectionStore.subscribe,
     selectionStore.get,
@@ -294,6 +303,7 @@ export function LiveStudioPage() {
           fallback={
             <TowerLoadingFallback
               canvasLabel={t(cm.canvasViewTab)}
+              canvasUrl={buildStudioUrl(location, "#canvas")}
               pathname={buildStudioUrl(location, "")}
               title={t(m.pageTitle)}
             />
@@ -331,6 +341,7 @@ function StudioCards({
   selectionStore: StudioSelectionStore;
 }) {
   const t = useT();
+  const location = useLocation();
   const { tenantId = "" } = useParams();
   const queryClient = useQueryClient();
   const visible = useDocumentVisibility();
@@ -520,7 +531,7 @@ function StudioCards({
                 selectionStore.set({ actorId: null, roomId: null });
               }
             }}
-            to="#canvas"
+            to={buildStudioUrl(location, "#canvas")}
           >
             {t(cm.canvasViewTab)}
           </Link>
@@ -529,7 +540,7 @@ function StudioCards({
             aria-label={"3D · " + t(m.pageTitle)}
             onClick={() => onSelectionChange(viewHandoff)}
             state={{ studioGen: selectionStore.currentGen() }}
-            to={buildTowerHash(viewHandoff)}
+            to={buildStudioUrl(location, buildTowerHash(viewHandoff))}
           >
             3D
           </Link>

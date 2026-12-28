@@ -15,7 +15,13 @@ import {
   useRef,
   useState,
 } from "react";
-import { Link, useLocation, useNavigate, useParams } from "react-router";
+import {
+  Link,
+  useLocation,
+  useNavigate,
+  useNavigationType,
+  useParams,
+} from "react-router";
 import { useTheme } from "@/app/theme";
 import { Icon } from "@/components/ui/icon";
 import { opsCanvasEntryMessages as cm } from "@/features/agent-ops-canvas-lingerx/ops-canvas-entry.messages";
@@ -106,6 +112,9 @@ interface Visit {
   stop: Stop | "checking";
   guest: string;
   seen?: Set<string>;
+  originLocationKey?: string;
+  originActorId?: string | null;
+  originRoomId?: string | null;
 }
 interface TowerPosition {
   focus: Focus;
@@ -113,6 +122,9 @@ interface TowerPosition {
   provisional?: boolean;
   zoom?: boolean;
   visit?: Visit;
+}
+function isUnidentifiedPreviewSlot(slot: Slot | undefined): boolean {
+  return Boolean(slot && !slot.work && !slot.task && !slot.decision);
 }
 function roomOf(slot: Slot) {
   return { floor: slot.floor, room: slot.room };
@@ -138,11 +150,13 @@ function useTime(enabled: boolean) {
 }
 function makeHandoffKey(
   locationKey: string,
+  navigationType: string,
   actorId?: string | null,
   roomId?: string | null,
   cleared?: boolean,
+  studioGen?: number,
 ) {
-  return `${locationKey}\0${actorId ?? ""}\0${roomId ?? ""}\0${cleared ? "1" : "0"}`;
+  return `${locationKey}\0${navigationType}\0${actorId ?? ""}\0${roomId ?? ""}\0${cleared ? "1" : "0"}\0${studioGen ?? ""}`;
 }
 interface StudioProps {
   StudioApprovalDrawer: typeof ApprovalDrawer;
@@ -164,7 +178,8 @@ function Headquarters({
   const t = useT(),
     { resolved } = useTheme(),
     location = useLocation(),
-    navigate = useNavigate();
+    navigate = useNavigate(),
+    navigationType = useNavigationType();
   const simple = useInterfaceMode()?.simple ?? true;
   const [clothes, setClothes] = useState(() => readOutfits(tenant));
   const [layout, setLayout] = useState<Layout>("auto");
@@ -190,9 +205,21 @@ function Headquarters({
     actorRemoved: boolean;
   } | null>(null);
   const lastHandledInvalidation = useRef(0);
+  const [pendingRebindSync, setPendingRebindSync] = useState<{
+    seq: number;
+    actorId: string;
+    nextRoomId: string;
+  } | null>(null);
+  const lastHandledRebindSync = useRef(0);
   const explicitRoomSelection = useRef(false);
   const appliedHandoffKey = useRef<string | null>(null);
-  const expectedSyncHash = useRef<string | null>(null);
+  const expectedSyncRef = useRef<{
+    prevLocationKey: string;
+    prevHash: string;
+    hash: string;
+    studioGen?: number;
+    studioCleared?: boolean;
+  } | null>(null);
   const {
     building,
     inbox,
@@ -283,13 +310,19 @@ function Headquarters({
   const provisionalRebind =
     !visit && position.provisional && !!desk && ready && fresh;
   const authoritativeProvisionalSlot = provisionalRebind
-    ? (building.slots.find(
+    ? ((desk.work || desk.task || desk.decision
+        ? findDesk(building, desk)
+        : undefined) ??
+      building.slots.find(
         (s) =>
           s.id === desk.id &&
           s.room === desk.room &&
           Boolean(s.work || s.task || s.decision),
       ) ??
       building.slots.find((s) => s.id === desk.id && s.room === desk.room) ??
+      building.slots.find(
+        (s) => s.id === desk.id && Boolean(s.work || s.task || s.decision),
+      ) ??
       building.slots.find((s) => s.id === desk.id))
     : undefined;
 
@@ -310,7 +343,16 @@ function Headquarters({
     explicitRoomSelection.current;
   if (!visible && desk && !visit && !fallback) {
     setPanel(null);
-    setPosition({ ...position, visit: { stop: "checking", guest: soloist() } });
+    setPosition({
+      ...position,
+      visit: {
+        stop: "checking",
+        guest: soloist(),
+        originLocationKey: location.key,
+        originActorId: desk.id,
+        originRoomId: desk.room,
+      },
+    });
   } else if (
     provisionalRebind &&
     authoritativeProvisionalSlot &&
@@ -322,6 +364,11 @@ function Headquarters({
       desk: deskIdentity(authoritativeProvisionalSlot),
       provisional: false,
     });
+    setPendingRebindSync((prev) => ({
+      seq: (prev?.seq ?? 0) + 1,
+      actorId: authoritativeProvisionalSlot.id,
+      nextRoomId: authoritativeProvisionalSlot.room,
+    }));
   } else if (deskRemoved) {
     setPosition({
       focus: suite && !actorMissingFromSnapshot ? focus : overview,
@@ -359,7 +406,13 @@ function Headquarters({
     ) {
       return;
     }
-    expectedSyncHash.current = targetHash;
+    expectedSyncRef.current = {
+      prevLocationKey: location.key,
+      prevHash: location.hash,
+      hash: targetHash,
+      studioGen: state?.studioGen,
+      studioCleared: state?.studioCleared,
+    };
     void navigate(buildStudioUrl(location, targetHash), {
       replace: true,
       state,
@@ -399,7 +452,11 @@ function Headquarters({
     setPosition({
       focus: next,
       desk: slot ? deskIdentity(slot) : undefined,
-      provisional: Boolean(slot && !(ready && fresh)),
+      // Only genuinely unidentified preview desks (no work/task/decision ID)
+      // need provisional rebinding; explicit active desks stay pinned.
+      provisional: Boolean(
+        isUnidentifiedPreviewSlot(slot) && !(ready && fresh),
+      ),
     });
     setPanel(null);
     syncSelection(nextSel);
@@ -421,10 +478,73 @@ function Headquarters({
     (parsedHash.hasSelectionParams ? parsedHash.selection : undefined);
   const handoffKey = makeHandoffKey(
     location.key,
+    navigationType,
     resolvedSelection?.actorId,
     resolvedSelection?.roomId,
     Boolean(historyState.studioCleared && !parsedHash.hasSelectionParams),
+    historyState.studioGen,
   );
+  // Commit cross-room provisional rebinding atomically to shared selection and
+  // canonical URL (subject to navigation ownership), so later work resolution
+  // matches and strips the canonical room URL cleanly.
+  useEffect(() => {
+    if (
+      !pendingRebindSync ||
+      pendingRebindSync.seq === lastHandledRebindSync.current
+    ) {
+      return;
+    }
+    lastHandledRebindSync.current = pendingRebindSync.seq;
+    const { actorId, nextRoomId } = pendingRebindSync;
+    const currentHash = parseStudioHash(location.hash);
+    if (
+      currentHash.view === "#tower" &&
+      currentHash.selection.actorId &&
+      currentHash.selection.actorId !== actorId
+    ) {
+      return;
+    }
+    const currentStore = selectionStore?.get();
+    if (currentStore?.actorId && currentStore.actorId !== actorId) {
+      return;
+    }
+    const canonical: StudioSelectionHandoff = {
+      actorId,
+      roomId: nextRoomId,
+    };
+    selectionStore?.set(canonical);
+    if (currentHash.view === "#tower") {
+      const canonicalHash = buildTowerHash(canonical);
+      const nextGen = Math.max(
+        historyState.studioGen ?? 0,
+        selectionStore?.currentGen() ?? 0,
+      );
+      if (
+        location.hash !== canonicalHash ||
+        historyState.studioGen !== nextGen ||
+        historyState.studioCleared
+      ) {
+        expectedSyncRef.current = {
+          prevLocationKey: location.key,
+          prevHash: location.hash,
+          hash: canonicalHash,
+          studioGen: nextGen,
+        };
+        void navigate(buildStudioUrl(location, canonicalHash), {
+          replace: true,
+          state: { studioGen: nextGen } satisfies StudioHistoryState,
+        });
+      }
+    }
+  }, [
+    historyState.studioCleared,
+    historyState.studioGen,
+    location,
+    location.hash,
+    navigate,
+    pendingRebindSync,
+    selectionStore,
+  ]);
   // Consume each desk/actor/room invalidation strictly ONCE and ONLY mutate
   // store/URL if they still belong to the invalidated target (never stripping
   // an unrelated newer pending navigation such as #tower?actor=b&room=rb).
@@ -455,7 +575,12 @@ function Headquarters({
           !currentHash.selection.roomId ||
           currentHash.selection.roomId === roomId)
       ) {
-        expectedSyncHash.current = "#tower";
+        expectedSyncRef.current = {
+          prevLocationKey: location.key,
+          prevHash: location.hash,
+          hash: "#tower",
+          studioCleared: true,
+        };
         void navigate(buildStudioUrl(location, "#tower"), {
           replace: true,
           state: { studioCleared: true } satisfies StudioHistoryState,
@@ -472,7 +597,12 @@ function Headquarters({
         !currentHash.selection.actorId &&
         currentHash.selection.roomId === roomId
       ) {
-        expectedSyncHash.current = "#tower";
+        expectedSyncRef.current = {
+          prevLocationKey: location.key,
+          prevHash: location.hash,
+          hash: "#tower",
+          studioCleared: true,
+        };
         void navigate(buildStudioUrl(location, "#tower"), {
           replace: true,
           state: { studioCleared: true } satisfies StudioHistoryState,
@@ -481,13 +611,26 @@ function Headquarters({
     }
   }, [location, location.hash, navigate, pendingInvalidation, selectionStore]);
   useEffect(() => {
-    if (
-      expectedSyncHash.current !== null &&
-      location.hash === expectedSyncHash.current
-    ) {
-      expectedSyncHash.current = null;
-      appliedHandoffKey.current = handoffKey;
-      return;
+    const expected = expectedSyncRef.current;
+    if (expected !== null) {
+      if (
+        location.hash === expected.hash &&
+        historyState.studioGen === expected.studioGen &&
+        Boolean(historyState.studioCleared) === Boolean(expected.studioCleared)
+      ) {
+        expectedSyncRef.current = null;
+        appliedHandoffKey.current = handoffKey;
+        return;
+      }
+      if (
+        location.key === expected.prevLocationKey &&
+        location.hash === expected.prevHash
+      ) {
+        // Wait for our own queued `replace: true` navigation to commit before
+        // reconciling against intermediate parent selection updates.
+        return;
+      }
+      expectedSyncRef.current = null;
     }
     const targetActor = resolvedSelection?.actorId;
     const targetRoom = resolvedSelection?.roomId;
@@ -520,10 +663,24 @@ function Headquarters({
       snapshotActorIds === undefined
         ? building.slots
         : building.slots.filter((s) => snapshotActorIds.has(s.id));
+    const currentValidOwner =
+      owner &&
+      (snapshotActorIds === undefined || snapshotActorIds.has(owner.id))
+        ? owner
+        : undefined;
+    const ownerMatchesTarget =
+      currentValidOwner &&
+      targetActor &&
+      currentValidOwner.id === targetActor &&
+      (targetRoom
+        ? currentValidOwner.room === targetRoom
+        : currentValidOwner.room !== homeId);
     const exactSlot = targetActor
-      ? targetRoom
-        ? liveSlots.find((s) => s.id === targetActor && s.room === targetRoom)
-        : liveSlots.find((s) => s.id === targetActor && s.room !== homeId)
+      ? ownerMatchesTarget
+        ? currentValidOwner
+        : targetRoom
+          ? liveSlots.find((s) => s.id === targetActor && s.room === targetRoom)
+          : liveSlots.find((s) => s.id === targetActor && s.room !== homeId)
       : undefined;
     const fallbackSlot = targetActor
       ? liveSlots.find((s) => s.id === targetActor)
@@ -542,11 +699,14 @@ function Headquarters({
 
     const chosenSlot = exactSlot ?? fallbackSlot;
     const entryGen = historyState.studioGen ?? 0;
+    const currentGen = selectionStore?.currentGen() ?? 0;
 
-    // Reject an older history entry for a specific invalidated (actor, room)
-    // workstation when the actor now has only an idle replacement, without
-    // affecting unrelated rooms or newer fresh reselections (`entryGen >= invGen`).
+    // Only reject older POP (Back/Forward/remount) entries for an invalidated
+    // (actor, room) workstation when the actor now has only an idle replacement.
+    // Fresh untagged PUSH/REPLACE navigations represent brand-new user intent
+    // and are accepted & stamped with the current generation.
     const invalidatedIdle =
+      navigationType === "POP" &&
       Boolean(targetActor) &&
       Boolean(
         selectionStore?.isEntryInvalidated(
@@ -564,30 +724,43 @@ function Headquarters({
         actorId: chosenSlot.id,
         roomId: chosenSlot.room,
       };
+      const isProvisional = Boolean(
+        isUnidentifiedPreviewSlot(chosenSlot) && !fresh,
+      );
       setPosition((prev) =>
         prev.desk?.id === chosenSlot.id &&
         prev.desk.room === chosenSlot.room &&
         prev.desk.work === chosenSlot.work &&
         prev.desk.task === chosenSlot.task &&
         prev.desk.decision === chosenSlot.decision &&
-        prev.provisional === Boolean(!fresh)
+        Boolean(prev.provisional) === isProvisional
           ? prev
           : {
               focus: roomOf(chosenSlot),
               desk: deskIdentity(chosenSlot),
-              provisional: !fresh,
+              ...(isProvisional ? { provisional: true } : {}),
             },
       );
       selectionStore?.set(canonical);
       const currentHash = parseStudioHash(location.hash);
       if (currentHash.view === "#tower") {
         const canonicalHash = buildTowerHash(canonical);
-        if (location.hash !== canonicalHash) {
-          expectedSyncHash.current = canonicalHash;
+        const targetGen = Math.max(entryGen, currentGen);
+        const needsGenStamp =
+          navigationType !== "POP" &&
+          historyState.studioGen === undefined &&
+          currentGen > 0;
+        if (location.hash !== canonicalHash || needsGenStamp) {
+          expectedSyncRef.current = {
+            prevLocationKey: location.key,
+            prevHash: location.hash,
+            hash: canonicalHash,
+            studioGen: targetGen,
+          };
           void navigate(buildStudioUrl(location, canonicalHash), {
             replace: true,
             state: {
-              studioGen: Math.max(entryGen, selectionStore?.currentGen() ?? 0),
+              studioGen: targetGen,
             } satisfies StudioHistoryState,
           });
         }
@@ -612,12 +785,22 @@ function Headquarters({
       const currentHash = parseStudioHash(location.hash);
       if (currentHash.view === "#tower") {
         const canonicalHash = buildTowerHash(canonical);
-        if (location.hash !== canonicalHash) {
-          expectedSyncHash.current = canonicalHash;
+        const targetGen = Math.max(entryGen, currentGen);
+        const needsGenStamp =
+          navigationType !== "POP" &&
+          historyState.studioGen === undefined &&
+          currentGen > 0;
+        if (location.hash !== canonicalHash || needsGenStamp) {
+          expectedSyncRef.current = {
+            prevLocationKey: location.key,
+            prevHash: location.hash,
+            hash: canonicalHash,
+            studioGen: targetGen,
+          };
           void navigate(buildStudioUrl(location, canonicalHash), {
             replace: true,
             state: {
-              studioGen: Math.max(entryGen, selectionStore?.currentGen() ?? 0),
+              studioGen: targetGen,
             } satisfies StudioHistoryState,
           });
         }
@@ -639,7 +822,12 @@ function Headquarters({
     selectionStore?.set({ actorId: null, roomId: null });
     const currentHash = parseStudioHash(location.hash);
     if (currentHash.view === "#tower" && currentHash.hasSelectionParams) {
-      expectedSyncHash.current = "#tower";
+      expectedSyncRef.current = {
+        prevLocationKey: location.key,
+        prevHash: location.hash,
+        hash: "#tower",
+        studioCleared: true,
+      };
       void navigate(buildStudioUrl(location, "#tower"), {
         replace: true,
         state: { studioCleared: true } satisfies StudioHistoryState,
@@ -655,6 +843,8 @@ function Headquarters({
     location,
     location.hash,
     navigate,
+    navigationType,
+    owner,
     parsedHash.hasSelectionParams,
     ready,
     resolvedSelection?.actorId,
@@ -679,12 +869,19 @@ function Headquarters({
     if (approveOpen) return;
     setPanel(null);
     if (target === "desk") {
-      if (actor) setPosition({ focus: roomOf(actor), desk, zoom: true });
+      if (actor)
+        setPosition({
+          focus: roomOf(actor),
+          desk,
+          ...(position.provisional ? { provisional: true } : {}),
+          zoom: true,
+        });
       return;
     }
     setPosition({
       focus: actor ? roomOf(actor) : focus,
       desk: actor ? deskIdentity(actor) : desk,
+      ...(position.provisional ? { provisional: true } : {}),
       visit: {
         stop: target,
         guest: soloist(guest ?? visit?.guest ?? actor?.figure),
@@ -694,6 +891,7 @@ function Headquarters({
   }
   function leave() {
     if (!visit || visit.stop === "checking") return;
+    const originLocationKey = location.key;
     setPosition((current) => {
       if (current.visit !== visit) return current;
       return {
@@ -701,33 +899,80 @@ function Headquarters({
         visit:
           (!current.desk && !current.focus.room) || fallback
             ? undefined
-            : { ...visit, stop: "checking" },
+            : {
+                ...visit,
+                stop: "checking",
+                originLocationKey,
+                originActorId: current.desk?.id ?? null,
+                originRoomId: current.desk?.room ?? current.focus.room ?? null,
+              },
       };
     });
   }
   const refresh = useEffectEvent(() => refreshDesks());
-  const onRefreshFailed = useEffectEvent(() => {
-    explicitRoomSelection.current = false;
-    selectionStore?.set({ actorId: null, roomId: null });
-    const currentHash = parseStudioHash(location.hash);
-    if (currentHash.view === "#tower" && currentHash.hasSelectionParams) {
-      expectedSyncHash.current = "#tower";
-      void navigate(buildStudioUrl(location, "#tower"), {
-        replace: true,
-        state: { studioCleared: true } satisfies StudioHistoryState,
-      });
-    }
-  });
+  const onRefreshFailed = useEffectEvent(
+    (
+      originLocationKey: string | undefined,
+      originActorId: string | null,
+      originRoomId: string | null,
+    ) => {
+      explicitRoomSelection.current = false;
+      const currentStore = selectionStore?.get();
+      const storeMatchesOrigin = originActorId
+        ? currentStore?.actorId === originActorId &&
+          (!currentStore.roomId || currentStore.roomId === originRoomId)
+        : Boolean(
+            originRoomId &&
+            !currentStore?.actorId &&
+            currentStore?.roomId === originRoomId,
+          );
+      if (storeMatchesOrigin) {
+        selectionStore?.set({ actorId: null, roomId: null });
+      }
+      const currentHash = parseStudioHash(location.hash);
+      const entryMatchesOrigin =
+        !originLocationKey || location.key === originLocationKey;
+      const hashMatchesOrigin =
+        entryMatchesOrigin &&
+        currentHash.view === "#tower" &&
+        currentHash.hasSelectionParams &&
+        (originActorId
+          ? currentHash.selection.actorId === originActorId &&
+            (!currentHash.selection.roomId ||
+              currentHash.selection.roomId === originRoomId)
+          : Boolean(
+              originRoomId &&
+              !currentHash.selection.actorId &&
+              currentHash.selection.roomId === originRoomId,
+            ));
+      if (hashMatchesOrigin) {
+        expectedSyncRef.current = {
+          prevLocationKey: location.key,
+          prevHash: location.hash,
+          hash: "#tower",
+          studioCleared: true,
+        };
+        void navigate(buildStudioUrl(location, "#tower"), {
+          replace: true,
+          state: { studioCleared: true } satisfies StudioHistoryState,
+        });
+      }
+    },
+  );
   useEffect(() => {
     if (visit?.stop !== "checking" || !visible || fallback) return;
     let active = true;
+    const originLocationKey = visit.originLocationKey;
+    const originActorId = visit.originActorId ?? null;
+    const originRoomId = visit.originRoomId ?? null;
     void refresh()
       .catch(() => false)
       .then((ok) => {
         if (!active) return;
         // A late response belongs to one return, even if another desk
         // entered the same checking state before React committed it.
-        if (!ok) onRefreshFailed();
+        if (!ok)
+          onRefreshFailed(originLocationKey, originActorId, originRoomId);
         setPosition((current) => {
           if (current.visit !== visit) return current;
           return ok ? { ...current, visit: undefined } : { focus: overview };
@@ -828,7 +1073,12 @@ function Headquarters({
   ]);
   const escapeAction = useEffectEvent(() => {
     if (panel) setPanel(null);
-    else if (closeDesk) setPosition({ focus, desk });
+    else if (closeDesk)
+      setPosition({
+        focus,
+        desk,
+        ...(position.provisional ? { provisional: true } : {}),
+      });
     else if (checking) open(overview);
     else if (visit) leave();
     else if (selected) select(null);
@@ -932,7 +1182,7 @@ function Headquarters({
         <p>{t(m.fallback)}</p>
         <h2 className="font-semibold">{t(m.ensemble)}</h2>
         {buttons}
-        <Link className={pill} to={location.pathname}>
+        <Link className={pill} to={buildStudioUrl(location, "")}>
           {t(m.back)}
         </Link>
         {sceneDialog}
@@ -976,7 +1226,15 @@ function Headquarters({
     <DeskButtons
       closeup={closeDesk}
       stowed={physical ? !figure : undefined}
-      zoom={() => (closeDesk ? setPosition({ focus, desk }) : travel("desk"))}
+      zoom={() =>
+        closeDesk
+          ? setPosition({
+              focus,
+              desk,
+              ...(position.provisional ? { provisional: true } : {}),
+            })
+          : travel("desk")
+      }
       toggle={toggleStowed}
       visit={() => travel("cafe")}
     />
@@ -1069,7 +1327,7 @@ function Headquarters({
                   selectionStore?.set({ actorId: null, roomId: null });
                 }
               }}
-              to="#canvas"
+              to={buildStudioUrl(location, "#canvas")}
             >
               {t(cm.canvasViewTab)}
             </Link>

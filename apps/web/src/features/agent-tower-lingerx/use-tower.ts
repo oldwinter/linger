@@ -65,6 +65,21 @@ function serializeFailedRooms(rooms: readonly TenantFailedRoomRun[]): string {
   );
 }
 
+function isStaleAtMount(
+  cache: ReturnType<typeof useQueryClient>,
+  queryKey: readonly unknown[],
+  staleTime: number,
+  mountedAt: number,
+): boolean {
+  const state = cache.getQueryState(queryKey);
+  if (!state || state.status !== "success") return false;
+  return (
+    state.isInvalidated ||
+    state.dataUpdatedAt === 0 ||
+    mountedAt - state.dataUpdatedAt >= staleTime
+  );
+}
+
 export function useTower(
   tenantId: string,
   layout: Layout,
@@ -76,19 +91,28 @@ export function useTower(
     visible = useDocumentVisibility(),
     t = useT();
   const available = useSyncExternalStore(subscribe, connected);
+  const [mountedAt] = useState(() => Date.now());
   const [review, setReview] = useState<ReturnType<typeof deskRefresh>>();
   const inboxKey = needsYouInboxQueryKey(tenantId);
+  const snapshotKey = liveStudioSnapshotQueryKey(tenantId);
+  const activityKey = tenantRoomActivityQueryKey(tenantId);
   const agentOptions = tenantAgentsQueryOptions(client, tenantId);
   const roomOptions = tenantRoomsQueryOptions(client, tenantId);
   const deskKeys = useMemo(
     () => [
       roomOptions.queryKey,
       agentOptions.queryKey,
-      tenantRoomActivityQueryKey(tenantId),
+      activityKey,
       inboxKey,
-      liveStudioSnapshotQueryKey(tenantId),
+      snapshotKey,
     ],
-    [roomOptions.queryKey, agentOptions.queryKey, tenantId, inboxKey],
+    [
+      roomOptions.queryKey,
+      agentOptions.queryKey,
+      activityKey,
+      inboxKey,
+      snapshotKey,
+    ],
   );
   const {
     data: agents,
@@ -114,8 +138,7 @@ export function useTower(
     error: inboxError,
     isRefreshing: inboxRefreshing,
   } = useNeedsYouInbox(tenantId, visible);
-  const activityFetching =
-    useIsFetching({ queryKey: tenantRoomActivityQueryKey(tenantId) }) > 0;
+  const activityFetching = useIsFetching({ queryKey: activityKey }) > 0;
   const {
     isHealthy: activityReady,
     runningRoomIds,
@@ -223,6 +246,19 @@ export function useTower(
     ],
   );
   const inboxReady = cache.getQueryState(inboxKey)?.status === "success";
+  // Detect warm-cache entries that were ALREADY stale when this Tower mounted
+  // synchronously on Render 1 BEFORE TanStack Query's post-mount effect starts
+  // its refetch (`useIsFetching` is still 0 on Render 1). Anchoring to
+  // `mountedAt` ensures steady-state gaps between `staleTime` (4s) and poll
+  // intervals (15s) never falsely stall `fresh`.
+  const pendingMountRefetch =
+    visible &&
+    available &&
+    (isStaleAtMount(cache, agentOptions.queryKey, 30_000, mountedAt) ||
+      isStaleAtMount(cache, roomOptions.queryKey, 10_000, mountedAt) ||
+      isStaleAtMount(cache, snapshotKey, 4_000, mountedAt) ||
+      isStaleAtMount(cache, activityKey, 5_000, mountedAt) ||
+      isStaleAtMount(cache, inboxKey, 10_000, mountedAt));
   const snapshotActorIds = useMemo(
     () =>
       snapshotSuccess && !snapshotPlaceholder && Array.isArray(snapshot?.agents)
@@ -252,7 +288,7 @@ export function useTower(
     inbox,
     visible,
     ready: baseReady,
-    fresh: baseReady && !anyStationFetching,
+    fresh: baseReady && !anyStationFetching && !pendingMountRefetch,
     snapshotActorIds,
     inboxReady,
     canReview:

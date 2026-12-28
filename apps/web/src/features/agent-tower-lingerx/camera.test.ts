@@ -506,3 +506,149 @@ it.each([false, true])(
     checkAnchor();
   },
 );
+
+it("allows perspective panning in all 6 directions on deep cropped suites (landscape and portrait)", () => {
+  const tower = building(1, 99);
+  const suite = tower.suites.find((s) => s.id === "office")!;
+  const cases: readonly {
+    width: number;
+    height: number;
+    orbit: [number, number];
+  }[] = [
+    { width: 1000, height: 700, orbit: [260, -150] },
+    { width: 375, height: 812, orbit: [120, 220] },
+  ];
+  const directions: [number, number][] = [
+    [10, 0],
+    [-10, 0],
+    [0, 10],
+    [0, -10],
+    [10, 10],
+    [-10, -10],
+  ];
+  for (const { width, height, orbit } of cases) {
+    const aspect = width / height;
+    for (const [dx, dy] of directions) {
+      const camera = new Camera();
+      camera.perspective = true;
+      camera.reset({ floor: suite.floor, room: suite.id });
+      camera.update(tower, aspect, 0.016, true);
+      camera.orbit(orbit[0], orbit[1]);
+      camera.dolly(-100_000);
+      expect(camera.zoomLevel).toBeCloseTo(OVERVIEW_ZOOM_MAX, 5);
+      camera.update(tower, aspect, 0.016, true);
+
+      const refWorld = framing(
+        tower,
+        { floor: suite.floor, room: suite.id },
+        aspect,
+        0.13,
+        0.285,
+        true,
+      ).center;
+      const before = refWorld.clone().project(camera.current);
+      const x0 = ((before.x + 1) * width) / 2;
+      const y0 = ((1 - before.y) * height) / 2;
+
+      for (let i = 0; i < 12; i++) {
+        camera.pan(dx, dy, height);
+      }
+      camera.update(tower, aspect, 0.016, true);
+
+      const after = refWorld.clone().project(camera.current);
+      const x1 = ((after.x + 1) * width) / 2;
+      const y1 = ((1 - after.y) * height) / 2;
+      const movedPx = Math.hypot(x1 - x0, y1 - y0);
+      expect(movedPx).toBeGreaterThan(20);
+    }
+  }
+});
+
+it("keeps real tower vertices inside NDC [-1, 1] on every animated frame during high-zoom orbit reversal", () => {
+  const towers = [
+    plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+        signals: [{ actor: "a", room: "r0", state: "working", task: "t1" }],
+      },
+      "auto",
+    ),
+    building(4, 4),
+  ];
+  const aspect = 1920 / 600;
+  const tmp = new T.Vector3();
+
+  for (const tower of towers) {
+    const sampleVerts: T.Vector3[] = [];
+    for (let f = 0; f <= tower.roof; f++) {
+      const y0 = elevation(f);
+      for (let ix = -4; ix <= 4; ix++) {
+        for (let iz = -4; iz <= 4; iz++) {
+          sampleVerts.push(
+            new T.Vector3(
+              (ix / 4) * (tower.width * 0.5),
+              y0,
+              (iz / 4) * (tower.depth * 0.5),
+            ),
+          );
+        }
+      }
+    }
+
+    const camera = new Camera();
+    camera.perspective = true;
+    camera.update(tower, aspect, 0.016, true);
+    camera.orbit(-160, 200);
+    camera.dolly(-100_000);
+    camera.update(tower, aspect, 0.016, true);
+    for (let i = 0; i < 5; i++) {
+      camera.pan(-720, 540, 600);
+    }
+    camera.update(tower, aspect, 0.016, true);
+
+    // Reverse yaw with 12 increments at 60 Hz, then let damping settle for 48 more frames.
+    for (let frame = 1; frame <= 60; frame++) {
+      if (frame <= 12) {
+        camera.orbit(320 / 12, 0);
+      }
+      camera.update(tower, aspect, 1 / 60, false);
+      camera.current.updateMatrixWorld(true);
+      let inViewport = 0;
+      for (const v of sampleVerts) {
+        tmp.copy(v).project(camera.current);
+        if (
+          tmp.x >= -1 &&
+          tmp.x <= 1 &&
+          tmp.y >= -1 &&
+          tmp.y <= 1 &&
+          tmp.z >= -1 &&
+          tmp.z <= 1
+        ) {
+          inViewport++;
+        }
+      }
+      expect(inViewport).toBeGreaterThan(0);
+    }
+  }
+});
+
+it.each([false, true])(
+  "performs zero pan visibility hull evaluations across 120 stationary frames after a nonzero pan (perspective %s)",
+  (perspective) => {
+    const tower = building(4, 4);
+    const camera = new Camera();
+    camera.perspective = perspective;
+    camera.update(tower, 16 / 9, 0.016, true);
+    camera.dolly(-400);
+    camera.pan(120, -80, 700);
+    camera.update(tower, 16 / 9, 0.016, true);
+
+    const evalsBefore = camera.panClampEvaluations;
+    for (let i = 0; i < 120; i++) {
+      camera.update(tower, 16 / 9, 1 / 60, false);
+    }
+    expect(camera.panClampEvaluations).toBe(evalsBefore);
+  },
+);

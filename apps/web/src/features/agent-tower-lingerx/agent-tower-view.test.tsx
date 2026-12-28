@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import {
+  BrowserRouter,
   MemoryRouter,
   Route,
   Routes,
@@ -9,7 +10,17 @@ import {
 } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 import { LiveStudioPage } from "../live-studio/live-studio-page";
-import { createStudioSelectionStore } from "../live-studio/studio-hash";
+import { liveStudioSnapshotQueryKey } from "../live-studio/queries";
+import {
+  clearStudioSelectionHistory,
+  createStudioSelectionStore,
+} from "../live-studio/studio-hash";
+import { needsYouInboxQueryKey } from "../rooms/action-center/use-needs-you-inbox";
+import {
+  tenantAgentsQueryKey,
+  tenantRoomsQueryKey,
+} from "../rooms/bootstrap-queries";
+import { tenantRoomActivityQueryKey } from "../rooms/room-queries";
 import { TeamHubRuntimeProvider } from "../teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
@@ -35,6 +46,7 @@ afterEach(() => {
   stage.updateScene.mockClear();
   stage.bind.mockClear();
   stage.events = undefined;
+  clearStudioSelectionHistory();
   vi.restoreAllMocks();
   vi.useRealTimers();
   localStorage.removeItem("lingerx:tower:outfits:north");
@@ -848,12 +860,14 @@ it("defers provisional member_preview handoff until authoritative ready, consume
     expect(store.get()).toEqual({ actorId: null, roomId: null });
     expect(currentHash).toBe("#tower");
 
-    // 8. P2-R3-04: History entry for older invalidated #tower?actor=a&room=Design
-    //    does NOT reopen idle Nova and strips the stale URL.
+    // 8. P2-R5-06: Fresh untagged PUSH to #tower?actor=a&room=Design after prior
+    //    invalidation represents brand-new user intent and opens idle Nova cleanly.
     act(() => nav("/t/north/studio#tower?actor=a&room=Design"));
-    expect(screen.queryByTestId("tower-card")).toBeNull();
-    expect(store.get()).toEqual({ actorId: null, roomId: null });
-    expect(currentHash).toBe("#tower");
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+    expect(store.get()).toEqual({ actorId: "a", roomId: "Design" });
+    expect(currentHash).toBe("#tower?actor=a&room=Design");
   } finally {
     app.unmount();
   }
@@ -1242,5 +1256,669 @@ it("integrates real LiveStudioPage POP navigation across 3D <-> 2D without leaki
   } finally {
     app.unmount();
     client.clear();
+  }
+});
+
+it("preserves provisional provenance across close-up, keeps explicit active desk w2 during refresh, commits cross-room rebind atomically, and preserves pending B on failed visibility refresh", async () => {
+  const store = createStudioSelectionStore();
+  let resolveRefresh!: (ok: boolean) => void;
+  const state = {
+    ready: false,
+    fresh: false,
+    visible: true,
+    designRoomPresent: true,
+    workA: false,
+    workA2: false,
+    roomBWork: false,
+  };
+  vi.spyOn(tower, "useTower").mockImplementation(
+    (_tenant, layout) =>
+      ({
+        building: plan(
+          {
+            people: [
+              { name: "Nova", id: "a", outfit: "codex" },
+              { name: "Lyra", id: "b", outfit: "claude" },
+            ],
+            rooms: [
+              ...(state.designRoomPresent
+                ? [
+                    {
+                      id: "Design",
+                      title: "Design",
+                      state: "idle" as const,
+                      members: ["a"],
+                    },
+                  ]
+                : []),
+              {
+                id: "Research",
+                title: "Research",
+                state: "idle",
+                members: ["b"],
+              },
+            ],
+            signals: [
+              ...(state.workA
+                ? [
+                    {
+                      actor: "a",
+                      room: "Design",
+                      state: "working" as const,
+                      work: "w1",
+                    },
+                  ]
+                : []),
+              ...(state.workA2
+                ? [
+                    {
+                      actor: "a",
+                      room: "Design",
+                      state: "working" as const,
+                      work: "w2",
+                    },
+                  ]
+                : []),
+              ...(state.roomBWork
+                ? [
+                    {
+                      actor: "a",
+                      room: "Research",
+                      state: "working" as const,
+                      work: "wb",
+                    },
+                  ]
+                : []),
+            ],
+            home: "Home",
+          },
+          layout,
+        ),
+        inbox: { decisions: [] },
+        online: true,
+        quota: false,
+        routines: 0,
+        visible: state.visible,
+        ready: state.ready,
+        fresh: state.fresh,
+        snapshotActorIds: new Set(["a", "b"]),
+        refreshDesks: () =>
+          new Promise<boolean>((resolve) => {
+            resolveRefresh = resolve;
+          }),
+      }) as unknown as ReturnType<typeof tower.useTower>,
+  );
+
+  let nav!: ReturnType<typeof useNavigate>;
+  let loc!: ReturnType<typeof useLocation>;
+  function Harness() {
+    nav = useNavigate();
+    loc = useLocation();
+    return (
+      <AgentTowerView StudioApprovalDrawer={Drawer} selectionStore={store} />
+    );
+  }
+  const tree = () => (
+    <MemoryRouter initialEntries={["/t/north/studio?filter=today#tower"]}>
+      <Routes>
+        <Route path="/t/:tenantId/studio" element={<Harness />} />
+      </Routes>
+    </MemoryRouter>
+  );
+  const app = render(tree());
+  try {
+    // P2-R5-02: Click preview Nova before ready -> enter desk close-up -> hydrate w1 -> Back to card -> resolve w1 -> invalidates cleanly!
+    fireEvent.click(button("Nova"));
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+    fireEvent.click(screen.getByRole("button", { name: "See the desk" }));
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    state.ready = true;
+    state.fresh = true;
+    state.workA = true;
+    app.rerender(tree());
+    fireEvent.click(screen.getByRole("button", { name: "Back to card" }));
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+    state.workA = false;
+    app.rerender(tree());
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    expect(store.get()).toEqual({ actorId: null, roomId: null });
+    expect(loc.hash).toBe("#tower");
+
+    // P2-R5-03: Two active tasks w1 & w2 in Design; during `!fresh` background refresh,
+    // explicitly selecting w2 from Lyra must NOT silently switch to w1 when refresh settles.
+    state.workA = true;
+    state.workA2 = true;
+    state.fresh = false;
+    app.rerender(tree());
+    fireEvent.click(button("Lyra"));
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Lyra");
+    fireEvent.click(button("Nova'2"));
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova'2");
+    state.fresh = true;
+    app.rerender(tree());
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova'2");
+
+    // P2-R5-04: Cross-room provisional rebinding commits desk, store, and canonical URL atomically.
+    state.workA = false;
+    state.workA2 = false;
+    state.ready = false;
+    state.fresh = false;
+    app.rerender(tree());
+    fireEvent.click(button("Nova"));
+    expect(loc.hash).toBe("#tower?actor=a&room=Design");
+    state.designRoomPresent = false;
+    store.set({ actorId: "a", roomId: null, roomCleared: true });
+    state.roomBWork = true;
+    state.ready = true;
+    state.fresh = true;
+    app.rerender(tree());
+    expect(store.get()).toEqual({ actorId: "a", roomId: "Research" });
+    expect(loc.hash).toBe("#tower?actor=a&room=Research");
+    // Resolving wb now matches and strips `#tower?actor=a&room=Research` cleanly!
+    state.roomBWork = false;
+    app.rerender(tree());
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    expect(store.get()).toEqual({ actorId: null, roomId: null });
+    expect(loc.hash).toBe("#tower");
+
+    // P2-R5-05: Failed visibility-restore refresh MUST NOT erase a newer pending B/Research navigation!
+    state.designRoomPresent = true;
+    state.workA = true;
+    app.rerender(tree());
+    fireEvent.click(button("Nova"));
+    expect(loc.hash).toBe("#tower?actor=a&room=Design");
+    // Inbox fails (`ready=false`), document hides then restores, triggering refreshDesks.
+    state.ready = false;
+    state.visible = false;
+    app.rerender(tree());
+    state.visible = true;
+    app.rerender(tree());
+    // Navigate to B/Research while refresh is still in flight.
+    act(() => {
+      void nav("/t/north/studio?filter=today#tower?actor=b&room=Research");
+    });
+    expect(loc.hash).toBe("#tower?actor=b&room=Research");
+    // Refresh fails -> A's failed refresh must NOT replace B/Research with `#tower`!
+    await act(async () => {
+      resolveRefresh(false);
+    });
+    expect(loc.hash).toBe("#tower?actor=b&room=Research");
+    // Recover inbox readiness -> B/Research opens cleanly!
+    state.ready = true;
+    app.rerender(tree());
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Lyra");
+    expect(store.get()).toEqual({ actorId: "b", roomId: "Research" });
+  } finally {
+    app.unmount();
+  }
+});
+
+it("defers warm-cache stale room-activity fallback on render 1 until mount refetch settles (P2-R5-01)", async () => {
+  const runtime = createTestTeamHubRuntime();
+  const tenantId = runtime.seed.tenant.id;
+  let resolveActivity!: () => void;
+  runtime.server
+    .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [
+        {
+          actor_id: "a",
+          display_name: "Nova",
+          role: "Researcher",
+          runtime: { placement: {} },
+        },
+      ],
+      next_cursor: null,
+    }))
+    .on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+      items: [
+        {
+          id: "Design",
+          tenant_id: tenantId,
+          title: "Design",
+          member_preview: [{ actor_id: "a", display_name: "Nova" }],
+        },
+        {
+          id: "Research",
+          tenant_id: tenantId,
+          title: "Research",
+          member_preview: [],
+        },
+      ],
+      next_cursor: null,
+    }))
+    .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () => ({
+      agents: [
+        {
+          actor_id: "a",
+          avatar_key: "figure:polar_bear:BA4734",
+          compacting: false,
+          display_name: "Nova",
+          error_streak: 0,
+          role: "Researcher",
+          room_id: "Design",
+          state: "working",
+          updated_at: "2026-12-05T10:00:00Z",
+        },
+      ],
+      handoff_edges: [],
+      studio_lighting: "day",
+    }))
+    .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+      decisions: [],
+      waiting: [],
+    }))
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/room-activity",
+      () =>
+        new Promise((resolve) => {
+          resolveActivity = () =>
+            resolve({
+              failed_room_ids: [],
+              failed_rooms: [],
+              running_room_ids: ["Research"],
+              running_tasks: [
+                {
+                  assignee_agent_id: "a",
+                  assignee_name: "Nova",
+                  assignee_room_id: "Research",
+                  origin_room_id: "Research",
+                  status: "running",
+                  task_id: "tb",
+                  work_item_id: "wb",
+                },
+              ],
+            });
+        }),
+    );
+
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const now = Date.now();
+  client.setQueryData(
+    tenantAgentsQueryKey(tenantId),
+    {
+      items: [
+        {
+          actor_id: "a",
+          display_name: "Nova",
+          role: "Researcher",
+          runtime: { placement: {} },
+        },
+      ],
+      next_cursor: null,
+    },
+    { updatedAt: now },
+  );
+  client.setQueryData(
+    tenantRoomsQueryKey(tenantId),
+    {
+      items: [
+        {
+          id: "Design",
+          tenant_id: tenantId,
+          title: "Design",
+          member_preview: [{ actor_id: "a", display_name: "Nova" }],
+        },
+        {
+          id: "Research",
+          tenant_id: tenantId,
+          title: "Research",
+          member_preview: [],
+        },
+      ],
+      next_cursor: null,
+    },
+    { updatedAt: now },
+  );
+  client.setQueryData(
+    liveStudioSnapshotQueryKey(tenantId),
+    {
+      agents: [
+        {
+          actor_id: "a",
+          avatar_key: "figure:polar_bear:BA4734",
+          compacting: false,
+          display_name: "Nova",
+          error_streak: 0,
+          role: "Researcher",
+          room_id: "Design",
+          state: "working",
+          updated_at: "2026-12-05T10:00:00Z",
+        },
+      ],
+      handoff_edges: [],
+      studio_lighting: "day",
+    },
+    { updatedAt: now },
+  );
+  client.setQueryData(
+    needsYouInboxQueryKey(tenantId),
+    {
+      counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+      decisions: [],
+      waiting: [],
+    },
+    { updatedAt: now },
+  );
+  // Seed a 20s-old stale empty room-activity cache before mount.
+  client.setQueryData(
+    tenantRoomActivityQueryKey(tenantId),
+    {
+      failed_room_ids: [],
+      failed_rooms: [],
+      running_room_ids: [],
+      running_tasks: [],
+    },
+    { updatedAt: now - 20_000 },
+  );
+
+  let loc!: ReturnType<typeof useLocation>;
+  function Harness() {
+    loc = useLocation();
+    return <LiveStudioPage />;
+  }
+  const app = render(
+    <QueryClientProvider client={client}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter
+          initialEntries={[
+            `/t/${tenantId}/studio?filter=today#tower?actor=a&room=Research`,
+          ]}
+        >
+          <Routes>
+            <Route path="/t/:tenantId/studio" element={<Harness />} />
+          </Routes>
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+  try {
+    await screen.findByTestId("agent-tower");
+    // Render 1 must NOT rewrite Research to Design while stale room-activity refetch is pending!
+    expect(loc.hash).toBe("#tower?actor=a&room=Research");
+    await act(async () => {
+      resolveActivity();
+    });
+    const card = await screen.findByTestId("tower-card");
+    expect(within(card).getByRole("heading")).toHaveTextContent("Nova");
+    expect(loc.hash).toBe("#tower?actor=a&room=Research");
+    expect(loc.search).toBe("?filter=today");
+  } finally {
+    app.unmount();
+    client.clear();
+  }
+});
+
+it("handles BrowserRouter remount Back/Forward, fresh untagged PUSH, same-key older-gen POP, and search preservation (P2-R5-06, P3-R5-02, P3-R5-03)", async () => {
+  const prevUrl = window.location.href;
+  const runtime = createTestTeamHubRuntime();
+  const tenantId = runtime.seed.tenant.id;
+  runtime.server
+    .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () => ({
+      agents: [
+        {
+          actor_id: "a",
+          avatar_key: "figure:polar_bear:BA4734",
+          compacting: false,
+          display_name: "Nova",
+          error_streak: 0,
+          role: "Researcher",
+          room_id: "Design",
+          state: "idle",
+          updated_at: "2026-12-05T10:00:00Z",
+        },
+        {
+          actor_id: "b",
+          avatar_key: "figure:band_04:698470",
+          compacting: false,
+          display_name: "Lyra",
+          error_streak: 0,
+          role: "Implementer",
+          room_id: "Research",
+          state: "idle",
+          updated_at: "2026-12-05T10:01:00Z",
+        },
+      ],
+      handoff_edges: [],
+      studio_lighting: "day",
+    }))
+    .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", () => ({
+      events: [],
+      generated_at: "2026-12-05T10:10:00Z",
+      redacted: true,
+      summary: {
+        active_duration_sec: 0,
+        approvals_pending: 0,
+        completed_count: 0,
+        errors_count: 0,
+        waiting_quota_count: 0,
+      },
+      window_hours: 12,
+    }));
+
+  const state = { workActive: true };
+  vi.spyOn(tower, "useTower").mockImplementation(
+    (_tenant, layout) =>
+      ({
+        building: plan(
+          {
+            people: [
+              { name: "Nova", id: "a", outfit: "codex" },
+              { name: "Lyra", id: "b", outfit: "claude" },
+            ],
+            rooms: [
+              { id: "Design", title: "Design", state: "idle", members: ["a"] },
+              {
+                id: "Research",
+                title: "Research",
+                state: "idle",
+                members: ["b"],
+              },
+            ],
+            signals: state.workActive
+              ? [{ actor: "a", room: "Design", state: "working", work: "wa" }]
+              : [],
+            home: "Home",
+          },
+          layout,
+        ),
+        inbox: { decisions: [] },
+        online: true,
+        quota: false,
+        routines: 0,
+        ready: true,
+        fresh: true,
+        snapshotActorIds: new Set(["a", "b"]),
+      }) as unknown as ReturnType<typeof tower.useTower>,
+  );
+
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  let nav!: ReturnType<typeof useNavigate>;
+  function Harness() {
+    nav = useNavigate();
+    return <LiveStudioPage />;
+  }
+  const renderBrowser = () =>
+    render(
+      <QueryClientProvider client={client}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <BrowserRouter>
+            <Routes>
+              <Route path="/t/:tenantId/studio" element={<Harness />} />
+            </Routes>
+          </BrowserRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+  window.history.replaceState(
+    null,
+    "",
+    `/t/${tenantId}/studio?filter=today#tower?actor=a&room=Design`,
+  );
+  let app = renderBrowser();
+  try {
+    // Entry 0: A/Design (wa)
+    expect(
+      within(await screen.findByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+    // Entry 1: B/Research
+    act(() => {
+      void nav(
+        `/t/${tenantId}/studio?filter=today#tower?actor=b&room=Research`,
+      );
+    });
+    expect(
+      within(await screen.findByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Lyra");
+    // Entry 2: A/Design (wa), then resolve wa -> invalidation generation = 1
+    act(() => {
+      void nav(`/t/${tenantId}/studio?filter=today#tower?actor=a&room=Design`);
+    });
+    expect(
+      within(await screen.findByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+    state.workActive = false;
+    app.rerender(
+      <QueryClientProvider client={client}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <BrowserRouter>
+            <Routes>
+              <Route path="/t/:tenantId/studio" element={<Harness />} />
+            </Routes>
+          </BrowserRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    // Manually reselect idle Nova (stamps studioGen=1 on Entry 2)
+    fireEvent.click(button("Nova"));
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+
+    // Repro 1: Unmount & remount with preserved BrowserRouter history, then Back twice -> older invalidated Entry 0 MUST NOT reopen!
+    app.unmount();
+    app = renderBrowser();
+    expect(
+      within(await screen.findByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+
+    // Back 1 -> Entry 1 (Lyra)
+    await act(async () => {
+      window.history.back();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(
+      within(await screen.findByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Lyra");
+
+    // Back 2 -> Entry 0 (older invalidated A/Design) -> MUST reject!
+    await act(async () => {
+      window.history.back();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    expect(window.location.hash).toBe("#tower");
+
+    // Forward -> Entry 1 (Lyra), Forward -> Entry 2 (valid reselected idle Nova, gen=1)
+    await act(async () => {
+      window.history.forward();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(
+      within(await screen.findByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Lyra");
+    await act(async () => {
+      window.history.forward();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(
+      within(await screen.findByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+
+    // Repro 2: Navigate to Lyra, then fresh untagged PUSH to `#tower?actor=a&room=Design` -> valid idle Nova OPENS!
+    act(() => {
+      void nav(
+        `/t/${tenantId}/studio?filter=today#tower?actor=b&room=Research`,
+      );
+    });
+    expect(
+      within(await screen.findByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Lyra");
+    act(() => {
+      void nav(`/t/${tenantId}/studio?filter=today#tower?actor=a&room=Design`);
+    });
+    expect(
+      within(await screen.findByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+
+    // Repro 3: Same-key/same-hash older-gen POP must re-evaluate and reject idle Nova!
+    const currentState = (window.history.state ?? {}) as Record<
+      string,
+      unknown
+    >;
+    await act(async () => {
+      window.history.replaceState(
+        { ...currentState, usr: { studioGen: 0 } },
+        "",
+        window.location.href,
+      );
+      window.dispatchEvent(
+        new PopStateEvent("popstate", { state: window.history.state }),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    expect(window.location.hash).toBe("#tower");
+
+    // P3-R5-02: Verify `?filter=today` is preserved on 3D -> 2D -> 3D and Canvas links.
+    expect(window.location.search).toBe("?filter=today");
+    expect(
+      screen.getByRole("link", { name: "Canvas" }).getAttribute("href"),
+    ).toBe(`/t/${tenantId}/studio?filter=today#canvas`);
+    fireEvent.click(screen.getByRole("link", { name: "2D" }));
+    await screen.findByTestId("live-studio-page");
+    expect(screen.getByRole("link", { name: /^3D/ }).getAttribute("href")).toBe(
+      `/t/${tenantId}/studio?filter=today#tower`,
+    );
+    expect(
+      screen.getByRole("link", { name: /Canvas/i }).getAttribute("href"),
+    ).toBe(`/t/${tenantId}/studio?filter=today#canvas`);
+
+    // P3-R5-02: WebGL fallback Back link preserves `?filter=today`.
+    app.unmount();
+    stage.fail = true;
+    window.history.replaceState(
+      null,
+      "",
+      `/t/${tenantId}/studio?filter=today#tower`,
+    );
+    app = renderBrowser();
+    await screen.findByTestId("agent-tower-webgl-fallback");
+    expect(
+      screen.getByRole("link", { name: "Open 2D Studio" }).getAttribute("href"),
+    ).toBe(`/t/${tenantId}/studio?filter=today`);
+  } finally {
+    app.unmount();
+    client.clear();
+    window.history.replaceState(null, "", prevUrl);
   }
 });

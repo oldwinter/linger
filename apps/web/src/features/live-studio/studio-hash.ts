@@ -114,6 +114,37 @@ function stationKey(actorId: string, roomId: string) {
   return `${actorId}\0${roomId}`;
 }
 
+interface TenantInvalidationState {
+  generation: number;
+  // Monotonic per-(actor, room) invalidation generations — NEVER wiped by later
+  // fresh reselections and NEVER wildcarded across unrelated rooms.
+  invalidatedGenByStation: Map<string, number>;
+}
+
+const tenantInvalidationState = new Map<string, TenantInvalidationState>();
+
+function getTenantInvalidationState(tenantId: string): TenantInvalidationState {
+  const key = tenantId || "__default__";
+  let state = tenantInvalidationState.get(key);
+  if (!state) {
+    state = { generation: 0, invalidatedGenByStation: new Map() };
+    tenantInvalidationState.set(key, state);
+  }
+  return state;
+}
+
+/**
+ * Clears session-scoped studio selection invalidation history (called on
+ * TeamHub cache clear / sign-out and between isolated tests).
+ */
+export function clearStudioSelectionHistory(tenantId?: string): void {
+  if (tenantId !== undefined) {
+    tenantInvalidationState.delete(tenantId || "__default__");
+  } else {
+    tenantInvalidationState.clear();
+  }
+}
+
 export interface StudioSelectionStore {
   get: () => StudioSelectionHandoff;
   set: (next: StudioSelectionHandoff) => void;
@@ -129,12 +160,16 @@ export interface StudioSelectionStore {
 
 export function createStudioSelectionStore(
   initial: StudioSelectionHandoff = {},
+  tenantId?: string,
 ): StudioSelectionStore {
   let current = normalizeStudioSelection(initial);
-  let generation = 0;
-  // Monotonic per-(actor, room) invalidation generations — NEVER wiped by later
-  // fresh reselections and NEVER wildcarded across unrelated rooms.
-  const invalidatedGenByStation = new Map<string, number>();
+  // When `tenantId` is provided, share invalidation generations across
+  // component unmount/remount within the same browser session while isolating
+  // tenants; otherwise keep an isolated store for standalone unit tests.
+  const invalidationState: TenantInvalidationState =
+    tenantId !== undefined
+      ? getTenantInvalidationState(tenantId)
+      : { generation: 0, invalidatedGenByStation: new Map() };
   const listeners = new Set<() => void>();
   return {
     get: () => current,
@@ -150,15 +185,20 @@ export function createStudioSelectionStore(
         listeners.delete(listener);
       };
     },
-    currentGen: () => generation,
+    currentGen: () => invalidationState.generation,
     markInvalidated(actorId, roomId) {
-      generation++;
-      invalidatedGenByStation.set(stationKey(actorId, roomId), generation);
-      return generation;
+      invalidationState.generation++;
+      invalidationState.invalidatedGenByStation.set(
+        stationKey(actorId, roomId),
+        invalidationState.generation,
+      );
+      return invalidationState.generation;
     },
     isEntryInvalidated(actorId, roomId, entryGen) {
       if (!roomId) return false;
-      const invGen = invalidatedGenByStation.get(stationKey(actorId, roomId));
+      const invGen = invalidationState.invalidatedGenByStation.get(
+        stationKey(actorId, roomId),
+      );
       return invGen !== undefined && entryGen < invGen;
     },
   };

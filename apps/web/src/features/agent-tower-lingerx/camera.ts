@@ -256,6 +256,7 @@ export class Camera {
   private scratchRight = new T.Vector3();
   private scratchUp = new T.Vector3();
   private scratchForward = new T.Vector3();
+  private scratchTestPan = new T.Vector3();
   private scratchFrame: FramingResult = {
     center: new T.Vector3(),
     size: 0,
@@ -277,6 +278,27 @@ export class Camera {
     x: 0,
     y: 0,
   }));
+  private clampCacheValid = false;
+  private clampCacheDetail = false;
+  private clampCachePersp = false;
+  private clampCacheYaw = 0;
+  private clampCachePitch = 0;
+  private clampCacheZoom = 0;
+  private clampCacheAspect = 0;
+  private clampCacheBaseSize = 0;
+  private clampCachePanX = 0;
+  private clampCachePanY = 0;
+  private clampCachePanZ = 0;
+  private clampCacheFcX = 0;
+  private clampCacheFcY = 0;
+  private clampCacheFcZ = 0;
+  private clampCacheMinX = 0;
+  private clampCacheMinY = 0;
+  private clampCacheMinZ = 0;
+  private clampCacheMaxX = 0;
+  private clampCacheMaxY = 0;
+  private clampCacheMaxZ = 0;
+  private clampEvalCount = 0;
   private baseSize = 0;
   private size = 0;
   private lastAspect = 1;
@@ -316,19 +338,22 @@ export class Camera {
   get panPosition(): Readonly<T.Vector3> {
     return this.panOffset;
   }
+  /** Number of non-cached pan visibility clamp evaluations performed. */
+  get panClampEvaluations(): number {
+    return this.clampEvalCount;
+  }
 
   /**
    * Compute orthonormal camera screen-right, screen-up, and eye-direction
-   * (from target toward camera) basis vectors from the target yaw & pitch so
-   * burst input calculations stay exact before the next render frame.
+   * (from target toward camera) basis vectors for an arbitrary `(yaw, pitch)`.
    */
-  private computeTargetAxes(
+  private computeAxes(
+    yaw: number,
+    pitch: number,
     right: T.Vector3,
     up: T.Vector3,
     forward?: T.Vector3,
   ) {
-    const yaw = this.detail?.yaw ?? this.desiredYaw;
-    const pitch = this.detail?.pitch ?? this.desiredPitch;
     const cosY = Math.cos(yaw),
       sinY = Math.sin(yaw);
     const cosP = Math.cos(pitch),
@@ -340,20 +365,30 @@ export class Camera {
     }
   }
 
+  private computeTargetAxes(
+    right: T.Vector3,
+    up: T.Vector3,
+    forward?: T.Vector3,
+  ) {
+    this.computeAxes(
+      this.detail?.yaw ?? this.desiredYaw,
+      this.detail?.pitch ?? this.desiredPitch,
+      right,
+      up,
+      forward,
+    );
+  }
+
   /**
-   * Test whether the continuous 2D convex silhouette of the conservative solid
-   * building box `[towerBoxMin, towerBoxMax]` (clipped to the near plane in
-   * perspective so behind-camera vertices never invert) intersects the central
-   * safe NDC viewport `[-0.80, +0.80]^2`.
-   *
-   * Because this tests full convex polygon intersection (including complete
-   * containment when zoomed tightly into a focused room), origin `(0, 0)` is
-   * guaranteed feasible and small pans / cursor-anchored zooms remain smooth
-   * and unclamped while extreme diagonal pans can never lose the building.
+   * Test whether the continuous 2D convex silhouette of `[towerBoxMin, towerBoxMax]`
+   * (clipped against the near plane in perspective so behind-camera vertices
+   * never invert) intersects the central safe NDC box `[-limit, +limit]^2`
+   * for a given camera target `(tx, ty, tz)` and orthonormal camera basis.
    */
-  private isTowerVisibleAtPan(
-    cu: number,
-    cv: number,
+  private isTowerVisibleAtTarget(
+    tx: number,
+    ty: number,
+    tz: number,
     right: T.Vector3,
     up: T.Vector3,
     forward: T.Vector3,
@@ -362,11 +397,8 @@ export class Camera {
     targetDist: number,
     tanHalfFov: number,
     aspect: number,
+    limit: number,
   ): boolean {
-    const fc = this.lastFrameCenter;
-    const tx = fc.x + cu * right.x + cv * up.x;
-    const ty = fc.y + cu * right.y + cv * up.y;
-    const tz = fc.z + cu * right.z + cv * up.z;
     const ex = tx + targetDist * forward.x;
     const ey = ty + targetDist * forward.y;
     const ez = tz + targetDist * forward.z;
@@ -437,9 +469,78 @@ export class Camera {
     return convexPolygonIntersectsBox(
       this.scratchHull,
       hullCount,
-      0.5,
+      limit,
       this.scratchClipA,
       this.scratchClipB,
+    );
+  }
+
+  private isTowerVisibleAtPan(
+    cu: number,
+    cv: number,
+    right: T.Vector3,
+    up: T.Vector3,
+    forward: T.Vector3,
+    halfW: number,
+    halfH: number,
+    targetDist: number,
+    tanHalfFov: number,
+    aspect: number,
+  ): boolean {
+    const fc = this.lastFrameCenter;
+    return this.isTowerVisibleAtTarget(
+      fc.x + cu * right.x + cv * up.x,
+      fc.y + cu * right.y + cv * up.y,
+      fc.z + cu * right.z + cv * up.z,
+      right,
+      up,
+      forward,
+      halfW,
+      halfH,
+      targetDist,
+      tanHalfFov,
+      aspect,
+      0.5,
+    );
+  }
+
+  private isTowerVisibleAtPose(
+    yaw: number,
+    pitch: number,
+    baseCenter: T.Vector3,
+    panOffset: T.Vector3,
+    size: number,
+    fov: number,
+    aspect: number,
+    limit: number,
+  ): boolean {
+    this.computeAxes(
+      yaw,
+      pitch,
+      this.scratchRight,
+      this.scratchUp,
+      this.scratchForward,
+    );
+    const safeAspect = Math.max(0.2, aspect);
+    const halfH = Math.max(1e-3, size) * 0.5;
+    const halfW = halfH * safeAspect;
+    const tanHalfFov = Math.tan(T.MathUtils.degToRad(fov / 2));
+    const dist = this.perspective
+      ? halfH / tanHalfFov
+      : Math.max(75, Math.max(1e-3, size));
+    return this.isTowerVisibleAtTarget(
+      baseCenter.x + panOffset.x,
+      baseCenter.y + panOffset.y,
+      baseCenter.z + panOffset.z,
+      this.scratchRight,
+      this.scratchUp,
+      this.scratchForward,
+      halfW,
+      halfH,
+      dist,
+      tanHalfFov,
+      safeAspect,
+      limit,
     );
   }
 
@@ -449,6 +550,35 @@ export class Camera {
    * projections across every orbit angle and zoom up to 4.5.
    */
   private clampPan() {
+    const isDetail = Boolean(this.detail);
+    const activeYaw = this.detail?.yaw ?? this.desiredYaw;
+    const activePitch = this.detail?.pitch ?? this.desiredPitch;
+    const activeZoom = this.detail?.zoom ?? this.zoom;
+    if (
+      this.clampCacheValid &&
+      this.clampCacheDetail === isDetail &&
+      this.clampCachePersp === this.perspective &&
+      this.clampCacheYaw === activeYaw &&
+      this.clampCachePitch === activePitch &&
+      this.clampCacheZoom === activeZoom &&
+      this.clampCacheAspect === this.lastAspect &&
+      this.clampCacheBaseSize === this.baseSize &&
+      this.clampCachePanX === this.desiredPan.x &&
+      this.clampCachePanY === this.desiredPan.y &&
+      this.clampCachePanZ === this.desiredPan.z &&
+      this.clampCacheFcX === this.lastFrameCenter.x &&
+      this.clampCacheFcY === this.lastFrameCenter.y &&
+      this.clampCacheFcZ === this.lastFrameCenter.z &&
+      this.clampCacheMinX === this.towerBoxMin.x &&
+      this.clampCacheMinY === this.towerBoxMin.y &&
+      this.clampCacheMinZ === this.towerBoxMin.z &&
+      this.clampCacheMaxX === this.towerBoxMax.x &&
+      this.clampCacheMaxY === this.towerBoxMax.y &&
+      this.clampCacheMaxZ === this.towerBoxMax.z
+    ) {
+      return;
+    }
+
     this.computeTargetAxes(
       this.scratchRight,
       this.scratchUp,
@@ -469,6 +599,7 @@ export class Camera {
         .copy(right)
         .multiplyScalar(curRight)
         .addScaledVector(up, curUp);
+      this.storeClampCache(isDetail, activeYaw, activePitch, activeZoom);
       return;
     }
 
@@ -476,9 +607,11 @@ export class Camera {
     let cv = this.desiredPan.dot(up);
     if (Math.abs(cu) <= 1e-9 && Math.abs(cv) <= 1e-9) {
       this.desiredPan.set(0, 0, 0);
+      this.storeClampCache(isDetail, activeYaw, activePitch, activeZoom);
       return;
     }
 
+    this.clampEvalCount++;
     const aspect = Math.max(0.2, this.lastAspect);
     const targetH =
       this.baseSize > 0
@@ -505,14 +638,46 @@ export class Camera {
         aspect,
       )
     ) {
+      let baseU = 0;
+      let baseV = 0;
+      const originFeasible = this.isTowerVisibleAtPan(
+        0,
+        0,
+        right,
+        up,
+        forward,
+        halfW,
+        halfH,
+        targetDist,
+        tanHalfFov,
+        aspect,
+      );
+      if (!originFeasible) {
+        // Explicit fallback when origin is infeasible: anchor binary search at
+        // the projected center of `[towerBoxMin, towerBoxMax]` rather than
+        // collapsing valid pans to 0 px.
+        const bx =
+          (this.towerBoxMin.x + this.towerBoxMax.x) * 0.5 -
+          this.lastFrameCenter.x;
+        const by =
+          (this.towerBoxMin.y + this.towerBoxMax.y) * 0.5 -
+          this.lastFrameCenter.y;
+        const bz =
+          (this.towerBoxMin.z + this.towerBoxMax.z) * 0.5 -
+          this.lastFrameCenter.z;
+        baseU = bx * right.x + by * right.y + bz * right.z;
+        baseV = bx * up.x + by * up.y + bz * up.z;
+      }
       let lo = 0;
       let hi = 1;
       for (let iter = 0; iter < 12; iter++) {
         const mid = (lo + hi) * 0.5;
+        const testU = baseU + (cu - baseU) * mid;
+        const testV = baseV + (cv - baseV) * mid;
         if (
           this.isTowerVisibleAtPan(
-            cu * mid,
-            cv * mid,
+            testU,
+            testV,
             right,
             up,
             forward,
@@ -528,11 +693,95 @@ export class Camera {
           hi = mid;
         }
       }
-      cu *= lo;
-      cv *= lo;
+      cu = baseU + (cu - baseU) * lo;
+      cv = baseV + (cv - baseV) * lo;
     }
 
     this.desiredPan.copy(right).multiplyScalar(cu).addScaledVector(up, cv);
+    this.storeClampCache(isDetail, activeYaw, activePitch, activeZoom);
+  }
+
+  private storeClampCache(
+    isDetail: boolean,
+    activeYaw: number,
+    activePitch: number,
+    activeZoom: number,
+  ) {
+    this.clampCacheValid = true;
+    this.clampCacheDetail = isDetail;
+    this.clampCachePersp = this.perspective;
+    this.clampCacheYaw = activeYaw;
+    this.clampCachePitch = activePitch;
+    this.clampCacheZoom = activeZoom;
+    this.clampCacheAspect = this.lastAspect;
+    this.clampCacheBaseSize = this.baseSize;
+    this.clampCachePanX = this.desiredPan.x;
+    this.clampCachePanY = this.desiredPan.y;
+    this.clampCachePanZ = this.desiredPan.z;
+    this.clampCacheFcX = this.lastFrameCenter.x;
+    this.clampCacheFcY = this.lastFrameCenter.y;
+    this.clampCacheFcZ = this.lastFrameCenter.z;
+    this.clampCacheMinX = this.towerBoxMin.x;
+    this.clampCacheMinY = this.towerBoxMin.y;
+    this.clampCacheMinZ = this.towerBoxMin.z;
+    this.clampCacheMaxX = this.towerBoxMax.x;
+    this.clampCacheMaxY = this.towerBoxMax.y;
+    this.clampCacheMaxZ = this.towerBoxMax.z;
+  }
+
+  private updateTowerBounds(plan: Plan, center: T.Vector3, detail?: Detail) {
+    const focusSuite = this.focus.room
+      ? plan.suites.find((s) => s.id === this.focus.room)
+      : undefined;
+    // Tight conservative core of actual solid geometry built by buildTower():
+    // - Overview: inset 88% of floor slab footprint, y from ground slab
+    //   elevation(0) to roof terrace slab elevation(plan.roof) (zero +4.4 bloat).
+    // - Focused floor/room: actual occupied suite footprint (including cropped
+    //   rear-wall Z slice on deep suites) and guaranteed to enclose `center`
+    //   within actual building bounds so origin (0, 0) is always feasible.
+    let boxMinX = focusSuite
+      ? focusSuite.x - focusSuite.width * 0.44
+      : -plan.width * 0.44;
+    let boxMaxX = focusSuite
+      ? focusSuite.x + focusSuite.width * 0.44
+      : plan.width * 0.44;
+    let boxMinY =
+      this.focus.floor === null ? elevation(0) : elevation(this.focus.floor);
+    let boxMaxY =
+      this.focus.floor === null
+        ? elevation(plan.roof)
+        : this.focus.floor < plan.roof
+          ? elevation(this.focus.floor) + 4.2
+          : elevation(this.focus.floor) + 2.0;
+    let boxMinZ = -plan.depth * 0.44;
+    let boxMaxZ = plan.depth * 0.44;
+    if (focusSuite?.slots.length && focusSuite.floor === this.focus.floor) {
+      const wall = -plan.depth * 0.5;
+      let front = wall;
+      for (const slot of focusSuite.slots) {
+        front = Math.max(front, slot.z);
+      }
+      if (plan.depth * 0.5 - front > 8.4) {
+        boxMinZ = wall;
+        boxMaxZ = Math.min(plan.depth * 0.5, front + 2.7);
+      }
+    }
+    if (!detail && this.focus.floor !== null) {
+      const pad = 0.5;
+      const worldHalfW = plan.width * 0.5;
+      const worldHalfD = plan.depth * 0.5;
+      boxMinX = Math.max(-worldHalfW, Math.min(boxMinX, center.x - pad));
+      boxMaxX = Math.min(worldHalfW, Math.max(boxMaxX, center.x + pad));
+      boxMinY = Math.max(elevation(0), Math.min(boxMinY, center.y - pad));
+      boxMaxY = Math.min(
+        elevation(plan.roof) + 4.2,
+        Math.max(boxMaxY, center.y + pad),
+      );
+      boxMinZ = Math.max(-worldHalfD, Math.min(boxMinZ, center.z - pad));
+      boxMaxZ = Math.min(worldHalfD, Math.max(boxMaxZ, center.z + pad));
+    }
+    this.towerBoxMin.set(boxMinX, boxMinY, boxMinZ);
+    this.towerBoxMax.set(boxMaxX, boxMaxY, boxMaxZ);
   }
 
   reset(focus: Focus) {
@@ -657,32 +906,6 @@ export class Camera {
     detail?: Detail,
   ) {
     this.lastAspect = aspect;
-    const focusSuite = this.focus.room
-      ? plan.suites.find((s) => s.id === this.focus.room)
-      : undefined;
-    // Tight conservative core of actual solid geometry built by buildTower():
-    // - Overview: inset 92% of floor slab footprint, y from ground slab
-    //   elevation(0) to roof terrace slab elevation(plan.roof) (zero +4.4 bloat).
-    // - Focused floor/room: suite/floor footprint, y from floor slab up through
-    //   solid wall/terrace height so framing center (elevation + 1.86) is inside.
-    const boxMinX = focusSuite
-      ? focusSuite.x - focusSuite.width * 0.44
-      : -plan.width * 0.44;
-    const boxMaxX = focusSuite
-      ? focusSuite.x + focusSuite.width * 0.44
-      : plan.width * 0.44;
-    const boxMinY =
-      this.focus.floor === null ? elevation(0) : elevation(this.focus.floor);
-    const boxMaxY =
-      this.focus.floor === null
-        ? elevation(plan.roof)
-        : this.focus.floor < plan.roof
-          ? elevation(this.focus.floor) + 4.2
-          : elevation(this.focus.floor) + 2.0;
-    const halfD = plan.depth * 0.44;
-    this.towerBoxMin.set(boxMinX, boxMinY, -halfD);
-    this.towerBoxMax.set(boxMaxX, boxMaxY, halfD);
-
     const k = !this.size || reduce ? 1 : 1 - Math.exp(-dt * 7);
     if (this.detail?.kind !== detail?.kind) {
       const desk = detail?.kind === "desk";
@@ -717,6 +940,7 @@ export class Camera {
     const { center, size, fov } = frame;
     this.lastFrameCenter.copy(center);
     this.baseSize = size;
+    this.updateTowerBounds(plan, center, detail);
     this.clampPan();
     // Apply the exact same single damping factor `k` to baseCenter, panOffset,
     // and frustum size so cursor-anchored wheel zoom stays pinned (<1px drift)
@@ -725,7 +949,6 @@ export class Camera {
     this.panOffset.lerp(this.desiredPan, k);
     const targetSize = size / (this.detail?.zoom ?? this.zoom);
     this.size += (targetSize - this.size) * k;
-    this.center.copy(this.baseCenter).add(this.panOffset);
     const targetCrop = detail ? 1 : 0;
     this.crop += (targetCrop - this.crop) * k;
 
@@ -745,9 +968,62 @@ export class Camera {
       this.size = targetSize;
       this.baseCenter.copy(center);
       this.panOffset.copy(this.desiredPan);
-      this.center.copy(center).add(this.desiredPan);
       this.crop = targetCrop;
+      this.cinema.fov = fov;
+    } else {
+      this.cinema.fov += (fov - this.cinema.fov) * k;
     }
+
+    // Guard interpolated animated poses (e.g. orbit reversal while panned at
+    // high zoom) so independently damped yaw/pitch and panOffset never swing
+    // the entire tower outside the viewport mid-flight, while leaving pure
+    // cursor-anchored zoom (stationary yaw, pitch, and baseCenter) untouched.
+    if (
+      !detail &&
+      !settled &&
+      this.panOffset.lengthSq() > 1e-12 &&
+      (Math.abs(targetYaw - this.yaw) > 1e-5 ||
+        Math.abs(targetPitch - this.pitch) > 1e-5 ||
+        this.baseCenter.distanceToSquared(center) > 1e-5)
+    ) {
+      if (
+        !this.isTowerVisibleAtPose(
+          this.yaw,
+          this.pitch,
+          this.baseCenter,
+          this.panOffset,
+          this.size,
+          this.cinema.fov,
+          aspect,
+          0.5,
+        )
+      ) {
+        let lo = 0;
+        let hi = 1;
+        for (let iter = 0; iter < 12; iter++) {
+          const mid = (lo + hi) * 0.5;
+          this.scratchTestPan.copy(this.panOffset).multiplyScalar(mid);
+          if (
+            this.isTowerVisibleAtPose(
+              this.yaw,
+              this.pitch,
+              this.baseCenter,
+              this.scratchTestPan,
+              this.size,
+              this.cinema.fov,
+              aspect,
+              0.5,
+            )
+          ) {
+            lo = mid;
+          } else {
+            hi = mid;
+          }
+        }
+        this.panOffset.multiplyScalar(lo);
+      }
+    }
+    this.center.copy(this.baseCenter).add(this.panOffset);
 
     const half = this.size / 2;
     this.ortho.top = half;
@@ -755,7 +1031,6 @@ export class Camera {
     this.ortho.left = -half * aspect;
     this.ortho.right = half * aspect;
     this.cinema.aspect = aspect;
-    this.cinema.fov += (fov - this.cinema.fov) * k;
     const distance = this.perspective
       ? half / Math.tan(T.MathUtils.degToRad(this.cinema.fov / 2))
       : Math.max(75, this.size);
