@@ -70,7 +70,13 @@ func (s *CommentService) Update(ctx context.Context, input UpdateInput) (Comment
 			return CommentResult{}, err
 		}
 	}
-	authority, err := lockAndConfirmCommentMutationAuthority(ctx, tx, queries, input.AccountID, input.CommentID)
+	candidateRoomID := ""
+	if input.CurrentContext != nil {
+		candidateRoomID = input.CurrentContext.ContextID
+	}
+	authority, err := lockAndConfirmCommentMutationAuthority(
+		ctx, tx, queries, input.AccountID, input.CommentID, candidateRoomID, false,
+	)
 	if err != nil {
 		return CommentResult{}, err
 	}
@@ -123,7 +129,9 @@ func (s *CommentService) Delete(ctx context.Context, input DeleteInput) (Comment
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
-	authority, err := lockAndConfirmCommentMutationAuthority(ctx, tx, queries, input.AccountID, input.CommentID)
+	authority, err := lockAndConfirmCommentMutationAuthority(
+		ctx, tx, queries, input.AccountID, input.CommentID, "", true,
+	)
 	if err != nil {
 		return CommentResult{}, err
 	}
@@ -149,22 +157,30 @@ func (s *CommentService) Delete(ctx context.Context, input DeleteInput) (Comment
 	return finishCommentMutation(ctx, tx, queries, authority.DocumentID, comment)
 }
 
-// lockAndConfirmCommentMutationAuthority acquires the canonical row locks on
-// the Thread and Comment, then re-reads mutation authority and active
-// Enterprise membership in separate READ COMMITTED statements so membership or
-// document-access changes committed while waiting on those row locks are
-// observed before writing.
+// lockAndConfirmCommentMutationAuthority acquires the canonical row locks
+// (Thread + Comment -> Room -> active Document KEY SHARE), then re-reads
+// mutation authority and active Enterprise membership in separate READ
+// COMMITTED statements so membership, Room, or Document changes committed
+// while waiting on any row lock are observed before writing.
 func lockAndConfirmCommentMutationAuthority(
 	ctx context.Context,
 	tx pgx.Tx,
 	queries *store.Queries,
-	accountID, commentID string,
+	accountID, commentID, roomID string,
+	useLegacyRoom bool,
 ) (store.GetRoomDocumentCommentMutationAuthorityRow, error) {
 	params := store.GetRoomDocumentCommentMutationAuthorityParams{
 		AccountID: accountID, CommentID: commentID,
 	}
 	locked, err := queries.GetRoomDocumentCommentMutationAuthority(ctx, params)
 	if err != nil {
+		return store.GetRoomDocumentCommentMutationAuthorityRow{}, err
+	}
+	lockRoomID := roomID
+	if useLegacyRoom {
+		lockRoomID = legacyRoomID(locked.RoomID)
+	}
+	if err := lockCommentScopeRows(ctx, tx, queries, locked.TenantID, lockRoomID, locked.DocumentID, true); err != nil {
 		return store.GetRoomDocumentCommentMutationAuthorityRow{}, err
 	}
 	confirmed, err := queries.GetRoomDocumentCommentMutationAuthority(ctx, params)

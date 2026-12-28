@@ -39,9 +39,7 @@ func (s *CommentService) setResolution(
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
-	authority, err := queries.GetRoomDocumentCommentResolutionAuthority(ctx, store.GetRoomDocumentCommentResolutionAuthorityParams{
-		AccountID: input.AccountID, ThreadID: input.ThreadID,
-	})
+	authority, err := lockAndConfirmCommentResolutionAuthority(ctx, tx, queries, input.AccountID, input.ThreadID)
 	if err != nil {
 		return Result{}, err
 	}
@@ -95,4 +93,41 @@ func (s *CommentService) setResolution(
 		return Result{}, err
 	}
 	return result, nil
+}
+
+// lockAndConfirmCommentResolutionAuthority acquires the canonical row locks
+// (Thread -> legacy Room -> active Document KEY SHARE), then re-reads
+// resolution authority and active Enterprise membership in independent READ
+// COMMITTED statements before writing.
+func lockAndConfirmCommentResolutionAuthority(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	accountID, threadID string,
+) (store.GetRoomDocumentCommentResolutionAuthorityRow, error) {
+	params := store.GetRoomDocumentCommentResolutionAuthorityParams{
+		AccountID: accountID, ThreadID: threadID,
+	}
+	locked, err := queries.GetRoomDocumentCommentResolutionAuthority(ctx, params)
+	if err != nil {
+		return store.GetRoomDocumentCommentResolutionAuthorityRow{}, err
+	}
+	if err := lockCommentScopeRows(ctx, tx, queries, locked.TenantID, legacyRoomID(locked.RoomID), locked.DocumentID, true); err != nil {
+		return store.GetRoomDocumentCommentResolutionAuthorityRow{}, err
+	}
+	confirmed, err := queries.GetRoomDocumentCommentResolutionAuthority(ctx, params)
+	if err != nil {
+		return store.GetRoomDocumentCommentResolutionAuthorityRow{}, err
+	}
+	if confirmed.ThreadID != locked.ThreadID ||
+		confirmed.DocumentID != locked.DocumentID ||
+		confirmed.TenantID != locked.TenantID ||
+		confirmed.RoomID != locked.RoomID ||
+		confirmed.ActorID != locked.ActorID {
+		return store.GetRoomDocumentCommentResolutionAuthorityRow{}, pgx.ErrNoRows
+	}
+	if err := requireActiveHumanEnterpriseMembership(ctx, tx, confirmed.TenantID, accountID, confirmed.ActorID); err != nil {
+		return store.GetRoomDocumentCommentResolutionAuthorityRow{}, err
+	}
+	return confirmed, nil
 }

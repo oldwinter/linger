@@ -217,9 +217,16 @@ func (s *CommentService) reply(
 	if err != nil {
 		return CommentResult{}, err
 	}
-	// Re-read reply authority in an independent READ COMMITTED statement once
-	// the Thread row lock is held so membership or document-access changes
-	// committed while waiting on FOR UPDATE OF thread are observed.
+	candidateRoomID := ""
+	if input.CurrentContext != nil {
+		candidateRoomID = input.CurrentContext.ContextID
+	}
+	if err := lockCommentScopeRows(ctx, tx, queries, lockedAuthority.TenantID, candidateRoomID, lockedAuthority.DocumentID, true); err != nil {
+		return CommentResult{}, err
+	}
+	// Re-read reply authority and active Enterprise membership in independent
+	// READ COMMITTED statements once Thread, Room, and Document row locks are
+	// held so changes committed while waiting on any row lock are observed.
 	authority, err := resolve(ctx, queries, input.ThreadID)
 	if err != nil {
 		return CommentResult{}, err

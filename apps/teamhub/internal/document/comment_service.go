@@ -170,10 +170,14 @@ func (s *CommentService) CreateThread(ctx context.Context, input CreateThreadInp
 	if err != nil {
 		return Result{}, err
 	}
-	// Acquire the canonical shared lock on the Document (and Version for
-	// version-anchored threads), then re-confirm anchor, Document authority,
-	// and active Enterprise membership in independent READ COMMITTED reads.
-	anchor, err := lockAndConfirmCreateAnchor(ctx, tx, queries, input)
+	// Acquire canonical row locks (Room -> active Document / Version) before
+	// final independent consistency re-reads and before any write or Document
+	// event advisory lock.
+	candidateRoomID := ""
+	if input.CurrentContext != nil {
+		candidateRoomID = input.CurrentContext.ContextID
+	}
+	anchor, err := lockAndConfirmCreateAnchor(ctx, tx, queries, preflight.TenantID, candidateRoomID, input)
 	if err != nil {
 		if errors.Is(err, ErrCommentInvalidInput) {
 			if _, authErr := confirmCreateAuthority(ctx, tx, queries, input.AccountID, preflight); authErr != nil {
@@ -215,31 +219,51 @@ func (s *CommentService) CreateThread(ctx context.Context, input CreateThreadInp
 	return result, nil
 }
 
+// lockCommentScopeRows acquires the Room sequence row lock (when roomID is
+// non-empty) and, when lockDocument is true, a FOR KEY SHARE lock on the active
+// Document row in canonical order (rooms -> documents -> Document event lock).
+// Holding KEY SHARE on documents before lock_document_event_scopes aligns with
+// Document lifecycle transitions (FOR UPDATE OF document -> document_events)
+// without blocking ordinary FOR NO KEY UPDATE document writers.
+func lockCommentScopeRows(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	tenantID, roomID, documentID string,
+	lockDocument bool,
+) error {
+	if roomID != "" {
+		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+			TenantID: tenantID, RoomIds: []string{roomID},
+		}); err != nil {
+			return err
+		}
+	}
+	if !lockDocument {
+		return nil
+	}
+	var lockedDocID string
+	return tx.QueryRow(ctx,
+		`SELECT id FROM documents WHERE id=$1 AND status='active' FOR KEY SHARE`,
+		documentID,
+	).Scan(&lockedDocID)
+}
+
 func lockAndConfirmCreateAnchor(
 	ctx context.Context,
 	tx pgx.Tx,
 	queries *store.Queries,
+	tenantID, roomID string,
 	input CreateThreadInput,
 ) (createAnchor, error) {
 	if input.Anchor != nil {
-		var lockedDocID string
-		if err := tx.QueryRow(ctx,
-			`SELECT id FROM documents WHERE id=$1 AND status='active' FOR SHARE`,
-			input.DocumentID,
-		).Scan(&lockedDocID); err != nil {
+		if err := lockCommentScopeRows(ctx, tx, queries, tenantID, roomID, input.DocumentID, true); err != nil {
 			return createAnchor{}, err
-		}
-		var confirmedDocID string
-		if err := tx.QueryRow(ctx,
-			`SELECT id FROM documents WHERE id=$1 AND status='active' FOR SHARE`,
-			input.DocumentID,
-		).Scan(&confirmedDocID); err != nil {
-			return createAnchor{}, err
-		}
-		if confirmedDocID != lockedDocID {
-			return createAnchor{}, pgx.ErrNoRows
 		}
 		return resolveCreateAnchor(ctx, queries, input)
+	}
+	if err := lockCommentScopeRows(ctx, tx, queries, tenantID, roomID, input.DocumentID, false); err != nil {
+		return createAnchor{}, err
 	}
 	locked, err := resolveCreateAnchor(ctx, queries, input)
 	if err != nil {
