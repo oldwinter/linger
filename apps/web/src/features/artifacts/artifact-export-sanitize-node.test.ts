@@ -372,5 +372,107 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
     expect(stripLingerPreviewScriptsFromMarkdown(eofScript)).not.toMatch(
       /<Script/iu,
     );
+
+    const bareEofSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg"><text>ok</text><foreignObject';
+    expect(sanitizeSvgForOfflineExport(bareEofSvg)).not.toMatch(
+      /foreignObject/iu,
+    );
+
+    const eofBase = '<base href="https://evil.example/"';
+    expect(stripLingerPreviewScriptsFromMarkdown(eofBase)).not.toContain(
+      "evil.example",
+    );
+    expect(stripLingerPreviewScriptsFromHtml(eofBase)).not.toContain(
+      "evil.example",
+    );
+
+    const eofMeta =
+      '<meta http-equiv="refresh" content="0;url=https://evil.example"';
+    expect(stripLingerPreviewScriptsFromMarkdown(eofMeta)).not.toContain(
+      "evil.example",
+    );
+    expect(stripLingerPreviewScriptsFromHtml(eofMeta)).not.toContain(
+      "evil.example",
+    );
+
+    const eofIframe = '<iframe src="javascript:alert(1)"';
+    expect(stripLingerPreviewScriptsFromMarkdown(eofIframe)).not.toMatch(
+      /<iframe/iu,
+    );
+    expect(stripLingerPreviewScriptsFromHtml(eofIframe)).not.toMatch(
+      /<iframe/iu,
+    );
+
+    const eofAsyncScript = '<script async src="https://evil.example/a.js"';
+    expect(stripLingerPreviewScriptsFromHtml(eofAsyncScript)).not.toMatch(
+      /<script/iu,
+    );
+  });
+
+  it("preserves comparisons, prose, and inline/fenced code spans containing forbidden tag names without closing > in node fallback", () => {
+    const sharedCases = [
+      "Use n<BASE when counting digits",
+      "Use n<BASE\nKeep this line",
+      "Use n <BASE\nKeep this line",
+      "Use n <BASE when counting digits",
+      "Use n<BASE so x=1",
+      "Check x<LINK and y<META and z<SET and k<STYLE and m<OBJECT and p<FORM",
+    ];
+    for (const input of sharedCases) {
+      expect(stripLingerPreviewScriptsFromMarkdown(input)).toBe(input);
+      expect(
+        buildOfflineMarkdownString({ content: input, kind: "markdown" }),
+      ).toBe(input);
+      expect(stripLingerPreviewScriptsFromHtml(input)).toBe(input);
+    }
+
+    const mdCodeCases = [
+      'Use `n<BASE` and `x<LINK` and `<base href="https://example.com"` in inline code',
+      'Use `<foreignObject width="10"` and `<script src="https://example.com/a.js"` in inline code',
+      '```\nUse n<BASE\n<script src="x"\n```',
+    ];
+    for (const input of mdCodeCases) {
+      expect(stripLingerPreviewScriptsFromMarkdown(input)).toBe(input);
+      expect(
+        buildOfflineMarkdownString({ content: input, kind: "markdown" }),
+      ).toBe(input);
+    }
+
+    const mixedLine =
+      'Use n<BASE and `<base href="https://example.com"` then <Script src="https://evil.example/a.js"';
+    const cleanMixed = stripLingerPreviewScriptsFromMarkdown(mixedLine);
+    expect(cleanMixed).toContain("Use n<BASE");
+    expect(cleanMixed).toContain('`<base href="https://example.com"`');
+    expect(cleanMixed).not.toMatch(/<Script/iu);
+    expect(cleanMixed).not.toContain("evil.example");
+
+    const smuggledTick =
+      '<a title="`" href="#ok">click</a> <Script src="https://evil.example/a.js" `';
+    const cleanSmuggled = stripLingerPreviewScriptsFromMarkdown(smuggledTick);
+    expect(cleanSmuggled).not.toMatch(/<Script/iu);
+    expect(cleanSmuggled).not.toContain("evil.example");
+
+    const compThenScript =
+      'Use n<BASE\n<Script src="https://evil.example/a.js"';
+    expect(stripLingerPreviewScriptsFromMarkdown(compThenScript)).toBe(
+      "Use n<BASE",
+    );
+
+    const unclosedTickWithEvil =
+      'Hello ` <script src="https://evil.example/a.js"';
+    const cleanUnclosedTick =
+      stripLingerPreviewScriptsFromMarkdown(unclosedTickWithEvil);
+    expect(cleanUnclosedTick).not.toMatch(/<script/iu);
+    expect(cleanUnclosedTick).not.toContain("evil.example");
+
+    const backtickInsideTagAttr =
+      '<img src="x" title="`" onerror=alert(1) data-y="`">';
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(backtickInsideTagAttr),
+    ).not.toContain("onerror");
+    expect(
+      stripLingerPreviewScriptsFromHtml(backtickInsideTagAttr),
+    ).not.toContain("onerror");
   });
 });
