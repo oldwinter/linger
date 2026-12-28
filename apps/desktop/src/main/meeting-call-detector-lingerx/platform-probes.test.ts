@@ -10,6 +10,7 @@ import { isMeetingAppExcluded, matchMeetingApp } from "./catalog.js";
 import {
   CallProbeAbortedError,
   CallProbeTimeoutError,
+  WINDOWS_CALL_PROBE_PS,
   createBoundedCommandRunner,
   createDefaultMeetingCallProbe,
   parseMacDndAssertions,
@@ -293,6 +294,174 @@ describe("pure OS metadata parsers", () => {
       dndActive: false,
       rawClientCount: 0,
     });
+  });
+
+  it("preserves dndActive on empty Windows apps arrays, handles BOM/multi-item/single-object payloads, and matches packaged UWP/MSIX & dotted names", () => {
+    // Empty apps with dndActive: true must preserve dndActive without false micActive.
+    expect(
+      parseWindowsCallProbeOutput(
+        JSON.stringify({ micActive: false, apps: [], dndActive: true }),
+      ),
+    ).toEqual({
+      micActive: false,
+      activeApps: [],
+      dndActive: true,
+      rawClientCount: 0,
+    });
+
+    // UTF-8 BOM + 1-item array for packaged New Teams (MSTeams_8wekyb3d8bbwe).
+    expect(
+      parseWindowsCallProbeOutput(
+        `\uFEFF${JSON.stringify({
+          micActive: true,
+          dndActive: false,
+          apps: [
+            {
+              name: "MSTeams",
+              bundleId: "MSTeams_8wekyb3d8bbwe",
+              executable:
+                "C:\\Program Files\\WindowsApps\\MSTeams_24295.605.3225.8804_x64__8wekyb3d8bbwe\\ms-teams.exe",
+              windowTitle: "Daily Standup | Microsoft Teams",
+            },
+          ],
+        })}`,
+      ),
+    ).toEqual({
+      micActive: true,
+      activeApps: [
+        {
+          id: "microsoft-teams",
+          name: "Microsoft Teams",
+          bundleId: "MSTeams_8wekyb3d8bbwe",
+          executable:
+            "C:\\Program Files\\WindowsApps\\MSTeams_24295.605.3225.8804_x64__8wekyb3d8bbwe\\ms-teams.exe",
+        },
+      ],
+      dndActive: false,
+      rawClientCount: 1,
+    });
+
+    // Single-object defensive unwrap for packaged Microsoft.Teams_8wekyb3d8bbwe (dotted name preserved).
+    expect(
+      parseWindowsCallProbeOutput(
+        JSON.stringify({
+          micActive: true,
+          dndActive: true,
+          apps: {
+            name: "Microsoft.Teams",
+            bundleId: "Microsoft.Teams_8wekyb3d8bbwe",
+            executable: "Microsoft.Teams_8wekyb3d8bbwe",
+            windowTitle: "",
+          },
+        }),
+      ),
+    ).toEqual({
+      micActive: true,
+      activeApps: [
+        {
+          id: "microsoft-teams",
+          name: "Microsoft Teams",
+          bundleId: "Microsoft.Teams_8wekyb3d8bbwe",
+          executable: "Microsoft.Teams_8wekyb3d8bbwe",
+        },
+      ],
+      dndActive: true,
+      rawClientCount: 1,
+    });
+
+    // Multi-item array with packaged Zoom Workplace, Store Slack, ms-teams, and an unrecognized dotted exe.
+    const multi = parseWindowsCallProbeOutput(
+      JSON.stringify({
+        micActive: true,
+        dndActive: false,
+        apps: [
+          {
+            name: "ZoomVideoCommunications.ZoomWorkplace",
+            bundleId: "ZoomVideoCommunications.ZoomWorkplace_abc123def4567",
+            executable:
+              "C:\\Program Files\\WindowsApps\\ZoomVideoCommunications.ZoomWorkplace_6.1_x64__abc123def4567\\Zoom.exe",
+            windowTitle: "Zoom Workplace",
+          },
+          {
+            name: "91750D7E.Slack",
+            bundleId: "91750D7E.Slack_8she8kybcnzg4",
+            executable: "91750D7E.Slack_8she8kybcnzg4",
+            windowTitle: "",
+          },
+          {
+            name: "my.call.app",
+            bundleId: "",
+            executable: "C:\\Program Files\\My.Call\\my.call.app.exe",
+            windowTitle: "My Call App",
+          },
+        ],
+      }),
+    );
+    expect(multi.micActive).toBe(true);
+    expect(multi.rawClientCount).toBe(3);
+    expect(multi.activeApps.map((a) => a.id)).toEqual(["zoom", "slack"]);
+
+    // Direct catalog checks for packaged MSIX/UWP and dotted app identifiers.
+    expect(
+      matchMeetingApp({
+        name: "Microsoft.Teams",
+        bundleId: "Microsoft.Teams_8wekyb3d8bbwe",
+      }),
+    ).toMatchObject({ id: "microsoft-teams", name: "Microsoft Teams" });
+    expect(
+      matchMeetingApp({
+        name: "MicrosoftTeams",
+        bundleId: "MicrosoftTeams_8wekyb3d8bbwe",
+      }),
+    ).toMatchObject({ id: "microsoft-teams", name: "Microsoft Teams" });
+    expect(matchMeetingApp({ name: "ms-teams" })).toMatchObject({
+      id: "microsoft-teams",
+      name: "Microsoft Teams",
+    });
+    expect(
+      matchMeetingApp({
+        name: "Zoom.Workplace",
+        executable: "C:\\Program Files\\Zoom\\Zoom.Workplace.exe",
+      }),
+    ).toMatchObject({ id: "zoom", name: "Zoom" });
+    expect(
+      matchMeetingApp({
+        name: "ZoomVideoCommunications.ZoomWorkplace",
+        bundleId: "ZoomVideoCommunications.ZoomWorkplace_abc123",
+      }),
+    ).toMatchObject({ id: "zoom", name: "Zoom" });
+    expect(matchMeetingApp({ bundleId: "com.slack.Slack" })).toMatchObject({
+      id: "slack",
+      name: "Slack",
+    });
+    expect(
+      matchMeetingApp({
+        name: "my.call.app",
+        executable: "C:\\Program Files\\My.Call\\my.call.app.exe",
+      }),
+    ).toBeNull();
+
+    // Exclusion matching also honors dotted & packaged aliases.
+    expect(
+      isMeetingAppExcluded(
+        {
+          id: "microsoft-teams",
+          name: "Microsoft Teams",
+          bundleId: "Microsoft.Teams_8wekyb3d8bbwe",
+        },
+        ["Microsoft.Teams"],
+      ),
+    ).toBe(true);
+    expect(
+      isMeetingAppExcluded(
+        {
+          id: "zoom",
+          name: "Zoom",
+          executable: "C:\\Program Files\\Zoom\\Zoom.Workplace.exe",
+        },
+        ["Zoom.Workplace"],
+      ),
+    ).toBe(true);
   });
 
   it("parses Linux pactl source-outputs (skipping corked/meter streams) and wpctl status", () => {
@@ -1023,5 +1192,342 @@ describe("bounded command runner hygiene and zero-audio-capture privacy", () => 
       CallProbeAbortedError,
     );
     await expect(probe.probe()).rejects.toBeInstanceOf(CallProbeAbortedError);
+  });
+});
+
+describe("Windows 11 PowerShell 5.1 probe script invariants and diagnostics (#2907)", () => {
+  it("keeps WINDOWS_CALL_PROBE_PS PowerShell 5.1-safe without @($list) in PSCustomObject, global ErrorAction silencing, PS 7 syntax, or Add-Type", () => {
+    // 1. Primary #2907 fix: materialize `$script:apps.ToArray()` into a plain array
+    // before constructing `[PSCustomObject]@{}` — NEVER pass `@($list)` or `$(...)`
+    // inside any `[PSCustomObject]@{}` literal (crashes PowerShell 5.1 with
+    // `System.ArgumentException: Argument types do not match`).
+    expect(WINDOWS_CALL_PROBE_PS).toContain(
+      "$appsArr = $script:apps.ToArray()",
+    );
+    expect(WINDOWS_CALL_PROBE_PS).toContain(
+      "[PSCustomObject]@{ micActive = ($appsArr.Length -gt 0); apps = $appsArr; dndActive = [bool]$dnd } | ConvertTo-Json -Compress -Depth 4",
+    );
+    expect(WINDOWS_CALL_PROBE_PS).not.toMatch(/\[PSCustomObject\]@\{[^}]*@\(/i);
+    expect(WINDOWS_CALL_PROBE_PS).not.toMatch(
+      /\[PSCustomObject\]@\{[^}]*\$\(/i,
+    );
+    expect(WINDOWS_CALL_PROBE_PS).not.toContain("@($script:apps)");
+
+    // 2. Targeted error handling only: NO global `$ErrorActionPreference = 'SilentlyContinue'`
+    // that swallows serialization crashes.
+    expect(WINDOWS_CALL_PROBE_PS).not.toMatch(
+      /\$ErrorActionPreference\s*=\s*['"]SilentlyContinue['"]/i,
+    );
+    expect(WINDOWS_CALL_PROBE_PS).toContain("-ErrorAction SilentlyContinue");
+    expect(WINDOWS_CALL_PROBE_PS).toContain("try {");
+    expect(WINDOWS_CALL_PROBE_PS).toContain("} catch {");
+
+    // 3. Secondary Defect A: NO bypass skipping live-process verification for packaged
+    // UWP/MSIX apps; must verify against `\WindowsApps\`, `AppModel\Repository\Packages`
+    // (`PackageRootFolder`), and normalized process-name fallback, filtering when empty.
+    expect(WINDOWS_CALL_PROBE_PS).not.toMatch(
+      /if\s*\(\s*\$nonPackaged\s+-and/i,
+    );
+    expect(WINDOWS_CALL_PROBE_PS).toContain("\\\\WindowsApps\\\\");
+    expect(WINDOWS_CALL_PROBE_PS).toContain("AppModel\\Repository\\Packages");
+    expect(WINDOWS_CALL_PROBE_PS).toContain("PackageRootFolder");
+    expect(WINDOWS_CALL_PROBE_PS).toContain(
+      "if ($matched.Count -eq 0) { continue }",
+    );
+
+    // 4. Secondary Defect B: NO blind `[System.IO.Path]::GetFileNameWithoutExtension`
+    // truncating dotted packaged identifiers; strips only executable extensions.
+    expect(WINDOWS_CALL_PROBE_PS).not.toContain("GetFileNameWithoutExtension");
+    expect(WINDOWS_CALL_PROBE_PS).toContain(
+      "(?i)\\.(exe|com|bat|cmd|msi|msix)$",
+    );
+
+    // 5. Strict PowerShell 5.1 + command-line safety: zero PS 7-only operators,
+    // zero `Add-Type`, zero slow `Get-AppxPackage`, zero double quotes, zero audio APIs.
+    expect(WINDOWS_CALL_PROBE_PS).not.toMatch(/\?\.(?![i])|\?\?|&&|\|\|/);
+    expect(WINDOWS_CALL_PROBE_PS).not.toMatch(/-AsHashtable\b/i);
+    expect(WINDOWS_CALL_PROBE_PS).not.toMatch(/\bAdd-Type\b/i);
+    expect(WINDOWS_CALL_PROBE_PS).not.toMatch(/\bGet-AppxPackage\b/i);
+    expect(WINDOWS_CALL_PROBE_PS).not.toContain('"');
+    expect(FORBIDDEN_AUDIO_CAPTURE_PATTERN.test(WINDOWS_CALL_PROBE_PS)).toBe(
+      false,
+    );
+    expect(WINDOWS_CALL_PROBE_PS.length).toBeLessThan(8_000);
+
+    // 6. Lexical sanity: balanced single quotes, braces, parentheses, and brackets
+    // outside single-quoted string literals.
+    let inSingleQuote = false;
+    let curlyDepth = 0;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    for (let i = 0; i < WINDOWS_CALL_PROBE_PS.length; i += 1) {
+      const ch = WINDOWS_CALL_PROBE_PS[i];
+      if (ch === "'") {
+        if (inSingleQuote && WINDOWS_CALL_PROBE_PS[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
+        inSingleQuote = !inSingleQuote;
+        continue;
+      }
+      if (inSingleQuote) continue;
+      if (ch === "{") curlyDepth += 1;
+      else if (ch === "}") curlyDepth -= 1;
+      else if (ch === "(") parenDepth += 1;
+      else if (ch === ")") parenDepth -= 1;
+      else if (ch === "[") bracketDepth += 1;
+      else if (ch === "]") bracketDepth -= 1;
+      expect(curlyDepth).toBeGreaterThanOrEqual(0);
+      expect(parenDepth).toBeGreaterThanOrEqual(0);
+      expect(bracketDepth).toBeGreaterThanOrEqual(0);
+    }
+    expect(inSingleQuote).toBe(false);
+    expect(curlyDepth).toBe(0);
+    expect(parenDepth).toBe(0);
+    expect(bracketDepth).toBe(0);
+  });
+
+  it("extracts dotted and packaged app names without truncation and matches WindowsApps package paths accurately", () => {
+    // Mirror the exact PowerShell stripping regex embedded in WINDOWS_CALL_PROBE_PS.
+    const extRegexMatch =
+      /\$cleanName\s*=\s*\$leaf\s*-replace\s*'\(\?i\)([^']+)'/u.exec(
+        WINDOWS_CALL_PROBE_PS,
+      );
+    expect(extRegexMatch).not.toBeNull();
+    const stripExecutableExt = new RegExp(extRegexMatch![1]!, "i");
+
+    const cleanNonPackaged = (rawKey: string): string => {
+      const exe = rawKey.replaceAll("#", "\\");
+      const leaf = exe.replace(/[/\\]+$/u, "").replace(/^.*[/\\]/u, "");
+      return leaf.replace(stripExecutableExt, "");
+    };
+    const cleanPackaged = (
+      rawKey: string,
+    ): { pkgName: string; pubId: string; cleanName: string } => {
+      const idx = rawKey.lastIndexOf("_");
+      const pkgName =
+        idx > 0 && idx < rawKey.length - 1 ? rawKey.slice(0, idx) : rawKey;
+      const pubId =
+        idx > 0 && idx < rawKey.length - 1 ? rawKey.slice(idx + 1) : "";
+      return {
+        pkgName,
+        pubId,
+        cleanName: pkgName.replace(stripExecutableExt, ""),
+      };
+    };
+
+    expect(
+      cleanNonPackaged("C:#Users#me#AppData#Local#Zoom#bin#Zoom.exe"),
+    ).toBe("Zoom");
+    expect(cleanNonPackaged("C:#Program Files#My.App#my.dotted.app.exe")).toBe(
+      "my.dotted.app",
+    );
+    expect(cleanNonPackaged("C:#Program Files#Zoom#Zoom.Workplace")).toBe(
+      "Zoom.Workplace",
+    );
+
+    expect(cleanPackaged("Microsoft.Teams_8wekyb3d8bbwe")).toEqual({
+      pkgName: "Microsoft.Teams",
+      pubId: "8wekyb3d8bbwe",
+      cleanName: "Microsoft.Teams",
+    });
+    expect(
+      cleanPackaged("ZoomVideoCommunications.ZoomWorkplace_abc123def4567"),
+    ).toEqual({
+      pkgName: "ZoomVideoCommunications.ZoomWorkplace",
+      pubId: "abc123def4567",
+      cleanName: "ZoomVideoCommunications.ZoomWorkplace",
+    });
+    expect(cleanPackaged("com.slack.Slack")).toEqual({
+      pkgName: "com.slack.Slack",
+      pubId: "",
+      cleanName: "com.slack.Slack",
+    });
+
+    // Verify WindowsApps path regex matches packaged binaries (even with renamed exe)
+    // and rejects lookalike prefix collisions.
+    const buildWinAppsRegex = (pkgName: string, pubId: string): RegExp => {
+      const esc = (value: string): string =>
+        value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+      return pubId
+        ? new RegExp(
+            `\\\\WindowsApps\\\\${esc(pkgName)}(?:_[^\\\\]*)?_${esc(pubId)}\\\\`,
+            "i",
+          )
+        : new RegExp(
+            `\\\\WindowsApps\\\\${esc(pkgName)}(?:_[^\\\\]*)?\\\\`,
+            "i",
+          );
+    };
+
+    const teamsRe = buildWinAppsRegex("MSTeams", "8wekyb3d8bbwe");
+    expect(
+      teamsRe.test(
+        "C:\\Program Files\\WindowsApps\\MSTeams_24295.605.3225.8804_x64__8wekyb3d8bbwe\\ms-teams.exe",
+      ),
+    ).toBe(true);
+    expect(
+      teamsRe.test(
+        "C:\\Program Files\\WindowsApps\\MSTeamsHelper_1.0_x64__8wekyb3d8bbwe\\helper.exe",
+      ),
+    ).toBe(false);
+    expect(
+      teamsRe.test(
+        "C:\\Program Files\\WindowsApps\\MSTeams_24295.605.3225.8804_x64__otherpub12345\\ms-teams.exe",
+      ),
+    ).toBe(false);
+  });
+
+  it("fails closed and logs deduplicated diagnostics on Windows probe non-zero exit, empty stdout, timeout, or invalid JSON", async () => {
+    const warnings: Array<{
+      readonly event: string;
+      readonly fields?: Record<string, unknown>;
+    }> = [];
+    const responses: Array<
+      | {
+          readonly type: "result";
+          readonly stdout: string;
+          readonly stderr: string;
+          readonly exitCode: number | null;
+        }
+      | { readonly type: "throw"; readonly error: Error }
+    > = [
+      // 1. Non-zero exit with stderr (e.g. PowerShell crash).
+      {
+        type: "result",
+        stdout: "",
+        stderr: "Argument types do not match\r\nAt line:1 char:1",
+        exitCode: 1,
+      },
+      // 2. Identical consecutive failure must be deduplicated (no log spam).
+      {
+        type: "result",
+        stdout: "",
+        stderr: "Argument types do not match\r\nAt line:1 char:1",
+        exitCode: 1,
+      },
+      // 3. Recovery poll succeeds cleanly.
+      {
+        type: "result",
+        stdout: JSON.stringify({ micActive: false, apps: [], dndActive: true }),
+        stderr: "",
+        exitCode: 0,
+      },
+      // 4. Empty stdout even with exitCode 0 fails closed and logs.
+      {
+        type: "result",
+        stdout: "   ",
+        stderr: "",
+        exitCode: 0,
+      },
+      // 5. Invalid JSON fails closed and logs snippet.
+      {
+        type: "result",
+        stdout: "not-json-output",
+        stderr: "warning text",
+        exitCode: 0,
+      },
+      // 6. Runner throws a timeout error -> fails closed and logs error message.
+      {
+        type: "throw",
+        error: new CallProbeTimeoutError("powershell.exe", 2_500),
+      },
+    ];
+
+    let idx = 0;
+    const mockRunner: BoundedCommandRunner = {
+      run: async () => {
+        const next = responses[idx];
+        idx += 1;
+        if (!next) {
+          return { stdout: "", stderr: "", exitCode: 1 };
+        }
+        if (next.type === "throw") {
+          throw next.error;
+        }
+        return {
+          stdout: next.stdout,
+          stderr: next.stderr,
+          exitCode: next.exitCode,
+        };
+      },
+      dispose: async () => undefined,
+    };
+
+    const probe = createDefaultMeetingCallProbe({
+      platform: "win32",
+      runner: mockRunner,
+      log: {
+        warn: (event, fields) => {
+          warnings.push({ event, ...(fields ? { fields } : {}) });
+        },
+      },
+    });
+
+    const failClosed = {
+      micActive: false,
+      activeApps: [],
+      dndActive: false,
+      rawClientCount: 0,
+    };
+
+    // Call 1: fails closed + logs once.
+    expect(await probe.probe()).toEqual(failClosed);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toEqual({
+      event: "meeting_call_detector.win32_probe_failed",
+      fields: {
+        exitCode: 1,
+        hasStdout: false,
+        stderr: "Argument types do not match At line:1 char:1",
+      },
+    });
+
+    // Call 2: same failure deduplicated.
+    expect(await probe.probe()).toEqual(failClosed);
+    expect(warnings).toHaveLength(1);
+
+    // Call 3: recovery preserves dndActive and resets deduplication.
+    expect(await probe.probe()).toEqual({
+      micActive: false,
+      activeApps: [],
+      dndActive: true,
+      rawClientCount: 0,
+    });
+    expect(warnings).toHaveLength(1);
+
+    // Call 4: empty stdout with exitCode 0 fails closed and logs.
+    expect(await probe.probe()).toEqual(failClosed);
+    expect(warnings).toHaveLength(2);
+    expect(warnings[1]).toEqual({
+      event: "meeting_call_detector.win32_probe_failed",
+      fields: {
+        exitCode: 0,
+        hasStdout: false,
+      },
+    });
+
+    // Call 5: invalid JSON fails closed and logs diagnostic snippet.
+    expect(await probe.probe()).toEqual(failClosed);
+    expect(warnings).toHaveLength(3);
+    expect(warnings[2]).toEqual({
+      event: "meeting_call_detector.win32_probe_invalid_json",
+      fields: {
+        stdoutSnippet: "not-json-output",
+        stderr: "warning text",
+      },
+    });
+
+    // Call 6: timeout error fails closed and logs error message.
+    expect(await probe.probe()).toEqual(failClosed);
+    expect(warnings).toHaveLength(4);
+    expect(warnings[3]).toEqual({
+      event: "meeting_call_detector.win32_probe_failed",
+      fields: {
+        exitCode: 1,
+        hasStdout: false,
+        error: 'Meeting call probe "powershell.exe" timed out after 2500ms.',
+      },
+    });
   });
 });
