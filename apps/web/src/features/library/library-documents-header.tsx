@@ -54,7 +54,7 @@ export function LibraryDocumentsHeader({
     <header className="workspace-files-heading">
       <h1>{t(m.title)}</h1>
       <div
-        className="flex max-w-full flex-wrap items-center justify-start gap-2 sm:ml-auto sm:justify-end max-sm:[&_.ui-button-large]:gap-1.5 max-sm:[&_.ui-button-large]:px-2.5"
+        className="flex max-w-full flex-wrap items-center justify-start gap-2 sm:ml-auto sm:justify-end max-sm:[&_.ui-button-large]:gap-1.5 max-sm:[&_.ui-button-large]:px-2"
         data-testid="library-documents-header-actions"
       >
         {storageHref ? (
