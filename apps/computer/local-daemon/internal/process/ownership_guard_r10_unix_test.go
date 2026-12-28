@@ -3,9 +3,13 @@
 package process
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
@@ -157,8 +161,12 @@ func TestR10P2A_PerPIDSIGKILLFreezesActualParentsAndRollsBackSIGCONT(t *testing.
 			},
 		}
 
-		if err := signalOwnedGroupWith(rootPID, syscall.SIGKILL, rootPID, procRoot.StartToken, true, tags, ops); err != nil {
-			t.Fatalf("expected clean SIGCONT rollback to succeed, got %v", err)
+		err := signalOwnedGroupWith(rootPID, syscall.SIGKILL, rootPID, procRoot.StartToken, true, tags, ops)
+		if !errors.Is(err, ErrCleanupUnconfirmed) || !errors.Is(err, errSignalDeliveryFailed) {
+			t.Fatalf("expected failed SIGKILL on live root to report ErrCleanupUnconfirmed + errSignalDeliveryFailed, got %v", err)
+		}
+		if errors.Is(err, errStoppedProcessResumeFailed) {
+			t.Fatalf("expected clean SIGCONT rollback not to report errStoppedProcessResumeFailed, got %v", err)
 		}
 		wantCont := sigEvent{pid: rootPID, sig: syscall.SIGCONT}
 		if !slices.Contains(events, wantCont) {
@@ -728,4 +736,256 @@ os._exit(0)
 			}
 		}
 	})
+}
+
+// TestR12F6_IncompleteSnapshotNilErrorVerifiesMissingSameGroupParentBeforeSIGKILL
+// verifies Codex R12 #5 (F6): an incomplete snapshot with err == nil must still
+// complete missing ancestor chains via inspectPID and refuse leaf SIGKILL when
+// an omitted live same-group parent cannot be verified and frozen, while leaving
+// SIGTERM's no-freeze path unchanged.
+func TestR12F6_IncompleteSnapshotNilErrorVerifiesMissingSameGroupParentBeforeSIGKILL(t *testing.T) {
+	root := lineageProcessInfo{PID: 601, PPID: 1, PGID: 601, StartToken: "r", Name: "root", Env: map[string]string{}}
+	mid := lineageProcessInfo{PID: 603, PPID: 601, PGID: 601, StartToken: "m", Name: "middle", Env: map[string]string{}}
+	leaf := lineageProcessInfo{PID: 604, PPID: 603, PGID: 601, StartToken: "l", Name: "leaf", Env: map[string]string{}}
+	full := map[int]lineageProcessInfo{601: root, 603: mid, 604: leaf}
+
+	t.Run("SIGKILL_aborts_before_leaf_kill_when_middle_parent_omitted", func(t *testing.T) {
+		var events []string
+		ops := groupSignalOps{
+			selfPID: 500,
+			snapshotStatus: func() (lineageSnapshotResult, error) {
+				return lineageSnapshotResult{incomplete: true, processes: []lineageProcessInfo{root, leaf}}, nil
+			},
+			inspectPID:              func(pid int) (lineageProcessInfo, bool) { p, ok := full[pid]; return p, ok },
+			snapshotRegistryWith:    func(f func([]TrackedLineageEntry)) { f(nil) },
+			activeOps:               func() map[string]bool { return nil },
+			isProtectedResident:     func(int, string, []int) bool { return false },
+			liveResidentPIDs:        func() []int { return nil },
+			freezeParentsForSIGKILL: true,
+			killGroup:               func(int, syscall.Signal) error { t.Fatal("unexpected group signal"); return nil },
+			killPID: func(pid int, s syscall.Signal) error {
+				events = append(events, fmt.Sprintf("%d:%d", pid, s))
+				return nil
+			},
+		}
+		err := signalOwnedGroupWith(601, syscall.SIGKILL, 601, "r", false, LineageTags{}, ops)
+		if !errors.Is(err, ErrCleanupUnconfirmed) || !errors.Is(err, errParentFreezeFailed) {
+			t.Fatalf("expected ErrCleanupUnconfirmed + errParentFreezeFailed, got %v (signals=%v)", err, events)
+		}
+		if len(events) != 0 {
+			t.Fatalf("expected zero signals before freezing missing middle parent, got %v", events)
+		}
+	})
+
+	t.Run("SIGTERM_preserves_no_freeze_behavior_on_incomplete_snapshot", func(t *testing.T) {
+		var signals []syscall.Signal
+		ops := groupSignalOps{
+			selfPID: 500,
+			snapshotStatus: func() (lineageSnapshotResult, error) {
+				return lineageSnapshotResult{incomplete: true, processes: []lineageProcessInfo{root, leaf}}, nil
+			},
+			inspectPID:              func(pid int) (lineageProcessInfo, bool) { p, ok := full[pid]; return p, ok },
+			snapshotRegistryWith:    func(f func([]TrackedLineageEntry)) { f(nil) },
+			activeOps:               func() map[string]bool { return nil },
+			isProtectedResident:     func(int, string, []int) bool { return false },
+			liveResidentPIDs:        func() []int { return nil },
+			freezeParentsForSIGKILL: true,
+			killGroup:               func(int, syscall.Signal) error { t.Fatal("unexpected group signal"); return nil },
+			killPID: func(_ int, s syscall.Signal) error {
+				signals = append(signals, s)
+				return nil
+			},
+		}
+		if err := signalOwnedGroupWith(601, syscall.SIGTERM, 601, "r", false, LineageTags{}, ops); err != nil {
+			t.Fatalf("SIGTERM on incomplete snapshot failed: %v", err)
+		}
+		for _, s := range signals {
+			if s == syscall.SIGSTOP {
+				t.Fatalf("SIGTERM must not send SIGSTOP, got %v", signals)
+			}
+		}
+	})
+
+	t.Run("SIGKILL_live_root_failure_vs_exited_root", func(t *testing.T) {
+		liveOps := groupSignalOps{
+			selfPID: 500,
+			snapshotStatus: func() (lineageSnapshotResult, error) {
+				return lineageSnapshotResult{incomplete: true, processes: []lineageProcessInfo{root}}, nil
+			},
+			inspectPID:              func(pid int) (lineageProcessInfo, bool) { return root, pid == 601 },
+			probe:                   func(int, string) ProcessProbeStatus { return ProbeAlive },
+			snapshotRegistryWith:    func(f func([]TrackedLineageEntry)) { f(nil) },
+			activeOps:               func() map[string]bool { return nil },
+			isProtectedResident:     func(int, string, []int) bool { return false },
+			liveResidentPIDs:        func() []int { return nil },
+			freezeParentsForSIGKILL: true,
+			killGroup:               func(int, syscall.Signal) error { t.Fatal("unexpected group signal"); return nil },
+			signalAtomic:            func(int, string, syscall.Signal, func(func() bool) bool) bool { return false },
+		}
+		err := signalOwnedGroupWith(601, syscall.SIGKILL, 601, "r", false, LineageTags{}, liveOps)
+		if !errors.Is(err, ErrCleanupUnconfirmed) || !errors.Is(err, errSignalDeliveryFailed) {
+			t.Fatalf("expected live root SIGKILL failure to return ErrCleanupUnconfirmed + errSignalDeliveryFailed, got %v", err)
+		}
+
+		exitedOps := liveOps
+		exitedOps.inspectPID = func(int) (lineageProcessInfo, bool) { return lineageProcessInfo{}, false }
+		exitedOps.probe = func(int, string) ProcessProbeStatus { return ProbeExited }
+		if err := signalOwnedGroupWith(601, syscall.SIGKILL, 601, "r", false, LineageTags{}, exitedOps); err != nil {
+			t.Fatalf("expected confirmed exited root to return nil, got %v", err)
+		}
+	})
+}
+
+// TestR12F7_TimedOutRunAndCombinedOutputAreBoundedAndRaceFreeWithLiveOutput
+// verifies Codex R12 #2 (F7-A) and #6 (F7-B):
+//  1. Single ignoring root with incomplete snapshot and rejected per-PID SIGKILL
+//     returns bounded with ErrCleanupUnconfirmed in both plain Command and
+//     CommandContext modes.
+//  2. Continuous child stdout output during timed-out CombinedOutput and Run
+//     with caller-owned bytes.Buffer is 100% race-free under -race, restores
+//     cmd.Stdout/cmd.Stderr, and releases ownership once unblocked.
+func TestR12F7_TimedOutRunAndCombinedOutputAreBoundedAndRaceFreeWithLiveOutput(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not found")
+	}
+
+	for _, mode := range []string{"plain_bound", "context_bound", "combined_output", "run_caller_buffer"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			ready := filepath.Join(dir, "ready")
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+
+			var block atomic.Bool
+			block.Store(true)
+			groupSignalOpsMu.Lock()
+			prev := groupSignalOpsOverride
+			groupSignalOpsOverride = func() groupSignalOps {
+				ops := defaultGroupSignalOps()
+				oldSnap := ops.snapshotStatus
+				ops.snapshotStatus = func() (lineageSnapshotResult, error) {
+					r, e := oldSnap()
+					r.incomplete = true
+					return r, e
+				}
+				orig := ops.signalAtomic
+				ops.signalAtomic = func(pid int, token string, sig syscall.Signal, critical func(func() bool) bool) bool {
+					if block.Load() && (sig == syscall.SIGKILL || sig == syscall.SIGSTOP) {
+						return false
+					}
+					return orig(pid, token, sig, critical)
+				}
+				return ops
+			}
+			groupSignalOpsMu.Unlock()
+			t.Cleanup(func() {
+				block.Store(false)
+				groupSignalOpsMu.Lock()
+				groupSignalOpsOverride = prev
+				groupSignalOpsMu.Unlock()
+			})
+
+			script := `
+import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if sys.argv[2] in ('combined_output', 'run_caller_buffer') and os.fork() == 0:
+    time.sleep(5)
+    os._exit(0)
+open(sys.argv[1], 'w').close()
+for _ in range(500):
+    os.write(1, b'x' * 64)
+    time.sleep(0.01)
+`
+			cmd := exec.Command(py, "-c", script, ready, mode)
+			budget := 100 * time.Millisecond
+			if mode == "context_bound" {
+				cmd = exec.CommandContext(ctx, py, "-c", script, ready, mode)
+				budget = 5 * time.Second
+			}
+
+			var callerBuf bytes.Buffer
+			if mode == "run_caller_buffer" {
+				cmd.Stdout = &callerBuf
+				cmd.Stderr = &callerBuf
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				switch mode {
+				case "combined_output":
+					out, runErr := CombinedOutput(ctx, cmd, budget)
+					_ = len(out)
+					done <- runErr
+				case "run_caller_buffer":
+					runErr := Run(ctx, cmd, budget)
+					// Immediately read caller-owned bytes.Buffer while child is
+					// still writing continuously; must be 100% race-free.
+					_ = len(callerBuf.Bytes())
+					_ = callerBuf.String()
+					done <- runErr
+				default:
+					done <- Run(ctx, cmd, budget)
+				}
+			}()
+
+			var rootPID int
+			for range 2000 {
+				if _, statErr := os.Stat(ready); statErr == nil {
+					if v, ok := launches.Load(cmd); ok {
+						l := v.(*ownership)
+						l.mu.Lock()
+						rootPID = l.lineageRootPID
+						l.mu.Unlock()
+						if rootPID > 1 {
+							break
+						}
+					}
+				}
+				time.Sleep(time.Millisecond)
+			}
+			var cleanupOnce sync.Once
+			unblock := func() {
+				cleanupOnce.Do(func() {
+					block.Store(false)
+					if rootPID > 1 {
+						_ = syscall.Kill(-rootPID, syscall.SIGKILL)
+					}
+				})
+			}
+			defer unblock()
+			if rootPID <= 1 {
+				cancel()
+				<-done
+				t.Fatal("command never started")
+			}
+
+			cancel()
+			select {
+			case runErr := <-done:
+				if !errors.Is(runErr, ErrCleanupUnconfirmed) {
+					t.Fatalf("mode=%s: expected ErrCleanupUnconfirmed, got %v", mode, runErr)
+				}
+				if mode == "run_caller_buffer" && (cmd.Stdout != &callerBuf || cmd.Stderr != &callerBuf) {
+					t.Fatalf("mode=%s: expected cmd.Stdout/cmd.Stderr restored to caller buffer", mode)
+				}
+				// Keep live child writing briefly after Run/CombinedOutput
+				// returned so -race would catch any unsynchronized write.
+				time.Sleep(40 * time.Millisecond)
+				unblock()
+			case <-time.After(1800 * time.Millisecond):
+				unblock()
+				<-done
+				t.Fatalf("mode=%s: Run/CombinedOutput did not return bounded", mode)
+			}
+
+			for range 500 {
+				if _, still := launches.Load(cmd); !still {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatalf("mode=%s: retained ownership lease never released after unblock", mode)
+		})
+	}
 }

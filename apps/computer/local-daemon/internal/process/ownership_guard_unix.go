@@ -949,6 +949,14 @@ func signalOwnedGroupWith(
 	// Shared or unverified PGID: strictly forbid -pgid group signaling and
 	// deliver signals per-PID leaves-first (bottom-up, with rootPID strictly
 	// last) with atomic pre-signal revalidation + parent freeze on SIGKILL.
+	// On an incomplete snapshot (even with err == nil), complete missing
+	// ancestor edges via inspectPID and refuse leaf SIGKILL if any live
+	// same-group parent cannot be verified and frozen first.
+	if snapResult.incomplete && sig == syscall.SIGKILL && ops.freezeParentsForSIGKILL {
+		if completeAndVerifyParentTreeForSIGKILL(pgid, rootPID, eligible, byPID, ops) {
+			return fmt.Errorf("%w: %w (unverifiable parent tree on incomplete snapshot)", ErrCleanupUnconfirmed, errParentFreezeFailed)
+		}
+	}
 	return deliverPerPIDOrderedSignals(
 		eligible,
 		byPID,
@@ -1074,9 +1082,74 @@ func deliverPerPIDOrderedSignals(
 		}
 		if signalOwnedPID(p.PID, p.StartToken, sig, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops) {
 			killed[p.PID] = true
+			continue
+		}
+		if sig == syscall.SIGKILL && isVerifiedRootProcess(p, rootPID, rootStartToken) {
+			rootExited := false
+			if cur, curOK := ops.inspectPID(p.PID); curOK {
+				if cur.StartToken != p.StartToken {
+					rootExited = true
+				}
+			} else if ops.probe(p.PID, p.StartToken) == ProbeExited {
+				rootExited = true
+			}
+			if !rootExited {
+				retErr = errors.Join(retErr, fmt.Errorf("%w: %w (pid %d)", ErrCleanupUnconfirmed, errSignalDeliveryFailed, p.PID))
+			}
 		}
 	}
-	return nil
+	return retErr
+}
+
+// completeAndVerifyParentTreeForSIGKILL completes missing ancestor chains for
+// eligible targets via ops.inspectPID so deliverPerPIDOrderedSignals sees real
+// parent->child edges even when the initial snapshot was incomplete or failed.
+// It returns true if a live same-group parent is missing from eligible (and
+// therefore would remain unfrozen) or cannot be inspected above a non-root
+// descendant.
+func completeAndVerifyParentTreeForSIGKILL(
+	pgid int,
+	rootPID int,
+	eligible []lineageProcessInfo,
+	byPID map[int]lineageProcessInfo,
+	ops groupSignalOps,
+) bool {
+	eligibleSet := make(map[int]bool, len(eligible))
+	for _, p := range eligible {
+		eligibleSet[p.PID] = true
+	}
+	unverifiedTree := false
+	for _, p := range eligible {
+		seen := make(map[int]bool, 8)
+		cur := p
+		for steps := 0; steps < 128; steps++ {
+			if cur.PPID <= 1 || cur.PPID == cur.PID || seen[cur.PPID] {
+				break
+			}
+			seen[cur.PPID] = true
+			anc, exists := byPID[cur.PPID]
+			if !exists {
+				inspected, ok := ops.inspectPID(cur.PPID)
+				if !ok {
+					// Cannot verify whether a live unfrozen parent exists in
+					// this PGID above non-root candidate p.
+					if p.PID != rootPID {
+						unverifiedTree = true
+					}
+					break
+				}
+				anc = inspected
+				byPID[anc.PID] = anc
+			}
+			if anc.PGID == pgid && !eligibleSet[anc.PID] {
+				// Found a live parent in this PGID that is NOT in our
+				// freezeable eligible set: killing p would wake anc unfrozen.
+				unverifiedTree = true
+			}
+			cur = anc
+		}
+	}
+	return unverifiedTree
 }
 
 func signalUnverifiedGroupPerPID(
@@ -1129,7 +1202,6 @@ func signalUnverifiedGroupPerPID(
 		return nil
 	}
 	eligible := make([]lineageProcessInfo, 0, len(candidates))
-	eligibleSet := make(map[int]bool, len(candidates))
 	byPID := make(map[int]lineageProcessInfo, len(candidates)*2)
 	for pid, expectedStartToken := range candidates {
 		if expectedStartToken == "" {
@@ -1143,7 +1215,6 @@ func signalUnverifiedGroupPerPID(
 			continue
 		}
 		eligible = append(eligible, live)
-		eligibleSet[live.PID] = true
 		byPID[live.PID] = live
 	}
 	if len(eligible) == 0 {
@@ -1151,37 +1222,7 @@ func signalUnverifiedGroupPerPID(
 	}
 	// Populate ancestor chains for all verified fallback candidates so
 	// deliverPerPIDOrderedSignals computes real parent->child edges and ordering.
-	unverifiedTree := false
-	for _, p := range eligible {
-		seen := make(map[int]bool, 8)
-		cur := p
-		for steps := 0; steps < 128; steps++ {
-			if cur.PPID <= 1 || cur.PPID == cur.PID || seen[cur.PPID] {
-				break
-			}
-			seen[cur.PPID] = true
-			anc, exists := byPID[cur.PPID]
-			if !exists {
-				inspected, ok := ops.inspectPID(cur.PPID)
-				if !ok {
-					// Cannot verify whether a live unfrozen parent exists in
-					// this PGID above non-root candidate p.
-					if p.PID != rootPID {
-						unverifiedTree = true
-					}
-					break
-				}
-				anc = inspected
-				byPID[anc.PID] = anc
-			}
-			if anc.PGID == pgid && !eligibleSet[anc.PID] {
-				// Found a live parent in this PGID that is NOT in our pinned
-				// freezeable candidate set: killing p would wake anc unfrozen.
-				unverifiedTree = true
-			}
-			cur = anc
-		}
-	}
+	unverifiedTree := completeAndVerifyParentTreeForSIGKILL(pgid, rootPID, eligible, byPID, ops)
 	if sig == syscall.SIGKILL && ops.freezeParentsForSIGKILL && unverifiedTree {
 		return fmt.Errorf("%w: %w (unverifiable parent tree on enumeration error)", ErrCleanupUnconfirmed, errParentFreezeFailed)
 	}

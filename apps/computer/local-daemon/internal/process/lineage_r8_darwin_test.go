@@ -110,6 +110,7 @@ time.sleep(0.12)
 
 				w := sharedDarwinWatcher
 				watched := false
+				watchedChildPID := 0
 				for range 1500 {
 					if raw, readErr := os.ReadFile(filepath.Join(dir, "watched")); readErr == nil {
 						pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
@@ -117,6 +118,7 @@ time.sleep(0.12)
 						watched = w.byPID[pid] != nil
 						w.mu.Unlock()
 						if watched {
+							watchedChildPID = pid
 							break
 						}
 					}
@@ -127,6 +129,15 @@ time.sleep(0.12)
 					<-done
 					t.Fatalf("trial %d: child a was never attached", trial)
 				}
+				var launchGuard *launchGuardState
+				if v, ok := launches.Load(cmd); ok {
+					lease := v.(*ownership)
+					lease.mu.Lock()
+					launchGuard = lease.lineageGuard
+					lease.mu.Unlock()
+				}
+				admittedBeforeGo := false
+				eligibleBeforeGo := false
 
 				if tc.mode == "split-escape" {
 					w.syncBarrier(newLaunchGuardState())
@@ -153,6 +164,17 @@ time.sleep(0.12)
 					w.syncBarrier(newLaunchGuardState())
 					w.onBeforeHandleEvents.Store(nil)
 				} else {
+					// Wait for exitSampleLoop to finish initial Step 5
+					// admission of child a so this schedule exercises the
+					// admitted benign path cleanly (the unadmitted delayed
+					// schedule is covered separately below).
+					w.syncExitSampler(time.Second)
+					w.exitSamplesMu.Lock()
+					if m := w.exitWatchMeta[watchedChildPID]; m != nil {
+						admittedBeforeGo = true
+						eligibleBeforeGo = m.proofEligible
+					}
+					w.exitSamplesMu.Unlock()
 					var once sync.Once
 					hook := func() {
 						once.Do(func() {
@@ -181,11 +203,75 @@ time.sleep(0.12)
 						t.Fatalf("trial %d (%s): silent escape! expected ErrCleanupUnconfirmed, got %v", trial, tc.name, runErr)
 					}
 				} else if runErr != nil {
-					t.Fatalf("trial %d (%s): unexpected false positive: %v", trial, tc.name, runErr)
+					var gap any
+					if launchGuard != nil {
+						gap = launchGuard.gapReason.Load()
+					}
+					t.Fatalf("trial %d (%s): unexpected false positive: %v (gap=%v admitted=%v eligible=%v)",
+						trial, tc.name, runErr, gap, admittedBeforeGo, eligibleBeforeGo)
 				}
 			}
 		})
 	}
+
+	// Deliberately delayed-admission control: when exitSampleLoop has not
+	// admitted child a before the benign reap + sibling fork occur under a
+	// 60ms main-loop stall, Run must fail closed with ErrCleanupUnconfirmed.
+	t.Run("benign_coalesced_delayed_admission_fails_closed", func(t *testing.T) {
+		old := sharedDarwinWatcher
+		w, resume := setupIsolatedDarwinWatcherForR9Test(t)
+		sharedDarwinWatcher = w
+		defer func() { sharedDarwinWatcher = old }()
+		defer closeDarwinWatcherForTest(w)()
+		defer resume()
+
+		dir := t.TempDir()
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, py, "-c", script, dir, "benign-coalesced", "0")
+		cmd.Env = r6EnvSlice("r8-p1-1-delayed-admit")
+
+		done := make(chan error, 1)
+		go func() {
+			done <- Run(ctx, cmd, 250*time.Millisecond)
+		}()
+
+		watched := false
+		for range 1500 {
+			if raw, readErr := os.ReadFile(filepath.Join(dir, "watched")); readErr == nil {
+				pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+				w.mu.Lock()
+				watched = w.byPID[pid] != nil
+				w.mu.Unlock()
+				if watched {
+					break
+				}
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if !watched {
+			cancel()
+			<-done
+			t.Fatal("child a was never attached")
+		}
+
+		var once sync.Once
+		hook := func() {
+			once.Do(func() {
+				_ = os.WriteFile(filepath.Join(dir, "go"), nil, 0o600)
+				time.Sleep(60 * time.Millisecond)
+				resume()
+			})
+		}
+		w.onBeforeHandleEvents.Store(&hook)
+		w.syncBarrier(newLaunchGuardState())
+		w.onBeforeHandleEvents.Store(nil)
+
+		runErr := <-done
+		if !errors.Is(runErr, ErrCleanupUnconfirmed) {
+			t.Fatalf("delayed admission schedule: expected fail-closed ErrCleanupUnconfirmed, got %v", runErr)
+		}
+	})
 }
 
 // TestR8P2_1_ReservedGateEnvStrippedOnUntrackedCredentialInheritedAndGated

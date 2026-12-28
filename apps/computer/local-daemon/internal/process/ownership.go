@@ -8,8 +8,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -107,7 +109,111 @@ var launches sync.Map // *exec.Cmd -> *ownership
 var (
 	errStoppedProcessResumeFailed = errors.New("failed to resume stopped process with SIGCONT")
 	errParentFreezeFailed         = errors.New("failed to freeze parent process before per-PID SIGKILL")
+	errSignalDeliveryFailed       = errors.New("failed to deliver SIGKILL to live owned process")
 )
+
+// lockedOutputBuffer is a concurrency-safe io.Writer for CombinedOutput. It
+// deliberately does not embed bytes.Buffer so io.Copy cannot bypass mu via an
+// unsynchronized ReadFrom while a timed-out background wait finishes draining.
+type lockedOutputBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedOutputBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedOutputBuffer) bytesSnapshot() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.buf.Len() == 0 {
+		return nil
+	}
+	out := make([]byte, b.buf.Len())
+	copy(out, b.buf.Bytes())
+	return out
+}
+
+// detachableWriter wraps a caller-supplied non-*os.File io.Writer so that if
+// Run returns on post-kill timeout while os/exec's copy goroutine is still
+// draining a live child pipe, detach() synchronizes with any in-flight Write
+// and stops forwarding bytes to the caller's writer before Run returns.
+type detachableWriter struct {
+	mu       sync.Mutex
+	dst      io.Writer
+	detached bool
+}
+
+func (w *detachableWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.detached || w.dst == nil {
+		return len(p), nil
+	}
+	return w.dst.Write(p)
+}
+
+func (w *detachableWriter) detach() {
+	w.mu.Lock()
+	w.detached = true
+	w.dst = nil
+	w.mu.Unlock()
+}
+
+func sameWriter(a, b io.Writer) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
+}
+
+func wrapDetachableOutputWriters(cmd *exec.Cmd) (detach func(), restore func()) {
+	if cmd == nil {
+		return func() {}, func() {}
+	}
+	origStdout, origStderr := cmd.Stdout, cmd.Stderr
+	var wrapped []*detachableWriter
+
+	wrap := func(w io.Writer) io.Writer {
+		if w == nil {
+			return nil
+		}
+		if _, isFile := w.(*os.File); isFile {
+			return w
+		}
+		dw := &detachableWriter{dst: w}
+		wrapped = append(wrapped, dw)
+		return dw
+	}
+
+	if sameWriter(origStdout, origStderr) {
+		if shared := wrap(origStdout); shared != origStdout {
+			cmd.Stdout = shared
+			cmd.Stderr = shared
+		}
+	} else {
+		cmd.Stdout = wrap(origStdout)
+		cmd.Stderr = wrap(origStderr)
+	}
+
+	detach = func() {
+		for _, dw := range wrapped {
+			dw.detach()
+		}
+	}
+	restore = func() {
+		cmd.Stdout = origStdout
+		cmd.Stderr = origStderr
+	}
+	return detach, restore
+}
 
 // Prepare establishes process attributes before Start. It allocates no handles.
 func Prepare(cmd *exec.Cmd) { prepareScriptLauncher(cmd); preparePlatform(cmd) }
@@ -577,9 +683,16 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 			return err
 		}
 	}
+	detachWriters, restoreWriters := wrapDetachableOutputWriters(cmd)
 	if err := start(ctx, cmd, options); err != nil {
+		detachWriters()
+		restoreWriters()
 		return err
 	}
+	defer func() {
+		detachWriters()
+		restoreWriters()
+	}()
 	var lease *ownership
 	var tracked bool
 	if v, ok := launches.Load(cmd); ok {
@@ -616,31 +729,34 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 			graceWait = max(pipeBudget, 200*time.Millisecond)
 		}
 		grace := time.NewTimer(graceWait)
-		select {
-		case <-finished:
-			mergeCancelErr()
-		case <-grace.C:
+		rootFinished := false
+	graceLoop:
+		for {
+			select {
+			case <-finished:
+				mergeCancelErr()
+				rootFinished = true
+				break graceLoop
+			case <-cancelDone:
+				mergeCancelErr()
+				if stopErr != nil {
+					break graceLoop
+				}
+			case <-grace.C:
+				break graceLoop
+			}
+		}
+		grace.Stop()
+		if !rootFinished {
 			if err := Signal(cmd, syscall.SIGKILL); err != nil && !errors.Is(err, os.ErrProcessDone) {
 				stopErr = errors.Join(stopErr, err)
 			}
 			mergeCancelErr()
-			// Wait for cmd.Wait() to finish while also observing any concurrent
-			// cmd.Cancel() error (for example when cmd.Cancel froze root and
-			// killed children before grace.C saw a single-process group and
-			// cmd.Cancel's deferred SIGCONT rollback error arrives shortly
-			// afterward). Once stopErr != nil, bound post-SIGKILL wait so a
-			// permanently stopped root can never hang Run indefinitely.
-			var postWait *time.Timer
-			var postWaitC <-chan time.Time
-			armPostWait := func() {
-				if postWait == nil {
-					postWait = time.NewTimer(250 * time.Millisecond)
-					postWaitC = postWait.C
-				}
-			}
-			if stopErr != nil {
-				armPostWait()
-			}
+			// Always arm a bounded post-SIGKILL timer so an unkillable or
+			// permanently stopped root (even when per-PID signaling returned
+			// nil or a concurrent cmd.Cancel error arrives later) can never
+			// hang Run indefinitely.
+			postWait := time.NewTimer(250 * time.Millisecond)
 		waitLoop:
 			for {
 				select {
@@ -649,20 +765,14 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 					break waitLoop
 				case <-cancelDone:
 					mergeCancelErr()
-					if stopErr != nil {
-						armPostWait()
-					}
-				case <-postWaitC:
+				case <-postWait.C:
 					mergeCancelErr()
 					rootWaitTimedOut = true
 					break waitLoop
 				}
 			}
-			if postWait != nil {
-				postWait.Stop()
-			}
+			postWait.Stop()
 		}
-		grace.Stop()
 		result = context.Cause(ctx)
 	}
 	cleanupBudget := 5 * time.Second
@@ -680,7 +790,9 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 			cleanupBudget = waitCap
 		}
 	}
-	if rootWaitTimedOut || errors.Is(stopErr, errStoppedProcessResumeFailed) {
+	if rootWaitTimedOut ||
+		errors.Is(stopErr, errStoppedProcessResumeFailed) ||
+		errors.Is(stopErr, errSignalDeliveryFailed) {
 		if cleanupBudget > 250*time.Millisecond {
 			cleanupBudget = 250 * time.Millisecond
 		}
@@ -741,9 +853,17 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 		}
 	}
 	mergeCancelErr()
+	if rootWaitTimedOut {
+		select {
+		case <-finished:
+			rootWaitTimedOut = false
+		default:
+		}
+	}
 	unresolvedStop := rootWaitTimedOut ||
 		errors.Is(stopErr, errStoppedProcessResumeFailed) ||
-		errors.Is(stopErr, errParentFreezeFailed)
+		errors.Is(stopErr, errParentFreezeFailed) ||
+		errors.Is(stopErr, errSignalDeliveryFailed)
 	if !unresolvedStop && !barrierTimedOut && groupEmpty && lineageRemaining == 0 {
 		hasGap := tracked && lease != nil && lease.lineageGuard.hasObservationGap()
 		Release(cmd)
@@ -807,8 +927,8 @@ func CombinedOutput(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration
 	if cmd.Stdout != nil || cmd.Stderr != nil {
 		return nil, errors.New("combined output requires unset stdout and stderr")
 	}
-	var output bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &output, &output
+	output := &lockedOutputBuffer{}
+	cmd.Stdout, cmd.Stderr = output, output
 	err := Run(ctx, cmd, pipeBudget)
-	return output.Bytes(), err
+	return output.bytesSnapshot(), err
 }
