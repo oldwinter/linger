@@ -233,6 +233,107 @@ func TestWindowsPinParentsBlocksAncestorRenameAndDelete(t *testing.T) {
 	}
 }
 
+func TestWindowsProtectFileAndStagingHandlesOmitShareDelete(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "credential.json")
+	if err := WriteFile(target, []byte("initial"), true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ProtectFile opens without FILE_SHARE_DELETE so neither os.Rename nor
+	// ReplaceFileContext can swap or unlink the file during DACL mutation.
+	stagedForProtect := filepath.Join(root, ".credential.protect.tmp")
+	if err := WriteFile(stagedForProtect, []byte("swap-during-protect"), true); err != nil {
+		t.Fatal(err)
+	}
+	origProtectOpen := openProtectHandle
+	t.Cleanup(func() { openProtectHandle = origProtectOpen })
+	protectChecked := false
+	openProtectHandle = func(path string, access, disposition uint32, sa *windows.SecurityAttributes) (*os.File, error) {
+		f, err := origProtectOpen(path, access, disposition, sa)
+		if err != nil {
+			return nil, err
+		}
+		protectChecked = true
+		if renameErr := os.Rename(path, path+".hijacked"); renameErr == nil {
+			_ = f.Close()
+			t.Fatalf("ProtectFile handle allowed concurrent os.Rename on %s", path)
+		}
+		if replaceErr := replaceFilePOSIX(stagedForProtect, path); replaceErr == nil {
+			_ = f.Close()
+			t.Fatalf("ProtectFile handle allowed concurrent POSIX replace on %s", path)
+		}
+		return f, nil
+	}
+	if err := ProtectFile(target); err != nil {
+		t.Fatalf("ProtectFile(%s): %v", target, err)
+	}
+	if !protectChecked {
+		t.Fatal("ProtectFile did not invoke openProtectHandle")
+	}
+	_ = os.Remove(stagedForProtect)
+
+	// 2. Exclusive staging temp handles opened by openWrite omit FILE_SHARE_DELETE.
+	stagingTmp := filepath.Join(root, ".staging.exclusive.tmp")
+	stagedFile, err := openWrite(stagingTmp, true)
+	if err != nil {
+		t.Fatalf("openWrite(exclusive): %v", err)
+	}
+	if _, err := stagedFile.Write([]byte("published")); err != nil {
+		_ = stagedFile.Close()
+		t.Fatalf("write stagedFile: %v", err)
+	}
+	if err := os.Rename(stagingTmp, stagingTmp+".hijacked"); err == nil {
+		_ = stagedFile.Close()
+		t.Fatal("exclusive openWrite staging handle allowed concurrent os.Rename")
+	}
+	if err := os.Remove(stagingTmp); err == nil {
+		_ = stagedFile.Close()
+		t.Fatal("exclusive openWrite staging handle allowed concurrent os.Remove")
+	}
+	if err := stagedFile.Close(); err != nil {
+		t.Fatalf("close stagedFile: %v", err)
+	}
+
+	// 3. replaceFilePOSIX opens the staging source without FILE_SHARE_DELETE so
+	// no concurrent actor can unlink or swap the staging source before rename,
+	// while the rename itself still succeeds over an open OpenRead handle.
+	reader, err := OpenRead(target, true)
+	if err != nil {
+		t.Fatalf("OpenRead(%s): %v", target, err)
+	}
+	defer reader.Close()
+
+	origSetInfo := setFileRenameInfoEx
+	t.Cleanup(func() { setFileRenameInfoEx = origSetInfo })
+	sourcePinnedChecked := false
+	setFileRenameInfoEx = func(handle windows.Handle, class uint32, buf *byte, bufLen uint32) error {
+		sourcePinnedChecked = true
+		if renameErr := os.Rename(stagingTmp, stagingTmp+".hijacked"); renameErr == nil {
+			t.Fatalf("replaceFilePOSIX source handle allowed concurrent os.Rename on %s", stagingTmp)
+		}
+		if removeErr := os.Remove(stagingTmp); removeErr == nil {
+			t.Fatalf("replaceFilePOSIX source handle allowed concurrent os.Remove on %s", stagingTmp)
+		}
+		return origSetInfo(handle, class, buf, bufLen)
+	}
+	if err := ReplaceFileContext(context.Background(), stagingTmp, target); err != nil {
+		t.Fatalf("ReplaceFileContext while OpenRead held: %v", err)
+	}
+	if !sourcePinnedChecked {
+		t.Fatal("replaceFilePOSIX did not invoke setFileRenameInfoEx")
+	}
+
+	oldData, err := io.ReadAll(reader)
+	if err != nil || string(oldData) != "initial" {
+		t.Fatalf("held OpenRead returned (%q, %v), want (\"initial\", nil)", string(oldData), err)
+	}
+	newData, err := ReadFile(target, 0)
+	if err != nil || string(newData) != "published" {
+		t.Fatalf("ReadFile after replace returned (%q, %v), want (\"published\", nil)", string(newData), err)
+	}
+}
+
 func TestWindowsFileRenameInfoExLayoutAndFallback(t *testing.T) {
 	ptrSize := unsafe.Sizeof(uintptr(0))
 	if got := unsafe.Offsetof(fileRenameInfo{}.Flags); got != 0 {

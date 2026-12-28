@@ -19,7 +19,8 @@ import (
 const shareReadWrite = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE
 
 var (
-	openReadHandle     = openFileHandle
+	openReadHandle     = openReadFileHandle
+	openProtectHandle  = openHandle
 	validateFileHandle = validateHandle
 	openReadRetryDelay = []time.Duration{
 		5 * time.Millisecond,
@@ -159,18 +160,20 @@ func openHandleWithShare(path string, access, shareMode, disposition uint32, sa 
 	return os.NewFile(uintptr(handle), path), nil
 }
 
-// openHandle opens a private directory or exclusive staging file without
-// FILE_SHARE_DELETE so it remains pinned against concurrent rename or unlink
-// while open.
+// openHandle opens a private directory, DACL-mutation target, or write/staging
+// file without FILE_SHARE_DELETE so it remains pinned against concurrent rename
+// or unlink while open.
 func openHandle(path string, access, disposition uint32, sa *windows.SecurityAttributes) (*os.File, error) {
 	return openHandleWithShare(path, access, shareReadWrite, disposition, sa)
 }
 
-// openFileHandle opens an existing regular file with FILE_SHARE_DELETE under
-// pinned non-delete-shared ancestor directories so concurrent POSIX atomic
-// replacements (FileRenameInfoEx) can unlink and replace the directory entry
-// without failing with ERROR_ACCESS_DENIED while readers hold open handles.
-func openFileHandle(path string, access, disposition uint32, sa *windows.SecurityAttributes) (*os.File, error) {
+// openReadFileHandle opens an existing regular file for read-only inspection or
+// reading with FILE_SHARE_DELETE under pinned non-delete-shared ancestor
+// directories so concurrent POSIX atomic replacements (FileRenameInfoEx) can
+// unlink and replace the directory entry without failing with
+// ERROR_ACCESS_DENIED while readers hold open handles. Write and DACL-mutation
+// callers must use openHandle (without FILE_SHARE_DELETE).
+func openReadFileHandle(path string, access, disposition uint32, sa *windows.SecurityAttributes) (*os.File, error) {
 	return openHandleWithShare(path, access, shareAll, disposition, sa)
 }
 
@@ -572,7 +575,7 @@ func ProtectDirectory(path string) error {
 // and files owned by another user are refused without modification.
 func ProtectFile(path string) error {
 	for attempt := 0; ; attempt++ {
-		file, err := openFileHandle(path, windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC, windows.OPEN_EXISTING, nil)
+		file, err := openProtectHandle(path, windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC, windows.OPEN_EXISTING, nil)
 		if err != nil {
 			return err
 		}

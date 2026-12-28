@@ -130,10 +130,14 @@ func replaceFilePOSIX(source, destination string) error {
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
 	}
+	// Open the staging source without FILE_SHARE_DELETE so no concurrent actor
+	// can unlink or swap it before rename; dwShareMode only restricts other
+	// handles and still allows SetFileInformationByHandle on this DELETE handle
+	// while permitting immediate FILE_SHARE_READ opens once renamed.
 	handle, err := windows.CreateFile(
 		srcPtr,
 		windows.DELETE|windows.SYNCHRONIZE,
-		shareAll,
+		shareReadWrite,
 		nil,
 		windows.OPEN_EXISTING,
 		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS,
