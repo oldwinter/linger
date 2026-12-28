@@ -40,6 +40,7 @@ export function CliActionDecisionView({
   expiringMinutes,
   hideTechnicalActionCode = false,
   presentation,
+  requesterKind = "agent",
   requesterName,
   view,
 }: {
@@ -48,6 +49,8 @@ export function CliActionDecisionView({
   /** Hides raw technical `action_code` from the default summary view. */
   hideTechnicalActionCode?: boolean;
   presentation: CliActionPresentation;
+  /** Distinguishes human-initiated confirmation modals from Agent requests. */
+  requesterKind?: "agent" | "human";
   requesterName: string;
   view: CliActionConfirmationView;
 }) {
@@ -131,8 +134,13 @@ export function CliActionDecisionView({
         data-testid="cli-action-frozen-section"
       >
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-app-muted">
-          <span className="[overflow-wrap:anywhere]">
-            {t(m.requestedBy, { name: requesterName })}
+          <span
+            className="[overflow-wrap:anywhere]"
+            data-testid="cli-action-requester"
+          >
+            {t(requesterKind === "human" ? m.requestedByHuman : m.requestedBy, {
+              name: requesterName,
+            })}
           </span>
           {!simplifyApprovalCards && !hideTechnicalActionCode ? (
             <span className="font-mono text-[11px] text-app-muted">

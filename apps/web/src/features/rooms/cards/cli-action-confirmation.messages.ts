@@ -13,6 +13,7 @@ export const cliActionCardsMessages = defineMessages("cliActionCards", {
   badgeCannotBeUndone: "Cannot be undone",
   badgeSystemChange: "System change",
   requestedBy: "Requested by {name}",
+  requestedByHuman: "Requested by {name}",
   sectionChange: "Change",
   sectionImpact: "Impact",
   commandPreviewToggle: "Command preview",

@@ -823,10 +823,64 @@ describe("McpToolsBaselineReviewSection", () => {
         await screen.findByTestId("mcp-baseline-selected-loading"),
       ).toBeVisible();
       expect(screen.queryByTestId("mcp-baseline-selected-healthy")).toBeNull();
+      expect(
+        screen.getByTestId("mcp-tools-baseline-review-section").textContent,
+      ).not.toMatch(/stay paused|changed since/i);
       resolveCompA();
       expect(
         await screen.findByTestId("mcp-baseline-selected-healthy"),
       ).toBeVisible();
+      // Healthy Computer A MUST NOT display contradictory "tools paused / changed" section subtitle!
+      const healthySectionEn =
+        screen.getByTestId("mcp-tools-baseline-review-section").textContent ??
+        "";
+      expect(healthySectionEn).not.toMatch(/stay paused|changed since/i);
+      cleanup();
+    }
+
+    // Branch 1b: zh-CN healthy Computer A selected while Computer B has drift -> zero contradictory paused subtitle!
+    {
+      await setLanguage("zh-CN");
+      const runtime = createTestTeamHubRuntime();
+      registerComputers(runtime, [
+        makeComputer("comp_a", "Office Mac", "online"),
+        makeComputer("comp_b", "Lab Linux", "online"),
+      ]);
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+        ({ params }) =>
+          params.computerId === "comp_a"
+            ? {
+                computer_id: "comp_a",
+                online: true,
+                fail_closed: false,
+                approved: [],
+                pending: [],
+              }
+            : makeDriftedB(),
+      );
+
+      renderSection(runtime, { queryComputerId: "comp_a" });
+      expect(
+        await screen.findByTestId("mcp-baseline-selected-healthy"),
+      ).toBeVisible();
+      const healthySectionZh =
+        screen.getByTestId("mcp-tools-baseline-review-section").textContent ??
+        "";
+      expect(healthySectionZh).toContain(
+        zhCN.mcpToolsBaseline.selectedComputerHealthy.replace(
+          "{computer}",
+          "Office Mac",
+        ),
+      );
+      expect(healthySectionZh).not.toContain(
+        zhCN.mcpToolsBaseline.sectionDescription.replace(
+          "{computer}",
+          "Office Mac",
+        ),
+      );
+      await setLanguage("en");
       cleanup();
     }
 
@@ -858,6 +912,9 @@ describe("McpToolsBaselineReviewSection", () => {
         await screen.findByTestId("mcp-baseline-selected-unsupported"),
       ).toBeVisible();
       expect(screen.queryByTestId("mcp-baseline-selected-healthy")).toBeNull();
+      expect(
+        screen.getByTestId("mcp-tools-baseline-review-section").textContent,
+      ).not.toMatch(/stay paused|changed since/i);
       cleanup();
     }
 
@@ -888,6 +945,166 @@ describe("McpToolsBaselineReviewSection", () => {
         await screen.findByTestId("mcp-baseline-selected-offline"),
       ).toBeVisible();
       expect(screen.queryByTestId("mcp-baseline-selected-healthy")).toBeNull();
+      expect(
+        screen.getByTestId("mcp-tools-baseline-review-section").textContent,
+      ).not.toMatch(/stay paused|changed since/i);
+    }
+  });
+
+  it("prunes stale notices on first auto-refresh returning pending=[] across 409, state_conflict, and unknown terminal status (zero dead shell)", async () => {
+    const makePendingView = () => ({
+      computer_id: "comp_local_1",
+      online: true,
+      fail_closed: false,
+      approved: [],
+      pending: [
+        {
+          server_key: SERVER_KEY,
+          server_id: "github",
+          display_name: "GitHub",
+          transport: "streamable_http",
+          endpoint_fingerprint: DIGEST_A,
+          baseline_digest: DIGEST_A,
+          pending_digest: DIGEST_A,
+          reason: "baseline_drift",
+          rejected: false,
+          observed_at: "2026-12-28T06:00:00Z",
+          diff: {
+            added: [
+              {
+                name: "run_shell",
+                risk_level: "high",
+                risk_reasons: ["exec_shell"],
+              },
+            ],
+            high_risk_count: 1,
+            exempt_claim_count: 0,
+          },
+        },
+      ],
+    });
+    const emptyView = {
+      computer_id: "comp_local_1",
+      online: true,
+      fail_closed: false,
+      approved: [],
+      pending: [],
+    };
+
+    // Case (a): card creation 409 -> first auto-refresh returns pending=[] -> cleanly unmounts to null!
+    {
+      const runtime = createTestTeamHubRuntime();
+      registerComputers(runtime);
+      let cleared = false;
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+        () => (cleared ? emptyView : makePendingView()),
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve",
+        () => {
+          cleared = true;
+          return teamHubErrorResponse(
+            409,
+            "MCP_BASELINE_DIGEST_MISMATCH",
+            "Tools already reconciled",
+          );
+        },
+      );
+
+      renderSection(runtime);
+      expect(
+        await screen.findByTestId("mcp-tools-baseline-review-section"),
+      ).toBeVisible();
+      fireEvent.click(screen.getByTestId("mcp-baseline-approve-github"));
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("mcp-tools-baseline-review-section"),
+        ).toBeNull(),
+      );
+      cleanup();
+    }
+
+    // Case (b): card failed/state_conflict -> first auto-refresh returns pending=[] -> cleanly unmounts to null!
+    {
+      const runtime = createTestTeamHubRuntime();
+      registerComputers(runtime);
+      let cleared = false;
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+        () => (cleared ? emptyView : makePendingView()),
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve",
+        () => makeConfirmationResponse(DIGEST_A),
+      );
+      runtime.server.on("POST", "/v0/decisions/{decisionId}", () => {
+        cleared = true;
+        return makeDecisionMessage(
+          "failed",
+          "state_conflict: already approved elsewhere",
+        );
+      });
+
+      renderSection(runtime);
+      expect(
+        await screen.findByTestId("mcp-tools-baseline-review-section"),
+      ).toBeVisible();
+      fireEvent.click(screen.getByTestId("mcp-baseline-approve-github"));
+      expect(
+        await screen.findByTestId("mcp-baseline-confirm-panel"),
+      ).toBeVisible();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Confirm and trust" }),
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("mcp-tools-baseline-review-section"),
+        ).toBeNull(),
+      );
+      cleanup();
+    }
+
+    // Case (c): card unknown terminal status -> first auto-refresh returns pending=[] -> cleanly unmounts to null!
+    {
+      const runtime = createTestTeamHubRuntime();
+      registerComputers(runtime);
+      let cleared = false;
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+        () => (cleared ? emptyView : makePendingView()),
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve",
+        () => makeConfirmationResponse(DIGEST_A),
+      );
+      runtime.server.on("POST", "/v0/decisions/{decisionId}", () => {
+        cleared = true;
+        return makeDecisionMessage("unknown");
+      });
+
+      renderSection(runtime);
+      expect(
+        await screen.findByTestId("mcp-tools-baseline-review-section"),
+      ).toBeVisible();
+      fireEvent.click(screen.getByTestId("mcp-baseline-approve-github"));
+      expect(
+        await screen.findByTestId("mcp-baseline-confirm-panel"),
+      ).toBeVisible();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Confirm and trust" }),
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("mcp-tools-baseline-review-section"),
+        ).toBeNull(),
+      );
     }
   });
 
@@ -1316,6 +1533,24 @@ describe("McpToolsBaselineReviewSection", () => {
       expect(text).not.toContain("mcp.tools_baseline.approve");
       expect(text).not.toContain("initial_unverified");
       expect(text).not.toContain("baseline_drift");
+
+      // Verify human owner requester label (never mislabeled as an Agent in zh-CN!).
+      const requesterEl = screen.getByTestId("cli-action-requester");
+      if (locale === "en") {
+        expect(requesterEl.textContent).toBe(
+          "Requested by You (Computer owner)",
+        );
+      } else {
+        expect(requesterEl.textContent).toBe(
+          zhCN.cliActionCards.requestedByHuman.replace(
+            "{name}",
+            zhCN.mcpToolsBaseline.confirmOwnerRequester,
+          ),
+        );
+        expect(text).not.toContain(
+          zhCN.cliActionCards.requestedBy.replace("{name}", ""),
+        );
+      }
 
       if (locale === "en" && isInitial) {
         expect(text).toContain("Confirm trusting new extension tools");

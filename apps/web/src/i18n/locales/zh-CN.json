@@ -3193,6 +3193,7 @@
     "privacyVaultPurgeRunning": "正在清空…",
     "privacyVaultPurgeTitle": "清空当前 Room 会话映射库",
     "requestedBy": "发起 Agent：{name}",
+    "requestedByHuman": "发起人：{name}",
     "roomArchiveApprove": "归档 Room",
     "roomArchiveApproved": "已归档 Room",
     "roomArchiveDenied": "暂未归档",

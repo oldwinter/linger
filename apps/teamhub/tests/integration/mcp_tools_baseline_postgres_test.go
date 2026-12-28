@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,10 +22,12 @@ import (
 
 // TestMcpToolsBaselineApproveCardFlowPostgres exercises the UNSTUBBED production
 // HTTP route -> CreateHumanCliActionConfirmation SQL (valid rooms ordering,
-// DM preference, group-room fallback, zero-active-room error) -> duplicate reuse
-// vs distinct digest creation -> negative auth (non-owner, cross-tenant,
-// agent/CLI token) -> POST /v0/decisions/{id} (both deny and River JobQueue
-// approve -> mcpToolsBaselineApproveExecutor) against a real PostgreSQL 17 DB.
+// exclusion of archived & left rooms, DM preference, group-room fallback,
+// zero-active-room 409) -> concurrent pending distinct digests with independent
+// reuse -> negative auth (non-owner, cross-tenant, agent/CLI token) ->
+// POST /v0/decisions/{id} (both deny and River JobQueue approve ->
+// mcpToolsBaselineApproveExecutor) with full Node Services method/path/payload
+// assertions against a real PostgreSQL 17 DB.
 func TestMcpToolsBaselineApproveCardFlowPostgres(t *testing.T) {
 	allowParallelIntegrationTest(t)
 
@@ -31,17 +35,37 @@ func TestMcpToolsBaselineApproveCardFlowPostgres(t *testing.T) {
 		compAlice = "comp_mcp_baseline_alice"
 		compBob   = "comp_mcp_baseline_bob"
 	)
+	aliceControlPath := "/v1/tenants/tenant_acme/owners/actor_acme_alice/local-computers/" + compAlice + "/local-ai-control"
+	bobControlPath := "/v1/tenants/tenant_acme/owners/actor_acme_bob/local-computers/" + compBob + "/local-ai-control"
 	serverKey := "mcp:" + strings.Repeat("9", 64)
 	digestA := "sha256:" + strings.Repeat("a", 64)
 	digestB := "sha256:" + strings.Repeat("b", 64)
 
 	var liveDigest atomic.Value
 	liveDigest.Store(digestA)
-	var approveCalls atomic.Int32
-	var lastApprovedDigest atomic.Value
-	lastApprovedDigest.Store("")
+
+	type capturedApproveCall struct {
+		Method         string
+		Path           string
+		ServerKey      string
+		ExpectedDigest string
+	}
+	var (
+		nodeMu       sync.Mutex
+		nodeErrors   []string
+		approveCalls []capturedApproveCall
+	)
 
 	fakeNodeServices := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nodeMu.Lock()
+		if r.Method != http.MethodPost {
+			nodeErrors = append(nodeErrors, fmt.Sprintf("unexpected method %s for %s", r.Method, r.URL.Path))
+		}
+		if r.URL.Path != aliceControlPath && r.URL.Path != bobControlPath {
+			nodeErrors = append(nodeErrors, fmt.Sprintf("unexpected control path %q", r.URL.Path))
+		}
+		nodeMu.Unlock()
+
 		var body struct {
 			Action  string         `json:"action"`
 			Payload map[string]any `json:"payload"`
@@ -83,8 +107,26 @@ func TestMcpToolsBaselineApproveCardFlowPostgres(t *testing.T) {
 				},
 			})
 		case "mcp_tools_baseline_approve":
-			approveCalls.Add(1)
+			gotServerKey, _ := body.Payload["server_key"].(string)
 			gotDigest, _ := body.Payload["expected_digest"].(string)
+			nodeMu.Lock()
+			approveCalls = append(approveCalls, capturedApproveCall{
+				Method:         r.Method,
+				Path:           r.URL.Path,
+				ServerKey:      gotServerKey,
+				ExpectedDigest: gotDigest,
+			})
+			nodeMu.Unlock()
+			if gotServerKey != serverKey {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"code":    "INVALID_REQUEST",
+						"message": "unexpected server_key",
+					},
+				})
+				return
+			}
 			if gotDigest != currentDigest {
 				w.WriteHeader(http.StatusConflict)
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -95,12 +137,11 @@ func TestMcpToolsBaselineApproveCardFlowPostgres(t *testing.T) {
 				})
 				return
 			}
-			lastApprovedDigest.Store(gotDigest)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"action": body.Action,
 				"result": map[string]any{
 					"approved": map[string]any{
-						"server_key":        serverKey,
+						"server_key":        gotServerKey,
 						"tools_list_digest": gotDigest,
 					},
 				},
@@ -110,6 +151,12 @@ func TestMcpToolsBaselineApproveCardFlowPostgres(t *testing.T) {
 		}
 	}))
 	defer fakeNodeServices.Close()
+
+	approveCallSnapshot := func() []capturedApproveCall {
+		nodeMu.Lock()
+		defer nodeMu.Unlock()
+		return append([]capturedApproveCall(nil), approveCalls...)
+	}
 
 	artifactRoot := integrationArtifactRoot(t)
 	databaseURL := newIntegrationDatabase(t)
@@ -166,27 +213,80 @@ VALUES
 		t.Fatalf("bob zero-room approve = %d %s, want 409 CONFIRMATION_ROOM_UNAVAILABLE", code, body)
 	}
 
-	// 2. Group room only (no DM room): Bob joins an active non-DM room -> falls back cleanly to that room.
-	bobGroupRoom := createPrivateRoom(t, env, alice, "Bob Group Fallback", "bob-group-fallback")
+	// 2a. Archived room only -> MUST exclude archived rooms and return 409 CONFIRMATION_ROOM_UNAVAILABLE.
+	bobArchivedRoom := createPrivateRoom(t, env, alice, "Bob Archived Room", "bob-archived-room")
+	if code, body := putRoomMember(t, env, alice, bobArchivedRoom, "actor_acme_bob", "member"); code != http.StatusOK {
+		t.Fatalf("add bob to archived room: %d %s", code, body)
+	}
+	if _, err := pool.Exec(t.Context(), `
+UPDATE rooms SET archived_at = clock_timestamp(), archived_by_actor_id = 'actor_acme_alice' WHERE id = $1`,
+		bobArchivedRoom,
+	); err != nil {
+		t.Fatalf("archive bob room: %v", err)
+	}
+	if code, _, body := env.request(bob, http.MethodPost, approvePath(acmeTenant, compBob), map[string]any{
+		"server_key":      serverKey,
+		"expected_digest": digestA,
+	}, ""); code != http.StatusConflict || !strings.Contains(string(body), "CONFIRMATION_ROOM_UNAVAILABLE") {
+		t.Fatalf("bob archived-only approve = %d %s, want 409 CONFIRMATION_ROOM_UNAVAILABLE", code, body)
+	}
+
+	// 2b. Left room only (membership row remains in active_room_members, but
+	//     room_member_states.left_at marks Bob non-participating) -> MUST exclude
+	//     left rooms and return 409 CONFIRMATION_ROOM_UNAVAILABLE.
+	bobLeftRoom := createPrivateRoom(t, env, alice, "Bob Left Room", "bob-left-room")
+	if code, body := putRoomMember(t, env, alice, bobLeftRoom, "actor_acme_bob", "member"); code != http.StatusOK {
+		t.Fatalf("add bob to left room: %d %s", code, body)
+	}
+	if _, err := pool.Exec(t.Context(), `
+INSERT INTO room_member_states(room_id, actor_id, participation_epoch_id, left_at, left_room_seq)
+SELECT room_id, actor_id, membership_epoch_id, clock_timestamp(), 0
+FROM active_room_members
+WHERE room_id = $1 AND actor_id = 'actor_acme_bob'
+ON CONFLICT (room_id, actor_id)
+DO UPDATE SET participation_epoch_id = excluded.participation_epoch_id,
+              left_at = excluded.left_at,
+              left_room_seq = excluded.left_room_seq`,
+		bobLeftRoom,
+	); err != nil {
+		t.Fatalf("mark bob left room: %v", err)
+	}
+	var bobParticipating bool
+	if err := pool.QueryRow(t.Context(), `SELECT room_actor_participating($1, 'actor_acme_bob')`, bobLeftRoom).Scan(&bobParticipating); err != nil || bobParticipating {
+		t.Fatalf("expected bob left room room_actor_participating=false, got %v err=%v", bobParticipating, err)
+	}
+	if code, _, body := env.request(bob, http.MethodPost, approvePath(acmeTenant, compBob), map[string]any{
+		"server_key":      serverKey,
+		"expected_digest": digestA,
+	}, ""); code != http.StatusConflict || !strings.Contains(string(body), "CONFIRMATION_ROOM_UNAVAILABLE") {
+		t.Fatalf("bob left-only approve = %d %s, want 409 CONFIRMATION_ROOM_UNAVAILABLE", code, body)
+	}
+
+	// 2c. Older archived + older left rooms + newer active group room -> skips
+	//     both ineligible rooms and lands cleanly in the active group room!
+	bobGroupRoom := createPrivateRoom(t, env, alice, "Bob Active Group", "bob-active-group")
 	if code, body := putRoomMember(t, env, alice, bobGroupRoom, "actor_acme_bob", "member"); code != http.StatusOK {
-		t.Fatalf("add bob to group room: %d %s", code, body)
+		t.Fatalf("add bob to active group room: %d %s", code, body)
 	}
 	code, _, bobRespBody := env.request(bob, http.MethodPost, approvePath(acmeTenant, compBob), map[string]any{
 		"server_key":      serverKey,
 		"expected_digest": digestA,
 	}, "")
 	if code != http.StatusOK {
-		t.Fatalf("bob group-fallback approve = %d %s, want 200", code, bobRespBody)
+		t.Fatalf("bob active-group fallback approve = %d %s, want 200", code, bobRespBody)
 	}
 	var bobConfirm httpapi.McpToolsBaselineApprovalConfirmationView
 	decode(t, bobRespBody, &bobConfirm)
 	if bobConfirm.RoomId != bobGroupRoom || bobConfirm.DecisionId == "" {
 		t.Fatalf("bob fallback room=%q want %q decision=%q", bobConfirm.RoomId, bobGroupRoom, bobConfirm.DecisionId)
 	}
+	// Confirm Bob can actually read/poll the created confirmation message.
+	if msgCode, _, msgBody := env.request(bob, http.MethodGet, "/v0/rooms/"+bobConfirm.RoomId+"/messages/"+bobConfirm.MessageId, nil, ""); msgCode != http.StatusOK {
+		t.Fatalf("bob reading confirmation message = %d %s, want 200", msgCode, msgBody)
+	}
 
 	// 3. DM room preference for Alice: ensure Alice has an active direct room
-	//    (either the seeded fixture DM room or a freshly created one) alongside
-	//    the newer group room above, so valid schema ordering MUST prefer it.
+	//    alongside the group rooms above, so valid schema ordering MUST prefer it.
 	var aliceDirectRoom string
 	err = pool.QueryRow(t.Context(), `
 SELECT room.id
@@ -198,7 +298,10 @@ WHERE room.tenant_id = 'tenant_acme'
   AND member.actor_id = 'actor_acme_alice'
   AND room.deletion_started_at IS NULL
   AND room.deleted_at IS NULL
+  AND room.archived_at IS NULL
   AND room.parent_room_id IS NULL
+  AND room.side_chat_of_room_id IS NULL
+  AND room_actor_participating(room.id, 'actor_acme_alice') IS TRUE
   AND room.direct_human_actor_id = 'actor_acme_alice'
   AND room.direct_agent_actor_id IS NOT NULL
 ORDER BY room.created_at ASC, room.id ASC
@@ -240,8 +343,8 @@ VALUES($1,'tenant_acme','actor_acme_alice','owner','actor_acme_alice'),($1,'tena
 	if confirmA.RoomId != aliceDirectRoom {
 		t.Fatalf("expected direct room %q to be preferred over group rooms, got %q", aliceDirectRoom, confirmA.RoomId)
 	}
-	if approveCalls.Load() != 0 {
-		t.Fatalf("creating confirmation card must not invoke daemon approve directly: calls=%d", approveCalls.Load())
+	if got := len(approveCallSnapshot()); got != 0 {
+		t.Fatalf("creating confirmation card must not invoke daemon approve directly: calls=%d", got)
 	}
 
 	// 4. Duplicate request with exact same (server_key, expected_digest, owner) MUST reuse exact card!
@@ -250,23 +353,77 @@ VALUES($1,'tenant_acme','actor_acme_alice','owner','actor_acme_alice'),($1,'tena
 		"expected_digest": digestA,
 	}, "")
 	if code != http.StatusOK {
-		t.Fatalf("duplicate approve = %d %s, want 200", code, reuseBody)
+		t.Fatalf("duplicate approve digestA = %d %s, want 200", code, reuseBody)
 	}
 	var confirmAReuse httpapi.McpToolsBaselineApprovalConfirmationView
 	decode(t, reuseBody, &confirmAReuse)
 	if confirmAReuse.DecisionId != confirmA.DecisionId || confirmAReuse.MessageId != confirmA.MessageId {
-		t.Fatalf("expected pending card reuse: first=%s/%s second=%s/%s",
+		t.Fatalf("expected pending card reuse for digestA: first=%s/%s second=%s/%s",
 			confirmA.DecisionId, confirmA.MessageId, confirmAReuse.DecisionId, confirmAReuse.MessageId)
 	}
 	if got := countRows(t, env, `SELECT count(*) FROM decisions WHERE tenant_id='tenant_acme' AND decider_actor_id='actor_acme_alice' AND kind='cli_action_confirmation' AND status='pending'`); got != 1 {
 		t.Fatalf("expected 1 pending alice confirmation decision, got %d", got)
 	}
 
-	// 5. Negative auth against real PostgreSQL:
+	// 5. Concurrent pending distinct digests (while confirmA is STILL pending!):
+	//    Mutating live digest to digestB MUST create a SECOND concurrent pending
+	//    card confirmB, and repeat requests for digestB and digestA MUST reuse
+	//    their respective pending cards independently!
+	liveDigest.Store(digestB)
+	code, _, confirmBBody := env.request(alice, http.MethodPost, approvePath(acmeTenant, compAlice), map[string]any{
+		"server_key":      serverKey,
+		"expected_digest": digestB,
+	}, "")
+	if code != http.StatusOK {
+		t.Fatalf("alice approve digestB while confirmA pending = %d %s, want 200", code, confirmBBody)
+	}
+	var confirmB httpapi.McpToolsBaselineApprovalConfirmationView
+	decode(t, confirmBBody, &confirmB)
+	if confirmB.DecisionId == "" || confirmB.DecisionId == confirmA.DecisionId || confirmB.MessageId == confirmA.MessageId {
+		t.Fatalf("concurrent distinct digestB must create separate pending card: a=%s/%s b=%s/%s",
+			confirmA.DecisionId, confirmA.MessageId, confirmB.DecisionId, confirmB.MessageId)
+	}
+	if confirmB.PayloadDigest == nil || *confirmB.PayloadDigest == "" {
+		t.Fatalf("confirmB missing payload_digest: %+v", confirmB)
+	}
+	if got := countRows(t, env, `SELECT count(*) FROM decisions WHERE tenant_id='tenant_acme' AND decider_actor_id='actor_acme_alice' AND kind='cli_action_confirmation' AND status='pending'`); got != 2 {
+		t.Fatalf("expected 2 concurrent pending alice confirmation decisions (digestA + digestB), got %d", got)
+	}
+	// Repeat request for digestB reuses confirmB.
+	code, _, reuseBBody := env.request(alice, http.MethodPost, approvePath(acmeTenant, compAlice), map[string]any{
+		"server_key":      serverKey,
+		"expected_digest": digestB,
+	}, "")
+	if code != http.StatusOK {
+		t.Fatalf("duplicate approve digestB = %d %s, want 200", code, reuseBBody)
+	}
+	var confirmBReuse httpapi.McpToolsBaselineApprovalConfirmationView
+	decode(t, reuseBBody, &confirmBReuse)
+	if confirmBReuse.DecisionId != confirmB.DecisionId || confirmBReuse.MessageId != confirmB.MessageId {
+		t.Fatalf("expected pending card reuse for digestB: first=%s/%s second=%s/%s",
+			confirmB.DecisionId, confirmB.MessageId, confirmBReuse.DecisionId, confirmBReuse.MessageId)
+	}
+	// Flip liveDigest back to digestA briefly: repeat request for digestA still reuses confirmA!
+	liveDigest.Store(digestA)
+	code, _, reuseAAgainBody := env.request(alice, http.MethodPost, approvePath(acmeTenant, compAlice), map[string]any{
+		"server_key":      serverKey,
+		"expected_digest": digestA,
+	}, "")
+	if code != http.StatusOK {
+		t.Fatalf("repeat approve digestA while confirmB pending = %d %s, want 200", code, reuseAAgainBody)
+	}
+	var confirmAReuse2 httpapi.McpToolsBaselineApprovalConfirmationView
+	decode(t, reuseAAgainBody, &confirmAReuse2)
+	if confirmAReuse2.DecisionId != confirmA.DecisionId {
+		t.Fatalf("repeat digestA did not reuse confirmA: want=%s got=%s", confirmA.DecisionId, confirmAReuse2.DecisionId)
+	}
+	liveDigest.Store(digestB)
+
+	// 6. Negative auth against real PostgreSQL:
 	//    a) Non-owner (Bob) cannot start confirmation on Alice's computer or decide Alice's card.
 	if code, _, body := env.request(bob, http.MethodPost, approvePath(acmeTenant, compAlice), map[string]any{
 		"server_key":      serverKey,
-		"expected_digest": digestA,
+		"expected_digest": digestB,
 	}, ""); code != http.StatusForbidden && code != http.StatusNotFound {
 		t.Fatalf("bob approve on alice computer = %d %s, want 403/404", code, body)
 	}
@@ -281,7 +438,7 @@ VALUES($1,'tenant_acme','actor_acme_alice','owner','actor_acme_alice'),($1,'tena
 	//    b) Cross-tenant path -> 404.
 	if code, _, body := env.request(alice, http.MethodPost, approvePath("tenant_other", compAlice), map[string]any{
 		"server_key":      serverKey,
-		"expected_digest": digestA,
+		"expected_digest": digestB,
 	}, ""); code != http.StatusNotFound {
 		t.Fatalf("cross-tenant approve = %d %s, want 404", code, body)
 	}
@@ -309,7 +466,7 @@ VALUES($1,'tenant_acme','actor_acme_alice','owner','actor_acme_alice'),($1,'tena
 	}
 	if code := doBearerPost(approvePath(acmeTenant, compAlice), map[string]any{
 		"server_key":      serverKey,
-		"expected_digest": digestA,
+		"expected_digest": digestB,
 	}); code != http.StatusUnauthorized {
 		t.Fatalf("agent bearer token approve = %d, want 401", code)
 	}
@@ -321,7 +478,7 @@ VALUES($1,'tenant_acme','actor_acme_alice','owner','actor_acme_alice'),($1,'tena
 		t.Fatalf("agent bearer token decision = %d, want 401", code)
 	}
 
-	// 6. Real POST /v0/decisions/{id} DENY on confirmA -> DB status='denied', 0 daemon approves!
+	// 7. Real POST /v0/decisions/{id} DENY on confirmA -> DB status='denied', 0 daemon approves!
 	if code, _, body := env.request(alice, http.MethodPost, "/v0/decisions/"+confirmA.DecisionId, map[string]any{
 		"decision":         "deny",
 		"expected_version": confirmA.CardVersion,
@@ -329,30 +486,14 @@ VALUES($1,'tenant_acme','actor_acme_alice','owner','actor_acme_alice'),($1,'tena
 		t.Fatalf("alice deny confirmA = %d %s, want 200", code, body)
 	}
 	assertCardStatus(t, env, confirmA.DecisionId, "denied")
-	if approveCalls.Load() != 0 {
-		t.Fatalf("denied decision must not execute daemon approve: calls=%d", approveCalls.Load())
+	if got := len(approveCallSnapshot()); got != 0 {
+		t.Fatalf("denied decision must not execute daemon approve: calls=%d", got)
 	}
 
-	// 7. Distinct digestB creates a NEW card (does NOT reuse digestA card!) and
-	//    real POST /v0/decisions/{id} APPROVE executes through River JobQueue ->
-	//    mcpToolsBaselineApproveExecutor -> fake Node Services -> DB status='succeeded'!
-	liveDigest.Store(digestB)
-	code, _, confirmBBody := env.request(alice, http.MethodPost, approvePath(acmeTenant, compAlice), map[string]any{
-		"server_key":      serverKey,
-		"expected_digest": digestB,
-	}, "")
-	if code != http.StatusOK {
-		t.Fatalf("alice approve digestB = %d %s, want 200", code, confirmBBody)
-	}
-	var confirmB httpapi.McpToolsBaselineApprovalConfirmationView
-	decode(t, confirmBBody, &confirmB)
-	if confirmB.DecisionId == "" || confirmB.DecisionId == confirmA.DecisionId {
-		t.Fatalf("distinct digestB must create a new decision: a=%s b=%s", confirmA.DecisionId, confirmB.DecisionId)
-	}
-	if confirmB.PayloadDigest == nil || *confirmB.PayloadDigest == "" {
-		t.Fatalf("confirmB missing payload_digest: %+v", confirmB)
-	}
-
+	// 8. Real POST /v0/decisions/{id} APPROVE on confirmB -> executes through
+	//    real River JobQueue -> mcpToolsBaselineApproveExecutor -> fake Node Services
+	//    with exact POST method, full tenant/owner/computer path, server_key, and
+	//    expected_digest -> DB status='succeeded'!
 	if code, _, body := env.request(alice, http.MethodPost, "/v0/decisions/"+confirmB.DecisionId, map[string]any{
 		"decision":                "approve",
 		"expected_version":        confirmB.CardVersion,
@@ -391,7 +532,20 @@ VALUES($1,'tenant_acme','actor_acme_alice','owner','actor_acme_alice'),($1,'tena
 		t.Fatalf("timed out waiting for River decision execution: finalCardStatus=%q", finalCardStatus)
 	}
 	assertCardStatus(t, env, confirmB.DecisionId, "succeeded")
-	if approveCalls.Load() != 1 || lastApprovedDigest.Load().(string) != digestB {
-		t.Fatalf("expected 1 daemon approve with digestB, got calls=%d digest=%q", approveCalls.Load(), lastApprovedDigest.Load().(string))
+
+	nodeMu.Lock()
+	recordedErrors := append([]string(nil), nodeErrors...)
+	nodeMu.Unlock()
+	if len(recordedErrors) > 0 {
+		t.Fatalf("fake Node Services recorded invalid HTTP requests: %v", recordedErrors)
+	}
+	calls := approveCallSnapshot()
+	if len(calls) != 1 ||
+		calls[0].Method != http.MethodPost ||
+		calls[0].Path != aliceControlPath ||
+		calls[0].ServerKey != serverKey ||
+		calls[0].ExpectedDigest != digestB {
+		t.Fatalf("unexpected daemon approve calls: got=%+v want 1 POST %s server_key=%s expected_digest=%s",
+			calls, aliceControlPath, serverKey, digestB)
 	}
 }

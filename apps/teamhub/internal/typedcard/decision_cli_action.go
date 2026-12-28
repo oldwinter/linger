@@ -714,8 +714,15 @@ func (s *Service) CreateHumanCliActionConfirmation(
 		return HumanCliActionConfirmationResult{}, err
 	}
 
-	var roomID string
-	err = tx.QueryRow(ctx, `SELECT room.id
+	var (
+		roomID          string
+		humanActor      store.Actor
+		excludedRoomIDs = []string{}
+	)
+	const maxRoomSelectionAttempts = 8
+	for attempt := 0; attempt < maxRoomSelectionAttempts; attempt++ {
+		var candidateRoomID string
+		err = tx.QueryRow(ctx, `SELECT room.id
  FROM rooms room
  JOIN active_room_members member
    ON member.room_id = room.id
@@ -724,34 +731,73 @@ func (s *Service) CreateHumanCliActionConfirmation(
    AND member.actor_id = $2
    AND room.deletion_started_at IS NULL
    AND room.deleted_at IS NULL
+   AND room.archived_at IS NULL
    AND room.parent_room_id IS NULL
+   AND room.side_chat_of_room_id IS NULL
+   AND room_actor_participating(room.id, $2) IS TRUE
+   AND (cardinality($3::text[]) = 0 OR NOT (room.id = ANY($3::text[])))
  ORDER BY (room.direct_human_actor_id IS NOT DISTINCT FROM $2 AND room.direct_agent_actor_id IS NOT NULL) DESC,
           room.created_at ASC,
           room.id ASC
- LIMIT 1`, tenantID, humanActorID).Scan(&roomID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return HumanCliActionConfirmationResult{}, ErrHumanConfirmationRoomUnavailable
-	}
-	if err != nil {
-		return HumanCliActionConfirmationResult{}, err
-	}
+ LIMIT 1`, tenantID, humanActorID, excludedRoomIDs).Scan(&candidateRoomID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return HumanCliActionConfirmationResult{}, ErrHumanConfirmationRoomUnavailable
+		}
+		if err != nil {
+			return HumanCliActionConfirmationResult{}, err
+		}
 
-	if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+roomID); err != nil {
-		return HumanCliActionConfirmationResult{}, err
+		if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+candidateRoomID); err != nil {
+			return HumanCliActionConfirmationResult{}, err
+		}
+		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+			TenantID: tenantID, RoomIds: []string{candidateRoomID},
+		}); err != nil {
+			return HumanCliActionConfirmationResult{}, err
+		}
+		// Re-verify all participation and lifecycle invariants under the room
+		// lock so a concurrent archive, leave, removal, or deletion cannot
+		// strand the confirmation card in an unusable Room.
+		var stillEligible bool
+		err = tx.QueryRow(ctx, `SELECT EXISTS (
+ SELECT 1
+ FROM rooms room
+ JOIN active_room_members member
+   ON member.room_id = room.id
+  AND member.tenant_id = room.tenant_id
+ WHERE room.id = $1
+   AND room.tenant_id = $2
+   AND member.actor_id = $3
+   AND room.deletion_started_at IS NULL
+   AND room.deleted_at IS NULL
+   AND room.archived_at IS NULL
+   AND room.parent_room_id IS NULL
+   AND room.side_chat_of_room_id IS NULL
+   AND room_actor_participating(room.id, $3) IS TRUE
+)`, candidateRoomID, tenantID, humanActorID).Scan(&stillEligible)
+		if err != nil {
+			return HumanCliActionConfirmationResult{}, err
+		}
+		if !stillEligible {
+			excludedRoomIDs = append(excludedRoomIDs, candidateRoomID)
+			continue
+		}
+		actorRow, actorErr := queries.GetHumanRoomMemberActor(ctx, store.GetHumanRoomMemberActorParams{
+			RoomID: candidateRoomID, ActorID: humanActorID, TenantID: tenantID, Kind: "human",
+		})
+		if errors.Is(actorErr, pgx.ErrNoRows) {
+			excludedRoomIDs = append(excludedRoomIDs, candidateRoomID)
+			continue
+		}
+		if actorErr != nil {
+			return HumanCliActionConfirmationResult{}, actorErr
+		}
+		roomID = candidateRoomID
+		humanActor = actorRow
+		break
 	}
-	if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
-		TenantID: tenantID, RoomIds: []string{roomID},
-	}); err != nil {
-		return HumanCliActionConfirmationResult{}, err
-	}
-	humanActor, err := queries.GetHumanRoomMemberActor(ctx, store.GetHumanRoomMemberActorParams{
-		RoomID: roomID, ActorID: humanActorID, TenantID: tenantID, Kind: "human",
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return HumanCliActionConfirmationResult{}, ErrForbidden
-	}
-	if err != nil {
-		return HumanCliActionConfirmationResult{}, err
+	if roomID == "" {
+		return HumanCliActionConfirmationResult{}, ErrHumanConfirmationRoomUnavailable
 	}
 
 	if err := queries.AcquireAdvisoryTransactionLock(ctx, "cli-action-confirmation|"+humanActorID+"|"+cliReq.ActionDigest); err != nil {

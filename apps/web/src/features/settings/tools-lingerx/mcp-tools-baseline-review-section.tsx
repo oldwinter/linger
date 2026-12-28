@@ -539,39 +539,47 @@ export function McpToolsBaselineReviewSection({
     }));
   }
 
-  async function refetchComputerBaselines(
-    computerId: string,
-    clearStaleOnSuccess = false,
-  ): Promise<boolean> {
+  async function refetchComputerBaselines(computerId: string): Promise<{
+    readonly data?: LocalMcpToolsBaselinesView;
+    readonly ok: boolean;
+  }> {
     const targetQuery = queryByComputerId.get(computerId);
     if (!targetQuery) {
       await queryClient.invalidateQueries({
         queryKey: localMcpToolsBaselinesQueryKey(tenantId, computerId),
       });
-      return true;
+      if (mountedRef.current) {
+        clearStaleNoticesForComputer(computerId, undefined);
+      }
+      return { data: undefined, ok: true };
     }
     const result = await targetQuery.refetch();
     if (result.status === "success") {
-      if (clearStaleOnSuccess && mountedRef.current) {
+      if (mountedRef.current) {
         clearStaleNoticesForComputer(computerId, result.data);
       }
-      return true;
+      return { data: result.data, ok: true };
     }
-    return false;
+    return { ok: false };
   }
 
   function handleRetryRefresh(computerId: string) {
-    void refetchComputerBaselines(computerId, true);
+    void refetchComputerBaselines(computerId);
   }
 
   async function handleDigestMismatch(computerId: string, serverKey: string) {
     const refreshed = await refetchComputerBaselines(computerId);
     if (!mountedRef.current) return;
-    if (refreshed) {
-      setNotice(computerId, serverKey, {
-        text: t(bm.conflictNotice),
-        tone: "warning",
-      });
+    if (refreshed.ok) {
+      const stillPending = (refreshed.data?.pending ?? []).some(
+        (item) => item.server_key === serverKey,
+      );
+      if (stillPending) {
+        setNotice(computerId, serverKey, {
+          text: t(bm.conflictNotice),
+          tone: "warning",
+        });
+      }
     } else {
       setNotice(computerId, serverKey, {
         retryable: true,
@@ -693,7 +701,7 @@ export function McpToolsBaselineReviewSection({
       setPendingConfirmation(null);
       setConfirmError(null);
       clearNotice(computerId, serverKey);
-      await refetchComputerBaselines(computerId, true);
+      await refetchComputerBaselines(computerId);
       return;
     }
     if (result.status === "expired") {
@@ -708,12 +716,20 @@ export function McpToolsBaselineReviewSection({
     if (result.status === "unknown") {
       setPendingConfirmation(null);
       setConfirmError(null);
-      setNotice(computerId, serverKey, {
-        retryable: true,
-        text: t(bm.confirmUnknownNotice, { computer: computerName }),
-        tone: "warning",
-      });
-      void refetchComputerBaselines(computerId);
+      const refreshed = await refetchComputerBaselines(computerId);
+      if (!mountedRef.current) return;
+      const stillPending =
+        !refreshed.ok ||
+        (refreshed.data?.pending ?? []).some(
+          (item) => item.server_key === serverKey,
+        );
+      if (stillPending) {
+        setNotice(computerId, serverKey, {
+          retryable: true,
+          text: t(bm.confirmUnknownNotice, { computer: computerName }),
+          tone: "warning",
+        });
+      }
       return;
     }
     if (result.status === "pending_timeout") {
@@ -912,13 +928,6 @@ export function McpToolsBaselineReviewSection({
     },
   });
 
-  const displayedHasNotices = useMemo(
-    () =>
-      Object.keys(noticeByKey).some((key) =>
-        key.startsWith(`${displayedComputerId}:`),
-      ),
-    [displayedComputerId, noticeByKey],
-  );
   const displayedHasError = Boolean(displayedQuery?.isError);
   const displayedHasAttention = hasAttention(displayedData);
 
@@ -958,13 +967,13 @@ export function McpToolsBaselineReviewSection({
   );
 
   // Calm UI (#2638): render 0px when every online Computer matches its trusted
-  // baseline, has no errors, and no confirmation flow is open.
+  // baseline, has no errors, and no confirmation flow is open. Never keep an
+  // empty shell mounted solely because of an orphaned row-level notice key.
   const shouldRender = Boolean(
     displayedComputer &&
     (pendingConfirmation ||
       displayedHasAttention ||
       displayedHasError ||
-      displayedHasNotices ||
       computersWithAttention.length > 0 ||
       (queryComputerId && (selectedOffline || selectedUnsupported))),
   );
@@ -980,7 +989,7 @@ export function McpToolsBaselineReviewSection({
     ? t(bm.sectionTitleInitial)
     : t(bm.sectionTitle);
   const sectionDescription =
-    selectedOffline || selectedUnsupported || selectedLoading
+    pending.length === 0
       ? undefined
       : allInitial
         ? t(bm.sectionDescriptionInitial, {
@@ -1355,6 +1364,7 @@ export function McpToolsBaselineReviewSection({
             <CliActionDecisionView
               hideTechnicalActionCode
               presentation={confirmPresentation}
+              requesterKind="human"
               requesterName={t(bm.confirmOwnerRequester)}
               view={confirmCliView}
             />
