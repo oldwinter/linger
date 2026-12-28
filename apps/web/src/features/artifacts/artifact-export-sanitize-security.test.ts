@@ -284,4 +284,88 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
       "console.log.pdf",
     );
   });
+
+  it("preserves prose and paths matching stripped attribute names while stripping those attributes inside start tags", () => {
+    const html = [
+      "<p>Please archive this manifest in docs/archive/2026.md.</p>",
+      "<div>Words like ping codebase srcset formaction attributionsrc browsingtopics xml:base onclick stay intact.</div>",
+      '<a title="1 > 0 archive manifest" data-path="docs/archive/2026.md" href="#ok" ping="https://evil.example/p" archive manifest codebase="https://evil.example/c" srcset="https://evil.example/s 2x" attributionsrc="https://evil.example/a" browsingtopics formaction="https://evil.example/f" xml:base="https://evil.example/" onclick="alert(1)">Link Text</a>',
+      "<img src=x onerror=alert(2)",
+    ].join("");
+
+    const cleanHtml = stripLingerPreviewScriptsFromHtml(html);
+    expect(cleanHtml).toContain("Please archive this manifest");
+    expect(cleanHtml).toContain("docs/archive/2026.md");
+    expect(cleanHtml).toContain(
+      "Words like ping codebase srcset formaction attributionsrc browsingtopics xml:base onclick stay intact.",
+    );
+    expect(cleanHtml).toContain('title="1 > 0 archive manifest"');
+    expect(cleanHtml).toContain('data-path="docs/archive/2026.md"');
+    expect(cleanHtml).toContain('href="#ok"');
+    expect(cleanHtml).not.toContain("evil.example");
+    expect(cleanHtml).not.toMatch(/onclick\s*=/iu);
+    expect(cleanHtml).not.toMatch(/onerror\s*=/iu);
+    expect(cleanHtml).not.toMatch(/\bping\s*=/iu);
+    expect(cleanHtml).not.toMatch(/\bformaction\s*=/iu);
+    expect(cleanHtml).not.toMatch(/\bsrcset\s*=/iu);
+    expect(cleanHtml).not.toMatch(/\battributionsrc\s*=/iu);
+    expect(cleanHtml).not.toMatch(/\bxml:base\s*=/iu);
+
+    const svgWithProse =
+      '<svg xmlns="http://www.w3.org/2000/svg"><text>Please archive this manifest at docs/archive/2026.md</text></svg>';
+    const cleanSvg = sanitizeSvgForOfflineExport(svgWithProse);
+    expect(cleanSvg).toContain(
+      "Please archive this manifest at docs/archive/2026.md",
+    );
+  });
+
+  it("preserves well-formed XML after closed style blocks while sanitizing genuinely unclosed trailing style blocks", () => {
+    const validSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>text{fill:red}</style><text>A &amp; B</text></svg>';
+    const cleanValid = sanitizeSvgForOfflineExport(validSvg);
+    expect(cleanValid).toContain("text{fill:red}");
+    expect(cleanValid).toContain("A &amp; B");
+    const parsedValid = new DOMParser().parseFromString(
+      cleanValid,
+      "image/svg+xml",
+    );
+    expect(parsedValid.querySelector("parsererror")).toBeNull();
+
+    const escapedStyleSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>g &gt; text { fill: red; font-family: "A &amp; B"; }</style><text>A &amp; B</text></svg>';
+    const cleanEscaped = sanitizeSvgForOfflineExport(escapedStyleSvg);
+    expect(cleanEscaped).toContain("A &amp; B");
+    const parsedEscaped = new DOMParser().parseFromString(
+      cleanEscaped,
+      "image/svg+xml",
+    );
+    expect(parsedEscaped.querySelector("parsererror")).toBeNull();
+
+    const malformedSvgClosedStyle =
+      '<svg xmlns="http://www.w3.org/2000/svg"><style>text{fill:red}</style><text>A &amp; B</text><unclosed';
+    const cleanMalformed = sanitizeSvgForOfflineExport(malformedSvgClosedStyle);
+    expect(cleanMalformed).toContain("text{fill:red}");
+    expect(cleanMalformed).toContain("A &amp; B");
+
+    const closedThenUnclosed =
+      "<style>text{fill:red}</style><p>Keep</p><style>body{background:url(https://evil.example/x.png)";
+    const cleanTrailing = stripLingerPreviewScriptsFromHtml(closedThenUnclosed);
+    expect(cleanTrailing).toContain("text{fill:red}");
+    expect(cleanTrailing).toContain("Keep");
+    expect(cleanTrailing).not.toContain("evil.example");
+  });
+
+  it("strips SVG SMIL mpath elements in both SVG and HTML exports", () => {
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg"><path id="track" d="M0 0 L10 10"/><mpath href="#track"/><mpath xlink:href="#track"></mpath></svg>';
+    const cleanSvg = sanitizeSvgForOfflineExport(svg);
+    expect(cleanSvg).toContain('id="track"');
+    expect(cleanSvg).not.toMatch(/<mpath\b/iu);
+
+    const html =
+      '<div><svg xmlns="http://www.w3.org/2000/svg"><path id="track" d="M0 0 L10 10"/><mpath href="#track"/></svg></div>';
+    const cleanHtml = stripLingerPreviewScriptsFromHtml(html);
+    expect(cleanHtml).toContain('id="track"');
+    expect(cleanHtml).not.toMatch(/<mpath\b/iu);
+  });
 });
