@@ -1357,93 +1357,147 @@ LIMIT sqlc.arg(limit_rows)::integer;
 -- ineligible for both paths (nightly disabled without an eligible incremental
 -- window), currently in-flight synthesis watermarks, and owners with an active
 -- River synthesis job, using deterministic NULL-safe keyset pagination.
-SELECT
-    actor.tenant_id,
-    actor.id AS owner_actor_id,
-    coalesce(account.generation_language, '')::text AS generation_language,
-    coalesce(cur.auto_nightly_enabled, true)::boolean AS auto_nightly_enabled,
-    coalesce(cur.local_morning_hour, 7)::smallint AS local_morning_hour,
-    coalesce(cur.timezone, 'UTC')::text AS timezone,
-    latest.generated_at AS last_generated_at,
-    latest.edition_day AS last_edition_day,
-    st.synthesis_requested_at
-FROM public.actors actor
-LEFT JOIN public.accounts account
-  ON account.id = actor.account_id
-LEFT JOIN public.personal_pulse_curation cur
-  ON cur.tenant_id = actor.tenant_id
- AND cur.owner_actor_id = actor.id
-LEFT JOIN public.personal_pulse_state st
-  ON st.tenant_id = actor.tenant_id
- AND st.owner_actor_id = actor.id
-LEFT JOIN LATERAL (
-    SELECT e.generated_at, e.edition_day
+--
+-- Computes each owner's latest generated_at in one set-based pass instead of
+-- probing personal_pulse_editions per actor via LATERAL, pushes non-NULL keyset
+-- bounds into that pass so trailing empty pages short-circuit before scanning
+-- actors/curation/state/river_job when no newer editions exist, and defers
+-- accounts and tie-broken edition_day lookups until after LIMIT.
+WITH latest_gen AS MATERIALIZED (
+    SELECT
+        e.tenant_id,
+        e.owner_actor_id,
+        max(e.generated_at)::timestamptz AS generated_at
     FROM public.personal_pulse_editions e
-    WHERE e.tenant_id = actor.tenant_id
-      AND e.owner_actor_id = actor.id
-    ORDER BY e.generated_at DESC, e.edition_day DESC, e.locale ASC
-    LIMIT 1
-) latest ON true
-WHERE actor.kind = 'human'
-  AND (
-      cur.owner_actor_id IS NOT NULL
-      OR st.owner_actor_id IS NOT NULL
-      OR EXISTS (
-          SELECT 1 FROM public.personal_goals g
-          WHERE g.tenant_id = actor.tenant_id AND g.owner_actor_id = actor.id AND g.status = 'active'
+    WHERE NOT (sqlc.arg(has_cursor)::boolean AND sqlc.arg(cursor_has_generated_at)::boolean)
+       OR (
+           e.generated_at >= sqlc.narg(cursor_generated_at)::timestamptz
+           AND (
+               e.generated_at > sqlc.narg(cursor_generated_at)::timestamptz
+               OR (e.tenant_id COLLATE "C", e.owner_actor_id COLLATE "C")
+                  > (sqlc.arg(cursor_tenant_id)::text COLLATE "C", sqlc.arg(cursor_owner_actor_id)::text COLLATE "C")
+           )
+       )
+    GROUP BY e.tenant_id, e.owner_actor_id
+),
+eligible_owners AS MATERIALIZED (
+    SELECT
+        actor.tenant_id,
+        actor.id AS owner_actor_id,
+        actor.account_id,
+        coalesce(cur.auto_nightly_enabled, true)::boolean AS auto_nightly_enabled,
+        coalesce(cur.local_morning_hour, 7)::smallint AS local_morning_hour,
+        coalesce(cur.timezone, 'UTC')::text AS timezone,
+        st.synthesis_requested_at
+    FROM public.actors actor
+    LEFT JOIN public.personal_pulse_curation cur
+      ON cur.tenant_id = actor.tenant_id
+     AND cur.owner_actor_id = actor.id
+    LEFT JOIN public.personal_pulse_state st
+      ON st.tenant_id = actor.tenant_id
+     AND st.owner_actor_id = actor.id
+    WHERE (
+          NOT (sqlc.arg(has_cursor)::boolean AND sqlc.arg(cursor_has_generated_at)::boolean)
+          OR EXISTS (SELECT 1 FROM latest_gen)
       )
-      OR EXISTS (
-          SELECT 1 FROM public.personal_ideas i
-          WHERE i.tenant_id = actor.tenant_id AND i.owner_actor_id = actor.id AND i.status IN ('fresh', 'incubating')
-      )
-  )
-  AND (
-      coalesce(cur.auto_nightly_enabled, true) = true
-      OR (
-          latest.generated_at IS NOT NULL
-          AND latest.generated_at <= sqlc.arg(incremental_cutoff)::timestamptz
-      )
-  )
-  AND NOT (
-      st.synthesis_requested_at IS NOT NULL
-      AND st.synthesis_requested_at >= sqlc.arg(in_flight_cutoff)::timestamptz
-      AND (latest.generated_at IS NULL OR st.synthesis_requested_at >= latest.generated_at)
-  )
-  AND NOT EXISTS (
-      SELECT 1
-      FROM public.river_job job
-      WHERE job.kind = 'maintenance.personal_pulse_synthesize'
-        AND job.args->>'tenant_id' = actor.tenant_id
-        AND job.args->>'owner_actor_id' = actor.id
-        AND job.state IN ('available', 'pending', 'retryable', 'running', 'scheduled')
-  )
-  AND (
-      NOT sqlc.arg(has_cursor)::boolean
-      OR (
-          NOT sqlc.arg(cursor_has_generated_at)::boolean
-          AND (
-              latest.generated_at IS NOT NULL
-              OR (actor.tenant_id COLLATE "C", actor.id COLLATE "C")
-                 > (sqlc.arg(cursor_tenant_id)::text COLLATE "C", sqlc.arg(cursor_owner_actor_id)::text COLLATE "C")
+      AND actor.kind = 'human'
+      AND (
+          cur.owner_actor_id IS NOT NULL
+          OR st.owner_actor_id IS NOT NULL
+          OR EXISTS (
+              SELECT 1 FROM public.personal_goals g
+              WHERE g.tenant_id = actor.tenant_id AND g.owner_actor_id = actor.id AND g.status = 'active'
+          )
+          OR EXISTS (
+              SELECT 1 FROM public.personal_ideas i
+              WHERE i.tenant_id = actor.tenant_id AND i.owner_actor_id = actor.id AND i.status IN ('fresh', 'incubating')
           )
       )
-      OR (
-          sqlc.arg(cursor_has_generated_at)::boolean
-          AND latest.generated_at IS NOT NULL
-          AND (latest.generated_at, actor.tenant_id COLLATE "C", actor.id COLLATE "C")
-              > (
-                  sqlc.narg(cursor_generated_at)::timestamptz,
-                  sqlc.arg(cursor_tenant_id)::text COLLATE "C",
-                  sqlc.arg(cursor_owner_actor_id)::text COLLATE "C"
-              )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM public.river_job job
+          WHERE job.kind = 'maintenance.personal_pulse_synthesize'
+            AND job.args->>'tenant_id' = actor.tenant_id
+            AND job.args->>'owner_actor_id' = actor.id
+            AND job.state IN ('available', 'pending', 'retryable', 'running', 'scheduled')
       )
-  )
+),
+ranked AS (
+    SELECT
+        eo.tenant_id,
+        eo.owner_actor_id,
+        eo.account_id,
+        eo.auto_nightly_enabled,
+        eo.local_morning_hour,
+        eo.timezone,
+        lg.generated_at AS last_generated_at,
+        eo.synthesis_requested_at
+    FROM eligible_owners eo
+    LEFT JOIN latest_gen lg
+      ON lg.tenant_id = eo.tenant_id
+     AND lg.owner_actor_id = eo.owner_actor_id
+    WHERE (
+          eo.auto_nightly_enabled = true
+          OR (
+              lg.generated_at IS NOT NULL
+              AND lg.generated_at <= sqlc.arg(incremental_cutoff)::timestamptz
+          )
+      )
+      AND NOT (
+          eo.synthesis_requested_at IS NOT NULL
+          AND eo.synthesis_requested_at >= sqlc.arg(in_flight_cutoff)::timestamptz
+          AND (lg.generated_at IS NULL OR eo.synthesis_requested_at >= lg.generated_at)
+      )
+      AND (
+          NOT sqlc.arg(has_cursor)::boolean
+          OR (
+              NOT sqlc.arg(cursor_has_generated_at)::boolean
+              AND (
+                  lg.generated_at IS NOT NULL
+                  OR (eo.tenant_id COLLATE "C", eo.owner_actor_id COLLATE "C")
+                     > (sqlc.arg(cursor_tenant_id)::text COLLATE "C", sqlc.arg(cursor_owner_actor_id)::text COLLATE "C")
+              )
+          )
+          OR (
+              sqlc.arg(cursor_has_generated_at)::boolean
+              AND lg.generated_at IS NOT NULL
+          )
+      )
+    ORDER BY
+        (lg.generated_at IS NOT NULL) ASC,
+        lg.generated_at ASC NULLS FIRST,
+        eo.tenant_id COLLATE "C" ASC,
+        eo.owner_actor_id COLLATE "C" ASC
+    LIMIT sqlc.arg(limit_rows)::integer
+)
+SELECT
+    r.tenant_id,
+    r.owner_actor_id,
+    coalesce(account.generation_language, '')::text AS generation_language,
+    r.auto_nightly_enabled,
+    r.local_morning_hour,
+    r.timezone,
+    r.last_generated_at,
+    latest_ed.edition_day AS last_edition_day,
+    r.synthesis_requested_at
+FROM ranked r
+LEFT JOIN public.accounts account
+  ON account.id = r.account_id
+LEFT JOIN LATERAL (
+    SELECT e.edition_day
+    FROM public.personal_pulse_editions e
+    WHERE r.last_generated_at IS NOT NULL
+      AND e.tenant_id = r.tenant_id
+      AND e.owner_actor_id = r.owner_actor_id
+      AND e.generated_at = r.last_generated_at
+    ORDER BY e.edition_day DESC, e.locale ASC
+    LIMIT 1
+) latest_ed ON true
 ORDER BY
-    (latest.generated_at IS NOT NULL) ASC,
-    latest.generated_at ASC NULLS FIRST,
-    actor.tenant_id COLLATE "C" ASC,
-    actor.id COLLATE "C" ASC
-LIMIT sqlc.arg(limit_rows)::integer;
+    (r.last_generated_at IS NOT NULL) ASC,
+    r.last_generated_at ASC NULLS FIRST,
+    r.tenant_id COLLATE "C" ASC,
+    r.owner_actor_id COLLATE "C" ASC;
 
 -- name: CountOwnerPulseSignalsSince :one
 -- Lightweight count of significant new signals since last synthesis to drive
