@@ -670,9 +670,7 @@ object WorldRadioPlaybackMachine {
             bus.isPlaying -> WorldRadioPlaybackStatus.PLAYING
             bus.playbackState == androidx.media3.common.Player.STATE_BUFFERING && bus.playWhenReady ->
                 WorldRadioPlaybackStatus.BUFFERING
-            bus.playbackState == androidx.media3.common.Player.STATE_READY &&
-                !bus.playWhenReady &&
-                state.playbackStatus != WorldRadioPlaybackStatus.IDLE ->
+            bus.playbackState == androidx.media3.common.Player.STATE_READY && !bus.isPlaying ->
                 WorldRadioPlaybackStatus.PAUSED
             else -> state.playbackStatus
         }

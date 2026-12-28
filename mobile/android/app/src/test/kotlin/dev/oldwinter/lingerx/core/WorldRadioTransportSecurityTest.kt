@@ -2184,7 +2184,7 @@ class WorldRadioTransportSecurityTest {
         assertSame("server.close() must expose exact unprovoked IOException cause", unprovokedIo, err2.cause)
 
         // 3. allowClientCancellationIo=true + premature SocketException thrown BEFORE server.close()
-        //    (deterministic latch ensures handler threw before shutdown — never races with server.close()!)
+        //    (deterministic latch ensures handler threw before shutdown -- never races with server.close()!)
         val sockThrew = CountDownLatch(1)
         val prematureSocket = java.net.SocketException("premature-socket-error")
         val serverPrematureSocket = startRawLocalTlsServer(allowClientCancellationIo = true) { _, _ ->
@@ -4081,6 +4081,452 @@ class WorldRadioTransportSecurityTest {
         assertEquals(listOf("st-a", "st-b"), ctrl2.playedCalls.map { it.first.stationUuid })
     }
 
+    @Test
+    fun `watchdog clears on OFFLINE_BLOCKED with monotonic alarm id across offline expiry and early reconnect`() {
+        // [P2-1] Every non-BUFFERING state (including OFFLINE_BLOCKED) cancels and clears the watchdog,
+        // and each armed watchdog gets a unique monotonic alarmId so reconnect always arms a fresh timer.
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3")
+        val stationB = testStation("st-b", "Station B", "https://origin.radio.test/b.mp3")
+
+        // (1) offlineExpiryThenReconnect: A BUFFERING -> go offline -> expiring alarm reconciles OFFLINE_BLOCKED
+        //     and clears armed state -> reconnect online -> fresh alarm #2 is armed and skips after full interval!
+        val h1 = CoordinatorTestHarness(listOf(stationA, stationB))
+        h1.coordinator.requestPlayStation(stationA)
+        val gen1 = h1.coordinator.activeStreamGeneration
+        val ctrl1 = FakeMediaControllerHandle()
+        h1.connections.single().completeSuccess(ctrl1)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_BUFFERING,
+            isPlaying = false,
+            playWhenReady = true,
+            expectedGeneration = gen1,
+        )
+        h1.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        val (key1, alarm1) = h1.scheduledWatchdogAlarms.single()
+        assertEquals(WorldRadioWatchdogKey(gen1, 0L, 0L), key1)
+        assertTrue(h1.watchdogActive)
+
+        // Lose connectivity, then alarm #1 expires while offline!
+        h1.networkOnline = false
+        h1.coordinator.applyNetworkOnlineState(false)
+        h1.coordinator.onBufferingWatchdogTimeout(stationA, key1, alarm1)
+        assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, h1.state.value.playbackStatus)
+        assertFalse("Watchdog must be cleared after offline timeout reconciliation", h1.watchdogActive)
+        assertNull(h1.armedWatchdogKey)
+        assertEquals(0L, h1.activeWatchdogAlarmId)
+        assertEquals(listOf("st-a"), ctrl1.playedCalls.map { it.first.stationUuid })
+
+        // Reconnect online: MUST schedule a brand-new alarm #2 (never stuck buffering forever without alarm!).
+        h1.networkOnline = true
+        h1.coordinator.onNetworkOnlineChanged(true)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, h1.state.value.playbackStatus)
+        assertTrue("Reconnect into BUFFERING must arm fresh watchdog", h1.watchdogActive)
+        assertEquals(2, h1.scheduledWatchdogAlarms.size)
+        val (key2, alarm2) = h1.scheduledWatchdogAlarms[1]
+        assertTrue("Fresh alarmId must be strictly newer", alarm2 > alarm1)
+
+        // Stale alarm #1 callback is rejected; only new alarm #2 triggers skip to B!
+        h1.coordinator.onBufferingWatchdogTimeout(stationA, key1, alarm1)
+        assertEquals(stationA, h1.state.value.currentStation)
+        assertEquals(listOf("st-a"), ctrl1.playedCalls.map { it.first.stationUuid })
+
+        h1.coordinator.onBufferingWatchdogTimeout(stationA, key2, alarm2)
+        assertEquals(stationB, h1.state.value.currentStation)
+        assertEquals(1, h1.state.value.retryAttempt)
+        assertEquals(listOf("st-a", "st-b"), ctrl1.playedCalls.map { it.first.stationUuid })
+
+        // (2) reconnectBeforeExpiry: A BUFFERING -> collect OFFLINE_BLOCKED (cancels & clears alarm #1!) ->
+        //     reconnect 50ms before old deadline -> fresh alarm #2 armed, old alarm #1 rejected!
+        WorldRadioPlaybackBus.resetForTests()
+        val h2 = CoordinatorTestHarness(listOf(stationA, stationB))
+        h2.coordinator.requestPlayStation(stationA)
+        val gen2 = h2.coordinator.activeStreamGeneration
+        val ctrl2 = FakeMediaControllerHandle()
+        h2.connections.single().completeSuccess(ctrl2)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_BUFFERING,
+            isPlaying = false,
+            playWhenReady = true,
+            expectedGeneration = gen2,
+        )
+        h2.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        val (earlyKey1, earlyAlarm1) = h2.scheduledWatchdogAlarms.single()
+
+        h2.networkOnline = false
+        h2.coordinator.onNetworkOnlineChanged(false)
+        h2.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, h2.state.value.playbackStatus)
+        assertFalse("Collecting OFFLINE_BLOCKED must cancel & clear watchdog immediately", h2.watchdogActive)
+        assertEquals(0L, h2.activeWatchdogAlarmId)
+
+        // Reconnect before old deadline: fresh alarm #2 scheduled; old alarm #1 MUST NOT fire!
+        h2.networkOnline = true
+        h2.coordinator.onNetworkOnlineChanged(true)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, h2.state.value.playbackStatus)
+        assertEquals(2, h2.scheduledWatchdogAlarms.size)
+        val (earlyKey2, earlyAlarm2) = h2.scheduledWatchdogAlarms[1]
+        assertTrue(earlyAlarm2 > earlyAlarm1)
+
+        h2.coordinator.onBufferingWatchdogTimeout(stationA, earlyKey1, earlyAlarm1)
+        assertEquals("Old canceled alarm must NOT skip to B after brief reconnect", stationA, h2.state.value.currentStation)
+        assertEquals(listOf("st-a"), ctrl2.playedCalls.map { it.first.stationUuid })
+
+        // Ordinary repeated BUFFERING snapshots keep the SAME live alarm without resetting!
+        h2.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        h2.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(2, h2.scheduledWatchdogAlarms.size)
+        assertEquals(earlyAlarm2, h2.activeWatchdogAlarmId)
+
+        h2.coordinator.onBufferingWatchdogTimeout(stationA, earlyKey2, earlyAlarm2)
+        assertEquals(stationB, h2.state.value.currentStation)
+        assertEquals(1, h2.state.value.retryAttempt)
+        assertEquals(listOf("st-a", "st-b"), ctrl2.playedCalls.map { it.first.stationUuid })
+
+        // (3) Offline WITHOUT any intervening bus snapshot (icyTitle already empty):
+        //     onNetworkOnlineChanged(false) immediately transitions BUFFERING -> OFFLINE_BLOCKED & clears alarm #1;
+        //     reconnecting before old deadline arms fresh alarm #2 and rejects stale alarm #1!
+        WorldRadioPlaybackBus.resetForTests()
+        val h3 = CoordinatorTestHarness(listOf(stationA, stationB))
+        h3.coordinator.requestPlayStation(stationA)
+        val gen3 = h3.coordinator.activeStreamGeneration
+        val ctrl3 = FakeMediaControllerHandle()
+        h3.connections.single().completeSuccess(ctrl3)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_BUFFERING,
+            isPlaying = false,
+            playWhenReady = true,
+            expectedGeneration = gen3,
+        )
+        h3.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        val (noSnapKey1, noSnapAlarm1) = h3.scheduledWatchdogAlarms.single()
+
+        h3.networkOnline = false
+        h3.coordinator.onNetworkOnlineChanged(false)
+        assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, h3.state.value.playbackStatus)
+        assertFalse("Offline while BUFFERING must cancel watchdog even with zero bus emissions", h3.watchdogActive)
+        assertEquals(0L, h3.activeWatchdogAlarmId)
+
+        h3.networkOnline = true
+        h3.coordinator.onNetworkOnlineChanged(true)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, h3.state.value.playbackStatus)
+        assertEquals(2, h3.scheduledWatchdogAlarms.size)
+        val (noSnapKey2, noSnapAlarm2) = h3.scheduledWatchdogAlarms[1]
+        assertTrue(noSnapAlarm2 > noSnapAlarm1)
+        h3.coordinator.onBufferingWatchdogTimeout(stationA, noSnapKey1, noSnapAlarm1)
+        assertEquals(stationA, h3.state.value.currentStation)
+        h3.coordinator.onBufferingWatchdogTimeout(stationA, noSnapKey2, noSnapAlarm2)
+        assertEquals(stationB, h3.state.value.currentStation)
+
+        // (4) Coalesced background ConnectivityManager offline -> online blip before Main runs:
+        //     offlineTransitionEpoch ensures stale alarm #1 rearms alarm #2 instead of skipping after 50ms!
+        WorldRadioPlaybackBus.resetForTests()
+        val h4 = CoordinatorTestHarness(listOf(stationA, stationB))
+        h4.coordinator.requestPlayStation(stationA)
+        val gen4 = h4.coordinator.activeStreamGeneration
+        val ctrl4 = FakeMediaControllerHandle()
+        h4.connections.single().completeSuccess(ctrl4)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_BUFFERING,
+            isPlaying = false,
+            playWhenReady = true,
+            expectedGeneration = gen4,
+        )
+        h4.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        val (blipKey1, blipAlarm1) = h4.scheduledWatchdogAlarms.single()
+
+        h4.networkOnline = false
+        h4.coordinator.applyNetworkOnlineState(false)
+        h4.networkOnline = true
+        h4.coordinator.applyNetworkOnlineState(true)
+
+        // Stale alarm #1 arrives before reconcileConnectivityOnMain(): MUST rearm alarm #2 without skipping!
+        h4.coordinator.onBufferingWatchdogTimeout(stationA, blipKey1, blipAlarm1)
+        assertEquals(stationA, h4.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, h4.state.value.playbackStatus)
+        assertEquals(2, h4.scheduledWatchdogAlarms.size)
+        val (blipKey2, blipAlarm2) = h4.scheduledWatchdogAlarms[1]
+        assertTrue(blipAlarm2 > blipAlarm1)
+        assertEquals(listOf("st-a"), ctrl4.playedCalls.map { it.first.stationUuid })
+
+        h4.coordinator.onBufferingWatchdogTimeout(stationA, blipKey2, blipAlarm2)
+        assertEquals(stationB, h4.state.value.currentStation)
+        assertEquals(listOf("st-a", "st-b"), ctrl4.playedCalls.map { it.first.stationUuid })
+    }
+
+    @Test
+    fun `unpaused active error deferred during later pause still recovers on resume in split collection`() {
+        // [P2-2] Split collection: A PLAYING -> unpaused error + STATE_IDLE -> later playWhenReady=false ->
+        // collect #1 (PAUSED, error deferred!) -> playWhenReady=true while still STATE_IDLE -> collect #2
+        // MUST still recover ONCE to [A, B], retry=1!
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3")
+        val stationB = testStation("st-b", "Station B", "https://origin.radio.test/b.mp3")
+
+        // (1) playingIdleToggleSplitCollection -> recovers ONCE to [A, B], retry=1!
+        val h1 = CoordinatorTestHarness(listOf(stationA, stationB))
+        h1.coordinator.requestPlayStation(stationA)
+        val gen1 = h1.coordinator.activeStreamGeneration
+        val ctrl1 = FakeMediaControllerHandle()
+        h1.connections.single().completeSuccess(ctrl1)
+        val item1 = MediaItem.Builder().setMediaId(WorldRadioPlaybackBus.encodeStreamMediaId(gen1, "st-a")).build()
+        val et1 = singleWindowEventTime(item1)
+
+        var p1State = Player.STATE_READY
+        var p1Playing = true
+        var p1Pwr = true
+        val player1 = Proxy.newProxyInstance(
+            Player::class.java.classLoader,
+            arrayOf(Player::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "getPlaybackState" -> p1State
+                "isPlaying" -> p1Playing
+                "getPlayWhenReady" -> p1Pwr
+                "getMediaItemCount" -> 1
+                "getCurrentMediaItem" -> item1
+                else -> defaultValueForReturnType(method.returnType)
+            }
+        } as Player
+        val bridge1 = WorldRadioPlayerEventBridge(player1)
+
+        bridge1.onIsPlayingChanged(et1, true)
+        h1.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PLAYING, h1.state.value.playbackStatus)
+
+        // Unpaused active error + STATE_IDLE + later notification pause (false), then COLLECT #1!
+        p1Playing = false
+        bridge1.onPlayerError(et1, TestPlaybackException("split-unpaused-err", PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED))
+        p1State = Player.STATE_IDLE
+        bridge1.onPlaybackStateChanged(et1, Player.STATE_IDLE)
+        p1Pwr = false
+        bridge1.onPlayWhenReadyChanged(et1, false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+
+        h1.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PAUSED, h1.state.value.playbackStatus)
+        assertEquals(stationA, h1.state.value.currentStation)
+        assertFalse(h1.timersActive)
+        assertEquals(listOf("st-a"), ctrl1.playedCalls.map { it.first.stationUuid })
+
+        // Resume (true) while STILL STATE_IDLE (no reprepare), then COLLECT #2 -> MUST recover ONCE to B!
+        p1Pwr = true
+        bridge1.onPlayWhenReadyChanged(et1, true, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+        h1.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals("Deferred unpaused error must recover when resumed in STATE_IDLE", stationB, h1.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, h1.state.value.playbackStatus)
+        assertEquals(1, h1.state.value.retryAttempt)
+        assertEquals(listOf("st-a", "st-b"), ctrl1.playedCalls.map { it.first.stationUuid })
+
+        // (2) Control: if collect #2 instead has genuine reprepare (STATE_BUFFERING + true), deferred error
+        //     is superseded cleanly without skipping!
+        WorldRadioPlaybackBus.resetForTests()
+        val h2 = CoordinatorTestHarness(listOf(stationA, stationB))
+        h2.coordinator.requestPlayStation(stationA)
+        val gen2 = h2.coordinator.activeStreamGeneration
+        val ctrl2 = FakeMediaControllerHandle()
+        h2.connections.single().completeSuccess(ctrl2)
+        val item2 = MediaItem.Builder().setMediaId(WorldRadioPlaybackBus.encodeStreamMediaId(gen2, "st-a")).build()
+        val et2 = singleWindowEventTime(item2)
+
+        var p2State = Player.STATE_READY
+        var p2Playing = true
+        var p2Pwr = true
+        val player2 = Proxy.newProxyInstance(
+            Player::class.java.classLoader,
+            arrayOf(Player::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "getPlaybackState" -> p2State
+                "isPlaying" -> p2Playing
+                "getPlayWhenReady" -> p2Pwr
+                "getMediaItemCount" -> 1
+                "getCurrentMediaItem" -> item2
+                else -> defaultValueForReturnType(method.returnType)
+            }
+        } as Player
+        val bridge2 = WorldRadioPlayerEventBridge(player2)
+
+        bridge2.onIsPlayingChanged(et2, true)
+        h2.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        p2Playing = false
+        bridge2.onPlayerError(et2, TestPlaybackException("split-err-reprepared", PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED))
+        p2State = Player.STATE_IDLE
+        bridge2.onPlaybackStateChanged(et2, Player.STATE_IDLE)
+        p2Pwr = false
+        bridge2.onPlayWhenReadyChanged(et2, false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+        h2.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PAUSED, h2.state.value.playbackStatus)
+
+        p2State = Player.STATE_BUFFERING
+        bridge2.onPlaybackStateChanged(et2, Player.STATE_BUFFERING)
+        p2Pwr = true
+        bridge2.onPlayWhenReadyChanged(et2, true, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+        h2.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(stationA, h2.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, h2.state.value.playbackStatus)
+        assertEquals(0, h2.state.value.retryAttempt)
+        assertTrue(h2.watchdogActive)
+        assertEquals(listOf("st-a"), ctrl2.playedCalls.map { it.first.stationUuid })
+
+        // (3) Control: error recorded WHILE explicitly paused (lastErrorExplicitPaused=true) is consumed
+        //     immediately without skipping even if resumed while still STATE_IDLE!
+        WorldRadioPlaybackBus.resetForTests()
+        val h3 = CoordinatorTestHarness(listOf(stationA, stationB))
+        h3.coordinator.requestPlayStation(stationA)
+        val gen3 = h3.coordinator.activeStreamGeneration
+        val ctrl3 = FakeMediaControllerHandle()
+        h3.connections.single().completeSuccess(ctrl3)
+        val item3 = MediaItem.Builder().setMediaId(WorldRadioPlaybackBus.encodeStreamMediaId(gen3, "st-a")).build()
+        val et3 = singleWindowEventTime(item3)
+
+        var p3State = Player.STATE_BUFFERING
+        var p3Pwr = false
+        val player3 = Proxy.newProxyInstance(
+            Player::class.java.classLoader,
+            arrayOf(Player::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "getPlaybackState" -> p3State
+                "isPlaying" -> false
+                "getPlayWhenReady" -> p3Pwr
+                "getMediaItemCount" -> 1
+                "getCurrentMediaItem" -> item3
+                else -> defaultValueForReturnType(method.returnType)
+            }
+        } as Player
+        val bridge3 = WorldRadioPlayerEventBridge(player3)
+
+        bridge3.onPlayWhenReadyChanged(et3, false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+        bridge3.onPlayerError(et3, TestPlaybackException("recorded-while-paused", PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED))
+        p3State = Player.STATE_IDLE
+        bridge3.onPlaybackStateChanged(et3, Player.STATE_IDLE)
+        h3.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PAUSED, h3.state.value.playbackStatus)
+
+        p3Pwr = true
+        bridge3.onPlayWhenReadyChanged(et3, true, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+        h3.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals("Error recorded while paused must remain consumed without skipping", stationA, h3.state.value.currentStation)
+        assertEquals(0, h3.state.value.retryAttempt)
+        assertEquals(listOf("st-a"), ctrl3.playedCalls.map { it.first.stationUuid })
+    }
+
+    @Test
+    fun `suppressed STATE_READY with playWhenReady true and isPlaying false pauses timers without user pause latch`() {
+        // [P2-3] suppressedReadyAfterActiveFailure: A PLAYING -> active error -> IDLE -> reprepare BUFFERING ->
+        // STATE_READY (playWhenReady=true, isPlaying=false) -> PAUSED with timers stopped and NO user-pause latch ->
+        // subsequent isPlaying=true immediately restores PLAYING and restarts timers!
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3")
+        val stationB = testStation("st-b", "Station B", "https://origin.radio.test/b.mp3")
+
+        val h = CoordinatorTestHarness(listOf(stationA, stationB))
+        h.coordinator.requestPlayStation(stationA)
+        val gen = h.coordinator.activeStreamGeneration
+        val ctrl = FakeMediaControllerHandle()
+        h.connections.single().completeSuccess(ctrl)
+        val item = MediaItem.Builder().setMediaId(WorldRadioPlaybackBus.encodeStreamMediaId(gen, "st-a")).build()
+        val et = singleWindowEventTime(item)
+
+        var pState = Player.STATE_READY
+        var pPlaying = true
+        val player = Proxy.newProxyInstance(
+            Player::class.java.classLoader,
+            arrayOf(Player::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "getPlaybackState" -> pState
+                "isPlaying" -> pPlaying
+                "getPlayWhenReady" -> true
+                "getMediaItemCount" -> 1
+                "getCurrentMediaItem" -> item
+                else -> defaultValueForReturnType(method.returnType)
+            }
+        } as Player
+        val bridge = WorldRadioPlayerEventBridge(player)
+
+        bridge.onIsPlayingChanged(et, true)
+        h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PLAYING, h.state.value.playbackStatus)
+        assertTrue(h.timersActive)
+
+        // Conflated active error -> IDLE -> genuine reprepare BUFFERING -> suppressed READY (playWhenReady=true, isPlaying=false)!
+        pPlaying = false
+        bridge.onPlayerError(et, TestPlaybackException("transient-err", PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED))
+        pState = Player.STATE_IDLE
+        bridge.onPlaybackStateChanged(et, Player.STATE_IDLE)
+        pState = Player.STATE_BUFFERING
+        bridge.onPlaybackStateChanged(et, Player.STATE_BUFFERING)
+        pState = Player.STATE_READY
+        bridge.onPlaybackStateChanged(et, Player.STATE_READY)
+
+        h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals("Suppressed READY (isPlaying=false) must reduce to PAUSED so timers stop", WorldRadioPlaybackStatus.PAUSED, h.state.value.playbackStatus)
+        assertEquals(WorldRadioNetworkMode.IDLE, h.state.value.networkMode)
+        assertEquals(stationA, h.state.value.currentStation)
+        assertEquals(0, h.state.value.retryAttempt)
+        assertFalse("Timers must NOT tick while audio is suppressed/silent", h.timersActive)
+        assertFalse(h.watchdogActive)
+        assertEquals(listOf("st-a"), ctrl.playedCalls.map { it.first.stationUuid })
+
+        // Audio focus regained (isPlaying=true): immediately transitions back to PLAYING and restarts timers!
+        pPlaying = true
+        bridge.onIsPlayingChanged(et, true)
+        h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PLAYING, h.state.value.playbackStatus)
+        assertEquals(WorldRadioNetworkMode.STREAMING_HTTPS, h.state.value.networkMode)
+        assertTrue("Timers must restart once isPlaying becomes true again", h.timersActive)
+        assertEquals(listOf("st-a"), ctrl.playedCalls.map { it.first.stationUuid })
+
+        // (2) Active failure + STATE_IDLE (with playWhenReady=false, NOT an explicit pause) right after
+        //     suppressed STATE_READY MUST still recover ONCE to [A, B], retry=1 (no phantom user-pause latch)!
+        WorldRadioPlaybackBus.resetForTests()
+        val h2 = CoordinatorTestHarness(listOf(stationA, stationB))
+        h2.coordinator.requestPlayStation(stationA)
+        val gen2 = h2.coordinator.activeStreamGeneration
+        val ctrl2 = FakeMediaControllerHandle()
+        h2.connections.single().completeSuccess(ctrl2)
+        val item2 = MediaItem.Builder().setMediaId(WorldRadioPlaybackBus.encodeStreamMediaId(gen2, "st-a")).build()
+        val et2 = singleWindowEventTime(item2)
+
+        var p2State = Player.STATE_READY
+        var p2Playing = true
+        var p2Pwr = true
+        val player2 = Proxy.newProxyInstance(
+            Player::class.java.classLoader,
+            arrayOf(Player::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "getPlaybackState" -> p2State
+                "isPlaying" -> p2Playing
+                "getPlayWhenReady" -> p2Pwr
+                "getMediaItemCount" -> 1
+                "getCurrentMediaItem" -> item2
+                else -> defaultValueForReturnType(method.returnType)
+            }
+        } as Player
+        val bridge2 = WorldRadioPlayerEventBridge(player2)
+
+        bridge2.onIsPlayingChanged(et2, true)
+        h2.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PLAYING, h2.state.value.playbackStatus)
+
+        // Audio focus suppressed -> PAUSED with timers off, NO user pause latch.
+        p2Playing = false
+        bridge2.onIsPlayingChanged(et2, false)
+        h2.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PAUSED, h2.state.value.playbackStatus)
+        assertFalse(h2.timersActive)
+
+        // Unpaused error + STATE_IDLE with playWhenReady=false (not an explicit user pause) -> recovers ONCE!
+        bridge2.onPlayerError(et2, TestPlaybackException("suppressed-active-err", PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED))
+        p2State = Player.STATE_IDLE
+        p2Pwr = false
+        bridge2.onPlaybackStateChanged(et2, Player.STATE_IDLE)
+        h2.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(stationB, h2.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, h2.state.value.playbackStatus)
+        assertEquals(1, h2.state.value.retryAttempt)
+        assertEquals(listOf("st-a", "st-b"), ctrl2.playedCalls.map { it.first.stationUuid })
+    }
+
     private fun testStation(uuid: String, name: String, url: String): WorldRadioStation =
         WorldRadioStation(
             stationUuid = uuid,
@@ -4167,8 +4613,10 @@ class WorldRadioTransportSecurityTest {
         )
         val connections = mutableListOf<FakePendingControllerConnection>()
         var armedWatchdogKey: WorldRadioWatchdogKey? = null
+        var activeWatchdogAlarmId: Long = 0L
         val scheduledWatchdogKeys = mutableListOf<WorldRadioWatchdogKey>()
-        val watchdogActive: Boolean get() = armedWatchdogKey != null
+        val scheduledWatchdogAlarms = mutableListOf<Pair<WorldRadioWatchdogKey, Long>>()
+        val watchdogActive: Boolean get() = armedWatchdogKey != null && activeWatchdogAlarmId > 0L
         var timersActive: Boolean = false
         var networkOnline: Boolean = true
         var connectivitySamplesCount: Int = 0
@@ -4180,11 +4628,16 @@ class WorldRadioTransportSecurityTest {
             connectController = { connId, onDisconnected ->
                 FakePendingControllerConnection(connId, onDisconnected).also { connections.add(it) }
             },
-            onScheduleWatchdog = { _, key ->
+            onScheduleWatchdog = { _, key, alarmId ->
                 armedWatchdogKey = key
+                activeWatchdogAlarmId = alarmId
                 scheduledWatchdogKeys.add(key)
+                scheduledWatchdogAlarms.add(key to alarmId)
             },
-            onCancelWatchdog = { armedWatchdogKey = null },
+            onCancelWatchdog = {
+                armedWatchdogKey = null
+                activeWatchdogAlarmId = 0L
+            },
             onSyncTimers = { committed ->
                 timersActive = committed.playbackStatus == WorldRadioPlaybackStatus.PLAYING ||
                     committed.playbackStatus == WorldRadioPlaybackStatus.AMBIENT_LOCAL
