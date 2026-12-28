@@ -339,7 +339,13 @@ function RoutineDialogForm({
       : null;
 
   const mutatingRef = useRef(false);
-  const preflight = useRoutinePreflight(client, tenantId ?? "", mention, draft);
+  const preflight = useRoutinePreflight(
+    client,
+    tenantId ?? "",
+    mention,
+    draft,
+    isEditingWatchPr,
+  );
   const { copy } = preflight;
   const draftConflict =
     local && local.revision !== (baselineRoutine?.revision ?? null);
@@ -863,8 +869,7 @@ function RoutineDialogForm({
 
   function requestClose() {
     if (busy || mutatingRef.current) return;
-    if (resumed) discardLocal();
-    else onClose();
+    onClose();
   }
 
   const cadence = (() => {

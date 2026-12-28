@@ -135,11 +135,24 @@ describe("disabled local automation drafts", () => {
     const base = emptyRoutineDraft();
     expect(
       routineSources({ ...base, instruction: "Check Gmail and GitHub" }),
-    ).toEqual([]);
-    expect(routineSources({ ...base, mode: "watch_pr" })).toEqual(["github"]);
+    ).toEqual({ triggers: [], delivery: undefined });
+    const watch = {
+      ...base,
+      mode: "watch_pr" as const,
+      resultsToMode: "linear_issue" as const,
+      resultsToTarget: "acme-ws:ENG-123",
+    };
+    expect(routineSources(watch)).toEqual({
+      triggers: ["github"],
+      delivery: undefined,
+    });
+    expect(routineSources(watch, true)).toEqual({
+      triggers: ["github"],
+      delivery: { provider: "linear", scope: "acme-ws", imId: undefined },
+    });
     expect(
       routineSources({ ...base, mode: "once_wait", waitEventSource: "linear" }),
-    ).toEqual(["linear"]);
+    ).toEqual({ triggers: ["linear"], delivery: undefined });
     expect(
       routineSources({
         ...base,
@@ -151,7 +164,10 @@ describe("disabled local automation drafts", () => {
         ],
         resultsToMode: "linear_issue",
       }),
-    ).toEqual(["calendar", "slack", "linear"]);
+    ).toEqual({
+      triggers: ["calendar", "slack"],
+      delivery: { provider: "linear", scope: undefined, imId: undefined },
+    });
   });
 
   it("supplies all local strings in both languages and falls back to English", () => {

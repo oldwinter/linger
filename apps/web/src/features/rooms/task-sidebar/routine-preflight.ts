@@ -1,3 +1,4 @@
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useQuery } from "@tanstack/react-query";
 
 import { tenantExternalConnectionsQueryOptions } from "@/features/apps/connected-apps-queries";
@@ -8,10 +9,12 @@ import type {
   TeamHubExternalConnection,
   TeamHubLocalComputerPage,
   TeamHubTenantAgent,
+  TeamHubTenantAgentAvailabilitySnapshot,
 } from "@/features/teamhub/teamhub-types";
 import { useTranslation } from "@/i18n/use-translation";
 
 import { tenantAgentsQueryOptions } from "../bootstrap-queries";
+import { tenantAgentAvailabilityQueryOptions } from "../room-queries";
 import {
   channelDisplayName,
   normalizeChannelProvider,
@@ -21,7 +24,6 @@ import {
   type IMChannelBinding,
 } from "../side-chat/another-me-channels-lingerx/use-channel-runtime-status";
 import type { RoutineDraft } from "./routine-cadence";
-import { routinesMessages } from "./routines.messages";
 import {
   containsRedactedSentinel,
   type EventRuleSourceKey,
@@ -39,7 +41,27 @@ export interface WebhookOption {
   readonly enabled: boolean;
 }
 
-export function routineSources(draft: RoutineDraft) {
+type ExternalBinding = components["schemas"]["ExternalChannelBinding"];
+
+function deliveryTarget(draft: RoutineDraft, editingWatchPr: boolean) {
+  if (draft.mode === "watch_pr" && !editingWatchPr) return;
+  const mode = draft.resultsToMode;
+  if (mode !== "external_channel" && mode !== "linear_issue") return;
+  const parts = normalizeExternalResultsTarget(
+    mode,
+    draft.resultsToTarget,
+  )?.display.split(":");
+  if (mode === "external_channel" && !parts) return;
+  return {
+    provider:
+      mode === "linear_issue" ? ("linear" as const) : ("slack" as const),
+    scope: parts?.length === 2 ? parts[0] : undefined,
+    imId:
+      mode === "external_channel" && parts?.length === 1 ? parts[0] : undefined,
+  };
+}
+
+export function routineSources(draft: RoutineDraft, editingWatchPr = false) {
   const sources = new Set<EventRuleSourceKey>();
   if (draft.mode === "event_listener") {
     for (const rule of draft.eventRules) sources.add(rule.source);
@@ -48,9 +70,11 @@ export function routineSources(draft: RoutineDraft) {
     const spec = getEventSourceSpec(draft.waitEventSource);
     if (spec) sources.add(spec.source);
   }
-  if (draft.resultsToMode === "linear_issue" && draft.mode !== "watch_pr")
-    sources.add("linear");
-  return [...sources];
+  // A delivery binding can satisfy a destination, but cannot authorize its event trigger.
+  return {
+    triggers: [...sources],
+    delivery: deliveryTarget(draft, editingWatchPr),
+  };
 }
 
 export function useRoutinePreflight(
@@ -58,31 +82,22 @@ export function useRoutinePreflight(
   tenantId: string,
   actorId: string,
   draft: RoutineDraft,
+  editingWatchPr: boolean,
 ) {
   const { language, t } = useTranslation();
   const copy = preflightCopy(language);
-  const sources = routineSources(draft);
+  const { triggers: sources, delivery } = routineSources(draft, editingWatchPr);
   const channelSource =
     draft.mode === "once_wait" && draft.waitEventSource === "channel"
       ? normalizeChannelProvider(
-          draft.waitEventKey.trim().replace(/^channel:/u, ""),
+          draft.waitEventKey.trim().replace(/^channel:/iu, ""),
         )
       : null;
-  const delivery =
-    draft.mode !== "watch_pr" && draft.resultsToMode === "external_channel"
-      ? normalizeExternalResultsTarget(
-          "external_channel",
-          draft.resultsToTarget,
-        )?.display.split(":")
-      : undefined;
-  const bindingId = delivery?.[0];
-  const needsBindings = Boolean(
-    bindingId && delivery?.length === 2 && tenantId && actorId,
-  );
-  const needsChannels = Boolean(channelSource || (bindingId && !needsBindings));
+  const needsBindings = Boolean(delivery && tenantId && actorId);
+  const needsChannels = Boolean(channelSource || delivery?.imId);
   const needsApps =
     sources.some((source) => source !== "webhook") ||
-    needsBindings ||
+    Boolean(delivery) ||
     channelSource === "slack";
   const needsWebhooks = sources.includes("webhook");
   const needsAgent = Boolean(actorId);
@@ -107,6 +122,12 @@ export function useRoutinePreflight(
     ...tenantAgentsQueryOptions(client, tenantId),
     ...live,
     enabled: needsAgent && Boolean(tenantId),
+  });
+  const availability = useQuery({
+    ...tenantAgentAvailabilityQueryOptions(client, tenantId),
+    ...live,
+    enabled: needsAgent && Boolean(tenantId),
+    refetchInterval: false,
   });
   const computers = useQuery({
     ...localComputersQueryOptions(client, tenantId),
@@ -160,50 +181,79 @@ export function useRoutinePreflight(
     directory: TeamHubTenantAgent[] | undefined,
     inventory: TeamHubLocalComputerPage["items"] | undefined,
     im: IMChannelBinding[] | undefined,
-    agentBindings: { id: string; enabled: boolean }[] | undefined,
+    agentBindings: ExternalBinding[] | undefined,
+    snapshots: TeamHubTenantAgentAvailabilitySnapshot[] | undefined,
   ) {
-    const missingApps = [];
+    const missingApps: { name: string; reason: string; channel?: boolean }[] =
+      [];
     const connected = (binding: IMChannelBinding) =>
       binding.enabled && binding.runtime_status === "connected";
-    if (
-      channelSource &&
-      !im?.some((item) => item.provider === channelSource && connected(item)) &&
-      !(
-        channelSource === "slack" &&
-        apps &&
-        isSourceConnected("slack", apps, 0)
-      )
-    ) {
-      missingApps.push({
-        name: channelDisplayName(channelSource, t),
-        reason: im ? copy.disconnected : copy.unavailable,
-      });
-    }
-    if (bindingId) {
-      const binding = im?.find((item) => item.id === bindingId);
-      const ready = needsBindings
-        ? agentBindings?.some(
-            (item) => item.id === bindingId && item.enabled,
-          ) ||
-          apps?.some(
-            (item) =>
-              item.id === bindingId &&
-              item.provider === "slack" &&
-              item.status === "active",
-          )
-        : binding && connected(binding);
-      if (!ready)
+    if (channelSource) {
+      const channels = im?.filter((item) => item.provider === channelSource);
+      const slack = channelSource === "slack";
+      const oauth = slack
+        ? apps?.filter((item) => item.provider === "slack")
+        : [];
+      if (
+        !channels?.some(connected) &&
+        !oauth?.some((item) => item.status === "active")
+      ) {
         missingApps.push({
-          name: channelDisplayName(
-            binding?.provider,
-            t,
-            t(routinesMessages.eventSourceChannel),
-          ),
+          name: channelDisplayName(channelSource, t),
+          channel: !slack,
           reason:
-            binding?.runtime_status === "auth_expired"
+            !channels || !oauth
+              ? copy.unavailable
+              : oauth.length ||
+                  channels.some(
+                    (item) => item.runtime_status === "auth_expired",
+                  )
+                ? copy.authorization
+                : copy.disconnected,
+        });
+      }
+    }
+    if (delivery) {
+      const { provider, scope, imId } = delivery;
+      const direct = imId ? im?.find((item) => item.id === imId) : undefined;
+      const oauth = apps?.filter((item) => item.provider === provider);
+      // OAuth responses omit workspace IDs. Honor explicit IDs and leave
+      // workspace disambiguation and grant validation to TeamHub.
+      const exact = scope
+        ? oauth?.find((item) => item.id === scope)
+        : undefined;
+      const bindingReady =
+        needsBindings &&
+        agentBindings?.some(
+          (item) =>
+            item.provider === provider &&
+            item.enabled &&
+            (!scope ||
+              item.id === scope ||
+              item.workspace_id?.trim().toLowerCase() === scope.toLowerCase()),
+        );
+      const ready =
+        (direct && connected(direct)) ||
+        (exact
+          ? exact.status === "active"
+          : bindingReady || oauth?.some((item) => item.status === "active"));
+      if (!ready) {
+        const unavailable =
+          !apps || (imId && !im) || (needsBindings && !agentBindings);
+        const isChannel = Boolean(direct && direct.provider !== "slack");
+        missingApps.push({
+          name: direct
+            ? channelDisplayName(direct.provider, t)
+            : t(getEventSourceSpec(provider)!.label),
+          channel: isChannel,
+          reason: unavailable
+            ? copy.unavailable
+            : direct?.runtime_status === "auth_expired" ||
+                (!isChannel && oauth?.length)
               ? copy.authorization
               : copy.disconnected,
         });
+      }
     }
     for (const source of sources) {
       const spec = getEventSourceSpec(source);
@@ -232,19 +282,8 @@ export function useRoutinePreflight(
         }
         continue;
       }
-      const target =
-        source === "linear" && draft.resultsToMode === "linear_issue"
-          ? normalizeExternalResultsTarget(
-              "linear_issue",
-              draft.resultsToTarget,
-            )?.display.split(":")
-          : undefined;
-      const matches =
-        target?.length === 2
-          ? apps?.filter((item) => item.id === target[0])
-          : apps;
-      if (matches && isSourceConnected(source, matches, 0)) continue;
-      const configured = matches?.some((item) =>
+      if (apps && isSourceConnected(source, apps, 0)) continue;
+      const configured = apps?.some((item) =>
         spec.connectionProviders.includes(item.provider),
       );
       missingApps.push({
@@ -270,20 +309,33 @@ export function useRoutinePreflight(
         : (inventory?.find(
             (item) => item.status === "online" && !item.upgrade_required,
           ) ?? inventory?.[0]);
+      // Owned inventory omits computers sponsored by other Room members.
+      const runtime = snapshots?.find(
+        (item) => item.actor_id === actorId,
+      )?.local_runtime_status;
+      const placement =
+        runtime && (!id || runtime.computer_id === id) ? runtime : undefined;
+      const online =
+        computer?.status === "online" ||
+        placement?.computer_status === "online";
       const reason =
-        !inventory || (needsAgent && !directory)
-          ? copy.unavailable
-          : !computer
-            ? copy.missing
-            : computer.upgrade_required
-              ? copy.upgrade
-              : computer.status !== "online"
+        computer?.upgrade_required ||
+        placement?.error_code === "LOCAL_COMPUTER_UPGRADE_REQUIRED"
+          ? copy.upgrade
+          : online
+            ? null
+            : !inventory ||
+                (needsAgent && (!directory || !snapshots)) ||
+                placement?.computer_status === "unknown"
+              ? copy.unavailable
+              : computer || placement
                 ? copy.offline
-                : null;
+                : copy.missing;
       if (reason)
         missingComputers.push({
           name:
             computer?.display_name ||
+            placement?.display_name ||
             agent?.actor.display_name ||
             copy.computer,
           reason,
@@ -297,7 +349,7 @@ export function useRoutinePreflight(
   }
 
   async function recheck() {
-    const [apps, hooks, directory, inventory, im, agentBindings] =
+    const [apps, hooks, directory, inventory, im, agentBindings, snapshots] =
       await Promise.all([
         needsApps ? connections.refetch() : undefined,
         needsWebhooks && tenantId ? webhooks.refetch() : undefined,
@@ -305,6 +357,7 @@ export function useRoutinePreflight(
         needsComputer && tenantId ? computers.refetch() : undefined,
         needsChannels ? channels.refetch() : undefined,
         needsBindings ? bindings.refetch() : undefined,
+        needsAgent && tenantId ? availability.refetch() : undefined,
       ]);
     return evaluate(
       apps?.isSuccess ? apps.data.connections : undefined,
@@ -313,6 +366,7 @@ export function useRoutinePreflight(
       inventory?.isSuccess ? inventory.data.items : undefined,
       im?.isSuccess ? im.data.bindings : undefined,
       agentBindings?.isSuccess ? agentBindings.data.items : undefined,
+      snapshots?.isSuccess ? snapshots.data.items : undefined,
     );
   }
 
@@ -321,7 +375,7 @@ export function useRoutinePreflight(
     (needsChannels && channels.isFetching) ||
     (needsBindings && bindings.isFetching) ||
     (needsWebhooks && webhooks.isFetching) ||
-    (needsAgent && agents.isFetching) ||
+    (needsAgent && (agents.isFetching || availability.isFetching)) ||
     (needsComputer && computers.isFetching);
   return {
     ...evaluate(
@@ -331,6 +385,7 @@ export function useRoutinePreflight(
       computers.isSuccess ? computers.data.items : undefined,
       channels.isSuccess ? channels.data.bindings : undefined,
       bindings.isSuccess ? bindings.data.items : undefined,
+      availability.isSuccess ? availability.data.items : undefined,
     ),
     copy,
     checking,
