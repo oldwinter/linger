@@ -386,14 +386,6 @@ export function parseWindowsFocusProbeOutput(
     };
   }
 
-  if (parsed.hasFocus === false) {
-    return {
-      status: "no_focus",
-      isSecureInput: false,
-      detail: "No focused Windows control.",
-    };
-  }
-
   if (parsed.isPassword !== false) {
     return {
       status: "probe_error",
@@ -402,7 +394,38 @@ export function parseWindowsFocusProbeOutput(
     };
   }
 
-  if (parsed.editable !== true) {
+  if (typeof parsed.hasFocus !== "boolean") {
+    return {
+      status: "probe_error",
+      isSecureInput: true,
+      detail: "Ambiguous Windows UIA focus state.",
+    };
+  }
+
+  if (!parsed.hasFocus) {
+    if (parsed.editable !== undefined && parsed.editable !== false) {
+      return {
+        status: "probe_error",
+        isSecureInput: true,
+        detail: "Contradictory Windows UIA focus and editable state.",
+      };
+    }
+    return {
+      status: "no_focus",
+      isSecureInput: false,
+      detail: "No focused Windows control.",
+    };
+  }
+
+  if (typeof parsed.editable !== "boolean") {
+    return {
+      status: "probe_error",
+      isSecureInput: true,
+      detail: "Ambiguous Windows UIA editable state.",
+    };
+  }
+
+  if (!parsed.editable) {
     return {
       status: "not_editable",
       isSecureInput: false,
@@ -1052,12 +1075,12 @@ class WindowsUiaProbeWorker {
     if (active) {
       this.#terminateWorkerImmediately(
         active,
-        "Windows UI Automation probe worker was disposed.",
-        true,
+        windowsProbeError("Windows UI Automation probe worker was disposed."),
+        { sendExitBeforeKill: true, releaseListeners: true },
       );
     }
     for (const closing of [...this.#shuttingDown]) {
-      this.#forceKillClosingWorker(closing);
+      this.#forceKillClosingWorker(closing, closing.terminating);
     }
   }
 
@@ -1106,14 +1129,22 @@ class WindowsUiaProbeWorker {
     }
   }
 
+  #hasChildExited(instance: ActiveWorkerInstance): boolean {
+    return (
+      instance.exited ||
+      instance.child.exitCode !== null ||
+      instance.child.signalCode != null
+    );
+  }
+
   #isWorkerUsable(instance: ActiveWorkerInstance): boolean {
-    if (instance.exited) return false;
+    if (this.#hasChildExited(instance)) return false;
     const child = instance.child;
-    if (child.killed || child.exitCode !== null) return false;
+    if (child.killed) return false;
     if (!child.stdin || child.stdin.destroyed || !child.stdin.writable) {
       return false;
     }
-    if (!child.stdout || child.stdout.destroyed) {
+    if (!child.stdout || child.stdout.destroyed || child.stdout.readableEnded) {
       return false;
     }
     return true;
@@ -1150,6 +1181,11 @@ class WindowsUiaProbeWorker {
 
     if (!child.stdin || !child.stdout) {
       try {
+        child.stdin?.end();
+      } catch {
+        // Ignore stdin close error on incomplete spawn handle.
+      }
+      try {
         child.kill();
       } catch {
         // Ignore kill error on incomplete spawn handle.
@@ -1175,42 +1211,56 @@ class WindowsUiaProbeWorker {
     };
 
     process.once("exit", instance.onProcessExit);
+    child.stderr?.on("error", () => {
+      this.#handleStreamError(
+        instance,
+        "Windows UI Automation probe worker stderr error.",
+      );
+    });
     child.stderr?.resume?.();
     child.stdin.on("error", () => {
-      if (this.#worker === instance && instance.activeRequest) {
-        this.#terminateWorkerImmediately(
-          instance,
-          "Windows UI Automation probe worker stdin error.",
-        );
-      } else if (this.#worker === instance) {
-        this.#terminateWorkerImmediately(instance);
-      }
+      this.#handleStreamError(
+        instance,
+        "Windows UI Automation probe worker stdin error.",
+      );
+    });
+    child.stdout.on("error", () => {
+      this.#handleStreamError(
+        instance,
+        "Windows UI Automation probe worker stdout error.",
+      );
     });
     child.stdout.on("data", (chunk: Buffer | string) => {
       this.#handleStdoutData(instance, chunk);
     });
     child.stdout.on("end", () => {
-      this.#handleWorkerEnded(
+      this.#handleStdoutClosed(
+        instance,
+        "Windows UI Automation probe worker closed stdout unexpectedly.",
+      );
+    });
+    child.stdout.on("close", () => {
+      this.#handleStdoutClosed(
         instance,
         "Windows UI Automation probe worker closed stdout unexpectedly.",
       );
     });
     child.on("error", () => {
-      this.#handleWorkerEnded(
+      this.#handleChildError(
         instance,
         "Windows UI Automation probe worker failed to execute.",
       );
     });
     child.on("exit", () => {
       instance.exited = true;
-      this.#handleWorkerEnded(
+      this.#handleWorkerExited(
         instance,
         "Windows UI Automation probe worker exited unexpectedly.",
       );
     });
     child.on("close", () => {
       instance.exited = true;
-      this.#handleWorkerEnded(
+      this.#handleWorkerExited(
         instance,
         "Windows UI Automation probe worker closed unexpectedly.",
       );
@@ -1247,7 +1297,9 @@ class WindowsUiaProbeWorker {
     req.timer = setTimeout(() => {
       this.#terminateWorkerImmediately(
         instance,
-        "Windows UI Automation secure field check timed out.",
+        windowsProbeError(
+          "Windows UI Automation secure field check timed out.",
+        ),
       );
     }, timeoutMs);
     req.timer.unref?.();
@@ -1256,7 +1308,9 @@ class WindowsUiaProbeWorker {
       req.onAbort = () => {
         this.#terminateWorkerImmediately(
           instance,
-          "Windows UI Automation secure field check aborted.",
+          windowsProbeError(
+            "Windows UI Automation secure field check aborted.",
+          ),
         );
       };
       task.signal.addEventListener("abort", req.onAbort, { once: true });
@@ -1267,7 +1321,9 @@ class WindowsUiaProbeWorker {
     } catch {
       this.#terminateWorkerImmediately(
         instance,
-        "Windows UI Automation probe worker stdin write failed.",
+        windowsProbeError(
+          "Windows UI Automation probe worker stdin write failed.",
+        ),
       );
     }
   }
@@ -1292,7 +1348,9 @@ class WindowsUiaProbeWorker {
       instance.lineBuffer = "";
       this.#terminateWorkerImmediately(
         instance,
-        "Windows UI Automation probe output exceeded maximum size.",
+        windowsProbeError(
+          "Windows UI Automation probe output exceeded maximum size.",
+        ),
       );
       return;
     }
@@ -1317,7 +1375,7 @@ class WindowsUiaProbeWorker {
       } catch {
         this.#terminateWorkerImmediately(
           instance,
-          "Failed to parse Windows UIA focus probe output.",
+          windowsProbeError("Failed to parse Windows UIA focus probe output."),
         );
         return;
       }
@@ -1328,23 +1386,26 @@ class WindowsUiaProbeWorker {
       ) {
         this.#terminateWorkerImmediately(
           instance,
-          "Unexpected Windows UIA probe payload.",
+          windowsProbeError("Unexpected Windows UIA probe payload."),
         );
         return;
       }
       const parsedObj = candidate as Record<string, unknown>;
-      if ("reqId" in parsedObj && parsedObj.reqId !== req.reqId) {
+      if (
+        !Object.hasOwn(parsedObj, "reqId") ||
+        typeof parsedObj.reqId !== "string" ||
+        parsedObj.reqId !== req.reqId
+      ) {
         this.#terminateWorkerImmediately(
           instance,
-          "Windows UIA focus probe response ID mismatch.",
+          windowsProbeError("Windows UIA focus probe response ID mismatch."),
         );
         return;
       }
 
       const result = parseWindowsFocusProbeOutput(cleaned);
       if (result.status === "probe_error") {
-        this.#terminateWorkerImmediately(instance);
-        this.#settleActiveRequest(instance, result);
+        this.#terminateWorkerImmediately(instance, result);
         return;
       }
 
@@ -1362,7 +1423,55 @@ class WindowsUiaProbeWorker {
     }
   }
 
-  #handleWorkerEnded(instance: ActiveWorkerInstance, detail: string): void {
+  #handleStreamError(instance: ActiveWorkerInstance, detail: string): void {
+    if (this.#worker === instance || instance.activeRequest !== null) {
+      this.#terminateWorkerImmediately(instance, windowsProbeError(detail));
+      return;
+    }
+    if (
+      !this.#hasChildExited(instance) &&
+      !instance.terminating &&
+      !this.#shuttingDown.has(instance)
+    ) {
+      this.#terminateWorkerImmediately(instance);
+    }
+  }
+
+  #handleStdoutClosed(instance: ActiveWorkerInstance, detail: string): void {
+    // Flush any pending multi-byte UTF-8 state on stream termination.
+    instance.decoder.end();
+    instance.lineBuffer = "";
+    if (this.#hasChildExited(instance)) {
+      this.#handleWorkerExited(instance, detail);
+      return;
+    }
+    if (this.#worker === instance || instance.activeRequest !== null) {
+      this.#terminateWorkerImmediately(instance, windowsProbeError(detail));
+      return;
+    }
+    // Keep any already-closing worker tracked in `#shuttingDown` with its exit
+    // listener and kill grace timer intact until the child actually exits or
+    // `dispose()` force-kills it.
+  }
+
+  #handleChildError(instance: ActiveWorkerInstance, detail: string): void {
+    const neverSpawned = instance.child.pid === undefined;
+    if (this.#worker === instance || instance.activeRequest !== null) {
+      this.#terminateWorkerImmediately(instance, windowsProbeError(detail), {
+        releaseListeners: neverSpawned,
+      });
+      return;
+    }
+    if (!this.#hasChildExited(instance) && !instance.terminating) {
+      this.#terminateWorkerImmediately(instance, undefined, {
+        releaseListeners: neverSpawned,
+      });
+    } else if (neverSpawned) {
+      this.#handleWorkerExited(instance, detail);
+    }
+  }
+
+  #handleWorkerExited(instance: ActiveWorkerInstance, detail: string): void {
     this.#clearIdleTimer(instance);
     if (instance.killGraceTimer !== undefined) {
       clearTimeout(instance.killGraceTimer);
@@ -1373,9 +1482,10 @@ class WindowsUiaProbeWorker {
     if (this.#worker === instance) {
       this.#worker = null;
     }
-    // Flush any pending multi-byte UTF-8 state on stream termination.
+    // Flush any pending multi-byte UTF-8 state on process exit.
     instance.decoder.end();
     instance.lineBuffer = "";
+    this.#closeWorkerStdin(instance, false);
     if (!instance.terminating && instance.activeRequest) {
       this.#settleActiveRequest(instance, windowsProbeError(detail));
     }
@@ -1417,27 +1527,41 @@ class WindowsUiaProbeWorker {
     }
   }
 
+  #closeWorkerStdin(
+    instance: ActiveWorkerInstance,
+    sendExitCommand: boolean,
+  ): void {
+    const stdin = instance.child.stdin;
+    if (!stdin || stdin.destroyed) return;
+    if (sendExitCommand && stdin.writable && !stdin.writableEnded) {
+      try {
+        stdin.write("exit\n");
+      } catch {
+        // Ignore stdin write errors during shutdown.
+      }
+    }
+    if (!stdin.writableEnded) {
+      try {
+        stdin.end();
+      } catch {
+        // Ignore stdin shutdown errors.
+      }
+    }
+  }
+
   #shutdownIdleWorker(instance: ActiveWorkerInstance): void {
     if (this.#worker !== instance || instance.activeRequest !== null) {
       return;
     }
     this.#worker = null;
-    if (instance.exited) {
+    if (this.#hasChildExited(instance)) {
       process.off("exit", instance.onProcessExit);
       return;
     }
     this.#shuttingDown.add(instance);
-    try {
-      if (
-        instance.child.stdin &&
-        !instance.child.stdin.destroyed &&
-        instance.child.stdin.writable
-      ) {
-        instance.child.stdin.write("exit\n");
-        instance.child.stdin.end();
-      }
-    } catch {
-      // Fall through to bounded kill grace timer.
+    this.#closeWorkerStdin(instance, true);
+    if (this.#hasChildExited(instance)) {
+      return;
     }
     instance.killGraceTimer = setTimeout(() => {
       this.#forceKillClosingWorker(instance);
@@ -1445,16 +1569,25 @@ class WindowsUiaProbeWorker {
     instance.killGraceTimer.unref?.();
   }
 
-  #forceKillClosingWorker(instance: ActiveWorkerInstance): void {
+  #forceKillClosingWorker(
+    instance: ActiveWorkerInstance,
+    escalate = false,
+  ): void {
+    instance.terminating = true;
     if (instance.killGraceTimer !== undefined) {
       clearTimeout(instance.killGraceTimer);
       instance.killGraceTimer = undefined;
     }
     this.#shuttingDown.delete(instance);
     process.off("exit", instance.onProcessExit);
-    if (!instance.exited) {
+    this.#closeWorkerStdin(instance, false);
+    if (!this.#hasChildExited(instance)) {
       try {
-        instance.child.kill();
+        if (escalate && instance.child.killed) {
+          instance.child.kill("SIGKILL");
+        } else {
+          instance.child.kill();
+        }
       } catch {
         // Process may already have exited.
       }
@@ -1463,43 +1596,50 @@ class WindowsUiaProbeWorker {
 
   #terminateWorkerImmediately(
     instance: ActiveWorkerInstance,
-    activeDetail?: string,
-    sendExitBeforeKill = false,
+    activeResult?: GlobalDictationFocusProbeResult,
+    options: {
+      readonly sendExitBeforeKill?: boolean;
+      readonly releaseListeners?: boolean;
+    } = {},
   ): void {
     instance.terminating = true;
     this.#clearIdleTimer(instance);
-    if (instance.killGraceTimer !== undefined) {
-      clearTimeout(instance.killGraceTimer);
-      instance.killGraceTimer = undefined;
-    }
-    this.#shuttingDown.delete(instance);
     if (this.#worker === instance) {
       this.#worker = null;
     }
-    process.off("exit", instance.onProcessExit);
+    instance.decoder.end();
     instance.lineBuffer = "";
-    try {
-      if (
-        sendExitBeforeKill &&
-        instance.child.stdin &&
-        !instance.child.stdin.destroyed &&
-        instance.child.stdin.writable
-      ) {
-        instance.child.stdin.write("exit\n");
-      }
-      instance.child.stdin?.end();
-    } catch {
-      // Ignore stdin shutdown errors.
-    }
-    if (!instance.exited) {
+    this.#closeWorkerStdin(instance, options.sendExitBeforeKill === true);
+
+    if (!this.#hasChildExited(instance) && !instance.child.killed) {
       try {
         instance.child.kill();
       } catch {
         // Process may already have exited.
       }
     }
-    if (activeDetail !== undefined && instance.activeRequest) {
-      this.#settleActiveRequest(instance, windowsProbeError(activeDetail));
+
+    if (this.#hasChildExited(instance) || options.releaseListeners) {
+      if (instance.killGraceTimer !== undefined) {
+        clearTimeout(instance.killGraceTimer);
+        instance.killGraceTimer = undefined;
+      }
+      this.#shuttingDown.delete(instance);
+      process.off("exit", instance.onProcessExit);
+    } else {
+      // Retain the child until it exits or dispose() runs so a premature
+      // stdout EOF or slow-exiting process is never dropped while still alive.
+      this.#shuttingDown.add(instance);
+      if (instance.killGraceTimer === undefined) {
+        instance.killGraceTimer = setTimeout(() => {
+          this.#forceKillClosingWorker(instance, true);
+        }, WINDOWS_UIA_WORKER_SHUTDOWN_GRACE_MS);
+        instance.killGraceTimer.unref?.();
+      }
+    }
+
+    if (activeResult !== undefined && instance.activeRequest) {
+      this.#settleActiveRequest(instance, activeResult);
     }
   }
 }

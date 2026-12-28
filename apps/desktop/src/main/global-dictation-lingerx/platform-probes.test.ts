@@ -1,4 +1,4 @@
-import type { ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 
@@ -591,19 +591,25 @@ function createFakeWorkerChild(
     return true;
   });
 
-  const child = Object.assign(emitter, {
-    stdin,
-    stdout,
-    stderr,
-    pid: 42424,
-    get killed() {
-      return killed;
+  const child = Object.defineProperties(
+    Object.assign(emitter, {
+      stdin,
+      stdout,
+      stderr,
+      pid: 42424,
+      kill: killSpy,
+    }),
+    {
+      killed: {
+        enumerable: true,
+        get: () => killed,
+      },
+      exitCode: {
+        enumerable: true,
+        get: () => exitCode,
+      },
     },
-    get exitCode() {
-      return exitCode;
-    },
-    kill: killSpy,
-  }) as unknown as ChildProcess;
+  ) as unknown as ChildProcess;
 
   const handle: FakeWorkerChildHandle = {
     child,
@@ -1547,5 +1553,436 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       isSecureInput: true,
     });
     expect(workers).toHaveLength(1);
+  });
+
+  it("rejects untagged or non-string reqId lines fail-closed before a queued password reply can be bypassed", async () => {
+    const workers: FakeWorkerChildHandle[] = [];
+    let spawnCount = 0;
+
+    const probe = createDefaultPlatformProbe({
+      platform: "win32",
+      spawnImpl: () => {
+        spawnCount += 1;
+        const workerNum = spawnCount;
+        const handle = createFakeWorkerChild({
+          emitExitOnKill: false,
+          autoExitOnExitCommand: false,
+          onLine: (line, h) => {
+            const match = /^probe:(.+)$/.exec(line);
+            if (!match) return;
+            const reqId = match[1]!;
+            if (workerNum === 1 && reqId === "1") {
+              h.emitStdoutRaw(
+                `${JSON.stringify({
+                  reqId,
+                  hasFocus: true,
+                  isPassword: false,
+                  editable: true,
+                  appName: "Notes",
+                })}\n`,
+              );
+              return;
+            }
+            if (workerNum === 1 && reqId === "2") {
+              // Emit an untagged editable line immediately before the real
+              // password response; the untagged line must fail closed instead
+              // of satisfying probe 2.
+              h.emitStdoutRaw(
+                `${JSON.stringify({
+                  hasFocus: true,
+                  isPassword: false,
+                  editable: true,
+                  appName: "old",
+                })}\n`,
+              );
+              h.emitStdoutRaw(
+                `${JSON.stringify({
+                  reqId,
+                  hasFocus: true,
+                  isPassword: true,
+                  editable: false,
+                })}\n`,
+              );
+              return;
+            }
+            if (workerNum === 2) {
+              // Non-string reqId must also fail closed and terminate worker.
+              h.emitStdoutRaw(
+                `${JSON.stringify({
+                  reqId: Number(reqId),
+                  hasFocus: true,
+                  isPassword: false,
+                  editable: true,
+                  appName: "NumericIdApp",
+                })}\n`,
+              );
+              return;
+            }
+            h.emitStdoutRaw(
+              `${JSON.stringify({
+                reqId,
+                hasFocus: true,
+                isPassword: false,
+                editable: true,
+                appName: "RecoveredAfterIdFault",
+              })}\n`,
+            );
+          },
+        });
+        workers.push(handle);
+        return handle.child;
+      },
+    });
+
+    try {
+      const first = probe.probeFocusTarget();
+      const second = probe.probeFocusTarget();
+
+      expect(await first).toEqual({
+        status: "editable",
+        isSecureInput: false,
+        appName: "Notes",
+      });
+
+      const secondResult = await second;
+      expect(secondResult).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+      expect(secondResult.appName).toBeUndefined();
+      expect(workers[0]!.child.killed).toBe(true);
+      expect(workers[0]!.stdin.writable).toBe(false);
+
+      // Worker 2 emits numeric reqId -> fail closed and kill.
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+      expect(workers[1]!.child.killed).toBe(true);
+      expect(workers[1]!.stdin.writable).toBe(false);
+
+      // Worker 3 spawns cleanly and succeeds.
+      expect(await probe.probeFocusTarget()).toEqual({
+        status: "editable",
+        isSecureInput: false,
+        appName: "RecoveredAfterIdFault",
+      });
+    } finally {
+      await probe.dispose?.();
+    }
+  });
+
+  it("requires explicit boolean hasFocus and editable fields in Windows UIA payloads", async () => {
+    // Missing or non-boolean hasFocus must fail closed instead of returning editable.
+    for (const badPayload of [
+      { reqId: "1", isPassword: false, editable: true },
+      { hasFocus: "true", isPassword: false, editable: true },
+      { hasFocus: 1, isPassword: false, editable: true },
+      { hasFocus: null, isPassword: false, editable: true },
+      { hasFocus: true, isPassword: false },
+      { hasFocus: true, isPassword: false, editable: "yes" },
+      { hasFocus: false, isPassword: false, editable: true },
+      { hasFocus: false },
+    ]) {
+      expect(
+        parseWindowsFocusProbeOutput(JSON.stringify(badPayload)),
+      ).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+    }
+
+    // Valid non-editable and unfocused shapes remain intact, and isPassword=true
+    // always fails closed as secure_field.
+    expect(
+      parseWindowsFocusProbeOutput(
+        JSON.stringify({ hasFocus: false, isPassword: false, editable: false }),
+      ),
+    ).toMatchObject({ status: "no_focus", isSecureInput: false });
+    expect(
+      parseWindowsFocusProbeOutput(
+        JSON.stringify({ hasFocus: true, isPassword: false, editable: false }),
+      ),
+    ).toMatchObject({ status: "not_editable", isSecureInput: false });
+    expect(
+      parseWindowsFocusProbeOutput(JSON.stringify({ isPassword: true })),
+    ).toMatchObject({ status: "secure_field", isSecureInput: true });
+
+    // Worker shape-fault mode: missing hasFocus fails closed, terminates worker,
+    // and recovers cleanly on the next probe.
+    const workers: FakeWorkerChildHandle[] = [];
+    const probe = createDefaultPlatformProbe({
+      platform: "win32",
+      spawnImpl: () => {
+        const idx = workers.length;
+        const handle = createFakeWorkerChild({
+          emitExitOnKill: false,
+          autoExitOnExitCommand: false,
+          onLine: (line, h) => {
+            const match = /^probe:(.+)$/.exec(line);
+            if (!match) return;
+            const reqId = match[1]!;
+            if (idx === 0) {
+              h.emitStdoutRaw(
+                `${JSON.stringify({
+                  reqId,
+                  isPassword: false,
+                  editable: true,
+                })}\n`,
+              );
+              return;
+            }
+            h.emitStdoutRaw(
+              `${JSON.stringify({
+                reqId,
+                hasFocus: true,
+                isPassword: false,
+                editable: true,
+                appName: "ShapeRecovered",
+              })}\n`,
+            );
+          },
+        });
+        workers.push(handle);
+        return handle.child;
+      },
+    });
+
+    try {
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+      expect(workers[0]!.child.killed).toBe(true);
+      expect(workers[0]!.stdin.writable).toBe(false);
+
+      expect(await probe.probeFocusTarget()).toEqual({
+        status: "editable",
+        isSecureInput: false,
+        appName: "ShapeRecovered",
+      });
+    } finally {
+      await probe.dispose?.();
+    }
+  });
+
+  it("handles stdout, stderr, and stdin stream errors without uncaught exceptions and tears down the worker fail-closed", async () => {
+    for (const streamName of ["stdout", "stderr", "stdin"] as const) {
+      const workers: FakeWorkerChildHandle[] = [];
+      const probe = createDefaultPlatformProbe({
+        platform: "win32",
+        spawnImpl: () => {
+          const idx = workers.length;
+          const handle = createFakeWorkerChild({
+            emitExitOnKill: false,
+            autoExitOnExitCommand: false,
+            onLine: (line, h) => {
+              const match = /^probe:(.+)$/.exec(line);
+              if (!match) return;
+              const reqId = match[1]!;
+              if (idx === 1) {
+                h.emitStdoutRaw(
+                  `${JSON.stringify({
+                    reqId,
+                    hasFocus: true,
+                    isPassword: false,
+                    editable: true,
+                    appName: `Recovered-${streamName}`,
+                  })}\n`,
+                );
+              }
+            },
+          });
+          workers.push(handle);
+          return handle.child;
+        },
+      });
+
+      try {
+        const pending = probe.probeFocusTarget();
+        workers[0]![streamName].destroy(new Error(`read EIO (${streamName})`));
+
+        expect(await pending).toMatchObject({
+          status: "probe_error",
+          isSecureInput: true,
+        });
+        expect(workers[0]!.child.killed).toBe(true);
+        expect(workers[0]!.stdin.writable).toBe(false);
+
+        // Next probe spawns a healthy replacement worker.
+        expect(await probe.probeFocusTarget()).toEqual({
+          status: "editable",
+          isSecureInput: false,
+          appName: `Recovered-${streamName}`,
+        });
+        expect(workers).toHaveLength(2);
+      } finally {
+        await probe.dispose?.();
+      }
+    }
+  });
+
+  it("terminates and retains alive workers on premature stdout EOF or close, including during idle shutdown", async () => {
+    vi.useFakeTimers();
+    const baselineExitListeners = process.listenerCount("exit");
+
+    // 1. Active probe premature stdout.end() (eof mode) and stdout.destroy()
+    for (const closeMode of ["end", "destroy"] as const) {
+      const workers: FakeWorkerChildHandle[] = [];
+      const probe = createDefaultPlatformProbe({
+        platform: "win32",
+        spawnImpl: () => {
+          const handle = createFakeWorkerChild({
+            emitExitOnKill: false,
+            autoExitOnExitCommand: false,
+          });
+          workers.push(handle);
+          return handle.child;
+        },
+      });
+
+      const pending = probe.probeFocusTarget();
+      if (closeMode === "end") {
+        workers[0]!.stdout.end();
+      } else {
+        workers[0]!.stdout.destroy();
+      }
+
+      expect(await pending).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+      expect(workers[0]!.child.killed).toBe(true);
+      expect(workers[0]!.stdin.writable).toBe(false);
+      // Child has not emitted 'exit' yet, so process exit safety listener stays retained.
+      expect(process.listenerCount("exit")).toBe(baselineExitListeners + 1);
+
+      await probe.dispose?.();
+      expect(workers[0]!.child.killed).toBe(true);
+      expect(workers[0]!.stdin.writable).toBe(false);
+      expect(process.listenerCount("exit")).toBe(baselineExitListeners);
+    }
+
+    // 2. Premature stdout.end() during graceful idle shutdown must NOT cancel
+    //    the bounded force-kill grace timer while the child is still alive.
+    const idleWorkers: FakeWorkerChildHandle[] = [];
+    const idleProbe = createDefaultPlatformProbe({
+      platform: "win32",
+      idleTtlMs: 100,
+      spawnImpl: () => {
+        const handle = createFakeWorkerChild({
+          emitExitOnKill: false,
+          autoExitOnExitCommand: false,
+          onLine: (line, h) => {
+            const match = /^probe:(.+)$/.exec(line);
+            if (!match) return;
+            h.emitStdoutRaw(
+              `${JSON.stringify({
+                reqId: match[1]!,
+                hasFocus: true,
+                isPassword: false,
+                editable: true,
+                appName: "IdleEof",
+              })}\n`,
+            );
+          },
+        });
+        idleWorkers.push(handle);
+        return handle.child;
+      },
+    });
+
+    try {
+      expect(await idleProbe.probeFocusTarget()).toMatchObject({
+        status: "editable",
+        appName: "IdleEof",
+      });
+      // Trigger idle TTL shutdown ("exit" sent, 500ms kill grace armed).
+      await vi.advanceTimersByTimeAsync(100);
+      expect(idleWorkers[0]!.writtenLines).toEqual(["probe:1", "exit"]);
+      expect(idleWorkers[0]!.killSpy).not.toHaveBeenCalled();
+
+      // Child closes stdout prematurely without exiting.
+      idleWorkers[0]!.stdout.end();
+      await vi.advanceTimersByTimeAsync(499);
+      expect(idleWorkers[0]!.killSpy).not.toHaveBeenCalled();
+
+      // Grace timer still fires at 500ms and force-kills the lingering child.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(idleWorkers[0]!.killSpy).toHaveBeenCalledTimes(1);
+      expect(idleWorkers[0]!.child.killed).toBe(true);
+    } finally {
+      await idleProbe.dispose?.();
+    }
+    expect(process.listenerCount("exit")).toBe(baselineExitListeners);
+  });
+
+  it("terminates a real Node child process on premature stdout EOF + dispose() with zero lingering process", async () => {
+    const baselineExitListeners = process.listenerCount("exit");
+    const spawnedChildren: ChildProcess[] = [];
+
+    const childScript = [
+      'const fs = require("node:fs");',
+      "setInterval(() => {}, 60_000);",
+      'process.stdin.once("data", () => { fs.closeSync(1); });',
+    ].join(" ");
+
+    const probe = createDefaultPlatformProbe({
+      platform: "win32",
+      spawnImpl: () => {
+        const spawned = spawn(process.execPath, ["-e", childScript], {
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        });
+        spawnedChildren.push(spawned);
+        return spawned;
+      },
+    });
+
+    try {
+      const result = await probe.probeFocusTarget();
+      expect(result).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+
+      const child = spawnedChildren[0]!;
+      expect(child.pid).toBeDefined();
+      expect(child.killed).toBe(true);
+      expect(child.stdin?.writable).toBe(false);
+
+      const exited = new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolve();
+          return;
+        }
+        child.once("exit", () => resolve());
+      });
+
+      await probe.dispose?.();
+      await exited;
+
+      // Confirm OS process is truly gone (process.kill(pid, 0) throws ESRCH).
+      let stillAlive = false;
+      try {
+        process.kill(child.pid!, 0);
+        stillAlive = true;
+      } catch {
+        stillAlive = false;
+      }
+      expect(stillAlive).toBe(false);
+      expect(process.listenerCount("exit")).toBe(baselineExitListeners);
+    } finally {
+      await probe.dispose?.();
+      for (const child of spawnedChildren) {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Already exited.
+          }
+        }
+      }
+    }
   });
 });
