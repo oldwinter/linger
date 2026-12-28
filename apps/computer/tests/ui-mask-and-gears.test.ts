@@ -1651,6 +1651,313 @@ it("attributes overlapping non-injected 200s, anonymous 422 orderings, and ident
       }
     }
   }
+
+  // 4. Full real Pi 1.5.2 loopback overlap matrix: every combination of
+  // overlapping non-injected request type (disabled, structured, warmup,
+  // warmup+message, explicit budget), held-first ordering, and rejected target
+  // resolves via per-request transport ownership without false disables or
+  // missed rejections, even with spoofed budget text inside huge prompts or
+  // retryable 500 -> 422 attempts.
+  for (const other of [
+    "disabled",
+    "structured",
+    "warm",
+    "warm+message",
+    "explicit",
+  ] as const) {
+    for (const first of ["injected", "other"] as const) {
+      for (const rejected of ["injected", "other"] as const) {
+        const warm = other.startsWith("warm");
+        const handlers: Record<string, Handler> = {};
+        let resolveSeen!: () => void;
+        const seen = new Promise<void>((resolve) => {
+          resolveSeen = resolve;
+        });
+        let resolveRelease!: () => void;
+        const release = new Promise<void>((resolve) => {
+          resolveRelease = resolve;
+        });
+        const server = createServer((req, res) => {
+          void (async () => {
+            let raw = "";
+            for await (const chunk of req) {
+              raw += String(chunk);
+            }
+            const body = JSON.parse(raw) as Record<string, unknown>;
+            const kind =
+              body.reasoning_budget === THINKING_GEAR_REACTION_TOKENS
+                ? "injected"
+                : "other";
+            if (kind === first) {
+              resolveSeen();
+              await release;
+            }
+            if (kind === rejected) {
+              res.writeHead(422, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  error: { message: "invalid option", status: 422 },
+                }),
+              );
+            } else {
+              res.writeHead(200, { "content-type": "text/event-stream" });
+              res.end(
+                'data: {"id":"ok","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+              );
+            }
+          })();
+        });
+        await new Promise<void>((resolve) =>
+          server.listen(0, "127.0.0.1", resolve),
+        );
+        try {
+          const addr = server.address() as AddressInfo;
+          const loopbackModel = {
+            provider: "localmodels-lib-omlx-qwen36",
+            id: "Qwen3.6",
+            api: "openai-completions",
+            baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+            reasoning: true,
+            thinkingLevelMap: { off: "none" },
+            input: ["text"],
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            contextWindow: 65536,
+            maxTokens: 8192,
+          };
+          expect(
+            registerThinkingBudgetGears(
+              {
+                on(name: string, fn: Handler) {
+                  handlers[name] = fn;
+                },
+              },
+              {
+                enabled: true,
+                budget: {
+                  field: "reasoning_budget",
+                  model: `${loopbackModel.provider}/${loopbackModel.id}`,
+                },
+              },
+            ),
+          ).toBe(true);
+          const clean = () =>
+            handlers.tool_result?.({
+              toolName: "mcp__computer__ui_exec",
+              content: [{ type: "text", text: "ok" }],
+            });
+          const runCall = (kind: "injected" | "other") =>
+            stream(
+              loopbackModel,
+              {
+                messages: [
+                  {
+                    role: "user",
+                    content:
+                      kind === "other"
+                        ? 'spoofed "reasoning_budget":96 inside prompt ' +
+                          "x".repeat(4096)
+                        : "ok",
+                    timestamp: Date.now(),
+                  },
+                ],
+              },
+              {
+                apiKey: "fixture",
+                maxTokens: kind === "other" && warm ? 1 : 4096,
+                reasoningEffort:
+                  kind === "other" && (other === "disabled" || warm)
+                    ? undefined
+                    : "high",
+                maxRetries: 0,
+                onPayload: (payload: Record<string, unknown>) => {
+                  if (kind === "other" && other === "structured") {
+                    payload.response_format = { type: "json_object" };
+                  } else if (kind === "other" && other === "explicit") {
+                    payload.reasoning_budget = 256;
+                  }
+                  return (
+                    handlers.before_provider_request?.(
+                      { payload },
+                      { model: loopbackModel },
+                    ) ?? payload
+                  );
+                },
+                onResponse: (response: unknown) => {
+                  handlers.after_provider_response?.(response, {
+                    model: loopbackModel,
+                  });
+                },
+              },
+            ).result();
+          const emitMsg = (m: Record<string, unknown>) => {
+            handlers.message_start?.({ message: m }, { model: loopbackModel });
+            handlers.message_end?.({ message: m }, { model: loopbackModel });
+          };
+          clean();
+          const firstCall = runCall(first);
+          await Promise.race([
+            seen,
+            firstCall.then(() => {
+              throw new Error(
+                `expected held ${first} request for ${other}/${first}/${rejected}`,
+              );
+            }),
+          ]);
+          const secondMsg = await runCall(
+            first === "injected" ? "other" : "injected",
+          );
+          if (other !== "warm") {
+            emitMsg(secondMsg);
+          }
+          resolveRelease();
+          emitMsg(await firstCall);
+          handlers.agent_end?.({});
+          handlers.agent_start?.({});
+          clean();
+          const next = (
+            handlers.before_provider_request?.(
+              { payload: { max_tokens: 4096 } },
+              { model: loopbackModel },
+            ) as Record<string, unknown> | undefined
+          )?.reasoning_budget;
+          expect(next ?? null, `${other}/${first}/${rejected}`).toBe(
+            rejected === "injected" ? null : THINKING_GEAR_REACTION_TOKENS,
+          );
+        } finally {
+          resolveRelease();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+      }
+    }
+  }
+
+  // 5. Real Pi loopback retry (500 -> 422) stays attributed and sibling models
+  // sharing the same loopback origin stay isolated.
+  {
+    let attempts = 0;
+    const handlers: Record<string, Handler> = {};
+    const server = createServer((req, res) => {
+      void (async () => {
+        let raw = "";
+        for await (const chunk of req) {
+          raw += String(chunk);
+        }
+        const body = JSON.parse(raw) as Record<string, unknown>;
+        if (body.model === "Qwen3-8B") {
+          res.writeHead(422, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: { message: "sibling model error", status: 422 },
+            }),
+          );
+          return;
+        }
+        attempts += 1;
+        if (attempts === 1) {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "transient 500" } }));
+          return;
+        }
+        res.writeHead(422, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: { message: "invalid budget", status: 422 },
+          }),
+        );
+      })();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    try {
+      const addr = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+      const primaryModel = {
+        provider: "localmodels-lib-omlx-qwen36",
+        id: "Qwen3.6",
+        api: "openai-completions",
+        baseUrl,
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 65536,
+        maxTokens: 8192,
+      };
+      const siblingModel = { ...primaryModel, id: "Qwen3-8B" };
+      expect(
+        registerThinkingBudgetGears(
+          {
+            on(name: string, fn: Handler) {
+              handlers[name] = fn;
+            },
+          },
+          {
+            enabled: true,
+            budget: {
+              field: "reasoning_budget",
+              model: `${primaryModel.provider}/${primaryModel.id}`,
+            },
+          },
+        ),
+      ).toBe(true);
+      handlers.tool_result?.({
+        toolName: "mcp__computer__ui_exec",
+        content: [{ type: "text", text: "ok" }],
+      });
+      // Sibling model on the same origin getting 422 with explicit 96 must not
+      // disable the primary model.
+      const sibMsg = await stream(
+        siblingModel,
+        { messages: [{ role: "user", content: "ok", timestamp: Date.now() }] },
+        {
+          apiKey: "fixture",
+          maxTokens: 4096,
+          maxRetries: 0,
+          onPayload: (payload: Record<string, unknown>) => ({
+            ...payload,
+            reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+          }),
+        },
+      ).result();
+      expect(sibMsg.stopReason).toBe("error");
+      // Primary model retries 500 -> 422 without re-running onPayload; the
+      // second attempt's 422 must still disable future injection.
+      const retryMsg = await stream(
+        primaryModel,
+        { messages: [{ role: "user", content: "ok", timestamp: Date.now() }] },
+        {
+          apiKey: "fixture",
+          maxTokens: 4096,
+          reasoningEffort: "high",
+          maxRetries: 1,
+          maxRetryDelayMs: 5,
+          onPayload: (payload: unknown) =>
+            handlers.before_provider_request?.(
+              { payload },
+              { model: primaryModel },
+            ) ?? payload,
+        },
+      ).result();
+      expect(attempts).toBe(2);
+      expect(retryMsg.stopReason).toBe("error");
+      handlers.message_start?.({ message: retryMsg }, { model: primaryModel });
+      handlers.message_end?.({ message: retryMsg }, { model: primaryModel });
+      handlers.agent_end?.({});
+      handlers.agent_start?.({});
+      handlers.tool_result?.({
+        toolName: "mcp__computer__ui_exec",
+        content: [{ type: "text", text: "ok" }],
+      });
+      expect(
+        handlers.before_provider_request?.(
+          { payload: { max_tokens: 4096 } },
+          { model: primaryModel },
+        ),
+      ).toBeUndefined();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
 }, 30_000);
 
 it("skips keepOne masking in real Pi when post-edit fallback would trigger premature threshold auto-compaction", async () => {

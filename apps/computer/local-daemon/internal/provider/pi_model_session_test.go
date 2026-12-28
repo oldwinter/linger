@@ -832,23 +832,26 @@ data: [DONE]
 		}
 	}
 
-	// Malformed native JSON schema fails cleanly before resident startup.
-	resBadSchema := invoker.Invoke(t.Context(), ModelInvokeRequest{
-		RuntimeType:        "pi",
-		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
-		LocalEngine:        "omlx",
-		Mode:               ModelInvokeStructured,
-		ReasoningEffort:    "none",
-		Instructions:       "Short voice assistant.",
-		Input:              "bad schema turn",
-		OutputSchema:       json.RawMessage(`{"type":`),
-		PiNativeJSONSchema: true,
-		SessionKey:         "voice-live:real-pi-bad-schema",
-		StreamDeltas:       true,
-		Timeout:            15 * time.Second,
-	})
-	if resBadSchema.Outcome != ModelInvokeFailed || resBadSchema.Reason != "Pi native output schema is invalid" {
-		t.Fatalf("real Pi resident malformed native schema = %+v", resBadSchema)
+	// Malformed native JSON schemas (including non-JSON surrounding whitespace)
+	// fail cleanly before resident startup.
+	for _, rawBadSchema := range []string{`{"type":`, "\f{}", "{}\v", "\u00a0{}"} {
+		resBadSchema := invoker.Invoke(t.Context(), ModelInvokeRequest{
+			RuntimeType:        "pi",
+			Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+			LocalEngine:        "omlx",
+			Mode:               ModelInvokeStructured,
+			ReasoningEffort:    "none",
+			Instructions:       "Short voice assistant.",
+			Input:              "bad schema turn",
+			OutputSchema:       json.RawMessage(rawBadSchema),
+			PiNativeJSONSchema: true,
+			SessionKey:         "voice-live:real-pi-bad-schema",
+			StreamDeltas:       true,
+			Timeout:            15 * time.Second,
+		})
+		if resBadSchema.Outcome != ModelInvokeFailed || resBadSchema.Reason != "Pi native output schema is invalid" {
+			t.Fatalf("real Pi resident malformed native schema %q = %+v", rawBadSchema, resBadSchema)
+		}
 	}
 
 	resCloud := invoker.Invoke(t.Context(), ModelInvokeRequest{

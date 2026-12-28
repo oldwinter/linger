@@ -1434,21 +1434,24 @@ data: [DONE]
 		}
 	}
 
-	// Malformed native JSON schema fails cleanly before serialization or spawn.
-	resBadSchema := invoker.Invoke(t.Context(), ModelInvokeRequest{
-		RuntimeType:        "pi",
-		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
-		LocalEngine:        "omlx",
-		Mode:               ModelInvokeStructured,
-		ReasoningEffort:    "none",
-		Instructions:       "Return JSON.",
-		Input:              "Say ok.",
-		OutputSchema:       json.RawMessage(`{"type":`),
-		PiNativeJSONSchema: true,
-		Timeout:            15 * time.Second,
-	})
-	if resBadSchema.Outcome != ModelInvokeFailed || resBadSchema.Reason != "Pi native output schema is invalid" {
-		t.Fatalf("malformed native schema invoke = %+v", resBadSchema)
+	// Malformed native JSON schemas (including non-JSON surrounding whitespace)
+	// fail cleanly before serialization or spawn.
+	for _, rawBadSchema := range []string{`{"type":`, "\f{}", "{}\v", "\u00a0{}"} {
+		resBadSchema := invoker.Invoke(t.Context(), ModelInvokeRequest{
+			RuntimeType:        "pi",
+			Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+			LocalEngine:        "omlx",
+			Mode:               ModelInvokeStructured,
+			ReasoningEffort:    "none",
+			Instructions:       "Return JSON.",
+			Input:              "Say ok.",
+			OutputSchema:       json.RawMessage(rawBadSchema),
+			PiNativeJSONSchema: true,
+			Timeout:            15 * time.Second,
+		})
+		if resBadSchema.Outcome != ModelInvokeFailed || resBadSchema.Reason != "Pi native output schema is invalid" {
+			t.Fatalf("malformed native schema %q invoke = %+v", rawBadSchema, resBadSchema)
+		}
 	}
 
 	for _, cloudModel := range []string{

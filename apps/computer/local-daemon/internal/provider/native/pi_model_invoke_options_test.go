@@ -302,6 +302,15 @@ func TestPiNativeSchemaValidationRejectsMalformedSchemasBeforeMarshal(t *testing
 
 	for _, raw := range []string{
 		`{"type":`,
+		"\f{}",
+		"{}\v",
+		"\u00a0{}",
+		"\f",
+		"\v",
+		"\u00a0",
+		"\ufeff{}",
+		`{}{}`,
+		`{} 1`,
 		`not-json`,
 		`[]`,
 		`"object"`,
@@ -310,7 +319,10 @@ func TestPiNativeSchemaValidationRejectsMalformedSchemasBeforeMarshal(t *testing
 	} {
 		schema := json.RawMessage(raw)
 		if _, err := WritePiRequestOptionsExtension(t.TempDir(), PiRequestOptions{Schema: schema}); !errors.Is(err, ErrPiInvalidOutputSchema) || strings.Contains(err.Error(), "MarshalJSON") {
-			t.Fatalf("WritePiRequestOptionsExtension(%s) err = %v, want ErrPiInvalidOutputSchema without MarshalJSON", raw, err)
+			t.Fatalf("WritePiRequestOptionsExtension(%q) err = %v, want ErrPiInvalidOutputSchema without MarshalJSON", raw, err)
+		}
+		if _, err := WritePiStructuredOutputExtension(t.TempDir(), schema, 0); !errors.Is(err, ErrPiInvalidOutputSchema) || strings.Contains(err.Error(), "MarshalJSON") {
+			t.Fatalf("WritePiStructuredOutputExtension(%q) err = %v, want ErrPiInvalidOutputSchema without MarshalJSON", raw, err)
 		}
 
 		q := PiModelCall{
@@ -328,14 +340,54 @@ func TestPiNativeSchemaValidationRejectsMalformedSchemasBeforeMarshal(t *testing
 		if sigFor(0.81231, 0) == sigFor(0.81232, 0) ||
 			sigFor(1.00001, 0) == sigFor(0.99999, 0) ||
 			sigFor(0.81231, math.Copysign(0, -1)) != sigFor(0.81231, 0) {
-			t.Fatalf("signature precision failed for malformed schema %s", raw)
+			t.Fatalf("signature precision failed for malformed schema %q", raw)
 		}
 
 		var sessions PiModelSessions
 		defer sessions.Close()
 		_, err := sessions.Run(t.Context(), rt, q)
 		if !errors.Is(err, ErrPiInvalidOutputSchema) || strings.Contains(err.Error(), "MarshalJSON") {
-			t.Fatalf("PiModelSessions.Run(%s) err = %v, want ErrPiInvalidOutputSchema without MarshalJSON", raw, err)
+			t.Fatalf("PiModelSessions.Run(%q) err = %v, want ErrPiInvalidOutputSchema without MarshalJSON", raw, err)
 		}
+	}
+
+	// Valid RFC 8259 JSON whitespace around a JSON object succeeds and marshals
+	// cleanly, and JSON-whitespace-only schema normalizes to omitted.
+	validScratch := t.TempDir()
+	if _, err := WritePiRequestOptionsExtension(validScratch, PiRequestOptions{
+		Schema: json.RawMessage(" \t\r\n{\"type\":\"object\"}\r\n "),
+	}); err != nil {
+		t.Fatalf("WritePiRequestOptionsExtension valid whitespace schema = %v", err)
+	}
+	rawValid, err := os.ReadFile(filepath.Join(validScratch, "structured.json"))
+	if err != nil {
+		t.Fatalf("read valid structured.json: %v", err)
+	}
+	var decodedValid map[string]any
+	if err := json.Unmarshal(rawValid, &decodedValid); err != nil {
+		t.Fatalf("unmarshal valid structured.json: %v", err)
+	}
+	schemaObj, ok := decodedValid["schema"].(map[string]any)
+	if !ok || schemaObj["type"] != "object" {
+		t.Fatalf("unexpected decoded valid schema: %+v", decodedValid)
+	}
+
+	wsOnlyScratch := t.TempDir()
+	if _, err := WritePiRequestOptionsExtension(wsOnlyScratch, PiRequestOptions{
+		Schema:    json.RawMessage(" \t\r\n "),
+		MaxTokens: 256,
+	}); err != nil {
+		t.Fatalf("WritePiRequestOptionsExtension whitespace-only schema = %v", err)
+	}
+	rawWsOnly, err := os.ReadFile(filepath.Join(wsOnlyScratch, "structured.json"))
+	if err != nil {
+		t.Fatalf("read whitespace-only structured.json: %v", err)
+	}
+	var decodedWsOnly map[string]any
+	if err := json.Unmarshal(rawWsOnly, &decodedWsOnly); err != nil {
+		t.Fatalf("unmarshal whitespace-only structured.json: %v", err)
+	}
+	if _, hasSchema := decodedWsOnly["schema"]; hasSchema || decodedWsOnly["max_tokens"] != float64(256) {
+		t.Fatalf("unexpected whitespace-only structured.json: %+v", decodedWsOnly)
 	}
 }

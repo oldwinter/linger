@@ -1,7 +1,6 @@
 package native
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -164,7 +163,7 @@ func piModelCallRequestOptions(runtime PiModelRuntime, call PiModelCall) PiReque
 		MaxTokens:             call.MaxTokens,
 		DisableThinking:       call.PiDisableThinking,
 	}
-	if call.PiNativeJSONSchema && len(bytes.TrimSpace(call.OutputSchema)) > 0 {
+	if call.PiNativeJSONSchema && hasPiNativeOutputSchema(call.OutputSchema) {
 		reqOpts.Schema = call.OutputSchema
 	}
 	return ApplyLocalOMLXRequestOptions(reqOpts, runtime.Model, runtime.LocalEngine, call.Effort)
@@ -173,7 +172,7 @@ func piModelCallRequestOptions(runtime PiModelRuntime, call PiModelCall) PiReque
 func piModelSessionSignature(runtime PiModelRuntime, call PiModelCall) string {
 	digest := sha256.New()
 	modePart := "text"
-	if len(bytes.TrimSpace(call.OutputSchema)) > 0 {
+	if hasPiNativeOutputSchema(call.OutputSchema) {
 		if call.PiNativeJSONSchema {
 			modePart = "structured-native"
 		} else {
@@ -312,7 +311,7 @@ func startPiModelSession(
 		return nil, ErrPiModelAuthenticationRequired
 	}
 	if call.PiNativeJSONSchema {
-		if err := validatePiNativeOutputSchema(call.OutputSchema); err != nil {
+		if _, err := validatePiNativeOutputSchema(call.OutputSchema); err != nil {
 			return nil, err
 		}
 	}

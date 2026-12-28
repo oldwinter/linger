@@ -1,7 +1,6 @@
 package native
 
 import (
-	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -113,7 +112,7 @@ type PiRequestOptions struct {
 // NeedsExtension reports whether any request override requires loading the
 // before_provider_request Pi extension.
 func (o PiRequestOptions) NeedsExtension() bool {
-	return len(bytes.TrimSpace(o.Schema)) > 0 ||
+	return hasPiNativeOutputSchema(o.Schema) ||
 		len(o.Messages) > 0 ||
 		o.ReasoningBudgetTokens > 0 ||
 		o.Temperature != nil ||
@@ -141,15 +140,39 @@ func WritePiStructuredOutputExtension(scratchDir string, schema json.RawMessage,
 // JSON output schema that is not a valid JSON object.
 var ErrPiInvalidOutputSchema = errors.New("Pi native output schema is invalid JSON")
 
-func validatePiNativeOutputSchema(raw json.RawMessage) error {
-	trimmed := bytes.TrimSpace(raw)
+func isJSONWhitespaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func trimJSONWhitespace(raw []byte) []byte {
+	start := 0
+	for start < len(raw) && isJSONWhitespaceByte(raw[start]) {
+		start++
+	}
+	end := len(raw)
+	for end > start && isJSONWhitespaceByte(raw[end-1]) {
+		end--
+	}
+	return raw[start:end]
+}
+
+func hasPiNativeOutputSchema(raw json.RawMessage) bool {
+	return len(trimJSONWhitespace(raw)) > 0
+}
+
+// validatePiNativeOutputSchema validates the exact raw bytes that will be
+// marshaled as PiRequestOptions.Schema. Empty or RFC 8259 whitespace-only
+// input normalizes to nil; any non-empty input must be a single valid JSON
+// object with no invalid surrounding whitespace or trailing tokens.
+func validatePiNativeOutputSchema(raw json.RawMessage) (json.RawMessage, error) {
+	trimmed := trimJSONWhitespace(raw)
 	if len(trimmed) == 0 {
-		return nil
+		return nil, nil
 	}
-	if !json.Valid(trimmed) || trimmed[0] != '{' {
-		return ErrPiInvalidOutputSchema
+	if !json.Valid(raw) || trimmed[0] != '{' {
+		return nil, ErrPiInvalidOutputSchema
 	}
-	return nil
+	return raw, nil
 }
 
 // WritePiRequestOptionsExtension writes outbound request options (optional JSON
@@ -157,9 +180,11 @@ func validatePiNativeOutputSchema(raw json.RawMessage) error {
 // enable_thinking=false disable) and the embedded before_provider_request
 // extension into scratchDir.
 func WritePiRequestOptionsExtension(scratchDir string, opts PiRequestOptions) (string, error) {
-	if err := validatePiNativeOutputSchema(opts.Schema); err != nil {
+	schema, err := validatePiNativeOutputSchema(opts.Schema)
+	if err != nil {
 		return "", err
 	}
+	opts.Schema = schema
 	if err := privatefs.EnsureDir(scratchDir); err != nil {
 		return "", err
 	}
