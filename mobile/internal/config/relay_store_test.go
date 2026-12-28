@@ -3,9 +3,11 @@ package config
 import (
 	"bytes"
 	"errors"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
@@ -431,11 +433,13 @@ func TestHostRelayPinAndKeyAliasNormalizationAndConflictSafety(t *testing.T) {
 }
 
 type faultyHostPrefsBackend struct {
-	inner    *MemoryPreferencesBackend
-	mu       sync.Mutex
-	hostSets int
-	failNext bool
-	failErr  error
+	inner           *MemoryPreferencesBackend
+	mu              sync.Mutex
+	hostSets        int
+	failNext        bool
+	failErr         error
+	failDeleteKey   string
+	failDeleteError error
 }
 
 func (f *faultyHostPrefsBackend) Get(key string, v any) bool {
@@ -457,7 +461,21 @@ func (f *faultyHostPrefsBackend) Set(key string, v any) error {
 }
 
 func (f *faultyHostPrefsBackend) Delete(key string) error {
+	f.mu.Lock()
+	if f.failDeleteKey != "" && key == f.failDeleteKey {
+		err := f.failDeleteError
+		f.mu.Unlock()
+		return err
+	}
+	f.mu.Unlock()
 	return f.inner.Delete(key)
+}
+
+func (f *faultyHostPrefsBackend) setFailDelete(key string, err error) {
+	f.mu.Lock()
+	f.failDeleteKey = key
+	f.failDeleteError = err
+	f.mu.Unlock()
 }
 
 func (f *faultyHostPrefsBackend) hostSetCount() int {
@@ -588,47 +606,271 @@ func TestApplyHostRelayWelcomeUpdateAtomicAndFailureRollback(t *testing.T) {
 	}
 	assertConsistent("after individual UpdateHost* failures", newPin, newKey, "ws://192.168.1.20:39081", "ws://10.66.0.20:39081", "phone_v2")
 
-	// 4. Legacy workspace proof key is superseded atomically on PhoneID rotation and cleared by ForgetWorkspaceProof.
-	prefs.setFail(false)
-	curHost, _ := store.Host(initial.ID)
-	curHost.AccountID = "acct_legacy"
-	curHost.TenantID = "ten_legacy"
-	if err := store.UpsertHost(curHost); err != nil {
-		t.Fatalf("UpsertHost account: %v", err)
+	// 4. Unmigrated legacy workspace proof is superseded atomically on PhoneID rotation and cleared by ForgetWorkspaceProof.
+	legacyPrefs := &faultyHostPrefsBackend{
+		inner:   NewMemoryPreferencesBackend(),
+		failErr: diskErr,
+	}
+	legacyHost := HostProfile{
+		ID:            "legacy_upgrade_host",
+		Mode:          HostModeRelay,
+		HostPublicKey: makeKey(12),
+		RelayURL:      canonRelay,
+		PhoneID:       "phone_v2",
+		AccountID:     "acct_legacy",
+		TenantID:      "ten_legacy",
+		AddedAt:       time.Unix(1700000000, 0).UTC(),
 	}
 	binding := BindCredentials("", []byte("noise-key-legacy"))
-	if err := prefs.Set(workspaceProofKey(initial.ID), binding.proof(curHost)); err != nil {
+	// Simulate pre-upgrade persisted state: plain HostProfile list + legacy workspace key.
+	if err := legacyPrefs.Set(prefsHostsKey, []HostProfile{legacyHost}); err != nil {
+		t.Fatalf("seed legacy hosts: %v", err)
+	}
+	if err := legacyPrefs.Set(workspaceProofKey(legacyHost.ID), binding.proof(legacyHost)); err != nil {
 		t.Fatalf("seed legacy proof: %v", err)
 	}
-	if !store.CanResumeWorkspace(curHost, binding) {
-		t.Fatal("expected legacy workspace proof to validate before rotation")
+	legacyStore := NewStore(legacyPrefs, secrets)
+	if !legacyStore.CanResumeWorkspace(legacyHost, binding) {
+		t.Fatal("expected unmigrated legacy workspace proof to validate before rotation")
 	}
-	beforeSets = prefs.hostSetCount()
-	if ok, err := store.ApplyHostRelayWelcomeUpdate(initial.ID, HostRelayWelcomeUpdate{
+	beforeSets = legacyPrefs.hostSetCount()
+	if ok, err := legacyStore.ApplyHostRelayWelcomeUpdate(legacyHost.ID, HostRelayWelcomeUpdate{
 		PhoneID:              "phone_v3",
 		RebindWorkspaceProof: true,
 		WorkspaceKey:         binding,
 	}); err != nil || !ok {
 		t.Fatalf("ApplyHostRelayWelcomeUpdate rebind: ok=%v err=%v", ok, err)
 	}
-	if got := prefs.hostSetCount() - beforeSets; got != 1 {
+	if got := legacyPrefs.hostSetCount() - beforeSets; got != 1 {
 		t.Fatalf("expected 1 host Set on PhoneID+proof rotation, got %d", got)
 	}
-	reloadedStore := NewStore(prefs, secrets)
-	rotatedHost, _ := reloadedStore.Host(initial.ID)
+	reloadedStore := NewStore(legacyPrefs, secrets)
+	rotatedHost, _ := reloadedStore.Host(legacyHost.ID)
 	if rotatedHost.PhoneID != "phone_v3" {
 		t.Fatalf("rotated PhoneID = %q, want phone_v3", rotatedHost.PhoneID)
 	}
-	if !store.CanResumeWorkspace(rotatedHost, binding) || !reloadedStore.CanResumeWorkspace(rotatedHost, binding) {
+	if !legacyStore.CanResumeWorkspace(rotatedHost, binding) || !reloadedStore.CanResumeWorkspace(rotatedHost, binding) {
 		t.Fatal("expected rebound proof to validate on both live and reloaded stores")
 	}
-	if store.CanResumeWorkspace(curHost, binding) || reloadedStore.CanResumeWorkspace(curHost, binding) {
+	if legacyStore.CanResumeWorkspace(legacyHost, binding) || reloadedStore.CanResumeWorkspace(legacyHost, binding) {
 		t.Fatal("stale legacy proof unexpectedly validated old PhoneID after embedded rebind")
 	}
-	if err := store.ForgetWorkspaceProof(initial.ID); err != nil {
+	if err := legacyStore.ForgetWorkspaceProof(legacyHost.ID); err != nil {
 		t.Fatalf("ForgetWorkspaceProof: %v", err)
 	}
-	if store.CanResumeWorkspace(rotatedHost, binding) || NewStore(prefs, secrets).CanResumeWorkspace(rotatedHost, binding) {
+	if legacyStore.CanResumeWorkspace(rotatedHost, binding) || NewStore(legacyPrefs, secrets).CanResumeWorkspace(rotatedHost, binding) {
 		t.Fatal("ForgetWorkspaceProof failed to revoke embedded and legacy proofs")
+	}
+}
+
+func TestWorkspaceProofMigratedBlocksLegacyFallbackAfterRoundTripToOldPhoneID(t *testing.T) {
+	keyBytes := make([]byte, 32)
+	for i := range keyBytes {
+		keyBytes[i] = byte(i + 5)
+	}
+	hostKey := relaytransport.EncodeKey(keyBytes)
+	binding := BindCredentials("", []byte("noise-key-roundtrip"))
+
+	path := filepath.Join(t.TempDir(), "preferences.json")
+	filePrefs := NewFilePreferencesBackend(path)
+	secrets := NewMemorySecretsBackend()
+
+	oldHost := HostProfile{
+		ID:            "migrated_roundtrip",
+		Mode:          HostModeRelay,
+		HostPublicKey: hostKey,
+		RelayURL:      "wss://relay.example.test",
+		PhoneID:       "old",
+		AccountID:     "acct_rt",
+		TenantID:      "ten_rt",
+		AddedAt:       time.Unix(1700000100, 0).UTC(),
+	}
+	// Seed pre-upgrade file state: unmigrated host + legacy workspace proof bound to "old".
+	if err := filePrefs.Set(prefsHostsKey, []HostProfile{oldHost}); err != nil {
+		t.Fatalf("seed hosts: %v", err)
+	}
+	if err := filePrefs.Set(workspaceProofKey(oldHost.ID), binding.proof(oldHost)); err != nil {
+		t.Fatalf("seed legacy proof: %v", err)
+	}
+
+	store := NewStore(filePrefs, secrets)
+	if !store.CanResumeWorkspace(oldHost, binding) {
+		t.Fatal("precondition: unmigrated legacy proof should validate")
+	}
+
+	// Step 1: Verified Welcome rotates PhoneID old -> new (single write; legacy key still on disk).
+	if ok, err := store.ApplyHostRelayWelcomeUpdate(oldHost.ID, HostRelayWelcomeUpdate{
+		PhoneID:              "new",
+		RebindWorkspaceProof: true,
+		WorkspaceKey:         binding,
+	}); err != nil || !ok {
+		t.Fatalf("verified rotation old->new failed: ok=%v err=%v", ok, err)
+	}
+	newHost, _ := store.Host(oldHost.ID)
+	if newHost.PhoneID != "new" || !store.CanResumeWorkspace(newHost, binding) {
+		t.Fatalf("expected PhoneID=new with valid embedded proof, got %+v", newHost)
+	}
+
+	// Step 2: Unverified Welcome rotates PhoneID new -> old WITHOUT RebindWorkspaceProof.
+	if ok, err := store.ApplyHostRelayWelcomeUpdate(oldHost.ID, HostRelayWelcomeUpdate{
+		PhoneID:              "old",
+		RebindWorkspaceProof: false,
+	}); err != nil || !ok {
+		t.Fatalf("non-rebind rotation new->old failed: ok=%v err=%v", ok, err)
+	}
+
+	// Both live store and freshly reloaded file-backed store must refuse legacy fallback!
+	reloadedStore := NewStore(NewFilePreferencesBackend(path), secrets)
+	reloadedHost, _ := reloadedStore.Host(oldHost.ID)
+	if reloadedHost.PhoneID != "old" {
+		t.Fatalf("reloaded PhoneID = %q, want old", reloadedHost.PhoneID)
+	}
+	if store.CanResumeWorkspace(oldHost, binding) || store.CanResumeWorkspace(reloadedHost, binding) {
+		t.Fatal("live store fell back to stale legacy proof after PhoneID returned to old")
+	}
+	if reloadedStore.CanResumeWorkspace(oldHost, binding) || reloadedStore.CanResumeWorkspace(reloadedHost, binding) {
+		t.Fatal("reloaded file-backed store fell back to stale legacy proof after PhoneID returned to old")
+	}
+}
+
+func TestUpsertHostBindingFieldChangeClearsProofAndBlocksLegacyFallback(t *testing.T) {
+	keyBytes := make([]byte, 32)
+	for i := range keyBytes {
+		keyBytes[i] = byte(i + 15)
+	}
+	hostKey := relaytransport.EncodeKey(keyBytes)
+	binding := BindCredentials("tok_upsert", []byte("noise_upsert"))
+
+	for _, proofMode := range []string{"embedded", "legacy"} {
+		for _, field := range []string{"phone_id", "added_at"} {
+			t.Run(proofMode+"_"+field, func(t *testing.T) {
+				prefs := NewMemoryPreferencesBackend()
+				secrets := NewMemorySecretsBackend()
+				orig := HostProfile{
+					ID:            "upsert_host",
+					Name:          "Studio Mac",
+					Mode:          HostModeRelay,
+					HostPublicKey: hostKey,
+					RelayURL:      "wss://relay.example.test",
+					PhoneID:       "phone_1",
+					AccountID:     "acct_1",
+					TenantID:      "ten_1",
+					AddedAt:       time.Unix(1700000200, 0).UTC(),
+				}
+				if proofMode == "legacy" {
+					if err := prefs.Set(prefsHostsKey, []HostProfile{orig}); err != nil {
+						t.Fatal(err)
+					}
+					if err := prefs.Set(workspaceProofKey(orig.ID), binding.proof(orig)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				store := NewStore(prefs, secrets)
+				if proofMode == "embedded" {
+					if err := store.UpsertHost(orig); err != nil {
+						t.Fatal(err)
+					}
+					if err := store.RememberWorkspace(orig, binding); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !store.CanResumeWorkspace(orig, binding) {
+					t.Fatal("precondition: expected valid workspace proof")
+				}
+
+				// Non-binding metadata UpsertHost (Name change only) must preserve the valid proof.
+				metaOnly := orig
+				metaOnly.Name = "Renamed Studio Mac"
+				if err := store.UpsertHost(metaOnly); err != nil {
+					t.Fatalf("UpsertHost non-binding metadata: %v", err)
+				}
+				if !store.CanResumeWorkspace(metaOnly, binding) || !NewStore(prefs, secrets).CanResumeWorkspace(metaOnly, binding) {
+					t.Fatal("non-binding metadata UpsertHost unexpectedly cleared workspace proof")
+				}
+
+				// Binding field change via direct UpsertHost must clear proof and block legacy fallback.
+				changed := metaOnly
+				if field == "phone_id" {
+					changed.PhoneID = "phone_2"
+				} else {
+					changed.AddedAt = changed.AddedAt.Add(time.Minute)
+				}
+				if err := store.UpsertHost(changed); err != nil {
+					t.Fatalf("UpsertHost binding change: %v", err)
+				}
+				reloaded := NewStore(prefs, secrets)
+				if store.CanResumeWorkspace(orig, binding) || store.CanResumeWorkspace(changed, binding) {
+					t.Fatalf("live store kept proof after UpsertHost changed %s", field)
+				}
+				if reloaded.CanResumeWorkspace(orig, binding) || reloaded.CanResumeWorkspace(changed, binding) {
+					t.Fatalf("reloaded store kept proof after UpsertHost changed %s", field)
+				}
+			})
+		}
+	}
+}
+
+func TestRemoveHostChecksLegacyDeleteErrorAndSupportsRetry(t *testing.T) {
+	keyBytes := make([]byte, 32)
+	for i := range keyBytes {
+		keyBytes[i] = byte(i + 25)
+	}
+	hostKey := relaytransport.EncodeKey(keyBytes)
+	binding := BindCredentials("", []byte("noise_remove"))
+	delErr := errors.New("simulated legacy delete failure")
+
+	prefs := &faultyHostPrefsBackend{inner: NewMemoryPreferencesBackend()}
+	secrets := NewMemorySecretsBackend()
+	host := HostProfile{
+		ID:            "remove_retry_host",
+		Name:          "Studio Mac",
+		Mode:          HostModeRelay,
+		HostPublicKey: hostKey,
+		RelayURL:      "wss://relay.example.test",
+		PhoneID:       "phone_rm",
+		AccountID:     "acct_rm",
+		TenantID:      "ten_rm",
+		AddedAt:       time.Unix(1700000300, 0).UTC(),
+	}
+	if err := prefs.Set(prefsHostsKey, []HostProfile{host}); err != nil {
+		t.Fatal(err)
+	}
+	if err := prefs.Set(workspaceProofKey(host.ID), binding.proof(host)); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(prefs, secrets)
+	if err := store.SetActiveHost(host.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !store.CanResumeWorkspace(host, binding) {
+		t.Fatal("precondition: expected legacy proof valid")
+	}
+
+	// Inject Delete failure on legacy workspace proof key -> RemoveHost MUST fail and keep host for retry.
+	prefs.setFailDelete(workspaceProofKey(host.ID), delErr)
+	if err := store.RemoveHost(host.ID); !errors.Is(err, delErr) {
+		t.Fatalf("RemoveHost err = %v, want %v", err, delErr)
+	}
+	if _, ok := store.Host(host.ID); !ok {
+		t.Fatal("failed RemoveHost removed host record despite legacy proof Delete error")
+	}
+	if _, ok := NewStore(prefs, secrets).Host(host.ID); !ok {
+		t.Fatal("failed RemoveHost removed host record on disk despite legacy proof Delete error")
+	}
+
+	// Clear Delete failure and retry -> succeeds cleanly and deletes both host and legacy proof.
+	prefs.setFailDelete("", nil)
+	if err := store.RemoveHost(host.ID); err != nil {
+		t.Fatalf("retry RemoveHost err = %v, want nil", err)
+	}
+	if _, ok := store.Host(host.ID); ok {
+		t.Fatal("retried RemoveHost left host in memory")
+	}
+	reloaded := NewStore(prefs, secrets)
+	if _, ok := reloaded.Host(host.ID); ok {
+		t.Fatal("retried RemoveHost left host on disk")
+	}
+	if store.CanResumeWorkspace(host, binding) || reloaded.CanResumeWorkspace(host, binding) {
+		t.Fatal("retried RemoveHost left legacy workspace proof resumable")
 	}
 }

@@ -57,6 +57,18 @@ func (key CredentialBinding) proof(h HostProfile) []byte {
 	return mac.Sum(nil)
 }
 
+func workspaceBindingChanged(prev, next HostProfile) bool {
+	return prev.ID != next.ID ||
+		prev.Mode != next.Mode ||
+		prev.HostPublicKey != next.HostPublicKey ||
+		prev.PrimaryURL != next.PrimaryURL ||
+		prev.AccountID != next.AccountID ||
+		prev.TenantID != next.TenantID ||
+		prev.DeviceID != next.DeviceID ||
+		prev.PhoneID != next.PhoneID ||
+		!prev.AddedAt.Equal(next.AddedAt)
+}
+
 func (s *Store) CanResumeWorkspace(h HostProfile, key CredentialBinding) bool {
 	want := key.proof(h)
 	if len(want) == 0 {
@@ -67,9 +79,13 @@ func (s *Store) CanResumeWorkspace(h HostProfile, key CredentialBinding) bool {
 	if proof := s.workspaceProofs[h.ID]; len(proof) > 0 {
 		embedded = append([]byte(nil), proof...)
 	}
+	migrated := s.workspaceProofMigrated[h.ID]
 	s.mu.RUnlock()
 	if len(embedded) > 0 {
 		return hmac.Equal(want, embedded)
+	}
+	if migrated {
+		return false
 	}
 	var saved []byte
 	return s.prefs.Get(workspaceProofKey(h.ID), &saved) && hmac.Equal(want, saved)
@@ -81,14 +97,17 @@ func (s *Store) RememberWorkspace(h HostProfile, key CredentialBinding) error {
 	for i := range s.hosts {
 		if s.hosts[i].ID == h.ID {
 			nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
+			nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
+			nextMigrated[h.ID] = true
 			if len(proof) > 0 {
 				nextProofs[h.ID] = append([]byte(nil), proof...)
 			} else {
 				delete(nextProofs, h.ID)
 			}
-			err := s.persistHostsLocked(s.hosts, nextProofs)
+			err := s.persistHostsLocked(s.hosts, nextProofs, nextMigrated)
 			if err == nil {
 				s.workspaceProofs = nextProofs
+				s.workspaceProofMigrated = nextMigrated
 			}
 			s.mu.Unlock()
 			if err != nil {
@@ -113,10 +132,13 @@ func (s *Store) ForgetWorkspaceProof(id string) error {
 	}
 	nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
 	delete(nextProofs, id)
-	if err := s.persistHostsLocked(s.hosts, nextProofs); err != nil {
+	nextMigrated := cloneWorkspaceProofMigrated(s.workspaceProofMigrated)
+	nextMigrated[id] = true
+	if err := s.persistHostsLocked(s.hosts, nextProofs, nextMigrated); err != nil {
 		return err
 	}
 	s.workspaceProofs = nextProofs
+	s.workspaceProofMigrated = nextMigrated
 	return nil
 }
 
