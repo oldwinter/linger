@@ -3691,7 +3691,7 @@ func TestR7SimplifiedFloorAndAllR6Findings(t *testing.T) {
 			Now:          func() time.Time { return now },
 		})
 
-		// Future +30s stamp rejected immediately at t0.
+		// Future +30s stamp on a brand-new peer is rejected immediately at t0 without inserting a ghost peer.
 		if err := router.UpsertPeer(PeerNode{
 			PeerID:          "peer-r7-2",
 			Online:          true,
@@ -3705,11 +3705,28 @@ func TestR7SimplifiedFloorAndAllR6Findings(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("UpsertPeer +30s future at t0: %v", err)
 		}
+		if snaps := router.SnapshotPeers(); len(snaps) != 0 {
+			t.Fatalf("brand-new future peer must not be inserted into router: %+v", snaps)
+		}
 		if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
 			t.Fatalf("+30s future stamp admitted at t0: %+v", dec)
 		}
 
-		// Live UpdateTelemetry (throttled + 500ms) at +30s -> explicit replay stamped +30s at +31s MUST stay rejected!
+		// Register valid baseline at t0, then live UpdateTelemetry (throttled + 500ms) at +30s ->
+		// explicit replay stamped +30s at +31s MUST stay rejected!
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-r7-2",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.122:8080/v1",
+			RTTMs:           2.0,
+			RTTMeasuredAt:   t0,
+			LastSeenAt:      t0,
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer valid baseline at t0: %v", err)
+		}
 		now = t0.Add(30 * time.Second)
 		router.UpdateTelemetry("peer-r7-2", throttledSnap, 500.0)
 		now = t0.Add(31 * time.Second)
@@ -4141,6 +4158,700 @@ func TestR7SimplifiedFloorAndAllR6Findings(t *testing.T) {
 		}
 		if floorLen > maxEndpointFloorsPerPeer {
 			t.Fatalf("rec.endpointFloors len = %d exceeded bound %d", floorLen, maxEndpointFloorsPerPeer)
+		}
+	})
+}
+
+func TestR8ResidualsAllEight(t *testing.T) {
+	snap := makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false)
+
+	t.Run("A_and_G_FutureNewcomerNeverInsertedAndNeverEvictsHealthyPeer", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+		now := t0
+
+		// A: brand-new peer with future LastSeenAt (+30s) and valid 9ms RTT must NOT be stored or promoted via SnapshotPeers round-trip.
+		rA := NewMeshRouter(RouterConfig{
+			PeerStaleTTL: 60 * time.Second,
+			Now:          func() time.Time { return now },
+		})
+		if err := rA.UpsertPeer(PeerNode{
+			PeerID:          "future-newcomer",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.201:8080/v1",
+			RTTMs:           9.0,
+			RTTMeasuredAt:   t0,
+			LastSeenAt:      t0.Add(30 * time.Second),
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer future newcomer: %v", err)
+		}
+		if snaps := rA.SnapshotPeers(); len(snaps) != 0 {
+			t.Fatalf("future newcomer must not be inserted into peers map, got %+v", snaps)
+		}
+		if _, err := rA.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+			t.Fatal("future newcomer must not be routable")
+		}
+		if _, ok := rA.SelectFailoverPeer(); ok {
+			t.Fatal("future newcomer must not be selectable as failover")
+		}
+
+		// G: MaxPeers=1 with healthy peer A -> future newcomer B (future LastSeenAt OR all-future RTTs) must NOT evict healthy peer A.
+		rG := NewMeshRouter(RouterConfig{
+			PeerStaleTTL: 60 * time.Second,
+			MaxPeers:     1,
+			Now:          func() time.Time { return now },
+		})
+		if err := rG.UpsertPeer(PeerNode{
+			PeerID:          "peer-a",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.202:8080/v1",
+			RTTMs:           5.0,
+			RTTMeasuredAt:   t0,
+			LastSeenAt:      t0,
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer peer-a: %v", err)
+		}
+		// Variant 1: future LastSeenAt (+30s) + future RTT.
+		if err := rG.UpsertPeer(PeerNode{
+			PeerID:          "peer-b-future-hb",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.203:8080/v1",
+			RTTMs:           1.0,
+			RTTMeasuredAt:   t0.Add(30 * time.Second),
+			LastSeenAt:      t0.Add(30 * time.Second),
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer peer-b-future-hb: %v", err)
+		}
+		// Variant 2: valid LastSeenAt (t0) but ALL endpoints have future MeasuredAt (+1h).
+		if err := rG.UpsertPeer(PeerNode{
+			PeerID:          "peer-b-future-rtt",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.204:8080/v1",
+			RTTMs:           1.0,
+			RTTMeasuredAt:   t0.Add(time.Hour),
+			LastSeenAt:      t0,
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer peer-b-future-rtt: %v", err)
+		}
+		dec, err := rG.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+		if err != nil || dec.TargetPeerID != "peer-a" {
+			t.Fatalf("healthy peer-a was evicted by future newcomer: dec=%+v err=%v snaps=%+v", dec, err, rG.SnapshotPeers())
+		}
+	})
+
+	t.Run("B_FutureMeasuredAtRejectedBeforeInvalidationPreservesValidRTTAndFloor", func(t *testing.T) {
+		for _, mode := range []string{"alt_negative_rtt", "primary_rtt_invalid"} {
+			t.Run(mode, func(t *testing.T) {
+				t0 := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+				now := t0
+				router := NewMeshRouter(RouterConfig{
+					PeerStaleTTL: 60 * time.Second,
+					Now:          func() time.Time { return now },
+				})
+				tsURL := "http://100.64.0.210:8080/v1"
+				mdnsURL := "http://192.168.1.210:8080/v1"
+
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-b",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     mdnsURL,
+					RTTMs:           500.0,
+					RTTMeasuredAt:   t0,
+					AltEndpoints: []PeerEndpoint{
+						{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 9.0, MeasuredAt: t0},
+					},
+					LastSeenAt:   t0,
+					LoadedModels: []string{"qwen3-8b"},
+					Telemetry:    snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer t0: %v", err)
+				}
+
+				// At +1s, submit invalid TS with FUTURE MeasuredAt (+1h) -> must be ignored BEFORE invalidation!
+				now = t0.Add(time.Second)
+				futureAt := t0.Add(time.Hour)
+				upd := PeerNode{
+					PeerID:          "peer-b",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     mdnsURL,
+					RTTMs:           500.0,
+					RTTMeasuredAt:   now,
+					LastSeenAt:      now,
+					LoadedModels:    []string{"qwen3-8b"},
+					Telemetry:       snap,
+				}
+				if mode == "alt_negative_rtt" {
+					upd.AltEndpoints = []PeerEndpoint{
+						{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: -1.0, MeasuredAt: futureAt},
+					}
+				} else {
+					upd.DiscoverySource = DiscoverySourceTailscale
+					upd.EndpointURL = tsURL
+					upd.RTTMs = 0
+					upd.RTTInvalid = true
+					upd.RTTMeasuredAt = futureAt
+					upd.AltEndpoints = []PeerEndpoint{
+						{Source: DiscoverySourceMDNS, URL: mdnsURL, RTTMs: 500.0, MeasuredAt: now},
+					}
+				}
+				if err := router.UpsertPeer(upd); err != nil {
+					t.Fatalf("UpsertPeer future invalid (%s): %v", mode, err)
+				}
+
+				// Valid 9ms TS must still be active and routable!
+				dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+				if err != nil || dec.TargetEndpoint != tsURL {
+					t.Fatalf("mode=%s: future-stamped invalidation deleted valid 9ms TS: dec=%+v err=%v", mode, dec, err)
+				}
+
+				// A genuine +1s sample for TS delivered at +2s must NOT be blocked by a bogus +1s floor!
+				now = t0.Add(2 * time.Second)
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-b",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     mdnsURL,
+					RTTMs:           500.0,
+					RTTMeasuredAt:   now,
+					AltEndpoints: []PeerEndpoint{
+						{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 7.0, MeasuredAt: t0.Add(time.Second)},
+					},
+					LastSeenAt:   now,
+					LoadedModels: []string{"qwen3-8b"},
+					Telemetry:    snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer genuine +1s TS at +2s: %v", err)
+				}
+				dec2, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+				if err != nil || dec2.TargetEndpoint != tsURL {
+					t.Fatalf("mode=%s: genuine +1s TS sample blocked after future invalidation: dec=%+v err=%v", mode, dec2, err)
+				}
+				if st := router.SnapshotPeers()[0]; st.RTTMs != 7.0 {
+					t.Fatalf("mode=%s: expected TS RTT updated to 7.0, got %v", mode, st.RTTMs)
+				}
+			})
+		}
+	})
+
+	t.Run("C_NeverAdmittedPlaceholderExcludedFromOmissionFloor", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+		now := t0
+		router := NewMeshRouter(RouterConfig{
+			PeerStaleTTL: 60 * time.Second,
+			Now:          func() time.Time { return now },
+		})
+		urlA := "http://100.64.0.211:8080/v1"
+		urlB := "http://192.168.1.211:8080/v1"
+
+		// At t0: register peer with ONLY a future-stamped RTT for endpoint A (never admitted placeholder).
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-c",
+			Online:          true,
+			DiscoverySource: DiscoverySourceTailscale,
+			EndpointURL:     urlA,
+			RTTMs:           9.0,
+			RTTMeasuredAt:   t0.Add(time.Hour),
+			LastSeenAt:      t0,
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer t0 placeholder A: %v", err)
+		}
+		if _, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+			t.Fatal("future-stamped placeholder A must not route at t0")
+		}
+
+		// At +1s: heartbeat registers endpoint B (500ms) omitting A.
+		now = t0.Add(time.Second)
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-c",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     urlB,
+			RTTMs:           500.0,
+			RTTMeasuredAt:   now,
+			LastSeenAt:      now,
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer +1s B omitting A: %v", err)
+		}
+
+		// At +2s: genuine A measured at +1s arrives -> MUST be accepted (omitting never-admitted A must not set +1s floor)!
+		now = t0.Add(2 * time.Second)
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-c",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     urlB,
+			RTTMs:           500.0,
+			RTTMeasuredAt:   now,
+			AltEndpoints: []PeerEndpoint{
+				{Source: DiscoverySourceTailscale, URL: urlA, RTTMs: 9.0, MeasuredAt: t0.Add(time.Second)},
+			},
+			LastSeenAt:   now,
+			LoadedModels: []string{"qwen3-8b"},
+			Telemetry:    snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer +2s genuine A@+1s: %v", err)
+		}
+		dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+		if err != nil || dec.TargetEndpoint != urlA {
+			t.Fatalf("genuine A measured at +1s blocked by omission of never-admitted placeholder: dec=%+v err=%v", dec, err)
+		}
+	})
+
+	t.Run("D_LiveCandidatePreferredOnExactTimestampAndRTTTieInBothOrders", func(t *testing.T) {
+		for _, order := range []string{"live_first", "explicit_first"} {
+			t.Run(order, func(t *testing.T) {
+				t0 := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+				now := t0
+				router := NewMeshRouter(RouterConfig{
+					PeerStaleTTL: 60 * time.Second,
+					Now:          func() time.Time { return now },
+				})
+				tsURL := "http://100.64.0.212:8080/v1"
+				mdnsURL := "http://192.168.1.212:8080/v1"
+
+				// No LastSeenAt; same TS 500ms appears twice at t0: one implicit live (MeasuredAt=0) and one explicit (MeasuredAt=t0).
+				alts := []PeerEndpoint{
+					{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 500.0},
+					{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 500.0, MeasuredAt: t0},
+				}
+				if order == "explicit_first" {
+					alts[0], alts[1] = alts[1], alts[0]
+				}
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-d",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     mdnsURL,
+					RTTMs:           500.0,
+					AltEndpoints:    alts,
+					LoadedModels:    []string{"qwen3-8b"},
+					Telemetry:       snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer t0 (%s): %v", order, err)
+				}
+
+				// At +1s, explicit TS 9ms @ t0 must be REJECTED in BOTH orders because live write recorded lastLiveAt=t0!
+				now = t0.Add(time.Second)
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-d",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     mdnsURL,
+					RTTMs:           500.0,
+					RTTMeasuredAt:   now,
+					AltEndpoints: []PeerEndpoint{
+						{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 9.0, MeasuredAt: t0},
+					},
+					LastSeenAt:   now,
+					LoadedModels: []string{"qwen3-8b"},
+					Telemetry:    snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer +1s (%s): %v", order, err)
+				}
+				if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+					t.Fatalf("order=%s: explicit 9ms@t0 bypassed live tie-break floor: %+v", order, dec)
+				}
+				if fo, ok := router.SelectFailoverPeer(); ok {
+					t.Fatalf("order=%s: SelectFailoverPeer picked 9ms@t0: %+v", order, fo)
+				}
+			})
+		}
+	})
+
+	t.Run("E_OverCapPrunedEndpointsPreserveSupersessionFloorMatches16Control", func(t *testing.T) {
+		for _, totalEndpoints := range []int{16, 17} {
+			t.Run(fmt.Sprintf("endpoints_%d", totalEndpoints), func(t *testing.T) {
+				t0 := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+				now := t0
+				router := NewMeshRouter(RouterConfig{
+					PeerStaleTTL: 60 * time.Second,
+					Now:          func() time.Time { return now },
+				})
+				tsURL := "http://100.64.0.213:8080/v1"
+				mdnsURL := "http://192.168.1.213:8080/v1"
+
+				// t0: peer has TS 9ms @ t0.
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-e",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     mdnsURL,
+					RTTMs:           500.0,
+					RTTMeasuredAt:   t0,
+					AltEndpoints: []PeerEndpoint{
+						{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 9.0, MeasuredAt: t0},
+					},
+					LastSeenAt:   t0,
+					LoadedModels: []string{"qwen3-8b"},
+					Telemetry:    snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer t0: %v", err)
+				}
+
+				// +10s: accepted heartbeat carries (totalEndpoints-1) faster URLs (300ms..315ms) PLUS TS 600ms @ +10s.
+				now = t0.Add(10 * time.Second)
+				alts := make([]PeerEndpoint, 0, totalEndpoints-1)
+				for i := 1; i < totalEndpoints-1; i++ {
+					alts = append(alts, PeerEndpoint{
+						Source:     DiscoverySourceTailscale,
+						URL:        fmt.Sprintf("http://100.64.9.%d:8080/v1", i),
+						RTTMs:      300.0 + float64(i),
+						MeasuredAt: now,
+					})
+				}
+				alts = append(alts, PeerEndpoint{
+					Source:     DiscoverySourceTailscale,
+					URL:        tsURL,
+					RTTMs:      600.0,
+					MeasuredAt: now,
+				})
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-e",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     mdnsURL,
+					RTTMs:           300.0,
+					RTTMeasuredAt:   now,
+					AltEndpoints:    alts,
+					LastSeenAt:      now,
+					LoadedModels:    []string{"qwen3-8b"},
+					Telemetry:       snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer +10s (%d eps): %v", totalEndpoints, err)
+				}
+
+				// +11s: heartbeat carrying stale TS 9ms @ t0 OR @ +5s must stay REJECTED for both 16 and 17 endpoints!
+				now = t0.Add(11 * time.Second)
+				for _, staleAt := range []time.Time{t0, t0.Add(5 * time.Second)} {
+					if err := router.UpsertPeer(PeerNode{
+						PeerID:          "peer-e",
+						Online:          true,
+						DiscoverySource: DiscoverySourceMDNS,
+						EndpointURL:     mdnsURL,
+						RTTMs:           500.0,
+						RTTMeasuredAt:   now,
+						AltEndpoints: []PeerEndpoint{
+							{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 9.0, MeasuredAt: staleAt},
+						},
+						LastSeenAt:   now,
+						LoadedModels: []string{"qwen3-8b"},
+						Telemetry:    snap,
+					}); err != nil {
+						t.Fatalf("UpsertPeer +11s stale %v: %v", staleAt, err)
+					}
+					if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+						t.Fatalf("endpoints=%d: stale TS (%v) revived after over-cap pruning: %+v", totalEndpoints, staleAt, dec)
+					}
+				}
+
+				// Genuine +11s TS 9ms succeeds cleanly.
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-e",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     mdnsURL,
+					RTTMs:           500.0,
+					RTTMeasuredAt:   now,
+					AltEndpoints: []PeerEndpoint{
+						{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 9.0, MeasuredAt: now},
+					},
+					LastSeenAt:   now,
+					LoadedModels: []string{"qwen3-8b"},
+					Telemetry:    snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer +11s fresh TS: %v", err)
+				}
+				if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err != nil || dec.TargetEndpoint != tsURL {
+					t.Fatalf("endpoints=%d: fresh +11s TS did not recover: dec=%+v err=%v", totalEndpoints, dec, err)
+				}
+			})
+		}
+	})
+
+	t.Run("F_EndpointFloorOverflowWatermarkBlocksEvictedKeyReplayAfter65Rotations", func(t *testing.T) {
+		for _, rotations := range []int{64, 65} {
+			t.Run(fmt.Sprintf("rotations_%d", rotations), func(t *testing.T) {
+				t0 := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+				now := t0
+				router := NewMeshRouter(RouterConfig{
+					PeerStaleTTL: 60 * time.Second,
+					Now:          func() time.Time { return now },
+				})
+				tsURL := "http://100.64.0.214:8080/v1"
+				mdnsURL := "http://192.168.1.214:8080/v1"
+
+				// t0: peer has mDNS 500ms + TS 9ms.
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-f",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     mdnsURL,
+					RTTMs:           500.0,
+					RTTMeasuredAt:   t0,
+					AltEndpoints: []PeerEndpoint{
+						{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 9.0, MeasuredAt: t0},
+					},
+					LastSeenAt:   t0,
+					LoadedModels: []string{"qwen3-8b"},
+					Telemetry:    snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer t0: %v", err)
+				}
+
+				// +10s: omit TS (floorAt = +10s).
+				now = t0.Add(10 * time.Second)
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-f",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     mdnsURL,
+					RTTMs:           500.0,
+					RTTMeasuredAt:   t0,
+					LastSeenAt:      now,
+					LoadedModels:    []string{"qwen3-8b"},
+					Telemetry:       snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer omit TS at +10s: %v", err)
+				}
+
+				// Rotate 64 or 65 new 600ms alternates (keeping mDNS RTT stamp at t0) to evict TS from the 64-entry map.
+				for i := 1; i <= rotations; i++ {
+					now = t0.Add(10*time.Second + time.Duration(i)*20*time.Millisecond)
+					if err := router.UpsertPeer(PeerNode{
+						PeerID:          "peer-f",
+						Online:          true,
+						DiscoverySource: DiscoverySourceMDNS,
+						EndpointURL:     mdnsURL,
+						RTTMs:           500.0,
+						RTTMeasuredAt:   t0,
+						AltEndpoints: []PeerEndpoint{
+							{
+								Source:     DiscoverySourceTailscale,
+								URL:        fmt.Sprintf("http://100.64.10.%d:8080/v1", i),
+								RTTMs:      600.0,
+								MeasuredAt: now,
+							},
+						},
+						LastSeenAt:   now,
+						LoadedModels: []string{"qwen3-8b"},
+						Telemetry:    snap,
+					}); err != nil {
+						t.Fatalf("UpsertPeer rotation %d: %v", i, err)
+					}
+				}
+
+				// +15s: fresh heartbeat carrying stale TS 9ms @ t0 (and even repeat @ +5s) MUST stay REJECTED!
+				now = t0.Add(15 * time.Second)
+				for _, staleAt := range []time.Time{t0, t0.Add(5 * time.Second)} {
+					if err := router.UpsertPeer(PeerNode{
+						PeerID:          "peer-f",
+						Online:          true,
+						DiscoverySource: DiscoverySourceMDNS,
+						EndpointURL:     mdnsURL,
+						RTTMs:           500.0,
+						RTTMeasuredAt:   now,
+						AltEndpoints: []PeerEndpoint{
+							{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 9.0, MeasuredAt: staleAt},
+						},
+						LastSeenAt:   now,
+						LoadedModels: []string{"qwen3-8b"},
+						Telemetry:    snap,
+					}); err != nil {
+						t.Fatalf("UpsertPeer stale replay %v: %v", staleAt, err)
+					}
+					if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+						t.Fatalf("rotations=%d: evicted TS (%v) revived after map overflow: %+v", rotations, staleAt, dec)
+					}
+					if fo, ok := router.SelectFailoverPeer(); ok {
+						t.Fatalf("rotations=%d: SelectFailoverPeer revived evicted TS (%v): %+v", rotations, staleAt, fo)
+					}
+				}
+
+				// Genuine fresh TS measured at +15s succeeds cleanly!
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-f",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     mdnsURL,
+					RTTMs:           500.0,
+					RTTMeasuredAt:   now,
+					AltEndpoints: []PeerEndpoint{
+						{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 9.0, MeasuredAt: now},
+					},
+					LastSeenAt:   now,
+					LoadedModels: []string{"qwen3-8b"},
+					Telemetry:    snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer fresh +15s TS: %v", err)
+				}
+				if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err != nil || dec.TargetEndpoint != tsURL {
+					t.Fatalf("rotations=%d: genuine +15s TS blocked by overflow watermark: dec=%+v err=%v", rotations, dec, err)
+				}
+			})
+		}
+	})
+
+	t.Run("H_NineAndTwentyRewindsPreserveGreatestPreRollbackTimestampAcrossExpiry", func(t *testing.T) {
+		for _, rewinds := range []int{8, 9, 20} {
+			t.Run(fmt.Sprintf("rewinds_%d", rewinds), func(t *testing.T) {
+				t0 := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+				now := t0
+				router := NewMeshRouter(RouterConfig{
+					PeerStaleTTL: 60 * time.Second,
+					Now:          func() time.Time { return now },
+				})
+				tsURL := "http://100.64.0.215:8080/v1"
+				mdnsURL := "http://192.168.1.215:8080/v1"
+
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-h",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     mdnsURL,
+					RTTMs:           500.0,
+					RTTMeasuredAt:   t0,
+					AltEndpoints: []PeerEndpoint{
+						{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 9.0, MeasuredAt: t0},
+					},
+					LastSeenAt:   t0,
+					LoadedModels: []string{"qwen3-8b"},
+					Telemetry:    snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer t0: %v", err)
+				}
+				savedT0 := router.SnapshotPeers()[0].PeerNode
+
+				// Perform N observed 1-second rewinds, pushing t0 beyond the 8-entry slice bound when N > 8.
+				for i := 1; i <= rewinds; i++ {
+					now = t0.Add(-time.Duration(i) * time.Second)
+					_ = router.SnapshotPeers()
+				}
+
+				// Advance 61s past final re-anchored time (t0 - N + 61s) -> observe expiry.
+				now = t0.Add(time.Duration(61-rewinds) * time.Second)
+				if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+					t.Fatalf("rewinds=%d: expected expiry at %v, got %+v", rewinds, now, dec)
+				}
+
+				// Replay savedT0 (both direct snapshot AND fresh heartbeat carrying t0 TS) -> MUST stay REJECTED!
+				if err := router.UpsertPeer(savedT0); err != nil {
+					t.Fatalf("UpsertPeer savedT0: %v", err)
+				}
+				if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+					t.Fatalf("rewinds=%d: savedT0 revived expired peer: %+v", rewinds, dec)
+				}
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-h",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     mdnsURL,
+					RTTMs:           500.0,
+					RTTMeasuredAt:   now,
+					AltEndpoints: []PeerEndpoint{
+						{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 9.0, MeasuredAt: t0},
+					},
+					LastSeenAt:   now,
+					LoadedModels: []string{"qwen3-8b"},
+					Telemetry:    snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer fresh hb with t0 TS: %v", err)
+				}
+				if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+					t.Fatalf("rewinds=%d: t0 TS revived after rewind-slice overflow: %+v", rewinds, dec)
+				}
+			})
+		}
+
+		// Huge-rollback (> TTL) overflow catch-up: 10 rewinds past -2h -> expire while t0 > now ->
+		// clock catches up to t0 -> maxReanchoredExpiredAt promotes floorAt to t0, blocking t0 replay!
+		t0 := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+		now := t0
+		router := NewMeshRouter(RouterConfig{
+			PeerStaleTTL: 60 * time.Second,
+			Now:          func() time.Time { return now },
+		})
+		tsURL := "http://100.64.0.216:8080/v1"
+		mdnsURL := "http://192.168.1.216:8080/v1"
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-h-catchup",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     mdnsURL,
+			RTTMs:           500.0,
+			RTTMeasuredAt:   t0,
+			AltEndpoints: []PeerEndpoint{
+				{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 9.0, MeasuredAt: t0},
+			},
+			LastSeenAt:   t0,
+			LoadedModels: []string{"qwen3-8b"},
+			Telemetry:    snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer t0 catchup: %v", err)
+		}
+		for i := range 10 {
+			now = t0.Add(-2*time.Hour - time.Duration(i)*time.Second)
+			_ = router.SnapshotPeers()
+		}
+		now = t0.Add(-2*time.Hour + 52*time.Second)
+		if _, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+			t.Fatal("expected expiry during huge rollback")
+		}
+		now = t0
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-h-catchup",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     mdnsURL,
+			RTTMs:           500.0,
+			RTTMeasuredAt:   now,
+			AltEndpoints: []PeerEndpoint{
+				{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 9.0, MeasuredAt: t0},
+			},
+			LastSeenAt:   now,
+			LoadedModels: []string{"qwen3-8b"},
+			Telemetry:    snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer catchup t0 replay: %v", err)
+		}
+		if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+			t.Fatalf("huge-rollback t0 replay revived at catch-up: %+v", dec)
+		}
+		now = t0.Add(time.Second)
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-h-catchup",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     mdnsURL,
+			RTTMs:           500.0,
+			RTTMeasuredAt:   now,
+			AltEndpoints: []PeerEndpoint{
+				{Source: DiscoverySourceTailscale, URL: tsURL, RTTMs: 9.0, MeasuredAt: now},
+			},
+			LastSeenAt:   now,
+			LoadedModels: []string{"qwen3-8b"},
+			Telemetry:    snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer catchup t0+1s: %v", err)
+		}
+		if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err != nil || dec.TargetEndpoint != tsURL {
+			t.Fatalf("genuine t0+1s failed after catch-up: dec=%+v err=%v", dec, err)
 		}
 	})
 }
