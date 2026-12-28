@@ -2,11 +2,22 @@ import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const realSpawnMock = vi.hoisted(() => vi.fn());
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    spawn: realSpawnMock,
+  };
+});
 
 import {
   AudioCaptureAbortedError,
   AudioCaptureError,
+  type AudioCaptureSpawnImpl,
   DEFAULT_CAPTURE_STARTUP_PROBE_MS,
   WINDOWS_DEFAULT_AUDIO_ENDPOINT_PS,
   createBoundedStderrCollector,
@@ -16,6 +27,7 @@ import {
   isSafeWindowsDshowAudioDevice,
   parseWindowsDefaultAudioEndpointOutput,
   parseWindowsDshowAudioDevices,
+  resolveWindowsProcessTreeKiller,
   sanitizeCaptureStderr,
   selectWindowsDshowAudioDevices,
 } from "./audio-capture.js";
@@ -117,6 +129,36 @@ function createFakeProbeChild(options: {
   });
   return handle;
 }
+
+function withStubbedProcessPlatform<T>(
+  platform: NodeJS.Platform,
+  run: () => Promise<T> | T,
+): Promise<T> {
+  const originalDescriptor = Object.getOwnPropertyDescriptor(
+    process,
+    "platform",
+  );
+  Object.defineProperty(process, "platform", {
+    value: platform,
+    configurable: true,
+  });
+  return Promise.resolve()
+    .then(run)
+    .finally(() => {
+      if (originalDescriptor) {
+        Object.defineProperty(process, "platform", originalDescriptor);
+      }
+    });
+}
+
+beforeEach(() => {
+  realSpawnMock.mockReset();
+  realSpawnMock.mockImplementation((file: unknown) => {
+    throw new Error(
+      `Unexpected real child_process.spawn("${String(file)}") call in unit test`,
+    );
+  });
+});
 
 afterEach(() => {
   vi.useRealTimers();
@@ -2187,5 +2229,508 @@ describe("Win11 DirectShow audio capture resolution and bounded stderr (#2908)",
         { defaultDeviceName: "USB Mic " },
       ),
     ).toEqual([{ name: "USB Mic " }, { name: "USB Mic" }]);
+  });
+
+  it("#2981: parses modern FFmpeg 7/8/9 [in#N @ ...] and [in#N/dshow @ ...] DirectShow outputs while rejecting unrelated prefixes and unsafe names", () => {
+    // Exact Windows 11 FFmpeg 9.0.2-full_build-www.gyan.dev output (escaped CJK for English-only repo rule).
+    const edifierMic = "\u9ea6\u514b\u98ce (EDIFIER ZX3)";
+    const edifierAlt =
+      "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{D14D5782-2DF1-4D14-83AA-2593BCF67775}";
+    const win11Ffmpeg9Output = [
+      `[in#0 @ 0000022eed515ac0] "${edifierMic}" (audio)`,
+      `[in#0 @ 0000022eed515ac0]   Alternative name "${edifierAlt}"`,
+      "[in#0 @ 0000022eed515ac0] Error opening input: Immediate exit requested",
+      "Error opening input file dummy.",
+    ].join("\r\n");
+
+    const parsedFfmpeg9 = parseWindowsDshowAudioDevices(win11Ffmpeg9Output);
+    expect(parsedFfmpeg9).toEqual([
+      {
+        name: edifierMic,
+        alternativeName: edifierAlt,
+      },
+    ]);
+    expect(formatWindowsDshowAudioInput(parsedFfmpeg9[0]!)).toBe(
+      `audio=${edifierAlt}`,
+    );
+
+    // Mixed modern FFmpeg 7/8/9 prefix variants: [in#0/dshow @ ...], [in#1 @ ...],
+    // stacked [in#0 @ ...] [dshow @ ...], [dshow @ ...], ANSI-colored prefixes,
+    // video/none interleaving, trailing spaces, duplicate USB names, colon safety,
+    // and unrelated stream/demuxer prefixes that must be ignored.
+    const mixedModernOutput = [
+      '[in#0 @ 0000022eed515ac0] "Integrated Webcam" (video)',
+      '[in#0 @ 0000022eed515ac0]   Alternative name "@device_pnp_\\\\?\\usb#vid_0001"',
+      `[in#0 @ 0000022eed515ac0] "${edifierMic}" (audio)`,
+      `[in#0 @ 0000022eed515ac0]   Alternative name "${edifierAlt}"`,
+      '[in#0/dshow @ 0000022eed515ac0] "USB Headset Mic " (audio)',
+      '[in#1 @ 0000022eed515ac0] "Combo Cam Mic" (audio, video)',
+      '[in#1/dshow @ 0000022eed515ac0]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{11111111-2222-3333-4444-555555555555}"',
+      '[in#0 @ 0000022eed515ac0] [dshow @ 0000022eed515bc0] "Stacked Prefix Mic" (audio)',
+      '[in#0/dshow @ 0000022eed515ac0] [dshow @ 0000022eed515bc0]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{22222222-3333-4444-5555-666666666666}"',
+      '\u001b[35m[in#12 @ 0x7f1234] \u001b[0m"USB Headset Mic " (audio)',
+      '[dshow @ 0000022eed515ac0] "Legacy Prefix Mic" (audio)',
+      '[in#0 @ 0000022eed515ac0] "Disabled Virtual Mic" (none)',
+      '[in#0 @ 0000022eed515ac0]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{99999999-0000-0000-0000-000000000000}"',
+      '[in#0 @ 0000022eed515ac0] "Unsafe Colon: Mic" (audio)',
+      '[in#0 @ 0000022eed515ac0] "Safe Colon: Mic" (audio)',
+      '[in#0 @ 0000022eed515ac0]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{33333333-4444-5555-6666-777777777777}"',
+      '[aist#0:0 @ 0000022eed515ac0] "Not A Dshow Device" (audio)',
+      '[out#0 @ 0000022eed515ac0] "Not A Dshow Device" (audio)',
+      '[in#0/lavfi @ 0000022eed515ac0] "Not A Dshow Device" (audio)',
+      "[in#0 @ 0000022eed515ac0] Could not enumerate audio only devices (or none found).",
+      "[in#0 @ 0000022eed515ac0] Error opening input: Immediate exit requested",
+    ].join("\r\n");
+
+    expect(parseWindowsDshowAudioDevices(mixedModernOutput)).toEqual([
+      {
+        name: edifierMic,
+        alternativeName: edifierAlt,
+      },
+      {
+        name: "USB Headset Mic ",
+      },
+      {
+        name: "Combo Cam Mic",
+        alternativeName:
+          "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{11111111-2222-3333-4444-555555555555}",
+      },
+      {
+        name: "Stacked Prefix Mic",
+        alternativeName:
+          "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{22222222-3333-4444-5555-666666666666}",
+      },
+      {
+        name: "USB Headset Mic ",
+        duplicateIndex: 1,
+      },
+      {
+        name: "Legacy Prefix Mic",
+      },
+      {
+        name: "Safe Colon: Mic",
+        alternativeName:
+          "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{33333333-4444-5555-6666-777777777777}",
+      },
+    ]);
+
+    // Legacy DirectShow section headers prefixed with [in#0 @ ...] / [in#0/dshow @ ...].
+    const modernPrefixLegacySectionOutput = [
+      "[in#0 @ 0000022eed515ac0] DirectShow video devices",
+      '[in#0 @ 0000022eed515ac0]  "Integrated Camera"',
+      "[in#0/dshow @ 0000022eed515ac0] DirectShow audio devices",
+      `[in#0/dshow @ 0000022eed515ac0]  "${edifierMic}"`,
+      `[in#0/dshow @ 0000022eed515ac0]     Alternative name "${edifierAlt}"`,
+      '[in#0 @ 0000022eed515ac0]  "Trailing Space Mic "',
+      "[in#0 @ 0000022eed515ac0] dummy: Immediate exit requested",
+    ].join("\r\n");
+
+    expect(
+      parseWindowsDshowAudioDevices(modernPrefixLegacySectionOutput),
+    ).toEqual([
+      {
+        name: edifierMic,
+        alternativeName: edifierAlt,
+      },
+      {
+        name: "Trailing Space Mic ",
+      },
+    ]);
+  });
+
+  it("#2981: resolves Win11 FFmpeg 9.0.2 [in#0 @ ...] microphone end-to-end and never spawns real taskkill when spawnImpl is mocked (even on win32)", async () => {
+    const edifierMic = "\u9ea6\u514b\u98ce (EDIFIER ZX3)";
+    const edifierAlt =
+      "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{D14D5782-2DF1-4D14-83AA-2593BCF67775}";
+    const win11Ffmpeg9Output = [
+      `[in#0 @ 0000022eed515ac0] "${edifierMic}" (audio)`,
+      `[in#0 @ 0000022eed515ac0]   Alternative name "${edifierAlt}"`,
+      "[in#0 @ 0000022eed515ac0] Error opening input: Immediate exit requested",
+    ].join("\r\n");
+
+    await withStubbedProcessPlatform("win32", async () => {
+      // Part A: End-to-end Win11 FFmpeg 9.0.2 resolution & capture with Alternative name.
+      const capturedArgs: string[][] = [];
+      const activeChild = createFakeChild({ pid: 9971, emitSpawn: false });
+      const capture = createDefaultAudioCapture({
+        platform: "win32",
+        spawnImpl: (file, args) => {
+          if (file === "ffmpeg" && args.includes("-list_devices")) {
+            return createFakeProbeChild({
+              pid: 9970,
+              exitCode: 1,
+              stderrText: win11Ffmpeg9Output,
+            }).child;
+          }
+          if (file === "powershell.exe") {
+            return createFakeProbeChild({ pid: 9972, stdoutText: "{}" }).child;
+          }
+          capturedArgs.push([...args]);
+          queueMicrotask(() => {
+            activeChild.child.emit("spawn");
+            activeChild.stdout.write(Buffer.from([0x10, 0x20, 0x30, 0x40]));
+          });
+          return activeChild.child;
+        },
+      });
+
+      const session = await capture.start({
+        signal: new AbortController().signal,
+      });
+      expect(capturedArgs).toHaveLength(1);
+      expect(capturedArgs[0]).toContain(`audio=${edifierAlt}`);
+      const wav = await session.stop();
+      expect(wav?.subarray(44)).toEqual(Buffer.from([0x10, 0x20, 0x30, 0x40]));
+      expect(activeChild.signals).toEqual(["SIGTERM"]);
+      expect(realSpawnMock).not.toHaveBeenCalled();
+
+      // Part A2: FFmpeg 9.0.2 output without Alternative name still opens by exact friendly name.
+      const noAltOutput = [
+        `[in#0 @ 0000022eed515ac0] "${edifierMic}" (audio)`,
+        "[in#0 @ 0000022eed515ac0] Error opening input: Immediate exit requested",
+      ].join("\r\n");
+      const noAltArgs: string[][] = [];
+      const noAltChild = createFakeChild({ pid: 9973, emitSpawn: false });
+      const noAltCapture = createDefaultAudioCapture({
+        platform: "win32",
+        spawnImpl: (file, args) => {
+          if (file === "ffmpeg" && args.includes("-list_devices")) {
+            return createFakeProbeChild({
+              pid: 9974,
+              exitCode: 1,
+              stderrText: noAltOutput,
+            }).child;
+          }
+          if (file === "powershell.exe") {
+            return createFakeProbeChild({ pid: 9977, stdoutText: "{}" }).child;
+          }
+          noAltArgs.push([...args]);
+          queueMicrotask(() => {
+            noAltChild.child.emit("spawn");
+            noAltChild.stdout.write(Buffer.from([0x01, 0x02]));
+          });
+          return noAltChild.child;
+        },
+      });
+      const noAltSession = await noAltCapture.start({
+        signal: new AbortController().signal,
+      });
+      expect(noAltArgs).toHaveLength(1);
+      expect(noAltArgs[0]).toContain(`audio=${edifierMic}`);
+      await noAltSession.cancel();
+      expect(noAltChild.signals).toEqual(["SIGTERM"]);
+      expect(realSpawnMock).not.toHaveBeenCalled();
+
+      // Part B: Active capture abort under process.platform === "win32" + mocked spawnImpl
+      // (with platform omitted so it inherits process.platform) dispatches SIGTERM
+      // synchronously without invoking real OS taskkill (reproduces :281).
+      vi.useFakeTimers();
+      try {
+        const fakeWin = createFakeChild({
+          pid: 9004,
+          ignoreSigterm: true,
+          emitSpawn: false,
+        });
+        const abortActive = new AbortController();
+        const captureActive = createDefaultAudioCapture({
+          sigkillGraceMs: 120,
+          exitWaitTimeoutMs: 500,
+          spawnImpl: (file, args) => {
+            if (file === "ffmpeg" && args.includes("-list_devices")) {
+              return createFakeProbeChild({
+                pid: 9005,
+                exitCode: 1,
+                stderrText: win11Ffmpeg9Output,
+              }).child;
+            }
+            if (file === "powershell.exe") {
+              return createFakeProbeChild({ pid: 9006, stdoutText: "{}" })
+                .child;
+            }
+            queueMicrotask(() => fakeWin.child.emit("spawn"));
+            return fakeWin.child;
+          },
+        });
+        const activeStart = captureActive.start({ signal: abortActive.signal });
+        await vi.advanceTimersByTimeAsync(DEFAULT_CAPTURE_STARTUP_PROBE_MS);
+        const activeSession = await activeStart;
+
+        abortActive.abort();
+        expect(fakeWin.signals).toEqual(["SIGTERM"]);
+        expect(realSpawnMock).not.toHaveBeenCalled();
+
+        const exitDone = activeSession.waitForExit!();
+        await vi.advanceTimersByTimeAsync(120);
+        await exitDone;
+        expect(fakeWin.signals).toEqual(["SIGTERM", "SIGKILL"]);
+        expect(realSpawnMock).not.toHaveBeenCalled();
+
+        // Part C: Hung probe abort under process.platform === "win32" + mocked spawnImpl
+        // dispatches SIGTERM immediately on both probes with zero real taskkill calls (reproduces :1118).
+        const hungDshow = createFakeChild({
+          pid: 9330,
+          ignoreSigterm: true,
+          emitSpawn: true,
+        });
+        const hungPowerShell = createFakeChild({
+          pid: 9331,
+          ignoreSigterm: true,
+          emitSpawn: true,
+        });
+        const abortProbes = new AbortController();
+        const probeCapture = createDefaultAudioCapture({
+          platform: "win32",
+          sigkillGraceMs: 100,
+          exitWaitTimeoutMs: 400,
+          windowsProbeTimeoutMs: 5_000,
+          spawnImpl: (file) =>
+            file === "ffmpeg" ? hungDshow.child : hungPowerShell.child,
+        });
+        const probeStart = probeCapture
+          .start({ signal: abortProbes.signal })
+          .catch((error: unknown) => error);
+        await Promise.resolve();
+        abortProbes.abort();
+        await Promise.resolve();
+
+        expect(hungDshow.signals).toEqual(["SIGTERM"]);
+        expect(hungPowerShell.signals).toEqual(["SIGTERM"]);
+        expect(realSpawnMock).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(100);
+        expect(await probeStart).toBeInstanceOf(AudioCaptureAbortedError);
+        expect(hungDshow.signals).toEqual(["SIGTERM", "SIGKILL"]);
+        expect(hungPowerShell.signals).toEqual(["SIGTERM", "SIGKILL"]);
+        expect(realSpawnMock).not.toHaveBeenCalled();
+
+        // Part D: Explicit killWindowsProcessTree override still takes precedence under win32 + mocked spawnImpl.
+        const customKilledPids: number[] = [];
+        const customDshow = createFakeChild({
+          pid: 9975,
+          ignoreSigterm: true,
+          emitSpawn: true,
+        });
+        const customPs = createFakeChild({
+          pid: 9976,
+          ignoreSigterm: true,
+          emitSpawn: true,
+        });
+        const customKillTree = vi.fn(async (pid: number) => {
+          customKilledPids.push(pid);
+          if (pid === 9975) customDshow.emitExit(1, null);
+          if (pid === 9976) customPs.emitExit(1, null);
+        });
+        const abortCustom = new AbortController();
+        const customCapture = createDefaultAudioCapture({
+          platform: "win32",
+          sigkillGraceMs: 100,
+          exitWaitTimeoutMs: 400,
+          spawnImpl: (file) =>
+            file === "ffmpeg" ? customDshow.child : customPs.child,
+          killWindowsProcessTree: customKillTree,
+        });
+        const customStart = customCapture
+          .start({ signal: abortCustom.signal })
+          .catch((error: unknown) => error);
+        await Promise.resolve();
+        abortCustom.abort();
+        expect(await customStart).toBeInstanceOf(AudioCaptureAbortedError);
+        expect(customKilledPids).toEqual(expect.arrayContaining([9975, 9976]));
+        expect(realSpawnMock).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it("#2981: wires taskkill only when spawnImpl is omitted on win32 and respects platform override over process.platform", async () => {
+    // Unit matrix for resolveWindowsProcessTreeKiller.
+    const defaultFactory = vi.fn(() => vi.fn());
+    const explicitKiller = vi.fn();
+    const mockSpawn = vi.fn() as unknown as AudioCaptureSpawnImpl;
+
+    // 1) Explicit override always wins.
+    expect(
+      resolveWindowsProcessTreeKiller(
+        { spawnImpl: mockSpawn, killWindowsProcessTree: explicitKiller },
+        "win32",
+        defaultFactory,
+      ),
+    ).toBe(explicitKiller);
+    expect(
+      resolveWindowsProcessTreeKiller(
+        { killWindowsProcessTree: explicitKiller },
+        "win32",
+        defaultFactory,
+      ),
+    ).toBe(explicitKiller);
+    expect(defaultFactory).not.toHaveBeenCalled();
+
+    // 2) Injected spawnImpl suppresses default taskkill on win32.
+    expect(
+      resolveWindowsProcessTreeKiller(
+        { spawnImpl: mockSpawn },
+        "win32",
+        defaultFactory,
+      ),
+    ).toBeUndefined();
+    expect(defaultFactory).not.toHaveBeenCalled();
+
+    // 3) Non-Windows resolved platform suppresses default taskkill even when process.platform is win32.
+    await withStubbedProcessPlatform("win32", () => {
+      expect(
+        resolveWindowsProcessTreeKiller({}, "darwin", defaultFactory),
+      ).toBeUndefined();
+      expect(
+        resolveWindowsProcessTreeKiller({}, "linux", defaultFactory),
+      ).toBeUndefined();
+    });
+    expect(defaultFactory).not.toHaveBeenCalled();
+
+    // 4) Omitted spawnImpl + resolved platform === "win32" wires the default killer.
+    const wired = resolveWindowsProcessTreeKiller({}, "win32", defaultFactory);
+    expect(defaultFactory).toHaveBeenCalledTimes(1);
+    expect(wired).toBe(defaultFactory.mock.results[0]?.value);
+
+    // 5) End-to-end production path (spawnImpl omitted, platform === "win32")
+    // invokes taskkill /PID <pid> /T /F via the mocked child_process.spawn double.
+    const prodDshow = createFakeChild({
+      pid: 9980,
+      ignoreSigterm: true,
+      emitSpawn: true,
+    });
+    const prodPs = createFakeChild({
+      pid: 9981,
+      ignoreSigterm: true,
+      emitSpawn: true,
+    });
+    const taskkillCalls: Array<{
+      readonly file: string;
+      readonly args: readonly string[];
+      readonly options: Record<string, unknown>;
+    }> = [];
+
+    realSpawnMock.mockImplementation(
+      (
+        file: string,
+        args: readonly string[],
+        options: Record<string, unknown>,
+      ) => {
+        if (file === "ffmpeg") return prodDshow.child;
+        if (file === "powershell.exe") return prodPs.child;
+        if (file === "taskkill") {
+          taskkillCalls.push({
+            file,
+            args: [...args],
+            options: { ...options },
+          });
+          const targetPid = Number(args[1]);
+          const killerProc = createFakeChild({ pid: 9989, emitSpawn: false });
+          queueMicrotask(() => {
+            if (targetPid === 9980) prodDshow.emitExit(1, null);
+            if (targetPid === 9981) prodPs.emitExit(1, null);
+            killerProc.emitExit(0, null);
+          });
+          return killerProc.child;
+        }
+        throw new Error(`Unexpected spawn(${file})`);
+      },
+    );
+
+    const abortProd = new AbortController();
+    const prodCapture = createDefaultAudioCapture({
+      platform: "win32",
+      sigkillGraceMs: 100,
+      exitWaitTimeoutMs: 400,
+      windowsProbeTimeoutMs: 5_000,
+    });
+    const prodStart = prodCapture
+      .start({ signal: abortProd.signal })
+      .catch((error: unknown) => error);
+    await Promise.resolve();
+    abortProd.abort();
+    expect(await prodStart).toBeInstanceOf(AudioCaptureAbortedError);
+    expect(taskkillCalls).toEqual(
+      expect.arrayContaining([
+        {
+          file: "taskkill",
+          args: ["/PID", "9980", "/T", "/F"],
+          options: {
+            stdio: "ignore",
+            detached: false,
+            shell: false,
+            windowsHide: true,
+          },
+        },
+        {
+          file: "taskkill",
+          args: ["/PID", "9981", "/T", "/F"],
+          options: {
+            stdio: "ignore",
+            detached: false,
+            shell: false,
+            windowsHide: true,
+          },
+        },
+      ]),
+    );
+
+    // 6) Cross-platform platform: "darwin" override while process.platform === "win32"
+    // never invokes taskkill even when spawnImpl is omitted.
+    realSpawnMock.mockReset();
+    const macChild = createFakeChild({ pid: 9991, emitSpawn: false });
+    realSpawnMock.mockImplementation((file: string) => {
+      if (file === "rec") {
+        queueMicrotask(() => macChild.child.emit("spawn"));
+        return macChild.child;
+      }
+      throw new Error(`Unexpected spawn(${file}) on darwin override`);
+    });
+    const processKillSpy = vi
+      .spyOn(process, "kill")
+      .mockImplementation((pid, signal) => {
+        if (pid === -9991) {
+          macChild.emitExit(null, (signal as NodeJS.Signals) ?? "SIGTERM");
+        }
+        return true;
+      });
+    try {
+      await withStubbedProcessPlatform("win32", async () => {
+        const darwinCapture = createDefaultAudioCapture({
+          platform: "darwin",
+          startupProbeTimeoutMs: 0,
+        });
+        const darwinSession = await darwinCapture.start({
+          signal: new AbortController().signal,
+        });
+        await darwinSession.cancel();
+      });
+      expect(realSpawnMock.mock.calls.map((c) => c[0])).toEqual(["rec"]);
+      expect(processKillSpy).toHaveBeenCalledWith(-9991, "SIGTERM");
+    } finally {
+      processKillSpy.mockRestore();
+    }
+
+    // 7) POSIX mocked spawnImpl without killProcessGroup never calls real process.kill.
+    const posixMockChild = createFakeChild({ pid: 9992, emitSpawn: false });
+    const posixKillSpy = vi.spyOn(process, "kill");
+    try {
+      const posixCapture = createDefaultAudioCapture({
+        platform: "darwin",
+        startupProbeTimeoutMs: 0,
+        spawnImpl: () => {
+          queueMicrotask(() => posixMockChild.child.emit("spawn"));
+          return posixMockChild.child;
+        },
+      });
+      const posixSession = await posixCapture.start({
+        signal: new AbortController().signal,
+      });
+      await posixSession.cancel();
+      expect(posixMockChild.signals).toEqual(["SIGTERM"]);
+      expect(posixKillSpy).not.toHaveBeenCalled();
+    } finally {
+      posixKillSpy.mockRestore();
+    }
   });
 });
