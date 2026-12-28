@@ -78,6 +78,7 @@ const (
 	DefaultONNXRequestTimeout = 60 * time.Second
 	// DefaultONNXGracefulStopTimeout bounds graceful shutdown before SIGKILL.
 	DefaultONNXGracefulStopTimeout = 5 * time.Second
+	onnxHealthProbeTimeout         = 2 * time.Second
 
 	// ONNXInstallHint guides users when onnx-runtime is not installed locally.
 	ONNXInstallHint = "Install ONNX Runtime in Settings > Models > Local model to enable cross-platform embeddings, reranking, and PP-OCRv6 local OCR."
@@ -166,12 +167,25 @@ type onnxWorkerInstance struct {
 	serverToken        string
 	accelEnabled       bool
 	loadedModels       map[string]bool
+	modelLoadGen       map[string]uint64
 	pendingModels      map[string]int
 	lastRequestedModel string
 	inFlight           int
 	stale              bool
 	stopping           bool
 	reaped             bool
+}
+
+func (w *onnxWorkerInstance) bumpModelLoadGen(modelID string) uint64 {
+	trimmed := strings.TrimSpace(modelID)
+	if w == nil || trimmed == "" {
+		return 0
+	}
+	if w.modelLoadGen == nil {
+		w.modelLoadGen = make(map[string]uint64)
+	}
+	w.modelLoadGen[trimmed]++
+	return w.modelLoadGen[trimmed]
 }
 
 func (w *onnxWorkerInstance) closeDrained() {
@@ -1404,11 +1418,13 @@ func (a *ONNXAdapter) OCR(ctx context.Context, req OCRRequest) (OCRResult, error
 		return OCRResult{}, fmt.Errorf("%w: download %s in Settings > Models > Local model first", ErrONNXModelNotInstalled, ONNXModelOCRID)
 	}
 
-	baseURL, token, inst, releaseCall, err := a.acquireServerForModel(ctx, ONNXModelOCRID)
+	baseURL, token, inst, finishCall, err := a.acquireServerForModel(ctx, ONNXModelOCRID)
 	if err != nil {
 		return OCRResult{}, err
 	}
-	defer releaseCall()
+	dispatched := false
+	succeeded := false
+	defer func() { finishCall(dispatched && !succeeded) }()
 
 	callCtx, cancel := context.WithTimeout(ctx, a.requestTimeout)
 	defer cancel()
@@ -1436,14 +1452,18 @@ func (a *ONNXAdapter) OCR(ctx context.Context, req OCRRequest) (OCRResult, error
 		httpReq.Header.Set("Content-Type", detectedMime)
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+token)
+	if ctxErr := callCtx.Err(); ctxErr != nil {
+		return OCRResult{}, fmt.Errorf("%w: OCR request failed: %w", ErrONNXServerFailed, ctxErr)
+	}
+	a.markModelDispatched(inst, ONNXModelOCRID)
+	dispatched = true
 
 	resp, err := a.client.Do(httpReq)
 	if err != nil {
 		return OCRResult{}, fmt.Errorf("%w: OCR request failed: %w", ErrONNXServerFailed, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-
 	rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxONNXResponseBytes+1))
+	_ = resp.Body.Close()
 	if readErr != nil {
 		return OCRResult{}, fmt.Errorf("%w: read OCR response: %w", ErrONNXServerFailed, readErr)
 	}
@@ -1469,6 +1489,7 @@ func (a *ONNXAdapter) OCR(ctx context.Context, req OCRRequest) (OCRResult, error
 		result.Lines = []OCRLine{}
 	}
 	a.recordModelLoaded(inst, ONNXModelOCRID, result.Provider)
+	succeeded = true
 	return result, nil
 }
 
@@ -1787,7 +1808,7 @@ func (a *ONNXAdapter) handleProxyRetrieval(upstreamPath, requiredModelID string)
 			return
 		}
 
-		baseURL, token, inst, releaseCall, err := a.acquireServerForModel(r.Context(), requiredModelID)
+		baseURL, token, inst, finishCall, err := a.acquireServerForModel(r.Context(), requiredModelID)
 		if err != nil {
 			if code, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
 				writeONNXProxyError(w, http.StatusServiceUnavailable, code, localmodels.MemoryArbiterSafeMessage(code))
@@ -1796,27 +1817,38 @@ func (a *ONNXAdapter) handleProxyRetrieval(upstreamPath, requiredModelID string)
 			writeONNXProxyError(w, http.StatusServiceUnavailable, "ONNX_SERVER_UNAVAILABLE", "Local ONNX server is temporarily unavailable.")
 			return
 		}
-		defer releaseCall()
+		dispatched := false
+		succeeded := false
+		defer func() { finishCall(dispatched && !succeeded) }()
 
 		callCtx, cancel := context.WithTimeout(r.Context(), a.requestTimeout)
 		defer cancel()
 		upReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, baseURL+upstreamPath, bytes.NewReader(body))
 		if err != nil {
+			finishCall(false)
 			writeONNXProxyError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to build upstream request.")
 			return
 		}
 		upReq.Header.Set("Content-Type", "application/json")
 		upReq.Header.Set("Authorization", "Bearer "+token)
-
-		upResp, err := a.client.Do(upReq)
-		if err != nil {
+		if callCtx.Err() != nil {
+			finishCall(false)
 			writeONNXProxyError(w, http.StatusBadGateway, "ONNX_UPSTREAM_FAILED", "Local ONNX server failed to respond.")
 			return
 		}
-		defer func() { _ = upResp.Body.Close() }()
+		a.markModelDispatched(inst, requiredModelID)
+		dispatched = true
 
+		upResp, err := a.client.Do(upReq)
+		if err != nil {
+			finishCall(true)
+			writeONNXProxyError(w, http.StatusBadGateway, "ONNX_UPSTREAM_FAILED", "Local ONNX server failed to respond.")
+			return
+		}
 		respBody, readErr := io.ReadAll(io.LimitReader(upResp.Body, MaxONNXResponseBytes+1))
+		_ = upResp.Body.Close()
 		if readErr != nil || len(respBody) > MaxONNXResponseBytes {
+			finishCall(true)
 			writeONNXProxyError(w, http.StatusBadGateway, "ONNX_UPSTREAM_FAILED", "Local ONNX server response could not be read.")
 			return
 		}
@@ -1829,6 +1861,10 @@ func (a *ONNXAdapter) handleProxyRetrieval(upstreamPath, requiredModelID string)
 				provider = strings.TrimSpace(providerProbe.Provider)
 			}
 			a.recordModelLoaded(inst, requiredModelID, provider)
+			succeeded = true
+			finishCall(false)
+		} else {
+			finishCall(true)
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -1838,14 +1874,24 @@ func (a *ONNXAdapter) handleProxyRetrieval(upstreamPath, requiredModelID string)
 	}
 }
 
-func (a *ONNXAdapter) recordModelLoaded(inst *onnxWorkerInstance, modelID, provider string) {
+// markModelDispatched records conservative resident accounting for modelID
+// immediately before dispatching an HTTP call to inst, ensuring any post-
+// dispatch HTTP error (such as 400/500), timeout, or cancel retains the model's
+// charge until a generation-matched /health confirms it is unloaded or the
+// worker subprocess is reaped.
+func (a *ONNXAdapter) markModelDispatched(inst *onnxWorkerInstance, modelID string) {
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if inst != nil {
+	if inst != nil && !inst.reaped {
 		if inst.loadedModels == nil {
 			inst.loadedModels = make(map[string]bool)
 		}
-		inst.loadedModels[modelID] = true
+		inst.loadedModels[trimmed] = true
+		inst.bumpModelLoadGen(trimmed)
 	}
 	if a.activeInst != inst || a.cmd == nil || a.serverURL == "" {
 		return
@@ -1853,10 +1899,222 @@ func (a *ONNXAdapter) recordModelLoaded(inst *onnxWorkerInstance, modelID, provi
 	if a.loadedModels == nil {
 		a.loadedModels = make(map[string]bool)
 	}
-	a.loadedModels[modelID] = true
-	if trimmed := strings.TrimSpace(provider); trimmed != "" {
-		a.activeProvider = trimmed
+	a.loadedModels[trimmed] = true
+}
+
+func (a *ONNXAdapter) recordModelLoaded(inst *onnxWorkerInstance, modelID, provider string) {
+	trimmed := strings.TrimSpace(modelID)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if inst != nil && !inst.reaped && trimmed != "" {
+		if inst.loadedModels == nil {
+			inst.loadedModels = make(map[string]bool)
+		}
+		inst.loadedModels[trimmed] = true
+		inst.bumpModelLoadGen(trimmed)
 	}
+	if a.activeInst != inst || a.cmd == nil || a.serverURL == "" {
+		return
+	}
+	if trimmed != "" {
+		if a.loadedModels == nil {
+			a.loadedModels = make(map[string]bool)
+		}
+		a.loadedModels[trimmed] = true
+	}
+	if trimmedProv := strings.TrimSpace(provider); trimmedProv != "" {
+		a.activeProvider = trimmedProv
+	}
+}
+
+func (a *ONNXAdapter) queryWorkerHealthLoadedModels(ctx context.Context, baseURL, token string) (map[string]bool, bool) {
+	if a == nil || strings.TrimSpace(baseURL) == "" {
+		return nil, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	a.mu.Lock()
+	closeCtx, _ := a.ensureCloseContextLocked()
+	a.mu.Unlock()
+	healthCtx, cancel := context.WithTimeout(ctx, onnxHealthProbeTimeout)
+	defer cancel()
+	stopCloseCancel := context.AfterFunc(closeCtx, cancel)
+	defer stopCloseCancel()
+
+	req, err := http.NewRequestWithContext(healthCtx, http.MethodGet, baseURL+"/health", nil)
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return nil, false
+	}
+	var payload map[string]json.RawMessage
+	if json.Unmarshal(raw, &payload) != nil {
+		return nil, false
+	}
+	if okRaw, exists := payload["ok"]; exists {
+		var okFlag bool
+		if json.Unmarshal(okRaw, &okFlag) != nil || !okFlag {
+			return nil, false
+		}
+	}
+	loadedRaw, exists := payload["loaded_models"]
+	if !exists {
+		return nil, false
+	}
+	trimmedRaw := bytes.TrimSpace(loadedRaw)
+	if len(trimmedRaw) == 0 || bytes.Equal(trimmedRaw, []byte("null")) {
+		return nil, false
+	}
+	var parsed []string
+	if json.Unmarshal(trimmedRaw, &parsed) != nil || parsed == nil {
+		return nil, false
+	}
+	loaded := make(map[string]bool, len(parsed))
+	for _, rawID := range parsed {
+		if id := strings.TrimSpace(rawID); id != "" {
+			loaded[id] = true
+		}
+	}
+	return loaded, true
+}
+
+func (a *ONNXAdapter) reconcileModelHealth(
+	ctx context.Context,
+	inst *onnxWorkerInstance,
+	healthURL string,
+	healthTok string,
+	modelID string,
+	expectedLoadGen uint64,
+) bool {
+	trimmed := strings.TrimSpace(modelID)
+	if a == nil || inst == nil || trimmed == "" {
+		return false
+	}
+	loaded, ok := a.queryWorkerHealthLoadedModels(ctx, healthURL, healthTok)
+	if !ok {
+		return false
+	}
+	var (
+		reconciled    bool
+		notifyArbiter bool
+	)
+	a.mu.Lock()
+	if !a.closed.Load() &&
+		a.activeInst == inst &&
+		!inst.stale && !inst.stopping && !inst.reaped {
+		var curGen uint64
+		if inst.modelLoadGen != nil {
+			curGen = inst.modelLoadGen[trimmed]
+		}
+		if curGen == expectedLoadGen && inst.pendingModels[trimmed] == 0 {
+			reconciled = true
+			if !loaded[trimmed] {
+				if inst.loadedModels[trimmed] {
+					delete(inst.loadedModels, trimmed)
+					notifyArbiter = true
+				}
+				if a.loadedModels != nil && a.loadedModels[trimmed] {
+					delete(a.loadedModels, trimmed)
+					notifyArbiter = true
+				}
+				if inst.lastRequestedModel == trimmed {
+					inst.lastRequestedModel = ""
+				}
+			}
+		}
+	}
+	a.mu.Unlock()
+	if notifyArbiter {
+		a.notifyArbiterResidentChanged()
+	}
+	return reconciled
+}
+
+// reconcileWorkerHealth runs a generation-matched /health reconciliation
+// against the active ONNX worker, clearing conservatively retained models only
+// when /health explicitly reports them absent at matching per-model load
+// generations with zero in-flight requests for those models.
+func (a *ONNXAdapter) reconcileWorkerHealth(ctx context.Context) bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	inst := a.activeInst
+	if a.closed.Load() || inst == nil || inst.stale || inst.stopping || inst.reaped || strings.TrimSpace(inst.serverURL) == "" {
+		a.mu.Unlock()
+		return false
+	}
+	healthURL := inst.serverURL
+	healthTok := inst.serverToken
+	expectedGens := make(map[string]uint64, len(inst.loadedModels))
+	for id, isLoaded := range inst.loadedModels {
+		if !isLoaded || strings.TrimSpace(id) == "" {
+			continue
+		}
+		if inst.modelLoadGen != nil {
+			expectedGens[id] = inst.modelLoadGen[id]
+		} else {
+			expectedGens[id] = 0
+		}
+	}
+	a.mu.Unlock()
+	if len(expectedGens) == 0 {
+		return false
+	}
+	loaded, ok := a.queryWorkerHealthLoadedModels(ctx, healthURL, healthTok)
+	if !ok {
+		return false
+	}
+	var (
+		reconciled    bool
+		notifyArbiter bool
+	)
+	a.mu.Lock()
+	if !a.closed.Load() &&
+		a.activeInst == inst &&
+		!inst.stale && !inst.stopping && !inst.reaped {
+		for id, expGen := range expectedGens {
+			var curGen uint64
+			if inst.modelLoadGen != nil {
+				curGen = inst.modelLoadGen[id]
+			}
+			if curGen != expGen || inst.pendingModels[id] > 0 {
+				continue
+			}
+			reconciled = true
+			if !loaded[id] {
+				if inst.loadedModels[id] {
+					delete(inst.loadedModels, id)
+					notifyArbiter = true
+				}
+				if a.loadedModels != nil && a.loadedModels[id] {
+					delete(a.loadedModels, id)
+					notifyArbiter = true
+				}
+				if inst.lastRequestedModel == id {
+					inst.lastRequestedModel = ""
+				}
+			}
+		}
+	}
+	a.mu.Unlock()
+	if notifyArbiter {
+		a.notifyArbiterResidentChanged()
+	}
+	return reconciled
 }
 
 func (a *ONNXAdapter) detachActiveServerLocked(drainIfBusy bool) (stopInst *onnxWorkerInstance, legacyCmd *exec.Cmd, legacyExited chan struct{}) {
@@ -1897,10 +2155,23 @@ func (a *ONNXAdapter) detachActiveServerLocked(drainIfBusy bool) (stopInst *onnx
 }
 
 func (a *ONNXAdapter) acquireServer(ctx context.Context) (baseURL, token string, inst *onnxWorkerInstance, release func(), err error) {
-	return a.acquireServerForModel(ctx, "")
+	baseURL, token, inst, finish, err := a.acquireServerForModel(ctx, "")
+	if err != nil {
+		return "", "", nil, nil, err
+	}
+	return baseURL, token, inst, func() { finish(false) }, nil
 }
 
-func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID string) (baseURL, token string, inst *onnxWorkerInstance, release func(), err error) {
+func (a *ONNXAdapter) makeFinishCall(inst *onnxWorkerInstance, modelID string) func(reconcileHealth bool) {
+	var once sync.Once
+	return func(reconcileHealth bool) {
+		once.Do(func() {
+			a.releaseCallWithReconcile(inst, modelID, reconcileHealth)
+		})
+	}
+}
+
+func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID string) (baseURL, token string, inst *onnxWorkerInstance, finish func(reconcileHealth bool), err error) {
 	desiredAccel := GetHardwareAccel(a.stateDir).Enabled
 	trimmedModel := strings.TrimSpace(targetModelID)
 	requiredDelta := onnxConservativeWorkerFloorBytes
@@ -2019,6 +2290,7 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 						}
 						active.pendingModels[trimmedModel]++
 						active.lastRequestedModel = trimmedModel
+						active.bumpModelLoadGen(trimmedModel)
 					}
 				}
 				a.stopIdleTimerLocked()
@@ -2036,10 +2308,10 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 					a.releaseCall(fastActive, trimmedModel)
 					return "", "", nil, nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
 				} else {
-					return fastURL, fastTok, fastActive, func() { a.releaseCall(fastActive, trimmedModel) }, nil
+					return fastURL, fastTok, fastActive, a.makeFinishCall(fastActive, trimmedModel), nil
 				}
 			} else {
-				return fastURL, fastTok, fastActive, func() { a.releaseCall(fastActive, trimmedModel) }, nil
+				return fastURL, fastTok, fastActive, a.makeFinishCall(fastActive, trimmedModel), nil
 			}
 		}
 	}
@@ -2084,6 +2356,7 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 						}
 						active.pendingModels[trimmedModel]++
 						active.lastRequestedModel = trimmedModel
+						active.bumpModelLoadGen(trimmedModel)
 					}
 				}
 				a.stopIdleTimerLocked()
@@ -2101,7 +2374,7 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 						return "", "", nil, nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
 					}
 				}
-				return u, tok, active, func() { a.releaseCall(active, trimmedModel) }, nil
+				return u, tok, active, a.makeFinishCall(active, trimmedModel), nil
 			}
 			// Hardware acceleration preference toggled: detach current worker to stop
 			// immediately if idle or drain cleanly if requests are still in flight.
@@ -2185,22 +2458,33 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 				return "", "", nil, nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
 			}
 		}
-		return started.serverURL, started.serverToken, started, func() { a.releaseCall(started, trimmedModel) }, nil
+		return started.serverURL, started.serverToken, started, a.makeFinishCall(started, trimmedModel), nil
 	}
 }
 
 func (a *ONNXAdapter) releaseCall(inst *onnxWorkerInstance, modelID string) {
-	var toStop *onnxWorkerInstance
+	a.releaseCallWithReconcile(inst, modelID, false)
+}
+
+func (a *ONNXAdapter) releaseCallWithReconcile(inst *onnxWorkerInstance, modelID string, reconcileHealth bool) {
+	var (
+		toStop               *onnxWorkerInstance
+		needsHealthReconcile bool
+		healthURL            string
+		healthTok            string
+		expectedLoadGen      uint64
+	)
+	trimmedModel := strings.TrimSpace(modelID)
 	a.mu.Lock()
 	if inst != nil {
 		if inst.inFlight > 0 {
 			inst.inFlight--
 		}
-		if modelID != "" && inst.pendingModels != nil {
-			if inst.pendingModels[modelID] > 1 {
-				inst.pendingModels[modelID]--
+		if trimmedModel != "" && inst.pendingModels != nil {
+			if inst.pendingModels[trimmedModel] > 1 {
+				inst.pendingModels[trimmedModel]--
 			} else {
-				delete(inst.pendingModels, modelID)
+				delete(inst.pendingModels, trimmedModel)
 			}
 		}
 	}
@@ -2210,6 +2494,16 @@ func (a *ONNXAdapter) releaseCall(inst *onnxWorkerInstance, modelID string) {
 		}
 		if a.inFlight == 0 && !a.closed.Load() && a.cmd != nil {
 			a.resetIdleTimerLocked()
+		}
+		if reconcileHealth && !a.closed.Load() && inst != nil && trimmedModel != "" &&
+			!inst.stale && !inst.stopping && !inst.reaped &&
+			inst.pendingModels[trimmedModel] == 0 && strings.TrimSpace(inst.serverURL) != "" {
+			needsHealthReconcile = true
+			healthURL = inst.serverURL
+			healthTok = inst.serverToken
+			if inst.modelLoadGen != nil {
+				expectedLoadGen = inst.modelLoadGen[trimmedModel]
+			}
 		}
 	} else if !a.closed.Load() && inst != nil && inst.stale && inst.inFlight == 0 && !inst.stopping {
 		a.markStoppingLocked(inst)
@@ -2226,6 +2520,10 @@ func (a *ONNXAdapter) releaseCall(inst *onnxWorkerInstance, modelID string) {
 			cancel()
 			a.finishStoppingWorker(toStop)
 		}()
+		return
+	}
+	if needsHealthReconcile {
+		a.reconcileModelHealth(context.Background(), inst, healthURL, healthTok, trimmedModel, expectedLoadGen)
 	}
 }
 
@@ -2453,8 +2751,10 @@ func (a *ONNXAdapter) startServerLocked(
 	startCtx, cancel := context.WithTimeout(ctx, a.effectiveStartupTimeout())
 	defer cancel()
 	pending := make(map[string]int, 1)
+	loadGen := make(map[string]uint64, 1)
 	if trimmed := strings.TrimSpace(targetModelID); trimmed != "" {
 		pending[trimmed] = 1
+		loadGen[trimmed] = 1
 	}
 	inst := &onnxWorkerInstance{
 		cmd:                cmd,
@@ -2464,6 +2764,7 @@ func (a *ONNXAdapter) startServerLocked(
 		serverToken:        token,
 		accelEnabled:       hardwareAccelEnabled,
 		loadedModels:       make(map[string]bool),
+		modelLoadGen:       loadGen,
 		pendingModels:      pending,
 		lastRequestedModel: strings.TrimSpace(targetModelID),
 	}

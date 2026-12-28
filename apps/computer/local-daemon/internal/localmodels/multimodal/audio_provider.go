@@ -49,6 +49,7 @@ const (
 
 	audioWorkerReadyTimeout        = 45 * time.Second
 	audioHTTPTimeout               = 180 * time.Second
+	audioHealthProbeTimeout        = 2 * time.Second
 	audioWorkerStopGrace           = 3 * time.Second
 	audioDefaultIdleSeconds        = 600
 	audioMaxWavResponseBytes       = 2_600_000
@@ -316,6 +317,7 @@ type managedAudioWorker struct {
 	effectiveDevice string
 	loadedModels    map[string]bool
 	modelLoadGen    map[string]uint64
+	workerLoadGen   uint64
 	lastModelID     string
 	inFlightTotal   int
 	inFlightByModel map[string]int
@@ -382,6 +384,7 @@ func (w *managedAudioWorker) bumpModelLoadGen(modelID string) {
 		w.modelLoadGen = make(map[string]uint64)
 	}
 	w.modelLoadGen[modelID]++
+	w.workerLoadGen++
 }
 
 func (w *managedAudioWorker) markModelLoaded(modelID string) {
@@ -407,7 +410,10 @@ func (w *managedAudioWorker) unmarkModelLoaded(modelID string) {
 	if w == nil || w.loadedModels == nil {
 		return
 	}
-	delete(w.loadedModels, modelID)
+	if _, exists := w.loadedModels[modelID]; exists {
+		delete(w.loadedModels, modelID)
+		w.workerLoadGen++
+	}
 }
 
 func (w *managedAudioWorker) alive() bool {
@@ -2894,91 +2900,367 @@ func (p *AudioProvider) tryBeginWorkerUseLocked(w *managedAudioWorker, expectedG
 	return true
 }
 
-func (p *AudioProvider) queryWorkerHealthActiveModel(w *managedAudioWorker) (activeModel string, ok bool) {
-	if p == nil || w == nil || !w.alive() || strings.TrimSpace(w.baseURL) == "" {
-		return "", false
+type audioWorkerHealth struct {
+	hasActiveModel  bool
+	activeModel     string
+	hasLoadedModels bool
+	loadedModels    map[string]bool
+}
+
+func equalLoadedModelSets(a, b map[string]bool) bool {
+	countA := 0
+	for id, ok := range a {
+		if ok {
+			countA++
+			if !b[id] {
+				return false
+			}
+		}
 	}
-	healthCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	countB := 0
+	for _, ok := range b {
+		if ok {
+			countB++
+		}
+	}
+	return countA == countB
+}
+
+func (p *AudioProvider) queryWorkerHealth(ctx context.Context, w *managedAudioWorker) (audioWorkerHealth, bool) {
+	if p == nil || w == nil || !w.alive() || strings.TrimSpace(w.baseURL) == "" {
+		return audioWorkerHealth{}, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.mu.Lock()
+	closeCtx, _ := p.ensureCloseContextLocked()
+	p.mu.Unlock()
+	healthCtx, cancel := context.WithTimeout(ctx, audioHealthProbeTimeout)
 	defer cancel()
+	stopCloseCancel := context.AfterFunc(closeCtx, cancel)
+	defer stopCloseCancel()
 	req, err := http.NewRequestWithContext(healthCtx, http.MethodGet, w.baseURL+"/health", nil)
 	if err != nil {
-		return "", false
+		return audioWorkerHealth{}, false
 	}
 	req.Header.Set("Authorization", "Bearer "+w.bearerToken)
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return "", false
+		return audioWorkerHealth{}, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return "", false
+		return audioWorkerHealth{}, false
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if err != nil {
-		return "", false
+		return audioWorkerHealth{}, false
 	}
 	var payload map[string]json.RawMessage
 	if json.Unmarshal(raw, &payload) != nil {
-		return "", false
+		return audioWorkerHealth{}, false
 	}
-	activeRaw, hasKey := payload["active_model"]
-	if !hasKey {
-		return "", false
+	if okRaw, exists := payload["ok"]; exists {
+		var okFlag bool
+		if json.Unmarshal(okRaw, &okFlag) != nil || !okFlag {
+			return audioWorkerHealth{}, false
+		}
 	}
-	var parsed string
-	if json.Unmarshal(activeRaw, &parsed) != nil {
-		return "", false
+	var out audioWorkerHealth
+	if activeRaw, exists := payload["active_model"]; exists {
+		trimmedRaw := bytes.TrimSpace(activeRaw)
+		if len(trimmedRaw) > 0 && !bytes.Equal(trimmedRaw, []byte("null")) {
+			var parsed string
+			if json.Unmarshal(trimmedRaw, &parsed) == nil {
+				out.hasActiveModel = true
+				out.activeModel = strings.TrimSpace(parsed)
+			}
+		}
 	}
-	return strings.TrimSpace(parsed), true
+	if loadedRaw, exists := payload["loaded_models"]; exists {
+		trimmedRaw := bytes.TrimSpace(loadedRaw)
+		if len(trimmedRaw) > 0 && !bytes.Equal(trimmedRaw, []byte("null")) {
+			var parsed []string
+			if json.Unmarshal(trimmedRaw, &parsed) == nil && parsed != nil {
+				out.hasLoadedModels = true
+				out.loadedModels = make(map[string]bool, len(parsed))
+				for _, rawID := range parsed {
+					if id := strings.TrimSpace(rawID); id != "" {
+						out.loadedModels[id] = true
+					}
+				}
+			}
+		}
+	}
+	return out, true
+}
+
+// reconcileSherpaWorkerAfterAbort queries /health for a Sherpa worker after a
+// failed or cancelled post-dispatch call and clears targetModelID only when
+// /health explicitly lists loaded_models without targetModelID at the exact
+// matching worker and per-model load generation with zero in-flight requests
+// for targetModelID.
+func (p *AudioProvider) reconcileSherpaWorkerAfterAbort(
+	ctx context.Context,
+	w *managedAudioWorker,
+	capturedWorkerGen uint64,
+	targetModelID string,
+	expectedModelGen uint64,
+) bool {
+	trimmedModel := strings.TrimSpace(targetModelID)
+	if p == nil || w == nil || trimmedModel == "" {
+		return false
+	}
+	health, ok := p.queryWorkerHealth(ctx, w)
+	if !ok || !health.hasLoadedModels {
+		return false
+	}
+	var (
+		toStop        *managedAudioWorker
+		stopReapedCh  chan struct{}
+		notifyArbiter bool
+		reconciled    bool
+	)
+	p.mu.Lock()
+	if p.workers[EngineSherpaONNX] == w &&
+		w.gen == capturedWorkerGen &&
+		!w.stale && !w.stopping && !w.reaped && w.alive() {
+		var curModelGen uint64
+		if w.modelLoadGen != nil {
+			curModelGen = w.modelLoadGen[trimmedModel]
+		}
+		if curModelGen == expectedModelGen && w.inFlightByModel[trimmedModel] == 0 {
+			reconciled = true
+			if !health.loadedModels[trimmedModel] {
+				if w.loadedModels[trimmedModel] {
+					w.unmarkModelLoaded(trimmedModel)
+					notifyArbiter = true
+				}
+				if w.lastModelID == trimmedModel {
+					w.lastModelID = ""
+				}
+				if len(w.loadedModels) == 0 && w.inFlightTotal == 0 && !w.stopping {
+					delete(p.workers, EngineSherpaONNX)
+					w.stale = true
+					stopReapedCh = p.registerStopLocked(w)
+					toStop = w
+				}
+			}
+		}
+	}
+	p.mu.Unlock()
+	if toStop != nil {
+		_ = p.waitReaped(context.Background(), toStop, stopReapedCh)
+		return reconciled
+	}
+	if notifyArbiter && p.arbiter != nil {
+		p.arbiter.NotifyResidentChanged()
+	}
+	return reconciled
 }
 
 // reconcileMLXWorkerAfterAbort reconciles tracked MLX residency with the live
-// worker after an interrupted or failed request so MemoryArbiter never misses
-// a still-resident MLX model on a subsequent exclusive video lease.
-func (p *AudioProvider) reconcileMLXWorkerAfterAbort(w *managedAudioWorker, modelID string) {
+// worker after an interrupted or failed request. Both the prior and requested
+// models stay conservatively accounted (charging max footprint across both)
+// until a generation-matched /health response with zero in-flight requests
+// confirms the exact resident model or the worker is reaped.
+func (p *AudioProvider) reconcileMLXWorkerAfterAbort(
+	ctx context.Context,
+	w *managedAudioWorker,
+	capturedWorkerGen uint64,
+	expectedWorkerLoadGen uint64,
+) bool {
 	if p == nil || w == nil {
-		return
+		return false
 	}
-	activeModel, ok := p.queryWorkerHealthActiveModel(w)
-	var stopEmpty *managedAudioWorker
-	var stopReapedCh chan struct{}
+	health, ok := p.queryWorkerHealth(ctx, w)
+	if !ok || (!health.hasLoadedModels && !health.hasActiveModel) {
+		return false
+	}
+	var (
+		stopEmpty     *managedAudioWorker
+		stopReapedCh  chan struct{}
+		notifyArbiter bool
+		reconciled    bool
+	)
 	p.mu.Lock()
-	if p.workers[EngineMLXAudio] == w && w.alive() {
-		if ok {
-			if activeModel != "" {
-				w.markExclusiveModelLoaded(activeModel)
-				w.lastModelID = activeModel
-			} else {
-				w.loadedModels = make(map[string]bool)
-				if w.inFlightTotal == 0 && !w.stopping {
-					delete(p.workers, EngineMLXAudio)
-					w.stale = true
-					stopReapedCh = p.registerStopLocked(w)
-					stopEmpty = w
+	if p.workers[EngineMLXAudio] == w &&
+		w.gen == capturedWorkerGen &&
+		!w.stale && !w.stopping && !w.reaped && w.alive() &&
+		w.inFlightTotal == 0 &&
+		w.workerLoadGen == expectedWorkerLoadGen {
+		reconciled = true
+		nextLoaded := make(map[string]bool)
+		nextActive := ""
+		if health.hasLoadedModels {
+			for id, loaded := range health.loadedModels {
+				if loaded && strings.TrimSpace(id) != "" {
+					nextLoaded[id] = true
 				}
 			}
-		} else {
-			// Worker /health unreachable or omitted active_model: conservatively
-			// retain residency for modelID while the MLX process stays alive.
-			if len(w.loadedModels) == 0 && strings.TrimSpace(modelID) != "" {
-				w.markModelLoaded(modelID)
+			if health.activeModel != "" {
+				nextLoaded[health.activeModel] = true
+				nextActive = health.activeModel
+			} else {
+				for id := range nextLoaded {
+					if nextActive == "" || id < nextActive {
+						nextActive = id
+					}
+				}
 			}
-			if strings.TrimSpace(modelID) != "" {
-				w.lastModelID = modelID
+		} else if health.activeModel != "" {
+			nextLoaded[health.activeModel] = true
+			nextActive = health.activeModel
+		}
+		if len(nextLoaded) > 0 {
+			if !equalLoadedModelSets(w.loadedModels, nextLoaded) {
+				notifyArbiter = true
+			}
+			w.loadedModels = nextLoaded
+			w.workerLoadGen++
+			w.lastModelID = nextActive
+		} else {
+			if len(w.loadedModels) > 0 {
+				notifyArbiter = true
+			}
+			w.loadedModels = make(map[string]bool)
+			w.workerLoadGen++
+			w.lastModelID = ""
+			if !w.stopping {
+				delete(p.workers, EngineMLXAudio)
+				w.stale = true
+				stopReapedCh = p.registerStopLocked(w)
+				stopEmpty = w
 			}
 		}
 	}
 	p.mu.Unlock()
 	if stopEmpty != nil {
 		_ = p.waitReaped(context.Background(), stopEmpty, stopReapedCh)
+		return reconciled
 	}
+	if notifyArbiter && p.arbiter != nil {
+		p.arbiter.NotifyResidentChanged()
+	}
+	return reconciled
+}
+
+// reconcileEngineHealth runs a generation-matched /health reconciliation
+// against the current live primary worker for engine, clearing conservatively
+// retained models only when /health explicitly confirms their absence at the
+// matching generation with zero conflicting in-flight requests.
+func (p *AudioProvider) reconcileEngineHealth(ctx context.Context, engine string) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	w := p.workers[engine]
+	if w == nil || w.stale || w.stopping || w.reaped || !w.alive() {
+		p.mu.Unlock()
+		return false
+	}
+	capturedWorkerGen := w.gen
+	expectedWorkerLoadGen := w.workerLoadGen
+	if engine == EngineMLXAudio {
+		if w.inFlightTotal > 0 {
+			p.mu.Unlock()
+			return false
+		}
+		p.mu.Unlock()
+		return p.reconcileMLXWorkerAfterAbort(ctx, w, capturedWorkerGen, expectedWorkerLoadGen)
+	}
+	if engine != EngineSherpaONNX {
+		p.mu.Unlock()
+		return false
+	}
+	expectedModelGens := make(map[string]uint64, len(w.loadedModels))
+	for id, loaded := range w.loadedModels {
+		if !loaded || strings.TrimSpace(id) == "" {
+			continue
+		}
+		if w.modelLoadGen != nil {
+			expectedModelGens[id] = w.modelLoadGen[id]
+		} else {
+			expectedModelGens[id] = 0
+		}
+	}
+	p.mu.Unlock()
+
+	if len(expectedModelGens) == 0 {
+		return false
+	}
+	health, ok := p.queryWorkerHealth(ctx, w)
+	if !ok || !health.hasLoadedModels {
+		return false
+	}
+	var (
+		toStop        *managedAudioWorker
+		stopReapedCh  chan struct{}
+		notifyArbiter bool
+		reconciled    bool
+	)
+	p.mu.Lock()
+	if p.workers[EngineSherpaONNX] == w &&
+		w.gen == capturedWorkerGen &&
+		!w.stale && !w.stopping && !w.reaped && w.alive() {
+		for id, expGen := range expectedModelGens {
+			var curGen uint64
+			if w.modelLoadGen != nil {
+				curGen = w.modelLoadGen[id]
+			}
+			if curGen != expGen || w.inFlightByModel[id] > 0 {
+				continue
+			}
+			reconciled = true
+			if !health.loadedModels[id] {
+				if w.loadedModels[id] {
+					w.unmarkModelLoaded(id)
+					notifyArbiter = true
+				}
+				if w.lastModelID == id {
+					w.lastModelID = ""
+				}
+			}
+		}
+		if len(w.loadedModels) == 0 && w.inFlightTotal == 0 && !w.stopping {
+			delete(p.workers, EngineSherpaONNX)
+			w.stale = true
+			stopReapedCh = p.registerStopLocked(w)
+			toStop = w
+		}
+	}
+	p.mu.Unlock()
+	if toStop != nil {
+		_ = p.waitReaped(context.Background(), toStop, stopReapedCh)
+		return reconciled
+	}
+	if notifyArbiter && p.arbiter != nil {
+		p.arbiter.NotifyResidentChanged()
+	}
+	return reconciled
 }
 
 func (p *AudioProvider) endWorkerUse(w *managedAudioWorker, modelID string, opSucceeded *bool, freshlySpawned bool) {
-	var toStop *managedAudioWorker
-	var stopReapedCh chan struct{}
-	needsMLXReconcile := false
+	dispatched := true
+	p.endWorkerUseWithDispatch(w, modelID, opSucceeded, &dispatched, freshlySpawned)
+}
+
+func (p *AudioProvider) endWorkerUseWithDispatch(w *managedAudioWorker, modelID string, opSucceeded *bool, dispatched *bool, freshlySpawned bool) {
+	var (
+		toStop                *managedAudioWorker
+		stopReapedCh          chan struct{}
+		needsSherpaReconcile  bool
+		needsMLXReconcile     bool
+		capturedWorkerGen     uint64
+		expectedModelGen      uint64
+		expectedWorkerLoadGen uint64
+	)
+	failed := opSucceeded != nil && !*opSucceeded
+	wasDispatched := dispatched != nil && *dispatched
+	trimmedModel := strings.TrimSpace(modelID)
+
 	p.mu.Lock()
 	if w.inFlightTotal > 0 {
 		w.inFlightTotal--
@@ -2990,8 +3272,18 @@ func (p *AudioProvider) endWorkerUse(w *managedAudioWorker, modelID string, opSu
 			delete(w.inFlightByModel, modelID)
 		}
 	}
-	failedCold := opSucceeded != nil && !*opSucceeded && freshlySpawned && len(w.loadedModels) == 0 && w.inFlightTotal == 0
+	wasEmpty := len(w.loadedModels) == 0
+	failedCold := failed && freshlySpawned && wasEmpty && w.inFlightTotal == 0
 	drainingDone := w.stale && w.inFlightTotal == 0
+	if failed && wasDispatched && trimmedModel != "" && !w.reaped {
+		// Once a request is dispatched to a live worker, the target model may
+		// load into RAM before the HTTP call cancels, times out, or errors.
+		// Retain conservative residency atomically under p.mu (preserving any
+		// already-loaded sibling models on both Sherpa and MLX) until a
+		// generation-matched /health, confirmed /v1/unload, or process reap.
+		w.markModelLoaded(trimmedModel)
+		w.lastModelID = trimmedModel
+	}
 	if (failedCold || drainingDone) && !w.stopping {
 		if p.workers[w.engine] == w {
 			delete(p.workers, w.engine)
@@ -2999,19 +3291,30 @@ func (p *AudioProvider) endWorkerUse(w *managedAudioWorker, modelID string, opSu
 		w.stale = true
 		stopReapedCh = p.registerStopLocked(w)
 		toStop = w
-	} else if opSucceeded != nil && !*opSucceeded && w.engine == EngineMLXAudio && w.alive() {
-		if strings.TrimSpace(modelID) != "" {
-			w.lastModelID = modelID
+	} else if failed && wasDispatched && !w.stale && !w.stopping && !w.reaped && w.alive() && p.workers[w.engine] == w {
+		capturedWorkerGen = w.gen
+		if w.modelLoadGen != nil {
+			expectedModelGen = w.modelLoadGen[trimmedModel]
 		}
-		needsMLXReconcile = true
+		expectedWorkerLoadGen = w.workerLoadGen
+		switch w.engine {
+		case EngineSherpaONNX:
+			needsSherpaReconcile = trimmedModel != "" && w.inFlightByModel[trimmedModel] == 0
+		case EngineMLXAudio:
+			needsMLXReconcile = w.inFlightTotal == 0
+		}
 	}
 	p.mu.Unlock()
 	if toStop != nil {
 		_ = p.waitReaped(context.Background(), toStop, stopReapedCh)
 		return
 	}
+	if needsSherpaReconcile {
+		p.reconcileSherpaWorkerAfterAbort(context.Background(), w, capturedWorkerGen, trimmedModel, expectedModelGen)
+		return
+	}
 	if needsMLXReconcile {
-		p.reconcileMLXWorkerAfterAbort(w, modelID)
+		p.reconcileMLXWorkerAfterAbort(context.Background(), w, capturedWorkerGen, expectedWorkerLoadGen)
 	}
 }
 
@@ -3577,7 +3880,8 @@ func (p *AudioProvider) loadModelForAction(ctx context.Context, entry audioModel
 			return wErr
 		}
 		opOK := false
-		defer p.endWorkerUse(worker, entry.ID, &opOK, freshlySpawned)
+		dispatched := false
+		defer p.endWorkerUseWithDispatch(worker, entry.ID, &opOK, &dispatched, freshlySpawned)
 
 		reqBody, _ := json.Marshal(map[string]any{"model": entry.ID})
 		httpReq, reqErr := http.NewRequestWithContext(leaseCtx, http.MethodPost, worker.baseURL+"/v1/load", bytes.NewReader(reqBody))
@@ -3586,6 +3890,10 @@ func (p *AudioProvider) loadModelForAction(ctx context.Context, entry audioModel
 		}
 		httpReq.Header.Set("Authorization", "Bearer "+worker.bearerToken)
 		httpReq.Header.Set("Content-Type", "application/json")
+		if ctxErr := leaseCtx.Err(); ctxErr != nil {
+			return &ManagerActionError{Code: "ENGINE_START_FAILED", Message: ctxErr.Error()}
+		}
+		dispatched = true
 
 		resp, doErr := p.httpClient.Do(httpReq)
 		if doErr != nil {
@@ -3738,7 +4046,8 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 			return wErr
 		}
 		opOK := false
-		defer p.endWorkerUse(worker, entry.ID, &opOK, freshlySpawned)
+		dispatched := false
+		defer p.endWorkerUseWithDispatch(worker, entry.ID, &opOK, &dispatched, freshlySpawned)
 
 		// AudioProvider HTTP workers (/v1/asr/transcribe for lx-qwen3-asr-1.7b-8bit
 		// and lx-funasr-nano-int8) currently accept only model and language;
@@ -3757,6 +4066,10 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 		httpReq.Header.Set("Authorization", "Bearer "+worker.bearerToken)
 		httpReq.Header.Set("Content-Type", "audio/wav")
 		httpReq.Header.Set("X-Linger-Cancel-On-Close", "1")
+		if ctxErr := leaseCtx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		dispatched = true
 
 		resp, doErr := p.httpClient.Do(httpReq)
 		if doErr != nil {
@@ -3931,7 +4244,8 @@ func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynth
 			return wErr
 		}
 		opOK := false
-		defer p.endWorkerUse(worker, entry.ID, &opOK, freshlySpawned)
+		dispatched := false
+		defer p.endWorkerUseWithDispatch(worker, entry.ID, &opOK, &dispatched, freshlySpawned)
 
 		reqBody, _ := json.Marshal(map[string]any{
 			"model":    entry.ID,
@@ -3948,6 +4262,10 @@ func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynth
 		httpReq.Header.Set("Authorization", "Bearer "+worker.bearerToken)
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("X-Linger-Cancel-On-Close", "1")
+		if ctxErr := leaseCtx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		dispatched = true
 
 		resp, doErr := p.httpClient.Do(httpReq)
 		if doErr != nil {
@@ -4118,7 +4436,8 @@ func (p *AudioProvider) SynthesizeStream(
 			return wErr
 		}
 		opOK := false
-		defer p.endWorkerUse(worker, entry.ID, &opOK, freshlySpawned)
+		dispatched := false
+		defer p.endWorkerUseWithDispatch(worker, entry.ID, &opOK, &dispatched, freshlySpawned)
 
 		reqBody, _ := json.Marshal(map[string]any{
 			"model":    entry.ID,
@@ -4135,6 +4454,10 @@ func (p *AudioProvider) SynthesizeStream(
 		httpReq.Header.Set("Authorization", "Bearer "+worker.bearerToken)
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("X-Linger-Cancel-On-Close", "1")
+		if ctxErr := leaseCtx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		dispatched = true
 
 		resp, doErr := p.httpClient.Do(httpReq)
 		if doErr != nil {
