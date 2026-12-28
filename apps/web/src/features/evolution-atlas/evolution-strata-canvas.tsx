@@ -442,7 +442,7 @@ function EvolutionStrataCanvasInner({
                           <motionElem.button
                             aria-current={selected ? "true" : undefined}
                             className={cn(
-                              "group relative flex w-full min-w-0 cursor-pointer flex-col gap-1.5 overflow-hidden rounded-xl border px-3 py-2.5 text-left transition-all duration-150 focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
+                              "group relative flex w-full min-w-0 cursor-pointer flex-col gap-1.5 overflow-hidden rounded-xl border px-3 py-2.5 text-left transition-[background-color,border-color,box-shadow] duration-(--app-micro-duration) ease-(--app-emphasized-curve) motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
                               isHorizonNode
                                 ? "border-dashed border-app-border-strong bg-card hover:bg-popover"
                                 : isAnchor
@@ -683,7 +683,7 @@ function EvolutionStrataCanvasInner({
                                   <motionElem.button
                                     aria-current={selected ? "true" : undefined}
                                     className={cn(
-                                      "group relative z-20 flex w-full min-w-0 cursor-pointer flex-col gap-1 overflow-hidden rounded-xl border px-2 py-1.5 text-left transition-all duration-150 focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
+                                      "group relative z-20 flex w-full min-w-0 cursor-pointer flex-col gap-1 overflow-hidden rounded-xl border px-2 py-1.5 text-left transition-[background-color,border-color,box-shadow] duration-(--app-micro-duration) ease-(--app-emphasized-curve) motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
                                       isHorizonNode
                                         ? "border-dashed border-app-border-strong bg-card hover:bg-popover"
                                         : isAnchor

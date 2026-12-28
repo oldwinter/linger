@@ -10,7 +10,8 @@
   color: hsl(var(--town-foreground));
   text-align: start;
   box-shadow: var(--town-shadow-lg);
-  animation: app-dialog-enter 0.1s ease both;
+  animation: app-dialog-enter var(--app-floating-duration) var(--app-out-quint)
+    both;
 }
 
 /* Dialogs that opt into the shared sizes/chrome sit in the middle of the
@@ -44,7 +45,8 @@
   background: var(--app-overlay);
   -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
-  animation: app-dialog-backdrop 0.1s ease both;
+  animation: app-dialog-backdrop var(--app-floating-duration)
+    var(--app-out-quint) both;
 }
 
 /* Luminous porcelain confirmation dialog (v12 surface + pale warm veil). */
@@ -157,7 +159,12 @@
     color var(--app-micro-duration) var(--app-emphasized-curve);
 }
 
-.app-dialog-close:hover {
+.app-dialog-close:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.app-dialog-close:enabled:hover {
   background: hsl(var(--town-accent));
   color: hsl(var(--town-accent-foreground));
 }
@@ -175,6 +182,7 @@
 
 .app-dialog-footer {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   padding: 12px 20px 16px;
@@ -289,7 +297,8 @@
 
 /* Dropdown entrance; set data-side="top" when the surface opens upward. */
 .town-dropdown-enter {
-  animation: town-dropdown-in var(--app-floating-duration) ease both;
+  animation: town-dropdown-in var(--app-floating-duration) var(--app-out-quint)
+    both;
 }
 
 .town-dropdown-enter[data-side="top"] {
@@ -302,7 +311,8 @@
 }
 
 .town-tooltip-enter {
-  animation: town-tooltip-in var(--app-floating-duration) ease both;
+  animation: town-tooltip-in var(--app-floating-duration) var(--app-out-quint)
+    both;
 }
 
 .town-toast-enter {
@@ -417,7 +427,8 @@
 }
 
 .app-floating-enter {
-  animation: app-floating-enter var(--app-floating-duration) ease both;
+  animation: app-floating-enter var(--app-floating-duration)
+    var(--app-out-quint) both;
 }
 
 .room-members-trigger {
@@ -663,7 +674,8 @@
   border-radius: 6px;
   background: hsl(var(--town-popover));
   box-shadow: var(--town-shadow-md);
-  animation: town-dropdown-in var(--app-floating-duration) ease both;
+  animation: town-dropdown-in var(--app-floating-duration) var(--app-out-quint)
+    both;
 }
 
 .dropdown-options[data-side="top"] {

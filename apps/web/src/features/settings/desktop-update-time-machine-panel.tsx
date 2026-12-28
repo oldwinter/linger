@@ -753,6 +753,7 @@ export function DesktopUpdateTimeMachinePanel({
       {/* Double-Confirmation Rollback Dialog */}
       {isConfirmDialogOpen && targetVersion ? (
         <ModalDialog
+          closeDisabled={rollingBack}
           closeOnBackdrop
           description={t(m.rollbackConfirmDescription, {
             from: currentVersion,
@@ -784,9 +785,7 @@ export function DesktopUpdateTimeMachinePanel({
               </Button>
             </div>
           }
-          onClose={() => {
-            if (!rollingBack) setConfirmOpen(false);
-          }}
+          onClose={() => setConfirmOpen(false)}
           size="sm"
           title={t(m.rollbackConfirmTitle)}
         >

@@ -23,11 +23,10 @@ export function DeleteAgentDialog({
   const t = useT();
   return (
     <ModalDialog
+      closeDisabled={isPending}
       className="porcelain-confirm-dialog"
       description={t(m.removeAgentDescription)}
-      onClose={() => {
-        if (!isPending) onClose();
-      }}
+      onClose={onClose}
       size="sm"
       title={t(m.removeAgentTitle, { name: agentName })}
       footer={

@@ -7,6 +7,7 @@ import {
 } from "react";
 import { useLocation } from "react-router";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
@@ -38,7 +39,7 @@ export function scrollToDocumentAnchor(root: HTMLElement | null, hash: string) {
     return false;
   }
   if (!target) {
-    root.scrollTo({ top: 0, behavior: "smooth" });
+    root.scrollTo({ top: 0, behavior: navigationScrollBehavior() });
     return true;
   }
   const usedVisible = new Set<string>();
@@ -60,7 +61,10 @@ export function scrollToDocumentAnchor(root: HTMLElement | null, hash: string) {
       target === heading.id ||
       target === explicit
     ) {
-      block?.scrollIntoView({ behavior: "smooth", block: "start" });
+      block?.scrollIntoView({
+        behavior: navigationScrollBehavior(),
+        block: "start",
+      });
       return Boolean(block);
     }
   }

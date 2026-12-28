@@ -14,6 +14,7 @@ import { useCreateBlockNote } from "@blocknote/react";
 import { parseDocumentPreviewUrl } from "@linger/service-kit/document-preview-url";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from "react";
 import { useKnowledgeTranslation } from "./use-knowledge-translation";
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { useTheme } from "@/app/theme";
 import { createKnowledgeReadingExtension } from "./knowledge-reading-extension";
 import { documentEditorMessages } from "@/features/rooms/documents/document-editor.messages";
@@ -162,12 +163,8 @@ function ReadOnlyEditor({
       targetBlock.classList.add(PROVENANCE_HIGHLIGHT_CLASS);
       targetBlock.setAttribute("data-provenance-highlighted", "true");
       if (typeof targetBlock.scrollIntoView === "function") {
-        const reducedMotion =
-          typeof window !== "undefined" &&
-          typeof window.matchMedia === "function" &&
-          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
         targetBlock.scrollIntoView({
-          behavior: reducedMotion ? "auto" : "smooth",
+          behavior: navigationScrollBehavior(),
           block: "center",
         });
       }

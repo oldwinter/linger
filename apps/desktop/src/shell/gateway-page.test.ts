@@ -3119,13 +3119,14 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       ],
     };
 
+    let catalog: unknown = goCatalogIdle;
     const bridge = new UnifiedGatewayBridge({
       requestDaemon: async (method, reqPath) => {
         if (
           method === "GET" &&
           reqPath.startsWith("/v1/unified-gateway/catalog")
         ) {
-          return { status: 200, body: { ok: true, data: goCatalogIdle } };
+          return { status: 200, body: { ok: true, data: catalog } };
         }
         if (
           method === "POST" &&
@@ -3233,6 +3234,17 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       zhCN.gatewayConsole.actionCancelDownload,
     )!;
     expect(cancelBtn).toBeDefined();
+    catalog = goCatalogDownloading;
+    for (const percent of [60, 77]) {
+      const model = goCatalogDownloading.models[0]!;
+      if (!("download" in model)) throw new Error("Missing progress");
+      model.download.percent = percent;
+      await mounted.triggerPollTick();
+      expect(collectText(catalogList)).toContain(`${percent}%`);
+      expect(
+        findButtonByText(catalogList, zhCN.gatewayConsole.actionCancelDownload),
+      ).toBe(cancelBtn);
+    }
     await cancelBtn.dispatch("click");
     await new Promise((r) => setTimeout(r, 15));
 

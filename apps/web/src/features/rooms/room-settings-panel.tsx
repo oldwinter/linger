@@ -327,10 +327,9 @@ function RoomSettingsContent({
       ) : null}
       {leaving ? (
         <ModalDialog
+          closeDisabled={leave.isPending}
           description={t(m.leaveDescription)}
-          onClose={() => {
-            if (!leave.isPending) setLeaving(false);
-          }}
+          onClose={() => setLeaving(false)}
           size="sm"
           title={t(m.leaveRoom)}
           footer={

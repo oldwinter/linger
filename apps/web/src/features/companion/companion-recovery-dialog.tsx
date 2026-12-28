@@ -297,7 +297,8 @@ export function CompanionRecoveryDialog({
 
   return (
     <ModalDialog
-      closeOnBackdrop={!busy}
+      closeDisabled={busy}
+      closeOnBackdrop
       description={description}
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-2">
@@ -341,9 +342,7 @@ export function CompanionRecoveryDialog({
           ) : null}
         </div>
       }
-      onClose={() => {
-        if (!busy) onClose();
-      }}
+      onClose={onClose}
       size="lg"
       title={title}
     >

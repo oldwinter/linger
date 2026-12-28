@@ -23,6 +23,7 @@ export interface ToastRecord {
 }
 
 interface ToastTimerEntry {
+  pausedBy: Set<PauseReason>;
   remainingMs: number;
   startedAt: number | null;
   timer?: ReturnType<typeof setTimeout>;
@@ -51,6 +52,7 @@ function clearTimer(id: string): void {
 function scheduleTimer(id: string, durationMs: number): void {
   if (durationMs <= 0) return;
   const entry: ToastTimerEntry = {
+    pausedBy: new Set(),
     remainingMs: durationMs,
     startedAt: Date.now(),
   };
@@ -72,18 +74,26 @@ export function showToast(options: ShowToastOptions): string {
     ...(options.onDismiss ? { onDismiss: options.onDismiss } : {}),
   };
 
-  let next = [...toasts, record];
-  let overflow: ToastRecord[] = [];
-  if (next.length > MAX_VISIBLE_TOASTS) {
-    overflow = next.slice(0, next.length - MAX_VISIBLE_TOASTS);
-    for (const removed of overflow) clearTimer(removed.id);
-    next = next.slice(-MAX_VISIBLE_TOASTS);
+  // Include the incoming notice so a passive update cannot evict Undo or an error.
+  const candidates = [...toasts, record];
+  const overflow =
+    candidates.length > MAX_VISIBLE_TOASTS
+      ? (candidates.find((toast) => !toast.action && toast.tone !== "danger") ??
+        toasts.find((toast) => !toast.action) ??
+        toasts.find((toast) => !timers.get(toast.id)?.pausedBy.size) ??
+        toasts[0])
+      : undefined;
+  if (overflow === record) {
+    record.onDismiss?.();
+    return id;
   }
-
-  toasts = next;
+  if (overflow) clearTimer(overflow.id);
+  toasts = overflow
+    ? candidates.filter((toast) => toast !== overflow)
+    : candidates;
   scheduleTimer(id, durationMs);
   notify();
-  for (const removed of overflow) removed.onDismiss?.();
+  overflow?.onDismiss?.();
   return id;
 }
 
@@ -105,8 +115,14 @@ export function clearToasts(): void {
   for (const removed of previous) removed.onDismiss?.();
 }
 
-export function pauseToastTimer(id: string): void {
+type PauseReason = "hover" | "focus" | "manual";
+
+export function pauseToastTimer(
+  id: string,
+  reason: PauseReason = "manual",
+): void {
   const entry = timers.get(id);
+  entry?.pausedBy.add(reason);
   if (!entry || entry.timer === undefined || entry.startedAt === null) return;
   clearTimeout(entry.timer);
   entry.timer = undefined;
@@ -117,9 +133,13 @@ export function pauseToastTimer(id: string): void {
   entry.startedAt = null;
 }
 
-export function resumeToastTimer(id: string): void {
+export function resumeToastTimer(
+  id: string,
+  reason: PauseReason = "manual",
+): void {
   const entry = timers.get(id);
-  if (!entry || entry.timer !== undefined) return;
+  if (!entry || !entry.pausedBy.delete(reason) || entry.pausedBy.size > 0)
+    return;
   if (entry.remainingMs <= 0) {
     dismissToast(id);
     return;
