@@ -133,57 +133,115 @@ func validateDarwinXMLDeclaredEncoding(inputEncoding darwinXMLInputEncoding, raw
 	}
 }
 
-func validateDarwinXMLProcInst(inst []byte, inputEncoding darwinXMLInputEncoding, rawData []byte) bool {
-	i := 0
-	n := len(inst)
-	seenEncoding := false
-	for i < n {
-		for i < n && isDarwinXMLSpace(inst[i]) {
-			i++
-		}
-		if i >= n {
-			break
-		}
-		nameStart := i
-		for i < n && !isDarwinXMLSpace(inst[i]) && inst[i] != '=' {
-			i++
-		}
-		name := inst[nameStart:i]
-		for i < n && isDarwinXMLSpace(inst[i]) {
-			i++
-		}
-		if i >= n || inst[i] != '=' {
-			return false
-		}
+func parseDarwinXMLDeclAttr(inst []byte, pos int, expectedName string) (val []byte, next int, ok bool) {
+	if len(inst)-pos < len(expectedName) || string(inst[pos:pos+len(expectedName)]) != expectedName {
+		return nil, pos, false
+	}
+	i := pos + len(expectedName)
+	for i < len(inst) && isDarwinXMLSpace(inst[i]) {
 		i++
-		for i < n && isDarwinXMLSpace(inst[i]) {
-			i++
-		}
-		if i >= n || (inst[i] != '"' && inst[i] != '\'') {
-			return false
-		}
-		quote := inst[i]
+	}
+	if i >= len(inst) || inst[i] != '=' {
+		return nil, pos, false
+	}
+	i++
+	for i < len(inst) && isDarwinXMLSpace(inst[i]) {
 		i++
-		valStart := i
-		for i < n && inst[i] != quote {
-			i++
-		}
-		if i >= n {
-			return false
-		}
-		val := inst[valStart:i]
+	}
+	if i >= len(inst) || (inst[i] != '"' && inst[i] != '\'') {
+		return nil, pos, false
+	}
+	quote := inst[i]
+	i++
+	valStart := i
+	for i < len(inst) && inst[i] != quote {
 		i++
-		if bytes.Equal(name, []byte("encoding")) {
-			if seenEncoding {
-				return false
-			}
-			seenEncoding = true
-			if !validateDarwinXMLDeclaredEncoding(inputEncoding, rawData, string(val)) {
-				return false
-			}
+	}
+	if i >= len(inst) {
+		return nil, pos, false
+	}
+	return inst[valStart:i], i + 1, true
+}
+
+func isValidDarwinXMLVersionNum(v []byte) bool {
+	if len(v) < 3 || v[0] != '1' || v[1] != '.' {
+		return false
+	}
+	for _, b := range v[2:] {
+		if b < '0' || b > '9' {
+			return false
 		}
 	}
 	return true
+}
+
+func isValidDarwinXMLEncName(v []byte) bool {
+	if len(v) == 0 {
+		return false
+	}
+	first := v[0]
+	if (first < 'A' || first > 'Z') && (first < 'a' || first > 'z') {
+		return false
+	}
+	for _, b := range v[1:] {
+		isLetter := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+		isDigit := b >= '0' && b <= '9'
+		if !isLetter && !isDigit && b != '.' && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateDarwinXMLDecl(inst []byte, inputEncoding darwinXMLInputEncoding, rawData []byte) bool {
+	ver, pos, ok := parseDarwinXMLDeclAttr(inst, 0, "version")
+	if !ok || !isValidDarwinXMLVersionNum(ver) {
+		return false
+	}
+
+	skipWS := func(p int) (next int, sawSpace bool) {
+		for p < len(inst) && isDarwinXMLSpace(inst[p]) {
+			p++
+			sawSpace = true
+		}
+		return p, sawSpace
+	}
+
+	pos, sawSpace := skipWS(pos)
+	if pos == len(inst) {
+		return true
+	}
+	if !sawSpace {
+		return false
+	}
+
+	if bytes.HasPrefix(inst[pos:], []byte("encoding")) {
+		enc, nextPos, encOK := parseDarwinXMLDeclAttr(inst, pos, "encoding")
+		if !encOK || !isValidDarwinXMLEncName(enc) {
+			return false
+		}
+		if !validateDarwinXMLDeclaredEncoding(inputEncoding, rawData, string(enc)) {
+			return false
+		}
+		pos, sawSpace = skipWS(nextPos)
+		if pos == len(inst) {
+			return true
+		}
+		if !sawSpace {
+			return false
+		}
+	}
+
+	if bytes.HasPrefix(inst[pos:], []byte("standalone")) {
+		sd, nextPos, sdOK := parseDarwinXMLDeclAttr(inst, pos, "standalone")
+		if !sdOK || (!bytes.Equal(sd, []byte("yes")) && !bytes.Equal(sd, []byte("no"))) {
+			return false
+		}
+		pos, _ = skipWS(nextPos)
+		return pos == len(inst)
+	}
+
+	return false
 }
 
 func darwinXMLCharsetReader(inputEncoding darwinXMLInputEncoding, rawData []byte) func(charset string, input io.Reader) (io.Reader, error) {
@@ -228,7 +286,7 @@ func classifyDarwinStringsXMLPrefix(data []byte) (maybeXML, definiteXML bool) {
 	if len(prefix) == 0 || prefix[0] != '<' {
 		return false, false
 	}
-	definite := bytes.HasPrefix(prefix, []byte("<?xml")) ||
+	definite := (len(prefix) >= 5 && bytes.EqualFold(prefix[:5], []byte("<?xml"))) ||
 		bytes.HasPrefix(prefix, []byte("<plist")) ||
 		bytes.HasPrefix(prefix, []byte("<!DOCTYPE")) ||
 		bytes.HasPrefix(prefix, []byte("<!--"))
@@ -250,6 +308,7 @@ func parseDarwinXMLPlistStringMap(data []byte) (map[string]string, bool) {
 	var (
 		values       = make(map[string]string, 6)
 		sawXMLDecl   bool
+		sawRootToken bool
 		sawPlist     bool
 		inRootDict   bool
 		rootDictDone bool
@@ -274,11 +333,14 @@ func parseDarwinXMLPlistStringMap(data []byte) (map[string]string, bool) {
 		switch elem := tok.(type) {
 		case xml.ProcInst:
 			if strings.EqualFold(elem.Target, "xml") {
-				if sawXMLDecl || sawPlist || depth != 0 || !validateDarwinXMLProcInst(elem.Inst, inputEncoding, data) {
+				if elem.Target != "xml" || sawXMLDecl || sawRootToken || sawPlist || depth != 0 || !validateDarwinXMLDecl(elem.Inst, inputEncoding, data) {
 					return nil, false
 				}
 				sawXMLDecl = true
 			}
+			sawRootToken = true
+		case xml.Comment, xml.Directive:
+			sawRootToken = true
 		case xml.StartElement:
 			depth++
 			if depth > maxDarwinPlistDepth {
@@ -403,6 +465,10 @@ func readDarwinXMLWantedKey(dec *xml.Decoder, tokens *int) (string, bool) {
 			return wanted, true
 		case xml.StartElement:
 			return "", false
+		case xml.ProcInst:
+			if strings.EqualFold(t.Target, "xml") {
+				return "", false
+			}
 		}
 	}
 }
@@ -417,11 +483,15 @@ func skipDarwinXMLElementText(dec *xml.Decoder, tokens *int) bool {
 		if *tokens > maxDarwinPlistTokens {
 			return false
 		}
-		switch tok.(type) {
+		switch t := tok.(type) {
 		case xml.EndElement:
 			return true
 		case xml.StartElement:
 			return false
+		case xml.ProcInst:
+			if strings.EqualFold(t.Target, "xml") {
+				return false
+			}
 		}
 	}
 }
@@ -447,6 +517,10 @@ func readDarwinXMLElementText(dec *xml.Decoder, tokens *int, maxBytes int) (stri
 			return buf.String(), true
 		case xml.StartElement:
 			return "", false
+		case xml.ProcInst:
+			if strings.EqualFold(t.Target, "xml") {
+				return "", false
+			}
 		}
 	}
 }
@@ -462,7 +536,7 @@ func skipDarwinXMLElement(dec *xml.Decoder, depth, tokens *int) bool {
 		if *tokens > maxDarwinPlistTokens {
 			return false
 		}
-		switch tok.(type) {
+		switch t := tok.(type) {
 		case xml.StartElement:
 			*depth++
 			if *depth > maxDarwinPlistDepth {
@@ -470,6 +544,10 @@ func skipDarwinXMLElement(dec *xml.Decoder, depth, tokens *int) bool {
 			}
 		case xml.EndElement:
 			*depth--
+		case xml.ProcInst:
+			if strings.EqualFold(t.Target, "xml") {
+				return false
+			}
 		}
 	}
 	return true

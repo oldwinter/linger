@@ -502,3 +502,82 @@ func TestParseDarwinXMLPlistUTF16BOMAndCharset(t *testing.T) {
 		}
 	})
 }
+
+func TestParseDarwinXMLPlistDeclStrictGrammar(t *testing.T) {
+	const body = `<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.decl</string><key>CFBundleDisplayName</key><string>DeclApp</string></dict></plist>`
+
+	validCases := []struct {
+		name string
+		decl string
+	}{
+		{name: "version_only", decl: `<?xml version="1.0"?>`},
+		{name: "version_trailing_space", decl: `<?xml version="1.0" ?>`},
+		{name: "tab_after_xml", decl: "<?xml\tversion=\"1.0\"?>"},
+		{name: "version_encoding_standalone_yes", decl: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`},
+		{name: "single_quotes_and_eq_spaces_standalone_no", decl: `<?xml version = '1.0' standalone = 'no' ?>`},
+		{name: "version_1_0_single_quoted_utf8", decl: `<?xml version="1.0" encoding='utf-8' standalone="yes"?>`},
+	}
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			data := []byte(tc.decl + body)
+			gotXML, ok := parseDarwinXMLPlistStringMap(data)
+			if !ok || gotXML["CFBundleIdentifier"] != "com.example.decl" || gotXML["CFBundleDisplayName"] != "DeclApp" {
+				t.Fatalf("parseDarwinXMLPlistStringMap(%s) = (%+v, %v), want valid", tc.name, gotXML, ok)
+			}
+			gotPlist, ok := parseDarwinPlistStringMap(data)
+			if !ok || gotPlist["CFBundleIdentifier"] != "com.example.decl" {
+				t.Fatalf("parseDarwinPlistStringMap(%s) = (%+v, %v), want valid", tc.name, gotPlist, ok)
+			}
+			gotStrings := parseDarwinStringsFile(data)
+			if gotStrings["CFBundleDisplayName"] != "DeclApp" {
+				t.Fatalf("parseDarwinStringsFile(%s) = %+v, want DeclApp", tc.name, gotStrings)
+			}
+		})
+	}
+
+	malformedCases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty_decl", raw: `<?xml?>` + body},
+		{name: "whitespace_only_decl", raw: `<?xml   ?>` + body},
+		{name: "missing_version", raw: `<?xml encoding="UTF-8"?>` + body},
+		{name: "duplicate_version", raw: `<?xml version="1.0" version="1.0"?>` + body},
+		{name: "duplicate_encoding", raw: `<?xml version="1.0" encoding="UTF-8" encoding="UTF-8"?>` + body},
+		{name: "duplicate_standalone", raw: `<?xml version="1.0" standalone="yes" standalone="no"?>` + body},
+		{name: "missing_sep_before_encoding", raw: `<?xml version="1.0"encoding="UTF-8"?>` + body},
+		{name: "missing_sep_before_standalone", raw: `<?xml version="1.0"standalone="yes"?>` + body},
+		{name: "missing_sep_between_encoding_and_standalone", raw: `<?xml version="1.0" encoding="UTF-8"standalone="yes"?>` + body},
+		{name: "wrong_case_encoding_attr", raw: `<?xml version="1.0" Encoding="UTF-8"?>` + body},
+		{name: "wrong_case_version_attr", raw: `<?xml Version="1.0"?>` + body},
+		{name: "wrong_case_xml_target", raw: `<?XML version="1.0"?>` + body},
+		{name: "wrong_order_encoding_before_version", raw: `<?xml encoding="UTF-8" version="1.0"?>` + body},
+		{name: "wrong_order_standalone_before_encoding", raw: `<?xml version="1.0" standalone="yes" encoding="UTF-8"?>` + body},
+		{name: "invalid_version_2_0", raw: `<?xml version="2.0"?>` + body},
+		{name: "invalid_version_empty", raw: `<?xml version=""?>` + body},
+		{name: "invalid_version_trailing_dot", raw: `<?xml version="1."?>` + body},
+		{name: "invalid_version_non_digit", raw: `<?xml version="1.a"?>` + body},
+		{name: "invalid_standalone_uppercase", raw: `<?xml version="1.0" standalone="YES"?>` + body},
+		{name: "invalid_standalone_true", raw: `<?xml version="1.0" standalone="true"?>` + body},
+		{name: "invalid_standalone_empty", raw: `<?xml version="1.0" standalone=""?>` + body},
+		{name: "unknown_trailing_attr", raw: `<?xml version="1.0" foo="bar"?>` + body},
+		{name: "trailing_garbage", raw: `<?xml version="1.0" junk?>` + body},
+		{name: "second_xml_decl", raw: `<?xml version="1.0"?><?xml version="1.0"?>` + body},
+		{name: "xml_decl_after_comment", raw: `<!-- leading --><?xml version="1.0"?>` + body},
+		{name: "xml_decl_inside_skipped_element", raw: `<?xml version="1.0"?><plist version="1.0"><dict><key>U</key><array><?xml version="1.0"?></array><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`},
+	}
+	for _, tc := range malformedCases {
+		t.Run("malformed/"+tc.name, func(t *testing.T) {
+			data := []byte(tc.raw)
+			if m, ok := parseDarwinXMLPlistStringMap(data); ok || m != nil {
+				t.Fatalf("parseDarwinXMLPlistStringMap(%s) = (%+v, %v), want (nil, false)", tc.name, m, ok)
+			}
+			if m, ok := parseDarwinPlistStringMap(data); ok || m != nil {
+				t.Fatalf("parseDarwinPlistStringMap(%s) = (%+v, %v), want (nil, false)", tc.name, m, ok)
+			}
+			if m := parseDarwinStringsFile(data); m != nil {
+				t.Fatalf("parseDarwinStringsFile(%s) = %+v, want nil", tc.name, m)
+			}
+		})
+	}
+}
