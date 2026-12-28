@@ -3,7 +3,9 @@ package localtools
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"runtime"
 	"strings"
 	"testing"
@@ -872,4 +874,242 @@ func TestWantedDarwinPlistKeyBoundsParity(t *testing.T) {
 			t.Fatalf("wantedDarwinPlistKeyBytes(%q) = (%q, %v), want (%q, true)", k, got, ok, k)
 		}
 	}
+}
+
+func encodeUTF16WithBOMForTest(s string, order binary.ByteOrder) []byte {
+	units := utf16.Encode([]rune(s))
+	out := make([]byte, 2+len(units)*2)
+	if order == binary.BigEndian {
+		out[0], out[1] = 0xFE, 0xFF
+	} else {
+		out[0], out[1] = 0xFF, 0xFE
+	}
+	for i, u := range units {
+		order.PutUint16(out[2+i*2:], u)
+	}
+	return out
+}
+
+func TestParseDarwinXMLPlistUTF16BOMAndCharset(t *testing.T) {
+	t.Run("utf16le_bom_with_utf16_encoding_cjk_emoji_and_large_unwanted", func(t *testing.T) {
+		xmlText := fmt.Sprintf(
+			`<?xml version="1.0" encoding="UTF-16"?>`+"\n"+
+				`<plist version="1.0"><dict>`+
+				`<key>%s</key><string>%s</string>`+
+				`<key>NSHumanReadableCopyright</key><string>%s</string>`+
+				`<key>CFBundleIdentifier</key><string>com.apple.Safari</string>`+
+				`<key>CFBundleDisplayName</key><string>Safari %s %s</string>`+
+				`<key>CFBundleExecutable</key><string>Safari</string>`+
+				`</dict></plist>`,
+			strings.Repeat("K", 8192),
+			strings.Repeat("V", 32768),
+			strings.Repeat("C", 16384),
+			"\u6d4f\u89c8\u5668",
+			"\U0001F680",
+		)
+		payload := encodeUTF16WithBOMForTest(xmlText, binary.LittleEndian)
+		got, ok := parseDarwinPlistStringMap(payload)
+		if !ok {
+			t.Fatal("parseDarwinPlistStringMap rejected valid UTF-16LE BOM XML plist")
+		}
+		if got["CFBundleIdentifier"] != "com.apple.Safari" ||
+			got["CFBundleDisplayName"] != "Safari \u6d4f\u89c8\u5668 \U0001F680" ||
+			got["CFBundleExecutable"] != "Safari" ||
+			len(got) != 3 {
+			t.Fatalf("unexpected UTF-16LE XML plist values: %+v", got)
+		}
+	})
+
+	t.Run("utf16be_bom_with_utf16be_encoding_and_without_encoding_attr", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			prolog string
+		}{
+			{name: "encoding_utf16be", prolog: `<?xml version="1.0" encoding="UTF-16BE"?>`},
+			{name: "encoding_utf16_lowercase", prolog: `<?xml version="1.0" encoding="utf-16"?>`},
+			{name: "prolog_without_encoding", prolog: `<?xml version="1.0"?>`},
+			{name: "no_prolog", prolog: ``},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				xmlText := tc.prolog +
+					`<plist version="1.0"><dict>` +
+					`<key>CFBundleIdentifier</key><string>com.example.utf16be</string>` +
+					`<key>CFBundleDisplayName</key><string>App ` + "\u30d6\u30e9\u30a6\u30b6 \U0001F680" + `</string>` +
+					`</dict></plist>`
+				payload := encodeUTF16WithBOMForTest(xmlText, binary.BigEndian)
+				got, ok := parseDarwinXMLPlistStringMap(payload)
+				if !ok {
+					t.Fatalf("parseDarwinXMLPlistStringMap(%s) rejected valid UTF-16BE XML plist", tc.name)
+				}
+				if got["CFBundleIdentifier"] != "com.example.utf16be" ||
+					got["CFBundleDisplayName"] != "App \u30d6\u30e9\u30a6\u30b6 \U0001F680" {
+					t.Fatalf("parseDarwinXMLPlistStringMap(%s) = %+v", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("utf16_xml_plist_in_strings_file_and_fail_closed_when_oversized", func(t *testing.T) {
+		validXML := `  <?xml version="1.0" encoding="UTF-16"?>` +
+			`<plist version="1.0"><dict>` +
+			`<key>CFBundleDisplayName</key><string>Localized ` + "\u6d4f\u89c8\u5668" + `</string>` +
+			`</dict></plist>`
+		got := parseDarwinStringsFile(encodeUTF16WithBOMForTest(validXML, binary.LittleEndian))
+		if got["CFBundleDisplayName"] != "Localized \u6d4f\u89c8\u5668" {
+			t.Fatalf("parseDarwinStringsFile(UTF-16LE XML) = %+v", got)
+		}
+
+		oversizedXML := fmt.Sprintf(
+			`<?xml version="1.0" encoding="UTF-16"?><plist version="1.0"><dict><key>CFBundleDisplayName</key><string>%s</string></dict></plist>`,
+			strings.Repeat("A", maxDarwinPlistValueBytes+1),
+		)
+		if bad := parseDarwinStringsFile(encodeUTF16WithBOMForTest(oversizedXML, binary.BigEndian)); bad != nil {
+			t.Fatalf("expected oversized UTF-16BE XML in .strings to return nil, got %+v", bad)
+		}
+	})
+
+	t.Run("utf8_us_ascii_accepted_and_invalid_utf16_or_mismatched_charset_rejected", func(t *testing.T) {
+		asciiXML := []byte(`<?xml version="1.0" encoding="US-ASCII"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.ascii</string></dict></plist>`)
+		got, ok := parseDarwinXMLPlistStringMap(asciiXML)
+		if !ok || got["CFBundleIdentifier"] != "com.example.ascii" {
+			t.Fatalf("US-ASCII XML plist failed: (%+v, %v)", got, ok)
+		}
+
+		validLE := encodeUTF16WithBOMForTest(`<?xml version="1.0" encoding="UTF-16"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`, binary.LittleEndian)
+		validBE := encodeUTF16WithBOMForTest(`<?xml version="1.0" encoding="UTF-16"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`, binary.BigEndian)
+
+		badCases := []struct {
+			name string
+			data []byte
+		}{
+			{
+				name: "odd_length_utf16le",
+				data: append(append([]byte(nil), validLE...), 0x00),
+			},
+			{
+				name: "odd_length_utf16be",
+				data: append(append([]byte(nil), validBE...), 0x00),
+			},
+			{
+				name: "bom_only_utf16le",
+				data: []byte{0xFF, 0xFE},
+			},
+			{
+				name: "bom_only_utf16be",
+				data: []byte{0xFE, 0xFF},
+			},
+			{
+				name: "utf16_declared_on_utf8_input",
+				data: []byte(`<?xml version="1.0" encoding="UTF-16"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`),
+			},
+			{
+				name: "utf16le_declared_on_utf8_input",
+				data: []byte(`<?xml version="1.0" encoding="UTF-16LE"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`),
+			},
+			{
+				name: "utf16be_declared_on_utf16le_bom",
+				data: encodeUTF16WithBOMForTest(`<?xml version="1.0" encoding="UTF-16BE"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`, binary.LittleEndian),
+			},
+			{
+				name: "utf16le_declared_on_utf16be_bom",
+				data: encodeUTF16WithBOMForTest(`<?xml version="1.0" encoding="UTF-16LE"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`, binary.BigEndian),
+			},
+			{
+				name: "unsupported_iso8859_charset",
+				data: []byte(`<?xml version="1.0" encoding="ISO-8859-1"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`),
+			},
+			{
+				name: "utf16le_oversized_wanted_value",
+				data: encodeUTF16WithBOMForTest(
+					fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?><plist version="1.0"><dict><key>CFBundleDisplayName</key><string>%s</string></dict></plist>`, strings.Repeat("A", maxDarwinPlistValueBytes+1)),
+					binary.LittleEndian,
+				),
+			},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if m, parsed := parseDarwinXMLPlistStringMap(tc.data); parsed || m != nil {
+					t.Fatalf("parseDarwinXMLPlistStringMap(%s) = (%+v, %v), want (nil, false)", tc.name, m, parsed)
+				}
+			})
+		}
+	})
+
+	t.Run("large_utf16le_xml_plist_unwanted_entries_linear_alloc_bound", func(t *testing.T) {
+		var xmlBuf strings.Builder
+		xmlBuf.WriteString(`<?xml version="1.0" encoding="UTF-16"?><plist version="1.0"><dict>`)
+		unwantedKey := strings.Repeat("U", 1024)
+		unwantedVal := strings.Repeat("\u4e2d", 4096)
+		for range 40 {
+			fmt.Fprintf(&xmlBuf, `<key>%s</key><string>%s</string>`, unwantedKey, unwantedVal)
+		}
+		xmlBuf.WriteString(`<key>CFBundleIdentifier</key><string>com.example.large-utf16</string>`)
+		xmlBuf.WriteString(`<key>CFBundleDisplayName</key><string>Large UTF16 ` + "\u6d4f\u89c8\u5668" + `</string>`)
+		xmlBuf.WriteString(`</dict></plist>`)
+
+		payload := encodeUTF16WithBOMForTest(xmlBuf.String(), binary.LittleEndian)
+		if int64(len(payload)) > maxDarwinInfoPlistBytes {
+			t.Fatalf("test fixture exceeds maxDarwinInfoPlistBytes: %d", len(payload))
+		}
+
+		var (
+			got map[string]string
+			ok  bool
+		)
+		allocBytes, elapsed := measureTotalAllocAndTime(func() {
+			got, ok = parseDarwinXMLPlistStringMap(payload)
+		})
+		ratio := float64(allocBytes) / float64(len(payload))
+		t.Logf("inputBytes=%d ok=%v totalAlloc=%d ratio=%.2fx elapsed=%v", len(payload), ok, allocBytes, ratio, elapsed)
+		if !ok || got["CFBundleIdentifier"] != "com.example.large-utf16" || got["CFBundleDisplayName"] != "Large UTF16 \u6d4f\u89c8\u5668" {
+			t.Fatalf("unexpected large UTF-16LE XML parse result: (%+v, %v)", got, ok)
+		}
+		// Streaming UTF-16 decoding avoids full-document pre-allocation and stays
+		// strictly linear in input size (well under 4x input bytes).
+		maxAllowedAlloc := uint64(len(payload)) * 4
+		if allocBytes >= maxAllowedAlloc {
+			t.Fatalf("TotalAlloc = %d bytes (%.2fx input), want < %d bytes (4x input)", allocBytes, ratio, maxAllowedAlloc)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("elapsed = %v, want < 2s", elapsed)
+		}
+	})
+
+	t.Run("utf16_streaming_reader_one_byte_chunks_and_surrogates", func(t *testing.T) {
+		units := []uint16{
+			0x0041,         // 'A' (1-byte UTF-8)
+			0x00F6,         // U+00F6 (2-byte UTF-8)
+			0x4E2D,         // U+4E2D (3-byte UTF-8)
+			0xD83D, 0xDE80, // U+1F680 (4-byte UTF-8 surrogate pair)
+			0xD83D, 0x0042, // lone high surrogate followed by 'B'
+			0xDC00, // lone low surrogate
+			0xD83D, // trailing lone high surrogate
+		}
+		for _, order := range []binary.ByteOrder{binary.BigEndian, binary.LittleEndian} {
+			raw := make([]byte, len(units)*2)
+			for i, u := range units {
+				order.PutUint16(raw[i*2:], u)
+			}
+			r := &utf16ToUTF8Reader{src: raw, order: order}
+			var out []byte
+			var one [1]byte
+			for {
+				n, err := r.Read(one[:])
+				if n > 0 {
+					out = append(out, one[:n]...)
+				}
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					t.Fatalf("unexpected read err: %v", err)
+				}
+			}
+			want := string(utf16.Decode(units))
+			if string(out) != want {
+				t.Fatalf("1-byte streaming decode = %q, want %q", string(out), want)
+			}
+		}
+	})
 }

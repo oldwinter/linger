@@ -96,13 +96,167 @@ func parseDarwinPlistStringMap(data []byte) (map[string]string, bool) {
 	return parseDarwinXMLPlistStringMap(data)
 }
 
+type darwinXMLInputEncoding uint8
+
+const (
+	darwinXMLInputUTF8 darwinXMLInputEncoding = iota
+	darwinXMLInputUTF16BE
+	darwinXMLInputUTF16LE
+)
+
+var errUnsupportedDarwinXMLCharset = errors.New("unsupported darwin plist XML charset")
+
+type utf16ToUTF8Reader struct {
+	src        []byte
+	pos        int
+	order      binary.ByteOrder
+	pending    [utf8.UTFMax]byte
+	pendingIdx int
+	pendingLen int
+}
+
+func (r *utf16ToUTF8Reader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n := 0
+	if r.pendingIdx < r.pendingLen {
+		copied := copy(p, r.pending[r.pendingIdx:r.pendingLen])
+		r.pendingIdx += copied
+		n += copied
+		if r.pendingIdx < r.pendingLen {
+			return n, nil
+		}
+	}
+	for r.pos+2 <= len(r.src) && n < len(p) {
+		u1 := r.order.Uint16(r.src[r.pos : r.pos+2])
+		step := 2
+		var ch rune
+		switch {
+		case u1 < 0xD800 || u1 >= 0xE000:
+			ch = rune(u1)
+		case u1 < 0xDC00 && r.pos+4 <= len(r.src):
+			u2 := r.order.Uint16(r.src[r.pos+2 : r.pos+4])
+			if u2 >= 0xDC00 && u2 < 0xE000 {
+				ch = utf16.DecodeRune(rune(u1), rune(u2))
+				step = 4
+			} else {
+				ch = unicode.ReplacementChar
+			}
+		default:
+			ch = unicode.ReplacementChar
+		}
+		rLen := utf8.RuneLen(ch)
+		if n+rLen <= len(p) {
+			n += utf8.EncodeRune(p[n:], ch)
+			r.pos += step
+			continue
+		}
+		if n > 0 {
+			break
+		}
+		r.pendingLen = utf8.EncodeRune(r.pending[:], ch)
+		r.pendingIdx = copy(p, r.pending[:r.pendingLen])
+		r.pos += step
+		return r.pendingIdx, nil
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return n, nil
+}
+
+func openDarwinXMLReader(data []byte) (io.Reader, darwinXMLInputEncoding, bool) {
+	if len(data) >= 2 && data[0] == 0xFE && data[1] == 0xFF {
+		if (len(data)-2)%2 != 0 {
+			return nil, darwinXMLInputUTF8, false
+		}
+		return &utf16ToUTF8Reader{src: data[2:], order: binary.BigEndian}, darwinXMLInputUTF16BE, true
+	}
+	if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xFE {
+		if (len(data)-2)%2 != 0 {
+			return nil, darwinXMLInputUTF8, false
+		}
+		return &utf16ToUTF8Reader{src: data[2:], order: binary.LittleEndian}, darwinXMLInputUTF16LE, true
+	}
+	return bytes.NewReader(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})), darwinXMLInputUTF8, true
+}
+
+func darwinXMLCharsetReader(inputEncoding darwinXMLInputEncoding) func(charset string, input io.Reader) (io.Reader, error) {
+	return func(charset string, input io.Reader) (io.Reader, error) {
+		switch strings.ToLower(strings.TrimSpace(charset)) {
+		case "utf-16", "utf16":
+			if inputEncoding == darwinXMLInputUTF16BE || inputEncoding == darwinXMLInputUTF16LE {
+				return input, nil
+			}
+		case "utf-16be", "utf16be":
+			if inputEncoding == darwinXMLInputUTF16BE {
+				return input, nil
+			}
+		case "utf-16le", "utf16le":
+			if inputEncoding == darwinXMLInputUTF16LE {
+				return input, nil
+			}
+		case "us-ascii", "ascii":
+			if inputEncoding == darwinXMLInputUTF8 {
+				return input, nil
+			}
+		}
+		return nil, errUnsupportedDarwinXMLCharset
+	}
+}
+
+func classifyDarwinStringsXMLPrefix(data []byte) (maybeXML, definiteXML bool) {
+	reader, _, ok := openDarwinXMLReader(data)
+	if !ok {
+		return false, false
+	}
+	var (
+		scratch   [64]byte
+		prefixBuf [10]byte
+	)
+	prefix := prefixBuf[:0]
+	for len(prefix) < cap(prefix) {
+		n, err := reader.Read(scratch[:])
+		for _, b := range scratch[:n] {
+			if len(prefix) == 0 {
+				if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+					continue
+				}
+				if b != '<' {
+					return false, false
+				}
+			}
+			prefix = append(prefix, b)
+			if len(prefix) == cap(prefix) {
+				break
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	if len(prefix) == 0 || prefix[0] != '<' {
+		return false, false
+	}
+	definite := bytes.HasPrefix(prefix, []byte("<?xml")) ||
+		bytes.HasPrefix(prefix, []byte("<plist")) ||
+		bytes.HasPrefix(prefix, []byte("<!DOCTYPE")) ||
+		bytes.HasPrefix(prefix, []byte("<!--"))
+	return true, definite
+}
+
 func parseDarwinXMLPlistStringMap(data []byte) (map[string]string, bool) {
 	if len(data) == 0 || int64(len(data)) > maxDarwinInfoPlistBytes {
 		return nil, false
 	}
-	trimmed := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
-	dec := xml.NewDecoder(bytes.NewReader(trimmed))
+	reader, inputEncoding, ok := openDarwinXMLReader(data)
+	if !ok {
+		return nil, false
+	}
+	dec := xml.NewDecoder(reader)
 	dec.Strict = true
+	dec.CharsetReader = darwinXMLCharsetReader(inputEncoding)
 
 	var (
 		values       = make(map[string]string, 6)
@@ -565,15 +719,11 @@ func parseDarwinStringsFile(data []byte) map[string]string {
 		}
 		return values
 	}
-	trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
-	if bytes.HasPrefix(trimmed, []byte("<")) {
+	if maybeXML, definiteXML := classifyDarwinStringsXMLPrefix(data); maybeXML {
 		if values, ok := parseDarwinXMLPlistStringMap(data); ok {
 			return values
 		}
-		if bytes.HasPrefix(trimmed, []byte("<?xml")) ||
-			bytes.HasPrefix(trimmed, []byte("<plist")) ||
-			bytes.HasPrefix(trimmed, []byte("<!DOCTYPE")) ||
-			bytes.HasPrefix(trimmed, []byte("<!--")) {
+		if definiteXML {
 			return nil
 		}
 	}
