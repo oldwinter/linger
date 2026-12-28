@@ -286,11 +286,11 @@ func validateWindowsLockParentDescriptor(sd *windows.SECURITY_DESCRIPTOR, user *
 }
 
 // validateWindowsLockFileDescriptor enforces strict current-user ownership,
-// owner-only ACE principals (current user, SYSTEM, or Administrators), and
-// (when requireProtectedDACL is true, as on operation.sqlite per
-// packages/local-installation/src/instance.ts) an explicit SE_DACL_PROTECTED
-// DACL with no inherited ACEs.
-func validateWindowsLockFileDescriptor(sd *windows.SECURITY_DESCRIPTOR, user *windows.SID, requireProtectedDACL bool) bool {
+// an explicit SE_DACL_PROTECTED DACL with no inherited ACEs (matching
+// packages/local-installation/src/instance.ts:400-402), and owner-only ACE
+// principals (current user, SYSTEM, or Administrators) with effective current
+// user access on operation.sqlite.
+func validateWindowsLockFileDescriptor(sd *windows.SECURITY_DESCRIPTOR, user *windows.SID) bool {
 	if sd == nil || user == nil {
 		return false
 	}
@@ -298,11 +298,9 @@ func validateWindowsLockFileDescriptor(sd *windows.SECURITY_DESCRIPTOR, user *wi
 	if err != nil || !isCurrentUserWindowsOwner(owner, user) {
 		return false
 	}
-	if requireProtectedDACL {
-		control, _, err := sd.Control()
-		if err != nil || control&windows.SE_DACL_PROTECTED == 0 {
-			return false
-		}
+	control, _, err := sd.Control()
+	if err != nil || control&windows.SE_DACL_PROTECTED == 0 {
+		return false
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil || dacl == nil {
@@ -314,7 +312,7 @@ func validateWindowsLockFileDescriptor(sd *windows.SECURITY_DESCRIPTOR, user *wi
 		if err := windows.GetAce(dacl, i, &ace); err != nil {
 			return false
 		}
-		if requireProtectedDACL && ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
+		if ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
 			return false
 		}
 		if ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE {
@@ -333,6 +331,57 @@ func validateWindowsLockFileDescriptor(sd *windows.SECURITY_DESCRIPTOR, user *wi
 			ace.Header.AceFlags&windows.INHERIT_ONLY_ACE == 0 &&
 			ace.Mask != 0 {
 			userAllowed = true
+		}
+	}
+	return userAllowed
+}
+
+// validateWindowsLockCompanionDescriptor validates SQLite companion files
+// (-journal, -wal, -shm) created alongside operation.sqlite. It requires exact
+// current-user SID ownership, a non-null DACL, standard Allow/Deny ACE types
+// only, effective current-user access, and zero untrusted write, delete, or
+// ACL-mutation ACEs (effective or inherit-only), while allowing benign
+// inherited read-only ACEs propagated from a trusted parent directory.
+func validateWindowsLockCompanionDescriptor(sd *windows.SECURITY_DESCRIPTOR, user *windows.SID) bool {
+	if sd == nil || user == nil {
+		return false
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || !isCurrentUserWindowsOwner(owner, user) {
+		return false
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		return false
+	}
+	userAllowed := false
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil {
+			return false
+		}
+		if ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE {
+			continue
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return false
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart)) //nolint:gosec // G103: Win32 ACCESS_ALLOWED_ACE stores the SID inline starting at SidStart.
+		if windows.EqualSid(sid, user) {
+			if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE == 0 && ace.Mask != 0 {
+				userAllowed = true
+			}
+			continue
+		}
+		if sid.IsWellKnown(windows.WinLocalSystemSid) ||
+			sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+			continue
+		}
+		if ace.Header.AceFlags&windows.INHERITED_ACE == 0 {
+			return false
+		}
+		if uint32(ace.Mask)&windowsWriteAccessMask != 0 {
+			return false
 		}
 	}
 	return userAllowed
@@ -404,7 +453,7 @@ func validateOptionalWindowsCompanionFile(companionPath string, user *windows.SI
 	if err != nil {
 		return false
 	}
-	return validateWindowsLockFileDescriptor(sd, user, false)
+	return validateWindowsLockCompanionDescriptor(sd, user)
 }
 
 // pinTrustedInstallerLock pins every ancestor directory from the volume root
@@ -463,7 +512,7 @@ func pinTrustedInstallerLock(lockDir, dbPath string) (func(), bool) {
 		windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
 	)
-	if err != nil || !validateWindowsLockFileDescriptor(fileSD, user, true) {
+	if err != nil || !validateWindowsLockFileDescriptor(fileSD, user) {
 		closeWindowsHandlesReverse(handles)
 		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "untrusted_file")
 		return nil, false

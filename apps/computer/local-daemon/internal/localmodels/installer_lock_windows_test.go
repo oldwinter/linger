@@ -67,6 +67,47 @@ func protectTestInstallerLockFile(t *testing.T, lockPath string) {
 	setWindowsLockSDDL(t, lockPath, "D:P(A;;FA;;;"+userSID.String()+")(A;;FA;;;SY)", true)
 }
 
+// holdEmptyInstallerLockForTest mirrors packages/local-installation/src/instance.ts:398-402
+// by opening an empty operation.sqlite (no pre-created table), protecting
+// operation.sqlite with a protected owner + SYSTEM DACL, and holding BEGIN
+// EXCLUSIVE so SQLite creates a real operation.sqlite-journal inheriting the
+// parent directory's DACL.
+func holdEmptyInstallerLockForTest(t *testing.T, path string) func() {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(context.Background(), "PRAGMA busy_timeout=0"); err != nil {
+		_ = conn.Close()
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	protectTestInstallerLockFile(t, path)
+	if _, err := conn.ExecContext(context.Background(), "BEGIN EXCLUSIVE"); err != nil {
+		_ = conn.Close()
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
+		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		_ = conn.Close()
+		_ = db.Close()
+	}
+	t.Cleanup(release)
+	return release
+}
+
 func holdUnprotectedInstallerLockForTest(t *testing.T, path string) func() {
 	t.Helper()
 	db, err := sql.Open("sqlite", path)
@@ -374,27 +415,63 @@ func TestWindowsInstallerLockRejectsUntrustedACLs(t *testing.T) {
 		}
 	})
 
-	t.Run("companion_journal_everyone_full_control", func(t *testing.T) {
-		lockDir := filepath.Join(t.TempDir(), "lockdir")
-		if err := privatefs.EnsureDir(lockDir); err != nil {
-			t.Fatal(err)
-		}
-		lockPath := filepath.Join(lockDir, "operation.sqlite")
-		holdInstallerLock(t, lockPath)
-		journalPath := lockPath + "-journal"
-		if err := os.WriteFile(journalPath, []byte("untrusted"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		setWindowsLockSDDL(t, journalPath, "D:P(A;;FA;;;WD)", true)
+	t.Run("companion_journal_untrusted_write_and_hardlink", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			sddl string
+		}{
+			{"everyone_full_control", "D:P(A;;FA;;;WD)"},
+			{"users_write", "D:P(A;;FA;;;" + user + ")(A;;FA;;;SY)(A;;FW;;;BU)"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				lockDir := filepath.Join(t.TempDir(), "lockdir")
+				if err := privatefs.EnsureDir(lockDir); err != nil {
+					t.Fatal(err)
+				}
+				lockPath := filepath.Join(lockDir, "operation.sqlite")
+				holdInstallerLock(t, lockPath)
+				journalPath := lockPath + "-journal"
+				if err := os.WriteFile(journalPath, []byte("untrusted"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				setWindowsLockSDDL(t, journalPath, tc.sddl, true)
 
-		parentInfo := mustLstatForLockTest(t, lockDir)
-		lockInfo := mustLstatForLockTest(t, lockPath)
-		if hasTrustedLockFilePermissions(lockDir, parentInfo, lockPath, lockInfo) {
-			t.Fatal("hasTrustedLockFilePermissions accepted world-writable -journal companion")
+				parentInfo := mustLstatForLockTest(t, lockDir)
+				lockInfo := mustLstatForLockTest(t, lockPath)
+				if hasTrustedLockFilePermissions(lockDir, parentInfo, lockPath, lockInfo) {
+					t.Fatalf("hasTrustedLockFilePermissions accepted -journal with %s", tc.name)
+				}
+				if installerLockFileBusy(context.Background(), lockPath) {
+					t.Fatalf("installerLockFileBusy accepted -journal with %s", tc.name)
+				}
+			})
 		}
-		if installerLockFileBusy(context.Background(), lockPath) {
-			t.Fatal("installerLockFileBusy accepted world-writable -journal companion")
-		}
+
+		t.Run("hard_linked_journal", func(t *testing.T) {
+			root := t.TempDir()
+			lockDir := filepath.Join(root, "lockdir")
+			if err := privatefs.EnsureDir(lockDir); err != nil {
+				t.Fatal(err)
+			}
+			lockPath := filepath.Join(lockDir, "operation.sqlite")
+			holdInstallerLock(t, lockPath)
+			outside := filepath.Join(root, "outside.journal")
+			if err := privatefs.WriteFile(outside, []byte("journal"), true); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(outside, lockPath+"-journal"); err != nil {
+				t.Fatal(err)
+			}
+
+			parentInfo := mustLstatForLockTest(t, lockDir)
+			lockInfo := mustLstatForLockTest(t, lockPath)
+			if hasTrustedLockFilePermissions(lockDir, parentInfo, lockPath, lockInfo) {
+				t.Fatal("hasTrustedLockFilePermissions accepted hard-linked -journal companion")
+			}
+			if installerLockFileBusy(context.Background(), lockPath) {
+				t.Fatal("installerLockFileBusy accepted hard-linked -journal companion")
+			}
+		})
 	})
 
 	t.Run("companion_wal_hard_linked", func(t *testing.T) {
@@ -528,8 +605,11 @@ func TestWindowsInstallerLockOwnerAndDescriptorRules(t *testing.T) {
 			if got := isCurrentUserWindowsOwner(owner, userSID); got != tc.want {
 				t.Fatalf("isCurrentUserWindowsOwner(%s) = %v, want %v", owner.String(), got, tc.want)
 			}
-			if got := validateWindowsLockFileDescriptor(sd, userSID, true); got != tc.want {
+			if got := validateWindowsLockFileDescriptor(sd, userSID); got != tc.want {
 				t.Fatalf("validateWindowsLockFileDescriptor(%s) = %v, want %v", tc.sddl, got, tc.want)
+			}
+			if got := validateWindowsLockCompanionDescriptor(sd, userSID); got != tc.want {
+				t.Fatalf("validateWindowsLockCompanionDescriptor(%s) = %v, want %v", tc.sddl, got, tc.want)
 			}
 			if got := validateWindowsLockParentDescriptor(sd, userSID); got != tc.want {
 				t.Fatalf("validateWindowsLockParentDescriptor(%s) = %v, want %v", tc.sddl, got, tc.want)
@@ -572,22 +652,20 @@ func TestWindowsInstallerLockOwnerAndDescriptorRules(t *testing.T) {
 	}
 
 	fileCases := []struct {
-		name             string
-		sddl             string
-		requireProtected bool
-		want             bool
+		name string
+		sddl string
+		want bool
 	}{
-		{"protected_user_sy", "O:" + user + "D:P(A;;FA;;;" + user + ")(A;;FA;;;SY)", true, true},
-		{"protected_user_sy_ba", "O:" + user + "D:P(A;;FA;;;" + user + ")(A;;FA;;;SY)(A;;FA;;;BA)", true, true},
-		{"unprotected_rejected_for_operation_sqlite", "O:" + user + "D:(A;;FA;;;" + user + ")(A;;FA;;;SY)", true, false},
-		{"unprotected_allowed_for_companion", "O:" + user + "D:(A;ID;FA;;;" + user + ")(A;ID;FA;;;SY)", false, true},
-		{"inherited_ace_in_protected_dacl_rejected", "O:" + user + "D:P(A;ID;FA;;;" + user + ")(A;;FA;;;SY)", true, false},
-		{"empty_protected_dacl_missing_user", "O:" + user + "D:P", true, false},
-		{"protected_system_only_missing_user", "O:" + user + "D:P(A;;FA;;;SY)", true, false},
-		{"protected_everyone_read_rejected", "O:" + user + "D:P(A;;FA;;;" + user + ")(A;;FA;;;SY)(A;;FR;;;WD)", true, false},
-		{"protected_callback_ace_rejected", "O:" + user + "D:P(A;;FA;;;" + user + ")(XA;;FA;;;" + user + ";(Exists LingerCheck))", true, false},
-		{"administrators_owner_rejected", "O:BAD:P(A;;FA;;;" + user + ")(A;;FA;;;SY)", true, false},
-		{"null_dacl_rejected", "O:" + user, true, false},
+		{"protected_user_sy", "O:" + user + "D:P(A;;FA;;;" + user + ")(A;;FA;;;SY)", true},
+		{"protected_user_sy_ba", "O:" + user + "D:P(A;;FA;;;" + user + ")(A;;FA;;;SY)(A;;FA;;;BA)", true},
+		{"unprotected_rejected_for_operation_sqlite", "O:" + user + "D:(A;;FA;;;" + user + ")(A;;FA;;;SY)", false},
+		{"inherited_ace_in_protected_dacl_rejected", "O:" + user + "D:P(A;ID;FA;;;" + user + ")(A;;FA;;;SY)", false},
+		{"empty_protected_dacl_missing_user", "O:" + user + "D:P", false},
+		{"protected_system_only_missing_user", "O:" + user + "D:P(A;;FA;;;SY)", false},
+		{"protected_everyone_read_rejected", "O:" + user + "D:P(A;;FA;;;" + user + ")(A;;FA;;;SY)(A;;FR;;;WD)", false},
+		{"protected_callback_ace_rejected", "O:" + user + "D:P(A;;FA;;;" + user + ")(XA;;FA;;;" + user + ";(Exists LingerCheck))", false},
+		{"administrators_owner_rejected", "O:BAD:P(A;;FA;;;" + user + ")(A;;FA;;;SY)", false},
+		{"null_dacl_rejected", "O:" + user, false},
 	}
 	for _, tc := range fileCases {
 		t.Run("file_sd_"+tc.name, func(t *testing.T) {
@@ -595,13 +673,48 @@ func TestWindowsInstallerLockOwnerAndDescriptorRules(t *testing.T) {
 			if sdErr != nil {
 				t.Fatalf("parse SDDL %q: %v", tc.sddl, sdErr)
 			}
-			if got := validateWindowsLockFileDescriptor(sd, userSID, tc.requireProtected); got != tc.want {
-				t.Fatalf("validateWindowsLockFileDescriptor(%s, requireProtected=%v) = %v, want %v", tc.sddl, tc.requireProtected, got, tc.want)
+			if got := validateWindowsLockFileDescriptor(sd, userSID); got != tc.want {
+				t.Fatalf("validateWindowsLockFileDescriptor(%s) = %v, want %v", tc.sddl, got, tc.want)
 			}
 		})
 	}
-	if validateWindowsLockFileDescriptor(nil, userSID, true) {
+	if validateWindowsLockFileDescriptor(nil, userSID) {
 		t.Fatal("validateWindowsLockFileDescriptor accepted nil descriptor")
+	}
+
+	companionCases := []struct {
+		name string
+		sddl string
+		want bool
+	}{
+		{"inherited_user_sy_ba", "O:" + user + "D:(A;ID;FA;;;" + user + ")(A;ID;FA;;;SY)(A;ID;FA;;;BA)", true},
+		{"inherited_users_read_allowed", "O:" + user + "D:(A;ID;FA;;;" + user + ")(A;ID;FA;;;SY)(A;ID;FR;;;BU)", true},
+		{"inherited_au_read_exec_allowed", "O:" + user + "D:(A;ID;FA;;;" + user + ")(A;ID;FA;;;SY)(A;ID;0x1200a9;;;AU)", true},
+		{"explicit_users_read_rejected", "O:" + user + "D:(A;;FA;;;" + user + ")(A;;FA;;;SY)(A;;FR;;;BU)", false},
+		{"inherited_users_write_rejected", "O:" + user + "D:(A;ID;FA;;;" + user + ")(A;ID;FA;;;SY)(A;ID;FW;;;BU)", false},
+		{"explicit_users_write_rejected", "O:" + user + "D:P(A;;FA;;;" + user + ")(A;;FA;;;SY)(A;;FW;;;BU)", false},
+		{"everyone_full_control_rejected", "O:" + user + "D:P(A;;FA;;;WD)", false},
+		{"inherited_foreign_write_dac_rejected", "O:" + user + "D:(A;ID;FA;;;" + user + ")(A;ID;0x00040000;;;S-1-5-21-1-2-3-4)", false},
+		{"inherit_only_users_write_rejected", "O:" + user + "D:(A;ID;FA;;;" + user + ")(A;OICIIOID;FW;;;BU)", false},
+		{"callback_ace_rejected", "O:" + user + "D:(A;ID;FA;;;" + user + ")(XA;ID;FA;;;" + user + ";(Exists LingerCheck))", false},
+		{"administrators_owner_rejected", "O:BAD:(A;ID;FA;;;" + user + ")(A;ID;FA;;;SY)", false},
+		{"foreign_owner_rejected", "O:S-1-5-21-1-2-3-4D:(A;ID;FA;;;" + user + ")(A;ID;FA;;;SY)", false},
+		{"missing_user_ace_rejected", "O:" + user + "D:(A;ID;FA;;;SY)(A;ID;FR;;;BU)", false},
+		{"null_dacl_rejected", "O:" + user, false},
+	}
+	for _, tc := range companionCases {
+		t.Run("companion_sd_"+tc.name, func(t *testing.T) {
+			sd, sdErr := windows.SecurityDescriptorFromString(tc.sddl)
+			if sdErr != nil {
+				t.Fatalf("parse SDDL %q: %v", tc.sddl, sdErr)
+			}
+			if got := validateWindowsLockCompanionDescriptor(sd, userSID); got != tc.want {
+				t.Fatalf("validateWindowsLockCompanionDescriptor(%s) = %v, want %v", tc.sddl, got, tc.want)
+			}
+		})
+	}
+	if validateWindowsLockCompanionDescriptor(nil, userSID) {
+		t.Fatal("validateWindowsLockCompanionDescriptor accepted nil descriptor")
 	}
 
 	t.Run("on_disk_administrators_owner_rejected_when_assignable", func(t *testing.T) {
@@ -633,6 +746,22 @@ func TestWindowsInstallerLockOwnerAndDescriptorRules(t *testing.T) {
 		}
 		if installerLockFileBusy(context.Background(), lockPath) {
 			t.Fatal("installerLockFileBusy accepted Administrators-owned operation.sqlite")
+		}
+
+		// Also verify Administrators-owned -journal companion is rejected on disk.
+		ensureWindowsOwnerForTest(t, lockPath, userSID)
+		journalPath := lockPath + "-journal"
+		if err := os.WriteFile(journalPath, []byte("journal"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := windows.SetNamedSecurityInfo(journalPath, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, adminSID, nil, nil, nil); err != nil {
+			t.Fatalf("SetNamedSecurityInfo owner(%s): %v", journalPath, err)
+		}
+		t.Cleanup(func() {
+			_ = windows.SetNamedSecurityInfo(journalPath, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, userSID, nil, nil, nil)
+		})
+		if installerLockFileBusy(context.Background(), lockPath) {
+			t.Fatal("installerLockFileBusy accepted Administrators-owned -journal companion")
 		}
 	})
 }
@@ -802,5 +931,42 @@ func TestWindowsInstallerLockAcceptsLegitimatePrivateAndInheritedLock(t *testing
 			t.Fatal("installerLockFileBusy = false while legitimate lock is held, want true")
 		}
 		release()
+	})
+
+	t.Run("empty_db_begin_exclusive_journal_inherits_users_read_ace", func(t *testing.T) {
+		lockDir := filepath.Join(t.TempDir(), "empty-db-users-read-parent")
+		if err := privatefs.EnsureDir(lockDir); err != nil {
+			t.Fatal(err)
+		}
+		setWindowsLockSDDL(t, lockDir, "D:P(A;OICI;FA;;;"+user+")(A;OICI;FA;;;SY)(A;OICI;FR;;;BU)", true)
+
+		lockPath := filepath.Join(lockDir, "operation.sqlite")
+		release := holdEmptyInstallerLockForTest(t, lockPath)
+
+		journalPath := lockPath + "-journal"
+		journalInfo, statErr := os.Lstat(journalPath)
+		if statErr != nil {
+			t.Fatalf("expected SQLite to create %s on empty-DB BEGIN EXCLUSIVE: %v", journalPath, statErr)
+		}
+		if journalInfo.Size() == 0 {
+			t.Fatalf("expected non-empty %s while BEGIN EXCLUSIVE is held", journalPath)
+		}
+		ensureWindowsOwnerForTest(t, journalPath, userSID)
+		if mustDACLProtectedForLockTest(t, journalPath) {
+			t.Fatal("precondition: expected auto-created -journal to inherit parent DACL without SE_DACL_PROTECTED")
+		}
+
+		parentInfo := mustLstatForLockTest(t, lockDir)
+		lockInfo := mustLstatForLockTest(t, lockPath)
+		if !hasTrustedLockFilePermissions(lockDir, parentInfo, lockPath, lockInfo) {
+			t.Fatal("hasTrustedLockFilePermissions rejected empty-DB lock with inherited Users:Read -journal")
+		}
+		if !installerLockFileBusy(context.Background(), lockPath) {
+			t.Fatal("installerLockFileBusy = false while empty-DB BEGIN EXCLUSIVE and inherited Users:Read -journal are held, want true")
+		}
+		release()
+		if installerLockFileBusy(context.Background(), lockPath) {
+			t.Fatal("installerLockFileBusy = true after empty-DB lock rollback/close, want false")
+		}
 	})
 }
