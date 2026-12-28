@@ -65,6 +65,35 @@ func TestClaudeResidentSandboxCleanupLeaseRetentionAcrossParkedTurns(t *testing.
 		}
 	}
 
+	awaitProcessDrained := func(t *testing.T, proc *claudeProcess) {
+		t.Helper()
+		if proc == nil {
+			return
+		}
+		proc.mu.Lock()
+		ownerDone := proc.ownerDone
+		readerActive := proc.readerActive
+		proc.mu.Unlock()
+		waitCh := func(label string, ch <-chan struct{}) {
+			if ch == nil {
+				return
+			}
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for Claude process %s to drain", label)
+			}
+		}
+		waitCh("releaseDone", proc.releaseDone)
+		if readerActive {
+			waitCh("readerDone", proc.readerDone)
+			waitCh("watcherDone", proc.watcherDone)
+		}
+		waitCh("leaderDone", proc.leaderDone)
+		waitCh("stderrDone", proc.stderrDone)
+		waitCh("ownerDone", ownerDone)
+	}
+
 	t.Run("parked_turn_retains_lease_across_adoption_and_releases_once_on_retire", func(t *testing.T) {
 		withResidentCap(t, claudeResidents, 2)
 		t.Cleanup(func() { _, _ = StopAllParkedResidents() })
@@ -118,9 +147,14 @@ func TestClaudeResidentSandboxCleanupLeaseRetentionAcrossParkedTurns(t *testing.
 		}
 
 		// Retire parked resident -> cleanup must execute exactly once.
+		parkedProc, _, ok := residentEntryOf(claudeResidents, filepath.Join(rootDir, "sessions"))
+		if !ok || parkedProc == nil {
+			t.Fatal("expected parked Claude resident entry before retire")
+		}
 		if err := StopParkedClaudeResidentForCredentials(filepath.Join(rootDir, "sessions")); err != nil {
 			t.Fatalf("StopParkedClaudeResidentForCredentials: %v", err)
 		}
+		awaitProcessDrained(t, parkedProc)
 		if got := cleanupCalls.Load(); got != 1 {
 			t.Fatalf("cleanupCalls after resident retire = %d, want 1", got)
 		}
@@ -173,9 +207,14 @@ func TestClaudeResidentSandboxCleanupLeaseRetentionAcrossParkedTurns(t *testing.
 			t.Fatalf("after adopted Turn 1: apply=%d cleanup=%d, want 1/0", applyCalls.Load(), cleanupCalls.Load())
 		}
 
+		parkedProc, _, ok := residentEntryOf(claudeResidents, filepath.Join(rootDir, "sessions"))
+		if !ok || parkedProc == nil {
+			t.Fatal("expected parked prestarted Claude resident entry before retire")
+		}
 		if _, err := StopAllParkedResidents(); err != nil {
 			t.Fatalf("StopAllParkedResidents: %v", err)
 		}
+		awaitProcessDrained(t, parkedProc)
 		if got := cleanupCalls.Load(); got != 1 {
 			t.Fatalf("cleanupCalls after prestarted resident retire = %d, want 1", got)
 		}
@@ -270,16 +309,7 @@ func (g *controllableClaudeGroup) release() {
 }
 
 func TestClaudeDetachedReaperReleasesSandboxCleanupsOnLateExitKeyedAndKeyless(t *testing.T) {
-	prevKillWait := claudeKillWait
-	prevGrace := claudeTerminationGrace
-	prevPipeWait := claudePipeWait
-	claudeKillWait = 20 * time.Millisecond
-	claudeTerminationGrace = 20 * time.Millisecond
-	claudePipeWait = 20 * time.Millisecond
 	t.Cleanup(func() {
-		claudeKillWait = prevKillWait
-		claudeTerminationGrace = prevGrace
-		claudePipeWait = prevPipeWait
 		_, _ = StopAllParkedResidents()
 	})
 
@@ -302,6 +332,9 @@ func TestClaudeDetachedReaperReleasesSandboxCleanupsOnLateExitKeyedAndKeyless(t 
 			t.Cleanup(func() { group.allowEmpty.Store(true) })
 
 			proc := claudeNewProcess(group, claudeQuietLogger())
+			proc.killWait = 20 * time.Millisecond
+			proc.grace = 20 * time.Millisecond
+			proc.pipeWait = 20 * time.Millisecond
 			proc.shape = &claudeShape{}
 			sessionRoot := ""
 			if tc.keyed {
@@ -411,22 +444,13 @@ func TestClaudeDetachedReaperReleasesSandboxCleanupsOnLateExitKeyedAndKeyless(t 
 }
 
 func TestClaudeConcurrentStopWaitsForInFlightSandboxCleanup(t *testing.T) {
-	prevKillWait := claudeKillWait
-	prevGrace := claudeTerminationGrace
-	prevPipeWait := claudePipeWait
-	claudeKillWait = 50 * time.Millisecond
-	claudeTerminationGrace = 50 * time.Millisecond
-	claudePipeWait = 50 * time.Millisecond
-	t.Cleanup(func() {
-		claudeKillWait = prevKillWait
-		claudeTerminationGrace = prevGrace
-		claudePipeWait = prevPipeWait
-	})
-
 	t.Run("two_concurrent_stops_wait_for_blocking_cleanup", func(t *testing.T) {
 		group := &controllableClaudeGroup{}
 		group.allowEmpty.Store(true)
 		proc := claudeNewProcess(group, claudeQuietLogger())
+		proc.killWait = 50 * time.Millisecond
+		proc.grace = 50 * time.Millisecond
+		proc.pipeWait = 50 * time.Millisecond
 
 		cleanupEntered := make(chan struct{})
 		releaseCleanup := make(chan struct{})
@@ -492,6 +516,9 @@ func TestClaudeConcurrentStopWaitsForInFlightSandboxCleanup(t *testing.T) {
 		group := &controllableClaudeGroup{}
 		group.allowEmpty.Store(true)
 		proc := claudeNewProcess(group, claudeQuietLogger())
+		proc.killWait = 50 * time.Millisecond
+		proc.grace = 50 * time.Millisecond
+		proc.pipeWait = 50 * time.Millisecond
 
 		outR, outW := io.Pipe()
 		inR, inW := io.Pipe()

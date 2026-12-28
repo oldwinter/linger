@@ -70,11 +70,12 @@ type claudeProcess struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// grace and killWait are the lifetime limits read once at creation.
-	// Teardown goroutines can outlive the Run that started them, so they
-	// never read the package variables, which tests restore afterwards.
+	// grace, killWait, and pipeWait are the lifetime limits read once at
+	// creation. Teardown goroutines can outlive the Run that started them, so
+	// they never read the package variables, which tests restore afterwards.
 	grace    time.Duration
 	killWait time.Duration
+	pipeWait time.Duration
 
 	writeSlot   chan struct{}
 	stdinOnce   sync.Once
@@ -95,6 +96,7 @@ type claudeProcess struct {
 	// (--session-id) rather than a resume.
 	prestartCreated bool
 	owned           bool
+	ownerDone       chan struct{}
 	stopping        bool
 	ended           bool
 	groupConfirmed  bool
@@ -114,7 +116,7 @@ func claudeNewProcess(group claudeGroup, logger *slog.Logger) *claudeProcess {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &claudeProcess{
 		group: group, ctx: ctx, cancel: cancel, lastLogger: logger,
-		grace: claudeTerminationGrace, killWait: claudeKillWait,
+		grace: claudeTerminationGrace, killWait: claudeKillWait, pipeWait: claudePipeWait,
 		writeSlot:   make(chan struct{}, 1),
 		streamEnded: make(chan struct{}),
 		leaderDone:  make(chan struct{}),
@@ -153,11 +155,20 @@ func (p *claudeProcess) logger() *slog.Logger {
 	return p.lastLogger
 }
 
+func (p *claudeProcess) pipeWaitLimit() time.Duration {
+	if p.pipeWait > 0 {
+		return p.pipeWait
+	}
+	return claudePipeWait
+}
+
 // startOwned wires a launched command into the process: it reaps the leader
 // and drains stderr at once. The stdout reader starts with startReader.
 func (p *claudeProcess) startOwned(cmd *exec.Cmd) {
+	ownerDone := make(chan struct{})
 	p.mu.Lock()
 	p.owned = true
+	p.ownerDone = ownerDone
 	p.mu.Unlock()
 	if p.pid <= 0 && cmd.Process != nil {
 		p.pid = cmd.Process.Pid
@@ -167,6 +178,7 @@ func (p *claudeProcess) startOwned(cmd *exec.Cmd) {
 		close(p.stderrDone)
 	}()
 	go func() {
+		defer close(ownerDone)
 		err := process.Wait(cmd)
 		p.mu.Lock()
 		p.waitErr, p.state = err, cmd.ProcessState
@@ -174,7 +186,7 @@ func (p *claudeProcess) startOwned(cmd *exec.Cmd) {
 		close(p.leaderDone)
 		// Descendants may still hold the output pipes. Give them the pipe
 		// wait, then stop reading so the tree cleanup can run.
-		deadline := time.NewTimer(claudePipeWait)
+		deadline := time.NewTimer(p.pipeWaitLimit())
 		defer deadline.Stop()
 		select {
 		case <-p.streamEnded:
@@ -389,7 +401,7 @@ func (p *claudeProcess) closeEventStream(readErr error) {
 	<-p.watcherDone
 	select {
 	case <-p.stderrDone:
-	case <-time.After(claudePipeWait):
+	case <-time.After(p.pipeWaitLimit()):
 	}
 	confirmed := exited && p.group.waitEmpty(0)
 	if !confirmed {
@@ -443,7 +455,7 @@ func (p *claudeProcess) watch() {
 	}
 	select {
 	case <-p.streamEnded:
-	case <-time.After(claudePipeWait):
+	case <-time.After(p.pipeWaitLimit()):
 		p.closeStdout()
 	}
 }
