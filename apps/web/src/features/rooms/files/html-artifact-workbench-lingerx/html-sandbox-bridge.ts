@@ -3,8 +3,78 @@ export const HTML_WORKBENCH_MAX_ERRORS = 50;
 export const HTML_WORKBENCH_MAX_PINS = 30;
 export const HTML_WORKBENCH_BRIDGE_CHANNEL = "lingerx-html-workbench-v1";
 
-export const HTML_WORKBENCH_SANDBOX_CSP =
-  "default-src 'none'; script-src 'unsafe-inline' blob: data:; style-src 'unsafe-inline' blob: data:; img-src data: blob: https: http:; font-src data: blob:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'self' http: https:; form-action 'none';";
+function isSafeLocalPreviewOrigin(parsed: URL): boolean {
+  if (parsed.protocol !== "http:") return false;
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "[::1]" ||
+    host === "::1"
+  ) {
+    return true;
+  }
+  if (
+    typeof window !== "undefined" &&
+    window.location?.protocol === "http:" &&
+    window.location.origin === parsed.origin
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function parseSafeBaseUrl(rawHref: string | undefined): URL | null {
+  if (!rawHref) return null;
+  const trimmed = rawHref.trim();
+  if (!trimmed || hasControlChars(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || isSafeLocalPreviewOrigin(parsed)) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeCspOriginToken(origin: string): string | null {
+  if (!origin || origin === "null") return null;
+  if (!/^https?:\/\/[^;\s,]+$/u.test(origin)) return null;
+  return origin;
+}
+
+/**
+ * Builds the sandboxed HTML preview CSP aligned with TeamHub's document preview
+ * policy while strictly preserving zero-egress `connect-src 'none'`,
+ * `frame-src 'none'`, `object-src 'none'`, and `form-action 'none'` and
+ * disallowing wildcard plaintext `http:`.
+ */
+export function buildWorkbenchSandboxCsp(baseHref?: string): string {
+  const safeUrl = parseSafeBaseUrl(baseHref);
+  const safeOrigin = safeUrl ? sanitizeCspOriginToken(safeUrl.origin) : null;
+  const localHttpPrefix =
+    safeUrl && safeUrl.protocol === "http:" && safeOrigin
+      ? `${safeOrigin} `
+      : "";
+  const baseUriValue = safeOrigin ?? "'none'";
+  return `${[
+    "default-src 'none'",
+    `script-src 'unsafe-inline' ${localHttpPrefix}https: data: blob:`,
+    `style-src 'unsafe-inline' ${localHttpPrefix}https: data: blob:`,
+    `img-src ${localHttpPrefix}data: blob: https:`,
+    `font-src ${localHttpPrefix}data: blob: https:`,
+    `media-src ${localHttpPrefix}data: blob: https:`,
+    "connect-src 'none'",
+    "frame-src 'none'",
+    "object-src 'none'",
+    `base-uri ${baseUriValue}`,
+    "form-action 'none'",
+  ].join("; ")};`;
+}
+
+export const HTML_WORKBENCH_SANDBOX_CSP = buildWorkbenchSandboxCsp();
 
 export type WorkbenchInteractionMode = "view" | "annotate";
 
@@ -158,41 +228,349 @@ function escapeHtmlAttribute(value: string): string {
     .replace(/>/gu, "&gt;");
 }
 
-function resolveSafeBaseHref(rawHref: string | undefined): string | null {
-  if (!rawHref) return null;
-  const trimmed = rawHref.trim();
-  if (!trimmed || hasControlChars(trimmed)) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return null;
-    }
-    return parsed.href;
-  } catch {
-    return null;
-  }
+const RAW_TEXT_ELEMENTS = new Set([
+  "iframe",
+  "noembed",
+  "noframes",
+  "noscript",
+  "plaintext",
+  "script",
+  "style",
+  "textarea",
+  "title",
+  "xmp",
+]);
+
+function isAsciiWhitespace(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0c ||
+    code === 0x0d
+  );
 }
 
-function stripLeadingHtmlComments(input: string): number {
-  let index = 0;
-  while (index < input.length) {
-    while (index < input.length && /\s/u.test(input[index]!)) {
-      index += 1;
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+function isTagNameTerminator(code: number): boolean {
+  return isAsciiWhitespace(code) || code === 0x2f || code === 0x3e;
+}
+
+/**
+ * Linear-time HTML5 comment scanner starting at `<!--`. Handles abrupt closings
+ * (`<!-->`, `<!--->`), `-->`, `--!>`, and unclosed comments to EOF.
+ */
+function scanHtmlCommentEnd(html: string, index: number): number {
+  const len = html.length;
+  const bodyStart = index + 4;
+  if (bodyStart >= len) return len;
+  if (html.charCodeAt(bodyStart) === 0x3e) return bodyStart + 1;
+  if (
+    bodyStart + 1 < len &&
+    html.charCodeAt(bodyStart) === 0x2d &&
+    html.charCodeAt(bodyStart + 1) === 0x3e
+  ) {
+    return bodyStart + 2;
+  }
+  for (let i = bodyStart; i < len; i += 1) {
+    if (
+      html.charCodeAt(i) === 0x2d &&
+      i + 1 < len &&
+      html.charCodeAt(i + 1) === 0x2d
+    ) {
+      if (i + 2 < len && html.charCodeAt(i + 2) === 0x3e) return i + 3;
+      if (
+        i + 3 < len &&
+        html.charCodeAt(i + 2) === 0x21 &&
+        html.charCodeAt(i + 3) === 0x3e
+      ) {
+        return i + 4;
+      }
     }
-    if (input.startsWith("<!--", index)) {
-      const close = input.indexOf("-->", index + 4);
-      if (close === -1) return input.length;
-      index = close + 3;
+  }
+  return len;
+}
+
+/**
+ * Linear-time start-tag end scanner respecting single- and double-quoted
+ * attribute values so `>` inside quotes never prematurely terminates a tag.
+ */
+function scanStartTagEnd(html: string, startAfterName: number): number {
+  const len = html.length;
+  let i = startAfterName;
+  // 0: before-attr-name, 1: attr-name, 2: after-attr-name,
+  // 3: before-attr-value, 4: unquoted-attr-value
+  let state = 0;
+
+  while (i < len) {
+    const code = html.charCodeAt(i);
+    if (state === 0) {
+      if (code === 0x3e) return i + 1;
+      if (isAsciiWhitespace(code) || code === 0x2f) {
+        i += 1;
+        continue;
+      }
+      state = 1;
+      i += 1;
       continue;
     }
+    if (state === 1) {
+      if (code === 0x3e) return i + 1;
+      if (code === 0x3d) {
+        state = 3;
+      } else if (isAsciiWhitespace(code)) {
+        state = 2;
+      } else if (code === 0x2f) {
+        state = 0;
+      }
+      i += 1;
+      continue;
+    }
+    if (state === 2) {
+      if (code === 0x3e) return i + 1;
+      if (isAsciiWhitespace(code)) {
+        i += 1;
+        continue;
+      }
+      if (code === 0x3d) {
+        state = 3;
+        i += 1;
+        continue;
+      }
+      if (code === 0x2f) {
+        state = 0;
+        i += 1;
+        continue;
+      }
+      state = 1;
+      i += 1;
+      continue;
+    }
+    if (state === 3) {
+      if (isAsciiWhitespace(code)) {
+        i += 1;
+        continue;
+      }
+      if (code === 0x3e) return i + 1;
+      if (code === 0x22 || code === 0x27) {
+        const closeQuote = html.indexOf(String.fromCharCode(code), i + 1);
+        if (closeQuote === -1) return -1;
+        i = closeQuote + 1;
+        state = 0;
+        continue;
+      }
+      state = 4;
+      i += 1;
+      continue;
+    }
+    if (code === 0x3e) return i + 1;
+    if (isAsciiWhitespace(code)) {
+      state = 0;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * Linear-time raw-text / RCDATA element body scanner up to the matching end
+ * tag (or EOF if unclosed). Tracks HTML5 script escaped / double-escaped state.
+ */
+function scanRawTextElementEnd(
+  html: string,
+  bodyStart: number,
+  lowerTagName: string,
+): number {
+  const len = html.length;
+  if (lowerTagName === "plaintext") return len;
+
+  const tagLen = lowerTagName.length;
+  const isScript = lowerTagName === "script";
+  let scriptEscaped = false;
+  let scriptDoubleEscaped = false;
+  let i = bodyStart;
+
+  while (i < len) {
+    if (isScript) {
+      if (!scriptEscaped && html.startsWith("<!--", i)) {
+        scriptEscaped = true;
+        i += 4;
+        continue;
+      }
+      if (scriptEscaped && html.startsWith("-->", i)) {
+        scriptEscaped = false;
+        scriptDoubleEscaped = false;
+        i += 3;
+        continue;
+      }
+      if (
+        scriptEscaped &&
+        !scriptDoubleEscaped &&
+        html.charCodeAt(i) === 0x3c &&
+        i + 1 + tagLen < len &&
+        html.slice(i + 1, i + 1 + tagLen).toLowerCase() === "script" &&
+        isTagNameTerminator(html.charCodeAt(i + 1 + tagLen))
+      ) {
+        scriptDoubleEscaped = true;
+        i += 1 + tagLen;
+        continue;
+      }
+    }
+
+    if (
+      html.charCodeAt(i) === 0x3c &&
+      i + 1 < len &&
+      html.charCodeAt(i + 1) === 0x2f &&
+      i + 2 + tagLen <= len &&
+      html.slice(i + 2, i + 2 + tagLen).toLowerCase() === lowerTagName
+    ) {
+      const afterName = i + 2 + tagLen;
+      if (afterName < len && isTagNameTerminator(html.charCodeAt(afterName))) {
+        if (isScript && scriptDoubleEscaped) {
+          scriptDoubleEscaped = false;
+          i = afterName;
+          continue;
+        }
+        const closeEnd = scanStartTagEnd(html, afterName);
+        return closeEnd === -1 ? len : closeEnd;
+      }
+    }
+    i += 1;
+  }
+  return len;
+}
+
+interface HeadInjectionPoint {
+  readonly kind: "inside-head" | "after-html" | "after-doctype" | "wrap";
+  readonly insertAt: number;
+}
+
+/**
+ * Locates the earliest safe head injection point outside any HTML comment or
+ * raw-text element and strictly before any author markup, text, or `<script>`.
+ */
+function findHeadInjectionPoint(html: string): HeadInjectionPoint {
+  const len = html.length;
+  let i = len > 0 && html.charCodeAt(0) === 0xfeff ? 1 : 0;
+  let doctypeEnd = -1;
+  let htmlTagEnd = -1;
+
+  while (i < len) {
+    const code = html.charCodeAt(i);
+    if (isAsciiWhitespace(code)) {
+      i += 1;
+      continue;
+    }
+
+    if (code !== 0x3c) {
+      break;
+    }
+
+    if (html.startsWith("<!--", i)) {
+      i = scanHtmlCommentEnd(html, i);
+      continue;
+    }
+
+    if (
+      i + 1 < len &&
+      (html.charCodeAt(i + 1) === 0x21 || html.charCodeAt(i + 1) === 0x3f)
+    ) {
+      const closeGt = html.indexOf(">", i + 2);
+      const declEnd = closeGt === -1 ? len : closeGt + 1;
+      if (
+        doctypeEnd === -1 &&
+        htmlTagEnd === -1 &&
+        closeGt !== -1 &&
+        i + 9 <= len &&
+        html.slice(i, i + 9).toLowerCase() === "<!doctype" &&
+        (i + 9 === closeGt || isAsciiWhitespace(html.charCodeAt(i + 9)))
+      ) {
+        doctypeEnd = declEnd;
+      }
+      i = declEnd;
+      continue;
+    }
+
+    if (i + 1 < len && html.charCodeAt(i + 1) === 0x2f) {
+      break;
+    }
+
+    if (i + 1 < len && isAsciiAlpha(html.charCodeAt(i + 1))) {
+      let nameEnd = i + 2;
+      while (nameEnd < len && !isTagNameTerminator(html.charCodeAt(nameEnd))) {
+        nameEnd += 1;
+      }
+      const lowerTagName = html.slice(i + 1, nameEnd).toLowerCase();
+      const tagEnd = scanStartTagEnd(html, nameEnd);
+      if (tagEnd === -1) {
+        break;
+      }
+
+      if (lowerTagName === "head") {
+        return { insertAt: tagEnd, kind: "inside-head" };
+      }
+      if (lowerTagName === "html" && htmlTagEnd === -1) {
+        htmlTagEnd = tagEnd;
+        i = tagEnd;
+        continue;
+      }
+      break;
+    }
+
     break;
   }
-  return index;
+
+  if (htmlTagEnd !== -1) {
+    return { insertAt: htmlTagEnd, kind: "after-html" };
+  }
+  if (doctypeEnd !== -1) {
+    return { insertAt: doctypeEnd, kind: "after-doctype" };
+  }
+  return { insertAt: 0, kind: "wrap" };
 }
 
 function hasExistingBaseTag(html: string): boolean {
-  const withoutComments = html.replace(/<!--[\s\S]*?-->/gu, "");
-  return /<base(?:\s|>|\/)/iu.test(withoutComments);
+  const len = html.length;
+  let i = 0;
+  while (i < len) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) return false;
+    i = lt;
+
+    if (html.startsWith("<!--", i)) {
+      i = scanHtmlCommentEnd(html, i);
+      continue;
+    }
+    if (
+      i + 1 < len &&
+      (html.charCodeAt(i + 1) === 0x21 || html.charCodeAt(i + 1) === 0x3f)
+    ) {
+      const closeGt = html.indexOf(">", i + 2);
+      i = closeGt === -1 ? len : closeGt + 1;
+      continue;
+    }
+    if (i + 1 < len && isAsciiAlpha(html.charCodeAt(i + 1))) {
+      let nameEnd = i + 2;
+      while (nameEnd < len && !isTagNameTerminator(html.charCodeAt(nameEnd))) {
+        nameEnd += 1;
+      }
+      const lowerTagName = html.slice(i + 1, nameEnd).toLowerCase();
+      const tagEnd = scanStartTagEnd(html, nameEnd);
+      if (tagEnd === -1) return false;
+      if (lowerTagName === "base") return true;
+      if (RAW_TEXT_ELEMENTS.has(lowerTagName)) {
+        i = scanRawTextElementEnd(html, tagEnd, lowerTagName);
+        continue;
+      }
+      i = tagEnd;
+      continue;
+    }
+    i += 1;
+  }
+  return false;
 }
 
 function buildProbeScriptTag(nonce: string): string {
@@ -202,6 +580,7 @@ function buildProbeScriptTag(nonce: string): string {
 
   const probeSource = `(function(){
 "use strict";
+try{if(document.currentScript)document.currentScript.remove();}catch(_e){}
 var CHANNEL=${channelLiteral};
 var NONCE=${nonceLiteral};
 var MAX_ERRORS=${maxErrorsLiteral};
@@ -393,35 +772,21 @@ export function buildInstrumentedHtmlDocument(
     readonly baseHref?: string;
   },
 ): string {
-  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${escapeHtmlAttribute(HTML_WORKBENCH_SANDBOX_CSP)}">`;
-  const safeBase =
-    !hasExistingBaseTag(rawHtml) && options.baseHref
-      ? resolveSafeBaseHref(options.baseHref)
-      : null;
-  const baseTag = safeBase
-    ? `<base href="${escapeHtmlAttribute(safeBase)}">`
-    : "";
+  const safeBaseUrl = parseSafeBaseUrl(options.baseHref);
+  const cspPolicy = buildWorkbenchSandboxCsp(options.baseHref);
+  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${escapeHtmlAttribute(cspPolicy)}">`;
+  const baseTag =
+    safeBaseUrl && !hasExistingBaseTag(rawHtml)
+      ? `<base href="${escapeHtmlAttribute(safeBaseUrl.href)}">`
+      : "";
   const headInjection = `${cspMeta}${baseTag}${buildProbeScriptTag(options.nonce)}`;
 
-  const start = stripLeadingHtmlComments(rawHtml);
-  const rest = rawHtml.slice(start);
-
-  const headMatch = /<head(?:\s[^>]*)?>/iu.exec(rest);
-  if (headMatch) {
-    const insertAt = start + headMatch.index + headMatch[0].length;
-    return `${rawHtml.slice(0, insertAt)}${headInjection}${rawHtml.slice(insertAt)}`;
+  const target = findHeadInjectionPoint(rawHtml);
+  if (target.kind === "inside-head") {
+    return `${rawHtml.slice(0, target.insertAt)}${headInjection}${rawHtml.slice(target.insertAt)}`;
   }
-
-  const htmlMatch = /<html(?:\s[^>]*)?>/iu.exec(rest);
-  if (htmlMatch) {
-    const insertAt = start + htmlMatch.index + htmlMatch[0].length;
-    return `${rawHtml.slice(0, insertAt)}<head>${headInjection}</head>${rawHtml.slice(insertAt)}`;
-  }
-
-  const doctypeMatch = /^<!doctype\s+[^>]+>/iu.exec(rest);
-  if (doctypeMatch) {
-    const insertAt = start + doctypeMatch[0].length;
-    return `${rawHtml.slice(0, insertAt)}<head>${headInjection}</head>${rawHtml.slice(insertAt)}`;
+  if (target.kind === "after-html" || target.kind === "after-doctype") {
+    return `${rawHtml.slice(0, target.insertAt)}<head>${headInjection}</head>${rawHtml.slice(target.insertAt)}`;
   }
 
   return `<!doctype html><html><head><meta charset="utf-8">${headInjection}</head><body>${rawHtml}</body></html>`;

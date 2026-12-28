@@ -395,6 +395,24 @@ func (e AgentRuntimeActivityOutcome) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeActivityStartedEventToolActivityKind.
+const (
+	AgentRuntimeActivityStartedEventToolActivityKindPython AgentRuntimeActivityStartedEventToolActivityKind = "python"
+	AgentRuntimeActivityStartedEventToolActivityKindShell  AgentRuntimeActivityStartedEventToolActivityKind = "shell"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeActivityStartedEventToolActivityKind enum.
+func (e AgentRuntimeActivityStartedEventToolActivityKind) Valid() bool {
+	switch e {
+	case AgentRuntimeActivityStartedEventToolActivityKindPython:
+		return true
+	case AgentRuntimeActivityStartedEventToolActivityKindShell:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeCumulativeUsageSource.
 const (
 	AgentRuntimeCumulativeUsageSourceContextUsed AgentRuntimeCumulativeUsageSource = "context_used"
@@ -4006,22 +4024,22 @@ func (e VoiceLiveTaskState) Valid() bool {
 
 // Defines values for VoiceLiveTaskSurface.
 const (
-	Apps      VoiceLiveTaskSurface = "apps"
-	Desktop   VoiceLiveTaskSurface = "desktop"
-	Web       VoiceLiveTaskSurface = "web"
-	Workspace VoiceLiveTaskSurface = "workspace"
+	VoiceLiveTaskSurfaceApps      VoiceLiveTaskSurface = "apps"
+	VoiceLiveTaskSurfaceDesktop   VoiceLiveTaskSurface = "desktop"
+	VoiceLiveTaskSurfaceWeb       VoiceLiveTaskSurface = "web"
+	VoiceLiveTaskSurfaceWorkspace VoiceLiveTaskSurface = "workspace"
 )
 
 // Valid indicates whether the value is a known member of the VoiceLiveTaskSurface enum.
 func (e VoiceLiveTaskSurface) Valid() bool {
 	switch e {
-	case Apps:
+	case VoiceLiveTaskSurfaceApps:
 		return true
-	case Desktop:
+	case VoiceLiveTaskSurfaceDesktop:
 		return true
-	case Web:
+	case VoiceLiveTaskSurfaceWeb:
 		return true
-	case Workspace:
+	case VoiceLiveTaskSurfaceWorkspace:
 		return true
 	default:
 		return false
@@ -4788,8 +4806,14 @@ type AgentRuntimeActivityStartedEvent struct {
 	Kind     AgentRuntimeActivityKind      `json:"kind"`
 	Progress *AgentRuntimeActivityProgress `json:"progress,omitempty"`
 	Title    string                        `json:"title"`
-	Type     string                        `json:"type"`
+
+	// ToolActivityKind Optional bounded tool execution category (shell or python) preserved across redacted delegated Task presentations without exposing raw command strings, arguments, or secrets.
+	ToolActivityKind *AgentRuntimeActivityStartedEventToolActivityKind `json:"tool_activity_kind,omitempty"`
+	Type             string                                            `json:"type"`
 }
+
+// AgentRuntimeActivityStartedEventToolActivityKind Optional bounded tool execution category (shell or python) preserved across redacted delegated Task presentations without exposing raw command strings, arguments, or secrets.
+type AgentRuntimeActivityStartedEventToolActivityKind string
 
 // AgentRuntimeActivityUpdatedEvent defines model for AgentRuntimeActivityUpdatedEvent.
 type AgentRuntimeActivityUpdatedEvent struct {

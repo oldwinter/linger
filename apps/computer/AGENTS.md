@@ -925,9 +925,11 @@ Keep Desktop Setup and Web Settings aligned within Linger.
   `make check-desktop` builds the daemon with `build-daemon.mjs --all`.
   The Windows `teamhub-cli-windows` job builds and runs the TeamHub launcher.
   `check (computer-go-windows)` builds every daemon package for Windows and
-  runs selected tests there, including `cmd/linger-teamhub-launcher` and
-  `internal/localmodels`. Packages such as `internal/uiruntime` and
-  `internal/provider/native` get compile coverage only in that job.
+  runs selected tests there, including `cmd/linger-teamhub-launcher`,
+  `internal/localmodels`, `internal/process/sandbox`, and Windows sandboxed
+  launch tests in `internal/provider` and `internal/provider/native`.
+  Remaining packages such as `internal/uiruntime` get compile coverage only
+  in that job.
   The rest of `check-computer` stays
   local. CI does not replace the
   corresponding local verification.

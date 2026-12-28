@@ -14,8 +14,60 @@ import { formatOpsCanvasError } from "./ops-canvas-handoff-model";
 import { truncateCodePoints } from "./ops-canvas-model";
 import { extractOpsCanvasError } from "./ops-canvas-queries";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
-import type { OpsCanvasZoneMemberKind } from "./ops-canvas-types";
+import type {
+  OpsCanvasMountedContextSlot,
+  OpsCanvasZoneMemberKind,
+} from "./ops-canvas-types";
+import { safeStringList } from "./ops-canvas-zone-model";
 import { useOpsCanvasMountedContext } from "./ops-canvas-zone-queries";
+
+function safeMountedContextSlots(raw: unknown): OpsCanvasMountedContextSlot[] {
+  if (!Array.isArray(raw)) return [];
+  const slots: OpsCanvasMountedContextSlot[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const candidate = item as Partial<OpsCanvasMountedContextSlot>;
+    if (typeof candidate.slotId !== "string") continue;
+    const slotId = candidate.slotId.trim();
+    if (!slotId || seen.has(slotId)) continue;
+    seen.add(slotId);
+    const documentId =
+      typeof candidate.documentId === "string" && candidate.documentId.trim()
+        ? candidate.documentId.trim()
+        : undefined;
+    const wikiPageKey =
+      typeof candidate.wikiPageKey === "string" && candidate.wikiPageKey.trim()
+        ? candidate.wikiPageKey.trim()
+        : undefined;
+    const title =
+      typeof candidate.title === "string" && candidate.title.trim()
+        ? candidate.title
+        : (wikiPageKey ?? documentId ?? slotId);
+    slots.push({
+      documentId,
+      excerpt: typeof candidate.excerpt === "string" ? candidate.excerpt : "",
+      kind: candidate.kind === "wiki_page" ? "wiki_page" : "document",
+      provenanceLabel:
+        typeof candidate.provenanceLabel === "string"
+          ? candidate.provenanceLabel
+          : "",
+      readOnly: candidate.readOnly !== false,
+      refId:
+        typeof candidate.refId === "string" && candidate.refId.trim()
+          ? candidate.refId.trim()
+          : slotId,
+      slotId,
+      title,
+      wikiPageKey,
+      zoneId:
+        typeof candidate.zoneId === "string" ? candidate.zoneId.trim() : "",
+      zoneTitle:
+        typeof candidate.zoneTitle === "string" ? candidate.zoneTitle : "",
+    });
+  }
+  return slots;
+}
 
 export interface OpsCanvasZoneContextTarget {
   readonly kind: OpsCanvasZoneMemberKind;
@@ -53,18 +105,22 @@ export function OpsCanvasZoneContextPopover({
   });
 
   const data = contextQuery.data;
-  const activeZoneIds = Array.isArray(data?.activeZoneIds)
-    ? data.activeZoneIds
-    : [];
-  const mountedSlots = Array.isArray(data?.mountedSlots)
-    ? data.mountedSlots
-    : [];
+  const activeZoneIds = safeStringList(data?.activeZoneIds);
+  const mountedSlots = safeMountedContextSlots(data?.mountedSlots);
   const renderedByteCount =
     typeof data?.renderedByteCount === "number" &&
-    Number.isFinite(data.renderedByteCount)
-      ? data.renderedByteCount
+    Number.isFinite(data.renderedByteCount) &&
+    data.renderedByteCount >= 0
+      ? Math.floor(data.renderedByteCount)
       : 0;
-  const primaryZoneId = activeZoneIds[0] ?? mountedSlots[0]?.zoneId ?? null;
+  const primaryZoneId =
+    activeZoneIds[0] ??
+    mountedSlots.find((slot) => slot.zoneId)?.zoneId ??
+    null;
+  const safeTargetTitle =
+    typeof target.title === "string" && target.title.trim()
+      ? target.title
+      : target.id;
 
   return (
     <aside
@@ -80,7 +136,7 @@ export function OpsCanvasZoneContextPopover({
             <span className="truncate">{t(m.zoneContextPopoverTitle)}</span>
           </h2>
           <p className="mt-0.5 truncate text-xs text-app-muted">
-            {truncateCodePoints(target.title, 36)}
+            {truncateCodePoints(safeTargetTitle, 36)}
           </p>
         </div>
         <button

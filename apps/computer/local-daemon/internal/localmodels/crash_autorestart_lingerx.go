@@ -966,33 +966,6 @@ func (l *Library) releaseLoadReservation(res *loadReservation) {
 	l.mu.Unlock()
 }
 
-// waitForLoadReservation blocks until ctx ends or this goroutine acquires
-// modelID's load reservation, then stores it in *out. The synchronous
-// admission attempt happens in the caller; this covers admission while an
-// automatic load (just cancelled by the manual start fence) still settles.
-func (l *Library) waitForLoadReservation(ctx context.Context, modelID, owner string, out **loadReservation) bool {
-	for {
-		if ctx.Err() != nil || l.ctx.Err() != nil {
-			return false
-		}
-		l.mu.Lock()
-		if res, ok := l.tryAcquireLoadReservationLocked(modelID, owner); ok {
-			*out = res
-			l.mu.Unlock()
-			return true
-		}
-		done := l.loadReservations[modelID].done
-		l.mu.Unlock()
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return false
-		case <-l.ctx.Done():
-			return false
-		}
-	}
-}
-
 func (l *Library) loadReservationHeldLocked(modelID string) bool {
 	return l.loadReservations != nil && l.loadReservations[modelID] != nil
 }

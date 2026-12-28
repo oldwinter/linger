@@ -106,12 +106,15 @@ func TestTenantFailedRoomModelsFiltersRunningAndRedactsPrivateErrors(t *testing.
 }
 
 type activityFakeDB struct {
-	mu           sync.Mutex
-	runningRooms [][]any
-	failedRooms  [][]any
-	runningTasks [][]any
-	tasksErr     error
-	queryCount   int
+	mu                sync.Mutex
+	runningRooms      [][]any
+	failedRooms       [][]any
+	runningTasks      [][]any
+	openActivities    [][]any
+	tasksErr          error
+	openActivitiesErr error
+	openActivityCalls int
+	queryCount        int
 }
 
 func (db *activityFakeDB) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
@@ -136,6 +139,12 @@ func (db *activityFakeDB) Query(_ context.Context, sql string, _ ...any) (pgx.Ro
 			return nil, db.tasksErr
 		}
 		return &fakeRows{values: db.runningTasks}, nil
+	case strings.Contains(sql, "-- name: ListRunningRoomOpenActivitiesForTenantAccount "):
+		db.openActivityCalls++
+		if db.openActivitiesErr != nil {
+			return nil, db.openActivitiesErr
+		}
+		return &fakeRows{values: db.openActivities}, nil
 	default:
 		return nil, fmt.Errorf("unexpected Query SQL: %s", sql)
 	}
@@ -209,8 +218,8 @@ func TestTenantRoomActivityIncludesRunningTasksAndFiltersQuiet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TenantRoomActivity returned error: %v", err)
 	}
-	if db.queryCount != 3 {
-		t.Fatalf("expected exactly 3 queries (no N+1), got %d", db.queryCount)
+	if db.queryCount != 4 {
+		t.Fatalf("expected exactly 4 queries (3 concurrent + 1 batched open activities, no N+1), got %d", db.queryCount)
 	}
 	if !slices.Equal(got.RunningRoomIds, []string{"room_1"}) {
 		t.Fatalf("RunningRoomIds = %v, want [room_1]", got.RunningRoomIds)
@@ -308,6 +317,114 @@ func TestTenantRoomActivityPropagatesTaskQueryError(t *testing.T) {
 	svc := &Service{queries: store.New(db)}
 	if _, err := svc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1"); err == nil {
 		t.Fatal("expected error from ListTenantRunningTasks")
+	}
+}
+
+func TestTenantRoomActivityClassifiesOpenToolsWithoutCommandLeak(t *testing.T) {
+	t.Parallel()
+	now := pgtype.Timestamptz{Time: time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC), Valid: true}
+	db := &activityFakeDB{
+		runningRooms: [][]any{{"room_1"}, {"room_2"}, {"room_3"}},
+		openActivities: [][]any{
+			{
+				"room_1",
+				"run_1",
+				int64(7),
+				now,
+				[]byte(`{"type":"activity.started","activity_id":"a1","kind":"command","title":"Bash","content":[{"format":"json","label":"Input","content":"{\"command\":\"TOKEN=secret-abc curl https://example.com\"}"}]}`),
+			},
+			{
+				"room_2",
+				"run_2",
+				int64(9),
+				now,
+				[]byte(`{"type":"activity.started","activity_id":"a2","kind":"command","title":"Bash","content":[{"format":"json","label":"Input","content":"{\"command\":\"uv run --with pandas analyze.py\"}"}]}`),
+			},
+			{
+				"room_3",
+				"run_3",
+				int64(4),
+				now,
+				[]byte(`{"type":"activity.started","activity_id":"a3","kind":"read","title":"Read","content":[{"format":"json","label":"Input","content":"{\"file_path\":\"/etc/hosts\"}"}]}`),
+			},
+		},
+	}
+	svc := &Service{queries: store.New(db)}
+	got, err := svc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1")
+	if err != nil {
+		t.Fatalf("TenantRoomActivity returned error: %v", err)
+	}
+	if got.RunningRoomActivities == nil {
+		t.Fatal("expected non-nil RunningRoomActivities")
+	}
+	activities := *got.RunningRoomActivities
+	if activities["room_1"] != httpapi.RoomRunningActivityKindShell {
+		t.Fatalf("room_1 activity = %q, want shell", activities["room_1"])
+	}
+	if activities["room_2"] != httpapi.RoomRunningActivityKindPython {
+		t.Fatalf("room_2 activity = %q, want python", activities["room_2"])
+	}
+	if _, exists := activities["room_3"]; exists {
+		t.Fatalf("room_3 running Read tool must omit activity kind, got %+v", activities)
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal TenantRoomActivity: %v", err)
+	}
+	for _, forbidden := range []string{"secret-abc", "curl", "analyze.py", "/etc/hosts"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("raw command or path %q leaked into room-activity JSON: %s", forbidden, encoded)
+		}
+	}
+}
+
+func TestTenantRoomActivityDegradesGracefullyOnOpenActivityError(t *testing.T) {
+	t.Parallel()
+	db := &activityFakeDB{
+		runningRooms:      [][]any{{"room_1"}},
+		openActivitiesErr: errors.New("transient open activity lookup failure"),
+	}
+	svc := &Service{queries: store.New(db)}
+	got, err := svc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1")
+	if err != nil {
+		t.Fatalf("expected graceful degradation on non-canceled error, got err: %v", err)
+	}
+	if !slices.Equal(got.RunningRoomIds, []string{"room_1"}) {
+		t.Fatalf("RunningRoomIds = %v, want [room_1]", got.RunningRoomIds)
+	}
+	if got.RunningRoomActivities != nil {
+		t.Fatalf("expected nil RunningRoomActivities on degraded lookup, got %+v", got.RunningRoomActivities)
+	}
+
+	// Context cancellation still propagates cleanly.
+	canceledDB := &activityFakeDB{
+		runningRooms:      [][]any{{"room_1"}},
+		openActivitiesErr: context.Canceled,
+	}
+	canceledSvc := &Service{queries: store.New(canceledDB)}
+	if _, err := canceledSvc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled to propagate, got %v", err)
+	}
+}
+
+func TestTenantRoomActivityTransactionalHelperSkipsOpenActivityEnrichment(t *testing.T) {
+	t.Parallel()
+	db := &activityFakeDB{
+		runningRooms:      [][]any{{"room_1"}},
+		openActivitiesErr: errors.New("transactional helper must never call open activity enrichment"),
+	}
+	got, err := tenantRoomActivity(t.Context(), store.New(db), "acc_1", "tenant_1")
+	if err != nil {
+		t.Fatalf("tenantRoomActivity returned error: %v", err)
+	}
+	if db.openActivityCalls != 0 {
+		t.Fatalf("transactional tenantRoomActivity invoked open activities %d times, want 0", db.openActivityCalls)
+	}
+	if !slices.Equal(got.RunningRoomIds, []string{"room_1"}) {
+		t.Fatalf("RunningRoomIds = %v, want [room_1]", got.RunningRoomIds)
+	}
+	if got.RunningRoomActivities != nil {
+		t.Fatalf("expected nil RunningRoomActivities in transactional helper, got %+v", got.RunningRoomActivities)
 	}
 }
 

@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { StrictMode, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
@@ -19,6 +19,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { WikiLivingActions } from "../wiki-living-actions";
 import { WikiEvolutionTimeline } from "../wiki-evolution-timeline";
+import { WikiRollbackConfirmDialog } from "./wiki-rollback-confirm-dialog";
 import {
   classifyWikiRollbackConflict,
   createRollbackIdempotencyKey,
@@ -99,13 +100,16 @@ describe("wiki rollback model helpers", () => {
     expect(parseRollbackProvenance(null)).toBeNull();
   });
 
-  it("generates valid Idempotency-Key values and short content digests", () => {
+  it("generates valid Idempotency-Key values and handles nullable digests safely", () => {
     const first = createRollbackIdempotencyKey();
     const second = createRollbackIdempotencyKey();
     expect(first).toMatch(/^[A-Za-z0-9._:-]{8,128}$/);
     expect(second).toMatch(/^[A-Za-z0-9._:-]{8,128}$/);
     expect(first).not.toBe(second);
     expect(shortContentDigest("abcdef0123456789")).toBe("abcdef012345");
+    expect(shortContentDigest(null)).toBe("");
+    expect(shortContentDigest(undefined)).toBe("");
+    expect(parseRollbackProvenance(123 as unknown as string)).toBeNull();
   });
 
   it("classifies 409 conflicts from structured error codes and details", () => {
@@ -720,5 +724,404 @@ describe("WikiEvolutionTimeline rollback flow & WikiRollbackUndoBar", () => {
 
     expect(screen.getByText("Restored v1 as v5")).toBeVisible();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("blocks same-tick double-click in WikiRollbackConfirmDialog under StrictMode and releases the ref lock on error for retry", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const v1 = {
+      ...makeVersion({ id: "ver-1", version_number: 1 }),
+      sha256: null as unknown as string,
+    };
+    const v2 = makeVersion({ id: "ver-2", version_number: 2 });
+
+    let postCalls = 0;
+    let resolveFirst!: (response: Response) => void;
+    let resolveSecond!: (response: Response) => void;
+    const keysUsed: string[] = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/document-versions/{documentVersionId}/content",
+      ({ params }) =>
+        new Response(
+          params.documentVersionId === v1.id
+            ? "# Overview\n\nBaseline v1.\n"
+            : "# Overview\n\nLatest v2.\n",
+          { headers: { "content-type": "text/markdown; charset=utf-8" } },
+        ),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/versions/{documentVersionId}/rollback",
+      ({ request }) => {
+        postCalls += 1;
+        keysUsed.push(request.headers.get("Idempotency-Key") ?? "");
+        if (postCalls === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveSecond = resolve;
+        });
+      },
+    );
+
+    const onSettled = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <WikiRollbackConfirmDialog
+              currentVersion={v2}
+              documentId={DOC_ID}
+              initialViewMode="engineering"
+              onClose={vi.fn()}
+              onRefreshVersions={async () => undefined}
+              onSettled={onSettled}
+              targetVersion={v1}
+              tenantId={TENANT_ID}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByText(/Baseline/)).toBeVisible();
+    expect(screen.getByText("\u2014")).toBeVisible();
+    const restoreButton = screen.getByRole("button", {
+      name: "Restore version",
+    });
+
+    // Synchronous same-tick double-click must send strictly 1 POST.
+    act(() => {
+      restoreButton.click();
+      restoreButton.click();
+    });
+
+    await waitFor(() => expect(postCalls).toBe(1));
+    expect(postCalls).toBe(1);
+    expect(onSettled).not.toHaveBeenCalled();
+
+    // Fail the first attempt; lock must release cleanly so the user can retry.
+    await act(async () => {
+      resolveFirst(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "INTERNAL",
+              message: "Temporary rollback failure",
+              request_id: "req-rb-500",
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Temporary rollback failure",
+    );
+    expect(onSettled).not.toHaveBeenCalled();
+
+    // Second synchronous double-click retries cleanly with strictly 1 additional POST.
+    const retryButton = screen.getByRole("button", { name: "Restore version" });
+    act(() => {
+      retryButton.click();
+      retryButton.click();
+    });
+
+    await waitFor(() => expect(postCalls).toBe(2));
+    expect(postCalls).toBe(2);
+
+    const v3 = makeVersion({
+      id: "ver-3",
+      version_number: 3,
+      base_version_id: "ver-1",
+      source_invocation_id: "wiki_rollback_v1",
+    });
+    await act(async () => {
+      resolveSecond(
+        new Response(
+          JSON.stringify({
+            status: "restored",
+            version: v3,
+            restored_from_version_id: "ver-1",
+            restored_from_version_number: 1,
+            wiki_revision_id: "rev-3",
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
+
+    await waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1));
+    expect(onSettled).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: "restored",
+        newVersionId: "ver-3",
+        newVersionNumber: 3,
+      }),
+    );
+    expect(keysUsed).toHaveLength(2);
+    expect(keysUsed[0]).toMatch(/^[A-Za-z0-9._:-]{8,128}$/);
+  });
+
+  it("blocks same-tick double-click in WikiRollbackUndoBar under StrictMode, releases lock on error, and rotates Idempotency-Key across distinct notices", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let postCalls = 0;
+    let resolvePending!: (response: Response) => void;
+    const keysUsed: string[] = [];
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/versions/{documentVersionId}/rollback",
+      ({ request }) => {
+        postCalls += 1;
+        keysUsed.push(request.headers.get("Idempotency-Key") ?? "");
+        return new Promise<Response>((resolve) => {
+          resolvePending = resolve;
+        });
+      },
+    );
+
+    const firstNotice: WikiRollbackNotice = {
+      kind: "restored",
+      outcome: {
+        status: "restored",
+        previousVersionId: "ver-2",
+        previousVersionNumber: 2,
+        restoredFromVersionId: "ver-1",
+        restoredFromVersionNumber: 1,
+        newVersionId: "ver-3",
+        newVersionNumber: 3,
+        wikiRevisionId: "rev-3",
+      },
+    };
+    const secondNotice: WikiRollbackNotice = {
+      kind: "restored",
+      outcome: {
+        status: "restored",
+        previousVersionId: "ver-4",
+        previousVersionNumber: 4,
+        restoredFromVersionId: "ver-2",
+        restoredFromVersionNumber: 2,
+        newVersionId: "ver-5",
+        newVersionNumber: 5,
+        wikiRevisionId: "rev-5",
+      },
+    };
+
+    const onNoticeChange = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+
+    const { rerender } = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <WikiRollbackUndoBar
+              documentId={DOC_ID}
+              notice={firstNotice}
+              onNoticeChange={onNoticeChange}
+              tenantId={TENANT_ID}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const undoButton = screen.getByRole("button", { name: "Undo" });
+    act(() => {
+      undoButton.click();
+      undoButton.click();
+    });
+
+    await waitFor(() => expect(postCalls).toBe(1));
+    expect(postCalls).toBe(1);
+    expect(onNoticeChange).not.toHaveBeenCalled();
+
+    // Fail the first undo attempt; lock releases cleanly for retry.
+    await act(async () => {
+      resolvePending(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "INTERNAL",
+              message: "Temporary undo error",
+              request_id: "req-undo-500",
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Temporary undo error",
+    );
+
+    // Retry with synchronous double-click -> strictly 1 additional POST.
+    const retryUndoButton = screen.getByRole("button", { name: "Undo" });
+    act(() => {
+      retryUndoButton.click();
+      retryUndoButton.click();
+    });
+
+    await waitFor(() => expect(postCalls).toBe(2));
+    expect(postCalls).toBe(2);
+
+    await act(async () => {
+      resolvePending(
+        new Response(
+          JSON.stringify({
+            status: "restored",
+            version: makeVersion({ id: "ver-4", version_number: 4 }),
+            restored_from_version_id: "ver-2",
+            restored_from_version_number: 2,
+            wiki_revision_id: "rev-4",
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
+
+    await waitFor(() => expect(onNoticeChange).toHaveBeenCalledTimes(1));
+    expect(onNoticeChange).toHaveBeenCalledWith({
+      kind: "undone",
+      restoredVersionNumber: 4,
+    });
+
+    // A distinct notice must rotate to a fresh Idempotency-Key.
+    rerender(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <WikiRollbackUndoBar
+              documentId={DOC_ID}
+              notice={secondNotice}
+              onNoticeChange={onNoticeChange}
+              tenantId={TENANT_ID}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const nextUndoButton = screen.getByRole("button", { name: "Undo" });
+    act(() => {
+      nextUndoButton.click();
+      nextUndoButton.click();
+    });
+
+    await waitFor(() => expect(postCalls).toBe(3));
+    expect(keysUsed[2]).toMatch(/^[A-Za-z0-9._:-]{8,128}$/);
+    expect(keysUsed[2]).not.toBe(keysUsed[0]);
+
+    await act(async () => {
+      resolvePending(
+        new Response(
+          JSON.stringify({
+            status: "restored",
+            version: makeVersion({ id: "ver-6", version_number: 6 }),
+            restored_from_version_id: "ver-4",
+            restored_from_version_number: 4,
+            wiki_revision_id: "rev-6",
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
+
+    await waitFor(() => expect(onNoticeChange).toHaveBeenCalledTimes(2));
+  });
+
+  it("ignores stale rollback completion if WikiRollbackConfirmDialog unmounts while in flight under StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const v1 = makeVersion({ id: "ver-1", version_number: 1 });
+    const v2 = makeVersion({ id: "ver-2", version_number: 2 });
+    let resolveInFlight!: (response: Response) => void;
+
+    runtime.server.on(
+      "GET",
+      "/v0/document-versions/{documentVersionId}/content",
+      () =>
+        new Response("# Overview\n\nContent.\n", {
+          headers: { "content-type": "text/markdown; charset=utf-8" },
+        }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/versions/{documentVersionId}/rollback",
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveInFlight = resolve;
+        }),
+    );
+
+    const onSettled = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+
+    const { unmount } = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <WikiRollbackConfirmDialog
+              currentVersion={v2}
+              documentId={DOC_ID}
+              onClose={vi.fn()}
+              onRefreshVersions={async () => undefined}
+              onSettled={onSettled}
+              targetVersion={v1}
+              tenantId={TENANT_ID}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Restore version" }),
+      ).toBeEnabled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore version" }));
+    await waitFor(() => expect(resolveInFlight).toBeDefined());
+
+    unmount();
+
+    await act(async () => {
+      resolveInFlight(
+        new Response(
+          JSON.stringify({
+            status: "restored",
+            version: makeVersion({ id: "ver-3", version_number: 3 }),
+            restored_from_version_id: "ver-1",
+            restored_from_version_number: 1,
+            wiki_revision_id: "rev-3",
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
+
+    expect(onSettled).not.toHaveBeenCalled();
   });
 });

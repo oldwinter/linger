@@ -1,6 +1,8 @@
 package localmodels
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,10 +10,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,8 +28,16 @@ func useTestKit(t *testing.T) {
 	kitfixture.Activate(t, PrepareInferenceKit)
 }
 
+var (
+	fakeToolSelfExecutable string
+	fakeCallLogMu          sync.Mutex
+)
+
 // The test binary doubles as a fake localmodels tool: a Library under test
-// runs os.Args[0] as its "python" with LOCALMODELS_FAKE_TOOL=1. The fake
+// runs os.Args[0] as its "python" with LOCALMODELS_FAKE_TOOL=1. Buffered
+// invocations run in-process through testRunBufferedHook after full command
+// construction (unless LOCALMODELS_FAKE_TOOL_REAL_EXEC=1 is set), while
+// streaming jobs and model_server always spawn real child processes. The fake
 // reads its behavior from files in LOCALMODELS_STATE:
 //
 //   - status.json is what `library status` prints; status-exit makes it
@@ -40,7 +53,141 @@ func TestMain(m *testing.M) {
 	if os.Getenv("LINGER_FAKE_OMLX_SERVER") == "1" {
 		os.Exit(runFakeOMLXServer(os.Args[1:]))
 	}
+	if exe, err := os.Executable(); err == nil {
+		fakeToolSelfExecutable = exe
+		testRunBufferedHook = runBufferedFakeToolInProcess
+	}
 	os.Exit(m.Run())
+}
+
+type fakeToolIO struct {
+	ctx    context.Context
+	getenv func(string) string
+	cwd    string
+	stdout io.Writer
+	stderr io.Writer
+}
+
+func lookupEnvSlice(env []string, key string) string {
+	for i := len(env) - 1; i >= 0; i-- {
+		k, v, ok := strings.Cut(env[i], "=")
+		if !ok {
+			continue
+		}
+		if runtime.GOOS == "windows" {
+			if strings.EqualFold(k, key) {
+				return v
+			}
+		} else if k == key {
+			return v
+		}
+	}
+	return ""
+}
+
+func canRunFakeToolInProcess(args []string) bool {
+	if len(args) > 4 && args[4] == "localmodels.model_server" {
+		return false
+	}
+	if len(args) >= 6 {
+		prefix := strings.Join(args[:5], " ")
+		verb := args[5]
+		switch prefix {
+		case "-P -s -m localmodels library":
+			if verb == "download" || verb == "load" || verb == "upgrade" {
+				return false
+			}
+		case "-P -s -m localmodels speech", "-P -s -m localmodels tts":
+			if verb == "download" || verb == "load" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func runBufferedFakeToolInProcess(
+	ctx context.Context,
+	cmd *exec.Cmd,
+	_ []byte,
+	maxBytes int64,
+) (stdoutBytes, stderrBytes []byte, exitCode int, handled bool, err error) {
+	if fakeToolSelfExecutable == "" || cmd == nil || cmd.Path != fakeToolSelfExecutable || len(cmd.Args) == 0 {
+		return nil, nil, -1, false, nil
+	}
+	if lookupEnvSlice(cmd.Env, "LOCALMODELS_FAKE_TOOL") != "1" || lookupEnvSlice(cmd.Env, "LOCALMODELS_FAKE_TOOL_REAL_EXEC") == "1" {
+		return nil, nil, -1, false, nil
+	}
+	args := cmd.Args[1:]
+	if !canRunFakeToolInProcess(args) {
+		return nil, nil, -1, false, nil
+	}
+	cwd := cmd.Dir
+	if cwd != "" {
+		if !dirExists(cwd) {
+			return nil, nil, -1, false, nil
+		}
+		if resolved, evalErr := filepath.EvalSymlinks(cwd); evalErr == nil {
+			cwd = resolved
+		}
+	} else {
+		cwd = workingDirectory()
+	}
+
+	var outBuf, errBuf bytes.Buffer
+	code := runFakeToolCore(fakeToolIO{
+		ctx:    ctx,
+		getenv: func(key string) string { return lookupEnvSlice(cmd.Env, key) },
+		cwd:    cwd,
+		stdout: &outBuf,
+		stderr: &errBuf,
+	}, args)
+	if ctx.Err() != nil {
+		return nil, nil, -1, true, context.Cause(ctx)
+	}
+	out := outBuf.Bytes()
+	if maxBytes >= 0 && int64(len(out)) > maxBytes {
+		out = out[:maxBytes]
+	}
+	if out == nil {
+		out = []byte{}
+	}
+	var errOut []byte
+	if code != 0 {
+		rawErr := errBuf.Bytes()
+		if len(rawErr) > 4096 {
+			rawErr = rawErr[:4096]
+		}
+		if len(rawErr) > 0 {
+			errOut = rawErr
+		}
+	}
+	return out, errOut, code, true, nil
+}
+
+func appendFakeCallLog(state, line string) {
+	fakeCallLogMu.Lock()
+	defer fakeCallLogMu.Unlock()
+	log, err := os.OpenFile(filepath.Join(state, "calls.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = io.WriteString(log, line)
+	_ = log.Close()
+}
+
+func sleepFakeToolCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 type fakeScript struct {
@@ -61,49 +208,59 @@ type fakeLine struct {
 }
 
 func runFakeTool(args []string) int {
-	state := os.Getenv("LOCALMODELS_STATE")
+	return runFakeToolCore(fakeToolIO{
+		ctx:    context.Background(),
+		getenv: os.Getenv,
+		cwd:    workingDirectory(),
+		stdout: os.Stdout,
+		stderr: os.Stderr,
+	}, args)
+}
+
+func runFakeToolCore(ioCtx fakeToolIO, args []string) int {
+	state := ioCtx.getenv("LOCALMODELS_STATE")
 	if len(args) > 4 && args[4] == "localmodels.model_server" {
 		raw, err := os.ReadFile(filepath.Join(state, "handshake.json"))
 		if err != nil {
 			return 1
 		}
-		fmt.Println(string(raw))
+		_, _ = fmt.Fprintln(ioCtx.stdout, string(raw))
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		return 0
 	}
 	if len(args) >= 6 && strings.Join(args[:5], " ") == "-P -s -m localmodels speech" {
-		return runFakeSpeechTool(state, args[5:])
+		return runFakeSpeechTool(ioCtx, state, args[5:])
 	}
 	if len(args) >= 6 && strings.Join(args[:5], " ") == "-P -s -m localmodels tts" {
-		return runFakeTtsTool(state, args[5:])
+		return runFakeTtsTool(ioCtx, state, args[5:])
 	}
 	if len(args) >= 6 && strings.Join(args[:5], " ") == "-P -s -m localmodels stack" {
-		return runFakeStackTool(state, args[5:])
+		return runFakeStackTool(ioCtx, state, args[5:])
 	}
 	if len(args) >= 6 && strings.Join(args[:5], " ") == "-P -s -m localmodels setup" {
-		return runFakeSetupTool(state, args[5:])
+		return runFakeSetupTool(ioCtx, state, args[5:])
 	}
 	if len(args) < 6 || strings.Join(args[:5], " ") != "-P -s -m localmodels library" {
-		fmt.Fprintln(os.Stderr, "unexpected invocation", args)
+		_, _ = fmt.Fprintln(ioCtx.stderr, "unexpected invocation", args)
 		return 3
 	}
 	verb := args[5]
 	if verb == "download" || verb == "load" || verb == "upgrade" {
 		defer trackFakeJob(state)()
 	}
-	log, _ := os.OpenFile(filepath.Join(state, "calls.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	_, _ = fmt.Fprintf(log, "%s|PYTHONPATH=%s|cwd=%s|PI_CODING_AGENT_DIR=%s\n", strings.Join(args[5:], " "), os.Getenv("PYTHONPATH"), workingDirectory(), os.Getenv("PI_CODING_AGENT_DIR"))
-	_ = log.Close()
+	appendFakeCallLog(state, fmt.Sprintf("%s|PYTHONPATH=%s|cwd=%s|PI_CODING_AGENT_DIR=%s\n", strings.Join(args[5:], " "), ioCtx.getenv("PYTHONPATH"), ioCtx.cwd, ioCtx.getenv("PI_CODING_AGENT_DIR")))
 	if verb == "status" {
 		waitGate := filepath.Join(state, "status-wait")
 		if _, err := os.Stat(waitGate); err == nil {
 			_ = os.WriteFile(filepath.Join(state, "status-entered"), []byte("1"), 0o600)
-			waitForGateRemoval(waitGate, 30*time.Second)
+			if !waitForGateRemovalCtx(ioCtx.ctx, waitGate, 30*time.Second) {
+				return -1
+			}
 		}
 		if code, err := os.ReadFile(filepath.Join(state, "status-exit")); err == nil {
 			var exit int
 			_, _ = fmt.Sscan(string(code), &exit)
-			fmt.Fprintln(os.Stderr, "error: library status failed: /private/path")
+			_, _ = fmt.Fprintln(ioCtx.stderr, "error: library status failed: /private/path")
 			return exit
 		}
 		status, err := readFileRetrying(filepath.Join(state, "status.json"))
@@ -116,9 +273,11 @@ func runFakeTool(args []string) int {
 		hold := filepath.Join(state, "status-hold")
 		if _, err := os.Stat(hold); err == nil {
 			_ = os.WriteFile(filepath.Join(state, "status-read"), []byte("1"), 0o600)
-			waitForGateRemoval(hold, 30*time.Second)
+			if !waitForGateRemovalCtx(ioCtx.ctx, hold, 30*time.Second) {
+				return -1
+			}
 		}
-		_, _ = os.Stdout.Write(status)
+		_, _ = ioCtx.stdout.Write(status)
 		// status-finished marks a status call that printed its file. A test
 		// that holds the next call can wait for the calls it did not hold.
 		_ = os.WriteFile(filepath.Join(state, "status-finished"), []byte("1"), 0o600)
@@ -126,21 +285,21 @@ func runFakeTool(args []string) int {
 	}
 	if verb == "unload" && len(args) >= 7 && args[6] == "--all" {
 		if rawErr, err := os.ReadFile(filepath.Join(state, "unload-all-stderr")); err == nil {
-			_, _ = os.Stderr.Write(rawErr)
+			_, _ = ioCtx.stderr.Write(rawErr)
 		}
 		if rawCode, err := os.ReadFile(filepath.Join(state, "unload-all-exit")); err == nil {
 			var exit int
 			_, _ = fmt.Sscan(string(rawCode), &exit)
 			if data, err := readFileRetrying(filepath.Join(state, "unload-all.json")); err == nil {
-				_, _ = os.Stdout.Write(data)
+				_, _ = ioCtx.stdout.Write(data)
 			}
 			return exit
 		}
 		if data, err := readFileRetrying(filepath.Join(state, "unload-all.json")); err == nil {
-			_, _ = os.Stdout.Write(data)
+			_, _ = ioCtx.stdout.Write(data)
 			return 0
 		}
-		fmt.Fprintln(os.Stderr, "localmodels library unload: error: unrecognized arguments: --all")
+		_, _ = fmt.Fprintln(ioCtx.stderr, "localmodels library unload: error: unrecognized arguments: --all")
 		return 2
 	}
 	scriptFile := filepath.Join(state, verb+".json")
@@ -169,18 +328,22 @@ func runFakeTool(args []string) int {
 	}
 	for _, line := range script.Lines {
 		if line.WaitFile != "" {
-			waitForGateRemoval(filepath.Join(state, line.WaitFile), 30*time.Second)
+			if !waitForGateRemovalCtx(ioCtx.ctx, filepath.Join(state, line.WaitFile), 30*time.Second) {
+				return -1
+			}
 		}
-		time.Sleep(time.Duration(line.DelayMS) * time.Millisecond)
+		if !sleepFakeToolCtx(ioCtx.ctx, time.Duration(line.DelayMS)*time.Millisecond) {
+			return -1
+		}
 		if _, err := os.Stat(filepath.Join(state, "cancelled")); line.CancelAware && err == nil {
-			fmt.Printf(`{"schema":"localmodels.library-event/v1","event":"error","ok":false,"code":"CANCELLED","detail":"the download was cancelled","model":%q}`+"\n", args[6])
+			_, _ = fmt.Fprintf(ioCtx.stdout, `{"schema":"localmodels.library-event/v1","event":"error","ok":false,"code":"CANCELLED","detail":"the download was cancelled","model":%q}`+"\n", args[6])
 			return 130
 		}
-		fmt.Println(string(line.Line))
+		_, _ = fmt.Fprintln(ioCtx.stdout, string(line.Line))
 	}
 	if script.StatusAfter != nil {
 		if err := writeFileAtomic(state, "status.json", script.StatusAfter); err != nil {
-			fmt.Fprintf(os.Stderr, "write status.json: %v\n", err)
+			_, _ = fmt.Fprintf(ioCtx.stderr, "write status.json: %v\n", err)
 			return 1
 		}
 	}
@@ -239,14 +402,17 @@ func writeFileAtomic(dir, name string, data []byte) error {
 	}
 }
 
-func waitForGateRemoval(gatePath string, timeout time.Duration) {
+func waitForGateRemovalCtx(ctx context.Context, gatePath string, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(gatePath); err != nil {
-			return
+			return true
 		}
-		time.Sleep(10 * time.Millisecond)
+		if !sleepFakeToolCtx(ctx, 5*time.Millisecond) {
+			return false
+		}
 	}
+	return true
 }
 
 func workingDirectory() string {
@@ -254,7 +420,7 @@ func workingDirectory() string {
 	return directory
 }
 
-func runFakeSpeechTool(state string, args []string) int {
+func runFakeSpeechTool(ioCtx fakeToolIO, state string, args []string) int {
 	if len(args) < 1 {
 		return 3
 	}
@@ -262,38 +428,38 @@ func runFakeSpeechTool(state string, args []string) int {
 	if verb == "download" || verb == "load" {
 		defer trackFakeJob(state)()
 	}
-	log, _ := os.OpenFile(filepath.Join(state, "calls.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	_, _ = fmt.Fprintf(log, "speech %s\n", strings.Join(args, " "))
-	_ = log.Close()
+	appendFakeCallLog(state, fmt.Sprintf("speech %s\n", strings.Join(args, " ")))
 
 	if rawCode, err := os.ReadFile(filepath.Join(state, "speech-exit")); err == nil {
 		var exit int
 		_, _ = fmt.Sscan(string(rawCode), &exit)
 		if rawErr, err := os.ReadFile(filepath.Join(state, "speech-stderr")); err == nil {
-			_, _ = os.Stderr.Write(rawErr)
+			_, _ = ioCtx.stderr.Write(rawErr)
 		}
 		return exit
 	}
 	if rawDelay, err := os.ReadFile(filepath.Join(state, "speech-"+verb+"-start-delay-ms")); err == nil {
 		var delay int
 		_, _ = fmt.Sscan(string(rawDelay), &delay)
-		time.Sleep(time.Duration(delay) * time.Millisecond)
+		if !sleepFakeToolCtx(ioCtx.ctx, time.Duration(delay)*time.Millisecond) {
+			return -1
+		}
 	}
 	if rawExit, err := os.ReadFile(filepath.Join(state, "speech-"+verb+"-exit")); err == nil {
 		var exit int
 		_, _ = fmt.Sscan(string(rawExit), &exit)
 		if exit != 0 {
-			fmt.Fprintf(os.Stderr, "simulated %s failure\n", verb)
+			_, _ = fmt.Fprintf(ioCtx.stderr, "simulated %s failure\n", verb)
 			return exit
 		}
 	}
 	if verb == "download" && len(args) >= 2 && args[1] == "bad-model" {
-		fmt.Println(`{"schema":"localmodels.speech-event/v1","event":"error","ok":false,"code":"MODEL_UNKNOWN","message":"unknown","model":"bad-model"}`)
+		_, _ = fmt.Fprintln(ioCtx.stdout, `{"schema":"localmodels.speech-event/v1","event":"error","ok":false,"code":"MODEL_UNKNOWN","message":"unknown","model":"bad-model"}`)
 		return 2
 	}
 	if verb == "remove" && len(args) >= 2 && args[1] == "bad-model" {
 		// JSON verbs pretty-print their terminal document across lines.
-		fmt.Print("{\n \"schema\": \"localmodels.speech-event/v1\",\n \"event\": \"error\",\n \"ok\": false,\n \"code\": \"MODEL_UNKNOWN\",\n \"message\": \"unknown speech model\",\n \"model\": \"bad-model\"\n}\n")
+		_, _ = fmt.Fprint(ioCtx.stdout, "{\n \"schema\": \"localmodels.speech-event/v1\",\n \"event\": \"error\",\n \"ok\": false,\n \"code\": \"MODEL_UNKNOWN\",\n \"message\": \"unknown speech model\",\n \"model\": \"bad-model\"\n}\n")
 		return 2
 	}
 	if verb == "status" {
@@ -303,40 +469,44 @@ func runFakeSpeechTool(state string, args []string) int {
 			// concurrent mutations cannot change what this in-flight read returns.
 			data, readErr := readFileRetrying(filepath.Join(state, "speech-status.json"))
 			_ = os.WriteFile(filepath.Join(state, "speech-status-entered"), []byte("1"), 0o600)
-			waitForGateRemoval(waitGate, 30*time.Second)
+			if !waitForGateRemovalCtx(ioCtx.ctx, waitGate, 30*time.Second) {
+				return -1
+			}
 			if readErr != nil {
 				return 1
 			}
-			_, _ = os.Stdout.Write(data)
+			_, _ = ioCtx.stdout.Write(data)
 			return 0
 		}
 	}
 	if encoded, err := readFileRetrying(filepath.Join(state, "speech-"+verb+"-script.json")); err == nil {
-		return runFakeSidecarScript(state, "speech-status.json", encoded)
+		return runFakeSidecarScript(ioCtx, state, "speech-status.json", encoded)
 	}
 	if data, err := readFileRetrying(filepath.Join(state, "speech-"+verb+".json")); err == nil {
-		_, _ = os.Stdout.Write(data)
+		_, _ = ioCtx.stdout.Write(data)
 		return 0
 	}
 	switch verb {
 	case "download", "load":
-		fmt.Println(`{"schema":"localmodels.speech-event/v1","event":"progress","done_bytes":10,"total_bytes":100}`)
+		_, _ = fmt.Fprintln(ioCtx.stdout, `{"schema":"localmodels.speech-event/v1","event":"progress","done_bytes":10,"total_bytes":100}`)
 		if verb == "load" {
 			if hold, err := os.ReadFile(filepath.Join(state, "speech-load-hold-model")); err == nil && len(args) >= 2 && strings.TrimSpace(string(hold)) == args[1] {
-				time.Sleep(10 * time.Second)
+				if !sleepFakeToolCtx(ioCtx.ctx, 10*time.Second) {
+					return -1
+				}
 			}
 		}
 		return 0
 	case "configure":
-		fmt.Println(`{"schema":"localmodels.speech-config/v1","config":{"language":"zh"}}`)
+		_, _ = fmt.Fprintln(ioCtx.stdout, `{"schema":"localmodels.speech-config/v1","config":{"language":"zh"}}`)
 		return 0
 	default:
-		fmt.Println(`{"schema":"localmodels.speech-event/v1","event":"done"}`)
+		_, _ = fmt.Fprintln(ioCtx.stdout, `{"schema":"localmodels.speech-event/v1","event":"done"}`)
 		return 0
 	}
 }
 
-func runFakeTtsTool(state string, args []string) int {
+func runFakeTtsTool(ioCtx fakeToolIO, state string, args []string) int {
 	if len(args) < 1 {
 		return 3
 	}
@@ -344,9 +514,7 @@ func runFakeTtsTool(state string, args []string) int {
 	if verb == "download" || verb == "load" {
 		defer trackFakeJob(state)()
 	}
-	log, _ := os.OpenFile(filepath.Join(state, "calls.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	_, _ = fmt.Fprintf(log, "tts %s\n", strings.Join(args, " "))
-	_ = log.Close()
+	appendFakeCallLog(state, fmt.Sprintf("tts %s\n", strings.Join(args, " ")))
 
 	if verb == "--help" {
 		if rawCode, err := os.ReadFile(filepath.Join(state, "tts-help-exit")); err == nil {
@@ -354,30 +522,30 @@ func runFakeTtsTool(state string, args []string) int {
 			_, _ = fmt.Sscan(string(rawCode), &exit)
 			return exit
 		}
-		fmt.Println("usage: localmodels tts ...")
+		_, _ = fmt.Fprintln(ioCtx.stdout, "usage: localmodels tts ...")
 		return 0
 	}
 	if rawCode, err := os.ReadFile(filepath.Join(state, "tts-exit")); err == nil {
 		var exit int
 		_, _ = fmt.Sscan(string(rawCode), &exit)
 		if rawErr, err := os.ReadFile(filepath.Join(state, "tts-stderr")); err == nil {
-			_, _ = os.Stderr.Write(rawErr)
+			_, _ = ioCtx.stderr.Write(rawErr)
 		}
 		return exit
 	}
 	if verb == "download" && len(args) >= 2 && args[1] == "bad-model" {
-		fmt.Println(`{"schema":"localmodels.tts-event/v1","event":"error","ok":false,"code":"MODEL_UNKNOWN","message":"unknown","model":"bad-model"}`)
+		_, _ = fmt.Fprintln(ioCtx.stdout, `{"schema":"localmodels.tts-event/v1","event":"error","ok":false,"code":"MODEL_UNKNOWN","message":"unknown","model":"bad-model"}`)
 		return 2
 	}
 	if verb == "remove" && len(args) >= 2 && args[1] == "bad-model" {
-		fmt.Print("{\n \"schema\": \"localmodels.tts-event/v1\",\n \"event\": \"error\",\n \"ok\": false,\n \"code\": \"MODEL_UNKNOWN\",\n \"message\": \"unknown tts model\",\n \"model\": \"bad-model\"\n}\n")
+		_, _ = fmt.Fprint(ioCtx.stdout, "{\n \"schema\": \"localmodels.tts-event/v1\",\n \"event\": \"error\",\n \"ok\": false,\n \"code\": \"MODEL_UNKNOWN\",\n \"message\": \"unknown tts model\",\n \"model\": \"bad-model\"\n}\n")
 		return 2
 	}
 	if verb == "voices" {
 		for i := 1; i+1 < len(args); i++ {
 			if args[i] == "--model" {
 				if data, err := os.ReadFile(filepath.Join(state, "tts-voices-"+args[i+1]+".json")); err == nil {
-					_, _ = os.Stdout.Write(data)
+					_, _ = ioCtx.stdout.Write(data)
 					return 0
 				}
 			}
@@ -387,20 +555,20 @@ func runFakeTtsTool(state string, args []string) int {
 		var exit int
 		_, _ = fmt.Sscan(string(rawExit), &exit)
 		if exit != 0 {
-			fmt.Fprintf(os.Stderr, "simulated tts %s failure\n", verb)
+			_, _ = fmt.Fprintf(ioCtx.stderr, "simulated tts %s failure\n", verb)
 			return exit
 		}
 	}
 	if encoded, err := readFileRetrying(filepath.Join(state, "tts-"+verb+"-script.json")); err == nil {
-		return runFakeSidecarScript(state, "tts-status.json", encoded)
+		return runFakeSidecarScript(ioCtx, state, "tts-status.json", encoded)
 	}
 	if data, err := readFileRetrying(filepath.Join(state, "tts-"+verb+".json")); err == nil {
-		_, _ = os.Stdout.Write(data)
+		_, _ = ioCtx.stdout.Write(data)
 		return 0
 	}
 	switch verb {
 	case "download", "load":
-		fmt.Println(`{"schema":"localmodels.tts-event/v1","event":"progress","done_bytes":10,"total_bytes":100}`)
+		_, _ = fmt.Fprintln(ioCtx.stdout, `{"schema":"localmodels.tts-event/v1","event":"progress","done_bytes":10,"total_bytes":100}`)
 		if verb == "load" {
 			if hold, err := os.ReadFile(filepath.Join(state, "tts-load-hold-model")); err == nil && len(args) >= 2 {
 				var heldModel string
@@ -408,24 +576,24 @@ func runFakeTtsTool(state string, args []string) int {
 					heldModel = strings.TrimSpace(string(hold))
 				}
 				if heldModel == args[1] {
-					time.Sleep(10 * time.Second)
+					if !sleepFakeToolCtx(ioCtx.ctx, 10*time.Second) {
+						return -1
+					}
 				}
 			}
 		}
 		return 0
 	case "configure":
-		fmt.Println(`{"schema":"localmodels.tts-config/v1","config":{"voice":"zf_001"}}`)
+		_, _ = fmt.Fprintln(ioCtx.stdout, `{"schema":"localmodels.tts-config/v1","config":{"voice":"zf_001"}}`)
 		return 0
 	default:
-		fmt.Println(`{"schema":"localmodels.tts-event/v1","event":"done"}`)
+		_, _ = fmt.Fprintln(ioCtx.stdout, `{"schema":"localmodels.tts-event/v1","event":"done"}`)
 		return 0
 	}
 }
 
-func runFakeSetupTool(state string, args []string) int {
-	log, _ := os.OpenFile(filepath.Join(state, "calls.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	_, _ = fmt.Fprintf(log, "setup %s\n", strings.Join(args, " "))
-	_ = log.Close()
+func runFakeSetupTool(ioCtx fakeToolIO, state string, args []string) int {
+	appendFakeCallLog(state, fmt.Sprintf("setup %s\n", strings.Join(args, " ")))
 	include := false
 	for _, arg := range args {
 		if arg == "--include-models" {
@@ -435,7 +603,7 @@ func runFakeSetupTool(state string, args []string) int {
 	}
 	if include {
 		if _, err := os.Stat(filepath.Join(state, "setup-inspect-reject-include")); err == nil {
-			fmt.Fprintln(os.Stderr, "localmodels setup inspect: error: unrecognized arguments: --include-models")
+			_, _ = fmt.Fprintln(ioCtx.stderr, "localmodels setup inspect: error: unrecognized arguments: --include-models")
 			return 2
 		}
 	}
@@ -447,25 +615,22 @@ func runFakeSetupTool(state string, args []string) int {
 	}
 	data, err := readFileRetrying(filepath.Join(state, name))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "missing setup inspect fixture")
+		_, _ = fmt.Fprintln(ioCtx.stderr, "missing setup inspect fixture")
 		return 1
 	}
-	_, _ = os.Stdout.Write(data)
+	_, _ = ioCtx.stdout.Write(data)
 	return 0
 }
 
-func runFakeStackTool(state string, args []string) int {
-	log, _ := os.OpenFile(filepath.Join(state, "calls.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	_, _ = fmt.Fprintf(
-		log,
+func runFakeStackTool(ioCtx fakeToolIO, state string, args []string) int {
+	appendFakeCallLog(state, fmt.Sprintf(
 		"stack %s|LOCALMODELS_BIFROST_DIR=%s|LOCALMODELS_BIFROST_ADDR=%s\n",
 		strings.Join(args, " "),
-		os.Getenv("LOCALMODELS_BIFROST_DIR"),
-		os.Getenv("LOCALMODELS_BIFROST_ADDR"),
-	)
-	_ = log.Close()
+		ioCtx.getenv("LOCALMODELS_BIFROST_DIR"),
+		ioCtx.getenv("LOCALMODELS_BIFROST_ADDR"),
+	))
 	if len(args) > 0 && (args[0] == "hardware" || args[0] == "plan") {
-		return runFakeStackRead(state, args)
+		return runFakeStackRead(ioCtx, state, args)
 	}
 
 	hasAll := false
@@ -482,40 +647,42 @@ func runFakeStackTool(state string, args []string) int {
 	if rawDelay, err := os.ReadFile(filepath.Join(state, prefix+"-delay-ms")); err == nil {
 		var delay int
 		_, _ = fmt.Sscan(string(rawDelay), &delay)
-		time.Sleep(time.Duration(delay) * time.Millisecond)
+		if !sleepFakeToolCtx(ioCtx.ctx, time.Duration(delay)*time.Millisecond) {
+			return -1
+		}
 	}
 	if rawErr, err := os.ReadFile(filepath.Join(state, prefix+"-stderr")); err == nil {
-		_, _ = os.Stderr.Write(rawErr)
+		_, _ = ioCtx.stderr.Write(rawErr)
 	}
 	if rawCode, err := os.ReadFile(filepath.Join(state, prefix+"-exit")); err == nil {
 		var exit int
 		_, _ = fmt.Sscan(string(rawCode), &exit)
 		if data, err := readFileRetrying(filepath.Join(state, prefix+".json")); err == nil {
-			_, _ = os.Stdout.Write(data)
+			_, _ = ioCtx.stdout.Write(data)
 		}
 		return exit
 	}
 	if data, err := readFileRetrying(filepath.Join(state, prefix+".json")); err == nil {
-		_, _ = os.Stdout.Write(data)
+		_, _ = ioCtx.stdout.Write(data)
 		return 0
 	}
 	if hasAll {
-		fmt.Fprintln(os.Stderr, "localmodels stack down: error: unrecognized arguments: --all")
+		_, _ = fmt.Fprintln(ioCtx.stderr, "localmodels stack down: error: unrecognized arguments: --all")
 		return 2
 	}
-	fmt.Println(`{"schema":"localmodels.stack-down/v1","ok":true,"parts":[],"notes":[]}`)
+	_, _ = fmt.Fprintln(ioCtx.stdout, `{"schema":"localmodels.stack-down/v1","ok":true,"parts":[],"notes":[]}`)
 	return 0
 }
 
-func runFakeStackRead(state string, args []string) int {
+func runFakeStackRead(ioCtx fakeToolIO, state string, args []string) int {
 	verb := args[0]
 	if verb == "hardware" {
 		data, err := readFileRetrying(filepath.Join(state, "stack-hardware.json"))
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "missing stack hardware fixture")
+			_, _ = fmt.Fprintln(ioCtx.stderr, "missing stack hardware fixture")
 			return 1
 		}
-		_, _ = os.Stdout.Write(data)
+		_, _ = ioCtx.stdout.Write(data)
 		return 0
 	}
 	exitCode := 0
@@ -523,7 +690,7 @@ func runFakeStackRead(state string, args []string) int {
 		_, _ = fmt.Sscan(string(raw), &exitCode)
 	}
 	if data, err := readFileRetrying(filepath.Join(state, "stack-plan-stdout.json")); err == nil {
-		_, _ = os.Stdout.Write(data)
+		_, _ = ioCtx.stdout.Write(data)
 	}
 	out := ""
 	for i := 0; i+1 < len(args); i++ {
@@ -539,23 +706,27 @@ func runFakeStackRead(state string, args []string) int {
 	return exitCode
 }
 
-func runFakeSidecarScript(state, statusFile string, encoded []byte) int {
+func runFakeSidecarScript(ioCtx fakeToolIO, state, statusFile string, encoded []byte) int {
 	var script fakeScript
 	if err := json.Unmarshal(encoded, &script); err != nil {
 		return 1
 	}
 	for _, line := range script.Lines {
 		if line.WaitFile != "" {
-			waitForGateRemoval(filepath.Join(state, line.WaitFile), 30*time.Second)
+			if !waitForGateRemovalCtx(ioCtx.ctx, filepath.Join(state, line.WaitFile), 30*time.Second) {
+				return -1
+			}
 		}
 		if line.DelayMS > 0 {
-			time.Sleep(time.Duration(line.DelayMS) * time.Millisecond)
+			if !sleepFakeToolCtx(ioCtx.ctx, time.Duration(line.DelayMS)*time.Millisecond) {
+				return -1
+			}
 		}
-		fmt.Println(string(line.Line))
+		_, _ = fmt.Fprintln(ioCtx.stdout, string(line.Line))
 	}
 	if script.StatusAfter != nil {
 		if err := writeFileAtomic(state, statusFile, script.StatusAfter); err != nil {
-			fmt.Fprintf(os.Stderr, "write %s: %v\n", statusFile, err)
+			_, _ = fmt.Fprintf(ioCtx.stderr, "write %s: %v\n", statusFile, err)
 			return 1
 		}
 	}

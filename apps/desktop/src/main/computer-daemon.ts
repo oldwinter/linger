@@ -1438,8 +1438,11 @@ export class ComputerDaemonModule implements Module {
 
   // Waits boundedly for the daemon to reach "ready" (e.g. immediately after
   // `reloadBinary` restarts the Go daemon during a combined backend +
-  // localmodels update).
-  waitUntilReady(timeoutMs = 15_000): Promise<boolean> {
+  // localmodels update). Resolves `false` immediately when `signal` aborts.
+  waitUntilReady(timeoutMs = 15_000, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) {
+      return Promise.resolve(false);
+    }
     if (this.#state === "ready" && this.#child && !this.#stopping) {
       return Promise.resolve(true);
     }
@@ -1453,8 +1456,13 @@ export class ComputerDaemonModule implements Module {
         settled = true;
         clearTimeout(timer);
         off();
+        signal?.removeEventListener("abort", onAbort);
         resolve(ready);
       };
+      const onAbort = (): void => {
+        done(false);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       const off = this.#ctx!.bus.on("runtime.state", (next) => {
         if (next === "ready" && this.#child && !this.#stopping) {
           done(true);

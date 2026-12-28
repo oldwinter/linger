@@ -22,6 +22,7 @@ import (
 
 // Use real Kit processes and isolated load records. Only the engines are doubles.
 func TestKitHTTPAcrossDeployments(t *testing.T) {
+	t.Parallel()
 	python, module := kitfixture.Paths(t)
 	home := t.TempDir()
 	tool := &Tool{Python: python, ModuleDirectory: module, StateDirectory: filepath.Join(home, "state"), BaseDirectory: filepath.Join(home, "models")}

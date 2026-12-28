@@ -5,6 +5,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resetOpenKitchenStoreForTests } from "@/features/open-kitchen/open-kitchen-store";
@@ -24,10 +25,12 @@ import zhTakeoverShard from "@/i18n/locales/lingerx/cua-human-takeover.zh-CN.jso
 import { CuaHumanTakeoverBanner } from "./cua-human-takeover-banner";
 import {
   CUA_HUMAN_TAKEOVER_SESSION_ID,
+  normalizeCuaTakeoverHints,
   resolvePendingTakeoverCapsule,
   shouldShowHumanTakeoverBannerForRoom,
 } from "./cua-human-takeover-model";
 import { CuaHumanTakeoverSettingsSection } from "./cua-human-takeover-settings-section";
+import { CuaTakeoverHintCapsuleStrip } from "./cua-takeover-hint-capsule-strip";
 
 function installBridge(
   options: {
@@ -500,5 +503,302 @@ describe("CUA takeover workaround capsule privacy & room isolation (#44)", () =>
           entry.input.action === "clear_all",
       ),
     ).toBe(true);
+  });
+});
+
+describe("Issue #2696 StrictMode null-payload defense & 390px mobile containment", () => {
+  it("normalizes malformed hints arrays by dropping null/primitives/empty-id/duplicates and coercing nullable fields", () => {
+    expect(normalizeCuaTakeoverHints(null)).toEqual([]);
+    expect(normalizeCuaTakeoverHints(undefined)).toEqual([]);
+    expect(normalizeCuaTakeoverHints("corrupt")).toEqual([]);
+    expect(normalizeCuaTakeoverHints({ not: "array" })).toEqual([]);
+
+    const normalized = normalizeCuaTakeoverHints([
+      null,
+      undefined,
+      42,
+      "bad",
+      ["nested"],
+      { id: "" },
+      { id: "   " },
+      { id: 123 },
+      {
+        id: "h-valid",
+        appName: "Safari",
+        conciseHint: "Click allow",
+        useCount: 1,
+      },
+      {
+        id: "h-valid",
+        appName: "Duplicate Should Drop",
+        conciseHint: "Ignored",
+        useCount: 99,
+      },
+      {
+        id: "h-null-fields",
+        appBundleId: null,
+        appName: null,
+        windowTitlePattern: null,
+        conciseHint: null,
+        createdAt: null,
+        lastUsedAt: null,
+        useCount: null,
+      },
+      {
+        id: "h-negative-count",
+        bundleId: "com.acme.fallback",
+        conciseHint: "Use fallback bundle id",
+        useCount: -5,
+      },
+    ]);
+
+    expect(normalized).toEqual([
+      {
+        id: "h-valid",
+        appBundleId: "",
+        appName: "Safari",
+        windowTitlePattern: "",
+        conciseHint: "Click allow",
+        createdAt: "",
+        lastUsedAt: "",
+        useCount: 1,
+      },
+      {
+        id: "h-null-fields",
+        appBundleId: "",
+        windowTitlePattern: "",
+        conciseHint: "",
+        createdAt: "",
+        lastUsedAt: "",
+        useCount: 0,
+      },
+      {
+        id: "h-negative-count",
+        appBundleId: "com.acme.fallback",
+        windowTitlePattern: "",
+        conciseHint: "Use fallback bundle id",
+        createdAt: "",
+        lastUsedAt: "",
+        useCount: 0,
+      },
+    ]);
+  });
+
+  it("renders valid hints without crashing under StrictMode when daemon returns null and malformed entries, and deletes cleanly", async () => {
+    const rawHints = [
+      null,
+      {
+        id: "h-valid",
+        appName: "Safari",
+        conciseHint: "Click allow",
+        useCount: 1,
+      },
+      { id: "" },
+      {
+        id: "h-null-fields",
+        appName: null,
+        conciseHint: null,
+        useCount: null,
+      },
+    ] as unknown as CuaTakeoverHintEntry[];
+
+    installBridge();
+    const api = (window as OpenKitchenWindow).lingerDesktop!.openKitchen!;
+    vi.mocked(api.sendTakeoverInput).mockImplementation(async (_sid, input) => {
+      if (input.type === "human_takeover_hint_action") {
+        if (input.action === "list") {
+          return { ok: true, hints: rawHints };
+        }
+        if (input.action === "delete") {
+          return {
+            ok: true,
+            hints: [
+              null,
+              {
+                id: "h-null-fields",
+                appName: null,
+                conciseHint: null,
+                useCount: null,
+              },
+            ] as unknown as CuaTakeoverHintEntry[],
+          };
+        }
+      }
+      return { ok: true };
+    });
+
+    render(
+      <StrictMode>
+        <CuaHumanTakeoverSettingsSection hostAvailability="local" />
+      </StrictMode>,
+    );
+
+    const toggle = await screen.findByTestId("cua-takeover-hints-toggle");
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+
+    const validRow = await screen.findByTestId("cua-takeover-hint-row-h-valid");
+    expect(validRow).toHaveTextContent("Safari");
+    expect(validRow).toHaveTextContent("Click allow");
+    expect(validRow).toHaveTextContent("Reused 1\u00d7");
+    expect(
+      screen.getByTestId("cua-takeover-hint-row-h-null-fields"),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("cua-takeover-hint-delete-h-valid"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("cua-takeover-hint-row-h-valid")).toBeNull(),
+    );
+    expect(
+      screen.getByTestId("cua-takeover-hint-row-h-null-fields"),
+    ).toBeVisible();
+  });
+
+  it.each([null, "corrupt-string", { broken: true }])(
+    "renders empty state gracefully under StrictMode when hints payload is %o",
+    async (badHintsPayload) => {
+      installBridge();
+      const api = (window as OpenKitchenWindow).lingerDesktop!.openKitchen!;
+      vi.mocked(api.sendTakeoverInput).mockResolvedValueOnce({
+        ok: true,
+        hints: badHintsPayload as unknown as CuaTakeoverHintEntry[],
+      });
+
+      render(
+        <StrictMode>
+          <CuaHumanTakeoverSettingsSection hostAvailability="local" />
+        </StrictMode>,
+      );
+
+      const toggle = await screen.findByTestId("cua-takeover-hints-toggle");
+      await waitFor(() => expect(toggle).toBeEnabled());
+      fireEvent.click(toggle);
+
+      expect(
+        await screen.findByTestId("cua-takeover-hints-empty"),
+      ).toBeVisible();
+    },
+  );
+
+  it("enforces mobile overflow containment classes on settings card rows and delete button under StrictMode", async () => {
+    installBridge({
+      hints: [
+        {
+          id: "h-mobile-long",
+          appBundleId:
+            "com.example.superlongunbrokenbundleidentifier.withoutspaces.v2",
+          windowTitlePattern: "UnbrokenWindowTitlePatternWithoutSpaces",
+          conciseHint:
+            "Click_UnbrokenLongActionIdentifier_https://example.test/very/long/path",
+          createdAt: "2026-12-27T09:00:00Z",
+          lastUsedAt: "2026-12-27T09:00:00Z",
+          useCount: 2,
+        },
+      ],
+    });
+
+    render(
+      <StrictMode>
+        <CuaHumanTakeoverSettingsSection hostAvailability="local" />
+      </StrictMode>,
+    );
+
+    const toggle = await screen.findByTestId("cua-takeover-hints-toggle");
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+
+    const card = screen.getByTestId("cua-takeover-hints-settings");
+    expect(card.className).toContain("min-w-0");
+    expect(card.className).toContain("max-w-full");
+    expect(card.className).toContain("overflow-hidden");
+
+    const row = await screen.findByTestId(
+      "cua-takeover-hint-row-h-mobile-long",
+    );
+    expect(row.className).toContain("min-w-0");
+    expect(row.className).toContain("max-w-full");
+
+    const bundleBadge = screen.getByText(
+      "com.example.superlongunbrokenbundleidentifier.withoutspaces.v2",
+    );
+    expect(bundleBadge.className).toContain("max-w-full");
+    expect(bundleBadge.className).toContain("[overflow-wrap:anywhere]");
+
+    const hintCopy = screen.getByText(
+      "Click_UnbrokenLongActionIdentifier_https://example.test/very/long/path",
+    );
+    expect(hintCopy.className).toContain("max-w-full");
+    expect(hintCopy.className).toContain("[overflow-wrap:anywhere]");
+
+    const deleteBtn = screen.getByTestId(
+      "cua-takeover-hint-delete-h-mobile-long",
+    );
+    expect(deleteBtn.className).toContain("shrink-0");
+    expect(deleteBtn.className).toContain("self-start");
+  });
+
+  it("enforces mobile containment classes on capsule strip and tolerates null/malformed capsule payloads under StrictMode", () => {
+    const nullResult = render(
+      <StrictMode>
+        <CuaTakeoverHintCapsuleStrip
+          capsule={null as unknown as CuaHumanTakeoverHintCapsule}
+          controlsAvailable
+        />
+      </StrictMode>,
+    );
+    expect(nullResult.container.firstChild).toBeNull();
+    nullResult.unmount();
+
+    const malformedFieldsResult = render(
+      <StrictMode>
+        <CuaTakeoverHintCapsuleStrip
+          capsule={
+            {
+              capsuleId: 123,
+              appName: null,
+              summary: null,
+              expiresAt: 999999,
+              sensitiveSkipped: false,
+            } as unknown as CuaHumanTakeoverHintCapsule
+          }
+          controlsAvailable
+        />
+      </StrictMode>,
+    );
+    expect(malformedFieldsResult.container.firstChild).toBeNull();
+    malformedFieldsResult.unmount();
+
+    const longAppName =
+      "EnterpriseFinancialReportingWorkbench_UnbrokenApplicationDisplayName_2026";
+    const longSummary =
+      "Switched_FilterDropdown_To_LastQuarter_https://portal.example.test/exports/unbroken-token";
+    render(
+      <StrictMode>
+        <CuaTakeoverHintCapsuleStrip
+          capsule={makeCapsule({
+            appName: longAppName,
+            summary: longSummary,
+          })}
+          controlsAvailable
+        />
+      </StrictMode>,
+    );
+
+    const capsuleEl = screen.getByTestId("cua-takeover-hint-capsule");
+    expect(capsuleEl.className).toContain("min-w-0");
+    expect(capsuleEl.className).toContain("max-w-full");
+    expect(capsuleEl.className).toContain("overflow-hidden");
+
+    const appEl = screen.getByTestId("cua-takeover-hint-app");
+    expect(appEl.className).toContain("min-w-0");
+    expect(appEl.className).toContain("max-w-full");
+    expect(appEl.className).toContain("truncate");
+    expect(appEl.className).not.toContain("shrink-0");
+    expect(appEl).toHaveAttribute("title", longAppName);
+
+    const summaryEl = screen.getByTestId("cua-takeover-hint-summary");
+    expect(summaryEl.className).toContain("min-w-0");
+    expect(summaryEl.className).toContain("max-w-full");
+    expect(summaryEl.className).toContain("[overflow-wrap:anywhere]");
   });
 });

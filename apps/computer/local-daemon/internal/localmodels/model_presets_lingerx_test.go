@@ -4629,6 +4629,7 @@ func TestR5P1_1_StandaloneGlobalResetFailurePreservesUntouchedModelADeferredFree
 }
 
 func TestR5P1_2_NormalActionLoad9GBLimitNotRolledBackByQueuedOrFailedImmediatePut(t *testing.T) {
+	t.Parallel()
 	// Subtest 1 (TestR5ProofIdleGuard): Real placeholder oMLX subprocess verifies
 	// --memory-guard-gb CLI args stay 9 GB when queued immediate PUT (18 GB) on A
 	// is cancelled after idle B loads via ordinary Library.Act(ActionLoad) at 9 GB.
@@ -5191,6 +5192,7 @@ func TestR6P1_1_StandaloneGlobalResetRollbackDoesNotOverwriteUnloadedAndReloaded
 }
 
 func TestR6P1_2_ImmediatePutNoOpPreApplyAndStaleFenceSnapshotNeverOverwriteNewerOwnerB(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell placeholder binary test")
 	}
@@ -5595,6 +5597,7 @@ func TestR6P1_2_ImmediatePutNoOpPreApplyAndStaleFenceSnapshotNeverOverwriteNewer
 }
 
 func TestR6P2_1_StandaloneGlobalDeleteFailureCompensatesSharedOMLXProcessLimitsAndPropagatesErrors(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell placeholder binary test")
 	}
@@ -5847,6 +5850,7 @@ func TestR6P2_1_StandaloneGlobalDeleteFailureCompensatesSharedOMLXProcessLimitsA
 }
 
 func TestR7P1_1_EpochFenceAcrossLoadModelAdmissionAndCompletionPreservesNewerOwnerB(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell placeholder binary test")
 	}

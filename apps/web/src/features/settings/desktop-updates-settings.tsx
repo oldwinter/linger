@@ -1,5 +1,5 @@
 import "@/app/library-surface.css";
-import { lazy, Suspense, useEffect, useId, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import type {
@@ -7,6 +7,7 @@ import type {
   DesktopRollbackResult,
   DesktopUpdateGuardReport,
 } from "@/features/auth/desktop-update";
+import { desktopUpdateMessages } from "@/features/desktop-update/desktop-update.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { desktopUpdatesSettingsMessages as m } from "./desktop-updates-settings.messages";
@@ -80,9 +81,14 @@ export function DesktopUpdatesSettings() {
   const [updateState, setUpdateState] = useState<DesktopUpdateSnapshot>();
   const [saving, setSaving] = useState(false);
   const [acting, setActing] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [prefFailed, setPrefFailed] = useState(false);
+  const [actionFailed, setActionFailed] = useState(false);
+  const savingInFlightRef = useRef(false);
+  const actionInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     const settingsApi = bridges.settings;
     if (
       typeof settingsApi?.get !== "function" ||
@@ -110,6 +116,7 @@ export function DesktopUpdatesSettings() {
             if (typeof next?.autoInstallUpdatesWhenIdle === "boolean") {
               receivedSettings = true;
               setAutoInstall(next.autoInstallUpdatesWhenIdle);
+              setPrefFailed(false);
             }
           })
         : undefined;
@@ -131,11 +138,13 @@ export function DesktopUpdatesSettings() {
         ? updateApi.onState((next) => {
             receivedUpdate = true;
             setUpdateState(next);
+            setActionFailed(false);
           })
         : undefined;
 
     return () => {
       active = false;
+      mountedRef.current = false;
       offSettings?.();
       offUpdate?.();
     };
@@ -149,27 +158,42 @@ export function DesktopUpdatesSettings() {
   }
 
   const toggle = (next: boolean) => {
-    setFailed(false);
+    if (savingInFlightRef.current) return;
+    savingInFlightRef.current = true;
+    setPrefFailed(false);
     setSaving(true);
     bridges.settings
       ?.set({ autoInstallUpdatesWhenIdle: next })
       .then((updated) => {
+        if (!mountedRef.current) return;
         if (typeof updated?.autoInstallUpdatesWhenIdle === "boolean") {
           setAutoInstall(updated.autoInstallUpdatesWhenIdle);
         } else {
           setAutoInstall(next);
         }
       })
-      .catch(() => setFailed(true))
-      .finally(() => setSaving(false));
+      .catch(() => {
+        if (mountedRef.current) setPrefFailed(true);
+      })
+      .finally(() => {
+        savingInFlightRef.current = false;
+        if (mountedRef.current) setSaving(false);
+      });
   };
 
   const runUpdateAction = (action: (() => Promise<void>) | undefined) => {
-    if (!action) return;
+    if (!action || actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
+    setActionFailed(false);
     setActing(true);
     void action()
-      .catch(() => undefined)
-      .finally(() => setActing(false));
+      .catch(() => {
+        if (mountedRef.current) setActionFailed(true);
+      })
+      .finally(() => {
+        actionInFlightRef.current = false;
+        if (mountedRef.current) setActing(false);
+      });
   };
 
   const isWaiting = updateState?.kind === "waiting";
@@ -218,6 +242,7 @@ export function DesktopUpdatesSettings() {
             <div className="flex flex-wrap items-center gap-2">
               {typeof bridges.update?.installNow === "function" ? (
                 <Button
+                  data-voice-risk="never"
                   disabled={acting}
                   onClick={() => runUpdateAction(bridges.update?.installNow)}
                   size="compact"
@@ -228,6 +253,7 @@ export function DesktopUpdatesSettings() {
               ) : null}
               {typeof bridges.update?.cancelWait === "function" ? (
                 <Button
+                  data-voice-risk="never"
                   disabled={acting}
                   onClick={() => runUpdateAction(bridges.update?.cancelWait)}
                   size="compact"
@@ -240,12 +266,22 @@ export function DesktopUpdatesSettings() {
           ) : null}
         </div>
       ) : null}
-      {failed ? (
+      {prefFailed ? (
         <p
           className="mt-3 text-xs text-(--app-status-danger-text)"
+          data-testid="desktop-updates-pref-error"
           role="alert"
         >
           {t(m.autoInstallFailed)}
+        </p>
+      ) : null}
+      {actionFailed ? (
+        <p
+          className="mt-3 text-xs text-(--app-status-danger-text)"
+          data-testid="desktop-updates-action-error"
+          role="alert"
+        >
+          {t(desktopUpdateMessages.actionFailed)}
         </p>
       ) : null}
       {typeof bridges.update?.getGuardReport === "function" ? (

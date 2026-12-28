@@ -13,7 +13,7 @@ import {
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import {
   desktopPointChat,
@@ -37,6 +37,8 @@ import {
   MAX_CUA_BLOCKED_APP_ENTRIES,
   MAX_CUA_BLOCKED_APP_PATTERN_LEN,
   mergeBlockedAppInputs,
+  normalizeCuaBlockedAppEntries,
+  normalizeRunningCuaApps,
   presetsForPlatform,
   toUserEntryInputs,
   type ComputerPlatform,
@@ -99,8 +101,15 @@ export function CuaBlockedAppsSection({
     readonly DesktopPointChatPrivacyExclusion[]
   >([]);
 
-  // Reset transient UI drawers/notices when switching to another computer.
+  const scopeKey = `${tenantId}\0${computerId}`;
+  const activeScopeRef = useRef(scopeKey);
+  // Synchronous in-flight guard blocks same-tick double-clicks before React commits isPending.
+  const writeInFlightRef = useRef(false);
+
+  // Reset transient UI drawers/notices and write lock when switching to another computer.
   useEffect(() => {
+    activeScopeRef.current = scopeKey;
+    writeInFlightRef.current = false;
     setPickerOpen(false);
     setManualOpen(false);
     setManualValue("");
@@ -108,7 +117,10 @@ export function CuaBlockedAppsSection({
     setStatusNotice(null);
     setSaveError(null);
     setPreviewInterceptApp(null);
-  }, [computerId, tenantId]);
+    return () => {
+      writeInFlightRef.current = false;
+    };
+  }, [scopeKey]);
 
   // Read-only lookup of Desktop Point & Chat Privacy Shield exclusions for
   // optional one-way import; never mutates the original Point & Chat rules.
@@ -151,19 +163,25 @@ export function CuaBlockedAppsSection({
   });
 
   const saveMutation = useMutation({
-    mutationFn: (entries: readonly CuaBlockedAppInput[]) =>
-      saveCuaBlockedApps(client, tenantId, computerId, entries),
+    mutationFn: (vars: {
+      readonly tenantId: string;
+      readonly computerId: string;
+      readonly entries: readonly CuaBlockedAppInput[];
+    }) =>
+      saveCuaBlockedApps(client, vars.tenantId, vars.computerId, vars.entries),
     onMutate: () => {
       setSaveError(null);
     },
-    onSuccess: (updated: LocalCuaBlockedAppsView) => {
+    onSuccess: (updated: LocalCuaBlockedAppsView, vars) => {
       queryClient.setQueryData(
-        cuaBlockedAppsQueryKey(tenantId, computerId),
+        cuaBlockedAppsQueryKey(vars.tenantId, vars.computerId),
         updated,
       );
     },
-    onError: () => {
-      setSaveError(t(m.saveError));
+    onError: (_error, vars) => {
+      if (activeScopeRef.current === `${vars.tenantId}\0${vars.computerId}`) {
+        setSaveError(t(m.saveError));
+      }
     },
   });
 
@@ -171,16 +189,18 @@ export function CuaBlockedAppsSection({
   const unsupported = Boolean(data?.unsupported);
   const effectiveOnline = Boolean(isOnline && (data ? data.online : true));
   const failClosed = Boolean(data?.fail_closed);
-  const systemEntries: readonly CuaBlockedAppEntry[] = Array.isArray(
-    data?.system_entries,
-  )
-    ? data.system_entries
-    : [];
-  const userEntries: readonly CuaBlockedAppEntry[] = Array.isArray(
-    data?.entries,
-  )
-    ? data.entries
-    : [];
+  const systemEntries: readonly CuaBlockedAppEntry[] = useMemo(
+    () => normalizeCuaBlockedAppEntries(data?.system_entries, "system"),
+    [data?.system_entries],
+  );
+  const userEntries: readonly CuaBlockedAppEntry[] = useMemo(
+    () => normalizeCuaBlockedAppEntries(data?.entries, "custom"),
+    [data?.entries],
+  );
+  const runningApps = useMemo(
+    () => normalizeRunningCuaApps(runningQuery.data?.apps),
+    [runningQuery.data?.apps],
+  );
 
   const interactive = Boolean(
     effectiveOnline &&
@@ -197,6 +217,32 @@ export function CuaBlockedAppsSection({
     [privacyExclusions, platform],
   );
 
+  async function executeSave(
+    entries: readonly CuaBlockedAppInput[],
+    onSaved?: () => void,
+  ): Promise<void> {
+    if (writeInFlightRef.current || saveMutation.isPending) return;
+    const expectedScope = scopeKey;
+    if (activeScopeRef.current !== expectedScope) return;
+    writeInFlightRef.current = true;
+    try {
+      await saveMutation.mutateAsync({
+        computerId,
+        entries,
+        tenantId,
+      });
+      if (activeScopeRef.current === expectedScope) {
+        onSaved?.();
+      }
+    } catch {
+      // Failure banner is handled in saveMutation.onError for the active scope.
+    } finally {
+      if (activeScopeRef.current === expectedScope) {
+        writeInFlightRef.current = false;
+      }
+    }
+  }
+
   function commitAdditions(
     additions: readonly CuaBlockedAppInput[],
     onCommitted?: (result: {
@@ -204,7 +250,7 @@ export function CuaBlockedAppsSection({
       readonly duplicateCount: number;
     }) => void,
   ) {
-    if (!interactive) return;
+    if (!interactive || writeInFlightRef.current) return;
     const { merged, addedCount, duplicateCount } = mergeBlockedAppInputs(
       userEntries,
       additions,
@@ -219,31 +265,40 @@ export function CuaBlockedAppsSection({
     }
     setStatusNotice(null);
     setManualError(null);
-    saveMutation.mutate(merged, {
-      onSuccess: () => {
-        onCommitted?.({ addedCount, duplicateCount });
-      },
+    void executeSave(merged, () => {
+      onCommitted?.({ addedCount, duplicateCount });
     });
   }
 
   function handleRemoveEntry(targetId: string) {
-    if (!interactive) return;
+    if (!interactive || writeInFlightRef.current) return;
+    const removed = userEntries.find((entry) => entry.id === targetId);
     const remaining = toUserEntryInputs(
       userEntries.filter((entry) => entry.id !== targetId),
     );
     setStatusNotice(null);
-    saveMutation.mutate(remaining, {
-      onSuccess: () => {
-        const removed = userEntries.find((entry) => entry.id === targetId);
-        if (removed && previewInterceptApp === removed.label) {
-          setPreviewInterceptApp(null);
-        }
-      },
+    void executeSave(remaining, () => {
+      if (removed && previewInterceptApp === removed.label) {
+        setPreviewInterceptApp(null);
+      }
     });
   }
 
+  function handleRecover() {
+    if (
+      !effectiveOnline ||
+      unsupported ||
+      writeInFlightRef.current ||
+      saveMutation.isPending
+    ) {
+      return;
+    }
+    setStatusNotice(null);
+    void executeSave(toUserEntryInputs(userEntries));
+  }
+
   function handleManualSubmit() {
-    if (!interactive) return;
+    if (!interactive || writeInFlightRef.current) return;
     const parsed = inferManualBlockedAppInput(manualValue, platform, "custom");
     if (!parsed.ok) {
       setManualError(
@@ -274,7 +329,13 @@ export function CuaBlockedAppsSection({
   }
 
   function handleImportPrivacyShield() {
-    if (!interactive || importablePrivacyShieldInputs.length === 0) return;
+    if (
+      !interactive ||
+      writeInFlightRef.current ||
+      importablePrivacyShieldInputs.length === 0
+    ) {
+      return;
+    }
     commitAdditions(importablePrivacyShieldInputs, ({ addedCount }) => {
       if (addedCount === 0) {
         setStatusNotice(t(m.importPrivacyShieldAllCovered));
@@ -369,9 +430,7 @@ export function CuaBlockedAppsSection({
                     data-testid="cua-blocked-apps-recover-btn"
                     data-voice-risk="confirm"
                     disabled={saveMutation.isPending}
-                    onClick={() =>
-                      saveMutation.mutate(toUserEntryInputs(userEntries))
-                    }
+                    onClick={handleRecover}
                     size="compact"
                     tone="secondary"
                     type="button"
@@ -708,8 +767,7 @@ export function CuaBlockedAppsSection({
                       >
                         {t(m.runningPickerError)}
                       </p>
-                    ) : !runningQuery.data ||
-                      runningQuery.data.apps.length === 0 ? (
+                    ) : !runningQuery.data || runningApps.length === 0 ? (
                       <p className="mt-2.5 text-xs text-muted-foreground">
                         {t(m.runningPickerEmpty)}
                       </p>
@@ -718,7 +776,7 @@ export function CuaBlockedAppsSection({
                         className="mt-2.5 divide-y divide-border/60 rounded-lg border border-border/70 bg-card"
                         data-testid="cua-blocked-picker-list"
                       >
-                        {runningQuery.data.apps.map((app) => {
+                        {runningApps.map((app) => {
                           const key = blockedAppDedupKey(
                             app.match_kind,
                             app.pattern,

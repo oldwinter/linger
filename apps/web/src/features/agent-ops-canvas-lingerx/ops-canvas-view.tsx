@@ -2387,16 +2387,8 @@ function OpsCanvasWorkspace({
 
     if (cutConfirmWire || zoneConfirmAction) return;
 
-    if (event.key === "Escape" && zoneCreateOpen) {
-      event.preventDefault();
-      if (!createZoneMutation.isPending && !createZoneInFlightRef.current) {
-        dispatchOverlay({ type: "close_zone_create" });
-      }
-      return;
-    }
-
     const target = event.target;
-    if (
+    const isEditableTarget =
       target instanceof Element &&
       (target.tagName === "INPUT" ||
         target.tagName === "TEXTAREA" ||
@@ -2404,12 +2396,26 @@ function OpsCanvasWorkspace({
         (target instanceof HTMLElement && target.isContentEditable) ||
         Boolean(
           target.closest('input, textarea, select, [contenteditable="true"]'),
-        ))
-    ) {
-      return;
-    }
+        ));
 
     if (event.key === "Escape") {
+      if (zoneCreateOpen) {
+        event.preventDefault();
+        if (!createZoneMutation.isPending && !createZoneInFlightRef.current) {
+          dispatchOverlay({ type: "close_zone_create" });
+        }
+        return;
+      }
+
+      if (isEditableTarget) {
+        const insideZoneInspector = Boolean(
+          target.closest('[data-testid="ops-canvas-zone-inspector"]'),
+        );
+        if (!insideZoneInspector) {
+          return;
+        }
+      }
+
       if (handoffDraft) {
         event.preventDefault();
         dispatchOverlay({ type: "close_handoff_draft" });
@@ -2438,6 +2444,10 @@ function OpsCanvasWorkspace({
         event.preventDefault();
         setSelectedNodeId(null);
       }
+      return;
+    }
+
+    if (isEditableTarget) {
       return;
     }
 

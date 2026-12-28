@@ -1863,6 +1863,15 @@ components:
             $ref: "#/components/schemas/AgentRuntimeActivityContentBlock"
         progress:
           $ref: "#/components/schemas/AgentRuntimeActivityProgress"
+        tool_activity_kind:
+          type: string
+          description: >-
+            Optional bounded tool execution category (shell or python)
+            preserved across redacted delegated Task presentations without
+            exposing raw command strings, arguments, or secrets.
+          enum:
+            - shell
+            - python
     AgentRuntimeActivityUpdatedEvent:
       type: object
       additionalProperties: false

@@ -275,4 +275,26 @@ describe("Room activity batch polling", () => {
     );
     expect(result.current.failedRoomsByRoomId.has("room-running")).toBe(false);
   });
+
+  it("normalizes running_room_activities strictly into shell/python and ignores malformed values", async () => {
+    const { read, wrapper } = setup();
+    read.mockReturnValue({
+      failed_room_ids: [],
+      running_room_ids: ["room-sh", "room-py", "room-bad"],
+      running_room_activities: {
+        "room-sh": "shell",
+        "room-py": "python",
+        "room-bad": "raw-command-not-allowed" as unknown as "shell",
+      },
+    });
+    const { result } = renderHook(() => useRoomActivity("tenant-a", true), {
+      wrapper,
+    });
+    await waitFor(() =>
+      expect(result.current.runningRoomActivities).toEqual({
+        "room-py": "python",
+        "room-sh": "shell",
+      }),
+    );
+  });
 });

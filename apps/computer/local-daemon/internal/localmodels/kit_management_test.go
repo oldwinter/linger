@@ -13,6 +13,7 @@ import (
 
 // The actual supervised Kit reads isolated state. No weights or engines are needed.
 func TestKitManagementAcrossSetupAndDaemon(t *testing.T) {
+	t.Parallel()
 	tool, env := lifecycleKit(t)
 	if !tool.hasManagement() {
 		t.Skip("Kit predates HTTP management")
@@ -76,6 +77,7 @@ func TestKitManagementAcrossSetupAndDaemon(t *testing.T) {
 }
 
 func TestKitManagementReconnectOnlyReadsEvents(t *testing.T) {
+	t.Parallel()
 	var posts, reads int
 	var key string
 	const owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -122,6 +124,7 @@ func TestKitManagementReconnectOnlyReadsEvents(t *testing.T) {
 }
 
 func TestKitManagementModelLifecycle(t *testing.T) {
+	t.Parallel()
 	tool, env := lifecycleKit(t)
 	if !tool.hasManagement() {
 		t.Skip("Kit predates HTTP management")
