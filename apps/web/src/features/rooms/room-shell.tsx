@@ -1151,11 +1151,13 @@ function RoomShellContent({
       setCreateRoomOpen(false);
       setMobileNavigationOpen(false);
       const studio = "/t/" + encodeURIComponent(tenantId) + "/studio";
+      const onStudio = location.pathname === studio;
+      const studioSearch = onStudio ? location.search : "";
       void navigate(
         tower
-          ? location.pathname === studio && isTowerHash(location.hash)
-            ? studio
-            : studio + "#tower"
+          ? onStudio && isTowerHash(location.hash)
+            ? studio + studioSearch
+            : studio + studioSearch + "#tower"
           : `/t/${tenantId}/settings/general`,
       );
     }
@@ -1167,6 +1169,7 @@ function RoomShellContent({
     inert,
     location.hash,
     location.pathname,
+    location.search,
     navigate,
     onShortcutsSettings,
     simpleMode,

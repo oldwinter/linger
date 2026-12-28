@@ -1,5 +1,5 @@
 import * as T from "three";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   Camera,
   CLOSEUP_ZOOM_MAX,
@@ -10,8 +10,10 @@ import {
   OVERVIEW_ZOOM_MAX,
   OVERVIEW_ZOOM_MIN,
 } from "./camera";
+import { disposeTree } from "./geometry";
 import { plan, type Signal } from "./plan";
-import { elevation } from "./tower-builder";
+import { Screens } from "./screens";
+import { buildTower, elevation } from "./tower-builder";
 
 function building(desks: number, elsewhere = 99) {
   const cards = (room: string, count: number): Signal[] =>
@@ -517,6 +519,7 @@ it("allows perspective panning in all 6 directions on deep cropped suites (lands
   }[] = [
     { width: 1000, height: 700, orbit: [260, -150] },
     { width: 375, height: 812, orbit: [120, 220] },
+    { width: 375, height: 812, orbit: [260, 220] },
   ];
   const directions: [number, number][] = [
     [10, 0],
@@ -564,7 +567,26 @@ it("allows perspective panning in all 6 directions on deep cropped suites (lands
   }
 });
 
-it("keeps real tower vertices inside NDC [-1, 1] on every animated frame during high-zoom orbit reversal", () => {
+it("keeps real buildTower() mesh vertices inside NDC [-1, 1] on every animated frame during high-zoom orbit reversal", () => {
+  const hadDocument = "document" in globalThis;
+  const prevDocument = globalThis.document;
+  const fakeContext = new Proxy(
+    { createRadialGradient: () => ({ addColorStop: vi.fn() }) },
+    { get: (target, key) => Reflect.get(target, key) ?? vi.fn() },
+  );
+  if (!hadDocument) {
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      writable: true,
+      value: {
+        createElement: () => ({
+          width: 0,
+          height: 0,
+          getContext: () => fakeContext,
+        }),
+      },
+    });
+  }
   const towers = [
     plan(
       {
@@ -580,56 +602,71 @@ it("keeps real tower vertices inside NDC [-1, 1] on every animated frame during 
   const aspect = 1920 / 600;
   const tmp = new T.Vector3();
 
-  for (const tower of towers) {
-    const sampleVerts: T.Vector3[] = [];
-    for (let f = 0; f <= tower.roof; f++) {
-      const y0 = elevation(f);
-      for (let ix = -4; ix <= 4; ix++) {
-        for (let iz = -4; iz <= 4; iz++) {
+  try {
+    for (const tower of towers) {
+      const root = new T.Group();
+      const screens = new Screens();
+      buildTower(root, tower, "loft", false, screens);
+      root.updateMatrixWorld(true);
+
+      const sampleVerts: T.Vector3[] = [];
+      root.traverse((node) => {
+        if (!(node instanceof T.Mesh)) return;
+        const pos = node.geometry.getAttribute("position");
+        if (!pos) return;
+        const stride = Math.max(1, Math.floor(pos.count / 128));
+        for (let i = 0; i < pos.count; i += stride) {
           sampleVerts.push(
-            new T.Vector3(
-              (ix / 4) * (tower.width * 0.5),
-              y0,
-              (iz / 4) * (tower.depth * 0.5),
-            ),
+            new T.Vector3()
+              .fromBufferAttribute(pos, i)
+              .applyMatrix4(node.matrixWorld),
           );
         }
-      }
-    }
+      });
+      expect(sampleVerts.length).toBeGreaterThan(200);
 
-    const camera = new Camera();
-    camera.perspective = true;
-    camera.update(tower, aspect, 0.016, true);
-    camera.orbit(-160, 200);
-    camera.dolly(-100_000);
-    camera.update(tower, aspect, 0.016, true);
-    for (let i = 0; i < 5; i++) {
-      camera.pan(-720, 540, 600);
-    }
-    camera.update(tower, aspect, 0.016, true);
-
-    // Reverse yaw with 12 increments at 60 Hz, then let damping settle for 48 more frames.
-    for (let frame = 1; frame <= 60; frame++) {
-      if (frame <= 12) {
-        camera.orbit(320 / 12, 0);
+      const camera = new Camera();
+      camera.perspective = true;
+      camera.update(tower, aspect, 0.016, true);
+      camera.orbit(-160, 200);
+      camera.dolly(-100_000);
+      camera.update(tower, aspect, 0.016, true);
+      for (let i = 0; i < 5; i++) {
+        camera.pan(-720, 540, 600);
       }
-      camera.update(tower, aspect, 1 / 60, false);
-      camera.current.updateMatrixWorld(true);
-      let inViewport = 0;
-      for (const v of sampleVerts) {
-        tmp.copy(v).project(camera.current);
-        if (
-          tmp.x >= -1 &&
-          tmp.x <= 1 &&
-          tmp.y >= -1 &&
-          tmp.y <= 1 &&
-          tmp.z >= -1 &&
-          tmp.z <= 1
-        ) {
-          inViewport++;
+      camera.update(tower, aspect, 0.016, true);
+
+      // Reverse yaw with 12 increments at 60 Hz, then let damping settle for 48 more frames.
+      for (let frame = 1; frame <= 60; frame++) {
+        if (frame <= 12) {
+          camera.orbit(320 / 12, 0);
         }
+        camera.update(tower, aspect, 1 / 60, false);
+        camera.current.updateMatrixWorld(true);
+        let inViewport = 0;
+        for (const v of sampleVerts) {
+          tmp.copy(v).project(camera.current);
+          if (
+            tmp.x >= -1 &&
+            tmp.x <= 1 &&
+            tmp.y >= -1 &&
+            tmp.y <= 1 &&
+            tmp.z >= -1 &&
+            tmp.z <= 1
+          ) {
+            inViewport++;
+          }
+        }
+        expect(inViewport).toBeGreaterThan(0);
       }
-      expect(inViewport).toBeGreaterThan(0);
+      disposeTree(root);
+      screens.dispose();
+    }
+  } finally {
+    if (!hadDocument) {
+      Reflect.deleteProperty(globalThis, "document");
+    } else {
+      globalThis.document = prevDocument;
     }
   }
 });

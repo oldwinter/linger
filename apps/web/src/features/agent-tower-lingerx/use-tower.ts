@@ -248,17 +248,22 @@ export function useTower(
   const inboxReady = cache.getQueryState(inboxKey)?.status === "success";
   // Detect warm-cache entries that were ALREADY stale when this Tower mounted
   // synchronously on Render 1 BEFORE TanStack Query's post-mount effect starts
-  // its refetch (`useIsFetching` is still 0 on Render 1). Anchoring to
-  // `mountedAt` ensures steady-state gaps between `staleTime` (4s) and poll
-  // intervals (15s) never falsely stall `fresh`.
+  // its refetch (`useIsFetching` is still 0 on Render 1). Keep mount freshness
+  // unresolved even when hidden or offline until a post-mount fetch settles,
+  // while anchoring to `mountedAt` so steady-state gaps between `staleTime`
+  // (4s) and poll intervals (15s) never falsely stall `fresh`.
   const pendingMountRefetch =
-    visible &&
-    available &&
-    (isStaleAtMount(cache, agentOptions.queryKey, 30_000, mountedAt) ||
-      isStaleAtMount(cache, roomOptions.queryKey, 10_000, mountedAt) ||
-      isStaleAtMount(cache, snapshotKey, 4_000, mountedAt) ||
-      isStaleAtMount(cache, activityKey, 5_000, mountedAt) ||
-      isStaleAtMount(cache, inboxKey, 10_000, mountedAt));
+    isStaleAtMount(cache, agentOptions.queryKey, 30_000, mountedAt) ||
+    isStaleAtMount(cache, roomOptions.queryKey, 10_000, mountedAt) ||
+    isStaleAtMount(cache, snapshotKey, 4_000, mountedAt) ||
+    isStaleAtMount(cache, activityKey, 5_000, mountedAt) ||
+    isStaleAtMount(cache, inboxKey, 10_000, mountedAt);
+  const anyStationPaused =
+    cache.getQueryState(agentOptions.queryKey)?.fetchStatus === "paused" ||
+    cache.getQueryState(roomOptions.queryKey)?.fetchStatus === "paused" ||
+    cache.getQueryState(snapshotKey)?.fetchStatus === "paused" ||
+    cache.getQueryState(activityKey)?.fetchStatus === "paused" ||
+    cache.getQueryState(inboxKey)?.fetchStatus === "paused";
   const snapshotActorIds = useMemo(
     () =>
       snapshotSuccess && !snapshotPlaceholder && Array.isArray(snapshot?.agents)
@@ -288,7 +293,11 @@ export function useTower(
     inbox,
     visible,
     ready: baseReady,
-    fresh: baseReady && !anyStationFetching && !pendingMountRefetch,
+    fresh:
+      baseReady &&
+      !anyStationFetching &&
+      !anyStationPaused &&
+      !pendingMountRefetch,
     snapshotActorIds,
     inboxReady,
     canReview:

@@ -134,14 +134,22 @@ function getTenantInvalidationState(tenantId: string): TenantInvalidationState {
 }
 
 /**
- * Clears session-scoped studio selection invalidation history (called on
- * TeamHub cache clear / sign-out and between isolated tests).
+ * Clears session-scoped studio selection invalidation history in place (called
+ * on TeamHub cache clear / sign-out and between isolated tests), keeping all
+ * existing tenant store references synchronized with the shared state object.
  */
 export function clearStudioSelectionHistory(tenantId?: string): void {
   if (tenantId !== undefined) {
-    tenantInvalidationState.delete(tenantId || "__default__");
+    const state = tenantInvalidationState.get(tenantId || "__default__");
+    if (state) {
+      state.generation = 0;
+      state.invalidatedGenByStation.clear();
+    }
   } else {
-    tenantInvalidationState.clear();
+    for (const state of tenantInvalidationState.values()) {
+      state.generation = 0;
+      state.invalidatedGenByStation.clear();
+    }
   }
 }
 

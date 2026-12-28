@@ -298,6 +298,23 @@ export class Camera {
   private clampCacheMaxX = 0;
   private clampCacheMaxY = 0;
   private clampCacheMaxZ = 0;
+  private originCacheValid = false;
+  private originCachePersp = false;
+  private originCacheYaw = 0;
+  private originCachePitch = 0;
+  private originCacheZoom = 0;
+  private originCacheAspect = 0;
+  private originCacheBaseSize = 0;
+  private originCacheFcX = 0;
+  private originCacheFcY = 0;
+  private originCacheFcZ = 0;
+  private originCacheMinX = 0;
+  private originCacheMinY = 0;
+  private originCacheMinZ = 0;
+  private originCacheMaxX = 0;
+  private originCacheMaxY = 0;
+  private originCacheMaxZ = 0;
+  private originCacheFeasible = true;
   private clampEvalCount = 0;
   private baseSize = 0;
   private size = 0;
@@ -640,18 +657,57 @@ export class Camera {
     ) {
       let baseU = 0;
       let baseV = 0;
-      const originFeasible = this.isTowerVisibleAtPan(
-        0,
-        0,
-        right,
-        up,
-        forward,
-        halfW,
-        halfH,
-        targetDist,
-        tanHalfFov,
-        aspect,
-      );
+      let originFeasible: boolean;
+      if (
+        this.originCacheValid &&
+        this.originCachePersp === this.perspective &&
+        this.originCacheYaw === activeYaw &&
+        this.originCachePitch === activePitch &&
+        this.originCacheZoom === activeZoom &&
+        this.originCacheAspect === aspect &&
+        this.originCacheBaseSize === this.baseSize &&
+        this.originCacheFcX === this.lastFrameCenter.x &&
+        this.originCacheFcY === this.lastFrameCenter.y &&
+        this.originCacheFcZ === this.lastFrameCenter.z &&
+        this.originCacheMinX === this.towerBoxMin.x &&
+        this.originCacheMinY === this.towerBoxMin.y &&
+        this.originCacheMinZ === this.towerBoxMin.z &&
+        this.originCacheMaxX === this.towerBoxMax.x &&
+        this.originCacheMaxY === this.towerBoxMax.y &&
+        this.originCacheMaxZ === this.towerBoxMax.z
+      ) {
+        originFeasible = this.originCacheFeasible;
+      } else {
+        originFeasible = this.isTowerVisibleAtPan(
+          0,
+          0,
+          right,
+          up,
+          forward,
+          halfW,
+          halfH,
+          targetDist,
+          tanHalfFov,
+          aspect,
+        );
+        this.originCacheValid = true;
+        this.originCachePersp = this.perspective;
+        this.originCacheYaw = activeYaw;
+        this.originCachePitch = activePitch;
+        this.originCacheZoom = activeZoom;
+        this.originCacheAspect = aspect;
+        this.originCacheBaseSize = this.baseSize;
+        this.originCacheFcX = this.lastFrameCenter.x;
+        this.originCacheFcY = this.lastFrameCenter.y;
+        this.originCacheFcZ = this.lastFrameCenter.z;
+        this.originCacheMinX = this.towerBoxMin.x;
+        this.originCacheMinY = this.towerBoxMin.y;
+        this.originCacheMinZ = this.towerBoxMin.z;
+        this.originCacheMaxX = this.towerBoxMax.x;
+        this.originCacheMaxY = this.towerBoxMax.y;
+        this.originCacheMaxZ = this.towerBoxMax.z;
+        this.originCacheFeasible = originFeasible;
+      }
       if (!originFeasible) {
         // Explicit fallback when origin is infeasible: anchor binary search at
         // the projected center of `[towerBoxMin, towerBoxMax]` rather than
