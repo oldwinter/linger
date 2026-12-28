@@ -1,3 +1,5 @@
+import { createElement, StrictMode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import type {
@@ -432,5 +434,65 @@ describe("agent-computer-identity", () => {
         rooms: [makeDirectRoom("r1", "a1", "2026-12-10T02:00:00Z")],
       }),
     ).toBeNull();
+  });
+
+  it("handles null, undefined, and non-string display_name and null computer entries cleanly under StrictMode", () => {
+    expect(normalizeComputerHostName(null)).toBe("");
+    expect(normalizeComputerHostName(undefined)).toBe("");
+    expect(normalizeComputerHostName(123 as unknown as string)).toBe("");
+    expect(deriveOwnerShortName(null)).toBeUndefined();
+    expect(deriveOwnerShortName(123 as unknown as string)).toBeUndefined();
+
+    const labels = deriveShortComputerLabels([
+      {
+        computer_id: "comp-mac-1",
+        display_name: null,
+        owner_label: null,
+      },
+      null,
+      {
+        computer_id: "comp-mac-2",
+        display_name: 456 as unknown as string,
+      },
+      {
+        computer_id: "" as unknown as string,
+        display_name: "ignored",
+      },
+    ]);
+    expect(labels.get("comp-mac-1")).toBe("comp-mac-1");
+    expect(labels.get("comp-mac-2")).toBe("comp-mac-2");
+    expect(labels.size).toBe(2);
+
+    const malformedComputers = [
+      {
+        ...makeComputer("comp-mac-1", ""),
+        display_name: null as unknown as string,
+      },
+      null as unknown as LocalComputer,
+      {
+        ...makeComputer("comp-linux-2", "Workstation.local"),
+      },
+    ];
+
+    function DirectoryProbe() {
+      const directory = buildComputerDirectoryIndex(malformedComputers);
+      const item = directory.byId.get("comp-mac-1");
+      return createElement(
+        "div",
+        { "data-testid": "computer-probe" },
+        `${item?.displayName ?? ""}|${item?.shortLabel ?? ""}|${directory.computers.length}`,
+      );
+    }
+
+    const html = renderToStaticMarkup(
+      createElement(StrictMode, null, createElement(DirectoryProbe)),
+    );
+    expect(html).toContain("comp-mac-1|comp-mac-1|2");
+    expect(
+      hasUnownedLocalPlacement(
+        [makeAgent("agent-1", "comp-mac-1")],
+        malformedComputers,
+      ),
+    ).toBe(false);
   });
 });

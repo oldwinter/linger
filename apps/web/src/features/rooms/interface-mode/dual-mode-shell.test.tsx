@@ -735,6 +735,7 @@ describe("Everyday / Engineering Dual-Mode Shell (Phase 1A)", () => {
 
   it("allows Studio and hides Engineering-only places from Everyday search", () => {
     expect(isSearchPlaceVisibleInSimpleMode("studio")).toBe(true);
+    expect(isSearchPlaceVisibleInSimpleMode("moments")).toBe(false);
     expect(isSearchPlaceVisibleInSimpleMode("tools")).toBe(false);
     expect(isSearchPlaceVisibleInSimpleMode("connectors")).toBe(false);
     expect(isSearchPlaceVisibleInSimpleMode("services")).toBe(false);

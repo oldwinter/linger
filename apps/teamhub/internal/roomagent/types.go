@@ -3,6 +3,7 @@ package roomagent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -100,6 +101,8 @@ var (
 	ErrLocalComputerHasAgents          = errors.New("Local Computer still has assigned Agents")
 	ErrLocalComputerBusy               = errors.New("Local Computer still has active Operations")
 	ErrLocalSkillCapabilityUnavailable = errors.New("Local Computer does not support local Skill scanning")
+	// ErrLocalRuntimeUnavailable reports that the target Runtime is currently unavailable on an otherwise capable Local Computer.
+	ErrLocalRuntimeUnavailable = errors.New("Local Computer Runtime is currently unavailable")
 	// ErrLocalSkillPackageFailed reports a Computer-rejected local Skill packaging request.
 	ErrLocalSkillPackageFailed = errors.New("Local Computer rejected local Skill packaging")
 	// ErrLocalSkillNotFound reports a local Skill missing from the Computer's allowed runtime directories.
@@ -215,6 +218,22 @@ type LocalSkillPackageArchive struct {
 	SizeBytes                          int64
 	RiskFlags                          []string
 	ArchiveZIPBase64                   string
+}
+
+// LocalSkillGatewayError carries a structured error code returned by Agent
+// Management for a local Skill command that is neither an offline Computer nor
+// an outdated-Daemon capability mismatch.
+type LocalSkillGatewayError struct {
+	Status int
+	Code   string
+}
+
+// Error formats the local Skill gateway error using only its status and code.
+func (e *LocalSkillGatewayError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("Local Skill gateway returned HTTP %d (%s)", e.Status, e.Code)
+	}
+	return fmt.Sprintf("Local Skill gateway returned HTTP %d", e.Status)
 }
 
 // LocalSkillPackageError carries a Computer-reported local Skill packaging

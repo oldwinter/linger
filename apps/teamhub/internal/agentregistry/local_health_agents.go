@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 // ComputerHealthAgent captures an owner-placed Agent's runtime configuration,
@@ -39,15 +38,6 @@ func (s *Service) ListComputerAgentsForHealth(
 	}
 	items := make([]ComputerHealthAgent, 0, len(statuses))
 	for _, st := range statuses {
-		var configRev int64
-		if reg, regErr := s.queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
-			ActorID:  st.ActorID,
-			TenantID: tenantID,
-		}); regErr == nil {
-			configRev = reg.ConfigurationRevision
-		} else if !errors.Is(regErr, pgx.ErrNoRows) {
-			return nil, regErr
-		}
 		items = append(items, ComputerHealthAgent{
 			ActorID:                st.ActorID,
 			AgentID:                st.AgentID,
@@ -55,7 +45,7 @@ func (s *Service) ListComputerAgentsForHealth(
 			RuntimeType:            st.RuntimeType,
 			RuntimeModel:           st.Model,
 			RuntimeReasoningEffort: st.ReasoningEffort,
-			ConfigurationRevision:  configRev,
+			ConfigurationRevision:  st.ConfigurationRevision,
 			Busy:                   st.Busy,
 			PendingSwitch:          st.PendingSwitch,
 		})

@@ -193,30 +193,9 @@ func (s *Service) loadDuplicateSnapshot(ctx context.Context, input DuplicateDocu
 			if s.objects == nil {
 				return duplicateSnapshot{}, ErrObjectStoreUnavailable
 			}
-			snapshot.sourceAssets = make([]duplicateSourceAsset, 0, len(snapshot.assets))
-			for _, entry := range snapshot.assets {
-				var item duplicateSourceAsset
-				item.assetID = entry.AssetID
-				err := tx.QueryRow(ctx, `SELECT filename,media_type,sha256,size_bytes,content_object_id
-					FROM document_assets WHERE id=$1 AND tenant_id=$2 AND document_id=$3
-					AND status='available'`, entry.AssetID, source.TenantID, source.ID).Scan(
-					&item.filename, &item.mediaType, &item.sha256, &item.sizeBytes, &item.sourceObjectID,
-				)
-				if errors.Is(err, pgx.ErrNoRows) {
-					return duplicateSnapshot{}, ErrRevisionUnavailable
-				}
-				if err != nil {
-					return duplicateSnapshot{}, err
-				}
-				if item.sha256 != entry.SHA256 || item.sizeBytes != entry.SizeBytes {
-					return duplicateSnapshot{}, ErrRevisionUnavailable
-				}
-				digestBytes, err := hex.DecodeString(item.sha256)
-				if err != nil || len(digestBytes) != sha256.Size {
-					return duplicateSnapshot{}, ErrRevisionUnavailable
-				}
-				copy(item.expectedDigest[:], digestBytes)
-				snapshot.sourceAssets = append(snapshot.sourceAssets, item)
+			snapshot.sourceAssets, err = loadDuplicateSourceAssets(ctx, tx, source.TenantID, source.ID, snapshot.assets)
+			if err != nil {
+				return duplicateSnapshot{}, err
 			}
 		}
 	}

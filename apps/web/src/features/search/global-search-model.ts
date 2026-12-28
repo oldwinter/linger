@@ -200,7 +200,6 @@ const EVERYDAY_PRODUCT_PLACE_IDS: ReadonlySet<string> = new Set([
   "studio",
   "briefing",
   "dashboard",
-  "moments",
 ]);
 
 /**

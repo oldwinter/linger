@@ -23,6 +23,7 @@ import type {
   DetectedMeetingApp,
   MeetingCallDetectorPlatformCapability,
 } from "../../shared/meeting-call-detector-api.js";
+import type { Logger } from "../log.js";
 import { matchMeetingApp, type RawActiveMicClient } from "./catalog.js";
 
 export const DEFAULT_PROBE_TIMEOUT_MS = 2_000;
@@ -261,11 +262,15 @@ export function createBoundedCommandRunner(
       const stderrChunks: Buffer[] = [];
       let stderrBytes = 0;
 
-      const cleanupTimers = (): void => {
+      const clearTimeoutTimer = (): void => {
         if (timeoutTimer) {
           clearTimeout(timeoutTimer);
           timeoutTimer = undefined;
         }
+      };
+
+      const cleanupTimers = (): void => {
+        clearTimeoutTimer();
         if (sigkillTimer) {
           clearTimeout(sigkillTimer);
           sigkillTimer = undefined;
@@ -358,14 +363,22 @@ export function createBoundedCommandRunner(
         return terminatePromise;
       };
 
+      const cancelForDispose = (): Promise<void> => {
+        clearTimeoutTimer();
+        return terminateChild().finally(() => {
+          finishReject(new CallProbeAbortedError());
+        });
+      };
+
       const onAbort = (): void => {
+        clearTimeoutTimer();
         void terminateChild().finally(() => {
           finishReject(new CallProbeAbortedError());
         });
       };
 
       const cleanupListeners = (): void => {
-        activeTerminators.delete(terminateChild);
+        activeTerminators.delete(cancelForDispose);
         signal?.removeEventListener("abort", onAbort);
         cleanupTimers();
       };
@@ -384,7 +397,7 @@ export function createBoundedCommandRunner(
         reject(error);
       };
 
-      activeTerminators.add(terminateChild);
+      activeTerminators.add(cancelForDispose);
       signal?.addEventListener("abort", onAbort, { once: true });
 
       child.stdout?.on("data", (chunk: Buffer) => {
@@ -423,6 +436,7 @@ export function createBoundedCommandRunner(
       });
 
       timeoutTimer = setTimeout(() => {
+        timeoutTimer = undefined;
         void terminateChild().finally(() => {
           finishReject(new CallProbeTimeoutError(file, timeoutMs));
         });
@@ -591,31 +605,82 @@ export function parseMacDndAssertions(rawJson: string): boolean {
   }
 }
 
-/**
- * Parses Windows PowerShell read-only CapabilityAccessManager microphone
- * session & Focus Assist JSON output.
- */
-export function parseWindowsCallProbeOutput(
+export type WindowsProbeFailureReason =
+  | "exit_nonzero"
+  | "empty_stdout"
+  | "invalid_json"
+  | "spawn_error"
+  | "timeout";
+
+// Strictly allowlisted .NET / PowerShell exception type tokens ordered from
+// most specific to most general. Diagnostic logs only ever emit a compile-time
+// literal from this list (or "unknown") — never free-form stderr/stdout text.
+const ALLOWLISTED_POWERSHELL_ERROR_CLASSES = [
+  "ArgumentNullException",
+  "ArgumentException",
+  "UnauthorizedAccessException",
+  "PSSecurityException",
+  "SecurityException",
+  "CommandNotFoundException",
+  "IncompleteParseException",
+  "ParseException",
+  "ItemNotFoundException",
+  "PropertyNotFoundException",
+  "InvalidOperationException",
+  "TimeoutException",
+  "OutOfMemoryException",
+  "Win32Exception",
+  "IOException",
+  "MethodInvocationException",
+  "RuntimeException",
+] as const;
+
+export type WindowsProbeErrorClass =
+  | (typeof ALLOWLISTED_POWERSHELL_ERROR_CLASSES)[number]
+  | "unknown";
+
+const ALLOWLISTED_ERROR_CLASS_PATTERNS: ReadonlyArray<{
+  readonly token: (typeof ALLOWLISTED_POWERSHELL_ERROR_CLASSES)[number];
+  readonly pattern: RegExp;
+}> = ALLOWLISTED_POWERSHELL_ERROR_CLASSES.map((token) => ({
+  token,
+  pattern: new RegExp(`(?:^|[^A-Za-z0-9_])${token}(?:$|[^A-Za-z0-9_])`),
+}));
+
+export function classifyWindowsProbeErrorClass(
+  stderr: string,
+): WindowsProbeErrorClass {
+  if (!stderr) return "unknown";
+  for (const entry of ALLOWLISTED_ERROR_CLASS_PATTERNS) {
+    if (entry.pattern.test(stderr)) {
+      return entry.token;
+    }
+  }
+  return "unknown";
+}
+
+type ParsedWindowsCallProbe =
+  | { readonly ok: true; readonly result: MeetingCallProbeResult }
+  | { readonly ok: false; readonly result: MeetingCallProbeResult };
+
+const EMPTY_CALL_PROBE_RESULT: MeetingCallProbeResult = {
+  micActive: false,
+  activeApps: [],
+  dndActive: false,
+  rawClientCount: 0,
+};
+
+function tryParseWindowsCallProbeOutput(
   rawJson: string,
-): MeetingCallProbeResult {
+): ParsedWindowsCallProbe {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawJson.trim());
+    parsed = JSON.parse(rawJson.replace(/^\uFEFF/u, "").trim());
   } catch {
-    return {
-      micActive: false,
-      activeApps: [],
-      dndActive: false,
-      rawClientCount: 0,
-    };
+    return { ok: false, result: EMPTY_CALL_PROBE_RESULT };
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return {
-      micActive: false,
-      activeApps: [],
-      dndActive: false,
-      rawClientCount: 0,
-    };
+    return { ok: false, result: EMPTY_CALL_PROBE_RESULT };
   }
   const obj = parsed as Record<string, unknown>;
   const dndActive = obj.dndActive === true;
@@ -628,32 +693,58 @@ export function parseWindowsCallProbeOutput(
       : [];
   const activeApps: DetectedMeetingApp[] = [];
   const seenIds = new Set<string>();
+  let rawClientCount = 0;
 
   for (const item of rawApps) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const rec = item as Record<string, unknown>;
+    const name = typeof rec.name === "string" ? rec.name : undefined;
+    const bundleId =
+      typeof rec.bundleId === "string" ? rec.bundleId : undefined;
+    const executable =
+      typeof rec.executable === "string" ? rec.executable : undefined;
+    const windowTitle =
+      typeof rec.windowTitle === "string" ? rec.windowTitle : undefined;
+    if (
+      !name?.trim() &&
+      !bundleId?.trim() &&
+      !executable?.trim() &&
+      !windowTitle?.trim()
+    ) {
+      continue;
+    }
+    rawClientCount += 1;
     const matched = matchMeetingApp({
-      ...(typeof rec.name === "string" ? { name: rec.name } : {}),
-      ...(typeof rec.bundleId === "string" ? { bundleId: rec.bundleId } : {}),
-      ...(typeof rec.executable === "string"
-        ? { executable: rec.executable }
-        : {}),
-      ...(typeof rec.windowTitle === "string"
-        ? { windowTitle: rec.windowTitle }
-        : {}),
+      ...(name !== undefined ? { name } : {}),
+      ...(bundleId !== undefined ? { bundleId } : {}),
+      ...(executable !== undefined ? { executable } : {}),
+      ...(windowTitle !== undefined ? { windowTitle } : {}),
     });
     if (!matched || seenIds.has(matched.id)) continue;
     seenIds.add(matched.id);
     activeApps.push(matched);
   }
 
-  const micActive = obj.micActive === true || rawApps.length > 0;
+  const micActive = obj.micActive === true || rawClientCount > 0;
   return {
-    micActive,
-    activeApps,
-    dndActive,
-    rawClientCount: rawApps.length,
+    ok: true,
+    result: {
+      micActive,
+      activeApps,
+      dndActive,
+      rawClientCount,
+    },
   };
+}
+
+/**
+ * Parses Windows PowerShell read-only CapabilityAccessManager microphone
+ * session & Focus Assist JSON output.
+ */
+export function parseWindowsCallProbeOutput(
+  rawJson: string,
+): MeetingCallProbeResult {
+  return tryParseWindowsCallProbeOutput(rawJson).result;
 }
 
 /**
@@ -775,47 +866,200 @@ const MAC_RUNNING_APPS_JXA = [
   "JSON.stringify(out);",
 ].join(" ");
 
-// Read-only Windows PowerShell query of CapabilityAccessManager microphone
-// consent store (LastUsedTimeStop == 0 indicates an active mic consumer) plus
-// live process confirmation and Quiet Hours / Focus Assist registry status.
-// Uses a shared Generic List so helper calls append reliably across scopes.
-// NEVER opens any audio device or capture stream.
-const WINDOWS_CALL_PROBE_PS = [
-  "$ErrorActionPreference = 'SilentlyContinue';",
+// High-confidence packaged MSIX/UWP package-name -> normalized process-name
+// allowlist used ONLY when a running process's `.Path` is unreadable (e.g.
+// elevated/PPL). Short/generic single-token PFNs (e.g. `teams_...`, `app_...`,
+// `chat_...`, `meet_...`) are intentionally excluded so unrelated pathless
+// processes can never cause false-positive active-call detection.
+export const WINDOWS_PACKAGED_PATHLESS_ALLOWLIST: Readonly<
+  Record<string, readonly string[]>
+> = {
+  msteams: ["msteams"],
+  microsoftteams: ["msteams", "microsoftteams"],
+  "microsoft.teams": ["msteams", "microsoftteams"],
+  "zoomvideocommunications.zoomworkplace": ["zoom", "zoomworkplace"],
+  "zoom.workplace": ["zoom", "zoomworkplace"],
+  "zoomvideocommunications.zoommeetings": ["zoom", "zoommeetings"],
+  ciscowebexmeetings: ["webex", "ciscowebexstart", "ciscocollabhost"],
+  "cisco.webex": ["webex", "ciscowebexstart", "ciscocollabhost"],
+  webex: ["webex", "ciscowebexstart", "ciscocollabhost"],
+  "91750d7e.slack": ["slack"],
+  "com.slack.slack": ["slack"],
+  "microsoft.skypeapp": ["skype", "skypeapp"],
+};
+
+const WINDOWS_PATHLESS_DOTTED_PACKAGE_PATTERN =
+  "^[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+$";
+const WINDOWS_PATHLESS_MIN_NORM_LENGTH = 10;
+const WINDOWS_PATHLESS_GENERIC_LEAF_PATTERN =
+  "^(application|background|backgroundhost|backgroundtask|runtimebroker|servicehost|desktopapp|clientapp|helperapp|launcherapp|messenger|connector|framework|extension|component)$";
+
+const WINDOWS_KNOWN_PACKAGED_PROC_MAP_PS = Object.entries(
+  WINDOWS_PACKAGED_PATHLESS_ALLOWLIST,
+)
+  .map(([pkg, procs]) => `'${pkg}' = '${procs.join(",")}'`)
+  .join("; ");
+
+// Read-only Windows PowerShell 5.1-safe query of CapabilityAccessManager
+// microphone consent store (LastUsedTimeStop == 0 indicates an active mic
+// consumer) plus live process confirmation for BOTH NonPackaged Win32 apps and
+// packaged UWP/MSIX apps, and Quiet Hours / Focus Assist registry status.
+//
+// PowerShell 5.1 invariants:
+// - Materializes `$script:apps.ToArray()` into a plain `[object[]]` variable
+//   before constructing `[PSCustomObject]@{}` (avoids PS 5.1
+//   `System.ArgumentException: Argument types do not match` on `@($list)`).
+// - Uses targeted `-ErrorAction SilentlyContinue` and `try { ... } catch {}`
+//   around registry/process reads instead of global `$ErrorActionPreference`
+//   suppression so serialization or script errors surface cleanly.
+// - Uses single-quoted literals only (no `"` for `powershell.exe -Command`
+//   safety), zero PowerShell 7-only operators, and zero `Add-Type`.
+// - NEVER opens any audio device or capture stream.
+export const WINDOWS_CALL_PROBE_PS = [
   "$base = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone';",
-  "$running = @{};",
-  "Get-Process | ForEach-Object { $k = $_.ProcessName.ToLowerInvariant(); if (-not $running.ContainsKey($k)) { $running[$k] = @() }; $running[$k] += $_ };",
-  "$script:apps = New-Object System.Collections.Generic.List[object];",
-  "function Scan-MicKey([string]$root, [bool]$nonPackaged) {",
-  "  if (-not (Test-Path $root)) { return }",
-  "  Get-ChildItem -Path $root | ForEach-Object {",
-  "    if ($_.PSChildName -eq 'NonPackaged') { return }",
-  "    $props = Get-ItemProperty -Path $_.PSPath;",
-  "    if ($null -eq $props) { return }",
-  "    $start = [int64]($props.LastUsedTimeStart);",
-  "    $stop = [int64]($props.LastUsedTimeStop);",
+  "function Has-Prop($o, [string]$n) { return ($null -ne $o -and $null -ne $o.PSObject.Properties[$n]) };",
+  "$script:candidates = New-Object System.Collections.Generic.List[object];",
+  "function Collect-MicCandidates([string]$root, [bool]$nonPackaged) {",
+  "  $children = Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue;",
+  "  if ($null -eq $children) { return };",
+  "  foreach ($child in $children) {",
+  "    $rawKey = [string]$child.PSChildName;",
+  "    if (-not $rawKey -or -not $child.PSPath) { continue };",
+  "    if (-not $nonPackaged -and $rawKey -eq 'NonPackaged') { continue };",
+  "    $props = Get-ItemProperty -LiteralPath $child.PSPath -ErrorAction SilentlyContinue;",
+  "    if (-not (Has-Prop $props 'LastUsedTimeStart')) { continue };",
+  "    $start = [int64]0; $stop = [int64]-1;",
+  "    try {",
+  "      $start = [int64]$props.LastUsedTimeStart;",
+  "      if (Has-Prop $props 'LastUsedTimeStop') { $stop = [int64]$props.LastUsedTimeStop } else { $stop = [int64]0 }",
+  "    } catch { continue };",
   "    if ($start -gt 0 -and $stop -eq 0) {",
-  "      $rawKey = $_.PSChildName;",
-  "      $exe = if ($nonPackaged) { $rawKey -replace '#','\\' } else { $rawKey };",
-  "      $baseName = [System.IO.Path]::GetFileNameWithoutExtension($exe);",
-  "      $procKey = if ($baseName) { $baseName.ToLowerInvariant() } else { '' };",
-  "      $procs = if ($procKey -and $running.ContainsKey($procKey)) { $running[$procKey] } else { @() };",
-  "      if ($nonPackaged -and $procs.Count -eq 0) { return }",
+  "      $cand = [PSCustomObject]@{ rawKey = $rawKey; nonPackaged = $nonPackaged };",
+  "      $script:candidates.Add($cand);",
+  "    };",
+  "  };",
+  "};",
+  "Collect-MicCandidates $base $false;",
+  "Collect-MicCandidates (Join-Path $base 'NonPackaged') $true;",
+  "$script:apps = New-Object System.Collections.Generic.List[object];",
+  "if ($script:candidates.Count -gt 0) {",
+  "  $hasPackaged = $false;",
+  "  foreach ($c in $script:candidates) { if (-not $c.nonPackaged) { $hasPackaged = $true; break } };",
+  "  $byName = @{};",
+  "  $userProcs = New-Object System.Collections.Generic.List[object];",
+  "  $curSid = [int]0;",
+  "  try { $curSid = [System.Diagnostics.Process]::GetCurrentProcess().SessionId } catch {};",
+  "  $rawProcs = Get-Process -ErrorAction SilentlyContinue;",
+  "  if ($null -ne $rawProcs) {",
+  "    foreach ($p in $rawProcs) {",
+  "      $pName = ''; try { $pName = [string]$p.ProcessName } catch {};",
+  "      if (-not $pName) { continue };",
+  "      $pSid = [int]-1; try { $pSid = [int]$p.SessionId } catch {};",
+  "      if ($curSid -ne 0 -and $pSid -ge 0 -and $pSid -ne $curSid) { continue };",
+  "      $wt = ''; try { $wt = [string]$p.MainWindowTitle } catch {};",
+  "      $pPath = '';",
+  "      if ($hasPackaged) { try { if ($null -ne $p.Path) { $pPath = [string]$p.Path } } catch {} };",
+  "      $pInfo = [PSCustomObject]@{ name = $pName; path = $pPath; title = $wt };",
+  "      $k = $pName.ToLowerInvariant();",
+  "      if (-not $byName.ContainsKey($k)) { $byName[$k] = New-Object System.Collections.Generic.List[object] };",
+  "      $byName[$k].Add($pInfo);",
+  "      if ($hasPackaged) { $userProcs.Add($pInfo) };",
+  "    };",
+  "  };",
+  "  $repoLoaded = $false; $repoPkgKeys = $null;",
+  `  $knownPkgProcs = @{ ${WINDOWS_KNOWN_PACKAGED_PROC_MAP_PS} };`,
+  "  foreach ($cand in $script:candidates) {",
+  "    $rawKey = [string]$cand.rawKey;",
+  "    if ($cand.nonPackaged) {",
+  "      $exe = $rawKey -replace '#', '\\';",
+  "      $leaf = ($exe -replace '[/\\\\]+$', '') -replace '^.*[/\\\\]', '';",
+  "      $cleanName = $leaf -replace '(?i)\\.(exe|com|bat|cmd|msi|msix)$', '';",
+  "      $procKey = $cleanName.ToLowerInvariant();",
+  "      if (-not $procKey -or -not $byName.ContainsKey($procKey)) { continue };",
+  "      $matched = $byName[$procKey];",
+  "      if ($matched.Count -eq 0) { continue };",
   "      $title = '';",
-  "      foreach ($p in $procs) { if ($p.MainWindowTitle) { $title = $p.MainWindowTitle; break } };",
-  "      $script:apps.Add([PSCustomObject]@{ name = $baseName; bundleId = $(if (-not $nonPackaged) { $rawKey } else { '' }); executable = $exe; windowTitle = $title });",
-  "    }",
-  "  }",
-  "}",
-  "Scan-MicKey $base $false;",
-  "Scan-MicKey (Join-Path $base 'NonPackaged') $true;",
+  "      foreach ($mp in $matched) { if ($mp.title) { $title = $mp.title; break } };",
+  "      $entry = [PSCustomObject]@{ name = $cleanName; bundleId = ''; executable = $exe; windowTitle = $title };",
+  "      $script:apps.Add($entry);",
+  "      continue;",
+  "    };",
+  "    $idx = $rawKey.LastIndexOf('_'); $pkgName = $rawKey; $pubId = '';",
+  "    if ($idx -gt 0 -and $idx -lt ($rawKey.Length - 1)) {",
+  "      $pkgName = $rawKey.Substring(0, $idx); $pubId = $rawKey.Substring($idx + 1);",
+  "    };",
+  "    $cleanName = $pkgName -replace '(?i)\\.(exe|com|bat|cmd|msi|msix)$', '';",
+  "    $matched = New-Object System.Collections.Generic.List[object];",
+  "    $escPkg = [regex]::Escape($pkgName);",
+  "    if ($pubId) { $winAppsRe = '(?i)\\\\WindowsApps\\\\' + $escPkg + '(?:_[^\\\\]*)?_' + [regex]::Escape($pubId) + '\\\\' } else { $winAppsRe = '(?i)\\\\WindowsApps\\\\' + $escPkg + '(?:_[^\\\\]*)?\\\\' };",
+  "    foreach ($up in $userProcs) { if ($up.path -and ($up.path -match $winAppsRe)) { $matched.Add($up) } };",
+  "    if ($matched.Count -eq 0) {",
+  "      if (-not $repoLoaded) {",
+  "        $repoLoaded = $true;",
+  "        $repoPkgKeys = Get-ChildItem -LiteralPath 'HKCU:\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages' -ErrorAction SilentlyContinue;",
+  "      };",
+  "      if ($null -ne $repoPkgKeys) {",
+  "        if ($pubId) { $fullRe = '(?i)^' + $escPkg + '(?:_.*)?_' + [regex]::Escape($pubId) + '$' } else { $fullRe = '(?i)^' + $escPkg + '(?:_|$)' };",
+  "        $prefixes = New-Object System.Collections.Generic.List[string];",
+  "        foreach ($rk in $repoPkgKeys) {",
+  "          if (-not $rk.PSPath -or ([string]$rk.PSChildName -notmatch $fullRe)) { continue };",
+  "          $rProps = Get-ItemProperty -LiteralPath $rk.PSPath -ErrorAction SilentlyContinue;",
+  "          if (Has-Prop $rProps 'PackageRootFolder') {",
+  "            $rf = [string]$rProps.PackageRootFolder;",
+  "            if ($rf) { $prefixes.Add(($rf -replace '\\\\+$', '') + '\\') };",
+  "          };",
+  "        };",
+  "        if ($prefixes.Count -gt 0) {",
+  "          foreach ($up in $userProcs) {",
+  "            if (-not $up.path) { continue };",
+  "            foreach ($pref in $prefixes) {",
+  "              if ($up.path.StartsWith($pref, [System.StringComparison]::OrdinalIgnoreCase)) { $matched.Add($up); break };",
+  "            };",
+  "          };",
+  "        };",
+  "      };",
+  "    };",
+  "    if ($matched.Count -eq 0) {",
+  "      $allowedNorms = New-Object System.Collections.Generic.List[string];",
+  "      $pkgLower = $cleanName.ToLowerInvariant();",
+  "      if ($knownPkgProcs.ContainsKey($pkgLower)) {",
+  "        foreach ($tok in ([string]$knownPkgProcs[$pkgLower]).Split(',')) { if ($tok) { $allowedNorms.Add($tok) } };",
+  `      } elseif ($cleanName -match '${WINDOWS_PATHLESS_DOTTED_PACKAGE_PATTERN}') {`,
+  "        $normFull = ($cleanName -replace '[^A-Za-z0-9]+', '').ToLowerInvariant();",
+  `        if ($normFull.Length -ge ${WINDOWS_PATHLESS_MIN_NORM_LENGTH}) { $allowedNorms.Add($normFull) };`,
+  "        $candLeaf = (($cleanName -replace '^.*\\.', '') -replace '[^A-Za-z0-9]+', '').ToLowerInvariant();",
+  `        if ($candLeaf.Length -ge ${WINDOWS_PATHLESS_MIN_NORM_LENGTH} -and ($candLeaf -notmatch '${WINDOWS_PATHLESS_GENERIC_LEAF_PATTERN}')) { $allowedNorms.Add($candLeaf) };`,
+  "      };",
+  "      if ($allowedNorms.Count -gt 0) {",
+  "        foreach ($up in $userProcs) {",
+  "          if ($up.path) { continue };",
+  "          $upNorm = ($up.name -replace '[^A-Za-z0-9]+', '').ToLowerInvariant();",
+  "          if ($upNorm -and $allowedNorms.Contains($upNorm)) { $matched.Add($up) };",
+  "        };",
+  "      };",
+  "    };",
+  "    if ($matched.Count -eq 0) { continue };",
+  "    $title = ''; $exeOut = '';",
+  "    foreach ($mp in $matched) {",
+  "      if ($mp.title) { $title = $mp.title; if ($mp.path) { $exeOut = $mp.path } elseif ($mp.name) { $exeOut = $mp.name }; break };",
+  "    };",
+  "    if (-not $exeOut) { foreach ($mp in $matched) { if ($mp.path) { $exeOut = $mp.path; break } } };",
+  "    if (-not $exeOut) { foreach ($mp in $matched) { if ($mp.name) { $exeOut = $mp.name; break } } };",
+  "    if (-not $exeOut) { $exeOut = $rawKey };",
+  "    $entry = [PSCustomObject]@{ name = $cleanName; bundleId = $rawKey; executable = $exeOut; windowTitle = $title };",
+  "    $script:apps.Add($entry);",
+  "  };",
+  "};",
   "$dnd = $false;",
-  "$notif = Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings';",
-  "if ($notif -and $notif.NOC_GLOBAL_SETTING_TOASTS_ENABLED -eq 0) { $dnd = $true }",
-  "$qh = Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\QuietHours';",
-  "if ($qh -and $qh.Enable -eq 1) { $dnd = $true }",
-  "[PSCustomObject]@{ micActive = ($script:apps.Count -gt 0); apps = @($script:apps); dndActive = $dnd } | ConvertTo-Json -Compress -Depth 4;",
-].join(" ");
+  "$notif = Get-ItemProperty -LiteralPath 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings' -ErrorAction SilentlyContinue;",
+  "if ((Has-Prop $notif 'NOC_GLOBAL_SETTING_TOASTS_ENABLED') -and 0 -eq $notif.NOC_GLOBAL_SETTING_TOASTS_ENABLED) { $dnd = $true };",
+  "$qh = Get-ItemProperty -LiteralPath 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\QuietHours' -ErrorAction SilentlyContinue;",
+  "if ((Has-Prop $qh 'Enable') -and 1 -eq $qh.Enable) { $dnd = $true };",
+  "[object[]]$appsArr = $script:apps.ToArray();",
+  "[PSCustomObject]@{ micActive = ($appsArr.Length -gt 0); apps = $appsArr; dndActive = [bool]$dnd } | ConvertTo-Json -Compress -Depth 4;",
+]
+  .map((line) => line.trim())
+  .join(" ");
 
 function readBoundedPrivateText(filePath: string): string | undefined {
   try {
@@ -834,11 +1078,31 @@ function readBoundedPrivateText(filePath: string): string | undefined {
   }
 }
 
+/**
+ * Awaits every promise in a fixed-arity tuple via `Promise.allSettled` before
+ * rethrowing the first rejection. Used by parallel OS probes so sibling child
+ * processes always finish terminating before an abort or failure propagates.
+ */
+async function awaitAllSettledTuple<
+  const T extends readonly Promise<unknown>[],
+>(promises: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  const results = await Promise.allSettled(promises);
+  for (const result of results) {
+    if (result.status === "rejected") {
+      throw result.reason;
+    }
+  }
+  return results.map((result) =>
+    result.status === "fulfilled" ? result.value : undefined,
+  ) as { -readonly [K in keyof T]: Awaited<T[K]> };
+}
+
 export interface DefaultPlatformProbeOptions {
   readonly platform?: NodeJS.Platform;
   readonly runner?: BoundedCommandRunner;
   readonly homeDir?: string;
   readonly readDndFile?: (filePath: string) => string | undefined;
+  readonly log?: Pick<Logger, "warn">;
 }
 
 export function createDefaultMeetingCallProbe(
@@ -848,6 +1112,8 @@ export function createDefaultMeetingCallProbe(
   const runner = options.runner ?? createBoundedCommandRunner({ platform });
   const homeDir = options.homeDir ?? os.homedir();
   const readDndFile = options.readDndFile ?? readBoundedPrivateText;
+  const log = options.log;
+  let disposed = false;
 
   if (platform === "darwin") {
     const capability: MeetingCallDetectorPlatformCapability = {
@@ -857,7 +1123,7 @@ export function createDefaultMeetingCallProbe(
     };
 
     const readMacDnd = async (signal?: AbortSignal): Promise<boolean> => {
-      if (signal?.aborted) throw new CallProbeAbortedError();
+      if (disposed || signal?.aborted) throw new CallProbeAbortedError();
       const assertionsPath = path.join(
         homeDir,
         "Library",
@@ -890,14 +1156,17 @@ export function createDefaultMeetingCallProbe(
 
     return {
       platform,
-      getCapability: async () => capability,
+      getCapability: async (signal?: AbortSignal) => {
+        if (disposed || signal?.aborted) throw new CallProbeAbortedError();
+        return capability;
+      },
       probe: async (signal?: AbortSignal): Promise<MeetingCallProbeResult> => {
-        if (signal?.aborted) throw new CallProbeAbortedError();
+        if (disposed || signal?.aborted) throw new CallProbeAbortedError();
         const swallowNonAbort = (error: unknown): BoundedCommandResult => {
           if (error instanceof CallProbeAbortedError) throw error;
           return { stdout: "", stderr: "", exitCode: 1 };
         };
-        const [ioregRes, pmsetRes, dndActive] = await Promise.all([
+        const [ioregRes, pmsetRes, dndActive] = await awaitAllSettledTuple([
           runner
             .run("ioreg", ["-r", "-w0", "-c", "IOAudioEngine"], {
               ...(signal ? { signal } : {}),
@@ -941,7 +1210,10 @@ export function createDefaultMeetingCallProbe(
           rawClientCount: activeApps.length,
         };
       },
-      dispose: () => runner.dispose(),
+      dispose: () => {
+        disposed = true;
+        return runner.dispose();
+      },
     };
   }
 
@@ -951,12 +1223,38 @@ export function createDefaultMeetingCallProbe(
       platform: "win32",
       mode: "windows_audio_session_probe",
     };
+    let lastFailureKey: string | undefined;
+
+    const logWin32FailureOnce = (fields: {
+      readonly reason: WindowsProbeFailureReason;
+      readonly exitCode: number | null;
+      readonly stdoutBytes: number;
+      readonly stderrBytes: number;
+      readonly errorClass?: WindowsProbeErrorClass;
+    }): void => {
+      const key = `${fields.reason}:${fields.exitCode ?? "null"}:${fields.errorClass ?? "none"}`;
+      if (lastFailureKey === key) return;
+      lastFailureKey = key;
+      log?.warn("meeting_call_detector.win32_probe_failed", {
+        reason: fields.reason,
+        exitCode: fields.exitCode,
+        stdoutBytes: fields.stdoutBytes,
+        stderrBytes: fields.stderrBytes,
+        ...(fields.errorClass !== undefined
+          ? { errorClass: fields.errorClass }
+          : {}),
+      });
+    };
 
     return {
       platform,
-      getCapability: async () => capability,
+      getCapability: async (signal?: AbortSignal) => {
+        if (disposed || signal?.aborted) throw new CallProbeAbortedError();
+        return capability;
+      },
       probe: async (signal?: AbortSignal): Promise<MeetingCallProbeResult> => {
-        if (signal?.aborted) throw new CallProbeAbortedError();
+        if (disposed || signal?.aborted) throw new CallProbeAbortedError();
+        let runnerFailureReason: "timeout" | "spawn_error" | undefined;
         const res = await runner
           .run(
             "powershell.exe",
@@ -972,19 +1270,67 @@ export function createDefaultMeetingCallProbe(
           )
           .catch((error: unknown) => {
             if (error instanceof CallProbeAbortedError) throw error;
-            return { stdout: "", stderr: "", exitCode: 1 };
+            runnerFailureReason =
+              error instanceof CallProbeTimeoutError
+                ? "timeout"
+                : "spawn_error";
+            return { stdout: "", stderr: "", exitCode: null };
           });
-        if (res.exitCode !== 0 || !res.stdout.trim()) {
-          return {
-            micActive: false,
-            activeApps: [],
-            dndActive: false,
-            rawClientCount: 0,
-          };
+        const stdoutBytes = Buffer.byteLength(res.stdout, "utf8");
+        const stderrBytes = Buffer.byteLength(res.stderr, "utf8");
+        const errorClass =
+          stderrBytes > 0
+            ? classifyWindowsProbeErrorClass(res.stderr)
+            : undefined;
+        if (runnerFailureReason !== undefined) {
+          logWin32FailureOnce({
+            reason: runnerFailureReason,
+            exitCode: null,
+            stdoutBytes: 0,
+            stderrBytes: 0,
+          });
+          return EMPTY_CALL_PROBE_RESULT;
         }
-        return parseWindowsCallProbeOutput(res.stdout);
+        const stdoutTrimmed = res.stdout.trim();
+        if (res.exitCode !== 0) {
+          logWin32FailureOnce({
+            reason: "exit_nonzero",
+            exitCode: res.exitCode,
+            stdoutBytes,
+            stderrBytes,
+            errorClass: errorClass ?? "unknown",
+          });
+          return EMPTY_CALL_PROBE_RESULT;
+        }
+        if (!stdoutTrimmed) {
+          logWin32FailureOnce({
+            reason: "empty_stdout",
+            exitCode: res.exitCode,
+            stdoutBytes,
+            stderrBytes,
+            ...(errorClass !== undefined ? { errorClass } : {}),
+          });
+          return EMPTY_CALL_PROBE_RESULT;
+        }
+        const parsed = tryParseWindowsCallProbeOutput(res.stdout);
+        if (!parsed.ok) {
+          logWin32FailureOnce({
+            reason: "invalid_json",
+            exitCode: res.exitCode,
+            stdoutBytes,
+            stderrBytes,
+            ...(errorClass !== undefined ? { errorClass } : {}),
+          });
+          return parsed.result;
+        }
+        lastFailureKey = undefined;
+        return parsed.result;
       },
-      dispose: () => runner.dispose(),
+      dispose: () => {
+        disposed = true;
+        lastFailureKey = undefined;
+        return runner.dispose();
+      },
     };
   }
 
@@ -994,13 +1340,14 @@ export function createDefaultMeetingCallProbe(
     const detectLinuxBackend = async (
       signal?: AbortSignal,
     ): Promise<"pactl" | "wpctl" | "none"> => {
-      if (signal?.aborted) throw new CallProbeAbortedError();
+      if (disposed || signal?.aborted) throw new CallProbeAbortedError();
       if (cachedBackend !== undefined) return cachedBackend;
       try {
         const pactlRes = await runner.run("pactl", ["info"], {
           timeoutMs: 1_200,
           ...(signal ? { signal } : {}),
         });
+        if (disposed || signal?.aborted) throw new CallProbeAbortedError();
         if (pactlRes.exitCode === 0) {
           cachedBackend = "pactl";
           return cachedBackend;
@@ -1014,6 +1361,7 @@ export function createDefaultMeetingCallProbe(
           timeoutMs: 1_200,
           ...(signal ? { signal } : {}),
         });
+        if (disposed || signal?.aborted) throw new CallProbeAbortedError();
         if (wpctlRes.exitCode === 0) {
           cachedBackend = "wpctl";
           return cachedBackend;
@@ -1022,12 +1370,13 @@ export function createDefaultMeetingCallProbe(
         if (error instanceof CallProbeAbortedError) throw error;
         // Neither tool available.
       }
+      if (disposed || signal?.aborted) throw new CallProbeAbortedError();
       cachedBackend = "none";
       return cachedBackend;
     };
 
     const readLinuxDnd = async (signal?: AbortSignal): Promise<boolean> => {
-      if (signal?.aborted) throw new CallProbeAbortedError();
+      if (disposed || signal?.aborted) throw new CallProbeAbortedError();
       try {
         const res = await runner.run(
           "gsettings",
@@ -1063,7 +1412,7 @@ export function createDefaultMeetingCallProbe(
         };
       },
       probe: async (signal?: AbortSignal): Promise<MeetingCallProbeResult> => {
-        if (signal?.aborted) throw new CallProbeAbortedError();
+        if (disposed || signal?.aborted) throw new CallProbeAbortedError();
         const backend = await detectLinuxBackend(signal);
         if (backend === "none") {
           return {
@@ -1077,7 +1426,7 @@ export function createDefaultMeetingCallProbe(
           if (error instanceof CallProbeAbortedError) throw error;
           return { stdout: "", stderr: "", exitCode: 1 };
         };
-        const [rawClients, dndActive] = await Promise.all([
+        const [rawClients, dndActive] = await awaitAllSettledTuple([
           (async (): Promise<readonly RawActiveMicClient[]> => {
             if (backend === "pactl") {
               const res = await runner
@@ -1113,24 +1462,37 @@ export function createDefaultMeetingCallProbe(
           rawClientCount: rawClients.length,
         };
       },
-      dispose: () => runner.dispose(),
+      dispose: () => {
+        disposed = true;
+        cachedBackend = undefined;
+        return runner.dispose();
+      },
     };
   }
 
   return {
     platform,
-    getCapability: async () => ({
-      supported: false,
-      platform,
-      mode: "unsupported",
-      reason: `OS call auto-detection is not supported on platform "${platform}".`,
-    }),
-    probe: async () => ({
-      micActive: false,
-      activeApps: [],
-      dndActive: false,
-      rawClientCount: 0,
-    }),
-    dispose: () => runner.dispose(),
+    getCapability: async (signal?: AbortSignal) => {
+      if (disposed || signal?.aborted) throw new CallProbeAbortedError();
+      return {
+        supported: false,
+        platform,
+        mode: "unsupported",
+        reason: `OS call auto-detection is not supported on platform "${platform}".`,
+      };
+    },
+    probe: async (signal?: AbortSignal) => {
+      if (disposed || signal?.aborted) throw new CallProbeAbortedError();
+      return {
+        micActive: false,
+        activeApps: [],
+        dndActive: false,
+        rawClientCount: 0,
+      };
+    },
+    dispose: () => {
+      disposed = true;
+      return runner.dispose();
+    },
   };
 }

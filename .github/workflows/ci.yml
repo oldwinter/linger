@@ -1239,18 +1239,20 @@ jobs:
           if [ -d "$cache" ]; then
             find "$cache" -type f -exec touch -m -d '2 hours ago' {} +
           fi
-      # Runs the packages that hold the Windows launcher, process Job, CLI,
-      # overlay path, private file, daemon platform worker, and update swap
-      # helper code, then compiles only the remaining non-executed package
+      # Runs the packages that hold the Windows launcher, process Job, Windows
+      # DACL sandbox, CLI, overlay path, private file, daemon platform worker,
+      # and update swap helper code, plus the Windows sandboxed runtime launch
+      # contract tests, then compiles only the remaining non-executed package
       # complement so every Windows package and test builds without compiling
       # and launching the executed test binaries twice.
-      - run: go test -trimpath ./cmd/linger-computer-launcher ./cmd/linger-pi-launcher ./cmd/linger-teamhub-launcher ./internal/computercli ./internal/computerconfig ./internal/localmodels ./internal/process ./internal/platform/winprocess ./internal/platform/privatefs ./internal/platform/winupdate ./cmd/linger-computer-daemon
-      - run: go test -trimpath -v ./internal/provider -run '^TestWindowsAntigravityProbeUsesPrivateTempBase$'
+      - run: go test -trimpath ./cmd/linger-computer-launcher ./cmd/linger-pi-launcher ./cmd/linger-teamhub-launcher ./internal/computercli ./internal/computerconfig ./internal/localmodels ./internal/process ./internal/process/sandbox ./internal/platform/winprocess ./internal/platform/privatefs ./internal/platform/winupdate ./cmd/linger-computer-daemon
+      - run: go test -trimpath -v ./internal/provider -run '^(TestWindowsAntigravityProbeUsesPrivateTempBase|TestWindowsBuildOperationSandboxPolicyAllowsOwnedLaunchAcrossProviders)$'
+      - run: go test -trimpath -v ./internal/provider/native -run '^TestOwnedCommand'
       - name: Compile remaining non-executed Windows packages and tests
         run: |
           set -euo pipefail
           mapfile -t complement < <(
-            go list ./... | tr -d '\r' | grep -vE '(/cmd/linger-computer-launcher$|/cmd/linger-pi-launcher$|/cmd/linger-teamhub-launcher$|/internal/computercli$|/internal/computerconfig$|/internal/localmodels$|/internal/process$|/internal/platform/winprocess$|/internal/platform/privatefs$|/internal/platform/winupdate$|/cmd/linger-computer-daemon$|/internal/provider$)'
+            go list ./... | tr -d '\r' | grep -vE '(/cmd/linger-computer-launcher$|/cmd/linger-pi-launcher$|/cmd/linger-teamhub-launcher$|/internal/computercli$|/internal/computerconfig$|/internal/localmodels$|/internal/process$|/internal/process/sandbox$|/internal/platform/winprocess$|/internal/platform/privatefs$|/internal/platform/winupdate$|/cmd/linger-computer-daemon$|/internal/provider$|/internal/provider/native$)'
           )
           if [ "${#complement[@]}" -gt 0 ]; then
             go test -trimpath -run '^$' "${complement[@]}"

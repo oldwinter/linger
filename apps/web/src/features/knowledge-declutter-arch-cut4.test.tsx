@@ -1,21 +1,31 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
-import { StrictMode } from "react";
+import { StrictMode, type ContextType } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { loadLibraryRoute } from "@/app/routes/library-route-loaders";
+import {
+  resetExperimentalFeaturesSessionFallback,
+  setExperimentalFeatureEnabled,
+} from "@/features/labs/experimental-features-store";
+import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { RoomNavigation } from "@/features/rooms/room-navigation";
 import { navigationFixture } from "@/features/rooms/room-navigation.fixtures";
+import { isSearchPlaceVisibleInSimpleMode } from "@/features/search/global-search-model";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { WrappedBanner } from "@/features/wrapped-lingerx/wrapped-banner-slot";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 function LocationEcho() {
   return <output data-testid="location-echo">{useLocation().pathname}</output>;
 }
 
 afterEach(() => {
+  window.localStorage.clear();
+  resetExperimentalFeaturesSessionFallback();
   vi.restoreAllMocks();
 });
 
@@ -180,6 +190,74 @@ describe("Arch Cut 4 — Knowledge Domain Declutter", () => {
         name: "Pulse",
       }),
     ).toBeVisible();
+    engineering.unmount();
+  });
+
+  it("excludes Personal Pulse (moments) from Everyday search places and gates /library/pinned-cards behind Labs (#2927)", async () => {
+    expect(isSearchPlaceVisibleInSimpleMode("moments")).toBe(false);
+
+    const { Component: PinnedCardsRoute } =
+      await loadLibraryRoute("pinned-cards");
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/pinned-widgets", () => ({
+      desktop_pinned_count: 0,
+      items: [],
+      max_desktop_pinned: 3,
+      max_widgets: 20,
+    }));
+
+    const renderPinnedRoute = (simple: boolean) =>
+      render(
+        <StrictMode>
+          <QueryClientProvider
+            client={
+              new QueryClient({
+                defaultOptions: { queries: { retry: false } },
+              })
+            }
+          >
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter
+                initialEntries={[`/t/${tenantId}/library/pinned-cards`]}
+              >
+                <InterfaceContext
+                  value={{ simple } as ContextType<typeof InterfaceContext>}
+                >
+                  <ExperimentalFeaturesProvider accountId="acct_cut4_pinned">
+                    <Routes>
+                      <Route
+                        element={<PinnedCardsRoute />}
+                        path="/t/:tenantId/library/pinned-cards"
+                      />
+                    </Routes>
+                  </ExperimentalFeaturesProvider>
+                </InterfaceContext>
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+    // Everyday Mode with Labs off renders the Labs isolation gate, not PinnedWidgetsPage.
+    const everyday = renderPinnedRoute(true);
+    expect(
+      screen.getByTestId("experimental-route-gate-tear-off-pinned-cards"),
+    ).toBeVisible();
+    expect(screen.queryByTestId("pinned-widgets-empty")).toBeNull();
+    everyday.unmount();
+
+    // Engineering Mode with tear-off-pinned-cards enabled renders PinnedWidgetsPage normally.
+    setExperimentalFeatureEnabled(
+      "acct_cut4_pinned",
+      "tear-off-pinned-cards",
+      true,
+    );
+    const engineering = renderPinnedRoute(false);
+    expect(
+      screen.queryByTestId("experimental-route-gate-tear-off-pinned-cards"),
+    ).toBeNull();
+    expect(await screen.findByTestId("pinned-widgets-empty")).toBeVisible();
     engineering.unmount();
   });
 });

@@ -677,19 +677,64 @@ func (s *Service) ResolveSpeechState(
 	}
 	res := evaluateSpeechResolution(settings, computers, tenantID, actorID, sonioxConfigured, localSpeech, localASRURL, now)
 	if res.Dispatch != nil && localSpeech && len(computers) > 0 && settings.TtsEngine == TtsEngineLocal {
-		ttsSnapshots := make(map[string][]byte, len(computers))
+		onlineComputerIDs := make([]string, 0, len(computers))
 		for _, computer := range computers {
-			if !computerIsOnline(computer.Status, computer.LastSeenAt, now) {
-				continue
+			if computerIsOnline(computer.Status, computer.LastSeenAt, now) {
+				onlineComputerIDs = append(onlineComputerIDs, computer.ComputerID)
 			}
-			snapshot, snapErr := s.queries.GetLocalComputerTtsSnapshot(ctx, computer.ComputerID)
-			if snapErr == nil && len(snapshot) > 0 {
-				ttsSnapshots[computer.ComputerID] = snapshot
+		}
+		ttsSnapshots, snapErr := loadLocalComputerTtsSnapshots(ctx, s.queries, onlineComputerIDs)
+		if snapErr != nil {
+			if errors.Is(snapErr, context.Canceled) || errors.Is(snapErr, context.DeadlineExceeded) {
+				return SpeechResolution{}, snapErr
 			}
+			if s.logger != nil {
+				s.logger.WarnContext(ctx, "voice.resolve_local_tts_snapshots_failed",
+					"tenant_id", tenantID,
+					"actor_id", actorID,
+					"computer_count", len(onlineComputerIDs),
+					"error", snapErr,
+				)
+			}
+			ttsSnapshots = map[string][]byte{}
 		}
 		res.Dispatch.Tts = evaluateLocalTtsDispatch(settings, computers, ttsSnapshots, tenantID, actorID, now)
 	}
 	return res, nil
+}
+
+const localComputerTtsSnapshotBatchSize = 500
+
+func loadLocalComputerTtsSnapshots(ctx context.Context, queries *store.Queries, computerIDs []string) (map[string][]byte, error) {
+	snapshots := make(map[string][]byte, len(computerIDs))
+	if len(computerIDs) == 0 {
+		return snapshots, nil
+	}
+	seen := make(map[string]struct{}, len(computerIDs))
+	unique := make([]string, 0, len(computerIDs))
+	for _, id := range computerIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	for start := 0; start < len(unique); start += localComputerTtsSnapshotBatchSize {
+		end := min(start+localComputerTtsSnapshotBatchSize, len(unique))
+		rows, err := queries.ListLocalComputerTtsSnapshotsByComputerIDs(ctx, unique[start:end])
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if len(row.Snapshot) > 0 {
+				snapshots[row.ComputerID] = row.Snapshot
+			}
+		}
+	}
+	return snapshots, nil
 }
 
 // HasLocalSpeechEnabled reports whether any non-removed Computer has reported

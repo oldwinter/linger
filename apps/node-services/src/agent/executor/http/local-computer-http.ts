@@ -18,6 +18,7 @@ import {
   LocalModelSourceError,
   LocalRoutinePrecheckError,
   LocalRuntimeSetupError,
+  LocalRuntimeUnavailableError,
   LocalSkillOperationError,
   LocalSystemTelemetryError,
   type LocalAiControlActionName,
@@ -3637,10 +3638,17 @@ const localSkillRequestError = (error: unknown): Error => {
       error.message,
     );
   }
+  if (error instanceof LocalRuntimeUnavailableError) {
+    return new LocalComputerHttpError(
+      409,
+      "LOCAL_RUNTIME_UNAVAILABLE",
+      error.message,
+    );
+  }
   if (error instanceof LocalComputerCapabilityError) {
     return new LocalComputerHttpError(
       409,
-      "local_skill_capability_unavailable",
+      "LOCAL_SKILL_CAPABILITY_UNAVAILABLE",
       error.message,
     );
   }

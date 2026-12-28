@@ -9,6 +9,8 @@ import {
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { loadLibraryRoute } from "@/app/routes/library-route-loaders";
+import { loadSecondaryRoute } from "@/app/routes/secondary-route-loaders";
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import { ToastViewport } from "@/components/ui/toast";
 import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
@@ -23,10 +25,12 @@ import { TearOffHandle } from "@/features/rooms/chat/message-action-button";
 import { OwnMessageReceipts } from "@/features/rooms/chat/own-message-receipts";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { LayoutLauncher } from "@/features/rooms/living-ui/launcher";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import uxA11yW1ZhCN from "@/i18n/locales/lingerx/ux-a11y-w1.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import {
   EXPERIMENTAL_FEATURES,
@@ -350,7 +354,12 @@ describe("Experimental features (Labs)", () => {
     expect(screen.getByTestId("labs-simple-mode-notice")).toBeTruthy();
   });
 
-  it.each(["life-alchemy", "live-studio", "voice-companion-bot-fm"] as const)(
+  it.each([
+    "life-alchemy",
+    "tear-off-pinned-cards",
+    "live-studio",
+    "voice-companion-bot-fm",
+  ] as const)(
     "keeps the opt-in gate and shows Everyday restrictions for %s",
     async (featureId) => {
       const load = vi.fn(async () => ({
@@ -413,6 +422,131 @@ describe("Experimental features (Labs)", () => {
     });
     expect(loadSpy).toHaveBeenCalledTimes(1);
     expect(readExperimentalFeatures("acct_route")["life-alchemy"]).toBe(true);
+  });
+
+  it("gates every standalone experimental route loader including /library/pinned-cards and mounts PinnedWidgetsPage only when enabled (#2927)", async () => {
+    const [
+      lifeAlchemyRoute,
+      pinnedCardsRoute,
+      studioRoute,
+      briefingRoute,
+      worldRadioRoute,
+    ] = await Promise.all([
+      loadLibraryRoute("life-alchemy"),
+      loadLibraryRoute("pinned-cards"),
+      loadSecondaryRoute("studio"),
+      loadSecondaryRoute("briefing"),
+      loadSecondaryRoute("world-radio"),
+    ]);
+
+    expect(lifeAlchemyRoute.Component.displayName).toBe(
+      "GatedExperimentalRoute(life-alchemy)",
+    );
+    expect(pinnedCardsRoute.Component.displayName).toBe(
+      "GatedExperimentalRoute(tear-off-pinned-cards)",
+    );
+    expect(studioRoute.Component.displayName).toBe(
+      "GatedExperimentalRoute(live-studio)",
+    );
+    expect(briefingRoute.Component.displayName).toBe(
+      "GatedExperimentalRoute(voice-companion-bot-fm)",
+    );
+    expect(worldRadioRoute.Component.displayName).toBe(
+      "GatedExperimentalRoute(voice-companion-bot-fm)",
+    );
+
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let pinnedWidgetsRequests = 0;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/pinned-widgets", () => {
+      pinnedWidgetsRequests += 1;
+      return {
+        desktop_pinned_count: 0,
+        items: [],
+        max_desktop_pinned: 3,
+        max_widgets: 20,
+      };
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const PinnedCardsRouteComponent = pinnedCardsRoute.Component;
+
+    // 1. Everyday Mode with Labs off: direct navigation hits ExperimentalRouteGate and never mounts PinnedWidgetsPage.
+    const everydayView = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={[`/t/${tenantId}/library/pinned-cards`]}
+          >
+            <InterfaceContext value={createInterfaceContextValue(true)}>
+              <ExperimentalFeaturesProvider accountId="acct_pinned_gate">
+                <Routes>
+                  <Route
+                    element={<PinnedCardsRouteComponent />}
+                    path="/t/:tenantId/library/pinned-cards"
+                  />
+                </Routes>
+              </ExperimentalFeaturesProvider>
+            </InterfaceContext>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      screen.getByTestId("experimental-route-gate-tear-off-pinned-cards"),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", {
+        name: "Commute briefing tear-off & Pinned live cards is currently turned off",
+      }),
+    ).toBeVisible();
+    expect(screen.getByText(/Simple Mode is active\./i)).toBeVisible();
+    expect(screen.queryByTestId("pinned-widgets-cloud-quota")).toBeNull();
+    expect(screen.queryByTestId("pinned-widgets-empty")).toBeNull();
+    expect(pinnedWidgetsRequests).toBe(0);
+    everydayView.unmount();
+
+    // 2. Engineering Mode with tear-off-pinned-cards enabled: renders PinnedWidgetsPage normally without Everyday banner.
+    setExperimentalFeatureEnabled(
+      "acct_pinned_gate",
+      "tear-off-pinned-cards",
+      true,
+    );
+    const engineeringView = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={[`/t/${tenantId}/library/pinned-cards`]}
+          >
+            <InterfaceContext value={createInterfaceContextValue(false)}>
+              <ExperimentalFeaturesProvider accountId="acct_pinned_gate">
+                <Routes>
+                  <Route
+                    element={<PinnedCardsRouteComponent />}
+                    path="/t/:tenantId/library/pinned-cards"
+                  />
+                </Routes>
+              </ExperimentalFeaturesProvider>
+            </InterfaceContext>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      screen.queryByTestId("experimental-route-gate-tear-off-pinned-cards"),
+    ).toBeNull();
+    expect(screen.queryByTestId("experimental-route-simple-banner")).toBeNull();
+    expect(await screen.findByTestId("pinned-widgets-empty")).toBeVisible();
+    expect(screen.getByTestId("pinned-widgets-cloud-quota")).toHaveTextContent(
+      "0 / 20 saved",
+    );
+    expect(pinnedWidgetsRequests).toBeGreaterThanOrEqual(1);
+    engineeringView.unmount();
+    queryClient.clear();
   });
 
   it("hides Instant Replay, TearOffHandle, TearOffHost, LayoutLauncher, and BotFmMiniBar by default and cleans up on disable", () => {

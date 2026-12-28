@@ -221,32 +221,10 @@ var lookupBundleInstances = func(ctx context.Context, bundleID string) (pids []i
 	return pids, names
 }
 
-// lookupAppBundleByName resolves an app display name to its macOS bundle ID.
-var lookupAppBundleByName = func(ctx context.Context, name string) (bundleID, appName string, ok bool) {
-	if runtime.GOOS != "darwin" || strings.TrimSpace(name) == "" {
-		return "", "", false
-	}
-	if pid, err := lsappPID(ctx, name); err == nil && pid > 0 {
-		if b, n, found := pidAppIdentity(ctx, pid); found {
-			return b, n, true
-		}
-	}
-	path := sanitizeMacAppBundlePath(appPathByName(ctx, name))
-	if path == "" {
-		return "", "", false
-	}
-	ctx, cancel := context.WithTimeout(ctx, macLookupTimeout)
-	defer cancel()
-	out, err := runBoundedCommandOutput(ctx, 64*1024, "/usr/bin/mdls", "-name", "kMDItemCFBundleIdentifier", "-raw", "--", path)
-	if err != nil {
-		return "", "", false
-	}
-	bundle := strings.TrimSpace(string(out))
-	if bundle == "" || bundle == "(null)" {
-		return "", "", false
-	}
-	return bundle, name, true
-}
+// lookupAppBundleByName resolves an app display name or bundle path to its
+// macOS bundle ID, falling back to direct .app bundle Info.plist inspection
+// when Launch Services or Spotlight indexing is unavailable.
+var lookupAppBundleByName = lookupDarwinAppBundleByName
 
 // parseLSAppInfo extracts CFBundleIdentifier and LSDisplayName from
 // `lsappinfo info -only bundleid,name` output.
@@ -396,8 +374,9 @@ type darwinAppBundleLookupResult struct {
 }
 
 type darwinAppBundleLookupCache struct {
-	mu      sync.Mutex
-	entries map[string]darwinAppBundleLookupResult
+	mu          sync.Mutex
+	entries     map[string]darwinAppBundleLookupResult
+	pathEntries map[string]darwinAppBundleLookupResult
 }
 
 func withDarwinAppBundleLookupCache(ctx context.Context) context.Context {
@@ -408,7 +387,8 @@ func withDarwinAppBundleLookupCache(ctx context.Context) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, darwinAppBundleCacheKey{}, &darwinAppBundleLookupCache{
-		entries: make(map[string]darwinAppBundleLookupResult, 4),
+		entries:     make(map[string]darwinAppBundleLookupResult, 4),
+		pathEntries: make(map[string]darwinAppBundleLookupResult, 2),
 	})
 }
 
@@ -431,34 +411,7 @@ func canonicalDarwinAppLookupName(raw string) string {
 }
 
 func lookupAppBundleByNameCached(ctx context.Context, name string) (bundleID, appName string, ok bool) {
-	query := canonicalDarwinAppLookupName(name)
-	if query == "" {
-		return "", "", false
-	}
-	key := strings.ToLower(query)
-	var cache *darwinAppBundleLookupCache
-	if ctx != nil {
-		cache, _ = ctx.Value(darwinAppBundleCacheKey{}).(*darwinAppBundleLookupCache)
-	}
-	if cache != nil {
-		cache.mu.Lock()
-		cached, hit := cache.entries[key]
-		cache.mu.Unlock()
-		if hit {
-			return cached.bundleID, cached.appName, cached.ok
-		}
-	}
-	bundleID, appName, ok = lookupAppBundleByName(ctx, query)
-	if cache != nil {
-		cache.mu.Lock()
-		cache.entries[key] = darwinAppBundleLookupResult{
-			bundleID: bundleID,
-			appName:  appName,
-			ok:       ok,
-		}
-		cache.mu.Unlock()
-	}
-	return bundleID, appName, ok
+	return lookupAppBundleByNameCachedWithExplicit(ctx, name)
 }
 
 // resolveAppTarget identifies the macOS application (BundleID, App) targeted by

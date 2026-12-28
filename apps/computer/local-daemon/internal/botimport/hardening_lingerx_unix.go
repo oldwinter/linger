@@ -16,6 +16,10 @@ func isSymlinkLoopErr(err error) bool {
 	return errors.Is(err, syscall.ELOOP)
 }
 
+func isReparsePoint(string, os.FileInfo) bool {
+	return false
+}
+
 func hasMultipleHardLinks(info os.FileInfo) bool {
 	if info == nil {
 		return true

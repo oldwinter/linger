@@ -781,7 +781,7 @@ export class HerdrCoreLocalBridge {
   #resolvedLoginShellEnv: Readonly<Record<string, string>> | undefined;
   #resumeListener: (() => void) | undefined;
   #uxTickTimer: ReturnType<typeof setInterval> | undefined;
-  #uxTickRunning = false;
+  #activeUxTick: object | undefined;
   #lifecycleEpoch = 0;
   #running = false;
   #startPromise: Promise<number> | undefined;
@@ -834,7 +834,7 @@ export class HerdrCoreLocalBridge {
 
   #createUxV3Service(): HerdrCoreUxV3Service {
     const options = this.#options;
-    return new HerdrCoreUxV3Service({
+    const service = new HerdrCoreUxV3Service({
       ...(options.uxStateDir !== undefined
         ? { stateDir: options.uxStateDir }
         : {}),
@@ -845,7 +845,47 @@ export class HerdrCoreLocalBridge {
         ? { agyHomeDir: options.uxAgyHomeDir }
         : {}),
       ...(options.uxNow !== undefined ? { now: options.uxNow } : {}),
+      onBackgroundWorkChanged: () => {
+        if (this.#uxV3 === service) {
+          this.#syncUxV3TickTimer();
+        }
+      },
     });
+    return service;
+  }
+
+  #uxTickIntervalMs(): number {
+    return Math.max(25, this.#options.uxTickIntervalMs ?? 3_000);
+  }
+
+  #clearUxV3TickTimer(): void {
+    if (this.#uxTickTimer) {
+      clearInterval(this.#uxTickTimer);
+      this.#uxTickTimer = undefined;
+    }
+  }
+
+  #startUxV3TickInterval(): ReturnType<typeof setInterval> {
+    const uxTickMs = this.#uxTickIntervalMs();
+    const timer = setInterval(() => {
+      void this.#runUxV3Tick(uxTickMs);
+    }, uxTickMs);
+    timer.unref?.();
+    return timer;
+  }
+
+  #syncUxV3TickTimer(): void {
+    if (
+      !this.#running ||
+      !this.#server ||
+      !this.#uxV3.hasActiveBackgroundWorkSync()
+    ) {
+      this.#clearUxV3TickTimer();
+      return;
+    }
+    if (!this.#uxTickTimer) {
+      this.#uxTickTimer = this.#startUxV3TickInterval();
+    }
   }
 
   #isEpochActive(epoch: number): boolean {
@@ -1089,6 +1129,11 @@ export class HerdrCoreLocalBridge {
         if (this.#uxV3Disposed) {
           recreatedUxV3 = this.#createUxV3Service();
         }
+        const targetUxV3 = recreatedUxV3 ?? this.#uxV3;
+        await targetUxV3.ensureLoaded();
+        if (this.#lifecycleEpoch !== startEpoch) {
+          throw new Error("HerdrCoreLocalBridge stopped during start");
+        }
         if (this.#options.powerMonitor && !this.#resumeListener) {
           const onResume = (): void => {
             this.#handleOsResume();
@@ -1096,16 +1141,12 @@ export class HerdrCoreLocalBridge {
           registeredResumeListener = onResume;
           this.#options.powerMonitor.on("resume", onResume);
         }
-        const uxTickMs = Math.max(25, this.#options.uxTickIntervalMs ?? 3_000);
-        if (!this.#uxTickTimer) {
-          uxTickTimer = setInterval(() => {
-            void this.#runUxV3Tick(uxTickMs);
-          }, uxTickMs);
-          uxTickTimer.unref?.();
-        }
         this.#options.log?.info("herdr_core.bridge_started", {
           port: boundPort,
         });
+        if (!this.#uxTickTimer && targetUxV3.hasActiveBackgroundWorkSync()) {
+          uxTickTimer = this.#startUxV3TickInterval();
+        }
       } catch (error) {
         if (uxTickTimer) {
           try {
@@ -1226,6 +1267,7 @@ export class HerdrCoreLocalBridge {
     });
     this.#closeAllSseStreams();
     void this.detect().catch(() => undefined);
+    this.#syncUxV3TickTimer();
     this.#options.onResume?.();
   }
 
@@ -1235,10 +1277,8 @@ export class HerdrCoreLocalBridge {
     const pendingStart = this.#startPromise;
     this.#startPromise = undefined;
     this.#detachResumeListener();
-    if (this.#uxTickTimer) {
-      clearInterval(this.#uxTickTimer);
-      this.#uxTickTimer = undefined;
-    }
+    this.#clearUxV3TickTimer();
+    this.#activeUxTick = undefined;
     if (!this.#uxV3Disposed) {
       this.#uxV3.dispose();
       this.#uxV3Disposed = true;
@@ -3939,10 +3979,20 @@ export class HerdrCoreLocalBridge {
   }
 
   async #runUxV3Tick(recheckIntervalMs: number): Promise<void> {
-    if (this.#uxTickRunning || !this.#server) return;
+    if (this.#activeUxTick !== undefined || !this.#running || !this.#server) {
+      return;
+    }
     const epoch = this.#lifecycleEpoch;
     const uxV3 = this.#uxV3;
-    this.#uxTickRunning = true;
+    if (!uxV3.hasActiveBackgroundWorkSync()) {
+      this.#clearUxV3TickTimer();
+      return;
+    }
+    if (!uxV3.hasDueBackgroundWorkSync()) {
+      return;
+    }
+    const tickToken = {};
+    this.#activeUxTick = tickToken;
     try {
       const { target, detection } = await this.#resolveFastDialTarget();
       if (
@@ -4096,7 +4146,12 @@ export class HerdrCoreLocalBridge {
     } catch {
       // Never crash the Electron main process on a background UX tick error.
     } finally {
-      this.#uxTickRunning = false;
+      if (this.#activeUxTick === tickToken) {
+        this.#activeUxTick = undefined;
+      }
+      if (this.#isEpochActive(epoch) && this.#uxV3 === uxV3) {
+        this.#syncUxV3TickTimer();
+      }
     }
   }
 
