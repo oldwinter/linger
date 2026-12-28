@@ -21,7 +21,19 @@ import { personalPulseV2Messages as v2m } from "./personal-pulse-v2.messages";
 
 export const CURATION_FOCUS_PROMPT_MAX_CODE_POINTS = 400;
 export const CURATION_MUTED_TOPICS_MAX = 32;
+export const CURATION_MUTED_TOPIC_MAX_CODE_POINTS = 120;
 export const CURATION_DEFAULT_MORNING_HOUR = 7;
+export const ENTITY_ANCHOR_MAX_CODE_POINTS = 120;
+export const ENTITY_ANCHORS_MAX = 12;
+export const GOAL_CHECKPOINT_TITLE_MAX_CODE_POINTS = 180;
+export const GOAL_CHECKPOINTS_MAX = 24;
+export const GOAL_EVIDENCE_NOTE_MAX_CODE_POINTS = 320;
+export const IDEA_TAG_MAX_CODE_POINTS = 32;
+export const IDEA_TAGS_MAX = 8;
+export const MOMENT_PRIMARY_MAX = 5;
+export const MOMENT_RULE_TEXT_MAX_CODE_POINTS = 200;
+export const MOMENT_SUBJECT_TITLE_MAX_CODE_POINTS = 160;
+export const MOMENT_TOPIC_SIGNATURE_MAX_CODE_POINTS = 160;
 
 export type IdeaCategoryFilter =
   | "all"
@@ -65,6 +77,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+export function safeScalarString(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function optionalScalarString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
 export function countCodePoints(text: string): number {
   let count = 0;
   for (const _ of text) {
@@ -73,9 +93,90 @@ export function countCodePoints(text: string): number {
   return count;
 }
 
-export function safeStringList(
+export function truncateCodePoints(
+  text: string,
+  maxCodePoints: number,
+): string {
+  const trimmed = text.trim();
+  if (!trimmed || maxCodePoints <= 0) return "";
+  const chars = Array.from(trimmed);
+  if (chars.length <= maxCodePoints) return trimmed;
+  return chars.slice(0, maxCodePoints).join("").trim();
+}
+
+export function normalizeIdeaTags(
   items: readonly unknown[] | null | undefined,
 ): string[] {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    if (typeof item !== "string") continue;
+    const truncated = truncateCodePoints(item, IDEA_TAG_MAX_CODE_POINTS);
+    if (!truncated) continue;
+    const key = truncated.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(truncated);
+    if (out.length >= IDEA_TAGS_MAX) break;
+  }
+  return out;
+}
+
+export function normalizeGoalCheckpointsInput(
+  items: readonly {
+    readonly evidence_note?: string;
+    readonly id?: string;
+    readonly kind?: PersonalGoalCheckpoint["kind"];
+    readonly title: string;
+    readonly verified?: boolean;
+    readonly work_item_id?: string;
+  }[],
+): {
+  evidence_note?: string;
+  id?: string;
+  kind?: PersonalGoalCheckpoint["kind"];
+  title: string;
+  verified?: boolean;
+  work_item_id?: string;
+}[] {
+  const out: {
+    evidence_note?: string;
+    id?: string;
+    kind?: PersonalGoalCheckpoint["kind"];
+    title: string;
+    verified?: boolean;
+    work_item_id?: string;
+  }[] = [];
+  for (const item of items) {
+    const title = truncateCodePoints(
+      safeScalarString(item.title),
+      GOAL_CHECKPOINT_TITLE_MAX_CODE_POINTS,
+    );
+    if (!title) continue;
+    const evidenceNote =
+      typeof item.evidence_note === "string"
+        ? truncateCodePoints(
+            item.evidence_note,
+            GOAL_EVIDENCE_NOTE_MAX_CODE_POINTS,
+          )
+        : undefined;
+    out.push({
+      ...(evidenceNote ? { evidence_note: evidenceNote } : {}),
+      ...(item.id ? { id: item.id } : {}),
+      ...(item.kind ? { kind: item.kind } : {}),
+      title,
+      ...(typeof item.verified === "boolean"
+        ? { verified: item.verified }
+        : {}),
+      ...(item.work_item_id ? { work_item_id: item.work_item_id } : {}),
+    });
+    if (out.length >= GOAL_CHECKPOINTS_MAX) break;
+  }
+  return out;
+}
+
+export function safeStringList(items: unknown): string[] {
   if (!Array.isArray(items)) return [];
   const out: string[] = [];
   for (const item of items) {
@@ -86,28 +187,27 @@ export function safeStringList(
   return out;
 }
 
-export function safeMutedTopics(
-  items: readonly unknown[] | null | undefined,
-): string[] {
+export function safeMutedTopics(items: unknown): string[] {
   if (!Array.isArray(items)) return [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of items) {
     if (typeof item !== "string") continue;
-    const trimmed = item.trim();
-    if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
+    const truncated = truncateCodePoints(
+      item,
+      CURATION_MUTED_TOPIC_MAX_CODE_POINTS,
+    );
+    if (!truncated) continue;
+    const key = truncated.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(trimmed);
+    out.push(truncated);
     if (out.length >= CURATION_MUTED_TOPICS_MAX) break;
   }
   return out;
 }
 
-export function safeEvidenceRefs(
-  items: readonly unknown[] | null | undefined,
-): PersonalIdeaEvidenceItem[] {
+export function safeEvidenceRefs(items: unknown): PersonalIdeaEvidenceItem[] {
   if (!Array.isArray(items)) return [];
   const seen = new Set<string>();
   const out: PersonalIdeaEvidenceItem[] = [];
@@ -121,7 +221,12 @@ export function safeEvidenceRefs(
     ) {
       continue;
     }
-    const candidate = item as PersonalIdeaEvidenceItem;
+    const candidate: PersonalIdeaEvidenceItem = {
+      ...(typeof item.date === "string" ? { date: item.date } : {}),
+      kind: item.kind,
+      label: item.label,
+      ...(typeof item.ref === "string" ? { ref: item.ref } : {}),
+    };
     const dedupeKey = `${candidate.kind}:${candidate.ref ?? candidate.label}:${candidate.date ?? ""}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
@@ -130,83 +235,228 @@ export function safeEvidenceRefs(
   return out;
 }
 
-export function safeMoments(
-  items: readonly unknown[] | null | undefined,
-): PersonalMomentItem[] {
+export function safeMoments(items: unknown): PersonalMomentItem[] {
   if (!Array.isArray(items)) return [];
-  return items.filter(
-    (item): item is PersonalMomentItem =>
-      isRecord(item) &&
-      typeof item.key === "string" &&
-      item.key.trim().length > 0,
-  );
+  const out: PersonalMomentItem[] = [];
+  for (const item of items) {
+    if (
+      !isRecord(item) ||
+      typeof item.key !== "string" ||
+      item.key.trim().length === 0
+    ) {
+      continue;
+    }
+    const raw = item as unknown as PersonalMomentItem;
+    const rawProof = isRecord(item.proof) ? item.proof : null;
+    const rawAction = isRecord(item.recommended_action)
+      ? item.recommended_action
+      : null;
+    out.push({
+      ...raw,
+      evidence_refs: safeEvidenceRefs(item.evidence_refs),
+      goal_id: optionalScalarString(item.goal_id),
+      key: item.key,
+      proof: rawProof
+        ? {
+            detail: safeScalarString(rawProof.detail),
+            digest: optionalScalarString(rawProof.digest),
+            label: safeScalarString(rawProof.label),
+            status: safeScalarString(rawProof.status),
+          }
+        : undefined,
+      recommended_action: rawAction
+        ? {
+            action_kind: rawAction.action_kind as NonNullable<
+              PersonalMomentItem["recommended_action"]
+            >["action_kind"],
+            label: safeScalarString(rawAction.label),
+            route_path: optionalScalarString(rawAction.route_path),
+            run_prompt: optionalScalarString(rawAction.run_prompt),
+          }
+        : undefined,
+      route_path: optionalScalarString(item.route_path),
+      snoozed_until: optionalScalarString(item.snoozed_until),
+      source_label: safeScalarString(item.source_label),
+      source_ref: optionalScalarString(item.source_ref),
+      summary: safeScalarString(item.summary),
+      timestamp: safeScalarString(item.timestamp),
+      title: safeScalarString(item.title),
+      topic_signature: optionalScalarString(item.topic_signature),
+    });
+  }
+  return out;
 }
 
-export function safeOverflowMoments(
-  items: readonly unknown[] | null | undefined,
-): PersonalMomentItem[] {
+export function safeOverflowMoments(items: unknown): PersonalMomentItem[] {
   return safeMoments(items);
 }
 
-export function safeIdeas(
-  items: readonly unknown[] | null | undefined,
-): PersonalIdea[] {
+export function safeIdeas(items: unknown): PersonalIdea[] {
   if (!Array.isArray(items)) return [];
-  return items.filter(
-    (item): item is PersonalIdea =>
-      isRecord(item) &&
-      typeof item.id === "string" &&
-      item.id.trim().length > 0,
-  );
+  const out: PersonalIdea[] = [];
+  for (const item of items) {
+    if (
+      !isRecord(item) ||
+      typeof item.id !== "string" ||
+      item.id.trim().length === 0
+    ) {
+      continue;
+    }
+    const raw = item as unknown as PersonalIdea;
+    out.push({
+      ...raw,
+      evidence: safeEvidenceRefs(item.evidence),
+      id: item.id,
+      last_run_room_id: optionalScalarString(item.last_run_room_id),
+      locale: optionalScalarString(item.locale),
+      promoted_goal_id: optionalScalarString(item.promoted_goal_id),
+      run_prompt: optionalScalarString(item.run_prompt),
+      suggested_first_step: safeScalarString(item.suggested_first_step),
+      summary: safeScalarString(item.summary),
+      tags: safeStringList(item.tags),
+      tenant_id: safeScalarString(item.tenant_id),
+      title: safeScalarString(item.title),
+      topic_signature: optionalScalarString(item.topic_signature),
+      why_now: safeScalarString(item.why_now),
+    });
+  }
+  return out;
 }
 
-export function safeGoals(
-  items: readonly unknown[] | null | undefined,
-): PersonalGoal[] {
+export function safeGoals(items: unknown): PersonalGoal[] {
   if (!Array.isArray(items)) return [];
-  return items.filter(
-    (item): item is PersonalGoal =>
-      isRecord(item) &&
-      typeof item.id === "string" &&
-      item.id.trim().length > 0,
-  );
+  const out: PersonalGoal[] = [];
+  for (const item of items) {
+    if (
+      !isRecord(item) ||
+      typeof item.id !== "string" ||
+      item.id.trim().length === 0
+    ) {
+      continue;
+    }
+    const raw = item as unknown as PersonalGoal;
+    const rawBoundaries = isRecord(item.boundaries) ? item.boundaries : null;
+    const rawRev = item.contract_revision;
+    const contractRevision =
+      typeof rawRev === "number" && Number.isFinite(rawRev) && rawRev >= 1
+        ? Math.trunc(rawRev)
+        : 1;
+    const rawProgress = item.progress_percent;
+    const progressPercent =
+      typeof rawProgress === "number" && Number.isFinite(rawProgress)
+        ? Math.min(100, Math.max(0, Math.round(rawProgress)))
+        : 0;
+    out.push({
+      ...raw,
+      boundaries: rawBoundaries
+        ? {
+            budget_cap: optionalScalarString(rawBoundaries.budget_cap),
+            notes: optionalScalarString(rawBoundaries.notes),
+            quiet_hours: optionalScalarString(rawBoundaries.quiet_hours),
+            write_policy: optionalScalarString(rawBoundaries.write_policy),
+          }
+        : {},
+      checkpoints: safeCheckpoints(item.checkpoints),
+      contract_revision: contractRevision,
+      id: item.id,
+      linked_work_item_ids: safeStringList(item.linked_work_item_ids),
+      linked_work_items: safeLinkedWorkItems(item.linked_work_items),
+      next_step_nudge: optionalScalarString(item.next_step_nudge),
+      outcome: safeScalarString(item.outcome),
+      progress_percent: progressPercent,
+      recommended_next_step: optionalScalarString(item.recommended_next_step),
+      source_idea_id: optionalScalarString(item.source_idea_id),
+      target_date: optionalScalarString(item.target_date),
+      tenant_id: safeScalarString(item.tenant_id),
+      title: safeScalarString(item.title),
+    });
+  }
+  return out;
 }
 
-export function safeCheckpoints(
-  items: readonly unknown[] | null | undefined,
-): PersonalGoalCheckpoint[] {
+export function safeCheckpoints(items: unknown): PersonalGoalCheckpoint[] {
   if (!Array.isArray(items)) return [];
-  return items.filter(
-    (item): item is PersonalGoalCheckpoint =>
-      isRecord(item) &&
-      typeof item.id === "string" &&
-      item.id.trim().length > 0 &&
-      typeof item.title === "string",
-  );
+  const out: PersonalGoalCheckpoint[] = [];
+  for (const item of items) {
+    if (
+      !isRecord(item) ||
+      typeof item.id !== "string" ||
+      item.id.trim().length === 0
+    ) {
+      continue;
+    }
+    const raw = item as unknown as PersonalGoalCheckpoint;
+    const linked = isRecord(item.linked_work_item)
+      ? safeLinkedWorkItems([item.linked_work_item])[0]
+      : undefined;
+    out.push({
+      ...raw,
+      evidence_digest: optionalScalarString(item.evidence_digest),
+      evidence_note: optionalScalarString(item.evidence_note),
+      id: item.id,
+      linked_work_item: linked,
+      title: safeScalarString(item.title),
+      verified: Boolean(item.verified),
+      work_item_id: optionalScalarString(item.work_item_id),
+    });
+  }
+  return out;
 }
 
 export function safeLinkedWorkItems(
-  items: readonly unknown[] | null | undefined,
+  items: unknown,
 ): PersonalGoalLinkedWorkItem[] {
   if (!Array.isArray(items)) return [];
-  return items.filter(
-    (item): item is PersonalGoalLinkedWorkItem =>
-      isRecord(item) &&
-      typeof item.id === "string" &&
-      item.id.trim().length > 0,
-  );
+  const out: PersonalGoalLinkedWorkItem[] = [];
+  for (const item of items) {
+    if (
+      !isRecord(item) ||
+      typeof item.id !== "string" ||
+      item.id.trim().length === 0
+    ) {
+      continue;
+    }
+    const raw = item as unknown as PersonalGoalLinkedWorkItem;
+    const num =
+      typeof item.number === "number" && Number.isFinite(item.number)
+        ? Math.trunc(item.number)
+        : 0;
+    out.push({
+      ...raw,
+      id: item.id,
+      number: num,
+      title: safeScalarString(item.title),
+    });
+  }
+  return out;
 }
 
 export function safeGoalRecommendations(
-  items: readonly unknown[] | null | undefined,
+  items: unknown,
 ): PersonalGoalRecommendation[] {
   if (!Array.isArray(items)) return [];
-  return items.filter(
-    (item): item is PersonalGoalRecommendation =>
-      isRecord(item) &&
-      typeof item.title === "string" &&
-      item.title.trim().length > 0,
-  );
+  const out: PersonalGoalRecommendation[] = [];
+  for (const item of items) {
+    if (
+      !isRecord(item) ||
+      typeof item.title !== "string" ||
+      item.title.trim().length === 0
+    ) {
+      continue;
+    }
+    const raw = item as unknown as PersonalGoalRecommendation;
+    out.push({
+      ...raw,
+      checkpoints: safeStringList(item.checkpoints),
+      evidence: safeEvidenceRefs(item.evidence),
+      outcome: safeScalarString(item.outcome),
+      rationale: safeScalarString(item.rationale),
+      source_idea_id: optionalScalarString(item.source_idea_id),
+      source_key: safeScalarString(item.source_key),
+      title: item.title,
+    });
+  }
+  return out;
 }
 
 export function clampMorningHour(hour: unknown): number {
@@ -256,6 +506,7 @@ export function normalizeCurationState(
 
 export function validateAndNormalizeCurationDraft(
   draft: CurationDraftInput,
+  baseline?: PersonalPulseCuration,
 ): CurationValidationResult {
   const focusPrompt = draft.focusPrompt.trim();
   const focusCodePoints = countCodePoints(focusPrompt);
@@ -266,18 +517,49 @@ export function validateAndNormalizeCurationDraft(
       reason: "focus_prompt_too_long",
     };
   }
+  const normalizedMuted = safeMutedTopics(draft.mutedTopics);
+  const normalizedHour = clampMorningHour(draft.localMorningHour);
+  const normalizedAuto = Boolean(draft.autoNightlyEnabled);
   const timezone =
     typeof draft.timezone === "string" && draft.timezone.trim().length > 0
       ? draft.timezone.trim()
       : resolveBrowserTimeZone();
+
+  if (baseline) {
+    const base = normalizeCurationState(baseline);
+    const patch: UpdatePersonalPulseCurationRequest = {};
+    if (focusPrompt !== base.focus_prompt.trim()) {
+      patch.focus_prompt = focusPrompt;
+    }
+    const baseMuted = safeMutedTopics(base.muted_topics);
+    const mutedChanged =
+      normalizedMuted.length !== baseMuted.length ||
+      normalizedMuted.some((topic, idx) => topic !== baseMuted[idx]);
+    if (mutedChanged) {
+      patch.muted_topics = normalizedMuted;
+    }
+    if (normalizedAuto !== base.auto_nightly_enabled) {
+      patch.auto_nightly_enabled = normalizedAuto;
+    }
+    if (normalizedHour !== base.local_morning_hour) {
+      patch.local_morning_hour = normalizedHour;
+      patch.timezone = timezone;
+    }
+    return {
+      focusCodePoints,
+      ok: true,
+      payload: patch,
+    };
+  }
+
   return {
     focusCodePoints,
     ok: true,
     payload: {
-      auto_nightly_enabled: Boolean(draft.autoNightlyEnabled),
+      auto_nightly_enabled: normalizedAuto,
       focus_prompt: focusPrompt,
-      local_morning_hour: clampMorningHour(draft.localMorningHour),
-      muted_topics: safeMutedTopics(draft.mutedTopics),
+      local_morning_hour: normalizedHour,
+      muted_topics: normalizedMuted,
       timezone,
     },
   };
@@ -317,6 +599,7 @@ export function experimentalFeatureForPulseRoute(
 export function resolveSafePulseRoutePath(
   routePath: string | null | undefined,
   options: {
+    readonly currentTenantId?: string;
     readonly isLabEnabled?: (id: ExperimentalFeatureId) => boolean;
     readonly lifeAlchemyEnabled?: boolean;
   } = {},
@@ -328,6 +611,19 @@ export function resolveSafePulseRoutePath(
   for (let i = 0; i < trimmed.length; i += 1) {
     const code = trimmed.charCodeAt(i);
     if (code <= 0x1f || code === 0x7f) return null;
+  }
+  const tenantMatch = /^\/t\/([^/?#]+)(?:\/|$|\?|#)/.exec(trimmed);
+  if (!tenantMatch) return null;
+  if (options.currentTenantId !== undefined) {
+    let decodedTenant: string;
+    try {
+      decodedTenant = decodeURIComponent(tenantMatch[1]!);
+    } catch {
+      return null;
+    }
+    if (decodedTenant !== options.currentTenantId) {
+      return null;
+    }
   }
   const requiredLab = experimentalFeatureForPulseRoute(trimmed);
   if (requiredLab) {
@@ -390,6 +686,7 @@ export function resolveEvidenceRoutePath(
 export function resolveMomentPrimaryAction(
   moment: PersonalMomentItem,
   options: {
+    readonly currentTenantId?: string;
     readonly fallbackOpenLabel: string;
     readonly isLabEnabled?: (id: ExperimentalFeatureId) => boolean;
     readonly lifeAlchemyEnabled?: boolean;
@@ -450,21 +747,23 @@ export function extractMomentFeedbackScope(moment: PersonalMomentItem): {
   readonly entityAnchors?: readonly string[];
 } {
   const topicSignature =
-    typeof moment.topic_signature === "string" &&
-    moment.topic_signature.trim().length > 0
-      ? moment.topic_signature.trim()
+    typeof moment.topic_signature === "string"
+      ? truncateCodePoints(
+          moment.topic_signature,
+          MOMENT_TOPIC_SIGNATURE_MAX_CODE_POINTS,
+        ) || undefined
       : undefined;
   const refs = safeEvidenceRefs(moment.evidence_refs);
   const seen = new Set<string>();
   const anchors: string[] = [];
   for (const ref of refs) {
-    const label = ref.label.trim();
+    const label = truncateCodePoints(ref.label, ENTITY_ANCHOR_MAX_CODE_POINTS);
     if (!label) continue;
     const key = label.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     anchors.push(label);
-    if (anchors.length >= 12) break;
+    if (anchors.length >= ENTITY_ANCHORS_MAX) break;
   }
   return {
     ...(anchors.length > 0 ? { entityAnchors: anchors } : {}),

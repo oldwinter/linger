@@ -1,18 +1,59 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import {
+  type QueryClient,
+  QueryObserver,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
+import {
+  teamHubIdentityQueryKey,
+  teamHubSessionQueryKey,
+} from "@/features/rooms/bootstrap-queries";
+import { registerTeamHubCacheCleaner } from "@/features/rooms/teamhub-cache-cleanup";
 import {
   idempotencyHeader,
   teamHubData,
   teamHubDone,
 } from "@/features/teamhub/teamhub-api";
-import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
+import { subscribeTeamHubSignOut } from "@/features/teamhub/teamhub-authentication";
+import {
+  createTeamHubIdempotencyKey,
+  type TeamHubClient,
+} from "@/features/teamhub/teamhub-client";
 import { createTeamHubMessageContent } from "@/features/teamhub/teamhub-message-content";
-import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import {
+  type TeamHubRuntime,
+  useOptionalTeamHubRuntime,
+} from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubCurrentIdentity,
+  TeamHubSession,
+} from "@/features/teamhub/teamhub-types";
 import { getLanguage } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { dayKey } from "@/lib/date-format";
+
+const QUERY_ENTITY_ANCHOR_MAX_CODE_POINTS = 120;
+const QUERY_ENTITY_ANCHORS_MAX = 12;
+const QUERY_MOMENT_RULE_TEXT_MAX_CODE_POINTS = 280;
+const QUERY_MOMENT_SUBJECT_TITLE_MAX_CODE_POINTS = 160;
+const QUERY_MOMENT_TOPIC_SIGNATURE_MAX_CODE_POINTS = 128;
+
+function truncateQueryCodePoints(value: string, max: number): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  const chars = Array.from(trimmed);
+  return chars.length <= max ? trimmed : chars.slice(0, max).join("").trim();
+}
 
 export type PersonalMomentsEdition =
   components["schemas"]["PersonalMomentsEditionResponse"];
@@ -83,17 +124,482 @@ export type GoalStatusFilter = "all" | PersonalGoalStatus;
 export const MOMENTS_GENERATING_POLL_INTERVAL_MS = 3_000;
 export const MOMENTS_GENERATING_POLL_MAX_MS = 90_000;
 
+type PulseDomain = "curation" | "goals" | "ideas" | "moments";
+
+const PULSE_SENTINEL_QUERY_KEY = [
+  "personal-pulse",
+  "__client-sentinel__",
+] as const;
+
+let nextSentinelTokenId = 0;
+
+interface PulseClientCoordinator {
+  authEpoch: number;
+  hasAuthenticatedSignal: boolean;
+  lastClient: TeamHubClient | null;
+  lastKnownAccountId: string | undefined;
+  lastKnownSessionId: string | undefined;
+  listeners: Set<() => void>;
+  mountedUsers: number;
+  mutationEpochs: Map<string, number>;
+  refreshSeqs: Map<string, number>;
+  seenSignOutGeneration: number;
+  sentinelToken: number | null;
+  teardownActiveHooks: (() => void) | null;
+}
+
+interface PulseWriteGuard {
+  readonly authEpoch: number;
+  readonly mutationEpoch: number;
+  readonly refreshSeq: number;
+  readonly sentinelToken: number;
+}
+
+const coordinators = new WeakMap<QueryClient, PulseClientCoordinator>();
+const activeSignOutNotifiers = new Set<() => void>();
+let globalSignOutGeneration = 0;
+
+function handleGlobalSignOutBoundary() {
+  globalSignOutGeneration += 1;
+  for (const notify of [...activeSignOutNotifiers]) {
+    notify();
+  }
+}
+
+subscribeTeamHubSignOut(handleGlobalSignOutBoundary);
+registerTeamHubCacheCleaner(handleGlobalSignOutBoundary);
+
+function getCoordinator(queryClient: QueryClient): PulseClientCoordinator {
+  let coord = coordinators.get(queryClient);
+  if (!coord) {
+    coord = {
+      authEpoch: 1,
+      hasAuthenticatedSignal: false,
+      lastClient: null,
+      lastKnownAccountId: undefined,
+      lastKnownSessionId: undefined,
+      listeners: new Set(),
+      mountedUsers: 0,
+      mutationEpochs: new Map(),
+      refreshSeqs: new Map(),
+      seenSignOutGeneration: globalSignOutGeneration,
+      sentinelToken: null,
+      teardownActiveHooks: null,
+    };
+    coordinators.set(queryClient, coord);
+  }
+  return coord;
+}
+
+function queryKeyMatches(
+  candidate: readonly unknown[],
+  target: readonly unknown[],
+): boolean {
+  if (candidate.length !== target.length) return false;
+  for (let i = 0; i < target.length; i += 1) {
+    if (candidate[i] !== target[i]) return false;
+  }
+  return true;
+}
+
+function readAuthSnapshot(queryClient: QueryClient): {
+  readonly accountId: string | null | undefined;
+  readonly sessionId: string | null | undefined;
+} {
+  const session = queryClient.getQueryData<TeamHubSession | null>(
+    teamHubSessionQueryKey,
+  );
+  const identity = queryClient.getQueryData<TeamHubCurrentIdentity | null>(
+    teamHubIdentityQueryKey,
+  );
+  const sessionId =
+    session === null
+      ? null
+      : session && typeof session === "object" && typeof session.id === "string"
+        ? session.id
+        : undefined;
+  const accountId =
+    session === null || identity === null
+      ? null
+      : typeof session?.account_id === "string"
+        ? session.account_id
+        : typeof session?.identity?.account?.id === "string"
+          ? session.identity.account.id
+          : typeof identity?.account?.id === "string"
+            ? identity.account.id
+            : undefined;
+  return { accountId, sessionId };
+}
+
+function advanceEpoch(coord: PulseClientCoordinator, clearKnownAuth: boolean) {
+  coord.authEpoch += 1;
+  coord.mutationEpochs.clear();
+  coord.refreshSeqs.clear();
+  coord.sentinelToken = null;
+  if (clearKnownAuth) {
+    coord.hasAuthenticatedSignal = false;
+    coord.lastKnownAccountId = undefined;
+    coord.lastKnownSessionId = undefined;
+  }
+}
+
+function notifyListeners(coord: PulseClientCoordinator) {
+  for (const listener of [...coord.listeners]) {
+    listener();
+  }
+}
+
+/**
+ * Synchronously reconciles the per-QueryClient authEpoch without side effects
+ * on TanStack Query caches (safe to call from render / getSnapshot).
+ *
+ * Anti-regression rules:
+ * - `undefined` (unloaded or 300s GC eviction) preserves `lastKnownSessionId`
+ *   and `lastKnownAccountId` on the SAME `authEpoch`.
+ * - Initial `undefined -> s1` hydration records `lastKnown*` on the SAME `authEpoch`.
+ * - Explicit `null` sign-out, `queryClient.clear()`, `clearTeamHubQueries()`,
+ *   `beginTeamHubSignOut()`, real session/account ID changes, or runtime client
+ *   swaps advance `authEpoch`.
+ */
+function reconcileAuthEpoch(
+  queryClient: QueryClient,
+  runtime: TeamHubRuntime | null,
+  options: {
+    readonly notify: boolean;
+    readonly trackRuntimeClient?: boolean;
+  },
+): number {
+  const coord = getCoordinator(queryClient);
+  const prevEpoch = coord.authEpoch;
+
+  if (coord.seenSignOutGeneration !== globalSignOutGeneration) {
+    coord.seenSignOutGeneration = globalSignOutGeneration;
+    advanceEpoch(coord, true);
+  }
+
+  if (
+    coord.sentinelToken !== null &&
+    queryClient.getQueryData<number>(PULSE_SENTINEL_QUERY_KEY) !==
+      coord.sentinelToken
+  ) {
+    // Only queryClient.clear() or explicit personal-pulse cache removal clears
+    // our gcTime: Infinity sentinel (never 300s GC).
+    advanceEpoch(coord, true);
+  }
+
+  const nextClient = runtime?.client ?? null;
+  if (options.trackRuntimeClient && nextClient !== null) {
+    if (coord.lastClient !== null && coord.lastClient !== nextClient) {
+      advanceEpoch(coord, true);
+    }
+    coord.lastClient = nextClient;
+  }
+
+  const { accountId, sessionId } = readAuthSnapshot(queryClient);
+
+  if (sessionId === null || accountId === null) {
+    if (
+      coord.hasAuthenticatedSignal ||
+      coord.lastKnownSessionId !== undefined ||
+      coord.lastKnownAccountId !== undefined
+    ) {
+      advanceEpoch(coord, true);
+    }
+  } else {
+    const sessionChanged =
+      coord.lastKnownSessionId !== undefined &&
+      sessionId !== undefined &&
+      sessionId !== coord.lastKnownSessionId;
+    const accountChanged =
+      coord.lastKnownAccountId !== undefined &&
+      accountId !== undefined &&
+      accountId !== coord.lastKnownAccountId;
+
+    if (sessionChanged || accountChanged) {
+      advanceEpoch(coord, false);
+      coord.lastKnownSessionId = sessionId;
+      coord.lastKnownAccountId = accountId;
+      coord.hasAuthenticatedSignal =
+        sessionId !== undefined || accountId !== undefined;
+    } else {
+      if (sessionId !== undefined) {
+        coord.lastKnownSessionId = sessionId;
+        coord.hasAuthenticatedSignal = true;
+      }
+      if (accountId !== undefined) {
+        coord.lastKnownAccountId = accountId;
+        coord.hasAuthenticatedSignal = true;
+      }
+    }
+  }
+
+  if (options.notify && coord.authEpoch !== prevEpoch) {
+    notifyListeners(coord);
+  }
+  return coord.authEpoch;
+}
+
+function ensureSentinelInstalled(
+  queryClient: QueryClient,
+  coord: PulseClientCoordinator,
+): number {
+  if (
+    coord.sentinelToken !== null &&
+    queryClient.getQueryData<number>(PULSE_SENTINEL_QUERY_KEY) ===
+      coord.sentinelToken
+  ) {
+    return coord.sentinelToken;
+  }
+  queryClient.setQueryDefaults(PULSE_SENTINEL_QUERY_KEY, {
+    gcTime: Infinity,
+    staleTime: Infinity,
+  });
+  const token = ++nextSentinelTokenId;
+  coord.sentinelToken = token;
+  queryClient.setQueryData(PULSE_SENTINEL_QUERY_KEY, token);
+  return token;
+}
+
+function domainScopeKey(
+  authEpoch: number,
+  tenantId: string,
+  domain: PulseDomain,
+): string {
+  return `${authEpoch}\0${tenantId}\0${domain}`;
+}
+
+function readMutationEpoch(
+  coord: PulseClientCoordinator,
+  authEpoch: number,
+  tenantId: string,
+  domain: PulseDomain,
+): number {
+  return (
+    coord.mutationEpochs.get(domainScopeKey(authEpoch, tenantId, domain)) ?? 0
+  );
+}
+
+function bumpMutationEpoch(
+  queryClient: QueryClient,
+  runtime: TeamHubRuntime | null,
+  tenantId: string,
+  domain: PulseDomain,
+): { readonly authEpoch: number; readonly sentinelToken: number } {
+  const authEpoch = reconcileAuthEpoch(queryClient, runtime, { notify: false });
+  const coord = getCoordinator(queryClient);
+  const sentinelToken = ensureSentinelInstalled(queryClient, coord);
+  const key = domainScopeKey(authEpoch, tenantId, domain);
+  coord.mutationEpochs.set(key, (coord.mutationEpochs.get(key) ?? 0) + 1);
+  return { authEpoch, sentinelToken };
+}
+
+function bumpRefreshSeq(
+  coord: PulseClientCoordinator,
+  authEpoch: number,
+  tenantId: string,
+  domain: PulseDomain,
+): number {
+  const key = domainScopeKey(authEpoch, tenantId, domain);
+  const next = (coord.refreshSeqs.get(key) ?? 0) + 1;
+  coord.refreshSeqs.set(key, next);
+  return next;
+}
+
+function captureRefreshWriteGuard(
+  queryClient: QueryClient,
+  runtime: TeamHubRuntime | null,
+  tenantId: string,
+  domain: PulseDomain,
+): PulseWriteGuard {
+  const authEpoch = reconcileAuthEpoch(queryClient, runtime, { notify: false });
+  const coord = getCoordinator(queryClient);
+  const sentinelToken = ensureSentinelInstalled(queryClient, coord);
+  const mutationEpoch = readMutationEpoch(coord, authEpoch, tenantId, domain);
+  const refreshSeq = bumpRefreshSeq(coord, authEpoch, tenantId, domain);
+  return { authEpoch, mutationEpoch, refreshSeq, sentinelToken };
+}
+
+function isRefreshWriteStillValid(
+  queryClient: QueryClient,
+  runtime: TeamHubRuntime | null,
+  tenantId: string,
+  domain: PulseDomain,
+  guard: PulseWriteGuard,
+): boolean {
+  const liveEpoch = reconcileAuthEpoch(queryClient, runtime, { notify: false });
+  const coord = getCoordinator(queryClient);
+  if (
+    runtime?.client &&
+    coord.lastClient &&
+    runtime.client !== coord.lastClient
+  ) {
+    return false;
+  }
+  if (liveEpoch !== guard.authEpoch) return false;
+  if (coord.sentinelToken !== guard.sentinelToken) return false;
+  if (
+    readMutationEpoch(coord, liveEpoch, tenantId, domain) !==
+    guard.mutationEpoch
+  ) {
+    return false;
+  }
+  const currentSeq =
+    coord.refreshSeqs.get(domainScopeKey(liveEpoch, tenantId, domain)) ?? 0;
+  return currentSeq === guard.refreshSeq;
+}
+
+function isMutationAuthStillValid(
+  queryClient: QueryClient,
+  runtime: TeamHubRuntime | null,
+  origin: { readonly authEpoch: number; readonly sentinelToken: number },
+): boolean {
+  const liveEpoch = reconcileAuthEpoch(queryClient, runtime, { notify: false });
+  const coord = getCoordinator(queryClient);
+  if (
+    runtime?.client &&
+    coord.lastClient &&
+    runtime.client !== coord.lastClient
+  ) {
+    return false;
+  }
+  return (
+    liveEpoch === origin.authEpoch &&
+    coord.sentinelToken === origin.sentinelToken
+  );
+}
+
+export function getPulseAuthEpoch(
+  queryClient: QueryClient,
+  runtime: TeamHubRuntime | null,
+): number {
+  const liveEpoch = reconcileAuthEpoch(queryClient, runtime, { notify: false });
+  const coord = getCoordinator(queryClient);
+  if (
+    runtime?.client &&
+    coord.lastClient &&
+    runtime.client !== coord.lastClient
+  ) {
+    return -1;
+  }
+  return liveEpoch;
+}
+
+function retainPulseClientHooks(
+  queryClient: QueryClient,
+  getRuntime: () => TeamHubRuntime | null,
+): () => void {
+  const coord = getCoordinator(queryClient);
+  coord.mountedUsers += 1;
+  ensureSentinelInstalled(queryClient, coord);
+
+  if (coord.mountedUsers === 1) {
+    // Passive observers keep session & identity queries pinned against 300s GC
+    // while Personal Pulse views are mounted.
+    const sessionObserver = new QueryObserver<TeamHubSession | null>(
+      queryClient,
+      { enabled: false, queryKey: teamHubSessionQueryKey },
+    );
+    const identityObserver = new QueryObserver<TeamHubCurrentIdentity | null>(
+      queryClient,
+      { enabled: false, queryKey: teamHubIdentityQueryKey },
+    );
+    const unsubSession = sessionObserver.subscribe(() => {
+      reconcileAuthEpoch(queryClient, getRuntime(), { notify: true });
+    });
+    const unsubIdentity = identityObserver.subscribe(() => {
+      reconcileAuthEpoch(queryClient, getRuntime(), { notify: true });
+    });
+    const unsubCache = queryClient.getQueryCache().subscribe((event) => {
+      const key = event.query.queryKey;
+      if (
+        event.type === "removed" &&
+        queryKeyMatches(key, PULSE_SENTINEL_QUERY_KEY)
+      ) {
+        reconcileAuthEpoch(queryClient, getRuntime(), { notify: true });
+        ensureSentinelInstalled(queryClient, coord);
+        return;
+      }
+      if (
+        (event.type === "updated" || event.type === "added") &&
+        (queryKeyMatches(key, teamHubSessionQueryKey) ||
+          queryKeyMatches(key, teamHubIdentityQueryKey))
+      ) {
+        reconcileAuthEpoch(queryClient, getRuntime(), { notify: true });
+      }
+    });
+    const onSignOut = () => {
+      reconcileAuthEpoch(queryClient, getRuntime(), { notify: true });
+    };
+    activeSignOutNotifiers.add(onSignOut);
+
+    coord.teardownActiveHooks = () => {
+      activeSignOutNotifiers.delete(onSignOut);
+      unsubCache();
+      unsubSession();
+      unsubIdentity();
+    };
+  }
+
+  return () => {
+    coord.mountedUsers = Math.max(0, coord.mountedUsers - 1);
+    if (coord.mountedUsers === 0 && coord.teardownActiveHooks) {
+      const teardown = coord.teardownActiveHooks;
+      coord.teardownActiveHooks = null;
+      teardown();
+    }
+  };
+}
+
+export function usePulseAuthEpoch(): number {
+  const queryClient = useQueryClient();
+  const runtime = useOptionalTeamHubRuntime();
+  const runtimeRef = useRef(runtime);
+
+  useEffect(() => {
+    runtimeRef.current = runtime;
+  }, [runtime]);
+
+  useEffect(
+    () => retainPulseClientHooks(queryClient, () => runtimeRef.current),
+    [queryClient],
+  );
+
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      const coord = getCoordinator(queryClient);
+      coord.listeners.add(onStoreChange);
+      return () => {
+        coord.listeners.delete(onStoreChange);
+      };
+    },
+    [queryClient],
+  );
+
+  const getSnapshot = useCallback(
+    () =>
+      reconcileAuthEpoch(queryClient, runtime, {
+        notify: false,
+        trackRuntimeClient: true,
+      }),
+    [queryClient, runtime],
+  );
+
+  return useSyncExternalStore(subscribe, getSnapshot, () => 1);
+}
+
 export function momentsEditionQueryKey(
   tenantId: string,
   category: MomentsCategoryFilter = "all",
   day?: string,
   includeHidden = false,
   locale?: string,
+  authEpoch = 1,
 ) {
   return [
     "personal-pulse",
     "moments",
     tenantId,
+    authEpoch,
     {
       category,
       day: day ?? "today",
@@ -107,11 +613,13 @@ export function personalIdeasQueryKey(
   tenantId: string,
   status: IdeaStatusFilter = "all",
   locale?: string,
+  authEpoch = 1,
 ) {
   return [
     "personal-pulse",
     "ideas",
     tenantId,
+    authEpoch,
     { status, ...(locale ? { locale } : {}) },
   ] as const;
 }
@@ -120,21 +628,28 @@ export function personalGoalsQueryKey(
   tenantId: string,
   status: GoalStatusFilter = "all",
   locale?: string,
+  authEpoch = 1,
 ) {
   return [
     "personal-pulse",
     "goals",
     tenantId,
+    authEpoch,
     { status, ...(locale ? { locale } : {}) },
   ] as const;
 }
 
-export function personalPulseCurationQueryKey(tenantId: string) {
-  return ["personal-pulse", "curation", tenantId] as const;
+export function personalPulseCurationQueryKey(tenantId: string, authEpoch = 1) {
+  return ["personal-pulse", "curation", tenantId, authEpoch] as const;
 }
 
-export function dreamCurationStatusQueryKey(tenantId: string) {
-  return ["personal-pulse", "dream-curation-status", tenantId] as const;
+export function dreamCurationStatusQueryKey(tenantId: string, authEpoch = 1) {
+  return [
+    "personal-pulse",
+    "dream-curation-status",
+    tenantId,
+    authEpoch,
+  ] as const;
 }
 
 function localTimezoneOffsetMinutes(): number {
@@ -149,10 +664,12 @@ export function useMomentsEdition(
   options?: { readonly pollGeneration?: number },
 ) {
   const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const authEpoch = usePulseAuthEpoch();
   const { language } = useTranslation();
   const effectiveDay = day ?? dayKey(new Date());
   const pollGeneration = options?.pollGeneration ?? 0;
-  const pollScope = `${tenantId}:${effectiveDay}:${language}:${pollGeneration}`;
+  const pollScope = `${authEpoch}:${tenantId}:${effectiveDay}:${language}:${pollGeneration}`;
   const pollTrackerRef = useRef<{ scope: string; startedAt: number | null }>({
     scope: "",
     startedAt: null,
@@ -161,12 +678,21 @@ export function useMomentsEdition(
 
   const query = useQuery({
     enabled: Boolean(runtime && tenantId),
-    placeholderData: (previousData, previousQuery) =>
-      previousQuery?.queryKey[2] === tenantId ? previousData : undefined,
-    queryFn: async () => {
+    placeholderData: (
+      previousData: PersonalMomentsEdition | undefined,
+      previousQuery,
+    ) =>
+      previousQuery?.queryKey[2] === tenantId &&
+      previousQuery?.queryKey[3] === authEpoch
+        ? previousData
+        : undefined,
+    queryFn: async ({ signal }) => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
+      const coord = getCoordinator(queryClient);
+      ensureSentinelInstalled(queryClient, coord);
+      bumpRefreshSeq(coord, authEpoch, tenantId, "moments");
       return await teamHubData(
         runtime.client.api.GET(
           "/v0/tenants/{tenantId}/personal-pulse/moments",
@@ -182,6 +708,7 @@ export function useMomentsEdition(
                 tz_offset_minutes: localTimezoneOffsetMinutes(),
               },
             },
+            signal,
           },
         ),
       );
@@ -192,6 +719,7 @@ export function useMomentsEdition(
       day,
       includeHidden,
       language,
+      authEpoch,
     ),
     refetchInterval: (currentQuery) => {
       if (pollTrackerRef.current.scope !== pollScope) {
@@ -240,6 +768,15 @@ export function useRefreshMomentsEdition(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
+      const guard = captureRefreshWriteGuard(
+        queryClient,
+        runtime,
+        tenantId,
+        "moments",
+      );
+      await queryClient.cancelQueries({
+        queryKey: ["personal-pulse", "moments", tenantId, guard.authEpoch],
+      });
       const category = input.category ?? "all";
       const effectiveDay = input.day ?? dayKey(new Date());
       const includeHidden = Boolean(input.includeHidden);
@@ -262,16 +799,27 @@ export function useRefreshMomentsEdition(tenantId: string) {
           },
         ),
       );
-      queryClient.setQueryData(
-        momentsEditionQueryKey(
+      if (
+        isRefreshWriteStillValid(
+          queryClient,
+          runtime,
           tenantId,
-          category,
-          input.day,
-          includeHidden,
-          locale,
-        ),
-        edition,
-      );
+          "moments",
+          guard,
+        )
+      ) {
+        queryClient.setQueryData(
+          momentsEditionQueryKey(
+            tenantId,
+            category,
+            input.day,
+            includeHidden,
+            locale,
+            guard.authEpoch,
+          ),
+          edition,
+        );
+      }
       return edition;
     },
   });
@@ -285,7 +833,16 @@ export function useMarkMomentsSeen(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      return await teamHubData(
+      const origin = bumpMutationEpoch(
+        queryClient,
+        runtime,
+        tenantId,
+        "moments",
+      );
+      await queryClient.cancelQueries({
+        queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
+      });
+      const res = await teamHubData(
         runtime.client.api.POST(
           "/v0/tenants/{tenantId}/personal-pulse/moments/seen",
           {
@@ -293,11 +850,13 @@ export function useMarkMomentsSeen(tenantId: string) {
           },
         ),
       );
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "moments", tenantId],
-      });
+      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
+        bumpMutationEpoch(queryClient, runtime, tenantId, "moments");
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
+        });
+      }
+      return res;
     },
   });
 }
@@ -321,18 +880,51 @@ export function useRecordMomentFeedback(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      const topicSignature = input.topicSignature?.trim();
-      const entityAnchors = input.entityAnchors?.flatMap((entry) => {
-        const trimmed = entry.trim();
-        return trimmed ? [trimmed] : [];
-      });
-      return await teamHubData(
+      const origin = bumpMutationEpoch(
+        queryClient,
+        runtime,
+        tenantId,
+        "moments",
+      );
+      const topicSignature = input.topicSignature
+        ? truncateQueryCodePoints(
+            input.topicSignature,
+            QUERY_MOMENT_TOPIC_SIGNATURE_MAX_CODE_POINTS,
+          )
+        : "";
+      const seenAnchors = new Set<string>();
+      const entityAnchors: string[] = [];
+      for (const entry of input.entityAnchors ?? []) {
+        const truncated = truncateQueryCodePoints(
+          entry,
+          QUERY_ENTITY_ANCHOR_MAX_CODE_POINTS,
+        );
+        if (!truncated) continue;
+        const lower = truncated.toLowerCase();
+        if (seenAnchors.has(lower)) continue;
+        seenAnchors.add(lower);
+        entityAnchors.push(truncated);
+        if (entityAnchors.length >= QUERY_ENTITY_ANCHORS_MAX) break;
+      }
+      const subjectTitle = input.subjectTitle
+        ? truncateQueryCodePoints(
+            input.subjectTitle,
+            QUERY_MOMENT_SUBJECT_TITLE_MAX_CODE_POINTS,
+          ) || undefined
+        : undefined;
+      const ruleText = input.ruleText
+        ? truncateQueryCodePoints(
+            input.ruleText,
+            QUERY_MOMENT_RULE_TEXT_MAX_CODE_POINTS,
+          ) || undefined
+        : undefined;
+      const res = await teamHubData(
         runtime.client.api.POST(
           "/v0/tenants/{tenantId}/personal-pulse/moments/feedback",
           {
             body: {
               action: input.action,
-              ...(entityAnchors && entityAnchors.length > 0
+              ...(entityAnchors.length > 0
                 ? { entity_anchors: entityAnchors }
                 : {}),
               locale: getLanguage(),
@@ -340,32 +932,34 @@ export function useRecordMomentFeedback(tenantId: string) {
               moment_kind: input.momentKind,
               note: input.note,
               promote_to_rule: Boolean(input.promoteToRule),
-              rule_text: input.ruleText,
+              rule_text: ruleText,
               snooze_hours: input.snoozeHours,
-              subject_title: input.subjectTitle,
+              subject_title: subjectTitle,
               ...(topicSignature ? { topic_signature: topicSignature } : {}),
             },
             params: { path: { tenantId } },
           },
         ),
       );
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "moments", tenantId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: personalPulseCurationQueryKey(tenantId),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: dreamCurationStatusQueryKey(tenantId),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ["teamhub", tenantId, "proactive-rules"],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ["teamhub", tenantId, "pocket-notes"],
-      });
+      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
+        bumpMutationEpoch(queryClient, runtime, tenantId, "moments");
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: personalPulseCurationQueryKey(tenantId, origin.authEpoch),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: dreamCurationStatusQueryKey(tenantId, origin.authEpoch),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["teamhub", tenantId, "proactive-rules"],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["teamhub", tenantId, "pocket-notes"],
+        });
+      }
+      return res;
     },
   });
 }
@@ -375,6 +969,7 @@ export function usePersonalPulseCuration(
   options?: { readonly enabled?: boolean },
 ) {
   const runtime = useOptionalTeamHubRuntime();
+  const authEpoch = usePulseAuthEpoch();
   return useQuery({
     enabled: Boolean(runtime && tenantId) && (options?.enabled ?? true),
     queryFn: async ({ signal }) => {
@@ -391,7 +986,7 @@ export function usePersonalPulseCuration(
         ),
       );
     },
-    queryKey: personalPulseCurationQueryKey(tenantId),
+    queryKey: personalPulseCurationQueryKey(tenantId, authEpoch),
     staleTime: 30_000,
   });
 }
@@ -406,7 +1001,13 @@ export function useUpdatePersonalPulseCuration(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      return await teamHubData(
+      const origin = bumpMutationEpoch(
+        queryClient,
+        runtime,
+        tenantId,
+        "curation",
+      );
+      const data = await teamHubData(
         runtime.client.api.PUT(
           "/v0/tenants/{tenantId}/personal-pulse/curation",
           {
@@ -415,15 +1016,20 @@ export function useUpdatePersonalPulseCuration(tenantId: string) {
           },
         ),
       );
-    },
-    onSuccess: (data) => {
-      queryClient.setQueryData(personalPulseCurationQueryKey(tenantId), data);
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "moments", tenantId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: dreamCurationStatusQueryKey(tenantId),
-      });
+      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
+        bumpMutationEpoch(queryClient, runtime, tenantId, "moments");
+        queryClient.setQueryData(
+          personalPulseCurationQueryKey(tenantId, origin.authEpoch),
+          data,
+        );
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: dreamCurationStatusQueryKey(tenantId, origin.authEpoch),
+        });
+      }
+      return data;
     },
   });
 }
@@ -433,6 +1039,7 @@ export function useDreamCurationStatus(
   options?: { readonly enabled?: boolean },
 ) {
   const runtime = useOptionalTeamHubRuntime();
+  const authEpoch = usePulseAuthEpoch();
   return useQuery({
     enabled: Boolean(runtime && tenantId) && (options?.enabled ?? true),
     queryFn: async ({ signal }) => {
@@ -449,7 +1056,7 @@ export function useDreamCurationStatus(
         ),
       );
     },
-    queryKey: dreamCurationStatusQueryKey(tenantId),
+    queryKey: dreamCurationStatusQueryKey(tenantId, authEpoch),
     refetchOnWindowFocus: false,
     retry: false,
     staleTime: 60_000,
@@ -462,12 +1069,19 @@ export function usePersonalIdeas(
   options?: { readonly enabled?: boolean },
 ) {
   const runtime = useOptionalTeamHubRuntime();
+  const authEpoch = usePulseAuthEpoch();
   const { language } = useTranslation();
   return useQuery({
     enabled: Boolean(runtime && tenantId) && (options?.enabled ?? true),
-    placeholderData: (previousData, previousQuery) =>
-      previousQuery?.queryKey[2] === tenantId ? previousData : undefined,
-    queryFn: async () => {
+    placeholderData: (
+      previousData: PersonalIdeaListResponse | undefined,
+      previousQuery,
+    ) =>
+      previousQuery?.queryKey[2] === tenantId &&
+      previousQuery?.queryKey[3] === authEpoch
+        ? previousData
+        : undefined,
+    queryFn: async ({ signal }) => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
@@ -480,10 +1094,11 @@ export function usePersonalIdeas(
               status,
             },
           },
+          signal,
         }),
       );
     },
-    queryKey: personalIdeasQueryKey(tenantId, status, language),
+    queryKey: personalIdeasQueryKey(tenantId, status, language, authEpoch),
     staleTime: 15_000,
   });
 }
@@ -498,20 +1113,23 @@ export function useCreatePersonalIdea(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      return await teamHubData(
+      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
+      const res = await teamHubData(
         runtime.client.api.POST("/v0/tenants/{tenantId}/personal-pulse/ideas", {
           body,
           params: { path: { tenantId } },
         }),
       );
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "ideas", tenantId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "moments", tenantId],
-      });
+      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
+        bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "ideas", tenantId, origin.authEpoch],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
+        });
+      }
+      return res;
     },
   });
 }
@@ -527,7 +1145,8 @@ export function useDistillPersonalIdeas(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      return await teamHubData(
+      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
+      const res = await teamHubData(
         runtime.client.api.POST(
           "/v0/tenants/{tenantId}/personal-pulse/ideas/distill",
           {
@@ -539,14 +1158,16 @@ export function useDistillPersonalIdeas(tenantId: string) {
           },
         ),
       );
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "ideas", tenantId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "moments", tenantId],
-      });
+      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
+        bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "ideas", tenantId, origin.authEpoch],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
+        });
+      }
+      return res;
     },
   });
 }
@@ -562,7 +1183,8 @@ export function useUpdatePersonalIdea(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      return await teamHubData(
+      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
+      const res = await teamHubData(
         runtime.client.api.PATCH(
           "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
           {
@@ -571,14 +1193,16 @@ export function useUpdatePersonalIdea(tenantId: string) {
           },
         ),
       );
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "ideas", tenantId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "moments", tenantId],
-      });
+      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
+        bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "ideas", tenantId, origin.authEpoch],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
+        });
+      }
+      return res;
     },
   });
 }
@@ -591,6 +1215,10 @@ export function useDeletePersonalIdea(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
+      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
+      await queryClient.cancelQueries({
+        queryKey: ["personal-pulse", "ideas", tenantId, origin.authEpoch],
+      });
       await teamHubDone(
         runtime.client.api.DELETE(
           "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
@@ -599,14 +1227,15 @@ export function useDeletePersonalIdea(tenantId: string) {
           },
         ),
       );
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "ideas", tenantId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "moments", tenantId],
-      });
+      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
+        bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "ideas", tenantId, origin.authEpoch],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
+        });
+      }
     },
   });
 }
@@ -622,7 +1251,12 @@ export function usePromoteIdeaToGoal(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      return await teamHubData(
+      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
+      bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
+      await queryClient.cancelQueries({
+        queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
+      });
+      const res = await teamHubData(
         runtime.client.api.POST(
           "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}/promote",
           {
@@ -634,17 +1268,20 @@ export function usePromoteIdeaToGoal(tenantId: string) {
           },
         ),
       );
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "ideas", tenantId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "goals", tenantId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "moments", tenantId],
-      });
+      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
+        bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
+        bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "ideas", tenantId, origin.authEpoch],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
+        });
+      }
+      return res;
     },
   });
 }
@@ -655,15 +1292,26 @@ export function usePersonalGoals(
   options?: { readonly enabled?: boolean },
 ) {
   const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const authEpoch = usePulseAuthEpoch();
   const { language } = useTranslation();
   return useQuery({
     enabled: Boolean(runtime && tenantId) && (options?.enabled ?? true),
-    placeholderData: (previousData, previousQuery) =>
-      previousQuery?.queryKey[2] === tenantId ? previousData : undefined,
-    queryFn: async () => {
+    placeholderData: (
+      previousData: PersonalGoalListResponse | undefined,
+      previousQuery,
+    ) =>
+      previousQuery?.queryKey[2] === tenantId &&
+      previousQuery?.queryKey[3] === authEpoch
+        ? previousData
+        : undefined,
+    queryFn: async ({ signal }) => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
+      const coord = getCoordinator(queryClient);
+      ensureSentinelInstalled(queryClient, coord);
+      bumpRefreshSeq(coord, authEpoch, tenantId, "goals");
       return await teamHubData(
         runtime.client.api.GET("/v0/tenants/{tenantId}/personal-pulse/goals", {
           params: {
@@ -673,10 +1321,11 @@ export function usePersonalGoals(
               status,
             },
           },
+          signal,
         }),
       );
     },
-    queryKey: personalGoalsQueryKey(tenantId, status, language),
+    queryKey: personalGoalsQueryKey(tenantId, status, language, authEpoch),
     staleTime: 15_000,
   });
 }
@@ -692,6 +1341,15 @@ export function useRefreshPersonalGoals(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
+      const guard = captureRefreshWriteGuard(
+        queryClient,
+        runtime,
+        tenantId,
+        "goals",
+      );
+      await queryClient.cancelQueries({
+        queryKey: ["personal-pulse", "goals", tenantId, guard.authEpoch],
+      });
       const status = input?.status ?? "all";
       const locale = input?.locale ?? getLanguage();
       const response = await teamHubData(
@@ -706,10 +1364,14 @@ export function useRefreshPersonalGoals(tenantId: string) {
           },
         }),
       );
-      queryClient.setQueryData(
-        personalGoalsQueryKey(tenantId, status, locale),
-        response,
-      );
+      if (
+        isRefreshWriteStillValid(queryClient, runtime, tenantId, "goals", guard)
+      ) {
+        queryClient.setQueryData(
+          personalGoalsQueryKey(tenantId, status, locale, guard.authEpoch),
+          response,
+        );
+      }
       return response;
     },
   });
@@ -725,20 +1387,26 @@ export function useCreatePersonalGoal(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      return await teamHubData(
+      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
+      await queryClient.cancelQueries({
+        queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
+      });
+      const res = await teamHubData(
         runtime.client.api.POST("/v0/tenants/{tenantId}/personal-pulse/goals", {
           body,
           params: { path: { tenantId } },
         }),
       );
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "goals", tenantId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "moments", tenantId],
-      });
+      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
+        bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
+        });
+      }
+      return res;
     },
   });
 }
@@ -754,7 +1422,11 @@ export function useUpdatePersonalGoal(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      return await teamHubData(
+      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
+      await queryClient.cancelQueries({
+        queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
+      });
+      const res = await teamHubData(
         runtime.client.api.PATCH(
           "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
           {
@@ -763,14 +1435,16 @@ export function useUpdatePersonalGoal(tenantId: string) {
           },
         ),
       );
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "goals", tenantId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "moments", tenantId],
-      });
+      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
+        bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
+        });
+      }
+      return res;
     },
   });
 }
@@ -783,6 +1457,10 @@ export function useDeletePersonalGoal(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
+      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
+      await queryClient.cancelQueries({
+        queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
+      });
       await teamHubDone(
         runtime.client.api.DELETE(
           "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
@@ -791,14 +1469,15 @@ export function useDeletePersonalGoal(tenantId: string) {
           },
         ),
       );
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "goals", tenantId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "moments", tenantId],
-      });
+      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
+        bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
+        });
+      }
     },
   });
 }
@@ -809,16 +1488,30 @@ export function useDeletePersonalGoal(tenantId: string) {
  */
 export function useSendToAnotherMe(tenantId: string) {
   const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (text: string): Promise<{ roomId: string }> => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
+      const originEpoch = reconcileAuthEpoch(queryClient, runtime, {
+        notify: false,
+      });
+      const coord = getCoordinator(queryClient);
+      const originSentinel = ensureSentinelInstalled(queryClient, coord);
       const anotherMe = await teamHubData(
         runtime.client.api.GET("/v0/tenants/{tenantId}/another-me", {
           params: { path: { tenantId } },
         }),
       );
+      if (
+        !isMutationAuthStillValid(queryClient, runtime, {
+          authEpoch: originEpoch,
+          sentinelToken: originSentinel,
+        })
+      ) {
+        throw new Error("Session changed");
+      }
       if (!anotherMe.room_id) {
         throw new Error("Another Me room unavailable");
       }
@@ -862,6 +1555,10 @@ export function useSpawnGoalWorkItem(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
+      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
+      await queryClient.cancelQueries({
+        queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
+      });
       const response = await teamHubData(
         runtime.client.api.POST(
           "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item",
@@ -878,18 +1575,19 @@ export function useSpawnGoalWorkItem(tenantId: string) {
           },
         ),
       );
+      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
+        bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["teamhub", tenantId, "work-items"],
+        });
+      }
       return { goal: response.goal, workItem: response.work_item };
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "goals", tenantId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ["personal-pulse", "moments", tenantId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ["teamhub", tenantId, "work-items"],
-      });
     },
   });
 }

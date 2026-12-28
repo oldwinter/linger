@@ -19,6 +19,14 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts } from "@/components/ui/toast-store";
+import {
+  clearTeamHubQueries,
+  teamHubSessionQueryKey,
+} from "@/features/rooms/bootstrap-queries";
+import {
+  collectVoiceElements,
+  voiceClick,
+} from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import pulseV2Zh from "@/i18n/locales/lingerx/personal-pulse-v2.zh-CN.json";
@@ -578,7 +586,11 @@ describe("Personal Pulse v2 Moments async polling, CurationBar, and topic_signat
     );
     fireEvent.click(screen.getByTestId("pulse-curation-save"));
     await waitFor(() => expect(putBodies).toHaveLength(1));
-    expect(putBodies[0]).toMatchObject({
+    expect(putBodies[0]).toEqual({
+      focus_prompt: "Focus on Q1 launch & customer calls",
+      muted_topics: [],
+    });
+    expect(curation).toMatchObject({
       auto_nightly_enabled: true,
       focus_prompt: "Focus on Q1 launch & customer calls",
       local_morning_hour: 7,
@@ -1111,5 +1123,1391 @@ describe("Personal Pulse v2 Codex pre-flight hardening (StrictMode)", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+});
+
+function makeTestSession(id: string, accountId: string) {
+  return {
+    account_id: accountId,
+    created_at: "2026-12-27T00:00:00Z",
+    expires_at: "2027-01-27T00:00:00Z",
+    id,
+    identity: {
+      account: {
+        created_at: "2026-12-01T00:00:00Z",
+        display_name: `User ${accountId}`,
+        email: `${accountId}@example.test`,
+        id: accountId,
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      actors: [],
+    },
+  };
+}
+
+describe("Personal Pulse v2 R2 closure regressions (P1-P3 under StrictMode)", () => {
+  it("P1-1: isolates same-tenant session switches, closes Delete dialogs, drops late post-clear refreshes, and ignores 300s GC / initial hydration", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let currentAccount = "acc-a";
+    const deletedIdeaIds: string[] = [];
+    const deletedGoalIds: string[] = [];
+    let resolveSessionAMomentsRefresh!: (res: PersonalMomentsEdition) => void;
+    let resolveSessionAGoalsRefresh!: (res: PersonalGoalListResponse) => void;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (): PersonalIdeaListResponse => ({
+        counts: { dismissed: 0, fresh: 1, incubating: 0, promoted: 0 },
+        items: [
+          makeIdea(tenantId, {
+            id: `idea_${currentAccount}`,
+            title: `Private Idea ${currentAccount}`,
+          }),
+        ],
+      }),
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
+      (req) => {
+        deletedIdeaIds.push(`${currentAccount}:${req.params.ideaId}`);
+        return new Response(null, { status: 204 });
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      async (req): Promise<PersonalGoalListResponse> => {
+        if (req.query.get("refresh") === "true" && currentAccount === "acc-a") {
+          return await new Promise<PersonalGoalListResponse>((resolve) => {
+            resolveSessionAGoalsRefresh = resolve;
+          });
+        }
+        return {
+          items: [
+            makeGoal(tenantId, {
+              id: `goal_${currentAccount}`,
+              title: `Private Goal ${currentAccount}`,
+            }),
+          ],
+          recommendations: [],
+          summary: {
+            achieved: 0,
+            active: 1,
+            locked_contracts: 0,
+            total_checkpoints: 1,
+            verified_checkpoints: 0,
+          },
+        };
+      },
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      (req) => {
+        deletedGoalIds.push(`${currentAccount}:${req.params.goalId}`);
+        return new Response(null, { status: 204 });
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      async (req) => {
+        if (req.query.get("refresh") === "true" && currentAccount === "acc-a") {
+          return await new Promise<PersonalMomentsEdition>((resolve) => {
+            resolveSessionAMomentsRefresh = resolve;
+          });
+        }
+        return makeEdition(tenantId, {
+          headline: `Moments for ${currentAccount}`,
+        });
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+
+    // 1. Initial undefined -> s1 hydration and 300s GC (s1 -> undefined) must NOT break open Delete dialog
+    const ideaView = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/ideas`]}>
+              <Routes>
+                <Route element={<IdeasPage />} path="/t/:tenantId/ideas" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const ideaCardA = await screen.findByTestId("idea-card-idea_acc-a");
+    fireEvent.click(
+      within(ideaCardA).getByRole("button", {
+        name: /Delete.*Private Idea acc-a/i,
+      }),
+    );
+    expect(await screen.findByRole("dialog")).toBeVisible();
+
+    // Hydrate session undefined -> s1: dialog MUST remain open
+    act(() => {
+      queryClient.setQueryData(
+        teamHubSessionQueryKey,
+        makeTestSession("sess-a", "acc-a"),
+      );
+    });
+    expect(screen.getByRole("dialog")).toBeVisible();
+
+    // Simulate 300s GC eviction (s1 -> undefined): dialog MUST remain open
+    act(() => {
+      queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
+    });
+    expect(screen.getByRole("dialog")).toBeVisible();
+
+    // Real same-tenant account switch (s1 -> s2): even firing the retained Session-A
+    // confirm button synchronously BEFORE React unmounts the dialog MUST emit 0 DELETEs,
+    // auto-dismiss the dialog, and load acc-b data cleanly.
+    const retainedIdeaConfirmBtn = within(screen.getByRole("dialog")).getByRole(
+      "button",
+      { name: /Delete/i },
+    );
+    currentAccount = "acc-b";
+    act(() => {
+      queryClient.setQueryData(
+        teamHubSessionQueryKey,
+        makeTestSession("sess-b", "acc-b"),
+      );
+      retainedIdeaConfirmBtn.click();
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(await screen.findByText("Private Idea acc-b")).toBeVisible();
+    expect(screen.queryByText("Private Idea acc-a")).toBeNull();
+    expect(deletedIdeaIds).toEqual([]);
+    ideaView.unmount();
+
+    // Same retained-callback + session-switch Delete guard on GoalsPage
+    currentAccount = "acc-a";
+    queryClient.clear();
+    queryClient.setQueryData(
+      teamHubSessionQueryKey,
+      makeTestSession("sess-a-goal-del", "acc-a"),
+    );
+    const goalDeleteView = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/goals`]}>
+              <Routes>
+                <Route element={<GoalsPage />} path="/t/:tenantId/goals" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    const goalInspectorA = await screen.findByTestId("goal-coach-inspector");
+    fireEvent.click(
+      within(goalInspectorA).getByRole("button", { name: /Delete goal/i }),
+    );
+    const goalDialog = await screen.findByRole("dialog");
+    const retainedGoalConfirmBtn = within(goalDialog).getByRole("button", {
+      name: /Delete/i,
+    });
+    currentAccount = "acc-b";
+    act(() => {
+      queryClient.setQueryData(
+        teamHubSessionQueryKey,
+        makeTestSession("sess-b-goal-del", "acc-b"),
+      );
+      retainedGoalConfirmBtn.click();
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(
+      (await screen.findAllByRole("heading", { name: "Private Goal acc-b" }))
+        .length,
+    ).toBeGreaterThan(0);
+    expect(deletedGoalIds).toEqual([]);
+    goalDeleteView.unmount();
+
+    // 2. Late Session-A Moments & Goals refreshes resolving after unmount + queryClient.clear() MUST NOT overwrite Session B
+    currentAccount = "acc-a";
+    queryClient.clear();
+    queryClient.setQueryData(
+      teamHubSessionQueryKey,
+      makeTestSession("sess-a2", "acc-a"),
+    );
+
+    const momentsA = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/moments`]}>
+              <Routes>
+                <Route element={<MomentsPage />} path="/t/:tenantId/moments" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    expect(await screen.findByText("Moments for acc-a")).toBeVisible();
+    fireEvent.click(screen.getByTestId("moments-refresh-btn"));
+    await waitFor(() => expect(resolveSessionAMomentsRefresh).toBeDefined());
+    momentsA.unmount();
+
+    const goalsA = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/goals`]}>
+              <Routes>
+                <Route element={<GoalsPage />} path="/t/:tenantId/goals" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    expect(
+      (await screen.findAllByRole("heading", { name: "Private Goal acc-a" }))
+        .length,
+    ).toBeGreaterThan(0);
+    fireEvent.click(screen.getByTestId("goals-refresh-btn"));
+    await waitFor(() => expect(resolveSessionAGoalsRefresh).toBeDefined());
+    goalsA.unmount();
+
+    // Clear QueryClient (sign out) and mount Session B
+    currentAccount = "acc-b";
+    act(() => {
+      clearTeamHubQueries(queryClient);
+      queryClient.clear();
+      queryClient.setQueryData(
+        teamHubSessionQueryKey,
+        makeTestSession("sess-b2", "acc-b"),
+      );
+    });
+
+    const momentsB = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/moments`]}>
+              <Routes>
+                <Route element={<MomentsPage />} path="/t/:tenantId/moments" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    expect(await screen.findByText("Moments for acc-b")).toBeVisible();
+
+    await act(async () => {
+      resolveSessionAMomentsRefresh(
+        makeEdition(tenantId, { headline: "Stale Session A Moments" }),
+      );
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Moments for acc-b")).toBeVisible();
+    expect(screen.queryByText("Stale Session A Moments")).toBeNull();
+    momentsB.unmount();
+
+    const goalsB = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/goals`]}>
+              <Routes>
+                <Route element={<GoalsPage />} path="/t/:tenantId/goals" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    expect(
+      (await screen.findAllByRole("heading", { name: "Private Goal acc-b" }))
+        .length,
+    ).toBeGreaterThan(0);
+
+    await act(async () => {
+      resolveSessionAGoalsRefresh({
+        items: [
+          makeGoal(tenantId, {
+            id: "goal_stale_a",
+            title: "Stale Session A Goal",
+          }),
+        ],
+        recommendations: [],
+        summary: {
+          achieved: 0,
+          active: 1,
+          locked_contracts: 0,
+          total_checkpoints: 1,
+          verified_checkpoints: 0,
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(
+      screen.getAllByRole("heading", { name: "Private Goal acc-b" }).length,
+    ).toBeGreaterThan(0);
+    expect(screen.queryByText("Stale Session A Goal")).toBeNull();
+    expect(deletedGoalIds).toEqual([]);
+    goalsB.unmount();
+  });
+
+  it("P1-2: stale Goal brief and boundary drafts submit captured revision 1 instead of refetched revision 2 and show reconciliation warning", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let liveRev = 1;
+    const patchBodies: Array<Record<string, unknown>> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (): PersonalGoalListResponse => ({
+        items: [
+          makeGoal(tenantId, {
+            boundaries: {
+              budget_cap: `Budget rev ${liveRev}`,
+              write_policy: `Policy rev ${liveRev}`,
+            },
+            contract_locked: false,
+            contract_revision: liveRev,
+            id: "goal_rev_test",
+            title: `Goal rev ${liveRev}`,
+          }),
+        ],
+        recommendations: [],
+        summary: {
+          achieved: 0,
+          active: 1,
+          locked_contracts: 0,
+          total_checkpoints: 2,
+          verified_checkpoints: 1,
+        },
+      }),
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      (req) => {
+        patchBodies.push(req.body as Record<string, unknown>);
+        return teamHubErrorResponse(
+          409,
+          "GOAL_CONTRACT_REVISION_CONFLICT",
+          "stale",
+        );
+      },
+    );
+
+    renderStrictRoute(runtime, `/t/${tenantId}/goals`);
+    const inspector = await screen.findByTestId("goal-coach-inspector");
+
+    // Open brief editor on rev 1
+    fireEvent.click(
+      within(inspector).getByRole("button", { name: /Edit brief/i }),
+    );
+    // Open boundaries editor on rev 1
+    fireEvent.click(screen.getByTestId("goal-advanced-constraints-toggle"));
+    fireEvent.click(screen.getByTestId("goal-boundaries-edit-btn"));
+
+    // Server advances goal to rev 2 and page refreshes
+    liveRev = 2;
+    fireEvent.click(screen.getByTestId("goals-refresh-btn"));
+    expect(
+      await within(inspector).findByRole("heading", { name: "Goal rev 2" }),
+    ).toBeVisible();
+
+    // Both editors surface stale revision warnings
+    expect(within(inspector).getAllByText(/Revision #1 → #2/i).length).toBe(2);
+
+    // Submitting either draft MUST send expected_contract_revision: 1 (NEVER 2)
+    const saveButtons = within(inspector).getAllByRole("button", {
+      name: /^Save$/i,
+    });
+    fireEvent.click(saveButtons[0]!);
+    await waitFor(() => expect(patchBodies).toHaveLength(1));
+    expect(patchBodies[0]?.expected_contract_revision).toBe(1);
+
+    fireEvent.click(saveButtons[1]!);
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    expect(patchBodies[1]?.expected_contract_revision).toBe(1);
+  });
+
+  it("P1-3: gates CurationBar editing until GET succeeds and preserves disabled schedule, hour 11, and muted topics when editing only focus_prompt", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let resolveCuration!: (res: PersonalPulseCuration) => void;
+    const putBodies: Array<Record<string, unknown>> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => makeEdition(tenantId),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      async () =>
+        await new Promise<PersonalPulseCuration>((resolve) => {
+          resolveCuration = resolve;
+        }),
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      (req) => {
+        const body = req.body as Record<string, unknown>;
+        putBodies.push(body);
+        return {
+          auto_nightly_enabled: false,
+          focus_prompt:
+            typeof body.focus_prompt === "string" ? body.focus_prompt : "",
+          local_morning_hour: 11,
+          muted_topics: ["topic-x"],
+          timezone: "Asia/Shanghai",
+          updated_at: "2026-12-27T02:00:00Z",
+        };
+      },
+    );
+
+    renderStrictRoute(runtime, `/t/${tenantId}/moments`);
+    expect(
+      await screen.findByText("Reply to Alex on migration window"),
+    ).toBeVisible();
+
+    // Before GET /curation resolves, toggle button MUST be disabled and emit 0 PUTs
+    const toggleBtn = screen.getByTestId("pulse-curation-toggle");
+    expect(toggleBtn).toBeDisabled();
+    fireEvent.click(toggleBtn);
+    expect(screen.queryByTestId("pulse-curation-focus-input")).toBeNull();
+    expect(putBodies).toHaveLength(0);
+
+    // Hydrate non-default server curation preferences
+    await act(async () => {
+      resolveCuration({
+        auto_nightly_enabled: false,
+        focus_prompt: "Initial focus",
+        local_morning_hour: 11,
+        muted_topics: ["topic-x"],
+        timezone: "Asia/Shanghai",
+        updated_at: "2026-12-27T00:00:00Z",
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(toggleBtn).not.toBeDisabled());
+    fireEvent.click(toggleBtn);
+    fireEvent.change(screen.getByTestId("pulse-curation-focus-input"), {
+      target: { value: "Only focus changed" },
+    });
+    fireEvent.click(screen.getByTestId("pulse-curation-save"));
+
+    await waitFor(() => expect(putBodies).toHaveLength(1));
+    expect(putBodies[0]).toEqual({ focus_prompt: "Only focus changed" });
+    expect(putBodies[0]).not.toHaveProperty("auto_nightly_enabled");
+    expect(putBodies[0]).not.toHaveProperty("local_morning_hour");
+    expect(putBodies[0]).not.toHaveProperty("muted_topics");
+  });
+
+  it("P1-4: includes all 4 Goal execution boundaries in outgoing steering messages for locked goals", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const sentMessages: string[] = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (): PersonalGoalListResponse => ({
+        items: [
+          makeGoal(tenantId, {
+            boundaries: {
+              budget_cap: "Max $25 per run",
+              notes: "Always confirm external recipients",
+              quiet_hours: "22:00-08:00",
+              write_policy: "Local draft only",
+            },
+            contract_locked: true,
+            id: "goal_locked_steer",
+            title: "Locked Launch Goal",
+          }),
+        ],
+        recommendations: [],
+        summary: {
+          achieved: 0,
+          active: 1,
+          locked_contracts: 1,
+          total_checkpoints: 2,
+          verified_checkpoints: 1,
+        },
+      }),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+      actor: runtime.seed.actors[0],
+      room_id: "room_steer_boundaries",
+    }));
+    runtime.server.on("POST", "/v0/rooms/{roomId}/messages", (req) => {
+      sentMessages.push(
+        String((req.body as { raw_message?: string }).raw_message ?? ""),
+      );
+      return { id: "msg_steer_1" };
+    });
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      () => makeGoal(tenantId, { id: "goal_locked_steer" }),
+    );
+
+    renderStrictRoute(runtime, `/t/${tenantId}/goals`);
+    const inspector = await screen.findByTestId("goal-coach-inspector");
+    const steerInput = within(inspector).getByPlaceholderText(
+      /Tell your assistant how to adjust/i,
+    );
+    fireEvent.change(steerInput, {
+      target: { value: "Prepare pilot rollout note" },
+    });
+    fireEvent.click(
+      within(inspector).getByRole("button", { name: /Send to assistant/i }),
+    );
+
+    await waitFor(() => expect(sentMessages).toHaveLength(1));
+    expect(sentMessages[0]).toContain("Local draft only");
+    expect(sentMessages[0]).toContain("Max $25 per run");
+    expect(sentMessages[0]).toContain("22:00-08:00");
+    expect(sentMessages[0]).toContain("Always confirm external recipients");
+    expect(sentMessages[0]).toContain("Prepare pilot rollout note");
+  });
+
+  it("P1-5: Moments delegation CTA carries data-voice-risk='never' and is blocked from the ordinary voice-ui-bridge pipeline", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let messagePosts = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => makeEdition(tenantId),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+      actor: runtime.seed.actors[0],
+      room_id: "room_voice_block",
+    }));
+    runtime.server.on("POST", "/v0/rooms/{roomId}/messages", () => {
+      messagePosts += 1;
+      return { id: "msg_blocked" };
+    });
+
+    renderStrictRoute(runtime, `/t/${tenantId}/moments`);
+    const delegateBtn = await screen.findByTestId("moment-primary-delegate");
+    expect(delegateBtn).toHaveAttribute("data-voice-risk", "never");
+
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockReturnValue(new DOMRect(10, 10, 120, 32));
+    try {
+      const offered = collectVoiceElements();
+      expect(
+        offered.find((item) =>
+          item.name.includes("Draft reply with assistant"),
+        ),
+      ).toBeUndefined();
+      for (const item of offered) {
+        if (item.name.includes("Draft reply")) {
+          voiceClick(item.id);
+        }
+      }
+      expect(messagePosts).toBe(0);
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
+
+  it("P1-6: invalidates permanent-rule draft and notices across date switches even when moment keys are reused", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const feedbackCalls: Array<Record<string, unknown>> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      (req) => {
+        const day = req.query.get("day") ?? "today";
+        return makeEdition(tenantId, {
+          moments: [
+            {
+              category: "needs_you",
+              evidence_refs: [],
+              is_new: true,
+              key: "k1",
+              kind: "meeting_digest",
+              source_label: "Meetings",
+              summary: `Summary for ${day}`,
+              timestamp: "2026-12-27T00:30:00Z",
+              title: `Title for ${day}`,
+              topic_signature: `topic:${day}`,
+            },
+          ],
+          overflow_moments: [],
+          reference_day: day,
+        });
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/moments/feedback",
+      (req): PersonalMomentFeedbackResponse => {
+        const body = req.body as Record<string, unknown>;
+        feedbackCalls.push(body);
+        return {
+          action: "stay_silent",
+          moment_key: "k1",
+          muted: true,
+          recorded_clue: true,
+          saved_to_pocket_note: false,
+          updated_at: "2026-12-27T01:10:00Z",
+        };
+      },
+    );
+
+    renderStrictRoute(runtime, `/t/${tenantId}/moments`);
+    const cardDay1 = await screen.findByTestId("moment-card-k1");
+    fireEvent.click(within(cardDay1).getByTestId("moment-less-like-this"));
+    const saveRuleBtn = await within(cardDay1).findByRole("button", {
+      name: /Keep as standing rule/i,
+    });
+    fireEvent.click(saveRuleBtn);
+    const ruleInput = within(cardDay1).getByPlaceholderText(/Standing rule/i);
+    fireEvent.change(ruleInput, { target: { value: "Day 1 custom rule" } });
+
+    // Navigate to previous day (same moment key "k1") -> draft & notice MUST be cleared
+    fireEvent.click(screen.getByRole("button", { name: /Previous day/i }));
+    await waitFor(() =>
+      expect(screen.queryByPlaceholderText(/Standing rule/i)).toBeNull(),
+    );
+    expect(screen.queryByDisplayValue("Day 1 custom rule")).toBeNull();
+    expect(feedbackCalls).toHaveLength(1);
+  });
+
+  it("P2-1: drops deferred Goals refresh after Goal deletion and drops older Moments refresh after remount", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let goalsStore = [
+      makeGoal(tenantId, { id: "goal_del", title: "Goal To Delete" }),
+      makeGoal(tenantId, { id: "goal_keep", title: "Goal To Keep" }),
+    ];
+    let resolveDeferredGoalRefresh!: (res: PersonalGoalListResponse) => void;
+    let momentsRefreshCount = 0;
+    let resolveOldMomentsRefresh!: (res: PersonalMomentsEdition) => void;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      async (req): Promise<PersonalGoalListResponse> => {
+        if (req.query.get("refresh") === "true") {
+          return await new Promise<PersonalGoalListResponse>((resolve) => {
+            resolveDeferredGoalRefresh = resolve;
+          });
+        }
+        return {
+          items: [...goalsStore],
+          recommendations: [],
+          summary: {
+            achieved: 0,
+            active: goalsStore.length,
+            locked_contracts: 0,
+            total_checkpoints: 2,
+            verified_checkpoints: 1,
+          },
+        };
+      },
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      (req) => {
+        goalsStore = goalsStore.filter((g) => g.id !== req.params.goalId);
+        return new Response(null, { status: 204 });
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      async (req) => {
+        if (req.query.get("refresh") === "true") {
+          momentsRefreshCount += 1;
+          if (momentsRefreshCount === 1) {
+            return await new Promise<PersonalMomentsEdition>((resolve) => {
+              resolveOldMomentsRefresh = resolve;
+            });
+          }
+          return makeEdition(tenantId, { headline: "Newer Refresh Edition 2" });
+        }
+        return makeEdition(tenantId, { headline: "Initial Edition" });
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+
+    // 1. Goals deferred refresh vs Goal delete
+    const goalsView = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/goals`]}>
+              <Routes>
+                <Route element={<GoalsPage />} path="/t/:tenantId/goals" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(
+      (await screen.findAllByRole("heading", { name: "Goal To Delete" }))
+        .length,
+    ).toBeGreaterThan(0);
+
+    // Start deferred Goals refresh (includes Goal To Delete)
+    fireEvent.click(screen.getByTestId("goals-refresh-btn"));
+    await waitFor(() => expect(resolveDeferredGoalRefresh).toBeDefined());
+
+    // Delete Goal To Delete while refresh is still in flight
+    fireEvent.click(
+      within(screen.getByTestId("goal-coach-inspector")).getByRole("button", {
+        name: /Delete goal/i,
+      }),
+    );
+    const dlg = await screen.findByRole("dialog");
+    fireEvent.click(within(dlg).getByRole("button", { name: /Delete goal/i }));
+    await waitFor(() =>
+      expect(screen.queryByText("Goal To Delete")).toBeNull(),
+    );
+
+    // Now resolve the earlier deferred refresh containing Goal To Delete -> MUST NOT resurrect it!
+    await act(async () => {
+      resolveDeferredGoalRefresh({
+        items: [
+          makeGoal(tenantId, { id: "goal_del", title: "Goal To Delete" }),
+          makeGoal(tenantId, { id: "goal_keep", title: "Goal To Keep" }),
+        ],
+        recommendations: [],
+        summary: {
+          achieved: 0,
+          active: 2,
+          locked_contracts: 0,
+          total_checkpoints: 2,
+          verified_checkpoints: 1,
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("Goal To Delete")).toBeNull();
+    expect(
+      screen.getAllByRole("heading", { name: "Goal To Keep" }).length,
+    ).toBeGreaterThan(0);
+    goalsView.unmount();
+
+    // 2. Remounted Moments refresh ordering
+    const momentsView1 = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/moments`]}>
+              <Routes>
+                <Route element={<MomentsPage />} path="/t/:tenantId/moments" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    expect(await screen.findByText("Initial Edition")).toBeVisible();
+    fireEvent.click(screen.getByTestId("moments-refresh-btn"));
+    await waitFor(() => expect(resolveOldMomentsRefresh).toBeDefined());
+    momentsView1.unmount();
+
+    const momentsView2 = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/moments`]}>
+              <Routes>
+                <Route element={<MomentsPage />} path="/t/:tenantId/moments" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    fireEvent.click(await screen.findByTestId("moments-refresh-btn"));
+    expect(await screen.findByText("Newer Refresh Edition 2")).toBeVisible();
+
+    // Older refresh resolves late -> MUST NOT replace Edition 2
+    await act(async () => {
+      resolveOldMomentsRefresh(
+        makeEdition(tenantId, { headline: "Stale Refresh Edition 1" }),
+      );
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Newer Refresh Edition 2")).toBeVisible();
+    expect(screen.queryByText("Stale Refresh Edition 1")).toBeNull();
+    momentsView2.unmount();
+  });
+
+  it("P2-2: shares synchronous locks across checkpoint verify + evidence confirm and across Idea promote + dismiss", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let goalPatchCount = 0;
+    let ideaWriteCount = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (): PersonalGoalListResponse => ({
+        items: [
+          makeGoal(tenantId, { contract_locked: false, id: "goal_lock_pair" }),
+        ],
+        recommendations: [],
+        summary: {
+          achieved: 0,
+          active: 1,
+          locked_contracts: 0,
+          total_checkpoints: 2,
+          verified_checkpoints: 1,
+        },
+      }),
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      async () => {
+        goalPatchCount += 1;
+        await new Promise((r) => setTimeout(r, 30));
+        return makeGoal(tenantId, { id: "goal_lock_pair" });
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (): PersonalIdeaListResponse => ({
+        counts: { dismissed: 0, fresh: 1, incubating: 0, promoted: 0 },
+        items: [makeIdea(tenantId, { id: "idea_pair", title: "Pair Idea" })],
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}/promote",
+      async () => {
+        ideaWriteCount += 1;
+        await new Promise((r) => setTimeout(r, 30));
+        return {
+          goal: makeGoal(tenantId, { id: "goal_from_pair" }),
+          idea: makeIdea(tenantId, { id: "idea_pair", status: "promoted" }),
+        };
+      },
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
+      async () => {
+        ideaWriteCount += 1;
+        await new Promise((r) => setTimeout(r, 30));
+        return makeIdea(tenantId, { id: "idea_pair", status: "dismissed" });
+      },
+    );
+
+    // 1. Same-tick checkpoint verify + advanced evidence confirm -> strictly 1 PATCH
+    const goalsView = renderStrictRoute(runtime, `/t/${tenantId}/goals`);
+    const inspector = await screen.findByTestId("goal-coach-inspector");
+    fireEvent.click(screen.getByTestId("goal-advanced-constraints-toggle"));
+    const openEvidenceBtn = within(
+      screen.getByTestId("goal-advanced-constraints"),
+    ).getByRole("button", { name: "Mark checked" });
+    fireEvent.click(openEvidenceBtn);
+
+    const milestoneCheckbox = within(inspector).getByRole("button", {
+      name: /Verify checkpoint.*Notify pilot users/i,
+    });
+    const confirmEvidenceBtn = within(
+      screen.getByTestId("goal-advanced-constraints"),
+    ).getByRole("button", { name: "Mark checked" });
+
+    act(() => {
+      milestoneCheckbox.click();
+      confirmEvidenceBtn.click();
+    });
+    await waitFor(() => expect(goalPatchCount).toBe(1));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(goalPatchCount).toBe(1);
+    goalsView.unmount();
+
+    // 2. Same-tick Idea promote + dismiss -> strictly 1 write
+    const ideasView = renderStrictRoute(runtime, `/t/${tenantId}/ideas`);
+    const ideaCard = await screen.findByTestId("idea-card-idea_pair");
+    const promoteBtn = within(ideaCard).getByTestId("idea-promote-btn");
+    const dismissBtn = within(ideaCard).getByTestId("idea-dismiss-btn");
+
+    act(() => {
+      promoteBtn.click();
+      dismissBtn.click();
+    });
+    await waitFor(() => expect(ideaWriteCount).toBe(1));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(ideaWriteCount).toBe(1);
+    ideasView.unmount();
+  });
+
+  it("P2-3: preserves newer drafts in Ideas quick-capture, Idea inline edit switch (A -> B), and GoalQuickCreate during in-flight saves", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let resolveCapture!: (res: PersonalIdea) => void;
+    let resolveEditA!: (res: PersonalIdea) => void;
+    let resolveGoalCreate!: (res: PersonalGoal) => void;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (): PersonalIdeaListResponse => ({
+        counts: { dismissed: 0, fresh: 2, incubating: 0, promoted: 0 },
+        items: [
+          makeIdea(tenantId, { id: "idea_a", title: "Idea A" }),
+          makeIdea(tenantId, { id: "idea_b", title: "Idea B" }),
+        ],
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      async () =>
+        await new Promise<PersonalIdea>((resolve) => {
+          resolveCapture = resolve;
+        }),
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
+      async () =>
+        await new Promise<PersonalIdea>((resolve) => {
+          resolveEditA = resolve;
+        }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (): PersonalGoalListResponse => ({
+        items: [makeGoal(tenantId)],
+        recommendations: [],
+        summary: {
+          achieved: 0,
+          active: 1,
+          locked_contracts: 0,
+          total_checkpoints: 1,
+          verified_checkpoints: 0,
+        },
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      async () =>
+        await new Promise<PersonalGoal>((resolve) => {
+          resolveGoalCreate = resolve;
+        }),
+    );
+
+    const ideasView = renderStrictRoute(runtime, `/t/${tenantId}/ideas`);
+    expect(await screen.findByText("Idea A")).toBeVisible();
+
+    // 1. Typing 2nd idea while 1st quick-capture is in flight preserves 2nd text
+    const captureInput = screen.getByTestId("ideas-capture-input");
+    fireEvent.change(captureInput, { target: { value: "First capture" } });
+    fireEvent.click(screen.getByTestId("ideas-capture-submit"));
+    await waitFor(() => expect(resolveCapture).toBeDefined());
+    fireEvent.change(captureInput, {
+      target: { value: "Second capture draft" },
+    });
+
+    await act(async () => {
+      resolveCapture(
+        makeIdea(tenantId, { id: "idea_new", title: "First capture" }),
+      );
+      await Promise.resolve();
+    });
+    expect(captureInput).toHaveValue("Second capture draft");
+
+    // 2. Saving Idea A while switching editor to Idea B preserves Idea B's editor
+    const cardA = screen.getByTestId("idea-card-idea_a");
+    const cardB = screen.getByTestId("idea-card-idea_b");
+    fireEvent.click(
+      within(cardA).getByRole("button", { name: /Edit.*Idea A/i }),
+    );
+    fireEvent.click(within(cardA).getByRole("button", { name: /^Save$/i }));
+    await waitFor(() => expect(resolveEditA).toBeDefined());
+
+    fireEvent.click(
+      within(cardB).getByRole("button", { name: /Edit.*Idea B/i }),
+    );
+    expect(within(cardB).getByDisplayValue("Idea B")).toBeVisible();
+
+    await act(async () => {
+      resolveEditA(makeIdea(tenantId, { id: "idea_a", title: "Idea A" }));
+      await Promise.resolve();
+    });
+    expect(within(cardB).getByDisplayValue("Idea B")).toBeVisible();
+    ideasView.unmount();
+
+    // 3. Typing 2nd goal while 1st GoalQuickCreate is in flight preserves 2nd goal text
+    const goalsView = renderStrictRoute(runtime, `/t/${tenantId}/goals`);
+    const goalInput = await screen.findByTestId("goal-quick-create-input");
+    fireEvent.change(goalInput, { target: { value: "First Goal" } });
+    fireEvent.click(screen.getByTestId("goal-quick-create-submit"));
+    await waitFor(() => expect(resolveGoalCreate).toBeDefined());
+    fireEvent.change(goalInput, { target: { value: "Second Goal Draft" } });
+
+    await act(async () => {
+      resolveGoalCreate(
+        makeGoal(tenantId, { id: "goal_new_1", title: "First Goal" }),
+      );
+      await Promise.resolve();
+    });
+    expect(goalInput).toHaveValue("Second Goal Draft");
+    goalsView.unmount();
+  });
+
+  it("P2-4, P2-6 & P2-7: handles malformed scalar fields, blocks cross-tenant nav recommendations, enforces 5-card primary cap, and renders overflow-only editions", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = "tenant-a";
+
+    // Overflow-only edition + malformed scalar fields + numeric reference_day + cross-tenant route
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => ({
+        dreaming_rules: [],
+        edition_slot: "morning",
+        focus_priorities: [],
+        generated_at: { broken: true },
+        headline: { broken: true },
+        metrics: {
+          active_goals: 0,
+          active_proactive_rules: 0,
+          completed_work_items: 0,
+          fresh_ideas: 0,
+          locked_contracts: 0,
+          verified_checkpoints: 0,
+        },
+        moments: [],
+        overflow_moments: [
+          {
+            category: "reflections",
+            evidence_refs: [
+              {
+                date: { nested: 1 },
+                kind: "meeting",
+                label: "Valid Source",
+              },
+              {
+                kind: "meeting",
+                label: { nested: "bad" },
+              },
+            ],
+            is_new: false,
+            key: "overflow_only_1",
+            kind: "pocket_reflection",
+            recommended_action: {
+              action_kind: "open",
+              label: "Cross Tenant Link",
+              route_path: "/t/tenant-b/goals",
+            },
+            route_path: "/t/tenant-b/goals",
+            source_label: { bad: "label" },
+            summary: { bad: "summary" },
+            timestamp: { bad: "ts" },
+            title: "Valid Overflow Card",
+          },
+        ],
+        reference_day: 20261228,
+        summary_narration: { bad: "narration" },
+      }),
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/moments`);
+    // Overflow-only edition renders toggle instead of empty state
+    const toggle = await screen.findByTestId("moments-overflow-toggle");
+    expect(toggle).toBeVisible();
+    fireEvent.click(toggle);
+    const card = screen.getByTestId("moment-card-overflow_only_1");
+    expect(within(card).getByText("Valid Overflow Card")).toBeVisible();
+    // Cross-tenant link (/t/tenant-b/goals in tenant-a) MUST NOT render an active link
+    expect(
+      within(card).queryByRole("link", { name: /Cross Tenant Link/i }),
+    ).toBeNull();
+    view.unmount();
+
+    // Direct model tests for P2-6 tenant equality & P2-7 primary cap
+    expect(
+      resolveSafePulseRoutePath("/t/tenant-b/goals", {
+        currentTenantId: "tenant-a",
+      }),
+    ).toBeNull();
+    expect(
+      resolveSafePulseRoutePath("/t/tenant-a/goals", {
+        currentTenantId: "tenant-a",
+      }),
+    ).toBe("/t/tenant-a/goals");
+
+    // 7 primary cards -> top 5 stay in primary list, 2 roll into overflow
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () =>
+        makeEdition(tenantId, {
+          moments: Array.from({ length: 7 }, (_, i) => ({
+            category: "agent_work" as const,
+            evidence_refs: [],
+            is_new: false,
+            key: `m_${i + 1}`,
+            kind: "work_completed" as const,
+            source_label: "Tasks",
+            summary: `Summary ${i + 1}`,
+            timestamp: "2026-12-27T00:00:00Z",
+            title: `Card ${i + 1}`,
+          })),
+          overflow_moments: [],
+        }),
+    );
+    const capView = renderStrictRoute(runtime, `/t/${tenantId}/moments`);
+    expect(await screen.findByTestId("moment-card-m_5")).toBeVisible();
+    expect(screen.queryByTestId("moment-card-m_6")).toBeNull();
+    expect(screen.getByTestId("moments-overflow-toggle")).toBeVisible();
+    capView.unmount();
+  });
+
+  it("P2-5, P3-2 & P3-4: enforces frozen OpenAPI length/count limits, distinguishes linked-task statuses, and aligns zh-CN guardrails copy to assistant", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ideaCreateBodies: Array<Record<string, unknown>> = [];
+    const promoteBodies: Array<Record<string, unknown>> = [];
+    const goalCreateBodies: Array<Record<string, unknown>> = [];
+
+    // P2-5 anchor truncation (160 chars -> <= 120)
+    const longAnchor = "A".repeat(160);
+    const scope = extractMomentFeedbackScope({
+      category: "needs_you",
+      evidence_refs: [{ kind: "meeting", label: longAnchor }],
+      key: "m_anchor",
+      kind: "meeting_digest",
+      source_label: "Meetings",
+      summary: "s",
+      timestamp: "2026-12-27T00:00:00Z",
+      title: "t",
+    });
+    expect(scope.entityAnchors).toHaveLength(1);
+    expect(Array.from(scope.entityAnchors![0]!).length).toBeLessThanOrEqual(
+      120,
+    );
+
+    // P3-4 zh-CN guardrails uses localized assistant term instead of Agent
+    expect(
+      pulseV2Zh.personalPulseV2Lingerx.goalAdvancedLockDescription,
+    ).toContain("\u52a9\u624b");
+    expect(
+      pulseV2Zh.personalPulseV2Lingerx.goalAdvancedLockDescription,
+    ).not.toContain("Agent");
+
+    const longStep320 = "S".repeat(320);
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (): PersonalIdeaListResponse => ({
+        counts: { dismissed: 0, fresh: 1, incubating: 0, promoted: 0 },
+        items: [
+          makeIdea(tenantId, {
+            id: "idea_long_step",
+            suggested_first_step: longStep320,
+            title: "Long Step Idea",
+          }),
+        ],
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (req) => {
+        ideaCreateBodies.push(req.body as Record<string, unknown>);
+        return makeIdea(tenantId, { id: "idea_tags_created" });
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}/promote",
+      (req) => {
+        promoteBodies.push(req.body as Record<string, unknown>);
+        return {
+          goal: makeGoal(tenantId, { id: "goal_promoted_trunc" }),
+          idea: makeIdea(tenantId, {
+            id: "idea_long_step",
+            status: "promoted",
+          }),
+        };
+      },
+    );
+
+    const ideasView = renderStrictRoute(runtime, `/t/${tenantId}/ideas`);
+    expect(await screen.findByText("Long Step Idea")).toBeVisible();
+
+    // 33-char tag in capture -> truncated <= 32 chars
+    fireEvent.click(screen.getByRole("button", { name: /Add details/i }));
+    fireEvent.change(screen.getByTestId("ideas-capture-input"), {
+      target: { value: "Tag Length Check" },
+    });
+    const tagsInput = screen.getByPlaceholderText(/Tags/i);
+    fireEvent.change(tagsInput, {
+      target: { value: `${"t".repeat(33)}, second-tag` },
+    });
+    fireEvent.click(screen.getByTestId("ideas-capture-submit"));
+    await waitFor(() => expect(ideaCreateBodies).toHaveLength(1));
+    const submittedTags = ideaCreateBodies[0]?.tags as string[];
+    expect(submittedTags).toHaveLength(2);
+    expect(Array.from(submittedTags[0]!).length).toBeLessThanOrEqual(32);
+
+    // 320-char suggested_first_step on promote -> checkpoint title <= 180 chars
+    fireEvent.click(screen.getByTestId("idea-promote-btn"));
+    await waitFor(() => expect(promoteBodies).toHaveLength(1));
+    const promotedCheckpoints = promoteBodies[0]?.checkpoints as Array<{
+      title: string;
+    }>;
+    expect(promotedCheckpoints).toHaveLength(1);
+    expect(
+      Array.from(promotedCheckpoints[0]!.title).length,
+    ).toBeLessThanOrEqual(180);
+    ideasView.unmount();
+
+    // 25 checkpoints (including 320-char line) in GoalQuickCreate + P3-2 linked-task statuses
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (): PersonalGoalListResponse => ({
+        items: [
+          makeGoal(tenantId, {
+            id: "goal_statuses",
+            linked_work_item_ids: [
+              "wi_done",
+              "wi_closed",
+              "wi_wait",
+              "wi_approve",
+            ],
+            linked_work_items: [
+              {
+                id: "wi_done",
+                kind: "issue",
+                number: 1,
+                priority: "medium",
+                resolution: "completed",
+                state: "resolved",
+                title: "Task Completed",
+                updated_at: "2026-12-27T00:00:00Z",
+              },
+              {
+                id: "wi_closed",
+                kind: "issue",
+                number: 2,
+                priority: "medium",
+                resolution: "not_planned",
+                state: "resolved",
+                title: "Task Closed",
+                updated_at: "2026-12-27T00:00:00Z",
+              },
+              {
+                id: "wi_wait",
+                kind: "issue",
+                number: 3,
+                priority: "medium",
+                state: "waiting",
+                title: "Task Waiting",
+                updated_at: "2026-12-27T00:00:00Z",
+              },
+              {
+                execution_status: "waiting_for_approval",
+                id: "wi_approve",
+                kind: "issue",
+                number: 4,
+                priority: "medium",
+                state: "waiting",
+                title: "Task Approval",
+                updated_at: "2026-12-27T00:00:00Z",
+              },
+            ],
+          }),
+        ],
+        recommendations: [],
+        summary: {
+          achieved: 0,
+          active: 1,
+          locked_contracts: 0,
+          total_checkpoints: 2,
+          verified_checkpoints: 1,
+        },
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (req) => {
+        goalCreateBodies.push(req.body as Record<string, unknown>);
+        return makeGoal(tenantId, { id: "goal_25_steps" });
+      },
+    );
+
+    const goalsView = renderStrictRoute(runtime, `/t/${tenantId}/goals`);
+    const inspector = await screen.findByTestId("goal-coach-inspector");
+
+    // P3-2: 4 distinct linked-task status badges
+    expect(within(inspector).getByText("Done")).toBeVisible();
+    expect(within(inspector).getByText("Closed")).toBeVisible();
+    expect(within(inspector).getByText("Waiting")).toBeVisible();
+    expect(
+      within(inspector).getByText("Needs your confirmation"),
+    ).toBeVisible();
+
+    // P2-5: 25 checkpoints (1st has 320 chars) -> capped at 24 items, each <= 180 chars
+    fireEvent.click(
+      screen.getByRole("button", { name: /Add timeline & steps/i }),
+    );
+    fireEvent.change(screen.getByTestId("goal-quick-create-input"), {
+      target: { value: "25 Steps Goal" },
+    });
+    const stepsArea = screen.getByPlaceholderText(/Key steps, one per line/i);
+    const lines25 = [
+      "C".repeat(320),
+      ...Array.from({ length: 24 }, (_, idx) => `Step ${idx + 2}`),
+    ].join("\n");
+    fireEvent.change(stepsArea, { target: { value: lines25 } });
+    fireEvent.click(screen.getByTestId("goal-quick-create-submit"));
+
+    await waitFor(() => expect(goalCreateBodies).toHaveLength(1));
+    const submittedSteps = goalCreateBodies[0]?.checkpoints as Array<{
+      title: string;
+    }>;
+    expect(submittedSteps).toHaveLength(24);
+    expect(Array.from(submittedSteps[0]!.title).length).toBeLessThanOrEqual(
+      180,
+    );
+    goalsView.unmount();
   });
 });

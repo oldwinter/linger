@@ -1,12 +1,20 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { StrictMode } from "react";
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  Route,
+  RouterProvider,
+  Routes,
+} from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts } from "@/components/ui/toast-store";
@@ -974,5 +982,181 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     await waitFor(() => expect(promoteBody).toBeDefined());
     expect(promoteBody?.locale).toBe("zh-CN");
     expect(promoteBody?.title).toBe(zhRecTitle);
+  });
+
+  it("P3-1: preserves Goals tab fallback counts across All -> Completed -> Paused -> In progress mutations and tenant switches under StrictMode when server omits summary", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const storeByTenant = new Map<string, PersonalGoal[]>([
+      [
+        "tenant-a",
+        [
+          makeGoal("tenant-a", {
+            checkpoints: [
+              { id: "cp_a1", kind: "manual", title: "Step 1", verified: true },
+              { id: "cp_a2", kind: "manual", title: "Step 2", verified: false },
+            ],
+            contract_locked: true,
+            id: "goal_a1",
+            status: "active",
+            title: "Active Goal A1",
+          }),
+          makeGoal("tenant-a", {
+            checkpoints: [
+              { id: "cp_a3", kind: "manual", title: "Step 3", verified: false },
+            ],
+            contract_locked: false,
+            id: "goal_a2",
+            status: "active",
+            title: "Active Goal A2",
+          }),
+          makeGoal("tenant-a", {
+            checkpoints: [
+              { id: "cp_a4", kind: "manual", title: "Done 1", verified: true },
+              { id: "cp_a5", kind: "manual", title: "Done 2", verified: true },
+            ],
+            contract_locked: true,
+            id: "goal_a3",
+            status: "achieved",
+            title: "Achieved Goal A3",
+          }),
+        ],
+      ],
+      [
+        "tenant-b",
+        [
+          makeGoal("tenant-b", {
+            checkpoints: [
+              {
+                id: "cp_b1",
+                kind: "manual",
+                title: "Beta step",
+                verified: false,
+              },
+            ],
+            contract_locked: false,
+            id: "goal_b1",
+            status: "active",
+            title: "Active Goal B1",
+          }),
+        ],
+      ],
+    ]);
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (request): PersonalGoalListResponse => {
+        const currentTenant = request.params.tenantId!;
+        const statusParam = request.query.get("status") ?? "all";
+        const allGoals = storeByTenant.get(currentTenant) ?? [];
+        const items =
+          statusParam === "all"
+            ? allGoals
+            : allGoals.filter((goal) => goal.status === statusParam);
+        return {
+          items,
+          summary: {
+            achieved: 0,
+            active: 0,
+            locked_contracts: 0,
+            total_checkpoints: 0,
+            verified_checkpoints: 0,
+          },
+        };
+      },
+    );
+
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      (request): PersonalGoal => {
+        const currentTenant = request.params.tenantId!;
+        const body = request.body as { status?: PersonalGoal["status"] };
+        const list = storeByTenant.get(currentTenant) ?? [];
+        const idx = list.findIndex((goal) => goal.id === request.params.goalId);
+        const existing = list[idx]!;
+        const updated: PersonalGoal = {
+          ...existing,
+          status: body.status ?? existing.status,
+        };
+        list[idx] = updated;
+        return updated;
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    const router = createMemoryRouter(
+      [{ element: <GoalsPage />, path: "/t/:tenantId/goals" }],
+      { initialEntries: ["/t/tenant-a/goals"] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // Switch to All to establish full baseline.
+    fireEvent.click(await screen.findByRole("tab", { name: "All" }));
+    expect(
+      await screen.findByRole("tab", { name: "In progress (2)" }),
+    ).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Completed (1)" })).toBeVisible();
+
+    // Switch to Completed (API returns only 1 achieved goal with all-zero summary).
+    fireEvent.click(screen.getByRole("tab", { name: "Completed (1)" }));
+    expect(
+      (await screen.findAllByRole("heading", { name: "Achieved Goal A3" }))
+        .length,
+    ).toBeGreaterThan(0);
+    expect(screen.getByRole("tab", { name: "In progress (2)" })).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Completed (1)" })).toBeVisible();
+
+    // Switch to empty Paused tab — In progress (2) and Completed (1) must stay intact.
+    fireEvent.click(screen.getByRole("tab", { name: "Paused" }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole("tab", { name: "In progress (2)" }),
+      ).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Completed (1)" })).toBeVisible();
+    });
+
+    // Switch to In progress and pause one active goal — baseline updates cleanly.
+    fireEvent.click(screen.getByRole("tab", { name: "In progress (2)" }));
+    expect(
+      (await screen.findAllByRole("heading", { name: "Active Goal A1" }))
+        .length,
+    ).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole("tab", { name: "In progress (1)" }),
+      ).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Completed (1)" })).toBeVisible();
+    });
+
+    // Switch tenant and confirm tenant-a counts do not leak into tenant-b.
+    await act(async () => {
+      await router.navigate("/t/tenant-b/goals");
+    });
+    expect(
+      (await screen.findAllByRole("heading", { name: "Active Goal B1" }))
+        .length,
+    ).toBeGreaterThan(0);
+    await waitFor(() => {
+      expect(
+        screen.getByRole("tab", { name: "In progress (1)" }),
+      ).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Completed" })).toBeVisible();
+    });
   });
 });

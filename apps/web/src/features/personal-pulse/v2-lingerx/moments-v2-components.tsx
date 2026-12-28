@@ -51,6 +51,7 @@ import {
   resolveMomentPrimaryAction,
   safeEvidenceRefs,
   sanitizeModelLabel,
+  safeScalarString,
   validateAndNormalizeCurationDraft,
 } from "./personal-pulse-v2-model";
 
@@ -111,6 +112,7 @@ export function MomentsGeneratingBanner({
 
 interface CurationEditorState {
   readonly autoNightly: boolean;
+  readonly baseline: PersonalPulseCuration | null;
   readonly expanded: boolean;
   readonly focusPrompt: string;
   readonly localError: string | null;
@@ -321,11 +323,13 @@ function CurationBarEditor({
 
 export function CurationBar({
   curation,
+  curationReady,
   isSaving,
   onSave,
   tenantId,
 }: {
   readonly curation: PersonalPulseCuration | undefined;
+  readonly curationReady: boolean;
   readonly isSaving: boolean;
   readonly onSave: (
     payload: UpdatePersonalPulseCurationRequest,
@@ -333,14 +337,16 @@ export function CurationBar({
   readonly tenantId: string;
 }) {
   const { t } = useTranslation();
-  const normalized = normalizeCurationState(curation);
+  const normalized = curationReady ? normalizeCurationState(curation) : null;
   const [editorState, setEditorState] = useState<CurationEditorState>(() => ({
-    autoNightly: normalized.auto_nightly_enabled,
+    autoNightly: normalized?.auto_nightly_enabled ?? true,
+    baseline:
+      curationReady && curation ? normalizeCurationState(curation) : null,
     expanded: false,
-    focusPrompt: normalized.focus_prompt,
+    focusPrompt: normalized?.focus_prompt ?? "",
     localError: null,
-    morningHour: normalized.local_morning_hour,
-    mutedTopics: normalized.muted_topics,
+    morningHour: normalized?.local_morning_hour ?? 7,
+    mutedTopics: normalized?.muted_topics ?? [],
     savedNotice: false,
   }));
   const saveInFlightRef = useRef(false);
@@ -363,12 +369,14 @@ export function CurationBar({
   }
 
   function toggleExpanded() {
+    if (!curationReady || !normalized) return;
     if (editorState.expanded) {
       patchEditor({ expanded: false, localError: null });
       return;
     }
     setEditorState({
       autoNightly: normalized.auto_nightly_enabled,
+      baseline: normalized,
       expanded: true,
       focusPrompt: normalized.focus_prompt,
       localError: null,
@@ -387,21 +395,37 @@ export function CurationBar({
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
-    if (composingRef.current || saveInFlightRef.current || isSaving) return;
+    if (
+      !curationReady ||
+      !normalized ||
+      composingRef.current ||
+      saveInFlightRef.current ||
+      isSaving
+    ) {
+      return;
+    }
     patchEditor({ localError: null, savedNotice: false });
-    const validation = validateAndNormalizeCurationDraft({
-      autoNightlyEnabled: editorState.autoNightly,
-      focusPrompt: editorState.focusPrompt,
-      localMorningHour: editorState.morningHour,
-      mutedTopics: editorState.mutedTopics,
-      timezone: browserTz,
-    });
+    const baseline = editorState.baseline ?? normalized;
+    const validation = validateAndNormalizeCurationDraft(
+      {
+        autoNightlyEnabled: editorState.autoNightly,
+        focusPrompt: editorState.focusPrompt,
+        localMorningHour: editorState.morningHour,
+        mutedTopics: editorState.mutedTopics,
+        timezone: browserTz,
+      },
+      baseline,
+    );
     if (!validation.ok) {
       patchEditor({
         localError: t(v2m.curationFocusTooLong, {
           max: CURATION_FOCUS_PROMPT_MAX_CODE_POINTS,
         }),
       });
+      return;
+    }
+    if (Object.keys(validation.payload).length === 0) {
+      patchEditor({ expanded: false, localError: null });
       return;
     }
     saveInFlightRef.current = true;
@@ -421,11 +445,13 @@ export function CurationBar({
     }
   }
 
-  const scheduleSummary = normalized.auto_nightly_enabled
-    ? t(v2m.curationAutoNightlyBadge, {
-        time: formatMorningHour(normalized.local_morning_hour),
-      })
-    : t(v2m.curationManualBadge);
+  const scheduleSummary = normalized
+    ? normalized.auto_nightly_enabled
+      ? t(v2m.curationAutoNightlyBadge, {
+          time: formatMorningHour(normalized.local_morning_hour),
+        })
+      : t(v2m.curationManualBadge)
+    : "";
 
   return (
     <section
@@ -433,39 +459,44 @@ export function CurationBar({
       className="rounded-xl border border-border bg-card"
       data-testid="pulse-curation-bar"
     >
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-2.5">
+      <div className="flex flex-col gap-2 px-4 py-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-x-3">
         <button
-          aria-expanded={editorState.expanded}
-          className="flex min-w-0 flex-1 items-center gap-2 rounded-md text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          aria-expanded={curationReady && editorState.expanded}
+          className="flex w-full min-w-0 items-start gap-2 rounded-md text-left text-xs leading-relaxed transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-70 sm:w-auto sm:flex-1 sm:items-center"
           data-voice-readonly=""
+          disabled={!curationReady}
           onClick={toggleExpanded}
           type="button"
         >
           <Icon
-            className="shrink-0 text-muted-foreground"
+            className="mt-0.5 shrink-0 text-muted-foreground sm:mt-0"
             icon={SlidersHorizontalIcon}
             size={14}
           />
           <span
             className={cn(
-              "min-w-0 truncate",
-              normalized.focus_prompt
+              "min-w-0 [overflow-wrap:anywhere] sm:truncate",
+              normalized?.focus_prompt
                 ? "font-medium text-foreground"
                 : "text-muted-foreground",
             )}
           >
-            {normalized.focus_prompt || t(v2m.curationFocusPlaceholder)}
+            {normalized
+              ? normalized.focus_prompt || t(v2m.curationFocusPlaceholder)
+              : t(v2m.curationLoadingPlaceholder)}
           </span>
         </button>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-app-surface-soft px-2.5 py-0.5 text-[11px] text-muted-foreground">
-            <CalmStatusDot
-              size="xs"
-              tone={normalized.auto_nightly_enabled ? "online" : "idle"}
-            />
-            {scheduleSummary}
-          </span>
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 sm:justify-end">
+          {normalized ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-app-surface-soft px-2.5 py-0.5 text-[11px] text-muted-foreground">
+              <CalmStatusDot
+                size="xs"
+                tone={normalized.auto_nightly_enabled ? "online" : "idle"}
+              />
+              {scheduleSummary}
+            </span>
+          ) : null}
           {editorState.savedNotice && !editorState.expanded ? (
             <span
               className="inline-flex items-center gap-1 text-[11px] text-muted-foreground"
@@ -476,10 +507,11 @@ export function CurationBar({
             </span>
           ) : null}
           <Button
-            aria-expanded={editorState.expanded}
+            aria-expanded={curationReady && editorState.expanded}
             className="rounded-lg"
             data-testid="pulse-curation-toggle"
             data-voice-readonly=""
+            disabled={!curationReady}
             onClick={toggleExpanded}
             size="compact"
             tone="secondary"
@@ -498,7 +530,7 @@ export function CurationBar({
         </div>
       </div>
 
-      {editorState.expanded ? (
+      {curationReady && editorState.expanded ? (
         <CurationBarEditor
           browserTz={browserTz}
           isSaving={isSaving}
@@ -616,38 +648,54 @@ function MomentSourcesPanel({
   );
 }
 
+export interface PromotingRuleState {
+  readonly day: string;
+  readonly draft: string;
+  readonly key: string;
+}
+
 function MomentFeedbackFooter({
+  editionDay,
   feedbackNotice,
   isFeedbackPending,
   item,
+  onCancelPromoteRule,
   onFeedback,
+  onPromoteRuleDraftChange,
   onPromoteRuleSubmit,
-  promoteRuleDraft,
-  promotingRuleKey,
-  setPromoteRuleDraft,
-  setPromotingRuleKey,
+  onStartPromoteRule,
+  promotingRule,
   sourceLabel,
 }: {
+  readonly editionDay: string;
   readonly feedbackNotice?: MomentFeedbackNoticeV2;
   readonly isFeedbackPending: boolean;
   readonly item: PersonalMomentItem;
+  readonly onCancelPromoteRule: () => void;
   readonly onFeedback: (
     item: PersonalMomentItem,
     action: PersonalMomentFeedbackAction,
   ) => void;
+  readonly onPromoteRuleDraftChange: (value: string) => void;
   readonly onPromoteRuleSubmit: (
     item: PersonalMomentItem,
     action: PersonalMomentFeedbackAction,
     ruleText: string,
+    editionDay: string,
   ) => void;
-  readonly promoteRuleDraft: string;
-  readonly promotingRuleKey: string | null;
-  readonly setPromoteRuleDraft: (value: string) => void;
-  readonly setPromotingRuleKey: (key: string | null) => void;
+  readonly onStartPromoteRule: (
+    item: PersonalMomentItem,
+    draft: string,
+  ) => void;
+  readonly promotingRule: PromotingRuleState | null;
   readonly sourceLabel: string;
 }) {
   const { t } = useTranslation();
   if (!feedbackNotice) return null;
+  const isPromotingThisItem =
+    promotingRule !== null &&
+    promotingRule.day === editionDay &&
+    promotingRule.key === item.key;
 
   return (
     <>
@@ -684,19 +732,19 @@ function MomentFeedbackFooter({
             </button>
           ) : null}
 
-          {feedbackNotice.canPromoteRule && promotingRuleKey !== item.key ? (
+          {feedbackNotice.canPromoteRule && !isPromotingThisItem ? (
             <button
               className="rounded px-1.5 py-0.5 text-[11px] font-medium text-foreground underline underline-offset-2 hover:bg-muted"
               data-voice-readonly=""
               onClick={() => {
-                setPromotingRuleKey(item.key);
                 const actionText =
                   feedbackNotice.action === "tell_sooner"
                     ? t(v2m.momentActionTellSooner)
                     : feedbackNotice.action === "stay_silent"
                       ? t(v2m.momentLessLikeThis)
                       : t(v2m.momentActionSnooze8h);
-                setPromoteRuleDraft(
+                onStartPromoteRule(
+                  item,
                   sourceLabel ? `${sourceLabel} → ${actionText}` : actionText,
                 );
               }}
@@ -708,20 +756,20 @@ function MomentFeedbackFooter({
         </div>
       </div>
 
-      {promotingRuleKey === item.key && feedbackNotice.action ? (
+      {isPromotingThisItem && feedbackNotice.action ? (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-app-surface-soft p-2">
           <input
             className="min-w-0 flex-1 bg-transparent text-xs text-foreground placeholder:text-app-placeholder focus:outline-none"
             maxLength={190}
-            onChange={(event) => setPromoteRuleDraft(event.target.value)}
+            onChange={(event) => onPromoteRuleDraftChange(event.target.value)}
             placeholder={t(v2m.momentRulePlaceholder)}
             type="text"
-            value={promoteRuleDraft}
+            value={promotingRule.draft}
           />
           <Button
             className="rounded-lg"
             disabled={isFeedbackPending}
-            onClick={() => setPromotingRuleKey(null)}
+            onClick={onCancelPromoteRule}
             size="compact"
             tone="secondary"
             type="button"
@@ -731,13 +779,14 @@ function MomentFeedbackFooter({
           <Button
             className="rounded-lg"
             data-voice-risk="confirm"
-            disabled={!promoteRuleDraft.trim()}
+            disabled={!promotingRule.draft.trim()}
             loading={isFeedbackPending}
             onClick={() =>
               onPromoteRuleSubmit(
                 item,
                 feedbackNotice.action!,
-                promoteRuleDraft.trim(),
+                promotingRule.draft.trim(),
+                editionDay,
               )
             }
             size="compact"
@@ -752,29 +801,9 @@ function MomentFeedbackFooter({
   );
 }
 
-export function MomentCardV2({
-  collapseSourcesLabel,
-  expertMode,
-  feedbackNotice,
-  isDelegating,
-  isFeedbackPending,
-  isLabEnabled,
-  item,
-  lifeAlchemyEnabled,
-  locale,
-  modelName,
-  onDelegatePrompt,
-  onFeedback,
-  onPromoteRuleSubmit,
-  promotingRuleKey,
-  promoteRuleDraft,
-  setPromoteRuleDraft,
-  setPromotingRuleKey,
-  sourcesOpen,
-  tenantId,
-  toggleSources,
-}: {
+interface MomentCardV2Props {
   readonly collapseSourcesLabel: string;
+  readonly editionDay: string;
   readonly expertMode: boolean;
   readonly feedbackNotice?: MomentFeedbackNoticeV2;
   readonly isDelegating: boolean;
@@ -784,32 +813,65 @@ export function MomentCardV2({
   readonly lifeAlchemyEnabled: boolean;
   readonly locale: string;
   readonly modelName?: string;
+  readonly onCancelPromoteRule: () => void;
   readonly onDelegatePrompt: (item: PersonalMomentItem, prompt: string) => void;
   readonly onFeedback: (
     item: PersonalMomentItem,
     action: PersonalMomentFeedbackAction,
     options?: { promoteToRule?: boolean; ruleText?: string },
   ) => void;
+  readonly onPromoteRuleDraftChange: (value: string) => void;
   readonly onPromoteRuleSubmit: (
     item: PersonalMomentItem,
     action: PersonalMomentFeedbackAction,
     ruleText: string,
+    editionDay: string,
   ) => void;
-  readonly promotingRuleKey: string | null;
-  readonly promoteRuleDraft: string;
-  readonly setPromoteRuleDraft: (value: string) => void;
-  readonly setPromotingRuleKey: (key: string | null) => void;
+  readonly onStartPromoteRule: (
+    item: PersonalMomentItem,
+    draft: string,
+  ) => void;
+  readonly promotingRule: PromotingRuleState | null;
   readonly sourcesOpen: boolean;
   readonly tenantId: string;
   readonly toggleSources: (key: string) => void;
-}) {
+}
+
+export function MomentCardV2({
+  collapseSourcesLabel,
+  editionDay,
+  expertMode,
+  feedbackNotice,
+  isDelegating,
+  isFeedbackPending,
+  isLabEnabled,
+  item,
+  lifeAlchemyEnabled,
+  locale,
+  modelName,
+  onCancelPromoteRule,
+  onDelegatePrompt,
+  onFeedback,
+  onPromoteRuleDraftChange,
+  onPromoteRuleSubmit,
+  onStartPromoteRule,
+  promotingRule,
+  sourcesOpen,
+  tenantId,
+  toggleSources,
+}: MomentCardV2Props) {
   const { t } = useTranslation();
   const evidenceRefs = safeEvidenceRefs(item.evidence_refs);
-  const humanSourceMsg = localizeHumanSourceMessage(item.source_label);
+  const rawSourceLabel = safeScalarString(item.source_label);
+  const humanSourceMsg = localizeHumanSourceMessage(rawSourceLabel);
   const sourceLabel = humanSourceMsg
     ? t(humanSourceMsg)
-    : item.source_label || t(v2m.momentSourceReflections);
+    : rawSourceLabel || t(v2m.momentSourceReflections);
+  const safeTitle = safeScalarString(item.title);
+  const safeSummary = safeScalarString(item.summary);
+  const safeTimestamp = safeScalarString(item.timestamp);
   const primaryAction = resolveMomentPrimaryAction(item, {
+    currentTenantId: tenantId,
     fallbackOpenLabel: t(v2m.momentOpenSourceFallback),
     isLabEnabled,
     lifeAlchemyEnabled,
@@ -861,7 +923,7 @@ export function MomentCardV2({
     },
   ];
 
-  const compactTitle = compactAriaTarget(item.title) || item.title;
+  const compactTitle = compactAriaTarget(safeTitle) || safeTitle;
 
   return (
     <li
@@ -894,7 +956,7 @@ export function MomentCardV2({
             <StatusPill tone="neutral">{t(m.momentSnoozedBadge)}</StatusPill>
           ) : null}
           <span className="text-xs tabular-nums text-muted-foreground">
-            {formatMomentTime(item.timestamp ?? "", locale)}
+            {formatMomentTime(safeTimestamp, locale)}
           </span>
         </div>
 
@@ -913,11 +975,11 @@ export function MomentCardV2({
       </div>
 
       <h3 className="mt-2.5 text-[15px] font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
-        {item.title}
+        {safeTitle}
       </h3>
-      {item.summary ? (
+      {safeSummary ? (
         <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-          {item.summary}
+          {safeSummary}
         </p>
       ) : null}
 
@@ -942,7 +1004,7 @@ export function MomentCardV2({
                 <Button
                   className="rounded-lg"
                   data-testid="moment-primary-delegate"
-                  data-voice-risk="confirm"
+                  data-voice-risk="never"
                   loading={isDelegating}
                   onClick={() => onDelegatePrompt(item, primaryAction.prompt)}
                   size="compact"
@@ -1010,15 +1072,16 @@ export function MomentCardV2({
         </div>
 
         <MomentFeedbackFooter
+          editionDay={editionDay}
           feedbackNotice={feedbackNotice}
           isFeedbackPending={isFeedbackPending}
           item={item}
+          onCancelPromoteRule={onCancelPromoteRule}
           onFeedback={onFeedback}
+          onPromoteRuleDraftChange={onPromoteRuleDraftChange}
           onPromoteRuleSubmit={onPromoteRuleSubmit}
-          promoteRuleDraft={promoteRuleDraft}
-          promotingRuleKey={promotingRuleKey}
-          setPromoteRuleDraft={setPromoteRuleDraft}
-          setPromotingRuleKey={setPromotingRuleKey}
+          onStartPromoteRule={onStartPromoteRule}
+          promotingRule={promotingRule}
           sourceLabel={sourceLabel}
         />
       </div>

@@ -10,6 +10,7 @@ import {
   RefreshIcon,
   SentIcon,
 } from "@hugeicons/core-free-icons";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   useEffect,
   useMemo,
@@ -28,6 +29,7 @@ import { showToast } from "@/components/ui/toast-store";
 import { UnderlineTabs } from "@/components/ui/underline-tabs";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useTranslation } from "@/i18n/use-translation";
 import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
@@ -36,11 +38,13 @@ import { cn } from "@/lib/cn";
 import { personalPulseMessages as m } from "./personal-pulse.messages";
 import { PersonalPulseNav } from "./personal-pulse-nav";
 import {
+  getPulseAuthEpoch,
   useCreatePersonalIdea,
   useDeletePersonalIdea,
   useDistillPersonalIdeas,
   usePersonalIdeas,
   usePromoteIdeaToGoal,
+  usePulseAuthEpoch,
   useSendToAnotherMe,
   useUpdatePersonalIdea,
   type PersonalIdea,
@@ -49,10 +53,14 @@ import {
 import { IdeaCardV2 } from "./v2-lingerx/ideas-goals-v2-components";
 import { personalPulseV2Messages as v2m } from "./v2-lingerx/personal-pulse-v2.messages";
 import {
+  normalizeGoalCheckpointsInput,
+  normalizeIdeaTags,
   normalizeSuggestionCategory,
   resolveIdeaRunPrompt,
   safeIdeas,
+  safeScalarString,
   safeStringList,
+  truncateCodePoints,
   type IdeaCategoryFilter,
 } from "./v2-lingerx/personal-pulse-v2-model";
 
@@ -98,13 +106,14 @@ const INITIAL_CAPTURE_DRAFT: IdeaCaptureDraft = {
 };
 
 function parseCommaTags(raw: string): string[] {
-  const out: string[] = [];
-  for (const part of raw.split(",")) {
-    const trimmed = part.trim();
-    if (trimmed) out.push(trimmed);
-    if (out.length >= 8) break;
-  }
-  return out;
+  return normalizeIdeaTags(raw.split(","));
+}
+
+interface PendingDeleteIdeaToken {
+  readonly authEpoch: number;
+  readonly idea: PersonalIdea;
+  readonly tenantId: string;
+  readonly token: number;
 }
 
 function safeNonNegativeCount(value: number | null | undefined): number {
@@ -115,50 +124,62 @@ function safeNonNegativeCount(value: number | null | undefined): number {
 
 export function IdeasPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
-  return <IdeasPageContent key={tenantId} tenantId={tenantId} />;
+  const authEpoch = usePulseAuthEpoch();
+  return (
+    <IdeasPageContent
+      authEpoch={authEpoch}
+      key={`${tenantId}\0${authEpoch}`}
+      tenantId={tenantId}
+    />
+  );
 }
 
-function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
+function useIdeasPageController(authEpoch: number, tenantId: string) {
   const { language, t } = useTranslation();
+  const queryClient = useQueryClient();
+  const runtime = useOptionalTeamHubRuntime();
   const lifeAlchemyEnabled = useExperimentalFeature("life-alchemy");
-  const activeScopeRef = useRef(tenantId);
+  const activeScopeRef = useRef(`${tenantId}\0${authEpoch}`);
   const scopeSeqRef = useRef(0);
   const distillSeqRef = useRef(0);
   const captureInFlightRef = useRef(false);
+  const captureDraftGenRef = useRef(0);
+  const editDraftGenRef = useRef(0);
+  const editTargetIdRef = useRef<string | null>(null);
   const distillInFlightRef = useRef(false);
   const composingRef = useRef(false);
-  const promoteInFlightIdsRef = useRef<Set<string>>(new Set());
+  const ideaWriteInFlightIdsRef = useRef<Set<string>>(new Set());
   const runInFlightIdsRef = useRef<Set<string>>(new Set());
-  const updateInFlightIdsRef = useRef<Set<string>>(new Set());
-  const saveEditInFlightIdsRef = useRef<Set<string>>(new Set());
-  const deleteInFlightRef = useRef(false);
+  const nextDeleteTokenRef = useRef(0);
+  const activeDeleteTokenRef = useRef<{
+    readonly authEpoch: number;
+    readonly targetId: string;
+    readonly tenantId: string;
+    readonly token: number;
+  } | null>(null);
 
   useEffect(() => {
-    const promoteInFlightIds = promoteInFlightIdsRef.current;
+    const ideaWriteInFlightIds = ideaWriteInFlightIdsRef.current;
     const runInFlightIds = runInFlightIdsRef.current;
-    const updateInFlightIds = updateInFlightIdsRef.current;
-    const saveEditInFlightIds = saveEditInFlightIdsRef.current;
-    activeScopeRef.current = tenantId;
+    activeScopeRef.current = `${tenantId}\0${authEpoch}`;
     scopeSeqRef.current += 1;
     captureInFlightRef.current = false;
     distillInFlightRef.current = false;
-    deleteInFlightRef.current = false;
-    promoteInFlightIds.clear();
+    activeDeleteTokenRef.current = null;
+    editTargetIdRef.current = null;
+    ideaWriteInFlightIds.clear();
     runInFlightIds.clear();
-    updateInFlightIds.clear();
-    saveEditInFlightIds.clear();
     return () => {
       activeScopeRef.current = "";
       scopeSeqRef.current += 1;
       captureInFlightRef.current = false;
       distillInFlightRef.current = false;
-      deleteInFlightRef.current = false;
-      promoteInFlightIds.clear();
+      activeDeleteTokenRef.current = null;
+      editTargetIdRef.current = null;
+      ideaWriteInFlightIds.clear();
       runInFlightIds.clear();
-      updateInFlightIds.clear();
-      saveEditInFlightIds.clear();
     };
-  }, [tenantId]);
+  }, [authEpoch, tenantId]);
 
   const [statusView, setStatusView] = useState<IdeasStatusView>("pending");
   const [categoryFilter, setCategoryFilter] =
@@ -182,7 +203,8 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
   const [itemErrors, setItemErrors] = useState<ReadonlyMap<string, string>>(
     () => new Map(),
   );
-  const [deletingIdea, setDeletingIdea] = useState<PersonalIdea | null>(null);
+  const [deletingIdea, setDeletingIdea] =
+    useState<PendingDeleteIdeaToken | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [runningIdeaIds, setRunningIdeaIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -274,39 +296,79 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
     });
   }
 
+  function isCurrentScope(reqScope: string, scopeSeq: number): boolean {
+    return (
+      activeScopeRef.current === reqScope &&
+      scopeSeqRef.current === scopeSeq &&
+      getPulseAuthEpoch(queryClient, runtime) === authEpoch
+    );
+  }
+
+  function updateCaptureDraft(patch: Partial<IdeaCaptureDraft>) {
+    captureDraftGenRef.current += 1;
+    setCaptureDraft((cur) => ({ ...cur, ...patch }));
+  }
+
+  function updateEditDraft(patch: Partial<IdeaEditDraft>) {
+    editDraftGenRef.current += 1;
+    setEditDraft((cur) => (cur ? { ...cur, ...patch } : cur));
+  }
+
+  function closeDeleteDialog() {
+    activeDeleteTokenRef.current = null;
+    setDeletingIdea(null);
+    setDeleteError(null);
+  }
+
+  function openDeleteDialog(target: PersonalIdea) {
+    const liveEpoch = getPulseAuthEpoch(queryClient, runtime);
+    if (liveEpoch !== authEpoch) return;
+    const token = ++nextDeleteTokenRef.current;
+    activeDeleteTokenRef.current = {
+      authEpoch: liveEpoch,
+      targetId: target.id,
+      tenantId,
+      token,
+    };
+    setDeleteError(null);
+    setDeletingIdea({ authEpoch: liveEpoch, idea: target, tenantId, token });
+  }
+
   async function handleCaptureSubmit(event: FormEvent) {
     event.preventDefault();
     if (composingRef.current || captureInFlightRef.current) return;
-    const title = captureDraft.title.trim();
+    const title = truncateCodePoints(captureDraft.title, 140);
     if (!title) return;
     captureInFlightRef.current = true;
-    const reqScope = tenantId;
+    const reqScope = `${tenantId}\0${authEpoch}`;
     const scopeSeq = scopeSeqRef.current;
-    const isScopeStale = () =>
-      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
+    const submittedGen = captureDraftGenRef.current;
     setBanner(null);
     const parsedTags = parseCommaTags(captureDraft.tags);
     try {
       await createIdea.mutateAsync({
         origin_kind: "manual",
-        suggested_first_step: captureDraft.firstStep.trim() || undefined,
+        suggested_first_step:
+          truncateCodePoints(captureDraft.firstStep, 320) || undefined,
         suggestion_category: "manual",
-        summary: captureDraft.summary.trim() || undefined,
+        summary: truncateCodePoints(captureDraft.summary, 600) || undefined,
         tags: parsedTags.length > 0 ? parsedTags : undefined,
         title,
-        why_now: captureDraft.whyNow.trim() || undefined,
+        why_now: truncateCodePoints(captureDraft.whyNow, 400) || undefined,
       });
-      if (isScopeStale()) return;
-      setCaptureDraft(INITIAL_CAPTURE_DRAFT);
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
+      if (captureDraftGenRef.current === submittedGen) {
+        setCaptureDraft(INITIAL_CAPTURE_DRAFT);
+      }
       if (statusView !== "pending") {
         setStatusView("pending");
       }
       setCategoryFilter("all");
     } catch {
-      if (isScopeStale()) return;
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
       setBanner({ isError: true, text: t(m.captureFailed) });
     } finally {
-      if (!isScopeStale()) {
+      if (isCurrentScope(reqScope, scopeSeq)) {
         captureInFlightRef.current = false;
       }
     }
@@ -314,13 +376,15 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
 
   function startEditingIdea(idea: PersonalIdea) {
     const safeTags = safeStringList(idea.tags);
+    editDraftGenRef.current += 1;
+    editTargetIdRef.current = idea.id;
     setEditDraft({
-      firstStep: idea.suggested_first_step ?? "",
+      firstStep: safeScalarString(idea.suggested_first_step),
       id: idea.id,
-      summary: idea.summary ?? "",
+      summary: safeScalarString(idea.summary),
       tags: safeTags.join(", "),
-      title: idea.title ?? "",
-      whyNow: idea.why_now ?? "",
+      title: safeScalarString(idea.title),
+      whyNow: safeScalarString(idea.why_now),
     });
   }
 
@@ -343,36 +407,41 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
 
   async function handleSaveIdeaEdit(event: FormEvent, ideaId: string) {
     event.preventDefault();
-    if (!editDraft || saveEditInFlightIdsRef.current.has(ideaId)) return;
-    const cleanedTitle = editDraft.title.trim();
+    if (!editDraft || ideaWriteInFlightIdsRef.current.has(ideaId)) return;
+    const cleanedTitle = truncateCodePoints(editDraft.title, 140);
     if (!cleanedTitle) return;
-    saveEditInFlightIdsRef.current.add(ideaId);
-    const reqScope = tenantId;
+    ideaWriteInFlightIdsRef.current.add(ideaId);
+    const reqScope = `${tenantId}\0${authEpoch}`;
     const scopeSeq = scopeSeqRef.current;
-    const isScopeStale = () =>
-      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
+    const submittedGen = editDraftGenRef.current;
     clearItemError(ideaId);
     const parsedTags = parseCommaTags(editDraft.tags);
     try {
       await updateIdea.mutateAsync({
         body: {
-          suggested_first_step: editDraft.firstStep.trim(),
-          summary: editDraft.summary.trim(),
+          suggested_first_step: truncateCodePoints(editDraft.firstStep, 320),
+          summary: truncateCodePoints(editDraft.summary, 600),
           tags: parsedTags,
           title: cleanedTitle,
-          why_now: editDraft.whyNow.trim(),
+          why_now: truncateCodePoints(editDraft.whyNow, 400),
         },
         ideaId,
       });
-      if (isScopeStale()) return;
-      setEditDraft(null);
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
+      if (
+        editDraftGenRef.current === submittedGen &&
+        editTargetIdRef.current === ideaId
+      ) {
+        editTargetIdRef.current = null;
+        setEditDraft(null);
+      }
       setBanner({ text: t(m.ideaSaveSuccess) });
     } catch {
-      if (isScopeStale()) return;
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
       setItemError(ideaId, t(m.ideaUpdateFailed));
     } finally {
-      if (!isScopeStale()) {
-        saveEditInFlightIdsRef.current.delete(ideaId);
+      if (isCurrentScope(reqScope, scopeSeq)) {
+        ideaWriteInFlightIdsRef.current.delete(ideaId);
       }
     }
   }
@@ -380,13 +449,11 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
   async function handleDistill() {
     if (distillInFlightRef.current) return;
     distillInFlightRef.current = true;
-    const reqScope = tenantId;
+    const reqScope = `${tenantId}\0${authEpoch}`;
     const scopeSeq = scopeSeqRef.current;
     const reqSeq = ++distillSeqRef.current;
     const isStale = () =>
-      activeScopeRef.current !== reqScope ||
-      scopeSeqRef.current !== scopeSeq ||
-      distillSeqRef.current !== reqSeq;
+      !isCurrentScope(reqScope, scopeSeq) || distillSeqRef.current !== reqSeq;
     setBanner(null);
     try {
       const res = await distillIdeas.mutateAsync({
@@ -422,46 +489,53 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
   }
 
   async function handlePromoteOneClick(idea: PersonalIdea) {
-    if (promoteInFlightIdsRef.current.has(idea.id)) return;
-    promoteInFlightIdsRef.current.add(idea.id);
-    const reqScope = tenantId;
+    if (ideaWriteInFlightIdsRef.current.has(idea.id)) return;
+    ideaWriteInFlightIdsRef.current.add(idea.id);
+    const reqScope = `${tenantId}\0${authEpoch}`;
     const scopeSeq = scopeSeqRef.current;
-    const isScopeStale = () =>
-      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
     clearItemError(idea.id);
     setPromotingIdeaIds((current) => {
       const next = new Set(current);
       next.add(idea.id);
       return next;
     });
+    const checkpoints = idea.suggested_first_step
+      ? normalizeGoalCheckpointsInput([
+          { kind: "manual", title: idea.suggested_first_step },
+        ])
+      : [];
+    const promoteTitle = truncateCodePoints(safeScalarString(idea.title), 140);
+    const promoteOutcome =
+      truncateCodePoints(
+        safeScalarString(idea.summary) || safeScalarString(idea.why_now),
+        800,
+      ) || undefined;
     try {
       const res = await promoteIdea.mutateAsync({
         body: {
           cadence: "weekly",
-          checkpoints: idea.suggested_first_step
-            ? [{ kind: "manual", title: idea.suggested_first_step }]
-            : undefined,
+          checkpoints: checkpoints.length > 0 ? checkpoints : undefined,
           contract_locked: false,
           locale: language,
-          outcome: idea.summary || idea.why_now || undefined,
-          title: idea.title,
+          outcome: promoteOutcome,
+          title: promoteTitle || undefined,
         },
         ideaId: idea.id,
       });
-      if (isScopeStale()) return;
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
       setBanner({
         goalId: res?.goal?.id,
         text: t(v2m.ideaPromotedNotice),
       });
       showToast({ message: t(v2m.ideaPromotedNotice), tone: "success" });
     } catch {
-      if (isScopeStale()) return;
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
       const message = t(m.promoteFailed);
       setItemError(idea.id, message);
       showToast({ message, tone: "danger" });
     } finally {
-      if (!isScopeStale()) {
-        promoteInFlightIdsRef.current.delete(idea.id);
+      if (isCurrentScope(reqScope, scopeSeq)) {
+        ideaWriteInFlightIdsRef.current.delete(idea.id);
         setPromotingIdeaIds((current) => {
           const next = new Set(current);
           next.delete(idea.id);
@@ -474,10 +548,8 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
   async function handleRunWithAnotherMe(idea: PersonalIdea) {
     if (runInFlightIdsRef.current.has(idea.id)) return;
     runInFlightIdsRef.current.add(idea.id);
-    const reqScope = tenantId;
+    const reqScope = `${tenantId}\0${authEpoch}`;
     const scopeSeq = scopeSeqRef.current;
-    const isScopeStale = () =>
-      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
     clearItemError(idea.id);
     setRunningIdeaIds((current) => {
       const next = new Set(current);
@@ -503,13 +575,13 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
       try {
         ({ roomId } = await sendToAnotherMe.mutateAsync(promptText));
       } catch {
-        if (isScopeStale()) return;
+        if (!isCurrentScope(reqScope, scopeSeq)) return;
         const message = t(m.anotherMeUnavailable);
         setItemError(idea.id, message);
         showToast({ message, tone: "danger" });
         return;
       }
-      if (isScopeStale()) return;
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
       try {
         await updateIdea.mutateAsync({
           body: { last_run_room_id: roomId },
@@ -518,10 +590,10 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
       } catch {
         // Prompt was already delivered to Another Me; keep link visible.
       }
-      if (isScopeStale()) return;
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
       setBanner({ roomId, text: t(v2m.sentToAssistant) });
     } finally {
-      if (!isScopeStale()) {
+      if (isCurrentScope(reqScope, scopeSeq)) {
         runInFlightIdsRef.current.delete(idea.id);
         setRunningIdeaIds((current) => {
           const next = new Set(current);
@@ -536,12 +608,10 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
     idea: PersonalIdea,
     status: PersonalIdeaStatus,
   ) {
-    if (updateInFlightIdsRef.current.has(idea.id)) return;
-    updateInFlightIdsRef.current.add(idea.id);
-    const reqScope = tenantId;
+    if (ideaWriteInFlightIdsRef.current.has(idea.id)) return;
+    ideaWriteInFlightIdsRef.current.add(idea.id);
+    const reqScope = `${tenantId}\0${authEpoch}`;
     const scopeSeq = scopeSeqRef.current;
-    const isScopeStale = () =>
-      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
     clearItemError(idea.id);
     setUpdatingIdeaIds((current) => {
       const next = new Set(current);
@@ -553,20 +623,20 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
         body: { status },
         ideaId: idea.id,
       });
-      if (isScopeStale()) return;
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
       if (status === "dismissed") {
         setBanner({ text: t(v2m.ideaDismissedCooldownNotice) });
       } else if (status === "fresh") {
         setBanner({ text: t(v2m.ideaRestoredNotice) });
       }
     } catch {
-      if (isScopeStale()) return;
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
       const message = t(m.ideaUpdateFailed);
       setItemError(idea.id, message);
       showToast({ message, tone: "danger" });
     } finally {
-      if (!isScopeStale()) {
-        updateInFlightIdsRef.current.delete(idea.id);
+      if (isCurrentScope(reqScope, scopeSeq)) {
+        ideaWriteInFlightIdsRef.current.delete(idea.id);
         setUpdatingIdeaIds((current) => {
           const next = new Set(current);
           next.delete(idea.id);
@@ -576,29 +646,490 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
     }
   }
 
-  async function handleConfirmDeleteIdea() {
-    if (!deletingIdea || deleteInFlightRef.current) return;
-    deleteInFlightRef.current = true;
-    const reqScope = tenantId;
+  async function handleConfirmDeleteIdea(capturedToken: number) {
+    const liveEpoch = getPulseAuthEpoch(queryClient, runtime);
+    if (!deletingIdea) return;
+    if (liveEpoch !== authEpoch) {
+      closeDeleteDialog();
+      return;
+    }
+    if (ideaWriteInFlightIdsRef.current.has(deletingIdea.idea.id)) {
+      return;
+    }
+    const active = activeDeleteTokenRef.current;
+    if (
+      !active ||
+      active.token !== capturedToken ||
+      deletingIdea.token !== capturedToken ||
+      active.authEpoch !== liveEpoch ||
+      active.authEpoch !== authEpoch ||
+      active.tenantId !== tenantId ||
+      active.targetId !== deletingIdea.idea.id
+    ) {
+      closeDeleteDialog();
+      return;
+    }
+    const targetIdeaId = active.targetId;
+    const ownedItem = allItems.find((item) => item.id === targetIdeaId);
+    if (
+      !ownedItem ||
+      (ownedItem.tenant_id && ownedItem.tenant_id !== tenantId)
+    ) {
+      closeDeleteDialog();
+      return;
+    }
+    // Consume the single-use confirmation token synchronously before dispatch.
+    activeDeleteTokenRef.current = null;
+    ideaWriteInFlightIdsRef.current.add(targetIdeaId);
+    const reqScope = `${tenantId}\0${authEpoch}`;
     const scopeSeq = scopeSeqRef.current;
-    const isScopeStale = () =>
-      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
-    const targetIdeaId = deletingIdea.id;
     setDeleteError(null);
     try {
       await deleteIdea.mutateAsync(targetIdeaId);
-      if (isScopeStale()) return;
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
       clearItemError(targetIdeaId);
       setDeletingIdea(null);
     } catch {
-      if (isScopeStale()) return;
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
+      // Mint a fresh single-use token so retry in the same valid session works
+      // while any previously captured callback remains permanently dead.
+      const retryToken = ++nextDeleteTokenRef.current;
+      activeDeleteTokenRef.current = {
+        authEpoch,
+        targetId: targetIdeaId,
+        tenantId,
+        token: retryToken,
+      };
+      setDeletingIdea((current) =>
+        current && current.idea.id === targetIdeaId
+          ? { ...current, token: retryToken }
+          : current,
+      );
       setDeleteError(t(m.ideaDeleteFailed));
     } finally {
-      if (!isScopeStale()) {
-        deleteInFlightRef.current = false;
+      if (isCurrentScope(reqScope, scopeSeq)) {
+        ideaWriteInFlightIdsRef.current.delete(targetIdeaId);
       }
     }
   }
+
+  function cancelEditDraft() {
+    editDraftGenRef.current += 1;
+    editTargetIdRef.current = null;
+    setEditDraft(null);
+  }
+
+  function toggleCaptureExpanded() {
+    setCaptureDraft((cur) => ({ ...cur, expanded: !cur.expanded }));
+  }
+
+  function setComposing(value: boolean) {
+    composingRef.current = value;
+  }
+
+  return {
+    banner,
+    cancelEditDraft,
+    captureDraft,
+    categoryFilter,
+    clearItemError,
+    closeDeleteDialog,
+    createIdea,
+    deleteError,
+    deleteIdea,
+    deletingIdea,
+    distillIdeas,
+    editDraft,
+    expandedIds,
+    handleCaptureSubmit,
+    handleConfirmDeleteIdea,
+    handleDistill,
+    handlePromoteOneClick,
+    handleRunWithAnotherMe,
+    handleSaveIdeaEdit,
+    handleUpdateIdeaStatus,
+    ideasQuery,
+    itemErrors,
+    lifeAlchemyEnabled,
+    openDeleteDialog,
+    promotingIdeaIds,
+    runningIdeaIds,
+    setBanner,
+    setCategoryFilter,
+    setComposing,
+    setStatusView,
+    startEditingIdea,
+    statusTabs,
+    statusView,
+    toggleCaptureExpanded,
+    toggleEvidence,
+    updateCaptureDraft,
+    updateEditDraft,
+    updateIdea,
+    updatingIdeaIds,
+    visibleIdeas,
+  };
+}
+
+function IdeasCaptureBar({
+  captureDraft,
+  isPending,
+  onComposingChange,
+  onSubmit,
+  onToggleExpanded,
+  onUpdateDraft,
+}: {
+  readonly captureDraft: IdeaCaptureDraft;
+  readonly isPending: boolean;
+  readonly onComposingChange: (value: boolean) => void;
+  readonly onSubmit: (event: FormEvent) => void;
+  readonly onToggleExpanded: () => void;
+  readonly onUpdateDraft: (patch: Partial<IdeaCaptureDraft>) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <form
+      className="rounded-xl border border-border bg-card p-3 transition-colors focus-within:border-border-hover"
+      onSubmit={onSubmit}
+    >
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5 pl-1.5">
+          <Icon
+            className="shrink-0 text-muted-foreground"
+            icon={Idea01Icon}
+            size={16}
+          />
+          <input
+            className="w-full min-w-0 bg-transparent text-sm text-foreground placeholder:text-app-placeholder focus:outline-none"
+            data-testid="ideas-capture-input"
+            maxLength={140}
+            onChange={(event) => onUpdateDraft({ title: event.target.value })}
+            onCompositionEnd={() => onComposingChange(false)}
+            onCompositionStart={() => onComposingChange(true)}
+            placeholder={t(v2m.ideasCapturePlaceholder)}
+            type="text"
+            value={captureDraft.title}
+          />
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+          <button
+            aria-expanded={captureDraft.expanded}
+            className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-app-surface-soft px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-voice-readonly=""
+            onClick={onToggleExpanded}
+            type="button"
+          >
+            {t(
+              captureDraft.expanded
+                ? v2m.ideasCaptureDetailsFold
+                : v2m.ideasCaptureDetailsToggle,
+            )}
+            <Icon
+              icon={captureDraft.expanded ? ArrowUp01Icon : ArrowDown01Icon}
+              size={12}
+            />
+          </button>
+          <Button
+            className="rounded-lg"
+            data-testid="ideas-capture-submit"
+            data-voice-risk="confirm"
+            disabled={!captureDraft.title.trim()}
+            loading={isPending}
+            size="compact"
+            tone="primary"
+            type="submit"
+          >
+            {isPending ? null : <Icon icon={PlusSignIcon} size={13} />}
+            {t(v2m.ideasCaptureSubmit)}
+          </Button>
+        </div>
+      </div>
+
+      {captureDraft.expanded ? (
+        <div className="mt-3 grid gap-2.5 border-t border-border/70 pt-3 sm:grid-cols-2">
+          <input
+            className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none sm:col-span-2"
+            maxLength={600}
+            onChange={(event) => onUpdateDraft({ summary: event.target.value })}
+            placeholder={t(m.captureSummaryPlaceholder)}
+            type="text"
+            value={captureDraft.summary}
+          />
+          <input
+            className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none sm:col-span-2"
+            maxLength={400}
+            onChange={(event) => onUpdateDraft({ whyNow: event.target.value })}
+            placeholder={t(m.captureWhyNowPlaceholder)}
+            type="text"
+            value={captureDraft.whyNow}
+          />
+          <input
+            className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
+            maxLength={320}
+            onChange={(event) =>
+              onUpdateDraft({ firstStep: event.target.value })
+            }
+            placeholder={t(m.captureFirstStepPlaceholder)}
+            type="text"
+            value={captureDraft.firstStep}
+          />
+          <input
+            className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
+            maxLength={120}
+            onChange={(event) => onUpdateDraft({ tags: event.target.value })}
+            placeholder={t(m.captureTagsPlaceholder)}
+            type="text"
+            value={captureDraft.tags}
+          />
+        </div>
+      ) : null}
+    </form>
+  );
+}
+
+function IdeaInlineEditForm({
+  draft,
+  isPending,
+  onCancel,
+  onSubmit,
+  onUpdateDraft,
+}: {
+  readonly draft: IdeaEditDraft;
+  readonly isPending: boolean;
+  readonly onCancel: () => void;
+  readonly onSubmit: (event: FormEvent) => void;
+  readonly onUpdateDraft: (patch: Partial<IdeaEditDraft>) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <form
+      className="flex flex-col gap-2 rounded-lg border border-border bg-app-surface p-3"
+      onSubmit={onSubmit}
+    >
+      <input
+        className="ui-field-control w-full text-sm text-foreground"
+        maxLength={140}
+        onChange={(e) => onUpdateDraft({ title: e.target.value })}
+        required
+        type="text"
+        value={draft.title}
+      />
+      <textarea
+        className="ui-field-control min-h-16 w-full text-xs text-foreground"
+        maxLength={600}
+        onChange={(e) => onUpdateDraft({ summary: e.target.value })}
+        placeholder={t(m.captureSummaryPlaceholder)}
+        value={draft.summary}
+      />
+      <input
+        className="ui-field-control w-full text-xs text-foreground"
+        maxLength={400}
+        onChange={(e) => onUpdateDraft({ whyNow: e.target.value })}
+        placeholder={t(m.captureWhyNowPlaceholder)}
+        type="text"
+        value={draft.whyNow}
+      />
+      <div className="grid gap-2 sm:grid-cols-2">
+        <input
+          className="ui-field-control w-full text-xs text-foreground"
+          maxLength={320}
+          onChange={(e) => onUpdateDraft({ firstStep: e.target.value })}
+          placeholder={t(m.captureFirstStepPlaceholder)}
+          type="text"
+          value={draft.firstStep}
+        />
+        <input
+          className="ui-field-control w-full text-xs text-foreground"
+          maxLength={120}
+          onChange={(e) => onUpdateDraft({ tags: e.target.value })}
+          placeholder={t(m.captureTagsPlaceholder)}
+          type="text"
+          value={draft.tags}
+        />
+      </div>
+      <div className="flex justify-end gap-1.5 pt-1">
+        <Button
+          className="rounded-lg"
+          disabled={isPending}
+          onClick={onCancel}
+          size="compact"
+          tone="secondary"
+          type="button"
+        >
+          {t(m.cancel)}
+        </Button>
+        <Button
+          className="rounded-lg"
+          data-voice-risk="confirm"
+          disabled={!draft.title.trim()}
+          loading={isPending}
+          size="compact"
+          tone="primary"
+          type="submit"
+        >
+          {t(m.save)}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+interface IdeasBannerState {
+  readonly text: string;
+  readonly isError?: boolean;
+  readonly roomId?: string;
+  readonly goalId?: string;
+}
+
+function IdeasFeedbackBanner({
+  banner,
+  onDismiss,
+  tenantId,
+}: {
+  readonly banner: IdeasBannerState | null;
+  readonly onDismiss: () => void;
+  readonly tenantId: string;
+}) {
+  const { t } = useTranslation();
+  if (!banner) return null;
+  return (
+    <div
+      className={cn(
+        "flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs",
+        banner.isError
+          ? "border-destructive/30 bg-destructive/5 text-destructive"
+          : "border-border bg-card text-foreground",
+      )}
+      role={banner.isError ? "alert" : "status"}
+    >
+      <span className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
+        <Icon
+          className="shrink-0"
+          icon={banner.isError ? AlertCircleIcon : CheckmarkCircle02Icon}
+          size={14}
+        />
+        {banner.text}
+      </span>
+      <div className="flex items-center gap-2">
+        {banner.goalId ? (
+          <Link
+            className="inline-flex items-center gap-1 rounded font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            to={`/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(banner.goalId)}`}
+          >
+            {t(v2m.ideaViewGoalLink)}
+            <Icon icon={ArrowRight01Icon} size={12} />
+          </Link>
+        ) : null}
+        {banner.roomId ? (
+          <Link
+            className="inline-flex items-center gap-1 rounded font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(banner.roomId)}/chat`}
+          >
+            {t(v2m.openAssistantChat)}
+            <Icon icon={ArrowRight01Icon} size={12} />
+          </Link>
+        ) : null}
+        <button
+          aria-label={t(m.close)}
+          className="inline-flex size-6 items-center justify-center rounded-md text-current opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-voice-close=""
+          onClick={onDismiss}
+          type="button"
+        >
+          <Icon icon={Cancel01Icon} size={13} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function IdeasEmptyState({
+  isDistilling,
+  onDistill,
+}: {
+  readonly isDistilling: boolean;
+  readonly onDistill: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex flex-col items-start gap-3 rounded-xl border border-border bg-app-surface-soft/50 p-6">
+      <p className="text-sm font-medium text-foreground">
+        {t(v2m.ideasEmptyTitle)}
+      </p>
+      <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
+        {t(v2m.ideasEmptyBody)}
+      </p>
+      <Button
+        className="rounded-lg"
+        data-voice-risk="confirm"
+        loading={isDistilling}
+        onClick={onDistill}
+        size="compact"
+        tone="secondary"
+        type="button"
+      >
+        {isDistilling ? null : <Icon icon={RefreshIcon} size={13} />}
+        {t(
+          isDistilling
+            ? v2m.ideasDistillingButton
+            : v2m.ideasEmptyDistillButton,
+        )}
+      </Button>
+    </div>
+  );
+}
+
+function IdeasPageContent({
+  authEpoch,
+  tenantId,
+}: {
+  readonly authEpoch: number;
+  readonly tenantId: string;
+}) {
+  const { t } = useTranslation();
+  const {
+    banner,
+    cancelEditDraft,
+    captureDraft,
+    categoryFilter,
+    clearItemError,
+    closeDeleteDialog,
+    createIdea,
+    deleteError,
+    deleteIdea,
+    deletingIdea,
+    distillIdeas,
+    editDraft,
+    expandedIds,
+    handleCaptureSubmit,
+    handleConfirmDeleteIdea,
+    handleDistill,
+    handlePromoteOneClick,
+    handleRunWithAnotherMe,
+    handleSaveIdeaEdit,
+    handleUpdateIdeaStatus,
+    ideasQuery,
+    itemErrors,
+    lifeAlchemyEnabled,
+    openDeleteDialog,
+    promotingIdeaIds,
+    runningIdeaIds,
+    setBanner,
+    setCategoryFilter,
+    setComposing,
+    setStatusView,
+    startEditingIdea,
+    statusTabs,
+    statusView,
+    toggleCaptureExpanded,
+    toggleEvidence,
+    updateCaptureDraft,
+    updateEditDraft,
+    updateIdea,
+    updatingIdeaIds,
+    visibleIdeas,
+  } = useIdeasPageController(authEpoch, tenantId);
 
   return (
     <main
@@ -649,189 +1180,20 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
           </Button>
         </header>
 
-        {/* Single-line Quick Capture */}
-        <form
-          className="rounded-xl border border-border bg-card p-3 transition-colors focus-within:border-border-hover"
+        <IdeasCaptureBar
+          captureDraft={captureDraft}
+          isPending={createIdea.isPending}
+          onComposingChange={setComposing}
           onSubmit={(event) => void handleCaptureSubmit(event)}
-        >
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-            <div className="flex min-w-0 flex-1 items-center gap-2.5 pl-1.5">
-              <Icon
-                className="shrink-0 text-muted-foreground"
-                icon={Idea01Icon}
-                size={16}
-              />
-              <input
-                className="w-full min-w-0 bg-transparent text-sm text-foreground placeholder:text-app-placeholder focus:outline-none"
-                data-testid="ideas-capture-input"
-                maxLength={140}
-                onChange={(event) =>
-                  setCaptureDraft((cur) => ({
-                    ...cur,
-                    title: event.target.value,
-                  }))
-                }
-                onCompositionEnd={() => {
-                  composingRef.current = false;
-                }}
-                onCompositionStart={() => {
-                  composingRef.current = true;
-                }}
-                placeholder={t(v2m.ideasCapturePlaceholder)}
-                type="text"
-                value={captureDraft.title}
-              />
-            </div>
+          onToggleExpanded={toggleCaptureExpanded}
+          onUpdateDraft={updateCaptureDraft}
+        />
 
-            <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-              <button
-                aria-expanded={captureDraft.expanded}
-                className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-app-surface-soft px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                data-voice-readonly=""
-                onClick={() =>
-                  setCaptureDraft((cur) => ({
-                    ...cur,
-                    expanded: !cur.expanded,
-                  }))
-                }
-                type="button"
-              >
-                {t(
-                  captureDraft.expanded
-                    ? v2m.ideasCaptureDetailsFold
-                    : v2m.ideasCaptureDetailsToggle,
-                )}
-                <Icon
-                  icon={captureDraft.expanded ? ArrowUp01Icon : ArrowDown01Icon}
-                  size={12}
-                />
-              </button>
-              <Button
-                className="rounded-lg"
-                data-testid="ideas-capture-submit"
-                data-voice-risk="confirm"
-                disabled={!captureDraft.title.trim()}
-                loading={createIdea.isPending}
-                size="compact"
-                tone="primary"
-                type="submit"
-              >
-                {createIdea.isPending ? null : (
-                  <Icon icon={PlusSignIcon} size={13} />
-                )}
-                {t(v2m.ideasCaptureSubmit)}
-              </Button>
-            </div>
-          </div>
-
-          {captureDraft.expanded ? (
-            <div className="mt-3 grid gap-2.5 border-t border-border/70 pt-3 sm:grid-cols-2">
-              <input
-                className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none sm:col-span-2"
-                maxLength={600}
-                onChange={(event) =>
-                  setCaptureDraft((cur) => ({
-                    ...cur,
-                    summary: event.target.value,
-                  }))
-                }
-                placeholder={t(m.captureSummaryPlaceholder)}
-                type="text"
-                value={captureDraft.summary}
-              />
-              <input
-                className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none sm:col-span-2"
-                maxLength={400}
-                onChange={(event) =>
-                  setCaptureDraft((cur) => ({
-                    ...cur,
-                    whyNow: event.target.value,
-                  }))
-                }
-                placeholder={t(m.captureWhyNowPlaceholder)}
-                type="text"
-                value={captureDraft.whyNow}
-              />
-              <input
-                className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
-                maxLength={320}
-                onChange={(event) =>
-                  setCaptureDraft((cur) => ({
-                    ...cur,
-                    firstStep: event.target.value,
-                  }))
-                }
-                placeholder={t(m.captureFirstStepPlaceholder)}
-                type="text"
-                value={captureDraft.firstStep}
-              />
-              <input
-                className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
-                maxLength={120}
-                onChange={(event) =>
-                  setCaptureDraft((cur) => ({
-                    ...cur,
-                    tags: event.target.value,
-                  }))
-                }
-                placeholder={t(m.captureTagsPlaceholder)}
-                type="text"
-                value={captureDraft.tags}
-              />
-            </div>
-          ) : null}
-        </form>
-
-        {/* Feedback Banner */}
-        {banner ? (
-          <div
-            className={cn(
-              "flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs",
-              banner.isError
-                ? "border-destructive/30 bg-destructive/5 text-destructive"
-                : "border-border bg-card text-foreground",
-            )}
-            role={banner.isError ? "alert" : "status"}
-          >
-            <span className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
-              <Icon
-                className="shrink-0"
-                icon={banner.isError ? AlertCircleIcon : CheckmarkCircle02Icon}
-                size={14}
-              />
-              {banner.text}
-            </span>
-            <div className="flex items-center gap-2">
-              {banner.goalId ? (
-                <Link
-                  className="inline-flex items-center gap-1 rounded font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  to={`/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(banner.goalId)}`}
-                >
-                  {t(v2m.ideaViewGoalLink)}
-                  <Icon icon={ArrowRight01Icon} size={12} />
-                </Link>
-              ) : null}
-              {banner.roomId ? (
-                <Link
-                  className="inline-flex items-center gap-1 rounded font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(banner.roomId)}/chat`}
-                >
-                  {t(v2m.openAssistantChat)}
-                  <Icon icon={ArrowRight01Icon} size={12} />
-                </Link>
-              ) : null}
-              <button
-                aria-label={t(m.close)}
-                className="inline-flex size-6 items-center justify-center rounded-md text-current opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                data-voice-close=""
-                onClick={() => setBanner(null)}
-                type="button"
-              >
-                <Icon icon={Cancel01Icon} size={13} />
-              </button>
-            </div>
-          </div>
-        ) : null}
+        <IdeasFeedbackBanner
+          banner={banner}
+          onDismiss={() => setBanner(null)}
+          tenantId={tenantId}
+        />
 
         {/* Human Category Filter + Status Switcher */}
         <div
@@ -903,7 +1265,7 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
               const isPromoting = promotingIdeaIds.has(idea.id);
               const isUpdating = updatingIdeaIds.has(idea.id);
               const isDeleting =
-                deleteIdea.isPending && deletingIdea?.id === idea.id;
+                deleteIdea.isPending && deletingIdea?.idea.id === idea.id;
               const isCardBusy =
                 isRunning || isPromoting || isUpdating || isDeleting;
               const compactTitle = compactAriaTarget(idea.title);
@@ -925,108 +1287,21 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
                   dismissAriaLabel={dismissAriaLabel}
                   editFormSlot={
                     editDraft?.id === idea.id ? (
-                      <form
-                        className="flex flex-col gap-2 rounded-lg border border-border bg-app-surface p-3"
+                      <IdeaInlineEditForm
+                        draft={editDraft}
+                        isPending={updateIdea.isPending}
+                        onCancel={cancelEditDraft}
                         onSubmit={(event) =>
                           void handleSaveIdeaEdit(event, idea.id)
                         }
-                      >
-                        <input
-                          className="ui-field-control w-full text-sm text-foreground"
-                          maxLength={140}
-                          onChange={(e) =>
-                            setEditDraft((cur) =>
-                              cur ? { ...cur, title: e.target.value } : cur,
-                            )
-                          }
-                          required
-                          type="text"
-                          value={editDraft.title}
-                        />
-                        <textarea
-                          className="ui-field-control min-h-16 w-full text-xs text-foreground"
-                          maxLength={600}
-                          onChange={(e) =>
-                            setEditDraft((cur) =>
-                              cur ? { ...cur, summary: e.target.value } : cur,
-                            )
-                          }
-                          placeholder={t(m.captureSummaryPlaceholder)}
-                          value={editDraft.summary}
-                        />
-                        <input
-                          className="ui-field-control w-full text-xs text-foreground"
-                          maxLength={400}
-                          onChange={(e) =>
-                            setEditDraft((cur) =>
-                              cur ? { ...cur, whyNow: e.target.value } : cur,
-                            )
-                          }
-                          placeholder={t(m.captureWhyNowPlaceholder)}
-                          type="text"
-                          value={editDraft.whyNow}
-                        />
-                        <div className="grid gap-2 sm:grid-cols-2">
-                          <input
-                            className="ui-field-control w-full text-xs text-foreground"
-                            maxLength={320}
-                            onChange={(e) =>
-                              setEditDraft((cur) =>
-                                cur
-                                  ? { ...cur, firstStep: e.target.value }
-                                  : cur,
-                              )
-                            }
-                            placeholder={t(m.captureFirstStepPlaceholder)}
-                            type="text"
-                            value={editDraft.firstStep}
-                          />
-                          <input
-                            className="ui-field-control w-full text-xs text-foreground"
-                            maxLength={120}
-                            onChange={(e) =>
-                              setEditDraft((cur) =>
-                                cur ? { ...cur, tags: e.target.value } : cur,
-                              )
-                            }
-                            placeholder={t(m.captureTagsPlaceholder)}
-                            type="text"
-                            value={editDraft.tags}
-                          />
-                        </div>
-                        <div className="flex justify-end gap-1.5 pt-1">
-                          <Button
-                            className="rounded-lg"
-                            disabled={updateIdea.isPending}
-                            onClick={() => setEditDraft(null)}
-                            size="compact"
-                            tone="secondary"
-                            type="button"
-                          >
-                            {t(m.cancel)}
-                          </Button>
-                          <Button
-                            className="rounded-lg"
-                            data-voice-risk="confirm"
-                            disabled={!editDraft.title.trim()}
-                            loading={updateIdea.isPending}
-                            size="compact"
-                            tone="primary"
-                            type="submit"
-                          >
-                            {t(m.save)}
-                          </Button>
-                        </div>
-                      </form>
+                        onUpdateDraft={updateEditDraft}
+                      />
                     ) : undefined
                   }
                   errorMessage={itemErrors.get(idea.id)}
                   idea={idea}
                   key={idea.id}
-                  onDeleteRequest={(target) => {
-                    setDeleteError(null);
-                    setDeletingIdea(target);
-                  }}
+                  onDeleteRequest={openDeleteDialog}
                   onDismiss={(target) =>
                     void handleUpdateIdeaStatus(target, "dismissed")
                   }
@@ -1065,32 +1340,10 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
             })}
           </div>
         ) : (
-          <div className="flex flex-col items-start gap-3 rounded-xl border border-border bg-app-surface-soft/50 p-6">
-            <p className="text-sm font-medium text-foreground">
-              {t(v2m.ideasEmptyTitle)}
-            </p>
-            <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
-              {t(v2m.ideasEmptyBody)}
-            </p>
-            <Button
-              className="rounded-lg"
-              data-voice-risk="confirm"
-              loading={distillIdeas.isPending}
-              onClick={() => void handleDistill()}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              {distillIdeas.isPending ? null : (
-                <Icon icon={RefreshIcon} size={13} />
-              )}
-              {t(
-                distillIdeas.isPending
-                  ? v2m.ideasDistillingButton
-                  : v2m.ideasEmptyDistillButton,
-              )}
-            </Button>
-          </div>
+          <IdeasEmptyState
+            isDistilling={distillIdeas.isPending}
+            onDistill={() => void handleDistill()}
+          />
         )}
       </div>
 
@@ -1099,14 +1352,11 @@ function IdeasPageContent({ tenantId }: { readonly tenantId: string }) {
           confirmLabel={t(m.delete)}
           confirmTone="danger"
           description={t(m.ideaDeleteDescription, {
-            title: deletingIdea.title,
+            title: deletingIdea.idea.title,
           })}
           error={deleteError}
-          onCancel={() => {
-            setDeletingIdea(null);
-            setDeleteError(null);
-          }}
-          onConfirm={() => void handleConfirmDeleteIdea()}
+          onCancel={closeDeleteDialog}
+          onConfirm={() => void handleConfirmDeleteIdea(deletingIdea.token)}
           pending={deleteIdea.isPending}
           title={t(m.ideaDeleteTitle)}
         />

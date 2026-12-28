@@ -44,12 +44,16 @@ import type {
 } from "../queries";
 import { personalPulseV2Messages as v2m } from "./personal-pulse-v2.messages";
 import {
+  GOAL_EVIDENCE_NOTE_MAX_CODE_POINTS,
+  normalizeGoalCheckpointsInput,
   normalizeSuggestionCategory,
   resolveEvidenceRoutePath,
   safeCheckpoints,
   safeEvidenceRefs,
+  safeScalarString,
   safeStringList,
   suggestionCategoryMessage,
+  truncateCodePoints,
 } from "./personal-pulse-v2-model";
 
 const CATEGORY_DOT_COLORS: Record<PersonalIdeaSuggestionCategory, string> = {
@@ -215,7 +219,11 @@ export function IdeaCardV2({
   const category = normalizeSuggestionCategory(idea);
   const evidence = safeEvidenceRefs(idea.evidence);
   const tags = safeStringList(idea.tags);
-  const compactTitle = compactAriaTarget(idea.title);
+  const safeTitle = safeScalarString(idea.title);
+  const safeSummary = safeScalarString(idea.summary);
+  const safeWhyNow = safeScalarString(idea.why_now);
+  const safeFirstStep = safeScalarString(idea.suggested_first_step);
+  const compactTitle = compactAriaTarget(safeTitle);
 
   return (
     <article
@@ -274,27 +282,26 @@ export function IdeaCardV2({
         ) : (
           <div className="min-w-0">
             <h2 className="text-base font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
-              {idea.title}
+              {safeTitle}
             </h2>
-            {idea.summary ? (
+            {safeSummary ? (
               <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-                {idea.summary}
+                {safeSummary}
               </p>
             ) : null}
           </div>
         )}
 
-        {!cardState.editing && idea.why_now ? (
+        {!cardState.editing && safeWhyNow ? (
           <p className="rounded-lg bg-app-surface-soft/80 px-3 py-2 text-xs leading-relaxed text-foreground [overflow-wrap:anywhere]">
             <span className="font-medium text-muted-foreground">
               {t(v2m.ideaWhyNowPrefix)}{" "}
             </span>
-            {idea.why_now}
+            {safeWhyNow}
           </p>
         ) : null}
 
-        {!cardState.editing &&
-        (evidence.length > 0 || idea.suggested_first_step) ? (
+        {!cardState.editing && (evidence.length > 0 || safeFirstStep) ? (
           <IdeaEvidencePanel
             collapseEvidenceLabel={collapseEvidenceLabel}
             compactTitle={compactTitle}
@@ -302,7 +309,7 @@ export function IdeaCardV2({
             expanded={cardState.expanded}
             lifeAlchemyEnabled={cardState.lifeAlchemyEnabled}
             onToggle={() => onToggleEvidence(idea.id)}
-            suggestedFirstStep={idea.suggested_first_step}
+            suggestedFirstStep={safeFirstStep}
             tenantId={tenantId}
           />
         ) : null}
@@ -459,10 +466,12 @@ export function GoalQuickCreate({
   const submitInFlightRef = useRef(false);
   const composingRef = useRef(false);
   const activeTenantRef = useRef(tenantId);
+  const draftGenRef = useRef(0);
 
   useEffect(() => {
     activeTenantRef.current = tenantId;
     submitInFlightRef.current = false;
+    draftGenRef.current += 1;
     return () => {
       activeTenantRef.current = "";
       submitInFlightRef.current = false;
@@ -474,25 +483,33 @@ export function GoalQuickCreate({
     if (composingRef.current || submitInFlightRef.current || isSubmitting) {
       return;
     }
-    const trimmedTitle = title.trim();
+    const trimmedTitle = truncateCodePoints(title, 140);
     if (!trimmedTitle) return;
     submitInFlightRef.current = true;
     const reqTenant = tenantId;
-    const steps = stepsText
-      .split("\n")
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((line) => ({ kind: "manual" as const, title: line }));
+    const submittedGen = draftGenRef.current;
+    const steps = normalizeGoalCheckpointsInput(
+      stepsText
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => ({ kind: "manual" as const, title: line })),
+    );
+    const cleanedOutcome = truncateCodePoints(outcome, 800);
     try {
       const ok = await onCreate({
         cadence,
         checkpoints: steps.length > 0 ? steps : undefined,
         contract_locked: false,
-        outcome: outcome.trim() || undefined,
+        outcome: cleanedOutcome || undefined,
         target_date: targetDate.trim() || undefined,
         title: trimmedTitle,
       });
-      if (ok && activeTenantRef.current === reqTenant) {
+      if (
+        ok &&
+        activeTenantRef.current === reqTenant &&
+        draftGenRef.current === submittedGen
+      ) {
         setTitle("");
         setOutcome("");
         setTargetDate("");
@@ -523,7 +540,10 @@ export function GoalQuickCreate({
             className="w-full min-w-0 bg-transparent text-sm text-foreground placeholder:text-app-placeholder focus:outline-none"
             data-testid="goal-quick-create-input"
             maxLength={140}
-            onChange={(event) => setTitle(event.target.value)}
+            onChange={(event) => {
+              draftGenRef.current += 1;
+              setTitle(event.target.value);
+            }}
             onCompositionEnd={() => {
               composingRef.current = false;
             }}
@@ -572,7 +592,10 @@ export function GoalQuickCreate({
           <input
             className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none sm:col-span-2"
             maxLength={800}
-            onChange={(event) => setOutcome(event.target.value)}
+            onChange={(event) => {
+              draftGenRef.current += 1;
+              setOutcome(event.target.value);
+            }}
             placeholder={t(v2m.goalsQuickCreateOutcomePlaceholder)}
             type="text"
             value={outcome}
@@ -581,7 +604,10 @@ export function GoalQuickCreate({
             {t(m.fieldTargetDateLabel)}
             <input
               className="rounded-lg border border-border bg-app-surface px-3 py-1.5 text-xs text-foreground focus:border-foreground focus:outline-none"
-              onChange={(event) => setTargetDate(event.target.value)}
+              onChange={(event) => {
+                draftGenRef.current += 1;
+                setTargetDate(event.target.value);
+              }}
               type="date"
               value={targetDate}
             />
@@ -593,7 +619,10 @@ export function GoalQuickCreate({
               className="w-full !border-border bg-card text-xs"
               disabled={isSubmitting}
               onValueChange={(value) => {
-                if (isPersonalGoalCadence(value)) setCadence(value);
+                if (isPersonalGoalCadence(value)) {
+                  draftGenRef.current += 1;
+                  setCadence(value);
+                }
               }}
               value={cadence}
             >
@@ -607,7 +636,10 @@ export function GoalQuickCreate({
           </label>
           <textarea
             className="min-h-16 rounded-lg border border-border bg-app-surface px-3 py-2 text-xs leading-relaxed text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none sm:col-span-2"
-            onChange={(event) => setStepsText(event.target.value)}
+            onChange={(event) => {
+              draftGenRef.current += 1;
+              setStepsText(event.target.value);
+            }}
             placeholder={t(v2m.goalsQuickCreateStepsPlaceholder)}
             value={stepsText}
           />
@@ -619,6 +651,7 @@ export function GoalQuickCreate({
 
 interface BoundariesDraft {
   readonly budgetCap: string;
+  readonly contractRevision: number;
   readonly notes: string;
   readonly quietHours: string;
   readonly writePolicy: string;
@@ -652,6 +685,16 @@ function GoalBoundariesPanel({
     };
   }, [goal.id]);
 
+  function openBoundariesEditor() {
+    setDraft({
+      budgetCap: safeScalarString(boundaries.budget_cap),
+      contractRevision: goal.contract_revision,
+      notes: safeScalarString(boundaries.notes),
+      quietHours: safeScalarString(boundaries.quiet_hours),
+      writePolicy: safeScalarString(boundaries.write_policy),
+    });
+  }
+
   async function handleSave(event: FormEvent) {
     event.preventDefault();
     if (
@@ -667,12 +710,12 @@ function GoalBoundariesPanel({
     try {
       const ok = await onUpdate({
         boundaries: {
-          budget_cap: draft.budgetCap.trim() || undefined,
-          notes: draft.notes.trim() || undefined,
-          quiet_hours: draft.quietHours.trim() || undefined,
-          write_policy: draft.writePolicy.trim() || undefined,
+          budget_cap: truncateCodePoints(draft.budgetCap, 120) || undefined,
+          notes: truncateCodePoints(draft.notes, 400) || undefined,
+          quiet_hours: truncateCodePoints(draft.quietHours, 80) || undefined,
+          write_policy: truncateCodePoints(draft.writePolicy, 120) || undefined,
         },
-        expected_contract_revision: goal.contract_revision,
+        expected_contract_revision: draft.contractRevision,
       });
       if (ok && activeGoalIdRef.current === reqGoalId) {
         setDraft(null);
@@ -684,6 +727,9 @@ function GoalBoundariesPanel({
     }
   }
 
+  const isStaleDraft =
+    draft !== null && draft.contractRevision !== goal.contract_revision;
+
   return (
     <div className="rounded-xl border border-border bg-card p-3.5">
       <div className="flex items-center justify-between gap-2">
@@ -693,15 +739,9 @@ function GoalBoundariesPanel({
         {!goal.contract_locked && !draft ? (
           <button
             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            data-testid="goal-boundaries-edit-btn"
             data-voice-readonly=""
-            onClick={() =>
-              setDraft({
-                budgetCap: boundaries.budget_cap ?? "",
-                notes: boundaries.notes ?? "",
-                quietHours: boundaries.quiet_hours ?? "",
-                writePolicy: boundaries.write_policy ?? "",
-              })
-            }
+            onClick={openBoundariesEditor}
             type="button"
           >
             <Icon icon={PencilEdit01Icon} size={11} />
@@ -715,6 +755,27 @@ function GoalBoundariesPanel({
           className="mt-3 flex flex-col gap-2.5"
           onSubmit={(event) => void handleSave(event)}
         >
+          {isStaleDraft ? (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+              role="alert"
+            >
+              <span className="min-w-0 [overflow-wrap:anywhere]">
+                {t(v2m.goalDraftStaleRevisionBanner, {
+                  newRev: goal.contract_revision,
+                  oldRev: draft.contractRevision,
+                })}
+              </span>
+              <button
+                className="shrink-0 rounded font-medium underline underline-offset-2"
+                data-voice-readonly=""
+                onClick={openBoundariesEditor}
+                type="button"
+              >
+                {t(v2m.goalDraftLoadLatestButton)}
+              </button>
+            </div>
+          ) : null}
           <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
             {t(m.fieldWritePolicyLabel)}
             <input
@@ -845,10 +906,16 @@ export function GoalAdvancedConstraints({
   goal,
   isMutating,
   onUpdate,
+  onVerifyCheckpoint,
 }: {
   readonly goal: PersonalGoal;
   readonly isMutating: boolean;
   readonly onUpdate: (body: GoalUpdateBody) => Promise<boolean>;
+  readonly onVerifyCheckpoint: (input: {
+    readonly checkpointId: string;
+    readonly evidenceNote?: string;
+    readonly verified: boolean;
+  }) => Promise<boolean>;
 }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
@@ -857,19 +924,15 @@ export function GoalAdvancedConstraints({
     readonly note: string;
   } | null>(null);
   const lockInFlightRef = useRef(false);
-  const evidenceInFlightIdsRef = useRef<Set<string>>(new Set());
   const activeGoalIdRef = useRef(goal.id);
   const checkpoints = safeCheckpoints(goal.checkpoints);
 
   useEffect(() => {
-    const evidenceInFlightIds = evidenceInFlightIdsRef.current;
     activeGoalIdRef.current = goal.id;
     lockInFlightRef.current = false;
-    evidenceInFlightIds.clear();
     return () => {
       activeGoalIdRef.current = "";
       lockInFlightRef.current = false;
-      evidenceInFlightIds.clear();
     };
   }, [goal.id]);
 
@@ -890,24 +953,20 @@ export function GoalAdvancedConstraints({
   }
 
   async function handleConfirmEvidence(cp: PersonalGoalCheckpoint) {
-    if (!verifying || isMutating || evidenceInFlightIdsRef.current.has(cp.id)) {
+    if (!verifying || isMutating) {
       return;
     }
-    evidenceInFlightIdsRef.current.add(cp.id);
     const reqGoalId = goal.id;
-    try {
-      const ok = await onUpdate({
-        checkpoint_verification: {
-          checkpoint_id: cp.id,
-          evidence_note: verifying.note.trim() || undefined,
-          verified: true,
-        },
-      });
-      if (ok && activeGoalIdRef.current === reqGoalId) setVerifying(null);
-    } finally {
-      if (activeGoalIdRef.current === reqGoalId) {
-        evidenceInFlightIdsRef.current.delete(cp.id);
-      }
+    const evidenceNote =
+      truncateCodePoints(verifying.note, GOAL_EVIDENCE_NOTE_MAX_CODE_POINTS) ||
+      undefined;
+    const ok = await onVerifyCheckpoint({
+      checkpointId: cp.id,
+      evidenceNote,
+      verified: true,
+    });
+    if (ok && activeGoalIdRef.current === reqGoalId) {
+      setVerifying(null);
     }
   }
 

@@ -16,6 +16,7 @@ import {
   TaskAdd01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   useEffect,
   useMemo,
@@ -36,6 +37,7 @@ import { showToast } from "@/components/ui/toast-store";
 import { UnderlineTabs } from "@/components/ui/underline-tabs";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useTranslation } from "@/i18n/use-translation";
 import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
@@ -45,10 +47,13 @@ import { GoalProgressBar } from "./goal-progress";
 import { personalPulseMessages as m } from "./personal-pulse.messages";
 import { PersonalPulseNav } from "./personal-pulse-nav";
 import {
+  getPulseAuthEpoch,
+  personalGoalsQueryKey,
   useCreatePersonalGoal,
   useDeletePersonalGoal,
   usePersonalGoals,
   usePromoteIdeaToGoal,
+  usePulseAuthEpoch,
   useRefreshPersonalGoals,
   useSendToAnotherMe,
   useSpawnGoalWorkItem,
@@ -58,6 +63,7 @@ import {
   type PersonalGoalCadence,
   type PersonalGoalHealth,
   type PersonalGoalLinkedWorkItem,
+  type PersonalGoalListResponse,
   type PersonalGoalRecommendation,
 } from "./queries";
 import {
@@ -66,12 +72,15 @@ import {
 } from "./v2-lingerx/ideas-goals-v2-components";
 import { personalPulseV2Messages as v2m } from "./v2-lingerx/personal-pulse-v2.messages";
 import {
+  GOAL_CHECKPOINTS_MAX,
+  normalizeGoalCheckpointsInput,
   resolveGoalCoachNudge,
   safeCheckpoints,
   safeGoalRecommendations,
   safeGoals,
   safeLinkedWorkItems,
   safeStringList,
+  truncateCodePoints,
 } from "./v2-lingerx/personal-pulse-v2-model";
 
 const MONOCHROME_TAB_INDICATOR_STYLE = {
@@ -112,7 +121,7 @@ function linkedWorkItemStatusBadge(wi: PersonalGoalLinkedWorkItem) {
   }
   if (wi.state === "resolved") {
     return {
-      label: v2m.goalLinkedStatusCompleted,
+      label: v2m.goalLinkedStatusClosed,
       tone: "neutral" as PillTone,
     };
   }
@@ -121,8 +130,8 @@ function linkedWorkItemStatusBadge(wi: PersonalGoalLinkedWorkItem) {
   }
   if (wi.state === "waiting") {
     return {
-      label: v2m.goalLinkedStatusWaitingApproval,
-      tone: "warning" as PillTone,
+      label: v2m.goalLinkedStatusWaiting,
+      tone: "neutral" as PillTone,
     };
   }
   return { label: v2m.goalLinkedStatusOpen, tone: "neutral" as PillTone };
@@ -190,38 +199,64 @@ interface GoalInlineError {
   readonly text: string;
 }
 
-export function GoalsPage() {
-  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
-  return <GoalsPageContent key={tenantId} tenantId={tenantId} />;
+interface PendingDeleteGoalToken {
+  readonly authEpoch: number;
+  readonly goal: PersonalGoal;
+  readonly tenantId: string;
+  readonly token: number;
 }
 
-function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
+export function GoalsPage() {
+  const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const authEpoch = usePulseAuthEpoch();
+  return (
+    <GoalsPageContent
+      authEpoch={authEpoch}
+      key={`${tenantId}\0${authEpoch}`}
+      tenantId={tenantId}
+    />
+  );
+}
+
+function useGoalsPageController(authEpoch: number, tenantId: string) {
   const { language, t } = useTranslation();
-  const activeScopeRef = useRef(tenantId);
+  const queryClient = useQueryClient();
+  const runtime = useOptionalTeamHubRuntime();
+  const activeScopeRef = useRef(`${tenantId}\0${authEpoch}`);
   const scopeSeqRef = useRef(0);
   const refreshInFlightRef = useRef(false);
   const deleteInFlightRef = useRef(false);
   const adoptInFlightKeysRef = useRef<Set<string>>(new Set());
+  const nextDeleteTokenRef = useRef(0);
+  const activeDeleteTokenRef = useRef<{
+    readonly authEpoch: number;
+    readonly targetId: string;
+    readonly tenantId: string;
+    readonly token: number;
+  } | null>(null);
 
   useEffect(() => {
     const adoptInFlightKeys = adoptInFlightKeysRef.current;
-    activeScopeRef.current = tenantId;
+    activeScopeRef.current = `${tenantId}\0${authEpoch}`;
     scopeSeqRef.current += 1;
     refreshInFlightRef.current = false;
     deleteInFlightRef.current = false;
+    activeDeleteTokenRef.current = null;
     adoptInFlightKeys.clear();
     return () => {
       activeScopeRef.current = "";
       scopeSeqRef.current += 1;
       refreshInFlightRef.current = false;
       deleteInFlightRef.current = false;
+      activeDeleteTokenRef.current = null;
       adoptInFlightKeys.clear();
     };
-  }, [tenantId]);
+  }, [authEpoch, tenantId]);
 
   const [searchParams, setSearchParams] = useSearchParams();
   const [statusFilter, setStatusFilter] = useState<GoalStatusFilter>("active");
-  const [deletingGoal, setDeletingGoal] = useState<PersonalGoal | null>(null);
+  const [deletingGoal, setDeletingGoal] =
+    useState<PendingDeleteGoalToken | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [adoptingKeys, setAdoptingKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -256,19 +291,46 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
     [goalsQuery.data?.recommendations],
   );
 
-  const activeCount = useMemo(() => {
-    const serverActive = safeNonNegativeCount(goalsQuery.data?.summary?.active);
-    if (serverActive > 0) return serverActive;
-    return goals.filter((g) => g.status === "active").length;
-  }, [goals, goalsQuery.data?.summary?.active]);
-
-  const achievedCount = useMemo(() => {
-    const serverAchieved = safeNonNegativeCount(
-      goalsQuery.data?.summary?.achieved,
+  function resolveBucketCount(bucket: "active" | "achieved"): number {
+    const serverVal = safeNonNegativeCount(goalsQuery.data?.summary?.[bucket]);
+    if (serverVal > 0) return serverVal;
+    if (
+      goalsQuery.data !== undefined &&
+      (statusFilter === bucket || statusFilter === "all")
+    ) {
+      return goals.filter((g) => g.status === bucket).length;
+    }
+    const bucketState = queryClient.getQueryState<PersonalGoalListResponse>(
+      personalGoalsQueryKey(tenantId, bucket, language, authEpoch),
     );
-    if (serverAchieved > 0) return serverAchieved;
-    return goals.filter((g) => g.status === "achieved").length;
-  }, [goals, goalsQuery.data?.summary?.achieved]);
+    const allState = queryClient.getQueryState<PersonalGoalListResponse>(
+      personalGoalsQueryKey(tenantId, "all", language, authEpoch),
+    );
+    const bucketAt = bucketState?.data ? bucketState.dataUpdatedAt : -1;
+    const allAt = allState?.data ? allState.dataUpdatedAt : -1;
+    if (bucketAt >= allAt && bucketState?.data) {
+      const cachedSummary = safeNonNegativeCount(
+        bucketState.data.summary?.[bucket],
+      );
+      return cachedSummary > 0
+        ? cachedSummary
+        : safeGoals(bucketState.data.items).filter((g) => g.status === bucket)
+            .length;
+    }
+    if (allState?.data) {
+      const cachedSummary = safeNonNegativeCount(
+        allState.data.summary?.[bucket],
+      );
+      return cachedSummary > 0
+        ? cachedSummary
+        : safeGoals(allState.data.items).filter((g) => g.status === bucket)
+            .length;
+    }
+    return goals.filter((g) => g.status === bucket).length;
+  }
+
+  const activeCount = resolveBucketCount("active");
+  const achievedCount = resolveBucketCount("achieved");
 
   const requestedGoalId = searchParams.get("goal");
   const autoExpandedForGoalRef = useRef<string | null>(null);
@@ -384,10 +446,38 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
     showToast({ message, tone: "danger" });
   }
 
+  function isCurrentScope(reqScope: string, scopeSeq: number): boolean {
+    return (
+      activeScopeRef.current === reqScope &&
+      scopeSeqRef.current === scopeSeq &&
+      getPulseAuthEpoch(queryClient, runtime) === authEpoch
+    );
+  }
+
+  function closeDeleteDialog() {
+    activeDeleteTokenRef.current = null;
+    setDeletingGoal(null);
+    setDeleteError(null);
+  }
+
+  function openDeleteDialog(target: PersonalGoal) {
+    const liveEpoch = getPulseAuthEpoch(queryClient, runtime);
+    if (liveEpoch !== authEpoch) return;
+    const token = ++nextDeleteTokenRef.current;
+    activeDeleteTokenRef.current = {
+      authEpoch: liveEpoch,
+      targetId: target.id,
+      tenantId,
+      token,
+    };
+    setDeleteError(null);
+    setDeletingGoal({ authEpoch: liveEpoch, goal: target, tenantId, token });
+  }
+
   async function handleRefreshGoals() {
     if (refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
-    const reqScope = tenantId;
+    const reqScope = `${tenantId}\0${authEpoch}`;
     const scopeSeq = scopeSeqRef.current;
     try {
       await refreshGoalsMutation.mutateAsync({
@@ -395,19 +485,13 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
         status: statusFilter,
       });
     } catch {
-      if (
-        activeScopeRef.current === reqScope &&
-        scopeSeqRef.current === scopeSeq
-      ) {
+      if (isCurrentScope(reqScope, scopeSeq)) {
         const message = t(m.loadFailed);
         setBanner({ isError: true, text: message });
         showToast({ message, tone: "danger" });
       }
     } finally {
-      if (
-        activeScopeRef.current === reqScope &&
-        scopeSeqRef.current === scopeSeq
-      ) {
+      if (isCurrentScope(reqScope, scopeSeq)) {
         refreshInFlightRef.current = false;
       }
     }
@@ -416,19 +500,17 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
   async function handleQuickCreateGoal(
     body: Parameters<typeof createGoal.mutateAsync>[0],
   ): Promise<boolean> {
-    const reqScope = tenantId;
+    const reqScope = `${tenantId}\0${authEpoch}`;
     const scopeSeq = scopeSeqRef.current;
-    const isScopeStale = () =>
-      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
     setBanner(null);
     try {
       const created = await createGoal.mutateAsync(body);
-      if (isScopeStale()) return false;
+      if (!isCurrentScope(reqScope, scopeSeq)) return false;
       setStatusFilter("active");
       selectGoal(created.id);
       return true;
     } catch (err) {
-      if (isScopeStale()) return false;
+      if (!isCurrentScope(reqScope, scopeSeq)) return false;
       handleGoalMutationError(err);
       return false;
     }
@@ -438,20 +520,23 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
     const recKey = recommendationKey(rec);
     if (adoptInFlightKeysRef.current.has(recKey)) return;
     adoptInFlightKeysRef.current.add(recKey);
-    const reqScope = tenantId;
+    const reqScope = `${tenantId}\0${authEpoch}`;
     const scopeSeq = scopeSeqRef.current;
-    const isScopeStale = () =>
-      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
     setAdoptingKeys((current) => {
       const next = new Set(current);
       next.add(recKey);
       return next;
     });
     setBanner(null);
-    const checkpoints = safeStringList(rec.checkpoints).map((title) => ({
-      kind: "manual" as const,
-      title,
-    }));
+    const checkpoints = normalizeGoalCheckpointsInput(
+      safeStringList(rec.checkpoints).map((title) => ({
+        kind: "manual" as const,
+        title,
+      })),
+    );
+    const cleanedTitle = truncateCodePoints(safeText(rec.title), 140);
+    const cleanedOutcome =
+      truncateCodePoints(safeText(rec.outcome), 800) || undefined;
     try {
       const created = rec.source_idea_id
         ? (
@@ -461,8 +546,8 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
                 checkpoints: checkpoints.length > 0 ? checkpoints : undefined,
                 contract_locked: false,
                 locale: language,
-                outcome: rec.outcome || undefined,
-                title: rec.title,
+                outcome: cleanedOutcome,
+                title: cleanedTitle,
               },
               ideaId: rec.source_idea_id,
             })
@@ -471,17 +556,17 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
             cadence: rec.cadence ?? "weekly",
             checkpoints: checkpoints.length > 0 ? checkpoints : undefined,
             contract_locked: false,
-            outcome: rec.outcome || undefined,
-            title: rec.title,
+            outcome: cleanedOutcome,
+            title: cleanedTitle,
           });
-      if (isScopeStale()) return;
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
       setStatusFilter("active");
       selectGoal(created.id);
     } catch (err) {
-      if (isScopeStale()) return;
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
       handleGoalMutationError(err);
     } finally {
-      if (!isScopeStale()) {
+      if (isCurrentScope(reqScope, scopeSeq)) {
         adoptInFlightKeysRef.current.delete(recKey);
         setAdoptingKeys((current) => {
           if (!current.has(recKey)) return current;
@@ -493,29 +578,447 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
     }
   }
 
-  async function handleConfirmDeleteGoal() {
-    if (!deletingGoal || deleteInFlightRef.current) return;
+  async function handleConfirmDeleteGoal(capturedToken: number) {
+    const liveEpoch = getPulseAuthEpoch(queryClient, runtime);
+    if (!deletingGoal) return;
+    if (liveEpoch !== authEpoch) {
+      closeDeleteDialog();
+      return;
+    }
+    if (deleteInFlightRef.current) {
+      return;
+    }
+    const active = activeDeleteTokenRef.current;
+    if (
+      !active ||
+      active.token !== capturedToken ||
+      deletingGoal.token !== capturedToken ||
+      active.authEpoch !== liveEpoch ||
+      active.authEpoch !== authEpoch ||
+      active.tenantId !== tenantId ||
+      active.targetId !== deletingGoal.goal.id
+    ) {
+      closeDeleteDialog();
+      return;
+    }
+    const targetGoalId = active.targetId;
+    const ownedGoal = goals.find((item) => item.id === targetGoalId);
+    if (
+      !ownedGoal ||
+      (ownedGoal.tenant_id && ownedGoal.tenant_id !== tenantId)
+    ) {
+      closeDeleteDialog();
+      return;
+    }
+    // Consume the single-use confirmation token synchronously before dispatch.
+    activeDeleteTokenRef.current = null;
     deleteInFlightRef.current = true;
-    const reqScope = tenantId;
+    const reqScope = `${tenantId}\0${authEpoch}`;
     const scopeSeq = scopeSeqRef.current;
-    const isScopeStale = () =>
-      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
-    const targetGoalId = deletingGoal.id;
     setDeleteError(null);
     try {
       await deleteGoal.mutateAsync(targetGoalId);
-      if (isScopeStale()) return;
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
       clearGoalError(targetGoalId);
       setDeletingGoal(null);
     } catch {
-      if (isScopeStale()) return;
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
+      const retryToken = ++nextDeleteTokenRef.current;
+      activeDeleteTokenRef.current = {
+        authEpoch,
+        targetId: targetGoalId,
+        tenantId,
+        token: retryToken,
+      };
+      setDeletingGoal((current) =>
+        current && current.goal.id === targetGoalId
+          ? { ...current, token: retryToken }
+          : current,
+      );
       setDeleteError(t(m.goalDeleteFailed));
     } finally {
-      if (!isScopeStale()) {
+      if (isCurrentScope(reqScope, scopeSeq)) {
         deleteInFlightRef.current = false;
       }
     }
   }
+
+  async function handleSpawnSelectedWorkItem(
+    targetGoal: PersonalGoal,
+    title: string,
+    description: string,
+    checkpointId?: string,
+  ) {
+    const reqScope = `${tenantId}\0${authEpoch}`;
+    const scopeSeq = scopeSeqRef.current;
+    const targetGoalId = targetGoal.id;
+    clearGoalError(targetGoalId);
+    setBanner(null);
+    try {
+      const res = await spawnWorkItem.mutateAsync({
+        checkpointId,
+        description,
+        goalId: targetGoalId,
+        goalTitle: targetGoal.title,
+        title,
+      });
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
+      setBanner({
+        linkLabel: t(m.checkpointOpenWorkItem),
+        linkTo: `/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(res.workItem.id)}`,
+        text: t(m.goalSpawnSuccess),
+      });
+    } catch (err) {
+      if (!isCurrentScope(reqScope, scopeSeq)) return;
+      handleGoalMutationError(err, targetGoalId);
+    }
+  }
+
+  async function handleSteerSelectedGoal(
+    targetGoal: PersonalGoal,
+    directive: string,
+  ): Promise<boolean> {
+    const reqScope = `${tenantId}\0${authEpoch}`;
+    const scopeSeq = scopeSeqRef.current;
+    const targetGoalId = targetGoal.id;
+    clearGoalError(targetGoalId);
+    setBanner(null);
+    const boundaries = targetGoal.boundaries;
+    const writePolicy = safeText(boundaries?.write_policy).trim();
+    const budgetCap = safeText(boundaries?.budget_cap).trim();
+    const quietHours = safeText(boundaries?.quiet_hours).trim();
+    const boundaryNotes = safeText(boundaries?.notes).trim();
+    const prompt = [
+      t(m.goalSteerPromptHeader, {
+        revision: targetGoal.contract_revision,
+        title: targetGoal.title,
+      }),
+      targetGoal.outcome
+        ? t(m.goalSteerPromptOutcome, {
+            outcome: targetGoal.outcome,
+          })
+        : "",
+      writePolicy
+        ? t(m.goalSteerPromptWritePolicy, {
+            policy: writePolicy,
+          })
+        : "",
+      budgetCap
+        ? t(m.goalSteerPromptBudgetCap, {
+            cap: budgetCap,
+          })
+        : "",
+      quietHours
+        ? t(m.goalSteerPromptQuietHours, {
+            hours: quietHours,
+          })
+        : "",
+      boundaryNotes
+        ? t(m.goalSteerPromptNotes, {
+            notes: boundaryNotes,
+          })
+        : "",
+      t(m.goalSteerPromptDirective, { directive }),
+    ]
+      .filter(Boolean)
+      .join("\n");
+    let roomId: string;
+    try {
+      ({ roomId } = await sendToAnotherMe.mutateAsync(prompt));
+    } catch {
+      if (!isCurrentScope(reqScope, scopeSeq)) return false;
+      const message = t(m.anotherMeUnavailable);
+      setGoalError(targetGoalId, { text: message });
+      showToast({ message, tone: "danger" });
+      return false;
+    }
+    if (!isCurrentScope(reqScope, scopeSeq)) return false;
+    try {
+      await updateGoal.mutateAsync({
+        body: { record_checkin: true },
+        goalId: targetGoalId,
+      });
+    } catch {
+      // Message already delivered to Another Me.
+    }
+    if (!isCurrentScope(reqScope, scopeSeq)) return false;
+    setBanner({
+      linkLabel: t(v2m.openAssistantChat),
+      linkTo: `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`,
+      text: t(v2m.sentToAssistant),
+    });
+    return true;
+  }
+
+  async function handleUpdateSelectedGoal(
+    targetGoal: PersonalGoal,
+    body: GoalUpdatePayload,
+  ): Promise<boolean> {
+    const reqScope = `${tenantId}\0${authEpoch}`;
+    const scopeSeq = scopeSeqRef.current;
+    const targetGoalId = targetGoal.id;
+    clearGoalError(targetGoalId);
+    setBanner(null);
+    const previousStatus = targetGoal.status;
+    try {
+      const updated = await updateGoal.mutateAsync({
+        body,
+        goalId: targetGoalId,
+      });
+      if (!isCurrentScope(reqScope, scopeSeq)) return false;
+      if (
+        previousStatus === "active" &&
+        updated.status === "achieved" &&
+        body.checkpoint_verification?.verified &&
+        statusFilter === "active"
+      ) {
+        setBanner({
+          actionLabel: t(m.goalViewAchievedTab),
+          onAction: () => {
+            setStatusFilter("achieved");
+            selectGoal(updated.id);
+          },
+          text: t(m.goalAutoAchievedBanner, {
+            title: updated.title,
+          }),
+        });
+      } else if (body.record_checkin) {
+        setBanner({ text: t(m.goalCheckinRecorded) });
+      }
+      return true;
+    } catch (err) {
+      if (!isCurrentScope(reqScope, scopeSeq)) return false;
+      handleGoalMutationError(err, targetGoalId);
+      return false;
+    }
+  }
+
+  return {
+    adoptingKeys,
+    banner,
+    clearGoalError,
+    closeDeleteDialog,
+    createGoal,
+    deleteError,
+    deleteGoal,
+    deletingGoal,
+    goalErrors,
+    goals,
+    goalsQuery,
+    handleAdoptRecommendation,
+    handleConfirmDeleteGoal,
+    handleQuickCreateGoal,
+    handleRefreshGoals,
+    handleSpawnSelectedWorkItem,
+    handleSteerSelectedGoal,
+    handleUpdateSelectedGoal,
+    openDeleteDialog,
+    recommendations,
+    refreshGoalsMutation,
+    selectedGoal,
+    selectGoal,
+    sendToAnotherMe,
+    setBanner,
+    setStatusFilter,
+    spawnWorkItem,
+    statusFilter,
+    statusTabs,
+    updateGoal,
+  };
+}
+
+function GoalListSidebar({
+  goals,
+  onSelectGoal,
+  selectedGoalId,
+}: {
+  readonly goals: readonly PersonalGoal[];
+  readonly onSelectGoal: (goalId: string) => void;
+  readonly selectedGoalId: string;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex min-w-0 flex-col gap-2.5">
+      {goals.map((goal) => {
+        const active = goal.id === selectedGoalId;
+        const checkpoints = safeCheckpoints(goal.checkpoints);
+        const verifiedCount = checkpoints.filter((c) => c.verified).length;
+        const nudgePreview = resolveGoalCoachNudge(goal);
+        return (
+          <button
+            aria-current={active ? "true" : undefined}
+            className={cn(
+              "flex w-full min-w-0 flex-col gap-3 rounded-xl border p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              active
+                ? "border-foreground bg-card"
+                : "border-border bg-card/80 hover:border-border-hover hover:bg-card",
+            )}
+            data-voice-readonly=""
+            key={goal.id}
+            onClick={() => onSelectGoal(goal.id)}
+            type="button"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <StatusPill tone={healthBadgeTone(goal.health)}>
+                {t(healthLabelMessage(goal.health))}
+              </StatusPill>
+              {goal.contract_locked ? (
+                <Icon
+                  aria-label={t(v2m.goalAdvancedLockedTag)}
+                  className="text-muted-foreground"
+                  icon={LockIcon}
+                  size={12}
+                />
+              ) : null}
+            </div>
+
+            <div className="min-w-0">
+              <h2 className="text-[15px] font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
+                {goal.title}
+              </h2>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {t(cadenceMessage(goal.cadence))}
+                {goal.target_date
+                  ? ` · ${t(m.goalTargetDateLabel, { date: goal.target_date })}`
+                  : ""}
+              </p>
+              {nudgePreview ? (
+                <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                  {nudgePreview}
+                </p>
+              ) : null}
+            </div>
+
+            <GoalProgressBar
+              progressPercent={goal.progress_percent}
+              totalCheckpoints={checkpoints.length}
+              verifiedCount={verifiedCount}
+            />
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function GoalRecommendationsSection({
+  adoptingKeys,
+  onAdopt,
+  recommendations,
+}: {
+  readonly adoptingKeys: ReadonlySet<string>;
+  readonly onAdopt: (rec: PersonalGoalRecommendation) => void;
+  readonly recommendations: readonly PersonalGoalRecommendation[];
+}) {
+  const { t } = useTranslation();
+  if (recommendations.length === 0) return null;
+  return (
+    <section
+      aria-label={t(v2m.goalRecommendationsTitle)}
+      className="flex flex-col gap-3 pt-1"
+    >
+      <div>
+        <h2 className="text-xs font-medium text-foreground">
+          {t(v2m.goalRecommendationsTitle)}
+        </h2>
+        <p className="mt-0.5 text-xs text-muted-foreground">
+          {t(v2m.goalRecommendationsSubtitle)}
+        </p>
+      </div>
+      <div className="grid gap-3 md:grid-cols-3">
+        {recommendations.map((rec) => {
+          const recKey = recommendationKey(rec);
+          const isAdopting = adoptingKeys.has(recKey);
+          return (
+            <article
+              className="flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-border-hover"
+              key={recKey}
+            >
+              <div className="flex min-w-0 flex-col gap-2">
+                <StatusPill tone="info">
+                  {t(cadenceMessage(rec.cadence))}
+                </StatusPill>
+                <h3 className="text-sm font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
+                  {rec.title}
+                </h3>
+                {rec.rationale ? (
+                  <p className="rounded-lg bg-app-surface-soft px-2.5 py-1.5 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                    {rec.rationale}
+                  </p>
+                ) : rec.outcome ? (
+                  <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                    {rec.outcome}
+                  </p>
+                ) : null}
+              </div>
+
+              <Button
+                aria-label={
+                  compactAriaTarget(rec.title)
+                    ? t(uxa.adoptGoalRecommendationTarget, {
+                        title: compactAriaTarget(rec.title),
+                      })
+                    : undefined
+                }
+                className="self-start rounded-lg"
+                data-voice-risk="confirm"
+                loading={isAdopting}
+                onClick={() => onAdopt(rec)}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {isAdopting ? null : <Icon icon={Flag01Icon} size={12} />}
+                {t(v2m.goalRecommendationAddButton)}
+              </Button>
+            </article>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function GoalsPageContent({
+  authEpoch,
+  tenantId,
+}: {
+  readonly authEpoch: number;
+  readonly tenantId: string;
+}) {
+  const { t } = useTranslation();
+  const {
+    adoptingKeys,
+    banner,
+    clearGoalError,
+    closeDeleteDialog,
+    createGoal,
+    deleteError,
+    deleteGoal,
+    deletingGoal,
+    goalErrors,
+    goals,
+    goalsQuery,
+    handleAdoptRecommendation,
+    handleConfirmDeleteGoal,
+    handleQuickCreateGoal,
+    handleRefreshGoals,
+    handleSpawnSelectedWorkItem,
+    handleSteerSelectedGoal,
+    handleUpdateSelectedGoal,
+    openDeleteDialog,
+    recommendations,
+    refreshGoalsMutation,
+    selectedGoal,
+    selectGoal,
+    sendToAnotherMe,
+    setBanner,
+    setStatusFilter,
+    spawnWorkItem,
+    statusFilter,
+    statusTabs,
+    updateGoal,
+  } = useGoalsPageController(authEpoch, tenantId);
 
   return (
     <main
@@ -651,71 +1154,12 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
           </div>
         ) : goals.length > 0 && selectedGoal ? (
           <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(280px,340px)_minmax(0,1fr)]">
-            {/* Left Goal List */}
-            <div className="flex min-w-0 flex-col gap-2.5">
-              {goals.map((goal) => {
-                const active = goal.id === selectedGoal.id;
-                const checkpoints = safeCheckpoints(goal.checkpoints);
-                const verifiedCount = checkpoints.filter(
-                  (c) => c.verified,
-                ).length;
-                const nudgePreview = resolveGoalCoachNudge(goal);
-                return (
-                  <button
-                    aria-current={active ? "true" : undefined}
-                    className={cn(
-                      "flex w-full min-w-0 flex-col gap-3 rounded-xl border p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      active
-                        ? "border-foreground bg-card"
-                        : "border-border bg-card/80 hover:border-border-hover hover:bg-card",
-                    )}
-                    data-voice-readonly=""
-                    key={goal.id}
-                    onClick={() => selectGoal(goal.id)}
-                    type="button"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <StatusPill tone={healthBadgeTone(goal.health)}>
-                        {t(healthLabelMessage(goal.health))}
-                      </StatusPill>
-                      {goal.contract_locked ? (
-                        <Icon
-                          aria-label={t(v2m.goalAdvancedLockedTag)}
-                          className="text-muted-foreground"
-                          icon={LockIcon}
-                          size={12}
-                        />
-                      ) : null}
-                    </div>
+            <GoalListSidebar
+              goals={goals}
+              onSelectGoal={selectGoal}
+              selectedGoalId={selectedGoal.id}
+            />
 
-                    <div className="min-w-0">
-                      <h2 className="text-[15px] font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
-                        {goal.title}
-                      </h2>
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        {t(cadenceMessage(goal.cadence))}
-                        {goal.target_date
-                          ? ` · ${t(m.goalTargetDateLabel, { date: goal.target_date })}`
-                          : ""}
-                      </p>
-                      {nudgePreview ? (
-                        <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-                          {nudgePreview}
-                        </p>
-                      ) : null}
-                    </div>
-
-                    <GoalProgressBar
-                      progressPercent={goal.progress_percent}
-                      totalCheckpoints={checkpoints.length}
-                      verifiedCount={verifiedCount}
-                    />
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Right Coach Inspector */}
             <GoalCoachInspector
               busyState={{
                 deleting: deleteGoal.isPending,
@@ -731,130 +1175,19 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
                 clearGoalError(selectedGoal.id);
                 void goalsQuery.refetch();
               }}
-              onRequestDelete={() => {
-                setDeleteError(null);
-                setDeletingGoal(selectedGoal);
-              }}
-              onSpawnWorkItem={async (title, description, checkpointId) => {
-                const reqScope = tenantId;
-                const scopeSeq = scopeSeqRef.current;
-                const isScopeStale = () =>
-                  activeScopeRef.current !== reqScope ||
-                  scopeSeqRef.current !== scopeSeq;
-                const targetGoalId = selectedGoal.id;
-                clearGoalError(targetGoalId);
-                setBanner(null);
-                try {
-                  const res = await spawnWorkItem.mutateAsync({
-                    checkpointId,
-                    description,
-                    goalId: targetGoalId,
-                    goalTitle: selectedGoal.title,
-                    title,
-                  });
-                  if (isScopeStale()) return;
-                  setBanner({
-                    linkLabel: t(m.checkpointOpenWorkItem),
-                    linkTo: `/t/${encodeURIComponent(reqScope)}/dashboard/${encodeURIComponent(res.workItem.id)}`,
-                    text: t(m.goalSpawnSuccess),
-                  });
-                } catch (err) {
-                  if (isScopeStale()) return;
-                  handleGoalMutationError(err, targetGoalId);
-                }
-              }}
-              onSteer={async (directive) => {
-                const reqScope = tenantId;
-                const scopeSeq = scopeSeqRef.current;
-                const isScopeStale = () =>
-                  activeScopeRef.current !== reqScope ||
-                  scopeSeqRef.current !== scopeSeq;
-                const targetGoalId = selectedGoal.id;
-                clearGoalError(targetGoalId);
-                setBanner(null);
-                const prompt = [
-                  t(m.goalSteerPromptHeader, {
-                    revision: selectedGoal.contract_revision,
-                    title: selectedGoal.title,
-                  }),
-                  selectedGoal.outcome
-                    ? t(m.goalSteerPromptOutcome, {
-                        outcome: selectedGoal.outcome,
-                      })
-                    : "",
-                  t(m.goalSteerPromptDirective, { directive }),
-                ]
-                  .filter(Boolean)
-                  .join("\n");
-                let roomId: string;
-                try {
-                  ({ roomId } = await sendToAnotherMe.mutateAsync(prompt));
-                } catch {
-                  if (isScopeStale()) return false;
-                  const message = t(m.anotherMeUnavailable);
-                  setGoalError(targetGoalId, { text: message });
-                  showToast({ message, tone: "danger" });
-                  return false;
-                }
-                if (isScopeStale()) return false;
-                try {
-                  await updateGoal.mutateAsync({
-                    body: { record_checkin: true },
-                    goalId: targetGoalId,
-                  });
-                } catch {
-                  // Message already delivered to Another Me.
-                }
-                if (isScopeStale()) return false;
-                setBanner({
-                  linkLabel: t(v2m.openAssistantChat),
-                  linkTo: `/t/${encodeURIComponent(reqScope)}/rooms/${encodeURIComponent(roomId)}/chat`,
-                  text: t(v2m.sentToAssistant),
-                });
-                return true;
-              }}
-              onUpdate={async (body) => {
-                const reqScope = tenantId;
-                const scopeSeq = scopeSeqRef.current;
-                const isScopeStale = () =>
-                  activeScopeRef.current !== reqScope ||
-                  scopeSeqRef.current !== scopeSeq;
-                const targetGoalId = selectedGoal.id;
-                clearGoalError(targetGoalId);
-                setBanner(null);
-                const previousStatus = selectedGoal.status;
-                try {
-                  const updated = await updateGoal.mutateAsync({
-                    body,
-                    goalId: targetGoalId,
-                  });
-                  if (isScopeStale()) return false;
-                  if (
-                    previousStatus === "active" &&
-                    updated.status === "achieved" &&
-                    body.checkpoint_verification?.verified &&
-                    statusFilter === "active"
-                  ) {
-                    setBanner({
-                      actionLabel: t(m.goalViewAchievedTab),
-                      onAction: () => {
-                        setStatusFilter("achieved");
-                        selectGoal(updated.id);
-                      },
-                      text: t(m.goalAutoAchievedBanner, {
-                        title: updated.title,
-                      }),
-                    });
-                  } else if (body.record_checkin) {
-                    setBanner({ text: t(m.goalCheckinRecorded) });
-                  }
-                  return true;
-                } catch (err) {
-                  if (isScopeStale()) return false;
-                  handleGoalMutationError(err, targetGoalId);
-                  return false;
-                }
-              }}
+              onRequestDelete={() => openDeleteDialog(selectedGoal)}
+              onSpawnWorkItem={(title, description, checkpointId) =>
+                handleSpawnSelectedWorkItem(
+                  selectedGoal,
+                  title,
+                  description,
+                  checkpointId,
+                )
+              }
+              onSteer={(directive) =>
+                handleSteerSelectedGoal(selectedGoal, directive)
+              }
+              onUpdate={(body) => handleUpdateSelectedGoal(selectedGoal, body)}
               tenantId={tenantId}
             />
           </div>
@@ -869,72 +1202,11 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
           </div>
         )}
 
-        {/* Grounded Recommendations (<= 3) */}
-        {recommendations.length > 0 ? (
-          <section
-            aria-label={t(v2m.goalRecommendationsTitle)}
-            className="flex flex-col gap-3 pt-1"
-          >
-            <div>
-              <h2 className="text-xs font-medium text-foreground">
-                {t(v2m.goalRecommendationsTitle)}
-              </h2>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                {t(v2m.goalRecommendationsSubtitle)}
-              </p>
-            </div>
-            <div className="grid gap-3 md:grid-cols-3">
-              {recommendations.map((rec) => {
-                const recKey = recommendationKey(rec);
-                const isAdopting = adoptingKeys.has(recKey);
-                return (
-                  <article
-                    className="flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-border-hover"
-                    key={recKey}
-                  >
-                    <div className="flex min-w-0 flex-col gap-2">
-                      <StatusPill tone="info">
-                        {t(cadenceMessage(rec.cadence))}
-                      </StatusPill>
-                      <h3 className="text-sm font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
-                        {rec.title}
-                      </h3>
-                      {rec.rationale ? (
-                        <p className="rounded-lg bg-app-surface-soft px-2.5 py-1.5 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-                          {rec.rationale}
-                        </p>
-                      ) : rec.outcome ? (
-                        <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-                          {rec.outcome}
-                        </p>
-                      ) : null}
-                    </div>
-
-                    <Button
-                      aria-label={
-                        compactAriaTarget(rec.title)
-                          ? t(uxa.adoptGoalRecommendationTarget, {
-                              title: compactAriaTarget(rec.title),
-                            })
-                          : undefined
-                      }
-                      className="self-start rounded-lg"
-                      data-voice-risk="confirm"
-                      loading={isAdopting}
-                      onClick={() => void handleAdoptRecommendation(rec)}
-                      size="compact"
-                      tone="secondary"
-                      type="button"
-                    >
-                      {isAdopting ? null : <Icon icon={Flag01Icon} size={12} />}
-                      {t(v2m.goalRecommendationAddButton)}
-                    </Button>
-                  </article>
-                );
-              })}
-            </div>
-          </section>
-        ) : null}
+        <GoalRecommendationsSection
+          adoptingKeys={adoptingKeys}
+          onAdopt={(rec) => void handleAdoptRecommendation(rec)}
+          recommendations={recommendations}
+        />
       </div>
 
       {deletingGoal ? (
@@ -942,14 +1214,11 @@ function GoalsPageContent({ tenantId }: { readonly tenantId: string }) {
           confirmLabel={t(m.goalDeleteConfirm)}
           confirmTone="danger"
           description={t(m.goalDeleteDescription, {
-            title: deletingGoal.title,
+            title: deletingGoal.goal.title,
           })}
           error={deleteError}
-          onCancel={() => {
-            setDeletingGoal(null);
-            setDeleteError(null);
-          }}
-          onConfirm={() => void handleConfirmDeleteGoal()}
+          onCancel={closeDeleteDialog}
+          onConfirm={() => void handleConfirmDeleteGoal(deletingGoal.token)}
           pending={deleteGoal.isPending}
           title={t(m.goalDeleteConfirm)}
         />
@@ -967,6 +1236,7 @@ interface GoalCoachBusyState {
 
 interface GoalBriefDraft {
   readonly cadence: PersonalGoalCadence;
+  readonly contractRevision: number;
   readonly outcome: string;
   readonly targetDate: string;
   readonly title: string;
@@ -977,14 +1247,151 @@ type GoalUpdatePayload = Parameters<
 >[0]["body"];
 
 function serializeCheckpoints(checkpoints: ReturnType<typeof safeCheckpoints>) {
-  return checkpoints.map((cp) => ({
-    evidence_note: cp.evidence_note,
-    id: cp.id,
-    kind: cp.kind,
-    title: cp.title,
-    verified: cp.verified,
-    work_item_id: cp.work_item_id,
-  }));
+  return normalizeGoalCheckpointsInput(
+    checkpoints.map((cp) => ({
+      evidence_note: cp.evidence_note,
+      id: cp.id,
+      kind: cp.kind,
+      title: cp.title,
+      verified: cp.verified,
+      work_item_id: cp.work_item_id,
+    })),
+  );
+}
+
+function GoalBriefEditForm({
+  busyState,
+  draft,
+  goalRevision,
+  isMutating,
+  isStale,
+  onCancel,
+  onChangeDraft,
+  onReloadLatest,
+  onSubmit,
+}: {
+  readonly busyState: GoalCoachBusyState;
+  readonly draft: GoalBriefDraft;
+  readonly goalRevision: number;
+  readonly isMutating: boolean;
+  readonly isStale: boolean;
+  readonly onCancel: () => void;
+  readonly onChangeDraft: (patch: Partial<GoalBriefDraft>) => void;
+  readonly onReloadLatest: () => void;
+  readonly onSubmit: (event: FormEvent) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <form
+      className="flex flex-col gap-3 rounded-xl border border-border bg-app-surface-soft/50 p-4"
+      onSubmit={onSubmit}
+    >
+      {isStale ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+          role="alert"
+        >
+          <span className="min-w-0 [overflow-wrap:anywhere]">
+            {t(v2m.goalDraftStaleRevisionBanner, {
+              newRev: goalRevision,
+              oldRev: draft.contractRevision,
+            })}
+          </span>
+          <button
+            className="shrink-0 rounded font-medium underline underline-offset-2"
+            data-voice-readonly=""
+            onClick={onReloadLatest}
+            type="button"
+          >
+            {t(v2m.goalDraftLoadLatestButton)}
+          </button>
+        </div>
+      ) : null}
+      <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+        {t(m.fieldTitleLabel)}
+        <input
+          className="ui-field-control w-full text-sm text-foreground"
+          maxLength={140}
+          onChange={(e) => onChangeDraft({ title: e.target.value })}
+          required
+          type="text"
+          value={draft.title}
+        />
+      </label>
+      <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+        {t(v2m.goalsQuickCreateOutcomePlaceholder)}
+        <textarea
+          className="ui-field-control min-h-16 w-full text-sm text-foreground"
+          maxLength={800}
+          onChange={(e) => onChangeDraft({ outcome: e.target.value })}
+          value={draft.outcome}
+        />
+      </label>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+          {t(m.fieldCadenceLabel)}
+          <Select
+            aria-label={t(m.fieldCadenceLabel)}
+            className="w-full !border-border bg-card text-xs"
+            disabled={isMutating}
+            onValueChange={(value) => {
+              if (isPersonalGoalCadence(value)) {
+                onChangeDraft({ cadence: value });
+              }
+            }}
+            value={draft.cadence}
+          >
+            <SelectItem value="daily">{t(m.goalCadenceDaily)}</SelectItem>
+            <SelectItem value="weekly">{t(m.goalCadenceWeekly)}</SelectItem>
+            <SelectItem value="on_change">
+              {t(m.goalCadenceOnChange)}
+            </SelectItem>
+            <SelectItem value="manual">{t(m.goalCadenceManual)}</SelectItem>
+          </Select>
+        </label>
+        <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+          {t(m.fieldTargetDateLabel)}
+          <input
+            className="ui-field-control w-full text-xs text-foreground"
+            onChange={(e) => onChangeDraft({ targetDate: e.target.value })}
+            type="date"
+            value={draft.targetDate}
+          />
+        </label>
+      </div>
+      <div className="flex justify-end gap-2">
+        <Button
+          className="rounded-lg"
+          disabled={busyState.saving}
+          onClick={onCancel}
+          size="compact"
+          tone="secondary"
+          type="button"
+        >
+          {t(m.cancel)}
+        </Button>
+        <Button
+          className="rounded-lg"
+          data-voice-risk="confirm"
+          disabled={!draft.title.trim() || busyState.deleting}
+          loading={busyState.saving}
+          size="compact"
+          tone="primary"
+          type="submit"
+        >
+          {t(m.save)}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+interface GoalInspectorHeaderProps {
+  readonly busyState: GoalCoachBusyState;
+  readonly goal: PersonalGoal;
+  readonly onRequestDelete: () => void;
+  readonly onUpdate: (body: GoalUpdatePayload) => Promise<boolean>;
+  readonly tenantId: string;
 }
 
 function GoalInspectorHeader({
@@ -993,13 +1400,7 @@ function GoalInspectorHeader({
   onRequestDelete,
   onUpdate,
   tenantId,
-}: {
-  readonly busyState: GoalCoachBusyState;
-  readonly goal: PersonalGoal;
-  readonly onRequestDelete: () => void;
-  readonly onUpdate: (body: GoalUpdatePayload) => Promise<boolean>;
-  readonly tenantId: string;
-}) {
+}: GoalInspectorHeaderProps) {
   const { t } = useTranslation();
   const [briefDraft, setBriefDraft] = useState<GoalBriefDraft | null>(null);
   const actionInFlightRef = useRef(false);
@@ -1014,6 +1415,16 @@ function GoalInspectorHeader({
       actionInFlightRef.current = false;
     };
   }, [goal.id]);
+
+  function openBriefDraft() {
+    setBriefDraft({
+      cadence: goal.cadence ?? "weekly",
+      contractRevision: goal.contract_revision,
+      outcome: safeText(goal.outcome),
+      targetDate: safeText(goal.target_date),
+      title: safeText(goal.title),
+    });
+  }
 
   async function runHeaderUpdate(body: GoalUpdatePayload) {
     if (actionInFlightRef.current || isMutating) return false;
@@ -1031,13 +1442,13 @@ function GoalInspectorHeader({
   async function handleSaveBrief(event: FormEvent) {
     event.preventDefault();
     if (!briefDraft) return;
-    const cleanedTitle = briefDraft.title.trim();
+    const cleanedTitle = truncateCodePoints(briefDraft.title, 140);
     if (!cleanedTitle || goal.contract_locked) return;
     const reqGoalId = goal.id;
     const saved = await runHeaderUpdate({
       cadence: briefDraft.cadence,
-      expected_contract_revision: goal.contract_revision,
-      outcome: briefDraft.outcome.trim(),
+      expected_contract_revision: briefDraft.contractRevision,
+      outcome: truncateCodePoints(briefDraft.outcome, 800),
       target_date: briefDraft.targetDate.trim(),
       title: cleanedTitle,
     });
@@ -1045,6 +1456,10 @@ function GoalInspectorHeader({
       setBriefDraft(null);
     }
   }
+
+  const isStaleBriefDraft =
+    briefDraft !== null &&
+    briefDraft.contractRevision !== goal.contract_revision;
 
   return (
     <>
@@ -1086,16 +1501,7 @@ function GoalInspectorHeader({
               data-voice-readonly=""
               disabled={isMutating}
               onClick={() =>
-                setBriefDraft((cur) =>
-                  cur
-                    ? null
-                    : {
-                        cadence: goal.cadence ?? "weekly",
-                        outcome: safeText(goal.outcome),
-                        targetDate: safeText(goal.target_date),
-                        title: safeText(goal.title),
-                      },
-                )
+                briefDraft ? setBriefDraft(null) : openBriefDraft()
               }
               size="compact"
               tone="secondary"
@@ -1172,100 +1578,19 @@ function GoalInspectorHeader({
       </div>
 
       {briefDraft && !goal.contract_locked ? (
-        <form
-          className="flex flex-col gap-3 rounded-xl border border-border bg-app-surface-soft/50 p-4"
+        <GoalBriefEditForm
+          busyState={busyState}
+          draft={briefDraft}
+          goalRevision={goal.contract_revision}
+          isMutating={isMutating}
+          isStale={isStaleBriefDraft}
+          onCancel={() => setBriefDraft(null)}
+          onChangeDraft={(patch) =>
+            setBriefDraft((cur) => (cur ? { ...cur, ...patch } : cur))
+          }
+          onReloadLatest={openBriefDraft}
           onSubmit={(event) => void handleSaveBrief(event)}
-        >
-          <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
-            {t(m.fieldTitleLabel)}
-            <input
-              className="ui-field-control w-full text-sm text-foreground"
-              maxLength={140}
-              onChange={(e) =>
-                setBriefDraft((cur) =>
-                  cur ? { ...cur, title: e.target.value } : cur,
-                )
-              }
-              required
-              type="text"
-              value={briefDraft.title}
-            />
-          </label>
-          <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
-            {t(v2m.goalsQuickCreateOutcomePlaceholder)}
-            <textarea
-              className="ui-field-control min-h-16 w-full text-sm text-foreground"
-              maxLength={800}
-              onChange={(e) =>
-                setBriefDraft((cur) =>
-                  cur ? { ...cur, outcome: e.target.value } : cur,
-                )
-              }
-              value={briefDraft.outcome}
-            />
-          </label>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
-              {t(m.fieldCadenceLabel)}
-              <Select
-                aria-label={t(m.fieldCadenceLabel)}
-                className="w-full !border-border bg-card text-xs"
-                disabled={isMutating}
-                onValueChange={(value) => {
-                  if (isPersonalGoalCadence(value)) {
-                    setBriefDraft((cur) =>
-                      cur ? { ...cur, cadence: value } : cur,
-                    );
-                  }
-                }}
-                value={briefDraft.cadence}
-              >
-                <SelectItem value="daily">{t(m.goalCadenceDaily)}</SelectItem>
-                <SelectItem value="weekly">{t(m.goalCadenceWeekly)}</SelectItem>
-                <SelectItem value="on_change">
-                  {t(m.goalCadenceOnChange)}
-                </SelectItem>
-                <SelectItem value="manual">{t(m.goalCadenceManual)}</SelectItem>
-              </Select>
-            </label>
-            <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
-              {t(m.fieldTargetDateLabel)}
-              <input
-                className="ui-field-control w-full text-xs text-foreground"
-                onChange={(e) =>
-                  setBriefDraft((cur) =>
-                    cur ? { ...cur, targetDate: e.target.value } : cur,
-                  )
-                }
-                type="date"
-                value={briefDraft.targetDate}
-              />
-            </label>
-          </div>
-          <div className="flex justify-end gap-2">
-            <Button
-              className="rounded-lg"
-              disabled={busyState.saving}
-              onClick={() => setBriefDraft(null)}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              {t(m.cancel)}
-            </Button>
-            <Button
-              className="rounded-lg"
-              data-voice-risk="confirm"
-              disabled={!briefDraft.title.trim() || busyState.deleting}
-              loading={busyState.saving}
-              size="compact"
-              tone="primary"
-              type="submit"
-            >
-              {t(m.save)}
-            </Button>
-          </div>
-        </form>
+        />
       ) : goal.outcome ? (
         <p className="text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
           {goal.outcome}
@@ -1284,7 +1609,7 @@ function GoalMilestonesSection({
   onAddStep,
   onNewStepTitleChange,
   onRemoveStep,
-  onUpdate,
+  onVerifyCheckpoint,
   verifiedCount,
 }: {
   readonly checkpoints: ReturnType<typeof safeCheckpoints>;
@@ -1298,43 +1623,14 @@ function GoalMilestonesSection({
   readonly onAddStep: (event: FormEvent) => void;
   readonly onNewStepTitleChange: (value: string) => void;
   readonly onRemoveStep: (checkpointId: string) => void;
-  readonly onUpdate: (body: GoalUpdatePayload) => Promise<boolean>;
+  readonly onVerifyCheckpoint: (input: {
+    readonly checkpointId: string;
+    readonly evidenceNote?: string;
+    readonly verified: boolean;
+  }) => Promise<boolean>;
   readonly verifiedCount: number;
 }) {
   const { t } = useTranslation();
-  const verifyInFlightIdsRef = useRef<Set<string>>(new Set());
-  const activeGoalIdRef = useRef(goal.id);
-
-  useEffect(() => {
-    const verifyInFlightIds = verifyInFlightIdsRef.current;
-    activeGoalIdRef.current = goal.id;
-    verifyInFlightIds.clear();
-    return () => {
-      activeGoalIdRef.current = "";
-      verifyInFlightIds.clear();
-    };
-  }, [goal.id]);
-
-  async function handleToggleCheckpoint(
-    checkpointId: string,
-    verified: boolean,
-  ) {
-    if (isMutating || verifyInFlightIdsRef.current.has(checkpointId)) return;
-    verifyInFlightIdsRef.current.add(checkpointId);
-    const reqGoalId = goal.id;
-    try {
-      await onUpdate({
-        checkpoint_verification: {
-          checkpoint_id: checkpointId,
-          verified,
-        },
-      });
-    } finally {
-      if (activeGoalIdRef.current === reqGoalId) {
-        verifyInFlightIdsRef.current.delete(checkpointId);
-      }
-    }
-  }
 
   return (
     <div className="flex flex-col gap-3">
@@ -1388,7 +1684,10 @@ function GoalMilestonesSection({
                     data-voice-risk="confirm"
                     disabled={isMutating}
                     onClick={() =>
-                      void handleToggleCheckpoint(cp.id, !cp.verified)
+                      void onVerifyCheckpoint({
+                        checkpointId: cp.id,
+                        verified: !cp.verified,
+                      })
                     }
                     type="button"
                   >
@@ -1463,7 +1762,11 @@ function GoalMilestonesSection({
           <Button
             className="rounded-lg"
             data-voice-risk="confirm"
-            disabled={!newStepTitle.trim() || isMutating}
+            disabled={
+              !newStepTitle.trim() ||
+              isMutating ||
+              checkpoints.length >= GOAL_CHECKPOINTS_MAX
+            }
             size="compact"
             tone="secondary"
             type="submit"
@@ -1666,6 +1969,109 @@ interface GoalCoachInspectorProps {
   readonly tenantId: string;
 }
 
+function GoalCoachNudgeBanner({
+  coachNudge,
+  deleting,
+  goal,
+  goalError,
+  nextPendingStep,
+  onAdvance,
+  onDismissError,
+  onRefreshLatest,
+  spawning,
+}: {
+  readonly coachNudge: string | undefined;
+  readonly deleting: boolean;
+  readonly goal: PersonalGoal;
+  readonly goalError?: GoalInlineError;
+  readonly nextPendingStep?: ReturnType<typeof safeCheckpoints>[number];
+  readonly onAdvance: (
+    title: string,
+    description: string,
+    checkpointId?: string,
+  ) => void;
+  readonly onDismissError: () => void;
+  readonly onRefreshLatest: () => void;
+  readonly spawning: boolean;
+}) {
+  const { t } = useTranslation();
+  return (
+    <>
+      {goalError ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-xs text-destructive"
+          role="alert"
+        >
+          <span className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
+            <Icon className="shrink-0" icon={AlertCircleIcon} size={14} />
+            {goalError.text}
+          </span>
+          <div className="flex items-center gap-2">
+            {goalError.conflict ? (
+              <button
+                className="inline-flex items-center gap-1 rounded font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-voice-risk="confirm"
+                onClick={onRefreshLatest}
+                type="button"
+              >
+                {t(v2m.goalRefreshLatestButton)}
+                <Icon icon={ArrowRight01Icon} size={12} />
+              </button>
+            ) : null}
+            <button
+              aria-label={t(m.close)}
+              className="inline-flex size-5 items-center justify-center rounded text-current opacity-70 hover:opacity-100"
+              data-voice-close=""
+              onClick={onDismissError}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={12} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {goal.status === "active" && coachNudge ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-lake-500/25 bg-lake-500/5 px-4 py-3.5"
+          data-testid="goal-coach-nudge"
+        >
+          <div className="min-w-0 flex-1">
+            <p className="text-[11px] font-medium text-muted-foreground">
+              {t(v2m.goalCoachNudgeLabel)}
+            </p>
+            <p className="mt-1 text-sm leading-relaxed text-foreground [overflow-wrap:anywhere]">
+              {coachNudge}
+            </p>
+          </div>
+          <Button
+            className="shrink-0 rounded-lg"
+            data-testid="goal-coach-advance-btn"
+            data-voice-risk="never"
+            disabled={deleting}
+            loading={spawning}
+            onClick={() =>
+              onAdvance(
+                nextPendingStep
+                  ? nextPendingStep.title
+                  : t(m.goalSpawnWorkTitle, { title: goal.title }),
+                coachNudge || goal.outcome || goal.title,
+                nextPendingStep?.id,
+              )
+            }
+            size="compact"
+            tone="primary"
+            type="button"
+          >
+            {spawning ? null : <Icon icon={SentIcon} size={13} />}
+            {t(v2m.goalCoachAdvanceButton)}
+          </Button>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 function GoalCoachInspector(props: GoalCoachInspectorProps) {
   const {
     busyState,
@@ -1685,6 +2091,7 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
   const goalSeqRef = useRef(0);
   const locksRef = useRef({
     addStep: false,
+    checkpointIds: new Set<string>(),
     removeStepIds: new Set<string>(),
     spawn: false,
     steer: false,
@@ -1698,6 +2105,7 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
       locks.spawn = false;
       locks.steer = false;
       locks.addStep = false;
+      locks.checkpointIds.clear();
       locks.removeStepIds.clear();
     };
     reset(goalScopeKey);
@@ -1719,14 +2127,39 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
   const verifiedCount = checkpoints.filter((cp) => cp.verified).length;
   const nextPendingStep = checkpoints.find((cp) => !cp.verified);
 
+  async function handleVerifyCheckpoint(input: {
+    readonly checkpointId: string;
+    readonly evidenceNote?: string;
+    readonly verified: boolean;
+  }): Promise<boolean> {
+    const ids = locksRef.current.checkpointIds;
+    if (isMutating || ids.has(input.checkpointId)) return false;
+    ids.add(input.checkpointId);
+    const reqScope = goalScopeKey;
+    try {
+      return await onUpdate({
+        checkpoint_verification: {
+          checkpoint_id: input.checkpointId,
+          ...(input.evidenceNote ? { evidence_note: input.evidenceNote } : {}),
+          verified: input.verified,
+        },
+      });
+    } finally {
+      if (activeGoalScopeRef.current === reqScope) {
+        ids.delete(input.checkpointId);
+      }
+    }
+  }
+
   async function handleAddStep(event: FormEvent) {
     event.preventDefault();
-    const cleaned = newStepTitle.trim();
+    const cleaned = truncateCodePoints(newStepTitle, 180);
     if (
       !cleaned ||
       goal.contract_locked ||
       isMutating ||
-      locksRef.current.addStep
+      locksRef.current.addStep ||
+      checkpoints.length >= GOAL_CHECKPOINTS_MAX
     ) {
       return;
     }
@@ -1735,10 +2168,10 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
     const reqSeq = ++goalSeqRef.current;
     try {
       const saved = await onUpdate({
-        checkpoints: [
+        checkpoints: normalizeGoalCheckpointsInput([
           ...serializeCheckpoints(checkpoints),
           { kind: "manual", title: cleaned },
-        ],
+        ]),
         expected_contract_revision: goal.contract_revision,
       });
       if (
@@ -1829,77 +2262,19 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
         tenantId={tenantId}
       />
 
-      {goalError ? (
-        <div
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-xs text-destructive"
-          role="alert"
-        >
-          <span className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
-            <Icon className="shrink-0" icon={AlertCircleIcon} size={14} />
-            {goalError.text}
-          </span>
-          <div className="flex items-center gap-2">
-            {goalError.conflict ? (
-              <button
-                className="inline-flex items-center gap-1 rounded font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                data-voice-risk="confirm"
-                onClick={onRefreshLatest}
-                type="button"
-              >
-                {t(v2m.goalRefreshLatestButton)}
-                <Icon icon={ArrowRight01Icon} size={12} />
-              </button>
-            ) : null}
-            <button
-              aria-label={t(m.close)}
-              className="inline-flex size-5 items-center justify-center rounded text-current opacity-70 hover:opacity-100"
-              data-voice-close=""
-              onClick={onDismissError}
-              type="button"
-            >
-              <Icon icon={Cancel01Icon} size={12} />
-            </button>
-          </div>
-        </div>
-      ) : null}
-
-      {goal.status === "active" && coachNudge ? (
-        <div
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-lake-500/25 bg-lake-500/5 px-4 py-3.5"
-          data-testid="goal-coach-nudge"
-        >
-          <div className="min-w-0 flex-1">
-            <p className="text-[11px] font-medium text-muted-foreground">
-              {t(v2m.goalCoachNudgeLabel)}
-            </p>
-            <p className="mt-1 text-sm leading-relaxed text-foreground [overflow-wrap:anywhere]">
-              {coachNudge}
-            </p>
-          </div>
-          <Button
-            className="shrink-0 rounded-lg"
-            data-testid="goal-coach-advance-btn"
-            data-voice-risk="never"
-            disabled={busyState.deleting}
-            loading={busyState.spawning}
-            onClick={() =>
-              void handleSafeSpawn(
-                nextPendingStep
-                  ? nextPendingStep.title
-                  : t(m.goalSpawnWorkTitle, { title: goal.title }),
-                coachNudge || goal.outcome || goal.title,
-                nextPendingStep?.id,
-              )
-            }
-            size="compact"
-            tone="primary"
-            type="button"
-          >
-            {busyState.spawning ? null : <Icon icon={SentIcon} size={13} />}
-            {t(v2m.goalCoachAdvanceButton)}
-          </Button>
-        </div>
-      ) : null}
+      <GoalCoachNudgeBanner
+        coachNudge={coachNudge}
+        deleting={busyState.deleting}
+        goal={goal}
+        goalError={goalError}
+        nextPendingStep={nextPendingStep}
+        onAdvance={(title, description, checkpointId) =>
+          void handleSafeSpawn(title, description, checkpointId)
+        }
+        onDismissError={onDismissError}
+        onRefreshLatest={onRefreshLatest}
+        spawning={busyState.spawning}
+      />
 
       <GoalMilestonesSection
         checkpoints={checkpoints}
@@ -1910,7 +2285,7 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
         onAddStep={(event) => void handleAddStep(event)}
         onNewStepTitleChange={setNewStepTitle}
         onRemoveStep={(checkpointId) => void handleRemoveStep(checkpointId)}
-        onUpdate={onUpdate}
+        onVerifyCheckpoint={handleVerifyCheckpoint}
         verifiedCount={verifiedCount}
       />
 
@@ -1954,6 +2329,7 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
         goal={goal}
         isMutating={isMutating}
         onUpdate={onUpdate}
+        onVerifyCheckpoint={handleVerifyCheckpoint}
       />
     </section>
   );

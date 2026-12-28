@@ -10,7 +10,7 @@ import {
   Sun03Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -48,6 +48,7 @@ import {
   useMarkMomentsSeen,
   useMomentsEdition,
   usePersonalPulseCuration,
+  usePulseAuthEpoch,
   useRecordMomentFeedback,
   useRefreshMomentsEdition,
   useSendToAnotherMe,
@@ -63,13 +64,16 @@ import {
   MomentsGeneratingBanner,
   MomentsOverflowSection,
   type MomentFeedbackNoticeV2,
+  type PromotingRuleState,
 } from "./v2-lingerx/moments-v2-components";
 import { personalPulseV2Messages as v2m } from "./v2-lingerx/personal-pulse-v2.messages";
 import {
+  MOMENT_PRIMARY_MAX,
   extractMomentFeedbackScope,
   isFallbackEdition,
   safeMoments,
   safeOverflowMoments,
+  safeScalarString,
   safeStringList,
 } from "./v2-lingerx/personal-pulse-v2-model";
 
@@ -111,9 +115,115 @@ function editionMatchesLanguage(
   );
 }
 
+function safeNonNegativeCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.trunc(value)
+    : 0;
+}
+
+function dayScopedMomentKey(day: string, key: string): string {
+  return `${day}\0${key}`;
+}
+
 export function MomentsPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
-  return <MomentsPageContent key={tenantId} tenantId={tenantId} />;
+  const authEpoch = usePulseAuthEpoch();
+  return (
+    <MomentsPageContent key={`${tenantId}\0${authEpoch}`} tenantId={tenantId} />
+  );
+}
+
+interface MomentsDelegateBanner {
+  readonly isError?: boolean;
+  readonly roomId?: string;
+  readonly text: string;
+}
+
+interface MomentsDayViewState {
+  readonly delegateBanner: MomentsDelegateBanner | null;
+  readonly markSeenError: string | null;
+  readonly overflowExpanded: boolean;
+  readonly promotingRule: PromotingRuleState | null;
+  readonly refreshError: string | null;
+  readonly selectedDay: string;
+}
+
+type MomentsDayViewAction =
+  | { readonly day: string; readonly type: "switch_day" }
+  | {
+      readonly banner: MomentsDelegateBanner | null;
+      readonly type: "set_delegate_banner";
+    }
+  | { readonly error: string | null; readonly type: "set_mark_seen_error" }
+  | { readonly error: string | null; readonly type: "set_refresh_error" }
+  | { readonly type: "toggle_overflow" }
+  | {
+      readonly rule: PromotingRuleState | null;
+      readonly type: "set_promoting_rule";
+    }
+  | {
+      readonly day: string;
+      readonly draft: string;
+      readonly key: string;
+      readonly type: "update_promoting_draft";
+    }
+  | {
+      readonly day: string;
+      readonly key: string;
+      readonly type: "clear_promoting_if_match";
+    };
+
+function createInitialDayViewState(today: string): MomentsDayViewState {
+  return {
+    delegateBanner: null,
+    markSeenError: null,
+    overflowExpanded: false,
+    promotingRule: null,
+    refreshError: null,
+    selectedDay: today,
+  };
+}
+
+function momentsDayViewReducer(
+  state: MomentsDayViewState,
+  action: MomentsDayViewAction,
+): MomentsDayViewState {
+  switch (action.type) {
+    case "switch_day":
+      return {
+        delegateBanner: null,
+        markSeenError: null,
+        overflowExpanded: false,
+        promotingRule: null,
+        refreshError: null,
+        selectedDay: action.day,
+      };
+    case "set_delegate_banner":
+      return { ...state, delegateBanner: action.banner };
+    case "set_mark_seen_error":
+      return { ...state, markSeenError: action.error };
+    case "set_refresh_error":
+      return { ...state, refreshError: action.error };
+    case "toggle_overflow":
+      return { ...state, overflowExpanded: !state.overflowExpanded };
+    case "set_promoting_rule":
+      return { ...state, promotingRule: action.rule };
+    case "update_promoting_draft":
+      return state.promotingRule &&
+        state.promotingRule.day === action.day &&
+        state.promotingRule.key === action.key
+        ? {
+            ...state,
+            promotingRule: { ...state.promotingRule, draft: action.draft },
+          }
+        : state;
+    case "clear_promoting_if_match":
+      return state.promotingRule &&
+        state.promotingRule.day === action.day &&
+        state.promotingRule.key === action.key
+        ? { ...state, promotingRule: null }
+        : state;
+  }
 }
 
 function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
@@ -155,32 +265,47 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
   }, [tenantId]);
 
   const todayStr = dayKey(new Date());
-  const [selectedDay, setSelectedDay] = useState<string>(todayStr);
+  const [dayView, dispatchDayView] = useReducer(
+    momentsDayViewReducer,
+    todayStr,
+    createInitialDayViewState,
+  );
+  const {
+    delegateBanner,
+    markSeenError,
+    overflowExpanded,
+    promotingRule,
+    refreshError,
+    selectedDay,
+  } = dayView;
+  const activeDayRef = useRef<string>(selectedDay);
+  useEffect(() => {
+    activeDayRef.current = selectedDay;
+  }, [selectedDay]);
   const [includeHidden, setIncludeHidden] = useState(false);
   const [category, setCategory] = useState<MomentsCategoryFilter>("all");
   const [pollGeneration, setPollGeneration] = useState(0);
   const [expandedSourceKeys, setExpandedSourceKeys] = useState<
     ReadonlySet<string>
   >(() => new Set());
-  const [overflowExpanded, setOverflowExpanded] = useState(false);
   const [feedbackNotices, setFeedbackNotices] = useState<
     ReadonlyMap<string, MomentFeedbackNoticeV2>
   >(() => new Map());
-  const [promotingRuleKey, setPromotingRuleKey] = useState<string | null>(null);
-  const [promoteRuleDraft, setPromoteRuleDraft] = useState("");
   const [pendingFeedbackKeys, setPendingFeedbackKeys] = useState<
     ReadonlySet<string>
   >(() => new Set());
   const [delegatingKeys, setDelegatingKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  const [delegateBanner, setDelegateBanner] = useState<{
-    readonly isError?: boolean;
-    readonly roomId?: string;
-    readonly text: string;
-  } | null>(null);
-  const [markSeenError, setMarkSeenError] = useState<string | null>(null);
-  const [refreshError, setRefreshError] = useState<string | null>(null);
+
+  function switchSelectedDay(nextDay: string) {
+    markSeenSeqRef.current += 1;
+    refreshSeqRef.current += 1;
+    markReadInFlightRef.current = false;
+    refreshInFlightRef.current = false;
+    activeDayRef.current = nextDay;
+    dispatchDayView({ day: nextDay, type: "switch_day" });
+  }
 
   const isViewingToday = selectedDay >= todayStr;
   const editionQuery = useMomentsEdition(
@@ -256,43 +381,53 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
     item: PersonalMomentItem,
     prompt: string,
   ) {
-    const momentKey = item.key;
-    if (delegateInFlightKeysRef.current.has(momentKey)) return;
-    delegateInFlightKeysRef.current.add(momentKey);
+    const reqDay = selectedDay;
+    const scopedKey = dayScopedMomentKey(reqDay, item.key);
+    if (delegateInFlightKeysRef.current.has(scopedKey)) return;
+    delegateInFlightKeysRef.current.add(scopedKey);
     const reqScope = tenantId;
     const scopeSeq = scopeSeqRef.current;
     const isScopeStale = () =>
-      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
+      activeScopeRef.current !== reqScope ||
+      scopeSeqRef.current !== scopeSeq ||
+      activeDayRef.current !== reqDay;
     setFeedbackNotices((current) => {
-      if (!current.has(momentKey)) return current;
+      if (!current.has(scopedKey)) return current;
       const next = new Map(current);
-      next.delete(momentKey);
+      next.delete(scopedKey);
       return next;
     });
     setDelegatingKeys((current) => {
       const next = new Set(current);
-      next.add(momentKey);
+      next.add(scopedKey);
       return next;
     });
     try {
       const { roomId } = await sendToAnotherMe.mutateAsync(prompt);
       if (isScopeStale()) return;
-      setDelegateBanner({ roomId, text: t(v2m.sentToAssistant) });
+      dispatchDayView({
+        banner: { roomId, text: t(v2m.sentToAssistant) },
+        type: "set_delegate_banner",
+      });
     } catch {
       if (isScopeStale()) return;
       const message = t(m.anotherMeUnavailable);
       setFeedbackNotices((current) => {
         const next = new Map(current);
-        next.set(momentKey, { isError: true, text: message });
+        next.set(scopedKey, { isError: true, text: message });
         return next;
       });
       showToast({ message, tone: "danger" });
     } finally {
-      if (!isScopeStale()) {
-        delegateInFlightKeysRef.current.delete(momentKey);
+      if (
+        activeScopeRef.current === reqScope &&
+        scopeSeqRef.current === scopeSeq
+      ) {
+        delegateInFlightKeysRef.current.delete(scopedKey);
         setDelegatingKeys((current) => {
+          if (!current.has(scopedKey)) return current;
           const next = new Set(current);
-          next.delete(momentKey);
+          next.delete(scopedKey);
           return next;
         });
       }
@@ -302,18 +437,29 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
   async function handleFeedback(
     item: PersonalMomentItem,
     action: PersonalMomentFeedbackAction,
-    options?: { promoteToRule?: boolean; ruleText?: string },
+    options?: {
+      editionDay?: string;
+      promoteToRule?: boolean;
+      ruleText?: string;
+    },
   ) {
+    const reqDay = options?.editionDay ?? selectedDay;
+    if (options?.promoteToRule && reqDay !== activeDayRef.current) {
+      return;
+    }
     const momentKey = item.key;
-    if (feedbackInFlightKeysRef.current.has(momentKey)) return;
-    feedbackInFlightKeysRef.current.add(momentKey);
+    const scopedKey = dayScopedMomentKey(reqDay, momentKey);
+    if (feedbackInFlightKeysRef.current.has(scopedKey)) return;
+    feedbackInFlightKeysRef.current.add(scopedKey);
     const reqScope = tenantId;
     const scopeSeq = scopeSeqRef.current;
     const isScopeStale = () =>
-      activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
+      activeScopeRef.current !== reqScope ||
+      scopeSeqRef.current !== scopeSeq ||
+      activeDayRef.current !== reqDay;
     setPendingFeedbackKeys((current) => {
       const next = new Set(current);
-      next.add(momentKey);
+      next.add(scopedKey);
       return next;
     });
     const scope = extractMomentFeedbackScope(item);
@@ -325,7 +471,7 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
         momentKind: item.kind,
         promoteToRule: options?.promoteToRule,
         ruleText: options?.ruleText,
-        subjectTitle: item.title,
+        subjectTitle: safeScalarString(item.title),
         topicSignature: scope.topicSignature,
       });
       if (isScopeStale()) return;
@@ -347,7 +493,7 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
       }
       setFeedbackNotices((current) => {
         const next = new Map(current);
-        next.set(momentKey, {
+        next.set(scopedKey, {
           action,
           canPromoteRule,
           isError: false,
@@ -356,22 +502,29 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
         return next;
       });
       if (options?.promoteToRule) {
-        setPromotingRuleKey(null);
-        setPromoteRuleDraft("");
+        dispatchDayView({
+          day: reqDay,
+          key: momentKey,
+          type: "clear_promoting_if_match",
+        });
       }
     } catch {
       if (isScopeStale()) return;
       setFeedbackNotices((current) => {
         const next = new Map(current);
-        next.set(momentKey, { isError: true, text: t(m.feedbackFailed) });
+        next.set(scopedKey, { isError: true, text: t(m.feedbackFailed) });
         return next;
       });
     } finally {
-      if (!isScopeStale()) {
-        feedbackInFlightKeysRef.current.delete(momentKey);
+      if (
+        activeScopeRef.current === reqScope &&
+        scopeSeqRef.current === scopeSeq
+      ) {
+        feedbackInFlightKeysRef.current.delete(scopedKey);
         setPendingFeedbackKeys((current) => {
+          if (!current.has(scopedKey)) return current;
           const next = new Set(current);
-          next.delete(momentKey);
+          next.delete(scopedKey);
           return next;
         });
       }
@@ -388,13 +541,13 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
       activeScopeRef.current !== reqScope ||
       scopeSeqRef.current !== scopeSeq ||
       markSeenSeqRef.current !== reqSeq;
-    setMarkSeenError(null);
+    dispatchDayView({ error: null, type: "set_mark_seen_error" });
     try {
       await markMomentsSeen.mutateAsync();
     } catch {
       if (isStale()) return;
       const message = t(m.feedbackFailed);
-      setMarkSeenError(message);
+      dispatchDayView({ error: message, type: "set_mark_seen_error" });
       showToast({ message, tone: "danger" });
     } finally {
       if (!isStale()) {
@@ -413,7 +566,7 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
       activeScopeRef.current !== reqScope ||
       scopeSeqRef.current !== scopeSeq ||
       refreshSeqRef.current !== reqSeq;
-    setRefreshError(null);
+    dispatchDayView({ error: null, type: "set_refresh_error" });
     setPollGeneration((current) => current + 1);
     try {
       await refreshMoments.mutateAsync({
@@ -425,7 +578,7 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
     } catch {
       if (isStale()) return;
       const message = t(m.momentsRefreshFailed);
-      setRefreshError(message);
+      dispatchDayView({ error: message, type: "set_refresh_error" });
       showToast({ message, tone: "danger" });
     } finally {
       if (!isStale()) {
@@ -434,14 +587,27 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
     }
   }
 
-  const momentsList = useMemo(
+  const rawPrimaryMoments = useMemo(
     () => safeMoments(edition?.moments),
     [edition?.moments],
   );
-  const overflowList = useMemo(
-    () => safeOverflowMoments(edition?.overflow_moments),
-    [edition?.overflow_moments],
+  const momentsList = useMemo(
+    () => rawPrimaryMoments.slice(0, MOMENT_PRIMARY_MAX),
+    [rawPrimaryMoments],
   );
+  const overflowList = useMemo(() => {
+    const extraPrimary = rawPrimaryMoments.slice(MOMENT_PRIMARY_MAX);
+    const rawOverflow = safeOverflowMoments(edition?.overflow_moments);
+    if (extraPrimary.length === 0) return rawOverflow;
+    const seen = new Set(momentsList.map((item) => item.key));
+    const combined: PersonalMomentItem[] = [];
+    for (const item of [...extraPrimary, ...rawOverflow]) {
+      if (seen.has(item.key)) continue;
+      seen.add(item.key);
+      combined.push(item);
+    }
+    return combined;
+  }, [edition?.overflow_moments, momentsList, rawPrimaryMoments]);
   const editionHighlights = useMemo(() => {
     if (
       !edition ||
@@ -453,7 +619,12 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
   }, [edition, language]);
 
   const localEditionSlot = edition
-    ? resolveLocalEditionSlot(edition.generated_at, edition.edition_slot)
+    ? resolveLocalEditionSlot(
+        typeof edition.generated_at === "string"
+          ? edition.generated_at
+          : undefined,
+        edition.edition_slot,
+      )
     : editionSlotForDate(new Date());
 
   const serverHeadline =
@@ -482,40 +653,68 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
     serverHeadline ||
     (showEmptyQuietEdition ? t(v2m.momentsQuietHeadline) : t(m.momentsTitle));
 
-  const renderMomentCard = (item: PersonalMomentItem) => (
-    <MomentCardV2
-      collapseSourcesLabel={t(m.proofCollapse)}
-      expertMode={expertMode}
-      feedbackNotice={feedbackNotices.get(item.key)}
-      isDelegating={delegatingKeys.has(item.key)}
-      isFeedbackPending={pendingFeedbackKeys.has(item.key)}
-      isLabEnabled={labs.isEffectiveEnabled}
-      item={item}
-      key={item.key}
-      lifeAlchemyEnabled={lifeAlchemyEnabled}
-      locale={locale}
-      modelName={edition?.model_name}
-      onDelegatePrompt={(target, prompt) =>
-        void handleDelegatePrompt(target, prompt)
-      }
-      onFeedback={(target, action, opts) =>
-        void handleFeedback(target, action, opts)
-      }
-      onPromoteRuleSubmit={(target, action, ruleText) =>
-        void handleFeedback(target, action, {
-          promoteToRule: true,
-          ruleText,
-        })
-      }
-      promoteRuleDraft={promoteRuleDraft}
-      promotingRuleKey={promotingRuleKey}
-      setPromoteRuleDraft={setPromoteRuleDraft}
-      setPromotingRuleKey={setPromotingRuleKey}
-      sourcesOpen={expandedSourceKeys.has(item.key)}
-      tenantId={tenantId}
-      toggleSources={toggleSources}
-    />
-  );
+  const renderMomentCard = (item: PersonalMomentItem) => {
+    const scopedKey = dayScopedMomentKey(selectedDay, item.key);
+    return (
+      <MomentCardV2
+        collapseSourcesLabel={t(m.proofCollapse)}
+        editionDay={selectedDay}
+        expertMode={expertMode}
+        feedbackNotice={feedbackNotices.get(scopedKey)}
+        isDelegating={delegatingKeys.has(scopedKey)}
+        isFeedbackPending={pendingFeedbackKeys.has(scopedKey)}
+        isLabEnabled={labs.isEffectiveEnabled}
+        item={item}
+        key={scopedKey}
+        lifeAlchemyEnabled={lifeAlchemyEnabled}
+        locale={locale}
+        modelName={
+          typeof edition?.model_name === "string"
+            ? edition.model_name
+            : undefined
+        }
+        onCancelPromoteRule={() =>
+          dispatchDayView({ rule: null, type: "set_promoting_rule" })
+        }
+        onDelegatePrompt={(target, prompt) =>
+          void handleDelegatePrompt(target, prompt)
+        }
+        onFeedback={(target, action, opts) =>
+          void handleFeedback(target, action, {
+            ...opts,
+            editionDay: selectedDay,
+          })
+        }
+        onPromoteRuleDraftChange={(draft) =>
+          dispatchDayView({
+            day: selectedDay,
+            draft,
+            key: item.key,
+            type: "update_promoting_draft",
+          })
+        }
+        onPromoteRuleSubmit={(target, action, ruleText, reqDay) =>
+          void handleFeedback(target, action, {
+            editionDay: reqDay,
+            promoteToRule: true,
+            ruleText,
+          })
+        }
+        onStartPromoteRule={(target, draft) =>
+          dispatchDayView({
+            rule: { day: selectedDay, draft, key: target.key },
+            type: "set_promoting_rule",
+          })
+        }
+        promotingRule={promotingRule}
+        sourcesOpen={expandedSourceKeys.has(scopedKey)}
+        tenantId={tenantId}
+        toggleSources={(key) =>
+          toggleSources(dayScopedMomentKey(selectedDay, key))
+        }
+      />
+    );
+  };
 
   return (
     <main
@@ -557,16 +756,20 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                   </span>
                   <span>
                     {formatEditorialDate(
-                      isViewingToday ? edition.generated_at : undefined,
-                      edition.reference_day ?? "",
+                      isViewingToday && typeof edition.generated_at === "string"
+                        ? edition.generated_at
+                        : undefined,
+                      safeScalarString(edition.reference_day),
                       locale,
                     )}
                   </span>
                 </>
               ) : null}
-              {edition && (edition.new_count ?? 0) > 0 ? (
+              {edition && safeNonNegativeCount(edition.new_count) > 0 ? (
                 <StatusPill tone="info">
-                  {t(m.editionNewCount, { count: edition.new_count ?? 0 })}
+                  {t(m.editionNewCount, {
+                    count: safeNonNegativeCount(edition.new_count),
+                  })}
                 </StatusPill>
               ) : null}
             </div>
@@ -577,15 +780,9 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                   aria-label={t(m.editionPreviousDay)}
                   className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   data-voice-readonly=""
-                  onClick={() => {
-                    markSeenSeqRef.current += 1;
-                    refreshSeqRef.current += 1;
-                    markReadInFlightRef.current = false;
-                    refreshInFlightRef.current = false;
-                    setMarkSeenError(null);
-                    setRefreshError(null);
-                    setSelectedDay((current) => shiftDayKey(current, -1));
-                  }}
+                  onClick={() =>
+                    switchSelectedDay(shiftDayKey(selectedDay, -1))
+                  }
                   type="button"
                 >
                   <Icon icon={ArrowLeft01Icon} size={13} />
@@ -594,15 +791,7 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                   <button
                     className="rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     data-voice-readonly=""
-                    onClick={() => {
-                      markSeenSeqRef.current += 1;
-                      refreshSeqRef.current += 1;
-                      markReadInFlightRef.current = false;
-                      refreshInFlightRef.current = false;
-                      setMarkSeenError(null);
-                      setRefreshError(null);
-                      setSelectedDay(todayStr);
-                    }}
+                    onClick={() => switchSelectedDay(todayStr)}
                     type="button"
                   >
                     {t(m.editionToday)}
@@ -614,16 +803,8 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                   data-voice-readonly=""
                   disabled={isViewingToday}
                   onClick={() => {
-                    markSeenSeqRef.current += 1;
-                    refreshSeqRef.current += 1;
-                    markReadInFlightRef.current = false;
-                    refreshInFlightRef.current = false;
-                    setMarkSeenError(null);
-                    setRefreshError(null);
-                    setSelectedDay((current) => {
-                      const next = shiftDayKey(current, 1);
-                      return next > todayStr ? todayStr : next;
-                    });
+                    const next = shiftDayKey(selectedDay, 1);
+                    switchSelectedDay(next > todayStr ? todayStr : next);
                   }}
                   type="button"
                 >
@@ -631,7 +812,9 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                 </button>
               </div>
 
-              {edition && (edition.new_count ?? 0) > 0 && isViewingToday ? (
+              {edition &&
+              safeNonNegativeCount(edition.new_count) > 0 &&
+              isViewingToday ? (
                 <Button
                   className="rounded-lg"
                   data-voice-risk="confirm"
@@ -691,7 +874,9 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                   aria-label={t(m.close)}
                   className="size-6 rounded-md p-0 text-current"
                   data-voice-close=""
-                  onClick={() => setRefreshError(null)}
+                  onClick={() =>
+                    dispatchDayView({ error: null, type: "set_refresh_error" })
+                  }
                   size="compact"
                   tone="ghost"
                   type="button"
@@ -727,7 +912,12 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                   aria-label={t(m.close)}
                   className="size-6 rounded-md p-0 text-current"
                   data-voice-close=""
-                  onClick={() => setMarkSeenError(null)}
+                  onClick={() =>
+                    dispatchDayView({
+                      error: null,
+                      type: "set_mark_seen_error",
+                    })
+                  }
                   size="compact"
                   tone="ghost"
                   type="button"
@@ -795,6 +985,9 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
         {/* One-line Natural Language Curation Bar */}
         <CurationBar
           curation={curationQuery.data}
+          curationReady={
+            curationQuery.isSuccess && curationQuery.data !== undefined
+          }
           isSaving={updateCuration.isPending}
           onSave={handleSaveCuration}
           tenantId={tenantId}
@@ -837,7 +1030,12 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                 aria-label={t(m.close)}
                 className="inline-flex size-6 items-center justify-center rounded-md text-current opacity-70 hover:opacity-100"
                 data-voice-close=""
-                onClick={() => setDelegateBanner(null)}
+                onClick={() =>
+                  dispatchDayView({
+                    banner: null,
+                    type: "set_delegate_banner",
+                  })
+                }
                 type="button"
               >
                 <Icon icon={Cancel01Icon} size={13} />
@@ -885,7 +1083,7 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
               <h2 className="text-sm font-medium text-foreground">
                 {t(v2m.momentsStreamTitle)}
               </h2>
-              {edition && (edition.hidden_count ?? 0) > 0 ? (
+              {edition && safeNonNegativeCount(edition.hidden_count) > 0 ? (
                 <button
                   className="rounded-md border border-border bg-card px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   data-voice-readonly=""
@@ -895,7 +1093,7 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                   {t(
                     includeHidden ? m.hideHiddenMoments : m.showHiddenMoments,
                     {
-                      count: edition.hidden_count ?? 0,
+                      count: safeNonNegativeCount(edition.hidden_count),
                     },
                   )}
                 </button>
@@ -931,16 +1129,18 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
               <Skeleton className="h-36 rounded-xl" />
               <Skeleton className="h-36 rounded-xl" />
             </div>
-          ) : momentsList.length > 0 ? (
+          ) : momentsList.length > 0 || overflowList.length > 0 ? (
             <div className="flex min-w-0 flex-col gap-4">
-              <ol className="flex min-w-0 flex-col gap-3">
-                {momentsList.map(renderMomentCard)}
-              </ol>
+              {momentsList.length > 0 ? (
+                <ol className="flex min-w-0 flex-col gap-3">
+                  {momentsList.map(renderMomentCard)}
+                </ol>
+              ) : null}
 
               <MomentsOverflowSection
                 count={overflowList.length}
                 expanded={overflowExpanded}
-                onToggle={() => setOverflowExpanded((current) => !current)}
+                onToggle={() => dispatchDayView({ type: "toggle_overflow" })}
                 renderItems={() => overflowList.map(renderMomentCard)}
               />
             </div>

@@ -49,6 +49,7 @@ export const personalPulseV2Messages = defineMessages(
 
     // Moments Curation Bar
     curationBarAriaLabel: "Brief preferences and schedule",
+    curationLoadingPlaceholder: "Loading brief preferences…",
     curationFocusPlaceholder: "Tell your assistant what to watch for lately…",
     curationAutoNightlyBadge: "Auto-organized nightly · {time}",
     curationManualBadge: "Manual updates",
@@ -186,7 +187,9 @@ export const personalPulseV2Messages = defineMessages(
       "No follow-up tasks yet. Hand a step to your assistant whenever you're ready.",
     goalLinkedStatusInProgress: "In progress",
     goalLinkedStatusWaitingApproval: "Needs your confirmation",
+    goalLinkedStatusWaiting: "Waiting",
     goalLinkedStatusCompleted: "Done",
+    goalLinkedStatusClosed: "Closed",
     goalLinkedStatusProblem: "Hit a snag",
     goalLinkedStatusOpen: "Queued",
     goalHandToAssistantButton: "Hand to assistant",
@@ -200,13 +203,16 @@ export const personalPulseV2Messages = defineMessages(
     goalRevisionConflictError:
       "This goal changed elsewhere. Refresh to load the latest version, then try again.",
     goalRefreshLatestButton: "Refresh latest",
+    goalDraftStaleRevisionBanner:
+      "This goal was updated elsewhere (Revision #{oldRev} → #{newRev}). Load the latest version before saving so newer edits aren't lost.",
+    goalDraftLoadLatestButton: "Load latest version",
 
     // Goal Advanced Constraints (Collapsed by default)
     goalAdvancedToggle: "Advanced constraints (optional)",
     goalAdvancedLockedTag: "Locked",
     goalAdvancedLockTitle: "Step lock",
     goalAdvancedLockDescription:
-      "Locking prevents agents from editing or loosening your steps and boundaries.",
+      "Locking prevents your assistant from editing or loosening your steps and boundaries.",
     goalAdvancedRevisionLabel: "Revision #{revision}",
     goalAdvancedLockButton: "Lock constraints",
     goalAdvancedUnlockButton: "Unlock constraints",
