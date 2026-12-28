@@ -17,12 +17,20 @@ func ownedByCurrentUser(info os.FileInfo) bool {
 	return ok && uint64(stat.Uid) == uint64(os.Getuid())
 }
 
+func ownedByCurrentUserAtPath(_ string, info os.FileInfo) bool {
+	return ownedByCurrentUser(info)
+}
+
 func singleLinkRegularFile(info os.FileInfo) bool {
 	if info == nil {
 		return false
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	return ok && info.Mode().IsRegular() && stat.Nlink == 1
+}
+
+func singleLinkRegularFileAtPath(_ string, info os.FileInfo) bool {
+	return singleLinkRegularFile(info)
 }
 
 func hasTrustedWritePermissions(path string, info os.FileInfo) bool {

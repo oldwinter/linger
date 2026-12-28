@@ -216,7 +216,7 @@ func installerLockFileBusy(ctx context.Context, path string) bool {
 		}
 		return false
 	}
-	if !parentInfo.IsDir() || !ownedByCurrentUser(parentInfo) || !hasTrustedWritePermissions(parentPath, parentInfo) {
+	if !parentInfo.IsDir() || !ownedByCurrentUserAtPath(parentPath, parentInfo) || !hasTrustedWritePermissions(parentPath, parentInfo) {
 		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "untrusted_parent")
 		return false
 	}
@@ -228,7 +228,7 @@ func installerLockFileBusy(ctx context.Context, path string) bool {
 		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "stat", "error", err)
 		return false
 	}
-	if !singleLinkRegularFile(info) || !ownedByCurrentUser(info) || !hasTrustedLockFilePermissions(parentPath, parentInfo, path, info) {
+	if !singleLinkRegularFileAtPath(path, info) || !ownedByCurrentUserAtPath(path, info) || !hasTrustedLockFilePermissions(parentPath, parentInfo, path, info) {
 		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "untrusted_file")
 		return false
 	}
