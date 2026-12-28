@@ -615,6 +615,7 @@ object WorldRadioPlaybackMachine {
         bus: WorldRadioPlaybackBus.ServiceState,
         activeStreamGeneration: Long,
         pausedGeneration: Long = 0L,
+        effectivelyPaused: Boolean = false,
     ): WorldRadioUiState {
         if (state.ambientPlaying) return state
 
@@ -661,14 +662,12 @@ object WorldRadioPlaybackMachine {
             return state
         }
 
-        val isGenerationPaused = pausedGeneration > 0L && pausedGeneration == activeStreamGeneration
+        val isGenerationPaused = effectivelyPaused ||
+            (pausedGeneration > 0L && pausedGeneration == activeStreamGeneration) ||
+            (bus.explicitPaused && !bus.playWhenReady)
         val mappedStatus = when {
             isGenerationPaused -> WorldRadioPlaybackStatus.PAUSED
             bus.isPlaying -> WorldRadioPlaybackStatus.PLAYING
-            bus.explicitPaused && !bus.playWhenReady &&
-                (bus.playbackState == androidx.media3.common.Player.STATE_BUFFERING ||
-                    bus.playbackState == androidx.media3.common.Player.STATE_READY) ->
-                WorldRadioPlaybackStatus.PAUSED
             bus.playbackState == androidx.media3.common.Player.STATE_BUFFERING && bus.playWhenReady ->
                 WorldRadioPlaybackStatus.BUFFERING
             bus.playbackState == androidx.media3.common.Player.STATE_READY &&

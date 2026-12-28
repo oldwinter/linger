@@ -49,12 +49,15 @@ object WorldRadioPlaybackBus {
         val playWhenReady: Boolean = false,
         val explicitPaused: Boolean = false,
         val playWhenReadySequence: Long = 0L,
+        val lastExplicitPauseSeq: Long = 0L,
         val icyTitle: String = "",
         val stationName: String = "",
         val stationLocation: String = "",
         val lastErrorSeq: Long = 0L,
         val lastErrorGeneration: Long = 0L,
         val lastErrorMessage: String? = null,
+        val lastErrorExplicitPaused: Boolean = false,
+        val lastErrorPlayWhenReadySeq: Long = 0L,
     )
 
     private val _state = MutableStateFlow(ServiceState())
@@ -123,10 +126,13 @@ object WorldRadioPlaybackBus {
                 playWhenReady = false,
                 explicitPaused = false,
                 playWhenReadySequence = 0L,
+                lastExplicitPauseSeq = 0L,
                 stationName = name,
                 stationLocation = location,
                 icyTitle = "",
                 lastErrorMessage = null,
+                lastErrorExplicitPaused = false,
+                lastErrorPlayWhenReadySeq = 0L,
             )
         }
         return nextGen
@@ -144,10 +150,13 @@ object WorldRadioPlaybackBus {
                 playWhenReady = false,
                 explicitPaused = false,
                 playWhenReadySequence = 0L,
+                lastExplicitPauseSeq = 0L,
                 icyTitle = "",
                 stationName = "",
                 stationLocation = "",
                 lastErrorMessage = null,
+                lastErrorExplicitPaused = false,
+                lastErrorPlayWhenReadySeq = 0L,
             )
         }
         return nextGen
@@ -175,12 +184,15 @@ object WorldRadioPlaybackBus {
                 explicitPlayWhenReadyChange && !playWhenReady -> true
                 else -> prev.explicitPaused
             }
-            val playWhenReadyTransitioned = prev.playWhenReady != playWhenReady ||
-                (prev.explicitPaused && (isPlaying || playWhenReady))
-            val nextPlayWhenReadySeq = if (explicitPlayWhenReadyChange || playWhenReadyTransitioned) {
+            val nextPlayWhenReadySeq = if (explicitPlayWhenReadyChange || (prev.explicitPaused && isPlaying)) {
                 prev.playWhenReadySequence + 1L
             } else {
                 prev.playWhenReadySequence
+            }
+            val nextLastExplicitPauseSeq = if (explicitPlayWhenReadyChange && !playWhenReady) {
+                nextPlayWhenReadySeq
+            } else {
+                prev.lastExplicitPauseSeq
             }
             prev.copy(
                 playbackState = playbackState,
@@ -188,6 +200,7 @@ object WorldRadioPlaybackBus {
                 playWhenReady = playWhenReady,
                 explicitPaused = nextExplicitPaused,
                 playWhenReadySequence = nextPlayWhenReadySeq,
+                lastExplicitPauseSeq = nextLastExplicitPauseSeq,
             )
         }
     }
@@ -212,6 +225,8 @@ object WorldRadioPlaybackBus {
                 lastErrorSeq = prev.lastErrorSeq + 1L,
                 lastErrorGeneration = expectedGeneration,
                 lastErrorMessage = message ?: "Stream playback error",
+                lastErrorExplicitPaused = prev.explicitPaused,
+                lastErrorPlayWhenReadySeq = prev.playWhenReadySequence,
             )
         }
     }

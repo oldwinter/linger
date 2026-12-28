@@ -89,6 +89,8 @@ internal class WorldRadioPlaybackCoordinator(
     private var pendingPlayGeneration: Long? = null
     private var pausedGeneration: Long = 0L
     private var pausedAtPlayWhenReadySeq: Long = 0L
+    private var pausedAtPauseAckSeq: Long = 0L
+    private var appPauseAlreadyAcked: Boolean = false
     private var bridgePausedGeneration: Long = 0L
     private var bridgePausedAtPlayWhenReadySeq: Long = 0L
     private var lastObservedErrorSeq: Long = 0L
@@ -101,8 +103,19 @@ internal class WorldRadioPlaybackCoordinator(
     private fun clearPauseTracking() {
         pausedGeneration = 0L
         pausedAtPlayWhenReadySeq = 0L
+        pausedAtPauseAckSeq = 0L
+        appPauseAlreadyAcked = false
         bridgePausedGeneration = 0L
         bridgePausedAtPlayWhenReadySeq = 0L
+    }
+
+    private fun isEffectivelyPausedFor(
+        generation: Long,
+        bus: WorldRadioPlaybackBus.ServiceState,
+    ): Boolean {
+        if (generation <= 0L) return false
+        if (pausedGeneration == generation) return true
+        return bus.streamActive && bus.streamGeneration == generation && bus.explicitPaused && !bus.playWhenReady
     }
 
     /**
@@ -215,13 +228,13 @@ internal class WorldRadioPlaybackCoordinator(
         val mc = cachedController
         if (mc != null && mc.isConnected && activeStreamGeneration > 0L) {
             val currentBus = WorldRadioPlaybackBus.state.value
-            val currentSeq = if (currentBus.streamActive && currentBus.streamGeneration == activeStreamGeneration) {
-                currentBus.playWhenReadySequence
-            } else {
-                0L
+            val matchingBus = currentBus.takeIf {
+                it.streamActive && it.streamGeneration == activeStreamGeneration
             }
             pausedGeneration = activeStreamGeneration
-            pausedAtPlayWhenReadySeq = currentSeq
+            pausedAtPlayWhenReadySeq = matchingBus?.playWhenReadySequence ?: 0L
+            pausedAtPauseAckSeq = matchingBus?.lastExplicitPauseSeq ?: 0L
+            appPauseAlreadyAcked = matchingBus?.explicitPaused == true
             runCatching { mc.pause() }
         } else {
             clearPauseTracking()
@@ -357,18 +370,25 @@ internal class WorldRadioPlaybackCoordinator(
         }
 
         // 2. Resolve generation-bound pause/resume sequence BEFORE evaluating errors or UI status.
-        //    A strictly newer confirmed resume (e.g. lock-screen / notification Play) clears both
-        //    the app pause latch and any prior bridge pause; stale pre-pause snapshots keep latches intact.
+        //    Clear an app pause latch ONLY when the player has acknowledged the pause (either already
+        //    explicitly paused before app pause, or via a newer explicit false ack) AND then observed
+        //    a strictly newer resume; delayed true from the original Play never clears a newer pause.
         val matchingActiveBus = bus.streamActive && expectedGen > 0L && bus.streamGeneration == expectedGen
         val confirmedPauseOnBus = matchingActiveBus && bus.explicitPaused && !bus.playWhenReady
         val confirmedResumeOnBus = matchingActiveBus && bus.playWhenReady && !bus.explicitPaused
 
         if (pausedGeneration > 0L && pausedGeneration == expectedGen && matchingActiveBus) {
-            if (confirmedResumeOnBus && bus.playWhenReadySequence > pausedAtPlayWhenReadySeq) {
+            val appPauseClearedByNewerResume = confirmedResumeOnBus && if (appPauseAlreadyAcked) {
+                bus.playWhenReadySequence > pausedAtPlayWhenReadySeq
+            } else {
+                bus.lastExplicitPauseSeq > pausedAtPauseAckSeq &&
+                    bus.playWhenReadySequence > bus.lastExplicitPauseSeq
+            }
+            if (appPauseClearedByNewerResume) {
                 pausedGeneration = 0L
                 pausedAtPlayWhenReadySeq = 0L
-            } else if (confirmedPauseOnBus && bus.playWhenReadySequence > pausedAtPlayWhenReadySeq) {
-                pausedAtPlayWhenReadySeq = bus.playWhenReadySequence
+                pausedAtPauseAckSeq = 0L
+                appPauseAlreadyAcked = false
             }
         }
         if (bridgePausedGeneration > 0L && bridgePausedGeneration == expectedGen && matchingActiveBus) {
@@ -384,22 +404,30 @@ internal class WorldRadioPlaybackCoordinator(
 
         val appPauseLatchActive = pausedGeneration > 0L && pausedGeneration == expectedGen
         val bridgePauseActive = bridgePausedGeneration > 0L && bridgePausedGeneration == expectedGen
+        val effectivelyPaused = appPauseLatchActive || (matchingActiveBus && bus.explicitPaused)
         val curState = stateFlow.value
         val resumeSupersededUiPause = confirmedResumeOnBus && !appPauseLatchActive && !bridgePauseActive
-        val streamEffectivelyPaused = appPauseLatchActive ||
+        val streamEffectivelyPaused = effectivelyPaused ||
             bridgePauseActive ||
-            bus.explicitPaused ||
             (curState.playbackStatus == WorldRadioPlaybackStatus.PAUSED && !resumeSupersededUiPause)
 
         // 3. Evaluate unseen error sequence for the active, non-paused stream BEFORE provisional
         //    reconnect IDLE or stale UI PAUSED can hide a conflated resume + error.
+        //    Errors recorded while explicitly paused or superseded by a newer confirmed resume are
+        //    consumed without skipping so we fall through to reduce the current bus snapshot.
         val hasNewError = bus.lastErrorSeq > lastObservedErrorSeq
         if (hasNewError) {
             lastObservedErrorSeq = bus.lastErrorSeq
         }
 
+        val errorOccurredWhilePaused = bus.lastErrorExplicitPaused
+        val errorSupersededByNewerResume = confirmedResumeOnBus &&
+            bus.playWhenReadySequence > bus.lastErrorPlayWhenReadySeq
+
         val allowsFailureRecovery = !curState.ambientPlaying &&
             !streamEffectivelyPaused &&
+            !errorOccurredWhilePaused &&
+            !errorSupersededByNewerResume &&
             curState.playbackStatus != WorldRadioPlaybackStatus.ERROR &&
             (curState.playbackStatus != WorldRadioPlaybackStatus.IDLE || matchingActiveBus)
 
@@ -415,7 +443,8 @@ internal class WorldRadioPlaybackCoordinator(
             return
         }
 
-        // 4. Apply bus snapshot atomically, honoring cleared/active pausedGeneration and explicit pause.
+        // 4. Apply bus snapshot atomically, passing unified effectivelyPaused so confirmed
+        //    bridge/notification pauses also reduce STATE_IDLE/PLAYING to PAUSED cleanly.
         var previousStatus = WorldRadioPlaybackStatus.IDLE
         val committed = stateFlow.updateAndGet { cur ->
             previousStatus = cur.playbackStatus
@@ -424,6 +453,7 @@ internal class WorldRadioPlaybackCoordinator(
                 bus = bus,
                 activeStreamGeneration = expectedGen,
                 pausedGeneration = pausedGeneration,
+                effectivelyPaused = effectivelyPaused,
             )
         }
         when (committed.playbackStatus) {
@@ -436,8 +466,7 @@ internal class WorldRadioPlaybackCoordinator(
             WorldRadioPlaybackStatus.BUFFERING -> {
                 if (previousStatus != WorldRadioPlaybackStatus.BUFFERING &&
                     expectedGen > 0L &&
-                    !appPauseLatchActive &&
-                    !bus.explicitPaused
+                    !effectivelyPaused
                 ) {
                     committed.currentStation?.let { station ->
                         onScheduleWatchdog(station, expectedGen)
@@ -465,7 +494,7 @@ internal class WorldRadioPlaybackCoordinator(
         }
 
         if (released || activeStreamGeneration != expectedGeneration) return
-        if (pausedGeneration > 0L && pausedGeneration == expectedGeneration) return
+        if (isEffectivelyPausedFor(expectedGeneration, WorldRadioPlaybackBus.state.value)) return
         val st = stateFlow.value
         if (st.playbackStatus == WorldRadioPlaybackStatus.BUFFERING &&
             st.currentStation?.stationUuid == station.stationUuid
@@ -476,7 +505,7 @@ internal class WorldRadioPlaybackCoordinator(
 
     fun handleActiveStreamFailure(expectedGeneration: Long) {
         if (released || expectedGeneration <= 0L || expectedGeneration != activeStreamGeneration) return
-        if (pausedGeneration > 0L && pausedGeneration == expectedGeneration) return
+        if (isEffectivelyPausedFor(expectedGeneration, WorldRadioPlaybackBus.state.value)) return
         onCancelWatchdog()
         val st = stateFlow.value
         if (st.ambientPlaying) return
