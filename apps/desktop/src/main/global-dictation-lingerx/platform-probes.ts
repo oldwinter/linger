@@ -48,6 +48,7 @@ export type GlobalDictationFocusStatus =
 export interface GlobalDictationFocusProbeResult {
   readonly status: GlobalDictationFocusStatus;
   readonly isSecureInput: boolean;
+  readonly editable?: boolean;
   readonly appName?: string;
   readonly role?: string;
   readonly detail?: string;
@@ -223,6 +224,7 @@ function windowsProbeError(detail: string): GlobalDictationFocusProbeResult {
   return {
     status: "probe_error",
     isSecureInput: true,
+    editable: false,
     detail,
   };
 }
@@ -352,19 +354,11 @@ export function parseWindowsFocusProbeOutput(
       typeof candidate !== "object" ||
       Array.isArray(candidate)
     ) {
-      return {
-        status: "probe_error",
-        isSecureInput: true,
-        detail: "Unexpected Windows UIA probe payload.",
-      };
+      return windowsProbeError("Unexpected Windows UIA probe payload.");
     }
     parsed = candidate as Record<string, unknown>;
   } catch {
-    return {
-      status: "probe_error",
-      isSecureInput: true,
-      detail: "Failed to parse Windows UIA focus probe output.",
-    };
+    return windowsProbeError("Failed to parse Windows UIA focus probe output.");
   }
 
   const appName =
@@ -380,6 +374,7 @@ export function parseWindowsFocusProbeOutput(
     return {
       status: "secure_field",
       isSecureInput: true,
+      editable: false,
       ...(appName ? { appName } : {}),
       ...(role ? { role } : {}),
       detail: "Focused Windows control is a password field.",
@@ -387,40 +382,27 @@ export function parseWindowsFocusProbeOutput(
   }
 
   if (parsed.isPassword !== false) {
-    return {
-      status: "probe_error",
-      isSecureInput: true,
-      detail: "Ambiguous Windows UIA password-field state.",
-    };
+    return windowsProbeError("Ambiguous Windows UIA password-field state.");
   }
 
   if (typeof parsed.hasFocus !== "boolean") {
-    return {
-      status: "probe_error",
-      isSecureInput: true,
-      detail: "Ambiguous Windows UIA focus state.",
-    };
+    return windowsProbeError("Ambiguous Windows UIA focus state.");
   }
 
   if (typeof parsed.editable !== "boolean") {
-    return {
-      status: "probe_error",
-      isSecureInput: true,
-      detail: "Ambiguous Windows UIA editable state.",
-    };
+    return windowsProbeError("Ambiguous Windows UIA editable state.");
   }
 
   if (!parsed.hasFocus) {
     if (parsed.editable) {
-      return {
-        status: "probe_error",
-        isSecureInput: true,
-        detail: "Contradictory Windows UIA focus and editable state.",
-      };
+      return windowsProbeError(
+        "Contradictory Windows UIA focus and editable state.",
+      );
     }
     return {
       status: "no_focus",
       isSecureInput: false,
+      editable: false,
       detail: "No focused Windows control.",
     };
   }
@@ -429,6 +411,7 @@ export function parseWindowsFocusProbeOutput(
     return {
       status: "not_editable",
       isSecureInput: false,
+      editable: false,
       ...(appName ? { appName } : {}),
       ...(role ? { role } : {}),
       detail: "Focused Windows element is not editable.",
@@ -438,6 +421,7 @@ export function parseWindowsFocusProbeOutput(
   return {
     status: "editable",
     isSecureInput: false,
+    editable: true,
     ...(appName ? { appName } : {}),
     ...(role ? { role } : {}),
   };
@@ -1719,11 +1703,9 @@ export function createDefaultPlatformProbe(
             );
             return parseWindowsFocusProbeOutput(stdout);
           } catch {
-            return {
-              status: "probe_error",
-              isSecureInput: true,
-              detail: "Windows UI Automation secure field check failed closed.",
-            };
+            return windowsProbeError(
+              "Windows UI Automation secure field check failed closed.",
+            );
           }
         },
         dispose() {

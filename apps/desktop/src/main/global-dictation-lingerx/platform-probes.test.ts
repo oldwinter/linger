@@ -686,6 +686,7 @@ describe("Windows PowerShell UTF-8 encoding, BOM handling, and timeout budgets",
     ).toEqual({
       status: "editable",
       isSecureInput: false,
+      editable: true,
       role: "ControlType.Edit",
       appName: CJK_APP_SUB2API,
     });
@@ -704,6 +705,7 @@ describe("Windows PowerShell UTF-8 encoding, BOM handling, and timeout budgets",
     ).toEqual({
       status: "editable",
       isSecureInput: false,
+      editable: true,
       role: "ControlType.Edit",
       appName: CJK_APP_API_KEY,
     });
@@ -716,6 +718,7 @@ describe("Windows PowerShell UTF-8 encoding, BOM handling, and timeout budgets",
     expect(parseWindowsFocusProbeOutput(escapedJson)).toEqual({
       status: "editable",
       isSecureInput: false,
+      editable: true,
       role: "ControlType.Document",
       appName: CJK_APP_SUB2API,
     });
@@ -818,6 +821,7 @@ describe("Windows PowerShell UTF-8 encoding, BOM handling, and timeout budgets",
     expect(await p1).toEqual({
       status: "editable",
       isSecureInput: false,
+      editable: true,
       role: "ControlType.Edit",
       appName: CJK_APP_SUB2API,
     });
@@ -827,6 +831,7 @@ describe("Windows PowerShell UTF-8 encoding, BOM handling, and timeout budgets",
     expect(await p2).toEqual({
       status: "editable",
       isSecureInput: false,
+      editable: true,
       role: "ControlType.Edit",
       appName: CJK_APP_API_KEY,
     });
@@ -837,6 +842,7 @@ describe("Windows PowerShell UTF-8 encoding, BOM handling, and timeout budgets",
     expect(await p3).toMatchObject({
       status: "probe_error",
       isSecureInput: true,
+      editable: false,
     });
     expect(winProbeTimeouts).toEqual([
       WINDOWS_PROBE_COLD_TIMEOUT_MS,
@@ -954,6 +960,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await coldPromise).toEqual({
         status: "editable",
         isSecureInput: false,
+        editable: true,
         role: "ControlType.Edit",
         appName: CJK_APP_SUB2API,
       });
@@ -975,6 +982,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await warmPromise).toEqual({
         status: "editable",
         isSecureInput: false,
+        editable: true,
         role: "ControlType.Edit",
         appName: CJK_APP_API_KEY,
       });
@@ -1015,6 +1023,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await p2033).toEqual({
         status: "editable",
         isSecureInput: false,
+        editable: true,
         role: "ControlType.Edit",
         appName: CJK_APP_SUB2API,
       });
@@ -1111,6 +1120,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await probe.probeFocusTarget()).toMatchObject({
         status: "secure_field",
         isSecureInput: true,
+        editable: false,
         appName: "Sign In",
       });
       expect(workers).toHaveLength(2);
@@ -1122,6 +1132,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await warmHang).toMatchObject({
         status: "probe_error",
         isSecureInput: true,
+        editable: false,
       });
       expect(workers[1]!.killSpy).toHaveBeenCalledTimes(1);
 
@@ -1129,6 +1140,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await probe.probeFocusTarget()).toMatchObject({
         status: "probe_error",
         isSecureInput: true,
+        editable: false,
       });
       expect(workers[2]!.killSpy).toHaveBeenCalledTimes(1);
 
@@ -1136,6 +1148,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await probe.probeFocusTarget()).toMatchObject({
         status: "probe_error",
         isSecureInput: true,
+        editable: false,
       });
       expect(workers[3]!.killSpy).toHaveBeenCalledTimes(1);
 
@@ -1143,6 +1156,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await probe.probeFocusTarget()).toEqual({
         status: "editable",
         isSecureInput: false,
+        editable: true,
         appName: "Notepad",
       });
       expect(workers).toHaveLength(5);
@@ -1198,6 +1212,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await probe.probeFocusTarget()).toEqual({
         status: "editable",
         isSecureInput: false,
+        editable: true,
         appName: "FirstApp",
       });
       expect(workers[0]!.killSpy).toHaveBeenCalledTimes(1);
@@ -1206,6 +1221,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await probe.probeFocusTarget()).toEqual({
         status: "editable",
         isSecureInput: false,
+        editable: true,
         appName: "CleanWorkerApp",
       });
       expect(workers).toHaveLength(2);
@@ -1641,6 +1657,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await first).toEqual({
         status: "editable",
         isSecureInput: false,
+        editable: true,
         appName: "Notes",
       });
 
@@ -1648,6 +1665,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(secondResult).toMatchObject({
         status: "probe_error",
         isSecureInput: true,
+        editable: false,
       });
       expect(secondResult.appName).toBeUndefined();
       expect(workers[0]!.child.killed).toBe(true);
@@ -1657,6 +1675,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await probe.probeFocusTarget()).toMatchObject({
         status: "probe_error",
         isSecureInput: true,
+        editable: false,
       });
       expect(workers[1]!.child.killed).toBe(true);
       expect(workers[1]!.stdin.writable).toBe(false);
@@ -1665,6 +1684,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await probe.probeFocusTarget()).toEqual({
         status: "editable",
         isSecureInput: false,
+        editable: true,
         appName: "RecoveredAfterIdFault",
       });
     } finally {
@@ -1693,6 +1713,15 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       ).toMatchObject({
         status: "probe_error",
         isSecureInput: true,
+        editable: false,
+      });
+    }
+
+    for (const rawMalformed of ["{broken", "null", "[]"]) {
+      expect(parseWindowsFocusProbeOutput(rawMalformed)).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+        editable: false,
       });
     }
 
@@ -1711,15 +1740,27 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       parseWindowsFocusProbeOutput(
         JSON.stringify({ hasFocus: false, isPassword: false, editable: false }),
       ),
-    ).toMatchObject({ status: "no_focus", isSecureInput: false });
+    ).toMatchObject({
+      status: "no_focus",
+      isSecureInput: false,
+      editable: false,
+    });
     expect(
       parseWindowsFocusProbeOutput(
         JSON.stringify({ hasFocus: true, isPassword: false, editable: false }),
       ),
-    ).toMatchObject({ status: "not_editable", isSecureInput: false });
+    ).toMatchObject({
+      status: "not_editable",
+      isSecureInput: false,
+      editable: false,
+    });
     expect(
       parseWindowsFocusProbeOutput(JSON.stringify({ isPassword: true })),
-    ).toMatchObject({ status: "secure_field", isSecureInput: true });
+    ).toMatchObject({
+      status: "secure_field",
+      isSecureInput: true,
+      editable: false,
+    });
 
     // Worker shape-fault mode: missing hasFocus, missing editable with
     // hasFocus=false, and contradictory hasFocus=false with editable=true must
@@ -1806,6 +1847,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await probe.probeFocusTarget()).toMatchObject({
         status: "probe_error",
         isSecureInput: true,
+        editable: false,
       });
       expect(workers[0]!.child.killed).toBe(true);
       expect(workers[0]!.stdin.writable).toBe(false);
@@ -1814,6 +1856,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await probe.probeFocusTarget()).toMatchObject({
         status: "probe_error",
         isSecureInput: true,
+        editable: false,
       });
       expect(workers[1]!.child.killed).toBe(true);
       expect(workers[1]!.stdin.writable).toBe(false);
@@ -1823,6 +1866,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await probe.probeFocusTarget()).toMatchObject({
         status: "probe_error",
         isSecureInput: true,
+        editable: false,
       });
       expect(workers[2]!.child.killed).toBe(true);
       expect(workers[2]!.stdin.writable).toBe(false);
@@ -1832,6 +1876,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await probe.probeFocusTarget()).toMatchObject({
         status: "no_focus",
         isSecureInput: false,
+        editable: false,
       });
       expect(workers).toHaveLength(4);
       expect(workers[3]!.child.killed).toBe(false);
@@ -1840,6 +1885,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(await probe.probeFocusTarget()).toEqual({
         status: "editable",
         isSecureInput: false,
+        editable: true,
         appName: "ShapeRecovered",
       });
       expect(workers).toHaveLength(4);
@@ -1896,6 +1942,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
         expect(await probe.probeFocusTarget()).toEqual({
           status: "editable",
           isSecureInput: false,
+          editable: true,
           appName: `Recovered-${streamName}`,
         });
         expect(workers).toHaveLength(2);
