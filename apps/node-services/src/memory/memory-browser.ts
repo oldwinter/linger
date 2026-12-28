@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import path from "node:path";
 
 import type { components } from "@linger/wire-contracts/node-services-internal/types";
@@ -138,7 +139,7 @@ async function collectMemoryFiles(
         absolutePath,
         title: parsed.title,
         summary: parsed.summary,
-        updatedAt: stat.mtime.toISOString(),
+        updatedAt: roundedMtimeIso(stat),
         ...(date ? { date } : {}),
       });
     }
@@ -148,6 +149,13 @@ async function collectMemoryFiles(
       right.updatedAt.localeCompare(left.updatedAt) ||
       left.relativePath.localeCompare(right.relativePath),
   );
+}
+
+function roundedMtimeIso(stat: BigIntStats): string {
+  const ns = stat.mtimeNs;
+  const ms =
+    ns >= 0n ? (ns + 500_000n) / 1_000_000n : -((-ns + 499_999n) / 1_000_000n);
+  return new Date(Number(ms)).toISOString();
 }
 
 function classifyPath(relativePath: string): MemoryEntryKind | undefined {

@@ -316,6 +316,8 @@ function isWindowsShortName(name: string): boolean {
   return /^[^\\/:*?"<>|]+~\d+$/u.test(stem);
 }
 
+const MAX_TRANSIENT_UNLINK_ATTEMPTS = 16;
+
 async function verifyCanonicalEntry(
   candidate: string,
   expectedKind: "directory" | "file",
@@ -332,77 +334,99 @@ async function verifyCanonicalEntry(
   // Resolve first so trailing slashes cannot follow a symlink during lstat on POSIX.
   const resolved = path.resolve(candidate);
   assertNoAlternateDataStream(resolved, errorMessage);
-  const metadata = await fs.lstat(resolved, { bigint: true });
   const matchesKind = (stat: BigIntStats) =>
     expectedKind === "directory" ? stat.isDirectory() : stat.isFile();
-  if (!matchesKind(metadata) || metadata.isSymbolicLink()) {
-    throw new UnsafeDirectoryError(errorMessage);
-  }
-  if (expectedKind === "file") {
-    assertSingleLinkRegularFile(metadata, errorMessage);
-  }
-  try {
-    // Some Windows reparse points report isSymbolicLink=false.
-    await fs.readlink(resolved);
-    throw new UnsafeDirectoryError(errorMessage);
-  } catch (error) {
-    if (!isNonLinkReadlinkError(error)) throw error;
-  }
-  const canonicalParent =
-    knownCanonicalParent ?? (await fs.realpath(path.dirname(resolved)));
-  assertNoAlternateDataStream(canonicalParent, errorMessage);
-  const canonical = await fs.realpath(resolved);
-  assertNoAlternateDataStream(canonical, errorMessage);
-  // Compare the target entry's canonical parent, file identity, and entry name.
-  // Ancestor symlinks, platform aliases such as macOS /var, and Windows 8.3
-  // short names for the same inode are allowed; sibling reparse points are not.
-  if (
-    comparablePath(path.resolve(path.dirname(canonical))) !==
-    comparablePath(path.resolve(canonicalParent))
-  ) {
-    throw new UnsafeDirectoryError(errorMessage);
-  }
-  const canonicalMetadata = await fs.lstat(canonical, { bigint: true });
-  if (!matchesKind(canonicalMetadata) || canonicalMetadata.isSymbolicLink()) {
-    throw new UnsafeDirectoryError(errorMessage);
-  }
-  if (expectedKind === "file") {
-    assertSingleLinkRegularFile(canonicalMetadata, errorMessage);
-  }
-  const metaHasId = hasFileIdentity(metadata);
-  const canonicalHasId = hasFileIdentity(canonicalMetadata);
-  if (
-    metaHasId !== canonicalHasId ||
-    (metaHasId &&
+  for (let attempt = 1; ; attempt += 1) {
+    const metadata = await fs.lstat(resolved, { bigint: true });
+    if (!matchesKind(metadata) || metadata.isSymbolicLink()) {
+      throw new UnsafeDirectoryError(errorMessage);
+    }
+    if (expectedKind === "file") {
+      if (
+        typeof metadata.nlink === "bigint" &&
+        metadata.nlink === 0n &&
+        attempt < MAX_TRANSIENT_UNLINK_ATTEMPTS
+      ) {
+        if (attempt >= 4) await sleep(1);
+        continue;
+      }
+      assertSingleLinkRegularFile(metadata, errorMessage);
+    }
+    try {
+      // Some Windows reparse points report isSymbolicLink=false.
+      await fs.readlink(resolved);
+      throw new UnsafeDirectoryError(errorMessage);
+    } catch (error) {
+      if (!isNonLinkReadlinkError(error)) throw error;
+    }
+    const canonicalParent =
+      knownCanonicalParent ?? (await fs.realpath(path.dirname(resolved)));
+    assertNoAlternateDataStream(canonicalParent, errorMessage);
+    const canonical = await fs.realpath(resolved);
+    assertNoAlternateDataStream(canonical, errorMessage);
+    // Compare the target entry's canonical parent, file identity, and entry name.
+    // Ancestor symlinks, platform aliases such as macOS /var, and Windows 8.3
+    // short names for the same inode are allowed; sibling reparse points are not.
+    if (
+      comparablePath(path.resolve(path.dirname(canonical))) !==
+      comparablePath(path.resolve(canonicalParent))
+    ) {
+      throw new UnsafeDirectoryError(errorMessage);
+    }
+    const canonicalMetadata = await fs.lstat(canonical, { bigint: true });
+    if (!matchesKind(canonicalMetadata) || canonicalMetadata.isSymbolicLink()) {
+      throw new UnsafeDirectoryError(errorMessage);
+    }
+    if (expectedKind === "file") {
+      if (
+        typeof canonicalMetadata.nlink === "bigint" &&
+        canonicalMetadata.nlink === 0n &&
+        attempt < MAX_TRANSIENT_UNLINK_ATTEMPTS
+      ) {
+        if (attempt >= 4) await sleep(1);
+        continue;
+      }
+      assertSingleLinkRegularFile(canonicalMetadata, errorMessage);
+    }
+    if (
+      typeof metadata.dev !== "bigint" ||
+      typeof metadata.ino !== "bigint" ||
+      typeof canonicalMetadata.dev !== "bigint" ||
+      typeof canonicalMetadata.ino !== "bigint" ||
+      metadata.dev !== canonicalMetadata.dev ||
+      metadata.ino !== canonicalMetadata.ino
+    ) {
+      throw new UnsafeDirectoryError(errorMessage);
+    }
+    const metaHasId = hasFileIdentity(metadata);
+    const canonicalHasId = hasFileIdentity(canonicalMetadata);
+    if (metaHasId !== canonicalHasId) {
+      throw new UnsafeDirectoryError(errorMessage);
+    }
+    const sameFileIdentity =
+      metaHasId &&
       canonicalHasId &&
-      (metadata.dev !== canonicalMetadata.dev ||
-        metadata.ino !== canonicalMetadata.ino))
-  ) {
-    throw new UnsafeDirectoryError(errorMessage);
+      metadata.dev === canonicalMetadata.dev &&
+      metadata.ino === canonicalMetadata.ino;
+    const resolvedName = path.basename(resolved);
+    const canonicalName = path.basename(canonical);
+    const allowShortName =
+      process.platform === "win32" &&
+      sameFileIdentity &&
+      isWindowsShortName(resolvedName);
+    const allowDarwinCaseFold =
+      process.platform === "darwin" &&
+      sameFileIdentity &&
+      canonicalName.toLowerCase() === resolvedName.toLowerCase();
+    if (
+      !allowShortName &&
+      !allowDarwinCaseFold &&
+      comparablePath(canonicalName) !== comparablePath(resolvedName)
+    ) {
+      throw new UnsafeDirectoryError(errorMessage);
+    }
+    return { path: canonical, stat: metadata };
   }
-  const sameFileIdentity =
-    metaHasId &&
-    canonicalHasId &&
-    metadata.dev === canonicalMetadata.dev &&
-    metadata.ino === canonicalMetadata.ino;
-  const resolvedName = path.basename(resolved);
-  const canonicalName = path.basename(canonical);
-  const allowShortName =
-    process.platform === "win32" &&
-    sameFileIdentity &&
-    isWindowsShortName(resolvedName);
-  const allowDarwinCaseFold =
-    process.platform === "darwin" &&
-    sameFileIdentity &&
-    canonicalName.toLowerCase() === resolvedName.toLowerCase();
-  if (
-    !allowShortName &&
-    !allowDarwinCaseFold &&
-    comparablePath(canonicalName) !== comparablePath(resolvedName)
-  ) {
-    throw new UnsafeDirectoryError(errorMessage);
-  }
-  return { path: canonical, stat: metadata };
 }
 
 /** Resolve a directory only when the entry itself is real and stays in its canonical parent. */

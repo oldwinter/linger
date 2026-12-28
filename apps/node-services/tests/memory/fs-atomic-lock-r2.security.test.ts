@@ -167,14 +167,17 @@ describe("Memory R2 atomic temp-file and lock hardening (#2982)", () => {
         }
         expect(await listTmpEntries(memoryRoot)).toEqual([]);
 
-        // 3. Temp file inode swapped during transient EACCES retry -> fails closed before 2nd rename.
+        // 3. Temp file inode swapped during transient EACCES retry -> fails closed before 2nd rename
+        // and identity-checked cleanup refuses to unlink the foreign swapped inode.
         const tempSwapTarget = path.join(memoryRoot, "temp-swap-race.json");
         let renameCalls3 = 0;
+        let swappedTmpPath: string | undefined;
         const renameSpy3 = vi
           .spyOn(fs, "rename")
           .mockImplementation(async (from) => {
             renameCalls3 += 1;
             const tmpPath = String(from);
+            swappedTmpPath = tmpPath;
             await fs.unlink(tmpPath);
             await fs.writeFile(tmpPath, '{"swapped":true}\n', "utf8");
             throw Object.assign(new Error("access"), { code: "EACCES" });
@@ -187,6 +190,11 @@ describe("Memory R2 atomic temp-file and lock hardening (#2982)", () => {
         } finally {
           renameSpy3.mockRestore();
         }
+        expect(swappedTmpPath).toBeDefined();
+        expect(await fs.readFile(swappedTmpPath!, "utf8")).toBe(
+          '{"swapped":true}\n',
+        );
+        await fs.unlink(swappedTmpPath!);
         expect(await listTmpEntries(memoryRoot)).toEqual([]);
 
         // 4. markMemoryChanged also re-verifies on retry and recovers on clean transient EBUSY.
@@ -281,7 +289,7 @@ describe("Memory R2 atomic temp-file and lock hardening (#2982)", () => {
       }
     });
 
-    it("fails closed immediately with zero retries if a non-directory or dangling symlink .lock is planted mid-race", async () => {
+    it("fails closed immediately with zero retries if a non-directory .lock is planted mid-race", async () => {
       const targetDir = path.join(memoryRoot, "mid-race-lock");
       await fs.mkdir(targetDir, { recursive: true });
       const canonicalTarget = await fs.realpath(targetDir);
@@ -310,28 +318,7 @@ describe("Memory R2 atomic temp-file and lock hardening (#2982)", () => {
       expect(await fs.readFile(lockPath, "utf8")).toBe("mid-race-file\n");
       await fs.unlink(lockPath);
 
-      // 2. Dangling symlink planted mid-race right before lockfile.lock executes mkdir.
-      let symLockCalls = 0;
-      const symLockSpy = vi
-        .spyOn(lockfile, "lock")
-        .mockImplementation(async (file, opts) => {
-          symLockCalls += 1;
-          await fs.symlink(path.join(outsideDir, "dangling-target"), lockPath);
-          return realLock(file, opts);
-        });
-      const t1 = performance.now();
-      try {
-        await expect(
-          withDirectoryLock(targetDir, async () => "never"),
-        ).rejects.toBeInstanceOf(UnsafeDirectoryError);
-      } finally {
-        symLockSpy.mockRestore();
-      }
-      expect(performance.now() - t1).toBeLessThan(500);
-      expect(symLockCalls).toBe(1);
-      await fs.unlink(lockPath);
-
-      // 3. Genuine directory lock replaced by a regular file after ELOCKED fails closed immediately without sleeping.
+      // 2. Genuine directory lock replaced by a regular file after ELOCKED fails closed immediately without sleeping.
       await fs.mkdir(lockPath);
       let replacedCalls = 0;
       const replaceSpy = vi
@@ -356,6 +343,55 @@ describe("Memory R2 atomic temp-file and lock hardening (#2982)", () => {
       }
       expect(performance.now() - t2).toBeLessThan(500);
       expect(replacedCalls).toBe(1);
+      await fs.unlink(lockPath);
+    });
+
+    it("fails closed immediately with zero retries if a dangling symlink .lock is planted mid-race", async (ctx) => {
+      const targetDir = path.join(memoryRoot, "mid-race-symlink-lock");
+      await fs.mkdir(targetDir, { recursive: true });
+      const canonicalTarget = await fs.realpath(targetDir);
+      const lockPath = `${canonicalTarget}.lock`;
+
+      // Probe file-symlink privileges so unprivileged Windows skips gracefully.
+      const probePath = path.join(memoryRoot, "symlink-probe");
+      if (
+        !(await trySymlinkFile(
+          path.join(outsideDir, "probe-target"),
+          probePath,
+        ))
+      ) {
+        ctx.skip();
+        return;
+      }
+      await fs.unlink(probePath);
+
+      const realLock = lockfile.lock.bind(lockfile);
+      let symLockCalls = 0;
+      const symLockSpy = vi
+        .spyOn(lockfile, "lock")
+        .mockImplementation(async (file, opts) => {
+          symLockCalls += 1;
+          const created = await trySymlinkFile(
+            path.join(outsideDir, "dangling-target"),
+            lockPath,
+          );
+          if (!created) {
+            throw Object.assign(new Error("symlink privilege unavailable"), {
+              code: "EPERM",
+            });
+          }
+          return realLock(file, opts);
+        });
+      const t1 = performance.now();
+      try {
+        await expect(
+          withDirectoryLock(targetDir, async () => "never"),
+        ).rejects.toBeInstanceOf(UnsafeDirectoryError);
+      } finally {
+        symLockSpy.mockRestore();
+      }
+      expect(performance.now() - t1).toBeLessThan(500);
+      expect(symLockCalls).toBe(1);
       await fs.unlink(lockPath);
     });
 

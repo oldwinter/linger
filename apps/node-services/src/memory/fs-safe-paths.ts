@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
-import { isNodeError } from "@linger/service-kit";
+import { isNodeError, sleep } from "@linger/service-kit";
 import {
   activeDirectoryLockScope,
   assertNoAlternateDataStream,
@@ -34,7 +34,7 @@ export const UNSAFE_MEMORY_OUTPUT_MESSAGE = "Unsafe Memory output path";
 export const UNSAFE_MEMORY_READ_MESSAGE = "Unsafe Memory file path";
 
 const READ_CHUNK_SIZE = 64 * 1024;
-const MAX_CONCURRENT_REPLACE_ATTEMPTS = 16;
+const MAX_CONCURRENT_REPLACE_ATTEMPTS = 32;
 
 export interface ReadJsonFileOptions {
   readonly rootDir?: string;
@@ -59,7 +59,7 @@ export interface SafeReadResult {
   readonly stat: BigIntStats;
 }
 
-function createErrnoUnsafeError(
+export function createErrnoUnsafeError(
   message: string,
   code: string,
 ): NodeJS.ErrnoException {
@@ -164,8 +164,11 @@ export async function resolveSafeParentWithinRoot(
   if (!parts && !resolvedRootParent) {
     try {
       resolvedRootParent = await fs.realpath(rootDir);
-    } catch {
-      throw new UnsafeDirectoryError(message);
+    } catch (error) {
+      if (isNodeError(error, "ENOENT") || isNodeError(error, "ENOTDIR")) {
+        throw new UnsafeDirectoryError(message);
+      }
+      throw error;
     }
     assertNoAlternateDataStream(resolvedRootParent, message);
     parts = splitRelativeParts(resolvedRootParent, filePath);
@@ -222,8 +225,11 @@ export async function resolveSafeDirectoryWithinRoot(
     if (!rootParent) {
       try {
         rootParent = await fs.realpath(rootDir);
-      } catch {
-        throw new UnsafeDirectoryError(message);
+      } catch (error) {
+        if (isNodeError(error, "ENOENT") || isNodeError(error, "ENOTDIR")) {
+          throw new UnsafeDirectoryError(message);
+        }
+        throw error;
       }
       assertNoAlternateDataStream(rootParent, message);
     }
@@ -365,75 +371,93 @@ export async function verifyLeafTargetForWrite(
     throw new UnsafeDirectoryError(message);
   }
   const leaf = path.join(canonicalDir, leafName);
-  let linkStat: BigIntStats;
-  try {
-    linkStat = await fs.lstat(leaf, { bigint: true });
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) {
-      return leaf;
+  for (let attempt = 1; ; attempt += 1) {
+    let linkStat: BigIntStats;
+    try {
+      linkStat = await fs.lstat(leaf, { bigint: true });
+    } catch (error) {
+      if (isNodeError(error, "ENOENT")) {
+        return leaf;
+      }
+      throw error;
     }
-    throw error;
-  }
-  if (linkStat.isSymbolicLink()) {
-    throw new UnsafeDirectoryError(message);
-  }
-  if (linkStat.isDirectory()) {
-    throw createErrnoUnsafeError(`${message}: path is a directory`, "EISDIR");
-  }
-  if (!linkStat.isFile()) {
-    throw new UnsafeDirectoryError(`${message}: not a regular file`);
-  }
-  assertSingleLinkRegularFile(linkStat, message);
-  try {
-    // Some Windows reparse points report isSymbolicLink=false.
-    await fs.readlink(leaf);
-    throw new UnsafeDirectoryError(message);
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) {
-      return leaf;
+    if (linkStat.isSymbolicLink()) {
+      throw new UnsafeDirectoryError(message);
     }
-    if (!isNonLinkReadlinkError(error)) throw error;
-  }
-  let canonicalLeaf: string;
-  try {
-    canonicalLeaf = await fs.realpath(leaf);
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) {
-      return leaf;
+    if (linkStat.isDirectory()) {
+      throw createErrnoUnsafeError(`${message}: path is a directory`, "EISDIR");
     }
-    throw error;
-  }
-  assertNoAlternateDataStream(canonicalLeaf, message);
-  let canonicalStat: BigIntStats;
-  try {
-    canonicalStat = await fs.lstat(canonicalLeaf, { bigint: true });
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) {
-      return leaf;
+    if (!linkStat.isFile()) {
+      throw new UnsafeDirectoryError(`${message}: not a regular file`);
     }
-    throw error;
+    if (
+      typeof linkStat.nlink === "bigint" &&
+      linkStat.nlink === 0n &&
+      attempt < MAX_CONCURRENT_REPLACE_ATTEMPTS
+    ) {
+      if (attempt >= 4) await sleep(1);
+      continue;
+    }
+    assertSingleLinkRegularFile(linkStat, message);
+    try {
+      // Some Windows reparse points report isSymbolicLink=false.
+      await fs.readlink(leaf);
+      throw new UnsafeDirectoryError(message);
+    } catch (error) {
+      if (isNodeError(error, "ENOENT")) {
+        return leaf;
+      }
+      if (!isNonLinkReadlinkError(error)) throw error;
+    }
+    let canonicalLeaf: string;
+    try {
+      canonicalLeaf = await fs.realpath(leaf);
+    } catch (error) {
+      if (isNodeError(error, "ENOENT")) {
+        return leaf;
+      }
+      throw error;
+    }
+    assertNoAlternateDataStream(canonicalLeaf, message);
+    let canonicalStat: BigIntStats;
+    try {
+      canonicalStat = await fs.lstat(canonicalLeaf, { bigint: true });
+    } catch (error) {
+      if (isNodeError(error, "ENOENT")) {
+        return leaf;
+      }
+      throw error;
+    }
+    if (canonicalStat.isSymbolicLink() || !canonicalStat.isFile()) {
+      throw new UnsafeDirectoryError(message);
+    }
+    if (
+      typeof canonicalStat.nlink === "bigint" &&
+      canonicalStat.nlink === 0n &&
+      attempt < MAX_CONCURRENT_REPLACE_ATTEMPTS
+    ) {
+      if (attempt >= 4) await sleep(1);
+      continue;
+    }
+    assertSingleLinkRegularFile(canonicalStat, message);
+    if (
+      comparablePath(path.resolve(path.dirname(canonicalLeaf))) !==
+      comparablePath(path.resolve(canonicalDir))
+    ) {
+      throw new UnsafeDirectoryError(message);
+    }
+    const canonicalName = path.basename(canonicalLeaf);
+    const allowDarwinCaseFold =
+      process.platform === "darwin" &&
+      canonicalName.toLowerCase() === leafName.toLowerCase();
+    if (
+      !allowDarwinCaseFold &&
+      comparablePath(canonicalName) !== comparablePath(leafName)
+    ) {
+      throw new UnsafeDirectoryError(message);
+    }
+    return leaf;
   }
-  if (canonicalStat.isSymbolicLink() || !canonicalStat.isFile()) {
-    throw new UnsafeDirectoryError(message);
-  }
-  assertSingleLinkRegularFile(canonicalStat, message);
-  if (
-    comparablePath(path.resolve(path.dirname(canonicalLeaf))) !==
-    comparablePath(path.resolve(canonicalDir))
-  ) {
-    throw new UnsafeDirectoryError(message);
-  }
-  const canonicalName = path.basename(canonicalLeaf);
-  const allowDarwinCaseFold =
-    process.platform === "darwin" &&
-    canonicalName.toLowerCase() === leafName.toLowerCase();
-  if (
-    !allowDarwinCaseFold &&
-    comparablePath(canonicalName) !== comparablePath(leafName)
-  ) {
-    throw new UnsafeDirectoryError(message);
-  }
-  return leaf;
 }
 
 export async function readHandleBounded(
@@ -468,11 +492,12 @@ export function sameFileIdentity(
   left: BigIntStats,
   right: BigIntStats,
 ): boolean {
-  const leftHasId = hasFileIdentity(left);
-  const rightHasId = hasFileIdentity(right);
-  if (leftHasId !== rightHasId) return false;
-  if (!leftHasId || !rightHasId) return true;
-  return left.dev === right.dev && left.ino === right.ino;
+  return (
+    hasFileIdentity(left) &&
+    hasFileIdentity(right) &&
+    left.dev === right.dev &&
+    left.ino === right.ino
+  );
 }
 
 async function isConcurrentRegularReplace(
@@ -489,9 +514,13 @@ async function isConcurrentRegularReplace(
     currentStat.isSymbolicLink() ||
     !currentStat.isFile() ||
     typeof currentStat.nlink !== "bigint" ||
-    currentStat.nlink !== 1n
+    currentStat.nlink < 0n ||
+    currentStat.nlink > 1n
   ) {
     return false;
+  }
+  if (currentStat.nlink === 0n) {
+    return true;
   }
   return (
     hasFileIdentity(previousStat) &&
@@ -579,6 +608,17 @@ export async function readSafeRegularFileBytes(
     if (linkStat.isDirectory()) {
       throw createErrnoUnsafeError(`${message}: path is a directory`, "EISDIR");
     }
+    if (!linkStat.isFile()) {
+      throw new UnsafeDirectoryError(`${message}: not a regular file`);
+    }
+    if (
+      typeof linkStat.nlink === "bigint" &&
+      linkStat.nlink === 0n &&
+      attempt < MAX_CONCURRENT_REPLACE_ATTEMPTS
+    ) {
+      if (attempt >= 4) await sleep(1);
+      continue;
+    }
     assertSingleLinkRegularFile(linkStat, message);
 
     let canonical: { readonly path: string; readonly stat: BigIntStats };
@@ -590,6 +630,7 @@ export async function readSafeRegularFileBytes(
         attempt < MAX_CONCURRENT_REPLACE_ATTEMPTS &&
         (await isConcurrentRegularReplace(leaf, linkStat))
       ) {
+        if (attempt >= 4) await sleep(1);
         continue;
       }
       throw error;
@@ -677,6 +718,8 @@ export async function readSafeRegularFileBytes(
           if (!sameFileIdentity(postCanonical.stat, openStat)) {
             if (
               attempt < MAX_CONCURRENT_REPLACE_ATTEMPTS &&
+              hasFileIdentity(canonical.stat) &&
+              hasFileIdentity(postCanonical.stat) &&
               !sameFileIdentity(postCanonical.stat, canonical.stat)
             ) {
               retryAfterClose = true;
@@ -696,6 +739,7 @@ export async function readSafeRegularFileBytes(
     } finally {
       await handle.close().catch(() => undefined);
     }
+    if (attempt >= 4) await sleep(1);
   }
 }
 

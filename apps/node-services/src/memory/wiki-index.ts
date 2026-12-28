@@ -7,9 +7,9 @@ import { memoryDatabase } from "./database.js";
 import { UnsafeDirectoryError } from "./filesystem-lock.js";
 import { parseMemoryMarkdown } from "./markdown.js";
 import {
-  pathExists,
   readSafeDirectoryEntries,
   readSafeTextFile,
+  safeRegularFileExists,
 } from "./fs-utils.js";
 import { queryReadyMeetings } from "./ready-meetings.js";
 import {
@@ -411,11 +411,12 @@ export class WikiIndex {
         agentWorkspaceRoot(this.dataRoot, subject.agentManagementId),
         "memory-state/wiki-file-paths.json",
       );
-      if (!(await pathExists(marker))) {
+      if (!(await safeRegularFileExists(marker, { rootDir: this.dataRoot }))) {
         await this.#inLane(
           `${subject.tenantId}\n${subject.representedHumanActorId}\nwiki`,
           async () => {
-            if (await pathExists(marker)) return;
+            if (await safeRegularFileExists(marker, { rootDir: this.dataRoot }))
+              return;
             const { pages } = await readIndexedWiki(
               subject.tenantId,
               subject.representedHumanActorId,

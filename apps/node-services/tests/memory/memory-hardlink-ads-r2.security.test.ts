@@ -432,7 +432,7 @@ describe("Memory R2 hardening regression suite (#2982)", () => {
   });
 
   describe("[P1-2] Checked single-link/non-ADS write, delete, mkdir, and access helpers", () => {
-    it("blocks hardlinked, symlinked, and ADS targets in sync-runners.ts stageSessionRawForWiki", async (ctx) => {
+    it("blocks hardlinked, symlinked, and ADS targets in sync-runners.ts stageSessionRawForWiki", async () => {
       const outsideSecret = path.join(outsideDir, "session-secret.md");
       await fs.writeFile(outsideSecret, "OUTSIDE_SESSION_SECRET\n", "utf8");
 
@@ -471,8 +471,6 @@ describe("Memory R2 hardening regression suite (#2982)", () => {
           "OUTSIDE_SESSION_SECRET\n",
         );
         await fs.unlink(targetPath);
-      } else {
-        ctx.skip();
       }
 
       // ADS memoryRoot fails closed before creating directories or files.
@@ -665,9 +663,10 @@ describe("Memory R2 hardening regression suite (#2982)", () => {
       );
     });
 
-    it("rejects ADS colon paths before mkdir/access in ensureDir, pathExists, and removeSafeRegularFile", async () => {
+    it("rejects ADS colon paths before mkdir/access/lstat in ensureDir, pathExists, and removeSafeRegularFile", async () => {
       const mkdirSpy = vi.spyOn(fs, "mkdir");
       const accessSpy = vi.spyOn(fs, "access");
+      const lstatSpy = vi.spyOn(fs, "lstat");
       const unlinkSpy = vi.spyOn(fs, "unlink");
 
       const adsPaths = [
@@ -694,6 +693,7 @@ describe("Memory R2 hardening regression suite (#2982)", () => {
 
       expect(mkdirSpy).not.toHaveBeenCalled();
       expect(accessSpy).not.toHaveBeenCalled();
+      expect(lstatSpy).not.toHaveBeenCalled();
       expect(unlinkSpy).not.toHaveBeenCalled();
 
       // Positive: normal directory creation, existence check, and safe removal work.

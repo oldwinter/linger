@@ -2,8 +2,8 @@ import { applyMemoryUpdate, validateMemoryUpdate } from "./apply.js";
 import { localDate } from "./date.js";
 import {
   ensureSafeMemoryDirectory,
-  pathExists,
   readSafeTextFile,
+  safeRegularFileExists,
 } from "./fs-utils.js";
 import { memoryFilePath } from "./paths.js";
 import {
@@ -39,7 +39,7 @@ export async function ensureMemoryScaffold(
     for (const [relativePath, content] of subjectScaffoldFiles(subject)) {
       const memoryPath = `${subjectKey}/${relativePath}`;
       const targetPath = memoryFilePath(memoryRoot, subjectKey, relativePath);
-      if (!(await pathExists(targetPath))) {
+      if (!(await safeRegularFileExists(targetPath, { rootDir: memoryRoot }))) {
         missingFiles.push({ path: memoryPath, content });
       }
     }

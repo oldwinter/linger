@@ -3,12 +3,13 @@ import { withDirectoryLock } from "./filesystem-lock.js";
 import {
   markMemoryChanged,
   moveSafeWithinRoot,
-  pathExists,
   readJsonFile,
   readSafeDirectoryEntries,
   readSafeTextFile,
   removeSafeEntryTree,
   removeSafeRegularFile,
+  safeDirectoryExists,
+  safeRegularFileExists,
   walkFiles,
   writeAtomicJsonFile,
   writeAtomicTextFile,
@@ -16,7 +17,7 @@ import {
 
 /** One-time on-disk conversion before the scheduler or HTTP writers start. */
 export async function migrateMemoryLayout(dataRoot: string): Promise<void> {
-  if (!(await pathExists(dataRoot))) return;
+  if (!(await safeDirectoryExists(dataRoot))) return;
   const listing = await readSafeDirectoryEntries(dataRoot, dataRoot);
   if (!listing) return;
   for (const entry of listing.entries) {
@@ -27,11 +28,13 @@ export async function migrateMemoryLayout(dataRoot: string): Promise<void> {
     const state = path.join(workspace, "memory-state");
     const pending = path.join(state, "layout-migration.pending");
     if (
-      !(await pathExists(pending)) &&
+      !(await safeRegularFileExists(pending, { rootDir: workspace })) &&
       !(
         await Promise.all(
           ["front", "mid", "long"].map((name) =>
-            pathExists(path.join(memory, name)),
+            safeDirectoryExists(path.join(memory, name), {
+              rootDir: workspace,
+            }),
           ),
         )
       ).some(Boolean)
@@ -48,7 +51,6 @@ export async function migrateMemoryLayout(dataRoot: string): Promise<void> {
         ["long/memory.md", "memory/me/memory.md"],
       ]) {
         const source = path.join(memory, from!);
-        if (!(await pathExists(source))) continue;
         const dest = path.join(workspace, to!);
         await moveSafeWithinRoot(source, dest, workspace, {
           ignoreMissingSource: true,

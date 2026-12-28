@@ -185,3 +185,51 @@ it("rejects hardlinked reports and post-open nlink > 1n without issuing a separa
     await fs.rm(outsideDir, { recursive: true, force: true });
   }
 });
+
+it("rounds fractional nanosecond mtime to match baseline fs.stat ISO timestamps and ordering", async () => {
+  const dataRoot = await fs.mkdtemp(
+    path.join(os.tmpdir(), "memory-browser-mtime-"),
+  );
+  try {
+    const daily = path.join(
+      dataRoot,
+      "agent_alice",
+      "memory",
+      "timeline",
+      "daily",
+    );
+    await fs.mkdir(daily, { recursive: true });
+    const olderPath = path.join(daily, "2026-11-18.md");
+    const newerPath = path.join(daily, "2026-11-19.md");
+    await fs.writeFile(
+      olderPath,
+      "---\ntitle: Older\n---\n\n# Older\n",
+      "utf8",
+    );
+    await fs.writeFile(
+      newerPath,
+      "---\ntitle: Newer\n---\n\n# Newer\n",
+      "utf8",
+    );
+
+    // On nanosecond filesystems, 1700000000.000999s (or .001s stored as 999927ns)
+    // rounds to .001Z under fs.stat; truncation would collapse both to .000Z.
+    await fs.utimes(olderPath, 1700000000.0004, 1700000000.0004);
+    await fs.utimes(newerPath, 1700000000.000999, 1700000000.000999);
+    const expectedOlder = (await fs.stat(olderPath)).mtime.toISOString();
+    const expectedNewer = (await fs.stat(newerPath)).mtime.toISOString();
+
+    const page = await listMemoryEntries({
+      dataRoot,
+      tenantId: "tenant_1",
+      ownerActorId: "actor_alice",
+    });
+    expect(page.items.map((item) => item.title)).toEqual(["Newer", "Older"]);
+    expect(page.items[0]!.updated_at).toBe(expectedNewer);
+    expect(page.items[1]!.updated_at).toBe(expectedOlder);
+    expect(page.items[0]!.updated_at).toBe("2023-11-14T22:13:20.001Z");
+    expect(page.items[1]!.updated_at).toBe("2023-11-14T22:13:20.000Z");
+  } finally {
+    await fs.rm(dataRoot, { recursive: true, force: true });
+  }
+});

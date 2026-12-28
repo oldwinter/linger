@@ -10,10 +10,10 @@ import {
   canonicalRealDirectory,
   canonicalRealFile,
   comparablePath,
-  hasFileIdentity,
   hasUnsafeAlternateDataStream,
   UnsafeDirectoryError,
 } from "./filesystem-lock.js";
+import { TempCleanupError, unlinkTempFileVerified } from "./fs-safe-ops.js";
 import {
   createFileTooLargeError,
   MAX_COLLECTION_JSON_BYTES,
@@ -42,11 +42,16 @@ export {
 };
 
 export {
+  ensureDir,
   moveSafeWithinRoot,
+  pathExists,
   readSafeDirectoryEntries,
   removeSafeEntryTree,
   removeSafeRegularFile,
+  safeDirectoryExists,
   safeRegularFileExists,
+  TempCleanupError,
+  walkFiles,
   type SafeFilePathOptions,
 } from "./fs-safe-ops.js";
 
@@ -81,7 +86,11 @@ const HARDLINK_UNSUPPORTED_CODES = new Set(["EXDEV", "ENOTSUP", "ENOSYS"]);
 async function writeTempFileSynced(
   temporary: string,
   payload: string | Buffer,
-  options?: { readonly useFsWriteFile?: boolean; readonly message?: string },
+  options?: {
+    readonly expectedCanonicalDir?: string;
+    readonly useFsWriteFile?: boolean;
+    readonly message?: string;
+  },
 ): Promise<BigIntStats> {
   const message = options?.message ?? UNSAFE_MEMORY_OUTPUT_MESSAGE;
   assertDirectoryLock();
@@ -94,10 +103,12 @@ async function writeTempFileSynced(
       (constants.O_NOFOLLOW ?? 0),
     0o600,
   );
+  let tempStat: BigIntStats | undefined;
   let closed = false;
   let completed = false;
+  let primaryError: unknown;
   try {
-    const tempStat = await handle.stat({ bigint: true });
+    tempStat = await handle.stat({ bigint: true });
     assertSingleLinkRegularFile(tempStat, message);
     if (options?.useFsWriteFile) {
       await (typeof payload === "string"
@@ -113,12 +124,23 @@ async function writeTempFileSynced(
     closed = true;
     completed = true;
     return tempStat;
+  } catch (error) {
+    primaryError = error;
+    throw error;
   } finally {
     if (!closed) {
       await handle.close().catch(() => undefined);
     }
     if (!completed) {
-      await fs.unlink(temporary).catch(() => undefined);
+      await unlinkTempFileVerified({
+        temporary,
+        expectedCanonicalDir:
+          options?.expectedCanonicalDir ?? path.dirname(temporary),
+        ...(tempStat ? { expectedStat: tempStat } : {}),
+        message,
+      }).catch((cleanupError: unknown) => {
+        if (primaryError === undefined) throw cleanupError;
+      });
     }
   }
 }
@@ -154,15 +176,15 @@ async function renameAtomicVerified(params: {
   let delayMs = WINDOWS_RENAME_INITIAL_DELAY_MS;
   for (let attempt = 1; ; attempt += 1) {
     assertDirectoryLock();
+    if (params.destReverify) {
+      await params.destReverify();
+    }
     await verifyTempFileBeforePublish(
       params.temporary,
       params.tempCanonicalDir,
       params.tempStat,
       params.message,
     );
-    if (params.destReverify) {
-      await params.destReverify();
-    }
     const verifiedDest = await verifyLeafTargetForWrite(
       params.destCanonicalDir,
       params.destLeafName,
@@ -217,8 +239,10 @@ export async function markMemoryChanged(
   const tempStat = await writeTempFileSynced(
     temporary,
     `${randomUUID()}\n${new Date().toISOString()}\n`,
+    { expectedCanonicalDir: canonicalDir },
   );
   let renamed = false;
+  let primaryError: unknown;
   try {
     await renameAtomicVerified({
       temporary,
@@ -244,9 +268,19 @@ export async function markMemoryChanged(
       message: UNSAFE_MEMORY_OUTPUT_MESSAGE,
     });
     renamed = true;
+  } catch (error) {
+    primaryError = error;
+    throw error;
   } finally {
     if (!renamed) {
-      await fs.unlink(temporary).catch(() => undefined);
+      await unlinkTempFileVerified({
+        temporary,
+        expectedCanonicalDir: canonicalDir,
+        expectedStat: tempStat,
+        message: UNSAFE_MEMORY_OUTPUT_MESSAGE,
+      }).catch((cleanupError: unknown) => {
+        if (primaryError === undefined) throw cleanupError;
+      });
     }
   }
 }
@@ -292,10 +326,12 @@ async function writeAtomicPayload(
     `.${leafName}.${process.pid}.${randomUUID()}.tmp`,
   );
   const tempStat = await writeTempFileSynced(temporary, payload, {
+    expectedCanonicalDir: stagingCanonicalDir,
     useFsWriteFile: options.useFsWriteFile,
     message,
   });
   let renamed = false;
+  let primaryError: unknown;
   try {
     await renameAtomicVerified({
       temporary,
@@ -324,9 +360,19 @@ async function writeAtomicPayload(
       message,
     });
     renamed = true;
+  } catch (error) {
+    primaryError = error;
+    throw error;
   } finally {
     if (!renamed) {
-      await fs.unlink(temporary).catch(() => undefined);
+      await unlinkTempFileVerified({
+        temporary,
+        expectedCanonicalDir: stagingCanonicalDir,
+        expectedStat: tempStat,
+        message,
+      }).catch((cleanupError: unknown) => {
+        if (primaryError === undefined) throw cleanupError;
+      });
     }
   }
 }
@@ -404,17 +450,12 @@ async function verifyMatchingRegularSnapshot(
   }
   try {
     const stat = await handle.stat({ bigint: true });
-    const preHasId = hasFileIdentity(canonical.stat);
-    const openHasId = hasFileIdentity(stat);
     if (
       !stat.isFile() ||
       typeof stat.nlink !== "bigint" ||
       stat.nlink !== 1n ||
       stat.size !== BigInt(rawBytes.byteLength) ||
-      preHasId !== openHasId ||
-      (preHasId &&
-        openHasId &&
-        (stat.dev !== canonical.stat.dev || stat.ino !== canonical.stat.ino))
+      !sameFileIdentity(canonical.stat, stat)
     ) {
       return false;
     }
@@ -431,24 +472,40 @@ async function verifyMatchingRegularSnapshot(
   }
 }
 
-async function linkNonReplacing(
-  from: string,
-  to: string,
-  expectedCanonicalDir: string,
-  tempStat: BigIntStats,
-): Promise<"linked" | "exists" | "unsupported"> {
+async function linkNonReplacing(params: {
+  readonly from: string;
+  readonly to: string;
+  readonly filePath: string;
+  readonly expectedCanonicalDir: string;
+  readonly tempStat: BigIntStats;
+  readonly rootDir?: string;
+}): Promise<"linked" | "exists" | "unsupported"> {
   let delayMs = WINDOWS_RENAME_INITIAL_DELAY_MS;
   for (let attempt = 1; ; attempt += 1) {
     assertDirectoryLock();
+    await assertSnapshotParentUnchanged(
+      params.filePath,
+      params.expectedCanonicalDir,
+      params.rootDir,
+    );
     await verifyTempFileBeforePublish(
-      from,
-      expectedCanonicalDir,
-      tempStat,
+      params.from,
+      params.expectedCanonicalDir,
+      params.tempStat,
       UNSAFE_MEMORY_OUTPUT_MESSAGE,
     );
-    assertNoAlternateDataStream(to, UNSAFE_MEMORY_OUTPUT_MESSAGE);
+    assertNoAlternateDataStream(params.to, UNSAFE_MEMORY_OUTPUT_MESSAGE);
     try {
-      await fs.link(from, to);
+      await fs.lstat(params.to, { bigint: true });
+      return "exists";
+    } catch (error) {
+      if (!isNodeError(error, "ENOENT")) {
+        throw error;
+      }
+    }
+    assertDirectoryLock();
+    try {
+      await fs.link(params.from, params.to);
       return "linked";
     } catch (error) {
       if (isNodeError(error, "EEXIST")) {
@@ -528,7 +585,11 @@ async function preserveCorruptSnapshot(
     expectedCanonicalDir,
     `.${leafName}.corrupt.${digest}.${process.pid}.${randomUUID()}.tmp`,
   );
+  let tempStat: BigIntStats | undefined;
   let tempWritten = false;
+  let result: string | undefined;
+  let primaryError: UnsafeDirectoryError | TempCleanupError | undefined;
+  let deferredCleanupError: Error | undefined;
   try {
     if (
       await verifyMatchingRegularSnapshot(
@@ -540,67 +601,109 @@ async function preserveCorruptSnapshot(
       return snapshotPath;
     }
     try {
-      await fs.lstat(snapshotPath);
+      await fs.lstat(snapshotPath, { bigint: true });
       // Occupied by a symlink, directory, FIFO, or non-matching file: leave untouched.
       return undefined;
     } catch (error) {
       if (!isNodeError(error, "ENOENT")) throw error;
     }
-    const tempStat = await writeTempFileSynced(temporary, rawBytes);
+    tempStat = await writeTempFileSynced(temporary, rawBytes, {
+      expectedCanonicalDir,
+    });
     tempWritten = true;
-    await assertSnapshotParentUnchanged(
+    const linked = await linkNonReplacing({
+      from: temporary,
+      to: snapshotPath,
       filePath,
       expectedCanonicalDir,
-      rootDir,
-    );
-    const linked = await linkNonReplacing(
-      temporary,
-      snapshotPath,
-      expectedCanonicalDir,
       tempStat,
-    );
+      rootDir,
+    });
     if (linked === "linked") {
-      return snapshotPath;
-    }
-    if (linked === "exists") {
-      return (await verifyMatchingRegularSnapshot(
+      tempWritten = false;
+      await unlinkTempFileVerified({
+        temporary,
+        expectedCanonicalDir,
+        expectedStat: tempStat,
+        message: UNSAFE_MEMORY_OUTPUT_MESSAGE,
+      });
+      result = snapshotPath;
+    } else if (linked === "exists") {
+      tempWritten = false;
+      await unlinkTempFileVerified({
+        temporary,
+        expectedCanonicalDir,
+        expectedStat: tempStat,
+        message: UNSAFE_MEMORY_OUTPUT_MESSAGE,
+      });
+      result = (await verifyMatchingRegularSnapshot(
         snapshotPath,
         rawBytes,
         expectedCanonicalDir,
       ))
         ? snapshotPath
         : undefined;
-    }
-    // Fallback for filesystems without hard links: exclusive non-replacing open.
-    await assertSnapshotParentUnchanged(
-      filePath,
-      expectedCanonicalDir,
-      rootDir,
-    );
-    try {
-      await writeTempFileSynced(snapshotPath, rawBytes);
-      return snapshotPath;
-    } catch (fallbackError) {
-      if (isNodeError(fallbackError, "EEXIST")) {
-        return (await verifyMatchingRegularSnapshot(
-          snapshotPath,
-          rawBytes,
+    } else {
+      // Fallback for filesystems without hard links: clean up unused temp file first.
+      tempWritten = false;
+      await unlinkTempFileVerified({
+        temporary,
+        expectedCanonicalDir,
+        expectedStat: tempStat,
+        message: UNSAFE_MEMORY_OUTPUT_MESSAGE,
+      });
+      await assertSnapshotParentUnchanged(
+        filePath,
+        expectedCanonicalDir,
+        rootDir,
+      );
+      try {
+        await writeTempFileSynced(snapshotPath, rawBytes, {
           expectedCanonicalDir,
-        ))
-          ? snapshotPath
-          : undefined;
+        });
+        result = snapshotPath;
+      } catch (fallbackError) {
+        if (isNodeError(fallbackError, "EEXIST")) {
+          result = (await verifyMatchingRegularSnapshot(
+            snapshotPath,
+            rawBytes,
+            expectedCanonicalDir,
+          ))
+            ? snapshotPath
+            : undefined;
+        } else {
+          throw fallbackError;
+        }
       }
-      throw fallbackError;
     }
   } catch (error) {
     assertDirectoryLock();
-    if (error instanceof UnsafeDirectoryError) throw error;
-    return undefined;
+    if (
+      error instanceof UnsafeDirectoryError ||
+      error instanceof TempCleanupError
+    ) {
+      primaryError = error;
+    } else {
+      result = undefined;
+    }
   } finally {
     if (tempWritten) {
-      await fs.unlink(temporary).catch(() => undefined);
+      try {
+        await unlinkTempFileVerified({
+          temporary,
+          expectedCanonicalDir,
+          ...(tempStat ? { expectedStat: tempStat } : {}),
+          message: UNSAFE_MEMORY_OUTPUT_MESSAGE,
+        });
+      } catch (error) {
+        deferredCleanupError =
+          error instanceof Error ? error : new Error(String(error));
+      }
     }
   }
+  if (primaryError !== undefined) throw primaryError;
+  if (deferredCleanupError !== undefined) throw deferredCleanupError;
+  return result;
 }
 
 export type ReadRecoverableJsonResult<T> =
@@ -671,31 +774,6 @@ export async function readRecoverableJsonFile<T>(
   return { status: "valid", value: parsed };
 }
 
-export async function ensureDir(directory: string): Promise<void> {
-  if (directory.trim() === "") {
-    throw new UnsafeDirectoryError(UNSAFE_MEMORY_OUTPUT_MESSAGE);
-  }
-  assertNoAlternateDataStream(directory, UNSAFE_MEMORY_OUTPUT_MESSAGE);
-  const resolved = path.resolve(directory);
-  assertNoAlternateDataStream(resolved, UNSAFE_MEMORY_OUTPUT_MESSAGE);
-  await fs.mkdir(directory, { recursive: true });
-}
-
-export async function pathExists(target: string): Promise<boolean> {
-  if (target.trim() === "") {
-    throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
-  }
-  assertNoAlternateDataStream(target, UNSAFE_MEMORY_READ_MESSAGE);
-  const resolved = path.resolve(target);
-  assertNoAlternateDataStream(resolved, UNSAFE_MEMORY_READ_MESSAGE);
-  try {
-    await fs.access(target);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export async function readSafeTextFile(
   filePath: string,
   options?: ReadJsonFileOptions,
@@ -746,7 +824,10 @@ export async function writeExclusiveTextFile(
   }
   const leaf = path.join(canonicalDir, leafName);
   try {
-    await writeTempFileSynced(leaf, content, { message });
+    await writeTempFileSynced(leaf, content, {
+      expectedCanonicalDir: canonicalDir,
+      message,
+    });
     return true;
   } catch (error) {
     if (isNodeError(error, "EEXIST")) return false;
@@ -848,69 +929,4 @@ export async function writeTextFile(
   } finally {
     await file.close();
   }
-}
-
-async function* walkVerifiedDirectory(
-  canonicalDir: string,
-  displayDir: string,
-): AsyncGenerator<string> {
-  let entries;
-  try {
-    entries = await fs.readdir(displayDir, { withFileTypes: true });
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) {
-      return;
-    }
-    throw error;
-  }
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
-    const fullPath = path.join(displayDir, entry.name);
-    if (entry.isDirectory()) {
-      let nextCanonical: string;
-      try {
-        nextCanonical = await canonicalRealDirectory(
-          path.join(canonicalDir, entry.name),
-          UNSAFE_MEMORY_READ_MESSAGE,
-          canonicalDir,
-        );
-      } catch (error) {
-        if (isNodeError(error, "ENOENT")) {
-          continue;
-        }
-        throw error;
-      }
-      yield* walkVerifiedDirectory(nextCanonical, fullPath);
-    } else if (entry.isFile()) {
-      try {
-        await canonicalRealFile(
-          path.join(canonicalDir, entry.name),
-          UNSAFE_MEMORY_READ_MESSAGE,
-          canonicalDir,
-        );
-      } catch (error) {
-        if (isNodeError(error, "ENOENT")) {
-          continue;
-        }
-        throw error;
-      }
-      yield fullPath;
-    }
-  }
-}
-
-export async function* walkFiles(root: string): AsyncGenerator<string> {
-  let verifiedRoot: string;
-  try {
-    verifiedRoot = await canonicalRealDirectory(
-      root,
-      UNSAFE_MEMORY_READ_MESSAGE,
-    );
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) {
-      return;
-    }
-    throw error;
-  }
-  yield* walkVerifiedDirectory(verifiedRoot, root);
 }
