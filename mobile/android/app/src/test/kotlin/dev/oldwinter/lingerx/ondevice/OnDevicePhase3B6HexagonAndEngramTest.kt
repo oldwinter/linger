@@ -1362,6 +1362,140 @@ class OnDevicePhase3B6HexagonAndEngramTest {
     }
 
     @Test
+    fun `HexagonHtpRuntimeExtractor fails closed on unlistable parent, unsearchable backup, and unsearchable active target`() {
+        val dir = Files.createTempDirectory("linger-htp-uninspectable").toFile()
+        val sentinelBytes = "TRIPPED:perm\n".toByteArray(StandardCharsets.UTF_8)
+        val parent1 = File(dir, "caseParentNoRead").apply { mkdirs() }
+        val backup2 = File(dir, "caseBackupNoExec/.htp.bak-abcdef123456")
+        val active3 = File(dir, "caseActiveNoExec/htp")
+        try {
+            val splitApkV1 = writeZip(File(dir, "split_v1.apk"), standardHexagonSplitEntries("0.3.0"))
+            val splitApkV2 = writeZip(File(dir, "split_v2.apk"), standardHexagonSplitEntries("0.3.1"))
+
+            // 1. parentNoRead: parent unreadable (0300) with sentinel in .bak-* -> fail closed, backup intact; restore -> recovers cleanly.
+            val target1 = File(parent1, "htp")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, target1, "ver-1")
+            val bak1 = File(parent1, ".htp.bak-abcdef123456").apply {
+                mkdirs()
+                File(this, ".linger_htp_probe.sentinel").writeBytes(sentinelBytes)
+            }
+            assertTrue(parent1.setReadable(false, false))
+            assertFalse(HexagonHtpRuntimeExtractor.isExtractedCacheValid(target1, splitApkV1, "ver-1"))
+            val parentErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, target1, "ver-1")
+            }.exceptionOrNull()
+            assertTrue("Expected IllegalStateException on unlistable parent, got $parentErr", parentErr is IllegalStateException)
+            assertTrue(parent1.setReadable(true, true))
+            assertTrue("Backup must remain intact while parent was unlistable", bak1.isDirectory)
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(target1, splitApkV1, "ver-1"))
+            assertTrue(sentinelBytes.contentEquals(File(target1, ".linger_htp_probe.sentinel").readBytes()))
+            assertFalse(bak1.exists())
+
+            // 2. backupNoExec: backup unsearchable (0600) with sentinel in .bak-* -> fail closed, backup intact; restore -> recovers cleanly.
+            val parent2 = File(dir, "caseBackupNoExec").apply { mkdirs() }
+            val target2 = File(parent2, "htp")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, target2, "ver-1")
+            backup2.mkdirs()
+            File(backup2, ".linger_htp_probe.sentinel").writeBytes(sentinelBytes)
+            assertTrue(backup2.setExecutable(false, false))
+            assertFalse(HexagonHtpRuntimeExtractor.isExtractedCacheValid(target2, splitApkV1, "ver-1"))
+            val bakErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, target2, "ver-1")
+            }.exceptionOrNull()
+            assertTrue("Expected IllegalStateException on unsearchable backup, got $bakErr", bakErr is IllegalStateException)
+            assertTrue(backup2.setExecutable(true, true))
+            assertTrue("Backup must remain intact while unsearchable", backup2.isDirectory)
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(target2, splitApkV1, "ver-1"))
+            assertTrue(sentinelBytes.contentEquals(File(target2, ".linger_htp_probe.sentinel").readBytes()))
+            assertFalse(backup2.exists())
+
+            // 3. activeNoExec: active target unsearchable (0600) with sentinel -> fail closed without moving target aside!
+            val parent3 = File(dir, "caseActiveNoExec").apply { mkdirs() }
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, active3, "ver-1")
+            File(active3, ".linger_htp_probe.sentinel").writeBytes(sentinelBytes)
+            assertTrue(active3.setExecutable(false, false))
+            assertFalse(HexagonHtpRuntimeExtractor.isExtractedCacheValid(active3, splitApkV1, "ver-1"))
+            val activeErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV2, active3, "ver-2")
+            }.exceptionOrNull()
+            assertTrue("Expected IllegalStateException on unsearchable active target, got $activeErr", activeErr is IllegalStateException)
+            assertTrue(active3.setExecutable(true, true))
+            assertTrue("Active target must remain in place with exact sentinel", sentinelBytes.contentEquals(File(active3, ".linger_htp_probe.sentinel").readBytes()))
+            assertTrue(parent3.listFiles()?.none { it.name.contains(".bak-") || it.name.contains(".stage-") } == true)
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(active3, splitApkV1, "ver-1"))
+        } finally {
+            parent1.setReadable(true, true)
+            backup2.setExecutable(true, true)
+            active3.setExecutable(true, true)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor cleanly deletes 0500 read-only pre-swap and stale backups preventing resurrection`() {
+        val dir = Files.createTempDirectory("linger-htp-ro-backup-clean").toFile()
+        val sentinelBytes = "TRIPPED:ro\n".toByteArray(StandardCharsets.UTF_8)
+        val roTarget = File(dir, "caseRoPreSwap/htp")
+        val roBakA = File(dir, "caseClearRoA/.htp.bak-abcdef123456")
+        val roBakB = File(dir, "caseClearRoB/.htp.bak-fedcba654321")
+        try {
+            val splitApk = writeZip(File(dir, "split_ro.apk"), standardHexagonSplitEntries("0.3.0"))
+
+            // 1. Read-only (0500) active targetDir + sentinel in .bak-* -> extractFromSplitApk promotes sentinel and leaves 0 .bak-* siblings!
+            val parentRo = File(dir, "caseRoPreSwap").apply { mkdirs() }
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, roTarget, "ver-1")
+            val origSentinelBak = File(parentRo, ".htp.bak-001122334455").apply {
+                mkdirs()
+                File(this, ".linger_htp_probe.sentinel").writeBytes(sentinelBytes)
+            }
+            assertTrue(roTarget.setWritable(false, false))
+
+            val rebuilt = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, roTarget, "ver-1")
+            assertFalse("Unmerged sentinel on read-only target must not skip extraction", rebuilt.skippedUpToDate)
+            assertTrue(sentinelBytes.contentEquals(File(roTarget, ".linger_htp_probe.sentinel").readBytes()))
+            assertFalse(origSentinelBak.exists())
+            assertTrue(
+                "0 .htp.bak-* or .htp.stage-* siblings must remain after read-only pre-swap",
+                parentRo.listFiles()?.none { it.name.contains(".bak-") || it.name.contains(".stage-") } == true,
+            )
+
+            // 2. clearExtractedCache(targetDir) and clearExtractedCache(File(targetDir, ".")) with active cache + 0500 valid backup + stage -> 0 residue & 0 resurrection!
+            for ((label, parentName, roBak, useDotTarget) in listOf(
+                Tuple4("direct", "caseClearRoA", roBakA, false),
+                Tuple4("dot", "caseClearRoB", roBakB, true),
+            )) {
+                val p = File(dir, parentName).apply { mkdirs() }
+                val active = File(p, "htp")
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, active, "ver-1")
+                // Create a valid 5-.so backup sibling and lock it 0500 (read-only).
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, roBak, "ver-1")
+                assertTrue(roBak.setWritable(false, false))
+                val stage = File(p, ".htp.stage-112233445566").apply {
+                    mkdirs()
+                    File(this, "libggml-htp-v73.so").writeBytes("STAGED".toByteArray())
+                }
+
+                val clearArg = if (useDotTarget) File(active, ".") else active
+                HexagonHtpRuntimeExtractor.clearExtractedCache(clearArg)
+
+                val activeSo = active.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty()
+                assertTrue("$label: activeSo must be 0, found $activeSo", activeSo.isEmpty())
+                assertFalse("$label: 0500 backup must be deleted", roBak.exists())
+                assertFalse("$label: stage sibling must be deleted", stage.exists())
+                assertFalse("$label: cleared cache must NOT resurrect", HexagonHtpRuntimeExtractor.isExtractedCacheValid(active, splitApk, "ver-1"))
+                assertTrue("$label: activeSo after validate must remain 0", active.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().isEmpty())
+            }
+        } finally {
+            roTarget.setWritable(true, true)
+            roBakA.setWritable(true, true)
+            roBakB.setWritable(true, true)
+            dir.deleteRecursively()
+        }
+    }
+
+    private data class Tuple4<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    @Test
     fun `clearExtractedCache serializes under the same canonical lock as extractFromSplitApk preventing partial runtime corruption`() {
         val dir = Files.createTempDirectory("linger-htp-clear-lock").toFile()
         try {

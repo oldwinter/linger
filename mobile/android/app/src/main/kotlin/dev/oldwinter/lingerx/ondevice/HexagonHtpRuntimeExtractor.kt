@@ -17,8 +17,11 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
@@ -82,6 +85,7 @@ object HexagonHtpRuntimeExtractor {
     private const val SENTINEL_FILENAME: String = ".linger_htp_probe.sentinel"
     internal const val BACKUP_MARKER: String = ".bak-"
     internal const val STAGING_MARKER: String = ".stage-"
+    private const val DISCARDED_MARKER: String = ".discarded-"
     private const val MAX_SKEL_BYTES: Long = 16L * 1024L * 1024L
     private const val MAX_MANIFEST_BYTES: Long = 64L * 1024L
     private const val MAX_STAMP_BYTES: Long = 64L * 1024L
@@ -163,8 +167,13 @@ object HexagonHtpRuntimeExtractor {
         val opTarget = normalizeOperationalTarget(htpDir)
         withTargetLock(opTarget) {
             if (Files.isSymbolicLink(opTarget.toPath())) return@withTargetLock
-            recoverInterruptedSwapLocked(opTarget, splitApkFile = null)
+            if (opTarget.exists() && opTarget.isDirectory && !Files.isSymbolicLink(opTarget.toPath())) {
+                opTarget.setWritable(true, true)
+            }
+            val recovery = recoverInterruptedSwapLocked(opTarget, splitApkFile = null)
+            if (recovery.uninspectable) return@withTargetLock
             if (Files.isSymbolicLink(opTarget.toPath()) || !opTarget.isDirectory) return@withTargetLock
+            opTarget.setWritable(true, true)
             opTarget.listFiles()?.forEach { child ->
                 if (Files.isSymbolicLink(child.toPath()) || !child.isFile) return@forEach
                 val name = child.name
@@ -182,7 +191,8 @@ object HexagonHtpRuntimeExtractor {
     /**
      * Serialized, crash-recovering cache validation entrypoint used by callers and unit tests.
      * Recovers any interrupted swap backup before verifying real streaming SHA-256 digests,
-     * failing closed if a tripped crash sentinel in a backup cannot be transferred to [targetDir].
+     * failing closed if parent/backup/target directories are uninspectable or if a tripped crash
+     * sentinel in a backup cannot be transferred to [targetDir].
      */
     internal fun isExtractedCacheValid(
         targetDir: File,
@@ -193,7 +203,7 @@ object HexagonHtpRuntimeExtractor {
         return withTargetLock(opTarget) {
             if (Files.isSymbolicLink(opTarget.toPath())) return@withTargetLock false
             val recovery = recoverInterruptedSwapLocked(opTarget, splitApkFile)
-            if (recovery.sentinelPreservationFailed) return@withTargetLock false
+            if (recovery.uninspectable || recovery.sentinelPreservationFailed) return@withTargetLock false
             if (!opTarget.exists() || !opTarget.isDirectory || Files.isSymbolicLink(opTarget.toPath())) {
                 return@withTargetLock false
             }
@@ -248,6 +258,12 @@ object HexagonHtpRuntimeExtractor {
             }
 
             val recovery = recoverInterruptedSwapLocked(opTarget, splitApkFile)
+            if (recovery.uninspectable) {
+                throw IllegalStateException(
+                    recovery.uninspectableReason
+                        ?: "Cannot inspect parent, backup, or active directory for Hexagon cache recovery",
+                )
+            }
 
             if (!recovery.sentinelPreservationFailed && opTarget.exists() && opTarget.isDirectory) {
                 val canonicalExisting = opTarget.canonicalFile
@@ -372,16 +388,26 @@ object HexagonHtpRuntimeExtractor {
 
                 // Preserve any existing FastRPC circuit-breaker sentinel across atomic directory replacement,
                 // including any unmerged sentinel still held in a retained backup sibling.
-                if (hasRegularSentinel(targetInParent)) {
-                    if (!transferSentinelVerified(targetInParent, canonicalStaging)) {
-                        throw IllegalStateException("Failed to preserve Hexagon crash sentinel into staging directory")
+                when (probeSentinel(targetInParent)) {
+                    SentinelProbeResult.UNINSPECTABLE -> {
+                        throw IllegalStateException(
+                            "Cannot inspect active Hexagon runtime directory for crash sentinel: ${targetInParent.name}",
+                        )
                     }
-                } else if (recovery.retainedSentinelBackups.isNotEmpty()) {
-                    val copied = recovery.retainedSentinelBackups.any { bak ->
-                        bak.exists() && runCatching { transferSentinelVerified(bak, canonicalStaging) }.getOrDefault(false)
+                    SentinelProbeResult.PRESENT -> {
+                        if (!transferSentinelVerified(targetInParent, canonicalStaging)) {
+                            throw IllegalStateException("Failed to preserve Hexagon crash sentinel into staging directory")
+                        }
                     }
-                    if (!copied) {
-                        throw IllegalStateException("Failed to preserve Hexagon crash sentinel from retained backup")
+                    SentinelProbeResult.ABSENT -> {
+                        if (recovery.retainedSentinelBackups.isNotEmpty()) {
+                            val copied = recovery.retainedSentinelBackups.any { bak ->
+                                bak.exists() && runCatching { transferSentinelVerified(bak, canonicalStaging) }.getOrDefault(false)
+                            }
+                            if (!copied) {
+                                throw IllegalStateException("Failed to preserve Hexagon crash sentinel from retained backup")
+                            }
+                        }
                     }
                 }
 
@@ -389,12 +415,16 @@ object HexagonHtpRuntimeExtractor {
                     stagingDir = canonicalStaging,
                     targetDir = targetInParent,
                     backupDir = backupDir,
+                    canonicalParent = canonicalParent,
+                    ownerName = opTarget.name,
                 )
 
-                if (recovery.retainedSentinelBackups.isNotEmpty() && hasRegularSentinel(targetInParent)) {
+                if (recovery.retainedSentinelBackups.isNotEmpty() &&
+                    probeSentinel(targetInParent) == SentinelProbeResult.PRESENT
+                ) {
                     for (bak in recovery.retainedSentinelBackups) {
-                        if (bak.exists()) {
-                            runCatching { bak.deleteRecursively() }
+                        if (Files.exists(bak.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                            deleteOrQuarantineOwnedSibling(bak, canonicalParent, opTarget.name)
                         }
                     }
                 }
@@ -407,11 +437,11 @@ object HexagonHtpRuntimeExtractor {
                     versionStamp = versionStamp,
                 )
             } finally {
-                if (stagingDir.exists()) {
-                    runCatching { stagingDir.deleteRecursively() }
+                if (Files.exists(stagingDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    deleteOrQuarantineOwnedSibling(stagingDir, canonicalParent, opTarget.name)
                 }
-                if (backupDir.exists() && targetInParent.exists()) {
-                    runCatching { backupDir.deleteRecursively() }
+                if (Files.exists(backupDir.toPath(), LinkOption.NOFOLLOW_LINKS) && targetInParent.exists()) {
+                    deleteOrQuarantineOwnedSibling(backupDir, canonicalParent, opTarget.name)
                 }
             }
         }
@@ -508,35 +538,105 @@ object HexagonHtpRuntimeExtractor {
     private fun isOwnedSwapSibling(fileName: String, ownerName: String, marker: String): Boolean =
         parseSwapSiblingOwner(fileName, marker) == ownerName
 
+    private enum class SentinelProbeResult {
+        PRESENT,
+        ABSENT,
+        UNINSPECTABLE,
+    }
+
     private data class SwapRecoveryOutcome(
         val sentinelPreservationFailed: Boolean = false,
+        val uninspectable: Boolean = false,
+        val uninspectableReason: String? = null,
         val retainedSentinelBackups: List<File> = emptyList(),
     )
 
     /**
      * Recovers an interrupted two-move directory swap (`targetDir -> .bak-*`, `.stage-* -> targetDir`),
-     * verifies any tripped crash sentinel transfer without swallowing failures or deleting the last
-     * sentinel copy, and removes abandoned sibling `.bak-*` and `.stage-*` directories scoped strictly
+     * distinguishes uninspectable permission errors from absent files/backups, verifies any tripped
+     * crash sentinel transfer without swallowing failures or deleting the last sentinel copy, and
+     * deletes (or quarantines) abandoned sibling `.bak-*` and `.stage-*` directories scoped strictly
      * to [targetDir]'s exact owner name. Must be invoked while holding [withTargetLock].
      */
     private fun recoverInterruptedSwapLocked(targetDir: File, splitApkFile: File?): SwapRecoveryOutcome {
         val opTarget = normalizeOperationalTarget(targetDir)
         val parentDir = opTarget.parentFile ?: return SwapRecoveryOutcome()
-        if (!parentDir.exists() || !parentDir.isDirectory) return SwapRecoveryOutcome()
-        val canonicalParent = runCatching { parentDir.canonicalFile }.getOrNull() ?: return SwapRecoveryOutcome()
+        val parentAttrs = try {
+            Files.readAttributes(parentDir.toPath(), BasicFileAttributes::class.java)
+        } catch (_: NoSuchFileException) {
+            return SwapRecoveryOutcome()
+        } catch (err: Throwable) {
+            return SwapRecoveryOutcome(
+                uninspectable = true,
+                uninspectableReason = "Cannot inspect parent directory ${parentDir.name}: ${err.message}",
+            )
+        }
+        if (!parentAttrs.isDirectory) {
+            return SwapRecoveryOutcome(
+                uninspectable = true,
+                uninspectableReason = "Parent path is not a directory: ${parentDir.name}",
+            )
+        }
+        val canonicalParent = runCatching { parentDir.canonicalFile }.getOrElse { err ->
+            return SwapRecoveryOutcome(
+                uninspectable = true,
+                uninspectableReason = "Cannot canonicalize parent directory ${parentDir.name}: ${err.message}",
+            )
+        }
         val ownerName = opTarget.name
         val targetInParent = File(canonicalParent, ownerName)
         if (Files.isSymbolicLink(targetInParent.toPath())) return SwapRecoveryOutcome()
 
-        val siblings = canonicalParent.listFiles().orEmpty()
+        val siblings = try {
+            Files.newDirectoryStream(canonicalParent.toPath()).use { stream ->
+                stream.map { it.toFile() }
+            }
+        } catch (err: Throwable) {
+            return SwapRecoveryOutcome(
+                uninspectable = true,
+                uninspectableReason = "Cannot enumerate parent directory ${canonicalParent.name}: ${err.message}",
+            )
+        }
+
         val backupDirs = siblings
             .filter { !Files.isSymbolicLink(it.toPath()) && it.isDirectory && isOwnedSwapSibling(it.name, ownerName, BACKUP_MARKER) }
             .sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })
         val stageDirs = siblings
             .filter { !Files.isSymbolicLink(it.toPath()) && it.isDirectory && isOwnedSwapSibling(it.name, ownerName, STAGING_MARKER) }
 
-        val targetMissingOrEmpty = !targetInParent.exists() ||
-            (targetInParent.isDirectory && targetInParent.listFiles().orEmpty().isEmpty())
+        val targetExists = Files.exists(targetInParent.toPath(), LinkOption.NOFOLLOW_LINKS)
+        val initialTargetProbe = if (targetExists) probeSentinel(targetInParent) else SentinelProbeResult.ABSENT
+        if (initialTargetProbe == SentinelProbeResult.UNINSPECTABLE) {
+            return SwapRecoveryOutcome(
+                uninspectable = true,
+                uninspectableReason = "Cannot inspect active Hexagon runtime directory: ${targetInParent.name}",
+            )
+        }
+
+        val backupProbes = backupDirs.associateWith { probeSentinel(it) }
+        val uninspectableBackups = backupDirs.filter { backupProbes[it] == SentinelProbeResult.UNINSPECTABLE }
+        if (uninspectableBackups.isNotEmpty()) {
+            return SwapRecoveryOutcome(
+                uninspectable = true,
+                uninspectableReason = "Cannot inspect Hexagon backup directory: ${uninspectableBackups.first().name}",
+                retainedSentinelBackups = uninspectableBackups,
+            )
+        }
+
+        val targetMissingOrEmpty = if (!targetExists) {
+            true
+        } else if (!targetInParent.isDirectory) {
+            false
+        } else {
+            try {
+                Files.newDirectoryStream(targetInParent.toPath()).use { stream -> !stream.iterator().hasNext() }
+            } catch (err: Throwable) {
+                return SwapRecoveryOutcome(
+                    uninspectable = true,
+                    uninspectableReason = "Cannot enumerate active Hexagon directory ${targetInParent.name}: ${err.message}",
+                )
+            }
+        }
 
         var restoredBackup: File? = null
         if (targetMissingOrEmpty && backupDirs.isNotEmpty()) {
@@ -544,10 +644,10 @@ object HexagonHtpRuntimeExtractor {
             // committed cache; never resurrect corrupted .so files into targetDir.
             val validBackup = selectValidCommittedBackup(backupDirs, splitApkFile)
             if (validBackup != null) {
-                if (targetInParent.exists() && targetInParent.isDirectory && targetInParent.listFiles().orEmpty().isEmpty()) {
-                    runCatching { targetInParent.delete() }
+                if (targetInParent.exists() && targetInParent.isDirectory) {
+                    runCatching { Files.deleteIfExists(targetInParent.toPath()) }
                 }
-                if (!targetInParent.exists()) {
+                if (!Files.exists(targetInParent.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                     val moved = runCatching {
                         moveDirectory(validBackup, targetInParent)
                         ensurePrivateDirectory(targetInParent)
@@ -563,11 +663,15 @@ object HexagonHtpRuntimeExtractor {
         // Verify crash-sentinel transfer from any remaining backup sibling. Never swallow failures
         // or delete the backup holding the last copy of a tripped crash sentinel.
         val retainedSentinelBackups = mutableListOf<File>()
-        if (!hasRegularSentinel(targetInParent)) {
-            val sentinelBackups = backupDirs.filter { it != restoredBackup && it.exists() && hasRegularSentinel(it) }
+        if (probeSentinel(targetInParent) == SentinelProbeResult.ABSENT) {
+            val sentinelBackups = backupDirs.filter {
+                it != restoredBackup &&
+                    Files.exists(it.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                    backupProbes[it] == SentinelProbeResult.PRESENT
+            }
             if (sentinelBackups.isNotEmpty()) {
                 val transferOk = runCatching {
-                    if (!targetInParent.exists()) {
+                    if (!Files.exists(targetInParent.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                         ensurePrivateDirectory(targetInParent)
                     }
                     if (!targetInParent.isDirectory || Files.isSymbolicLink(targetInParent.toPath())) {
@@ -576,7 +680,7 @@ object HexagonHtpRuntimeExtractor {
                         transferSentinelVerified(sentinelBackups.first(), targetInParent.canonicalFile)
                     }
                 }.getOrDefault(false)
-                if (!transferOk || !hasRegularSentinel(targetInParent)) {
+                if (!transferOk || probeSentinel(targetInParent) != SentinelProbeResult.PRESENT) {
                     retainedSentinelBackups.addAll(sentinelBackups)
                 }
             }
@@ -584,19 +688,20 @@ object HexagonHtpRuntimeExtractor {
 
         // Clean up abandoned staging siblings and safe-to-delete backup siblings strictly owned by ownerName.
         for (stage in stageDirs) {
-            if (stage.exists()) {
-                runCatching { stage.deleteRecursively() }
+            if (Files.exists(stage.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                deleteOrQuarantineOwnedSibling(stage, canonicalParent, ownerName)
             }
         }
         val retainedSet = retainedSentinelBackups.toSet()
+        val finalTargetHasSentinel = probeSentinel(targetInParent) == SentinelProbeResult.PRESENT
         for (bak in backupDirs) {
-            if (bak == restoredBackup || !bak.exists()) continue
+            if (bak == restoredBackup || !Files.exists(bak.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
             if (bak in retainedSet) continue
-            if (hasRegularSentinel(bak) && !hasRegularSentinel(targetInParent)) {
+            if (backupProbes[bak] == SentinelProbeResult.PRESENT && !finalTargetHasSentinel) {
                 retainedSentinelBackups.add(bak)
                 continue
             }
-            runCatching { bak.deleteRecursively() }
+            deleteOrQuarantineOwnedSibling(bak, canonicalParent, ownerName)
         }
 
         return SwapRecoveryOutcome(
@@ -627,11 +732,42 @@ object HexagonHtpRuntimeExtractor {
         return null
     }
 
-    private fun hasRegularSentinel(dir: File): Boolean {
-        if (!dir.isDirectory || Files.isSymbolicLink(dir.toPath())) return false
-        val canonicalDir = runCatching { dir.canonicalFile }.getOrNull() ?: return false
-        val sentinel = File(canonicalDir, SENTINEL_FILENAME)
-        return isRegularChildFile(canonicalDir, sentinel)
+    private fun probeSentinel(dir: File): SentinelProbeResult {
+        val dirPath = dir.toPath()
+        val dirAttrs = try {
+            Files.readAttributes(dirPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return SentinelProbeResult.ABSENT
+        } catch (_: Throwable) {
+            return SentinelProbeResult.UNINSPECTABLE
+        }
+        if (dirAttrs.isSymbolicLink || !dirAttrs.isDirectory) {
+            return SentinelProbeResult.UNINSPECTABLE
+        }
+        val canonicalDir = runCatching { dir.canonicalFile }.getOrNull()
+            ?: return SentinelProbeResult.UNINSPECTABLE
+        val canonicalDirPath = canonicalDir.toPath()
+        val sentinelPath = canonicalDirPath.resolve(SENTINEL_FILENAME)
+        return try {
+            val sentinelAttrs = Files.readAttributes(
+                sentinelPath,
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+            if (sentinelAttrs.isSymbolicLink || !sentinelAttrs.isRegularFile) {
+                SentinelProbeResult.UNINSPECTABLE
+            } else {
+                SentinelProbeResult.PRESENT
+            }
+        } catch (_: NoSuchFileException) {
+            if (!Files.isExecutable(canonicalDirPath)) {
+                SentinelProbeResult.UNINSPECTABLE
+            } else {
+                SentinelProbeResult.ABSENT
+            }
+        } catch (_: Throwable) {
+            SentinelProbeResult.UNINSPECTABLE
+        }
     }
 
     private fun normalizeZipEntryName(rawName: String, isDirectory: Boolean): String {
@@ -990,11 +1126,13 @@ object HexagonHtpRuntimeExtractor {
         stagingDir: File,
         targetDir: File,
         backupDir: File,
+        canonicalParent: File,
+        ownerName: String,
     ) {
         var movedExistingToBackup = false
         var promotedStaging = false
         try {
-            if (targetDir.exists()) {
+            if (Files.exists(targetDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                 moveDirectory(targetDir, backupDir)
                 movedExistingToBackup = true
             }
@@ -1002,14 +1140,58 @@ object HexagonHtpRuntimeExtractor {
             promotedStaging = true
             ensurePrivateDirectory(targetDir)
             if (movedExistingToBackup) {
-                runCatching { backupDir.deleteRecursively() }
+                deleteOrQuarantineOwnedSibling(backupDir, canonicalParent, ownerName)
             }
         } catch (err: Throwable) {
-            if (!promotedStaging && movedExistingToBackup && !targetDir.exists() && backupDir.exists()) {
+            if (!promotedStaging && movedExistingToBackup &&
+                !Files.exists(targetDir.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                Files.exists(backupDir.toPath(), LinkOption.NOFOLLOW_LINKS)
+            ) {
                 runCatching { moveDirectory(backupDir, targetDir) }
             }
             throw err
         }
+    }
+
+    private fun deleteOwnedDirectoryRecursively(dir: File): Boolean {
+        val path = dir.toPath()
+        val attrs = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return true
+        } catch (_: Throwable) {
+            return false
+        }
+        if (attrs.isSymbolicLink || !attrs.isDirectory) {
+            return runCatching {
+                Files.deleteIfExists(path)
+                !Files.exists(path, LinkOption.NOFOLLOW_LINKS)
+            }.getOrDefault(false)
+        }
+        dir.setReadable(true, true)
+        dir.setWritable(true, true)
+        dir.setExecutable(true, true)
+        val children = runCatching {
+            Files.newDirectoryStream(path).use { stream -> stream.map { it.toFile() } }
+        }.getOrNull() ?: return false
+        var allDeleted = true
+        for (child in children) {
+            if (!deleteOwnedDirectoryRecursively(child)) {
+                allDeleted = false
+            }
+        }
+        if (!allDeleted) return false
+        return runCatching {
+            Files.deleteIfExists(path)
+            !Files.exists(path, LinkOption.NOFOLLOW_LINKS)
+        }.getOrDefault(false)
+    }
+
+    private fun deleteOrQuarantineOwnedSibling(dir: File, canonicalParent: File, ownerName: String): Boolean {
+        if (deleteOwnedDirectoryRecursively(dir)) return true
+        val quarantined = newSwapSiblingDir(canonicalParent, ownerName, DISCARDED_MARKER)
+        runCatching { moveDirectory(dir, quarantined) }
+        return !Files.exists(dir.toPath(), LinkOption.NOFOLLOW_LINKS)
     }
 
     private fun moveDirectory(source: File, destination: File) {
