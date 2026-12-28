@@ -243,6 +243,7 @@ export class GlobalDictationController implements Module {
   #stopReason: GlobalDictationStopReason | null = null;
   #noticeCode: GlobalDictationNoticeCode | null = null;
   #noticeMessage: string | null = null;
+  #capsuleVisible = false;
   #escapeHookRegistered = false;
   #disposed = false;
 
@@ -350,6 +351,7 @@ export class GlobalDictationController implements Module {
     this.#blockedReason = null;
     this.#setNotice(null, null);
     this.#state = this.#settings.enabled ? "idle" : "disabled";
+    this.#capsuleVisible = false;
     this.#capsuleView?.hide();
     this.#capsuleView?.destroy();
     this.#syncEscapeHook();
@@ -465,7 +467,7 @@ export class GlobalDictationController implements Module {
       noticeCode: this.#noticeCode,
       noticeMessage: this.#noticeMessage,
       permissions,
-      capsuleVisible: this.#capsuleView?.isVisible() ?? false,
+      capsuleVisible: this.#isCapsuleVisible(),
       updatedAtMs: this.#now(),
     };
   }
@@ -516,6 +518,7 @@ export class GlobalDictationController implements Module {
           "meeting_recording_active",
           "Global dictation is paused while a meeting recording is active.",
         );
+        this.#syncCapsule("update");
         this.#emitState();
       }
       return;
@@ -652,13 +655,41 @@ export class GlobalDictationController implements Module {
 
   /**
    * Called by the Electron capsule host when the overlay window closes or its
-   * renderer exits unexpectedly so the temporary Escape shortcut is released.
+   * renderer exits unexpectedly so active dictation work is aborted cleanly
+   * and the temporary Escape shortcut is released.
    */
   handleCapsuleVisibilityLost(): void {
-    this.#syncEscapeHook();
-    if (!this.#disposed) {
-      this.#emitState();
+    this.#capsuleVisible = false;
+    if (this.#disposed) {
+      this.#syncEscapeHook();
+      return;
     }
+
+    const hasActiveWork =
+      this.#activeSession !== null ||
+      this.#state === "listening" ||
+      this.#state === "transcribing" ||
+      this.#state === "injecting";
+    if (hasActiveWork) {
+      this.#abortActiveSession("user_escape");
+      this.#previewText = "";
+      this.#elapsedMs = 0;
+      if (this.#settings.enabled && this.#isMeetingRecordingActiveNow()) {
+        this.#state = "blocked";
+        this.#blockedReason = "meeting_recording_active";
+        this.#setNotice(
+          "meeting_recording_active",
+          "Global dictation is paused while a meeting recording is active.",
+        );
+      } else {
+        this.#blockedReason = null;
+        this.#setNotice("dictation_cancelled", "Dictation cancelled.");
+        this.#state = this.#settings.enabled ? "idle" : "disabled";
+      }
+    }
+
+    this.#syncEscapeHook();
+    this.#emitState();
   }
 
   async copyLastDictation(): Promise<GlobalDictationCopyResult> {
@@ -678,6 +709,8 @@ export class GlobalDictationController implements Module {
       this.#blockedReason = null;
       this.#setNotice(null, null);
       this.#hideCapsule();
+    } else if (this.#isCapsuleVisible()) {
+      this.#syncCapsule("update");
     }
     this.#emitState();
     return this.getState();
@@ -686,7 +719,7 @@ export class GlobalDictationController implements Module {
   setPreviewExpanded(expanded: boolean): GlobalDictationStateSnapshot {
     this.#previewExpanded = Boolean(expanded);
     this.#capsuleView?.setExpanded(this.#previewExpanded);
-    if (this.#capsuleView?.isVisible()) {
+    if (this.#isCapsuleVisible()) {
       this.#syncCapsule("update");
     }
     this.#emitState();
@@ -1110,9 +1143,10 @@ export class GlobalDictationController implements Module {
           this.#teardownCaptureSession(session.capture),
         );
       }
-      if (this.#activeSession === session) {
-        this.#activeSession = null;
+      if (this.#activeSession !== session) {
+        return { ok: false, state: this.getState() };
       }
+      this.#activeSession = null;
       this.#previewText = "";
       this.#state = this.#settings.enabled ? "idle" : "disabled";
       this.#blockedReason =
@@ -1288,6 +1322,7 @@ export class GlobalDictationController implements Module {
     // Guard 3 & Guard 4: Verify permissions and probe focused field fail-closed
     // BEFORE invoking text injection.
     this.#state = "injecting";
+    this.#syncCapsule("update");
     this.#emitState();
 
     const perms = defaultPermissionState(
@@ -1568,7 +1603,17 @@ export class GlobalDictationController implements Module {
     this.#noticeMessage = message;
   }
 
+  #isCapsuleVisible(): boolean {
+    if (!this.#capsuleVisible) return false;
+    if (!this.#capsuleView?.isVisible()) {
+      this.#capsuleVisible = false;
+      return false;
+    }
+    return true;
+  }
+
   #hideCapsule(): void {
+    this.#capsuleVisible = false;
     this.#capsuleView?.hide();
     this.#syncEscapeHook();
   }
@@ -1577,15 +1622,11 @@ export class GlobalDictationController implements Module {
     if (!this.#escapeHook) return;
     const shouldBeRegistered =
       !this.#disposed &&
-      (this.#activeSession !== null ||
-        (this.#capsuleView?.isVisible() ?? false));
+      (this.#activeSession !== null || this.#isCapsuleVisible());
     if (shouldBeRegistered && !this.#escapeHookRegistered) {
       this.#escapeHookRegistered = true;
       this.#escapeHook.register(() => {
-        if (
-          this.#activeSession !== null ||
-          (this.#capsuleView?.isVisible() ?? false)
-        ) {
+        if (this.#activeSession !== null || this.#isCapsuleVisible()) {
           void this.cancelSession("user_escape");
         }
       });
@@ -1619,7 +1660,8 @@ export class GlobalDictationController implements Module {
     };
     if (action === "show") {
       this.#capsuleView.showInactive(payload);
-    } else if (this.#capsuleView.isVisible()) {
+      this.#capsuleVisible = this.#capsuleView.isVisible();
+    } else if (this.#isCapsuleVisible()) {
       this.#capsuleView.update(payload);
     }
     this.#syncEscapeHook();

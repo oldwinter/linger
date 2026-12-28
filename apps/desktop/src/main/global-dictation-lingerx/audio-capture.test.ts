@@ -1670,4 +1670,350 @@ describe("Win11 DirectShow audio capture resolution and bounded stderr (#2908)",
       collector.clear();
     }
   });
+
+  it("ranks a 31-unit WinMM truncated hint with a trailing space ahead of a shorter trimmed device name", () => {
+    const truncatedHint = "Studio Microphone (USB) Desk 1 ";
+    expect(truncatedHint.length).toBe(31);
+
+    const parsedHint = parseWindowsDefaultAudioEndpointOutput(
+      JSON.stringify({ defaultDeviceName: truncatedHint }),
+    );
+    expect(parsedHint).toEqual({ defaultDeviceName: truncatedHint });
+
+    const shorterTrimmed = { name: "Studio Microphone (USB) Desk 1" };
+    const longerPrefixMatch = { name: "Studio Microphone (USB) Desk 1 Front" };
+
+    // A 31-unit hint ending in a space must match the longer exact-prefix device
+    // ahead of the shorter 30-unit trimmed name.
+    expect(
+      selectWindowsDshowAudioDevices(
+        [shorterTrimmed, longerPrefixMatch],
+        parsedHint,
+      ),
+    ).toEqual([longerPrefixMatch, shorterTrimmed]);
+
+    // A non-truncated hint (< 31 units) continues to rank the exact trimmed match first.
+    const nonTruncatedHint = "Studio Microphone (USB) Desk 1";
+    expect(nonTruncatedHint.length).toBe(30);
+    expect(
+      selectWindowsDshowAudioDevices([longerPrefixMatch, shorterTrimmed], {
+        defaultDeviceName: nonTruncatedHint,
+      }),
+    ).toEqual([shorterTrimmed, longerPrefixMatch]);
+
+    // An exact untrimmed 31-unit match ranks ahead of a longer prefix candidate.
+    const exact31NoTrailingSpace = { name: "Studio Microphone (USB) Desk 10" };
+    const longer31NoTrailingSpace = {
+      name: "Studio Microphone (USB) Desk 10 Front",
+    };
+    expect(exact31NoTrailingSpace.name.length).toBe(31);
+    expect(
+      selectWindowsDshowAudioDevices(
+        [longer31NoTrailingSpace, exact31NoTrailingSpace],
+        { defaultDeviceName: exact31NoTrailingSpace.name },
+      ),
+    ).toEqual([exact31NoTrailingSpace, longer31NoTrailingSpace]);
+
+    const exact31TrailingSpace = { name: truncatedHint };
+    expect(
+      selectWindowsDshowAudioDevices(
+        [longerPrefixMatch, exact31TrailingSpace],
+        parsedHint,
+      ),
+    ).toEqual([exact31TrailingSpace, longerPrefixMatch]);
+  });
+
+  it("preserves pending stderr diagnostics through close and grace timeout when stop() intervenes after unexpected exit", async () => {
+    vi.useFakeTimers();
+
+    // Case A: stderr arrives between exit and close while stop() is awaiting finalization.
+    const emitter = new EventEmitter();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let exitCode: number | null = null;
+    const child = Object.defineProperties(
+      emitter,
+      Object.getOwnPropertyDescriptors({
+        pid: 9801,
+        stdout,
+        stderr,
+        get exitCode() {
+          return exitCode;
+        },
+        get signalCode() {
+          return null;
+        },
+        killed: false,
+        kill: vi.fn(() => true),
+      }),
+    ) as unknown as ChildProcess;
+
+    const allocatedBuffers: Buffer[] = [];
+    const origFrom = Buffer.from.bind(Buffer);
+    const fromSpy = vi.spyOn(Buffer, "from").mockImplementation((...args) => {
+      const buf = (origFrom as (...inner: unknown[]) => Buffer<ArrayBuffer>)(
+        ...args,
+      );
+      if (args[0] instanceof Uint8Array) {
+        allocatedBuffers.push(buf);
+      }
+      return buf;
+    });
+
+    try {
+      const onError = vi.fn();
+      const capture = createDefaultAudioCapture({
+        platform: "darwin",
+        stderrCloseGraceMs: 100,
+        spawnImpl: () => {
+          queueMicrotask(() => {
+            emitter.emit("spawn");
+            stdout.write(origFrom([1, 2, 3, 4]));
+          });
+          return child;
+        },
+      });
+
+      const session = await capture.start({
+        signal: new AbortController().signal,
+        onError,
+      });
+
+      // Child exits unexpectedly before trailing stderr and close arrive.
+      exitCode = 1;
+      emitter.emit("exit", 1, null);
+      expect(onError).not.toHaveBeenCalled();
+
+      // Caller invokes stop() during the exit -> close window.
+      let stopSettled = false;
+      const stopPromise = session.stop().then((result) => {
+        stopSettled = true;
+        return result;
+      });
+      await Promise.resolve();
+      expect(stopSettled).toBe(false);
+      expect(onError).not.toHaveBeenCalled();
+
+      // Trailing stderr arrives and close completes finalization.
+      stderr.write(
+        origFrom("[dshow] Audio endpoint disconnected during capture\n"),
+      );
+      stderr.end();
+      emitter.emit("close", 1, null);
+
+      await expect(stopPromise).resolves.toBeNull();
+      expect(stopSettled).toBe(true);
+      expect(onError).toHaveBeenCalledTimes(1);
+      const err = onError.mock.calls[0]?.[0] as Error | undefined;
+      expect(err).toBeInstanceOf(Error);
+      expect(err?.message).toContain(
+        "Audio endpoint disconnected during capture",
+      );
+      expect(allocatedBuffers.length).toBeGreaterThan(0);
+      expect(allocatedBuffers.every((buf) => buf.every((b) => b === 0))).toBe(
+        true,
+      );
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Case B: close never fires while stop() intervenes -> grace timer preserves stderr and zeroizes buffers.
+      const emitter2 = new EventEmitter();
+      const stdout2 = new PassThrough();
+      const stderr2 = new PassThrough();
+      let exitCode2: number | null = null;
+      const child2 = Object.defineProperties(
+        emitter2,
+        Object.getOwnPropertyDescriptors({
+          pid: 9802,
+          stdout: stdout2,
+          stderr: stderr2,
+          get exitCode() {
+            return exitCode2;
+          },
+          get signalCode() {
+            return null;
+          },
+          killed: false,
+          kill: vi.fn(() => true),
+        }),
+      ) as unknown as ChildProcess;
+
+      const onError2 = vi.fn();
+      const capture2 = createDefaultAudioCapture({
+        platform: "darwin",
+        stderrCloseGraceMs: 80,
+        spawnImpl: () => {
+          queueMicrotask(() => {
+            emitter2.emit("spawn");
+            stdout2.write(origFrom([5, 6, 7, 8]));
+          });
+          return child2;
+        },
+      });
+
+      const session2 = await capture2.start({
+        signal: new AbortController().signal,
+        onError: onError2,
+      });
+
+      exitCode2 = 2;
+      emitter2.emit("exit", 2, null);
+      const stopPromise2 = session2.stop();
+      stderr2.write(
+        origFrom("[rec] trailing stderr finalized on grace expiry\n"),
+      );
+      await Promise.resolve();
+      expect(onError2).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(80);
+      await expect(stopPromise2).resolves.toBeNull();
+      expect(onError2).toHaveBeenCalledTimes(1);
+      expect((onError2.mock.calls[0]?.[0] as Error).message).toContain(
+        "trailing stderr finalized on grace expiry",
+      );
+      expect(allocatedBuffers.every((buf) => buf.every((b) => b === 0))).toBe(
+        true,
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      fromSpy.mockRestore();
+    }
+  });
+
+  it("kills the spawned child and preserves stderr diagnostics on post-spawn error in trySpawnCapture, allowing clean failover", async () => {
+    const multiDshowOutput = [
+      '[dshow @ 000001] "Busy Primary Mic" (audio)',
+      '[dshow @ 000001]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{aaaa1111-1111-1111-1111-111111111111}"',
+      '[dshow @ 000001] "Fallback USB Mic" (audio)',
+      '[dshow @ 000001]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{bbbb2222-2222-2222-2222-222222222222}"',
+    ].join("\r\n");
+
+    // Case A: candidate #1 emits a post-spawn error after stderr "Device busy" ->
+    // child #1 is killed and failover to candidate #2 succeeds cleanly.
+    const mic1 = createFakeChild({
+      pid: 9901,
+      ignoreSigterm: true,
+      emitSpawn: false,
+    });
+    const mic2 = createFakeChild({ pid: 9902, emitSpawn: false });
+    const killedTreePids: number[] = [];
+    const attemptedInputs: string[] = [];
+
+    const failoverCapture = createDefaultAudioCapture({
+      platform: "win32",
+      startupProbeTimeoutMs: 500,
+      killWindowsProcessTree: vi.fn(async (pid: number) => {
+        killedTreePids.push(pid);
+        if (pid === 9901) {
+          mic1.emitExit(null, "SIGKILL");
+        } else if (pid === 9902) {
+          mic2.emitExit(null, "SIGTERM");
+        }
+      }),
+      spawnImpl: (file, args) => {
+        if (file === "ffmpeg" && args.includes("-list_devices")) {
+          return createFakeProbeChild({
+            pid: 9900,
+            exitCode: 1,
+            stderrText: multiDshowOutput,
+          }).child;
+        }
+        if (file === "powershell.exe") {
+          return createFakeProbeChild({ pid: 9903, stdoutText: "{}" }).child;
+        }
+        attemptedInputs.push(args[args.indexOf("-i") + 1] ?? "");
+        if (attemptedInputs.length === 1) {
+          queueMicrotask(() => {
+            mic1.child.emit("spawn");
+            mic1.stderr.write("[dshow] Device busy\r\n");
+            mic1.child.emit("error", new Error("pipe broken"));
+          });
+          return mic1.child;
+        }
+        queueMicrotask(() => {
+          mic2.child.emit("spawn");
+          mic2.stdout.write(Buffer.from([0x11, 0x22, 0x33, 0x44]));
+        });
+        return mic2.child;
+      },
+    });
+
+    const session = await failoverCapture.start({
+      signal: new AbortController().signal,
+    });
+    expect(killedTreePids).toEqual([9901]);
+    expect(attemptedInputs).toHaveLength(2);
+    const wav = await session.stop();
+    expect(wav?.subarray(44)).toEqual(Buffer.from([0x11, 0x22, 0x33, 0x44]));
+
+    // Case B: when every candidate fails with a post-spawn error after emitting
+    // "Device busy" on stderr, the spawned child is killed, "Device busy" is
+    // preserved in failure diagnostics, and stderr buffers are zeroized.
+    const allocatedStderrBuffers: Buffer[] = [];
+    const origFrom = Buffer.from.bind(Buffer);
+    const fromSpy = vi.spyOn(Buffer, "from").mockImplementation((...args) => {
+      const buf = (origFrom as (...inner: unknown[]) => Buffer<ArrayBuffer>)(
+        ...args,
+      );
+      if (args[0] instanceof Uint8Array) {
+        allocatedStderrBuffers.push(buf);
+      }
+      return buf;
+    });
+
+    try {
+      const singleDshowOutput = [
+        '[dshow @ 000001] "Busy Primary Mic" (audio)',
+        '[dshow @ 000001]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{aaaa1111-1111-1111-1111-111111111111}"',
+      ].join("\r\n");
+      const failingChild = createFakeChild({
+        pid: 9911,
+        ignoreSigterm: true,
+        emitSpawn: false,
+      });
+      const killWindowsProcessTree = vi.fn(async (pid: number) => {
+        if (pid === 9911) {
+          failingChild.emitExit(null, "SIGKILL");
+        }
+      });
+
+      const allFailedCapture = createDefaultAudioCapture({
+        platform: "win32",
+        startupProbeTimeoutMs: 500,
+        killWindowsProcessTree,
+        spawnImpl: (file, args) => {
+          if (file === "ffmpeg" && args.includes("-list_devices")) {
+            return createFakeProbeChild({
+              pid: 9910,
+              exitCode: 1,
+              stderrText: singleDshowOutput,
+            }).child;
+          }
+          if (file === "powershell.exe") {
+            return createFakeProbeChild({ pid: 9912, stdoutText: "{}" }).child;
+          }
+          queueMicrotask(() => {
+            failingChild.child.emit("spawn");
+            failingChild.stderr.write(origFrom("[dshow] Device busy\r\n"));
+            failingChild.child.emit("error", new Error("pipe broken"));
+          });
+          return failingChild.child;
+        },
+      });
+
+      await expect(
+        allFailedCapture.start({ signal: new AbortController().signal }),
+      ).rejects.toMatchObject({
+        name: "AudioCaptureError",
+        code: "device_open_failed",
+        message: expect.stringMatching(/pipe broken.*Device busy/i),
+      } satisfies Partial<AudioCaptureError>);
+      expect(killWindowsProcessTree).toHaveBeenCalledWith(9911);
+      expect(allocatedStderrBuffers.length).toBeGreaterThan(0);
+      expect(
+        allocatedStderrBuffers.every((buf) => buf.every((b) => b === 0)),
+      ).toBe(true);
+    } finally {
+      fromSpy.mockRestore();
+    }
+  });
 });

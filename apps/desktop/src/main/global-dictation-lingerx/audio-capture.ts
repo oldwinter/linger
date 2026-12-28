@@ -408,17 +408,21 @@ export function selectWindowsDshowAudioDevices(
     if (commGuid && deviceMatchesEndpointGuid(device, commGuid)) return 0;
     if (consoleGuid && deviceMatchesEndpointGuid(device, consoleGuid)) return 1;
     if (trimmedHintLower) {
-      const candidate = device.name.trim().toLowerCase();
-      if (candidate === trimmedHintLower) return 2;
-      // WinMM `waveInGetDevCapsW` truncates `szPname` to 31 UTF-16 code units.
-      // Match strictly forward against longer DirectShow friendly names so a
-      // short device like "Mic" can never match a truncated 31-char hint.
-      if (
-        isTruncatedWinmmHint &&
-        candidate.length > rawHintLower.length &&
-        candidate.startsWith(rawHintLower)
-      ) {
-        return 3;
+      if (isTruncatedWinmmHint) {
+        const candidateLower = device.name.toLowerCase();
+        if (candidateLower === rawHintLower) return 2;
+        // WinMM `waveInGetDevCapsW` truncates `szPname` to 31 UTF-16 code units.
+        // Match strictly forward against longer DirectShow friendly names using
+        // the untrimmed 31-unit hint so a trailing space at the truncation
+        // boundary cannot falsely exact-match a shorter trimmed device name.
+        if (
+          candidateLower.length > rawHintLower.length &&
+          candidateLower.startsWith(rawHintLower)
+        ) {
+          return 3;
+        }
+      } else if (device.name.trim().toLowerCase() === trimmedHintLower) {
+        return 2;
       }
     }
     return 4;
@@ -585,6 +589,14 @@ function formatUnexpectedExitError(
 ): Error {
   const base = `Audio capture process exited unexpectedly (code: ${String(code)}, signal: ${String(signal)})`;
   return new Error(stderrDetail ? `${base}: ${stderrDetail}` : `${base}.`);
+}
+
+function formatCaptureErrorWithStderr(err: Error, stderrDetail: string): Error {
+  if (!stderrDetail) return err;
+  const base = err.message.trim() || "Audio capture process error";
+  const wrapped = new Error(`${base}: ${stderrDetail}`);
+  wrapped.name = err.name;
+  return wrapped;
 }
 
 function alignPcmByteLength(byteLength: number): number {
@@ -1319,7 +1331,11 @@ type SpawnAttemptResult =
       readonly initialChunks: Buffer[];
       readonly detachStartupStdout: () => void;
     }
-  | { readonly kind: "failed"; readonly error: Error }
+  | {
+      readonly kind: "failed";
+      readonly error: Error;
+      readonly hasStderrDetail: boolean;
+    }
   | { readonly kind: "unavailable" }
   | { readonly kind: "aborted" };
 
@@ -1461,6 +1477,7 @@ function trySpawnCapture(
       resolve({
         kind: "failed",
         error: formatUnexpectedExitError(code, exitSignal, stderrDetail),
+        hasStderrDetail: stderrDetail.length > 0,
       });
     };
 
@@ -1498,11 +1515,73 @@ function trySpawnCapture(
       detachStartupLifecycle();
       detachStartupStdout();
       zeroInitialChunks();
-      detachStderrListener();
-      stderrCollector.clear();
-      resolve(
-        spawned ? { kind: "failed", error: err } : { kind: "unavailable" },
-      );
+      if (!spawned) {
+        detachStderrListener();
+        stderrCollector.clear();
+        resolve({ kind: "unavailable" });
+        return;
+      }
+
+      // Guard against secondary error events while terminating the spawned child.
+      child.on("error", () => undefined);
+      let childClosed = false;
+      const onPostErrorClose = (): void => {
+        childClosed = true;
+      };
+      child.once("close", onPostErrorClose);
+
+      const lifecycle = attachChildLifecycle(child, {
+        platform,
+        ...lifecycleOpts,
+      });
+
+      const finalizePostSpawnError = (): void => {
+        child.off("close", onPostErrorClose);
+        stderrCollector.drain(child.stderr);
+        const stderrDetail = stderrCollector.readSanitized();
+        detachStderrListener();
+        stderrCollector.clear();
+        if (signal.aborted) {
+          resolve({ kind: "aborted" });
+          return;
+        }
+        resolve({
+          kind: "failed",
+          error: formatCaptureErrorWithStderr(err, stderrDetail),
+          hasStderrDetail: stderrDetail.length > 0,
+        });
+      };
+
+      void lifecycle.terminate().then(() => {
+        const stderrStream = child.stderr;
+        if (
+          signal.aborted ||
+          childClosed ||
+          !stderrStream ||
+          stderrStream.readableEnded ||
+          stderrStream.destroyed
+        ) {
+          finalizePostSpawnError();
+          return;
+        }
+        let done = false;
+        const finish = (): void => {
+          if (done) return;
+          done = true;
+          clearTimeout(graceTimer);
+          child.off("close", finish);
+          stderrStream.off("end", finish);
+          stderrStream.off("close", finish);
+          signal.removeEventListener("abort", finish);
+          finalizePostSpawnError();
+        };
+        const graceTimer = setTimeout(finish, stderrCloseGraceMs);
+        graceTimer.unref?.();
+        child.once("close", finish);
+        stderrStream.once("end", finish);
+        stderrStream.once("close", finish);
+        signal.addEventListener("abort", finish, { once: true });
+      });
     };
 
     const onEarlyClose = (
@@ -1671,6 +1750,7 @@ export function createDefaultAudioCapture(
       let spawned: Extract<SpawnAttemptResult, { kind: "spawned" }> | null =
         null;
       let lastFailureError: Error | null = null;
+      let lastFailureHasStderrDetail = false;
       for (const cmd of commands) {
         if (options.signal.aborted) {
           throw new AudioCaptureAbortedError();
@@ -1691,10 +1771,10 @@ export function createDefaultAudioCapture(
         if (attempt.kind === "failed") {
           if (
             !lastFailureError ||
-            (attempt.error.message.includes("): ") &&
-              !lastFailureError.message.includes("): "))
+            (attempt.hasStderrDetail && !lastFailureHasStderrDetail)
           ) {
             lastFailureError = attempt.error;
+            lastFailureHasStderrDetail = attempt.hasStderrDetail;
           }
           continue;
         }
@@ -1743,6 +1823,8 @@ export function createDefaultAudioCapture(
         readonly code: number | null;
         readonly signal: NodeJS.Signals | null;
       } | null = null;
+      let pendingUnexpectedExitPromise: Promise<void> | null = null;
+      let resolvePendingUnexpectedExit: (() => void) | null = null;
       const startedAt = Date.now();
 
       // Transfer any PCM chunks buffered during the startup probe seamlessly
@@ -1804,12 +1886,20 @@ export function createDefaultAudioCapture(
         activeChild.off("close", onUnexpectedClose);
       };
 
+      const settlePendingUnexpectedExit = (): void => {
+        const resolvePending = resolvePendingUnexpectedExit;
+        resolvePendingUnexpectedExit = null;
+        pendingUnexpectedExitPromise = null;
+        resolvePending?.();
+      };
+
       const onAbort = (): void => {
         if (stopped) return;
         stopped = true;
         unexpectedExitReported = true;
         detachActiveListeners();
         clearBuffers();
+        settlePendingUnexpectedExit();
         void lifecycle.terminate();
       };
 
@@ -1819,6 +1909,7 @@ export function createDefaultAudioCapture(
         unexpectedExitReported = true;
         detachActiveListeners();
         clearBuffers();
+        settlePendingUnexpectedExit();
         void lifecycle.terminate();
         options.onError?.(err);
       };
@@ -1836,9 +1927,13 @@ export function createDefaultAudioCapture(
         const stderrDetail = stderrCollector.readSanitized();
         detachStderrListener();
         clearBuffers();
-        options.onError?.(
-          formatUnexpectedExitError(code, signal, stderrDetail),
-        );
+        try {
+          options.onError?.(
+            formatUnexpectedExitError(code, signal, stderrDetail),
+          );
+        } finally {
+          settlePendingUnexpectedExit();
+        }
       };
 
       const onUnexpectedClose = (
@@ -1878,6 +1973,9 @@ export function createDefaultAudioCapture(
           finalizeUnexpectedExit(code, signal);
           return;
         }
+        pendingUnexpectedExitPromise = new Promise<void>((resolve) => {
+          resolvePendingUnexpectedExit = resolve;
+        });
         exitGraceTimer = setTimeout(() => {
           exitGraceTimer = undefined;
           const info = pendingExitInfo;
@@ -1946,6 +2044,14 @@ export function createDefaultAudioCapture(
       return {
         async stop(): Promise<Buffer | null> {
           if (stopped) {
+            if (pendingUnexpectedExitPromise) {
+              // Wait through `close` or the bounded stderr grace window so
+              // trailing diagnostics from an unexpected exit are preserved
+              // and reported before clearing stderr buffers.
+              await pendingUnexpectedExitPromise;
+              await lifecycle.terminate();
+              return null;
+            }
             unexpectedExitReported = true;
             detachActiveListeners();
             clearBuffers();
@@ -1986,6 +2092,7 @@ export function createDefaultAudioCapture(
           unexpectedExitReported = true;
           detachActiveListeners();
           clearBuffers();
+          settlePendingUnexpectedExit();
           return lifecycle.terminate();
         },
         waitForExit(): Promise<void> {
