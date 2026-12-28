@@ -21,12 +21,13 @@ import (
 )
 
 const (
-	defaultPeerStaleTTL          = 60 * time.Second
-	defaultFailureThreshold      = 3
-	defaultOpenCooldown          = 30 * time.Second
-	defaultMaxRTTMs              = 250.0
-	defaultMaxPeers              = 1024
-	maxEndpointExpiredWatermarks = 64
+	defaultPeerStaleTTL       = 60 * time.Second
+	defaultFailureThreshold   = 3
+	defaultOpenCooldown       = 30 * time.Second
+	defaultMaxRTTMs           = 250.0
+	defaultMaxPeers           = 1024
+	maxEndpointHistoryEntries = 64
+	maxSampleReceipts         = 64
 )
 
 // RouterConfig controls peer freshness, circuit-breaker thresholds, and scoring weights.
@@ -105,78 +106,291 @@ type endpointKey struct {
 	url    string
 }
 
-type endpointExpiredState struct {
-	clampedWatermark time.Time
-	futureWatermark  time.Time
+type sampleTimeKey struct {
+	sec  int64
+	nsec int32
+}
+
+func makeSampleTimeKey(t time.Time) sampleTimeKey {
+	u := t.UTC()
+	return sampleTimeKey{sec: u.Unix(), nsec: int32(u.Nanosecond())}
+}
+
+type sampleReceipt struct {
+	key         sampleTimeKey
+	rawTime     time.Time
+	effectiveAt time.Time
+	expired     bool
+	lastTouched uint64
+	insertSeq   uint64
+}
+
+type sampleHistory struct {
+	receipts         map[sampleTimeKey]*sampleReceipt
+	expiredWatermark time.Time
+	latestEffective  time.Time
+	touchSeq         uint64
+	insertSeq        uint64
+	lastTouched      uint64
+}
+
+func newSampleHistory() *sampleHistory {
+	return &sampleHistory{
+		receipts: make(map[sampleTimeKey]*sampleReceipt),
+	}
+}
+
+func (h *sampleHistory) needsReconcile(now time.Time, ttl time.Duration) bool {
+	if h == nil {
+		return false
+	}
+	if !h.latestEffective.IsZero() && now.Before(h.latestEffective) {
+		return true
+	}
+	for _, r := range h.receipts {
+		if r.expired {
+			continue
+		}
+		if now.Before(r.effectiveAt) {
+			return true
+		}
+		if ttl > 0 && now.Sub(r.effectiveAt) > ttl {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *sampleHistory) reconcile(now time.Time, ttl time.Duration) {
+	if h == nil {
+		return
+	}
+	if !h.latestEffective.IsZero() && now.Before(h.latestEffective) {
+		h.latestEffective = now
+	}
+	for _, r := range h.receipts {
+		if r.expired {
+			continue
+		}
+		if now.Before(r.effectiveAt) {
+			r.effectiveAt = now
+			continue
+		}
+		if ttl > 0 && now.Sub(r.effectiveAt) > ttl {
+			r.expired = true
+			h.expiredWatermark = maxTime(h.expiredWatermark, r.effectiveAt)
+		}
+	}
+}
+
+func (h *sampleHistory) markExpiredAt(effectiveAt time.Time) {
+	if h == nil || effectiveAt.IsZero() {
+		return
+	}
+	h.expiredWatermark = maxTime(h.expiredWatermark, effectiveAt)
+}
+
+func (h *sampleHistory) recordLive(now time.Time) uint64 {
+	if h.receipts == nil {
+		h.receipts = make(map[sampleTimeKey]*sampleReceipt)
+	}
+	h.touchSeq++
+	h.insertSeq++
+	seq := h.insertSeq
+	h.latestEffective = maxTime(h.latestEffective, now)
+	key := makeSampleTimeKey(now)
+	if existing, ok := h.receipts[key]; ok {
+		existing.lastTouched = h.touchSeq
+		if !existing.expired {
+			existing.effectiveAt = now
+			existing.insertSeq = seq
+		}
+		return seq
+	}
+	h.evictReceiptIfFullLocked()
+	h.receipts[key] = &sampleReceipt{
+		key:         key,
+		rawTime:     now,
+		effectiveAt: now,
+		expired:     false,
+		lastTouched: h.touchSeq,
+		insertSeq:   seq,
+	}
+	return seq
+}
+
+// resolve maps an explicit caller timestamp rawT to its effective ingestion time,
+// sticky expiration state, and monotonic receipt sequence. Lookups in receipts run
+// unconditionally first so previously clamped, rolled-back, omitted, or caught-up
+// samples never lose their replay identity.
+func (h *sampleHistory) resolve(rawT, now time.Time, ttl time.Duration) (effectiveAt time.Time, expired bool, seq uint64) {
+	if h.receipts == nil {
+		h.receipts = make(map[sampleTimeKey]*sampleReceipt)
+	}
+	key := makeSampleTimeKey(rawT)
+	if r, ok := h.receipts[key]; ok {
+		h.touchSeq++
+		r.lastTouched = h.touchSeq
+		if !r.expired {
+			if !now.IsZero() && now.Before(r.effectiveAt) {
+				r.effectiveAt = now
+			}
+			if !now.IsZero() && ttl > 0 && now.Sub(r.effectiveAt) > ttl {
+				r.expired = true
+				h.expiredWatermark = maxTime(h.expiredWatermark, r.effectiveAt)
+			}
+		}
+		if !r.expired {
+			h.latestEffective = maxTime(h.latestEffective, r.effectiveAt)
+		}
+		return r.effectiveAt, r.expired, r.insertSeq
+	}
+
+	eff := rawT
+	if !now.IsZero() && eff.After(now) {
+		eff = now
+	}
+	exp := false
+	if !now.IsZero() && ttl > 0 && now.Sub(eff) > ttl {
+		exp = true
+	}
+	if !h.expiredWatermark.IsZero() && !eff.After(h.expiredWatermark) {
+		exp = true
+	}
+	if exp {
+		h.expiredWatermark = maxTime(h.expiredWatermark, eff)
+	} else {
+		h.latestEffective = maxTime(h.latestEffective, eff)
+	}
+
+	h.touchSeq++
+	h.insertSeq++
+	h.evictReceiptIfFullLocked()
+	r := &sampleReceipt{
+		key:         key,
+		rawTime:     rawT,
+		effectiveAt: eff,
+		expired:     exp,
+		lastTouched: h.touchSeq,
+		insertSeq:   h.insertSeq,
+	}
+	h.receipts[key] = r
+	return r.effectiveAt, r.expired, r.insertSeq
+}
+
+func (h *sampleHistory) evictReceiptIfFullLocked() {
+	if len(h.receipts) < maxSampleReceipts {
+		return
+	}
+	var (
+		victimKey   sampleTimeKey
+		victimTier  int
+		victimTouch uint64
+		hasVictim   bool
+	)
+	for k, r := range h.receipts {
+		var tier int
+		switch {
+		case r.expired && (h.expiredWatermark.IsZero() || !r.rawTime.After(h.expiredWatermark)):
+			// Already covered by expiredWatermark floor.
+			tier = 0
+		case !r.expired && !r.rawTime.After(r.effectiveAt):
+			tier = 1
+		case r.expired && r.rawTime.After(h.expiredWatermark):
+			// Preserve expired future-stamped receipts so catch-up replays stay blocked.
+			tier = 2
+		default:
+			// Preserve active future-clamped receipts longest.
+			tier = 3
+		}
+		if !hasVictim ||
+			tier < victimTier ||
+			(tier == victimTier && (r.lastTouched < victimTouch ||
+				(r.lastTouched == victimTouch && (k.sec < victimKey.sec || (k.sec == victimKey.sec && k.nsec < victimKey.nsec))))) {
+			victimKey = k
+			victimTier = tier
+			victimTouch = r.lastTouched
+			hasVictim = true
+		}
+	}
+	if hasVictim {
+		delete(h.receipts, victimKey)
+	}
 }
 
 type trackedEndpoint struct {
-	source                  DiscoverySource
-	url                     string
-	rttMs                   float64
-	rttInvalid              bool
-	expired                 bool
-	lastValidRTTAt          time.Time
-	rawMeasuredAt           time.Time
-	hasExplicitSampleAt     bool
-	maxFutureRaw            time.Time
-	expiredClampedWatermark time.Time
-	futureExpiredWatermark  time.Time
+	source         DiscoverySource
+	url            string
+	rttMs          float64
+	rttInvalid     bool
+	expired        bool
+	lastValidRTTAt time.Time
+	sampleSeq      uint64
+}
+
+type resolvedEndpointCandidate struct {
+	ep             trackedEndpoint
+	wasKnownReplay bool
+	futureClamped  bool
 }
 
 type peerRecord struct {
-	node                             PeerNode
-	endpoints                        []trackedEndpoint
-	endpointExpiredWatermarks        map[endpointKey]endpointExpiredState
-	maxFutureLastSeenRaw             time.Time
-	heartbeatExpired                 bool
-	heartbeatExpiredClampedWatermark time.Time
-	heartbeatFutureExpiredWatermark  time.Time
-	circuitState                     CircuitState
-	consecutiveFailures              int
-	openedAt                         time.Time
-	halfOpenProbeInFlight            bool
-	halfOpenProbeSince               time.Time
-	halfOpenProbeGen                 uint64
+	node                    PeerNode
+	endpoints               []trackedEndpoint
+	heartbeatHistory        *sampleHistory
+	activeHeartbeatSeq      uint64
+	heartbeatExpired        bool
+	endpointHistory         map[endpointKey]*sampleHistory
+	endpointHistoryTouchSeq uint64
+	circuitState            CircuitState
+	consecutiveFailures     int
+	openedAt                time.Time
+	halfOpenProbeInFlight   bool
+	halfOpenProbeSince      time.Time
+	halfOpenProbeGen        uint64
 }
 
-func (rec *peerRecord) recordEndpointExpiredWatermarkLocked(src DiscoverySource, urlStr string, clampedAt, futureAt time.Time) {
-	if (clampedAt.IsZero() && futureAt.IsZero()) || urlStr == "" {
-		return
-	}
-	if rec.endpointExpiredWatermarks == nil {
-		rec.endpointExpiredWatermarks = make(map[endpointKey]endpointExpiredState)
+func (rec *peerRecord) getOrCreateEndpointHistoryLocked(src DiscoverySource, urlStr string) *sampleHistory {
+	if rec.endpointHistory == nil {
+		rec.endpointHistory = make(map[endpointKey]*sampleHistory)
 	}
 	key := endpointKey{source: src, url: urlStr}
-	if prev, ok := rec.endpointExpiredWatermarks[key]; ok {
-		rec.endpointExpiredWatermarks[key] = endpointExpiredState{
-			clampedWatermark: maxTime(prev.clampedWatermark, clampedAt),
-			futureWatermark:  maxTime(prev.futureWatermark, futureAt),
-		}
-		return
+	rec.endpointHistoryTouchSeq++
+	if hist, ok := rec.endpointHistory[key]; ok {
+		hist.lastTouched = rec.endpointHistoryTouchSeq
+		return hist
 	}
-	if len(rec.endpointExpiredWatermarks) >= maxEndpointExpiredWatermarks {
+	if len(rec.endpointHistory) >= maxEndpointHistoryEntries {
+		active := make(map[endpointKey]bool, len(rec.endpoints))
+		for _, ep := range rec.endpoints {
+			active[endpointKey{source: ep.source, url: ep.url}] = true
+		}
 		var (
-			oldestKey endpointKey
-			oldestAt  time.Time
-			hasOldest bool
+			victimKey    endpointKey
+			victimActive bool
+			victimTouch  uint64
+			hasVictim    bool
 		)
-		for k, v := range rec.endpointExpiredWatermarks {
-			vAt := maxTime(v.clampedWatermark, v.futureWatermark)
-			if !hasOldest || vAt.Before(oldestAt) || (vAt.Equal(oldestAt) && (k.url < oldestKey.url || (k.url == oldestKey.url && k.source < oldestKey.source))) {
-				oldestKey = k
-				oldestAt = vAt
-				hasOldest = true
+		for k, h := range rec.endpointHistory {
+			isActive := active[k]
+			if !hasVictim ||
+				(!isActive && victimActive) ||
+				(isActive == victimActive && (h.lastTouched < victimTouch ||
+					(h.lastTouched == victimTouch && (k.url < victimKey.url || (k.url == victimKey.url && k.source < victimKey.source))))) {
+				victimKey = k
+				victimActive = isActive
+				victimTouch = h.lastTouched
+				hasVictim = true
 			}
 		}
-		if hasOldest {
-			delete(rec.endpointExpiredWatermarks, oldestKey)
+		if hasVictim {
+			delete(rec.endpointHistory, victimKey)
 		}
 	}
-	rec.endpointExpiredWatermarks[key] = endpointExpiredState{
-		clampedWatermark: clampedAt,
-		futureWatermark:  futureAt,
-	}
+	hist := newSampleHistory()
+	hist.lastTouched = rec.endpointHistoryTouchSeq
+	rec.endpointHistory[key] = hist
+	return hist
 }
 
 // MeshRouter tracks LAN mDNS and Tailscale peer Local Computers, maintains
@@ -239,93 +453,149 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 	now := r.now()
 	r.reconcileAnchorsAndExpiryLocked(now)
 
+	if !peer.IsLocal && !hasAnyValidEndpointURL(peer) {
+		return fmt.Errorf("%w: remote peer requires a valid endpoint URL", ErrInvalidPeer)
+	}
+
 	existing, hasExisting := r.peers[peer.PeerID]
-	rawIncomingLastSeen := peer.LastSeenAt
-	hasExplicitLastSeen := !rawIncomingLastSeen.IsZero()
-	effectiveLastSeen := rawIncomingLastSeen
-	if effectiveLastSeen.IsZero() || effectiveLastSeen.After(now) {
-		effectiveLastSeen = now
-	}
-
-	// Resolve fastest reachable valid endpoint when AltEndpoints are supplied (e.g., LAN mDNS + Tailscale).
-	endpoints := collectTrackedEndpoints(peer, rawIncomingLastSeen, now, r.cfg.PeerStaleTTL)
-	if !peer.IsLocal && len(endpoints) == 0 {
-		return fmt.Errorf("%w: remote peer requires a valid endpoint URL", ErrInvalidPeer)
-	}
-
-	finalLastSeen := effectiveLastSeen
-	var (
-		finalMaxFutureLastSeen time.Time
-		hbExpired              bool
-		hbClampedWatermark     time.Time
-		hbFutureWatermark      time.Time
-	)
-	if !peer.IsLocal {
-		if hasExisting {
-			endpoints = mergeTrackedEndpointsLocked(existing, endpoints, now)
-			finalLastSeen, finalMaxFutureLastSeen, hbExpired, hbClampedWatermark, hbFutureWatermark = mergePeerHeartbeatLocked(
-				existing,
-				hasExplicitLastSeen,
-				rawIncomingLastSeen,
-				effectiveLastSeen,
-				now,
-				r.cfg.PeerStaleTTL,
-			)
-		} else {
-			if hasExplicitLastSeen && rawIncomingLastSeen.After(now) {
-				finalMaxFutureLastSeen = rawIncomingLastSeen
-			}
-			hbExpired = !finalLastSeen.IsZero() && now.Sub(finalLastSeen) > r.cfg.PeerStaleTTL
-			if hbExpired {
-				hbClampedWatermark = finalLastSeen
-			}
+	if peer.IsLocal {
+		if peer.LastSeenAt.IsZero() || peer.LastSeenAt.After(now) {
+			peer.LastSeenAt = now
 		}
-	}
-	peer.LastSeenAt = finalLastSeen
-
-	chosen, validRTT := selectCanonicalEndpoint(
-		endpoints,
-		now,
-		r.cfg.PeerStaleTTL,
-		strings.TrimSpace(peer.EndpointURL),
-		peer.DiscoverySource,
-	)
-	if !peer.IsLocal && chosen.url == "" {
-		return fmt.Errorf("%w: remote peer requires a valid endpoint URL", ErrInvalidPeer)
-	}
-	peer.EndpointURL = chosen.url
-	peer.DiscoverySource = chosen.source
-	if validRTT {
-		peer.RTTMs = chosen.rttMs
-		peer.RTTInvalid = false
-		peer.RTTMeasuredAt = chosen.lastValidRTTAt
-	} else {
-		peer.RTTMs = 0
-		peer.RTTInvalid = !peer.IsLocal
-		peer.RTTMeasuredAt = time.Time{}
-	}
-	peer.AltEndpoints = buildCanonicalAltEndpoints(endpoints, peer.EndpointURL, peer.DiscoverySource, now, r.cfg.PeerStaleTTL)
-
-	if hasExisting {
-		existing.node = sanitizeClonedPeer(clonePeerNode(peer))
-		existing.endpoints = cloneTrackedEndpoints(endpoints)
-		existing.maxFutureLastSeenRaw = finalMaxFutureLastSeen
-		existing.heartbeatExpired = hbExpired
-		existing.heartbeatExpiredClampedWatermark = hbClampedWatermark
-		existing.heartbeatFutureExpiredWatermark = hbFutureWatermark
-		if !peer.IsLocal {
-			for i := range existing.endpoints {
-				if existing.endpoints[i].expired {
-					existing.recordEndpointExpiredWatermarkLocked(
-						existing.endpoints[i].source,
-						existing.endpoints[i].url,
-						existing.endpoints[i].expiredClampedWatermark,
-						existing.endpoints[i].futureExpiredWatermark,
-					)
+		endpoints := collectLocalTrackedEndpoints(peer, now)
+		chosen, validRTT := selectCanonicalEndpoint(
+			endpoints,
+			now,
+			r.cfg.PeerStaleTTL,
+			strings.TrimSpace(peer.EndpointURL),
+			peer.DiscoverySource,
+		)
+		peer.EndpointURL = chosen.url
+		peer.DiscoverySource = chosen.source
+		if validRTT {
+			peer.RTTMs = chosen.rttMs
+			peer.RTTInvalid = false
+			peer.RTTMeasuredAt = chosen.lastValidRTTAt
+		} else {
+			peer.RTTMs = 0
+			peer.RTTInvalid = false
+			peer.RTTMeasuredAt = time.Time{}
+		}
+		peer.AltEndpoints = buildCanonicalAltEndpoints(endpoints, peer.EndpointURL, peer.DiscoverySource, now, r.cfg.PeerStaleTTL)
+		if hasExisting {
+			existing.node = sanitizeClonedPeer(clonePeerNode(peer))
+			existing.endpoints = cloneTrackedEndpoints(endpoints)
+			return nil
+		}
+		if len(r.peers) >= r.cfg.MaxPeers {
+			for len(r.peers) >= r.cfg.MaxPeers {
+				if !r.evictOneRemotePeerLocked(now) {
+					break
 				}
 			}
 		}
-		if !peer.IsLocal && len(r.peers) > r.cfg.MaxPeers {
+		r.peers[peer.PeerID] = &peerRecord{
+			node:         sanitizeClonedPeer(clonePeerNode(peer)),
+			endpoints:    cloneTrackedEndpoints(endpoints),
+			circuitState: CircuitClosed,
+		}
+		return nil
+	}
+
+	rawIncomingLastSeen := peer.LastSeenAt
+	target := existing
+	if !hasExisting {
+		target = &peerRecord{
+			heartbeatHistory: newSampleHistory(),
+			endpointHistory:  make(map[endpointKey]*sampleHistory),
+			circuitState:     CircuitClosed,
+		}
+	} else if target.heartbeatHistory == nil {
+		target.heartbeatHistory = newSampleHistory()
+	}
+
+	// Resolve incoming endpoints through target's sampleHistory BEFORE deduplication
+	// so replayed/clamped/expired samples are ranked by their resolved history state.
+	resolvedEndpoints := collectAndResolveRemoteEndpointsLocked(target, peer, rawIncomingLastSeen, now, r.cfg.PeerStaleTTL)
+	if len(resolvedEndpoints) == 0 {
+		return fmt.Errorf("%w: remote peer requires a valid endpoint URL", ErrInvalidPeer)
+	}
+
+	// Resolve incoming heartbeat through target.heartbeatHistory.
+	var (
+		hbEff      time.Time
+		hbExpired  bool
+		hbSeq      uint64
+		hbAccepted bool
+	)
+	if rawIncomingLastSeen.IsZero() {
+		hbEff = now
+		hbExpired = false
+		hbSeq = target.heartbeatHistory.recordLive(now)
+		hbAccepted = true
+	} else {
+		hbEff, hbExpired, hbSeq = target.heartbeatHistory.resolve(rawIncomingLastSeen, now, r.cfg.PeerStaleTTL)
+		if !hasExisting {
+			hbAccepted = true
+		} else {
+			hbAccepted = isIncomingHeartbeatAccepted(target, hbEff, hbExpired, hbSeq)
+		}
+	}
+
+	var mergedEndpoints []trackedEndpoint
+	if hasExisting {
+		mergedEndpoints = mergeRemoteEndpointsLocked(target, resolvedEndpoints, hbAccepted, now, r.cfg.PeerStaleTTL)
+	} else {
+		mergedEndpoints = resolvedEndpoints
+	}
+
+	preferURL := strings.TrimSpace(peer.EndpointURL)
+	preferSrc := peer.DiscoverySource
+	if hasExisting && !hbAccepted {
+		preferURL = existing.node.EndpointURL
+		preferSrc = existing.node.DiscoverySource
+	}
+	chosen, validRTT := selectCanonicalEndpoint(
+		mergedEndpoints,
+		now,
+		r.cfg.PeerStaleTTL,
+		preferURL,
+		preferSrc,
+	)
+	if chosen.url == "" {
+		return fmt.Errorf("%w: remote peer requires a valid endpoint URL", ErrInvalidPeer)
+	}
+
+	var nextNode PeerNode
+	if hasExisting && !hbAccepted {
+		// Stale/rejected heartbeat MUST NOT overwrite newer Online, DisplayName,
+		// Telemetry, LoadedModels, AvailableModels, or heartbeat freshness.
+		nextNode = existing.node
+	} else {
+		nextNode = sanitizeClonedPeer(clonePeerNode(peer))
+		nextNode.LastSeenAt = hbEff
+		target.heartbeatExpired = hbExpired
+		if !hbExpired {
+			target.activeHeartbeatSeq = hbSeq
+		}
+	}
+	nextNode.EndpointURL = chosen.url
+	nextNode.DiscoverySource = chosen.source
+	if validRTT {
+		nextNode.RTTMs = chosen.rttMs
+		nextNode.RTTInvalid = false
+		nextNode.RTTMeasuredAt = chosen.lastValidRTTAt
+	} else {
+		nextNode.RTTMs = 0
+		nextNode.RTTInvalid = true
+		nextNode.RTTMeasuredAt = time.Time{}
+	}
+	nextNode.AltEndpoints = buildCanonicalAltEndpoints(mergedEndpoints, nextNode.EndpointURL, nextNode.DiscoverySource, now, r.cfg.PeerStaleTTL)
+
+	if hasExisting {
+		existing.node = nextNode
+		existing.endpoints = cloneTrackedEndpoints(mergedEndpoints)
+		if len(r.peers) > r.cfg.MaxPeers {
 			for len(r.peers) > r.cfg.MaxPeers {
 				if !r.evictOneRemotePeerLocked(now) {
 					break
@@ -341,32 +611,13 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 			}
 		}
 		// Never evict local nodes; drop remote overflow when capacity is full of local peers.
-		if !peer.IsLocal && len(r.peers) >= r.cfg.MaxPeers {
+		if len(r.peers) >= r.cfg.MaxPeers {
 			return nil
 		}
 	}
-	rec := &peerRecord{
-		node:                             sanitizeClonedPeer(clonePeerNode(peer)),
-		endpoints:                        cloneTrackedEndpoints(endpoints),
-		maxFutureLastSeenRaw:             finalMaxFutureLastSeen,
-		heartbeatExpired:                 hbExpired,
-		heartbeatExpiredClampedWatermark: hbClampedWatermark,
-		heartbeatFutureExpiredWatermark:  hbFutureWatermark,
-		circuitState:                     CircuitClosed,
-	}
-	if !peer.IsLocal {
-		for i := range rec.endpoints {
-			if rec.endpoints[i].expired {
-				rec.recordEndpointExpiredWatermarkLocked(
-					rec.endpoints[i].source,
-					rec.endpoints[i].url,
-					rec.endpoints[i].expiredClampedWatermark,
-					rec.endpoints[i].futureExpiredWatermark,
-				)
-			}
-		}
-	}
-	r.peers[peer.PeerID] = rec
+	target.node = nextNode
+	target.endpoints = cloneTrackedEndpoints(mergedEndpoints)
+	r.peers[peer.PeerID] = target
 	return nil
 }
 
@@ -426,9 +677,14 @@ func (r *MeshRouter) UpdateTelemetry(peerID string, snap wire.SystemTelemetrySna
 	}
 	rec.node.Telemetry = cloneTelemetrySnapshot(snap)
 	rec.node.LastSeenAt = now
-	rec.maxFutureLastSeenRaw = time.Time{}
 	rec.heartbeatExpired = false
 	rec.node.Online = true
+	if !rec.node.IsLocal {
+		if rec.heartbeatHistory == nil {
+			rec.heartbeatHistory = newSampleHistory()
+		}
+		rec.activeHeartbeatSeq = rec.heartbeatHistory.recordLive(now)
+	}
 	if isValidRTT(rttMs) {
 		rec.node.RTTMs = rttMs
 		rec.node.RTTInvalid = false
@@ -892,6 +1148,9 @@ func (r *MeshRouter) needsReconcileLocked(now time.Time) bool {
 			}
 		}
 		if !rec.node.IsLocal {
+			if rec.heartbeatHistory.needsReconcile(now, r.cfg.PeerStaleTTL) {
+				return true
+			}
 			if !rec.node.LastSeenAt.IsZero() {
 				if now.Before(rec.node.LastSeenAt) {
 					return true
@@ -902,6 +1161,11 @@ func (r *MeshRouter) needsReconcileLocked(now time.Time) bool {
 			}
 			if !rec.node.RTTMeasuredAt.IsZero() && now.Before(rec.node.RTTMeasuredAt) {
 				return true
+			}
+			for _, hist := range rec.endpointHistory {
+				if hist.needsReconcile(now, r.cfg.PeerStaleTTL) {
+					return true
+				}
 			}
 			for i := range rec.endpoints {
 				ep := &rec.endpoints[i]
@@ -938,23 +1202,20 @@ func (r *MeshRouter) reconcileAnchorsAndExpiryLocked(now time.Time) {
 			}
 		}
 		if !rec.node.IsLocal {
+			rec.heartbeatHistory.reconcile(now, r.cfg.PeerStaleTTL)
 			if !rec.node.LastSeenAt.IsZero() {
 				if now.Before(rec.node.LastSeenAt) {
 					rec.node.LastSeenAt = now
 				} else if now.Sub(rec.node.LastSeenAt) > r.cfg.PeerStaleTTL {
 					rec.heartbeatExpired = true
-					rec.heartbeatExpiredClampedWatermark = maxTime(
-						rec.heartbeatExpiredClampedWatermark,
-						rec.node.LastSeenAt,
-					)
-					rec.heartbeatFutureExpiredWatermark = maxTime(
-						rec.heartbeatFutureExpiredWatermark,
-						rec.maxFutureLastSeenRaw,
-					)
+					rec.heartbeatHistory.markExpiredAt(rec.node.LastSeenAt)
 				}
 			}
 			if !rec.node.RTTMeasuredAt.IsZero() && now.Before(rec.node.RTTMeasuredAt) {
 				rec.node.RTTMeasuredAt = now
+			}
+			for _, hist := range rec.endpointHistory {
+				hist.reconcile(now, r.cfg.PeerStaleTTL)
 			}
 			for i := range rec.endpoints {
 				ep := &rec.endpoints[i]
@@ -967,14 +1228,11 @@ func (r *MeshRouter) reconcileAnchorsAndExpiryLocked(now time.Time) {
 				}
 				if !ep.rttInvalid && now.Sub(ep.lastValidRTTAt) > r.cfg.PeerStaleTTL {
 					ep.expired = true
-					ep.expiredClampedWatermark = maxTime(ep.expiredClampedWatermark, ep.lastValidRTTAt)
-					ep.futureExpiredWatermark = maxTime(ep.futureExpiredWatermark, ep.maxFutureRaw)
-					rec.recordEndpointExpiredWatermarkLocked(
-						ep.source,
-						ep.url,
-						ep.expiredClampedWatermark,
-						ep.futureExpiredWatermark,
-					)
+					if rec.endpointHistory != nil {
+						if hist := rec.endpointHistory[endpointKey{source: ep.source, url: ep.url}]; hist != nil {
+							hist.markExpiredAt(ep.lastValidRTTAt)
+						}
+					}
 					ep.lastValidRTTAt = time.Time{}
 					if ep.url == rec.node.EndpointURL && ep.source == rec.node.DiscoverySource {
 						rec.node.RTTInvalid = true
@@ -1030,7 +1288,7 @@ func (r *MeshRouter) evaluateRecordLocked(
 		}
 		endpoints := rec.endpoints
 		if len(endpoints) == 0 {
-			endpoints = collectTrackedEndpoints(peer, peer.LastSeenAt, now, r.cfg.PeerStaleTTL)
+			endpoints = collectStandaloneTrackedEndpoints(peer)
 		}
 		if len(endpoints) == 0 {
 			return peer, chosenEP, CandidateEvaluation{
@@ -1429,153 +1687,295 @@ func maxTime(times ...time.Time) time.Time {
 	return best
 }
 
-func mergePeerHeartbeatLocked(
-	existing *peerRecord,
-	hasExplicitLastSeen bool,
-	rawIncomingLastSeen time.Time,
-	effectiveLastSeen time.Time,
-	now time.Time,
-	ttl time.Duration,
-) (lastSeen, maxFutureRaw time.Time, expired bool, clampedWatermark, futureWatermark time.Time) {
-	clampedWatermark = existing.heartbeatExpiredClampedWatermark
-	futureWatermark = existing.heartbeatFutureExpiredWatermark
-	if !hasExplicitLastSeen {
-		return now, time.Time{}, false, clampedWatermark, futureWatermark
+func isIncomingHeartbeatAccepted(existing *peerRecord, hbEff time.Time, hbExpired bool, hbSeq uint64) bool {
+	if hbExpired {
+		return false
 	}
-	if rawIncomingLastSeen.After(now) {
-		futureBlock := maxTime(clampedWatermark, futureWatermark)
-		if !futureBlock.IsZero() && !rawIncomingLastSeen.After(futureBlock) {
-			if existing.heartbeatExpired {
-				return existing.node.LastSeenAt, maxTime(existing.maxFutureLastSeenRaw, rawIncomingLastSeen), true, clampedWatermark, futureWatermark
-			}
-			return existing.node.LastSeenAt, existing.maxFutureLastSeenRaw, false, clampedWatermark, futureWatermark
+	if existing.heartbeatExpired {
+		return true
+	}
+	if !existing.node.LastSeenAt.IsZero() {
+		if hbEff.Before(existing.node.LastSeenAt) {
+			return false
 		}
-		if !existing.heartbeatExpired && !existing.maxFutureLastSeenRaw.IsZero() && !rawIncomingLastSeen.After(existing.maxFutureLastSeenRaw) {
-			return existing.node.LastSeenAt, existing.maxFutureLastSeenRaw, false, clampedWatermark, futureWatermark
+		if hbEff.Equal(existing.node.LastSeenAt) && existing.activeHeartbeatSeq > 0 && hbSeq < existing.activeHeartbeatSeq {
+			return false
 		}
-		return now, rawIncomingLastSeen, false, clampedWatermark, futureWatermark
 	}
-	if !clampedWatermark.IsZero() && !rawIncomingLastSeen.After(clampedWatermark) {
-		if existing.heartbeatExpired {
-			return existing.node.LastSeenAt, existing.maxFutureLastSeenRaw, true, clampedWatermark, futureWatermark
-		}
-		return existing.node.LastSeenAt, existing.maxFutureLastSeenRaw, false, clampedWatermark, futureWatermark
-	}
-	expired = !effectiveLastSeen.IsZero() && now.Sub(effectiveLastSeen) > ttl
-	if expired {
-		clampedWatermark = maxTime(clampedWatermark, effectiveLastSeen)
-	}
-	return effectiveLastSeen, time.Time{}, expired, clampedWatermark, futureWatermark
+	return true
 }
 
-func mergeTrackedEndpointsLocked(existing *peerRecord, incoming []trackedEndpoint, now time.Time) []trackedEndpoint {
-	out := make([]trackedEndpoint, 0, len(incoming))
-	for _, inEP := range incoming {
-		var (
-			prev    trackedEndpoint
-			hasPrev bool
-		)
-		for _, ep := range existing.endpoints {
-			if ep.url == inEP.url && ep.source == inEP.source {
-				prev = ep
-				hasPrev = true
-				break
-			}
-		}
-		var hist endpointExpiredState
-		if existing.endpointExpiredWatermarks != nil {
-			hist = existing.endpointExpiredWatermarks[endpointKey{source: inEP.source, url: inEP.url}]
-		}
-		clampedWM := maxTime(prev.expiredClampedWatermark, hist.clampedWatermark, inEP.expiredClampedWatermark)
-		futureWM := maxTime(prev.futureExpiredWatermark, hist.futureWatermark, inEP.futureExpiredWatermark)
-
-		var merged trackedEndpoint
-		switch {
-		case inEP.rttInvalid:
-			merged = inEP
-			merged.expired = prev.expired
-			merged.maxFutureRaw = prev.maxFutureRaw
-		case !inEP.hasExplicitSampleAt:
-			merged = inEP
-			merged.expired = false
-			merged.rttInvalid = false
-			merged.lastValidRTTAt = now
-			merged.maxFutureRaw = time.Time{}
-		case inEP.rawMeasuredAt.After(now):
-			futureBlock := maxTime(clampedWM, futureWM)
-			switch {
-			case !futureBlock.IsZero() && !inEP.rawMeasuredAt.After(futureBlock):
-				if hasPrev && !prev.expired && !prev.rttInvalid && !prev.lastValidRTTAt.IsZero() {
-					merged = prev
-				} else {
-					merged = trackedEndpoint{
-						source:       inEP.source,
-						url:          inEP.url,
-						rttMs:        inEP.rttMs,
-						rttInvalid:   false,
-						expired:      true,
-						maxFutureRaw: maxTime(prev.maxFutureRaw, inEP.rawMeasuredAt),
-					}
-				}
-			case hasPrev && !prev.expired && !prev.rttInvalid && !prev.maxFutureRaw.IsZero() && !inEP.rawMeasuredAt.After(prev.maxFutureRaw):
-				merged = prev
-			default:
-				merged = inEP
-				merged.maxFutureRaw = inEP.rawMeasuredAt
-			}
-		default:
-			if !clampedWM.IsZero() && !inEP.rawMeasuredAt.After(clampedWM) {
-				if hasPrev && !prev.expired && !prev.rttInvalid && !prev.lastValidRTTAt.IsZero() {
-					merged = prev
-				} else {
-					merged = trackedEndpoint{
-						source:       inEP.source,
-						url:          inEP.url,
-						rttMs:        inEP.rttMs,
-						rttInvalid:   false,
-						expired:      true,
-						maxFutureRaw: prev.maxFutureRaw,
-					}
-				}
-			} else {
-				merged = inEP
-				merged.maxFutureRaw = time.Time{}
-			}
-		}
-		merged.expiredClampedWatermark = clampedWM
-		merged.futureExpiredWatermark = futureWM
-		merged.hasExplicitSampleAt = false
-		out = append(out, merged)
-	}
-	return out
-}
-
-func isBetterDuplicateEndpoint(cand, curr trackedEndpoint) bool {
-	candFresh := !cand.rttInvalid && !cand.expired
-	currFresh := !curr.rttInvalid && !curr.expired
+func isBetterResolvedCandidate(cand, curr resolvedEndpointCandidate) bool {
+	candFresh := !cand.ep.rttInvalid && !cand.ep.expired
+	currFresh := !curr.ep.rttInvalid && !curr.ep.expired
 	if candFresh != currFresh {
 		return candFresh
 	}
 	if candFresh {
-		if cand.lastValidRTTAt.After(curr.lastValidRTTAt) {
+		if cand.ep.lastValidRTTAt.After(curr.ep.lastValidRTTAt) {
 			return true
 		}
-		if curr.lastValidRTTAt.After(cand.lastValidRTTAt) {
+		if curr.ep.lastValidRTTAt.After(cand.ep.lastValidRTTAt) {
 			return false
 		}
-		if cand.rawMeasuredAt.After(curr.rawMeasuredAt) {
-			return true
+		if cand.wasKnownReplay != curr.wasKnownReplay {
+			return !cand.wasKnownReplay
 		}
-		if curr.rawMeasuredAt.After(cand.rawMeasuredAt) {
-			return false
+		if cand.wasKnownReplay {
+			if cand.ep.sampleSeq != curr.ep.sampleSeq {
+				return cand.ep.sampleSeq > curr.ep.sampleSeq
+			}
+		} else if cand.futureClamped != curr.futureClamped {
+			return !cand.futureClamped
 		}
-		return cand.rttMs < curr.rttMs
+		return cand.ep.rttMs < curr.ep.rttMs
 	}
 	// Neither is fresh valid: prefer expired over invalid so diagnostic reason keeps rtt_stale.
-	return !cand.rttInvalid && cand.expired && curr.rttInvalid
+	return !cand.ep.rttInvalid && cand.ep.expired && curr.ep.rttInvalid
 }
 
-func collectTrackedEndpoints(peer PeerNode, rawPeerLastSeen time.Time, now time.Time, ttl time.Duration) []trackedEndpoint {
+func hasAnyValidEndpointURL(peer PeerNode) bool {
+	if isValidEndpointURL(peer.EndpointURL) {
+		return true
+	}
+	for _, alt := range peer.AltEndpoints {
+		if isValidEndpointURL(alt.URL) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectLocalTrackedEndpoints(peer PeerNode, now time.Time) []trackedEndpoint {
+	out := make([]trackedEndpoint, 0, 1+len(peer.AltEndpoints))
+	add := func(src DiscoverySource, rawURL string, rtt float64, markedInvalid bool, measuredAt time.Time) {
+		u := strings.TrimSpace(rawURL)
+		if u == "" {
+			return
+		}
+		ep := trackedEndpoint{
+			source:     src,
+			url:        u,
+			rttMs:      -1,
+			rttInvalid: true,
+		}
+		if !markedInvalid && isValidRTT(rtt) {
+			sampleAt := measuredAt
+			if sampleAt.IsZero() {
+				sampleAt = peer.LastSeenAt
+			}
+			if sampleAt.IsZero() || sampleAt.After(now) {
+				sampleAt = now
+			}
+			ep.rttMs = rtt
+			ep.rttInvalid = false
+			ep.lastValidRTTAt = sampleAt
+		}
+		for i := range out {
+			if out[i].url == u && out[i].source == src {
+				if isBetterResolvedCandidate(resolvedEndpointCandidate{ep: ep}, resolvedEndpointCandidate{ep: out[i]}) {
+					out[i] = ep
+				}
+				return
+			}
+		}
+		out = append(out, ep)
+	}
+	add(peer.DiscoverySource, peer.EndpointURL, peer.RTTMs, peer.RTTInvalid, peer.RTTMeasuredAt)
+	for _, alt := range peer.AltEndpoints {
+		add(alt.Source, alt.URL, alt.RTTMs, false, alt.MeasuredAt)
+	}
+	return out
+}
+
+func collectAndResolveRemoteEndpointsLocked(
+	target *peerRecord,
+	peer PeerNode,
+	rawPeerLastSeen time.Time,
+	now time.Time,
+	ttl time.Duration,
+) []trackedEndpoint {
+	type rawInput struct {
+		src           DiscoverySource
+		url           string
+		rtt           float64
+		markedInvalid bool
+		measuredAt    time.Time
+	}
+	raws := make([]rawInput, 0, 1+len(peer.AltEndpoints))
+	appendRaw := func(src DiscoverySource, rawURL string, rtt float64, markedInvalid bool, measuredAt time.Time) {
+		u := strings.TrimSpace(rawURL)
+		if u == "" || !isValidEndpointURL(u) {
+			return
+		}
+		raws = append(raws, rawInput{
+			src:           src,
+			url:           u,
+			rtt:           rtt,
+			markedInvalid: markedInvalid,
+			measuredAt:    measuredAt,
+		})
+	}
+	appendRaw(peer.DiscoverySource, peer.EndpointURL, peer.RTTMs, peer.RTTInvalid, peer.RTTMeasuredAt)
+	for _, alt := range peer.AltEndpoints {
+		appendRaw(alt.Source, alt.URL, alt.RTTMs, false, alt.MeasuredAt)
+	}
+	if len(raws) == 0 {
+		return nil
+	}
+
+	// Capture per-endpoint pre-call insertSeq before resolving any candidates so
+	// duplicate inputs within a single UpsertPeer call rank symmetrically.
+	preCallSeq := make(map[endpointKey]uint64, len(raws))
+	for _, in := range raws {
+		k := endpointKey{source: in.src, url: in.url}
+		if _, seen := preCallSeq[k]; !seen {
+			if target.endpointHistory != nil {
+				if hist := target.endpointHistory[k]; hist != nil {
+					preCallSeq[k] = hist.insertSeq
+					continue
+				}
+			}
+			preCallSeq[k] = 0
+		}
+	}
+
+	dedup := make([]resolvedEndpointCandidate, 0, len(raws))
+	for _, in := range raws {
+		cand := resolvedEndpointCandidate{
+			ep: trackedEndpoint{
+				source:     in.src,
+				url:        in.url,
+				rttMs:      -1,
+				rttInvalid: true,
+			},
+		}
+		if !in.markedInvalid && isValidRTT(in.rtt) {
+			k := endpointKey{source: in.src, url: in.url}
+			hist := target.getOrCreateEndpointHistoryLocked(in.src, in.url)
+			rawAt := in.measuredAt
+			hasExplicit := !rawAt.IsZero()
+			if !hasExplicit && !rawPeerLastSeen.IsZero() {
+				rawAt = rawPeerLastSeen
+				hasExplicit = true
+			}
+			if !hasExplicit {
+				seq := hist.recordLive(now)
+				cand.ep.rttMs = in.rtt
+				cand.ep.rttInvalid = false
+				cand.ep.expired = false
+				cand.ep.lastValidRTTAt = now
+				cand.ep.sampleSeq = seq
+			} else {
+				eff, exp, seq := hist.resolve(rawAt, now, ttl)
+				cand.ep.rttMs = in.rtt
+				cand.ep.rttInvalid = false
+				cand.ep.expired = exp
+				if !exp {
+					cand.ep.lastValidRTTAt = eff
+				}
+				cand.ep.sampleSeq = seq
+				cand.wasKnownReplay = seq <= preCallSeq[k]
+				cand.futureClamped = rawAt.After(now)
+			}
+		}
+
+		matched := false
+		for i := range dedup {
+			if dedup[i].ep.url == in.url && dedup[i].ep.source == in.src {
+				if isBetterResolvedCandidate(cand, dedup[i]) {
+					dedup[i] = cand
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			dedup = append(dedup, cand)
+		}
+	}
+
+	out := make([]trackedEndpoint, len(dedup))
+	for i := range dedup {
+		out[i] = dedup[i].ep
+	}
+	return out
+}
+
+func isEndpointCandidateStrictlyOlder(inEP, prev trackedEndpoint) bool {
+	if inEP.lastValidRTTAt.Before(prev.lastValidRTTAt) {
+		return true
+	}
+	return inEP.lastValidRTTAt.Equal(prev.lastValidRTTAt) &&
+		inEP.sampleSeq > 0 && prev.sampleSeq > 0 &&
+		inEP.sampleSeq < prev.sampleSeq
+}
+
+func mergeRemoteEndpointsLocked(
+	existing *peerRecord,
+	incoming []trackedEndpoint,
+	heartbeatAccepted bool,
+	now time.Time,
+	ttl time.Duration,
+) []trackedEndpoint {
+	prevByKey := make(map[endpointKey]trackedEndpoint, len(existing.endpoints))
+	for _, ep := range existing.endpoints {
+		prevByKey[endpointKey{source: ep.source, url: ep.url}] = ep
+	}
+
+	if !heartbeatAccepted {
+		// Stale/rejected heartbeat: preserve existing endpoints and only merge
+		// genuinely fresher valid incoming endpoint samples.
+		out := cloneTrackedEndpoints(existing.endpoints)
+		for _, inEP := range incoming {
+			if inEP.rttInvalid || inEP.expired {
+				continue
+			}
+			k := endpointKey{source: inEP.source, url: inEP.url}
+			if prev, hasPrev := prevByKey[k]; hasPrev {
+				prevFresh := !prev.rttInvalid && !prev.expired && !isEndpointExpired(prev, now, ttl)
+				if prevFresh && isEndpointCandidateStrictlyOlder(inEP, prev) {
+					continue
+				}
+				for i := range out {
+					if out[i].url == inEP.url && out[i].source == inEP.source {
+						out[i] = inEP
+						break
+					}
+				}
+				continue
+			}
+			if !existing.heartbeatExpired && !existing.node.LastSeenAt.IsZero() && inEP.lastValidRTTAt.Before(existing.node.LastSeenAt) {
+				continue
+			}
+			out = append(out, inEP)
+		}
+		return out
+	}
+
+	out := make([]trackedEndpoint, 0, len(incoming))
+	for _, inEP := range incoming {
+		prev, hasPrev := prevByKey[endpointKey{source: inEP.source, url: inEP.url}]
+		prevFresh := hasPrev && !prev.rttInvalid && !prev.expired && !isEndpointExpired(prev, now, ttl)
+		switch {
+		case inEP.rttInvalid:
+			out = append(out, inEP)
+		case inEP.expired:
+			if prevFresh {
+				out = append(out, prev)
+			} else {
+				out = append(out, inEP)
+			}
+		case prevFresh && isEndpointCandidateStrictlyOlder(inEP, prev):
+			out = append(out, prev)
+		default:
+			out = append(out, inEP)
+		}
+	}
+	return out
+}
+
+func collectStandaloneTrackedEndpoints(peer PeerNode) []trackedEndpoint {
 	out := make([]trackedEndpoint, 0, 1+len(peer.AltEndpoints))
 	add := func(src DiscoverySource, rawURL string, rtt float64, markedInvalid bool, measuredAt time.Time) {
 		u := strings.TrimSpace(rawURL)
@@ -1592,40 +1992,19 @@ func collectTrackedEndpoints(peer PeerNode, rawPeerLastSeen time.Time, now time.
 			rttInvalid: true,
 		}
 		if !markedInvalid && isValidRTT(rtt) {
-			rawAt := measuredAt
-			hasExplicit := !rawAt.IsZero()
-			if !hasExplicit && !rawPeerLastSeen.IsZero() {
-				rawAt = rawPeerLastSeen
-				hasExplicit = true
-			}
-			if rawAt.IsZero() {
-				rawAt = now
-			}
-			clampedAt := rawAt
-			if !now.IsZero() && clampedAt.After(now) {
-				clampedAt = now
-				ep.maxFutureRaw = rawAt
+			sampleAt := measuredAt
+			if sampleAt.IsZero() {
+				sampleAt = peer.LastSeenAt
 			}
 			ep.rttMs = rtt
 			ep.rttInvalid = false
-			ep.rawMeasuredAt = rawAt
-			ep.hasExplicitSampleAt = hasExplicit
-			if !peer.IsLocal && !now.IsZero() && ttl > 0 && !clampedAt.IsZero() && now.Sub(clampedAt) > ttl {
-				ep.expired = true
-				ep.expiredClampedWatermark = clampedAt
-			} else {
-				ep.lastValidRTTAt = clampedAt
-			}
+			ep.lastValidRTTAt = sampleAt
 		}
 		for i := range out {
 			if out[i].url == u && out[i].source == src {
-				combinedClamped := maxTime(out[i].expiredClampedWatermark, ep.expiredClampedWatermark)
-				combinedFuture := maxTime(out[i].futureExpiredWatermark, ep.futureExpiredWatermark)
-				if isBetterDuplicateEndpoint(ep, out[i]) {
+				if isBetterResolvedCandidate(resolvedEndpointCandidate{ep: ep}, resolvedEndpointCandidate{ep: out[i]}) {
 					out[i] = ep
 				}
-				out[i].expiredClampedWatermark = combinedClamped
-				out[i].futureExpiredWatermark = combinedFuture
 				return
 			}
 		}
@@ -1673,40 +2052,41 @@ func updateActiveEndpointRTT(rec *peerRecord, rttMs float64, now time.Time) {
 	updated := false
 	for i := range rec.endpoints {
 		if rec.endpoints[i].url == rec.node.EndpointURL && rec.endpoints[i].source == rec.node.DiscoverySource {
+			hist := rec.getOrCreateEndpointHistoryLocked(rec.endpoints[i].source, rec.endpoints[i].url)
+			seq := hist.recordLive(now)
 			rec.endpoints[i].rttMs = rttMs
 			rec.endpoints[i].rttInvalid = false
 			rec.endpoints[i].expired = false
 			rec.endpoints[i].lastValidRTTAt = now
-			rec.endpoints[i].maxFutureRaw = time.Time{}
+			rec.endpoints[i].sampleSeq = seq
 			updated = true
 		}
 	}
 	if !updated {
 		for i := range rec.endpoints {
 			if rec.endpoints[i].url == rec.node.EndpointURL {
+				hist := rec.getOrCreateEndpointHistoryLocked(rec.endpoints[i].source, rec.endpoints[i].url)
+				seq := hist.recordLive(now)
 				rec.endpoints[i].rttMs = rttMs
 				rec.endpoints[i].rttInvalid = false
 				rec.endpoints[i].expired = false
 				rec.endpoints[i].lastValidRTTAt = now
-				rec.endpoints[i].maxFutureRaw = time.Time{}
+				rec.endpoints[i].sampleSeq = seq
 				updated = true
 			}
 		}
 	}
 	if !updated && isValidEndpointURL(rec.node.EndpointURL) {
-		var hist endpointExpiredState
-		if rec.endpointExpiredWatermarks != nil {
-			hist = rec.endpointExpiredWatermarks[endpointKey{source: rec.node.DiscoverySource, url: rec.node.EndpointURL}]
-		}
+		hist := rec.getOrCreateEndpointHistoryLocked(rec.node.DiscoverySource, rec.node.EndpointURL)
+		seq := hist.recordLive(now)
 		rec.endpoints = append(rec.endpoints, trackedEndpoint{
-			source:                  rec.node.DiscoverySource,
-			url:                     rec.node.EndpointURL,
-			rttMs:                   rttMs,
-			rttInvalid:              false,
-			expired:                 false,
-			lastValidRTTAt:          now,
-			expiredClampedWatermark: hist.clampedWatermark,
-			futureExpiredWatermark:  hist.futureWatermark,
+			source:         rec.node.DiscoverySource,
+			url:            rec.node.EndpointURL,
+			rttMs:          rttMs,
+			rttInvalid:     false,
+			expired:        false,
+			lastValidRTTAt: now,
+			sampleSeq:      seq,
 		})
 	}
 }
@@ -1748,7 +2128,7 @@ func buildCanonicalAltEndpoints(
 }
 
 func resolveBestEndpoint(peer PeerNode) (string, DiscoverySource, float64) {
-	endpoints := collectTrackedEndpoints(peer, peer.LastSeenAt, time.Time{}, 0)
+	endpoints := collectStandaloneTrackedEndpoints(peer)
 	chosen, valid := selectCanonicalEndpoint(
 		endpoints,
 		time.Time{},

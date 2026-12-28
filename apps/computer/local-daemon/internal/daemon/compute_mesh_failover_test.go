@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"math"
 	"sync"
 	"testing"
@@ -452,5 +454,234 @@ func TestComputeMeshSetGameModeDisableDeliversResumeActionOnceOffLock(t *testing
 		got[2].Kind != computemesh.YieldActionResumeAfterCooldown ||
 		got[2].State != computemesh.YieldStateDisabled {
 		t.Fatalf("unexpected delivered action sequence: %+v", got)
+	}
+}
+
+type blockingTransitionSlogHandler struct {
+	next          slog.Handler
+	targetProcess string
+	targetAction  string
+	onHit         func()
+	hitOnce       sync.Once
+}
+
+func (h *blockingTransitionSlogHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.next.Enabled(ctx, level)
+}
+
+func (h *blockingTransitionSlogHandler) Handle(ctx context.Context, rec slog.Record) error {
+	if rec.Message == "compute_mesh.game_mode_transition" {
+		var action, proc string
+		rec.Attrs(func(a slog.Attr) bool {
+			switch a.Key {
+			case "action":
+				action = a.Value.String()
+			case "trigger_process":
+				proc = a.Value.String()
+			}
+			return true
+		})
+		if action == h.targetAction && proc == h.targetProcess {
+			h.hitOnce.Do(h.onHit)
+		}
+	}
+	return h.next.Handle(ctx, rec)
+}
+
+func (h *blockingTransitionSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &blockingTransitionSlogHandler{
+		next:          h.next.WithAttrs(attrs),
+		targetProcess: h.targetProcess,
+		targetAction:  h.targetAction,
+		onHit:         h.onHit,
+	}
+}
+
+func (h *blockingTransitionSlogHandler) WithGroup(name string) slog.Handler {
+	return &blockingTransitionSlogHandler{
+		next:          h.next.WithGroup(name),
+		targetProcess: h.targetProcess,
+		targetAction:  h.targetAction,
+		onHit:         h.onHit,
+	}
+}
+
+func TestComputeMeshConcurrentPauseAndDisableDeliversFIFOOrder(t *testing.T) {
+	now := time.Date(2026, 12, 28, 16, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	ctrl := NewLocalAiController("local-fifo")
+	ctrl.SetStateDir(t.TempDir())
+	ctrl.now = clock
+	ctrl.gameMode = computemesh.NewGameModeYieldController(computemesh.GameModeConfig{
+		Enabled:           true,
+		EnterHoldDuration: 5 * time.Second,
+		CooldownDuration:  30 * time.Second,
+		Now:               clock,
+	})
+
+	const uniqueProc = "Cyberpunk2077-R6OrderTest"
+	pauseLoggingEntered := make(chan struct{})
+	releasePauseLogging := make(chan struct{})
+
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(&blockingTransitionSlogHandler{
+		next:          slog.NewTextHandler(io.Discard, nil),
+		targetProcess: uniqueProc,
+		targetAction:  string(computemesh.YieldActionPauseBackgroundModels),
+		onHit: func() {
+			close(pauseLoggingEntered)
+			<-releasePauseLogging
+		},
+	}))
+	defer slog.SetDefault(prevLogger)
+
+	var (
+		actMu   sync.Mutex
+		actions []computemesh.YieldAction
+	)
+	ctrl.SetOnYieldAction(func(act computemesh.YieldAction) {
+		if _, err := ctrl.Execute("mesh_status", nil); err != nil {
+			t.Errorf("mesh_status inside onYieldAction failed: %v", err)
+		}
+		actMu.Lock()
+		actions = append(actions, act)
+		actMu.Unlock()
+	})
+
+	highGPU := 85.0
+	var fgMu sync.Mutex
+	fgCtx := computemesh.ForegroundContext{
+		ProcessName:        uniqueProc,
+		IsFullscreen:       true,
+		ExternalGPUUtilPct: &highGPU,
+	}
+	ctrl.SetForegroundProbe(func(context.Context) computemesh.ForegroundContext {
+		fgMu.Lock()
+		defer fgMu.Unlock()
+		return fgCtx
+	})
+
+	telemetryProv := &fakeMeshTelemetryProvider{}
+	telemetryProv.Set(wire.SystemTelemetrySnapshot{
+		ObservedAt: now.Format(time.RFC3339),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "uma",
+			Thermal:      wire.SystemTelemetryThermal{State: "nominal"},
+		},
+	})
+	ctrl.SetSystemTelemetry(telemetryProv)
+
+	vramTotal := uint64(24) << 30
+	vramFree := uint64(18) << 30
+	vramUsed := uint64(6) << 30
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-p",
+		DisplayName:     "Peer P",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.1.66:18100/v1",
+		RTTMs:           4.0,
+		LastSeenAt:      now,
+		Telemetry: wire.SystemTelemetrySnapshot{
+			ObservedAt: now.Format(time.RFC3339),
+			Hardware: wire.SystemTelemetryHardware{
+				Architecture: "discrete",
+				Memory: wire.SystemTelemetryMemory{
+					TotalBytes:        vramTotal,
+					UsedBytes:         vramUsed,
+					FreeHeadroomBytes: vramFree,
+					VramTotalBytes:    &vramTotal,
+					VramUsedBytes:     &vramUsed,
+					VramFreeBytes:     &vramFree,
+					MemoryPressure:    "normal",
+				},
+				Thermal: wire.SystemTelemetryThermal{State: "nominal"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("UpsertPeer peer-p: %v", err)
+	}
+
+	// 1. Migrate to peer-p.
+	_, _ = ctrl.RefreshComputeMeshOnce(context.Background())
+	advance(6 * time.Second)
+	_, actMigrate := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actMigrate.Kind != computemesh.YieldActionMigrateToPeer || actMigrate.TargetPeerID != "peer-p" {
+		t.Fatalf("expected migrate to peer-p, got %+v", actMigrate)
+	}
+
+	// 2. Clear pressure and remove peer-p; RefreshComputeMeshOnce will emit pause and block inside slog.Info.
+	lowGPU := 5.0
+	fgMu.Lock()
+	fgCtx = computemesh.ForegroundContext{ProcessName: "Notes", IsFullscreen: false, ExternalGPUUtilPct: &lowGPU}
+	fgMu.Unlock()
+	ctrl.MeshRouter().RemovePeer("peer-p")
+	advance(2 * time.Second)
+
+	refreshDone := make(chan computemesh.YieldAction, 1)
+	go func() {
+		_, act := ctrl.RefreshComputeMeshOnce(context.Background())
+		refreshDone <- act
+	}()
+
+	select {
+	case <-pauseLoggingEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for RefreshComputeMeshOnce pause dispatch")
+	}
+
+	// 3. While RefreshComputeMeshOnce is paused mid-dispatch, concurrently disable Game-Mode.
+	disableDone := make(chan error, 1)
+	go func() {
+		_, err := ctrl.Execute("set_game_mode", json.RawMessage(`{"enabled":false}`))
+		disableDone <- err
+	}()
+
+	select {
+	case err := <-disableDone:
+		if err != nil {
+			t.Fatalf("concurrent set_game_mode(false) failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		close(releasePauseLogging)
+		t.Fatal("concurrent set_game_mode(false) blocked while RefreshComputeMeshOnce paused off-lock")
+	}
+
+	close(releasePauseLogging)
+	select {
+	case actPause := <-refreshDone:
+		if actPause.Kind != computemesh.YieldActionPauseBackgroundModels {
+			t.Fatalf("expected pause action from RefreshComputeMeshOnce, got %+v", actPause)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for RefreshComputeMeshOnce completion")
+	}
+
+	// 4. Advance +35s and tick again -> must stay disabled/resumed with no duplicate resume.
+	advance(35 * time.Second)
+	_, _ = ctrl.RefreshComputeMeshOnce(context.Background())
+
+	actMu.Lock()
+	got := append([]computemesh.YieldAction(nil), actions...)
+	actMu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("expected 3 FIFO actions [migrate, pause, resume], got %d: %+v", len(got), got)
+	}
+	if got[0].Kind != computemesh.YieldActionMigrateToPeer ||
+		got[1].Kind != computemesh.YieldActionPauseBackgroundModels ||
+		got[2].Kind != computemesh.YieldActionResumeAfterCooldown ||
+		got[2].State != computemesh.YieldStateDisabled {
+		t.Fatalf("out-of-order yield action delivery (want [migrate, pause, resume]): %+v", got)
 	}
 }

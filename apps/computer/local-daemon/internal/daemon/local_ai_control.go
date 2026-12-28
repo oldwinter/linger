@@ -210,6 +210,8 @@ type LocalAiController struct {
 	ollamaProbeFn         func(context.Context) (autoreview.LoopbackModelTarget, bool)
 	foregroundProbe       func(ctx context.Context) computemesh.ForegroundContext
 	onYieldAction         func(computemesh.YieldAction)
+	pendingYieldActions   []computemesh.YieldAction
+	drainingYieldActions  bool
 	meshLoopInterval      time.Duration
 	classifierTimeout     time.Duration
 	now                   func() time.Time
@@ -436,12 +438,12 @@ func (c *LocalAiController) SetStateDir(stateDir string) {
 		return
 	}
 	c.persistMu.Lock()
-	defer c.persistMu.Unlock()
 	trimmed := strings.TrimSpace(stateDir)
 	c.mu.Lock()
 	c.stateDir = trimmed
 	c.mu.Unlock()
 	if trimmed == "" {
+		c.persistMu.Unlock()
 		return
 	}
 	c.loadPersistedAirlockConfig(trimmed)
@@ -450,6 +452,8 @@ func (c *LocalAiController) SetStateDir(stateDir string) {
 	if c.cuaBlockedApps != nil {
 		c.cuaBlockedApps.SetStateDir(trimmed)
 	}
+	c.persistMu.Unlock()
+	c.drainYieldActions()
 }
 
 func (c *LocalAiController) loadPersistedAirlockConfig(stateDir string) {
@@ -494,7 +498,9 @@ func (c *LocalAiController) loadPersistedAirlockConfig(stateDir string) {
 		}
 	}
 	if stored.GameModeEnabled != nil {
-		c.gameMode.SetEnabled(*stored.GameModeEnabled)
+		if act := c.gameMode.SetEnabled(*stored.GameModeEnabled); act.Kind != computemesh.YieldActionNone {
+			c.pendingYieldActions = append(c.pendingYieldActions, act)
+		}
 	}
 	c.mu.Unlock()
 }
@@ -1219,7 +1225,6 @@ func (c *LocalAiController) RefreshComputeMeshOnce(ctx context.Context) (compute
 	telemetryProvider := c.systemTelemetry
 	localModelsFn := c.localModelsSnapshot
 	fgProbe := c.foregroundProbe
-	onYield := c.onYieldAction
 	nowFn := c.now
 	c.mu.RUnlock()
 
@@ -1306,8 +1311,47 @@ func (c *LocalAiController) RefreshComputeMeshOnce(ctx context.Context) (compute
 		fg.PreferredPeerID = c.resolveEligiblePreferredPeerID(fg.PreferredPeerID)
 	}
 
+	c.mu.Lock()
 	action := c.gameMode.Evaluate(snap, fg)
 	if action.Kind != computemesh.YieldActionNone {
+		c.pendingYieldActions = append(c.pendingYieldActions, action)
+	}
+	c.mu.Unlock()
+
+	c.drainYieldActions()
+	return localPeer, action
+}
+
+// drainYieldActions delivers queued Game-Mode yield transitions strictly in
+// FIFO order off-lock. A single active drainer handles all concurrently or
+// re-entrantly enqueued actions so callbacks never interleave out of order or
+// deadlock on re-entrant controller calls.
+func (c *LocalAiController) drainYieldActions() {
+	c.mu.Lock()
+	if c.drainingYieldActions || len(c.pendingYieldActions) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	c.drainingYieldActions = true
+	draining := true
+	defer func() {
+		if draining {
+			c.mu.Lock()
+			c.drainingYieldActions = false
+			c.mu.Unlock()
+		}
+	}()
+
+	for len(c.pendingYieldActions) > 0 {
+		action := c.pendingYieldActions[0]
+		c.pendingYieldActions[0] = computemesh.YieldAction{}
+		c.pendingYieldActions = c.pendingYieldActions[1:]
+		if len(c.pendingYieldActions) == 0 {
+			c.pendingYieldActions = nil
+		}
+		onYield := c.onYieldAction
+		c.mu.Unlock()
+
 		slog.Info(
 			"compute_mesh.game_mode_transition",
 			"action", string(action.Kind),
@@ -1319,8 +1363,12 @@ func (c *LocalAiController) RefreshComputeMeshOnce(ctx context.Context) (compute
 		if onYield != nil {
 			onYield(action)
 		}
+
+		c.mu.Lock()
 	}
-	return localPeer, action
+	c.drainingYieldActions = false
+	draining = false
+	c.mu.Unlock()
 }
 
 func (c *LocalAiController) resolveEligiblePreferredPeerID(requested string) string {
@@ -1770,24 +1818,14 @@ func (c *LocalAiController) setGameMode(enabled bool) (map[string]any, error) {
 
 	c.mu.Lock()
 	action := c.gameMode.SetEnabled(enabled)
-	onYield := c.onYieldAction
+	if action.Kind != computemesh.YieldActionNone {
+		c.pendingYieldActions = append(c.pendingYieldActions, action)
+	}
 	resp := c.gameModeStatusLocked()
 	c.mu.Unlock()
 	c.persistMu.Unlock()
 
-	if action.Kind != computemesh.YieldActionNone {
-		slog.Info(
-			"compute_mesh.game_mode_transition",
-			"action", string(action.Kind),
-			"state", string(action.State),
-			"reason", action.ReasonCode,
-			"trigger_process", action.TriggerProcess,
-			"target_peer_id", action.TargetPeerID,
-		)
-		if onYield != nil {
-			onYield(action)
-		}
-	}
+	c.drainYieldActions()
 	return resp, nil
 }
 
