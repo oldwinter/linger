@@ -2016,4 +2016,176 @@ describe("Win11 DirectShow audio capture resolution and bounded stderr (#2908)",
       fromSpy.mockRestore();
     }
   });
+
+  it("preserves exact untrimmed quoted DirectShow device names across modern and legacy parsing, ranking, duplicate indexing, and ffmpeg capture arguments", async () => {
+    const exactTrailingSpace = "Studio Microphone (USB) Desk 1 ";
+    const longerPrefix = "Studio Microphone (USB) Desk 1 Front";
+    const shorterTrimmed = "Studio Microphone (USB) Desk 1";
+    expect(exactTrailingSpace.length).toBe(31);
+    expect(shorterTrimmed.length).toBe(30);
+
+    const modernOutput = [
+      `[dshow @ 000001] "${longerPrefix}" (audio)`,
+      `[dshow @ 000001] "${exactTrailingSpace}" (audio)`,
+      '[dshow @ 000001] "   " (audio)',
+    ].join("\r\n");
+
+    const legacyOutput = [
+      "[dshow @ 000002] DirectShow audio devices",
+      `[dshow @ 000002]  "${longerPrefix}"`,
+      `[dshow @ 000002]  "${exactTrailingSpace}"`,
+      '[dshow @ 000002]  "   "',
+    ].join("\n");
+
+    const parsedHint = parseWindowsDefaultAudioEndpointOutput(
+      JSON.stringify({ defaultDeviceName: exactTrailingSpace }),
+    );
+    expect(parsedHint).toEqual({ defaultDeviceName: exactTrailingSpace });
+
+    for (const dshowOutput of [modernOutput, legacyOutput]) {
+      const parsed = parseWindowsDshowAudioDevices(dshowOutput);
+      expect(parsed).toEqual([
+        { name: longerPrefix },
+        { name: exactTrailingSpace },
+      ]);
+
+      const ranked = selectWindowsDshowAudioDevices(parsed, parsedHint);
+      expect(ranked).toEqual([
+        { name: exactTrailingSpace },
+        { name: longerPrefix },
+      ]);
+      expect(formatWindowsDshowAudioInput(ranked[0]!)).toBe(
+        `audio=${exactTrailingSpace}`,
+      );
+
+      const capturedArgs: string[][] = [];
+      const captureChild = createFakeChild({ pid: 9951, emitSpawn: false });
+      const capture = createDefaultAudioCapture({
+        platform: "win32",
+        spawnImpl: (file, args) => {
+          if (file === "ffmpeg" && args.includes("-list_devices")) {
+            return createFakeProbeChild({
+              pid: 9950,
+              exitCode: 1,
+              stderrText: dshowOutput,
+            }).child;
+          }
+          if (file === "powershell.exe") {
+            return createFakeProbeChild({
+              pid: 9952,
+              stdoutText: JSON.stringify({
+                defaultDeviceName: exactTrailingSpace,
+              }),
+            }).child;
+          }
+          capturedArgs.push([...args]);
+          queueMicrotask(() => {
+            captureChild.child.emit("spawn");
+            captureChild.stdout.write(Buffer.from([1, 2, 3, 4]));
+          });
+          return captureChild.child;
+        },
+      });
+
+      const session = await capture.start({
+        signal: new AbortController().signal,
+      });
+      expect(capturedArgs).toHaveLength(1);
+      const inputFlagIndex = capturedArgs[0]!.indexOf("-i");
+      expect(inputFlagIndex).toBeGreaterThan(-1);
+      expect(capturedArgs[0]![inputFlagIndex + 1]).toBe(
+        `audio=${exactTrailingSpace}`,
+      );
+      await session.cancel();
+    }
+
+    // When the 31-unit trailing-space device is NOT present (only the 30-unit
+    // trimmed name and the 36-unit longer prefix exist), the 31-unit WinMM hint
+    // still ranks the longer prefix device first end-to-end.
+    const trimmedVsLongerOutput = [
+      `[dshow @ 000003] "${shorterTrimmed}" (audio)`,
+      `[dshow @ 000003] "${longerPrefix}" (audio)`,
+    ].join("\r\n");
+    const parsedTrimmedVsLonger = parseWindowsDshowAudioDevices(
+      trimmedVsLongerOutput,
+    );
+    expect(
+      selectWindowsDshowAudioDevices(parsedTrimmedVsLonger, parsedHint),
+    ).toEqual([{ name: longerPrefix }, { name: shorterTrimmed }]);
+
+    const fallbackCapturedArgs: string[][] = [];
+    const fallbackChild = createFakeChild({ pid: 9961, emitSpawn: false });
+    const fallbackCapture = createDefaultAudioCapture({
+      platform: "win32",
+      spawnImpl: (file, args) => {
+        if (file === "ffmpeg" && args.includes("-list_devices")) {
+          return createFakeProbeChild({
+            pid: 9960,
+            exitCode: 1,
+            stderrText: trimmedVsLongerOutput,
+          }).child;
+        }
+        if (file === "powershell.exe") {
+          return createFakeProbeChild({
+            pid: 9962,
+            stdoutText: JSON.stringify({
+              defaultDeviceName: exactTrailingSpace,
+            }),
+          }).child;
+        }
+        fallbackCapturedArgs.push([...args]);
+        queueMicrotask(() => {
+          fallbackChild.child.emit("spawn");
+          fallbackChild.stdout.write(Buffer.from([1, 2, 3, 4]));
+        });
+        return fallbackChild.child;
+      },
+    });
+    const fallbackSession = await fallbackCapture.start({
+      signal: new AbortController().signal,
+    });
+    const fallbackInputIdx = fallbackCapturedArgs[0]!.indexOf("-i");
+    expect(fallbackCapturedArgs[0]![fallbackInputIdx + 1]).toBe(
+      `audio=${longerPrefix}`,
+    );
+    await fallbackSession.cancel();
+
+    // Exact untrimmed duplicate counting distinguishes "Desk 1 " from "Desk 1",
+    // increments duplicateIndex for identical trailing-space names, preserves
+    // quoted Alternative names verbatim, and rejects whitespace-only names.
+    const dupAndAltOutput = [
+      `[dshow @ 000004] "${exactTrailingSpace}" (audio)`,
+      `[dshow @ 000004] "${shorterTrimmed}" (audio)`,
+      `[dshow @ 000004] "${exactTrailingSpace}" (audio)`,
+      '[dshow @ 000004] "Alt Spaced Mic " (audio)',
+      '[dshow @ 000004]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{12345678-1234-1234-1234-1234567890ab} "',
+    ].join("\r\n");
+    const parsedDupAndAlt = parseWindowsDshowAudioDevices(dupAndAltOutput);
+    expect(parsedDupAndAlt).toEqual([
+      { name: exactTrailingSpace },
+      { name: shorterTrimmed },
+      { name: exactTrailingSpace, duplicateIndex: 1 },
+      {
+        name: "Alt Spaced Mic ",
+        alternativeName:
+          "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{12345678-1234-1234-1234-1234567890ab} ",
+      },
+    ]);
+    expect(formatWindowsDshowAudioInput(parsedDupAndAlt[3]!)).toBe(
+      "audio=@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{12345678-1234-1234-1234-1234567890ab} ",
+    );
+    expect(isSafeWindowsDshowAudioDevice({ name: exactTrailingSpace })).toBe(
+      true,
+    );
+    expect(isSafeWindowsDshowAudioDevice({ name: "   " })).toBe(false);
+    expect(() => formatWindowsDshowAudioInput({ name: "   " })).toThrow();
+
+    // Non-truncated hints prefer exact untrimmed names ahead of trimmed matches.
+    expect(
+      selectWindowsDshowAudioDevices(
+        [{ name: "USB Mic" }, { name: "USB Mic " }],
+        { defaultDeviceName: "USB Mic " },
+      ),
+    ).toEqual([{ name: "USB Mic " }, { name: "USB Mic" }]);
+  });
 });

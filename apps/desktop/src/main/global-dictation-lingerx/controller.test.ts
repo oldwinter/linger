@@ -1923,4 +1923,279 @@ describe("GlobalDictationController", () => {
 
     await h.host.stop("quit");
   });
+
+  it("aborts the real default text injector on external capsule close without mutating clipboard or pasting, and restores clipboard when aborted post-write", async () => {
+    const createDefaultInjectorController = (options: {
+      readonly clipboard: {
+        availableFormats?: () => readonly string[] | Promise<readonly string[]>;
+        readText: () => string | Promise<string>;
+        writeText: (text: string) => void | Promise<void>;
+      };
+      readonly execCommand: ReturnType<typeof vi.fn>;
+    }) => {
+      let capsuleVisible = false;
+      let activeEscapeCount = 0;
+      const capsuleView: GlobalDictationCapsuleView = {
+        showInactive: vi.fn(() => {
+          capsuleVisible = true;
+        }),
+        update: vi.fn(),
+        setExpanded: vi.fn(),
+        setLanguage: vi.fn(),
+        hide: vi.fn(() => {
+          capsuleVisible = false;
+        }),
+        isVisible: vi.fn(() => capsuleVisible),
+        destroy: vi.fn(() => {
+          capsuleVisible = false;
+        }),
+      };
+      const escapeHook: GlobalDictationEscapeHook = {
+        register: vi.fn(() => {
+          activeEscapeCount += 1;
+        }),
+        unregister: vi.fn(() => {
+          activeEscapeCount -= 1;
+        }),
+      };
+      const controller = new GlobalDictationController({
+        platform: "darwin",
+        asrClient: {
+          resolveRoute: async () => ({
+            transcriptionDestination: "local",
+            providerLabel: "Local ASR",
+          }),
+          transcribe: async () => ({
+            text: "aborted dictation text",
+            transcriptionDestination: "local",
+            providerLabel: "Local ASR",
+          }),
+        },
+        platformProbe: {
+          platform: "darwin",
+          secureInputProbeSupported: true,
+          textInjectionSupported: true,
+          probeFocusTarget: async () => ({
+            status: "editable",
+            isSecureInput: false,
+            appName: "Notes",
+          }),
+        },
+        textInjector: createDefaultTextInjector({
+          platform: "darwin",
+          clipboard: options.clipboard,
+          execCommand: options.execCommand as unknown as Parameters<
+            typeof createDefaultTextInjector
+          >[0]["execCommand"],
+        }),
+        clipboard: options.clipboard,
+        audioCapture: {
+          start: async () => ({
+            stop: async () => Buffer.from("RIFF_WAV"),
+            cancel: () => undefined,
+          }),
+        },
+        capsuleView,
+        escapeHook,
+        permissions: {
+          permissions: {
+            status: () => [
+              {
+                id: "screen_recording",
+                state: "granted",
+                relaunch_required: false,
+              },
+              {
+                id: "accessibility",
+                state: "granted",
+                relaunch_required: false,
+              },
+              {
+                id: "microphone",
+                state: "granted",
+                relaunch_required: false,
+              },
+            ],
+            prompt: vi.fn(async () => []),
+            openSettings: vi.fn(async () => []),
+          },
+          openExternal: vi.fn(async () => undefined),
+          relaunch: vi.fn(),
+        },
+      });
+      const host = new ModuleHost([controller], {
+        config: new ConfigStore(path.join(tempDirectory(), "config.json")),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        bus: new EventBus(),
+      });
+      return {
+        controller,
+        host,
+        capsuleView,
+        escapeHook,
+        getActiveEscapeCount: () => activeEscapeCount,
+      };
+    };
+
+    // Case 1: External capsule close while the real default injector awaits clipboard.readText().
+    let resolveClipboardRead!: (value: string) => void;
+    let clipboardReadPending = false;
+    let clipboardValue = "user-original-clipboard";
+    const readPendingWriteSpy = vi.fn((value: string) => {
+      clipboardValue = value;
+    });
+    const readPendingExecSpy = vi.fn(async () => ({
+      stdout: JSON.stringify({ status: "injected" }),
+      stderr: "",
+    }));
+    const case1 = createDefaultInjectorController({
+      clipboard: {
+        availableFormats: async () => ["text/plain"],
+        readText: () =>
+          new Promise<string>((resolve) => {
+            clipboardReadPending = true;
+            resolveClipboardRead = resolve;
+          }),
+        writeText: readPendingWriteSpy,
+      },
+      execCommand: readPendingExecSpy,
+    });
+
+    await case1.host.start();
+    case1.controller.updateSettings({ enabled: true, mode: "hold_to_talk" });
+    await case1.controller.handleShortcutPress();
+    const releaseWhileReading = case1.controller.handleShortcutRelease();
+
+    await vi.waitFor(() => {
+      expect(clipboardReadPending).toBe(true);
+    });
+    expect(case1.controller.getState().state).toBe("injecting");
+    expect(case1.getActiveEscapeCount()).toBe(1);
+
+    case1.capsuleView.hide();
+    case1.controller.handleCapsuleVisibilityLost();
+    expect(case1.controller.getState().state).toBe("idle");
+    expect(case1.getActiveEscapeCount()).toBe(0);
+
+    resolveClipboardRead(clipboardValue);
+    const case1Outcome = await releaseWhileReading;
+
+    expect(case1Outcome.ok).toBe(false);
+    expect(readPendingWriteSpy).not.toHaveBeenCalled();
+    expect(readPendingExecSpy).not.toHaveBeenCalled();
+    expect(clipboardValue).toBe("user-original-clipboard");
+    expect(case1.getActiveEscapeCount()).toBe(0);
+    expect(case1.controller.getState().state).toBe("idle");
+    expect(case1.controller.getState().hasLastDictation).toBe(false);
+    await case1.host.stop("quit");
+
+    // Case 2: External capsule close firing between clipboard write and paste invocation:
+    // paste runner MUST NOT be called and clipboard restoration MUST still run cleanly.
+    let currentClipboard = "user-original-clipboard";
+    let resolveDictationWrite!: () => void;
+    let writeCalls = 0;
+    const postWriteSpy = vi.fn((value: string) => {
+      writeCalls += 1;
+      currentClipboard = value;
+      if (writeCalls === 1) {
+        return new Promise<void>((resolve) => {
+          resolveDictationWrite = resolve;
+        });
+      }
+      return undefined;
+    });
+    const postWriteExecSpy = vi.fn(async () => ({
+      stdout: JSON.stringify({ status: "injected" }),
+      stderr: "",
+    }));
+    const case2 = createDefaultInjectorController({
+      clipboard: {
+        availableFormats: async () => ["text/plain"],
+        readText: async () => currentClipboard,
+        writeText: postWriteSpy,
+      },
+      execCommand: postWriteExecSpy,
+    });
+
+    await case2.host.start();
+    case2.controller.updateSettings({ enabled: true, mode: "hold_to_talk" });
+    await case2.controller.handleShortcutPress();
+    const releaseDuringWrite = case2.controller.handleShortcutRelease();
+
+    await vi.waitFor(() => {
+      expect(writeCalls).toBe(1);
+    });
+    expect(currentClipboard).toBe("aborted dictation text");
+    expect(case2.controller.getState().state).toBe("injecting");
+    expect(case2.getActiveEscapeCount()).toBe(1);
+
+    case2.capsuleView.hide();
+    case2.controller.handleCapsuleVisibilityLost();
+    expect(case2.controller.getState().state).toBe("idle");
+    expect(case2.getActiveEscapeCount()).toBe(0);
+
+    resolveDictationWrite();
+    const case2Outcome = await releaseDuringWrite;
+
+    expect(case2Outcome.ok).toBe(false);
+    expect(postWriteExecSpy).not.toHaveBeenCalled();
+    expect(postWriteSpy).toHaveBeenCalledTimes(2);
+    expect(postWriteSpy).toHaveBeenNthCalledWith(1, "aborted dictation text");
+    expect(postWriteSpy).toHaveBeenNthCalledWith(2, "user-original-clipboard");
+    expect(currentClipboard).toBe("user-original-clipboard");
+    expect(case2.getActiveEscapeCount()).toBe(0);
+    expect(case2.controller.getState().state).toBe("idle");
+    expect(case2.controller.getState().hasLastDictation).toBe(false);
+    await case2.host.stop("quit");
+
+    // Case 3: User Escape cancellation while availableFormats() is pending skips
+    // readText, writeText, and paste runner completely without leaking Escape.
+    let resolveFormats!: (formats: readonly string[]) => void;
+    let formatsPending = false;
+    const formatsReadSpy = vi.fn(() => "user-original-clipboard");
+    const formatsWriteSpy = vi.fn();
+    const formatsExecSpy = vi.fn(async () => ({
+      stdout: JSON.stringify({ status: "injected" }),
+      stderr: "",
+    }));
+    const case3 = createDefaultInjectorController({
+      clipboard: {
+        availableFormats: () =>
+          new Promise<readonly string[]>((resolve) => {
+            formatsPending = true;
+            resolveFormats = resolve;
+          }),
+        readText: formatsReadSpy,
+        writeText: formatsWriteSpy,
+      },
+      execCommand: formatsExecSpy,
+    });
+
+    await case3.host.start();
+    case3.controller.updateSettings({ enabled: true, mode: "hold_to_talk" });
+    await case3.controller.handleShortcutPress();
+    const releaseDuringFormats = case3.controller.handleShortcutRelease();
+
+    await vi.waitFor(() => {
+      expect(formatsPending).toBe(true);
+    });
+    expect(case3.controller.getState().state).toBe("injecting");
+    expect(case3.getActiveEscapeCount()).toBe(1);
+
+    await case3.controller.cancelSession("user_escape");
+    expect(case3.controller.getState().state).toBe("idle");
+    expect(case3.getActiveEscapeCount()).toBe(0);
+
+    resolveFormats(["text/plain"]);
+    const case3Outcome = await releaseDuringFormats;
+
+    expect(case3Outcome.ok).toBe(false);
+    expect(formatsReadSpy).not.toHaveBeenCalled();
+    expect(formatsWriteSpy).not.toHaveBeenCalled();
+    expect(formatsExecSpy).not.toHaveBeenCalled();
+    expect(case3.getActiveEscapeCount()).toBe(0);
+    expect(case3.controller.getState().state).toBe("idle");
+    expect(case3.controller.getState().hasLastDictation).toBe(false);
+    await case3.host.stop("quit");
+  });
 });

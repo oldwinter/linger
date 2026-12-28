@@ -193,21 +193,23 @@ function stripNullBytes(value: string): string {
   return value.replaceAll("\0", "");
 }
 
+function hasNonEmptyValue(value: string | undefined): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 /**
  * Returns true when a DirectShow audio device can be safely passed to
- * `ffmpeg -f dshow -i audio=...`. Rejects colon-delimited names that lack a
- * colon-free `Alternative name` because ffmpeg's `dshow` demuxer splits
- * `video=...:audio=...` on `:`.
+ * `ffmpeg -f dshow -i audio=...`. Rejects empty/whitespace-only names and
+ * colon-delimited names that lack a colon-free `Alternative name` because
+ * ffmpeg's `dshow` demuxer splits `video=...:audio=...` on `:`.
  */
 export function isSafeWindowsDshowAudioDevice(
   device: WindowsDshowAudioDevice,
 ): boolean {
-  const alt = device.alternativeName?.trim();
-  if (alt) {
-    return !alt.includes(":");
+  if (hasNonEmptyValue(device.alternativeName)) {
+    return !device.alternativeName.includes(":");
   }
-  const name = device.name.trim();
-  return name.length > 0 && !name.includes(":");
+  return hasNonEmptyValue(device.name) && !device.name.includes(":");
 }
 
 /**
@@ -257,14 +259,14 @@ export function parseWindowsDshowAudioDevices(
 
     const altMatch = DSHOW_ALT_NAME_RE.exec(line);
     if (altMatch) {
-      const altName = altMatch[1]?.trim();
+      const rawAltName = altMatch[1];
       if (
-        altName &&
+        hasNonEmptyValue(rawAltName) &&
         lastAudioDeviceIndex >= 0 &&
         rawDevices[lastAudioDeviceIndex] &&
         !rawDevices[lastAudioDeviceIndex]!.alternativeName
       ) {
-        rawDevices[lastAudioDeviceIndex]!.alternativeName = altName;
+        rawDevices[lastAudioDeviceIndex]!.alternativeName = rawAltName;
       }
       lastAudioDeviceIndex = -1;
       continue;
@@ -272,14 +274,14 @@ export function parseWindowsDshowAudioDevices(
 
     const modernMatch = DSHOW_MODERN_DEVICE_RE.exec(line);
     if (modernMatch) {
-      const name = modernMatch[1]?.trim() ?? "";
+      const rawName = modernMatch[1];
       const kindTokens = (modernMatch[2] ?? "")
         .split(",")
         .map((token) => token.trim().toLowerCase());
       const isAudio =
         kindTokens.includes("audio") && !kindTokens.includes("none");
-      if (isAudio && name) {
-        pushAudioDevice(name);
+      if (isAudio && hasNonEmptyValue(rawName)) {
+        pushAudioDevice(rawName);
       } else {
         lastAudioDeviceIndex = -1;
       }
@@ -289,9 +291,9 @@ export function parseWindowsDshowAudioDevices(
     if (section === "audio") {
       const legacyMatch = DSHOW_LEGACY_DEVICE_RE.exec(line);
       if (legacyMatch) {
-        const name = legacyMatch[1]?.trim() ?? "";
-        if (name) {
-          pushAudioDevice(name);
+        const rawName = legacyMatch[1];
+        if (hasNonEmptyValue(rawName)) {
+          pushAudioDevice(rawName);
           continue;
         }
       }
@@ -305,7 +307,7 @@ export function parseWindowsDshowAudioDevices(
     .map((device): WindowsDshowAudioDevice => {
       // When a distinct Alternative name is present, it uniquely identifies
       // the DirectShow device without needing `-audio_device_number`.
-      if (device.alternativeName) {
+      if (hasNonEmptyValue(device.alternativeName)) {
         return {
           name: device.name,
           alternativeName: device.alternativeName,
@@ -408,8 +410,8 @@ export function selectWindowsDshowAudioDevices(
     if (commGuid && deviceMatchesEndpointGuid(device, commGuid)) return 0;
     if (consoleGuid && deviceMatchesEndpointGuid(device, consoleGuid)) return 1;
     if (trimmedHintLower) {
+      const candidateLower = device.name.toLowerCase();
       if (isTruncatedWinmmHint) {
-        const candidateLower = device.name.toLowerCase();
         if (candidateLower === rawHintLower) return 2;
         // WinMM `waveInGetDevCapsW` truncates `szPname` to 31 UTF-16 code units.
         // Match strictly forward against longer DirectShow friendly names using
@@ -421,8 +423,9 @@ export function selectWindowsDshowAudioDevices(
         ) {
           return 3;
         }
-      } else if (device.name.trim().toLowerCase() === trimmedHintLower) {
-        return 2;
+      } else {
+        if (candidateLower === rawHintLower) return 2;
+        if (candidateLower.trim() === trimmedHintLower) return 3;
       }
     }
     return 4;
@@ -438,18 +441,21 @@ export function selectWindowsDshowAudioDevices(
  * Formats a DirectShow `-i` argument value for `ffmpeg` (`shell: false`).
  * Prefers DirectShow's `Alternative name` when available because it avoids
  * colon delimiter collisions, duplicate friendly names, and non-ASCII
- * codepage issues on Windows. Rejects unsafe colon-delimited names without a
- * colon-free `Alternative name`.
+ * codepage issues on Windows. Preserves exact untrimmed quoted names and
+ * rejects empty or unsafe colon-delimited names without a safe
+ * `Alternative name`.
  */
 export function formatWindowsDshowAudioInput(
   device: WindowsDshowAudioDevice,
 ): string {
   if (!isSafeWindowsDshowAudioDevice(device)) {
     throw new Error(
-      `DirectShow audio device "${device.name}" contains a colon delimiter without a safe Alternative name.`,
+      `DirectShow audio device "${device.name}" is empty or contains a colon delimiter without a safe Alternative name.`,
     );
   }
-  const target = device.alternativeName?.trim() || device.name.trim();
+  const target = hasNonEmptyValue(device.alternativeName)
+    ? device.alternativeName
+    : device.name;
   return `audio=${target}`;
 }
 
@@ -667,7 +673,7 @@ function buildWindowsFfmpegCaptureCommand(
   device: WindowsDshowAudioDevice,
 ): CaptureCommand {
   const deviceDisambiguationArgs =
-    !device.alternativeName &&
+    !hasNonEmptyValue(device.alternativeName) &&
     typeof device.duplicateIndex === "number" &&
     device.duplicateIndex > 0
       ? ["-audio_device_number", String(device.duplicateIndex)]
