@@ -19,6 +19,7 @@ import { Link, useLocation, useParams } from "react-router";
 import { useTheme } from "@/app/theme";
 import { Icon } from "@/components/ui/icon";
 import { opsCanvasEntryMessages as cm } from "@/features/agent-ops-canvas-lingerx/ops-canvas-entry.messages";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
@@ -35,7 +36,7 @@ import {
   type Season,
 } from "./environment";
 import { perks, type Perk } from "./fx";
-import { homeId, type Layout, type Slot, type Suite } from "./plan";
+import { homeId, type Layout, type Slot, type State, type Suite } from "./plan";
 import {
   readOutfits,
   saveOutfits,
@@ -57,6 +58,21 @@ import { outfits, type Outfit } from "./wardrobe";
 import { statusColor } from "./tower-builder";
 import { m } from "./tower.messages";
 import { useTower } from "./use-tower";
+
+const STATE_MESSAGES: Readonly<Record<State, Message<string>>> = {
+  needs_you: m.needs_you,
+  error: m.error,
+  working: m.working,
+  waiting_quota: m.waiting_quota,
+  done: m.done,
+  conference: m.conference,
+  look_around: m.look_around,
+  idle: m.idle,
+};
+
+function stateMessage(state: State): Message<string> {
+  return Object.hasOwn(STATE_MESSAGES, state) ? STATE_MESSAGES[state] : m.idle;
+}
 
 const glass =
   "rounded-2xl border border-border bg-app-surface/75 text-app-ink shadow-lg backdrop-blur-md";
@@ -548,7 +564,7 @@ function Headquarters({
             onClick={() => select(s.key)}
             aria-label={s.label}
             aria-pressed={selected === s.key}
-            title={s.label + " · " + t(m[s.state])}
+            title={s.label + " · " + t(stateMessage(s.state))}
           >
             <span
               className="size-1.5 shrink-0 rounded-full"
@@ -848,7 +864,9 @@ function Headquarters({
               >
                 <SeatName actor={actor} />
               </h2>
-              <p className="text-xs text-app-muted">{t(m[actor.state])}</p>
+              <p className="text-xs text-app-muted">
+                {t(stateMessage(actor.state))}
+              </p>
             </div>
             {close}
           </header>
@@ -1017,7 +1035,7 @@ function Headquarters({
             <strong className="flex min-w-0">
               <SeatName actor={actor} />
             </strong>
-            <span className="shrink-0">{t(m[actor.state])}</span>
+            <span className="shrink-0">{t(stateMessage(actor.state))}</span>
           </div>
         </div>
       )}
