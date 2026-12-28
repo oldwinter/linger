@@ -85,6 +85,7 @@ import {
   type OpsCanvasHandoffOverlayRenderContext,
 } from "./ops-canvas-stage";
 import {
+  type StagedOrdinaryGroupOp,
   getOpsCanvasTenantSyncStore,
   normalizeOpsCanvasSnapshot,
   sameViewport,
@@ -105,13 +106,11 @@ import {
   opsCanvasMobileOutlineQueryKey,
   opsCanvasMountedContextPrefixQueryKey,
   opsCanvasZonesPrefixQueryKey,
-  useAddOpsCanvasZoneMember,
   useArchiveOpsCanvasZone,
   useCreateOpsCanvasZone,
   useDeleteOpsCanvasZone,
   useOpsCanvasMobileOutline,
   usePauseOpsCanvasZone,
-  useRemoveOpsCanvasZoneMember,
   useResumeOpsCanvasZone,
   useUpdateOpsCanvasZone,
 } from "./ops-canvas-zone-queries";
@@ -619,8 +618,6 @@ function OpsCanvasWorkspace({
   const createZoneMutation = useCreateOpsCanvasZone(tenantId);
   const updateZoneMutation = useUpdateOpsCanvasZone(tenantId);
   const deleteZoneMutation = useDeleteOpsCanvasZone(tenantId);
-  const addZoneMemberMutation = useAddOpsCanvasZoneMember(tenantId);
-  const removeZoneMemberMutation = useRemoveOpsCanvasZoneMember(tenantId);
   const pauseZoneMutation = usePauseOpsCanvasZone(tenantId);
   const resumeZoneMutation = useResumeOpsCanvasZone(tenantId);
   const archiveZoneMutation = useArchiveOpsCanvasZone(tenantId);
@@ -662,9 +659,10 @@ function OpsCanvasWorkspace({
   const [cancellingRuleId, setCancellingRuleId] = useState<string | null>(null);
 
   const workspaceRef = useRef<HTMLElement>(null);
-  const stageViewportFlushRef = useRef<(() => OpsCanvasViewport | null) | null>(
-    null,
-  );
+  const stageViewportFlushRef = useRef<
+    | ((options?: { readonly wheelOnly?: boolean }) => OpsCanvasViewport | null)
+    | null
+  >(null);
   const mountedRef = useRef(true);
   const activeTenantRef = useRef(tenantId);
   const isDraggingRef = useRef(false);
@@ -708,18 +706,21 @@ function OpsCanvasWorkspace({
     [syncStore],
   );
 
-  // P2-04: Synchronously flush any pending stage wheel debounce / flight before
-  // HUD actions (New Group, Auto-arrange, etc.) build or persist layout payloads.
-  const flushStageViewport = useCallback((): OpsCanvasViewport => {
-    const flushed = stageViewportFlushRef.current?.();
-    if (flushed && !sameViewport(viewportRef.current, flushed)) {
-      syncStore.recordViewport(flushed, viewportRef.current);
-      viewportRef.current = flushed;
-      setViewport(flushed);
-      return flushed;
-    }
-    return viewportRef.current;
-  }, [syncStore]);
+  // P2-04 & R4-17: Synchronously flush any pending stage wheel debounce / flight
+  // before HUD actions build or persist layout payloads.
+  const flushStageViewport = useCallback(
+    (options?: { readonly wheelOnly?: boolean }): OpsCanvasViewport => {
+      const flushed = stageViewportFlushRef.current?.(options);
+      if (flushed && !sameViewport(viewportRef.current, flushed)) {
+        syncStore.recordViewport(flushed, viewportRef.current);
+        viewportRef.current = flushed;
+        setViewport(flushed);
+        return flushed;
+      }
+      return viewportRef.current;
+    },
+    [syncStore],
+  );
 
   const flyViewportTo = useCallback(
     (
@@ -727,14 +728,16 @@ function OpsCanvasWorkspace({
         | OpsCanvasViewport
         | ((current: OpsCanvasViewport) => OpsCanvasViewport),
     ) => {
-      const current = viewportRef.current;
+      // R4-17: Flush/cancel any pending wheel debounce BEFORE computing or
+      // recording the target viewport (without snapping back an in-progress flight).
+      const current = flushStageViewport({ wheelOnly: true });
       const resolved = typeof next === "function" ? next(current) : next;
       syncStore.recordViewport(resolved, current);
       viewportRef.current = resolved;
       setViewport(resolved);
       setViewportFlightToken((token) => token + 1);
     },
-    [syncStore],
+    [flushStageViewport, syncStore],
   );
 
   useEffect(() => {
@@ -1029,7 +1032,37 @@ function OpsCanvasWorkspace({
     const firstInit = !initializedLayoutRef.current;
     initializedLayoutRef.current = true;
     applyRemoteSnapshotLayout(firstInit);
-  }, [applyRemoteSnapshotLayout, snapshot, syncVersion]);
+    // R4-06: If a queued PUT paused while the query cache was evicted across
+    // unmount/remount, immediately resume draining now that a fresh snapshot hydrated.
+    if (!readOnly && syncStore.hasPendingPut()) {
+      const requestedTenantId = tenantId;
+      syncStore.resumePendingPutIfNeeded({
+        client: runtime.client,
+        fallbackLens: lensRef.current,
+        fallbackViewport: viewportRef.current,
+        onError: (err) => {
+          if (
+            mountedRef.current &&
+            activeTenantRef.current === requestedTenantId
+          ) {
+            reportActionError(err);
+          }
+        },
+        queryClient,
+        stageSize: stageSizeRef.current,
+      });
+    }
+  }, [
+    applyRemoteSnapshotLayout,
+    queryClient,
+    readOnly,
+    reportActionError,
+    runtime.client,
+    snapshot,
+    syncStore,
+    syncVersion,
+    tenantId,
+  ]);
 
   // Auto-close approval drawer cleanly when snapshot transitions the node out of attention
   // or when a tracked pending decisionId disappears from an error-free inbox (including -> []).
@@ -1150,7 +1183,7 @@ function OpsCanvasWorkspace({
       if (latestProjected && !latestProjected.liveNodeIds.has(nodeId)) {
         pendingRemoteSyncRef.current = false;
         applyRemoteSnapshotLayout(false, latestSnapshot);
-        return;
+        return null;
       }
 
       const dropped = geometriesRef.current.get(nodeId);
@@ -1174,7 +1207,10 @@ function OpsCanvasWorkspace({
           ? OPS_CANVAS_COMPACT_HEIGHT
           : OPS_CANVAS_DETAIL_HEIGHT);
 
-      // P1-03: Track ordinary-group membership via explicit add/remove deltas
+      // R4-09: Compute dependent ordinary-group membership ops as a pure list
+      // FIRST so they can be staged atomically with any zone transition (and
+      // discarded cleanly if the zone transition rejects!).
+      const ordinaryGroupOps: StagedOrdinaryGroupOp[] = [];
       if (dropped && latestGroups.length > 0) {
         const centerX = dropped.x + cardW / 2;
         const centerY = dropped.y + cardH / 2;
@@ -1185,13 +1221,17 @@ function OpsCanvasWorkspace({
           const members = new Set(safeStringArray(group.nodeIds));
           const inside = isPointInsideGroup(centerX, centerY, group);
           if (inside && !members.has(nodeId)) {
-            syncStore.recordOrdinaryGroupMemberChange(group.id, nodeId, "add");
-          } else if (!inside && members.has(nodeId)) {
-            syncStore.recordOrdinaryGroupMemberChange(
-              group.id,
+            ordinaryGroupOps.push({
+              action: "add",
+              groupId: group.id,
               nodeId,
-              "remove",
-            );
+            });
+          } else if (!inside && members.has(nodeId)) {
+            ordinaryGroupOps.push({
+              action: "remove",
+              groupId: group.id,
+              nodeId,
+            });
           }
         }
       }
@@ -1200,6 +1240,16 @@ function OpsCanvasWorkspace({
         latestProjected?.targetNodes.find((item) => item.id === nodeId) ??
         projectedById.get(nodeId)?.node;
       const memberRef = nodeToZoneMember(draggedNode);
+      const requestedTenantId = tenantId;
+      const makeScopedErrorHandler = () => (err: OpsCanvasActionError) => {
+        if (
+          mountedRef.current &&
+          activeTenantRef.current === requestedTenantId
+        ) {
+          reportActionError(err);
+        }
+      };
+
       if (dropped && draggedNode && memberRef && effectiveZones.length > 0) {
         const diff = computeNodeZoneMembershipDiff(
           draggedNode,
@@ -1211,12 +1261,10 @@ function OpsCanvasWorkspace({
           !readOnly &&
           (diff.enteredZoneIds.length > 0 || diff.leftZoneIds.length > 0)
         ) {
-          const requestedTenantId = tenantId;
           reportActionError(null);
           pendingRemoteSyncRef.current = false;
-          // P1-07/P1-08/P1-09: Delegate zone membership transition to the
-          // QueryClient-scoped serializer (speculative drop position stays isolated
-          // from unrelated layout PUTs until membership confirms!).
+          // R4-07/08/09/12/16: Delegate enter, leave-only, and cross-zone drops
+          // to the unified per-member serializer with atomic position + ordinary-group staging!
           syncStore.runZoneMembershipDrop({
             client: runtime.client,
             droppedPos: { x: dropped.x, y: dropped.y },
@@ -1227,14 +1275,7 @@ function OpsCanvasWorkspace({
             member: memberRef,
             nodeGen: opGen,
             nodeId,
-            onError: (err) => {
-              if (
-                mountedRef.current &&
-                activeTenantRef.current === requestedTenantId
-              ) {
-                reportActionError(err);
-              }
-            },
+            onError: makeScopedErrorHandler(),
             onInvalidate: () => {
               void Promise.all([
                 queryClient.invalidateQueries({
@@ -1271,20 +1312,54 @@ function OpsCanvasWorkspace({
                 );
               }
             },
+            ordinaryGroupOps,
             queryClient,
             stageSize: stageSizeRef.current,
           });
           applyRemoteSnapshotLayout(false, latestSnapshot);
-          return;
+          return geometriesRef.current.get(nodeId) ?? null;
         }
       }
 
+      // R4-08: If this node still has an unresolved zone membership transition
+      // in flight (e.g. dragged again inside Alpha while POST Alpha is pending),
+      // keep the new position & ordinary-group edits strictly speculative so
+      // unconfirmed coordinates are NEVER written to a layout PUT before confirmation!
+      if (
+        !readOnly &&
+        dropped &&
+        syncStore.hasActiveMembershipTransitionForNode(nodeId, memberRef)
+      ) {
+        syncStore.updateSpeculativePlacement(nodeId, {
+          fallbackLens: lensRef.current,
+          fallbackViewport: liveVp,
+          member: memberRef,
+          nodeGen: opGen,
+          onError: makeScopedErrorHandler(),
+          ordinaryGroupOps,
+          stageSize: stageSizeRef.current,
+          x: dropped.x,
+          y: dropped.y,
+        });
+        pendingRemoteSyncRef.current = false;
+        applyRemoteSnapshotLayout(false, latestSnapshot);
+        return geometriesRef.current.get(nodeId) ?? null;
+      }
+
+      for (const op of ordinaryGroupOps) {
+        syncStore.recordOrdinaryGroupMemberChange(
+          op.groupId,
+          op.nodeId,
+          op.action,
+        );
+      }
       if (dropped) {
         syncStore.recordNodePos(nodeId, dropped.x, dropped.y);
       }
       pendingRemoteSyncRef.current = false;
       applyRemoteSnapshotLayout(false, latestSnapshot);
       persistLayout();
+      return geometriesRef.current.get(nodeId) ?? null;
     },
     [
       activeZones,
@@ -1377,14 +1452,36 @@ function OpsCanvasWorkspace({
         syncStore.recordGroupPos(groupId, targetX, targetY);
       }
 
-      // F03 / P1-03: Apply member offsets ONLY to nodes still live and still
-      // belonging to this live group/zone (including locally added ordinary-group members!).
+      // F03 / P1-03 / R4-08: Apply member offsets ONLY to nodes still live and
+      // still belonging to this live group/zone; keep any member with an
+      // unresolved zone membership transition strictly speculative!
       if (committedMove) {
+        const latestNodeById = new Map<string, OpsCanvasNode>();
+        for (const item of latestSnapshot?.nodes ?? []) {
+          latestNodeById.set(item.id, item);
+        }
         for (const [memberId, pos] of committedMove.memberPositions.entries()) {
           if (liveMemberIds && !liveMemberIds.has(memberId)) {
             continue;
           }
-          syncStore.bumpNodeGen(memberId);
+          const memberNode =
+            latestNodeById.get(memberId) ?? projectedById.get(memberId)?.node;
+          const memberRef = nodeToZoneMember(memberNode);
+          const nextGen = syncStore.bumpNodeGen(memberId);
+          if (
+            syncStore.hasActiveMembershipTransitionForNode(memberId, memberRef)
+          ) {
+            syncStore.updateSpeculativePlacement(memberId, {
+              fallbackLens: lensRef.current,
+              fallbackViewport: liveVp,
+              member: memberRef,
+              nodeGen: nextGen,
+              stageSize: stageSizeRef.current,
+              x: pos.x,
+              y: pos.y,
+            });
+            continue;
+          }
           syncStore.recordNodePos(memberId, pos.x, pos.y);
         }
       }
@@ -1401,6 +1498,7 @@ function OpsCanvasWorkspace({
       flushStageViewport,
       getLatestSnapshot,
       persistLayout,
+      projectedById,
       syncStore,
     ],
   );
@@ -1611,33 +1709,57 @@ function OpsCanvasWorkspace({
         mountedRef.current && activeTenantRef.current === requestedTenantId;
       setZoneMemberBusyKey(lockKey);
       dispatchOverlay({ error: null, type: "set_zone_inspector_error" });
-      addZoneMemberMutation.mutate(
-        { member, tenantId: requestedTenantId, zoneId },
-        {
-          onError: (err) => {
-            if (!isStillCurrent()) return;
-            dispatchOverlay({
-              error: extractOpsCanvasError(err),
-              type: "set_zone_inspector_error",
-            });
-          },
-          onSettled: () => {
-            zoneMemberInFlightRef.current.delete(lockKey);
-            if (!isStillCurrent()) return;
-            setZoneMemberBusyKey((prev) => (prev === lockKey ? null : prev));
-          },
-          onSuccess: (res) => {
-            if (!isStillCurrent()) return;
-            setStatusNotice(
-              t(m.zoneNoticeMemberMounted, {
-                count: res?.mountedRefCount ?? 0,
+      // R4-12: Route Inspector add-member through the exact same QueryClient-scoped
+      // per-member desired-state serializer used by canvas drag transitions.
+      void syncStore
+        .enqueueInspectorZoneMemberMutation({
+          client: runtime.client,
+          desired: "present",
+          member,
+          onInvalidate: () => {
+            void Promise.all([
+              queryClient.invalidateQueries({
+                exact: true,
+                queryKey: opsCanvasSnapshotQueryKey(requestedTenantId),
               }),
-            );
+              queryClient.invalidateQueries({
+                exact: true,
+                queryKey: opsCanvasMobileOutlineQueryKey(requestedTenantId),
+              }),
+              queryClient.invalidateQueries({
+                queryKey: opsCanvasZonesPrefixQueryKey(requestedTenantId),
+              }),
+              queryClient.invalidateQueries({
+                queryKey:
+                  opsCanvasMountedContextPrefixQueryKey(requestedTenantId),
+              }),
+            ]);
           },
-        },
-      );
+          queryClient,
+          zoneId,
+        })
+        .then((res) => {
+          if (!isStillCurrent()) return;
+          setStatusNotice(
+            t(m.zoneNoticeMemberMounted, {
+              count: res.mounted,
+            }),
+          );
+        })
+        .catch((err: unknown) => {
+          if (!isStillCurrent()) return;
+          dispatchOverlay({
+            error: extractOpsCanvasError(err),
+            type: "set_zone_inspector_error",
+          });
+        })
+        .finally(() => {
+          zoneMemberInFlightRef.current.delete(lockKey);
+          if (!isStillCurrent()) return;
+          setZoneMemberBusyKey((prev) => (prev === lockKey ? null : prev));
+        });
     },
-    [addZoneMemberMutation, readOnly, t, tenantId],
+    [queryClient, readOnly, runtime.client, syncStore, t, tenantId],
   );
 
   const handleRemoveZoneMember = useCallback(
@@ -1653,33 +1775,56 @@ function OpsCanvasWorkspace({
         mountedRef.current && activeTenantRef.current === requestedTenantId;
       setZoneMemberBusyKey(lockKey);
       dispatchOverlay({ error: null, type: "set_zone_inspector_error" });
-      removeZoneMemberMutation.mutate(
-        { member, tenantId: requestedTenantId, zoneId },
-        {
-          onError: (err) => {
-            if (!isStillCurrent()) return;
-            dispatchOverlay({
-              error: extractOpsCanvasError(err),
-              type: "set_zone_inspector_error",
-            });
-          },
-          onSettled: () => {
-            zoneMemberInFlightRef.current.delete(lockKey);
-            if (!isStillCurrent()) return;
-            setZoneMemberBusyKey((prev) => (prev === lockKey ? null : prev));
-          },
-          onSuccess: (res) => {
-            if (!isStillCurrent()) return;
-            setStatusNotice(
-              t(m.zoneNoticeMemberRevoked, {
-                count: res?.revokedRefCount ?? 0,
+      // R4-12: Route Inspector remove-member through the unified per-member serializer.
+      void syncStore
+        .enqueueInspectorZoneMemberMutation({
+          client: runtime.client,
+          desired: "absent",
+          member,
+          onInvalidate: () => {
+            void Promise.all([
+              queryClient.invalidateQueries({
+                exact: true,
+                queryKey: opsCanvasSnapshotQueryKey(requestedTenantId),
               }),
-            );
+              queryClient.invalidateQueries({
+                exact: true,
+                queryKey: opsCanvasMobileOutlineQueryKey(requestedTenantId),
+              }),
+              queryClient.invalidateQueries({
+                queryKey: opsCanvasZonesPrefixQueryKey(requestedTenantId),
+              }),
+              queryClient.invalidateQueries({
+                queryKey:
+                  opsCanvasMountedContextPrefixQueryKey(requestedTenantId),
+              }),
+            ]);
           },
-        },
-      );
+          queryClient,
+          zoneId,
+        })
+        .then((res) => {
+          if (!isStillCurrent()) return;
+          setStatusNotice(
+            t(m.zoneNoticeMemberRevoked, {
+              count: res.revoked,
+            }),
+          );
+        })
+        .catch((err: unknown) => {
+          if (!isStillCurrent()) return;
+          dispatchOverlay({
+            error: extractOpsCanvasError(err),
+            type: "set_zone_inspector_error",
+          });
+        })
+        .finally(() => {
+          zoneMemberInFlightRef.current.delete(lockKey);
+          if (!isStillCurrent()) return;
+          setZoneMemberBusyKey((prev) => (prev === lockKey ? null : prev));
+        });
     },
-    [readOnly, removeZoneMemberMutation, t, tenantId],
+    [queryClient, readOnly, runtime.client, syncStore, t, tenantId],
   );
 
   const handleResumeZone = useCallback(
@@ -1903,6 +2048,9 @@ function OpsCanvasWorkspace({
 
   const handleAutoArrange = useCallback(
     (nextLens: OpsCanvasLens = lensRef.current) => {
+      // R4-17: Flush/cancel any pending wheel debounce BEFORE computing and
+      // installing the fit viewport so persistLayout() saves the fit viewport.
+      flushStageViewport({ wheelOnly: true });
       const arranged = computeAutoLayout(nodes, edges, conflicts, nextLens);
       const nextViewport = computeFitViewport(
         [...arranged.values()],
@@ -1921,6 +2069,7 @@ function OpsCanvasWorkspace({
     [
       conflicts,
       edges,
+      flushStageViewport,
       flyViewportTo,
       nodes,
       persistLayout,

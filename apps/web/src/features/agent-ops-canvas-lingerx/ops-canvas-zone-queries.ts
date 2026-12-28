@@ -11,6 +11,7 @@ import {
   isOpsCanvasFallbackError,
   opsCanvasSnapshotQueryKey,
 } from "./ops-canvas-queries";
+import { patchZoneMemberConfirmedInSnapshot } from "./ops-canvas-sync-store";
 import type {
   CreateOpsCanvasProjectZoneRequest,
   DeleteOpsCanvasProjectZoneResponse,
@@ -106,30 +107,6 @@ function upsertZoneInSnapshot(
   };
 }
 
-function upsertExistingZoneInSnapshot(
-  snapshot: OpsCanvasSnapshotResponse,
-  rawZone: OpsCanvasProjectZone | null | undefined,
-): OpsCanvasSnapshotResponse {
-  if (!snapshot || typeof snapshot !== "object") return snapshot;
-  const zone = normalizeProjectZone(rawZone);
-  if (!zone) return snapshot;
-  const existing = safeActiveZones(snapshot.zones);
-  const index = existing.findIndex((item) => item.zoneId === zone.zoneId);
-  // P1-08: Never resurrect a zone deleted by SSE while an add/remove member
-  // request was in flight.
-  if (index < 0) return snapshot;
-  if (zone.archivedAt) {
-    return {
-      ...snapshot,
-      zones: existing.filter((item) => item.zoneId !== zone.zoneId),
-    };
-  }
-  return {
-    ...snapshot,
-    zones: existing.map((item, idx) => (idx === index ? zone : item)),
-  };
-}
-
 function removeZoneFromSnapshot(
   snapshot: OpsCanvasSnapshotResponse,
   zoneId: string,
@@ -139,6 +116,28 @@ function removeZoneFromSnapshot(
   return {
     ...snapshot,
     zones: existing.filter((item) => item.zoneId !== zoneId),
+  };
+}
+
+function restoreRemovedZoneInSnapshot(
+  snapshot: OpsCanvasSnapshotResponse,
+  removedZone: OpsCanvasProjectZone,
+  removedIndex: number,
+): OpsCanvasSnapshotResponse {
+  if (!snapshot || typeof snapshot !== "object") return snapshot;
+  const existing = safeActiveZones(snapshot.zones);
+  if (existing.some((item) => item.zoneId === removedZone.zoneId)) {
+    return snapshot;
+  }
+  const insertAt = Math.max(0, Math.min(removedIndex, existing.length));
+  const nextZones = [
+    ...existing.slice(0, insertAt),
+    removedZone,
+    ...existing.slice(insertAt),
+  ];
+  return {
+    ...snapshot,
+    zones: nextZones,
   };
 }
 
@@ -532,6 +531,18 @@ export interface UpdateProjectZoneVariables {
   readonly body: UpdateOpsCanvasProjectZoneRequest;
 }
 
+interface UpdateZoneMutationContext {
+  readonly previousColor: string | undefined;
+  readonly previousTitle: string | undefined;
+  readonly targetTenantId: string;
+}
+
+interface RemoveZoneMutationContext {
+  readonly removedIndex: number;
+  readonly removedZone: OpsCanvasProjectZone | undefined;
+  readonly targetTenantId: string;
+}
+
 interface SnapshotMutationContext {
   readonly previousSnapshot: OpsCanvasSnapshotResponse | undefined;
   readonly targetTenantId: string;
@@ -545,7 +556,7 @@ export function useUpdateOpsCanvasZone(defaultTenantId: string) {
     OpsCanvasProjectZoneResponse,
     unknown,
     UpdateProjectZoneVariables,
-    SnapshotMutationContext
+    UpdateZoneMutationContext
   >({
     mutationFn: async (variables) => {
       if (!runtime) {
@@ -567,11 +578,23 @@ export function useUpdateOpsCanvasZone(defaultTenantId: string) {
         ),
       );
     },
-    onError: (_error, _variables, context) => {
-      if (!context?.previousSnapshot) return;
+    onError: (_error, variables, context) => {
+      // R4-11: Roll back ONLY the optimistically mutated zone fields against
+      // the current live snapshot so acknowledged layout PUTs are never wiped.
+      if (!context || context.previousTitle === undefined) return;
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(context.targetTenantId),
-        context.previousSnapshot,
+        (current) => {
+          if (!current) return current;
+          const existing = safeActiveZones(current.zones);
+          const match = existing.find((z) => z.zoneId === variables.zoneId);
+          if (!match) return current;
+          return upsertZoneInSnapshot(current, {
+            ...match,
+            color: context.previousColor ?? match.color,
+            title: context.previousTitle ?? match.title,
+          });
+        },
       );
     },
     onMutate: (variables) => {
@@ -579,10 +602,14 @@ export function useUpdateOpsCanvasZone(defaultTenantId: string) {
       const key = opsCanvasSnapshotQueryKey(targetTenantId);
       const previousSnapshot =
         queryClient.getQueryData<OpsCanvasSnapshotResponse>(key);
+      let previousTitle: string | undefined;
+      let previousColor: string | undefined;
       if (previousSnapshot && typeof variables.body.title === "string") {
         const currentZones = safeActiveZones(previousSnapshot.zones);
         const match = currentZones.find((z) => z.zoneId === variables.zoneId);
         if (match) {
+          previousTitle = match.title;
+          previousColor = match.color;
           queryClient.setQueryData<OpsCanvasSnapshotResponse>(
             key,
             upsertZoneInSnapshot(previousSnapshot, {
@@ -593,7 +620,7 @@ export function useUpdateOpsCanvasZone(defaultTenantId: string) {
           );
         }
       }
-      return { previousSnapshot, targetTenantId };
+      return { previousColor, previousTitle, targetTenantId };
     },
     onSettled: (_data, _error, variables) => {
       const targetTenantId = variables.tenantId || defaultTenantId;
@@ -627,7 +654,7 @@ export function useDeleteOpsCanvasZone(defaultTenantId: string) {
     DeleteOpsCanvasProjectZoneResponse,
     unknown,
     ZoneIdVariables,
-    SnapshotMutationContext
+    RemoveZoneMutationContext
   >({
     mutationFn: async (variables) => {
       if (!runtime) {
@@ -649,10 +676,15 @@ export function useDeleteOpsCanvasZone(defaultTenantId: string) {
       );
     },
     onError: (_error, _variables, context) => {
-      if (!context?.previousSnapshot) return;
+      // R4-11: Re-insert ONLY the deleted zone onto the current live snapshot.
+      if (!context?.removedZone) return;
+      const { removedIndex, removedZone, targetTenantId } = context;
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
-        opsCanvasSnapshotQueryKey(context.targetTenantId),
-        context.previousSnapshot,
+        opsCanvasSnapshotQueryKey(targetTenantId),
+        (current) =>
+          current
+            ? restoreRemovedZoneInSnapshot(current, removedZone, removedIndex)
+            : current,
       );
     },
     onMutate: (variables) => {
@@ -660,13 +692,20 @@ export function useDeleteOpsCanvasZone(defaultTenantId: string) {
       const key = opsCanvasSnapshotQueryKey(targetTenantId);
       const previousSnapshot =
         queryClient.getQueryData<OpsCanvasSnapshotResponse>(key);
+      let removedZone: OpsCanvasProjectZone | undefined;
+      let removedIndex = -1;
       if (previousSnapshot) {
+        const existing = safeActiveZones(previousSnapshot.zones);
+        removedIndex = existing.findIndex((z) => z.zoneId === variables.zoneId);
+        if (removedIndex >= 0) {
+          removedZone = existing[removedIndex];
+        }
         queryClient.setQueryData<OpsCanvasSnapshotResponse>(
           key,
           removeZoneFromSnapshot(previousSnapshot, variables.zoneId),
         );
       }
-      return { previousSnapshot, targetTenantId };
+      return { removedIndex, removedZone, targetTenantId };
     },
     onSettled: (_data, _error, variables) => {
       const targetTenantId = variables.tenantId || defaultTenantId;
@@ -771,8 +810,14 @@ export function useAddOpsCanvasZoneMember(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current && res && typeof res === "object"
-            ? upsertExistingZoneInSnapshot(current, res.zone)
+          current
+            ? patchZoneMemberConfirmedInSnapshot(
+                current,
+                variables.zoneId,
+                variables.member,
+                "add",
+                res?.zone,
+              )
             : current,
       );
     },
@@ -868,8 +913,14 @@ export function useRemoveOpsCanvasZoneMember(defaultTenantId: string) {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
-          current && res && typeof res === "object"
-            ? upsertExistingZoneInSnapshot(current, res.zone)
+          current
+            ? patchZoneMemberConfirmedInSnapshot(
+                current,
+                variables.zoneId,
+                variables.member,
+                "remove",
+                res?.zone,
+              )
             : current,
       );
     },
@@ -976,7 +1027,7 @@ export function useArchiveOpsCanvasZone(defaultTenantId: string) {
     OpsCanvasProjectZoneArchiveResponse,
     unknown,
     ZoneIdVariables,
-    SnapshotMutationContext
+    RemoveZoneMutationContext
   >({
     mutationFn: async (variables) => {
       if (!runtime) {
@@ -998,10 +1049,15 @@ export function useArchiveOpsCanvasZone(defaultTenantId: string) {
       );
     },
     onError: (_error, _variables, context) => {
-      if (!context?.previousSnapshot) return;
+      // R4-11: Re-insert ONLY the archived zone onto the current live snapshot.
+      if (!context?.removedZone) return;
+      const { removedIndex, removedZone, targetTenantId } = context;
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
-        opsCanvasSnapshotQueryKey(context.targetTenantId),
-        context.previousSnapshot,
+        opsCanvasSnapshotQueryKey(targetTenantId),
+        (current) =>
+          current
+            ? restoreRemovedZoneInSnapshot(current, removedZone, removedIndex)
+            : current,
       );
     },
     onMutate: (variables) => {
@@ -1009,13 +1065,20 @@ export function useArchiveOpsCanvasZone(defaultTenantId: string) {
       const key = opsCanvasSnapshotQueryKey(targetTenantId);
       const previousSnapshot =
         queryClient.getQueryData<OpsCanvasSnapshotResponse>(key);
+      let removedZone: OpsCanvasProjectZone | undefined;
+      let removedIndex = -1;
       if (previousSnapshot) {
+        const existing = safeActiveZones(previousSnapshot.zones);
+        removedIndex = existing.findIndex((z) => z.zoneId === variables.zoneId);
+        if (removedIndex >= 0) {
+          removedZone = existing[removedIndex];
+        }
         queryClient.setQueryData<OpsCanvasSnapshotResponse>(
           key,
           removeZoneFromSnapshot(previousSnapshot, variables.zoneId),
         );
       }
-      return { previousSnapshot, targetTenantId };
+      return { removedIndex, removedZone, targetTenantId };
     },
     onSettled: (_data, _error, variables) => {
       const targetTenantId = variables.tenantId || defaultTenantId;

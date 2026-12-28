@@ -28,6 +28,10 @@ import type {
   OpsCanvasProjectedNode,
   OpsCanvasWorldRect,
 } from "./ops-canvas-types";
+import {
+  OPS_CANVAS_RESIZE_HANDLE_INSET,
+  OPS_CANVAS_RESIZE_HANDLE_SIZE,
+} from "./ops-canvas-viewport";
 
 const HANDOFF_WIRE_FLOW_STYLE = `@keyframes ops-canvas-wire-dash{from{stroke-dashoffset:22}to{stroke-dashoffset:0}}.ops-canvas-wire-flow{animation:ops-canvas-wire-dash 1.4s linear infinite}[data-paused="true"] .ops-canvas-wire-flow{animation-play-state:paused}@media (prefers-reduced-motion:reduce){.ops-canvas-wire-flow{animation:none!important}}`;
 
@@ -458,15 +462,20 @@ export const OpsCanvasHandoffWireLayer = memo(
           top: geom.y,
         });
       }
-      // P2-11: Avoid live 20x20 group/zone corner resize handles too
+      // P2-11 / R4-20: Avoid live 20x20 group/zone corner resize handles using
+      // the exact shared inset/size constants rendered by OpsCanvasGroupResizeOverlay.
       if (!readOnly && Array.isArray(groups)) {
         for (const group of groups) {
           if (!group || typeof group !== "object") continue;
+          const handleLeft =
+            group.x + group.width - OPS_CANVAS_RESIZE_HANDLE_INSET;
+          const handleTop =
+            group.y + group.height - OPS_CANVAS_RESIZE_HANDLE_INSET;
           obstacleRects.push({
-            bottom: group.y + group.height,
-            left: group.x + group.width - 20,
-            right: group.x + group.width,
-            top: group.y + group.height - 20,
+            bottom: handleTop + OPS_CANVAS_RESIZE_HANDLE_SIZE,
+            left: handleLeft,
+            right: handleLeft + OPS_CANVAS_RESIZE_HANDLE_SIZE,
+            top: handleTop,
           });
         }
       }

@@ -43,7 +43,9 @@ export interface OpsCanvasViewportController {
     commitMode?: "none" | "debounced" | "immediate",
   ) => void;
   readonly commitLiveViewport: () => void;
-  readonly flushPendingViewportCommit: () => OpsCanvasViewport | null;
+  readonly flushPendingViewportCommit: (options?: {
+    readonly wheelOnly?: boolean;
+  }) => OpsCanvasViewport | null;
   readonly cancelCameraFlight: (commitInterrupted?: boolean) => void;
 }
 
@@ -205,11 +207,27 @@ export function useOpsCanvasViewportController({
   // Synchronously flushes any active camera flight, pending paint, or pending
   // wheel debounce so DOM transform, HUD %, and persisted layout stay aligned.
   // Returns the flushed viewport ONLY when an uncommitted local gesture was pending.
-  const flushPendingViewportCommit =
-    useCallback((): OpsCanvasViewport | null => {
+  // When `wheelOnly` is true (e.g. rapid Zoom Out clicks or Auto-arrange), cancels
+  // any pending wheel debounce without reverting an in-progress camera flight back
+  // to its un-progressed start coordinates (R4-17).
+  const flushPendingViewportCommit = useCallback(
+    (options?: { readonly wheelOnly?: boolean }): OpsCanvasViewport | null => {
+      const wheelOnly = Boolean(options?.wheelOnly);
       const hadFlight = flightRafRef.current !== null;
       const hadWheel = wheelDebounceRef.current !== null;
       const hadPaint = paintRafRef.current !== null;
+      if (wheelOnly) {
+        if (hadWheel) {
+          cancelPaintRaf();
+          clearWheelDebounce();
+          const settled = clampViewportLive(liveViewportRef.current);
+          liveViewportRef.current = settled;
+          applyVisualViewport(settled);
+          commitNow(settled);
+          return settled;
+        }
+        return null;
+      }
       if (hadFlight) {
         cancelCameraFlight(true);
         return liveViewportRef.current;
@@ -224,13 +242,15 @@ export function useOpsCanvasViewportController({
         return settled;
       }
       return null;
-    }, [
+    },
+    [
       applyVisualViewport,
       cancelCameraFlight,
       cancelPaintRaf,
       clearWheelDebounce,
       commitNow,
-    ]);
+    ],
+  );
 
   const schedulePaint = useCallback(() => {
     if (typeof requestAnimationFrame !== "function") {

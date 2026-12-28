@@ -60,6 +60,7 @@ import {
   OPS_CANVAS_GROUP_MAX_SIZE,
   OPS_CANVAS_ORDINARY_GROUP_MIN_HEIGHT,
   OPS_CANVAS_ORDINARY_GROUP_MIN_WIDTH,
+  OPS_CANVAS_RESIZE_HANDLE_INSET,
   OPS_CANVAS_ZONE_MIN_RESIZE_HEIGHT,
   OPS_CANVAS_ZONE_MIN_RESIZE_WIDTH,
   clampCoordinate,
@@ -71,7 +72,6 @@ import {
 } from "./ops-canvas-viewport";
 import { useOpsCanvasViewportController } from "./use-ops-canvas-viewport-controller";
 
-const RESIZE_HANDLE_INSET = 24;
 const CULL_OVERSCAN_PX = 160;
 const CULL_INNER_MARGIN_PX = 24;
 
@@ -220,7 +220,8 @@ export interface OpsCanvasStageProps {
   readonly viewport: OpsCanvasViewport;
   readonly viewportFlightToken?: number;
   readonly viewportFlushRef?: MutableRefObject<
-    (() => OpsCanvasViewport | null) | null
+    | ((options?: { readonly wheelOnly?: boolean }) => OpsCanvasViewport | null)
+    | null
   >;
   readonly selectedNodeId: string | null;
   readonly expandedRoomNodeId: string | null;
@@ -246,7 +247,7 @@ export interface OpsCanvasStageProps {
       readonly width: number;
       readonly height: number;
     },
-  ) => void;
+  ) => { readonly x: number; readonly y: number } | null | void;
   readonly onMoveGroup: (
     groupId: string,
     groupX: number,
@@ -453,7 +454,7 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
   const groupsRef = useRef(groups);
   const activeZonesRef = useRef(activeZones);
   const projectedByIdRef = useRef(new Map<string, OpsCanvasProjectedNode>());
-  const rejectedSecondaryClickRef = useRef(false);
+  const rejectedSecondaryPointerIdsRef = useRef(new Set<number>());
 
   useLayoutEffect(() => {
     geometriesRef.current = geometries;
@@ -473,7 +474,7 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
   // viewport updates are never overwritten by a stale ref read.
   useLayoutEffect(() => {
     if (!viewportFlushRef) return undefined;
-    viewportFlushRef.current = () => flushPendingViewportCommit();
+    viewportFlushRef.current = (options) => flushPendingViewportCommit(options);
     return () => {
       viewportFlushRef.current = null;
     };
@@ -669,9 +670,12 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
     return next;
   }, [geometries, liveGroupDrag, liveNodeDrag]);
 
+  // R4-15: Render live rebased zone frames (even during active node drag) so
+  // mid-drag SSE zone expansions visually align with the join highlight indicator.
+  const baseGroups = liveZoneFrames ?? groups;
   const effectiveGroups = useMemo(() => {
-    if (!liveGroupDrag && !liveGroupResize) return groups;
-    return groups.map((group) => {
+    if (!liveGroupDrag && !liveGroupResize) return baseGroups;
+    return baseGroups.map((group) => {
       if (liveGroupDrag && group.id === liveGroupDrag.groupId) {
         return { ...group, x: liveGroupDrag.x, y: liveGroupDrag.y };
       }
@@ -684,7 +688,21 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
       }
       return group;
     });
-  }, [groups, liveGroupDrag, liveGroupResize]);
+  }, [baseGroups, liveGroupDrag, liveGroupResize]);
+
+  // R4-16: Keep non-dragged card DOM transforms aligned with authoritative React
+  // geometries (e.g. when an async leave-only drop rejection restores coordinates).
+  useLayoutEffect(() => {
+    if (liveNodeDrag || liveGroupDrag) return;
+    for (const [nodeId, el] of nodeElementsRef.current.entries()) {
+      const geom = geometries.get(nodeId);
+      if (!geom) continue;
+      const expected = `translate3d(${geom.x}px, ${geom.y}px, 0)`;
+      if (el.style.transform !== expected) {
+        el.style.transform = expected;
+      }
+    }
+  }, [geometries, liveGroupDrag, liveNodeDrag]);
 
   // P2-06: Use a conservative initial height for unmeasured detail cards so newly
   // arrived tall SSE cards (e.g. 240px at 2x zoom) stay mounted until ResizeObserver runs.
@@ -996,7 +1014,7 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
         `[data-ops-group-resize="${escapeAttrSelector(groupId)}"]`,
       );
       if (handleEl) {
-        handleEl.style.transform = `translate3d(${x + width - RESIZE_HANDLE_INSET}px, ${y + height - RESIZE_HANDLE_INSET}px, 0)`;
+        handleEl.style.transform = `translate3d(${x + width - OPS_CANVAS_RESIZE_HANDLE_INSET}px, ${y + height - OPS_CANVAS_RESIZE_HANDLE_INSET}px, 0)`;
       }
     },
     [],
@@ -1086,6 +1104,7 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
         return;
       }
       dragRef.current = null;
+      rejectedSecondaryPointerIdsRef.current.clear();
       cancelPendingDragRaf();
       cancelPendingWireRaf();
       releaseCaptureSafely(session.pointerId);
@@ -1193,12 +1212,12 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
     event: ReactPointerEvent<HTMLDivElement>,
   ) => {
     if (dragRef.current && dragRef.current.pointerId !== event.pointerId) {
-      rejectedSecondaryClickRef.current = true;
+      rejectedSecondaryPointerIdsRef.current.add(event.pointerId);
       event.preventDefault();
       event.stopPropagation();
       return;
     }
-    rejectedSecondaryClickRef.current = false;
+    rejectedSecondaryPointerIdsRef.current.clear();
     if (event.button === 1 || (isSpacePanning && event.button === 0)) {
       if (dragRef.current) return;
       event.preventDefault();
@@ -1207,11 +1226,27 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
     }
   };
 
-  // P2-07: Suppress click activation from rejected secondary pointers (e.g.
-  // compact card button clicks while pointer 1 owns an active drag session).
+  // R4-18: Clear rejected secondary pointer IDs on cancel so cancelled pointer
+  // sequences never leak suppression to subsequent clicks.
+  const handleStagePointerCancelCapture = (
+    event: ReactPointerEvent<HTMLDivElement>,
+  ) => {
+    if (rejectedSecondaryPointerIdsRef.current.has(event.pointerId)) {
+      rejectedSecondaryPointerIdsRef.current.delete(event.pointerId);
+    }
+  };
+
+  // P2-07 & R4-18: Suppress pointer click activation from rejected secondary
+  // pointers without ever swallowing keyboard/assistive activations (`detail === 0`).
   const handleStageClickCapture = (event: ReactMouseEvent<HTMLDivElement>) => {
-    if (dragRef.current !== null || rejectedSecondaryClickRef.current) {
-      rejectedSecondaryClickRef.current = false;
+    if (event.detail === 0) {
+      return;
+    }
+    if (
+      dragRef.current !== null ||
+      rejectedSecondaryPointerIdsRef.current.size > 0
+    ) {
+      rejectedSecondaryPointerIdsRef.current.clear();
       event.preventDefault();
       event.stopPropagation();
     }
@@ -1713,11 +1748,18 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
         }
         onMoveNode(session.nodeId, session.latestNodeX, session.latestNodeY);
         onDragStateChange(false, true);
-        onMoveNodeEnd(
+        const authoritativePos = onMoveNodeEnd(
           session.nodeId,
           { x: session.startNodeX, y: session.startNodeY },
           { height: getNodeHeight(session.nodeId), width: activeCardWidth },
         );
+        if (nodeEl) {
+          if (authoritativePos === null) {
+            nodeEl.style.transform = `translate3d(${session.startNodeX}px, ${session.startNodeY}px, 0)`;
+          } else if (authoritativePos) {
+            nodeEl.style.transform = `translate3d(${authoritativePos.x}px, ${authoritativePos.y}px, 0)`;
+          }
+        }
       } else {
         restoreImperativeSessionDom(session);
         onDragStateChange(false, false);
@@ -1875,8 +1917,12 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
       data-ops-zoom={viewport.zoom.toFixed(2)}
       data-testid="ops-canvas-stage"
       onClickCapture={handleStageClickCapture}
-      onLostPointerCapture={(event) => abortActiveSession(event.pointerId)}
+      onLostPointerCapture={(event) => {
+        rejectedSecondaryPointerIdsRef.current.delete(event.pointerId);
+        abortActiveSession(event.pointerId);
+      }}
       onPointerCancel={(event) => abortActiveSession(event.pointerId)}
+      onPointerCancelCapture={handleStagePointerCancelCapture}
       onPointerDown={handleStagePointerDown}
       onPointerDownCapture={handleStagePointerDownCapture}
       onPointerLeave={() => {

@@ -24,6 +24,8 @@ export const OPS_CANVAS_ORDINARY_GROUP_MIN_WIDTH = 240;
 export const OPS_CANVAS_ORDINARY_GROUP_MIN_HEIGHT = 160;
 export const OPS_CANVAS_ZONE_MIN_RESIZE_WIDTH = 320;
 export const OPS_CANVAS_ZONE_MIN_RESIZE_HEIGHT = 220;
+export const OPS_CANVAS_RESIZE_HANDLE_INSET = 24;
+export const OPS_CANVAS_RESIZE_HANDLE_SIZE = 20;
 
 export const OPS_CANVAS_COMPACT_WIDTH = 220;
 export const OPS_CANVAS_COMPACT_HEIGHT = 56;
@@ -174,6 +176,25 @@ export function clampViewportForApi(
         ) * 10_000,
       ) / 10_000,
   };
+}
+
+/**
+ * R4-19: True when `remote` (e.g. a PUT ACK or SSE echo rounded to 4 decimals
+ * by `clampViewportForApi`) is the serialized equivalent of a higher-precision
+ * local viewport, so local zoom precision can be preserved with 0px anchor drift.
+ */
+export function isSerializedViewportEquivalent(
+  local: OpsCanvasViewport | null | undefined,
+  remote: OpsCanvasViewport | null | undefined,
+): boolean {
+  if (!local || !remote) return false;
+  const serializedLocal = clampViewportForApi(local);
+  const serializedRemote = clampViewportForApi(remote);
+  return (
+    Math.abs(serializedLocal.x - serializedRemote.x) < 1e-6 &&
+    Math.abs(serializedLocal.y - serializedRemote.y) < 1e-6 &&
+    Math.abs(serializedLocal.zoom - serializedRemote.zoom) < 1e-9
+  );
 }
 
 export function isCompactZoom(zoom: number): boolean {

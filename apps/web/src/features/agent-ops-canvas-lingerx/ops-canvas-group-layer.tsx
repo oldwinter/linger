@@ -30,6 +30,7 @@ import {
   OPS_CANVAS_GROUP_MAX_SIZE,
   OPS_CANVAS_ORDINARY_GROUP_MIN_HEIGHT,
   OPS_CANVAS_ORDINARY_GROUP_MIN_WIDTH,
+  OPS_CANVAS_RESIZE_HANDLE_INSET,
   OPS_CANVAS_ZONE_MIN_RESIZE_HEIGHT,
   OPS_CANVAS_ZONE_MIN_RESIZE_WIDTH,
   roundCoord,
@@ -574,7 +575,6 @@ export const OpsCanvasGroupLayer = memo(function OpsCanvasGroupLayer({
 
 const KEYBOARD_RESIZE_STEP = 24;
 const KEYBOARD_RESIZE_LARGE_STEP = 48;
-const RESIZE_HANDLE_INSET = 24;
 
 /**
  * Dedicated top-level interaction overlay for group and Project Context Zone
@@ -687,8 +687,10 @@ export const OpsCanvasGroupResizeOverlay = memo(
         {validGroups.map((group) => {
           const isZone = Boolean(activeZonesById?.has(group.id));
           const safeLabel = typeof group.label === "string" ? group.label : "";
-          const handleX = group.x + group.width - RESIZE_HANDLE_INSET;
-          const handleY = group.y + group.height - RESIZE_HANDLE_INSET;
+          const handleX =
+            group.x + group.width - OPS_CANVAS_RESIZE_HANDLE_INSET;
+          const handleY =
+            group.y + group.height - OPS_CANVAS_RESIZE_HANDLE_INSET;
           return (
             <button
               aria-label={t(m.groupResizeAria, {

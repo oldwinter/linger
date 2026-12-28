@@ -121,14 +121,24 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
         throw new Error("TeamHub runtime is unavailable.");
       }
       const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
-      const readStartEpoch = store.getWriteEpoch();
-      const raw = await teamHubData(
-        runtime.client.api.GET("/v0/tenants/{tenantId}/ops-canvas/snapshot", {
-          params: { path: { tenantId } },
-          signal,
-        }),
-      );
-      return store.reconcileIncomingSnapshot(raw, readStartEpoch);
+      const readStartEpoch = store.beginSnapshotRead();
+      try {
+        const raw = await teamHubData(
+          runtime.client.api.GET("/v0/tenants/{tenantId}/ops-canvas/snapshot", {
+            params: { path: { tenantId } },
+            signal,
+          }),
+        );
+        if (
+          !store.isPutInFlight() &&
+          readStartEpoch === store.getWriteEpoch()
+        ) {
+          store.clearPendingResync();
+        }
+        return store.reconcileIncomingSnapshot(raw, readStartEpoch);
+      } finally {
+        store.endSnapshotRead();
+      }
     },
     queryKey: opsCanvasSnapshotQueryKey(tenantId),
     refetchInterval: false,
@@ -172,6 +182,13 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
       debounceTimerRef.current = window.setTimeout(() => {
         debounceTimerRef.current = undefined;
         if (!visibleRef.current) return;
+        const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+        // R4-14: If a layout PUT is currently in flight, record pending resync
+        // so the SSE stream.resync refresh replays cleanly right after writes settle.
+        if (store.isPutInFlight()) {
+          store.markPendingResync();
+          return;
+        }
         void queryClient.invalidateQueries({
           exact: true,
           queryKey: opsCanvasSnapshotQueryKey(tenantId),

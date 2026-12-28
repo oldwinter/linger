@@ -684,8 +684,15 @@ function computePillOverlapArea(
 /**
  * Picks a collision-free point along a cubic handoff curve so wire pills
  * (especially actionable approval pills) avoid overlapping cards, live resize
- * handles, and previously placed pills (P2-11). Falls back to deterministic
- * off-curve normal offsets in dense gaps, or minimum overlap area if packed.
+ * handles, and previously placed pills (P2-11, R4-20).
+ *
+ * Search order:
+ * 1. On-curve points at candidate parameters `t`
+ * 2. Small off-curve normal offsets
+ * 3. Obstacle-derived clearance offsets computed from actual blocking obstacle
+ *    extents along both the curve normal and cardinal axes (with cluster expansion),
+ *    sorted by distance from the curve midpoint so dense vertical (`300x144`, 20px gap)
+ *    and tall horizontal (`240px`) pairs always find the nearest zero-collision position.
  */
 export function findClearWirePillPosition(
   curve: HandoffWireCurveGeometry,
@@ -750,6 +757,164 @@ export function findClearWirePillPosition(
         bestOverlap = overlap;
         bestPt = pt;
       }
+    }
+  }
+
+  // R4-20: Obstacle-derived clearance search. Collect exact escape positions
+  // around blocking obstacles (along normal + cardinal axes) and expand across
+  // touching obstacle clusters so arbitrary card widths/heights always clear cleanly.
+  const padX = pillHalfW + margin + 1;
+  const padY = pillHalfH + margin + 1;
+  const derivedCandidates: Array<{
+    readonly x: number;
+    readonly y: number;
+    readonly dist2: number;
+  }> = [];
+  const seenKeys = new Set<string>();
+
+  const pushCandidate = (x: number, y: number) => {
+    const rx = Math.round(x * 100) / 100;
+    const ry = Math.round(y * 100) / 100;
+    const key = `${rx}:${ry}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    const dx = rx - curve.midX;
+    const dy = ry - curve.midY;
+    derivedCandidates.push({ dist2: dx * dx + dy * dy, x: rx, y: ry });
+  };
+
+  const addEscapePointsForRect = (
+    base: { readonly x: number; readonly y: number },
+    normal: { readonly nx: number; readonly ny: number },
+    rect: {
+      readonly left: number;
+      readonly right: number;
+      readonly top: number;
+      readonly bottom: number;
+    },
+  ) => {
+    // Cardinal escape positions directly outside this obstacle
+    pushCandidate(base.x, rect.top - padY);
+    pushCandidate(base.x, rect.bottom + padY);
+    pushCandidate(rect.left - padX, base.y);
+    pushCandidate(rect.right + padX, base.y);
+
+    // Corner-diagonal escapes for tightly packed orthogonal grids
+    pushCandidate(rect.left - padX, rect.top - padY);
+    pushCandidate(rect.right + padX, rect.top - padY);
+    pushCandidate(rect.left - padX, rect.bottom + padY);
+    pushCandidate(rect.right + padX, rect.bottom + padY);
+
+    // Exact normal-ray projection clearance beyond all 4 obstacle corners
+    const corners = [
+      [rect.left, rect.top],
+      [rect.right, rect.top],
+      [rect.left, rect.bottom],
+      [rect.right, rect.bottom],
+    ] as const;
+    let minProj = Infinity;
+    let maxProj = -Infinity;
+    for (const [cx, cy] of corners) {
+      const proj = (cx - base.x) * normal.nx + (cy - base.y) * normal.ny;
+      if (proj < minProj) minProj = proj;
+      if (proj > maxProj) maxProj = proj;
+    }
+    const pillNormalHalf =
+      Math.abs(normal.nx) * padX + Math.abs(normal.ny) * padY;
+    const posOffset = maxProj + pillNormalHalf;
+    const negOffset = minProj - pillNormalHalf;
+    pushCandidate(
+      base.x + normal.nx * posOffset,
+      base.y + normal.ny * posOffset,
+    );
+    pushCandidate(
+      base.x + normal.nx * negOffset,
+      base.y + normal.ny * negOffset,
+    );
+  };
+
+  for (const t of WIRE_PILL_OFFCURVE_T) {
+    const base =
+      t === 0.5
+        ? { x: curve.midX, y: curve.midY }
+        : evaluateCubicBezierPoint(curve, t);
+    const normal = evaluateCubicBezierNormal(curve, t);
+
+    let clusterLeft = base.x - padX;
+    let clusterRight = base.x + padX;
+    let clusterTop = base.y - padY;
+    let clusterBottom = base.y + padY;
+    let foundBlocking = false;
+
+    for (const rect of obstacleRects) {
+      const overlapsBase =
+        Math.min(base.x + padX, rect.right) >
+          Math.max(base.x - padX, rect.left) &&
+        Math.min(base.y + padY, rect.bottom) >
+          Math.max(base.y - padY, rect.top);
+      if (!overlapsBase) continue;
+      foundBlocking = true;
+      addEscapePointsForRect(base, normal, rect);
+      if (rect.left < clusterLeft) clusterLeft = rect.left;
+      if (rect.right > clusterRight) clusterRight = rect.right;
+      if (rect.top < clusterTop) clusterTop = rect.top;
+      if (rect.bottom > clusterBottom) clusterBottom = rect.bottom;
+    }
+
+    if (foundBlocking) {
+      // Expand cluster bounds by up to 2 passes to clear touching neighbor cards
+      for (let pass = 0; pass < 2; pass += 1) {
+        let expanded = false;
+        const probeLeft = clusterLeft - padX * 2;
+        const probeRight = clusterRight + padX * 2;
+        const probeTop = clusterTop - padY * 2;
+        const probeBottom = clusterBottom + padY * 2;
+        for (const rect of obstacleRects) {
+          const touches =
+            Math.min(probeRight, rect.right) > Math.max(probeLeft, rect.left) &&
+            Math.min(probeBottom, rect.bottom) > Math.max(probeTop, rect.top);
+          if (!touches) continue;
+          if (rect.left < clusterLeft) {
+            clusterLeft = rect.left;
+            expanded = true;
+          }
+          if (rect.right > clusterRight) {
+            clusterRight = rect.right;
+            expanded = true;
+          }
+          if (rect.top < clusterTop) {
+            clusterTop = rect.top;
+            expanded = true;
+          }
+          if (rect.bottom > clusterBottom) {
+            clusterBottom = rect.bottom;
+            expanded = true;
+          }
+        }
+        addEscapePointsForRect(base, normal, {
+          bottom: clusterBottom,
+          left: clusterLeft,
+          right: clusterRight,
+          top: clusterTop,
+        });
+        if (!expanded) break;
+      }
+    }
+  }
+
+  derivedCandidates.sort((a, b) => a.dist2 - b.dist2);
+  for (const cand of derivedCandidates) {
+    const overlap = computePillOverlapArea(
+      cand,
+      obstacleRects,
+      pillHalfW,
+      pillHalfH,
+      margin,
+    );
+    if (overlap === 0) return { x: cand.x, y: cand.y };
+    if (overlap < bestOverlap) {
+      bestOverlap = overlap;
+      bestPt = { x: cand.x, y: cand.y };
     }
   }
 
