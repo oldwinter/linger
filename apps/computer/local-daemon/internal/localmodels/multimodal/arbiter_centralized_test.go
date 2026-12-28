@@ -3979,16 +3979,13 @@ func TestR5_P1_1_LeasedMLXProtectedFromEvictionAndRevalidatesOverlapBeforeSpawn(
 		t.Fatalf("initial AudioResidentBytes = %d, want %d", got, mlxBytes)
 	}
 
-	// 2. Hold MLX engineLock so a second Transcribe pauses right after acquiring
+	// 2. Hold MLX engine start gate so a second Transcribe pauses right after acquiring
 	// its reusable-overlap arbiter lease and before acquireWorkerInternal locks p.mu.
-	mlxEngineMu := prov.engineLock(EngineMLXAudio)
-	mlxEngineMu.Lock()
-	mlxEngineLocked := true
-	defer func() {
-		if mlxEngineLocked {
-			mlxEngineMu.Unlock()
-		}
-	}()
+	releaseMLXGate, gateErr := prov.engineStartGate(EngineMLXAudio).acquire(context.Background())
+	if gateErr != nil {
+		t.Fatalf("acquire MLX engine start gate: %v", gateErr)
+	}
+	defer releaseMLXGate()
 
 	secondDone := make(chan error, 1)
 	go func() {
@@ -4042,8 +4039,7 @@ func TestR5_P1_1_LeasedMLXProtectedFromEvictionAndRevalidatesOverlapBeforeSpawn(
 		t.Fatalf("expected 1 HTTP 500 /v1/unload from unloadEngineWithWait, got %d", unloadCalls.Load())
 	}
 
-	mlxEngineLocked = false
-	mlxEngineMu.Unlock()
+	releaseMLXGate()
 
 	var secondErr error
 	select {
@@ -8907,6 +8903,734 @@ func TestR8_P2_2_CallerContextBoundsReapWaitWhileRetainingStoppingCharge(t *test
 		}
 		if got := arb.Status().AudioResidentBytes; got != 0 {
 			t.Fatalf("AudioResidentBytes after switch reap = %d, want 0", got)
+		}
+	})
+}
+
+func TestR9_P2_SecondSynthesizeHonorsContextDeadlineWhileFirstReaps(t *testing.T) {
+	t.Parallel()
+
+	const kokoroBytes uint64 = 805_306_368
+
+	t.Run("SherpaWarmKokoroSameModeReloadReap", func(t *testing.T) {
+		t.Parallel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/tts/synthesize" {
+				w.Header().Set("Content-Type", "audio/wav")
+				w.Header().Set("X-Audio-Sample-Rate", "24000")
+				w.Header().Set("X-Audio-Duration-Ms", "100")
+				w.Header().Set("X-Effective-Device", "cpu")
+				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+			PinnedBytes:          0,
+		})
+		t.Cleanup(arb.Close)
+
+		var (
+			spawnCount  atomic.Int32
+			w1StopCalls atomic.Int32
+		)
+		worker1Done := make(chan struct{})
+		var closeW1Once sync.Once
+		closeW1 := func() { closeW1Once.Do(func() { close(worker1Done) }) }
+		worker2Done := make(chan struct{})
+		var closeW2Once sync.Once
+		closeW2 := func() { closeW2Once.Do(func() { close(worker2Done) }) }
+
+		reapStarted := make(chan struct{})
+		var reapStartedOnce sync.Once
+
+		prov, err := NewAudioProvider(AudioProviderConfig{
+			StateDirectory: t.TempDir(),
+			HostGOOS:       "darwin",
+			HostGOARCH:     "arm64",
+			Arbiter:        arb,
+			HTTPClient:     srv.Client(),
+			WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+				n := spawnCount.Add(1)
+				if n == 1 {
+					return &managedAudioWorker{
+						engine:       engine,
+						baseURL:      srv.URL,
+						bearerToken:  "tok-r9-p2-w1",
+						useGPU:       useGPU,
+						loadedModels: map[string]bool{},
+						done:         worker1Done,
+						stopFn: func() {
+							w1StopCalls.Add(1)
+							reapStartedOnce.Do(func() { close(reapStarted) })
+							go func() {
+								time.Sleep(800 * time.Millisecond)
+								closeW1()
+							}()
+						},
+					}, nil
+				}
+				return &managedAudioWorker{
+					engine:       engine,
+					baseURL:      srv.URL,
+					bearerToken:  fmt.Sprintf("tok-r9-p2-w%d", n),
+					useGPU:       useGPU,
+					loadedModels: map[string]bool{},
+					done:         worker2Done,
+					stopFn: func() {
+						closeW2()
+					},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAudioProvider: %v", err)
+		}
+		t.Cleanup(func() {
+			closeW1()
+			closeW2()
+			_ = prov.Close(context.Background())
+		})
+
+		// 1. Warm Kokoro on Sherpa.
+		if _, err := prov.Synthesize(context.Background(), localmodels.TtsSynthesizeRequest{
+			ModelID: ModelIDKokoroV11,
+			Input:   "warm kokoro",
+		}); err != nil {
+			t.Fatalf("warm Kokoro Synthesize: %v", err)
+		}
+		if got := spawnCount.Load(); got != 1 {
+			t.Fatalf("spawnCount after warm = %d, want 1", got)
+		}
+		if got := arb.Status().AudioResidentBytes; got != kokoroBytes {
+			t.Fatalf("AudioResidentBytes after warm = %d, want %d", got, kokoroBytes)
+		}
+
+		prov.mu.Lock()
+		warmUseGPU := prov.workers[EngineSherpaONNX].useGPU
+		prov.mu.Unlock()
+
+		// 2. Same-mode ReloadHardwareAccel advances worker generation without
+		// immediately stopping worker #1; next Synthesize owns the 800ms reap.
+		prov.ReloadHardwareAccel(warmUseGPU)
+		select {
+		case <-reapStarted:
+			t.Fatal("same-mode ReloadHardwareAccel unexpectedly stopped worker #1 immediately")
+		default:
+		}
+
+		// 3. First Synthesize enters the Sherpa startup gate and blocks through the 800ms reap.
+		firstErrCh := make(chan error, 1)
+		go func() {
+			_, sErr := prov.Synthesize(context.Background(), localmodels.TtsSynthesizeRequest{
+				ModelID: ModelIDKokoroV11,
+				Input:   "first after reload",
+			})
+			firstErrCh <- sErr
+		}()
+
+		select {
+		case <-reapStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for first Synthesize to start 800ms worker reap")
+		}
+
+		// 4. Concurrently, second Synthesize with 100ms deadline arrives while first
+		// holds the startup gate -> must return context.DeadlineExceeded promptly.
+		secondCtx, secondCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer secondCancel()
+		startedAt := time.Now()
+		_, secondErr := prov.Synthesize(secondCtx, localmodels.TtsSynthesizeRequest{
+			ModelID: ModelIDKokoroV11,
+			Input:   "second with 100ms deadline",
+		})
+		elapsed := time.Since(startedAt)
+
+		if !errors.Is(secondErr, context.DeadlineExceeded) {
+			t.Fatalf("second Synthesize(100ms) err = %v, want context.DeadlineExceeded", secondErr)
+		}
+		if elapsed >= 250*time.Millisecond {
+			t.Fatalf("second Synthesize(100ms) blocked for %v while first reaped 800ms, want < 250ms", elapsed)
+		}
+
+		// Stopping worker bytes must remain accounted throughout the 800ms reap.
+		select {
+		case <-worker1Done:
+			t.Fatal("worker #1 finished reaping unexpectedly early before checking stopping bytes")
+		default:
+		}
+		if got := arb.Status().AudioResidentBytes; got != kokoroBytes {
+			t.Fatalf("AudioResidentBytes mid-reap = %d, want %d (> 0)", got, kokoroBytes)
+		}
+		if got := w1StopCalls.Load(); got != 1 {
+			t.Fatalf("worker #1 stopCalls = %d, want 1 (single-owner teardown)", got)
+		}
+
+		// 5. First Synthesize completes cleanly once reap finishes (zero double-spawn).
+		select {
+		case firstErr := <-firstErrCh:
+			if firstErr != nil {
+				t.Fatalf("first Synthesize failed after reap: %v", firstErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for first Synthesize to complete after 800ms reap")
+		}
+		if got := spawnCount.Load(); got != 2 {
+			t.Fatalf("spawnCount after first Synthesize = %d, want 2 (no double-spawn)", got)
+		}
+		if got := w1StopCalls.Load(); got != 1 {
+			t.Fatalf("worker #1 stopCalls final = %d, want 1", got)
+		}
+		if got := arb.Status().AudioResidentBytes; got != kokoroBytes {
+			t.Fatalf("AudioResidentBytes after replacement spawn = %d, want %d", got, kokoroBytes)
+		}
+
+		// 6. Close drains cleanly with zero leaked bytes.
+		if err := prov.Close(context.Background()); err != nil {
+			t.Fatalf("prov.Close: %v", err)
+		}
+		if got := arb.Status().AudioResidentBytes; got != 0 {
+			t.Fatalf("AudioResidentBytes after Close = %d, want 0", got)
+		}
+	})
+
+	t.Run("MLXStartupGateHonorsContextDeadlineWhileFirstSpawns", func(t *testing.T) {
+		t.Parallel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/tts/synthesize" {
+				w.Header().Set("Content-Type", "audio/wav")
+				w.Header().Set("X-Audio-Sample-Rate", "24000")
+				w.Header().Set("X-Audio-Duration-Ms", "100")
+				w.Header().Set("X-Effective-Device", "metal")
+				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		var spawnCount atomic.Int32
+		spawnEntered := make(chan struct{})
+		releaseSpawn := make(chan struct{})
+		workerDone := make(chan struct{})
+		var closeWorkerOnce sync.Once
+		closeWorker := func() { closeWorkerOnce.Do(func() { close(workerDone) }) }
+
+		prov, err := NewAudioProvider(AudioProviderConfig{
+			StateDirectory: t.TempDir(),
+			HostGOOS:       "darwin",
+			HostGOARCH:     "arm64",
+			HTTPClient:     srv.Client(),
+			WorkerStarter: func(ctx context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+				spawnCount.Add(1)
+				close(spawnEntered)
+				select {
+				case <-releaseSpawn:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return &managedAudioWorker{
+					engine:       engine,
+					baseURL:      srv.URL,
+					bearerToken:  "tok-r9-p2-mlx",
+					useGPU:       useGPU,
+					loadedModels: map[string]bool{},
+					done:         workerDone,
+					stopFn:       closeWorker,
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAudioProvider: %v", err)
+		}
+		t.Cleanup(func() {
+			select {
+			case <-releaseSpawn:
+			default:
+				close(releaseSpawn)
+			}
+			closeWorker()
+			_ = prov.Close(context.Background())
+		})
+
+		firstErrCh := make(chan error, 1)
+		go func() {
+			_, sErr := prov.Synthesize(context.Background(), localmodels.TtsSynthesizeRequest{
+				ModelID: ModelIDQwen3TTSCustomVoice,
+				Input:   "first mlx",
+			})
+			firstErrCh <- sErr
+		}()
+		select {
+		case <-spawnEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for first MLX Synthesize to enter WorkerStarter")
+		}
+
+		secondCtx, secondCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer secondCancel()
+		startedAt := time.Now()
+		_, secondErr := prov.Synthesize(secondCtx, localmodels.TtsSynthesizeRequest{
+			ModelID: ModelIDQwen3TTSCustomVoice,
+			Input:   "second mlx",
+		})
+		elapsed := time.Since(startedAt)
+		if !errors.Is(secondErr, context.DeadlineExceeded) {
+			t.Fatalf("second MLX Synthesize(100ms) err = %v, want context.DeadlineExceeded", secondErr)
+		}
+		if elapsed >= 250*time.Millisecond {
+			t.Fatalf("second MLX Synthesize(100ms) blocked for %v while first spawned, want < 250ms", elapsed)
+		}
+
+		close(releaseSpawn)
+		select {
+		case firstErr := <-firstErrCh:
+			if firstErr != nil {
+				t.Fatalf("first MLX Synthesize failed: %v", firstErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for first MLX Synthesize")
+		}
+		if got := spawnCount.Load(); got != 1 {
+			t.Fatalf("MLX spawnCount = %d, want 1", got)
+		}
+	})
+
+	t.Run("AudioStartGateZeroValueCancelPanicAndDoubleReleaseSafety", func(t *testing.T) {
+		t.Parallel()
+
+		var gate audioStartGate
+
+		// 1. Already-canceled and already-expired contexts never acquire a free gate.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for i := 0; i < 100; i++ {
+			rel, err := gate.acquire(canceledCtx)
+			if !errors.Is(err, context.Canceled) || rel != nil {
+				t.Fatalf("iter %d: acquire(canceledCtx) = (relNonNil=%v, err=%v), want (false, context.Canceled)", i, rel != nil, err)
+			}
+		}
+
+		expiredCtx, expCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer expCancel()
+		if rel, err := gate.acquire(expiredCtx); !errors.Is(err, context.DeadlineExceeded) || rel != nil {
+			t.Fatalf("acquire(expiredCtx) = (relNonNil=%v, err=%v), want (false, context.DeadlineExceeded)", rel != nil, err)
+		}
+
+		// 2. Concurrent cancel while blocked behind a holder returns promptly.
+		rel1, err := gate.acquire(context.Background())
+		if err != nil {
+			t.Fatalf("acquire holder #1: %v", err)
+		}
+		waitCtx, waitCancel := context.WithCancel(context.Background())
+		waitErrCh := make(chan error, 1)
+		go func() {
+			_, aErr := gate.acquire(waitCtx)
+			waitErrCh <- aErr
+		}()
+		time.Sleep(20 * time.Millisecond)
+		cancelAt := time.Now()
+		waitCancel()
+		select {
+		case wErr := <-waitErrCh:
+			if !errors.Is(wErr, context.Canceled) {
+				t.Fatalf("concurrent canceled acquire err = %v, want context.Canceled", wErr)
+			}
+			if d := time.Since(cancelAt); d >= 200*time.Millisecond {
+				t.Fatalf("concurrent canceled acquire took %v, want < 200ms", d)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for concurrent canceled acquire")
+		}
+
+		// 3. Double-release via sync.Once never steals the next holder's lock.
+		rel1()
+		rel2, err := gate.acquire(context.Background())
+		if err != nil {
+			t.Fatalf("acquire holder #2: %v", err)
+		}
+		rel1() // Must be a no-op!
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		_, probeErr := gate.acquire(probeCtx)
+		probeCancel()
+		if !errors.Is(probeErr, context.DeadlineExceeded) {
+			t.Fatalf("double release leaked holder #2 lock: probeErr = %v, want context.DeadlineExceeded", probeErr)
+		}
+		rel2()
+
+		// 4. Panic while holding the gate releases cleanly via defer.
+		panicked := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicked = true
+				}
+			}()
+			relPanic, pErr := gate.acquire(context.Background())
+			if pErr != nil {
+				t.Fatalf("acquire before panic: %v", pErr)
+			}
+			defer relPanic()
+			panic("simulated startup panic")
+		}()
+		if !panicked {
+			t.Fatal("expected simulated panic")
+		}
+
+		afterCtx, afterCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer afterCancel()
+		relAfter, err := gate.acquire(afterCtx)
+		if err != nil {
+			t.Fatalf("gate stuck after panic release: %v", err)
+		}
+		relAfter()
+	})
+}
+
+func setupR9DelayedReapONNXEnv(t *testing.T) (stateDir, baseDir, toolsDir, modDir, controlDir string) {
+	t.Helper()
+	stateDir, baseDir, toolsDir, modDir = setupStubONNXEnv(t, true, true, true)
+	controlDir = filepath.Join(filepath.Dir(stateDir), "r9-onnx-ctrl")
+	if err := os.MkdirAll(controlDir, 0o700); err != nil {
+		t.Fatalf("mkdir controlDir: %v", err)
+	}
+
+	stubServer := fmt.Sprintf(`
+import argparse, hmac, json, os, signal, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--host", default="127.0.0.1")
+parser.add_argument("--port", type=int, default=0)
+parser.add_argument("--models-root", required=True)
+parser.add_argument("--state-dir", default="")
+parser.add_argument("--hardware-accel-mode", default="auto")
+args = parser.parse_args()
+
+TOKEN = os.environ.get("LINGER_ONNX_AUTH_TOKEN", "")
+PROVIDER = "CoreMLExecutionProvider" if args.hardware_accel_mode == "gpu" else "CPUExecutionProvider"
+CTRL_DIR = %q
+STOP_ONCE = threading.Event()
+
+def ctrl_path(name):
+    return os.path.join(CTRL_DIR, name)
+
+def append_line(name, line):
+    with open(ctrl_path(name), "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+def touch_ctrl(name):
+    with open(ctrl_path(name), "w", encoding="utf-8") as fh:
+        fh.write("1\n")
+
+append_line("spawns.log", f"{os.getpid()}:{args.hardware_accel_mode}")
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        return
+    def _send(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+    def _auth(self):
+        got = self.headers.get("Authorization", "")
+        if not got.startswith("Bearer ") or not hmac.compare_digest(got[7:], TOKEN):
+            self._send(401, {"error": {"code": "UNAUTHENTICATED", "message": "bad token"}})
+            return False
+        return True
+    def do_GET(self):
+        if not self._auth():
+            return
+        if self.path == "/health":
+            self._send(200, {
+                "ok": True,
+                "status": "ok",
+                "provider": PROVIDER,
+                "loaded_models": ["pp-ocrv6-onnx"],
+                "active_requests": 0,
+            })
+            return
+        self._send(404, {"error": {"code": "NOT_FOUND", "message": "not found"}})
+    def do_POST(self):
+        if not self._auth():
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length)
+        if self.path == "/v1/ocr":
+            self._send(200, {
+                "lines": [{"text": "hello", "confidence": 0.99}],
+                "provider": PROVIDER,
+                "latency_ms": 5,
+            })
+            return
+        self._send(404, {"error": {"code": "NOT_FOUND", "message": "not found"}})
+
+srv = ThreadingHTTPServer((args.host, args.port), Handler)
+srv.daemon_threads = True
+
+def stop(*_a):
+    if STOP_ONCE.is_set():
+        return
+    STOP_ONCE.set()
+    delay = 0.0
+    delay_flag = ctrl_path("delay_next_reap")
+    if os.path.exists(delay_flag):
+        try:
+            os.remove(delay_flag)
+            delay = 0.8
+        except FileNotFoundError:
+            pass
+    if delay > 0:
+        append_line("reaps.log", str(os.getpid()))
+        touch_ctrl("reap_started")
+    def shutdown_worker():
+        if delay > 0:
+            time.sleep(delay)
+        srv.shutdown()
+    threading.Thread(target=shutdown_worker, daemon=True).start()
+
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+sys.stdout.write(json.dumps({"event": "ready", "host": args.host, "port": srv.server_address[1], "provider": PROVIDER}) + "\n")
+sys.stdout.flush()
+try:
+    srv.serve_forever(poll_interval=0.05)
+finally:
+    srv.server_close()
+`, controlDir)
+
+	serverPath := filepath.Join(modDir, "localmodels_multimodal", "workers", "onnx_server.py")
+	if err := os.WriteFile(serverPath, []byte(stubServer), 0o600); err != nil {
+		t.Fatalf("write r9 stub onnx_server.py: %v", err)
+	}
+	return stateDir, baseDir, toolsDir, modDir, controlDir
+}
+
+func TestR9_P2_ONNXSecondCallerHonorsContextDeadlineWhileFirstReaps(t *testing.T) {
+	t.Parallel()
+
+	ocrBytes := onnxModelEstimatedBytes(ONNXModelOCRID)
+	pngBytes := makeTestPNGBytes(t)
+
+	countLines := func(t *testing.T, path string) int {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return 0
+			}
+			t.Fatalf("read %s: %v", path, err)
+		}
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "" {
+			return 0
+		}
+		return len(strings.Split(trimmed, "\n"))
+	}
+
+	t.Run("SecondOCRHonors100msDeadlineWhileFirstReaps800ms", func(t *testing.T) {
+		t.Parallel()
+
+		stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR9DelayedReapONNXEnv(t)
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+			PinnedBytes:          0,
+			UnloadTimeout:        5 * time.Second,
+		})
+		t.Cleanup(arb.Close)
+
+		adapter, err := NewONNXAdapter(ONNXConfig{
+			StateDirectory:      stateDir,
+			BaseDirectory:       baseDir,
+			ToolsDirectory:      toolsDir,
+			PythonPath:          "python3",
+			ModuleDirectory:     modDir,
+			Arbiter:             arb,
+			IdleTTL:             5 * time.Minute,
+			GracefulStopTimeout: 3 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewONNXAdapter: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Remove(filepath.Join(ctrlDir, "delay_next_reap"))
+			_ = adapter.Close(context.Background())
+		})
+
+		// 1. Warm ONNX OCR worker.
+		initialAccel := GetHardwareAccel(stateDir).Enabled
+		if _, err := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes}); err != nil {
+			t.Fatalf("warm ONNX OCR: %v", err)
+		}
+		if got := arb.Status().ONNXResidentBytes; got != ocrBytes {
+			t.Fatalf("ONNXResidentBytes after warm = %d, want %d", got, ocrBytes)
+		}
+		if got := countLines(t, filepath.Join(ctrlDir, "spawns.log")); got != 1 {
+			t.Fatalf("spawn count after warm = %d, want 1", got)
+		}
+
+		// Already-canceled context must fail immediately without touching launchMu.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, cErr := adapter.OCR(canceledCtx, OCRRequest{ImageBytes: pngBytes}); !errors.Is(cErr, context.Canceled) {
+			t.Fatalf("OCR(canceledCtx) err = %v, want context.Canceled", cErr)
+		}
+
+		// 2. Toggle hardware accel on disk and arm 800ms delayed reap for worker #1.
+		if _, err := SetHardwareAccel(stateDir, !initialAccel); err != nil {
+			t.Fatalf("SetHardwareAccel: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ctrlDir, "delay_next_reap"), []byte("1"), 0o600); err != nil {
+			t.Fatalf("write delay_next_reap: %v", err)
+		}
+
+		// 3. First OCR acquires launchMu and blocks through 800ms reap + replacement spawn.
+		firstErrCh := make(chan error, 1)
+		go func() {
+			_, oErr := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes})
+			firstErrCh <- oErr
+		}()
+		waitForFile(t, filepath.Join(ctrlDir, "reap_started"), 5*time.Second)
+
+		// 4. Second OCR with 100ms deadline arrives while first holds launchMu.
+		secondCtx, secondCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer secondCancel()
+		startedAt := time.Now()
+		_, secondErr := adapter.OCR(secondCtx, OCRRequest{ImageBytes: pngBytes})
+		elapsed := time.Since(startedAt)
+
+		if !errors.Is(secondErr, context.DeadlineExceeded) {
+			t.Fatalf("second OCR(100ms) err = %v, want context.DeadlineExceeded", secondErr)
+		}
+		if elapsed >= 250*time.Millisecond {
+			t.Fatalf("second OCR(100ms) blocked for %v while first reaped 800ms, want < 250ms", elapsed)
+		}
+
+		// Stopping worker bytes must remain charged while worker #1 is still reaping.
+		if got := arb.Status().ONNXResidentBytes; got != ocrBytes {
+			t.Fatalf("ONNXResidentBytes mid-reap = %d, want %d (> 0)", got, ocrBytes)
+		}
+
+		// 5. First OCR completes cleanly with single-owner teardown and zero double-spawn.
+		select {
+		case firstErr := <-firstErrCh:
+			if firstErr != nil {
+				t.Fatalf("first OCR failed after reap: %v", firstErr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for first OCR to complete after 800ms reap")
+		}
+		if got := countLines(t, filepath.Join(ctrlDir, "spawns.log")); got != 2 {
+			t.Fatalf("spawn count after replacement = %d, want 2 (no double-spawn)", got)
+		}
+		if got := countLines(t, filepath.Join(ctrlDir, "reaps.log")); got != 1 {
+			t.Fatalf("reap count = %d, want 1 (single-owner teardown)", got)
+		}
+		if got := arb.Status().ONNXResidentBytes; got != ocrBytes {
+			t.Fatalf("ONNXResidentBytes after replacement = %d, want %d", got, ocrBytes)
+		}
+
+		// 6. Close drains cleanly with zero leaked bytes or arbiter admissions.
+		if err := adapter.Close(context.Background()); err != nil {
+			t.Fatalf("adapter.Close: %v", err)
+		}
+		if got := arb.Status().ONNXResidentBytes; got != 0 {
+			t.Fatalf("ONNXResidentBytes after Close = %d, want 0", got)
+		}
+		arb.mu.Lock()
+		leakedAdmissions := len(arb.residentAdmissions)
+		arb.mu.Unlock()
+		if leakedAdmissions != 0 {
+			t.Fatalf("leaked arbiter residentAdmissions = %d, want 0", leakedAdmissions)
+		}
+	})
+
+	t.Run("OCRHonors100msDeadlineWhileReloadHardwareAccelReaps800ms", func(t *testing.T) {
+		t.Parallel()
+
+		stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR9DelayedReapONNXEnv(t)
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+			PinnedBytes:          0,
+			UnloadTimeout:        5 * time.Second,
+		})
+		t.Cleanup(arb.Close)
+
+		adapter, err := NewONNXAdapter(ONNXConfig{
+			StateDirectory:      stateDir,
+			BaseDirectory:       baseDir,
+			ToolsDirectory:      toolsDir,
+			PythonPath:          "python3",
+			ModuleDirectory:     modDir,
+			Arbiter:             arb,
+			IdleTTL:             5 * time.Minute,
+			GracefulStopTimeout: 3 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewONNXAdapter: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Remove(filepath.Join(ctrlDir, "delay_next_reap"))
+			_ = adapter.Close(context.Background())
+		})
+
+		initialAccel := GetHardwareAccel(stateDir).Enabled
+		if _, err := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes}); err != nil {
+			t.Fatalf("warm ONNX OCR: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ctrlDir, "delay_next_reap"), []byte("1"), 0o600); err != nil {
+			t.Fatalf("write delay_next_reap: %v", err)
+		}
+
+		reloadDone := make(chan struct{})
+		go func() {
+			adapter.ReloadHardwareAccel(!initialAccel)
+			close(reloadDone)
+		}()
+		waitForFile(t, filepath.Join(ctrlDir, "reap_started"), 5*time.Second)
+
+		ocrCtx, ocrCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer ocrCancel()
+		startedAt := time.Now()
+		_, ocrErr := adapter.OCR(ocrCtx, OCRRequest{ImageBytes: pngBytes})
+		elapsed := time.Since(startedAt)
+
+		if !errors.Is(ocrErr, context.DeadlineExceeded) {
+			t.Fatalf("OCR(100ms) during ReloadHardwareAccel err = %v, want context.DeadlineExceeded", ocrErr)
+		}
+		if elapsed >= 250*time.Millisecond {
+			t.Fatalf("OCR(100ms) blocked for %v during 800ms ReloadHardwareAccel, want < 250ms", elapsed)
+		}
+		if got := arb.Status().ONNXResidentBytes; got != ocrBytes {
+			t.Fatalf("ONNXResidentBytes mid-ReloadHardwareAccel reap = %d, want %d", got, ocrBytes)
+		}
+
+		select {
+		case <-reloadDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for ReloadHardwareAccel to finish 800ms reap")
+		}
+		if got := arb.Status().ONNXResidentBytes; got != 0 {
+			t.Fatalf("ONNXResidentBytes after ReloadHardwareAccel reap = %d, want 0", got)
+		}
+		if err := adapter.Close(context.Background()); err != nil {
+			t.Fatalf("adapter.Close: %v", err)
 		}
 	})
 }

@@ -534,6 +534,56 @@ func (w *managedAudioWorker) triggerStopAndWaitReap() {
 	w.closeStopped()
 }
 
+// audioStartGate is a zero-value-safe, context-cancellable mutual-exclusion
+// gate backed by a 1-buffered channel. It serializes per-engine worker startup
+// and teardown while allowing waiting callers to return ctx.Err() promptly when
+// their context is canceled or reaches its deadline.
+type audioStartGate struct {
+	initOnce sync.Once
+	ch       chan struct{}
+}
+
+func newAudioStartGate() *audioStartGate {
+	g := &audioStartGate{}
+	g.ensureChan()
+	return g
+}
+
+func (g *audioStartGate) ensureChan() chan struct{} {
+	g.initOnce.Do(func() {
+		g.ch = make(chan struct{}, 1)
+	})
+	return g.ch
+}
+
+func (g *audioStartGate) acquire(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if g == nil {
+		return func() {}, nil
+	}
+	ch := g.ensureChan()
+	select {
+	case ch <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-ch
+			return nil, err
+		}
+		var releaseOnce sync.Once
+		return func() {
+			releaseOnce.Do(func() {
+				<-ch
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // AudioProvider manages Phase 3 isolated Sherpa-ONNX and MLX Audio loopback
 // voice workers, model downloads, MemoryArbiter coordination, and snapshot
 // projection into LocalSpeechSnapshot and LocalTtsSnapshot.
@@ -554,7 +604,10 @@ type AudioProvider struct {
 	onSpeechChanged func()
 	onTtsChanged    func()
 
-	engineStartMu map[string]*sync.Mutex
+	// Lock hierarchy:
+	//   engineStartGate lookup takes and releases mu before gate.acquire(ctx).
+	//   engineStartGate -> mu (mu is never held across gate.acquire(ctx)).
+	engineStartGates map[string]*audioStartGate
 
 	mu               sync.Mutex
 	closed           bool
@@ -655,9 +708,9 @@ func NewAudioProvider(opts AudioProviderConfig) (*AudioProvider, error) {
 		onTtsChanged:    opts.OnTtsChanged,
 		closeCtx:        closeCtx,
 		closeCancel:     closeCancel,
-		engineStartMu: map[string]*sync.Mutex{
-			EngineSherpaONNX: {},
-			EngineMLXAudio:   {},
+		engineStartGates: map[string]*audioStartGate{
+			EngineSherpaONNX: newAudioStartGate(),
+			EngineMLXAudio:   newAudioStartGate(),
 		},
 		cfg: AudioVoiceConfig{
 			SpeechLanguage:       "auto",
@@ -2835,21 +2888,18 @@ func (p *AudioProvider) writeWorkerTokenFile(engine string) (token, tokenPath st
 	return token, tokenPath, nil
 }
 
-func (p *AudioProvider) engineLock(engine string) *sync.Mutex {
-	if mu, ok := p.engineStartMu[engine]; ok && mu != nil {
-		return mu
-	}
+func (p *AudioProvider) engineStartGate(engine string) *audioStartGate {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.engineStartMu == nil {
-		p.engineStartMu = make(map[string]*sync.Mutex)
+	if p.engineStartGates == nil {
+		p.engineStartGates = make(map[string]*audioStartGate)
 	}
-	if mu, ok := p.engineStartMu[engine]; ok && mu != nil {
-		return mu
+	if gate, ok := p.engineStartGates[engine]; ok && gate != nil {
+		return gate
 	}
-	mu := &sync.Mutex{}
-	p.engineStartMu[engine] = mu
-	return mu
+	gate := newAudioStartGate()
+	p.engineStartGates[engine] = gate
+	return gate
 }
 
 func (p *AudioProvider) ensureCloseContextLocked() (context.Context, context.CancelFunc) {
@@ -3846,10 +3896,15 @@ func (p *AudioProvider) acquireWorkerInternal(ctx context.Context, entry audioMo
 	if err := p.preflightReady(entry); err != nil {
 		return nil, false, err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
-	startMu := p.engineLock(entry.Engine)
-	startMu.Lock()
-	defer startMu.Unlock()
+	releaseGate, err := p.engineStartGate(entry.Engine).acquire(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	defer releaseGate()
 
 	for attempt := 0; attempt < 3; attempt++ {
 		p.mu.Lock()
@@ -4684,6 +4739,9 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 				Retryable: retryable,
 			}
 		}
+		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+			return localmodels.SpeechTranscribeResult{}, runErr
+		}
 		var spErr *localmodels.SpeechTranscribeError
 		if errors.As(runErr, &spErr) {
 			return localmodels.SpeechTranscribeResult{}, spErr
@@ -4902,6 +4960,9 @@ func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynth
 				Message:   localmodels.MemoryArbiterSafeMessage(arbCode),
 				Retryable: retryable,
 			}
+		}
+		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+			return localmodels.TtsSynthesizeResult{}, runErr
 		}
 		var ttsErr *localmodels.TtsSynthesizeError
 		if errors.As(runErr, &ttsErr) {
@@ -5135,15 +5196,15 @@ func (p *AudioProvider) SynthesizeStream(
 		return nil
 	})
 	if runErr != nil {
-		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
-			return localmodels.TtsStreamResult{}, runErr
-		}
 		if arbCode, retryable, isArb := ArbiterErrorCode(runErr); isArb {
 			return localmodels.TtsStreamResult{}, &localmodels.TtsSynthesizeError{
 				Code:      arbCode,
 				Message:   localmodels.MemoryArbiterSafeMessage(arbCode),
 				Retryable: retryable,
 			}
+		}
+		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+			return localmodels.TtsStreamResult{}, runErr
 		}
 		var ttsErr *localmodels.TtsSynthesizeError
 		if errors.As(runErr, &ttsErr) {

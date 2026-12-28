@@ -283,12 +283,12 @@ type ONNXAdapter struct {
 	extractErr         error
 
 	// Lock hierarchy:
-	//   launchMu -> mu
+	//   launchMu -> mu (launchMu is a zero-value-safe context-cancellable gate)
 	//   arbiterMu -> arbiter.mu
 	// mu and arbiterMu are strictly disjoint and must never be nested in either
 	// direction; arbiter methods are never invoked while holding mu. closed,
 	// workersReaped, and arbiterBinding provide lock-free reads.
-	launchMu      sync.Mutex
+	launchMu      audioStartGate
 	arbiterMu     sync.Mutex
 	mu            sync.Mutex
 	closed        atomic.Bool
@@ -1398,8 +1398,11 @@ func (a *ONNXAdapter) ReloadHardwareAccel(enabled bool) {
 	if a == nil || a.isClosed() {
 		return
 	}
-	a.launchMu.Lock()
-	defer a.launchMu.Unlock()
+	releaseLaunch, err := a.launchMu.acquire(context.Background())
+	if err != nil {
+		return
+	}
+	defer releaseLaunch()
 
 	a.mu.Lock()
 	if a.closed.Load() || a.cmd == nil || (a.hasRunningAccel && a.runningAccel == enabled) {
@@ -2462,6 +2465,12 @@ func (a *ONNXAdapter) makeFinishCall(inst *onnxWorkerInstance, modelID string) f
 }
 
 func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID string) (baseURL, token string, inst *onnxWorkerInstance, finish func(reconcileHealth bool, completeHTTPResp bool), err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", "", nil, nil, ctxErr
+	}
 	desiredAccel := GetHardwareAccel(a.stateDir).Enabled
 	trimmedModel := strings.TrimSpace(targetModelID)
 	requiredDelta := onnxConservativeWorkerFloorBytes
@@ -2608,8 +2617,11 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 		}
 	}
 
-	a.launchMu.Lock()
-	defer a.launchMu.Unlock()
+	releaseLaunch, gateErr := a.launchMu.acquire(ctx)
+	if gateErr != nil {
+		return "", "", nil, nil, gateErr
+	}
+	defer releaseLaunch()
 
 	for {
 		desiredAccel = GetHardwareAccel(a.stateDir).Enabled
