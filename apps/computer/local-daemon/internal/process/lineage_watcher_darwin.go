@@ -50,6 +50,8 @@ type darwinExitWatchMeta struct {
 	parentPID               int
 	parentStartAbs          uint64
 	admitGen                uint64
+	parentAdmitGen          uint64
+	parentCreditDisabled    bool
 	regVerifiedClean        bool
 	verifiedParentBaseline  uint64
 	verifiedParentChildUser uint64
@@ -71,6 +73,7 @@ type darwinExitSample struct {
 	hasProvenParentElapsed bool
 	provenParentPID        int
 	provenParentStartAbs   uint64
+	provenParentAdmitGen   uint64
 	provenParentElapsed    uint64
 	recordedAt             time.Time
 }
@@ -312,23 +315,26 @@ type darwinBarrierWaiter struct {
 }
 
 type darwinWatchedPID struct {
-	wl                     *darwinWatchedLaunch
-	pid                    int
-	token                  string
-	parentPID              int
-	parentToken            string
-	udataSlot              uint32
-	udata                  *byte
-	startAbs               uint64
-	accountedChildElapsed  uint64
-	pendingExactReaps      map[int]uint64
-	unmeasuredWatchedExits int
-	stagedPending          bool
-	stagedElapsed          uint64
-	stagedReapedExactPIDs  []int
-	exited                 bool
-	observedChildren       int
-	forkEventsHandled      int
+	wl                       *darwinWatchedLaunch
+	pid                      int
+	token                    string
+	parentPID                int
+	parentToken              string
+	udataSlot                uint32
+	udata                    *byte
+	startAbs                 uint64
+	exitWatchActive          bool
+	exitWatchGen             uint64
+	exitParentCreditDisabled bool
+	accountedChildElapsed    uint64
+	pendingExactReaps        map[int]uint64
+	unmeasuredWatchedExits   int
+	stagedPending            bool
+	stagedElapsed            uint64
+	stagedReapedExactPIDs    []int
+	exited                   bool
+	observedChildren         int
+	forkEventsHandled        int
 }
 
 // reconcileExactReaps advances accountedChildElapsed ONLY when the observed
@@ -410,39 +416,41 @@ type darwinWatchedLaunch struct {
 }
 
 type darwinKqueueWatcher struct {
-	mu                   sync.Mutex
-	kq                   int
-	exitKQ               int
-	started              bool
-	initFailed           bool
-	loopExited           bool
-	loopDone             chan struct{}
-	exitLoopDone         chan struct{}
-	nextWatchToken       uint64
-	nextFreshUdata       uint32
-	freeUdataSlots       []uint32
-	activeUdataSlots     map[uint32]bool
-	quarantinedUdata     []darwinQuarantinedSlot
-	cleanDrainEpoch      uint64
-	launches             map[*ownership]*darwinWatchedLaunch
-	byPID                map[int]*darwinWatchedPID
-	barrierMu            sync.Mutex
-	barrierKQ            int
-	barrierStarted       bool
-	barrierExited        bool
-	barrierSeq           uint64
-	barrierWaiters       []darwinBarrierWaiter
-	exitSamplesMu        sync.Mutex
-	exitAdmitGen         uint64
-	exitSyncSeq          uint64
-	exitSyncWaiters      []darwinExitSyncWaiter
-	exitLoopExited       bool
-	exitWatchMeta        map[int]*darwinExitWatchMeta
-	pendingExitMeta      []*darwinExitWatchMeta
-	exitSamples          map[darwinExitSampleKey]darwinExitSample
-	store                *lineageRegistryStore
-	onBeforeHandleEvents atomic.Pointer[func()]
-	onBeforeCommit       atomic.Pointer[func(*darwinWatchedLaunch)]
+	mu                     sync.Mutex
+	kq                     int
+	exitKQ                 int
+	started                bool
+	initFailed             bool
+	loopExited             bool
+	loopDone               chan struct{}
+	exitLoopDone           chan struct{}
+	nextWatchToken         uint64
+	nextFreshUdata         uint32
+	freeUdataSlots         []uint32
+	activeUdataSlots       map[uint32]bool
+	quarantinedUdata       []darwinQuarantinedSlot
+	cleanDrainEpoch        uint64
+	launches               map[*ownership]*darwinWatchedLaunch
+	byPID                  map[int]*darwinWatchedPID
+	barrierMu              sync.Mutex
+	barrierKQ              int
+	barrierStarted         bool
+	barrierExited          bool
+	barrierSeq             uint64
+	barrierWaiters         []darwinBarrierWaiter
+	exitSamplesMu          sync.Mutex
+	exitAdmitGen           uint64
+	exitSyncSeq            uint64
+	exitSyncWaiters        []darwinExitSyncWaiter
+	exitLoopExited         bool
+	exitWatchMeta          map[int]*darwinExitWatchMeta
+	pendingExitMeta        []*darwinExitWatchMeta
+	exitSamples            map[darwinExitSampleKey]darwinExitSample
+	store                  *lineageRegistryStore
+	onBeforeHandleEvents   atomic.Pointer[func()]
+	onBeforeCommit         atomic.Pointer[func(*darwinWatchedLaunch)]
+	onBeforeFastExitSample atomic.Pointer[func(pid int)]
+	onAfterFastExitPeek    atomic.Pointer[func(pid int, pn int)]
 }
 
 func newDarwinKqueueWatcher() *darwinKqueueWatcher {
@@ -694,10 +702,59 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 		childStartAbs  uint64
 		parentPID      int
 		parentStartAbs uint64
+		parentAdmitGen uint64
 		elapsed        uint64
 	}
-	storeSample := func(key darwinExitSampleKey, sample darwinExitSample, now time.Time) {
-		w.exitSamplesMu.Lock()
+	type fastExitSampleEntry struct {
+		key    darwinExitSampleKey
+		sample darwinExitSample
+	}
+	// isParentExitWatchActiveLocked verifies that the parent's own secondary
+	// exitKQ watch (exact PID, startAbs, and registration admitGen) was
+	// admitted and has not lost continuity. Caller must hold w.exitSamplesMu.
+	isParentExitWatchActiveLocked := func(parentPID int, parentStartAbs uint64, parentAdmitGen uint64) bool {
+		if parentPID <= 1 || parentStartAbs == 0 || parentAdmitGen == 0 {
+			return false
+		}
+		pm := w.exitWatchMeta[parentPID]
+		return pm != nil &&
+			pm.startAbs == parentStartAbs &&
+			pm.admitGen == parentAdmitGen &&
+			!pm.parentCreditDisabled
+	}
+	disableParentCreditForPIDLocked := func(pid int) {
+		if m := w.exitWatchMeta[pid]; m != nil {
+			m.parentCreditDisabled = true
+			m.proofEligible = false
+		}
+		for _, cm := range w.exitWatchMeta {
+			if cm.parentPID == pid {
+				cm.parentForkedWhileLive = true
+				cm.proofEligible = false
+			}
+		}
+		for _, pm := range w.pendingExitMeta {
+			if pm.pid == pid {
+				pm.parentCreditDisabled = true
+				pm.proofEligible = false
+			}
+			if pm.parentPID == pid {
+				pm.sawForkBeforeAdmit = true
+				pm.proofEligible = false
+			}
+		}
+	}
+	disableAllParentCreditLocked := func() {
+		for _, m := range w.exitWatchMeta {
+			m.parentCreditDisabled = true
+			m.proofEligible = false
+		}
+		for _, pm := range w.pendingExitMeta {
+			pm.parentCreditDisabled = true
+			pm.proofEligible = false
+		}
+	}
+	storeSampleLocked := func(key darwinExitSampleKey, sample darwinExitSample, now time.Time) {
 		if w.exitSamples == nil {
 			w.exitSamples = make(map[darwinExitSampleKey]darwinExitSample)
 		}
@@ -713,45 +770,76 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 			}
 		}
 		w.exitSamples[key] = sample
+	}
+	storeSample := func(key darwinExitSampleKey, sample darwinExitSample, now time.Time) {
+		w.exitSamplesMu.Lock()
+		storeSampleLocked(key, sample, now)
 		w.exitSamplesMu.Unlock()
 	}
-	recordForks := func(batch []unix.Kevent_t, forked map[int]bool) {
-		var forkPIDs []int
+	storeParentProofIfActive := func(pp pendingParentProof, now time.Time) {
+		w.exitSamplesMu.Lock()
+		if isParentExitWatchActiveLocked(pp.parentPID, pp.parentStartAbs, pp.parentAdmitGen) {
+			storeSampleLocked(darwinExitSampleKey{pid: pp.childPID, startAbs: pp.childStartAbs}, darwinExitSample{
+				hasProvenParentElapsed: true,
+				provenParentPID:        pp.parentPID,
+				provenParentStartAbs:   pp.parentStartAbs,
+				provenParentAdmitGen:   pp.parentAdmitGen,
+				provenParentElapsed:    pp.elapsed,
+				recordedAt:             now,
+			}, now)
+		}
+		w.exitSamplesMu.Unlock()
+	}
+	recordForksLocked := func(batch []unix.Kevent_t, forked map[int]bool) {
 		for _, ev := range batch {
-			if ev.Filter == unix.EVFILT_PROC && ev.Fflags&unix.NOTE_FORK != 0 {
-				fpid := int(ev.Ident)
-				forked[fpid] = true
-				forkPIDs = append(forkPIDs, fpid)
+			if ev.Filter != unix.EVFILT_PROC {
+				continue
+			}
+			pid := int(ev.Ident)
+			if ev.Flags&unix.EV_ERROR != 0 || ev.Fflags&unix.NOTE_TRACKERR != 0 {
+				forked[pid] = true
+				disableParentCreditForPIDLocked(pid)
+			}
+			if ev.Fflags&unix.NOTE_FORK != 0 {
+				forked[pid] = true
+				if m := w.exitWatchMeta[pid]; m != nil {
+					m.forkedSelf = true
+					m.proofEligible = false
+				}
+				for _, cm := range w.exitWatchMeta {
+					if cm.parentPID == pid {
+						cm.parentForkedWhileLive = true
+						cm.proofEligible = false
+					}
+				}
+				// Record pending fork observations too so a delayed sampler wake
+				// never admits a pending watch without full post-drain verification.
+				for _, pm := range w.pendingExitMeta {
+					if pm.pid == pid {
+						pm.forkedSelf = true
+						pm.proofEligible = false
+					}
+					if pm.parentPID == pid {
+						pm.sawForkBeforeAdmit = true
+						pm.proofEligible = false
+					}
+				}
 			}
 		}
-		if len(forkPIDs) == 0 {
+	}
+	recordForks := func(batch []unix.Kevent_t, forked map[int]bool) {
+		hasProcNotice := false
+		for _, ev := range batch {
+			if ev.Filter == unix.EVFILT_PROC && (ev.Fflags&(unix.NOTE_FORK|unix.NOTE_TRACKERR) != 0 || ev.Flags&unix.EV_ERROR != 0) {
+				hasProcNotice = true
+				break
+			}
+		}
+		if !hasProcNotice {
 			return
 		}
 		w.exitSamplesMu.Lock()
-		for _, fpid := range forkPIDs {
-			if m := w.exitWatchMeta[fpid]; m != nil {
-				m.forkedSelf = true
-				m.proofEligible = false
-			}
-			for _, cm := range w.exitWatchMeta {
-				if cm.parentPID == fpid {
-					cm.parentForkedWhileLive = true
-					cm.proofEligible = false
-				}
-			}
-			// Record pending fork observations too so a delayed sampler wake
-			// never admits a pending watch without full post-drain verification.
-			for _, pm := range w.pendingExitMeta {
-				if pm.pid == fpid {
-					pm.forkedSelf = true
-					pm.proofEligible = false
-				}
-				if pm.parentPID == fpid {
-					pm.sawForkBeforeAdmit = true
-					pm.proofEligible = false
-				}
-			}
-		}
+		recordForksLocked(batch, forked)
 		w.exitSamplesMu.Unlock()
 	}
 
@@ -878,10 +966,12 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 			w.exitSamplesMu.Lock()
 			var metaCopy darwinExitWatchMeta
 			hasMeta := false
+			parentWatchOK := false
 			if m := w.exitWatchMeta[pid]; m != nil {
 				metaCopy = *m
 				hasMeta = true
 				delete(w.exitWatchMeta, pid)
+				parentWatchOK = isParentExitWatchActiveLocked(metaCopy.parentPID, metaCopy.parentStartAbs, metaCopy.parentAdmitGen)
 			} else if len(w.pendingExitMeta) > 0 {
 				// Child exited before admission: remove from pending queue so
 				// it cannot leak, and allow exact-zombie rusage only (never
@@ -926,12 +1016,13 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 
 			// Already reaped (ESRCH): permit parent-total proof ONLY when the
 			// watch passed strict post-registration + post-drain baseline
-			// admission, never forked itself, saw zero parent forks, and is the
-			// sole exiting child of its parent in this cycle. Sample parent
-			// rusage IMMEDIATELY (minimizing the race window before Step 3's
-			// clean peek), then verify tracked siblings are still live in Step 4.
-			if hasMeta && metaCopy.proofEligible && !metaCopy.forkedSelf && !metaCopy.parentForkedWhileLive &&
-				metaCopy.parentPID > 1 && metaCopy.parentStartAbs > 0 &&
+			// admission, its pinned parent exitKQ watch is still active, it
+			// never forked itself, saw zero parent forks, and is the sole
+			// exiting child of its parent in this cycle. Sample parent rusage
+			// IMMEDIATELY, then verify tracked siblings are still live before
+			// committing.
+			if hasMeta && parentWatchOK && metaCopy.proofEligible && !metaCopy.forkedSelf && !metaCopy.parentForkedWhileLive &&
+				metaCopy.parentPID > 1 && metaCopy.parentStartAbs > 0 && metaCopy.parentAdmitGen > 0 &&
 				!forked[metaCopy.parentPID] && exitedParents[metaCopy.parentPID] == 1 {
 				if pRU, pOK, _ := darwinProcRusage(metaCopy.parentPID); pOK && pRU.ProcStartAbstime == metaCopy.parentStartAbs && pRU.ChildElapsedAbstime > metaCopy.verifiedParentBaseline {
 					*pendingProofs = append(*pendingProofs, pendingParentProof{
@@ -939,6 +1030,7 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 						childStartAbs:  metaCopy.startAbs,
 						parentPID:      metaCopy.parentPID,
 						parentStartAbs: metaCopy.parentStartAbs,
+						parentAdmitGen: metaCopy.parentAdmitGen,
 						elapsed:        pRU.ChildElapsedAbstime,
 					})
 				}
@@ -993,10 +1085,15 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 
 	var evsBuf [32]unix.Kevent_t
 	var peekBuf [32]unix.Kevent_t
+	// batchBuf strictly accommodates len(evsBuf) + len(peekBuf) = 64 events so
+	// a full fast peek (pn == 32) NEVER truncates or drops any dequeued event.
+	var batchBuf [64]unix.Kevent_t
 	evs := evsBuf[:]
 	peek := peekBuf[:]
-	var fastRU [32]darwinRusageInfoV4
-	var fastRUOK [32]bool
+	var fastRU [64]darwinRusageInfoV4
+	var fastRUOK [64]bool
+	var fastSamplesBuf [64]fastExitSampleEntry
+	var needParentProofBuf [64]darwinExitWatchMeta
 	forkedInCycle := make(map[int]bool, 8)
 	exitedParentsInCycle := make(map[int]int, 8)
 	var pendingProofs []pendingParentProof
@@ -1006,6 +1103,8 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 		if err != nil {
 			return
 		}
+		batch := evs[:n]
+		fastPeekOverflow := false
 		// Zero-lock single-exit fast path: when woken solely by a single
 		// NOTE_EXIT (optionally alongside EVFILT_USER from syncExitSampler or
 		// watch-admission wakes), probe child zombie rusage, parent rusage, and
@@ -1017,7 +1116,7 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 			fastExitCandidate := -1
 			allFastEligible := true
 			for i, ev := range evs[:n] {
-				if ev.Filter == unix.EVFILT_PROC && ev.Fflags == unix.NOTE_EXIT && fastExitCandidate < 0 {
+				if ev.Filter == unix.EVFILT_PROC && ev.Fflags == unix.NOTE_EXIT && ev.Flags&unix.EV_ERROR == 0 && fastExitCandidate < 0 {
 					fastExitCandidate = i
 				} else if ev.Filter == unix.EVFILT_USER {
 					fastSawUser = true
@@ -1033,6 +1132,9 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 		if fastExitIdx >= 0 {
 			pid := int(evs[fastExitIdx].Ident)
 			if lm := localMeta[pid]; lm != nil {
+				if hookPtr := w.onBeforeFastExitSample.Load(); hookPtr != nil && *hookPtr != nil {
+					(*hookPtr)(pid)
+				}
 				ru, ok, _ := darwinProcRusage(pid)
 				if ok && ru.ProcStartAbstime > 0 && ru.ProcExitAbstime >= ru.ProcStartAbstime && ru.ProcStartAbstime == lm.startAbs {
 					delete(localMeta, pid)
@@ -1051,47 +1153,57 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 					if !needMore {
 						continue
 					}
-					n = 0
+					batch = nil
 				} else if lm.proofEligible && !lm.forkedSelf && !lm.parentForkedWhileLive &&
-					lm.parentPID > 1 && lm.parentStartAbs > 0 {
+					lm.parentPID > 1 && lm.parentStartAbs > 0 && lm.parentAdmitGen > 0 {
 					if pRU, pOK, _ := darwinProcRusage(lm.parentPID); pOK && pRU.ProcStartAbstime == lm.parentStartAbs && pRU.ChildElapsedAbstime > lm.verifiedParentBaseline {
 						pn, perr := keventRetryEINTR(exitKQ, nil, peek, &zeroTimeout)
 						if perr != nil {
 							return
 						}
+						if hookPtr := w.onAfterFastExitPeek.Load(); hookPtr != nil && *hookPtr != nil {
+							(*hookPtr)(pid, pn)
+						}
 						if pn == 0 || (pn < len(peek) && !hasAnyProcEvent(peek[:pn])) {
 							delete(localMeta, pid)
 							w.exitSamplesMu.Lock()
-							stillTracked := w.exitWatchMeta[pid] == lm
-							if stillTracked {
+							stillTracked := w.exitWatchMeta[pid] == lm &&
+								isParentExitWatchActiveLocked(lm.parentPID, lm.parentStartAbs, lm.parentAdmitGen)
+							if w.exitWatchMeta[pid] == lm {
 								delete(w.exitWatchMeta, pid)
 							}
 							needMore := fastSawUser || pn > 0 || len(w.pendingExitMeta) > 0 || len(w.exitSyncWaiters) > 0
 							w.exitSamplesMu.Unlock()
 							if stillTracked && verifyTrackedSiblingsAlive(lm.parentPID, lm.parentStartAbs, pid) {
 								now := time.Now()
-								storeSample(darwinExitSampleKey{pid: lm.pid, startAbs: lm.startAbs}, darwinExitSample{
-									hasProvenParentElapsed: true,
-									provenParentPID:        lm.parentPID,
-									provenParentStartAbs:   lm.parentStartAbs,
-									provenParentElapsed:    pRU.ChildElapsedAbstime,
-									recordedAt:             now,
+								storeParentProofIfActive(pendingParentProof{
+									childPID:       lm.pid,
+									childStartAbs:  lm.startAbs,
+									parentPID:      lm.parentPID,
+									parentStartAbs: lm.parentStartAbs,
+									parentAdmitGen: lm.parentAdmitGen,
+									elapsed:        pRU.ChildElapsedAbstime,
 								}, now)
 							}
 							if !needMore {
 								continue
 							}
-							n = 0
-						} else if 1+pn <= len(evs) {
-							evs[0] = evs[fastExitIdx]
-							copy(evs[1:1+pn], peek[:pn])
-							n = 1 + pn
+							batch = nil
+						} else {
+							// Merge ALL initial events AND ALL pn peeked events
+							// (including full pn == len(peek)) into batchBuf so
+							// every consumed event goes through the unified
+							// fork/exit accounting loop without any drop.
+							merged := append(batchBuf[:0], evs[:n]...)
+							merged = append(merged, peek[:pn]...)
+							batch = merged
+							fastPeekOverflow = pn == len(peek)
 						}
 					}
 				}
 			}
 		}
-		captureFastZombieRusage(evs[:n], fastRU[:n], fastRUOK[:n])
+		captureFastZombieRusage(batch, fastRU[:len(batch)], fastRUOK[:len(batch)])
 
 		// Collapse wake metadata snapshot, fork marking, exit metadata extraction,
 		// and needDrain check into minimal lock acquisitions on the hot path so
@@ -1102,57 +1214,30 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 		pendingProofs = pendingProofs[:0]
 
 		var wakeSyncSeq, wakeAdmitGen uint64
-		var fastSamples [32]struct {
-			key    darwinExitSampleKey
-			sample darwinExitSample
-		}
-		fastSampleCount := 0
-		var needParentProof [32]darwinExitWatchMeta
-		needParentProofCount := 0
+		fastSamples := fastSamplesBuf[:0]
+		needParentProof := needParentProofBuf[:0]
 
 		w.exitSamplesMu.Lock()
 		wakeSyncSeq = w.exitSyncSeq
 		wakeAdmitGen = w.exitAdmitGen
-		// Step 1: Record forks on BOTH active exitWatchMeta and pendingExitMeta.
-		for _, ev := range evs[:n] {
-			if ev.Filter == unix.EVFILT_PROC && ev.Fflags&unix.NOTE_FORK != 0 {
-				fpid := int(ev.Ident)
-				forkedInCycle[fpid] = true
-				if m := w.exitWatchMeta[fpid]; m != nil {
-					m.forkedSelf = true
-					m.proofEligible = false
-				}
-				for _, cm := range w.exitWatchMeta {
-					if cm.parentPID == fpid {
-						cm.parentForkedWhileLive = true
-						cm.proofEligible = false
-					}
-				}
-				for _, pm := range w.pendingExitMeta {
-					if pm.pid == fpid {
-						pm.forkedSelf = true
-						pm.proofEligible = false
-					}
-					if pm.parentPID == fpid {
-						pm.sawForkBeforeAdmit = true
-						pm.proofEligible = false
-					}
-				}
-			}
-		}
+		// Step 1: Record forks and EV_ERROR/NOTE_TRACKERR on BOTH active
+		// exitWatchMeta and pendingExitMeta.
+		recordForksLocked(batch, forkedInCycle)
 		// Step 2a: Extract exit metadata under the SAME lock.
-		for i, ev := range evs[:n] {
+		for i, ev := range batch {
 			if ev.Filter != unix.EVFILT_PROC || ev.Fflags&unix.NOTE_EXIT == 0 {
 				continue
 			}
 			pid := int(ev.Ident)
 			var metaCopy darwinExitWatchMeta
 			hasMeta := false
+			parentWatchOK := false
 			if m := w.exitWatchMeta[pid]; m != nil {
 				metaCopy = *m
 				hasMeta = true
 				delete(w.exitWatchMeta, pid)
 				delete(localMeta, pid)
+				parentWatchOK = isParentExitWatchActiveLocked(metaCopy.parentPID, metaCopy.parentStartAbs, metaCopy.parentAdmitGen)
 			} else if len(w.pendingExitMeta) > 0 {
 				kept := w.pendingExitMeta[:0]
 				for _, pm := range w.pendingExitMeta {
@@ -1170,35 +1255,26 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 				exitedParentsInCycle[metaCopy.parentPID]++
 			}
 			if fastRUOK[i] && (!hasMeta || fastRU[i].ProcStartAbstime == metaCopy.startAbs) {
-				if fastSampleCount < len(fastSamples) {
-					fastSamples[fastSampleCount] = struct {
-						key    darwinExitSampleKey
-						sample darwinExitSample
-					}{
-						key:    darwinExitSampleKey{pid: pid, startAbs: fastRU[i].ProcStartAbstime},
-						sample: darwinExitSample{ru: fastRU[i], hasExactChild: true},
-					}
-					fastSampleCount++
-				}
+				fastSamples = append(fastSamples, fastExitSampleEntry{
+					key:    darwinExitSampleKey{pid: pid, startAbs: fastRU[i].ProcStartAbstime},
+					sample: darwinExitSample{ru: fastRU[i], hasExactChild: true},
+				})
 				continue
 			}
-			if hasMeta && metaCopy.proofEligible && !metaCopy.forkedSelf && !metaCopy.parentForkedWhileLive &&
-				metaCopy.parentPID > 1 && metaCopy.parentStartAbs > 0 &&
+			if hasMeta && parentWatchOK && metaCopy.proofEligible && !metaCopy.forkedSelf && !metaCopy.parentForkedWhileLive &&
+				metaCopy.parentPID > 1 && metaCopy.parentStartAbs > 0 && metaCopy.parentAdmitGen > 0 &&
 				!forkedInCycle[metaCopy.parentPID] && exitedParentsInCycle[metaCopy.parentPID] == 1 {
-				if needParentProofCount < len(needParentProof) {
-					needParentProof[needParentProofCount] = metaCopy
-					needParentProofCount++
-				}
+				needParentProof = append(needParentProof, metaCopy)
 			}
 		}
-		needDrain := needParentProofCount > 0 || len(w.pendingExitMeta) > 0 || len(w.exitSyncWaiters) > 0
+		needDrain := fastPeekOverflow || fastSawUser || len(needParentProof) > 0 || len(w.pendingExitMeta) > 0 || len(w.exitSyncWaiters) > 0
 		w.exitSamplesMu.Unlock()
 
 		// Step 2b: Sample parent rusage IMMEDIATELY (outside lock, before time.Now()).
 		// Require ChildElapsedAbstime > verifiedParentBaseline so a pre-reap sample
 		// (where wait4 has not yet folded the exiting child into parent rusage) is
 		// never stored as an already-accounted reap.
-		for _, mc := range needParentProof[:needParentProofCount] {
+		for _, mc := range needParentProof {
 			if exitedParentsInCycle[mc.parentPID] != 1 {
 				continue
 			}
@@ -1208,6 +1284,7 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 					childStartAbs:  mc.startAbs,
 					parentPID:      mc.parentPID,
 					parentStartAbs: mc.parentStartAbs,
+					parentAdmitGen: mc.parentAdmitGen,
 					elapsed:        pRU.ChildElapsedAbstime,
 				})
 			}
@@ -1248,19 +1325,26 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 				recordForks(peek[:pn], forkedInCycle)
 				handleBatchExits(peek[:pn], fastRU[:pn], fastRUOK[:pn], now, forkedInCycle, exitedParentsInCycle, &pendingProofs)
 			}
+			if !drainedClean {
+				// Drain budget exhausted under event overflow: continuity is
+				// unprovable, so disable parent-total credit on active watches.
+				w.exitSamplesMu.Lock()
+				disableAllParentCreditLocked()
+				w.exitSamplesMu.Unlock()
+			}
 		}
-		if now.IsZero() && (fastSampleCount > 0 || len(pendingProofs) > 0) {
+		if now.IsZero() && (len(fastSamples) > 0 || len(pendingProofs) > 0) {
 			now = time.Now()
 		}
-		for _, fs := range fastSamples[:fastSampleCount] {
+		for _, fs := range fastSamples {
 			fs.sample.recordedAt = now
 			storeSample(fs.key, fs.sample, now)
 		}
 
 		// Step 4: Commit causally-proven parent-total snapshots ONLY after a
 		// clean drain proved zero intervening parent forks and zero sibling
-		// exits for that parent, and every remaining tracked sibling is still
-		// verified live after the sample (proving zero sibling contribution).
+		// exits for that parent, the parent's pinned exitKQ watch is still
+		// active, and every remaining tracked sibling is still verified live.
 		if drainedClean && len(pendingProofs) > 0 {
 			for _, pp := range pendingProofs {
 				if forkedInCycle[pp.parentPID] || exitedParentsInCycle[pp.parentPID] != 1 {
@@ -1269,21 +1353,16 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 				if !verifyTrackedSiblingsAlive(pp.parentPID, pp.parentStartAbs, pp.childPID) {
 					continue
 				}
-				storeSample(darwinExitSampleKey{pid: pp.childPID, startAbs: pp.childStartAbs}, darwinExitSample{
-					hasProvenParentElapsed: true,
-					provenParentPID:        pp.parentPID,
-					provenParentStartAbs:   pp.parentStartAbs,
-					provenParentElapsed:    pp.elapsed,
-					recordedAt:             now,
-				}, now)
+				storeParentProofIfActive(pp, now)
 			}
 		}
 
 		// Step 5: Generation-bound admission of pending watches with
 		// admitGen <= coveredAdmitGen. Always enter exitWatchMeta for exact
 		// zombie measurement, and grant proofEligible ONLY after clean drain +
-		// live unchanged parent baseline + zero unwatched children + non-auto-
-		// reaping parent + post-verification clean peek.
+		// active pinned parent exitKQ watch + live unchanged parent baseline +
+		// zero unwatched children + non-auto-reaping parent + post-verification
+		// clean peek.
 		var admitCandidates []*darwinExitWatchMeta
 		w.exitSamplesMu.Lock()
 		if len(w.pendingExitMeta) > 0 {
@@ -1297,8 +1376,10 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 					w.exitWatchMeta[pm.pid] = pm
 					localMeta[pm.pid] = pm
 					if drainedClean && pm.regVerifiedClean && !pm.forkedSelf && !pm.parentForkedWhileLive &&
-						pm.parentPID > 1 && pm.parentStartAbs > 0 &&
-						exitedParentsInCycle[pm.parentPID] == 0 {
+						!pm.parentCreditDisabled &&
+						pm.parentPID > 1 && pm.parentStartAbs > 0 && pm.parentAdmitGen > 0 &&
+						exitedParentsInCycle[pm.parentPID] == 0 &&
+						isParentExitWatchActiveLocked(pm.parentPID, pm.parentStartAbs, pm.parentAdmitGen) {
 						admitCandidates = append(admitCandidates, pm)
 					} else if pm.sawForkBeforeAdmit || forkedInCycle[pm.parentPID] {
 						pm.parentForkedWhileLive = true
@@ -1349,54 +1430,88 @@ func (w *darwinKqueueWatcher) exitSampleLoop(exitKQ int) {
 				if postN == 0 {
 					w.exitSamplesMu.Lock()
 					for _, pm := range verified {
-						if cur := w.exitWatchMeta[pm.pid]; cur == pm && !pm.forkedSelf && !pm.parentForkedWhileLive {
+						if cur := w.exitWatchMeta[pm.pid]; cur == pm &&
+							!pm.forkedSelf && !pm.parentForkedWhileLive &&
+							isParentExitWatchActiveLocked(pm.parentPID, pm.parentStartAbs, pm.parentAdmitGen) {
 							pm.proofEligible = true
 						}
 					}
 					w.exitSamplesMu.Unlock()
 				} else {
-					captureFastZombieRusage(peek[:postN], fastRU[:postN], fastRUOK[:postN])
 					postForked := make(map[int]bool, 4)
 					postExitedParents := make(map[int]int, 4)
 					var postProofs []pendingParentProof
-					recordForks(peek[:postN], postForked)
-					// Promote verified watches whose own pid and parent did NOT
-					// fork during post-verification (for example when only
-					// EVFILT_USER or an unrelated process event arrived, or
-					// when the child itself exited cleanly right after checks).
-					w.exitSamplesMu.Lock()
-					for _, pm := range verified {
-						if cur := w.exitWatchMeta[pm.pid]; cur == pm &&
-							!pm.forkedSelf && !pm.parentForkedWhileLive &&
-							!postForked[pm.parentPID] && !postForked[pm.pid] {
-							pm.proofEligible = true
-						}
-					}
-					w.exitSamplesMu.Unlock()
 					postNow := time.Now()
-					handleBatchExits(peek[:postN], fastRU[:postN], fastRUOK[:postN], postNow, postForked, postExitedParents, &postProofs)
-					if len(postProofs) > 0 {
-						p2n, p2err := keventRetryEINTR(exitKQ, nil, peek, &zeroTimeout)
-						if p2err != nil {
-							return
-						}
-						if p2n == 0 {
-							for _, pp := range postProofs {
-								if !postForked[pp.parentPID] && postExitedParents[pp.parentPID] == 1 &&
-									verifyTrackedSiblingsAlive(pp.parentPID, pp.parentStartAbs, pp.childPID) {
-									storeSample(darwinExitSampleKey{pid: pp.childPID, startAbs: pp.childStartAbs}, darwinExitSample{
-										hasProvenParentElapsed: true,
-										provenParentPID:        pp.parentPID,
-										provenParentStartAbs:   pp.parentStartAbs,
-										provenParentElapsed:    pp.elapsed,
-										recordedAt:             postNow,
-									}, postNow)
+					// Consume the first post-verification batch and continue
+					// draining if the peek buffer filled completely (postN == len(peek))
+					// so no queued NOTE_FORK or NOTE_EXIT is ever skipped.
+					postDrainedClean := false
+					curN := postN
+					for postPass := range 16 {
+						captureFastZombieRusage(peek[:curN], fastRU[:curN], fastRUOK[:curN])
+						recordForks(peek[:curN], postForked)
+						if postPass == 0 && curN < len(peek) {
+							// Batch was non-full (all queued events observed in
+							// this peek): promote verified watches whose own pid
+							// and parent did not fork and whose parent exitKQ
+							// watch remains active before handling exits in this
+							// batch.
+							w.exitSamplesMu.Lock()
+							for _, pm := range verified {
+								if cur := w.exitWatchMeta[pm.pid]; cur == pm &&
+									!pm.forkedSelf && !pm.parentForkedWhileLive &&
+									!postForked[pm.parentPID] && !postForked[pm.pid] &&
+									isParentExitWatchActiveLocked(pm.parentPID, pm.parentStartAbs, pm.parentAdmitGen) {
+									pm.proofEligible = true
 								}
 							}
-						} else {
+							w.exitSamplesMu.Unlock()
+						}
+						handleBatchExits(peek[:curN], fastRU[:curN], fastRUOK[:curN], postNow, postForked, postExitedParents, &postProofs)
+						if curN < len(peek) {
+							postDrainedClean = true
+							break
+						}
+						nextN, nextErr := keventRetryEINTR(exitKQ, nil, peek, &zeroTimeout)
+						if nextErr != nil {
+							return
+						}
+						if nextN == 0 || (nextN < len(peek) && !hasAnyProcEvent(peek[:nextN])) {
+							postDrainedClean = true
+							break
+						}
+						curN = nextN
+					}
+					if !postDrainedClean {
+						w.exitSamplesMu.Lock()
+						disableAllParentCreditLocked()
+						w.exitSamplesMu.Unlock()
+					} else if len(postProofs) > 0 {
+						p2Clean := false
+						for range 16 {
+							p2n, p2err := keventRetryEINTR(exitKQ, nil, peek, &zeroTimeout)
+							if p2err != nil {
+								return
+							}
+							if p2n == 0 || (p2n < len(peek) && !hasAnyProcEvent(peek[:p2n])) {
+								p2Clean = true
+								break
+							}
 							captureFastZombieRusage(peek[:p2n], fastRU[:p2n], fastRUOK[:p2n])
 							recordForks(peek[:p2n], postForked)
 							handleBatchExits(peek[:p2n], fastRU[:p2n], fastRUOK[:p2n], postNow, postForked, postExitedParents, &postProofs)
+						}
+						if !p2Clean {
+							w.exitSamplesMu.Lock()
+							disableAllParentCreditLocked()
+							w.exitSamplesMu.Unlock()
+						} else {
+							for _, pp := range postProofs {
+								if !postForked[pp.parentPID] && postExitedParents[pp.parentPID] == 1 &&
+									verifyTrackedSiblingsAlive(pp.parentPID, pp.parentStartAbs, pp.childPID) {
+									storeParentProofIfActive(pp, postNow)
+								}
+							}
 						}
 					}
 				}
@@ -1432,6 +1547,8 @@ func (w *darwinKqueueWatcher) pruneExitSamplesForEntries(entries map[int]*darwin
 	w.exitSamplesMu.Lock()
 	for _, entry := range entries {
 		if entry != nil {
+			entry.exitWatchActive = false
+			entry.exitParentCreditDisabled = true
 			if m := w.exitWatchMeta[entry.pid]; m != nil && (entry.startAbs == 0 || m.startAbs == entry.startAbs) {
 				delete(w.exitWatchMeta, entry.pid)
 			}
@@ -1502,9 +1619,12 @@ func (w *darwinKqueueWatcher) addWatchLocked(
 		w.retireUdataSlotLocked(prev.udataSlot)
 	}
 	// Register NOTE_FORK | NOTE_EXIT on the independent exitKQ for watched
-	// processes, checking EV_ADD success and verifying post-registration
+	// processes, checking EV_ADD success, pinning the parent's own successful
+	// exitKQ watch identity/generation, and verifying post-registration
 	// liveness and unchanged parent baseline before queueing generation-bound
-	// admission.
+	// admission. Any failed exitKQ EV_ADD permanently disables parent-total
+	// credit on this entry.
+	exitWatchRegistered := false
 	if w.exitKQ >= 0 && !w.loopExited && ruOK && ru.ProcStartAbstime > 0 {
 		_, regErr := keventRetryEINTR(w.exitKQ, []unix.Kevent_t{{
 			Ident:  uint64(pid),
@@ -1513,14 +1633,20 @@ func (w *darwinKqueueWatcher) addWatchLocked(
 			Fflags: unix.NOTE_FORK | unix.NOTE_EXIT,
 		}}, nil, nil)
 		if regErr == nil {
+			exitWatchRegistered = true
 			var parentStartAbs uint64
+			var parentAdmitGen uint64
 			var parentBaseline uint64
 			var parentChildUser uint64
 			var parentChildSys uint64
+			var parentEntry *darwinWatchedPID
 			regVerifiedClean := false
 			if parentPID > 1 {
-				if pe := wl.entries[parentPID]; pe != nil && pe.token == parentToken && pe.startAbs > 0 {
+				if pe := wl.entries[parentPID]; pe != nil && pe.token == parentToken && pe.startAbs > 0 &&
+					pe.exitWatchActive && !pe.exitParentCreditDisabled && pe.exitWatchGen > 0 {
+					parentEntry = pe
 					parentStartAbs = pe.startAbs
+					parentAdmitGen = pe.exitWatchGen
 					parentBaseline = pe.accountedChildElapsed
 					if pe.unmeasuredWatchedExits == 0 && len(pe.pendingExactReaps) == 0 {
 						cRU, cAlive := isDarwinProcessAliveWithStartAbs(pid, ru.ProcStartAbstime)
@@ -1540,14 +1666,36 @@ func (w *darwinKqueueWatcher) addWatchLocked(
 				}
 			}
 			w.exitSamplesMu.Lock()
+			if regVerifiedClean && parentEntry != nil {
+				parentWatchPresent := false
+				if m := w.exitWatchMeta[parentPID]; m != nil && m.startAbs == parentStartAbs && m.admitGen == parentAdmitGen && !m.parentCreditDisabled {
+					parentWatchPresent = true
+				} else {
+					for _, pm := range w.pendingExitMeta {
+						if pm.pid == parentPID && pm.startAbs == parentStartAbs && pm.admitGen == parentAdmitGen && !pm.parentCreditDisabled {
+							parentWatchPresent = true
+							break
+						}
+					}
+				}
+				if !parentWatchPresent {
+					regVerifiedClean = false
+					parentAdmitGen = 0
+					parentEntry.exitWatchActive = false
+					parentEntry.exitParentCreditDisabled = true
+				}
+			}
 			w.exitAdmitGen++
 			gen := w.exitAdmitGen
+			entry.exitWatchActive = true
+			entry.exitWatchGen = gen
 			w.pendingExitMeta = append(w.pendingExitMeta, &darwinExitWatchMeta{
 				pid:                     pid,
 				startAbs:                ru.ProcStartAbstime,
 				parentPID:               parentPID,
 				parentStartAbs:          parentStartAbs,
 				admitGen:                gen,
+				parentAdmitGen:          parentAdmitGen,
 				regVerifiedClean:        regVerifiedClean,
 				verifiedParentBaseline:  parentBaseline,
 				verifiedParentChildUser: parentChildUser,
@@ -1560,6 +1708,11 @@ func (w *darwinKqueueWatcher) addWatchLocked(
 				Fflags: unix.NOTE_TRIGGER,
 			}}, nil, nil)
 		}
+	}
+	if !exitWatchRegistered {
+		entry.exitWatchActive = false
+		entry.exitWatchGen = 0
+		entry.exitParentCreditDisabled = true
 	}
 	wl.watchedTokens[pid] = token
 	if info.PID == pid && info.StartToken == token {
@@ -2176,6 +2329,8 @@ func (w *darwinKqueueWatcher) handleEvents(events []unix.Kevent_t) (sawUser bool
 			}
 		} else if hasExitSample && exitSample.hasProvenParentElapsed &&
 			pEntry != nil &&
+			pEntry.exitWatchActive && !pEntry.exitParentCreditDisabled &&
+			pEntry.exitWatchGen > 0 && pEntry.exitWatchGen == exitSample.provenParentAdmitGen &&
 			exitingChildrenByParent[pEntry] == 1 &&
 			pEntry.pid == exitSample.provenParentPID &&
 			pEntry.startAbs == exitSample.provenParentStartAbs &&
@@ -2364,22 +2519,20 @@ func (w *darwinKqueueWatcher) handleEvents(events []unix.Kevent_t) (sawUser bool
 
 		if batchFoundByParent[entry] == 0 {
 			if didExit {
-				if len(pgidByMatch[i]) == 0 {
-					wl.guard.markObservationGap("watched process forked before child could be observed")
-				}
+				// PGID discoveries from Phase 3b are retained for cleanup/reaping,
+				// but only children with verified parent == (entry.pid, entry.token)
+				// increment batchFoundByParent[entry]. Ambiguous PPID=1 reparents
+				// or unrelated PGID siblings must preserve the observation gap.
+				wl.guard.markObservationGap("watched process forked before child could be observed")
 			} else if entry.forkEventsHandled > entry.observedChildren {
 				// If the forking process died or became a zombie between
 				// kevent() returning NOTE_FORK and discoverChildrenLocked
-				// running (before its NOTE_EXIT is dequeued), exit1() already
-				// reparented any same-PGID child to PID 1. Check the launch
-				// PGID once—just as didExit does—while still failing closed
-				// when no PGID member is found (e.g. a detached setsid child).
-				parentDying := false
+				// running (before its NOTE_EXIT is dequeued), still scan the
+				// launch PGID so same-PGID children are pinned for cleanup, but
+				// credit ONLY a child whose verified parent is this exact
+				// (pid, entry.token) birth. Never mask a missing child with an
+				// unrelated PGID sibling or an ambiguous PPID=1 reparent.
 				if bsd, bsdOK, _ := darwinQueryProcBSDInfo(pid); !bsdOK || bsd.Status == darwinProcZombie || bsd.Flags&darwinProcFlagInExit != 0 {
-					parentDying = true
-				}
-				foundViaPGID := false
-				if parentDying {
 					if wl.guard != nil {
 						pgidGenByMatch[i] = wl.guard.nextGen.Add(1)
 					}
@@ -2389,10 +2542,14 @@ func (w *darwinKqueueWatcher) handleEvents(events []unix.Kevent_t) (sawUser bool
 					}
 					if len(pgFound) > 0 {
 						pgidByMatch[i] = append(pgidByMatch[i], pgFound...)
-						foundViaPGID = true
+						for _, ch := range pgFound {
+							if ch.parentPID == pid && ch.parentToken == entry.token {
+								batchFoundByParent[entry]++
+							}
+						}
 					}
 				}
-				if !foundViaPGID {
+				if batchFoundByParent[entry] == 0 {
 					// Only allow an empty direct scan when a prior batch already
 					// captured more direct children than NOTE_FORK events handled
 					// (two consecutive forks captured in one scan). Otherwise fail closed.
@@ -2411,6 +2568,8 @@ func (w *darwinKqueueWatcher) handleEvents(events []unix.Kevent_t) (sawUser bool
 		pid := entry.pid
 		if didExit {
 			entry.exited = true
+			entry.exitWatchActive = false
+			entry.exitParentCreditDisabled = true
 			entry.stagedPending = false
 			entry.stagedElapsed = 0
 			entry.stagedReapedExactPIDs = nil
@@ -2719,36 +2878,73 @@ func (w *darwinKqueueWatcher) commitDiscovered(
 		addBasicWithAncestors(pid)
 	}
 
-	// Enrich only this small candidate set with kern.procargs2.
-	snapshot := make([]lineageProcessInfo, 0, len(byPID))
-	for _, info := range byPID {
-		p := info
-		enrichCandidateProcessPlatform(&p)
-		snapshot = append(snapshot, p)
+	commitSnapshot := func() {
+		snapshot := make([]lineageProcessInfo, 0, len(byPID))
+		for _, info := range byPID {
+			p := info
+			enrichCandidateProcessPlatform(&p)
+			snapshot = append(snapshot, p)
+		}
+		wl.lease.mu.Lock()
+		rootExited := wl.lease.rootExited
+		wl.lease.mu.Unlock()
+		if usedVerifiedRootAnchor {
+			if rootInfo, ok := byPID[wl.rootPID]; ok && rootInfo.StartToken == wl.rootToken {
+				rootExited = false
+			}
+		}
+		snapshotLaunchDescendantsFromSnapshotWithGuard(
+			wl.pgid,
+			wl.rootPID,
+			wl.rootToken,
+			rootExited,
+			wl.tags,
+			selfPID,
+			snapshot,
+			w.store,
+			isProtectedByLiveResident,
+			wl.guard,
+			false, // scanMu already held across capture + enrich + commit
+		)
 	}
+	commitSnapshot()
 
-	wl.lease.mu.Lock()
-	rootExited := wl.lease.rootExited
-	wl.lease.mu.Unlock()
-	if usedVerifiedRootAnchor {
-		if rootInfo, ok := byPID[wl.rootPID]; ok && rootInfo.StartToken == wl.rootToken {
-			rootExited = false
+	// Verify every live direct-discovered child was actually pinned in the
+	// lineage registry (e.g. a transient mid-execve truncated kern.procargs2
+	// read can temporarily fail isPinEligibleChild). Retry enrichment once on
+	// miss, and lock an observation gap if any live direct child still cannot
+	// be pinned so Run can never return nil with an unpinned watched survivor.
+	if len(directDiscovered) > 0 {
+		hasUnpinnedLiveDirect := func() bool {
+			entries := w.store.snapshotEntries()
+			pinned := make(map[lineageTargetKey]bool, len(entries))
+			for _, e := range entries {
+				if wl.tags.LaunchID != "" && e.LaunchID != wl.tags.LaunchID {
+					continue
+				}
+				if wl.tags.OperationID != "" && e.OperationID != wl.tags.OperationID {
+					continue
+				}
+				pinned[lineageTargetKey{pid: e.PID, startToken: e.StartToken}] = true
+			}
+			for _, item := range directDiscovered {
+				key := lineageTargetKey{pid: item.info.PID, startToken: item.info.StartToken}
+				if pinned[key] {
+					continue
+				}
+				if probeProcessIdentity(item.info.PID, item.info.StartToken) != ProbeExited {
+					return true
+				}
+			}
+			return false
+		}
+		if hasUnpinnedLiveDirect() {
+			commitSnapshot()
+			if hasUnpinnedLiveDirect() {
+				wl.guard.markObservationGap("watched direct descendant could not be pinned in lineage registry")
+			}
 		}
 	}
-
-	snapshotLaunchDescendantsFromSnapshotWithGuard(
-		wl.pgid,
-		wl.rootPID,
-		wl.rootToken,
-		rootExited,
-		wl.tags,
-		selfPID,
-		snapshot,
-		w.store,
-		isProtectedByLiveResident,
-		wl.guard,
-		false, // scanMu already held across capture + enrich + commit
-	)
 }
 
 func (w *darwinKqueueWatcher) stats() (launches int, watchedPIDs int) {

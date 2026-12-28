@@ -189,24 +189,44 @@ time.sleep(0.12)
 }
 
 // TestR8P2_1_ReservedGateEnvStrippedOnUntrackedCredentialInheritedAndGated
-// verifies Codex R8 P2-1 and R9 P3-1: reserved internal start-gate env vars are
-// stripped on every launch mode (untracked, Credential bypass, inherited env
-// with custom Dir PWD update, and gated launches), launch succeeds with a real
-// env dump, both keys are absent, and caller cmd.Env entries are restored.
+// verifies Codex R8 P2-1, R9 P3-1, and R10 P2-B: reserved internal start-gate
+// env vars are stripped on every launch mode (untracked, Credential bypass,
+// inherited env with custom Dir PWD update, and gated launches), exact KEY=VALUE
+// entries are checked without substring matching or dumping unrelated inherited
+// environment values, and caller cmd.Env entries are restored cleanly.
 func TestR8P2_1_ReservedGateEnvStrippedOnUntrackedCredentialInheritedAndGated(t *testing.T) {
+	parseEnvZero := func(raw []byte) map[string]string {
+		out := make(map[string]string)
+		for _, entry := range bytes.Split(raw, []byte{0}) {
+			if len(entry) == 0 {
+				continue
+			}
+			k, v, ok := strings.Cut(string(entry), "=")
+			if ok {
+				out[k] = v
+			}
+		}
+		return out
+	}
+
 	for _, tc := range []string{"untracked", "credential", "gated", "inherited"} {
 		t.Run(tc, func(t *testing.T) {
 			dir := t.TempDir()
-			cmd := exec.Command("/usr/bin/env")
+			cmd := exec.Command("/usr/bin/env", "-0")
 			cmd.Dir = dir
 			var out bytes.Buffer
 			cmd.Stdout = &out
 
 			switch tc {
 			case "untracked":
-				cmd.Env = []string{"KEEP_KEY=keep", envExecGateFD + "=93", envExecAckFD + "=94"}
+				cmd.Env = []string{
+					"KEEP_KEY=keep",
+					"BACKUP_" + envExecGateFD + "=unused",
+					envExecGateFD + "=93",
+					envExecAckFD + "=94",
+				}
 			case "credential":
-				cmd.Env = append(r6EnvSlice("r8-p2-1-cred"), envExecGateFD+"=93", envExecAckFD+"=94")
+				cmd.Env = append(r6EnvSlice("r8-p2-1-cred"), "BACKUP_"+envExecGateFD+"=unused", envExecGateFD+"=93", envExecAckFD+"=94")
 				cmd.SysProcAttr = &syscall.SysProcAttr{
 					Credential: &syscall.Credential{
 						Uid:         uint32(os.Getuid()),
@@ -215,8 +235,10 @@ func TestR8P2_1_ReservedGateEnvStrippedOnUntrackedCredentialInheritedAndGated(t 
 					},
 				}
 			case "gated":
-				cmd.Env = append(r6EnvSlice("r8-p2-1-gated"), envExecGateFD+"=93", envExecAckFD+"=94")
+				cmd.Env = append(r6EnvSlice("r8-p2-1-gated"), "BACKUP_"+envExecGateFD+"=unused", envExecGateFD+"=93", envExecAckFD+"=94")
 			case "inherited":
+				t.Setenv("BACKUP_"+envExecGateFD, "unused")
+				t.Setenv("OLDPWD", "/unrelated/oldpwd")
 				t.Setenv(envExecGateFD, "93")
 				t.Setenv(envExecAckFD, "94")
 				cmd.Env = nil
@@ -231,35 +253,46 @@ func TestR8P2_1_ReservedGateEnvStrippedOnUntrackedCredentialInheritedAndGated(t 
 				t.Fatalf("%s Wait failed: %v", tc, err)
 			}
 
-			dump := out.String()
-			if len(dump) == 0 {
+			envMap := parseEnvZero(out.Bytes())
+			if len(envMap) == 0 {
 				t.Fatalf("%s produced empty env dump", tc)
 			}
 			for _, key := range []string{envExecGateFD, envExecAckFD} {
-				if strings.Contains(dump, key+"=") {
-					t.Fatalf("%s leaked reserved gate env var %s: stdout=%q", tc, key, dump)
+				if _, leaked := envMap[key]; leaked {
+					t.Fatalf("%s leaked reserved gate env var %s", tc, key)
 				}
+			}
+			if got, ok := envMap["BACKUP_"+envExecGateFD]; !ok || got != "unused" {
+				t.Fatalf("%s altered unrelated key %s (present=%v)", tc, "BACKUP_"+envExecGateFD, ok)
 			}
 			switch tc {
 			case "inherited":
 				if cmd.Env != nil {
 					t.Fatalf("inherited mode mutated cmd.Env to non-nil (%d entries)", len(cmd.Env))
 				}
-				if !strings.Contains(dump, "PWD="+dir+"\n") {
-					t.Fatalf("inherited mode did not update PWD to cmd.Dir %q: stdout=%q", dir, dump)
+				if gotPWD, ok := envMap["PWD"]; !ok || gotPWD != dir {
+					t.Fatalf("inherited mode PWD mismatch: present=%v got=%q want=%q", ok, gotPWD, dir)
 				}
 			case "untracked":
 				if !slices.Equal(origEnv, cmd.Env) {
-					t.Fatalf("untracked mode mutated caller cmd.Env: got %v want %v", cmd.Env, origEnv)
+					t.Fatalf("untracked mode mutated caller cmd.Env (len got=%d want=%d)", len(cmd.Env), len(origEnv))
 				}
-				if !strings.Contains(dump, "KEEP_KEY=keep\n") {
-					t.Fatalf("untracked mode lost non-reserved env entry: stdout=%q", dump)
+				if got, ok := envMap["KEEP_KEY"]; !ok || got != "keep" {
+					t.Fatalf("untracked mode lost non-reserved key KEEP_KEY (present=%v)", ok)
 				}
 			default:
-				// Tracked launches append LINGERX_LAUNCH_ID; verify all original
-				// caller entries remain restored rather than replaced by gate env.
+				// Tracked launches append exactly one LINGERX_LAUNCH_ID entry;
+				// verify original caller entries remain intact and the appended
+				// entry is specifically a non-empty LINGERX_LAUNCH_ID.
 				if len(cmd.Env) != len(origEnv)+1 || !slices.Equal(origEnv, cmd.Env[:len(origEnv)]) {
-					t.Fatalf("%s mutated caller cmd.Env: got %v want prefix %v (+1 launch ID)", tc, cmd.Env, origEnv)
+					t.Fatalf("%s mutated caller cmd.Env (len got=%d want=%d)", tc, len(cmd.Env), len(origEnv)+1)
+				}
+				extraKey, extraVal, hasEq := strings.Cut(cmd.Env[len(origEnv)], "=")
+				if !hasEq || extraKey != EnvLaunchID || extraVal == "" {
+					t.Fatalf("%s appended unexpected env key %q (hasEq=%v nonEmpty=%v)", tc, extraKey, hasEq, extraVal != "")
+				}
+				if childLaunch, ok := envMap[EnvLaunchID]; !ok || childLaunch != extraVal {
+					t.Fatalf("%s child env missing expected %s (present=%v)", tc, EnvLaunchID, ok)
 				}
 			}
 		})

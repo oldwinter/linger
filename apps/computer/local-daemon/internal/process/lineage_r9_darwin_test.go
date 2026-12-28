@@ -405,6 +405,11 @@ func TestR9P2_2_And_P2_3_StdinReaderErrorsPreservedAcrossDataAndConcurrentReleas
 		stalled := make(chan struct{})
 		proceed := make(chan struct{})
 		var stallOnce sync.Once
+		var proceedOnce sync.Once
+		unblock := func() {
+			proceedOnce.Do(func() { close(proceed) })
+		}
+		defer unblock()
 		hook := func() {
 			stallOnce.Do(func() {
 				close(stalled)
@@ -420,30 +425,46 @@ func TestR9P2_2_And_P2_3_StdinReaderErrorsPreservedAcrossDataAndConcurrentReleas
 		select {
 		case <-stalled:
 		case <-time.After(3 * time.Second):
-			close(proceed)
+			unblock()
+			<-waitDone
 			t.Fatal("Wait never entered MarkRootExited watcher barrier")
 		}
-		for range 500 {
+		rootMarked := false
+		for range 2000 {
 			lease.mu.Lock()
 			exited := lease.rootExited
 			lease.mu.Unlock()
 			if exited {
+				rootMarked = true
 				break
 			}
 			time.Sleep(time.Millisecond)
+		}
+		if !rootMarked {
+			unblock()
+			<-waitDone
+			t.Fatal("timed out waiting for Wait to mark lease.rootExited before concurrent Release")
 		}
 		releaseDone := make(chan struct{})
 		go func() {
 			Release(cmd)
 			close(releaseDone)
 		}()
-		for range 500 {
+		leaseDeleted := false
+		for range 2000 {
 			if _, still := launches.Load(cmd); !still {
+				leaseDeleted = true
 				break
 			}
 			time.Sleep(time.Millisecond)
 		}
-		close(proceed)
+		if !leaseDeleted {
+			unblock()
+			<-waitDone
+			<-releaseDone
+			t.Fatal("timed out waiting for concurrent Release to delete lease from launches map")
+		}
+		unblock()
 		err := <-waitDone
 		<-releaseDone
 		if !errors.Is(err, sentinel) {
