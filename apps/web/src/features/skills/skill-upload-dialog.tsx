@@ -4,7 +4,7 @@ import {
   Upload04Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -192,11 +192,8 @@ function ScopedSkillUploadDialog({
   const currentScopeRef = useRef({ fixedAgentId, tenantId });
 
   useLayoutEffect(() => {
-    currentScopeRef.current = { fixedAgentId, tenantId };
-  }, [fixedAgentId, tenantId]);
-
-  useEffect(() => {
     const publishedManifests = publishedManifestsRef.current;
+    currentScopeRef.current = { fixedAgentId, tenantId };
     mountedRef.current = true;
     attemptSeqRef.current += 1;
     activeAttemptRef.current = null;
@@ -567,6 +564,11 @@ function ScopedSkillUploadDialog({
         onUploaded?.(binding, { name: displayName });
       }
       if (failedExtras.length > 0 && manifest) {
+        if (newlyPublishedManifest) {
+          // A replacement manifest truly published (2xx): evict any superseded
+          // prior manifest retry records so stale entries never accumulate.
+          publishedManifestsRef.current.clear();
+        }
         const mergedBound = new Set<string>(
           existingPublication?.boundAgentIds ?? [],
         );
@@ -582,7 +584,7 @@ function ScopedSkillUploadDialog({
         );
         return;
       }
-      publishedManifestsRef.current.delete(contentFingerprint);
+      publishedManifestsRef.current.clear();
       handleClose();
     },
     onError: (error, variables) => {

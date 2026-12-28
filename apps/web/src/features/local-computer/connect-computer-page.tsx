@@ -82,36 +82,214 @@ interface LatestConnectContext {
   readonly contextKey: string | null;
 }
 
-interface SessionVerificationRecord {
+interface PositiveSessionVerification {
+  readonly dataUpdatedAt: number;
+  readonly identityKey: string;
+  readonly query: WeakRef<object>;
+}
+
+interface SessionVerificationTracker {
   activeFetchPending: boolean;
   completedFetchGen: number;
-  fetchTargetSessionKey: string | null;
-  lastNetworkVerifiedKey: string | null;
-  quarantinedKeys: Set<string>;
+  lastVerificationFailedOrCancelled: boolean;
+  readonly listeners: Set<() => void>;
+  readonly queryRemovedListeners: Set<() => void>;
+  readonly querySettledListeners: Set<() => void>;
+  readonly sessionInvalidatedListeners: Set<(nextKey: string | null) => void>;
   startedFetchGen: number;
+  verified: PositiveSessionVerification | null;
 }
 
 const sessionVerificationByClient = new WeakMap<
   QueryClient,
-  SessionVerificationRecord
+  SessionVerificationTracker
 >();
 
-function getSessionVerificationRecord(
+function matchesQueryKey(
+  eventKey: readonly unknown[],
+  targetKey: readonly unknown[],
+): boolean {
+  return (
+    eventKey.length === targetKey.length &&
+    eventKey.every((part: unknown, index: number) => part === targetKey[index])
+  );
+}
+
+function getSessionVerificationTracker(
   queryClient: QueryClient,
-): SessionVerificationRecord {
-  let record = sessionVerificationByClient.get(queryClient);
-  if (!record) {
-    record = {
-      activeFetchPending: false,
-      completedFetchGen: 0,
-      fetchTargetSessionKey: null,
-      lastNetworkVerifiedKey: null,
-      quarantinedKeys: new Set<string>(),
-      startedFetchGen: 0,
-    };
-    sessionVerificationByClient.set(queryClient, record);
+  targetKey: readonly unknown[],
+): SessionVerificationTracker {
+  let tracker = sessionVerificationByClient.get(queryClient);
+  if (tracker) {
+    return tracker;
   }
-  return record;
+  const initialQuery = queryClient
+    .getQueryCache()
+    .find({ queryKey: targetKey, exact: true });
+  const initialFetching = initialQuery?.state.fetchStatus === "fetching";
+  tracker = {
+    activeFetchPending: initialFetching,
+    completedFetchGen: 0,
+    lastVerificationFailedOrCancelled: false,
+    listeners: new Set(),
+    queryRemovedListeners: new Set(),
+    querySettledListeners: new Set(),
+    sessionInvalidatedListeners: new Set(),
+    startedFetchGen: initialFetching ? 1 : 0,
+    verified: null,
+  };
+  sessionVerificationByClient.set(queryClient, tracker);
+
+  // Single QueryClient-lifetime QueryCache subscriber: tracks every real
+  // network settlement, manual overwrite, failure, cancellation, and removal
+  // continuously (even while ConnectComputerPage is unmounted), holding only
+  // WeakRef<Query> so evicted queries and QueryClient GC cleanly.
+  const activeTracker = tracker;
+  const notifyRender = () => {
+    for (const listener of activeTracker.listeners) listener();
+  };
+  const notifyInvalidated = (nextKey: string | null) => {
+    for (const listener of activeTracker.sessionInvalidatedListeners) {
+      listener(nextKey);
+    }
+  };
+
+  queryClient.getQueryCache().subscribe((event) => {
+    if (!matchesQueryKey(event.query.queryKey, targetKey)) {
+      return;
+    }
+    const liveQuery = queryClient
+      .getQueryCache()
+      .find({ queryKey: targetKey, exact: true });
+
+    if (event.type === "removed") {
+      // Ignore delayed GC of an evicted obsolete query instance when a
+      // different live replacement query already occupies this key.
+      if (liveQuery && liveQuery !== event.query) {
+        return;
+      }
+      activeTracker.verified = null;
+      activeTracker.activeFetchPending = false;
+      notifyInvalidated(null);
+      for (const listener of activeTracker.queryRemovedListeners) listener();
+      notifyRender();
+      return;
+    }
+
+    if (liveQuery && liveQuery !== event.query) {
+      return;
+    }
+
+    if (event.type === "added") {
+      const addedState = event.query.state;
+      if (addedState.fetchStatus === "fetching") {
+        activeTracker.activeFetchPending = true;
+        activeTracker.startedFetchGen = Math.max(
+          activeTracker.startedFetchGen,
+          1,
+        );
+      }
+      if (addedState.status === "success" || addedState.status === "error") {
+        for (const listener of activeTracker.querySettledListeners) listener();
+      }
+      notifyRender();
+      return;
+    }
+
+    if (event.type !== "updated") {
+      return;
+    }
+
+    const state = event.query.state;
+    const action = event.action;
+
+    if (action.type === "fetch") {
+      activeTracker.startedFetchGen += 1;
+      activeTracker.activeFetchPending = true;
+      notifyRender();
+      return;
+    }
+
+    if (action.type === "success") {
+      if (!action.manual) {
+        activeTracker.activeFetchPending = false;
+        const returned = extractVerifiedSession(action.data);
+        if (returned === null) {
+          activeTracker.verified = null;
+          activeTracker.lastVerificationFailedOrCancelled = true;
+          notifyInvalidated(null);
+        } else {
+          const nextKey = sessionIdentityKey(returned);
+          activeTracker.verified = {
+            dataUpdatedAt: state.dataUpdatedAt,
+            identityKey: nextKey,
+            query: new WeakRef(event.query),
+          };
+          activeTracker.completedFetchGen = Math.max(
+            activeTracker.completedFetchGen + 1,
+            activeTracker.startedFetchGen,
+          );
+          activeTracker.lastVerificationFailedOrCancelled = false;
+          notifyInvalidated(nextKey);
+        }
+        for (const listener of activeTracker.querySettledListeners) listener();
+        notifyRender();
+        return;
+      }
+      // Manual setQueryData: strictly clear positive network verification so
+      // no manual write can ever impersonate or revive a network-verified session.
+      activeTracker.verified = null;
+      notifyInvalidated(null);
+      for (const listener of activeTracker.querySettledListeners) listener();
+      notifyRender();
+      return;
+    }
+
+    if (
+      action.type === "error" ||
+      (state.fetchStatus === "idle" && activeTracker.activeFetchPending)
+    ) {
+      activeTracker.activeFetchPending = false;
+      activeTracker.verified = null;
+      activeTracker.lastVerificationFailedOrCancelled = true;
+      notifyInvalidated(null);
+      if (action.type === "error") {
+        for (const listener of activeTracker.querySettledListeners) listener();
+      }
+      notifyRender();
+    }
+  });
+
+  return tracker;
+}
+
+function readPositivelyVerifiedSession(
+  queryClient: QueryClient,
+  targetKey: readonly unknown[],
+  allowInFlightRefetch = false,
+): VerifiedSession | null {
+  const tracker = getSessionVerificationTracker(queryClient, targetKey);
+  const positive = tracker.verified;
+  if (!positive || (!allowInFlightRefetch && tracker.activeFetchPending)) {
+    return null;
+  }
+  const liveQuery = queryClient
+    .getQueryCache()
+    .find({ queryKey: targetKey, exact: true });
+  if (
+    !liveQuery ||
+    liveQuery !== positive.query.deref() ||
+    liveQuery.state.status !== "success" ||
+    (!allowInFlightRefetch && liveQuery.state.fetchStatus !== "idle") ||
+    liveQuery.state.dataUpdatedAt !== positive.dataUpdatedAt
+  ) {
+    return null;
+  }
+  const extracted = extractVerifiedSession(liveQuery.state.data);
+  if (!extracted || sessionIdentityKey(extracted) !== positive.identityKey) {
+    return null;
+  }
+  return extracted;
 }
 
 function sessionIdentityKey(session: {
@@ -174,7 +352,11 @@ export function ConnectComputerPage({
   const [sessionRemoved, setSessionRemoved] = useState(false);
   const [, setSessionCacheEpoch] = useState(0);
   const sessionRemovedRef = useRef(false);
-  const verificationRecord = getSessionVerificationRecord(queryClient);
+  const autoVerifyDataUpdatedAtRef = useRef<number | null>(null);
+  const verificationTracker = getSessionVerificationTracker(
+    queryClient,
+    sessionQueryOptions.queryKey,
+  );
   const session = useQuery({
     ...sessionQueryOptions,
     enabled: !sessionRemoved,
@@ -190,16 +372,38 @@ export function ConnectComputerPage({
     tenants.data?.items.find(({ id }) => id === requestedTenantId) ??
     tenants.data?.items[0];
 
+  const livePositiveSession = !sessionRemoved
+    ? readPositivelyVerifiedSession(
+        queryClient,
+        sessionQueryOptions.queryKey,
+        true,
+      )
+    : null;
   const extractedSession =
     !sessionRemoved && session.status === "success"
       ? extractVerifiedSession(session.data)
       : null;
+  const verifiedSession =
+    livePositiveSession !== null &&
+    extractedSession !== null &&
+    sessionIdentityKey(livePositiveSession) ===
+      sessionIdentityKey(extractedSession)
+      ? livePositiveSession
+      : null;
+  const shouldAutoVerifySeededCache =
+    !sessionRemoved &&
+    !verificationTracker.lastVerificationFailedOrCancelled &&
+    verificationTracker.completedFetchGen === 0 &&
+    !verificationTracker.activeFetchPending &&
+    session.status === "success" &&
+    session.fetchStatus === "idle" &&
+    extractedSession !== null &&
+    verifiedSession === null;
   const sessionNeedsReverification =
     extractedSession !== null &&
-    verificationRecord.quarantinedKeys.has(
-      sessionIdentityKey(extractedSession),
-    );
-  const verifiedSession = sessionNeedsReverification ? null : extractedSession;
+    verifiedSession === null &&
+    session.fetchStatus === "idle" &&
+    !shouldAutoVerifySeededCache;
   const sessionStalledWithoutData =
     session.status === "pending" && session.fetchStatus === "idle";
   const sessionUnavailable =
@@ -207,7 +411,7 @@ export function ConnectComputerPage({
     sessionNeedsReverification ||
     session.isError ||
     sessionStalledWithoutData ||
-    (session.status === "success" && verifiedSession === null);
+    (session.status === "success" && extractedSession === null);
   const contextKey =
     request && selectedTenant && verifiedSession
       ? JSON.stringify([
@@ -261,255 +465,62 @@ export function ConnectComputerPage({
   }, []);
 
   useEffect(() => {
-    const targetKey = sessionQueryOptions.queryKey;
-    const record = getSessionVerificationRecord(queryClient);
-
-    // Initialize tracking from any pre-existing fetch that started before this
-    // component mounted (or settled/cancelled while unmounted).
-    const initialQuery = queryClient
-      .getQueryCache()
-      .find({ queryKey: targetKey, exact: true });
-    if (initialQuery) {
-      const initialState = initialQuery.state;
-      const initialSession = extractVerifiedSession(initialState.data);
-      if (initialState.fetchStatus === "fetching") {
-        if (!record.activeFetchPending) {
-          record.activeFetchPending = true;
-          record.startedFetchGen = Math.max(record.startedFetchGen, 1);
-          record.fetchTargetSessionKey = initialSession
-            ? sessionIdentityKey(initialSession)
-            : record.fetchTargetSessionKey;
-        }
-      } else if (record.activeFetchPending) {
-        // A tracked fetch ended while no subscriber was mounted; fail closed
-        // by quarantining the unconfirmed target/cached identity.
-        record.activeFetchPending = false;
-        if (record.fetchTargetSessionKey) {
-          record.quarantinedKeys.add(record.fetchTargetSessionKey);
-        }
-        if (initialSession) {
-          record.quarantinedKeys.add(sessionIdentityKey(initialSession));
-        }
-        record.lastNetworkVerifiedKey = null;
+    const tracker = getSessionVerificationTracker(
+      queryClient,
+      sessionQueryOptions.queryKey,
+    );
+    const onRender = () => {
+      if (mountedRef.current) {
+        setSessionCacheEpoch((epoch) => epoch + 1);
+      }
+    };
+    const onRemoved = () => {
+      sessionRemovedRef.current = true;
+      if (mountedRef.current) {
+        setSessionRemoved(true);
+      }
+    };
+    const onSettled = () => {
+      if (sessionRemovedRef.current) {
+        sessionRemovedRef.current = false;
         if (mountedRef.current) {
-          setSessionCacheEpoch((epoch) => epoch + 1);
+          setSessionRemoved(false);
         }
       }
-    }
-
-    return queryClient.getQueryCache().subscribe((event) => {
-      const eventKey = event.query.queryKey;
+    };
+    const onSessionInvalidated = (nextKey: string | null) => {
+      const activeEnroll = activeEnrollAttemptRef.current;
       if (
-        eventKey.length !== targetKey.length ||
-        !eventKey.every(
-          (part: unknown, index: number) => part === targetKey[index],
-        )
+        activeEnroll &&
+        (nextKey === null || sessionIdentityKey(activeEnroll) !== nextKey)
       ) {
-        return;
+        attemptSeqRef.current += 1;
+        activeEnrollAttemptRef.current = null;
       }
-      const liveQuery = queryClient
-        .getQueryCache()
-        .find({ queryKey: targetKey, exact: true });
-
-      if (event.type === "removed") {
-        // Ignore delayed GC of an evicted obsolete query instance when a
-        // different live replacement query already occupies this key.
-        if (liveQuery && liveQuery !== event.query) {
-          return;
-        }
-        sessionRemovedRef.current = true;
-        if (record.activeFetchPending) {
-          record.activeFetchPending = false;
-          if (record.fetchTargetSessionKey) {
-            record.quarantinedKeys.add(record.fetchTargetSessionKey);
-          }
-          record.lastNetworkVerifiedKey = null;
-        }
-        if (activeEnrollAttemptRef.current) {
-          record.quarantinedKeys.add(
-            sessionIdentityKey(activeEnrollAttemptRef.current),
-          );
-          record.lastNetworkVerifiedKey = null;
-          attemptSeqRef.current += 1;
-          activeEnrollAttemptRef.current = null;
-        }
-        if (mountedRef.current) {
-          setSessionRemoved(true);
-          setSessionCacheEpoch((epoch) => epoch + 1);
-        }
-        return;
-      }
-
-      if (liveQuery && liveQuery !== event.query) {
-        return;
-      }
-
-      if (event.type === "added") {
-        const addedState = event.query.state;
-        if (sessionRemovedRef.current) {
-          if (
-            addedState.status === "success" ||
-            addedState.status === "error"
-          ) {
-            sessionRemovedRef.current = false;
-            if (mountedRef.current) {
-              setSessionRemoved(false);
-              setSessionCacheEpoch((epoch) => epoch + 1);
-            }
-          } else if (
-            addedState.fetchStatus === "fetching" &&
-            mountedRef.current
-          ) {
-            // Rebind observer to the replacement fetching query without
-            // clearing sessionRemoved until a definitive settled result arrives.
-            setSessionCacheEpoch((epoch) => epoch + 1);
-          }
-        }
-        return;
-      }
-
-      if (event.type !== "updated") {
-        return;
-      }
-
-      const state = event.query.state;
-      const action = event.action;
-      if (action.type === "fetch") {
-        const current = extractVerifiedSession(state.data);
-        record.startedFetchGen += 1;
-        record.activeFetchPending = true;
-        record.fetchTargetSessionKey = current
-          ? sessionIdentityKey(current)
-          : activeEnrollAttemptRef.current
-            ? sessionIdentityKey(activeEnrollAttemptRef.current)
-            : null;
-        if (sessionRemovedRef.current && mountedRef.current) {
-          // Keep sessionRemoved true until a definitive settled result arrives
-          // so cancelling a recovery fetch never wedges the UI without retry.
-          setSessionCacheEpoch((epoch) => epoch + 1);
-        }
-        return;
-      }
-
-      if (action.type === "success") {
-        const returned = extractVerifiedSession(action.data);
-        if (!action.manual) {
-          record.activeFetchPending = false;
-          if (returned === null) {
-            // Malformed real fetch response quarantines displaced identities
-            // and permanently invalidates any active attempt.
-            if (record.fetchTargetSessionKey) {
-              record.quarantinedKeys.add(record.fetchTargetSessionKey);
-            }
-            if (record.lastNetworkVerifiedKey) {
-              record.quarantinedKeys.add(record.lastNetworkVerifiedKey);
-            }
-            if (activeEnrollAttemptRef.current) {
-              record.quarantinedKeys.add(
-                sessionIdentityKey(activeEnrollAttemptRef.current),
-              );
-              attemptSeqRef.current += 1;
-              activeEnrollAttemptRef.current = null;
-            }
-            record.lastNetworkVerifiedKey = null;
-          } else {
-            const returnedKey = sessionIdentityKey(returned);
-            // Quarantine every displaced identity so manual setQueryData
-            // cannot restore an unverified old session for subsequent clicks.
-            if (
-              record.fetchTargetSessionKey &&
-              record.fetchTargetSessionKey !== returnedKey
-            ) {
-              record.quarantinedKeys.add(record.fetchTargetSessionKey);
-            }
-            if (
-              record.lastNetworkVerifiedKey &&
-              record.lastNetworkVerifiedKey !== returnedKey
-            ) {
-              record.quarantinedKeys.add(record.lastNetworkVerifiedKey);
-            }
-            if (
-              activeEnrollAttemptRef.current &&
-              sessionIdentityKey(activeEnrollAttemptRef.current) !== returnedKey
-            ) {
-              record.quarantinedKeys.add(
-                sessionIdentityKey(activeEnrollAttemptRef.current),
-              );
-              attemptSeqRef.current += 1;
-              activeEnrollAttemptRef.current = null;
-            }
-            record.quarantinedKeys.delete(returnedKey);
-            record.lastNetworkVerifiedKey = returnedKey;
-            record.completedFetchGen = Math.max(
-              record.completedFetchGen + 1,
-              record.startedFetchGen,
-            );
-          }
-          sessionRemovedRef.current = false;
-          if (mountedRef.current) {
-            setSessionRemoved(false);
-            setSessionCacheEpoch((epoch) => epoch + 1);
-          }
-          return;
-        }
-        // Manual setQueryData: never clears quarantinedKeys or advances
-        // completedFetchGen, and permanently invalidates an active attempt if it
-        // writes a mismatched/malformed session.
-        if (
-          activeEnrollAttemptRef.current &&
-          (!returned ||
-            sessionIdentityKey(returned) !==
-              sessionIdentityKey(activeEnrollAttemptRef.current))
-        ) {
-          attemptSeqRef.current += 1;
-          activeEnrollAttemptRef.current = null;
-        }
-        if (sessionRemovedRef.current) {
-          sessionRemovedRef.current = false;
-          if (mountedRef.current) {
-            setSessionRemoved(false);
-            setSessionCacheEpoch((epoch) => epoch + 1);
-          }
-        } else if (
-          mountedRef.current &&
-          returned !== null &&
-          record.quarantinedKeys.has(sessionIdentityKey(returned))
-        ) {
-          setSessionCacheEpoch((epoch) => epoch + 1);
-        }
-        return;
-      }
-
-      if (
-        action.type === "error" ||
-        (state.fetchStatus === "idle" && record.activeFetchPending)
-      ) {
-        record.activeFetchPending = false;
-        if (record.fetchTargetSessionKey) {
-          record.quarantinedKeys.add(record.fetchTargetSessionKey);
-        }
-        const current = extractVerifiedSession(state.data);
-        if (current) {
-          record.quarantinedKeys.add(sessionIdentityKey(current));
-        }
-        if (activeEnrollAttemptRef.current) {
-          record.quarantinedKeys.add(
-            sessionIdentityKey(activeEnrollAttemptRef.current),
-          );
-        }
-        record.lastNetworkVerifiedKey = null;
-        if (action.type === "error" && sessionRemovedRef.current) {
-          sessionRemovedRef.current = false;
-          if (mountedRef.current) {
-            setSessionRemoved(false);
-          }
-        }
-        if (mountedRef.current) {
-          setSessionCacheEpoch((epoch) => epoch + 1);
-        }
-      }
-    });
+    };
+    tracker.listeners.add(onRender);
+    tracker.queryRemovedListeners.add(onRemoved);
+    tracker.querySettledListeners.add(onSettled);
+    tracker.sessionInvalidatedListeners.add(onSessionInvalidated);
+    return () => {
+      tracker.listeners.delete(onRender);
+      tracker.queryRemovedListeners.delete(onRemoved);
+      tracker.querySettledListeners.delete(onSettled);
+      tracker.sessionInvalidatedListeners.delete(onSessionInvalidated);
+    };
   }, [queryClient, sessionQueryOptions.queryKey]);
+
+  const sessionRefetch = session.refetch;
+  useEffect(() => {
+    if (!shouldAutoVerifySeededCache) {
+      return;
+    }
+    if (autoVerifyDataUpdatedAtRef.current === session.dataUpdatedAt) {
+      return;
+    }
+    autoVerifyDataUpdatedAtRef.current = session.dataUpdatedAt;
+    void sessionRefetch();
+  }, [session.dataUpdatedAt, sessionRefetch, shouldAutoVerifySeededCache]);
 
   useLayoutEffect(() => {
     const prev = latestContextRef.current;
@@ -526,34 +537,17 @@ export function ConnectComputerPage({
   }, [contextKey]);
 
   function readLiveSettledSession(): VerifiedSession | null {
-    const liveState = queryClient.getQueryState(sessionQueryOptions.queryKey);
-    if (
-      !liveState ||
-      liveState.status !== "success" ||
-      liveState.fetchStatus !== "idle"
-    ) {
-      return null;
-    }
-    const extracted = extractVerifiedSession(liveState.data);
-    if (
-      !extracted ||
-      getSessionVerificationRecord(queryClient).quarantinedKeys.has(
-        sessionIdentityKey(extracted),
-      )
-    ) {
-      return null;
-    }
-    return extracted;
+    return readPositivelyVerifiedSession(
+      queryClient,
+      sessionQueryOptions.queryKey,
+    );
   }
 
   function isAttemptLiveSessionValidSync(attempt: EnrollmentAttempt): boolean {
     if (
       !mountedRef.current ||
       attemptSeqRef.current !== attempt.attemptId ||
-      latestContextRef.current.contextKey !== attempt.contextKey ||
-      getSessionVerificationRecord(queryClient).quarantinedKeys.has(
-        sessionIdentityKey(attempt),
-      )
+      latestContextRef.current.contextKey !== attempt.contextKey
     ) {
       return false;
     }
@@ -569,7 +563,10 @@ export function ConnectComputerPage({
     attempt: EnrollmentAttempt,
   ): Promise<boolean> {
     let verificationInconclusive = false;
-    const record = getSessionVerificationRecord(queryClient);
+    const tracker = getSessionVerificationTracker(
+      queryClient,
+      sessionQueryOptions.queryKey,
+    );
     while (true) {
       if (
         !mountedRef.current ||
@@ -589,34 +586,16 @@ export function ConnectComputerPage({
         );
       }
       if (!query.promise) return false;
-      const completedBefore = record.completedFetchGen;
+      const completedBefore = tracker.completedFetchGen;
       try {
         await query.promise;
-        const afterState = queryClient.getQueryState(
-          sessionQueryOptions.queryKey,
-        );
-        // Require a real non-manual fetch success matching a valid session
-        // (not merely a manual setQueryData write followed by cancellation).
-        const fetchActuallySucceeded =
-          record.completedFetchGen > completedBefore &&
-          afterState?.status === "success";
-        verificationInconclusive = !fetchActuallySucceeded;
-        if (verificationInconclusive) {
-          record.quarantinedKeys.add(sessionIdentityKey(attempt));
-          record.lastNetworkVerifiedKey = null;
-          if (mountedRef.current) {
-            setSessionCacheEpoch((epoch) => epoch + 1);
-          }
-        }
+        // Require a real non-manual fetch success that positively verified the
+        // live query instance (never manual setQueryData + cancellation).
+        verificationInconclusive =
+          tracker.completedFetchGen <= completedBefore ||
+          readLiveSettledSession() === null;
       } catch {
-        // Cancelled or failed verification; never trust reverted cached success
-        // unless a subsequent matching real fetch succeeds.
         verificationInconclusive = true;
-        record.quarantinedKeys.add(sessionIdentityKey(attempt));
-        record.lastNetworkVerifiedKey = null;
-        if (mountedRef.current) {
-          setSessionCacheEpoch((epoch) => epoch + 1);
-        }
       }
     }
   }

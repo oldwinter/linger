@@ -1546,7 +1546,122 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
         expect(onPublishedP21).toHaveBeenCalledTimes(1);
         cleanup();
 
-        // 5. R6 P1-3: Switching tenant OR unmounting while file.arrayBuffer() fingerprinting is pending
+        // 4b. R7 P3-2: Once replacement ZIP Y truly publishes (2xx) with partial binding failure,
+        // superseded ZIP X's retry record MUST be cleared so switching back to X publishes fresh
+        // rather than reusing superseded X or skipping rebound agents.
+        {
+          const runtimeP32 = createTestTeamHubRuntime();
+          const queryClientP32 = new QueryClient({
+            defaultOptions: { queries: { retry: false } },
+          });
+          const p32Posts: string[] = [];
+          const p32Puts: string[] = [];
+          const onCloseP32 = vi.fn();
+          let p32FailBeta = true;
+          let p32Seq = 0;
+          runtimeP32.server
+            .on("POST", CATALOG_ROUTE, ({ request }) => {
+              p32Seq += 1;
+              p32Posts.push(request.headers.get("Idempotency-Key") ?? "");
+              return {
+                ...BASE_MANIFEST,
+                manifest_version: `5.0.${p32Seq}`,
+                package_name: "qa-skill",
+                skill_id: "skill-shared-id",
+              };
+            })
+            .on("GET", BINDINGS_ROUTE, () => ({
+              binding_version: 6,
+              items: [],
+            }))
+            .on("PUT", BINDING_PUT_ROUTE, ({ params }) => {
+              p32Puts.push(params.agentId ?? "");
+              if (params.agentId === "agent-b" && p32FailBeta) {
+                return teamHubErrorResponse(503, "UNAVAILABLE", "Beta busy");
+              }
+              return {
+                id: `binding-${params.agentId}-${p32Seq}`,
+                skill: {
+                  ...BASE_MANIFEST,
+                  manifest_version: `5.0.${p32Seq}`,
+                  skill_id: "skill-shared-id",
+                },
+              };
+            });
+
+          render(
+            <StrictMode>
+              <QueryClientProvider client={queryClientP32}>
+                <TeamHubRuntimeProvider runtime={runtimeP32}>
+                  <SkillUploadDialog
+                    agents={[
+                      makeAgent("agent-a", "Alpha"),
+                      makeAgent("agent-b", "Beta"),
+                    ]}
+                    initialMode="upload"
+                    onClose={onCloseP32}
+                    onManifestPublished={vi.fn()}
+                    tenantId="tenant-qa"
+                  />
+                </TeamHubRuntimeProvider>
+              </QueryClientProvider>
+            </StrictMode>,
+          );
+          const inputP32 = document.body.querySelector(
+            'input[type="file"]',
+          ) as HTMLInputElement;
+          fireEvent.click(screen.getByLabelText("Alpha"));
+          fireEvent.click(screen.getByLabelText("Beta"));
+
+          // Upload ZIP X -> 2xx manifest, Alpha binds, Beta fails.
+          fireEvent.change(inputP32, {
+            target: {
+              files: [await makeZipFile("zip-x-v1", 1_700_000_050_000)],
+            },
+          });
+          fireEvent.click(
+            screen.getByRole("button", { name: "Upload & Bind" }),
+          );
+          expect(await screen.findByRole("status")).toHaveTextContent("Beta");
+          expect(p32Posts).toHaveLength(1);
+
+          // Upload replacement ZIP Y -> 2xx manifest succeeds (Beta still fails) -> supersedes & clears ZIP X!
+          fireEvent.change(inputP32, {
+            target: {
+              files: [await makeZipFile("zip-y-v2", 1_700_000_060_000)],
+            },
+          });
+          fireEvent.click(
+            screen.getByRole("button", { name: "Upload & Bind" }),
+          );
+          await waitFor(() => expect(p32Posts).toHaveLength(2));
+          expect(await screen.findByRole("status")).toHaveTextContent("Beta");
+
+          // Switching back to byte-identical ZIP X now publishes fresh (3rd POST) and binds BOTH Alpha & Beta.
+          p32FailBeta = false;
+          fireEvent.change(inputP32, {
+            target: {
+              files: [await makeZipFile("zip-x-v1", 1_700_000_070_000)],
+            },
+          });
+          fireEvent.click(
+            screen.getByRole("button", { name: "Upload & Bind" }),
+          );
+          await waitFor(() => expect(onCloseP32).toHaveBeenCalledTimes(1));
+          expect(p32Posts).toHaveLength(3);
+          expect(p32Puts).toEqual([
+            "agent-a",
+            "agent-b",
+            "agent-a",
+            "agent-b",
+            "agent-a",
+            "agent-b",
+          ]);
+          cleanup();
+        }
+
+        // 5. R6/R7 P1-3 + P3-1: Switching tenant OR unmounting while file.arrayBuffer() fingerprinting is
+        // suspended (proven via explicit enteredArrayBuffer signal, with synchronous useLayoutEffect cleanup)
         // MUST abort immediately before ANY Manifest POST or Binding PUT fires against the old tenant.
         for (const abortMode of ["switch-tenant", "unmount"] as const) {
           const runtimeP13 = createTestTeamHubRuntime();
@@ -1576,13 +1691,17 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
           const zipBytes = await (
             await makeZipFile("pending-fp", 1_700_000_040_000)
           ).arrayBuffer();
+          const enteredArrayBuffer = deferred<void>();
           const pendingBuffer = deferred<ArrayBuffer>();
           const slowFile = new File([zipBytes], "qa-skill.zip", {
             type: "application/zip",
           });
           Object.defineProperty(slowFile, "arrayBuffer", {
             configurable: true,
-            value: () => pendingBuffer.promise,
+            value: () => {
+              enteredArrayBuffer.resolve();
+              return pendingBuffer.promise;
+            },
           });
 
           const renderP13 = (tenantId: string) => (
@@ -1610,7 +1729,7 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
           fireEvent.click(
             screen.getByRole("button", { name: "Upload & Bind" }),
           );
-          await waitFor(() => expect(queryClientP13.isMutating()).toBe(1));
+          await enteredArrayBuffer.promise;
 
           if (abortMode === "switch-tenant") {
             mountedP13.rerender(renderP13("tenant-new"));

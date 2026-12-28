@@ -27,7 +27,10 @@ import {
   deleteRoomDocumentLocalCopies,
   registerOpenDocumentSession,
 } from "@/features/rooms/documents/room-document-local-copies";
-import { teamHubSessionQueryKey } from "@/features/rooms/room-queries";
+import {
+  teamHubSessionQueryKey,
+  teamHubSessionQueryOptions,
+} from "@/features/rooms/room-queries";
 import {
   getLogoutConfirmationSnapshot,
   useLogout,
@@ -773,6 +776,31 @@ describe("ConnectComputerPage", () => {
     // Account A hits INVALID_ENROLLMENT; switching to Account B clears confirmation and allows enrollment.
     {
       const runtime = createTestTeamHubRuntime();
+      let currentSessionAccount: "a" | "b" = "a";
+      runtime.server.on("GET", "/v0/session", () =>
+        currentSessionAccount === "a"
+          ? {
+              account_id: runtime.seed.identity.account.id,
+              created_at: "2026-10-15T00:00:00Z",
+              expires_at: "2026-10-16T00:00:00Z",
+              id: "session-a",
+              identity: runtime.seed.identity,
+            }
+          : {
+              account_id: "account-b",
+              created_at: "2026-10-15T00:00:00Z",
+              expires_at: "2026-10-16T00:00:00Z",
+              id: "session-b",
+              identity: {
+                ...structuredClone(runtime.seed.identity),
+                account: {
+                  ...structuredClone(runtime.seed.identity.account),
+                  email: "account-b@example.com",
+                  id: "account-b",
+                },
+              },
+            },
+      );
       let failFirst = true;
       const createEnrollment = serveEnrollment(runtime, () => {
         if (failFirst) {
@@ -813,21 +841,9 @@ describe("ConnectComputerPage", () => {
       ).toBeVisible();
       expect(reconnectButton).toBeDisabled();
 
-      act(() => {
-        queryClient.setQueryData(teamHubSessionQueryKey, {
-          account_id: "account-b",
-          created_at: "2026-10-15T00:00:00Z",
-          expires_at: "2026-10-16T00:00:00Z",
-          id: "session-b",
-          identity: {
-            ...structuredClone(runtime.seed.identity),
-            account: {
-              ...structuredClone(runtime.seed.identity.account),
-              email: "account-b@example.com",
-              id: "account-b",
-            },
-          },
-        });
+      currentSessionAccount = "b";
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: teamHubSessionQueryKey });
       });
 
       expect(await screen.findByText("account-b@example.com")).toBeVisible();
@@ -1784,9 +1800,196 @@ describe("ConnectComputerPage", () => {
       cleanup();
     }
 
-    // P2-1: swapping or removing session synchronously right after clicking Connect (before mutationFn runs) sends 0 POSTs.
+    // R7 P1-1: Confirmed s1 -> manual setQueryData(s9) -> refetch fails -> manual setQueryData(s1) -> click Connect:
+    // MUST stay blocked (0 POST, 0 publish, 0 redirect) because positive verification is required.
     {
       const runtime = createTestTeamHubRuntime();
+      let sessionMode: "s1" | "fail" = "s1";
+      runtime.server.on("GET", "/v0/session", () =>
+        sessionMode === "fail"
+          ? teamHubErrorResponse(503, "UNAVAILABLE", "Session check failed")
+          : {
+              account_id: runtime.seed.identity.account.id,
+              created_at: "2026-10-15T00:00:00Z",
+              expires_at: "2026-10-16T00:00:00Z",
+              id: "s1",
+              identity: runtime.seed.identity,
+            },
+      );
+      const createEnrollment = serveEnrollment(runtime, () => ({
+        authorization_code: "q".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-r7-p1-1",
+        expires_at: "2026-07-30T12:00:00Z",
+      }));
+      const publishSpy = vi.spyOn(
+        enrollmentEvents,
+        "publishLocalComputerEnrollment",
+      );
+      const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      try {
+        renderStrictPage(
+          runtime,
+          navigateToCallback,
+          validConnectPath(),
+          false,
+          queryClient,
+        );
+        const connectButton = await screen.findByRole("button", {
+          name: "Connect computer",
+        });
+        await waitFor(() => expect(connectButton).toBeEnabled());
+        const savedS1 = queryClient.getQueryData(teamHubSessionQueryKey);
+
+        // Manually write s9, fail a refetch, then manually restore s1.
+        act(() => {
+          queryClient.setQueryData(teamHubSessionQueryKey, {
+            account_id: runtime.seed.identity.account.id,
+            created_at: "2026-10-15T00:00:00Z",
+            expires_at: "2026-10-16T00:00:00Z",
+            id: "s9",
+            identity: runtime.seed.identity,
+          });
+        });
+        sessionMode = "fail";
+        await act(async () => {
+          await queryClient.refetchQueries({
+            queryKey: teamHubSessionQueryKey,
+          });
+        });
+        act(() => {
+          queryClient.setQueryData(teamHubSessionQueryKey, savedS1);
+        });
+
+        expect(connectButton).toBeDisabled();
+        expect(screen.getByRole("alert")).toBeVisible();
+        fireEvent.click(connectButton);
+        await flushPending(queryClient);
+        expect(createEnrollment).not.toHaveBeenCalled();
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(navigateToCallback).not.toHaveBeenCalled();
+
+        // Clicking Try again with a real s1 response restores positive verification.
+        sessionMode = "s1";
+        fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+        await waitFor(() => expect(connectButton).toBeEnabled());
+        fireEvent.click(connectButton);
+        await waitFor(() => expect(createEnrollment).toHaveBeenCalledTimes(1));
+        await waitFor(() => expect(navigateToCallback).toHaveBeenCalledOnce());
+        expect(publishSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        publishSpy.mockRestore();
+      }
+      cleanup();
+    }
+
+    // R7 P1-2: Unmounted QueryClient-lifetime tracking:
+    // (a) Unmount -> real network returns s9 while unmounted -> manual setQueryData(s1) -> remount: MUST block s1 (0 POST/publish/redirect).
+    // (b) Unmount while unverified -> real network returns s1 while unmounted -> remount: automatically unblocked and usable!
+    {
+      const runtime = createTestTeamHubRuntime();
+      let serverSessionId: "s1" | "s9" = "s1";
+      runtime.server.on("GET", "/v0/session", () => ({
+        account_id: runtime.seed.identity.account.id,
+        created_at: "2026-10-15T00:00:00Z",
+        expires_at: "2026-10-16T00:00:00Z",
+        id: serverSessionId,
+        identity: runtime.seed.identity,
+      }));
+      const createEnrollment = serveEnrollment(runtime, () => ({
+        authorization_code: "r".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-r7-p1-2",
+        expires_at: "2026-07-30T12:00:00Z",
+      }));
+      const publishSpy = vi.spyOn(
+        enrollmentEvents,
+        "publishLocalComputerEnrollment",
+      );
+      const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+      });
+      try {
+        const mount1 = renderStrictPage(
+          runtime,
+          navigateToCallback,
+          validConnectPath(),
+          false,
+          queryClient,
+        );
+        const connect1 = await screen.findByRole("button", {
+          name: "Connect computer",
+        });
+        await waitFor(() => expect(connect1).toBeEnabled());
+        const savedS1 = queryClient.getQueryData(teamHubSessionQueryKey);
+
+        // (a) Unmount -> real s9 fetch while unmounted -> manual setQueryData(s1) -> remount against fresh cache.
+        mount1.unmount();
+        serverSessionId = "s9";
+        await queryClient.refetchQueries({ queryKey: teamHubSessionQueryKey });
+        queryClient.setQueryData(teamHubSessionQueryKey, savedS1);
+
+        const mount2 = renderStrictPage(
+          runtime,
+          navigateToCallback,
+          validConnectPath(),
+          false,
+          queryClient,
+        );
+        const connect2 = await screen.findByRole("button", {
+          name: "Connect computer",
+        });
+        expect(connect2).toBeDisabled();
+        expect(screen.getByRole("alert")).toBeVisible();
+        fireEvent.click(connect2);
+        await flushPending(queryClient);
+        expect(createEnrollment).not.toHaveBeenCalled();
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(navigateToCallback).not.toHaveBeenCalled();
+
+        // (b) Unmount while unverified -> real s1 recovery fetch completes while unmounted -> remount is automatically unblocked!
+        mount2.unmount();
+        serverSessionId = "s1";
+        await queryClient.refetchQueries({ queryKey: teamHubSessionQueryKey });
+
+        const mount3 = renderStrictPage(
+          runtime,
+          navigateToCallback,
+          validConnectPath(),
+          false,
+          queryClient,
+        );
+        const connect3 = await screen.findByRole("button", {
+          name: "Connect computer",
+        });
+        await waitFor(() => expect(connect3).toBeEnabled());
+        expect(screen.queryByRole("alert")).toBeNull();
+        fireEvent.click(connect3);
+        await waitFor(() => expect(createEnrollment).toHaveBeenCalledTimes(1));
+        await waitFor(() => expect(navigateToCallback).toHaveBeenCalledOnce());
+        expect(publishSpy).toHaveBeenCalledTimes(1);
+        mount3.unmount();
+      } finally {
+        publishSpy.mockRestore();
+      }
+      cleanup();
+    }
+
+    // P2-1: swapping session synchronously right after clicking Connect (before mutationFn runs) sends 0 POSTs.
+    {
+      const runtime = createTestTeamHubRuntime();
+      let serverSessionId: "s1" | "s9" = "s1";
+      runtime.server.on("GET", "/v0/session", () => ({
+        account_id: runtime.seed.identity.account.id,
+        created_at: "2026-10-15T00:00:00Z",
+        expires_at: "2026-10-16T00:00:00Z",
+        id: serverSessionId,
+        identity: runtime.seed.identity,
+      }));
       const createEnrollment = serveEnrollment(runtime, () => ({
         authorization_code: "e".repeat(43),
         computer_id: "computer-1",
@@ -1824,9 +2027,12 @@ describe("ConnectComputerPage", () => {
       await flushPending(queryClient);
       expect(createEnrollment).not.toHaveBeenCalled();
       expect(navigateToCallback).not.toHaveBeenCalled();
-      expect(screen.queryByRole("alert")).toBeNull();
 
-      // Lock was released cleanly -> next click under live s9 succeeds.
+      // Lock was released cleanly -> after real network verification of s9, next click succeeds.
+      serverSessionId = "s9";
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: teamHubSessionQueryKey });
+      });
       await waitFor(() => expect(connectButton).toBeEnabled());
       fireEvent.click(connectButton);
       await waitFor(() => expect(createEnrollment).toHaveBeenCalledTimes(1));
@@ -1837,6 +2043,21 @@ describe("ConnectComputerPage", () => {
     // P2-2: idle removeQueries clears stale email, disables Connect, shows alert + Try again, rebinds s9 with live observer, and leaves 0 observers on unmount.
     {
       const runtime = createTestTeamHubRuntime();
+      let serverEmail = runtime.seed.identity.account.email;
+      let serverSessionId = "s1";
+      runtime.server.on("GET", "/v0/session", () => ({
+        account_id: runtime.seed.identity.account.id,
+        created_at: "2026-10-15T00:00:00Z",
+        expires_at: "2026-10-16T00:00:00Z",
+        id: serverSessionId,
+        identity: {
+          ...runtime.seed.identity,
+          account: {
+            ...runtime.seed.identity.account,
+            email: serverEmail,
+          },
+        },
+      }));
       const createEnrollment = serveEnrollment(runtime, () => ({
         authorization_code: "f".repeat(43),
         computer_id: "computer-1",
@@ -1876,21 +2097,13 @@ describe("ConnectComputerPage", () => {
       fireEvent.click(connectButton);
       expect(createEnrollment).not.toHaveBeenCalled();
 
-      // Replacing with s9 rebinds live observer and surfaces s9 identity.
-      act(() => {
-        queryClient.setQueryData(teamHubSessionQueryKey, {
-          account_id: runtime.seed.identity.account.id,
-          created_at: "2026-10-15T00:00:00Z",
-          expires_at: "2026-10-16T00:00:00Z",
-          id: "s9",
-          identity: {
-            ...runtime.seed.identity,
-            account: {
-              ...runtime.seed.identity.account,
-              email: "rebound-s9@example.com",
-            },
-          },
-        });
+      // Re-fetching real replacement s9 rebinds live observer and surfaces verified s9 identity.
+      serverSessionId = "s9";
+      serverEmail = "rebound-s9@example.com";
+      await act(async () => {
+        await queryClient.fetchQuery(
+          teamHubSessionQueryOptions(runtime.client),
+        );
       });
       expect(await screen.findByText(/Signed in as/)).toHaveTextContent(
         "rebound-s9@example.com",
@@ -1909,6 +2122,21 @@ describe("ConnectComputerPage", () => {
     // P2-1 (R4): delayed 300s GC of evicted s1 query MUST NOT disrupt healthy replacement s9.
     {
       const runtime = createTestTeamHubRuntime();
+      let serverSessionId = "s1";
+      let serverEmail = runtime.seed.identity.account.email;
+      runtime.server.on("GET", "/v0/session", () => ({
+        account_id: runtime.seed.identity.account.id,
+        created_at: "2026-10-15T00:00:00Z",
+        expires_at: "2026-10-16T00:00:00Z",
+        id: serverSessionId,
+        identity: {
+          ...runtime.seed.identity,
+          account: {
+            ...runtime.seed.identity.account,
+            email: serverEmail,
+          },
+        },
+      }));
       const queryClient = new QueryClient({
         defaultOptions: { queries: { gcTime: 300_000, retry: false } },
       });
@@ -1926,21 +2154,13 @@ describe("ConnectComputerPage", () => {
 
       vi.useFakeTimers();
       try {
-        act(() => {
+        serverSessionId = "s9";
+        serverEmail = "healthy-s9@example.com";
+        await act(async () => {
           queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
-          queryClient.setQueryData(teamHubSessionQueryKey, {
-            account_id: runtime.seed.identity.account.id,
-            created_at: "2026-10-15T00:00:00Z",
-            expires_at: "2026-10-16T00:00:00Z",
-            id: "s9",
-            identity: {
-              ...runtime.seed.identity,
-              account: {
-                ...runtime.seed.identity.account,
-                email: "healthy-s9@example.com",
-              },
-            },
-          });
+          await queryClient.fetchQuery(
+            teamHubSessionQueryOptions(runtime.client),
+          );
         });
         expect(screen.getByText(/Signed in as/)).toHaveTextContent(
           "healthy-s9@example.com",
@@ -2093,7 +2313,6 @@ describe("ConnectComputerPage", () => {
       ).toBeVisible();
 
       // P2-2: if live session cache is removed right before clicking Replace, callback is blocked synchronously.
-      const savedSession = queryClient.getQueryData(teamHubSessionQueryKey);
       act(() => {
         queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
         fireEvent.click(
@@ -2101,8 +2320,10 @@ describe("ConnectComputerPage", () => {
         );
       });
       expect(navigateToCallback).not.toHaveBeenCalled();
-      act(() => {
-        queryClient.setQueryData(teamHubSessionQueryKey, savedSession);
+      await act(async () => {
+        await queryClient.fetchQuery(
+          teamHubSessionQueryOptions(runtime.client),
+        );
       });
 
       // Navigate A -> B -> A: stale replacement prompt MUST be cleared and reconnect re-enabled.
