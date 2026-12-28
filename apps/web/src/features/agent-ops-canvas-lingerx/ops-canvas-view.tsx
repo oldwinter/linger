@@ -129,6 +129,7 @@ import type {
   OpsCanvasPendingWire,
   OpsCanvasProjectZone,
   OpsCanvasProjectedNode,
+  OpsCanvasSnapshotResponse,
   OpsCanvasStageSize,
   OpsCanvasViewport,
   OpsCanvasZoneMemberKind,
@@ -664,6 +665,7 @@ function OpsCanvasWorkspace({
   const activeTenantRef = useRef(tenantId);
   const isDraggingRef = useRef(false);
   const pendingRemoteSyncRef = useRef(false);
+  const lastSyncedSnapshotRef = useRef<OpsCanvasSnapshotResponse | null>(null);
   const initializedLayoutRef = useRef(false);
   const redLightIndexRef = useRef(0);
   const groupSeqRef = useRef(0);
@@ -894,19 +896,38 @@ function OpsCanvasWorkspace({
     [projectedNodes],
   );
 
-  // Sync layout from remote snapshot when not actively dragging.
-  // Reads stageSize via ref so window resize or sidebar collapse never overwrites local layout.
-  const applyRemoteSnapshotLayout = useCallback(
-    (forceInit: boolean) => {
-      if (!snapshot) return;
+  const computeRemoteSnapshotLayout = useCallback(
+    (forceInit: boolean, sourceSnapshot?: OpsCanvasSnapshotResponse) => {
+      const targetSnapshot = sourceSnapshot ?? snapshot;
+      if (!targetSnapshot) return null;
+      const targetNodes = Array.isArray(targetSnapshot.nodes)
+        ? targetSnapshot.nodes.filter((item): item is OpsCanvasNode =>
+            Boolean(
+              item && typeof item === "object" && typeof item.id === "string",
+            ),
+          )
+        : [];
+      const targetEdges = Array.isArray(targetSnapshot.edges)
+        ? targetSnapshot.edges.filter((item) =>
+            Boolean(
+              item && typeof item === "object" && typeof item.id === "string",
+            ),
+          )
+        : [];
+      const targetConflicts = Array.isArray(targetSnapshot.conflicts)
+        ? targetSnapshot.conflicts.filter((item) =>
+            Boolean(item && typeof item === "object"),
+          )
+        : [];
+      const targetZones = safeActiveZones(targetSnapshot.zones);
       const nextLens = forceInit
-        ? normalizeLens(snapshot.layout?.viewMode)
+        ? normalizeLens(targetSnapshot.layout?.viewMode)
         : lensRef.current;
       const merged = mergeNodeGeometries(
-        nodes,
-        edges,
-        conflicts,
-        snapshot.layout?.nodes,
+        targetNodes,
+        targetEdges,
+        targetConflicts,
+        targetSnapshot.layout?.nodes,
         nextLens,
       );
       if (pendingDragCoordsRef.current.size > 0) {
@@ -917,12 +938,8 @@ function OpsCanvasWorkspace({
           }
         }
       }
-      if (forceInit || !areNodeGeometriesEqual(geometriesRef.current, merged)) {
-        geometriesRef.current = merged;
-        setGeometries(merged);
-      }
-      const safeGroups = Array.isArray(snapshot.layout?.groups)
-        ? snapshot.layout.groups
+      const safeGroups = Array.isArray(targetSnapshot.layout?.groups)
+        ? targetSnapshot.layout.groups
             .filter((group): group is OpsCanvasGroupGeometry =>
               Boolean(
                 group &&
@@ -936,8 +953,8 @@ function OpsCanvasWorkspace({
             }))
         : [];
       const nextViewportForReconcile = forceInit
-        ? snapshot.layout?.viewport
-          ? clampViewportForUi(snapshot.layout.viewport)
+        ? targetSnapshot.layout?.viewport
+          ? clampViewportForUi(targetSnapshot.layout.viewport)
           : merged.size > 0
             ? computeFitViewport(
                 [...merged.values()],
@@ -948,13 +965,52 @@ function OpsCanvasWorkspace({
         : viewportRef.current;
 
       const reconciledGroups = reconcileZoneCanvasFrames(
-        activeZones,
-        nodes,
+        targetZones,
+        targetNodes,
         safeGroups,
         merged,
         nextViewportForReconcile,
         stageSizeRef.current,
       );
+      return { merged, nextLens, reconciledGroups, snapshot: targetSnapshot };
+    },
+    [snapshot],
+  );
+
+  const consumePendingRemoteLayout = useCallback(() => {
+    const cachedSnapshot = !readOnly
+      ? queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+          opsCanvasSnapshotQueryKey(tenantId),
+        )
+      : undefined;
+    const latestSnapshot = cachedSnapshot ?? snapshot;
+    const hasNewerSnapshot =
+      Boolean(latestSnapshot) &&
+      latestSnapshot !== lastSyncedSnapshotRef.current;
+    if (!pendingRemoteSyncRef.current && !hasNewerSnapshot) {
+      return null;
+    }
+    pendingRemoteSyncRef.current = false;
+    if (!latestSnapshot) return null;
+    const computed = computeRemoteSnapshotLayout(false, latestSnapshot);
+    if (computed) {
+      lastSyncedSnapshotRef.current = latestSnapshot;
+    }
+    return computed;
+  }, [computeRemoteSnapshotLayout, queryClient, readOnly, snapshot, tenantId]);
+
+  // Sync layout from remote snapshot when not actively dragging.
+  // Reads stageSize via ref so window resize or sidebar collapse never overwrites local layout.
+  const applyRemoteSnapshotLayout = useCallback(
+    (forceInit: boolean) => {
+      const computed = computeRemoteSnapshotLayout(forceInit);
+      if (!computed || !snapshot) return;
+      lastSyncedSnapshotRef.current = snapshot;
+      const { merged, nextLens, reconciledGroups } = computed;
+      if (forceInit || !areNodeGeometriesEqual(geometriesRef.current, merged)) {
+        geometriesRef.current = merged;
+        setGeometries(merged);
+      }
       if (
         forceInit ||
         !areGroupGeometriesEqual(groupsRef.current, reconciledGroups)
@@ -973,11 +1029,12 @@ function OpsCanvasWorkspace({
         }
       }
     },
-    [activeZones, conflicts, edges, nodes, snapshot],
+    [computeRemoteSnapshotLayout, snapshot],
   );
 
   useEffect(() => {
     if (!snapshot) return;
+    if (snapshot === lastSyncedSnapshotRef.current) return;
     if (isDraggingRef.current) {
       pendingRemoteSyncRef.current = true;
       return;
@@ -1060,13 +1117,9 @@ function OpsCanvasWorkspace({
   const handleDragStateChange = useCallback(
     (dragging: boolean, committed = false) => {
       isDraggingRef.current = dragging;
-      if (!dragging && pendingRemoteSyncRef.current) {
+      if (!dragging && pendingRemoteSyncRef.current && !committed) {
         pendingRemoteSyncRef.current = false;
-        // When a drag committed, let the PUT /layout mutation own reconciliation
-        // instead of snapping the freshly moved node back to a stale SSE snapshot.
-        if (!committed) {
-          applyRemoteSnapshotLayout(false);
-        }
+        applyRemoteSnapshotLayout(false);
       }
     },
     [applyRemoteSnapshotLayout],
@@ -1085,15 +1138,41 @@ function OpsCanvasWorkspace({
     (
       nodeId: string,
       previousGeometry?: { readonly x: number; readonly y: number },
+      renderedCardMetrics?: {
+        readonly width: number;
+        readonly height: number;
+      },
     ) => {
+      // If a newer SSE snapshot arrived while dragging, rebase onto it while
+      // preserving the dragged node's exact dropped position.
+      const remote = consumePendingRemoteLayout();
+      if (remote) {
+        const dropped = geometriesRef.current.get(nodeId);
+        const rebasedGeoms = new Map(remote.merged);
+        if (dropped) {
+          const remoteNode = rebasedGeoms.get(nodeId);
+          rebasedGeoms.set(nodeId, {
+            ...(remoteNode ?? dropped),
+            x: dropped.x,
+            y: dropped.y,
+          });
+        }
+        geometriesRef.current = rebasedGeoms;
+        setGeometries(rebasedGeoms);
+        groupsRef.current = remote.reconciledGroups;
+        setGroups(remote.reconciledGroups);
+      }
+
       const latestGeom = geometriesRef.current.get(nodeId);
-      const compact = isCompactZoom(viewportRef.current.zoom);
-      const cardW = compact
-        ? OPS_CANVAS_COMPACT_WIDTH
-        : OPS_CANVAS_DETAIL_WIDTH;
-      const cardH = compact
-        ? OPS_CANVAS_COMPACT_HEIGHT
-        : OPS_CANVAS_DETAIL_HEIGHT;
+      const compactFallback = isCompactZoom(viewportRef.current.zoom);
+      const cardW =
+        renderedCardMetrics?.width ??
+        (compactFallback ? OPS_CANVAS_COMPACT_WIDTH : OPS_CANVAS_DETAIL_WIDTH);
+      const cardH =
+        renderedCardMetrics?.height ??
+        (compactFallback
+          ? OPS_CANVAS_COMPACT_HEIGHT
+          : OPS_CANVAS_DETAIL_HEIGHT);
 
       let nextGroups = groupsRef.current;
       if (latestGeom && groupsRef.current.length > 0) {
@@ -1295,6 +1374,7 @@ function OpsCanvasWorkspace({
       activeZones,
       activeZonesById,
       addZoneMemberMutation,
+      consumePendingRemoteLayout,
       persistLayout,
       projectedById,
       readOnly,
@@ -1321,29 +1401,71 @@ function OpsCanvasWorkspace({
       groupsRef.current = nextGroups;
       setGroups(nextGroups);
       if (memberPositions.size > 0) {
-        setGeometries((current) => {
-          const next = new Map(current);
-          for (const [memberId, pos] of memberPositions.entries()) {
-            const existing = next.get(memberId);
-            if (existing) {
-              next.set(memberId, { ...existing, x: pos.x, y: pos.y });
-            }
+        const nextGeoms = new Map(geometriesRef.current);
+        for (const [memberId, pos] of memberPositions.entries()) {
+          const existing = nextGeoms.get(memberId);
+          if (existing) {
+            nextGeoms.set(memberId, { ...existing, x: pos.x, y: pos.y });
           }
-          return next;
-        });
+        }
+        geometriesRef.current = nextGeoms;
+        setGeometries(nextGeoms);
       }
     },
     [],
   );
 
-  const handleMoveGroupEnd = useCallback(() => {
-    persistLayout(
-      geometriesRef.current,
-      groupsRef.current,
-      viewportRef.current,
-      lensRef.current,
-    );
-  }, [persistLayout]);
+  const handleMoveGroupEnd = useCallback(
+    (
+      groupId: string,
+      committedMove?: {
+        readonly x: number;
+        readonly y: number;
+        readonly memberPositions: ReadonlyMap<
+          string,
+          { readonly x: number; readonly y: number }
+        >;
+      },
+    ) => {
+      const remote = consumePendingRemoteLayout();
+      if (remote) {
+        const localGroup = groupsRef.current.find((g) => g.id === groupId);
+        const targetX = committedMove?.x ?? localGroup?.x;
+        const targetY = committedMove?.y ?? localGroup?.y;
+        const rebasedGroups =
+          targetX !== undefined && targetY !== undefined
+            ? remote.reconciledGroups.map((group) =>
+                group.id === groupId
+                  ? { ...group, x: targetX, y: targetY }
+                  : group,
+              )
+            : remote.reconciledGroups;
+        const rebasedGeoms = new Map(remote.merged);
+        if (committedMove) {
+          for (const [
+            memberId,
+            pos,
+          ] of committedMove.memberPositions.entries()) {
+            const existing = rebasedGeoms.get(memberId);
+            if (existing) {
+              rebasedGeoms.set(memberId, { ...existing, x: pos.x, y: pos.y });
+            }
+          }
+        }
+        geometriesRef.current = rebasedGeoms;
+        setGeometries(rebasedGeoms);
+        groupsRef.current = rebasedGroups;
+        setGroups(rebasedGroups);
+      }
+      persistLayout(
+        geometriesRef.current,
+        groupsRef.current,
+        viewportRef.current,
+        lensRef.current,
+      );
+    },
+    [consumePendingRemoteLayout, persistLayout],
+  );
 
   const handleResizeGroup = useCallback(
     (groupId: string, width: number, height: number) => {
@@ -1358,14 +1480,47 @@ function OpsCanvasWorkspace({
     [],
   );
 
-  const handleResizeGroupEnd = useCallback(() => {
-    persistLayout(
-      geometriesRef.current,
-      groupsRef.current,
-      viewportRef.current,
-      lensRef.current,
-    );
-  }, [persistLayout]);
+  const handleResizeGroupEnd = useCallback(
+    (
+      groupId: string,
+      committedSize?: { readonly width: number; readonly height: number },
+    ) => {
+      const remote = consumePendingRemoteLayout();
+      if (remote) {
+        const localGroup = groupsRef.current.find((g) => g.id === groupId);
+        const targetW = committedSize?.width ?? localGroup?.width;
+        const targetH = committedSize?.height ?? localGroup?.height;
+        const rebasedGroups =
+          targetW !== undefined && targetH !== undefined
+            ? remote.reconciledGroups.map((group) =>
+                group.id === groupId
+                  ? { ...group, height: targetH, width: targetW }
+                  : group,
+              )
+            : remote.reconciledGroups;
+        geometriesRef.current = remote.merged;
+        setGeometries(remote.merged);
+        groupsRef.current = rebasedGroups;
+        setGroups(rebasedGroups);
+      }
+      persistLayout(
+        geometriesRef.current,
+        groupsRef.current,
+        viewportRef.current,
+        lensRef.current,
+      );
+    },
+    [consumePendingRemoteLayout, persistLayout],
+  );
+
+  const handleKeyboardResizeGroup = useCallback(
+    (groupId: string, width: number, height: number) => {
+      if (readOnly) return;
+      handleResizeGroup(groupId, width, height);
+      handleResizeGroupEnd(groupId, { height, width });
+    },
+    [handleResizeGroup, handleResizeGroupEnd, readOnly],
+  );
 
   const handleCreateGroup = useCallback(() => {
     if (readOnly) return;
@@ -2496,7 +2651,12 @@ function OpsCanvasWorkspace({
       return;
     }
 
-    if (isEditableTarget) {
+    if (
+      event.defaultPrevented ||
+      isEditableTarget ||
+      (event.target instanceof Element &&
+        Boolean(event.target.closest("[data-ops-group-resize]")))
+    ) {
       return;
     }
 
@@ -2812,6 +2972,7 @@ function OpsCanvasWorkspace({
             onDeleteEmptyGroup={handleDeleteEmptyGroup}
             onDragStateChange={handleDragStateChange}
             onInspectNodeContext={handleInspectNodeContext}
+            onKeyboardResizeGroup={handleKeyboardResizeGroup}
             onMoveGroup={handleMoveGroup}
             onMoveGroupEnd={handleMoveGroupEnd}
             onMoveNode={handleMoveNode}

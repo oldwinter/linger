@@ -143,16 +143,14 @@ function curveIntersectsBounds(
   curve: ReturnType<typeof computeHandoffWireGeometry>,
   bounds: OpsCanvasWorldRect,
 ): boolean {
+  // Convex hull of all four cubic Bezier control points plus pill clearance
+  // guarantees strictly conservative culling even with high parallel lane counts.
   const pad = 120;
-  const minX = Math.min(curve.fromX, curve.toX, curve.midX) - pad;
-  const maxX = Math.max(curve.fromX, curve.toX, curve.midX) + pad;
-  const minY = Math.min(curve.fromY, curve.toY, curve.midY) - pad;
-  const maxY = Math.max(curve.fromY, curve.toY, curve.midY) + pad;
   return (
-    minX <= bounds.maxX &&
-    maxX >= bounds.minX &&
-    minY <= bounds.maxY &&
-    maxY >= bounds.minY
+    curve.minX - pad <= bounds.maxX &&
+    curve.maxX + pad >= bounds.minX &&
+    curve.minY - pad <= bounds.maxY &&
+    curve.maxY + pad >= bounds.minY
   );
 }
 
@@ -202,6 +200,8 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
             isSelected ||
             fromNodeId === spotlightNodeId ||
             toNodeId === spotlightNodeId;
+          const isActionableApproval =
+            visualState === "awaiting_approval" && Boolean(pendingApprovalRun);
           const isDimmed = Boolean(spotlightNodeId) && !isSpotlightConnected;
           const sourceTitle = truncateCodePoints(
             projectedById.get(fromNodeId)?.title ?? wire.source.id,
@@ -228,13 +228,15 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
                 className={cn(
                   "absolute flex size-[18px] items-center justify-center rounded-full border shadow-sm transition-opacity duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                   isDimmed
-                    ? "pointer-events-none z-[5] opacity-25"
+                    ? isActionableApproval
+                      ? "pointer-events-auto z-[14] opacity-80"
+                      : "pointer-events-none z-[5] opacity-25"
                     : isSelected ||
                         (Boolean(spotlightNodeId) && isSpotlightConnected)
                       ? "pointer-events-auto z-[19] opacity-100"
                       : "pointer-events-auto z-[8] opacity-100",
                   visualStateCompactSurface(visualState),
-                  isSelected ? "ring-2 ring-ring" : undefined,
+                  isSelected ? "ring-2 ring-app-ink/25" : undefined,
                 )}
                 data-ops-wire-id={wire.wireId}
                 data-ops-wire-spotlight={
@@ -273,7 +275,7 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
               : visualState === "blocked" || visualState === "failed"
                 ? "border-(--app-status-danger-border) bg-app-surface"
                 : isSelected
-                  ? "border-app-border-interactive bg-app-surface ring-2 ring-ring"
+                  ? "border-app-ink/60 bg-app-surface ring-2 ring-app-ink/20"
                   : "border-border bg-app-surface";
 
           return (
@@ -281,7 +283,9 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
               className={cn(
                 "group absolute flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-2xs font-medium text-app-ink shadow-sm transition-[opacity,box-shadow] duration-150 hover:shadow-md motion-reduce:transition-none",
                 isDimmed
-                  ? "pointer-events-none z-[5] opacity-20"
+                  ? isActionableApproval
+                    ? "pointer-events-auto z-[14] opacity-80"
+                    : "pointer-events-none z-[5] opacity-20"
                   : isSelected ||
                       (Boolean(spotlightNodeId) && isSpotlightConnected)
                     ? "pointer-events-auto z-[19] opacity-100"
@@ -594,15 +598,23 @@ export const OpsCanvasHandoffWireLayer = memo(
                   }
                   data-ops-handoff-wire-state={visualState}
                   key={wire.wireId}
-                  opacity={isDimmed ? 0.16 : 1}
+                  opacity={
+                    isDimmed
+                      ? visualState === "awaiting_approval"
+                        ? 0.55
+                        : 0.16
+                      : 1
+                  }
                 >
-                  <path
-                    d={curve.d}
-                    fill="none"
-                    opacity={isSelected ? 0.36 : 0.2}
-                    stroke={stroke}
-                    strokeWidth={strokeWidth + 2}
-                  />
+                  {isSelected || visualState === "awaiting_approval" ? (
+                    <path
+                      d={curve.d}
+                      fill="none"
+                      opacity={isSelected ? 0.36 : 0.2}
+                      stroke={stroke}
+                      strokeWidth={strokeWidth + 2}
+                    />
+                  ) : null}
                   <path
                     className={
                       shouldAnimate ? "ops-canvas-wire-flow" : undefined

@@ -616,6 +616,7 @@ export function prepareLayoutUpdatePayload(
     const trimmedMembers: string[] = [];
     const seenMembers = new Set<string>();
     for (const member of group.nodeIds ?? []) {
+      if (typeof member !== "string") continue;
       const m = member.trim();
       if (!m || seenMembers.has(m)) continue;
       seenMembers.add(m);

@@ -272,11 +272,23 @@ export function useLegacyOpsCanvasFallback(
   ]);
 }
 
+const latestLayoutWriteSeqByTenant = new Map<string, number>();
+
 export function useSaveOpsCanvasLayout(tenantId: string) {
   const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
 
-  return useMutation<OpsCanvasLayout, unknown, OpsCanvasLayoutUpdateRequest>({
+  return useMutation<
+    OpsCanvasLayout,
+    unknown,
+    OpsCanvasLayoutUpdateRequest,
+    { readonly seq: number; readonly tenantId: string }
+  >({
+    onMutate: () => {
+      const seq = (latestLayoutWriteSeqByTenant.get(tenantId) ?? 0) + 1;
+      latestLayoutWriteSeqByTenant.set(tenantId, seq);
+      return { seq, tenantId };
+    },
     mutationFn: async (body) => {
       if (!runtime) {
         throw new Error("TeamHub runtime is unavailable.");
@@ -288,7 +300,15 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
         }),
       );
     },
-    onSuccess: (layout) => {
+    onSuccess: (layout, _variables, context) => {
+      // Ignore stale out-of-order PUT responses so a slower older save never
+      // reverts a newer drag/resize layout already committed locally.
+      if (
+        context &&
+        latestLayoutWriteSeqByTenant.get(context.tenantId) !== context.seq
+      ) {
+        return;
+      }
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(tenantId),
         (current) => (current ? { ...current, layout } : current),

@@ -137,6 +137,36 @@ export function clampViewportForUi(
   };
 }
 
+/**
+ * Clamps a live gesture viewport without rounding fractional zoom steps away,
+ * so consecutive tiny pinch-to-zoom increments (e.g. `deltaY = -2` at 25%)
+ * accumulate smoothly instead of snapping back to the minimum floor.
+ */
+export function clampViewportLive(
+  viewport: Partial<OpsCanvasViewport> | null | undefined,
+): OpsCanvasViewport {
+  return {
+    x: clampFinite(
+      viewport?.x ?? OPS_CANVAS_DEFAULT_VIEWPORT.x,
+      OPS_CANVAS_COORD_MIN,
+      OPS_CANVAS_COORD_MAX,
+      0,
+    ),
+    y: clampFinite(
+      viewport?.y ?? OPS_CANVAS_DEFAULT_VIEWPORT.y,
+      OPS_CANVAS_COORD_MIN,
+      OPS_CANVAS_COORD_MAX,
+      0,
+    ),
+    zoom: clampFinite(
+      viewport?.zoom ?? OPS_CANVAS_DEFAULT_VIEWPORT.zoom,
+      OPS_CANVAS_UI_ZOOM_MIN,
+      OPS_CANVAS_UI_ZOOM_MAX,
+      1,
+    ),
+  };
+}
+
 export function clampViewportForApi(
   viewport: OpsCanvasViewport,
 ): OpsCanvasViewport {
@@ -246,7 +276,11 @@ export function screenToWorld(
   };
 }
 
-/** Zooms around a stage-local pointer anchor so the point under cursor stays pinned. */
+/**
+ * Zooms around a stage-local pointer anchor so the point under cursor stays pinned.
+ * Preserves full floating-point precision during consecutive micro-pinch events
+ * so fractional increments never round away at the 25% minimum zoom boundary.
+ */
 export function zoomViewportAroundPoint(
   viewport: OpsCanvasViewport,
   nextZoomRaw: number,
@@ -259,20 +293,18 @@ export function zoomViewportAroundPoint(
     OPS_CANVAS_UI_ZOOM_MAX,
     1,
   );
-  const nextZoom = roundCoord(
-    clampFinite(
-      nextZoomRaw,
-      OPS_CANVAS_UI_ZOOM_MIN,
-      OPS_CANVAS_UI_ZOOM_MAX,
-      currentZoom,
-    ),
+  const nextZoom = clampFinite(
+    nextZoomRaw,
+    OPS_CANVAS_UI_ZOOM_MIN,
+    OPS_CANVAS_UI_ZOOM_MAX,
+    currentZoom,
   );
-  if (nextZoom === currentZoom) {
+  if (Math.abs(nextZoom - currentZoom) < 1e-9) {
     return viewport;
   }
   const worldX = (anchorX - viewport.x) / currentZoom;
   const worldY = (anchorY - viewport.y) / currentZoom;
-  return clampViewportForUi({
+  return clampViewportLive({
     x: anchorX - worldX * nextZoom,
     y: anchorY - worldY * nextZoom,
     zoom: nextZoom,
@@ -373,6 +405,38 @@ export function geometryIntersectsWorldRect(
     geom.x + geom.width >= rect.minX &&
     geom.y <= rect.maxY &&
     geom.y + geom.height >= rect.minY
+  );
+}
+
+/**
+ * Conservative bounding-box intersection for a cubic Bezier curve between
+ * `(fromX, fromY)` and `(toX, toY)` with control handles extended along the
+ * dominant axis. Never culls a curve whose body crosses the visible viewport
+ * even when both endpoint cards lie off-screen.
+ */
+export function edgeCurveIntersectsWorldRect(
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  sameColumn: boolean,
+  rect: OpsCanvasWorldRect,
+): boolean {
+  const padX = sameColumn
+    ? 24
+    : Math.max(48, Math.abs(toX - fromX) * 0.45) + 16;
+  const padY = sameColumn
+    ? Math.max(40, Math.abs(toY - fromY) * 0.45) + 16
+    : 24;
+  const minX = Math.min(fromX, toX) - padX;
+  const maxX = Math.max(fromX, toX) + padX;
+  const minY = Math.min(fromY, toY) - padY;
+  const maxY = Math.max(fromY, toY) + padY;
+  return (
+    maxX >= rect.minX &&
+    minX <= rect.maxX &&
+    maxY >= rect.minY &&
+    minY <= rect.maxY
   );
 }
 

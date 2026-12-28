@@ -14,6 +14,9 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import {
   memo,
   useCallback,
+  useLayoutEffect,
+  useRef,
+  type FocusEvent as ReactFocusEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { Link } from "react-router";
@@ -270,21 +273,50 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
     ? `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(node.roomId)}/chat`
     : null;
 
+  const cardElRef = useRef<HTMLElement | null>(null);
+  const hadFocusWithinRef = useRef(false);
+
   const setCardRef = useCallback(
     (el: HTMLElement | null) => {
+      cardElRef.current = el;
       onRegisterElement?.(node.id, el);
     },
     [node.id, onRegisterElement],
   );
 
+  const handleCardFocus = useCallback(() => {
+    hadFocusWithinRef.current = true;
+  }, []);
+
+  const handleCardBlur = useCallback((event: ReactFocusEvent<HTMLElement>) => {
+    if (!event.currentTarget.contains(event.relatedTarget)) {
+      hadFocusWithinRef.current = false;
+    }
+  }, []);
+
+  // Preserve keyboard focus inside the card when crossing the detail <-> compact
+  // semantic-zoom threshold so focused controls (e.g. wire port) never drop to BODY.
+  useLayoutEffect(() => {
+    if (!hadFocusWithinRef.current) return;
+    const cardEl = cardElRef.current;
+    if (!cardEl || typeof document === "undefined") return;
+    if (!cardEl.contains(document.activeElement)) {
+      const target =
+        cardEl.querySelector<HTMLElement>(
+          'button:not([disabled]), a[href], [tabindex="0"]',
+        ) ?? cardEl;
+      target.focus({ preventScroll: true });
+    }
+  }, [compact]);
+
   const borderClass = isWireHoverTarget
-    ? "border-app-info ring-2 ring-ring"
+    ? "border-app-info ring-2 ring-app-info/30"
     : projected.hasConflict || node.status === "error"
       ? "border-(--app-status-danger-border)"
       : isNeedsYou
         ? "border-(--app-status-warning-border)"
         : selected || spotlightState === "active"
-          ? "border-app-border-interactive ring-2 ring-ring"
+          ? "border-app-ink/60 ring-2 ring-app-ink/20"
           : spotlightState === "connected"
             ? "border-app-info/70 shadow-md"
             : "border-border";
@@ -315,6 +347,8 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
         data-ops-node-status={node.status}
         data-ops-node-tier="compact"
         data-testid={`ops-canvas-node-${node.id}`}
+        onBlur={handleCardBlur}
+        onFocus={handleCardFocus}
         onPointerDown={(event) => {
           if (readOnly) return;
           onDragPointerDown(node.id, event);
@@ -328,6 +362,7 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
           transform: `translate3d(${geometry.x}px, ${geometry.y}px, 0)`,
           width: `${OPS_CANVAS_COMPACT_WIDTH}px`,
         }}
+        tabIndex={-1}
       >
         <button
           className="flex size-full cursor-grab items-center gap-2.5 rounded-2xl px-3.5 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing"
@@ -370,6 +405,8 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
       data-ops-node-status={node.status}
       data-ops-node-tier="detail"
       data-testid={`ops-canvas-node-${node.id}`}
+      onBlur={handleCardBlur}
+      onFocus={handleCardFocus}
       onPointerDown={(event) => {
         if ((event.target as HTMLElement | null)?.closest("button, a, input")) {
           return;
@@ -387,6 +424,7 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
         transform: `translate3d(${geometry.x}px, ${geometry.y}px, 0)`,
         width: `${OPS_CANVAS_DETAIL_WIDTH}px`,
       }}
+      tabIndex={-1}
     >
       <div className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">

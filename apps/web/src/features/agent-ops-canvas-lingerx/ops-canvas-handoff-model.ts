@@ -54,6 +54,10 @@ export interface HandoffWireCurveGeometry {
   readonly fromY: number;
   readonly toX: number;
   readonly toY: number;
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
 }
 
 export interface PendingHandoffMatch {
@@ -572,8 +576,12 @@ export function computeHandoffWireGeometry(
     d: `M ${p0x} ${p0y} C ${p1x} ${p1y}, ${p2x} ${p2y}, ${p3x} ${p3y}`,
     fromX: p0x,
     fromY: p0y,
+    maxX: Math.max(p0x, p1x, p2x, p3x),
+    maxY: Math.max(p0y, p1y, p2y, p3y),
     midX,
     midY,
+    minX: Math.min(p0x, p1x, p2x, p3x),
+    minY: Math.min(p0y, p1y, p2y, p3y),
     toX: p3x,
     toY: p3y,
     wireId: wire.wireId,

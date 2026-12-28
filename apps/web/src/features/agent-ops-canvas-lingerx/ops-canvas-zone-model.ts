@@ -242,6 +242,12 @@ export function safeAllZones(raw: unknown): OpsCanvasProjectZone[] {
   return out;
 }
 
+function safeIdString(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return "";
+}
+
 /**
  * Converts a canvas node to its Track B3 dynamic membership identity.
  * `room` / `side_chat` -> `{ kind: "room", id }`; `agent` -> `{ kind: "agent", id }`;
@@ -251,17 +257,24 @@ export function nodeToZoneMember(
   node: OpsCanvasNode | null | undefined,
 ): OpsCanvasZoneMemberRef | null {
   if (!node || typeof node !== "object") return null;
+  const nodeId = safeIdString(node.id);
   switch (node.kind) {
     case "room": {
-      const id = (node.roomId || stripPrefix(node.id, "room:")).trim();
+      const id = (
+        safeIdString(node.roomId) || stripPrefix(nodeId, "room:")
+      ).trim();
       return id ? { id, kind: "room" } : null;
     }
     case "side_chat": {
-      const id = (node.roomId || stripPrefix(node.id, "side_chat:")).trim();
+      const id = (
+        safeIdString(node.roomId) || stripPrefix(nodeId, "side_chat:")
+      ).trim();
       return id ? { id, kind: "room" } : null;
     }
     case "agent": {
-      const id = (node.agentId || stripPrefix(node.id, "agent:")).trim();
+      const id = (
+        safeIdString(node.agentId) || stripPrefix(nodeId, "agent:")
+      ).trim();
       return id ? { id, kind: "agent" } : null;
     }
     default:

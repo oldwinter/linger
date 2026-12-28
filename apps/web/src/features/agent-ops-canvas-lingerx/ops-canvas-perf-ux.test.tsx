@@ -19,7 +19,9 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import {
   areGroupGeometriesEqual,
   areNodeGeometriesEqual,
+  prepareLayoutUpdatePayload,
 } from "./ops-canvas-model";
+import { opsCanvasSnapshotQueryKey } from "./ops-canvas-queries";
 import type {
   OpsCanvasGroupGeometry,
   OpsCanvasNodeGeometry,
@@ -29,11 +31,14 @@ import OpsCanvasView from "./ops-canvas-view";
 import {
   OPS_CANVAS_ORDINARY_GROUP_MIN_HEIGHT,
   OPS_CANVAS_ORDINARY_GROUP_MIN_WIDTH,
+  OPS_CANVAS_UI_ZOOM_MIN,
   OPS_CANVAS_ZONE_MIN_RESIZE_HEIGHT,
   OPS_CANVAS_ZONE_MIN_RESIZE_WIDTH,
   classifyWheelGesture,
   resolveSemanticZoomCompact,
+  zoomViewportAroundPoint,
 } from "./ops-canvas-viewport";
+import { nodeToZoneMember } from "./ops-canvas-zone-model";
 
 function mockMatchMedia(reducedMotion = false) {
   defineGlobalProperty(window, "matchMedia", {
@@ -595,7 +600,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     const stage = await screen.findByTestId("ops-canvas-stage");
 
     // 1. Resize Project Zone (pzone_alpha: 720x360 -> +120x+80 => 840x440)
-    const zoneResizeHandle = screen.getByTestId(
+    const zoneResizeHandle = await screen.findByTestId(
       "ops-canvas-group-resize-pzone_alpha",
     );
     fireEvent.pointerDown(zoneResizeHandle, {
@@ -655,5 +660,797 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     expect(plainGroupEl.style.width).toBe("440px");
     expect(plainGroupEl.style.height).toBe("300px");
     expect(savedGroupsHistory.length).toBe(2);
+  });
+
+  it("[P1-1] persists moved member coordinates synchronously on group drag without snapping back on PUT success", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const savedLayouts: OpsCanvasSnapshotResponse["layout"][] = [];
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makePerfSnapshot(),
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const layout = body as OpsCanvasSnapshotResponse["layout"];
+        savedLayouts.push(layout);
+        return {
+          ...layout,
+          updatedAt: "2026-12-28T10:06:00Z",
+          version: 1,
+        };
+      },
+    );
+
+    renderPerfCanvas(runtime);
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    const zoneEl = screen.getByTestId("ops-canvas-zone-pzone_alpha");
+    const zoneHeader = zoneEl.querySelector("header")!;
+
+    fireEvent.pointerDown(zoneHeader, {
+      button: 0,
+      clientX: 100,
+      clientY: 60,
+      pointerId: 41,
+    });
+    fireEvent.pointerMove(stage, { clientX: 200, clientY: 110, pointerId: 41 });
+    fireEvent.pointerUp(stage, { clientX: 200, clientY: 110, pointerId: 41 });
+
+    await waitFor(() => {
+      expect(savedLayouts.length).toBe(1);
+    });
+    const saved = savedLayouts[0]!;
+    const savedZone = saved.groups?.find((g) => g.id === "pzone_alpha");
+    expect(savedZone?.x).toBe(140);
+    expect(savedZone?.y).toBe(90);
+    // Member agent:a1 started at (420, 80) and must persist at (520, 130)
+    expect(saved.nodes?.["agent:a1"]?.x).toBe(520);
+    expect(saved.nodes?.["agent:a1"]?.y).toBe(130);
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("ops-canvas-node-agent:a1").style.transform,
+      ).toContain("translate3d(520px, 130px, 0)");
+    });
+  });
+
+  it("[P1-2] unifies rendered detail tier during 62% hysteresis so drop zone membership matches hover preview", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let addMemberCalls = 0;
+    const base = makePerfSnapshot();
+    const snapshot: OpsCanvasSnapshotResponse = {
+      ...base,
+      layout: {
+        ...base.layout,
+        nodes: {
+          ...base.layout.nodes,
+          // Place room:r2 inside zone X range, below zone bottom (400)
+          "room:r2": { height: 144, width: 300, x: 100, y: 460 },
+        },
+        viewport: { x: 0, y: 0, zoom: 0.7 },
+      },
+    };
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => snapshot,
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => ({
+        ...(body as OpsCanvasSnapshotResponse["layout"]),
+        updatedAt: "2026-12-28T10:07:00Z",
+        version: 1,
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members",
+      () => {
+        addMemberCalls += 1;
+        return { mountedRefCount: 1, revokedRefCount: 0 };
+      },
+    );
+
+    renderPerfCanvas(runtime);
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+      bottom: 800,
+      height: 800,
+      left: 0,
+      right: 1200,
+      toJSON: () => ({}),
+      top: 0,
+      width: 1200,
+      x: 0,
+      y: 0,
+    });
+
+    // Zoom from 0.70 -> ~0.62 (inside hysteresis band: stays in detail tier!)
+    act(() => {
+      stage.dispatchEvent(
+        new WheelEvent("wheel", {
+          bubbles: true,
+          cancelable: true,
+          clientX: 400,
+          clientY: 300,
+          ctrlKey: true,
+          deltaMode: 0,
+          deltaY: 15,
+        }),
+      );
+    });
+    await waitFor(() => {
+      const z = Number(stage.getAttribute("data-ops-zoom"));
+      expect(z).toBeGreaterThan(0.6);
+      expect(z).toBeLessThan(0.65);
+    });
+    const room2 = screen.getByTestId("ops-canvas-node-room:r2");
+    expect(room2).toHaveAttribute("data-ops-node-tier", "detail");
+
+    // Drag room:r2 up so its detail center (y + 72 = 427.5) stays OUTSIDE zone
+    // bottom (400), whereas compact center (y + 28 = 383.5) would falsely enter.
+    const liveZoom = Number(stage.getAttribute("data-ops-zoom"));
+    const deltaWorldY = 355.5 - 460;
+    fireEvent.pointerDown(room2, {
+      button: 0,
+      clientX: 200,
+      clientY: 400,
+      pointerId: 42,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 200,
+      clientY: 400 + deltaWorldY * liveZoom,
+      pointerId: 42,
+    });
+    expect(
+      screen.queryByTestId("ops-canvas-zone-drop-enter-pzone_alpha"),
+    ).toBeNull();
+    fireEvent.pointerUp(stage, {
+      clientX: 200,
+      clientY: 400 + deltaWorldY * liveZoom,
+      pointerId: 42,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(addMemberCalls).toBe(0);
+  });
+
+  it("[P1-3] rebases resize saves onto concurrent SSE updates and ignores out-of-order PUT responses", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const resolvers: Array<
+      (layout: OpsCanvasSnapshotResponse["layout"]) => void
+    > = [];
+    const savedBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makePerfSnapshot(),
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const layout = body as OpsCanvasSnapshotResponse["layout"];
+        savedBodies.push(layout);
+        return new Promise((resolve) => {
+          resolvers.push((resolved) => resolve(resolved));
+        });
+      },
+    );
+
+    const { queryClient, tenantId } = renderPerfCanvas(runtime);
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    const plainHandle = screen.getByTestId("ops-canvas-group-resize-grp_plain");
+
+    // Start resizing grp_plain (440 -> 540)
+    fireEvent.pointerDown(plainHandle, {
+      button: 0,
+      clientX: 460,
+      clientY: 320,
+      pointerId: 43,
+    });
+    fireEvent.pointerMove(stage, { clientX: 560, clientY: 320, pointerId: 43 });
+
+    // Concurrent SSE snapshot moves agent:a1 to X=525 and pzone_alpha to X=61 mid-resize
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            layout: {
+              ...prev.layout,
+              groups: prev.layout.groups.map((g) =>
+                g.id === "pzone_alpha" ? { ...g, x: 61 } : g,
+              ),
+              nodes: {
+                ...prev.layout.nodes,
+                "agent:a1": {
+                  ...prev.layout.nodes["agent:a1"]!,
+                  x: 525,
+                },
+              },
+            },
+          };
+        },
+      );
+    });
+
+    // Finish resize #1 (540): must rebase onto SSE 525 & 61!
+    fireEvent.pointerUp(stage, { clientX: 560, clientY: 320, pointerId: 43 });
+    await waitFor(() => {
+      expect(savedBodies.length).toBe(1);
+    });
+    expect(savedBodies[0]!.nodes["agent:a1"]?.x).toBe(525);
+    expect(savedBodies[0]!.groups.find((g) => g.id === "pzone_alpha")?.x).toBe(
+      61,
+    );
+    expect(
+      savedBodies[0]!.groups.find((g) => g.id === "grp_plain")?.width,
+    ).toBe(540);
+
+    // Rapid resize #2 (540 -> 640) before PUT #1 settles
+    fireEvent.pointerDown(plainHandle, {
+      button: 0,
+      clientX: 560,
+      clientY: 320,
+      pointerId: 44,
+    });
+    fireEvent.pointerMove(stage, { clientX: 660, clientY: 320, pointerId: 44 });
+    fireEvent.pointerUp(stage, { clientX: 660, clientY: 320, pointerId: 44 });
+    await waitFor(() => {
+      expect(savedBodies.length).toBe(2);
+    });
+    expect(
+      savedBodies[1]!.groups.find((g) => g.id === "grp_plain")?.width,
+    ).toBe(640);
+
+    // Resolve PUT #2 FIRST, then stale PUT #1 SECOND -> width MUST stay 640!
+    act(() => {
+      resolvers[1]!({
+        ...savedBodies[1]!,
+        updatedAt: "2026-12-28T10:08:01Z",
+      });
+    });
+    act(() => {
+      resolvers[0]!({
+        ...savedBodies[0]!,
+        updatedAt: "2026-12-28T10:08:00Z",
+      });
+    });
+
+    await waitFor(() => {
+      const cached = queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+      );
+      expect(
+        cached?.layout.groups.find((g) => g.id === "grp_plain")?.width,
+      ).toBe(640);
+    });
+    expect(screen.getByTestId("ops-canvas-group-grp_plain").style.width).toBe(
+      "640px",
+    );
+  });
+
+  it("[P2-6 & P2-10] accumulates micro-pinch zoom at 25% minimum and normalizes malformed numeric IDs safely", () => {
+    // 60 tiny Ctrl-wheel deltaY=-2 steps at 0.25 must climb smoothly (never stuck at 0.25)
+    let vp = { x: 0, y: 0, zoom: OPS_CANVAS_UI_ZOOM_MIN };
+    for (let i = 0; i < 60; i += 1) {
+      const gesture = classifyWheelGesture({
+        ctrlKey: true,
+        deltaMode: 0,
+        deltaX: 0,
+        deltaY: -2,
+        metaKey: false,
+      });
+      expect(gesture.kind).toBe("zoom");
+      if (gesture.kind === "zoom") {
+        vp = zoomViewportAroundPoint(vp, vp.zoom * gesture.factor, 400, 300);
+      }
+    }
+    expect(vp.zoom).toBeGreaterThan(0.6);
+
+    // Malformed numeric roomId and null group.nodeIds elements never crash .trim()
+    const member = nodeToZoneMember({
+      blockedBy: [],
+      id: "room:42",
+      kind: "room",
+      roomId: 42 as unknown as string,
+      status: "working",
+      summary: "Numeric room",
+      title: "Numeric Room",
+      triggers: [],
+      updatedAt: "2026-12-28T10:00:00Z",
+    });
+    expect(member).toEqual({ id: "42", kind: "room" });
+
+    const prepared = prepareLayoutUpdatePayload(
+      new Map([["room:42", { height: 144, width: 300, x: 10, y: 10 }]]),
+      [
+        {
+          height: 200,
+          id: "grp_bad",
+          label: "Bad Members",
+          nodeIds: [null as unknown as string, "room:42"],
+          width: 300,
+          x: 0,
+          y: 0,
+        },
+      ],
+      { x: 0, y: 0, zoom: 1 },
+      "topology",
+    );
+    expect(prepared.ok).toBe(true);
+    if (prepared.ok) {
+      expect(prepared.payload.groups?.[0]?.nodeIds).toEqual(["room:42"]);
+    }
+  });
+
+  it("[P2-1, P2-2, P2-3, P2-4, P2-5, P2-8, P2-9, P2-11, P3] covers interrupted flights, overscan pan, blur/capture abort, sub-threshold restore, world-coord resize, wire drop, spotlight cleanup, overlay resize handles, keyboard resize, copy, and focus continuity", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const base = makePerfSnapshot();
+    const snapshotWithFarNode: OpsCanvasSnapshotResponse = {
+      ...base,
+      edges: [
+        ...base.edges,
+        // Long edge crossing the viewport whose endpoints both sit outside initial viewport
+        {
+          fromNodeId: "task:far-left",
+          id: "edge-crossing",
+          kind: "blocks",
+          toNodeId: "task:far-right",
+        },
+      ],
+      handoffWires: [
+        ...(base.handoffWires ?? []),
+        {
+          createdAt: "2026-12-28T10:00:00Z",
+          enabled: true,
+          handoffPromptTemplate: "Approve release",
+          lastRunReceipt: null,
+          maxHops: 5,
+          pendingRuns: [
+            {
+              approvalRequestId: "hwapr_live",
+              hopCount: 1,
+              operationId: "op-apr",
+              status: "awaiting_approval",
+              updatedAt: "2026-12-28T10:00:00Z",
+            },
+          ],
+          requireOwnerApproval: true,
+          source: { id: "t1", kind: "task" },
+          target: { id: "r2", kind: "room" },
+          trigger: "on_complete",
+          updatedAt: "2026-12-28T10:00:00Z",
+          wireId: "hw-approval",
+        },
+      ],
+      layout: {
+        ...base.layout,
+        nodes: {
+          ...base.layout.nodes,
+          "task:far-left": { height: 144, width: 300, x: -700, y: 200 },
+          "task:far-right": { height: 144, width: 300, x: 1650, y: 200 },
+        },
+      },
+      nodes: [
+        ...base.nodes,
+        {
+          blockedBy: [],
+          id: "task:far-left",
+          kind: "task",
+          status: "waiting",
+          summary: "Offscreen left",
+          title: "Far Left",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+        {
+          blockedBy: [],
+          id: "task:far-right",
+          kind: "task",
+          status: "waiting",
+          summary: "Offscreen right",
+          title: "Far Right",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+      ],
+    };
+
+    const savedLayouts: OpsCanvasSnapshotResponse["layout"][] = [];
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => snapshotWithFarNode,
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const layout = body as OpsCanvasSnapshotResponse["layout"];
+        savedLayouts.push(layout);
+        return { ...layout, updatedAt: "2026-12-28T10:10:00Z", version: 1 };
+      },
+    );
+
+    const { queryClient, tenantId, view } = renderPerfCanvas(runtime);
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+      bottom: 800,
+      height: 800,
+      left: 0,
+      right: 900,
+      toJSON: () => ({}),
+      top: 0,
+      width: 900,
+      x: 0,
+      y: 0,
+    });
+
+    // [P3-Copy] Gesture hint reflects two-finger scroll = pan, pinch/Ctrl+scroll = zoom
+    expect(screen.getByText(/scroll to pan/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Pinch or Ctrl\+scroll to zoom/),
+    ).toBeInTheDocument();
+
+    // [P2-2] Crossing regular edge with both endpoints outside viewport stays rendered
+    expect(
+      view.container.querySelectorAll('[data-ops-edge-kind="blocks"]').length,
+    ).toBeGreaterThanOrEqual(1);
+
+    // [P2-2] Continuous pan beyond overscan materializes incoming offscreen card mid-pan
+    expect(screen.queryByTestId("ops-canvas-node-task:far-right")).toBeNull();
+    fireEvent.pointerDown(stage, {
+      button: 0,
+      clientX: 850,
+      clientY: 400,
+      pointerId: 50,
+    });
+    fireEvent.pointerMove(stage, { clientX: 50, clientY: 400, pointerId: 50 });
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("ops-canvas-node-task:far-right"),
+      ).toBeInTheDocument();
+    });
+    // Pan back so main cards remain visible
+    fireEvent.pointerMove(stage, { clientX: 850, clientY: 400, pointerId: 50 });
+    fireEvent.pointerUp(stage, { clientX: 850, clientY: 400, pointerId: 50 });
+
+    // [P2-11] Resize handles live in dedicated top-level z-[25] overlay outside section frames
+    const resizeOverlay = screen.getByTestId("ops-canvas-group-resize-overlay");
+    expect(resizeOverlay.className).toContain("z-[25]");
+    expect(
+      resizeOverlay.contains(
+        screen.getByTestId("ops-canvas-group-resize-pzone_alpha"),
+      ),
+    ).toBe(true);
+
+    // [P3-Visual] Selected healthy card uses neutral ink border (never coral ring-ring)
+    // and actionable approval pill stays softly visible & clickable while spotlighting room:r1
+    const room1 = screen.getByTestId("ops-canvas-node-room:r1");
+    fireEvent.pointerDown(room1, {
+      button: 0,
+      clientX: 120,
+      clientY: 120,
+      pointerId: 51,
+    });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 120, pointerId: 51 });
+    expect(room1.className).toContain("border-app-ink/60");
+    expect(room1.className).not.toContain("ring-ring");
+    const approvalPill = screen.getByTestId(
+      "ops-canvas-handoff-pill-hw-approval",
+    );
+    expect(approvalPill.className).toContain("pointer-events-auto");
+    expect(approvalPill.className).toContain("opacity-80");
+
+    // [P2-9] Hover spotlight clears on Escape and when hovered node is removed
+    const task1 = screen.getByTestId("ops-canvas-node-task:t1");
+    fireEvent.pointerEnter(task1);
+    expect(task1).toHaveAttribute("data-ops-node-spotlight", "active");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(task1).toHaveAttribute("data-ops-node-spotlight", "normal");
+
+    // [P2-3 & P2-4] Sub-threshold resize release (1px) restores unsaved DOM dimensions
+    // and window.blur aborts an active resize without saving or trapping SSE
+    const plainHandle = screen.getByTestId("ops-canvas-group-resize-grp_plain");
+    const plainGroupEl = screen.getByTestId("ops-canvas-group-grp_plain");
+    const savesBefore = savedLayouts.length;
+    fireEvent.pointerDown(plainHandle, {
+      button: 0,
+      clientX: 460,
+      clientY: 320,
+      pointerId: 52,
+    });
+    fireEvent.pointerMove(stage, { clientX: 461, clientY: 321, pointerId: 52 });
+    fireEvent.pointerUp(stage, { clientX: 461, clientY: 321, pointerId: 52 });
+    expect(plainGroupEl.style.width).toBe("440px");
+    expect(plainGroupEl.style.height).toBe("300px");
+    expect(savedLayouts.length).toBe(savesBefore);
+
+    // Start resize and trigger window.blur -> aborts & restores cleanly
+    fireEvent.pointerDown(plainHandle, {
+      button: 0,
+      clientX: 460,
+      clientY: 320,
+      pointerId: 53,
+    });
+    fireEvent.pointerMove(stage, { clientX: 600, clientY: 420, pointerId: 53 });
+    // Secondary pointer must be ignored (single-pointer ownership)
+    fireEvent.pointerMove(stage, { clientX: 700, clientY: 520, pointerId: 99 });
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(plainGroupEl.style.width).toBe("440px");
+    expect(savedLayouts.length).toBe(savesBefore);
+
+    // [P3-Code-3] Keyboard ArrowRight on resize handle grows width by 24px without panning
+    plainHandle.focus();
+    fireEvent.keyDown(plainHandle, { key: "ArrowRight" });
+    await waitFor(() => {
+      expect(savedLayouts.length).toBe(savesBefore + 1);
+    });
+    expect(
+      savedLayouts[savedLayouts.length - 1]!.groups.find(
+        (g) => g.id === "grp_plain",
+      )?.width,
+    ).toBe(464);
+
+    // [P3-Code-2] Capture-phase Space+drag starting on a wire port pans without starting a wire
+    const portBtn = screen.getByTestId("ops-canvas-port-agent:a1");
+    fireEvent.keyDown(window, { code: "Space", key: " " });
+    fireEvent.pointerDown(portBtn, {
+      button: 0,
+      clientX: 450,
+      clientY: 160,
+      pointerId: 54,
+    });
+    expect(screen.queryByTestId("ops-canvas-wire-preview")).toBeNull();
+    fireEvent.pointerUp(stage, { clientX: 490, clientY: 180, pointerId: 54 });
+    fireEvent.keyUp(window, { code: "Space", key: " " });
+
+    // [P2-8] Wire drag released in blank space after hovering a target does NOT open handoff draft
+    fireEvent.pointerDown(portBtn, {
+      button: 0,
+      clientX: 720,
+      clientY: 160,
+      pointerId: 55,
+    });
+    fireEvent.pointerMove(stage, { clientX: 160, clientY: 480, pointerId: 55 });
+    // Release far in blank space where hit-test returns null
+    fireEvent.pointerUp(stage, { clientX: 10, clientY: 790, pointerId: 55 });
+    expect(
+      screen.queryByTestId("ops-canvas-handoff-config-popover"),
+    ).toBeNull();
+
+    // [P3-Code-3] Focus continuity across detail -> compact semantic zoom tier flip
+    portBtn.focus();
+    expect(document.activeElement).toBe(portBtn);
+    act(() => {
+      stage.dispatchEvent(
+        new WheelEvent("wheel", {
+          bubbles: true,
+          cancelable: true,
+          clientX: 400,
+          clientY: 300,
+          ctrlKey: true,
+          deltaMode: 0,
+          deltaY: 110,
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("ops-canvas-node-agent:a1")).toHaveAttribute(
+        "data-ops-node-tier",
+        "compact",
+      );
+    });
+    // Focus must stay inside the agent:a1 card instead of dropping to document.body
+    expect(
+      screen
+        .getByTestId("ops-canvas-node-agent:a1")
+        .contains(document.activeElement),
+    ).toBe(true);
+
+    // [P2-9] Removing hovered node via SSE never leaves remaining cards dimmed
+    const agentCard = screen.getByTestId("ops-canvas-node-agent:a1");
+    fireEvent.pointerEnter(agentCard);
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            nodes: prev.nodes.filter((n) => n.id !== "agent:a1"),
+          };
+        },
+      );
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("ops-canvas-node-agent:a1")).toBeNull();
+    });
+    expect(screen.getByTestId("ops-canvas-node-room:r1")).toHaveAttribute(
+      "data-ops-node-spotlight",
+      "normal",
+    );
+  });
+
+  it("[P2-1, P2-5, P2-7] syncs HUD on interrupted camera flight, cancels wheel debounce on Fit, keeps world-coord resize stable across pinch zoom, and uses borderBoxSize outer height", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const savedLayouts: OpsCanvasSnapshotResponse["layout"][] = [];
+
+    // Mock ResizeObserver to emit borderBoxSize=180 vs contentRect=150
+    let observedCallback: ResizeObserverCallback | null = null;
+    const originalRO = globalThis.ResizeObserver;
+    class MockBorderBoxResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        observedCallback = cb;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    defineGlobalProperty(globalThis, "ResizeObserver", {
+      configurable: true,
+      value: MockBorderBoxResizeObserver,
+    });
+
+    try {
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+        () => makePerfSnapshot(),
+      );
+      runtime.server.on(
+        "PUT",
+        "/v0/tenants/{tenantId}/ops-canvas/layout",
+        ({ body }) => {
+          const layout = body as OpsCanvasSnapshotResponse["layout"];
+          savedLayouts.push(layout);
+          return { ...layout, updatedAt: "2026-12-28T10:12:00Z", version: 1 };
+        },
+      );
+
+      renderPerfCanvas(runtime);
+      const stage = await screen.findByTestId("ops-canvas-stage");
+      vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+        bottom: 800,
+        height: 800,
+        left: 0,
+        right: 1200,
+        toJSON: () => ({}),
+        top: 0,
+        width: 1200,
+        x: 0,
+        y: 0,
+      });
+
+      // [P2-7] Emit ResizeObserver entry where borderBoxSize=180 and contentRect=150
+      const room1 = screen.getByTestId("ops-canvas-node-room:r1");
+      if (observedCallback) {
+        act(() => {
+          observedCallback!(
+            [
+              {
+                borderBoxSize: [{ blockSize: 180, inlineSize: 300 }],
+                contentBoxSize: [{ blockSize: 150, inlineSize: 270 }],
+                contentRect: {
+                  bottom: 150,
+                  height: 150,
+                  left: 0,
+                  right: 270,
+                  toJSON: () => ({}),
+                  top: 0,
+                  width: 270,
+                  x: 0,
+                  y: 0,
+                },
+                devicePixelContentBoxSize: [],
+                target: room1,
+              },
+            ],
+            {} as ResizeObserver,
+          );
+        });
+      }
+      // Edge from room:r1 (x=60, w=300, y=80, outer height=180) must anchor at (360, 170) (not 155)
+      await waitFor(() => {
+        const edgePath = stage.querySelector(
+          '[data-testid="ops-canvas-edges"] g[data-ops-edge-kind="contains"] path',
+        );
+        expect(edgePath?.getAttribute("d")).toContain("M 360 170 ");
+      });
+
+      // [P2-5] Start resizing grp_plain (440 -> 540), pinch zoom mid-resize, then move 1px -> no width jump
+      const plainHandle = screen.getByTestId(
+        "ops-canvas-group-resize-grp_plain",
+      );
+      fireEvent.pointerDown(plainHandle, {
+        button: 0,
+        clientX: 480,
+        clientY: 340,
+        pointerId: 61,
+      });
+      fireEvent.pointerMove(stage, {
+        clientX: 580,
+        clientY: 340,
+        pointerId: 61,
+      });
+      act(() => {
+        stage.dispatchEvent(
+          new WheelEvent("wheel", {
+            bubbles: true,
+            cancelable: true,
+            clientX: 580,
+            clientY: 340,
+            ctrlKey: true,
+            deltaMode: 0,
+            deltaY: -60,
+          }),
+        );
+      });
+      fireEvent.pointerMove(stage, {
+        clientX: 581,
+        clientY: 340,
+        pointerId: 61,
+      });
+      fireEvent.pointerUp(stage, { clientX: 581, clientY: 340, pointerId: 61 });
+
+      await waitFor(() => {
+        expect(savedLayouts.length).toBe(1);
+      });
+      const widthAfterPinchResize = savedLayouts[0]!.groups.find(
+        (g) => g.id === "grp_plain",
+      )?.width;
+      // Moving 1 CSS px at ~1.6x zoom adds ~0.62 world px (540 -> ~540.6), never jumping back to 502
+      expect(widthAfterPinchResize).toBeGreaterThan(539);
+      expect(widthAfterPinchResize).toBeLessThan(543);
+
+      // [P2-1] Interrupting a Zoom+ camera flight mid-animation on a visible card
+      // commits the actual live DOM viewport so HUD % and DOM never drift.
+      const zoomBadge = screen.getByTestId("ops-canvas-zoom-readout");
+      const zoomInBtn = screen.getByTestId("ops-canvas-zoom-in");
+      fireEvent.click(zoomInBtn);
+      await new Promise((r) => setTimeout(r, 45));
+      fireEvent.pointerDown(room1, {
+        button: 0,
+        clientX: 120,
+        clientY: 120,
+        pointerId: 62,
+      });
+      fireEvent.pointerUp(stage, { clientX: 120, clientY: 120, pointerId: 62 });
+      const interruptedZoom = Number(stage.getAttribute("data-ops-zoom"));
+      expect(zoomBadge.textContent).toContain(
+        `${Math.round(interruptedZoom * 100)}%`,
+      );
+
+      // [P2-1] Pending wheel debounce followed immediately by Fit must stay at Fit zoom (not revert!)
+      act(() => {
+        stage.dispatchEvent(
+          new WheelEvent("wheel", {
+            bubbles: true,
+            cancelable: true,
+            clientX: 400,
+            clientY: 300,
+            ctrlKey: true,
+            deltaMode: 0,
+            deltaY: -100,
+          }),
+        );
+      });
+      const fitBtn = screen.getByTestId("ops-canvas-fit-all");
+      fireEvent.click(fitBtn);
+      await new Promise((r) => setTimeout(r, 260));
+      const domZoom = Number(stage.getAttribute("data-ops-zoom"));
+      expect(zoomBadge.textContent).toContain(`${Math.round(domZoom * 100)}%`);
+    } finally {
+      defineGlobalProperty(globalThis, "ResizeObserver", {
+        configurable: true,
+        value: originalRO,
+      });
+    }
   });
 });
