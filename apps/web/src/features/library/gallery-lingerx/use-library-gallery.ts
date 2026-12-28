@@ -8,7 +8,7 @@ import {
   useMutationState,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { artifactPreviewCache } from "@/features/rooms/files/artifact-preview-cache";
 import { loadArtifactPreview } from "@/features/rooms/files/artifact-preview-loader";
@@ -284,11 +284,14 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     [firstPage?.rooms],
   );
 
+  const clearVersionByTenantRef = useRef<Map<string, number>>(new Map());
+  const activeClearCountByTenantRef = useRef<Map<string, number>>(new Map());
+
   const hideMutation = useMutation<
     void,
     Error,
     { readonly documentVersionId: string; readonly targetTenantId?: string },
-    readonly unknown[]
+    { readonly clearVersion: number; readonly sourceKey: readonly unknown[] }
   >({
     mutationKey: hideKey,
     mutationFn: ({ documentVersionId, targetTenantId }) =>
@@ -305,12 +308,62 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           },
         ),
       ),
-    onMutate: () => queryKey,
-    onSuccess: async (_, { documentVersionId, targetTenantId }, sourceKey) => {
-      const effectiveTenantKey = libraryGalleryTenantQueryKey(
-        targetTenantId ?? tenantId,
-      );
-      await queryClient.cancelQueries({ queryKey: sourceKey, exact: true });
+    onMutate: ({ targetTenantId }) => {
+      const effectiveTenantId = targetTenantId ?? tenantId;
+      return {
+        clearVersion:
+          clearVersionByTenantRef.current.get(effectiveTenantId) ?? 0,
+        sourceKey: queryKey,
+      };
+    },
+    onSuccess: async (_, { documentVersionId, targetTenantId }, context) => {
+      const effectiveTenantId = targetTenantId ?? tenantId;
+      const effectiveTenantKey =
+        libraryGalleryTenantQueryKey(effectiveTenantId);
+      const currentClearVersion =
+        clearVersionByTenantRef.current.get(effectiveTenantId) ?? 0;
+      const clearInFlight =
+        (activeClearCountByTenantRef.current.get(effectiveTenantId) ?? 0) > 0;
+
+      // A Clear succeeded after this Hide started: never cancel Clear's
+      // authoritative refresh or patch stale pre-Clear pages back into view.
+      if (currentClearVersion !== context.clearVersion) {
+        if (
+          queryClient.isFetching({
+            exact: true,
+            queryKey: context.sourceKey,
+          }) === 0
+        ) {
+          void queryClient.invalidateQueries({
+            queryKey: effectiveTenantKey,
+          });
+        }
+        return;
+      }
+
+      if (!clearInFlight) {
+        await queryClient.cancelQueries({
+          exact: true,
+          queryKey: context.sourceKey,
+        });
+        if (
+          (clearVersionByTenantRef.current.get(effectiveTenantId) ?? 0) !==
+          context.clearVersion
+        ) {
+          if (
+            queryClient.isFetching({
+              exact: true,
+              queryKey: context.sourceKey,
+            }) === 0
+          ) {
+            void queryClient.invalidateQueries({
+              queryKey: effectiveTenantKey,
+            });
+          }
+          return;
+        }
+      }
+
       queryClient.setQueriesData<GalleryData>(
         {
           predicate: (entry) =>
@@ -322,7 +375,7 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       );
       void queryClient.invalidateQueries({
         queryKey: effectiveTenantKey,
-        predicate: (entry) => entry.queryHash !== hashKey(sourceKey),
+        predicate: (entry) => entry.queryHash !== hashKey(context.sourceKey),
       });
     },
   });
@@ -399,22 +452,42 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       targetTenantId?: string;
     }
   >({
-    mutationFn: ({ origin, roomId, targetTenantId }) =>
-      teamHubData(
-        client.api.POST("/v0/tenants/{tenantId}/library/gallery/clear", {
-          body: {
-            origin,
-            ...(roomId ? { room_id: roomId } : {}),
-          },
-          params: { path: { tenantId: targetTenantId ?? tenantId } },
-        }),
-      ),
-    onSuccess: (_result, variables) =>
-      queryClient.invalidateQueries({
-        queryKey: libraryGalleryTenantQueryKey(
-          variables.targetTenantId ?? tenantId,
-        ),
-      }),
+    mutationFn: async ({ origin, roomId, targetTenantId }) => {
+      const effectiveTenantId = targetTenantId ?? tenantId;
+      activeClearCountByTenantRef.current.set(
+        effectiveTenantId,
+        (activeClearCountByTenantRef.current.get(effectiveTenantId) ?? 0) + 1,
+      );
+      try {
+        return await teamHubData(
+          client.api.POST("/v0/tenants/{tenantId}/library/gallery/clear", {
+            body: {
+              origin,
+              ...(roomId ? { room_id: roomId } : {}),
+            },
+            params: { path: { tenantId: effectiveTenantId } },
+          }),
+        );
+      } finally {
+        const remaining =
+          (activeClearCountByTenantRef.current.get(effectiveTenantId) ?? 1) - 1;
+        if (remaining <= 0) {
+          activeClearCountByTenantRef.current.delete(effectiveTenantId);
+        } else {
+          activeClearCountByTenantRef.current.set(effectiveTenantId, remaining);
+        }
+      }
+    },
+    onSuccess: (_result, variables) => {
+      const effectiveTenantId = variables.targetTenantId ?? tenantId;
+      clearVersionByTenantRef.current.set(
+        effectiveTenantId,
+        (clearVersionByTenantRef.current.get(effectiveTenantId) ?? 0) + 1,
+      );
+      return queryClient.invalidateQueries({
+        queryKey: libraryGalleryTenantQueryKey(effectiveTenantId),
+      });
+    },
   });
 
   return {

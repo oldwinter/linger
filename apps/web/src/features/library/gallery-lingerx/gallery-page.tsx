@@ -106,10 +106,20 @@ export function LibraryGalleryView({
   const lightboxVersionId =
     lightboxState.tenantId === tenantId ? lightboxState.versionId : null;
 
-  const [clearDialogTenantId, setClearDialogTenantId] = useState<string | null>(
-    null,
-  );
-  const clearDialogOpen = clearDialogTenantId === tenantId;
+  const [clearDialogSession, setClearDialogSession] = useState<{
+    readonly open: boolean;
+    readonly tenantId: string;
+  }>(() => ({ open: false, tenantId }));
+  if (clearDialogSession.tenantId !== tenantId) {
+    setClearDialogSession({ open: false, tenantId });
+  }
+  const clearDialogOpen =
+    clearDialogSession.tenantId === tenantId && clearDialogSession.open;
+
+  const [pendingClearTenants, setPendingClearTenants] = useState<
+    ReadonlySet<string>
+  >(() => new Set<string>());
+  const isCurrentTenantClearing = pendingClearTenants.has(tenantId);
 
   const [restoreErrorState, setRestoreErrorState] = useState<{
     readonly message: string | null;
@@ -137,9 +147,9 @@ export function LibraryGalleryView({
   const scopeEpochRef = useRef(0);
   const authEpochRef = useRef(0);
   const activeUndoToastIdsRef = useRef<Set<string>>(new Set());
-  const hideInFlightVersionIdsRef = useRef<Set<string>>(new Set());
-  const clearInFlightTokenRef = useRef<symbol | null>(null);
-  const clearEpochRef = useRef(0);
+  const hideInFlightKeysRef = useRef<Set<string>>(new Set());
+  const clearInFlightTenantsRef = useRef<Map<string, symbol>>(new Map());
+  const clearEpochByTenantRef = useRef<Map<string, number>>(new Map());
   const restoreInFlightVersionIdsRef = useRef<Set<string>>(new Set());
   const restoreAllInFlightRef = useRef(false);
   const searchDebounceTimerRef = useRef<number | null>(null);
@@ -161,23 +171,16 @@ export function LibraryGalleryView({
   }, []);
 
   // Synchronize live scope refs and invalidate prior Undo actions whenever
-  // tenantId, accountId, or client changes (or on unmount).
+  // tenantId, accountId, or client changes without dropping other tenants'
+  // in-flight mutation locks.
   useLayoutEffect(() => {
-    mountedRef.current = true;
     activeTenantIdRef.current = tenantId;
     activeAccountIdRef.current = accountId;
     activeClientRef.current = client;
-    const hideInFlightVersionIds = hideInFlightVersionIdsRef.current;
-    const restoreInFlightVersionIds = restoreInFlightVersionIdsRef.current;
     return () => {
-      mountedRef.current = false;
       scopeEpochRef.current += 1;
       dismissAllGalleryUndoToasts();
       clearPendingSearchTimer();
-      hideInFlightVersionIds.clear();
-      clearInFlightTokenRef.current = null;
-      restoreInFlightVersionIds.clear();
-      restoreAllInFlightRef.current = false;
     };
   }, [
     accountId,
@@ -186,6 +189,20 @@ export function LibraryGalleryView({
     dismissAllGalleryUndoToasts,
     tenantId,
   ]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const hideInFlightKeys = hideInFlightKeysRef.current;
+    const clearInFlightTenants = clearInFlightTenantsRef.current;
+    const restoreInFlightVersionIds = restoreInFlightVersionIdsRef.current;
+    return () => {
+      mountedRef.current = false;
+      hideInFlightKeys.clear();
+      clearInFlightTenants.clear();
+      restoreInFlightVersionIds.clear();
+      restoreAllInFlightRef.current = false;
+    };
+  }, []);
 
   // Invalidate pending Undo actions immediately on explicit sign-out or session expiry.
   useEffect(() => {
@@ -211,7 +228,7 @@ export function LibraryGalleryView({
 
   const setClearDialogOpen = useCallback(
     (open: boolean) => {
-      setClearDialogTenantId(open ? tenantId : null);
+      setClearDialogSession({ open, tenantId });
     },
     [tenantId],
   );
@@ -457,21 +474,23 @@ export function LibraryGalleryView({
 
   const handleHideItem = useCallback(
     async (item: TeamHubLibraryGalleryItem): Promise<void> => {
+      const originTenantId = tenantId;
       const versionId = item.document_version_id;
+      const hideKey = `${originTenantId}::${versionId}`;
       if (
-        clearInFlightTokenRef.current !== null ||
-        hideInFlightVersionIdsRef.current.has(versionId)
+        clearInFlightTenantsRef.current.has(originTenantId) ||
+        hideInFlightKeysRef.current.has(hideKey)
       ) {
         return;
       }
-      hideInFlightVersionIdsRef.current.add(versionId);
+      hideInFlightKeysRef.current.add(hideKey);
 
-      const originTenantId = tenantId;
       const originAccountId = activeAccountIdRef.current;
       const originClient = activeClientRef.current;
       const originAuthEpoch = authEpochRef.current;
       const originScopeEpoch = scopeEpochRef.current;
-      const originClearEpoch = clearEpochRef.current;
+      const originClearEpoch =
+        clearEpochByTenantRef.current.get(originTenantId) ?? 0;
 
       const isStillOriginScope = () =>
         mountedRef.current &&
@@ -480,7 +499,8 @@ export function LibraryGalleryView({
         activeClientRef.current === originClient &&
         authEpochRef.current === originAuthEpoch &&
         scopeEpochRef.current === originScopeEpoch &&
-        clearEpochRef.current === originClearEpoch;
+        (clearEpochByTenantRef.current.get(originTenantId) ?? 0) ===
+          originClearEpoch;
 
       const currentIdx = items.findIndex(
         (candidate) => candidate.document_version_id === versionId,
@@ -544,7 +564,7 @@ export function LibraryGalleryView({
         if (!isStillOriginScope()) return;
         showToast({ message: t(m.removeFailedToast), tone: "danger" });
       } finally {
-        hideInFlightVersionIdsRef.current.delete(versionId);
+        hideInFlightKeysRef.current.delete(hideKey);
       }
     },
     [
@@ -670,15 +690,18 @@ export function LibraryGalleryView({
   }, [fetchNextPage, hasNextPage, isFetching]);
 
   const handleConfirmClear = useCallback(async () => {
-    if (clearInFlightTokenRef.current !== null || clearMutation.isPending) {
+    const originTenantId = tenantId;
+    if (clearInFlightTenantsRef.current.has(originTenantId)) {
       return;
     }
     const token = Symbol("gallery-clear");
-    clearInFlightTokenRef.current = token;
-    clearEpochRef.current += 1;
-    dismissAllGalleryUndoToasts();
+    clearInFlightTenantsRef.current.set(originTenantId, token);
+    setPendingClearTenants((current) => {
+      const next = new Set(current);
+      next.add(originTenantId);
+      return next;
+    });
 
-    const originTenantId = tenantId;
     const originAccountId = activeAccountIdRef.current;
     const originClient = activeClientRef.current;
     const originAuthEpoch = authEpochRef.current;
@@ -698,8 +721,19 @@ export function LibraryGalleryView({
         ...(roomId ? { roomId } : {}),
         targetTenantId: originTenantId,
       });
+      // Advance this tenant's Clear epoch ONLY on success so a failed Clear
+      // never swallows Undo feedback for concurrent or subsequent Hide actions.
+      clearEpochByTenantRef.current.set(
+        originTenantId,
+        (clearEpochByTenantRef.current.get(originTenantId) ?? 0) + 1,
+      );
       if (!isStillOriginScope()) return;
-      setClearDialogOpen(false);
+      dismissAllGalleryUndoToasts();
+      setClearDialogSession((current) =>
+        current.tenantId === originTenantId
+          ? { open: false, tenantId: originTenantId }
+          : current,
+      );
       setLightboxVersionId(null);
       showToast({
         message:
@@ -715,8 +749,14 @@ export function LibraryGalleryView({
         tone: "danger",
       });
     } finally {
-      if (clearInFlightTokenRef.current === token) {
-        clearInFlightTokenRef.current = null;
+      if (clearInFlightTenantsRef.current.get(originTenantId) === token) {
+        clearInFlightTenantsRef.current.delete(originTenantId);
+        setPendingClearTenants((current) => {
+          if (!current.has(originTenantId)) return current;
+          const next = new Set(current);
+          next.delete(originTenantId);
+          return next;
+        });
       }
     }
   }, [
@@ -724,7 +764,6 @@ export function LibraryGalleryView({
     dismissAllGalleryUndoToasts,
     origin,
     roomId,
-    setClearDialogOpen,
     setLightboxVersionId,
     t,
     tenantId,
@@ -1069,7 +1108,7 @@ export function LibraryGalleryView({
           onConfirm={() => {
             void handleConfirmClear();
           }}
-          pending={clearMutation.isPending}
+          pending={isCurrentTenantClearing}
           title={t(m.clearGalleryConfirmTitle)}
         />
       ) : null}

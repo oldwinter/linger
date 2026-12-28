@@ -14,6 +14,7 @@ import {
   TeamHubError,
   TeamHubTransportError,
 } from "@/features/teamhub/teamhub-error";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 import type {
   TeamHubRunStatus,
   TeamHubRuntimePresentationEventRecord,
@@ -42,14 +43,41 @@ function formatReasonLabel(t: Translate, reason: McpFailureReason): string {
   return t(reasonMessages[reason] ?? m.reasonStartFailed);
 }
 
+const SAFE_TEAMHUB_ERROR_MESSAGES: Readonly<Record<string, Message<string>>> = {
+  FORBIDDEN: teamHubErrorMessages.refused,
+  HTTP_401: teamHubErrorMessages.refused,
+  HTTP_403: teamHubErrorMessages.refused,
+  HTTP_429: teamHubErrorMessages.rateLimited,
+  INTERNAL_ERROR: teamHubErrorMessages.internal,
+  LOCAL_COMPUTER_OFFLINE: teamHubErrorMessages.computerOffline,
+  RATE_LIMITED: teamHubErrorMessages.rateLimited,
+  SERVICE_UNAVAILABLE: teamHubErrorMessages.unavailable,
+  UNAUTHENTICATED: teamHubErrorMessages.unauthenticated,
+  UNAVAILABLE: teamHubErrorMessages.unavailable,
+};
+
 function resolveUserSafeRetryError(error: unknown, t: Translate): string {
-  if (
-    (error instanceof TeamHubError || error instanceof TeamHubTransportError) &&
-    typeof error.message === "string"
-  ) {
-    const trimmed = error.message.trim();
-    if (trimmed.length > 0) {
-      return trimmed;
+  if (error instanceof TeamHubTransportError) {
+    return t(teamHubErrorMessages.unreachable);
+  }
+  if (error instanceof TeamHubError) {
+    const code = typeof error.code === "string" ? error.code : "";
+    const mapped = Object.hasOwn(SAFE_TEAMHUB_ERROR_MESSAGES, code)
+      ? SAFE_TEAMHUB_ERROR_MESSAGES[code]
+      : undefined;
+    if (mapped) {
+      return t(mapped);
+    }
+    if (typeof error.status === "number") {
+      if (error.status === 401 || error.status === 403) {
+        return t(teamHubErrorMessages.refused);
+      }
+      if (error.status === 429) {
+        return t(teamHubErrorMessages.rateLimited);
+      }
+      if (error.status >= 500) {
+        return t(teamHubErrorMessages.unavailable);
+      }
     }
   }
   return t(runtimeStatusMessages.resendFailed);
@@ -68,6 +96,8 @@ export interface McpMissingDiagnosisHostProps {
 /**
  * Lazy-loadable room host that projects active MCP diagnosis state off the
  * static Room Chat bundle and renders 0px when all bound servers are healthy.
+ * Owns per-run in-flight retry locks and generation-scoped retry error feedback
+ * across transient diagnosis disappearances while preserving `#2970` caching.
  */
 export function McpMissingDiagnosisHost({
   redeliverRoomRun,
@@ -76,6 +106,7 @@ export function McpMissingDiagnosisHost({
   runtimePresentationEventsByRunStatusId,
   tenantId,
 }: McpMissingDiagnosisHostProps) {
+  const t = useT();
   const [selector] = useState(() => createRoomMcpDiagnosisSelector());
   useEffect(() => selector.mount(), [selector]);
 
@@ -88,17 +119,168 @@ export function McpMissingDiagnosisHost({
       }),
     [roomId, runStatuses, runtimePresentationEventsByRunStatusId, selector],
   );
-  if (!diagnosis) return null;
+
   const effectiveRoomKey = roomId ?? runStatuses[0]?.room_id ?? "";
+  const currentSignature = diagnosis?.signature ?? null;
+
+  const [sessionState, setSessionState] = useState<{
+    readonly appearanceEpoch: number;
+    readonly lastNonNullSignature: string | null;
+    readonly nonNullEpoch: number;
+    readonly roomKey: string;
+    readonly signature: string | null;
+  }>(() => ({
+    appearanceEpoch: 0,
+    lastNonNullSignature: currentSignature,
+    nonNullEpoch: 0,
+    roomKey: effectiveRoomKey,
+    signature: currentSignature,
+  }));
+
+  const roomChanged = sessionState.roomKey !== effectiveRoomKey;
+  const signatureChanged = sessionState.signature !== currentSignature;
+  const nextAppearanceEpoch =
+    roomChanged || signatureChanged
+      ? sessionState.appearanceEpoch + 1
+      : sessionState.appearanceEpoch;
+  const switchedNonNullDiagnosis =
+    roomChanged ||
+    (currentSignature !== null &&
+      sessionState.lastNonNullSignature !== null &&
+      sessionState.lastNonNullSignature !== currentSignature);
+  const nextNonNullEpoch = switchedNonNullDiagnosis
+    ? sessionState.nonNullEpoch + 1
+    : sessionState.nonNullEpoch;
+  const nextLastNonNullSignature = roomChanged
+    ? currentSignature
+    : (currentSignature ?? sessionState.lastNonNullSignature);
+
+  if (
+    roomChanged ||
+    signatureChanged ||
+    nextLastNonNullSignature !== sessionState.lastNonNullSignature
+  ) {
+    setSessionState({
+      appearanceEpoch: nextAppearanceEpoch,
+      lastNonNullSignature: nextLastNonNullSignature,
+      nonNullEpoch: nextNonNullEpoch,
+      roomKey: effectiveRoomKey,
+      signature: currentSignature,
+    });
+  }
+
+  const [retryingLockKeys, setRetryingLockKeys] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
+  const [retryErrorState, setRetryErrorState] = useState<{
+    readonly appearanceEpoch: number;
+    readonly message: string;
+    readonly roomKey: string;
+    readonly signature: string;
+  } | null>(null);
+
+  const retryingLockKeysRef = useRef<Set<string>>(new Set());
+  const activeRoomKeyRef = useRef(effectiveRoomKey);
+  const activeSignatureRef = useRef<string | null>(currentSignature);
+  const activeAppearanceEpochRef = useRef(nextAppearanceEpoch);
+  const activeNonNullEpochRef = useRef(nextNonNullEpoch);
+  const mountedRef = useRef(true);
+
+  useLayoutEffect(() => {
+    activeRoomKeyRef.current = effectiveRoomKey;
+    activeSignatureRef.current = currentSignature;
+    activeAppearanceEpochRef.current = nextAppearanceEpoch;
+    activeNonNullEpochRef.current = nextNonNullEpoch;
+  }, [
+    currentSignature,
+    effectiveRoomKey,
+    nextAppearanceEpoch,
+    nextNonNullEpoch,
+  ]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const retryingSet = retryingLockKeysRef.current;
+    return () => {
+      mountedRef.current = false;
+      retryingSet.clear();
+    };
+  }, []);
+
+  if (!diagnosis) return null;
+
+  const retryRunId = diagnosis.retryRunId;
+  const retryLockKey = retryRunId
+    ? `${effectiveRoomKey}::${retryRunId}`
+    : `${effectiveRoomKey}::${diagnosis.retryRunStatusId ?? diagnosis.signature}`;
+  const isRetrying = retryingLockKeys.has(retryLockKey);
+  const activeRetryError =
+    retryErrorState !== null &&
+    retryErrorState.roomKey === effectiveRoomKey &&
+    retryErrorState.signature === diagnosis.signature &&
+    retryErrorState.appearanceEpoch === nextAppearanceEpoch
+      ? retryErrorState.message
+      : null;
+
+  async function handleHostRetry() {
+    if (!diagnosis || !redeliverRoomRun || !retryRunId) return;
+    if (retryingLockKeysRef.current.has(retryLockKey)) return;
+
+    const targetLockKey = retryLockKey;
+    const targetRoomKey = effectiveRoomKey;
+    const targetSignature = diagnosis.signature;
+    const targetNonNullEpoch = activeNonNullEpochRef.current;
+
+    retryingLockKeysRef.current.add(targetLockKey);
+    setRetryingLockKeys((current) => {
+      const next = new Set(current);
+      next.add(targetLockKey);
+      return next;
+    });
+    setRetryErrorState((current) =>
+      current?.roomKey === targetRoomKey &&
+      current.signature === targetSignature
+        ? null
+        : current,
+    );
+
+    try {
+      await redeliverRoomRun(retryRunId);
+    } catch (error) {
+      if (
+        mountedRef.current &&
+        activeRoomKeyRef.current === targetRoomKey &&
+        activeSignatureRef.current === targetSignature &&
+        activeNonNullEpochRef.current === targetNonNullEpoch
+      ) {
+        setRetryErrorState({
+          appearanceEpoch: activeAppearanceEpochRef.current,
+          message: resolveUserSafeRetryError(error, t),
+          roomKey: targetRoomKey,
+          signature: targetSignature,
+        });
+      }
+    } finally {
+      retryingLockKeysRef.current.delete(targetLockKey);
+      setRetryingLockKeys((current) => {
+        if (!current.has(targetLockKey)) return current;
+        const next = new Set(current);
+        next.delete(targetLockKey);
+        return next;
+      });
+    }
+  }
+
   return (
     <McpMissingDiagnosisBar
       diagnosis={diagnosis}
       key={effectiveRoomKey}
+      managedRetryError={activeRetryError}
+      managedRetrying={isRetrying}
+      onClearManagedRetryError={() => setRetryErrorState(null)}
       onRetry={
-        diagnosis.retryable && diagnosis.retryRunId && redeliverRoomRun
-          ? async () => {
-              await redeliverRoomRun(diagnosis.retryRunId!);
-            }
+        diagnosis.retryable && retryRunId && redeliverRoomRun
+          ? handleHostRetry
           : undefined
       }
       tenantId={tenantId}
@@ -108,6 +290,9 @@ export function McpMissingDiagnosisHost({
 
 export interface McpMissingDiagnosisBarProps {
   readonly diagnosis: ActiveRoomMcpDiagnosis | null;
+  readonly managedRetryError?: string | null;
+  readonly managedRetrying?: boolean;
+  readonly onClearManagedRetryError?: () => void;
   readonly onRetry?: () => Promise<void> | void;
   readonly tenantId: string;
 }
@@ -119,10 +304,14 @@ export interface McpMissingDiagnosisBarProps {
  */
 export function McpMissingDiagnosisBar({
   diagnosis,
+  managedRetryError,
+  managedRetrying,
+  onClearManagedRetryError,
   onRetry,
   tenantId,
 }: McpMissingDiagnosisBarProps) {
   const t = useT();
+  const isRetryManagedExternally = managedRetrying !== undefined;
   const [dismissedSignature, setDismissedSignature] = useState<
     string | undefined
   >();
@@ -178,11 +367,14 @@ export function McpMissingDiagnosisBar({
 
   const retryLockKey =
     diagnosis.retryRunId ?? diagnosis.retryRunStatusId ?? diagnosis.signature;
-  const retrying = retryingKeys.has(retryLockKey);
-  const retryError =
-    retryErrorState !== null &&
-    retryErrorState.signature === diagnosis.signature &&
-    retryErrorState.epoch === activeEpoch
+  const retrying = isRetryManagedExternally
+    ? managedRetrying
+    : retryingKeys.has(retryLockKey);
+  const retryError = isRetryManagedExternally
+    ? (managedRetryError ?? null)
+    : retryErrorState !== null &&
+        retryErrorState.signature === diagnosis.signature &&
+        retryErrorState.epoch === activeEpoch
       ? retryErrorState.message
       : null;
 
@@ -215,7 +407,14 @@ export function McpMissingDiagnosisBar({
   const showRetry = Boolean(diagnosis.retryable && onRetry);
 
   async function handleRetry() {
-    if (!diagnosis || !onRetry || retryingKeysRef.current.has(retryLockKey)) {
+    if (!diagnosis || !onRetry) {
+      return;
+    }
+    if (isRetryManagedExternally) {
+      await onRetry();
+      return;
+    }
+    if (retryingKeysRef.current.has(retryLockKey)) {
       return;
     }
     const targetLockKey = retryLockKey;
@@ -342,6 +541,7 @@ export function McpMissingDiagnosisBar({
               data-voice-close=""
               onClick={() => {
                 setRetryErrorState(null);
+                onClearManagedRetryError?.();
                 setDismissedSignature(diagnosis.signature);
               }}
               size="compactIcon"

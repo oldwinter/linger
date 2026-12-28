@@ -142,7 +142,44 @@ function AgentExternalChannelsSectionBody({
   const [bindingOwnerUser, setBindingOwnerUser] = useState("");
   const [bindingSigningSecret, setBindingSigningSecret] = useState("");
   const [bindingMirrorOwner, setBindingMirrorOwner] = useState(true);
-  const [bindingError, setBindingError] = useState<string | null>(null);
+  const scopeKey = `${tenantId}:${agentId}`;
+  const [createBindingError, setCreateBindingError] = useState<string | null>(
+    null,
+  );
+  const [bindingErrorsState, setBindingErrorsState] = useState<{
+    readonly errors: Readonly<Record<string, string>>;
+    readonly scopeKey: string;
+  }>(() => ({ errors: {}, scopeKey }));
+  const bindingErrors =
+    bindingErrorsState.scopeKey === scopeKey ? bindingErrorsState.errors : {};
+
+  function setBindingRowError(bindingId: string, message: string) {
+    setBindingErrorsState((current) => ({
+      errors: {
+        ...(current.scopeKey === scopeKey ? current.errors : {}),
+        [bindingId]: message,
+      },
+      scopeKey,
+    }));
+  }
+
+  function clearBindingRowError(bindingId: string) {
+    setBindingErrorsState((current) => {
+      if (
+        current.scopeKey !== scopeKey ||
+        !Object.hasOwn(current.errors, bindingId)
+      ) {
+        return current;
+      }
+      const next: Record<string, string> = {};
+      for (const [id, msg] of Object.entries(current.errors)) {
+        if (id !== bindingId) {
+          next[id] = msg;
+        }
+      }
+      return { errors: next, scopeKey };
+    });
+  }
   const [threadError, setThreadError] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] =
     useState<PendingDestructiveAction | null>(null);
@@ -262,12 +299,12 @@ function AgentExternalChannelsSectionBody({
           },
         ),
       ),
-    onSuccess: () => {
-      setBindingError(null);
+    onSuccess: (_data, variables) => {
+      clearBindingRowError(variables.bindingId);
       return queryClient.invalidateQueries({ queryKey: bindingsKey });
     },
-    onError: (error) => {
-      setBindingError(errorText(error));
+    onError: (error, variables) => {
+      setBindingRowError(variables.bindingId, errorText(error));
     },
   });
 
@@ -295,6 +332,7 @@ function AgentExternalChannelsSectionBody({
     if (inFlightBindingIdsRef.current.has(binding.id)) {
       return;
     }
+    clearBindingRowError(binding.id);
     markBindingBusy(binding.id);
     try {
       await toggleBinding.mutateAsync({
@@ -302,7 +340,7 @@ function AgentExternalChannelsSectionBody({
         enabled: !binding.enabled,
       });
     } catch {
-      // Mutation onError populates bindingError.
+      // Mutation onError records the error scoped to binding.id.
     } finally {
       unmarkBindingBusy(binding.id);
     }
@@ -318,15 +356,15 @@ function AgentExternalChannelsSectionBody({
       ),
     onSuccess: (_data, binding) => {
       const workspace = binding.workspace_name || binding.workspace_id;
-      setBindingError(null);
+      clearBindingRowError(binding.id);
       setConfirmError(null);
       setPendingConfirm(null);
       setStatusNotice(t(m.bindingRemoveSuccess, { workspace }));
       return queryClient.invalidateQueries({ queryKey: bindingsKey });
     },
-    onError: (error) => {
+    onError: (error, binding) => {
       const message = errorText(error);
-      setBindingError(message);
+      setBindingRowError(binding.id, message);
       setConfirmError(message);
     },
   });
@@ -447,12 +485,12 @@ function AgentExternalChannelsSectionBody({
     if (createBindingSubmittingRef.current || creatingBinding) return;
     const workspaceId = bindingWorkspaceId.trim();
     if (!workspaceId) {
-      setBindingError(t(m.bindingWorkspaceRequired));
+      setCreateBindingError(t(m.bindingWorkspaceRequired));
       return;
     }
     createBindingSubmittingRef.current = true;
     setCreatingBinding(true);
-    setBindingError(null);
+    setCreateBindingError(null);
     pendingSigningSecretRef.current = bindingSigningSecret.trim() || null;
     try {
       const signingSecret = pendingSigningSecretRef.current;
@@ -493,11 +531,11 @@ function AgentExternalChannelsSectionBody({
       setBindingOwnerUser("");
       setBindingSigningSecret("");
       setBindingMirrorOwner(true);
-      setBindingError(null);
+      setCreateBindingError(null);
       setShowAddBinding(false);
     } catch (error) {
       if (mountedRef.current) {
-        setBindingError(errorText(error));
+        setCreateBindingError(errorText(error));
       }
     } finally {
       pendingSigningSecretRef.current = null;
@@ -702,7 +740,7 @@ function AgentExternalChannelsSectionBody({
           <Button
             aria-expanded={showAddBinding}
             onClick={() => {
-              setBindingError(null);
+              setCreateBindingError(null);
               setShowAddBinding((open) => !open);
             }}
             size="compact"
@@ -843,9 +881,9 @@ function AgentExternalChannelsSectionBody({
               <span>{t(m.bindingMirrorOwnerLabel)}</span>
             </label>
 
-            {bindingError ? (
+            {createBindingError ? (
               <p className="text-xs text-destructive" role="alert">
-                {bindingError}
+                {createBindingError}
               </p>
             ) : null}
 
@@ -860,15 +898,6 @@ function AgentExternalChannelsSectionBody({
               </Button>
             </div>
           </form>
-        ) : null}
-
-        {!showAddBinding && bindingError ? (
-          <p
-            className="border-t border-border/60 px-3 py-2 text-xs text-app-danger"
-            role="alert"
-          >
-            {bindingError}
-          </p>
         ) : null}
 
         {bindingsQuery.isLoading ? (
@@ -893,15 +922,30 @@ function AgentExternalChannelsSectionBody({
         ) : bindings.length === 0 ? (
           <div className="p-3 text-xs text-app-muted">{t(m.bindingsEmpty)}</div>
         ) : (
-          bindings.map((binding) => (
-            <BindingRow
-              binding={binding}
-              busy={busyBindingIds.has(binding.id)}
-              key={binding.id}
-              onDelete={() => openConfirm({ kind: "delete-binding", binding })}
-              onToggle={() => void handleToggleBinding(binding)}
-            />
-          ))
+          bindings.map((binding) => {
+            const rowError = bindingErrors[binding.id];
+            return (
+              <div key={binding.id}>
+                <BindingRow
+                  binding={binding}
+                  busy={busyBindingIds.has(binding.id)}
+                  onDelete={() =>
+                    openConfirm({ kind: "delete-binding", binding })
+                  }
+                  onToggle={() => void handleToggleBinding(binding)}
+                />
+                {rowError ? (
+                  <p
+                    className="border-t border-border/60 px-3 py-1.5 text-xs text-app-danger"
+                    data-testid={`binding-error-${binding.id}`}
+                    role="alert"
+                  >
+                    {rowError}
+                  </p>
+                ) : null}
+              </div>
+            );
+          })
         )}
       </SettingsGroup>
 

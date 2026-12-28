@@ -884,4 +884,133 @@ describe("AgentExternalChannelsSection", () => {
       screen.getByRole("button", { name: "Disconnect Alpha Team" }),
     ).not.toBeDisabled();
   });
+
+  it("preserves binding A failure alert when concurrent binding B toggle succeeds in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const pending = new Map<
+      string,
+      { resolve: (result: "ok" | "fail") => void }
+    >();
+    const enabledById: Record<string, boolean> = {
+      "binding-a": false,
+      "binding-b": false,
+    };
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        () => ({
+          items: [
+            {
+              agent_id: "agent-codex",
+              created_at: "2026-12-01T00:00:00Z",
+              credentials: { has_signing_secret: true },
+              enabled: enabledById["binding-a"]!,
+              id: "binding-a",
+              provider: "slack" as const,
+              relay_route_id: "route-a",
+              tenant_id: runtime.seed.tenant.id,
+              updated_at: "2026-12-01T00:00:00Z",
+              workspace_id: "T_ALPHA",
+              workspace_name: "Alpha Team",
+            },
+            {
+              agent_id: "agent-codex",
+              created_at: "2026-12-01T00:00:00Z",
+              credentials: { has_signing_secret: true },
+              enabled: enabledById["binding-b"]!,
+              id: "binding-b",
+              provider: "github" as const,
+              relay_route_id: "route-b",
+              tenant_id: runtime.seed.tenant.id,
+              updated_at: "2026-12-01T00:00:00Z",
+              workspace_id: "org/beta",
+              workspace_name: "Beta Org",
+            },
+          ],
+        }),
+      )
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}",
+        async ({ params }) => {
+          const id = params.bindingId!;
+          const outcome = await new Promise<"ok" | "fail">((resolve) => {
+            pending.set(id, { resolve });
+          });
+          if (outcome === "fail") {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: "CONFLICT",
+                  message: "Alpha toggle rejected",
+                },
+              }),
+              {
+                headers: { "content-type": "application/json" },
+                status: 409,
+              },
+            );
+          }
+          enabledById[id] = !enabledById[id];
+          return {
+            agent_id: "agent-codex",
+            created_at: "2026-12-01T00:00:00Z",
+            credentials: { has_signing_secret: true },
+            enabled: enabledById[id],
+            id,
+            provider: id === "binding-a" ? "slack" : "github",
+            relay_route_id: id === "binding-a" ? "route-a" : "route-b",
+            tenant_id: runtime.seed.tenant.id,
+            updated_at: "2026-12-01T00:00:00Z",
+            workspace_id: id === "binding-a" ? "T_ALPHA" : "org/beta",
+            workspace_name: id === "binding-a" ? "Alpha Team" : "Beta Org",
+          };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AgentExternalChannelsSection
+              agentId="agent-codex"
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const toggleA = await screen.findByRole("button", {
+      name: "Enable Alpha Team",
+    });
+    const toggleB = screen.getByRole("button", { name: "Enable Beta Org" });
+
+    fireEvent.click(toggleA);
+    fireEvent.click(toggleB);
+    await waitFor(() => {
+      expect(pending.has("binding-a")).toBe(true);
+      expect(pending.has("binding-b")).toBe(true);
+    });
+
+    // Reject A and observe A's error alert.
+    pending.get("binding-a")?.resolve("fail");
+    expect(
+      await screen.findByTestId("binding-error-binding-a"),
+    ).toHaveTextContent("Alpha toggle rejected");
+
+    // Resolve B -> B succeeds, and A's error alert MUST remain visible!
+    pending.get("binding-b")?.resolve("ok");
+    expect(
+      await screen.findByRole("button", { name: "Disable Beta Org" }),
+    ).toBeVisible();
+    expect(screen.getByTestId("binding-error-binding-a")).toHaveTextContent(
+      "Alpha toggle rejected",
+    );
+  });
 });

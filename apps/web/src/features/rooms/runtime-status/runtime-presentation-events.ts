@@ -212,6 +212,21 @@ function resolveSegmentIdentity(
   };
 }
 
+function allocateUniqueKey(usedKeys: Set<string>, baseKey: string): string {
+  if (!usedKeys.has(baseKey)) {
+    usedKeys.add(baseKey);
+    return baseKey;
+  }
+  let occurrence = 2;
+  let candidate = `${baseKey}#${occurrence}`;
+  while (usedKeys.has(candidate)) {
+    occurrence += 1;
+    candidate = `${baseKey}#${occurrence}`;
+  }
+  usedKeys.add(candidate);
+  return candidate;
+}
+
 export function projectRuntimeChatPresentation(
   records: readonly TeamHubRuntimePresentationEventRecord[],
 ): RuntimeChatPresentation {
@@ -219,6 +234,8 @@ export function projectRuntimeChatPresentation(
     return { items: [] };
   }
   const placedMessageIds = new Set<string>();
+  const usedStatusKeys = new Set<string>();
+  const usedThinkingKeys = new Set<string>();
   const items: RuntimeChatPresentationItem[] = [];
   const activities = new Map<string, MutableActivity>();
   let currentPlan: RuntimePlanPresentation | undefined;
@@ -264,8 +281,9 @@ export function projectRuntimeChatPresentation(
           : { progress: { ...activity.progress } }),
         title: activity.title,
       }));
+    const statusKey = allocateUniqueKey(usedStatusKeys, segment.segmentId);
     items.push({
-      key: segment.segmentId,
+      key: statusKey,
       segmentId: segment.segmentId,
       ...(segment.queueAhead === undefined
         ? {}
@@ -296,7 +314,7 @@ export function projectRuntimeChatPresentation(
       if (!placedMessageIds.has(messageId)) {
         placedMessageIds.add(messageId);
         items.push({
-          key: `output:${segment.segmentId}:${messageId}`,
+          key: `output:${statusKey}:${messageId}`,
           messageId,
           segmentId: segment.segmentId,
           type: "message",
@@ -396,10 +414,14 @@ export function projectRuntimeChatPresentation(
         selected.terminalOutcome = undefined;
         selected.failure = undefined;
         if (event.status === "thinking") {
-          const thinkingKey =
+          const baseThinkingKey =
             ordinalInfo.validOrdinal !== undefined
               ? `thinking:${ordinalInfo.validOrdinal.toString()}`
               : `thinking:fallback:${recordIndex}`;
+          const thinkingKey = allocateUniqueKey(
+            usedThinkingKeys,
+            baseThinkingKey,
+          );
           selected.marks.push({
             key: thinkingKey,
             ...(currentTitle === undefined ? {} : { title: currentTitle }),

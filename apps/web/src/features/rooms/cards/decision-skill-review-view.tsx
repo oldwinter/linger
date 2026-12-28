@@ -209,7 +209,11 @@ export function SkillReviewDecision({
             data-testid="skill-confirm-incomplete-warning"
             role="alert"
           >
-            {t(skillReviewGuardMessages.approvalBlocked)}
+            {t(
+              decision.canDecide
+                ? skillReviewGuardMessages.approvalBlocked
+                : skillReviewGuardMessages.approvalBlockedReadOnly,
+            )}
           </p>
         ) : null}
 

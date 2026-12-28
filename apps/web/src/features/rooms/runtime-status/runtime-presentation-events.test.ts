@@ -671,3 +671,80 @@ it("preserves input order for activity ordinals ['50', null] and disjoint keys f
     expect(keys).toEqual(["thinking:1", "thinking:fallback:1"]);
   }
 });
+
+it("treats negative ordinals as malformed and preserves input order for activity ordinals ['50', '-1']", () => {
+  const presentation = projectRuntimeChatPresentation([
+    {
+      event: {
+        activity_id: "act-50",
+        kind: "tool",
+        title: "First tool",
+        type: "activity.started",
+      },
+      event_ordinal: "50",
+      segment_id: "segment-neg",
+    },
+    {
+      event: {
+        activity_id: "act-neg",
+        kind: "tool",
+        title: "Second tool",
+        type: "activity.started",
+      },
+      event_ordinal: "-1",
+      segment_id: "segment-neg",
+    },
+  ]);
+
+  const statusItem = presentation.items[0];
+  expect(statusItem?.type).toBe("status");
+  if (statusItem?.type === "status") {
+    expect(statusItem.activities?.map((a) => a.activityId)).toEqual([
+      "act-50",
+      "act-neg",
+    ]);
+  }
+});
+
+it("disambiguates colliding normalized thinking ordinals ['1', '01'] and repeated/adversarial segment keys ['A', null, 'A', 'A#2']", () => {
+  const thinkingPresentation = projectRuntimeChatPresentation([
+    {
+      event: { status: "thinking", title: "One", type: "status.changed" },
+      event_ordinal: "1",
+      segment_id: "segment-think-dup",
+    },
+    {
+      event: { status: "thinking", title: "Zero-one", type: "status.changed" },
+      event_ordinal: "01",
+      segment_id: "segment-think-dup",
+    },
+  ]);
+
+  const thinkStatus = thinkingPresentation.items[0];
+  expect(thinkStatus?.type).toBe("status");
+  if (thinkStatus?.type === "status") {
+    const keys = (thinkStatus.marks ?? [])
+      .filter((mark) => mark.type === "thinking")
+      .map((mark) => mark.key);
+    expect(keys).toEqual(["thinking:1", "thinking:1#2"]);
+    expect(new Set(keys).size).toBe(2);
+  }
+
+  const repeatedSegments = projectRuntimeChatPresentation([
+    statusRecord("1", "working", undefined, "A"),
+    {
+      event: { status: "working", type: "status.changed" },
+      event_ordinal: "2",
+      segment_id: null,
+    } as unknown as TeamHubRuntimePresentationEventRecord,
+    statusRecord("3", "working", undefined, "A"),
+    statusRecord("4", "working", undefined, "A#2"),
+  ]);
+
+  const statusKeys = repeatedSegments.items
+    .filter((item) => item.type === "status")
+    .map((item) => item.key);
+  expect(statusKeys).toHaveLength(4);
+  expect(new Set(statusKeys).size).toBe(4);
+  expect(statusKeys).toEqual(["A", "segment-fallback-2", "A#2", "A#2#2"]);
+});

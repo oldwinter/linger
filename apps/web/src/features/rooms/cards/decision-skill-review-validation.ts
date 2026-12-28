@@ -51,12 +51,26 @@ function parseValidToolsStatus(
 }
 
 function extractValidStrings(raw: unknown): {
+  readonly hasMalformedContainer: boolean;
   readonly hasMalformedEntries: boolean;
   readonly isArray: boolean;
   readonly items: readonly string[];
 } {
+  if (raw === null || raw === undefined) {
+    return {
+      hasMalformedContainer: false,
+      hasMalformedEntries: false,
+      isArray: false,
+      items: [],
+    };
+  }
   if (!Array.isArray(raw)) {
-    return { hasMalformedEntries: false, isArray: false, items: [] };
+    return {
+      hasMalformedContainer: true,
+      hasMalformedEntries: true,
+      isArray: false,
+      items: [],
+    };
   }
   const items: string[] = [];
   let hasMalformedEntries = false;
@@ -67,7 +81,12 @@ function extractValidStrings(raw: unknown): {
       hasMalformedEntries = true;
     }
   }
-  return { hasMalformedEntries, isArray: true, items };
+  return {
+    hasMalformedContainer: false,
+    hasMalformedEntries,
+    isArray: true,
+    items,
+  };
 }
 
 export function analyzeSkillReview(
@@ -77,11 +96,10 @@ export function analyzeSkillReview(
   const expected = expectedReviewAction(parentAction);
   const rawAction = parseValidAction(review.action);
   const actionConsistent =
-    rawAction !== undefined &&
-    (expected === undefined || rawAction === expected);
+    expected !== undefined && rawAction !== undefined && rawAction === expected;
   const displayAction: ValidSkillReviewAction | null = actionConsistent
     ? rawAction
-    : (expected ?? rawAction ?? null);
+    : (expected ?? null);
 
   const allowedParsed = extractValidStrings(review.allowed_tools);
   const elevatedParsed = extractValidStrings(review.elevated_tools);
@@ -96,24 +114,32 @@ export function analyzeSkillReview(
   let toolsStatusConsistent = false;
   if (status === "empty") {
     toolsStatusConsistent =
+      !allowedParsed.hasMalformedContainer &&
       !allowedParsed.hasMalformedEntries &&
       allowedParsed.items.length === 0 &&
+      !elevatedParsed.hasMalformedContainer &&
       !elevatedParsed.hasMalformedEntries &&
       elevatedParsed.items.length === 0;
   } else if (status === "declared") {
     toolsStatusConsistent =
       allowedParsed.isArray &&
+      !allowedParsed.hasMalformedContainer &&
       !allowedParsed.hasMalformedEntries &&
       allowedParsed.items.length > 0 &&
+      !elevatedParsed.hasMalformedContainer &&
       !elevatedParsed.hasMalformedEntries &&
       elevatedParsed.items.length === 0;
   } else if (status === "elevated") {
     toolsStatusConsistent =
       allowedParsed.isArray &&
+      !allowedParsed.hasMalformedContainer &&
       !allowedParsed.hasMalformedEntries &&
       allowedParsed.items.length > 0 &&
+      elevatedParsed.isArray &&
+      !elevatedParsed.hasMalformedContainer &&
       !elevatedParsed.hasMalformedEntries &&
-      elevatedParsed.items.length > 0;
+      elevatedParsed.items.length > 0 &&
+      elevatedParsed.items.every((tool) => allowedSet.has(tool));
   }
 
   const toolsDisplayMode: SkillReviewAnalysis["toolsDisplayMode"] =
@@ -140,12 +166,10 @@ export function analyzeSkillReview(
     review.file_count >= 0;
   const fileCount = hasValidFileCount ? review.file_count : null;
 
-  const trimmedSha =
-    typeof review.package_sha256 === "string"
-      ? review.package_sha256.trim()
-      : "";
-  const hasValidDigest = SHA256_HEX_PATTERN.test(trimmedSha);
-  const digestDisplay = hasValidDigest ? `${trimmedSha.slice(0, 16)}…` : "—";
+  const rawSha =
+    typeof review.package_sha256 === "string" ? review.package_sha256 : "";
+  const hasValidDigest = SHA256_HEX_PATTERN.test(rawSha);
+  const digestDisplay = hasValidDigest ? `${rawSha.slice(0, 16)}…` : "—";
 
   const consistentForApproval =
     actionConsistent &&

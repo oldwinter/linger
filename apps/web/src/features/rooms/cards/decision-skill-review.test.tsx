@@ -1,10 +1,24 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { setLanguage } from "@/i18n/language";
 
+import { ApprovalUxCardProvider } from "./approval-ux-lingerx/approval-ux-card-context";
+import {
+  getActiveApprovalCard,
+  makeApprovalUxScopeKey,
+  registerApprovalUxHost,
+  resetApprovalUxStoreForTest,
+} from "./approval-ux-lingerx/approval-ux-store";
 import { isSkillReviewConsistentForApproval } from "./decision-skill-review-validation";
+import { SkillReviewDecision } from "./decision-skill-review-view";
 import { RoomMessageCard } from "./room-message-card";
 import type { DecisionMessageCard } from "./room-message-card-contract";
 
@@ -62,6 +76,7 @@ function makeSkillCard(
 describe("Skill publish and install confirmation card", () => {
   afterEach(async () => {
     cleanup();
+    resetApprovalUxStoreForTest();
     await setLanguage("en");
   });
 
@@ -319,5 +334,238 @@ describe("Skill publish and install confirmation card", () => {
         "skill_install",
       ),
     ).toBe(false);
+  });
+
+  it("blocks approval on click and registered keyboard shortcut for malformed containers, disjoint lists, unknown parent action, and padded SHA-256 while keeping decline enabled", async () => {
+    const validBase = {
+      action: "install" as const,
+      allowed_tools: ["Read"],
+      allowed_tools_status: "declared" as const,
+      description: "Automates release verification checks.",
+      elevated_tools: [] as string[],
+      file_count: 4,
+      manifest_version: "1.2.0",
+      package_sha256: "a".repeat(64),
+      skill_name: "release-verifier",
+      source: "https://github.com/acme/skills/release-verifier",
+    };
+
+    const negativeCases: ReadonlyArray<{
+      readonly directView?: boolean;
+      readonly label: string;
+      readonly parentAction: string;
+      readonly review: Record<string, unknown>;
+      readonly expectedApproveName: string;
+      readonly expectedDenyName: string;
+    }> = [
+      {
+        expectedApproveName: "Approve & install",
+        expectedDenyName: "Don't install",
+        label: "string elevated_tools under declared status",
+        parentAction: "skill_install",
+        review: { ...validBase, elevated_tools: "Bash" },
+      },
+      {
+        expectedApproveName: "Approve & install",
+        expectedDenyName: "Don't install",
+        label: "string allowed_tools under empty status",
+        parentAction: "skill_install",
+        review: {
+          ...validBase,
+          allowed_tools: "Bash",
+          allowed_tools_status: "empty",
+        },
+      },
+      {
+        expectedApproveName: "Approve & install",
+        expectedDenyName: "Don't install",
+        label: "disjoint elevated_tools not in allowed_tools",
+        parentAction: "skill_install",
+        review: {
+          ...validBase,
+          allowed_tools: ["Read"],
+          allowed_tools_status: "elevated",
+          elevated_tools: ["Bash"],
+        },
+      },
+      {
+        directView: true,
+        expectedApproveName: "Approve",
+        expectedDenyName: "Deny",
+        label: "unknown parent action with valid review action",
+        parentAction: "skill_unknown",
+        review: { ...validBase },
+      },
+      {
+        expectedApproveName: "Approve & install",
+        expectedDenyName: "Don't install",
+        label: "whitespace-padded 64-hex digest",
+        parentAction: "skill_install",
+        review: { ...validBase, package_sha256: ` ${"a".repeat(64)} ` },
+      },
+    ];
+
+    for (const testCase of negativeCases) {
+      resetApprovalUxStoreForTest();
+      const scopeKey = makeApprovalUxScopeKey("tenant_acme", "room_1");
+      const unregisterHost = registerApprovalUxHost(scopeKey);
+      const onDecision = vi.fn();
+      const card = makeSkillCard(
+        testCase.review,
+        testCase.parentAction as "skill_install",
+      );
+
+      try {
+        if (testCase.directView) {
+          render(
+            <StrictMode>
+              <ApprovalUxCardProvider
+                card={card}
+                currentActorId={sponsor.id}
+                forceActive
+                roomId="room_1"
+                tenantId="tenant_acme"
+              >
+                <SkillReviewDecision
+                  agentName="Nova"
+                  card={card}
+                  decision={{
+                    canDecide: true,
+                    card,
+                    currentCard: () => card,
+                    error: "",
+                    isCurrent: () => true,
+                    owner: true,
+                    submit: async (input) => {
+                      onDecision({
+                        decision: input.decision,
+                        expectedVersion: card.version,
+                        requestId: card.decision_id,
+                      });
+                      return true;
+                    },
+                    submitting: false,
+                  }}
+                  onOpenChange={() => undefined}
+                  open={false}
+                  review={card.agent_change!.skill_review!}
+                />
+              </ApprovalUxCardProvider>
+            </StrictMode>,
+          );
+        } else {
+          render(
+            <StrictMode>
+              <RoomMessageCard
+                card={card}
+                currentActorId={sponsor.id}
+                messageId={`msg_${testCase.label}`}
+                onDecision={onDecision}
+                roomId="room_1"
+                tenantId="tenant_acme"
+              />
+            </StrictMode>,
+          );
+        }
+
+        expect(
+          await screen.findByTestId("skill-confirm-incomplete-warning"),
+        ).toHaveAttribute("role", "alert");
+
+        const approveButton = screen.getByRole("button", {
+          name: testCase.expectedApproveName,
+        });
+        expect(approveButton).toBeDisabled();
+        fireEvent.click(approveButton);
+        expect(onDecision).not.toHaveBeenCalled();
+
+        // Registered keyboard shortcut action for approve MUST be disabled and no-op.
+        await waitFor(() => {
+          const registered = getActiveApprovalCard(scopeKey);
+          const approveShortcut = registered?.actions.find(
+            (action) => action.kind === "approve",
+          );
+          expect(approveShortcut?.disabled).toBe(true);
+        });
+        const approveShortcut = getActiveApprovalCard(scopeKey)?.actions.find(
+          (action) => action.kind === "approve",
+        );
+        approveShortcut?.invoke();
+        expect(onDecision).not.toHaveBeenCalled();
+
+        // Decline remains clickable when canDecide is true.
+        fireEvent.click(
+          screen.getByRole("button", { name: testCase.expectedDenyName }),
+        );
+        expect(onDecision).toHaveBeenCalledTimes(1);
+        expect(onDecision).toHaveBeenCalledWith(
+          expect.objectContaining({ decision: "deny" }),
+        );
+      } finally {
+        unregisterHost();
+        cleanup();
+      }
+    }
+  });
+
+  it("uses plain permission wording without developer jargon and gates decline guidance on canDecide", async () => {
+    const degradedReview = {
+      allowed_tools: null as unknown as string[],
+      allowed_tools_status: "scoped" as unknown as "declared",
+      elevated_tools: null as unknown as string[],
+      package_sha256: null as unknown as string,
+    };
+
+    // Pending (canDecide=true): plain language, no "metadata", includes decline guidance.
+    render(
+      <StrictMode>
+        <RoomMessageCard
+          card={makeSkillCard(degradedReview)}
+          currentActorId={sponsor.id}
+          messageId="msg_copy_pending"
+          onDecision={vi.fn()}
+          roomId="room_1"
+          tenantId="tenant_acme"
+        />
+      </StrictMode>,
+    );
+
+    const summary = await screen.findByTestId("skill-confirm-review-summary");
+    expect(summary.textContent?.toLowerCase()).not.toContain("metadata");
+    expect(
+      screen.getByTestId("skill-confirm-incomplete-warning").textContent,
+    ).toContain("You can still decline");
+    cleanup();
+
+    // Historical succeeded and denied cards (canDecide=false): never promises unavailable decline action.
+    for (const terminalStatus of ["succeeded", "denied"] as const) {
+      const card: DecisionMessageCard = {
+        ...makeSkillCard(degradedReview),
+        status: terminalStatus,
+      };
+      render(
+        <StrictMode>
+          <RoomMessageCard
+            card={card}
+            currentActorId={sponsor.id}
+            messageId={`msg_copy_${terminalStatus}`}
+            onDecision={vi.fn()}
+            roomId="room_1"
+            tenantId="tenant_acme"
+          />
+        </StrictMode>,
+      );
+
+      const warning = await screen.findByTestId(
+        "skill-confirm-incomplete-warning",
+      );
+      expect(warning.textContent).not.toContain("You can still decline");
+      expect(
+        screen
+          .getByTestId("skill-confirm-review-summary")
+          .textContent?.toLowerCase(),
+      ).not.toContain("metadata");
+      cleanup();
+    }
   });
 });

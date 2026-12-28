@@ -11,16 +11,22 @@ export interface EventOrdinalSortKey {
   readonly subIndex: number;
 }
 
-const INTEGER_STRING_PATTERN = /^-?\d+$/u;
+const NON_NEGATIVE_INTEGER_STRING_PATTERN = /^\d+$/u;
 
 export function parseValidEventOrdinal(ordinal: unknown): bigint | undefined {
-  if (typeof ordinal === "bigint") return ordinal;
-  if (typeof ordinal === "number" && Number.isSafeInteger(ordinal)) {
+  if (typeof ordinal === "bigint") {
+    return ordinal >= 0n ? ordinal : undefined;
+  }
+  if (
+    typeof ordinal === "number" &&
+    Number.isSafeInteger(ordinal) &&
+    ordinal >= 0
+  ) {
     return BigInt(ordinal);
   }
   if (typeof ordinal === "string") {
     const trimmed = ordinal.trim();
-    if (INTEGER_STRING_PATTERN.test(trimmed)) {
+    if (NON_NEGATIVE_INTEGER_STRING_PATTERN.test(trimmed)) {
       return BigInt(trimmed);
     }
   }

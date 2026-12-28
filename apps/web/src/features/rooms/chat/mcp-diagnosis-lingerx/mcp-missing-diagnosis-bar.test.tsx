@@ -14,7 +14,10 @@ import {
   resetVoiceUiForTest,
   voiceRiskyTarget,
 } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
-import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import {
+  TeamHubError,
+  TeamHubTransportError,
+} from "@/features/teamhub/teamhub-error";
 import type {
   TeamHubRunStatus,
   TeamHubRuntimePresentationEventRecord,
@@ -436,11 +439,13 @@ describe("McpMissingDiagnosisBar", () => {
         </StrictMode>,
       );
 
-      // Curated TeamHubError message surfaces cleanly.
+      // Curated TeamHubError message surfaces cleanly via safe localized error mapping.
       fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
       const alert = await screen.findByTestId("mcp-diagnosis-retry-error");
       expect(alert).toHaveAttribute("role", "alert");
-      expect(alert.textContent).toBe("The server ran into a problem.");
+      expect(alert.textContent).toBe(
+        "Something went wrong on the server. Try again.",
+      );
       expect(screen.getByTestId("mcp-diagnosis-retry")).not.toBeDisabled();
 
       // Malformed Error with message: null does not throw in catch and renders safe fallback.
@@ -478,7 +483,9 @@ describe("McpMissingDiagnosisBar", () => {
       fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
       expect(
         await screen.findByTestId("mcp-diagnosis-retry-error"),
-      ).toHaveTextContent("Temporary outage");
+      ).toHaveTextContent(
+        "The server is temporarily unavailable. Try again shortly.",
+      );
 
       rerender(
         <StrictMode>
@@ -628,5 +635,193 @@ describe("McpMissingDiagnosisBar", () => {
       cleanup();
       resetVoiceUiForTest();
     }
+  });
+
+  it("retains in-flight retry lock in McpMissingDiagnosisHost when diagnosis temporarily vanishes and returns in StrictMode", async () => {
+    let resolveRedeliver!: () => void;
+    const redeliverRoomRun = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveRedeliver = resolve;
+        }),
+    );
+
+    const runStatuses = [
+      makeRunStatus({ id: "rs_vanish", run_id: "run_vanish" }),
+    ];
+    const degradedEvents: Readonly<
+      Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
+    > = {
+      rs_vanish: [
+        {
+          event: {
+            mcp_diagnosis: {
+              retryable: true,
+              servers: [
+                {
+                  display_name: "GitHub",
+                  reason: "start_failed",
+                  retryable: true,
+                  server_id: "github",
+                },
+              ],
+              settings_route: "/settings/services#mcp",
+              status: "degraded",
+            },
+            status: "working",
+            type: "status.changed",
+          },
+          event_ordinal: "1",
+          segment_id: "seg_vanish",
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <StrictMode>
+        <MemoryRouter>
+          <McpMissingDiagnosisHost
+            redeliverRoomRun={redeliverRoomRun}
+            roomId="room_1"
+            runStatuses={runStatuses}
+            runtimePresentationEventsByRunStatusId={degradedEvents}
+            tenantId="tenant_acme"
+          />
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    // Start Retry A (stays pending).
+    fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+    expect(redeliverRoomRun).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("mcp-diagnosis-retry")).toBeDisabled();
+
+    // Diagnosis temporarily vanishes (unmounting McpMissingDiagnosisBar).
+    rerender(
+      <StrictMode>
+        <MemoryRouter>
+          <McpMissingDiagnosisHost
+            redeliverRoomRun={redeliverRoomRun}
+            roomId="room_1"
+            runStatuses={runStatuses}
+            runtimePresentationEventsByRunStatusId={{ rs_vanish: [] }}
+            tenantId="tenant_acme"
+          />
+        </MemoryRouter>
+      </StrictMode>,
+    );
+    expect(screen.queryByTestId("mcp-missing-diagnosis-bar")).toBeNull();
+
+    // Identical diagnosis returns before Retry A settles -> recreated Bar inherits active lock.
+    rerender(
+      <StrictMode>
+        <MemoryRouter>
+          <McpMissingDiagnosisHost
+            redeliverRoomRun={redeliverRoomRun}
+            roomId="room_1"
+            runStatuses={runStatuses}
+            runtimePresentationEventsByRunStatusId={degradedEvents}
+            tenantId="tenant_acme"
+          />
+        </MemoryRouter>
+      </StrictMode>,
+    );
+    const recreatedRetry = screen.getByTestId("mcp-diagnosis-retry");
+    expect(recreatedRetry).toBeDisabled();
+    fireEvent.click(recreatedRetry);
+    expect(redeliverRoomRun).toHaveBeenCalledTimes(1);
+
+    // Settle Retry A -> button unlocks cleanly.
+    resolveRedeliver();
+    await waitFor(() => {
+      expect(screen.getByTestId("mcp-diagnosis-retry")).not.toBeDisabled();
+    });
+  });
+
+  it("never leaks raw technical strings from TeamHubError or TeamHubTransportError in retry feedback", async () => {
+    const rawInjections = [
+      new TeamHubTransportError("TypeError: Failed to fetch"),
+      new TeamHubTransportError("ECONNRESET upstream tcp"),
+      new TeamHubError({
+        code: "UPSTREAM_SOCKET_ERROR",
+        message: "TypeError: Failed to fetch",
+        status: 400,
+      }),
+      new TeamHubError({
+        code: "INTERNAL_ERROR",
+        message: "ECONNRESET upstream tcp",
+        status: 500,
+      }),
+    ];
+
+    for (const injected of rawInjections) {
+      const onRetry = vi.fn().mockRejectedValueOnce(injected);
+      render(
+        <StrictMode>
+          <MemoryRouter>
+            <McpMissingDiagnosisBar
+              diagnosis={sampleDiagnosis}
+              onRetry={onRetry}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </StrictMode>,
+      );
+
+      fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+      const alert = await screen.findByTestId("mcp-diagnosis-retry-error");
+      expect(alert).toHaveAttribute("role", "alert");
+      expect(alert.textContent).not.toContain("TypeError: Failed to fetch");
+      expect(alert.textContent).not.toContain("ECONNRESET upstream tcp");
+      expect(alert.textContent?.trim().length).toBeGreaterThan(0);
+      cleanup();
+    }
+  });
+
+  it("treats negative event_ordinal as malformed so healthy recovery after degraded ordinal 50 clears diagnosis", () => {
+    const runStatus = makeRunStatus({ id: "rs_neg_ord", run_id: "run_neg" });
+    const result = selectActiveRoomMcpDiagnosis({
+      roomId: "room_1",
+      runStatuses: [runStatus],
+      runtimePresentationEventsByRunStatusId: {
+        rs_neg_ord: [
+          {
+            event: {
+              mcp_diagnosis: {
+                retryable: true,
+                servers: [
+                  {
+                    display_name: "GitHub",
+                    reason: "start_failed",
+                    retryable: true,
+                    server_id: "github",
+                  },
+                ],
+                settings_route: "/settings/services#mcp",
+                status: "degraded",
+              },
+              status: "working",
+              type: "status.changed",
+            },
+            event_ordinal: "50",
+            segment_id: "seg_neg",
+          },
+          {
+            event: {
+              mcp_diagnosis: {
+                retryable: false,
+                servers: [],
+                status: "healthy",
+              },
+              status: "working",
+              type: "status.changed",
+            },
+            event_ordinal: "-1",
+            segment_id: "seg_neg",
+          },
+        ],
+      },
+    });
+    expect(result).toBeNull();
   });
 });

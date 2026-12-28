@@ -22,6 +22,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -52,6 +53,7 @@ const LazyMediaAnnotationStudio = lazy(async () => ({
 
 const ZOOM_STEPS = [1, 1.5, 2, 3] as const;
 const DOWNLOAD_GESTURE_COOLDOWN_MS = 400;
+const HIDE_GESTURE_COOLDOWN_MS = 400;
 
 function formatLightboxTimestamp(iso: string | null | undefined): string {
   if (!iso) return "";
@@ -121,7 +123,8 @@ export function GalleryLightbox({
   const [downloadingVersionIds, setDownloadingVersionIds] = useState<
     ReadonlySet<string>
   >(() => new Set<string>());
-  const [hiding, setHiding] = useState(false);
+  const [hideInFlight, setHideInFlight] = useState(false);
+  const [hideCooldownActive, setHideCooldownActive] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState<{
     readonly status: "copied" | "failed";
     readonly versionId: string;
@@ -131,6 +134,8 @@ export function GalleryLightbox({
   const downloadCooldownTimersRef = useRef<Map<string, number>>(new Map());
   const copyInFlightVersionIdsRef = useRef<Set<string>>(new Set());
   const hideInFlightRef = useRef(false);
+  const hideCooldownUntilRef = useRef(0);
+  const hideCooldownTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
 
   const activeVersionId = item?.document_version_id ?? null;
@@ -155,6 +160,11 @@ export function GalleryLightbox({
       downloadCooldowns.clear();
       copyInFlight.clear();
       hideInFlightRef.current = false;
+      hideCooldownUntilRef.current = 0;
+      if (hideCooldownTimerRef.current !== null) {
+        window.clearTimeout(hideCooldownTimerRef.current);
+        hideCooldownTimerRef.current = null;
+      }
       if (copyFeedbackTimerRef.current !== null) {
         window.clearTimeout(copyFeedbackTimerRef.current);
       }
@@ -288,6 +298,10 @@ export function GalleryLightbox({
       return;
     }
     downloadInFlightVersionIdsRef.current.add(targetVersionId);
+    const cooldownTimer = window.setTimeout(() => {
+      downloadCooldownTimersRef.current.delete(targetVersionId);
+    }, DOWNLOAD_GESTURE_COOLDOWN_MS);
+    downloadCooldownTimersRef.current.set(targetVersionId, cooldownTimer);
     setDownloadingVersionIds((current) => {
       const next = new Set(current);
       next.add(targetVersionId);
@@ -295,10 +309,6 @@ export function GalleryLightbox({
     });
     try {
       if (image.blob) {
-        const timer = window.setTimeout(() => {
-          downloadCooldownTimersRef.current.delete(targetVersionId);
-        }, DOWNLOAD_GESTURE_COOLDOWN_MS);
-        downloadCooldownTimersRef.current.set(targetVersionId, timer);
         triggerArtifactDownload(image.blob, targetFilename);
         return;
       }
@@ -313,6 +323,12 @@ export function GalleryLightbox({
       }
       triggerArtifactDownload(downloaded.blob, targetFilename);
     } catch {
+      const activeTimer =
+        downloadCooldownTimersRef.current.get(targetVersionId);
+      if (activeTimer !== undefined) {
+        window.clearTimeout(activeTimer);
+        downloadCooldownTimersRef.current.delete(targetVersionId);
+      }
       if (
         mountedRef.current &&
         activeVersionIdRef.current === targetVersionId
@@ -400,17 +416,37 @@ export function GalleryLightbox({
     }
   }
 
-  async function handleLightboxHide() {
-    if (!item || hideInFlightRef.current) return;
+  async function handleLightboxHide(
+    event?: ReactMouseEvent<HTMLButtonElement>,
+  ) {
+    if (
+      !item ||
+      hideInFlightRef.current ||
+      Date.now() < hideCooldownUntilRef.current ||
+      (event !== undefined && event.detail >= 2)
+    ) {
+      return;
+    }
     hideInFlightRef.current = true;
-    setHiding(true);
+    hideCooldownUntilRef.current = Date.now() + HIDE_GESTURE_COOLDOWN_MS;
+    setHideInFlight(true);
+    setHideCooldownActive(true);
+    if (hideCooldownTimerRef.current !== null) {
+      window.clearTimeout(hideCooldownTimerRef.current);
+    }
+    hideCooldownTimerRef.current = window.setTimeout(() => {
+      hideCooldownTimerRef.current = null;
+      setHideCooldownActive(false);
+    }, HIDE_GESTURE_COOLDOWN_MS);
     try {
       await onHideItem(item);
     } finally {
       hideInFlightRef.current = false;
-      setHiding(false);
+      setHideInFlight(false);
     }
   }
+
+  const hiding = hideInFlight || hideCooldownActive;
 
   const activeCopyStatus =
     copyFeedback?.versionId === activeVersionId ? copyFeedback.status : null;
@@ -699,7 +735,7 @@ export function GalleryLightbox({
                 data-testid="gallery-lightbox-hide"
                 data-voice-risk="never"
                 disabled={hiding}
-                onClick={() => void handleLightboxHide()}
+                onClick={(event) => void handleLightboxHide(event)}
                 size="compact"
                 title={t(m.removeFromGalleryHint)}
                 tone="ghost"

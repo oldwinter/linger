@@ -194,6 +194,10 @@ describe("LibraryGalleryView", () => {
     clearToasts();
     resetLanguageForTest();
     restoreNavigatorClipboard();
+    loadArtifactPreviewMock.mockReset();
+    loadArtifactPreviewMock.mockImplementation(defaultLoadArtifactPreview);
+    setLoadArtifactPreviewForTest(null);
+    setArtifactDownloadHandlerForTest(null);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -1591,7 +1595,8 @@ describe("LibraryGalleryView", () => {
     resolveDownloadFetch();
     await waitFor(() => expect(downloadHandler).toHaveBeenCalledTimes(1));
 
-    // Unlocked after download finishes so a second download runs cleanly.
+    // Unlocked after download finishes and gesture cooldown expires so a second download runs cleanly.
+    await new Promise((resolve) => setTimeout(resolve, 420));
     fireEvent.click(downloadButton);
     await waitFor(() => expect(downloadFetchCalls).toBe(2));
     resolveDownloadFetch();
@@ -2069,5 +2074,386 @@ describe("LibraryGalleryView", () => {
     rejectDownload(new Error("network failed"));
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(getToastsSnapshot()).toHaveLength(0);
+  });
+
+  it("blocks Lightbox double-click hide across fast (~70ms) DELETE settlement and auto-advancement in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const itemA = makeGalleryItem(1, { filename: "fast-hide-a.png" });
+    const itemB = makeGalleryItem(2, { filename: "fast-hide-b.png" });
+    const deletedIds: string[] = [];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
+        hidden_count: deletedIds.length,
+        items: [itemA, itemB].filter(
+          (i) => !deletedIds.includes(i.document_version_id),
+        ),
+        page: { has_more: false },
+        rooms: [{ id: "room-studio", image_count: 2, name: "Shared Studio" }],
+        total_count: 2 - deletedIds.length,
+      }))
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+        async ({ params }) => {
+          deletedIds.push(params.documentVersionId!);
+          await new Promise((resolve) => setTimeout(resolve, 70));
+          return { hidden_count: deletedIds.length };
+        },
+      );
+
+    renderGallery(runtime);
+    const cardA = (await screen.findAllByTestId("gallery-card"))[0]!;
+    fireEvent.click(
+      within(cardA).getByRole("button", { name: "Inspect fast-hide-a.png" }),
+    );
+    const lbHide = await screen.findByTestId("gallery-lightbox-hide");
+
+    // Click 1 hides A (settles in ~70ms and auto-advances to B).
+    fireEvent.click(lbHide, { detail: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(
+      screen.getByRole("heading", { name: "fast-hide-b.png" }),
+    ).toBeVisible();
+
+    // Second click of the double-click gesture (detail: 2) right after fast settlement MUST NOT hide B!
+    fireEvent.click(screen.getByTestId("gallery-lightbox-hide"), { detail: 2 });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(deletedIds).toEqual(["ver-1"]);
+    expect(
+      screen.getByRole("heading", { name: "fast-hide-b.png" }),
+    ).toBeVisible();
+  });
+
+  it("deduplicates fast (~60ms) uncached Lightbox downloads in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const itemA = makeGalleryItem(1, { filename: "uncached-fast.png" });
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
+      hidden_count: 0,
+      items: [itemA],
+      page: { has_more: false },
+      rooms: [{ id: "room-studio", image_count: 1, name: "Shared Studio" }],
+      total_count: 1,
+    }));
+
+    const downloadHandler = vi.fn();
+    setArtifactDownloadHandlerForTest(downloadHandler);
+    artifactPreviewCache.clear();
+    loadArtifactPreviewMock.mockImplementation(async ({ versionId }) => ({
+      blob: undefined as unknown as Blob,
+      decision: { kind: "image" as const },
+      dispose: vi.fn(),
+      objectUrl: `blob:gallery-uncached-fast-${versionId}`,
+      version: {
+        created_at: "2026-12-25T10:00:00Z",
+        created_by: {
+          display_name: "Linger",
+          id: "agent-1",
+          kind: "agent" as const,
+          tenant_id: "tenant-northstar",
+        },
+        document_id: `doc-${versionId}`,
+        filename: "uncached-fast.png",
+        id: versionId,
+        media_type: "image/png",
+        representation_format: "binary" as const,
+        sha256: "a".repeat(64),
+        size_bytes: 11,
+        source: "agent_publication" as const,
+        version_number: 1,
+      },
+    }));
+
+    const fetchSpy = vi
+      .spyOn(runtime.client, "downloadDocumentVersion")
+      .mockImplementation(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return {
+          blob: new Blob(["hello"], { type: "image/png" }),
+          mediaType: "image/png",
+        };
+      });
+
+    renderGallery(runtime);
+    fireEvent.click(
+      within((await screen.findAllByTestId("gallery-card"))[0]!).getByRole(
+        "button",
+        { name: "Inspect uncached-fast.png" },
+      ),
+    );
+    const dlBtn = await screen.findByTestId("gallery-lightbox-download");
+
+    fireEvent.click(dlBtn);
+    await new Promise((resolve) => setTimeout(resolve, 65));
+    fireEvent.click(dlBtn);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(downloadHandler).toHaveBeenCalledTimes(1);
+  });
+
+  it("prevents late Hide from cancelling Clear authoritative refresh and preserves Undo after a failed Clear in real TanStack Query", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const itemA = makeGalleryItem(1, { filename: "race-a.png" });
+    const itemB = makeGalleryItem(2, { filename: "race-b.png" });
+    const itemC = makeGalleryItem(3, { filename: "race-c.png" });
+
+    let serverItems = [itemA, itemB, itemC];
+    let resolveHideA!: () => void;
+    let resolveClearRefresh!: () => void;
+    let interceptNextGet = false;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", async () => {
+        if (interceptNextGet) {
+          interceptNextGet = false;
+          await new Promise<void>((resolve) => {
+            resolveClearRefresh = resolve;
+          });
+        }
+        return {
+          hidden_count: 3 - serverItems.length,
+          items: serverItems,
+          page: { has_more: false },
+          rooms:
+            serverItems.length > 0
+              ? [
+                  {
+                    id: "room-studio",
+                    image_count: serverItems.length,
+                    name: "Shared Studio",
+                  },
+                ]
+              : [],
+          total_count: serverItems.length,
+        };
+      })
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+        async ({ params }) => {
+          if (params.documentVersionId === "ver-1") {
+            await new Promise<void>((resolve) => {
+              resolveHideA = resolve;
+            });
+          }
+          serverItems = serverItems.filter(
+            (i) => i.document_version_id !== params.documentVersionId,
+          );
+          return { hidden_count: 1 };
+        },
+      )
+      .on("POST", "/v0/tenants/{tenantId}/library/gallery/clear", () => {
+        serverItems = [];
+        interceptNextGet = true;
+        return { hidden_count: 3 };
+      });
+
+    renderGallery(runtime);
+    const cardA = (await screen.findAllByTestId("gallery-card")).find(
+      (el) => el.getAttribute("data-gallery-version-id") === "ver-1",
+    )!;
+
+    // 1. Hide A stays pending.
+    fireEvent.click(within(cardA).getByTestId("gallery-card-hide"));
+    await waitFor(() => expect(resolveHideA).toBeDefined());
+
+    // 2. Clear succeeds and begins its authoritative gallery refresh (returning 0 images).
+    fireEvent.click(screen.getByTestId("gallery-clear-button"));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Clear gallery/i }),
+    );
+    await waitFor(() => expect(resolveClearRefresh).toBeDefined());
+
+    // 3. Hide A settles mid-refresh -> MUST NOT cancel Clear's refresh or leave B/C stuck!
+    resolveHideA();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    resolveClearRefresh();
+
+    await waitFor(() => {
+      expect(screen.queryAllByTestId("gallery-card")).toHaveLength(0);
+    });
+  });
+
+  it("does not advance Clear epoch on Clear failure so subsequent Hide still displays Undo toast", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const itemA = makeGalleryItem(1, { filename: "fail-clear-a.png" });
+    const itemB = makeGalleryItem(2, { filename: "fail-clear-b.png" });
+    let hidden: string[] = [];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
+        hidden_count: hidden.length,
+        items: [itemA, itemB].filter(
+          (i) => !hidden.includes(i.document_version_id),
+        ),
+        page: { has_more: false },
+        rooms: [{ id: "room-studio", image_count: 2, name: "Shared Studio" }],
+        total_count: 2 - hidden.length,
+      }))
+      .on("POST", "/v0/tenants/{tenantId}/library/gallery/clear", () => {
+        return new Response(
+          JSON.stringify({
+            error: { code: "INTERNAL_ERROR", message: "clear failed" },
+          }),
+          { headers: { "content-type": "application/json" }, status: 500 },
+        );
+      })
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+        ({ params }) => {
+          hidden = [...hidden, params.documentVersionId!];
+          return { hidden_count: hidden.length };
+        },
+      );
+
+    renderGallery(runtime);
+    fireEvent.click(await screen.findByTestId("gallery-clear-button"));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Clear gallery/i }),
+    );
+    await waitFor(() => {
+      expect(getToastsSnapshot().some((toast) => toast.tone === "danger")).toBe(
+        true,
+      );
+    });
+    // Close dialog after failed clear, then hide item A -> Undo toast MUST still appear!
+    fireEvent.click(within(dialog).getByRole("button", { name: /Cancel/i }));
+    clearToasts();
+
+    const cardA = (await screen.findAllByTestId("gallery-card")).find(
+      (el) => el.getAttribute("data-gallery-version-id") === "ver-1",
+    )!;
+    fireEvent.click(within(cardA).getByTestId("gallery-card-hide"));
+
+    await waitFor(() => {
+      expect(
+        getToastsSnapshot().some((toast) => toast.action?.label === "Undo"),
+      ).toBe(true);
+    });
+  });
+
+  it("scopes Clear pending state and dialog ownership per tenant so Tenant A pending Clear never blocks Tenant B or resurfaces on return", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const itemA = makeGalleryItem(1, { filename: "tenant-a-clear.png" });
+    const itemB = makeGalleryItem(2, { filename: "tenant-b-clear.png" });
+
+    const clearResolvers = new Map<string, () => void>();
+    const clearTenantsCalled: string[] = [];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", ({ params }) => ({
+        hidden_count: 0,
+        items: params.tenantId === "tenant-a" ? [itemA] : [itemB],
+        page: { has_more: false },
+        rooms: [{ id: "room-studio", image_count: 1, name: "Shared Studio" }],
+        total_count: 1,
+      }))
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/library/gallery/clear",
+        async ({ params }) => {
+          const tid = params.tenantId!;
+          clearTenantsCalled.push(tid);
+          await new Promise<void>((resolve) => {
+            clearResolvers.set(tid, resolve);
+          });
+          return { hidden_count: 1 };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "alice@example.test",
+          id: "account-alice",
+        },
+        actors: [
+          {
+            created_at: "2026-12-25T00:00:00Z",
+            display_name: "Alice",
+            id: "actor-alice",
+            kind: "human",
+            tenant_id: "tenant-a",
+          },
+        ],
+      },
+    );
+
+    let setActiveTenant!: (next: string) => void;
+    function TenantClearHarness() {
+      const [activeTenant, setTenant] = useState("tenant-a");
+      setActiveTenant = setTenant;
+      return <LibraryGalleryView tenantId={activeTenant} />;
+    }
+
+    const router = createMemoryRouter(
+      [{ element: <TenantClearHarness />, path: "/t/:tenantId/library" }],
+      { initialEntries: ["/t/tenant-a/library?tab=gallery"] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // Start Clear in Tenant A (stays pending).
+    fireEvent.click(await screen.findByTestId("gallery-clear-button"));
+    const dialogA = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialogA).getByRole("button", { name: /Clear gallery/i }),
+    );
+    await waitFor(() => expect(clearTenantsCalled).toEqual(["tenant-a"]));
+
+    // Switch to Tenant B while Tenant A's Clear is pending -> dialog auto-closes.
+    act(() => {
+      setActiveTenant("tenant-b");
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    // Open Tenant B's Clear dialog -> Confirm button MUST be enabled and dispatch B's POST!
+    fireEvent.click(await screen.findByTestId("gallery-clear-button"));
+    const dialogB = await screen.findByRole("dialog");
+    const confirmB = within(dialogB).getByRole("button", {
+      name: /Clear gallery/i,
+    });
+    expect(confirmB).not.toBeDisabled();
+    fireEvent.click(confirmB);
+    await waitFor(() =>
+      expect(clearTenantsCalled).toEqual(["tenant-a", "tenant-b"]),
+    );
+
+    // Settle both A and B, then switch back to A -> A's old confirmation dialog MUST NOT resurface!
+    clearResolvers.get("tenant-a")?.();
+    clearResolvers.get("tenant-b")?.();
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    act(() => {
+      setActiveTenant("tenant-a");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });
