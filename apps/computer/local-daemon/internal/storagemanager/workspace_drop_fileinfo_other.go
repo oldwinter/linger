@@ -7,6 +7,8 @@ import (
 	"os"
 )
 
+const dropNlinkSupported = false
+
 func openRootRegularNoBlock(root *os.Root, name string) (*os.File, error) {
 	return root.Open(name)
 }
