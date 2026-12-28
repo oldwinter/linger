@@ -16,9 +16,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import {
   ATLAS_STATUS_TIMEOUT_MS,
+  clearAtlasVideosCache,
   fetchAtlasVideosStatus,
   parseAtlasVideoPreflightTotalBytes,
   preflightAtlasVideoDaemonMedia,
+  promoteAtlasVideosBridge,
   setAtlasVideosFetchForTest,
   type AtlasVideosBridgeConfig,
 } from "@/features/teamhub/atlas-videos-client";
@@ -38,6 +40,7 @@ import {
   formatCacheBytes,
   formatReleaseDuration,
   hasDaemonMediaIdentityMismatch,
+  hasHealthyDaemonVersionStatus,
   normalizeAtlasVideoBaseUrl,
   requiresStrictDaemonMediaVerification,
   resolveAtlasReleaseVideo,
@@ -2723,6 +2726,60 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
           }),
       },
       {
+        label: "206 Content-Range leading NBSP 0xA0",
+        build: () =>
+          new Response("f", {
+            status: 206,
+            headers: { "content-range": `\u00A0bytes 0-0/${v15.sizeBytes}` },
+          }),
+      },
+      {
+        label: "206 Content-Range trailing NBSP 0xA0",
+        build: () =>
+          new Response("f", {
+            status: 206,
+            headers: { "content-range": `bytes 0-0/${v15.sizeBytes}\u00A0` },
+          }),
+      },
+      {
+        label: "200 Content-Length leading NBSP 0xA0",
+        build: () =>
+          new Response("full", {
+            status: 200,
+            headers: { "content-length": `\u00A0${v15.sizeBytes}` },
+          }),
+      },
+      {
+        label: "200 Content-Length trailing NBSP 0xA0",
+        build: () =>
+          new Response("full", {
+            status: 200,
+            headers: { "content-length": `${v15.sizeBytes}\u00A0` },
+          }),
+      },
+      {
+        label: "206 trusted SHA-256 header with NBSP 0xA0",
+        build: () =>
+          new Response("f", {
+            status: 206,
+            headers: {
+              "content-range": `bytes 0-0/${v15.sizeBytes}`,
+              "x-atlas-video-sha256": `\u00A0${v15.sha256}`,
+            },
+          }),
+      },
+      {
+        label: "206 trusted key header with NBSP 0xA0",
+        build: () =>
+          new Response("f", {
+            status: 206,
+            headers: {
+              "content-range": `bytes 0-0/${v15.sizeBytes}`,
+              "x-atlas-video-key": `\u00A0${v15.videoKey}`,
+            },
+          }),
+      },
+      {
         label: "200 wrong Content-Length",
         build: () =>
           new Response("full", {
@@ -3655,5 +3712,545 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       screen.queryByTestId("theater-fallback-card"),
     ).not.toBeInTheDocument();
     view.unmount();
+  });
+
+  it("does not abort in-flight preflight or hang in loading when re-clicking the already-selected episode pill", async () => {
+    const v15 = resolveAtlasReleaseVideo("v0.15.0")!;
+    const bridge: AtlasVideosBridgeConfig = {
+      baseUrl: "http://127.0.0.1:49220",
+      token: "reclick-tok",
+      airGapped: false,
+    };
+
+    let preflightCalls = 0;
+    let preflightSignal: AbortSignal | undefined;
+    let resolvePreflight!: (resp: Response) => void;
+
+    setAtlasVideosFetchForTest(
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.endsWith("/v0/atlas-videos/status")) {
+          return Response.json({
+            ok: true,
+            air_gapped: false,
+            base_url_configured: true,
+            base_url_host: "pub-3a45a933375047509bf4fa4db1ff1112.r2.dev",
+            cache_dir_bytes: 0,
+            versions: {
+              "v0.15.0": {
+                status: "ready",
+                video_cached: false,
+                video_size_bytes: 0,
+              },
+              "v0.16.0": {
+                status: "ready",
+                video_cached: false,
+                video_size_bytes: 0,
+              },
+            },
+          });
+        }
+        if (url.includes("/v0/atlas-videos/media/v0.15.0/video")) {
+          preflightCalls += 1;
+          preflightSignal = init?.signal ?? undefined;
+          return new Promise<Response>((resolve) => {
+            resolvePreflight = resolve;
+          });
+        }
+        return new Response("{}", { status: 404 });
+      }),
+    );
+
+    win.lingerDesktop = {
+      atlasVideos: {
+        getBridge: async () => bridge,
+      },
+    };
+
+    const view = renderAtlas(false);
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("evolution-spine-video-badge-v0.15.0"),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("evolution-spine-video-badge-v0.15.0"));
+    expect(await screen.findByTestId("theater-loading-state")).toBeVisible();
+    await waitFor(() => expect(preflightCalls).toBe(1));
+
+    const selectedPill = screen.getByTestId("theater-episode-v0.15.0");
+    expect(selectedPill).toHaveAttribute("aria-selected", "true");
+
+    // Re-clicking the currently selected episode MUST be a no-op (no abort, no duplicate request, no hang)
+    fireEvent.click(selectedPill);
+    fireEvent.click(selectedPill);
+    expect(preflightSignal?.aborted).toBe(false);
+    expect(preflightCalls).toBe(1);
+
+    await act(async () => {
+      resolvePreflight(
+        new Response("f", {
+          status: 206,
+          headers: {
+            "content-type": "video/mp4",
+            "content-range": `bytes 0-0/${v15.sizeBytes}`,
+            "content-length": "1",
+          },
+        }),
+      );
+    });
+
+    const videoEl = await screen.findByTestId<HTMLVideoElement>(
+      "theater-video-element",
+    );
+    expect(videoEl.getAttribute("src")).toBe(
+      `${bridge.baseUrl}/v0/atlas-videos/media/v0.15.0/video?token=reclick-tok`,
+    );
+    expect(preflightCalls).toBe(1);
+    view.unmount();
+  });
+
+  it("never clears a known identity mismatch or Spine/Inspector warnings on abnormal /status payloads ({ok:false}, {}, empty versions, or missing target entry)", async () => {
+    const v15 = resolveAtlasReleaseVideo("v0.15.0")!;
+    const bridge: AtlasVideosBridgeConfig = {
+      baseUrl: "http://127.0.0.1:49221",
+      token: "abnormal-status-tok",
+      airGapped: false,
+    };
+
+    // Pure helper checks
+    expect(resolveAtlasReleaseVideoAvailability(v15, {})).toBe(
+      "daemon_update_required",
+    );
+    expect(hasHealthyDaemonVersionStatus(null, "v0.15.0")).toBe(false);
+    expect(
+      hasHealthyDaemonVersionStatus(
+        { ok: false, versions: { "v0.15.0": { status: "ready" } } },
+        "v0.15.0",
+      ),
+    ).toBe(false);
+    expect(
+      hasHealthyDaemonVersionStatus({ ok: true, versions: {} }, "v0.15.0"),
+    ).toBe(false);
+    expect(
+      hasHealthyDaemonVersionStatus(
+        { ok: true, versions: { "v0.14.0": { status: "ready" } } },
+        "v0.15.0",
+      ),
+    ).toBe(false);
+    expect(
+      hasHealthyDaemonVersionStatus(
+        { ok: true, versions: { "v0.15.0": { status: "ready" } } },
+        "v0.15.0",
+      ),
+    ).toBe(true);
+
+    const validV15StatusEntry = {
+      status: "ready",
+      video_cached: true,
+      video_size_bytes: v15.sizeBytes,
+      video_key: v15.videoKey,
+      poster_key: v15.posterKey,
+      video_sha256: v15.sha256,
+      poster_sha256: v15.posterSha256,
+      expected_video_size_bytes: v15.sizeBytes,
+      expected_poster_size_bytes: v15.posterSizeBytes,
+    };
+
+    // Direct fetchAtlasVideosStatus checks: all 4 abnormal shapes MUST return null
+    for (const abnormal of [
+      { ok: false, versions: {} },
+      { ok: false, versions: { "v0.15.0": validV15StatusEntry } },
+      {},
+      { ok: true, versions: {} },
+    ]) {
+      setAtlasVideosFetchForTest(
+        vi.fn<typeof fetch>(async () => Response.json(abnormal)),
+      );
+      expect(await fetchAtlasVideosStatus(bridge)).toBeNull();
+    }
+
+    // Integrated EvolutionAtlasPage flow: cold preflight mismatch -> known SHA mismatch -> 5 abnormal /status retries -> valid recovery!
+    let statusCallIdx = 0;
+    let mediaV15Calls = 0;
+    const integratedPayloads: Array<Record<string, unknown>> = [
+      // #0 Initial mount: cold cache (lets user open v0.15.0 from Spine)
+      {
+        ok: true,
+        air_gapped: false,
+        base_url_configured: true,
+        base_url_host: "pub-3a45a933375047509bf4fa4db1ff1112.r2.dev",
+        cache_dir_bytes: 0,
+        versions: {
+          "v0.14.0": {
+            status: "ready",
+            video_cached: false,
+            video_size_bytes: 0,
+          },
+          "v0.15.0": {
+            status: "ready",
+            video_cached: false,
+            video_size_bytes: 0,
+          },
+        },
+      },
+      // #1 Post-preflight-mismatch background refresh: daemon reports video_sha256 mismatch
+      {
+        ok: true,
+        air_gapped: false,
+        base_url_configured: true,
+        base_url_host: "pub-3a45a933375047509bf4fa4db1ff1112.r2.dev",
+        cache_dir_bytes: 7_242_351,
+        versions: {
+          "v0.14.0": {
+            status: "ready",
+            video_cached: false,
+            video_size_bytes: 0,
+          },
+          "v0.15.0": {
+            ...validV15StatusEntry,
+            video_sha256: "f".repeat(64),
+          },
+        },
+      },
+      // #2 Abnormal retry 1: { ok: false, versions: {} }
+      { ok: false, versions: {} },
+      // #3 Abnormal retry 2: { ok: false, versions: { "v0.15.0": valid } }
+      { ok: false, versions: { "v0.15.0": validV15StatusEntry } },
+      // #4 Abnormal retry 3: {}
+      {},
+      // #5 Abnormal retry 4: { ok: true, versions: {} }
+      { ok: true, versions: {} },
+      // #6 Abnormal retry 5: { ok: true, versions: { "v0.14.0": valid } } (missing v0.15.0)
+      {
+        ok: true,
+        versions: {
+          "v0.14.0": {
+            status: "ready",
+            video_cached: false,
+            video_size_bytes: 0,
+          },
+        },
+      },
+      // #7 Final valid recovery
+      {
+        ok: true,
+        air_gapped: false,
+        base_url_configured: true,
+        base_url_host: "pub-3a45a933375047509bf4fa4db1ff1112.r2.dev",
+        cache_dir_bytes: v15.sizeBytes,
+        versions: {
+          "v0.14.0": {
+            status: "ready",
+            video_cached: false,
+            video_size_bytes: 0,
+          },
+          "v0.15.0": validV15StatusEntry,
+        },
+      },
+    ];
+
+    setAtlasVideosFetchForTest(
+      vi.fn<typeof fetch>(async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.endsWith("/v0/atlas-videos/status")) {
+          const idx = Math.min(statusCallIdx, integratedPayloads.length - 1);
+          statusCallIdx += 1;
+          return Response.json(integratedPayloads[idx]);
+        }
+        if (url.includes("/v0/atlas-videos/media/v0.15.0/video")) {
+          mediaV15Calls += 1;
+          if (mediaV15Calls === 1) {
+            return new Response("o", {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "content-range": "bytes 0-0/7242351",
+                "content-length": "1",
+              },
+            });
+          }
+          return new Response("n", {
+            status: 206,
+            headers: {
+              "content-type": "video/mp4",
+              "content-range": `bytes 0-0/${v15.sizeBytes}`,
+              "content-length": "1",
+            },
+          });
+        }
+        return new Response("{}", { status: 404 });
+      }),
+    );
+
+    win.lingerDesktop = {
+      atlasVideos: {
+        getBridge: async () => bridge,
+      },
+    };
+
+    const integrated = renderAtlas(false);
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("evolution-spine-video-badge-v0.15.0"),
+      ).toBeInTheDocument();
+    });
+    // Select v0.15.0 milestone so Inspector is mounted alongside Spine
+    fireEvent.click(screen.getByTestId("atlas-node-agent-ops-canvas-v015"));
+    // Open v0.15.0 -> initial preflight mismatch -> refresh #1 installs known SHA mismatch
+    fireEvent.click(screen.getByTestId("evolution-spine-video-badge-v0.15.0"));
+    expect(await screen.findByTestId("theater-fallback-card")).toHaveAttribute(
+      "data-fallback-mode",
+      "daemon_media_mismatch",
+    );
+    await waitFor(() => expect(statusCallIdx).toBe(2));
+    expect(
+      screen.getByTestId("evolution-spine-video-update-required-v0.15.0"),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("evolution-specimen-inspector")).getByTestId(
+        "evolution-inspector-update-required-badge",
+      ),
+    ).toBeInTheDocument();
+    expect(mediaV15Calls).toBe(1);
+
+    // 5 abnormal /status retries MUST all stay fail-closed with 0 additional /media calls, 0 <video>, and intact Spine/Inspector warnings
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const expectedCallsAfter = 2 + attempt;
+      fireEvent.click(screen.getByTestId("theater-retry-button"));
+      await waitFor(() => expect(statusCallIdx).toBe(expectedCallsAfter));
+      expect(
+        await screen.findByTestId("theater-fallback-card"),
+      ).toHaveAttribute("data-fallback-mode", "daemon_media_mismatch");
+      expect(
+        screen.queryByTestId("theater-video-element"),
+      ).not.toBeInTheDocument();
+      expect(mediaV15Calls).toBe(1);
+      expect(
+        screen.getByTestId("evolution-spine-video-update-required-v0.15.0"),
+      ).toBeInTheDocument();
+      expect(
+        within(screen.getByTestId("evolution-specimen-inspector")).getByTestId(
+          "evolution-inspector-update-required-badge",
+        ),
+      ).toBeInTheDocument();
+    }
+
+    // Valid { ok: true, versions: { "v0.15.0": valid } } + 206 total length match clears block and Spine/Inspector warnings
+    fireEvent.click(screen.getByTestId("theater-retry-button"));
+    const recoveredVideo = await screen.findByTestId<HTMLVideoElement>(
+      "theater-video-element",
+    );
+    expect(recoveredVideo.getAttribute("src")).toBe(
+      `${bridge.baseUrl}/v0/atlas-videos/media/v0.15.0/video?token=abnormal-status-tok`,
+    );
+    expect(mediaV15Calls).toBe(2);
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("evolution-spine-video-update-required-v0.15.0"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByTestId("evolution-spine-video-badge-v0.15.0"),
+      ).toBeInTheDocument();
+      expect(
+        within(screen.getByTestId("evolution-specimen-inspector")).getByTestId(
+          "evolution-inspector-watch-film",
+        ),
+      ).toBeInTheDocument();
+    });
+    integrated.unmount();
+  });
+
+  it("discards non-2xx preflight, status, and cache-clear JSON payloads when bridge promotion or caller abort occurs during response.json()", async () => {
+    // 1) Bridge A -> B promoted while non-2xx response.json() is pending -> MUST NOT leak A's air_gapped_uncached or old message
+    const bridgeA: AtlasVideosBridgeConfig = {
+      baseUrl: "http://127.0.0.1:49231",
+      token: "old-a-tok",
+    };
+    const bridgeB: AtlasVideosBridgeConfig = {
+      baseUrl: "http://127.0.0.1:49232",
+      token: "new-b-tok",
+    };
+
+    let resolveErrorJson!: (value: unknown) => void;
+    setAtlasVideosFetchForTest(
+      vi.fn<typeof fetch>(async () => {
+        return {
+          ok: false,
+          status: 403,
+          headers: new Headers({ "content-type": "application/json" }),
+          body: null,
+          json: () =>
+            new Promise((resolve) => {
+              resolveErrorJson = resolve;
+            }),
+        } as unknown as Response;
+      }),
+    );
+
+    const preflightPromise = preflightAtlasVideoDaemonMedia(
+      bridgeA,
+      "v0.15.0",
+      "video",
+    );
+    await waitFor(() => expect(resolveErrorJson).toBeTypeOf("function"));
+
+    promoteAtlasVideosBridge(bridgeA, bridgeB);
+    resolveErrorJson({
+      ok: false,
+      code: "air_gapped_uncached",
+      message: "old",
+    });
+
+    const preflightResult = await preflightPromise;
+    expect(preflightResult).toEqual({
+      ok: false,
+      code: "atlas_video_upstream_failed",
+      message: "Local media gateway connection changed during preflight.",
+    });
+    expect(preflightResult.ok).toBe(false);
+    if (!preflightResult.ok) {
+      expect(preflightResult.code).not.toBe("air_gapped_uncached");
+      expect(preflightResult.message).not.toBe("old");
+    }
+
+    // 2) Caller AbortController aborts while non-2xx response.json() is pending -> rejects with AbortError, never leaks air_gapped_uncached
+    const bridgeC: AtlasVideosBridgeConfig = {
+      baseUrl: "http://127.0.0.1:49233",
+      token: "abort-c-tok",
+    };
+    let resolveAbortedJson!: (value: unknown) => void;
+    setAtlasVideosFetchForTest(
+      vi.fn<typeof fetch>(async () => {
+        return {
+          ok: false,
+          status: 403,
+          headers: new Headers({ "content-type": "application/json" }),
+          body: null,
+          json: () =>
+            new Promise((resolve) => {
+              resolveAbortedJson = resolve;
+            }),
+        } as unknown as Response;
+      }),
+    );
+
+    const caller = new AbortController();
+    const abortedPreflight = preflightAtlasVideoDaemonMedia(
+      bridgeC,
+      "v0.15.0",
+      "video",
+      caller.signal,
+    );
+    await waitFor(() => expect(resolveAbortedJson).toBeTypeOf("function"));
+    caller.abort(new DOMException("Cancelled by caller", "AbortError"));
+    resolveAbortedJson({
+      ok: false,
+      code: "air_gapped_uncached",
+      message: "old",
+    });
+    await expect(abortedPreflight).rejects.toThrow(/Cancelled by caller/);
+
+    // 3) fetchAtlasVideosStatus & clearAtlasVideosCache discard payloads when caller aborts during response.json()
+    let resolveStatusJson!: (value: unknown) => void;
+    setAtlasVideosFetchForTest(
+      vi.fn<typeof fetch>(async () => {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          body: null,
+          json: () =>
+            new Promise((resolve) => {
+              resolveStatusJson = resolve;
+            }),
+        } as unknown as Response;
+      }),
+    );
+
+    const statusCaller = new AbortController();
+    const statusPromise = fetchAtlasVideosStatus(bridgeC, statusCaller.signal);
+    await waitFor(() => expect(resolveStatusJson).toBeTypeOf("function"));
+    statusCaller.abort();
+    resolveStatusJson({
+      ok: true,
+      versions: { "v0.15.0": { status: "ready" } },
+    });
+    expect(await statusPromise).toBeNull();
+
+    let resolveClearJson!: (value: unknown) => void;
+    setAtlasVideosFetchForTest(
+      vi.fn<typeof fetch>(async () => {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          body: null,
+          json: () =>
+            new Promise((resolve) => {
+              resolveClearJson = resolve;
+            }),
+        } as unknown as Response;
+      }),
+    );
+
+    const clearCaller = new AbortController();
+    const clearPromise = clearAtlasVideosCache(
+      bridgeC,
+      undefined,
+      clearCaller.signal,
+    );
+    await waitFor(() => expect(resolveClearJson).toBeTypeOf("function"));
+    clearCaller.abort();
+    resolveClearJson({
+      ok: true,
+      removed_files: 1,
+      freed_bytes: 1024,
+      cache_dir_bytes: 0,
+      versions: { "v0.15.0": { status: "ready" } },
+    });
+    expect(await clearPromise).toBeNull();
+
+    // Also confirm pure RFC 9110 OWS direct parser tests (rejects 0xA0 NBSP, accepts SP/HTAB)
+    expect(
+      parseAtlasVideoPreflightTotalBytes({
+        status: 206,
+        headers: new Headers({ "content-range": "\u00A0bytes 0-0/21934433" }),
+      }),
+    ).toBeNull();
+    expect(
+      parseAtlasVideoPreflightTotalBytes({
+        status: 206,
+        headers: new Headers({ "content-range": "bytes 0-0/21934433\u00A0" }),
+      }),
+    ).toBeNull();
+    expect(
+      parseAtlasVideoPreflightTotalBytes({
+        status: 200,
+        headers: new Headers({ "content-length": "\u00A021934433" }),
+      }),
+    ).toBeNull();
+    expect(
+      parseAtlasVideoPreflightTotalBytes({
+        status: 206,
+        headers: new Headers({ "content-range": " \tbytes 0-0/21934433\t " }),
+      }),
+    ).toBe(21934433);
+    expect(
+      parseAtlasVideoPreflightTotalBytes({
+        status: 200,
+        headers: new Headers({ "content-length": " \t21934433\t " }),
+      }),
+    ).toBe(21934433);
   });
 });

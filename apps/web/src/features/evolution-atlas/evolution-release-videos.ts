@@ -150,13 +150,42 @@ export function hasDaemonMediaIdentityMismatch(
 }
 
 /**
+ * Returns true ONLY when a daemon `/status` payload reports `ok: true` and
+ * explicitly includes a non-null entry object for `version`. Abnormal payloads
+ * (`{ ok: false }`, `{}`, `{ ok: true, versions: {} }`, or catalogs omitting
+ * `version`) return false so they can never clear a known identity mismatch.
+ */
+export function hasHealthyDaemonVersionStatus(
+  status:
+    | {
+        readonly ok: boolean;
+        readonly versions?: Readonly<
+          Record<string, AtlasDaemonVersionStatusLike>
+        >;
+      }
+    | null
+    | undefined,
+  version: string,
+): boolean {
+  if (!status || status.ok !== true || !status.versions) return false;
+  const candidate = Object.prototype.hasOwnProperty.call(
+    status.versions,
+    version,
+  )
+    ? status.versions[version]
+    : undefined;
+  return Boolean(candidate && typeof candidate === "object");
+}
+
+/**
  * Resolves effective playback availability for a release film.
  * - Pure Web mode (`daemonVersions === undefined`): follows Web's static manifest.
  * - Local-daemon mode (`daemonVersions` populated by `/v0/atlas-videos/status`):
  *   defers to the running daemon's allowlisted catalog and media identity checks
- *   so an older daemon binary (either predating a release or still carrying a
- *   replaced cut's older asset) degrades honestly to `daemon_update_required`
- *   instead of advertising broken playback or silently playing the wrong cut.
+ *   so an older daemon binary (either predating a release, omitting it in an
+ *   empty/incomplete catalog, or still carrying a replaced cut's older asset)
+ *   degrades honestly to `daemon_update_required` instead of advertising broken
+ *   playback or silently playing the wrong cut.
  */
 export function resolveAtlasReleaseVideoAvailability(
   entry: Pick<AtlasReleaseVideoEntry, "version" | "status"> &
@@ -175,8 +204,13 @@ export function resolveAtlasReleaseVideoAvailability(
 ): AtlasReleaseVideoAvailability {
   if (entry.status !== "ready") return "upcoming";
   if (!daemonVersions) return "ready";
-  const daemonEntry = daemonVersions[entry.version];
-  if (daemonEntry) {
+  const daemonEntry = Object.prototype.hasOwnProperty.call(
+    daemonVersions,
+    entry.version,
+  )
+    ? daemonVersions[entry.version]
+    : undefined;
+  if (daemonEntry && typeof daemonEntry === "object") {
     if (daemonEntry.status !== "ready") return "daemon_update_required";
     const fullEntry =
       entry.videoKey && entry.posterKey
@@ -195,9 +229,7 @@ export function resolveAtlasReleaseVideoAvailability(
     }
     return "ready";
   }
-  return Object.keys(daemonVersions).length > 0
-    ? "daemon_update_required"
-    : "ready";
+  return "daemon_update_required";
 }
 
 export function filterPlayableAtlasReleaseVideos(

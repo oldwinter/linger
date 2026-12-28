@@ -40,6 +40,7 @@ import {
   formatCacheBytes,
   formatReleaseDuration,
   hasDaemonMediaIdentityMismatch,
+  hasHealthyDaemonVersionStatus,
   requiresStrictDaemonMediaVerification,
   resolveAtlasReleaseVideoAvailability,
   resolveConfiguredAtlasVideoBaseUrl,
@@ -185,10 +186,14 @@ export function AtlasReleaseTheaterModal({
   const effectiveBridge = bridge
     ? resolveCurrentAtlasVideosBridge(bridge)
     : null;
-  const effectiveStatus =
+  const rawEffectiveStatus =
     !onFetchStatus && standaloneStatus && standaloneStatus.bridge === bridge
       ? standaloneStatus.status
       : status;
+  const effectiveStatus =
+    rawEffectiveStatus && rawEffectiveStatus.ok === true
+      ? rawEffectiveStatus
+      : null;
   const effectiveStatusVersionsRef = useRef(effectiveStatus?.versions);
   effectiveStatusVersionsRef.current = effectiveStatus?.versions;
 
@@ -248,7 +253,7 @@ export function AtlasReleaseTheaterModal({
         delta,
         effectiveStatus?.versions,
       );
-      if (next) {
+      if (next && next.version !== entry.version) {
         setConfirmClearCache(false);
         setClearedNotice(null);
         activeRunSeqRef.current += 1;
@@ -359,17 +364,14 @@ export function AtlasReleaseTheaterModal({
             : await fetchAtlasVideosStatus(targetBridge, controller.signal);
           if (!isCurrent()) return;
 
-          if (freshStatus) {
-            effectiveStatusVersionsRef.current = freshStatus.versions;
+          if (hasHealthyDaemonVersionStatus(freshStatus, entry.version)) {
+            const validStatus = freshStatus!;
+            const freshEntry = validStatus.versions[entry.version];
+            effectiveStatusVersionsRef.current = validStatus.versions;
             if (!onFetchStatusRef.current) {
-              setStandaloneStatus({ bridge, status: freshStatus });
+              setStandaloneStatus({ bridge, status: validStatus });
             }
-            if (
-              hasDaemonMediaIdentityMismatch(
-                entry,
-                freshStatus.versions[entry.version],
-              )
-            ) {
+            if (hasDaemonMediaIdentityMismatch(entry, freshEntry)) {
               setStage({
                 kind: "daemon_media_mismatch",
                 version: entry.version,
@@ -379,7 +381,7 @@ export function AtlasReleaseTheaterModal({
             if (
               resolveAtlasReleaseVideoAvailability(
                 entry,
-                freshStatus.versions,
+                validStatus.versions,
               ) === "daemon_update_required"
             ) {
               setStage({ kind: "daemon_update_required" });
@@ -455,7 +457,11 @@ export function AtlasReleaseTheaterModal({
                 })
               : await fetchAtlasVideosStatus(targetBridge, controller.signal);
             if (!isCurrent()) return;
-            if (!onFetchStatusRef.current && freshStatus) {
+            if (
+              !onFetchStatusRef.current &&
+              freshStatus &&
+              freshStatus.ok === true
+            ) {
               setStandaloneStatus({ bridge, status: freshStatus });
               effectiveStatusVersionsRef.current = freshStatus.versions;
               void onRefreshStatusRef.current();
@@ -905,6 +911,7 @@ export function AtlasReleaseTheaterModal({
                     data-testid={`theater-episode-${item.version}`}
                     key={item.version}
                     onClick={() => {
+                      if (item.version === entry.version) return;
                       setConfirmClearCache(false);
                       setClearedNotice(null);
                       activeRunSeqRef.current += 1;

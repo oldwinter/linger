@@ -62,10 +62,20 @@ export type AtlasVideoPreflightResult =
       readonly message: string;
     };
 
+/**
+ * Strips ONLY RFC 9110 HTTP OWS (ASCII SP 0x20 and HTAB 0x09) from the start
+ * and end of an HTTP header field value. Never uses JS `.trim()`, which would
+ * silently swallow non-OWS bytes such as NBSP (0xA0).
+ */
+function stripHttpOws(value: string): string {
+  return value.replace(/^[ \t]+|[ \t]+$/gu, "");
+}
+
 function parsePreflightCacheState(
   headerValue: string | null,
 ): AtlasVideoPreflightCacheState {
-  const normalized = headerValue?.trim().toLowerCase();
+  if (!headerValue) return "unknown";
+  const normalized = stripHttpOws(headerValue).toLowerCase();
   if (normalized === "hit" || normalized === "miss") {
     return normalized;
   }
@@ -244,7 +254,14 @@ function parseVersionsMap(
   for (const [version, value] of Object.entries(
     raw as Record<string, unknown>,
   )) {
-    if (!value || typeof value !== "object") continue;
+    if (
+      version === "__proto__" ||
+      version === "constructor" ||
+      version === "prototype"
+    ) {
+      continue;
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
     const rec = value as Record<string, unknown>;
     const videoKey = readOptionalNonEmptyString(rec.video_key ?? rec.videoKey);
     const posterKey = readOptionalNonEmptyString(
@@ -358,6 +375,13 @@ function createBoundedAbortSignal(
   };
 }
 
+function isBridgeSuperseded(
+  bridge: AtlasVideosBridgeConfig,
+  activeBridge: AtlasVideosBridgeConfig,
+): boolean {
+  return resolveCurrentAtlasVideosBridge(bridge) !== activeBridge;
+}
+
 /**
  * Queries ONLY local disk cache & Air-Gapped status from `local-daemon`.
  * Never initiates any outbound internet request (0 B egress).
@@ -384,30 +408,47 @@ export async function fetchAtlasVideosStatus(
       },
       signal: bounded.signal,
     });
-    if (resolveCurrentAtlasVideosBridge(bridge) !== activeBridge) return null;
+    if (bounded.signal.aborted || isBridgeSuperseded(bridge, activeBridge)) {
+      void response.body?.cancel().catch(() => undefined);
+      return null;
+    }
     if (!response.ok) return null;
-    const raw = (await response.json()) as Record<string, unknown>;
-    if (resolveCurrentAtlasVideosBridge(bridge) !== activeBridge) return null;
+    const raw = (await response.json()) as unknown;
+    if (bounded.signal.aborted || isBridgeSuperseded(bridge, activeBridge)) {
+      return null;
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const payload = raw as Record<string, unknown>;
+    if (payload.ok !== true) return null;
+    if (
+      !payload.versions ||
+      typeof payload.versions !== "object" ||
+      Array.isArray(payload.versions)
+    ) {
+      return null;
+    }
+    const versions = parseVersionsMap(payload.versions);
+    if (Object.keys(versions).length === 0) return null;
     return {
-      ok: raw.ok !== false,
+      ok: true,
       airGapped: Boolean(
-        raw.air_gapped ?? raw.airGapped ?? activeBridge.airGapped,
+        payload.air_gapped ?? payload.airGapped ?? activeBridge.airGapped,
       ),
       baseUrlConfigured: Boolean(
-        raw.base_url_configured ?? raw.baseUrlConfigured,
+        payload.base_url_configured ?? payload.baseUrlConfigured,
       ),
       baseUrlHost:
-        typeof raw.base_url_host === "string"
-          ? raw.base_url_host
-          : typeof raw.baseUrlHost === "string"
-            ? raw.baseUrlHost
+        typeof payload.base_url_host === "string"
+          ? payload.base_url_host
+          : typeof payload.baseUrlHost === "string"
+            ? payload.baseUrlHost
             : "",
       cacheDirBytes:
-        typeof raw.cache_dir_bytes === "number" &&
-        Number.isFinite(raw.cache_dir_bytes)
-          ? raw.cache_dir_bytes
+        typeof payload.cache_dir_bytes === "number" &&
+        Number.isFinite(payload.cache_dir_bytes)
+          ? payload.cache_dir_bytes
           : 0,
-      versions: parseVersionsMap(raw.versions),
+      versions,
     };
   } catch {
     return null;
@@ -440,18 +481,29 @@ export async function clearAtlasVideosCache(
       },
       signal: bounded.signal,
     });
-    if (resolveCurrentAtlasVideosBridge(bridge) !== activeBridge) return null;
+    if (bounded.signal.aborted || isBridgeSuperseded(bridge, activeBridge)) {
+      void response.body?.cancel().catch(() => undefined);
+      return null;
+    }
     if (!response.ok) return null;
-    const raw = (await response.json()) as Record<string, unknown>;
-    if (resolveCurrentAtlasVideosBridge(bridge) !== activeBridge) return null;
+    const raw = (await response.json()) as unknown;
+    if (bounded.signal.aborted || isBridgeSuperseded(bridge, activeBridge)) {
+      return null;
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const payload = raw as Record<string, unknown>;
+    if (payload.ok !== true) return null;
     return {
-      ok: raw.ok !== false,
+      ok: true,
       removedFiles:
-        typeof raw.removed_files === "number" ? raw.removed_files : 0,
-      freedBytes: typeof raw.freed_bytes === "number" ? raw.freed_bytes : 0,
+        typeof payload.removed_files === "number" ? payload.removed_files : 0,
+      freedBytes:
+        typeof payload.freed_bytes === "number" ? payload.freed_bytes : 0,
       cacheDirBytes:
-        typeof raw.cache_dir_bytes === "number" ? raw.cache_dir_bytes : 0,
-      versions: parseVersionsMap(raw.versions),
+        typeof payload.cache_dir_bytes === "number"
+          ? payload.cache_dir_bytes
+          : 0,
+      versions: parseVersionsMap(payload.versions),
     };
   } catch {
     return null;
@@ -486,7 +538,7 @@ const STRICT_NON_NEGATIVE_INT_RE = /^\d+$/u;
 
 function parseStrictPositiveSafeInt(raw: string | null): number | null {
   if (!raw) return null;
-  const trimmed = raw.trim();
+  const trimmed = stripHttpOws(raw);
   if (!STRICT_NON_NEGATIVE_INT_RE.test(trimmed)) return null;
   const parsed = Number(trimmed);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
@@ -496,10 +548,11 @@ function parseStrictPositiveSafeInt(raw: string | null): number | null {
  * Extracts the complete resource length from an HTTP preflight response:
  * - For HTTP 206 Partial Content, parses ONLY the complete-length portion of a
  *   strict RFC 9110 `Content-Range: bytes <start>-<end>/<total>` header with a
- *   single ASCII space (never falling back to slice `Content-Length`, and
- *   rejecting `*`, tabs, repeated spaces, or malformed values).
+ *   single ASCII space and strict RFC 9110 OWS stripping (never falling back
+ *   to slice `Content-Length`, and rejecting `*`, NBSP 0xA0, tabs, repeated
+ *   spaces, or malformed values).
  * - For HTTP 200 OK, rejects ANY `Content-Range` header (even empty) and
- *   requires a complete positive integer `Content-Length`.
+ *   requires a complete positive integer `Content-Length` with strict OWS.
  */
 export function parseAtlasVideoPreflightTotalBytes(
   response: Pick<Response, "status" | "headers">,
@@ -507,7 +560,7 @@ export function parseAtlasVideoPreflightTotalBytes(
   const rawContentRange = response.headers.get("content-range");
   if (response.status === 206) {
     if (!rawContentRange) return null;
-    const match = STRICT_CONTENT_RANGE_RE.exec(rawContentRange.trim());
+    const match = STRICT_CONTENT_RANGE_RE.exec(stripHttpOws(rawContentRange));
     if (!match) return null;
     const start = Number(match[1]);
     const end = Number(match[2]);
@@ -558,6 +611,36 @@ export async function preflightAtlasVideoDaemonMedia(
     activeBridge,
     bounded.controller,
   );
+  const checkCancelled = (): AtlasVideoPreflightResult | null => {
+    if (isBridgeSuperseded(bridge, activeBridge)) {
+      return {
+        ok: false,
+        code: "atlas_video_upstream_failed",
+        message: "Local media gateway connection changed during preflight.",
+      };
+    }
+    if (signal?.aborted && !bounded.didTimeout()) {
+      throw (
+        signal.reason ??
+        new DOMException("Atlas Videos preflight aborted", "AbortError")
+      );
+    }
+    if (bounded.didTimeout()) {
+      return {
+        ok: false,
+        code: "atlas_video_upstream_failed",
+        message: "Request timed out",
+      };
+    }
+    if (bounded.signal.aborted) {
+      return {
+        ok: false,
+        code: "atlas_video_upstream_failed",
+        message: "Local media gateway preflight aborted.",
+      };
+    }
+    return null;
+  };
   try {
     const response = await activeFetch()(url, {
       method: "GET",
@@ -568,21 +651,22 @@ export async function preflightAtlasVideoDaemonMedia(
       },
       signal: bounded.signal,
     });
-    if (resolveCurrentAtlasVideosBridge(bridge) !== activeBridge) {
+    if (
+      isBridgeSuperseded(bridge, activeBridge) ||
+      bounded.signal.aborted ||
+      signal?.aborted
+    ) {
       void response.body?.cancel().catch(() => undefined);
-      return {
-        ok: false,
-        code: "atlas_video_upstream_failed",
-        message: "Local media gateway connection changed during preflight.",
-      };
+      const cancelled = checkCancelled();
+      if (cancelled) return cancelled;
     }
     if (response.ok || response.status === 206) {
       void response.body?.cancel().catch(() => undefined);
 
-      const headerSha = response.headers
-        .get("x-atlas-video-sha256")
-        ?.trim()
-        .toLowerCase();
+      const rawHeaderSha = response.headers.get("x-atlas-video-sha256");
+      const headerSha = rawHeaderSha
+        ? stripHttpOws(rawHeaderSha).toLowerCase()
+        : undefined;
       if (
         headerSha &&
         expected?.sha256 &&
@@ -596,7 +680,8 @@ export async function preflightAtlasVideoDaemonMedia(
         };
       }
 
-      const headerKey = response.headers.get("x-atlas-video-key")?.trim();
+      const rawHeaderKey = response.headers.get("x-atlas-video-key");
+      const headerKey = rawHeaderKey ? stripHttpOws(rawHeaderKey) : undefined;
       const expectedKey =
         kind === "poster" ? expected?.posterKey : expected?.videoKey;
       if (headerKey && expectedKey && headerKey !== expectedKey) {
@@ -633,36 +718,54 @@ export async function preflightAtlasVideoDaemonMedia(
         ),
       };
     }
+    let body: Record<string, unknown> | null = null;
     try {
-      const body = (await response.json()) as Record<string, unknown>;
-      const rawCode =
-        typeof body.code === "string"
-          ? body.code
-          : typeof body.error_code === "string"
-            ? body.error_code
-            : "";
-      const message =
-        typeof body.message === "string"
-          ? body.message
-          : `HTTP ${response.status}`;
-      switch (rawCode) {
-        case "air_gapped_uncached":
-        case "atlas_video_unconfigured":
-        case "atlas_video_integrity_mismatch":
-        case "atlas_video_too_large":
-        case "atlas_video_unavailable":
-          return { ok: false, code: rawCode, message };
-        default:
-          return { ok: false, code: "atlas_video_upstream_failed", message };
+      const parsed = (await response.json()) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        body = parsed as Record<string, unknown>;
       }
     } catch {
+      body = null;
+    }
+    const cancelledAfterJson = checkCancelled();
+    if (cancelledAfterJson) {
+      return cancelledAfterJson;
+    }
+    if (!body) {
       return {
         ok: false,
         code: "atlas_video_upstream_failed",
         message: `HTTP ${response.status}`,
       };
     }
+    const rawCode =
+      typeof body.code === "string"
+        ? body.code
+        : typeof body.error_code === "string"
+          ? body.error_code
+          : "";
+    const message =
+      typeof body.message === "string"
+        ? body.message
+        : `HTTP ${response.status}`;
+    switch (rawCode) {
+      case "air_gapped_uncached":
+      case "atlas_video_unconfigured":
+      case "atlas_video_integrity_mismatch":
+      case "atlas_video_too_large":
+      case "atlas_video_unavailable":
+        return { ok: false, code: rawCode, message };
+      default:
+        return { ok: false, code: "atlas_video_upstream_failed", message };
+    }
   } catch (error) {
+    if (isBridgeSuperseded(bridge, activeBridge)) {
+      return {
+        ok: false,
+        code: "atlas_video_upstream_failed",
+        message: "Local media gateway connection changed during preflight.",
+      };
+    }
     if (signal?.aborted && !bounded.didTimeout()) {
       throw error;
     }
