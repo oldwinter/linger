@@ -155,14 +155,14 @@ func (s *Service) handlePairingOutcome(ctx context.Context, owner pairingTokenPa
 		defer cancel()
 		binding, err := s.persistConfirmedBinding(persistCtx, owner, result.Credentials, result.Config)
 		if errors.Is(err, ErrRevokeSyncPending) {
-			s.reconcileBestEffort(persistCtx)
+			s.reconcileBestEffort()
 			return PairingSession{}, err
 		}
 		if err != nil {
 			return PairingSession{}, err
 		}
 		session.Binding = &binding
-		s.reconcileBestEffort(persistCtx)
+		s.reconcileBestEffort()
 	}
 	return session, nil
 }

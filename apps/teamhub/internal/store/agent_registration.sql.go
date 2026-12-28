@@ -1393,6 +1393,7 @@ SELECT COALESCE(registration.agent_management_id,'')::text AS agent_management_i
        COALESCE(registration.local_runtime_type,'')::text AS local_runtime_type,
        registration.runtime_model,
        registration.runtime_reasoning_effort,
+       registration.configuration_revision,
        registration.follows_another_me_runtime,
        registration.pending_runtime_type,
        registration.pending_runtime_model,
@@ -1433,6 +1434,7 @@ type ListComputerAgentModelStatusesRow struct {
 	LocalRuntimeType              string      `json:"local_runtime_type"`
 	RuntimeModel                  string      `json:"runtime_model"`
 	RuntimeReasoningEffort        pgtype.Text `json:"runtime_reasoning_effort"`
+	ConfigurationRevision         int64       `json:"configuration_revision"`
 	FollowsAnotherMeRuntime       bool        `json:"follows_another_me_runtime"`
 	PendingRuntimeType            pgtype.Text `json:"pending_runtime_type"`
 	PendingRuntimeModel           pgtype.Text `json:"pending_runtime_model"`
@@ -1457,6 +1459,7 @@ func (q *Queries) ListComputerAgentModelStatuses(ctx context.Context, arg ListCo
 			&i.LocalRuntimeType,
 			&i.RuntimeModel,
 			&i.RuntimeReasoningEffort,
+			&i.ConfigurationRevision,
 			&i.FollowsAnotherMeRuntime,
 			&i.PendingRuntimeType,
 			&i.PendingRuntimeModel,

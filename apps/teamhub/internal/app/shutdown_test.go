@@ -16,8 +16,11 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/activitysummary"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/imchannel"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voice"
 )
 
@@ -378,4 +381,136 @@ func TestCloseContextCancelsAndDrainsVaultMirrorBeforePoolClose(t *testing.T) {
 	if got := snapshotEvents(); !slices.Equal(got, wantOrder) {
 		t.Fatalf("shutdown event order = %v, want %v", got, wantOrder)
 	}
+}
+
+type shutdownIMStoreStub struct {
+	imchannel.Store
+}
+
+func (*shutdownIMStoreStub) DeleteIMChannelBindingAndRecordPendingRevoke(context.Context, store.DeleteIMChannelBindingAndRecordPendingRevokeParams) (string, error) {
+	return "imc_shutdown_1", nil
+}
+
+func (*shutdownIMStoreStub) ListIMChannelPendingRevokesForActor(context.Context, store.ListIMChannelPendingRevokesForActorParams) ([]store.ImChannelPendingRevoke, error) {
+	return nil, nil
+}
+
+func (*shutdownIMStoreStub) DeleteIMChannelPendingRevoke(context.Context, string) error {
+	return nil
+}
+
+type shutdownIMNodeStub struct {
+	reconcileStarted  chan struct{}
+	reconcileCanceled chan struct{}
+	reconcileRelease  chan struct{}
+	onceStarted       sync.Once
+	record            func(string)
+}
+
+func (s *shutdownIMNodeStub) Reconcile(ctx context.Context) (int, error) {
+	s.record("imchannel.reconcile.start")
+	s.onceStarted.Do(func() { close(s.reconcileStarted) })
+	<-ctx.Done()
+	s.record("imchannel.reconcile.canceled")
+	select {
+	case s.reconcileCanceled <- struct{}{}:
+	default:
+	}
+	<-s.reconcileRelease
+	s.record("imchannel.reconcile.done")
+	return 0, ctx.Err()
+}
+
+func (*shutdownIMNodeStub) RevokeBinding(context.Context, string, string) error { return nil }
+func (*shutdownIMNodeStub) WakeRoom(context.Context, string) error              { return nil }
+func (*shutdownIMNodeStub) StartPairing(context.Context, string) (imchannel.NodePairingResult, error) {
+	return imchannel.NodePairingResult{}, nil
+}
+func (*shutdownIMNodeStub) PollPairing(context.Context, string) (imchannel.NodePairingResult, error) {
+	return imchannel.NodePairingResult{}, nil
+}
+func (*shutdownIMNodeStub) SubmitPairingVerifyCode(context.Context, string, string) (imchannel.NodePairingResult, error) {
+	return imchannel.NodePairingResult{}, nil
+}
+func (*shutdownIMNodeStub) TestChannel(context.Context, string, map[string]any, map[string]any) (imchannel.NodeTestResult, error) {
+	return imchannel.NodeTestResult{}, nil
+}
+
+func TestCloseContextDrainsIMChannelAndAgentRuntimeStateBeforePoolClose(t *testing.T) {
+	workerCtx, stopWorkers := context.WithCancel(context.Background())
+
+	var eventsMu sync.Mutex
+	var events []string
+	record := func(event string) {
+		eventsMu.Lock()
+		events = append(events, event)
+		eventsMu.Unlock()
+	}
+	snapshotEvents := func() []string {
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		return slices.Clone(events)
+	}
+
+	nodeStub := &shutdownIMNodeStub{
+		reconcileStarted:  make(chan struct{}),
+		reconcileCanceled: make(chan struct{}, 1),
+		reconcileRelease:  make(chan struct{}),
+		record:            record,
+	}
+	imSvc := imchannel.New(&shutdownIMStoreStub{}, nil, nil, nil, nodeStub, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := imSvc.Disconnect(context.Background(), "tenant_1", "actor_1", "telegram"); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	select {
+	case <-nodeStub.reconcileStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background imchannel Reconcile to start")
+	}
+
+	rtSvc := agentruntimestate.New(nil)
+	rtSvc.OnAgentLocalWorkSettled(func(context.Context, string, string) error { return nil })
+
+	application := &App{
+		workerContext:     workerCtx,
+		stopWorkers:       stopWorkers,
+		stopStreams:       func() {},
+		imChannels:        imSvc,
+		agentRuntimeState: rtSvc,
+	}
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer shortCancel()
+	if err := application.CloseContext(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CloseContext(shortCtx) = %v, want context.DeadlineExceeded", err)
+	}
+	select {
+	case <-nodeStub.reconcileCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected App.CloseContext to cancel in-flight imchannel Reconcile immediately")
+	}
+	select {
+	case <-application.closeDone:
+		t.Fatal("App.CloseContext reached pool close before imChannels.Close finished draining")
+	default:
+	}
+
+	close(nodeStub.reconcileRelease)
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer drainCancel()
+	if err := application.CloseContext(drainCtx); err != nil {
+		t.Fatalf("CloseContext(drainCtx) = %v, want nil", err)
+	}
+
+	wantOrder := []string{
+		"imchannel.reconcile.start",
+		"imchannel.reconcile.canceled",
+		"imchannel.reconcile.done",
+	}
+	if got := snapshotEvents(); !slices.Equal(got, wantOrder) {
+		t.Fatalf("imchannel shutdown order = %v, want %v", got, wantOrder)
+	}
+	// Closing services again must be idempotent.
+	imSvc.Close()
+	rtSvc.Close()
 }

@@ -23,6 +23,14 @@ import (
 type Service struct {
 	pool                     *pgxpool.Pool
 	memoryTidyDB             store.DBTX
+	lifecycleMu              sync.Mutex
+	lifecycleCtx             context.Context
+	lifecycleCancel          context.CancelFunc
+	closing                  bool
+	inFlight                 int
+	closeOnce                sync.Once
+	closeDone                chan struct{}
+	asyncWG                  sync.WaitGroup
 	hooksMu                  sync.RWMutex
 	onlineHooks              []LocalComputerOnlineHook
 	offlineHooks             []LocalComputerOfflineHook
@@ -60,16 +68,138 @@ func (s *Service) getExternalDeliveryEnqueuer() RoutineExternalDeliveryEnqueuer 
 var (
 	workSettledRegistryMu       sync.RWMutex
 	workSettledRegistryServices []*Service
-	workSettledAsyncWG          sync.WaitGroup
+	workSettledAsyncMu          sync.Mutex
+	workSettledAsyncCount       int
+	workSettledAsyncDone        chan struct{}
 )
 
 const postCommitWorkSettledTimeout = 5 * time.Second
+
+func incGlobalWorkSettledAsync() {
+	workSettledAsyncMu.Lock()
+	if workSettledAsyncCount == 0 {
+		workSettledAsyncDone = make(chan struct{})
+	}
+	workSettledAsyncCount++
+	workSettledAsyncMu.Unlock()
+}
+
+func decGlobalWorkSettledAsync() {
+	workSettledAsyncMu.Lock()
+	workSettledAsyncCount--
+	if workSettledAsyncCount == 0 && workSettledAsyncDone != nil {
+		close(workSettledAsyncDone)
+		workSettledAsyncDone = nil
+	}
+	workSettledAsyncMu.Unlock()
+}
 
 // WaitForAsyncWorkSettledNotifications waits until any background post-commit
 // work-settled notifications dispatched after abnormal local run termination
 // have finished (primarily for deterministic testing).
 func WaitForAsyncWorkSettledNotifications() {
-	workSettledAsyncWG.Wait()
+	for {
+		workSettledAsyncMu.Lock()
+		done := workSettledAsyncDone
+		workSettledAsyncMu.Unlock()
+		if done == nil {
+			return
+		}
+		<-done
+	}
+}
+
+func (s *Service) ensureLifecycleLocked() {
+	if s.lifecycleCtx == nil {
+		s.lifecycleCtx, s.lifecycleCancel = context.WithCancel(context.Background())
+	}
+	if s.closeDone == nil {
+		s.closeDone = make(chan struct{})
+	}
+}
+
+func (s *Service) tryStartAsyncWorkSettled() (context.Context, bool) {
+	if s == nil {
+		return nil, false
+	}
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closing || !s.hasWorkSettledHooks() {
+		return nil, false
+	}
+	s.ensureLifecycleLocked()
+	s.inFlight++
+	s.asyncWG.Add(1)
+	incGlobalWorkSettledAsync()
+	return s.lifecycleCtx, true
+}
+
+func (s *Service) finishAsyncWorkSettled() {
+	s.lifecycleMu.Lock()
+	s.inFlight--
+	s.lifecycleMu.Unlock()
+	s.asyncWG.Done()
+	decGlobalWorkSettledAsync()
+}
+
+// BeginClose unregisters s from post-commit work-settled notifications, blocks
+// new async callbacks on s, and cancels in-flight async callbacks without
+// waiting for them to exit.
+func (s *Service) BeginClose() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		s.lifecycleMu.Lock()
+		s.ensureLifecycleLocked()
+		s.closing = true
+		cancel := s.lifecycleCancel
+		hasInFlight := s.inFlight > 0
+		closeDone := s.closeDone
+		workSettledRegistryMu.Lock()
+		workSettledRegistryServices = slices.DeleteFunc(workSettledRegistryServices, func(candidate *Service) bool {
+			return candidate == s
+		})
+		workSettledRegistryMu.Unlock()
+		s.lifecycleMu.Unlock()
+
+		if cancel != nil {
+			cancel()
+		}
+		if !hasInFlight {
+			s.asyncWG.Wait()
+			close(closeDone)
+			return
+		}
+		go func() {
+			s.asyncWG.Wait()
+			close(closeDone)
+		}()
+	})
+}
+
+// CloseContext unregisters s, cancels in-flight post-commit work-settled
+// notifications on s, and waits until they exit or ctx expires.
+func (s *Service) CloseContext(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.BeginClose()
+	select {
+	case <-s.closeDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Close unregisters s, cancels in-flight post-commit work-settled
+// notifications on s, and waits until they exit.
+func (s *Service) Close() {
+	_ = s.CloseContext(context.Background())
 }
 
 // AgentLocalWorkSettledHook reacts after a Local Run or steering input settles
@@ -90,6 +220,11 @@ type RunsInterruptedHook func(ctx context.Context, events []InterruptedRunEvent,
 // settles or before a queued Run is claimed while a deferred switch is pending.
 func (s *Service) OnAgentLocalWorkSettled(hook AgentLocalWorkSettledHook) {
 	if s == nil || hook == nil {
+		return
+	}
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closing {
 		return
 	}
 	s.hooksMu.Lock()
@@ -160,7 +295,13 @@ func (s *Service) notifyAgentLocalWorkSettled(ctx context.Context, tenantID, age
 		return
 	}
 	for _, hook := range hooks {
+		if ctx.Err() != nil {
+			return
+		}
 		if err := hook(ctx, tenantID, agentActorID); err != nil {
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				return
+			}
 			slog.WarnContext(ctx, "agent_runtime_state.work_settled_hook_failed",
 				"tenant_id", tenantID, "agent_actor_id", agentActorID, "error", err)
 		}
@@ -221,35 +362,40 @@ func scheduleAgentLocalWorkSettledAfterTx(
 	if err != nil || !hasPending {
 		return err
 	}
-	baseCtx := context.WithoutCancel(ctx)
-	tenantID, actorID := owner.TenantID, owner.AgentActorID
-	workSettledAsyncWG.Add(1)
-	go func() {
-		defer workSettledAsyncWG.Done()
-		waitCtx, cancel := context.WithTimeout(baseCtx, postCommitWorkSettledTimeout)
-		defer cancel()
-		for _, svc := range services {
-			if svc == nil || !svc.hasWorkSettledHooks() {
-				continue
-			}
-			if svc.pool != nil {
+	dispatchAsyncWorkSettled(services, contextKey, owner.TenantID, owner.AgentActorID)
+	return nil
+}
+
+func dispatchAsyncWorkSettled(services []*Service, contextKey, tenantID, actorID string) {
+	for _, svc := range services {
+		svcCtx, ok := svc.tryStartAsyncWorkSettled()
+		if !ok {
+			continue
+		}
+		go func(target *Service, baseCtx context.Context) {
+			defer target.finishAsyncWorkSettled()
+			waitCtx, cancel := context.WithTimeout(baseCtx, postCommitWorkSettledTimeout)
+			defer cancel()
+			if target.pool != nil {
 				var exists int
-				err := svc.pool.QueryRow(
+				err := target.pool.QueryRow(
 					waitCtx,
 					`SELECT 1 FROM agent_execution_contexts WHERE context_key = $1 FOR SHARE`,
 					contextKey,
 				).Scan(&exists)
 				if err != nil {
 					if strings.Contains(err.Error(), "closed pool") {
-						pruneWorkSettledService(svc)
+						pruneWorkSettledService(target)
 					}
-					continue
+					return
 				}
 			}
-			svc.notifyAgentLocalWorkSettled(waitCtx, tenantID, actorID)
-		}
-	}()
-	return nil
+			if waitCtx.Err() != nil {
+				return
+			}
+			target.notifyAgentLocalWorkSettled(waitCtx, tenantID, actorID)
+		}(svc, svcCtx)
+	}
 }
 
 func (s *Service) notifyAgentWorkReconcile(ctx context.Context) {
@@ -333,7 +479,13 @@ func (s *Service) runOnlineHooks(ctx context.Context, tx pgx.Tx, row store.Runti
 
 // New returns a Service backed by pool.
 func New(pool *pgxpool.Pool) *Service {
-	return &Service{pool: pool}
+	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
+	return &Service{
+		pool:            pool,
+		lifecycleCtx:    lifecycleCtx,
+		lifecycleCancel: lifecycleCancel,
+		closeDone:       make(chan struct{}),
+	}
 }
 
 // executeEpochTx runs one Runtime write of the current Agent Service epoch.
