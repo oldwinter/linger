@@ -858,4 +858,235 @@ class OnDevicePhase3B6HexagonAndEngramTest {
         assertEquals("v79", snapdragonFailed.hexagonHtpGeneration)
         assertTrue(snapdragonFailed.htpSafeModeTripped)
     }
+
+    private fun writeZipWithDuplicateEntry(
+        file: File,
+        firstEntries: List<Pair<String, ByteArray>>,
+        duplicateTargetName: String,
+        duplicatePayload: ByteArray,
+    ): File {
+        val placeholderName = duplicateTargetName.dropLast(1) + if (duplicateTargetName.endsWith("X")) "Y" else "X"
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            for ((name, data) in firstEntries) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(data)
+                zos.closeEntry()
+            }
+            zos.putNextEntry(ZipEntry(placeholderName))
+            zos.write(duplicatePayload)
+            zos.closeEntry()
+        }
+        val raw = baos.toByteArray()
+        val needle = placeholderName.toByteArray(StandardCharsets.UTF_8)
+        val replacement = duplicateTargetName.toByteArray(StandardCharsets.UTF_8)
+        var replacements = 0
+        var i = 0
+        while (i <= raw.size - needle.size) {
+            var matched = true
+            for (j in needle.indices) {
+                if (raw[i + j] != needle[j]) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) {
+                System.arraycopy(replacement, 0, raw, i, replacement.size)
+                replacements += 1
+                i += needle.size
+            } else {
+                i += 1
+            }
+        }
+        assertEquals(2, replacements)
+        file.writeBytes(raw)
+        return file
+    }
+
+    private fun sha256HexForTest(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { b -> "%02x".format(b.toInt() and 0xff) }
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor detects equal-length so and manifest tampering and forged stamps via real streaming SHA-256`() {
+        val dir = Files.createTempDirectory("linger-htp-sha256-tamper").toFile()
+        try {
+            val splitApk = writeZip(File(dir, "split_hex.apk"), standardHexagonSplitEntries("0.3.0"))
+            val targetDir = File(dir, "cache/htp")
+
+            // 1. Clean initial extraction.
+            val first = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            assertFalse(first.skippedUpToDate)
+            val v75File = File(targetDir, "libggml-htp-v75.so")
+            val originalV75Bytes = v75File.readBytes()
+
+            // 2. Overwrite libggml-htp-v75.so with equal-length tampered bytes -> MUST invalidate cache and restore genuine bytes.
+            val equalLenTamper = ByteArray(originalV75Bytes.size) { 'X'.code.toByte() }
+            assertEquals(originalV75Bytes.size, equalLenTamper.size)
+            v75File.writeBytes(equalLenTamper)
+
+            val second = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            assertFalse("Equal-length tampered .so MUST invalidate cache", second.skippedUpToDate)
+            assertTrue(
+                "Re-extraction MUST restore genuine original .so bytes",
+                originalV75Bytes.contentEquals(v75File.readBytes()),
+            )
+
+            // 3. Clean cache immediately hits up-to-date path on third call.
+            val third = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            assertTrue("Clean verified cache must skip redundant re-extraction", third.skippedUpToDate)
+
+            // 4. Equal-length tampered manifest.json on disk invalidates cache and restores original manifest.
+            val manifestFile = File(targetDir, "manifest.json")
+            val originalManifest = manifestFile.readText(StandardCharsets.UTF_8)
+            val equalLenManifestTamper = originalManifest.replace("0.3.0", "9.9.9")
+            assertEquals(originalManifest.length, equalLenManifestTamper.length)
+            manifestFile.writeText(equalLenManifestTamper, StandardCharsets.UTF_8)
+            val afterManifestTamper = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            assertFalse("Equal-length tampered manifest.json MUST invalidate cache", afterManifestTamper.skippedUpToDate)
+            assertEquals(originalManifest, manifestFile.readText(StandardCharsets.UTF_8))
+
+            // 5. Forged non-hex 64-char SHA in stamp invalidates cache.
+            val stampFile = File(targetDir, ".htp_extract_stamp.json")
+            val originalStampText = stampFile.readText(StandardCharsets.UTF_8)
+            val realV75Sha = sha256HexForTest(originalV75Bytes)
+            assertTrue(originalStampText.contains(realV75Sha))
+            stampFile.writeText(originalStampText.replace(realV75Sha, "g".repeat(64)), StandardCharsets.UTF_8)
+            val afterBadHexStamp = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            assertFalse("Non-hex 64-char stamp SHA MUST invalidate cache", afterBadHexStamp.skippedUpToDate)
+
+            // 6. Invalid stamp key failing ALLOWED_SKEL_REGEX invalidates cache.
+            val cleanStamp = stampFile.readText(StandardCharsets.UTF_8)
+            val poisonedStamp = cleanStamp.replace("libggml-htp-v75.so", "../evil.so")
+            stampFile.writeText(poisonedStamp, StandardCharsets.UTF_8)
+            val afterBadKeyStamp = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            assertFalse("Invalid stamp key failing ALLOWED_SKEL_REGEX MUST invalidate cache", afterBadKeyStamp.skippedUpToDate)
+
+            // 7. Stray unexpected .so planted in targetDir invalidates cache and gets cleaned out.
+            val straySo = File(targetDir, "libggml-htp-v99.so").apply { writeBytes("STRAY".toByteArray()) }
+            val afterStray = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            assertFalse("Unexpected stray .so MUST invalidate cache", afterStray.skippedUpToDate)
+            assertFalse("Atomic re-extraction MUST remove stray .so", straySo.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor transactional staging leaves zero residual files on missing manifest, bad hash, or duplicate ZIP entry`() {
+        val dir = Files.createTempDirectory("linger-htp-atomic-stage").toFile()
+        try {
+            // 1. Broken Split APK missing assets/htp/manifest.json leaves 0 .so files and 0 .stage-* dirs.
+            val missingManifestEntries = standardHexagonSplitEntries("0.3.0").apply {
+                remove("assets/htp/manifest.json")
+            }
+            val missingManifestApk = writeZip(File(dir, "missing_manifest.apk"), missingManifestEntries)
+            val emptyTargetParent = File(dir, "case1")
+            val freshTarget = File(emptyTargetParent, "htp")
+
+            val missingErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(missingManifestApk, freshTarget, "ver-missing")
+            }.exceptionOrNull()
+            assertTrue("Expected IllegalArgumentException for missing manifest, got $missingErr", missingErr is IllegalArgumentException)
+            val freshSoFiles = freshTarget.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty()
+            assertTrue("Target dir must have 0 .so files after failure, found $freshSoFiles", freshSoFiles.isEmpty())
+            val leftoverStages1 = emptyTargetParent.listFiles()?.filter { it.name.contains(".stage-") }.orEmpty()
+            assertTrue("Parent must have 0 leftover .stage-* dirs, found $leftoverStages1", leftoverStages1.isEmpty())
+
+            // Pre-created empty targetDir also stays completely empty (0 .so files).
+            val preCreatedTarget = File(dir, "case1b/htp").apply { mkdirs() }
+            val missingErr2 = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(missingManifestApk, preCreatedTarget, "ver-missing")
+            }.exceptionOrNull()
+            assertTrue(missingErr2 is IllegalArgumentException)
+            assertTrue(preCreatedTarget.listFiles().orEmpty().isEmpty())
+            assertTrue(preCreatedTarget.parentFile?.listFiles()?.none { it.name.contains(".stage-") } == true)
+
+            // 2. Split APK where manifest.json declares per-file SHA-256 and 1 .so mismatches -> 0 residual .so files.
+            val goodEntries = standardHexagonSplitEntries("0.3.0")
+            val validDigestMap = HexagonHtpRuntimeExtractor.REQUIRED_SKEL_FILENAMES.associateWith { name ->
+                sha256HexForTest(goodEntries["assets/htp/$name"]!!)
+            }
+            val mismatchedManifestJson = buildString {
+                append("""{"version":"0.3.0","abi_version":3,"files":{""")
+                append(
+                    validDigestMap.entries.joinToString(",") { (name, sha) ->
+                        val declaredSha = if (name == "libggml-htp-v75.so") "0".repeat(64) else sha
+                        """"$name":"$declaredSha""""
+                    },
+                )
+                append("}}")
+            }
+            val badHashApk = writeZip(
+                File(dir, "bad_hash.apk"),
+                goodEntries + ("assets/htp/manifest.json" to mismatchedManifestJson.toByteArray(StandardCharsets.UTF_8)),
+            )
+            val hashTarget = File(dir, "case2/htp")
+            val hashErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(badHashApk, hashTarget, "ver-bad-hash")
+            }.exceptionOrNull()
+            assertTrue("Expected IllegalArgumentException for bad skel hash, got $hashErr", hashErr is IllegalArgumentException)
+            assertTrue(hashTarget.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().isEmpty())
+            assertTrue(hashTarget.parentFile?.listFiles()?.none { it.name.contains(".stage-") } == true)
+
+            // 3. Previously valid targetDir stays intact when a broken upgrade APK fails extraction.
+            val validApk = writeZip(File(dir, "valid_v1.apk"), standardHexagonSplitEntries("0.3.0"))
+            val upgradeTarget = File(dir, "case3/htp")
+            val initialValid = HexagonHtpRuntimeExtractor.extractFromSplitApk(validApk, upgradeTarget, "ver-v1")
+            assertFalse(initialValid.skippedUpToDate)
+            val sentinel = File(upgradeTarget, ".linger_htp_probe.sentinel").apply { writeText("TRIPPED:keep\n") }
+            val v1ManifestBefore = File(upgradeTarget, "manifest.json").readText(StandardCharsets.UTF_8)
+
+            val failedUpgrade = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(badHashApk, upgradeTarget, "ver-v2-broken")
+            }.exceptionOrNull()
+            assertTrue(failedUpgrade is IllegalArgumentException)
+            assertEquals(v1ManifestBefore, File(upgradeTarget, "manifest.json").readText(StandardCharsets.UTF_8))
+            assertTrue("Sentinel must remain intact after failed upgrade", sentinel.isFile)
+            assertTrue(upgradeTarget.parentFile?.listFiles()?.none { it.name.contains(".stage-") } == true)
+            assertTrue(upgradeTarget.parentFile?.listFiles()?.none { it.name.contains(".bak-") } == true)
+
+            // 4. Duplicate ZIP entry (exact & case-colliding) is rejected fail-closed with 0 residue.
+            val dupEntries = standardHexagonSplitEntries("0.3.0").entries.map { it.key to it.value }
+            val exactDupApk = writeZipWithDuplicateEntry(
+                file = File(dir, "dup_exact.apk"),
+                firstEntries = dupEntries,
+                duplicateTargetName = "assets/htp/libggml-htp-v75.so",
+                duplicatePayload = "SHADOW-SKEL".toByteArray(StandardCharsets.UTF_8),
+            )
+            val dupTarget = File(dir, "case4/htp")
+            val dupErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(exactDupApk, dupTarget, "ver-dup")
+            }.exceptionOrNull()
+            assertTrue("Duplicate ZIP entry must throw SecurityException, got $dupErr", dupErr is SecurityException)
+            assertTrue(dupTarget.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().isEmpty())
+            assertTrue(dupTarget.parentFile?.listFiles()?.none { it.name.contains(".stage-") } == true)
+
+            val caseCollideApk = writeZip(
+                File(dir, "dup_case.apk"),
+                standardHexagonSplitEntries("0.3.0") +
+                    ("assets/htp/Manifest.JSON" to """{"version":"0.3.0","abi_version":3}""".toByteArray(StandardCharsets.UTF_8)),
+            )
+            val caseTarget = File(dir, "case5/htp")
+            val caseErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(caseCollideApk, caseTarget, "ver-case")
+            }.exceptionOrNull()
+            assertTrue("Case-colliding ZIP entry must throw SecurityException, got $caseErr", caseErr is SecurityException)
+            assertTrue(caseTarget.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().isEmpty())
+            assertTrue(caseTarget.parentFile?.listFiles()?.none { it.name.contains(".stage-") } == true)
+
+            // 5. Symlinked targetDir fails closed with SecurityException.
+            val realDir = File(dir, "case6/real").apply { mkdirs() }
+            val symlinkTarget = File(dir, "case6/htp_link")
+            Files.createSymbolicLink(symlinkTarget.toPath(), realDir.toPath())
+            val symlinkErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(validApk, symlinkTarget, "ver-link")
+            }.exceptionOrNull()
+            assertTrue("Symlinked targetDir must throw SecurityException, got $symlinkErr", symlinkErr is SecurityException)
+            assertTrue(realDir.listFiles().orEmpty().isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

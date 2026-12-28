@@ -2642,4 +2642,55 @@ class SystemShareIntentPolicyTest {
             serialExec.shutdownNow()
         }
     }
+
+    @Test
+    fun validateAttachmentUri_rejectsEncodedSlashDoubleEncodingOverlongUtf8AndMalformedEscapesWhileAllowingSafeUris() {
+        val traversalVectors = listOf(
+            "content://com.example.files/public/..%2f..%2fprivate.db",
+            "content://com.example.files/public/..%2Fsecret.txt",
+            "content://com.example.files/%252e%252e/private.db",
+            "content://com.example.files/%25252e%25252e/private.db",
+            "content://com.example.files/%2e%2e%2fprivate.db",
+            "content://com.example.files/..%5cprivate.db",
+            "content://com.example.files/a%252fb/..%252fsecret",
+            "content://com.example.files/%c0%ae%c0%ae%c0%afprivate.db",
+            "content://com.example.files/%e0%80%afprivate.db",
+            "content://com.example.files/bad%2escape.pdf",
+            "content://com.example.files/bad%ZZ.pdf",
+            "content://com.example.files/bad%2",
+            "content://com.example.files/a%00.pdf",
+            "content://com.example.files/a%2500.pdf",
+            "content://com.example.files/public/./file.txt",
+            "content://com.example.files/public/%252e/file.txt",
+            "content://com.example.files/documents/doc.pdf?path=..%2fprivate.db",
+            "content://com.example.files/documents/doc.pdf?path=../private.db",
+            "content://com.example.files/documents/doc.pdf?path=%252e%252e/private.db",
+        )
+
+        for (badUri in traversalVectors) {
+            assertNull(
+                "Expected fail-closed rejection for traversal URI: $badUri",
+                SystemShareIntentPolicy.validateAttachmentUri(rawUri = badUri),
+            )
+        }
+
+        // Direct hasPathTraversal checks for malformed/truncated escapes and overlong UTF-8.
+        assertTrue(SystemShareIntentPolicy.hasPathTraversal("/bad%ZZ.pdf"))
+        assertTrue(SystemShareIntentPolicy.hasPathTraversal("/bad%2"))
+        assertTrue(SystemShareIntentPolicy.hasPathTraversal("/%c0%afsecret"))
+        assertTrue(SystemShareIntentPolicy.hasPathTraversal("/public/%0afile.txt"))
+
+        val validUris = listOf(
+            "content://com.example.files/documents/My%20Report%202026.pdf",
+            "content://com.example.files/documents/v1.2..final.pdf",
+            "content://com.example.files/documents/%E6%B5%8B%E8%AF%95%E6%96%87%E6%A1%A3.pdf",
+            "content://com.example.files/documents/report.pdf?mime=application/pdf&page=1",
+        )
+
+        for (goodUri in validUris) {
+            val attachment = SystemShareIntentPolicy.validateAttachmentUri(rawUri = goodUri)
+            assertNotNull("Expected valid content URI to pass: $goodUri", attachment)
+            assertEquals("com.example.files", attachment!!.authority)
+        }
+    }
 }

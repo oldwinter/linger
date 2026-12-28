@@ -6,12 +6,22 @@ import dev.oldwinter.lingerx.core.NativePackSpec
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
 /**
@@ -28,8 +38,15 @@ data class HtpExtractionResult(
 @Serializable
 internal data class HtpExtractStampRecord(
     val versionStamp: String,
-    val files: Map<String, String>, // fileName -> sha256
+    val files: Map<String, String>, // fileName -> lowercase 64-hex sha256
     val fileSizes: Map<String, Long> = emptyMap(), // fileName -> exact byte length
+    val sourceApkSize: Long = 0L,
+    val sourceApkLastModified: Long = 0L,
+)
+
+private data class ManifestDeclaredFileIntegrity(
+    val sha256: String,
+    val sizeBytes: Long? = null,
 )
 
 /**
@@ -42,20 +59,29 @@ internal data class HtpExtractStampRecord(
  *   extraction completely and receive `null`.
  * - Reads strictly from an APK whose package name, `versionCode`, and signing certificate match
  *   the installed host app (never downloads loose unsigned `.so` files to writable storage).
- * - Rejects any ZIP entry containing path traversal (`..`, `/`, `\`, control chars) or outside
- *   the strict `assets/htp/` allowlist.
- * - Writes each file via temp-file + `fsync` + `0600` permissions + atomic rename inside a `0700`
- *   directory, and caches a version stamp to avoid redundant re-extraction while invalidating
- *   cleanly on split APK upgrades.
- * - Preserves `.linger_htp_probe.sentinel` across re-extractions so a tripped FastRPC circuit
+ * - Rejects duplicate or case-colliding ZIP entries, path traversal (`..`, `/`, `\`, control
+ *   chars), symlinked targets, and entries outside the strict `assets/htp/` allowlist.
+ * - Extracts and verifies all files + `manifest.json` inside a sibling `0700` staging directory
+ *   with `0600` file permissions and `fsync`, committing into `targetDir` via atomic directory
+ *   swap only after full integrity verification (with rollback and unconditional staging cleanup
+ *   so failed extractions leave zero residual `.so` or staging files).
+ * - Validates cached files via real streaming on-disk SHA-256 verification of `manifest.json` and
+ *   every required `.so` against the verified stamp and manifest declarations, rejecting equal-
+ *   length tampering, forged stamp digests/keys, symlinks, or stray `.so` files.
+ * - Preserves `.linger_htp_probe.sentinel` across atomic swaps so a tripped FastRPC circuit
  *   breaker can only be cleared by explicit `resetHtpSafeMode()`.
  */
 object HexagonHtpRuntimeExtractor {
     const val HTP_CACHE_SUBDIR: String = "htp"
     const val HTP_ASSET_PREFIX: String = "assets/htp/"
+    private const val MANIFEST_FILENAME: String = "manifest.json"
     private const val STAMP_FILENAME: String = ".htp_extract_stamp.json"
+    private const val SENTINEL_FILENAME: String = ".linger_htp_probe.sentinel"
     private const val MAX_SKEL_BYTES: Long = 16L * 1024L * 1024L
     private const val MAX_MANIFEST_BYTES: Long = 64L * 1024L
+    private const val MAX_STAMP_BYTES: Long = 64L * 1024L
+    private const val MAX_SENTINEL_BYTES: Long = 64L * 1024L
+    private const val STREAM_BUFFER_BYTES: Int = 64 * 1024
 
     val REQUIRED_SKEL_FILENAMES: List<String> = listOf(
         "libggml-htp-v73.so",
@@ -65,7 +91,10 @@ object HexagonHtpRuntimeExtractor {
         "libggml-htp-v85.so",
     )
 
+    private val REQUIRED_SKEL_SET: Set<String> = REQUIRED_SKEL_FILENAMES.toSet()
     private val ALLOWED_SKEL_REGEX = Regex("^libggml-htp-v[0-9]{2,3}\\.so$")
+    private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
+    private val targetLocks = Array(16) { Any() }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -123,12 +152,12 @@ object HexagonHtpRuntimeExtractor {
      * files inside [htpDir], while intentionally preserving `.linger_htp_probe.sentinel`.
      */
     fun clearExtractedCache(htpDir: File) {
-        if (!htpDir.isDirectory) return
+        if (Files.isSymbolicLink(htpDir.toPath()) || !htpDir.isDirectory) return
         htpDir.listFiles()?.forEach { child ->
-            if (!child.isFile) return@forEach
+            if (Files.isSymbolicLink(child.toPath()) || !child.isFile) return@forEach
             val name = child.name
             val shouldDelete = ALLOWED_SKEL_REGEX.matches(name) ||
-                name == "manifest.json" ||
+                name == MANIFEST_FILENAME ||
                 name == STAMP_FILENAME ||
                 isOrphanTempFile(name)
             if (shouldDelete) {
@@ -152,9 +181,9 @@ object HexagonHtpRuntimeExtractor {
     }
 
     /**
-     * Atomically extracts `assets/htp/libggml-htp-*.so` and `assets/htp/manifest.json` from
-     * [splitApkFile] into [targetDir], enforcing strict entry allowlisting, path-traversal checks,
-     * `0700`/`0600` permissions, and version-stamp caching.
+     * Transactionally extracts `assets/htp/libggml-htp-*.so` and `assets/htp/manifest.json` from
+     * [splitApkFile] into a sibling staging directory, validates every file digest, `manifest.json`,
+     * and ZIP entry uniqueness, then atomically commits into [targetDir].
      */
     fun extractFromSplitApk(
         splitApkFile: File,
@@ -165,106 +194,171 @@ object HexagonHtpRuntimeExtractor {
             "Verified Hexagon Split APK does not exist: ${splitApkFile.name}"
         }
         require(versionStamp.isNotBlank()) { "versionStamp must not be blank" }
-
-        ensurePrivateDirectory(targetDir)
-        val canonicalRoot = targetDir.canonicalFile
-
-        val existingStamp = readStamp(canonicalRoot)
-        if (existingStamp != null &&
-            existingStamp.versionStamp == versionStamp &&
-            isExtractedCacheValid(canonicalRoot, existingStamp)
-        ) {
-            return HtpExtractionResult(
-                htpRuntimeDir = canonicalRoot,
-                extractedFiles = existingStamp.files.keys.sorted(),
-                skippedUpToDate = true,
-                versionStamp = versionStamp,
-            )
+        val absTarget = targetDir.absoluteFile
+        if (Files.isSymbolicLink(absTarget.toPath())) {
+            throw SecurityException("Refusing symlinked HTP runtime directory: ${absTarget.name}")
+        }
+        val parentDir = requireNotNull(absTarget.parentFile) {
+            "HTP target directory has no parent: ${absTarget.path}"
         }
 
-        val extractedDigests = linkedMapOf<String, String>()
-        val extractedSizes = linkedMapOf<String, Long>()
-        ZipFile(splitApkFile).use { zip ->
-            val htpEntries = zip.entries().asSequence()
-                .filter { !it.isDirectory && it.name.startsWith(HTP_ASSET_PREFIX) }
-                .sortedBy { it.name }
-                .toList()
-
-            if (htpEntries.isEmpty()) {
-                throw IllegalArgumentException("Hexagon Split APK contains no assets/htp/ entries")
+        return synchronized(targetLockFor(absTarget)) {
+            if (Files.isSymbolicLink(absTarget.toPath())) {
+                throw SecurityException("Refusing symlinked HTP runtime directory: ${absTarget.name}")
             }
 
-            for (entry in htpEntries) {
-                val baseName = validateAndExtractSafeBaseName(entry.name)
-                val maxBytes = if (baseName == "manifest.json") MAX_MANIFEST_BYTES else MAX_SKEL_BYTES
-                val payload = zip.getInputStream(entry).use { input ->
-                    val out = java.io.ByteArrayOutputStream()
-                    val buf = ByteArray(64 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        total += n.toLong()
-                        if (total > maxBytes) {
-                            throw IllegalArgumentException(
-                                "HTP asset ${entry.name} exceeds size bound ($maxBytes bytes)",
-                            )
+            if (absTarget.exists() && absTarget.isDirectory) {
+                val canonicalExisting = absTarget.canonicalFile
+                val existingStamp = readStamp(canonicalExisting)
+                if (existingStamp != null &&
+                    existingStamp.versionStamp == versionStamp &&
+                    isExtractedCacheValid(canonicalExisting, existingStamp, splitApkFile)
+                ) {
+                    return@synchronized HtpExtractionResult(
+                        htpRuntimeDir = canonicalExisting,
+                        extractedFiles = existingStamp.files.keys.sorted(),
+                        skippedUpToDate = true,
+                        versionStamp = versionStamp,
+                    )
+                }
+            }
+
+            if (!parentDir.exists() && !parentDir.mkdirs()) {
+                throw IllegalStateException("Failed to create parent directory for HTP cache: ${parentDir.absolutePath}")
+            }
+            if (!parentDir.isDirectory) {
+                throw SecurityException("Invalid HTP cache parent directory: ${parentDir.absolutePath}")
+            }
+            val canonicalParent = parentDir.canonicalFile
+            val targetInParent = File(canonicalParent, absTarget.name)
+            if (Files.isSymbolicLink(targetInParent.toPath())) {
+                throw SecurityException("Refusing symlinked HTP runtime directory: ${targetInParent.name}")
+            }
+            val stagingDir = File(
+                canonicalParent,
+                ".${absTarget.name}.stage-${UUID.randomUUID().toString().replace("-", "").take(12)}",
+            )
+            val backupDir = File(
+                canonicalParent,
+                ".${absTarget.name}.bak-${UUID.randomUUID().toString().replace("-", "").take(12)}",
+            )
+
+            ensurePrivateDirectory(stagingDir)
+            val canonicalStaging = stagingDir.canonicalFile
+            try {
+                val extractedDigests = linkedMapOf<String, String>()
+                val extractedSizes = linkedMapOf<String, Long>()
+                var manifestBytes: ByteArray? = null
+
+                ZipFile(splitApkFile).use { zip ->
+                    val seenRawNames = HashSet<String>()
+                    val seenNormalizedLower = HashSet<String>()
+                    val htpEntries = mutableListOf<Pair<String, ZipEntry>>()
+
+                    val entriesEnum = zip.entries()
+                    while (entriesEnum.hasMoreElements()) {
+                        val entry = entriesEnum.nextElement()
+                        val rawName = entry.name
+                        if (!seenRawNames.add(rawName)) {
+                            throw SecurityException("Hexagon Split APK contains duplicate ZIP entry: $rawName")
                         }
-                        out.write(buf, 0, n)
+                        val normalized = normalizeZipEntryName(rawName, entry.isDirectory)
+                        val lower = normalized.lowercase(Locale.ROOT)
+                        if (!seenNormalizedLower.add(lower)) {
+                            throw SecurityException("Hexagon Split APK contains duplicate or case-colliding ZIP entry: $rawName")
+                        }
+                        if (!entry.isDirectory && (rawName.startsWith(HTP_ASSET_PREFIX) || lower.startsWith(HTP_ASSET_PREFIX))) {
+                            val baseName = validateAndExtractSafeBaseName(rawName)
+                            htpEntries += baseName to entry
+                        }
                     }
-                    out.toByteArray()
-                }
-                if (payload.isEmpty()) {
-                    throw IllegalArgumentException("HTP asset ${entry.name} is empty")
+
+                    if (htpEntries.isEmpty()) {
+                        throw IllegalArgumentException("Hexagon Split APK contains no assets/htp/ entries")
+                    }
+
+                    htpEntries.sortBy { it.first }
+
+                    for ((baseName, entry) in htpEntries) {
+                        val isManifest = baseName == MANIFEST_FILENAME
+                        val maxBytes = if (isManifest) MAX_MANIFEST_BYTES else MAX_SKEL_BYTES
+                        val stagedFile = File(canonicalStaging, baseName)
+                        require(stagedFile.canonicalFile.parentFile == canonicalStaging) {
+                            "Refusing path traversal target outside HTP staging directory: ${entry.name}"
+                        }
+                        val streamResult = streamZipEntryToPrivateFile(
+                            zip = zip,
+                            entry = entry,
+                            destination = stagedFile,
+                            maxBytes = maxBytes,
+                            captureBytes = isManifest,
+                        )
+                        extractedDigests[baseName] = streamResult.sha256Hex
+                        extractedSizes[baseName] = streamResult.sizeBytes
+                        if (isManifest) {
+                            manifestBytes = streamResult.capturedBytes
+                        }
+                    }
                 }
 
-                val targetFile = File(canonicalRoot, baseName)
-                require(targetFile.canonicalFile.parentFile == canonicalRoot) {
-                    "Refusing path traversal target outside HTP cache: ${entry.name}"
+                val missingSkels = REQUIRED_SKEL_FILENAMES.filterNot { it in extractedDigests }
+                if (missingSkels.isNotEmpty()) {
+                    throw IllegalArgumentException(
+                        "Hexagon Split APK missing required QDSP6 skels: ${missingSkels.joinToString()}",
+                    )
                 }
-                atomicWritePrivateFile(targetFile, payload)
-                extractedDigests[baseName] = sha256Hex(payload)
-                extractedSizes[baseName] = payload.size.toLong()
+                val rawManifest = manifestBytes
+                    ?: throw IllegalArgumentException("Hexagon Split APK missing required assets/htp/manifest.json")
+                val extractedSkelKeys = extractedDigests.keys - MANIFEST_FILENAME
+                if (extractedSkelKeys != REQUIRED_SKEL_SET) {
+                    throw SecurityException(
+                        "Hexagon Split APK contains unexpected HTP skel set: ${extractedSkelKeys.sorted()}",
+                    )
+                }
+
+                validateManifestAndDeclaredIntegrity(
+                    manifestBytes = rawManifest,
+                    actualDigests = extractedDigests,
+                    actualSizes = extractedSizes,
+                )
+
+                val stampRecord = HtpExtractStampRecord(
+                    versionStamp = versionStamp,
+                    files = extractedDigests,
+                    fileSizes = extractedSizes,
+                    sourceApkSize = splitApkFile.length(),
+                    sourceApkLastModified = splitApkFile.lastModified(),
+                )
+                writePrivateBytes(
+                    File(canonicalStaging, STAMP_FILENAME),
+                    json.encodeToString(stampRecord).toByteArray(Charsets.UTF_8),
+                )
+
+                // Preserve any existing FastRPC circuit-breaker sentinel across atomic directory replacement.
+                preserveSentinelIfPresent(targetInParent, canonicalStaging)
+
+                commitStagedDirectoryAtomically(
+                    stagingDir = canonicalStaging,
+                    targetDir = targetInParent,
+                    backupDir = backupDir,
+                )
+
+                val canonicalCommitted = targetInParent.canonicalFile
+                HtpExtractionResult(
+                    htpRuntimeDir = canonicalCommitted,
+                    extractedFiles = extractedDigests.keys.sorted(),
+                    skippedUpToDate = false,
+                    versionStamp = versionStamp,
+                )
+            } finally {
+                if (stagingDir.exists()) {
+                    runCatching { stagingDir.deleteRecursively() }
+                }
+                if (backupDir.exists() && targetInParent.exists()) {
+                    runCatching { backupDir.deleteRecursively() }
+                }
             }
         }
-
-        val missingSkels = REQUIRED_SKEL_FILENAMES.filterNot { it in extractedDigests }
-        if (missingSkels.isNotEmpty()) {
-            throw IllegalArgumentException(
-                "Hexagon Split APK missing required QDSP6 skels: ${missingSkels.joinToString()}",
-            )
-        }
-        if ("manifest.json" !in extractedDigests) {
-            throw IllegalArgumentException("Hexagon Split APK missing required assets/htp/manifest.json")
-        }
-
-        // Prune stale skels from older split versions and orphan `.tmp.*` files left behind by
-        // interrupted writes, while preserving `.linger_htp_probe.sentinel`.
-        canonicalRoot.listFiles()?.forEach { child ->
-            if (!child.isFile) return@forEach
-            val name = child.name
-            val isStaleSkel = ALLOWED_SKEL_REGEX.matches(name) && name !in extractedDigests
-            if (isStaleSkel || isOrphanTempFile(name)) {
-                runCatching { child.delete() }
-            }
-        }
-
-        val stampRecord = HtpExtractStampRecord(
-            versionStamp = versionStamp,
-            files = extractedDigests,
-            fileSizes = extractedSizes,
-        )
-        atomicWritePrivateFile(
-            File(canonicalRoot, STAMP_FILENAME),
-            json.encodeToString(stampRecord).toByteArray(Charsets.UTF_8),
-        )
-
-        return HtpExtractionResult(
-            htpRuntimeDir = canonicalRoot,
-            extractedFiles = extractedDigests.keys.sorted(),
-            skippedUpToDate = false,
-            versionStamp = versionStamp,
-        )
     }
 
     internal fun validateAndExtractSafeBaseName(entryName: String): String {
@@ -278,7 +372,8 @@ object HexagonHtpRuntimeExtractor {
         if (baseName.isEmpty() || baseName.contains('/') || baseName.startsWith('.')) {
             throw SecurityException("Unsafe nested or hidden HTP entry: $entryName")
         }
-        val allowed = baseName == "manifest.json" || ALLOWED_SKEL_REGEX.matches(baseName)
+        val allowed = baseName == MANIFEST_FILENAME ||
+            (ALLOWED_SKEL_REGEX.matches(baseName) && baseName in REQUIRED_SKEL_SET)
         if (!allowed) {
             throw SecurityException("Disallowed file under assets/htp/: $entryName")
         }
@@ -288,32 +383,248 @@ object HexagonHtpRuntimeExtractor {
     internal fun computeSplitStamp(splitApkFile: File): String =
         "${splitApkFile.name}:${splitApkFile.length()}:${splitApkFile.lastModified()}"
 
-    private fun readStamp(dir: File): HtpExtractStampRecord? {
-        val file = File(dir, STAMP_FILENAME)
-        if (!file.isFile) return null
+    private fun targetLockFor(absTarget: File): Any {
+        val key = absTarget.toPath().normalize().toString()
+        return targetLocks[(key.hashCode() and 0x7FFFFFFF) % targetLocks.size]
+    }
+
+    private fun normalizeZipEntryName(rawName: String, isDirectory: Boolean): String {
+        if (rawName.isEmpty()) {
+            throw SecurityException("Hexagon Split APK contains an empty ZIP entry path")
+        }
+        for (ch in rawName) {
+            if (ch.code < 0x20 || ch.code == 0x7f || ch == '\\') {
+                throw SecurityException("Unsafe control character or backslash in ZIP entry: $rawName")
+            }
+        }
+        if (rawName.startsWith("/")) {
+            throw SecurityException("Absolute path in ZIP entry: $rawName")
+        }
+        val stripped = if (isDirectory && rawName.endsWith("/")) rawName.dropLast(1) else rawName
+        if (stripped.isEmpty()) {
+            throw SecurityException("Non-canonical ZIP entry path: $rawName")
+        }
+        for (segment in stripped.split('/')) {
+            if (segment.isEmpty() || segment == "." || segment == "..") {
+                throw SecurityException("Non-canonical or traversal ZIP entry path: $rawName")
+            }
+        }
+        return stripped
+    }
+
+    private fun readStamp(canonicalRoot: File): HtpExtractStampRecord? {
+        val file = File(canonicalRoot, STAMP_FILENAME)
+        if (Files.isSymbolicLink(file.toPath()) || !file.isFile) return null
+        if (file.canonicalFile.parentFile != canonicalRoot) return null
+        val len = file.length()
+        if (len <= 0L || len > MAX_STAMP_BYTES) return null
         return runCatching {
             json.decodeFromString<HtpExtractStampRecord>(file.readText(Charsets.UTF_8))
         }.getOrNull()
     }
 
-    private fun isExtractedCacheValid(dir: File, stamp: HtpExtractStampRecord): Boolean {
-        if ("manifest.json" !in stamp.files) return false
-        if (!REQUIRED_SKEL_FILENAMES.all { it in stamp.files }) return false
-        if (stamp.fileSizes.size < stamp.files.size) return false
-        for ((name, expectedSha) in stamp.files) {
-            val expectedSize = stamp.fileSizes[name] ?: return false
-            if (expectedSize <= 0L) return false
-            val f = File(dir, name)
-            if (!f.isFile || f.length() != expectedSize) return false
-            if (expectedSha.length != 64) return false
+    private fun isExtractedCacheValid(
+        canonicalRoot: File,
+        stamp: HtpExtractStampRecord,
+        splitApkFile: File,
+    ): Boolean {
+        if (!canonicalRoot.exists() || !canonicalRoot.isDirectory || Files.isSymbolicLink(canonicalRoot.toPath())) {
+            return false
         }
+        if (stamp.sourceApkSize != splitApkFile.length() ||
+            stamp.sourceApkLastModified != splitApkFile.lastModified()
+        ) {
+            return false
+        }
+        if (stamp.fileSizes.keys != stamp.files.keys) return false
+
+        val expectedManifestSha = stamp.files[MANIFEST_FILENAME] ?: return false
+        val expectedManifestSize = stamp.fileSizes[MANIFEST_FILENAME] ?: return false
+        if (expectedManifestSize !in 1L..MAX_MANIFEST_BYTES) return false
+        if (!SHA256_HEX_REGEX.matches(expectedManifestSha)) return false
+
+        val skelKeys = LinkedHashSet<String>()
+        for ((name, expectedSha) in stamp.files) {
+            if (name == MANIFEST_FILENAME) continue
+            if (!ALLOWED_SKEL_REGEX.matches(name)) return false
+            if (name !in REQUIRED_SKEL_SET) return false
+            val expectedSize = stamp.fileSizes[name] ?: return false
+            if (expectedSize !in 1L..MAX_SKEL_BYTES) return false
+            if (!SHA256_HEX_REGEX.matches(expectedSha)) return false
+            skelKeys += name
+        }
+        if (skelKeys != REQUIRED_SKEL_SET) return false
+
+        // Reject symlinks, stray `.so` files outside REQUIRED_SKEL_FILENAMES, or orphan temp files.
+        val children = canonicalRoot.listFiles() ?: return false
+        for (child in children) {
+            if (Files.isSymbolicLink(child.toPath())) return false
+            val name = child.name
+            if (name.endsWith(".so", ignoreCase = true) && name !in REQUIRED_SKEL_SET) {
+                return false
+            }
+            if (isOrphanTempFile(name)) return false
+        }
+
+        // Verify manifest.json regular file, size, real streaming SHA-256, and declared integrity.
+        val manifestFile = File(canonicalRoot, MANIFEST_FILENAME)
+        if (!isRegularChildFile(canonicalRoot, manifestFile)) return false
+        if (manifestFile.length() != expectedManifestSize) return false
+        val manifestBytes = runCatching { readBoundedFileBytes(manifestFile, MAX_MANIFEST_BYTES) }.getOrNull()
+            ?: return false
+        if (manifestBytes.size.toLong() != expectedManifestSize) return false
+        if (sha256Hex(manifestBytes) != expectedManifestSha) return false
+
+        val manifestValid = runCatching {
+            validateManifestAndDeclaredIntegrity(
+                manifestBytes = manifestBytes,
+                actualDigests = stamp.files,
+                actualSizes = stamp.fileSizes,
+            )
+            true
+        }.getOrDefault(false)
+        if (!manifestValid) return false
+
+        // Compute real streaming SHA-256 of every required on-disk `.so` file.
+        for (name in REQUIRED_SKEL_FILENAMES) {
+            val expectedSha = stamp.files[name] ?: return false
+            val expectedSize = stamp.fileSizes[name] ?: return false
+            val f = File(canonicalRoot, name)
+            if (!isRegularChildFile(canonicalRoot, f)) return false
+            if (f.length() != expectedSize) return false
+            val actualSha = runCatching { sha256FileStreaming(f, expectedSize) }.getOrNull() ?: return false
+            if (actualSha != expectedSha) return false
+        }
+
         return true
+    }
+
+    private fun validateManifestAndDeclaredIntegrity(
+        manifestBytes: ByteArray,
+        actualDigests: Map<String, String>,
+        actualSizes: Map<String, Long>,
+    ) {
+        val text = manifestBytes.toString(Charsets.UTF_8)
+        val root = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+            ?: throw IllegalArgumentException("Hexagon assets/htp/manifest.json must be a valid JSON object")
+
+        val abiVersionElem = root["abi_version"]
+        if (abiVersionElem != null) {
+            val abiVersion = (abiVersionElem as? JsonPrimitive)?.intOrNull
+                ?: throw IllegalArgumentException("Hexagon manifest.json has invalid abi_version")
+            if (abiVersion < 3) {
+                throw IllegalArgumentException("Hexagon manifest.json abi_version must be >= 3, got $abiVersion")
+            }
+        }
+
+        val declared = parseManifestDeclaredSkels(root) ?: return
+        if (declared.keys != REQUIRED_SKEL_SET) {
+            throw IllegalArgumentException(
+                "Hexagon manifest.json declared skel set does not match required skels: ${declared.keys.sorted()}",
+            )
+        }
+        for ((name, expected) in declared) {
+            val actualSha = actualDigests[name]
+                ?: throw IllegalArgumentException("Missing extracted skel for manifest entry: $name")
+            if (actualSha != expected.sha256) {
+                throw IllegalArgumentException("Hexagon skel SHA-256 mismatch against manifest.json for $name")
+            }
+            val expectedSize = expected.sizeBytes
+            if (expectedSize != null) {
+                val actualSize = actualSizes[name]
+                if (actualSize != expectedSize) {
+                    throw IllegalArgumentException("Hexagon skel byte size mismatch against manifest.json for $name")
+                }
+            }
+        }
+    }
+
+    private fun parseManifestDeclaredSkels(root: JsonObject): Map<String, ManifestDeclaredFileIntegrity>? {
+        val keyName = listOf("files", "skels", "assets").firstOrNull { it in root } ?: return null
+        val elem = root[keyName] ?: return null
+        val result = linkedMapOf<String, ManifestDeclaredFileIntegrity>()
+
+        when (elem) {
+            is JsonObject -> {
+                for ((rawKey, value) in elem) {
+                    val fileName = normalizeManifestEntryName(rawKey)
+                    if (fileName == MANIFEST_FILENAME) continue
+                    val integrity = when (value) {
+                        is JsonPrimitive -> {
+                            if (!value.isString) {
+                                throw IllegalArgumentException("Invalid manifest digest value for $rawKey")
+                            }
+                            ManifestDeclaredFileIntegrity(sha256 = requireValidSha256(value.contentOrNull, rawKey))
+                        }
+                        is JsonObject -> parseManifestIntegrityObject(value, rawKey)
+                        else -> throw IllegalArgumentException("Invalid manifest entry format for $rawKey")
+                    }
+                    if (result.put(fileName, integrity) != null) {
+                        throw IllegalArgumentException("Duplicate manifest entry for $fileName")
+                    }
+                }
+            }
+            is JsonArray -> {
+                for (item in elem) {
+                    val obj = item as? JsonObject
+                        ?: throw IllegalArgumentException("Manifest $keyName entries must be JSON objects")
+                    val rawKey = (obj["name"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                        ?: throw IllegalArgumentException("Manifest $keyName entry missing name")
+                    val fileName = normalizeManifestEntryName(rawKey)
+                    if (fileName == MANIFEST_FILENAME) continue
+                    val integrity = parseManifestIntegrityObject(obj, rawKey)
+                    if (result.put(fileName, integrity) != null) {
+                        throw IllegalArgumentException("Duplicate manifest entry for $fileName")
+                    }
+                }
+            }
+            else -> throw IllegalArgumentException("Manifest $keyName must be a JSON object or array")
+        }
+        return result
+    }
+
+    private fun parseManifestIntegrityObject(obj: JsonObject, label: String): ManifestDeclaredFileIntegrity {
+        val rawSha = (obj["sha256"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        val sha = requireValidSha256(rawSha, label)
+        val sizeElem = obj["size_bytes"] ?: obj["size"]
+        val size = if (sizeElem != null) {
+            val parsed = (sizeElem as? JsonPrimitive)?.longOrNull
+                ?: throw IllegalArgumentException("Invalid manifest size for $label")
+            if (parsed !in 1L..MAX_SKEL_BYTES) {
+                throw IllegalArgumentException("Out-of-bounds manifest size for $label: $parsed")
+            }
+            parsed
+        } else {
+            null
+        }
+        return ManifestDeclaredFileIntegrity(sha256 = sha, sizeBytes = size)
+    }
+
+    private fun normalizeManifestEntryName(rawKey: String): String {
+        val candidate = if (rawKey.startsWith(HTP_ASSET_PREFIX)) rawKey else "$HTP_ASSET_PREFIX$rawKey"
+        return validateAndExtractSafeBaseName(candidate)
+    }
+
+    private fun requireValidSha256(raw: String?, label: String): String {
+        val value = raw?.trim().orEmpty()
+        if (!SHA256_HEX_REGEX.matches(value)) {
+            throw IllegalArgumentException("Manifest entry $label has invalid SHA-256 hex digest")
+        }
+        return value
+    }
+
+    private fun isRegularChildFile(canonicalRoot: File, file: File): Boolean {
+        if (Files.isSymbolicLink(file.toPath()) || !file.isFile) return false
+        return runCatching { file.canonicalFile.parentFile == canonicalRoot }.getOrDefault(false)
     }
 
     private fun isOrphanTempFile(name: String): Boolean =
         name.startsWith(".") && name.contains(".tmp.")
 
     private fun ensurePrivateDirectory(dir: File) {
+        if (Files.isSymbolicLink(dir.toPath())) {
+            throw SecurityException("Refusing symlinked directory: ${dir.absolutePath}")
+        }
         if (!dir.exists() && !dir.mkdirs()) {
             throw IllegalStateException("Failed to create HTP runtime cache directory: ${dir.absolutePath}")
         }
@@ -326,40 +637,167 @@ object HexagonHtpRuntimeExtractor {
         dir.setExecutable(true, true)
     }
 
-    private fun atomicWritePrivateFile(target: File, data: ByteArray) {
-        val parent = requireNotNull(target.parentFile) { "Target has no parent directory: $target" }
-        val tmp = File(parent, ".${target.name}.tmp.${UUID.randomUUID().toString().take(8)}")
-        try {
-            FileOutputStream(tmp).use { fos ->
-                fos.write(data)
-                fos.flush()
-                runCatching { fos.fd.sync() }
-            }
-            // Restrict file permissions to owner read/write only (0600).
-            tmp.setReadable(false, false)
-            tmp.setWritable(false, false)
-            tmp.setExecutable(false, false)
-            tmp.setReadable(true, true)
-            tmp.setWritable(true, true)
+    private data class StreamedEntryResult(
+        val sha256Hex: String,
+        val sizeBytes: Long,
+        val capturedBytes: ByteArray?,
+    )
 
-            try {
-                Files.move(
-                    tmp.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
-            } catch (_: Throwable) {
-                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    private fun streamZipEntryToPrivateFile(
+        zip: ZipFile,
+        entry: ZipEntry,
+        destination: File,
+        maxBytes: Long,
+        captureBytes: Boolean,
+    ): StreamedEntryResult {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val capture = if (captureBytes) ByteArrayOutputStream() else null
+        var total = 0L
+        FileOutputStream(destination).use { fos ->
+            zip.getInputStream(entry).use { input ->
+                val buf = ByteArray(STREAM_BUFFER_BYTES)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n.toLong()
+                    if (total > maxBytes) {
+                        throw IllegalArgumentException(
+                            "HTP asset ${entry.name} exceeds size bound ($maxBytes bytes)",
+                        )
+                    }
+                    digest.update(buf, 0, n)
+                    fos.write(buf, 0, n)
+                    capture?.write(buf, 0, n)
+                }
+            }
+            if (total == 0L) {
+                throw IllegalArgumentException("HTP asset ${entry.name} is empty")
+            }
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+        applyOwnerReadWritePermissions(destination)
+        return StreamedEntryResult(
+            sha256Hex = formatDigestHex(digest.digest()),
+            sizeBytes = total,
+            capturedBytes = capture?.toByteArray(),
+        )
+    }
+
+    private fun writePrivateBytes(target: File, data: ByteArray) {
+        FileOutputStream(target).use { fos ->
+            fos.write(data)
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+        applyOwnerReadWritePermissions(target)
+    }
+
+    private fun applyOwnerReadWritePermissions(file: File) {
+        // Restrict file permissions to owner read/write only (0600).
+        file.setReadable(false, false)
+        file.setWritable(false, false)
+        file.setExecutable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(true, true)
+    }
+
+    private fun preserveSentinelIfPresent(existingTargetDir: File, stagingDir: File) {
+        if (!existingTargetDir.isDirectory || Files.isSymbolicLink(existingTargetDir.toPath())) return
+        val canonicalExisting = existingTargetDir.canonicalFile
+        val sentinel = File(canonicalExisting, SENTINEL_FILENAME)
+        if (!isRegularChildFile(canonicalExisting, sentinel)) return
+        val len = sentinel.length()
+        if (len !in 0L..MAX_SENTINEL_BYTES) return
+        val bytes = readBoundedFileBytes(sentinel, MAX_SENTINEL_BYTES)
+        writePrivateBytes(File(stagingDir, SENTINEL_FILENAME), bytes)
+    }
+
+    private fun commitStagedDirectoryAtomically(
+        stagingDir: File,
+        targetDir: File,
+        backupDir: File,
+    ) {
+        var movedExistingToBackup = false
+        var promotedStaging = false
+        try {
+            if (targetDir.exists()) {
+                moveDirectory(targetDir, backupDir)
+                movedExistingToBackup = true
+            }
+            moveDirectory(stagingDir, targetDir)
+            promotedStaging = true
+            ensurePrivateDirectory(targetDir)
+            if (movedExistingToBackup) {
+                runCatching { backupDir.deleteRecursively() }
             }
         } catch (err: Throwable) {
-            runCatching { tmp.delete() }
+            if (!promotedStaging && movedExistingToBackup && !targetDir.exists() && backupDir.exists()) {
+                runCatching { moveDirectory(backupDir, targetDir) }
+            }
             throw err
         }
     }
 
+    private fun moveDirectory(source: File, destination: File) {
+        try {
+            Files.move(source.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: Throwable) {
+            try {
+                Files.move(source.toPath(), destination.toPath())
+            } catch (moveErr: Throwable) {
+                if (!source.renameTo(destination)) {
+                    throw IllegalStateException(
+                        "Failed to move HTP directory ${source.name} -> ${destination.name}",
+                        moveErr,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun readBoundedFileBytes(file: File, maxBytes: Long): ByteArray {
+        val out = ByteArrayOutputStream()
+        FileInputStream(file).use { fis ->
+            val buf = ByteArray(minOf(STREAM_BUFFER_BYTES, maxBytes.toInt().coerceAtLeast(1)))
+            var total = 0L
+            while (true) {
+                val n = fis.read(buf)
+                if (n < 0) break
+                total += n.toLong()
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("File ${file.name} exceeds max bounded size ($maxBytes bytes)")
+                }
+                out.write(buf, 0, n)
+            }
+        }
+        return out.toByteArray()
+    }
+
+    private fun sha256FileStreaming(file: File, expectedSize: Long): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var total = 0L
+        FileInputStream(file).use { fis ->
+            val buf = ByteArray(STREAM_BUFFER_BYTES)
+            while (true) {
+                val n = fis.read(buf)
+                if (n < 0) break
+                total += n.toLong()
+                if (total > expectedSize) {
+                    throw IllegalStateException("File ${file.name} grew past expected size during SHA-256 verification")
+                }
+                digest.update(buf, 0, n)
+            }
+        }
+        if (total != expectedSize) {
+            throw IllegalStateException("File ${file.name} size changed during SHA-256 verification")
+        }
+        return formatDigestHex(digest.digest())
+    }
+
     private fun sha256Hex(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest(bytes)
-            .joinToString("") { b -> "%02x".format(b.toInt() and 0xff) }
+        formatDigestHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+
+    private fun formatDigestHex(digestBytes: ByteArray): String =
+        digestBytes.joinToString("") { b -> "%02x".format(b.toInt() and 0xff) }
 }
