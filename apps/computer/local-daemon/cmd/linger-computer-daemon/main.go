@@ -1226,6 +1226,7 @@ func run(args []string) (resultErr error) {
 		localModelsStateDir: localModelsStateDir,
 		kitUpdater:          kitUpdater,
 	}
+	defer controller.releaseFastShutdown()
 	controller.healthUpdated = func(diagnostics []provider.RuntimeDiagnostic) {
 		if _, _, publishErr := inventory.publishHealth(ctx, diagnostics); publishErr != nil {
 			slog.Warn("runtime_health.publish_failed", "error", publishErr)
@@ -1458,10 +1459,7 @@ func run(args []string) (resultErr error) {
 			defer unregisterNativeHost()
 		}
 	}
-	wireDesktopBridgeHandlers(desktopBridgeServer, desktop, localDaemon, func(reason string) (bool, int, int) {
-		snap := localDaemon.BeginUpdateDrainWithSnapshot(reason)
-		return snap.Draining, snap.ActiveOperations, snap.ActiveModelInvokes
-	}, controller.InterruptForUpdate)
+	wireDesktopBridgeHandlers(desktopBridgeServer, desktop, localDaemon, controller)
 	wireDesktopAirgapHandlers(desktopBridgeServer, desktop, controller)
 	handleRuntimeProxyUpdate := func(override computerconfig.RuntimeProxyOverride) {
 		if airgap.Enabled() {
@@ -1591,26 +1589,35 @@ func herdrCoreProcessEnv(terminalEnv map[string]string) []string {
 }
 
 type controlController struct {
-	health              map[healthIdentity]provider.RuntimeHealth
-	healthRefresh       chan struct{}
-	manualHealthRefresh chan struct{}
-	onManualRefresh     func()
-	healthUpdated       func([]provider.RuntimeDiagnostic)
-	daemon              *daemon.Daemon
-	assignments         assignment.Store
-	services            *localprocess.ManagedServiceRegistry
-	diagnostics         []provider.RuntimeDiagnostic
-	diagnosticsMu       sync.RWMutex
-	computerID          string
-	launchNonce         string
-	cancel              context.CancelFunc
-	localModels         *localmodels.Library
-	localSpeech         *localmodels.SpeechLibrary
-	localTts            *localmodels.TtsLibrary
-	localModelsStateDir string
-	kitUpdater          *localmodels.KitUpdater
-	stopLocalModels     atomic.Bool
-	stopManagedServices atomic.Bool
+	health                          map[healthIdentity]provider.RuntimeHealth
+	healthRefresh                   chan struct{}
+	manualHealthRefresh             chan struct{}
+	onManualRefresh                 func()
+	healthUpdated                   func([]provider.RuntimeDiagnostic)
+	daemon                          *daemon.Daemon
+	assignments                     assignment.Store
+	services                        *localprocess.ManagedServiceRegistry
+	diagnostics                     []provider.RuntimeDiagnostic
+	diagnosticsMu                   sync.RWMutex
+	computerID                      string
+	launchNonce                     string
+	cancel                          context.CancelFunc
+	localModels                     *localmodels.Library
+	localSpeech                     *localmodels.SpeechLibrary
+	localTts                        *localmodels.TtsLibrary
+	localModelsStateDir             string
+	kitUpdater                      *localmodels.KitUpdater
+	stopLocalModels                 atomic.Bool
+	stopManagedServices             atomic.Bool
+	updateDrainMu                   sync.Mutex
+	updateDrainEpoch                uint64
+	updateInterruptCancel           context.CancelFunc
+	updateInterruptFastShutdownDrop func()
+	terminalFastShutdownDrop        func()
+	terminalShuttingDown            bool
+	// updateInterruptWaitHook is an optional test hook run inside the
+	// asynchronous wait path before WaitForUpdateInterrupt completes.
+	updateInterruptWaitHook func(ctx context.Context, epoch uint64)
 }
 
 func (c *controlController) Status(ctx context.Context) (map[string]any, error) {
@@ -1785,11 +1792,27 @@ func (c *controlController) Shutdown() {
 }
 
 func (c *controlController) ShutdownWithReason(reason string) {
-	native.SetFastShutdown(true)
+	c.updateDrainMu.Lock()
+	c.terminalShuttingDown = true
+	c.updateDrainEpoch++
+	interruptCancel := c.updateInterruptCancel
+	c.updateInterruptCancel = nil
+	if c.terminalFastShutdownDrop == nil {
+		c.terminalFastShutdownDrop = native.AcquireFastShutdown()
+	}
+	c.updateDrainMu.Unlock()
+
+	if interruptCancel != nil {
+		interruptCancel()
+	}
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
 	defer drainCancel()
-	c.daemon.DrainAndWait(drainCtx, reason)
-	c.cancel()
+	if c.daemon != nil {
+		c.daemon.DrainAndWait(drainCtx, reason)
+	}
+	if c.cancel != nil {
+		c.cancel()
+	}
 }
 
 func (c *controlController) ShutdownWithOptions(opts lingercontrol.ShutdownOptions) {
@@ -1806,18 +1829,136 @@ func (c *controlController) ShutdownIfIdle() int {
 	return c.daemon.DrainIfIdle()
 }
 
+func (c *controlController) BeginUpdateDrain(reason string) bool {
+	c.updateDrainMu.Lock()
+	defer c.updateDrainMu.Unlock()
+	if c.terminalShuttingDown || c.daemon == nil {
+		return false
+	}
+	if !c.daemon.IsDraining() {
+		c.updateDrainEpoch++
+	}
+	return c.daemon.BeginUpdateDrain(reason)
+}
+
+func (c *controlController) BeginUpdateDrainSnapshot(reason string) (bool, int, int) {
+	c.updateDrainMu.Lock()
+	defer c.updateDrainMu.Unlock()
+	if c.daemon == nil {
+		return false, 0, 0
+	}
+	if c.terminalShuttingDown {
+		return false, c.daemon.ActiveOperationCount(), c.daemon.ActiveModelInvokeCount()
+	}
+	if !c.daemon.IsDraining() {
+		c.updateDrainEpoch++
+	}
+	snap := c.daemon.BeginUpdateDrainWithSnapshot(reason)
+	return snap.Draining, snap.ActiveOperations, snap.ActiveModelInvokes
+}
+
+func (c *controlController) EndUpdateDrain() bool {
+	c.updateDrainMu.Lock()
+	c.updateDrainEpoch++
+	interruptCancel := c.updateInterruptCancel
+	c.updateInterruptCancel = nil
+	releaseUpdateFast := c.updateInterruptFastShutdownDrop
+	c.updateInterruptFastShutdownDrop = nil
+	var ended bool
+	if !c.terminalShuttingDown && c.daemon != nil {
+		ended = c.daemon.EndUpdateDrain()
+	}
+	c.updateDrainMu.Unlock()
+
+	if interruptCancel != nil {
+		interruptCancel()
+	}
+	if releaseUpdateFast != nil {
+		releaseUpdateFast()
+	}
+	return ended
+}
+
+// StartUpdateInterrupt synchronously transitions admission state into a
+// reversible update-interrupt drain, acquires the scoped update-interrupt
+// fast-shutdown lease, and returns an epoch-fenced wait closure to run
+// asynchronously. Any subsequent EndUpdateDrain or bridge disconnect cancels
+// the wait context, advances the epoch, and releases only the update-interrupt
+// fast-shutdown lease without disturbing a concurrent terminal shutdown.
+func (c *controlController) StartUpdateInterrupt(reason string) func() {
+	c.updateDrainMu.Lock()
+	if c.terminalShuttingDown || c.daemon == nil {
+		c.updateDrainMu.Unlock()
+		return nil
+	}
+	prevCancel := c.updateInterruptCancel
+	daemonEpoch, ok := c.daemon.BeginUpdateInterrupt(reason)
+	if !ok {
+		c.updateDrainMu.Unlock()
+		return nil
+	}
+	c.updateDrainEpoch++
+	ctrlEpoch := c.updateDrainEpoch
+	if c.updateInterruptFastShutdownDrop == nil {
+		c.updateInterruptFastShutdownDrop = native.AcquireFastShutdown()
+	}
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
+	c.updateInterruptCancel = waitCancel
+	waitHook := c.updateInterruptWaitHook
+	c.updateDrainMu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+
+	return func() {
+		defer func() {
+			waitCancel()
+			c.updateDrainMu.Lock()
+			if c.updateDrainEpoch == ctrlEpoch {
+				c.updateInterruptCancel = nil
+			}
+			c.updateDrainMu.Unlock()
+		}()
+		if waitHook != nil {
+			waitHook(waitCtx, daemonEpoch)
+		}
+		c.daemon.WaitForUpdateInterrupt(waitCtx, daemonEpoch)
+	}
+}
+
 func (c *controlController) InterruptForUpdate(reason string) {
-	native.SetFastShutdown(true)
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
-	defer drainCancel()
-	c.daemon.InterruptForUpdate(drainCtx, reason)
+	if wait := c.StartUpdateInterrupt(reason); wait != nil {
+		wait()
+	}
+}
+
+func (c *controlController) releaseFastShutdown() {
+	c.updateDrainMu.Lock()
+	interruptCancel := c.updateInterruptCancel
+	c.updateInterruptCancel = nil
+	releaseUpdateFast := c.updateInterruptFastShutdownDrop
+	c.updateInterruptFastShutdownDrop = nil
+	releaseTerminalFast := c.terminalFastShutdownDrop
+	c.terminalFastShutdownDrop = nil
+	c.updateDrainMu.Unlock()
+
+	if interruptCancel != nil {
+		interruptCancel()
+	}
+	if releaseUpdateFast != nil {
+		releaseUpdateFast()
+	}
+	if releaseTerminalFast != nil {
+		releaseTerminalFast()
+	}
 }
 
 func (c *controlController) SetDraining(_ context.Context, req lingercontrol.DrainRequest) (map[string]any, error) {
 	if req.Draining {
-		_ = c.daemon.BeginUpdateDrain(req.Reason)
+		_ = c.BeginUpdateDrain(req.Reason)
 	} else {
-		_ = c.daemon.EndUpdateDrain()
+		_ = c.EndUpdateDrain()
 	}
 	draining, reason := c.daemon.DrainingState()
 	result := map[string]any{

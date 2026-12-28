@@ -191,6 +191,19 @@ func (d *Daemon) hasActiveRoomWarmupBlocker(agentID string) bool {
 	return activeInvokes > 0
 }
 
+func (d *Daemon) roomWarmupBlockedLocked() bool {
+	return d.roomWarmupClosed || d.roomWarmupSuspended
+}
+
+func (d *Daemon) activeRoomWarmupCount() int {
+	if d == nil {
+		return 0
+	}
+	d.roomWarmupMu.Lock()
+	defer d.roomWarmupMu.Unlock()
+	return d.roomWarmupRunning
+}
+
 // clearRoomWarmupSlotLocked clears the active Layer-2 warm-up slot and returns
 // its cancel function so callers can invoke it after releasing roomWarmupMu.
 func (d *Daemon) clearRoomWarmupSlotLocked() context.CancelFunc {
@@ -335,7 +348,7 @@ func (d *Daemon) probeRoomWarmupCapabilities(ctx context.Context, model string) 
 
 	cacheAt := d.roomWarmupNow()
 	d.roomWarmupMu.Lock()
-	if !d.roomWarmupClosed && d.roomWarmupCapGen == capGen {
+	if !d.roomWarmupBlockedLocked() && d.roomWarmupCapGen == capGen {
 		putBoundedTTLMap(&d.roomWarmupCapCache, model, roomWarmupCapEntry{caps: caps, probedAt: cacheAt}, cacheAt, roomWarmupCapCacheTTL, maxRoomWarmupCapCache, roomWarmupCapTimestamp)
 	}
 	d.roomWarmupMu.Unlock()
@@ -346,7 +359,7 @@ func (d *Daemon) roomWarmupStillEligible(roomID, contextKey string, gen, expecte
 	now := d.roomWarmupNow()
 	d.roomWarmupMu.Lock()
 	defer d.roomWarmupMu.Unlock()
-	if d.roomWarmupClosed || d.roomWarmupGen != gen {
+	if d.roomWarmupBlockedLocked() || d.roomWarmupGen != gen {
 		return false
 	}
 	if !d.roomContextRuntimeEligibleLocked(contextKey, expectedEpoch, now) {
@@ -470,7 +483,7 @@ func (d *Daemon) scheduleRoomPrefixWarmupSlot(target roomPrefixWarmupTarget, exp
 	timeout := d.effectiveRoomWarmupTimeout()
 
 	d.roomWarmupMu.Lock()
-	if d.roomWarmupClosed {
+	if d.roomWarmupBlockedLocked() {
 		d.roomWarmupMu.Unlock()
 		return nil, nil, 0, false
 	}
@@ -508,6 +521,7 @@ func (d *Daemon) scheduleRoomPrefixWarmupSlot(target roomPrefixWarmupTarget, exp
 		contextKey:   target.contextKey,
 		contextEpoch: expectedEpoch,
 	}
+	d.roomWarmupRunning++
 	d.roomWarmupWG.Add(1)
 	d.roomWarmupMu.Unlock()
 	return warmCtx, cancel, myGen, true
@@ -521,7 +535,14 @@ func (d *Daemon) runRoomPrefixWarmup(
 	target roomPrefixWarmupTarget,
 	warmupFn func(context.Context, RoomPrefixWarmupRequest) (int, error),
 ) {
-	defer d.roomWarmupWG.Done()
+	defer func() {
+		d.roomWarmupMu.Lock()
+		if d.roomWarmupRunning > 0 {
+			d.roomWarmupRunning--
+		}
+		d.roomWarmupMu.Unlock()
+		d.roomWarmupWG.Done()
+	}()
 	defer cancel()
 	defer d.clearRoomWarmupSlot(gen)
 
@@ -587,7 +608,7 @@ func (d *Daemon) runRoomPrefixWarmup(
 		// The engine can evict the previous prefix even if this prefill fails
 		// or is canceled. Only the current generation may retire it.
 		d.roomWarmupMu.Lock()
-		if d.roomWarmupClosed || d.roomWarmupGen != gen {
+		if d.roomWarmupBlockedLocked() || d.roomWarmupGen != gen {
 			d.roomWarmupMu.Unlock()
 			return 0, context.Canceled
 		}
@@ -610,7 +631,7 @@ func (d *Daemon) runRoomPrefixWarmup(
 	d.roomWarmupMu.Lock()
 	if d.roomWarmupGen == gen {
 		d.clearRoomWarmupSlotLocked()
-		if err == nil && warmCtx.Err() == nil && warmedTokens > 0 && !d.roomWarmupClosed {
+		if err == nil && warmCtx.Err() == nil && warmedTokens > 0 && !d.roomWarmupBlockedLocked() {
 			now := d.roomWarmupNow()
 			putBoundedTTLMap(&d.roomWarmupWarmed, target.req.Model, roomWarmupWarmedEntry{
 				fingerprint: target.fingerprint,
@@ -701,8 +722,39 @@ func (d *Daemon) cancelRoomPrefixWarmupForAgent(agentID string) {
 	}
 }
 
+// suspendRoomPrefixWarmup cancels any pending or in-flight Layer-2 Room
+// warm-up and suspends new warm-ups during a reversible update drain without
+// permanently closing warm-up for the Daemon lifetime.
+func (d *Daemon) suspendRoomPrefixWarmup() {
+	if d == nil {
+		return
+	}
+	d.roomWarmupMu.Lock()
+	d.roomWarmupSuspended = true
+	d.roomWarmupGen++
+	d.roomWarmupCapGen++
+	cancel := d.clearRoomWarmupSlotLocked()
+	d.roomWarmupMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// resumeRoomPrefixWarmup lifts reversible update-drain warm-up suspension.
+// Terminal closeRoomPrefixWarmup state is permanent and is never cleared.
+func (d *Daemon) resumeRoomPrefixWarmup() {
+	if d == nil {
+		return
+	}
+	d.roomWarmupMu.Lock()
+	if !d.roomWarmupClosed {
+		d.roomWarmupSuspended = false
+	}
+	d.roomWarmupMu.Unlock()
+}
+
 // closeRoomPrefixWarmup cancels any pending or in-flight Layer-2 Room warm-up
-// and prevents new ones from starting while the Daemon shuts down.
+// and permanently prevents new ones from starting while the Daemon shuts down.
 func (d *Daemon) closeRoomPrefixWarmup() {
 	if d == nil {
 		return

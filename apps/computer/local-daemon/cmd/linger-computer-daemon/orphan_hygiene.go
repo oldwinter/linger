@@ -24,8 +24,8 @@ func setupDaemonOrphanHygiene(stateDirectory string) func() {
 		)
 	}
 	return func() {
-		daemonnative.SetFastShutdown(true)
-		defer daemonnative.SetFastShutdown(false)
+		releaseFastShutdown := daemonnative.AcquireFastShutdown()
+		defer releaseFastShutdown()
 		if report := daemonproc.ReapDaemonLineage(daemonInstanceID, daemonPID, daemonReapScopes()...); report.Matched > 0 {
 			slog.Info("daemon.shutdown_lineage_reap",
 				"matched", report.Matched,

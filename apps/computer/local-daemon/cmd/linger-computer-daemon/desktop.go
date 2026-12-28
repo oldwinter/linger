@@ -188,25 +188,31 @@ type desktopChannel struct {
 	encoder *json.Encoder
 	timeout time.Duration
 
+	// drainTransitionMu serializes drain_enter, drain_exit, interrupt_for_update
+	// admission transitions, and channel close. Lock order is strictly
+	// drainTransitionMu -> mu.
+	drainTransitionMu sync.Mutex
+
 	mu sync.Mutex
 	// permissions is set once the app's hello announced permission requests;
 	// an app without it never answers them.
-	permissions, prepareKit  bool
-	closed                   bool
-	shutdownReason           string
-	pending                  map[string]chan desktopLine
-	onStopComputerUseApp     func(bundleID string, pid int)
-	onStopAllComputerUse     func()
-	onDrainEnter             func(reason string)
-	onDrainEnterSnapshot     func(reason string) (bool, int, int)
-	onDrainExit              func()
-	onInterruptForUpdate     func(reason string)
-	onAirgapSet              func(enabled bool, source string) error
-	onModuleSet              func(module string, enabled bool) error
-	onDaemonModeSet          func(mode string) (string, int, int, error)
-	onSetWorldRadioAirGapped func(enabled bool)
-	onRuntimeProxyUpdate     func(override computerconfig.RuntimeProxyOverride)
-	onPrepareShutdown        func(stopManagedServices bool)
+	permissions, prepareKit   bool
+	closed                    bool
+	shutdownReason            string
+	pending                   map[string]chan desktopLine
+	onStopComputerUseApp      func(bundleID string, pid int)
+	onStopAllComputerUse      func()
+	onDrainEnter              func(reason string)
+	onDrainEnterSnapshot      func(reason string) (bool, int, int)
+	onDrainExit               func()
+	onInterruptForUpdate      func(reason string)
+	onInterruptForUpdateStart func(reason string) func()
+	onAirgapSet               func(enabled bool, source string) error
+	onModuleSet               func(module string, enabled bool) error
+	onDaemonModeSet           func(mode string) (string, int, int, error)
+	onSetWorldRadioAirGapped  func(enabled bool)
+	onRuntimeProxyUpdate      func(override computerconfig.RuntimeProxyOverride)
+	onPrepareShutdown         func(stopManagedServices bool)
 }
 
 func newDesktopChannel(stdout io.Writer) *desktopChannel {
@@ -246,6 +252,7 @@ func (c *desktopChannel) readWithShutdown(stdin io.Reader, shutdown func(reason 
 		// gone.
 		_, _ = io.Copy(io.Discard, stdin)
 	}
+	c.drainTransitionMu.Lock()
 	c.mu.Lock()
 	c.closed = true
 	reason := c.shutdownReason
@@ -254,7 +261,87 @@ func (c *desktopChannel) readWithShutdown(stdin io.Reader, shutdown func(reason 
 		delete(c.pending, id)
 	}
 	c.mu.Unlock()
+	c.drainTransitionMu.Unlock()
 	shutdown(reason)
+}
+
+func (c *desktopChannel) handleDrainEnter(line desktopLine) {
+	c.drainTransitionMu.Lock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		c.drainTransitionMu.Unlock()
+		return
+	}
+	snapCb := c.onDrainEnterSnapshot
+	cb := c.onDrainEnter
+	c.mu.Unlock()
+	var draining bool
+	var activeOps, activeModelInvokes int
+	if snapCb != nil {
+		draining, activeOps, activeModelInvokes = snapCb(line.Reason)
+	} else if cb != nil {
+		cb(line.Reason)
+		draining = true
+	}
+	c.drainTransitionMu.Unlock()
+	if line.ID != "" {
+		_ = c.encode(desktopDrainAck{
+			Type:               "drain_ack",
+			ID:                 line.ID,
+			Draining:           draining,
+			ActiveOperations:   activeOps,
+			ActiveModelInvokes: activeModelInvokes,
+		})
+	}
+}
+
+func (c *desktopChannel) handleDrainExit() {
+	c.drainTransitionMu.Lock()
+	defer c.drainTransitionMu.Unlock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	cb := c.onDrainExit
+	c.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+// handleInterruptForUpdate performs the admission-state transition synchronously
+// under drainTransitionMu before starting any asynchronous wait goroutine so a
+// subsequent drain_exit on the stdio channel cannot be overwritten by a delayed
+// interrupt goroutine.
+//
+// Compatibility boundary: older Daemon binaries execute interrupt_for_update
+// entirely in a detached goroutine, so Desktop clients talking to an older
+// Daemon binary must not assume callback return implies completed teardown.
+// This stdio transport guarantees synchronous admission switching and
+// epoch-fenced asynchronous waiting on current Daemon binaries.
+func (c *desktopChannel) handleInterruptForUpdate(reason string) {
+	c.drainTransitionMu.Lock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		c.drainTransitionMu.Unlock()
+		return
+	}
+	startCb := c.onInterruptForUpdateStart
+	legacyCb := c.onInterruptForUpdate
+	c.mu.Unlock()
+	var wait func()
+	if startCb != nil {
+		wait = startCb(reason)
+	}
+	c.drainTransitionMu.Unlock()
+	if wait != nil {
+		go wait()
+	} else if startCb == nil && legacyCb != nil {
+		go legacyCb(reason)
+	}
 }
 
 func (c *desktopChannel) receive(line desktopLine) {
@@ -309,41 +396,14 @@ func (c *desktopChannel) receive(line desktopLine) {
 			go cb()
 		}
 	case "drain_enter":
-		snapCb := c.onDrainEnterSnapshot
-		cb := c.onDrainEnter
-		reason := line.Reason
-		reqID := line.ID
 		c.mu.Unlock()
-		var draining bool
-		var activeOps, activeModelInvokes int
-		if snapCb != nil {
-			draining, activeOps, activeModelInvokes = snapCb(reason)
-		} else if cb != nil {
-			cb(reason)
-			draining = true
-		}
-		if reqID != "" {
-			_ = c.encode(desktopDrainAck{
-				Type:               "drain_ack",
-				ID:                 reqID,
-				Draining:           draining,
-				ActiveOperations:   activeOps,
-				ActiveModelInvokes: activeModelInvokes,
-			})
-		}
+		c.handleDrainEnter(line)
 	case "drain_exit":
-		cb := c.onDrainExit
 		c.mu.Unlock()
-		if cb != nil {
-			cb()
-		}
+		c.handleDrainExit()
 	case "interrupt_for_update":
-		cb := c.onInterruptForUpdate
-		reason := line.Reason
 		c.mu.Unlock()
-		if cb != nil {
-			go cb(reason)
-		}
+		c.handleInterruptForUpdate(line.Reason)
 	case "world_radio.set_air_gapped":
 		cb := c.onSetWorldRadioAirGapped
 		enabled := line.Enabled != nil && *line.Enabled
@@ -679,35 +739,40 @@ func desktopStatusEqual(a, b desktopStatus) bool {
 	return true
 }
 
+type desktopUpdateDrainController interface {
+	BeginUpdateDrain(reason string) bool
+	BeginUpdateDrainSnapshot(reason string) (bool, int, int)
+	EndUpdateDrain() bool
+	StartUpdateInterrupt(reason string) func()
+}
+
 func wireDesktopBridgeHandlers(
 	bridge *desktopBridge,
 	channel *desktopChannel,
 	d interface {
 		StopComputerUseApp(bundleID string, pid int)
 		StopAllComputerUse()
-		BeginUpdateDrain(reason string) bool
-		EndUpdateDrain() bool
 		SetWorldRadioAirGapped(enabled bool)
 	},
-	drainSnapshot func(reason string) (bool, int, int),
-	onInterrupt func(reason string),
+	drain desktopUpdateDrainController,
 ) {
 	if bridge != nil {
 		bridge.SetComputerUseHandlers(d.StopComputerUseApp, d.StopAllComputerUse)
 		bridge.SetUpdateDrainHandlers(
-			func(reason string) { _ = d.BeginUpdateDrain(reason) },
-			func() { _ = d.EndUpdateDrain() },
-			onInterrupt,
+			func(reason string) { _ = drain.BeginUpdateDrain(reason) },
+			func() { _ = drain.EndUpdateDrain() },
+			nil,
 		)
-		bridge.SetUpdateDrainSnapshotHandler(drainSnapshot)
+		bridge.SetUpdateDrainSnapshotHandler(drain.BeginUpdateDrainSnapshot)
+		bridge.SetUpdateInterruptStartHandler(drain.StartUpdateInterrupt)
 		bridge.SetWorldRadioAirGapHandler(d.SetWorldRadioAirGapped)
 	} else if channel != nil {
 		channel.onStopComputerUseApp = d.StopComputerUseApp
 		channel.onStopAllComputerUse = d.StopAllComputerUse
-		channel.onDrainEnter = func(reason string) { _ = d.BeginUpdateDrain(reason) }
-		channel.onDrainEnterSnapshot = drainSnapshot
-		channel.onDrainExit = func() { _ = d.EndUpdateDrain() }
-		channel.onInterruptForUpdate = onInterrupt
+		channel.onDrainEnter = func(reason string) { _ = drain.BeginUpdateDrain(reason) }
+		channel.onDrainEnterSnapshot = drain.BeginUpdateDrainSnapshot
+		channel.onDrainExit = func() { _ = drain.EndUpdateDrain() }
+		channel.onInterruptForUpdateStart = drain.StartUpdateInterrupt
 		channel.onSetWorldRadioAirGapped = d.SetWorldRadioAirGapped
 	}
 }

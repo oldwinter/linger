@@ -302,37 +302,44 @@ type desktopBridge struct {
 	isPeerAlive              func(desktopPeerIdentity) bool
 	authSem                  chan struct{}
 
-	mu                       sync.Mutex
-	listener                 net.Listener
-	ownedSocket              bool
-	authToken                string
-	started                  bool
-	closed                   bool
-	loopCtx                  context.Context
-	loopCancel               context.CancelFunc
-	active                   *desktopBridgeClient
-	lastClientPeer           desktopPeerIdentity
-	lastClientExplicitDetach bool
-	handshaking              map[net.Conn]struct{}
-	clientEpoch              uint64
-	permissions              bool
-	preparedShutdownReason   string
-	pending                  map[string]chan desktopLine
-	onStopComputerUseApp     func(bundleID string, pid int)
-	onStopAllComputerUse     func()
-	onDrainEnter             func(reason string)
-	onDrainEnterSnapshot     func(reason string) (bool, int, int)
-	onDrainExit              func()
-	onInterruptForUpdate     func(reason string)
-	onAirgapSet              func(enabled bool, source string) error
-	onModuleSet              func(module string, enabled bool) error
-	onDaemonModeSet          func(mode string) (string, int, int, error)
-	onSetWorldRadioAirGapped func(enabled bool)
-	onRuntimeProxyUpdate     func(override computerconfig.RuntimeProxyOverride)
-	onPrepareShutdown        func(stopManagedServices bool)
-	statusSource             desktopStatusSource
-	shutdown                 func(reason string)
-	shutdownOnce             sync.Once
+	// drainTransitionMu serializes drain_enter, drain_exit, interrupt_for_update
+	// admission transitions, and disconnect release. Lock order is strictly
+	// drainTransitionMu -> mu.
+	drainTransitionMu sync.Mutex
+
+	mu                        sync.Mutex
+	listener                  net.Listener
+	ownedSocket               bool
+	authToken                 string
+	started                   bool
+	closed                    bool
+	shutdownRequested         bool
+	loopCtx                   context.Context
+	loopCancel                context.CancelFunc
+	active                    *desktopBridgeClient
+	lastClientPeer            desktopPeerIdentity
+	lastClientExplicitDetach  bool
+	handshaking               map[net.Conn]struct{}
+	clientEpoch               uint64
+	permissions               bool
+	preparedShutdownReason    string
+	pending                   map[string]chan desktopLine
+	onStopComputerUseApp      func(bundleID string, pid int)
+	onStopAllComputerUse      func()
+	onDrainEnter              func(reason string)
+	onDrainEnterSnapshot      func(reason string) (bool, int, int)
+	onDrainExit               func()
+	onInterruptForUpdate      func(reason string)
+	onInterruptForUpdateStart func(reason string) func()
+	onAirgapSet               func(enabled bool, source string) error
+	onModuleSet               func(module string, enabled bool) error
+	onDaemonModeSet           func(mode string) (string, int, int, error)
+	onSetWorldRadioAirGapped  func(enabled bool)
+	onRuntimeProxyUpdate      func(override computerconfig.RuntimeProxyOverride)
+	onPrepareShutdown         func(stopManagedServices bool)
+	statusSource              desktopStatusSource
+	shutdown                  func(reason string)
+	shutdownOnce              sync.Once
 
 	wg sync.WaitGroup
 }
@@ -420,6 +427,15 @@ func (b *desktopBridge) SetUpdateDrainHandlers(onEnter func(reason string), onEx
 func (b *desktopBridge) SetUpdateDrainSnapshotHandler(onEnterSnapshot func(reason string) (bool, int, int)) {
 	b.mu.Lock()
 	b.onDrainEnterSnapshot = onEnterSnapshot
+	b.mu.Unlock()
+}
+
+// SetUpdateInterruptStartHandler registers a two-phase interrupt_for_update
+// handler whose synchronous phase transitions admission state before any
+// returned wait function runs asynchronously.
+func (b *desktopBridge) SetUpdateInterruptStartHandler(onStart func(reason string) func()) {
+	b.mu.Lock()
+	b.onInterruptForUpdateStart = onStart
 	b.mu.Unlock()
 }
 
@@ -556,6 +572,7 @@ func (b *desktopBridge) failPendingLocked() {
 func (b *desktopBridge) requestShutdown(reason string) {
 	b.shutdownOnce.Do(func() {
 		b.mu.Lock()
+		b.shutdownRequested = true
 		fn := b.shutdown
 		b.mu.Unlock()
 		if fn != nil {
@@ -635,10 +652,12 @@ func (b *desktopBridge) handleConnection(ctx context.Context, conn net.Conn, sou
 	configureDesktopBridgeConn(conn)
 	peer := b.inspectPeer(conn)
 
+	b.drainTransitionMu.Lock()
 	b.mu.Lock()
 	delete(b.handshaking, conn)
 	if b.closed {
 		b.mu.Unlock()
+		b.drainTransitionMu.Unlock()
 		_ = conn.Close()
 		return
 	}
@@ -659,8 +678,16 @@ func (b *desktopBridge) handleConnection(ctx context.Context, conn net.Conn, sou
 	b.permissions = slices.Contains(hello.Features, desktopPermissionsFeature)
 	proxyOverride, hasProxy := hello.runtimeProxyOverride()
 	proxyCb := b.onRuntimeProxyUpdate
+	var onDrainExit func()
+	if prev != nil && !b.shutdownRequested {
+		onDrainExit = b.onDrainExit
+	}
 	b.failPendingLocked()
 	b.mu.Unlock()
+	if onDrainExit != nil {
+		onDrainExit()
+	}
+	b.drainTransitionMu.Unlock()
 
 	if prev != nil {
 		_ = prev.conn.Close()
@@ -840,6 +867,8 @@ func (b *desktopBridge) serveClient(ctx context.Context, client *desktopBridgeCl
 }
 
 func (b *desktopBridge) dropClient(client *desktopBridgeClient) bool {
+	b.drainTransitionMu.Lock()
+	defer b.drainTransitionMu.Unlock()
 	var onDrainExit func()
 	var dropped bool
 	b.mu.Lock()
@@ -847,7 +876,9 @@ func (b *desktopBridge) dropClient(client *desktopBridgeClient) bool {
 		b.active = nil
 		b.permissions = false
 		b.failPendingLocked()
-		onDrainExit = b.onDrainExit
+		if !b.shutdownRequested {
+			onDrainExit = b.onDrainExit
+		}
 		dropped = true
 	}
 	b.mu.Unlock()
@@ -858,6 +889,92 @@ func (b *desktopBridge) dropClient(client *desktopBridgeClient) bool {
 		onDrainExit()
 	}
 	return dropped
+}
+
+func (b *desktopBridge) handleDrainEnter(client *desktopBridgeClient, line desktopLine) {
+	b.drainTransitionMu.Lock()
+	b.mu.Lock()
+	if b.closed || b.active != client {
+		b.mu.Unlock()
+		b.drainTransitionMu.Unlock()
+		return
+	}
+	snapCb := b.onDrainEnterSnapshot
+	cb := b.onDrainEnter
+	source := b.statusSource
+	b.mu.Unlock()
+	var draining bool
+	var activeOps, activeModelInvokes int
+	if snapCb != nil {
+		draining, activeOps, activeModelInvokes = snapCb(line.Reason)
+	} else {
+		if cb != nil {
+			cb(line.Reason)
+		}
+		draining = true
+		if source != nil {
+			activeOps = source.ActiveOperationCount()
+			activeModelInvokes = source.ActiveModelInvokeCount()
+		}
+	}
+	b.drainTransitionMu.Unlock()
+	if line.ID != "" {
+		_ = b.writeClientJSON(client, "drain_ack", desktopDrainAck{
+			Type:               "drain_ack",
+			ID:                 line.ID,
+			Draining:           draining,
+			ActiveOperations:   activeOps,
+			ActiveModelInvokes: activeModelInvokes,
+		})
+	}
+}
+
+func (b *desktopBridge) handleDrainExit(client *desktopBridgeClient) {
+	b.drainTransitionMu.Lock()
+	defer b.drainTransitionMu.Unlock()
+	b.mu.Lock()
+	if b.closed || b.active != client {
+		b.mu.Unlock()
+		return
+	}
+	cb := b.onDrainExit
+	b.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+// handleInterruptForUpdate transitions update-interrupt admission state
+// synchronously under drainTransitionMu before dispatching the epoch-fenced
+// asynchronous wait goroutine so an immediate drain_exit or disconnect can
+// never be overwritten by a delayed interrupt goroutine.
+//
+// Compatibility boundary: older Daemon binaries run the entire
+// interrupt_for_update callback in a detached goroutine, so Desktop clients
+// connected to older Daemon binaries must not assume that callback return
+// implies completed teardown. This bridge guarantees synchronous admission
+// switching and epoch-fenced asynchronous waiting on current Daemon binaries.
+func (b *desktopBridge) handleInterruptForUpdate(client *desktopBridgeClient, reason string) {
+	b.drainTransitionMu.Lock()
+	b.mu.Lock()
+	if b.closed || b.active != client {
+		b.mu.Unlock()
+		b.drainTransitionMu.Unlock()
+		return
+	}
+	startCb := b.onInterruptForUpdateStart
+	legacyCb := b.onInterruptForUpdate
+	b.mu.Unlock()
+	var wait func()
+	if startCb != nil {
+		wait = startCb(reason)
+	}
+	b.drainTransitionMu.Unlock()
+	if wait != nil {
+		go wait()
+	} else if startCb == nil && legacyCb != nil {
+		go legacyCb(reason)
+	}
 }
 
 func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (detached bool) {
@@ -940,50 +1057,16 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 		}
 		return false
 	case "drain_enter":
-		snapCb := b.onDrainEnterSnapshot
-		cb := b.onDrainEnter
-		source := b.statusSource
-		reason := line.Reason
-		reqID := line.ID
 		b.mu.Unlock()
-		var draining bool
-		var activeOps, activeModelInvokes int
-		if snapCb != nil {
-			draining, activeOps, activeModelInvokes = snapCb(reason)
-		} else {
-			if cb != nil {
-				cb(reason)
-			}
-			draining = true
-			if source != nil {
-				activeOps = source.ActiveOperationCount()
-				activeModelInvokes = source.ActiveModelInvokeCount()
-			}
-		}
-		if reqID != "" {
-			_ = b.writeClientJSON(client, "drain_ack", desktopDrainAck{
-				Type:               "drain_ack",
-				ID:                 reqID,
-				Draining:           draining,
-				ActiveOperations:   activeOps,
-				ActiveModelInvokes: activeModelInvokes,
-			})
-		}
+		b.handleDrainEnter(client, line)
 		return false
 	case "drain_exit":
-		cb := b.onDrainExit
 		b.mu.Unlock()
-		if cb != nil {
-			cb()
-		}
+		b.handleDrainExit(client)
 		return false
 	case "interrupt_for_update":
-		cb := b.onInterruptForUpdate
-		reason := line.Reason
 		b.mu.Unlock()
-		if cb != nil {
-			go cb(reason)
-		}
+		b.handleInterruptForUpdate(client, line.Reason)
 		return false
 	case "world_radio.set_air_gapped":
 		cb := b.onSetWorldRadioAirGapped
