@@ -145,12 +145,16 @@ export async function runWikiSyncCli(
       : []),
     "result.json",
   );
-  await writeAtomicJsonFile(resultPath, {
-    date: options.date,
-    generated_at: new Date().toISOString(),
-    source_dates: dates,
-    results,
-  });
+  await writeAtomicJsonFile(
+    resultPath,
+    {
+      date: options.date,
+      generated_at: new Date().toISOString(),
+      source_dates: dates,
+      results,
+    },
+    options.memoryRoot,
+  );
   console.log(
     `Requested ${results.length} Wiki refresh(es) for Sessions of ${dates.length} date(s): ${resultPath}`,
   );
@@ -240,7 +244,9 @@ async function readSessionlySubjects(
     const root = path.join(options.memoryRoot, "updates", "sessionly", date);
     for await (const filePath of walkFiles(root)) {
       if (path.basename(filePath) !== "collection.json") continue;
-      const collection = await readJsonFile<SessionlyCollection>(filePath);
+      const collection = await readJsonFile<SessionlyCollection>(filePath, {
+        rootDir: options.memoryRoot,
+      });
       if (
         !Array.isArray(collection.subjects) ||
         !Array.isArray(collection.rooms)

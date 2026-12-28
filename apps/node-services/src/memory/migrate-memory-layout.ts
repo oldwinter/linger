@@ -55,7 +55,7 @@ export async function migrateMemoryLayout(dataRoot: string): Promise<void> {
           "memory/front/",
           "memory-state/evidence/",
         );
-        await writeAtomicJsonFile(file, source);
+        await writeAtomicJsonFile(file, source, state);
       }
       for await (const file of walkFiles(path.join(memory, "timeline"))) {
         if (!file.endsWith(".md")) continue;

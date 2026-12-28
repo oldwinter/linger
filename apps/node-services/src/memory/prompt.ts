@@ -101,8 +101,12 @@ export async function writeWeeklyPrompt(
   const schemaPath = weeklySchemaPath(options, collection.memorySubjectKey);
   const outputPath = weeklyLlmOutputPath(options, collection.memorySubjectKey);
   const rendered = await renderWeeklyPrompt(collection, subject);
-  await writeTextFile(promptPath, rendered.prompt);
-  await writeAtomicJsonFile(schemaPath, weeklyReportSchema());
+  await writeTextFile(promptPath, rendered.prompt, options.memoryRoot);
+  await writeAtomicJsonFile(
+    schemaPath,
+    weeklyReportSchema(),
+    options.memoryRoot,
+  );
   return {
     promptPath,
     schemaPath,
