@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -108,6 +109,12 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 				existingCodexFiles["rules"] = true
 			}
 			if rapid.Bool().Draw(rt, "claude_settings") {
+				if err := os.MkdirAll(filepath.Join(runtimeHome, ".claude"), 0o700); err != nil {
+					rt.Fatalf("mkdir .claude: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(runtimeHome, ".claude", "settings.json"), []byte("{}"), 0o600); err != nil {
+					rt.Fatalf("write .claude/settings.json: %v", err)
+				}
 				if err := os.WriteFile(filepath.Join(runtimeHome, "settings.json"), []byte("{}"), 0o600); err != nil {
 					rt.Fatalf("write settings.json: %v", err)
 				}
@@ -236,9 +243,25 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 				}
 			}
 			if homeIsAbs && prov == "claude" {
-				settingsPath := filepath.Join(runtimeHome, "settings.json")
-				if slices.Contains(policy.ReadOnlyPaths, settingsPath) != hasClaudeSettings {
-					rt.Fatalf("claude settings.json in ReadOnlyPaths = %v, want %v", slices.Contains(policy.ReadOnlyPaths, settingsPath), hasClaudeSettings)
+				_ = hasClaudeSettings
+				claudeSealed := []string{
+					filepath.Join(runtimeHome, ".claude", "settings.json"),
+					filepath.Join(runtimeHome, ".claude", "settings.local.json"),
+					filepath.Join(runtimeHome, "settings.json"),
+				}
+				switch runtime.GOOS {
+				case "darwin", "windows":
+					for _, wantSealed := range claudeSealed {
+						if !slices.Contains(policy.ReadOnlyPaths, wantSealed) {
+							rt.Fatalf("claude settings path %q missing from ReadOnlyPaths %v", wantSealed, policy.ReadOnlyPaths)
+						}
+					}
+				default:
+					for _, unexpected := range claudeSealed {
+						if slices.Contains(policy.ReadOnlyPaths, unexpected) {
+							rt.Fatalf("%s must not add child claude settings path %q to ReadOnlyPaths %v", runtime.GOOS, unexpected, policy.ReadOnlyPaths)
+						}
+					}
 				}
 			}
 		}

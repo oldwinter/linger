@@ -858,4 +858,874 @@ class OnDevicePhase3B6HexagonAndEngramTest {
         assertEquals("v79", snapdragonFailed.hexagonHtpGeneration)
         assertTrue(snapdragonFailed.htpSafeModeTripped)
     }
+
+    private fun writeZipWithDuplicateEntry(
+        file: File,
+        firstEntries: List<Pair<String, ByteArray>>,
+        duplicateTargetName: String,
+        duplicatePayload: ByteArray,
+    ): File {
+        val placeholderName = duplicateTargetName.dropLast(1) + if (duplicateTargetName.endsWith("X")) "Y" else "X"
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            for ((name, data) in firstEntries) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(data)
+                zos.closeEntry()
+            }
+            zos.putNextEntry(ZipEntry(placeholderName))
+            zos.write(duplicatePayload)
+            zos.closeEntry()
+        }
+        val raw = baos.toByteArray()
+        val needle = placeholderName.toByteArray(StandardCharsets.UTF_8)
+        val replacement = duplicateTargetName.toByteArray(StandardCharsets.UTF_8)
+        var replacements = 0
+        var i = 0
+        while (i <= raw.size - needle.size) {
+            var matched = true
+            for (j in needle.indices) {
+                if (raw[i + j] != needle[j]) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) {
+                System.arraycopy(replacement, 0, raw, i, replacement.size)
+                replacements += 1
+                i += needle.size
+            } else {
+                i += 1
+            }
+        }
+        assertEquals(2, replacements)
+        file.writeBytes(raw)
+        return file
+    }
+
+    private fun sha256HexForTest(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { b -> "%02x".format(b.toInt() and 0xff) }
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor detects equal-length so and manifest tampering and forged stamps via real streaming SHA-256`() {
+        val dir = Files.createTempDirectory("linger-htp-sha256-tamper").toFile()
+        try {
+            val splitApk = writeZip(File(dir, "split_hex.apk"), standardHexagonSplitEntries("0.3.0"))
+            val targetDir = File(dir, "cache/htp")
+
+            // 1. Clean initial extraction.
+            val first = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            assertFalse(first.skippedUpToDate)
+            val v75File = File(targetDir, "libggml-htp-v75.so")
+            val originalV75Bytes = v75File.readBytes()
+
+            // 2. Overwrite libggml-htp-v75.so with equal-length tampered bytes -> MUST invalidate cache and restore genuine bytes.
+            val equalLenTamper = ByteArray(originalV75Bytes.size) { 'X'.code.toByte() }
+            assertEquals(originalV75Bytes.size, equalLenTamper.size)
+            v75File.writeBytes(equalLenTamper)
+
+            val second = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            assertFalse("Equal-length tampered .so MUST invalidate cache", second.skippedUpToDate)
+            assertTrue(
+                "Re-extraction MUST restore genuine original .so bytes",
+                originalV75Bytes.contentEquals(v75File.readBytes()),
+            )
+
+            // 3. Clean cache immediately hits up-to-date path on third call.
+            val third = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            assertTrue("Clean verified cache must skip redundant re-extraction", third.skippedUpToDate)
+
+            // 4. Equal-length tampered manifest.json on disk invalidates cache and restores original manifest.
+            val manifestFile = File(targetDir, "manifest.json")
+            val originalManifest = manifestFile.readText(StandardCharsets.UTF_8)
+            val equalLenManifestTamper = originalManifest.replace("0.3.0", "9.9.9")
+            assertEquals(originalManifest.length, equalLenManifestTamper.length)
+            manifestFile.writeText(equalLenManifestTamper, StandardCharsets.UTF_8)
+            val afterManifestTamper = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            assertFalse("Equal-length tampered manifest.json MUST invalidate cache", afterManifestTamper.skippedUpToDate)
+            assertEquals(originalManifest, manifestFile.readText(StandardCharsets.UTF_8))
+
+            // 5. Forged non-hex 64-char SHA in stamp invalidates cache.
+            val stampFile = File(targetDir, ".htp_extract_stamp.json")
+            val originalStampText = stampFile.readText(StandardCharsets.UTF_8)
+            val realV75Sha = sha256HexForTest(originalV75Bytes)
+            assertTrue(originalStampText.contains(realV75Sha))
+            stampFile.writeText(originalStampText.replace(realV75Sha, "g".repeat(64)), StandardCharsets.UTF_8)
+            val afterBadHexStamp = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            assertFalse("Non-hex 64-char stamp SHA MUST invalidate cache", afterBadHexStamp.skippedUpToDate)
+
+            // 6. Invalid stamp key failing ALLOWED_SKEL_REGEX invalidates cache.
+            val cleanStamp = stampFile.readText(StandardCharsets.UTF_8)
+            val poisonedStamp = cleanStamp.replace("libggml-htp-v75.so", "../evil.so")
+            stampFile.writeText(poisonedStamp, StandardCharsets.UTF_8)
+            val afterBadKeyStamp = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            assertFalse("Invalid stamp key failing ALLOWED_SKEL_REGEX MUST invalidate cache", afterBadKeyStamp.skippedUpToDate)
+
+            // 7. Stray unexpected .so planted in targetDir invalidates cache and gets cleaned out.
+            val straySo = File(targetDir, "libggml-htp-v99.so").apply { writeBytes("STRAY".toByteArray()) }
+            val afterStray = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            assertFalse("Unexpected stray .so MUST invalidate cache", afterStray.skippedUpToDate)
+            assertFalse("Atomic re-extraction MUST remove stray .so", straySo.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor transactional staging leaves zero residual files on missing manifest, bad hash, or duplicate ZIP entry`() {
+        val dir = Files.createTempDirectory("linger-htp-atomic-stage").toFile()
+        try {
+            // 1. Broken Split APK missing assets/htp/manifest.json leaves 0 .so files and 0 .stage-* dirs.
+            val missingManifestEntries = standardHexagonSplitEntries("0.3.0").apply {
+                remove("assets/htp/manifest.json")
+            }
+            val missingManifestApk = writeZip(File(dir, "missing_manifest.apk"), missingManifestEntries)
+            val emptyTargetParent = File(dir, "case1")
+            val freshTarget = File(emptyTargetParent, "htp")
+
+            val missingErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(missingManifestApk, freshTarget, "ver-missing")
+            }.exceptionOrNull()
+            assertTrue("Expected IllegalArgumentException for missing manifest, got $missingErr", missingErr is IllegalArgumentException)
+            val freshSoFiles = freshTarget.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty()
+            assertTrue("Target dir must have 0 .so files after failure, found $freshSoFiles", freshSoFiles.isEmpty())
+            val leftoverStages1 = emptyTargetParent.listFiles()?.filter { it.name.contains(".stage-") }.orEmpty()
+            assertTrue("Parent must have 0 leftover .stage-* dirs, found $leftoverStages1", leftoverStages1.isEmpty())
+
+            // Pre-created empty targetDir also stays completely empty (0 .so files).
+            val preCreatedTarget = File(dir, "case1b/htp").apply { mkdirs() }
+            val missingErr2 = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(missingManifestApk, preCreatedTarget, "ver-missing")
+            }.exceptionOrNull()
+            assertTrue(missingErr2 is IllegalArgumentException)
+            assertTrue(preCreatedTarget.listFiles().orEmpty().isEmpty())
+            assertTrue(preCreatedTarget.parentFile?.listFiles()?.none { it.name.contains(".stage-") } == true)
+
+            // 2. Split APK where manifest.json declares per-file SHA-256 and 1 .so mismatches -> 0 residual .so files.
+            val goodEntries = standardHexagonSplitEntries("0.3.0")
+            val validDigestMap = HexagonHtpRuntimeExtractor.REQUIRED_SKEL_FILENAMES.associateWith { name ->
+                sha256HexForTest(goodEntries["assets/htp/$name"]!!)
+            }
+            val mismatchedManifestJson = buildString {
+                append("""{"version":"0.3.0","abi_version":3,"files":{""")
+                append(
+                    validDigestMap.entries.joinToString(",") { (name, sha) ->
+                        val declaredSha = if (name == "libggml-htp-v75.so") "0".repeat(64) else sha
+                        """"$name":"$declaredSha""""
+                    },
+                )
+                append("}}")
+            }
+            val badHashApk = writeZip(
+                File(dir, "bad_hash.apk"),
+                goodEntries + ("assets/htp/manifest.json" to mismatchedManifestJson.toByteArray(StandardCharsets.UTF_8)),
+            )
+            val hashTarget = File(dir, "case2/htp")
+            val hashErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(badHashApk, hashTarget, "ver-bad-hash")
+            }.exceptionOrNull()
+            assertTrue("Expected IllegalArgumentException for bad skel hash, got $hashErr", hashErr is IllegalArgumentException)
+            assertTrue(hashTarget.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().isEmpty())
+            assertTrue(hashTarget.parentFile?.listFiles()?.none { it.name.contains(".stage-") } == true)
+
+            // 3. Previously valid targetDir stays intact when a broken upgrade APK fails extraction.
+            val validApk = writeZip(File(dir, "valid_v1.apk"), standardHexagonSplitEntries("0.3.0"))
+            val upgradeTarget = File(dir, "case3/htp")
+            val initialValid = HexagonHtpRuntimeExtractor.extractFromSplitApk(validApk, upgradeTarget, "ver-v1")
+            assertFalse(initialValid.skippedUpToDate)
+            val sentinel = File(upgradeTarget, ".linger_htp_probe.sentinel").apply { writeText("TRIPPED:keep\n") }
+            val v1ManifestBefore = File(upgradeTarget, "manifest.json").readText(StandardCharsets.UTF_8)
+
+            val failedUpgrade = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(badHashApk, upgradeTarget, "ver-v2-broken")
+            }.exceptionOrNull()
+            assertTrue(failedUpgrade is IllegalArgumentException)
+            assertEquals(v1ManifestBefore, File(upgradeTarget, "manifest.json").readText(StandardCharsets.UTF_8))
+            assertTrue("Sentinel must remain intact after failed upgrade", sentinel.isFile)
+            assertTrue(upgradeTarget.parentFile?.listFiles()?.none { it.name.contains(".stage-") } == true)
+            assertTrue(upgradeTarget.parentFile?.listFiles()?.none { it.name.contains(".bak-") } == true)
+
+            // 4. Duplicate ZIP entry (exact & case-colliding) is rejected fail-closed with 0 residue.
+            val dupEntries = standardHexagonSplitEntries("0.3.0").entries.map { it.key to it.value }
+            val exactDupApk = writeZipWithDuplicateEntry(
+                file = File(dir, "dup_exact.apk"),
+                firstEntries = dupEntries,
+                duplicateTargetName = "assets/htp/libggml-htp-v75.so",
+                duplicatePayload = "SHADOW-SKEL".toByteArray(StandardCharsets.UTF_8),
+            )
+            val dupTarget = File(dir, "case4/htp")
+            val dupErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(exactDupApk, dupTarget, "ver-dup")
+            }.exceptionOrNull()
+            assertTrue("Duplicate ZIP entry must throw SecurityException, got $dupErr", dupErr is SecurityException)
+            assertTrue(dupTarget.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().isEmpty())
+            assertTrue(dupTarget.parentFile?.listFiles()?.none { it.name.contains(".stage-") } == true)
+
+            val caseCollideApk = writeZip(
+                File(dir, "dup_case.apk"),
+                standardHexagonSplitEntries("0.3.0") +
+                    ("assets/htp/Manifest.JSON" to """{"version":"0.3.0","abi_version":3}""".toByteArray(StandardCharsets.UTF_8)),
+            )
+            val caseTarget = File(dir, "case5/htp")
+            val caseErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(caseCollideApk, caseTarget, "ver-case")
+            }.exceptionOrNull()
+            assertTrue("Case-colliding ZIP entry must throw SecurityException, got $caseErr", caseErr is SecurityException)
+            assertTrue(caseTarget.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().isEmpty())
+            assertTrue(caseTarget.parentFile?.listFiles()?.none { it.name.contains(".stage-") } == true)
+
+            // 5. Symlinked targetDir fails closed with SecurityException.
+            val realDir = File(dir, "case6/real").apply { mkdirs() }
+            val symlinkTarget = File(dir, "case6/htp_link")
+            Files.createSymbolicLink(symlinkTarget.toPath(), realDir.toPath())
+            val symlinkErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(validApk, symlinkTarget, "ver-link")
+            }.exceptionOrNull()
+            assertTrue("Symlinked targetDir must throw SecurityException, got $symlinkErr", symlinkErr is SecurityException)
+            assertTrue(realDir.listFiles().orEmpty().isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor recovers interrupted directory swap preserving crash sentinel and cleaning abandoned siblings`() {
+        val dir = Files.createTempDirectory("linger-htp-swap-recovery").toFile()
+        try {
+            val splitApkV1 = writeZip(File(dir, "split_v1.apk"), standardHexagonSplitEntries("0.3.0"))
+            val splitApkV2 = writeZip(File(dir, "split_v2.apk"), standardHexagonSplitEntries("0.3.1"))
+            val sentinelText = "TRIPPED:fastrpc-crash-loop\n"
+
+            // Case A: Interrupted right after targetDir -> .bak-* while .stage-* exists; calling extractFromSplitApk recovers prior cache + sentinel.
+            val parentA = File(dir, "caseA").apply { mkdirs() }
+            val targetA = File(parentA, "htp")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, targetA, "ver-1")
+            File(targetA, ".linger_htp_probe.sentinel").writeText(sentinelText, StandardCharsets.UTF_8)
+            val unrelatedSibling = File(parentA, ".other.bak-keep").apply { mkdirs() }
+
+            val interruptedBakA = File(parentA, ".htp.bak-abcdef012345")
+            assertTrue(targetA.renameTo(interruptedBakA))
+            val interruptedStageA = File(parentA, ".htp.stage-abcdef012345").apply {
+                mkdirs()
+                File(this, "libggml-htp-v73.so").writeBytes("PARTIAL".toByteArray())
+            }
+            assertFalse(targetA.exists())
+
+            val recoveredA = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, targetA, "ver-1")
+            assertTrue("Recovered committed backup matching requested APK must be reused", recoveredA.skippedUpToDate)
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(targetA, splitApkV1, "ver-1"))
+            for (name in HexagonHtpRuntimeExtractor.REQUIRED_SKEL_FILENAMES + "manifest.json") {
+                assertTrue("Recovered cache must contain $name", File(targetA, name).isFile)
+            }
+            val recoveredSentinelA = File(targetA, ".linger_htp_probe.sentinel")
+            assertTrue("Tripped crash sentinel MUST survive interrupted swap recovery", recoveredSentinelA.isFile)
+            assertEquals(sentinelText, recoveredSentinelA.readText(StandardCharsets.UTF_8))
+            assertFalse("Abandoned .bak-* sibling must be removed after recovery", interruptedBakA.exists())
+            assertFalse("Abandoned .stage-* sibling must be removed after recovery", interruptedStageA.exists())
+            assertTrue("Unrelated sibling directory must remain untouched", unrelatedSibling.isDirectory)
+
+            // Case B: Direct isExtractedCacheValid call recovers interrupted swap, preserves sentinel, and cleans siblings.
+            val parentB = File(dir, "caseB").apply { mkdirs() }
+            val targetB = File(parentB, "htp")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, targetB, "ver-1")
+            File(targetB, ".linger_htp_probe.sentinel").writeText(sentinelText, StandardCharsets.UTF_8)
+            val interruptedBakB = File(parentB, ".htp.bak-fedcba987654")
+            assertTrue(targetB.renameTo(interruptedBakB))
+            val interruptedStageB = File(parentB, ".htp.stage-fedcba987654").apply {
+                mkdirs()
+                File(this, "libggml-htp-v75.so").writeBytes("STAGED".toByteArray())
+            }
+
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(targetB, splitApkV1, "ver-1"))
+            assertEquals(sentinelText, File(targetB, ".linger_htp_probe.sentinel").readText(StandardCharsets.UTF_8))
+            assertTrue(parentB.listFiles()?.none { it.name.startsWith(".htp.bak-") || it.name.startsWith(".htp.stage-") } == true)
+
+            // Case C: Interrupted swap followed by version upgrade still recovers sentinel from .bak-* into v2 cache.
+            val parentC = File(dir, "caseC").apply { mkdirs() }
+            val targetC = File(parentC, "htp")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, targetC, "ver-1")
+            File(targetC, ".linger_htp_probe.sentinel").writeText(sentinelText, StandardCharsets.UTF_8)
+            assertTrue(targetC.renameTo(File(parentC, ".htp.bak-001122334455")))
+            File(parentC, ".htp.stage-001122334455").apply { mkdirs() }
+
+            val upgradedC = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV2, targetC, "ver-2")
+            assertFalse(upgradedC.skippedUpToDate)
+            assertTrue(File(targetC, "manifest.json").readText(StandardCharsets.UTF_8).contains("0.3.1"))
+            assertEquals(sentinelText, File(targetC, ".linger_htp_probe.sentinel").readText(StandardCharsets.UTF_8))
+            assertTrue(parentC.listFiles()?.none { it.name.startsWith(".htp.bak-") || it.name.startsWith(".htp.stage-") } == true)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor retains sentinel backup and fails closed when targetDir is read-only and never restores corrupted backup so files`() {
+        val dir = Files.createTempDirectory("linger-htp-sentinel-failclosed").toFile()
+        val targetDir = File(dir, "caseReadOnly/htp")
+        try {
+            val splitApk = writeZip(File(dir, "split_v1.apk"), standardHexagonSplitEntries("0.3.0"))
+            val sentinelBytes = "TRIPPED:test\n".toByteArray(StandardCharsets.UTF_8)
+            assertEquals(13, sentinelBytes.size)
+
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+            val sentinelOnlyBak = File(targetDir.parentFile, ".htp.bak-abcdef123456").apply {
+                mkdirs()
+                File(this, ".linger_htp_probe.sentinel").writeBytes(sentinelBytes)
+            }
+            assertFalse(File(targetDir, ".linger_htp_probe.sentinel").exists())
+
+            // Make active targetDir read-only while keeping parent writable.
+            assertTrue(targetDir.setWritable(false))
+            val validWhileReadOnly = HexagonHtpRuntimeExtractor.isExtractedCacheValid(targetDir, splitApk, "ver-1")
+            assertFalse("Must fail closed when tripped sentinel cannot be transferred into targetDir", validWhileReadOnly)
+            assertFalse(File(targetDir, ".linger_htp_probe.sentinel").exists())
+            assertTrue("Backup holding the last sentinel copy MUST be retained", sentinelOnlyBak.isDirectory)
+            assertTrue(
+                "Retained backup sentinel bytes must remain intact",
+                sentinelBytes.contentEquals(File(sentinelOnlyBak, ".linger_htp_probe.sentinel").readBytes()),
+            )
+
+            // Restore targetDir writable -> next validation transfers sentinel, succeeds, and deletes backup.
+            assertTrue(targetDir.setWritable(true))
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(targetDir, splitApk, "ver-1"))
+            val transferredSentinel = File(targetDir, ".linger_htp_probe.sentinel")
+            assertTrue(transferredSentinel.isFile)
+            assertTrue(sentinelBytes.contentEquals(transferredSentinel.readBytes()))
+            assertFalse("Backup may be deleted only after sentinel transfer succeeds", sentinelOnlyBak.exists())
+
+            // Corrupted backup holding sentinel + partial .so files MUST preserve sentinel without resurrecting corrupted .so files.
+            val targetCorrupt = File(dir, "caseCorruptBak/htp")
+            targetCorrupt.parentFile?.mkdirs()
+            val corruptBak = File(targetCorrupt.parentFile, ".htp.bak-1234567890ab").apply {
+                mkdirs()
+                File(this, "libggml-htp-v73.so").writeBytes("CORRUPT".toByteArray())
+                File(this, ".linger_htp_probe.sentinel").writeBytes(sentinelBytes)
+            }
+            assertFalse(HexagonHtpRuntimeExtractor.isExtractedCacheValid(targetCorrupt, splitApk, "ver-1"))
+            assertTrue(targetCorrupt.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().isEmpty())
+            assertTrue(sentinelBytes.contentEquals(File(targetCorrupt, ".linger_htp_probe.sentinel").readBytes()))
+            assertFalse(corruptBak.exists())
+        } finally {
+            targetDir.setWritable(true)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor enforces exact sibling owner boundaries without prefix bleed`() {
+        val dir = Files.createTempDirectory("linger-htp-sibling-owner").toFile()
+        try {
+            val splitApk = writeZip(File(dir, "split_owner.apk"), standardHexagonSplitEntries("0.3.0"))
+            val sharedParent = File(dir, "shared").apply { mkdirs() }
+            val htp = File(sharedParent, "htp")
+            val htpBakOther = File(sharedParent, "htp.bak-other")
+
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, htp, "ver-1")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, htpBakOther, "ver-1")
+
+            val otherBak = File(sharedParent, ".htp.bak-other.bak-abcdef123456").apply {
+                mkdirs()
+                File(this, "marker.txt").writeText("keep-bak")
+            }
+            val otherStage = File(sharedParent, ".htp.bak-other.stage-abcdef123456").apply {
+                mkdirs()
+                File(this, "marker.txt").writeText("keep-stage")
+            }
+            val nonHexSibling = File(sharedParent, ".htp.bak-other").apply { mkdirs() }
+
+            assertEquals("htp", HexagonHtpRuntimeExtractor.parseSwapSiblingOwner(".htp.bak-abcdef123456", HexagonHtpRuntimeExtractor.BACKUP_MARKER))
+            assertEquals("htp.bak-other", HexagonHtpRuntimeExtractor.parseSwapSiblingOwner(".htp.bak-other.bak-abcdef123456", HexagonHtpRuntimeExtractor.BACKUP_MARKER))
+            assertEquals("htp.bak-other", HexagonHtpRuntimeExtractor.parseSwapSiblingOwner(".htp.bak-other.stage-abcdef123456", HexagonHtpRuntimeExtractor.STAGING_MARKER))
+            assertNull(HexagonHtpRuntimeExtractor.parseSwapSiblingOwner(".htp.bak-other.stage-abcdef123456", HexagonHtpRuntimeExtractor.BACKUP_MARKER))
+            assertNull(HexagonHtpRuntimeExtractor.parseSwapSiblingOwner(".htp.bak-other", HexagonHtpRuntimeExtractor.BACKUP_MARKER))
+
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(htp, splitApk, "ver-1"))
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, htp, "ver-2")
+            HexagonHtpRuntimeExtractor.clearExtractedCache(htp)
+
+            assertTrue("Sibling backup of htp.bak-other MUST NOT be deleted by htp", otherBak.isDirectory)
+            assertTrue("Sibling stage of htp.bak-other MUST NOT be deleted by htp", otherStage.isDirectory)
+            assertTrue("Non-hex sibling directory MUST NOT be deleted by htp", nonHexSibling.isDirectory)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor lock key stays stable across symlinked ancestors before and after parent mkdirs`() {
+        val dir = Files.createTempDirectory("linger-htp-symlink-lock").toFile()
+        try {
+            val splitApk = writeZip(File(dir, "split_sym.apk"), standardHexagonSplitEntries("0.3.0"))
+            val realRoot = File(dir, "realRoot").apply { mkdirs() }
+            val linkRoot = File(dir, "linkRoot")
+            Files.createSymbolicLink(linkRoot.toPath(), realRoot.toPath())
+
+            val freshParentViaLink = File(linkRoot, "freshparent")
+            val targetViaLink = File(freshParentViaLink, "htp")
+            val targetViaReal = File(File(realRoot, "freshparent"), "htp")
+            assertFalse(freshParentViaLink.exists())
+
+            val keyBeforeMkdirs = HexagonHtpRuntimeExtractor.stableLockKey(targetViaLink)
+            assertEquals(keyBeforeMkdirs, HexagonHtpRuntimeExtractor.stableLockKey(targetViaReal))
+            assertEquals(keyBeforeMkdirs, HexagonHtpRuntimeExtractor.stableLockKey(File(targetViaLink, ".")))
+
+            assertTrue(freshParentViaLink.mkdirs())
+            val keyAfterMkdirs = HexagonHtpRuntimeExtractor.stableLockKey(targetViaLink)
+            assertEquals("Lock key must remain identical before and after parent mkdirs()", keyBeforeMkdirs, keyAfterMkdirs)
+
+            // Deterministic 2-thread mutual-exclusion proof across symlinked ancestor before vs after mkdirs().
+            val freshParent2 = File(linkRoot, "freshparent2")
+            val target2 = File(freshParent2, "htp")
+            assertFalse(freshParent2.exists())
+
+            val lockAcquiredAndParentCreated = java.util.concurrent.CountDownLatch(1)
+            val releaseFirstThread = java.util.concurrent.CountDownLatch(1)
+            val secondThreadDone = java.util.concurrent.CountDownLatch(1)
+            val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+
+            val t1 = Thread {
+                runCatching {
+                    HexagonHtpRuntimeExtractor.withTargetLockForTests(target2) {
+                        assertTrue(freshParent2.mkdirs())
+                        lockAcquiredAndParentCreated.countDown()
+                        releaseFirstThread.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                }.onFailure { errors += it }
+            }
+            val t2 = Thread {
+                runCatching {
+                    assertTrue(lockAcquiredAndParentCreated.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, target2, "ver-1")
+                    secondThreadDone.countDown()
+                }.onFailure { errors += it }
+            }
+
+            t1.start()
+            t2.start()
+            assertTrue(lockAcquiredAndParentCreated.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertFalse(
+                "Thread 2 MUST block on the same canonical lock stripe even after parent mkdirs() under symlinked root",
+                secondThreadDone.await(150, java.util.concurrent.TimeUnit.MILLISECONDS),
+            )
+            releaseFirstThread.countDown()
+            t1.join(10_000L)
+            t2.join(10_000L)
+            assertTrue("Unexpected thread errors: $errors", errors.isEmpty())
+            assertEquals(0L, secondThreadDone.count)
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(target2, splitApk, "ver-1"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor normalizes dot operational targets across clear, validate, and extract`() {
+        val dir = Files.createTempDirectory("linger-htp-dot-target").toFile()
+        try {
+            val splitApkV1 = writeZip(File(dir, "split_v1.apk"), standardHexagonSplitEntries("0.3.0"))
+            val splitApkV2 = writeZip(File(dir, "split_v2.apk"), standardHexagonSplitEntries("0.3.1"))
+
+            // 1. clearExtractedCache(File(htp, ".")) after interrupted swap cleans .bak-* and .stage-* so cache does NOT resurrect.
+            val parent1 = File(dir, "case1").apply { mkdirs() }
+            val htp1 = File(parent1, "htp")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, htp1, "ver-1")
+            val bak1 = File(parent1, ".htp.bak-abcdef123456")
+            assertTrue(htp1.renameTo(bak1))
+            val stage1 = File(parent1, ".htp.stage-abcdef123456").apply {
+                mkdirs()
+                File(this, "libggml-htp-v73.so").writeBytes("PARTIAL".toByteArray())
+            }
+
+            HexagonHtpRuntimeExtractor.clearExtractedCache(File(htp1, "."))
+            assertFalse("clearExtractedCache(File(htp, \".\")) must clean .htp.bak-*", bak1.exists())
+            assertFalse("clearExtractedCache(File(htp, \".\")) must clean .htp.stage-*", stage1.exists())
+            assertFalse("Cleared cache MUST NOT resurrect via isExtractedCacheValid(htp)", HexagonHtpRuntimeExtractor.isExtractedCacheValid(htp1, splitApkV1, "ver-1"))
+            assertTrue(htp1.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().isEmpty())
+
+            // 2. isExtractedCacheValid(File(htp, ".")) and extractFromSplitApk(..., File(htp, ".")) operate on htp cleanly.
+            val parent2 = File(dir, "case2").apply { mkdirs() }
+            val htp2 = File(parent2, "htp")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, htp2, "ver-1")
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(htp2, splitApkV1, "ver-1"))
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(File(htp2, "."), splitApkV1, "ver-1"))
+
+            val refreshed = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV2, File(htp2, "."), "ver-2")
+            assertFalse(refreshed.skippedUpToDate)
+            assertTrue(File(htp2, "manifest.json").readText(StandardCharsets.UTF_8).contains("0.3.1"))
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(File(htp2, "."), splitApkV2, "ver-2"))
+            assertTrue(parent2.listFiles()?.none { it.name.contains(".bak-") || it.name.contains(".stage-") } == true)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor fails closed on unlistable parent, unsearchable backup, and unsearchable active target`() {
+        val dir = Files.createTempDirectory("linger-htp-uninspectable").toFile()
+        val sentinelBytes = "TRIPPED:perm\n".toByteArray(StandardCharsets.UTF_8)
+        val parent1 = File(dir, "caseParentNoRead").apply { mkdirs() }
+        val backup2 = File(dir, "caseBackupNoExec/.htp.bak-abcdef123456")
+        val active3 = File(dir, "caseActiveNoExec/htp")
+        try {
+            val splitApkV1 = writeZip(File(dir, "split_v1.apk"), standardHexagonSplitEntries("0.3.0"))
+            val splitApkV2 = writeZip(File(dir, "split_v2.apk"), standardHexagonSplitEntries("0.3.1"))
+
+            // 1. parentNoRead: parent unreadable (0300) with sentinel in .bak-* -> fail closed, backup intact; restore -> recovers cleanly.
+            val target1 = File(parent1, "htp")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, target1, "ver-1")
+            val bak1 = File(parent1, ".htp.bak-abcdef123456").apply {
+                mkdirs()
+                File(this, ".linger_htp_probe.sentinel").writeBytes(sentinelBytes)
+            }
+            assertTrue(parent1.setReadable(false, false))
+            assertFalse(HexagonHtpRuntimeExtractor.isExtractedCacheValid(target1, splitApkV1, "ver-1"))
+            val parentErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, target1, "ver-1")
+            }.exceptionOrNull()
+            assertTrue("Expected IllegalStateException on unlistable parent, got $parentErr", parentErr is IllegalStateException)
+            assertTrue(parent1.setReadable(true, true))
+            assertTrue("Backup must remain intact while parent was unlistable", bak1.isDirectory)
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(target1, splitApkV1, "ver-1"))
+            assertTrue(sentinelBytes.contentEquals(File(target1, ".linger_htp_probe.sentinel").readBytes()))
+            assertFalse(bak1.exists())
+
+            // 2. backupNoExec: backup unsearchable (0600) with sentinel in .bak-* -> fail closed, backup intact; restore -> recovers cleanly.
+            val parent2 = File(dir, "caseBackupNoExec").apply { mkdirs() }
+            val target2 = File(parent2, "htp")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, target2, "ver-1")
+            backup2.mkdirs()
+            File(backup2, ".linger_htp_probe.sentinel").writeBytes(sentinelBytes)
+            assertTrue(backup2.setExecutable(false, false))
+            assertFalse(HexagonHtpRuntimeExtractor.isExtractedCacheValid(target2, splitApkV1, "ver-1"))
+            val bakErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, target2, "ver-1")
+            }.exceptionOrNull()
+            assertTrue("Expected IllegalStateException on unsearchable backup, got $bakErr", bakErr is IllegalStateException)
+            assertTrue(backup2.setExecutable(true, true))
+            assertTrue("Backup must remain intact while unsearchable", backup2.isDirectory)
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(target2, splitApkV1, "ver-1"))
+            assertTrue(sentinelBytes.contentEquals(File(target2, ".linger_htp_probe.sentinel").readBytes()))
+            assertFalse(backup2.exists())
+
+            // 3. activeNoExec: active target unsearchable (0600) with sentinel -> fail closed without moving target aside!
+            val parent3 = File(dir, "caseActiveNoExec").apply { mkdirs() }
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV1, active3, "ver-1")
+            File(active3, ".linger_htp_probe.sentinel").writeBytes(sentinelBytes)
+            assertTrue(active3.setExecutable(false, false))
+            assertFalse(HexagonHtpRuntimeExtractor.isExtractedCacheValid(active3, splitApkV1, "ver-1"))
+            val activeErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApkV2, active3, "ver-2")
+            }.exceptionOrNull()
+            assertTrue("Expected IllegalStateException on unsearchable active target, got $activeErr", activeErr is IllegalStateException)
+            assertTrue(active3.setExecutable(true, true))
+            assertTrue("Active target must remain in place with exact sentinel", sentinelBytes.contentEquals(File(active3, ".linger_htp_probe.sentinel").readBytes()))
+            assertTrue(parent3.listFiles()?.none { it.name.contains(".bak-") || it.name.contains(".stage-") } == true)
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(active3, splitApkV1, "ver-1"))
+        } finally {
+            parent1.setReadable(true, true)
+            backup2.setExecutable(true, true)
+            active3.setExecutable(true, true)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor cleanly deletes 0500 read-only pre-swap and stale backups preventing resurrection`() {
+        val dir = Files.createTempDirectory("linger-htp-ro-backup-clean").toFile()
+        val sentinelBytes = "TRIPPED:ro\n".toByteArray(StandardCharsets.UTF_8)
+        val roTarget = File(dir, "caseRoPreSwap/htp")
+        val roBakA = File(dir, "caseClearRoA/.htp.bak-abcdef123456")
+        val roBakB = File(dir, "caseClearRoB/.htp.bak-fedcba654321")
+        try {
+            val splitApk = writeZip(File(dir, "split_ro.apk"), standardHexagonSplitEntries("0.3.0"))
+
+            // 1. Read-only (0500) active targetDir + sentinel in .bak-* -> extractFromSplitApk promotes sentinel and leaves 0 .bak-* siblings!
+            val parentRo = File(dir, "caseRoPreSwap").apply { mkdirs() }
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, roTarget, "ver-1")
+            val origSentinelBak = File(parentRo, ".htp.bak-001122334455").apply {
+                mkdirs()
+                File(this, ".linger_htp_probe.sentinel").writeBytes(sentinelBytes)
+            }
+            assertTrue(roTarget.setWritable(false, false))
+
+            val rebuilt = HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, roTarget, "ver-1")
+            assertFalse("Unmerged sentinel on read-only target must not skip extraction", rebuilt.skippedUpToDate)
+            assertTrue(sentinelBytes.contentEquals(File(roTarget, ".linger_htp_probe.sentinel").readBytes()))
+            assertFalse(origSentinelBak.exists())
+            assertTrue(
+                "0 .htp.bak-* or .htp.stage-* siblings must remain after read-only pre-swap",
+                parentRo.listFiles()?.none { it.name.contains(".bak-") || it.name.contains(".stage-") } == true,
+            )
+
+            // 2. clearExtractedCache(targetDir) and clearExtractedCache(File(targetDir, ".")) with active cache + 0500 valid backup + stage -> 0 residue & 0 resurrection!
+            for ((label, parentName, roBak, useDotTarget) in listOf(
+                Tuple4("direct", "caseClearRoA", roBakA, false),
+                Tuple4("dot", "caseClearRoB", roBakB, true),
+            )) {
+                val p = File(dir, parentName).apply { mkdirs() }
+                val active = File(p, "htp")
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, active, "ver-1")
+                // Create a valid 5-.so backup sibling and lock it 0500 (read-only).
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, roBak, "ver-1")
+                assertTrue(roBak.setWritable(false, false))
+                val stage = File(p, ".htp.stage-112233445566").apply {
+                    mkdirs()
+                    File(this, "libggml-htp-v73.so").writeBytes("STAGED".toByteArray())
+                }
+
+                val clearArg = if (useDotTarget) File(active, ".") else active
+                HexagonHtpRuntimeExtractor.clearExtractedCache(clearArg)
+
+                val activeSo = active.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty()
+                assertTrue("$label: activeSo must be 0, found $activeSo", activeSo.isEmpty())
+                assertFalse("$label: 0500 backup must be deleted", roBak.exists())
+                assertFalse("$label: stage sibling must be deleted", stage.exists())
+                assertFalse("$label: cleared cache must NOT resurrect", HexagonHtpRuntimeExtractor.isExtractedCacheValid(active, splitApk, "ver-1"))
+                assertTrue("$label: activeSo after validate must remain 0", active.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().isEmpty())
+            }
+        } finally {
+            roTarget.setWritable(true, true)
+            roBakA.setWritable(true, true)
+            roBakB.setWritable(true, true)
+            dir.deleteRecursively()
+        }
+    }
+
+    private data class Tuple4<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor classifies 0200 unreadable sentinel as UNINSPECTABLE across complete backups and active target`() {
+        val dir = Files.createTempDirectory("linger-htp-sentinel-0200").toFile()
+        val sentinelBytes = "TRIPPED:0200\n".toByteArray(StandardCharsets.UTF_8)
+        val lockedSentinels = mutableListOf<File>()
+        try {
+            val splitApk = writeZip(File(dir, "split_0200.apk"), standardHexagonSplitEntries("0.3.0"))
+
+            // Matrix: complete 5-.so backup with 0200 unreadable sentinel x (active missing | active empty) x (validateFirst true | false).
+            var idx = 0
+            for (activeEmpty in listOf(false, true)) {
+                for (validateFirst in listOf(true, false)) {
+                    idx += 1
+                    val p = File(dir, "matrix_$idx").apply { mkdirs() }
+                    val active = File(p, "htp")
+                    val bak = File(p, ".htp.bak-0123456789abcdef")
+
+                    // Populate complete valid 5-.so cache directly into backup with a 0200 unreadable sentinel.
+                    HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, active, "ver-1")
+                    val sentinelInActive = File(active, ".linger_htp_probe.sentinel").apply {
+                        writeBytes(sentinelBytes)
+                    }
+                    assertTrue(active.renameTo(bak))
+                    val sentinelInBak = File(bak, ".linger_htp_probe.sentinel")
+                    assertTrue(sentinelInBak.setReadable(false, false))
+                    lockedSentinels += sentinelInBak
+
+                    if (activeEmpty) {
+                        assertTrue(active.mkdirs())
+                    } else {
+                        assertFalse(active.exists())
+                    }
+
+                    if (validateFirst) {
+                        assertFalse(
+                            "case $idx: must fail closed on 0200 unreadable backup sentinel",
+                            HexagonHtpRuntimeExtractor.isExtractedCacheValid(active, splitApk, "ver-1"),
+                        )
+                        val err = runCatching {
+                            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, active, "ver-1")
+                        }.exceptionOrNull()
+                        assertTrue("case $idx: extractFromSplitApk must throw IllegalStateException, got $err", err is IllegalStateException)
+                    } else {
+                        val err = runCatching {
+                            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, active, "ver-1")
+                        }.exceptionOrNull()
+                        assertTrue("case $idx: direct extractFromSplitApk must throw IllegalStateException, got $err", err is IllegalStateException)
+                        assertFalse(
+                            "case $idx: subsequent isExtractedCacheValid must stay false",
+                            HexagonHtpRuntimeExtractor.isExtractedCacheValid(active, splitApk, "ver-1"),
+                        )
+                    }
+
+                    assertTrue("case $idx: backup must remain intact", bak.isDirectory)
+                    assertTrue("case $idx: active must have 0 .so files", active.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().isEmpty())
+                    assertTrue("case $idx: 0 discarded dirs", p.listFiles()?.none { it.name.contains(".discarded-") } == true)
+
+                    // Restore readable -> recovery succeeds cleanly with exact readable sentinel and backup cleaned.
+                    assertTrue(sentinelInBak.setReadable(true, true))
+                    assertTrue("case $idx: recovery must succeed once sentinel readable", HexagonHtpRuntimeExtractor.isExtractedCacheValid(active, splitApk, "ver-1"))
+                    assertTrue(sentinelBytes.contentEquals(sentinelInActive.readBytes()))
+                    assertFalse("case $idx: backup must be moved/cleaned after recovery", bak.exists())
+                }
+            }
+
+            // Active targetDir itself containing a 0200 unreadable sentinel -> fail closed; restore -> valid.
+            val pActive = File(dir, "active_0200").apply { mkdirs() }
+            val activeOnly = File(pActive, "htp")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, activeOnly, "ver-1")
+            val activeSentinel = File(activeOnly, ".linger_htp_probe.sentinel").apply {
+                writeBytes(sentinelBytes)
+            }
+            assertTrue(activeSentinel.setReadable(false, false))
+            lockedSentinels += activeSentinel
+
+            assertFalse(HexagonHtpRuntimeExtractor.isExtractedCacheValid(activeOnly, splitApk, "ver-1"))
+            val activeErr = runCatching {
+                HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, activeOnly, "ver-1")
+            }.exceptionOrNull()
+            assertTrue("Expected IllegalStateException on active 0200 sentinel, got $activeErr", activeErr is IllegalStateException)
+
+            assertTrue(activeSentinel.setReadable(true, true))
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(activeOnly, splitApk, "ver-1"))
+            assertTrue(sentinelBytes.contentEquals(activeSentinel.readBytes()))
+        } finally {
+            lockedSentinels.forEach { runCatching { it.setReadable(true, true) } }
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `HexagonHtpRuntimeExtractor re-probes sentinel before quarantining undeletable backups`() {
+        val dir = Files.createTempDirectory("linger-htp-quarantine-reprobe").toFile()
+        val sentinelBytes = "TRIPPED:uchg\n".toByteArray(StandardCharsets.UTF_8)
+        try {
+            val splitApk = writeZip(File(dir, "split_q.apk"), standardHexagonSplitEntries("0.3.0"))
+
+            // 1. Backup with PRESENT sentinel whose sentinel file fails to delete (simulating immutable uchg):
+            //    deletable .so files are unlinked, sentinel transfers to active target, backup is RETAINED (0 .discarded-*).
+            val p1 = File(dir, "casePresent").apply { mkdirs() }
+            val active1 = File(p1, "htp")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, active1, "ver-1")
+            val bak1 = File(p1, ".htp.bak-0123456789abcdef")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, bak1, "ver-1")
+            File(bak1, ".linger_htp_probe.sentinel").writeBytes(sentinelBytes)
+
+            HexagonHtpRuntimeExtractor.deleteOwnedDirOverrideForTests = { candidate ->
+                if (candidate.canonicalFile == bak1.canonicalFile) {
+                    // Simulate unlinking all non-sentinel children while immutable sentinel blocks directory removal.
+                    candidate.listFiles()?.forEach { child ->
+                        if (child.name != ".linger_htp_probe.sentinel") child.delete()
+                    }
+                    false
+                } else {
+                    candidate.deleteRecursively()
+                }
+            }
+
+            assertTrue(HexagonHtpRuntimeExtractor.isExtractedCacheValid(active1, splitApk, "ver-1"))
+            assertTrue("Active target must receive exact sentinel", sentinelBytes.contentEquals(File(active1, ".linger_htp_probe.sentinel").readBytes()))
+            assertTrue("Backup still holding PRESENT sentinel MUST be retained in place", bak1.isDirectory)
+            assertTrue("Backup must have 0 .so files left", bak1.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().isEmpty())
+            assertTrue("MUST NOT move PRESENT-sentinel backup to .discarded-*", p1.listFiles()?.none { it.name.contains(".discarded-") } == true)
+
+            // 2. Backup with ABSENT sentinel whose .so fails to delete IS quarantined to .discarded-* preventing resurrection.
+            val p2 = File(dir, "caseAbsent").apply { mkdirs() }
+            val active2 = File(p2, "htp")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, active2, "ver-1")
+            val bak2 = File(p2, ".htp.bak-fedcba9876543210")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, bak2, "ver-1")
+
+            HexagonHtpRuntimeExtractor.deleteOwnedDirOverrideForTests = { candidate ->
+                if (candidate.canonicalFile == bak2.canonicalFile) false else candidate.deleteRecursively()
+            }
+
+            HexagonHtpRuntimeExtractor.clearExtractedCache(active2)
+            assertFalse("ABSENT-sentinel undeletable backup MUST be quarantined out of .bak-*", bak2.exists())
+            assertEquals(1, p2.listFiles()?.count { it.name.startsWith(".htp.discarded-") } ?: 0)
+            assertFalse("Quarantined backup must never resurrect cleared cache", HexagonHtpRuntimeExtractor.isExtractedCacheValid(active2, splitApk, "ver-1"))
+            assertTrue(active2.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().isEmpty())
+        } finally {
+            HexagonHtpRuntimeExtractor.deleteOwnedDirOverrideForTests = null
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `clearExtractedCache serializes under the same canonical lock as extractFromSplitApk preventing partial runtime corruption`() {
+        val dir = Files.createTempDirectory("linger-htp-clear-lock").toFile()
+        try {
+            val splitApk = writeZip(File(dir, "split_lock.apk"), standardHexagonSplitEntries("0.3.0"))
+            val targetDir = File(dir, "cache/htp")
+            HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+
+            // Remove v75 so initial cache is stale (reproducing exact R1 interleaving setup).
+            assertTrue(File(targetDir, "libggml-htp-v75.so").delete())
+
+            val clearInsideList = java.util.concurrent.CountDownLatch(1)
+            val resumeClear = java.util.concurrent.CountDownLatch(1)
+            val extractFinished = java.util.concurrent.CountDownLatch(1)
+            val pausedDir = object : File(targetDir.path) {
+                override fun listFiles(): Array<File>? {
+                    val snapshot = super.listFiles()
+                    clearInsideList.countDown()
+                    resumeClear.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    return snapshot
+                }
+            }
+
+            val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+            val clearThread = Thread {
+                runCatching { HexagonHtpRuntimeExtractor.clearExtractedCache(pausedDir) }.onFailure { errors += it }
+            }
+            val extractThread = Thread {
+                runCatching {
+                    assertTrue(clearInsideList.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-1")
+                    extractFinished.countDown()
+                }.onFailure { errors += it }
+            }
+
+            clearThread.start()
+            extractThread.start()
+            assertTrue("clearExtractedCache must enter locked listing", clearInsideList.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertFalse(
+                "extractFromSplitApk MUST block while clearExtractedCache holds the canonical target lock",
+                extractFinished.await(150, java.util.concurrent.TimeUnit.MILLISECONDS),
+            )
+
+            resumeClear.countDown()
+            clearThread.join(10_000L)
+            extractThread.join(10_000L)
+            assertTrue("No concurrent thread exceptions expected: $errors", errors.isEmpty())
+            assertTrue("extractFromSplitApk must complete after clear releases lock", extractFinished.count == 0L)
+            assertTrue("Post-state must be a complete valid cache, never a partial subset", HexagonHtpRuntimeExtractor.isExtractedCacheValid(targetDir, splitApk, "ver-1"))
+            val soAfterPause = targetDir.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().map { it.name }.sorted()
+            assertEquals(HexagonHtpRuntimeExtractor.REQUIRED_SKEL_FILENAMES.sorted(), soAfterPause)
+
+            // Tight multi-round concurrent barrier stress: every round ends strictly atomic (all 5 .so valid OR 0 .so cleared).
+            repeat(15) { round ->
+                val barrier = java.util.concurrent.CyclicBarrier(2)
+                val roundErrors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+                val t1 = Thread {
+                    runCatching {
+                        barrier.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        HexagonHtpRuntimeExtractor.clearExtractedCache(targetDir)
+                    }.onFailure { roundErrors += it }
+                }
+                val t2 = Thread {
+                    runCatching {
+                        barrier.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        HexagonHtpRuntimeExtractor.extractFromSplitApk(splitApk, targetDir, "ver-race-$round")
+                    }.onFailure { roundErrors += it }
+                }
+                t1.start()
+                t2.start()
+                t1.join(10_000L)
+                t2.join(10_000L)
+                assertTrue("Round $round errors: $roundErrors", roundErrors.isEmpty())
+
+                val soNames = targetDir.listFiles()?.filter { it.name.endsWith(".so") }.orEmpty().map { it.name }.sorted()
+                val isEmptyCleared = soNames.isEmpty()
+                val isCompleteValid = soNames == HexagonHtpRuntimeExtractor.REQUIRED_SKEL_FILENAMES.sorted() &&
+                    HexagonHtpRuntimeExtractor.isExtractedCacheValid(targetDir, splitApk, "ver-race-$round")
+                assertTrue(
+                    "Round $round left non-atomic partial runtime files: $soNames",
+                    isEmptyCleared || isCompleteValid,
+                )
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

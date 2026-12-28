@@ -13,6 +13,7 @@ import {
   isAllowedUpdateFeedUrl,
   isRestrictedNetworkHost,
   isValidUpdateMirrorUrl,
+  isValidVersion,
   packageFor,
   packageUrl,
   releasePageUrl,
@@ -358,6 +359,37 @@ describe("update manifest", () => {
           size: 80,
         }),
       ).toThrow(ManifestError);
+    }
+  });
+
+  it("enforces strict SemVer 2.0 version syntax and rejects traversal or empty prerelease identifiers", () => {
+    const { privateKey, publicPem } = keys();
+    for (const valid of [
+      "0.16.1",
+      "2.0.0",
+      "2.0.0-rc.1",
+      "0.1.10-v2test.0",
+      "2.0.0-0a.1",
+      "1.2.3-alpha-1.beta.2",
+    ]) {
+      expect(isValidVersion(valid)).toBe(true);
+    }
+    for (const invalid of [
+      "2.0.0-rc..1",
+      "2.0.0-",
+      "2.0.0-rc.",
+      "2.0.0-.1",
+      "2.0.0+.1",
+      "2.0.0+build.1",
+      "01.0.0",
+      "2.0.0-01",
+    ]) {
+      expect(isValidVersion(invalid)).toBe(false);
+      const bad = { ...manifest, version: invalid };
+      const { bytes, signature } = signed(bad, privateKey);
+      expect(() => verifyManifest(bytes, signature, publicPem)).toThrow(
+        "Update manifest is invalid",
+      );
     }
   });
 });

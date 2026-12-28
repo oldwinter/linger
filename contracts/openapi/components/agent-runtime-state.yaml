@@ -1503,6 +1503,76 @@ components:
             allowed.
         goal_state:
           $ref: "#/components/schemas/GoalState"
+        mcp_diagnosis:
+          $ref: "#/components/schemas/AgentRuntimeMcpDiagnosis"
+    AgentRuntimeMcpFailureReason:
+      type: string
+      enum:
+        - start_failed
+        - timeout
+        - credentials_missing
+        - policy_blocked
+      x-enum-varnames:
+        [
+          AgentRuntimeMcpFailureReasonStartFailed,
+          AgentRuntimeMcpFailureReasonTimeout,
+          AgentRuntimeMcpFailureReasonCredentialsMissing,
+          AgentRuntimeMcpFailureReasonPolicyBlocked,
+        ]
+      description: Structured cause of a bound MCP server failure; never derived from prose matching.
+    AgentRuntimeMcpDiagnosisStatus:
+      type: string
+      enum: [degraded, healthy]
+      x-enum-varnames:
+        [
+          AgentRuntimeMcpDiagnosisStatusDegraded,
+          AgentRuntimeMcpDiagnosisStatusHealthy,
+        ]
+      description: degraded when one or more bound MCP servers failed; healthy clears prior stale diagnosis.
+    AgentRuntimeMcpServerDiagnosis:
+      type: object
+      additionalProperties: false
+      required: [server_id, display_name, reason, retryable]
+      description: Sanitized per-server MCP failure diagnosis without tokens, secrets, or local file paths.
+      properties:
+        server_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        reason:
+          $ref: "#/components/schemas/AgentRuntimeMcpFailureReason"
+        detail:
+          type: string
+          minLength: 1
+          maxLength: 240
+        retryable:
+          type: boolean
+    AgentRuntimeMcpDiagnosis:
+      type: object
+      additionalProperties: false
+      required: [status, retryable]
+      description: Bounded, sanitized MCP availability diagnosis scoped to the active Room and Agent.
+      properties:
+        status:
+          $ref: "#/components/schemas/AgentRuntimeMcpDiagnosisStatus"
+        servers:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/AgentRuntimeMcpServerDiagnosis"
+        retryable:
+          type: boolean
+        settings_route:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Safe relative Tenant settings route/anchor for inspecting this Agent's MCP configuration.
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
     AgentRuntimeExecutionFailure:
       type: object
       additionalProperties: false
@@ -1629,6 +1699,8 @@ components:
             Optional home-redacted executable path when the failing Runtime used an explicit custom override.
         executable_override_source:
           $ref: "./domain.yaml#/components/schemas/ExecutableOverrideSource"
+        mcp_diagnosis:
+          $ref: "#/components/schemas/AgentRuntimeMcpDiagnosis"
     AgentRuntimeStoppedStatusChangedEvent:
       type: object
       additionalProperties: false
@@ -1791,6 +1863,15 @@ components:
             $ref: "#/components/schemas/AgentRuntimeActivityContentBlock"
         progress:
           $ref: "#/components/schemas/AgentRuntimeActivityProgress"
+        tool_activity_kind:
+          type: string
+          description: >-
+            Optional bounded tool execution category (shell or python)
+            preserved across redacted delegated Task presentations without
+            exposing raw command strings, arguments, or secrets.
+          enum:
+            - shell
+            - python
     AgentRuntimeActivityUpdatedEvent:
       type: object
       additionalProperties: false

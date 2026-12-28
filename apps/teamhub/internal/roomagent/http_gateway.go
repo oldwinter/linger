@@ -350,14 +350,54 @@ func (g *HTTPGateway) ScanLocalSkills(ctx context.Context, command LocalSkillSca
 	}, nil
 }
 
+var agentManagementErrorCodePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,63}$`)
+
+func parseAgentManagementError(body []byte) (upperCode string, message string, hasCode bool) {
+	var envelope struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return "", "", false
+	}
+	rawCode := strings.TrimSpace(envelope.Error.Code)
+	message = strings.TrimSpace(envelope.Error.Message)
+	if rawCode == "" {
+		return "", message, false
+	}
+	if !agentManagementErrorCodePattern.MatchString(rawCode) {
+		return "LOCAL_SKILL_OPERATION_FAILED", "", true
+	}
+	return strings.ToUpper(rawCode), message, true
+}
+
 func localSkillGatewayError(status int, body []byte) error {
+	upperCode, _, hasCode := parseAgentManagementError(body)
+	switch upperCode {
+	case "LOCAL_COMPUTER_NOT_FOUND", "LOCAL_COMPUTER_OFFLINE":
+		return ErrLocalComputerNotFound
+	case "LOCAL_RUNTIME_UNAVAILABLE":
+		return ErrLocalRuntimeUnavailable
+	case "LOCAL_SKILL_CAPABILITY_UNAVAILABLE":
+		return ErrLocalSkillCapabilityUnavailable
+	}
 	switch status {
-	case http.StatusNotFound:
+	case http.StatusNotFound, http.StatusServiceUnavailable:
 		return ErrLocalComputerNotFound
 	case http.StatusConflict:
-		return ErrLocalSkillCapabilityUnavailable
-	case http.StatusServiceUnavailable:
-		return ErrLocalComputerNotFound
+		if !hasCode {
+			// Legacy Agent Service builds returned HTTP 409 without a structured
+			// error code when an outdated Daemon lacked local Skill support.
+			return ErrLocalSkillCapabilityUnavailable
+		}
+		return &LocalSkillGatewayError{Status: status, Code: upperCode}
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+		if hasCode {
+			return &LocalSkillGatewayError{Status: status, Code: upperCode}
+		}
+		return fmt.Errorf("AgentManagement returned status %d: %s", status, truncateUTF8(string(body), 2000))
 	default:
 		return fmt.Errorf("AgentManagement returned status %d: %s", status, truncateUTF8(string(body), 2000))
 	}
@@ -412,26 +452,20 @@ func (g *HTTPGateway) PackageLocalSkill(ctx context.Context, command LocalSkillP
 }
 
 func localSkillPackageGatewayError(status int, body []byte) error {
-	var envelope struct {
-		Error struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	_ = json.Unmarshal(body, &envelope)
-	code := envelope.Error.Code
-	message := envelope.Error.Message
+	upperCode, message, hasCode := parseAgentManagementError(body)
 	switch {
-	case code == "local_skill_capability_unavailable":
+	case upperCode == "LOCAL_SKILL_CAPABILITY_UNAVAILABLE":
 		return ErrLocalSkillCapabilityUnavailable
-	case code == "local_computer_not_found" || code == "local_computer_offline":
+	case upperCode == "LOCAL_RUNTIME_UNAVAILABLE":
+		return ErrLocalRuntimeUnavailable
+	case upperCode == "LOCAL_COMPUTER_NOT_FOUND" || upperCode == "LOCAL_COMPUTER_OFFLINE":
 		return ErrLocalComputerNotFound
-	case code == "LOCAL_SKILL_NOT_FOUND":
+	case upperCode == "LOCAL_SKILL_NOT_FOUND":
 		return ErrLocalSkillNotFound
-	case code == "LOCAL_SKILL_LIMIT_EXCEEDED" || status == http.StatusRequestEntityTooLarge:
+	case upperCode == "LOCAL_SKILL_LIMIT_EXCEEDED" || status == http.StatusRequestEntityTooLarge:
 		return ErrLocalSkillPackageTooLarge
-	case code != "" && (status == http.StatusBadRequest || status == http.StatusConflict):
-		return &LocalSkillPackageError{Status: status, Code: code, Message: message}
+	case hasCode && (status == http.StatusBadRequest || status == http.StatusConflict):
+		return &LocalSkillPackageError{Status: status, Code: upperCode, Message: message}
 	default:
 		return localSkillGatewayError(status, body)
 	}

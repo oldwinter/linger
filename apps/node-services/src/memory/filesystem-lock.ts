@@ -13,12 +13,30 @@ export class UnsafeDirectoryError extends Error {
   }
 }
 
-const ownership = new AsyncLocalStorage<{ error?: Error }>();
+interface LockOwnership {
+  error?: Error;
+  readonly directory?: string;
+  readonly canonicalDirectory?: string;
+}
+
+const ownership = new AsyncLocalStorage<LockOwnership>();
 
 /** Fence publication if a heartbeat discovers that another process owns the lock. */
 export function assertDirectoryLock(): void {
   const error = ownership.getStore()?.error;
   if (error) throw error;
+}
+
+/** Returns the active locked directory scope when running inside `withDirectoryLock`. */
+export function activeDirectoryLockScope():
+  | { readonly directory: string; readonly canonicalDirectory: string }
+  | undefined {
+  const store = ownership.getStore();
+  if (!store?.directory || !store.canonicalDirectory) return undefined;
+  return {
+    directory: store.directory,
+    canonicalDirectory: store.canonicalDirectory,
+  };
 }
 
 const operations = new Map<string, Promise<unknown>>();
@@ -176,7 +194,10 @@ export async function withDirectoryLock<T>(
         resolved,
         "A Wiki write directory cannot be a symbolic link",
       );
-      const state: { error?: Error } = {};
+      const state: LockOwnership = {
+        directory: resolved,
+        canonicalDirectory: canonical,
+      };
       const release = await lockfile.lock(canonical, {
         stale: 120_000,
         update: 10_000,

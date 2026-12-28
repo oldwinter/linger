@@ -32,8 +32,16 @@ type responsesRequest struct {
 	} `json:"text,omitempty"`
 }
 
-func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, boundary string) {
+type responsesAuthContext struct {
+	boundary      string
+	authenticated bool
+	keyVersion    uint64
+	storeEpoch    responseCacheEpoch
+}
+
+func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, authCtx responsesAuthContext) {
 	started := s.now()
+	boundary := authCtx.boundary
 	rawBody, err := readBoundedJSONObjectBodyWithDeadline(w, r, maxInferenceBodyBytes, s.clientReadTimeout)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -95,8 +103,6 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 
 	prevID := strings.TrimSpace(req.PreviousResponseID)
 	shouldStore := req.Store == nil || *req.Store
-	requestKeyVersion := s.currentKeyVersion()
-	startStoreGen := s.responsesStore.Generation()
 
 	// Validate input structure before waking any cold model.
 	var (
@@ -138,7 +144,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 
 	prepared, prepErr := s.prepareModel(upCtx, req.Model, sendKeepalive)
 	if prepErr != nil {
-		s.writePrepError(cw, protoOpenAIResponses, sseHeadersSent, prepErr, started, "responses", boundary, int64(len(rawBody)))
+		s.writePrepError(r.Context(), cw, protoOpenAIResponses, sseHeadersSent, prepErr, started, "responses", boundary, int64(len(rawBody)))
 		return
 	}
 	defer prepared.Release()
@@ -146,7 +152,27 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 
 	chainDepth := 1
 	if prevID != "" {
-		prevSnap, lookupErr := s.responsesStore.Lookup(prevID, requestKeyVersion, boundary, model.ID, s.now())
+		var (
+			prevSnap  responseCacheSnapshot
+			lookupErr error
+		)
+		if boundary != listenerBoundaryLocal && (s.isAirgapActive() || !s.isLANEffective()) {
+			lookupErr = errInvalidPreviousResponseID
+		} else {
+			_, curKeyVer := s.configAndKeyVersion()
+			if curKeyVer != authCtx.keyVersion {
+				lookupErr = errInvalidPreviousResponseID
+			} else {
+				prevSnap, lookupErr = s.responsesStore.Lookup(
+					prevID,
+					authCtx.keyVersion,
+					boundary,
+					authCtx.authenticated,
+					model.ID,
+					s.now(),
+				)
+			}
+		}
 		if lookupErr != nil {
 			code := "invalid_previous_response_id"
 			msg := "Invalid or expired previous_response_id."
@@ -242,11 +268,12 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		status := http.StatusBadGateway
 		code := "upstream_unavailable"
 		msg := "Local model backend is unreachable."
-		if headerTimedOut {
+		clientCancelled := isClientCancelled(r.Context(), cw)
+		if headerTimedOut || (!clientCancelled && isUpstreamTimeoutError(err)) {
 			status = http.StatusGatewayTimeout
 			code = "upstream_timeout"
 			msg = "Local model backend timed out waiting for response headers."
-		} else if errors.Is(err, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil {
+		} else if clientCancelled {
 			state = "cancelled"
 			status = 499
 		}
@@ -260,18 +287,26 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		s.recordRequestMetric(started, "responses", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, state)
 		return
 	}
-	defer resp.Body.Close()
-	stopOMLXAbort := armOMLXStreamAbort(upCtx, s.httpClient, model, resp)
-	defer stopOMLXAbort()
+	defer func() { _ = resp.Body.Close() }()
+	omlxAbort := newOMLXStreamAbort(upCtx, s.httpClient, model, resp)
+	defer omlxAbort.Disarm()
 
 	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, cancelUpstream)
 	defer idleReader.Stop()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errMsg, readErr := readUpstreamErrorMessage(resp.StatusCode, idleReader)
+		idleReader.Stop()
+		if readErr == nil {
+			omlxAbort.MarkCompleted()
+		}
+		if readErr != nil && !idleReader.TimedOut() && isClientCancelled(r.Context(), cw) {
+			s.recordRequestMetric(started, "responses", model.ID, boundary, 499, 0, 0, 0, int64(len(rawBody)), cw.written, "cancelled")
+			return
+		}
 		status := resp.StatusCode
 		code := "upstream_error"
-		if readErr != nil && idleReader.TimedOut() {
+		if readErr != nil && (idleReader.TimedOut() || isUpstreamTimeoutError(readErr)) {
 			status = http.StatusGatewayTimeout
 			code = "upstream_timeout"
 			errMsg = "Local model backend timed out while sending error details."
@@ -287,11 +322,16 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 
 	if !req.Stream {
 		respBytes, readErr := readBoundedUpstreamBody(idleReader, maxInferenceBodyBytes)
+		idleReader.Stop()
 		if readErr != nil {
+			if !idleReader.TimedOut() && isClientCancelled(r.Context(), cw) {
+				s.recordRequestMetric(started, "responses", model.ID, boundary, 499, 0, 0, 0, int64(len(rawBody)), cw.written, "cancelled")
+				return
+			}
 			status := http.StatusBadGateway
 			code := "upstream_read_failed"
 			msg := "Failed to read local model response."
-			if idleReader.TimedOut() {
+			if idleReader.TimedOut() || isUpstreamTimeoutError(readErr) {
 				status = http.StatusGatewayTimeout
 				code = "upstream_timeout"
 				msg = "Local model backend timed out while sending response."
@@ -303,6 +343,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 			s.recordRequestMetric(started, "responses", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 			return
 		}
+		omlxAbort.MarkCompleted()
 		trimmedResp := bytes.TrimSpace(respBytes)
 		if len(trimmedResp) == 0 || trimmedResp[0] != '{' {
 			writeProtocolError(cw, protoOpenAIResponses, http.StatusBadGateway, "api_error", "invalid_upstream_response", "Local model backend returned non-object JSON.")
@@ -352,9 +393,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 				if outputItems, _ := outObj["output"].([]map[string]any); len(outputItems) > 0 {
 					s.cacheCompletedResponse(
 						respID,
-						requestKeyVersion,
-						startStoreGen,
-						boundary,
+						authCtx,
 						model.ID,
 						messages,
 						outputItems,
@@ -375,10 +414,9 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 		cw.Header().Set("X-Accel-Buffering", "no")
 		cw.WriteHeader(http.StatusOK)
 	}
-	s.streamResponsesFromChatSSE(upCtx, r.Context(), idleReader, cw, model.ID, started, boundary, int64(len(rawBody)), responsesStreamCacheCtx{
+	s.streamResponsesFromChatSSE(upCtx, r.Context(), idleReader, omlxAbort, cw, model.ID, started, boundary, int64(len(rawBody)), responsesStreamCacheCtx{
 		shouldStore:        shouldStore,
-		keyVersion:         requestKeyVersion,
-		storeGen:           startStoreGen,
+		authCtx:            authCtx,
 		previousResponseID: prevID,
 		baseMessages:       messages,
 		hasImages:          hasImages,
@@ -388,8 +426,7 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 
 type responsesStreamCacheCtx struct {
 	shouldStore        bool
-	keyVersion         uint64
-	storeGen           uint64
+	authCtx            responsesAuthContext
 	previousResponseID string
 	baseMessages       []map[string]any
 	hasImages          bool
@@ -465,30 +502,44 @@ func appendResponsesOutputMessages(base []map[string]any, output []map[string]an
 
 func (s *Service) cacheCompletedResponse(
 	respID string,
-	requestKeyVersion uint64,
-	startStoreGen uint64,
-	boundary string,
+	authCtx responsesAuthContext,
 	canonicalModelID string,
 	baseMessages []map[string]any,
 	outputItems []map[string]any,
 	hasImages bool,
 	chainDepth int,
 ) {
-	// Re-verify key version, airgap policy, cache generation, and model
-	// exposure immediately before inserting so concurrent key rotations,
-	// Airgap activations, Stop/Close clears, or model hiding never repopulate
-	// stale state into a freshly cleared cache.
-	if s.currentKeyVersion() != requestKeyVersion {
+	// Re-verify key version, auth policy, boundary/airgap policy, cache epoch,
+	// and model exposure immediately before inserting so concurrent key
+	// rotations, auth-mode changes, LAN revocations, Airgap activations,
+	// Stop/Close clears, or model hiding never repopulate stale state.
+	// Localhost ("local") offline continuations remain allowed while Airgap is active.
+	cfgNow, keyVerNow := s.configAndKeyVersion()
+	if keyVerNow != authCtx.keyVersion {
 		return
 	}
-	if s.isAirgapActive() {
+	if !authCtx.authenticated && (authCtx.boundary != listenerBoundaryLocal || cfgNow.EffectiveAuthRequired()) {
 		return
 	}
-	if !s.Config().IsModelExposed(canonicalModelID) {
+	if authCtx.boundary != listenerBoundaryLocal && (s.isAirgapActive() || !s.isLANEffective()) {
+		return
+	}
+	if !cfgNow.IsModelExposed(canonicalModelID) {
 		return
 	}
 	fullHistory := appendResponsesOutputMessages(baseMessages, outputItems)
-	s.responsesStore.PutIfGen(startStoreGen, respID, requestKeyVersion, boundary, canonicalModelID, fullHistory, hasImages, chainDepth, s.now())
+	s.responsesStore.PutIfEpoch(
+		authCtx.storeEpoch,
+		respID,
+		authCtx.keyVersion,
+		authCtx.boundary,
+		authCtx.authenticated,
+		canonicalModelID,
+		fullHistory,
+		hasImages,
+		chainDepth,
+		s.now(),
+	)
 }
 
 func convertResponsesInputToMessages(instructions string, rawInput json.RawMessage) ([]map[string]any, bool, error) {
@@ -932,6 +983,7 @@ func (s *Service) streamResponsesFromChatSSE(
 	upCtx context.Context,
 	clientCtx context.Context,
 	idleReader *idleTimeoutReader,
+	omlxAbort *omlxStreamAbort,
 	cw *countingResponseWriter,
 	modelID string,
 	started time.Time,
@@ -1352,6 +1404,10 @@ func (s *Service) streamResponsesFromChatSSE(
 		}
 		return nil
 	})
+	idleReader.Stop()
+	if streamErr == nil {
+		omlxAbort.MarkCompleted()
+	}
 
 	usageObj := map[string]any{
 		"input_tokens":  promptTok,
@@ -1389,10 +1445,11 @@ func (s *Service) streamResponsesFromChatSSE(
 		state := "failed"
 		status := http.StatusBadGateway
 		errMsg := streamErr.Error()
-		if idleReader.TimedOut() {
+		clientCancelled := isClientCancelled(clientCtx, cw)
+		if idleReader.TimedOut() || (!clientCancelled && isUpstreamTimeoutError(streamErr)) {
 			status = http.StatusGatewayTimeout
 			errMsg = "Local model stream timed out waiting for data."
-		} else if errors.Is(streamErr, context.Canceled) || clientCtx.Err() != nil || cw.writeErr != nil {
+		} else if clientCancelled {
 			state = "cancelled"
 			status = 499
 		}
@@ -1497,9 +1554,7 @@ func (s *Service) streamResponsesFromChatSSE(
 	} else if cacheCtx.shouldStore && !isLengthTrunc {
 		s.cacheCompletedResponse(
 			respID,
-			cacheCtx.keyVersion,
-			cacheCtx.storeGen,
-			boundary,
+			cacheCtx.authCtx,
 			modelID,
 			cacheCtx.baseMessages,
 			finalOutput,

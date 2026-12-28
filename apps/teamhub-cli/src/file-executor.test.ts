@@ -492,6 +492,61 @@ describe("independent CLI local files", () => {
     });
   });
 
+  it("emits confirmation_pending and forwards action/source headers on 202 skill publish", async () => {
+    const f = await fixture();
+    const skillDir = path.join(f.cwd, "install-skill");
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(
+      path.join(skillDir, "SKILL.md"),
+      "---\nname: install-skill\ndescription: Skill needing approval\nallowed-tools: Read Bash\n---\n\nHello.\n",
+    );
+    f.fetcher.mockResolvedValueOnce(
+      Response.json(
+        {
+          status: "confirmation_pending",
+          action: "install",
+          skill_name: "install-skill",
+          source: "https://github.com/acme/skills/install-skill",
+          allowed_tools: ["Read", "Bash"],
+          allowed_tools_status: "elevated",
+          interaction_id: "decision_skill_42",
+          room_id: "room_1",
+          message_id: "msg_1",
+          replayed: false,
+        },
+        { status: 202 },
+      ),
+    );
+    const emit = vi.fn<(result: Record<string, unknown>) => Promise<void>>(
+      async () => {},
+    );
+    await executeFileCommand(
+      {
+        route: "skill/publish",
+        body: {
+          folder_path: skillDir,
+          action: "install",
+          source: "https://github.com/acme/skills/install-skill",
+        },
+      },
+      f.client,
+      emit,
+    );
+    const [, requestInit] = f.fetcher.mock.calls[0]!;
+    const headers = new Headers(requestInit?.headers);
+    expect(headers.get("x-skill-action")).toBe("install");
+    expect(headers.get("x-skill-source")).toBe(
+      "https://github.com/acme/skills/install-skill",
+    );
+    expect(emit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: "confirmation_pending",
+        interaction_id: "decision_skill_42",
+        allowed_tools_status: "elevated",
+      }),
+    );
+  });
+
   it("stores working-copy metadata under stateRoot without creating .teamhub in the output directory", async () => {
     const f = await fixture();
     const stateRoot = path.join(f.cwd, "state-root", "nested");

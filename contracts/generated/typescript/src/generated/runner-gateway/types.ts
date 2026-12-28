@@ -125,7 +125,8 @@ export type ServiceFeature =
   | "model_response_truncation"
   | "system_telemetry_pinned_source"
   | "runtime_catalog_diagnostic_codes"
-  | "runtime_diagnostics_pending";
+  | "runtime_diagnostics_pending"
+  | "mcp_diagnosis";
 export type JsonValue =
   | null
   | boolean
@@ -2089,6 +2090,7 @@ export type RunEvent =
   | {
       type: "status.changed";
       status: "working";
+      mcp_diagnosis?: McpDiagnosisSummary;
     }
   | {
       type: "status.changed";
@@ -2272,6 +2274,11 @@ export type RunEvent =
       type: "run.failed";
       message: string;
     };
+export type McpFailureReason =
+  | "start_failed"
+  | "timeout"
+  | "credentials_missing"
+  | "policy_blocked";
 export type OperationInputAck = OperationIdentity & {
   type: "operation.input_result";
   seq: PositiveInteger;
@@ -5889,6 +5896,265 @@ export interface ModelInvoked {
   reason?: string;
   duration_ms: NonNegativeInteger;
   kind: "model_invoke";
+}
+export interface McpDiagnosisSummary {
+  status: "degraded" | "healthy";
+  /**
+   * @maxItems 20
+   */
+  servers?:
+    | []
+    | [McpServerDiagnosis]
+    | [McpServerDiagnosis, McpServerDiagnosis]
+    | [McpServerDiagnosis, McpServerDiagnosis, McpServerDiagnosis]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ]
+    | [
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+        McpServerDiagnosis,
+      ];
+  retryable: boolean;
+  settings_route?: string;
+  agent_actor_id?: string;
+}
+export interface McpServerDiagnosis {
+  server_id: string;
+  display_name: string;
+  reason: McpFailureReason;
+  detail?: string;
+  retryable: boolean;
 }
 export interface RunPlanStep {
   content: string;

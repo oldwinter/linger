@@ -666,8 +666,10 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			// No Operation runs on a Runtime that is not installed or too old,
 			// so its rediscovery waits neither for the full cadence nor for
 			// active Operations to finish.
+			var changedTypes []string
 			if err == nil && isTick {
 				if changed := changedInstallations(ctx, next.Diagnostics, activeDiscovery, termCache); len(changed) > 0 {
+					changedTypes = changed
 					for _, kind := range changed {
 						backoff.reset(kind)
 						delete(lastReadyVerifiedAt, kind)
@@ -687,6 +689,38 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						antigravityFresh = markAntigravityObservationFresh(antigravityFresh, found.Diagnostics, next.Diagnostics, changed)
 						recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, next.Diagnostics, changed, transientFailures, doneNow)
 						refreshObservedCredentialsFor(prevCredFingerprints, next.Diagnostics, activeDiscovery, changed)
+					}
+				}
+			}
+			// A Runtime whose protocol handshake timed out never became
+			// protocol-verified, so auth-only ticks skip it. Rediscover it on
+			// the first idle tick once its backoff expires instead of locking
+			// it out until FullRefreshEveryTicks.
+			if err == nil && isTick && fullAllowed {
+				skipTypes := slices.Concat(urgentFullTypes, changedTypes)
+				if timedOut := dueTimedOutProtocolRuntimes(next.Diagnostics, activeDiscovery, backoff, skipTypes, time.Now()); len(timedOut) > 0 && (options.RuntimeBusy == nil || !options.RuntimeBusy()) {
+					targeted := activeDiscovery
+					targeted.Runtimes = timedOut
+					if slices.Contains(timedOut, "antigravity") {
+						sampledAntigravityFP = localworkspace.AntigravityAuthFingerprint(activeDiscovery.Environment)
+					}
+					retryStarted := time.Now()
+					var found DiscoveryResult
+					if found, err = discover(ctx, targeted, false); err == nil {
+						doneNow := time.Now()
+						updateBackoffForDiagnosticsWithLKG(backoff, current, published, found.Diagnostics, timedOut, envChanged, retryStarted, doneNow, options.RefreshInterval, stabilityWindow, options.CatalogLKGCache != nil)
+						catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, found.Diagnostics, timedOut, retryStarted, catalogReconciled)
+						if slices.Contains(timedOut, "antigravity") && findRuntimeDiagnostic(found.Diagnostics, "antigravity") != nil {
+							antigravityProbed = true
+							antigravityConclusive = antigravityResultConclusive(found)
+						}
+						next = withRuntimeDiagnostics(next, found.Diagnostics, timedOut)
+						if options.CatalogLKGCache != nil && slices.Contains(timedOut, "antigravity") {
+							next = reconcileMonitorAntigravityLKG(current, next, activeDiscovery.Environment, options.CatalogLKGCache)
+						}
+						antigravityFresh = markAntigravityObservationFresh(antigravityFresh, found.Diagnostics, next.Diagnostics, timedOut)
+						recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, found.Diagnostics, next.Diagnostics, timedOut, transientFailures, doneNow)
+						refreshObservedCredentialsFor(prevCredFingerprints, next.Diagnostics, activeDiscovery, timedOut)
 					}
 				}
 			}
@@ -1622,6 +1656,36 @@ func refreshAuthenticationProbe(ctx context.Context, diagnostic RuntimeDiagnosti
 	}
 	defer release()
 	return probeRuntimeAuthentication(probe, diagnostic.Type, diagnostic.ExecutablePath, prepared, budget, probeOpts)
+}
+
+// dueTimedOutProtocolRuntimes returns Runtimes currently in error due to a
+// protocol handshake timeout (not a protocol-verified auth probe failure)
+// whose backoff window has expired and which have not already been probed in
+// this tick.
+func dueTimedOutProtocolRuntimes(
+	diagnostics []RuntimeDiagnostic,
+	options DiscoveryOptions,
+	backoff *runtimeProbeBackoff,
+	skipTypes []string,
+	now time.Time,
+) []string {
+	var due []string
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Status != "error" || !diagnostic.authProbeTimedOut || diagnostic.authProbeFailed {
+			continue
+		}
+		if slices.Contains(skipTypes, diagnostic.Type) {
+			continue
+		}
+		if len(options.Runtimes) > 0 && !slices.Contains(options.Runtimes, diagnostic.Type) {
+			continue
+		}
+		if backoff.shouldSkip(diagnostic.Type, now) {
+			continue
+		}
+		due = append(due, diagnostic.Type)
+	}
+	return due
 }
 
 // changedInstallations names the Runtimes discovery found not installed or

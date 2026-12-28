@@ -30,7 +30,7 @@ export const desktopRollbackMessages = defineMessages("desktopRollback", {
   unavailableVersion: "Cannot roll back to {version} right now.",
   unknownFailure: "Could not complete the rollback.",
   unsafeVersion:
-    "Database changes prevent automatic rollback to {version}. Keep the current version or restore from an external backup.",
+    "Automatic rollback to {version} is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
   updateBusyVersion:
     "Wait until the active update completes or is canceled before rolling back to {version}.",
 });

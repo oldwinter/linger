@@ -47,6 +47,12 @@ interface SpawnAllowance {
 // Per-function exemptions for mixed-platform files that still guard their
 // Windows background spawns in the same file.
 const allowedUnguardedCalls: Readonly<Record<string, SpawnAllowance>> = {
+  "apps/desktop/src/main/herdr-core/worktree-service.ts:spawnDetachedWindowsExe":
+    {
+      count: 1,
+      reason:
+        "Launches visible detached Windows GUI editor (Code.exe / Cursor.exe) without SW_HIDE",
+    },
   "apps/desktop/src/main/updater.ts:#runSetup": {
     count: 1,
     reason: "Launches visible NSIS GUI installer (/update /relaunch)",

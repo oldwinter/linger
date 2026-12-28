@@ -235,8 +235,9 @@ func (l *Library) ensureRemoteKit(ctx context.Context, selector string) error {
 		if prior != nil {
 			l.mu.Lock()
 			delete(l.remote, selector)
-			l.cancelPrefixWarmupLocked(selector)
+			_, cancels := l.cancelPrefixWarmupLocked(selector)
 			l.mu.Unlock()
+			invokeCancelFuncs(cancels)
 			prior.spec.kit.Close()
 			l.runtimeChanged()
 		}
@@ -261,8 +262,9 @@ func (l *Library) ensureRemoteKit(ctx context.Context, selector string) error {
 		if prior != nil {
 			l.mu.Lock()
 			delete(l.remote, selector)
-			l.cancelPrefixWarmupLocked(selector)
+			_, cancels := l.cancelPrefixWarmupLocked(selector)
 			l.mu.Unlock()
+			invokeCancelFuncs(cancels)
 			if prior.spec.kit != c {
 				prior.spec.kit.Close()
 			}

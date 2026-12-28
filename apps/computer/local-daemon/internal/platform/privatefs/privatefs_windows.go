@@ -6,12 +6,70 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+)
+
+const (
+	shareReadWrite = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE
+
+	// shareAccessRights is the set of Win32 access bits that cause
+	// ntoskrnl!IoCheckShareAccess to enforce dwShareMode on an open handle.
+	// Handles opened with only metadata/security rights (FILE_READ_ATTRIBUTES,
+	// READ_CONTROL, WRITE_DAC, SYNCHRONIZE) bypass IoCheckShareAccess, so
+	// omitting FILE_SHARE_DELETE alone does not block rename or delete.
+	shareAccessRights = windows.FILE_READ_DATA |
+		windows.FILE_WRITE_DATA |
+		windows.FILE_APPEND_DATA |
+		windows.FILE_EXECUTE |
+		windows.DELETE |
+		windows.GENERIC_READ |
+		windows.GENERIC_WRITE |
+		windows.GENERIC_EXECUTE |
+		windows.GENERIC_ALL
+)
+
+// createPinnedHandle opens name with shareMode (omitting FILE_SHARE_DELETE)
+// while ensuring dwDesiredAccess engages NTFS IoCheckShareAccess. When access
+// only asks for metadata/security rights, it first tries
+// FILE_LIST_DIRECTORY/FILE_READ_DATA (0x0001), falls back to
+// FILE_TRAVERSE/FILE_EXECUTE (0x0020) on ERROR_ACCESS_DENIED (still enforced by
+// IoCheckShareAccess on traverse-only ancestors), and falls back to access
+// alone only if both are denied (e.g. locked-down ancestors or repairing a
+// DACL that stripped owner read access).
+func createPinnedHandle(name *uint16, access, shareMode, disposition uint32, sa *windows.SecurityAttributes, flags uint32) (windows.Handle, error) {
+	if access&shareAccessRights != 0 {
+		return createPinnedFileFn(name, access, shareMode, sa, disposition, flags, 0)
+	}
+	handle, err := createPinnedFileFn(name, access|windows.FILE_LIST_DIRECTORY, shareMode, sa, disposition, flags, 0)
+	if err == nil || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return handle, err
+	}
+	handle, err = createPinnedFileFn(name, access|windows.FILE_TRAVERSE, shareMode, sa, disposition, flags, 0)
+	if err == nil || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return handle, err
+	}
+	return createPinnedFileFn(name, access, shareMode, sa, disposition, flags, 0)
+}
+
+var (
+	createPinnedFileFn = windows.CreateFile
+	openReadHandle     = openReadFileHandle
+	openProtectHandle  = openHandle
+	validateFileHandle = validateHandle
+	openReadRetryDelay = []time.Duration{
+		5 * time.Millisecond,
+		10 * time.Millisecond,
+		20 * time.Millisecond,
+		40 * time.Millisecond,
+		80 * time.Millisecond,
+	}
 )
 
 func CurrentSID() (*windows.SID, error) {
@@ -103,7 +161,7 @@ func pinParents(path string) (func(), error) {
 			closeAll()
 			return nil, err
 		}
-		handle, err := windows.CreateFile(name, windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		handle, err := createPinnedHandle(name, windows.FILE_READ_ATTRIBUTES, shareReadWrite, windows.OPEN_EXISTING, nil, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT)
 		if err != nil {
 			closeAll()
 			return nil, &os.PathError{Op: "open private ancestor", Path: paths[i], Err: err}
@@ -122,7 +180,7 @@ func pinParents(path string) (func(), error) {
 	return closeAll, nil
 }
 
-func openHandle(path string, access, disposition uint32, sa *windows.SecurityAttributes) (*os.File, error) {
+func openHandleWithShare(path string, access, shareMode, disposition uint32, sa *windows.SecurityAttributes) (*os.File, error) {
 	closeParents, err := pinParents(path)
 	if err != nil {
 		return nil, err
@@ -136,11 +194,34 @@ func openHandle(path string, access, disposition uint32, sa *windows.SecurityAtt
 	if err != nil {
 		return nil, err
 	}
-	handle, err := windows.CreateFile(name, access|windows.READ_CONTROL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, sa, disposition, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	const openFlags = windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.FILE_FLAG_BACKUP_SEMANTICS
+	var handle windows.Handle
+	if shareMode&windows.FILE_SHARE_DELETE == 0 {
+		handle, err = createPinnedHandle(name, access|windows.READ_CONTROL, shareMode, disposition, sa, openFlags)
+	} else {
+		handle, err = windows.CreateFile(name, access|windows.READ_CONTROL, shareMode, sa, disposition, openFlags, 0)
+	}
 	if err != nil {
 		return nil, &os.PathError{Op: "open private path", Path: path, Err: err}
 	}
 	return os.NewFile(uintptr(handle), path), nil
+}
+
+// openHandle opens a private directory, DACL-mutation target, or write/staging
+// file without FILE_SHARE_DELETE so it remains pinned against concurrent rename
+// or unlink while open.
+func openHandle(path string, access, disposition uint32, sa *windows.SecurityAttributes) (*os.File, error) {
+	return openHandleWithShare(path, access, shareReadWrite, disposition, sa)
+}
+
+// openReadFileHandle opens an existing regular file for read-only inspection or
+// reading with FILE_SHARE_DELETE under pinned non-delete-shared ancestor
+// directories so concurrent POSIX atomic replacements (FileRenameInfoEx) can
+// unlink and replace the directory entry without failing with
+// ERROR_ACCESS_DENIED while readers hold open handles. Write and DACL-mutation
+// callers must use openHandle (without FILE_SHARE_DELETE).
+func openReadFileHandle(path string, access, disposition uint32, sa *windows.SecurityAttributes) (*os.File, error) {
+	return openHandleWithShare(path, access, shareAll, disposition, sa)
 }
 
 func validateHandle(file *os.File, kind string, ownerOnly bool) error {
@@ -153,8 +234,16 @@ func validateHandle(file *os.File, kind string, ownerOnly bool) error {
 		return errors.New("private path is a reparse point")
 	}
 	directory := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
-	if (kind == "directory") != directory || (!directory && info.NumberOfLinks != 1) {
+	if (kind == "directory") != directory {
 		return errors.New("private path type or link count is unsafe")
+	}
+	if !directory {
+		if info.NumberOfLinks == 0 {
+			return errUnlinkedRegularFile
+		}
+		if info.NumberOfLinks != 1 {
+			return errors.New("private path type or link count is unsafe")
+		}
 	}
 	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
@@ -239,9 +328,53 @@ func validateDescriptor(sd *windows.SECURITY_DESCRIPTOR, ownerOnly bool) error {
 	return nil
 }
 
+func openValidatedFileHandle(path string, access uint32, ownerOnly bool) (*os.File, error) {
+	sharingAttempts := 0
+	unlinkedAttempts := 0
+	for {
+		file, err := openReadHandle(path, access, windows.OPEN_EXISTING, nil)
+		if err != nil {
+			if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+				return nil, err
+			}
+			if sharingAttempts >= len(openReadRetryDelay) {
+				return nil, err
+			}
+			time.Sleep(openReadRetryDelay[sharingAttempts])
+			sharingAttempts++
+			continue
+		}
+		err = validateFileHandle(file, "file", ownerOnly)
+		if err == nil {
+			return file, nil
+		}
+		_ = file.Close()
+		if !errors.Is(err, errUnlinkedRegularFile) {
+			return nil, err
+		}
+		if unlinkedAttempts >= len(unlinkedOpenRetryDelays) {
+			if _, lstatErr := os.Lstat(path); errors.Is(lstatErr, fs.ErrNotExist) {
+				return nil, lstatErr
+			}
+			return nil, &os.PathError{Op: "open private path", Path: path, Err: errPrivateFileReplaced}
+		}
+		waitUnlinkedRetry(unlinkedOpenRetryDelays[unlinkedAttempts], time.Sleep)
+		unlinkedAttempts++
+	}
+}
+
+// CheckPath validates that path refers to a safe directory or single regular
+// file owned by the current user without following a reparse point.
 func CheckPath(path, kind string, ownerOnly bool) error {
 	if kind != "file" && kind != "directory" {
 		return errors.New("invalid private path kind")
+	}
+	if kind == "file" {
+		file, err := openValidatedFileHandle(path, windows.FILE_READ_ATTRIBUTES, ownerOnly)
+		if err != nil {
+			return err
+		}
+		return file.Close()
 	}
 	file, err := openHandle(path, windows.FILE_READ_ATTRIBUTES, windows.OPEN_EXISTING, nil)
 	if err != nil {
@@ -253,19 +386,19 @@ func CheckPath(path, kind string, ownerOnly bool) error {
 
 // CheckFile validates the identity and ACL of an already opened object.
 func CheckFile(file *os.File, kind string, ownerOnly bool) error {
-	return validateHandle(file, kind, ownerOnly)
+	err := validateHandle(file, kind, ownerOnly)
+	if errors.Is(err, errUnlinkedRegularFile) {
+		return fs.ErrNotExist
+	}
+	return err
 }
 
+// OpenRead opens an existing regular file owned by the current user without
+// following a reparse point, retrying briefly when concurrent atomic
+// replacements or antivirus scans hold a transient lock or unlink the old
+// directory entry during validation.
 func OpenRead(path string, ownerOnly bool) (*os.File, error) {
-	file, err := openHandle(path, windows.GENERIC_READ, windows.OPEN_EXISTING, nil)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateHandle(file, "file", ownerOnly); err != nil {
-		file.Close()
-		return nil, err
-	}
-	return file, nil
+	return openValidatedFileHandle(path, windows.GENERIC_READ, ownerOnly)
 }
 
 // hasProtectedOwnerOnlyDACL reports whether the object already carries a
@@ -488,15 +621,38 @@ func ProtectDirectory(path string) error {
 // protected owner-only DACL. Reparse points, directories, hard-linked files,
 // and files owned by another user are refused without modification.
 func ProtectFile(path string) error {
-	file, err := openHandle(path, windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC, windows.OPEN_EXISTING, nil)
-	if err != nil {
-		return err
+	for attempt := 0; ; attempt++ {
+		file, err := openProtectHandle(path, windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC, windows.OPEN_EXISTING, nil)
+		if err != nil {
+			return err
+		}
+		err = protectOpenedWindowsFile(file)
+		_ = file.Close()
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, errUnlinkedRegularFile) {
+			return err
+		}
+		if attempt >= len(unlinkedOpenRetryDelays) {
+			if _, lstatErr := os.Lstat(path); errors.Is(lstatErr, fs.ErrNotExist) {
+				return lstatErr
+			}
+			return &os.PathError{Op: "protect private file", Path: path, Err: errPrivateFileReplaced}
+		}
+		waitUnlinkedRetry(unlinkedOpenRetryDelays[attempt], time.Sleep)
 	}
-	defer file.Close()
-	if validateHandle(file, "file", true) == nil && hasProtectedOwnerOnlyDACL(windows.Handle(file.Fd())) {
-		return nil
-	}
+}
+
+func protectOpenedWindowsFile(file *os.File) error {
 	handle := windows.Handle(file.Fd())
+	if err := validateHandle(file, "file", true); err == nil {
+		if hasProtectedOwnerOnlyDACL(handle) {
+			return nil
+		}
+	} else if errors.Is(err, errUnlinkedRegularFile) {
+		return errUnlinkedRegularFile
+	}
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
 		return err
@@ -504,7 +660,13 @@ func ProtectFile(path string) error {
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return errors.New("private path is a reparse point")
 	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || info.NumberOfLinks != 1 {
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		return errors.New("private path type or link count is unsafe")
+	}
+	if info.NumberOfLinks == 0 {
+		return errUnlinkedRegularFile
+	}
+	if info.NumberOfLinks != 1 {
 		return errors.New("private path type or link count is unsafe")
 	}
 	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)

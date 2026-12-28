@@ -4,12 +4,13 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
-    <title>LingerX Dictation</title>
+    <title data-t="pageTitle">LingerX Dictation</title>
     <style>
       :root {
         --bg: rgba(250, 249, 246, 0.96);
+        --surface-subtle: rgba(20, 22, 26, 0.05);
         --border: rgba(20, 22, 26, 0.12);
         --text: #16181d;
         --muted: #5a606c;
@@ -17,11 +18,14 @@
         --cloud-bg: rgba(217, 119, 6, 0.14);
         --cloud-text: #b45309;
         --danger: #b91c1c;
-        --shadow: 0 10px 28px rgba(15, 23, 42, 0.18);
+        --btn-hover: rgba(20, 22, 26, 0.06);
+        --focus-ring: rgba(31, 122, 76, 0.55);
+        --shadow: 0 8px 22px rgba(15, 23, 42, 0.16);
       }
       @media (prefers-color-scheme: dark) {
         :root {
           --bg: rgba(15, 17, 21, 0.96);
+          --surface-subtle: rgba(255, 255, 255, 0.06);
           --border: rgba(255, 255, 255, 0.12);
           --text: #f3f4f6;
           --muted: #9ca3af;
@@ -29,7 +33,9 @@
           --cloud-bg: rgba(245, 158, 11, 0.18);
           --cloud-text: #fbbf24;
           --danger: #f87171;
-          --shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+          --btn-hover: rgba(255, 255, 255, 0.1);
+          --focus-ring: rgba(52, 211, 153, 0.6);
+          --shadow: 0 10px 26px rgba(0, 0, 0, 0.48);
         }
       }
       * {
@@ -42,7 +48,9 @@
         width: 100%;
         height: 100%;
         background: transparent;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-family:
+          -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+          "Microsoft YaHei", sans-serif;
         color: var(--text);
         overflow: hidden;
         user-select: none;
@@ -50,31 +58,57 @@
       .shell {
         width: 100%;
         height: 100%;
-        padding: 12px;
+        padding: 4px;
         display: flex;
         align-items: flex-end;
         justify-content: center;
+        overflow: hidden;
+      }
+      /* Give transparent shadow-inset Electron windows breathing room for box-shadow. */
+      @media (min-width: 372px) and (max-width: 410px) and (min-height: 76px) and (max-height: 110px) {
+        .shell {
+          padding: 12px;
+        }
+      }
+      @media (min-width: 460px) and (min-height: 184px) {
+        .shell {
+          padding: 12px;
+        }
       }
       .pill {
         width: 100%;
+        max-width: 100%;
+        max-height: 100%;
         background: var(--bg);
         border: 1px solid var(--border);
-        border-radius: 16px;
+        border-radius: 14px;
         box-shadow: var(--shadow);
-        padding: 8px 12px;
+        padding: 6px 7px;
         display: flex;
         flex-direction: column;
         gap: 6px;
+        overflow: hidden;
+      }
+      .pill[data-expanded="true"] {
+        height: 100%;
+        padding: 8px 9px;
       }
       .row {
         display: flex;
         align-items: center;
-        gap: 8px;
+        gap: 4px;
+        width: 100%;
+        min-width: 0;
         min-height: 24px;
+        flex: 0 0 auto;
+        overflow: hidden;
+      }
+      .pill[data-expanded="true"] .row {
+        gap: 5px;
       }
       .dot {
-        width: 8px;
-        height: 8px;
+        width: 7px;
+        height: 7px;
         border-radius: 999px;
         background: var(--accent);
         flex: 0 0 auto;
@@ -84,157 +118,613 @@
         background: var(--danger);
       }
       .status {
-        font-size: 12px;
+        font-size: 11px;
         font-weight: 600;
-        white-space: nowrap;
-      }
-      .preview {
-        flex: 1 1 auto;
-        font-size: 12px;
-        color: var(--text);
+        line-height: 1.25;
+        min-width: 0;
+        flex: 1 3 auto;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      .pill[data-expanded="true"] .preview {
-        white-space: normal;
-        max-height: 76px;
-        overflow-y: auto;
-        line-height: 1.4;
+      .pill[data-expanded="true"] .status {
+        font-size: 11px;
+      }
+      .timer {
+        font-size: 10.5px;
+        line-height: 1.25;
+        font-variant-numeric: tabular-nums;
+        color: var(--muted);
+        flex: 0 0 auto;
+        white-space: nowrap;
       }
       .badge {
-        font-size: 10px;
+        font-size: 9.5px;
         font-weight: 600;
-        padding: 2px 6px;
+        line-height: 1.25;
+        padding: 2px 5px;
         border-radius: 999px;
         background: rgba(31, 122, 76, 0.12);
         color: var(--accent);
+        min-width: 0;
+        max-width: 80px;
+        flex: 0 1 auto;
+        overflow: hidden;
+        text-overflow: ellipsis;
         white-space: nowrap;
+      }
+      .pill[data-expanded="true"] .badge {
+        padding: 2px 6px;
+        max-width: 176px;
       }
       .badge[data-dest="cloud"] {
         background: var(--cloud-bg);
         color: var(--cloud-text);
       }
-      .timer {
-        font-size: 11px;
-        font-variant-numeric: tabular-nums;
-        color: var(--muted);
-        white-space: nowrap;
-      }
       .actions {
         display: flex;
         align-items: center;
-        gap: 6px;
+        gap: 3px;
+        flex: 0 0 auto;
         margin-left: auto;
+      }
+      .pill[data-expanded="true"] .actions {
+        gap: 4px;
       }
       button {
         border: 1px solid var(--border);
         background: transparent;
         color: var(--text);
-        font-size: 11px;
-        padding: 2px 7px;
-        border-radius: 8px;
+        font-family: inherit;
+        font-size: 10.5px;
+        font-weight: 500;
+        line-height: 1.2;
+        height: 22px;
+        padding: 0 5px;
+        border-radius: 7px;
         cursor: pointer;
+        flex: 0 0 auto;
+        white-space: nowrap;
+        transition:
+          background-color 120ms ease,
+          border-color 120ms ease;
+      }
+      .pill[data-expanded="true"] button {
+        padding: 0 5px;
+      }
+      button:hover {
+        background: var(--btn-hover);
+      }
+      button:focus-visible {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: 1px;
+      }
+      .preview {
+        display: none;
+        width: 100%;
+        min-width: 0;
+        min-height: 28px;
+        flex: 1 1 auto;
+        padding: 6px 8px;
+        border-radius: 9px;
+        background: var(--surface-subtle);
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--text);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+        overflow-y: auto;
+        overflow-x: hidden;
+        user-select: text;
+      }
+      .pill[data-expanded="true"] .preview {
+        display: block;
+      }
+      .preview[data-empty="true"] {
+        color: var(--muted);
       }
       .notice {
+        display: none;
+        flex: 0 0 auto;
+        min-width: 0;
+        max-height: 36px;
+        overflow-y: auto;
+        overflow-x: hidden;
         font-size: 11px;
         color: var(--muted);
         line-height: 1.35;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+      }
+      .pill[data-expanded="true"] .notice:not(.hidden) {
+        display: block;
       }
       .hidden {
-        display: none;
+        display: none !important;
       }
     </style>
   </head>
   <body>
     <div class="shell">
-      <div id="pill" class="pill" data-expanded="false">
+      <div
+        id="pill"
+        class="pill"
+        role="region"
+        data-expanded="false"
+        data-t-aria-label="capsuleRegionLabel"
+      >
         <div class="row">
           <span id="dot" class="dot" data-state="idle"></span>
-          <span id="status" class="status">Dictating</span>
-          <span id="preview" class="preview"></span>
-          <span id="timer" class="timer">0:00</span>
-          <span id="badge" class="badge" data-dest="local">Local ASR</span>
+          <span id="status" class="status" data-t="statusDefault">
+            Dictation
+          </span>
+          <span id="timer" class="timer">00:00</span>
+          <span id="badge" class="badge" data-dest="local" data-t="badgeLocal">
+            Local ASR
+          </span>
           <div class="actions">
-            <button id="expand-btn" type="button">Expand</button>
-            <button id="copy-btn" class="hidden" type="button">Copy</button>
-            <button id="cancel-btn" type="button">Esc</button>
+            <button
+              id="expand-btn"
+              type="button"
+              data-t="expandAction"
+              data-t-aria-label="expandAriaLabel"
+              data-t-title="expandAriaLabel"
+            >
+              Expand
+            </button>
+            <button
+              id="copy-btn"
+              class="hidden"
+              type="button"
+              data-t="copyAction"
+              data-t-aria-label="copyAriaLabel"
+              data-t-title="copyAriaLabel"
+            >
+              Copy
+            </button>
+            <button
+              id="cancel-btn"
+              type="button"
+              data-t="cancelAction"
+              data-t-aria-label="cancelAriaLabel"
+              data-t-title="cancelAriaLabel"
+            >
+              Esc
+            </button>
           </div>
         </div>
+        <div
+          id="preview"
+          class="preview"
+          data-empty="true"
+          data-t-aria-label="previewAriaLabel"
+        ></div>
         <div id="notice" class="notice hidden"></div>
       </div>
     </div>
     <script>
-      const bridge = window.lingerDictationCapsule;
-      const pill = document.getElementById("pill");
-      const dot = document.getElementById("dot");
-      const statusEl = document.getElementById("status");
-      const previewEl = document.getElementById("preview");
-      const timerEl = document.getElementById("timer");
-      const badgeEl = document.getElementById("badge");
-      const noticeEl = document.getElementById("notice");
-      const expandBtn = document.getElementById("expand-btn");
-      const copyBtn = document.getElementById("copy-btn");
-      const cancelBtn = document.getElementById("cancel-btn");
-
-      function formatMs(ms) {
-        const totalSeconds = Math.max(0, Math.floor((ms || 0) / 1000));
-        const minutes = Math.floor(totalSeconds / 60);
-        const seconds = totalSeconds % 60;
-        return minutes + ":" + String(seconds).padStart(2, "0");
-      }
-
-      function statusLabel(payload) {
-        switch (payload.state) {
-          case "listening":
-            return payload.testSession ? "Testing" : "Listening";
-          case "transcribing":
-            return "Transcribing";
-          case "injecting":
-            return "Inserting";
-          case "fallback_memory_only":
-            return "Saved in memory";
-          case "blocked":
-            return "Paused";
-          default:
-            return "Dictation";
+      (function (messagesState, injectedT) {
+        if (typeof window.__lingerDictationCleanup === "function") {
+          window.__lingerDictationCleanup();
         }
-      }
 
-      function render(payload) {
-        if (!payload) return;
-        pill.dataset.expanded = payload.expanded ? "true" : "false";
-        dot.dataset.state = payload.state;
-        statusEl.textContent = statusLabel(payload);
-        previewEl.textContent = payload.previewText || "";
-        timerEl.textContent = formatMs(payload.elapsedMs);
-        badgeEl.dataset.dest = payload.transcriptionDestination;
-        badgeEl.textContent =
-          payload.transcriptionDestination === "cloud"
-            ? "Cloud transcription"
-            : payload.providerLabel || "Local ASR";
-        expandBtn.textContent = payload.expanded ? "Collapse" : "Expand";
-        copyBtn.classList.toggle(
-          "hidden",
-          !(
-            payload.state === "fallback_memory_only" && payload.hasLastDictation
-          ),
-        );
-        if (payload.noticeMessage) {
-          noticeEl.textContent = payload.noticeMessage;
-          noticeEl.classList.remove("hidden");
-        } else {
-          noticeEl.textContent = "";
-          noticeEl.classList.add("hidden");
+        const FALLBACK_EN = {
+          pageTitle: "LingerX Dictation",
+          capsuleRegionLabel: "Global dictation status",
+          statusDefault: "Dictation",
+          statusListening: "Listening",
+          statusTesting: "Testing",
+          statusTranscribing: "Transcribing",
+          statusInjecting: "Inserting",
+          statusFallbackMemoryOnly: "Saved in memory",
+          statusBlocked: "Paused",
+          badgeLocal: "Local ASR",
+          badgeLocalWithEngine: "Local ASR ({engine})",
+          badgeCloudCompact: "Cloud",
+          badgeCloudFull: "Cloud transcription",
+          badgeCloudWithEngine: "Cloud transcription ({engine})",
+          expandAction: "Expand",
+          collapseAction: "Collapse",
+          expandAriaLabel: "Expand dictation preview",
+          collapseAriaLabel: "Collapse dictation preview",
+          copyAction: "Copy",
+          copyAriaLabel: "Copy last dictation",
+          cancelAction: "Esc",
+          cancelAriaLabel: "Cancel dictation",
+          previewAriaLabel: "Live dictation preview",
+          previewEmpty: "Waiting for speech\u2026",
+          previewFallbackMemoryOnly: "Saved in memory. Click Copy to paste.",
+          previewBlocked: "Dictation is currently paused.",
+          noticeMeetingRecordingActive:
+            "Global dictation is paused while a meeting recording is active.",
+          noticeMeetingRecordingStarted:
+            "Global dictation paused because a meeting recording started.",
+          noticeShortcutConflict:
+            "The configured global dictation shortcut conflicts with another binding.",
+          noticeMicrophonePermissionMissing:
+            "Grant Microphone permission in System Settings to use Global Dictation.",
+          noticeNoAudioInputDevice:
+            "No microphone detected. Connect or enable an audio input device in system sound settings and try again.",
+          noticeAudioCaptureStartFailed: "Could not start microphone capture.",
+          noticeAudioCaptureStopped:
+            "Microphone audio capture stopped unexpectedly.",
+          noticeAirgapCloudBlocked:
+            "Air-Gap Mode blocks cloud dictation transcription.",
+          noticeAsrUnavailable: "Speech transcription failed.",
+          noticeAutoInjectDisabled:
+            "Auto-insert is off. Copy your last dictation when ready.",
+          noticeAccessibilityPermissionMissing:
+            "Grant Accessibility permission in System Settings to insert text directly, or copy your last dictation.",
+          noticeSecureTextField:
+            "Password or secure input field detected. Text was not typed; copy your last dictation manually if needed.",
+          noticeFocusLost:
+            "Target window lost focus. Copy your last dictation from memory.",
+          noticeNoEditableTarget:
+            "No editable text field was detected. Copy your last dictation from memory.",
+          noticeClipboardPreserveFailed:
+            "Could not preserve your current clipboard contents. Copy your last dictation from memory.",
+          noticeInjectionFailed:
+            "Could not insert text into the active app. Copy your last dictation from memory.",
+          noticeMaxDurationReached:
+            "Dictation stopped automatically after the 5-minute limit.",
+          noticeDictationCancelled: "Dictation cancelled.",
+          noticeClipboardRestoreFailed:
+            "Inserted text, but could not restore your previous clipboard contents.",
+          noticeTestDictationFinished:
+            "Test dictation finished. Copy your last dictation if needed.",
+          noticeTestDictationMaxDuration:
+            "Test dictation stopped automatically after the 5-minute limit.",
+        };
+
+        const NOTICE_CODE_TO_KEY = {
+          meeting_recording_active: "noticeMeetingRecordingActive",
+          meeting_recording_started: "noticeMeetingRecordingStarted",
+          shortcut_conflict: "noticeShortcutConflict",
+          microphone_permission_missing: "noticeMicrophonePermissionMissing",
+          no_audio_input_device: "noticeNoAudioInputDevice",
+          audio_capture_start_failed: "noticeAudioCaptureStartFailed",
+          audio_capture_stopped: "noticeAudioCaptureStopped",
+          airgap_cloud_blocked: "noticeAirgapCloudBlocked",
+          asr_unavailable: "noticeAsrUnavailable",
+          auto_inject_disabled: "noticeAutoInjectDisabled",
+          accessibility_permission_missing:
+            "noticeAccessibilityPermissionMissing",
+          secure_text_field: "noticeSecureTextField",
+          focus_lost: "noticeFocusLost",
+          no_editable_target: "noticeNoEditableTarget",
+          clipboard_preserve_failed: "noticeClipboardPreserveFailed",
+          injection_failed: "noticeInjectionFailed",
+          max_duration_reached: "noticeMaxDurationReached",
+          dictation_cancelled: "noticeDictationCancelled",
+          clipboard_restore_failed: "noticeClipboardRestoreFailed",
+          test_dictation_finished: "noticeTestDictationFinished",
+          test_dictation_max_duration: "noticeTestDictationMaxDuration",
+        };
+
+        const BLOCKED_REASON_TO_KEY = {
+          meeting_recording_active: "noticeMeetingRecordingActive",
+          secure_text_field: "noticeSecureTextField",
+          accessibility_permission_missing:
+            "noticeAccessibilityPermissionMissing",
+          microphone_permission_missing: "noticeMicrophonePermissionMissing",
+          no_audio_input_device: "noticeNoAudioInputDevice",
+          focus_lost: "noticeFocusLost",
+          no_editable_target: "noticeNoEditableTarget",
+          clipboard_preserve_failed: "noticeClipboardPreserveFailed",
+          injection_failed: "noticeInjectionFailed",
+          max_duration_reached: "noticeMaxDurationReached",
+          shortcut_reserved: "noticeShortcutConflict",
+          shortcut_conflict: "noticeShortcutConflict",
+          asr_unavailable: "noticeAsrUnavailable",
+          airgap_cloud_blocked: "noticeAirgapCloudBlocked",
+        };
+
+        const fillFallback = (template, values) => {
+          if (!values || typeof template !== "string") return template;
+          return template.replace(/\{(\w+)\}/g, (match, key) =>
+            values[key] === undefined ? match : String(values[key]),
+          );
+        };
+
+        let standaloneMessages = null;
+        const t = (name, values) => {
+          if (typeof injectedT === "function") return injectedT(name, values);
+          const entry = standaloneMessages && standaloneMessages[name];
+          if (Array.isArray(entry) && typeof entry[1] === "string") {
+            return fillFallback(entry[1], values);
+          }
+          return fillFallback(FALLBACK_EN[name] ?? name, values);
+        };
+
+        const bridge = window.lingerDictationCapsule;
+        const pill = document.getElementById("pill");
+        const dot = document.getElementById("dot");
+        const statusEl = document.getElementById("status");
+        const previewEl = document.getElementById("preview");
+        const timerEl = document.getElementById("timer");
+        const badgeEl = document.getElementById("badge");
+        const noticeEl = document.getElementById("notice");
+        const expandBtn = document.getElementById("expand-btn");
+        const copyBtn = document.getElementById("copy-btn");
+        const cancelBtn = document.getElementById("cancel-btn");
+        let lastPayload = null;
+
+        function formatMs(ms) {
+          if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
+            return "00:00";
+          }
+          const totalSeconds = Math.floor(ms / 1000);
+          const minutes = Math.floor(totalSeconds / 60);
+          const seconds = totalSeconds % 60;
+          return (
+            String(minutes).padStart(2, "0") +
+            ":" +
+            String(seconds).padStart(2, "0")
+          );
         }
-      }
 
-      if (bridge) {
-        bridge.onState(render);
-        expandBtn.addEventListener("click", () => bridge.toggleExpand());
-        copyBtn.addEventListener("click", () => bridge.copyLast());
-        cancelBtn.addEventListener("click", () => bridge.cancel());
-      }
+        function statusLabel(payload) {
+          switch (payload.state) {
+            case "listening":
+              return payload.testSession
+                ? t("statusTesting")
+                : t("statusListening");
+            case "transcribing":
+              return t("statusTranscribing");
+            case "injecting":
+              return t("statusInjecting");
+            case "fallback_memory_only":
+              return t("statusFallbackMemoryOnly");
+            case "blocked":
+              return t("statusBlocked");
+            default:
+              return t("statusDefault");
+          }
+        }
+
+        function emptyPreviewLabel(payload) {
+          if (payload.state === "fallback_memory_only") {
+            return t("previewFallbackMemoryOnly");
+          }
+          if (payload.state === "blocked") {
+            return t("previewBlocked");
+          }
+          return t("previewEmpty");
+        }
+
+        function resolveProviderEngine(payload, isCloud) {
+          const explicit =
+            typeof payload.providerEngine === "string"
+              ? payload.providerEngine.trim()
+              : "";
+          if (explicit) return explicit;
+          const customLabel =
+            typeof payload.providerLabel === "string"
+              ? payload.providerLabel.trim()
+              : "";
+          if (!customLabel) return "";
+          const match = isCloud
+            ? /^Cloud Transcription \(([^()]+)\)$/i.exec(customLabel)
+            : /^Local ASR \(([^()]+)\)$/i.exec(customLabel);
+          return match && match[1] ? match[1].trim() : "";
+        }
+
+        function resolveProviderBadge(payload, expanded) {
+          const isCloud = payload.transcriptionDestination === "cloud";
+          const engine = resolveProviderEngine(payload, isCloud);
+          if (isCloud) {
+            const fullLabel = engine
+              ? t("badgeCloudWithEngine", { engine })
+              : t("badgeCloudFull");
+            return {
+              text: expanded ? fullLabel : t("badgeCloudCompact"),
+              fullLabel,
+            };
+          }
+          if (engine) {
+            const fullLabel = t("badgeLocalWithEngine", { engine });
+            return {
+              text: expanded ? fullLabel : t("badgeLocal"),
+              fullLabel,
+            };
+          }
+          const customLabel =
+            typeof payload.providerLabel === "string"
+              ? payload.providerLabel.trim()
+              : "";
+          const localLabel =
+            !customLabel || customLabel === "Local ASR"
+              ? t("badgeLocal")
+              : customLabel;
+          return { text: localLabel, fullLabel: localLabel };
+        }
+
+        function resolveNoticeText(payload) {
+          const code =
+            typeof payload.noticeCode === "string"
+              ? payload.noticeCode.trim()
+              : "";
+          if (
+            code &&
+            Object.prototype.hasOwnProperty.call(NOTICE_CODE_TO_KEY, code)
+          ) {
+            return t(NOTICE_CODE_TO_KEY[code]);
+          }
+          const rawNotice =
+            typeof payload.noticeMessage === "string"
+              ? payload.noticeMessage.trim()
+              : "";
+          if (rawNotice) {
+            return rawNotice;
+          }
+          const reason =
+            typeof payload.blockedReason === "string"
+              ? payload.blockedReason.trim()
+              : "";
+          if (
+            reason &&
+            Object.prototype.hasOwnProperty.call(BLOCKED_REASON_TO_KEY, reason)
+          ) {
+            return t(BLOCKED_REASON_TO_KEY[reason]);
+          }
+          return "";
+        }
+
+        function applyStaticTranslations() {
+          for (const el of document.querySelectorAll("[data-t]")) {
+            el.textContent = t(el.dataset.t);
+          }
+          for (const attr of ["title", "aria-label", "placeholder", "alt"]) {
+            for (const el of document.querySelectorAll(
+              "[data-t-" + attr + "]",
+            )) {
+              el.setAttribute(attr, t(el.getAttribute("data-t-" + attr)));
+            }
+          }
+          document.title = t("pageTitle");
+        }
+
+        function render(payload) {
+          if (!payload || typeof payload !== "object") return;
+          lastPayload = payload;
+          const expanded = Boolean(payload.expanded);
+          pill.dataset.expanded = expanded ? "true" : "false";
+          dot.dataset.state =
+            typeof payload.state === "string" ? payload.state : "idle";
+
+          const notice = resolveNoticeText(payload);
+          const statusText = statusLabel(payload);
+          statusEl.textContent = statusText;
+          statusEl.title = notice
+            ? statusText + " \u2014 " + notice
+            : statusText;
+
+          const previewText =
+            typeof payload.previewText === "string" ? payload.previewText : "";
+          const hasPreview = previewText.length > 0;
+          previewEl.dataset.empty = hasPreview ? "false" : "true";
+          previewEl.textContent = hasPreview
+            ? previewText
+            : emptyPreviewLabel(payload);
+
+          timerEl.textContent = formatMs(payload.elapsedMs);
+
+          const isCloud = payload.transcriptionDestination === "cloud";
+          badgeEl.dataset.dest = isCloud ? "cloud" : "local";
+          const badge = resolveProviderBadge(payload, expanded);
+          badgeEl.textContent = badge.text;
+          badgeEl.title = badge.fullLabel;
+          badgeEl.setAttribute("aria-label", badge.fullLabel);
+
+          const expandText = expanded ? t("collapseAction") : t("expandAction");
+          const expandAria = expanded
+            ? t("collapseAriaLabel")
+            : t("expandAriaLabel");
+          expandBtn.textContent = expandText;
+          expandBtn.title = expandAria;
+          expandBtn.setAttribute("aria-label", expandAria);
+          expandBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+
+          const copyText = t("copyAction");
+          const copyAria = t("copyAriaLabel");
+          copyBtn.textContent = copyText;
+          copyBtn.title = copyAria;
+          copyBtn.setAttribute("aria-label", copyAria);
+          copyBtn.classList.toggle(
+            "hidden",
+            !(
+              payload.state === "fallback_memory_only" &&
+              payload.hasLastDictation
+            ),
+          );
+
+          const cancelText = t("cancelAction");
+          const cancelAria = t("cancelAriaLabel");
+          cancelBtn.textContent = cancelText;
+          cancelBtn.title = cancelAria;
+          cancelBtn.setAttribute("aria-label", cancelAria);
+
+          if (notice) {
+            noticeEl.textContent = notice;
+            noticeEl.classList.remove("hidden");
+            pill.title = notice;
+          } else {
+            noticeEl.textContent = "";
+            noticeEl.classList.add("hidden");
+            pill.removeAttribute("title");
+          }
+        }
+
+        function applyLanguagePayload(payload) {
+          if (!payload || typeof payload !== "object" || !payload.messages) {
+            return;
+          }
+          if (messagesState) {
+            messagesState.language = payload.language || messagesState.language;
+            messagesState.messages = payload.messages;
+          } else {
+            standaloneMessages = payload.messages;
+          }
+          if (typeof payload.language === "string" && payload.language) {
+            document.documentElement.lang = payload.language;
+          }
+          applyStaticTranslations();
+          if (lastPayload) {
+            render(lastPayload);
+          }
+        }
+
+        const onKeyDown = (event) => {
+          if (
+            event.key !== "Escape" ||
+            event.isComposing ||
+            event.keyCode === 229
+          ) {
+            return;
+          }
+          event.preventDefault();
+          bridge?.cancel();
+        };
+        const onExpandClick = () => bridge?.toggleExpand();
+        const onCopyClick = () => bridge?.copyLast();
+        const onCancelClick = () => bridge?.cancel();
+
+        window.addEventListener("keydown", onKeyDown);
+
+        applyStaticTranslations();
+        let offState = null;
+        let offLanguage = null;
+        if (bridge) {
+          offState = bridge.onState(render);
+          offLanguage = bridge.onLanguageChanged?.(applyLanguagePayload);
+          expandBtn.addEventListener("click", onExpandClick);
+          copyBtn.addEventListener("click", onCopyClick);
+          cancelBtn.addEventListener("click", onCancelClick);
+        }
+
+        const cleanup = () => {
+          window.removeEventListener("keydown", onKeyDown);
+          expandBtn?.removeEventListener("click", onExpandClick);
+          copyBtn?.removeEventListener("click", onCopyClick);
+          cancelBtn?.removeEventListener("click", onCancelClick);
+          if (typeof offState === "function") {
+            offState();
+            offState = null;
+          }
+          if (typeof offLanguage === "function") {
+            offLanguage();
+            offLanguage = null;
+          }
+          if (window.__lingerDictationCleanup === cleanup) {
+            delete window.__lingerDictationCleanup;
+          }
+        };
+        window.__lingerDictationCleanup = cleanup;
+      })(
+        typeof MESSAGES === "object" && MESSAGES !== null ? MESSAGES : null,
+        typeof t === "function" ? t : null,
+      );
     </script>
   </body>
 </html>

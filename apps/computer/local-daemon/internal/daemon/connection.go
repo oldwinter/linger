@@ -574,6 +574,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.localSpeechForwardCompat.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalSpeechForwardCompat))
 	d.prestartRuntimeStages.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePrestartRuntimeStages))
 	d.activityProgress.Store(slices.Contains(command.ServiceFeatures, serviceFeatureActivityProgress))
+	d.mcpDiagnosis.Store(slices.Contains(command.ServiceFeatures, serviceFeatureMcpDiagnosis))
 	d.modelResponseTelemetry.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelResponseTelemetry))
 	d.modelResponseTruncation.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelResponseTruncation))
 	d.localModelLoadingStatus.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelLoadingStatus))
@@ -1006,6 +1007,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.compactionTokenDetails.Store(false)
 		d.prestartRuntimeStages.Store(false)
 		d.activityProgress.Store(false)
+		d.mcpDiagnosis.Store(false)
 		d.modelResponseTelemetry.Store(false)
 		d.modelResponseTruncation.Store(false)
 		d.localModelLoadingStatus.Store(false)
@@ -1193,6 +1195,28 @@ func (d *Daemon) negotiatedActivityProgress(event protocol.Event) protocol.Event
 	return event
 }
 
+// negotiatedMcpDiagnosis strips optional mcp_diagnosis payloads from
+// status.changed frames when replaying or delivering to an Agent Service
+// without serviceFeatureMcpDiagnosis.
+func (d *Daemon) negotiatedMcpDiagnosis(event protocol.Event) protocol.Event {
+	if d.mcpDiagnosis.Load() || event.Type != protocol.EventOperationEvent || !bytes.Contains(event.Payload, []byte(`"mcp_diagnosis"`)) {
+		return event
+	}
+	var body map[string]any
+	if json.Unmarshal(event.Payload, &body) != nil {
+		return event
+	}
+	kind, _ := body["type"].(string)
+	if kind != "status.changed" || body["mcp_diagnosis"] == nil {
+		return event
+	}
+	delete(body, "mcp_diagnosis")
+	if rewritten, err := json.Marshal(body); err == nil {
+		event.Payload = rewritten
+	}
+	return event
+}
+
 // negotiatedModelResponseTelemetry strips optional model.responded telemetry
 // and truncation fields when replaying or delivering to an Agent Service
 // without serviceFeatureModelResponseTelemetry or
@@ -1263,6 +1287,7 @@ func (d *Daemon) replayRetainedEventsWithSeq(ctx context.Context, stream transpo
 		event = downgradeUnsupportedFailurePayload(event, failureFeatures)
 		event = d.negotiatedPrestartStatus(event)
 		event = d.negotiatedActivityProgress(event)
+		event = d.negotiatedMcpDiagnosis(event)
 		event = d.negotiatedModelResponseTelemetry(event)
 		if err := stream.Send(ctx, event); err != nil {
 			return nil, err
@@ -1815,6 +1840,7 @@ func (d *Daemon) deliverRecordedOperationEvent(ctx context.Context, event protoc
 	event = downgradeUnsupportedFailurePayload(event, d.failurePayloadFeatures())
 	event = d.negotiatedPrestartStatus(event)
 	event = d.negotiatedActivityProgress(event)
+	event = d.negotiatedMcpDiagnosis(event)
 	event = d.negotiatedModelResponseTelemetry(event)
 	sendStartedAt := time.Now()
 	_ = d.operationStream.Send(ctx, event)

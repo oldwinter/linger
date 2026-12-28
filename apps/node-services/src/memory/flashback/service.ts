@@ -129,6 +129,7 @@ export class FlashbackService implements Flashback {
     const history = parseFlashbackHistory(
       await readJsonFile<unknown>(
         memoryFilePath(this.dataRoot, subject.subjectKey, HISTORY_FILE),
+        { rootDir: this.dataRoot },
       ).catch(() => []),
     );
     const result = suggestFlashback({
@@ -172,24 +173,28 @@ export class FlashbackService implements Flashback {
     await withDirectoryLock(
       agentWorkspaceRoot(this.dataRoot, subject.agentId),
       async () => {
-        const rawHistory = await readJsonFile<unknown>(historyPath).catch(
-          (error: unknown) => {
-            if (isNodeError(error, "ENOENT")) return [];
-            throw error;
-          },
-        );
+        const rawHistory = await readJsonFile<unknown>(historyPath, {
+          rootDir: this.dataRoot,
+        }).catch((error: unknown) => {
+          if (isNodeError(error, "ENOENT")) return [];
+          throw error;
+        });
         const history = parseFlashbackHistory(rawHistory);
         const cutoff = now.getTime() - HISTORY_DAYS * 86_400_000;
         // The history sits in the Agent's memory directory.
-        await writeAtomicJsonFile(historyPath, [
-          ...history.filter((record) => Date.parse(record.at) >= cutoff),
-          {
-            episode: request.episode,
-            cue: request.cue_id,
-            ...(request.room_id ? { roomId: request.room_id } : {}),
-            at: now.toISOString(),
-          },
-        ]);
+        await writeAtomicJsonFile(
+          historyPath,
+          [
+            ...history.filter((record) => Date.parse(record.at) >= cutoff),
+            {
+              episode: request.episode,
+              cue: request.cue_id,
+              ...(request.room_id ? { roomId: request.room_id } : {}),
+              at: now.toISOString(),
+            },
+          ],
+          this.dataRoot,
+        );
         await markMemoryChanged(this.dataRoot, subject.subjectKey);
       },
     );

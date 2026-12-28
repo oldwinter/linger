@@ -85,10 +85,13 @@ const rank: Record<State, number> = {
   look_around: 2,
   idle: 1,
 };
+function stateRank(state: State): number {
+  return Object.hasOwn(rank, state) ? rank[state] : 0;
+}
 const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 function priority(a: Signal, b: Signal) {
   return (
-    rank[b.state] - rank[a.state] ||
+    stateRank(b.state) - stateRank(a.state) ||
     Number(!!b.active) - Number(!!a.active) ||
     compare(a.room ?? "", b.room ?? "") ||
     compare(a.task ?? a.decision ?? "", b.task ?? b.decision ?? "") ||
@@ -151,7 +154,7 @@ function instances(signals: Signal[]): Signal[] {
     const status =
       job.work && taskByWork.get(job.work) === task && works.get(job.work);
     result.push(
-      status && rank[status.state] > rank[job.state]
+      status && stateRank(status.state) > stateRank(job.state)
         ? { ...status, task }
         : job,
     );
@@ -162,7 +165,7 @@ function instances(signals: Signal[]): Signal[] {
   if (
     general &&
     result.length === 1 &&
-    rank[general.state] > rank[result[0]!.state]
+    stateRank(general.state) > stateRank(result[0]!.state)
   ) {
     result[0] = {
       ...result[0]!,
@@ -276,7 +279,7 @@ export function plan(input: Input, layout: Layout): Plan {
       slot.x =
         x + ((i % cols) - (count - 1) / 2) * Math.min(3.3, (span - 1) / count);
       slot.z = -depth / 2 + 2.05 + Math.floor(i / cols) * 2.9;
-      if (rank[slot.state] > rank[state]) state = slot.state;
+      if (stateRank(slot.state) > stateRank(state)) state = slot.state;
     });
     return { id: r.id, title: r.title, state, slots, x, width: span, floor };
   });

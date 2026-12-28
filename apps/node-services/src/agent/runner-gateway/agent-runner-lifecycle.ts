@@ -33,7 +33,21 @@ import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
 } from "./runner-operation.js";
+import { mergeAgentRunnerSnapshots } from "./runner-connections.js";
 import { logAgentEvent } from "../observability/agent-log.js";
+
+interface AuthoritativeAgentPlacement {
+  readonly ownerComputerId: string | undefined;
+  readonly minRevision: number;
+  readonly deleted: boolean;
+  readonly placement?: RunnerPlacement;
+}
+
+interface InFlightConnectToken {
+  readonly computerId: string;
+  readonly helloRevisions: ReadonlyMap<string, number>;
+  readonly minRevisionByAgent: Map<string, number>;
+}
 
 /**
  * Keeps each connected Computer's Agent Runners on the placement TeamHub's
@@ -53,6 +67,13 @@ export class AgentRunnerLifecycle {
   >();
 
   readonly #agentMutationTails = new Map<string, Promise<void>>();
+
+  readonly #inFlightConnects = new Set<InFlightConnectToken>();
+
+  readonly #authoritativePlacements = new Map<
+    string,
+    AuthoritativeAgentPlacement
+  >();
 
   constructor(
     private readonly context: RunnerGatewayContext,
@@ -113,12 +134,13 @@ export class AgentRunnerLifecycle {
       }
       await this.owners
         .connections()
-        .awaitInitialRuntimeDiagnostics(computerId, options.signal);
+        .awaitInitialRuntimeDiagnostics(
+          computerId,
+          options.signal,
+          options.placement.runtimeType,
+        );
       options.signal?.throwIfAborted();
-      if (
-        !connection.connected ||
-        this.owners.connections().getConnection(computerId) !== connection
-      ) {
+      if (!this.#isSameConnectedInstance(computerId, connection)) {
         throw new LocalAgentRunnerReadinessError("Local Computer disconnected");
       }
       const timeoutMs = this.context.agentRunnerReadyTimeoutMs;
@@ -132,10 +154,7 @@ export class AgentRunnerLifecycle {
         );
         options.signal?.throwIfAborted();
       }
-      if (
-        !connection.connected ||
-        this.owners.connections().getConnection(computerId) !== connection
-      ) {
+      if (!this.#isActiveTargetConnection(computerId, connection)) {
         throw new LocalAgentRunnerReadinessError("Local Computer disconnected");
       }
       this.owners
@@ -145,8 +164,18 @@ export class AgentRunnerLifecycle {
           options.modelId,
           options.reasoningEffort,
         );
-      await this.#leaveOtherComputers(options.agentId, computerId);
+      await this.#leaveOtherComputers(
+        options.agentId,
+        computerId,
+        options.placement.assignmentRevision,
+      );
       options.signal?.throwIfAborted();
+      // Target computer may have disconnected or reconnected to a newer epoch
+      // (possibly mid-welcome) while awaiting removal on another computer.
+      // Bail out cleanly so the replacement connection's handshake drives ensure.
+      if (!this.#isActiveTargetConnection(computerId, connection)) {
+        throw new LocalAgentRunnerReadinessError("Local Computer disconnected");
+      }
       this.#setRawPlacement(options.placement.computerId, {
         agentId: options.agentId,
         tenantId: options.placement.tenantId,
@@ -173,12 +202,11 @@ export class AgentRunnerLifecycle {
         changed,
         timeoutMs,
         options.signal,
+        connection,
       );
       options.signal?.throwIfAborted();
       if (
-        !connection.connected ||
-        this.owners.connections().getConnection(record.computerId) !==
-          connection ||
+        !this.#isActiveTargetConnection(record.computerId, connection) ||
         this.#agentRunners.observedState(record).state !== "matched"
       ) {
         throw new LocalAgentRunnerReadinessError(
@@ -210,20 +238,217 @@ export class AgentRunnerLifecycle {
   async #leaveOtherComputers(
     agentId: string,
     computerId: string | undefined,
+    explicitAssignmentRevision?: number,
   ): Promise<void> {
+    // Synchronously record the monotonic revision / deletion tombstone and
+    // update pre-existing in-flight connect tokens for other computers before
+    // awaiting any outbound removal write, so an older blocked removal can
+    // never retroactively poison a newer connect token carrying a higher
+    // authoritative assignmentRevision.
+    this.#recordAuthoritativeMutation(
+      agentId,
+      computerId,
+      explicitAssignmentRevision,
+    );
     this.#deleteRawPlacement(agentId, computerId);
     for (const record of this.#agentRunners.recordsForAgent(agentId)) {
       if (record.computerId === computerId) continue;
-      if (
-        !this.owners.connections().getConnection(record.computerId)?.connected
-      ) {
+      const otherConnection = this.owners
+        .connections()
+        .getConnection(record.computerId);
+      if (!otherConnection?.connected) {
         this.#agentRunners.forget(record);
+        continue;
+      }
+      if (!this.#isActiveTargetConnection(record.computerId, otherConnection)) {
+        // Other computer is still in its pre-start welcome/snapshot window:
+        // clear the stale desired record without emitting a premature command;
+        // its in-flight connect token filters out stale revisions before
+        // start() reconciles hello.agent_runners into an authoritative remove.
+        this.#agentRunners.forget(record);
+        this.owners.operations().wakeCapacityWaiters();
         continue;
       }
       const removal = this.#agentRunners.remove(record);
       this.owners.operations().wakeCapacityWaiters();
-      if (removal) await this.#apply(removal);
+      if (removal) await this.#apply(removal, otherConnection);
     }
+  }
+
+  /**
+   * Registers an in-flight Computer connection handshake before its initial
+   * placement snapshot is fetched from TeamHub so concurrent delete,
+   * noteAgentPlacement, migration, or same-computer revision upgrades during
+   * connect(), welcome, or registration.snapshot are reconciled monotonically
+   * by assignmentRevision rather than rolling back or dropping valid revisions.
+   */
+  beginConnectionPlacements(
+    computerId: string,
+    reportedSnapshots: readonly AgentRunnerSnapshot[] = [],
+  ): InFlightConnectToken {
+    const helloRevisions = new Map<string, number>();
+    for (const snapshot of reportedSnapshots) {
+      if (
+        "assignment_revision" in snapshot &&
+        typeof snapshot.assignment_revision === "number"
+      ) {
+        const previous = helloRevisions.get(snapshot.agent_id) ?? 0;
+        if (snapshot.assignment_revision > previous) {
+          helloRevisions.set(snapshot.agent_id, snapshot.assignment_revision);
+        }
+      }
+    }
+    const token: InFlightConnectToken = {
+      computerId,
+      helloRevisions,
+      minRevisionByAgent: new Map(),
+    };
+    this.#inFlightConnects.add(token);
+    return token;
+  }
+
+  endConnectionPlacements(token: InFlightConnectToken): void {
+    this.#inFlightConnects.delete(token);
+  }
+
+  #recordAuthoritativeMutation(
+    agentId: string,
+    keepComputerId: string | undefined,
+    explicitAssignmentRevision?: number,
+  ): void {
+    const previous = this.#authoritativePlacements.get(agentId);
+    if (keepComputerId === undefined) {
+      // Deletion tombstone: reject any snapshot at or below the deleted
+      // revision and reject all pre-existing in-flight connect snapshots.
+      this.#authoritativePlacements.set(agentId, {
+        ownerComputerId: undefined,
+        minRevision: previous?.minRevision ?? 0,
+        deleted: true,
+      });
+      for (const pending of this.#inFlightConnects) {
+        pending.minRevisionByAgent.set(agentId, Number.POSITIVE_INFINITY);
+      }
+      return;
+    }
+
+    if (explicitAssignmentRevision !== undefined) {
+      if (previous && explicitAssignmentRevision < previous.minRevision) {
+        return;
+      }
+      const keepExistingPlacement =
+        previous &&
+        !previous.deleted &&
+        previous.ownerComputerId === keepComputerId &&
+        previous.placement &&
+        previous.placement.assignmentRevision === explicitAssignmentRevision
+          ? previous.placement
+          : undefined;
+      this.#authoritativePlacements.set(agentId, {
+        ownerComputerId: keepComputerId,
+        minRevision: explicitAssignmentRevision,
+        deleted: false,
+        ...(keepExistingPlacement ? { placement: keepExistingPlacement } : {}),
+      });
+      // Another computer cannot legally hold this agent again until a strictly
+      // higher assignmentRevision than the one now owned by keepComputerId.
+      const requiredOtherMin = explicitAssignmentRevision + 1;
+      for (const pending of this.#inFlightConnects) {
+        if (pending.computerId !== keepComputerId) {
+          const existingMin = pending.minRevisionByAgent.get(agentId) ?? 0;
+          if (requiredOtherMin > existingMin) {
+            pending.minRevisionByAgent.set(agentId, requiredOtherMin);
+          }
+        }
+      }
+      return;
+    }
+
+    // noteAgentPlacement(agentId, keepComputerId) without explicit revision:
+    // advance minRevision when ownership changes or clears a tombstone, while
+    // keeping idempotent duplicate notifications for the same owner stable.
+    const nextMin =
+      previous === undefined
+        ? 1
+        : previous.deleted || previous.ownerComputerId !== keepComputerId
+          ? previous.minRevision + 1
+          : previous.minRevision;
+    const keepExistingPlacement =
+      previous &&
+      !previous.deleted &&
+      previous.ownerComputerId === keepComputerId &&
+      previous.placement &&
+      previous.placement.assignmentRevision >= nextMin
+        ? previous.placement
+        : undefined;
+    this.#authoritativePlacements.set(agentId, {
+      ownerComputerId: keepComputerId,
+      minRevision: nextMin,
+      deleted: false,
+      ...(keepExistingPlacement ? { placement: keepExistingPlacement } : {}),
+    });
+    for (const pending of this.#inFlightConnects) {
+      if (pending.computerId !== keepComputerId) {
+        const helloRev = pending.helloRevisions.get(agentId) ?? 0;
+        const requiredOtherMin = Math.max(nextMin, helloRev + 1);
+        const existingMin = pending.minRevisionByAgent.get(agentId) ?? 0;
+        if (requiredOtherMin > existingMin) {
+          pending.minRevisionByAgent.set(agentId, requiredOtherMin);
+        }
+      }
+    }
+  }
+
+  #reconcileConnectPlacement(
+    computerId: string,
+    placement: RunnerPlacement,
+    connectToken?: InFlightConnectToken,
+  ): RunnerPlacement | undefined {
+    const tokenMin = connectToken?.minRevisionByAgent.get(placement.agentId);
+    const state = this.#authoritativePlacements.get(placement.agentId);
+    const rev = placement.assignmentRevision;
+
+    const authoritativeSameComputerPlacement = ():
+      | RunnerPlacement
+      | undefined =>
+      state &&
+      !state.deleted &&
+      state.ownerComputerId === computerId &&
+      state.placement &&
+      state.placement.assignmentRevision >= (tokenMin ?? 0)
+        ? state.placement
+        : undefined;
+
+    if (tokenMin !== undefined && rev < tokenMin) {
+      return authoritativeSameComputerPlacement();
+    }
+
+    if (!state || rev > state.minRevision) {
+      this.#authoritativePlacements.set(placement.agentId, {
+        ownerComputerId: computerId,
+        minRevision: rev,
+        deleted: false,
+        placement,
+      });
+      return placement;
+    }
+
+    if (rev === state.minRevision) {
+      if (!state.deleted && state.ownerComputerId === computerId) {
+        this.#authoritativePlacements.set(placement.agentId, {
+          ownerComputerId: computerId,
+          minRevision: rev,
+          deleted: false,
+          placement,
+        });
+        return placement;
+      }
+      return undefined;
+    }
+
+    // rev < state.minRevision: stale connect snapshot; preserve any newer
+    // authoritative placement already active on this same computer so we never
+    // roll back assignmentRevision, and filter out stale moved/deleted ones.
+    return authoritativeSameComputerPlacement();
   }
 
   /**
@@ -234,26 +459,49 @@ export class AgentRunnerLifecycle {
   connectionPlacements(
     computerId: string,
     placements: readonly RunnerPlacement[],
+    connectToken?: InFlightConnectToken,
   ): AgentRunnerPlacement[] {
-    if (placements.length === 0) {
+    if (connectToken) {
+      this.#inFlightConnects.delete(connectToken);
+    }
+    const activePlacements: RunnerPlacement[] = [];
+    for (const placement of placements) {
+      const reconciled = this.#reconcileConnectPlacement(
+        computerId,
+        placement,
+        connectToken,
+      );
+      if (reconciled) activePlacements.push(reconciled);
+    }
+    if (activePlacements.length === 0) {
       this.#rawPlacements.delete(computerId);
     } else {
       this.#rawPlacements.set(
         computerId,
-        new Map(placements.map((placement) => [placement.agentId, placement])),
+        new Map(
+          activePlacements.map((placement) => [placement.agentId, placement]),
+        ),
       );
     }
-    // Keep raw TeamHub placements while the Daemon finishes its startup
-    // diagnostics backfill. Resolving against a partial model catalog would
-    // emit false placement.unavailable warnings and reject queued activation.
-    if (
-      this.owners.connections().getConnection(computerId)
-        ?.awaitingInitialRuntimeDiagnosticsSync
-    ) {
-      return [];
-    }
-    return placements.flatMap((placement) => {
-      const resolved = this.#tryResolveRawPlacement(computerId, placement);
+    const connection = this.owners.connections().getConnection(computerId);
+    const awaitingInitialDiagnostics = Boolean(
+      connection?.awaitingInitialRuntimeDiagnosticsSync,
+    );
+    return activePlacements.flatMap((placement) => {
+      // Keep raw TeamHub placements for runtimes that are still backfilling
+      // diagnostics while allowing already execution-ready runtimes to
+      // reconcile immediately without waiting on unrelated backfilling runtimes.
+      if (
+        awaitingInitialDiagnostics &&
+        !this.owners
+          .connections()
+          .isInitialRuntimeDiagnosticsReady(computerId, placement.runtimeType)
+      ) {
+        return [];
+      }
+      const resolved = this.#tryResolveRawPlacement(computerId, placement, {
+        suppressUnavailableWarning: awaitingInitialDiagnostics,
+      });
       return resolved ? [resolved] : [];
     });
   }
@@ -282,17 +530,50 @@ export class AgentRunnerLifecycle {
   async refreshComputerPlacements(
     computerId: string,
     reportedSnapshots?: readonly AgentRunnerSnapshot[],
+    expectedConnection?: ConnectedRunner,
   ): Promise<void> {
-    const connection = this.owners.connections().getConnection(computerId);
-    if (
-      connection?.awaitingInitialRuntimeDiagnosticsSync ||
-      connection?.awaitingPostWelcomeDshSync
-    ) {
+    const connections = this.owners.connections();
+    const resolveActiveConnection = (): ConnectedRunner | undefined => {
+      const live = connections.getConnection(computerId);
+      if (!live?.connected) return undefined;
+      if (
+        expectedConnection !== undefined &&
+        (live !== expectedConnection ||
+          live.connectionEpoch !== expectedConnection.connectionEpoch)
+      ) {
+        return undefined;
+      }
+      if (
+        typeof connections.isReconciliationStarted === "function" &&
+        !connections.isReconciliationStarted(live)
+      ) {
+        return undefined;
+      }
+      return live;
+    };
+    const connection = resolveActiveConnection();
+    if (!connection) return;
+    if (connection.awaitingPostWelcomeDshSync) {
       connection.pendingPlacementRefresh = true;
-      if (reportedSnapshots !== undefined) {
-        connection.pendingPlacementSnapshots = [...reportedSnapshots];
+      if (reportedSnapshots !== undefined && reportedSnapshots.length > 0) {
+        connection.pendingPlacementSnapshots = mergeAgentRunnerSnapshots(
+          connection.pendingPlacementSnapshots,
+          reportedSnapshots,
+        );
       }
       return;
+    }
+    const awaitingInitialDiagnostics = Boolean(
+      connection.awaitingInitialRuntimeDiagnosticsSync,
+    );
+    if (awaitingInitialDiagnostics) {
+      connection.pendingPlacementRefresh = true;
+      if (reportedSnapshots !== undefined && reportedSnapshots.length > 0) {
+        connection.pendingPlacementSnapshots = mergeAgentRunnerSnapshots(
+          connection.pendingPlacementSnapshots,
+          reportedSnapshots,
+        );
+      }
     }
     const reportedByKey = new Map<string, AgentRunnerSnapshot>(
       (reportedSnapshots ?? []).map((snapshot) => [
@@ -304,13 +585,14 @@ export class AgentRunnerLifecycle {
         snapshot,
       ]),
     );
+    const toApply: AgentRunnerDesiredRecord[] = [];
     const tracked = this.#rawPlacements.get(computerId);
     if (tracked && tracked.size > 0) {
       for (const [agentId, placement] of [...tracked.entries()]) {
         if (this.#rawPlacements.get(computerId)?.get(agentId) !== placement) {
           continue;
         }
-        if (!this.owners.connections().getConnection(computerId)?.connected) {
+        if (resolveActiveConnection() !== connection) {
           return;
         }
         const key = agentRunnerKey({
@@ -320,7 +602,21 @@ export class AgentRunnerLifecycle {
         });
         const reported = reportedByKey.get(key);
         reportedByKey.delete(key);
-        const resolved = this.#tryResolveRawPlacement(computerId, placement);
+        if (
+          awaitingInitialDiagnostics &&
+          !connections.isInitialRuntimeDiagnosticsReady(
+            computerId,
+            placement.runtimeType,
+          )
+        ) {
+          if (reported) {
+            this.#agentRunners.rememberReportedSnapshot(computerId, reported);
+          }
+          continue;
+        }
+        const resolved = this.#tryResolveRawPlacement(computerId, placement, {
+          suppressUnavailableWarning: awaitingInitialDiagnostics,
+        });
         if (!resolved) {
           if (reported) {
             this.#agentRunners.rememberReportedSnapshot(computerId, reported);
@@ -349,12 +645,21 @@ export class AgentRunnerLifecycle {
               ),
             );
           }
-          await this.#apply(record);
+          toApply.push(record);
         }
       }
     }
+    for (const record of toApply) {
+      if (resolveActiveConnection() !== connection) {
+        return;
+      }
+      await this.#apply(record, connection);
+    }
+    if (awaitingInitialDiagnostics) {
+      return;
+    }
     for (const snapshot of reportedByKey.values()) {
-      if (!this.owners.connections().getConnection(computerId)?.connected) {
+      if (resolveActiveConnection() !== connection) {
         return;
       }
       if (
@@ -369,12 +674,26 @@ export class AgentRunnerLifecycle {
       }
       const removal = this.#agentRunners.removeReported(computerId, snapshot);
       if (removal) {
-        await this.#apply(removal);
+        await this.#apply(removal, connection);
       }
     }
   }
 
   #setRawPlacement(computerId: string, placement: RunnerPlacement): void {
+    const previous = this.#authoritativePlacements.get(placement.agentId);
+    if (
+      !previous ||
+      placement.assignmentRevision > previous.minRevision ||
+      (placement.assignmentRevision === previous.minRevision &&
+        (previous.deleted || previous.ownerComputerId === computerId))
+    ) {
+      this.#authoritativePlacements.set(placement.agentId, {
+        ownerComputerId: computerId,
+        minRevision: placement.assignmentRevision,
+        deleted: false,
+        placement,
+      });
+    }
     let placements = this.#rawPlacements.get(computerId);
     if (!placements) {
       placements = new Map();
@@ -399,6 +718,7 @@ export class AgentRunnerLifecycle {
   #tryResolveRawPlacement(
     computerId: string,
     placement: RunnerPlacement,
+    options?: { readonly suppressUnavailableWarning?: boolean },
   ): AgentRunnerPlacement | undefined {
     try {
       return this.#runnerPlacement(
@@ -421,11 +741,13 @@ export class AgentRunnerLifecycle {
         },
       );
     } catch (error) {
-      logAgentEvent("warn", "runner.placement.unavailable", {
-        computerId,
-        agentId: placement.agentId,
-        error,
-      });
+      if (!options?.suppressUnavailableWarning) {
+        logAgentEvent("warn", "runner.placement.unavailable", {
+          computerId,
+          agentId: placement.agentId,
+          error,
+        });
+      }
       return undefined;
     }
   }
@@ -451,11 +773,55 @@ export class AgentRunnerLifecycle {
     };
   }
 
-  async #apply(record: AgentRunnerDesiredRecord): Promise<void> {
-    const connection = this.owners
-      .connections()
-      .getConnection(record.computerId);
+  #isSameConnectedInstance(
+    computerId: string,
+    expectedConnection: ConnectedRunner,
+  ): boolean {
+    const live = this.owners.connections().getConnection(computerId);
+    return (
+      expectedConnection.connected &&
+      live?.connected === true &&
+      live === expectedConnection &&
+      live.connectionEpoch === expectedConnection.connectionEpoch
+    );
+  }
+
+  #isActiveTargetConnection(
+    computerId: string,
+    expectedConnection: ConnectedRunner,
+  ): boolean {
+    if (!this.#isSameConnectedInstance(computerId, expectedConnection)) {
+      return false;
+    }
+    const connections = this.owners.connections();
+    if (
+      typeof connections.isReconciliationStarted === "function" &&
+      !connections.isReconciliationStarted(expectedConnection)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  async #apply(
+    record: AgentRunnerDesiredRecord,
+    expectedConnection?: ConnectedRunner,
+  ): Promise<void> {
+    const connections = this.owners.connections();
+    const connection = connections.getConnection(record.computerId);
     if (!connection?.connected) return;
+    if (
+      expectedConnection !== undefined &&
+      !this.#isSameConnectedInstance(record.computerId, expectedConnection)
+    ) {
+      return;
+    }
+    if (
+      typeof connections.isReconciliationStarted === "function" &&
+      !connections.isReconciliationStarted(connection)
+    ) {
+      return;
+    }
     try {
       await connection.agentRunnerReconciliation.apply(record);
     } catch (error) {
@@ -496,11 +862,7 @@ export class AgentRunnerLifecycle {
     this.owners.cli().observeAgentRunnerOutcome(connection, outcome);
     try {
       await connection.agentRunnerReconciliation.receive(outcome);
-      if (
-        connection.connected &&
-        this.owners.connections().getConnection(outcome.runner_id) ===
-          connection
-      ) {
+      if (this.#isSameConnectedInstance(outcome.runner_id, connection)) {
         this.#settleAgentRunnerStateWaiters(outcome);
         this.context.runtimeDiagnosticsWaiters.notify(
           connection.runnerId,
@@ -520,6 +882,7 @@ export class AgentRunnerLifecycle {
     changed: boolean,
     timeoutMs: number,
     signal?: AbortSignal,
+    expectedConnection?: ConnectedRunner,
   ): Promise<void> {
     signal?.throwIfAborted();
     const runnerRevision = record.runnerRevision;
@@ -568,7 +931,7 @@ export class AgentRunnerLifecycle {
       }
       // Register before sending. A valid outcome confirms delivery even if
       // the write callback stalls. A failed write disconnects its own peer.
-      if (changed) void this.#apply(record).catch(reject);
+      if (changed) void this.#apply(record, expectedConnection).catch(reject);
     });
   }
 
@@ -692,6 +1055,11 @@ export class AgentRunnerLifecycle {
 
   forgetComputer(computerId: string): void {
     this.#rawPlacements.delete(computerId);
+    for (const [agentId, state] of this.#authoritativePlacements) {
+      if (state.ownerComputerId === computerId) {
+        this.#authoritativePlacements.delete(agentId);
+      }
+    }
     this.#agentRunners.forgetComputer(computerId);
   }
 }

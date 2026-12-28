@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
@@ -177,39 +178,142 @@ func (s *Service) RunHistoryReclaimAutoHygienePass(ctx context.Context) (*Histor
 	return &summary, nil
 }
 
+type autoHygieneRun struct {
+	cancel   context.CancelFunc
+	stopping <-chan struct{}
+	wg       sync.WaitGroup
+}
+
+func (r *autoHygieneRun) isStopping() bool {
+	select {
+	case <-r.stopping:
+		return true
+	default:
+		return false
+	}
+}
+
 // StartHistoryReclaimAutoHygiene starts the periodic background goroutine for
 // opt-in stale-cache hygiene. Because Enabled defaults to false, it performs
-// zero filesystem mutations unless the user explicitly opts in.
+// zero filesystem mutations unless the user explicitly opts in. Calling it
+// while a non-canceled loop is already active is a safe no-op.
 func (s *Service) StartHistoryReclaimAutoHygiene(ctx context.Context) {
-	if ctx == nil {
+	if s == nil || ctx == nil || ctx.Err() != nil {
 		return
 	}
-	go func() {
-		startTimer := time.NewTimer(defaultAutoHygieneStartDelay)
-		defer startTimer.Stop()
-		select {
-		case <-ctx.Done():
-			return
-		case <-startTimer.C:
-		}
-		s.runAutoHygieneLogged(ctx)
-
-		ticker := time.NewTicker(defaultAutoHygieneInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
+	for {
+		s.autoHygieneMu.Lock()
+		if prev := s.autoHygieneCurrent; prev != nil {
+			if !prev.isStopping() {
+				s.autoHygieneMu.Unlock()
 				return
-			case <-ticker.C:
-				s.runAutoHygieneLogged(ctx)
 			}
+			// Wait for a canceled prior run to drain before launching a fresh
+			// goroutine so passes never overlap and each run owns its WaitGroup.
+			s.autoHygieneMu.Unlock()
+			prev.wg.Wait()
+			if ctx.Err() != nil {
+				return
+			}
+			continue
 		}
-	}()
+		if ctx.Err() != nil {
+			s.autoHygieneMu.Unlock()
+			return
+		}
+		loopCtx, cancel := context.WithCancel(ctx)
+		run := &autoHygieneRun{
+			cancel:   cancel,
+			stopping: loopCtx.Done(),
+		}
+		run.wg.Add(1)
+		s.autoHygieneCurrent = run
+		startDelay := s.autoHygieneStartDelay
+		if startDelay <= 0 {
+			startDelay = defaultAutoHygieneStartDelay
+		}
+		interval := s.autoHygieneInterval
+		if interval <= 0 {
+			interval = defaultAutoHygieneInterval
+		}
+		s.autoHygieneMu.Unlock()
+
+		go func() {
+			defer func() {
+				cancel()
+				s.autoHygieneMu.Lock()
+				if s.autoHygieneCurrent == run {
+					s.autoHygieneCurrent = nil
+				}
+				s.autoHygieneMu.Unlock()
+				run.wg.Done()
+			}()
+
+			startTimer := time.NewTimer(startDelay)
+			defer startTimer.Stop()
+			select {
+			case <-loopCtx.Done():
+				return
+			case <-startTimer.C:
+			}
+			if loopCtx.Err() != nil {
+				return
+			}
+			s.runAutoHygieneLogged(loopCtx)
+			if loopCtx.Err() != nil {
+				return
+			}
+
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-loopCtx.Done():
+					return
+				case <-ticker.C:
+					if loopCtx.Err() != nil {
+						return
+					}
+					s.runAutoHygieneLogged(loopCtx)
+				}
+			}
+		}()
+		return
+	}
+}
+
+// StopHistoryReclaimAutoHygiene cancels the background auto-hygiene loop and
+// blocks until any in-flight reclaim pass completes. It is safe before start
+// and idempotent on repeated calls.
+func (s *Service) StopHistoryReclaimAutoHygiene() {
+	if s == nil {
+		return
+	}
+	s.autoHygieneMu.Lock()
+	run := s.autoHygieneCurrent
+	s.autoHygieneMu.Unlock()
+	if run == nil {
+		return
+	}
+	run.cancel()
+	run.wg.Wait()
+}
+
+func (s *Service) isHistoryReclaimAutoHygieneRunning() bool {
+	if s == nil {
+		return false
+	}
+	s.autoHygieneMu.Lock()
+	defer s.autoHygieneMu.Unlock()
+	return s.autoHygieneCurrent != nil
 }
 
 func (s *Service) runAutoHygieneLogged(ctx context.Context) {
 	summary, err := s.RunHistoryReclaimAutoHygienePass(ctx)
 	if err != nil {
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			return
+		}
 		if s.deps.Logger != nil {
 			s.deps.Logger.Warn("storage.history_reclaim.auto_hygiene_failed", "error", err)
 		}

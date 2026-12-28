@@ -98,34 +98,18 @@ object LockScreenNotificationPrivacyPolicy {
     /**
      * Infers a fail-closed [NotificationPrivacyCategory] from push payload JSON or deep-link URI
      * when no explicit category is provided.
+     *
+     * Non-sensitive categories such as [NotificationPrivacyCategory.VOICE_PACK_INSTALL] are never
+     * inferred from untrusted remote push JSON or deep-link URIs; they may only be supplied via
+     * [explicitCategory] by a trusted local caller with no remote push payload.
      */
     fun inferCategory(
         deepLinkUri: String? = null,
         pushPayloadJson: String? = null,
         explicitCategory: NotificationPrivacyCategory? = null,
     ): NotificationPrivacyCategory {
-        if (explicitCategory != null) return explicitCategory
-
-        val kind = extractPushField(pushPayloadJson, "kind")?.lowercase(Locale.ROOT).orEmpty()
-        when (kind) {
-            "decision", "approval", "approvals", "terminal_blocked" -> {
-                return NotificationPrivacyCategory.APPROVAL_REQUEST
-            }
-            "mention", "room_mention" -> {
-                return NotificationPrivacyCategory.ROOM_MENTION
-            }
-            "voice", "voice_alert", "call" -> {
-                return NotificationPrivacyCategory.VOICE_ALERT
-            }
-            "progress", "handoff_progress" -> {
-                return NotificationPrivacyCategory.HANDOFF_PROGRESS
-            }
-            "voice_pack_install" -> {
-                return NotificationPrivacyCategory.VOICE_PACK_INSTALL
-            }
-            "message", "chat", "reply" -> {
-                return NotificationPrivacyCategory.CHAT_MESSAGE
-            }
+        if (explicitCategory != null && (isSensitive(explicitCategory) || pushPayloadJson.isNullOrBlank())) {
+            return explicitCategory
         }
 
         val uriLower = deepLinkUri?.trim()?.lowercase(Locale.ROOT).orEmpty()
@@ -135,12 +119,40 @@ object LockScreenNotificationPrivacyPolicy {
             else -> ""
         }
         val host = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
-        return when (host) {
+        val deepLinkCategory: NotificationPrivacyCategory? = when (host) {
             "approval", "approvals" -> NotificationPrivacyCategory.APPROVAL_REQUEST
             "talk", "voice" -> NotificationPrivacyCategory.VOICE_ALERT
-            "room" -> NotificationPrivacyCategory.CHAT_MESSAGE
-            else -> NotificationPrivacyCategory.CHAT_MESSAGE
+            "room", "rooms" -> NotificationPrivacyCategory.CHAT_MESSAGE
+            else -> null
         }
+
+        // Explicit approval deep links stay APPROVAL_REQUEST regardless of untrusted push JSON kind.
+        if (deepLinkCategory == NotificationPrivacyCategory.APPROVAL_REQUEST) {
+            return NotificationPrivacyCategory.APPROVAL_REQUEST
+        }
+
+        val kind = extractPushField(pushPayloadJson, "kind")?.lowercase(Locale.ROOT).orEmpty()
+        val kindCategory: NotificationPrivacyCategory? = when (kind) {
+            "decision", "approval", "approvals", "terminal_blocked" -> {
+                NotificationPrivacyCategory.APPROVAL_REQUEST
+            }
+            "mention", "room_mention" -> {
+                NotificationPrivacyCategory.ROOM_MENTION
+            }
+            "voice", "voice_alert", "call" -> {
+                NotificationPrivacyCategory.VOICE_ALERT
+            }
+            "progress", "handoff_progress" -> {
+                NotificationPrivacyCategory.HANDOFF_PROGRESS
+            }
+            "message", "chat", "reply" -> {
+                NotificationPrivacyCategory.CHAT_MESSAGE
+            }
+            else -> null
+        }
+
+        val inferred = kindCategory ?: deepLinkCategory ?: NotificationPrivacyCategory.CHAT_MESSAGE
+        return if (isSensitive(inferred)) inferred else NotificationPrivacyCategory.CHAT_MESSAGE
     }
 
     /**

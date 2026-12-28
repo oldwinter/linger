@@ -449,7 +449,72 @@ export const runnerGatewayEnvelopeSchema = {
         "system_telemetry_pinned_source",
         "runtime_catalog_diagnostic_codes",
         "runtime_diagnostics_pending",
+        "mcp_diagnosis",
       ],
+    },
+    McpFailureReason: {
+      type: "string",
+      enum: [
+        "start_failed",
+        "timeout",
+        "credentials_missing",
+        "policy_blocked",
+      ],
+    },
+    McpServerDiagnosis: {
+      type: "object",
+      additionalProperties: false,
+      required: ["server_id", "display_name", "reason", "retryable"],
+      properties: {
+        server_id: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+        },
+        display_name: {
+          type: "string",
+          minLength: 1,
+          maxLength: 120,
+        },
+        reason: {
+          $ref: "#/$defs/McpFailureReason",
+        },
+        detail: {
+          type: "string",
+          maxLength: 240,
+        },
+        retryable: {
+          type: "boolean",
+        },
+      },
+    },
+    McpDiagnosisSummary: {
+      type: "object",
+      additionalProperties: false,
+      required: ["status", "retryable"],
+      properties: {
+        status: {
+          enum: ["degraded", "healthy"],
+        },
+        servers: {
+          type: "array",
+          maxItems: 20,
+          items: {
+            $ref: "#/$defs/McpServerDiagnosis",
+          },
+        },
+        retryable: {
+          type: "boolean",
+        },
+        settings_route: {
+          type: "string",
+          maxLength: 200,
+        },
+        agent_actor_id: {
+          type: "string",
+          maxLength: 128,
+        },
+      },
     },
     ReasoningEffort: {
       type: "string",
@@ -11935,6 +12000,9 @@ export const runnerGatewayEnvelopeSchema = {
             },
             status: {
               const: "working",
+            },
+            mcp_diagnosis: {
+              $ref: "#/$defs/McpDiagnosisSummary",
             },
           },
         },

@@ -361,14 +361,20 @@ func (e AgentChangeConfirmationChangeField) Valid() bool {
 
 // Defines values for AgentChangeDecisionViewAction.
 const (
-	AgentChangeConfirmationActionCreate AgentChangeDecisionViewAction = "create"
-	AgentChangeConfirmationActionUpdate AgentChangeDecisionViewAction = "update"
+	AgentChangeConfirmationActionCreate       AgentChangeDecisionViewAction = "create"
+	AgentChangeConfirmationActionSkillInstall AgentChangeDecisionViewAction = "skill_install"
+	AgentChangeConfirmationActionSkillPublish AgentChangeDecisionViewAction = "skill_publish"
+	AgentChangeConfirmationActionUpdate       AgentChangeDecisionViewAction = "update"
 )
 
 // Valid indicates whether the value is a known member of the AgentChangeDecisionViewAction enum.
 func (e AgentChangeDecisionViewAction) Valid() bool {
 	switch e {
 	case AgentChangeConfirmationActionCreate:
+		return true
+	case AgentChangeConfirmationActionSkillInstall:
+		return true
+	case AgentChangeConfirmationActionSkillPublish:
 		return true
 	case AgentChangeConfirmationActionUpdate:
 		return true
@@ -962,6 +968,24 @@ func (e AgentRuntimeActivityOutcome) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeActivityStartedEventToolActivityKind.
+const (
+	Python AgentRuntimeActivityStartedEventToolActivityKind = "python"
+	Shell  AgentRuntimeActivityStartedEventToolActivityKind = "shell"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeActivityStartedEventToolActivityKind enum.
+func (e AgentRuntimeActivityStartedEventToolActivityKind) Valid() bool {
+	switch e {
+	case Python:
+		return true
+	case Shell:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeCreatePlacementType.
 const (
 	AgentRuntimeCreatePlacementTypeLocal AgentRuntimeCreatePlacementType = "local"
@@ -1109,6 +1133,48 @@ func (e AgentRuntimeLastUsageSource) Valid() bool {
 	case AgentRuntimeLastUsageSourceNativeStep:
 		return true
 	case AgentRuntimeLastUsageSourceTranscriptStep:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRuntimeMcpDiagnosisStatus.
+const (
+	AgentRuntimeMcpDiagnosisStatusDegraded AgentRuntimeMcpDiagnosisStatus = "degraded"
+	AgentRuntimeMcpDiagnosisStatusHealthy  AgentRuntimeMcpDiagnosisStatus = "healthy"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeMcpDiagnosisStatus enum.
+func (e AgentRuntimeMcpDiagnosisStatus) Valid() bool {
+	switch e {
+	case AgentRuntimeMcpDiagnosisStatusDegraded:
+		return true
+	case AgentRuntimeMcpDiagnosisStatusHealthy:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRuntimeMcpFailureReason.
+const (
+	AgentRuntimeMcpFailureReasonCredentialsMissing AgentRuntimeMcpFailureReason = "credentials_missing"
+	AgentRuntimeMcpFailureReasonPolicyBlocked      AgentRuntimeMcpFailureReason = "policy_blocked"
+	AgentRuntimeMcpFailureReasonStartFailed        AgentRuntimeMcpFailureReason = "start_failed"
+	AgentRuntimeMcpFailureReasonTimeout            AgentRuntimeMcpFailureReason = "timeout"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeMcpFailureReason enum.
+func (e AgentRuntimeMcpFailureReason) Valid() bool {
+	switch e {
+	case AgentRuntimeMcpFailureReasonCredentialsMissing:
+		return true
+	case AgentRuntimeMcpFailureReasonPolicyBlocked:
+		return true
+	case AgentRuntimeMcpFailureReasonStartFailed:
+		return true
+	case AgentRuntimeMcpFailureReasonTimeout:
 		return true
 	default:
 		return false
@@ -14324,6 +14390,24 @@ func (e RoomRunVisibilityKind) Valid() bool {
 	}
 }
 
+// Defines values for RoomRunningActivityKind.
+const (
+	RoomRunningActivityKindPython RoomRunningActivityKind = "python"
+	RoomRunningActivityKindShell  RoomRunningActivityKind = "shell"
+)
+
+// Valid indicates whether the value is a known member of the RoomRunningActivityKind enum.
+func (e RoomRunningActivityKind) Valid() bool {
+	switch e {
+	case RoomRunningActivityKindPython:
+		return true
+	case RoomRunningActivityKindShell:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomSidebarSortMode.
 const (
 	RoomSidebarSortModeDefault      RoomSidebarSortMode = "default"
@@ -15347,6 +15431,27 @@ func (e SideChatRunState) Valid() bool {
 	}
 }
 
+// Defines values for SkillAllowedToolsStatus.
+const (
+	SkillAllowedToolsStatusDeclared SkillAllowedToolsStatus = "declared"
+	SkillAllowedToolsStatusElevated SkillAllowedToolsStatus = "elevated"
+	SkillAllowedToolsStatusEmpty    SkillAllowedToolsStatus = "empty"
+)
+
+// Valid indicates whether the value is a known member of the SkillAllowedToolsStatus enum.
+func (e SkillAllowedToolsStatus) Valid() bool {
+	switch e {
+	case SkillAllowedToolsStatusDeclared:
+		return true
+	case SkillAllowedToolsStatusElevated:
+		return true
+	case SkillAllowedToolsStatusEmpty:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SkillManifestAccessScope.
 const (
 	SkillManifestAccessScopeOwner    SkillManifestAccessScope = "owner"
@@ -15473,6 +15578,24 @@ func (e SkillRehearsalTrialStatus) Valid() bool {
 	case SkillTrialOK:
 		return true
 	case SkillTrialUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SkillReviewAction.
+const (
+	SkillReviewActionInstall SkillReviewAction = "install"
+	SkillReviewActionPublish SkillReviewAction = "publish"
+)
+
+// Valid indicates whether the value is a known member of the SkillReviewAction enum.
+func (e SkillReviewAction) Valid() bool {
+	switch e {
+	case SkillReviewActionInstall:
+		return true
+	case SkillReviewActionPublish:
 		return true
 	default:
 		return false
@@ -19593,13 +19716,16 @@ type AgentChangeConfirmationChange struct {
 // AgentChangeConfirmationChangeField defines model for AgentChangeConfirmationChange.Field.
 type AgentChangeConfirmationChangeField string
 
-// AgentChangeDecisionView The view of an agent_change decision: an Agent asked to create an Agent or to change an Agent's name, description, or prompt, which requires the Sponsor to approve it.
+// AgentChangeDecisionView The view of an agent_change decision: an Agent asked to create an Agent, change an Agent's name, description, or prompt, or publish/install a Skill package, which requires the Sponsor to approve it.
 type AgentChangeDecisionView struct {
 	Action AgentChangeDecisionViewAction `json:"action"`
 
 	// AgentName The changed Agent's current name, or the new Agent's name.
 	AgentName string                          `json:"agent_name"`
 	Changes   []AgentChangeConfirmationChange `json:"changes"`
+
+	// SkillReview Security review details for an Agent-triggered Skill publish or install confirmation card.
+	SkillReview *AgentSkillReviewView `json:"skill_review,omitempty"`
 
 	// TargetActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TargetActorId *Id `json:"target_actor_id,omitempty"`
@@ -20456,8 +20582,14 @@ type AgentRuntimeActivityStartedEvent struct {
 	Kind     AgentRuntimeActivityKind      `json:"kind"`
 	Progress *AgentRuntimeActivityProgress `json:"progress,omitempty"`
 	Title    string                        `json:"title"`
-	Type     string                        `json:"type"`
+
+	// ToolActivityKind Optional bounded tool execution category (shell or python) preserved across redacted delegated Task presentations without exposing raw command strings, arguments, or secrets.
+	ToolActivityKind *AgentRuntimeActivityStartedEventToolActivityKind `json:"tool_activity_kind,omitempty"`
+	Type             string                                            `json:"type"`
 }
+
+// AgentRuntimeActivityStartedEventToolActivityKind Optional bounded tool execution category (shell or python) preserved across redacted delegated Task presentations without exposing raw command strings, arguments, or secrets.
+type AgentRuntimeActivityStartedEventToolActivityKind string
 
 // AgentRuntimeActivityUpdatedEvent defines model for AgentRuntimeActivityUpdatedEvent.
 type AgentRuntimeActivityUpdatedEvent struct {
@@ -20531,6 +20663,9 @@ type AgentRuntimeExecutionFailure struct {
 	// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
 	ExecutableOverrideSource *ExecutableOverrideSource `json:"executable_override_source,omitempty"`
 
+	// McpDiagnosis Bounded, sanitized MCP availability diagnosis scoped to the active Room and Agent.
+	McpDiagnosis *AgentRuntimeMcpDiagnosis `json:"mcp_diagnosis,omitempty"`
+
 	// ProfileId Optional subscription account profile identifier associated with the failure.
 	ProfileId *string `json:"profile_id,omitempty"`
 
@@ -20548,6 +20683,37 @@ type AgentRuntimeInt64 = string
 
 // AgentRuntimeLastUsageSource Verified single-step provenance of last_usage: native_step (per-request response on non-ACP runtimes), transcript_step (per-step transcript record on ACP runtimes), or context_used (single-step usage_update.used context reading). Omitted when unverified or scrubbed.
 type AgentRuntimeLastUsageSource string
+
+// AgentRuntimeMcpDiagnosis Bounded, sanitized MCP availability diagnosis scoped to the active Room and Agent.
+type AgentRuntimeMcpDiagnosis struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId *Id                               `json:"agent_actor_id,omitempty"`
+	Retryable    bool                              `json:"retryable"`
+	Servers      *[]AgentRuntimeMcpServerDiagnosis `json:"servers,omitempty"`
+
+	// SettingsRoute Safe relative Tenant settings route/anchor for inspecting this Agent's MCP configuration.
+	SettingsRoute *string `json:"settings_route,omitempty"`
+
+	// Status degraded when one or more bound MCP servers failed; healthy clears prior stale diagnosis.
+	Status AgentRuntimeMcpDiagnosisStatus `json:"status"`
+}
+
+// AgentRuntimeMcpDiagnosisStatus degraded when one or more bound MCP servers failed; healthy clears prior stale diagnosis.
+type AgentRuntimeMcpDiagnosisStatus string
+
+// AgentRuntimeMcpFailureReason Structured cause of a bound MCP server failure; never derived from prose matching.
+type AgentRuntimeMcpFailureReason string
+
+// AgentRuntimeMcpServerDiagnosis Sanitized per-server MCP failure diagnosis without tokens, secrets, or local file paths.
+type AgentRuntimeMcpServerDiagnosis struct {
+	Detail      *string `json:"detail,omitempty"`
+	DisplayName string  `json:"display_name"`
+
+	// Reason Structured cause of a bound MCP server failure; never derived from prose matching.
+	Reason    AgentRuntimeMcpFailureReason `json:"reason"`
+	Retryable bool                         `json:"retryable"`
+	ServerId  string                       `json:"server_id"`
+}
 
 // AgentRuntimePersistedPresentationEvent defines model for AgentRuntimePersistedPresentationEvent.
 type AgentRuntimePersistedPresentationEvent struct {
@@ -20701,6 +20867,9 @@ type AgentRuntimeWorkingStatusChangedEvent struct {
 	// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
 	GoalState *GoalState `json:"goal_state,omitempty"`
 
+	// McpDiagnosis Bounded, sanitized MCP availability diagnosis scoped to the active Room and Agent.
+	McpDiagnosis *AgentRuntimeMcpDiagnosis `json:"mcp_diagnosis,omitempty"`
+
 	// QueueAhead Optional 1-indexed position in the model or capacity wait queue when status is queued (0 when admitted).
 	QueueAhead *int32 `json:"queue_ahead,omitempty"`
 
@@ -20787,6 +20956,26 @@ type AgentSkillRegistration struct {
 
 	// SkillId Stable, case-sensitive logical Skill identifier.
 	SkillId SkillIdentifier `json:"skill_id"`
+}
+
+// AgentSkillReviewView Security review details for an Agent-triggered Skill publish or install confirmation card.
+type AgentSkillReviewView struct {
+	Action SkillReviewAction `json:"action"`
+
+	// AllowedTools Pre-allowed tools declared in SKILL.md allowed-tools frontmatter.
+	AllowedTools       []string                `json:"allowed_tools"`
+	AllowedToolsStatus SkillAllowedToolsStatus `json:"allowed_tools_status"`
+	Description        *string                 `json:"description,omitempty"`
+
+	// ElevatedTools Subset of allowed_tools that grant broad shell, desktop, filesystem, or wildcard access.
+	ElevatedTools   *[]string `json:"elevated_tools,omitempty"`
+	FileCount       int       `json:"file_count"`
+	ManifestVersion *string   `json:"manifest_version,omitempty"`
+	PackageSha256   string    `json:"package_sha256"`
+	SkillName       string    `json:"skill_name"`
+
+	// Source Sanitized Skill source or origin without credentials or sensitive local paths.
+	Source string `json:"source"`
 }
 
 // AgentTemplateCategory Functional domain grouping for a built-in Agent template package.
@@ -23713,7 +23902,7 @@ type DecisionRequestDecision string
 
 // DecisionRequestedMessageCard A request waiting on one Human's decision. TeamHub runs what the decision approves and reports the result to the requesting Agent. Exactly the view property named by kind is present; all AnotherMe setup kinds use profile_setup.
 type DecisionRequestedMessageCard struct {
-	// AgentChange The view of an agent_change decision: an Agent asked to create an Agent or to change an Agent's name, description, or prompt, which requires the Sponsor to approve it.
+	// AgentChange The view of an agent_change decision: an Agent asked to create an Agent, change an Agent's name, description, or prompt, or publish/install a Skill package, which requires the Sponsor to approve it.
 	AgentChange *AgentChangeDecisionView `json:"agent_change,omitempty"`
 	Answer      *DecisionAnswer          `json:"answer,omitempty"`
 
@@ -36590,6 +36779,9 @@ type RoomRunUsageSummary struct {
 // RoomRunVisibilityKind Presentation classification for a Room Run status dock: foreground for active human chat or human-steered work, starting while queued or cold-starting before provider readiness, and background_* for quiet special wakes.
 type RoomRunVisibilityKind string
 
+// RoomRunningActivityKind Strict bounded execution category of a running Room's currently active tool call (shell command or Python script).
+type RoomRunningActivityKind string
+
 // RoomSeq Monotonically increasing sequence allocated within one Room.
 type RoomSeq = int64
 
@@ -37757,6 +37949,9 @@ type SideChatUpdateRequest struct {
 	Title                   *string               `json:"title,omitempty"`
 }
 
+// SkillAllowedToolsStatus defines model for SkillAllowedToolsStatus.
+type SkillAllowedToolsStatus string
+
 // SkillIdentifier Stable, case-sensitive logical Skill identifier.
 type SkillIdentifier = string
 
@@ -37941,6 +38136,9 @@ type SkillRestoreResult struct {
 	Binding  *AgentSkillBinding `json:"binding,omitempty"`
 	Manifest SkillManifest      `json:"manifest"`
 }
+
+// SkillReviewAction defines model for SkillReviewAction.
+type SkillReviewAction string
 
 // SkillSegment defines model for SkillSegment.
 type SkillSegment struct {
@@ -39276,6 +39474,9 @@ type TenantRoomActivity struct {
 
 	// FailedRooms Structured details for each failed Room in failed_room_ids (latest failed Local Run in the last 7 days with no running Local Run). Optional for backward compatibility with older clients.
 	FailedRooms *[]TenantFailedRoomRun `json:"failed_rooms,omitempty"`
+
+	// RunningRoomActivities Optional map of authorized running Room ID to its currently active bounded tool execution category (shell or python), derived server-side without exposing raw commands or arguments. Rooms currently thinking or running other tools are omitted. Optional for backward compatibility with tolerant OpenAPI clients.
+	RunningRoomActivities *map[string]RoomRunningActivityKind `json:"running_room_activities,omitempty"`
 
 	// RunningRoomIds Room IDs with at least one visible active (queued or running) Local Run in an active Room Agent membership that has not replied (see RoomRunStatus.replied). Work in a Thread counts for its parent Room. An empty array means no visible Room is working.
 	RunningRoomIds []string `json:"running_room_ids"`

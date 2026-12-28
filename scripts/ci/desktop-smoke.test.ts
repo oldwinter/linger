@@ -794,14 +794,49 @@ describe("desktop release workflow and action YAML sanity", () => {
 });
 
 describe("runPackagedInstallerPiSmoke", () => {
-  it("runs security checks, loopback audit, Pi preparation, Pi RPC probe, and cleans up the installer", async () => {
+  it("fails fast when daemonExecutable is omitted or blank", async () => {
+    const dir = await makeTempDir("linger-installer-missing-daemon-");
+    const home = join(dir, "home");
+    const base = {
+      nodeExecutable: process.execPath,
+      installerEntry: join(dir, "unused-installer.mjs"),
+      home,
+      bundledPi: join(dir, "unused-pi"),
+      extension: join(dir, "pi-mcp.mjs"),
+      platform: process.platform,
+    };
+
+    await expect(runPackagedInstallerPiSmoke(base)).rejects.toThrow(
+      /Expected a non-empty daemonExecutable path for LINGER_COMPUTER_DAEMON/,
+    );
+    await expect(
+      runPackagedInstallerPiSmoke({ ...base, daemonExecutable: "" }),
+    ).rejects.toThrow(
+      /Expected a non-empty daemonExecutable path for LINGER_COMPUTER_DAEMON/,
+    );
+    await expect(
+      runPackagedInstallerPiSmoke({ ...base, daemonExecutable: "   " }),
+    ).rejects.toThrow(
+      /Expected a non-empty daemonExecutable path for LINGER_COMPUTER_DAEMON/,
+    );
+    expect(existsSync(home)).toBe(false);
+  });
+
+  it("runs security checks, loopback audit, Pi preparation, Pi RPC probe, passes LINGER_COMPUTER_DAEMON, and cleans up the installer", async () => {
     const dir = await makeTempDir("linger-installer-e2e-");
     const home = join(dir, "home");
+    const daemonExecutable = join(
+      dir,
+      process.platform === "win32"
+        ? "linger-computer-daemon.exe"
+        : "linger-computer-daemon",
+    );
     const installerEntry = join(dir, "fake-installer.mjs");
     const extension = join(dir, "pi-mcp.mjs");
     const piScript = join(dir, "fake-pi.cjs");
     const piArgsRecord = join(dir, "pi-args.json");
     const installerPidFile = join(dir, "installer.pid");
+    const installerEnvFile = join(dir, "installer-env.json");
 
     await writeFile(extension, "export {};\n");
     await writeFile(
@@ -867,6 +902,12 @@ describe("runPackagedInstallerPiSmoke", () => {
           const { port } = server.address();
           origin = "http://127.0.0.1:" + port;
           await writeFile(${JSON.stringify(installerPidFile)}, String(process.pid));
+          await writeFile(
+            ${JSON.stringify(installerEnvFile)},
+            JSON.stringify({
+              LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON ?? null,
+            }),
+          );
           const launcherDir = join(smokeHome, "installer");
           await mkdir(launcherDir, { recursive: true });
           await writeFile(
@@ -913,10 +954,12 @@ describe("runPackagedInstallerPiSmoke", () => {
       await chmod(bundledPi, 0o755);
     }
 
+    vi.stubEnv("LINGER_COMPUTER_DAEMON", join(dir, "ambient-stale-daemon"));
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
       await runPackagedInstallerPiSmoke({
         nodeExecutable: process.execPath,
+        daemonExecutable,
         installerEntry,
         home,
         bundledPi,
@@ -926,7 +969,13 @@ describe("runPackagedInstallerPiSmoke", () => {
       });
     } finally {
       logSpy.mockRestore();
+      vi.unstubAllEnvs();
     }
+
+    const installerEnv = JSON.parse(
+      await readFile(installerEnvFile, "utf8"),
+    ) as { LINGER_COMPUTER_DAEMON: string | null };
+    expect(installerEnv.LINGER_COMPUTER_DAEMON).toBe(daemonExecutable);
 
     const piArgs = JSON.parse(await readFile(piArgsRecord, "utf8")) as string[];
     expect(piArgs).toContain("--extension");

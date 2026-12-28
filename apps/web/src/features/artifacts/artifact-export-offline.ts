@@ -232,7 +232,10 @@ export function buildOfflinePrintableHtml(input: {
     const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/iu.exec(cleaned);
     bodyInner = bodyMatch ? bodyMatch[1]! : cleaned;
   } else if (input.inlineImageDataUrl) {
-    bodyInner = `<figure style="margin:0;text-align:center;"><img src="${escapeXml(input.inlineImageDataUrl)}" alt="${safeTitle}" style="max-width:100%;height:auto;" /></figure>`;
+    const trimmedImageUrl = input.inlineImageDataUrl.trim();
+    bodyInner = isSafeOfflineImageUrl(trimmedImageUrl)
+      ? `<figure style="margin:0;text-align:center;"><img src="${escapeXml(trimmedImageUrl)}" alt="${safeTitle}" style="max-width:100%;height:auto;" /></figure>`
+      : "";
   } else {
     const sourceKind =
       input.kind === "csv"

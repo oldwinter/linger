@@ -759,6 +759,7 @@ describe("browser-environments-lingerx", () => {
     const dir = path.dirname(fileURLToPath(import.meta.url));
     for (const file of [
       "browser-environments-lingerx.ts",
+      "browser-environments-cookies-lingerx.ts",
       "preview-views.ts",
     ]) {
       const source = fs.readFileSync(path.join(dir, file), "utf8");

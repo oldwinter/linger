@@ -1,0 +1,63 @@
+{
+  "htmlArtifactWorkbenchLingerx": {
+    "browserPreferenceLabel": "HTML 预览视口预设",
+    "workbenchToolbarAria": "HTML 预览控制栏",
+    "viewportGroupAria": "预览视口宽度",
+    "viewportAuto": "自适应",
+    "viewportDesktop": "桌面",
+    "viewportTablet": "平板",
+    "viewportMobile": "手机",
+    "viewportScaleBadge": "{width} · {percent}%",
+    "modeGroupAria": "交互模式",
+    "modeView": "查看",
+    "modeAnnotate": "批注",
+    "modeViewTitle": "查看模式（V）",
+    "modeAnnotateTitle": "批注模式（C）",
+    "annotateHint": "点击页面任意位置添加批注",
+    "annotateFallbackHint": "点击预览画面任意位置添加批注",
+    "runtimeErrorsCount": {
+      "other": "{count} 个错误"
+    },
+    "runtimeErrorsToggleAria": {
+      "other": "展开或收起 {count} 个运行错误"
+    },
+    "runtimeErrorsTitle": "捕获的运行错误",
+    "clearErrors": "清空",
+    "askAssistantToFix": "让助手修复",
+    "copyErrorsForAssistant": "复制修复提示",
+    "errorsSentToDraft": "已追加到回复草稿",
+    "errorsCopied": "已复制修复提示",
+    "errorLineLocation": "第 {line} 行",
+    "errorLineColLocation": "第 {line} 行，第 {col} 列",
+    "errorRepeatCount": "×{count}",
+    "errorKindRejection": "异步异常",
+    "errorKindRuntime": "运行错误",
+    "pinBubbleTitle": "批注 #{index}",
+    "pinCommentPlaceholder": "描述希望修改的内容…",
+    "pinCommentAria": "第 {index} 条批注内容",
+    "pinSave": "保存",
+    "pinCancel": "取消",
+    "pinShortcutHint": "Ctrl/Cmd+Enter 保存 · Esc 取消",
+    "pinBadgeAria": "打开第 {index} 条批注",
+    "annotationsTrayAria": "批注列表",
+    "annotationsCount": {
+      "other": "{count} 条批注"
+    },
+    "editPinAria": "编辑第 {index} 条批注",
+    "deletePinAria": "删除第 {index} 条批注",
+    "clearAllPins": "清空全部",
+    "sendMergedPins": "合并发送给助手（{count} 条）",
+    "copyMergedPins": "复制合并批注（{count} 条）",
+    "pinsSentToDraft": "已将批注追加到回复草稿",
+    "pinsCopied": "已复制合并批注",
+    "maxPinsReached": "当前预览已达到 30 条批注上限",
+    "loadingSource": "正在准备交互预览…",
+    "clipboardFailed": "无法复制到剪贴板",
+    "unnamedRegion": "选定区域",
+    "promptFixHeader": "请修复预览「{filename}」（{viewport}）时出现的以下运行错误：",
+    "promptAnnotationsHeader": "请根据以下 {count} 条批注修改「{filename}」（{viewport}）：",
+    "promptTargetLabel": "位置",
+    "promptTextLabel": "文本",
+    "promptCoordsLabel": "坐标"
+  }
+}

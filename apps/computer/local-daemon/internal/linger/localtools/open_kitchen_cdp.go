@@ -627,6 +627,182 @@ func clearOpenKitchenSiteViaCDP(ctx context.Context, browserEndpoint, domain str
 	return errors.Join(errs...)
 }
 
+type cdpCookieRollbackSnapshot struct {
+	restore []parsedBrowserCookie
+	delete  []parsedBrowserCookie
+}
+
+func cdpCookieIdentityKey(name, domain, cookiePath string) string {
+	host := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	p := strings.TrimSpace(cookiePath)
+	if p == "" || !strings.HasPrefix(p, "/") {
+		p = "/"
+	}
+	return name + "\x00" + host + "\x00" + p
+}
+
+// snapshotOpenKitchenCookiesViaCDP captures the exact pre-import state of every
+// cookie key that incoming will touch on browserEndpoint. Fails closed on any
+// CDP/transport error so callers never mutate any browser before snapshotting.
+func snapshotOpenKitchenCookiesViaCDP(ctx context.Context, browserEndpoint string, incoming []parsedBrowserCookie) (*cdpCookieRollbackSnapshot, error) {
+	if len(incoming) == 0 {
+		return &cdpCookieRollbackSnapshot{}, nil
+	}
+	targets, err := listOpenKitchenCDPTargets(ctx, browserEndpoint)
+	if err != nil {
+		return nil, err
+	}
+	wsURL, cookieMethod, err := openKitchenStorageTarget(ctx, browserEndpoint, targets)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := openKitchenCDPCall(ctx, wsURL, cookieMethod, nil)
+	if err != nil {
+		return nil, fmt.Errorf("cdp snapshot %s: %w", cookieMethod, err)
+	}
+	type cdpExistingCookie struct {
+		Name     string  `json:"name"`
+		Value    string  `json:"value"`
+		Domain   string  `json:"domain"`
+		Path     string  `json:"path"`
+		Secure   bool    `json:"secure"`
+		HTTPOnly bool    `json:"httpOnly"`
+		SameSite string  `json:"sameSite"`
+		Expires  float64 `json:"expires"`
+		Session  bool    `json:"session"`
+	}
+	var payload struct {
+		Cookies []cdpExistingCookie `json:"cookies"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("cdp snapshot decode %s: %w", cookieMethod, err)
+	}
+
+	existingByKey := make(map[string][]parsedBrowserCookie, len(payload.Cookies))
+	for _, rawCookie := range payload.Cookies {
+		if rawCookie.Name == "" || rawCookie.Domain == "" {
+			continue
+		}
+		p := strings.TrimSpace(rawCookie.Path)
+		if p == "" || !strings.HasPrefix(p, "/") {
+			p = "/"
+		}
+		exp := rawCookie.Expires
+		if rawCookie.Session || exp <= 0 {
+			exp = 0
+		}
+		dom := strings.ToLower(strings.TrimSpace(rawCookie.Domain))
+		converted := parsedBrowserCookie{
+			Name:     rawCookie.Name,
+			Value:    rawCookie.Value,
+			Domain:   dom,
+			HostOnly: !strings.HasPrefix(dom, "."),
+			Path:     p,
+			Secure:   rawCookie.Secure,
+			HTTPOnly: rawCookie.HTTPOnly,
+			SameSite: normalizeCookieSameSite(rawCookie.SameSite),
+			Expires:  exp,
+		}
+		key := cdpCookieIdentityKey(converted.Name, converted.Domain, converted.Path)
+		existingByKey[key] = append(existingByKey[key], converted)
+	}
+
+	snap := &cdpCookieRollbackSnapshot{}
+	seenKey := make(map[string]bool, len(incoming))
+	seenDeleteKey := make(map[string]bool, len(incoming))
+	for _, inc := range incoming {
+		key := cdpCookieIdentityKey(inc.Name, inc.Domain, inc.Path)
+		priors := existingByKey[key]
+		if !seenKey[key] {
+			seenKey[key] = true
+			snap.restore = append(snap.restore, priors...)
+		}
+		hasMatchingScope := false
+		for _, prior := range priors {
+			if prior.HostOnly == inc.HostOnly {
+				hasMatchingScope = true
+				break
+			}
+		}
+		if !hasMatchingScope {
+			delKey := fmt.Sprintf("%s\x00%t", key, inc.HostOnly)
+			if !seenDeleteKey[delKey] {
+				seenDeleteKey[delKey] = true
+				snap.delete = append(snap.delete, parsedBrowserCookie{
+					Name:     inc.Name,
+					Value:    "",
+					Domain:   inc.Domain,
+					HostOnly: inc.HostOnly,
+					Path:     inc.Path,
+					Secure:   inc.Secure,
+					HTTPOnly: inc.HTTPOnly,
+					SameSite: inc.SameSite,
+					Expires:  expiredCookieUnixTimestamp,
+				})
+			}
+		}
+	}
+	return snap, nil
+}
+
+// rollbackOpenKitchenCookiesViaCDP compensates a previously acknowledged CDP
+// target back to its pre-import snapshot, deleting newly inserted cookies and
+// restoring overwritten prior cookies. Never swallows rollback errors.
+func rollbackOpenKitchenCookiesViaCDP(ctx context.Context, browserEndpoint string, snap *cdpCookieRollbackSnapshot) error {
+	if snap == nil || (len(snap.restore) == 0 && len(snap.delete) == 0) {
+		return nil
+	}
+	rbCtx := ctx
+	var cancel context.CancelFunc
+	if ctx.Err() != nil {
+		rbCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), openKitchenCDPTimeout)
+		defer cancel()
+	}
+	targets, err := listOpenKitchenCDPTargets(rbCtx, browserEndpoint)
+	if err != nil {
+		return err
+	}
+	wsURL, cookieMethod, err := openKitchenStorageTarget(rbCtx, browserEndpoint, targets)
+	if err != nil {
+		return err
+	}
+
+	var errs []error
+	if cookieMethod == "Network.getAllCookies" {
+		for _, delCookie := range snap.delete {
+			params := map[string]any{
+				"name": delCookie.Name,
+				"url":  cookieSetURL(delCookie),
+			}
+			if !delCookie.HostOnly {
+				params["domain"] = delCookie.Domain
+			}
+			if delCookie.Path != "" {
+				params["path"] = delCookie.Path
+			}
+			if _, dErr := openKitchenCDPCall(rbCtx, wsURL, "Network.deleteCookies", params); dErr != nil {
+				errs = append(errs, dErr)
+			}
+		}
+		if len(snap.restore) > 0 {
+			if rErr := setOpenKitchenCookiesViaCDP(rbCtx, browserEndpoint, snap.restore); rErr != nil {
+				errs = append(errs, rErr)
+			}
+		}
+		return errors.Join(errs...)
+	}
+
+	// On browser-level targets (Storage.setCookies), apply expired tombstones
+	// for newly created cookies first, then restore exact pre-existing cookies.
+	combined := make([]parsedBrowserCookie, 0, len(snap.delete)+len(snap.restore))
+	combined = append(combined, snap.delete...)
+	combined = append(combined, snap.restore...)
+	if err := setOpenKitchenCookiesViaCDP(rbCtx, browserEndpoint, combined); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
 // setOpenKitchenCookiesViaCDP injects validated single-domain cookies into a
 // running managed browser via CDP Storage.setCookies without logging values.
 func setOpenKitchenCookiesViaCDP(ctx context.Context, browserEndpoint string, cookies []parsedBrowserCookie) error {
@@ -647,10 +823,12 @@ func setOpenKitchenCookiesViaCDP(ctx context.Context, browserEndpoint string, co
 			"name":     c.Name,
 			"value":    c.Value,
 			"url":      cookieSetURL(c),
-			"domain":   c.Domain,
 			"path":     c.Path,
 			"secure":   c.Secure,
 			"httpOnly": c.HTTPOnly,
+		}
+		if !c.HostOnly {
+			entry["domain"] = c.Domain
 		}
 		if c.SameSite != "" {
 			entry["sameSite"] = c.SameSite

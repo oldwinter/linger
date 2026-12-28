@@ -317,24 +317,84 @@ func TestWindowsDesktopBridgeAuthDrainDetachReattachAndShutdown(t *testing.T) {
 	}
 }
 
-func buildWinGoBinary(t *testing.T, pkg, outPath string) {
+type cachedWinBinary struct {
+	once sync.Once
+	data []byte
+	err  error
+}
+
+var (
+	winGoBinariesMu sync.Mutex
+	winGoBinaries   = map[string]*cachedWinBinary{}
+	winStubNodeBin  cachedWinBinary
+)
+
+func getWinGoBinaryCacheEntry(pkg string) *cachedWinBinary {
+	winGoBinariesMu.Lock()
+	defer winGoBinariesMu.Unlock()
+	entry, ok := winGoBinaries[pkg]
+	if !ok {
+		entry = &cachedWinBinary{}
+		winGoBinaries[pkg] = entry
+	}
+	return entry
+}
+
+func writeCachedWinBinary(t *testing.T, outPath string, data []byte) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 		t.Fatalf("mkdir %s: %v", filepath.Dir(outPath), err)
 	}
-	cmd := exec.Command("go", "build", "-o", outPath, pkg)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("go build %s failed: %v\n%s", pkg, err, out.String())
+	if err := os.WriteFile(outPath, data, 0o700); err != nil {
+		t.Fatalf("write %s: %v", outPath, err)
 	}
+}
+
+func buildWinGoBinary(t *testing.T, pkg, outPath string) {
+	t.Helper()
+	entry := getWinGoBinaryCacheEntry(pkg)
+	entry.once.Do(func() {
+		dir, err := os.MkdirTemp("", "linger-win-go-bin-*")
+		if err != nil {
+			entry.err = fmt.Errorf("create temp dir for %s build: %w", pkg, err)
+			return
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+
+		tmpOut := filepath.Join(dir, "binary.exe")
+		cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-o", tmpOut, pkg)
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		if err := cmd.Run(); err != nil {
+			entry.err = fmt.Errorf("go build %s failed: %w\n%s", pkg, err, out.String())
+			return
+		}
+		data, err := os.ReadFile(tmpOut)
+		if err != nil {
+			entry.err = fmt.Errorf("read built %s binary: %w", pkg, err)
+			return
+		}
+		entry.data = data
+	})
+	if entry.err != nil {
+		t.Fatal(entry.err)
+	}
+	writeCachedWinBinary(t, outPath, entry.data)
 }
 
 func buildWinStubNodeExe(t *testing.T, outPath string) {
 	t.Helper()
-	srcDir := t.TempDir()
-	src := `package main
+	winStubNodeBin.once.Do(func() {
+		srcDir, err := os.MkdirTemp("", "linger-win-stub-node-*")
+		if err != nil {
+			winStubNodeBin.err = fmt.Errorf("create temp dir for windows stub node.exe: %w", err)
+			return
+		}
+		defer func() { _ = os.RemoveAll(srcDir) }()
+
+		src := `package main
 
 import (
 	"fmt"
@@ -360,24 +420,36 @@ func main() {
 	fmt.Printf("pi-ok entry=%s args=%s\n", entry, strings.Join(rest, " "))
 }
 `
-	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module winstubnode\n\ngo 1.24\n"), 0o600); err != nil {
-		t.Fatalf("write stub go.mod: %v", err)
+		if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module winstubnode\n\ngo 1.24\n"), 0o600); err != nil {
+			winStubNodeBin.err = fmt.Errorf("write stub go.mod: %w", err)
+			return
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(src), 0o600); err != nil {
+			winStubNodeBin.err = fmt.Errorf("write stub main.go: %w", err)
+			return
+		}
+		tmpOut := filepath.Join(srcDir, "node.exe")
+		cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-o", tmpOut, ".")
+		cmd.Dir = srcDir
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK=off")
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		if err := cmd.Run(); err != nil {
+			winStubNodeBin.err = fmt.Errorf("build windows stub node.exe failed: %w\n%s", err, out.String())
+			return
+		}
+		data, err := os.ReadFile(tmpOut)
+		if err != nil {
+			winStubNodeBin.err = fmt.Errorf("read windows stub node.exe: %w", err)
+			return
+		}
+		winStubNodeBin.data = data
+	})
+	if winStubNodeBin.err != nil {
+		t.Fatal(winStubNodeBin.err)
 	}
-	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(src), 0o600); err != nil {
-		t.Fatalf("write stub main.go: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
-		t.Fatalf("mkdir %s: %v", filepath.Dir(outPath), err)
-	}
-	cmd := exec.Command("go", "build", "-o", outPath, ".")
-	cmd.Dir = srcDir
-	cmd.Env = append(os.Environ(), "GOWORK=off")
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("build windows stub node.exe failed: %v\n%s", err, out.String())
-	}
+	writeCachedWinBinary(t, outPath, winStubNodeBin.data)
 }
 
 func writeWinStagedComputerToolsFixture(t *testing.T, toolsDir, piLauncherBin string) {

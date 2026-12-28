@@ -13,6 +13,43 @@ func (s *Service) HydrateCards(ctx context.Context, messageIDs []string) (map[st
 	return hydrateCards(ctx, store.New(s.pool), messageIDs)
 }
 
+// SnapshotCards projects Human-visible cards for messageIDs in tenantID within
+// the caller's consistent snapshot. Message IDs without a card in tenantID are
+// omitted, matching SnapshotCard.
+func SnapshotCards(ctx context.Context, queries *store.Queries, tenantID string, messageIDs []string) (map[string]json.RawMessage, error) {
+	result := make(map[string]json.RawMessage, len(messageIDs))
+	if tenantID == "" || len(messageIDs) == 0 {
+		return result, nil
+	}
+	uniqueIDs := uniqueStringsPreservingOrder(messageIDs)
+	records, err := queries.ListMessageCardsByTenant(ctx, store.ListMessageCardsByTenantParams{
+		TenantID:   tenantID,
+		MessageIds: uniqueIDs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(records) == 0 {
+		return result, nil
+	}
+	foundIDs := make([]string, len(records))
+	for i, record := range records {
+		foundIDs[i] = record.MessageID
+	}
+	tenantDecisions, err := queries.ListDecisionsByTenantMessages(ctx, store.ListDecisionsByTenantMessagesParams{
+		TenantID:   tenantID,
+		MessageIds: foundIDs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	decisions := make([]decisionRecord, len(tenantDecisions))
+	for i, row := range tenantDecisions {
+		decisions[i] = decisionRecord(row)
+	}
+	return hydrateCardRecords(ctx, queries, tenantID, records, decisions)
+}
+
 func hydrateCards(ctx context.Context, queries *store.Queries, messageIDs []string) (map[string]json.RawMessage, error) {
 	result := make(map[string]json.RawMessage, len(messageIDs))
 	if len(messageIDs) == 0 {
@@ -26,6 +63,21 @@ func hydrateCards(ctx context.Context, queries *store.Queries, messageIDs []stri
 		return nil, errors.New("Message page references a missing Typed Card")
 	}
 	tenantID := records[0].TenantID
+	decisions, err := queries.ListDecisionsByMessages(ctx, messageIDs)
+	if err != nil {
+		return nil, err
+	}
+	return hydrateCardRecords(ctx, queries, tenantID, records, decisions)
+}
+
+func hydrateCardRecords(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	records []store.MessageCard,
+	decisions []decisionRecord,
+) (map[string]json.RawMessage, error) {
+	result := make(map[string]json.RawMessage, len(records))
 	actorIDs := make([]string, 0, len(records)*2)
 	for _, record := range records {
 		if record.TenantID != tenantID {
@@ -34,10 +86,6 @@ func hydrateCards(ctx context.Context, queries *store.Queries, messageIDs []stri
 		actorIDs = appendUniqueString(actorIDs, record.DecisionOwnerActorID)
 	}
 
-	decisions, err := queries.ListDecisionsByMessages(ctx, messageIDs)
-	if err != nil {
-		return nil, err
-	}
 	decisionByMessage := make(map[string]decisionRecord, len(decisions))
 	for _, decision := range decisions {
 		decisionByMessage[decision.MessageID] = decision
@@ -81,6 +129,19 @@ func hydrateCards(ctx context.Context, queries *store.Queries, messageIDs []stri
 		result[record.MessageID] = encoded
 	}
 	return result, nil
+}
+
+func uniqueStringsPreservingOrder(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	return out
 }
 
 func appendUniqueString(values []string, value string) []string {

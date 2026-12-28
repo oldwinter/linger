@@ -8,6 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -173,4 +174,79 @@ it("blocks same-tick double-clicks on Revoke access and releases the lock after 
   fireEvent.click(reopenedConfirm);
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(client.api.DELETE).toHaveBeenCalledTimes(4);
+});
+
+it("handles null, [null], and mixed malformed grant payloads cleanly under StrictMode", async () => {
+  const cases: Array<{
+    readonly items: unknown;
+    readonly expectVisible: readonly string[];
+  }> = [
+    { expectVisible: [], items: null },
+    { expectVisible: [], items: [null] },
+    {
+      expectVisible: ["Sandbox Notes", "grant_partial"],
+      items: [
+        null,
+        "bad-row",
+        { id: "" },
+        {
+          agent_actor_id: "actor_nova",
+          agent_display_name: "Nova",
+          app_name: "Sandbox Notes",
+          bundle_id: "com.example.SandboxNotes",
+          computer_id: "computer_1",
+          created_at: "2026-11-28T03:00:00Z",
+          id: "grant_1",
+        },
+        {
+          app_name: null,
+          bundle_id: null,
+          id: "grant_partial",
+        },
+      ],
+    },
+  ];
+
+  for (const testCase of cases) {
+    cleanup();
+    const client = {
+      api: {
+        DELETE: vi.fn(),
+        GET: vi.fn(async () => ({
+          data: { items: testCase.items },
+          response: new Response(null, { status: 200 }),
+        })),
+      },
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { container } = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={{ client } as never}>
+            <ComputerAppGrants computerId="computer_1" tenantId="tenant_1" />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(client.api.GET).toHaveBeenCalled();
+    });
+
+    if (testCase.expectVisible.length === 0) {
+      await waitFor(() => {
+        expect(container.firstChild).toBeNull();
+      });
+    } else {
+      for (const label of testCase.expectVisible) {
+        expect(await screen.findByText(label)).toBeVisible();
+      }
+      expect(screen.getAllByRole("button", { name: "Revoke" })).toHaveLength(
+        testCase.expectVisible.length,
+      );
+    }
+  }
 });

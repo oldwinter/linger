@@ -196,8 +196,12 @@ export function buildSoftCancelGoalRequestBody(input: {
 function selectActiveGoalRun(
   runStatuses: readonly TeamHubRunStatus[],
 ): TeamHubRunStatus | null {
-  const activeGoalRuns = runStatuses.filter(
-    (run) => run.status === "active" && run.goal_state?.status === "active",
+  const activeGoalRuns = (runStatuses ?? []).filter(
+    (run) =>
+      run != null &&
+      typeof run === "object" &&
+      run.status === "active" &&
+      run.goal_state?.status === "active",
   );
   if (activeGoalRuns.length === 0) return null;
   if (activeGoalRuns.length === 1) return activeGoalRuns[0]!;
@@ -206,18 +210,28 @@ function selectActiveGoalRun(
   );
 }
 
-function toActiveGoalRecord(
+export function toActiveGoalRecord(
   run: TeamHubRunStatus,
   fallbackNowMs: number,
 ): ActiveGoalRecord {
+  const agent =
+    run?.agent != null && typeof run.agent === "object" ? run.agent : undefined;
+  const goalState =
+    run?.goal_state != null && typeof run.goal_state === "object"
+      ? run.goal_state
+      : undefined;
   return {
-    agentActorId: run.agent.id,
-    agentName: run.agent.display_name,
-    objective: run.goal_state?.objective?.trim() ?? "",
-    runId: run.run_id,
+    agentActorId: typeof agent?.id === "string" ? agent.id : "",
+    agentName:
+      typeof agent?.display_name === "string" ? agent.display_name : "",
+    objective:
+      typeof goalState?.objective === "string"
+        ? goalState.objective.trim()
+        : "",
+    runId: typeof run?.run_id === "string" ? run.run_id : "",
     startedAtMs: parseGoalStartedAtMs(
-      run.goal_state?.started_at,
-      run.created_at,
+      goalState?.started_at,
+      run?.created_at,
       fallbackNowMs,
     ),
     status: "active",
@@ -322,7 +336,12 @@ export function useActiveGoalState({
 
     if (observedActiveGoalsRef.current.size === 0) return;
 
-    const runsById = new Map(runStatuses.map((run) => [run.run_id, run]));
+    const runsById = new Map<string, TeamHubRunStatus>();
+    for (const run of runStatuses ?? []) {
+      if (run && typeof run === "object" && typeof run.run_id === "string") {
+        runsById.set(run.run_id, run);
+      }
+    }
     let nextTerminal: ScopedTerminalGoal | null = null;
 
     for (const [runId, prevRecord] of observedActiveGoalsRef.current) {
@@ -348,10 +367,13 @@ export function useActiveGoalState({
         nextStatus = "completed";
       }
 
+      const nextObjective =
+        typeof currentRun?.goal_state?.objective === "string"
+          ? currentRun.goal_state.objective.trim()
+          : "";
       nextTerminal = {
         ...prevRecord,
-        objective:
-          currentRun?.goal_state?.objective?.trim() || prevRecord.objective,
+        objective: nextObjective || prevRecord.objective,
         scopeKey,
         status: nextStatus,
       };

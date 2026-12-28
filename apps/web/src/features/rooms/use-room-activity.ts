@@ -6,10 +6,16 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 
+// LingerX: normalize server-classified running room tool activities (shell/python).
+import {
+  normalizeRunningRoomActivitiesMap,
+  type RoomRunningActivityKind,
+} from "./activity-ring-lingerx/activity-ring-classifier";
 import { tenantRoomActivityQueryKey } from "./room-queries";
 
 export type TenantRunningTask = components["schemas"]["TenantRunningTask"];
 export type TenantFailedRoomRun = components["schemas"]["TenantFailedRoomRun"];
+export type { RoomRunningActivityKind };
 
 const emptyRoomIds: readonly string[] = [];
 const emptyFailedRooms: readonly TenantFailedRoomRun[] = [];
@@ -178,6 +184,15 @@ export function useRoomActivity(
     [runningTasks],
   );
 
+  // LingerX: strict bounded enum map (roomId -> "shell" | "python") from TeamHub.
+  const runningRoomActivities = useMemo(
+    () =>
+      normalizeRunningRoomActivitiesMap(
+        healthy ? activity.data?.running_room_activities : undefined,
+      ),
+    [activity.data?.running_room_activities, healthy],
+  );
+
   return {
     failedRoomIds,
     failedRooms,
@@ -186,6 +201,7 @@ export function useRoomActivity(
       ? { checking: !activity.isFetchedAfterMount && activity.isFetching }
       : {}),
     isHealthy: healthy,
+    runningRoomActivities,
     runningRoomIds,
     runningTasks,
     runningTasksByRoom,

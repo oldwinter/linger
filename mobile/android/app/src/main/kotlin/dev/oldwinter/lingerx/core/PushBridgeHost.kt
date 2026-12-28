@@ -83,6 +83,14 @@ data class NotificationTapPayload(
     val recoveryDisposition: DirectReplyRecoveryDisposition? = null,
 )
 
+/** Pure lock-screen presentation plan resolved before building an Android local/push alert. */
+internal data class LocalAlertPrivacyPlan(
+    val effectiveCategory: NotificationPrivacyCategory,
+    val visibility: Int,
+    val publicVersionContent: SanitizedPublicNotificationContent?,
+    val publicVersionActionCount: Int = 0,
+)
+
 /** Parsed incoming push alert ready to post through [PushBridgeHost.postLocalAlert]. */
 data class ParsedIncomingPushAlert(
     val category: NotificationPrivacyCategory,
@@ -1320,34 +1328,62 @@ object PushBridgeHost {
         )
     }
 
+    internal fun resolveLocalAlertPrivacyPlan(
+        deepLinkUri: String?,
+        pushPayloadJson: String?,
+        explicitCategory: NotificationPrivacyCategory?,
+        lockScreenPrivateMode: Boolean,
+        biometricLockEnabled: Boolean,
+        count: Int = 1,
+        localizedTitles: PublicNotificationTitles = PublicNotificationTitles(),
+    ): LocalAlertPrivacyPlan {
+        // Workspace and remote push alerts posted through postLocalAlert carry arbitrary user/agent
+        // text and must never downgrade to a non-sensitive public category.
+        val safeExplicit = explicitCategory?.takeIf { LockScreenNotificationPrivacyPolicy.isSensitive(it) }
+        val inferred = LockScreenNotificationPrivacyPolicy.inferCategory(
+            deepLinkUri = deepLinkUri,
+            pushPayloadJson = pushPayloadJson,
+            explicitCategory = safeExplicit,
+        )
+        val effectiveCategory = if (LockScreenNotificationPrivacyPolicy.isSensitive(inferred)) {
+            inferred
+        } else {
+            NotificationPrivacyCategory.CHAT_MESSAGE
+        }
+        val visibility = LockScreenNotificationPrivacyPolicy.resolveVisibility(
+            category = effectiveCategory,
+            lockScreenPrivateMode = lockScreenPrivateMode,
+            biometricLockEnabled = biometricLockEnabled,
+        )
+        val publicVersionContent = if (visibility == NotificationCompat.VISIBILITY_PRIVATE) {
+            LockScreenNotificationPrivacyPolicy.buildSanitizedPublicContent(
+                category = effectiveCategory,
+                count = count,
+                localizedTitles = localizedTitles,
+            )
+        } else {
+            null
+        }
+        return LocalAlertPrivacyPlan(
+            effectiveCategory = effectiveCategory,
+            visibility = visibility,
+            publicVersionContent = publicVersionContent,
+            publicVersionActionCount = 0,
+        )
+    }
+
     internal fun buildPublicVersionNotification(
         context: Context,
         category: NotificationPrivacyCategory,
         count: Int = 1,
         channelId: String = CHANNEL_ALERTS,
+        precomputedContent: SanitizedPublicNotificationContent? = null,
     ): Notification {
         val app = context.applicationContext
-        val titles = PublicNotificationTitles(
-            appTitle = app.getString(R.string.app_name),
-            chatSingleTitle = app.getString(R.string.notif_public_chat_title),
-            chatSingleBody = app.getString(R.string.notif_public_chat_body),
-            chatPluralTitleFormat = app.getString(R.string.notif_public_chat_plural_title),
-            approvalSingleTitle = app.getString(R.string.notif_public_approval_title),
-            approvalBody = app.getString(R.string.notif_public_approval_body),
-            approvalPluralTitleFormat = app.getString(R.string.notif_public_approval_plural_title),
-            mentionTitle = app.getString(R.string.notif_public_mention_title),
-            mentionBody = app.getString(R.string.notif_public_mention_body),
-            voiceAlertTitle = app.getString(R.string.notif_public_voice_title),
-            voiceAlertBody = app.getString(R.string.notif_public_voice_body),
-            handoffProgressTitle = app.getString(R.string.app_name),
-            handoffProgressBody = app.getString(R.string.notif_public_progress_body),
-            voicePackInstallTitle = app.getString(R.string.voice_pack_resume_notif_title),
-            voicePackInstallBody = app.getString(R.string.voice_pack_resume_notif_body),
-        )
-        val content = LockScreenNotificationPrivacyPolicy.buildSanitizedPublicContent(
+        val content = precomputedContent ?: LockScreenNotificationPrivacyPolicy.buildSanitizedPublicContent(
             category = category,
             count = count,
-            localizedTitles = titles,
+            localizedTitles = readLocalizedPublicTitles(app),
         )
         return NotificationCompat.Builder(app, channelId)
             .setSmallIcon(R.drawable.ic_town_live)
@@ -1357,6 +1393,24 @@ object PushBridgeHost {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()
     }
+
+    private fun readLocalizedPublicTitles(app: Context): PublicNotificationTitles = PublicNotificationTitles(
+        appTitle = app.getString(R.string.app_name),
+        chatSingleTitle = app.getString(R.string.notif_public_chat_title),
+        chatSingleBody = app.getString(R.string.notif_public_chat_body),
+        chatPluralTitleFormat = app.getString(R.string.notif_public_chat_plural_title),
+        approvalSingleTitle = app.getString(R.string.notif_public_approval_title),
+        approvalBody = app.getString(R.string.notif_public_approval_body),
+        approvalPluralTitleFormat = app.getString(R.string.notif_public_approval_plural_title),
+        mentionTitle = app.getString(R.string.notif_public_mention_title),
+        mentionBody = app.getString(R.string.notif_public_mention_body),
+        voiceAlertTitle = app.getString(R.string.notif_public_voice_title),
+        voiceAlertBody = app.getString(R.string.notif_public_voice_body),
+        handoffProgressTitle = app.getString(R.string.app_name),
+        handoffProgressBody = app.getString(R.string.notif_public_progress_body),
+        voicePackInstallTitle = app.getString(R.string.voice_pack_resume_notif_title),
+        voicePackInstallBody = app.getString(R.string.voice_pack_resume_notif_body),
+    )
 
     private fun androidCategoryFor(category: NotificationPrivacyCategory): String = when (category) {
         NotificationPrivacyCategory.CHAT_MESSAGE,
@@ -1560,11 +1614,19 @@ object PushBridgeHost {
         val effectiveAuthGen = publishStamp?.authGeneration
             ?: if (isLocalTestAlert) NotificationActionBridge.currentAuthGeneration(app) else ""
 
-        val effectiveCategory = LockScreenNotificationPrivacyPolicy.inferCategory(
+        val lockScreenPrivateMode = UxPreferencesStore.readLockScreenPrivateNotifications(app)
+        val biometricLockEnabled = NotificationActionBridge.isBiometricLockEnforced(app)
+        val privacyPlan = resolveLocalAlertPrivacyPlan(
             deepLinkUri = deepLinkUri,
             pushPayloadJson = pushPayloadJson,
             explicitCategory = category,
+            lockScreenPrivateMode = lockScreenPrivateMode,
+            biometricLockEnabled = biometricLockEnabled,
+            count = count,
+            localizedTitles = readLocalizedPublicTitles(app),
         )
+        val effectiveCategory = privacyPlan.effectiveCategory
+        val visibility = privacyPlan.visibility
         val targets = NotificationActionPolicy.extractTargets(
             deepLinkUri = deepLinkUri,
             pushPayloadJson = pushPayloadJson,
@@ -1608,13 +1670,6 @@ object PushBridgeHost {
 
         val postGen = nextPostGeneration()
         val postId = explicitPostId?.trim()?.takeIf { it.isNotEmpty() } ?: NotificationActionPolicy.newPostId()
-        val lockScreenPrivateMode = UxPreferencesStore.readLockScreenPrivateNotifications(app)
-        val biometricLockEnabled = NotificationActionBridge.isBiometricLockEnforced(app)
-        val visibility = LockScreenNotificationPrivacyPolicy.resolveVisibility(
-            category = effectiveCategory,
-            lockScreenPrivateMode = lockScreenPrivateMode,
-            biometricLockEnabled = biometricLockEnabled,
-        )
 
         val effectiveDeepLink = when {
             hasConflict -> if (effectiveCategory == NotificationPrivacyCategory.APPROVAL_REQUEST) {
@@ -1690,13 +1745,15 @@ object PushBridgeHost {
             builder.setOnlyAlertOnce(true).setSilent(true)
         }
 
-        if (visibility == NotificationCompat.VISIBILITY_PRIVATE) {
+        val publicContent = privacyPlan.publicVersionContent
+        if (publicContent != null) {
             builder.setPublicVersion(
                 buildPublicVersionNotification(
                     context = app,
                     category = effectiveCategory,
                     count = count,
                     channelId = CHANNEL_ALERTS,
+                    precomputedContent = publicContent,
                 ),
             )
         }

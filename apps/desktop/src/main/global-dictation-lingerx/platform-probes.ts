@@ -158,6 +158,9 @@ function runHiddenExecFile(
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<{ readonly stdout: string; readonly stderr: string }> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error("Platform command aborted"));
+  }
   return new Promise((resolve, reject) => {
     execFile(
       file,
@@ -1001,6 +1004,17 @@ export function createDefaultTextInjector(
 
   return {
     async injectText(text, injectOpts): Promise<GlobalDictationInjectResult> {
+      const signal = injectOpts?.signal;
+      const abortedResult = (): GlobalDictationInjectResult => ({
+        ok: false,
+        reason: "injection_failed",
+        message: "Text injection was aborted.",
+      });
+
+      if (signal?.aborted) {
+        return abortedResult();
+      }
+
       if (!text) {
         return { ok: true, method: "paste_restore" };
       }
@@ -1014,19 +1028,25 @@ export function createDefaultTextInjector(
         };
       }
 
-      // P1-1: Verify clipboard formats BEFORE touching clipboard so images,
+      // Verify clipboard formats before touching the clipboard so images,
       // files, or rich formats are never clobbered.
       if (typeof clipboard.availableFormats === "function") {
         let formats: readonly string[];
         try {
           formats = await clipboard.availableFormats();
         } catch {
+          if (signal?.aborted) {
+            return abortedResult();
+          }
           return {
             ok: false,
             reason: "clipboard_preserve_failed",
             message:
               "Could not inspect current clipboard formats; clipboard left untouched.",
           };
+        }
+        if (signal?.aborted) {
+          return abortedResult();
         }
         if (!isLosslessPlainTextClipboard(formats)) {
           return {
@@ -1038,11 +1058,14 @@ export function createDefaultTextInjector(
         }
       }
 
-      // P1-1: Fail closed if reading existing plain text throws; never fall
+      // Fail closed if reading existing plain text throws; never fall
       // back to "" and destroy user clipboard contents.
       let previousClipboard: string;
       try {
         const read = await clipboard.readText();
+        if (signal?.aborted) {
+          return abortedResult();
+        }
         if (typeof read !== "string") {
           return {
             ok: false,
@@ -1053,6 +1076,9 @@ export function createDefaultTextInjector(
         }
         previousClipboard = read;
       } catch {
+        if (signal?.aborted) {
+          return abortedResult();
+        }
         return {
           ok: false,
           reason: "clipboard_preserve_failed",
@@ -1062,45 +1088,55 @@ export function createDefaultTextInjector(
       }
 
       let wroteDictationText = false;
+      let clipboardRestoreFailed = false;
       let outcome: AtomicPasteOutcome;
       try {
         await clipboard.writeText(text);
         wroteDictationText = true;
-        const { stdout } =
-          platform === "darwin"
-            ? await execCommand(
-                "/usr/bin/osascript",
-                ["-l", "JavaScript", "-e", MAC_ATOMIC_PASTE_JXA],
-                timeoutMs,
-                injectOpts?.signal,
-              )
-            : await execCommand(
-                "powershell.exe",
-                [
-                  "-NoProfile",
-                  "-NonInteractive",
-                  "-ExecutionPolicy",
-                  "Bypass",
-                  "-Command",
-                  WINDOWS_ATOMIC_PASTE_PS,
-                ],
-                timeoutMs,
-                injectOpts?.signal,
-              );
-        outcome = parseAtomicPasteOutput(stdout);
+        if (signal?.aborted) {
+          outcome = {
+            ok: false,
+            reason: "injection_failed",
+            message: "Text injection was aborted.",
+          };
+        } else {
+          const { stdout } =
+            platform === "darwin"
+              ? await execCommand(
+                  "/usr/bin/osascript",
+                  ["-l", "JavaScript", "-e", MAC_ATOMIC_PASTE_JXA],
+                  timeoutMs,
+                  signal,
+                )
+              : await execCommand(
+                  "powershell.exe",
+                  [
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    WINDOWS_ATOMIC_PASTE_PS,
+                  ],
+                  timeoutMs,
+                  signal,
+                );
+          outcome = parseAtomicPasteOutput(stdout);
+        }
       } catch {
         outcome = {
           ok: false,
           reason: "injection_failed",
-          message: "Could not insert dictated text into the target app.",
+          message: signal?.aborted
+            ? "Text injection was aborted."
+            : "Could not insert dictated text into the target app.",
         };
-      }
-
-      let clipboardRestoreFailed = false;
-      if (wroteDictationText && previousClipboard !== text) {
-        const restored = await restoreClipboardBounded(previousClipboard);
-        if (!restored) {
-          clipboardRestoreFailed = true;
+      } finally {
+        if (wroteDictationText && previousClipboard !== text) {
+          const restored = await restoreClipboardBounded(previousClipboard);
+          if (!restored) {
+            clipboardRestoreFailed = true;
+          }
         }
       }
 

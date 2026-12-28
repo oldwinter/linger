@@ -96,11 +96,14 @@ export function wireGlobalDictation(
   };
 
   const controllerRef: { current?: GlobalDictationController } = {};
+  const initialLanguage = options.config.get().language;
   const capsuleView = new ElectronDictationCapsuleView({
     preloadPath: path.join(
       options.here,
       "../preload/global-dictation-capsule-lingerx.cjs",
     ),
+    ...(initialLanguage ? { initialLanguage } : {}),
+    ...(options.log ? { log: options.log } : {}),
     callbacks: {
       onToggleExpand: () => {
         const currentController = controllerRef.current;
@@ -113,6 +116,12 @@ export function wireGlobalDictation(
       },
       onCopyLast: () => {
         void controllerRef.current?.copyLastDictation();
+      },
+      onVisibilityChanged: (visible) => {
+        controllerRef.current?.handleCapsuleVisibilityChanged(visible);
+      },
+      onClosed: () => {
+        controllerRef.current?.handleCapsuleClosed();
       },
     },
   });

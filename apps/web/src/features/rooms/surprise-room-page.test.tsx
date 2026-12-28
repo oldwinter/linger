@@ -139,21 +139,28 @@ describe("Surprise me", () => {
     fireEvent.click(screen.getByRole("button", { name: "Spin" }));
 
     await screen.findByText(/It landed on /);
-    const card = document.querySelector('[data-deck-card-style="split-flap"]');
-    expect(card).not.toBeNull();
-    await waitFor(() =>
+    await waitFor(() => {
+      const card = document.querySelector(
+        '[data-deck-card-style="split-flap"]',
+      );
+      expect(card).not.toBeNull();
       expect(card?.parentElement?.style.transform).toMatch(
         /^(none|translateX\(0px\)(?: .*)?)$/u,
-      ),
-    );
+      );
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "Spin again" }));
-    await waitFor(() =>
-      expect(
-        document.querySelector('[data-deck-card-style="split-flap"]')
-          ?.parentElement?.style.transform,
-      ).toMatch(/^(none|translateX\(0px\)(?: .*)?)$/u),
-    );
+    expect(screen.queryByText(/It landed on /)).toBeNull();
+    await screen.findByText(/It landed on /);
+    await waitFor(() => {
+      const nextCard = document.querySelector(
+        '[data-deck-card-style="split-flap"]',
+      );
+      expect(nextCard).not.toBeNull();
+      expect(nextCard?.parentElement?.style.transform).toMatch(
+        /^(none|translateX\(0px\)(?: .*)?)$/u,
+      );
+    });
   });
 
   it("switches visual styles, opens Quick Peek on demand, and preserves the recent trail", async () => {

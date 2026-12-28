@@ -5,9 +5,11 @@
 
 import type { BrowserWindowConstructorOptions } from "electron";
 
+import type { Language } from "../../i18n/language.js";
 import type {
   GlobalDictationBlockedReason,
   GlobalDictationMode,
+  GlobalDictationNoticeCode,
   GlobalDictationState,
   GlobalDictationTranscriptionDestination,
 } from "../../shared/global-dictation-api.js";
@@ -40,9 +42,11 @@ export interface GlobalDictationCapsulePayload {
   readonly expanded: boolean;
   readonly transcriptionDestination: GlobalDictationTranscriptionDestination;
   readonly providerLabel: string;
+  readonly providerEngine?: string | null;
   readonly elapsedMs: number;
   readonly maxDurationMs: number;
   readonly blockedReason: GlobalDictationBlockedReason | null;
+  readonly noticeCode?: GlobalDictationNoticeCode | null;
   readonly noticeMessage: string | null;
   readonly hasLastDictation: boolean;
   readonly testSession: boolean;
@@ -52,6 +56,7 @@ export interface GlobalDictationCapsuleView {
   showInactive(payload: GlobalDictationCapsulePayload): void;
   update(payload: GlobalDictationCapsulePayload): void;
   setExpanded(expanded: boolean): void;
+  setLanguage?(language: Language): void;
   hide(): void;
   isVisible(): boolean;
   destroy(): void;
@@ -145,6 +150,7 @@ export function dictationCapsuleWindowOptions(
   partition: string,
   workArea?: VoiceWindowArea,
   fallbackBackgroundColor = "#14161a",
+  title = "LingerX Dictation",
 ): BrowserWindowConstructorOptions {
   const transparent = voiceIslandSupported(platform);
   const bounds = workArea
@@ -152,7 +158,7 @@ export function dictationCapsuleWindowOptions(
     : undefined;
   const size = bounds ?? dictationCapsuleTargetSize(false, platform, undefined);
   return {
-    title: "LingerX Dictation",
+    title,
     ...(bounds ? { x: bounds.x, y: bounds.y } : {}),
     width: size.width,
     height: size.height,

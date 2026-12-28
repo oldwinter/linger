@@ -395,6 +395,24 @@ func (e AgentRuntimeActivityOutcome) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeActivityStartedEventToolActivityKind.
+const (
+	AgentRuntimeActivityStartedEventToolActivityKindPython AgentRuntimeActivityStartedEventToolActivityKind = "python"
+	AgentRuntimeActivityStartedEventToolActivityKindShell  AgentRuntimeActivityStartedEventToolActivityKind = "shell"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeActivityStartedEventToolActivityKind enum.
+func (e AgentRuntimeActivityStartedEventToolActivityKind) Valid() bool {
+	switch e {
+	case AgentRuntimeActivityStartedEventToolActivityKindPython:
+		return true
+	case AgentRuntimeActivityStartedEventToolActivityKindShell:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeCumulativeUsageSource.
 const (
 	AgentRuntimeCumulativeUsageSourceContextUsed AgentRuntimeCumulativeUsageSource = "context_used"
@@ -653,6 +671,48 @@ func (e AgentRuntimeLocalComputerRemovalResultStatus) Valid() bool {
 	case AgentRuntimeLocalComputerRemovalResultStatusNotFound:
 		return true
 	case AgentRuntimeLocalComputerRemovalResultStatusRemoved:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRuntimeMcpDiagnosisStatus.
+const (
+	AgentRuntimeMcpDiagnosisStatusDegraded AgentRuntimeMcpDiagnosisStatus = "degraded"
+	AgentRuntimeMcpDiagnosisStatusHealthy  AgentRuntimeMcpDiagnosisStatus = "healthy"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeMcpDiagnosisStatus enum.
+func (e AgentRuntimeMcpDiagnosisStatus) Valid() bool {
+	switch e {
+	case AgentRuntimeMcpDiagnosisStatusDegraded:
+		return true
+	case AgentRuntimeMcpDiagnosisStatusHealthy:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRuntimeMcpFailureReason.
+const (
+	AgentRuntimeMcpFailureReasonCredentialsMissing AgentRuntimeMcpFailureReason = "credentials_missing"
+	AgentRuntimeMcpFailureReasonPolicyBlocked      AgentRuntimeMcpFailureReason = "policy_blocked"
+	AgentRuntimeMcpFailureReasonStartFailed        AgentRuntimeMcpFailureReason = "start_failed"
+	AgentRuntimeMcpFailureReasonTimeout            AgentRuntimeMcpFailureReason = "timeout"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeMcpFailureReason enum.
+func (e AgentRuntimeMcpFailureReason) Valid() bool {
+	switch e {
+	case AgentRuntimeMcpFailureReasonCredentialsMissing:
+		return true
+	case AgentRuntimeMcpFailureReasonPolicyBlocked:
+		return true
+	case AgentRuntimeMcpFailureReasonStartFailed:
+		return true
+	case AgentRuntimeMcpFailureReasonTimeout:
 		return true
 	default:
 		return false
@@ -3964,22 +4024,22 @@ func (e VoiceLiveTaskState) Valid() bool {
 
 // Defines values for VoiceLiveTaskSurface.
 const (
-	Apps      VoiceLiveTaskSurface = "apps"
-	Desktop   VoiceLiveTaskSurface = "desktop"
-	Web       VoiceLiveTaskSurface = "web"
-	Workspace VoiceLiveTaskSurface = "workspace"
+	VoiceLiveTaskSurfaceApps      VoiceLiveTaskSurface = "apps"
+	VoiceLiveTaskSurfaceDesktop   VoiceLiveTaskSurface = "desktop"
+	VoiceLiveTaskSurfaceWeb       VoiceLiveTaskSurface = "web"
+	VoiceLiveTaskSurfaceWorkspace VoiceLiveTaskSurface = "workspace"
 )
 
 // Valid indicates whether the value is a known member of the VoiceLiveTaskSurface enum.
 func (e VoiceLiveTaskSurface) Valid() bool {
 	switch e {
-	case Apps:
+	case VoiceLiveTaskSurfaceApps:
 		return true
-	case Desktop:
+	case VoiceLiveTaskSurfaceDesktop:
 		return true
-	case Web:
+	case VoiceLiveTaskSurfaceWeb:
 		return true
-	case Workspace:
+	case VoiceLiveTaskSurfaceWorkspace:
 		return true
 	default:
 		return false
@@ -4746,8 +4806,14 @@ type AgentRuntimeActivityStartedEvent struct {
 	Kind     AgentRuntimeActivityKind      `json:"kind"`
 	Progress *AgentRuntimeActivityProgress `json:"progress,omitempty"`
 	Title    string                        `json:"title"`
-	Type     string                        `json:"type"`
+
+	// ToolActivityKind Optional bounded tool execution category (shell or python) preserved across redacted delegated Task presentations without exposing raw command strings, arguments, or secrets.
+	ToolActivityKind *AgentRuntimeActivityStartedEventToolActivityKind `json:"tool_activity_kind,omitempty"`
+	Type             string                                            `json:"type"`
 }
+
+// AgentRuntimeActivityStartedEventToolActivityKind Optional bounded tool execution category (shell or python) preserved across redacted delegated Task presentations without exposing raw command strings, arguments, or secrets.
+type AgentRuntimeActivityStartedEventToolActivityKind string
 
 // AgentRuntimeActivityUpdatedEvent defines model for AgentRuntimeActivityUpdatedEvent.
 type AgentRuntimeActivityUpdatedEvent struct {
@@ -4893,6 +4959,9 @@ type AgentRuntimeExecutionFailure struct {
 	// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
 	ExecutableOverrideSource *ExecutableOverrideSource `json:"executable_override_source,omitempty"`
 
+	// McpDiagnosis Bounded, sanitized MCP availability diagnosis scoped to the active Room and Agent.
+	McpDiagnosis *AgentRuntimeMcpDiagnosis `json:"mcp_diagnosis,omitempty"`
+
 	// ProfileId Optional subscription account profile identifier associated with the failure.
 	ProfileId *string `json:"profile_id,omitempty"`
 
@@ -4972,6 +5041,37 @@ type AgentRuntimeLocalComputerRemovalResult struct {
 
 // AgentRuntimeLocalComputerRemovalResultStatus defines model for AgentRuntimeLocalComputerRemovalResult.Status.
 type AgentRuntimeLocalComputerRemovalResultStatus string
+
+// AgentRuntimeMcpDiagnosis Bounded, sanitized MCP availability diagnosis scoped to the active Room and Agent.
+type AgentRuntimeMcpDiagnosis struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId *Id                               `json:"agent_actor_id,omitempty"`
+	Retryable    bool                              `json:"retryable"`
+	Servers      *[]AgentRuntimeMcpServerDiagnosis `json:"servers,omitempty"`
+
+	// SettingsRoute Safe relative Tenant settings route/anchor for inspecting this Agent's MCP configuration.
+	SettingsRoute *string `json:"settings_route,omitempty"`
+
+	// Status degraded when one or more bound MCP servers failed; healthy clears prior stale diagnosis.
+	Status AgentRuntimeMcpDiagnosisStatus `json:"status"`
+}
+
+// AgentRuntimeMcpDiagnosisStatus degraded when one or more bound MCP servers failed; healthy clears prior stale diagnosis.
+type AgentRuntimeMcpDiagnosisStatus string
+
+// AgentRuntimeMcpFailureReason Structured cause of a bound MCP server failure; never derived from prose matching.
+type AgentRuntimeMcpFailureReason string
+
+// AgentRuntimeMcpServerDiagnosis Sanitized per-server MCP failure diagnosis without tokens, secrets, or local file paths.
+type AgentRuntimeMcpServerDiagnosis struct {
+	Detail      *string `json:"detail,omitempty"`
+	DisplayName string  `json:"display_name"`
+
+	// Reason Structured cause of a bound MCP server failure; never derived from prose matching.
+	Reason    AgentRuntimeMcpFailureReason `json:"reason"`
+	Retryable bool                         `json:"retryable"`
+	ServerId  string                       `json:"server_id"`
+}
 
 // AgentRuntimeOfferedPresentationEvent defines model for AgentRuntimeOfferedPresentationEvent.
 type AgentRuntimeOfferedPresentationEvent struct {
@@ -5251,6 +5351,9 @@ type AgentRuntimeWorkState struct {
 type AgentRuntimeWorkingStatusChangedEvent struct {
 	// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
 	GoalState *GoalState `json:"goal_state,omitempty"`
+
+	// McpDiagnosis Bounded, sanitized MCP availability diagnosis scoped to the active Room and Agent.
+	McpDiagnosis *AgentRuntimeMcpDiagnosis `json:"mcp_diagnosis,omitempty"`
 
 	// QueueAhead Optional 1-indexed position in the model or capacity wait queue when status is queued (0 when admitted).
 	QueueAhead *int32 `json:"queue_ahead,omitempty"`

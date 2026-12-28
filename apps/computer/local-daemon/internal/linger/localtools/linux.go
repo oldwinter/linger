@@ -349,7 +349,7 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 	}
 	if name == "get_window_state" {
 		_ = op.linuxSettler.wait(lease.ToolContext(), sleepContext)
-		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp, action.targetTitle); blockErr != nil {
+		if blockErr := op.checkLinuxActionBlockedBeforeDispatch(lease, action); blockErr != nil {
 			lease.Finish(true)
 			return nil, blockErr
 		}
@@ -394,6 +394,10 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 			lease.Finish(true)
 			return nil, readErr
 		}
+		if blockErr := op.checkLinuxWindowStateBlocked(lease, state, action.targetPID == 0 && action.targetWindowID == 0, true); blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
+		}
 		if state != nil && (action.targetPID > 0 || action.targetWindowID > 0) && state.InlineActive == nil {
 			// Targeted background reads must fail closed and not overwrite
 			// op.linuxWindow unless active-window confirms the read window is active.
@@ -424,6 +428,10 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 	}
 	var window launchMark
 	if action.opens() {
+		if blockErr := op.checkLinuxFocusOrLaunchTargetBlocked(lease, action); blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
+		}
 		if window, err = markLaunch(lease, action); err != nil {
 			lease.Finish(true)
 			return nil, err
@@ -442,11 +450,16 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 			if errors.Is(err, errNoActiveWindow) {
 				return op.finishDesktop(lease, err, nil, map[string]any{}, nil)
 			}
-			return op.finishDesktop(lease, err, nil, map[string]any{}, readWindowState(lease))
+			state, blockErr := op.readLinuxWindowStateGuarded(lease, true)
+			if blockErr != nil {
+				lease.Finish(true)
+				return nil, blockErr
+			}
+			return op.finishDesktop(lease, err, nil, map[string]any{}, state)
 		}
 	}
 	if action.focuses() {
-		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp, action.targetTitle); blockErr != nil {
+		if blockErr := op.checkLinuxFocusOrLaunchTargetBlocked(lease, action); blockErr != nil {
 			lease.Finish(true)
 			return nil, blockErr
 		}
@@ -458,12 +471,22 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 		if !action.opens() {
 			op.linuxSettler.deferSettle(inputPause)
 		}
-		output, state = observe(lease, &op.linuxSettler, shot, action.opens(), window, report)
+		var blockErr error
+		output, state, blockErr = op.observeLinuxGuarded(lease, &op.linuxSettler, shot, action.opens(), window, report)
+		if blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
+		}
 		if action.opens() && report["window_opened"] == false {
 			err = launchFailure(lease, action, report)
 		}
 	} else if !errors.Is(err, errOutcomeUnknown) {
-		state = readWindowState(lease)
+		var blockErr error
+		state, blockErr = op.readLinuxWindowStateGuarded(lease, errors.Is(err, errNotSent))
+		if blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
+		}
 	}
 	report["completed"] = err == nil
 	return op.finishDesktop(lease, err, output, report, state)
@@ -589,11 +612,24 @@ func (op *operation) runActions(ctx context.Context, args json.RawMessage) (json
 		return out, nil
 	}
 	if !actions[0].opens() && !actions[0].focuses() {
+		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, actions[0].targetPID, actions[0].targetWindowID, actions[0].targetApp, actions[0].targetTitle); blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
+		}
+		if blockErr := op.checkLinuxCoordinateActionBlocked(lease, actions[0]); blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
+		}
 		if err := op.checkWindow(lease, actions[0]); err != nil {
 			if errors.Is(err, errNoActiveWindow) {
 				return op.finishDesktop(lease, err, nil, map[string]any{}, nil)
 			}
-			return op.finishDesktop(lease, err, nil, map[string]any{}, readWindowState(lease))
+			state, blockErr := op.readLinuxWindowStateGuarded(lease, true)
+			if blockErr != nil {
+				lease.Finish(true)
+				return nil, blockErr
+			}
+			return op.finishDesktop(lease, err, nil, map[string]any{}, state)
 		}
 	}
 	window, _ := lease.Action("active-window")
@@ -602,7 +638,7 @@ func (op *operation) runActions(ctx context.Context, args json.RawMessage) (json
 	stoppedNoActiveWindow := false
 	batchNotes := map[string]any{}
 	for i, action := range actions {
-		if blockErr := op.checkLinuxLeaseTargetBlocked(lease, action.targetPID, action.targetWindowID, action.targetApp, action.targetTitle); blockErr != nil {
+		if blockErr := op.checkLinuxActionBlockedBeforeDispatch(lease, action); blockErr != nil {
 			lease.Finish(true)
 			return nil, blockErr
 		}
@@ -728,7 +764,12 @@ func (op *operation) runActions(ctx context.Context, args json.RawMessage) (json
 		if !launched {
 			op.linuxSettler.deferSettle(inputPause)
 		}
-		output, state = observe(lease, &op.linuxSettler, shot, launched, mark, report)
+		var blockErr error
+		output, state, blockErr = op.observeLinuxGuarded(lease, &op.linuxSettler, shot, launched, mark, report)
+		if blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
+		}
 		if launched && report["window_opened"] == false {
 			if launchErr := launchFailure(lease, actions[done-1], report); launchErr != nil {
 				done--
@@ -737,7 +778,12 @@ func (op *operation) runActions(ctx context.Context, args json.RawMessage) (json
 			}
 		}
 	} else if !errors.Is(err, errOutcomeUnknown) {
-		state = readWindowState(lease)
+		var blockErr error
+		state, blockErr = op.readLinuxWindowStateGuarded(lease, errors.Is(err, errNotSent))
+		if blockErr != nil {
+			lease.Finish(true)
+			return nil, blockErr
+		}
 	}
 	if stopped != "" {
 		report["stopped"] = stopped
@@ -872,43 +918,6 @@ func (op *operation) checkWindow(lease *localLinuxLease, action desktopAction) e
 		return errWindowChanged
 	}
 	return nil
-}
-
-// observe reads the window after input that was sent. An application
-// launch first waits for its window, given the active window before it. The
-// window is read as text, and the screen is captured only when text cannot
-// describe it. A failed capture is a note: the input happened, and a read
-// never makes the outcome unknown.
-func observe(lease *localLinuxLease, settler *actionSettler, shot func() ([]byte, error), launched bool, window launchMark, report map[string]any) ([]byte, *windowState) {
-	var frame []byte
-	var err error
-	if launched {
-		var opened bool
-		opened, err = awaitWindow(lease, window)
-		report["window_opened"] = opened
-	} else if settler != nil {
-		err = settler.wait(lease.ToolContext(), sleepContext)
-	} else {
-		err = sleepContext(lease.ToolContext(), inputPause)
-	}
-	state := readWindowState(lease)
-	if launched && err == nil {
-		state, err = awaitReadable(lease, state)
-	}
-	if err == nil && state != nil && state.Loading {
-		state, err = awaitPageLoad(lease, state)
-		if state != nil && state.Loading {
-			report["loading"] = true
-		}
-	}
-	if err == nil && state.needsScreenshot() {
-		frame, err = shot()
-	}
-	if err != nil {
-		report["observation"] = "the input was sent, but the screen could not be observed: " + err.Error()
-		return nil, state
-	}
-	return frame, state
 }
 
 var (
@@ -1241,33 +1250,6 @@ func (a desktopAction) opens() bool { return a.command == "run" || a.command == 
 
 // focuses reports an action that explicitly activates a chosen X11 window.
 func (a desktopAction) focuses() bool { return a.command == "focus-window" }
-
-// awaitPageLoad rereads a window whose page is still loading until it
-// settles or pageLoadWait passes, and returns the last reading.
-func awaitPageLoad(lease *localLinuxLease, state *windowState) (*windowState, error) {
-	deadline := time.Now().Add(pageLoadWait)
-	for state != nil && state.Loading && time.Now().Before(deadline) {
-		if err := sleepContext(lease.ToolContext(), pagePoll); err != nil {
-			return state, err
-		}
-		state = readWindowState(lease)
-	}
-	return state, nil
-}
-
-// awaitReadable rereads a launched window that shows no controls yet: its
-// X11 window appears before the application registers with AT-SPI. A window
-// that never exposes controls costs launchTreeWait once.
-func awaitReadable(lease *localLinuxLease, state *windowState) (*windowState, error) {
-	deadline := time.Now().Add(launchTreeWait)
-	for (state == nil || len(state.Elements) == 0) && time.Now().Before(deadline) {
-		if err := sleepContext(lease.ToolContext(), pagePoll); err != nil {
-			return state, err
-		}
-		state = readWindowState(lease)
-	}
-	return state, nil
-}
 
 // launchMark is the active window before a launch, and the name of the file
 // it opens: Mousepad may show the file in a new tab of the same window, or

@@ -249,6 +249,16 @@ func (t Tool) runBuffered(
 	return t.runBufferedWith(ctx, environment, tempDir, prefix, maxBytes, args, stdin, nil)
 }
 
+// testRunBufferedHook, when installed by package tests before execution,
+// intercepts eligible fake-tool buffered invocations in-process after full
+// command and environment construction. Production binaries leave it nil.
+var testRunBufferedHook func(
+	ctx context.Context,
+	cmd *exec.Cmd,
+	stdin []byte,
+	maxBytes int64,
+) (stdoutBytes, stderrBytes []byte, exitCode int, handled bool, err error)
+
 func (t Tool) runBufferedWith(
 	ctx context.Context,
 	environment map[string]string,
@@ -266,6 +276,15 @@ func (t Tool) runBufferedWith(
 			return nil, nil, -1, mkErr
 		}
 	}
+	cmd := t.commandArgsContext(ctx, environment, args)
+	if customize != nil {
+		customize(cmd)
+	}
+	if testRunBufferedHook != nil {
+		if out, errOut, code, handled, hookErr := testRunBufferedHook(ctx, cmd, stdin, maxBytes); handled {
+			return out, errOut, code, hookErr
+		}
+	}
 	stdout, err := os.CreateTemp(tempDir, prefix+"-*.out")
 	if err != nil {
 		return nil, nil, -1, err
@@ -278,10 +297,6 @@ func (t Tool) runBufferedWith(
 	}
 	defer func() { _ = os.Remove(stderr.Name()) }()
 
-	cmd := t.commandArgsContext(ctx, environment, args)
-	if customize != nil {
-		customize(cmd)
-	}
 	if len(stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}

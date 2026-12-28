@@ -6,6 +6,15 @@ SELECT id,tenant_id,room_id,message_id,kind,requested_by_actor_id,decider_actor_
 FROM decisions
 WHERE message_id=ANY(sqlc.arg(message_ids)::text[]);
 
+-- name: ListDecisionsByTenantMessages :many
+-- A tenant-scoped card snapshot batch never reads a permission card's screenshot.
+SELECT id,tenant_id,room_id,message_id,kind,requested_by_actor_id,decider_actor_id,alter_ego_task_id,status,
+       request,view,answer,result,expires_at,decided_at,decided_by_actor_id,finished_at,created_at,
+       (screenshot IS NOT NULL)::boolean AS has_screenshot
+FROM decisions
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND message_id=ANY(sqlc.arg(message_ids)::text[]);
+
 -- name: InsertDecision :one
 -- A lifetime of zero seconds makes a card that waits until it is answered.
 INSERT INTO decisions (id,tenant_id,room_id,message_id,kind,requested_by_actor_id,decider_actor_id,

@@ -27,7 +27,10 @@ type winFileBasicInfo struct {
 	_              uint32
 }
 
-const winFileBasicInfoClass uint32 = 0
+const (
+	winFileBasicInfoClass uint32 = 0
+	dropNlinkSupported           = true
+)
 
 func openRootRegularNoBlock(root *os.Root, name string) (*os.File, error) {
 	return root.Open(name)

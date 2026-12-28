@@ -178,17 +178,24 @@ func runFakeOMLXServer(args []string) int {
 		}
 		_, _ = w.Write([]byte(`{}`))
 	})
+	var sigDelay time.Duration
 	if delayMS := os.Getenv("LINGER_FAKE_OMLX_SIGINT_DELAY_MS"); delayMS != "" {
 		if ms, err := strconv.Atoi(delayMS); err == nil && ms > 0 {
-			sigCh := make(chan os.Signal, 1)
-			signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-			go func() {
-				<-sigCh
-				time.Sleep(time.Duration(ms) * time.Millisecond)
-				os.Exit(0)
-			}()
+			sigDelay = time.Duration(ms) * time.Millisecond
 		}
 	}
+	// Explicitly trap SIGINT/SIGTERM so runners inheriting SIG_IGN for SIGINT
+	// still exit promptly on graceful Stop/Close instead of waiting out the
+	// 10s shutdown grace window.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		if sigDelay > 0 {
+			time.Sleep(sigDelay)
+		}
+		os.Exit(0)
+	}()
 	server := &http.Server{Addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Handler: mux}
 	if err := server.ListenAndServe(); err != nil {
 		return 1
@@ -234,7 +241,7 @@ func startFakeManagedOMLXBackendEnv(t *testing.T, extraEnv map[string]string) *O
 	if err := backend.Start(context.Background(), withFakeGoRace(env)); err != nil {
 		t.Fatalf("backend.Start: %v", err)
 	}
-	t.Cleanup(func() { _ = backend.Stop(context.Background()) })
+	t.Cleanup(func() { _ = backend.Close(context.Background()) })
 	waitFor(t, "fake managed omlx healthy", func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()

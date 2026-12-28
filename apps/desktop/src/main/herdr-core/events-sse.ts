@@ -28,7 +28,7 @@ import type {
   HerdrCoreTerminal,
 } from "./types.js";
 
-const MAX_ACTIVE_SSE_STREAMS = 16;
+export const MAX_ACTIVE_SSE_STREAMS = 16;
 const MAX_PENDING_EVENT_FRAMES = 512;
 const MAX_SSE_LINE_BUFFER_BYTES = 4 * 1024 * 1024;
 const SSE_SNAPSHOT_HEALTH_BUDGET_MS = 2_000;
@@ -144,6 +144,20 @@ function asObject(value: unknown): Record<string, unknown> | undefined {
   return undefined;
 }
 
+export function isSseStreamClosed(
+  req: IncomingMessage,
+  res: ServerResponse,
+): boolean {
+  return Boolean(
+    res.destroyed ||
+    res.writableEnded ||
+    res.writableFinished ||
+    req.aborted ||
+    req.socket?.destroyed ||
+    (req.destroyed && !req.complete),
+  );
+}
+
 export async function handleHerdrCoreEventsSse({
   req,
   res,
@@ -160,7 +174,11 @@ export async function handleHerdrCoreEventsSse({
   validateIdentifier,
   writeError,
 }: HandleHerdrCoreEventsSseOptions): Promise<void> {
-  const activeSseStreams = getActiveSseStreams(activeSessions);
+  if (isSseStreamClosed(req, res)) {
+    return;
+  }
+
+  const activeSseStreams = sseStreams ?? getActiveSseStreams(activeSessions);
   if (activeSseStreams.size >= MAX_ACTIVE_SSE_STREAMS) {
     writeError(
       res,
@@ -205,9 +223,9 @@ export async function handleHerdrCoreEventsSse({
   }
   const isUnfiltered = !params.terminal && !params.children_of;
 
-  req.setTimeout(0);
-  res.setTimeout(0);
-  req.socket?.setTimeout(0);
+  req.setTimeout?.(0);
+  res.setTimeout?.(0);
+  req.socket?.setTimeout?.(0);
 
   const connectAbort = new AbortController();
   let eventChannel: number | null = null;
@@ -240,7 +258,11 @@ export async function handleHerdrCoreEventsSse({
   };
 
   const writeSse = (chunk: string): boolean => {
-    if (aborted || !headersSent || res.writableEnded || res.destroyed) {
+    if (aborted || !headersSent) {
+      return false;
+    }
+    if (res.writableEnded || res.destroyed) {
+      teardown(true, false);
       return false;
     }
     try {
@@ -654,16 +676,26 @@ export async function handleHerdrCoreEventsSse({
     close: () => teardown(true, true),
   };
 
+  const onAborted = (): void => teardown(true, false);
+  const onResClose = (): void => teardown(true, false);
+  const onResError = (): void => teardown(true, false);
+
   const teardown = (isAbort: boolean, emitReconnectError: boolean): void => {
     if (aborted) return;
     aborted = true;
-    connectAbort.abort();
     preChannelFrames.length = 0;
     rawLineBuf = Buffer.alloc(0);
-    res.off("drain", drain);
+    req.off?.("aborted", onAborted);
+    res.off?.("close", onResClose);
+    res.off?.("error", onResError);
+    res.off?.("drain", drain);
     activeSseStreams.delete(sseHandle);
-    sseStreams?.delete(sseHandle);
     activeSessions.delete(sseHandle);
+    try {
+      connectAbort.abort();
+    } catch {
+      // Ignore abort listener errors.
+    }
     if (framedSession) {
       if (eventChannel !== null && isAbort) {
         framedSession.sendCloseChannel(eventChannel);
@@ -697,13 +729,13 @@ export async function handleHerdrCoreEventsSse({
   };
 
   activeSseStreams.add(sseHandle);
-  sseStreams?.add(sseHandle);
   activeSessions.add(sseHandle);
 
   // Node 16+ emits req "close" as soon as a bodyless GET finishes reading;
-  // detect client disconnects via res "close" and req "aborted" instead.
-  req.once("aborted", () => teardown(true, false));
-  res.once("close", () => teardown(true, false));
+  // detect client disconnects via res "close", res "error", and req "aborted".
+  req.once("aborted", onAborted);
+  res.once("close", onResClose);
+  res.once("error", onResError);
   res.on("drain", drain);
 
   try {
@@ -752,6 +784,7 @@ export async function handleHerdrCoreEventsSse({
     framedSession = connected.session;
     if (aborted) {
       framedSession.close();
+      framedSession = null;
       return;
     }
 
@@ -779,6 +812,11 @@ export async function handleHerdrCoreEventsSse({
     }
     eventChannel = sub.channel;
 
+    if (aborted || isSseStreamClosed(req, res)) {
+      teardown(true, false);
+      return;
+    }
+
     res.writeHead(200, {
       ...extraHeaders,
       "content-type": "text/event-stream; charset=utf-8",
@@ -794,9 +832,14 @@ export async function handleHerdrCoreEventsSse({
     const terminals = await enrichTerminalsWithSession(sub.terminals);
     if (aborted) return;
     const snapshotPayload = { seq, terminals };
-    writeSse(
-      `event: snapshot\nid: ${seq}\ndata: ${JSON.stringify(snapshotPayload)}\n\n`,
-    );
+    if (
+      !writeSse(
+        `event: snapshot\nid: ${seq}\ndata: ${JSON.stringify(snapshotPayload)}\n\n`,
+      )
+    ) {
+      teardown(true, false);
+      return;
+    }
     snapshotReady = true;
 
     for (const frame of preChannelFrames.splice(0)) {
@@ -808,8 +851,14 @@ export async function handleHerdrCoreEventsSse({
     }
     // Only hc heartbeats prove liveness. Do not synthesize relay keepalives.
   } catch (error) {
+    const alreadyAborted = aborted;
     teardown(true, false);
-    if (!res.headersSent && !res.destroyed) {
+    if (
+      !alreadyAborted &&
+      !res.headersSent &&
+      !res.destroyed &&
+      !res.writableEnded
+    ) {
       const mapped = mapRpcError(error);
       writeError(res, mapped.status, mapped.code, mapped.message, extraHeaders);
     }

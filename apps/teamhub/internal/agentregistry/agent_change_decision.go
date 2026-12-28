@@ -20,12 +20,16 @@ import (
 // job should retry.
 func (s *Service) RunAgentChangeDecision(ctx context.Context, decision typedcard.ClaimedDecision) (typedcard.DecisionResult, error) {
 	var stored struct {
-		TargetActorID    string             `json:"target_actor_id"`
-		ExpectedRevision int64              `json:"expected_revision"`
-		Change           AgentChangeRequest `json:"change"`
+		TargetActorID    string                              `json:"target_actor_id"`
+		ExpectedRevision int64                               `json:"expected_revision"`
+		Change           AgentChangeRequest                  `json:"change"`
+		SkillPublish     *typedcard.AgentSkillPublishRequest `json:"skill_publish,omitempty"`
 	}
 	if err := json.Unmarshal(decision.Request, &stored); err != nil {
 		return typedcard.DecisionResult{}, err
+	}
+	if stored.SkillPublish != nil {
+		return s.runSkillPublishDecision(ctx, decision, *stored.SkillPublish)
 	}
 	actorID, failure, err := s.applyAgentChangeDecision(ctx, decision, stored.TargetActorID, stored.ExpectedRevision, stored.Change)
 	if err != nil {

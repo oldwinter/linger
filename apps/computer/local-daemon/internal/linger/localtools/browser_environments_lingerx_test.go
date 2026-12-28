@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1372,6 +1373,517 @@ func TestBrowserEnvironmentsConcurrentDeleteAndClearSiteNoEmptySitesResurrection
 		}
 		if _, statErr := os.Stat(m.openKitchenSitesPathForEnv(env.ID)); !os.IsNotExist(statErr) {
 			t.Fatalf("iter %d: post-delete clear recreated sites file: %v", iter, statErr)
+		}
+	}
+}
+
+func TestBrowserEnvPublicSuffixTargetAndCookieDomainRejection(t *testing.T) {
+	// Reject ICANN public suffixes, private PSL suffixes, trailing dots,
+	// multi-dots, IP literals, localhost, and control characters.
+	rejectedTargets := []string{
+		"co.uk",
+		".co.uk",
+		"CO.UK",
+		"com.cn",
+		"org.uk",
+		"edu.cn",
+		"foo.sch.uk",
+		"foo.ck",
+		"xn--55qx5d.cn",
+		"xn--fiqs8s",
+		"github.io",
+		"s3.amazonaws.com",
+		"appspot.com",
+		"vercel.app",
+		"pages.dev",
+		"github.com.",
+		"..github.com",
+		"localhost",
+		"127.0.0.1",
+		"[::1]",
+		"github.com\r\n",
+	}
+	for _, target := range rejectedTargets {
+		preview, cookies, err := ParseManualCookiesForDomain(target, "sid=abc")
+		if err == nil || preview.CanImport || len(cookies) != 0 || preview.ErrorCode != "INVALID_DOMAIN" {
+			t.Fatalf("expected target %q rejected with INVALID_DOMAIN, got preview=%+v cookies=%d err=%v", target, preview, len(cookies), err)
+		}
+	}
+
+	// Accept valid registrable domains, subdomains, punycode domains, and PSL exceptions.
+	acceptedTargets := []string{
+		"example.co.uk",
+		"foo.github.io",
+		"mybucket.s3.amazonaws.com",
+		"www.ck",
+		"foo.xn--55qx5d.cn",
+	}
+	for _, target := range acceptedTargets {
+		preview, cookies, err := ParseManualCookiesForDomain(target, "sid=abc")
+		if err != nil || !preview.CanImport || len(cookies) != 1 || preview.Domain != target {
+			t.Fatalf("expected target %q accepted, got preview=%+v cookies=%d err=%v", target, preview, len(cookies), err)
+		}
+	}
+
+	// Reject a pasted cookie targeting a private public suffix under a valid parent domain.
+	pslSubdomainPayload := `[{"name":"super","value":"1","domain":".s3.amazonaws.com","path":"/","secure":true}]`
+	preview, cookies, err := ParseManualCookiesForDomain("amazonaws.com", pslSubdomainPayload)
+	if err == nil || preview.CanImport || len(cookies) != 0 || preview.ErrorCode != "COOKIE_DOMAIN_MISMATCH" {
+		t.Fatalf("expected .s3.amazonaws.com supercookie rejected under amazonaws.com, preview=%+v err=%v", preview, err)
+	}
+}
+
+func TestBrowserEnvRFC6265bisCookiePrefixEnforcementAndHTTPSURLs(t *testing.T) {
+	// Exact PoC: __Host- with leading dot + non-root path + secure=false, and __Secure- with secure=false.
+	pocPayload := `[
+		{"name":"__Host-session","value":"x","domain":".app.example.com","path":"/admin","secure":false},
+		{"name":"__Secure-token","value":"y","domain":"app.example.com","path":"/","secure":false}
+	]`
+	preview, cookies, err := ParseManualCookiesForDomain("app.example.com", pocPayload)
+	if err == nil || preview.CanImport || len(cookies) != 0 || preview.ErrorCode != "INVALID_COOKIE_PREFIX" {
+		t.Fatalf("expected prefix violations rejected with INVALID_COOKIE_PREFIX, preview=%+v cookies=%+v err=%v", preview, cookies, err)
+	}
+
+	// Reject every individual __Host- and __Secure- violation across JSON, Set-Cookie, and Netscape (case-insensitive).
+	invalidCases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "host_prefix_secure_false_json",
+			payload: `[{"name":"__Host-sid","value":"1","domain":"app.example.com","path":"/","secure":false}]`,
+		},
+		{
+			name:    "host_prefix_lowercase_non_root_path_json",
+			payload: `[{"name":"__host-sid","value":"1","domain":"app.example.com","path":"/admin","secure":true}]`,
+		},
+		{
+			name:    "host_prefix_missing_path_json",
+			payload: `[{"name":"__HOST-sid","value":"1","domain":"app.example.com","secure":true}]`,
+		},
+		{
+			name:    "host_prefix_relative_path_not_normalized_json",
+			payload: `[{"name":"__Host-sid","value":"1","domain":"app.example.com","path":"admin","secure":true}]`,
+		},
+		{
+			name:    "host_prefix_leading_dot_json",
+			payload: `[{"name":"__Host-sid","value":"1","domain":".app.example.com","path":"/","secure":true,"hostOnly":true}]`,
+		},
+		{
+			name:    "host_prefix_hostOnly_false_json",
+			payload: `[{"name":"__Host-sid","value":"1","domain":"app.example.com","path":"/","secure":true,"hostOnly":false}]`,
+		},
+		{
+			name:    "secure_prefix_uppercase_secure_false_json",
+			payload: `[{"name":"__SECURE-tok","value":"1","domain":"app.example.com","path":"/","secure":false}]`,
+		},
+		{
+			name:    "mixed_valid_and_prefix_violation_fails_closed",
+			payload: `[{"name":"ok","value":"1","domain":"app.example.com","path":"/","secure":true},{"name":"__Host-bad","value":"2","domain":".app.example.com","path":"/","secure":true}]`,
+		},
+		{
+			name:    "host_prefix_set_cookie_with_explicit_domain_attr",
+			payload: "Set-Cookie: __Host-sid=abc; Domain=app.example.com; Path=/; Secure; HttpOnly",
+		},
+		{
+			name:    "host_prefix_set_cookie_missing_path_attr",
+			payload: "Set-Cookie: __Host-sid=abc; Secure; HttpOnly",
+		},
+		{
+			name:    "host_prefix_set_cookie_missing_secure_attr",
+			payload: "Set-Cookie: __Host-sid=abc; Path=/; HttpOnly",
+		},
+		{
+			name:    "secure_prefix_set_cookie_missing_secure_attr",
+			payload: "Set-Cookie: __Secure-tok=abc; Path=/; HttpOnly",
+		},
+		{
+			name:    "host_prefix_netscape_include_subdomains_true",
+			payload: "# Netscape HTTP Cookie File\napp.example.com\tTRUE\t/\tTRUE\t1893456000\t__Host-sid\tabc\n",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, cs, parseErr := ParseManualCookiesForDomain("app.example.com", tc.payload)
+			if parseErr == nil || p.CanImport || len(cs) != 0 || p.ErrorCode != "INVALID_COOKIE_PREFIX" {
+				t.Fatalf("%s: expected INVALID_COOKIE_PREFIX, preview=%+v cookies=%+v err=%v", tc.name, p, cs, parseErr)
+			}
+		})
+	}
+
+	// Accept valid __Host- (host-only, Secure, Path=/) and __Secure- (Secure, domain/path allowed).
+	validPayload := `[
+		{"name":"__Host-session","value":"ok1","domain":"app.example.com","hostOnly":true,"path":"/","secure":true,"httpOnly":true},
+		{"name":"__Secure-token","value":"ok2","domain":".app.example.com","path":"/admin","secure":true,"httpOnly":true}
+	]`
+	preview, cookies, err = ParseManualCookiesForDomain("app.example.com", validPayload)
+	if err != nil || !preview.CanImport || len(cookies) != 2 {
+		t.Fatalf("expected valid prefixed cookies accepted, preview=%+v err=%v", preview, err)
+	}
+	if !cookies[0].HostOnly || !cookies[0].Secure || cookies[0].Path != "/" {
+		t.Fatalf("unexpected __Host- cookie: %+v", cookies[0])
+	}
+	if got := cookieSetURL(cookies[0]); got != "https://app.example.com/" {
+		t.Fatalf("expected https URL for __Host-, got %q", got)
+	}
+	if cookies[1].HostOnly || !cookies[1].Secure || cookies[1].Path != "/admin" {
+		t.Fatalf("unexpected __Secure- cookie: %+v", cookies[1])
+	}
+	if got := cookieSetURL(cookies[1]); got != "https://app.example.com/admin" {
+		t.Fatalf("expected https URL for __Secure-, got %q", got)
+	}
+
+	// Defense-in-depth: cookieSetURL never constructs http:// for __Host- or __Secure-.
+	if got := cookieSetURL(parsedBrowserCookie{Name: "__Host-x", Domain: "app.example.com", Path: "/", Secure: false}); !strings.HasPrefix(got, "https://") {
+		t.Fatalf("expected https URL for __Host- defense-in-depth, got %q", got)
+	}
+	if got := cookieSetURL(parsedBrowserCookie{Name: "__secure-y", Domain: "app.example.com", Path: "/", Secure: false}); !strings.HasPrefix(got, "https://") {
+		t.Fatalf("expected https URL for __secure- defense-in-depth, got %q", got)
+	}
+
+	// Valid Set-Cookie and Netscape (FALSE include_subdomains) __Host- cookies succeed.
+	pSC, cSC, errSC := ParseManualCookiesForDomain("app.example.com", "Set-Cookie: __Host-sid=abc; Path=/; Secure; HttpOnly")
+	if errSC != nil || !pSC.CanImport || len(cSC) != 1 || !cSC[0].HostOnly || !cSC[0].Secure || !cSC[0].HTTPOnly {
+		t.Fatalf("expected valid Set-Cookie __Host- accepted, preview=%+v cookies=%+v err=%v", pSC, cSC, errSC)
+	}
+	pNS, cNS, errNS := ParseManualCookiesForDomain("app.example.com", "# Netscape HTTP Cookie File\napp.example.com\tFALSE\t/\tTRUE\t1893456000\t__Host-sid\tabc\n")
+	if errNS != nil || !pNS.CanImport || len(cNS) != 1 || !cNS[0].HostOnly || !cNS[0].Secure {
+		t.Fatalf("expected valid Netscape __Host- accepted, preview=%+v cookies=%+v err=%v", pNS, cNS, errNS)
+	}
+
+	// Verify CDP wire payload omits "domain" for host-only __Host- cookies and keeps "domain" for domain-scoped cookies.
+	var (
+		mu          sync.Mutex
+		wireCookies []map[string]any
+	)
+	upgrader := websocket.Upgrader{}
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/json/list":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case "/json/version":
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/devtools/browser/prefix"
+			_ = json.NewEncoder(w).Encode(map[string]any{"webSocketDebuggerUrl": wsURL})
+		case "/devtools/browser/prefix":
+			conn, uErr := upgrader.Upgrade(w, r, nil)
+			if uErr != nil {
+				return
+			}
+			defer conn.Close()
+			for {
+				var req struct {
+					ID     int            `json:"id"`
+					Method string         `json:"method"`
+					Params map[string]any `json:"params"`
+				}
+				if rErr := conn.ReadJSON(&req); rErr != nil {
+					return
+				}
+				if req.Method == "Storage.setCookies" || req.Method == "Network.setCookies" {
+					if rawList, ok := req.Params["cookies"].([]any); ok {
+						mu.Lock()
+						for _, item := range rawList {
+							if mItem, ok := item.(map[string]any); ok {
+								wireCookies = append(wireCookies, mItem)
+							}
+						}
+						mu.Unlock()
+					}
+				}
+				_ = conn.WriteJSON(map[string]any{"id": req.ID, "result": map[string]any{}})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	m := newTestBrowserEnvManager(t)
+	work, _, err := m.CreateBrowserEnvironment("Prefix Env", "blue")
+	if err != nil {
+		t.Fatalf("create work: %v", err)
+	}
+	m.mu.Lock()
+	m.browsers[browserInstanceMapKey("agent-1", work.ID)] = &nativeBrowser{
+		agentID:  "agent-1",
+		envID:    work.ID,
+		endpoint: srv.URL,
+		done:     make(chan struct{}),
+	}
+	m.mu.Unlock()
+
+	if _, err := m.ImportBrowserEnvCookies(t.Context(), work.ID, "app.example.com", validPayload); err != nil {
+		t.Fatalf("ImportBrowserEnvCookies(valid prefixed): %v", err)
+	}
+	mu.Lock()
+	gotWire := append([]map[string]any(nil), wireCookies...)
+	mu.Unlock()
+	if len(gotWire) != 2 {
+		t.Fatalf("expected 2 CDP wire cookies, got %d (%+v)", len(gotWire), gotWire)
+	}
+	if _, hasDomain := gotWire[0]["domain"]; hasDomain {
+		t.Fatalf("host-only __Host- cookie must omit CDP domain field, got %+v", gotWire[0])
+	}
+	if gotWire[0]["url"] != "https://app.example.com/" {
+		t.Fatalf("unexpected __Host- CDP url: %+v", gotWire[0])
+	}
+	if gotWire[1]["domain"] != ".app.example.com" || gotWire[1]["url"] != "https://app.example.com/admin" {
+		t.Fatalf("unexpected __Secure- domain cookie CDP wire payload: %+v", gotWire[1])
+	}
+}
+
+func TestBrowserEnvSetCookieHeaderParsingCrossDomainAndHttpOnly(t *testing.T) {
+	// Exact PoC: cross-domain Set-Cookie pasted without "Set-Cookie:" prefix must fail-closed.
+	crossDomainPayloads := []string{
+		"session=secret123; Domain=evil.com; Path=/; Secure; HttpOnly",
+		"Set-Cookie: session=secret123; Domain=evil.com; Path=/; Secure; HttpOnly",
+		"Cookie: session=secret123; Domain=evil.com; Path=/; Secure; HttpOnly",
+		"session=secret123; Domain=evil.com; Domain=github.com; Path=/; Secure; HttpOnly",
+		"session=secret123; Domain=github.com; Domain=evil.com; Path=/; Secure; HttpOnly",
+		"Set-Cookie: ok=1; Path=/; Secure; HttpOnly\nSet-Cookie: bad=2; Domain=evil.com; Path=/; Secure",
+	}
+	for _, payload := range crossDomainPayloads {
+		preview, cookies, err := ParseManualCookiesForDomain("github.com", payload)
+		if err == nil || preview.CanImport || len(cookies) != 0 || preview.ErrorCode != "COOKIE_DOMAIN_MISMATCH" {
+			t.Fatalf("expected COOKIE_DOMAIN_MISMATCH for %q, preview=%+v cookies=%+v err=%v", payload, preview, cookies, err)
+		}
+		if !slices.Contains(preview.RejectedDomains, "evil.com") {
+			t.Fatalf("expected evil.com in rejectedDomains for %q, got %+v", payload, preview.RejectedDomains)
+		}
+	}
+
+	// Explicitly empty Domain= attribute must fail-closed with (invalid).
+	emptyDomPreview, emptyDomCookies, emptyDomErr := ParseManualCookiesForDomain("github.com", "session=secret123; Domain=; Path=/; Secure; HttpOnly")
+	if emptyDomErr == nil || emptyDomPreview.CanImport || len(emptyDomCookies) != 0 || emptyDomPreview.ErrorCode != "COOKIE_DOMAIN_MISMATCH" {
+		t.Fatalf("expected empty Domain= rejected, preview=%+v err=%v", emptyDomPreview, emptyDomErr)
+	}
+
+	// Valid Set-Cookie preserves HttpOnly, Secure, Path, SameSite, Expires, Max-Age, and HostOnly faithfully.
+	preview, cookies, err := ParseManualCookiesForDomain("github.com", "session=secret123; Path=/app; HttpOnly; SameSite=Strict; Expires=Wed, 21 Oct 2037 07:28:00 GMT")
+	if err != nil || !preview.CanImport || len(cookies) != 1 {
+		t.Fatalf("expected valid Set-Cookie accepted, preview=%+v err=%v", preview, err)
+	}
+	c := cookies[0]
+	if c.Name != "session" || c.Value != "secret123" || c.Domain != "github.com" || !c.HostOnly || c.Path != "/app" || c.Secure || !c.HTTPOnly || c.SameSite != "Strict" || c.Expires != 2139722880 {
+		t.Fatalf("unexpected parsed Set-Cookie fields: %+v", c)
+	}
+
+	// Valid Set-Cookie with explicit matching Domain, Secure, HttpOnly, value containing '=', and Max-Age overriding Expires.
+	preview2, cookies2, err2 := ParseManualCookiesForDomain("github.com", "Set-Cookie: tok=abc==; Domain=.github.com; Path=/v2; Secure; HttpOnly; SameSite=Lax; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+	if err2 != nil || !preview2.CanImport || len(cookies2) != 1 {
+		t.Fatalf("expected valid Set-Cookie with Domain accepted, preview=%+v err=%v", preview2, err2)
+	}
+	c2 := cookies2[0]
+	if c2.Value != "abc==" || c2.Domain != ".github.com" || c2.HostOnly || c2.Path != "/v2" || !c2.Secure || !c2.HTTPOnly || c2.SameSite != "Lax" || c2.Expires <= float64(time.Now().Unix()) {
+		t.Fatalf("unexpected parsed Set-Cookie with Domain/Max-Age: %+v", c2)
+	}
+}
+
+func TestBrowserEnvMalformedControlCharCrossDomainBatchRejection(t *testing.T) {
+	// Exact PoC: malformed CRLF cookie carrying foreign domain must still trigger COOKIE_DOMAIN_MISMATCH.
+	cases := []struct {
+		name           string
+		payload        string
+		wantRejectItem string
+	}{
+		{
+			name:           "json_crlf_name_foreign_domain",
+			payload:        `[{"name":"ok","value":"1","domain":"github.com"},{"name":"bad\r\ninject","value":"2","domain":"evil.com"}]`,
+			wantRejectItem: "evil.com",
+		},
+		{
+			name:           "json_empty_name_foreign_domain",
+			payload:        `[{"name":"ok","value":"1","domain":"github.com"},{"name":"","value":"2","domain":"evil.com"}]`,
+			wantRejectItem: "evil.com",
+		},
+		{
+			name:           "json_nul_value_foreign_domain",
+			payload:        `[{"name":"ok","value":"1","domain":"github.com"},{"name":"x","value":"a\u0000b","domain":"evil.com"}]`,
+			wantRejectItem: "evil.com",
+		},
+		{
+			name:           "json_crlf_path_foreign_domain",
+			payload:        `[{"name":"ok","value":"1","domain":"github.com"},{"name":"x","value":"1","domain":"evil.com","path":"/a\r\nb"}]`,
+			wantRejectItem: "evil.com",
+		},
+		{
+			name:           "netscape_malformed_name_foreign_domain",
+			payload:        "# Netscape HTTP Cookie File\n.github.com\tTRUE\t/\tTRUE\t1893456000\tok\t1\n.evil.com\tTRUE\t/\tTRUE\t1893456000\tbad;name\t2\n",
+			wantRejectItem: "evil.com",
+		},
+		{
+			name:           "set_cookie_empty_name_foreign_domain",
+			payload:        "Set-Cookie: ; Domain=evil.com; Path=/; Secure",
+			wantRejectItem: "evil.com",
+		},
+		{
+			name:           "json_crlf_in_domain_itself",
+			payload:        `[{"name":"ok","value":"1","domain":"github.com\r\n"}]`,
+			wantRejectItem: "(invalid)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			preview, cookies, err := ParseManualCookiesForDomain("github.com", tc.payload)
+			if err == nil || preview.CanImport || len(cookies) != 0 || preview.ErrorCode != "COOKIE_DOMAIN_MISMATCH" {
+				t.Fatalf("%s: expected COOKIE_DOMAIN_MISMATCH, preview=%+v cookies=%+v err=%v", tc.name, preview, cookies, err)
+			}
+			if !slices.Contains(preview.RejectedDomains, tc.wantRejectItem) {
+				t.Fatalf("%s: expected %q in rejectedDomains, got %+v", tc.name, tc.wantRejectItem, preview.RejectedDomains)
+			}
+		})
+	}
+
+	// Trailing CRLF on a cookie name must not be silently stripped by TrimSpace.
+	crlfNamePreview, crlfNameCookies, crlfNameErr := ParseManualCookiesForDomain("github.com", `[{"name":"ok\r\n","value":"1","domain":"github.com"}]`)
+	if crlfNameErr == nil || crlfNamePreview.CanImport || len(crlfNameCookies) != 0 {
+		t.Fatalf("expected trailing CRLF cookie name rejected, preview=%+v cookies=%+v err=%v", crlfNamePreview, crlfNameCookies, crlfNameErr)
+	}
+}
+
+func TestBrowserEnvImportCookiesCDPFailureNoGhostDiskJar(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+	work, _, err := m.CreateBrowserEnvironment("CDP Fail Env", "red")
+	if err != nil {
+		t.Fatalf("create env: %v", err)
+	}
+
+	// Register a running browser pointing at a dead loopback CDP port (127.0.0.1:1).
+	m.mu.Lock()
+	m.browsers[browserInstanceMapKey("agent-1", work.ID)] = &nativeBrowser{
+		agentID:  "agent-1",
+		envID:    work.ID,
+		endpoint: "http://127.0.0.1:1",
+		done:     make(chan struct{}),
+	}
+	m.mu.Unlock()
+
+	// 1. Fresh environment: CDP failure must leave NO ghost jar and NO ghost sites file on disk.
+	if _, importErr := m.ImportBrowserEnvCookies(t.Context(), work.ID, "github.com", "sid=ghost123"); importErr == nil {
+		t.Fatal("expected ImportBrowserEnvCookies to fail when CDP endpoint is unreachable")
+	}
+	if _, statErr := os.Stat(m.browserEnvCookieJarPath(work.ID)); !os.IsNotExist(statErr) {
+		t.Fatalf("ghost cookie jar persisted on disk after failed CDP injection: statErr=%v", statErr)
+	}
+	if counts := m.importedCookieCountsForEnv(work.ID); len(counts) != 0 {
+		t.Fatalf("expected zero imported cookie counts after failed CDP import, got %+v", counts)
+	}
+	if _, statErr := os.Stat(m.openKitchenSitesPathForEnv(work.ID)); !os.IsNotExist(statErr) {
+		t.Fatalf("ghost visited site file persisted after failed CDP injection: statErr=%v", statErr)
+	}
+
+	// 2. Pre-existing disk jar: CDP failure must preserve exact prior jar contents untouched.
+	m.browserEnvMu.Lock()
+	seedErr := m.saveBrowserEnvCookieJarLocked(persistedBrowserEnvCookieJar{
+		Version: 1,
+		EnvID:   work.ID,
+		Domains: map[string][]parsedBrowserCookie{
+			"linear.app": {{Name: "lin", Value: "keep", Domain: "linear.app", HostOnly: true, Path: "/", Secure: true}},
+			"github.com": {{Name: "sid", Value: "prior", Domain: "github.com", HostOnly: true, Path: "/", Secure: true}},
+		},
+	})
+	m.browserEnvMu.Unlock()
+	if seedErr != nil {
+		t.Fatalf("seed prior jar: %v", seedErr)
+	}
+
+	if _, importErr := m.ImportBrowserEnvCookies(t.Context(), work.ID, "github.com", "sid=overwrite_attempt; extra=2"); importErr == nil {
+		t.Fatal("expected ImportBrowserEnvCookies to fail when CDP endpoint is unreachable")
+	}
+	m.browserEnvMu.Lock()
+	afterJar := m.loadBrowserEnvCookieJarLocked(work.ID)
+	m.browserEnvMu.Unlock()
+	if len(afterJar.Domains["linear.app"]) != 1 || afterJar.Domains["linear.app"][0].Value != "keep" {
+		t.Fatalf("prior linear.app cookies altered after failed github.com import: %+v", afterJar.Domains)
+	}
+	if len(afterJar.Domains["github.com"]) != 1 || afterJar.Domains["github.com"][0].Value != "prior" {
+		t.Fatalf("prior github.com cookie overwritten after failed CDP import: %+v", afterJar.Domains["github.com"])
+	}
+}
+
+func TestBrowserEnvUpdateRaceWithDeleteLifecycleLock(t *testing.T) {
+	m := newTestBrowserEnvManager(t)
+	raceEnv, _, err := m.CreateBrowserEnvironment("RaceEnv", "blue")
+	if err != nil {
+		t.Fatalf("create raceenv: %v", err)
+	}
+
+	// 1. Exact PoC: UpdateBrowserEnvironment MUST fail with BROWSER_ENV_NOT_FOUND
+	// while deletingBrowserEnvs[id] is true and leave persisted state untouched.
+	m.browserEnvMu.Lock()
+	if m.deletingBrowserEnvs == nil {
+		m.deletingBrowserEnvs = map[string]bool{}
+	}
+	m.deletingBrowserEnvs[raceEnv.ID] = true
+	m.browserEnvMu.Unlock()
+
+	if _, _, updateErr := m.UpdateBrowserEnvironment(raceEnv.ID, "RenamedDuringDelete", "green"); updateErr == nil || !strings.Contains(updateErr.Error(), "BROWSER_ENV_NOT_FOUND") {
+		t.Fatalf("expected BROWSER_ENV_NOT_FOUND during active delete, got %v", updateErr)
+	}
+	m.browserEnvMu.Lock()
+	delete(m.deletingBrowserEnvs, raceEnv.ID)
+	m.browserEnvMu.Unlock()
+
+	resolved, err := m.ResolveBrowserEnvironment(raceEnv.ID)
+	if err != nil || resolved.Name != "RaceEnv" || resolved.Color != "blue" {
+		t.Fatalf("env mutated while deleting tombstone was active: env=%+v err=%v", resolved, err)
+	}
+
+	// 2. Lifecycle lock proof: UpdateBrowserEnvironment MUST block while
+	// DeleteBrowserEnvironment holds the exclusive browserEnvLifecycleLock.
+	envLock := m.browserEnvLifecycleLock(raceEnv.ID)
+	envLock.Lock()
+	updateDone := make(chan error, 1)
+	go func() {
+		_, _, uErr := m.UpdateBrowserEnvironment(raceEnv.ID, "AfterLock", "teal")
+		updateDone <- uErr
+	}()
+	select {
+	case uErr := <-updateDone:
+		envLock.Unlock()
+		t.Fatalf("UpdateBrowserEnvironment did not wait for browserEnvLifecycleLock (returned %v)", uErr)
+	case <-time.After(35 * time.Millisecond):
+		// Expected: blocked on envLock.RLock().
+	}
+	envLock.Unlock()
+	if uErr := <-updateDone; uErr != nil {
+		t.Fatalf("expected UpdateBrowserEnvironment to succeed after lock release, got %v", uErr)
+	}
+
+	// 3. Concurrent -race stress: DeleteBrowserEnvironment vs UpdateBrowserEnvironment.
+	for iter := 0; iter < 20; iter++ {
+		env, _, cErr := m.CreateBrowserEnvironment(fmt.Sprintf("UpdateDeleteRace %d", iter), "purple")
+		if cErr != nil {
+			t.Fatalf("create iter %d: %v", iter, cErr)
+		}
+		start := make(chan struct{})
+		var (
+			wg     sync.WaitGroup
+			delErr error
+		)
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, delErr = m.DeleteBrowserEnvironment(t.Context(), env.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _, _ = m.UpdateBrowserEnvironment(env.ID, fmt.Sprintf("Renamed %d", iter), "orange")
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = m.ListBrowserEnvironments()
+		}()
+		close(start)
+		wg.Wait()
+
+		if delErr != nil {
+			t.Fatalf("iter %d: DeleteBrowserEnvironment failed: %v", iter, delErr)
+		}
+		if _, rErr := m.ResolveBrowserEnvironment(env.ID); rErr == nil {
+			t.Fatalf("iter %d: deleted environment resurrected by concurrent UpdateBrowserEnvironment", iter)
 		}
 	}
 }

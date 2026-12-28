@@ -105,10 +105,16 @@ describe("evolution/guards live repository anti-regression ratchets", () => {
     });
     const parsed = JSON.parse(stdout);
     assert.equal(parsed.ok, true);
-    assert.equal(parsed.checks.length, 69);
+    assert.equal(parsed.checks.length, 70);
     assert.ok(
       parsed.checks.some((check) => check.id === "tear-model-inventory"),
-      "expected Guard 69 (tear-model-inventory) in CLI output",
+      "expected tear-model-inventory in CLI output",
+    );
+    assert.ok(
+      parsed.checks.some(
+        (check) => check.id === "wave6-post1846-dsh-hub-clitools-ratchet",
+      ),
+      "expected Guard 70 (wave6-post1846-dsh-hub-clitools-ratchet) in CLI output",
     );
     assert.deepEqual(parsed.violations, []);
     assert.deepEqual(parsed.ratchetDownCandidates, []);
@@ -474,10 +480,10 @@ func closeInheritedFDs() {
     );
   });
 
-  test("runAllAntiRegressionRatchets aggregates all 69 checks, propagates ratchetUpCandidates, and matches README 1:1", () => {
+  test("runAllAntiRegressionRatchets aggregates all 70 checks, propagates ratchetUpCandidates, and matches README 1:1", () => {
     const summary = runAllAntiRegressionRatchets(REPO_ROOT);
     assert.equal(summary.ok, true, summary.violations.join("\n"));
-    assert.equal(summary.checks.length, 69);
+    assert.equal(summary.checks.length, 70);
     assert.equal(
       summary.ratchetDownCandidates.every((entry) => entry !== undefined),
       true,
@@ -506,7 +512,7 @@ func closeInheritedFDs() {
       actual: tearInventoryCheck.measured.count,
     });
 
-    // Verify evolution/guards/README.md Active Guards table aligns 1:1 with all 69 registered guards.
+    // Verify evolution/guards/README.md Active Guards table aligns 1:1 with all 70 registered guards.
     const readmeText = fs.readFileSync(
       path.join(GUARD_DIR, "README.md"),
       "utf8",

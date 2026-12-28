@@ -119,7 +119,9 @@ describe("Room navigation", () => {
     );
     renderNavigation(fixture, new QueryClient());
     await waitFor(() =>
-      expect(screen.getByRole("img", { name: "Agent working" })).toBeVisible(),
+      expect(
+        screen.getByRole("status", { name: "Thinking\u2026" }),
+      ).toBeVisible(),
     );
     expect(read).toHaveBeenCalledTimes(1);
   });
@@ -149,7 +151,7 @@ describe("Room navigation", () => {
     });
     await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
     expect(
-      within(backgroundLink).queryByRole("img", { name: "Agent working" }),
+      within(backgroundLink).queryByRole("status", { name: "Thinking\u2026" }),
     ).toBeNull();
 
     runningRoomIds = [backgroundRoom.id];
@@ -164,7 +166,7 @@ describe("Room navigation", () => {
     await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
     await waitFor(() =>
       expect(
-        within(backgroundLink).getByRole("img", { name: "Agent working" }),
+        within(backgroundLink).getByRole("status", { name: "Thinking\u2026" }),
       ).toBeVisible(),
     );
 
@@ -180,7 +182,9 @@ describe("Room navigation", () => {
     await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
     await waitFor(() =>
       expect(
-        within(backgroundLink).queryByRole("img", { name: "Agent working" }),
+        within(backgroundLink).queryByRole("status", {
+          name: "Thinking\u2026",
+        }),
       ).toBeNull(),
     );
   });

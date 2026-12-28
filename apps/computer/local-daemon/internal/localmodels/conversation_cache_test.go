@@ -64,15 +64,18 @@ func observeCacheModel(lib *Library, id string) *PiModelInstance {
 }
 
 func TestKitCacheLifecycle(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.tool.Python = kitfixture.Python(t)
 	module := filepath.Join(fake.tool.ModuleDirectory, "localmodels")
 	if err := os.MkdirAll(module, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	code := `import json, os, sys, threading, time
+	code := `import json, os, socketserver, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class Cache(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
     def do_GET(self):
         model = self.path.split("/")[3]
         if model == "exit":
@@ -85,11 +88,18 @@ class Cache(BaseHTTPRequestHandler):
         if model == "wrong-schema": doc["schema"]="v2"
         if model == "null": doc["present"]=None
         if model == "string": doc["present"]="false"
+        body = json.dumps(doc).encode()
         self.send_response(500 if model=="error" else 200)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(json.dumps(doc).encode())
-ThreadingHTTPServer.request_queue_size=64
-server=ThreadingHTTPServer(("127.0.0.1",0),Cache)
+        self.wfile.write(body)
+class FastThreadingHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 64
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
+server=FastThreadingHTTPServer(("127.0.0.1",0),Cache)
 threading.Thread(target=server.serve_forever,daemon=True).start()
 print(json.dumps(dict(schema="localmodels.model-server/v1",token="x"*40,management_token="y"*40,chat=True,audio=True,capacity=True,port=server.server_port)),flush=True)
 sys.stdin.read()
@@ -179,6 +189,128 @@ sys.stdin.read()
 	}
 	lib.Close()
 	lookup("miss", false)
+}
+
+func TestHasConversationCacheSlowStartupSurvivesProbeTimeout(t *testing.T) {
+	t.Parallel()
+	fake := newFakeTool(t)
+	fake.tool.Python = kitfixture.Python(t)
+	module := filepath.Join(fake.tool.ModuleDirectory, "localmodels")
+	if err := os.MkdirAll(module, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	code := `import json, os, socketserver, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+delay = float(os.environ.get("CACHE_TEST_STARTUP_DELAY_SEC", "0"))
+if delay > 0:
+    time.sleep(delay)
+class Cache(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        model = self.path.split("/")[3]
+        if model == "exit":
+            os._exit(1)
+        if model == "hang":
+            time.sleep(2)
+        doc = dict(schema="localmodels.conversation-cache/v1", model_id=model, present=model == "hit")
+        body = json.dumps(doc).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+class FastThreadingHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 64
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
+server = FastThreadingHTTPServer(("127.0.0.1", 0), Cache)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+print(json.dumps(dict(schema="localmodels.model-server/v1", token="x"*40, management_token="y"*40, chat=True, audio=True, capacity=True, port=server.server_port)), flush=True)
+sys.stdin.read()
+`
+	for name, body := range map[string]string{"__init__.py": "", "model_server.py": code} {
+		if err := os.WriteFile(filepath.Join(module, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate slow Windows Python startup (650ms > legacy 500ms probe bug)
+	// and verify the exported HasConversationCache succeeds on cold start,
+	// Kit replacement, and post-exit recovery without killing the starting
+	// child process mid-handshake.
+	lib := New(Options{
+		Tool:          &fake.tool,
+		IdleUnloadTTL: -1,
+		Environment: map[string]string{
+			"PATH":                         os.Getenv("PATH"),
+			"CACHE_TEST_STARTUP_DELAY_SEC": "0.65",
+		},
+	})
+	t.Cleanup(lib.Close)
+	hit := observeCacheModel(lib, "hit")
+	miss := observeCacheModel(lib, "miss")
+	exitInst := observeCacheModel(lib, "exit")
+	hang := observeCacheModel(lib, "hang")
+
+	if present, known := lib.HasConversationCache(t.Context(), hit); !known || !present {
+		t.Fatalf("cold start hit: present=%t known=%t, want true true", present, known)
+	}
+	first := lib.kitProcess
+	if first == nil {
+		t.Fatal("expected supervised Kit process after cold start")
+	}
+
+	// Kit replacement must restart cleanly even when startup exceeds 500ms.
+	lib.toolHandle.Swap(&fake.tool)
+	if present, known := lib.HasConversationCache(t.Context(), miss); !known || present {
+		t.Fatalf("post-swap miss: present=%t known=%t, want false true", present, known)
+	}
+	select {
+	case <-first.done:
+	default:
+		t.Fatal("old Kit process survived swap")
+	}
+
+	// Post-crash restart must also survive slow startup via tight probeTimeout
+	// strictly shorter than startup delay.
+	if _, known := lib.hasConversationCache(t.Context(), exitInst, 5*time.Second, 150*time.Millisecond); known {
+		t.Fatal("exit lookup unexpectedly returned known=true")
+	}
+	select {
+	case <-lib.kitProcess.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("server did not exit")
+	}
+	if present, known := lib.hasConversationCache(t.Context(), hit, 5*time.Second, 150*time.Millisecond); !known || !present {
+		t.Fatalf("post-exit hit with 650ms startup and 150ms probe budget: present=%t known=%t, want true true", present, known)
+	}
+	running := lib.kitProcess
+
+	// A hung HTTP probe must still time out at probeTimeout without killing
+	// the healthy running Kit process.
+	start := time.Now()
+	if present, known := lib.hasConversationCache(t.Context(), hang, 5*time.Second, 150*time.Millisecond); known || present {
+		t.Fatalf("hang lookup: present=%t known=%t, want false false", present, known)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("hang lookup took %v, expected prompt probe timeout", elapsed)
+	}
+	if lib.kitProcess != running {
+		t.Fatal("HTTP probe timeout replaced healthy Kit process")
+	}
+	if present, known := lib.hasConversationCache(t.Context(), hit, 5*time.Second, 150*time.Millisecond); !known || !present {
+		t.Fatalf("post-hang hit: present=%t known=%t, want true true", present, known)
+	}
+
+	// Caller cancellation during slow startup must still abort promptly.
+	lib.toolHandle.Swap(&fake.tool)
+	cancelCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if present, known := lib.HasConversationCache(cancelCtx, hit); known || present {
+		t.Fatalf("cancelled slow startup: present=%t known=%t, want false false", present, known)
+	}
 }
 
 func TestLoadedPiModelInstanceFromRuntimeIndex(t *testing.T) {

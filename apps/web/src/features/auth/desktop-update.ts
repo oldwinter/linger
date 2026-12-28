@@ -397,8 +397,8 @@ export interface DesktopUpdate {
   check(): Promise<void> | void;
 }
 
-export function normalizeVersion(version: string): string {
-  return version.trim().replace(/^v/i, "");
+export function normalizeVersion(version: unknown): string {
+  return typeof version === "string" ? version.trim().replace(/^v/i, "") : "";
 }
 
 function desktopShellApi(): DesktopShellApi | undefined {

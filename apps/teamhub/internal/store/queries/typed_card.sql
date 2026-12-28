@@ -37,6 +37,14 @@ FROM message_cards
 WHERE message_id=ANY(sqlc.arg(message_ids)::text[])
 ORDER BY array_position(sqlc.arg(message_ids)::text[],message_id);
 
+-- name: ListMessageCardsByTenant :many
+SELECT message_id,tenant_id,room_id,work_item_id,
+       decision_owner_actor_id,card_type,intent,version,created_at,updated_at
+FROM message_cards
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND message_id=ANY(sqlc.arg(message_ids)::text[])
+ORDER BY array_position(sqlc.arg(message_ids)::text[],message_id);
+
 -- name: GetTypedCardWorkItem :one
 SELECT id,tenant_id,number,kind,title,description,priority,state,resolution,version,
        created_by_actor_id,updated_by_actor_id,archived_at,created_at,updated_at,
@@ -93,6 +101,24 @@ SELECT EXISTS (
           decision.requested_by_actor_id=sqlc.arg(actor_id)::text
       )
       AND decision.status='pending'
+)::boolean AS pending;
+
+-- name: HasAnyPendingTypedCardDecisionForRoomMembers :one
+SELECT EXISTS (
+    SELECT 1
+    FROM (
+        SELECT unnest(sqlc.arg(room_ids)::text[]) AS room_id,
+               unnest(sqlc.arg(actor_ids)::text[]) AS actor_id
+    ) pair
+    JOIN decisions decision
+      ON decision.tenant_id=sqlc.arg(tenant_id)::text
+     AND decision.kind='room_creation'
+     AND decision.room_id=pair.room_id
+     AND (
+         decision.decider_actor_id=pair.actor_id OR
+         decision.requested_by_actor_id=pair.actor_id
+     )
+     AND decision.status='pending'
 )::boolean AS pending;
 
 -- name: ResolveCreationApprovalAgentSource :one

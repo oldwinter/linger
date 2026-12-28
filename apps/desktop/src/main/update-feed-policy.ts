@@ -4,10 +4,11 @@ import net from "node:net";
 export const DEFAULT_FEED_URL = "https://github.com/oldwinter/linger/releases";
 export const RELEASE_TAG_PREFIX = "v";
 
-const VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$/;
+export const VERSION_PATTERN =
+  /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
 
 export function isValidVersion(version: string): boolean {
-  return VERSION.test(version);
+  return VERSION_PATTERN.test(version);
 }
 
 const TRUSTED_RELEASE_FEED = new URL(

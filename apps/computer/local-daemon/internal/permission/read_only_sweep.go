@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode"
 )
 
@@ -327,106 +328,7 @@ func collectSweepPaths(node any, includePattern bool, out *[]string) {
 }
 
 func confineSweepPath(candidate, workspace string) string {
-	trimmed := strings.TrimSpace(candidate)
-	if trimmed == "" {
-		return ""
-	}
-	if strings.ContainsRune(trimmed, '\x00') {
-		return "null byte in path is forbidden in read_only_sweep mode"
-	}
-	if strings.HasPrefix(trimmed, "~") {
-		return fmt.Sprintf("home-relative path %q is forbidden in read_only_sweep mode", candidate)
-	}
-	if isSweepProtectedPath(trimmed, workspace) {
-		return fmt.Sprintf("access to protected workspace path %q is forbidden in read_only_sweep mode", candidate)
-	}
-
-	ws := strings.TrimSpace(workspace)
-	if ws == "" {
-		if LooksLikeExternalGitPath(trimmed) {
-			return fmt.Sprintf("external path %q is forbidden in read_only_sweep mode", candidate)
-		}
-		if realPath, err := filepath.EvalSymlinks(trimmed); err == nil {
-			if isSweepProtectedPath(realPath, "") {
-				return fmt.Sprintf("symlink target for %q points to protected path in read_only_sweep mode", candidate)
-			}
-			if cwd, cwdErr := os.Getwd(); cwdErr == nil {
-				if resolvedCwd, resErr := filepath.EvalSymlinks(cwd); resErr == nil {
-					rel, relErr := filepath.Rel(filepath.Clean(resolvedCwd), filepath.Clean(realPath))
-					if relErr != nil || !isSweepWithinRel(rel) {
-						return fmt.Sprintf("symlink target for %q escapes working directory in read_only_sweep mode", candidate)
-					}
-					if rel != "." && IsProtectedWorkspacePath(rel) {
-						return fmt.Sprintf("symlink target for %q points to protected workspace path in read_only_sweep mode", candidate)
-					}
-				}
-			}
-		} else if info, lerr := os.Lstat(trimmed); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Sprintf("dangling symlink %q is forbidden in read_only_sweep mode", candidate)
-		}
-		return ""
-	}
-
-	absWS := filepath.Clean(ws)
-	if !filepath.IsAbs(absWS) {
-		if resolved, err := filepath.Abs(absWS); err == nil {
-			absWS = filepath.Clean(resolved)
-		}
-	}
-
-	var lexTarget string
-	switch {
-	case filepath.IsAbs(trimmed) || isWindowsDrivePath(trimmed):
-		lexTarget = filepath.Clean(trimmed)
-	case strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`):
-		return fmt.Sprintf("path %q escapes workspace in read_only_sweep mode", candidate)
-	default:
-		lexTarget = filepath.Clean(filepath.Join(absWS, trimmed))
-	}
-
-	resolvedWS, wsErr := filepath.EvalSymlinks(absWS)
-	if wsErr == nil {
-		resolvedWS = filepath.Clean(resolvedWS)
-	}
-	rel, err := filepath.Rel(absWS, lexTarget)
-	if err != nil || !isSweepWithinRel(rel) {
-		// On platforms where temp/home directories traverse a root symlink
-		// (e.g. macOS /var -> /private/var), an absolute path using the
-		// canonical workspace prefix is still lexically inside the workspace.
-		if wsErr != nil || !filepath.IsAbs(trimmed) {
-			return fmt.Sprintf("path %q escapes workspace in read_only_sweep mode", candidate)
-		}
-		resolvedRel, resolvedErr := filepath.Rel(resolvedWS, lexTarget)
-		if resolvedErr != nil || !isSweepWithinRel(resolvedRel) {
-			return fmt.Sprintf("path %q escapes workspace in read_only_sweep mode", candidate)
-		}
-		rel = resolvedRel
-	}
-	if isSensitiveHostPath(filepath.ToSlash(lexTarget)) || (rel != "." && IsProtectedWorkspacePath(rel)) {
-		return fmt.Sprintf("access to protected workspace path %q is forbidden in read_only_sweep mode", candidate)
-	}
-
-	// Resolve symlinks along the deepest existing prefix when the workspace exists
-	// on disk so symlinks escaping the workspace or targeting protected dotfiles
-	// cannot bypass lexical path checks.
-	if wsErr == nil {
-		targetForEval := lexTarget
-		if !filepath.IsAbs(trimmed) && !isWindowsDrivePath(trimmed) {
-			targetForEval = filepath.Clean(filepath.Join(resolvedWS, trimmed))
-		}
-		realPath, evalErr := evalSweepSymlinksWithMissingTail(targetForEval)
-		if evalErr != nil {
-			return fmt.Sprintf("path %q cannot be resolved safely inside workspace in read_only_sweep mode", candidate)
-		}
-		realRel, relErr := filepath.Rel(resolvedWS, realPath)
-		if relErr != nil || !isSweepWithinRel(realRel) {
-			return fmt.Sprintf("symlink path %q escapes workspace in read_only_sweep mode", candidate)
-		}
-		if isSensitiveHostPath(filepath.ToSlash(realPath)) || (realRel != "." && IsProtectedWorkspacePath(realRel)) {
-			return fmt.Sprintf("symlink target for %q points to protected workspace path in read_only_sweep mode", candidate)
-		}
-	}
-	return ""
+	return confineSweepPathWithFS(candidate, workspace, runtime.GOOS, nil, nil, nil)
 }
 
 func isSweepWithinRel(rel string) bool {
@@ -442,47 +344,43 @@ func isSweepWithinRel(rel string) bool {
 	return !slices.Contains(strings.Split(filepath.ToSlash(rel), "/"), "..")
 }
 
-func isSweepSymlinkPath(target string) bool {
-	info, err := os.Lstat(target)
-	return err == nil && info.Mode()&os.ModeSymlink != 0
-}
+// windowsErrorInvalidName is Win32 ERROR_INVALID_NAME (0x7B = 123), returned by
+// Windows stat calls when a path segment contains glob wildcards ('*' or '?').
+// Defined via syscall.Errno so this file compiles cleanly on darwin, linux, and
+// windows.
+const windowsErrorInvalidName = syscall.Errno(123)
 
 func hasWindowsGlobWildcard(p string) bool {
 	trimmed := strings.TrimPrefix(p, `\\?\`)
 	return strings.ContainsAny(trimmed, "*?")
 }
 
-func evalSweepSymlinksWithMissingTail(target string) (string, error) {
-	cleaned := filepath.Clean(target)
-	var missing []string
-	cur := cleaned
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			parts := make([]string, 0, len(missing)+1)
-			parts = append(parts, resolved)
-			for i := len(missing) - 1; i >= 0; i-- {
-				parts = append(parts, missing[i])
-			}
-			return filepath.Clean(filepath.Join(parts...)), nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			// On Windows, glob wildcards such as '*' and '?' in a non-existent
-			// tail segment fail with ERROR_INVALID_NAME instead of os.ErrNotExist.
-			if runtime.GOOS != "windows" || !hasWindowsGlobWildcard(cur) {
-				return "", err
-			}
-		}
-		if isSweepSymlinkPath(cur) {
-			return "", errors.New("dangling symlink cannot be resolved safely")
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", err
-		}
-		missing = append(missing, filepath.Base(cur))
-		cur = parent
+func lastPathSegment(p string) string {
+	trimmed := strings.TrimPrefix(p, `\\?\`)
+	trimmed = strings.TrimRight(trimmed, `/\`)
+	if idx := strings.LastIndexAny(trimmed, `/\`); idx >= 0 {
+		return trimmed[idx+1:]
 	}
+	return trimmed
+}
+
+func isWindowsWildcardInvalidNameErr(goos, cur string, err error) bool {
+	if goos != "windows" || !errors.Is(err, windowsErrorInvalidName) {
+		return false
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr.Path != "" {
+		return strings.ContainsAny(lastPathSegment(pathErr.Path), "*?")
+	}
+	return hasWindowsGlobWildcard(cur)
+}
+
+func evalSweepSymlinksWithMissingTail(target string) (string, error) {
+	return evalSweepSymlinksWithMissingTailUsing(target, runtime.GOOS, filepath.EvalSymlinks)
+}
+
+func evalSweepSymlinksWithMissingTailUsing(target, goos string, evalSymlinks func(string) (string, error)) (string, error) {
+	return evalSweepSymlinksWithMissingTailUsingLstat("", target, goos, evalSymlinks, os.Lstat, os.Stat)
 }
 
 func isSensitiveHostPath(slashed string) bool {

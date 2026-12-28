@@ -386,22 +386,94 @@ components:
           description: Whether the Sponsor may edit the outbound message body or subject in-place before sending; TeamHub re-hashes the edited payload before execution.
         autonomy:
           $ref: "#/components/schemas/ActionAutonomyView"
+    SkillReviewAction:
+      type: string
+      enum: [publish, install]
+      x-enum-varnames: [SkillReviewActionPublish, SkillReviewActionInstall]
+    SkillAllowedToolsStatus:
+      type: string
+      enum: [declared, empty, elevated]
+      x-enum-varnames:
+        [
+          SkillAllowedToolsStatusDeclared,
+          SkillAllowedToolsStatusEmpty,
+          SkillAllowedToolsStatusElevated,
+        ]
+    AgentSkillReviewView:
+      type: object
+      additionalProperties: false
+      description: >-
+        Security review details for an Agent-triggered Skill publish or install
+        confirmation card.
+      required:
+        - action
+        - skill_name
+        - source
+        - allowed_tools
+        - allowed_tools_status
+        - package_sha256
+        - file_count
+      properties:
+        action:
+          $ref: "#/components/schemas/SkillReviewAction"
+        skill_name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        description:
+          type: string
+          maxLength: 1024
+        manifest_version:
+          type: string
+          maxLength: 64
+        source:
+          type: string
+          minLength: 1
+          maxLength: 240
+          description: Sanitized Skill source or origin without credentials or sensitive local paths.
+        allowed_tools:
+          type: array
+          maxItems: 100
+          items:
+            type: string
+            minLength: 1
+            maxLength: 120
+          description: Pre-allowed tools declared in SKILL.md allowed-tools frontmatter.
+        allowed_tools_status:
+          $ref: "#/components/schemas/SkillAllowedToolsStatus"
+        elevated_tools:
+          type: array
+          maxItems: 100
+          items:
+            type: string
+            minLength: 1
+            maxLength: 120
+          description: Subset of allowed_tools that grant broad shell, desktop, filesystem, or wildcard access.
+        package_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        file_count:
+          type: integer
+          minimum: 1
+          maximum: 256
     AgentChangeDecisionView:
       type: object
       additionalProperties: false
       description: >-
-        The view of an agent_change decision: an Agent asked to create an Agent
-        or to change an Agent's name, description, or prompt, which
-        requires the Sponsor to approve it.
+        The view of an agent_change decision: an Agent asked to create an Agent,
+        change an Agent's name, description, or prompt, or publish/install a
+        Skill package, which requires the Sponsor to approve it.
       required: [action, agent_name, changes]
       properties:
         action:
           type: string
-          enum: [create, update]
+          enum: [create, update, skill_publish, skill_install]
           x-enum-varnames:
             [
               AgentChangeConfirmationActionCreate,
               AgentChangeConfirmationActionUpdate,
+              AgentChangeConfirmationActionSkillPublish,
+              AgentChangeConfirmationActionSkillInstall,
             ]
         target_actor_id:
           $ref: "./common.yaml#/components/schemas/Id"
@@ -413,10 +485,12 @@ components:
           description: The changed Agent's current name, or the new Agent's name.
         changes:
           type: array
-          minItems: 1
+          minItems: 0
           maxItems: 3
           items:
             $ref: "#/components/schemas/AgentChangeConfirmationChange"
+        skill_review:
+          $ref: "#/components/schemas/AgentSkillReviewView"
     AgentChangeConfirmationChange:
       type: object
       additionalProperties: false
