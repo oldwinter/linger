@@ -2795,3 +2795,543 @@ func TestLocalToolCuaCodexOptimizations(t *testing.T) {
 		}
 	})
 }
+
+type gatedWriteCloser struct {
+	dst         io.WriteCloser
+	closeOnce   sync.Once
+	closeCh     chan struct{}
+	intercept   func(p []byte) bool
+	blockBefore bool
+	onIntercept func()
+	release     <-chan struct{}
+	writerDone  chan struct{}
+	doneOnce    sync.Once
+}
+
+func newGatedWriteCloser(dst io.WriteCloser, intercept func([]byte) bool, blockBefore bool, onIntercept func(), release <-chan struct{}) *gatedWriteCloser {
+	return &gatedWriteCloser{
+		dst:         dst,
+		closeCh:     make(chan struct{}),
+		intercept:   intercept,
+		blockBefore: blockBefore,
+		onIntercept: onIntercept,
+		release:     release,
+		writerDone:  make(chan struct{}),
+	}
+}
+
+func (g *gatedWriteCloser) Write(p []byte) (int, error) {
+	if g.intercept != nil && g.intercept(p) {
+		defer g.doneOnce.Do(func() { close(g.writerDone) })
+		if g.blockBefore {
+			if g.onIntercept != nil {
+				g.onIntercept()
+			}
+			select {
+			case <-g.release:
+			case <-g.closeCh:
+				return 0, io.ErrClosedPipe
+			}
+			return g.dst.Write(p)
+		}
+		n, err := g.dst.Write(p)
+		if g.onIntercept != nil {
+			g.onIntercept()
+		}
+		select {
+		case <-g.release:
+		case <-g.closeCh:
+		}
+		return n, err
+	}
+	return g.dst.Write(p)
+}
+
+func (g *gatedWriteCloser) Close() error {
+	g.closeOnce.Do(func() { close(g.closeCh) })
+	return g.dst.Close()
+}
+
+func newInProcessCuaFixtureClient(
+	t *testing.T,
+	wrapStdin func(io.WriteCloser) io.WriteCloser,
+	onClick func(),
+	finishClick <-chan struct{},
+	onPendingEndSession func(),
+) (*mcpClient, *atomic.Bool, func()) {
+	t.Helper()
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+	wrappedStdin := stdinW
+	var stdin io.WriteCloser = wrappedStdin
+	if wrapStdin != nil {
+		stdin = wrapStdin(wrappedStdin)
+	}
+	var stopCalled atomic.Bool
+	exited := make(chan struct{})
+	var exitOnce sync.Once
+	markExited := func() { exitOnce.Do(func() { close(exited) }) }
+
+	client := &mcpClient{
+		pending:   map[uint64]chan rpcReply{},
+		stdin:     stdin,
+		stdout:    stdoutR,
+		writeSlot: make(chan struct{}, 1),
+		done:      make(chan struct{}),
+		exited:    exited,
+		stop: func() {
+			stopCalled.Store(true)
+			_ = stdinR.Close()
+			_ = stdoutW.Close()
+			markExited()
+		},
+	}
+	go client.read()
+
+	driverDone := make(chan struct{})
+	go func() {
+		defer close(driverDone)
+		defer func() {
+			_ = stdoutW.Close()
+			markExited()
+		}()
+		var mu sync.Mutex
+		active := false
+		emit := func(value any) {
+			mu.Lock()
+			defer mu.Unlock()
+			_ = json.NewEncoder(stdoutW).Encode(value)
+		}
+		dec := json.NewDecoder(stdinR)
+		for {
+			var req struct {
+				ID     uint64 `json:"id"`
+				Method string `json:"method"`
+				Params struct {
+					Name      string         `json:"name"`
+					Arguments map[string]any `json:"arguments"`
+				} `json:"params"`
+			}
+			if err := dec.Decode(&req); err != nil {
+				return
+			}
+			var result any
+			switch req.Params.Name {
+			case "check_permissions":
+				result = map[string]any{
+					"content": []any{},
+					"structuredContent": map[string]any{
+						"uia":              true,
+						"accessibility":    true,
+						"screen_recording": true,
+						"source":           map[string]string{"attribution": "driver-daemon"},
+					},
+				}
+			case "start_session":
+				result = map[string]any{
+					"content":           []any{},
+					"structuredContent": map[string]any{"session": req.Params.Arguments["session"], "active": true},
+				}
+			case "click":
+				mu.Lock()
+				active = true
+				mu.Unlock()
+				if onClick != nil {
+					onClick()
+				}
+				go func(id uint64) {
+					if finishClick != nil {
+						select {
+						case <-finishClick:
+						case <-driverDone:
+							return
+						}
+					}
+					mu.Lock()
+					active = false
+					mu.Unlock()
+					emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": json.RawMessage(`{"content":[{"type":"text","text":"done"}]}`)})
+				}(req.ID)
+				continue
+			case "end_session":
+				mu.Lock()
+				busy := active
+				mu.Unlock()
+				if busy {
+					if onPendingEndSession != nil {
+						onPendingEndSession()
+					}
+					result = map[string]any{"isError": true, "structuredContent": map[string]any{"code": "session_cleanup_pending"}}
+				} else {
+					result = map[string]any{"content": []any{}, "structuredContent": map[string]any{"session": req.Params.Arguments["session"], "active": false}}
+				}
+			default:
+				result = map[string]any{"content": []any{}}
+			}
+			emit(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		}
+	}()
+
+	cleanup := func() {
+		_ = client.close()
+		_ = stdinR.Close()
+		_ = stdoutR.Close()
+		<-driverDone
+		<-client.done
+	}
+	t.Cleanup(cleanup)
+	return client, &stopCalled, cleanup
+}
+
+func TestMCPClientCancelDuringWriteKeepsTransportAliveForCuaDrain(t *testing.T) {
+	t.Parallel()
+
+	t.Run("in_flight_write_after_delivery", func(t *testing.T) {
+		t.Parallel()
+		clickReceived := make(chan struct{})
+		var clickOnce sync.Once
+		finishClick := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		sawPending := make(chan struct{})
+		var pendingOnce sync.Once
+		var gate *gatedWriteCloser
+
+		client, stopCalled, _ := newInProcessCuaFixtureClient(
+			t,
+			func(dst io.WriteCloser) io.WriteCloser {
+				gate = newGatedWriteCloser(
+					dst,
+					func(p []byte) bool { return strings.Contains(string(p), `"name":"click"`) },
+					false,
+					nil,
+					releaseWrite,
+				)
+				return gate
+			},
+			func() { clickOnce.Do(func() { close(clickReceived) }) },
+			finishClick,
+			func() { pendingOnce.Do(func() { close(sawPending) }) },
+		)
+
+		journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &Manager{journal: journal, operations: map[*operation]bool{}}
+		op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+		c := &cuaSession{op: op, client: client, label: "original-owner", desktopCheck: func() error { return nil }}
+		op.cua = c
+
+		ctx, cancel := context.WithCancel(t.Context())
+		callDone := make(chan error, 1)
+		go func() {
+			_, callErr := c.call(ctx, "click", json.RawMessage(`{}`))
+			callDone <- callErr
+		}()
+
+		select {
+		case <-clickReceived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("driver did not receive click request")
+		}
+
+		// Cancel while writeWithPreCheck's writer goroutine has delivered the
+		// frame but has not yet returned to signal finished.
+		cancel()
+
+		select {
+		case err := <-callDone:
+			if !errors.Is(err, errOutcomeUnknown) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("call err = %v, want errOutcomeUnknown + context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("cancelled call blocked waiting for in-flight write")
+		}
+
+		if !journal.blocked() {
+			t.Fatal("cancel released journal while driver action was active")
+		}
+		if stopCalled.Load() || client.closed() {
+			t.Fatal("cancel during write killed the transport before original-owner drain")
+		}
+		if len(client.writeSlot) != 1 {
+			t.Fatalf("writeSlot len = %d while writer still active, want 1", len(client.writeSlot))
+		}
+
+		// Start drain while writeSlot is still held by the finishing writer;
+		// end_session must wait on writeSlot rather than interleaving frames.
+		drainDone := make(chan error, 1)
+		go func() { drainDone <- c.drain() }()
+
+		select {
+		case err := <-drainDone:
+			t.Fatalf("drain returned before writer released writeSlot: %v", err)
+		default:
+		}
+
+		close(releaseWrite)
+
+		select {
+		case <-gate.writerDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer goroutine did not exit after release")
+		}
+
+		select {
+		case <-sawPending:
+		case <-time.After(5 * time.Second):
+			t.Fatal("drain did not poll pending end_session over intact transport")
+		}
+
+		close(finishClick)
+
+		select {
+		case err := <-drainDone:
+			if err != nil {
+				t.Fatalf("drain failed after in-flight write cancellation: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("drain did not complete after click finished")
+		}
+
+		if stopCalled.Load() {
+			t.Fatal("drain triggered unexpected transport stop")
+		}
+		if journal.blocked() {
+			t.Fatal("confirmed original-owner drain did not unblock journal")
+		}
+		if !c.ended {
+			t.Fatal("confirmed drain did not mark session ended")
+		}
+		if len(client.writeSlot) != 0 {
+			t.Fatalf("writeSlot len = %d after drain, want 0", len(client.writeSlot))
+		}
+	})
+
+	t.Run("simultaneous_finished_and_cancel_ready", func(t *testing.T) {
+		t.Parallel()
+		const iterations = 64
+
+		var currentCancelMu sync.Mutex
+		var currentCancel context.CancelFunc
+		holdClickReply := make(chan struct{})
+
+		client, stopCalled, _ := newInProcessCuaFixtureClient(
+			t,
+			func(dst io.WriteCloser) io.WriteCloser {
+				return &simultaneousCancelWriter{
+					dst: dst,
+					onWrite: func(p []byte) {
+						if strings.Contains(string(p), `"name":"click"`) {
+							currentCancelMu.Lock()
+							fn := currentCancel
+							currentCancelMu.Unlock()
+							if fn != nil {
+								fn()
+							}
+						}
+					},
+				}
+			},
+			nil,
+			holdClickReply,
+			nil,
+		)
+		t.Cleanup(func() { close(holdClickReply) })
+
+		for i := range iterations {
+			ctx, cancel := context.WithCancel(t.Context())
+			currentCancelMu.Lock()
+			currentCancel = cancel
+			currentCancelMu.Unlock()
+
+			_, err := client.request(ctx, "tools/call", map[string]any{"name": "click", "arguments": map[string]any{}})
+			cancel()
+			if !errors.Is(err, errOutcomeUnknown) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("iteration %d: err = %v, want errOutcomeUnknown + context.Canceled", i, err)
+			}
+			if stopCalled.Load() || client.closed() {
+				t.Fatalf("iteration %d: cancel racing completed write stopped transport", i)
+			}
+			if _, err := client.request(t.Context(), "tools/call", map[string]any{"name": "ping", "arguments": map[string]any{}}); err != nil {
+				t.Fatalf("iteration %d: follow-up request failed on supposedly live transport: %v", i, err)
+			}
+			if len(client.writeSlot) != 0 {
+				t.Fatalf("iteration %d: writeSlot len = %d after follow-up request, want 0", i, len(client.writeSlot))
+			}
+		}
+	})
+}
+
+type simultaneousCancelWriter struct {
+	dst     io.WriteCloser
+	onWrite func(p []byte)
+}
+
+func (w *simultaneousCancelWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if w.onWrite != nil {
+		w.onWrite(p)
+	}
+	return n, err
+}
+
+func (w *simultaneousCancelWriter) Close() error {
+	return w.dst.Close()
+}
+
+func TestMCPClientWedgedWriteCancelRemainsUnconfirmedUntilClose(t *testing.T) {
+	// Mutates package-level cleanupTimeout; must remain non-parallel.
+	shortenForTest(t, &cleanupTimeout, 150*time.Millisecond)
+
+	writeBlocked := make(chan struct{})
+	var blockedOnce sync.Once
+	neverRelease := make(chan struct{})
+	var gate *gatedWriteCloser
+
+	client, stopCalled, _ := newInProcessCuaFixtureClient(
+		t,
+		func(dst io.WriteCloser) io.WriteCloser {
+			gate = newGatedWriteCloser(
+				dst,
+				func(p []byte) bool { return strings.Contains(string(p), `"name":"click"`) },
+				true,
+				func() { blockedOnce.Do(func() { close(writeBlocked) }) },
+				neverRelease,
+			)
+			return gate
+		},
+		nil,
+		nil,
+		nil,
+	)
+
+	journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{journal: journal, operations: map[*operation]bool{}}
+	op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+	c := &cuaSession{op: op, client: client, label: "wedged-owner", desktopCheck: func() error { return nil }}
+	op.cua = c
+
+	ctx, cancel := context.WithCancel(t.Context())
+	callDone := make(chan error, 1)
+	go func() {
+		_, callErr := c.call(ctx, "click", json.RawMessage(`{}`))
+		callDone <- callErr
+	}()
+
+	select {
+	case <-writeBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer did not reach wedged stdin.Write")
+	}
+
+	cancel()
+
+	select {
+	case err := <-callDone:
+		if !errors.Is(err, errOutcomeUnknown) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("call err = %v, want errOutcomeUnknown + context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel hung on wedged stdin.Write")
+	}
+
+	if !journal.blocked() {
+		t.Fatal("cancel released journal on wedged write")
+	}
+	if stopCalled.Load() {
+		t.Fatal("cancel during write unexpectedly called stop before close")
+	}
+	if len(client.writeSlot) != 1 {
+		t.Fatalf("writeSlot len = %d while writer is wedged, want 1", len(client.writeSlot))
+	}
+
+	drainErr := c.drain()
+	if !errors.Is(drainErr, mcpproxy.ErrCleanupUnconfirmed) || !errors.Is(drainErr, context.DeadlineExceeded) {
+		t.Fatalf("drain err = %v, want ErrCleanupUnconfirmed + DeadlineExceeded", drainErr)
+	}
+	if !journal.blocked() {
+		t.Fatal("unconfirmed drain on wedged writer unblocked journal")
+	}
+	if c.ended {
+		t.Fatal("unconfirmed drain marked session ended")
+	}
+
+	if err := client.close(); err != nil {
+		t.Fatalf("client.close() after wedged write failed: %v", err)
+	}
+	if !stopCalled.Load() {
+		t.Fatal("client.close() did not invoke stop")
+	}
+
+	select {
+	case <-gate.writerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wedged writer goroutine leaked after client.close()")
+	}
+	select {
+	case client.writeSlot <- struct{}{}:
+		<-client.writeSlot
+	case <-time.After(5 * time.Second):
+		t.Fatal("writeSlot remained leaked after client.close()")
+	}
+}
+
+func TestStartClientCancelDuringInitClosesChildCleanly(t *testing.T) {
+	t.Parallel()
+	runStarted := make(chan struct{})
+	runStopped := make(chan struct{})
+	run := func(processCtx context.Context, cmd *exec.Cmd, _ time.Duration) error {
+		defer func() {
+			if cl, ok := cmd.Stdout.(io.Closer); ok {
+				_ = cl.Close()
+			}
+			if cl, ok := cmd.Stdin.(io.Closer); ok {
+				_ = cl.Close()
+			}
+			close(runStopped)
+		}()
+		close(runStarted)
+		<-processCtx.Done()
+		return context.Cause(processCtx)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	var client *mcpClient
+	go func() {
+		var err error
+		client, err = startClientWith(ctx, run, "nonexistent-fixture", nil, t.TempDir(), nil)
+		done <- err
+	}()
+
+	select {
+	case <-runStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startClientWith did not invoke run")
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("startClientWith err = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("startClientWith hung on cancelled initialize")
+	}
+
+	if client != nil {
+		t.Fatalf("confirmed cleanup on cancelled startClientWith returned non-nil client")
+	}
+
+	select {
+	case <-runStopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled startClientWith did not stop child via close()")
+	}
+}

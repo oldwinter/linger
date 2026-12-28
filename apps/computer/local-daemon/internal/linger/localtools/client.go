@@ -255,9 +255,19 @@ func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params
 	case <-c.done:
 		return io.ErrClosedPipe
 	}
-	defer func() { <-c.writeSlot }()
+	slotOwnedByWriter := false
+	defer func() {
+		if !slotOwnedByWriter {
+			<-c.writeSlot
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return context.Cause(ctx)
+	}
+	select {
+	case <-c.done:
+		return io.ErrClosedPipe
+	default:
 	}
 	if method != "" {
 		if check := mcpPreWriteCheckFromContext(ctx); check != nil {
@@ -266,15 +276,46 @@ func (c *mcpClient) writeWithPreCheck(ctx context.Context, method string, params
 			}
 		}
 	}
+	// Transfer writeSlot ownership to the writer goroutine so a cancelled call
+	// cannot release the slot while stdin.Write is still running, and keep the
+	// transport alive so original-owner cleanup (such as CUA end_session) can
+	// still drain after cancellation. A genuinely wedged write continues to
+	// hold writeSlot until client.close() stops the child and closes stdin.
+	payload := make([]byte, len(data)+1)
+	copy(payload, data)
+	payload[len(data)] = '\n'
 	finished := make(chan error, 1)
-	go func() { _, err := c.stdin.Write(append(data, '\n')); finished <- err }()
+	slotOwnedByWriter = true
+	go func() {
+		released := false
+		defer func() {
+			if !released {
+				<-c.writeSlot
+			}
+		}()
+		_, err := c.stdin.Write(payload)
+		released = true
+		<-c.writeSlot
+		finished <- err
+	}()
 	select {
 	case err := <-finished:
 		return err
 	case <-ctx.Done():
-		c.stop()
+		select {
+		case err := <-finished:
+			return err
+		default:
+		}
 		return errors.Join(errOutcomeUnknown, context.Cause(ctx))
 	case <-c.done:
+		select {
+		case err := <-finished:
+			if err == nil {
+				return nil
+			}
+		default:
+		}
 		return errors.Join(errOutcomeUnknown, io.ErrClosedPipe)
 	}
 }
