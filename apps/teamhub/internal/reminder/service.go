@@ -862,8 +862,38 @@ func (s *Service) applyUpdateTx(
 			eventOwnerActorID = callerOwnerID
 		}
 	}
-	record, err := queries.UpdateRoomReminder(ctx, store.UpdateRoomReminderParams{
-		CadenceChanged: input.Cadence != nil,
+	record, err := queries.UpdateRoomReminder(ctx, reminderUpdateParams(current, value, eventOwnerActorID, next, input.Cadence != nil))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Result{}, ErrConflict
+	}
+	if err != nil {
+		return Result{}, err
+	}
+	if !current.Enabled && value.Enabled && suspendedForAccess(current) {
+		// Only explicit resume retires the blocked queue envelopes. The
+		// Routine and its skipped Run remain inspectable in history.
+		if err := cancelRoutineWakesTx(ctx, queries, []string{current.ID}); err != nil {
+			return Result{}, err
+		}
+	}
+	if err := scheduleTx(ctx, tx, record.ID, next); err != nil {
+		return Result{}, err
+	}
+	if listener && value.Enabled && input.Enabled != nil {
+		if err := resumeListenerBindingsTx(ctx, tx, queries, authority.TenantID, record.ID); err != nil {
+			return Result{}, err
+		}
+	}
+	res, err := changed(ctx, queries, authority, record, "updated", http.StatusOK)
+	if err == nil && !authority.ExternalNonOwner {
+		s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, authority.TenantID, authority.ActorID, &res.Value)
+	}
+	return res, err
+}
+
+func reminderUpdateParams(current store.RoomReminder, value Reminder, eventOwnerActorID string, next *time.Time, cadenceChanged bool) store.UpdateRoomReminderParams {
+	return store.UpdateRoomReminderParams{
+		CadenceChanged: cadenceChanged,
 		Name:           value.Name, Instruction: value.Instruction, MentionActorID: optionalText(value.MentionActorID),
 		CadenceKind: optionalText(&value.Cadence.Kind), Timezone: value.Cadence.Timezone,
 		Hour: optionalInt4(value.Cadence.Hour), Minute: optionalInt4(value.Cadence.Minute),
@@ -890,28 +920,9 @@ func (s *Service) applyUpdateTx(
 		QuietWhenUnchanged:       value.QuietWhenUnchanged,
 		FailLoudOnMissingSource:  value.FailLoudOnMissingSource,
 		Enabled:                  value.Enabled, NextRunAt: optionalTimestamptz(next),
-		ID: current.ID, TenantID: authority.TenantID, RoomID: authority.RoomID,
+		ID: current.ID, TenantID: current.TenantID, RoomID: current.RoomID,
 		ExpectedRevision: current.Revision,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Result{}, ErrConflict
 	}
-	if err != nil {
-		return Result{}, err
-	}
-	if err := scheduleTx(ctx, tx, record.ID, next); err != nil {
-		return Result{}, err
-	}
-	if listener && value.Enabled && input.Enabled != nil {
-		if err := resumeListenerBindingsTx(ctx, tx, queries, authority.TenantID, record.ID); err != nil {
-			return Result{}, err
-		}
-	}
-	res, err := changed(ctx, queries, authority, record, "updated", http.StatusOK)
-	if err == nil && !authority.ExternalNonOwner {
-		s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, authority.TenantID, authority.ActorID, &res.Value)
-	}
-	return res, err
 }
 
 func resolveDefaultRRuleDTStart(rawRRule, rawTimezone string, now time.Time) time.Time {
@@ -1018,6 +1029,15 @@ func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 	}
 	if len(record.Trigger) > 0 {
 		return Result{}, ErrAppListener
+	}
+	if suspendedForAccess(record) {
+		reason, err := executionBlock(ctx, queries, record)
+		if err != nil {
+			return Result{}, err
+		}
+		if reason != "" {
+			return Result{}, ErrForbidden
+		}
 	}
 	if err := requireTemplateAgentActive(ctx, queries, record); err != nil {
 		return Result{}, err

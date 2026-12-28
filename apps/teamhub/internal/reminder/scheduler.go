@@ -41,9 +41,7 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	var precheckOutput string
 	var precheckCmd string
 	var quotaDecision QuotaGuardDecision
-	peek, err := store.New(s.pool).GetDueRoomReminderOccurrence(ctx, store.GetDueRoomReminderOccurrenceParams{
-		ID: reminderID, DueAt: requiredTimestamptz(dueAt),
-	})
+	peek, err := peekOccurrence(ctx, store.New(s.pool), reminderID, dueAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ScheduleResult{}, false, nil
 	}
@@ -56,7 +54,14 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	}
 	peekOwnerAccountID := resolveRoutineOwnerAccountID(ctx, store.New(s.pool), peek)
 	peekZonePaused, _ := s.isRoutinePausedByZone(ctx, peek.TenantID, peekOwnerAccountID, peek.RoomID, peekZoneAgentID)
-	if !peekZonePaused && !isMissedRunGraceExceeded(peek, dueAt, s.currentTime()) {
+	var preflightBlock string
+	if peek.PrecheckCommand.Valid || s.getQuotaGuard() != nil {
+		preflightBlock, err = executionBlock(ctx, store.New(s.pool), peek)
+		if err != nil {
+			return ScheduleResult{}, false, err
+		}
+	}
+	if preflightBlock == "" && !peekZonePaused && !isMissedRunGraceExceeded(peek, dueAt, s.currentTime()) {
 		if !(peek.CadenceKind.String == "once_wait" && peek.WaitEventSource.String == QuotaWaitEventSource) {
 			if quotaGuard := s.getQuotaGuard(); quotaGuard != nil {
 				guardCtx, cancel := context.WithTimeout(ctx, DefaultQuotaGuardTimeout)
@@ -102,14 +107,33 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
-	record, err := queries.LockDueRoomReminderOccurrence(ctx, store.LockDueRoomReminderOccurrenceParams{
-		ID: reminderID, DueAt: requiredTimestamptz(dueAt),
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
+	if err := lockExecutionRoom(ctx, queries, peek.RoomID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ScheduleResult{}, false, nil
+		}
+		return ScheduleResult{}, false, err
+	}
+	record, err := queries.LockRoomReminder(ctx, store.LockRoomReminderParams{ID: reminderID, RoomID: peek.RoomID, TenantID: peek.TenantID})
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !occurrenceMatches(record, dueAt)) {
 		return ScheduleResult{}, false, nil
 	}
 	if err != nil {
 		return ScheduleResult{}, false, err
+	}
+	// A grant can disappear during a precheck. Hold the Room and Routine
+	// locks through the final decision, dispatch and schedule commit.
+	reason, err := executionBlock(ctx, queries, record)
+	if err != nil {
+		return ScheduleResult{}, false, err
+	}
+	if reason == "" && record.Revision == peek.Revision {
+		reason = preflightBlock
+	}
+	if reason != "" {
+		if err := suspendOccurrenceTx(ctx, queries, record, s.currentTime(), reason); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		return ScheduleResult{ReminderID: record.ID, RoomID: record.RoomID, ScheduledFor: dueAt, FireStatus: RunStatusSkippedInactive}, false, tx.Commit(ctx)
 	}
 	status, err := templateAgentStatus(ctx, queries, record)
 	if err != nil {
