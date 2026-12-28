@@ -12,8 +12,11 @@ import {
   UnsafeDirectoryError,
 } from "./filesystem-lock.js";
 import {
+  createFileTooLargeError,
   ensureSubdirectories,
+  MAX_COLLECTION_JSON_BYTES,
   MAX_RECOVERABLE_JSON_BYTES,
+  normalizeMaxBytes,
   readHandleBounded,
   readSafeRegularFileBytes,
   resolveSafeParentForOperation,
@@ -23,12 +26,26 @@ import {
   verifyLeafTargetForWrite,
   type ReadJsonFileOptions,
   type SafeReadResult,
+  type WriteAtomicJsonOptions,
 } from "./fs-safe-paths.js";
 import { agentWorkspaceRoot } from "./paths.js";
 
-export { MAX_RECOVERABLE_JSON_BYTES, type ReadJsonFileOptions };
+export {
+  MAX_COLLECTION_JSON_BYTES,
+  MAX_RECOVERABLE_JSON_BYTES,
+  type ReadJsonFileOptions,
+  type WriteAtomicJsonOptions,
+};
 
 export type ReadRecoverableJsonOptions = ReadJsonFileOptions;
+
+/** Unified confinement and size-cap options for multi-session collection.json files. */
+export function collectionJsonOptions(memoryRoot: string): {
+  readonly rootDir: string;
+  readonly maxBytes: number;
+} {
+  return { rootDir: memoryRoot, maxBytes: MAX_COLLECTION_JSON_BYTES };
+}
 
 /** Read by the Agent to version its Memory snapshot; sits outside memory/. */
 export const MEMORY_REVISION_FILE = "memory.revision";
@@ -141,10 +158,18 @@ export async function markMemoryChanged(
 export async function writeAtomicJsonFile(
   filePath: string,
   value: unknown,
-  memoryRoot?: string,
+  rootOrOptions?: string | WriteAtomicJsonOptions,
 ): Promise<void> {
+  const memoryRoot =
+    typeof rootOrOptions === "string" ? rootOrOptions : rootOrOptions?.rootDir;
+  const maxBytes = normalizeMaxBytes(
+    typeof rootOrOptions === "string" ? undefined : rootOrOptions?.maxBytes,
+  );
   assertDirectoryLock();
   const payload = `${JSON.stringify(value, null, 2)}\n`;
+  if (Buffer.byteLength(payload, "utf8") > maxBytes) {
+    throw createFileTooLargeError(maxBytes);
+  }
   const { canonicalDir, leafName } = await resolveSafeParentForOperation(
     filePath,
     {
@@ -584,16 +609,32 @@ async function* walkVerifiedDirectory(
   canonicalDir: string,
   displayDir: string,
 ): AsyncGenerator<string> {
-  const entries = await fs.readdir(displayDir, { withFileTypes: true });
+  let entries;
+  try {
+    entries = await fs.readdir(displayDir, { withFileTypes: true });
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) {
+      return;
+    }
+    throw error;
+  }
   for (const entry of entries) {
     if (entry.isSymbolicLink()) continue;
     const fullPath = path.join(displayDir, entry.name);
     if (entry.isDirectory()) {
-      const nextCanonical = await canonicalRealDirectory(
-        path.join(canonicalDir, entry.name),
-        UNSAFE_MEMORY_READ_MESSAGE,
-        canonicalDir,
-      );
+      let nextCanonical: string;
+      try {
+        nextCanonical = await canonicalRealDirectory(
+          path.join(canonicalDir, entry.name),
+          UNSAFE_MEMORY_READ_MESSAGE,
+          canonicalDir,
+        );
+      } catch (error) {
+        if (isNodeError(error, "ENOENT")) {
+          continue;
+        }
+        throw error;
+      }
       yield* walkVerifiedDirectory(nextCanonical, fullPath);
     } else if (entry.isFile()) {
       yield fullPath;

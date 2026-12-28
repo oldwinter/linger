@@ -9,6 +9,7 @@ import { closeMemoryDatabase } from "./database.js";
 import { localTimeZone, previousDate } from "./date.js";
 import { withDirectoryLock } from "./filesystem-lock.js";
 import {
+  collectionJsonOptions,
   ensureSafeMemoryDirectory,
   readRecoverableJsonFile,
   walkFiles,
@@ -346,9 +347,12 @@ export async function ensureDailyCollection(
   const collectionPath = dailyCollectionPath(options);
   const validate = (raw: unknown): DailyCollection | undefined =>
     isValidDailyCollection(raw, options) ? raw : undefined;
-  const initial = await readRecoverableJsonFile(collectionPath, validate, {
-    rootDir: options.memoryRoot,
-  });
+  const collectionOptions = collectionJsonOptions(options.memoryRoot);
+  const initial = await readRecoverableJsonFile(
+    collectionPath,
+    validate,
+    collectionOptions,
+  );
   if (initial.status === "valid") {
     return initial.value;
   }
@@ -357,9 +361,11 @@ export async function ensureDailyCollection(
     path.dirname(collectionPath),
   );
   return withDirectoryLock(collectionDir, async () => {
-    const rechecked = await readRecoverableJsonFile(collectionPath, validate, {
-      rootDir: options.memoryRoot,
-    });
+    const rechecked = await readRecoverableJsonFile(
+      collectionPath,
+      validate,
+      collectionOptions,
+    );
     if (rechecked.status === "valid") {
       return rechecked.value;
     }
@@ -389,7 +395,7 @@ async function collectAndPersistDailyUnlocked(
   await writeAtomicJsonFile(
     dailyCollectionPath(options),
     collection,
-    options.memoryRoot,
+    collectionJsonOptions(options.memoryRoot),
   );
   return collection;
 }

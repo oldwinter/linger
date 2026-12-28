@@ -6,7 +6,12 @@ import { isMainModule } from "../paths.js";
 import { loadAnotherMeSubjects } from "./collector.js";
 import { closeMemoryDatabase, memoryDatabaseConfigured } from "./database.js";
 import { assertDateString } from "./date.js";
-import { readJsonFile, walkFiles, writeAtomicJsonFile } from "./fs-utils.js";
+import {
+  collectionJsonOptions,
+  readJsonFile,
+  walkFiles,
+  writeAtomicJsonFile,
+} from "./fs-utils.js";
 import { parseOptions, type CliOptions } from "./options.js";
 import { writeMemoryLog } from "./run-telemetry.js";
 import {
@@ -244,9 +249,10 @@ async function readSessionlySubjects(
     const root = path.join(options.memoryRoot, "updates", "sessionly", date);
     for await (const filePath of walkFiles(root)) {
       if (path.basename(filePath) !== "collection.json") continue;
-      const collection = await readJsonFile<SessionlyCollection>(filePath, {
-        rootDir: options.memoryRoot,
-      });
+      const collection = await readJsonFile<SessionlyCollection>(
+        filePath,
+        collectionJsonOptions(options.memoryRoot),
+      );
       if (
         !Array.isArray(collection.subjects) ||
         !Array.isArray(collection.rooms)

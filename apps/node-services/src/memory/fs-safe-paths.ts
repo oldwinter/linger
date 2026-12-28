@@ -11,15 +11,24 @@ import {
   UnsafeDirectoryError,
 } from "./filesystem-lock.js";
 
-/** Maximum bytes safe JSON readers will load from a regular Memory file. */
+/** Maximum bytes safe JSON readers/writers allow by default for state files. */
 export const MAX_RECOVERABLE_JSON_BYTES = 16 * 1024 * 1024;
+
+/** Maximum bytes allowed for multi-session daily/weekly/sessionly collection bundles. */
+export const MAX_COLLECTION_JSON_BYTES = 128 * 1024 * 1024;
 
 export const UNSAFE_MEMORY_OUTPUT_MESSAGE = "Unsafe Memory output path";
 export const UNSAFE_MEMORY_READ_MESSAGE = "Unsafe Memory file path";
 
 const READ_CHUNK_SIZE = 64 * 1024;
+const MAX_CONCURRENT_REPLACE_ATTEMPTS = 16;
 
 export interface ReadJsonFileOptions {
+  readonly rootDir?: string;
+  readonly maxBytes?: number;
+}
+
+export interface WriteAtomicJsonOptions {
   readonly rootDir?: string;
   readonly maxBytes?: number;
 }
@@ -42,14 +51,16 @@ function createErrnoUnsafeError(
   return Object.assign(new UnsafeDirectoryError(message), { code });
 }
 
-function createFileTooLargeError(maxBytes: number): NodeJS.ErrnoException {
+export function createFileTooLargeError(
+  maxBytes: number,
+): NodeJS.ErrnoException {
   return createErrnoUnsafeError(
     `Memory file exceeds maximum allowed size (${maxBytes} bytes)`,
     "EFBIG",
   );
 }
 
-function normalizeMaxBytes(maxBytes: number | undefined): number {
+export function normalizeMaxBytes(maxBytes: number | undefined): number {
   const limit = maxBytes ?? MAX_RECOVERABLE_JSON_BYTES;
   if (!Number.isSafeInteger(limit) || limit < 0) {
     throw new RangeError(`Invalid maxBytes limit: ${String(maxBytes)}`);
@@ -314,88 +325,167 @@ export async function readHandleBounded(
   return Buffer.concat(chunks, totalBytes);
 }
 
+function sameFileIdentity(left: BigIntStats, right: BigIntStats): boolean {
+  const leftHasId = hasFileIdentity(left);
+  const rightHasId = hasFileIdentity(right);
+  if (leftHasId !== rightHasId) return false;
+  if (!leftHasId || !rightHasId) return true;
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+async function isConcurrentRegularReplace(
+  leaf: string,
+  previousStat: BigIntStats,
+): Promise<boolean> {
+  let currentStat: BigIntStats;
+  try {
+    currentStat = await fs.lstat(leaf, { bigint: true });
+  } catch {
+    return false;
+  }
+  if (currentStat.isSymbolicLink() || !currentStat.isFile()) {
+    return false;
+  }
+  return (
+    hasFileIdentity(previousStat) &&
+    hasFileIdentity(currentStat) &&
+    (currentStat.dev !== previousStat.dev ||
+      currentStat.ino !== previousStat.ino)
+  );
+}
+
 export async function readSafeRegularFileBytes(
   filePath: string,
   options?: ReadJsonFileOptions,
 ): Promise<SafeReadResult> {
   const maxBytes = normalizeMaxBytes(options?.maxBytes);
-  const { canonicalDir, leafName } = await resolveSafeParentForOperation(
-    filePath,
-    {
-      rootDir: options?.rootDir,
-      createParents: false,
-      message: UNSAFE_MEMORY_READ_MESSAGE,
-    },
-  );
-  if (!leafName || leafName === "." || leafName === "..") {
-    throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
-  }
-  const leaf = path.join(canonicalDir, leafName);
-  const linkStat = await fs.lstat(leaf, { bigint: true });
-  if (linkStat.isSymbolicLink()) {
-    throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
-  }
-  if (linkStat.isDirectory()) {
-    throw createErrnoUnsafeError(
-      `${UNSAFE_MEMORY_READ_MESSAGE}: path is a directory`,
-      "EISDIR",
+  for (let attempt = 1; ; attempt += 1) {
+    const { canonicalDir, leafName } = await resolveSafeParentForOperation(
+      filePath,
+      {
+        rootDir: options?.rootDir,
+        createParents: false,
+        message: UNSAFE_MEMORY_READ_MESSAGE,
+      },
     );
-  }
-  if (!linkStat.isFile()) {
-    throw new UnsafeDirectoryError(
-      `${UNSAFE_MEMORY_READ_MESSAGE}: not a regular file`,
-    );
-  }
-  const canonical = await canonicalRealFile(
-    leaf,
-    UNSAFE_MEMORY_READ_MESSAGE,
-    canonicalDir,
-  );
-  if (canonical.stat.size > BigInt(maxBytes)) {
-    throw createFileTooLargeError(maxBytes);
-  }
-
-  let handle: FileHandle;
-  try {
-    handle = await fs.open(
-      canonical.path,
-      constants.O_RDONLY |
-        (constants.O_NOFOLLOW ?? 0) |
-        (constants.O_NONBLOCK ?? 0),
-    );
-  } catch (error) {
-    if (isNodeError(error, "ELOOP") || isNodeError(error, "ENXIO")) {
+    if (!leafName || leafName === "." || leafName === "..") {
       throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
     }
-    throw error;
-  }
-
-  try {
-    const openStat = await handle.stat({ bigint: true });
-    if (openStat.isDirectory()) {
+    const leaf = path.join(canonicalDir, leafName);
+    const linkStat = await fs.lstat(leaf, { bigint: true });
+    if (linkStat.isSymbolicLink()) {
+      throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+    }
+    if (linkStat.isDirectory()) {
       throw createErrnoUnsafeError(
         `${UNSAFE_MEMORY_READ_MESSAGE}: path is a directory`,
         "EISDIR",
       );
     }
-    const preHasId = hasFileIdentity(canonical.stat);
-    const openHasId = hasFileIdentity(openStat);
-    if (
-      !openStat.isFile() ||
-      preHasId !== openHasId ||
-      (preHasId &&
-        openHasId &&
-        (openStat.dev !== canonical.stat.dev ||
-          openStat.ino !== canonical.stat.ino))
-    ) {
-      throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+    if (!linkStat.isFile()) {
+      throw new UnsafeDirectoryError(
+        `${UNSAFE_MEMORY_READ_MESSAGE}: not a regular file`,
+      );
     }
-    if (openStat.size > BigInt(maxBytes)) {
+
+    let canonical: { readonly path: string; readonly stat: BigIntStats };
+    try {
+      canonical = await canonicalRealFile(
+        leaf,
+        UNSAFE_MEMORY_READ_MESSAGE,
+        canonicalDir,
+      );
+    } catch (error) {
+      if (
+        error instanceof UnsafeDirectoryError &&
+        attempt < MAX_CONCURRENT_REPLACE_ATTEMPTS &&
+        (await isConcurrentRegularReplace(leaf, linkStat))
+      ) {
+        continue;
+      }
+      throw error;
+    }
+
+    if (canonical.stat.size > BigInt(maxBytes)) {
       throw createFileTooLargeError(maxBytes);
     }
-    const bytes = await readHandleBounded(handle, maxBytes, openStat.size);
-    return { canonicalDir, leafName, bytes };
-  } finally {
-    await handle.close().catch(() => undefined);
+
+    let handle: FileHandle;
+    try {
+      handle = await fs.open(
+        canonical.path,
+        constants.O_RDONLY |
+          (constants.O_NOFOLLOW ?? 0) |
+          (constants.O_NONBLOCK ?? 0),
+      );
+    } catch (error) {
+      if (isNodeError(error, "ELOOP") || isNodeError(error, "ENXIO")) {
+        throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+      }
+      throw error;
+    }
+
+    let retryAfterClose = false;
+    try {
+      const openStat = await handle.stat({ bigint: true });
+      if (openStat.isDirectory()) {
+        throw createErrnoUnsafeError(
+          `${UNSAFE_MEMORY_READ_MESSAGE}: path is a directory`,
+          "EISDIR",
+        );
+      }
+      if (!openStat.isFile()) {
+        throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+      }
+      if (!sameFileIdentity(canonical.stat, openStat)) {
+        // Distinguish a benign concurrent atomic rename from a symlink or
+        // reparse hijack: accept or retry only when the path on disk moved to
+        // a different non-symlink regular file.
+        let postCanonical:
+          | { readonly path: string; readonly stat: BigIntStats }
+          | undefined;
+        try {
+          postCanonical = await canonicalRealFile(
+            leaf,
+            UNSAFE_MEMORY_READ_MESSAGE,
+            canonicalDir,
+          );
+        } catch (error) {
+          if (
+            error instanceof UnsafeDirectoryError &&
+            attempt < MAX_CONCURRENT_REPLACE_ATTEMPTS &&
+            (await isConcurrentRegularReplace(leaf, canonical.stat))
+          ) {
+            retryAfterClose = true;
+          } else {
+            throw error;
+          }
+        }
+        if (!retryAfterClose) {
+          if (!postCanonical) {
+            throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+          }
+          if (!sameFileIdentity(postCanonical.stat, openStat)) {
+            if (
+              attempt < MAX_CONCURRENT_REPLACE_ATTEMPTS &&
+              !sameFileIdentity(postCanonical.stat, canonical.stat)
+            ) {
+              retryAfterClose = true;
+            } else {
+              throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+            }
+          }
+        }
+      }
+      if (!retryAfterClose) {
+        if (openStat.size > BigInt(maxBytes)) {
+          throw createFileTooLargeError(maxBytes);
+        }
+        const bytes = await readHandleBounded(handle, maxBytes, openStat.size);
+        return { canonicalDir, leafName, bytes };
+      }
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
   }
 }

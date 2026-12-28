@@ -6,10 +6,16 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  collectAndPersistDaily,
+  ensureDailyCollection,
+  type DailyOptions,
+} from "../../src/memory/daily-cli.js";
+import {
   UnsafeDirectoryError,
   withDirectoryLock,
 } from "../../src/memory/filesystem-lock.js";
 import {
+  MAX_COLLECTION_JSON_BYTES,
   MAX_RECOVERABLE_JSON_BYTES,
   MEMORY_REVISION_FILE,
   markMemoryChanged,
@@ -608,5 +614,225 @@ describe("Memory fs-utils symlink, FIFO, boundary, and size security hardening",
     }
     expect(parseUndefined).not.toHaveBeenCalled();
     expect(await listCorruptAndTempFiles(outsideDir)).toEqual([]);
+  });
+
+  it("handles concurrent atomic JSON publishes alongside readJsonFile and readRecoverableJsonFile without false UnsafeDirectoryError", async () => {
+    const target = path.join(memoryRoot, "concurrent-collection.json");
+    await writeAtomicJsonFile(target, { seq: 0, ok: true }, memoryRoot);
+
+    const parseSeq = (value: unknown): { seq: number; ok: true } | undefined =>
+      typeof value === "object" &&
+      value !== null &&
+      "ok" in value &&
+      (value as { ok?: unknown }).ok === true &&
+      "seq" in value &&
+      typeof (value as { seq?: unknown }).seq === "number"
+        ? { seq: (value as { seq: number }).seq, ok: true }
+        : undefined;
+
+    let publishing = true;
+    let publishCount = 0;
+    const publisher = (async () => {
+      while (publishing || publishCount < 80) {
+        publishCount += 1;
+        await writeAtomicJsonFile(
+          target,
+          { seq: publishCount, ok: true },
+          memoryRoot,
+        );
+      }
+    })();
+
+    const jsonReads: Promise<{ seq: number; ok: true }>[] = [];
+    const recoverableReads: Promise<{
+      readonly status: "valid";
+      readonly value: { seq: number; ok: true };
+    }>[] = [];
+
+    for (let i = 0; i < 300; i += 1) {
+      if (i % 3 === 0) {
+        recoverableReads.push(
+          readRecoverableJsonFile(target, parseSeq, {
+            rootDir: memoryRoot,
+          }) as Promise<{
+            readonly status: "valid";
+            readonly value: { seq: number; ok: true };
+          }>,
+        );
+      } else {
+        jsonReads.push(
+          readJsonFile<{ seq: number; ok: true }>(target, {
+            rootDir: memoryRoot,
+          }),
+        );
+      }
+    }
+
+    const [readValues, recoverableValues] = await Promise.all([
+      Promise.all(jsonReads),
+      Promise.all(recoverableReads),
+    ]);
+    publishing = false;
+    await publisher;
+    expect(publishCount).toBeGreaterThanOrEqual(80);
+    expect(readValues).toHaveLength(200);
+    expect(recoverableValues).toHaveLength(100);
+    for (const value of readValues) {
+      expect(value.ok).toBe(true);
+      expect(value.seq).toBeGreaterThanOrEqual(0);
+      expect(value.seq).toBeLessThanOrEqual(publishCount);
+    }
+    for (const result of recoverableValues) {
+      expect(result.status).toBe("valid");
+      expect(result.value.ok).toBe(true);
+    }
+    expect(await listCorruptAndTempFiles(memoryRoot)).toEqual([]);
+  });
+
+  it("enforces unified read/write JSON byte caps while supporting >16 MiB daily collection bundles", async () => {
+    // 1. Default 16 MiB boundary enforced identically on write and read.
+    const defaultCapPath = path.join(memoryRoot, "default-cap.json");
+    const overDefaultPayload = {
+      blob: "a".repeat(MAX_RECOVERABLE_JSON_BYTES),
+    };
+    await expect(
+      writeAtomicJsonFile(defaultCapPath, overDefaultPayload, memoryRoot),
+    ).rejects.toMatchObject({ code: "EFBIG" });
+    await expect(fs.access(defaultCapPath)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+
+    // 2. Custom maxBytes boundary enforced identically on write and read.
+    const customCapPath = path.join(memoryRoot, "custom-cap.json");
+    await expect(
+      writeAtomicJsonFile(
+        customCapPath,
+        { text: "x".repeat(128) },
+        { rootDir: memoryRoot, maxBytes: 64 },
+      ),
+    ).rejects.toMatchObject({ code: "EFBIG" });
+    await expect(fs.access(customCapPath)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    await writeAtomicJsonFile(
+      customCapPath,
+      { text: "ok" },
+      { rootDir: memoryRoot, maxBytes: 64 },
+    );
+    expect(
+      await readJsonFile<{ text: string }>(customCapPath, {
+        rootDir: memoryRoot,
+        maxBytes: 64,
+      }),
+    ).toEqual({ text: "ok" });
+    await expect(
+      readJsonFile(customCapPath, { rootDir: memoryRoot, maxBytes: 8 }),
+    ).rejects.toMatchObject({ code: "EFBIG" });
+    await expect(
+      readRecoverableJsonFile(customCapPath, (value) => value, {
+        rootDir: memoryRoot,
+        maxBytes: 8,
+      }),
+    ).rejects.toMatchObject({ code: "EFBIG" });
+
+    // 3. Multi-session >18 MiB daily collection.json round-trips cleanly via collectAndPersistDaily -> ensureDailyCollection.
+    expect(MAX_COLLECTION_JSON_BYTES).toBeGreaterThan(18 * 1024 * 1024);
+    const date = "2026-10-18";
+    const subjectKey = "agent_large_daily";
+    const sessionsDir = path.join(
+      memoryRoot,
+      subjectKey,
+      "memory-state",
+      "evidence",
+      date,
+      "sessions",
+    );
+    await fs.mkdir(sessionsDir, { recursive: true });
+    const bodyChunk = "A".repeat(600_000);
+    for (let i = 0; i < 32; i += 1) {
+      const roomId = `room_${String(i).padStart(2, "0")}`;
+      const content = `---\ntype: Session Evidence\ntitle: "Room ${i}"\ndate: ${date}\nsource_kind: room\nsources:\n  - resource: teamhub://rooms/${roomId}/messages\n---\n\n${bodyChunk}\n`;
+      await fs.writeFile(path.join(sessionsDir, `${roomId}.md`), content);
+    }
+    const dailyOptions: DailyOptions = {
+      date,
+      memoryRoot,
+      memorySubjectKey: subjectKey,
+      concurrency: 1,
+      subject: {
+        tenantId: "tenant_1",
+        agentActorId: "actor_agent_large",
+        agentManagementId: subjectKey,
+        agentDisplayName: "Large Daily Agent",
+        representedHumanActorId: "actor_human",
+        representedHumanDisplayName: "Human",
+        representedHumanAccountId: "acct_human",
+        memorySubjectKey: subjectKey,
+      },
+    };
+    const published = await collectAndPersistDaily(dailyOptions, false);
+    const collectionPath = path.join(
+      memoryRoot,
+      "updates",
+      "daily",
+      date,
+      subjectKey,
+      "collection.json",
+    );
+    const stat = await fs.stat(collectionPath);
+    expect(stat.size).toBeGreaterThan(18 * 1024 * 1024);
+    const reloaded = await ensureDailyCollection(dailyOptions);
+    expect(reloaded.sessionFiles).toHaveLength(32);
+    expect(reloaded.generatedAt).toBe(published.generatedAt);
+    expect(await listCorruptAndTempFiles(memoryRoot)).toEqual([]);
+  });
+
+  it("ignores subdirectories removed mid-walk in walkFiles while still propagating EACCES", async () => {
+    const dirA = path.join(memoryRoot, "a");
+    const dirB = path.join(memoryRoot, "b");
+    const dirC = path.join(memoryRoot, "c");
+    await fs.mkdir(dirA, { recursive: true });
+    await fs.mkdir(dirB, { recursive: true });
+    await fs.mkdir(dirC, { recursive: true });
+    await fs.writeFile(path.join(dirA, "first.md"), "first\n", "utf8");
+    await fs.writeFile(path.join(dirB, "vanish.md"), "vanish\n", "utf8");
+    await fs.writeFile(path.join(dirC, "last.md"), "last\n", "utf8");
+
+    const visited: string[] = [];
+    let removed = false;
+    for await (const file of walkFiles(memoryRoot)) {
+      visited.push(path.relative(memoryRoot, file).split(path.sep).join("/"));
+      if (!removed) {
+        removed = true;
+        // Remove an unvisited sibling directory mid-walk.
+        const toRemove = file.includes(`${path.sep}b${path.sep}`) ? dirC : dirB;
+        await fs.rm(toRemove, { recursive: true, force: true });
+      }
+    }
+    expect(visited.length).toBeGreaterThanOrEqual(2);
+    expect(visited.some((rel) => rel === "a/first.md")).toBe(true);
+
+    // EACCES on a subdirectory still propagates.
+    const deniedDir = path.join(memoryRoot, "denied");
+    await fs.mkdir(deniedDir, { recursive: true });
+    const realReaddir = fs.readdir.bind(fs);
+    vi.spyOn(fs, "readdir").mockImplementation(((target, ...rest) => {
+      if (typeof target === "string" && target === deniedDir) {
+        return Promise.reject(
+          Object.assign(new Error("permission denied"), { code: "EACCES" }),
+        );
+      }
+      return (realReaddir as (...args: unknown[]) => Promise<unknown>)(
+        target,
+        ...rest,
+      );
+    }) as typeof fs.readdir);
+    await expect(
+      (async () => {
+        for await (const file of walkFiles(memoryRoot)) {
+          void file;
+        }
+      })(),
+    ).rejects.toMatchObject({ code: "EACCES" });
   });
 });
