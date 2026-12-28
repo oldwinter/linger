@@ -23,6 +23,7 @@ const MCP_HIGH_ENTROPY_TOKEN_PATTERN = /^[A-Za-z0-9_-]{24,}$/u;
 
 const MAX_MCP_DIAGNOSIS_SERVERS = 20;
 const MAX_MCP_SERVER_ID_LEN = 64;
+const MAX_MCP_SAFE_SHORT_ID_LEN = 23;
 
 const DEFAULT_SAFE_MCP_SERVER_ID = "mcp_server";
 const DEFAULT_SAFE_MCP_DISPLAY_NAME = "MCP Server";
@@ -35,27 +36,9 @@ const hasControlCharacter = (value: string): boolean => {
   return false;
 };
 
-const stripTrailingMcpDedupSuffix = (token: string): string => {
-  let end = token.length;
-  for (;;) {
-    let i = end;
-    while (i > 0) {
-      const code = token.charCodeAt(i - 1);
-      if (code < 0x30 || code > 0x39) break;
-      i -= 1;
-    }
-    if (i === end || i === 0 || token.charCodeAt(i - 1) !== 0x5f) {
-      break;
-    }
-    end = i - 1;
-  }
-  return token.slice(0, end);
-};
-
 const looksLikeOpaqueMcpSecret = (token: string): boolean => {
-  const core = stripTrailingMcpDedupSuffix(token);
-  if (!MCP_HIGH_ENTROPY_TOKEN_PATTERN.test(core)) return false;
-  return /[0-9]/u.test(core) && /[A-Za-z]/u.test(core);
+  if (!MCP_HIGH_ENTROPY_TOKEN_PATTERN.test(token)) return false;
+  return /[0-9]/u.test(token) && /[A-Za-z]/u.test(token);
 };
 
 const hasUnsafeMcpIdentifierContent = (raw: string): boolean => {
@@ -131,23 +114,52 @@ const isMcpFailureReason = (
 ): value is keyof typeof CANONICAL_MCP_FAILURE_DETAILS =>
   Object.hasOwn(CANONICAL_MCP_FAILURE_DETAILS, value);
 
+const isRoundTripSafeMcpServerId = (candidate: string): boolean =>
+  candidate.length > 0 &&
+  candidate.length <= MAX_MCP_SERVER_ID_LEN &&
+  sanitizeMcpServerId(candidate) === candidate;
+
+const truncateAsciiPrefix = (base: string, maxLen: number): string => {
+  const limit = Math.max(1, maxLen);
+  return base.length > limit ? base.slice(0, limit) : base;
+};
+
 export const allocateUniqueMcpServerId = (
   baseId: string,
   usedIds: Set<string>,
 ): string => {
-  if (!usedIds.has(baseId)) {
+  if (isRoundTripSafeMcpServerId(baseId) && !usedIds.has(baseId)) {
     usedIds.add(baseId);
     return baseId;
   }
   for (let n = 2; ; n += 1) {
     const suffix = `_${n}`;
-    const maxPrefix = Math.max(1, MAX_MCP_SERVER_ID_LEN - suffix.length);
-    const prefix =
-      baseId.length > maxPrefix ? baseId.slice(0, maxPrefix) : baseId;
-    const candidate = `${prefix}${suffix}`;
-    if (!usedIds.has(candidate)) {
-      usedIds.add(candidate);
-      return candidate;
+    const candidate = `${truncateAsciiPrefix(baseId, MAX_MCP_SERVER_ID_LEN - suffix.length)}${suffix}`;
+    if (isRoundTripSafeMcpServerId(candidate)) {
+      if (!usedIds.has(candidate)) {
+        usedIds.add(candidate);
+        return candidate;
+      }
+      continue;
+    }
+    const shortPrefixLen = MAX_MCP_SAFE_SHORT_ID_LEN - suffix.length;
+    if (shortPrefixLen >= 1) {
+      const shortCandidate = `${truncateAsciiPrefix(baseId, shortPrefixLen)}${suffix}`;
+      if (isRoundTripSafeMcpServerId(shortCandidate)) {
+        if (!usedIds.has(shortCandidate)) {
+          usedIds.add(shortCandidate);
+          return shortCandidate;
+        }
+        continue;
+      }
+    }
+    const fallbackCandidate = `${truncateAsciiPrefix(DEFAULT_SAFE_MCP_SERVER_ID, MAX_MCP_SAFE_SHORT_ID_LEN - suffix.length)}${suffix}`;
+    if (
+      isRoundTripSafeMcpServerId(fallbackCandidate) &&
+      !usedIds.has(fallbackCandidate)
+    ) {
+      usedIds.add(fallbackCandidate);
+      return fallbackCandidate;
     }
   }
 };

@@ -24,9 +24,10 @@ const (
 
 	DefaultSettingsRoute = "/settings/services#mcp"
 
-	maxDiagnosisServers = 20
-	maxDiagnosisIDLen   = 64
-	maxDiagnosisNameLen = 64
+	maxDiagnosisServers      = 20
+	maxDiagnosisIDLen        = 64
+	maxDiagnosisSafeShortLen = 23
+	maxDiagnosisNameLen      = 64
 
 	defaultSafeServerID    = "mcp_server"
 	defaultSafeDisplayName = "MCP Server"
@@ -115,28 +116,12 @@ func containsUnsafeIdentifierContent(raw string) bool {
 	return false
 }
 
-func stripTrailingDedupSuffix(token string) string {
-	end := len(token)
-	for {
-		i := end
-		for i > 0 && token[i-1] >= '0' && token[i-1] <= '9' {
-			i--
-		}
-		if i == end || i == 0 || token[i-1] != '_' {
-			break
-		}
-		end = i - 1
-	}
-	return token[:end]
-}
-
 func looksLikeOpaqueSecret(token string) bool {
-	core := stripTrailingDedupSuffix(token)
-	if !highEntropyTokenRe.MatchString(core) {
+	if !highEntropyTokenRe.MatchString(token) {
 		return false
 	}
 	hasLower, hasUpper, hasDigit := false, false, false
-	for _, r := range core {
+	for _, r := range token {
 		switch {
 		case r >= 'a' && r <= 'z':
 			hasLower = true
@@ -149,25 +134,53 @@ func looksLikeOpaqueSecret(token string) bool {
 	return hasDigit && (hasLower || hasUpper)
 }
 
-func allocateUniqueServerID(base string, used map[string]struct{}) string {
-	if _, exists := used[base]; !exists {
-		used[base] = struct{}{}
+func isRoundTripSafeServerID(candidate string) bool {
+	return candidate != "" && len(candidate) <= maxDiagnosisIDLen && SanitizeServerID(candidate) == candidate
+}
+
+func truncateASCIIPrefix(base string, maxLen int) string {
+	if maxLen < 1 {
+		maxLen = 1
+	}
+	if len(base) <= maxLen {
 		return base
+	}
+	return base[:maxLen]
+}
+
+func allocateUniqueServerID(base string, used map[string]struct{}) string {
+	if isRoundTripSafeServerID(base) {
+		if _, exists := used[base]; !exists {
+			used[base] = struct{}{}
+			return base
+		}
 	}
 	for n := 2; ; n++ {
 		suffix := fmt.Sprintf("_%d", n)
-		maxPrefix := maxDiagnosisIDLen - len(suffix)
-		if maxPrefix < 1 {
-			maxPrefix = 1
+		candidate := truncateASCIIPrefix(base, maxDiagnosisIDLen-len(suffix)) + suffix
+		if isRoundTripSafeServerID(candidate) {
+			if _, exists := used[candidate]; !exists {
+				used[candidate] = struct{}{}
+				return candidate
+			}
+			continue
 		}
-		prefix := base
-		if len(prefix) > maxPrefix {
-			prefix = prefix[:maxPrefix]
+		if shortPrefixLen := maxDiagnosisSafeShortLen - len(suffix); shortPrefixLen >= 1 {
+			shortCandidate := truncateASCIIPrefix(base, shortPrefixLen) + suffix
+			if isRoundTripSafeServerID(shortCandidate) {
+				if _, exists := used[shortCandidate]; !exists {
+					used[shortCandidate] = struct{}{}
+					return shortCandidate
+				}
+				continue
+			}
 		}
-		candidate := prefix + suffix
-		if _, exists := used[candidate]; !exists {
-			used[candidate] = struct{}{}
-			return candidate
+		fallbackCandidate := truncateASCIIPrefix(defaultSafeServerID, maxDiagnosisSafeShortLen-len(suffix)) + suffix
+		if isRoundTripSafeServerID(fallbackCandidate) {
+			if _, exists := used[fallbackCandidate]; !exists {
+				used[fallbackCandidate] = struct{}{}
+				return fallbackCandidate
+			}
 		}
 	}
 }

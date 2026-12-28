@@ -21,10 +21,11 @@ const (
 
 	DefaultMcpSettingsRoute = "/settings/services#mcp"
 
-	maxMcpDiagnosisServers = 20
-	maxMcpServerIDRunes    = 64
-	maxMcpDisplayNameRunes = 64
-	maxMcpSettingsRouteLen = 200
+	maxMcpDiagnosisServers       = 20
+	maxMcpServerIDRunes          = 64
+	maxMcpSafeShortServerIDRunes = 23
+	maxMcpDisplayNameRunes       = 64
+	maxMcpSettingsRouteLen       = 200
 
 	defaultSafeMcpServerID    = "mcp_server"
 	defaultSafeMcpDisplayName = "MCP Server"
@@ -93,28 +94,12 @@ func hasUnsafeMcpIdentifierContent(raw string) bool {
 	return false
 }
 
-func stripTrailingMcpDedupSuffix(token string) string {
-	end := len(token)
-	for {
-		i := end
-		for i > 0 && token[i-1] >= '0' && token[i-1] <= '9' {
-			i--
-		}
-		if i == end || i == 0 || token[i-1] != '_' {
-			break
-		}
-		end = i - 1
-	}
-	return token[:end]
-}
-
 func looksLikeOpaqueMcpSecret(token string) bool {
-	core := stripTrailingMcpDedupSuffix(token)
-	if !mcpHighEntropyTokenRe.MatchString(core) {
+	if !mcpHighEntropyTokenRe.MatchString(token) {
 		return false
 	}
 	hasLower, hasUpper, hasDigit := false, false, false
-	for _, r := range core {
+	for _, r := range token {
 		switch {
 		case r >= 'a' && r <= 'z':
 			hasLower = true
@@ -127,25 +112,53 @@ func looksLikeOpaqueMcpSecret(token string) bool {
 	return hasDigit && (hasLower || hasUpper)
 }
 
-func allocateUniqueMcpServerID(base string, used map[string]struct{}) string {
-	if _, exists := used[base]; !exists {
-		used[base] = struct{}{}
+func isRoundTripSafeMcpServerID(candidate string) bool {
+	return candidate != "" && len(candidate) <= maxMcpServerIDRunes && SanitizeMcpServerID(candidate) == candidate
+}
+
+func truncateMcpASCIIPrefix(base string, maxLen int) string {
+	if maxLen < 1 {
+		maxLen = 1
+	}
+	if len(base) <= maxLen {
 		return base
+	}
+	return base[:maxLen]
+}
+
+func allocateUniqueMcpServerID(base string, used map[string]struct{}) string {
+	if isRoundTripSafeMcpServerID(base) {
+		if _, exists := used[base]; !exists {
+			used[base] = struct{}{}
+			return base
+		}
 	}
 	for n := 2; ; n++ {
 		suffix := fmt.Sprintf("_%d", n)
-		maxPrefix := maxMcpServerIDRunes - len(suffix)
-		if maxPrefix < 1 {
-			maxPrefix = 1
+		candidate := truncateMcpASCIIPrefix(base, maxMcpServerIDRunes-len(suffix)) + suffix
+		if isRoundTripSafeMcpServerID(candidate) {
+			if _, exists := used[candidate]; !exists {
+				used[candidate] = struct{}{}
+				return candidate
+			}
+			continue
 		}
-		prefix := base
-		if len(prefix) > maxPrefix {
-			prefix = prefix[:maxPrefix]
+		if shortPrefixLen := maxMcpSafeShortServerIDRunes - len(suffix); shortPrefixLen >= 1 {
+			shortCandidate := truncateMcpASCIIPrefix(base, shortPrefixLen) + suffix
+			if isRoundTripSafeMcpServerID(shortCandidate) {
+				if _, exists := used[shortCandidate]; !exists {
+					used[shortCandidate] = struct{}{}
+					return shortCandidate
+				}
+				continue
+			}
 		}
-		candidate := prefix + suffix
-		if _, exists := used[candidate]; !exists {
-			used[candidate] = struct{}{}
-			return candidate
+		fallbackCandidate := truncateMcpASCIIPrefix(defaultSafeMcpServerID, maxMcpSafeShortServerIDRunes-len(suffix)) + suffix
+		if isRoundTripSafeMcpServerID(fallbackCandidate) {
+			if _, exists := used[fallbackCandidate]; !exists {
+				used[fallbackCandidate] = struct{}{}
+				return fallbackCandidate
+			}
 		}
 	}
 }

@@ -311,20 +311,28 @@ func TestValidateAndNormalizeMcpDiagnosisCollisionParityAndLongSuffixRoundTrip(t
 			want:  []string{"mcp_server", "mcp_server_2", "mcp_server_2_2"},
 		},
 		{
-			name: "64-char suffixed IDs across digit boundary round-trip without mcp_server rewrite",
+			name: "round-trip safe suffixed IDs across dot-chopping, all-letter, and _21 cases pass verbatim",
 			input: []string{
 				strings.Repeat("a", 64),
-				strings.Repeat("a", 62) + "_2",
-				strings.Repeat("a", 62) + "_9",
-				strings.Repeat("a", 61) + "_10",
-				strings.Repeat("a", 61) + "_11",
+				strings.Repeat("a", 21) + "_2",
+				strings.Repeat("a", 20) + "_10",
+				"s" + strings.Repeat("a", 60) + "1.x",
+				"s" + strings.Repeat("a", 20) + "_2",
+				"s" + strings.Repeat("a", 59) + "1._2",
+				"s" + strings.Repeat("a", 59) + "1._9",
+				"s" + strings.Repeat("a", 19) + "_10",
+				"s" + strings.Repeat("a", 19) + "_21",
 			},
 			want: []string{
 				strings.Repeat("a", 64),
-				strings.Repeat("a", 62) + "_2",
-				strings.Repeat("a", 62) + "_9",
-				strings.Repeat("a", 61) + "_10",
-				strings.Repeat("a", 61) + "_11",
+				strings.Repeat("a", 21) + "_2",
+				strings.Repeat("a", 20) + "_10",
+				"s" + strings.Repeat("a", 60) + "1.x",
+				"s" + strings.Repeat("a", 20) + "_2",
+				"s" + strings.Repeat("a", 59) + "1._2",
+				"s" + strings.Repeat("a", 59) + "1._9",
+				"s" + strings.Repeat("a", 19) + "_10",
+				"s" + strings.Repeat("a", 19) + "_21",
 			},
 		},
 	}
@@ -430,66 +438,200 @@ func TestAllocateUniqueMcpServerIDTruncationAndOpaqueSecretSuffixGuard(t *testin
 	t.Parallel()
 
 	long64 := strings.Repeat("a", 64)
-	prefix62 := strings.Repeat("a", 62)
-	prefix61 := strings.Repeat("a", 61)
+	prefix21 := strings.Repeat("a", 21)
+	prefix20 := strings.Repeat("a", 20)
+	dotPrefix62 := "s." + strings.Repeat("a", 60)
 
 	used := make(map[string]struct{})
 	got := make([]string, 0, 11)
 	for range 11 {
 		id := allocateUniqueMcpServerID(long64, used)
-		if len(id) > maxMcpServerIDRunes || !mcpSafeServerIDRegex.MatchString(id) {
-			t.Fatalf("allocated invalid server_id %q (len=%d)", id, len(id))
+		if len(id) > maxMcpServerIDRunes || !mcpSafeServerIDRegex.MatchString(id) || SanitizeMcpServerID(id) != id {
+			t.Fatalf("allocated non-round-trip-safe server_id %q (len=%d)", id, len(id))
 		}
 		got = append(got, id)
 	}
 	want := []string{
 		long64,
-		prefix62 + "_2",
-		prefix62 + "_3",
-		prefix62 + "_4",
-		prefix62 + "_5",
-		prefix62 + "_6",
-		prefix62 + "_7",
-		prefix62 + "_8",
-		prefix62 + "_9",
-		prefix61 + "_10",
-		prefix61 + "_11",
+		prefix21 + "_2",
+		prefix21 + "_3",
+		prefix21 + "_4",
+		prefix21 + "_5",
+		prefix21 + "_6",
+		prefix21 + "_7",
+		prefix21 + "_8",
+		prefix21 + "_9",
+		prefix20 + "_10",
+		prefix20 + "_11",
 	}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("allocated 64-char IDs = %v, want %v", got, want)
 	}
 
-	// Shared 62-char prefix colliding with literal a*62+"_2" in both orders.
+	// Shared 62-char dot-bearing prefix, dot-chopping 2x/12x, _21 suffix, and secret-prefix fallback.
 	for _, tc := range []struct {
 		name   string
 		inputs []string
 		want   []string
 	}{
 		{
-			name:   "shared prefix then literal _2",
-			inputs: []string{prefix62 + "bb", prefix62 + "bb", prefix62 + "_2"},
-			want:   []string{prefix62 + "bb", prefix62 + "_2", prefix62 + "_3"},
+			name:   "shared dot prefix then literal _2",
+			inputs: []string{dotPrefix62 + "bb", dotPrefix62 + "bb", dotPrefix62 + "_2"},
+			want:   []string{dotPrefix62 + "bb", dotPrefix62 + "_2", dotPrefix62 + "_3"},
 		},
 		{
-			name:   "literal _2 then shared prefix",
-			inputs: []string{prefix62 + "_2", prefix62 + "bb", prefix62 + "bb"},
-			want:   []string{prefix62 + "_2", prefix62 + "bb", prefix62 + "_3"},
+			name:   "literal _2 then shared dot prefix",
+			inputs: []string{dotPrefix62 + "_2", dotPrefix62 + "bb", dotPrefix62 + "bb"},
+			want:   []string{dotPrefix62 + "_2", dotPrefix62 + "bb", dotPrefix62 + "_3"},
+		},
+		{
+			name:   "64-char dot-chopping 2x falls back to 23-char short prefix",
+			inputs: []string{"s" + strings.Repeat("a", 60) + "1.x", "s" + strings.Repeat("a", 60) + "1.x"},
+			want:   []string{"s" + strings.Repeat("a", 60) + "1.x", "s" + strings.Repeat("a", 20) + "_2"},
+		},
+		{
+			name: "64-char dot-chopping 12x keeps dot for _2.._9 and falls back to 23-char for _10.._12",
+			inputs: func() []string {
+				in := make([]string, 12)
+				for i := range in {
+					in[i] = "s" + strings.Repeat("a", 59) + "1.xy"
+				}
+				return in
+			}(),
+			want: []string{
+				"s" + strings.Repeat("a", 59) + "1.xy",
+				"s" + strings.Repeat("a", 59) + "1._2",
+				"s" + strings.Repeat("a", 59) + "1._3",
+				"s" + strings.Repeat("a", 59) + "1._4",
+				"s" + strings.Repeat("a", 59) + "1._5",
+				"s" + strings.Repeat("a", 59) + "1._6",
+				"s" + strings.Repeat("a", 59) + "1._7",
+				"s" + strings.Repeat("a", 59) + "1._8",
+				"s" + strings.Repeat("a", 59) + "1._9",
+				"s" + strings.Repeat("a", 19) + "_10",
+				"s" + strings.Repeat("a", 19) + "_11",
+				"s" + strings.Repeat("a", 19) + "_12",
+			},
+		},
+		{
+			name:   "secret prefix sk-12345 falls back to mcp_server_2",
+			inputs: []string{"sk-12345", "sk-12345"},
+			want:   []string{"sk-12345", "mcp_server_2"},
+		},
+		{
+			name:   "short truncation keyword falls back to mcp_server_2",
+			inputs: []string{strings.Repeat("a", 14) + "_secretive", strings.Repeat("a", 14) + "_secretive"},
+			want:   []string{strings.Repeat("a", 14) + "_secretive", "mcp_server_2"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			u := make(map[string]struct{}, len(tc.inputs))
 			out := make([]string, 0, len(tc.inputs))
 			for _, in := range tc.inputs {
-				out = append(out, allocateUniqueMcpServerID(in, u))
+				id := allocateUniqueMcpServerID(in, u)
+				if SanitizeMcpServerID(id) != id {
+					t.Fatalf("allocated %q failed idempotent SanitizeMcpServerID", id)
+				}
+				out = append(out, id)
 			}
 			if strings.Join(out, ",") != strings.Join(tc.want, ",") {
 				t.Fatalf("got %v, want %v", out, tc.want)
 			}
+			// Every allocated list must also pass ValidateAndNormalizeMcpDiagnosis verbatim.
+			srvs := make([]McpServerDiagnosis, 0, len(out))
+			for _, id := range out {
+				srvs = append(srvs, McpServerDiagnosis{
+					ServerID:    id,
+					DisplayName: id,
+					Reason:      McpFailureReasonTimeout,
+					Retryable:   true,
+				})
+			}
+			diag, err := ValidateAndNormalizeMcpDiagnosis(&McpDiagnosis{
+				Status:    McpDiagnosisStatusDegraded,
+				Servers:   srvs,
+				Retryable: true,
+			})
+			if err != nil {
+				t.Fatalf("ValidateAndNormalizeMcpDiagnosis rejected allocated IDs %v: %v", out, err)
+			}
+			gotPersisted := assertValidUniqueTeamHubDiagnosisIDs(t, diag.Servers)
+			if strings.Join(gotPersisted, ",") != strings.Join(out, ",") {
+				t.Fatalf("TeamHub rewrote allocated IDs: got %v, want %v", gotPersisted, out)
+			}
 		})
 	}
 
-	// Opaque secrets ending with _2 must remain blocked fail-closed.
-	if got := SanitizeMcpServerID("aB3dE6fG9hI2jK5lM8nO1pQ4_2"); got != defaultSafeMcpServerID {
-		t.Fatalf("SanitizeMcpServerID(opaque_secret_2) = %q, want %q", got, defaultSafeMcpServerID)
+	// 20-server case forcing _21 suffix must round-trip verbatim through ValidateAndNormalizeMcpDiagnosis.
+	u21 := make(map[string]struct{}, maxMcpDiagnosisServers)
+	inputs21 := make([]string, 0, maxMcpDiagnosisServers)
+	for n := 10; n <= 20; n++ {
+		inputs21 = append(inputs21, fmt.Sprintf("s%s_%d", strings.Repeat("a", 19), n))
+	}
+	for n := 3; n <= 9; n++ {
+		inputs21 = append(inputs21, fmt.Sprintf("s%s._%d", strings.Repeat("a", 60), n))
+	}
+	inputs21 = append(inputs21, "s"+strings.Repeat("a", 60)+"._2", "s"+strings.Repeat("a", 60)+"._2")
+	out21 := make([]string, 0, len(inputs21))
+	for _, in := range inputs21 {
+		out21 = append(out21, allocateUniqueMcpServerID(in, u21))
+	}
+	wantLast21 := "s" + strings.Repeat("a", 19) + "_21"
+	if out21[len(out21)-1] != wantLast21 {
+		t.Fatalf("20-server _21 last ID = %q, want %q", out21[len(out21)-1], wantLast21)
+	}
+	srvs21 := make([]McpServerDiagnosis, 0, len(out21))
+	for _, id := range out21 {
+		srvs21 = append(srvs21, McpServerDiagnosis{
+			ServerID:    id,
+			DisplayName: id,
+			Reason:      McpFailureReasonTimeout,
+			Retryable:   true,
+		})
+	}
+	diag21, err := ValidateAndNormalizeMcpDiagnosis(&McpDiagnosis{
+		Status:    McpDiagnosisStatusDegraded,
+		Servers:   srvs21,
+		Retryable: true,
+	})
+	if err != nil {
+		t.Fatalf("20-server _21 validation error: %v", err)
+	}
+	got21 := assertValidUniqueTeamHubDiagnosisIDs(t, diag21.Servers)
+	if strings.Join(got21, ",") != strings.Join(out21, ",") {
+		t.Fatalf("20-server _21 round-trip mismatch: got %v, want %v", got21, out21)
+	}
+
+	// Raw opaque secrets ending with _<digits> must be redacted fail-closed in
+	// BOTH server_id and display_name.
+	opaqueSecrets := []string{
+		"abcdefghijklmnopqrstuv_2",
+		"abcdefghijklmnopqrst_1234",
+		"abcdefghijklmnopqrstuvwxyz_99",
+		"aB3dE6fG9hI2jK5lM8nO1pQ4_2",
+		"tokenvaluewithdigitsonly_99",
+	}
+	for _, secret := range opaqueSecrets {
+		diag, err := ValidateAndNormalizeMcpDiagnosis(&McpDiagnosis{
+			Status: McpDiagnosisStatusDegraded,
+			Servers: []McpServerDiagnosis{
+				{
+					ServerID:    secret,
+					DisplayName: secret,
+					Reason:      McpFailureReasonStartFailed,
+					Retryable:   true,
+				},
+			},
+			Retryable: true,
+		})
+		if err != nil {
+			t.Fatalf("ValidateAndNormalizeMcpDiagnosis(%q) unexpected error: %v", secret, err)
+		}
+		if diag.Servers[0].ServerID != defaultSafeMcpServerID {
+			t.Fatalf("ServerID(%q) = %q, want %q", secret, diag.Servers[0].ServerID, defaultSafeMcpServerID)
+		}
+		if diag.Servers[0].DisplayName != defaultSafeMcpDisplayName {
+			t.Fatalf("DisplayName(%q) = %q, want %q", secret, diag.Servers[0].DisplayName, defaultSafeMcpDisplayName)
+		}
 	}
 }
