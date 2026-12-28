@@ -1,6 +1,9 @@
-import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { truncateUtf16 } from "../text-truncate.js";
+import {
+  lstatSafeSingleLinkFileSync,
+  readSafeRegularFileSync,
+} from "./fs-safe-paths.js";
 import { memoryLogger } from "./run-telemetry.js";
 
 export const DEFAULT_LOCAL_EMBEDDING_MODEL = "Qwen3-Embedding-0.6B";
@@ -302,21 +305,18 @@ function readSafeApiKeyFile(keyFilePath: string): {
   if (!path.isAbsolute(keyFilePath)) {
     return { mtimeMs: -1, size: -1 };
   }
-  try {
-    const stat = lstatSync(keyFilePath);
-    if (
-      stat.isSymbolicLink() ||
-      !stat.isFile() ||
-      stat.size <= 0 ||
-      stat.size > MAX_OMLX_API_KEY_FILE_BYTES
-    ) {
-      return { mtimeMs: -1, size: -1 };
-    }
-    const apiKey = readFileSync(keyFilePath, "utf8").trim() || undefined;
-    return { apiKey, mtimeMs: stat.mtimeMs, size: stat.size };
-  } catch {
+  const result = readSafeRegularFileSync(keyFilePath, {
+    maxBytes: MAX_OMLX_API_KEY_FILE_BYTES,
+  });
+  if (!result) {
     return { mtimeMs: -1, size: -1 };
   }
+  const apiKey = result.bytes.toString("utf8").trim() || undefined;
+  return {
+    apiKey,
+    mtimeMs: Number(result.stat.mtimeMs),
+    size: Number(result.stat.size),
+  };
 }
 
 function sameDescriptor(
@@ -415,21 +415,14 @@ export function readOMLXRuntimeDescriptor(
 ): OMLXRuntimeDescriptor | undefined {
   const trimmed = descriptorPath.trim();
   if (!trimmed) return undefined;
-  try {
-    const stat = lstatSync(trimmed);
-    if (
-      stat.isSymbolicLink() ||
-      !stat.isFile() ||
-      stat.size <= 0 ||
-      stat.size > MAX_OMLX_DESCRIPTOR_BYTES
-    ) {
-      return undefined;
-    }
-    const raw = readFileSync(trimmed, "utf8");
-    return parseOMLXDescriptorContent(raw, allowRemoteHost).descriptor;
-  } catch {
-    return undefined;
-  }
+  const result = readSafeRegularFileSync(trimmed, {
+    maxBytes: MAX_OMLX_DESCRIPTOR_BYTES,
+  });
+  if (!result) return undefined;
+  return parseOMLXDescriptorContent(
+    result.bytes.toString("utf8"),
+    allowRemoteHost,
+  ).descriptor;
 }
 
 /**
@@ -484,41 +477,30 @@ export class OMLXDescriptorWatcher {
     this.#lastCheckAt = now;
 
     const previous = this.#descriptor;
-    let stat;
-    try {
-      stat = lstatSync(this.#descriptorPath);
-    } catch {
-      this.#clear();
-      return { changed: previous !== undefined, descriptor: undefined };
-    }
+    const stat = lstatSafeSingleLinkFileSync(this.#descriptorPath);
     if (
-      stat.isSymbolicLink() ||
-      !stat.isFile() ||
-      stat.size <= 0 ||
-      stat.size > MAX_OMLX_DESCRIPTOR_BYTES
+      !stat ||
+      stat.size <= 0n ||
+      stat.size > BigInt(MAX_OMLX_DESCRIPTOR_BYTES)
     ) {
       this.#clear();
       return { changed: previous !== undefined, descriptor: undefined };
     }
 
-    if (stat.mtimeMs === this.#lastMtimeMs && stat.size === this.#lastSize) {
+    const statMtimeMs = Number(stat.mtimeMs);
+    const statSize = Number(stat.size);
+    if (statMtimeMs === this.#lastMtimeMs && statSize === this.#lastSize) {
       if (this.#lastApiKeyFile && this.#descriptor) {
         let keyMtimeMs = -1;
         let keySize = -1;
-        try {
-          const keyStat = lstatSync(this.#lastApiKeyFile);
-          if (
-            !keyStat.isSymbolicLink() &&
-            keyStat.isFile() &&
-            keyStat.size > 0 &&
-            keyStat.size <= MAX_OMLX_API_KEY_FILE_BYTES
-          ) {
-            keyMtimeMs = keyStat.mtimeMs;
-            keySize = keyStat.size;
-          }
-        } catch {
-          keyMtimeMs = -1;
-          keySize = -1;
+        const keyStat = lstatSafeSingleLinkFileSync(this.#lastApiKeyFile);
+        if (
+          keyStat &&
+          keyStat.size > 0n &&
+          keyStat.size <= BigInt(MAX_OMLX_API_KEY_FILE_BYTES)
+        ) {
+          keyMtimeMs = Number(keyStat.mtimeMs);
+          keySize = Number(keyStat.size);
         }
         if (
           keyMtimeMs === this.#lastApiKeyFileMtimeMs &&
@@ -531,16 +513,19 @@ export class OMLXDescriptorWatcher {
       }
     }
 
-    let raw: string;
-    try {
-      raw = readFileSync(this.#descriptorPath, "utf8");
-    } catch {
+    const readResult = readSafeRegularFileSync(this.#descriptorPath, {
+      maxBytes: MAX_OMLX_DESCRIPTOR_BYTES,
+    });
+    if (!readResult) {
       this.#clear();
       return { changed: previous !== undefined, descriptor: undefined };
     }
-    this.#lastMtimeMs = stat.mtimeMs;
-    this.#lastSize = stat.size;
-    const parsed = parseOMLXDescriptorContent(raw, this.#allowRemoteHost);
+    this.#lastMtimeMs = Number(readResult.stat.mtimeMs);
+    this.#lastSize = Number(readResult.stat.size);
+    const parsed = parseOMLXDescriptorContent(
+      readResult.bytes.toString("utf8"),
+      this.#allowRemoteHost,
+    );
     this.#descriptor = parsed.descriptor;
     this.#lastApiKeyFile = parsed.apiKeyFile;
     this.#lastApiKeyFileMtimeMs = parsed.apiKeyFileMtimeMs;

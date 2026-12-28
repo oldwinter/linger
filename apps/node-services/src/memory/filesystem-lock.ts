@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { BigIntStats } from "node:fs";
+import nodeFs, { type BigIntStats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import lockfile from "proper-lockfile";
 
-import { isNodeError } from "@linger/service-kit";
+import { isNodeError, sleep } from "@linger/service-kit";
 
 export class UnsafeDirectoryError extends Error {
   constructor(message: string) {
@@ -97,6 +97,217 @@ export function assertNotHardlinkedRegularFile(
   }
 }
 
+/**
+ * Rejects anything other than a regular file with strictly one hard link.
+ */
+export function assertSingleLinkRegularFile(
+  stat: BigIntStats,
+  errorMessage: string,
+): void {
+  if (!stat.isFile()) {
+    throw new UnsafeDirectoryError(`${errorMessage}: not a regular file`);
+  }
+  if (typeof stat.nlink !== "bigint" || stat.nlink !== 1n) {
+    throw new UnsafeDirectoryError(`${errorMessage}: hardlinked file`);
+  }
+}
+
+export function isNonLinkReadlinkError(error: unknown): boolean {
+  return (
+    isNodeError(error, "EINVAL") ||
+    (process.platform === "win32" &&
+      (isNodeError(error, "UNKNOWN") || isNodeError(error, "ENOTSUP")))
+  );
+}
+
+const UNSAFE_LOCK_PATH_MESSAGE = "Unsafe Wiki lock path";
+const LOCK_STALE_MS = 120_000;
+const LOCK_UPDATE_MS = 10_000;
+const LOCK_MAX_RETRIES = 3_600;
+const LOCK_RETRY_DELAY_MS = 1_000;
+
+function verifySafeLockDirCallback(
+  target: nodeFs.PathLike,
+  callback: (error: Error | null, stat?: nodeFs.Stats) => void,
+): void {
+  const targetStr = typeof target === "string" ? target : String(target);
+  if (hasUnsafeAlternateDataStream(targetStr)) {
+    callback(
+      new UnsafeDirectoryError(
+        `${UNSAFE_LOCK_PATH_MESSAGE}: alternate data stream`,
+      ),
+    );
+    return;
+  }
+  nodeFs.lstat(target, (lstatErr, stat) => {
+    if (lstatErr) {
+      callback(lstatErr);
+      return;
+    }
+    if (stat.isSymbolicLink()) {
+      callback(
+        new UnsafeDirectoryError(`${UNSAFE_LOCK_PATH_MESSAGE}: symbolic link`),
+      );
+      return;
+    }
+    if (!stat.isDirectory()) {
+      callback(
+        new UnsafeDirectoryError(
+          `${UNSAFE_LOCK_PATH_MESSAGE}: not a directory`,
+        ),
+      );
+      return;
+    }
+    nodeFs.readlink(target, (readlinkErr) => {
+      if (!readlinkErr) {
+        callback(
+          new UnsafeDirectoryError(
+            `${UNSAFE_LOCK_PATH_MESSAGE}: symbolic link`,
+          ),
+        );
+        return;
+      }
+      if (!isNonLinkReadlinkError(readlinkErr)) {
+        callback(readlinkErr);
+        return;
+      }
+      callback(null, stat);
+    });
+  });
+}
+
+const safeLockFs = {
+  ...nodeFs,
+  stat(
+    target: nodeFs.PathLike,
+    optionsOrCallback:
+      | nodeFs.StatOptions
+      | undefined
+      | ((error: Error | null, stat?: nodeFs.Stats) => void),
+    maybeCallback?: (error: Error | null, stat?: nodeFs.Stats) => void,
+  ): void {
+    const callback =
+      typeof optionsOrCallback === "function"
+        ? optionsOrCallback
+        : maybeCallback;
+    if (!callback) return;
+    verifySafeLockDirCallback(target, callback);
+  },
+  rmdir(
+    target: nodeFs.PathLike,
+    callback: (error: Error | null) => void,
+  ): void {
+    verifySafeLockDirCallback(target, (error) => {
+      if (error) {
+        callback(error);
+        return;
+      }
+      nodeFs.rmdir(target, callback);
+    });
+  },
+  rmdirSync(target: nodeFs.PathLike): void {
+    const targetStr = typeof target === "string" ? target : String(target);
+    assertNoAlternateDataStream(targetStr, UNSAFE_LOCK_PATH_MESSAGE);
+    const stat = nodeFs.lstatSync(target);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new UnsafeDirectoryError(
+        `${UNSAFE_LOCK_PATH_MESSAGE}: not a directory`,
+      );
+    }
+    try {
+      nodeFs.readlinkSync(target);
+      throw new UnsafeDirectoryError(
+        `${UNSAFE_LOCK_PATH_MESSAGE}: symbolic link`,
+      );
+    } catch (error) {
+      if (!isNonLinkReadlinkError(error)) throw error;
+    }
+    nodeFs.rmdirSync(target);
+  },
+  utimes(
+    target: nodeFs.PathLike,
+    atime: nodeFs.TimeLike,
+    mtime: nodeFs.TimeLike,
+    callback: (error: Error | null) => void,
+  ): void {
+    verifySafeLockDirCallback(target, (error) => {
+      if (error) {
+        callback(error);
+        return;
+      }
+      nodeFs.utimes(target, atime, mtime, callback);
+    });
+  },
+};
+
+async function assertSafeLockEntryOrAbsent(
+  lockPath: string,
+  canonicalParent: string,
+): Promise<"absent" | "directory"> {
+  assertNoAlternateDataStream(lockPath, UNSAFE_LOCK_PATH_MESSAGE);
+  assertNoAlternateDataStream(canonicalParent, UNSAFE_LOCK_PATH_MESSAGE);
+  let linkStat: BigIntStats;
+  try {
+    linkStat = await fs.lstat(lockPath, { bigint: true });
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) return "absent";
+    throw error;
+  }
+  if (linkStat.isSymbolicLink()) {
+    throw new UnsafeDirectoryError(
+      `${UNSAFE_LOCK_PATH_MESSAGE}: symbolic link`,
+    );
+  }
+  if (!linkStat.isDirectory()) {
+    throw new UnsafeDirectoryError(
+      `${UNSAFE_LOCK_PATH_MESSAGE}: not a directory`,
+    );
+  }
+  try {
+    await canonicalRealDirectory(
+      lockPath,
+      UNSAFE_LOCK_PATH_MESSAGE,
+      canonicalParent,
+    );
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) return "absent";
+    throw error;
+  }
+  return "directory";
+}
+
+async function acquireDirectoryLock(
+  canonical: string,
+  state: LockOwnership,
+): Promise<() => Promise<void>> {
+  const lockPath = `${canonical}.lock`;
+  const canonicalParent = path.dirname(canonical);
+  assertNoAlternateDataStream(lockPath, UNSAFE_LOCK_PATH_MESSAGE);
+  for (let attempt = 0; ; attempt += 1) {
+    await assertSafeLockEntryOrAbsent(lockPath, canonicalParent);
+    try {
+      return await lockfile.lock(canonical, {
+        stale: LOCK_STALE_MS,
+        update: LOCK_UPDATE_MS,
+        retries: 0,
+        fs: safeLockFs,
+        onCompromised: (error) => {
+          state.error = error;
+        },
+      });
+    } catch (error) {
+      if (error instanceof UnsafeDirectoryError) {
+        throw error;
+      }
+      await assertSafeLockEntryOrAbsent(lockPath, canonicalParent);
+      if (!isNodeError(error, "ELOCKED") || attempt >= LOCK_MAX_RETRIES) {
+        throw error;
+      }
+      await sleep(LOCK_RETRY_DELAY_MS);
+    }
+  }
+}
+
 function isWindowsShortName(name: string): boolean {
   const dot = name.indexOf(".");
   const stem = dot === -1 ? name : name.slice(0, dot);
@@ -128,18 +339,14 @@ async function verifyCanonicalEntry(
     throw new UnsafeDirectoryError(errorMessage);
   }
   if (expectedKind === "file") {
-    assertNotHardlinkedRegularFile(metadata, errorMessage);
+    assertSingleLinkRegularFile(metadata, errorMessage);
   }
   try {
     // Some Windows reparse points report isSymbolicLink=false.
     await fs.readlink(resolved);
     throw new UnsafeDirectoryError(errorMessage);
   } catch (error) {
-    const nonLinkError =
-      isNodeError(error, "EINVAL") ||
-      (process.platform === "win32" &&
-        (isNodeError(error, "UNKNOWN") || isNodeError(error, "ENOTSUP")));
-    if (!nonLinkError) throw error;
+    if (!isNonLinkReadlinkError(error)) throw error;
   }
   const canonicalParent =
     knownCanonicalParent ?? (await fs.realpath(path.dirname(resolved)));
@@ -160,7 +367,7 @@ async function verifyCanonicalEntry(
     throw new UnsafeDirectoryError(errorMessage);
   }
   if (expectedKind === "file") {
-    assertNotHardlinkedRegularFile(canonicalMetadata, errorMessage);
+    assertSingleLinkRegularFile(canonicalMetadata, errorMessage);
   }
   const metaHasId = hasFileIdentity(metadata);
   const canonicalHasId = hasFileIdentity(canonicalMetadata);
@@ -253,19 +460,7 @@ export async function withDirectoryLock<T>(
         directory: resolved,
         canonicalDirectory: canonical,
       };
-      const release = await lockfile.lock(canonical, {
-        stale: 120_000,
-        update: 10_000,
-        retries: {
-          retries: 3_600,
-          factor: 1,
-          minTimeout: 1_000,
-          maxTimeout: 1_000,
-        },
-        onCompromised: (error) => {
-          state.error = error;
-        },
-      });
+      const release = await acquireDirectoryLock(canonical, state);
       try {
         return await ownership.run(state, async () => {
           const result = await operation();

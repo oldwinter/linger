@@ -1,6 +1,5 @@
-import fs from "node:fs/promises";
+import { safeRegularFileExists } from "./fs-utils.js";
 import { createHash } from "node:crypto";
-import { isNodeError } from "@linger/service-kit";
 import type postgres from "postgres";
 import { loadAnotherMeSubjects } from "./collector.js";
 import { createSubjectLane } from "./concurrency.js";
@@ -658,20 +657,14 @@ async function sessionFileExists(
   dataRoot: string,
   target: SessionTriggerTarget,
 ): Promise<boolean> {
-  try {
-    return (
-      await fs.stat(
-        memoryFilePath(
-          dataRoot,
-          target.memorySubjectKey,
-          sessionPath(target.date, target.roomId, target.recordingId),
-        ),
-      )
-    ).isFile();
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) return false;
-    throw error;
-  }
+  return safeRegularFileExists(
+    memoryFilePath(
+      dataRoot,
+      target.memorySubjectKey,
+      sessionPath(target.date, target.roomId, target.recordingId),
+    ),
+    { rootDir: dataRoot },
+  );
 }
 
 export async function loadSessionTriggerTargets(

@@ -1,16 +1,26 @@
-import { constants, type BigIntStats } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readlinkSync,
+  readSync,
+  type BigIntStats,
+} from "node:fs";
 import fs, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { isNodeError } from "@linger/service-kit";
 import {
   activeDirectoryLockScope,
   assertNoAlternateDataStream,
-  assertNotHardlinkedRegularFile,
+  assertSingleLinkRegularFile,
   canonicalRealDirectory,
   canonicalRealFile,
   comparablePath,
   hasFileIdentity,
   hasUnsafeAlternateDataStream,
+  isNonLinkReadlinkError,
   UnsafeDirectoryError,
 } from "./filesystem-lock.js";
 
@@ -29,6 +39,7 @@ const MAX_CONCURRENT_REPLACE_ATTEMPTS = 16;
 export interface ReadJsonFileOptions {
   readonly rootDir?: string;
   readonly maxBytes?: number;
+  readonly errorMessage?: string;
 }
 
 export interface WriteAtomicJsonOptions {
@@ -45,6 +56,7 @@ export interface SafeReadResult {
   readonly canonicalDir: string;
   readonly leafName: string;
   readonly bytes: Buffer;
+  readonly stat: BigIntStats;
 }
 
 function createErrnoUnsafeError(
@@ -145,17 +157,27 @@ export async function resolveSafeParentWithinRoot(
     assertNoAlternateDataStream(knownCanonicalRoot, message);
   }
   let parts = splitRelativeParts(rootDir, filePath);
-  if (!parts && knownCanonicalRoot) {
-    parts = splitRelativeParts(knownCanonicalRoot, filePath);
+  let resolvedRootParent = knownCanonicalRoot;
+  if (!parts && resolvedRootParent) {
+    parts = splitRelativeParts(resolvedRootParent, filePath);
+  }
+  if (!parts && !resolvedRootParent) {
+    try {
+      resolvedRootParent = await fs.realpath(rootDir);
+    } catch {
+      throw new UnsafeDirectoryError(message);
+    }
+    assertNoAlternateDataStream(resolvedRootParent, message);
+    parts = splitRelativeParts(resolvedRootParent, filePath);
   }
   if (!parts) {
     throw new UnsafeDirectoryError(message);
   }
-  if (createParents && !knownCanonicalRoot) {
+  if (createParents && !resolvedRootParent) {
     await fs.mkdir(rootDir, { recursive: true });
   }
   // The configured root may be an alias. No link is allowed below it.
-  const rootParent = knownCanonicalRoot ?? (await fs.realpath(rootDir));
+  const rootParent = resolvedRootParent ?? (await fs.realpath(rootDir));
   assertNoAlternateDataStream(rootParent, message);
   if (!knownCanonicalRoot) {
     const rootStat = await fs.lstat(rootParent, { bigint: true });
@@ -170,6 +192,68 @@ export async function resolveSafeParentWithinRoot(
     message,
   );
   return { canonicalDir, leafName: parts.at(-1)! };
+}
+
+export async function resolveSafeDirectoryWithinRoot(
+  rootDir: string,
+  dirPath: string,
+  createParents: boolean,
+  message: string,
+  knownCanonicalRoot?: string,
+): Promise<string> {
+  if (rootDir.trim() === "" || dirPath.trim() === "") {
+    throw new UnsafeDirectoryError(message);
+  }
+  assertNoAlternateDataStream(rootDir, message);
+  assertNoAlternateDataStream(dirPath, message);
+  if (knownCanonicalRoot !== undefined) {
+    assertNoAlternateDataStream(knownCanonicalRoot, message);
+  }
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedDir = path.resolve(dirPath);
+  assertNoAlternateDataStream(resolvedRoot, message);
+  assertNoAlternateDataStream(resolvedDir, message);
+  let relative = path.relative(resolvedRoot, resolvedDir);
+  let rootParent = knownCanonicalRoot;
+  if (
+    path.isAbsolute(relative) ||
+    relative.split(path.sep).some((part) => part === "..")
+  ) {
+    if (!rootParent) {
+      try {
+        rootParent = await fs.realpath(rootDir);
+      } catch {
+        throw new UnsafeDirectoryError(message);
+      }
+      assertNoAlternateDataStream(rootParent, message);
+    }
+    relative = path.relative(path.resolve(rootParent), resolvedDir);
+    if (
+      path.isAbsolute(relative) ||
+      relative.split(path.sep).some((part) => part === "..")
+    ) {
+      throw new UnsafeDirectoryError(message);
+    }
+  }
+  const parts =
+    relative === "" || relative === "." ? [] : relative.split(path.sep);
+  if (
+    parts.some(
+      (part) => !part || part === "." || part === ".." || part.includes(":"),
+    )
+  ) {
+    throw new UnsafeDirectoryError(message);
+  }
+  if (createParents && !rootParent) {
+    await fs.mkdir(rootDir, { recursive: true });
+  }
+  const canonicalRoot = rootParent ?? (await fs.realpath(rootDir));
+  assertNoAlternateDataStream(canonicalRoot, message);
+  const rootStat = await fs.lstat(canonicalRoot, { bigint: true });
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    throw new UnsafeDirectoryError(message);
+  }
+  return ensureSubdirectories(canonicalRoot, parts, createParents, message);
 }
 
 async function resolveSafeParentWithoutRoot(
@@ -299,7 +383,7 @@ export async function verifyLeafTargetForWrite(
   if (!linkStat.isFile()) {
     throw new UnsafeDirectoryError(`${message}: not a regular file`);
   }
-  assertNotHardlinkedRegularFile(linkStat, message);
+  assertSingleLinkRegularFile(linkStat, message);
   try {
     // Some Windows reparse points report isSymbolicLink=false.
     await fs.readlink(leaf);
@@ -308,11 +392,7 @@ export async function verifyLeafTargetForWrite(
     if (isNodeError(error, "ENOENT")) {
       return leaf;
     }
-    const nonLinkError =
-      isNodeError(error, "EINVAL") ||
-      (process.platform === "win32" &&
-        (isNodeError(error, "UNKNOWN") || isNodeError(error, "ENOTSUP")));
-    if (!nonLinkError) throw error;
+    if (!isNonLinkReadlinkError(error)) throw error;
   }
   let canonicalLeaf: string;
   try {
@@ -336,7 +416,7 @@ export async function verifyLeafTargetForWrite(
   if (canonicalStat.isSymbolicLink() || !canonicalStat.isFile()) {
     throw new UnsafeDirectoryError(message);
   }
-  assertNotHardlinkedRegularFile(canonicalStat, message);
+  assertSingleLinkRegularFile(canonicalStat, message);
   if (
     comparablePath(path.resolve(path.dirname(canonicalLeaf))) !==
     comparablePath(path.resolve(canonicalDir))
@@ -384,7 +464,10 @@ export async function readHandleBounded(
   return Buffer.concat(chunks, totalBytes);
 }
 
-function sameFileIdentity(left: BigIntStats, right: BigIntStats): boolean {
+export function sameFileIdentity(
+  left: BigIntStats,
+  right: BigIntStats,
+): boolean {
   const leftHasId = hasFileIdentity(left);
   const rightHasId = hasFileIdentity(right);
   if (leftHasId !== rightHasId) return false;
@@ -406,8 +489,7 @@ async function isConcurrentRegularReplace(
     currentStat.isSymbolicLink() ||
     !currentStat.isFile() ||
     typeof currentStat.nlink !== "bigint" ||
-    currentStat.nlink < 0n ||
-    currentStat.nlink > 1n
+    currentStat.nlink !== 1n
   ) {
     return false;
   }
@@ -419,18 +501,66 @@ async function isConcurrentRegularReplace(
   );
 }
 
+/**
+ * Opens an already-canonicalized regular file path, verifies on the exact
+ * opened FileHandle via bigint fstat that it is a single-link regular file
+ * matching `expectedStat`, and reads bounded bytes while always closing the
+ * handle in `finally`.
+ */
+export async function readOpenedRegularFileBytes(
+  canonicalPath: string,
+  expectedStat: BigIntStats,
+  maxBytes: number,
+  message = UNSAFE_MEMORY_READ_MESSAGE,
+): Promise<{ readonly bytes: Buffer; readonly stat: BigIntStats }> {
+  const normalizedMax = normalizeMaxBytes(maxBytes);
+  assertNoAlternateDataStream(canonicalPath, message);
+  let handle: FileHandle;
+  try {
+    handle = await fs.open(
+      canonicalPath,
+      constants.O_RDONLY |
+        (constants.O_NOFOLLOW ?? 0) |
+        (constants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    if (isNodeError(error, "ELOOP") || isNodeError(error, "ENXIO")) {
+      throw new UnsafeDirectoryError(message);
+    }
+    throw error;
+  }
+  try {
+    const openStat = await handle.stat({ bigint: true });
+    if (typeof openStat.isDirectory === "function" && openStat.isDirectory()) {
+      throw createErrnoUnsafeError(`${message}: path is a directory`, "EISDIR");
+    }
+    assertSingleLinkRegularFile(openStat, message);
+    if (!sameFileIdentity(expectedStat, openStat)) {
+      throw new UnsafeDirectoryError(message);
+    }
+    if (openStat.size > BigInt(normalizedMax)) {
+      throw createFileTooLargeError(normalizedMax);
+    }
+    const bytes = await readHandleBounded(handle, normalizedMax, openStat.size);
+    return { bytes, stat: openStat };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
 export async function readSafeRegularFileBytes(
   filePath: string,
   options?: ReadJsonFileOptions,
 ): Promise<SafeReadResult> {
   const maxBytes = normalizeMaxBytes(options?.maxBytes);
+  const message = options?.errorMessage ?? UNSAFE_MEMORY_READ_MESSAGE;
   for (let attempt = 1; ; attempt += 1) {
     const { canonicalDir, leafName } = await resolveSafeParentForOperation(
       filePath,
       {
         rootDir: options?.rootDir,
         createParents: false,
-        message: UNSAFE_MEMORY_READ_MESSAGE,
+        message,
       },
     );
     if (
@@ -439,33 +569,21 @@ export async function readSafeRegularFileBytes(
       leafName === ".." ||
       leafName.includes(":")
     ) {
-      throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+      throw new UnsafeDirectoryError(message);
     }
     const leaf = path.join(canonicalDir, leafName);
     const linkStat = await fs.lstat(leaf, { bigint: true });
     if (linkStat.isSymbolicLink()) {
-      throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+      throw new UnsafeDirectoryError(message);
     }
     if (linkStat.isDirectory()) {
-      throw createErrnoUnsafeError(
-        `${UNSAFE_MEMORY_READ_MESSAGE}: path is a directory`,
-        "EISDIR",
-      );
+      throw createErrnoUnsafeError(`${message}: path is a directory`, "EISDIR");
     }
-    if (!linkStat.isFile()) {
-      throw new UnsafeDirectoryError(
-        `${UNSAFE_MEMORY_READ_MESSAGE}: not a regular file`,
-      );
-    }
-    assertNotHardlinkedRegularFile(linkStat, UNSAFE_MEMORY_READ_MESSAGE);
+    assertSingleLinkRegularFile(linkStat, message);
 
     let canonical: { readonly path: string; readonly stat: BigIntStats };
     try {
-      canonical = await canonicalRealFile(
-        leaf,
-        UNSAFE_MEMORY_READ_MESSAGE,
-        canonicalDir,
-      );
+      canonical = await canonicalRealFile(leaf, message, canonicalDir);
     } catch (error) {
       if (
         error instanceof UnsafeDirectoryError &&
@@ -491,7 +609,7 @@ export async function readSafeRegularFileBytes(
       );
     } catch (error) {
       if (isNodeError(error, "ELOOP") || isNodeError(error, "ENXIO")) {
-        throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+        throw new UnsafeDirectoryError(message);
       }
       throw error;
     }
@@ -499,22 +617,23 @@ export async function readSafeRegularFileBytes(
     let retryAfterClose = false;
     try {
       const openStat = await handle.stat({ bigint: true });
-      if (openStat.isDirectory()) {
+      if (
+        typeof openStat.isDirectory === "function" &&
+        openStat.isDirectory()
+      ) {
         throw createErrnoUnsafeError(
-          `${UNSAFE_MEMORY_READ_MESSAGE}: path is a directory`,
+          `${message}: path is a directory`,
           "EISDIR",
         );
       }
       if (!openStat.isFile()) {
-        throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+        throw new UnsafeDirectoryError(message);
       }
       if (typeof openStat.nlink !== "bigint" || openStat.nlink < 0n) {
-        throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+        throw new UnsafeDirectoryError(message);
       }
       if (openStat.nlink > 1n) {
-        throw new UnsafeDirectoryError(
-          `${UNSAFE_MEMORY_READ_MESSAGE}: hardlinked file`,
-        );
+        throw new UnsafeDirectoryError(`${message}: hardlinked file`);
       }
       if (openStat.nlink === 0n) {
         // Opened regular file was unlinked (e.g. concurrent atomic rename);
@@ -528,7 +647,7 @@ export async function readSafeRegularFileBytes(
           // Probe leaf so concurrent deletion surfaces ENOENT while
           // symlink or hardlink swaps fail closed with UnsafeDirectoryError.
           await fs.lstat(leaf, { bigint: true });
-          throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+          throw new UnsafeDirectoryError(message);
         }
       }
       if (!retryAfterClose && !sameFileIdentity(canonical.stat, openStat)) {
@@ -539,11 +658,7 @@ export async function readSafeRegularFileBytes(
           | { readonly path: string; readonly stat: BigIntStats }
           | undefined;
         try {
-          postCanonical = await canonicalRealFile(
-            leaf,
-            UNSAFE_MEMORY_READ_MESSAGE,
-            canonicalDir,
-          );
+          postCanonical = await canonicalRealFile(leaf, message, canonicalDir);
         } catch (error) {
           if (
             error instanceof UnsafeDirectoryError &&
@@ -557,7 +672,7 @@ export async function readSafeRegularFileBytes(
         }
         if (!retryAfterClose) {
           if (!postCanonical) {
-            throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+            throw new UnsafeDirectoryError(message);
           }
           if (!sameFileIdentity(postCanonical.stat, openStat)) {
             if (
@@ -566,7 +681,7 @@ export async function readSafeRegularFileBytes(
             ) {
               retryAfterClose = true;
             } else {
-              throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+              throw new UnsafeDirectoryError(message);
             }
           }
         }
@@ -576,10 +691,118 @@ export async function readSafeRegularFileBytes(
           throw createFileTooLargeError(maxBytes);
         }
         const bytes = await readHandleBounded(handle, maxBytes, openStat.size);
-        return { canonicalDir, leafName, bytes };
+        return { canonicalDir, leafName, bytes, stat: openStat };
       }
     } finally {
       await handle.close().catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Synchronously validates a path (no ADS, non-symlink, single-link regular file)
+ * without following links. Returns undefined when missing or unsafe.
+ */
+export function lstatSafeSingleLinkFileSync(
+  filePath: string,
+): BigIntStats | undefined {
+  if (filePath.trim() === "" || hasUnsafeAlternateDataStream(filePath)) {
+    return undefined;
+  }
+  const resolved = path.resolve(filePath);
+  if (hasUnsafeAlternateDataStream(resolved)) {
+    return undefined;
+  }
+  try {
+    const stat = lstatSync(resolved, { bigint: true });
+    if (
+      stat.isSymbolicLink() ||
+      !stat.isFile() ||
+      typeof stat.nlink !== "bigint" ||
+      stat.nlink !== 1n
+    ) {
+      return undefined;
+    }
+    try {
+      readlinkSync(resolved);
+      return undefined;
+    } catch (error) {
+      if (!isNonLinkReadlinkError(error)) return undefined;
+    }
+    return stat;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Synchronously opens and reads a bounded single-link regular file, verifying
+ * `isFile()`, `nlink === 1n`, and file identity on the opened descriptor via
+ * bigint `fstatSync` before reading bytes.
+ */
+export function readSafeRegularFileSync(
+  filePath: string,
+  options: { readonly maxBytes: number; readonly allowEmpty?: boolean },
+): { readonly bytes: Buffer; readonly stat: BigIntStats } | undefined {
+  const maxBytes = normalizeMaxBytes(options.maxBytes);
+  const linkStat = lstatSafeSingleLinkFileSync(filePath);
+  if (!linkStat) return undefined;
+  const resolved = path.resolve(filePath);
+  let fd: number;
+  try {
+    fd = openSync(
+      resolved,
+      constants.O_RDONLY |
+        (constants.O_NOFOLLOW ?? 0) |
+        (constants.O_NONBLOCK ?? 0),
+    );
+  } catch {
+    return undefined;
+  }
+  try {
+    const openStat = fstatSync(fd, { bigint: true });
+    if (
+      !openStat.isFile() ||
+      typeof openStat.nlink !== "bigint" ||
+      openStat.nlink !== 1n ||
+      !sameFileIdentity(linkStat, openStat)
+    ) {
+      return undefined;
+    }
+    if (
+      (!options.allowEmpty && openStat.size <= 0n) ||
+      openStat.size > BigInt(maxBytes)
+    ) {
+      return undefined;
+    }
+    const cap = maxBytes + 1;
+    const chunkSize = Math.max(1, Math.min(cap, READ_CHUNK_SIZE));
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    while (totalBytes < cap) {
+      const toRead = Math.min(chunkSize, cap - totalBytes);
+      const buffer = Buffer.allocUnsafe(toRead);
+      const bytesRead = readSync(fd, buffer, 0, toRead, totalBytes);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) return undefined;
+      chunks.push(
+        bytesRead === toRead ? buffer : buffer.subarray(0, bytesRead),
+      );
+    }
+    if (!options.allowEmpty && totalBytes === 0) return undefined;
+    return {
+      bytes:
+        totalBytes === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, totalBytes),
+      stat: openStat,
+    };
+  } catch {
+    return undefined;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close failure on cleanup path.
     }
   }
 }

@@ -1,17 +1,25 @@
-import fs from "node:fs/promises";
 import path from "node:path";
 import { withDirectoryLock } from "./filesystem-lock.js";
 import {
   markMemoryChanged,
+  moveSafeWithinRoot,
   pathExists,
+  readJsonFile,
+  readSafeDirectoryEntries,
+  readSafeTextFile,
+  removeSafeEntryTree,
+  removeSafeRegularFile,
   walkFiles,
   writeAtomicJsonFile,
+  writeAtomicTextFile,
 } from "./fs-utils.js";
 
 /** One-time on-disk conversion before the scheduler or HTTP writers start. */
 export async function migrateMemoryLayout(dataRoot: string): Promise<void> {
   if (!(await pathExists(dataRoot))) return;
-  for (const entry of await fs.readdir(dataRoot, { withFileTypes: true })) {
+  const listing = await readSafeDirectoryEntries(dataRoot, dataRoot);
+  if (!listing) return;
+  for (const entry of listing.entries) {
     if (!entry.isDirectory() || !/^[a-zA-Z0-9_-]{1,64}$/u.test(entry.name))
       continue;
     const workspace = path.join(dataRoot, entry.name);
@@ -30,7 +38,7 @@ export async function migrateMemoryLayout(dataRoot: string): Promise<void> {
     )
       continue;
     await withDirectoryLock(state, async () => {
-      await fs.writeFile(pending, "");
+      await writeAtomicTextFile(pending, "", { rootDir: state });
       for (const [from, to] of [
         ["front", "memory-state/evidence"],
         ["graph/raw", "memory-state/raw"],
@@ -42,14 +50,15 @@ export async function migrateMemoryLayout(dataRoot: string): Promise<void> {
         const source = path.join(memory, from!);
         if (!(await pathExists(source))) continue;
         const dest = path.join(workspace, to!);
-        await fs.mkdir(path.dirname(dest), { recursive: true });
-        await fs.rename(source, dest);
+        await moveSafeWithinRoot(source, dest, workspace, {
+          ignoreMissingSource: true,
+        });
       }
       for await (const file of walkFiles(path.join(state, "raw"))) {
         if (path.basename(file) !== "manifest.json") continue;
-        const source = JSON.parse(await fs.readFile(file, "utf8")) as {
-          anchorPath: string;
-        };
+        const source = await readJsonFile<{ anchorPath: string }>(file, {
+          rootDir: state,
+        });
         if (!source.anchorPath.startsWith("memory/front/")) continue;
         source.anchorPath = source.anchorPath.replace(
           "memory/front/",
@@ -60,10 +69,10 @@ export async function migrateMemoryLayout(dataRoot: string): Promise<void> {
       for await (const file of walkFiles(path.join(memory, "timeline"))) {
         if (!file.endsWith(".md")) continue;
         if (path.basename(file) === "index.md") {
-          await fs.unlink(file);
+          await removeSafeRegularFile(file, { rootDir: memory });
           continue;
         }
-        const original = await fs.readFile(file, "utf8");
+        const original = await readSafeTextFile(file, { rootDir: memory });
         const updated = original
           .replaceAll("](memory://mid/daily_memory/", "](../daily/")
           .replaceAll("](memory://long/user_dynamic/", "](../weekly/")
@@ -73,19 +82,20 @@ export async function migrateMemoryLayout(dataRoot: string): Promise<void> {
             "memory://timeline/weekly/",
           );
         if (updated !== original) {
-          const tmp = file + ".migrating";
-          await fs.writeFile(tmp, updated);
-          await fs.rename(tmp, file);
+          await writeAtomicTextFile(file, updated, { rootDir: memory });
         }
       }
       for (const retired of ["mid", "long", "graph", "updates", "index.md"])
-        await fs.rm(path.join(memory, retired), {
-          recursive: true,
-          force: true,
+        await removeSafeEntryTree(path.join(memory, retired), {
+          rootDir: memory,
+          ignoreMissing: true,
         });
-      await fs.rm(path.join(state, "evidence/index.md"), { force: true });
+      await removeSafeRegularFile(path.join(state, "evidence/index.md"), {
+        rootDir: state,
+        ignoreMissing: true,
+      });
       await markMemoryChanged(dataRoot, entry.name);
-      await fs.unlink(pending);
+      await removeSafeRegularFile(pending, { rootDir: state });
     });
   }
 }
