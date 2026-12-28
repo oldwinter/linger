@@ -73,3 +73,38 @@ func TestVerifyCleanGitWorktreeBlocksRepoLocalFsmonitorRCE(t *testing.T) {
 		t.Fatal("verbose status allowed")
 	}
 }
+
+func TestVerifyCleanGitWorktreeRespectsRepoLocalAutoCRLFAndRejectsDirtyEdits(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	stateDir := t.TempDir()
+	_, cloneDir := createSeededGitWorktrees(t, stateDir)
+
+	// 1. Clean synced clone must be recognized as clean (including under Windows default core.autocrlf=true).
+	cleanWT := cloneDir("wt_clean_crlf")
+	if v := verifyCleanGitWorktree(context.Background(), cleanWT, stateDir); !v.Clean {
+		t.Fatalf("clean synced worktree should be clean, got %+v", v)
+	}
+
+	// 2. Real tracked content edit must still fail closed as dirty_working_tree.
+	if err := os.WriteFile(filepath.Join(cleanWT, "README.md"), []byte("modified content\r\n"), 0o600); err != nil {
+		t.Fatalf("write dirty README: %v", err)
+	}
+	if v := verifyCleanGitWorktree(context.Background(), cleanWT, stateDir); v.Clean || v.Reason != "dirty_working_tree" {
+		t.Fatalf("modified tracked file must fail closed as dirty_working_tree, got %+v", v)
+	}
+
+	// 3. Explicit repo-local core.autocrlf=false must NOT be overridden by host autocrlf.
+	strictWT := cloneDir("wt_local_autocrlf_false")
+	runTestGit(t, strictWT, "config", "--local", "core.autocrlf", "false")
+	runTestGit(t, strictWT, "checkout", "--", "README.md")
+	if err := os.WriteFile(filepath.Join(strictWT, "README.md"), []byte("seed repo\r\n"), 0o600); err != nil {
+		t.Fatalf("write crlf README: %v", err)
+	}
+	if v := verifyCleanGitWorktree(context.Background(), strictWT, stateDir); v.Clean || v.Reason != "dirty_working_tree" {
+		t.Fatalf("repo with explicit local core.autocrlf=false must treat CRLF change as dirty_working_tree, got %+v", v)
+	}
+}

@@ -48,7 +48,12 @@ func setTreeModTime(t *testing.T, root string, ts time.Time) {
 
 func runTestGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	fullArgs := []string{"-C", dir}
+	if runtime.GOOS == "windows" {
+		fullArgs = append(fullArgs, "-c", "core.longpaths=true")
+	}
+	fullArgs = append(fullArgs, args...)
+	cmd := exec.Command("git", fullArgs...)
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME=Linger Test",
@@ -89,7 +94,11 @@ func createSeededGitWorktrees(t *testing.T, parentDir string) (bareOrigin string
 
 	cloneDir = func(name string) string {
 		dst := filepath.Join(parentDir, name)
-		cmd := exec.Command("git", "clone", bareOrigin, dst)
+		cloneArgs := []string{"clone", bareOrigin, dst}
+		if runtime.GOOS == "windows" {
+			cloneArgs = []string{"-c", "core.longpaths=true", "clone", "-c", "core.longpaths=true", bareOrigin, dst}
+		}
+		cmd := exec.Command("git", cloneArgs...)
 		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git clone to %s failed: %v\n%s", dst, err, string(out))
@@ -199,6 +208,7 @@ func TestHistoryReclaimGitWorktreeProtectionAndStaleCaches(t *testing.T) {
 		StateDirectory: stateDir,
 		HomeDirectory:  homeDir,
 		Now:            func() time.Time { return now },
+		ScanTimeout:    30 * time.Second,
 		UnlinkSharedTaskTarget: func(_ context.Context, removedTargetPath string) (UnlinkedSharedTaskLinksResult, error) {
 			unlinkedTargets = append(unlinkedTargets, removedTargetPath)
 			return UnlinkedSharedTaskLinksResult{UnlinkedSymlinks: 1, PrunedRows: 1}, nil

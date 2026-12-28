@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/readonlygit"
@@ -60,7 +61,16 @@ func verifyCleanGitWorktree(ctx context.Context, wtPath string, stateRootPath st
 	}
 
 	// 2. Working tree and index MUST be completely clean (zero staged, unstaged, or untracked files).
-	statusOut, err := runBoundedGit(ctx, cleaned, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none")
+	statusArgs := []string{"status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"}
+	var statusExtra [][2]string
+	if runtime.GOOS == "windows" {
+		if hostAutoCRLF := hostWindowsGitAutoCRLF(); hostAutoCRLF != "" {
+			if unset, ok := repoLocalAutoCRLFUnset(ctx, cleaned); ok && unset {
+				statusExtra = [][2]string{{"core.autocrlf", hostAutoCRLF}}
+			}
+		}
+	}
+	statusOut, err := runBoundedGitWithConfig(ctx, cleaned, statusExtra, statusArgs...)
 	if err != nil {
 		return worktreeCleanVerdict{Clean: false, Reason: "git_status_failed"}
 	}
@@ -288,16 +298,24 @@ var strippedReclaimGitEnvKeys = map[string]struct{}{
 }
 
 func sanitizedReclaimGitEnv() []string {
+	return sanitizedReclaimGitEnvWithConfig(nil)
+}
+
+func sanitizedReclaimGitEnvWithConfig(extra [][2]string) []string {
 	raw := os.Environ()
-	env := make([]string, 0, len(raw)+8)
+	env := make([]string, 0, len(raw)+16)
 	for _, entry := range raw {
 		key, _, _ := strings.Cut(entry, "=")
-		if _, strip := strippedReclaimGitEnvKeys[strings.ToUpper(key)]; strip {
+		upper := strings.ToUpper(key)
+		if _, strip := strippedReclaimGitEnvKeys[upper]; strip {
+			continue
+		}
+		if strings.HasPrefix(upper, "GIT_CONFIG_KEY_") || strings.HasPrefix(upper, "GIT_CONFIG_VALUE_") {
 			continue
 		}
 		env = append(env, entry)
 	}
-	return append(env,
+	env = append(env,
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_OPTIONAL_LOCKS=0",
 		"GIT_PAGER=cat",
@@ -307,16 +325,149 @@ func sanitizedReclaimGitEnv() []string {
 		"GIT_CONFIG_GLOBAL="+os.DevNull,
 		"LC_ALL=C",
 	)
+
+	cfg := make([][2]string, 0, len(extra)+1)
+	if runtime.GOOS == "windows" {
+		hasLongPaths := false
+		for _, pair := range extra {
+			if strings.EqualFold(pair[0], "core.longpaths") {
+				hasLongPaths = true
+				break
+			}
+		}
+		if !hasLongPaths {
+			cfg = append(cfg, [2]string{"core.longpaths", "true"})
+		}
+	}
+	cfg = append(cfg, extra...)
+	if len(cfg) > 0 {
+		env = append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(len(cfg)))
+		for i, pair := range cfg {
+			env = append(env,
+				"GIT_CONFIG_KEY_"+strconv.Itoa(i)+"="+pair[0],
+				"GIT_CONFIG_VALUE_"+strconv.Itoa(i)+"="+pair[1],
+			)
+		}
+	}
+	return env
 }
 
-func runBoundedGit(ctx context.Context, dir string, args ...string) (string, error) {
+var (
+	hostWinAutoCRLFOnce sync.Once
+	hostWinAutoCRLFVal  string
+)
+
+// hostWindowsGitAutoCRLF reads only the host's configured core.autocrlf from
+// global then system gitconfig outside any untrusted worktree (cached once per
+// process) so clean Windows checkouts created under Git for Windows' default
+// core.autocrlf=true are not misclassified as dirty while keeping
+// GIT_CONFIG_NOSYSTEM/GLOBAL isolation.
+func hostWindowsGitAutoCRLF() string {
+	if runtime.GOOS != "windows" {
+		return ""
+	}
+	hostWinAutoCRLFOnce.Do(func() {
+		cmdCtx, cancel := context.WithTimeout(context.Background(), gitInspectTimeout)
+		defer cancel()
+
+		raw := os.Environ()
+		env := make([]string, 0, len(raw)+4)
+		for _, entry := range raw {
+			key, _, _ := strings.Cut(entry, "=")
+			upper := strings.ToUpper(key)
+			switch upper {
+			case "GIT_EXTERNAL_DIFF", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG", "GIT_CONFIG_COUNT",
+				"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+				"GIT_SSH_COMMAND", "GIT_PAGER", "GIT_ASKPASS", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR":
+				continue
+			}
+			if strings.HasPrefix(upper, "GIT_CONFIG_KEY_") || strings.HasPrefix(upper, "GIT_CONFIG_VALUE_") {
+				continue
+			}
+			env = append(env, entry)
+		}
+		env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "GIT_ASKPASS=", "LC_ALL=C")
+
+		for _, scope := range []string{"--global", "--system"} {
+			cmd := exec.CommandContext(cmdCtx, "git",
+				"--no-pager",
+				"-c", "core.fsmonitor=false",
+				"-c", "core.hooksPath="+os.DevNull,
+				"-c", "core.pager=cat",
+				"-c", "diff.external=",
+				"-c", "core.sshCommand=false",
+				"-c", "credential.helper=",
+				"-c", "protocol.ext.allow=never",
+				"config", scope, "--get", "core.autocrlf",
+			)
+			cmd.Dir = os.TempDir()
+			cmd.Env = env
+			var stdout bytes.Buffer
+			cmd.Stdout = &stdout
+			if err := process.Run(cmdCtx, cmd, 500*time.Millisecond); err != nil {
+				continue
+			}
+			val := strings.ToLower(strings.TrimSpace(stdout.String()))
+			switch val {
+			case "true", "input":
+				hostWinAutoCRLFVal = val
+				return
+			case "false":
+				hostWinAutoCRLFVal = ""
+				return
+			}
+		}
+	})
+	return hostWinAutoCRLFVal
+}
+
+// repoLocalAutoCRLFUnset reports whether the repository's own local/worktree
+// git config leaves core.autocrlf unset (git config --get exits 1). It fails
+// closed (ok=false) on any other error so explicit repo-local config or broken
+// repositories are never overridden.
+func repoLocalAutoCRLFUnset(ctx context.Context, dir string) (unset bool, ok bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, gitInspectTimeout)
 	defer cancel()
 
-	env := sanitizedReclaimGitEnv()
+	cmd := exec.CommandContext(cmdCtx, "git",
+		"--no-pager", "--no-optional-locks",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath="+os.DevNull,
+		"-c", "core.pager=cat",
+		"-c", "diff.external=",
+		"-c", "core.sshCommand=false",
+		"-c", "credential.helper=",
+		"-c", "protocol.ext.allow=never",
+		"config", "--includes", "--get", "core.autocrlf",
+	)
+	cmd.Dir = dir
+	cmd.Env = sanitizedReclaimGitEnv()
+	err := process.Run(cmdCtx, cmd, 500*time.Millisecond)
+	if err == nil {
+		return false, true
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return true, true
+	}
+	return false, false
+}
+
+func runBoundedGit(ctx context.Context, dir string, args ...string) (string, error) {
+	return runBoundedGitWithConfig(ctx, dir, nil, args...)
+}
+
+func runBoundedGitWithConfig(ctx context.Context, dir string, extra [][2]string, args ...string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, gitInspectTimeout)
+	defer cancel()
+
+	env := sanitizedReclaimGitEnvWithConfig(extra)
 	fullArgs, err := readonlygit.Args(cmdCtx, dir, env, args)
 	if err != nil {
 		return "", err

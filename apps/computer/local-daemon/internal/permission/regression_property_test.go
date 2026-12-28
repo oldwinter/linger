@@ -128,7 +128,7 @@ func TestPropertyReadOnlySweepProtectedPathDenial(t *testing.T) {
 		"directory", "dir", "directory_path", "search_path", "search_dir",
 		"absolute_path", "root", "cwd", "file", "files", "paths",
 	}
-	workspace := "/tmp/linger-sweep-ws"
+	workspace := t.TempDir()
 
 	rapid.Check(t, func(t *rapid.T) {
 		tool := rapid.SampledFrom(fileTools).Draw(t, "fileTool")
