@@ -215,6 +215,7 @@ type AppStore struct {
 	resumeEpochAtomic           atomic.Uint64
 	suspendApplyMu              sync.Mutex
 	resumeCancel                context.CancelFunc
+	testBeforeResumeLANUpgrade  func(context.Context) func()
 	testBeforeLANRoutePublish   func()
 	testAfterRelayWithdraw      func()
 	biometricLocked             bool
@@ -1298,6 +1299,7 @@ func (s *AppStore) SetSuspended(suspended bool) {
 		needsReconcileLAN := stillActive &&
 			!locked && s.phase != PhaseExpired && s.relayPendingCode == "" &&
 			s.activeRouteTier != "" && s.activeRouteTier != relaytransport.RouteLAN
+		beforeUpgrade := s.testBeforeResumeLANUpgrade
 		connGen := s.connGen
 		s.mu.RUnlock()
 		if needsReconcileLAN {
@@ -1309,6 +1311,10 @@ func (s *AppStore) SetSuspended(suspended bool) {
 			s.onRoomOrgOnlineRecovered()
 			if !locked {
 				go func() {
+					if beforeUpgrade != nil {
+						done := beforeUpgrade(resumeCtx)
+						defer done()
+					}
 					if resumeCtx.Err() != nil {
 						return
 					}

@@ -855,6 +855,9 @@ func windowsDesktopCandidatesFromString(raw string, expandCanonical bool) []*per
 	if trimmed == "" {
 		return nil
 	}
+	if permission.IsGenericWebURI(trimmed) {
+		return windowsExtraCandidatesFromString(trimmed, expandCanonical)
+	}
 	var out []*permission.Desktop
 	base := windowsPathBase(trimmed)
 	aumid := permission.ExtractWindowsShellAppsFolderAUMID(trimmed)
@@ -890,49 +893,7 @@ func windowsDesktopCandidatesFromString(raw string, expandCanonical bool) []*per
 			}
 		}
 	}
-	return out
-}
-
-func windowsDesktopCandidatesFromLaunchArgValues(raw any) []*permission.Desktop {
-	var items []string
-	switch typed := raw.(type) {
-	case []any:
-		for _, entry := range typed {
-			if s, ok := entry.(string); ok {
-				items = append(items, s)
-			}
-		}
-	case []string:
-		items = typed
-	default:
-		return nil
-	}
-	var out []*permission.Desktop
-	for _, item := range items {
-		trimmed := strings.Trim(strings.TrimSpace(item), `"'`)
-		if trimmed == "" {
-			continue
-		}
-		if aumid := permission.ExtractWindowsShellAppsFolderAUMID(trimmed); aumid != "" {
-			out = append(out, &permission.Desktop{
-				AUMID:          aumid,
-				SkipPerAppGate: true,
-			})
-			if spec := resolveCanonicalWindowsAppSpec(aumid); spec != nil {
-				out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
-			}
-			continue
-		}
-		lower := strings.ToLower(trimmed)
-		if scheme, _, hasColon := strings.Cut(lower, ":"); hasColon {
-			switch scheme {
-			case "ms-settings", "calculator", "ms-calculator", "ms-photos":
-				if spec := resolveCanonicalWindowsAppSpec(trimmed); spec != nil {
-					out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
-				}
-			}
-		}
-	}
+	out = append(out, windowsExtraCandidatesFromString(trimmed, expandCanonical)...)
 	return out
 }
 
@@ -1027,7 +988,7 @@ func (op *operation) collectWindowsStepCandidates(tool string, step map[string]a
 	}
 
 	lowerTool := strings.ToLower(strings.TrimSpace(tool))
-	if lowerTool == "launch_app" || lowerTool == "open_application" || lowerTool == "" {
+	if lowerTool == "launch_app" || lowerTool == "open_application" || lowerTool == "open_url" || lowerTool == "" {
 		if selector := windowsLaunchSelector(step); selector != "" {
 			if spec := resolveCanonicalWindowsAppSpec(selector); spec != nil {
 				for _, attempt := range buildWindowsLaunchAttempts(step, spec) {
@@ -1039,10 +1000,10 @@ func (op *operation) collectWindowsStepCandidates(tool string, step map[string]a
 				}
 			}
 		}
-		out = append(out, windowsDesktopCandidatesFromLaunchArgValues(step["urls"])...)
-		out = append(out, windowsDesktopCandidatesFromLaunchArgValues(step["additional_arguments"])...)
+		allLaunchRefs := append(slices.Clone(stringRefs), nameRefs...)
+		out = append(out, windowsDesktopCandidatesFromLaunchPayload(step, allLaunchRefs)...)
 		if agentBrowse {
-			for _, ref := range append(slices.Clone(stringRefs), nameRefs...) {
+			for _, ref := range allLaunchRefs {
 				out = append(out, windowsAgentBrowserDesktopCandidates(ref)...)
 			}
 		}
@@ -1253,21 +1214,12 @@ func (op *operation) resolveWindowsRunScriptTarget(ctx context.Context, payload 
 		first = t
 	}
 	scriptBody := loadScriptBodyForBlockCheck(payload)
-	for _, match := range scriptGetAppLiteral.FindAllStringSubmatch(scriptBody, -1) {
-		if len(match) != 2 {
-			continue
+	for _, cand := range op.resolveWindowsRunScriptBodyCandidates(ctx, scriptBody) {
+		if op.isBlockedDesktopTarget(cand) {
+			return cand
 		}
-		ref := strings.TrimSpace(match[1])
-		if ref == "" {
-			continue
-		}
-		for _, cand := range windowsDesktopCandidatesFromString(ref, true) {
-			if op.isBlockedDesktopTarget(cand) {
-				return cand
-			}
-			if first == nil {
-				first = cand
-			}
+		if first == nil {
+			first = cand
 		}
 	}
 	if first != nil {
@@ -1727,23 +1679,7 @@ func (op *operation) collectLinuxStepCandidates(tool string, step map[string]any
 			}
 		}
 	}
-	if xVals := positiveIntFields(step, "x"); len(xVals) > 0 {
-		if yVals := positiveIntFields(step, "y"); len(yVals) > 0 {
-			if top := linuxTopWindowAtPoint(windows, xVals[0], yVals[0]); top != nil {
-				out = append(out, linuxDesktopFromWindow(*top))
-			}
-			if toXVals := positiveIntFields(step, "to_x"); len(toXVals) > 0 {
-				if toYVals := positiveIntFields(step, "to_y"); len(toYVals) > 0 {
-					if top := linuxTopWindowAtPoint(windows, toXVals[0], toYVals[0]); top != nil {
-						out = append(out, linuxDesktopFromWindow(*top))
-					}
-					if mid := linuxTopWindowAtPoint(windows, (xVals[0]+toXVals[0])/2, (yVals[0]+toYVals[0])/2); mid != nil {
-						out = append(out, linuxDesktopFromWindow(*mid))
-					}
-				}
-			}
-		}
-	}
+	out = append(out, collectLinuxCoordinateCandidates(step, windows)...)
 	return out
 }
 
@@ -1752,6 +1688,16 @@ func (op *operation) resolveLinuxStepTargetForTool(tool string, step map[string]
 		return resolveLinuxActiveDesktop(windows)
 	}
 	cands := op.collectLinuxStepCandidates(tool, step, windows, 0)
+	if linuxToolRequiresActiveDesktopCheck(tool, step) {
+		cands = append(cands, resolveLinuxActiveDesktop(windows))
+		if strings.EqualFold(strings.TrimSpace(tool), "get_window_state") && linuxGetWindowStateRequestsScreen(step) {
+			for _, w := range windows {
+				if w.IsOnScreen || w.Active {
+					cands = append(cands, linuxDesktopFromWindow(w))
+				}
+			}
+		}
+	}
 	for _, cand := range cands {
 		if op.isBlockedDesktopTarget(cand) {
 			return cand
@@ -1764,80 +1710,7 @@ func (op *operation) resolveLinuxStepTargetForTool(tool string, step map[string]
 }
 
 func (op *operation) checkLinuxLeaseTargetBlocked(lease *localLinuxLease, targetPID int, targetWindowID int64, targetApp, targetTitle string) error {
-	store := op.blockedAppsStore()
-	if store == nil || !store.HasRulesOrFailClosed() {
-		return nil
-	}
-	if store.IsFailClosed() {
-		return codedErrorf(
-			permission.CodeCuaAppBlockedByUser,
-			"%s: %w",
-			permission.FormatCuaAppBlockedMessage("", true),
-			errNotSent,
-		)
-	}
-	if trimmed := strings.TrimSpace(targetApp); trimmed != "" {
-		base := windowsPathBase(trimmed)
-		token := firstNonEmptyCuaToken(base, trimmed)
-		if err := op.blockedTargetError(&permission.Desktop{
-			App:            token,
-			ProcessName:    token,
-			WMClass:        token,
-			SkipPerAppGate: true,
-		}); err != nil {
-			return err
-		}
-	}
-	if lease == nil {
-		return nil
-	}
-	windows, err := queryLinuxWindows(lease)
-	if err != nil {
-		return codedErrorf(
-			permission.CodeCuaAppBlockedByUser,
-			"%s: %w",
-			permission.FormatCuaAppBlockedMessage("", true),
-			err,
-		)
-	}
-	if targetWindowID > 0 {
-		for _, w := range windows {
-			if w.WindowID == targetWindowID {
-				if blockErr := op.blockedTargetError(linuxDesktopFromWindow(w)); blockErr != nil {
-					return blockErr
-				}
-			}
-		}
-	}
-	if targetPID > 0 {
-		for _, w := range windows {
-			if w.PID == targetPID {
-				if blockErr := op.blockedTargetError(linuxDesktopFromWindow(w)); blockErr != nil {
-					return blockErr
-				}
-			}
-		}
-	}
-	if targetApp != "" {
-		for _, w := range windows {
-			if matchesLinuxAppName(w.AppName, targetApp) || matchesLinuxAppName(w.Class, targetApp) || matchesLinuxAppName(w.WMClass, targetApp) {
-				if blockErr := op.blockedTargetError(linuxDesktopFromWindow(w)); blockErr != nil {
-					return blockErr
-				}
-			}
-		}
-	}
-	if strings.TrimSpace(targetTitle) != "" {
-		for _, w := range matchLinuxWindowsByTitle(windows, targetTitle) {
-			if blockErr := op.blockedTargetError(linuxDesktopFromWindow(w)); blockErr != nil {
-				return blockErr
-			}
-		}
-	}
-	if targetWindowID == 0 && targetPID == 0 && targetApp == "" && strings.TrimSpace(targetTitle) == "" {
-		return op.blockedTargetError(resolveLinuxActiveDesktop(windows))
-	}
-	return nil
+	return op.checkLinuxLeaseTargetBlockedWithOptions(lease, targetPID, targetWindowID, targetApp, targetTitle, true)
 }
 
 // filterBlockedLinuxWindows strips blocked windows before formatting or

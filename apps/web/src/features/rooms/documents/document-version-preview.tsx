@@ -1049,8 +1049,10 @@ export function DocumentVersionPreview({
         ) : (
           <ArtifactContentRendererLoader
             blob={preview.blob}
+            documentId={document.id}
             documentTitle={documentTitle}
             filename={previewFilename}
+            key={`${document.id}:${preview.version.id ?? versionId ?? ""}`}
             kind={preview.decision.kind}
             mediaType={resolveArtifactPreviewMediaType(
               previewFilename,
@@ -1070,6 +1072,7 @@ export function DocumentVersionPreview({
             sourceSizeBytes={preview.sourceSizeBytes ?? preview.blob?.size}
             readingPosition={preview.readingPosition}
             textContent={preview.textContent}
+            versionId={preview.version.id ?? versionId}
           />
         )}
       </ArtifactReadingViewport>

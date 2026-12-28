@@ -454,6 +454,7 @@ describe("JumpPage", () => {
       /Data & Migration/,
       /Resources & Processes/,
       /Local Mirror & Recovery/,
+      /Moments/,
       /Ideas/,
       /Goals/,
       /ADRs/,
@@ -462,6 +463,57 @@ describe("JumpPage", () => {
       expect(
         within(list).queryByRole("option", { name: engineeringOnly }),
       ).toBeNull();
+    }
+
+    const field = screen.getByRole("combobox", {
+      name: "Where do you want to go?",
+    });
+    for (const query of ["pulse", "moments"]) {
+      fireEvent.change(field, { target: { value: query } });
+      expect(await screen.findByRole("status")).toHaveTextContent(
+        "Nothing matches that.",
+      );
+    }
+  });
+
+  it("preserves Personal Pulse (moments) for pulse/moments searches in Engineering Mode /jump (#2927)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", () => ({
+      items: [],
+    }));
+    const router = createMemoryRouter(
+      [{ element: <JumpPage />, path: "/t/:tenantId/jump" }],
+      { initialEntries: ["/t/tenant-northstar/jump"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext
+            value={
+              { simple: false } as Parameters<
+                typeof InterfaceContext.Provider
+              >[0]["value"]
+            }
+          >
+            <RouterProvider router={router} />
+          </InterfaceContext>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const field = await screen.findByRole("combobox", {
+      name: "Where do you want to go?",
+    });
+    for (const query of ["pulse", "moments"]) {
+      fireEvent.change(field, { target: { value: query } });
+      const list = await screen.findByRole("listbox", { name: "Places" });
+      expect(
+        within(list).getByRole("option", { name: /^Moments/ }),
+      ).toBeVisible();
     }
   });
 });

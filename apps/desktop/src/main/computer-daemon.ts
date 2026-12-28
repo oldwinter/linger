@@ -1333,11 +1333,7 @@ export class ComputerDaemonModule implements Module {
     if (this.#cancelPendingImmediateRestart) {
       this.#cancelPendingImmediateRestart();
     }
-    if (this.#cancelIdleRestart) {
-      this.#cancelIdleRestart();
-      this.#cancelIdleRestart = undefined;
-      this.#restartPending = false;
-    }
+    this.#clearIdleRestart();
     this.#pendingBinaryRotation = true;
     return this.#restart({ propagateError: true, origin: "binary_rotation" });
   }
@@ -2765,11 +2761,7 @@ export class ComputerDaemonModule implements Module {
     if (this.#cancelPendingImmediateRestart) {
       this.#cancelPendingImmediateRestart();
     }
-    if (this.#cancelIdleRestart) {
-      this.#cancelIdleRestart();
-      this.#cancelIdleRestart = undefined;
-      this.#restartPending = false;
-    }
+    this.#clearIdleRestart();
     const child = this.#child;
     if (!child) return;
     this.#send(child, {
@@ -2809,11 +2801,7 @@ export class ComputerDaemonModule implements Module {
     if (this.#cancelPendingImmediateRestart) {
       this.#cancelPendingImmediateRestart();
     }
-    if (this.#cancelIdleRestart) {
-      this.#cancelIdleRestart();
-      this.#cancelIdleRestart = undefined;
-      this.#restartPending = false;
-    }
+    this.#clearIdleRestart();
     const child = this.#child;
     this.#closeActiveProxy();
     if (!child) {
@@ -2866,11 +2854,7 @@ export class ComputerDaemonModule implements Module {
     if (this.#cancelPendingImmediateRestart) {
       this.#cancelPendingImmediateRestart();
     }
-    if (this.#cancelIdleRestart) {
-      this.#cancelIdleRestart();
-      this.#cancelIdleRestart = undefined;
-      this.#restartPending = false;
-    }
+    this.#clearIdleRestart();
     const shutdownReason =
       this.#pendingShutdownReason ??
       (reason === "update" ? DAEMON_HOST_RESTART_SHUTDOWN_REASON : undefined);
@@ -3048,15 +3032,19 @@ export class ComputerDaemonModule implements Module {
     if (this.#cancelPendingImmediateRestart) {
       this.#cancelPendingImmediateRestart();
     }
-    if (this.#cancelIdleRestart) {
-      this.#cancelIdleRestart();
-      this.#cancelIdleRestart = undefined;
-      this.#restartPending = false;
-    }
+    this.#clearIdleRestart();
     this.#pendingShutdownReason = undefined;
     this.#pendingReloadShutdownReason = undefined;
     await this.#terminate({ shutdownReason: reason });
     this.#setState("stopped");
+  }
+
+  #clearIdleRestart(): void {
+    const cancel = this.#cancelIdleRestart;
+    if (!cancel) return;
+    this.#cancelIdleRestart = undefined;
+    this.#restartPending = false;
+    cancel();
   }
 
   // Events that arrive together (enrollment emits computer and grants
@@ -3068,12 +3056,12 @@ export class ComputerDaemonModule implements Module {
       readonly origin?: RestartAttemptOrigin;
     },
   ): void {
-    if (!whenIdle && this.#cancelIdleRestart) {
-      this.#cancelIdleRestart();
-      this.#cancelIdleRestart = undefined;
-      this.#restartPending = false;
+    if (this.#stopping) return;
+    if (!whenIdle) {
+      this.#clearIdleRestart();
     }
-    if (!this.#env || this.#restartPending) return;
+    const ctx = this.#ctx;
+    if (!this.#env || !ctx || this.#restartPending) return;
     this.#restartPending = true;
     const waitForModelInvokes = options?.waitForModelInvokes === true;
     const origin: RestartAttemptOrigin = options?.origin ?? "config_reload";
@@ -3123,22 +3111,26 @@ export class ComputerDaemonModule implements Module {
       };
       return;
     }
+    let cancelled = false;
     const checkIdle = (): void => {
-      if (!isIdle()) return;
+      if (cancelled || !isIdle()) return;
       cancel();
       restart();
     };
-    const offActivity = this.#ctx!.bus.on("runtime.activity", checkIdle);
+    const offActivity = ctx.bus.on("runtime.activity", checkIdle);
     const offModelActivity = waitForModelInvokes
-      ? this.#ctx!.bus.on("runtime.model_activity", checkIdle)
+      ? ctx.bus.on("runtime.model_activity", checkIdle)
       : undefined;
     const cancel = (): void => {
+      if (cancelled) return;
+      cancelled = true;
+      if (this.#cancelIdleRestart === cancel) {
+        this.#cancelIdleRestart = undefined;
+      }
       offActivity();
       offModelActivity?.();
-      this.#cancelIdleRestart = undefined;
     };
     this.#cancelIdleRestart = cancel;
-    this.#unsubscribe.push(cancel);
   }
 
   // Restarts never overlap: the next daemon starts after the previous exited.

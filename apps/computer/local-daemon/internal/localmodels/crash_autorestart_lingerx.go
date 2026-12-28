@@ -1983,6 +1983,44 @@ func (l *Library) retainReservationUntilAsyncSettled(backend LoadableBackend, mo
 	}
 }
 
+type postLoadSnapshotState struct {
+	available bool
+	carried   bool
+	hasRow    bool
+	state     string
+	hasError  bool
+	errCode   string
+	errDetail string
+	shortfall *uint64
+	cause     string
+}
+
+func (l *Library) readPostLoadSnapshotState(modelID string) postLoadSnapshotState {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := postLoadSnapshotState{
+		available: l.current != nil && l.current.Available,
+		carried:   l.carriedRows[modelID],
+	}
+	row := l.rowByIDLocked(modelID)
+	if row == nil {
+		return out
+	}
+	out.hasRow = true
+	out.state = row.State
+	if row.Error != nil {
+		out.hasError = true
+		out.errCode = row.Error.Code
+		out.errDetail = row.Error.Detail
+		if row.Error.ShortfallBytes != nil {
+			v := *row.Error.ShortfallBytes
+			out.shortfall = &v
+		}
+		out.cause = row.Error.Cause
+	}
+	return out
+}
+
 func (l *Library) executeCrashAutoRestartLoad(
 	attemptCtx context.Context,
 	modelID string,
@@ -2088,14 +2126,70 @@ func (l *Library) executeCrashAutoRestartLoad(
 			}
 			return outcome
 		}
-		l.mu.Lock()
-		row := l.rowByIDLocked(modelID)
-		l.mu.Unlock()
-		if row != nil && row.State == "loaded" {
+		postLoad := l.readPostLoadSnapshotState(modelID)
+		if !postLoad.available || postLoad.carried {
+			// LoadModel succeeded, so an unavailable aggregate or peer-carried
+			// row indicates the single post-load Refresh hit a transient read
+			// failure. Retry a small bounded number of fenced Refreshes while
+			// the attempt still owns the reservation so transient blips settle
+			// cleanly without burning an attempt or stranding the library.
+			retryDelays := []time.Duration{
+				50 * time.Millisecond,
+				100 * time.Millisecond,
+				200 * time.Millisecond,
+			}
+			for _, wait := range retryDelays {
+				l.mu.Lock()
+				stillCurrent := fenceLocked()
+				l.mu.Unlock()
+				if !stillCurrent {
+					return cancelled(context.Canceled)
+				}
+				timer := time.NewTimer(wait)
+				select {
+				case <-timer.C:
+				case <-attemptCtx.Done():
+					timer.Stop()
+					return cancelled(attemptCtx.Err())
+				case <-l.ctx.Done():
+					timer.Stop()
+					return cancelled(l.ctx.Err())
+				}
+				l.mu.Lock()
+				stillCurrent = fenceLocked()
+				l.mu.Unlock()
+				if !stillCurrent {
+					return cancelled(context.Canceled)
+				}
+				l.Refresh(attemptCtx)
+				if attemptCtx.Err() != nil {
+					return cancelled(attemptCtx.Err())
+				}
+				postLoad = l.readPostLoadSnapshotState(modelID)
+				if postLoad.available && !postLoad.carried {
+					break
+				}
+			}
+		}
+		if !postLoad.available || postLoad.carried {
+			return crashAttemptOutcome{
+				code:            CodeLoadFailed,
+				detail:          "post-load snapshot unavailable after backend restart",
+				err:             &LocalModelLoadError{Code: CodeLoadFailed, ModelID: modelID},
+				deferUntilFresh: true,
+			}
+		}
+		if postLoad.hasRow && postLoad.state == "loaded" {
 			return crashAttemptOutcome{}
 		}
-		if row != nil && row.State == "failed" && row.Error != nil {
-			return crashAttemptOutcome{code: row.Error.Code, detail: row.Error.Detail, shortfall: row.Error.ShortfallBytes, cause: row.Error.Cause, err: &LocalModelLoadError{Code: row.Error.Code, ModelID: modelID}}
+		if postLoad.hasRow && postLoad.state == "failed" && postLoad.hasError {
+			return crashAttemptOutcome{
+				code:      postLoad.errCode,
+				detail:    postLoad.errDetail,
+				shortfall: postLoad.shortfall,
+				cause:     postLoad.cause,
+				err:       &LocalModelLoadError{Code: postLoad.errCode, ModelID: modelID},
+			}
 		}
 		return crashAttemptOutcome{code: CodeLoadFailed, detail: "model did not reach loaded state after backend restart", err: &LocalModelLoadError{Code: CodeLoadFailed, ModelID: modelID}}
 	}
@@ -2403,13 +2497,13 @@ func (l *Library) checkLoadedModelsHealthForAutoRestart() {
 	}
 	if l.current == nil || !l.current.Available {
 		// Aggregate unavailable (e.g. only managed backend 503ing): keep
-		// sweeping by refreshing while previously desired managed models
-		// exist, so persistent-failure detection keeps progressing instead
-		// of exiting early on every tick.
+		// sweeping by refreshing while desired managed models exist without
+		// an in-flight recovery load, so persistent-failure detection and
+		// recovery observation keep progressing instead of exiting early.
 		hasDesired := false
 		if l.crashRestart != nil {
 			for _, st := range l.crashRestart.models {
-				if st.desiredLoaded && st.everLoaded && st.pending == nil {
+				if st.desiredLoaded && st.everLoaded && (st.pending == nil || !st.pending.inFlight) {
 					hasDesired = true
 					break
 				}

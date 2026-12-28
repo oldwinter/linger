@@ -418,12 +418,22 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
   const scopeSeqRef = useRef(0);
   const refreshSeqRef = useRef(0);
   const markSeenSeqRef = useRef(0);
+  const refreshInFlightRef = useRef(false);
+  const markReadInFlightRef = useRef(false);
+  const feedbackInFlightKeysRef = useRef<Set<string>>(new Set());
   useEffect(() => {
+    const feedbackInFlightKeys = feedbackInFlightKeysRef.current;
     activeScopeRef.current = tenantId;
     scopeSeqRef.current += 1;
+    refreshInFlightRef.current = false;
+    markReadInFlightRef.current = false;
+    feedbackInFlightKeys.clear();
     return () => {
       activeScopeRef.current = "";
       scopeSeqRef.current += 1;
+      refreshInFlightRef.current = false;
+      markReadInFlightRef.current = false;
+      feedbackInFlightKeys.clear();
     };
   }, [tenantId]);
   const todayStr = dayKey(new Date());
@@ -485,19 +495,22 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
     action: PersonalMomentFeedbackAction,
     options?: { promoteToRule?: boolean; ruleText?: string },
   ) {
+    const momentKey = item.key;
+    if (feedbackInFlightKeysRef.current.has(momentKey)) return;
+    feedbackInFlightKeysRef.current.add(momentKey);
     const reqScope = tenantId;
     const scopeSeq = scopeSeqRef.current;
     const isScopeStale = () =>
       activeScopeRef.current !== reqScope || scopeSeqRef.current !== scopeSeq;
     setPendingFeedbackKeys((current) => {
       const next = new Set(current);
-      next.add(item.key);
+      next.add(momentKey);
       return next;
     });
     try {
       const res = await recordFeedback.mutateAsync({
         action,
-        momentKey: item.key,
+        momentKey,
         momentKind: item.kind,
         promoteToRule: options?.promoteToRule,
         ruleText: options?.ruleText,
@@ -522,7 +535,7 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
       }
       setFeedbackNotices((current) => ({
         ...current,
-        [item.key]: {
+        [momentKey]: {
           action,
           canPromoteRule,
           isError: false,
@@ -538,13 +551,14 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
       if (isScopeStale()) return;
       setFeedbackNotices((current) => ({
         ...current,
-        [item.key]: { isError: true, text: t(m.feedbackFailed) },
+        [momentKey]: { isError: true, text: t(m.feedbackFailed) },
       }));
     } finally {
       if (!isScopeStale()) {
+        feedbackInFlightKeysRef.current.delete(momentKey);
         setPendingFeedbackKeys((current) => {
           const next = new Set(current);
-          next.delete(item.key);
+          next.delete(momentKey);
           return next;
         });
       }
@@ -552,6 +566,8 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
   }
 
   async function handleMarkEditionRead() {
+    if (markReadInFlightRef.current) return;
+    markReadInFlightRef.current = true;
     const reqScope = tenantId;
     const scopeSeq = scopeSeqRef.current;
     const reqSeq = ++markSeenSeqRef.current;
@@ -567,10 +583,16 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
       const message = t(m.feedbackFailed);
       setMarkSeenError(message);
       showToast({ message, tone: "danger" });
+    } finally {
+      if (!isStale()) {
+        markReadInFlightRef.current = false;
+      }
     }
   }
 
   async function handleRefreshEdition() {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
     const reqScope = tenantId;
     const scopeSeq = scopeSeqRef.current;
     const reqSeq = ++refreshSeqRef.current;
@@ -591,6 +613,10 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
       const message = t(m.momentsRefreshFailed);
       setRefreshError(message);
       showToast({ message, tone: "danger" });
+    } finally {
+      if (!isStale()) {
+        refreshInFlightRef.current = false;
+      }
     }
   }
 
@@ -702,6 +728,8 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                   onClick={() => {
                     markSeenSeqRef.current += 1;
                     refreshSeqRef.current += 1;
+                    markReadInFlightRef.current = false;
+                    refreshInFlightRef.current = false;
                     setMarkSeenError(null);
                     setRefreshError(null);
                     setSelectedDay((current) => shiftDayKey(current, -1));
@@ -716,6 +744,8 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                     onClick={() => {
                       markSeenSeqRef.current += 1;
                       refreshSeqRef.current += 1;
+                      markReadInFlightRef.current = false;
+                      refreshInFlightRef.current = false;
                       setMarkSeenError(null);
                       setRefreshError(null);
                       setSelectedDay(todayStr);
@@ -732,6 +762,8 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
                   onClick={() => {
                     markSeenSeqRef.current += 1;
                     refreshSeqRef.current += 1;
+                    markReadInFlightRef.current = false;
+                    refreshInFlightRef.current = false;
                     setMarkSeenError(null);
                     setRefreshError(null);
                     setSelectedDay((current) => {

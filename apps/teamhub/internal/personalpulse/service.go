@@ -46,6 +46,14 @@ type Service struct {
 	nowFn           func() time.Time
 	editionLocksMu  sync.Mutex
 	editionLocks    map[string]*editionLockEntry
+
+	synthesisScheduleMu    sync.Mutex
+	synthesisSweepSem      chan struct{}
+	synthesisCursor        *synthesisCursor
+	lastSynthesisSweepStat synthesisSweepStats
+	synthesisPageSize      int
+	synthesisEnqueueBudget int
+	synthesisMaxScanRows   int
 }
 
 // NewService creates a Personal Pulse domain service.
@@ -55,14 +63,15 @@ func NewService(pool *pgxpool.Pool, proactiveBridge ProactiveBridge, memory Memo
 		q = store.New(pool)
 	}
 	return &Service{
-		pool:         pool,
-		queries:      q,
-		proactive:    proactiveBridge,
-		memory:       memory,
-		workItems:    workItems,
-		logger:       logger,
-		nowFn:        func() time.Time { return time.Now().UTC() },
-		editionLocks: make(map[string]*editionLockEntry),
+		pool:              pool,
+		queries:           q,
+		proactive:         proactiveBridge,
+		memory:            memory,
+		workItems:         workItems,
+		logger:            logger,
+		nowFn:             func() time.Time { return time.Now().UTC() },
+		editionLocks:      make(map[string]*editionLockEntry),
+		synthesisSweepSem: make(chan struct{}, 1),
 	}
 }
 

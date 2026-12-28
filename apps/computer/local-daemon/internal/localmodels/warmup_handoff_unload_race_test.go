@@ -7970,6 +7970,19 @@ func TestEngineUpgradeCloseRaceNeverSpawnsChild(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			var (
+				startedChild atomic.Bool
+				childDoneCh  = make(chan (<-chan struct{}), 1)
+			)
+			engineUpgradeChildStartedHooks.Store(lib, func(act Action, done <-chan struct{}) {
+				if act.Model == modelID {
+					startedChild.Store(true)
+					select {
+					case childDoneCh <- done:
+					default:
+					}
+				}
+			})
 			engineUpgradeAfterCmdPrepareHooks.Store(lib, func(act Action) {
 				if act.Model == modelID {
 					triggerOnce.Do(func() { close(closeTrigger) })
@@ -8006,6 +8019,7 @@ func TestEngineUpgradeCloseRaceNeverSpawnsChild(t *testing.T) {
 					triggerOnce.Do(func() { close(closeTrigger) })
 					closeWG.Wait()
 					engineUpgradeAfterCmdPrepareHooks.Delete(lib)
+					engineUpgradeChildStartedHooks.Delete(lib)
 					t.Fatalf("iter %d: AcquireUseChecked failed", iter)
 				}
 				refusal, answered := lib.Act(t.Context(), Action{
@@ -8019,6 +8033,7 @@ func TestEngineUpgradeCloseRaceNeverSpawnsChild(t *testing.T) {
 					triggerOnce.Do(func() { close(closeTrigger) })
 					closeWG.Wait()
 					engineUpgradeAfterCmdPrepareHooks.Delete(lib)
+					engineUpgradeChildStartedHooks.Delete(lib)
 					t.Fatalf("iter %d: Act(deferred) = (%+v, %v), want accepted", iter, refusal, answered)
 				}
 				releaseLease()
@@ -8035,34 +8050,44 @@ func TestEngineUpgradeCloseRaceNeverSpawnsChild(t *testing.T) {
 				cancelAct()
 				actWG.Wait()
 				engineUpgradeAfterCmdPrepareHooks.Delete(lib)
+				engineUpgradeChildStartedHooks.Delete(lib)
 				t.Fatalf("iter %d (forced=%v): concurrent Close() hung", iter, forced)
 			}
 			cancelAct()
 			actWG.Wait()
 			engineUpgradeAfterCmdPrepareHooks.Delete(lib)
+			engineUpgradeChildStartedHooks.Delete(lib)
 
 			if got := teardownCount.Load(); got != 1 {
 				t.Fatalf("iter %d (forced=%v): Close() BeforeModelTeardown count = %d, want 1 (idempotent)", iter, forced, got)
 			}
-			if countSwapCalls(fake, modelID) == 0 && countStageOnlyCalls(fake, modelID) == 0 {
+			if !startedChild.Load() {
+				if swaps, stages := countSwapCalls(fake, modelID), countStageOnlyCalls(fake, modelID); swaps != 0 || stages != 0 {
+					t.Fatalf("iter %d (forced=%v): Close aborted before start, yet saw swap=%d stage=%d calls=%v", iter, forced, swaps, stages, fake.calls())
+				}
 				assertClosedLibraryClean(t, lib, jobDir)
 			} else {
-				lib.mu.Lock()
-				closed := lib.closed
-				pendingCount := len(lib.pendingEngineUpgrades)
-				waiterCount := len(lib.deferredUpgradeWaiters)
-				overlayCount := len(lib.engineUpgrades)
-				jobCount := len(lib.jobs)
-				modelSlotCount := len(lib.activeUpgradeModels)
-				launchSlots := lib.activeUpgradeLaunches
-				preLaunch := lib.activePreLaunch
-				lib.mu.Unlock()
-				if !closed || pendingCount != 0 || waiterCount != 0 || overlayCount != 0 || jobCount != 0 ||
-					modelSlotCount != 0 || launchSlots != 0 || preLaunch != 0 ||
-					lib.HasPendingUnload() || lib.ActiveJobCount() != 0 {
-					t.Fatalf("iter %d (forced=%v): closed library occupancy not clean: closed=%v pending=%d waiters=%d overlays=%d jobs=%d modelSlots=%d launchSlots=%d preLaunch=%d pendingUnload=%v activeJobs=%d",
-						iter, forced, closed, pendingCount, waiterCount, overlayCount, jobCount, modelSlotCount, launchSlots, preLaunch, lib.HasPendingUnload(), lib.ActiveJobCount())
+				// Launch won the race to cmd.Start before Close took l.mu. Wait for the
+				// detached child to exit so Windows releases its stdout/stderr handle and
+				// removeLegacyFiles cleans up the temporary JSONL output file cleanly.
+				select {
+				case childDone := <-childDoneCh:
+					select {
+					case <-childDone:
+					case <-time.After(10 * time.Second):
+						t.Fatalf("iter %d (forced=%v): started upgrade child did not exit", iter, forced)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatalf("iter %d (forced=%v): missing childDone channel for started upgrade child", iter, forced)
 				}
+				if total := countSwapCalls(fake, modelID) + countStageOnlyCalls(fake, modelID); total != 1 {
+					t.Fatalf("iter %d (forced=%v): started upgrade child recorded %d calls, want 1; calls=%v", iter, forced, total, fake.calls())
+				}
+				waitFor(t, "detached child job output cleanup", func() bool {
+					entries, err := os.ReadDir(jobDir)
+					return err == nil && len(entries) == 0
+				})
+				assertClosedLibraryClean(t, lib, jobDir)
 			}
 		}
 	})

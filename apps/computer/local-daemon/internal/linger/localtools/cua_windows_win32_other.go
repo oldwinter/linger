@@ -37,3 +37,7 @@ func windowsIsLingerHostPIDOS(pid int) bool {
 func windowsEnumerateVisibleWindowsOS() ([]windowsWindowIdentity, error) {
 	return nil, nil
 }
+
+func windowsResolveLongPathOS(raw string) string {
+	return ""
+}
