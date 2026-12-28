@@ -381,6 +381,7 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 	expectPathNext := false
 	expectLineRangeNext := false
 	expectExcludePatternNext := false
+	expectNonPathValueNext := false
 	isLineLogSubcmd := inv.Subcommand == "log" || inv.Subcommand == "show"
 
 	for _, arg := range inv.SubArgs {
@@ -405,6 +406,13 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 			}
 			continue
 		}
+		if expectNonPathValueNext {
+			expectNonPathValueNext = false
+			if arg == "" || strings.HasPrefix(arg, "-") {
+				return fmt.Errorf("git flag requires a non-flag argument, got %q", arg)
+			}
+			continue
+		}
 		if !afterDoubleDash && arg == "--" {
 			afterDoubleDash = true
 			continue
@@ -421,6 +429,9 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 					if err := validateGitExcludePattern(eqVal); err != nil {
 						return fmt.Errorf("git exclude pattern %q rejected: %w", arg, err)
 					}
+					continue
+				}
+				if isGitNonPathEqualsValueFlag(inv.Subcommand, name) {
 					continue
 				}
 				if (isGitPathValueFlag(name) && eqVal != "") || looksLikeExternalPath(eqVal) {
@@ -448,12 +459,18 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 				expectPathNext = true
 				continue
 			}
-			if isLineLogSubcmd && strings.HasPrefix(arg, "-L") {
-				if arg == "-L" {
-					expectLineRangeNext = true
-				} else if err := confineGitLineRangeSpec(arg[2:], resolvedRoot, effectiveDir); err != nil {
-					return err
+			if isLineLogSubcmd {
+				if spec, expectNext, ok := extractGitLineRangeShortArg(arg); ok {
+					if expectNext {
+						expectLineRangeNext = true
+					} else if err := confineGitLineRangeSpec(spec, resolvedRoot, effectiveDir); err != nil {
+						return err
+					}
+					continue
 				}
+			}
+			if isGitSeparateNonPathValueFlag(inv.Subcommand, arg) {
+				expectNonPathValueNext = true
 				continue
 			}
 			if !strings.HasPrefix(arg, "--") && len(arg) > 2 && !isGitNonPathShortFlag(inv.Subcommand, arg[1]) {
@@ -462,6 +479,12 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 						return fmt.Errorf("git flag path %q rejected: %w", arg, err)
 					}
 				}
+			}
+			continue
+		}
+		if !afterDoubleDash && inv.Subcommand == "show" && strings.ContainsRune(arg, ':') {
+			if err := confineGitShowObjectSpec(arg, resolvedRoot, effectiveDir); err != nil {
+				return err
 			}
 			continue
 		}
@@ -480,7 +503,7 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 			return err
 		}
 	}
-	if expectPathNext || expectLineRangeNext || expectExcludePatternNext {
+	if expectPathNext || expectLineRangeNext || expectExcludePatternNext || expectNonPathValueNext {
 		return errors.New("git flag requires an argument")
 	}
 	return nil
@@ -522,10 +545,9 @@ func isGitNonPathShortFlag(subcommand string, ch byte) bool {
 }
 
 func confineGitLineRangeSpec(spec, resolvedRoot, effectiveDir string) error {
-	rest := strings.TrimPrefix(spec, ":")
-	_, filePart, ok := strings.Cut(rest, ":")
-	if !ok || filePart == "" {
-		return fmt.Errorf("git -L spec %q is invalid", spec)
+	filePart, err := extractGitLineRangeFile(spec)
+	if err != nil {
+		return err
 	}
 	if _, err := ConfinePath(resolvedRoot, filePart); err != nil {
 		return fmt.Errorf("git -L path %q rejected: %w", spec, err)
