@@ -51,7 +51,8 @@ var (
 )
 
 func hasParentTraversalSegment(path string) bool {
-	for _, seg := range strings.FieldsFunc(path, func(r rune) bool {
+	trimmed := strings.TrimPrefix(path, filepath.VolumeName(path))
+	for _, seg := range strings.FieldsFunc(trimmed, func(r rune) bool {
 		return r == '\\' || r == '/'
 	}) {
 		if seg == ".." {
@@ -73,15 +74,14 @@ func win32LocalRenamePath(path string) (string, string, error) {
 	if strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, `//`) {
 		return "", "", errors.New("private state requires a local filesystem path")
 	}
-	ext, err := win32LocalExtendedPath(path)
-	if err != nil {
-		return "", "", err
-	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", "", err
 	}
-	return abs, ext, nil
+	if strings.HasPrefix(abs, `\\`) || hasUnsafeStreamSeparator(abs) {
+		return "", "", errors.New("private state requires a local filesystem path")
+	}
+	return abs, win32ExtendedPath(abs), nil
 }
 
 func moveFileExReplace(srcPath, dstPath string) error {
@@ -171,7 +171,7 @@ func replaceFilePOSIX(source, destination string) error {
 	}
 	defer releaseDstParents()
 
-	if !strings.EqualFold(filepath.Dir(srcAbs), filepath.Dir(dstAbs)) {
+	if filepath.Dir(srcAbs) != filepath.Dir(dstAbs) {
 		releaseSrcParents, err := pinParents(srcAbs)
 		if err != nil {
 			return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}

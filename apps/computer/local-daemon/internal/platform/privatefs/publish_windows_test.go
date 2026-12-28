@@ -126,6 +126,8 @@ func TestWindowsReplaceFileRejectsUnsafePaths(t *testing.T) {
 		{"backslash_traversal", filepath.Join(root, "sub") + `\..\valid.json`},
 		{"forward_slash_traversal", filepath.Join(root, "sub") + `/../valid.json`},
 		{"relative_traversal", `..\escape.json`},
+		{"drive_relative_traversal", `C:..\evil.txt`},
+		{"drive_relative_forward_traversal", `C:../evil.txt`},
 		{"ads_named_stream", validDst + ":hidden"},
 		{"ads_data_stream", validDst + "::$DATA"},
 		{"empty", ""},
@@ -354,10 +356,13 @@ func TestWindowsPinnedHandleAccessFallbacks(t *testing.T) {
 
 	// 1. Traverse-only ancestor (denies FILE_LIST_DIRECTORY, grants
 	// FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC |
-	// SYNCHRONIZE = 0x1600A0): pinParents falls back to FILE_TRAVERSE and still
-	// engages IoCheckShareAccess to block renaming the ancestor.
+	// SYNCHRONIZE = 0x1600A0): direct FILE_LIST_DIRECTORY open fails with
+	// ERROR_ACCESS_DENIED, pinParents falls back to FILE_TRAVERSE and still
+	// engages IoCheckShareAccess to block renaming the ancestor, and releasing
+	// the pin lets rename succeed under the exact same permissions.
 	root := t.TempDir()
 	traverseOnly := filepath.Join(root, "traverse-only")
+	traverseMoved := traverseOnly + ".moved"
 	childDir := filepath.Join(traverseOnly, "private")
 	secret := filepath.Join(childDir, "secret.json")
 	if err := EnsureDir(traverseOnly); err != nil {
@@ -366,25 +371,57 @@ func TestWindowsPinnedHandleAccessFallbacks(t *testing.T) {
 	if err := WriteFile(secret, []byte("ok"), true); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { restoreFull(traverseOnly, true) })
+	t.Cleanup(func() {
+		restoreFull(traverseOnly, true)
+		restoreFull(traverseMoved, true)
+	})
 	setSDDLForTest(t, traverseOnly, "D:P(A;;0x1600A0;;;"+user+")(A;;FA;;;SY)", true)
+
+	const openFlags = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OPEN_REPARSE_POINT
+	traversePtr, err := windows.UTF16PtrFromString(win32ExtendedPath(traverseOnly))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, openErr := windows.CreateFile(traversePtr, windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES, shareReadWrite, nil, windows.OPEN_EXISTING, openFlags, 0); openErr == nil {
+		_ = windows.CloseHandle(h)
+		t.Fatal("expected FILE_LIST_DIRECTORY on traverse-only ancestor to fail with ERROR_ACCESS_DENIED")
+	} else if !errors.Is(openErr, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("FILE_LIST_DIRECTORY on traverse-only ancestor = %v, want ERROR_ACCESS_DENIED", openErr)
+	}
 
 	release, err := pinParents(secret)
 	if err != nil {
 		t.Fatalf("pinParents under traverse-only ancestor failed: %v", err)
 	}
-	if err := os.Rename(traverseOnly, traverseOnly+".moved"); err == nil {
+	if err := os.Rename(traverseOnly, traverseMoved); err == nil {
 		release()
 		t.Fatal("traverse-only pinned ancestor directory was renamed")
 	}
 	release()
-	if got, err := ReadFile(secret, 0); err != nil || string(got) != "ok" {
-		t.Fatalf("ReadFile under traverse-only ancestor = (%q, %v), want (\"ok\", nil)", got, err)
+
+	directPin, err := createPinnedHandle(traversePtr, windows.FILE_READ_ATTRIBUTES, shareReadWrite, windows.OPEN_EXISTING, nil, openFlags)
+	if err != nil {
+		t.Fatalf("createPinnedHandle(traverse-only): %v", err)
+	}
+	if err := os.Rename(traverseOnly, traverseMoved); err == nil {
+		_ = windows.CloseHandle(directPin)
+		t.Fatal("directly pinned traverse-only directory was renamed")
+	}
+	if err := windows.CloseHandle(directPin); err != nil {
+		t.Fatalf("close directPin: %v", err)
+	}
+	if err := os.Rename(traverseOnly, traverseMoved); err != nil {
+		t.Fatalf("os.Rename after releasing traverse-only pin failed: %v", err)
+	}
+	if got, err := ReadFile(filepath.Join(traverseMoved, "private", "secret.json"), 0); err != nil || string(got) != "ok" {
+		t.Fatalf("ReadFile under moved traverse-only ancestor = (%q, %v), want (\"ok\", nil)", got, err)
 	}
 
 	// 2. File whose broken DACL strips owner FILE_READ_DATA and FILE_EXECUTE
 	// (leaving FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE =
-	// 0x160080): ProtectFile falls back to the caller-requested rights and
+	// 0x160080 for owner and FILE_READ_ATTRIBUTES = 0x80 for AU): both
+	// FILE_READ_DATA and FILE_EXECUTE opens return ERROR_ACCESS_DENIED,
+	// createPinnedHandle succeeds via the metadata fallback, and ProtectFile
 	// repairs the DACL to owner-only FullControl.
 	brokenDir := filepath.Join(root, "broken-file-dir")
 	if err := EnsureDir(brokenDir); err != nil {
@@ -395,7 +432,34 @@ func TestWindowsPinnedHandleAccessFallbacks(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { restoreFull(brokenFile, false) })
-	setSDDLForTest(t, brokenFile, "D:P(A;;0x160080;;;"+user+")(A;;FA;;;SY)(A;;FR;;;AU)", true)
+	setSDDLForTest(t, brokenFile, "D:P(A;;0x160080;;;"+user+")(A;;FA;;;SY)(A;;0x80;;;AU)", true)
+
+	brokenPtr, err := windows.UTF16PtrFromString(win32ExtendedPath(brokenFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const protectMetaAccess = windows.FILE_READ_ATTRIBUTES | windows.WRITE_DAC | windows.READ_CONTROL
+	for _, tc := range []struct {
+		name  string
+		extra uint32
+	}{
+		{"FILE_READ_DATA", windows.FILE_READ_DATA},
+		{"FILE_EXECUTE", windows.FILE_EXECUTE},
+	} {
+		if h, openErr := windows.CreateFile(brokenPtr, protectMetaAccess|tc.extra, shareReadWrite, nil, windows.OPEN_EXISTING, openFlags, 0); openErr == nil {
+			_ = windows.CloseHandle(h)
+			t.Fatalf("expected %s open on broken DACL file to fail with ERROR_ACCESS_DENIED", tc.name)
+		} else if !errors.Is(openErr, windows.ERROR_ACCESS_DENIED) {
+			t.Fatalf("%s open on broken DACL file = %v, want ERROR_ACCESS_DENIED", tc.name, openErr)
+		}
+	}
+	metaHandle, err := createPinnedHandle(brokenPtr, protectMetaAccess, shareReadWrite, windows.OPEN_EXISTING, nil, openFlags)
+	if err != nil {
+		t.Fatalf("createPinnedHandle metadata fallback failed: %v", err)
+	}
+	if err := windows.CloseHandle(metaHandle); err != nil {
+		t.Fatalf("close metaHandle: %v", err)
+	}
 
 	if err := ProtectFile(brokenFile); err != nil {
 		t.Fatalf("ProtectFile failed to repair file without owner FILE_READ_DATA: %v", err)
@@ -663,6 +727,13 @@ func TestWindowsConcurrentOpenReadAndWriteFileAtomicStress(t *testing.T) {
 		writerCount    = 4
 		writesPerGroup = 30
 	)
+	validPayloads := make(map[string]struct{}, 1+writerCount*writesPerGroup)
+	validPayloads["payload-init"] = struct{}{}
+	for w := 0; w < writerCount; w++ {
+		for i := 0; i < writesPerGroup; i++ {
+			validPayloads[fmt.Sprintf("payload-%d-%d", w, i)] = struct{}{}
+		}
+	}
 	stopReaders := make(chan struct{})
 	errCh := make(chan error, readerCount+writerCount)
 	var (
@@ -687,8 +758,8 @@ func TestWindowsConcurrentOpenReadAndWriteFileAtomicStress(t *testing.T) {
 						errCh <- fmt.Errorf("reader-%d ReadFile failed: %w", id, err)
 						return
 					}
-					if !strings.HasPrefix(string(data), "payload-") {
-						errCh <- fmt.Errorf("reader-%d saw torn payload %q", id, string(data))
+					if _, ok := validPayloads[string(data)]; !ok {
+						errCh <- fmt.Errorf("reader-%d saw unexpected payload %q", id, string(data))
 						return
 					}
 				case 1:
@@ -703,8 +774,8 @@ func TestWindowsConcurrentOpenReadAndWriteFileAtomicStress(t *testing.T) {
 						errCh <- fmt.Errorf("reader-%d io.ReadAll failed: %w", id, readErr)
 						return
 					}
-					if !strings.HasPrefix(string(data), "payload-") {
-						errCh <- fmt.Errorf("reader-%d OpenRead saw torn payload %q", id, string(data))
+					if _, ok := validPayloads[string(data)]; !ok {
+						errCh <- fmt.Errorf("reader-%d OpenRead saw unexpected payload %q", id, string(data))
 						return
 					}
 				default:
@@ -743,7 +814,10 @@ func TestWindowsConcurrentOpenReadAndWriteFileAtomicStress(t *testing.T) {
 		t.Fatalf("final CheckPath: %v", err)
 	}
 	finalData, err := ReadFile(path, 4096)
-	if err != nil || !strings.HasPrefix(string(finalData), "payload-") {
-		t.Fatalf("final ReadFile = (%q, %v), want valid payload", string(finalData), err)
+	if err != nil {
+		t.Fatalf("final ReadFile failed: %v", err)
+	}
+	if _, ok := validPayloads[string(finalData)]; !ok || string(finalData) == "payload-init" {
+		t.Fatalf("final ReadFile = %q, want one of the written payloads", string(finalData))
 	}
 }
