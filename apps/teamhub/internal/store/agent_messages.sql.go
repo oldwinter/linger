@@ -76,22 +76,7 @@ WITH actor_memberships AS MATERIALIZED (
      AND room.tenant_id = $1::text
     WHERE room.deleted_at IS NULL
       AND room.deletion_started_at IS NULL
-      AND NOT EXISTS (
-          SELECT 1
-          FROM room_member_states state
-          JOIN active_room_members pm
-            ON pm.room_id = state.room_id
-           AND pm.actor_id = state.actor_id
-           AND pm.membership_epoch_id = state.participation_epoch_id
-          WHERE state.room_id = CASE
-                WHEN room.parent_room_id IS NOT NULL
-                 AND EXISTS (SELECT 1 FROM rooms p WHERE p.id = room.parent_room_id AND p.deleted_at IS NULL)
-                THEN room.parent_room_id
-                ELSE room.id
-              END
-            AND state.actor_id = $2::text
-            AND state.left_at IS NOT NULL
-      )
+      AND room_actor_participating(room.id, $2::text)
     UNION
     SELECT assignment.work_item_id
     FROM work_item_assignments assignment
@@ -208,7 +193,7 @@ WITH actor_memberships AS MATERIALIZED (
     WHERE callback.tenant_id = $1::text
       AND callback.coordinator_actor_id = $2::text
 )
-SELECT inbox_id::text AS inbox_id, kind, name
+SELECT DISTINCT inbox_id::text AS inbox_id, kind, name
 FROM authorized_inboxes
 ORDER BY inbox_id
 `
@@ -472,15 +457,22 @@ func (q *Queries) ReadAgentHistoryMessages(ctx context.Context, arg ReadAgentHis
 }
 
 const readUnscopedAgentHistoryMessages = `-- name: ReadUnscopedAgentHistoryMessages :many
-WITH direct_ids AS MATERIALIZED (
-    SELECT $2::text AS id
-    WHERE $2::text <> ''
-      AND (cardinality($3::text[]) = 0 OR $2::text = ANY($3::text[]))
+WITH unscoped_memberships AS MATERIALIZED (
+    SELECT membership.room_id, membership.membership_epoch_id
+    FROM active_room_members membership
+    WHERE membership.tenant_id = $1::text
+      AND membership.actor_id = $2::text
+      AND $3::text = ''
+      AND cardinality($4::text[]) = 0
+), direct_ids AS MATERIALIZED (
+    SELECT $3::text AS id
+    WHERE $3::text <> ''
+      AND (cardinality($4::text[]) = 0 OR $3::text = ANY($4::text[]))
     UNION ALL
     SELECT DISTINCT selected.id
-    FROM unnest($3::text[]) AS selected(id)
-    WHERE $2::text = ''
-      AND cardinality($3::text[]) > 0
+    FROM unnest($4::text[]) AS selected(id)
+    WHERE $3::text = ''
+      AND cardinality($4::text[]) > 0
 ), direct_room_candidates AS (
     SELECT m.id AS message_id,
            CASE
@@ -498,8 +490,8 @@ WITH direct_ids AS MATERIALIZED (
         WHERE m.id = req.id
           AND m.tenant_id = $1::text
           AND m.message_kind IN ('conversation', 'agent_runtime', 'task_terminal_notice')
-          AND ($4::text = '' OR strpos(lower(m.body), lower($4::text)) > 0)
-          AND ($5::text = '' OR (m.created_at, m.id) < ($6::timestamptz, $5::text))
+          AND ($5::text = '' OR strpos(lower(m.body), lower($5::text)) > 0)
+          AND ($6::text = '' OR (m.created_at, m.id) < ($7::timestamptz, $6::text))
         LIMIT 1
     ) m
     JOIN room_events ev
@@ -524,7 +516,7 @@ WITH direct_ids AS MATERIALIZED (
           AND link.link_type = 'work'
         LIMIT 1
     ) wl ON true
-    WHERE ($2::text <> '' OR cardinality($3::text[]) > 0)
+    WHERE ($3::text <> '' OR cardinality($4::text[]) > 0)
 ), direct_room_authorized AS (
     SELECT cand.message_id, cand.inbox_id, cand.source_room_id, cand.source_sequence, cand.created_at
     FROM direct_room_candidates cand
@@ -538,12 +530,15 @@ WITH direct_ids AS MATERIALIZED (
             LEFT JOIN room_member_states st
               ON st.room_id = mem.room_id
              AND st.actor_id = mem.actor_id
-             AND st.participation_epoch_id = mem.membership_epoch_id
              AND st.left_at IS NOT NULL
             WHERE mem.room_id = r.id
               AND mem.tenant_id = $1::text
-              AND mem.actor_id = $7::text
-              AND cand.source_sequence <= COALESCE(st.left_room_seq, 9223372036854775807)
+              AND mem.actor_id = $2::text
+              AND cand.source_sequence <= CASE
+                  WHEN st.left_at IS NOT NULL
+                  THEN actor_inbox_visible_through($1::text, $2::text, cand.inbox_id)
+                  ELSE 9223372036854775807::bigint
+                END
         ))
         OR (left(cand.inbox_id, 7) = 'thread:' AND EXISTS (
             SELECT 1
@@ -551,16 +546,14 @@ WITH direct_ids AS MATERIALIZED (
             JOIN active_room_members mem
               ON mem.room_id = parent.id
              AND mem.tenant_id = $1::text
-             AND mem.actor_id = $7::text
+             AND mem.actor_id = $2::text
             LEFT JOIN room_member_states parent_st
               ON parent_st.room_id = parent.id
              AND parent_st.actor_id = mem.actor_id
-             AND parent_st.participation_epoch_id = mem.membership_epoch_id
              AND parent_st.left_at IS NOT NULL
             LEFT JOIN room_member_states thread_st
               ON thread_st.room_id = r.id
              AND thread_st.actor_id = mem.actor_id
-             AND thread_st.participation_epoch_id = mem.membership_epoch_id
              AND thread_st.left_at IS NOT NULL
             WHERE parent.id = CASE
                   WHEN EXISTS (SELECT 1 FROM rooms p WHERE p.id = r.parent_room_id AND p.deleted_at IS NULL)
@@ -571,8 +564,9 @@ WITH direct_ids AS MATERIALIZED (
               AND parent.deleted_at IS NULL
               AND parent.deletion_started_at IS NULL
               AND cand.source_sequence <= CASE
-                  WHEN parent_st.left_at IS NOT NULL THEN COALESCE(thread_st.left_room_seq, 0)
-                  ELSE 9223372036854775807
+                  WHEN parent_st.left_at IS NOT NULL OR thread_st.left_at IS NOT NULL
+                  THEN actor_inbox_visible_through($1::text, $2::text, cand.inbox_id)
+                  ELSE 9223372036854775807::bigint
                 END
         ))
         OR (left(cand.inbox_id, 5) = 'task:' AND EXISTS (
@@ -586,41 +580,26 @@ WITH direct_ids AS MATERIALIZED (
               AND item.tenant_id = $1::text
               AND item.kind = 'task'
               AND (
-                  gen.coordinator_actor_id = $7::text
+                  gen.coordinator_actor_id = $2::text
                   OR EXISTS (
                       SELECT 1
                       FROM active_room_members mem
                       WHERE mem.room_id = r.id
-                        AND mem.actor_id = $7::text
-                        AND NOT EXISTS (
-                            SELECT 1
-                            FROM room_member_states st
-                            JOIN active_room_members pm
-                              ON pm.room_id = st.room_id
-                             AND pm.actor_id = st.actor_id
-                             AND pm.membership_epoch_id = st.participation_epoch_id
-                            WHERE st.room_id = CASE
-                                  WHEN r.parent_room_id IS NOT NULL
-                                   AND EXISTS (SELECT 1 FROM rooms p WHERE p.id = r.parent_room_id AND p.deleted_at IS NULL)
-                                  THEN r.parent_room_id
-                                  ELSE r.id
-                                END
-                              AND st.actor_id = $7::text
-                              AND st.left_at IS NOT NULL
-                        )
+                        AND mem.actor_id = $2::text
+                        AND room_actor_participating(r.id, $2::text)
                   )
                   OR EXISTS (
                       SELECT 1 FROM work_item_assignments a
                       WHERE a.work_item_id = item.id
                         AND a.tenant_id = $1::text
-                        AND a.actor_id = $7::text
+                        AND a.actor_id = $2::text
                   )
                   OR EXISTS (
                       SELECT 1 FROM task_execution_participants p
                       WHERE p.task_id = item.id
                         AND p.tenant_id = $1::text
                         AND p.generation = item.task_execution_generation
-                        AND p.actor_id = $7::text
+                        AND p.actor_id = $2::text
                   )
               )
         ))
@@ -635,12 +614,12 @@ WITH direct_ids AS MATERIALIZED (
         FROM task_meta_messages m
         WHERE m.id = req.id
           AND m.tenant_id = $1::text
-          AND ($4::text = '' OR strpos(lower(m.body), lower($4::text)) > 0)
-          AND ($5::text = '' OR (m.created_at, m.id) < ($6::timestamptz, $5::text))
+          AND ($5::text = '' OR strpos(lower(m.body), lower($5::text)) > 0)
+          AND ($6::text = '' OR (m.created_at, m.id) < ($7::timestamptz, $6::text))
         LIMIT 1
     ) m
     JOIN actors caller
-      ON caller.id = $7::text
+      ON caller.id = $2::text
      AND caller.tenant_id = $1::text
      AND caller.kind = 'agent'
     JOIN task_meta_inboxes inbox
@@ -660,8 +639,8 @@ WITH direct_ids AS MATERIALIZED (
      AND part.tenant_id = item.tenant_id
      AND part.generation = item.task_execution_generation
      AND part.actor_id = inbox.agent_actor_id
-    WHERE ($2::text <> '' OR cardinality($3::text[]) > 0)
-      AND (inbox.agent_actor_id = $7::text OR gen.coordinator_actor_id = $7::text)
+    WHERE ($3::text <> '' OR cardinality($4::text[]) > 0)
+      AND (inbox.agent_actor_id = $2::text OR gen.coordinator_actor_id = $2::text)
 ), direct_taskmeta_authorized AS (
     SELECT m.id AS message_id,
            'taskmeta:' || m.task_id AS inbox_id,
@@ -672,15 +651,15 @@ WITH direct_ids AS MATERIALIZED (
         FROM task_meta_callback_messages m
         WHERE m.id = req.id
           AND m.tenant_id = $1::text
-          AND ($4::text = '' OR strpos(lower(m.body), lower($4::text)) > 0)
-          AND ($5::text = '' OR (m.created_at, m.id) < ($6::timestamptz, $5::text))
+          AND ($5::text = '' OR strpos(lower(m.body), lower($5::text)) > 0)
+          AND ($6::text = '' OR (m.created_at, m.id) < ($7::timestamptz, $6::text))
         LIMIT 1
     ) m
     JOIN task_meta_callbacks cb
       ON cb.task_id = m.task_id
      AND cb.tenant_id = m.tenant_id
      AND cb.generation = m.generation
-     AND cb.coordinator_actor_id = $7::text
+     AND cb.coordinator_actor_id = $2::text
     JOIN work_items item
       ON item.id = cb.task_id
      AND item.tenant_id = cb.tenant_id
@@ -692,14 +671,7 @@ WITH direct_ids AS MATERIALIZED (
      AND gen.generation = item.task_execution_generation
      AND gen.coordinator_actor_id = cb.coordinator_actor_id
      AND gen.coordinator_context_key = cb.coordinator_context_key
-    WHERE ($2::text <> '' OR cardinality($3::text[]) > 0)
-), unscoped_memberships AS MATERIALIZED (
-    SELECT membership.room_id, membership.membership_epoch_id
-    FROM active_room_members membership
-    WHERE $2::text = ''
-      AND cardinality($3::text[]) = 0
-      AND membership.tenant_id = $1::text
-      AND membership.actor_id = $7::text
+    WHERE ($3::text <> '' OR cardinality($4::text[]) > 0)
 ), unscoped_task_ids AS (
     SELECT link.work_item_id
     FROM unscoped_memberships membership
@@ -712,29 +684,14 @@ WITH direct_ids AS MATERIALIZED (
      AND room.tenant_id = $1::text
     WHERE room.deleted_at IS NULL
       AND room.deletion_started_at IS NULL
-      AND NOT EXISTS (
-          SELECT 1
-          FROM room_member_states st
-          JOIN active_room_members pm
-            ON pm.room_id = st.room_id
-           AND pm.actor_id = st.actor_id
-           AND pm.membership_epoch_id = st.participation_epoch_id
-          WHERE st.room_id = CASE
-                WHEN room.parent_room_id IS NOT NULL
-                 AND EXISTS (SELECT 1 FROM rooms p WHERE p.id = room.parent_room_id AND p.deleted_at IS NULL)
-                THEN room.parent_room_id
-                ELSE room.id
-              END
-            AND st.actor_id = $7::text
-            AND st.left_at IS NOT NULL
-      )
+      AND room_actor_participating(room.id, $2::text)
     UNION
     SELECT assignment.work_item_id
     FROM work_item_assignments assignment
-    WHERE $2::text = ''
-      AND cardinality($3::text[]) = 0
+    WHERE $3::text = ''
+      AND cardinality($4::text[]) = 0
       AND assignment.tenant_id = $1::text
-      AND assignment.actor_id = $7::text
+      AND assignment.actor_id = $2::text
     UNION
     SELECT gen.task_id
     FROM task_execution_generations gen
@@ -742,10 +699,10 @@ WITH direct_ids AS MATERIALIZED (
       ON item.id = gen.task_id
      AND item.tenant_id = gen.tenant_id
      AND item.task_execution_generation = gen.generation
-    WHERE $2::text = ''
-      AND cardinality($3::text[]) = 0
+    WHERE $3::text = ''
+      AND cardinality($4::text[]) = 0
       AND gen.tenant_id = $1::text
-      AND gen.coordinator_actor_id = $7::text
+      AND gen.coordinator_actor_id = $2::text
     UNION
     SELECT part.task_id
     FROM task_execution_participants part
@@ -753,16 +710,21 @@ WITH direct_ids AS MATERIALIZED (
       ON item.id = part.task_id
      AND item.tenant_id = part.tenant_id
      AND item.task_execution_generation = part.generation
-    WHERE $2::text = ''
-      AND cardinality($3::text[]) = 0
+    WHERE $3::text = ''
+      AND cardinality($4::text[]) = 0
       AND part.tenant_id = $1::text
-      AND part.actor_id = $7::text
+      AND part.actor_id = $2::text
 ), unscoped_room_scopes AS MATERIALIZED (
     -- Each Room maps to one canonical Inbox in agent_history_messages:
-    -- thread -> task work room -> plain room. Authorize under that canonical kind.
+    -- thread -> task work room -> plain room. Delegate any leave-state cutoff
+    -- directly to actor_inbox_visible_through while keeping active scopes fast.
     SELECT room.id AS room_id,
            'room:' || room.id AS inbox_id,
-           COALESCE(st.left_room_seq, 9223372036854775807::bigint) AS visible_through
+           CASE
+               WHEN st.left_at IS NOT NULL
+               THEN actor_inbox_visible_through($1::text, $2::text, 'room:' || room.id)
+               ELSE 9223372036854775807::bigint
+           END AS visible_through
     FROM unscoped_memberships mem
     JOIN rooms room
       ON room.id = mem.room_id
@@ -772,8 +734,7 @@ WITH direct_ids AS MATERIALIZED (
      AND room.deletion_started_at IS NULL
     LEFT JOIN room_member_states st
       ON st.room_id = room.id
-     AND st.actor_id = $7::text
-     AND st.participation_epoch_id = mem.membership_epoch_id
+     AND st.actor_id = $2::text
      AND st.left_at IS NOT NULL
     WHERE NOT EXISTS (
         SELECT 1
@@ -790,7 +751,8 @@ WITH direct_ids AS MATERIALIZED (
     SELECT thread.id AS room_id,
            'thread:' || thread.id AS inbox_id,
            CASE
-               WHEN parent_st.left_at IS NOT NULL THEN COALESCE(thread_st.left_room_seq, 0::bigint)
+               WHEN parent_st.left_at IS NOT NULL OR thread_st.left_at IS NOT NULL
+               THEN actor_inbox_visible_through($1::text, $2::text, 'thread:' || thread.id)
                ELSE 9223372036854775807::bigint
            END AS visible_through
     FROM unscoped_memberships mem
@@ -806,18 +768,20 @@ WITH direct_ids AS MATERIALIZED (
      AND thread.deletion_started_at IS NULL
     LEFT JOIN room_member_states parent_st
       ON parent_st.room_id = parent.id
-     AND parent_st.actor_id = $7::text
-     AND parent_st.participation_epoch_id = mem.membership_epoch_id
+     AND parent_st.actor_id = $2::text
      AND parent_st.left_at IS NOT NULL
     LEFT JOIN room_member_states thread_st
       ON thread_st.room_id = thread.id
-     AND thread_st.actor_id = $7::text
-     AND thread_st.participation_epoch_id = mem.membership_epoch_id
+     AND thread_st.actor_id = $2::text
      AND thread_st.left_at IS NOT NULL
     UNION ALL
     SELECT thread.id AS room_id,
            'thread:' || thread.id AS inbox_id,
-           COALESCE(thread_st.left_room_seq, 9223372036854775807::bigint) AS visible_through
+           CASE
+               WHEN thread_st.left_at IS NOT NULL
+               THEN actor_inbox_visible_through($1::text, $2::text, 'thread:' || thread.id)
+               ELSE 9223372036854775807::bigint
+           END AS visible_through
     FROM unscoped_memberships mem
     JOIN rooms thread
       ON thread.id = mem.room_id
@@ -827,8 +791,7 @@ WITH direct_ids AS MATERIALIZED (
      AND thread.deletion_started_at IS NULL
     LEFT JOIN room_member_states thread_st
       ON thread_st.room_id = thread.id
-     AND thread_st.actor_id = $7::text
-     AND thread_st.participation_epoch_id = mem.membership_epoch_id
+     AND thread_st.actor_id = $2::text
      AND thread_st.left_at IS NOT NULL
     WHERE NOT EXISTS (
         SELECT 1
@@ -866,8 +829,8 @@ WITH direct_ids AS MATERIALIZED (
       ON candidate.tenant_id = $1::text
      AND candidate.room_id = scope.room_id
      AND candidate.message_kind IN ('conversation', 'agent_runtime', 'task_terminal_notice')
-     AND strpos(lower(candidate.body), lower($4::text)) > 0
-     AND ($5::text = '' OR (candidate.created_at, candidate.id) < ($6::timestamptz, $5::text))
+     AND strpos(lower(candidate.body), lower($5::text)) > 0
+     AND ($6::text = '' OR (candidate.created_at, candidate.id) < ($7::timestamptz, $6::text))
     CROSS JOIN LATERAL (
         SELECT ev.room_seq
         FROM room_events ev
@@ -878,9 +841,9 @@ WITH direct_ids AS MATERIALIZED (
           AND ev.room_seq <= scope.visible_through
         OFFSET 0
     ) ev
-    WHERE $2::text = ''
-      AND cardinality($3::text[]) = 0
-      AND $4::text <> ''
+    WHERE $3::text = ''
+      AND cardinality($4::text[]) = 0
+      AND $5::text <> ''
       AND EXISTS (SELECT 1 FROM unscoped_room_scopes)
 ), unscoped_room_browse_hits AS (
     SELECT hit.message_id, scope.inbox_id, scope.room_id AS source_room_id, hit.room_seq AS source_sequence, hit.created_at
@@ -901,7 +864,7 @@ WITH direct_ids AS MATERIALIZED (
          WHERE candidate.tenant_id = $1::text
            AND candidate.room_id = scope.room_id
            AND candidate.message_kind IN ('conversation', 'agent_runtime', 'task_terminal_notice')
-           AND $5::text = ''
+           AND $6::text = ''
          ORDER BY candidate.created_at DESC, candidate.id DESC
          LIMIT $8::int)
         UNION ALL
@@ -920,14 +883,14 @@ WITH direct_ids AS MATERIALIZED (
          WHERE candidate.tenant_id = $1::text
            AND candidate.room_id = scope.room_id
            AND candidate.message_kind IN ('conversation', 'agent_runtime', 'task_terminal_notice')
-           AND $5::text <> ''
-           AND (candidate.created_at, candidate.id) < ($6::timestamptz, $5::text)
+           AND $6::text <> ''
+           AND (candidate.created_at, candidate.id) < ($7::timestamptz, $6::text)
          ORDER BY candidate.created_at DESC, candidate.id DESC
          LIMIT $8::int)
     ) hit
-    WHERE $2::text = ''
-      AND cardinality($3::text[]) = 0
-      AND $4::text = ''
+    WHERE $3::text = ''
+      AND cardinality($4::text[]) = 0
+      AND $5::text = ''
 ), unscoped_meta_hits AS (
     SELECT m.id AS message_id,
            'meta:' || inbox.agent_actor_id || ':' || inbox.task_id AS inbox_id,
@@ -952,14 +915,14 @@ WITH direct_ids AS MATERIALIZED (
       ON m.tenant_id = inbox.tenant_id
      AND m.task_id = inbox.task_id
      AND m.agent_actor_id = inbox.agent_actor_id
-    WHERE $2::text = ''
-      AND cardinality($3::text[]) = 0
-      AND caller.id = $7::text
+    WHERE $3::text = ''
+      AND cardinality($4::text[]) = 0
+      AND caller.id = $2::text
       AND caller.tenant_id = $1::text
       AND caller.kind = 'agent'
-      AND (inbox.agent_actor_id = $7::text OR gen.coordinator_actor_id = $7::text)
-      AND ($4::text = '' OR strpos(lower(m.body), lower($4::text)) > 0)
-      AND ($5::text = '' OR (m.created_at, m.id) < ($6::timestamptz, $5::text))
+      AND (inbox.agent_actor_id = $2::text OR gen.coordinator_actor_id = $2::text)
+      AND ($5::text = '' OR strpos(lower(m.body), lower($5::text)) > 0)
+      AND ($6::text = '' OR (m.created_at, m.id) < ($7::timestamptz, $6::text))
 ), unscoped_taskmeta_hits AS (
     SELECT m.id AS message_id,
            'taskmeta:' || cb.task_id AS inbox_id,
@@ -980,12 +943,12 @@ WITH direct_ids AS MATERIALIZED (
       ON m.tenant_id = cb.tenant_id
      AND m.task_id = cb.task_id
      AND m.generation = cb.generation
-    WHERE $2::text = ''
-      AND cardinality($3::text[]) = 0
+    WHERE $3::text = ''
+      AND cardinality($4::text[]) = 0
       AND cb.tenant_id = $1::text
-      AND cb.coordinator_actor_id = $7::text
-      AND ($4::text = '' OR strpos(lower(m.body), lower($4::text)) > 0)
-      AND ($5::text = '' OR (m.created_at, m.id) < ($6::timestamptz, $5::text))
+      AND cb.coordinator_actor_id = $2::text
+      AND ($5::text = '' OR strpos(lower(m.body), lower($5::text)) > 0)
+      AND ($6::text = '' OR (m.created_at, m.id) < ($7::timestamptz, $6::text))
 ), ranked AS (
     SELECT 'room'::text AS src_kind, message_id, inbox_id, source_room_id, source_sequence, created_at FROM direct_room_authorized
     UNION ALL
@@ -1085,12 +1048,12 @@ ORDER BY hydrated.created_at DESC, r.message_id DESC
 
 type ReadUnscopedAgentHistoryMessagesParams struct {
 	TenantID   string             `json:"tenant_id"`
+	ActorID    string             `json:"actor_id"`
 	MessageID  string             `json:"message_id"`
 	MessageIds []string           `json:"message_ids"`
 	Query      string             `json:"query"`
 	CursorID   string             `json:"cursor_id"`
 	CursorTime pgtype.Timestamptz `json:"cursor_time"`
-	ActorID    string             `json:"actor_id"`
 	PageLimit  int32              `json:"page_limit"`
 }
 
@@ -1111,15 +1074,17 @@ type ReadUnscopedAgentHistoryMessagesRow struct {
 // Split direct ID lookup, global substring search, and unscoped browse via
 // parameter-gated branches so prepared generic plans keep PK lookups and
 // authorize each canonical Inbox set-wise instead of per Message row.
+// Keep unscoped_memberships first so sqlc preserves the public
+// ReadUnscopedAgentHistoryMessagesParams argument order ($1..$8).
 func (q *Queries) ReadUnscopedAgentHistoryMessages(ctx context.Context, arg ReadUnscopedAgentHistoryMessagesParams) ([]ReadUnscopedAgentHistoryMessagesRow, error) {
 	rows, err := q.db.Query(ctx, readUnscopedAgentHistoryMessages,
 		arg.TenantID,
+		arg.ActorID,
 		arg.MessageID,
 		arg.MessageIds,
 		arg.Query,
 		arg.CursorID,
 		arg.CursorTime,
-		arg.ActorID,
 		arg.PageLimit,
 	)
 	if err != nil {

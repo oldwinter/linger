@@ -18,22 +18,7 @@ WITH actor_memberships AS MATERIALIZED (
      AND room.tenant_id = sqlc.arg(tenant_id)::text
     WHERE room.deleted_at IS NULL
       AND room.deletion_started_at IS NULL
-      AND NOT EXISTS (
-          SELECT 1
-          FROM room_member_states state
-          JOIN active_room_members pm
-            ON pm.room_id = state.room_id
-           AND pm.actor_id = state.actor_id
-           AND pm.membership_epoch_id = state.participation_epoch_id
-          WHERE state.room_id = CASE
-                WHEN room.parent_room_id IS NOT NULL
-                 AND EXISTS (SELECT 1 FROM rooms p WHERE p.id = room.parent_room_id AND p.deleted_at IS NULL)
-                THEN room.parent_room_id
-                ELSE room.id
-              END
-            AND state.actor_id = sqlc.arg(actor_id)::text
-            AND state.left_at IS NOT NULL
-      )
+      AND room_actor_participating(room.id, sqlc.arg(actor_id)::text)
     UNION
     SELECT assignment.work_item_id
     FROM work_item_assignments assignment
@@ -150,7 +135,7 @@ WITH actor_memberships AS MATERIALIZED (
     WHERE callback.tenant_id = sqlc.arg(tenant_id)::text
       AND callback.coordinator_actor_id = sqlc.arg(actor_id)::text
 )
-SELECT inbox_id::text AS inbox_id, kind, name
+SELECT DISTINCT inbox_id::text AS inbox_id, kind, name
 FROM authorized_inboxes
 ORDER BY inbox_id;
 
@@ -260,7 +245,16 @@ LIMIT sqlc.arg(page_limit)::int;
 -- Split direct ID lookup, global substring search, and unscoped browse via
 -- parameter-gated branches so prepared generic plans keep PK lookups and
 -- authorize each canonical Inbox set-wise instead of per Message row.
-WITH direct_ids AS MATERIALIZED (
+-- Keep unscoped_memberships first so sqlc preserves the public
+-- ReadUnscopedAgentHistoryMessagesParams argument order ($1..$8).
+WITH unscoped_memberships AS MATERIALIZED (
+    SELECT membership.room_id, membership.membership_epoch_id
+    FROM active_room_members membership
+    WHERE membership.tenant_id = sqlc.arg(tenant_id)::text
+      AND membership.actor_id = sqlc.arg(actor_id)::text
+      AND sqlc.arg(message_id)::text = ''
+      AND cardinality(sqlc.arg(message_ids)::text[]) = 0
+), direct_ids AS MATERIALIZED (
     SELECT sqlc.arg(message_id)::text AS id
     WHERE sqlc.arg(message_id)::text <> ''
       AND (cardinality(sqlc.arg(message_ids)::text[]) = 0 OR sqlc.arg(message_id)::text = ANY(sqlc.arg(message_ids)::text[]))
@@ -326,12 +320,15 @@ WITH direct_ids AS MATERIALIZED (
             LEFT JOIN room_member_states st
               ON st.room_id = mem.room_id
              AND st.actor_id = mem.actor_id
-             AND st.participation_epoch_id = mem.membership_epoch_id
              AND st.left_at IS NOT NULL
             WHERE mem.room_id = r.id
               AND mem.tenant_id = sqlc.arg(tenant_id)::text
               AND mem.actor_id = sqlc.arg(actor_id)::text
-              AND cand.source_sequence <= COALESCE(st.left_room_seq, 9223372036854775807)
+              AND cand.source_sequence <= CASE
+                  WHEN st.left_at IS NOT NULL
+                  THEN actor_inbox_visible_through(sqlc.arg(tenant_id)::text, sqlc.arg(actor_id)::text, cand.inbox_id)
+                  ELSE 9223372036854775807::bigint
+                END
         ))
         OR (left(cand.inbox_id, 7) = 'thread:' AND EXISTS (
             SELECT 1
@@ -343,12 +340,10 @@ WITH direct_ids AS MATERIALIZED (
             LEFT JOIN room_member_states parent_st
               ON parent_st.room_id = parent.id
              AND parent_st.actor_id = mem.actor_id
-             AND parent_st.participation_epoch_id = mem.membership_epoch_id
              AND parent_st.left_at IS NOT NULL
             LEFT JOIN room_member_states thread_st
               ON thread_st.room_id = r.id
              AND thread_st.actor_id = mem.actor_id
-             AND thread_st.participation_epoch_id = mem.membership_epoch_id
              AND thread_st.left_at IS NOT NULL
             WHERE parent.id = CASE
                   WHEN EXISTS (SELECT 1 FROM rooms p WHERE p.id = r.parent_room_id AND p.deleted_at IS NULL)
@@ -359,8 +354,9 @@ WITH direct_ids AS MATERIALIZED (
               AND parent.deleted_at IS NULL
               AND parent.deletion_started_at IS NULL
               AND cand.source_sequence <= CASE
-                  WHEN parent_st.left_at IS NOT NULL THEN COALESCE(thread_st.left_room_seq, 0)
-                  ELSE 9223372036854775807
+                  WHEN parent_st.left_at IS NOT NULL OR thread_st.left_at IS NOT NULL
+                  THEN actor_inbox_visible_through(sqlc.arg(tenant_id)::text, sqlc.arg(actor_id)::text, cand.inbox_id)
+                  ELSE 9223372036854775807::bigint
                 END
         ))
         OR (left(cand.inbox_id, 5) = 'task:' AND EXISTS (
@@ -380,22 +376,7 @@ WITH direct_ids AS MATERIALIZED (
                       FROM active_room_members mem
                       WHERE mem.room_id = r.id
                         AND mem.actor_id = sqlc.arg(actor_id)::text
-                        AND NOT EXISTS (
-                            SELECT 1
-                            FROM room_member_states st
-                            JOIN active_room_members pm
-                              ON pm.room_id = st.room_id
-                             AND pm.actor_id = st.actor_id
-                             AND pm.membership_epoch_id = st.participation_epoch_id
-                            WHERE st.room_id = CASE
-                                  WHEN r.parent_room_id IS NOT NULL
-                                   AND EXISTS (SELECT 1 FROM rooms p WHERE p.id = r.parent_room_id AND p.deleted_at IS NULL)
-                                  THEN r.parent_room_id
-                                  ELSE r.id
-                                END
-                              AND st.actor_id = sqlc.arg(actor_id)::text
-                              AND st.left_at IS NOT NULL
-                        )
+                        AND room_actor_participating(r.id, sqlc.arg(actor_id)::text)
                   )
                   OR EXISTS (
                       SELECT 1 FROM work_item_assignments a
@@ -481,13 +462,6 @@ WITH direct_ids AS MATERIALIZED (
      AND gen.coordinator_actor_id = cb.coordinator_actor_id
      AND gen.coordinator_context_key = cb.coordinator_context_key
     WHERE (sqlc.arg(message_id)::text <> '' OR cardinality(sqlc.arg(message_ids)::text[]) > 0)
-), unscoped_memberships AS MATERIALIZED (
-    SELECT membership.room_id, membership.membership_epoch_id
-    FROM active_room_members membership
-    WHERE sqlc.arg(message_id)::text = ''
-      AND cardinality(sqlc.arg(message_ids)::text[]) = 0
-      AND membership.tenant_id = sqlc.arg(tenant_id)::text
-      AND membership.actor_id = sqlc.arg(actor_id)::text
 ), unscoped_task_ids AS (
     SELECT link.work_item_id
     FROM unscoped_memberships membership
@@ -500,22 +474,7 @@ WITH direct_ids AS MATERIALIZED (
      AND room.tenant_id = sqlc.arg(tenant_id)::text
     WHERE room.deleted_at IS NULL
       AND room.deletion_started_at IS NULL
-      AND NOT EXISTS (
-          SELECT 1
-          FROM room_member_states st
-          JOIN active_room_members pm
-            ON pm.room_id = st.room_id
-           AND pm.actor_id = st.actor_id
-           AND pm.membership_epoch_id = st.participation_epoch_id
-          WHERE st.room_id = CASE
-                WHEN room.parent_room_id IS NOT NULL
-                 AND EXISTS (SELECT 1 FROM rooms p WHERE p.id = room.parent_room_id AND p.deleted_at IS NULL)
-                THEN room.parent_room_id
-                ELSE room.id
-              END
-            AND st.actor_id = sqlc.arg(actor_id)::text
-            AND st.left_at IS NOT NULL
-      )
+      AND room_actor_participating(room.id, sqlc.arg(actor_id)::text)
     UNION
     SELECT assignment.work_item_id
     FROM work_item_assignments assignment
@@ -547,10 +506,15 @@ WITH direct_ids AS MATERIALIZED (
       AND part.actor_id = sqlc.arg(actor_id)::text
 ), unscoped_room_scopes AS MATERIALIZED (
     -- Each Room maps to one canonical Inbox in agent_history_messages:
-    -- thread -> task work room -> plain room. Authorize under that canonical kind.
+    -- thread -> task work room -> plain room. Delegate any leave-state cutoff
+    -- directly to actor_inbox_visible_through while keeping active scopes fast.
     SELECT room.id AS room_id,
            'room:' || room.id AS inbox_id,
-           COALESCE(st.left_room_seq, 9223372036854775807::bigint) AS visible_through
+           CASE
+               WHEN st.left_at IS NOT NULL
+               THEN actor_inbox_visible_through(sqlc.arg(tenant_id)::text, sqlc.arg(actor_id)::text, 'room:' || room.id)
+               ELSE 9223372036854775807::bigint
+           END AS visible_through
     FROM unscoped_memberships mem
     JOIN rooms room
       ON room.id = mem.room_id
@@ -561,7 +525,6 @@ WITH direct_ids AS MATERIALIZED (
     LEFT JOIN room_member_states st
       ON st.room_id = room.id
      AND st.actor_id = sqlc.arg(actor_id)::text
-     AND st.participation_epoch_id = mem.membership_epoch_id
      AND st.left_at IS NOT NULL
     WHERE NOT EXISTS (
         SELECT 1
@@ -578,7 +541,8 @@ WITH direct_ids AS MATERIALIZED (
     SELECT thread.id AS room_id,
            'thread:' || thread.id AS inbox_id,
            CASE
-               WHEN parent_st.left_at IS NOT NULL THEN COALESCE(thread_st.left_room_seq, 0::bigint)
+               WHEN parent_st.left_at IS NOT NULL OR thread_st.left_at IS NOT NULL
+               THEN actor_inbox_visible_through(sqlc.arg(tenant_id)::text, sqlc.arg(actor_id)::text, 'thread:' || thread.id)
                ELSE 9223372036854775807::bigint
            END AS visible_through
     FROM unscoped_memberships mem
@@ -595,17 +559,19 @@ WITH direct_ids AS MATERIALIZED (
     LEFT JOIN room_member_states parent_st
       ON parent_st.room_id = parent.id
      AND parent_st.actor_id = sqlc.arg(actor_id)::text
-     AND parent_st.participation_epoch_id = mem.membership_epoch_id
      AND parent_st.left_at IS NOT NULL
     LEFT JOIN room_member_states thread_st
       ON thread_st.room_id = thread.id
      AND thread_st.actor_id = sqlc.arg(actor_id)::text
-     AND thread_st.participation_epoch_id = mem.membership_epoch_id
      AND thread_st.left_at IS NOT NULL
     UNION ALL
     SELECT thread.id AS room_id,
            'thread:' || thread.id AS inbox_id,
-           COALESCE(thread_st.left_room_seq, 9223372036854775807::bigint) AS visible_through
+           CASE
+               WHEN thread_st.left_at IS NOT NULL
+               THEN actor_inbox_visible_through(sqlc.arg(tenant_id)::text, sqlc.arg(actor_id)::text, 'thread:' || thread.id)
+               ELSE 9223372036854775807::bigint
+           END AS visible_through
     FROM unscoped_memberships mem
     JOIN rooms thread
       ON thread.id = mem.room_id
@@ -616,7 +582,6 @@ WITH direct_ids AS MATERIALIZED (
     LEFT JOIN room_member_states thread_st
       ON thread_st.room_id = thread.id
      AND thread_st.actor_id = sqlc.arg(actor_id)::text
-     AND thread_st.participation_epoch_id = mem.membership_epoch_id
      AND thread_st.left_at IS NOT NULL
     WHERE NOT EXISTS (
         SELECT 1

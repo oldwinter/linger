@@ -378,6 +378,8 @@ INSERT INTO actors(id, tenant_id, kind, display_name, account_id, handle) VALUES
   ('h_b1', 'tenant_b', 'human', 'Human B1', 'acct_hb', NULL),
   ('ag_a1', 'tenant_a', 'agent', 'Agent A1', NULL, 'ag_a1'),
   ('ag_a2', 'tenant_a', 'agent', 'Agent A2', NULL, 'ag_a2'),
+  ('ag_tie', 'tenant_a', 'agent', 'Agent Tie', NULL, 'ag_tie'),
+  ('ag_single', 'tenant_a', 'agent', 'Agent Single', NULL, 'ag_single'),
   ('ag_empty', 'tenant_a', 'agent', 'Agent Empty', NULL, 'ag_empty'),
   ('ag_b1', 'tenant_b', 'agent', 'Agent B1', NULL, 'ag_b1');
 
@@ -387,6 +389,8 @@ INSERT INTO agent_registrations(
 ) VALUES
   ('ag_a1', 'tenant_a', 'agm_a1', 'active', 'test', 'local/qwen', 'h_a1', 'general', 'c1', 'pi', 'g1'),
   ('ag_a2', 'tenant_a', 'agm_a2', 'active', 'test', 'local/qwen', 'h_a1', 'general', 'c1', 'pi', 'g1'),
+  ('ag_tie', 'tenant_a', 'agm_tie', 'active', 'test', 'local/qwen', 'h_a1', 'general', 'c1', 'pi', 'g1'),
+  ('ag_single', 'tenant_a', 'agm_single', 'active', 'test', 'local/qwen', 'h_a1', 'general', 'c1', 'pi', 'g1'),
   ('ag_empty', 'tenant_a', 'agm_empty', 'active', 'test', 'local/qwen', 'h_a1', 'general', 'c1', 'pi', 'g1'),
   ('ag_b1', 'tenant_b', 'agm_b1', 'active', 'test', 'local/qwen', 'h_b1', 'general', 'c1', 'pi', 'g1');
 
@@ -411,29 +415,46 @@ INSERT INTO rooms(
   ('r_task_asgn', 'tenant_a', 'Task Asgn Rm',  'h_a1', NULL, NULL, NULL, NULL, NULL, NULL, 'standard', NULL, NULL, false, false),
   ('r_task_part', 'tenant_a', 'Task Part Rm',  'h_a1', NULL, NULL, NULL, NULL, NULL, NULL, 'standard', NULL, NULL, false, false),
   ('r_task_stale','tenant_a', 'Task Stale Rm', 'h_a1', NULL, NULL, NULL, NULL, NULL, NULL, 'standard', NULL, NULL, false, false),
+  ('r_task_multi','tenant_a', 'Task Multi Rm', 'h_a1', NULL, NULL, NULL, NULL, NULL, NULL, 'standard', NULL, NULL, false, false),
   ('r_b_live',    'tenant_b', 'Tenant B Room', 'h_b1', NULL, NULL, NULL, NULL, NULL, NULL, 'standard', NULL, NULL, false, false);
 
--- Thread rooms: normal parent, left parent (with & without thread state), deleting parent, deleted parent fallback.
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id)
+SELECT format('r_tie_%s', lpad(c::text, 2, '0')), 'tenant_a', format('Tie Room %s', c), 'h_a1'
+FROM generate_series(1, 20) c;
+
+-- Thread rooms covering every parent/thread leave-state combination.
 INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, created_at, room_seq) VALUES
   ('m_root_live',     'tenant_a', 'r_live',     'h_a1', 'Root live',     '[{"type":"text","content":"r"}]', 'conversation', '2026-03-01T00:00:01Z', 1),
+  ('m_root_live2',    'tenant_a', 'r_live',     'h_a1', 'Root live 2',   '[{"type":"text","content":"r"}]', 'conversation', '2026-03-01T00:00:01.5Z', 6),
   ('m_root_left',     'tenant_a', 'r_left',     'h_a1', 'Root left',     '[{"type":"text","content":"r"}]', 'conversation', '2026-03-01T00:00:02Z', 1),
   ('m_root_left2',    'tenant_a', 'r_left',     'h_a1', 'Root left 2',   '[{"type":"text","content":"r"}]', 'conversation', '2026-03-01T00:00:03Z', 2),
+  ('m_root_left3',    'tenant_a', 'r_left',     'h_a1', 'Root left 3',   '[{"type":"text","content":"r"}]', 'conversation', '2026-03-01T00:00:03.2Z', 3),
+  ('m_root_left4',    'tenant_a', 'r_left',     'h_a1', 'Root left 4',   '[{"type":"text","content":"r"}]', 'conversation', '2026-03-01T00:00:03.4Z', 4),
   ('m_root_deleting', 'tenant_a', 'r_deleting', 'h_a1', 'Root deleting', '[{"type":"text","content":"r"}]', 'conversation', '2026-03-01T00:00:04Z', 1),
-  ('m_root_deleted',  'tenant_a', 'r_deleted',  'h_a1', 'Root deleted',  '[{"type":"text","content":"r"}]', 'conversation', '2026-03-01T00:00:05Z', 1);
+  ('m_root_deleted',  'tenant_a', 'r_deleted',  'h_a1', 'Root deleted',  '[{"type":"text","content":"r"}]', 'conversation', '2026-03-01T00:00:05Z', 1),
+  ('m_root_deleted2', 'tenant_a', 'r_deleted',  'h_a1', 'Root deleted 2','[{"type":"text","content":"r"}]', 'conversation', '2026-03-01T00:00:05.5Z', 2);
 
 INSERT INTO room_events(event_id, tenant_id, room_id, room_seq, event_type, actor_id, resource_id, payload) VALUES
   ('ev_root_live',     'tenant_a', 'r_live',     1, 'message.created', 'h_a1', 'm_root_live',     '{}'),
+  ('ev_root_live2',    'tenant_a', 'r_live',     6, 'message.created', 'h_a1', 'm_root_live2',    '{}'),
   ('ev_root_left',     'tenant_a', 'r_left',     1, 'message.created', 'h_a1', 'm_root_left',     '{}'),
   ('ev_root_left2',    'tenant_a', 'r_left',     2, 'message.created', 'h_a1', 'm_root_left2',    '{}'),
+  ('ev_root_left3',    'tenant_a', 'r_left',     3, 'message.created', 'h_a1', 'm_root_left3',    '{}'),
+  ('ev_root_left4',    'tenant_a', 'r_left',     4, 'message.created', 'h_a1', 'm_root_left4',    '{}'),
   ('ev_root_deleting', 'tenant_a', 'r_deleting', 1, 'message.created', 'h_a1', 'm_root_deleting', '{}'),
-  ('ev_root_deleted',  'tenant_a', 'r_deleted',  1, 'message.created', 'h_a1', 'm_root_deleted',  '{}');
+  ('ev_root_deleted',  'tenant_a', 'r_deleted',  1, 'message.created', 'h_a1', 'm_root_deleted',  '{}'),
+  ('ev_root_deleted2', 'tenant_a', 'r_deleted',  2, 'message.created', 'h_a1', 'm_root_deleted2', '{}');
 
 INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, parent_room_id, root_message_id) VALUES
   ('th_live',            'tenant_a', 'Live Thread',         'h_a1', 'r_live',     'm_root_live'),
+  ('th_pa_tl',           'tenant_a', 'ParentActive ThLeft', 'h_a1', 'r_live',     'm_root_live2'),
   ('th_left_with_state', 'tenant_a', 'Left Thread State',   'h_a1', 'r_left',     'm_root_left'),
   ('th_left_no_state',   'tenant_a', 'Left Thread NoState', 'h_a1', 'r_left',     'm_root_left2'),
+  ('th_left_active_row', 'tenant_a', 'Left Thread ActRow',  'h_a1', 'r_left',     'm_root_left3'),
+  ('th_left_stale_ep',   'tenant_a', 'Left Thread StaleEp', 'h_a1', 'r_left',     'm_root_left4'),
   ('th_deleting_parent', 'tenant_a', 'Deleting Parent Th',  'h_a1', 'r_deleting', 'm_root_deleting'),
-  ('th_deleted_parent',  'tenant_a', 'Deleted Parent Th',   'h_a1', 'r_deleted',  'm_root_deleted');
+  ('th_deleted_parent',  'tenant_a', 'Deleted Parent Th',   'h_a1', 'r_deleted',  'm_root_deleted'),
+  ('th_deleted_p_left',  'tenant_a', 'Deleted Parent Left', 'h_a1', 'r_deleted',  'm_root_deleted2');
 
 INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id) VALUES
   ('r_live',            'tenant_a', 'h_a1',  'owner',  'h_a1', 'ep_h1_live'),
@@ -445,6 +466,7 @@ INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, 
   ('r_deleted',         'tenant_a', 'h_a1',  'owner',  'h_a1', 'ep_h1_del'),
   ('r_deleting',        'tenant_a', 'h_a1',  'owner',  'h_a1', 'ep_h1_deling'),
   ('th_deleted_parent', 'tenant_a', 'h_a1',  'owner',  'h_a1', 'ep_h1_thdel'),
+  ('th_deleted_p_left', 'tenant_a', 'h_a1',  'owner',  'h_a1', 'ep_h1_thdell'),
   ('r_live',            'tenant_a', 'ag_a1', 'member', 'h_a1', 'ep_a1_live'),
   ('r_left',            'tenant_a', 'ag_a1', 'member', 'h_a1', 'ep_a1_left'),
   ('r_deleted',         'tenant_a', 'ag_a1', 'member', 'h_a1', 'ep_a1_del'),
@@ -452,17 +474,24 @@ INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, 
   ('r_archived',        'tenant_a', 'ag_a1', 'member', 'h_a1', 'ep_a1_arch'),
   ('r_task_ok',         'tenant_a', 'ag_a1', 'member', 'h_a1', 'ep_a1_tok'),
   ('r_task_left',       'tenant_a', 'ag_a1', 'member', 'h_a1', 'ep_a1_tleft'),
+  ('r_task_multi',      'tenant_a', 'ag_a1', 'member', 'h_a1', 'ep_a1_tmulti'),
   ('th_deleted_parent', 'tenant_a', 'ag_a1', 'member', 'h_a1', 'ep_a1_thdel'),
+  ('th_deleted_p_left', 'tenant_a', 'ag_a1', 'member', 'h_a1', 'ep_a1_thdell'),
   ('r_b_live',          'tenant_b', 'h_b1',  'owner',  'h_b1', 'ep_hb_live'),
   ('r_b_live',          'tenant_b', 'ag_b1', 'member', 'h_b1', 'ep_ab_live');
 
 INSERT INTO room_member_states(room_id, actor_id, participation_epoch_id, left_at, left_room_seq) VALUES
-  ('r_left',             'ag_a1', 'ep_a1_left',  now() - interval '5m', 5),
-  ('th_left_with_state', 'ag_a1', 'ep_a1_left',  now() - interval '5m', 2),
-  ('r_task_left',        'ag_a1', 'ep_a1_tleft', now() - interval '5m', 100),
-  ('r_left',             'h_a1',  'ep_h1_left',  now() - interval '5m', 5);
+  ('th_pa_tl',           'ag_a1', 'ep_a1_live',   now() - interval '5m', 2),
+  ('th_pa_tl',           'h_a1',  'ep_h1_live',   now() - interval '5m', 2),
+  ('r_left',             'ag_a1', 'ep_a1_left',   now() - interval '5m', 5),
+  ('th_left_with_state', 'ag_a1', 'ep_a1_left',   now() - interval '5m', 2),
+  ('th_left_active_row', 'ag_a1', 'ep_a1_left',   NULL, 0),
+  ('th_left_stale_ep',   'ag_a1', 'ep_stale_old', now() - interval '5m', 2),
+  ('th_deleted_p_left',  'ag_a1', 'ep_a1_thdell', now() - interval '5m', 1),
+  ('r_task_left',        'ag_a1', 'ep_a1_tleft',  now() - interval '5m', 100),
+  ('r_left',             'h_a1',  'ep_h1_left',   now() - interval '5m', 5);
 
--- Tasks covering every authorization path (member, left member, coordinator, assignee, participant, stale generation).
+-- Tasks covering every authorization path, including one task authorized by all 4 paths + origin link.
 INSERT INTO work_items(
   id, tenant_id, number, kind, title, created_by_actor_id, updated_by_actor_id, state,
   task_execution_generation, task_execution_status, task_execution_revision,
@@ -474,18 +503,22 @@ INSERT INTO work_items(
   ('t_coord', 'tenant_a', 3, 'task', 'Task Coord', 'h_a1', 'h_a1', 'in_progress', 1, 'idle', 1, 'run', 0, 0, now(), now(), 0),
   ('t_asgn',  'tenant_a', 4, 'task', 'Task Asgn',  'h_a1', 'h_a1', 'in_progress', 1, 'idle', 1, 'run', 0, 0, now(), now(), 0),
   ('t_part',  'tenant_a', 5, 'task', 'Task Part',  'h_a1', 'h_a1', 'in_progress', 1, 'idle', 1, 'run', 0, 0, now(), now(), 0),
-  ('t_stale', 'tenant_a', 6, 'task', 'Task Stale', 'h_a1', 'h_a1', 'in_progress', 2, 'idle', 1, 'run', 0, 0, now(), now(), 0);
+  ('t_stale', 'tenant_a', 6, 'task', 'Task Stale', 'h_a1', 'h_a1', 'in_progress', 2, 'idle', 1, 'run', 0, 0, now(), now(), 0),
+  ('t_multi', 'tenant_a', 7, 'task', 'Task Multi', 'h_a1', 'h_a1', 'in_progress', 1, 'idle', 1, 'run', 0, 0, now(), now(), 0);
 
 INSERT INTO work_item_room_links(work_item_id, tenant_id, link_type, room_id, linked_by_actor_id) VALUES
-  ('t_ok',    'tenant_a', 'work', 'r_task_ok',    'h_a1'),
-  ('t_left',  'tenant_a', 'work', 'r_task_left',  'h_a1'),
-  ('t_coord', 'tenant_a', 'work', 'r_task_coord', 'h_a1'),
-  ('t_asgn',  'tenant_a', 'work', 'r_task_asgn',  'h_a1'),
-  ('t_part',  'tenant_a', 'work', 'r_task_part',  'h_a1'),
-  ('t_stale', 'tenant_a', 'work', 'r_task_stale', 'h_a1');
+  ('t_ok',    'tenant_a', 'work',   'r_task_ok',    'h_a1'),
+  ('t_left',  'tenant_a', 'work',   'r_task_left',  'h_a1'),
+  ('t_coord', 'tenant_a', 'work',   'r_task_coord', 'h_a1'),
+  ('t_asgn',  'tenant_a', 'work',   'r_task_asgn',  'h_a1'),
+  ('t_part',  'tenant_a', 'work',   'r_task_part',  'h_a1'),
+  ('t_stale', 'tenant_a', 'work',   'r_task_stale', 'h_a1'),
+  ('t_multi', 'tenant_a', 'work',   'r_task_multi', 'h_a1'),
+  ('t_multi', 'tenant_a', 'origin', 'r_live',       'h_a1');
 
 INSERT INTO work_item_assignments(work_item_id, tenant_id, actor_id, assigned_by_actor_id) VALUES
-  ('t_asgn', 'tenant_a', 'ag_a1', 'h_a1');
+  ('t_asgn',  'tenant_a', 'ag_a1', 'h_a1'),
+  ('t_multi', 'tenant_a', 'ag_a1', 'h_a1');
 
 INSERT INTO task_execution_generations(
   task_id, tenant_id, generation, result_agent_actor_id, spec, spec_hash,
@@ -497,7 +530,8 @@ INSERT INTO task_execution_generations(
   ('t_asgn',  'tenant_a', 1, 'ag_a2', '{}', decode(repeat('10', 32), 'hex'), 'ag_a2', 'ctx_coord_a2'),
   ('t_part',  'tenant_a', 1, 'ag_a1', '{}', decode(repeat('10', 32), 'hex'), 'ag_a2', 'ctx_coord_a2'),
   ('t_stale', 'tenant_a', 1, 'ag_a1', '{}', decode(repeat('10', 32), 'hex'), 'ag_a1', 'ctx_coord_a1'),
-  ('t_stale', 'tenant_a', 2, 'ag_a2', '{}', decode(repeat('10', 32), 'hex'), 'ag_a2', 'ctx_coord_a2');
+  ('t_stale', 'tenant_a', 2, 'ag_a2', '{}', decode(repeat('10', 32), 'hex'), 'ag_a2', 'ctx_coord_a2'),
+  ('t_multi', 'tenant_a', 1, 'ag_a1', '{}', decode(repeat('10', 32), 'hex'), 'ag_a1', 'ctx_coord_a1');
 
 INSERT INTO task_execution_participants(
   task_id, tenant_id, generation, actor_id, agent_management_id, execution_context_ref
@@ -505,7 +539,8 @@ INSERT INTO task_execution_participants(
   ('t_coord', 'tenant_a', 1, 'ag_a2', 'agm_a2', '{}'),
   ('t_part',  'tenant_a', 1, 'ag_a1', 'agm_a1', '{}'),
   ('t_stale', 'tenant_a', 1, 'ag_a1', 'agm_a1', '{}'),
-  ('t_stale', 'tenant_a', 2, 'ag_a2', 'agm_a2', '{}');
+  ('t_stale', 'tenant_a', 2, 'ag_a2', 'agm_a2', '{}'),
+  ('t_multi', 'tenant_a', 1, 'ag_a1', 'agm_a1', '{}');
 
 INSERT INTO task_meta_inboxes(task_id, tenant_id, agent_actor_id, through_seq) VALUES
   ('t_coord', 'tenant_a', 'ag_a2', 2),
@@ -529,17 +564,25 @@ INSERT INTO messages(
   ('m_left_ok',  'tenant_a', 'r_left', 'h_a1', 'Left visible needle', '[{"type":"text","content":"ok"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:04Z', 5, '{}', false, false),
   ('m_left_hi',  'tenant_a', 'r_left', 'h_a1', 'Left hidden needle',  '[{"type":"text","content":"hi"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:05Z', 6, '{}', false, false),
   ('m_th_live',  'tenant_a', 'th_live', 'h_a1', 'Thread live needle', '[{"type":"text","content":"tl"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:06Z', 1, '{}', false, false),
+  ('m_th_pa_lo', 'tenant_a', 'th_pa_tl', 'h_a1', 'ParentActive ThreadLeft seq2 needle', '[{"type":"text","content":"pa2"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:06.1Z', 2, '{}', false, false),
+  ('m_th_pa_hi', 'tenant_a', 'th_pa_tl', 'h_a1', 'ParentActive ThreadLeft seq4 needle', '[{"type":"text","content":"pa4"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:06.2Z', 4, '{}', false, false),
   ('m_th_lo',    'tenant_a', 'th_left_with_state', 'h_a1', 'Thread left ok needle', '[{"type":"text","content":"tlo"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:07Z', 2, '{}', false, false),
   ('m_th_hi',    'tenant_a', 'th_left_with_state', 'h_a1', 'Thread left hi needle', '[{"type":"text","content":"thi"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:08Z', 3, '{}', false, false),
   ('m_th_nost',  'tenant_a', 'th_left_no_state',   'h_a1', 'Thread nostate needle', '[{"type":"text","content":"tns"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:09Z', 1, '{}', false, false),
+  ('m_th_actr',  'tenant_a', 'th_left_active_row', 'h_a1', 'Thread actrow needle',  '[{"type":"text","content":"tar"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:09.2Z', 1, '{}', false, false),
+  ('m_th_stle',  'tenant_a', 'th_left_stale_ep',   'h_a1', 'Thread staleep needle', '[{"type":"text","content":"tse"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:09.4Z', 1, '{}', false, false),
   ('m_th_deling','tenant_a', 'th_deleting_parent', 'h_a1', 'Thread deling needle',  '[{"type":"text","content":"tdg"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:10Z', 1, '{}', false, false),
   ('m_th_delp',  'tenant_a', 'th_deleted_parent',  'h_a1', 'Thread delp needle',    '[{"type":"text","content":"tdp"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:11Z', 1, '{}', false, false),
+  ('m_th_dpl_lo','tenant_a', 'th_deleted_p_left',  'h_a1', 'Thread delpleft1 needle','[{"type":"text","content":"dpl1"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:11.2Z', 1, '{}', false, false),
+  ('m_th_dpl_hi','tenant_a', 'th_deleted_p_left',  'h_a1', 'Thread delpleft2 needle','[{"type":"text","content":"dpl2"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:11.4Z', 2, '{}', false, false),
   ('m_tok',      'tenant_a', 'r_task_ok',    'h_a1', 'Task ok needle',    '[{"type":"text","content":"tok"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:12Z', 1, '{}', false, false),
   ('m_tleft',    'tenant_a', 'r_task_left',  'h_a1', 'Task left needle',  '[{"type":"text","content":"tlf"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:13Z', 1, '{}', false, false),
   ('m_tcoord',   'tenant_a', 'r_task_coord', 'h_a1', 'Task coord needle', '[{"type":"text","content":"tcd"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:14Z', 1, '{}', false, false),
   ('m_tasgn',    'tenant_a', 'r_task_asgn',  'h_a1', 'Task asgn needle',  '[{"type":"text","content":"tas"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:15Z', 1, '{}', false, false),
   ('m_tpart',    'tenant_a', 'r_task_part',  'h_a1', 'Task part needle',  '[{"type":"text","content":"tpt"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:16Z', 1, '{}', false, false),
   ('m_tstale',   'tenant_a', 'r_task_stale', 'h_a1', 'Task stale needle', '[{"type":"text","content":"tst"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:17Z', 1, '{}', false, false),
+  ('m_tmulti',   'tenant_a', 'r_task_multi', 'h_a1', 'Task multi needle', '[{"type":"text","content":"tmu"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:17.5Z', 1, '{}', false, false),
+  ('m_dup_ev',   'tenant_a', 'r_live',       'h_a1', 'Dup event needle',  '[{"type":"text","content":"dup"}]', '[]', 'conversation', NULL, '2026-03-02T00:00:17.8Z', 7, '{}', false, false),
   ('m_unauth',   'tenant_a', 'r_unauth',     'h_a1', 'Unauth needle',     '[{"type":"text","content":"un"}]',  '[]', 'conversation', NULL, '2026-03-02T00:00:18Z', 1, '{}', false, false),
   ('m_arch',     'tenant_a', 'r_archived',   'h_a1', 'Archived needle',   '[{"type":"text","content":"ar"}]',  '[]', 'conversation', NULL, '2026-03-02T00:00:19Z', 1, '{}', false, false),
   ('m_btw1',     'tenant_a', 'r_btw_h1',     'h_a1', 'BTW own msg',       '[{"type":"text","content":"b1"}]',  '[]', 'conversation', NULL, '2026-03-02T00:00:20Z', 1, '{}', false, false),
@@ -549,7 +592,9 @@ INSERT INTO messages(
 INSERT INTO room_events(event_id, tenant_id, room_id, room_seq, event_type, actor_id, resource_id, payload)
 SELECT 'ev_' || id, tenant_id, room_id, room_seq, 'message.created', author_actor_id, id, '{}'
 FROM messages
-WHERE room_seq IS NOT NULL AND id NOT LIKE 'm_root_%';
+WHERE room_seq IS NOT NULL AND id NOT LIKE 'm_root_%'
+UNION ALL
+VALUES ('ev_m_dup_ev_2', 'tenant_a', 'r_live', 8, 'message.created', 'h_a1', 'm_dup_ev', '{}'::jsonb);
 
 INSERT INTO task_meta_messages(id, tenant_id, task_id, agent_actor_id, meta_seq, author_actor_id, body, segments, created_at, source) VALUES
   ('tmm_coord', 'tenant_a', 't_coord', 'ag_a2', 1, 'h_a1', 'Meta coord needle', '[{"type":"document","content":"m","document_id":"doc_m1"},{"type":"document","content":"m","document_id":"doc_m1"}]', '2026-03-02T00:01:00Z', 'message'),
@@ -560,19 +605,25 @@ INSERT INTO task_meta_callback_messages(id, task_id, tenant_id, generation, meta
   ('tmc_coord', 't_coord', 'tenant_a', 1, 1, 'ag_a2', 'Callback coord needle', '[{"type":"document","content":"c","document_id":"doc_c1"}]', '2026-03-02T00:02:00Z'),
   ('tmc_stale', 't_stale', 'tenant_a', 1, 1, 'ag_a1', 'Callback stale needle', '[{"type":"text","content":"cs"}]', '2026-03-02T00:02:01Z');
 
--- Skill rehearsal contexts and runs covering >12 overflow, tainted/queued/null-room, btw/archived/left/thread, dup invocationMessageIds.
+-- Skill rehearsal contexts and runs covering >12 overflow, repeated-timestamp 12/200 boundaries,
+-- single-context skew, parent-active/thread-left, tainted/queued/null-room, btw/archived/left/thread, dup invocationMessageIds.
 INSERT INTO agent_execution_contexts(
   context_key, tenant_id, agent_actor_id, agent_management_id, context_kind,
   target_residency, room_id, membership_epoch_id, room_kind
 ) VALUES
-  ('ctx_r_live',  'tenant_a', 'ag_a1', 'agm_a1', 'meta', 'active', 'r_live',    'ep_a1_live', 'collaboration'),
-  ('ctx_r_left',  'tenant_a', 'ag_a1', 'agm_a1', 'meta', 'active', 'r_left',    'ep_a1_left', 'collaboration'),
-  ('ctx_r_arch',  'tenant_a', 'ag_a1', 'agm_a1', 'meta', 'active', 'r_archived','ep_a1_arch', 'collaboration'),
-  ('ctx_r_btw1',  'tenant_a', 'ag_a1', 'agm_a1', 'meta', 'active', 'r_btw_h1',  'ep_a1_live', 'collaboration'),
-  ('ctx_r_btw2',  'tenant_a', 'ag_a1', 'agm_a1', 'meta', 'active', 'r_btw_h2',  'ep_a1_live', 'collaboration'),
-  ('ctx_r_b',     'tenant_b', 'ag_b1', 'agm_b1', 'meta', 'active', 'r_b_live',  'ep_ab_live', 'collaboration');
+  ('ctx_r_live',  'tenant_a', 'ag_a1',     'agm_a1',     'meta', 'active', 'r_live',    'ep_a1_live', 'collaboration'),
+  ('ctx_r_left',  'tenant_a', 'ag_a1',     'agm_a1',     'meta', 'active', 'r_left',    'ep_a1_left', 'collaboration'),
+  ('ctx_r_arch',  'tenant_a', 'ag_a1',     'agm_a1',     'meta', 'active', 'r_archived','ep_a1_arch', 'collaboration'),
+  ('ctx_r_btw1',  'tenant_a', 'ag_a1',     'agm_a1',     'meta', 'active', 'r_btw_h1',  'ep_a1_live', 'collaboration'),
+  ('ctx_r_btw2',  'tenant_a', 'ag_a1',     'agm_a1',     'meta', 'active', 'r_btw_h2',  'ep_a1_live', 'collaboration'),
+  ('ctx_single',  'tenant_a', 'ag_single', 'agm_single', 'meta', 'active', 'r_live',    'ep_h1_live', 'collaboration'),
+  ('ctx_r_b',     'tenant_b', 'ag_b1',     'agm_b1',     'meta', 'active', 'r_b_live',  'ep_ab_live', 'collaboration')
+UNION ALL
+SELECT format('ctx_tie_%s', lpad(c::text, 2, '0')), 'tenant_a', 'ag_tie', 'agm_tie', 'meta', 'active', format('r_tie_%s', lpad(c::text, 2, '0')), format('ep_tie_%s', c), 'collaboration'
+FROM generate_series(1, 20) c;
 
--- 25 runs in ctx_r_live (exercises probe LIMIT 12 + overflow), plus special runs in other rooms.
+-- 25 runs in ctx_r_live, special runs (including th_pa_tl), 505 same-timestamp runs for ag_tie (crossing 12th and 200th),
+-- and 260 single-context runs for ag_single.
 INSERT INTO agent_local_runs(
   run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at,
   attempt_count, status_room_id, external_taint
@@ -596,7 +647,31 @@ VALUES
   ('run_arch',  'ctx_r_arch', 'succeeded', '{"type":"succeeded"}'::jsonb, timestamptz '2026-03-03T01:01:00Z', timestamptz '2026-03-03T01:01:01Z', timestamptz '2026-03-03T01:01:00Z', timestamptz '2026-03-03T01:01:01Z', 1, 'r_archived',        NULL::jsonb),
   ('run_btw1',  'ctx_r_btw1', 'succeeded', '{"type":"succeeded"}'::jsonb, timestamptz '2026-03-03T01:02:00Z', timestamptz '2026-03-03T01:02:01Z', timestamptz '2026-03-03T01:02:00Z', timestamptz '2026-03-03T01:02:01Z', 1, 'r_btw_h1',          NULL::jsonb),
   ('run_btw2',  'ctx_r_btw2', 'succeeded', '{"type":"succeeded"}'::jsonb, timestamptz '2026-03-03T01:03:00Z', timestamptz '2026-03-03T01:03:01Z', timestamptz '2026-03-03T01:03:00Z', timestamptz '2026-03-03T01:03:01Z', 1, 'r_btw_h2',          NULL::jsonb),
-  ('run_thdel', 'ctx_r_live', 'succeeded', '{"type":"succeeded"}'::jsonb, timestamptz '2026-03-03T01:04:00Z', timestamptz '2026-03-03T01:04:01Z', timestamptz '2026-03-03T01:04:00Z', timestamptz '2026-03-03T01:04:01Z', 1, 'th_deleted_parent', NULL::jsonb);
+  ('run_thdel', 'ctx_r_live', 'succeeded', '{"type":"succeeded"}'::jsonb, timestamptz '2026-03-03T01:04:00Z', timestamptz '2026-03-03T01:04:01Z', timestamptz '2026-03-03T01:04:00Z', timestamptz '2026-03-03T01:04:01Z', 1, 'th_deleted_parent', NULL::jsonb),
+  ('run_patl',  'ctx_r_live', 'succeeded', '{"type":"succeeded"}'::jsonb, timestamptz '2026-03-03T01:05:00Z', timestamptz '2026-03-03T01:05:01Z', timestamptz '2026-03-03T01:05:00Z', timestamptz '2026-03-03T01:05:01Z', 1, 'th_pa_tl',          NULL::jsonb)
+UNION ALL
+SELECT format('z_tie_c01_%s', lpad(i::text, 3, '0')), 'ctx_tie_01',
+       'succeeded', '{"type":"succeeded"}'::jsonb,
+       timestamptz '2026-05-01T00:00:00Z', timestamptz '2026-05-01T00:00:01Z',
+       timestamptz '2026-05-01T00:00:00Z', timestamptz '2026-05-01T00:00:01Z',
+       1, 'r_live', NULL::jsonb
+FROM generate_series(1, 30) i
+UNION ALL
+SELECT format('m_tie_%s_c%s', lpad(i::text, 3, '0'), lpad(c::text, 2, '0')), format('ctx_tie_%s', lpad(c::text, 2, '0')),
+       'succeeded', '{"type":"succeeded"}'::jsonb,
+       timestamptz '2026-05-01T00:00:00Z', timestamptz '2026-05-01T00:00:01Z',
+       timestamptz '2026-05-01T00:00:00Z', timestamptz '2026-05-01T00:00:01Z',
+       1, 'r_live', NULL::jsonb
+FROM generate_series(2, 20) c CROSS JOIN generate_series(1, 25) i
+UNION ALL
+SELECT format('run_single_%s', lpad(i::text, 3, '0')), 'ctx_single',
+       'succeeded', '{"type":"succeeded"}'::jsonb,
+       timestamptz '2026-04-01T00:00:00Z' + (i * interval '1 second'),
+       timestamptz '2026-04-01T00:00:01Z' + (i * interval '1 second'),
+       timestamptz '2026-04-01T00:00:00Z' + (i * interval '1 second'),
+       timestamptz '2026-04-01T00:00:01Z' + (i * interval '1 second'),
+       1, 'r_live', NULL::jsonb
+FROM generate_series(1, 260) i;
 
 INSERT INTO agent_runtime_inputs(
   context_key, input_id, input_sequence, payload, payload_hash,
@@ -616,11 +691,17 @@ SELECT
 FROM generate_series(1, 25) i
 UNION ALL
 VALUES
-  ('ctx_r_left', 'inp_left',  1, '{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox', 'm_left_ok', 'room:r_left',            'handled'),
-  ('ctx_r_arch', 'inp_arch',  1, '{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox', 'm_arch',    'room:r_archived',        'handled'),
-  ('ctx_r_btw1', 'inp_btw1',  1, '{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox', 'm_btw1',    'room:r_btw_h1',          'handled'),
-  ('ctx_r_btw2', 'inp_btw2',  1, '{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox', 'm_btw2',    'room:r_btw_h2',          'handled'),
-  ('ctx_r_live', 'inp_thdel', 99,'{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox', 'm_th_delp', 'thread:th_deleted_parent','handled');
+  ('ctx_r_left', 'inp_left',  1,  '{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox', 'm_left_ok',  'room:r_left',            'handled'),
+  ('ctx_r_arch', 'inp_arch',  1,  '{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox', 'm_arch',     'room:r_archived',        'handled'),
+  ('ctx_r_btw1', 'inp_btw1',  1,  '{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox', 'm_btw1',     'room:r_btw_h1',          'handled'),
+  ('ctx_r_btw2', 'inp_btw2',  1,  '{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox', 'm_btw2',     'room:r_btw_h2',          'handled'),
+  ('ctx_r_live', 'inp_thdel', 99, '{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox', 'm_th_delp',  'thread:th_deleted_parent','handled'),
+  ('ctx_r_live', 'inp_patl',  100,'{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox', 'm_th_pa_hi', 'thread:th_pa_tl',        'handled')
+UNION ALL
+SELECT context_key, 'inp_' || run_id, row_number() OVER (PARTITION BY context_key ORDER BY run_id),
+       '{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox', 'm_live_1', 'room:r_live', 'handled'
+FROM agent_local_runs
+WHERE context_key LIKE 'ctx_tie_%' OR context_key = 'ctx_single';
 
 INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal)
 SELECT format('run_live_%s', lpad(i::text, 2, '0')), 'ctx_r_live', format('inp_live_%s', i), 'initial', 0
@@ -631,7 +712,12 @@ VALUES
   ('run_arch',  'ctx_r_arch', 'inp_arch',  'initial', 0),
   ('run_btw1',  'ctx_r_btw1', 'inp_btw1',  'initial', 0),
   ('run_btw2',  'ctx_r_btw2', 'inp_btw2',  'initial', 0),
-  ('run_thdel', 'ctx_r_live', 'inp_thdel', 'initial', 0);
+  ('run_thdel', 'ctx_r_live', 'inp_thdel', 'initial', 0),
+  ('run_patl',  'ctx_r_live', 'inp_patl',  'initial', 0)
+UNION ALL
+SELECT run_id, context_key, 'inp_' || run_id, 'initial', 0
+FROM agent_local_runs
+WHERE context_key LIKE 'ctx_tie_%' OR context_key = 'ctx_single';
 
 COMMIT;
 ANALYZE;
@@ -653,13 +739,53 @@ ANALYZE;
 	zeroTime := pgtype.Timestamptz{Time: time.Unix(0, 0).UTC(), Valid: true}
 	tieTime := pgtype.Timestamptz{Time: time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC), Valid: true}
 
+	// Verify baseline authoritative visibility functions for every parent/thread leave-state combination.
+	for _, visCase := range []struct {
+		inboxID  string
+		wantRead bool
+		wantSeq  int64
+	}{
+		{"thread:th_pa_tl", true, 9223372036854775807},
+		{"thread:th_left_with_state", true, 2},
+		{"thread:th_left_no_state", true, 0},
+		{"thread:th_left_active_row", true, 0},
+		{"thread:th_left_stale_ep", true, 0},
+		{"thread:th_deleted_parent", true, 9223372036854775807},
+		{"thread:th_deleted_p_left", true, 1},
+		{"thread:th_deleting_parent", false, 0},
+	} {
+		var canRead bool
+		var visThrough int64
+		if err := conn.QueryRow(ctx,
+			"SELECT actor_can_read_inbox('tenant_a', 'ag_a1', $1), actor_inbox_visible_through('tenant_a', 'ag_a1', $1)",
+			visCase.inboxID,
+		).Scan(&canRead, &visThrough); err != nil {
+			t.Fatalf("query authoritative visibility for %s: %v", visCase.inboxID, err)
+		}
+		if canRead != visCase.wantRead || visThrough != visCase.wantSeq {
+			t.Fatalf("authoritative visibility(%s) = (%v, %d), want (%v, %d)",
+				visCase.inboxID, canRead, visThrough, visCase.wantRead, visCase.wantSeq)
+		}
+	}
+
+	// Verify exported sqlc parameter struct field order matches baseline ($1..$8).
+	paramsType := reflect.TypeOf(store.ReadUnscopedAgentHistoryMessagesParams{})
+	wantParamFields := []string{"TenantID", "ActorID", "MessageID", "MessageIds", "Query", "CursorID", "CursorTime", "PageLimit"}
+	gotParamFields := make([]string, paramsType.NumField())
+	for i := range paramsType.NumField() {
+		gotParamFields[i] = paramsType.Field(i).Name
+	}
+	if !slices.Equal(gotParamFields, wantParamFields) {
+		t.Fatalf("ReadUnscopedAgentHistoryMessagesParams field order = %v, want %v", gotParamFields, wantParamFields)
+	}
+
 	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
 		t.Run(mode, func(t *testing.T) {
 			if _, err := conn.Exec(ctx, "SET plan_cache_mode = "+mode, pgx.QueryExecModeSimpleProtocol); err != nil {
 				t.Fatalf("set plan_cache_mode=%s: %v", mode, err)
 			}
 
-			// 1. ListAgentHistoryInboxes parity across agent, human, empty, and cross-tenant actors.
+			// 1. ListAgentHistoryInboxes parity across agent, human, empty, multi-path task dedup, and cross-tenant actors.
 			for _, tc := range []struct {
 				name     string
 				tenantID string
@@ -686,23 +812,42 @@ ANALYZE;
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("ListAgentHistoryInboxes(%s) mismatch:\n  got:  %+v\n  want: %+v", tc.name, got, want)
 				}
+				if tc.name == "agent_all_branches" {
+					multiTaskCount := 0
+					for _, row := range got {
+						if row.InboxID == "task:t_multi" {
+							multiTaskCount++
+						}
+					}
+					if multiTaskCount != 1 {
+						t.Fatalf("ListAgentHistoryInboxes(%s) expected exactly 1 task:t_multi row across 4 auth paths, got %d", tc.name, multiTaskCount)
+					}
+				}
 			}
 
-			// 2. ReadUnscopedAgentHistoryMessages parity across direct ID, batch IDs, search, browse, cursor, and isolation.
+			// 2. ReadUnscopedAgentHistoryMessages parity across direct ID, batch IDs, search, browse, cursor, multiplicity, and isolation.
 			unscopedCases := []struct {
 				name   string
 				params store.ReadUnscopedAgentHistoryMessagesParams
 			}{
 				{"single_room_msg", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_live_1", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
 				{"single_thread_msg", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_th_live", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
+				{"single_parent_active_thread_left_seq2", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_th_pa_lo", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
+				{"single_parent_active_thread_left_seq4", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_th_pa_hi", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
 				{"single_deleted_parent_thread", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_th_delp", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
+				{"single_deleted_parent_thread_left_ok", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_th_dpl_lo", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
+				{"single_deleted_parent_thread_left_hi", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_th_dpl_hi", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
 				{"single_deleting_parent_thread_denied", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_th_deling", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
 				{"single_left_room_before_cutoff", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_left_ok", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
 				{"single_left_room_after_cutoff", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_left_hi", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
 				{"single_left_thread_before_cutoff", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_th_lo", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
 				{"single_left_thread_after_cutoff", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_th_hi", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
 				{"single_left_thread_missing_state_denied", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_th_nost", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
+				{"single_left_thread_active_row_denied", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_th_actr", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
+				{"single_left_thread_stale_epoch_denied", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_th_stle", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
 				{"single_task_work_room_left_denied", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_tleft", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
+				{"single_task_multi_auth_allowed", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_tmulti", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
+				{"single_dup_room_event_multiplicity", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_dup_ev", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
 				{"single_task_coord_allowed", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_tcoord", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
 				{"single_meta_and_human_denied", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "h_a1", MessageID: "tmm_part", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
 				{"single_meta_agent_allowed", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "tmm_coord", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
@@ -712,12 +857,17 @@ ANALYZE;
 				{"single_cross_tenant_denied", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_b_live", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
 				{"both_message_id_and_ids_match", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_live_1", MessageIds: []string{"m_live_1", "m_live_2"}, CursorTime: zeroTime, PageLimit: 5}},
 				{"both_message_id_and_ids_disjoint", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageID: "m_live_1", MessageIds: []string{"m_live_2"}, CursorTime: zeroTime, PageLimit: 5}},
-				{"batch_mixed_all_inbox_kinds", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageIds: []string{"m_live_1", "m_live_1", "m_live_2", "m_live_noev", "m_left_ok", "m_left_hi", "m_th_live", "m_th_delp", "m_tok", "m_tleft", "m_tcoord", "m_tasgn", "m_tpart", "m_tstale", "m_unauth", "tmm_coord", "tmm_part", "tmm_stale", "tmc_coord", "tmc_stale", "m_b_live"}, CursorTime: zeroTime, PageLimit: 50}},
+				{"batch_ids_plus_query_and_dups", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageIds: []string{"m_th_pa_lo", "m_th_pa_hi", "m_th_lo", "m_th_hi", "m_th_nost", "m_th_actr", "m_th_stle", "m_th_dpl_lo", "m_th_dpl_hi", "m_dup_ev", "m_dup_ev", "m_tmulti"}, Query: "needle", CursorTime: zeroTime, PageLimit: 50}},
+				{"batch_mixed_all_inbox_kinds", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageIds: []string{"m_live_1", "m_live_1", "m_live_2", "m_live_noev", "m_left_ok", "m_left_hi", "m_th_live", "m_th_pa_lo", "m_th_pa_hi", "m_th_delp", "m_th_dpl_lo", "m_th_dpl_hi", "m_tok", "m_tleft", "m_tcoord", "m_tasgn", "m_tpart", "m_tstale", "m_tmulti", "m_dup_ev", "m_unauth", "tmm_coord", "tmm_part", "tmm_stale", "tmc_coord", "tmc_stale", "m_b_live"}, CursorTime: zeroTime, PageLimit: 50}},
+				{"nil_message_ids_slice", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageIds: nil, Query: "needle", CursorTime: zeroTime, PageLimit: 50}},
 				{"search_agent_all_canonical", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageIds: []string{}, Query: "NEEDLE", CursorTime: zeroTime, PageLimit: 50}},
+				{"search_zero_match", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageIds: []string{}, Query: "no_such_token_xyz", CursorTime: zeroTime, PageLimit: 20}},
 				{"search_human", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "h_a1", MessageIds: []string{}, Query: "needle", CursorTime: zeroTime, PageLimit: 50}},
 				{"search_empty_actor", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_empty", MessageIds: []string{}, Query: "needle", CursorTime: zeroTime, PageLimit: 20}},
 				{"search_cursor_timestamp_tie", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageIds: []string{}, Query: "alpha", CursorID: "m_live_2", CursorTime: tieTime, PageLimit: 10}},
 				{"browse_unscoped_first_page", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 5}},
+				{"browse_unscoped_full_page", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 100}},
+				{"browse_unscoped_limit_zero", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 0}},
 				{"browse_unscoped_cursor_tie", store.ReadUnscopedAgentHistoryMessagesParams{TenantID: "tenant_a", ActorID: "ag_a1", MessageIds: []string{}, CursorID: "m_live_2", CursorTime: tieTime, PageLimit: 10}},
 			}
 			for _, tc := range unscopedCases {
@@ -730,9 +880,12 @@ ANALYZE;
 					t.Fatalf("legacy ReadUnscopedAgentHistoryMessages(%s): %v", tc.name, err)
 				}
 				hrAssertUnscopedRowsEqual(t, tc.name, got, want)
+				if tc.name == "single_dup_room_event_multiplicity" && len(got) != 2 {
+					t.Fatalf("expected dup room_events multiplicity=2, got %d", len(got))
+				}
 			}
 
-			// 3. ListSkillRehearsalSources parity across owner, non-owner btw, empty agent, and cross-tenant actors.
+			// 3. ListSkillRehearsalSources parity across owner, tied 12th/200th boundaries, single-context skew, non-owner btw, empty agent, and cross-tenant actors.
 			for _, tc := range []struct {
 				name     string
 				tenantID string
@@ -740,6 +893,8 @@ ANALYZE;
 				agentID  string
 			}{
 				{"owner_overflow_and_filters", "tenant_a", "h_a1", "ag_a1"},
+				{"repeated_timestamps_across_12_and_200", "tenant_a", "h_a1", "ag_tie"},
+				{"single_context_over_200", "tenant_a", "h_a1", "ag_single"},
 				{"other_human_no_authored_msgs", "tenant_a", "h_a2", "ag_a1"},
 				{"empty_agent", "tenant_a", "h_a1", "ag_empty"},
 				{"cross_tenant_actor", "tenant_a", "h_b1", "ag_a1"},
@@ -786,6 +941,7 @@ INSERT INTO actors(id, tenant_id, kind, display_name, account_id, handle) VALUES
   ('ag_dense',  'tenant_a', 'agent', 'Dense Agent',  NULL, 'ag_dense'),
   ('ag_heavy',  'tenant_a', 'agent', 'Heavy Agent',  NULL, 'ag_heavy'),
   ('ag_skew',   'tenant_a', 'agent', 'Skew Agent',   NULL, 'ag_skew'),
+  ('ag_fanout', 'tenant_a', 'agent', 'Fanout Agent', NULL, 'ag_fanout'),
   ('ag_empty',  'tenant_a', 'agent', 'Empty Agent',  NULL, 'ag_empty');
 
 INSERT INTO agent_registrations(
@@ -798,6 +954,9 @@ FROM actors WHERE kind = 'agent';
 INSERT INTO rooms(id, tenant_id, name, created_by_actor_id)
 SELECT format('rp_a_%s', lpad(r::text, 3, '0')), 'tenant_a', format('Room A %s', r), 'h_pa1'
 FROM generate_series(1, 100) r
+UNION ALL
+SELECT format('rp_fo_%s', lpad(r::text, 3, '0')), 'tenant_a', format('Fanout Room %s', r), 'h_pa1'
+FROM generate_series(1, 400) r
 UNION ALL
 SELECT format('rp_b_%s', lpad(r::text, 3, '0')), 'tenant_b', format('Room B %s', r), 'h_pb1'
 FROM generate_series(1, 20) r;
@@ -821,6 +980,9 @@ FROM generate_series(1, 30) r;
 INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
 SELECT format('rp_a_%s', lpad(r::text, 3, '0')), 'tenant_a', 'h_pa1', 'owner', 'h_pa1', format('ep_h_%s', r)
 FROM generate_series(1, 100) r
+UNION ALL
+SELECT format('rp_fo_%s', lpad(r::text, 3, '0')), 'tenant_a', 'h_pa1', 'owner', 'h_pa1', format('ep_hfo_%s', r)
+FROM generate_series(1, 400) r
 UNION ALL
 SELECT format('rp_a_%s', lpad(r::text, 3, '0')), 'tenant_a', 'ag_sparse', 'member', 'h_pa1', format('ep_s_%s', r)
 FROM generate_series(1, 4) r
@@ -905,7 +1067,7 @@ SELECT 'evp_' || id, tenant_id, room_id, room_seq, 'message.created', author_act
 FROM messages
 WHERE id LIKE 'mp_a_%' OR id LIKE 'mp_b_%';
 
--- 10,000 runs: ag_heavy (20 contexts x 400 runs = 8,000), ag_skew (1 hot x 1,400 + 30 cold x 20 = 2,000).
+-- 15,200 runs: ag_heavy (20x400=8,000), ag_skew (1x1,400 + 30x20=2,000), ag_fanout (400x13=5,200).
 INSERT INTO agent_execution_contexts(
   context_key, tenant_id, agent_actor_id, agent_management_id, context_kind,
   target_residency, room_id, membership_epoch_id, room_kind
@@ -916,7 +1078,11 @@ FROM generate_series(1, 20) r
 UNION ALL
 SELECT format('ctxp_sk_%s', lpad(r::text, 3, '0')), 'tenant_a', 'ag_skew', 'agm_ag_skew',
        'meta', 'active', format('rp_a_%s', lpad(r::text, 3, '0')), format('ep_sk_%s', r), 'collaboration'
-FROM generate_series(1, 31) r;
+FROM generate_series(1, 31) r
+UNION ALL
+SELECT format('ctxp_fo_%s', lpad(r::text, 3, '0')), 'tenant_a', 'ag_fanout', 'agm_ag_fanout',
+       'meta', 'active', format('rp_fo_%s', lpad(r::text, 3, '0')), format('ep_fo_%s', r), 'collaboration'
+FROM generate_series(1, 400) r;
 
 INSERT INTO agent_local_runs(
   run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at,
@@ -955,7 +1121,19 @@ SELECT
   timestamptz '2026-01-15T00:00:05Z' + ((r * 100 + i) * interval '10 seconds'),
   1, format('rp_a_%s', lpad(r::text, 3, '0')), NULL::jsonb
 FROM generate_series(2, 31) r
-CROSS JOIN generate_series(1, 20) i;
+CROSS JOIN generate_series(1, 20) i
+UNION ALL
+SELECT
+  format('runp_fo_%s_%s', lpad(r::text, 3, '0'), lpad(i::text, 2, '0')),
+  format('ctxp_fo_%s', lpad(r::text, 3, '0')),
+  'succeeded', '{"type":"succeeded"}'::jsonb,
+  timestamptz '2026-02-05T00:00:00Z' + ((i * 1000 + r) * interval '1 second'),
+  timestamptz '2026-02-05T00:00:05Z' + ((i * 1000 + r) * interval '1 second'),
+  timestamptz '2026-02-05T00:00:00Z' + ((i * 1000 + r) * interval '1 second'),
+  timestamptz '2026-02-05T00:00:05Z' + ((i * 1000 + r) * interval '1 second'),
+  1, format('rp_a_%s', lpad(((r - 1) % 100 + 1)::text, 3, '0')), NULL::jsonb
+FROM generate_series(1, 400) r
+CROSS JOIN generate_series(1, 13) i;
 
 INSERT INTO agent_runtime_inputs(
   context_key, input_id, input_sequence, payload, payload_hash,
@@ -976,7 +1154,15 @@ SELECT
   i, '{}'::jsonb, decode(repeat('44', 32), 'hex'), 'inbox',
   format('mp_a_r001_%s', lpad(((i % 90) + 1)::text, 4, '0')),
   'room:rp_a_001', 'handled'
-FROM generate_series(1200, 1400) i;
+FROM generate_series(1200, 1400) i
+UNION ALL
+SELECT
+  format('ctxp_fo_%s', lpad(r::text, 3, '0')),
+  format('inpp_fo_%s_13', lpad(r::text, 3, '0')),
+  13, '{}'::jsonb, decode(repeat('44', 32), 'hex'), 'inbox',
+  format('mp_a_r%s_0001', lpad(((r - 1) % 100 + 1)::text, 3, '0')),
+  format('room:rp_a_%s', lpad(((r - 1) % 100 + 1)::text, 3, '0')), 'handled'
+FROM generate_series(1, 400) r;
 
 INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal)
 SELECT format('runp_hv_%s_%s', lpad(r::text, 3, '0'), lpad(i::text, 4, '0')),
@@ -990,7 +1176,13 @@ SELECT format('runp_sk_hot_%s', lpad(i::text, 4, '0')),
        'ctxp_sk_001',
        format('inpp_sk_%s', lpad(i::text, 4, '0')),
        'initial', 0
-FROM generate_series(1200, 1400) i;
+FROM generate_series(1200, 1400) i
+UNION ALL
+SELECT format('runp_fo_%s_13', lpad(r::text, 3, '0')),
+       format('ctxp_fo_%s', lpad(r::text, 3, '0')),
+       format('inpp_fo_%s_13', lpad(r::text, 3, '0')),
+       'initial', 0
+FROM generate_series(1, 400) r;
 
 COMMIT;
 `
@@ -1063,23 +1255,21 @@ COMMIT;
 	}
 
 	// 2. ReadUnscopedAgentHistoryMessages: direct single-ID lookup under generic plan must avoid Seq Scan on messages.
-	q2LegacyTypes := []string{"text", "text", "text", "text[]", "text", "text", "timestamptz", "int"}
-	q2LiveTypes := []string{"text", "text", "text[]", "text", "text", "timestamptz", "text", "int"}
+	q2ParamTypes := []string{"text", "text", "text", "text[]", "text", "text", "timestamptz", "int"}
 	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
-		oldRes, err := hrExplainPrepared(ctx, conn, mode, "hr_q2_old", q2LegacyTypes,
+		oldRes, err := hrExplainPrepared(ctx, conn, mode, "hr_q2_old", q2ParamTypes,
 			hrLegacyReadUnscopedAgentHistoryMessagesSQL,
 			"tenant_a", "ag_sparse", "mp_a_r001_0050", []string{}, "", "", zeroTime, int32(3))
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Match captured argument order from store.Queries.
 		if _, err := capturedQ.ReadUnscopedAgentHistoryMessages(ctx, store.ReadUnscopedAgentHistoryMessagesParams{
 			TenantID: "tenant_a", ActorID: "ag_sparse", MessageID: "mp_a_r001_0050",
 			MessageIds: []string{}, CursorTime: zeroTime, PageLimit: 3,
 		}); err != nil {
 			t.Fatal(err)
 		}
-		newRes, err := hrExplainPrepared(ctx, conn, mode, "hr_q2_new", q2LiveTypes, liveQ2SQL, capture.lastArgs...)
+		newRes, err := hrExplainPrepared(ctx, conn, mode, "hr_q2_new", q2ParamTypes, liveQ2SQL, capture.lastArgs...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1104,7 +1294,7 @@ COMMIT;
 		}
 
 		// Dense global search must eliminate per-row authorization cliff.
-		oldSearch, err := hrExplainPrepared(ctx, conn, mode, "hr_q2s_old", q2LegacyTypes,
+		oldSearch, err := hrExplainPrepared(ctx, conn, mode, "hr_q2s_old", q2ParamTypes,
 			hrLegacyReadUnscopedAgentHistoryMessagesSQL,
 			"tenant_a", "ag_dense", "", []string{}, "needle", "", zeroTime, int32(21))
 		if err != nil {
@@ -1116,7 +1306,7 @@ COMMIT;
 		}); err != nil {
 			t.Fatal(err)
 		}
-		newSearch, err := hrExplainPrepared(ctx, conn, mode, "hr_q2s_new", q2LiveTypes, liveQ2SQL, capture.lastArgs...)
+		newSearch, err := hrExplainPrepared(ctx, conn, mode, "hr_q2s_new", q2ParamTypes, liveQ2SQL, capture.lastArgs...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1131,9 +1321,29 @@ COMMIT;
 		if newSBuf*3 > oldSBuf {
 			t.Fatalf("Q2 dense search expected >=3x buffer reduction (%s): old=%d new=%d", mode, oldSBuf, newSBuf)
 		}
+
+		// Sparse unscoped browse (empty IDs and query) must stay strictly bounded vs baseline.
+		if _, err := capturedQ.ReadUnscopedAgentHistoryMessages(ctx, store.ReadUnscopedAgentHistoryMessagesParams{
+			TenantID: "tenant_a", ActorID: "ag_sparse", MessageIds: []string{},
+			CursorTime: zeroTime, PageLimit: 21,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		newBrowse, err := hrExplainPrepared(ctx, conn, mode, "hr_q2b_new", q2ParamTypes, liveQ2SQL, capture.lastArgs...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hrAssertPlanCacheCounts(t, "ReadUnscopedAgentHistoryMessages.browse_sparse", mode, newBrowse)
+		newBBuf := newBrowse.Envelope.Plan.SharedHitBlks + newBrowse.Envelope.Plan.SharedReadBlks
+		t.Logf("Q2 ReadUnscoped browse_sparse (%s): new=%.2fms/%dbuf (gen=%d cust=%d)",
+			mode, newBrowse.Envelope.ExecutionTime, newBBuf, newBrowse.GenericPlans, newBrowse.CustomPlans)
+		if newBBuf > 1200 {
+			t.Fatalf("Q2 sparse browse exceeded buffer budget (%s): newBBuf=%d > 1200", mode, newBBuf)
+		}
 	}
 
-	// 3. ListSkillRehearsalSources: assert zero Seq Scan on agent_local_runs and messages, and bounded buffers.
+	// 3. ListSkillRehearsalSources: assert zero Seq Scan on agent_local_runs and messages, and bounded buffers
+	// across uniform, single-hot skew, and 400x13 high-context fan-out.
 	for _, agentCase := range []struct {
 		name      string
 		agentID   string
@@ -1141,6 +1351,7 @@ COMMIT;
 	}{
 		{"heavy_20ctx", "ag_heavy", 900},
 		{"skew_hot1_cold30", "ag_skew", 1200},
+		{"fanout_400ctx_13runs", "ag_fanout", 2500},
 	} {
 		for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
 			oldRes, err := hrExplainPrepared(ctx, conn, mode, "hr_q3_old", []string{"text", "text", "text"},
@@ -1174,20 +1385,24 @@ COMMIT;
 		}
 	}
 
-	// 4. Verify real prepared execution under default plan_cache_mode=auto
-	// exercises generic plan caching after the initial custom executions.
+	// 4. Verify real prepared execution under default plan_cache_mode=auto across
+	// 7 executions (past PG's 5-execution custom->generic decision threshold).
 	if _, err := conn.Exec(ctx, "SET plan_cache_mode = auto", pgx.QueryExecModeSimpleProtocol); err != nil {
 		t.Fatalf("set plan_cache_mode=auto: %v", err)
 	}
 	for _, autoCase := range []struct {
-		name       string
-		paramTypes []string
-		sql        string
-		args       []any
-		maxBuf     int64
+		name           string
+		paramTypes     []string
+		sql            string
+		args           []any
+		maxBuf         int64
+		requireGeneric bool
 	}{
-		{"hr_auto_q1", []string{"text", "text"}, liveQ1SQL, []any{"tenant_a", "ag_sparse"}, 300},
-		{"hr_auto_q3", []string{"text", "text", "text"}, liveQ3SQL, []any{"tenant_a", "h_pa1", "ag_heavy"}, 900},
+		{"hr_auto_q1", []string{"text", "text"}, liveQ1SQL, []any{"tenant_a", "ag_sparse"}, 300, true},
+		{"hr_auto_q2_single", q2ParamTypes, liveQ2SQL, []any{"tenant_a", "ag_sparse", "mp_a_r001_0050", []string{}, "", "", zeroTime, int32(3)}, 120, false},
+		{"hr_auto_q2_search", q2ParamTypes, liveQ2SQL, []any{"tenant_a", "ag_dense", "", []string{}, "needle", "", zeroTime, int32(21)}, 1500, false},
+		{"hr_auto_q3_heavy", []string{"text", "text", "text"}, liveQ3SQL, []any{"tenant_a", "h_pa1", "ag_heavy"}, 900, true},
+		{"hr_auto_q3_fanout", []string{"text", "text", "text"}, liveQ3SQL, []any{"tenant_a", "h_pa1", "ag_fanout"}, 2500, true},
 	} {
 		if _, err := conn.Exec(ctx, fmt.Sprintf("PREPARE %s(%s) AS %s", autoCase.name, strings.Join(autoCase.paramTypes, ", "), autoCase.sql), pgx.QueryExecModeSimpleProtocol); err != nil {
 			t.Fatalf("prepare %s: %v", autoCase.name, err)
@@ -1220,7 +1435,11 @@ COMMIT;
 		_, _ = conn.Exec(ctx, "DEALLOCATE "+autoCase.name, pgx.QueryExecModeSimpleProtocol)
 		buf := lastEnv.Plan.SharedHitBlks + lastEnv.Plan.SharedReadBlks
 		t.Logf("auto prepared %s: custom_plans=%d generic_plans=%d final_buf=%d", autoCase.name, custPlans, genPlans, buf)
-		if custPlans < 1 || genPlans < 1 {
+		if custPlans+genPlans != 7 {
+			t.Fatalf("auto prepared %s expected 7 total executions, got custom=%d generic=%d",
+				autoCase.name, custPlans, genPlans)
+		}
+		if autoCase.requireGeneric && (custPlans < 1 || genPlans < 1) {
 			t.Fatalf("auto prepared %s expected custom_plans>=1 and generic_plans>=1 after 7 runs, got custom=%d generic=%d",
 				autoCase.name, custPlans, genPlans)
 		}
