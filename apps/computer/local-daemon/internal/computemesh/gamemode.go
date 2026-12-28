@@ -1,6 +1,7 @@
 package computemesh
 
 import (
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -101,13 +102,13 @@ func NewGameModeYieldController(cfg GameModeConfig) *GameModeYieldController {
 	if cfg.CooldownDuration <= 0 {
 		cfg.CooldownDuration = defaultCooldownDuration
 	}
-	if cfg.ExternalGPUUtilThresholdPct <= 0 {
+	if !isFinite(cfg.ExternalGPUUtilThresholdPct) || cfg.ExternalGPUUtilThresholdPct <= 0 || cfg.ExternalGPUUtilThresholdPct > 100 {
 		cfg.ExternalGPUUtilThresholdPct = defaultExternalGPUUtilThreshold
 	}
-	if cfg.FullscreenGPUUtilThresholdPct <= 0 {
+	if !isFinite(cfg.FullscreenGPUUtilThresholdPct) || cfg.FullscreenGPUUtilThresholdPct <= 0 || cfg.FullscreenGPUUtilThresholdPct > 100 {
 		cfg.FullscreenGPUUtilThresholdPct = defaultFullscreenGPUUtilThresh
 	}
-	if cfg.LowHeadroomThresholdPct <= 0 {
+	if !isFinite(cfg.LowHeadroomThresholdPct) || cfg.LowHeadroomThresholdPct <= 0 || cfg.LowHeadroomThresholdPct > 100 {
 		cfg.LowHeadroomThresholdPct = defaultLowHeadroomThresholdPct
 	}
 	now := cfg.Now
@@ -226,6 +227,7 @@ func (c *GameModeYieldController) Evaluate(snap wire.SystemTelemetrySnapshot, fg
 		c.state = YieldStateYielding
 		c.reasonCode = reason
 		c.triggerProcess = proc
+		c.pressureSince = time.Time{}
 		c.cooldownSince = time.Time{}
 		c.lastTransitionAt = now
 		if peerID != "" {
@@ -250,21 +252,7 @@ func (c *GameModeYieldController) Evaluate(snap wire.SystemTelemetrySnapshot, fg
 			if proc != "" {
 				c.triggerProcess = proc
 			}
-			// If we were paused locally and a healthy mesh peer becomes available, upgrade to migrate_to_peer.
-			if c.activeAction == YieldActionPauseBackgroundModels && peerID != "" {
-				c.activeAction = YieldActionMigrateToPeer
-				c.targetPeerID = peerID
-				c.lastTransitionAt = now
-				return YieldAction{
-					Kind:           YieldActionMigrateToPeer,
-					State:          c.state,
-					ReasonCode:     "peer_became_available_for_migration",
-					TargetPeerID:   peerID,
-					TriggerProcess: c.triggerProcess,
-					ObservedAt:     now,
-				}
-			}
-			return YieldAction{Kind: YieldActionNone, State: c.state, ReasonCode: c.reasonCode, TargetPeerID: c.targetPeerID, TriggerProcess: c.triggerProcess, ObservedAt: now}
+			return c.reconcileYieldTargetLocked(peerID, now)
 		}
 		// Pressure cleared -> enter cooldown window before resuming local inference.
 		c.state = YieldStateCooldown
@@ -283,32 +271,28 @@ func (c *GameModeYieldController) Evaluate(snap wire.SystemTelemetrySnapshot, fg
 
 	case YieldStateCooldown:
 		if pressure {
-			// Pressure returned during cooldown -> immediately re-enter yielding without resetting local models.
+			// Pressure returned during cooldown -> re-enter yielding and reconcile peer availability.
 			c.state = YieldStateYielding
 			c.cooldownSince = time.Time{}
+			c.pressureSince = time.Time{}
 			c.reasonCode = reason
 			if proc != "" {
 				c.triggerProcess = proc
 			}
 			c.lastTransitionAt = now
-			return YieldAction{
-				Kind:           YieldActionNone,
-				State:          c.state,
-				ReasonCode:     reason,
-				TargetPeerID:   c.targetPeerID,
-				TriggerProcess: c.triggerProcess,
-				ObservedAt:     now,
-			}
+			return c.reconcileYieldTargetLocked(peerID, now)
 		}
 		if now.Before(c.cooldownSince) {
 			c.cooldownSince = now
 		}
 		if now.Sub(c.cooldownSince) < c.cfg.CooldownDuration {
 			return YieldAction{
-				Kind:       YieldActionNone,
-				State:      c.state,
-				ReasonCode: "cooldown_waiting",
-				ObservedAt: now,
+				Kind:           YieldActionNone,
+				State:          c.state,
+				ReasonCode:     "cooldown_waiting",
+				TargetPeerID:   c.targetPeerID,
+				TriggerProcess: c.triggerProcess,
+				ObservedAt:     now,
 			}
 		}
 		// Cooldown completed cleanly -> resume local inference.
@@ -330,6 +314,58 @@ func (c *GameModeYieldController) Evaluate(snap wire.SystemTelemetrySnapshot, fg
 	return YieldAction{Kind: YieldActionNone, State: c.state, ReasonCode: c.reasonCode, ObservedAt: now}
 }
 
+func (c *GameModeYieldController) reconcileYieldTargetLocked(peerID string, now time.Time) YieldAction {
+	switch {
+	case c.activeAction == YieldActionPauseBackgroundModels && peerID != "":
+		c.activeAction = YieldActionMigrateToPeer
+		c.targetPeerID = peerID
+		c.reasonCode = "peer_became_available_for_migration"
+		c.lastTransitionAt = now
+		return YieldAction{
+			Kind:           YieldActionMigrateToPeer,
+			State:          c.state,
+			ReasonCode:     c.reasonCode,
+			TargetPeerID:   peerID,
+			TriggerProcess: c.triggerProcess,
+			ObservedAt:     now,
+		}
+	case c.activeAction == YieldActionMigrateToPeer && peerID == "":
+		c.activeAction = YieldActionPauseBackgroundModels
+		c.targetPeerID = ""
+		c.reasonCode = "migration_peer_unavailable_fallback_pause"
+		c.lastTransitionAt = now
+		return YieldAction{
+			Kind:           YieldActionPauseBackgroundModels,
+			State:          c.state,
+			ReasonCode:     c.reasonCode,
+			TargetPeerID:   "",
+			TriggerProcess: c.triggerProcess,
+			ObservedAt:     now,
+		}
+	case c.activeAction == YieldActionMigrateToPeer && peerID != c.targetPeerID:
+		c.targetPeerID = peerID
+		c.reasonCode = "migration_peer_changed"
+		c.lastTransitionAt = now
+		return YieldAction{
+			Kind:           YieldActionMigrateToPeer,
+			State:          c.state,
+			ReasonCode:     c.reasonCode,
+			TargetPeerID:   peerID,
+			TriggerProcess: c.triggerProcess,
+			ObservedAt:     now,
+		}
+	default:
+		return YieldAction{
+			Kind:           YieldActionNone,
+			State:          c.state,
+			ReasonCode:     c.reasonCode,
+			TargetPeerID:   c.targetPeerID,
+			TriggerProcess: c.triggerProcess,
+			ObservedAt:     now,
+		}
+	}
+}
+
 // Status returns a snapshot of the controller's live state and cooldown remaining.
 func (c *GameModeYieldController) Status() YieldStatus {
 	c.mu.Lock()
@@ -344,7 +380,7 @@ func (c *GameModeYieldController) Status() YieldStatus {
 		}
 		rem := c.cfg.CooldownDuration - elapsed
 		if rem > 0 {
-			cooldownRemaining = int(rem.Seconds() + 0.999)
+			cooldownRemaining = int(math.Ceil(rem.Seconds()))
 		}
 	}
 	var lastTx *time.Time
@@ -372,7 +408,7 @@ func (c *GameModeYieldController) detectPressure(snap wire.SystemTelemetrySnapsh
 	}
 
 	// 2. Non-LLM GPU utilization surge (explicit counter or inferred when inference is idle/low).
-	if fg.ExternalGPUUtilPct != nil {
+	if fg.ExternalGPUUtilPct != nil && isFiniteNonNegative(*fg.ExternalGPUUtilPct) {
 		threshold := c.cfg.ExternalGPUUtilThresholdPct
 		if fg.IsFullscreen {
 			threshold = c.cfg.FullscreenGPUUtilThresholdPct
@@ -383,8 +419,10 @@ func (c *GameModeYieldController) detectPressure(snap wire.SystemTelemetrySnapsh
 			}
 			return true, "external_gpu_surge"
 		}
-	} else if snap.Hardware.Gpu.UtilPct != nil {
-		llmQuiet := snap.Inference.ActiveRequestsCount == 0 && snap.Inference.DecodeTokS < 1.0 && snap.Inference.PrefillTokS < 1.0
+	} else if snap.Hardware.Gpu.UtilPct != nil && isFiniteNonNegative(*snap.Hardware.Gpu.UtilPct) {
+		llmQuiet := snap.Inference.ActiveRequestsCount == 0 &&
+			isQuietRate(snap.Inference.DecodeTokS) &&
+			isQuietRate(snap.Inference.PrefillTokS)
 		if fg.IsFullscreen && *snap.Hardware.Gpu.UtilPct >= c.cfg.FullscreenGPUUtilThresholdPct {
 			return true, "fullscreen_gpu_surge"
 		}
@@ -398,10 +436,14 @@ func (c *GameModeYieldController) detectPressure(snap wire.SystemTelemetrySnapsh
 	externalMem := max(fg.ExternalVRAMBytes, snap.Hardware.Memory.ActiveAppsBytes)
 	if totalBytes > 0 && externalMem >= defaultExternalAppsShareBytesMin {
 		freePct := (float64(freeBytes) / float64(totalBytes)) * 100.0
-		if freePct <= c.cfg.LowHeadroomThresholdPct {
+		if isFinite(freePct) && freePct <= c.cfg.LowHeadroomThresholdPct {
 			return true, "vram_headroom_drop"
 		}
 	}
 
 	return false, ""
+}
+
+func isQuietRate(v float64) bool {
+	return !isFinite(v) || v < 1.0
 }

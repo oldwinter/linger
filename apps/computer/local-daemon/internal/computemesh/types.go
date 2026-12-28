@@ -5,6 +5,8 @@ package computemesh
 import (
 	"errors"
 	"math"
+	"math/bits"
+	"strings"
 	"time"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -109,19 +111,33 @@ type PeerRuntimeStatus struct {
 // freeAndTotalMemoryBytes extracts effective free and total accelerator/pool memory
 // from a live telemetry snapshot (discrete VRAM on discrete rigs, working-set/unified pool on UMA).
 func freeAndTotalMemoryBytes(hw wire.SystemTelemetryHardware) (freeBytes, totalBytes uint64) {
-	if hw.Architecture == "discrete" && hw.Memory.VramTotalBytes != nil && *hw.Memory.VramTotalBytes > 0 {
+	if strings.EqualFold(strings.TrimSpace(hw.Architecture), "discrete") && hw.Memory.VramTotalBytes != nil && *hw.Memory.VramTotalBytes > 0 {
 		total := *hw.Memory.VramTotalBytes
 		if hw.Memory.VramFreeBytes != nil {
 			return min(*hw.Memory.VramFreeBytes, total), total
 		}
-		if hw.Memory.VramUsedBytes != nil && total > *hw.Memory.VramUsedBytes {
-			return total - *hw.Memory.VramUsedBytes, total
+		if hw.Memory.VramUsedBytes != nil {
+			if total > *hw.Memory.VramUsedBytes {
+				return total - *hw.Memory.VramUsedBytes, total
+			}
+			return 0, total
 		}
 		return min(hw.Memory.FreeHeadroomBytes, total), total
 	}
 	if hw.Memory.RecommendedWorkingSetBytes != nil && *hw.Memory.RecommendedWorkingSetBytes > 0 {
 		total := *hw.Memory.RecommendedWorkingSetBytes
-		usedByInference := hw.Memory.ModelWeightsBytes + hw.Memory.KvCacheBytes + hw.Memory.ComputeBufferBytes
+		physicalTotal := hw.Memory.TotalBytes
+		if physicalTotal == 0 {
+			physicalTotal = hw.Memory.SystemRamTotalBytes
+		}
+		if physicalTotal > 0 && total > physicalTotal {
+			total = physicalTotal
+		}
+		usedByInference := saturatingAddUint64(
+			hw.Memory.ModelWeightsBytes,
+			hw.Memory.KvCacheBytes,
+			hw.Memory.ComputeBufferBytes,
+		)
 		var headroom uint64
 		if total > usedByInference {
 			headroom = total - usedByInference
@@ -129,17 +145,87 @@ func freeAndTotalMemoryBytes(hw wire.SystemTelemetryHardware) (freeBytes, totalB
 		if hw.Memory.FreeHeadroomBytes > 0 && hw.Memory.FreeHeadroomBytes < headroom {
 			headroom = hw.Memory.FreeHeadroomBytes
 		}
+		// Bound working-set headroom by remaining physical unified memory so an
+		// exhausted host with FreeHeadroomBytes == 0 never reports free capacity.
+		if physicalTotal > 0 {
+			accountedUsed := saturatingAddUint64(
+				usedByInference,
+				hw.Memory.ActiveAppsBytes,
+				derefUint64Ptr(hw.Memory.PinnedRetrievalBytes),
+				derefUint64Ptr(hw.Memory.MultimodalBytes),
+				derefUint64Ptr(hw.Memory.VoiceBytes),
+				derefUint64Ptr(hw.Memory.OsWiredBytes),
+				derefUint64Ptr(hw.Memory.CompressedBytes),
+			)
+			effectiveUsed := max(hw.Memory.UsedBytes, accountedUsed)
+			if effectiveUsed >= physicalTotal {
+				headroom = 0
+			} else if effectiveUsed > 0 {
+				headroom = min(headroom, physicalTotal-effectiveUsed)
+			}
+		}
+		if hw.Memory.SystemRamTotalBytes > 0 {
+			if hw.Memory.SystemRamAvailableBytes > 0 {
+				headroom = min(headroom, hw.Memory.SystemRamAvailableBytes)
+			} else if hw.Memory.SystemRamUsedBytes >= hw.Memory.SystemRamTotalBytes {
+				headroom = 0
+			} else if hw.Memory.SystemRamUsedBytes > 0 {
+				headroom = min(headroom, hw.Memory.SystemRamTotalBytes-hw.Memory.SystemRamUsedBytes)
+			}
+		}
 		return headroom, total
 	}
 	total := hw.Memory.TotalBytes
 	if total == 0 {
 		total = hw.Memory.SystemRamTotalBytes
 	}
-	return min(hw.Memory.FreeHeadroomBytes, total), total
+	free := min(hw.Memory.FreeHeadroomBytes, total)
+	if total > 0 && hw.Memory.UsedBytes > 0 {
+		if hw.Memory.UsedBytes >= total {
+			free = 0
+		} else {
+			free = min(free, total-hw.Memory.UsedBytes)
+		}
+	}
+	return free, total
+}
+
+func derefUint64Ptr(p *uint64) uint64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func isFiniteNonNegative(v float64) bool {
+	return isFinite(v) && v >= 0
+}
+
+func saturatingAddUint64(vals ...uint64) uint64 {
+	var sum uint64
+	for _, v := range vals {
+		next, carry := bits.Add64(sum, v, 0)
+		if carry != 0 {
+			return math.MaxUint64
+		}
+		sum = next
+	}
+	return sum
 }
 
 func round1(v float64) float64 {
-	return math.Round(v*10) / 10
+	if !isFinite(v) {
+		return 0
+	}
+	r := math.Round(v*10) / 10
+	if r == 0 {
+		return 0
+	}
+	return r
 }
 
 func clampFloat(v, low, high float64) float64 {

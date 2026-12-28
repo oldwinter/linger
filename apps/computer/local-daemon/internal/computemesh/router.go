@@ -1,9 +1,9 @@
 package computemesh
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -91,6 +91,7 @@ type RouteDecision struct {
 
 type peerRecord struct {
 	node                PeerNode
+	rttInvalid          bool
 	circuitState        CircuitState
 	consecutiveFailures int
 	openedAt            time.Time
@@ -149,18 +150,20 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 		peer.DiscoverySource = DiscoverySourceLocal
 	}
 	// Resolve fastest reachable endpoint when AltEndpoints are supplied (e.g., LAN mDNS + Tailscale).
-	resolvedURL, resolvedSrc, resolvedRTT := resolveBestEndpoint(peer)
+	resolvedURL, resolvedSrc, resolvedRTT, validRTT := resolveBestEndpointWithValidity(peer)
 	if !peer.IsLocal && resolvedURL == "" {
 		return fmt.Errorf("%w: remote peer requires a non-empty endpoint", ErrInvalidPeer)
 	}
 	peer.EndpointURL = resolvedURL
 	peer.DiscoverySource = resolvedSrc
 	peer.RTTMs = resolvedRTT
+	rttInvalid := !peer.IsLocal && !validRTT
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if existing, ok := r.peers[peer.PeerID]; ok {
-		existing.node = clonePeerNode(peer)
+		existing.node = sanitizeClonedPeer(clonePeerNode(peer))
+		existing.rttInvalid = rttInvalid
 		if !peer.IsLocal && len(r.peers) > r.cfg.MaxPeers {
 			now := r.now()
 			for len(r.peers) > r.cfg.MaxPeers {
@@ -184,7 +187,8 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 		}
 	}
 	r.peers[peer.PeerID] = &peerRecord{
-		node:         clonePeerNode(peer),
+		node:         sanitizeClonedPeer(clonePeerNode(peer)),
+		rttInvalid:   rttInvalid,
 		circuitState: CircuitClosed,
 	}
 	return nil
@@ -245,6 +249,7 @@ func (r *MeshRouter) UpdateTelemetry(peerID string, snap wire.SystemTelemetrySna
 	rec.node.Online = true
 	if isValidRTT(rttMs) {
 		rec.node.RTTMs = rttMs
+		rec.rttInvalid = false
 	}
 	return true
 }
@@ -292,7 +297,11 @@ func (r *MeshRouter) SnapshotPeers() []PeerRuntimeStatus {
 		freeBytes, totalBytes := freeAndTotalMemoryBytes(rec.node.Telemetry.Hardware)
 		var opensUntil *time.Time
 		if state == CircuitOpen && !rec.openedAt.IsZero() {
-			until := rec.openedAt.Add(r.cfg.OpenCooldown)
+			anchor := rec.openedAt
+			if now.Before(anchor) {
+				anchor = now
+			}
+			until := anchor.Add(r.cfg.OpenCooldown)
 			opensUntil = &until
 		}
 		out = append(out, PeerRuntimeStatus{
@@ -302,7 +311,7 @@ func (r *MeshRouter) SnapshotPeers() []PeerRuntimeStatus {
 			CircuitOpensUntil:   opensUntil,
 			FreeMemoryBytes:     freeBytes,
 			TotalMemoryBytes:    totalBytes,
-			ActiveQueueDepth:    rec.node.Telemetry.Inference.QueuedRequestsCount + rec.node.Telemetry.Inference.ActiveRequestsCount,
+			ActiveQueueDepth:    saturatingAddUint64(rec.node.Telemetry.Inference.QueuedRequestsCount, rec.node.Telemetry.Inference.ActiveRequestsCount),
 			ThermallyHealthy:    !isPeerThermallyUnhealthy(rec.node.Telemetry),
 		})
 	}
@@ -320,21 +329,35 @@ func (r *MeshRouter) SnapshotPeers() []PeerRuntimeStatus {
 // peers are unavailable or circuit-broken.
 func (r *MeshRouter) SelectPeer(req RouteRequest) (RouteDecision, error) {
 	r.mu.RLock()
+	now := r.now()
+	if r.hasFutureOpenCircuitLocked(now) {
+		r.mu.RUnlock()
+		r.reanchorOpenCircuits()
+		r.mu.RLock()
+		now = r.now()
+	}
 	defer r.mu.RUnlock()
 
-	now := r.now()
 	maxRTT := req.MaxAcceptableRTTMs
-	if maxRTT <= 0 {
+	if !isFinite(maxRTT) || maxRTT <= 0 {
 		maxRTT = defaultMaxRTTMs
 	}
 
 	candidates := make([]CandidateEvaluation, 0, len(r.peers))
 	var bestRemote *candidatePick
 	var localPick *candidatePick
+	hasRemotePeer := false
 
 	for _, rec := range r.peers {
+		if !rec.node.IsLocal {
+			hasRemotePeer = true
+		}
 		state := r.effectiveCircuitStateLocked(rec, now)
-		eval, warm := r.evaluateCandidate(rec.node, state, req, maxRTT, now)
+		peer := rec.node
+		if !peer.IsLocal && rec.rttInvalid {
+			peer.RTTMs = math.NaN()
+		}
+		eval, warm := r.evaluateCandidate(peer, state, req, maxRTT, now)
 		candidates = append(candidates, eval)
 		if !eval.Eligible {
 			continue
@@ -345,9 +368,10 @@ func (r *MeshRouter) SelectPeer(req RouteRequest) (RouteDecision, error) {
 			warm: warm,
 		}
 		if rec.node.IsLocal {
-			localPick = pick
-		} else if bestRemote == nil || pick.eval.Score.Total > bestRemote.eval.Score.Total ||
-			(pick.eval.Score.Total == bestRemote.eval.Score.Total && pick.node.PeerID < bestRemote.node.PeerID) {
+			if isBetterCandidate(pick, localPick) {
+				localPick = pick
+			}
+		} else if isBetterCandidate(pick, bestRemote) {
 			bestRemote = pick
 		}
 	}
@@ -419,7 +443,7 @@ func (r *MeshRouter) SelectPeer(req RouteRequest) (RouteDecision, error) {
 
 	if localPick != nil {
 		reason := "fallback_to_local"
-		if len(r.peers) == 1 {
+		if !hasRemotePeer {
 			reason = "local_only_node"
 		}
 		return RouteDecision{
@@ -447,6 +471,36 @@ type candidatePick struct {
 	warm bool
 }
 
+func isBetterCandidate(a, b *candidatePick) bool {
+	if b == nil {
+		return true
+	}
+	if a.eval.Score.Total != b.eval.Score.Total {
+		return a.eval.Score.Total > b.eval.Score.Total
+	}
+	return a.node.PeerID < b.node.PeerID
+}
+
+func (r *MeshRouter) hasFutureOpenCircuitLocked(now time.Time) bool {
+	for _, rec := range r.peers {
+		if rec.circuitState == CircuitOpen && !rec.openedAt.IsZero() && now.Before(rec.openedAt) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *MeshRouter) reanchorOpenCircuits() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	for _, rec := range r.peers {
+		if rec.circuitState == CircuitOpen && !rec.openedAt.IsZero() && now.Before(rec.openedAt) {
+			rec.openedAt = now
+		}
+	}
+}
+
 func (r *MeshRouter) effectiveCircuitStateLocked(rec *peerRecord, now time.Time) CircuitState {
 	if rec.circuitState == CircuitOpen && !rec.openedAt.IsZero() && now.Sub(rec.openedAt) >= r.cfg.OpenCooldown {
 		return CircuitHalfOpen
@@ -470,7 +524,7 @@ func (r *MeshRouter) evaluateCandidate(
 		CircuitState:    circuit,
 	}
 
-	if slices.Contains(req.ExcludePeerIDs, peer.PeerID) {
+	if containsTrimmedID(req.ExcludePeerIDs, peer.PeerID) {
 		eval.RejectReason = "excluded_by_request"
 		return eval, false
 	}
@@ -490,13 +544,22 @@ func (r *MeshRouter) evaluateCandidate(
 		eval.RejectReason = "thermal_throttled"
 		return eval, false
 	}
-	if peer.Telemetry.Hardware.Memory.MemoryPressure == "critical" {
+	if strings.EqualFold(strings.TrimSpace(peer.Telemetry.Hardware.Memory.MemoryPressure), "critical") {
 		eval.RejectReason = "memory_pressure_critical"
 		return eval, false
 	}
-	if !peer.IsLocal && peer.RTTMs > maxRTT {
-		eval.RejectReason = "rtt_exceeds_limit"
-		return eval, false
+	if !peer.IsLocal {
+		if !isValidRTT(peer.RTTMs) {
+			eval.RejectReason = "invalid_rtt"
+			return eval, false
+		}
+		if !isFinite(maxRTT) || maxRTT <= 0 {
+			maxRTT = defaultMaxRTTMs
+		}
+		if peer.RTTMs > maxRTT {
+			eval.RejectReason = "rtt_exceeds_limit"
+			return eval, false
+		}
 	}
 
 	wantModel := strings.TrimSpace(req.ModelID)
@@ -589,11 +652,18 @@ func (r *MeshRouter) evaluateCandidate(
 }
 
 func resolveBestEndpoint(peer PeerNode) (string, DiscoverySource, float64) {
+	u, src, rtt, _ := resolveBestEndpointWithValidity(peer)
+	return u, src, rtt
+}
+
+func resolveBestEndpointWithValidity(peer PeerNode) (string, DiscoverySource, float64, bool) {
 	bestURL := strings.TrimSpace(peer.EndpointURL)
 	bestSrc := peer.DiscoverySource
-	bestRTT := peer.RTTMs
-	if !isValidRTT(bestRTT) {
-		bestRTT = math.Inf(1)
+	bestRTT := math.Inf(1)
+	hasValidRTT := false
+	if bestURL != "" && isValidRTT(peer.RTTMs) {
+		bestRTT = peer.RTTMs
+		hasValidRTT = true
 	}
 
 	for _, alt := range peer.AltEndpoints {
@@ -601,27 +671,60 @@ func resolveBestEndpoint(peer PeerNode) (string, DiscoverySource, float64) {
 		if u == "" {
 			continue
 		}
-		altRTT := alt.RTTMs
-		if !isValidRTT(altRTT) {
-			altRTT = math.Inf(1)
+		altValid := isValidRTT(alt.RTTMs)
+		altRTT := math.Inf(1)
+		if altValid {
+			altRTT = alt.RTTMs
 		}
 		if bestURL == "" {
-			bestURL, bestSrc, bestRTT = u, alt.Source, altRTT
+			bestURL, bestSrc, bestRTT, hasValidRTT = u, alt.Source, altRTT, altValid
 			continue
 		}
 		// Prefer LAN mDNS over Tailscale when RTT is comparable or lower.
-		if altRTT < bestRTT || (alt.Source == DiscoverySourceMDNS && bestSrc == DiscoverySourceTailscale && altRTT <= bestRTT+3.0) {
-			bestURL, bestSrc, bestRTT = u, alt.Source, altRTT
+		preferMDNS := alt.Source == DiscoverySourceMDNS && bestSrc == DiscoverySourceTailscale &&
+			((altValid && (!hasValidRTT || altRTT <= bestRTT+3.0)) || (!hasValidRTT && !altValid))
+		if altRTT < bestRTT || preferMDNS {
+			bestURL, bestSrc, bestRTT, hasValidRTT = u, alt.Source, altRTT, altValid
 		}
 	}
-	if !isValidRTT(bestRTT) {
-		bestRTT = 0
+	if !hasValidRTT {
+		return bestURL, bestSrc, 0, false
 	}
-	return bestURL, bestSrc, bestRTT
+	return bestURL, bestSrc, bestRTT, true
+}
+
+func sanitizeClonedPeer(p PeerNode) PeerNode {
+	for i := range p.AltEndpoints {
+		if !isFinite(p.AltEndpoints[i].RTTMs) {
+			p.AltEndpoints[i].RTTMs = -1
+		}
+	}
+	return p
 }
 
 func isValidRTT(rttMs float64) bool {
-	return !math.IsNaN(rttMs) && !math.IsInf(rttMs, 0) && rttMs >= 0
+	return isFiniteNonNegative(rttMs)
+}
+
+func containsTrimmedID(ids []string, target string) bool {
+	for _, id := range ids {
+		if strings.TrimSpace(id) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeThermalForDiagnosis(th wire.SystemTelemetryThermal) wire.SystemTelemetryThermal {
+	if th.CpuSpeedLimitPct != nil && !isFiniteNonNegative(*th.CpuSpeedLimitPct) {
+		th.CpuSpeedLimitPct = nil
+	}
+	if th.GpuTempC == nil || th.ThrottleTempC == nil ||
+		!isFinite(*th.GpuTempC) || !isFinite(*th.ThrottleTempC) || *th.ThrottleTempC <= 0 {
+		th.GpuTempC = nil
+		th.ThrottleTempC = nil
+	}
+	return th
 }
 
 func isPeerThermallyUnhealthy(snap wire.SystemTelemetrySnapshot) bool {
@@ -629,16 +732,20 @@ func isPeerThermallyUnhealthy(snap wire.SystemTelemetrySnapshot) bool {
 	if th.Throttling {
 		return true
 	}
-	if th.CpuSpeedLimitPct != nil && *th.CpuSpeedLimitPct < 90 {
+	if th.CpuSpeedLimitPct != nil && isFiniteNonNegative(*th.CpuSpeedLimitPct) && *th.CpuSpeedLimitPct < 90 {
 		return true
 	}
-	if th.GpuTempC != nil && th.ThrottleTempC != nil && *th.GpuTempC >= *th.ThrottleTempC-4 {
+	if th.GpuTempC != nil && th.ThrottleTempC != nil &&
+		isFinite(*th.GpuTempC) && isFinite(*th.ThrottleTempC) &&
+		*th.ThrottleTempC > 0 && *th.GpuTempC >= *th.ThrottleTempC-4 {
 		return true
 	}
-	if strings.EqualFold(th.State, "critical") {
+	if strings.EqualFold(strings.TrimSpace(th.State), "critical") {
 		return true
 	}
-	diag := telemetry.DiagnoseBottleneck(snap.Hardware, snap.Inference)
+	hw := snap.Hardware
+	hw.Thermal = sanitizeThermalForDiagnosis(th)
+	diag := telemetry.DiagnoseBottleneck(hw, snap.Inference)
 	return diag.Kind == "thermal_throttled"
 }
 
@@ -652,12 +759,13 @@ func scoreThermalHealth(th wire.SystemTelemetryThermal) float64 {
 	case "critical":
 		score = 0
 	}
-	if th.GpuTempC != nil && th.ThrottleTempC != nil && *th.ThrottleTempC > 0 {
+	if th.GpuTempC != nil && th.ThrottleTempC != nil &&
+		isFinite(*th.GpuTempC) && isFinite(*th.ThrottleTempC) && *th.ThrottleTempC > 0 {
 		margin := *th.ThrottleTempC - *th.GpuTempC
 		if margin < 12 {
 			score -= (12 - margin) * 0.5
 		}
-	} else if th.SocTempC != nil && *th.SocTempC > 75 {
+	} else if th.SocTempC != nil && isFinite(*th.SocTempC) && *th.SocTempC > 75 {
 		score -= (*th.SocTempC - 75) * 0.25
 	}
 	return clampFloat(score, 0, 10)
@@ -704,6 +812,9 @@ func cloneTelemetrySnapshot(s wire.SystemTelemetrySnapshot) wire.SystemTelemetry
 	cp.Hardware.AneCores = clonePtr(s.Hardware.AneCores)
 
 	cp.Hardware.Memory.RecommendedWorkingSetBytes = clonePtr(s.Hardware.Memory.RecommendedWorkingSetBytes)
+	cp.Hardware.Memory.PinnedRetrievalBytes = clonePtr(s.Hardware.Memory.PinnedRetrievalBytes)
+	cp.Hardware.Memory.MultimodalBytes = clonePtr(s.Hardware.Memory.MultimodalBytes)
+	cp.Hardware.Memory.VoiceBytes = clonePtr(s.Hardware.Memory.VoiceBytes)
 	cp.Hardware.Memory.OsWiredBytes = clonePtr(s.Hardware.Memory.OsWiredBytes)
 	cp.Hardware.Memory.CompressedBytes = clonePtr(s.Hardware.Memory.CompressedBytes)
 	cp.Hardware.Memory.VramTotalBytes = clonePtr(s.Hardware.Memory.VramTotalBytes)
@@ -767,7 +878,9 @@ func cloneTelemetrySnapshot(s wire.SystemTelemetrySnapshot) wire.SystemTelemetry
 	cp.Inference.TtftP95Ms = clonePtr(s.Inference.TtftP95Ms)
 	cp.Inference.TheoreticalDecodeCeilingTokS = clonePtr(s.Inference.TheoreticalDecodeCeilingTokS)
 	cp.Inference.BandwidthEfficiencyPct = clonePtr(s.Inference.BandwidthEfficiencyPct)
+	cp.Inference.RequestsDeferred = clonePtr(s.Inference.RequestsDeferred)
 	cp.Inference.KvCacheUsedPct = clonePtr(s.Inference.KvCacheUsedPct)
+	cp.Inference.KvCacheUsageRatio = clonePtr(s.Inference.KvCacheUsageRatio)
 	cp.Inference.PrefixCacheHitRatePct = clonePtr(s.Inference.PrefixCacheHitRatePct)
 	cp.Inference.Bottleneck.DominantFactorPct = clonePtr(s.Inference.Bottleneck.DominantFactorPct)
 
@@ -779,6 +892,27 @@ func cloneTelemetrySnapshot(s wire.SystemTelemetrySnapshot) wire.SystemTelemetry
 			m.KeepAliveRemainingSec = clonePtr(m.KeepAliveRemainingSec)
 			m.WarmDecodeTokS = clonePtr(m.WarmDecodeTokS)
 			m.WarmPrefillTokS = clonePtr(m.WarmPrefillTokS)
+			m.TrainedContextTokens = clonePtr(m.TrainedContextTokens)
+			m.KvCacheUsageRatio = clonePtr(m.KvCacheUsageRatio)
+			m.RequestsDeferred = clonePtr(m.RequestsDeferred)
+			m.HotCacheUsedBytes = clonePtr(m.HotCacheUsedBytes)
+			m.HotCacheMaxBytes = clonePtr(m.HotCacheMaxBytes)
+			m.PagedSsdCacheUsedBytes = clonePtr(m.PagedSsdCacheUsedBytes)
+			m.PagedSsdCacheMaxBytes = clonePtr(m.PagedSsdCacheMaxBytes)
+			m.CacheEfficiency = clonePtr(m.CacheEfficiency)
+			m.AvgPrefillTps = clonePtr(m.AvgPrefillTps)
+			m.AvgGenerationTps = clonePtr(m.AvgGenerationTps)
+			m.AnePrefillAvailable = clonePtr(m.AnePrefillAvailable)
+			m.NativeKernelActive = clonePtr(m.NativeKernelActive)
+			m.CustomKernelsAvailable = clonePtr(m.CustomKernelsAvailable)
+			m.CustomKernelsTotal = clonePtr(m.CustomKernelsTotal)
+			m.WaitingRequests = clonePtr(m.WaitingRequests)
+			m.PrefillingRequests = clonePtr(m.PrefillingRequests)
+			m.GeneratingRequests = clonePtr(m.GeneratingRequests)
+			m.PreflightRejections = clonePtr(m.PreflightRejections)
+			m.OldestActiveSeconds = clonePtr(m.OldestActiveSeconds)
+			m.Stalled = clonePtr(m.Stalled)
+			m.MemoryGuardGb = clonePtr(m.MemoryGuardGb)
 			models[i] = m
 		}
 		cp.Inference.LoadedModels = models
@@ -807,6 +941,32 @@ func cloneTelemetrySnapshot(s wire.SystemTelemetrySnapshot) wire.SystemTelemetry
 			reqs[i] = req
 		}
 		cp.Inference.Requests = reqs
+	}
+
+	cp.HistoryDelta = clonePtr(s.HistoryDelta)
+	if s.History != nil {
+		history := make([]wire.SystemTelemetryHistorySample, len(s.History))
+		for i, h := range s.History {
+			h.TtftMs = clonePtr(h.TtftMs)
+			h.SwapUsedBytes = clonePtr(h.SwapUsedBytes)
+			h.GpuUtilPct = clonePtr(h.GpuUtilPct)
+			h.SystemPowerW = clonePtr(h.SystemPowerW)
+			h.GpuTempC = clonePtr(h.GpuTempC)
+			history[i] = h
+		}
+		cp.History = history
+	}
+
+	cp.EventsDelta = clonePtr(s.EventsDelta)
+	if s.Events != nil {
+		events := make([]wire.SystemTelemetryEvent, len(s.Events))
+		for i, ev := range s.Events {
+			if ev.Detail != nil {
+				ev.Detail = append(json.RawMessage(nil), ev.Detail...)
+			}
+			events[i] = ev
+		}
+		cp.Events = events
 	}
 
 	return cp
