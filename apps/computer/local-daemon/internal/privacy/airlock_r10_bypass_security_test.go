@@ -252,6 +252,23 @@ func TestAirlockVector2RedactedThinkingEncryptedContentAndSignatureBypass(t *tes
 				anthropicBlockBody("assistant", map[string]any{"type": "text", "text": "summary", "citations": []map[string]any{
 					{"type": "web_search_result_location", "encrypted_index": "EjRWeJCrze8="},
 				}})},
+			{"thinking_forged_signature_opaque", "/v1/messages",
+				anthropicBlockBody("assistant", map[string]any{
+					"type": "thinking", "thinking": "Checking normal steps.",
+					"signature": "EqoBCkYICxgCKkB9z8y7x6w5v4u3t2s1r0q9p8o7n6m5l4k3j2i1h0g",
+				})},
+			{"thinking_forged_signature_short_base64", "/v1/messages",
+				anthropicBlockBody("assistant", map[string]any{
+					"type": "thinking", "thinking": "clean", "signature": "EjRWeJCrze8=",
+				})},
+			{"non_thinking_forged_signature_opaque", "/v1/messages",
+				anthropicBlockBody("assistant", map[string]any{
+					"type": "text", "text": "clean", "signature": "clean-forged-sig",
+				})},
+			{"thinking_non_string_signature_opaque", "/v1/messages",
+				anthropicBlockBody("assistant", map[string]any{
+					"type": "thinking", "thinking": "clean", "signature": []string{"opaque"},
+				})},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -383,6 +400,16 @@ func TestAirlockVector2RedactedThinkingEncryptedContentAndSignatureBypass(t *tes
 			)); code != http.StatusForbidden {
 				t.Fatalf("%s tampered redacted_thinking = %d, want 403", label, code)
 			}
+			if code := doPost("/v1/messages", anthropicBlockBody("assistant",
+				map[string]any{"type": "thinking", "thinking": "Done.", "signature": thinkingSig + "X"},
+			)); code != http.StatusForbidden {
+				t.Fatalf("%s tampered thinking signature = %d, want 403", label, code)
+			}
+			if code := doPost("/v1/messages", anthropicBlockBody("assistant",
+				map[string]any{"type": "thinking", "thinking": "Done.", "signature": redactedBlob},
+			)); code != http.StatusForbidden {
+				t.Fatalf("%s cross-kind signature replay = %d, want 403", label, code)
+			}
 			if code := doPost("/v1/responses", responsesInputBody(
 				map[string]any{"type": "reasoning", "encrypted_content": redactedBlob},
 			)); code != http.StatusForbidden {
@@ -391,6 +418,11 @@ func TestAirlockVector2RedactedThinkingEncryptedContentAndSignatureBypass(t *tes
 			activeSession = "sess-" + label + "-b"
 			if code := doPost("/v1/messages", turn2Anthropic); code != http.StatusForbidden {
 				t.Fatalf("%s cross-session replay = %d, want 403", label, code)
+			}
+			if code := doPost("/v1/messages", anthropicBlockBody("assistant",
+				map[string]any{"type": "thinking", "thinking": "Done.", "signature": thinkingSig},
+			)); code != http.StatusForbidden {
+				t.Fatalf("%s cross-session signature replay = %d, want 403", label, code)
 			}
 		}
 
@@ -596,6 +628,140 @@ func TestAirlockVector4MediaTypeAndMimeTypeParameterSmuggling(t *testing.T) {
 			} {
 				assertAllowedClean(t, PolicyModeStrict, "/v1/messages", anthropicDocBody(src))
 			}
+		}
+	})
+}
+
+func TestAirlockSchemaMismatchTypeConfusedScalarBypass(t *testing.T) {
+	t.Parallel()
+
+	awsKey := testFakeAWSKey()
+	pemKey := testFakePEMKey()
+	escAWS := `\u0041` + "KIA" + "0000TESTFAKE9999"
+	dataURIAWS := "data:text/plain;base64," + base64.StdEncoding.EncodeToString([]byte("secret="+awsKey))
+	dupJSONAWS := `{"k":"` + awsKey + `","k":"clean"}`
+
+	cases := []struct {
+		name         string
+		endpoint     string
+		body         map[string]any
+		leak         string
+		alwaysBlocks bool // true when secret is PEM or lives in a read-only/decoded inspection slot
+	}{
+		{"function_call_scalar_aws", "/v1/chat/completions",
+			chatMessagesBody(map[string]any{"role": "assistant", "function_call": awsKey}), awsKey, false},
+		{"function_call_scalar_pem", "/v1/chat/completions",
+			chatMessagesBody(map[string]any{"role": "assistant", "function_call": pemKey}), "TESTKEYMATERIAL0123456789ABCDEF", true},
+		{"function_call_scalar_data_uri_aws", "/v1/chat/completions",
+			chatMessagesBody(map[string]any{"role": "assistant", "function_call": dataURIAWS}), awsKey, true},
+		{"function_call_scalar_dup_json_aws", "/v1/chat/completions",
+			chatMessagesBody(map[string]any{"role": "assistant", "function_call": dupJSONAWS}), awsKey, true},
+		{"function_scalar_aws", "/v1/chat/completions",
+			chatMessagesBody(map[string]any{"role": "assistant", "function": awsKey}), awsKey, false},
+		{"tool_calls_scalar_aws", "/v1/chat/completions",
+			chatMessagesBody(map[string]any{"role": "assistant", "tool_calls": awsKey}), awsKey, false},
+		{"tool_calls_scalar_unicode_aws", "/v1/chat/completions",
+			chatMessagesBody(map[string]any{"role": "assistant", "tool_calls": escAWS}), awsKey, true},
+		{"tool_calls_array_of_strings_aws", "/v1/chat/completions",
+			chatMessagesBody(map[string]any{"role": "assistant", "tool_calls": []any{awsKey}}), awsKey, false},
+		{"tool_calls_array_of_strings_pem", "/v1/chat/completions",
+			chatMessagesBody(map[string]any{"role": "assistant", "tool_calls": []any{pemKey}}), "TESTKEYMATERIAL0123456789ABCDEF", true},
+		{"tool_calls_array_of_strings_data_uri_aws", "/v1/chat/completions",
+			chatMessagesBody(map[string]any{"role": "assistant", "tool_calls": []any{dataURIAWS}}), awsKey, true},
+		{"tool_calls_nested_array_aws", "/v1/chat/completions",
+			chatMessagesBody(map[string]any{"role": "assistant", "tool_calls": []any{[]any{awsKey}}}), awsKey, false},
+		{"citations_scalar_aws", "/v1/messages",
+			anthropicBlockBody("assistant", map[string]any{"type": "text", "text": "ok", "citations": awsKey}), awsKey, false},
+		{"citations_scalar_data_uri_aws", "/v1/messages",
+			anthropicBlockBody("assistant", map[string]any{"type": "text", "text": "ok", "citations": dataURIAWS}), awsKey, true},
+		{"citations_array_of_strings_unicode_aws", "/v1/messages",
+			anthropicBlockBody("assistant", map[string]any{"type": "text", "text": "ok", "citations": []any{escAWS}}), awsKey, true},
+		{"annotations_scalar_aws", "/v1/chat/completions",
+			chatMessagesBody(map[string]any{"role": "assistant", "content": "ok", "annotations": awsKey}), awsKey, false},
+		{"annotations_array_of_strings_data_uri_aws", "/v1/responses",
+			responsesInputBody(map[string]any{"type": "message", "content": []map[string]any{
+				{"type": "output_text", "text": "ok", "annotations": []any{dataURIAWS}},
+			}}), awsKey, true},
+		{"cache_control_scalar_aws", "/v1/messages",
+			anthropicBlockBody("user", map[string]any{"type": "text", "text": "ok", "cache_control": awsKey}), awsKey, true},
+		{"cache_control_array_of_strings_data_uri_aws", "/v1/messages",
+			anthropicBlockBody("user", map[string]any{"type": "text", "text": "ok", "cache_control": []any{dataURIAWS}}), awsKey, true},
+		{"top_level_tools_scalar_aws", "/v1/responses",
+			map[string]any{"model": "gpt-5", "tools": awsKey, "input": "hello"}, awsKey, false},
+		{"top_level_tools_array_of_strings_aws", "/v1/responses",
+			map[string]any{"model": "gpt-5", "tools": []any{awsKey}, "input": "hello"}, awsKey, false},
+	}
+
+	for _, tc := range cases {
+		t.Run("strict/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			assertBlockedBothTransports(t, PolicyModeStrict, tc.endpoint, tc.body, tc.leak)
+		})
+		for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModePermissive} {
+			t.Run(string(mode)+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				raw, err := json.Marshal(tc.body)
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				var upstreamSeen string
+				upstreamCalls := 0
+				handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					upstreamCalls++
+					b, _ := io.ReadAll(r.Body)
+					upstreamSeen = string(b)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"ok":true}`)
+				}), AirlockConfig{
+					Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+					Policy:   NewPolicyEngine(makePolicyForMode(mode)),
+					Vault:    NewVault(VaultConfig{}),
+					Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+				})
+				req := httptest.NewRequest(http.MethodPost, tc.endpoint, bytes.NewReader(raw))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				if tc.alwaysBlocks && (mode == PolicyModeStandard || tc.leak != "TESTKEYMATERIAL0123456789ABCDEF") {
+					if rec.Code != http.StatusForbidden || upstreamCalls != 0 {
+						t.Fatalf("mode=%s status=%d calls=%d body=%s, want 403/0", mode, rec.Code, upstreamCalls, rec.Body.String())
+					}
+					return
+				}
+				if rec.Code == http.StatusForbidden {
+					if upstreamCalls != 0 {
+						t.Fatalf("mode=%s blocked yet upstream called %d times", mode, upstreamCalls)
+					}
+					return
+				}
+				if rec.Code != http.StatusOK || rec.Header().Get(HeaderAirlockAction) != string(ActionPseudonymize) {
+					t.Fatalf("mode=%s status=%d action=%q body=%s, want 200 pseudonymize or 403 block",
+						mode, rec.Code, rec.Header().Get(HeaderAirlockAction), rec.Body.String())
+				}
+				if strings.Contains(upstreamSeen, tc.leak) || strings.Contains(upstreamSeen, escAWS) {
+					t.Fatalf("mode=%s leaked raw secret upstream: %s", mode, upstreamSeen)
+				}
+			})
+		}
+	}
+
+	t.Run("direct_collectPromptAllStrings_handles_scalar_string", func(t *testing.T) {
+		t.Parallel()
+		var slots []textSlot
+		collectPromptAllStrings(awsKey, 0, &slots, nil)
+		if len(slots) == 0 {
+			t.Fatalf("collectPromptAllStrings dropped scalar string")
+		}
+		found := false
+		for _, s := range slots {
+			if s.get() == awsKey {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("collectPromptAllStrings did not capture scalar string %q", awsKey)
 		}
 	})
 }

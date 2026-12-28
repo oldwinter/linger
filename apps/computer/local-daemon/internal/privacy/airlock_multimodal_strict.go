@@ -297,11 +297,51 @@ func collectStringOrNestedSlots(parent map[string]any, key string, allowStandalo
 	if !exists || val == nil {
 		return
 	}
-	raw, isStr := val.(string)
-	if !isStr {
+	if _, isStr := val.(string); !isStr {
 		collectPromptAllStrings(val, 0, slots, nil)
 		return
 	}
+	collectStringValueSlots(
+		func() string {
+			s, _ := parent[key].(string)
+			return s
+		},
+		func(v string) {
+			parent[key] = v
+		},
+		allowStandaloneBase64,
+		slots,
+	)
+}
+
+func collectSliceStringOrNestedSlots(items []any, idx int, allowStandaloneBase64 bool, slots *[]textSlot) {
+	if idx < 0 || idx >= len(items) || items[idx] == nil {
+		return
+	}
+	if _, isStr := items[idx].(string); !isStr {
+		collectPromptAllStrings(items[idx], 0, slots, nil)
+		return
+	}
+	collectStringValueSlots(
+		func() string {
+			s, _ := items[idx].(string)
+			return s
+		},
+		func(v string) {
+			items[idx] = v
+		},
+		allowStandaloneBase64,
+		slots,
+	)
+}
+
+func collectStringValueSlots(
+	getVal func() string,
+	setVal func(string),
+	allowStandaloneBase64 bool,
+	slots *[]textSlot,
+) {
+	raw := getVal()
 	if raw == "" {
 		return
 	}
@@ -312,31 +352,41 @@ func collectStringOrNestedSlots(parent map[string]any, key string, allowStandalo
 	// only so clean base64 text documents do not false-positive on Shannon
 	// entropy.
 	*slots = append(*slots, textSlot{
-		get: func() string {
-			s, _ := parent[key].(string)
-			return s
-		},
-		set: func(v string) {
-			parent[key] = v
-		},
+		get:            getVal,
+		set:            setVal,
 		structuredOnly: decodedAuditable,
 	})
 	if ok {
 		appendReadOnlyTextSlot(decodedText, false, slots)
+		return
+	}
+	if unescaped, changed := unescapeJSONUnicodeEscapes(raw); changed {
+		appendReadOnlyTextSlot(unescaped, false, slots)
+	}
+	if looksLikeJSONContainerOrString(raw) {
+		harvestEmbeddedStringSecrets(raw, 1, func(s string) {
+			appendReadOnlyTextSlot(s, false, slots)
+		})
 	}
 }
 
 // collectTopLevelMCPToolSlots inspects OpenAI Responses-style top-level MCP
-// tool entries (tools[i].type == "mcp") without disturbing ordinary function
-// tool JSON schemas.
+// tool entries (tools[i].type == "mcp") and any schema-mismatched non-object
+// tools entries without disturbing ordinary function tool JSON schemas.
 func collectTopLevelMCPToolSlots(doc map[string]any, slots *[]textSlot) {
-	tools, ok := doc["tools"].([]any)
-	if !ok {
+	toolsVal, hasTools := doc["tools"]
+	if !hasTools || toolsVal == nil {
 		return
 	}
-	for _, item := range tools {
+	tools, ok := toolsVal.([]any)
+	if !ok {
+		collectStringOrNestedSlots(doc, "tools", false, slots)
+		return
+	}
+	for i, item := range tools {
 		toolObj, ok := item.(map[string]any)
 		if !ok {
+			collectSliceStringOrNestedSlots(tools, i, false, slots)
 			continue
 		}
 		if normalizeSourceType(stringField(toolObj, "type")) != "mcp" {
@@ -675,6 +725,12 @@ func checkContentObjectOpaqueMultimodal(m map[string]any, trusted opaqueTokenChe
 			return "encrypted_index", true
 		}
 	}
+	if sigVal, hasSig := m["signature"]; hasSig && sigVal != nil {
+		sigStr, isStr := sigVal.(string)
+		if !isStr || (strings.TrimSpace(sigStr) != "" && (trusted == nil || !trusted(opaqueTokenSignature, sigStr))) {
+			return "signature", true
+		}
+	}
 	if imgVal, hasImg := m["image_url"]; hasImg || lowerType == "image_url" || lowerType == "input_image" {
 		if isOpaqueImageURLValue(imgVal) {
 			return "image_url", true
@@ -707,8 +763,11 @@ func checkContentObjectOpaqueMultimodal(m map[string]any, trusted opaqueTokenChe
 		return "input_audio", true
 	}
 	if audioObj, ok := m["audio"].(map[string]any); ok {
-		if data, _ := audioObj["data"].(string); strings.TrimSpace(data) != "" {
-			return "audio.data", true
+		if dataVal, hasData := audioObj["data"]; hasData && dataVal != nil {
+			dataStr, isStr := dataVal.(string)
+			if !isStr || strings.TrimSpace(dataStr) != "" {
+				return "audio.data", true
+			}
 		}
 	}
 	return "", false

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,8 @@ const (
 
 	defaultMaxOpaqueTokensPerSession = 256
 	maxOpaqueTokenCaptureBytes       = 1 << 20
+	maxOpaqueSSELineBytes            = defaultMaxSSELineBytes
+	maxOpaqueSSEEventBytes           = maxOpaqueTokenCaptureBytes
 	maxOpaqueSignatureBlocks         = 32
 	maxOpaqueSignatureAccumBytes     = 64 * 1024
 )
@@ -370,13 +373,18 @@ func captureOpenAIResponsesItemOpaqueTokens(vault *Vault, sessionID string, item
 // opaqueTokenSSEObserver taps raw upstream SSE bytes without modifying them
 // and records upstream-issued opaque reasoning tokens into the session Vault.
 type opaqueTokenSSEObserver struct {
-	vault         *Vault
-	sessionID     string
-	proto         WireProtocol
-	lineBuf       string
-	discardLine   bool
-	sigAccum      map[int]*strings.Builder
-	sigOverflowed map[int]bool
+	vault           *Vault
+	sessionID       string
+	proto           WireProtocol
+	sawFirstLine    bool
+	lineBuf         string
+	discardLine     bool
+	eventData       strings.Builder
+	hasEventData    bool
+	discardEvent    bool
+	captureDisabled bool
+	sigAccum        map[int]*strings.Builder
+	sigOverflowed   map[int]struct{}
 }
 
 func newOpaqueTokenSSEObserver(vault *Vault, sessionID string, proto WireProtocol) *opaqueTokenSSEObserver {
@@ -391,17 +399,21 @@ func newOpaqueTokenSSEObserver(vault *Vault, sessionID string, proto WireProtoco
 }
 
 func (o *opaqueTokenSSEObserver) Write(p []byte) {
-	if o == nil || len(p) == 0 {
+	if o == nil || o.captureDisabled || len(p) == 0 {
 		return
 	}
 	s := string(p)
 	for len(s) > 0 {
+		if o.captureDisabled {
+			return
+		}
 		nl := strings.IndexByte(s, '\n')
 		if nl < 0 {
 			if !o.discardLine {
-				if len(o.lineBuf)+len(s) > defaultMaxSSELineBytes {
+				if len(o.lineBuf)+len(s) > maxOpaqueSSELineBytes {
 					o.lineBuf = ""
 					o.discardLine = true
+					o.markCurrentEventOversized()
 				} else {
 					o.lineBuf += s
 				}
@@ -414,8 +426,9 @@ func (o *opaqueTokenSSEObserver) Write(p []byte) {
 			o.discardLine = false
 			continue
 		}
-		if len(o.lineBuf)+len(chunk) > defaultMaxSSELineBytes {
+		if len(o.lineBuf)+len(chunk) > maxOpaqueSSELineBytes {
 			o.lineBuf = ""
+			o.markCurrentEventOversized()
 			continue
 		}
 		line := strings.TrimSuffix(o.lineBuf+chunk, "\r")
@@ -424,22 +437,99 @@ func (o *opaqueTokenSSEObserver) Write(p []byte) {
 	}
 }
 
-func (o *opaqueTokenSSEObserver) Flush() {
+// Finish closes the SSE observer. On a clean EOF it flushes a complete trailing
+// JSON SSE event if present; on read errors or premature closes it discards all
+// partial buffers. Unfinished incremental signature buffers that never received
+// content_block_stop are always discarded.
+func (o *opaqueTokenSSEObserver) Finish(cleanEOF bool) {
 	if o == nil {
 		return
 	}
-	if !o.discardLine && o.lineBuf != "" {
-		o.processLine(strings.TrimSuffix(o.lineBuf, "\r"))
-		o.lineBuf = ""
+	if cleanEOF && !o.captureDisabled {
+		if !o.discardLine && o.lineBuf != "" {
+			line := strings.TrimSuffix(o.lineBuf, "\r")
+			o.lineBuf = ""
+			o.processLine(line)
+		}
+		if !o.discardEvent && o.hasEventData {
+			o.dispatchEvent()
+		}
 	}
-	o.flushAllSignatures()
+	o.lineBuf = ""
+	o.discardLine = false
+	o.eventData.Reset()
+	o.hasEventData = false
+	o.discardEvent = false
+	o.discardPendingSignatures()
 }
 
 func (o *opaqueTokenSSEObserver) processLine(line string) {
-	if !strings.HasPrefix(line, "data:") {
+	if o.captureDisabled {
 		return
 	}
-	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if !o.sawFirstLine {
+		o.sawFirstLine = true
+		line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+	}
+	if line == "" {
+		o.dispatchEvent()
+		return
+	}
+	if o.discardEvent || strings.HasPrefix(line, ":") {
+		return
+	}
+	if line == "data" {
+		o.appendEventData("")
+		return
+	}
+	if strings.HasPrefix(line, "data:") {
+		val := line[len("data:"):]
+		if len(val) > 0 && val[0] == ' ' {
+			val = val[1:]
+		}
+		o.appendEventData(val)
+	}
+}
+
+func (o *opaqueTokenSSEObserver) appendEventData(val string) {
+	if o.discardEvent || o.captureDisabled {
+		return
+	}
+	extra := len(val)
+	if o.hasEventData {
+		extra++
+	}
+	if o.eventData.Len()+extra > maxOpaqueSSEEventBytes {
+		o.markCurrentEventOversized()
+		return
+	}
+	if o.hasEventData {
+		o.eventData.WriteByte('\n')
+	}
+	o.eventData.WriteString(val)
+	o.hasEventData = true
+}
+
+func (o *opaqueTokenSSEObserver) markCurrentEventOversized() {
+	o.eventData.Reset()
+	o.hasEventData = false
+	o.discardEvent = true
+	o.taintActiveSignatures()
+}
+
+func (o *opaqueTokenSSEObserver) dispatchEvent() {
+	if o.discardEvent {
+		o.eventData.Reset()
+		o.hasEventData = false
+		o.discardEvent = false
+		return
+	}
+	if !o.hasEventData {
+		return
+	}
+	payload := strings.TrimSpace(o.eventData.String())
+	o.eventData.Reset()
+	o.hasEventData = false
 	if payload == "" || payload == "[DONE]" || payload[0] != '{' {
 		return
 	}
@@ -459,6 +549,9 @@ func (o *opaqueTokenSSEObserver) processAnthropicFrame(frame map[string]any) {
 	frameType := normalizeSourceType(stringField(frame, "type"))
 	switch frameType {
 	case "content_block_start":
+		if idx, ok := nonNegativeIntField(frame, "index"); ok {
+			delete(o.sigAccum, idx)
+		}
 		if block, ok := frame["content_block"].(map[string]any); ok {
 			captureAnthropicBlockOpaqueTokens(o.vault, o.sessionID, block)
 		}
@@ -474,7 +567,10 @@ func (o *opaqueTokenSSEObserver) processAnthropicFrame(frame map[string]any) {
 			if sigPart == "" {
 				return
 			}
-			idx := intField(frame, "index")
+			idx, ok := nonNegativeIntField(frame, "index")
+			if !ok {
+				return
+			}
 			o.appendSignatureDelta(idx, sigPart)
 		case "citations_delta":
 			if cit, ok := delta["citation"].(map[string]any); ok {
@@ -484,9 +580,11 @@ func (o *opaqueTokenSSEObserver) processAnthropicFrame(frame map[string]any) {
 			}
 		}
 	case "content_block_stop":
-		o.flushSignatureIndex(intField(frame, "index"))
+		if idx, ok := nonNegativeIntField(frame, "index"); ok {
+			o.commitSignatureIndex(idx)
+		}
 	case "message_stop":
-		o.flushAllSignatures()
+		o.discardPendingSignatures()
 	}
 }
 
@@ -505,33 +603,72 @@ func (o *opaqueTokenSSEObserver) processOpenAIResponsesFrame(frame map[string]an
 }
 
 func (o *opaqueTokenSSEObserver) appendSignatureDelta(idx int, part string) {
-	if o.sigOverflowed[idx] {
+	if o.captureDisabled {
 		return
 	}
-	if o.sigAccum == nil {
-		o.sigAccum = make(map[int]*strings.Builder)
+	if _, overflowed := o.sigOverflowed[idx]; overflowed {
+		return
 	}
 	buf, exists := o.sigAccum[idx]
 	if !exists {
-		if len(o.sigAccum) >= maxOpaqueSignatureBlocks {
+		if len(o.sigAccum)+len(o.sigOverflowed) >= maxOpaqueSignatureBlocks {
+			o.taintCapture()
 			return
+		}
+		if len(part) > maxOpaqueSignatureAccumBytes {
+			o.markSignatureOverflowed(idx)
+			return
+		}
+		if o.sigAccum == nil {
+			o.sigAccum = make(map[int]*strings.Builder)
 		}
 		buf = &strings.Builder{}
 		o.sigAccum[idx] = buf
-	}
-	if buf.Len()+len(part) > maxOpaqueSignatureAccumBytes {
+	} else if buf.Len()+len(part) > maxOpaqueSignatureAccumBytes {
 		delete(o.sigAccum, idx)
-		if o.sigOverflowed == nil {
-			o.sigOverflowed = make(map[int]bool)
-		}
-		o.sigOverflowed[idx] = true
+		o.markSignatureOverflowed(idx)
 		return
 	}
 	buf.WriteString(part)
 }
 
-func (o *opaqueTokenSSEObserver) flushSignatureIndex(idx int) {
-	if o.sigAccum == nil {
+func (o *opaqueTokenSSEObserver) markSignatureOverflowed(idx int) {
+	if _, exists := o.sigOverflowed[idx]; exists {
+		return
+	}
+	if len(o.sigAccum)+len(o.sigOverflowed) >= maxOpaqueSignatureBlocks {
+		o.taintCapture()
+		return
+	}
+	if o.sigOverflowed == nil {
+		o.sigOverflowed = make(map[int]struct{})
+	}
+	o.sigOverflowed[idx] = struct{}{}
+}
+
+func (o *opaqueTokenSSEObserver) taintActiveSignatures() {
+	if len(o.sigAccum) == 0 {
+		return
+	}
+	if o.sigOverflowed == nil {
+		o.sigOverflowed = make(map[int]struct{}, len(o.sigAccum))
+	}
+	for idx := range o.sigAccum {
+		delete(o.sigAccum, idx)
+		o.sigOverflowed[idx] = struct{}{}
+	}
+	if len(o.sigOverflowed) > maxOpaqueSignatureBlocks {
+		o.taintCapture()
+	}
+}
+
+func (o *opaqueTokenSSEObserver) commitSignatureIndex(idx int) {
+	if o.captureDisabled {
+		return
+	}
+	if _, overflowed := o.sigOverflowed[idx]; overflowed {
+		delete(o.sigOverflowed, idx)
+		delete(o.sigAccum, idx)
 		return
 	}
 	if buf, exists := o.sigAccum[idx]; exists {
@@ -540,24 +677,35 @@ func (o *opaqueTokenSSEObserver) flushSignatureIndex(idx int) {
 		}
 		delete(o.sigAccum, idx)
 	}
-	delete(o.sigOverflowed, idx)
 }
 
-func (o *opaqueTokenSSEObserver) flushAllSignatures() {
-	for idx, buf := range o.sigAccum {
-		if sig := buf.String(); sig != "" {
-			o.vault.recordOpaqueToken(o.sessionID, opaqueTokenSignature, sig)
-		}
-		delete(o.sigAccum, idx)
+func (o *opaqueTokenSSEObserver) discardPendingSignatures() {
+	if o.sigAccum != nil {
+		clear(o.sigAccum)
+		o.sigAccum = nil
 	}
-	clear(o.sigOverflowed)
+	if o.sigOverflowed != nil {
+		clear(o.sigOverflowed)
+		o.sigOverflowed = nil
+	}
 }
 
-func intField(m map[string]any, key string) int {
-	if v, ok := m[key].(float64); ok {
-		return int(v)
+func (o *opaqueTokenSSEObserver) taintCapture() {
+	o.captureDisabled = true
+	o.lineBuf = ""
+	o.discardLine = false
+	o.eventData.Reset()
+	o.hasEventData = false
+	o.discardEvent = false
+	o.discardPendingSignatures()
+}
+
+func nonNegativeIntField(m map[string]any, key string) (int, bool) {
+	v, ok := m[key].(float64)
+	if !ok || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > math.MaxInt32 || math.Trunc(v) != v {
+		return 0, false
 	}
-	return 0
+	return int(v), true
 }
 
 type opaqueTokenCaptureReadCloser struct {
@@ -568,10 +716,10 @@ type opaqueTokenCaptureReadCloser struct {
 	doneOnce sync.Once
 }
 
-func (r *opaqueTokenCaptureReadCloser) finish() {
+func (r *opaqueTokenCaptureReadCloser) finish(cleanEOF bool) {
 	r.doneOnce.Do(func() {
 		if r.observer != nil {
-			r.observer.Flush()
+			r.observer.Finish(cleanEOF)
 		}
 		if r.onDone != nil {
 			r.onDone(r.bytes)
@@ -583,17 +731,17 @@ func (r *opaqueTokenCaptureReadCloser) Read(p []byte) (int, error) {
 	n, err := r.src.Read(p)
 	if n > 0 {
 		r.bytes += int64(n)
-		if r.observer != nil {
+		if r.observer != nil && (err == nil || errors.Is(err, io.EOF)) {
 			r.observer.Write(p[:n])
 		}
 	}
-	if errors.Is(err, io.EOF) {
-		r.finish()
+	if err != nil {
+		r.finish(errors.Is(err, io.EOF))
 	}
 	return n, err
 }
 
 func (r *opaqueTokenCaptureReadCloser) Close() error {
-	r.finish()
+	r.finish(false)
 	return r.src.Close()
 }

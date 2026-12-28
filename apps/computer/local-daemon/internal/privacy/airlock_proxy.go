@@ -993,6 +993,7 @@ type airlockResponseWriter struct {
 	streamingRaw     bool
 	needsRehydration bool
 	captureTokens    bool
+	writeFailed      bool
 	sse              *SSERehydrator
 	tokenObserver    *opaqueTokenSSEObserver
 	jsonBuf          bytes.Buffer
@@ -1090,12 +1091,17 @@ func (w *airlockResponseWriter) Write(p []byte) (int, error) {
 			out := w.sse.ProcessChunk(string(p))
 			if out != "" {
 				if _, err := io.WriteString(w.dst, out); err != nil {
+					w.writeFailed = true
 					return 0, err
 				}
 			}
 			return len(p), nil
 		}
-		return w.dst.Write(p)
+		n, err := w.dst.Write(p)
+		if err != nil {
+			w.writeFailed = true
+		}
+		return n, err
 	}
 	if w.streamingRaw {
 		return w.dst.Write(p)
@@ -1118,7 +1124,7 @@ func (w *airlockResponseWriter) Flush() {
 func (w *airlockResponseWriter) finish() {
 	if w.isSSE {
 		if w.tokenObserver != nil {
-			w.tokenObserver.Flush()
+			w.tokenObserver.Finish(!w.writeFailed)
 		}
 		rehydratedCount := 0
 		if w.sse != nil {
