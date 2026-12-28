@@ -56,6 +56,9 @@ func (s *CommentService) Update(ctx context.Context, input UpdateInput) (Comment
 		if thread.DocumentID != commentDocumentID || thread.CreatorTenantID != commentTenantID {
 			return CommentResult{}, pgx.ErrNoRows
 		}
+		if err := requireActiveHumanEnterpriseMembership(ctx, tx, thread.CreatorTenantID, input.AccountID, ""); err != nil {
+			return CommentResult{}, err
+		}
 		preflightThreadID = thread.ID
 		preflightDocumentID = thread.DocumentID
 		preflightTenantID = thread.CreatorTenantID
@@ -67,7 +70,7 @@ func (s *CommentService) Update(ctx context.Context, input UpdateInput) (Comment
 			return CommentResult{}, err
 		}
 	}
-	authority, err := lockAndConfirmCommentMutationAuthority(ctx, queries, input.AccountID, input.CommentID)
+	authority, err := lockAndConfirmCommentMutationAuthority(ctx, tx, queries, input.AccountID, input.CommentID)
 	if err != nil {
 		return CommentResult{}, err
 	}
@@ -120,7 +123,7 @@ func (s *CommentService) Delete(ctx context.Context, input DeleteInput) (Comment
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
-	authority, err := lockAndConfirmCommentMutationAuthority(ctx, queries, input.AccountID, input.CommentID)
+	authority, err := lockAndConfirmCommentMutationAuthority(ctx, tx, queries, input.AccountID, input.CommentID)
 	if err != nil {
 		return CommentResult{}, err
 	}
@@ -147,11 +150,13 @@ func (s *CommentService) Delete(ctx context.Context, input DeleteInput) (Comment
 }
 
 // lockAndConfirmCommentMutationAuthority acquires the canonical row locks on
-// the Thread and Comment, then re-reads mutation authority in a separate READ
-// COMMITTED statement so membership or document-access changes committed while
-// waiting on those row locks are observed before writing.
+// the Thread and Comment, then re-reads mutation authority and active
+// Enterprise membership in separate READ COMMITTED statements so membership or
+// document-access changes committed while waiting on those row locks are
+// observed before writing.
 func lockAndConfirmCommentMutationAuthority(
 	ctx context.Context,
+	tx pgx.Tx,
 	queries *store.Queries,
 	accountID, commentID string,
 ) (store.GetRoomDocumentCommentMutationAuthorityRow, error) {
@@ -178,6 +183,9 @@ func lockAndConfirmCommentMutationAuthority(
 		confirmed.DeletedAt.Valid != locked.DeletedAt.Valid ||
 		(confirmed.DeletedAt.Valid && !confirmed.DeletedAt.Time.Equal(locked.DeletedAt.Time)) {
 		return store.GetRoomDocumentCommentMutationAuthorityRow{}, pgx.ErrNoRows
+	}
+	if err := requireActiveHumanEnterpriseMembership(ctx, tx, confirmed.TenantID, accountID, confirmed.CallerActorID); err != nil {
+		return store.GetRoomDocumentCommentMutationAuthorityRow{}, err
 	}
 	return confirmed, nil
 }

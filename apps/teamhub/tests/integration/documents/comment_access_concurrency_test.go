@@ -503,6 +503,310 @@ func TestCommentRowLockWaitRechecksCommittedMembershipChanges(t *testing.T) {
 		document.ErrCommentForbidden,
 	)
 
+	// Restore Charlie active membership and test direct (non-principal) Agent ReplyForAgent suspension during wait.
+	if _, err := f.pool.Exec(ctx, `UPDATE enterprise_memberships SET status='active' WHERE id=$1`, f.memberCharlieID); err != nil {
+		t.Fatal(err)
+	}
+	runUnderThreadRowLock(t, "ReplyForAgent(direct row-lock enterprise suspension)",
+		func(callCtx context.Context) error {
+			_, callErr := f.comments.ReplyForAgent(callCtx, document.AgentReplyInput{
+				AgentManagementID: f.agentMgmtRoomOnly,
+				ThreadID:          f.activeThreadID,
+				IdempotencyKey:    "row-lock-agent-direct-suspended-" + f.suffix,
+				Segments:          []document.Segment{{Type: "text", Content: "stale direct reply after suspension"}},
+			})
+			return callErr
+		},
+		func(mutCtx context.Context) error {
+			_, err := f.pool.Exec(mutCtx, `UPDATE enterprise_memberships SET status='suspended' WHERE id=$1`, f.memberCharlieID)
+			return err
+		},
+		document.ErrCommentForbidden,
+	)
+
+	// Re-grant Dave collaborator access to test human enterprise suspension during row-lock waits.
+	if _, err := f.pool.Exec(ctx, `UPDATE document_direct_collaborators SET status='active', revoked_at=NULL, version=version+1 WHERE id=$1`, f.collabDaveID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. Human Reply blocked on FOR UPDATE OF thread while enterprise membership
+	// transitions active -> suspended -> pgx.ErrNoRows, zero writes.
+	runUnderThreadRowLock(t, "Reply(row-lock human enterprise suspension)",
+		func(callCtx context.Context) error {
+			_, callErr := f.comments.Reply(callCtx, document.ReplyInput{
+				AccountID: f.accDave, ThreadID: f.activeThreadID,
+				Segments: []document.Segment{{Type: "text", Content: "stale human reply after suspension"}},
+			})
+			return callErr
+		},
+		func(mutCtx context.Context) error {
+			_, err := f.pool.Exec(mutCtx, `UPDATE enterprise_memberships SET status='suspended' WHERE id=$1`, f.memberDaveID)
+			return err
+		},
+		pgx.ErrNoRows,
+	)
+
+	if _, err := f.pool.Exec(ctx, `UPDATE enterprise_memberships SET status='active' WHERE id=$1`, f.memberDaveID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 7. Human Update blocked on FOR UPDATE OF thread, comment while enterprise
+	// membership transitions active -> suspended -> pgx.ErrNoRows, body unchanged.
+	runUnderThreadRowLock(t, "Update(row-lock human enterprise suspension)",
+		func(callCtx context.Context) error {
+			_, callErr := f.comments.Update(callCtx, document.UpdateInput{
+				AccountID: f.accDave, CommentID: daveCommentID, ExpectedVersion: 1,
+				Segments: []document.Segment{{Type: "text", Content: "stale human edit after suspension"}},
+			})
+			return callErr
+		},
+		func(mutCtx context.Context) error {
+			_, err := f.pool.Exec(mutCtx, `UPDATE enterprise_memberships SET status='suspended' WHERE id=$1`, f.memberDaveID)
+			return err
+		},
+		pgx.ErrNoRows,
+	)
+	if err := f.pool.QueryRow(ctx, `SELECT body,version_number FROM room_document_comments WHERE id=$1`, daveCommentID).Scan(&bodyAfter, &versionAfter); err != nil {
+		t.Fatal(err)
+	}
+	if bodyAfter != "Dave row-lock seed" || versionAfter != 1 {
+		t.Fatalf("suspended Update modified comment=(%q, %d) want unchanged", bodyAfter, versionAfter)
+	}
+
+	if _, err := f.pool.Exec(ctx, `UPDATE enterprise_memberships SET status='active' WHERE id=$1`, f.memberDaveID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 8. Human Delete blocked on FOR UPDATE OF thread, comment while enterprise
+	// membership transitions active -> suspended -> pgx.ErrNoRows, undeleted v1.
+	runUnderThreadRowLock(t, "Delete(row-lock human enterprise suspension)",
+		func(callCtx context.Context) error {
+			_, callErr := f.comments.Delete(callCtx, document.DeleteInput{
+				AccountID: f.accDave, CommentID: daveCommentID, ExpectedVersion: 1,
+			})
+			return callErr
+		},
+		func(mutCtx context.Context) error {
+			_, err := f.pool.Exec(mutCtx, `UPDATE enterprise_memberships SET status='suspended' WHERE id=$1`, f.memberDaveID)
+			return err
+		},
+		pgx.ErrNoRows,
+	)
+	if err := f.pool.QueryRow(ctx, `SELECT deleted_at,version_number FROM room_document_comments WHERE id=$1`, daveCommentID).Scan(&deletedAt, &versionAfter); err != nil {
+		t.Fatal(err)
+	}
+	if deletedAt != nil || versionAfter != 1 {
+		t.Fatalf("suspended Delete modified comment=(deleted_at=%v, version=%d) want undeleted v1", deletedAt, versionAfter)
+	}
+
+	if failures := f.tracer.Failures(); failures != 0 {
+		t.Fatalf("observed %d serialization or deadlock failures", failures)
+	}
+}
+
+func TestCommentCreateThreadPreflightAndPostLockConsistency(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	f := newCommentAccessFixture(t, ctx)
+
+	selAnchor := &document.AnchorInput{QuotedText: "conc quote", BlockID: "blk_ct_conc"}
+
+	// 1. CreateThread blocked on LockAgents holds no row lock on documents and
+	// rejects with pgx.ErrNoRows when enterprise membership is suspended during wait.
+	beforeAdvisory := f.takeSnapshot(t, ctx)
+	blockerTx, err := f.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blockerTx.Rollback(ctx)
+	var blockerPID int
+	if err := blockerTx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&blockerPID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := blockerTx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "agent-authority|"+f.actorAgentAlice); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := blockerTx.Exec(ctx, `UPDATE enterprise_memberships SET status='suspended' WHERE id=$1`, f.memberDaveID); err != nil {
+		t.Fatal(err)
+	}
+	ctOpCtx, ctOpCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer ctOpCancel()
+	ctErrCh := make(chan error, 1)
+	go func() {
+		_, callErr := f.comments.CreateThread(ctOpCtx, document.CreateThreadInput{
+			AccountID: f.accDave, DocumentID: f.docID, Anchor: selAnchor,
+			Segments: f.validAgentRefSegments, DurableHead: f.durableHead,
+		})
+		ctErrCh <- callErr
+	}()
+	if early, waitErr := f.waitForLockWaiter(ctx, blockerPID, []string{"advisory"}, ctErrCh); early || waitErr != nil {
+		_ = blockerTx.Rollback(ctx)
+		ctOpCancel()
+		if !early {
+			_ = awaitCommentResult(t, "CreateThread(advisory abort)", ctErrCh)
+		}
+		t.Fatalf("CreateThread advisory wait failed (early=%v): %v", early, waitErr)
+	}
+	// Document row must remain unlocked while CreateThread waits on LockAgents.
+	checkCtx, checkCancel := context.WithTimeout(ctx, 3*time.Second)
+	checkTx, err := f.pool.BeginTx(checkCtx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		checkCancel()
+		t.Fatal(err)
+	}
+	var unlockedDoc string
+	if err := checkTx.QueryRow(checkCtx, `SELECT id FROM documents WHERE id=$1 FOR UPDATE NOWAIT`, f.docID).Scan(&unlockedDoc); err != nil {
+		_ = checkTx.Rollback(checkCtx)
+		checkCancel()
+		t.Fatalf("document row %s was locked while CreateThread waited on LockAgents: %v", f.docID, err)
+	}
+	_ = checkTx.Rollback(checkCtx)
+	checkCancel()
+	if err := blockerTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if callErr := awaitCommentResult(t, "CreateThread(suspended during LockAgents)", ctErrCh); !errors.Is(callErr, pgx.ErrNoRows) {
+		t.Fatalf("CreateThread after concurrent suspension err=%v want pgx.ErrNoRows", callErr)
+	}
+	if after := f.takeSnapshot(t, ctx); after != beforeAdvisory {
+		t.Fatalf("suspended CreateThread mutated state: before=%+v after=%+v", beforeAdvisory, after)
+	}
+
+	if _, err := f.pool.Exec(ctx, `UPDATE enterprise_memberships SET status='active' WHERE id=$1`, f.memberDaveID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Helper to hold FOR UPDATE on documents or document_versions while CreateThread waits on FOR SHARE.
+	runUnderLock := func(
+		t *testing.T,
+		label string,
+		lockSQL string,
+		lockArg string,
+		input document.CreateThreadInput,
+		mutateDuringWait func(context.Context, pgx.Tx) error,
+		wantErr error,
+	) {
+		t.Helper()
+		before := f.takeSnapshot(t, ctx)
+		holderTx, err := f.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			t.Fatalf("%s begin holder: %v", label, err)
+		}
+		defer holderTx.Rollback(ctx)
+		var holderPID int
+		if err := holderTx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
+			t.Fatalf("%s holder pid: %v", label, err)
+		}
+		if _, err := holderTx.Exec(ctx, lockSQL, lockArg); err != nil {
+			t.Fatalf("%s acquire holder lock: %v", label, err)
+		}
+		opCtx, opCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer opCancel()
+		errCh := make(chan error, 1)
+		go func() {
+			_, callErr := f.comments.CreateThread(opCtx, input)
+			errCh <- callErr
+		}()
+		if early, waitErr := f.waitForLockWaiter(ctx, holderPID, []string{"transactionid", "tuple"}, errCh); early || waitErr != nil {
+			_ = holderTx.Rollback(ctx)
+			opCancel()
+			if !early {
+				_ = awaitCommentResult(t, label+"(abort)", errCh)
+			}
+			t.Fatalf("%s wait on row lock failed (early=%v): %v", label, early, waitErr)
+		}
+		mutCtx, mutCancel := context.WithTimeout(ctx, 5*time.Second)
+		mutErr := mutateDuringWait(mutCtx, holderTx)
+		mutCancel()
+		if mutErr != nil {
+			_ = holderTx.Rollback(ctx)
+			opCancel()
+			_ = awaitCommentResult(t, label+"(mutate abort)", errCh)
+			t.Fatalf("%s mutate during wait: %v", label, mutErr)
+		}
+		if err := holderTx.Commit(ctx); err != nil {
+			opCancel()
+			_ = awaitCommentResult(t, label+"(commit abort)", errCh)
+			t.Fatalf("%s commit holder: %v", label, err)
+		}
+		if gotErr := awaitCommentResult(t, label, errCh); !errors.Is(gotErr, wantErr) {
+			t.Fatalf("%s err=%v want %v", label, gotErr, wantErr)
+		}
+		if after := f.takeSnapshot(t, ctx); after != before {
+			t.Fatalf("%s mutated state: before=%+v after=%+v", label, before, after)
+		}
+	}
+
+	// 2. Version-anchored CreateThread blocked on FOR SHARE OF version, document
+	// rejects with pgx.ErrNoRows when enterprise membership is suspended during wait.
+	runUnderLock(t, "CreateThread(version row-lock enterprise suspension)",
+		`SELECT id FROM documents WHERE id=$1 FOR UPDATE`, f.docID,
+		document.CreateThreadInput{
+			AccountID: f.accDave, DocumentID: f.docID, DocumentVersionID: f.docVersionID,
+			Segments: []document.Segment{{Type: "text", Content: "stale version thread"}},
+		},
+		func(mutCtx context.Context, _ pgx.Tx) error {
+			_, err := f.pool.Exec(mutCtx, `UPDATE enterprise_memberships SET status='suspended' WHERE id=$1`, f.memberDaveID)
+			return err
+		},
+		pgx.ErrNoRows,
+	)
+
+	if _, err := f.pool.Exec(ctx, `UPDATE enterprise_memberships SET status='active' WHERE id=$1`, f.memberDaveID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Selection-anchored CreateThread with DurableHead blocked on FOR SHARE
+	// OF document rejects with ErrCommentConflict when document_bodies advances
+	// to a newer version during wait, leaving zero persisted rows.
+	runUnderLock(t, "CreateThread(document body version advanced during row-lock wait)",
+		`SELECT id FROM documents WHERE id=$1 FOR UPDATE`, f.docID,
+		document.CreateThreadInput{
+			AccountID: f.accDave, DocumentID: f.docID, Anchor: selAnchor,
+			Segments: f.validAgentRefSegments, DurableHead: f.durableHead,
+		},
+		func(mutCtx context.Context, holderTx pgx.Tx) error {
+			_, err := holderTx.Exec(mutCtx, `UPDATE document_bodies SET seq=2, state=$2 WHERE document_id=$1`,
+				f.docID, []byte("advanced-body-2987"))
+			return err
+		},
+		document.ErrCommentConflict,
+	)
+
+	// 4. Version-anchored CreateThread blocked on FOR SHARE OF version, document
+	// rejects with pgx.ErrNoRows when collaborator access is revoked during wait.
+	runUnderLock(t, "CreateThread(version row-lock collaborator revocation)",
+		`SELECT id FROM documents WHERE id=$1 FOR UPDATE`, f.docID,
+		document.CreateThreadInput{
+			AccountID: f.accDave, DocumentID: f.docID, DocumentVersionID: f.docVersionID,
+			Segments: []document.Segment{{Type: "text", Content: "revoked version thread"}},
+		},
+		func(mutCtx context.Context, _ pgx.Tx) error {
+			_, err := f.pool.Exec(mutCtx, `UPDATE document_direct_collaborators SET status='revoked', revoked_at=now(), version=version+1 WHERE id=$1`, f.collabDaveID)
+			return err
+		},
+		pgx.ErrNoRows,
+	)
+
+	if _, err := f.pool.Exec(ctx, `UPDATE document_direct_collaborators SET status='active', revoked_at=NULL, version=version+1 WHERE id=$1`, f.collabDaveID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Version-anchored CreateThread blocked on FOR SHARE OF version, document
+	// rejects with pgx.ErrNoRows when the document is trashed during wait.
+	runUnderLock(t, "CreateThread(document trashed during version row-lock wait)",
+		`SELECT id FROM documents WHERE id=$1 FOR UPDATE`, f.docID,
+		document.CreateThreadInput{
+			AccountID: f.accDave, DocumentID: f.docID, DocumentVersionID: f.docVersionID,
+			Segments: []document.Segment{{Type: "text", Content: "trashed doc version thread"}},
+		},
+		func(mutCtx context.Context, holderTx pgx.Tx) error {
+			_, err := holderTx.Exec(mutCtx, `UPDATE documents SET status='trashed', trashed_at=now() WHERE id=$1`, f.docID)
+			return err
+		},
+		pgx.ErrNoRows,
+	)
+
 	if failures := f.tracer.Failures(); failures != 0 {
 		t.Fatalf("observed %d serialization or deadlock failures", failures)
 	}

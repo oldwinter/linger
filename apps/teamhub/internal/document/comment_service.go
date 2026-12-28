@@ -151,24 +151,42 @@ func (s *CommentService) CreateThread(ctx context.Context, input CreateThreadInp
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
-	referenceActors, err := prepareHumanAgentMentionReferences(
-		ctx, queries, input.DocumentID, input.CurrentContext,
-		mentionPrincipal{Kind: "human", ID: input.AccountID}, referenceActorIDs,
-	)
-	if err != nil {
-		return Result{}, err
-	}
-	authority, err := queries.GetRoomDocumentCommentCreateAuthority(ctx, store.GetRoomDocumentCommentCreateAuthorityParams{
+	// Non-locking authorization preflight before mention resolution and row
+	// locking so unauthorized, inactive-document, or suspended-member callers
+	// fail with uniform pgx.ErrNoRows before validating mentions or anchors.
+	preflight, err := queries.GetRoomDocumentCommentCreateAuthority(ctx, store.GetRoomDocumentCommentCreateAuthorityParams{
 		AccountID: input.AccountID, DocumentID: input.DocumentID,
 	})
 	if err != nil {
 		return Result{}, err
 	}
-	roomID, err := resolveMentionRoomID(ctx, tx, authority.TenantID, authority.DocumentID, authority.ActorID, input.CurrentContext)
+	if err := requireActiveHumanEnterpriseMembership(ctx, tx, preflight.TenantID, input.AccountID, preflight.ActorID); err != nil {
+		return Result{}, err
+	}
+	referenceActors, err := prepareHumanAgentMentionReferences(
+		ctx, queries, preflight.DocumentID, input.CurrentContext,
+		mentionPrincipal{Kind: "human", ID: input.AccountID}, referenceActorIDs,
+	)
 	if err != nil {
 		return Result{}, err
 	}
-	anchor, err := resolveCreateAnchor(ctx, queries, input)
+	// Acquire the canonical shared lock on the Document (and Version for
+	// version-anchored threads), then re-confirm anchor, Document authority,
+	// and active Enterprise membership in independent READ COMMITTED reads.
+	anchor, err := lockAndConfirmCreateAnchor(ctx, tx, queries, input)
+	if err != nil {
+		if errors.Is(err, ErrCommentInvalidInput) {
+			if _, authErr := confirmCreateAuthority(ctx, tx, queries, input.AccountID, preflight); authErr != nil {
+				return Result{}, authErr
+			}
+		}
+		return Result{}, err
+	}
+	authority, err := confirmCreateAuthority(ctx, tx, queries, input.AccountID, preflight)
+	if err != nil {
+		return Result{}, err
+	}
+	roomID, err := resolveMentionRoomID(ctx, tx, authority.TenantID, authority.DocumentID, authority.ActorID, input.CurrentContext)
 	if err != nil {
 		return Result{}, err
 	}
@@ -195,6 +213,147 @@ func (s *CommentService) CreateThread(ctx context.Context, input CreateThreadInp
 		return Result{}, err
 	}
 	return result, nil
+}
+
+func lockAndConfirmCreateAnchor(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	input CreateThreadInput,
+) (createAnchor, error) {
+	if input.Anchor != nil {
+		var lockedDocID string
+		if err := tx.QueryRow(ctx,
+			`SELECT id FROM documents WHERE id=$1 AND status='active' FOR SHARE`,
+			input.DocumentID,
+		).Scan(&lockedDocID); err != nil {
+			return createAnchor{}, err
+		}
+		var confirmedDocID string
+		if err := tx.QueryRow(ctx,
+			`SELECT id FROM documents WHERE id=$1 AND status='active' FOR SHARE`,
+			input.DocumentID,
+		).Scan(&confirmedDocID); err != nil {
+			return createAnchor{}, err
+		}
+		if confirmedDocID != lockedDocID {
+			return createAnchor{}, pgx.ErrNoRows
+		}
+		return resolveCreateAnchor(ctx, queries, input)
+	}
+	locked, err := resolveCreateAnchor(ctx, queries, input)
+	if err != nil {
+		return createAnchor{}, err
+	}
+	confirmed, err := resolveCreateAnchor(ctx, queries, input)
+	if err != nil {
+		return createAnchor{}, err
+	}
+	if confirmed != locked {
+		return createAnchor{}, ErrCommentInvalidInput
+	}
+	return confirmed, nil
+}
+
+func confirmCreateAuthority(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	accountID string,
+	preflight store.GetRoomDocumentCommentCreateAuthorityRow,
+) (store.GetRoomDocumentCommentCreateAuthorityRow, error) {
+	authority, err := queries.GetRoomDocumentCommentCreateAuthority(ctx, store.GetRoomDocumentCommentCreateAuthorityParams{
+		AccountID: accountID, DocumentID: preflight.DocumentID,
+	})
+	if err != nil {
+		return store.GetRoomDocumentCommentCreateAuthorityRow{}, err
+	}
+	if authority.DocumentID != preflight.DocumentID ||
+		authority.TenantID != preflight.TenantID ||
+		authority.ActorID != preflight.ActorID ||
+		authority.ActorKind != preflight.ActorKind {
+		return store.GetRoomDocumentCommentCreateAuthorityRow{}, pgx.ErrNoRows
+	}
+	if err := requireActiveHumanEnterpriseMembership(ctx, tx, authority.TenantID, accountID, authority.ActorID); err != nil {
+		return store.GetRoomDocumentCommentCreateAuthorityRow{}, err
+	}
+	return authority, nil
+}
+
+// requireActiveHumanEnterpriseMembership performs an independent READ COMMITTED
+// check confirming that the Human caller has no inactive Enterprise membership
+// in tenantID. Workspaces without enterprise_memberships rows pass unaffected.
+func requireActiveHumanEnterpriseMembership(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, accountID, actorID string,
+) error {
+	var blocked bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM enterprise_memberships em
+		WHERE em.tenant_id = $1
+		  AND (em.account_id = $2 OR ($3 <> '' AND em.actor_id = $3))
+		  AND em.status <> 'active'
+	)`, tenantID, accountID, actorID).Scan(&blocked); err != nil {
+		return err
+	}
+	if blocked {
+		return pgx.ErrNoRows
+	}
+	return nil
+}
+
+// requireActiveAgentEnterpriseMembership performs an independent READ COMMITTED
+// check mirroring agentcredential's Enterprise membership predicate so both
+// credential-bound and direct Agent comment replies stop on suspended owners.
+func requireActiveAgentEnterpriseMembership(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, agentManagementID string,
+) error {
+	var blocked bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM agent_registrations registration
+		WHERE registration.tenant_id = $1
+		  AND registration.agent_management_id = $2
+		  AND (
+		      EXISTS (
+		          SELECT 1 FROM enterprise_memberships em
+		          LEFT JOIN actors owner_actor
+		            ON owner_actor.tenant_id = em.tenant_id
+		           AND owner_actor.account_id = em.account_id
+		          WHERE em.tenant_id = registration.tenant_id
+		            AND em.status <> 'active'
+		            AND (
+		                em.actor_id IN (
+		                    registration.created_by_actor_id,
+		                    registration.represented_human_actor_id,
+		                    registration.user_artifact_owner_actor_id
+		                )
+		                OR owner_actor.id IN (
+		                    registration.created_by_actor_id,
+		                    registration.represented_human_actor_id,
+		                    registration.user_artifact_owner_actor_id
+		                )
+		            )
+		      )
+		      OR EXISTS (
+		          SELECT 1 FROM local_computers lc
+		          JOIN enterprise_memberships em
+		            ON em.tenant_id = lc.owner_tenant_id
+		           AND em.actor_id = lc.owner_actor_id
+		          WHERE lc.computer_id = registration.computer_id
+		            AND lc.owner_tenant_id = registration.tenant_id
+		            AND em.status <> 'active'
+		      )
+		  )
+	)`, tenantID, agentManagementID).Scan(&blocked); err != nil {
+		return err
+	}
+	if blocked {
+		return ErrCommentForbidden
+	}
+	return nil
 }
 
 func resolveCreateAnchor(

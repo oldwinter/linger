@@ -3,6 +3,7 @@ package document
 import (
 	"context"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -36,11 +37,14 @@ func (s *CommentService) ReplyForAgent(ctx context.Context, input AgentReplyInpu
 		PrincipalID: "agent:" + input.AgentManagementID, ThreadID: input.ThreadID,
 		IdempotencyKey: input.IdempotencyKey, ParentCommentID: input.ParentCommentID,
 		Segments: input.Segments,
-	}, func(ctx context.Context, queries *store.Queries, threadID string, referenceActorIDs []string) (string, []store.ListCurrentRoomDocumentCommentReferenceActorsRow, error) {
+	}, func(ctx context.Context, tx pgx.Tx, queries *store.Queries, threadID string, referenceActorIDs []string) (string, []store.ListCurrentRoomDocumentCommentReferenceActorsRow, error) {
 		thread, err := queries.GetRoomDocumentCommentThreadForAgent(ctx, store.GetRoomDocumentCommentThreadForAgentParams{
 			AgentManagementID: input.AgentManagementID, ThreadID: threadID,
 		})
 		if err != nil {
+			return "", nil, err
+		}
+		if err := requireActiveAgentEnterpriseMembership(ctx, tx, thread.CreatorTenantID, input.AgentManagementID); err != nil {
 			return "", nil, err
 		}
 		referenceActors, err := prepareHumanAgentMentionReferences(

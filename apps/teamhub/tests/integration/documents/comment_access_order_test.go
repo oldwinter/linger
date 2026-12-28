@@ -104,8 +104,11 @@ type commentAccessFixture struct {
 
 	roomA                  string
 	docID                  string
+	docVersionID           string
 	revID                  string
 	collabDaveID           string
+	collabSuspendedID      string
+	memberDaveID           string
 	memberCharlieID        string
 	memberSuspendedID      string
 	credAliceID            string
@@ -179,8 +182,11 @@ func newCommentAccessFixture(t *testing.T, ctx context.Context) *commentAccessFi
 		agentMgmtSuspendedOwner:  "agent_2987_so_" + suffix,
 		roomA:                    "room_2987_a_" + suffix,
 		docID:                    "doc_2987_" + suffix,
+		docVersionID:             "ver_2987_" + suffix,
 		revID:                    "rev_2987_" + suffix,
 		collabDaveID:             "collab_2987_dave_" + suffix,
+		collabSuspendedID:        "collab_2987_susp_" + suffix,
+		memberDaveID:             "mem_2987_dave_" + suffix,
 		memberCharlieID:          "mem_2987_charlie_" + suffix,
 		memberSuspendedID:        "mem_2987_susp_" + suffix,
 		credAliceID:              "cred_2987_a_" + suffix,
@@ -233,9 +239,11 @@ func newCommentAccessFixture(t *testing.T, ctx context.Context) *commentAccessFi
 			[]any{f.orgID, f.tenantA, f.suffix}},
 		{`INSERT INTO enterprise_memberships(id,org_id,tenant_id,account_id,actor_id,role,status,seat_occupied) VALUES
 			($1,$2,$3,$4,$5,'member','active',true),
-			($6,$2,$3,$7,$8,'member','suspended',true)`,
+			($6,$2,$3,$7,$8,'member','active',true),
+			($9,$2,$3,$10,$11,'member','suspended',true)`,
 			[]any{
-				f.memberCharlieID, f.orgID, f.tenantA, f.accCharlie, f.actorCharlie,
+				f.memberDaveID, f.orgID, f.tenantA, f.accDave, f.actorDave,
+				f.memberCharlieID, f.accCharlie, f.actorCharlie,
 				f.memberSuspendedID, f.accSuspended, f.actorSuspended,
 			}},
 		{`INSERT INTO agent_registrations(
@@ -293,9 +301,15 @@ func newCommentAccessFixture(t *testing.T, ctx context.Context) *commentAccessFi
 		{`INSERT INTO document_context_bindings(id,tenant_id,document_id,binding_kind,room_id,status,role)
 			VALUES('bind_2987_'||$1,$2,$3,'room',$4,'active','editor')`,
 			[]any{f.suffix, f.tenantA, f.docID, f.roomA}},
-		{`INSERT INTO document_direct_collaborators(id,tenant_id,document_id,target_actor_id,role,status,grantor_actor_id,version)
-			VALUES($1,$2,$3,$4,'viewer','active',$5,1)`,
-			[]any{f.collabDaveID, f.tenantA, f.docID, f.actorDave, f.actorAlice}},
+		{`INSERT INTO document_versions(
+			id,tenant_id,document_id,version_number,filename,representation_format,media_type,
+			size_bytes,sha256,content_object_id,source,created_by_actor_id
+		) VALUES($1,$2,$3,1,'spec.txt','plain_text','text/plain',1,repeat('b',64),$1||'_obj','ordinary_upload',$4)`,
+			[]any{f.docVersionID, f.tenantA, f.docID, f.actorAlice}},
+		{`INSERT INTO document_direct_collaborators(id,tenant_id,document_id,target_actor_id,role,status,grantor_actor_id,version) VALUES
+			($1,$2,$3,$4,'viewer','active',$5,1),
+			($6,$2,$3,$7,'viewer','active',$5,1)`,
+			[]any{f.collabDaveID, f.tenantA, f.docID, f.actorDave, f.actorAlice, f.collabSuspendedID, f.actorSuspended}},
 	}
 	for i, q := range seedQueries {
 		if _, err := f.pool.Exec(ctx, q.sql, q.args...); err != nil {
@@ -407,6 +421,8 @@ func TestCommentMutationAndReplyAuthorizeBeforeMentionResolution(t *testing.T) {
 			{"cross-tenant orphaned thread unknown ref", f.accBob, f.orphanedCommentID, f.unknownRefSegments},
 			{"authorized author orphaned thread plain", f.accAlice, f.orphanedCommentID, []document.Segment{{Type: "text", Content: "plain"}}},
 			{"authorized author orphaned thread valid ref", f.accAlice, f.orphanedCommentID, f.validAgentRefSegments},
+			{"suspended enterprise human unknown ref", f.accSuspended, f.activeCommentID, f.unknownRefSegments},
+			{"suspended enterprise human plain", f.accSuspended, f.activeCommentID, []document.Segment{{Type: "text", Content: "plain"}}},
 		}
 		for _, tc := range cases {
 			if _, err := f.comments.Update(ctx, document.UpdateInput{
@@ -435,6 +451,7 @@ func TestCommentMutationAndReplyAuthorizeBeforeMentionResolution(t *testing.T) {
 			{"same-tenant no-access", f.accCharlie, f.activeCommentID},
 			{"missing comment", f.accBob, "document_comment_missing_" + f.suffix},
 			{"orphaned thread by author", f.accAlice, f.orphanedCommentID},
+			{"suspended enterprise human", f.accSuspended, f.activeCommentID},
 		}
 		for _, tc := range cases {
 			if _, err := f.comments.Delete(ctx, document.DeleteInput{
@@ -463,6 +480,8 @@ func TestCommentMutationAndReplyAuthorizeBeforeMentionResolution(t *testing.T) {
 			{"same-tenant no-access unknown ref", f.accCharlie, f.activeThreadID, f.unknownRefSegments},
 			{"missing thread unknown ref", f.accBob, "document_thread_missing_" + f.suffix, f.unknownRefSegments},
 			{"orphaned thread unknown ref by authorized human", f.accAlice, f.orphanedThreadID, f.unknownRefSegments},
+			{"suspended enterprise human unknown ref", f.accSuspended, f.activeThreadID, f.unknownRefSegments},
+			{"suspended enterprise human plain", f.accSuspended, f.activeThreadID, []document.Segment{{Type: "text", Content: "plain"}}},
 		}
 		for _, tc := range cases {
 			if _, err := f.comments.Reply(ctx, document.ReplyInput{
@@ -543,6 +562,15 @@ func TestCommentMutationAndReplyAuthorizeBeforeMentionResolution(t *testing.T) {
 				Segments:          segs,
 			}); !errors.Is(err, document.ErrCommentForbidden) {
 				t.Fatalf("ReplyForAgent(suspended enterprise member, %s) err=%v want ErrCommentForbidden", label, err)
+			}
+			// Direct service call without Principal also enforces active enterprise membership.
+			if _, err := f.comments.ReplyForAgent(ctx, document.AgentReplyInput{
+				AgentManagementID: f.agentMgmtSuspendedOwner,
+				ThreadID:          f.activeThreadID,
+				IdempotencyKey:    "suspended-member-direct-" + label + "-" + f.suffix,
+				Segments:          segs,
+			}); !errors.Is(err, document.ErrCommentForbidden) {
+				t.Fatalf("ReplyForAgent(direct suspended enterprise member, %s) err=%v want ErrCommentForbidden", label, err)
 			}
 		}
 
@@ -789,6 +817,57 @@ func TestCommentMutationAndReplyAuthorizeBeforeMentionResolution(t *testing.T) {
 		}
 		if afterDeletedEdit := f.takeSnapshot(t, ctx); afterDeletedEdit != beforeDeletedEdit {
 			t.Fatalf("rejected deleted mutations modified state: before=%+v after=%+v", beforeDeletedEdit, afterDeletedEdit)
+		}
+	})
+
+	t.Run("CreateThread preflights authority and enterprise membership before mention and version anchor checks", func(t *testing.T) {
+		before := f.takeSnapshot(t, ctx)
+		selAnchor := &document.AnchorInput{QuotedText: "preflight quote", BlockID: "blk_create"}
+		unauthCases := []struct {
+			name  string
+			input document.CreateThreadInput
+		}{
+			{"cross-tenant unknown ref", document.CreateThreadInput{AccountID: f.accBob, DocumentID: f.docID, Anchor: selAnchor, Segments: f.unknownRefSegments, DurableHead: f.durableHead}},
+			{"same-tenant no-access unknown ref", document.CreateThreadInput{AccountID: f.accCharlie, DocumentID: f.docID, Anchor: selAnchor, Segments: f.unknownRefSegments, DurableHead: f.durableHead}},
+			{"missing doc unknown ref", document.CreateThreadInput{AccountID: f.accAlice, DocumentID: "doc_missing_" + f.suffix, Anchor: selAnchor, Segments: f.unknownRefSegments, DurableHead: f.durableHead}},
+			{"cross-tenant missing version", document.CreateThreadInput{AccountID: f.accBob, DocumentID: f.docID, DocumentVersionID: "ver_missing_" + f.suffix, Segments: []document.Segment{{Type: "text", Content: "hi"}}}},
+			{"suspended enterprise human unknown ref", document.CreateThreadInput{AccountID: f.accSuspended, DocumentID: f.docID, Anchor: selAnchor, Segments: f.unknownRefSegments, DurableHead: f.durableHead}},
+			{"suspended enterprise human version anchor", document.CreateThreadInput{AccountID: f.accSuspended, DocumentID: f.docID, DocumentVersionID: f.docVersionID, Segments: []document.Segment{{Type: "text", Content: "hi"}}}},
+		}
+		for _, tc := range unauthCases {
+			if _, err := f.comments.CreateThread(ctx, tc.input); !errors.Is(err, pgx.ErrNoRows) {
+				t.Fatalf("CreateThread(%s) err=%v want pgx.ErrNoRows", tc.name, err)
+			}
+		}
+		if _, err := f.comments.CreateThread(ctx, document.CreateThreadInput{
+			AccountID: f.accAlice, DocumentID: f.docID, Anchor: selAnchor,
+			Segments: f.unknownRefSegments, DurableHead: f.durableHead,
+		}); !errors.Is(err, document.ErrCommentInvalidInput) {
+			t.Fatalf("authorized CreateThread(unknown ref) err=%v want ErrCommentInvalidInput", err)
+		}
+		if _, err := f.comments.CreateThread(ctx, document.CreateThreadInput{
+			AccountID: f.accAlice, DocumentID: f.docID, DocumentVersionID: "ver_missing_" + f.suffix,
+			Segments: []document.Segment{{Type: "text", Content: "missing version"}},
+		}); !errors.Is(err, document.ErrCommentInvalidInput) {
+			t.Fatalf("authorized CreateThread(missing version) err=%v want ErrCommentInvalidInput", err)
+		}
+		if after := f.takeSnapshot(t, ctx); after != before {
+			t.Fatalf("rejected CreateThread calls mutated state: before=%+v after=%+v", before, after)
+		}
+		// Positive controls: version-anchored thread and active enterprise human selection thread succeed.
+		verCreated, err := f.comments.CreateThread(ctx, document.CreateThreadInput{
+			AccountID: f.accAlice, DocumentID: f.docID, DocumentVersionID: f.docVersionID,
+			Segments: []document.Segment{{Type: "text", Content: "Version anchored comment"}},
+		})
+		if err != nil || verCreated.Status != http.StatusCreated || verCreated.Thread.Anchor.DocumentVersionID != f.docVersionID {
+			t.Fatalf("CreateThread(valid version) = (%+v, %v), want 201 with version %s", verCreated, err, f.docVersionID)
+		}
+		daveCreated, err := f.comments.CreateThread(ctx, document.CreateThreadInput{
+			AccountID: f.accDave, DocumentID: f.docID, Anchor: selAnchor,
+			Segments: []document.Segment{{Type: "text", Content: "Active enterprise member thread"}},
+		})
+		if err != nil || daveCreated.Status != http.StatusCreated || daveCreated.Thread.ID == "" {
+			t.Fatalf("CreateThread(active enterprise member) = (%+v, %v), want 201", daveCreated, err)
 		}
 	})
 

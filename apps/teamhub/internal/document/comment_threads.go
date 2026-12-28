@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -51,6 +52,7 @@ type replyAuthority struct {
 type replyAuthorityResolver func(context.Context, *store.Queries, string) (replyAuthority, error)
 type replyAuthorityPreparer func(
 	context.Context,
+	pgx.Tx,
 	*store.Queries,
 	string,
 	[]string,
@@ -131,11 +133,14 @@ func (s *CommentService) Reply(ctx context.Context, input ReplyInput) (CommentRe
 	return s.reply(ctx, replyMutationInput{
 		PrincipalID: input.AccountID, ThreadID: input.ThreadID, ParentCommentID: input.ParentCommentID,
 		Segments: input.Segments, DurableHead: input.DurableHead, CurrentContext: input.CurrentContext,
-	}, func(ctx context.Context, queries *store.Queries, threadID string, referenceActorIDs []string) (string, []store.ListCurrentRoomDocumentCommentReferenceActorsRow, error) {
+	}, func(ctx context.Context, tx pgx.Tx, queries *store.Queries, threadID string, referenceActorIDs []string) (string, []store.ListCurrentRoomDocumentCommentReferenceActorsRow, error) {
 		thread, err := queries.GetRoomDocumentCommentThreadForAccount(ctx, store.GetRoomDocumentCommentThreadForAccountParams{
 			AccountID: input.AccountID, ThreadID: threadID,
 		})
 		if err != nil {
+			return "", nil, err
+		}
+		if err := requireActiveHumanEnterpriseMembership(ctx, tx, thread.CreatorTenantID, input.AccountID, ""); err != nil {
 			return "", nil, err
 		}
 		referenceActors, err := prepareHumanAgentMentionReferences(
@@ -203,7 +208,7 @@ func (s *CommentService) reply(
 	var preflightDocumentID string
 	var referenceActors []store.ListCurrentRoomDocumentCommentReferenceActorsRow
 	if prepare != nil && len(referenceActorIDs) > 0 {
-		preflightDocumentID, referenceActors, err = prepare(ctx, queries, input.ThreadID, referenceActorIDs)
+		preflightDocumentID, referenceActors, err = prepare(ctx, tx, queries, input.ThreadID, referenceActorIDs)
 		if err != nil {
 			return CommentResult{}, err
 		}
@@ -223,9 +228,19 @@ func (s *CommentService) reply(
 		(preflightDocumentID != "" && authority.DocumentID != preflightDocumentID) {
 		return CommentResult{}, pgx.ErrNoRows
 	}
-	if p, ok := agentcredential.PrincipalFromContext(ctx); ok {
-		if input.PrincipalID != "agent:"+p.AgentID || agentcredential.RevalidateInTx(ctx, tx, p) != nil {
-			return CommentResult{}, ErrCommentForbidden
+	switch authority.ActorKind {
+	case "human":
+		if err := requireActiveHumanEnterpriseMembership(ctx, tx, authority.TenantID, input.PrincipalID, authority.ActorID); err != nil {
+			return CommentResult{}, err
+		}
+	case "agent":
+		if p, ok := agentcredential.PrincipalFromContext(ctx); ok {
+			if input.PrincipalID != "agent:"+p.AgentID || agentcredential.RevalidateInTx(ctx, tx, p) != nil {
+				return CommentResult{}, ErrCommentForbidden
+			}
+		}
+		if err := requireActiveAgentEnterpriseMembership(ctx, tx, authority.TenantID, strings.TrimPrefix(input.PrincipalID, "agent:")); err != nil {
+			return CommentResult{}, err
 		}
 	}
 	roomID, err := resolveMentionRoomID(ctx, tx, authority.TenantID, authority.DocumentID, authority.ActorID, input.CurrentContext)
