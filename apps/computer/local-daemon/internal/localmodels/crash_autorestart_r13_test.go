@@ -139,7 +139,7 @@ func TestR13LegacyJoinSplitConsistent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer b.Stop(context.Background())
+	defer b.Close(context.Background())
 	next := b.client.Transport
 	if next == nil {
 		next = http.DefaultTransport

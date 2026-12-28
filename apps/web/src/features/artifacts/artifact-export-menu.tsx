@@ -7,7 +7,7 @@ import {
   Pdf01Icon,
   Presentation01Icon,
 } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
@@ -66,6 +66,14 @@ export function ArtifactExportMenu({
   const t = useT();
   const [exportingFormat, setExportingFormat] =
     useState<ArtifactExportFormat | null>(null);
+  // Synchronous in-flight guard blocks same-tick double-clicks before React commits state.
+  const exportInFlightRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      exportInFlightRef.current = false;
+    };
+  }, []);
 
   if (!preview) {
     return null;
@@ -77,7 +85,8 @@ export function ArtifactExportMenu({
   }
 
   const runExport = async (format: ArtifactExportFormat) => {
-    if (exportingFormat) return;
+    if (exportInFlightRef.current || exportingFormat) return;
+    exportInFlightRef.current = true;
     setExportingFormat(format);
     try {
       let textContent = preview.textContent;
@@ -152,6 +161,7 @@ export function ArtifactExportMenu({
         tone: "danger",
       });
     } finally {
+      exportInFlightRef.current = false;
       setExportingFormat(null);
     }
   };

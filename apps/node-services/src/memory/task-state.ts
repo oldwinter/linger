@@ -48,10 +48,14 @@ export const filesystemMemoryTaskState: MemoryTaskState = {
   },
 
   async markWikiPending(memoryRoot, date, subjectKey) {
-    await writeAtomicJsonFile(wikiPendingPath(memoryRoot, date, subjectKey), {
-      date,
-      updated_at: new Date().toISOString(),
-    });
+    await writeAtomicJsonFile(
+      wikiPendingPath(memoryRoot, date, subjectKey),
+      {
+        date,
+        updated_at: new Date().toISOString(),
+      },
+      memoryRoot,
+    );
   },
 };
 

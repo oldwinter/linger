@@ -599,18 +599,50 @@ export function RoomNavigation({
           : null,
       utilityItems: resolved.utilityItems.filter(visible),
     };
-    return resolvePrimaryNavForPolicy(
+    const resolvedForPolicy = resolvePrimaryNavForPolicy(
       layoutPolicy,
       engineeringZones,
       visible,
       activeRouteItemId,
     );
+    if (!simpleChat) {
+      return resolvedForPolicy;
+    }
+    const primaryItems = resolvedForPolicy.primaryItems.filter(
+      (id) => id !== "pulse",
+    );
+    const utilityItems = resolvedForPolicy.utilityItems.filter(
+      (id) => id !== "pulse",
+    );
+    const baseHidden = resolvedForPolicy.hiddenItems.filter(
+      (id) => id !== "pulse",
+    );
+    const hiddenItems =
+      visible("connectors") &&
+      !primaryItems.includes("connectors") &&
+      !baseHidden.includes("connectors")
+        ? [...baseHidden, "connectors" as const]
+        : baseHidden;
+    const temporaryActiveItem =
+      activeRouteItemId &&
+      activeRouteItemId !== "pulse" &&
+      hiddenItems.includes(activeRouteItemId) &&
+      visible(activeRouteItemId)
+        ? activeRouteItemId
+        : null;
+    return {
+      primaryItems,
+      utilityItems,
+      hiddenItems,
+      temporaryActiveItem,
+    };
   }, [
     activeRouteItemId,
     coreModules.disabledSet,
     labs,
     layoutPolicy,
     navPreferences,
+    simpleChat,
   ]);
 
   // Stay subscribed across every signed-in route so the primary rail badge
@@ -619,6 +651,7 @@ export function RoomNavigation({
     failedRoomIds,
     failedRoomsByRoomId,
     isHealthy: activityHealthy,
+    runningRoomActivities, // LingerX: bounded shell/python tool activity per running Room
     runningRoomIds,
     runningTasks,
     runningTasksByRoom,
@@ -1765,6 +1798,7 @@ export function RoomNavigation({
                   failedRoomIds={failedRoomIds}
                   failedRoomsByRoomId={failedRoomsByRoomId}
                   runningCount={actionCenterSummary.runningCount}
+                  runningRoomActivities={runningRoomActivities} // LingerX: activity loading ring
                   runningRoomIds={runningRoomIds}
                   runningTasks={runningTasks}
                   runningTasksByRoom={runningTasksByRoom}

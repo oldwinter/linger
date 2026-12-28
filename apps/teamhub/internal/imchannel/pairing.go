@@ -92,7 +92,7 @@ func (s *Service) StartPairingOnComputer(ctx context.Context, tenantID, accountI
 		} else if count == 0 {
 			return PairingSession{}, ErrForbidden
 		}
-		s.reconcileBestEffort(ctx)
+		s.reconcileBestEffort()
 	}
 	result, err := s.node.StartPairing(ctx, provider, target)
 	if errors.Is(err, ErrAirgapBlocked) {
@@ -219,14 +219,14 @@ func (s *Service) handlePairingOutcome(ctx context.Context, owner pairingTokenPa
 		defer cancel()
 		binding, err := s.persistConfirmedBinding(persistCtx, owner, result.Credentials, result.Config)
 		if errors.Is(err, ErrRevokeSyncPending) {
-			s.reconcileBestEffort(persistCtx)
+			s.reconcileBestEffort()
 			return PairingSession{}, err
 		}
 		if err != nil {
 			return PairingSession{}, err
 		}
 		session.Binding = &binding
-		s.reconcileBestEffort(persistCtx)
+		s.reconcileBestEffort()
 	}
 	return session, nil
 }

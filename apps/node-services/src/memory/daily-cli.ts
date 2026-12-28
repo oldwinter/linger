@@ -1,5 +1,5 @@
 import { parseOkfFrontmatter } from "@linger/knowledge-format";
-import { isNodeError } from "@linger/service-kit";
+import { isNodeError, isRecord } from "@linger/service-kit";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isMainModule } from "../paths.js";
@@ -7,10 +7,13 @@ import { applyMemoryUpdate, validateMemoryUpdate } from "./apply.js";
 import { loadAnotherMeSubjects } from "./collector.js";
 import { closeMemoryDatabase } from "./database.js";
 import { localTimeZone, previousDate } from "./date.js";
+import { withDirectoryLock } from "./filesystem-lock.js";
 import {
-  readJsonFile,
+  collectionJsonOptions,
+  ensureSafeMemoryDirectory,
+  readRecoverableJsonFile,
   walkFiles,
-  writeJsonFile,
+  writeAtomicJsonFile,
   writeTextFile,
 } from "./fs-utils.js";
 import { runValidatedMemoryModelUpdate } from "./llm.js";
@@ -33,6 +36,7 @@ import type { AnotherMeSubject, MemoryUpdateOutput } from "./types.js";
 import {
   DailyModelDeadlineError,
   describeSubjectFailure,
+  memoryLogger,
   writeMemoryLog,
 } from "./run-telemetry.js";
 import { runDayRead } from "./day-read.js";
@@ -290,41 +294,125 @@ async function resolveDailySubjectOptions(
   }));
 }
 
-async function ensureDailyCollection(
-  options: DailyOptions,
-): Promise<DailyCollection> {
-  try {
-    const collection = await readJsonFile<DailyCollection>(
-      dailyCollectionPath(options),
-    );
-    if (
-      collection.schemaVersion !== 4 ||
-      collection.memorySubjectKey !== options.memorySubjectKey ||
-      collection.date !== options.date
-    )
-      throw new Error(
-        "Daily collection does not match the current Session evidence contract; collect again",
-      );
-    return collection;
-  } catch (error) {
-    if (!isNodeError(error, "ENOENT")) throw error;
-    return collectAndPersistDaily(options);
-  }
+function expectedDailyMemoryPath(
+  memorySubjectKey: string,
+  date: string,
+): string {
+  return `${memorySubjectKey}/timeline/daily/${date}.md`;
 }
 
-/** Collects the day's evidence; `stage` first fetches today's Pocket Note
- * from TeamHub, which a benchmark without TeamHub skips. */
-/** Collects and saves one day's Daily evidence; `stage` fetches today's Pocket Note first. */
-export async function collectAndPersistDaily(
+function isSessionSummaryFile(value: unknown): value is SessionSummaryFile {
+  return (
+    isRecord(value) &&
+    typeof value.path === "string" &&
+    typeof value.content === "string"
+  );
+}
+
+function isValidDailyCollection(
+  value: unknown,
   options: DailyOptions,
-  stage = true,
+): value is DailyCollection {
+  const subjectKey = options.subject.memorySubjectKey;
+  const expectedOutputPath = expectedDailyMemoryPath(subjectKey, options.date);
+  const expectedPreviousPath = expectedDailyMemoryPath(
+    subjectKey,
+    previousDate(options.date),
+  );
+  return (
+    isRecord(value) &&
+    value.schemaVersion === 4 &&
+    value.date === options.date &&
+    typeof value.timeZone === "string" &&
+    typeof value.generatedAt === "string" &&
+    isRecord(value.source) &&
+    typeof value.source.memoryRoot === "string" &&
+    value.memorySubjectKey === subjectKey &&
+    Array.isArray(value.sessionFiles) &&
+    value.sessionFiles.every(isSessionSummaryFile) &&
+    Array.isArray(value.previousDailyFiles) &&
+    value.previousDailyFiles.length <= 1 &&
+    value.previousDailyFiles.every(
+      (entry) =>
+        isSessionSummaryFile(entry) && entry.path === expectedPreviousPath,
+    ) &&
+    isRecord(value.requiredOutputs) &&
+    value.requiredOutputs.dailyMemoryPath === expectedOutputPath
+  );
+}
+
+export async function ensureDailyCollection(
+  options: DailyOptions,
+): Promise<DailyCollection> {
+  const collectionPath = dailyCollectionPath(options);
+  const validate = (raw: unknown): DailyCollection | undefined =>
+    isValidDailyCollection(raw, options) ? raw : undefined;
+  const collectionOptions = collectionJsonOptions(options.memoryRoot);
+  const initial = await readRecoverableJsonFile(
+    collectionPath,
+    validate,
+    collectionOptions,
+  );
+  if (initial.status === "valid") {
+    return initial.value;
+  }
+  const collectionDir = await ensureSafeMemoryDirectory(
+    options.memoryRoot,
+    path.dirname(collectionPath),
+  );
+  return withDirectoryLock(collectionDir, async () => {
+    const rechecked = await readRecoverableJsonFile(
+      collectionPath,
+      validate,
+      collectionOptions,
+    );
+    if (rechecked.status === "valid") {
+      return rechecked.value;
+    }
+    if (rechecked.status === "corrupt") {
+      memoryLogger().log("warn", "memory.daily_collection_corrupt", {
+        memory_subject_key: options.subject.memorySubjectKey,
+        date: options.date,
+        reason: rechecked.reason,
+        quarantined: rechecked.quarantinedPath !== undefined,
+        ...(rechecked.quarantinedPath
+          ? { quarantine_file: path.basename(rechecked.quarantinedPath) }
+          : {}),
+      });
+    }
+    return collectAndPersistDailyUnlocked(options, true);
+  });
+}
+
+async function collectAndPersistDailyUnlocked(
+  options: DailyOptions,
+  stage: boolean,
 ): Promise<DailyCollection> {
   const pocketNote = stage
     ? await stagePocketNote(options.memoryRoot, options.subject, options.date)
     : false;
   const collection = await collectDaily(options, pocketNote);
-  await writeJsonFile(dailyCollectionPath(options), collection);
+  await writeAtomicJsonFile(
+    dailyCollectionPath(options),
+    collection,
+    collectionJsonOptions(options.memoryRoot),
+  );
   return collection;
+}
+
+/** Collects and saves one day's Daily evidence; `stage` fetches today's Pocket Note first. */
+export async function collectAndPersistDaily(
+  options: DailyOptions,
+  stage = true,
+): Promise<DailyCollection> {
+  const collectionPath = dailyCollectionPath(options);
+  const collectionDir = await ensureSafeMemoryDirectory(
+    options.memoryRoot,
+    path.dirname(collectionPath),
+  );
+  return withDirectoryLock(collectionDir, () =>
+    collectAndPersistDailyUnlocked(options, stage),
+  );
 }
 
 /**
@@ -371,7 +459,7 @@ async function collectDaily(
       date,
     ),
     requiredOutputs: {
-      dailyMemoryPath: `${memorySubjectKey}/timeline/daily/${date}.md`,
+      dailyMemoryPath: expectedDailyMemoryPath(memorySubjectKey, date),
     },
   };
 }
@@ -439,8 +527,8 @@ async function writeDailyPrompt(
     options,
     collection,
   );
-  await writeTextFile(artifacts.promptPath, prompt);
-  await writeJsonFile(artifacts.schemaPath, schema);
+  await writeTextFile(artifacts.promptPath, prompt, options.memoryRoot);
+  await writeAtomicJsonFile(artifacts.schemaPath, schema, options.memoryRoot);
   return { instructions, input };
 }
 

@@ -1110,6 +1110,12 @@ func (a *App) closeBuilt() {
 	if a.restartResume != nil {
 		a.restartResume.Close()
 	}
+	if a.imChannels != nil {
+		a.imChannels.Close()
+	}
+	if a.agentRuntimeState != nil {
+		a.agentRuntimeState.Close()
+	}
 	if a.enterpriseActivityUnreg != nil {
 		a.enterpriseActivityUnreg()
 	}
@@ -1482,6 +1488,15 @@ func (a *App) CloseContext(ctx context.Context) error {
 		if a.stopWorkers != nil {
 			a.stopWorkers()
 		}
+		if closer, ok := a.vaultMirror.(interface{ BeginClose() }); ok {
+			closer.BeginClose()
+		}
+		if a.imChannels != nil {
+			a.imChannels.BeginClose()
+		}
+		if a.agentRuntimeState != nil {
+			a.agentRuntimeState.BeginClose()
+		}
 		go func() {
 			defer close(a.closeDone)
 			a.stopRiverJobs()
@@ -1519,6 +1534,12 @@ func (a *App) CloseContext(ctx context.Context) error {
 			}
 			if a.crew != nil {
 				a.crew.Close()
+			}
+			if a.imChannels != nil {
+				a.imChannels.Close()
+			}
+			if a.agentRuntimeState != nil {
+				a.agentRuntimeState.Close()
 			}
 			a.closeNodeServicesLoopbackClient()
 			if a.pool != nil {

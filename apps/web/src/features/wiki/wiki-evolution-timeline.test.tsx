@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -49,21 +50,27 @@ function artifact(text: string): TeamHubArtifactContent {
   };
 }
 
-function renderTimeline(runtime: TestTeamHubRuntime, onClose = vi.fn()) {
+function renderTimeline(
+  runtime: TestTeamHubRuntime,
+  options: { canRestore?: boolean; onClose?: () => void } = {},
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
-    <QueryClientProvider client={queryClient}>
-      <TeamHubRuntimeProvider runtime={runtime}>
-        <WikiEvolutionTimeline
-          documentId="document-wiki-1"
-          onClose={onClose}
-          tenantId="tenant-northstar"
-          title="LingerX"
-        />
-      </TeamHubRuntimeProvider>
-    </QueryClientProvider>,
+    <StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <WikiEvolutionTimeline
+            canRestore={options.canRestore}
+            documentId="document-wiki-1"
+            onClose={options.onClose ?? vi.fn()}
+            tenantId="tenant-northstar"
+            title="LingerX"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    </StrictMode>,
   );
 }
 
@@ -169,6 +176,86 @@ describe("WikiEvolutionTimeline", () => {
     ).toBeInTheDocument();
     expect(
       await screen.findByText(/First published revision\./),
+    ).toBeInTheDocument();
+  });
+
+  it("sanitizes null or malformed version items, renders fallback author for created_by: null, and opens rollback confirm cleanly in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const validVersion = versionItem(1, "2026-12-04T08:00:00Z");
+    const nullAuthorVersion = {
+      ...versionItem(2, "2026-12-05T08:00:00Z"),
+      created_by: null,
+      id: "v-null-author",
+      sha256: null,
+      size_bytes: null,
+      summary: null,
+    } as unknown as TeamHubDocumentVersion;
+
+    runtime.server.on(
+      "GET",
+      "/v0/documents/{documentId}/versions",
+      () =>
+        new Response(
+          JSON.stringify({
+            items: [
+              null,
+              undefined,
+              "malformed",
+              { id: "   ", version_number: 99 },
+              nullAuthorVersion,
+              validVersion,
+            ],
+            page: { has_more: false },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    vi.spyOn(runtime.client, "downloadDocumentVersion").mockImplementation(
+      async (versionId) =>
+        artifact(
+          versionId === "v-null-author"
+            ? "# LingerX\n\nVersion with null author.\n"
+            : "# LingerX\n\nBaseline version.\n",
+        ),
+    );
+
+    renderTimeline(runtime, { canRestore: true });
+
+    expect(await screen.findByText("2 retained versions")).toBeInTheDocument();
+    expect(screen.getByText("Unknown author")).toBeInTheDocument();
+    expect(screen.queryByText(/null B|NaN KB/i)).toBeNull();
+    expect(screen.getByText(/Another Me/)).toBeInTheDocument();
+
+    // Opening the rollback confirm dialog on the non-latest version works cleanly.
+    const restoreButton = screen.getByRole("button", {
+      name: "Restore this version",
+    });
+    fireEvent.click(restoreButton);
+    expect(
+      await screen.findByRole("heading", { name: "Restore version v1?" }),
+    ).toBeVisible();
+  });
+
+  it("renders empty state cleanly when versions items payload is null or contains only null entries", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/documents/{documentId}/versions",
+      () =>
+        new Response(
+          JSON.stringify({
+            items: [null, {}],
+            page: { has_more: false },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    renderTimeline(runtime);
+
+    expect(
+      await screen.findByText(translate(m.noVersions)),
     ).toBeInTheDocument();
   });
 });

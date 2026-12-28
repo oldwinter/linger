@@ -1253,7 +1253,8 @@ func (b *OMLXBackend) RefreshOMLXRuntimeProbe(ctx context.Context) (OMLXRuntimeP
 	probeCtx, cancel := context.WithTimeout(ctx, defaultOMLXUpdateCheckTimeout)
 	defer cancel()
 
-	client := wrapDirectLoopbackHTTPClient(b.client, defaultOMLXUpdateCheckTimeout)
+	client := wrapOneShotDirectLoopbackHTTPClient(b.client, defaultOMLXUpdateCheckTimeout)
+	defer closeOwnedHTTPTransport(client)
 	statusBody, statusCode, err := getLoopbackJSON(probeCtx, client, baseURL+"/api/status", b.apiKey, maxOMLXAdminResponseBytes)
 	if err != nil {
 		b.InvalidateOMLXRuntimeProbe()
@@ -1487,7 +1488,8 @@ func FetchOMLXUpdateCheck(
 	if timeout > maxOMLXUpdateCheckTimeout {
 		timeout = maxOMLXUpdateCheckTimeout
 	}
-	client := wrapDirectLoopbackHTTPClient(httpClient, timeout)
+	client := wrapOneShotDirectLoopbackHTTPClient(httpClient, timeout)
+	defer closeOwnedHTTPTransport(client)
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 

@@ -55,8 +55,12 @@ func ApprovalFromView(id, kind string, view []byte, version int64) Approval {
 			Body        string   `json:"body"`
 			Attachments []string `json:"attachments"`
 		} `json:"message"`
-		Action    string `json:"action"`
-		AgentName string `json:"agent_name"`
+		Action      string `json:"action"`
+		AgentName   string `json:"agent_name"`
+		SkillReview *struct {
+			SkillName string `json:"skill_name"`
+			Source    string `json:"source"`
+		} `json:"skill_review"`
 	}
 	if json.Unmarshal(view, &card) != nil {
 		return approval
@@ -80,7 +84,16 @@ func ApprovalFromView(id, kind string, view []byte, version int64) Approval {
 	case "runtime_permission":
 		approval.Title, approval.Detail = card.Title, Snippet(card.Rationale)
 	case "agent_change":
-		approval.Title = strings.TrimSpace(card.Action + " Agent " + card.AgentName)
+		if card.SkillReview != nil && card.SkillReview.SkillName != "" {
+			verb := "publish"
+			if card.Action == "skill_install" {
+				verb = "install"
+			}
+			approval.Title = strings.TrimSpace(verb + " Skill " + card.SkillReview.SkillName)
+			approval.Detail = Snippet(card.SkillReview.Source)
+		} else {
+			approval.Title = strings.TrimSpace(card.Action + " Agent " + card.AgentName)
+		}
 	}
 	return approval
 }

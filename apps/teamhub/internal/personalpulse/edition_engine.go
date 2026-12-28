@@ -255,51 +255,376 @@ func isSynthesisGenerating(requestedAt pgtype.Timestamptz, lastGeneratedAt *time
 	return true
 }
 
+const (
+	defaultSynthesisPageSize      = 100
+	defaultSynthesisEnqueueBudget = 100
+	defaultSynthesisMaxScanRows   = 500
+)
+
+type synthesisCursor struct {
+	hasGeneratedAt bool
+	generatedAt    time.Time
+	tenantID       string
+	ownerActorID   string
+}
+
+type synthesisSweepStats struct {
+	PagesFetched int
+	RowsScanned  int
+	Enqueued     int
+	Wrapped      bool
+	ReachedEOF   bool
+}
+
+type synthesisOwnerKey struct {
+	tenantID     string
+	ownerActorID string
+}
+
+func cursorFromCandidate(owner store.ListPulseSynthesisCandidateOwnersRow) synthesisCursor {
+	cur := synthesisCursor{
+		hasGeneratedAt: owner.LastGeneratedAt.Valid,
+		tenantID:       owner.TenantID,
+		ownerActorID:   owner.OwnerActorID,
+	}
+	if owner.LastGeneratedAt.Valid {
+		cur.generatedAt = owner.LastGeneratedAt.Time.UTC()
+	}
+	return cur
+}
+
+func compareSynthesisCursor(a, b synthesisCursor) int {
+	if a.hasGeneratedAt != b.hasGeneratedAt {
+		if !a.hasGeneratedAt {
+			return -1
+		}
+		return 1
+	}
+	if a.hasGeneratedAt {
+		if a.generatedAt.Before(b.generatedAt) {
+			return -1
+		}
+		if a.generatedAt.After(b.generatedAt) {
+			return 1
+		}
+	}
+	if a.tenantID != b.tenantID {
+		if a.tenantID < b.tenantID {
+			return -1
+		}
+		return 1
+	}
+	if a.ownerActorID != b.ownerActorID {
+		if a.ownerActorID < b.ownerActorID {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+func (s *Service) acquireSynthesisSweepLock(ctx context.Context) (func(), error) {
+	s.synthesisScheduleMu.Lock()
+	if s.synthesisSweepSem == nil {
+		s.synthesisSweepSem = make(chan struct{}, 1)
+	}
+	sem := s.synthesisSweepSem
+	s.synthesisScheduleMu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Service) synthesisScheduleConfig() (pageSize, enqueueBudget, maxScanRows int, startCursor *synthesisCursor) {
+	s.synthesisScheduleMu.Lock()
+	defer s.synthesisScheduleMu.Unlock()
+
+	pageSize = s.synthesisPageSize
+	if pageSize <= 0 {
+		pageSize = defaultSynthesisPageSize
+	}
+	enqueueBudget = s.synthesisEnqueueBudget
+	if enqueueBudget <= 0 {
+		enqueueBudget = defaultSynthesisEnqueueBudget
+	}
+	maxScanRows = s.synthesisMaxScanRows
+	if maxScanRows <= 0 {
+		maxScanRows = defaultSynthesisMaxScanRows
+	}
+	if pageSize > maxScanRows {
+		pageSize = maxScanRows
+	}
+	if s.synthesisCursor != nil {
+		cp := *s.synthesisCursor
+		startCursor = &cp
+	}
+	return pageSize, enqueueBudget, maxScanRows, startCursor
+}
+
+func (s *Service) saveSynthesisScheduleState(nextCursor *synthesisCursor, stats synthesisSweepStats) {
+	s.synthesisScheduleMu.Lock()
+	defer s.synthesisScheduleMu.Unlock()
+
+	if nextCursor != nil {
+		cp := *nextCursor
+		s.synthesisCursor = &cp
+	} else {
+		s.synthesisCursor = nil
+	}
+	s.lastSynthesisSweepStat = stats
+}
+
+func (s *Service) setSynthesisScheduleBudgets(pageSize, enqueueBudget, maxScanRows int) {
+	s.synthesisScheduleMu.Lock()
+	defer s.synthesisScheduleMu.Unlock()
+
+	s.synthesisPageSize = pageSize
+	s.synthesisEnqueueBudget = enqueueBudget
+	s.synthesisMaxScanRows = maxScanRows
+}
+
+func (s *Service) lastSynthesisSweepStats() synthesisSweepStats {
+	s.synthesisScheduleMu.Lock()
+	defer s.synthesisScheduleMu.Unlock()
+
+	return s.lastSynthesisSweepStat
+}
+
 // EnqueueDueSynthesisJobs scans eligible owners for nightly/local-morning
 // synthesis windows and 6-hour throttled significant-signal refreshes,
 // enqueuing maintenance.personal_pulse_synthesize jobs via the configured enqueuer.
+// Candidates are traversed via bounded NULL-safe keyset pagination with a
+// wrap-around round-robin cursor so ineligible or not-yet-due owners ahead in
+// sort order cannot starve due owners in other tenants or timezones.
 func (s *Service) EnqueueDueSynthesisJobs(ctx context.Context) (int, error) {
 	if s.queries == nil || s.enqueuer == nil {
 		return 0, nil
 	}
-	now := s.nowUTC()
-	candidates, err := s.queries.ListPulseSynthesisCandidateOwners(ctx, 100)
+	release, err := s.acquireSynthesisSweepLock(ctx)
 	if err != nil {
 		return 0, err
 	}
-	enqueued := 0
-	for _, owner := range candidates {
-		var lastGen *time.Time
-		if owner.LastGeneratedAt.Valid {
-			ts := owner.LastGeneratedAt.Time.UTC()
-			lastGen = &ts
-		}
-		if isSynthesisGenerating(owner.SynthesisRequestedAt, lastGen, now) {
-			continue
-		}
-		loc, locErr := time.LoadLocation(strings.TrimSpace(owner.Timezone))
-		if locErr != nil || loc == nil {
-			loc = time.UTC
-		}
-		localNow := now.In(loc)
-		localDay := localNow.Format(dateLayout)
-		lastDay := ""
-		if owner.LastEditionDay.Valid {
-			lastDay = owner.LastEditionDay.Time.Format(dateLayout)
-		}
-		locale := ResolveLocaleWithAccount("", owner.GenerationLanguage, "").String()
+	defer release()
 
-		// 1. Nightly / local-morning scheduled window respecting auto_nightly_enabled & local_morning_hour.
-		if owner.AutoNightlyEnabled && localNow.Hour() >= int(owner.LocalMorningHour) && lastDay < localDay {
+	pageSize, enqueueBudget, maxScanRows, startCursor := s.synthesisScheduleConfig()
+	now := s.nowUTC()
+	inFlightCutoff := now.Add(-GeneratingInFlightWindow)
+	incrementalCutoff := now.Add(-IncrementalSynthesisCooldown)
+
+	var cur *synthesisCursor
+	if startCursor != nil {
+		cp := *startCursor
+		cur = &cp
+	}
+	var nextCursor *synthesisCursor
+	wrapped := false
+	reachedEOF := false
+	pagesFetched := 0
+	rowsScanned := 0
+	enqueued := 0
+	seenOwners := make(map[synthesisOwnerKey]struct{})
+
+	for rowsScanned < maxScanRows && enqueued < enqueueBudget {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			s.saveSynthesisScheduleState(cur, synthesisSweepStats{
+				PagesFetched: pagesFetched,
+				RowsScanned:  rowsScanned,
+				Enqueued:     enqueued,
+				Wrapped:      wrapped,
+				ReachedEOF:   reachedEOF,
+			})
+			return enqueued, ctxErr
+		}
+
+		fetchLimit := pageSize
+		if remainingScan := maxScanRows - rowsScanned; remainingScan < fetchLimit {
+			fetchLimit = remainingScan
+		}
+
+		params := store.ListPulseSynthesisCandidateOwnersParams{
+			IncrementalCutoff: toPGTimestamptz(incrementalCutoff),
+			InFlightCutoff:    toPGTimestamptz(inFlightCutoff),
+			LimitRows:         int32(fetchLimit),
+		}
+		if cur != nil {
+			params.HasCursor = true
+			params.CursorHasGeneratedAt = cur.hasGeneratedAt
+			if cur.hasGeneratedAt {
+				params.CursorGeneratedAt = toPGTimestamptz(cur.generatedAt)
+			}
+			params.CursorTenantID = cur.tenantID
+			params.CursorOwnerActorID = cur.ownerActorID
+		}
+
+		candidates, queryErr := s.queries.ListPulseSynthesisCandidateOwners(ctx, params)
+		if queryErr != nil {
+			s.saveSynthesisScheduleState(cur, synthesisSweepStats{
+				PagesFetched: pagesFetched,
+				RowsScanned:  rowsScanned,
+				Enqueued:     enqueued,
+				Wrapped:      wrapped,
+				ReachedEOF:   reachedEOF,
+			})
+			return enqueued, queryErr
+		}
+		pagesFetched++
+
+		if len(candidates) == 0 {
+			reachedEOF = true
+			if startCursor != nil && !wrapped {
+				wrapped = true
+				cur = nil
+				continue
+			}
+			nextCursor = nil
+			break
+		}
+
+		stoppedByBudget := false
+		caughtUpToStart := false
+		for _, owner := range candidates {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				s.saveSynthesisScheduleState(cur, synthesisSweepStats{
+					PagesFetched: pagesFetched,
+					RowsScanned:  rowsScanned,
+					Enqueued:     enqueued,
+					Wrapped:      wrapped,
+					ReachedEOF:   reachedEOF,
+				})
+				return enqueued, ctxErr
+			}
+
+			ownerCur := cursorFromCandidate(owner)
+			if wrapped && startCursor != nil && compareSynthesisCursor(ownerCur, *startCursor) > 0 {
+				caughtUpToStart = true
+				nextCursor = nil
+				break
+			}
+
+			rowsScanned++
+			cur = &ownerCur
+
+			key := synthesisOwnerKey{tenantID: owner.TenantID, ownerActorID: owner.OwnerActorID}
+			if _, dup := seenOwners[key]; !dup {
+				seenOwners[key] = struct{}{}
+				if s.tryEnqueueCandidateOwner(ctx, owner, now) {
+					enqueued++
+				}
+			}
+
+			if wrapped && startCursor != nil && compareSynthesisCursor(ownerCur, *startCursor) == 0 {
+				caughtUpToStart = true
+				nextCursor = nil
+				break
+			}
+			if enqueued >= enqueueBudget || rowsScanned >= maxScanRows {
+				stoppedByBudget = true
+				nextCursor = &ownerCur
+				break
+			}
+		}
+
+		if caughtUpToStart || stoppedByBudget {
+			break
+		}
+
+		if len(candidates) < fetchLimit {
+			reachedEOF = true
+			if startCursor != nil && !wrapped {
+				wrapped = true
+				cur = nil
+				continue
+			}
+			nextCursor = nil
+			break
+		}
+	}
+
+	s.saveSynthesisScheduleState(nextCursor, synthesisSweepStats{
+		PagesFetched: pagesFetched,
+		RowsScanned:  rowsScanned,
+		Enqueued:     enqueued,
+		Wrapped:      wrapped,
+		ReachedEOF:   reachedEOF,
+	})
+	return enqueued, nil
+}
+
+func (s *Service) tryEnqueueCandidateOwner(ctx context.Context, owner store.ListPulseSynthesisCandidateOwnersRow, now time.Time) bool {
+	var lastGen *time.Time
+	if owner.LastGeneratedAt.Valid {
+		ts := owner.LastGeneratedAt.Time.UTC()
+		lastGen = &ts
+	}
+	if isSynthesisGenerating(owner.SynthesisRequestedAt, lastGen, now) {
+		return false
+	}
+	loc, locErr := time.LoadLocation(strings.TrimSpace(owner.Timezone))
+	if locErr != nil || loc == nil {
+		loc = time.UTC
+	}
+	localNow := now.In(loc)
+	localDay := localNow.Format(dateLayout)
+	lastDay := ""
+	if owner.LastEditionDay.Valid {
+		lastDay = owner.LastEditionDay.Time.Format(dateLayout)
+	}
+	locale := ResolveLocaleWithAccount("", owner.GenerationLanguage, "").String()
+
+	// 1. Nightly / local-morning scheduled window respecting auto_nightly_enabled & local_morning_hour.
+	if owner.AutoNightlyEnabled && localNow.Hour() >= int(owner.LocalMorningHour) && lastDay < localDay {
+		if err := s.enqueueOwnerSynthesis(ctx, SynthesisJobRequest{
+			TenantID:     owner.TenantID,
+			OwnerActorID: owner.OwnerActorID,
+			EditionDay:   localDay,
+			Locale:       locale,
+			Reason:       "morning_schedule",
+		}, now); err != nil {
+			if s.logger != nil {
+				s.logger.Warn("personal pulse morning synthesis enqueue failed",
+					"tenant_id", owner.TenantID,
+					"owner_actor_id", owner.OwnerActorID,
+					"edition_day", localDay,
+					"locale", locale,
+					"error", err,
+				)
+			}
+			return false
+		}
+		return true
+	}
+
+	// 2. Significant-signal throttled incremental refresh (minimum 6h cooldown).
+	if lastGen != nil && now.Sub(*lastGen) >= IncrementalSynthesisCooldown {
+		sigCount, sigErr := s.queries.CountOwnerPulseSignalsSince(ctx, store.CountOwnerPulseSignalsSinceParams{
+			TenantID:     owner.TenantID,
+			OwnerActorID: owner.OwnerActorID,
+			SinceAt:      toPGTimestamptz(*lastGen),
+		})
+		if sigErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("personal pulse incremental signal count failed",
+					"tenant_id", owner.TenantID,
+					"owner_actor_id", owner.OwnerActorID,
+					"error", sigErr,
+				)
+			}
+			return false
+		}
+		if sigCount > 0 {
 			if err := s.enqueueOwnerSynthesis(ctx, SynthesisJobRequest{
 				TenantID:     owner.TenantID,
 				OwnerActorID: owner.OwnerActorID,
 				EditionDay:   localDay,
 				Locale:       locale,
-				Reason:       "morning_schedule",
+				Reason:       "incremental_signal",
 			}, now); err != nil {
 				if s.logger != nil {
-					s.logger.Warn("personal pulse morning synthesis enqueue failed",
+					s.logger.Warn("personal pulse incremental synthesis enqueue failed",
 						"tenant_id", owner.TenantID,
 						"owner_actor_id", owner.OwnerActorID,
 						"edition_day", localDay,
@@ -307,53 +632,12 @@ func (s *Service) EnqueueDueSynthesisJobs(ctx context.Context) (int, error) {
 						"error", err,
 					)
 				}
-			} else {
-				enqueued++
+				return false
 			}
-			continue
-		}
-
-		// 2. Significant-signal throttled incremental refresh (minimum 6h cooldown).
-		if lastGen != nil && now.Sub(*lastGen) >= IncrementalSynthesisCooldown {
-			sigCount, sigErr := s.queries.CountOwnerPulseSignalsSince(ctx, store.CountOwnerPulseSignalsSinceParams{
-				TenantID:     owner.TenantID,
-				OwnerActorID: owner.OwnerActorID,
-				SinceAt:      toPGTimestamptz(*lastGen),
-			})
-			if sigErr != nil {
-				if s.logger != nil {
-					s.logger.Warn("personal pulse incremental signal count failed",
-						"tenant_id", owner.TenantID,
-						"owner_actor_id", owner.OwnerActorID,
-						"error", sigErr,
-					)
-				}
-				continue
-			}
-			if sigCount > 0 {
-				if err := s.enqueueOwnerSynthesis(ctx, SynthesisJobRequest{
-					TenantID:     owner.TenantID,
-					OwnerActorID: owner.OwnerActorID,
-					EditionDay:   localDay,
-					Locale:       locale,
-					Reason:       "incremental_signal",
-				}, now); err != nil {
-					if s.logger != nil {
-						s.logger.Warn("personal pulse incremental synthesis enqueue failed",
-							"tenant_id", owner.TenantID,
-							"owner_actor_id", owner.OwnerActorID,
-							"edition_day", localDay,
-							"locale", locale,
-							"error", err,
-						)
-					}
-				} else {
-					enqueued++
-				}
-			}
+			return true
 		}
 	}
-	return enqueued, nil
+	return false
 }
 
 func (s *Service) enqueueOwnerSynthesis(ctx context.Context, req SynthesisJobRequest, now time.Time) error {

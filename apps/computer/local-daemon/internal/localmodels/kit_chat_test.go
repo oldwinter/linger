@@ -21,6 +21,7 @@ import (
 )
 
 func TestSupervisedChatKeepsAgentAlias(t *testing.T) {
+	t.Parallel()
 	state := t.TempDir()
 	token := strings.Repeat("k", 43)
 	client, err := NewKitClient("http://127.0.0.1:40123", token)
@@ -62,6 +63,7 @@ func TestSupervisedChatKeepsAgentAlias(t *testing.T) {
 }
 
 func TestOneShotLeavesSupervisedCredentialsToDaemon(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	module := filepath.Join(fake.tool.ModuleDirectory, "localmodels")
 	if err := os.MkdirAll(module, 0700); err != nil {
@@ -85,6 +87,7 @@ func TestOneShotLeavesSupervisedCredentialsToDaemon(t *testing.T) {
 }
 
 func TestKitTargetErrorsDoNotFallBackToDiscovery(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		status int
 		body   string
@@ -114,6 +117,7 @@ func TestKitTargetErrorsDoNotFallBackToDiscovery(t *testing.T) {
 }
 
 func TestRemoteKitProfileAndReloadWithoutLocalTool(t *testing.T) {
+	t.Parallel()
 	fixture, err := os.ReadFile("testdata/model-runtime-v1.json")
 	if err != nil {
 		t.Fatal(err)
@@ -320,6 +324,7 @@ func TestRemoteKitProfileAndReloadWithoutLocalTool(t *testing.T) {
 }
 
 func TestKitSwapRejectsBrokenServerBeforeActivation(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	lib := newLibrary(t, fake, &recorder{}, time.Second)
 	row := model(testModel, "loaded")
@@ -347,6 +352,7 @@ func TestKitSwapRejectsBrokenServerBeforeActivation(t *testing.T) {
 }
 
 func TestKitSwapRequiresLivePiProfile(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	fake.tool.Python = kitfixture.Python(t)
 	row := model(testModel, "loaded")
@@ -357,8 +363,10 @@ func TestKitSwapRequiresLivePiProfile(t *testing.T) {
 	if err := os.MkdirAll(module, 0700); err != nil {
 		t.Fatal(err)
 	}
-	const server = `import http.server, json, os, pathlib
+	const server = `import http.server, json, os, pathlib, sys, threading
 class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
     def do_GET(self):
         route = {"/v1/models": "models.json", "/v1/library/status": "status.json"}
         body = (pathlib.Path(os.environ["LOCALMODELS_STATE"]) / route[self.path]).read_bytes()
@@ -366,8 +374,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
 print(json.dumps({"schema":"localmodels.model-server/v1", "port":httpd.server_port, "token":"t"*43, "chat":True}), flush=True)
-httpd.serve_forever()`
+sys.stdin.read()`
 	if err := os.WriteFile(filepath.Join(module, "model_server.py"), []byte(server), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -384,6 +393,7 @@ httpd.serve_forever()`
 }
 
 func TestRemoteKitAdmissionIsolation(t *testing.T) {
+	t.Parallel()
 	state := t.TempDir()
 	fixture, err := os.ReadFile("testdata/model-runtime-v1.json")
 	if err != nil {

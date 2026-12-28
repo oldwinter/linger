@@ -17,6 +17,8 @@ interface ClosableSocket {
   terminate?: () => void;
   close: () => void;
   once?: (event: string, listener: () => void) => void;
+  off?: (event: string, listener: () => void) => void;
+  removeListener?: (event: string, listener: () => void) => void;
 }
 
 const activeCloudSockets = new Map<ClosableSocket, string>();
@@ -161,6 +163,11 @@ export function watchVoiceCloudSocket(
   activeCloudSockets.set(socket, rawUrl);
   ensureVoiceAirgapWatcher();
   const cleanup = () => {
+    if (typeof socket.off === "function") {
+      socket.off("close", cleanup);
+    } else if (typeof socket.removeListener === "function") {
+      socket.removeListener("close", cleanup);
+    }
     activeCloudSockets.delete(socket);
     if (activeCloudSockets.size === 0) {
       stopVoiceAirgapWatcher();

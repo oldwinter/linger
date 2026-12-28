@@ -23,6 +23,10 @@ type memWakeTask struct {
 	}
 }
 
+type memCommittedHandoffMsg struct {
+	receipt HandoffDispatchReceipt
+}
+
 type memWakeBackend struct {
 	mu           sync.Mutex
 	rooms        map[string]*memWakeRoom
@@ -30,6 +34,7 @@ type memWakeBackend struct {
 	activeAgents map[string]bool
 	messages     map[string][]string
 	messageIDs   []string
+	committed    map[string]memCommittedHandoffMsg
 	invalidated  []string
 }
 
@@ -39,6 +44,7 @@ func newMemWakeBackend() *memWakeBackend {
 		tasks:        make(map[string]*memWakeTask),
 		activeAgents: make(map[string]bool),
 		messages:     make(map[string][]string),
+		committed:    make(map[string]memCommittedHandoffMsg),
 	}
 }
 
@@ -147,21 +153,58 @@ func (t *memWakeTx) FindParticipatingRoomAgent(_ context.Context, _, roomID, dir
 	return "", nil
 }
 
-func (t *memWakeTx) PublishAuthorizedAgentWake(_ context.Context, _, roomID, humanActorID, agentActorID, text string) (string, error) {
+func (t *memWakeTx) LockHandoffDispatch(_ context.Context, _, _, _ string) error {
+	return nil
+}
+
+func (t *memWakeTx) LookupCommittedHandoffMessage(_ context.Context, _, messageID string) (HandoffDispatchReceipt, bool, error) {
+	if messageID == "" {
+		return HandoffDispatchReceipt{}, false, nil
+	}
+	entry, ok := t.b.committed[messageID]
+	if !ok {
+		return HandoffDispatchReceipt{}, false, nil
+	}
+	rec := entry.receipt
+	rec.AlreadyDispatched = true
+	return rec, true, nil
+}
+
+func (t *memWakeTx) PublishAuthorizedAgentWake(ctx context.Context, tenantID, roomID, humanActorID, agentActorID, text string) (string, error) {
+	msgID, _, err := t.PublishAuthorizedAgentWakeWithID(ctx, tenantID, roomID, humanActorID, agentActorID, text, "")
+	return msgID, err
+}
+
+func (t *memWakeTx) PublishAuthorizedAgentWakeWithID(_ context.Context, _, roomID, humanActorID, agentActorID, text, messageID string) (string, time.Time, error) {
 	rm, ok := t.b.rooms[roomID]
 	if !ok || !rm.meta.Found || rm.meta.Archived {
-		return "", fmt.Errorf("%w: room unavailable", ErrWakeUnauthorized)
+		return "", time.Time{}, fmt.Errorf("%w: room unavailable", ErrWakeUnauthorized)
 	}
 	if rm.meta.SideChatKind == "btw" && rm.meta.OwnerHumanID != humanActorID {
-		return "", fmt.Errorf("%w: /btw owner mismatch", ErrWakeUnauthorized)
+		return "", time.Time{}, fmt.Errorf("%w: /btw owner mismatch", ErrWakeUnauthorized)
 	}
 	if !rm.members[humanActorID] || !rm.members[agentActorID] {
-		return "", fmt.Errorf("%w: human or agent is not actively participating", ErrWakeUnauthorized)
+		return "", time.Time{}, fmt.Errorf("%w: human or agent is not actively participating", ErrWakeUnauthorized)
 	}
-	msgID := fmt.Sprintf("memmsg_%d", len(t.b.messageIDs)+1)
+	msgID := messageID
+	if msgID == "" {
+		msgID = fmt.Sprintf("memmsg_%d", len(t.b.messageIDs)+1)
+	}
+	now := time.Now().UTC()
 	t.b.messageIDs = append(t.b.messageIDs, msgID)
 	t.b.messages[roomID] = append(t.b.messages[roomID], humanActorID+"->"+agentActorID+":"+text)
-	return msgID, nil
+	if t.b.committed == nil {
+		t.b.committed = make(map[string]memCommittedHandoffMsg)
+	}
+	t.b.committed[msgID] = memCommittedHandoffMsg{
+		receipt: HandoffDispatchReceipt{
+			MessageID:     msgID,
+			TargetRoomID:  roomID,
+			TargetAgentID: agentActorID,
+			DispatchedAt:  now,
+		},
+	}
+	return msgID, now, nil
 }
 
 func (t *memWakeTx) Invalidate(_ context.Context, _, resource string) error {

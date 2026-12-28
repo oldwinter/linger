@@ -181,6 +181,14 @@ func windowsProcessExeBaseOS(pid int64) string {
 	return exeBase
 }
 
+func windowsProcessAUMIDOS(pid int64) string {
+	if pid <= 0 {
+		return ""
+	}
+	_, aumid := windowsProcessIdentity(uint32(pid))
+	return aumid
+}
+
 func windowsInspectWindowOS(pid, windowID int64) windowsWindowIdentity {
 	if windowID <= 0 {
 		return windowsWindowIdentity{}
@@ -366,4 +374,31 @@ func windowsEnumerateVisibleWindowsOS() ([]windowsWindowIdentity, error) {
 	copy(out, visibleWindowsEnumState.windows)
 	visibleWindowsEnumState.windows = nil
 	return out, nil
+}
+
+func windowsResolveLongPathOS(raw string) string {
+	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
+	if trimmed == "" || !strings.Contains(trimmed, "~") {
+		return ""
+	}
+	inPtr, err := windows.UTF16PtrFromString(trimmed)
+	if err != nil {
+		return ""
+	}
+	buf := make([]uint16, 512)
+	n, err := windows.GetLongPathName(inPtr, &buf[0], uint32(len(buf)))
+	if err != nil || n == 0 {
+		return ""
+	}
+	if int(n) >= len(buf) {
+		if n > 32768 {
+			return ""
+		}
+		buf = make([]uint16, n+1)
+		n, err = windows.GetLongPathName(inPtr, &buf[0], uint32(len(buf)))
+		if err != nil || n == 0 || int(n) >= len(buf) {
+			return ""
+		}
+	}
+	return windows.UTF16ToString(buf[:n])
 }

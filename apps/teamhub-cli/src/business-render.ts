@@ -630,13 +630,18 @@ export function renderBusinessResult(command: string, result: Json): string {
       `Instruction: ${String(routine.instruction)}`,
     ].join("\n");
   }
-  if (command === "profile skill publish")
-    return `Published Skill\n${Object.entries(result)
+  if (command === "profile skill publish") {
+    const header =
+      result.status === "confirmation_pending"
+        ? "Confirmation requested for Skill"
+        : "Published Skill";
+    return `${header}\n${Object.entries(result)
       .map(
         ([key, value]) =>
           `${key}: ${typeof value === "object" ? JSON.stringify(value) : displayText(value)}`,
       )
       .join("\n")}`;
+  }
   if (command === "personal-profile show") {
     const language = result.output_language
       ? `Output language: ${singleLine(result.output_language)}\n`

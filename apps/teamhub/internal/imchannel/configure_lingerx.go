@@ -396,7 +396,7 @@ func (s *Service) ConfigureProvider(
 		s.invalidateWatchedRooms()
 	}
 	_, revokeErr := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, row.ID)
-	s.reconcileBestEffort(ctx)
+	s.reconcileBestEffort()
 	res := PairingChallengeResult{
 		Binding:          s.bindingFromRow(row),
 		PairingCode:      code,
@@ -526,7 +526,7 @@ func (s *Service) RefreshPairingCode(
 		s.invalidateWatchedRooms()
 	}
 	_, revokeErr := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, row.ID)
-	s.reconcileBestEffort(ctx)
+	s.reconcileBestEffort()
 	res := PairingChallengeResult{
 		Binding:          s.bindingFromRow(row),
 		PairingCode:      code,

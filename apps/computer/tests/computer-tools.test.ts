@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { type ChildProcess, execFile } from "node:child_process";
 import {
   access,
   constants as fsConstants,
@@ -12,6 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,6 +21,193 @@ import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 
 const run = promisify(execFile);
+
+const waitForChildExit = (
+  child: ChildProcess,
+  timeoutMs: number,
+): Promise<boolean> => {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve(true);
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const onExit = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.off("exit", onExit);
+      child.off("close", onExit);
+      resolve(child.exitCode !== null || child.signalCode !== null);
+    }, timeoutMs);
+    child.once("exit", onExit);
+    child.once("close", onExit);
+  });
+};
+
+const stopChildProcess = async (
+  child: ChildProcess | undefined,
+): Promise<void> => {
+  if (!child || child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  try {
+    child.stdin?.end();
+  } catch {
+    // ignore broken stdin pipe
+  }
+  if (await waitForChildExit(child, 2_000)) {
+    return;
+  }
+  try {
+    child.kill("SIGTERM");
+  } catch {
+    // process may have exited concurrently
+  }
+  if (await waitForChildExit(child, 2_000)) {
+    return;
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // process may have exited concurrently
+  }
+  await waitForChildExit(child, 2_000);
+};
+
+const resolveChromiumExecutable = async (): Promise<string> => {
+  const candidates = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ];
+  try {
+    const mcpPkgPath = fileURLToPath(
+      new URL("../node_modules/@playwright/mcp/package.json", import.meta.url),
+    );
+    const mcpRealPkgPath = await realpath(mcpPkgPath);
+    const req = createRequire(mcpRealPkgPath);
+    const playwrightCore = req("playwright-core") as {
+      chromium?: { executablePath?: () => string };
+    };
+    const bundled = playwrightCore.chromium?.executablePath?.();
+    if (typeof bundled === "string" && bundled.length > 0) {
+      candidates.push(bundled);
+    }
+  } catch {
+    // fall back to system browser paths only
+  }
+  for (const candidate of candidates) {
+    const ok = await access(candidate, fsConstants.X_OK).then(
+      () => true,
+      () => false,
+    );
+    if (ok) {
+      return candidate;
+    }
+  }
+  return "";
+};
+
+const createMcpRpcClient = <TMessage extends Record<string, unknown>>(
+  child: ChildProcess,
+  getStderr: () => string,
+  defaultTimeoutMs = 20_000,
+) => {
+  interface PendingRequest {
+    method: string;
+    toolName?: string;
+    startedAt: number;
+    timer: ReturnType<typeof setTimeout>;
+    resolve: (msg: TMessage) => void;
+    reject: (err: Error) => void;
+  }
+  const pending = new Map<number, PendingRequest>();
+  let buf = "";
+  let reqId = 0;
+
+  const failAllPending = (reason: string) => {
+    for (const [id, entry] of pending) {
+      clearTimeout(entry.timer);
+      pending.delete(id);
+      entry.reject(
+        new Error(`${reason} during ${entry.method}: ${getStderr()}`),
+      );
+    }
+  };
+
+  child.stdout?.on("data", (chunk: Buffer) => {
+    buf += chunk.toString("utf8");
+    let idxLine: number;
+    while ((idxLine = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, idxLine).trim();
+      buf = buf.slice(idxLine + 1);
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line) as TMessage & { id?: unknown };
+        if (typeof msg.id === "number") {
+          const entry = pending.get(msg.id);
+          if (entry) {
+            clearTimeout(entry.timer);
+            pending.delete(msg.id);
+            entry.resolve(msg);
+          }
+        }
+      } catch {
+        // ignore non-json
+      }
+    }
+  });
+  child.once("exit", (code, signal) => {
+    failAllPending(
+      `MCP exited (code=${String(code)}, signal=${String(signal)})`,
+    );
+  });
+  child.once("error", (err) => {
+    failAllPending(`MCP process error (${err.message})`);
+  });
+
+  return (
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = defaultTimeoutMs,
+  ): Promise<TMessage> => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return Promise.reject(
+        new Error(
+          `MCP exited (code=${String(child.exitCode)}, signal=${String(child.signalCode)}) during ${method}: ${getStderr()}`,
+        ),
+      );
+    }
+    const id = ++reqId;
+    const toolName = typeof params.name === "string" ? params.name : undefined;
+    const startedAt = Date.now();
+    return new Promise<TMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        const label = toolName ? `${method} (${toolName})` : method;
+        const elapsedMs = Date.now() - startedAt;
+        const stderr = getStderr().trim();
+        reject(
+          new Error(
+            stderr
+              ? `MCP RPC timeout: ${label} after ${elapsedMs}ms: ${stderr}`
+              : `MCP RPC timeout: ${label} after ${elapsedMs}ms`,
+          ),
+        );
+      }, timeoutMs);
+      pending.set(id, { method, toolName, startedAt, timer, resolve, reject });
+      child.stdin?.write(
+        JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
+      );
+    });
+  };
+};
 
 it("keeps Pi's public MCP extension bound to private Operation proxies", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "linger-pi-extension-"));
@@ -2910,6 +3098,7 @@ it("waits for direct MCP servers including computer during prefix warm-up and so
   }> = [];
   let mcpServer: Server | undefined;
   let llmServer: Server | undefined;
+  let spawnedChild: ChildProcess | undefined;
   try {
     mcpServer = createServer((request, response) => {
       void (async () => {
@@ -3097,6 +3286,7 @@ it("waits for direct MCP servers including computer during prefix warm-up and so
       process.execPath,
       [
         piCliPath,
+        "--offline",
         "--mode",
         "rpc",
         "--no-session",
@@ -3130,6 +3320,7 @@ it("waits for direct MCP servers including computer during prefix warm-up and so
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
+    spawnedChild = child;
 
     let stdout = "";
     let stderr = "";
@@ -3186,8 +3377,7 @@ it("waits for direct MCP servers including computer during prefix warm-up and so
       (frame) => frame.type === "agent_settled",
     );
     expect(settled.aborted).toBe(false);
-    child.stdin.end();
-    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    await stopChildProcess(child);
 
     expect(computerMethods).toEqual([
       "initialize",
@@ -3236,6 +3426,7 @@ it("waits for direct MCP servers including computer during prefix warm-up and so
       "mcp__docs__lookup",
     ]);
   } finally {
+    await stopChildProcess(spawnedChild);
     if (mcpServer) {
       await new Promise<void>((resolve) => mcpServer!.close(() => resolve()));
     }
@@ -3254,6 +3445,7 @@ it("exposes direct computer tools from turn 0 in real Pi RPC with identical tool
   }> = [];
   let mcpServer: Server | undefined;
   let llmServer: Server | undefined;
+  let spawnedChild: ChildProcess | undefined;
   try {
     mcpServer = createServer((request, response) => {
       void (async () => {
@@ -3468,6 +3660,7 @@ it("exposes direct computer tools from turn 0 in real Pi RPC with identical tool
       process.execPath,
       [
         piCliPath,
+        "--offline",
         "--mode",
         "rpc",
         "--no-session",
@@ -3490,6 +3683,7 @@ it("exposes direct computer tools from turn 0 in real Pi RPC with identical tool
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
+    spawnedChild = child;
 
     let stdout = "";
     let stderr = "";
@@ -3580,8 +3774,7 @@ it("exposes direct computer tools from turn 0 in real Pi RPC with identical tool
     const settled2 = await waitForNextSettled();
     expect(settled2.aborted).toBe(false);
 
-    child.stdin.end();
-    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    await stopChildProcess(child);
 
     expect(llmRequests).toHaveLength(3);
     const expectedTools = [
@@ -3650,6 +3843,7 @@ it("exposes direct computer tools from turn 0 in real Pi RPC with identical tool
       }),
     ]);
   } finally {
+    await stopChildProcess(spawnedChild);
     if (mcpServer) {
       await new Promise<void>((resolve) => mcpServer!.close(() => resolve()));
     }
@@ -4539,6 +4733,7 @@ it("omits stream_options.include_usage on the wire in real Pi SDK RPC when suppo
   const root = await mkdtemp(path.join(tmpdir(), "linger-pi-no-stream-usage-"));
   const receivedBodies: Array<Record<string, unknown>> = [];
   let llmServer: Server | undefined;
+  let spawnedChild: ChildProcess | undefined;
   try {
     llmServer = createServer((request, response) => {
       void (async () => {
@@ -4620,6 +4815,7 @@ it("omits stream_options.include_usage on the wire in real Pi SDK RPC when suppo
       process.execPath,
       [
         piCliPath,
+        "--offline",
         "--mode",
         "rpc",
         "--no-session",
@@ -4641,6 +4837,7 @@ it("omits stream_options.include_usage on the wire in real Pi SDK RPC when suppo
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
+    spawnedChild = child;
 
     let stdout = "";
     let stderr = "";
@@ -4666,10 +4863,7 @@ it("omits stream_options.include_usage on the wire in real Pi SDK RPC when suppo
           if (!raw.trim()) continue;
           try {
             const parsed = JSON.parse(raw) as Record<string, unknown>;
-            if (
-              parsed.type === "agent_settled" ||
-              parsed.type === "agent_end"
-            ) {
+            if (parsed.type === "agent_settled") {
               clearTimeout(timer);
               child.stdout.off("data", check);
               resolve();
@@ -4681,18 +4875,20 @@ it("omits stream_options.include_usage on the wire in real Pi SDK RPC when suppo
         }
       };
       child.stdout.on("data", check);
+      check();
     });
 
     child.stdin.write(
       JSON.stringify({ type: "prompt", message: "Reply with ok." }) + "\n",
     );
     await settled;
-    child.kill("SIGTERM");
+    await stopChildProcess(child);
 
     expect(receivedBodies.length).toBeGreaterThanOrEqual(1);
     expect(receivedBodies[0]?.stream).toBe(true);
     expect(receivedBodies[0]?.stream_options).toBeUndefined();
   } finally {
+    await stopChildProcess(spawnedChild);
     if (llmServer) {
       await new Promise<void>((resolve) => llmServer!.close(() => resolve()));
     }
@@ -8623,6 +8819,7 @@ it("preserves tool_search for custom deferred MCP servers alongside direct compu
   const { createServer } = await import("node:http");
   let mcpServer: ReturnType<typeof createServer> | undefined;
   let llmServer: ReturnType<typeof createServer> | undefined;
+  let spawnedChild: ChildProcess | undefined;
   try {
     mcpServer = createServer((request, response) => {
       void (async () => {
@@ -8845,6 +9042,7 @@ it("preserves tool_search for custom deferred MCP servers alongside direct compu
       process.execPath,
       [
         piCliPath,
+        "--offline",
         "--mode",
         "rpc",
         "--no-session",
@@ -8867,6 +9065,7 @@ it("preserves tool_search for custom deferred MCP servers alongside direct compu
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
+    spawnedChild = child;
 
     let stdout = "";
     let stderr = "";
@@ -8914,8 +9113,7 @@ it("preserves tool_search for custom deferred MCP servers alongside direct compu
     );
     const settled = await waitForSettled();
     expect(settled.aborted).toBe(false);
-    child.stdin.end();
-    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    await stopChildProcess(child);
 
     expect(llmRequests).toHaveLength(2);
     expect(llmRequests[0]!.tools).toEqual([
@@ -8978,6 +9176,7 @@ it("preserves tool_search for custom deferred MCP servers alongside direct compu
       }),
     ]);
   } finally {
+    await stopChildProcess(spawnedChild);
     if (mcpServer) {
       await new Promise<void>((resolve) => mcpServer!.close(() => resolve()));
     }
@@ -8993,6 +9192,7 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
   const { createServer } = await import("node:http");
   let mcpServer: ReturnType<typeof createServer> | undefined;
   let llmServer: ReturnType<typeof createServer> | undefined;
+  let spawnedChild: ChildProcess | undefined;
   try {
     let turn0StartedResolve: (() => void) | undefined;
     const turn0Started = new Promise<void>((resolve) => {
@@ -9270,6 +9470,7 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
       process.execPath,
       [
         piCliPath,
+        "--offline",
         "--mode",
         "rpc",
         "--no-session",
@@ -9292,6 +9493,7 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
+    spawnedChild = child;
 
     let stdout = "";
     let stderr = "";
@@ -9364,8 +9566,7 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
     );
     const settled = await waitForSettled();
     expect(settled.aborted).toBe(false);
-    child.stdin.end();
-    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    await stopChildProcess(child);
 
     expect(llmRequests).toHaveLength(3);
     expect(llmRequests[0]).toEqual([
@@ -9398,6 +9599,7 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
     expect(llmRequests[1]).toEqual(expectedAfterAlpha);
     expect(llmRequests[2]).toEqual(expectedAfterAlpha);
   } finally {
+    await stopChildProcess(spawnedChild);
     if (mcpServer) {
       await new Promise<void>((resolve) => mcpServer!.close(() => resolve()));
     }
@@ -9526,7 +9728,7 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
         }
         if (req.url === "/detach-wait") {
           res.end(
-            `<!doctype html><title>Detach Wait</title><style>#save{position:fixed;left:40px;top:120px;width:120px;height:40px}#cover{position:fixed;left:20px;top:100px;width:180px;height:80px;z-index:20;background:rgba(0,0,0,.4)}</style><button id="save">Save</button><div id="cover" role="dialog" aria-label="Cover"><button id="close">Close Cover</button></div><script>const es=new EventSource("/events");es.onmessage=(e)=>{if(e.data==="detach"){const el=document.getElementById("save");if(el)el.remove();}};</script>`,
+            `<!doctype html><title>Detach Wait</title><style>body{margin:0;min-height:5000px}#save{position:absolute;left:40px;top:2400px;width:120px;height:40px}#cover{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.4)}</style><button id="save">Save</button><div id="cover" role="dialog" aria-label="Cover"><button id="close">Close Cover</button></div><script>let armed=false;window.addEventListener("scroll",()=>{if(armed)return;const el=document.getElementById("save");if(!el)return;const r=el.getBoundingClientRect();const mid=r.top+r.height/2;if(Math.abs(mid-window.innerHeight/2)<40){armed=true;setTimeout(()=>{const cur=document.getElementById("save");if(cur)cur.remove();},15);}});</script>`,
           );
           return;
         }
@@ -9543,7 +9745,7 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
           return;
         }
         res.end(
-          `<!doctype html><title>Close Child</title><style>#save{position:fixed;left:40px;top:120px;width:120px;height:40px}#cover{position:fixed;left:20px;top:100px;width:180px;height:80px;z-index:20;background:rgba(0,0,0,.4)}</style><button id="save">Save</button><div id="cover" role="dialog" aria-label="Cover"><button id="close">Close Cover</button></div><script>const es=new EventSource("/events");es.onmessage=(e)=>{if(e.data==="close")window.close();};</script>`,
+          `<!doctype html><title>Close Child</title><style>body{margin:0;min-height:5000px}#save{position:absolute;left:40px;top:2400px;width:120px;height:40px}#cover{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.4)}</style><button id="save">Save</button><div id="cover" role="dialog" aria-label="Cover"><button id="close">Close Cover</button></div><script>let armed=false;window.addEventListener("scroll",()=>{if(armed)return;const el=document.getElementById("save");if(!el)return;const r=el.getBoundingClientRect();const mid=r.top+r.height/2;if(Math.abs(mid-window.innerHeight/2)<40){armed=true;setTimeout(()=>window.close(),15);}});</script>`,
         );
       });
       srv.on("error", reject);
@@ -9553,23 +9755,7 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
       });
     });
 
-    const chromeCandidates = [
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/usr/bin/google-chrome",
-      "/usr/bin/chromium",
-      "/usr/bin/chromium-browser",
-    ];
-    let chromeExe = "";
-    for (const c of chromeCandidates) {
-      const ok = await access(c, fsConstants.X_OK).then(
-        () => true,
-        () => false,
-      );
-      if (ok) {
-        chromeExe = c;
-        break;
-      }
-    }
+    const chromeExe = await resolveChromiumExecutable();
     if (!chromeExe) {
       ctx.skip();
       return;
@@ -9597,57 +9783,14 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
       ],
       { cwd: secretRoot, stdio: ["pipe", "pipe", "pipe"] },
     );
-    let buf = "";
     let stderrBuf = "";
     child.stderr.on("data", (chunk: Buffer) => {
       stderrBuf += chunk.toString("utf8");
     });
-    const responses = new Map<number, Record<string, unknown>>();
-    let notify: (() => void) | null = null;
-    child.stdout.on("data", (chunk: Buffer) => {
-      buf += chunk.toString("utf8");
-      let idxLine: number;
-      while ((idxLine = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, idxLine).trim();
-        buf = buf.slice(idxLine + 1);
-        if (!line) continue;
-        try {
-          const msg = JSON.parse(line) as Record<string, unknown>;
-          if (typeof msg.id === "number") {
-            responses.set(msg.id, msg);
-            notify?.();
-          }
-        } catch {
-          // ignore non-json
-        }
-      }
-    });
-    let reqId = 0;
-    const rpc = async (method: string, params: Record<string, unknown>) => {
-      const id = ++reqId;
-      child.stdin.write(
-        JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
-      );
-      const deadline = Date.now() + 12_000;
-      while (!responses.has(id)) {
-        if (child.exitCode !== null) {
-          throw new Error(
-            `MCP exited (${child.exitCode}) during ${method}: ${stderrBuf}`,
-          );
-        }
-        if (Date.now() > deadline) {
-          throw new Error(`MCP RPC timeout: ${method}`);
-        }
-        await new Promise<void>((r) => {
-          notify = r;
-          setTimeout(r, 20);
-        });
-      }
-      return responses.get(id)! as {
-        result?: Record<string, unknown>;
-        error?: unknown;
-      };
-    };
+    const rpc = createMcpRpcClient<{
+      result?: Record<string, unknown>;
+      error?: unknown;
+    }>(child, () => stderrBuf, 20_000);
 
     const readSnapText = async (res: { result?: Record<string, unknown> }) => {
       const raw = String(
@@ -9675,6 +9818,12 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
         capabilities: {},
         clientInfo: { name: "test", version: "1.0" },
       });
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+        }) + "\n",
+      );
 
       // Verify browser_click advertises boolean force property in schema.
       const listed = await rpc("tools/list", {});
@@ -9687,6 +9836,18 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
       expect(clickTool?.inputSchema?.properties?.force).toMatchObject({
         type: "boolean",
       });
+
+      // Bootstrap the lazy Chromium persistent context separately from warm
+      // navigation/click checks so cold launch under 4-vCPU CI load never trips
+      // a warm RPC deadline.
+      await rpc(
+        "tools/call",
+        {
+          name: "browser_tabs",
+          arguments: { action: "list" },
+        },
+        30_000,
+      );
 
       // Short secret SAMPLE_MARKER must be redacted in error text, occluder, and snapshot,
       // while protocol enum outcome="not_dispatched" stays intact even when a secret matches it.
@@ -10053,13 +10214,11 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
         name: "browser_navigate",
         arguments: { url: `http://127.0.0.1:${port}/detach-wait` },
       });
-      await waitSseClient();
       const nav3Text = await readSnapText(nav3);
       const saveDetach = nav3Text.match(
         /button "Save" \[ref=((?:f\d+)?e\d+)\]/,
       );
       expect(saveDetach).not.toBeNull();
-      setTimeout(() => broadcast("detach"), 25);
       const detachedRes = await rpc("tools/call", {
         name: "browser_click",
         arguments: { target: saveDetach![1] },
@@ -10158,7 +10317,21 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
         name: "browser_click",
         arguments: { target: openChild![1] },
       });
-      await waitSseClient();
+      const childTabDeadline = Date.now() + 5_000;
+      while (Date.now() < childTabDeadline) {
+        const tabsRes = await rpc("tools/call", {
+          name: "browser_tabs",
+          arguments: { action: "list" },
+        });
+        const tabsText = String(
+          ((tabsRes.result?.content as Array<{ text?: string }>) ?? [])[0]
+            ?.text ?? "",
+        );
+        if (tabsText.includes("/close-child")) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
       await rpc("tools/call", {
         name: "browser_tabs",
         arguments: { action: "select", index: 1 },
@@ -10172,7 +10345,6 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
         /button "Save" \[ref=((?:f\d+)?e\d+)\]/,
       );
       expect(saveClose).not.toBeNull();
-      setTimeout(() => broadcast("close"), 25);
       const closedRes = await rpc("tools/call", {
         name: "browser_click",
         arguments: { target: saveClose![1] },
@@ -10186,21 +10358,12 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
       expect(closedStruct?.code).toBe("BROWSER_DISCONNECTED");
     } finally {
       for (const client of sseClients) client.end();
-      await rpc("tools/call", { name: "browser_close", arguments: {} }).catch(
-        () => {},
-      );
-      if (child.exitCode === null) {
-        child.stdin.end();
-        child.kill("SIGTERM");
-        await Promise.race([
-          new Promise<void>((r) => child.once("exit", () => r())),
-          new Promise<void>((r) => setTimeout(r, 2_000)),
-        ]);
-        if (child.exitCode === null) {
-          child.kill("SIGKILL");
-          await new Promise<void>((r) => child.once("exit", () => r()));
-        }
-      }
+      await rpc(
+        "tools/call",
+        { name: "browser_close", arguments: {} },
+        5_000,
+      ).catch(() => {});
+      await stopChildProcess(child);
     }
   } finally {
     if (srv) {
@@ -10213,7 +10376,220 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
       retryDelay: 100,
     });
   }
-}, 60_000);
+}, 90_000);
+
+it("preserves fail-closed BROWSER_DISCONNECTED across the in-process toImpl disposal window without masking unrelated open-page errors", async () => {
+  interface PreClickError extends Error {
+    structuredContent?: {
+      outcome?: string;
+      code?: string;
+    };
+  }
+  interface PatchedTabLike {
+    page: {
+      _guid?: string;
+      isClosed: () => boolean;
+      _connection: {
+        _objects?: Map<string, unknown>;
+        toImpl: (target: unknown) => unknown;
+      };
+    };
+    _initializedPromise: Promise<void>;
+    modalStates: () => unknown[];
+    _raceAgainstModalStates: (
+      action: () => Promise<void>,
+    ) => Promise<unknown[]>;
+    resolvePageImpl: (knownPageImpl?: unknown) => {
+      impl: unknown;
+      closed: boolean;
+    };
+    checkClickTargetActionable: (
+      locator: { selectorForQuery: () => string },
+      rawTarget: string,
+      budgetMs?: number,
+    ) => Promise<{ associatedLabelClick: boolean }>;
+    clickThroughAssociatedLabel: (
+      locator: { selectorForQuery: () => string },
+      options: Record<string, unknown>,
+      doubleClick: boolean,
+      rawTarget: string,
+    ) => Promise<void>;
+    viewportSession: () => unknown;
+  }
+
+  const mcpPkgPath = fileURLToPath(
+    new URL("../node_modules/@playwright/mcp/package.json", import.meta.url),
+  );
+  const req = createRequire(await realpath(mcpPkgPath));
+  const { tools } = req("playwright-core/lib/coreBundle") as {
+    tools: {
+      Tab: { prototype: PatchedTabLike };
+    };
+  };
+
+  const makeTabHarness = (
+    pageIsClosed: () => boolean,
+    toImpl: (target: unknown) => unknown,
+    opts?: { guid?: string; objects?: Map<string, unknown> },
+  ): PatchedTabLike => {
+    const tab = Object.create(tools.Tab.prototype) as PatchedTabLike & {
+      context: { redactSecrets: (text: string) => string };
+    };
+    tab.context = { redactSecrets: (text: string) => text };
+    tab.page = {
+      ...(opts?.guid ? { _guid: opts.guid } : {}),
+      isClosed: pageIsClosed,
+      _connection: {
+        ...(opts?.objects ? { _objects: opts.objects } : {}),
+        toImpl,
+      },
+    };
+    tab._initializedPromise = Promise.resolve();
+    tab.modalStates = () => [];
+    tab._raceAgainstModalStates = async (action: () => Promise<void>) => {
+      await action();
+      return [];
+    };
+    return tab;
+  };
+
+  const locator = { selectorForQuery: () => "internal:ref=e1" };
+
+  // 1a. Structural in-process 1-tick disposal window: Connection._objects and
+  //     dispatcherConnection._dispatcherByGuid exist, and page._guid has already
+  //     been removed by Dispatcher._disposeRecursively while page.isClosed() is
+  //     still false. resolvePageImpl must detect disposal without throwing.
+  const emptyDispatchers = { _dispatcherByGuid: new Map<string, unknown>() };
+  const structuralDisposedTab = makeTabHarness(
+    () => false,
+    (target) => {
+      if (target === structuralDisposedTab.page._connection) {
+        return emptyDispatchers;
+      }
+      throw new Error("toImpl(page) must not be called when guid is disposed");
+    },
+    { guid: "page@disposed", objects: new Map<string, unknown>() },
+  );
+  expect(structuralDisposedTab.resolvePageImpl()).toEqual({
+    impl: null,
+    closed: true,
+  });
+
+  // 1b. Fallback in-process 1-tick disposal window without _dispatcherByGuid:
+  //     clientConnection.toImpl(page) throws TypeError reading '_object'.
+  const disposedTab = makeTabHarness(
+    () => false,
+    () => {
+      throw new TypeError(
+        "Cannot read properties of undefined (reading '_object')",
+      );
+    },
+  );
+  expect(disposedTab.resolvePageImpl()).toEqual({ impl: null, closed: true });
+  for (const tabUnderTest of [structuralDisposedTab, disposedTab]) {
+    for (const invoke of [
+      () => tabUnderTest.checkClickTargetActionable(locator, "e1", 500),
+      () => tabUnderTest.clickThroughAssociatedLabel(locator, {}, false, "e1"),
+      () => Promise.resolve().then(() => tabUnderTest.viewportSession()),
+    ]) {
+      let caught: PreClickError | undefined;
+      try {
+        await invoke();
+      } catch (err) {
+        caught = err as PreClickError;
+      }
+      expect(caught?.structuredContent).toEqual({
+        outcome: "not_dispatched",
+        code: "BROWSER_DISCONNECTED",
+      });
+    }
+  }
+
+  // 2. Server page closes mid-check while client page.isClosed() is still false
+  //    and evaluation fails with "Unable to adopt element handle from a different document".
+  let serverClosed = false;
+  const closingPageImpl = {
+    isClosedOrClosingOrCrashed: () => serverClosed,
+    mainFrame: () => ({
+      selectors: {
+        query: async () => ({
+          evaluateInUtility: async () => {
+            serverClosed = true;
+            throw new Error(
+              "Unable to adopt element handle from a different document",
+            );
+          },
+          dispose: () => {},
+        }),
+      },
+    }),
+  };
+  const closingTab = makeTabHarness(
+    () => false,
+    () => {
+      if (serverClosed) {
+        throw new TypeError(
+          "Cannot read properties of undefined (reading '_object')",
+        );
+      }
+      return closingPageImpl;
+    },
+  );
+  let closingErr: PreClickError | undefined;
+  try {
+    await closingTab.checkClickTargetActionable(locator, "e1", 500);
+  } catch (err) {
+    closingErr = err as PreClickError;
+  }
+  expect(closingErr?.structuredContent).toEqual({
+    outcome: "not_dispatched",
+    code: "BROWSER_DISCONNECTED",
+  });
+
+  // 3. On an OPEN page, cross-document handle adoption failure must report
+  //    COMPUTER_STALE_SNAPSHOT rather than masking as BROWSER_DISCONNECTED.
+  const openPageImpl = {
+    isClosedOrClosingOrCrashed: () => false,
+    mainFrame: () => ({
+      selectors: {
+        query: async () => ({
+          evaluateInUtility: async () => {
+            throw new Error(
+              "Unable to adopt element handle from a different document",
+            );
+          },
+          dispose: () => {},
+        }),
+      },
+    }),
+  };
+  const openNavTab = makeTabHarness(
+    () => false,
+    () => openPageImpl,
+  );
+  let openNavErr: PreClickError | undefined;
+  try {
+    await openNavTab.checkClickTargetActionable(locator, "e1", 500);
+  } catch (err) {
+    openNavErr = err as PreClickError;
+  }
+  expect(openNavErr?.structuredContent).toEqual({
+    outcome: "not_dispatched",
+    code: "COMPUTER_STALE_SNAPSHOT",
+  });
+
+  // 4. Unrelated non-_object TypeErrors on an open page must NOT be masked as
+  //    BROWSER_DISCONNECTED.
+  const unrelatedErrTab = makeTabHarness(
+    () => false,
+    () => {
+      throw new TypeError("Unexpected internal type mismatch");
+    },
+  );
+  expect(() => unrelatedErrTab.resolvePageImpl()).toThrow(
+    "Unexpected internal type mismatch",
+  );
+});
 
 it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, display:contents, protruding children, iframes, and ref clickability", async (ctx) => {
   const workRoot = await mkdtemp(path.join(tmpdir(), "linger-pw-viewport-"));
@@ -10459,23 +10835,7 @@ it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, d
       });
     });
 
-    const chromeCandidates = [
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/usr/bin/google-chrome",
-      "/usr/bin/chromium",
-      "/usr/bin/chromium-browser",
-    ];
-    let chromeExe = "";
-    for (const c of chromeCandidates) {
-      const ok = await access(c, fsConstants.X_OK).then(
-        () => true,
-        () => false,
-      );
-      if (ok) {
-        chromeExe = c;
-        break;
-      }
-    }
+    const chromeExe = await resolveChromiumExecutable();
     if (!chromeExe) {
       ctx.skip();
       return;
@@ -10503,81 +10863,34 @@ it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, d
       ],
       { cwd: workRoot, stdio: ["pipe", "pipe", "pipe"] },
     );
-    let buf = "";
     let stderrBuf = "";
     child.stderr.on("data", (chunk: Buffer) => {
       stderrBuf += chunk.toString("utf8");
     });
-    const responses = new Map<number, Record<string, unknown>>();
-    let notify: (() => void) | null = null;
-    child.stdout.on("data", (chunk: Buffer) => {
-      buf += chunk.toString("utf8");
-      let idxLine: number;
-      while ((idxLine = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, idxLine).trim();
-        buf = buf.slice(idxLine + 1);
-        if (!line) continue;
-        try {
-          const msg = JSON.parse(line) as Record<string, unknown>;
-          if (typeof msg.id === "number") {
-            responses.set(msg.id, msg);
-            notify?.();
-          }
-        } catch {
-          // ignore non-json
-        }
-      }
-    });
-    let reqId = 0;
-    const rpc = async (method: string, params: Record<string, unknown>) => {
-      const id = ++reqId;
-      child.stdin.write(
-        JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
-      );
-      const deadline = Date.now() + 20_000;
-      while (!responses.has(id)) {
-        if (child.exitCode !== null) {
-          throw new Error(`MCP exited ${child.exitCode}: ${stderrBuf}`);
-        }
-        if (Date.now() > deadline) {
-          throw new Error(`MCP timeout for ${method}: ${stderrBuf}`);
-        }
-        await new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 50);
-          notify = () => {
-            clearTimeout(t);
-            notify = null;
-            resolve();
-          };
-        });
-      }
-      const msg = responses.get(id)!;
-      responses.delete(id);
-      return msg as {
-        result?: {
-          isError?: boolean;
-          content?: Array<{ type: string; text?: string }>;
-          structuredContent?: {
-            code?: string;
+    const rpc = createMcpRpcClient<{
+      result?: {
+        isError?: boolean;
+        content?: Array<{ type: string; text?: string }>;
+        structuredContent?: {
+          code?: string;
+          snapshot?: string;
+          occluder?: { ref?: string; name?: string };
+        };
+        _meta?: {
+          viewportObservation?: string;
+          frameURLs?: string[];
+          viewportScope?: {
+            mode?: string;
+            complete?: boolean;
+            pruned?: boolean;
+            omitted?: number;
+            above?: number;
+            below?: number;
             snapshot?: string;
-            occluder?: { ref?: string; name?: string };
-          };
-          _meta?: {
-            viewportObservation?: string;
-            frameURLs?: string[];
-            viewportScope?: {
-              mode?: string;
-              complete?: boolean;
-              pruned?: boolean;
-              omitted?: number;
-              above?: number;
-              below?: number;
-              snapshot?: string;
-            };
           };
         };
       };
-    };
+    }>(child, () => stderrBuf, 20_000);
 
     try {
       await rpc("initialize", {
@@ -10623,6 +10936,16 @@ it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, d
           "none",
         ]);
       }
+
+      // Warm Chromium startup before timed viewport navigation assertions.
+      await rpc(
+        "tools/call",
+        {
+          name: "browser_tabs",
+          arguments: { action: "list" },
+        },
+        30_000,
+      );
 
       // 2. Navigate long page (2200 rows) with scope: "viewport" vs full vs default slice.
       const navVpStart = performance.now();
@@ -11063,21 +11386,12 @@ it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, d
       expect(staleSnap.result?.isError).toBe(true);
       expect(staleMs).toBeLessThan(1_000);
     } finally {
-      await rpc("tools/call", { name: "browser_close", arguments: {} }).catch(
-        () => {},
-      );
-      if (child.exitCode === null) {
-        child.stdin.end();
-        child.kill("SIGTERM");
-        await Promise.race([
-          new Promise<void>((r) => child.once("exit", () => r())),
-          new Promise<void>((r) => setTimeout(r, 2_000)),
-        ]);
-        if (child.exitCode === null) {
-          child.kill("SIGKILL");
-          await new Promise<void>((r) => child.once("exit", () => r()));
-        }
-      }
+      await rpc(
+        "tools/call",
+        { name: "browser_close", arguments: {} },
+        5_000,
+      ).catch(() => {});
+      await stopChildProcess(child);
     }
   } finally {
     if (srv) await new Promise<void>((r) => srv!.close(() => r()));
@@ -11089,7 +11403,7 @@ it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, d
       retryDelay: 100,
     });
   }
-}, 60_000);
+}, 90_000);
 
 it("parses and forwards opt-in PolyStrata prefill progress without breaking OpenAI SSE streaming", async () => {
   const result = await run(

@@ -336,6 +336,7 @@ function buildCardReceiptSummary(
       };
     case "agent_change": {
       const change = card.agent_change;
+      const skillName = change?.skill_review?.skill_name || change?.agent_name;
       return {
         badgeKind: "check",
         badgeTone: "success",
@@ -344,7 +345,11 @@ function buildCardReceiptSummary(
         primary:
           change?.action === "create"
             ? t(m.receiptCreated, { name: change.agent_name })
-            : t(m.receiptApproved, { title }),
+            : change?.action === "skill_install" && skillName
+              ? t(m.receiptInstalled, { name: skillName })
+              : change?.action === "skill_publish" && skillName
+                ? t(m.receiptPublished, { name: skillName })
+                : t(m.receiptApproved, { title }),
       };
     }
     case "profile_setup_apps":

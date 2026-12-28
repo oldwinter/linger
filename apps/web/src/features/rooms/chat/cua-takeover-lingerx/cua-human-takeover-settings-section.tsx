@@ -130,11 +130,12 @@ export function CuaHumanTakeoverSettingsSection({
 
   return (
     <div
+      className="min-w-0 max-w-full"
       data-availability={effectiveAvailability}
       data-testid="cua-human-takeover-settings"
     >
       <SettingsSection title={t(m.sectionTitle)}>
-        <SettingsCard>
+        <SettingsCard className="min-w-0 max-w-full">
           <SettingRow
             description={t(m.toggleDescription)}
             label={t(m.toggleLabel)}

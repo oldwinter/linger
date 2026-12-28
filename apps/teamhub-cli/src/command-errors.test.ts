@@ -307,3 +307,68 @@ it("renders structured backend, reason, media_type, and page_unreadable HTTP sta
   expect(httpText).toContain("Reason: http_error");
   expect(httpText).toContain("HTTP status: 403");
 });
+
+it("suggests wait approval using shared request_id validation for confirmation and approval_timeout errors (P2-2)", () => {
+  for (const [label, error] of [
+    [
+      "confirmation_valid",
+      new CliError("authorization_required", "Confirmation required", {
+        exit_code: 6,
+        reason: "cli_action_confirmation",
+        approval_request_id: "dec.v1:42",
+      }),
+    ],
+    [
+      "timeout_valid",
+      new CliError("approval_timeout", "Timed out waiting for approval", {
+        request_id: "dec.v1:42",
+        approval_status: "pending",
+      }),
+    ],
+  ] as const) {
+    const formatted = formatCommandError(error, { command: "room delete" });
+    expect(formatted.next_action, label).toBe("wait_for_approval");
+    expect(formatted.suggested_command, label).toBe(
+      "teamhub wait approval dec.v1:42 --json",
+    );
+  }
+
+  for (const badId of [
+    "_test",
+    "-leading-dash",
+    ".dotstart",
+    ":colonstart",
+    "dec;rm -rf /",
+  ]) {
+    const confirmFormatted = formatCommandError(
+      new CliError("authorization_required", "Confirmation required", {
+        exit_code: 6,
+        reason: "cli_action_confirmation",
+        approval_request_id: badId,
+      }),
+      { command: "room delete" },
+    );
+    expect(confirmFormatted.next_action, `confirm:${badId}`).toBe(
+      "wait_for_approval",
+    );
+    expect(
+      confirmFormatted.suggested_command,
+      `confirm:${badId}`,
+    ).toBeUndefined();
+
+    const timeoutFormatted = formatCommandError(
+      new CliError("approval_timeout", "Timed out waiting for approval", {
+        request_id: badId,
+        approval_status: "pending",
+      }),
+      { command: "wait approval" },
+    );
+    expect(timeoutFormatted.next_action, `timeout:${badId}`).toBe(
+      "wait_for_approval",
+    );
+    expect(
+      timeoutFormatted.suggested_command,
+      `timeout:${badId}`,
+    ).toBeUndefined();
+  }
+});

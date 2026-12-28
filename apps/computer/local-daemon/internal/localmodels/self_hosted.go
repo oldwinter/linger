@@ -304,8 +304,9 @@ func (m *ModelSource) removeHostedCredentials(selector string, standard bool) er
 			l.mu.Lock()
 			load := l.remote[selector]
 			delete(l.remote, selector)
-			l.cancelPrefixWarmupLocked(selector)
+			_, cancels := l.cancelPrefixWarmupLocked(selector)
 			l.mu.Unlock()
+			invokeCancelFuncs(cancels)
 			if load != nil {
 				load.spec.kit.Close()
 			}

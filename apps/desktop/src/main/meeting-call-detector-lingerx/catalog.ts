@@ -47,13 +47,16 @@ export const DEFAULT_MEETING_APP_CATALOG: readonly MeetingAppCatalogEntry[] = [
   {
     id: "zoom",
     name: "Zoom",
-    bundleIds: ["us.zoom.xos"],
+    bundleIds: ["us.zoom.xos", "zoomvideocommunications.zoomworkplace"],
     matchTokens: [
       "us.zoom.xos",
       "zoom.us",
       "zoom",
       "zoommeetings",
       "zoom workplace",
+      "zoom.workplace",
+      "zoomworkplace",
+      "zoomvideocommunications.zoomworkplace",
       "cpthost",
       "zoom voiceengine",
     ],
@@ -102,10 +105,14 @@ export const DEFAULT_MEETING_APP_CATALOG: readonly MeetingAppCatalogEntry[] = [
       "com.microsoft.teams",
       "com.microsoft.teams2",
       "msteams_8wekyb3d8bbwe",
+      "microsoft.teams",
+      "microsoftteams",
     ],
     matchTokens: [
       "com.microsoft.teams",
       "com.microsoft.teams2",
+      "microsoft.teams",
+      "microsoftteams",
       "ms-teams",
       "msteams",
       "microsoft teams",
@@ -127,8 +134,18 @@ export const DEFAULT_MEETING_APP_CATALOG: readonly MeetingAppCatalogEntry[] = [
   {
     id: "slack",
     name: "Slack",
-    bundleIds: ["com.tinyspeck.slackmacgap"],
-    matchTokens: ["com.tinyspeck.slackmacgap", "slack", "slack huddle"],
+    bundleIds: [
+      "com.tinyspeck.slackmacgap",
+      "com.slack.slack",
+      "91750d7e.slack",
+    ],
+    matchTokens: [
+      "com.tinyspeck.slackmacgap",
+      "com.slack.slack",
+      "91750d7e.slack",
+      "slack",
+      "slack huddle",
+    ],
   },
   {
     id: "discord",
@@ -282,7 +299,9 @@ const BROWSER_MEETING_TITLE_HINTS: readonly {
 function stripExecutablePath(raw: string): string {
   const normalized = raw.trim().replaceAll("\\", "/");
   const lastSegment = normalized.split("/").filter(Boolean).at(-1) ?? "";
-  return lastSegment.replace(/\.(?:exe|app|bin)$/iu, "").toLowerCase();
+  return lastSegment
+    .replace(/\.(?:exe|com|bat|cmd|msi|msix|app|bin)$/iu, "")
+    .toLowerCase();
 }
 
 function normalizeToken(raw: string | undefined): string {
@@ -321,6 +340,16 @@ function tokenMatchesCandidate(candidate: string, token: string): boolean {
     candidate.startsWith(`${token}.`) ||
     candidate.startsWith(`${token} `) ||
     candidate.includes(`/${token}`)
+  ) {
+    return true;
+  }
+  // Handle dotted reverse-DNS / Windows PFN package segments (e.g.
+  // `com.slack.slack`, `91750d7e.slack_8she8kybcnzg4`, `microsoft.teams_...`).
+  if (
+    token.length >= 5 &&
+    (candidate.endsWith(`.${token}`) ||
+      candidate.includes(`.${token}_`) ||
+      candidate.includes(`.${token}.`))
   ) {
     return true;
   }

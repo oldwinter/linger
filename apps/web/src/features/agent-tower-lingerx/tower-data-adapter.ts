@@ -1,4 +1,7 @@
-import type { LiveStudioSnapshotResponse } from "../live-studio/types";
+import type {
+  LiveStudioSnapshotResponse,
+  StudioAgentState,
+} from "../live-studio/types";
 import type {
   TeamHubTenantAgent,
   TeamHubRoomListItem,
@@ -58,6 +61,24 @@ function mayOmitDecisions(inbox: TeamHubNeedsYouInbox) {
     inbox.counts?.snoozed >
       snoozed + inbox.waiting_work_items.filter((row) => row?.snoozed).length
   );
+}
+
+const VALID_STUDIO_AGENT_STATES: ReadonlySet<string> =
+  new Set<StudioAgentState>([
+    "idle",
+    "working",
+    "look_around",
+    "needs_you",
+    "error",
+    "waiting_quota",
+    "done",
+  ]);
+
+export function normalizeAgentState(raw: unknown): StudioAgentState {
+  if (typeof raw === "string" && VALID_STUDIO_AGENT_STATES.has(raw)) {
+    return raw as StudioAgentState;
+  }
+  return "idle";
 }
 
 // Never surface arbitrary role, activity, error or task prose on an Everyday card.
@@ -231,14 +252,15 @@ export function adapt(src: Source): Input {
     if (!a?.actor_id || archived.has(a.room_id ?? "")) continue;
     const work =
       a.work_item_id ?? (a.decision_id && workByDecision.get(a.decision_id));
+    const state = normalizeAgentState(a.state);
     const signal: Signal = {
       actor: a.actor_id,
       room: origin(a.actor_id, work) ?? a.room_id,
-      state: a.state,
+      state,
       ...(work && { work }),
       ...(a.decision_id && { decision: a.decision_id }),
       active: true,
-      completedAt: a.state === "done" ? (a.updated_at ?? undefined) : undefined,
+      completedAt: state === "done" ? (a.updated_at ?? undefined) : undefined,
     };
     if (!a.decision_id) signals.push(signal);
     else {

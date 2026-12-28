@@ -227,7 +227,7 @@ func AutoDiscoverLocalBridge(ctx context.Context, candidates ...BridgeCandidate)
 
 	outcomes := make([]probeOutcome, len(deduped))
 	validIndices := make([]int, 0, len(deduped))
-	rejectedCount := 0
+	var rejectErr error
 
 	// Phase 1: Strictly validate every candidate BEFORE creating any engine or socket.
 	for i, c := range deduped {
@@ -236,13 +236,15 @@ func AutoDiscoverLocalBridge(ctx context.Context, candidates ...BridgeCandidate)
 			if err == nil {
 				err = ErrBridgeNotLoopback
 			}
-			rejectedCount++
+			if rejectErr == nil || !errors.Is(rejectErr, ErrBridgeNotLoopback) {
+				rejectErr = ErrBridgeNotLoopback
+			}
 			outcomes[i] = probeOutcome{
 				done: true,
 				attempt: BridgeProbeAttempt{
 					Candidate: c,
 					Rejected:  true,
-					Error:     err.Error(),
+					Error:     redactTokenString(err.Error(), c.BearerToken),
 				},
 			}
 			continue
@@ -250,13 +252,15 @@ func AutoDiscoverLocalBridge(ctx context.Context, candidates ...BridgeCandidate)
 		c.URL = cleaned
 		eng, err := NewLocalBridgeEngineWithToken(c.Backend, cleaned, c.BearerToken)
 		if err != nil {
-			rejectedCount++
+			if rejectErr == nil {
+				rejectErr = err
+			}
 			outcomes[i] = probeOutcome{
 				done: true,
 				attempt: BridgeProbeAttempt{
 					Candidate: c,
-					Rejected:  errors.Is(err, ErrBridgeNotLoopback),
-					Error:     err.Error(),
+					Rejected:  errors.Is(err, ErrBridgeNotLoopback) || errors.Is(err, ErrInvalidBridgeToken),
+					Error:     redactTokenString(err.Error(), c.BearerToken),
 				},
 			}
 			continue
@@ -271,10 +275,21 @@ func AutoDiscoverLocalBridge(ctx context.Context, candidates ...BridgeCandidate)
 		for i := range outcomes {
 			attempts[i] = outcomes[i].attempt
 		}
-		if rejectedCount > 0 {
-			return DiscoveryResult{Attempts: attempts}, ErrBridgeNotLoopback
+		if rejectErr != nil {
+			return DiscoveryResult{Attempts: attempts}, rejectErr
 		}
 		return DiscoveryResult{Attempts: attempts}, ErrNoLocalBridgeFound
+	}
+
+	if err := ctx.Err(); err != nil {
+		attempts := make([]BridgeProbeAttempt, len(outcomes))
+		for i := range outcomes {
+			attempts[i] = outcomes[i].attempt
+			if outcomes[i].engine != nil {
+				outcomes[i].engine.Close()
+			}
+		}
+		return DiscoveryResult{Attempts: attempts}, err
 	}
 
 	// Phase 2: Probe valid loopback candidates concurrently while resolving the
@@ -293,11 +308,12 @@ func AutoDiscoverLocalBridge(ctx context.Context, candidates ...BridgeCandidate)
 		go func(i int) {
 			defer wg.Done()
 			eng := outcomes[i].engine
+			token := outcomes[i].attempt.Candidate.BearerToken
 			res, err := eng.Probe(probeCtx)
 			mu.Lock()
 			outcomes[i].attempt.Result = res
 			if err != nil {
-				outcomes[i].attempt.Error = err.Error()
+				outcomes[i].attempt.Error = redactTokenString(err.Error(), token)
 			}
 			outcomes[i].done = true
 			mu.Unlock()
@@ -356,6 +372,9 @@ func AutoDiscoverLocalBridge(ctx context.Context, candidates ...BridgeCandidate)
 			Probe:     win.attempt.Result,
 			Attempts:  attempts,
 		}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return DiscoveryResult{Attempts: attempts}, err
 	}
 	return DiscoveryResult{Attempts: attempts}, ErrNoLocalBridgeFound
 }

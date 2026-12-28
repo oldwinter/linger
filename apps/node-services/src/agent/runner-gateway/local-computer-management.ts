@@ -308,6 +308,11 @@ export function supportsProviderPrepareWarmPrefix(
 // are refused before sending to them.
 export const FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION = "0.79.0";
 
+// The first release that decodes `"dsh"` in `execute:skills_scan` and
+// `execute:skills_package`. Older Computers reject `"dsh"` on local Skill
+// commands, so `"dsh"` scans and imports are gated strictly on this floor.
+export const FIRST_DSH_LOCAL_SKILLS_COMPUTER_VERSION = "0.86.0";
+
 // The first release that understands the `routine_precheck` welcome feature and
 // runs read-only `execute:routine_precheck` commands inside authorized
 // WorkspaceGrants on the Local Computer Daemon.
@@ -848,6 +853,23 @@ export class LocalComputerCapabilityError extends LocalComputerPlacementError {
   constructor(message = "Local Computer does not support this capability") {
     super(message);
     this.name = "LocalComputerCapabilityError";
+  }
+}
+
+/**
+ * The target Runtime is currently unavailable on an otherwise capable Local
+ * Computer. Distinct from `LocalComputerCapabilityError`, which signals an
+ * outdated Daemon that requires an upgrade.
+ */
+export class LocalRuntimeUnavailableError extends LocalComputerPlacementError {
+  readonly code = "LOCAL_RUNTIME_UNAVAILABLE";
+
+  constructor(
+    readonly runtimeType: LocalRuntimeType,
+    message = `Local Computer Runtime "${runtimeType}" is currently unavailable`,
+  ) {
+    super(message);
+    this.name = "LocalRuntimeUnavailableError";
   }
 }
 

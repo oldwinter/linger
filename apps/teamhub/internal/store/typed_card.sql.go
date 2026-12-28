@@ -333,6 +333,38 @@ func (q *Queries) GetTypedCardWorkItem(ctx context.Context, id string) (WorkItem
 	return i, err
 }
 
+const hasAnyPendingTypedCardDecisionForRoomMembers = `-- name: HasAnyPendingTypedCardDecisionForRoomMembers :one
+SELECT EXISTS (
+    SELECT 1
+    FROM (
+        SELECT unnest($1::text[]) AS room_id,
+               unnest($2::text[]) AS actor_id
+    ) pair
+    JOIN decisions decision
+      ON decision.tenant_id=$3::text
+     AND decision.kind='room_creation'
+     AND decision.room_id=pair.room_id
+     AND (
+         decision.decider_actor_id=pair.actor_id OR
+         decision.requested_by_actor_id=pair.actor_id
+     )
+     AND decision.status='pending'
+)::boolean AS pending
+`
+
+type HasAnyPendingTypedCardDecisionForRoomMembersParams struct {
+	RoomIds  []string `json:"room_ids"`
+	ActorIds []string `json:"actor_ids"`
+	TenantID string   `json:"tenant_id"`
+}
+
+func (q *Queries) HasAnyPendingTypedCardDecisionForRoomMembers(ctx context.Context, arg HasAnyPendingTypedCardDecisionForRoomMembersParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasAnyPendingTypedCardDecisionForRoomMembers, arg.RoomIds, arg.ActorIds, arg.TenantID)
+	var pending bool
+	err := row.Scan(&pending)
+	return pending, err
+}
+
 const hasPendingTypedCardDecisionForMember = `-- name: HasPendingTypedCardDecisionForMember :one
 SELECT EXISTS (
     SELECT 1
@@ -371,6 +403,51 @@ ORDER BY array_position($1::text[],message_id)
 
 func (q *Queries) ListMessageCards(ctx context.Context, messageIds []string) ([]MessageCard, error) {
 	rows, err := q.db.Query(ctx, listMessageCards, messageIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MessageCard{}
+	for rows.Next() {
+		var i MessageCard
+		if err := rows.Scan(
+			&i.MessageID,
+			&i.TenantID,
+			&i.RoomID,
+			&i.WorkItemID,
+			&i.DecisionOwnerActorID,
+			&i.CardType,
+			&i.Intent,
+			&i.Version,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMessageCardsByTenant = `-- name: ListMessageCardsByTenant :many
+SELECT message_id,tenant_id,room_id,work_item_id,
+       decision_owner_actor_id,card_type,intent,version,created_at,updated_at
+FROM message_cards
+WHERE tenant_id=$1::text
+  AND message_id=ANY($2::text[])
+ORDER BY array_position($2::text[],message_id)
+`
+
+type ListMessageCardsByTenantParams struct {
+	TenantID   string   `json:"tenant_id"`
+	MessageIds []string `json:"message_ids"`
+}
+
+func (q *Queries) ListMessageCardsByTenant(ctx context.Context, arg ListMessageCardsByTenantParams) ([]MessageCard, error) {
+	rows, err := q.db.Query(ctx, listMessageCardsByTenant, arg.TenantID, arg.MessageIds)
 	if err != nil {
 		return nil, err
 	}

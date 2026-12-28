@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { asError } from "@linger/service-kit";
 import WebSocket from "ws";
 
 import { isVoiceAirgapBlockedUrl, watchVoiceCloudSocket } from "./airgap.js";
@@ -161,10 +162,13 @@ export class SonioxASRStream implements ASRStream {
   private lastFinalEndMs = 0;
   private lastAudioAtMs = Date.now();
   private responseTimer?: ReturnType<typeof setTimeout>;
-  private heartbeatTimer: ReturnType<typeof setInterval>;
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private unwatchAirgap?: () => void;
+  private readonly pendingWrites = new Set<(error: unknown) => void>();
 
   private constructor(
     private readonly socket: WebSocket,
+    private readonly url: string,
     private readonly emitUtteranceEnd: boolean,
     private readonly holdsSpeakerRuns = false,
   ) {
@@ -182,9 +186,10 @@ export class SonioxASRStream implements ASRStream {
           this.fail(error),
         );
     }, 5_000);
+    this.heartbeatTimer.unref?.();
     socket.on("pong", () => this.armResponseDeadline());
     socket.on("message", (data, binary) => {
-      if (binary) return;
+      if (binary || this.finished) return;
       try {
         this.armResponseDeadline();
         this.acceptMessage(Buffer.from(data as Buffer));
@@ -192,18 +197,39 @@ export class SonioxASRStream implements ASRStream {
         this.fail(error);
       }
     });
-    socket.on("error", (error) => this.fail(error));
+    socket.on("error", (error) => {
+      if (!this.finished) this.fail(error);
+    });
     socket.on("close", () => {
       if (!this.finished)
         this.fail(
-          new VoiceFailure(
-            "asr_closed_without_ack",
-            "Soniox ASR closed before final acknowledgement",
-            { recoverable: true },
-          ),
+          isVoiceAirgapBlockedUrl(this.url)
+            ? new VoiceFailure(
+                "airgap_blocked",
+                "Air-Gapped Mode is active: cloud speech transcription is blocked",
+              )
+            : new VoiceFailure(
+                "asr_closed_without_ack",
+                "Soniox ASR closed before final acknowledgement",
+                { recoverable: true },
+              ),
         );
       this.clearTimers();
+      this.releaseAirgap();
     });
+  }
+
+  private attachAirgapCleanup(unwatch: () => void) {
+    if (this.finished) {
+      unwatch();
+      return;
+    }
+    this.unwatchAirgap = unwatch;
+  }
+
+  private releaseAirgap() {
+    this.unwatchAirgap?.();
+    this.unwatchAirgap = undefined;
   }
 
   static async connect(
@@ -217,6 +243,7 @@ export class SonioxASRStream implements ASRStream {
         "Air-Gapped Mode is active: cloud speech transcription is blocked",
       );
     }
+    signal.throwIfAborted();
     const socket = new WebSocket(url, {
       signal,
       handshakeTimeout: 5_000,
@@ -224,47 +251,144 @@ export class SonioxASRStream implements ASRStream {
       headers: { Authorization: `Bearer ${config.apiKey}` },
       agent: providerAgent(url, config.proxy),
     });
-    watchVoiceCloudSocket(socket, url);
     const stream = new SonioxASRStream(
       socket,
+      url,
       config.dictation === true,
       config.diarization === true,
     );
-    await new Promise<void>((resolve, reject) => {
-      socket.once("open", resolve);
-      socket.once("error", reject);
-      // With this listener ws neither emits "error" nor aborts the request,
-      // so the handshake is torn down here after the typed rejection.
-      socket.once("unexpected-response", (request, response) => {
-        const status = response.statusCode;
-        reject(
-          status !== undefined &&
-            Number.isInteger(status) &&
-            status >= 100 &&
-            status <= 599
-            ? new VoiceFailure(
-                sonioxAccountFailures[status] ?? `asr_http_${status}`,
-                `Soniox ASR handshake returned HTTP ${status}`,
-              )
-            : new Error("Soniox ASR handshake returned an invalid status"),
-        );
-        request.destroy();
-        socket.terminate();
+    stream.attachAirgapCleanup(watchVoiceCloudSocket(socket, url));
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finish = (error?: unknown) => {
+          if (settled) return;
+          settled = true;
+          socket.off("open", onOpen);
+          socket.off("error", onError);
+          socket.off("close", onClose);
+          socket.off("unexpected-response", onUnexpectedResponse);
+          signal.removeEventListener("abort", onAbort);
+          if (error != null) reject(asError(error));
+          else resolve();
+        };
+        const onOpen = () => finish();
+        const onError = (error: Error) => finish(error);
+        const onClose = () =>
+          finish(
+            isVoiceAirgapBlockedUrl(url)
+              ? new VoiceFailure(
+                  "airgap_blocked",
+                  "Air-Gapped Mode is active: cloud speech transcription is blocked",
+                )
+              : new VoiceFailure(
+                  "asr_closed_without_ack",
+                  "Soniox ASR closed before handshake completed",
+                  { recoverable: true },
+                ),
+          );
+        const onAbort = () => {
+          const reason: unknown =
+            signal.reason ??
+            new DOMException("The operation was aborted.", "AbortError");
+          finish(reason);
+        };
+        // With this listener ws neither emits "error" nor aborts the request,
+        // so the handshake is torn down here after the typed rejection.
+        const onUnexpectedResponse = (
+          request: { destroy: () => void },
+          response: { statusCode?: number },
+        ) => {
+          const status = response.statusCode;
+          request.destroy();
+          finish(
+            status !== undefined &&
+              Number.isInteger(status) &&
+              status >= 100 &&
+              status <= 599
+              ? new VoiceFailure(
+                  sonioxAccountFailures[status] ?? `asr_http_${status}`,
+                  `Soniox ASR handshake returned HTTP ${status}`,
+                )
+              : new Error("Soniox ASR handshake returned an invalid status"),
+          );
+        };
+        if (
+          stream.finished ||
+          socket.readyState === WebSocket.CLOSED ||
+          socket.readyState === WebSocket.CLOSING
+        ) {
+          onClose();
+          return;
+        }
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        if (socket.readyState === WebSocket.OPEN) {
+          onOpen();
+          return;
+        }
+        socket.once("open", onOpen);
+        socket.once("error", onError);
+        socket.once("close", onClose);
+        socket.once("unexpected-response", onUnexpectedResponse);
+        signal.addEventListener("abort", onAbort, { once: true });
       });
-    });
-    await stream.write(
-      JSON.stringify(
-        sonioxRealtimeSessionConfig({
-          model: config.model,
-          languageHints: config.languageHints,
-          customVocabulary: config.customVocabulary,
-          identifyLanguage: config.identifyLanguage,
-          diarization: config.diarization,
-          dictation: config.dictation,
-        }),
-      ),
-    );
-    return stream;
+      signal.throwIfAborted();
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finish = (error?: unknown) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          if (error != null) reject(asError(error));
+          else resolve();
+        };
+        const onAbort = () => {
+          const reason: unknown =
+            signal.reason ??
+            new DOMException("The operation was aborted.", "AbortError");
+          finish(reason);
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        stream
+          .write(
+            JSON.stringify(
+              sonioxRealtimeSessionConfig({
+                model: config.model,
+                languageHints: config.languageHints,
+                customVocabulary: config.customVocabulary,
+                identifyLanguage: config.identifyLanguage,
+                diarization: config.diarization,
+                dictation: config.dictation,
+              }),
+            ),
+          )
+          .then(
+            () => finish(),
+            (error: unknown) => finish(error),
+          );
+      });
+      if (signal.aborted || stream.finished) {
+        throw (
+          signal.reason ??
+          new VoiceFailure(
+            "asr_closed_without_ack",
+            "Soniox ASR closed during startup",
+            { recoverable: true },
+          )
+        );
+      }
+      return stream;
+    } catch (error) {
+      await stream.close();
+      throw error;
+    }
   }
 
   async sendPCM(frame: Int16Array): Promise<void> {
@@ -349,8 +473,20 @@ export class SonioxASRStream implements ASRStream {
   async close(): Promise<void> {
     this.finished = true;
     this.clearTimers();
-    this.socket.terminate();
+    this.abortPendingWrites();
+    this.releaseAirgap();
+    if (this.socket.readyState !== WebSocket.CLOSED) this.socket.terminate();
     this.queue.end();
+  }
+
+  private abortPendingWrites() {
+    for (const abortWrite of [...this.pendingWrites]) {
+      abortWrite(
+        new VoiceFailure("asr_stream_closed", "Soniox ASR stream is closed", {
+          recoverable: true,
+        }),
+      );
+    }
   }
 
   private async write(payload: string | Buffer): Promise<void> {
@@ -368,21 +504,38 @@ export class SonioxASRStream implements ASRStream {
           recoverable: true,
         },
       );
+    if (this.finished)
+      throw new VoiceFailure(
+        "asr_stream_closed",
+        "Soniox ASR stream is closed",
+        { recoverable: true },
+      );
     await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const settle = (error?: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.pendingWrites.delete(abortWrite);
+        if (error != null) reject(asError(error));
+        else resolve();
+      };
+      const abortWrite = (error: unknown) => settle(error);
       const timer = setTimeout(() => {
         const error = new VoiceFailure(
           "asr_write_timeout",
           "Soniox ASR audio write timed out",
           { recoverable: true },
         );
+        settle(error);
         this.fail(error);
-        reject(error);
       }, 4_000);
-      this.socket.send(payload, (error) => {
-        clearTimeout(timer);
-        if (error) reject(error);
-        else resolve();
-      });
+      this.pendingWrites.add(abortWrite);
+      try {
+        this.socket.send(payload, (error) => settle(error));
+      } catch (error) {
+        settle(error);
+      }
     });
   }
 
@@ -427,6 +580,8 @@ export class SonioxASRStream implements ASRStream {
     if (payload.finished) {
       this.finished = true;
       this.clearTimers();
+      this.abortPendingWrites();
+      this.releaseAirgap();
       this.queue.end();
       this.socket.close();
     }
@@ -594,10 +749,13 @@ export class SonioxASRStream implements ASRStream {
   }
 
   private fail(error: unknown) {
+    if (this.finished) return;
     this.finished = true;
     this.clearTimers();
+    this.abortPendingWrites();
+    this.releaseAirgap();
     this.queue.fail(error);
-    this.socket.terminate();
+    if (this.socket.readyState !== WebSocket.CLOSED) this.socket.terminate();
   }
 
   private armResponseDeadline() {
@@ -618,9 +776,13 @@ export class SonioxASRStream implements ASRStream {
 
   private clearTimers() {
     clearTimeout(this.responseTimer);
+    this.responseTimer = undefined;
     clearTimeout(this.finishTimer);
+    this.finishTimer = undefined;
     clearTimeout(this.finalizeTimer);
+    this.finalizeTimer = undefined;
     clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = undefined;
   }
 }
 

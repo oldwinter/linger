@@ -12,10 +12,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
@@ -2844,5 +2846,407 @@ func TestRuntimeMonitorAntigravitySteadyAuthCadence(t *testing.T) {
 		if got := onChangedCalls.Load(); got != 0 {
 			t.Fatalf("OnChanged calls = %d, want 0 during transient empty-version errors before threshold", got)
 		}
+	})
+}
+
+func TestRuntimeMonitorRetriesTimedOutProtocolProbeOnBackoffExpiry(t *testing.T) {
+	protocolTimeoutDiagnostic := func(exe string) RuntimeDiagnostic {
+		return RuntimeDiagnostic{
+			Type:              "antigravity",
+			Status:            "error",
+			Protocol:          "acp",
+			Version:           "1.6.4",
+			ExecutablePath:    exe,
+			Models:            []RuntimeModel{},
+			authProbeTimedOut: true,
+			authProbeFailed:   false,
+			Error: &DiagnosticError{
+				Code:    "RUNTIME_DIAGNOSTIC_FAILED",
+				Message: "Runtime protocol handshake could not be completed within its deadline",
+			},
+		}
+	}
+	readyDiagnostic := func(exe string) RuntimeDiagnostic {
+		return RuntimeDiagnostic{
+			Type:           "antigravity",
+			Status:         "ready",
+			Protocol:       "acp",
+			Version:        "1.6.4",
+			ExecutablePath: exe,
+			AccountKeyHash: "acct-hash-1",
+			Models: []RuntimeModel{{
+				ID:                     "gemini-pro",
+				Label:                  "Gemini Pro",
+				AllowedReasoningEffort: []string{},
+			}},
+		}
+	}
+
+	t.Run("initial_timeout_skips_before_backoff_and_recovers_before_full_refresh", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 55*time.Second)
+			defer cancel()
+			begin := time.Now()
+			initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{
+				{Type: "codex", Status: "ready", Protocol: "app-server", Version: "0.171.0"},
+				protocolTimeoutDiagnostic("/fake/agy"),
+			}}
+			type probeCall struct {
+				at       time.Duration
+				runtimes []string
+				attempt  int
+			}
+			var calls []probeCall
+			var publishedAt []time.Duration
+			var publishedStatus string
+
+			err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+				Initial:               initial,
+				Discovery:             DiscoveryOptions{Runtimes: []string{"codex", "antigravity"}},
+				RefreshInterval:       15 * time.Second,
+				FullRefreshEveryTicks: 4,
+				Discover: func(_ context.Context, opts DiscoveryOptions) (DiscoveryResult, error) {
+					calls = append(calls, probeCall{
+						at:       time.Since(begin),
+						runtimes: slices.Clone(opts.Runtimes),
+						attempt:  opts.AuthProbeAttempts["antigravity"],
+					})
+					return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{readyDiagnostic("/fake/agy")}}, nil
+				},
+				OnChanged: func(next DiscoveryResult) error {
+					publishedAt = append(publishedAt, time.Since(begin))
+					if diag := findRuntimeDiagnostic(next.Diagnostics, "antigravity"); diag != nil {
+						publishedStatus = diag.Status
+					}
+					return nil
+				},
+			})
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("monitor exited with %v, want context.DeadlineExceeded", err)
+			}
+			if len(calls) != 1 {
+				t.Fatalf("Discover calls = %+v, want exactly 1 retry at 30s (skipped at 15s, no tight loop at 45s)", calls)
+			}
+			if calls[0].at != 30*time.Second || !slices.Equal(calls[0].runtimes, []string{"antigravity"}) || calls[0].attempt != 2 {
+				t.Fatalf("retry call = %+v, want at=30s runtimes=[antigravity] attempt=2", calls[0])
+			}
+			if !slices.Equal(publishedAt, []time.Duration{30 * time.Second}) || publishedStatus != "ready" {
+				t.Fatalf("publishedAt=%v status=%q, want [30s] ready", publishedAt, publishedStatus)
+			}
+		})
+	})
+
+	t.Run("backfill_timeout_recovers_on_backoff_expiry_before_full_refresh", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
+			defer cancel()
+			begin := time.Now()
+			initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{
+				{Type: "codex", Status: "ready", Protocol: "app-server", Version: "0.171.0"},
+			}}
+			var probeTimes []time.Duration
+			var probeScopes [][]string
+			var publishedStatuses []string
+			var publishedTimes []time.Duration
+
+			err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+				Initial:               initial,
+				BackfillRuntimes:      []string{"antigravity"},
+				Discovery:             DiscoveryOptions{Runtimes: []string{"codex", "antigravity"}},
+				RefreshInterval:       15 * time.Second,
+				FullRefreshEveryTicks: 4,
+				Discover: func(_ context.Context, opts DiscoveryOptions) (DiscoveryResult, error) {
+					probeTimes = append(probeTimes, time.Since(begin))
+					probeScopes = append(probeScopes, slices.Clone(opts.Runtimes))
+					if len(probeTimes) == 1 {
+						return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{protocolTimeoutDiagnostic("/fake/agy")}}, nil
+					}
+					return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{readyDiagnostic("/fake/agy")}}, nil
+				},
+				OnChanged: func(next DiscoveryResult) error {
+					if diag := findRuntimeDiagnostic(next.Diagnostics, "antigravity"); diag != nil {
+						publishedStatuses = append(publishedStatuses, diag.Status)
+						publishedTimes = append(publishedTimes, time.Since(begin))
+					}
+					return nil
+				},
+			})
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("monitor exited with %v, want context.DeadlineExceeded", err)
+			}
+			if !slices.Equal(probeTimes, []time.Duration{0, 30 * time.Second}) {
+				t.Fatalf("probeTimes = %v, want [0s 30s]", probeTimes)
+			}
+			for i, scope := range probeScopes {
+				if !slices.Equal(scope, []string{"antigravity"}) {
+					t.Fatalf("probe %d scope = %v, want [antigravity]", i, scope)
+				}
+			}
+			if !slices.Equal(publishedStatuses, []string{"error", "ready"}) ||
+				!slices.Equal(publishedTimes, []time.Duration{0, 30 * time.Second}) {
+				t.Fatalf("published = (%v at %v), want ([error ready] at [0s 30s])", publishedStatuses, publishedTimes)
+			}
+		})
+	})
+
+	t.Run("busy_on_expiry_tick_defers_to_next_idle_tick", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []string{"full_refresh_disallowed", "runtime_busy_only"} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(t.Context(), 55*time.Second)
+					defer cancel()
+					begin := time.Now()
+					initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{
+						{Type: "codex", Status: "ready", Protocol: "app-server", Version: "0.171.0"},
+						protocolTimeoutDiagnostic("/fake/agy"),
+					}}
+					var probeTimes []time.Duration
+					var recoveredAt time.Duration
+					opts := RuntimeMonitorOptions{
+						Initial:               initial,
+						Discovery:             DiscoveryOptions{Runtimes: []string{"codex", "antigravity"}},
+						RefreshInterval:       15 * time.Second,
+						FullRefreshEveryTicks: 4,
+						Discover: func(_ context.Context, dOpts DiscoveryOptions) (DiscoveryResult, error) {
+							probeTimes = append(probeTimes, time.Since(begin))
+							if !slices.Equal(dOpts.Runtimes, []string{"antigravity"}) {
+								t.Errorf("targeted retry scope = %v, want [antigravity]", dOpts.Runtimes)
+							}
+							return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{readyDiagnostic("/fake/agy")}}, nil
+						},
+						OnChanged: func(next DiscoveryResult) error {
+							if diag := findRuntimeDiagnostic(next.Diagnostics, "antigravity"); diag != nil && diag.Status == "ready" {
+								recoveredAt = time.Since(begin)
+							}
+							return nil
+						},
+					}
+					// Busy during tick 2 (30s); idle by tick 3 (45s), still before tick 4 (60s).
+					isBusy := func() bool { return time.Since(begin) <= 35*time.Second }
+					if mode == "full_refresh_disallowed" {
+						opts.FullRefreshAllowed = func() bool { return !isBusy() }
+						opts.RuntimeBusy = isBusy
+					} else {
+						opts.RuntimeBusy = isBusy
+					}
+					err := MonitorRuntimeDiagnostics(ctx, opts)
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("monitor exited with %v, want context.DeadlineExceeded", err)
+					}
+					if !slices.Equal(probeTimes, []time.Duration{45 * time.Second}) || recoveredAt != 45*time.Second {
+						t.Fatalf("probeTimes=%v recoveredAt=%v, want [45s] and 45s", probeTimes, recoveredAt)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("repeated_timeout_escalates_backoff_and_exhausts_without_spinning", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 150*time.Minute)
+			defer cancel()
+			begin := time.Now()
+			initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{
+				protocolTimeoutDiagnostic("/fake/agy"),
+			}}
+			var probeTimes []time.Duration
+			var attempts []int
+
+			err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+				Initial:               initial,
+				Discovery:             DiscoveryOptions{Runtimes: []string{"antigravity"}},
+				RefreshInterval:       15 * time.Second,
+				FullRefreshEveryTicks: 4,
+				Discover: func(_ context.Context, opts DiscoveryOptions) (DiscoveryResult, error) {
+					probeTimes = append(probeTimes, time.Since(begin))
+					attempts = append(attempts, opts.AuthProbeAttempts["antigravity"])
+					return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{protocolTimeoutDiagnostic("/fake/agy")}}, nil
+				},
+				OnChanged: func(next DiscoveryResult) error {
+					t.Errorf("unexpected OnChanged on unchanged repeated timeout: %+v", next.Diagnostics)
+					return nil
+				},
+			})
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("monitor exited with %v, want context.DeadlineExceeded", err)
+			}
+			// Initial timeout recorded attempt=1 (delay 30s); retries run at:
+			// +30s (30s, a=2), +1m (1m30s, a=3), +2m (3m30s, a=4), +4m (7m30s, a=5),
+			// +8m (15m30s, a=6), +16m (31m30s, a=7), +32m (63m30s, a=8 -> exhausted).
+			wantTimes := []time.Duration{
+				30 * time.Second,
+				90 * time.Second,
+				3*time.Minute + 30*time.Second,
+				7*time.Minute + 30*time.Second,
+				15*time.Minute + 30*time.Second,
+				31*time.Minute + 30*time.Second,
+				63*time.Minute + 30*time.Second,
+			}
+			wantAttempts := []int{2, 3, 4, 5, 6, 7, 8}
+			if !slices.Equal(probeTimes, wantTimes) {
+				t.Fatalf("probeTimes = %v, want %v", probeTimes, wantTimes)
+			}
+			if !slices.Equal(attempts, wantAttempts) {
+				t.Fatalf("attempts = %v, want %v", attempts, wantAttempts)
+			}
+		})
+	})
+
+	t.Run("non_timeout_error_does_not_trigger_early_rediscovery", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 65*time.Second)
+			defer cancel()
+			begin := time.Now()
+			initial := DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{
+				Type:              "antigravity",
+				Status:            "error",
+				Protocol:          "acp",
+				Version:           "1.6.4",
+				ExecutablePath:    "/fake/agy",
+				Models:            []RuntimeModel{},
+				authProbeTimedOut: false,
+				authProbeFailed:   false,
+				Error: &DiagnosticError{
+					Code:    "RUNTIME_DIAGNOSTIC_FAILED",
+					Message: "Antigravity diagnostic environment could not be prepared",
+				},
+			}}}
+			var probeTimes []time.Duration
+			err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+				Initial:               initial,
+				Discovery:             DiscoveryOptions{Runtimes: []string{"antigravity"}},
+				RefreshInterval:       15 * time.Second,
+				FullRefreshEveryTicks: 4,
+				Discover: func(context.Context, DiscoveryOptions) (DiscoveryResult, error) {
+					probeTimes = append(probeTimes, time.Since(begin))
+					return initial, nil
+				},
+				OnChanged: func(DiscoveryResult) error { return nil },
+			})
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("monitor exited with %v, want context.DeadlineExceeded", err)
+			}
+			if !slices.Equal(probeTimes, []time.Duration{time.Minute}) {
+				t.Fatalf("probeTimes = %v, want [1m] (only scheduledFull)", probeTimes)
+			}
+		})
+	})
+
+	t.Run("lkg_cache_caps_backoff_and_populates_on_recovery_or_invalidates_on_logout", func(t *testing.T) {
+		t.Parallel()
+		t.Run("caps_backoff_and_populates_lkg_on_recovery", func(t *testing.T) {
+			t.Parallel()
+			lkg := NewAntigravityLKGCache(t.TempDir())
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Minute)
+				defer cancel()
+				begin := time.Now()
+				var probeTimes []time.Duration
+				var recovered bool
+
+				err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+					Initial:               DiscoveryResult{},
+					BackfillRuntimes:      []string{"antigravity"},
+					Discovery:             DiscoveryOptions{Runtimes: []string{"antigravity"}},
+					RefreshInterval:       15 * time.Second,
+					FullRefreshEveryTicks: 4,
+					CatalogLKGCache:       lkg,
+					Discover: func(context.Context, DiscoveryOptions) (DiscoveryResult, error) {
+						probeTimes = append(probeTimes, time.Since(begin))
+						// Fail 5 times (0s, 30s, 1m30s, 3m30s, 7m30s -> cap 5m -> 12m30s) then recover.
+						if len(probeTimes) <= 5 {
+							return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{protocolTimeoutDiagnostic("/fake/agy")}}, nil
+						}
+						return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{readyDiagnostic("/fake/agy")}}, nil
+					},
+					OnChanged: func(next DiscoveryResult) error {
+						if diag := findRuntimeDiagnostic(next.Diagnostics, "antigravity"); diag != nil && diag.Status == "ready" {
+							recovered = true
+							cancel()
+						}
+						return nil
+					},
+				})
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("monitor exited with %v, want context.Canceled", err)
+				}
+				wantTimes := []time.Duration{
+					0,
+					30 * time.Second,
+					90 * time.Second,
+					3*time.Minute + 30*time.Second,
+					7*time.Minute + 30*time.Second,
+					12*time.Minute + 30*time.Second,
+				}
+				if !recovered || !slices.Equal(probeTimes, wantTimes) {
+					t.Fatalf("recovered=%v probeTimes=%v, want true and %v (5m LKG cap)", recovered, probeTimes, wantTimes)
+				}
+				entry, ok := lkg.Snapshot("antigravity")
+				if !ok || len(entry.Models) != 1 || entry.Models[0].ID != "gemini-pro" {
+					t.Fatalf("LKG snapshot after recovery = (%+v, %v), want 1 model", entry, ok)
+				}
+			})
+		})
+
+		t.Run("invalidates_lkg_when_retry_discovers_authentication_required", func(t *testing.T) {
+			t.Parallel()
+			lkg := NewAntigravityLKGCache(t.TempDir())
+			lkg.SaveFromDiagnostic(readyDiagnostic("/fake/agy"))
+			if _, ok := lkg.Snapshot("antigravity"); !ok {
+				t.Fatal("failed to seed LKG")
+			}
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
+				defer cancel()
+				begin := time.Now()
+				var publishedStatus string
+				var publishedAt time.Duration
+
+				err := MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+					Initial:               DiscoveryResult{Diagnostics: []RuntimeDiagnostic{protocolTimeoutDiagnostic("/fake/agy")}},
+					Discovery:             DiscoveryOptions{Runtimes: []string{"antigravity"}},
+					RefreshInterval:       15 * time.Second,
+					FullRefreshEveryTicks: 4,
+					CatalogLKGCache:       lkg,
+					Discover: func(context.Context, DiscoveryOptions) (DiscoveryResult, error) {
+						return DiscoveryResult{Diagnostics: []RuntimeDiagnostic{{
+							Type:           "antigravity",
+							Status:         "authentication_required",
+							Protocol:       "acp",
+							Version:        "1.6.4",
+							ExecutablePath: "/fake/agy",
+							Models:         []RuntimeModel{},
+							Error: &DiagnosticError{
+								Code:    "RUNTIME_AUTHENTICATION_REQUIRED",
+								Message: "Sign-in required",
+							},
+						}}}, nil
+					},
+					OnChanged: func(next DiscoveryResult) error {
+						if diag := findRuntimeDiagnostic(next.Diagnostics, "antigravity"); diag != nil {
+							publishedStatus = diag.Status
+							publishedAt = time.Since(begin)
+							cancel()
+						}
+						return nil
+					},
+				})
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("monitor exited with %v, want context.Canceled", err)
+				}
+				if publishedStatus != "authentication_required" || publishedAt != 30*time.Second {
+					t.Fatalf("published = (%q at %v), want authentication_required at 30s", publishedStatus, publishedAt)
+				}
+				if entry, ok := lkg.Snapshot("antigravity"); ok {
+					t.Fatalf("LKG was not invalidated on authentication_required: %+v", entry)
+				}
+			})
+		})
 	})
 }

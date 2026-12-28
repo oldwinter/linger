@@ -61,11 +61,19 @@ const (
 	maxEmptyOutboundPages   = 20
 	wakePerRoomTimeout      = 2 * time.Second
 	revokeSyncTimeout       = 3 * time.Second
+	reconcileBestEffortTTL  = 10 * time.Second
 	maxWakeConcurrency      = 8
 	watchedRoomsCacheTTL    = 5 * time.Second
 	revokedBindingRetention = 24 * time.Hour
 	maxRevokedBindings      = 10_000
 )
+
+var defaultRevokeRetryDelays = []time.Duration{
+	200 * time.Millisecond,
+	500 * time.Millisecond,
+	1 * time.Second,
+	2 * time.Second,
+}
 
 // SupportedProviders lists the network IM providers currently implemented in this build.
 var SupportedProviders = RegisteredProviderIDs()
@@ -354,6 +362,16 @@ type Service struct {
 	revokedBindings     map[string]time.Time
 	pendingRevokes      map[string]struct{}
 	revokeRetryInFlight map[string]struct{}
+	revokeRetryDelays   []time.Duration
+
+	lifecycleMu   sync.Mutex
+	lifecycleCtx  context.Context
+	lifecycleStop context.CancelFunc
+	closing       bool
+	inFlight      int
+	closeOnce     sync.Once
+	closeDone     chan struct{}
+	bgWG          sync.WaitGroup
 }
 
 // New builds an IM channel service. A nil box or node client keeps channels unavailable.
@@ -361,6 +379,7 @@ func New(s Store, collab Collaboration, decisions Decisions, box *secretbox.Box,
 	if logger == nil {
 		logger = slog.Default()
 	}
+	lifecycleCtx, lifecycleStop := context.WithCancel(context.Background())
 	svc := &Service{
 		store:               s,
 		collab:              collab,
@@ -373,9 +392,93 @@ func New(s Store, collab Collaboration, decisions Decisions, box *secretbox.Box,
 		revokedBindings:     make(map[string]time.Time),
 		pendingRevokes:      make(map[string]struct{}),
 		revokeRetryInFlight: make(map[string]struct{}),
+		lifecycleCtx:        lifecycleCtx,
+		lifecycleStop:       lifecycleStop,
+		closeDone:           make(chan struct{}),
 	}
 	svc.bindingEpoch.Store(1)
 	return svc
+}
+
+func (s *Service) ensureLifecycleLocked() {
+	if s.lifecycleCtx == nil {
+		s.lifecycleCtx, s.lifecycleStop = context.WithCancel(context.Background())
+	}
+	if s.closeDone == nil {
+		s.closeDone = make(chan struct{})
+	}
+}
+
+func (s *Service) tryStartBackground() (context.Context, bool) {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closing {
+		return nil, false
+	}
+	s.ensureLifecycleLocked()
+	s.inFlight++
+	s.bgWG.Add(1)
+	return s.lifecycleCtx, true
+}
+
+func (s *Service) finishBackground() {
+	s.lifecycleMu.Lock()
+	s.inFlight--
+	s.lifecycleMu.Unlock()
+	s.bgWG.Done()
+}
+
+// BeginClose stops accepting new background revoke-retry or reconcile tasks and
+// cancels the service lifecycle context without blocking on in-flight work.
+func (s *Service) BeginClose() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		s.lifecycleMu.Lock()
+		s.ensureLifecycleLocked()
+		s.closing = true
+		cancel := s.lifecycleStop
+		hasInFlight := s.inFlight > 0
+		closeDone := s.closeDone
+		s.lifecycleMu.Unlock()
+
+		if cancel != nil {
+			cancel()
+		}
+		if !hasInFlight {
+			s.bgWG.Wait()
+			close(closeDone)
+			return
+		}
+		go func() {
+			s.bgWG.Wait()
+			close(closeDone)
+		}()
+	})
+}
+
+// CloseContext cancels all background tasks owned by Service and waits until
+// every tracked goroutine exits or ctx expires.
+func (s *Service) CloseContext(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.BeginClose()
+	select {
+	case <-s.closeDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Close cancels all background tasks owned by Service and waits until they exit.
+func (s *Service) Close() {
+	_ = s.CloseContext(context.Background())
 }
 
 // InstanceID returns the unique boot identifier for this Service instance so
@@ -594,7 +697,7 @@ func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActo
 			if revokeErr == nil && pendingCount == 0 {
 				revokeErr = s.revokeBindingSync(ctx, existing.ID, "disabled")
 			}
-			s.reconcileBestEffort(ctx)
+			s.reconcileBestEffort()
 			if revokeErr != nil {
 				return s.bindingFromRow(existing), revokeErr
 			}
@@ -667,7 +770,7 @@ func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActo
 					revokeErr = s.revokeBindingSync(ctx, current.ID, "disabled")
 				}
 			}
-			s.reconcileBestEffort(ctx)
+			s.reconcileBestEffort()
 			if revokeErr != nil {
 				return s.bindingFromRow(current), revokeErr
 			}
@@ -695,7 +798,7 @@ func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActo
 	} else if row.ID != existing.ID {
 		_, revokeErr = s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, row.ID)
 	}
-	s.reconcileBestEffort(ctx)
+	s.reconcileBestEffort()
 	if revokeErr != nil {
 		return s.bindingFromRow(row), revokeErr
 	}
@@ -737,7 +840,7 @@ func (s *Service) Disconnect(ctx context.Context, tenantID, humanActorID, provid
 			}
 		}
 	}
-	s.reconcileBestEffort(ctx)
+	s.reconcileBestEffort()
 	return revokeErr
 }
 
@@ -1201,60 +1304,90 @@ func (s *Service) retryRevokeBindingAsync(bindingID, reason string) {
 	if s.node == nil {
 		return
 	}
+	baseCtx, ok := s.tryStartBackground()
+	if !ok {
+		return
+	}
 	s.revokedMu.Lock()
 	if s.revokeRetryInFlight == nil {
 		s.revokeRetryInFlight = make(map[string]struct{})
 	}
 	if _, active := s.revokeRetryInFlight[bindingID]; active {
 		s.revokedMu.Unlock()
+		s.finishBackground()
 		return
 	}
 	s.revokeRetryInFlight[bindingID] = struct{}{}
 	s.revokedMu.Unlock()
 
+	delays := s.revokeRetryDelays
+	if len(delays) == 0 {
+		delays = defaultRevokeRetryDelays
+	}
 	go func() {
+		defer s.finishBackground()
 		defer func() {
 			s.revokedMu.Lock()
 			delete(s.revokeRetryInFlight, bindingID)
 			s.revokedMu.Unlock()
 		}()
-		delays := []time.Duration{
-			200 * time.Millisecond,
-			500 * time.Millisecond,
-			1 * time.Second,
-			2 * time.Second,
-		}
 		for _, wait := range delays {
-			time.Sleep(wait)
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-baseCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			} else if baseCtx.Err() != nil {
+				return
+			}
 			s.revokedMu.RLock()
 			_, stillPending := s.pendingRevokes[bindingID]
 			s.revokedMu.RUnlock()
-			if !stillPending {
+			if !stillPending || baseCtx.Err() != nil {
 				return
 			}
-			retryCtx, cancel := context.WithTimeout(context.Background(), revokeSyncTimeout)
+			retryCtx, cancel := context.WithTimeout(baseCtx, revokeSyncTimeout)
 			err := s.node.RevokeBinding(retryCtx, bindingID, reason)
 			cancel()
 			if err == nil {
 				s.markRevokeConfirmed(bindingID)
-				delCtx, delCancel := context.WithTimeout(context.Background(), revokeSyncTimeout)
+				if baseCtx.Err() != nil || s.store == nil {
+					return
+				}
+				delCtx, delCancel := context.WithTimeout(baseCtx, revokeSyncTimeout)
 				_ = s.store.DeleteIMChannelPendingRevoke(delCtx, bindingID)
 				delCancel()
+				return
+			}
+			if baseCtx.Err() != nil {
 				return
 			}
 		}
 	}()
 }
 
-func (s *Service) reconcileBestEffort(ctx context.Context) {
+func (s *Service) reconcileBestEffort() {
 	if s.node == nil {
 		return
 	}
-	reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	baseCtx, ok := s.tryStartBackground()
+	if !ok {
+		return
+	}
+	reconcileCtx, cancel := context.WithTimeout(baseCtx, reconcileBestEffortTTL)
 	go func() {
+		defer s.finishBackground()
 		defer cancel()
 		if _, err := s.node.Reconcile(reconcileCtx); err != nil {
-			s.logger.Warn("imchannel.reconcile_failed", "error", err)
+			if baseCtx.Err() != nil {
+				return
+			}
+			if s.logger != nil {
+				s.logger.Warn("imchannel.reconcile_failed", "error", err)
+			}
 		}
 	}()
 }

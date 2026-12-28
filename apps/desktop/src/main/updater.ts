@@ -377,6 +377,7 @@ export interface UpdaterOptions {
   readonly downloadRetryMaxDelayMs?: number;
   readonly downloadRetryJitter?: () => number;
   readonly progressThrottleMs?: number;
+  readonly streamCancelTimeoutMs?: number;
   // Minimum cooldown window between consecutive automatic/forced update
   // installs so rapid releases coalesce instead of repeatedly killing tasks.
   readonly updateCooldownMs?: number;
@@ -419,6 +420,7 @@ const RETRY_DELAY_MS = 5 * 60_000;
 export const DEFAULT_UPDATE_COOLDOWN_MS = 10 * 60_000;
 const MAX_SUB_RANGE_CONTINUES = 1_024;
 const PROGRESS_THROTTLE_MS = 250;
+const DEFAULT_STREAM_CANCEL_TIMEOUT_MS = 500;
 const SPEED_MIN_SAMPLE_MS = 100;
 const SPEED_EMA_ALPHA = 0.3;
 const RESUMABLE_PART_RE =
@@ -511,6 +513,26 @@ function sha256DigestsEqual(actualHex: string, expectedHex: string): boolean {
     Buffer.from(actualHex, "hex"),
     Buffer.from(expectedHex, "hex"),
   );
+}
+
+async function settleWithinTimeout(
+  promise: Promise<unknown> | undefined,
+  timeoutMs: number,
+): Promise<void> {
+  if (!promise) return;
+  const boundedMs = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 0;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, boundedMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 async function delayWithSignal(
@@ -906,15 +928,32 @@ async function verifyMacAppStructure(
   }
 }
 
+async function cancelStreamBounded(
+  target: { cancel(reason?: unknown): Promise<unknown> } | null | undefined,
+  timeoutMs: number,
+  reason?: unknown,
+): Promise<void> {
+  if (!target) return;
+  let cancelPromise: Promise<unknown> | undefined;
+  try {
+    cancelPromise =
+      reason !== undefined ? target.cancel(reason) : target.cancel();
+  } catch {
+    return;
+  }
+  await settleWithinTimeout(cancelPromise, timeoutMs);
+}
+
 async function readBoundedResponseBytes(
   response: Response,
   maxBytes: number,
   label: string,
   signal?: AbortSignal,
+  streamCancelTimeoutMs = DEFAULT_STREAM_CANCEL_TIMEOUT_MS,
 ): Promise<Buffer> {
   const declared = Number(response.headers.get("content-length") ?? "");
   if (Number.isFinite(declared) && declared > maxBytes) {
-    await response.body?.cancel().catch(() => undefined);
+    await cancelStreamBounded(response.body, streamCancelTimeoutMs);
     throw new UpdateError(`${label} exceeds maximum allowed size`);
   }
   if (!response.body) {
@@ -925,23 +964,57 @@ async function readBoundedResponseBytes(
     return buffer;
   }
   const reader = response.body.getReader();
+  let cancelPromise: Promise<unknown> | undefined;
+  let completed = false;
+  let cancelInitiated = false;
+  const onAbort = (): void => {
+    cancelInitiated = true;
+    try {
+      cancelPromise = reader.cancel(signal?.reason).catch(() => undefined);
+    } catch {
+      cancelPromise = undefined;
+    }
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
     for (;;) {
       signal?.throwIfAborted();
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        if (!signal?.aborted) {
+          completed = true;
+        }
+        break;
+      }
       if (!value) continue;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
+        cancelInitiated = true;
+        await cancelStreamBounded(reader, streamCancelTimeoutMs);
         throw new UpdateError(`${label} exceeds maximum allowed size`);
       }
       chunks.push(value);
     }
   } finally {
-    reader.releaseLock();
+    signal?.removeEventListener("abort", onAbort);
+    if (!completed) {
+      if (cancelPromise) {
+        await settleWithinTimeout(cancelPromise, streamCancelTimeoutMs);
+      } else if (!cancelInitiated) {
+        await cancelStreamBounded(
+          reader,
+          streamCancelTimeoutMs,
+          signal?.reason,
+        );
+      }
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release errors if a wedged stream failed to settle cancel.
+    }
   }
   return Buffer.concat(chunks, total);
 }
@@ -1522,17 +1595,22 @@ export class UpdaterModule implements Module {
   #deferredReplacedCleanup = false;
   #restorePromise: Promise<void> | undefined;
   #checking: Promise<void> | undefined;
+  #retiringCheck: Promise<void> | undefined;
   #activeCheckBackground = false;
   #manualPromotionSeq = 0;
   #checkAbort: AbortController | undefined;
   #activeCheckAbort: AbortController | undefined;
-  #activePartFile: string | undefined;
+  #activePartFile:
+    | { readonly path: string; readonly runId: number }
+    | undefined;
+  readonly #partPathOwners = new Map<string, number>();
   #checkRunId = 0;
   #lastKnownVersion: string | undefined;
   #prepareAbort: AbortController | undefined;
   #downloadProgress: ShellDownloadProgress | undefined;
   #lastProgressPercent = -1;
   #generation = 0;
+  #sourceGeneration = 0;
   #stopped = false;
   #consecutiveCheckFailures = 0;
   #lastCheckFailure: string | undefined;
@@ -1570,7 +1648,10 @@ export class UpdaterModule implements Module {
     this.#activeCheckAbort?.abort();
     this.#activeCheckAbort = undefined;
     this.#activePartFile = undefined;
+    this.#partPathOwners.clear();
+    this.#retiringCheck = undefined;
     this.#checkRunId += 1;
+    this.#sourceGeneration += 1;
     this.#checkAbort?.abort();
     this.#checkAbort = new AbortController();
     const generation = ++this.#generation;
@@ -1697,6 +1778,7 @@ export class UpdaterModule implements Module {
   // `applyWaitingOnQuit()` by triggering an automatic restart-install.
   prepareQuit(): void {
     this.#generation += 1;
+    this.#sourceGeneration += 1;
     clearTimeout(this.#timer);
     this.#timer = undefined;
     clearTimeout(this.#cleanupTimer);
@@ -1706,6 +1788,8 @@ export class UpdaterModule implements Module {
     this.#activeCheckAbort?.abort();
     this.#activeCheckAbort = undefined;
     this.#activePartFile = undefined;
+    this.#partPathOwners.clear();
+    this.#retiringCheck = undefined;
     this.#checkRunId += 1;
     this.#checkAbort?.abort();
     this.#checkAbort = undefined;
@@ -2161,6 +2245,47 @@ export class UpdaterModule implements Module {
     });
   }
 
+  #isPartOwnedByRun(partFile: string, runId: number): boolean {
+    const normalized = this.#normalizeCleanupPath(partFile);
+    return this.#partPathOwners.get(normalized) === runId;
+  }
+
+  #retireInFlightCheck(
+    pending: Promise<void> | undefined,
+    activePart: { readonly path: string; readonly runId: number } | undefined,
+    resetRunId: number,
+  ): Promise<void> {
+    const previousRetiring = this.#retiringCheck;
+    const retireTask = (async (): Promise<void> => {
+      if (previousRetiring) {
+        await previousRetiring.catch(() => undefined);
+      }
+      if (pending) {
+        await pending.catch(() => undefined);
+      }
+      if (activePart) {
+        const normalized = this.#normalizeCleanupPath(activePart.path);
+        const currentOwner = this.#partPathOwners.get(normalized);
+        const activeMatches =
+          this.#activePartFile !== undefined &&
+          this.#normalizeCleanupPath(this.#activePartFile.path) === normalized;
+        if (
+          this.#checkRunId === resetRunId &&
+          !activeMatches &&
+          (currentOwner === undefined || currentOwner === activePart.runId)
+        ) {
+          await rm(activePart.path, this.#rmOptions()).catch(() => undefined);
+        }
+      }
+    })().finally(() => {
+      if (this.#retiringCheck === retireTask) {
+        this.#retiringCheck = undefined;
+      }
+    });
+    this.#retiringCheck = retireTask;
+    return retireTask;
+  }
+
   // Cancels an active update check or download, deletes its partial download
   // file, and returns to "idle". Idempotent when no check/download is active.
   async cancelDownload(): Promise<void> {
@@ -2169,25 +2294,17 @@ export class UpdaterModule implements Module {
       return;
     }
     const canceledRunId = ++this.#checkRunId;
-    const partFile = this.#activePartFile;
+    const activePart = this.#activePartFile;
     const activeAbort = this.#activeCheckAbort;
     const pending = this.#checking;
     this.#activePartFile = undefined;
     this.#activeCheckAbort = undefined;
     this.#checking = undefined;
+    this.#activeCheckBackground = false;
     activeAbort?.abort(new DownloadCanceledError());
     this.#prepareAbort?.abort();
     this.#setState({ kind: "idle" });
-    if (pending) {
-      await pending.catch(() => undefined);
-    }
-    if (
-      partFile &&
-      this.#checkRunId === canceledRunId &&
-      this.#activePartFile !== partFile
-    ) {
-      await rm(partFile, this.#rmOptions()).catch(() => undefined);
-    }
+    await this.#retireInFlightCheck(pending, activePart, canceledRunId);
   }
 
   // Reacts live when the user updates channel, auto-check, interval, download,
@@ -2210,19 +2327,47 @@ export class UpdaterModule implements Module {
       );
     }
     if (options.resetPending) {
+      this.#sourceGeneration += 1;
+    }
+    if (options.resetPending && this.#state.kind !== "installing") {
       const current = this.#state;
+      const hasInFlightCheck = Boolean(
+        this.#checking ||
+        this.#activeCheckAbort ||
+        this.#prepareAbort ||
+        current.kind === "checking" ||
+        current.kind === "downloading",
+      );
       if (
+        hasInFlightCheck ||
         current.kind === "available" ||
         current.kind === "failed" ||
         current.kind === "ready" ||
         current.kind === "waiting"
       ) {
+        const resetRunId = ++this.#checkRunId;
+        const activePart = this.#activePartFile;
+        const activeAbort = this.#activeCheckAbort;
+        const pending = this.#checking;
+        this.#activePartFile = undefined;
+        this.#activeCheckAbort = undefined;
+        this.#checking = undefined;
+        this.#activeCheckBackground = false;
         this.#clearWaitState();
         const hadStaged = this.#staged !== undefined;
         this.#staged = undefined;
         if (hadStaged) void this.#clearStagedMetadata();
         this.#announced.clear();
+        activeAbort?.abort(new DownloadCanceledError());
+        this.#prepareAbort?.abort();
         this.#setState({ kind: "idle" });
+        if (pending || activePart) {
+          void this.#retireInFlightCheck(pending, activePart, resetRunId);
+        }
+        if (options.recheck && this.#options.install) {
+          void this.check();
+        }
+        return;
       }
     }
     if (options.recheck && this.#options.install) {
@@ -2258,6 +2403,10 @@ export class UpdaterModule implements Module {
 
   state(): UpdateState {
     return this.#state;
+  }
+
+  sourceGeneration(): number {
+    return this.#sourceGeneration;
   }
 
   lastCheckFailed(): boolean {
@@ -2332,15 +2481,25 @@ export class UpdaterModule implements Module {
     options: {
       readonly releaseNotesUrl?: string;
       readonly background?: boolean;
+      readonly sourceGeneration?: number;
+      readonly signal?: AbortSignal;
     } = {},
   ): Promise<void> {
     if (!this.#options.install) return;
     const generation = this.#generation;
+    const expectedSourceGeneration =
+      options.sourceGeneration ?? this.#sourceGeneration;
+    const isStaleDelegation = (): boolean =>
+      this.#stopped ||
+      this.#generation !== generation ||
+      this.#sourceGeneration !== expectedSourceGeneration ||
+      Boolean(options.signal?.aborted);
+    if (isStaleDelegation()) return;
     const promotionSeqAtEntry = this.#manualPromotionSeq;
     while (this.#checking) {
       const pending = this.#checking;
       await pending;
-      if (this.#generation !== generation) return;
+      if (isStaleDelegation()) return;
       const current = this.#state;
       if (
         (current.kind === "ready" ||
@@ -2353,11 +2512,14 @@ export class UpdaterModule implements Module {
       }
       if (this.#checking === pending) break;
     }
+    if (isStaleDelegation()) return;
     const isBackground =
       (options.background ?? false) &&
       this.#manualPromotionSeq === promotionSeqAtEntry;
-    return this.#enqueueCheck(isBackground, () =>
-      this.#runSingleCheck(isBackground, async (scope) => {
+    return this.#enqueueCheck(isBackground, () => {
+      if (isStaleDelegation()) return Promise.resolve();
+      return this.#runSingleCheck(isBackground, async (scope) => {
+        if (isStaleDelegation()) return;
         const { feed, install, mirror } = scope;
         const pkg = shellPackageFor(
           shell,
@@ -2412,8 +2574,8 @@ export class UpdaterModule implements Module {
           manifestCompat: {},
           forceDownload: false,
         });
-      }),
-    );
+      });
+    });
   }
 
   #runCheck(background: boolean, forceDownload = false): Promise<void> {
@@ -2473,6 +2635,7 @@ export class UpdaterModule implements Module {
           const hadStaged = this.#staged !== undefined;
           this.#staged = undefined;
           if (hadStaged) await this.#clearStagedMetadata();
+          if (checkStopped()) return;
           this.#setState({ kind: "idle" });
           return;
         }
@@ -2539,10 +2702,29 @@ export class UpdaterModule implements Module {
       return this.#checking;
     }
     const generation = this.#generation;
+    const runRef: { pending?: Promise<void> } = {};
     const runAfterRestore = async (): Promise<void> => {
       if (this.#restorePromise) {
         await this.#restorePromise;
-        if (this.#generation !== generation || this.#stopped) return;
+        if (
+          this.#generation !== generation ||
+          this.#stopped ||
+          this.#checking !== runRef.pending
+        ) {
+          return;
+        }
+      }
+      while (this.#retiringCheck) {
+        const retiring = this.#retiringCheck;
+        await retiring;
+        if (
+          this.#generation !== generation ||
+          this.#stopped ||
+          this.#checking !== runRef.pending
+        ) {
+          return;
+        }
+        if (this.#retiringCheck === retiring) break;
       }
       const state = this.#state;
       const settled =
@@ -2559,7 +2741,9 @@ export class UpdaterModule implements Module {
       state.kind === "failed" ||
       state.kind === "available" ||
       state.kind === "ready";
-    if (!this.#restorePromise && !settled) return Promise.resolve();
+    if (!this.#restorePromise && !this.#retiringCheck && !settled) {
+      return Promise.resolve();
+    }
     this.#activeCheckBackground = background;
     const pending = runAfterRestore().finally(() => {
       if (this.#checking === pending) {
@@ -2567,6 +2751,7 @@ export class UpdaterModule implements Module {
         this.#activeCheckBackground = false;
       }
     });
+    runRef.pending = pending;
     this.#checking = pending;
     return pending;
   }
@@ -3388,6 +3573,7 @@ export class UpdaterModule implements Module {
           partFile,
           selectedPkg,
         );
+        if (checkStopped()) return;
         ctx.log.info("update.download_started", {
           version,
           ...(sanitizedPkgUrl
@@ -3454,16 +3640,16 @@ export class UpdaterModule implements Module {
                   : "No update package URL",
               );
         }
+        if (checkStopped()) {
+          await rm(file, this.#rmOptions()).catch(() => undefined);
+          return;
+        }
         setFailureDetails(undefined);
         ctx.log.info("update.download_completed", {
           version,
           bytes_total: selectedPkg.size,
           duration_ms: Math.max(0, this.#now() - downloadStartedAt),
         });
-        if (checkStopped()) {
-          await rm(file, this.#rmOptions()).catch(() => undefined);
-          return;
-        }
         if (install.kind === "app-bundle") {
           let stagedPath: string;
           try {
@@ -3661,6 +3847,8 @@ export class UpdaterModule implements Module {
     };
     if (signal?.aborted) throw abortReasonToError(signal);
     signal?.addEventListener("abort", forwardAbort, { once: true });
+    const streamCancelTimeoutMs =
+      this.#options.streamCancelTimeoutMs ?? DEFAULT_STREAM_CANCEL_TIMEOUT_MS;
     try {
       const response = await this.#fetchResponse(url, {
         signal: reqAbort.signal,
@@ -3668,11 +3856,11 @@ export class UpdaterModule implements Module {
           reqAbort.abort(new DownloadTimeoutError(`${url.pathname} timed out`)),
       });
       if (response.status === 404) {
-        await response.body?.cancel().catch(() => undefined);
+        await cancelStreamBounded(response.body, streamCancelTimeoutMs);
         return undefined;
       }
       if (!response.ok) {
-        await response.body?.cancel().catch(() => undefined);
+        await cancelStreamBounded(response.body, streamCancelTimeoutMs);
         throw new UpdateFetchError(
           `${url.pathname} returned ${response.status}`,
           {
@@ -3687,6 +3875,7 @@ export class UpdaterModule implements Module {
         maxBytes,
         url.pathname,
         reqAbort.signal,
+        streamCancelTimeoutMs,
       );
     } finally {
       signal?.removeEventListener("abort", forwardAbort);
@@ -3798,8 +3987,19 @@ export class UpdaterModule implements Module {
     emitDownloadingState = true,
     setFailureDetails?: (details: DownloadFailureDetails | undefined) => void,
   ): Promise<void> {
+    if (
+      signal?.aborted ||
+      this.#generation !== generation ||
+      this.#checkRunId !== runId
+    ) {
+      return;
+    }
     const untrackPart = this.#trackActivePath(partFile);
-    this.#activePartFile = partFile;
+    const normalizedPart = this.#normalizeCleanupPath(partFile);
+    this.#partPathOwners.set(normalizedPart, runId);
+    this.#activePartFile = { path: partFile, runId };
+    const canRemovePart = (): boolean =>
+      this.#isPartOwnedByRun(partFile, runId);
     const throttleMs = Math.max(
       0,
       this.#options.progressThrottleMs ?? PROGRESS_THROTTLE_MS,
@@ -3979,14 +4179,32 @@ export class UpdaterModule implements Module {
         try {
           for (;;) {
             signal?.throwIfAborted();
+            if (this.#generation !== generation || this.#checkRunId !== runId) {
+              return;
+            }
             const hasExistingPart =
               (await lstat(partFile).catch(() => undefined)) !== undefined;
+            signal?.throwIfAborted();
+            if (this.#generation !== generation || this.#checkRunId !== runId) {
+              return;
+            }
             if (hasExistingPart) {
               await this.#ensureSafeDownloadDirectory();
+              signal?.throwIfAborted();
+              if (
+                this.#generation !== generation ||
+                this.#checkRunId !== runId
+              ) {
+                return;
+              }
             }
             const existing = hasExistingPart
               ? await this.#inspectExistingPart(partFile, pkg)
               : ({ kind: "none" } as const);
+            signal?.throwIfAborted();
+            if (this.#generation !== generation || this.#checkRunId !== runId) {
+              return;
+            }
             let offset = existing.kind === "partial" ? existing.size : 0;
             if (existing.kind === "complete") {
               const promoted = await tryPromoteCompletePartSafe(
@@ -3995,6 +4213,13 @@ export class UpdaterModule implements Module {
                 pkg,
                 buildPartOptions(signal),
               );
+              signal?.throwIfAborted();
+              if (
+                this.#generation !== generation ||
+                this.#checkRunId !== runId
+              ) {
+                return;
+              }
               if (promoted) {
                 emitProgress(pkg.size, true);
                 return;
@@ -4029,6 +4254,7 @@ export class UpdaterModule implements Module {
                       ? { resumedBytes: offset }
                       : undefined,
                   ),
+                canRemovePart,
                 signal,
               );
               if (outcome === "subrange") {
@@ -4060,11 +4286,20 @@ export class UpdaterModule implements Module {
             signal?.reason instanceof DownloadCanceledError ||
             error instanceof DownloadCanceledError
           ) {
-            await rm(partFile, this.#rmOptions()).catch(() => undefined);
+            if (canRemovePart()) {
+              await rm(partFile, this.#rmOptions()).catch(() => undefined);
+            }
             throw error;
           }
           const classified = classifyDownloadError(error);
           const afterOffset = await this.#peekExistingPartSize(partFile, pkg);
+          if (
+            signal?.aborted ||
+            this.#generation !== generation ||
+            this.#checkRunId !== runId
+          ) {
+            throw error;
+          }
           const advancedBytes = Math.max(0, afterOffset - attemptStartOffset);
           const madeProgress = advancedBytes >= budget.progressResetBytes;
           if (madeProgress) {
@@ -4129,8 +4364,11 @@ export class UpdaterModule implements Module {
         }
       }
     } finally {
-      if (this.#activePartFile === partFile) {
+      if (this.#activePartFile?.runId === runId) {
         this.#activePartFile = undefined;
+      }
+      if (this.#partPathOwners.get(normalizedPart) === runId) {
+        this.#partPathOwners.delete(normalizedPart);
       }
       untrackPart();
     }
@@ -4148,6 +4386,7 @@ export class UpdaterModule implements Module {
     maxDurationMs: number,
     resetSpeedWindow: (bytesDownloaded: number) => void,
     emitProgress: (bytesDownloaded: number, force: boolean) => void,
+    canRemovePart: () => boolean,
     signal?: AbortSignal,
   ): Promise<"done" | "subrange"> {
     const idleTimeoutMs = this.#downloadIdleTimeoutMs();
@@ -4196,6 +4435,9 @@ export class UpdaterModule implements Module {
 
     let response: Response | undefined;
     let fileHandle: FileHandle | undefined;
+    const streamCancelTimeoutMs =
+      this.#options.streamCancelTimeoutMs ?? DEFAULT_STREAM_CANCEL_TIMEOUT_MS;
+    let streamCancelInitiated = false;
     try {
       deadline.check();
       const requestHeaders: Record<string, string> | undefined =
@@ -4227,7 +4469,11 @@ export class UpdaterModule implements Module {
       deadline.check();
 
       if (offset > 0 && response.status === 416) {
-        await response.body?.cancel().catch(() => undefined);
+        streamCancelInitiated = true;
+        await settleWithinTimeout(
+          response.body?.cancel(),
+          streamCancelTimeoutMs,
+        );
         await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
           () => undefined,
         );
@@ -4244,7 +4490,11 @@ export class UpdaterModule implements Module {
 
       if (!response.ok || !response.body) {
         const status = response.status;
-        await response.body?.cancel().catch(() => undefined);
+        streamCancelInitiated = true;
+        await settleWithinTimeout(
+          response.body?.cancel(),
+          streamCancelTimeoutMs,
+        );
         throw new DownloadHttpStatusError(
           `${url.pathname} returned ${status}`,
           status,
@@ -4275,7 +4525,11 @@ export class UpdaterModule implements Module {
           parsedRange.end >= pkg.size ||
           parsedRange.total !== pkg.size
         ) {
-          await response.body.cancel().catch(() => undefined);
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            response.body.cancel(),
+            streamCancelTimeoutMs,
+          );
           await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
             () => undefined,
           );
@@ -4293,7 +4547,11 @@ export class UpdaterModule implements Module {
           buildPartOptions(),
         );
         if (!seeded) {
-          await response.body.cancel().catch(() => undefined);
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            response.body.cancel(),
+            streamCancelTimeoutMs,
+          );
           await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
             () => undefined,
           );
@@ -4312,7 +4570,11 @@ export class UpdaterModule implements Module {
         expectedEnd = parsedRange.end;
         etagState.strongEtag = strongEtag ?? etagState.strongEtag;
       } else if (offset === 0 && response.status === 206) {
-        await response.body.cancel().catch(() => undefined);
+        streamCancelInitiated = true;
+        await settleWithinTimeout(
+          response.body.cancel(),
+          streamCancelTimeoutMs,
+        );
         throw new DownloadHttpStatusError(
           `${url.pathname} returned unexpected 206`,
           206,
@@ -4323,13 +4585,21 @@ export class UpdaterModule implements Module {
         declaredLength =
           rawLength && /^\d+$/.test(rawLength) ? Number(rawLength) : undefined;
         if (declaredLength !== undefined && declaredLength > pkg.size) {
-          await response.body.cancel().catch(() => undefined);
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            response.body.cancel(),
+            streamCancelTimeoutMs,
+          );
           throw new DownloadIntegrityError(
             "Update package is larger than announced",
           );
         }
         if (declaredLength !== undefined && declaredLength !== pkg.size) {
-          await response.body.cancel().catch(() => undefined);
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            response.body.cancel(),
+            streamCancelTimeoutMs,
+          );
           throw new DownloadIntegrityError(
             "Update package does not match its checksum",
           );
@@ -4343,8 +4613,12 @@ export class UpdaterModule implements Module {
       armIdleTimer();
       let received = startOffset;
       const reader = response.body.getReader();
+      let cancelPromise: Promise<void> | undefined;
       const onAttemptAbort = () => {
-        void reader.cancel(attemptAbort.signal.reason).catch(() => undefined);
+        streamCancelInitiated = true;
+        cancelPromise = reader
+          .cancel(attemptAbort.signal.reason)
+          .catch(() => undefined);
       };
       attemptAbort.signal.addEventListener("abort", onAttemptAbort, {
         once: true,
@@ -4356,7 +4630,9 @@ export class UpdaterModule implements Module {
           attemptAbort.signal.throwIfAborted();
           const { done, value } = await reader.read();
           if (done) {
-            streamCompleted = true;
+            if (!attemptAbort.signal.aborted) {
+              streamCompleted = true;
+            }
             break;
           }
           deadline.check();
@@ -4388,9 +4664,17 @@ export class UpdaterModule implements Module {
       } finally {
         attemptAbort.signal.removeEventListener("abort", onAttemptAbort);
         if (!streamCompleted) {
-          await reader.cancel().catch(() => undefined);
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            cancelPromise ?? reader.cancel(),
+            streamCancelTimeoutMs,
+          );
         }
-        reader.releaseLock();
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore lock release errors if a wedged stream failed to settle cancel.
+        }
       }
       clearTimeout(idleTimer);
       idleTimer = undefined;
@@ -4445,9 +4729,12 @@ export class UpdaterModule implements Module {
       // never leave an orphan file created behind `rm()`.
       if (fileHandle) {
         await fileHandle.close().catch(() => undefined);
-        await response?.body?.cancel().catch(() => undefined);
-      } else {
-        await response?.body?.cancel().catch(() => undefined);
+      }
+      if (!streamCancelInitiated) {
+        await settleWithinTimeout(
+          response?.body?.cancel(),
+          streamCancelTimeoutMs,
+        );
       }
 
       const mappedError = signal?.aborted
@@ -4458,14 +4745,18 @@ export class UpdaterModule implements Module {
           : error;
 
       if (mappedError instanceof DownloadCanceledError) {
-        await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        if (canRemovePart()) {
+          await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        }
       } else if (
         mappedError instanceof UpdateVerificationError ||
         mappedError instanceof RestartFromZeroError
       ) {
-        await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
-          () => undefined,
-        );
+        if (canRemovePart()) {
+          await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
+            () => undefined,
+          );
+        }
       }
       throw mappedError;
     } finally {

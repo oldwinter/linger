@@ -2366,6 +2366,12 @@ SELECT snapshot,host
 FROM local_computer_model_snapshots
 WHERE computer_id=sqlc.arg(computer_id)::text;
 
+-- name: ListLocalComputerModelSnapshotsByComputerIDs :many
+SELECT computer_id,snapshot
+FROM local_computer_model_snapshots
+WHERE computer_id = ANY(sqlc.arg(computer_ids)::text[])
+ORDER BY computer_id;
+
 -- name: UpsertLocalComputerKitUpdateSnapshot :exec
 INSERT INTO local_computer_kit_update_snapshots(computer_id,snapshot,observed_at,updated_at)
 VALUES(sqlc.arg(computer_id)::text,sqlc.arg(snapshot)::jsonb,
@@ -2419,6 +2425,12 @@ WHERE computer_id=sqlc.arg(computer_id)::text;
 SELECT snapshot
 FROM local_computer_tts_snapshots
 WHERE computer_id=sqlc.arg(computer_id)::text;
+
+-- name: ListLocalComputerTtsSnapshotsByComputerIDs :many
+SELECT computer_id,snapshot
+FROM local_computer_tts_snapshots
+WHERE computer_id = ANY(sqlc.arg(computer_ids)::text[])
+ORDER BY computer_id;
 
 -- name: ListLocalModelUsersOnComputer :many
 -- Active Agents on runtime pi placed on a Computer, limited to those the

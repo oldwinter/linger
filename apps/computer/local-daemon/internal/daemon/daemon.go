@@ -418,11 +418,14 @@ type Daemon struct {
 	downloadSourceMu sync.Mutex
 	// localModelLoadingStatus holds whether the current Agent Service declared
 	// serviceFeatureLocalModelLoadingStatus in its welcome.
-	localModelLoadingStatus atomic.Bool
-	prestartRuntimeStages   atomic.Bool
-	activityProgress        atomic.Bool
-	modelResponseTelemetry  atomic.Bool
-	modelResponseTruncation atomic.Bool
+	localModelLoadingStatus   atomic.Bool
+	prestartRuntimeStages     atomic.Bool
+	activityProgress          atomic.Bool
+	mcpDiagnosis              atomic.Bool
+	mcpDiagnosisTimeout       time.Duration
+	mcpDiagnosisPostExitGrace time.Duration
+	modelResponseTelemetry    atomic.Bool
+	modelResponseTruncation   atomic.Bool
 	// modelInvokeOutcomes holds whether the current Agent Service declared
 	// serviceFeatureModelInvokeOutcomes in its welcome.
 	modelInvokeOutcomes atomic.Bool

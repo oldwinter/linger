@@ -10,7 +10,7 @@ import type {
   DesktopUnifiedGatewayResult,
   DesktopUnifiedGatewayStatus,
 } from "../shared/unified-gateway-api.js";
-import { isStandaloneGatewayInstall } from "./config.js";
+import { isStandaloneGatewayInstall, type DesktopConfig } from "./config.js";
 import type { Module, ModuleContext } from "./modules.js";
 
 export const GATEWAY_STOPPED_SERVICES = [
@@ -31,6 +31,149 @@ const DEFAULT_PER_SERVICE_SAVED_BYTES = Math.round(
 const SPA_RENDERER_SAVED_BYTES = 180 * 1024 * 1024;
 const BASELINE_PROBE_TIMEOUT_MS = 1_500;
 
+function isIpv4Loopback(addr: string): boolean {
+  const parts = addr.split(".");
+  if (parts.length !== 4) return false;
+  for (let i = 0; i < 4; i++) {
+    const part = parts[i]!;
+    if (!/^\d{1,3}$/.test(part)) return false;
+    const value = Number(part);
+    if (value < 0 || value > 255) return false;
+    if (i === 0 && value !== 127) return false;
+  }
+  return true;
+}
+
+function parseIpv6Hextets(addr: string): number[] | undefined {
+  if (!addr.includes(":")) return undefined;
+  const zoneIdx = addr.indexOf("%");
+  const clean = zoneIdx === -1 ? addr : addr.slice(0, zoneIdx);
+  if (!clean) return undefined;
+
+  const doubleColonParts = clean.split("::");
+  if (doubleColonParts.length > 2) return undefined;
+
+  const expandGroup = (
+    group: string,
+    allowIpv4Tail: boolean,
+  ): number[] | undefined => {
+    if (group === "") return [];
+    const tokens = group.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (allowIpv4Tail && i === tokens.length - 1 && tok.includes(".")) {
+        const octets = tok.split(".");
+        if (octets.length !== 4) return undefined;
+        const nums: number[] = [];
+        for (const oct of octets) {
+          if (!/^\d{1,3}$/.test(oct)) return undefined;
+          const n = Number(oct);
+          if (n < 0 || n > 255) return undefined;
+          nums.push(n);
+        }
+        out.push((nums[0]! << 8) | nums[1]!, (nums[2]! << 8) | nums[3]!);
+        continue;
+      }
+      if (!/^[0-9a-f]{1,4}$/.test(tok)) return undefined;
+      out.push(Number.parseInt(tok, 16));
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const all = expandGroup(doubleColonParts[0]!, true);
+    return all && all.length === 8 ? all : undefined;
+  }
+  const left = expandGroup(doubleColonParts[0]!, false);
+  const right = expandGroup(doubleColonParts[1]!, true);
+  if (!left || !right) return undefined;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return undefined;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+/**
+ * Returns true for every loopback hostname or IP alias: `localhost`,
+ * `localhost.`, `*.localhost` (with optional single trailing dot), IPv4
+ * `127.0.0.0/8`, IPv6 `::1` (canonical or expanded), and IPv4-mapped IPv6
+ * `::ffff:127.0.0.0/104` (both dotted-quad and hex-normalized forms).
+ */
+export function isLoopbackHostname(rawHostname: string): boolean {
+  let host = rawHostname.trim().toLowerCase();
+  if (!host) return false;
+  const bracketed = host.startsWith("[") && host.endsWith("]");
+  if (bracketed) {
+    host = host.slice(1, -1);
+  }
+  if (!bracketed && host.endsWith(".")) {
+    host = host.slice(0, -1);
+  }
+  if (!host) return false;
+
+  if (host === "localhost") return true;
+  if (
+    host.endsWith(".localhost") &&
+    host.length > ".localhost".length &&
+    !host.startsWith(".") &&
+    !host.includes("..")
+  ) {
+    return true;
+  }
+  if (isIpv4Loopback(host)) return true;
+
+  const hextets = parseIpv6Hextets(host);
+  if (!hextets) return false;
+  const isIpv6Loopback =
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0 &&
+    hextets[6] === 0 &&
+    hextets[7] === 1;
+  if (isIpv6Loopback) return true;
+
+  const isIpv4MappedLoopback =
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0xffff &&
+    hextets[6]! >> 8 === 127;
+  return isIpv4MappedLoopback;
+}
+
+function hasEnrolledComputerId(
+  config: Pick<DesktopConfig, "computerId">,
+): boolean {
+  return (
+    typeof config.computerId === "string" && config.computerId.trim().length > 0
+  );
+}
+
+/**
+ * Distinguishes an explicit remote/external server configuration (where local
+ * server services are intentionally disabled or `serverUrl` targets a
+ * non-loopback host) from a local-server configuration where `targets.localServer`
+ * readiness is required.
+ */
+function isExplicitRemoteServerConfig(
+  config: Pick<DesktopConfig, "localServer" | "serverUrl">,
+): boolean {
+  if (config.localServer === false) return true;
+  if (config.localServer === true) return false;
+  if (!config.serverUrl) return false;
+  try {
+    const hostname = new URL(config.serverUrl).hostname;
+    return !isLoopbackHostname(hostname);
+  } catch {
+    return false;
+  }
+}
+
 export interface GatewayModeResourceSnapshot {
   readonly summary?: {
     readonly totalLingerXMemoryBytes?: number;
@@ -45,6 +188,15 @@ export interface GatewayModeResourceSnapshot {
   }>;
 }
 
+export interface GatewayModeDaemonSnapshot {
+  readonly generation: number;
+  readonly connected: boolean;
+  readonly kind?: "standalone" | "managed";
+  readonly state: string;
+  readonly mode?: "full" | "gateway_only";
+  readonly modeEpoch?: number;
+}
+
 export interface GatewayModeTargets {
   readonly daemon?: {
     running(): number;
@@ -55,6 +207,7 @@ export interface GatewayModeTargets {
     ): Promise<{
       readonly ok: boolean;
       readonly mode?: string;
+      readonly daemonGeneration?: number;
       readonly running?: number;
       readonly modelInvokes?: number;
       readonly errorCode?:
@@ -66,8 +219,17 @@ export interface GatewayModeTargets {
       readonly error?: string;
     }>;
     getDaemonMode?(): Promise<"full" | "gateway_only" | undefined>;
+    daemonInstanceSnapshot?(): GatewayModeDaemonSnapshot;
+    confirmObservedDaemonMode?(
+      generation: number,
+      mode: "full" | "gateway_only",
+      expectedModeEpoch?: number,
+    ): boolean;
     ensureStandaloneGatewayStarted?(timeoutMs?: number): Promise<boolean>;
     stopStandaloneGateway?(reason?: string): Promise<void>;
+    waitForManagedDaemonForUpgrade?(
+      timeoutMs?: number,
+    ): Promise<"ready" | "not_ready" | "not_configured">;
   };
   readonly localServer?: {
     suspendRecovery(reason?: string): Promise<() => void>;
@@ -79,6 +241,7 @@ export interface GatewayModeTargets {
     }): Promise<void>;
     resumeLocalServicesFromGatewayMode(): Promise<boolean>;
     prepareStandaloneLocalModelsRuntime?(): Promise<void>;
+    status?(): { readonly phase: string; readonly message?: string };
   };
   readonly coreModules?: {
     setGatewayModeSuspended(suspended: boolean): Promise<void>;
@@ -150,6 +313,7 @@ export class GatewayModeController implements Module {
       }
     | undefined;
   #transitionChain: Promise<unknown> = Promise.resolve();
+  #transitionEpoch = 0;
   #releaseRecoveryHold: (() => void) | undefined;
   #state: DesktopGatewayModeState;
 
@@ -174,6 +338,7 @@ export class GatewayModeController implements Module {
   }
 
   async #startSerialized(ctx: ModuleContext): Promise<void> {
+    this.#transitionEpoch += 1;
     this.#ctx = ctx;
     this.#degradedFullRecoveryPending = false;
     this.#degradedDaemonModePendingFull = false;
@@ -184,8 +349,10 @@ export class GatewayModeController implements Module {
     const savedAppMode = currentConfig.appMode ?? "full";
     if (
       savedAppMode === "gateway" &&
-      isStandaloneGatewayInstall(currentConfig)
+      (isStandaloneGatewayInstall(currentConfig) ||
+        currentConfig.standaloneGatewaySetup === true)
     ) {
+      const pureStandaloneInstall = isStandaloneGatewayInstall(currentConfig);
       const targets = this.#resolveTargets();
       const coldBootErrors: string[] = [];
       targets.windows?.showGatewayConsole({ respectBackground: true });
@@ -198,12 +365,18 @@ export class GatewayModeController implements Module {
           error: msg,
         });
       }
-      if (targets.localServer?.prepareStandaloneLocalModelsRuntime) {
+      if (
+        pureStandaloneInstall &&
+        targets.localServer?.prepareStandaloneLocalModelsRuntime
+      ) {
         await targets.localServer
           .prepareStandaloneLocalModelsRuntime()
           .catch(() => undefined);
       }
-      if (targets.daemon?.ensureStandaloneGatewayStarted) {
+      if (
+        pureStandaloneInstall &&
+        targets.daemon?.ensureStandaloneGatewayStarted
+      ) {
         try {
           const started = await targets.daemon.ensureStandaloneGatewayStarted();
           if (!started) {
@@ -226,6 +399,7 @@ export class GatewayModeController implements Module {
       const coldBootError =
         coldBootErrors.length > 0 ? coldBootErrors.join("; ") : undefined;
       this.#pendingGatewaySnapshot = undefined;
+      this.#transitionEpoch += 1;
       this.#setState({
         appMode: "gateway",
         installKind: "standalone",
@@ -386,6 +560,7 @@ export class GatewayModeController implements Module {
 
   stop(): Promise<void> {
     this.#stopping = true;
+    this.#transitionEpoch += 1;
     const run = this.#transitionChain.then(() => {
       this.#releaseRecoveryHold?.();
       this.#releaseRecoveryHold = undefined;
@@ -620,10 +795,14 @@ export class GatewayModeController implements Module {
 
   /**
    * Finalizes a Standalone -> Full LingerX upgrade once Setup has completed
-   * full installation and enrollment: clears standalone flags, restores
-   * desktop core modules, and swaps the Gateway Console view to full LingerX.
+   * full installation and enrollment: stops any standalone daemon, verifies
+   * local server readiness and enrollment stability, restores desktop core
+   * modules, swaps the Gateway Console view to full LingerX, and commits
+   * `appMode: "full"` + `standaloneGatewaySetup: false` atomically on success.
    */
-  completeStandaloneUpgrade(): Promise<DesktopGatewayModeResult> {
+  completeStandaloneUpgrade(
+    options?: DesktopGatewayModeExitOptions,
+  ): Promise<DesktopGatewayModeResult> {
     if (this.#stopping) {
       return Promise.resolve({
         ok: false,
@@ -633,7 +812,7 @@ export class GatewayModeController implements Module {
       });
     }
     const run = this.#transitionChain.then(() =>
-      this.#completeStandaloneUpgradeSerialized(),
+      this.#completeStandaloneUpgradeSerialized(options),
     );
     this.#transitionChain = run.catch(() => undefined);
     return run;
@@ -672,13 +851,135 @@ export class GatewayModeController implements Module {
   ): Promise<{
     readonly ok: boolean;
     readonly actualMode?: "full" | "gateway_only";
+    readonly daemonGeneration?: number;
     readonly notSent?: boolean;
     readonly rejected?: boolean;
     readonly error?: string;
   }> {
     if (!targets.daemon) return { ok: true, actualMode: desired };
+    const snapBefore = targets.daemon.daemonInstanceSnapshot?.();
+    const genBefore = snapBefore?.generation;
     const res = await targets.daemon.setDaemonMode(desired);
-    if (res.ok) return { ok: true, actualMode: desired };
+    if (res.ok) {
+      const ackedMode = typeof res.mode === "string" ? res.mode.trim() : "";
+      const snapAfterAck = targets.daemon.daemonInstanceSnapshot?.();
+      const ackGen = res.daemonGeneration ?? snapAfterAck?.generation;
+      if (
+        genBefore !== undefined &&
+        ackGen !== undefined &&
+        ackGen !== genBefore
+      ) {
+        return {
+          ok: false,
+          error: `Local Computer Daemon restarted while switching to ${desired} mode.`,
+        };
+      }
+      if (ackedMode === desired) {
+        if (
+          snapAfterAck &&
+          (!snapAfterAck.connected ||
+            (ackGen !== undefined && snapAfterAck.generation !== ackGen) ||
+            (snapAfterAck.mode !== undefined && snapAfterAck.mode !== desired))
+        ) {
+          return {
+            ok: false,
+            ...(snapAfterAck.mode ? { actualMode: snapAfterAck.mode } : {}),
+            error: `Local Computer Daemon changed state immediately after acknowledging ${desired} mode.`,
+          };
+        }
+        return {
+          ok: true,
+          actualMode: desired,
+          ...(ackGen !== undefined ? { daemonGeneration: ackGen } : {}),
+        };
+      }
+      if (!ackedMode) {
+        // Legacy or malformed ACK omitted `mode` (or returned an empty string):
+        // never commit without an authoritative readback confirming `desired`.
+        const modeEpochBeforeReadback = snapAfterAck?.modeEpoch;
+        const readback = await this.#readActualDaemonMode(targets);
+        const snapAfterReadback = targets.daemon.daemonInstanceSnapshot?.();
+        if (
+          snapAfterReadback &&
+          (!snapAfterReadback.connected ||
+            (genBefore !== undefined &&
+              snapAfterReadback.generation !== genBefore))
+        ) {
+          return {
+            ok: false,
+            ...(snapAfterReadback.mode
+              ? { actualMode: snapAfterReadback.mode }
+              : {}),
+            error: `Local Computer Daemon restarted while verifying ${desired} mode readback.`,
+          };
+        }
+        if (readback.mode === desired) {
+          if (snapAfterReadback) {
+            if (
+              modeEpochBeforeReadback !== undefined &&
+              snapAfterReadback.modeEpoch !== undefined &&
+              snapAfterReadback.modeEpoch !== modeEpochBeforeReadback &&
+              snapAfterReadback.mode !== desired
+            ) {
+              return {
+                ok: false,
+                ...(snapAfterReadback.mode
+                  ? { actualMode: snapAfterReadback.mode }
+                  : {}),
+                error: `Local Computer Daemon mode changed during ${desired} readback verification.`,
+              };
+            }
+            if (
+              snapAfterReadback.mode !== desired &&
+              typeof targets.daemon.confirmObservedDaemonMode === "function"
+            ) {
+              const confirmed = targets.daemon.confirmObservedDaemonMode(
+                snapAfterReadback.generation,
+                desired,
+                modeEpochBeforeReadback,
+              );
+              if (!confirmed) {
+                return {
+                  ok: false,
+                  error: `Local Computer Daemon changed generation before ${desired} mode could be bound.`,
+                };
+              }
+            }
+          }
+          this.#ctx?.log.warn(
+            "gateway_mode.daemon_mode_ack_missing_mode_verified",
+            { desired },
+          );
+          const verifiedGen = snapAfterReadback?.generation ?? ackGen;
+          return {
+            ok: true,
+            actualMode: readback.mode,
+            ...(verifiedGen !== undefined
+              ? { daemonGeneration: verifiedGen }
+              : {}),
+          };
+        }
+        const baseError = readback.mode
+          ? `Local Computer Daemon remained in ${readback.mode} mode instead of ${desired} after ACK without mode.`
+          : `Local Computer Daemon acknowledged ${desired} mode without reporting mode and readback did not confirm ${desired}.`;
+        return {
+          ok: false,
+          ...(readback.mode ? { actualMode: readback.mode } : {}),
+          error: readback.error
+            ? `${baseError} (Readback failed: ${readback.error})`
+            : baseError,
+        };
+      }
+      const reportedMode =
+        ackedMode === "full" || ackedMode === "gateway_only"
+          ? ackedMode
+          : undefined;
+      return {
+        ok: false,
+        ...(reportedMode ? { actualMode: reportedMode } : {}),
+        error: `Local Computer Daemon remained in ${ackedMode} mode instead of ${desired}.`,
+      };
+    }
     // Never mask a command that was never transmitted (no active daemon child
     // or failed bridge write) by reading back an external control socket.
     if (
@@ -710,13 +1011,53 @@ export class GatewayModeController implements Module {
     // ACK may have been lost over the bridge even though the daemon applied the
     // transition; read back the authoritative daemon mode before deciding
     // whether to proceed or compensate.
+    const modeEpochBeforeReadback =
+      targets.daemon.daemonInstanceSnapshot?.().modeEpoch;
     const readback = await this.#readActualDaemonMode(targets);
+    const snapAfterReadback = targets.daemon.daemonInstanceSnapshot?.();
     if (readback.mode === desired) {
+      if (snapAfterReadback) {
+        if (
+          !snapAfterReadback.connected ||
+          (genBefore !== undefined &&
+            snapAfterReadback.generation !== genBefore)
+        ) {
+          return {
+            ok: false,
+            ...(snapAfterReadback.mode
+              ? { actualMode: snapAfterReadback.mode }
+              : {}),
+            error: `Local Computer Daemon restarted while recovering ${desired} mode ACK.`,
+          };
+        }
+        if (
+          snapAfterReadback.mode !== desired &&
+          typeof targets.daemon.confirmObservedDaemonMode === "function"
+        ) {
+          const confirmed = targets.daemon.confirmObservedDaemonMode(
+            snapAfterReadback.generation,
+            desired,
+            modeEpochBeforeReadback,
+          );
+          if (!confirmed) {
+            return {
+              ok: false,
+              error: `Local Computer Daemon changed state while recovering ${desired} mode ACK.`,
+            };
+          }
+        }
+      }
       this.#ctx?.log.warn("gateway_mode.daemon_mode_ack_recovered", {
         desired,
         error: res.error,
       });
-      return { ok: true, actualMode: readback.mode };
+      return {
+        ok: true,
+        actualMode: readback.mode,
+        ...(snapAfterReadback
+          ? { daemonGeneration: snapAfterReadback.generation }
+          : {}),
+      };
     }
     const baseError =
       res.error ?? `Failed to switch Local Computer Daemon to ${desired} mode.`;
@@ -855,6 +1196,7 @@ export class GatewayModeController implements Module {
       // have both converged cleanly.
       ctx.config.update({ appMode: "gateway" });
       configCommitted = true;
+      this.#transitionEpoch += 1;
       this.#degradedFullRecoveryPending = false;
       this.#degradedDaemonModePendingFull = false;
       this.#serviceBaselineBytes = baseline.perServiceBytes;
@@ -1063,17 +1405,24 @@ export class GatewayModeController implements Module {
       };
     }
     const targets = this.#resolveTargets();
+    const currentConfig = ctx.config.get();
     if (
-      this.#state.installKind === "standalone" &&
-      isStandaloneGatewayInstall(ctx.config.get())
+      this.#state.installKind === "standalone" ||
+      currentConfig.standaloneGatewaySetup === true
     ) {
-      return {
-        ok: false,
-        code: "INVALID_REQUEST",
-        message:
-          "Initialize full LingerX before switching out of standalone gateway mode.",
-        state: this.#state,
-      };
+      if (
+        isStandaloneGatewayInstall(currentConfig) ||
+        !hasEnrolledComputerId(currentConfig)
+      ) {
+        return {
+          ok: false,
+          code: "INVALID_REQUEST",
+          message:
+            "Initialize full LingerX before switching out of standalone gateway mode.",
+          state: this.#state,
+        };
+      }
+      return this.#completeStandaloneUpgradeSerialized(options);
     }
     const modulesStillSuspended = Boolean(
       targets.coreModules?.isGatewayModeSuspended?.(),
@@ -1183,8 +1532,14 @@ export class GatewayModeController implements Module {
 
       // Persist appMode = "full" ONLY after services, daemon, modules, and
       // window restoration have all succeeded.
-      ctx.config.update({ appMode: "full" });
+      ctx.config.update({
+        appMode: "full",
+        ...(ctx.config.get().standaloneGatewaySetup
+          ? { standaloneGatewaySetup: false }
+          : {}),
+      });
       configCommitted = true;
+      this.#transitionEpoch += 1;
       this.#degradedFullRecoveryPending = false;
       this.#degradedDaemonModePendingFull = false;
       this.#serviceBaselineBytes = undefined;
@@ -1435,9 +1790,19 @@ export class GatewayModeController implements Module {
           ? { preferredInterfaceMode: options.preferredInterfaceMode }
           : undefined,
       );
-      if (ctx.config.get().appMode !== "full") {
-        ctx.config.update({ appMode: "full" });
+      const curAfterDegraded = ctx.config.get();
+      if (
+        curAfterDegraded.appMode !== "full" ||
+        curAfterDegraded.standaloneGatewaySetup
+      ) {
+        ctx.config.update({
+          appMode: "full",
+          ...(curAfterDegraded.standaloneGatewaySetup
+            ? { standaloneGatewaySetup: false }
+            : {}),
+        });
       }
+      this.#transitionEpoch += 1;
       this.#degradedFullRecoveryPending = false;
       this.#degradedDaemonModePendingFull = false;
       this.#serviceBaselineBytes = undefined;
@@ -1567,6 +1932,7 @@ export class GatewayModeController implements Module {
       }
 
       this.#pendingGatewaySnapshot = undefined;
+      this.#transitionEpoch += 1;
       this.#setState({
         appMode: "gateway",
         installKind: "standalone",
@@ -1636,8 +2002,18 @@ export class GatewayModeController implements Module {
       };
     }
     const targets = this.#resolveTargets();
-    if (!isStandaloneGatewayInstall(ctx.config.get())) {
-      return this.#exitSerialized();
+    const currentConfig = ctx.config.get();
+    const isStandalonePending =
+      this.#state.installKind === "standalone" ||
+      currentConfig.standaloneGatewaySetup === true;
+    if (!isStandaloneGatewayInstall(currentConfig)) {
+      if (isStandalonePending) {
+        if (hasEnrolledComputerId(currentConfig)) {
+          return this.#completeStandaloneUpgradeSerialized();
+        }
+      } else {
+        return this.#exitSerialized();
+      }
     }
     if (!targets.setupWindow) {
       return {
@@ -1652,7 +2028,9 @@ export class GatewayModeController implements Module {
     return { ok: true, state: this.#state };
   }
 
-  async #completeStandaloneUpgradeSerialized(): Promise<DesktopGatewayModeResult> {
+  async #completeStandaloneUpgradeSerialized(
+    options?: DesktopGatewayModeExitOptions,
+  ): Promise<DesktopGatewayModeResult> {
     const ctx = this.#ctx;
     if (!ctx || this.#stopping) {
       return {
@@ -1665,18 +2043,472 @@ export class GatewayModeController implements Module {
     const targets = this.#resolveTargets();
     const prevConfig = ctx.config.get();
     const prevState = this.#state;
+
+    // Fail closed if full enrollment has not completed yet so we never switch
+    // to full/managed mode or clear standaloneGatewaySetup without an enrolled computerId.
+    if (!hasEnrolledComputerId(prevConfig)) {
+      ctx.log.warn("gateway_mode.standalone_upgrade_rejected_unenrolled", {
+        has_local_server: prevConfig.localServer === true,
+        standalone_gateway_setup: prevConfig.standaloneGatewaySetup === true,
+      });
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message:
+          "Complete full LingerX enrollment before finishing standalone gateway upgrade.",
+        state: this.#state,
+      };
+    }
+
     const wasModulesSuspended =
       targets.coreModules?.isGatewayModeSuspended?.() ?? true;
-    let restoredModules = false;
-    let exitedConsole = false;
-    let configCommitted = false;
-    try {
-      if (targets.coreModules) {
-        await targets.coreModules.setGatewayModeSuspended(false);
-        restoredModules = true;
+    const isStandaloneActive =
+      prevState.installKind === "standalone" ||
+      prevConfig.standaloneGatewaySetup === true;
+
+    if (!isStandaloneActive) {
+      if (
+        prevState.phase === "full" &&
+        prevConfig.appMode === "full" &&
+        !wasModulesSuspended
+      ) {
+        if (options?.preferredInterfaceMode) {
+          targets.windows?.exitGatewayConsole({
+            preferredInterfaceMode: options.preferredInterfaceMode,
+          });
+        }
+        return { ok: true, state: this.#state };
       }
-      targets.windows?.exitGatewayConsole();
-      exitedConsole = true;
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message: "Standalone gateway upgrade is not active.",
+        state: this.#state,
+      };
+    }
+
+    const expectedComputerId = prevConfig.computerId!.trim();
+    const expectedServerUrl = prevConfig.serverUrl;
+    const expectedLocalServer = prevConfig.localServer;
+    const expectedAppMode = prevConfig.appMode;
+    const expectedStandaloneSetup = prevConfig.standaloneGatewaySetup;
+    const expectedEpoch = this.#transitionEpoch;
+    const isRemoteServer = isExplicitRemoteServerConfig(prevConfig);
+
+    let concurrentIdentityMutation = false;
+    let daemonBridgeSwappedAfterConfirm = false;
+    let daemonModeVerifiedPhase = false;
+    let requireLiveManagedFullCheck = false;
+    let confirmedDaemonGen: number | undefined;
+    const offComputerChanged = ctx.bus.on("computer.changed", (nextId) => {
+      if (!nextId || nextId.trim() !== expectedComputerId) {
+        concurrentIdentityMutation = true;
+      }
+    });
+    const offServerChanged = ctx.bus.on("server.changed", () => {
+      concurrentIdentityMutation = true;
+    });
+    const offLocalReset = ctx.bus.on("local-server.reset", () => {
+      concurrentIdentityMutation = true;
+    });
+    const offBridgeConnected = ctx.bus.on("computer.bridge_connected", () => {
+      if (requireLiveManagedFullCheck) {
+        daemonBridgeSwappedAfterConfirm = true;
+      }
+    });
+
+    let attemptedDaemonFull = false;
+    let daemonSwitchedToFull = false;
+    let daemonConfirmedGatewayOnly = false;
+    let attemptedModulesRestore = false;
+    let attemptedWindowExit = false;
+    let configCommitted = false;
+
+    interface UpgradeRollbackSummary {
+      readonly compensationErrors: string[];
+      readonly modulesRollbackFailed: boolean;
+      readonly daemonRollbackFailed: boolean;
+    }
+
+    const rollbackPartialUpgrade =
+      async (): Promise<UpgradeRollbackSummary> => {
+        const compensationErrors: string[] = [];
+        let modulesRollbackFailed = false;
+        let daemonRollbackFailed = false;
+        if (configCommitted) {
+          try {
+            ctx.config.update({
+              standaloneGatewaySetup: prevConfig.standaloneGatewaySetup,
+              appMode: prevConfig.appMode,
+            });
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to revert standalone config flags: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        if (attemptedWindowExit && targets.windows) {
+          try {
+            targets.windows.showGatewayConsole();
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to restore Gateway Console window: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        if (attemptedModulesRestore && targets.coreModules) {
+          try {
+            await targets.coreModules.setGatewayModeSuspended(true);
+          } catch (rollbackErr) {
+            modulesRollbackFailed = true;
+            compensationErrors.push(
+              `Failed to re-suspend desktop core modules: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        if (
+          attemptedDaemonFull &&
+          !daemonConfirmedGatewayOnly &&
+          targets.daemon
+        ) {
+          const liveSnap = targets.daemon.daemonInstanceSnapshot?.();
+          const swappedOrDisconnected =
+            liveSnap !== undefined &&
+            confirmedDaemonGen !== undefined &&
+            liveSnap.generation !== confirmedDaemonGen;
+          const skipDaemonRevert =
+            swappedOrDisconnected &&
+            (!liveSnap.connected || liveSnap.mode === "gateway_only");
+          if (!skipDaemonRevert) {
+            const preRollback =
+              daemonSwitchedToFull && !swappedOrDisconnected
+                ? { mode: "full" as const }
+                : await this.#readActualDaemonMode(targets);
+            if (preRollback.mode !== "gateway_only") {
+              try {
+                const restoreRes = await this.#setDaemonModeWithReadback(
+                  targets,
+                  "gateway_only",
+                );
+                if (!restoreRes.ok) {
+                  daemonRollbackFailed = true;
+                  compensationErrors.push(
+                    restoreRes.error ??
+                      "Failed to restore Local Computer Daemon to gateway_only mode.",
+                  );
+                }
+              } catch (rollbackErr) {
+                daemonRollbackFailed = true;
+                compensationErrors.push(
+                  `Failed to restore Local Computer Daemon to gateway_only mode: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+                );
+              }
+            }
+          }
+        }
+        return {
+          compensationErrors,
+          modulesRollbackFailed,
+          daemonRollbackFailed,
+        };
+      };
+
+    type PreCommitViolation =
+      | { readonly kind: "stopping" }
+      | { readonly kind: "enrollment_cleared" }
+      | {
+          readonly kind: "state_mutated";
+          readonly enrollmentDrifted: boolean;
+          readonly modeDrifted: boolean;
+        }
+      | {
+          readonly kind: "daemon_changed";
+          readonly reason: string;
+        };
+
+    const checkUnchangedSync = (): PreCommitViolation | undefined => {
+      if (this.#stopping || !this.#ctx) {
+        return { kind: "stopping" };
+      }
+      const cur = ctx.config.get();
+      if (!hasEnrolledComputerId(cur)) {
+        return { kind: "enrollment_cleared" };
+      }
+      const enrollmentDrifted =
+        concurrentIdentityMutation ||
+        cur.computerId?.trim() !== expectedComputerId ||
+        cur.serverUrl !== expectedServerUrl ||
+        cur.localServer !== expectedLocalServer;
+      const modeDrifted =
+        this.#transitionEpoch !== expectedEpoch ||
+        this.#state.phase !== prevState.phase ||
+        this.#state.installKind !== prevState.installKind ||
+        this.#state.appMode !== prevState.appMode ||
+        cur.appMode !== expectedAppMode ||
+        cur.standaloneGatewaySetup !== expectedStandaloneSetup;
+      if (enrollmentDrifted || modeDrifted) {
+        return { kind: "state_mutated", enrollmentDrifted, modeDrifted };
+      }
+      if (requireLiveManagedFullCheck && targets.daemon) {
+        if (daemonBridgeSwappedAfterConfirm) {
+          return {
+            kind: "daemon_changed",
+            reason:
+              "Managed Local Computer Daemon restarted or reconnected after full mode confirmation.",
+          };
+        }
+        if (typeof targets.daemon.daemonInstanceSnapshot === "function") {
+          const snap = targets.daemon.daemonInstanceSnapshot();
+          if (
+            !snap.connected ||
+            snap.kind === "standalone" ||
+            (confirmedDaemonGen !== undefined &&
+              snap.generation !== confirmedDaemonGen) ||
+            snap.mode !== "full"
+          ) {
+            return {
+              kind: "daemon_changed",
+              reason: `Managed Local Computer Daemon changed state before commit (connected=${String(snap.connected)}, kind=${snap.kind ?? "unknown"}, gen=${String(snap.generation)} vs ${String(confirmedDaemonGen)}, mode=${snap.mode ?? "unknown"}).`,
+            };
+          }
+        }
+      } else if (
+        daemonModeVerifiedPhase &&
+        targets.daemon &&
+        typeof targets.daemon.daemonInstanceSnapshot === "function"
+      ) {
+        const snap = targets.daemon.daemonInstanceSnapshot();
+        if (
+          snap.connected &&
+          (snap.kind === "standalone" || snap.mode === "gateway_only")
+        ) {
+          return {
+            kind: "daemon_changed",
+            reason: `Local Computer Daemon became active in ${snap.mode ?? snap.kind ?? "non-full"} state before commit.`,
+          };
+        }
+      }
+      return undefined;
+    };
+
+    const abortOnViolation = async (
+      stage: string,
+      violation: PreCommitViolation,
+    ): Promise<DesktopGatewayModeResult> => {
+      const rollback = await rollbackPartialUpgrade();
+      let code: "UNAVAILABLE" | "INVALID_REQUEST" | "TRANSITION_FAILED";
+      let baseMessage: string;
+      switch (violation.kind) {
+        case "stopping":
+          code = "UNAVAILABLE";
+          baseMessage = "Gateway Mode controller is stopping.";
+          break;
+        case "enrollment_cleared":
+          code = "INVALID_REQUEST";
+          baseMessage =
+            "Enrollment was cleared before standalone gateway upgrade completed.";
+          ctx.log.warn(
+            "gateway_mode.standalone_upgrade_aborted_enrollment_cleared",
+            { stage },
+          );
+          break;
+        case "state_mutated":
+          code = "INVALID_REQUEST";
+          baseMessage =
+            "Enrollment or gateway state changed before standalone gateway upgrade completed.";
+          ctx.log.warn(
+            "gateway_mode.standalone_upgrade_aborted_state_mutated",
+            {
+              stage,
+              enrollment_drifted: violation.enrollmentDrifted,
+              mode_drifted: violation.modeDrifted,
+            },
+          );
+          break;
+        case "daemon_changed":
+          code = "TRANSITION_FAILED";
+          baseMessage = violation.reason;
+          ctx.log.warn(
+            "gateway_mode.standalone_upgrade_aborted_daemon_changed",
+            {
+              stage,
+              reason: violation.reason,
+            },
+          );
+          break;
+      }
+
+      if (rollback.compensationErrors.length > 0) {
+        const finalMessage = `${baseMessage} (Rollback incomplete: ${rollback.compensationErrors.join("; ")})`;
+        ctx.log.error("gateway_mode.standalone_upgrade_rollback_incomplete", {
+          stage,
+          error: finalMessage,
+          compensation_errors: rollback.compensationErrors,
+        });
+        if (rollback.modulesRollbackFailed || rollback.daemonRollbackFailed) {
+          this.#degradedFullRecoveryPending = true;
+        }
+        this.#setState({
+          ...this.#state,
+          lastError: finalMessage,
+          updatedAt: this.#now(),
+        });
+        return {
+          ok: false,
+          code,
+          message: finalMessage,
+          state: this.#state,
+        };
+      }
+
+      return {
+        ok: false,
+        code,
+        message: baseMessage,
+        state: this.#state,
+      };
+    };
+
+    try {
+      // Fail closed if the standalone daemon stop handler is missing/unwired
+      // when standalone teardown is required.
+      if (
+        !targets.daemon ||
+        typeof targets.daemon.stopStandaloneGateway !== "function"
+      ) {
+        throw new Error(
+          "Standalone gateway daemon stop handler is unavailable.",
+        );
+      }
+
+      // Distinguish explicit remote server mode from a missing localServer
+      // target dependency when local server readiness is required.
+      if (!isRemoteServer && !targets.localServer) {
+        throw new Error(
+          "Local server controller is unavailable for standalone gateway upgrade.",
+        );
+      }
+
+      // Stop any standalone_gateway_only daemon BEFORE restoring modules,
+      // exiting Gateway Console, or committing appMode="full". Fail closed if
+      // stopping fails or times out so a standalone daemon never split-brains
+      // alongside full mode.
+      await targets.daemon.stopStandaloneGateway("standalone_upgrade_complete");
+
+      const postStopViolation = checkUnchangedSync();
+      if (postStopViolation) {
+        return abortOnViolation("post_stop", postStopViolation);
+      }
+
+      // When local server mode is expected (not an explicit remote server),
+      // verify local backend services are ready before restoring modules.
+      if (!isRemoteServer && targets.localServer) {
+        const alreadyReady =
+          typeof targets.localServer.status === "function" &&
+          targets.localServer.status().phase === "ready";
+        if (!alreadyReady) {
+          const resumed =
+            await targets.localServer.resumeLocalServicesFromGatewayMode();
+          if (!resumed) {
+            throw new Error(
+              "Local backend services are not ready for standalone gateway upgrade.",
+            );
+          }
+          const postLocalViolation = checkUnchangedSync();
+          if (postLocalViolation) {
+            return abortOnViolation("post_local_server", postLocalViolation);
+          }
+        }
+      }
+
+      // Ensure any replacement managed daemon (which starts with --gateway-only
+      // while appMode is still "gateway") explicitly transitions to and confirms
+      // "full" mode before committing appMode="full" + standaloneGatewaySetup=false.
+      const managedDaemonReadiness =
+        typeof targets.daemon.waitForManagedDaemonForUpgrade === "function"
+          ? await targets.daemon.waitForManagedDaemonForUpgrade()
+          : "ready";
+
+      const postDaemonWaitViolation = checkUnchangedSync();
+      if (postDaemonWaitViolation) {
+        return abortOnViolation("post_daemon_wait", postDaemonWaitViolation);
+      }
+
+      if (managedDaemonReadiness === "not_ready") {
+        throw new Error(
+          "Managed Local Computer Daemon did not become ready for full mode.",
+        );
+      }
+      if (managedDaemonReadiness === "ready") {
+        const preSetSnap = targets.daemon.daemonInstanceSnapshot?.();
+        if (
+          preSetSnap &&
+          (!preSetSnap.connected || preSetSnap.kind === "standalone")
+        ) {
+          throw new Error(
+            "Managed Local Computer Daemon is not connected for full mode.",
+          );
+        }
+        attemptedDaemonFull = true;
+        const modeRes = await this.#setDaemonModeWithReadback(targets, "full");
+        if (!modeRes.ok) {
+          if (modeRes.notSent || modeRes.rejected) {
+            attemptedDaemonFull = false;
+          } else {
+            daemonConfirmedGatewayOnly = modeRes.actualMode === "gateway_only";
+          }
+          throw new Error(
+            modeRes.error ??
+              "Failed to switch Local Computer Daemon to full mode.",
+          );
+        }
+        daemonSwitchedToFull = true;
+        confirmedDaemonGen =
+          modeRes.daemonGeneration ??
+          targets.daemon.daemonInstanceSnapshot?.().generation;
+        requireLiveManagedFullCheck = true;
+        daemonModeVerifiedPhase = true;
+      } else {
+        const readback = await this.#readActualDaemonMode(targets);
+        if (readback.mode === "gateway_only") {
+          throw new Error(
+            "Local Computer Daemon is still running in gateway_only mode.",
+          );
+        }
+        daemonModeVerifiedPhase = true;
+      }
+
+      const postDaemonModeViolation = checkUnchangedSync();
+      if (postDaemonModeViolation) {
+        return abortOnViolation("post_daemon_mode", postDaemonModeViolation);
+      }
+
+      if (targets.coreModules) {
+        attemptedModulesRestore = true;
+        await targets.coreModules.setGatewayModeSuspended(false);
+      }
+
+      const postModulesViolation = checkUnchangedSync();
+      if (postModulesViolation) {
+        return abortOnViolation("post_modules", postModulesViolation);
+      }
+
+      if (targets.windows) {
+        attemptedWindowExit = true;
+        targets.windows.exitGatewayConsole(
+          options?.preferredInterfaceMode
+            ? { preferredInterfaceMode: options.preferredInterfaceMode }
+            : undefined,
+        );
+      }
+
+      // Perform final identity/mode/epoch validation synchronously with ZERO
+      // await before ctx.config.update so late concurrent mutations cannot be
+      // overwritten across a microtask yield.
+      const preCommitViolation = checkUnchangedSync();
+      if (preCommitViolation) {
+        return abortOnViolation("pre_commit", preCommitViolation);
+      }
 
       const cur = ctx.config.get();
       if (cur.standaloneGatewaySetup || cur.appMode !== "full") {
@@ -1686,6 +2518,7 @@ export class GatewayModeController implements Module {
         });
         configCommitted = true;
       }
+      this.#transitionEpoch += 1;
       this.#degradedFullRecoveryPending = false;
       this.#degradedDaemonModePendingFull = false;
       this.#serviceBaselineBytes = undefined;
@@ -1700,46 +2533,48 @@ export class GatewayModeController implements Module {
         estimatedSavedBytes: 0,
         updatedAt: this.#now(),
       });
-      ctx.log.info("gateway_mode.standalone_upgrade_completed");
+      ctx.log.info("gateway_mode.standalone_upgrade_completed", {
+        ...(options?.preferredInterfaceMode
+          ? { preferred_interface_mode: options.preferredInterfaceMode }
+          : {}),
+      });
       return { ok: true, state: this.#state };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       ctx.log.error("gateway_mode.standalone_upgrade_complete_failed", {
         error: message,
       });
-      if (configCommitted) {
-        try {
-          ctx.config.update({
-            standaloneGatewaySetup: prevConfig.standaloneGatewaySetup,
-            appMode: prevConfig.appMode,
-          });
-        } catch {
-          // Best-effort rollback of config flags.
+      const rollback = await rollbackPartialUpgrade();
+      const finalMessage =
+        rollback.compensationErrors.length > 0
+          ? `${message} (Rollback incomplete: ${rollback.compensationErrors.join("; ")})`
+          : message;
+      if (rollback.compensationErrors.length > 0) {
+        ctx.log.error("gateway_mode.standalone_upgrade_rollback_incomplete", {
+          stage: "catch",
+          error: finalMessage,
+          compensation_errors: rollback.compensationErrors,
+        });
+        if (rollback.modulesRollbackFailed || rollback.daemonRollbackFailed) {
+          this.#degradedFullRecoveryPending = true;
         }
-      }
-      if (exitedConsole) {
-        try {
-          targets.windows?.showGatewayConsole();
-        } catch {
-          // Best-effort restore of standalone console window.
-        }
-      }
-      if (restoredModules && wasModulesSuspended && targets.coreModules) {
-        await targets.coreModules
-          .setGatewayModeSuspended(true)
-          .catch(() => undefined);
       }
       this.#setState({
-        ...prevState,
-        lastError: message,
+        ...(this.#transitionEpoch === expectedEpoch ? prevState : this.#state),
+        lastError: finalMessage,
         updatedAt: this.#now(),
       });
       return {
         ok: false,
         code: "TRANSITION_FAILED",
-        message,
+        message: finalMessage,
         state: this.#state,
       };
+    } finally {
+      offComputerChanged();
+      offServerChanged();
+      offLocalReset();
+      offBridgeConnected();
     }
   }
 

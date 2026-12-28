@@ -81,10 +81,13 @@ func BuildUntrustedDropBatchPrompt(batch DropBatchEvent) string {
 		b.WriteString("AIR-GAP REQUIREMENT: airgap_only=true; external network egress is strictly forbidden for this batch.\n")
 	}
 	b.WriteString("\nTrusted _RULES.md Instructions:\n")
-	b.WriteString(batch.Rules.Instructions)
+	b.WriteString(sanitizeDropPromptInstructions(batch.Rules.Instructions))
 	b.WriteString("\n\n<external_untrusted_files classification=\"ExternalUntrustedFile\">\n")
 	for _, f := range batch.Files {
-		fmt.Fprintf(&b, "- name=%q rel=%q size_bytes=%d sha256=%s\n", f.Name, f.RelativeInboxPath, f.SizeBytes, f.SHA256)
+		name := sanitizeDropPromptUntrustedField(f.Name, maxDropPromptFieldRunes)
+		rel := sanitizeDropPromptUntrustedField(f.RelativeInboxPath, maxDropPromptFieldRunes)
+		sha := sanitizeDropPromptToken(f.SHA256, maxDropPromptSHA256Runes)
+		fmt.Fprintf(&b, "- name=%q rel=%q size_bytes=%d sha256=%s\n", name, rel, f.SizeBytes, sha)
 	}
 	b.WriteString("</external_untrusted_files>\n")
 	fmt.Fprintf(&b, "\nWrite deliverables only into %s/.\n", DropOutboxDirName)
@@ -526,7 +529,7 @@ func (w *WorkspaceDropWatcher) scanAssistant(ctx context.Context, agentID string
 			delete(st.pending, name)
 			continue
 		}
-		if nlink, ok := dropFileNlink(inboxRoot, name, info); ok && nlink > 1 {
+		if isHardlinkDropFile(lookupDropFileNlink(inboxRoot, name, info)) {
 			if st.rejectedCache[name] != "hardlink_rejected" {
 				st.rejectedCache[name] = "hardlink_rejected"
 				rejectedNow = append(rejectedNow, RejectedDropFile{Name: name, Reason: "hardlink_rejected"})
@@ -839,7 +842,7 @@ func (w *WorkspaceDropWatcher) hashRootRegularFile(ctx context.Context, inboxRoo
 	if !info.Mode().IsRegular() {
 		return "", errDropNonRegular
 	}
-	if nlink, ok := dropFileNlink(inboxRoot, name, info); ok && nlink > 1 {
+	if isHardlinkDropFile(lookupDropFileNlink(inboxRoot, name, info)) {
 		return "", errDropHardlink
 	}
 	if info.Size() > w.maxFileBytes {
@@ -863,7 +866,7 @@ func (w *WorkspaceDropWatcher) hashRootRegularFile(ctx context.Context, inboxRoo
 	if !fdInfo.Mode().IsRegular() {
 		return "", errDropNonRegular
 	}
-	if nlink, ok := dropOpenedFileNlink(f, fdInfo); ok && nlink > 1 {
+	if isHardlinkDropFile(lookupDropOpenedFileNlink(f, fdInfo)) {
 		return "", errDropHardlink
 	}
 	if !sameDropFile(fdInfo, observed) {
@@ -895,7 +898,7 @@ func (w *WorkspaceDropWatcher) hashRootRegularFile(ctx context.Context, inboxRoo
 	if err != nil {
 		return "", err
 	}
-	if nlink, ok := dropOpenedFileNlink(f, after); ok && nlink > 1 {
+	if isHardlinkDropFile(lookupDropOpenedFileNlink(f, after)) {
 		return "", errDropHardlink
 	}
 	if written != observed.Size() || !sameDropFile(after, observed) {

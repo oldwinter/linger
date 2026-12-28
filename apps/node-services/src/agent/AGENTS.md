@@ -667,3 +667,12 @@ request. The Live route must not retry it again, with or without tools.
 
 - The connected-apps prompt routes new Gmail, Outlook and Feishu Mail emails
   to the canvas Skill and the Human's Send card; replies keep the reply command.
+- Local Skill scanning (`execute:skills_scan`) and packaging
+  (`execute:skills_package`) read whitelisted Runtime Skill directories on disk
+  directly and do not require the target Runtime to be live in
+  `connection.hello.runtimes`. Gate dispatch strictly on the Daemon's protocol
+  version (`FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION`,
+  `FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION`, and
+  `FIRST_DSH_LOCAL_SKILLS_COMPUTER_VERSION`, returning
+  `LOCAL_SKILL_CAPABILITY_UNAVAILABLE` only for outdated Daemons) and emit
+  `LOCAL_RUNTIME_UNAVAILABLE` for `LocalRuntimeUnavailableError`.

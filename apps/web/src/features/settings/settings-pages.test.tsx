@@ -734,6 +734,7 @@ describe("Browser preferences", () => {
     "lingerx.chat-ux.composer-height.v1",
     "lingerx.chat-ux.code-wrap.v1",
     "lingerx.chat-ux.send-shortcut.v1",
+    "lingerx.html-artifact-viewport.v1:account-a",
   ];
 
   it("lists every registered preference and disables Clear when nothing is stored", async () => {
@@ -782,6 +783,7 @@ describe("Browser preferences", () => {
       "Sidebar view mode and visible sections",
       "Remembered thinking depth per Agent and model",
       "Last-viewed artifact versions",
+      "HTML preview viewport presets",
     ]);
     expect(
       within(section).getByRole("button", { name: "Clear" }),

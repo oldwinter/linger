@@ -319,8 +319,12 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   zoneInspectorMembersTitle: "Dynamic members ({count})",
   zoneInspectorAddMemberLabel: "Add member to zone",
   zoneInspectorAddMemberAction: "Mount",
+  zoneInspectorMountMemberAria: "Mount {member}",
   zoneInspectorRemoveMemberAction: "Revoke",
-  zoneInspectorInspectContextAction: "Inspect context",
+  zoneInspectorRevokeMemberAria: "Revoke {member}",
+  zoneInspectorInspectMemberContextAria: "Inspect context for {member}",
+  zoneInspectorRemoveDocAria: "Remove document {doc}",
+  zoneInspectorRemoveWikiPageAria: "Remove Wiki page {key}",
   zoneInspectorNoMembers:
     "Drag a Room or Agent into this zone, or add one below.",
   zoneInspectorNoMembersEveryday:
@@ -329,7 +333,7 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   zoneInspectorArchivedLoading: "Loading archived zones…",
   zoneInspectorArchivedEmpty: "No archived zones.",
   zoneInspectorArchivedSlots: "0 mounted slots",
-  zoneInspectorDeletePermanent: "Delete permanently",
+  zoneInspectorDeleteArchivedAria: "Delete zone {zone} permanently",
   zonePauseConfirmTitle: "Pause this project zone?",
   zonePauseConfirmDescription:
     "Only your account's handoff wires and automations inside this zone will pause. Any tasks already running continue untouched, and teammates are unaffected.",

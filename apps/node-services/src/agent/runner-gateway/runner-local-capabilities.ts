@@ -38,12 +38,14 @@ import {
   FIRST_BYOK_ENDPOINT_COMPUTER_VERSION,
   FIRST_SELF_HOSTED_COMPUTER_VERSION,
   FIRST_DOWNLOAD_SOURCE_COMPUTER_VERSION,
+  FIRST_DSH_LOCAL_SKILLS_COMPUTER_VERSION,
   FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION,
   FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION,
   FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
   FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION,
   isCliToolsControlAction,
   isDshExtensionsControlAction,
+  isSupportedLocalRuntimeType,
   FIRST_MODEL_SOURCE_COMPUTER_VERSION,
   FIRST_RUNTIME_SETUP_COMPUTER_VERSION,
   FIRST_SYSTEM_TELEMETRY_COMPUTER_VERSION,
@@ -881,24 +883,16 @@ export class RunnerLocalCapabilities {
   async scanLocalSkills(
     command: LocalSkillScanCommand,
   ): Promise<LocalSkillScanResult> {
+    command.signal?.throwIfAborted();
+    if (!isSupportedLocalRuntimeType(command.runtimeType)) {
+      throw new LocalSkillOperationError(
+        "LOCAL_SKILL_COMMAND_INVALID",
+        "Local Skill Runtime type is invalid",
+        false,
+      );
+    }
     const connection = this.#requireOwnerConnection(command);
-    if (!connection.hello.runtimes.includes(command.runtimeType)) {
-      throw new LocalComputerCapabilityError(
-        `Local Computer does not support Runtime "${command.runtimeType}"`,
-      );
-    }
-    if (
-      command.runtimeType !== "codex" &&
-      command.runtimeType !== "claude" &&
-      !isComputerVersionAtLeast(
-        connection.hello.daemon_version,
-        FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION,
-      )
-    ) {
-      throw new LocalComputerCapabilityError(
-        `Upgrade Local Computer to scan "${command.runtimeType}" Skills`,
-      );
-    }
+    this.#assertLocalSkillScanSupported(connection, command.runtimeType);
     const envelope = parseAgentToDaemonEnvelope({
       type: "execute",
       kind: "skills_scan",
@@ -967,22 +961,15 @@ export class RunnerLocalCapabilities {
     command: LocalSkillPackageCommand,
   ): Promise<LocalSkillPackageArchive> {
     command.signal?.throwIfAborted();
+    if (!isSupportedLocalRuntimeType(command.runtimeType)) {
+      throw new LocalSkillOperationError(
+        "LOCAL_SKILL_COMMAND_INVALID",
+        "Local Skill Runtime type is invalid",
+        false,
+      );
+    }
     const connection = this.#requireOwnerConnection(command);
-    if (!connection.hello.runtimes.includes(command.runtimeType)) {
-      throw new LocalComputerCapabilityError(
-        `Local Computer does not support Runtime "${command.runtimeType}"`,
-      );
-    }
-    if (
-      !isComputerVersionAtLeast(
-        connection.hello.daemon_version,
-        FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION,
-      )
-    ) {
-      throw new LocalComputerCapabilityError(
-        "Upgrade Local Computer to import local Skills",
-      );
-    }
+    this.#assertLocalSkillPackageSupported(connection, command.runtimeType);
     const envelope = parseAgentToDaemonEnvelope({
       type: "execute",
       kind: "skills_package",
@@ -1222,6 +1209,74 @@ export class RunnerLocalCapabilities {
       throw new LocalComputerNotFoundError();
     }
     return connection;
+  }
+
+  /**
+   * The Daemon scans local Skill directories directly on disk without requiring
+   * the target Runtime to be live in `hello.runtimes`, so capability gating
+   * depends only on whether the Daemon release decodes that Runtime.
+   */
+  #assertLocalSkillScanSupported(
+    connection: ConnectedRunner,
+    runtimeType: LocalSkillScanCommand["runtimeType"],
+  ): void {
+    if (runtimeType === "codex" || runtimeType === "claude") {
+      return;
+    }
+    if (runtimeType === "dsh") {
+      if (
+        !isComputerVersionAtLeast(
+          connection.hello.daemon_version,
+          FIRST_DSH_LOCAL_SKILLS_COMPUTER_VERSION,
+        )
+      ) {
+        throw new LocalComputerCapabilityError(
+          'Upgrade Local Computer to scan "dsh" Skills',
+        );
+      }
+      return;
+    }
+    if (
+      !isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION,
+      )
+    ) {
+      throw new LocalComputerCapabilityError(
+        `Upgrade Local Computer to scan "${runtimeType}" Skills`,
+      );
+    }
+  }
+
+  /**
+   * Packaging a local Skill reads only the Runtime's whitelisted disk roots, so
+   * dispatch is gated on Daemon protocol support rather than `hello.runtimes`.
+   */
+  #assertLocalSkillPackageSupported(
+    connection: ConnectedRunner,
+    runtimeType: LocalSkillPackageCommand["runtimeType"],
+  ): void {
+    if (
+      !isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION,
+      )
+    ) {
+      throw new LocalComputerCapabilityError(
+        "Upgrade Local Computer to import local Skills",
+      );
+    }
+    if (
+      runtimeType === "dsh" &&
+      !isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_DSH_LOCAL_SKILLS_COMPUTER_VERSION,
+      )
+    ) {
+      throw new LocalComputerCapabilityError(
+        'Upgrade Local Computer to import "dsh" Skills',
+      );
+    }
   }
 
   #receiveCommand<

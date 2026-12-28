@@ -1670,7 +1670,37 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
         };
       }
       if (event.status === "working") {
-        return { type: event.type, status: event.status };
+        const mcpDiagnosis =
+          "mcp_diagnosis" in event && event.mcp_diagnosis !== undefined
+            ? {
+                status: event.mcp_diagnosis.status,
+                ...(event.mcp_diagnosis.servers === undefined
+                  ? {}
+                  : {
+                      servers: event.mcp_diagnosis.servers.map((server) => ({
+                        serverId: server.server_id,
+                        displayName: server.display_name,
+                        reason: server.reason,
+                        ...(server.detail === undefined
+                          ? {}
+                          : { detail: server.detail }),
+                        retryable: server.retryable,
+                      })),
+                    }),
+                retryable: event.mcp_diagnosis.retryable,
+                ...(event.mcp_diagnosis.settings_route === undefined
+                  ? {}
+                  : { settingsRoute: event.mcp_diagnosis.settings_route }),
+                ...(event.mcp_diagnosis.agent_actor_id === undefined
+                  ? {}
+                  : { agentActorId: event.mcp_diagnosis.agent_actor_id }),
+              }
+            : undefined;
+        return {
+          type: event.type,
+          status: event.status,
+          ...(mcpDiagnosis === undefined ? {} : { mcpDiagnosis }),
+        };
       }
       return {
         type: event.type,

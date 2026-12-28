@@ -1,0 +1,683 @@
+//go:build windows
+
+package privatefs
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
+)
+
+func createWindowsTestJunction(t *testing.T, linkPath, targetPath string) {
+	t.Helper()
+	if err := os.Mkdir(linkPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	name, err := windows.UTF16PtrFromString(linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := windows.CreateFile(
+		name,
+		windows.GENERIC_WRITE,
+		0,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := winio.EncodeReparsePoint(&winio.ReparsePoint{Target: targetPath, IsMountPoint: true})
+	var returned uint32
+	err = windows.DeviceIoControl(handle, windows.FSCTL_SET_REPARSE_POINT, &data[0], uint32(len(data)), nil, 0, &returned, nil)
+	_ = windows.CloseHandle(handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReplaceFileRetriesTransientSharingErrors(t *testing.T) {
+	origRename := renameFile
+	origDelays := replaceRetryDelay
+	t.Cleanup(func() {
+		renameFile = origRename
+		replaceRetryDelay = origDelays
+	})
+	replaceRetryDelay = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+
+	attempts := 0
+	renameFile = func(_, _ string) error {
+		attempts++
+		switch attempts {
+		case 1:
+			return &os.LinkError{Op: "rename", Err: windows.ERROR_SHARING_VIOLATION}
+		case 2:
+			return &os.LinkError{Op: "rename", Err: windows.ERROR_ACCESS_DENIED}
+		default:
+			return nil
+		}
+	}
+	if err := ReplaceFile("a.tmp", "a.json"); err != nil {
+		t.Fatalf("ReplaceFile failed after transient sharing errors: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+
+	attempts = 0
+	renameFile = func(_, _ string) error {
+		attempts++
+		return &os.LinkError{Op: "rename", Err: windows.ERROR_FILE_NOT_FOUND}
+	}
+	if err := ReplaceFile("a.tmp", "a.json"); !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || attempts != 1 {
+		t.Fatalf("non-retryable error: err=%v attempts=%d, want ERROR_FILE_NOT_FOUND in 1 attempt", err, attempts)
+	}
+}
+
+func TestWindowsReplaceFileRejectsUnsafePaths(t *testing.T) {
+	root := t.TempDir()
+	validSrc := filepath.Join(root, "valid.tmp")
+	validDst := filepath.Join(root, "valid.json")
+	if err := WriteFile(validSrc, []byte("new"), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFile(validDst, []byte("old"), true); err != nil {
+		t.Fatal(err)
+	}
+
+	origSetInfo := setFileRenameInfoEx
+	origFallback := fallbackRenameFile
+	t.Cleanup(func() {
+		setFileRenameInfoEx = origSetInfo
+		fallbackRenameFile = origFallback
+	})
+	setFileRenameInfoEx = func(_ windows.Handle, _ uint32, _ *byte, _ uint32) error {
+		t.Fatal("setFileRenameInfoEx must not be called for unsafe path")
+		return nil
+	}
+	fallbackRenameFile = func(_, _ string) error {
+		t.Fatal("fallbackRenameFile must not be called for unsafe path")
+		return nil
+	}
+
+	unsafePaths := []struct {
+		name string
+		path string
+	}{
+		{"extended_unc", `\\?\UNC\server\share\secret.json`},
+		{"unc_backslash", `\\server\share\secret.json`},
+		{"unc_forward_slash", `//server/share/secret.json`},
+		{"extended_local_bypass", `\\?\` + validDst},
+		{"extended_traversal", `\\?\` + filepath.Join(root, "sub") + `\..\valid.json`},
+		{"backslash_traversal", filepath.Join(root, "sub") + `\..\valid.json`},
+		{"forward_slash_traversal", filepath.Join(root, "sub") + `/../valid.json`},
+		{"relative_traversal", `..\escape.json`},
+		{"drive_relative_traversal", `C:..\evil.txt`},
+		{"drive_relative_forward_traversal", `C:../evil.txt`},
+		{"ads_named_stream", validDst + ":hidden"},
+		{"ads_data_stream", validDst + "::$DATA"},
+		{"empty", ""},
+	}
+	for _, tc := range unsafePaths {
+		t.Run("dst_"+tc.name, func(t *testing.T) {
+			if err := ReplaceFile(validSrc, tc.path); err == nil {
+				t.Fatalf("ReplaceFile accepted unsafe destination %q", tc.path)
+			}
+			if err := ReplaceFileContext(context.Background(), validSrc, tc.path); err == nil {
+				t.Fatalf("ReplaceFileContext accepted unsafe destination %q", tc.path)
+			}
+		})
+		t.Run("src_"+tc.name, func(t *testing.T) {
+			if err := ReplaceFile(tc.path, validDst); err == nil {
+				t.Fatalf("ReplaceFile accepted unsafe source %q", tc.path)
+			}
+			if err := ReplaceFileContext(context.Background(), tc.path, validDst); err == nil {
+				t.Fatalf("ReplaceFileContext accepted unsafe source %q", tc.path)
+			}
+		})
+	}
+	if got, err := ReadFile(validDst, 0); err != nil || string(got) != "old" {
+		t.Fatalf("validDst mutated after rejected calls: got=%q err=%v", got, err)
+	}
+}
+
+func TestWindowsReplaceFileRejectsJunctionAncestorsAndReparseSource(t *testing.T) {
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	otherDir := filepath.Join(root, "other")
+	if err := EnsureDir(realDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDir(otherDir); err != nil {
+		t.Fatal(err)
+	}
+	realSrc := filepath.Join(realDir, "src.tmp")
+	realDst := filepath.Join(realDir, "dst.json")
+	if err := WriteFile(realSrc, []byte("from-real"), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFile(realDst, []byte("orig"), true); err != nil {
+		t.Fatal(err)
+	}
+
+	junctionDir := filepath.Join(root, "junction-dir")
+	createWindowsTestJunction(t, junctionDir, realDir)
+
+	// 1. Junction ancestor on destination is rejected by pinParents.
+	otherSrc := filepath.Join(otherDir, "other.tmp")
+	if err := WriteFile(otherSrc, []byte("from-other"), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplaceFile(otherSrc, filepath.Join(junctionDir, "dst.json")); err == nil {
+		t.Fatal("ReplaceFile accepted junction ancestor on destination")
+	}
+
+	// 2. Junction ancestor on source (cross-directory) is rejected by pinParents.
+	otherDst := filepath.Join(otherDir, "other.json")
+	if err := WriteFile(otherDst, []byte("other-orig"), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplaceFile(filepath.Join(junctionDir, "src.tmp"), otherDst); err == nil {
+		t.Fatal("ReplaceFile accepted junction ancestor on source")
+	}
+
+	// 3. Reparse-point source itself is rejected fail-closed after opening with
+	// FILE_FLAG_OPEN_REPARSE_POINT.
+	reparseSrc := filepath.Join(root, "reparse-src")
+	createWindowsTestJunction(t, reparseSrc, otherDir)
+	if err := ReplaceFile(reparseSrc, otherDst); err == nil {
+		t.Fatal("ReplaceFile accepted reparse-point source")
+	}
+	if got, err := ReadFile(otherDst, 0); err != nil || string(got) != "other-orig" {
+		t.Fatalf("otherDst mutated after reparse rejections: got=%q err=%v", got, err)
+	}
+
+	// 4. Legitimate cross-directory local replace succeeds and releases both
+	// source and destination pinned ancestor handles cleanly.
+	if err := ReplaceFile(otherSrc, realDst); err != nil {
+		t.Fatalf("legitimate cross-directory ReplaceFile failed: %v", err)
+	}
+	if got, err := ReadFile(realDst, 0); err != nil || string(got) != "from-other" {
+		t.Fatalf("ReadFile after cross-dir replace = (%q, %v), want (\"from-other\", nil)", got, err)
+	}
+	if err := os.Rename(otherDir, otherDir+".moved"); err != nil {
+		t.Fatalf("source parent handle leaked after cross-dir replace: %v", err)
+	}
+	if err := os.Rename(realDir, realDir+".moved"); err != nil {
+		t.Fatalf("destination parent handle leaked after cross-dir replace: %v", err)
+	}
+}
+
+func TestWindowsPrivateOpenReadAllowsConcurrentAtomicReplaceAndPreservesSnapshot(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "secret.json")
+	if err := WriteFile(path, []byte("first"), true); err != nil {
+		t.Fatal(err)
+	}
+	file, err := OpenRead(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	// Holding an OpenRead handle must not block WriteFile atomic replacement.
+	if err := WriteFile(path, []byte("second"), false); err != nil {
+		t.Fatalf("WriteFile while OpenRead handle is held: %v", err)
+	}
+
+	// Direct ReplaceFileContext must also succeed while the same handle is held.
+	staged := filepath.Join(root, ".secret.json.staged.tmp")
+	if err := WriteFile(staged, []byte("third"), true); err != nil {
+		t.Fatalf("stage WriteFile: %v", err)
+	}
+	if err := ReplaceFileContext(context.Background(), staged, path); err != nil {
+		t.Fatalf("ReplaceFileContext while OpenRead handle is held: %v", err)
+	}
+
+	// The replaced handle is now unlinked (NumberOfLinks == 0), so CheckFile
+	// reports fs.ErrNotExist while the handle itself still reads the full old snapshot.
+	if err := CheckFile(file, "file", true); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("CheckFile(unlinked handle) = %v, want fs.ErrNotExist", err)
+	}
+	oldBytes, err := io.ReadAll(file)
+	if err != nil {
+		t.Fatalf("read held old handle: %v", err)
+	}
+	if string(oldBytes) != "first" {
+		t.Fatalf("held old handle returned %q, want %q", string(oldBytes), "first")
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("close held handle: %v", err)
+	}
+
+	newBytes, err := ReadFile(path, 0)
+	if err != nil {
+		t.Fatalf("ReadFile after replacement: %v", err)
+	}
+	if string(newBytes) != "third" {
+		t.Fatalf("ReadFile after replacement = %q, want %q", string(newBytes), "third")
+	}
+	if err := CheckPath(path, "file", true); err != nil {
+		t.Fatalf("CheckPath after replacement: %v", err)
+	}
+}
+
+func TestWindowsPinParentsBlocksAncestorRenameAndDelete(t *testing.T) {
+	root := t.TempDir()
+	outer := filepath.Join(root, "outer")
+	inner := filepath.Join(outer, "inner")
+	secret := filepath.Join(inner, "secret.json")
+	if err := WriteFile(secret, []byte("secret"), true); err != nil {
+		t.Fatal(err)
+	}
+
+	release, err := pinParents(secret)
+	if err != nil {
+		t.Fatalf("pinParents(%s): %v", secret, err)
+	}
+	if err := os.Rename(inner, inner+".moved"); err == nil {
+		release()
+		t.Fatal("pinned parent directory was renamed")
+	}
+	if err := os.Rename(outer, outer+".moved"); err == nil {
+		release()
+		t.Fatal("pinned grandparent directory was renamed")
+	}
+	release()
+
+	emptyDir := filepath.Join(root, "empty-pinned")
+	if err := EnsureDir(emptyDir); err != nil {
+		t.Fatal(err)
+	}
+	releaseEmpty, err := pinParents(filepath.Join(emptyDir, "leaf.json"))
+	if err != nil {
+		t.Fatalf("pinParents(emptyDir): %v", err)
+	}
+	if err := os.Remove(emptyDir); err == nil {
+		releaseEmpty()
+		t.Fatal("pinned empty parent directory was deleted")
+	}
+	releaseEmpty()
+	if err := os.Remove(emptyDir); err != nil {
+		t.Fatalf("os.Remove after pinParents release: %v", err)
+	}
+
+	dirHandle, err := openHandle(inner, windows.FILE_READ_ATTRIBUTES, windows.OPEN_EXISTING, nil)
+	if err != nil {
+		t.Fatalf("openHandle(dir): %v", err)
+	}
+	if err := os.Rename(inner, inner+".moved"); err == nil {
+		_ = dirHandle.Close()
+		t.Fatal("directory opened with openHandle was renamed")
+	}
+	if err := dirHandle.Close(); err != nil {
+		t.Fatalf("close dirHandle: %v", err)
+	}
+	if err := os.Rename(inner, inner+".moved"); err != nil {
+		t.Fatalf("os.Rename after closing handles failed: %v", err)
+	}
+}
+
+func TestWindowsProtectFileAndStagingHandlesOmitShareDelete(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "credential.json")
+	if err := WriteFile(target, []byte("initial"), true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ProtectFile opens without FILE_SHARE_DELETE so neither os.Rename nor
+	// ReplaceFileContext can swap or unlink the file during DACL mutation.
+	stagedForProtect := filepath.Join(root, ".credential.protect.tmp")
+	if err := WriteFile(stagedForProtect, []byte("swap-during-protect"), true); err != nil {
+		t.Fatal(err)
+	}
+	origProtectOpen := openProtectHandle
+	t.Cleanup(func() { openProtectHandle = origProtectOpen })
+	protectChecked := false
+	openProtectHandle = func(path string, access, disposition uint32, sa *windows.SecurityAttributes) (*os.File, error) {
+		f, err := origProtectOpen(path, access, disposition, sa)
+		if err != nil {
+			return nil, err
+		}
+		protectChecked = true
+		if renameErr := os.Rename(path, path+".hijacked"); renameErr == nil {
+			_ = f.Close()
+			t.Fatalf("ProtectFile handle allowed concurrent os.Rename on %s", path)
+		}
+		if replaceErr := replaceFilePOSIX(stagedForProtect, path); replaceErr == nil {
+			_ = f.Close()
+			t.Fatalf("ProtectFile handle allowed concurrent POSIX replace on %s", path)
+		}
+		return f, nil
+	}
+	if err := ProtectFile(target); err != nil {
+		t.Fatalf("ProtectFile(%s): %v", target, err)
+	}
+	if !protectChecked {
+		t.Fatal("ProtectFile did not invoke openProtectHandle")
+	}
+	_ = os.Remove(stagedForProtect)
+
+	// 2. Exclusive staging temp handles opened by openWrite omit FILE_SHARE_DELETE.
+	stagingTmp := filepath.Join(root, ".staging.exclusive.tmp")
+	stagedFile, err := openWrite(stagingTmp, true)
+	if err != nil {
+		t.Fatalf("openWrite(exclusive): %v", err)
+	}
+	if _, err := stagedFile.Write([]byte("published")); err != nil {
+		_ = stagedFile.Close()
+		t.Fatalf("write stagedFile: %v", err)
+	}
+	if err := os.Rename(stagingTmp, stagingTmp+".hijacked"); err == nil {
+		_ = stagedFile.Close()
+		t.Fatal("exclusive openWrite staging handle allowed concurrent os.Rename")
+	}
+	if err := os.Remove(stagingTmp); err == nil {
+		_ = stagedFile.Close()
+		t.Fatal("exclusive openWrite staging handle allowed concurrent os.Remove")
+	}
+	if err := stagedFile.Close(); err != nil {
+		t.Fatalf("close stagedFile: %v", err)
+	}
+
+	// 3. replaceFilePOSIX opens the staging source without FILE_SHARE_DELETE so
+	// no concurrent actor can unlink or swap the staging source before rename,
+	// while the rename itself still succeeds over an open OpenRead handle.
+	reader, err := OpenRead(target, true)
+	if err != nil {
+		t.Fatalf("OpenRead(%s): %v", target, err)
+	}
+	defer reader.Close()
+
+	origSetInfo := setFileRenameInfoEx
+	t.Cleanup(func() { setFileRenameInfoEx = origSetInfo })
+	sourcePinnedChecked := false
+	setFileRenameInfoEx = func(handle windows.Handle, class uint32, buf *byte, bufLen uint32) error {
+		sourcePinnedChecked = true
+		if renameErr := os.Rename(stagingTmp, stagingTmp+".hijacked"); renameErr == nil {
+			t.Fatalf("replaceFilePOSIX source handle allowed concurrent os.Rename on %s", stagingTmp)
+		}
+		if removeErr := os.Remove(stagingTmp); removeErr == nil {
+			t.Fatalf("replaceFilePOSIX source handle allowed concurrent os.Remove on %s", stagingTmp)
+		}
+		return origSetInfo(handle, class, buf, bufLen)
+	}
+	if err := ReplaceFileContext(context.Background(), stagingTmp, target); err != nil {
+		t.Fatalf("ReplaceFileContext while OpenRead held: %v", err)
+	}
+	if !sourcePinnedChecked {
+		t.Fatal("replaceFilePOSIX did not invoke setFileRenameInfoEx")
+	}
+
+	oldData, err := io.ReadAll(reader)
+	if err != nil || string(oldData) != "initial" {
+		t.Fatalf("held OpenRead returned (%q, %v), want (\"initial\", nil)", string(oldData), err)
+	}
+	newData, err := ReadFile(target, 0)
+	if err != nil || string(newData) != "published" {
+		t.Fatalf("ReadFile after replace returned (%q, %v), want (\"published\", nil)", string(newData), err)
+	}
+}
+
+func TestWindowsFileRenameInfoExLayoutAndFallback(t *testing.T) {
+	ptrSize := unsafe.Sizeof(uintptr(0))
+	if got := unsafe.Offsetof(fileRenameInfo{}.Flags); got != 0 {
+		t.Fatalf("offsetof(Flags) = %d, want 0", got)
+	}
+	if got := unsafe.Offsetof(fileRenameInfo{}.RootDirectory); got != ptrSize {
+		t.Fatalf("offsetof(RootDirectory) = %d, want %d", got, ptrSize)
+	}
+	if got := unsafe.Offsetof(fileRenameInfo{}.FileNameLength); got != 2*ptrSize {
+		t.Fatalf("offsetof(FileNameLength) = %d, want %d", got, 2*ptrSize)
+	}
+	if got := unsafe.Offsetof(fileRenameInfo{}.FileName); got != 2*ptrSize+4 {
+		t.Fatalf("offsetof(FileName) = %d, want %d", got, 2*ptrSize+4)
+	}
+	wantStructSize := uintptr(24)
+	if ptrSize == 4 {
+		wantStructSize = 16
+	}
+	if got := unsafe.Sizeof(fileRenameInfo{}); got != wantStructSize {
+		t.Fatalf("sizeof(fileRenameInfo) = %d, want %d", got, wantStructSize)
+	}
+
+	longDst := `\\?\C:\` + strings.Repeat("segment\\", 35) + "cua-blocked-apps.json"
+	for _, dst := range []string{`C:\state\cua-blocked-apps.json`, longDst} {
+		const flags = windows.FILE_RENAME_REPLACE_IF_EXISTS | windows.FILE_RENAME_POSIX_SEMANTICS
+		words, bufLen, err := buildFileRenameInfoEx(dst, flags)
+		if err != nil {
+			t.Fatalf("buildFileRenameInfoEx(%q): %v", dst, err)
+		}
+		wantUTF16, err := windows.UTF16FromString(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := (*fileRenameInfo)(unsafe.Pointer(&words[0]))
+		if info.Flags != flags || info.RootDirectory != 0 {
+			t.Fatalf("header = (Flags:%#x RootDirectory:%#x), want (%#x, 0)", info.Flags, info.RootDirectory, flags)
+		}
+		wantNameBytes := uint32((len(wantUTF16) - 1) * 2)
+		if info.FileNameLength != wantNameBytes {
+			t.Fatalf("FileNameLength = %d, want %d", info.FileNameLength, wantNameBytes)
+		}
+		if int(bufLen) < int(unsafe.Sizeof(fileRenameInfo{}))+int(wantNameBytes) ||
+			int(bufLen) < int(unsafe.Offsetof(fileRenameInfo{}.FileName))+len(wantUTF16)*2 ||
+			len(words)*int(ptrSize) < int(bufLen) {
+			t.Fatalf("bufLen=%d invalid for FileNameLength=%d backing=%d", bufLen, wantNameBytes, len(words)*int(ptrSize))
+		}
+		gotUTF16 := unsafe.Slice(&info.FileName[0], len(wantUTF16))
+		for i := range wantUTF16 {
+			if gotUTF16[i] != wantUTF16[i] {
+				t.Fatalf("FileName[%d] = %#x, want %#x", i, gotUTF16[i], wantUTF16[i])
+			}
+		}
+	}
+
+	origSetInfo := setFileRenameInfoEx
+	origFallback := fallbackRenameFile
+	t.Cleanup(func() {
+		setFileRenameInfoEx = origSetInfo
+		fallbackRenameFile = origFallback
+	})
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"ERROR_NOT_SUPPORTED", windows.ERROR_NOT_SUPPORTED},
+		{"ERROR_INVALID_PARAMETER", windows.ERROR_INVALID_PARAMETER},
+		{"ERROR_INVALID_FUNCTION", windows.ERROR_INVALID_FUNCTION},
+	} {
+		t.Run("fallback_on_"+tc.name, func(t *testing.T) {
+			parent := filepath.Join(t.TempDir(), "pinned-parent")
+			src := filepath.Join(parent, "src.tmp")
+			dst := filepath.Join(parent, "dst.json")
+			if err := WriteFile(src, []byte("new"), true); err != nil {
+				t.Fatal(err)
+			}
+			if err := WriteFile(dst, []byte("old"), true); err != nil {
+				t.Fatal(err)
+			}
+
+			fallbackCalled := 0
+			setFileRenameInfoEx = func(_ windows.Handle, class uint32, _ *byte, _ uint32) error {
+				if class != windows.FileRenameInfoEx {
+					t.Fatalf("class = %d, want FileRenameInfoEx (%d)", class, windows.FileRenameInfoEx)
+				}
+				return tc.err
+			}
+			fallbackRenameFile = func(oldPath, newPath string) error {
+				fallbackCalled++
+				if renameErr := os.Rename(parent, parent+".hijacked"); renameErr == nil {
+					t.Fatal("parent directory was not pinned during MoveFileEx fallback")
+				}
+				return origFallback(oldPath, newPath)
+			}
+			if err := replaceFilePOSIX(src, dst); err != nil {
+				t.Fatalf("replaceFilePOSIX fallback failed: %v", err)
+			}
+			if fallbackCalled != 1 {
+				t.Fatalf("fallbackCalled = %d, want 1", fallbackCalled)
+			}
+			got, err := ReadFile(dst, 0)
+			if err != nil || string(got) != "new" {
+				t.Fatalf("post-fallback ReadFile = (%q, %v), want (\"new\", nil)", got, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"ERROR_ACCESS_DENIED", windows.ERROR_ACCESS_DENIED},
+		{"ERROR_SHARING_VIOLATION", windows.ERROR_SHARING_VIOLATION},
+		{"ERROR_FILE_NOT_FOUND", windows.ERROR_FILE_NOT_FOUND},
+	} {
+		t.Run("no_fallback_on_"+tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src := filepath.Join(dir, "src.tmp")
+			dst := filepath.Join(dir, "dst.json")
+			if err := WriteFile(src, []byte("new"), true); err != nil {
+				t.Fatal(err)
+			}
+
+			fallbackCalled := 0
+			setFileRenameInfoEx = func(_ windows.Handle, _ uint32, _ *byte, _ uint32) error {
+				return tc.err
+			}
+			fallbackRenameFile = func(_, _ string) error {
+				fallbackCalled++
+				return nil
+			}
+			err := replaceFilePOSIX(src, dst)
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("replaceFilePOSIX err = %v, want %v", err, tc.err)
+			}
+			if fallbackCalled != 0 {
+				t.Fatalf("fallback unexpectedly called %d times for %v", fallbackCalled, tc.err)
+			}
+		})
+	}
+}
+
+func TestWindowsConcurrentOpenReadAndWriteFileAtomicStress(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	path := filepath.Join(dir, "cua-blocked-apps.json")
+	if err := WriteFile(path, []byte("payload-init"), true); err != nil {
+		t.Fatalf("seed WriteFile: %v", err)
+	}
+
+	const (
+		readerCount    = 4
+		writerCount    = 4
+		writesPerGroup = 30
+	)
+	validPayloads := make(map[string]struct{}, 1+writerCount*writesPerGroup)
+	validPayloads["payload-init"] = struct{}{}
+	for w := 0; w < writerCount; w++ {
+		for i := 0; i < writesPerGroup; i++ {
+			validPayloads[fmt.Sprintf("payload-%d-%d", w, i)] = struct{}{}
+		}
+	}
+	stopReaders := make(chan struct{})
+	errCh := make(chan error, readerCount+writerCount)
+	var (
+		writersWG sync.WaitGroup
+		readersWG sync.WaitGroup
+	)
+
+	for r := 0; r < readerCount; r++ {
+		readersWG.Add(1)
+		go func(id int) {
+			defer readersWG.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				switch i % 3 {
+				case 0:
+					data, err := ReadFile(path, 4096)
+					if err != nil {
+						errCh <- fmt.Errorf("reader-%d ReadFile failed: %w", id, err)
+						return
+					}
+					if _, ok := validPayloads[string(data)]; !ok {
+						errCh <- fmt.Errorf("reader-%d saw unexpected payload %q", id, string(data))
+						return
+					}
+				case 1:
+					f, err := OpenRead(path, true)
+					if err != nil {
+						errCh <- fmt.Errorf("reader-%d OpenRead failed: %w", id, err)
+						return
+					}
+					data, readErr := io.ReadAll(f)
+					_ = f.Close()
+					if readErr != nil {
+						errCh <- fmt.Errorf("reader-%d io.ReadAll failed: %w", id, readErr)
+						return
+					}
+					if _, ok := validPayloads[string(data)]; !ok {
+						errCh <- fmt.Errorf("reader-%d OpenRead saw unexpected payload %q", id, string(data))
+						return
+					}
+				default:
+					if err := CheckPath(path, "file", true); err != nil {
+						errCh <- fmt.Errorf("reader-%d CheckPath failed: %w", id, err)
+						return
+					}
+				}
+			}
+		}(r)
+	}
+
+	for w := 0; w < writerCount; w++ {
+		writersWG.Add(1)
+		go func(worker int) {
+			defer writersWG.Done()
+			for i := 0; i < writesPerGroup; i++ {
+				payload := []byte(fmt.Sprintf("payload-%d-%d", worker, i))
+				if err := WriteFile(path, payload, false); err != nil {
+					errCh <- fmt.Errorf("writer-%d iter=%d WriteFile failed: %w", worker, i, err)
+					return
+				}
+			}
+		}(w)
+	}
+
+	writersWG.Wait()
+	close(stopReaders)
+	readersWG.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if err := CheckPath(path, "file", true); err != nil {
+		t.Fatalf("final CheckPath: %v", err)
+	}
+	finalData, err := ReadFile(path, 4096)
+	if err != nil {
+		t.Fatalf("final ReadFile failed: %v", err)
+	}
+	if _, ok := validPayloads[string(finalData)]; !ok || string(finalData) == "payload-init" {
+		t.Fatalf("final ReadFile = %q, want one of the written payloads", string(finalData))
+	}
+}

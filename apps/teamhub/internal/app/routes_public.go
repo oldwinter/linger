@@ -257,7 +257,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPut, "/v0/tenants/:tenantId/agents/:agentId/skill-bindings/:skillId", nil, session, a.putAgentSkillBinding),
 		route(http.MethodGet, "/v0/tenants/:tenantId/agents/:agentId/skill-bindings/:skillId/rehearsals", nil, session, a.listSkillRehearsalSources),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/skill-bindings/:skillId/rehearsals", nil, session, a.rehearseAgentSkill),
-		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/skill-packages", httpapi.UploadAgentSkillPackageParams{}, session, a.uploadAgentSkillPackage),
+		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/skill-packages", httpapi.UploadAgentSkillPackageParams{}, a.forbidAgentCredentialOnHumanRoute(), session, a.uploadAgentSkillPackage),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/export-package", nil, session, a.exportTenantAgentPackage),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agent-packages/export-bundle", nil, session, a.exportTenantAgentBundle),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/import-package", httpapi.ImportTenantAgentPackageParams{}, session, a.importTenantAgentPackage),

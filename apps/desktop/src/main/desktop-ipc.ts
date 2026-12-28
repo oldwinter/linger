@@ -169,6 +169,7 @@ import {
   installDesktopUpdate,
   mergeDesktopUpdateState,
   openDesktopUpdateDownloadPage,
+  resetPendingDesktopUpdates,
   shellUpdateView,
 } from "./update-state.js";
 import type { UpdaterModule } from "./updater.js";
@@ -1015,8 +1016,18 @@ export class DesktopIpcModule implements Module {
       return true;
     };
 
-    const computeMergedUpdateState = (localMode: boolean): DesktopUpdateState =>
-      mergeDesktopUpdateState({
+    let stopped = false;
+    let pushUpdateSeq = 0;
+    let sourceChangeSeq = 0;
+    let updateCheckSeq = 0;
+    let sourceRecheckFailure:
+      | Extract<DesktopUpdateState, { kind: "failed" }>
+      | undefined;
+
+    const computeMergedUpdateState = (
+      localMode: boolean,
+    ): DesktopUpdateState => {
+      const merged = mergeDesktopUpdateState({
         shellState: shellUpdateView(
           updater.state(),
           updater.downloadProgress?.(),
@@ -1028,6 +1039,52 @@ export class DesktopIpcModule implements Module {
           : undefined,
         hasCustomV2Feed: Boolean(configuredUpdateFeedUrl(ctx.config.get())),
       });
+      if (
+        sourceRecheckFailure &&
+        (merged.kind === "idle" || merged.kind === "checking")
+      ) {
+        return sourceRecheckFailure;
+      }
+      return merged;
+    };
+
+    const triggerSourceChangeRecheck = (
+      seq: number,
+      checkSeq: number,
+      localMode: boolean,
+    ): void => {
+      const isCurrent = (): boolean =>
+        !stopped && seq === sourceChangeSeq && checkSeq === updateCheckSeq;
+      if (!isCurrent()) return;
+      const runRecheck = async (): Promise<void> => {
+        if (localMode && orchestrator?.waitForPureLocalmodelsApply) {
+          await orchestrator.waitForPureLocalmodelsApply();
+          if (!isCurrent()) return;
+        }
+        await checkDesktopUpdates({
+          updater,
+          ...(localMode ? { bundleUpdater } : {}),
+          shouldContinue: isCurrent,
+        });
+      };
+      void runRecheck().catch((error) => {
+        if (!isCurrent()) return;
+        const sanitized = sanitizeErrorForRenderer(error);
+        ctx.log.warn("ipc.update_source_recheck_failed", {
+          error: sanitized,
+        });
+        const current = computeMergedUpdateState(localMode);
+        if (current.kind !== "idle" && current.kind !== "checking") return;
+        const failure: Extract<DesktopUpdateState, { kind: "failed" }> = {
+          kind: "failed",
+          phase: "check",
+          error: sanitized,
+        };
+        sourceRecheckFailure = failure;
+        pushUpdateSeq += 1;
+        sendToWindow(IPC.updateStateEvent, failure);
+      });
+    };
 
     const mergedUpdateState = async (): Promise<DesktopUpdateState> => {
       if (!orchestrator && !bundleUpdater) {
@@ -1239,9 +1296,39 @@ export class DesktopIpcModule implements Module {
       },
     );
 
+    const hasEffectiveUpdateInstall = (localMode: boolean): boolean => {
+      const shellKind = updater.state().kind;
+      if (
+        shellKind === "available" ||
+        shellKind === "ready" ||
+        shellKind === "waiting"
+      ) {
+        return true;
+      }
+      if (localMode) {
+        const orchKind = orchestrator?.state().kind;
+        if (orchKind === "ready" || orchKind === "waiting") {
+          return true;
+        }
+        if (
+          shellKind !== "checking" &&
+          shellKind !== "downloading" &&
+          shellKind !== "failed" &&
+          bundleUpdater?.state().kind === "shell-required"
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     handle(IPC.updateState, () => mergedUpdateState());
     handle(IPC.updateInstall, async () => {
       const localMode = Boolean(await resolveLocalMode());
+      if (hasEffectiveUpdateInstall(localMode)) {
+        updateCheckSeq += 1;
+        sourceRecheckFailure = undefined;
+      }
       await installDesktopUpdate({
         updater,
         ...(localMode ? { orchestrator, bundleUpdater } : {}),
@@ -1250,6 +1337,10 @@ export class DesktopIpcModule implements Module {
     });
     handle(IPC.updateInstallNow, async () => {
       const localMode = Boolean(await resolveLocalMode());
+      if (hasEffectiveUpdateInstall(localMode)) {
+        updateCheckSeq += 1;
+        sourceRecheckFailure = undefined;
+      }
       await installDesktopUpdate({
         updater,
         ...(localMode ? { orchestrator, bundleUpdater } : {}),
@@ -1261,6 +1352,14 @@ export class DesktopIpcModule implements Module {
       cancelWaitingDesktopUpdate({ updater, orchestrator });
     });
     handle(IPC.updateCancelDownload, async () => {
+      const shellKind = updater.state().kind;
+      if (
+        (shellKind === "downloading" || shellKind === "checking") &&
+        typeof updater.cancelDownload === "function"
+      ) {
+        updateCheckSeq += 1;
+        sourceRecheckFailure = undefined;
+      }
       await cancelDownloadingDesktopUpdate({ updater });
     });
     handle(IPC.updateOpenDownloadPage, async () => {
@@ -1271,6 +1370,8 @@ export class DesktopIpcModule implements Module {
       });
     });
     handle(IPC.updateDownload, async () => {
+      updateCheckSeq += 1;
+      sourceRecheckFailure = undefined;
       const shellState = updater.state();
       const shellWantsDownload =
         (shellState.kind === "available" && shellState.downloadPending) ||
@@ -1302,6 +1403,8 @@ export class DesktopIpcModule implements Module {
       });
     });
     handle(IPC.updateCheck, async () => {
+      updateCheckSeq += 1;
+      sourceRecheckFailure = undefined;
       const localMode = Boolean(await resolveLocalMode());
       await checkDesktopUpdates({
         updater,
@@ -1319,18 +1422,19 @@ export class DesktopIpcModule implements Module {
       if (parsed !== previous) {
         ctx.bus.emit("update.channel_changed", parsed);
       }
-      updater.onUpdatePreferencesChanged?.({
-        recheck: true,
-        resetPending: true,
+      const seq = ++sourceChangeSeq;
+      const checkSeq = ++updateCheckSeq;
+      sourceRecheckFailure = undefined;
+      resetPendingDesktopUpdates({
+        updater,
+        bundleUpdater,
+        orchestrator,
+        recheckShell: false,
+        recheckBundle: false,
       });
-      if (await resolveLocalMode()) {
-        if (typeof bundleUpdater?.onPreferencesChanged === "function") {
-          bundleUpdater.onPreferencesChanged({ recheck: true });
-        } else {
-          void bundleUpdater?.check();
-        }
-      }
       this.#optionalPacks?.invalidateManifest();
+      const localMode = Boolean(await resolveLocalMode());
+      triggerSourceChangeRecheck(seq, checkSeq, localMode);
       return versionInfo();
     });
     handle(IPC.updateSetPreferences, async (patch) => {
@@ -1359,22 +1463,43 @@ export class DesktopIpcModule implements Module {
         before.updateChannel !== updated.updateChannel ||
         before.updateFeedUrl !== updated.updateFeedUrl ||
         before.updateMirrorUrl !== updated.updateMirrorUrl;
+      let changeSeq: number | undefined;
+      let changeCheckSeq: number | undefined;
+      if (sourceChanged) {
+        changeSeq = ++sourceChangeSeq;
+        changeCheckSeq = ++updateCheckSeq;
+        sourceRecheckFailure = undefined;
+        resetPendingDesktopUpdates({
+          updater,
+          bundleUpdater,
+          orchestrator,
+          recheckShell: false,
+          recheckBundle: false,
+        });
+        this.#optionalPacks?.invalidateManifest();
+      } else {
+        updater.onUpdatePreferencesChanged?.({
+          recheck: false,
+          resetPending: false,
+        });
+        bundleUpdater?.onPreferencesChanged?.({
+          recheck: false,
+          resetPending: false,
+        });
+      }
       if (parsed.autoInstallUpdatesWhenIdle !== undefined) {
         orchestrator?.onAutoInstallPreferenceChanged?.(
           parsed.autoInstallUpdatesWhenIdle,
         );
         sendToWindow(IPC.settingsEvent, settings());
       }
-      updater.onUpdatePreferencesChanged?.({
-        recheck: sourceChanged,
-        resetPending: sourceChanged,
-      });
-      const localMode = Boolean(await resolveLocalMode());
-      bundleUpdater?.onPreferencesChanged?.({
-        recheck: sourceChanged && localMode,
-      });
-      if (sourceChanged) {
-        this.#optionalPacks?.invalidateManifest();
+      if (
+        sourceChanged &&
+        changeSeq !== undefined &&
+        changeCheckSeq !== undefined
+      ) {
+        const localMode = Boolean(await resolveLocalMode());
+        triggerSourceChangeRecheck(changeSeq, changeCheckSeq, localMode);
       }
       return aboutInfo();
     });
@@ -2001,8 +2126,6 @@ export class DesktopIpcModule implements Module {
         }),
       );
     }
-    let stopped = false;
-    let pushUpdateSeq = 0;
     const push = (): void => {
       sendToWindow(IPC.computerStatusEvent, status());
     };
@@ -2034,6 +2157,10 @@ export class DesktopIpcModule implements Module {
           });
         });
     };
+    const pushUpdateClearingSourceFailure = (): void => {
+      sourceRecheckFailure = undefined;
+      pushUpdate();
+    };
     const pushSettings = (): void => {
       sendToWindow(IPC.settingsEvent, settings());
     };
@@ -2053,7 +2180,7 @@ export class DesktopIpcModule implements Module {
       }),
       ctx.bus.on("computer.renamed", pushSettings),
       ctx.bus.on("computer.changed", push),
-      ctx.bus.on("update.changed", pushUpdate),
+      ctx.bus.on("update.changed", pushUpdateClearingSourceFailure),
       ctx.bus.on("update.progress", pushUpdate),
       ctx.bus.on("update.open_panel", (payload) => {
         const contents = windows.webContents();
@@ -2073,8 +2200,8 @@ export class DesktopIpcModule implements Module {
         readyUpdatePanelContents = null;
         pendingUpdateOpenPanel = null;
       },
-      ctx.bus.on("bundle.update_changed", pushUpdate),
-      ctx.bus.on("server.changed", pushUpdate),
+      ctx.bus.on("bundle.update_changed", pushUpdateClearingSourceFailure),
+      ctx.bus.on("server.changed", pushUpdateClearingSourceFailure),
       offDeferredUpgrade,
       ctx.bus.on("pocket-note.updated", (payload) =>
         sendToWindow(IPC.pocketNoteUpdated, payload),
