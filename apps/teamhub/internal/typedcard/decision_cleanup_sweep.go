@@ -386,7 +386,10 @@ func (s *Service) markNoticeCatchupLastTriedBatch(ctx context.Context, decisionI
 SET result = CASE
 		WHEN jsonb_typeof(result) = 'object' THEN result
 		ELSE '{}'::jsonb
-	END || jsonb_build_object('notice_catchup_last_tried_at', to_jsonb($2::text))
+	END || jsonb_build_object(
+		'notice_catchup_first_tried_at', to_jsonb(coalesce(nullif(result->>'notice_catchup_first_tried_at', ''), nullif(result->>'notice_catchup_last_tried_at', ''), $2::text)),
+		'notice_catchup_last_tried_at', to_jsonb($2::text)
+	)
 WHERE id = ANY($1::text[])
   AND status IN ('failed', 'succeeded')`, decisionIDs, stamp)
 	return err

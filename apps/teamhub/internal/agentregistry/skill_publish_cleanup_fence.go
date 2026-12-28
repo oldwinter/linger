@@ -389,10 +389,13 @@ func hasConfirmedFenceStatus(resultJSON json.RawMessage) bool {
 	return hasFenceStatus(resultJSON, "confirmed")
 }
 
-func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult json.RawMessage, originalHandoffExists bool) ([]byte, error) {
+func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult json.RawMessage, originalHandoffExists bool, reconciledAt string) ([]byte, error) {
 	stored := map[string]any{
 		"outcome":                res.Outcome,
 		"reconciled_from_failed": true,
+	}
+	if strings.TrimSpace(reconciledAt) != "" {
+		stored["reconciled_at"] = strings.TrimSpace(reconciledAt)
 	}
 	if res.Data != nil {
 		stored["data"] = res.Data
@@ -423,7 +426,7 @@ func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult jso
 	}
 	if originalHandoffExists {
 		if _, hasOrig := stored["room_original_handoff_status"]; !hasOrig {
-			if hadPending, _ := stored["had_pending_confirmation"].(bool); hadPending {
+			if stored["room_notified_status"] == "failed_pending_confirmation" {
 				stored["room_original_handoff_status"] = "failed_pending_confirmation"
 			} else {
 				stored["room_original_handoff_status"] = "failed"
@@ -450,11 +453,16 @@ func (s *Service) reconcileFailedDecisionToSucceededInTx(
 	if err != nil || !found {
 		return false, err
 	}
-	var originalHandoffExists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id = $1)`, typedcard.DecisionHandoffMessageID(claim.ID)).Scan(&originalHandoffExists); err != nil {
+	var (
+		originalHandoffExists bool
+		reconciledAt          string
+	)
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id = $1),
+       to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+		typedcard.DecisionHandoffMessageID(claim.ID)).Scan(&originalHandoffExists, &reconciledAt); err != nil {
 		return false, err
 	}
-	encoded, err := encodeReconciledDecisionResult(replayed, prevResult, originalHandoffExists)
+	encoded, err := encodeReconciledDecisionResult(replayed, prevResult, originalHandoffExists, reconciledAt)
 	if err != nil {
 		return false, err
 	}
@@ -621,9 +629,30 @@ WHERE id = $1
 		// legacy unverified failed rows) so Room and delegated Task notices
 		// advance to definitive non-application only after replay verification.
 		if dbStatus == "failed" && !hasConfirmedFenceStatus(dbResult) {
-			patch := `{"fence_status":"confirmed"}`
+			patchObj := map[string]any{"fence_status": "confirmed"}
 			if hasFenceStatus(dbResult, "pending") {
-				patch = `{"fence_status":"confirmed","had_pending_confirmation":true}`
+				patchObj["had_pending_confirmation"] = true
+			}
+			var prevEnv map[string]any
+			_ = json.Unmarshal(dbResult, &prevEnv)
+			origStatus, _ := prevEnv["room_original_handoff_status"].(string)
+			notifiedStatus, _ := prevEnv["room_notified_status"].(string)
+			if strings.TrimSpace(origStatus) == "" {
+				var originalExists bool
+				if existsErr := tx.QueryRow(batchCtx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id = $1)`, typedcard.DecisionHandoffMessageID(decisionID)).Scan(&originalExists); existsErr != nil {
+					return typedcard.DecisionCleanupOutcomeSkipped, existsErr
+				}
+				if originalExists {
+					if strings.TrimSpace(notifiedStatus) == "failed_pending_confirmation" {
+						patchObj["room_original_handoff_status"] = "failed_pending_confirmation"
+					} else {
+						patchObj["room_original_handoff_status"] = "failed"
+					}
+				}
+			}
+			patch, marshalErr := json.Marshal(patchObj)
+			if marshalErr != nil {
+				return typedcard.DecisionCleanupOutcomeSkipped, marshalErr
 			}
 			if _, execErr := tx.Exec(batchCtx, `UPDATE decisions
 SET result = CASE

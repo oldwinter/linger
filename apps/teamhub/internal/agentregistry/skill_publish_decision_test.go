@@ -70,6 +70,7 @@ type hookObjectStore struct {
 	openErrBy       map[string]error
 	onOpen          func(key string)
 	deleteErrBy     map[string]error
+	onPut           func(call int)
 	putCalls        int
 	failPutAt       int
 	putErr          error
@@ -93,9 +94,14 @@ func (s *hookObjectStore) Put(ctx context.Context, source io.Reader) (artifactst
 func (s *hookObjectStore) PutIfAbsent(ctx context.Context, key string, source io.Reader, expectedSize int64, expectedSHA256 [sha256.Size]byte) (artifactstore.Object, bool, error) {
 	s.mu.Lock()
 	s.putCalls++
-	shouldFail := s.failPutAt > 0 && s.putCalls == s.failPutAt
+	call := s.putCalls
+	onPut := s.onPut
+	shouldFail := s.failPutAt > 0 && call == s.failPutAt
 	err := s.putErr
 	s.mu.Unlock()
+	if onPut != nil {
+		onPut(call)
+	}
 	if shouldFail {
 		return artifactstore.Object{}, false, err
 	}

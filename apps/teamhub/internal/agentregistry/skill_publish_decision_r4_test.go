@@ -54,28 +54,38 @@ func TestSkillPublishDecisionR4RollbackDeadlineEmptyAnswerAndCleanupError(t *tes
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Give the caller context a finite HTTP deadline shorter than the
+		// detached 30s rollback budget, and cancel it deterministically ONLY
+		// once the 4th PutIfAbsent starts (after puts 1..3 have completed) so
+		// CPU jitter can never fail put #3 early.
+		shortHTTPCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		httpDeadline, _ := shortHTTPCtx.Deadline()
+
 		putErr := errors.New("storage failure on 4th object")
 		hooked := &hookObjectStore{
 			ObjectStore: local,
 			failPutAt:   4,
 			putErr:      putErr,
-			deleteDelay: 45 * time.Millisecond,
+			onPut: func(call int) {
+				if call == 4 {
+					cancel()
+				}
+			},
 		}
 		svc := &Service{
 			artifacts:            hooked,
-			stagedCleanupTimeout: 2 * time.Second,
+			stagedCleanupTimeout: 30 * time.Second,
 			logger:               slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		}
-
-		// Short caller HTTP request deadline (60ms) < 3 * 45ms = 135ms total rollback time.
-		shortHTTPCtx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
-		defer cancel()
-		httpDeadline, _ := shortHTTPCtx.Deadline()
 
 		decisionID := typedcard.NewDecisionID()
 		_, err = svc.StageSkillPackageFiles(shortHTTPCtx, "tenant_1", decisionID, makeFourFileTestSkillPackage(t))
 		if err == nil {
 			t.Fatal("expected StageSkillPackageFiles error on 4th PutIfAbsent")
+		}
+		if !errors.Is(shortHTTPCtx.Err(), context.Canceled) {
+			t.Fatalf("expected caller request context to be canceled at 4th put, got %v", shortHTTPCtx.Err())
 		}
 
 		calls := hooked.calls()
