@@ -79,81 +79,6 @@ func drainReadyUnlocks() error {
 	return errors.Join(errs...)
 }
 
-// reconcilePeerWatchedAncestors checks any local ancestor directory whose own
-// local ReadOnly refs dropped to zero while a cross-process ReadOnly peer was
-// still active and a local descendant held a deferred ParentPin. As soon as the
-// cross-process peer releases or dies (or no local deferred descendant remains),
-// the watcher clears so drainReadyUnlocks immediately reconciles the child.
-func reconcilePeerWatchedAncestors() error {
-	type peerWatch struct {
-		key            windowsSealKey
-		journalDir     string
-		journalEntryID string
-	}
-	windowsSealMu.Lock()
-	var watches []peerWatch
-	for key, state := range windowsSealState {
-		if !state.awaitingPeerAncestor {
-			continue
-		}
-		watches = append(watches, peerWatch{
-			key:            key,
-			journalDir:     state.journalDir,
-			journalEntryID: state.journalEntryID,
-		})
-	}
-	windowsSealMu.Unlock()
-	if len(watches) == 0 {
-		return nil
-	}
-
-	var errs []error
-	for _, w := range watches {
-		releaseSlot := acquireWindowsSealKeySlot(w.key)
-		windowsSealMu.Lock()
-		state, ok := windowsSealState[w.key]
-		if !ok || !state.awaitingPeerAncestor || state.refCount > 0 {
-			windowsSealMu.Unlock()
-			releaseSlot()
-			continue
-		}
-		if !hasLocalDeferredDescendantLocked(w.key, state) {
-			state.closePinHandle()
-			deleteWindowsSealEntryLocked(w.key, state)
-			windowsSealMu.Unlock()
-			releaseSlot()
-			continue
-		}
-		jDir := state.journalDir
-		jEntryID := state.journalEntryID
-		windowsSealMu.Unlock()
-
-		peerStillReadOnly := false
-		if strings.TrimSpace(jDir) != "" && strings.TrimSpace(jEntryID) != "" {
-			peerMode, err := openWindowsACLJournalStore(jDir).inspectEffectiveMode(jEntryID, windowsProcessLivenessFn)
-			if err != nil {
-				errs = append(errs, err)
-				peerStillReadOnly = true
-			} else {
-				peerStillReadOnly = peerMode == windowsSealModeReadOnly
-			}
-		}
-
-		windowsSealMu.Lock()
-		if cur, exists := windowsSealState[w.key]; exists && cur.awaitingPeerAncestor && cur.refCount == 0 {
-			if !peerStillReadOnly {
-				cur.closePinHandle()
-				deleteWindowsSealEntryLocked(w.key, cur)
-			} else {
-				schedulePendingRestoreRetryLocked()
-			}
-		}
-		windowsSealMu.Unlock()
-		releaseSlot()
-	}
-	return errors.Join(errs...)
-}
-
 func releaseWindowsSealLease(lease windowsSealLease) error {
 	mode := lease.mode
 	if mode == windowsSealModeNone {
@@ -298,6 +223,7 @@ func finishTransitionWithSlot(
 	var outcome windowsTransitionOutcome
 	appliedModeOverride := desired
 	keepPeerAncestorWatch := false
+	markPeerAncestorWatch := false
 	hasJournal := strings.TrimSpace(journalDir) != "" && strings.TrimSpace(journalEntryID) != ""
 
 	switch {
@@ -328,6 +254,14 @@ func finishTransitionWithSlot(
 				triggerDeferred: wasReadOnlyDir && remainingMode != windowsSealModeReadOnly,
 				err:             jErr,
 			}
+		} else if errors.Is(jErr, errWindowsJournalUnlinkFailed) || errors.Is(jErr, errWindowsJournalWriteFailed) {
+			// Journal write or unlink failed: schedule retry so stale owner
+			// records are never stranded on disk, and propagate the error.
+			outcome = windowsTransitionOutcome{
+				action:          windowsTransitionScheduleRetry,
+				triggerDeferred: wasReadOnlyDir && outcome.err == nil,
+				err:             jErr,
+			}
 		} else if jErr != nil && outcome.action == windowsTransitionKeepApplied {
 			outcome = windowsTransitionOutcome{
 				action: windowsTransitionScheduleRetry,
@@ -350,13 +284,18 @@ func finishTransitionWithSlot(
 			},
 		)
 		if uErr == nil && effMode == windowsSealModeReadOnly {
+			// A cross-process peer still holds ReadOnly while we retain a local
+			// ParentPin: keep awaitingPeerAncestor independent of local refs so
+			// ancestor blocking stays enforced and deferred children wake once
+			// the peer clears.
 			appliedModeOverride = windowsSealModeReadOnly
+			markPeerAncestorWatch = true
 			outcome = windowsTransitionOutcome{
 				action:          windowsTransitionMarkApplied,
 				triggerDeferred: false,
 				err:             nil,
 			}
-		} else if uErr != nil && outcome.err == nil {
+		} else if uErr != nil && (outcome.err == nil || errors.Is(uErr, errWindowsJournalWriteFailed)) {
 			outcome = windowsTransitionOutcome{
 				action: windowsTransitionScheduleRetry,
 				err:    uErr,
@@ -377,9 +316,6 @@ func finishTransitionWithSlot(
 		case windowsTransitionDeleteEntry:
 			state.closePinHandle()
 			if keepPeerAncestorWatch && hasLocalDeferredDescendantLocked(key, state) {
-				// Retain a lightweight peer-ancestor watcher so deferred local
-				// child ParentPin directories are woken as soon as the cross-
-				// process ReadOnly peer finishes or crashes.
 				state.awaitingPeerAncestor = true
 				state.appliedMode = windowsSealModeReadOnly
 				state.pendingRestore = true
@@ -393,8 +329,12 @@ func finishTransitionWithSlot(
 			if desired != windowsSealModeNone {
 				state.journalOwner = state.journalOwner.withMode(desired)
 			}
+			state.awaitingPeerAncestor = markPeerAncestorWatch
 			state.pendingRestore = false
 			state.deferredByAncestor = false
+			if markPeerAncestorWatch {
+				schedulePendingRestoreRetryLocked()
+			}
 		case windowsTransitionKeepApplied:
 			state.pendingRestore = false
 			state.deferredByAncestor = false
@@ -731,66 +671,6 @@ func isWindowsNotFoundError(err error) bool {
 	return errors.Is(err, os.ErrNotExist) ||
 		errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
 		errors.Is(err, windows.ERROR_PATH_NOT_FOUND)
-}
-
-func schedulePendingRestoreRetryLocked() {
-	if windowsPendingRetryActive || len(windowsPendingRetrySchedule) == 0 {
-		return
-	}
-	schedule := append([]time.Duration(nil), windowsPendingRetrySchedule...)
-	windowsPendingRetryActive = true
-	go func() {
-		cleared := false
-		defer func() {
-			if !cleared {
-				windowsSealMu.Lock()
-				windowsPendingRetryActive = false
-				windowsSealMu.Unlock()
-			}
-		}()
-		for _, delay := range schedule {
-			if delay > 0 {
-				time.Sleep(delay)
-			}
-			windowsSealMu.Lock()
-			if !hasPendingRestoresLocked() {
-				windowsPendingRetryActive = false
-				cleared = true
-				windowsSealMu.Unlock()
-				return
-			}
-			windowsSealMu.Unlock()
-
-			_ = RetryPendingUnlocks()
-
-			windowsSealMu.Lock()
-			if !hasPendingRestoresLocked() {
-				windowsPendingRetryActive = false
-				cleared = true
-				windowsSealMu.Unlock()
-				return
-			}
-			windowsSealMu.Unlock()
-		}
-		windowsSealMu.Lock()
-		windowsPendingRetryActive = false
-		cleared = true
-		windowsSealMu.Unlock()
-	}()
-}
-
-func hasPendingRestoresLocked() bool {
-	for key, state := range windowsSealState {
-		if state.awaitingPeerAncestor && hasLocalDeferredDescendantLocked(key, state) {
-			return true
-		}
-		if state.desiredMode() != state.effectiveAppliedMode() &&
-			(state.pendingRestore || state.deferredByAncestor) &&
-			!hasActiveSealedAncestorLocked(key, state) {
-			return true
-		}
-	}
-	return false
 }
 
 func recordWindowsSealAliasLocked(key windowsSealKey, state *windowsSealedState, normPath string) {

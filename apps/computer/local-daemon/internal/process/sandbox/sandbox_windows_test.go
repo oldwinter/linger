@@ -258,6 +258,24 @@ func restoreTestFullControl(path, sidStr string, isDir bool) error {
 	return applyWindowsSDDL(win32SealPath(path), sddl, windows.PROTECTED_DACL_SECURITY_INFORMATION)
 }
 
+// matchesWindowsTestPath compares two Windows paths across both 8.3 short and
+// expanded long path spellings so fault-injection hooks cannot be bypassed by
+// alias retries on runners whose TEMP uses 8.3 short names (e.g. RUNNER~1).
+func matchesWindowsTestPath(candidate, target string) bool {
+	candNorm := normalizeWindowsSealPath(candidate)
+	targetNorm := normalizeWindowsSealPath(target)
+	if candNorm == targetNorm {
+		return true
+	}
+	if targetLong := expandWindowsLongPathAlias(target); targetLong != "" && candNorm == normalizeWindowsSealPath(targetLong) {
+		return true
+	}
+	if candLong := expandWindowsLongPathAlias(candidate); candLong != "" && normalizeWindowsSealPath(candLong) == targetNorm {
+		return true
+	}
+	return false
+}
+
 func TestWindowsSandboxProbeAndReadOnlyDACLSeal(t *testing.T) {
 	useIsolatedWindowsJournalDir(t)
 	capability := Probe()
@@ -527,7 +545,7 @@ func TestWindowsSandboxPartialSealFailureRollsBackAndReportsNotEnforced(t *testi
 	injectedErr := errors.New("simulated seal failure")
 	origSealFn := sealReadOnlyPathLeaseFn
 	sealReadOnlyPathLeaseFn = func(path string) (windowsSealLease, bool, error) {
-		if strings.EqualFold(filepath.Clean(path), filepath.Clean(secondFile)) {
+		if matchesWindowsTestPath(path, secondFile) {
 			return windowsSealLease{}, false, injectedErr
 		}
 		return origSealFn(path)
@@ -693,7 +711,7 @@ func TestWindowsSandboxSecondCleanupDoesNotUnlockConcurrentSeal(t *testing.T) {
 	failRestore := true
 	origRestoreFn := restoreWindowsDACLHandleFn
 	restoreWindowsDACLHandleFn = func(handle windows.Handle, cleanPath, origSDDL string, wasProtected bool) error {
-		if failRestore && strings.EqualFold(cleanPath, filepath.Clean(target)) {
+		if failRestore && matchesWindowsTestPath(cleanPath, target) {
 			return errors.New("transient restore failure")
 		}
 		return origRestoreFn(handle, cleanPath, origSDDL, wasProtected)

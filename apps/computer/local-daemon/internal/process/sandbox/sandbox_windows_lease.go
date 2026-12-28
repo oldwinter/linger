@@ -26,6 +26,7 @@ var (
 	// Bounded retry schedules and test seams; never mutated in production.
 	restoreRetryBackoffs        = []time.Duration{10 * time.Millisecond, 25 * time.Millisecond, 50 * time.Millisecond}
 	windowsPendingRetrySchedule = []time.Duration{100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second}
+	windowsPeerWatchMaxBackoff  = time.Second
 	lstatWindowsSealFn          = os.Lstat
 	sealReadOnlyPathLeaseFn     = sealReadOnlyPathLease
 	sealParentPinPathLeaseFn    = sealParentPinPathLease
@@ -109,8 +110,9 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 	}
 
 	normPath := normalizeWindowsSealPath(target.cleanPath)
+	longAlias := expandWindowsLongPathAlias(target.cleanPath)
 	longNormPath := ""
-	if longAlias := expandWindowsLongPathAlias(target.cleanPath); longAlias != "" {
+	if longAlias != "" {
 		longNormPath = normalizeWindowsSealPath(longAlias)
 	}
 	key := makeWindowsSealKey(target.cleanPath, target.fileID, target.hasFileID)
@@ -144,74 +146,17 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 		journalEntryID := state.journalEntryID
 		journalOwner := state.journalOwner
 		hasJournal := strings.TrimSpace(journalDir) != "" && strings.TrimSpace(journalEntryID) != ""
+		_, hadNormAlias := state.aliases[normPath]
+		_, hadLongAlias := state.aliases[longNormPath]
+		needPersistAlias := hasJournal && (!hadNormAlias || (longNormPath != "" && !hadLongAlias))
 
 		switch {
-		case newLocalMode == currentApplied:
-			upgradeSDDL := state.readOnlySDDL
-			windowsSealMu.Unlock()
-
-			// Even when disk is already ReadOnly (for example because a peer
-			// process holds ReadOnly or an ancestor deferred our ParentPin),
-			// ALWAYS upgrade our local journal owner entry whenever our LOCAL
-			// strongest mode transitions to ReadOnly so a later peer release
-			// never prematurely downgrades disk while we hold ReadOnly!
-			if hasJournal && newLocalMode != prevLocalMode && newLocalMode == windowsSealModeReadOnly {
-				var applyIfNeeded func(windowsSealMode, string) (bool, error)
-				if upgradeSDDL != "" && currentApplied != windowsSealModeReadOnly {
-					applyIfNeeded = func(windowsSealMode, string) (bool, error) {
-						if err := applyWindowsSDDLToHandleFn(target.handle, upgradeSDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION); err != nil {
-							return false, err
-						}
-						return true, nil
-					}
-				}
-				if _, uErr := openWindowsACLJournalStore(journalDir).updateOwnerMode(
-					journalEntryID,
-					journalOwner,
-					newLocalMode,
-					windowsProcessLivenessFn,
-					applyIfNeeded,
-				); uErr != nil {
-					return windowsSealLease{}, false, uErr
-				}
-			}
-
-			var pinHandle windows.Handle
-			if needPinHandle {
-				var pinErr error
-				pinHandle, pinErr = openPinnedParentDirHandle(target.cleanPath, target.fileID, target.hasFileID)
-				if pinErr != nil {
-					return windowsSealLease{}, false, fmt.Errorf("pin parent handle %s: %w", target.cleanPath, pinErr)
-				}
-			}
-			windowsSealMu.Lock()
-			state.addRef(mode)
-			if newLocalMode != prevLocalMode && newLocalMode != windowsSealModeNone {
-				state.journalOwner = state.journalOwner.withMode(newLocalMode)
-			}
-			if pinHandle != 0 {
-				if state.pinHandle == 0 {
-					state.pinHandle = pinHandle
-				} else {
-					_ = windows.CloseHandle(pinHandle)
-				}
-			}
-			state.pendingRestore = false
-			state.deferredByAncestor = false
-			if wasInactive {
-				state.path = target.cleanPath
-				state.normPath = normPath
-			}
-			recordWindowsSealAliasLocked(key, state, normPath)
-			if longNormPath != "" {
-				recordWindowsSealAliasLocked(key, state, longNormPath)
-			}
-			windowsSealMu.Unlock()
-			return lease, false, nil
-
-		case newLocalMode > currentApplied:
-			// Upgrade existing ParentPin -> ReadOnly strictly inside per-object
-			// lock while keeping the true pre-seal baseline intact.
+		case newLocalMode == windowsSealModeReadOnly && (newLocalMode != prevLocalMode || currentApplied != windowsSealModeReadOnly):
+			// Local upgrade (None/ParentPin -> ReadOnly) OR reconciling a stale
+			// non-ReadOnly applied state: ALWAYS update our owner mode to
+			// ReadOnly AND reconcile the on-disk DACL to ReadOnly strictly
+			// INSIDE the per-object lock (never assuming a cross-process peer's
+			// ReadOnly is still present on disk!).
 			upgradeSDDL := state.readOnlySDDL
 			windowsSealMu.Unlock()
 			if upgradeSDDL == "" {
@@ -233,12 +178,16 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 				); err != nil {
 					return windowsSealLease{}, false, err
 				}
+				if needPersistAlias {
+					_ = openWindowsACLJournalStore(journalDir).recordAliases(journalEntryID, target.cleanPath, longAlias)
+				}
 			} else if _, err := applyUpgrade(windowsSealModeReadOnly, ""); err != nil {
 				return windowsSealLease{}, false, err
 			}
 			windowsSealMu.Lock()
 			state.addRef(mode)
 			state.appliedMode = windowsSealModeReadOnly
+			state.awaitingPeerAncestor = false
 			state.journalOwner = state.journalOwner.withMode(windowsSealModeReadOnly)
 			state.pendingRestore = false
 			state.deferredByAncestor = false
@@ -253,12 +202,46 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 			windowsSealMu.Unlock()
 			return lease, false, nil
 
+		case newLocalMode == currentApplied:
+			windowsSealMu.Unlock()
+			if needPersistAlias {
+				_ = openWindowsACLJournalStore(journalDir).recordAliases(journalEntryID, target.cleanPath, longAlias)
+			}
+			var pinHandle windows.Handle
+			if needPinHandle {
+				var pinErr error
+				pinHandle, pinErr = openPinnedParentDirHandle(target.cleanPath, target.fileID, target.hasFileID)
+				if pinErr != nil {
+					return windowsSealLease{}, false, fmt.Errorf("pin parent handle %s: %w", target.cleanPath, pinErr)
+				}
+			}
+			windowsSealMu.Lock()
+			state.addRef(mode)
+			if pinHandle != 0 {
+				if state.pinHandle == 0 {
+					state.pinHandle = pinHandle
+				} else {
+					_ = windows.CloseHandle(pinHandle)
+				}
+			}
+			state.pendingRestore = false
+			state.deferredByAncestor = false
+			if wasInactive {
+				state.path = target.cleanPath
+				state.normPath = normPath
+			}
+			recordWindowsSealAliasLocked(key, state, normPath)
+			if longNormPath != "" {
+				recordWindowsSealAliasLocked(key, state, longNormPath)
+			}
+			windowsSealMu.Unlock()
+			return lease, false, nil
+
 		default:
-			// newLocalMode < currentApplied: either our local process already
-			// holds a ParentPin that is currently applied as ReadOnly (due to a
-			// cross-process ReadOnly peer or active ancestor), or state had zero
-			// active refs (pendingRestore/deferredByAncestor) and caller wants
-			// ParentPin.
+			// newLocalMode < currentApplied: local desired mode is ParentPin
+			// while currentApplied is ReadOnly (either due to a live cross-
+			// process ReadOnly peer, a blocking local ReadOnly ancestor, or a
+			// pending restore). Never weaken below an active ancestor or peer.
 			recordWindowsSealAliasLocked(key, state, normPath)
 			if longNormPath != "" {
 				recordWindowsSealAliasLocked(key, state, longNormPath)
@@ -267,6 +250,10 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 			downgradeSDDL := state.parentPinSDDL
 			wasReadOnlyDir := state.isDir && currentApplied == windowsSealModeReadOnly
 			windowsSealMu.Unlock()
+
+			if needPersistAlias {
+				_ = openWindowsACLJournalStore(journalDir).recordAliases(journalEntryID, target.cleanPath, longAlias)
+			}
 
 			var pinHandle windows.Handle
 			if needPinHandle {
@@ -347,6 +334,12 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 			state.journalOwner = state.journalOwner.withMode(windowsSealModeParentPin)
 			state.pendingRestore = false
 			state.deferredByAncestor = false
+			if appliedMode == windowsSealModeReadOnly {
+				state.awaitingPeerAncestor = true
+				schedulePendingRestoreRetryLocked()
+			} else {
+				state.awaitingPeerAncestor = false
+			}
 			if wasInactive {
 				state.path = target.cleanPath
 				state.normPath = normPath
@@ -381,8 +374,10 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 	}
 
 	aliases := map[string]struct{}{normPath: {}}
+	var extraAliases []string
 	if longNormPath != "" {
 		aliases[longNormPath] = struct{}{}
+		extraAliases = append(extraAliases, longAlias)
 	}
 
 	// Execute journal read -> baseline capture (if new) -> owner registration ->
@@ -398,6 +393,7 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 		target.handle,
 		target.cleanPath,
 		normPath,
+		extraAliases,
 		target.isDir,
 		target.fileID,
 		target.hasFileID,
@@ -426,6 +422,7 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 				applyMode = mode
 			}
 			deferredByAncestor := false
+			peerReadOnlyActive := mode == windowsSealModeParentPin && effectiveMode == windowsSealModeReadOnly
 
 			windowsSealMu.Lock()
 			if mode == windowsSealModeParentPin && hasActiveSealedAncestorLocked(key, state) {
@@ -434,9 +431,13 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 			}
 			state.appliedMode = applyMode
 			state.deferredByAncestor = deferredByAncestor
+			state.awaitingPeerAncestor = peerReadOnlyActive
 			windowsSealState[key] = state
 			for alias := range aliases {
 				windowsSealPathToKey[alias] = key
+			}
+			if peerReadOnlyActive {
+				schedulePendingRestoreRetryLocked()
 			}
 			windowsSealMu.Unlock()
 

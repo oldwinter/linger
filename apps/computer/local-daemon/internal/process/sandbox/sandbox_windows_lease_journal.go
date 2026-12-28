@@ -25,10 +25,12 @@ var (
 	windowsProcessOwner     windowsACLLeaseJournalOwner
 	windowsProcessOwnerErr  error
 
-	windowsJournalDirMu        sync.Mutex
-	windowsJournalConfigured   string
+	windowsJournalDirMu      sync.Mutex
+	windowsJournalConfigured string
+
 	windowsJournalRecoveryMu   sync.Mutex
-	windowsJournalRecoveredDir = make(map[string]struct{})
+	windowsJournalCurrentGen   = make(map[string]uint64)
+	windowsJournalRecoveredGen = make(map[string]uint64)
 
 	// Test seams; never mutated in production.
 	windowsACLJournalDirFn          = defaultWindowsACLJournalDir
@@ -38,6 +40,7 @@ var (
 	getWindowsProcessCreateTimeFn   = getWindowsProcessCreateTime
 	closeWindowsProcessHandleFn     = windows.CloseHandle
 	verifyWindowsBaselineHandleFn   = verifyHandleMatchesBaseline
+	windowsACLJournalWriteFn        func(path string, data []byte, overwrite bool) error
 	windowsACLJournalRemoveFn       func(path string) error
 )
 
@@ -75,6 +78,9 @@ func defaultWindowsACLJournalDir() (string, error) {
 
 func openWindowsACLJournalStore(dir string) windowsACLJournalStore {
 	store := newWindowsACLJournalStore(dir)
+	if windowsACLJournalWriteFn != nil {
+		store.writeFn = windowsACLJournalWriteFn
+	}
 	if windowsACLJournalRemoveFn != nil {
 		store.removeFn = windowsACLJournalRemoveFn
 	}
@@ -176,37 +182,71 @@ func canLatchWindowsACLRecoveryDone(summary windowsACLRecoverySummary, recErr er
 		summary.SkippedActive == 0
 }
 
-func updateWindowsACLRecoveryLatch(dir string, summary windowsACLRecoverySummary, recErr error) {
+func invalidateWindowsACLRecoveryLatch(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
 	normDir := normalizeWindowsSealPath(dir)
 	windowsJournalRecoveryMu.Lock()
-	if canLatchWindowsACLRecoveryDone(summary, recErr) {
-		windowsJournalRecoveredDir[normDir] = struct{}{}
-	} else {
-		// Explicitly invalidate any prior latched-done flag whenever a recovery
-		// pass observes an indeterminate probe, skipped active downgrade, or error.
-		delete(windowsJournalRecoveredDir, normDir)
-	}
+	windowsJournalCurrentGen[normDir]++
+	delete(windowsJournalRecoveredGen, normDir)
 	windowsJournalRecoveryMu.Unlock()
 }
 
+func beginWindowsACLRecoverySweep(dir string, skipIfLatched bool) (startGen uint64, alreadyDone bool) {
+	normDir := normalizeWindowsSealPath(dir)
+	windowsJournalRecoveryMu.Lock()
+	defer windowsJournalRecoveryMu.Unlock()
+	startGen = windowsJournalCurrentGen[normDir]
+	if skipIfLatched {
+		if latchedGen, ok := windowsJournalRecoveredGen[normDir]; ok && latchedGen == startGen {
+			return startGen, true
+		}
+	}
+	return startGen, false
+}
+
+// finishWindowsACLRecoverySweep updates the generation-guarded recovery latch:
+// it latches completion ONLY if recovery succeeded with zero errors/unknowns/
+// skipped-active entries AND no concurrent invalidation or lease registration
+// bumped the directory generation while the sweep was in flight.
+func finishWindowsACLRecoverySweep(dir string, startGen uint64, summary windowsACLRecoverySummary, recErr error) {
+	normDir := normalizeWindowsSealPath(dir)
+	windowsJournalRecoveryMu.Lock()
+	defer windowsJournalRecoveryMu.Unlock()
+	if canLatchWindowsACLRecoveryDone(summary, recErr) {
+		if windowsJournalCurrentGen[normDir] == startGen {
+			windowsJournalRecoveredGen[normDir] = startGen
+		}
+		return
+	}
+	windowsJournalCurrentGen[normDir]++
+	delete(windowsJournalRecoveredGen, normDir)
+}
+
+func isWindowsACLRecoveryLatched(dir string) bool {
+	normDir := normalizeWindowsSealPath(dir)
+	windowsJournalRecoveryMu.Lock()
+	defer windowsJournalRecoveryMu.Unlock()
+	latchedGen, ok := windowsJournalRecoveredGen[normDir]
+	return ok && latchedGen == windowsJournalCurrentGen[normDir]
+}
+
 // ensureWindowsACLJournalRecovered runs startup recovery for the active journal
-// directory and latches completion ONLY when recovery finishes cleanly with
-// zero failures, zero unknown probes, and zero skipped active reconciliations.
+// directory and latches completion ONLY under a matching monotonic generation
+// when recovery finishes cleanly with zero failures, zero unknown probes, and
+// zero skipped active reconciliations.
 func ensureWindowsACLJournalRecovered() error {
 	dir, err := windowsACLJournalDirFn()
 	if err != nil || strings.TrimSpace(dir) == "" {
 		return err
 	}
-	normDir := normalizeWindowsSealPath(dir)
-	windowsJournalRecoveryMu.Lock()
-	if _, done := windowsJournalRecoveredDir[normDir]; done {
-		windowsJournalRecoveryMu.Unlock()
+	startGen, alreadyDone := beginWindowsACLRecoverySweep(dir, true)
+	if alreadyDone {
 		return nil
 	}
-	windowsJournalRecoveryMu.Unlock()
-
 	summary, recErr := recoverWindowsACLLeasesFromDir(dir)
-	updateWindowsACLRecoveryLatch(dir, summary, recErr)
+	finishWindowsACLRecoverySweep(dir, startGen, summary, recErr)
 	return recErr
 }
 
@@ -214,16 +254,17 @@ func ensureWindowsACLJournalRecovered() error {
 // under file-free per-object cross-process mutexes, prunes confirmed-dead
 // owners while conservatively skipping alive or indeterminate owners,
 // reconciles dead ReadOnly peers alongside active local ParentPin leases,
-// verifies exact NTFS File-ID without following reparse points, restores
-// pre-seal DACLs when zero owners remain, and removes recovered or obsolete
-// journal entries.
+// verifies exact NTFS File-ID across all persisted aliases without following
+// reparse points, restores pre-seal DACLs when zero owners remain, and removes
+// recovered or obsolete journal entries.
 func RecoverStaleWindowsACLLeases() error {
 	dir, err := windowsACLJournalDirFn()
 	if err != nil {
 		return err
 	}
+	startGen, _ := beginWindowsACLRecoverySweep(dir, false)
 	summary, recErr := recoverWindowsACLLeasesFromDir(dir)
-	updateWindowsACLRecoveryLatch(dir, summary, recErr)
+	finishWindowsACLRecoverySweep(dir, startGen, summary, recErr)
 	return recErr
 }
 
@@ -293,8 +334,9 @@ func downgradeJournalEntryOnWindowsLocked(entry windowsACLJournalEntry) (windows
 	}
 	windowsSealMu.Unlock()
 
-	gone, err := verifyAndRestoreWindowsDACL(
+	gone, err := verifyAndRestoreWindowsDACLWithAliases(
 		entry.CanonicalPath,
+		entry.Aliases,
 		entry.ParentPinSDDL,
 		true,
 		expectedID,
@@ -310,6 +352,7 @@ func downgradeJournalEntryOnWindowsLocked(entry windowsACLJournalEntry) (windows
 			windowsSealMu.Lock()
 			if state, ok := windowsSealState[key]; ok && state.desiredMode() == windowsSealModeParentPin {
 				state.appliedMode = windowsSealModeParentPin
+				state.awaitingPeerAncestor = false
 				state.pendingRestore = false
 				state.deferredByAncestor = false
 			}
@@ -346,8 +389,9 @@ func restoreJournalEntryOnWindowsLocked(entry windowsACLJournalEntry) (windowsAC
 	}
 	windowsSealMu.Unlock()
 
-	gone, err := verifyAndRestoreWindowsDACL(
+	gone, err := verifyAndRestoreWindowsDACLWithAliases(
 		entry.CanonicalPath,
+		entry.Aliases,
 		entry.OriginalSDDL,
 		entry.OriginalProtected,
 		expectedID,
@@ -412,6 +456,7 @@ type windowsACLJournalAcquireResult struct {
 func acquireWindowsACLJournalAndApply(
 	handle windows.Handle,
 	cleanPath, normPath string,
+	extraAliases []string,
 	isDir bool,
 	fileID windowsFileIdentity,
 	hasFileID bool,
@@ -434,12 +479,14 @@ func acquireWindowsACLJournalAndApply(
 		Version:            windowsACLJournalSchemaVersion,
 		CanonicalPath:      cleanPath,
 		NormalizedPath:     normPath,
+		Aliases:            mergeJournalAliases(nil, cleanPath, extraAliases...),
 		IsDir:              isDir,
 		VolumeSerialNumber: fileID.volumeSerial,
 		FileIndexHigh:      fileID.fileIndexHigh,
 		FileIndexLow:       fileID.fileIndexLow,
 	}
 	entryID := entry.entryID()
+	invalidateWindowsACLRecoveryLatch(dir)
 
 	var resolvedSnap windowsDACLSnapshot
 	verifyHandleID := func() error {

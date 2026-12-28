@@ -17,12 +17,15 @@ import (
 const (
 	windowsACLJournalSchemaVersion = 2
 	maxWindowsACLLeaseJournalBytes = 64 * 1024
+	maxWindowsACLJournalAliases    = 32
 	windowsACLJournalLockTimeout   = 3 * time.Second
 )
 
 var (
 	errInvalidWindowsFileIdentity = errors.New("Windows NTFS file identity is invalid or zero")
 	errWindowsJournalOversize     = errors.New("Windows ACL journal entry exceeds 64 KiB limit")
+	errWindowsJournalWriteFailed  = errors.New("Windows ACL journal write failed")
+	errWindowsJournalUnlinkFailed = errors.New("Windows ACL journal unlink failed")
 )
 
 type windowsSealMode uint8
@@ -207,6 +210,7 @@ type windowsACLJournalEntry struct {
 	Version            int                           `json:"version"`
 	CanonicalPath      string                        `json:"canonical_path"`
 	NormalizedPath     string                        `json:"normalized_path"`
+	Aliases            []string                      `json:"aliases,omitempty"`
 	IsDir              bool                          `json:"is_dir"`
 	VolumeSerialNumber uint32                        `json:"volume_serial_number"`
 	FileIndexHigh      uint32                        `json:"file_index_high"`
@@ -215,6 +219,39 @@ type windowsACLJournalEntry struct {
 	OriginalProtected  bool                          `json:"original_protected"`
 	ParentPinSDDL      string                        `json:"parent_pin_sddl,omitempty"`
 	Owners             []windowsACLLeaseJournalOwner `json:"owners"`
+}
+
+func mergeJournalAliases(existing []string, canonicalPath string, extras ...string) []string {
+	seen := make(map[string]struct{}, len(existing)+len(extras)+1)
+	if canonNorm := strings.ToLower(strings.TrimSpace(canonicalPath)); canonNorm != "" {
+		seen[canonNorm] = struct{}{}
+	}
+	out := make([]string, 0, min(maxWindowsACLJournalAliases, len(existing)+len(extras)))
+	add := func(raw string) {
+		if len(out) >= maxWindowsACLJournalAliases {
+			return
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
+			return
+		}
+		norm := strings.ToLower(trimmed)
+		if _, dup := seen[norm]; dup {
+			return
+		}
+		seen[norm] = struct{}{}
+		out = append(out, trimmed)
+	}
+	for _, a := range existing {
+		add(a)
+	}
+	for _, a := range extras {
+		add(a)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func isValidJournalFileID(volSerial, fileIndexHigh, fileIndexLow uint32) bool {
@@ -285,6 +322,7 @@ type windowsACLJournalRecord struct {
 type windowsACLJournalStore struct {
 	dir      string
 	lockFn   func(dir, entryID string) (func(), error)
+	writeFn  func(path string, data []byte, overwrite bool) error
 	removeFn func(path string) error
 }
 
@@ -292,6 +330,7 @@ func newWindowsACLJournalStore(dir string) windowsACLJournalStore {
 	return windowsACLJournalStore{
 		dir:      filepath.Clean(dir),
 		lockFn:   acquireWindowsACLJournalObjectLock,
+		writeFn:  privatefs.WriteFile,
 		removeFn: privatefs.RemoveFile,
 	}
 }
@@ -325,10 +364,14 @@ func (s windowsACLJournalStore) writeEntryLocked(filename string, entry windowsA
 		return err
 	}
 	if err := privatefs.EnsureDir(s.dir); err != nil {
-		return fmt.Errorf("prepare Windows ACL journal dir %s: %w", s.dir, err)
+		return fmt.Errorf("%w: prepare Windows ACL journal dir %s: %w", errWindowsJournalWriteFailed, s.dir, err)
 	}
-	if err := privatefs.WriteFile(s.entryPath(filename), data, false); err != nil {
-		return fmt.Errorf("write Windows ACL journal %s: %w", filename, err)
+	writeFn := s.writeFn
+	if writeFn == nil {
+		writeFn = privatefs.WriteFile
+	}
+	if err := writeFn(s.entryPath(filename), data, false); err != nil {
+		return fmt.Errorf("%w: write Windows ACL journal %s: %w", errWindowsJournalWriteFailed, filename, err)
 	}
 	return nil
 }
@@ -526,9 +569,11 @@ func (s windowsACLJournalStore) acquireOwnerAndApply(
 			}
 			otherSurviving = filterSurvivingOwners(existing.Owners, &owner, livenessFn)
 			existing.Owners = upsertJournalOwner(append([]windowsACLLeaseJournalOwner(nil), otherSurviving...), owner)
+			existing.Aliases = mergeJournalAliases(existing.Aliases, existing.CanonicalPath, append([]string{baseline.CanonicalPath}, baseline.Aliases...)...)
 			activeEntry = existing
 		}
 
+		activeEntry.Aliases = mergeJournalAliases(activeEntry.Aliases, activeEntry.CanonicalPath)
 		if err := s.writeEntryLocked(filename, activeEntry); err != nil {
 			return err
 		}
@@ -583,11 +628,43 @@ func (s windowsACLJournalStore) rollbackFailedAcquireLocked(
 		}
 		rmErr := s.removeEntryLocked(filename)
 		if rmErr != nil {
-			rmErr = fmt.Errorf("remove Windows ACL journal %s: %w", filename, rmErr)
+			rmErr = fmt.Errorf("%w: %s: %w", errWindowsJournalUnlinkFailed, filename, rmErr)
 		}
 		return errors.Join(rbErr, rmErr)
 	}
-	return s.removeEntryLocked(filename)
+	if rmErr := s.removeEntryLocked(filename); rmErr != nil {
+		return fmt.Errorf("%w: %s: %w", errWindowsJournalUnlinkFailed, filename, rmErr)
+	}
+	return nil
+}
+
+// recordAliases persists additional deduplicated path aliases (such as hard
+// links or 8.3/long-path variants) onto an existing v2 journal entry inside the
+// per-object lock without exceeding the bounded alias cap or 64 KiB entry limit.
+func (s windowsACLJournalStore) recordAliases(entryID string, extraAliases ...string) error {
+	if strings.TrimSpace(entryID) == "" || len(extraAliases) == 0 {
+		return nil
+	}
+	filename := entryID + ".json"
+	return s.withEntryLock(entryID, func() error {
+		existing, readErr := s.readEntryFile(filename)
+		if errors.Is(readErr, os.ErrNotExist) {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
+		merged := mergeJournalAliases(existing.Aliases, existing.CanonicalPath, extraAliases...)
+		if len(merged) == len(existing.Aliases) {
+			return nil
+		}
+		existing.Aliases = merged
+		if _, sizeErr := marshalWindowsACLJournalEntry(existing); errors.Is(sizeErr, errWindowsJournalOversize) {
+			// Keep existing journal intact rather than overflowing the 64 KiB cap.
+			return nil
+		}
+		return s.writeEntryLocked(filename, existing)
+	})
 }
 
 // updateOwnerMode updates our process's owner mode inside the per-object lock
@@ -634,8 +711,8 @@ func (s windowsACLJournalStore) updateOwnerMode(
 			if applyFn != nil {
 				if _, applyErr := applyFn(effectiveMode, existing.ParentPinSDDL); applyErr != nil {
 					existing.Owners = prevOwners
-					_ = s.writeEntryLocked(filename, existing)
-					return applyErr
+					rbWriteErr := s.writeEntryLocked(filename, existing)
+					return errors.Join(applyErr, rbWriteErr)
 				}
 			}
 			return nil
@@ -730,7 +807,7 @@ func (s windowsACLJournalStore) releaseOwnerAndRestore(
 		}
 		rmErr := s.removeEntryLocked(filename)
 		if rmErr != nil {
-			rmErr = fmt.Errorf("remove Windows ACL journal %s: %w", filename, rmErr)
+			rmErr = fmt.Errorf("%w: %s: %w", errWindowsJournalUnlinkFailed, filename, rmErr)
 		}
 		return errors.Join(restoreErr, rmErr)
 	})

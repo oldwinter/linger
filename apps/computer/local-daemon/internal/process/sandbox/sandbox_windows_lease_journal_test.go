@@ -328,6 +328,77 @@ func TestWindowsACLJournalApplyAndCaptureStrictlyInsideLockAndLocalModeUpgrades(
 	if _, statErr := os.Stat(store.entryPath(soleBase.filename())); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("expected failed sole acquire journal removed, got %v", statErr)
 	}
+
+	// 5. P2-3: Failed write on upgrade rollback and failed write/unlink on release
+	// propagate explicit errors without silently leaving stale owners.
+	failBase := base
+	failBase.FileIndexLow = 0xAA
+	failBase.OriginalSDDL = "D:"
+	failReg, err := store.registerOwner(failBase, localPin, nil)
+	if err != nil {
+		t.Fatalf("registerOwner(failBase): %v", err)
+	}
+	rbWriteErr := errors.New("simulated journal write failure")
+	writeCalls := 0
+	store.writeFn = func(path string, data []byte, overwrite bool) error {
+		writeCalls++
+		if writeCalls == 2 {
+			return rbWriteErr
+		}
+		return os.WriteFile(path, data, 0o600)
+	}
+	_, err = store.updateOwnerMode(failReg.entryID, localPin, windowsSealModeReadOnly, livenessBothAlive, func(windowsSealMode, string) (bool, error) {
+		return false, applyErr
+	})
+	store.writeFn = nil
+	if !errors.Is(err, applyErr) || !errors.Is(err, rbWriteErr) || !errors.Is(err, errWindowsJournalWriteFailed) {
+		t.Fatalf("expected joined applyErr + errWindowsJournalWriteFailed, got %v", err)
+	}
+
+	// Failed unlink on final release returns errWindowsJournalUnlinkFailed.
+	unlinkErr := errors.New("simulated unlink denied")
+	store.removeFn = func(string) error { return unlinkErr }
+	_, _, err = store.releaseOwnerAndRestore(
+		failReg.entryID,
+		localPin,
+		"",
+		false,
+		livenessBothAlive,
+		nil,
+		func(string, bool) (bool, error) { return true, nil },
+	)
+	store.removeFn = nil
+	if !errors.Is(err, unlinkErr) || !errors.Is(err, errWindowsJournalUnlinkFailed) {
+		t.Fatalf("expected errWindowsJournalUnlinkFailed wrapping unlinkErr, got %v", err)
+	}
+	_ = os.Remove(store.entryPath(failReg.filename))
+
+	// 6. P2-5: Bounded Aliases persistence and deduplication in v2 journal.
+	aliasBase := base
+	aliasBase.FileIndexLow = 0xBB
+	aliasBase.OriginalSDDL = "D:"
+	aliasBase.Aliases = []string{`C:\rh\.claude`, `C:\alias\link1`, `c:\ALIAS\LINK1`}
+	aliasReg, err := store.registerOwner(aliasBase, peerRO, nil)
+	if err != nil {
+		t.Fatalf("registerOwner(aliasBase): %v", err)
+	}
+	extra := make([]string, 0, maxWindowsACLJournalAliases+5)
+	for i := range maxWindowsACLJournalAliases + 5 {
+		extra = append(extra, `C:\alias\extra-`+strings.Repeat("x", i+1))
+	}
+	if err := store.recordAliases(aliasReg.entryID, extra...); err != nil {
+		t.Fatalf("recordAliases: %v", err)
+	}
+	aliasEntry, err := store.readEntryFile(aliasReg.filename)
+	if err != nil {
+		t.Fatalf("readEntryFile(aliasBase): %v", err)
+	}
+	if len(aliasEntry.Aliases) != maxWindowsACLJournalAliases {
+		t.Fatalf("expected aliases bounded to %d, got %d", maxWindowsACLJournalAliases, len(aliasEntry.Aliases))
+	}
+	if !slices.Contains(aliasEntry.Aliases, `C:\alias\link1`) {
+		t.Fatalf("expected deduped alias link1 preserved, got %v", aliasEntry.Aliases)
+	}
 }
 
 func TestWindowsACLJournalCrossProcessLockSerializesConcurrentOwners(t *testing.T) {

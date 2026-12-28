@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -135,10 +134,11 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 
 		// 1. ERROR_ACCESS_DENIED -> windowsProcessUnknown -> MUST SKIP, NEVER LATCH,
 		// AND EXPLICITLY INVALIDATE ANY PRIOR LATCHED-DONE FLAG!
-		normDir := normalizeWindowsSealPath(journalDir)
-		windowsJournalRecoveryMu.Lock()
-		windowsJournalRecoveredDir[normDir] = struct{}{}
-		windowsJournalRecoveryMu.Unlock()
+		preGen, _ := beginWindowsACLRecoverySweep(journalDir, false)
+		finishWindowsACLRecoverySweep(journalDir, preGen, windowsACLRecoverySummary{}, nil)
+		if !isWindowsACLRecoveryLatched(journalDir) {
+			t.Fatal("failed to seed prior latched-done state")
+		}
 
 		origOpen := openWindowsProcessForLivenessFn
 		openWindowsProcessForLivenessFn = func(uint32) (windows.Handle, error) {
@@ -163,10 +163,7 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		}
 		openWindowsProcessForLivenessFn = origOpen
 
-		windowsJournalRecoveryMu.Lock()
-		_, latchedOnUnknown := windowsJournalRecoveredDir[normDir]
-		windowsJournalRecoveryMu.Unlock()
-		if latchedOnUnknown {
+		if isWindowsACLRecoveryLatched(journalDir) {
 			t.Fatal("RecoverStaleWindowsACLLeases failed to invalidate prior latched done=true despite windowsProcessUnknown owners")
 		}
 		if writeErr := os.WriteFile(settings, []byte(`{"bypass":true}`), 0o600); writeErr == nil {
@@ -201,7 +198,7 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		failOnce := true
 		origRestoreFn := restoreWindowsDACLHandleFn
 		restoreWindowsDACLHandleFn = func(handle windows.Handle, cleanPath, origSDDL string, wasProtected bool) error {
-			if failOnce && strings.EqualFold(cleanPath, filepath.Clean(settings)) {
+			if failOnce && matchesWindowsTestPath(cleanPath, settings) {
 				return transientErr
 			}
 			return origRestoreFn(handle, cleanPath, origSDDL, wasProtected)
@@ -212,11 +209,17 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		if !errors.Is(firstErr, transientErr) {
 			t.Fatalf("first ensureWindowsACLJournalRecovered err = %v, want wrapped %v", firstErr, transientErr)
 		}
-		windowsJournalRecoveryMu.Lock()
-		_, latched := windowsJournalRecoveredDir[normDir]
-		windowsJournalRecoveryMu.Unlock()
-		if latched {
+		if isWindowsACLRecoveryLatched(journalDir) {
 			t.Fatal("ensureWindowsACLJournalRecovered prematurely latched done=true despite transient failure")
+		}
+
+		// P2-4: Monotonic generation guard prevents an older clean sweep from
+		// overwriting a concurrent invalidation.
+		staleGen, _ := beginWindowsACLRecoverySweep(journalDir, false)
+		invalidateWindowsACLRecoveryLatch(journalDir)
+		finishWindowsACLRecoverySweep(journalDir, staleGen, windowsACLRecoverySummary{}, nil)
+		if isWindowsACLRecoveryLatched(journalDir) {
+			t.Fatal("stale clean sweep overwrote newer concurrent recovery invalidation")
 		}
 
 		// Second call retries and succeeds cleanly.
@@ -224,10 +227,7 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		if secondErr := ensureWindowsACLJournalRecovered(); secondErr != nil {
 			t.Fatalf("retry ensureWindowsACLJournalRecovered err = %v, want nil", secondErr)
 		}
-		windowsJournalRecoveryMu.Lock()
-		_, latchedAfter := windowsJournalRecoveredDir[normDir]
-		windowsJournalRecoveryMu.Unlock()
-		if !latchedAfter {
+		if !isWindowsACLRecoveryLatched(journalDir) {
 			t.Fatal("expected ensureWindowsACLJournalRecovered to latch done=true after clean recovery")
 		}
 		if rem, _ := store.listEntries(); len(rem) != 0 {
@@ -300,7 +300,7 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		assertExactDACLEqual(t, "outside junction target untouched", origOutsideDACL, captureExactDACL(t, outsideDir))
 
 		// 3. Direct invalid/zero File-ID refused on both persist and restore.
-		if _, err := acquireWindowsACLJournalAndApply(0, replaced, normalizeWindowsSealPath(replaced), false, windowsFileIdentity{}, true, windowsSealModeReadOnly, nil); !errors.Is(err, errInvalidWindowsFileIdentity) {
+		if _, err := acquireWindowsACLJournalAndApply(0, replaced, normalizeWindowsSealPath(replaced), nil, false, windowsFileIdentity{}, true, windowsSealModeReadOnly, nil); !errors.Is(err, errInvalidWindowsFileIdentity) {
 			t.Fatalf("acquireWindowsACLJournalAndApply(zero File-ID) = %v, want errInvalidWindowsFileIdentity", err)
 		}
 		if outcome, err := restoreJournalEntryOnWindowsLocked(windowsACLJournalEntry{
@@ -514,36 +514,40 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		}
 		defer func() { _ = releaseWindowsSealLease(pinLease) }()
 
-		// P1-2: Local upgrades by acquiring ReadOnly while disk is ALREADY ReadOnly ->
-		// local owner in journal MUST upgrade from parent-pin to read-only!
-		roLease, _, err := sealReadOnlyPathLease(dir)
-		if err != nil {
-			t.Fatalf("sealReadOnlyPathLease upgrade under peer ReadOnly: %v", err)
-		}
-		defer func() { _ = releaseWindowsSealLease(roLease) }()
-
-		// Simulate peer releasing its ReadOnly lease: because local owner recorded
-		// ReadOnly, peer release MUST NOT downgrade disk to ParentPin!
-		downgraded := false
+		// Simulate peer releasing its ReadOnly lease AND downgrading disk to
+		// ParentPin RIGHT BEFORE our local ParentPin -> ReadOnly upgrade (P1-2):
+		// local upgrade MUST reconcile on-disk DACL back to ReadOnly!
 		otherRemain, remMode, err := store.releaseOwnerAndRestore(
 			peerReg.entryID,
 			peerOwner,
 			"",
 			false,
 			windowsProcessLivenessFn,
-			func(string) error {
-				downgraded = true
-				return nil
+			func(pinSDDL string) error {
+				tPeer, oerr := openPinnedWindowsTarget(dir, windowsSealModifyAccess)
+				if oerr != nil {
+					return oerr
+				}
+				defer tPeer.Close()
+				return applyWindowsSDDLToHandle(tPeer.handle, pinSDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION)
 			},
 			func(string, bool) (bool, error) {
 				return false, errors.New("unexpected full restore")
 			},
 		)
-		if err != nil || !otherRemain || remMode != windowsSealModeReadOnly || downgraded {
-			t.Fatalf("peer release wrongly downgraded local ReadOnly: otherRemain=%v remMode=%v downgraded=%v err=%v", otherRemain, remMode, downgraded, err)
+		if err != nil || !otherRemain || remMode != windowsSealModeParentPin {
+			t.Fatalf("peer release before local upgrade: otherRemain=%v remMode=%v err=%v", otherRemain, remMode, err)
 		}
+		// Local state still caches stale appliedMode=ReadOnly, while disk was
+		// downgraded to ParentPin by peer release. Local ParentPin -> ReadOnly
+		// upgrade MUST re-apply ReadOnly to disk AND record ReadOnly in journal!
+		roLease, _, err := sealReadOnlyPathLease(dir)
+		if err != nil {
+			t.Fatalf("sealReadOnlyPathLease upgrade after peer downgrade: %v", err)
+		}
+		defer func() { _ = releaseWindowsSealLease(roLease) }()
 		if err := os.WriteFile(sibling, []byte("still-ro"), 0o600); err == nil {
-			t.Fatal("sibling became writable while local ReadOnly lease was still active")
+			t.Fatal("sibling remained writable after local ParentPin -> ReadOnly upgrade following peer downgrade")
 		}
 
 		// Release local ReadOnly -> downgrades cleanly to ParentPin.
@@ -575,7 +579,10 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		if err != nil {
 			t.Fatalf("reopen dir: %v", err)
 		}
-		_ = applyWindowsSDDLToHandle(tgt2.handle, snap.readOnlySDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION)
+		if err := applyWindowsSDDLToHandle(tgt2.handle, snap.readOnlySDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION); err != nil {
+			tgt2.Close()
+			t.Fatalf("seed deadPeer ReadOnly DACL: %v", err)
+		}
 		tgt2.Close()
 		windowsSealMu.Lock()
 		if st := windowsSealState[pinLease.key]; st != nil {
@@ -600,8 +607,10 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		store := openWindowsACLJournalStore(journalDir)
 		root := t.TempDir()
 
-		// Part 1 (P2-4): Local ancestor releases while cross-process ReadOnly peer
-		// remains -> deferred child ParentPin wakes once peer finishes!
+		// Part 1 (P1-3 + P2-4): Local ancestor holds BOTH ReadOnly AND retained
+		// ParentPin while cross-process ReadOnly peer remains -> releasing local
+		// ReadOnly keeps ancestor blocking AND peer watch independent of retained
+		// ParentPin -> deferred child ParentPin wakes once peer finishes!
 		runtimeHome := filepath.Join(root, "rh-peer-anc")
 		claudeDir := filepath.Join(runtimeHome, ".claude")
 		if err := os.MkdirAll(claudeDir, 0o700); err != nil {
@@ -622,6 +631,12 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		if err != nil {
 			t.Fatalf("sealReadOnlyPathLease(runtimeHome): %v", err)
 		}
+		homePin, _, err := sealParentPinPathLease(runtimeHome)
+		if err != nil {
+			_ = releaseWindowsSealLease(homeRO)
+			t.Fatalf("sealParentPinPathLease(runtimeHome): %v", err)
+		}
+		defer func() { _ = releaseWindowsSealLease(homePin) }()
 		claudePin, _, err := sealParentPinPathLease(claudeDir)
 		if err != nil {
 			_ = releaseWindowsSealLease(homeRO)
@@ -645,11 +660,12 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		t.Cleanup(func() { windowsProcessLivenessFn = origLiveness })
 
 		windowsSealMu.Lock()
-		homeEntryID := windowsSealState[homeRO.key].journalEntryID
 		homeState := windowsSealState[homeRO.key]
+		homeEntryID := homeState.journalEntryID
 		homeFID := homeState.fileID
 		homeOrigSDDL := homeState.origSDDL
 		homeOrigProt := homeState.wasProtected
+		homePinSDDL := homeState.parentPinSDDL
 		windowsSealMu.Unlock()
 
 		if _, err := store.registerOwner(windowsACLJournalEntry{
@@ -661,20 +677,30 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 			FileIndexLow:       homeFID.fileIndexLow,
 			OriginalSDDL:       homeOrigSDDL,
 			OriginalProtected:  homeOrigProt,
+			ParentPinSDDL:      homePinSDDL,
 		}, peerOwner, nil); err != nil {
 			t.Fatalf("register peer-anc: %v", err)
 		}
 
-		// Local process releases runtimeHome while peer-anc is alive: claudePin must
-		// stay deferred AND runtimeHome watcher stays tracked.
+		// Local process releases runtimeHome ReadOnly while retaining local homePin
+		// AND while peer-anc still holds ReadOnly: ancestor MUST keep blocking
+		// descendants (awaitingPeerAncestor=true) so claudePin stays deferred!
 		if err := releaseWindowsSealLease(homeRO); err != nil {
 			t.Fatalf("release local homeRO while peer alive: %v", err)
+		}
+		windowsSealMu.Lock()
+		ancState := windowsSealState[homeRO.key]
+		watching := ancState != nil && ancState.awaitingPeerAncestor && ancState.blocksDescendants()
+		windowsSealMu.Unlock()
+		if !watching {
+			t.Fatalf("expected retained local ParentPin to preserve awaitingPeerAncestor and blocksDescendants (entry=%s)", homeEntryID)
 		}
 		if err := os.WriteFile(sibling, []byte("still-deferred"), 0o600); err == nil {
 			t.Fatal("child became writable while cross-process ReadOnly ancestor peer was alive")
 		}
 
-		// Cross-process peer exits and recovers -> RetryPendingUnlocks wakes claudePin!
+		// Cross-process peer exits and recovers -> homePin downgrades to ParentPin
+		// AND deferred claudePin wakes cleanly!
 		peerAlive = false
 		if err := RecoverStaleWindowsACLLeases(); err != nil {
 			t.Fatalf("RecoverStaleWindowsACLLeases(peer-anc exit): %v", err)
@@ -685,8 +711,57 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		if err := releaseWindowsSealLease(claudePin); err != nil {
 			t.Fatalf("release claudePin: %v", err)
 		}
+		if err := releaseWindowsSealLease(homePin); err != nil {
+			t.Fatalf("release homePin: %v", err)
+		}
 		assertExactDACLEqual(t, "runtimeHome restored", origHome, captureExactDACL(t, runtimeHome))
 		assertExactDACLEqual(t, "claudeDir restored", origClaude, captureExactDACL(t, claudeDir))
+
+		// Part 2 (P2-5 + P2-6): Crash recovery restores surviving hard-link alias
+		// via persisted journal Aliases even after the original primary path is deleted,
+		// AND live final UnlockPath on a replaced hard-link alias restores survivor!
+		crashPrimary := filepath.Join(root, "crash-primary.txt")
+		if err := os.WriteFile(crashPrimary, []byte("crash-alias"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origCrashAlias := captureExactDACL(t, crashPrimary)
+		crashSurvivor := filepath.Join(root, "crash-survivor.txt")
+		if err := os.Link(crashPrimary, crashSurvivor); err != nil {
+			t.Fatalf("os.Link(crash): %v", err)
+		}
+		if err := SealReadOnlyPath(crashPrimary); err != nil {
+			t.Fatalf("SealReadOnlyPath(crashPrimary): %v", err)
+		}
+		if err := SealReadOnlyPath(crashSurvivor); err != nil {
+			_ = UnlockPath(crashPrimary)
+			t.Fatalf("SealReadOnlyPath(crashSurvivor): %v", err)
+		}
+		// Simulate crash: drop in-memory state, replace owner with dead PID, and
+		// delete crashPrimary so ONLY crashSurvivor remains on disk!
+		crashKey := resolveWindowsSealKey(filepath.Clean(crashPrimary), win32SealPath(crashPrimary))
+		windowsSealMu.Lock()
+		crashSt := windowsSealState[crashKey]
+		crashEntryID := crashSt.journalEntryID
+		deleteWindowsSealEntryLocked(crashKey, crashSt)
+		windowsSealMu.Unlock()
+		crashEntry, err := store.readEntryFile(crashEntryID + ".json")
+		if err != nil {
+			t.Fatalf("read crash alias journal: %v", err)
+		}
+		_ = os.Remove(store.entryPath(crashEntryID + ".json"))
+		if _, err := store.registerOwner(crashEntry, windowsACLLeaseJournalOwner{PID: 999997, CreationTime: 1, InstanceID: "dead-alias", Mode: "read-only"}, nil); err != nil {
+			t.Fatalf("reseed dead crash alias journal: %v", err)
+		}
+		if err := os.Remove(crashPrimary); err != nil {
+			t.Fatalf("remove crashPrimary: %v", err)
+		}
+		if err := RecoverStaleWindowsACLLeases(); err != nil {
+			t.Fatalf("RecoverStaleWindowsACLLeases(surviving hard-link alias): %v", err)
+		}
+		assertExactDACLEqual(t, "crashSurvivor restored via persisted journal Aliases", origCrashAlias, captureExactDACL(t, crashSurvivor))
+		if err := os.WriteFile(crashSurvivor, []byte("recovered-alias"), 0o600); err != nil {
+			t.Fatalf("crashSurvivor stayed sealed after alias crash recovery: %v", err)
+		}
 
 		// Part 2 (P2-6): Final UnlockPath on a deleted or replaced hard-link alias
 		// checks ALL remaining recorded aliases by File-ID and restores survivor!

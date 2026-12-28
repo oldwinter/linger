@@ -23,7 +23,8 @@ func useIsolatedWindowsJournalDir(t *testing.T) string {
 		ConfigureWindowsACLJournalDir(prevConfigured)
 		normDir := normalizeWindowsSealPath(journalDir)
 		windowsJournalRecoveryMu.Lock()
-		delete(windowsJournalRecoveredDir, normDir)
+		delete(windowsJournalCurrentGen, normDir)
+		delete(windowsJournalRecoveredGen, normDir)
 		windowsJournalRecoveryMu.Unlock()
 	})
 	return journalDir
@@ -406,7 +407,7 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 			return err
 		}
 		restoreWindowsDACLHandleFn = func(handle windows.Handle, cleanPath, sddl string, protected bool) error {
-			if strings.EqualFold(filepath.Clean(cleanPath), filepath.Clean(claudeDir)) {
+			if matchesWindowsTestPath(cleanPath, claudeDir) {
 				if reconcileAttempts.Add(1) == 1 {
 					return errors.New("simulated transient reconciliation failure")
 				}
@@ -487,7 +488,7 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 		failReconcile := true
 		origRestore := restoreWindowsDACLHandleFn
 		restoreWindowsDACLHandleFn = func(handle windows.Handle, cleanPath, sddl string, protected bool) error {
-			if failReconcile && strings.EqualFold(filepath.Clean(cleanPath), filepath.Clean(claudeDir)) {
+			if failReconcile && matchesWindowsTestPath(cleanPath, claudeDir) {
 				return persistErr
 			}
 			return origRestore(handle, cleanPath, sddl, protected)
