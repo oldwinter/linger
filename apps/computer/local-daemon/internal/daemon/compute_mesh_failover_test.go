@@ -951,3 +951,209 @@ func itoaSmall(n int) string {
 	}
 	return string([]rune{rune('0' + n/10), rune('0' + n%10)})
 }
+
+func TestComputeMeshR10SnapshotInvalidationDedupAndOmissionSafety(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 12, 28, 18, 0, 0, 0, time.UTC)
+	now := t0
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	setNow := func(ts time.Time) {
+		clockMu.Lock()
+		now = ts
+		clockMu.Unlock()
+	}
+
+	ctrl := NewLocalAiController("comp-mac-24gb")
+	ctrl.now = clock
+	ctrl.gameMode = computemesh.NewGameModeYieldController(computemesh.GameModeConfig{
+		Enabled:                       true,
+		EnterHoldDuration:             5 * time.Second,
+		CooldownDuration:              30 * time.Second,
+		ExternalGPUUtilThresholdPct:   65.0,
+		FullscreenGPUUtilThresholdPct: 45.0,
+		Now:                           clock,
+	})
+
+	extGPU := 85.0
+	ctrl.SetForegroundProbe(func(context.Context) computemesh.ForegroundContext {
+		return computemesh.ForegroundContext{
+			ProcessName:        "Cyberpunk2077",
+			IsFullscreen:       true,
+			ExternalGPUUtilPct: &extGPU,
+		}
+	})
+	telemetryProv := &fakeMeshTelemetryProvider{}
+	telemetryProv.Set(wire.SystemTelemetrySnapshot{
+		ObservedAt: now.Format(time.RFC3339),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "uma",
+			Thermal:      wire.SystemTelemetryThermal{State: "nominal"},
+		},
+	})
+	ctrl.SetSystemTelemetry(telemetryProv)
+
+	vramTotal := uint64(24) << 30
+	vramFree := uint64(18) << 30
+	vramUsed := uint64(6) << 30
+	peerSnap := wire.SystemTelemetrySnapshot{
+		ObservedAt: now.Format(time.RFC3339),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "discrete",
+			Memory: wire.SystemTelemetryMemory{
+				TotalBytes:        vramTotal,
+				UsedBytes:         vramUsed,
+				FreeHeadroomBytes: vramFree,
+				VramTotalBytes:    &vramTotal,
+				VramUsedBytes:     &vramUsed,
+				VramFreeBytes:     &vramFree,
+				MemoryPressure:    "normal",
+			},
+			Thermal: wire.SystemTelemetryThermal{State: "nominal"},
+		},
+	}
+
+	urlA := "http://100.64.50.1:18100/v1"
+	urlB := "http://192.168.50.1:18100/v1"
+
+	// P2-4: Save B-only t0 snapshot, add A@+2s on t0 heartbeat, replay B-only t0 at +3s -> Game-Mode MUST still migrate!
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r10",
+		DisplayName:     "Peer R10",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     urlB,
+		RTTMs:           500.0,
+		RTTMeasuredAt:   t0,
+		LastSeenAt:      t0,
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer B-only t0: %v", err)
+	}
+	var savedBOnly computemesh.PeerNode
+	for _, p := range ctrl.MeshRouter().SnapshotPeers() {
+		if p.PeerID == "peer-r10" {
+			savedBOnly = p.PeerNode
+		}
+	}
+	_, _ = ctrl.RefreshComputeMeshOnce(context.Background())
+
+	setNow(t0.Add(2 * time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r10",
+		DisplayName:     "Peer R10",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     urlB,
+		RTTMs:           500.0,
+		RTTMeasuredAt:   t0,
+		AltEndpoints: []computemesh.PeerEndpoint{
+			{Source: computemesh.DiscoverySourceTailscale, URL: urlA, RTTMs: 9.0, MeasuredAt: t0.Add(2 * time.Second)},
+		},
+		LastSeenAt: t0,
+		Telemetry:  peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer add A@+2s: %v", err)
+	}
+	setNow(t0.Add(3 * time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(savedBOnly); err != nil {
+		t.Fatalf("UpsertPeer replay savedBOnly: %v", err)
+	}
+	setNow(t0.Add(6 * time.Second))
+	_, actMigrate := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actMigrate.Kind != computemesh.YieldActionMigrateToPeer || actMigrate.TargetPeerID != "peer-r10" {
+		t.Fatalf("P2-4: expected Game-Mode migration to peer-r10 after B-only t0 replay, got %+v", actMigrate)
+	}
+
+	// P2-3: Rejected older heartbeat (+1s) carrying newer explicit invalidation (-1ms @ +7s) must pause Game-Mode!
+	setNow(t0.Add(8 * time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r10",
+		DisplayName:     "Peer R10",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     urlB,
+		RTTMs:           500.0,
+		RTTMeasuredAt:   t0.Add(6 * time.Second),
+		LastSeenAt:      t0.Add(6 * time.Second),
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer advance hb to +6s: %v", err)
+	}
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r10",
+		DisplayName:     "Peer R10",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceTailscale,
+		EndpointURL:     urlA,
+		RTTMs:           9.0,
+		RTTMeasuredAt:   t0.Add(6 * time.Second),
+		LastSeenAt:      t0.Add(6 * time.Second),
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer A@+6s: %v", err)
+	}
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r10",
+		DisplayName:     "Peer R10 Stale",
+		Online:          false,
+		DiscoverySource: computemesh.DiscoverySourceTailscale,
+		EndpointURL:     urlA,
+		RTTMs:           -1.0,
+		RTTMeasuredAt:   t0.Add(7 * time.Second),
+		LastSeenAt:      t0.Add(time.Second),
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer rejected +1s hb with +7s invalidation: %v", err)
+	}
+	_, actPause := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actPause.Kind != computemesh.YieldActionPauseBackgroundModels || actPause.TargetPeerID != "" {
+		t.Fatalf("P2-3: expected Game-Mode pause after +7s invalidation on rejected +1s hb, got %+v", actPause)
+	}
+
+	// P2-1 Repro A: Reimport SnapshotPeers() at +10s (heartbeat +10s, invalidAt +7s) then deliver valid +9s at +11s -> Game-Mode migrates!
+	setNow(t0.Add(10 * time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r10",
+		DisplayName:     "Peer R10",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceTailscale,
+		EndpointURL:     urlA,
+		RTTMs:           -1.0,
+		RTTMeasuredAt:   t0.Add(7 * time.Second),
+		LastSeenAt:      t0.Add(10 * time.Second),
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer +10s hb with +7s invalid: %v", err)
+	}
+	for _, p := range ctrl.MeshRouter().SnapshotPeers() {
+		if p.PeerID == "peer-r10" {
+			if err := ctrl.MeshRouter().UpsertPeer(p.PeerNode); err != nil {
+				t.Fatalf("UpsertPeer reimport snapshot: %v", err)
+			}
+		}
+	}
+	setNow(t0.Add(11 * time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r10",
+		DisplayName:     "Peer R10",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceTailscale,
+		EndpointURL:     urlA,
+		RTTMs:           9.0,
+		RTTMeasuredAt:   t0.Add(9 * time.Second),
+		LastSeenAt:      t0.Add(11 * time.Second),
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer valid +9s at +11s: %v", err)
+	}
+	_, actRecover := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actRecover.Kind != computemesh.YieldActionMigrateToPeer || actRecover.TargetPeerID != "peer-r10" {
+		t.Fatalf("P2-1: expected Game-Mode recovery with +9s valid RTT after snapshot reimport, got %+v", actRecover)
+	}
+}
