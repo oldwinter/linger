@@ -330,18 +330,28 @@ func buildOperationSandboxPolicy(
 			readOnlyPaths = append(readOnlyPaths, localworkspace.BYORManagedReadOnlyPaths(spec.Provider, runtimeHomePath)...)
 		}
 	}
+	var sealedFilesInWritableDirs []string
 	if spec.Provider == "claude" {
-		// On darwin (Seatbelt) and windows (NTFS DACL, existing files; absent
-		// creation prevention tracked in #2903), seal Claude settings paths.
-		// On linux (Landlock), skip per-file ReadOnlyPaths under writable dirs
-		// so Landlock's ancestor expansion does not strip writeDir | readDir
-		// from runtimeHome/.claude/ (tracked in #2903).
+		// On darwin (Seatbelt) and windows (NTFS DACL after pre-materializing
+		// absent managed <runtimeHome> files as "{}\n"; same-SID owner
+		// WRITE_DAC boundary tracked in https://github.com/oldwinter/linger/issues/3012),
+		// seal Claude settings in ReadOnlyPaths. On linux, pre-materialize
+		// absent managed <runtimeHome> files and route paths to
+		// SealedFilesInWritableDirs so outer bwrap seals them while inner
+		// Landlock keeps <runtimeHome> and .claude/ writable for sibling files.
 		if !readOnlySweep {
-			readOnlyPaths = appendClaudeSettingsReadOnlyPaths(readOnlyPaths, runtime.GOOS, runtimeHomePath, spec.Environment)
+			if err := ensureManagedClaudeSettingsFilesForOS(runtime.GOOS, runtimeHomePath); err != nil && logger != nil {
+				logger.Warn("process.sandbox.claude_settings_prematerialize_failed", "error", err)
+			}
+			readOnlyPaths, sealedFilesInWritableDirs = appendClaudeSettingsSealPaths(
+				readOnlyPaths, sealedFilesInWritableDirs, runtime.GOOS, runtimeHomePath, spec.Environment,
+			)
 		} else {
 			// runtimeHomePath is already read-only in sweep mode; still seal any
 			// explicit CLAUDE_CONFIG_DIR override configured in the environment.
-			readOnlyPaths = appendClaudeSettingsReadOnlyPaths(readOnlyPaths, runtime.GOOS, "", spec.Environment)
+			readOnlyPaths, sealedFilesInWritableDirs = appendClaudeSettingsSealPaths(
+				readOnlyPaths, sealedFilesInWritableDirs, runtime.GOOS, "", spec.Environment,
+			)
 		}
 	}
 	var writablePaths []string
@@ -394,7 +404,8 @@ func buildOperationSandboxPolicy(
 	}
 	basePolicy := sandbox.Policy{
 		ReadOnlySweep: readOnlySweep, ReadOnlyPaths: readOnlyPaths,
-		ReadablePaths: appendContextReadablePaths(spec), WritablePaths: writablePaths,
+		SealedFilesInWritableDirs: sealedFilesInWritableDirs,
+		ReadablePaths:             appendContextReadablePaths(spec), WritablePaths: writablePaths,
 		DeniedPaths: deniedPaths, AllowNetworkOutbound: true,
 	}.WithDesktopBridgeIsolation(stateDir, desktopBridgeSocket)
 	policy := &basePolicy

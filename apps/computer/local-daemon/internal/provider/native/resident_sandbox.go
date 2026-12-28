@@ -85,6 +85,7 @@ func residentSandboxFingerprint(profile Profile) string {
 	writeField("read_only_sweep", strconv.FormatBool(policy.ReadOnlySweep))
 	writeField("allow_network_outbound", strconv.FormatBool(policy.AllowNetworkOutbound))
 	writePaths("read_only", policy.ReadOnlyPaths, false)
+	writePaths("sealed_files_in_writable_dirs", policy.SealedFilesInWritableDirs, false)
 	writePaths("readable", policy.ReadablePaths, false)
 	writePaths("writable", policy.WritablePaths, true)
 	writePaths("denied", policy.DeniedPaths, false)

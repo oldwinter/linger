@@ -19,6 +19,8 @@ const (
 	helperStderrTail  = 32 << 10
 )
 
+var applySandboxFn = sandbox.Apply
+
 // ownedCommand is the package's only construction of operating-system
 // children. The child runs inv.Program with Leading then args, in exactly
 // inv.Env, prepared for process-tree ownership. Cancelling ctx kills the
@@ -35,7 +37,7 @@ func ownedCommand(ctx context.Context, inv Invocation, args ...string) *exec.Cmd
 	cmd.Cancel = func() error { return process.Signal(cmd, syscall.SIGKILL) }
 	process.Prepare(cmd)
 	if inv.SandboxPolicy != nil {
-		applied, err := sandbox.Apply(cmd, *inv.SandboxPolicy, inv.SandboxApplyOptions)
+		applied, err := applySandboxFn(cmd, *inv.SandboxPolicy, inv.SandboxApplyOptions)
 		if err != nil {
 			logger := inv.SandboxApplyOptions.Logger
 			if logger == nil {

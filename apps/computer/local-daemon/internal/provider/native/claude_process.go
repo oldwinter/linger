@@ -46,20 +46,21 @@ func (g claudeOwnedGroup) release() { process.Release(g.cmd) }
 // claudeProcess is one Claude CLI child. It serves one turn at a time and
 // may park between turns as a resident.
 type claudeProcess struct {
-	pid           int
-	group         claudeGroup
-	stdin         io.WriteCloser
-	stdout        io.ReadCloser
-	stderr        io.ReadCloser
-	stderrSnippet *errorTail
-	shape         *claudeShape
-	lineageOpID   string
-	workDir       string
-	front         *mcpFront
-	mcpPath       string
-	mcpCleanup    func()
-	release       func() error
-	conv          *claudeConversation
+	pid             int
+	group           claudeGroup
+	stdin           io.WriteCloser
+	stdout          io.ReadCloser
+	stderr          io.ReadCloser
+	stderrSnippet   *errorTail
+	shape           *claudeShape
+	lineageOpID     string
+	workDir         string
+	front           *mcpFront
+	mcpPath         string
+	mcpCleanup      func()
+	sandboxCleanups []func()
+	release         func() error
+	conv            *claudeConversation
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -450,6 +451,11 @@ func (p *claudeProcess) releaseResources() {
 			p.mcpCleanup()
 		} else {
 			claudeRemoveMCPConfig(p.mcpPath)
+		}
+		cleanups := p.sandboxCleanups
+		p.sandboxCleanups = nil
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
 		}
 		if p.release != nil {
 			if err := p.release(); err != nil && logger != nil {

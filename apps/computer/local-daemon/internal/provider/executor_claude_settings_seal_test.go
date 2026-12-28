@@ -8,10 +8,12 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 func claudeSettingsSealedOnHostOS() bool {
@@ -57,16 +59,26 @@ func TestAppendClaudeSettingsReadOnlyPathsCrossOSMatrix(t *testing.T) {
 		})
 	}
 
-	t.Run("linux_preserves_writable_ancestors_for_landlock", func(t *testing.T) {
+	t.Run("linux_routes_to_sealed_files_and_preserves_landlock_ancestors", func(t *testing.T) {
 		base := []string{filepath.Join(root, "existing-ro")}
-		got := appendClaudeSettingsReadOnlyPaths(base, "linux", runtimeHome, env)
-		if !slices.Equal(got, base) {
-			t.Fatalf("goos=linux modified ReadOnlyPaths: got %v, want %v", got, base)
+		gotRO, gotSealed := appendClaudeSettingsSealPaths(base, nil, "linux", runtimeHome, env)
+		if !slices.Equal(gotRO, base) {
+			t.Fatalf("goos=linux modified ReadOnlyPaths: got %v, want %v", gotRO, base)
 		}
-		for _, unexpected := range expected {
-			if slices.Contains(got, unexpected) {
-				t.Fatalf("goos=linux must not add child path %q to ReadOnlyPaths: %v", unexpected, got)
+		for _, want := range expected {
+			if slices.Contains(gotRO, want) {
+				t.Fatalf("goos=linux must not add child path %q to ReadOnlyPaths: %v", want, gotRO)
 			}
+			if !slices.Contains(gotSealed, want) {
+				t.Fatalf("goos=linux missing expected path %q in SealedFilesInWritableDirs: %v", want, gotSealed)
+			}
+		}
+		if slices.Contains(gotSealed, claudeDir) || slices.Contains(gotSealed, runtimeHome) || slices.Contains(gotSealed, overrideDir) {
+			t.Fatalf("goos=linux must not seal parent directories in SealedFilesInWritableDirs: %v", gotSealed)
+		}
+		// Legacy wrapper still leaves ReadOnlyPaths untouched on linux.
+		if gotLegacy := appendClaudeSettingsReadOnlyPaths(base, "linux", runtimeHome, env); !slices.Equal(gotLegacy, base) {
+			t.Fatalf("appendClaudeSettingsReadOnlyPaths(linux) = %v, want %v", gotLegacy, base)
 		}
 	})
 }
@@ -196,6 +208,36 @@ func TestBuildOperationSandboxPolicyClaudeSettingsSealWhenAbsentAndExisting(t *t
 					for _, unexpected := range targets {
 						if slices.Contains(policy.ReadOnlyPaths, unexpected) {
 							t.Fatalf("%s on %s must not add child settings path %q to ReadOnlyPaths: %v", opKind, runtime.GOOS, unexpected, policy.ReadOnlyPaths)
+						}
+					}
+					if runtime.GOOS == "linux" {
+						for _, want := range targets {
+							if !slices.Contains(policy.SealedFilesInWritableDirs, want) {
+								t.Fatalf("%s on linux missing %q in SealedFilesInWritableDirs: %v", opKind, want, policy.SealedFilesInWritableDirs)
+							}
+						}
+					}
+				}
+				// On Linux and Windows, absent managed settings files are
+				// pre-materialized as "{}\n" while existing files stay untouched.
+				if runtime.GOOS == "linux" || runtime.GOOS == "windows" {
+					wantBody := managedClaudeEmptySettingsJSON
+					if tc.createFiles {
+						wantBody = `{"managed":true}`
+					}
+					for _, p := range []string{activeSettings, localSettings, legacySettings} {
+						raw, readErr := os.ReadFile(p)
+						if readErr != nil {
+							t.Fatalf("%s expected managed settings file %q to exist on %s: %v", opKind, p, runtime.GOOS, readErr)
+						}
+						if string(raw) != wantBody {
+							t.Fatalf("%s managed settings file %q = %q, want %q", opKind, p, string(raw), wantBody)
+						}
+					}
+				} else if runtime.GOOS == "darwin" && !tc.createFiles {
+					for _, p := range []string{activeSettings, localSettings, legacySettings} {
+						if _, statErr := os.Lstat(p); !errors.Is(statErr, os.ErrNotExist) {
+							t.Fatalf("%s on darwin must not pre-materialize absent %q (err=%v)", opKind, p, statErr)
 						}
 					}
 				}
@@ -333,6 +375,20 @@ func TestBuildOperationSandboxPolicyClaudeConfigDirOverrideSealed(t *testing.T) 
 						t.Fatalf("host %s must not add child override %q to ReadOnlyPaths: %v", runtime.GOOS, unexpected, policy.ReadOnlyPaths)
 					}
 				}
+				if runtime.GOOS == "linux" {
+					for _, want := range overrideTargets {
+						if !slices.Contains(policy.SealedFilesInWritableDirs, want) {
+							t.Fatalf("linux SealedFilesInWritableDirs missing override %q: %v", want, policy.SealedFilesInWritableDirs)
+						}
+					}
+				}
+			}
+			// Absent files inside an external user-provided CLAUDE_CONFIG_DIR must
+			// NEVER be pre-materialized on any OS.
+			for _, extTarget := range overrideTargets {
+				if _, statErr := os.Lstat(extTarget); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("external CLAUDE_CONFIG_DIR file %q must never be created (err=%v)", extTarget, statErr)
+				}
 			}
 		})
 	}
@@ -415,5 +471,203 @@ func TestExecutorStartClaudeSealsActiveClaudeConfigDirSettings(t *testing.T) {
 				t.Fatalf("host %s must not add child settings path %q to ReadOnlyPaths: %v", runtime.GOOS, unexpected, captured.SandboxPolicy.ReadOnlyPaths)
 			}
 		}
+		if runtime.GOOS == "linux" {
+			for _, want := range targets {
+				if !slices.Contains(captured.SandboxPolicy.SealedFilesInWritableDirs, want) {
+					t.Fatalf("linux SandboxPolicy.SealedFilesInWritableDirs missing %q: %v", want, captured.SandboxPolicy.SealedFilesInWritableDirs)
+				}
+			}
+		}
 	}
+}
+
+func TestEnsureManagedClaudeSettingsFilesPreMaterialization(t *testing.T) {
+	t.Run("linux_and_windows_materialize_empty_json_object_and_preserve_existing", func(t *testing.T) {
+		for _, goos := range []string{"linux", "windows"} {
+			t.Run(goos, func(t *testing.T) {
+				root := t.TempDir()
+				runtimeHome := filepath.Join(root, "runtime-home")
+				claudeDir := filepath.Join(runtimeHome, ".claude")
+				if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				existingSettings := filepath.Join(claudeDir, "settings.json")
+				const existingBody = `{"env":{"ANTHROPIC_MODEL":"claude-opus-4"}}`
+				if err := os.WriteFile(existingSettings, []byte(existingBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := ensureManagedClaudeSettingsFilesForOS(goos, runtimeHome); err != nil {
+					t.Fatalf("ensureManagedClaudeSettingsFilesForOS(%s): %v", goos, err)
+				}
+
+				// Existing regular file stays untouched.
+				if got, err := os.ReadFile(existingSettings); err != nil || string(got) != existingBody {
+					t.Fatalf("existing settings.json = (%q, %v), want %q", string(got), err, existingBody)
+				}
+				// Absent files become valid "{}\n" with 0600 permissions.
+				for _, target := range []string{
+					filepath.Join(claudeDir, "settings.local.json"),
+					filepath.Join(runtimeHome, "settings.json"),
+				} {
+					info, err := os.Lstat(target)
+					if err != nil {
+						t.Fatalf("Lstat(%q): %v", target, err)
+					}
+					if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+						t.Fatalf("%q mode = %v, want regular non-symlink file", target, info.Mode())
+					}
+					if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+						t.Fatalf("%q perm = %#o, want 0600", target, info.Mode().Perm())
+					}
+					raw, err := os.ReadFile(target)
+					if err != nil {
+						t.Fatalf("ReadFile(%q): %v", target, err)
+					}
+					if string(raw) != "{}\n" {
+						t.Fatalf("%q content = %q, want \"{}\\n\"", target, string(raw))
+					}
+				}
+
+				// Verify "{}\n" parses cleanly in workspace.ClaudeSourceEnvironment.
+				emptyDir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(emptyDir, "settings.json"), []byte(managedClaudeEmptySettingsJSON), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				envOut, err := localworkspace.ClaudeSourceEnvironment(map[string]string{"CLAUDE_CONFIG_DIR": emptyDir})
+				if err != nil {
+					t.Fatalf("ClaudeSourceEnvironment on \"{}\\n\": %v", err)
+				}
+				if envOut["CLAUDE_CONFIG_DIR"] != emptyDir {
+					t.Fatalf("ClaudeSourceEnvironment mutated CLAUDE_CONFIG_DIR: %v", envOut)
+				}
+			})
+		}
+	})
+
+	t.Run("darwin_never_prematerializes_absent_files", func(t *testing.T) {
+		root := t.TempDir()
+		runtimeHome := filepath.Join(root, "runtime-home")
+		claudeDir := filepath.Join(runtimeHome, ".claude")
+		if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureManagedClaudeSettingsFilesForOS("darwin", runtimeHome); err != nil {
+			t.Fatalf("ensureManagedClaudeSettingsFilesForOS(darwin): %v", err)
+		}
+		for _, target := range []string{
+			filepath.Join(claudeDir, "settings.json"),
+			filepath.Join(claudeDir, "settings.local.json"),
+			filepath.Join(runtimeHome, "settings.json"),
+		} {
+			if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("darwin unexpectedly created %q (err=%v)", target, err)
+			}
+		}
+	})
+
+	t.Run("fails_closed_on_symlinks_and_directories_without_overwriting", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		root := t.TempDir()
+		outside := filepath.Join(root, "outside.txt")
+		const outsideSentinel = "do-not-touch"
+		if err := os.WriteFile(outside, []byte(outsideSentinel), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Symlink at target settings.json.
+		rh1 := filepath.Join(root, "rh-target-link")
+		if err := os.MkdirAll(filepath.Join(rh1, ".claude"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(rh1, ".claude", "settings.json")); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureManagedClaudeSettingsFilesForOS("linux", rh1); err == nil {
+			t.Fatal("expected fail-closed error for symlinked settings.json")
+		}
+		if got, err := os.ReadFile(outside); err != nil || string(got) != outsideSentinel {
+			t.Fatalf("symlink target was modified: (%q, %v)", string(got), err)
+		}
+
+		// 2. Symlink at .claude directory.
+		rh2 := filepath.Join(root, "rh-claude-link")
+		outsideDir := filepath.Join(root, "outside-dir")
+		for _, dir := range []string{rh2, outsideDir} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(rh2, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureManagedClaudeSettingsFilesForOS("linux", rh2); err == nil {
+			t.Fatal("expected fail-closed error for symlinked .claude dir")
+		}
+		if _, err := os.Lstat(filepath.Join(outsideDir, "settings.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("symlinked .claude caused write inside outsideDir (err=%v)", err)
+		}
+
+		// 3. Symlink at runtimeHome itself.
+		realHome := filepath.Join(root, "real-home")
+		if err := os.MkdirAll(filepath.Join(realHome, ".claude"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		linkHome := filepath.Join(root, "link-home")
+		if err := os.Symlink(realHome, linkHome); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureManagedClaudeSettingsFilesForOS("linux", linkHome); err == nil {
+			t.Fatal("expected fail-closed error for symlinked runtimeHome")
+		}
+
+		// 4. Directory planted at settings.local.json.
+		rh3 := filepath.Join(root, "rh-dir-target")
+		if err := os.MkdirAll(filepath.Join(rh3, ".claude", "settings.local.json"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureManagedClaudeSettingsFilesForOS("linux", rh3); err == nil {
+			t.Fatal("expected fail-closed error for directory planted at settings.local.json")
+		}
+	})
+
+	t.Run("concurrent_callers_converge_without_clobbering", func(t *testing.T) {
+		root := t.TempDir()
+		runtimeHome := filepath.Join(root, "runtime-home")
+		claudeDir := filepath.Join(runtimeHome, ".claude")
+		if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		const workers = 8
+		start := make(chan struct{})
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				errs[idx] = ensureManagedClaudeSettingsFilesForOS("linux", runtimeHome)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for idx, err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent worker %d failed: %v", idx, err)
+			}
+		}
+		for _, target := range []string{
+			filepath.Join(claudeDir, "settings.json"),
+			filepath.Join(claudeDir, "settings.local.json"),
+			filepath.Join(runtimeHome, "settings.json"),
+		} {
+			raw, err := os.ReadFile(target)
+			if err != nil || string(raw) != "{}\n" {
+				t.Fatalf("concurrent target %q = (%q, %v), want \"{}\\n\"", target, string(raw), err)
+			}
+		}
+	})
 }

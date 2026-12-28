@@ -210,6 +210,9 @@ func TestPolicyValidationAndDefaults(t *testing.T) {
 
 	for _, bad := range []Policy{
 		{ReadOnlyPaths: []string{"relative/path"}},
+		{SealedFilesInWritableDirs: []string{"relative/settings.json"}},
+		{SealedFilesInWritableDirs: []string{""}},
+		{SealedFilesInWritableDirs: []string{filepath.Join(home, "bad\nsettings.json")}},
 		{WritablePaths: []string{""}},
 		{DeniedPaths: []string{filepath.Join(home, "bad\npath")}},
 		{ReadablePaths: []string{filepath.Join(home, "bad\x00path")}},

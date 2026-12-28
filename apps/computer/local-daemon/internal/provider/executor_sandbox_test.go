@@ -342,6 +342,7 @@ func TestBuildOperationSandboxPolicyPrepareMatchesRunStart(t *testing.T) {
 				if prepPolicy.ReadOnlySweep != runPolicy.ReadOnlySweep ||
 					prepPolicy.AllowNetworkOutbound != runPolicy.AllowNetworkOutbound ||
 					!slices.Equal(prepPolicy.ReadOnlyPaths, runPolicy.ReadOnlyPaths) ||
+					!slices.Equal(prepPolicy.SealedFilesInWritableDirs, runPolicy.SealedFilesInWritableDirs) ||
 					!slices.Equal(prepPolicy.ReadablePaths, runPolicy.ReadablePaths) ||
 					!slices.Equal(prepPolicy.WritablePaths, runPolicy.WritablePaths) ||
 					!slices.Equal(prepPolicy.DeniedPaths, runPolicy.DeniedPaths) ||

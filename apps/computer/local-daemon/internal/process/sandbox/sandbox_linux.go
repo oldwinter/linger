@@ -21,8 +21,13 @@ import (
 )
 
 var (
-	linuxProbeOnce sync.Once
-	linuxProbeCaps Capabilities
+	linuxProbeOnce     sync.Once
+	linuxProbeCaps     Capabilities
+	bwrapProbeMu       sync.Mutex
+	bwrapVerifiedPath  string
+	bwrapVerifiedMtime int64
+	bwrapVerifiedSize  int64
+	probeBwrapBinaryFn = probeBwrapBinary
 )
 
 // landlockRulesetAttrV1 matches the ABI v1 prefix of struct
@@ -43,7 +48,7 @@ func Probe() Capabilities {
 
 func probeLinuxSandbox() Capabilities {
 	abi, err := landlockABIVersion()
-	bwrapPath := probeBwrapBinary()
+	bwrapPath := probeBwrapBinaryFn()
 	if err == nil && abi >= 1 {
 		return Capabilities{
 			Available:         true,
@@ -91,10 +96,30 @@ func probeBwrapBinary() string {
 	if err != nil {
 		return ""
 	}
+	info, statErr := os.Stat(path)
+	if statErr != nil || info.IsDir() {
+		return ""
+	}
+	mtime := info.ModTime().UnixNano()
+	size := info.Size()
+
+	bwrapProbeMu.Lock()
+	if bwrapVerifiedPath == path && bwrapVerifiedMtime == mtime && bwrapVerifiedSize == size {
+		bwrapProbeMu.Unlock()
+		return path
+	}
+	bwrapProbeMu.Unlock()
+
 	cmd := exec.Command(path, "--ro-bind", "/", "/", "--", "/bin/true")
 	if cmd.Run() != nil {
 		return ""
 	}
+
+	bwrapProbeMu.Lock()
+	bwrapVerifiedPath = path
+	bwrapVerifiedMtime = mtime
+	bwrapVerifiedSize = size
+	bwrapProbeMu.Unlock()
 	return path
 }
 
@@ -234,7 +259,7 @@ func WrapCommand(ctx context.Context, policy Policy, name string, args ...string
 	if err := policy.Validate(); err != nil {
 		return nil, err
 	}
-	bwrapPath := probeBwrapBinary()
+	bwrapPath := probeBwrapBinaryFn()
 	if bwrapPath == "" {
 		return nil, fmt.Errorf("%w: bwrap is unavailable; use ExecSandboxed with Landlock LSM", ErrSandboxUnavailable)
 	}
@@ -242,58 +267,19 @@ func WrapCommand(ctx context.Context, policy Policy, name string, args ...string
 	if err != nil {
 		return nil, err
 	}
-	bwrapArgs := buildBwrapArgs(policy, resolvedBin, args)
+	bwrapArgs, err := buildBwrapArgsChecked(policy, resolvedBin, args)
+	if err != nil {
+		return nil, err
+	}
 	return exec.CommandContext(ctx, bwrapPath, bwrapArgs...), nil
 }
 
 func buildBwrapArgs(policy Policy, resolvedBin string, targetArgs []string) []string {
-	bwrapArgs := []string{"--die-with-parent"}
-	if policy.ReadOnlySweep {
-		bwrapArgs = append(bwrapArgs, "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc")
-		if _, err := os.Stat("/dev/pts"); err == nil {
-			bwrapArgs = append(bwrapArgs, "--dev-bind", "/dev/pts", "/dev/pts")
-		}
-		if _, err := os.Stat("/sys"); err == nil {
-			bwrapArgs = append(bwrapArgs, "--ro-bind", "/sys", "/sys")
-		}
-		for _, p := range canonicalList(policy.WritablePaths) {
-			if _, statErr := os.Stat(p); statErr == nil {
-				bwrapArgs = append(bwrapArgs, "--bind", p, p)
-			}
-		}
-	} else {
-		bwrapArgs = append(bwrapArgs, "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc")
-		if _, err := os.Stat("/dev/pts"); err == nil {
-			bwrapArgs = append(bwrapArgs, "--dev-bind", "/dev/pts", "/dev/pts")
-		}
-		if _, err := os.Stat("/sys"); err == nil {
-			bwrapArgs = append(bwrapArgs, "--ro-bind", "/sys", "/sys")
-		}
-		for _, mount := range []string{"/tmp", "/run", "/dev/shm"} {
-			if _, err := os.Stat(mount); err == nil {
-				bwrapArgs = append(bwrapArgs, "--bind", mount, mount)
-			}
-		}
+	args, err := buildBwrapArgsChecked(policy, resolvedBin, targetArgs)
+	if err != nil {
+		return nil
 	}
-	for _, p := range canonicalList(policy.ReadOnlyPaths) {
-		if _, statErr := os.Stat(p); statErr == nil {
-			bwrapArgs = append(bwrapArgs, "--ro-bind", p, p)
-		}
-	}
-	for _, p := range canonicalList(slices.Concat(policy.DeniedPaths, policy.DeniedUnixSockets)) {
-		info, statErr := os.Stat(p)
-		if statErr != nil {
-			continue
-		}
-		if info.IsDir() {
-			bwrapArgs = append(bwrapArgs, "--tmpfs", p)
-		} else {
-			bwrapArgs = append(bwrapArgs, "--ro-bind", "/dev/null", p)
-		}
-	}
-	bwrapArgs = append(bwrapArgs, "--", resolvedBin)
-	bwrapArgs = append(bwrapArgs, targetArgs...)
-	return bwrapArgs
+	return args
 }
 
 func hasActiveBwrapRules(policy Policy) bool {
@@ -302,6 +288,11 @@ func hasActiveBwrapRules(policy Policy) bool {
 	}
 	for _, p := range canonicalList(policy.ReadOnlyPaths) {
 		if _, err := os.Lstat(p); err == nil {
+			return true
+		}
+	}
+	for _, p := range policy.SealedFilesInWritableDirs {
+		if _, err := os.Lstat(filepath.Clean(p)); err == nil {
 			return true
 		}
 	}
@@ -328,16 +319,45 @@ func applyPlatform(cmd *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, er
 	}
 
 	if caps.Backend == BackendLandlock && strings.TrimSpace(opts.HelperExecutable) != "" {
-		rawJSON, err := json.Marshal(policy)
+		sealedFiles, err := resolveSealedFilesForBwrap(policy.SealedFilesInWritableDirs)
+		if err != nil {
+			return Applied{}, err
+		}
+		innerPolicy := policy
+		innerPolicy.SealedFilesInWritableDirs = nil
+		rawJSON, err := json.Marshal(innerPolicy)
 		if err != nil {
 			return Applied{}, fmt.Errorf("marshal landlock policy: %w", err)
 		}
 		encoded := base64.RawURLEncoding.EncodeToString(rawJSON)
-		wrappedArgs := make([]string, 0, len(opts.HelperLeadingArgs)+len(targetArgs)+5)
+		helperTail := make([]string, 0, len(opts.HelperLeadingArgs)+len(targetArgs)+4)
+		helperTail = append(helperTail, opts.HelperLeadingArgs...)
+		helperTail = append(helperTail, "--policy-json", encoded, "--", targetPath)
+		helperTail = append(helperTail, targetArgs...)
+
+		if len(sealedFiles) > 0 {
+			if bwrapPath := probeBwrapBinaryFn(); bwrapPath != "" {
+				bwrapArgs := buildBwrapSealLayerArgs(policy, sealedFiles, opts.HelperExecutable, helperTail)
+				cmd.Path = bwrapPath
+				cmd.Args = append([]string{bwrapPath}, bwrapArgs...)
+				return Applied{
+					Enforced: true,
+					Backend:  BackendLandlock,
+				}, nil
+			}
+			if opts.Logger != nil {
+				opts.Logger.Warn("process.sandbox.claude_settings_unsealed",
+					"os", runtime.GOOS,
+					"read_only_sweep", policy.ReadOnlySweep,
+					"reason", "bwrap unavailable; degrading to Landlock-only without per-file read-only mounts",
+					"sealed_file_count", len(sealedFiles),
+				)
+			}
+		}
+
+		wrappedArgs := make([]string, 0, 1+len(helperTail))
 		wrappedArgs = append(wrappedArgs, opts.HelperExecutable)
-		wrappedArgs = append(wrappedArgs, opts.HelperLeadingArgs...)
-		wrappedArgs = append(wrappedArgs, "--policy-json", encoded, "--", targetPath)
-		wrappedArgs = append(wrappedArgs, targetArgs...)
+		wrappedArgs = append(wrappedArgs, helperTail...)
 		cmd.Path = opts.HelperExecutable
 		cmd.Args = wrappedArgs
 		return Applied{
@@ -347,8 +367,11 @@ func applyPlatform(cmd *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, er
 	}
 
 	if hasActiveBwrapRules(policy) {
-		if bwrapPath := probeBwrapBinary(); bwrapPath != "" {
-			bwrapArgs := buildBwrapArgs(policy, targetPath, targetArgs)
+		if bwrapPath := probeBwrapBinaryFn(); bwrapPath != "" {
+			bwrapArgs, err := buildBwrapArgsChecked(policy, targetPath, targetArgs)
+			if err != nil {
+				return Applied{}, err
+			}
 			cmd.Path = bwrapPath
 			cmd.Args = append([]string{bwrapPath}, bwrapArgs...)
 			return Applied{

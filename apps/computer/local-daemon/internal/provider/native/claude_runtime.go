@@ -191,16 +191,42 @@ func (r *claudeRuntime) launchProcess(spec RunSpec, launch claudeLaunch, front *
 		return nil, fmt.Errorf("write Claude MCP configuration: %w", err)
 	}
 	argv := append(append([]string(nil), launch.launchArgs...), "--mcp-config", mcpPath)
+	var sandboxCleanups []func()
+	runSandboxCleanups := func() {
+		cleanups := sandboxCleanups
+		sandboxCleanups = nil
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+	}
 	abandon := func(release func() error) {
 		front.Close()
 		mcpCleanup()
+		runSandboxCleanups()
 		if release != nil {
 			if err := release(); err != nil {
 				logger.Warn("release Claude process temp failed", "error", err)
 			}
 		}
 	}
-	cmd := ownedCommand(context.Background(), profileInvocation(launch.resolved, nil, ClaudeEnvironment(r.profile.Env)).WithSandbox(r.profile.SandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup), argv...)
+	// Attach host-side sandbox cleanups (such as Windows read-only DACL leases)
+	// directly to the Claude child process lifecycle rather than the spawning
+	// Operation's finish(), so leases remain active across parked/adopted turns
+	// and are released exactly once when the resident process tree is confirmed
+	// gone (or immediately on launch failure).
+	cmd := ownedCommand(
+		context.Background(),
+		profileInvocation(launch.resolved, nil, ClaudeEnvironment(r.profile.Env)).WithSandbox(
+			r.profile.SandboxPolicy,
+			r.profile.SandboxApplyOptions,
+			func(fn func()) {
+				if fn != nil {
+					sandboxCleanups = append(sandboxCleanups, fn)
+				}
+			},
+		),
+		argv...,
+	)
 	cmd.Dir = spec.Dir
 	pipes, err := claudeOpenPipes()
 	if err != nil {
@@ -229,7 +255,7 @@ func (r *claudeRuntime) launchProcess(spec RunSpec, launch claudeLaunch, front *
 		proc.pid = cmd.Process.Pid
 	}
 	proc.stdin, proc.stdout, proc.stderr = pipes.in, pipes.out, pipes.err
-	proc.shape, proc.front, proc.mcpPath, proc.mcpCleanup, proc.release = launch.shape, front, mcpPath, mcpCleanup, release
+	proc.shape, proc.front, proc.mcpPath, proc.mcpCleanup, proc.sandboxCleanups, proc.release = launch.shape, front, mcpPath, mcpCleanup, sandboxCleanups, release
 	proc.lineageOpID = lineageOpIDFromEnvMap(r.profile.Env)
 	proc.workDir = spec.Dir
 	proc.res.bindLive(launch.root, r.profile, claudeRuntimeHomePath(spec.RuntimeHome, launch.root), proc.pid, "claude", proc.alive)

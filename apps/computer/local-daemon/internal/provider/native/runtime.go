@@ -157,7 +157,9 @@ type Profile struct {
 	// for SandboxPolicy.
 	SandboxApplyOptions sandbox.ApplyOptions
 	// OnSandboxCleanup registers host-side cleanup callbacks (such as unlocking
-	// Windows read-only DACL seals) once the Operation finishes.
+	// Windows read-only DACL seals) once a non-resident Operation finishes.
+	// Resident runtimes that park a child across turns (such as Claude) retain
+	// their child's sandbox cleanups until resident process teardown instead.
 	OnSandboxCleanup func(func())
 }
 

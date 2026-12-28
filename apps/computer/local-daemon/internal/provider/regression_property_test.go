@@ -166,6 +166,7 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 				policy.ReadOnlySweep != wantPolicy.ReadOnlySweep ||
 				policy.AllowNetworkOutbound != wantPolicy.AllowNetworkOutbound ||
 				!slices.Equal(policy.ReadOnlyPaths, wantPolicy.ReadOnlyPaths) ||
+				!slices.Equal(policy.SealedFilesInWritableDirs, wantPolicy.SealedFilesInWritableDirs) ||
 				!slices.Equal(policy.ReadablePaths, wantPolicy.ReadablePaths) ||
 				!slices.Equal(policy.WritablePaths, wantPolicy.WritablePaths) ||
 				!slices.Equal(policy.DeniedPaths, wantPolicy.DeniedPaths) ||
@@ -254,6 +255,15 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 					for _, wantSealed := range claudeSealed {
 						if !slices.Contains(policy.ReadOnlyPaths, wantSealed) {
 							rt.Fatalf("claude settings path %q missing from ReadOnlyPaths %v", wantSealed, policy.ReadOnlyPaths)
+						}
+					}
+				case "linux":
+					for _, wantSealed := range claudeSealed {
+						if slices.Contains(policy.ReadOnlyPaths, wantSealed) {
+							rt.Fatalf("linux must not add child claude settings path %q to ReadOnlyPaths %v", wantSealed, policy.ReadOnlyPaths)
+						}
+						if !slices.Contains(policy.SealedFilesInWritableDirs, wantSealed) {
+							rt.Fatalf("linux claude settings path %q missing from SealedFilesInWritableDirs %v", wantSealed, policy.SealedFilesInWritableDirs)
 						}
 					}
 				default:

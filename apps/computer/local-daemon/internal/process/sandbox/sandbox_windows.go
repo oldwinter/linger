@@ -28,7 +28,11 @@ var (
 )
 
 // Probe reports Windows sandbox capability (protected read-only DACL sealing,
-// restricted child token support, and Job Object process supervision).
+// writable ancestor parent-pinning, and Job Object process supervision, plus
+// probing CreateRestrictedToken availability). Restricted child tokens are not
+// yet wired into child spawns, so same-SID file owners retain implicit
+// WRITE_DAC on NTFS objects (tracked in
+// https://github.com/oldwinter/linger/issues/3012).
 func Probe() Capabilities {
 	windowsProbeOnce.Do(func() {
 		reason := ""
@@ -49,8 +53,10 @@ func Probe() Capabilities {
 }
 
 // CreateRestrictedChildToken creates a restricted primary token derived from
-// the current process token with DISABLE_MAX_PRIVILEGE stripped so child
-// processes cannot exercise elevated privileges.
+// the current process token with DISABLE_MAX_PRIVILEGE stripped. It is
+// currently used for capability probing; wiring restricted-token / AppContainer
+// / distinct-SID child spawning to close the same-SID owner WRITE_DAC boundary
+// is tracked in https://github.com/oldwinter/linger/issues/3012.
 func CreateRestrictedChildToken() (windows.Token, error) {
 	if err := procCreateRestrictedToken.Find(); err != nil {
 		return 0, err
@@ -84,7 +90,10 @@ func CreateRestrictedChildToken() (windows.Token, error) {
 }
 
 // WrapCommand returns ErrSandboxUnavailable on Windows because confinement is
-// applied via Apply (protected read-only DACLs, restricted tokens, Job Object).
+// applied via Apply (protected read-only DACLs, writable ancestor
+// parent-pinning, and Job Object supervision; same-SID owner WRITE_DAC
+// boundary and restricted-token child wiring are tracked in
+// https://github.com/oldwinter/linger/issues/3012).
 func WrapCommand(_ context.Context, policy Policy, _ string, _ ...string) (*exec.Cmd, error) {
 	if err := policy.Validate(); err != nil {
 		return nil, err

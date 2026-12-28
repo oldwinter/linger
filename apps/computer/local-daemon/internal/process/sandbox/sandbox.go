@@ -29,8 +29,12 @@ const (
 	BackendLandlock Backend = "landlock"
 	// BackendBubblewrap uses Linux bwrap mount namespaces when available.
 	BackendBubblewrap Backend = "bubblewrap"
-	// BackendWindowsACLJob uses Windows protected read-only DACLs, restricted
-	// child tokens, and Job Object ownership.
+	// BackendWindowsACLJob uses Windows protected read-only DACLs, writable
+	// ancestor parent-pinning, and Job Object ownership. CreateRestrictedToken
+	// is probed for capability reporting but restricted-token / AppContainer /
+	// distinct-SID child spawning is not yet wired, so same-SID file owners
+	// retain implicit WRITE_DAC on NTFS objects (tracked in
+	// https://github.com/oldwinter/linger/issues/3012).
 	BackendWindowsACLJob Backend = "windows-dacl-job"
 )
 
@@ -166,6 +170,15 @@ type Policy struct {
 	// but must never modify, unlink, rename, or chmod (e.g., CODEX_HOME,
 	// CLAUDE_CONFIG_DIR, Antigravity hooks dir, .teamhub/cli).
 	ReadOnlyPaths []string
+	// SealedFilesInWritableDirs are regular non-symlink files inside writable
+	// directories (such as Claude settings.json and settings.local.json) that
+	// must be sealed read-only without stripping sibling write/create rights
+	// from their enclosing directories. On Linux, Apply layers outer Bubblewrap
+	// ancestor --bind mountpoint pins and per-file --ro-bind mounts over inner
+	// Landlock LSM (with Landlock excluding these paths so parent directories
+	// keep writeDir | readDir), degrading with a structured warning to
+	// Landlock-only when bwrap is unavailable.
+	SealedFilesInWritableDirs []string
 	// ReadablePaths are additional read-only paths needed by the process
 	// (for example the workspace root in read_only_sweep mode).
 	ReadablePaths []string
@@ -266,10 +279,13 @@ func (p Policy) WithDesktopBridgeIsolation(stateDir, socketPath string) Policy {
 // tamper with settings.json.
 //
 // Platform limitation disclosure: on Windows, BackendWindowsACLJob enforces
-// protected read-only DACLs on ReadOnlyPaths plus restricted tokens and Job
-// Objects, but does not enforce kernel-level read denial on arbitrary
-// DeniedPaths owned by the current user SID (unlike macOS Seatbelt and Linux
-// Landlock/bubblewrap).
+// protected read-only DACLs on ReadOnlyPaths, writable ancestor parent-pinning,
+// and Job Object ownership (restricted child tokens are probed rather than
+// wired to child spawns yet), so it does not enforce kernel-level read denial
+// on arbitrary DeniedPaths owned by the current user SID or block same-SID
+// owner WRITE_DAC self-unsealing (unlike macOS Seatbelt and Linux
+// Landlock/bubblewrap; tracked in
+// https://github.com/oldwinter/linger/issues/3012).
 func DefaultSensitivePaths(hostHome string) []string {
 	return DefaultSensitivePathsWithEnv(hostHome, nil)
 }
@@ -414,6 +430,9 @@ func (p Policy) Validate() error {
 		return nil
 	}
 	if err := checkList("read_only_paths", p.ReadOnlyPaths); err != nil {
+		return err
+	}
+	if err := checkList("sealed_files_in_writable_dirs", p.SealedFilesInWritableDirs); err != nil {
 		return err
 	}
 	if err := checkList("readable_paths", p.ReadablePaths); err != nil {
