@@ -2,8 +2,11 @@ package documents_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -479,4 +482,476 @@ func TestCommentPreCommitAuthorizationRecheckAndRollback(t *testing.T) {
 	if failures := f.tracer.Failures(); failures != 0 {
 		t.Fatalf("observed %d serialization or deadlock failures", failures)
 	}
+}
+
+type lateWriteSnapshot struct {
+	base                    commentAccessSnapshot
+	threads                 int
+	roomNextSeq             int64
+	readThroughRoomSeq      int64
+	execContextCount        int
+	execContextStateRev     int64
+	execContextNextInputSeq int64
+	localRuns               int
+	localRunInputs          int
+	riverJobs               int
+}
+
+func (f *commentAccessFixture) takeLateWriteSnapshot(
+	t *testing.T,
+	ctx context.Context,
+	readStateActorID string,
+	contextKey string,
+) lateWriteSnapshot {
+	t.Helper()
+	snapCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	s := lateWriteSnapshot{base: f.takeSnapshot(t, snapCtx)}
+	if err := f.pool.QueryRow(snapCtx, `SELECT
+		(SELECT count(*) FROM room_document_comment_threads WHERE document_id=$1),
+		(SELECT next_room_seq FROM rooms WHERE id=$2),
+		COALESCE((SELECT read_through_room_seq FROM room_member_states WHERE room_id=$2 AND actor_id=$3), -1),
+		(SELECT count(*) FROM agent_execution_contexts WHERE context_key=$4),
+		COALESCE((SELECT state_revision FROM agent_execution_contexts WHERE context_key=$4), -1),
+		COALESCE((SELECT next_input_sequence FROM agent_execution_contexts WHERE context_key=$4), -1),
+		(SELECT count(*) FROM agent_local_runs WHERE context_key=$4),
+		(SELECT count(*) FROM agent_local_run_inputs WHERE context_key=$4),
+		(SELECT count(*) FROM river_job)`,
+		f.docID, f.roomA, readStateActorID, contextKey,
+	).Scan(
+		&s.threads,
+		&s.roomNextSeq,
+		&s.readThroughRoomSeq,
+		&s.execContextCount,
+		&s.execContextStateRev,
+		&s.execContextNextInputSeq,
+		&s.localRuns,
+		&s.localRunInputs,
+		&s.riverJobs,
+	); err != nil {
+		t.Fatalf("late-write snapshot query: %v", err)
+	}
+	return s
+}
+
+// waitForLockWaiterOnQuery observes pg_stat_activity + pg_blocking_pids through
+// the dedicated observer connection until a backend blocked by blockerPID is
+// executing a query containing every marker in requiredSubstrings. It fails
+// early if the operation exits, the context expires, or the backend blocks on a
+// different SQL statement.
+func (f *commentAccessFixture) waitForLockWaiterOnQuery(
+	ctx context.Context,
+	blockerPID int,
+	waitEvents []string,
+	requiredSubstrings []string,
+	earlyErrCh <-chan error,
+) (string, bool, error) {
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case earlyErr := <-earlyErrCh:
+			return "", true, earlyErr
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		default:
+		}
+		pollCtx, pollCancel := context.WithTimeout(ctx, 2*time.Second)
+		var observedQuery string
+		err := f.observerConn.QueryRow(pollCtx, `SELECT a.query
+			FROM pg_stat_activity a
+			WHERE a.datname = current_database()
+			  AND a.pid <> pg_backend_pid()
+			  AND a.wait_event_type = 'Lock'
+			  AND a.wait_event = ANY($2::text[])
+			  AND $1 = ANY(pg_blocking_pids(a.pid))
+			LIMIT 1`, blockerPID, waitEvents).Scan(&observedQuery)
+		pollCancel()
+		if err == nil {
+			for _, sub := range requiredSubstrings {
+				if !strings.Contains(observedQuery, sub) {
+					return observedQuery, false, fmt.Errorf(
+						"waiter blocked on pid %d with unexpected query %q (missing %q)",
+						blockerPID, observedQuery, sub,
+					)
+				}
+			}
+			return observedQuery, false, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return "", false, fmt.Errorf("poll lock waiter query (pid=%d events=%v): %w", blockerPID, waitEvents, err)
+		}
+		timer := time.NewTimer(15 * time.Millisecond)
+		select {
+		case earlyErr := <-earlyErrCh:
+			timer.Stop()
+			return "", true, earlyErr
+		case <-ctx.Done():
+			timer.Stop()
+			return "", false, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return "", false, fmt.Errorf("timed out waiting for backend to block on pid %d (events=%v markers=%v)", blockerPID, waitEvents, requiredSubstrings)
+}
+
+func commentDocumentContextKey(t *testing.T, agentMgmtID, docID string) string {
+	t.Helper()
+	raw, err := json.Marshal([]string{"document", agentMgmtID, docID})
+	if err != nil {
+		t.Fatalf("marshal document context key: %v", err)
+	}
+	return string(raw)
+}
+
+func runPausedAtLateWriteRowLock(
+	t *testing.T,
+	ctx context.Context,
+	f *commentAccessFixture,
+	label string,
+	readStateActorID string,
+	contextKey string,
+	acquireRowLock func(context.Context, pgx.Tx) error,
+	requiredQueryMarkers []string,
+	call func(context.Context) error,
+	mutateDuringWait func(context.Context) error,
+	wantErr error,
+) {
+	t.Helper()
+	before := f.takeLateWriteSnapshot(t, ctx, readStateActorID, contextKey)
+
+	holderTx, err := f.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		t.Fatalf("%s begin holder: %v", label, err)
+	}
+	holderSettled := false
+	defer func() {
+		if !holderSettled {
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = holderTx.Rollback(rbCtx)
+			rbCancel()
+		}
+	}()
+
+	var holderPID int
+	if err := holderTx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
+		t.Fatalf("%s holder pid: %v", label, err)
+	}
+	if err := acquireRowLock(ctx, holderTx); err != nil {
+		t.Fatalf("%s acquire holder row lock: %v", label, err)
+	}
+
+	opCtx, opCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer opCancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- call(opCtx) }()
+
+	abortWaiter := func(alreadySettled bool) {
+		if !holderSettled {
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = holderTx.Rollback(rbCtx)
+			rbCancel()
+			holderSettled = true
+		}
+		opCancel()
+		if !alreadySettled {
+			select {
+			case <-errCh:
+			case <-time.After(5 * time.Second):
+			}
+		}
+	}
+
+	observedQuery, early, waitErr := f.waitForLockWaiterOnQuery(
+		ctx, holderPID, []string{"transactionid", "tuple"}, requiredQueryMarkers, errCh,
+	)
+	if early || waitErr != nil {
+		abortWaiter(early)
+		t.Fatalf("%s failed waiting at target write site (early=%v): %v", label, early, waitErr)
+	}
+	t.Logf("%s observed blocked SQL on pid %d: %.140s", label, holderPID, strings.ReplaceAll(observedQuery, "\n", " "))
+
+	mutCtx, mutCancel := context.WithTimeout(ctx, 5*time.Second)
+	mutErr := mutateDuringWait(mutCtx)
+	mutCancel()
+	if mutErr != nil {
+		abortWaiter(false)
+		t.Fatalf("%s mutate during wait: %v", label, mutErr)
+	}
+
+	if err := holderTx.Commit(ctx); err != nil {
+		abortWaiter(false)
+		t.Fatalf("%s commit holder: %v", label, err)
+	}
+	holderSettled = true
+
+	gotErr := awaitCommentResult(t, label, errCh)
+	if !errors.Is(gotErr, wantErr) {
+		t.Fatalf("%s err=%v want %v", label, gotErr, wantErr)
+	}
+	after := f.takeLateWriteSnapshot(t, ctx, readStateActorID, contextKey)
+	if after != before {
+		t.Fatalf("%s did not roll back all late-write mutations: before=%+v after=%+v", label, before, after)
+	}
+}
+
+// TestCommentPreCommitLateWriteWaitRecheckAndRollback verifies that blocking on
+// late post-event-lock write sites -- specifically comment_mentions.go:218
+// (AdvanceRoomMemberReadState UPSERT on room_member_states) and
+// input_runtime.go:58 (LockAgentExecutionContext on agent_execution_contexts) --
+// still observes concurrent suspension or revocation in
+// confirmCommentCommitAuthority and rolls back read_through_room_seq,
+// agent_execution_contexts, agent_local_runs, river_job, and all comment/event
+// rows. Each leaf subtest initializes an isolated database fixture and can run
+// independently.
+func TestCommentPreCommitLateWriteWaitRecheckAndRollback(t *testing.T) {
+	t.Run("room_member_states_upsert_wait_enterprise_suspension", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
+		f := newCommentAccessFixture(t, ctx)
+
+		if _, err := f.pool.Exec(ctx, `INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id)
+			VALUES($1,$2,$3,'member',$4)`, f.roomA, f.tenantA, f.actorDave, f.actorAlice); err != nil {
+			t.Fatalf("add Dave to roomA: %v", err)
+		}
+		// Legitimately seed room_member_states and agent_execution_contexts via normal mention reply.
+		if _, err := f.comments.Reply(ctx, document.ReplyInput{
+			AccountID: f.accDave, ThreadID: f.activeThreadID,
+			CurrentContext: f.roomCtx, DurableHead: f.durableHead,
+			Segments: f.validAgentRefSegments,
+		}); err != nil {
+			t.Fatalf("seed room_member_states and execution context: %v", err)
+		}
+
+		contextKey := commentDocumentContextKey(t, f.agentMgmtAlice, f.docID)
+		seeded := f.takeLateWriteSnapshot(t, ctx, f.actorDave, contextKey)
+		if seeded.readThroughRoomSeq < 1 || seeded.execContextCount != 1 || seeded.localRuns < 1 || seeded.riverJobs < 1 {
+			t.Fatalf("unexpected seeded state before room_member_states wait: %+v", seeded)
+		}
+
+		runPausedAtLateWriteRowLock(
+			t, ctx, f,
+			"CreateThread(room_member_states UPSERT wait + enterprise suspension)",
+			f.actorDave, contextKey,
+			func(lockCtx context.Context, tx pgx.Tx) error {
+				var seq int64
+				return tx.QueryRow(lockCtx,
+					`SELECT read_through_room_seq FROM room_member_states WHERE room_id=$1 AND actor_id=$2 FOR UPDATE`,
+					f.roomA, f.actorDave,
+				).Scan(&seq)
+			},
+			[]string{"AdvanceRoomMemberReadState", "INSERT INTO room_member_states", "ON CONFLICT (room_id,actor_id) DO UPDATE"},
+			func(callCtx context.Context) error {
+				_, callErr := f.comments.CreateThread(callCtx, document.CreateThreadInput{
+					AccountID: f.accDave, DocumentID: f.docID,
+					CurrentContext: f.roomCtx, DurableHead: f.durableHead,
+					Anchor:   &document.AnchorInput{QuotedText: "late rms wait", BlockID: "blk_rms_susp"},
+					Segments: f.validAgentRefSegments,
+				})
+				return callErr
+			},
+			func(mutCtx context.Context) error {
+				_, err := f.pool.Exec(mutCtx, `UPDATE enterprise_memberships SET status='suspended' WHERE id=$1`, f.memberDaveID)
+				return err
+			},
+			pgx.ErrNoRows,
+		)
+
+		if failures := f.tracer.Failures(); failures != 0 {
+			t.Fatalf("observed %d serialization or deadlock failures", failures)
+		}
+	})
+
+	t.Run("room_member_states_upsert_wait_collaborator_revocation", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
+		f := newCommentAccessFixture(t, ctx)
+
+		if _, err := f.pool.Exec(ctx, `INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id)
+			VALUES($1,$2,$3,'member',$4)`, f.roomA, f.tenantA, f.actorDave, f.actorAlice); err != nil {
+			t.Fatalf("add Dave to roomA: %v", err)
+		}
+		if _, err := f.pool.Exec(ctx, `UPDATE room_document_comment_threads SET room_id=$1 WHERE id=$2`, f.roomA, f.activeThreadID); err != nil {
+			t.Fatalf("tag legacy room_id on thread: %v", err)
+		}
+		// Seed room_member_states and queued comment run so Resolve also exercises EnqueueCommentInputsForThreadsTx (river_job).
+		if _, err := f.comments.Reply(ctx, document.ReplyInput{
+			AccountID: f.accDave, ThreadID: f.activeThreadID,
+			CurrentContext: f.roomCtx, DurableHead: f.durableHead,
+			Segments: f.validAgentRefSegments,
+		}); err != nil {
+			t.Fatalf("seed room_member_states and queued run: %v", err)
+		}
+		// Remove Dave from roomA so direct collaborator grant is Dave's sole document access while room_member_states remains.
+		if _, err := f.pool.Exec(ctx, `DELETE FROM room_members WHERE room_id=$1 AND actor_id=$2`, f.roomA, f.actorDave); err != nil {
+			t.Fatalf("remove Dave from roomA: %v", err)
+		}
+
+		contextKey := commentDocumentContextKey(t, f.agentMgmtAlice, f.docID)
+		seeded := f.takeLateWriteSnapshot(t, ctx, f.actorDave, contextKey)
+		if seeded.readThroughRoomSeq < 1 || seeded.localRuns < 1 || seeded.riverJobs < 1 {
+			t.Fatalf("unexpected seeded state before Resolve room_member_states wait: %+v", seeded)
+		}
+
+		runPausedAtLateWriteRowLock(
+			t, ctx, f,
+			"Resolve(room_member_states UPSERT wait + collaborator revocation)",
+			f.actorDave, contextKey,
+			func(lockCtx context.Context, tx pgx.Tx) error {
+				var seq int64
+				return tx.QueryRow(lockCtx,
+					`SELECT read_through_room_seq FROM room_member_states WHERE room_id=$1 AND actor_id=$2 FOR UPDATE`,
+					f.roomA, f.actorDave,
+				).Scan(&seq)
+			},
+			[]string{"AdvanceRoomMemberReadState", "INSERT INTO room_member_states", "ON CONFLICT (room_id,actor_id) DO UPDATE"},
+			func(callCtx context.Context) error {
+				_, callErr := f.comments.Resolve(callCtx, document.ResolutionInput{
+					AccountID: f.accDave, ThreadID: f.activeThreadID,
+				})
+				return callErr
+			},
+			func(mutCtx context.Context) error {
+				_, err := f.pool.Exec(mutCtx, `UPDATE document_direct_collaborators SET status='revoked', revoked_at=now(), version=version+1 WHERE id=$1`, f.collabDaveID)
+				return err
+			},
+			pgx.ErrNoRows,
+		)
+
+		var resolvedAt *time.Time
+		if err := f.pool.QueryRow(ctx, `SELECT resolved_at FROM room_document_comment_threads WHERE id=$1`, f.activeThreadID).Scan(&resolvedAt); err != nil {
+			t.Fatal(err)
+		}
+		if resolvedAt != nil {
+			t.Fatalf("rolled-back Resolve persisted resolved_at=%v want nil", resolvedAt)
+		}
+		if failures := f.tracer.Failures(); failures != 0 {
+			t.Fatalf("observed %d serialization or deadlock failures", failures)
+		}
+	})
+
+	t.Run("agent_execution_context_lock_wait_enterprise_suspension", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
+		f := newCommentAccessFixture(t, ctx)
+
+		if _, err := f.pool.Exec(ctx, `INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id)
+			VALUES($1,$2,$3,'member',$4)`, f.roomA, f.tenantA, f.actorDave, f.actorAlice); err != nil {
+			t.Fatalf("add Dave to roomA: %v", err)
+		}
+		// Legitimately seed agent_execution_contexts and room_member_states via a prior room mention reply.
+		if _, err := f.comments.Reply(ctx, document.ReplyInput{
+			AccountID: f.accDave, ThreadID: f.activeThreadID,
+			CurrentContext: f.roomCtx, DurableHead: f.durableHead,
+			Segments: f.validAgentRefSegments,
+		}); err != nil {
+			t.Fatalf("seed agent_execution_contexts: %v", err)
+		}
+
+		contextKey := commentDocumentContextKey(t, f.agentMgmtAlice, f.docID)
+		seeded := f.takeLateWriteSnapshot(t, ctx, f.actorDave, contextKey)
+		if seeded.readThroughRoomSeq < 1 || seeded.execContextCount != 1 ||
+			seeded.execContextStateRev < 2 || seeded.execContextNextInputSeq < 1 ||
+			seeded.localRuns < 1 || seeded.localRunInputs < 1 || seeded.riverJobs < 1 {
+			t.Fatalf("unexpected seeded state before agent_execution_contexts wait: %+v", seeded)
+		}
+
+		runPausedAtLateWriteRowLock(
+			t, ctx, f,
+			"Reply(agent_execution_contexts lock wait + enterprise suspension)",
+			f.actorDave, contextKey,
+			func(lockCtx context.Context, tx pgx.Tx) error {
+				var key string
+				return tx.QueryRow(lockCtx,
+					`SELECT context_key FROM agent_execution_contexts WHERE context_key=$1 FOR NO KEY UPDATE`,
+					contextKey,
+				).Scan(&key)
+			},
+			[]string{"LockAgentExecutionContext", "FROM agent_execution_contexts", "FOR NO KEY UPDATE"},
+			func(callCtx context.Context) error {
+				_, callErr := f.comments.Reply(callCtx, document.ReplyInput{
+					AccountID: f.accDave, ThreadID: f.activeThreadID,
+					CurrentContext: f.roomCtx, DurableHead: f.durableHead,
+					Segments: f.validAgentRefSegments,
+				})
+				return callErr
+			},
+			func(mutCtx context.Context) error {
+				_, err := f.pool.Exec(mutCtx, `UPDATE enterprise_memberships SET status='suspended' WHERE id=$1`, f.memberDaveID)
+				return err
+			},
+			pgx.ErrNoRows,
+		)
+
+		if failures := f.tracer.Failures(); failures != 0 {
+			t.Fatalf("observed %d serialization or deadlock failures", failures)
+		}
+	})
+
+	t.Run("agent_execution_context_lock_wait_collaborator_revocation", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
+		f := newCommentAccessFixture(t, ctx)
+
+		// Legitimately seed agent_execution_contexts via Alice's mention reply, and seed Dave's plain comment to Update.
+		if _, err := f.comments.Reply(ctx, document.ReplyInput{
+			AccountID: f.accAlice, ThreadID: f.activeThreadID,
+			DurableHead: f.durableHead, Segments: f.validAgentRefSegments,
+		}); err != nil {
+			t.Fatalf("seed agent_execution_contexts via Alice: %v", err)
+		}
+		daveSeed, err := f.comments.Reply(ctx, document.ReplyInput{
+			AccountID: f.accDave, ThreadID: f.activeThreadID,
+			Segments: []document.Segment{{Type: "text", Content: "late-write update seed"}},
+		})
+		if err != nil {
+			t.Fatalf("seed Dave update target: %v", err)
+		}
+		daveCommentID := daveSeed.Comment.ID
+
+		contextKey := commentDocumentContextKey(t, f.agentMgmtAlice, f.docID)
+		seeded := f.takeLateWriteSnapshot(t, ctx, f.actorDave, contextKey)
+		if seeded.execContextCount != 1 || seeded.execContextStateRev < 2 ||
+			seeded.execContextNextInputSeq < 1 || seeded.localRuns < 1 ||
+			seeded.localRunInputs < 1 || seeded.riverJobs < 1 {
+			t.Fatalf("unexpected seeded state before Update agent_execution_contexts wait: %+v", seeded)
+		}
+
+		runPausedAtLateWriteRowLock(
+			t, ctx, f,
+			"Update(agent_execution_contexts lock wait + collaborator revocation)",
+			f.actorDave, contextKey,
+			func(lockCtx context.Context, tx pgx.Tx) error {
+				var key string
+				return tx.QueryRow(lockCtx,
+					`SELECT context_key FROM agent_execution_contexts WHERE context_key=$1 FOR NO KEY UPDATE`,
+					contextKey,
+				).Scan(&key)
+			},
+			[]string{"LockAgentExecutionContext", "FROM agent_execution_contexts", "FOR NO KEY UPDATE"},
+			func(callCtx context.Context) error {
+				_, callErr := f.comments.Update(callCtx, document.UpdateInput{
+					AccountID: f.accDave, CommentID: daveCommentID, ExpectedVersion: 1,
+					DurableHead: f.durableHead, Segments: f.validAgentRefSegments,
+				})
+				return callErr
+			},
+			func(mutCtx context.Context) error {
+				_, err := f.pool.Exec(mutCtx, `UPDATE document_direct_collaborators SET status='revoked', revoked_at=now(), version=version+1 WHERE id=$1`, f.collabDaveID)
+				return err
+			},
+			pgx.ErrNoRows,
+		)
+
+		var bodyAfter string
+		var versionAfter int64
+		if err := f.pool.QueryRow(ctx, `SELECT body,version_number FROM room_document_comments WHERE id=$1`, daveCommentID).Scan(&bodyAfter, &versionAfter); err != nil {
+			t.Fatal(err)
+		}
+		if bodyAfter != "late-write update seed" || versionAfter != 1 {
+			t.Fatalf("rolled-back Update mutated comment=(%q, v%d) want unchanged v1", bodyAfter, versionAfter)
+		}
+		if failures := f.tracer.Failures(); failures != 0 {
+			t.Fatalf("observed %d serialization or deadlock failures", failures)
+		}
+	})
 }
