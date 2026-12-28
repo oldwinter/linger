@@ -289,16 +289,31 @@ func marshalJSONResponse(v any) ([]byte, error) {
 	return append(raw, '\n'), nil
 }
 
+func isRetryableArbiterErrorCode(status int, code string) bool {
+	if status != http.StatusServiceUnavailable {
+		return false
+	}
+	return localmodels.IsMemoryArbiterRefusalCode(code) || strings.EqualFold(strings.TrimSpace(code), "memory_insufficient")
+}
+
 func writeProtocolError(w http.ResponseWriter, proto apiProtocol, status int, errType, code, msg string) {
+	retryable := isRetryableArbiterErrorCode(status, code)
 	var payload any
 	if proto == protoAnthropic {
 		anthType := mapAnthropicErrorType(status, errType)
+		errObj := map[string]any{
+			"type":    anthType,
+			"message": msg,
+		}
+		if retryable {
+			errObj["retryable"] = true
+			if code != "" {
+				errObj["code"] = code
+			}
+		}
 		payload = map[string]any{
-			"type": "error",
-			"error": map[string]any{
-				"type":    anthType,
-				"message": msg,
-			},
+			"type":  "error",
+			"error": errObj,
 		}
 	} else {
 		errObj := map[string]any{
@@ -307,6 +322,9 @@ func writeProtocolError(w http.ResponseWriter, proto apiProtocol, status int, er
 		}
 		if code != "" {
 			errObj["code"] = code
+		}
+		if retryable {
+			errObj["retryable"] = true
 		}
 		payload = map[string]any{"error": errObj}
 	}
@@ -325,15 +343,23 @@ func writeProtocolError(w http.ResponseWriter, proto apiProtocol, status int, er
 // writeSSEErrorEvent writes a protocol-appropriate SSE error frame after HTTP
 // 200 SSE headers have already been committed (e.g. after cold-load keepalives).
 func writeSSEErrorEvent(cw *countingResponseWriter, proto apiProtocol, status int, errType, code, msg string) {
+	retryable := isRetryableArbiterErrorCode(status, code)
 	switch proto {
 	case protoAnthropic:
 		anthType := mapAnthropicErrorType(status, errType)
+		errObj := map[string]any{
+			"type":    anthType,
+			"message": msg,
+		}
+		if retryable {
+			errObj["retryable"] = true
+			if code != "" {
+				errObj["code"] = code
+			}
+		}
 		payload, _ := json.Marshal(map[string]any{
-			"type": "error",
-			"error": map[string]any{
-				"type":    anthType,
-				"message": msg,
-			},
+			"type":  "error",
+			"error": errObj,
 		})
 		_, _ = io.WriteString(cw, "event: error\ndata: ")
 		_, _ = cw.Write(payload)
@@ -344,6 +370,9 @@ func writeSSEErrorEvent(cw *countingResponseWriter, proto apiProtocol, status in
 			"type":    "error",
 			"code":    code,
 			"message": msg,
+		}
+		if retryable {
+			errObj["retryable"] = true
 		}
 		payload, _ := json.Marshal(errObj)
 		_, _ = io.WriteString(cw, "event: error\ndata: ")
@@ -357,6 +386,9 @@ func writeSSEErrorEvent(cw *countingResponseWriter, proto apiProtocol, status in
 		}
 		if code != "" {
 			errObj["code"] = code
+		}
+		if retryable {
+			errObj["retryable"] = true
 		}
 		payload, _ := json.Marshal(map[string]any{"error": errObj})
 		_, _ = io.WriteString(cw, "data: ")

@@ -1,11 +1,13 @@
 package multimodal
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -318,7 +320,7 @@ func TestArbiterP1_6_VersionRetriedConsistentAccountingEliminatesRaceAndDoubleCo
 				})
 				raceArb.NotifyResidentChanged()
 			})
-			// Return stale empty slice on this read — v1 != v2 MUST discard this stale read!
+			// Return stale empty slice on this read -- v1 != v2 MUST discard this stale read!
 			return nil, nil
 		}
 		raceCtrl.mu.Lock()
@@ -1287,6 +1289,7 @@ func TestP1_1_ONNXAdapterAttachArbiterNoLockInversionStress(t *testing.T) {
 		StateDirectory:  stateDir,
 		BaseDirectory:   baseDir,
 		ToolsDirectory:  toolsDir,
+		PythonPath:      "python3",
 		ModuleDirectory: modDir,
 		Arbiter:         arb1,
 		IdleTTL:         time.Minute,
@@ -1296,12 +1299,15 @@ func TestP1_1_ONNXAdapterAttachArbiterNoLockInversionStress(t *testing.T) {
 	}
 
 	pngBytes := makeTestPNGBytes(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
+	var succeeded atomic.Int32
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		// Run a live OCR call first while AttachArbiter churn runs so at least
+		// one live worker execution is exercised under concurrent rebinding.
 		var wg sync.WaitGroup
 		// Goroutine 1: Rapidly alternate AttachArbiter(arb1/arb2/nil).
 		wg.Add(1)
@@ -1316,21 +1322,29 @@ func TestP1_1_ONNXAdapterAttachArbiterNoLockInversionStress(t *testing.T) {
 				default:
 					adapter.AttachArbiter(nil)
 				}
+				time.Sleep(time.Millisecond)
 			}
 		}()
 		// Goroutine 2: Repeated OCR requests (startServerLocked + acquireServerForModel).
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 8 {
-				_, _ = adapter.OCR(ctx, OCRRequest{ImageBytes: pngBytes})
+			for range 12 {
+				if _, ocrErr := adapter.OCR(ctx, OCRRequest{ImageBytes: pngBytes}); ocrErr == nil {
+					succeeded.Add(1)
+				}
 			}
 		}()
-		// Goroutine 3: Repeated Evict + Status probes.
+		// Goroutine 3: Repeated Evict + Status probes (paced so OCR workers can complete calls).
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 12 {
+			for i := range 8 {
+				if i == 0 {
+					time.Sleep(50 * time.Millisecond)
+				} else {
+					time.Sleep(15 * time.Millisecond)
+				}
 				_ = adapter.Evict(ctx)
 				_ = arb1.Status()
 				_ = arb2.Status()
@@ -1360,6 +1374,10 @@ func TestP1_1_ONNXAdapterAttachArbiterNoLockInversionStress(t *testing.T) {
 	case <-done:
 	case <-ctx.Done():
 		t.Fatal("deadlock detected between ONNXAdapter.mu and arbiterMu during concurrent AttachArbiter/OCR/Evict/Close")
+	}
+
+	if succeeded.Load() == 0 {
+		t.Fatal("expected at least one live OCR call to succeed during concurrent AttachArbiter/Evict stress")
 	}
 
 	if got := adapter.Arbiter(); got != nil {
@@ -1818,4 +1836,860 @@ func TestP1_4_PinnedUnknownSizeRejectedFailClosedUnderConstrainedBudgets(t *test
 			t.Fatalf("pinned unknown-size AdmitLLM alongside pinned peer err = %v, want ErrMemoryArbiterInsufficientHeadroom", err)
 		}
 	})
+}
+
+func TestR3_P1_2_ONNXHardwareReloadWhileBusyRespectsOneCopyBudget(t *testing.T) {
+	t.Parallel()
+
+	syncDir := t.TempDir()
+	startedFile := filepath.Join(syncDir, "started")
+	releaseFile := filepath.Join(syncDir, "release")
+
+	stateDir, baseDir, toolsDir, modDir := setupControllableONNXEnv(t, startedFile, releaseFile)
+	// Start in GPU mode so the controllable stub blocks on releaseFile mid-OCR.
+	if _, err := SetHardwareAccel(stateDir, true); err != nil {
+		t.Fatalf("SetHardwareAccel(true): %v", err)
+	}
+
+	const oneCopyBudget uint64 = 512 << 20 // 536,870,912 bytes (exact PP-OCRv6 footprint)
+	arb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 * giB,
+		SafeBudgetBytes:      oneCopyBudget,
+		PinnedBytes:          0,
+		UnloadTimeout:        5 * time.Second,
+	})
+	t.Cleanup(arb.Close)
+
+	adapter, err := NewONNXAdapter(ONNXConfig{
+		StateDirectory:  stateDir,
+		BaseDirectory:   baseDir,
+		ToolsDirectory:  toolsDir,
+		PythonPath:      "python3",
+		ModuleDirectory: modDir,
+		Arbiter:         arb,
+		IdleTTL:         30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewONNXAdapter: %v", err)
+	}
+	t.Cleanup(func() { _ = adapter.Close(context.Background()) })
+
+	pngBytes := makeTestPNGBytes(t)
+	firstDone := make(chan error, 1)
+	go func() {
+		_, ocrErr := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes})
+		firstDone <- ocrErr
+	}()
+	waitForFile(t, startedFile, 10*time.Second)
+
+	// Toggle hardware accel while worker Gen 1 is actively handling Request 1.
+	if _, err := SetHardwareAccel(stateDir, false); err != nil {
+		t.Fatalf("SetHardwareAccel(false): %v", err)
+	}
+	// Request 2 (CPU) MUST be refused while GPU Gen 1 is still active (before ReloadHardwareAccel).
+	if _, err := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes}); !errors.Is(err, ErrMemoryArbiterInsufficientHeadroom) {
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		<-firstDone
+		t.Fatalf("second ONNX generation admitted before ReloadHardwareAccel: err=%v, want ErrMemoryArbiterInsufficientHeadroom", err)
+	}
+	if st := arb.Status(); st.ONNXResidentBytes > oneCopyBudget {
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		<-firstDone
+		t.Fatalf("ONNXResidentBytes exceeded one-copy budget: got=%d budget=%d", st.ONNXResidentBytes, oneCopyBudget)
+	}
+
+	// Now detach Gen 1 into draining via ReloadHardwareAccel(false).
+	adapter.ReloadHardwareAccel(false)
+
+	// Request 2 (CPU) MUST STILL be refused while Gen 1 is draining!
+	if _, err := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes}); !errors.Is(err, ErrMemoryArbiterInsufficientHeadroom) {
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		<-firstDone
+		t.Fatalf("second ONNX generation admitted while Gen 1 draining: err=%v, want ErrMemoryArbiterInsufficientHeadroom", err)
+	}
+	if st := arb.Status(); st.ONNXResidentBytes != oneCopyBudget {
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		<-firstDone
+		t.Fatalf("ONNXResidentBytes while Gen 1 draining = %d, want %d", st.ONNXResidentBytes, oneCopyBudget)
+	}
+
+	// Release Gen 1 -> once drained and reaped, Request 2 succeeds cleanly on CPU!
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatalf("write releaseFile: %v", err)
+	}
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first OCR call failed: %v", err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if arb.Status().ONNXResidentBytes == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if st := arb.Status(); st.ONNXResidentBytes != 0 {
+		t.Fatalf("ONNXResidentBytes after Gen 1 drained = %d, want 0", st.ONNXResidentBytes)
+	}
+
+	res2, err := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes})
+	if err != nil {
+		t.Fatalf("second OCR call after Gen 1 exited failed: %v", err)
+	}
+	if res2.Provider != "CPUExecutionProvider" {
+		t.Fatalf("second OCR provider = %q, want CPUExecutionProvider", res2.Provider)
+	}
+}
+
+func TestR3_P1_2_SherpaHardwareReloadWhileBusyRespectsOneCopyBudget(t *testing.T) {
+	t.Parallel()
+
+	funasrEntry, ok := lookupAudioCatalog(ModelIDFunASRNano)
+	if !ok {
+		t.Fatal("missing FunASR catalog entry")
+	}
+	oneCopyBudget := funasrEntry.RamEstimateBytes // 1,288,490,188 bytes
+
+	inFlightEntered := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	var enteredOnce sync.Once
+	var workerStarts atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/asr/transcribe" {
+			enteredOnce.Do(func() {
+				close(inFlightEntered)
+				<-releaseInFlight
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"text":"ok","language":"en","duration_ms":100,"model":"lx-funasr-nano-int8","effective_device":"cpu"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	arb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 * giB,
+		SafeBudgetBytes:      oneCopyBudget,
+		PinnedBytes:          0,
+		UnloadTimeout:        5 * time.Second,
+	})
+	t.Cleanup(arb.Close)
+
+	prov, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: t.TempDir(),
+		HostGOOS:       "linux",
+		HostGOARCH:     "amd64",
+		Arbiter:        arb,
+		HTTPClient:     srv.Client(),
+		WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+			workerStarts.Add(1)
+			return &managedAudioWorker{
+				engine:       engine,
+				baseURL:      srv.URL,
+				bearerToken:  "tok-sherpa-p1-2",
+				useGPU:       useGPU,
+				loadedModels: map[string]bool{},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioProvider: %v", err)
+	}
+	t.Cleanup(func() { _ = prov.Close(context.Background()) })
+
+	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	firstDone := make(chan error, 1)
+	go func() {
+		_, trErr := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+			ModelID:        ModelIDFunASRNano,
+			AudioWavBase64: wavB64,
+		})
+		firstDone <- trErr
+	}()
+
+	select {
+	case <-inFlightEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Sherpa Gen 1 transcribe to enter")
+	}
+
+	// Reload hardware accel while Gen 1 is busy handling Request 1.
+	prov.ReloadHardwareAccel(false)
+	prov.ReloadHardwareAccel(true)
+
+	// Request 2 MUST NOT admit a second overlapping Sherpa copy on a one-copy budget!
+	_, err2 := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+		ModelID:        ModelIDFunASRNano,
+		AudioWavBase64: wavB64,
+	})
+	var spErr *localmodels.SpeechTranscribeError
+	if !errors.As(err2, &spErr) || spErr.Code != localmodels.CodeMemoryArbiterInsufficientHeadroom {
+		close(releaseInFlight)
+		<-firstDone
+		t.Fatalf("second Sherpa generation err = %v (spErr=%+v), want %s", err2, spErr, localmodels.CodeMemoryArbiterInsufficientHeadroom)
+	}
+	if workerStarts.Load() != 1 {
+		close(releaseInFlight)
+		<-firstDone
+		t.Fatalf("workerStarts = %d while Gen 1 busy on one-copy budget, want 1", workerStarts.Load())
+	}
+	if st := arb.Status(); st.AudioResidentBytes > oneCopyBudget {
+		close(releaseInFlight)
+		<-firstDone
+		t.Fatalf("AudioResidentBytes exceeded one-copy budget: got=%d budget=%d", st.AudioResidentBytes, oneCopyBudget)
+	}
+
+	// Release Gen 1 -> Gen 1 drains and stops -> Request 2 now spawns Gen 2 cleanly!
+	close(releaseInFlight)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first Sherpa call failed: %v", err)
+	}
+	if st := arb.Status(); st.AudioResidentBytes != 0 {
+		t.Fatalf("AudioResidentBytes after Gen 1 stopped = %d, want 0", st.AudioResidentBytes)
+	}
+	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+		ModelID:        ModelIDFunASRNano,
+		AudioWavBase64: wavB64,
+	}); err != nil {
+		t.Fatalf("second Sherpa call after Gen 1 drained failed: %v", err)
+	}
+	if workerStarts.Load() != 2 {
+		t.Fatalf("workerStarts after Gen 2 started = %d, want 2", workerStarts.Load())
+	}
+}
+
+func TestR3_P1_3_MLXColdStartDoesNotHideSherpaResidencyBytes(t *testing.T) {
+	t.Parallel()
+
+	const (
+		budgetBytes   uint64 = 5_000_000_000
+		sherpaBytes   uint64 = 1_288_490_188
+		mlxColdBytes  uint64 = 3_400_000_000
+		llmProbeBytes uint64 = 1_000_000_000
+	)
+
+	mlxStarterEntered := make(chan struct{})
+	releaseMLXStarter := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"ok","language":"en","duration_ms":50,"model":"lx-funasr-nano-int8","effective_device":"cpu"}`))
+	}))
+	defer srv.Close()
+
+	arb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 * giB,
+		SafeBudgetBytes:      budgetBytes,
+		PinnedBytes:          0,
+		UnloadTimeout:        5 * time.Second,
+	})
+	t.Cleanup(arb.Close)
+
+	prov, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: t.TempDir(),
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+		Arbiter:        arb,
+		HTTPClient:     srv.Client(),
+		WorkerStarter: func(ctx context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+			if engine == EngineMLXAudio {
+				close(mlxStarterEntered)
+				select {
+				case <-releaseMLXStarter:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return &managedAudioWorker{
+				engine:       engine,
+				baseURL:      srv.URL,
+				bearerToken:  "tok-p1-3",
+				useGPU:       useGPU,
+				loadedModels: map[string]bool{},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioProvider: %v", err)
+	}
+	t.Cleanup(func() { _ = prov.Close(context.Background()) })
+
+	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	// 1. Load Sherpa FunASR so it is resident at 1,288,490,188 bytes.
+	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+		ModelID:        ModelIDFunASRNano,
+		AudioWavBase64: wavB64,
+	}); err != nil {
+		t.Fatalf("Sherpa Transcribe: %v", err)
+	}
+
+	// 2. Start MLX Qwen3-ASR cold start (holds 3.4 GB audio lease while MLX worker is still starting).
+	mlxDone := make(chan error, 1)
+	go func() {
+		_, mlxErr := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+			ModelID:        ModelIDQwen3ASR8Bit,
+			AudioWavBase64: wavB64,
+		})
+		mlxDone <- mlxErr
+	}()
+
+	select {
+	case <-mlxStarterEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for MLX Audio cold start to hold lease")
+	}
+
+	// 3. Status MUST report BOTH Sherpa (1.288 GB) AND MLX (3.4 GB) summed in TotalResidentBytes!
+	st := arb.Status()
+	wantTotal := sherpaBytes + mlxColdBytes
+	if st.AudioResidentBytes != sherpaBytes || st.ActiveMultimodalBytes != mlxColdBytes || st.TotalResidentBytes != wantTotal {
+		close(releaseMLXStarter)
+		<-mlxDone
+		t.Fatalf("Status collapsed Sherpa under MLX cold start: AudioResidentBytes=%d ActiveMultimodalBytes=%d TotalResidentBytes=%d (want %d)",
+			st.AudioResidentBytes, st.ActiveMultimodalBytes, st.TotalResidentBytes, wantTotal)
+	}
+
+	// 4. Concurrent 1 GB AdmitLLM(DisallowResidentEvict: true) MUST be refused (4.688 GB + 1 GB > 5 GB)!
+	if adm, admErr := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+		ModelID:               "llm-1gb",
+		EstimatedBytes:        llmProbeBytes,
+		DisallowResidentEvict: true,
+	}); !errors.Is(admErr, ErrMemoryArbiterInsufficientHeadroom) {
+		if adm != nil {
+			adm.Release()
+		}
+		close(releaseMLXStarter)
+		<-mlxDone
+		t.Fatalf("AdmitLLM(1GB) during Sherpa+MLX cold start err=%v, want ErrMemoryArbiterInsufficientHeadroom", admErr)
+	}
+
+	close(releaseMLXStarter)
+	if err := <-mlxDone; err != nil {
+		t.Fatalf("MLX Transcribe failed: %v", err)
+	}
+	// Once both Sherpa and MLX are warm (no active lease), both remain summed.
+	stAfter := arb.Status()
+	if stAfter.AudioResidentBytes != wantTotal || stAfter.TotalResidentBytes != wantTotal {
+		t.Fatalf("post-warmup status AudioResidentBytes=%d TotalResidentBytes=%d, want %d",
+			stAfter.AudioResidentBytes, stAfter.TotalResidentBytes, wantTotal)
+	}
+}
+
+func TestR3_P1_4_SherpaUnloadRetainsResidentAccountingUntilUnloadFinishes(t *testing.T) {
+	t.Parallel()
+
+	funasr, _ := lookupAudioCatalog(ModelIDFunASRNano)
+	kokoro, _ := lookupAudioCatalog(ModelIDKokoroV11)
+	wantBothBytes := funasr.RamEstimateBytes + kokoro.RamEstimateBytes // 2,093,796,556 bytes
+
+	unloadEntered := make(chan struct{})
+	releaseUnload := make(chan struct{})
+	var unloadOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/asr/transcribe":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"text":"ok","language":"en","duration_ms":50,"model":"lx-funasr-nano-int8","effective_device":"cpu"}`))
+		case "/v1/tts/synthesize":
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+		case "/v1/unload":
+			unloadOnce.Do(func() {
+				close(unloadEntered)
+				<-releaseUnload
+			})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	arb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 * giB,
+		SafeBudgetBytes:      3 * giB,
+		PinnedBytes:          0,
+		UnloadTimeout:        5 * time.Second,
+	})
+	t.Cleanup(arb.Close)
+
+	prov, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: t.TempDir(),
+		HostGOOS:       "linux",
+		HostGOARCH:     "amd64",
+		Arbiter:        arb,
+		HTTPClient:     srv.Client(),
+		WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+			return &managedAudioWorker{
+				engine:       engine,
+				baseURL:      srv.URL,
+				bearerToken:  "tok-p1-4",
+				useGPU:       useGPU,
+				loadedModels: map[string]bool{},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioProvider: %v", err)
+	}
+	t.Cleanup(func() { _ = prov.Close(context.Background()) })
+
+	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+		ModelID:        ModelIDFunASRNano,
+		AudioWavBase64: wavB64,
+	}); err != nil {
+		t.Fatalf("Sherpa FunASR Transcribe: %v", err)
+	}
+	if _, err := prov.Synthesize(context.Background(), localmodels.TtsSynthesizeRequest{
+		ModelID: ModelIDKokoroV11,
+		Input:   "hello",
+	}); err != nil {
+		t.Fatalf("Sherpa Kokoro Synthesize: %v", err)
+	}
+
+	if got := arb.Status().AudioResidentBytes; got != wantBothBytes {
+		t.Fatalf("initial AudioResidentBytes = %d, want %d", got, wantBothBytes)
+	}
+
+	// Trigger Sherpa eviction (which calls /v1/unload and blocks in flight).
+	evictDone := make(chan error, 1)
+	go func() {
+		evictDone <- prov.evictResidentSherpa(context.Background())
+	}()
+
+	select {
+	case <-unloadEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Sherpa /v1/unload RPC")
+	}
+
+	// While /v1/unload is blocked in flight, full 2,093,796,556 bytes MUST stay accounted!
+	if got := arb.Status().AudioResidentBytes; got != wantBothBytes {
+		close(releaseUnload)
+		<-evictDone
+		t.Fatalf("AudioResidentBytes dropped mid-/v1/unload: got=%d, want %d", got, wantBothBytes)
+	}
+	// A 2 GiB LLM load on a 3 GiB budget MUST be refused while /v1/unload is still blocked!
+	if adm, admErr := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+		ModelID:               "llm-2gib",
+		EstimatedBytes:        2 * giB,
+		DisallowResidentEvict: true,
+	}); !errors.Is(admErr, ErrMemoryArbiterInsufficientHeadroom) {
+		if adm != nil {
+			adm.Release()
+		}
+		close(releaseUnload)
+		<-evictDone
+		t.Fatalf("AdmitLLM(2GiB) during blocked /v1/unload err=%v, want ErrMemoryArbiterInsufficientHeadroom", admErr)
+	}
+
+	// Unblock /v1/unload -> worker stops -> AudioResidentBytes == 0 -> 2 GiB LLM succeeds!
+	close(releaseUnload)
+	if err := <-evictDone; err != nil {
+		t.Fatalf("evictResidentSherpa failed: %v", err)
+	}
+	if got := arb.Status().AudioResidentBytes; got != 0 {
+		t.Fatalf("AudioResidentBytes after unload completed = %d, want 0", got)
+	}
+	adm, err := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+		ModelID:               "llm-2gib",
+		EstimatedBytes:        2 * giB,
+		DisallowResidentEvict: true,
+	})
+	if err != nil {
+		t.Fatalf("AdmitLLM(2GiB) after unload completed failed: %v", err)
+	}
+	adm.Release()
+}
+
+func TestR3_P2_1_ONNXAttachArbiterRebindRacesCloseRetainsRegistrationUntilReap(t *testing.T) {
+	t.Parallel()
+
+	syncDir := t.TempDir()
+	startedFile := filepath.Join(syncDir, "started")
+	releaseFile := filepath.Join(syncDir, "release")
+	stateDir, baseDir, toolsDir, modDir := setupControllableONNXEnv(t, startedFile, releaseFile)
+	if _, err := SetHardwareAccel(stateDir, true); err != nil {
+		t.Fatalf("SetHardwareAccel(true): %v", err)
+	}
+
+	oldArb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 * giB,
+		SafeBudgetBytes:      giBFloat(15.5),
+		PinnedBytes:          0,
+	})
+	t.Cleanup(oldArb.Close)
+	newArb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 * giB,
+		SafeBudgetBytes:      giBFloat(15.5),
+		PinnedBytes:          0,
+	})
+	t.Cleanup(newArb.Close)
+
+	adapter, err := NewONNXAdapter(ONNXConfig{
+		StateDirectory:      stateDir,
+		BaseDirectory:       baseDir,
+		ToolsDirectory:      toolsDir,
+		PythonPath:          "python3",
+		ModuleDirectory:     modDir,
+		Arbiter:             oldArb,
+		IdleTTL:             time.Minute,
+		GracefulStopTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewONNXAdapter: %v", err)
+	}
+
+	// Start a live ONNX worker so it holds 512 MiB of resident memory.
+	pngBytes := makeTestPNGBytes(t)
+	ocrDone := make(chan error, 1)
+	go func() {
+		_, ocrErr := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes})
+		ocrDone <- ocrErr
+	}()
+	waitForFile(t, startedFile, 10*time.Second)
+
+	// Stall oldArb.mu BEFORE invoking AttachArbiter(newArb) so oldUnregister() blocks on oldArb.mu.
+	oldArb.mu.Lock()
+	rebindDone := make(chan struct{})
+	go func() {
+		defer close(rebindDone)
+		adapter.AttachArbiter(newArb)
+	}()
+
+	// Wait until AttachArbiter has registered newArb and is now stalled on oldArb.mu.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if newArb.HasResidentProviderForModality(ModalityONNX) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !newArb.HasResidentProviderForModality(ModalityONNX) {
+		oldArb.mu.Unlock()
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		t.Fatal("AttachArbiter did not register replacement arbiter before unregistering old arbiter")
+	}
+
+	// Invoke Close concurrently while AttachArbiter is stalled on oldArb.mu and worker is still alive.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- adapter.Close(context.Background())
+	}()
+
+	// Wait briefly until Close sets adapter.closed while worker is still unreaped (blocked on releaseFile).
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if adapter.isClosed() {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Release oldArb.mu so AttachArbiter finishes oldUnregister() while worker is still unreaped.
+	oldArb.mu.Unlock()
+	select {
+	case <-rebindDone:
+	case <-time.After(5 * time.Second):
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		t.Fatal("AttachArbiter deadlocked after oldArb.mu unlocked")
+	}
+
+	// Before worker is reaped, newArb MUST still retain registration and non-zero resident bytes!
+	if !newArb.HasResidentProviderForModality(ModalityONNX) {
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		t.Fatal("both arbiter registrations were lost before ONNX worker finished being reaped")
+	}
+	if st := newArb.Status(); st.ONNXResidentBytes == 0 {
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		t.Fatal("newArb ONNXResidentBytes dropped to 0 before worker was reaped")
+	}
+
+	// Allow worker to exit and reap cleanly.
+	_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+	select {
+	case closeErr := <-closeDone:
+		if closeErr != nil {
+			t.Fatalf("Close returned error: %v", closeErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close deadlocked waiting for worker reap")
+	}
+	<-ocrDone
+
+	if adapter.Arbiter() != nil {
+		t.Fatalf("adapter.Arbiter() after Close = %v, want nil", adapter.Arbiter())
+	}
+	if oldArb.HasResidentProviderForModality(ModalityONNX) || newArb.HasResidentProviderForModality(ModalityONNX) {
+		t.Fatal("arbiter registration leaked after ONNX workers finished reaping")
+	}
+	if oldArb.Status().ONNXResidentBytes != 0 || newArb.Status().ONNXResidentBytes != 0 {
+		t.Fatalf("resident bytes leaked after Close: old=%d new=%d", oldArb.Status().ONNXResidentBytes, newArb.Status().ONNXResidentBytes)
+	}
+}
+
+func TestR3_P2_2_FailedBeforeReadyONNXWorkersDoNotLeakResidentBytes(t *testing.T) {
+	t.Parallel()
+
+	stateDir, baseDir, toolsDir, modDir := setupStubONNXEnv(t, true, true, true)
+	pkgDir := filepath.Join(modDir, "localmodels_multimodal", "workers")
+	failServer := "import sys\nsys.stderr.write('simulated startup crash\\n')\nsys.exit(1)\n"
+	if err := os.WriteFile(filepath.Join(pkgDir, "onnx_server.py"), []byte(failServer), 0o600); err != nil {
+		t.Fatalf("write failing onnx_server.py: %v", err)
+	}
+
+	arb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 * giB,
+		SafeBudgetBytes:      giBFloat(15.5),
+		PinnedBytes:          0,
+	})
+	t.Cleanup(arb.Close)
+
+	adapter, err := NewONNXAdapter(ONNXConfig{
+		StateDirectory:  stateDir,
+		BaseDirectory:   baseDir,
+		ToolsDirectory:  toolsDir,
+		PythonPath:      "python3",
+		ModuleDirectory: modDir,
+		Arbiter:         arb,
+		StartupTimeout:  5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewONNXAdapter: %v", err)
+	}
+	t.Cleanup(func() { _ = adapter.Close(context.Background()) })
+
+	pngBytes := makeTestPNGBytes(t)
+	for i := range 3 {
+		if _, ocrErr := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes}); ocrErr == nil {
+			t.Fatalf("attempt %d unexpectedly succeeded on crashing onnx_server.py", i+1)
+		}
+	}
+
+	// All 3 failed-before-ready workers exited and were reaped: resident bytes MUST be 0 (no 1.5 GiB leak!).
+	st := arb.Status()
+	if st.ONNXResidentBytes != 0 || len(st.ONNXActiveModels) != 0 {
+		t.Fatalf("failed-before-ready ONNX workers leaked accounting: ONNXResidentBytes=%d ActiveModels=%v",
+			st.ONNXResidentBytes, st.ONNXActiveModels)
+	}
+}
+
+func TestR3_P2_3_AudioProviderCloseDrainsInFlightWorkerStarterBeforeUnregister(t *testing.T) {
+	t.Parallel()
+
+	starterEntered := make(chan struct{})
+	releaseStarter := make(chan struct{})
+	var returnedWorkerStopped atomic.Bool
+
+	arb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 * giB,
+		SafeBudgetBytes:      giBFloat(15.5),
+		PinnedBytes:          0,
+	})
+	t.Cleanup(arb.Close)
+
+	prov, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: t.TempDir(),
+		HostGOOS:       "linux",
+		HostGOARCH:     "amd64",
+		Arbiter:        arb,
+		WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+			close(starterEntered)
+			// Deliberately wait on releaseStarter (not ctx) to prove Close waits
+			// until in-flight startup finishes and stops any returned worker.
+			<-releaseStarter
+			return &managedAudioWorker{
+				engine:       engine,
+				baseURL:      "http://127.0.0.1:19999",
+				bearerToken:  "tok-p2-3",
+				useGPU:       useGPU,
+				loadedModels: map[string]bool{},
+				stopFn: func() {
+					returnedWorkerStopped.Store(true)
+				},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioProvider: %v", err)
+	}
+
+	entry, _ := lookupAudioCatalog(ModelIDFunASRNano)
+	startDone := make(chan error, 1)
+	go func() {
+		_, _, startErr := prov.ensureWorker(context.Background(), entry)
+		startDone <- startErr
+	}()
+
+	select {
+	case <-starterEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for WorkerStarter to start")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- prov.Close(context.Background())
+	}()
+
+	// While WorkerStarter is blocked in flight, Close MUST NOT return or unregister from arbiter!
+	select {
+	case closeErr := <-closeDone:
+		close(releaseStarter)
+		t.Fatalf("AudioProvider.Close returned prematurely while WorkerStarter was in flight: err=%v", closeErr)
+	case <-time.After(80 * time.Millisecond):
+	}
+	if !arb.HasResidentProviderForModality(ModalityAudio) {
+		close(releaseStarter)
+		t.Fatal("AudioProvider unregistered from arbiter while WorkerStarter was still in flight")
+	}
+
+	// Unblock WorkerStarter -> returned worker MUST be stopped before Close returns and unregisters.
+	close(releaseStarter)
+	select {
+	case closeErr := <-closeDone:
+		if closeErr != nil {
+			t.Fatalf("AudioProvider.Close failed: %v", closeErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("AudioProvider.Close timed out after WorkerStarter unblocked")
+	}
+	<-startDone
+
+	if !returnedWorkerStopped.Load() {
+		t.Fatal("worker returned by in-flight WorkerStarter after Close was not stopped")
+	}
+	if arb.HasResidentProviderForModality(ModalityAudio) {
+		t.Fatal("AudioProvider remained registered on arbiter after Close finished")
+	}
+}
+
+func TestR3_P2_4_UncalibratedHostRefusesSecondDistinctZeroBytePinnedLLM(t *testing.T) {
+	t.Parallel()
+
+	arb := NewMemoryArbiter(ArbiterConfig{
+		PinnedBytes: 0,
+	})
+	arb.hasCalibratedBudget = false
+	t.Cleanup(arb.Close)
+
+	firstAdm, err := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+		ModelID:        "first-unknown",
+		EstimatedBytes: 0,
+		Pinned:         true,
+	})
+	if err != nil {
+		t.Fatalf("first unknown-size pinned AdmitLLM on uncalibrated host failed: %v", err)
+	}
+	defer firstAdm.Release()
+
+	if got := arb.Status().ActiveLLMLoads; got != 1 {
+		t.Fatalf("ActiveLLMLoads after first unknown load = %d, want 1", got)
+	}
+
+	if secondAdm, err := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+		ModelID:        "second-unknown",
+		EstimatedBytes: 0,
+		Pinned:         true,
+	}); !errors.Is(err, ErrMemoryArbiterInsufficientHeadroom) {
+		if secondAdm != nil {
+			secondAdm.Release()
+		}
+		t.Fatalf("second distinct zero-byte pinned AdmitLLM on uncalibrated host err = %v, want ErrMemoryArbiterInsufficientHeadroom", err)
+	}
+	if got := arb.Status().ActiveLLMLoads; got != 1 {
+		t.Fatalf("ActiveLLMLoads after refused second load = %d, want 1", got)
+	}
+
+	// Once first releases, second-unknown is admitted cleanly.
+	firstAdm.Release()
+	secondAdm, err := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+		ModelID:        "second-unknown",
+		EstimatedBytes: 0,
+		Pinned:         true,
+	})
+	if err != nil {
+		t.Fatalf("second-unknown after first released failed: %v", err)
+	}
+	secondAdm.Release()
+}
+
+func TestR3_P2_11_ONNXRetrievalProxy503IncludesRetryAfterAndRetryable(t *testing.T) {
+	t.Parallel()
+
+	stateDir, baseDir, toolsDir, modDir := setupControllableONNXEnv(t, "", "")
+	arb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 * giB,
+		SafeBudgetBytes:      giBFloat(15.5),
+		PinnedBytes:          giBFloat(1.3),
+	})
+	t.Cleanup(arb.Close)
+
+	adapter, err := NewONNXAdapter(ONNXConfig{
+		StateDirectory:  stateDir,
+		BaseDirectory:   baseDir,
+		ToolsDirectory:  toolsDir,
+		PythonPath:      "python3",
+		ModuleDirectory: modDir,
+		Arbiter:         arb,
+	})
+	if err != nil {
+		t.Fatalf("NewONNXAdapter: %v", err)
+	}
+	t.Cleanup(func() { _ = adapter.Close(context.Background()) })
+
+	proxyURL, token, err := adapter.StartRetrievalProxy()
+	if err != nil {
+		t.Fatalf("StartRetrievalProxy: %v", err)
+	}
+
+	exLease, err := arb.AcquireExclusive(context.Background(), LeaseRequest{
+		Modality:           ModalityVideo,
+		ModelID:            PresetWan21T2V13BID,
+		EstimatedPeakBytes: 13 * giB,
+	})
+	if err != nil {
+		t.Fatalf("AcquireExclusive: %v", err)
+	}
+	defer exLease.Release()
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, proxyURL+"/v1/embeddings", bytes.NewReader([]byte(`{"input":["hello"]}`)))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/embeddings: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("ONNX retrieval proxy status = %d, want 503; body=%s", resp.StatusCode, string(raw))
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("ONNX retrieval proxy 503 missing Retry-After header")
+	}
+	var doc struct {
+		Error struct {
+			Code      string `json:"code"`
+			Message   string `json:"message"`
+			Retryable bool   `json:"retryable"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("decode proxy error JSON: %v (body=%s)", err, string(raw))
+	}
+	if !doc.Error.Retryable || doc.Error.Code != CodeArbiterExclusiveLeaseActive {
+		t.Fatalf("proxy error = %+v, want retryable=true code=%s", doc.Error, CodeArbiterExclusiveLeaseActive)
+	}
+	if doc.Error.Message != localmodels.MemoryArbiterSafeMessage(CodeArbiterExclusiveLeaseActive) {
+		t.Fatalf("proxy error message = %q, want safe message", doc.Error.Message)
+	}
 }

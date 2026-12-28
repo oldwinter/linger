@@ -308,6 +308,17 @@ func (s *Service) prepareModelForEndpoint(
 	if err != nil {
 		return nil, err
 	}
+	var releaseLease func()
+	handedOff := false
+	defer func() {
+		if handedOff {
+			return
+		}
+		if releaseLease != nil {
+			releaseLease()
+		}
+		releaseSlot()
+	}()
 
 	// lookupCanonical re-fetches ONLY by locked case-sensitive canonicalID (zero
 	// alias fallback) and enforces exposure, capability, and strict stability of
@@ -434,7 +445,6 @@ func (s *Service) prepareModelForEndpoint(
 	cfg := s.Config()
 	refreshed, lookupErr := lookupCanonical(cfg)
 	if lookupErr != nil {
-		releaseSlot()
 		return nil, lookupErr
 	}
 	model = refreshed
@@ -443,14 +453,12 @@ func (s *Service) prepareModelForEndpoint(
 	}
 	if model.State == "loaded" {
 		if lockErr := lockLoadedEndpoint(model); lockErr != nil {
-			releaseSlot()
 			return nil, lockErr
 		}
 	}
 
 	if model.State != "loaded" {
 		if !cfg.AutoLoadIdle {
-			releaseSlot()
 			return nil, &resolutionError{
 				Status:       503,
 				ErrType:      "overloaded_error",
@@ -460,7 +468,6 @@ func (s *Service) prepareModelForEndpoint(
 			}
 		}
 		if err := s.ensureModelLoadedWithKeepalive(ctx, canonicalID, onKeepalive); err != nil {
-			releaseSlot()
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
@@ -509,11 +516,9 @@ func (s *Service) prepareModelForEndpoint(
 		// Re-check exposure and fresh loaded endpoint strictly by canonicalID.
 		loadedModel, loadLookupErr := lookupCanonical(s.Config())
 		if loadLookupErr != nil {
-			releaseSlot()
 			return nil, loadLookupErr
 		}
 		if loadedModel.State != "loaded" {
-			releaseSlot()
 			return nil, &resolutionError{
 				Status:       503,
 				ErrType:      "overloaded_error",
@@ -524,14 +529,12 @@ func (s *Service) prepareModelForEndpoint(
 		}
 		model = loadedModel
 		if lockErr := lockLoadedEndpoint(model); lockErr != nil {
-			releaseSlot()
 			return nil, lockErr
 		}
 	}
 
 	// Ensure endpoint identity is non-empty and locked BEFORE AcquireLease.
 	if lockErr := lockLoadedEndpoint(model); lockErr != nil {
-		releaseSlot()
 		return nil, lockErr
 	}
 
@@ -539,9 +542,39 @@ func (s *Service) prepareModelForEndpoint(
 	if leaseKey == "" {
 		leaseKey = canonicalID
 	}
-	releaseLease, leased := s.catalog.AcquireLease(leaseKey)
+	var (
+		leased   bool
+		leaseErr error
+	)
+	if errAcquirer, ok := s.catalog.(ModelLeaseAcquirer); ok {
+		releaseLease, leaseErr = errAcquirer.AcquireLeaseWithError(leaseKey)
+		leased = leaseErr == nil
+	} else {
+		releaseLease, leased = s.catalog.AcquireLease(leaseKey)
+	}
 	if !leased {
-		releaseSlot()
+		releaseLease = nil
+		if leaseErr != nil {
+			if arbCode, _, isArb := localmodels.IsMemoryArbiterError(leaseErr); isArb {
+				return nil, &resolutionError{
+					Status:       503,
+					ErrType:      "overloaded_error",
+					Code:         strings.ToLower(arbCode),
+					Message:      localmodels.MemoryArbiterSafeMessage(arbCode),
+					MetricTarget: canonicalID,
+				}
+			}
+			var gErr *GatewayError
+			if errors.As(leaseErr, &gErr) && localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
+				return nil, &resolutionError{
+					Status:       503,
+					ErrType:      "overloaded_error",
+					Code:         strings.ToLower(strings.TrimSpace(gErr.Code)),
+					Message:      localmodels.MemoryArbiterSafeMessage(gErr.Code),
+					MetricTarget: canonicalID,
+				}
+			}
+		}
 		return nil, &resolutionError{
 			Status:       503,
 			ErrType:      "overloaded_error",
@@ -556,8 +589,6 @@ func (s *Service) prepareModelForEndpoint(
 	// drifted during AcquireLease, release the lease immediately and fail closed.
 	postLease, postErr := lookupCanonical(s.Config())
 	if postErr != nil {
-		releaseLease()
-		releaseSlot()
 		return nil, postErr
 	}
 	postLeaseKey := strings.TrimSpace(postLease.PiModel)
@@ -565,8 +596,6 @@ func (s *Service) prepareModelForEndpoint(
 		postLeaseKey = strings.TrimSpace(postLease.ID)
 	}
 	if postLeaseKey != leaseKey {
-		releaseLease()
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       503,
 			ErrType:      "api_error",
@@ -577,8 +606,6 @@ func (s *Service) prepareModelForEndpoint(
 	}
 	model = postLease
 	if model.State != "loaded" {
-		releaseLease()
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       503,
 			ErrType:      "overloaded_error",
@@ -588,8 +615,6 @@ func (s *Service) prepareModelForEndpoint(
 		}
 	}
 	if _, urlErr := validateLoopbackBaseURL(model.BaseURL); urlErr != nil {
-		releaseLease()
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       503,
 			ErrType:      "api_error",
@@ -599,8 +624,6 @@ func (s *Service) prepareModelForEndpoint(
 		}
 	}
 	if strings.TrimSpace(model.ServedModel) == "" {
-		releaseLease()
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       503,
 			ErrType:      "api_error",
@@ -611,11 +634,15 @@ func (s *Service) prepareModelForEndpoint(
 	}
 
 	var releaseOnce sync.Once
+	finalReleaseLease := releaseLease
+	handedOff = true
 	return &preparedModel{
 		Model: model,
 		Release: func() {
 			releaseOnce.Do(func() {
-				releaseLease()
+				if finalReleaseLease != nil {
+					finalReleaseLease()
+				}
 				releaseSlot()
 			})
 		},
@@ -726,11 +753,16 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 	if err != nil {
 		return nil, err
 	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			releaseSlot()
+		}
+	}()
 
 	refreshedModels, refreshErr := s.listModelsForID(ctx, canonicalID)
 	refreshed, ok, amb := FindCanonicalModel(refreshedModels, canonicalID)
 	if amb {
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       400,
 			ErrType:      "invalid_request_error",
@@ -740,7 +772,6 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		}
 	}
 	if !ok && refreshErr != nil {
-		releaseSlot()
 		if errors.Is(refreshErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			return nil, context.Canceled
 		}
@@ -749,7 +780,6 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		}
 	}
 	if !ok || !refreshed.Installed {
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       404,
 			ErrType:      "invalid_request_error",
@@ -759,7 +789,6 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		}
 	}
 	if !s.Config().IsModelExposed(canonicalID) {
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       404,
 			ErrType:      "invalid_request_error",
@@ -769,7 +798,6 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		}
 	}
 	if !refreshed.HasCapability(requiredCapability) {
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       400,
 			ErrType:      "invalid_request_error",
@@ -780,6 +808,7 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 	}
 
 	var releaseOnce sync.Once
+	handedOff = true
 	return &preparedModel{
 		Model: refreshed,
 		Release: func() {

@@ -318,8 +318,19 @@ type managedAudioWorker struct {
 	cmd             *exec.Cmd
 	done            chan struct{}
 	stopped         chan struct{}
+	reaped          chan struct{}
+	reapedOnce      sync.Once
 	stopOnce        sync.Once
 	stopFn          func()
+}
+
+func (w *managedAudioWorker) closeReaped() {
+	if w == nil || w.reaped == nil {
+		return
+	}
+	w.reapedOnce.Do(func() {
+		close(w.reaped)
+	})
 }
 
 type audioDownloadTracker struct {
@@ -413,22 +424,28 @@ type AudioProvider struct {
 
 	engineStartMu map[string]*sync.Mutex
 
-	mu               sync.Mutex
-	closed           bool
-	cfg              AudioVoiceConfig
-	hwAccelGen       uint64
-	hwAccelKnown     bool
-	hwAccelVal       bool
-	workerGen        uint64
-	downloadGen      uint64
-	sherpaEvictEpoch uint64
-	sherpaStarting   map[string]int
-	workers          map[string]*managedAudioWorker
-	stoppingWorkers  map[*managedAudioWorker]struct{}
-	downloads        map[string]*audioDownloadTracker
-	lastSpeechDev    string
-	lastTtsDev       string
-	wg               sync.WaitGroup
+	mu                   sync.Mutex
+	closed               bool
+	closeCtx             context.Context
+	closeCancel          context.CancelFunc
+	closeDone            chan struct{}
+	cfg                  AudioVoiceConfig
+	hwAccelGen           uint64
+	hwAccelKnown         bool
+	hwAccelVal           bool
+	workerGen            uint64
+	downloadGen          uint64
+	sherpaEvictEpoch     uint64
+	sherpaStarting       map[string]int
+	sherpaStartingUseGPU bool
+	sherpaStartingHWGen  uint64
+	workers              map[string]*managedAudioWorker
+	stoppingWorkers      map[*managedAudioWorker]struct{}
+	downloads            map[string]*audioDownloadTracker
+	lastSpeechDev        string
+	lastTtsDev           string
+	startupWg            sync.WaitGroup
+	wg                   sync.WaitGroup
 }
 
 func newLoopbackAudioHTTPClient() *http.Client {
@@ -492,6 +509,7 @@ func NewAudioProvider(opts AudioProviderConfig) (*AudioProvider, error) {
 		nowFn = time.Now
 	}
 
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	p := &AudioProvider{
 		manager:         mgr,
 		stateDir:        filepath.Clean(stateDir),
@@ -504,6 +522,8 @@ func NewAudioProvider(opts AudioProviderConfig) (*AudioProvider, error) {
 		workerStarter:   opts.WorkerStarter,
 		onSpeechChanged: opts.OnSpeechChanged,
 		onTtsChanged:    opts.OnTtsChanged,
+		closeCtx:        closeCtx,
+		closeCancel:     closeCancel,
 		engineStartMu: map[string]*sync.Mutex{
 			EngineSherpaONNX: {},
 			EngineMLXAudio:   {},
@@ -521,17 +541,19 @@ func NewAudioProvider(opts AudioProviderConfig) (*AudioProvider, error) {
 	}
 	p.loadConfig()
 	if p.arbiter != nil {
-		p.unregisterArbiter = p.arbiter.RegisterResidentProvider("audio_provider_mlx", ResidentProvider{
-			Modality:    ModalityAudio,
-			Snapshot:    p.residentMLXSnapshot,
-			MemoryBytes: p.residentMLXMemoryBytes,
-			Evict:       p.evictResidentMLX,
+		p.unregisterArbiter = p.arbiter.RegisterResidentProvider(AudioMLXResidentProviderName, ResidentProvider{
+			Modality:       ModalityAudio,
+			SnapshotDetail: p.residentMLXSnapshotDetail,
+			Snapshot:       p.residentMLXSnapshot,
+			MemoryBytes:    p.residentMLXMemoryBytes,
+			Evict:          p.evictResidentMLX,
 		})
-		p.unregisterSherpaArbiter = p.arbiter.RegisterResidentProvider("audio_provider_sherpa", ResidentProvider{
-			Modality:    ModalityAudio,
-			Snapshot:    p.residentSherpaSnapshot,
-			MemoryBytes: p.residentSherpaMemoryBytes,
-			Evict:       p.evictResidentSherpa,
+		p.unregisterSherpaArbiter = p.arbiter.RegisterResidentProvider(AudioSherpaResidentProviderName, ResidentProvider{
+			Modality:       ModalityAudio,
+			SnapshotDetail: p.residentSherpaSnapshotDetail,
+			Snapshot:       p.residentSherpaSnapshot,
+			MemoryBytes:    p.residentSherpaMemoryBytes,
+			Evict:          p.evictResidentSherpa,
 		})
 	}
 	return p, nil
@@ -601,6 +623,52 @@ func (p *AudioProvider) readHardwareAccelLocked() (bool, uint64) {
 	}
 	accel := GetHardwareAccel(p.stateDir)
 	return accel.Enabled, p.hwAccelGen
+}
+
+func sherpaResidentGeneration(useGPU bool, hwAccelGen, evictEpoch uint64) string {
+	return fmt.Sprintf("gpu=%t:hw=%d:epoch=%d", useGPU, hwAccelGen, evictEpoch)
+}
+
+// EstimateAudioLeaseOverlapBytes estimates the subset of probeBytes returned by
+// a legacy AudioProvider.ResidentMemory probe that belongs to MLX Audio (and
+// therefore overlaps an active MLX Audio arbiter lease), excluding distinct
+// Sherpa-ONNX worker models so they are never collapsed into max().
+func EstimateAudioLeaseOverlapBytes(probeBytes uint64, probeModels []string) uint64 {
+	if probeBytes == 0 {
+		return 0
+	}
+	if len(probeModels) == 0 {
+		return probeBytes
+	}
+	var nonMLXBytes uint64
+	hasMLX := false
+	for _, id := range probeModels {
+		entry, ok := lookupAudioCatalog(id)
+		if !ok {
+			continue
+		}
+		if entry.Engine == EngineMLXAudio {
+			hasMLX = true
+		} else {
+			nonMLXBytes = saturatingAddUint64(nonMLXBytes, entry.RamEstimateBytes)
+		}
+	}
+	if !hasMLX && nonMLXBytes > 0 {
+		return 0
+	}
+	if nonMLXBytes >= probeBytes {
+		return 0
+	}
+	return probeBytes - nonMLXBytes
+}
+
+func (p *AudioProvider) residentMLXSnapshotDetail() ResidentProviderSnapshot {
+	modelID, bytes, models := p.residentMLXSnapshot()
+	return ResidentProviderSnapshot{
+		ModelID:      modelID,
+		Bytes:        bytes,
+		ActiveModels: models,
+	}
 }
 
 func (p *AudioProvider) residentMLXSnapshot() (string, uint64, []string) {
@@ -690,18 +758,35 @@ func (p *AudioProvider) evictResidentMLX(ctx context.Context) error {
 	return p.unloadEngineWithWait(ctx, EngineMLXAudio)
 }
 
-func (p *AudioProvider) residentSherpaSnapshot() (string, uint64, []string) {
+func (p *AudioProvider) residentSherpaSnapshotDetail() ResidentProviderSnapshot {
 	if p == nil {
-		return "", 0, nil
+		return ResidentProviderSnapshot{}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var total uint64
 	seen := make(map[string]struct{})
 	var models []string
+	var reusableGen string
+	reusableSeen := make(map[string]struct{})
+	var reusableModels []string
+	recordReusable := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, dup := reusableSeen[id]; dup {
+			return
+		}
+		reusableSeen[id] = struct{}{}
+		reusableModels = append(reusableModels, id)
+	}
 	collectWorker := func(w *managedAudioWorker, fromPrimarySlot bool) {
 		if w == nil || (!fromPrimarySlot && w.engine != EngineSherpaONNX) || (!w.alive() && !w.stopping) {
 			return
+		}
+		isReusable := fromPrimarySlot && !w.stale && !w.stopping && w.alive()
+		if isReusable {
+			reusableGen = sherpaResidentGeneration(w.useGPU, w.hwAccelGen, p.sherpaEvictEpoch)
 		}
 		counted := make(map[string]struct{})
 		var workerBytes uint64
@@ -716,6 +801,9 @@ func (p *AudioProvider) residentSherpaSnapshot() (string, uint64, []string) {
 			if _, ok := seen[id]; !ok {
 				seen[id] = struct{}{}
 				models = append(models, id)
+			}
+			if isReusable {
+				recordReusable(id)
 			}
 			if entry, ok := lookupAudioCatalog(id); ok {
 				workerBytes = saturatingAddUint64(workerBytes, entry.RamEstimateBytes)
@@ -733,6 +821,9 @@ func (p *AudioProvider) residentSherpaSnapshot() (string, uint64, []string) {
 				seen[id] = struct{}{}
 				models = append(models, id)
 			}
+			if isReusable {
+				recordReusable(id)
+			}
 			if entry, ok := lookupAudioCatalog(id); ok {
 				workerBytes = saturatingAddUint64(workerBytes, entry.RamEstimateBytes)
 			}
@@ -744,41 +835,69 @@ func (p *AudioProvider) residentSherpaSnapshot() (string, uint64, []string) {
 					seen[entry.ID] = struct{}{}
 					models = append(models, entry.ID)
 				}
+				if isReusable {
+					recordReusable(entry.ID)
+				}
 			} else {
 				workerBytes = sherpaConservativeWorkerFloorB
 			}
 		}
 		total = saturatingAddUint64(total, workerBytes)
 	}
-	collectWorker(p.workers[EngineSherpaONNX], true)
+	primary := p.workers[EngineSherpaONNX]
+	collectWorker(primary, true)
 	for sw := range p.stoppingWorkers {
-		if sw != nil && sw != p.workers[EngineSherpaONNX] {
+		if sw != nil && sw != primary {
 			collectWorker(sw, false)
 		}
 	}
-	for id, count := range p.sherpaStarting {
-		if count <= 0 {
-			continue
+	// Starting Sherpa worker represents a new worker generation being spawned;
+	// count its bytes in addition to any draining/stopping older worker rather
+	// than deduplicating against stoppingWorkers.
+	if len(p.sherpaStarting) > 0 {
+		if reusableGen == "" {
+			reusableGen = sherpaResidentGeneration(p.sherpaStartingUseGPU, p.sherpaStartingHWGen, p.sherpaEvictEpoch)
 		}
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		models = append(models, id)
-		if entry, ok := lookupAudioCatalog(id); ok && entry.RamEstimateBytes > 0 {
-			total = saturatingAddUint64(total, entry.RamEstimateBytes)
-		} else {
-			total = saturatingAddUint64(total, sherpaConservativeWorkerFloorB)
+		for id, count := range p.sherpaStarting {
+			if count <= 0 {
+				continue
+			}
+			if _, dup := seen[id]; !dup {
+				seen[id] = struct{}{}
+				models = append(models, id)
+			}
+			if _, dup := reusableSeen[id]; dup {
+				continue
+			}
+			recordReusable(id)
+			if entry, ok := lookupAudioCatalog(id); ok && entry.RamEstimateBytes > 0 {
+				total = saturatingAddUint64(total, entry.RamEstimateBytes)
+			} else {
+				total = saturatingAddUint64(total, sherpaConservativeWorkerFloorB)
+			}
 		}
 	}
 	sort.Strings(models)
+	sort.Strings(reusableModels)
 	if total == 0 {
-		return "", 0, nil
+		return ResidentProviderSnapshot{}
 	}
+	modelID := EngineSherpaONNX
 	if len(models) == 1 {
-		return models[0], total, models
+		modelID = models[0]
 	}
-	return EngineSherpaONNX, total, models
+	return ResidentProviderSnapshot{
+		ModelID:            modelID,
+		Bytes:              total,
+		ActiveModels:       models,
+		ReusableGeneration: reusableGen,
+		ReusableModels:     reusableModels,
+	}
+}
+
+func (p *AudioProvider) residentSherpaSnapshot() (string, uint64, []string) {
+	detail := p.residentSherpaSnapshotDetail()
+	return detail.ModelID, detail.Bytes, detail.ActiveModels
 }
 
 func (p *AudioProvider) residentSherpaMemoryBytes() (string, uint64) {
@@ -1542,7 +1661,7 @@ func mapManagerErrToSpeechRefusal(err error) *wire.LocalSpeechActionRefusal {
 	if err == nil {
 		return nil
 	}
-	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+	if arbCode, _, isArb := ArbiterErrorCode(err); isArb {
 		return &wire.LocalSpeechActionRefusal{
 			Code:   "MEMORY_INSUFFICIENT",
 			Detail: localmodels.MemoryArbiterSafeMessage(arbCode),
@@ -1562,7 +1681,7 @@ func mapManagerErrToTtsRefusal(err error) *wire.LocalTtsActionRefusal {
 	if err == nil {
 		return nil
 	}
-	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+	if arbCode, _, isArb := ArbiterErrorCode(err); isArb {
 		return &wire.LocalTtsActionRefusal{
 			Code:   "MEMORY_INSUFFICIENT",
 			Detail: localmodels.MemoryArbiterSafeMessage(arbCode),
@@ -2543,12 +2662,25 @@ func (p *AudioProvider) engineLock(engine string) *sync.Mutex {
 	return mu
 }
 
+func (p *AudioProvider) ensureCloseContextLocked() (context.Context, context.CancelFunc) {
+	if p.closeCtx == nil {
+		p.closeCtx, p.closeCancel = context.WithCancel(context.Background())
+		if p.closed {
+			p.closeCancel()
+		}
+	}
+	return p.closeCtx, p.closeCancel
+}
+
 func (p *AudioProvider) trackStoppingWorkerLocked(w *managedAudioWorker) {
 	if w == nil {
 		return
 	}
 	if w.stopped == nil {
 		w.stopped = make(chan struct{})
+	}
+	if w.reaped == nil {
+		w.reaped = make(chan struct{})
 	}
 	if p.stoppingWorkers == nil {
 		p.stoppingWorkers = make(map[*managedAudioWorker]struct{})
@@ -2570,8 +2702,11 @@ func (p *AudioProvider) stopTrackedWorker(w *managedAudioWorker) {
 	}
 	w.stop()
 	p.mu.Lock()
+	w.loadedModels = make(map[string]bool)
+	w.stopping = false
 	delete(p.stoppingWorkers, w)
 	p.mu.Unlock()
+	w.closeReaped()
 	if p.arbiter != nil {
 		p.arbiter.NotifyResidentChanged()
 	}
@@ -2747,11 +2882,53 @@ func (p *AudioProvider) acquireWorkerInternal(ctx context.Context, entry audioMo
 			useGPU = true
 		}
 		startSherpaEvictEpoch := p.sherpaEvictEpoch
+		reqGen := sherpaResidentGeneration(useGPU, startGen, startSherpaEvictEpoch)
 		idleSecs := p.effectiveIdleSecondsLocked(entry)
 		var staleToStop *managedAudioWorker
 		if existing := p.workers[entry.Engine]; existing != nil && existing.alive() && !existing.stale && !existing.stopping {
 			if entry.Engine != EngineSherpaONNX || (existing.hwAccelGen == startGen && existing.useGPU == useGPU) {
 				if entry.Engine == EngineSherpaONNX && p.arbiter != nil {
+					modelAccounted := existing.loadedModels[entry.ID] || existing.inFlightByModel[entry.ID] > 0
+					if !modelAccounted {
+						expectedGen := existing.gen
+						p.mu.Unlock()
+						reqBytes := entry.RamEstimateBytes
+						if reqBytes == 0 {
+							reqBytes = sherpaConservativeWorkerFloorB
+						}
+						adm, admErr := p.arbiter.AdmitResident(ctx, ResidentAdmissionRequest{
+							ProviderName:     AudioSherpaResidentProviderName,
+							Modality:         ModalityAudio,
+							ModelID:          entry.ID,
+							Generation:       reqGen,
+							IncrementalBytes: reqBytes,
+						})
+						if admErr != nil {
+							return nil, false, admErr
+						}
+						p.mu.Lock()
+						cur := p.workers[entry.Engine]
+						if !p.closed && cur == existing && cur.gen == expectedGen && cur.alive() && !cur.stale && !cur.stopping &&
+							cur.hwAccelGen == startGen && cur.useGPU == useGPU && p.sherpaEvictEpoch == startSherpaEvictEpoch {
+							if chkErr := p.arbiter.CheckResidentAdmission(ModalityAudio); chkErr != nil {
+								p.mu.Unlock()
+								adm.Release()
+								return nil, false, chkErr
+							}
+							if !claimUse || p.tryBeginWorkerUseLocked(cur, cur.gen, entry.ID) {
+								if !claimUse && strings.TrimSpace(entry.ID) != "" {
+									cur.lastModelID = entry.ID
+								}
+								p.mu.Unlock()
+								p.arbiter.NotifyResidentChanged()
+								adm.Release()
+								return cur, false, nil
+							}
+						}
+						p.mu.Unlock()
+						adm.Release()
+						continue
+					}
 					if admErr := p.arbiter.CheckResidentAdmission(ModalityAudio); admErr != nil {
 						p.mu.Unlock()
 						return nil, false, admErr
@@ -2791,9 +2968,10 @@ func (p *AudioProvider) acquireWorkerInternal(ctx context.Context, entry audioMo
 				reqBytes = sherpaConservativeWorkerFloorB
 			}
 			adm, admErr := p.arbiter.AdmitResident(ctx, ResidentAdmissionRequest{
-				ProviderName:     "audio_provider_sherpa",
+				ProviderName:     AudioSherpaResidentProviderName,
 				Modality:         ModalityAudio,
 				ModelID:          entry.ID,
+				Generation:       reqGen,
 				IncrementalBytes: reqBytes,
 			})
 			if admErr != nil {
@@ -2802,18 +2980,30 @@ func (p *AudioProvider) acquireWorkerInternal(ctx context.Context, entry audioMo
 			spawnAdm = adm
 		}
 
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			releaseSpawnAdm()
+			return nil, false, &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Audio provider is closed."}
+		}
+		closeCtx, _ := p.ensureCloseContextLocked()
+		p.startupWg.Add(1)
 		if entry.Engine == EngineSherpaONNX {
-			p.mu.Lock()
-			if p.closed {
-				p.mu.Unlock()
-				releaseSpawnAdm()
-				return nil, false, &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Audio provider is closed."}
-			}
 			if p.sherpaStarting == nil {
 				p.sherpaStarting = make(map[string]int)
 			}
 			p.sherpaStarting[entry.ID]++
-			p.mu.Unlock()
+			p.sherpaStartingUseGPU = useGPU
+			p.sherpaStartingHWGen = startGen
+		}
+		p.mu.Unlock()
+
+		startupTracked := true
+		finishStartupTrack := func() {
+			if startupTracked {
+				startupTracked = false
+				p.startupWg.Done()
+			}
 		}
 		clearSherpaStarting := func() {
 			if entry.Engine != EngineSherpaONNX {
@@ -2828,18 +3018,26 @@ func (p *AudioProvider) acquireWorkerInternal(ctx context.Context, entry audioMo
 			p.mu.Unlock()
 		}
 
+		startCtx, startCancel := context.WithCancel(ctx)
+		stopCloseCancel := context.AfterFunc(closeCtx, startCancel)
 		var (
 			worker *managedAudioWorker
 			err    error
 		)
 		if p.workerStarter != nil {
-			worker, err = p.workerStarter(ctx, entry.Engine, useGPU)
+			worker, err = p.workerStarter(startCtx, entry.Engine, useGPU)
 		} else {
-			worker, err = p.spawnWorker(ctx, entry.Engine, useGPU, idleSecs)
+			worker, err = p.spawnWorker(startCtx, entry.Engine, useGPU, idleSecs)
 		}
+		stopCloseCancel()
+		startCancel()
 		if err != nil {
 			clearSherpaStarting()
 			releaseSpawnAdm()
+			finishStartupTrack()
+			if p.arbiter != nil {
+				p.arbiter.NotifyResidentChanged()
+			}
 			return nil, false, err
 		}
 		if worker.loadedModels == nil {
@@ -2850,6 +3048,9 @@ func (p *AudioProvider) acquireWorkerInternal(ctx context.Context, entry audioMo
 		}
 		if worker.stopped == nil {
 			worker.stopped = make(chan struct{})
+		}
+		if worker.reaped == nil {
+			worker.reaped = make(chan struct{})
 		}
 
 		p.mu.Lock()
@@ -2864,6 +3065,11 @@ func (p *AudioProvider) acquireWorkerInternal(ctx context.Context, entry audioMo
 			p.mu.Unlock()
 			releaseSpawnAdm()
 			worker.stop()
+			worker.closeReaped()
+			finishStartupTrack()
+			if p.arbiter != nil {
+				p.arbiter.NotifyResidentChanged()
+			}
 			return nil, false, &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Audio provider is closed."}
 		}
 		if entry.Engine == EngineSherpaONNX && p.arbiter != nil {
@@ -2871,6 +3077,8 @@ func (p *AudioProvider) acquireWorkerInternal(ctx context.Context, entry audioMo
 				p.mu.Unlock()
 				releaseSpawnAdm()
 				worker.stop()
+				worker.closeReaped()
+				finishStartupTrack()
 				p.arbiter.NotifyResidentChanged()
 				return nil, false, admErr
 			}
@@ -2878,6 +3086,8 @@ func (p *AudioProvider) acquireWorkerInternal(ctx context.Context, entry audioMo
 				p.mu.Unlock()
 				releaseSpawnAdm()
 				worker.stop()
+				worker.closeReaped()
+				finishStartupTrack()
 				p.arbiter.NotifyResidentChanged()
 				return nil, false, &ManagerActionError{
 					Code:    "ENGINE_START_FAILED",
@@ -2891,6 +3101,11 @@ func (p *AudioProvider) acquireWorkerInternal(ctx context.Context, entry audioMo
 			p.mu.Unlock()
 			releaseSpawnAdm()
 			worker.stop()
+			worker.closeReaped()
+			finishStartupTrack()
+			if p.arbiter != nil {
+				p.arbiter.NotifyResidentChanged()
+			}
 			continue
 		}
 		if prev := p.workers[entry.Engine]; prev != nil && prev.alive() && !prev.stale && !prev.stopping {
@@ -2898,6 +3113,8 @@ func (p *AudioProvider) acquireWorkerInternal(ctx context.Context, entry audioMo
 				p.mu.Unlock()
 				releaseSpawnAdm()
 				worker.stop()
+				worker.closeReaped()
+				finishStartupTrack()
 				return prev, false, nil
 			}
 		}
@@ -2910,6 +3127,9 @@ func (p *AudioProvider) acquireWorkerInternal(ctx context.Context, entry audioMo
 		} else if strings.TrimSpace(entry.ID) != "" {
 			worker.lastModelID = entry.ID
 		}
+		// Hand off ownership from startupWg to p.workers atomically under p.mu
+		// while !p.closed so concurrent Close cannot miss worker.
+		finishStartupTrack()
 		p.mu.Unlock()
 		if entry.Engine == EngineSherpaONNX && p.arbiter != nil {
 			p.arbiter.NotifyResidentChanged()
@@ -3091,9 +3311,17 @@ func (p *AudioProvider) spawnWorker(ctx context.Context, engine string, useGPU b
 		}, nil
 	case <-ctx.Done():
 		_ = process.Signal(cmd, syscall.SIGKILL)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
 		return nil, ctx.Err()
 	case <-readyTimer.C:
 		_ = process.Signal(cmd, syscall.SIGKILL)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
 		return nil, &ManagerActionError{
 			Code:    "ENGINE_START_FAILED",
 			Message: fmt.Sprintf("Timed out waiting for %s audio worker to become ready.", engine),
@@ -3180,47 +3408,14 @@ func (p *AudioProvider) withArbiterIfNeeded(ctx context.Context, entry audioMode
 	}
 	if entry.Engine == EngineMLXAudio {
 		return p.arbiter.WithLease(ctx, LeaseRequest{
-			Modality:           ModalityAudio,
-			ModelID:            entry.ID,
-			EstimatedPeakBytes: entry.RamEstimateBytes,
+			Modality:             ModalityAudio,
+			ModelID:              entry.ID,
+			ResidentProviderName: AudioMLXResidentProviderName,
+			EstimatedPeakBytes:   entry.RamEstimateBytes,
 		}, func(leaseCtx context.Context, _ *Lease) error {
 			return fn(leaseCtx)
 		})
 	}
-	if entry.Engine == EngineSherpaONNX {
-		return p.withSherpaArbiter(ctx, entry, fn)
-	}
-	return fn(ctx)
-}
-
-func (p *AudioProvider) withSherpaArbiter(ctx context.Context, entry audioModelCatalogEntry, fn func(context.Context) error) error {
-	if p.arbiter == nil {
-		return fn(ctx)
-	}
-	requiredDelta := entry.RamEstimateBytes
-	if requiredDelta == 0 {
-		requiredDelta = sherpaConservativeWorkerFloorB
-	}
-	p.mu.Lock()
-	existing := p.workers[EngineSherpaONNX]
-	alreadyAccounted := existing != nil && existing.alive() && !existing.stale && !existing.stopping &&
-		(existing.loadedModels[entry.ID] || existing.inFlightByModel[entry.ID] > 0)
-	p.mu.Unlock()
-
-	delta := requiredDelta
-	if alreadyAccounted {
-		delta = 0
-	}
-	adm, err := p.arbiter.AdmitResident(ctx, ResidentAdmissionRequest{
-		ProviderName:     "audio_provider_sherpa",
-		Modality:         ModalityAudio,
-		ModelID:          entry.ID,
-		IncrementalBytes: delta,
-	})
-	if err != nil {
-		return err
-	}
-	defer adm.Release()
 	return fn(ctx)
 }
 
@@ -3389,7 +3584,7 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 		return nil
 	})
 	if runErr != nil {
-		if arbCode, retryable, isArb := localmodels.IsMemoryArbiterError(runErr); isArb {
+		if arbCode, retryable, isArb := ArbiterErrorCode(runErr); isArb {
 			return localmodels.SpeechTranscribeResult{}, &localmodels.SpeechTranscribeError{
 				Code:      arbCode,
 				Message:   localmodels.MemoryArbiterSafeMessage(arbCode),
@@ -3595,7 +3790,7 @@ func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynth
 		return nil
 	})
 	if runErr != nil {
-		if arbCode, retryable, isArb := localmodels.IsMemoryArbiterError(runErr); isArb {
+		if arbCode, retryable, isArb := ArbiterErrorCode(runErr); isArb {
 			return localmodels.TtsSynthesizeResult{}, &localmodels.TtsSynthesizeError{
 				Code:      arbCode,
 				Message:   localmodels.MemoryArbiterSafeMessage(arbCode),
@@ -3826,7 +4021,7 @@ func (p *AudioProvider) SynthesizeStream(
 		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
 			return localmodels.TtsStreamResult{}, runErr
 		}
-		if arbCode, retryable, isArb := localmodels.IsMemoryArbiterError(runErr); isArb {
+		if arbCode, retryable, isArb := ArbiterErrorCode(runErr); isArb {
 			return localmodels.TtsStreamResult{}, &localmodels.TtsSynthesizeError{
 				Code:      arbCode,
 				Message:   localmodels.MemoryArbiterSafeMessage(arbCode),
@@ -3958,6 +4153,16 @@ func (p *AudioProvider) unloadEngineWithWait(ctx context.Context, engine string)
 		toStop    *managedAudioWorker
 		waitChans []chan struct{}
 	)
+	addWait := func(w *managedAudioWorker) {
+		if w == nil {
+			return
+		}
+		if w.reaped != nil {
+			waitChans = append(waitChans, w.reaped)
+		} else if w.stopped != nil {
+			waitChans = append(waitChans, w.stopped)
+		}
+	}
 	p.mu.Lock()
 	if engine == EngineSherpaONNX {
 		p.sherpaEvictEpoch++
@@ -3965,20 +4170,19 @@ func (p *AudioProvider) unloadEngineWithWait(ctx context.Context, engine string)
 	if w := p.workers[engine]; w != nil {
 		delete(p.workers, engine)
 		w.stale = true
-		w.loadedModels = make(map[string]bool)
+		// Retain w.loadedModels until /v1/unload and worker exit complete so
+		// MemoryArbiter never undercounts resident memory mid-RPC.
 		if w.inFlightTotal == 0 && !w.stopping {
 			p.markWorkerStoppingLocked(w)
 			toStop = w
 		} else {
 			p.trackStoppingWorkerLocked(w)
-			if w.stopped != nil {
-				waitChans = append(waitChans, w.stopped)
-			}
+			addWait(w)
 		}
 	}
 	for sw := range p.stoppingWorkers {
-		if sw != nil && sw != toStop && sw.engine == engine && sw.stopped != nil {
-			waitChans = append(waitChans, sw.stopped)
+		if sw != nil && sw != toStop && sw.engine == engine {
+			addWait(sw)
 		}
 	}
 	p.mu.Unlock()
@@ -4020,61 +4224,94 @@ func (p *AudioProvider) UnloadAll() {
 	}
 }
 
-// Close shuts down all audio workers, progress pollers, and owned manager state.
+// Close shuts down all audio workers, in-flight worker startups, progress
+// pollers, and owned manager state, retaining MemoryArbiter registration until
+// all in-flight startups and workers have been terminated and reaped.
 func (p *AudioProvider) Close(ctx context.Context) error {
 	if p == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return nil
-	}
+	firstClose := !p.closed
 	p.closed = true
-	cancels := make([]context.CancelFunc, 0, len(p.downloads))
-	for id, tr := range p.downloads {
-		if tr != nil && tr.cancel != nil {
-			cancels = append(cancels, tr.cancel)
-		}
-		delete(p.downloads, id)
+	_, closeCancel := p.ensureCloseContextLocked()
+	closeCancel()
+	if p.closeDone == nil {
+		p.closeDone = make(chan struct{})
 	}
-	workers := make([]*managedAudioWorker, 0, len(p.workers)+len(p.stoppingWorkers))
-	seen := make(map[*managedAudioWorker]struct{}, len(p.workers)+len(p.stoppingWorkers))
-	for eng, w := range p.workers {
-		if w != nil {
-			seen[w] = struct{}{}
-			p.markWorkerStoppingLocked(w)
-			workers = append(workers, w)
+	closeDone := p.closeDone
+	var cancels []context.CancelFunc
+	var workers []*managedAudioWorker
+	if firstClose {
+		cancels = make([]context.CancelFunc, 0, len(p.downloads))
+		for id, tr := range p.downloads {
+			if tr != nil && tr.cancel != nil {
+				cancels = append(cancels, tr.cancel)
+			}
+			delete(p.downloads, id)
 		}
-		delete(p.workers, eng)
-	}
-	for sw := range p.stoppingWorkers {
-		if sw != nil {
-			if _, ok := seen[sw]; !ok {
-				seen[sw] = struct{}{}
-				workers = append(workers, sw)
+		workers = make([]*managedAudioWorker, 0, len(p.workers)+len(p.stoppingWorkers))
+		seen := make(map[*managedAudioWorker]struct{}, len(p.workers)+len(p.stoppingWorkers))
+		for eng, w := range p.workers {
+			if w != nil {
+				seen[w] = struct{}{}
+				p.markWorkerStoppingLocked(w)
+				workers = append(workers, w)
+			}
+			delete(p.workers, eng)
+		}
+		for sw := range p.stoppingWorkers {
+			if sw != nil {
+				if _, ok := seen[sw]; !ok {
+					seen[sw] = struct{}{}
+					workers = append(workers, sw)
+				}
 			}
 		}
 	}
 	p.mu.Unlock()
 
-	for _, fn := range cancels {
-		fn()
+	if firstClose {
+		for _, fn := range cancels {
+			fn()
+		}
+		go func() {
+			defer close(closeDone)
+			for _, w := range workers {
+				p.stopTrackedWorker(w)
+			}
+			p.startupWg.Wait()
+			p.wg.Wait()
+			p.mu.Lock()
+			rem := make([]*managedAudioWorker, 0, len(p.stoppingWorkers))
+			for sw := range p.stoppingWorkers {
+				if sw != nil {
+					rem = append(rem, sw)
+				}
+			}
+			p.mu.Unlock()
+			for _, sw := range rem {
+				p.stopTrackedWorker(sw)
+			}
+			if p.unregisterArbiter != nil {
+				p.unregisterArbiter()
+			}
+			if p.unregisterSherpaArbiter != nil {
+				p.unregisterSherpaArbiter()
+			}
+		}()
 	}
-	for _, w := range workers {
-		w.stop()
+
+	select {
+	case <-closeDone:
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	p.mu.Lock()
-	clear(p.stoppingWorkers)
-	p.mu.Unlock()
-	p.wg.Wait()
-	if p.unregisterArbiter != nil {
-		p.unregisterArbiter()
-	}
-	if p.unregisterSherpaArbiter != nil {
-		p.unregisterSherpaArbiter()
-	}
-	if p.manager != nil {
+
+	if firstClose && p.manager != nil {
 		if err := p.manager.Close(ctx); err != nil {
 			slog.Debug("audio_provider.manager_close_error", "error", err)
 		}

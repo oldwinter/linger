@@ -260,7 +260,7 @@ func mapArbiterGatewayError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+	if arbCode, _, isArb := multimodal.ArbiterErrorCode(err); isArb {
 		return &unifiedgateway.GatewayError{
 			Code:    arbCode,
 			Message: localmodels.MemoryArbiterSafeMessage(arbCode),
@@ -406,17 +406,23 @@ func (a *localModelsCatalogAdapter) EnsureLoaded(ctx context.Context, modelID st
 }
 
 func (a *localModelsCatalogAdapter) AcquireLease(piModel string) (func(), bool) {
+	rel, err := a.AcquireLeaseWithError(piModel)
+	return rel, err == nil
+}
+
+func (a *localModelsCatalogAdapter) AcquireLeaseWithError(piModel string) (func(), error) {
 	if a == nil {
-		return func() {}, false
+		return func() {}, errors.New("local model catalog is unavailable")
 	}
 	// Embedding models on oMLX sit outside Library's Pi chat lease table;
-	// hold a real reference-counted auxiliary use lease across the full
-	// request so MemoryArbiter / UnloadModel cannot evict the model mid-request,
-	// while enforcing MemoryArbiter execution rights during ExclusiveLease.
+	// hold a real reference-counted active use lease in the shared
+	// MemoryArbiter lease registry (and Library when registered) so neither
+	// MemoryArbiter ExclusiveLease/SoftYield nor explicit UnloadModel can evict
+	// the model mid-request, while preserving typed arbiter refusals.
 	if strings.HasPrefix(piModel, "omlx-embed:") {
 		embedID := strings.TrimSpace(strings.TrimPrefix(piModel, "omlx-embed:"))
 		if embedID == "" {
-			return func() {}, false
+			return func() {}, errors.New("embedding model id is empty")
 		}
 		var b *localmodels.OMLXBackend
 		if a.omlxBackend != nil {
@@ -424,42 +430,48 @@ func (a *localModelsCatalogAdapter) AcquireLease(piModel string) (func(), bool) 
 		}
 		keys, loaded, pinned := a.auxEmbeddingKeys(b, embedID)
 		if !loaded {
-			return func() {}, false
+			return func() {}, errors.New("embedding model is not loaded")
 		}
-		if arb := a.memoryArbiter(); arb != nil {
-			if arb.AllowModelExecution(embedID, pinned) != nil {
-				return func() {}, false
+		arb := a.memoryArbiter()
+		if arb != nil {
+			if err := arb.AllowModelExecution(embedID, pinned); err != nil {
+				return func() {}, err
 			}
 		}
 		if a.library != nil && a.library.HasAuxiliaryModel(embedID) {
-			libRelease, ok := a.library.AcquireAuxiliaryUseChecked(embedID)
-			if !ok {
-				return func() {}, false
+			libRelease, err := a.library.AcquireAuxiliaryUseCheckedWithError(embedID)
+			if err != nil {
+				return func() {}, err
 			}
-			if arb := a.memoryArbiter(); arb != nil {
-				if arb.AllowModelExecution(embedID, pinned) != nil {
+			if arb != nil {
+				arbRelease, arbErr := arb.AcquireModelUseLease(keys, pinned)
+				if arbErr != nil {
 					libRelease()
-					return func() {}, false
+					return func() {}, arbErr
 				}
+				var once sync.Once
+				return func() {
+					once.Do(func() {
+						arbRelease()
+						libRelease()
+					})
+				}, nil
 			}
-			return libRelease, true
+			return libRelease, nil
 		}
 		if a.library != nil {
-			if a.library.CheckModelExecutionAllowed(embedID) != nil {
-				return func() {}, false
+			if err := a.library.CheckModelExecutionAllowed(embedID); err != nil {
+				return func() {}, err
 			}
+		}
+		if arb != nil {
+			return arb.AcquireModelUseLease(keys, pinned)
 		}
 		a.auxMu.Lock()
 		for _, k := range keys {
 			if a.auxUnloading[k] > 0 {
 				a.auxMu.Unlock()
-				return func() {}, false
-			}
-		}
-		if arb := a.memoryArbiter(); arb != nil {
-			if arb.AllowModelExecution(embedID, pinned) != nil {
-				a.auxMu.Unlock()
-				return func() {}, false
+				return func() {}, errors.New("embedding model is unloading")
 			}
 		}
 		if a.auxLeases == nil {
@@ -484,13 +496,13 @@ func (a *localModelsCatalogAdapter) AcquireLease(piModel string) (func(), bool) 
 				a.auxMu.Unlock()
 			})
 		}
-		return release, true
+		return release, nil
 	}
 	if a.library == nil {
-		return func() {}, false
+		return func() {}, errors.New("local model library is unavailable")
 	}
-	_, release, ok := a.library.AcquireUseChecked(piModel)
-	return release, ok
+	_, release, err := a.library.AcquireUseCheckedWithError(piModel)
+	return release, err
 }
 
 func (a *localModelsCatalogAdapter) LoadModel(ctx context.Context, modelID string) error {
@@ -529,35 +541,47 @@ func (a *localModelsCatalogAdapter) UnloadModel(ctx context.Context, modelID str
 		if b := a.omlxBackend(); b != nil {
 			if served, ok := a.resolveOMLXEmbeddingServed(b, modelID); ok {
 				keys, _, _ := a.auxEmbeddingKeys(b, modelID)
-				a.auxMu.Lock()
-				for _, k := range keys {
-					if a.auxLeases[k] > 0 || a.auxUnloading[k] > 0 {
-						a.auxMu.Unlock()
+				if arb := a.memoryArbiter(); arb != nil {
+					finishUnload, busyErr := arb.BeginModelUnload(keys)
+					if busyErr != nil {
 						return &unifiedgateway.GatewayError{
 							Code:    localmodels.CodeModelBusy,
 							Message: "Model has active inference requests or an unload in progress.",
 							Status:  http.StatusConflict,
 						}
 					}
-				}
-				if a.auxUnloading == nil {
-					a.auxUnloading = make(map[string]int, len(keys))
-				}
-				for _, k := range keys {
-					a.auxUnloading[k]++
-				}
-				a.auxMu.Unlock()
-				defer func() {
+					defer finishUnload()
+				} else {
 					a.auxMu.Lock()
 					for _, k := range keys {
-						if a.auxUnloading[k] > 1 {
-							a.auxUnloading[k]--
-						} else {
-							delete(a.auxUnloading, k)
+						if a.auxLeases[k] > 0 || a.auxUnloading[k] > 0 {
+							a.auxMu.Unlock()
+							return &unifiedgateway.GatewayError{
+								Code:    localmodels.CodeModelBusy,
+								Message: "Model has active inference requests or an unload in progress.",
+								Status:  http.StatusConflict,
+							}
 						}
 					}
+					if a.auxUnloading == nil {
+						a.auxUnloading = make(map[string]int, len(keys))
+					}
+					for _, k := range keys {
+						a.auxUnloading[k]++
+					}
 					a.auxMu.Unlock()
-				}()
+					defer func() {
+						a.auxMu.Lock()
+						for _, k := range keys {
+							if a.auxUnloading[k] > 1 {
+								a.auxUnloading[k]--
+							} else {
+								delete(a.auxUnloading, k)
+							}
+						}
+						a.auxMu.Unlock()
+					}()
+				}
 				if err := b.UnloadModel(ctx, served); err != nil {
 					return err
 				}
@@ -937,7 +961,7 @@ func (a *speechGatewayAdapter) Transcribe(ctx context.Context, req unifiedgatewa
 		AudioWavBase64: base64.StdEncoding.EncodeToString(req.Audio),
 	})
 	if err != nil {
-		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		if arbCode, _, isArb := multimodal.ArbiterErrorCode(err); isArb {
 			return unifiedgateway.SpeechTranscribeOutput{}, &unifiedgateway.GatewayError{
 				Code:    strings.ToLower(arbCode),
 				Message: localmodels.MemoryArbiterSafeMessage(arbCode),
@@ -1216,7 +1240,7 @@ func (a *ttsGatewayAdapter) UnloadModel(ctx context.Context, _ string) error {
 }
 
 func mapTtsGatewayErr(err error) error {
-	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+	if arbCode, _, isArb := multimodal.ArbiterErrorCode(err); isArb {
 		return &unifiedgateway.GatewayError{
 			Code:    strings.ToLower(arbCode),
 			Message: localmodels.MemoryArbiterSafeMessage(arbCode),
@@ -1446,7 +1470,7 @@ func (a *imageGatewayAdapter) GenerateImages(ctx context.Context, req unifiedgat
 }
 
 func mapImageGatewayErr(err error) error {
-	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+	if arbCode, _, isArb := multimodal.ArbiterErrorCode(err); isArb {
 		return &unifiedgateway.GatewayError{
 			Code:    strings.ToLower(arbCode),
 			Message: localmodels.MemoryArbiterSafeMessage(arbCode),

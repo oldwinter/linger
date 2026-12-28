@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1099,5 +1100,120 @@ func TestP2_3_P2_4_ModelSourceArbiterErrorsRetryableAndSanitized(t *testing.T) {
 	msErr = nil
 	if !errors.As(unavailErr, &msErr) || !msErr.Retryable || msErr.Code != CodeMemoryArbiterInsufficientHeadroom || msErr.Message != MemoryArbiterSafeMessage(CodeMemoryArbiterInsufficientHeadroom) {
 		t.Fatalf("unavailableSnapshotError = %+v, want retryable sanitized %s", msErr, CodeMemoryArbiterInsufficientHeadroom)
+	}
+}
+
+func TestR3_P2_5_DiskFootprintFailsClosedOnSymlinkWeightsAndWalkCap(t *testing.T) {
+	t.Parallel()
+
+	// (a) Directory containing small config.json (2 bytes) + symlinked weight file MUST return 0 (unknown).
+	rootSym := t.TempDir()
+	externalWeights := filepath.Join(t.TempDir(), "external.safetensors")
+	if err := os.WriteFile(externalWeights, make([]byte, 4096), 0o600); err != nil {
+		t.Fatalf("write external weights: %v", err)
+	}
+	modelSymDir := filepath.Join(rootSym, "sym-weight-model")
+	if err := os.MkdirAll(modelSymDir, 0o700); err != nil {
+		t.Fatalf("mkdir modelSymDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modelSymDir, "config.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	if err := os.Symlink(externalWeights, filepath.Join(modelSymDir, "model.safetensors")); err != nil {
+		t.Fatalf("symlink weights: %v", err)
+	}
+	if got := EstimateLocalModelDiskBytes([]string{rootSym}, "sym-weight-model"); got != 0 {
+		t.Fatalf("EstimateLocalModelDiskBytes(symlink weights + config.json) = %d, want 0 (fail closed)", got)
+	}
+
+	// (b) Directory exceeding maxDiskFootprintWalkEntries MUST fail closed to 0 (never return partial sum).
+	rootCap := t.TempDir()
+	modelCapDir := filepath.Join(rootCap, "walk-cap-model")
+	if err := os.MkdirAll(modelCapDir, 0o700); err != nil {
+		t.Fatalf("mkdir modelCapDir: %v", err)
+	}
+	for i := 0; i < maxDiskFootprintWalkEntries+10; i++ {
+		name := fmt.Sprintf("shard-%04d.bin", i)
+		if err := os.WriteFile(filepath.Join(modelCapDir, name), []byte("123456789"), 0o600); err != nil {
+			t.Fatalf("write shard %d: %v", i, err)
+		}
+	}
+	if got := EstimateLocalModelDiskBytes([]string{rootCap}, "walk-cap-model"); got != 0 {
+		t.Fatalf("EstimateLocalModelDiskBytes(walk-cap truncated) = %d, want 0 (fail closed)", got)
+	}
+}
+
+func TestR3_P2_6_SymlinkModelRootRejectedViaImplicitModelsChild(t *testing.T) {
+	t.Parallel()
+
+	realRoot := t.TempDir()
+	realModelDir := filepath.Join(realRoot, "models", "team", "secret-model")
+	if err := os.MkdirAll(realModelDir, 0o700); err != nil {
+		t.Fatalf("mkdir realModelDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realModelDir, "model.safetensors"), make([]byte, 8192), 0o600); err != nil {
+		t.Fatalf("write model.safetensors: %v", err)
+	}
+
+	// Symlink root pointing to realRoot MUST fail closed even for implicit models/ child.
+	symRoot := filepath.Join(t.TempDir(), "symlink-root")
+	if err := os.Symlink(realRoot, symRoot); err != nil {
+		t.Fatalf("symlink root: %v", err)
+	}
+	if got := EstimateLocalModelDiskBytes([]string{symRoot}, "team/secret-model"); got != 0 {
+		t.Fatalf("EstimateLocalModelDiskBytes(symlink root -> models/...) = %d, want 0", got)
+	}
+
+	// Real root with symlinked models/ child MUST also fail closed.
+	realRootWithSymModels := t.TempDir()
+	if err := os.Symlink(filepath.Join(realRoot, "models"), filepath.Join(realRootWithSymModels, "models")); err != nil {
+		t.Fatalf("symlink models child: %v", err)
+	}
+	if got := EstimateLocalModelDiskBytes([]string{realRootWithSymModels}, "team/secret-model"); got != 0 {
+		t.Fatalf("EstimateLocalModelDiskBytes(real root + symlink models child) = %d, want 0", got)
+	}
+}
+
+func TestR3_P2_7_LoadedDiskOnlyManifestRetainsFullFootprint(t *testing.T) {
+	t.Parallel()
+
+	modelsDir := t.TempDir()
+	manifestDir := filepath.Join(modelsDir, "team", "disk-only-embed")
+	if err := os.MkdirAll(manifestDir, 0o700); err != nil {
+		t.Fatalf("mkdir manifestDir: %v", err)
+	}
+	const wantBytes uint64 = 1_500_000_000 // 1.5 GB disk-only manifest
+	if err := os.WriteFile(filepath.Join(manifestDir, ".complete.json"), []byte(`{"schema_version":2,"bytes_total":1500000000}`), 0o600); err != nil {
+		t.Fatalf("write .complete.json: %v", err)
+	}
+
+	backend := &fakeArbiterBackend{
+		name: EngineOMLX,
+		embeddings: []OMLXEmbeddingModel{{
+			ID:          "team--disk-only-embed",
+			ServedModel: "team/disk-only-embed",
+			State:       "loaded",
+			VRAMBytes:   0,
+			SizeBytes:   0,
+		}},
+		pinnedIDs: map[string]bool{},
+	}
+	lib := New(Options{
+		StateDirectory: modelsDir,
+		Backends:       []LocalModelBackend{backend},
+		Publish:        (&recorder{}).publish,
+		RuntimeChanged: (&recorder{}).runtimeChanged,
+		IdleUnloadTTL:  -1,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	aux := lib.LoadedAuxiliaryModels()
+	if len(aux) != 1 {
+		t.Fatalf("LoadedAuxiliaryModels count = %d (%+v), want 1", len(aux), aux)
+	}
+	if aux[0].MemoryBytes != wantBytes {
+		t.Fatalf("loaded disk-only manifest MemoryBytes = %d, want %d (must not drop to 750 MB fallback %d)",
+			aux[0].MemoryBytes, wantBytes, DefaultAuxiliaryModelFallbackBytes)
 	}
 }

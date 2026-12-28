@@ -244,34 +244,51 @@ func isWeightFileExt(name string) bool {
 	}
 }
 
-func sumRegularModelDirBytes(rootDir string) uint64 {
+func sumRegularModelDirBytes(rootDir string) (uint64, bool) {
 	var weightSum uint64
 	var anySum uint64
 	visited := 0
+	hasSymlink := false
+	truncated := false
 	var walk func(dir string, depth int)
 	walk = func(dir string, depth int) {
-		if depth > maxDiskFootprintWalkDepth || visited >= maxDiskFootprintWalkEntries {
+		if hasSymlink || truncated {
+			return
+		}
+		if depth > maxDiskFootprintWalkDepth {
+			truncated = true
 			return
 		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
+			truncated = true
 			return
 		}
 		for _, entry := range entries {
+			if hasSymlink || truncated {
+				return
+			}
 			if visited >= maxDiskFootprintWalkEntries {
+				truncated = true
 				return
 			}
 			visited++
 			name := entry.Name()
-			if strings.HasPrefix(name, ".") || strings.HasSuffix(strings.ToLower(name), ".part") || strings.HasSuffix(strings.ToLower(name), ".part.meta.json") {
-				continue
-			}
 			if entry.Type()&os.ModeSymlink != 0 {
-				continue
+				hasSymlink = true
+				return
 			}
 			full := filepath.Join(dir, name)
 			info, err := os.Lstat(full)
-			if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			if err != nil {
+				truncated = true
+				return
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				hasSymlink = true
+				return
+			}
+			if strings.HasPrefix(name, ".") || strings.HasSuffix(strings.ToLower(name), ".part") || strings.HasSuffix(strings.ToLower(name), ".part.meta.json") {
 				continue
 			}
 			if info.IsDir() {
@@ -289,42 +306,50 @@ func sumRegularModelDirBytes(rootDir string) uint64 {
 		}
 	}
 	walk(rootDir, 0)
-	if weightSum > 0 {
-		return weightSum
+	if hasSymlink {
+		return 0, true
 	}
-	return anySum
+	if truncated {
+		return 0, false
+	}
+	if weightSum > 0 {
+		return weightSum, false
+	}
+	return anySum, false
 }
 
 // EstimateLocalModelDiskBytes resolves a model's on-disk byte footprint by
 // inspecting verified non-symlink model directories under dirs for a
 // .complete.json manifest or regular weight files. Returns 0 when no matching
-// directory or weight files exist.
+// directory or weight files exist, when any symlink is encountered inside a
+// candidate directory or root, or when the directory walk is truncated.
 func EstimateLocalModelDiskBytes(dirs []string, candidateNames ...string) uint64 {
 	if len(dirs) == 0 || len(candidateNames) == 0 {
 		return 0
 	}
 	seenRoots := make(map[string]struct{}, len(dirs)*2)
 	cleanRoots := make([]string, 0, len(dirs)*2)
-	addRoot := func(raw string) {
+	addRoot := func(raw string) (string, bool) {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
-			return
+			return "", false
 		}
 		cleaned := filepath.Clean(trimmed)
-		if _, dup := seenRoots[cleaned]; dup {
-			return
-		}
 		info, err := os.Lstat(cleaned)
 		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return
+			return "", false
 		}
-		seenRoots[cleaned] = struct{}{}
-		cleanRoots = append(cleanRoots, cleaned)
+		if _, dup := seenRoots[cleaned]; !dup {
+			seenRoots[cleaned] = struct{}{}
+			cleanRoots = append(cleanRoots, cleaned)
+		}
+		return cleaned, true
 	}
 	for _, d := range dirs {
-		addRoot(d)
-		if strings.TrimSpace(d) != "" {
-			addRoot(filepath.Join(strings.TrimSpace(d), "models"))
+		// Validate d itself is a real non-symlink directory BEFORE inspecting
+		// its implicit "models" subdirectory so symlinked roots fail closed.
+		if cleanDir, ok := addRoot(d); ok {
+			_, _ = addRoot(filepath.Join(cleanDir, "models"))
 		}
 	}
 	if len(cleanRoots) == 0 {
@@ -363,10 +388,14 @@ func EstimateLocalModelDiskBytes(dirs []string, candidateNames ...string) uint64
 			if !valid {
 				continue
 			}
+			dBytes, hasSymlink := sumRegularModelDirBytes(candidate)
+			if hasSymlink {
+				continue
+			}
 			if mBytes := readModelManifestBytes(candidate); mBytes > best {
 				best = mBytes
 			}
-			if dBytes := sumRegularModelDirBytes(candidate); dBytes > best {
+			if dBytes > best {
 				best = dBytes
 			}
 		}
@@ -436,6 +465,7 @@ func (l *Library) LoadedAuxiliaryModels() []AuxiliaryModelFootprint {
 	}
 	l.mu.Unlock()
 
+	searchDirs := l.modelDiskSearchDirs()
 	seen := make(map[string]struct{})
 	var out []AuxiliaryModelFootprint
 	for _, backend := range l.backends {
@@ -463,6 +493,9 @@ func (l *Library) LoadedAuxiliaryModels() []AuxiliaryModelFootprint {
 			}
 			seen[id] = struct{}{}
 			memBytes := EstimateEmbeddingMemoryBytes(em)
+			if memBytes == 0 {
+				memBytes = EstimateLocalModelDiskBytes(searchDirs, em.ServedModel, id)
+			}
 			if memBytes == 0 {
 				memBytes = DefaultAuxiliaryModelFallbackBytes
 			}
@@ -684,16 +717,25 @@ func (l *Library) HasAuxiliaryModel(modelID string) bool {
 // runs, and fails closed when unloading, not loaded, closed, or blocked by an
 // active ExclusiveLease.
 func (l *Library) AcquireAuxiliaryUseChecked(modelID string) (func(), bool) {
+	rel, err := l.AcquireAuxiliaryUseCheckedWithError(modelID)
+	return rel, err == nil
+}
+
+// AcquireAuxiliaryUseCheckedWithError acquires an auxiliary model use lease
+// while returning any typed MemoryArbiter execution refusal error verbatim so
+// callers can surface structured 503 arbiter refusals instead of collapsing
+// denials into model_busy_unloading.
+func (l *Library) AcquireAuxiliaryUseCheckedWithError(modelID string) (func(), error) {
 	if l == nil {
-		return func() {}, false
+		return func() {}, errors.New("local model library is unavailable")
 	}
 	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(modelID), "omlx-embed:"))
 	if trimmed == "" {
-		return func() {}, false
+		return func() {}, errors.New("auxiliary model id is empty")
 	}
 	resolved := l.resolveAuxiliaryModel(trimmed)
 	if !resolved.found || !resolved.loaded {
-		return func() {}, false
+		return func() {}, errors.New("auxiliary model is not loaded")
 	}
 	ids := make([]string, 0, 3)
 	addID := func(s string) {
@@ -712,24 +754,28 @@ func (l *Library) AcquireAuxiliaryUseChecked(modelID string) (func(), bool) {
 	addID(trimmed)
 
 	arb := l.memoryArbiter()
-	if arb != nil && arb.AllowModelExecution(resolved.canonID, resolved.pinned) != nil {
-		return func() {}, false
+	if arb != nil {
+		if err := arb.AllowModelExecution(resolved.canonID, resolved.pinned); err != nil {
+			return func() {}, wrapArbiterLoadError(resolved.canonID, err)
+		}
 	}
 
 	l.mu.Lock()
 	if l.closed || l.stoppingCount > 0 {
 		l.mu.Unlock()
-		return func() {}, false
+		return func() {}, errors.New("local model library is closing")
 	}
 	for _, id := range ids {
 		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
 			l.mu.Unlock()
-			return func() {}, false
+			return func() {}, errors.New("auxiliary model is unloading or restarting")
 		}
 	}
-	if arb = l.memoryArbiter(); arb != nil && arb.AllowModelExecution(resolved.canonID, resolved.pinned) != nil {
-		l.mu.Unlock()
-		return func() {}, false
+	if arb = l.memoryArbiter(); arb != nil {
+		if err := arb.AllowModelExecution(resolved.canonID, resolved.pinned); err != nil {
+			l.mu.Unlock()
+			return func() {}, wrapArbiterLoadError(resolved.canonID, err)
+		}
 	}
 	l.acquirePrefetchPreemptionLocked()
 	if l.activity == nil {
@@ -756,7 +802,7 @@ func (l *Library) AcquireAuxiliaryUseChecked(modelID string) (func(), bool) {
 			l.dispatchIdleHandoff(handoff)
 		})
 	}
-	return release, true
+	return release, nil
 }
 
 func (l *Library) admitModelLoadForAction(

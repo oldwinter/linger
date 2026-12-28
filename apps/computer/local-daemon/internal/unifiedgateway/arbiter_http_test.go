@@ -347,6 +347,20 @@ func TestP2_3_P2_4_UnifiedGatewayAllEndpointsReturn503RetryableSafeOnArbiterDeni
 			}
 		}
 	}
+	assertRetryableJSON := func(label string, raw []byte) {
+		t.Helper()
+		var doc struct {
+			Error struct {
+				Retryable bool `json:"retryable"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("%s invalid error JSON: %v (body=%s)", label, err, string(raw))
+		}
+		if !doc.Error.Retryable {
+			t.Fatalf("%s 503 error JSON missing retryable=true: %s", label, string(raw))
+		}
+	}
 
 	// 1. Control HTTP with lowercase arbiter code & wrong 502 status MUST force 503 + retryable=true + safe message.
 	ctrlReq := httptest.NewRequest(http.MethodPost, "/v1/unified-gateway/models/load", strings.NewReader(`{"model_id":"qwen3-8b"}`))
@@ -374,12 +388,17 @@ func TestP2_3_P2_4_UnifiedGatewayAllEndpointsReturn503RetryableSafeOnArbiterDeni
 		t.Fatalf("control error = %+v, want retryable=true code=%s", ctrlDoc.Error, localmodels.CodeMemoryArbiterInsufficientHeadroom)
 	}
 
-	// 2. Anthropic /v1/messages & OpenAI /v1/responses -> 503 + Retry-After + zero leaks.
+	// 2. Chat, Anthropic /v1/messages, OpenAI /v1/responses, TTS, Images -> 503 + Retry-After + retryable=true + zero leaks.
 	for _, ep := range []struct {
 		name string
 		path string
 		body string
 	}{
+		{
+			name: "openai chat completions",
+			path: "/chat/completions",
+			body: `{"model":"qwen3-8b","messages":[{"role":"user","content":"hi"}]}`,
+		},
 		{
 			name: "anthropic messages",
 			path: "/messages",
@@ -421,10 +440,11 @@ func TestP2_3_P2_4_UnifiedGatewayAllEndpointsReturn503RetryableSafeOnArbiterDeni
 		if resp.Header.Get("Retry-After") == "" {
 			t.Fatalf("%s missing Retry-After header", ep.name)
 		}
+		assertRetryableJSON(ep.name, raw)
 		assertNoLeaks(ep.name, string(raw))
 	}
 
-	// 3. POST /v1/audio/transcriptions (multipart) -> 503 + Retry-After + zero leaks.
+	// 3. POST /v1/audio/transcriptions (multipart) -> 503 + Retry-After + retryable=true + zero leaks.
 	var mpBuf bytes.Buffer
 	mw := multipart.NewWriter(&mpBuf)
 	_ = mw.WriteField("model", "lx-funasr-nano-int8")
@@ -446,9 +466,10 @@ func TestP2_3_P2_4_UnifiedGatewayAllEndpointsReturn503RetryableSafeOnArbiterDeni
 	if asrResp.Header.Get("Retry-After") == "" {
 		t.Fatal("audio/transcriptions missing Retry-After header")
 	}
+	assertRetryableJSON("audio/transcriptions", asrRaw)
 	assertNoLeaks("audio/transcriptions", string(asrRaw))
 
-	// 4. POST /v1/ocr (JSON with minimal 1x1 PNG) -> 503 + Retry-After + zero leaks.
+	// 4. POST /v1/ocr (JSON with minimal 1x1 PNG) -> 503 + Retry-After + retryable=true + zero leaks.
 	png1x1 := []byte{
 		0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
 		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
@@ -475,5 +496,198 @@ func TestP2_3_P2_4_UnifiedGatewayAllEndpointsReturn503RetryableSafeOnArbiterDeni
 	if ocrResp.Header.Get("Retry-After") == "" {
 		t.Fatal("POST /v1/ocr missing Retry-After header")
 	}
+	assertRetryableJSON("POST /v1/ocr", ocrRaw)
 	assertNoLeaks("POST /v1/ocr", string(ocrRaw))
+}
+
+type panickingPostLeaseCatalog struct {
+	models       []ModelInfo
+	panicOnCall  int
+	listCalls    int
+	activeLeases int
+	leaseErr     error
+}
+
+func (c *panickingPostLeaseCatalog) ListModels(context.Context) []ModelInfo {
+	c.listCalls++
+	if c.panicOnCall > 0 && c.listCalls == c.panicOnCall {
+		panic("simulated ListModels panic after AcquireLease")
+	}
+	return append([]ModelInfo(nil), c.models...)
+}
+
+func (c *panickingPostLeaseCatalog) ResolveModel(_ context.Context, requestedID string) (ModelInfo, bool) {
+	m, ok, _ := ResolveUniqueModel(c.models, requestedID)
+	return m, ok
+}
+
+func (c *panickingPostLeaseCatalog) EnsureLoaded(context.Context, string) error { return nil }
+
+func (c *panickingPostLeaseCatalog) AcquireLease(piModel string) (func(), bool) {
+	rel, err := c.AcquireLeaseWithError(piModel)
+	return rel, err == nil
+}
+
+func (c *panickingPostLeaseCatalog) AcquireLeaseWithError(string) (func(), error) {
+	if c.leaseErr != nil {
+		return func() {}, c.leaseErr
+	}
+	c.activeLeases++
+	return func() {
+		c.activeLeases--
+	}, nil
+}
+
+func TestR3_P2_8_PanicInListModelsAfterAcquireLeaseReleasesLeaseAndSlot(t *testing.T) {
+	t.Parallel()
+
+	cat := &panickingPostLeaseCatalog{
+		models: []ModelInfo{{
+			ID:             "embed-panic-test",
+			Name:           "Embed Panic Test",
+			Kind:           ModelKindEmbedding,
+			Capabilities:   []string{CapabilityEmbedding},
+			PiModel:        "omlx-embed:embed-panic-test",
+			State:          "loaded",
+			Engine:         "omlx",
+			BaseURL:        "http://127.0.0.1:18100/v1",
+			ServedModel:    "embed-panic-test",
+			MaxConcurrency: 1,
+			Installed:      true,
+		}},
+		// Call 1: initial resolution; Call 2: post-slot refresh; Call 3: post-AcquireLease verification!
+		panicOnCall: 3,
+	}
+
+	svc, err := NewService(Options{
+		StateDirectory:     t.TempDir(),
+		Catalog:            cat,
+		AirgapEnabled:      func() bool { return false },
+		DiscoverLANIPs:     func() []string { return nil },
+		LANRefreshInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() { svc.Close(context.Background()) })
+
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		_, _ = svc.prepareEmbeddingModel(context.Background(), "embed-panic-test")
+	}()
+	if !panicked {
+		t.Fatal("expected prepareEmbeddingModel to panic during post-AcquireLease ListModels")
+	}
+	if cat.activeLeases != 0 {
+		t.Fatalf("activeLeases leaked after ListModels panic: got %d, want 0", cat.activeLeases)
+	}
+	if activeSlots := svc.limiter.ActiveFor("embed-panic-test"); activeSlots != 0 {
+		t.Fatalf("concurrency slot leaked after ListModels panic: got %d, want 0", activeSlots)
+	}
+
+	// Next non-panicking call succeeds cleanly with zero wedged slot.
+	cat.panicOnCall = 0
+	prepared, err := svc.prepareEmbeddingModel(context.Background(), "embed-panic-test")
+	if err != nil {
+		t.Fatalf("prepareEmbeddingModel after panic recovery failed: %v", err)
+	}
+	prepared.Release()
+	if cat.activeLeases != 0 || svc.limiter.ActiveFor("embed-panic-test") != 0 {
+		t.Fatalf("leaked state after recovery call: leases=%d slots=%d", cat.activeLeases, svc.limiter.ActiveFor("embed-panic-test"))
+	}
+}
+
+func TestR3_P2_10_LoadedEmbeddingUnderExclusiveLeasePreservesTypedArbiterRefusal(t *testing.T) {
+	t.Parallel()
+
+	cat := &panickingPostLeaseCatalog{
+		models: []ModelInfo{{
+			ID:             "team--secret-internal-embed",
+			Name:           "Secret Internal Embed",
+			Kind:           ModelKindEmbedding,
+			Capabilities:   []string{CapabilityEmbedding},
+			PiModel:        "omlx-embed:team--secret-internal-embed",
+			State:          "loaded",
+			Engine:         "omlx",
+			BaseURL:        "http://127.0.0.1:18100/v1",
+			ServedModel:    "team/secret-internal-embed",
+			MaxConcurrency: 2,
+			Installed:      true,
+		}},
+		leaseErr: &stubArbiterError{
+			code:      localmodels.CodeMemoryArbiterExclusiveLeaseActive,
+			retryable: true,
+			msg:       "active_modality=video active_model=wan2.1-t2v-1.3b reserved=13958643712",
+		},
+	}
+
+	svc, err := NewService(Options{
+		StateDirectory:     t.TempDir(),
+		Catalog:            cat,
+		AirgapEnabled:      func() bool { return false },
+		DiscoverLANIPs:     func() []string { return nil },
+		LANRefreshInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() { svc.Close(context.Background()) })
+
+	port := freeLoopbackPort(t)
+	if _, err := svc.UpdateConfig(context.Background(), ConfigPatch{Port: &port}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	status, err := svc.Start()
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	apiKey, _ := svc.SecretAPIKey()
+
+	req, _ := http.NewRequest(
+		http.MethodPost,
+		status.BaseURL+"/embeddings",
+		strings.NewReader(`{"model":"team--secret-internal-embed","input":"hello"}`),
+	)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/embeddings: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("POST /v1/embeddings status = %d, want 503; body=%s", resp.StatusCode, string(raw))
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("POST /v1/embeddings 503 missing Retry-After header")
+	}
+	var doc struct {
+		Error struct {
+			Code      string `json:"code"`
+			Message   string `json:"message"`
+			Retryable bool   `json:"retryable"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("decode error JSON: %v (body=%s)", err, string(raw))
+	}
+	if doc.Error.Code != "memory_arbiter_exclusive_lease_active" {
+		t.Fatalf("error code = %q, want memory_arbiter_exclusive_lease_active (must not be model_busy_unloading)", doc.Error.Code)
+	}
+	if !doc.Error.Retryable {
+		t.Fatalf("error JSON missing retryable=true: %s", string(raw))
+	}
+	if doc.Error.Message != localmodels.MemoryArbiterSafeMessage(localmodels.CodeMemoryArbiterExclusiveLeaseActive) {
+		t.Fatalf("error message = %q, want safe message", doc.Error.Message)
+	}
+	if strings.Contains(string(raw), "team--secret-internal-embed") || strings.Contains(string(raw), "wan2.1") || strings.Contains(string(raw), "13958643712") {
+		t.Fatalf("embeddings 503 leaked internal model ID or byte counts: %s", string(raw))
+	}
 }

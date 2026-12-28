@@ -340,6 +340,7 @@ func resolveDefaultLocalMedia(explicit *LocalMediaService, stateDirectory string
 		return nil
 	}
 	hostTotal, hostMetal := localmodels.DetectHostUnifiedMemory()
+	var arbiter *multimodal.MemoryArbiter
 	var llmCtrl multimodal.LLMController
 	if lib != nil {
 		snapReader, hasSnap := lib.(localModelSnapshotReader)
@@ -351,6 +352,9 @@ func resolveDefaultLocalMedia(explicit *LocalMediaService, stateDirectory string
 				return snapReader.Snapshot()
 			},
 			func(ctx context.Context, modelID string) error {
+				if arbiter != nil && arbiter.HasActiveModelUseLease(modelID, localmodels.NormalizeOMLXModelID(modelID)) {
+					return fmt.Errorf("local LLM unload refused (%s): model has active inference requests", localmodels.CodeModelBusy)
+				}
 				deadline := time.Now().Add(localMediaUnloadActionTimeout)
 				if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 					deadline = d
@@ -392,7 +396,7 @@ func resolveDefaultLocalMedia(explicit *LocalMediaService, stateDirectory string
 		}
 		llmCtrl = snapCtrl
 	}
-	arbiter := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+	arbiter = multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
 		HostTotalMemoryBytes:     hostTotal,
 		HostMetalWorkingSetBytes: hostMetal,
 		PinnedBytes:              multimodal.DefaultPinnedReserveBytes,
@@ -862,17 +866,22 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 			audioBytes, audioModels := audioProbe()
 			arb.AudioResidentBytes = audioBytes
 			arb.AudioActiveModels = audioModels
+			if arb.ActiveModality == string(multimodal.ModalityAudio) && arb.ActiveMultimodalBytes > 0 {
+				arb.ActiveAudioOverlapBytes = multimodal.EstimateAudioLeaseOverlapBytes(audioBytes, audioModels)
+			}
 			arb.TotalResidentBytes = multimodal.ComputeArbiterTotalResidentBytes(arb, 0)
 		}
 	}
-	// Deduplicate MLX Audio arbiter leases from the generic active_multimodal_bytes
-	// bucket without changing TotalResidentBytes (already single-counted in
-	// ComputeArbiterTotalResidentBytes).
+	// Merge an active Audio lease into audio_resident_bytes ONLY against its
+	// matching audio provider overlap, preserving distinct resident audio
+	// engines (such as Sherpa-ONNX alongside MLX Audio) without changing
+	// TotalResidentBytes.
 	if arb.ActiveModality == string(multimodal.ModalityAudio) && arb.ActiveMultimodalBytes > 0 {
-		if arb.ActiveMultimodalBytes > arb.AudioResidentBytes {
-			arb.AudioResidentBytes = arb.ActiveMultimodalBytes
-		}
+		overlap := min(arb.ActiveAudioOverlapBytes, arb.AudioResidentBytes)
+		nonOverlapping := arb.AudioResidentBytes - overlap
+		arb.AudioResidentBytes = nonOverlapping + max(arb.ActiveMultimodalBytes, overlap)
 		arb.ActiveMultimodalBytes = 0
+		arb.ActiveAudioOverlapBytes = 0
 	}
 	if arb.ONNXResidentBytes > 0 || arb.AudioResidentBytes > 0 {
 		arb.ResidentMemoryEstimated = true
@@ -2063,9 +2072,6 @@ func parseGenerateImageHTTPRequest(w http.ResponseWriter, r *http.Request) (mult
 }
 
 func safeLocalMediaError(err error) (int, string, string) {
-	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
-		return http.StatusServiceUnavailable, arbCode, localmodels.MemoryArbiterSafeMessage(arbCode)
-	}
 	status, code := classifyLocalMediaError(err)
 	switch {
 	case errors.Is(err, multimodal.ErrExceedsMemoryBudget):
@@ -2076,9 +2082,11 @@ func safeLocalMediaError(err error) (int, string, string) {
 		return status, code, "Local media workload is temporarily unavailable while freeing unified memory; retry shortly."
 	case errors.Is(err, multimodal.ErrArbiterClosed):
 		return http.StatusServiceUnavailable, "LOCAL_MEDIA_UNAVAILABLE", "Local media service is shutting down."
-	default:
-		return status, code, err.Error()
 	}
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		return http.StatusServiceUnavailable, arbCode, localmodels.MemoryArbiterSafeMessage(arbCode)
+	}
+	return status, code, err.Error()
 }
 
 func classifyLocalMediaError(err error) (int, string) {
@@ -2176,10 +2184,18 @@ func writeLocalMediaJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func writeLocalMediaError(w http.ResponseWriter, status int, code, message string) {
+	errObj := map[string]any{
+		"code":    code,
+		"message": message,
+	}
+	if status == http.StatusServiceUnavailable &&
+		(localmodels.IsMemoryArbiterRefusalCode(code) || strings.EqualFold(strings.TrimSpace(code), "SOFT_YIELD_FAILED")) {
+		w.Header().Set("Retry-After", "2")
+		errObj["retryable"] = true
+	} else if status == http.StatusServiceUnavailable || status == http.StatusTooManyRequests {
+		w.Header().Set("Retry-After", "2")
+	}
 	writeLocalMediaJSON(w, status, map[string]any{
-		"error": map[string]any{
-			"code":    code,
-			"message": message,
-		},
+		"error": errObj,
 	})
 }

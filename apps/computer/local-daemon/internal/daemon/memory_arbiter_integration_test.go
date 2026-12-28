@@ -3,11 +3,14 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -749,4 +752,188 @@ func TestP2_3_P2_4_DaemonModelSourceSpeechTtsAndMediaArbiterErrors(t *testing.T)
 			t.Fatalf("safeLocalMediaError(arbiter) = (%d, %q, %q)", status2, code2, safeMsg2)
 		}
 	})
+}
+
+func TestR3_P2_11_LocalMediaOCRAndArbiter503IncludeRetryAfterAndRetryable(t *testing.T) {
+	t.Parallel()
+
+	// 1. Direct writeLocalMediaError verification for arbiter 503s and SOFT_YIELD_FAILED.
+	for _, code := range []string{
+		localmodels.CodeMemoryArbiterExclusiveLeaseActive,
+		localmodels.CodeMemoryArbiterInsufficientHeadroom,
+		"SOFT_YIELD_FAILED",
+	} {
+		rec := httptest.NewRecorder()
+		writeLocalMediaError(rec, http.StatusServiceUnavailable, code, localmodels.MemoryArbiterSafeMessage(code))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("code=%s status=%d, want 503", code, rec.Code)
+		}
+		if rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("code=%s missing Retry-After header", code)
+		}
+		var doc struct {
+			Error struct {
+				Code      string `json:"code"`
+				Message   string `json:"message"`
+				Retryable bool   `json:"retryable"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+			t.Fatalf("code=%s decode error JSON: %v", code, err)
+		}
+		if !doc.Error.Retryable || doc.Error.Code != code {
+			t.Fatalf("code=%s error=%+v, want retryable=true", code, doc.Error)
+		}
+	}
+
+	// 2. End-to-end POST /v1/local-media/ocr under active ExclusiveLease -> HTTP 503 + Retry-After + retryable=true.
+	stateDir := t.TempDir()
+	baseDir := t.TempDir()
+	ocrDir := filepath.Join(baseDir, "multimodal", multimodal.ONNXEngineID, "PP-OCRv6-medium-ONNX")
+	detDir := filepath.Join(ocrDir, "det")
+	recDir := filepath.Join(ocrDir, "rec")
+	if err := os.MkdirAll(detDir, 0o700); err != nil {
+		t.Fatalf("mkdir det: %v", err)
+	}
+	if err := os.MkdirAll(recDir, 0o700); err != nil {
+		t.Fatalf("mkdir rec: %v", err)
+	}
+	files := map[string][]byte{
+		filepath.Join(detDir, "inference.onnx"): []byte("det-weights"),
+		filepath.Join(detDir, "inference.yml"):  []byte("Global:\n  model_name: PP-OCRv6_medium_det\n"),
+		filepath.Join(recDir, "inference.onnx"): []byte("rec-weights"),
+		filepath.Join(recDir, "inference.yml"):  []byte("PostProcess:\n  character_dict:\n  - A\n"),
+	}
+	sha := func(p string) (string, int) {
+		b := files[p]
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:]), len(b)
+	}
+	for f, content := range files {
+		if err := os.WriteFile(f, content, 0o600); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+	}
+	detOnnxSHA, detOnnxSize := sha(filepath.Join(detDir, "inference.onnx"))
+	detYmlSHA, detYmlSize := sha(filepath.Join(detDir, "inference.yml"))
+	recOnnxSHA, recOnnxSize := sha(filepath.Join(recDir, "inference.onnx"))
+	recYmlSHA, recYmlSize := sha(filepath.Join(recDir, "inference.yml"))
+	detBytes := detOnnxSize + detYmlSize
+	recBytes := recOnnxSize + recYmlSize
+	manifestBytes, err := json.Marshal(map[string]any{
+		"schema_version": 2,
+		"file_count":     4,
+		"bytes_total":    detBytes + recBytes,
+		"artifacts": []map[string]any{
+			{
+				"repo_id":     "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+				"subdir":      "det",
+				"revision":    "main",
+				"file_count":  2,
+				"bytes_total": detBytes,
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": detOnnxSize, "sha256": detOnnxSHA},
+					{"path": "inference.yml", "size": detYmlSize, "sha256": detYmlSHA},
+				},
+			},
+			{
+				"repo_id":     "PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+				"subdir":      "rec",
+				"revision":    "main",
+				"file_count":  2,
+				"bytes_total": recBytes,
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": recOnnxSize, "sha256": recOnnxSHA},
+					{"path": "inference.yml", "size": recYmlSize, "sha256": recYmlSHA},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ocrDir, ".complete.json"), manifestBytes, 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	arb := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		SafeBudgetBytes:      15*1024*1024*1024 + 512*1024*1024,
+		PinnedBytes:          1 << 30,
+	})
+	t.Cleanup(arb.Close)
+
+	onnxAdapter, err := multimodal.NewONNXAdapter(multimodal.ONNXConfig{
+		StateDirectory: stateDir,
+		BaseDirectory:  baseDir,
+		PythonPath:     "python3",
+		Arbiter:        arb,
+	})
+	if err != nil {
+		t.Fatalf("NewONNXAdapter: %v", err)
+	}
+	t.Cleanup(func() { _ = onnxAdapter.Close(context.Background()) })
+
+	svc, err := NewLocalMediaService(LocalMediaOptions{
+		Arbiter:        arb,
+		ONNX:           onnxAdapter,
+		StateDirectory: stateDir,
+		BaseDirectory:  baseDir,
+		BearerToken:    "tok-ocr-503-test-1234567890",
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+	exLease, err := arb.AcquireExclusive(context.Background(), multimodal.LeaseRequest{
+		Modality:           multimodal.ModalityVideo,
+		ModelID:            multimodal.PresetWan21T2V13BID,
+		EstimatedPeakBytes: 13 << 30,
+	})
+	if err != nil {
+		t.Fatalf("AcquireExclusive: %v", err)
+	}
+	defer exLease.Release()
+
+	png1x1 := []byte{
+		0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+		0x00, 0x00, 0x00, 0x0c, 'I', 'D', 'A', 'T',
+		0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
+		0x18, 0xdd, 0x8d, 0xb0,
+		0x00, 0x00, 0x00, 0x00, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82,
+	}
+	body := fmt.Sprintf(`{"image_base64":%q}`, base64.StdEncoding.EncodeToString(png1x1))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/local-media/ocr", strings.NewReader(body))
+	req.Host = "127.0.0.1"
+	req.Header.Set("Authorization", "Bearer tok-ocr-503-test-1234567890")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /v1/local-media/ocr status = %d, want 503; body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("POST /v1/local-media/ocr 503 missing Retry-After header")
+	}
+	var doc struct {
+		Error struct {
+			Code      string `json:"code"`
+			Message   string `json:"message"`
+			Retryable bool   `json:"retryable"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("decode OCR 503 JSON: %v (body=%s)", err, rec.Body.String())
+	}
+	if !doc.Error.Retryable || doc.Error.Code != localmodels.CodeMemoryArbiterExclusiveLeaseActive {
+		t.Fatalf("OCR 503 error = %+v, want retryable=true code=%s", doc.Error, localmodels.CodeMemoryArbiterExclusiveLeaseActive)
+	}
+	if doc.Error.Message != localmodels.MemoryArbiterSafeMessage(localmodels.CodeMemoryArbiterExclusiveLeaseActive) {
+		t.Fatalf("OCR 503 message = %q, want safe message", doc.Error.Message)
+	}
 }
