@@ -582,7 +582,7 @@ func handleOMLXSelectiveDownload(w http.ResponseWriter, r *http.Request, opts OM
 		writeLocalModelsControlError(w, http.StatusBadRequest, errCode, errMsg)
 		return
 	}
-	modelsDir := opts.Library.ModelsDir()
+	modelsDir := opts.Library.modelsDirForSnapshot(catalogSnap)
 	destDir := modelsDir
 	if modelsDir != "" && len(validFiles) > 0 {
 		resolvedDir, targetErr := ValidateSelectedDownloadTargetsForModelWithSnapshot(modelsDir, modelID, catalogRow, catalogSnap, validFiles)

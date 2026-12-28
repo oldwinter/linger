@@ -119,7 +119,17 @@ func (l *Library) ModelsDir() string {
 	if l == nil {
 		return ""
 	}
-	if snap := l.Snapshot(); snap != nil && snap.Host != nil {
+	return l.modelsDirForSnapshot(l.Snapshot())
+}
+
+// modelsDirForSnapshot derives the authoritative weights root for snap using
+// snap.Host.ModelsDir when reported, falling back to <base_dir>/models. Does
+// not acquire l.mu; safe to call both off-lock and inside l.mu-fenced sections.
+func (l *Library) modelsDirForSnapshot(snap *wire.LocalModelsSnapshot) string {
+	if l == nil {
+		return ""
+	}
+	if snap != nil && snap.Host != nil {
 		if dir := strings.TrimSpace(snap.Host.ModelsDir); dir != "" {
 			return filepath.Clean(dir)
 		}

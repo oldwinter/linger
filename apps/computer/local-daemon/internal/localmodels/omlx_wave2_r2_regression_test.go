@@ -3902,3 +3902,702 @@ func TestOMLXWave2R6PreDeduplicationDuplicateIDsFromBaseAndOMLXBackend(t *testin
 		}
 	})
 }
+
+// TestOMLXWave2R7SymlinkedPeerAndTrueVolumeCaseSensitivity verifies R7 P1-1:
+// (a) symlinked peer models/alias -> models/shared (including primary/file
+// paths under alias and dangling symlinks) collides fail-closed at both
+// preflight and commit; (b) case-variant /models/shared vs /Models/shared on
+// case-insensitive volumes fails closed; (c) distinct models/Shared and
+// models/shared on a case-sensitive volume are allowed independently.
+func TestOMLXWave2R7SymlinkedPeerAndTrueVolumeCaseSensitivity(t *testing.T) {
+	t.Run("symlinked_peer_models_alias_to_models_shared_rejected_preflight_and_commit", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX directory symlink test")
+		}
+		fake := newFakeTool(t)
+		modelsDir := filepath.Join(fake.tool.BaseDirectory, "models")
+		sharedDir := filepath.Join(modelsDir, "shared")
+		if err := os.MkdirAll(sharedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		origPath := filepath.Join(sharedDir, "config.json")
+		if err := os.WriteFile(origPath, []byte("peer-shared-original"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		aliasDir := filepath.Join(modelsDir, "alias")
+		if err := os.Symlink(sharedDir, aliasDir); err != nil {
+			t.Fatalf("symlink models/alias -> models/shared: %v", err)
+		}
+
+		rowA := testNonAbsentStorageRow("sym-a:4bit", EngineOMLX, sharedDir, "config.json", true)
+		rowB := testNonAbsentStorageRow("sym-b:4bit", EngineOMLX, aliasDir, "config.json", true)
+		fake.write("status.json", status(rowA, rowB))
+
+		lib := newLibrary(t, fake, &recorder{}, 10*time.Second)
+		handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+			Library:      lib,
+			HostPlatform: "darwin",
+			HostArch:     "arm64",
+		})
+
+		// 1. Preflight MUST reject BOTH sym-a:4bit (whose dir is targeted by peer's
+		// symlink models/alias) AND sym-b:4bit (whose own dir is a symlink)!
+		for _, targetID := range []string{"sym-a:4bit", "sym-b:4bit"} {
+			rec := httptest.NewRecorder()
+			body := fmt.Sprintf(`{"model_id":%q,"selected_files":["config.json"]}`, targetID)
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download", strings.NewReader(body)))
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_selected_files") {
+				t.Fatalf("symlink peer preflight for %s expected 400 invalid_selected_files, got %d %s", targetID, rec.Code, rec.Body.String())
+			}
+		}
+		if calls := strings.Join(fake.calls(), "\n"); strings.Contains(calls, "download") {
+			t.Fatalf("symlink peer collision must perform 0 download calls, saw: %s", calls)
+		}
+
+		// 2. Commit MUST ALSO reject fail-closed without touching config.json!
+		stageDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(stageDir, "config.json"), []byte("symlink-overwrite"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		snap := lib.Snapshot()
+		if _, _, err := CommitStagedSelectedDownloadFilesForModelWithSnapshot(
+			stageDir, modelsDir, "sym-a:4bit", catalogRowInSnapshot(snap, "sym-a:4bit"), snap, []string{"config.json"},
+		); !errors.Is(err, ErrInvalidSelectedDownloadFiles) {
+			t.Fatalf("symlink peer commit err=%v, want ErrInvalidSelectedDownloadFiles", err)
+		}
+		if got, err := os.ReadFile(origPath); err != nil || string(got) != "peer-shared-original" {
+			t.Fatalf("config.json modified during symlink peer collision: %q err=%v", string(got), err)
+		}
+
+		// 3. Peer with non-dedicated Storage.Dir=modelsDir and PrimaryPath=models/alias/config.json ALSO collides!
+		rowBFileOnly := model("sym-b:4bit", "idle")
+		rowBFileOnly["engine"] = EngineOMLX
+		aliasFile := filepath.Join(aliasDir, "config.json")
+		rowBFileOnly["storage"] = map[string]any{
+			"dir":           modelsDir,
+			"primary_path":  aliasFile,
+			"dedicated_dir": false,
+			"disk_bytes":    128,
+			"files_present": true,
+			"files": []map[string]any{
+				{"path": aliasFile, "role": "other", "size_bytes": 128, "present": true},
+			},
+		}
+		fake.write("status.json", status(rowA, rowBFileOnly))
+		lib.Refresh(context.Background())
+		snap2 := lib.Snapshot()
+		if _, _, err := ValidateUniqueModelDestinationInSnapshot(modelsDir, "sym-a:4bit", catalogRowInSnapshot(snap2, "sym-a:4bit"), snap2); !errors.Is(err, ErrInvalidSelectedDownloadFiles) {
+			t.Fatalf("symlink peer primary/file path collision err=%v, want ErrInvalidSelectedDownloadFiles", err)
+		}
+	})
+
+	t.Run("distinct_Shared_and_shared_allowed_on_case_sensitive_volume", func(t *testing.T) {
+		fake := newFakeTool(t)
+		modelsDir := filepath.Join(fake.tool.BaseDirectory, "models")
+		if err := os.MkdirAll(modelsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if detectVolumeCaseInsensitive(modelsDir) {
+			t.Skip("host filesystem is case-insensitive")
+		}
+		upperDir := filepath.Join(modelsDir, "Shared")
+		lowerDir := filepath.Join(modelsDir, "shared")
+		if err := os.MkdirAll(upperDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(lowerDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(upperDir, "keep-upper.bin"), []byte("upper"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(lowerDir, "keep-lower.bin"), []byte("lower"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rowUpper := testNonAbsentStorageRow("cs-upper:4bit", EngineOMLX, upperDir, "keep-upper.bin", true)
+		rowLower := testNonAbsentStorageRow("cs-lower:4bit", EngineOMLX, lowerDir, "keep-lower.bin", true)
+		fake.write("status.json", status(rowUpper, rowLower))
+
+		lib := newLibrary(t, fake, &recorder{}, 10*time.Second)
+		handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+			Library:      lib,
+			HostPlatform: "darwin",
+			HostArch:     "arm64",
+		})
+
+		fake.script("download", fakeScript{
+			AvailableFiles:    []string{"config.json"},
+			FileContentPrefix: "upper:",
+			Lines: []fakeLine{
+				{Line: progressLine("cs-upper:4bit", "download", 1, 1)},
+				{Line: resultLine("cs-upper:4bit")},
+			},
+		})
+		recUpper := httptest.NewRecorder()
+		handler.ServeHTTP(recUpper, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"cs-upper:4bit","selected_files":["config.json"]}`)))
+		if recUpper.Code != http.StatusOK {
+			t.Fatalf("case-sensitive Shared download status=%d body=%s", recUpper.Code, recUpper.Body.String())
+		}
+		waitFor(t, "Shared config.json placed", func() bool {
+			_, err := os.Stat(filepath.Join(upperDir, "config.json"))
+			return err == nil && lib.ActiveJobCount() == 0
+		})
+
+		fake.script("download", fakeScript{
+			AvailableFiles:    []string{"config.json"},
+			FileContentPrefix: "lower:",
+			Lines: []fakeLine{
+				{Line: progressLine("cs-lower:4bit", "download", 1, 1)},
+				{Line: resultLine("cs-lower:4bit")},
+			},
+		})
+		recLower := httptest.NewRecorder()
+		handler.ServeHTTP(recLower, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"cs-lower:4bit","selected_files":["config.json"]}`)))
+		if recLower.Code != http.StatusOK {
+			t.Fatalf("case-sensitive shared download status=%d body=%s", recLower.Code, recLower.Body.String())
+		}
+		waitFor(t, "shared config.json placed", func() bool {
+			_, err := os.Stat(filepath.Join(lowerDir, "config.json"))
+			return err == nil && lib.ActiveJobCount() == 0
+		})
+
+		if rawU, err := os.ReadFile(filepath.Join(upperDir, "config.json")); err != nil || string(rawU) != "upper:config.json" {
+			t.Fatalf("Shared/config.json = %q err=%v", string(rawU), err)
+		}
+		if rawL, err := os.ReadFile(filepath.Join(lowerDir, "config.json")); err != nil || string(rawL) != "lower:config.json" {
+			t.Fatalf("shared/config.json = %q err=%v", string(rawL), err)
+		}
+	})
+}
+
+// TestOMLXWave2R7WeightsRootSwitchMidCopyFailsClosed verifies R7 P1-2: if a
+// concurrent refresh switches host.models_dir from rootA to rootB mid-copy for
+// a non-dedicated model, the l.mu-fenced final check derives liveWeightsRoot
+// directly from liveView.snap and rejects BEFORE any rename, preserving rootA
+// and writing zero files to rootA or rootB.
+func TestOMLXWave2R7WeightsRootSwitchMidCopyFailsClosed(t *testing.T) {
+	fake := newFakeTool(t)
+	rootA := filepath.Join(t.TempDir(), "rootA-models")
+	rootB := filepath.Join(t.TempDir(), "rootB-models")
+	canonSubdir, err := CanonicalSelectiveDownloadModelSubdir("reloc-model:4bit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	destA := filepath.Join(rootA, canonSubdir)
+	destB := filepath.Join(rootB, canonSubdir)
+	if err := os.MkdirAll(destA, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rootB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origAPath := filepath.Join(destA, "config.json")
+	if err := os.WriteFile(origAPath, []byte("rootA-original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	writeStatusWithModelsDir := func(modelsDir string) {
+		row := model("reloc-model:4bit", "absent")
+		row["engine"] = EngineOMLX
+		doc := status(row)
+		host := doc["host"].(map[string]any)
+		host["models_dir"] = modelsDir
+		fake.write("status.json", doc)
+	}
+	writeStatusWithModelsDir(rootA)
+	fake.script("download", fakeScript{
+		AvailableFiles:    []string{"config.json"},
+		FileContentPrefix: "reloc-new:",
+		Lines: []fakeLine{
+			{Line: progressLine("reloc-model:4bit", "download", 1, 1)},
+			{Line: resultLine("reloc-model:4bit")},
+		},
+	})
+
+	lib := newLibrary(t, fake, &recorder{}, 10*time.Second)
+	reachedMidCopy := make(chan struct{})
+	releaseCommit := make(chan struct{})
+	lib.mu.Lock()
+	lib.testBeforeSelectiveCommitRename = func() {
+		close(reachedMidCopy)
+		<-releaseCommit
+	}
+	lib.mu.Unlock()
+
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		Library:      lib,
+		HostPlatform: "darwin",
+		HostArch:     "arm64",
+	})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/local-models/omlx/download",
+		strings.NewReader(`{"model_id":"reloc-model:4bit","selected_files":["config.json"]}`),
+	))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("download start status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	select {
+	case <-reachedMidCopy:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for mid-copy hook")
+	}
+
+	// Switch host.models_dir from rootA -> rootB while copy+fsync finished and
+	// right before fenced final verification + rename!
+	writeStatusWithModelsDir(rootB)
+	lib.Refresh(context.Background())
+	if got := lib.ModelsDir(); got != rootB {
+		t.Fatalf("expected live ModelsDir=%s after refresh, got %s", rootB, got)
+	}
+	close(releaseCommit)
+
+	waitFor(t, "root-switched download failed closed", func() bool {
+		row := lib.catalogRowForModel("reloc-model:4bit")
+		return lib.ActiveJobCount() == 0 && row != nil && row.State == "failed" && row.Error != nil && row.Error.Code == "DOWNLOAD_FAILED"
+	})
+
+	// rootA original bytes MUST remain untouched, ZERO temp files in rootA, and ZERO files in rootB!
+	if got, err := os.ReadFile(origAPath); err != nil || string(got) != "rootA-original" {
+		t.Fatalf("rootA config.json modified despite mid-copy models_dir switch: %q err=%v", string(got), err)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(destA, ".omlx-selected-*.tmp")); len(matches) != 0 {
+		t.Fatalf("leftover temp files in rootA: %v", matches)
+	}
+	if _, err := os.Stat(filepath.Join(destB, "config.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rootB must have zero files written, stat err=%v", err)
+	}
+}
+
+// TestOMLXWave2R7KeepRowsForJobsChangedDuringReadMarksRestoredRowStale verifies
+// R7 P2-1: when a download starts while a base-only status read changing X from
+// oMLX to llama.cpp is in flight, keepRowsForJobsChangedDuringReadLocked marks
+// the restored old oMLX row stale so BOTH recommendations and download reject
+// it until a subsequent fresh read confirms its identity.
+func TestOMLXWave2R7KeepRowsForJobsChangedDuringReadMarksRestoredRowStale(t *testing.T) {
+	recSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/admin/api/models":
+			_, _ = w.Write([]byte(`{"models":[]}`))
+		case "/admin/api/hf/recommendations":
+			_, _ = w.Write([]byte(`{
+				"chip": "Apple M4 Max",
+				"memory_gb": 64,
+				"recommendations": [
+					{"id": "mlx-community/Window-Flip-8B", "name": "Window Flip", "quantization": "4bit"}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(recSrv.Close)
+
+	b, err := NewOMLXBackend(OMLXConfig{BaseURL: recSrv.URL, TotalMemoryBytes: 64 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake := newFakeTool(t)
+	rowOMLX := model("window-flip:4bit", "absent")
+	rowOMLX["engine"] = EngineOMLX
+	rowOMLX["source_url"] = "https://huggingface.co/mlx-community/Window-Flip-8B"
+	fake.write("status.json", status(rowOMLX))
+
+	lib := New(Options{
+		Tool:              &fake.tool,
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		StateDirectory:    t.TempDir(),
+		Backends:          []LocalModelBackend{b},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	// Capture startedJobs BEFORE a download job starts for window-flip:4bit.
+	lib.mu.Lock()
+	startedBeforeJob := lib.jobsAtReadStartLocked()
+	// Simulate a download starting while the status read changing engine -> llama.cpp was in flight.
+	lib.jobs["window-flip:4bit"] = &job{action: Action{Name: ActionDownload, Model: "window-flip:4bit"}}
+	lib.mu.Unlock()
+
+	// Base status now reports window-flip:4bit as llama.cpp!
+	rowLlama := model("window-flip:4bit", "absent")
+	rowLlama["engine"] = "llama.cpp"
+	rowLlama["source_url"] = "https://huggingface.co/mlx-community/Window-Flip-8B"
+	fake.write("status.json", status(rowLlama))
+
+	tool, gen := lib.toolHandle.Snapshot()
+	snap, _, pendingMeta := lib.read(context.Background(), tool, gen)
+	// Commit with startedBeforeJob so keepRowsForJobsChangedDuringReadLocked
+	// restores the old oMLX row while marking it stale in co-published metadata!
+	lib.commitWithUnloadFenceMetaAndPriorHook(snap, &pendingMeta, true, startedBeforeJob, unloadFenceSnapshot{}, nil, nil)
+
+	// Confirm the restored public row still shows EngineOMLX, yet is marked stale!
+	restoredRow := lib.catalogRowForModel("window-flip:4bit")
+	if restoredRow == nil || restoredRow.Engine != EngineOMLX {
+		t.Fatalf("expected keepRowsForJobsChangedDuringReadLocked to restore old oMLX row, got %+v", restoredRow)
+	}
+
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		Library:      lib,
+		HostPlatform: "darwin",
+		HostArch:     "arm64",
+	})
+
+	// 1. GET recommendations MUST omit catalog_model_id while restored row is stale!
+	recGet := httptest.NewRecorder()
+	handler.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/v1/local-models/omlx/hf-recommendations", nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("hf-recommendations status=%d body=%s", recGet.Code, recGet.Body.String())
+	}
+	var recEnv struct {
+		OK   bool                        `json:"ok"`
+		Data OMLXHFRecommendationsResult `json:"data"`
+	}
+	if err := json.Unmarshal(recGet.Body.Bytes(), &recEnv); err != nil {
+		t.Fatal(err)
+	}
+	if len(recEnv.Data.Recommendations) != 1 || recEnv.Data.Recommendations[0].CatalogModelID != "" {
+		t.Fatalf("restored stale row must omit catalog_model_id, got %+v", recEnv.Data.Recommendations)
+	}
+
+	// 2. POST download MUST reject pre-dispatch with HTTP 400 model_stale_unavailable!
+	recDL := httptest.NewRecorder()
+	handler.ServeHTTP(recDL, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/local-models/omlx/download",
+		strings.NewReader(`{"model_id":"window-flip:4bit","selected_files":["config.json"]}`),
+	))
+	if recDL.Code != http.StatusBadRequest || !strings.Contains(recDL.Body.String(), "model_stale_unavailable") {
+		t.Fatalf("restored stale row download expected 400 model_stale_unavailable, got %d %s", recDL.Code, recDL.Body.String())
+	}
+
+	// 3. Once job ends and a fresh read lands, llama.cpp identity takes effect (still rejected as model_not_omlx!).
+	lib.mu.Lock()
+	delete(lib.jobs, "window-flip:4bit")
+	lib.mu.Unlock()
+	lib.Refresh(context.Background())
+
+	recDL2 := httptest.NewRecorder()
+	handler.ServeHTTP(recDL2, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/local-models/omlx/download",
+		strings.NewReader(`{"model_id":"window-flip:4bit","selected_files":["config.json"]}`),
+	))
+	if recDL2.Code != http.StatusBadRequest || !strings.Contains(recDL2.Body.String(), "model_not_omlx") {
+		t.Fatalf("post-fresh-read llama.cpp row download expected 400 model_not_omlx, got %d %s", recDL2.Code, recDL2.Body.String())
+	}
+}
+
+// TestOMLXWave2R7DuplicateDetectionPast1024DisplayCap verifies R7 P2-2:
+// row #1 (oMLX X), 1,023 distinct valid rows, and row #1025 (llama.cpp X)
+// keeps emitted snapshot.Models capped at 1,024 while recording X in
+// duplicateIDs so recommendations omit catalog_model_id and download rejects X.
+func TestOMLXWave2R7DuplicateDetectionPast1024DisplayCap(t *testing.T) {
+	recSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/admin/api/models":
+			_, _ = w.Write([]byte(`{"models":[]}`))
+		case "/admin/api/hf/recommendations":
+			_, _ = w.Write([]byte(`{
+				"chip": "Apple M4 Max",
+				"memory_gb": 64,
+				"recommendations": [
+					{"id": "mlx-community/Cap-Dup-8B", "name": "Cap Dup", "quantization": "4bit"},
+					{"id": "cap-dup:4bit", "name": "Cap Dup Exact", "quantization": "4bit"}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(recSrv.Close)
+
+	b, err := NewOMLXBackend(OMLXConfig{BaseURL: recSrv.URL, TotalMemoryBytes: 64 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	models := make([]map[string]any, 0, maxLocalModelsSnapshotModels+1)
+	rowFirst := model("cap-dup:4bit", "absent")
+	rowFirst["engine"] = EngineOMLX
+	rowFirst["source_url"] = "https://huggingface.co/mlx-community/Cap-Dup-8B"
+	models = append(models, rowFirst)
+
+	for i := 1; i < maxLocalModelsSnapshotModels; i++ {
+		filler := model(fmt.Sprintf("filler-%04d:4bit", i), "absent")
+		filler["engine"] = "llama.cpp"
+		models = append(models, filler)
+	}
+	// Row #1025 duplicates row #1 with llama.cpp!
+	row1025 := model("cap-dup:4bit", "absent")
+	row1025["engine"] = "llama.cpp"
+	models = append(models, row1025)
+
+	fake := newFakeTool(t)
+	fake.write("status.json", status(models...))
+
+	lib := New(Options{
+		Tool:              &fake.tool,
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		StateDirectory:    t.TempDir(),
+		Backends:          []LocalModelBackend{b},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	snap := lib.Snapshot()
+	if snap == nil || len(snap.Models) != maxLocalModelsSnapshotModels {
+		t.Fatalf("expected snapshot.Models capped at %d, got %d", maxLocalModelsSnapshotModels, len(snap.Models))
+	}
+	if !lib.IsAmbiguousModelID("cap-dup:4bit") {
+		t.Fatal("expected row #1025 duplicate cap-dup:4bit to be marked ambiguous")
+	}
+
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		Library:      lib,
+		HostPlatform: "darwin",
+		HostArch:     "arm64",
+	})
+	recGet := httptest.NewRecorder()
+	handler.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/v1/local-models/omlx/hf-recommendations", nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("hf-recommendations status=%d body=%s", recGet.Code, recGet.Body.String())
+	}
+	var recEnv struct {
+		OK   bool                        `json:"ok"`
+		Data OMLXHFRecommendationsResult `json:"data"`
+	}
+	if err := json.Unmarshal(recGet.Body.Bytes(), &recEnv); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range recEnv.Data.Recommendations {
+		if item.CatalogModelID != "" {
+			t.Fatalf("row #1025 duplicate must omit catalog_model_id, got %+v", item)
+		}
+	}
+
+	recDL := httptest.NewRecorder()
+	handler.ServeHTTP(recDL, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/local-models/omlx/download",
+		strings.NewReader(`{"model_id":"cap-dup:4bit","selected_files":["config.json"]}`),
+	))
+	if recDL.Code != http.StatusBadRequest || !strings.Contains(recDL.Body.String(), "ambiguous_model_id") {
+		t.Fatalf("row #1025 duplicate download expected 400 ambiguous_model_id, got %d %s", recDL.Code, recDL.Body.String())
+	}
+	if calls := strings.Join(fake.calls(), "\n"); strings.Contains(calls, "download") {
+		t.Fatalf("row #1025 duplicate must perform 0 download calls, saw: %s", calls)
+	}
+}
+
+// TestOMLXWave2R7PersistentLastKnownProducerOwnershipAcrossAllDownRefresh
+// verifies R7 P2-5 across the exact 4-refresh sequence:
+//  1. Refresh 1 (healthy): Producer 1 & Producer 2 both claim X -> ambiguous.
+//  2. Refresh 2 (all-down normal Refresh): base + both backends fail -> empty unavailable snapshot.
+//  3. Refresh 3 (partial recovery): ONLY Producer 1 recovers claiming X, Producer 2 still down -> X MUST REMAIN blocked!
+//  4. Refresh 4 (full recovery): Producer 2 recovers WITHOUT X -> X cleanly becomes eligible!
+func TestOMLXWave2R7PersistentLastKnownProducerOwnershipAcrossAllDownRefresh(t *testing.T) {
+	var (
+		failB1       atomic.Bool
+		failB2       atomic.Bool
+		b2HasOverlap atomic.Bool
+	)
+	b2HasOverlap.Store(true)
+
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if failB1.Load() && r.URL.Path != "/admin/api/hf/recommendations" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/admin/api/models":
+			_, _ = w.Write([]byte(`{"models":[{"id":"survive-all-down:4bit","loaded":false,"context_length":32768}]}`))
+		case "/admin/api/hf/recommendations":
+			_, _ = w.Write([]byte(`{
+				"chip": "Apple M4 Max",
+				"memory_gb": 64,
+				"recommendations": [
+					{"id": "survive-all-down:4bit", "name": "Survive All Down", "quantization": "4bit"}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv1.Close)
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if failB2.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/admin/api/models":
+			if b2HasOverlap.Load() {
+				_, _ = w.Write([]byte(`{"models":[{"id":"survive-all-down:4bit","loaded":false,"context_length":32768}]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"models":[]}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv2.Close)
+
+	b1, err := NewOMLXBackend(OMLXConfig{BaseURL: srv1.URL, TotalMemoryBytes: 64 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := NewOMLXBackend(OMLXConfig{BaseURL: srv2.URL, TotalMemoryBytes: 64 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake := newFakeTool(t)
+	baseOther := model("unrelated-base:4bit", "absent")
+	baseOther["engine"] = "llama.cpp"
+	fake.write("status.json", status(baseOther))
+
+	lib := New(Options{
+		Tool:              &fake.tool,
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		StateDirectory:    t.TempDir(),
+		Backends:          []LocalModelBackend{b1, b2},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		Library:      lib,
+		HostPlatform: "darwin",
+		HostArch:     "arm64",
+	})
+
+	checkBlocked := func(stage string) {
+		t.Helper()
+		if !lib.IsAmbiguousModelID("survive-all-down:4bit") {
+			t.Fatalf("%s: expected survive-all-down:4bit to remain ambiguous", stage)
+		}
+		recGet := httptest.NewRecorder()
+		handler.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/v1/local-models/omlx/hf-recommendations", nil))
+		if recGet.Code != http.StatusOK {
+			t.Fatalf("%s: hf-recommendations status=%d body=%s", stage, recGet.Code, recGet.Body.String())
+		}
+		var recEnv struct {
+			OK   bool                        `json:"ok"`
+			Data OMLXHFRecommendationsResult `json:"data"`
+		}
+		if err := json.Unmarshal(recGet.Body.Bytes(), &recEnv); err != nil {
+			t.Fatal(err)
+		}
+		if len(recEnv.Data.Recommendations) != 1 || recEnv.Data.Recommendations[0].CatalogModelID != "" {
+			t.Fatalf("%s: recommendation must omit catalog_model_id, got %+v", stage, recEnv.Data.Recommendations)
+		}
+		recDL := httptest.NewRecorder()
+		handler.ServeHTTP(recDL, httptest.NewRequest(
+			http.MethodPost,
+			"/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"survive-all-down:4bit","selected_files":["config.json"]}`),
+		))
+		if recDL.Code != http.StatusBadRequest || !strings.Contains(recDL.Body.String(), "ambiguous_model_id") {
+			t.Fatalf("%s: download expected 400 ambiguous_model_id, got %d %s", stage, recDL.Code, recDL.Body.String())
+		}
+	}
+
+	// Refresh 1 (healthy): both b1 and b2 claim survive-all-down:4bit -> blocked.
+	lib.Refresh(context.Background())
+	checkBlocked("refresh1_both_healthy_competing")
+
+	// Refresh 2 (all-down normal Refresh): base + b1 + b2 ALL fail -> empty unavailable snapshot!
+	failB1.Store(true)
+	failB2.Store(true)
+	if err := os.WriteFile(filepath.Join(fake.state, "status-exit"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lib.Refresh(context.Background())
+	if snap := lib.Snapshot(); snap == nil || snap.Available || len(snap.Models) != 0 {
+		t.Fatalf("refresh2 expected empty unavailable snapshot, got %+v", snap)
+	}
+
+	// Refresh 3 (partial recovery): ONLY b1 recovers claiming survive-all-down:4bit,
+	// while b2 (and base) remain down -> MUST REMAIN BLOCKED!
+	failB1.Store(false)
+	lib.Refresh(context.Background())
+	checkBlocked("refresh3_partial_recovery_b2_still_down")
+	if calls := strings.Join(fake.calls(), "\n"); strings.Contains(calls, "download") {
+		t.Fatalf("blocked partial recovery must perform 0 download calls, saw: %s", calls)
+	}
+
+	// Refresh 4 (full recovery): b2 recovers cleanly WITHOUT survive-all-down:4bit -> NOW ELIGIBLE!
+	b2HasOverlap.Store(false)
+	failB2.Store(false)
+	_ = os.Remove(filepath.Join(fake.state, "status-exit"))
+	lib.Refresh(context.Background())
+	if lib.IsAmbiguousModelID("survive-all-down:4bit") {
+		t.Fatal("refresh4: survive-all-down:4bit should no longer be ambiguous after b2 recovered without it")
+	}
+
+	recGet4 := httptest.NewRecorder()
+	handler.ServeHTTP(recGet4, httptest.NewRequest(http.MethodGet, "/v1/local-models/omlx/hf-recommendations", nil))
+	var recEnv4 struct {
+		OK   bool                        `json:"ok"`
+		Data OMLXHFRecommendationsResult `json:"data"`
+	}
+	if err := json.Unmarshal(recGet4.Body.Bytes(), &recEnv4); err != nil {
+		t.Fatal(err)
+	}
+	if len(recEnv4.Data.Recommendations) != 1 || recEnv4.Data.Recommendations[0].CatalogModelID != "survive-all-down:4bit" {
+		t.Fatalf("refresh4: expected catalog_model_id=survive-all-down:4bit after full recovery, got %+v", recEnv4.Data.Recommendations)
+	}
+
+	fake.script("download", fakeScript{
+		AvailableFiles: []string{"config.json"},
+		Lines: []fakeLine{
+			{Line: progressLine("survive-all-down:4bit", "download", 1, 1)},
+			{Line: resultLine("survive-all-down:4bit")},
+		},
+	})
+	recDL4 := httptest.NewRecorder()
+	handler.ServeHTTP(recDL4, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/local-models/omlx/download",
+		strings.NewReader(`{"model_id":"survive-all-down:4bit","selected_files":["config.json"]}`),
+	))
+	if recDL4.Code != http.StatusOK {
+		t.Fatalf("refresh4: expected download 200 OK after full recovery, got %d %s", recDL4.Code, recDL4.Body.String())
+	}
+	dest4, _, err := ResolveSelectiveDownloadModelDir(lib.ModelsDir(), "survive-all-down:4bit", lib.catalogRowForModel("survive-all-down:4bit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "refresh4 download committed cleanly", func() bool {
+		_, err := os.Stat(filepath.Join(dest4, "config.json"))
+		return err == nil && lib.ActiveJobCount() == 0
+	})
+}

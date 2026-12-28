@@ -935,6 +935,26 @@ func TestOMLXHTTP503MetalOOMRawPiEventsAndClassification(t *testing.T) {
 					},
 				},
 			},
+			{
+				// R7 P2-3: Two unrecovered provider_error diagnostics: earlier 413 + later 503 metal_oom -> 413!
+				"type": "auto_retry_start",
+				"diagnostics": []any{
+					map[string]any{
+						"type":    "provider_error",
+						"details": map[string]any{"status": 413},
+					},
+					map[string]any{
+						"type":    "provider_error",
+						"error":   map[string]any{"code": "metal_oom"},
+						"details": map[string]any{"status": 503},
+					},
+				},
+			},
+			{
+				// R7 P2-4: Prefixed errorMessage 503 with nested status=413 + metal_oom -> 413!
+				"type":         "auto_retry_start",
+				"errorMessage": `503 {"error":{"status":413,"code":"metal_oom"}}`,
+			},
 		} {
 			turn413 := newTestPiTurn(t)
 			raw413, _ := json.Marshal(payload)
@@ -953,6 +973,141 @@ func TestOMLXHTTP503MetalOOMRawPiEventsAndClassification(t *testing.T) {
 			default:
 				t.Fatal("expected EventRetry for 413 precedence test")
 			}
+		}
+
+		// 13. R7 P2-3: Multi-diagnostic & multi-key veto cases on auto_retry_start AND applyMessageEnd.
+		for _, tc := range []struct {
+			name        string
+			errMsg      string
+			diagnostics []any
+		}{
+			{
+				name: "r7_two_unrecovered_provider_errors_earlier_500_later_503_metal_oom",
+				diagnostics: []any{
+					map[string]any{
+						"type":    "provider_error",
+						"details": map[string]any{"status": 500},
+					},
+					map[string]any{
+						"type":    "provider_error",
+						"error":   map[string]any{"code": "metal_oom"},
+						"details": map[string]any{"status": 503},
+					},
+				},
+			},
+			{
+				name: "r7_multi_key_single_entry_status_500_and_statusCode_503",
+				diagnostics: []any{
+					map[string]any{
+						"type":    "provider_error",
+						"error":   map[string]any{"code": "metal_oom"},
+						"details": map[string]any{"status": 500, "statusCode": 503},
+					},
+				},
+			},
+			{
+				name: "r7_multi_key_single_entry_status_503_and_statusCode_500",
+				diagnostics: []any{
+					map[string]any{
+						"type":    "provider_error",
+						"error":   map[string]any{"code": "metal_oom"},
+						"details": map[string]any{"status": 503, "statusCode": 500},
+					},
+				},
+			},
+			{
+				name: "r7_multi_key_single_entry_httpStatus_500_and_error_status_503",
+				diagnostics: []any{
+					map[string]any{
+						"type":    "provider_error",
+						"error":   map[string]any{"status": 503, "code": "metal_oom"},
+						"details": map[string]any{"httpStatus": 500},
+					},
+				},
+			},
+			{
+				name: "r7_nested_error_status_500_vs_details_status_503",
+				diagnostics: []any{
+					map[string]any{
+						"type":    "provider_error",
+						"error":   map[string]any{"status": 500, "code": "metal_oom"},
+						"details": map[string]any{"status": 503},
+					},
+				},
+			},
+			{
+				name:   "r7_prefixed_503_with_nested_500_metal_oom",
+				errMsg: `503 {"error":{"status":500,"code":"metal_oom"}}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// Retry path:
+				turnR := newTestPiTurn(t)
+				retryPayload := map[string]any{
+					"type":         "auto_retry_start",
+					"errorMessage": tc.errMsg,
+					"diagnostics":  tc.diagnostics,
+				}
+				raw, _ := json.Marshal(retryPayload)
+				var frame piEventFrame
+				if err := json.Unmarshal(raw, &frame); err != nil {
+					t.Fatal(err)
+				}
+				turnR.apply(frame, time.Unix(1_700_000_000, 0))
+				select {
+				case ev := <-turnR.events:
+					if ev.Kind != EventRetry || ev.Diagnostics == nil ||
+						ev.Diagnostics.Code == "metal_oom" ||
+						ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != 500 {
+						t.Fatalf("%s retry event = %+v diag=%+v, want non-oom status=500", tc.name, ev, ev.Diagnostics)
+					}
+				default:
+					t.Fatalf("%s expected EventRetry", tc.name)
+				}
+
+				// message_end path:
+				turnEnd := newTestPiTurn(t)
+				msgEnd := parseMsg(map[string]any{
+					"role":         "assistant",
+					"model":        "omlx/qwen3-8b:4bit",
+					"stopReason":   "error",
+					"errorMessage": tc.errMsg,
+					"diagnostics":  tc.diagnostics,
+				})
+				turnEnd.applyMessageEnd(msgEnd, time.Unix(1_700_000_000, 0))
+				if turnEnd.diagnostics.Code == "metal_oom" ||
+					turnEnd.diagnostics.StatusCode == nil || *turnEnd.diagnostics.StatusCode != 500 {
+					t.Fatalf("%s message_end got failureCode=%q diag=%+v, want non-oom status=500",
+						tc.name, turnEnd.failureCode, turnEnd.diagnostics)
+				}
+			})
+		}
+
+		// 14. R7 P2-4: Direct ParseStructuredAPIError + message_end on prefixed 503 with nested 500 and nested 413.
+		if parsed503Nested500, ok := ParseStructuredAPIError(`503 {"error":{"status":500,"code":"metal_oom"}}`); !ok ||
+			parsed503Nested500.StatusCode == nil || *parsed503Nested500.StatusCode != 500 {
+			t.Fatalf("ParseStructuredAPIError prefixed 503 + nested 500 = (%+v, %v), want status=500", parsed503Nested500, ok)
+		} else if fc, diag := ClassifyStructuredAPIError(parsed503Nested500); fc == "model_service_error" || diag.Code == "metal_oom" || diag.StatusCode == nil || *diag.StatusCode != 500 {
+			t.Fatalf("ClassifyStructuredAPIError prefixed 503 + nested 500 = (%q, %+v), want non-oom status=500", fc, diag)
+		}
+		if parsed503Nested413, ok := ParseStructuredAPIError(`503 {"error":{"status":413,"code":"metal_oom"}}`); !ok ||
+			parsed503Nested413.StatusCode == nil || *parsed503Nested413.StatusCode != 413 {
+			t.Fatalf("ParseStructuredAPIError prefixed 503 + nested 413 = (%+v, %v), want status=413", parsed503Nested413, ok)
+		} else if fc, diag := ClassifyStructuredAPIError(parsed503Nested413); fc != "context_too_long" || diag.Code != "contextWindowExceeded" || diag.StatusCode == nil || *diag.StatusCode != 413 {
+			t.Fatalf("ClassifyStructuredAPIError prefixed 503 + nested 413 = (%q, %+v), want context_too_long status=413", fc, diag)
+		}
+		turnEnd413 := newTestPiTurn(t)
+		msgEnd413 := parseMsg(map[string]any{
+			"role":         "assistant",
+			"model":        "omlx/qwen3-8b:4bit",
+			"stopReason":   "error",
+			"errorMessage": `503 {"error":{"status":413,"code":"metal_oom"}}`,
+		})
+		turnEnd413.applyMessageEnd(msgEnd413, time.Unix(1_700_000_000, 0))
+		if turnEnd413.failureCode != "context_too_long" || turnEnd413.diagnostics.Code != "contextWindowExceeded" ||
+			turnEnd413.diagnostics.StatusCode == nil || *turnEnd413.diagnostics.StatusCode != 413 {
+			t.Fatalf("message_end prefixed 503 + nested 413 = failureCode=%q diag=%+v, want context_too_long 413",
+				turnEnd413.failureCode, turnEnd413.diagnostics)
 		}
 	})
 }

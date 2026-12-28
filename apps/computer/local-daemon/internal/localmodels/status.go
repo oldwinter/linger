@@ -248,16 +248,15 @@ func mapStatusWithPolicyAndDuplicates(encoded []byte, now time.Time, policy *kit
 		})
 	}
 	var specs []DirectPiModelSpec
-	seenModels := make(map[string]struct{}, len(status.Models))
+	seenModels := make(map[string]struct{}, min(len(status.Models), maxLocalModelsSnapshotModels))
 	var duplicateIDs map[string]bool
+	limitLogged := false
 	for _, rawModel := range status.Models {
-		if len(snapshot.Models) >= maxLocalModelsSnapshotModels {
-			slog.Warn("local_models.row_skipped_incompatible", "model_id", extractRawID(rawModel), "reason", "model count exceeds contract limit")
-			break
-		}
 		var entry libraryModel
 		if err := json.Unmarshal(rawModel, &entry); err != nil {
-			slog.Warn("local_models.row_skipped_incompatible", "model_id", extractRawID(rawModel), "reason", err.Error())
+			if len(snapshot.Models) < maxLocalModelsSnapshotModels {
+				slog.Warn("local_models.row_skipped_incompatible", "model_id", extractRawID(rawModel), "reason", err.Error())
+			}
 			continue
 		}
 		model := entry.LocalModel
@@ -272,7 +271,9 @@ func mapStatusWithPolicyAndDuplicates(encoded []byte, now time.Time, policy *kit
 		applyCatalogMeta(&model, entry, catalog)
 		sanitizeModel(&model, catalog)
 		if err := checkModel(model); err != nil {
-			slog.Warn("local_models.row_skipped_incompatible", "model_id", clip(strings.TrimSpace(model.ID), 160), "reason", err.Error())
+			if len(snapshot.Models) < maxLocalModelsSnapshotModels {
+				slog.Warn("local_models.row_skipped_incompatible", "model_id", clip(strings.TrimSpace(model.ID), 160), "reason", err.Error())
+			}
 			continue
 		}
 		if _, dup := seenModels[model.ID]; dup {
@@ -281,6 +282,16 @@ func mapStatusWithPolicyAndDuplicates(encoded []byte, now time.Time, policy *kit
 			}
 			duplicateIDs[model.ID] = true
 			slog.Warn("local_models.row_skipped_incompatible", "model_id", model.ID, "reason", "duplicate model id")
+			continue
+		}
+		if len(snapshot.Models) >= maxLocalModelsSnapshotModels {
+			if !limitLogged {
+				limitLogged = true
+				slog.Warn("local_models.row_skipped_incompatible", "model_id", model.ID, "reason", "model count exceeds contract limit")
+			}
+			// Continue scanning remaining rows in the 4 MiB-bounded status input
+			// strictly so duplicate IDs colliding with emitted rows are still
+			// captured in duplicateIDs without growing snapshot.Models past 1024.
 			continue
 		}
 		seenModels[model.ID] = struct{}{}

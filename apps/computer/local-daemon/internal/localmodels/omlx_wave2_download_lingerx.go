@@ -184,7 +184,8 @@ func ResolveSelectiveDownloadModelDir(weightsDir, modelID string, row *wire.Loca
 	}
 
 	if row != nil && row.Storage != nil && row.Storage.DedicatedDir && strings.TrimSpace(row.Storage.Dir) != "" {
-		if posixRel, inside, _ := relativePathUnderWeights(cleanWeights, row.Storage.Dir); inside && posixRel != "" {
+		caseInsensitive := selectiveVolumeCaseInsensitiveFn(cleanWeights)
+		if posixRel, inside, _ := declaredDirRelPathUnderRoot(cleanWeights, row.Storage.Dir, caseInsensitive); inside && posixRel != "" {
 			if validRel, vErr := ValidateSelectedDownloadFiles([]string{posixRel}); vErr == nil && len(validRel) == 1 {
 				if err := verifyRelativeSubdirNoSymlinks(cleanWeights, validRel[0]); err != nil {
 					return "", "", err
@@ -237,6 +238,23 @@ func detectVolumeCaseInsensitive(cleanWeights string) bool {
 	for probeDir != "" {
 		info, err := os.Stat(probeDir)
 		if err == nil && info.IsDir() {
+			// Probe an existing child entry INSIDE probeDir first so mounted
+			// sub-volumes (e.g. a case-sensitive volume mounted under a
+			// case-insensitive parent like /Volumes) test their own filesystem
+			// rather than their parent mount's case-sensitivity.
+			if entries, rErr := os.ReadDir(probeDir); rErr == nil {
+				for _, entry := range entries {
+					child := filepath.Join(probeDir, entry.Name())
+					if swappedChild, ok := togglePathLetterCase(child); ok {
+						if cInfo, cErr := os.Lstat(child); cErr == nil {
+							if sInfo, sErr := os.Lstat(swappedChild); sErr == nil && os.SameFile(cInfo, sInfo) {
+								return true
+							}
+							return false
+						}
+					}
+				}
+			}
 			if swapped, ok := togglePathLetterCase(probeDir); ok {
 				if swappedInfo, sErr := os.Stat(swapped); sErr == nil && os.SameFile(info, swappedInfo) {
 					return true
@@ -253,9 +271,17 @@ func detectVolumeCaseInsensitive(cleanWeights string) bool {
 	return runtime.GOOS == "darwin"
 }
 
-// resolveExistingPrefix resolves symlinks on the deepest existing ancestor of
-// absPath and re-attaches any non-existing trailing segments cleanly.
-func resolveExistingPrefix(absPath string) string {
+// resolvePhysicalPath resolves symlinks along the longest existing prefix of
+// absPath (including dangling symlinks whose target does not exist yet) and
+// re-attaches any non-existing trailing segments cleanly.
+func resolvePhysicalPath(absPath string) string {
+	return resolvePhysicalPathDepth(absPath, 0)
+}
+
+func resolvePhysicalPathDepth(absPath string, depth int) string {
+	if depth > 16 {
+		return filepath.Clean(absPath)
+	}
 	cur := filepath.Clean(absPath)
 	var tail []string
 	for {
@@ -265,6 +291,18 @@ func resolveExistingPrefix(absPath string) string {
 				out = filepath.Join(out, tail[i])
 			}
 			return out
+		}
+		if info, lErr := os.Lstat(cur); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			if target, rErr := os.Readlink(cur); rErr == nil {
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(cur), target)
+				}
+				resolvedTarget := resolvePhysicalPathDepth(target, depth+1)
+				for i := len(tail) - 1; i >= 0; i-- {
+					resolvedTarget = filepath.Join(resolvedTarget, tail[i])
+				}
+				return filepath.Clean(resolvedTarget)
+			}
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -284,6 +322,21 @@ func splitVolumeAndSegments(absPath string) (string, []string) {
 		return vol, nil
 	}
 	return vol, strings.Split(slashed, "/")
+}
+
+func exactRelPath(base, target string) (posixRel string, inside bool, sameAsRoot bool) {
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false, false
+	}
+	if rel == "." {
+		return "", false, true
+	}
+	norm := path.Clean(filepath.ToSlash(rel))
+	if norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+		return "", false, false
+	}
+	return norm, true, false
 }
 
 func caseInsensitiveRelPath(base, target string) (posixRel string, inside bool, sameAsRoot bool) {
@@ -338,56 +391,31 @@ func sameFileAncestorRelPath(weightsInfo os.FileInfo, candidate string) (posixRe
 	return "", false, false
 }
 
-func relativePathUnderWeights(cleanWeights, rawPath string) (posixRel string, inside bool, sameAsRoot bool) {
+// declaredDirRelPathUnderRoot maps a requesting model's own declared
+// Storage.Dir into a relative path under cleanWeights WITHOUT following
+// symlinks inside cleanWeights (so a requesting model declaring a symlinked
+// subdirectory is rejected by verifyRelativeSubdirNoSymlinks rather than
+// silently redirected). Physical/case-variant root aliases (e.g. /Models vs
+// /models or /var vs /private/var) still resolve cleanly.
+func declaredDirRelPathUnderRoot(cleanWeights, rawPath string, caseInsensitive bool) (posixRel string, inside bool, sameAsRoot bool) {
 	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
 	if cleaned == "" || !filepath.IsAbs(cleaned) {
 		return "", false, false
 	}
-	checkRel := func(base, target string) (string, bool, bool) {
-		rel, err := filepath.Rel(base, target)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-			return "", false, false
-		}
-		if rel == "." {
-			return "", false, true
-		}
-		norm := path.Clean(filepath.ToSlash(rel))
-		if norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
-			return "", false, false
-		}
-		return norm, true, false
-	}
-	if rel, ok, same := checkRel(cleanWeights, cleaned); ok || same {
+	if rel, ok, same := exactRelPath(cleanWeights, cleaned); ok || same {
 		return rel, ok, same
 	}
-	resolvedWeights := resolveExistingPrefix(cleanWeights)
-	resolvedCleaned := resolveExistingPrefix(cleaned)
-	if rel, ok, same := checkRel(resolvedWeights, resolvedCleaned); ok || same {
-		return rel, ok, same
-	}
-	// Physical ancestor matching via os.SameFile detects case-variant paths on
-	// case-insensitive volumes (e.g. /models/shared vs /Models/shared on macOS
-	// APFS / Windows NTFS) as well as symlinked or bind-mounted ancestors.
-	weightsInfo, wErr := os.Stat(cleanWeights)
-	if wErr != nil && resolvedWeights != cleanWeights {
-		weightsInfo, _ = os.Stat(resolvedWeights)
-	}
+	weightsInfo, _ := os.Stat(cleanWeights)
 	if rel, ok, same := sameFileAncestorRelPath(weightsInfo, cleaned); ok || same {
 		return rel, ok, same
 	}
-	if resolvedCleaned != cleaned {
-		if rel, ok, same := sameFileAncestorRelPath(weightsInfo, resolvedCleaned); ok || same {
-			return rel, ok, same
-		}
-	}
-	// Volume case-insensitivity fallback for non-existing case-variant ancestors
-	// on macOS/Windows (and deterministic Linux CI testing via volume hook).
-	if selectiveVolumeCaseInsensitiveFn(cleanWeights) {
+	if caseInsensitive {
 		if rel, ok, same := caseInsensitiveRelPath(cleanWeights, cleaned); ok || same {
 			return rel, ok, same
 		}
-		if resolvedWeights != cleanWeights || resolvedCleaned != cleaned {
-			if rel, ok, same := caseInsensitiveRelPath(resolvedWeights, resolvedCleaned); ok || same {
+		physWeights := resolvePhysicalPath(cleanWeights)
+		if physWeights != cleanWeights {
+			if rel, ok, same := caseInsensitiveRelPath(physWeights, cleaned); ok || same {
 				return rel, ok, same
 			}
 		}
@@ -395,37 +423,92 @@ func relativePathUnderWeights(cleanWeights, rawPath string) (posixRel string, in
 	return "", false, false
 }
 
-func sameResolvedModelDir(weightsDir, dirA, dirB string) bool {
-	cleanA := filepath.Clean(strings.TrimSpace(dirA))
-	cleanB := filepath.Clean(strings.TrimSpace(dirB))
+// physicalRelPathUnderRoot ALWAYS resolves symlinks along the longest existing
+// prefix of BOTH cleanWeights and rawPath BEFORE checking root containment, so
+// symlinked peers (e.g. models/alias -> models/shared) and case-variant roots
+// (/Models/shared vs /models/shared) always map to their true physical relative
+// path inside the weights root.
+func physicalRelPathUnderRoot(cleanWeights, rawPath string, caseInsensitive bool) (posixRel string, inside bool, sameAsRoot bool) {
+	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
+	if cleaned == "" || !filepath.IsAbs(cleaned) {
+		return "", false, false
+	}
+	physWeights := resolvePhysicalPath(cleanWeights)
+	physTarget := resolvePhysicalPath(cleaned)
+
+	if rel, ok, same := exactRelPath(physWeights, physTarget); ok || same {
+		return rel, ok, same
+	}
+	// Physical ancestor matching via os.SameFile catches case-variant existing
+	// roots on macOS APFS / Windows NTFS (where EvalSymlinks preserves input
+	// casing) as well as bind mounts.
+	weightsInfo, wErr := os.Stat(physWeights)
+	if wErr != nil && physWeights != cleanWeights {
+		weightsInfo, _ = os.Stat(cleanWeights)
+	}
+	if rel, ok, same := sameFileAncestorRelPath(weightsInfo, physTarget); ok || same {
+		return rel, ok, same
+	}
+	// Volume case-insensitivity fallback for non-existing case-variant ancestors
+	// on macOS/Windows (and deterministic Linux CI testing via volume hook).
+	if caseInsensitive {
+		if rel, ok, same := caseInsensitiveRelPath(physWeights, physTarget); ok || same {
+			return rel, ok, same
+		}
+		if physWeights != cleanWeights || physTarget != cleaned {
+			if rel, ok, same := caseInsensitiveRelPath(cleanWeights, cleaned); ok || same {
+				return rel, ok, same
+			}
+		}
+	}
+	return "", false, false
+}
+
+// samePhysicalPath reports whether pathA and pathB denote the exact same
+// physical path after resolving existing symlink prefixes, checking os.SameFile
+// when both exist, and applying caseInsensitive comparison only on
+// case-insensitive volumes.
+func samePhysicalPath(pathA, pathB string, caseInsensitive bool) bool {
+	cleanA := filepath.Clean(strings.TrimSpace(pathA))
+	cleanB := filepath.Clean(strings.TrimSpace(pathB))
 	if cleanA == "" || cleanB == "" {
 		return false
 	}
-	if cleanA == cleanB {
+	physA := resolvePhysicalPath(cleanA)
+	physB := resolvePhysicalPath(cleanB)
+	if physA == physB {
 		return true
 	}
-	if infoA, errA := os.Stat(cleanA); errA == nil {
-		if infoB, errB := os.Stat(cleanB); errB == nil && os.SameFile(infoA, infoB) {
+	if infoA, errA := os.Stat(physA); errA == nil {
+		if infoB, errB := os.Stat(physB); errB == nil && os.SameFile(infoA, infoB) {
 			return true
 		}
 	}
-	cleanWeights := filepath.Clean(strings.TrimSpace(weightsDir))
-	relA, inA, _ := relativePathUnderWeights(cleanWeights, cleanA)
-	relB, inB, _ := relativePathUnderWeights(cleanWeights, cleanB)
-	if !inA || !inB {
+	if !caseInsensitive {
 		return false
 	}
-	if selectiveVolumeCaseInsensitiveFn(cleanWeights) {
-		return strings.EqualFold(relA, relB)
+	volA, segsA := splitVolumeAndSegments(physA)
+	volB, segsB := splitVolumeAndSegments(physB)
+	if !strings.EqualFold(volA, volB) || len(segsA) != len(segsB) {
+		return false
 	}
-	return relA == relB
+	for i := range segsA {
+		if !strings.EqualFold(segsA[i], segsB[i]) {
+			return false
+		}
+	}
+	return true
 }
 
-func selectiveRelPathsOverlap(a, b string) bool {
-	na := strings.ToLower(strings.Trim(path.Clean(strings.TrimSpace(a)), "/"))
-	nb := strings.ToLower(strings.Trim(path.Clean(strings.TrimSpace(b)), "/"))
+func selectiveRelPathsOverlap(a, b string, caseInsensitive bool) bool {
+	na := strings.Trim(path.Clean(strings.TrimSpace(a)), "/")
+	nb := strings.Trim(path.Clean(strings.TrimSpace(b)), "/")
 	if na == "" || na == "." || nb == "" || nb == "." {
 		return false
+	}
+	if caseInsensitive {
+		na = strings.ToLower(na)
+		nb = strings.ToLower(nb)
 	}
 	return na == nb || strings.HasPrefix(na, nb+"/") || strings.HasPrefix(nb, na+"/")
 }
@@ -433,7 +516,8 @@ func selectiveRelPathsOverlap(a, b string) bool {
 // ValidateUniqueModelDestinationInSnapshot resolves modelID's owning
 // destination directory inside weightsDir and proves that no other distinct
 // catalog row in snap owns, shares, contains, or nests inside that directory
-// (checking both explicit storage paths and canonical per-model destinations).
+// (checking both explicit storage paths — always after resolving symlinks —
+// and canonical per-model destinations using accurate volume case-sensitivity).
 // Whenever snap is non-nil, snap MUST be Available and contain modelID exactly
 // once (count == 1); unavailable snapshots and missing or duplicate rows fail
 // closed so a model can never silently fall back to a canonical directory.
@@ -477,39 +561,50 @@ func ValidateUniqueModelDestinationInSnapshot(
 		return destDir, relSubdir, nil
 	}
 	cleanWeights := filepath.Clean(strings.TrimSpace(weightsDir))
+	caseInsensitive := selectiveVolumeCaseInsensitiveFn(cleanWeights)
+	targetPhysRel, targetInside, _ := physicalRelPathUnderRoot(cleanWeights, destDir, caseInsensitive)
+	if !targetInside || targetPhysRel == "" {
+		targetPhysRel = relSubdir
+	}
 	for _, other := range snap.Models {
 		otherID := strings.TrimSpace(other.ID)
 		if otherID == "" || otherID == id {
 			continue
 		}
 		if otherCanon, canonErr := CanonicalSelectiveDownloadModelSubdir(otherID); canonErr == nil {
-			if selectiveRelPathsOverlap(relSubdir, otherCanon) {
+			if selectiveRelPathsOverlap(targetPhysRel, otherCanon, caseInsensitive) {
 				return "", "", fmt.Errorf("%w: destination directory collides with canonical directory of model %q", ErrInvalidSelectedDownloadFiles, otherID)
+			}
+			otherCanonAbs := filepath.Join(cleanWeights, filepath.FromSlash(otherCanon))
+			if otherCanonPhys, inside, _ := physicalRelPathUnderRoot(cleanWeights, otherCanonAbs, caseInsensitive); inside && otherCanonPhys != "" {
+				if selectiveRelPathsOverlap(targetPhysRel, otherCanonPhys, caseInsensitive) {
+					return "", "", fmt.Errorf("%w: destination directory collides with resolved canonical directory of model %q", ErrInvalidSelectedDownloadFiles, otherID)
+				}
 			}
 		}
 		if other.Storage == nil {
 			continue
 		}
 		if rawDir := strings.TrimSpace(other.Storage.Dir); rawDir != "" {
-			otherRel, inside, sameAsRoot := relativePathUnderWeights(cleanWeights, rawDir)
+			otherRel, inside, sameAsRoot := physicalRelPathUnderRoot(cleanWeights, rawDir, caseInsensitive)
 			if sameAsRoot && other.Storage.DedicatedDir {
 				return "", "", fmt.Errorf("%w: another catalog model %q claims entire weights directory", ErrInvalidSelectedDownloadFiles, otherID)
 			}
-			if inside && otherRel != "" && selectiveRelPathsOverlap(relSubdir, otherRel) {
+			if inside && otherRel != "" && selectiveRelPathsOverlap(targetPhysRel, otherRel, caseInsensitive) {
 				return "", "", fmt.Errorf("%w: destination directory collides with storage directory of model %q", ErrInvalidSelectedDownloadFiles, otherID)
 			}
 		}
 		if rawPrimary := strings.TrimSpace(other.Storage.PrimaryPath); rawPrimary != "" {
-			if otherFileRel, inside, _ := relativePathUnderWeights(cleanWeights, rawPrimary); inside && otherFileRel != "" {
-				if selectiveRelPathsOverlap(relSubdir, otherFileRel) {
+			if otherFileRel, inside, _ := physicalRelPathUnderRoot(cleanWeights, rawPrimary, caseInsensitive); inside && otherFileRel != "" {
+				if selectiveRelPathsOverlap(targetPhysRel, otherFileRel, caseInsensitive) {
 					return "", "", fmt.Errorf("%w: destination directory collides with primary storage path of model %q", ErrInvalidSelectedDownloadFiles, otherID)
 				}
 			}
 		}
 		for _, f := range other.Storage.Files {
 			if rawFile := strings.TrimSpace(f.Path); rawFile != "" {
-				if otherFileRel, inside, _ := relativePathUnderWeights(cleanWeights, rawFile); inside && otherFileRel != "" {
-					if selectiveRelPathsOverlap(relSubdir, otherFileRel) {
+				if otherFileRel, inside, _ := physicalRelPathUnderRoot(cleanWeights, rawFile, caseInsensitive); inside && otherFileRel != "" {
+					if selectiveRelPathsOverlap(targetPhysRel, otherFileRel, caseInsensitive) {
 						return "", "", fmt.Errorf("%w: destination directory collides with storage file of model %q", ErrInvalidSelectedDownloadFiles, otherID)
 					}
 				}
@@ -781,12 +876,20 @@ func allowedSelectiveStagePrefixes(
 	if snap == nil {
 		return prefixes
 	}
-	// Exclude any prefix claimed by any other distinct catalog row.
-	foreignLower := make(map[string]struct{}, len(snap.Models)*4)
+	// Exclude any prefix claimed by any other distinct catalog row using the
+	// weights volume's actual case-sensitivity semantics.
+	caseInsensitive := selectiveVolumeCaseInsensitiveFn(cleanWeights)
+	normKey := func(p string) string {
+		if caseInsensitive {
+			return strings.ToLower(p)
+		}
+		return p
+	}
+	foreignClaims := make(map[string]struct{}, len(snap.Models)*4)
 	addForeign := func(p string) {
 		p = strings.Trim(path.Clean(strings.TrimSpace(p)), "/")
 		if p != "" && p != "." && p != ".." && !strings.HasPrefix(p, "../") {
-			foreignLower[strings.ToLower(p)] = struct{}{}
+			foreignClaims[normKey(p)] = struct{}{}
 		}
 	}
 	id := strings.TrimSpace(modelID)
@@ -800,7 +903,7 @@ func allowedSelectiveStagePrefixes(
 			addForeign(otherCanon)
 		}
 		if other.Storage != nil && strings.TrimSpace(other.Storage.Dir) != "" {
-			if otherRel, inside, _ := relativePathUnderWeights(cleanWeights, other.Storage.Dir); inside && otherRel != "" {
+			if otherRel, inside, _ := physicalRelPathUnderRoot(cleanWeights, other.Storage.Dir, caseInsensitive); inside && otherRel != "" {
 				addForeign(otherRel)
 			}
 		}
@@ -813,7 +916,7 @@ func allowedSelectiveStagePrefixes(
 		}
 	}
 	for p := range prefixes {
-		if _, claimedByOther := foreignLower[strings.ToLower(p)]; claimedByOther {
+		if _, claimedByOther := foreignClaims[normKey(p)]; claimedByOther {
 			delete(prefixes, p)
 		}
 	}
@@ -858,7 +961,8 @@ func PrepareStagedSelectedDownloadFilesForModelWithSnapshot(
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(pinnedDestDir) != "" && !sameResolvedModelDir(weightsDir, destDir, pinnedDestDir) {
+	caseInsensitive := selectiveVolumeCaseInsensitiveFn(filepath.Clean(strings.TrimSpace(weightsDir)))
+	if strings.TrimSpace(pinnedDestDir) != "" && !samePhysicalPath(destDir, pinnedDestDir, caseInsensitive) {
 		return nil, fmt.Errorf("%w: model destination changed from pinned preflight directory", ErrInvalidSelectedDownloadFiles)
 	}
 	if err := ValidateSelectedDownloadTargetsInDir(destDir, validSelected); err != nil {
