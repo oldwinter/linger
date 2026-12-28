@@ -507,7 +507,12 @@ export function McpToolsBaselineReviewSection({
   function syncNoticesForComputer(
     computerId: string,
     latest: LocalMcpToolsBaselinesView | undefined,
-    options?: { readonly clearRetryable?: boolean },
+    options?: {
+      readonly clearRetryableFor?: {
+        readonly pendingDigest: string;
+        readonly serverKey: string;
+      };
+    },
   ) {
     const prefix = `${computerId}:`;
     const activePendingDigestByKey = new Map(
@@ -516,6 +521,7 @@ export function McpToolsBaselineReviewSection({
         item.pending_digest,
       ]),
     );
+    const clearTarget = options?.clearRetryableFor;
     setNoticeByKey((prev) => {
       let changed = false;
       const next: Record<string, ServerNotice> = {};
@@ -526,10 +532,17 @@ export function McpToolsBaselineReviewSection({
         }
         const serverKey = key.slice(prefix.length);
         const liveDigest = activePendingDigestByKey.get(serverKey);
+        const matchesExplicitRetryTarget = Boolean(
+          clearTarget &&
+          value.retryable &&
+          clearTarget.serverKey === serverKey &&
+          clearTarget.pendingDigest === value.pendingDigest,
+        );
         // Prune notices whose server disappeared or moved to a different
-        // pending_digest, plus retryable notices on explicit refresh.
+        // pending_digest, or whose exact row Retry button was clicked.
+        // Never wipe an unchanged sibling server's valid notice on auto-refresh.
         if (
-          (options?.clearRetryable && value.retryable) ||
+          matchesExplicitRetryTarget ||
           !liveDigest ||
           liveDigest !== value.pendingDigest
         ) {
@@ -554,7 +567,15 @@ export function McpToolsBaselineReviewSection({
     }));
   }
 
-  async function refetchComputerBaselines(computerId: string): Promise<{
+  async function refetchComputerBaselines(
+    computerId: string,
+    options?: {
+      readonly clearRetryableFor?: {
+        readonly pendingDigest: string;
+        readonly serverKey: string;
+      };
+    },
+  ): Promise<{
     readonly data?: LocalMcpToolsBaselinesView;
     readonly ok: boolean;
   }> {
@@ -564,24 +585,31 @@ export function McpToolsBaselineReviewSection({
         queryKey: localMcpToolsBaselinesQueryKey(tenantId, computerId),
       });
       if (mountedRef.current) {
-        syncNoticesForComputer(computerId, undefined, { clearRetryable: true });
+        syncNoticesForComputer(computerId, undefined, options);
       }
       return { data: undefined, ok: true };
     }
     const result = await targetQuery.refetch();
     if (result.status === "success") {
       if (mountedRef.current) {
-        syncNoticesForComputer(computerId, result.data, {
-          clearRetryable: true,
-        });
+        syncNoticesForComputer(computerId, result.data, options);
       }
       return { data: result.data, ok: true };
     }
     return { ok: false };
   }
 
-  function handleRetryRefresh(computerId: string) {
-    void refetchComputerBaselines(computerId);
+  function handleRetryRefresh(
+    computerId: string,
+    retryTarget?: {
+      readonly pendingDigest: string;
+      readonly serverKey: string;
+    },
+  ) {
+    void refetchComputerBaselines(
+      computerId,
+      retryTarget ? { clearRetryableFor: retryTarget } : undefined,
+    );
   }
 
   async function handleDigestMismatch(
@@ -1334,7 +1362,10 @@ export function McpToolsBaselineReviewSection({
                           data-testid={`mcp-baseline-retry-${item.server_id}`}
                           disabled={displayedQuery?.isFetching}
                           onClick={() =>
-                            handleRetryRefresh(displayedComputerId)
+                            handleRetryRefresh(displayedComputerId, {
+                              pendingDigest: item.pending_digest,
+                              serverKey: item.server_key,
+                            })
                           }
                           size="compact"
                           tone="secondary"

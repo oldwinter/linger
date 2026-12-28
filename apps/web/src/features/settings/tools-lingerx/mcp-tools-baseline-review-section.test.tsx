@@ -1697,4 +1697,141 @@ describe("McpToolsBaselineReviewSection", () => {
     ).toBeVisible();
     expect(screen.queryByTestId("mcp-baseline-notice-github")).toBeNull();
   });
+
+  it("preserves an unchanged sibling server unknown notice and Retry button across background refresh and another server approval", async () => {
+    const runtime = createTestTeamHubRuntime();
+    registerComputers(runtime);
+    const serverKey2 = `mcp:${"2".repeat(64)}`;
+    let server2Approved = false;
+
+    const makeServer1 = () => ({
+      server_key: SERVER_KEY,
+      server_id: "github",
+      display_name: "GitHub",
+      transport: "streamable_http",
+      endpoint_fingerprint: DIGEST_A,
+      baseline_digest: DIGEST_A,
+      pending_digest: DIGEST_A,
+      reason: "baseline_drift",
+      rejected: false,
+      observed_at: "2026-12-28T06:00:00Z",
+      diff: {
+        added: [
+          {
+            name: "run_shell",
+            risk_level: "high",
+            risk_reasons: ["exec_shell"],
+          },
+        ],
+        high_risk_count: 1,
+        exempt_claim_count: 0,
+      },
+    });
+    const makeServer2 = () => ({
+      server_key: serverKey2,
+      server_id: "linear",
+      display_name: "Linear",
+      transport: "streamable_http",
+      endpoint_fingerprint: DIGEST_B,
+      baseline_digest: DIGEST_B,
+      pending_digest: DIGEST_B,
+      reason: "baseline_drift",
+      rejected: false,
+      observed_at: "2026-12-28T06:01:00Z",
+      diff: {
+        added: [
+          {
+            name: "delete_issue",
+            risk_level: "high",
+            risk_reasons: ["destructive_hint"],
+          },
+        ],
+        high_risk_count: 1,
+        exempt_claim_count: 0,
+      },
+    });
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+      () => ({
+        computer_id: "comp_local_1",
+        online: true,
+        fail_closed: false,
+        approved: [],
+        pending: server2Approved
+          ? [makeServer1()]
+          : [makeServer1(), makeServer2()],
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve",
+      ({ body }) => {
+        const req = (body ?? {}) as {
+          expected_digest?: string;
+          server_key?: string;
+        };
+        const isSecond = req.server_key === serverKey2;
+        return {
+          ...makeConfirmationResponse(req.expected_digest ?? DIGEST_A),
+          decision_id: isSecond ? "dec_mcp_2" : "dec_mcp_1",
+          message_id: isSecond ? "msg_mcp_2" : "msg_mcp_1",
+          server_key: req.server_key ?? SERVER_KEY,
+        };
+      },
+    );
+    runtime.server.on("POST", "/v0/decisions/{decisionId}", ({ params }) => {
+      if (params.decisionId === "dec_mcp_2") {
+        server2Approved = true;
+        return makeDecisionMessage("succeeded");
+      }
+      return makeDecisionMessage("unknown");
+    });
+
+    const { queryClient } = renderSection(runtime);
+    expect(
+      await screen.findByTestId("mcp-baseline-pending-github"),
+    ).toBeVisible();
+    expect(screen.getByTestId("mcp-baseline-pending-linear")).toBeVisible();
+
+    // 1. Server 1 enters "unknown" -> notice + Retry button appear on Server 1.
+    fireEvent.click(screen.getByTestId("mcp-baseline-approve-github"));
+    expect(
+      await screen.findByTestId("mcp-baseline-confirm-panel"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and trust" }));
+    expect(
+      await screen.findByTestId("mcp-baseline-notice-github"),
+    ).toHaveTextContent(/final result could not be confirmed yet/i);
+    expect(screen.getByTestId("mcp-baseline-retry-github")).toBeVisible();
+
+    // 2. Background refresh with Server 1 unchanged preserves Server 1's notice + Retry button.
+    await queryClient.refetchQueries();
+    expect(screen.getByTestId("mcp-baseline-notice-github")).toBeVisible();
+    expect(screen.getByTestId("mcp-baseline-retry-github")).toBeVisible();
+
+    // 3. Approving Server 2 on the SAME computer succeeds & triggers auto-refresh ->
+    //    Server 2 clears while Server 1's valid unknown notice + Retry button REMAIN visible!
+    fireEvent.click(screen.getByTestId("mcp-baseline-approve-linear"));
+    expect(
+      await screen.findByTestId("mcp-baseline-confirm-panel"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and trust" }));
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("mcp-baseline-pending-linear")).toBeNull(),
+    );
+    expect(screen.getByTestId("mcp-baseline-pending-github")).toBeVisible();
+    expect(screen.getByTestId("mcp-baseline-notice-github")).toHaveTextContent(
+      /final result could not be confirmed yet/i,
+    );
+    expect(screen.getByTestId("mcp-baseline-retry-github")).toBeVisible();
+
+    // 4. Explicitly clicking Server 1's own Retry button clears Server 1's retryable notice cleanly.
+    fireEvent.click(screen.getByTestId("mcp-baseline-retry-github"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("mcp-baseline-notice-github")).toBeNull(),
+    );
+  });
 });

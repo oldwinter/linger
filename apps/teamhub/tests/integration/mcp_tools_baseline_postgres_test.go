@@ -672,14 +672,14 @@ WHERE l.locktype = 'advisory'
   AND ((l.classid::bigint << 32) | (l.objid::bigint & x'ffffffff'::bigint)) = hashtextextended($1, 0)`,
 				lockKey,
 			).Scan(&waiters); err != nil {
-				t.Fatalf("query pg_locks waiter for %s: %v", lockKey, err)
+				t.Fatalf("could not query advisory lock waiters for %s (%v)", lockKey, err)
 			}
 			if waiters > 0 {
 				return
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
-		t.Fatalf("timed out waiting for pg_locks advisory waiter on %s", lockKey)
+		t.Fatalf("timed out waiting for an advisory lock waiter on %s", lockKey)
 	}
 
 	// Conn 2: locks room_z and archives it inside an uncommitted transaction so
