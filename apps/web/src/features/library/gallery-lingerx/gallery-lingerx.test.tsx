@@ -4654,7 +4654,7 @@ describe("LibraryGalleryView", () => {
   // R19 Plan A-2 Final Closure Regression Tests (#6535280939: P2-1..P2-4, P3-1)
   // ---------------------------------------------------------------------------
 
-  it("[R19 P2-1] completes single-hop resolved-scope invalidation when cold /v0/me hydration lands DURING await cancelQueries() across Hide, Restore, Clear, and Restore All in StrictMode", async () => {
+  it("[R19 P2-1 / R20 P3-2] completes single-hop resolved-scope cancellation and invalidation while keeping mutation pending when cold /v0/me hydration lands DURING await cancelQueries() across Hide, Restore, Clear, and Restore All in StrictMode", async () => {
     for (const action of ["hide", "restore", "clear", "restore-all"] as const) {
       const runtime = createTestTeamHubRuntime();
       const isHiddenView = action === "restore" || action === "restore-all";
@@ -4666,6 +4666,7 @@ describe("LibraryGalleryView", () => {
       let resolveIdentityMe: (() => void) | undefined;
       let resolvedPhaseGets = 0;
       let hydrated = false;
+      const pendingResolvedGetResolvers: Array<() => void> = [];
 
       runtime.server
         .on("GET", "/v0/me", async () => {
@@ -4682,22 +4683,34 @@ describe("LibraryGalleryView", () => {
             actors: [],
           };
         })
-        .on("GET", "/v0/tenants/{tenantId}/library/gallery", ({ query }) => {
-          if (hydrated) resolvedPhaseGets += 1;
-          const hiddenOnly = query.get("hidden_only") === "true";
-          const visible = items.filter((item) =>
-            hiddenOnly
-              ? hidden.has(item.document_version_id)
-              : !hidden.has(item.document_version_id),
-          );
-          return {
-            hidden_count: hidden.size,
-            items: visible,
-            page: { has_more: false },
-            rooms: [],
-            total_count: visible.length,
-          };
-        })
+        .on(
+          "GET",
+          "/v0/tenants/{tenantId}/library/gallery",
+          async ({ query }) => {
+            if (hydrated) {
+              resolvedPhaseGets += 1;
+              // Hold resolved-phase GETs so the test discriminatively proves
+              // the single-hop bridge cancels, invalidates, and holds the
+              // mutation pending BEFORE any resolved GET is released.
+              await new Promise<void>((resolve) => {
+                pendingResolvedGetResolvers.push(resolve);
+              });
+            }
+            const hiddenOnly = query.get("hidden_only") === "true";
+            const visible = items.filter((item) =>
+              hiddenOnly
+                ? hidden.has(item.document_version_id)
+                : !hidden.has(item.document_version_id),
+            );
+            return {
+              hidden_count: hidden.size,
+              items: visible,
+              page: { has_more: false },
+              rooms: [],
+              total_count: visible.length,
+            };
+          },
+        )
         .on(
           "DELETE",
           "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
@@ -4738,9 +4751,24 @@ describe("LibraryGalleryView", () => {
         },
       });
       const origCancelQueries = queryClient.cancelQueries.bind(queryClient);
+      const origInvalidateQueries =
+        queryClient.invalidateQueries.bind(queryClient);
       let cancelTriggeredHydration = false;
+      let resolvedCancelCalls = 0;
+      let resolvedInvalidateCalls = 0;
+
       vi.spyOn(queryClient, "cancelQueries").mockImplementation(
         async (...args) => {
+          const key = (args[0] as { readonly queryKey?: readonly unknown[] })
+            ?.queryKey;
+          if (
+            Array.isArray(key) &&
+            key.some(
+              (part) => typeof part === "string" && part.includes('"resolved"'),
+            )
+          ) {
+            resolvedCancelCalls += 1;
+          }
           const res = await origCancelQueries(...args);
           if (!cancelTriggeredHydration && resolveIdentityMe) {
             cancelTriggeredHydration = true;
@@ -4753,6 +4781,21 @@ describe("LibraryGalleryView", () => {
             );
           }
           return res;
+        },
+      );
+      vi.spyOn(queryClient, "invalidateQueries").mockImplementation(
+        async (...args) => {
+          const key = (args[0] as { readonly queryKey?: readonly unknown[] })
+            ?.queryKey;
+          if (
+            Array.isArray(key) &&
+            key.some(
+              (part) => typeof part === "string" && part.includes('"resolved"'),
+            )
+          ) {
+            resolvedInvalidateCalls += 1;
+          }
+          return origInvalidateQueries(...args);
         },
       );
 
@@ -4806,8 +4849,21 @@ describe("LibraryGalleryView", () => {
         fireEvent.click(screen.getByTestId("gallery-restore-all-button"));
       }
 
+      // Discriminative pre-release proof: broken R18 had resolvedCancelCalls=0,
+      // resolvedInvalidateCalls=0, and settled early with isMutating()=0!
       await waitFor(() => {
         expect(cancelTriggeredHydration).toBe(true);
+        expect(resolvedCancelCalls).toBeGreaterThanOrEqual(1);
+        expect(resolvedInvalidateCalls).toBeGreaterThanOrEqual(1);
+        expect(pendingResolvedGetResolvers.length).toBeGreaterThanOrEqual(1);
+        expect(queryClient.isMutating()).toBe(1);
+      });
+
+      // Now release all held resolved GETs and verify exact final settled state.
+      while (pendingResolvedGetResolvers.length > 0) {
+        pendingResolvedGetResolvers.shift()?.();
+      }
+      await waitFor(() => {
         expect(resolvedPhaseGets).toBeGreaterThanOrEqual(1);
         expect(queryClient.isMutating()).toBe(0);
       });
@@ -5463,5 +5519,399 @@ describe("LibraryGalleryView", () => {
 
     view.unmount();
     expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
+  });
+
+  // ---------------------------------------------------------------------------
+  // R20 Plan A-2 Final Closure Regression Tests (#6535595920: P2-1, P2-2, P3-1)
+  // ---------------------------------------------------------------------------
+
+  it("[R20 P2-1] dismisses visible Undo toast immediately on same-scope 1st and 2nd Clear across succeeding and failing held GETs (4/4) in StrictMode", async () => {
+    for (const refreshFails of [false, true] as const) {
+      const runtime = createTestTeamHubRuntime();
+      const items = [
+        makeGalleryItem(1, { filename: `r20-clear-${refreshFails}-1.png` }),
+        makeGalleryItem(2, { filename: `r20-clear-${refreshFails}-2.png` }),
+      ];
+      const hidden = new Set<string>();
+      let holdNextVisibleGet = false;
+      const heldGetResolvers: Array<() => void> = [];
+
+      runtime.server
+        .on(
+          "GET",
+          "/v0/tenants/{tenantId}/library/gallery",
+          async ({ query }) => {
+            const hiddenOnly = query.get("hidden_only") === "true";
+            if (!hiddenOnly && holdNextVisibleGet) {
+              holdNextVisibleGet = false;
+              await new Promise<void>((resolve) => {
+                heldGetResolvers.push(resolve);
+              });
+              if (refreshFails) {
+                return teamHubErrorResponse(
+                  503,
+                  "UNAVAILABLE",
+                  "Post-Clear refresh 503",
+                );
+              }
+            }
+            const visible = items.filter((item) =>
+              hiddenOnly
+                ? hidden.has(item.document_version_id)
+                : !hidden.has(item.document_version_id),
+            );
+            return {
+              hidden_count: hidden.size,
+              items: visible,
+              page: { has_more: false },
+              rooms: [],
+              total_count: visible.length,
+            };
+          },
+        )
+        .on(
+          "DELETE",
+          "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+          ({ params }) => {
+            hidden.add(params.documentVersionId!);
+            return undefined;
+          },
+        )
+        .on("POST", "/v0/tenants/{tenantId}/library/gallery/clear", () => {
+          hidden.add("ver-1");
+          hidden.add("ver-2");
+          holdNextVisibleGet = true;
+          return { hidden_count: 2 };
+        })
+        .on(
+          "POST",
+          "/v0/tenants/{tenantId}/library/gallery/restore-all",
+          () => {
+            hidden.clear();
+            return { restored_count: 2 };
+          },
+        );
+
+      const { queryClient, view } = renderGalleryInStrictMode(runtime);
+      expect(await screen.findAllByTestId("gallery-card")).toHaveLength(2);
+
+      // Run BOTH 1st Clear and 2nd Clear (after Restore All) while post-Clear GET is held!
+      for (const round of [1, 2] as const) {
+        const card1 = screen
+          .getAllByTestId("gallery-card")
+          .find(
+            (el) => el.getAttribute("data-gallery-version-id") === "ver-1",
+          )!;
+        fireEvent.click(within(card1).getByTestId("gallery-card-hide"));
+        await screen.findByRole("button", { name: "Undo" });
+        expect(
+          getToastsSnapshot().filter((toast) => toast.action?.label === "Undo"),
+        ).toHaveLength(1);
+
+        heldGetResolvers.length = 0;
+        fireEvent.click(screen.getByTestId("gallery-clear-button"));
+        const dialog = await screen.findByRole("dialog");
+        fireEvent.click(
+          within(dialog).getByRole("button", { name: /Clear gallery/i }),
+        );
+        await waitFor(() => expect(heldGetResolvers).toHaveLength(1));
+
+        // Undo toast MUST already be dismissed while the post-Clear GET is STILL held!
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(
+          getToastsSnapshot().filter((toast) => toast.action?.label === "Undo"),
+        ).toHaveLength(0);
+
+        heldGetResolvers.shift()?.();
+        await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+
+        if (round === 1) {
+          clearToasts();
+          fireEvent.click(screen.getByTestId("gallery-hidden-toggle"));
+          expect(
+            await screen.findByTestId("gallery-hidden-banner"),
+          ).toBeVisible();
+          expect(await screen.findAllByTestId("gallery-card")).toHaveLength(2);
+          fireEvent.click(screen.getByTestId("gallery-restore-all-button"));
+          await waitFor(() => {
+            expect(
+              screen.queryByTestId("gallery-hidden-banner"),
+            ).not.toBeInTheDocument();
+            expect(screen.getAllByTestId("gallery-card")).toHaveLength(2);
+          });
+          clearToasts();
+        }
+      }
+
+      view.unmount();
+      clearToasts();
+      expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
+    }
+  });
+
+  it("[R20 P2-2] prevents cross-scope GET ?q=artwork-1 across overlapping URL publication, chat Back-after-switch, and tenant-keyed remount while preserving same-account Back navigation in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let currentAccount: "A" | "B" = "A";
+    const accountBQueries: string[] = [];
+    const tenantBQueries: string[] = [];
+    const items = [
+      makeGalleryItem(1, { filename: "artwork-1.png", room_id: "room-studio" }),
+      makeGalleryItem(2, {
+        filename: "landscape-2.png",
+        room_id: "room-studio",
+      }),
+    ];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/gallery",
+      ({ params, query }) => {
+        const q = query.get("q") ?? "";
+        if (currentAccount === "B" && params.tenantId === "tenant-northstar") {
+          accountBQueries.push(q);
+        }
+        if (params.tenantId === "tenant-other") {
+          tenantBQueries.push(q);
+        }
+        const filtered = q
+          ? items.filter((item) => item.filename.includes(q))
+          : items;
+        return {
+          hidden_count: 0,
+          items: filtered,
+          page: { has_more: false },
+          rooms: [],
+          total_count: filtered.length,
+        };
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "alice@example.test",
+          id: "account-alice",
+        },
+        actors: [],
+      },
+    );
+
+    let setHostTenant!: (next: string) => void;
+    function KeyedTenantHost() {
+      const [activeTenant, setTenant] = useState("tenant-northstar");
+      setHostTenant = setTenant;
+      return <LibraryGalleryView key={activeTenant} tenantId={activeTenant} />;
+    }
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <KeyedTenantHost />,
+          path: "/t/:tenantId/library",
+        },
+        {
+          element: <div data-testid="room-chat-target">Room chat target</div>,
+          path: "/t/:tenantId/rooms/:roomId/chat",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library?tab=gallery"] },
+    );
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(2);
+
+    // Positive control: Account A searches "artwork-1" -> jumps to chat -> Back while STILL Account A restores "artwork-1"!
+    fireEvent.change(screen.getByTestId("gallery-search-input"), {
+      target: { value: "artwork-1" },
+    });
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?tab=gallery&q=artwork-1");
+      expect(screen.getAllByTestId("gallery-card")).toHaveLength(1);
+    });
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-studio/chat");
+    });
+    expect(await screen.findByTestId("room-chat-target")).toBeVisible();
+
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("gallery-search-input")).toHaveValue(
+        "artwork-1",
+      );
+      expect(screen.getAllByTestId("gallery-card")).toHaveLength(1);
+    });
+
+    // Path (b): Account A searches -> navigates to chat -> switches to Account B -> clicks Back -> ZERO GET ?q=artwork-1 under Account B!
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-studio/chat");
+    });
+    expect(await screen.findByTestId("room-chat-target")).toBeVisible();
+
+    currentAccount = "B";
+    act(() => {
+      queryClient.setQueryData(
+        teamHubIdentityQueryOptions(runtime.client).queryKey,
+        {
+          account: {
+            created_at: "2026-12-25T00:00:00Z",
+            email: "bob@example.test",
+            id: "account-bob",
+          },
+          actors: [],
+        },
+      );
+      queryClient.setQueryData(teamHubSessionQueryKey, {
+        account_id: "account-bob",
+        id: "session-bob",
+      });
+    });
+
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?tab=gallery");
+      expect(screen.getAllByTestId("gallery-card")).toHaveLength(2);
+    });
+    expect(accountBQueries).not.toContain("artwork-1");
+    expect(accountBQueries.every((q) => q === "")).toBe(true);
+
+    // Path (c) + Path (a): Account B publishes ?q=artwork-1 and immediately remounts under tenant-other (keyed remount, even overlapping publication!) -> ZERO GET ?q=artwork-1 under tenant-other!
+    fireEvent.change(screen.getByTestId("gallery-search-input"), {
+      target: { value: "artwork-1" },
+    });
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?tab=gallery&q=artwork-1");
+    });
+    act(() => {
+      setHostTenant("tenant-other");
+    });
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?tab=gallery");
+      expect(screen.getAllByTestId("gallery-card")).toHaveLength(2);
+    });
+    expect(tenantBQueries).not.toContain("artwork-1");
+    expect(tenantBQueries.every((q) => q === "")).toBe(true);
+
+    view.unmount();
+    expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
+  });
+
+  it("[R20 P3-1] cancels pending 200ms search debounce and never resurrects abandoned artwork-2 draft after origin/room navigation and Back with unchanged q in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const submittedQueries: string[] = [];
+    const items = [
+      makeGalleryItem(1, {
+        filename: "artwork-1.png",
+        origin: "generated",
+        room_id: "room-studio",
+        room_name: "Shared Studio",
+      }),
+      makeGalleryItem(2, {
+        filename: "artwork-2.png",
+        origin: "uploaded",
+        room_id: "room-posters",
+        room_name: "Poster Lab",
+      }),
+    ];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/gallery",
+      ({ query }) => {
+        const q = query.get("q") ?? "";
+        if (q) submittedQueries.push(q);
+        const origin = query.get("origin") ?? "generated";
+        const roomId = query.get("room_id") ?? "";
+        const filtered = items.filter(
+          (item) =>
+            (origin === "all" || item.origin === origin) &&
+            (!roomId || item.room_id === roomId) &&
+            (!q || item.filename.includes(q)),
+        );
+        return {
+          hidden_count: 0,
+          items: filtered,
+          page: { has_more: false },
+          rooms: [
+            { id: "room-studio", image_count: 1, name: "Shared Studio" },
+            { id: "room-posters", image_count: 1, name: "Poster Lab" },
+          ],
+          total_count: filtered.length,
+        };
+      },
+    );
+
+    const { router, view } = renderGalleryInStrictMode(
+      runtime,
+      "/t/tenant-northstar/library?tab=gallery",
+    );
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(1);
+
+    // 1) Type abandoned draft "artwork-2", navigate via origin change (unchanged q="") then click Back -> draft MUST NOT resurrect!
+    fireEvent.change(screen.getByTestId("gallery-search-input"), {
+      target: { value: "artwork-2" },
+    });
+    expect(screen.getByTestId("gallery-search-input")).toHaveValue("artwork-2");
+
+    await act(async () => {
+      await router.navigate(
+        "/t/tenant-northstar/library?tab=gallery&origin=all",
+      );
+    });
+    expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
+
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
+    expect(router.state.location.search).toBe("?tab=gallery");
+    expect(submittedQueries).not.toContain("artwork-2");
+
+    // 2) Type abandoned draft "artwork-2", navigate via room change (unchanged q="") then click Back -> draft MUST NOT resurrect!
+    fireEvent.change(screen.getByTestId("gallery-search-input"), {
+      target: { value: "artwork-2" },
+    });
+    expect(screen.getByTestId("gallery-search-input")).toHaveValue("artwork-2");
+
+    await act(async () => {
+      await router.navigate(
+        "/t/tenant-northstar/library?tab=gallery&room=room-posters",
+      );
+    });
+    expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
+
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
+    expect(router.state.location.search).toBe("?tab=gallery");
+    expect(submittedQueries).not.toContain("artwork-2");
+
+    view.unmount();
   });
 });

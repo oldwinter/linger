@@ -1245,13 +1245,13 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     const gens = getOrCreateScopeGenerations(queryClient, targetScopeKey);
     gens.mutationGeneration += 1;
     if (options?.isClear) {
-      // Strictly isolate Undo token invalidation & Clear toast dismissal to
-      // the originating scope — NEVER wipe a newly resolved account's Undo
-      // toast when an obsolete unresolved Clear settles across hydration.
-      invalidateGalleryUndoTokensForScope(queryClient, context.originScopeKey);
+      // Advance same-scope clearEpoch BEFORE notifying scope listeners so
+      // visible Undo toasts dismiss immediately; NEVER bump clearEpoch or
+      // invalidate Undo tokens on a different hydrated target scope.
       if (targetScopeKey === context.originScopeKey) {
         gens.clearEpoch += 1;
       }
+      invalidateGalleryUndoTokensForScope(queryClient, context.originScopeKey);
     }
     const effectiveTenantKey = libraryGalleryTenantQueryKey(
       context.targetTenantId,

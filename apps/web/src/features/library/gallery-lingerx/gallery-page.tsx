@@ -18,7 +18,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { useNavigate, useSearchParams } from "react-router";
+import { useLocation, useNavigate, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -91,6 +91,67 @@ function getObjectIdentity(value: object): number {
 const ALL_ROOMS_VALUE = "__all__";
 const UNDO_TOAST_DURATION_MS = 5_000;
 const SEARCH_DEBOUNCE_MS = 200;
+const GALLERY_SEARCH_OWNER_STATE_KEY = "gallerySearchOwner";
+const MAX_CLAIMED_URL_SEARCH_OWNERS = 200;
+
+interface GallerySearchOwner {
+  readonly authScopeKey: string;
+  readonly query: string;
+  readonly tenantId: string;
+}
+
+// WeakMap keyed by QueryClient -> Map<entryKey, GallerySearchOwner> so direct
+// external URLs lacking location.state still retain cross-mount ownership across
+// unmount/remount and Back navigation, and GC cleanly with QueryClient.
+const claimedUrlSearchOwners = new WeakMap<
+  ReturnType<typeof useQueryClient>,
+  Map<string, GallerySearchOwner>
+>();
+
+function getClaimedUrlSearchOwnerMap(
+  queryClient: ReturnType<typeof useQueryClient>,
+): Map<string, GallerySearchOwner> {
+  let map = claimedUrlSearchOwners.get(queryClient);
+  if (!map) {
+    map = new Map<string, GallerySearchOwner>();
+    claimedUrlSearchOwners.set(queryClient, map);
+  }
+  return map;
+}
+
+function readLocationSearchOwner(state: unknown): GallerySearchOwner | null {
+  if (!state || typeof state !== "object") return null;
+  const candidate = (state as Record<string, unknown>)[
+    GALLERY_SEARCH_OWNER_STATE_KEY
+  ];
+  if (!candidate || typeof candidate !== "object") return null;
+  const { authScopeKey, query, tenantId } =
+    candidate as Partial<GallerySearchOwner>;
+  if (
+    typeof authScopeKey !== "string" ||
+    typeof query !== "string" ||
+    typeof tenantId !== "string"
+  ) {
+    return null;
+  }
+  return { authScopeKey, query, tenantId };
+}
+
+function withLocationSearchOwner(
+  currentState: unknown,
+  owner: GallerySearchOwner | null,
+): Record<string, unknown> | undefined {
+  const base =
+    currentState && typeof currentState === "object"
+      ? { ...(currentState as Record<string, unknown>) }
+      : {};
+  if (owner) {
+    base[GALLERY_SEARCH_OWNER_STATE_KEY] = owner;
+    return base;
+  }
+  delete base[GALLERY_SEARCH_OWNER_STATE_KEY];
+  return Object.keys(base).length > 0 ? base : undefined;
+}
 
 export function LibraryGalleryView({
   tenantId,
@@ -98,6 +159,7 @@ export function LibraryGalleryView({
   readonly tenantId: string;
 }) {
   const t = useT();
+  const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { client } = useTeamHubRuntime();
@@ -128,74 +190,62 @@ export function LibraryGalleryView({
     [searchParams],
   );
   const { hiddenOnly, origin, query: urlQuery, roomId } = urlState;
+  const navigationIdentity = `${location.key}|${location.pathname}|${location.search}`;
+  const searchOwnershipEntryKey = `${location.key}|${location.pathname}${location.search}`;
 
-  // Synchronously mask any committed URL `q` owned by a previous account/tenant
-  // scope BEFORE constructing gallery filters so zero cross-scope `GET ?q=<old>`
-  // fires on the first render after a resolved account or tenant switch.
-  const [searchScopeOwner, setSearchScopeOwner] = useState<{
-    readonly authScopeKey: string;
-    readonly clientId: number;
-    readonly maskedQuery: string | null;
-    readonly queryClientId: number;
-    readonly sessionKey: string;
-    readonly tenantId: string;
-  }>(() => ({
-    authScopeKey,
-    clientId,
-    maskedQuery: null,
-    queryClientId,
-    sessionKey,
-    tenantId,
-  }));
-  const isFirstHydrationFromOwner =
-    searchScopeOwner.tenantId === tenantId &&
-    searchScopeOwner.clientId === clientId &&
-    searchScopeOwner.queryClientId === queryClientId &&
-    isDirectUnresolvedToFirstResolvedScope(
-      queryClient,
-      tenantId,
-      searchScopeOwner.authScopeKey,
-    );
-  const nextScopeOwnerMaskedQuery =
-    searchScopeOwner.sessionKey === sessionKey || isFirstHydrationFromOwner
-      ? searchScopeOwner.maskedQuery !== null &&
-        urlQuery === searchScopeOwner.maskedQuery
-        ? searchScopeOwner.maskedQuery
-        : null
-      : urlQuery || null;
-  if (
-    searchScopeOwner.sessionKey !== sessionKey ||
-    searchScopeOwner.maskedQuery !== nextScopeOwnerMaskedQuery
-  ) {
-    setSearchScopeOwner({
-      authScopeKey,
-      clientId,
-      maskedQuery: nextScopeOwnerMaskedQuery,
-      queryClientId,
-      sessionKey,
-      tenantId,
-    });
+  // Persistent cross-mount URL search ownership (location.state primary +
+  // QueryClient-scoped WeakMap fallback) synchronously masks any `q` owned by
+  // another account or tenant BEFORE building gallery filters — zero cross-scope
+  // `GET ?q=` even across overlapping nav commits, Back-after-switch, or remounts.
+  let isForeignUrlQuery = false;
+  if (urlQuery) {
+    const rawStateOwner = readLocationSearchOwner(location.state);
+    const stateOwner =
+      rawStateOwner !== null && rawStateOwner.query === urlQuery
+        ? rawStateOwner
+        : null;
+    const claimedMap = getClaimedUrlSearchOwnerMap(queryClient);
+    let owner = stateOwner ?? claimedMap.get(searchOwnershipEntryKey) ?? null;
+    if (owner === null) {
+      owner = {
+        authScopeKey,
+        query: urlQuery,
+        tenantId,
+      };
+      if (claimedMap.size >= MAX_CLAIMED_URL_SEARCH_OWNERS) {
+        const oldestKey = claimedMap.keys().next().value;
+        if (oldestKey !== undefined) claimedMap.delete(oldestKey);
+      }
+      claimedMap.set(searchOwnershipEntryKey, owner);
+    }
+    const isAllowedOwner =
+      owner.tenantId === tenantId &&
+      (owner.authScopeKey === authScopeKey ||
+        isDirectUnresolvedToFirstResolvedScope(
+          queryClient,
+          tenantId,
+          owner.authScopeKey,
+        ));
+    isForeignUrlQuery = !isAllowedOwner;
   }
-  const effectiveUrlQuery =
-    nextScopeOwnerMaskedQuery !== null && urlQuery === nextScopeOwnerMaskedQuery
-      ? ""
-      : urlQuery;
+  const effectiveUrlQuery = isForeignUrlQuery ? "" : urlQuery;
 
   // Draft search input preserves typed text across cold unresolved -> first
-  // resolved hydration, and synchronously resets on any external URL change
-  // (e.g. Back/Reset) or genuine scope switch so abandoned drafts never resurrect.
+  // resolved hydration, and synchronously resets on ANY external navigation
+  // identity change (including origin/room Back with unchanged `q`) or genuine
+  // scope switch so abandoned drafts never resurrect or auto-submit.
   const [searchDraftState, setSearchDraftState] = useState<{
     readonly authScopeKey: string;
     readonly clientId: number;
     readonly queryClientId: number;
-    readonly syncedQuery: string;
+    readonly syncedNavigationIdentity: string;
     readonly tenantId: string;
     readonly value: string;
   }>(() => ({
     authScopeKey,
     clientId,
     queryClientId,
-    syncedQuery: effectiveUrlQuery,
+    syncedNavigationIdentity: navigationIdentity,
     tenantId,
     value: effectiveUrlQuery,
   }));
@@ -210,13 +260,14 @@ export function LibraryGalleryView({
         searchDraftState.authScopeKey,
       ));
   const isDraftStale =
-    !isSameDraftScope || searchDraftState.syncedQuery !== effectiveUrlQuery;
+    !isSameDraftScope ||
+    searchDraftState.syncedNavigationIdentity !== navigationIdentity;
   if (isDraftStale) {
     setSearchDraftState({
       authScopeKey,
       clientId,
       queryClientId,
-      syncedQuery: effectiveUrlQuery,
+      syncedNavigationIdentity: navigationIdentity,
       tenantId,
       value: effectiveUrlQuery,
     });
@@ -392,6 +443,16 @@ export function LibraryGalleryView({
 
   const updateUrlState = useCallback(
     (patch: Partial<GalleryUrlState>) => {
+      const currentUrl = parseGalleryUrlState(searchParams);
+      const nextUrl: GalleryUrlState = { ...currentUrl, ...patch };
+      const nextOwner: GallerySearchOwner | null = nextUrl.query
+        ? {
+            authScopeKey,
+            query: nextUrl.query,
+            tenantId,
+          }
+        : null;
+      const nextState = withLocationSearchOwner(location.state, nextOwner);
       setSearchParams(
         (previous) => {
           const current = parseGalleryUrlState(previous);
@@ -401,10 +462,10 @@ export function LibraryGalleryView({
             ? previous
             : updated;
         },
-        { replace: true },
+        { replace: true, state: nextState },
       );
     },
-    [setSearchParams],
+    [authScopeKey, location.state, searchParams, setSearchParams, tenantId],
   );
 
   const latestUpdateUrlStateRef = useRef(updateUrlState);
@@ -413,16 +474,13 @@ export function LibraryGalleryView({
     latestUpdateUrlStateRef.current = updateUrlState;
   }, [hiddenOnly, updateUrlState]);
 
-  // Clear any masked cross-scope `q` param from the URL once the replacement
+  // Clear any foreign cross-scope `q` param from the URL once the replacement
   // scope commits (filters already suppressed it synchronously during render).
   useLayoutEffect(() => {
-    if (
-      nextScopeOwnerMaskedQuery !== null &&
-      urlQuery === nextScopeOwnerMaskedQuery
-    ) {
+    if (isForeignUrlQuery) {
       latestUpdateUrlStateRef.current({ query: "" });
     }
-  }, [nextScopeOwnerMaskedQuery, sessionKey, urlQuery]);
+  }, [isForeignUrlQuery, navigationIdentity, sessionKey]);
 
   // Schedule debounced search updates declaratively so a pending draft typed
   // before cold /v0/me hydration cleanly reschedules after first hydration.
@@ -436,17 +494,6 @@ export function LibraryGalleryView({
     searchDebounceTimerRef.current = window.setTimeout(() => {
       searchDebounceTimerRef.current = null;
       if (scopeEpochRef.current !== scheduledScopeEpoch) return;
-      setSearchDraftState((current) =>
-        current.tenantId === tenantId
-          ? {
-              ...current,
-              authScopeKey,
-              clientId,
-              queryClientId,
-              syncedQuery: trimmed,
-            }
-          : current,
-      );
       latestUpdateUrlStateRef.current({ query: trimmed });
     }, SEARCH_DEBOUNCE_MS);
     return () => {
@@ -455,12 +502,10 @@ export function LibraryGalleryView({
   }, [
     authScopeKey,
     clearPendingSearchTimer,
-    clientId,
     effectiveUrlQuery,
-    queryClientId,
+    navigationIdentity,
     searchDraft,
     sessionKey,
-    tenantId,
   ]);
 
   const handleSearchChange = useCallback(
@@ -469,12 +514,12 @@ export function LibraryGalleryView({
         authScopeKey,
         clientId,
         queryClientId,
-        syncedQuery: effectiveUrlQuery,
+        syncedNavigationIdentity: navigationIdentity,
         tenantId,
         value: nextValue,
       });
     },
-    [authScopeKey, clientId, effectiveUrlQuery, queryClientId, tenantId],
+    [authScopeKey, clientId, navigationIdentity, queryClientId, tenantId],
   );
 
   const handleClearSearch = useCallback(() => {
@@ -483,7 +528,7 @@ export function LibraryGalleryView({
       authScopeKey,
       clientId,
       queryClientId,
-      syncedQuery: "",
+      syncedNavigationIdentity: navigationIdentity,
       tenantId,
       value: "",
     });
@@ -492,6 +537,7 @@ export function LibraryGalleryView({
     authScopeKey,
     clearPendingSearchTimer,
     clientId,
+    navigationIdentity,
     queryClientId,
     tenantId,
     updateUrlState,
@@ -1082,7 +1128,7 @@ export function LibraryGalleryView({
       authScopeKey,
       clientId,
       queryClientId,
-      syncedQuery: "",
+      syncedNavigationIdentity: navigationIdentity,
       tenantId,
       value: "",
     });
@@ -1091,6 +1137,7 @@ export function LibraryGalleryView({
     authScopeKey,
     clearPendingSearchTimer,
     clientId,
+    navigationIdentity,
     queryClientId,
     tenantId,
     updateUrlState,
