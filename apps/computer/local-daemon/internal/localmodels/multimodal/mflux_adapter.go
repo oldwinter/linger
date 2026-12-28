@@ -27,6 +27,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
@@ -1189,6 +1190,8 @@ var blockedSidecarLongFlags = []string{
 	"--port",
 	"--model",
 	"--model-dir",
+	"--model-path",
+	"--path",
 	"--output",
 	"--output-path",
 	"--image-paths",
@@ -1200,6 +1203,8 @@ var blockedSidecarLongFlags = []string{
 	"--quantize",
 	"--mcp-config",
 	"--api-key",
+	"--auth",
+	"--headless",
 	"--ssl-keyfile",
 	"--ssl-certfile",
 	"--config",
@@ -1208,27 +1213,7 @@ var blockedSidecarLongFlags = []string{
 var blockedSidecarShortFlags = []string{"-H", "-b", "-p", "-m", "-o", "-q"}
 
 func validateSidecarExtraArgs(extraArgs []string) error {
-	for _, arg := range extraArgs {
-		trimmed := strings.TrimSpace(arg)
-		if trimmed == "" {
-			continue
-		}
-		if strings.ContainsAny(trimmed, "\x00\r\n;|&$`<>") {
-			return errors.New("extra arg contains forbidden control or shell characters")
-		}
-		lower := strings.ToLower(trimmed)
-		for _, blocked := range blockedSidecarLongFlags {
-			if lower == blocked || strings.HasPrefix(lower, blocked+"=") {
-				return fmt.Errorf("extra arg %q is forbidden", blocked)
-			}
-		}
-		for _, blocked := range blockedSidecarShortFlags {
-			if trimmed == blocked || strings.HasPrefix(trimmed, blocked+"=") {
-				return fmt.Errorf("extra arg %q is forbidden", blocked)
-			}
-		}
-	}
-	return nil
+	return localmodels.ValidateExtraCLIArgs(extraArgs, blockedSidecarLongFlags, blockedSidecarShortFlags)
 }
 
 func validateSidecarExtraEnv(extraEnv []string) error {
