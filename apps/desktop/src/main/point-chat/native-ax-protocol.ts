@@ -114,6 +114,79 @@ export interface NativeVisibleWindowsResult {
   readonly windows: readonly NativeVisibleWindowInfo[];
 }
 
+export interface PointNativeBridge {
+  warmup(): Promise<void>;
+  beginSession?(): Promise<void>;
+  endSession?(): Promise<void>;
+  hoverAt(input: {
+    x: number;
+    y: number;
+    excludePids: readonly number[];
+  }): Promise<NativeHoverResult | null>;
+  windowAt?(input: {
+    x: number;
+    y: number;
+    excludePids: readonly number[];
+  }): Promise<NativeHoverResult | null>;
+  listVisibleWindows?(input: {
+    bounds: NativePointRect;
+    excludePids: readonly number[];
+  }): Promise<NativeVisibleWindowsResult | null>;
+  adjustDepth(input: {
+    token: string;
+    delta: -1 | 1;
+  }): Promise<NativeHoverResult | null>;
+  extractContext(input: {
+    token?: string;
+    x: number;
+    y: number;
+    excludePids: readonly number[];
+    maxChars?: number;
+    maxSiblings?: number;
+  }): Promise<NativeExtractedContext | null>;
+  captureWindow?(
+    input: NativeWindowCaptureInput,
+  ): Promise<NativeWindowCaptureResult | null>;
+  captureApprovedRegion?(
+    input: NativeRegionCaptureInput,
+  ): Promise<NativeWindowCaptureResult | null>;
+  dispose(): void;
+}
+
+export interface PointNativeBridgeOptions {
+  readonly platform: NodeJS.Platform;
+  readonly helperBinaryPath?: string | null;
+  readonly cacheDir?: string;
+  readonly log?: {
+    readonly info: (...args: unknown[]) => void;
+    readonly warn: (...args: unknown[]) => void;
+  };
+  readonly dipToPhysicalPoint?: (pt: { x: number; y: number }) => {
+    x: number;
+    y: number;
+  };
+  readonly physicalToDipRect?: (rect: NativePointRect) => NativePointRect;
+  readonly idleTimeoutMs?: number;
+  readonly hoverTimeoutMs?: number;
+  readonly maxConsecutiveTimeouts?: number;
+  readonly readyTimeoutMs?: number;
+  readonly coldReadyTimeoutMs?: number;
+  readonly warmReadyTimeoutMs?: number;
+}
+
+export const NOOP_POINT_NATIVE_BRIDGE: PointNativeBridge = {
+  warmup: () => Promise.resolve(),
+  beginSession: () => Promise.resolve(),
+  endSession: () => Promise.resolve(),
+  hoverAt: () => Promise.resolve(null),
+  windowAt: () => Promise.resolve(null),
+  listVisibleWindows: () => Promise.resolve(null),
+  adjustDepth: () => Promise.resolve(null),
+  extractContext: () => Promise.resolve(null),
+  captureWindow: () => Promise.resolve(null),
+  dispose: () => {},
+};
+
 const SECURE_ROLES = new Set([
   "axsecuretextfield",
   "axsecuretextarea",

@@ -1,3 +1,5 @@
+import path from "node:path";
+
 import { app, screen } from "electron";
 
 import type { PointChatBounds } from "../../shared/point-chat.js";
@@ -11,15 +13,30 @@ export interface WireTeachTaskOptions {
   readonly here: string;
 }
 
+function resolveWindowsCacheDir(): string | undefined {
+  if (process.platform !== "win32") return undefined;
+  try {
+    const userData = app?.getPath?.("userData")?.trim();
+    if (userData) {
+      return path.join(userData, "point-chat-cache");
+    }
+  } catch {
+    // Fall back to default platform resolution.
+  }
+  return undefined;
+}
+
 function buildPlatformNativeBridgeOptions(
   here: string,
 ): PointNativeBridgeLoadOptions {
+  const cacheDir = resolveWindowsCacheDir();
   return {
     platform: process.platform,
     arch: process.arch,
     resourcesPath: process.resourcesPath,
     isPackaged: Boolean(app?.isPackaged),
     here,
+    ...(cacheDir ? { cacheDir } : {}),
     excludePid: process.pid,
     dipToPhysicalPoint: (pt: { x: number; y: number }) => {
       if (typeof screen?.dipToScreenPoint !== "function") return pt;
