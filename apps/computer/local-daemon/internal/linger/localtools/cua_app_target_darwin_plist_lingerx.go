@@ -100,7 +100,7 @@ func parseDarwinXMLPlistStringMap(data []byte) (map[string]string, bool) {
 			}
 			switch depth {
 			case 1:
-				if elem.Name.Local != "plist" {
+				if sawPlist || elem.Name.Local != "plist" {
 					return nil, false
 				}
 				sawPlist = true
@@ -145,6 +145,10 @@ func parseDarwinXMLPlistStringMap(data []byte) (map[string]string, bool) {
 				currentKey = ""
 				hasKey = false
 			default:
+				return nil, false
+			}
+		case xml.CharData:
+			if strings.TrimSpace(string(elem)) != "" {
 				return nil, false
 			}
 		case xml.EndElement:

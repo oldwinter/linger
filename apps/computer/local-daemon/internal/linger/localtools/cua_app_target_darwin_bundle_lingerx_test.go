@@ -775,3 +775,84 @@ func TestExplicitDarwinAppBundlePathValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestParseDarwinXMLPlistStrictRootTokens(t *testing.T) {
+	t.Parallel()
+
+	// Valid XML plist with UTF-8 BOM, <?xml?>, <!DOCTYPE>, comments, and
+	// leading/trailing/inter-element whitespace parses cleanly.
+	validXML := append([]byte{0xEF, 0xBB, 0xBF}, []byte(
+		"  \n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"+
+			"<!-- leading comment -->\n"+
+			"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"+
+			"<plist version=\"1.0\">\n"+
+			"  <!-- inside plist -->\n"+
+			"  <dict>\n"+
+			"    <!-- inside dict -->\n"+
+			"    <key>CFBundleIdentifier</key>\n"+
+			"    <string>com.apple.Safari</string>\n"+
+			"    <key>CFBundleDisplayName</key>\n"+
+			"    <string>Safari</string>\n"+
+			"  </dict>\n"+
+			"</plist>\n"+
+			"<!-- trailing comment -->  \n",
+	)...)
+	got, ok := parseDarwinXMLPlistStringMap(validXML)
+	if !ok {
+		t.Fatal("parseDarwinXMLPlistStringMap rejected valid XML plist with prolog/doctype/comments/whitespace")
+	}
+	if got["CFBundleIdentifier"] != "com.apple.Safari" || got["CFBundleDisplayName"] != "Safari" {
+		t.Fatalf("unexpected parsed XML plist values: %+v", got)
+	}
+
+	base := string(makeXMLInfoPlist([][2]string{
+		{"CFBundleIdentifier", "com.apple.Safari"},
+		{"CFBundleDisplayName", "Safari"},
+	}, ""))
+
+	malformedCases := []struct {
+		name string
+		data []byte
+	}{
+		{
+			name: "leading non-whitespace text before plist",
+			data: []byte("leading-garbage" + base),
+		},
+		{
+			name: "leading text after xml prolog before plist",
+			data: []byte("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\njunk\n<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.apple.Safari</string></dict></plist>"),
+		},
+		{
+			name: "trailing non-whitespace text after closing plist",
+			data: []byte(base + "trailing-garbage"),
+		},
+		{
+			name: "trailing text after comment following closing plist",
+			data: []byte(base + "\n<!-- ok -->\nextra\n"),
+		},
+		{
+			name: "second root plist element",
+			data: []byte(base + "<plist version=\"1.0\"></plist>"),
+		},
+		{
+			name: "unexpected extra root element after plist",
+			data: []byte(base + "<extra/>"),
+		},
+		{
+			name: "non-whitespace text inside plist outside dict",
+			data: []byte(`<plist version="1.0">junk<dict><key>CFBundleIdentifier</key><string>com.apple.Safari</string></dict></plist>`),
+		},
+		{
+			name: "non-whitespace text directly inside root dict",
+			data: []byte(`<plist version="1.0"><dict>junk<key>CFBundleIdentifier</key><string>com.apple.Safari</string></dict></plist>`),
+		},
+	}
+
+	for _, tc := range malformedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if values, ok := parseDarwinXMLPlistStringMap(tc.data); ok {
+				t.Fatalf("parseDarwinXMLPlistStringMap(%s) unexpectedly succeeded with %+v, want ok=false", tc.name, values)
+			}
+		})
+	}
+}
