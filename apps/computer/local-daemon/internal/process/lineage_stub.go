@@ -14,13 +14,27 @@ func trackLineageProcessPlatform(int, string, LineageTags) {}
 
 func snapshotLineageDescendantsPlatform(int, string, LineageTags) {}
 
-func snapshotLaunchDescendantsPlatform(int, int, string, bool, LineageTags) {}
+func snapshotLaunchDescendantsPlatform(int, int, string, bool, LineageTags, *launchGuardState) {}
 
-func registerLaunchWatcherPlatform(*ownership, int, int, string, LineageTags) {}
+func registerLaunchWatcherPlatform(*ownership, int, int, string, LineageTags, *launchGuardState) {}
 
 func unregisterLaunchWatcherPlatform(*ownership) {}
 
-func invalidateLaunchPGIDPlatform(int, string, LineageTags) {}
+func syncLaunchWatcherBarrierPlatform(*ownership) {}
+
+func invalidateLaunchGuardPlatform(*launchGuardState) {}
+
+func retireLaunchGuardPlatform(*launchGuardState) {}
+
+func pruneDeadLaunchEntriesPlatform(string) {}
+
+func reapLaunchLineagePlatform(*ownership) ReapReport {
+	return ReapReport{}
+}
+
+func reapLaunchLineageBoundedPlatform(*ownership, time.Duration) ReapReport {
+	return ReapReport{}
+}
 
 func snapshotOperationLineagePlatform(string) {}
 
@@ -41,10 +55,6 @@ func lookupProcessStartTokenPlatform(int) string {
 func pruneDeadLineageEntriesPlatform([]TrackedLineageEntry) {}
 
 func reapOperationLineagePlatform(string, string) ReapReport {
-	return ReapReport{}
-}
-
-func reapOperationLineageBoundedPlatform(string, time.Duration) ReapReport {
 	return ReapReport{}
 }
 

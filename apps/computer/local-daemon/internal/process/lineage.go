@@ -3,6 +3,7 @@ package process
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,11 @@ import (
 	"time"
 )
 
+// ErrCleanupUnconfirmed reports that owned command teardown could not prove
+// every descendant exited (for example after a synchronous deadline or a
+// process-observation gap).
+var ErrCleanupUnconfirmed = errors.New("owned command cleanup could not be confirmed")
+
 const (
 	// EnvManaged marks subprocesses spawned for a LingerX work Operation.
 	EnvManaged = "LINGERX_MANAGED"
@@ -22,6 +28,9 @@ const (
 	EnvDaemonPID = "LINGERX_DAEMON_PID"
 	// EnvOperationID identifies the Operation that spawned the process tree.
 	EnvOperationID = "LINGERX_OP_ID"
+	// EnvLaunchID uniquely identifies one Start/Run launch within an Operation
+	// so helper teardown never reaps live sibling launches sharing LINGERX_OP_ID.
+	EnvLaunchID = "LINGERX_LAUNCH_ID"
 	// EnvAgentID identifies the Agent owning the Operation.
 	EnvAgentID = "LINGERX_AGENT_ID"
 	// EnvWorkitemID identifies the Workitem when the Operation runs in a workitem context.
@@ -31,7 +40,55 @@ const (
 var (
 	daemonInstanceOnce sync.Once
 	daemonInstanceID   string
+	nextLaunchSeq      atomic.Uint64
 )
+
+func newLaunchID() string {
+	return fmt.Sprintf("launch-%d-%d", os.Getpid(), nextLaunchSeq.Add(1))
+}
+
+func withEnvOverride(env []string, key, value string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if k, _, ok := strings.Cut(entry, "="); ok && strings.EqualFold(k, key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, key+"="+value)
+}
+
+// launchGuardState holds launch-scoped PGID taint, one-time orphan-sweep,
+// monotonic snapshot generation, and process-observation-gap state. It lives
+// on the *ownership lease rather than in a permanent global map and is retired
+// after unregistering the watcher and joining all in-flight scans.
+type launchGuardState struct {
+	scanMu            sync.Mutex
+	nextGen           atomic.Uint64
+	lastCommittedGen  uint64
+	tainted           bool
+	orphanSweepClosed bool
+	retired           bool
+	observationGap    atomic.Bool
+	gapReason         atomic.Value
+}
+
+func newLaunchGuardState() *launchGuardState {
+	return &launchGuardState{}
+}
+
+func (g *launchGuardState) markObservationGap(reason string) {
+	if g == nil {
+		return
+	}
+	if !g.observationGap.Swap(true) && reason != "" {
+		g.gapReason.Store(reason)
+	}
+}
+
+func (g *launchGuardState) hasObservationGap() bool {
+	return g != nil && g.observationGap.Load()
+}
 
 // CurrentDaemonInstanceID returns a process-stable unique identifier for the
 // running local-daemon instance.
@@ -52,7 +109,7 @@ func CurrentDaemonInstanceID() string {
 // stripping, never trimming whitespace).
 func IsLineageEnvKey(name string) bool {
 	switch strings.ToUpper(name) {
-	case EnvManaged, EnvDaemonInstance, EnvDaemonPID, EnvOperationID, EnvAgentID, EnvWorkitemID:
+	case EnvManaged, EnvDaemonInstance, EnvDaemonPID, EnvOperationID, EnvLaunchID, EnvAgentID, EnvWorkitemID:
 		return true
 	default:
 		return false
@@ -63,7 +120,7 @@ func IsLineageEnvKey(name string) bool {
 // tracking environment variable name (exact casing, no whitespace trimming).
 func IsExactLineageEnvKey(name string) bool {
 	switch name {
-	case EnvManaged, EnvDaemonInstance, EnvDaemonPID, EnvOperationID, EnvAgentID, EnvWorkitemID:
+	case EnvManaged, EnvDaemonInstance, EnvDaemonPID, EnvOperationID, EnvLaunchID, EnvAgentID, EnvWorkitemID:
 		return true
 	default:
 		return false
@@ -113,13 +170,14 @@ type LineageTags struct {
 	DaemonInstance string
 	DaemonPID      int
 	OperationID    string
+	LaunchID       string
 	AgentID        string
 	WorkitemID     string
 }
 
 // InjectLineageEnv returns a copy of env annotated with LingerX lineage variables.
 func InjectLineageEnv(env map[string]string, tags LineageTags) map[string]string {
-	out := make(map[string]string, len(env)+6)
+	out := make(map[string]string, len(env)+7)
 	for k, v := range env {
 		out[k] = v
 	}
@@ -136,6 +194,9 @@ func InjectLineageEnv(env map[string]string, tags LineageTags) map[string]string
 	out[EnvDaemonPID] = strconv.Itoa(daemonPID)
 	if opID := strings.TrimSpace(tags.OperationID); opID != "" {
 		out[EnvOperationID] = opID
+	}
+	if launchID := strings.TrimSpace(tags.LaunchID); launchID != "" {
+		out[EnvLaunchID] = launchID
 	}
 	if agentID := strings.TrimSpace(tags.AgentID); agentID != "" {
 		out[EnvAgentID] = agentID
@@ -199,6 +260,7 @@ type TrackedLineageEntry struct {
 	PID            int
 	StartToken     string
 	OperationID    string
+	LaunchID       string
 	DaemonInstance string
 	DaemonPID      int
 }
@@ -537,6 +599,8 @@ func extractLineageTagsFromEnv(env []string) (LineageTags, bool) {
 			}
 		case EnvOperationID:
 			tags.OperationID = v
+		case EnvLaunchID:
+			tags.LaunchID = v
 		case EnvAgentID:
 			tags.AgentID = v
 		case EnvWorkitemID:

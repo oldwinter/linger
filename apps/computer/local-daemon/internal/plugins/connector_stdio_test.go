@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
@@ -53,5 +55,45 @@ func TestOversizedStdioReplyRetainsAmbiguousOutcome(t *testing.T) {
 	_, err = toolResult(session.call(ctx, "tools/call", nil))
 	if !errors.Is(err, errOutcomeUnknown) || !errors.Is(err, errFrameTooLarge) {
 		t.Fatalf("unexpected failure: %v", err)
+	}
+}
+
+func TestConnectorBridgeRepeatedClosePreservesCleanupUnconfirmedError(t *testing.T) {
+	bridge, err := openConnectorBridgeServer(t.Context(), mcpproxy.OperationIdentity{OperationID: "op-bridge-close"}, resolvedConnector{
+		pluginID: "sample",
+		spec:     ConnectorSpec{ID: "chat", Transport: "stdio"},
+	})
+	if err != nil {
+		t.Fatalf("openConnectorBridgeServer: %v", err)
+	}
+	bridge.mu.Lock()
+	bridge.initCloseErr = mcpproxy.ErrCleanupUnconfirmed
+	bridge.mu.Unlock()
+
+	err1 := bridge.close()
+	if !errors.Is(err1, mcpproxy.ErrCleanupUnconfirmed) {
+		t.Fatalf("first close() = %v, want ErrCleanupUnconfirmed", err1)
+	}
+	err2 := bridge.close()
+	if !errors.Is(err2, mcpproxy.ErrCleanupUnconfirmed) {
+		t.Fatalf("second close() = %v, want ErrCleanupUnconfirmed", err2)
+	}
+
+	// Verify concurrent repeated callers also observe the stored close error.
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- bridge.close()
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for got := range errs {
+		if !errors.Is(got, mcpproxy.ErrCleanupUnconfirmed) {
+			t.Fatalf("concurrent close() = %v, want ErrCleanupUnconfirmed", got)
+		}
 	}
 }

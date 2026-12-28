@@ -44,6 +44,7 @@ type watchedLaunch struct {
 	rootPID    int
 	rootToken  string
 	tags       LineageTags
+	guard      *launchGuardState
 	step       int
 	nextDue    time.Time
 	scanned    bool
@@ -125,8 +126,8 @@ func (h *launchWatcherHub) notifyWake() {
 	}
 }
 
-func (h *launchWatcherHub) register(lease *ownership, pgid, rootPID int, rootToken string, tags LineageTags) {
-	if lease == nil || pgid <= 1 || rootPID <= 1 || rootToken == "" || tags.OperationID == "" {
+func (h *launchWatcherHub) register(lease *ownership, pgid, rootPID int, rootToken string, tags LineageTags, guard *launchGuardState) {
+	if lease == nil || pgid <= 1 || rootPID <= 1 || rootToken == "" || (tags.OperationID == "" && tags.LaunchID == "") {
 		return
 	}
 	now := h.currentNow()
@@ -137,6 +138,7 @@ func (h *launchWatcherHub) register(lease *ownership, pgid, rootPID int, rootTok
 		rootPID:   rootPID,
 		rootToken: rootToken,
 		tags:      tags,
+		guard:     guard,
 		step:      0,
 		nextDue:   now.Add(h.delayForStep(0)),
 	}
@@ -197,6 +199,7 @@ type dueLaunchSpec struct {
 	rootToken  string
 	rootExited bool
 	tags       LineageTags
+	guard      *launchGuardState
 }
 
 func (h *launchWatcherHub) scanDueLockedEntries(now time.Time) {
@@ -222,6 +225,7 @@ func (h *launchWatcherHub) scanDueLockedEntries(now time.Time) {
 			rootToken:  wl.rootToken,
 			rootExited: rootExited,
 			tags:       wl.tags,
+			guard:      wl.guard,
 		})
 	}
 	h.mu.Unlock()
@@ -231,8 +235,8 @@ func (h *launchWatcherHub) scanDueLockedEntries(now time.Time) {
 	h.scanSpecs(due, false, now)
 }
 
-func (h *launchWatcherHub) snapshotNow(pgid, rootPID int, immutableRootToken string, rootExited bool, tags LineageTags) {
-	if tags.OperationID == "" && (rootExited || immutableRootToken == "" || rootPID <= 1) {
+func (h *launchWatcherHub) snapshotNow(pgid, rootPID int, immutableRootToken string, rootExited bool, tags LineageTags, guard *launchGuardState) {
+	if tags.OperationID == "" && tags.LaunchID == "" && (rootExited || immutableRootToken == "" || rootPID <= 1) {
 		return
 	}
 	h.scanSpecs([]dueLaunchSpec{{
@@ -241,6 +245,7 @@ func (h *launchWatcherHub) snapshotNow(pgid, rootPID int, immutableRootToken str
 		rootToken:  immutableRootToken,
 		rootExited: rootExited,
 		tags:       tags,
+		guard:      guard,
 	}}, true, h.currentNow())
 }
 
@@ -278,6 +283,7 @@ func (h *launchWatcherHub) scanSpecs(specs []dueLaunchSpec, forceFresh bool, now
 	}
 
 	regPIDsByOp := make(map[string][]int)
+	regPIDsByLaunch := make(map[string][]int)
 	allRegPIDs := make(map[int]bool, len(existingEntries))
 	for _, entry := range existingEntries {
 		if entry.PID <= 1 {
@@ -287,17 +293,24 @@ func (h *launchWatcherHub) scanSpecs(specs []dueLaunchSpec, forceFresh bool, now
 		if entry.OperationID != "" {
 			regPIDsByOp[entry.OperationID] = append(regPIDsByOp[entry.OperationID], entry.PID)
 		}
+		if entry.LaunchID != "" {
+			regPIDsByLaunch[entry.LaunchID] = append(regPIDsByLaunch[entry.LaunchID], entry.PID)
+		}
 	}
 
 	// Build per-launch candidate sets and their union using cheap PID/PPID/PGID
 	// links only, avoiding per-PID procargs2/environ syscalls on unrelated apps.
+	// Use an independent visited set per walk so already-present candidates still
+	// have their full PPID ancestor chains traversed and included.
 	unionCandidates := make(map[int]bool, 16)
 	addWithAncestors := func(pid int, dst map[int]bool) {
+		visited := make(map[int]bool, 8)
 		cur := pid
 		for steps := 0; steps < 128 && cur > 1; steps++ {
-			if dst[cur] {
+			if visited[cur] {
 				return
 			}
+			visited[cur] = true
 			info, ok := basicByPID[cur]
 			if !ok {
 				return
@@ -342,8 +355,14 @@ func (h *launchWatcherHub) scanSpecs(specs []dueLaunchSpec, forceFresh bool, now
 				enqueue(pid)
 			}
 		}
-		for _, pid := range regPIDsByOp[spec.tags.OperationID] {
-			enqueue(pid)
+		if spec.tags.LaunchID != "" {
+			for _, pid := range regPIDsByLaunch[spec.tags.LaunchID] {
+				enqueue(pid)
+			}
+		} else if spec.tags.OperationID != "" {
+			for _, pid := range regPIDsByOp[spec.tags.OperationID] {
+				enqueue(pid)
+			}
 		}
 		// Transitive PPID closure across ALL PGIDs captures children/grandchildren
 		// that call setsid() or setpgid() while keeping scan cost proportional to
@@ -471,17 +490,33 @@ func (h *launchWatcherHub) scanSpecs(specs []dueLaunchSpec, forceFresh bool, now
 	}
 	for _, idx := range activeSpecs {
 		spec := specs[idx]
-		snapshotLaunchDescendantsFromSnapshot(
-			spec.pgid,
-			spec.rootPID,
-			spec.rootToken,
-			spec.rootExited,
-			spec.tags,
-			selfPID,
-			enriched,
-			store,
-			isProtected,
-		)
+		if spec.guard != nil {
+			snapshotLaunchDescendantsFromSnapshotWithGuard(
+				spec.pgid,
+				spec.rootPID,
+				spec.rootToken,
+				spec.rootExited,
+				spec.tags,
+				selfPID,
+				enriched,
+				store,
+				isProtected,
+				spec.guard,
+				true,
+			)
+		} else {
+			snapshotLaunchDescendantsFromSnapshot(
+				spec.pgid,
+				spec.rootPID,
+				spec.rootToken,
+				spec.rootExited,
+				spec.tags,
+				selfPID,
+				enriched,
+				store,
+				isProtected,
+			)
+		}
 	}
 
 	if !forceFresh {
@@ -553,12 +588,4 @@ func buildLaunchCandidateDigest(rootExited bool, cands map[int]bool, byPID map[i
 		fmt.Fprintf(&b, "|%d:%s:%d:%d:%s", p.PID, p.StartToken, p.PPID, p.PGID, p.Name)
 	}
 	return b.String()
-}
-
-func registerLaunchWatcherPlatform(lease *ownership, pgid, rootPID int, rootToken string, tags LineageTags) {
-	sharedLaunchWatcher.register(lease, pgid, rootPID, rootToken, tags)
-}
-
-func unregisterLaunchWatcherPlatform(lease *ownership) {
-	sharedLaunchWatcher.unregister(lease)
 }

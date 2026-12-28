@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1451,4 +1452,421 @@ func TestLegacyOversizedByokAndSelfHostedCredentialsNeverMaterializeAndStayOnDis
 	if err != nil || !bytes.Equal(gotHosted, hostedRaw) {
 		t.Fatalf("legacy self-hosted.json was deleted or altered on disk: err=%v", err)
 	}
+}
+
+func TestModelSourceConcurrentCloseWaitsForProxySocketClosureAndRebind(t *testing.T) {
+	// Not t.Parallel(): acquires package-level activeByokProxiesMu.RLock to
+	// deterministically stall the first closer after proxy detachment.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	airlock := &stubAirlockProvider{
+		cfg: &privacy.AirlockConfig{
+			Detector: privacy.NewHybridDetector(privacy.DetectorConfig{}),
+			Policy:   privacy.NewPolicyEngine(privacy.DefaultPolicyConfig()),
+			Vault:    privacy.NewVault(privacy.VaultConfig{}),
+			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		},
+	}
+	airlock.active.Store(true)
+
+	stateDir := t.TempDir()
+	creds := ByokCredentials{
+		Schema:        byokCredentialsSchema,
+		Protocol:      "openai-chat",
+		BaseURL:       upstream.URL,
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-concurrent-close",
+		ModelID:       "gpt-4o-mini",
+		ContextWindow: 128000,
+		KeySaved:      true,
+	}
+	if err := SaveByokCredentials(stateDir, creds); err != nil {
+		t.Fatal(err)
+	}
+	writeModelSourceJSON(t, stateDir, map[string]any{
+		"schema":        modelSourceSchema,
+		"mode":          "byok",
+		"runtime":       "pi",
+		"runtime_model": creds.selector(),
+		"gateway_url":   nil,
+		"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+	})
+
+	ms := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		HTTPClient:     upstream.Client(),
+		Airlock:        airlock,
+	})
+	if err := ms.EnsureGatewayForModel(t.Context(), "pi", creds.selector()); err != nil {
+		ms.Close()
+		t.Fatalf("EnsureGatewayForModel: %v", err)
+	}
+	proxyBase := readManagedPiModels(ManagedPiDir(stateDir))[creds.providerID()].BaseURL
+	parsed, err := url.Parse(proxyBase)
+	if err != nil || parsed.Host == "" {
+		ms.Close()
+		t.Fatalf("invalid proxy URL %q: %v", proxyBase, err)
+	}
+
+	// Hold the active-proxy read lock so the first closer detaches proxies and
+	// blocks inside proxy.Close() -> unregisterActiveByokProxy().
+	activeByokProxiesMu.RLock()
+	rlockHeld := true
+	defer func() {
+		if rlockHeld {
+			activeByokProxiesMu.RUnlock()
+		}
+	}()
+
+	close1Done := make(chan struct{})
+	go func() {
+		defer close(close1Done)
+		ms.Close()
+	}()
+
+	for deadline := time.Now().Add(2 * time.Second); !ms.closedFlag.Load(); {
+		if time.Now().After(deadline) {
+			t.Fatal("first Close did not detach proxies in time")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close2Done := make(chan struct{})
+	go func() {
+		defer close(close2Done)
+		ms.Close()
+	}()
+
+	// Second concurrent Close must NOT return while the first closer is still
+	// shutting down the detached proxy listener.
+	select {
+	case <-close2Done:
+		t.Fatal("second concurrent Close returned before detached proxy listener closed")
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	activeByokProxiesMu.RUnlock()
+	rlockHeld = false
+
+	select {
+	case <-close1Done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first Close did not finish")
+	}
+	select {
+	case <-close2Done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("second Close did not finish")
+	}
+
+	if conn, dialErr := net.DialTimeout("tcp4", parsed.Host, 200*time.Millisecond); dialErr == nil {
+		_ = conn.Close()
+		t.Fatalf("TCP dial to %s succeeded after concurrent Close completed", parsed.Host)
+	}
+	ln, listenErr := net.Listen("tcp4", parsed.Host)
+	if listenErr != nil {
+		t.Fatalf("immediate port rebind on %s failed after concurrent Close: %v", parsed.Host, listenErr)
+	}
+	_ = ln.Close()
+}
+
+func TestUpgradeSyncAndNonReadyCatalogDropOversizedManagedSelectorsAndKeepSiblings(t *testing.T) {
+	t.Parallel()
+
+	legacyByokModel := strings.Repeat("b", 104)  // localmodels-byok/ + 104 = 121 bytes
+	legacyHostedModel := strings.Repeat("h", 79) // localmodels-byok-<24hex>/ + 79 = 121 bytes
+	unrelatedLongModel := strings.Repeat("u", 130)
+
+	legacyByokCreds := ByokCredentials{
+		Schema:        byokCredentialsSchema,
+		Protocol:      "openai-chat",
+		BaseURL:       "http://127.0.0.1:18091",
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-legacy-byok-upgrade",
+		ModelID:       legacyByokModel,
+		ContextWindow: 128000,
+		KeySaved:      true,
+	}
+	legacyHostedCreds := ByokCredentials{
+		selfHosted:    true,
+		Schema:        byokCredentialsSchema,
+		Protocol:      "openai-chat",
+		BaseURL:       "http://127.0.0.1:18092",
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-legacy-hosted-upgrade",
+		ModelID:       legacyHostedModel,
+		ContextWindow: 65536,
+		KeySaved:      true,
+	}
+	hostedProvID := legacyHostedCreds.providerID()
+	byokOversizedSelector := legacyByokCreds.selector()
+	hostedOversizedSelector := legacyHostedCreds.selector()
+	if len(byokOversizedSelector) != 121 || len(hostedOversizedSelector) != 121 {
+		t.Fatalf("unexpected test selector lengths: byok=%d hosted=%d", len(byokOversizedSelector), len(hostedOversizedSelector))
+	}
+
+	writeRaw := func(path string, v any) []byte {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.MarshalIndent(v, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	assertNoOversizedManaged := func(t *testing.T, piDir string) map[string]piProviderEntry {
+		t.Helper()
+		providers := readManagedPiModels(piDir)
+		for id, entry := range providers {
+			if !isManagedByokPiProvider(id) {
+				continue
+			}
+			if len(entry.Models) == 0 {
+				t.Fatalf("managed BYOK/hosted provider %q has 0 models after filtering", id)
+			}
+			for _, m := range entry.Models {
+				if sel := id + "/" + m.ID; len(sel) > maxRuntimeModelSelectorBytes {
+					t.Fatalf("models.json still contains oversized managed selector %q (%d bytes)", sel, len(sel))
+				}
+			}
+		}
+		return providers
+	}
+
+	t.Run("with_valid_siblings_and_unrelated_provider", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		piDir := ManagedPiDir(stateDir)
+		byokPath := credentialsPath(stateDir, false)
+		hostedPath := credentialsPath(stateDir, true)
+		byokRaw := writeRaw(byokPath, legacyByokCreds)
+		hostedRaw := writeRaw(hostedPath, legacyHostedCreds)
+
+		// Pre-existing managed models.json containing both 121-byte legacy
+		// selectors, valid sibling models, and an unrelated non-managed provider.
+		writeRaw(filepath.Join(piDir, "models.json"), map[string]any{
+			"providers": map[string]any{
+				byokPiProviderID: map[string]any{
+					"baseUrl": "http://127.0.0.1:18091/v1",
+					"api":     "openai-completions",
+					"apiKey":  "!sk-legacy-byok-upgrade",
+					"models": []map[string]any{
+						{"id": legacyByokModel, "name": legacyByokModel, "contextWindow": 128000, "maxTokens": 16384},
+						{"id": "gpt-4o-mini", "name": "GPT-4o Mini", "contextWindow": 128000, "maxTokens": 16384},
+					},
+				},
+				hostedProvID: map[string]any{
+					"baseUrl": "http://127.0.0.1:18092/v1",
+					"api":     "openai-completions",
+					"apiKey":  "!sk-legacy-hosted-upgrade",
+					"models": []map[string]any{
+						{"id": legacyHostedModel, "name": legacyHostedModel, "contextWindow": 65536, "maxTokens": 8192},
+						{"id": "qwen3-32b", "name": "Qwen3 32B", "contextWindow": 65536, "maxTokens": 8192},
+					},
+				},
+				"custom-user-provider": map[string]any{
+					"baseUrl": "https://custom.example.com/v1",
+					"api":     "openai-completions",
+					"apiKey":  "custom-key",
+					"models": []map[string]any{
+						{"id": unrelatedLongModel, "name": "Custom Long", "contextWindow": 64000, "maxTokens": 8192},
+					},
+				},
+			},
+		})
+
+		// 1. Local sync must strip both 121-byte managed selectors while keeping
+		//    valid sibling models and custom-user-provider.
+		if _, _, err := SyncLocalPiProfileWithUserHome(stateDir, "", []DirectPiModelSpec{{
+			Provider:      "localmodels-lib-omlx-qwen",
+			Model:         "Qwen3-4B",
+			BaseURL:       "http://127.0.0.1:18123/v1",
+			ContextTokens: 32768,
+			Engine:        EngineOMLX,
+		}}, ""); err != nil {
+			t.Fatalf("SyncLocalPiProfileWithUserHome: %v", err)
+		}
+		providers := assertNoOversizedManaged(t, piDir)
+		if !providerHasModel(providers, byokPiProviderID, "gpt-4o-mini") {
+			t.Fatalf("local sync dropped valid sibling BYOK model: %+v", providers[byokPiProviderID])
+		}
+		if !providerHasModel(providers, hostedProvID, "qwen3-32b") {
+			t.Fatalf("local sync dropped valid sibling hosted model: %+v", providers[hostedProvID])
+		}
+		if !providerHasModel(providers, "custom-user-provider", unrelatedLongModel) {
+			t.Fatalf("local sync dropped unrelated non-managed provider: %+v", providers["custom-user-provider"])
+		}
+
+		// Re-seed oversized entries directly into models.json, then run external gateway sync.
+		writeRaw(filepath.Join(piDir, "models.json"), map[string]any{
+			"providers": map[string]any{
+				byokPiProviderID: map[string]any{
+					"baseUrl": "http://127.0.0.1:18091/v1",
+					"api":     "openai-completions",
+					"apiKey":  "!sk-legacy-byok-upgrade",
+					"models": []map[string]any{
+						{"id": legacyByokModel, "name": legacyByokModel, "contextWindow": 128000, "maxTokens": 16384},
+						{"id": "gpt-4o-mini", "name": "GPT-4o Mini", "contextWindow": 128000, "maxTokens": 16384},
+					},
+				},
+				hostedProvID: map[string]any{
+					"baseUrl": "http://127.0.0.1:18092/v1",
+					"api":     "openai-completions",
+					"apiKey":  "!sk-legacy-hosted-upgrade",
+					"models": []map[string]any{
+						{"id": legacyHostedModel, "name": legacyHostedModel, "contextWindow": 65536, "maxTokens": 8192},
+						{"id": "qwen3-32b", "name": "Qwen3 32B", "contextWindow": 65536, "maxTokens": 8192},
+					},
+				},
+				"custom-user-provider": map[string]any{
+					"baseUrl": "https://custom.example.com/v1",
+					"api":     "openai-completions",
+					"apiKey":  "custom-key",
+					"models": []map[string]any{
+						{"id": unrelatedLongModel, "name": "Custom Long", "contextWindow": 64000, "maxTokens": 8192},
+					},
+				},
+			},
+		})
+		managedPiModelsCache.invalidate(filepath.Join(piDir, "models.json"))
+
+		if _, written, err := SyncExternalGatewayPiProfile(stateDir, "", []ExternalGatewayModel{{
+			ID:            "anthropic/claude-sonnet-4-5",
+			DisplayName:   "Claude Sonnet 4.5",
+			ContextWindow: 200000,
+		}}, "http://127.0.0.1:41235/v1", "", false, ""); err != nil || written != 1 {
+			t.Fatalf("SyncExternalGatewayPiProfile: written=%d err=%v", written, err)
+		}
+		providers = assertNoOversizedManaged(t, piDir)
+		if !providerHasModel(providers, byokPiProviderID, "gpt-4o-mini") {
+			t.Fatalf("external gateway sync dropped valid sibling BYOK model: %+v", providers[byokPiProviderID])
+		}
+		if !providerHasModel(providers, hostedProvID, "qwen3-32b") {
+			t.Fatalf("external gateway sync dropped valid sibling hosted model: %+v", providers[hostedProvID])
+		}
+		if !providerHasModel(providers, "custom-user-provider", unrelatedLongModel) {
+			t.Fatalf("external gateway sync dropped unrelated non-managed provider: %+v", providers["custom-user-provider"])
+		}
+
+		// Legacy credential files on disk must stay byte-for-byte untouched.
+		if got, err := os.ReadFile(byokPath); err != nil || !bytes.Equal(got, byokRaw) {
+			t.Fatalf("legacy byok.json mutated on disk: err=%v", err)
+		}
+		if got, err := os.ReadFile(hostedPath); err != nil || !bytes.Equal(got, hostedRaw) {
+			t.Fatalf("legacy self-hosted.json mutated on disk: err=%v", err)
+		}
+	})
+
+	t.Run("oversized_only_providers_removed_and_not_reemitted", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		piDir := ManagedPiDir(stateDir)
+		byokPath := credentialsPath(stateDir, false)
+		hostedPath := credentialsPath(stateDir, true)
+		byokRaw := writeRaw(byokPath, legacyByokCreds)
+		hostedRaw := writeRaw(hostedPath, legacyHostedCreds)
+		writeRaw(filepath.Join(piDir, "models.json"), map[string]any{
+			"providers": map[string]any{
+				byokPiProviderID: map[string]any{
+					"baseUrl": "http://127.0.0.1:18091/v1",
+					"api":     "openai-completions",
+					"apiKey":  "!sk-legacy-byok-upgrade",
+					"models":  []map[string]any{{"id": legacyByokModel, "name": legacyByokModel, "contextWindow": 128000, "maxTokens": 16384}},
+				},
+				hostedProvID: map[string]any{
+					"baseUrl": "http://127.0.0.1:18092/v1",
+					"api":     "openai-completions",
+					"apiKey":  "!sk-legacy-hosted-upgrade",
+					"models":  []map[string]any{{"id": legacyHostedModel, "name": legacyHostedModel, "contextWindow": 65536, "maxTokens": 8192}},
+				},
+			},
+		})
+
+		if _, _, err := SyncLocalPiProfileWithUserHome(stateDir, "", []DirectPiModelSpec{{
+			Provider:      "localmodels-lib-omlx-qwen",
+			Model:         "Qwen3-4B",
+			BaseURL:       "http://127.0.0.1:18123/v1",
+			ContextTokens: 32768,
+			Engine:        EngineOMLX,
+		}}, ""); err != nil {
+			t.Fatalf("SyncLocalPiProfileWithUserHome: %v", err)
+		}
+		providers := assertNoOversizedManaged(t, piDir)
+		if _, ok := providers[byokPiProviderID]; ok {
+			t.Fatalf("expected oversized-only BYOK provider removed, got %+v", providers[byokPiProviderID])
+		}
+		if _, ok := providers[hostedProvID]; ok {
+			t.Fatalf("expected oversized-only hosted provider removed, got %+v", providers[hostedProvID])
+		}
+		if got, err := os.ReadFile(byokPath); err != nil || !bytes.Equal(got, byokRaw) {
+			t.Fatalf("legacy byok.json mutated on disk: err=%v", err)
+		}
+		if got, err := os.ReadFile(hostedPath); err != nil || !bytes.Equal(got, hostedRaw) {
+			t.Fatalf("legacy self-hosted.json mutated on disk: err=%v", err)
+		}
+	})
+
+	t.Run("non_ready_and_nil_catalog_early_returns_filter_oversized_managed_models", func(t *testing.T) {
+		t.Parallel()
+		validByok := byokPiProviderID + "/gpt-4o-mini"
+		validHosted := hostedProvID + "/qwen3-32b"
+		unrelated := "custom-user-provider/" + unrelatedLongModel
+
+		makeDiag := func(status string) []provider.RuntimeDiagnostic {
+			return []provider.RuntimeDiagnostic{{
+				Type:   "pi",
+				Status: status,
+				Models: []provider.RuntimeModel{
+					{ID: byokOversizedSelector, Label: "Oversized BYOK"},
+					{ID: hostedOversizedSelector, Label: "Oversized Hosted"},
+					{ID: validByok, Label: "Valid BYOK"},
+					{ID: validHosted, Label: "Valid Hosted"},
+					{ID: unrelated, Label: "Unrelated Custom"},
+				},
+			}}
+		}
+
+		cat := NewPiCatalog(t.TempDir())
+		for _, tc := range []struct {
+			name string
+			cat  *PiCatalog
+			diag []provider.RuntimeDiagnostic
+		}{
+			{name: "non_ready_unavailable", cat: cat, diag: makeDiag("unavailable")},
+			{name: "non_ready_error", cat: cat, diag: makeDiag("error")},
+			{name: "nil_catalog_ready", cat: nil, diag: makeDiag("ready")},
+			{name: "nil_catalog_unavailable", cat: nil, diag: makeDiag("unavailable")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				merged := tc.cat.MergeWithContext(tc.diag, nil, nil, nil, "", nil, false)
+				if len(merged) != 1 {
+					t.Fatalf("unexpected diagnostic count %d", len(merged))
+				}
+				ids := make([]string, 0, len(merged[0].Models))
+				for _, m := range merged[0].Models {
+					ids = append(ids, m.ID)
+				}
+				if slices.Contains(ids, byokOversizedSelector) || slices.Contains(ids, hostedOversizedSelector) {
+					t.Fatalf("%s retained oversized managed selectors: %v", tc.name, ids)
+				}
+				for _, want := range []string{validByok, validHosted, unrelated} {
+					if !slices.Contains(ids, want) {
+						t.Fatalf("%s dropped expected valid/unrelated model %q; got %v", tc.name, want, ids)
+					}
+				}
+			})
+		}
+	})
 }

@@ -484,6 +484,8 @@ type ModelSource struct {
 	mu                         sync.Mutex
 	closed                     bool
 	closedFlag                 atomic.Bool
+	closeOnce                  sync.Once
+	closeDone                  chan struct{}
 	byokGeneration             uint64
 	settingsSyncMu             sync.RWMutex
 	settingsSyncMissed         atomic.Bool
@@ -599,17 +601,34 @@ func (m *ModelSource) currentTool() *Tool {
 	return m.toolHandle.Current()
 }
 
-// Close shuts down any in-process custom-path BYOK proxy server.
+// Close shuts down any in-process custom-path BYOK proxy server. Every
+// concurrent Close caller waits until every detached proxy listener is closed
+// and its Serve goroutine has exited before returning.
 func (m *ModelSource) Close() {
-	m.mu.Lock()
-	m.closed = true
-	m.closedFlag.Store(true)
-	m.resetByokProbeStateLocked()
-	proxies := m.detachAllByokProxiesLocked()
-	m.mu.Unlock()
-	for _, proxy := range proxies {
-		proxy.Close()
+	if m == nil {
+		return
 	}
+	m.mu.Lock()
+	done := m.closeDone
+	if done == nil {
+		done = make(chan struct{})
+		m.closeDone = done
+	}
+	m.mu.Unlock()
+
+	m.closeOnce.Do(func() {
+		defer close(done)
+		m.mu.Lock()
+		m.closed = true
+		m.closedFlag.Store(true)
+		m.resetByokProbeStateLocked()
+		proxies := m.detachAllByokProxiesLocked()
+		m.mu.Unlock()
+		for _, proxy := range proxies {
+			proxy.Close()
+		}
+	})
+	<-done
 }
 
 func (m *ModelSource) resetByokProbeStateLocked() {

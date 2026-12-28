@@ -32,6 +32,7 @@ type stdioRPCSession struct {
 	pending       map[int64]chan stdioRPCResult
 	closed        chan struct{}
 	reaped        chan struct{}
+	reapErr       error
 	stdout        io.ReadCloser
 	once          sync.Once
 }
@@ -148,14 +149,14 @@ func (s *stdioRPCSession) readLoop() {
 			if !groupEmpty {
 				_ = process.Signal(s.cmd, syscall.SIGKILL)
 			}
-			lineageRemaining := 0
-			if s.lineageOpID != "" {
-				lineageRemaining = process.ReapOperationLineage(s.lineageOpID, "").Remaining
-			}
+			lineageRemaining := process.ReapLaunchLineage(s.cmd, 0).Remaining
 			if (groupEmpty || process.WaitEmpty(s.cmd, 0)) && lineageRemaining == 0 {
 				break
 			}
 			time.Sleep(delay)
+		}
+		if process.HasObservationGap(s.cmd) {
+			s.reapErr = mcpproxy.ErrCleanupUnconfirmed
 		}
 		process.Release(s.cmd)
 		close(s.reaped)
@@ -248,7 +249,7 @@ func (s *stdioRPCSession) close() error {
 	s.stop()
 	select {
 	case <-s.reaped:
-		return nil
+		return s.reapErr
 	case <-time.After(2 * time.Second):
 	}
 	return mcpproxy.ErrCleanupUnconfirmed

@@ -1260,12 +1260,111 @@ func RepairManagedPiModels(stateDir string) (bool, error) {
 	return true, nil
 }
 
+func isOversizedManagedByokModel(providerID, modelID string) bool {
+	if !isManagedByokPiProvider(providerID) {
+		return false
+	}
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return false
+	}
+	return len(providerID)+1+len(trimmed) > maxRuntimeModelSelectorBytes
+}
+
+func filterOversizedManagedByokProvider(providerID string, entry piProviderEntry) (piProviderEntry, bool) {
+	if !isManagedByokPiProvider(providerID) || len(entry.Models) == 0 {
+		return entry, false
+	}
+	kept := make([]piModelEntry, 0, len(entry.Models))
+	changed := false
+	for _, m := range entry.Models {
+		if isOversizedManagedByokModel(providerID, m.ID) {
+			changed = true
+			continue
+		}
+		kept = append(kept, m)
+	}
+	if !changed {
+		return entry, false
+	}
+	entry.Models = kept
+	return entry, true
+}
+
+func pruneOversizedManagedByokFromDoc(doc *strictPiModelsDoc) {
+	if doc == nil || len(doc.rawProviders) == 0 {
+		return
+	}
+	for id, rawEntry := range doc.rawProviders {
+		if !isManagedByokPiProvider(id) {
+			continue
+		}
+		var provMap map[string]any
+		if decodeJSONUseNumber(rawEntry, &provMap) != nil || provMap == nil {
+			continue
+		}
+		changed := false
+		if rawOverrides, ok := provMap["modelOverrides"]; ok {
+			if ovMap, ok := rawOverrides.(map[string]any); ok {
+				for key := range ovMap {
+					if isOversizedManagedByokModel(id, key) {
+						delete(ovMap, key)
+						changed = true
+					}
+				}
+				if len(ovMap) == 0 {
+					delete(provMap, "modelOverrides")
+				}
+			}
+		}
+		emptyAfterFilter := false
+		if rawModels, ok := provMap["models"]; ok {
+			if list, ok := rawModels.([]any); ok && len(list) > 0 {
+				kept := make([]any, 0, len(list))
+				for _, item := range list {
+					modelMap, ok := item.(map[string]any)
+					if ok {
+						if modelID, ok := modelMap["id"].(string); ok && isOversizedManagedByokModel(id, modelID) {
+							changed = true
+							continue
+						}
+					}
+					kept = append(kept, item)
+				}
+				if changed {
+					if len(kept) == 0 {
+						emptyAfterFilter = true
+					} else {
+						provMap["models"] = kept
+					}
+				}
+			}
+		}
+		if !changed {
+			continue
+		}
+		if emptyAfterFilter {
+			delete(doc.rawProviders, id)
+			delete(doc.typedProviders, id)
+			continue
+		}
+		if encoded, err := json.Marshal(provMap); err == nil {
+			doc.rawProviders[id] = encoded
+		}
+		if typed, ok := doc.typedProviders[id]; ok {
+			filtered, _ := filterOversizedManagedByokProvider(id, typed)
+			doc.typedProviders[id] = filtered
+		}
+	}
+}
+
 // writeStrictPiModelsDoc serializes models.json while guaranteeing the written
 // file never exceeds maxPiModelsFileBytes (falling back from indented to compact
 // JSON when indentation alone crosses maxPiModelsFileBytes, and failing closed
 // before touching disk if compact JSON also exceeds maxPiModelsFileBytes).
 func writeStrictPiModelsDoc(modelsPath string, doc *strictPiModelsDoc) error {
 	sanitizePiModelsDoc(doc)
+	pruneOversizedManagedByokFromDoc(doc)
 	provBytes, err := json.Marshal(doc.rawProviders)
 	if err != nil {
 		return err
@@ -1841,6 +1940,7 @@ func syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir string, specs [
 	if err != nil {
 		return "", "", err
 	}
+	pruneOversizedManagedByokFromDoc(doc)
 	existingProviders := maps.Clone(doc.typedProviders)
 	for id, rawEntry := range doc.rawProviders {
 		if _, already := existingProviders[id]; already {
@@ -1856,15 +1956,16 @@ func syncLocalPiProfileInternalWithPresets(stateDir, userHomeDir string, specs [
 	providers := make(map[string]piProviderEntry, len(sortedSpecs)+len(existingProviders)+1)
 	// Preserve existing Linger-managed external gateway and self-hosted providers by key.
 	for id, entry := range existingProviders {
-		if (id == ExternalGatewayProviderMagpie && len(entry.Models) > 0) || isHostedPiProvider(id) {
+		if (id == ExternalGatewayProviderMagpie && len(entry.Models) > 0) || (isHostedPiProvider(id) && len(entry.Models) > 0) {
 			providers[id] = entry
 		}
 	}
 	_ = userHomeDir
 	if existingByok, ok := existingProviders[byokPiProviderID]; ok && len(existingByok.Models) > 0 {
-		// Preserve existing BYOK provider raw JSON untouched during local model sync.
+		// Preserve existing valid BYOK provider raw JSON during local model sync.
 		providers[byokPiProviderID] = existingByok
-	} else if creds, credErr := LoadByokCredentials(stateDir); credErr == nil && creds != nil {
+	} else if creds, credErr := LoadByokCredentials(stateDir); credErr == nil && creds != nil &&
+		creds.ModelID != "" && len(creds.selector()) <= maxRuntimeModelSelectorBytes {
 		if directBase, directAPI, direct := DirectPiByokTarget(*creds); direct {
 			byokEntry := buildByokProviderEntry(*creds, directBase, directAPI, nil)
 			if len(byokEntry.Models) == 1 {
@@ -2546,9 +2647,16 @@ func SyncExternalGatewayPiProfile(
 	}
 	providers := make(map[string]piProviderEntry, len(existing)+2)
 	for id, entry := range existing {
-		if strings.HasPrefix(id, localPiProviderPrefix) || id == byokPiProviderID ||
-			(hostedProviderID.MatchString(id) && (savedHostedID == "" || id == savedHostedID)) {
+		switch {
+		case isPreservableUserPiProvider(id):
 			providers[id] = entry
+		case strings.HasPrefix(id, localPiProviderPrefix):
+			providers[id] = entry
+		case id == byokPiProviderID || (hostedProviderID.MatchString(id) && (savedHostedID == "" || id == savedHostedID)):
+			filtered, _ := filterOversizedManagedByokProvider(id, entry)
+			if len(filtered.Models) > 0 {
+				providers[id] = filtered
+			}
 		}
 	}
 

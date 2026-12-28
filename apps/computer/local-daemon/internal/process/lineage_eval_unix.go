@@ -87,6 +87,57 @@ func hasOtherOpEnv(p lineageProcessInfo, targetOpID string) bool {
 	return liveOp != "" && liveOp != targetOpID
 }
 
+func hasOtherLaunchEnv(p lineageProcessInfo, targetLaunchID string) bool {
+	if targetLaunchID == "" {
+		return false
+	}
+	liveLaunch := p.envValue(EnvLaunchID)
+	return liveLaunch != "" && liveLaunch != targetLaunchID
+}
+
+func hasOtherRegistryLaunch(
+	pid int,
+	startToken string,
+	targetLaunchID string,
+	regIndex map[lineageTargetKey][]TrackedLineageEntry,
+) bool {
+	if targetLaunchID == "" || len(regIndex) == 0 {
+		return false
+	}
+	for _, entry := range trackedEntriesForTarget(regIndex, pid, startToken) {
+		if entry.LaunchID != "" && entry.LaunchID != targetLaunchID {
+			return true
+		}
+	}
+	return false
+}
+
+func hasRegistryEntryForLaunch(
+	regIndex map[lineageTargetKey][]TrackedLineageEntry,
+	pid int,
+	startToken string,
+	launchID string,
+	targetInstance string,
+	targetPID int,
+) bool {
+	if launchID == "" || pid <= 1 || startToken == "" || len(regIndex) == 0 {
+		return false
+	}
+	for _, entry := range trackedEntriesForTarget(regIndex, pid, startToken) {
+		if entry.LaunchID != launchID {
+			continue
+		}
+		if entry.DaemonPID <= 1 || (targetPID > 1 && entry.DaemonPID != targetPID) {
+			continue
+		}
+		if hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func hasOtherActiveOpEnv(p lineageProcessInfo, targetOpID string, activeOps map[string]bool) bool {
 	if len(activeOps) == 0 {
 		return false
@@ -218,6 +269,79 @@ func hasRegistryEntryForOp(
 		}
 	}
 	return false
+}
+
+func evaluateLaunchDirectWith(
+	p lineageProcessInfo,
+	launchID string,
+	opID string,
+	rootPID int,
+	rootStartToken string,
+	currentInstance string,
+	selfPID int,
+	activeOps map[string]bool,
+	regIndex map[lineageTargetKey][]TrackedLineageEntry,
+	byPID map[int]lineageProcessInfo,
+	isAlive func(pid int, byPID map[int]lineageProcessInfo) bool,
+) (directMatchVerdict, OwnershipSource) {
+	if launchID == "" || p.PID <= 1 || p.PID == selfPID || p.isDaemonBinary() || p.EnvTagConflict {
+		return directMatchVetoed, OwnershipNone
+	}
+	if isAlive == nil {
+		isAlive = isProcessAliveInHost
+	}
+	if hasOtherLaunchEnv(p, launchID) {
+		return directMatchVetoed, OwnershipNone
+	}
+	if hasOtherRegistryLaunch(p.PID, p.StartToken, launchID, regIndex) {
+		return directMatchVetoed, OwnershipNone
+	}
+	if opID != "" && hasOtherOpEnv(p, opID) {
+		return directMatchVetoed, OwnershipNone
+	}
+	if hasOtherActiveRegistryOp(p.PID, p.StartToken, opID, activeOps, regIndex) {
+		return directMatchVetoed, OwnershipNone
+	}
+	if hasForeignOrMissingOwnerDaemonWith(p, selfPID, currentInstance, byPID, isAlive) {
+		return directMatchVetoed, OwnershipNone
+	}
+	if !p.isManaged() {
+		if gotPID := p.envValue(EnvDaemonPID); gotPID != "" {
+			if ownerPID, err := strconv.Atoi(gotPID); err != nil || ownerPID <= 1 || (ownerPID != selfPID && isAlive(ownerPID, byPID)) {
+				return directMatchVetoed, OwnershipNone
+			}
+		} else if ownerInst := p.envValue(EnvDaemonInstance); ownerInst != "" && currentInstance != "" && ownerInst != currentInstance {
+			return directMatchVetoed, OwnershipNone
+		}
+	}
+
+	hasAllowedRegistry := false
+	for _, entry := range trackedEntriesForTarget(regIndex, p.PID, p.StartToken) {
+		if entry.DaemonPID <= 1 {
+			return directMatchVetoed, OwnershipNone
+		}
+		if entry.DaemonInstance != "" && currentInstance != "" && entry.DaemonInstance != currentInstance {
+			if entry.DaemonPID != selfPID && isAlive(entry.DaemonPID, byPID) {
+				return directMatchVetoed, OwnershipNone
+			}
+		} else if entry.DaemonPID != selfPID && isAlive(entry.DaemonPID, byPID) {
+			return directMatchVetoed, OwnershipNone
+		}
+		if entry.LaunchID == launchID {
+			hasAllowedRegistry = true
+		}
+	}
+
+	if isVerifiedRootProcess(p, rootPID, rootStartToken) {
+		return directMatchAllowed, OwnershipNativeLease
+	}
+	if hasAllowedRegistry {
+		return directMatchAllowed, OwnershipNativeLease
+	}
+	if p.envKnown() && p.isManaged() && p.envValue(EnvLaunchID) == launchID && (opID == "" || p.envValue(EnvOperationID) == opID) {
+		return directMatchAllowed, OwnershipManagedEnv
+	}
+	return directMatchAbsent, OwnershipNone
 }
 
 func evaluateOperationDirectWith(

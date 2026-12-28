@@ -26,6 +26,7 @@ type groupSignalOps struct {
 	probeGroup           func(pgid int) error
 	signalProc           verifiedProcessSignaler
 	signalAtomic         atomicProcessSignaler
+	guard                *launchGuardState
 }
 
 var (
@@ -176,21 +177,25 @@ func probeProcessGroup(pgid int) error {
 	return syscall.Kill(-pgid, 0)
 }
 
-func signalOwnedGroupPlatform(pgid int, sig syscall.Signal, rootPID int, rootStartToken string, tracked bool, tags LineageTags) error {
+func signalOwnedGroupPlatform(pgid int, sig syscall.Signal, rootPID int, rootStartToken string, tracked bool, tags LineageTags, guard *launchGuardState) error {
 	if pgid <= 0 {
 		return os.ErrProcessDone
 	}
 	if sig == 0 {
 		return killProcessGroup(pgid, sig)
 	}
-	return signalOwnedGroupWith(pgid, sig, rootPID, rootStartToken, tracked, tags, activeGroupSignalOps())
+	ops := activeGroupSignalOps()
+	ops.guard = guard
+	return signalOwnedGroupWith(pgid, sig, rootPID, rootStartToken, tracked, tags, ops)
 }
 
-func isOwnedGroupEmptyPlatform(pgid int, rootPID int, rootStartToken string, tracked bool, tags LineageTags) (bool, error) {
+func isOwnedGroupEmptyPlatform(pgid int, rootPID int, rootStartToken string, tracked bool, tags LineageTags, guard *launchGuardState) (bool, error) {
 	if pgid <= 0 {
 		return false, os.ErrProcessDone
 	}
-	return isOwnedGroupEmptyWith(pgid, rootPID, rootStartToken, tracked, tags, activeGroupSignalOps())
+	ops := activeGroupSignalOps()
+	ops.guard = guard
+	return isOwnedGroupEmptyWith(pgid, rootPID, rootStartToken, tracked, tags, ops)
 }
 
 func isVerifiedRootProcess(p lineageProcessInfo, rootPID int, rootStartToken string) bool {
@@ -224,16 +229,20 @@ func hasMatchingOwnerRegistryEntry(
 	pid int,
 	startToken string,
 	ownerOpID string,
+	ownerLaunchID string,
 	targetInstance string,
 	targetPID int,
 	tracked bool,
 	regIndex map[lineageTargetKey][]TrackedLineageEntry,
 ) bool {
-	if !tracked || ownerOpID == "" || pid <= 1 || startToken == "" || len(regIndex) == 0 {
+	if !tracked || (ownerOpID == "" && ownerLaunchID == "") || pid <= 1 || startToken == "" || len(regIndex) == 0 {
 		return false
 	}
 	for _, entry := range trackedEntriesForTarget(regIndex, pid, startToken) {
-		if entry.OperationID != ownerOpID {
+		if ownerLaunchID != "" && entry.LaunchID != "" && entry.LaunchID != ownerLaunchID {
+			continue
+		}
+		if ownerOpID != "" && entry.OperationID != ownerOpID {
 			continue
 		}
 		if entry.DaemonPID <= 1 || (targetPID > 1 && entry.DaemonPID != targetPID) {
@@ -252,6 +261,7 @@ func hasProvenOwnerIdentity(
 	rootPID int,
 	rootStartToken string,
 	ownerOpID string,
+	ownerLaunchID string,
 	targetInstance string,
 	targetPID int,
 	tracked bool,
@@ -263,13 +273,17 @@ func hasProvenOwnerIdentity(
 	if isVerifiedRootProcess(p, rootPID, rootStartToken) {
 		return true
 	}
-	if hasMatchingOwnerRegistryEntry(p.PID, p.StartToken, ownerOpID, targetInstance, targetPID, tracked, regIndex) {
+	if hasMatchingOwnerRegistryEntry(p.PID, p.StartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, regIndex) {
 		return true
 	}
-	if tracked && ownerOpID != "" && p.envKnown() && p.isManaged() &&
-		p.envValue(EnvOperationID) == ownerOpID &&
+	if tracked && p.envKnown() && p.isManaged() &&
 		!processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) {
-		return true
+		if ownerLaunchID != "" && p.envValue(EnvLaunchID) == ownerLaunchID {
+			return ownerOpID == "" || p.envValue(EnvOperationID) == ownerOpID
+		}
+		if ownerOpID != "" && p.envValue(EnvOperationID) == ownerOpID && !hasOtherLaunchEnv(p, ownerLaunchID) {
+			return true
+		}
 	}
 	return false
 }
@@ -307,6 +321,7 @@ func isProcessProtectedFromGroupOwner(
 	selfPID int,
 	selfAncestors map[int]bool,
 	ownerOpID string,
+	ownerLaunchID string,
 	targetInstance string,
 	targetPID int,
 	tracked bool,
@@ -337,11 +352,17 @@ func isProcessProtectedFromGroupOwner(
 		}
 	}
 	if tracked {
+		if hasOtherLaunchEnv(p, ownerLaunchID) || hasOtherRegistryLaunch(p.PID, p.StartToken, ownerLaunchID, regIndex) {
+			return true
+		}
 		if processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) ||
 			hasForeignRegistryDaemon(p.PID, p.StartToken, targetInstance, targetPID, regIndex) {
 			return true
 		}
 		for _, anc := range ancInfos {
+			if hasOtherLaunchEnv(anc, ownerLaunchID) || hasOtherRegistryLaunch(anc.PID, anc.StartToken, ownerLaunchID, regIndex) {
+				return true
+			}
 			if processOwnedByDifferentOrMissingDaemon(anc, targetInstance, targetPID) ||
 				hasForeignRegistryDaemon(anc.PID, anc.StartToken, targetInstance, targetPID, regIndex) {
 				return true
@@ -392,7 +413,7 @@ func isProcessProtectedFromGroupOwner(
 			}
 		}
 	}
-	provenOwner := hasProvenOwnerIdentity(p, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, regIndex)
+	provenOwner := hasProvenOwnerIdentity(p, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, regIndex)
 	// Fail closed when environment read failed/truncated: never pretend an
 	// unreadable environment is a verified untagged process. Only a pinned
 	// birth-verified root or a previously verified (PID, StartToken) registry
@@ -456,6 +477,7 @@ func makeOwnedPIDRevalidator(
 	rootPID int,
 	rootStartToken string,
 	ownerOpID string,
+	ownerLaunchID string,
 	targetInstance string,
 	targetPID int,
 	tracked bool,
@@ -481,6 +503,7 @@ func makeOwnedPIDRevalidator(
 			ops.selfPID,
 			selfAncestors,
 			ownerOpID,
+			ownerLaunchID,
 			targetInstance,
 			targetPID,
 			tracked,
@@ -498,13 +521,14 @@ func signalOwnedPID(
 	rootPID int,
 	rootStartToken string,
 	ownerOpID string,
+	ownerLaunchID string,
 	targetInstance string,
 	targetPID int,
 	tracked bool,
 	ops groupSignalOps,
 ) bool {
 	if ops.signalProc != nil {
-		revalidate := makeOwnedPIDRevalidator(pid, startToken, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, ops)
+		revalidate := makeOwnedPIDRevalidator(pid, startToken, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
 		return ops.signalProc(pid, startToken, sig, revalidate)
 	}
 	runCritical := func(send func() bool) bool {
@@ -543,6 +567,7 @@ func signalOwnedPID(
 					ops.selfPID,
 					selfAncestors,
 					ownerOpID,
+					ownerLaunchID,
 					targetInstance,
 					targetPID,
 					tracked,
@@ -595,12 +620,13 @@ func signalOwnedGroupWith(
 		targetPID = ops.selfPID
 	}
 	ownerOpID := tags.OperationID
+	ownerLaunchID := tags.LaunchID
 
 	snapResult, err := ops.snapshotWithStatus()
 	if err != nil {
 		// Enumeration failed: cannot prove pgid exclusivity, so NEVER send a
 		// whole-group -pgid signal. Fall back to strict per-PID validated signals.
-		signalUnverifiedGroupPerPID(pgid, sig, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, ops)
+		signalUnverifiedGroupPerPID(pgid, sig, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
 		return nil //nolint:nilerr // Intentional conservative per-PID fallback when process-table enumeration fails.
 	}
 	snapshot := snapResult.processes
@@ -611,8 +637,8 @@ func signalOwnedGroupWith(
 	}
 	selfAncestors := buildAncestors(ops.selfPID, byPID)
 	rootReused, rootNotLiveVerified := isRootStatusReusedOrUnverified(rootPID, rootStartToken, byPID)
-	if rootReused && tracked && ownerOpID != "" {
-		invalidateLaunchPGIDPlatform(pgid, rootStartToken, tags)
+	if rootReused && ops.guard != nil {
+		invalidateLaunchGuardPlatform(ops.guard)
 	}
 	rootLiveVerifiedInPGID := isRootLiveVerifiedInPGID(rootPID, pgid, rootStartToken, byPID)
 
@@ -641,7 +667,7 @@ func signalOwnedGroupWith(
 			continue
 		}
 		ancInfos := collectAncestorInfos(p.PID, byPID)
-		if !p.envKnown() && !hasProvenOwnerIdentity(p, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, regIndex) {
+		if !p.envKnown() && !hasProvenOwnerIdentity(p, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, regIndex) {
 			if live, ok := ops.inspectPID(p.PID); ok && live.StartToken == p.StartToken && live.envKnown() {
 				p = live
 				byPID[p.PID] = live
@@ -665,6 +691,7 @@ func signalOwnedGroupWith(
 			ops.selfPID,
 			selfAncestors,
 			ownerOpID,
+			ownerLaunchID,
 			targetInstance,
 			targetPID,
 			tracked,
@@ -768,6 +795,7 @@ func signalOwnedGroupWith(
 					ops.selfPID,
 					selfAncestors,
 					ownerOpID,
+					ownerLaunchID,
 					targetInstance,
 					targetPID,
 					tracked,
@@ -850,7 +878,7 @@ func signalOwnedGroupWith(
 		if p.StartToken == "" {
 			continue
 		}
-		signalOwnedPID(p.PID, p.StartToken, sig, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, ops)
+		signalOwnedPID(p.PID, p.StartToken, sig, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
 	}
 	return nil
 }
@@ -861,6 +889,7 @@ func signalUnverifiedGroupPerPID(
 	rootPID int,
 	rootStartToken string,
 	ownerOpID string,
+	ownerLaunchID string,
 	targetInstance string,
 	targetPID int,
 	tracked bool,
@@ -872,9 +901,15 @@ func signalUnverifiedGroupPerPID(
 	if rootPID > 1 && rootStartToken != "" {
 		candidates[rootPID] = rootStartToken
 	}
-	if tracked && ownerOpID != "" {
+	if tracked && (ownerOpID != "" || ownerLaunchID != "") {
 		for _, entry := range ops.snapshotRegistryEntries() {
-			if entry.OperationID != ownerOpID || entry.PID <= 1 || entry.StartToken == "" {
+			if entry.PID <= 1 || entry.StartToken == "" {
+				continue
+			}
+			if ownerLaunchID != "" && entry.LaunchID != "" && entry.LaunchID != ownerLaunchID {
+				continue
+			}
+			if ownerOpID != "" && entry.OperationID != ownerOpID {
 				continue
 			}
 			if entry.DaemonPID <= 1 || entry.DaemonPID != targetPID {
@@ -900,7 +935,7 @@ func signalUnverifiedGroupPerPID(
 		if live.PGID != pgid {
 			continue
 		}
-		signalOwnedPID(live.PID, expectedStartToken, sig, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, ops)
+		signalOwnedPID(live.PID, expectedStartToken, sig, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
 	}
 }
 
@@ -915,8 +950,8 @@ func isOwnedGroupEmptyWith(
 	ops = normalizeGroupSignalOps(ops)
 	err := ops.probeGroup(pgid)
 	if errors.Is(err, syscall.ESRCH) {
-		if tracked && tags.OperationID != "" {
-			invalidateLaunchPGIDPlatform(pgid, rootStartToken, tags)
+		if ops.guard != nil {
+			invalidateLaunchGuardPlatform(ops.guard)
 		}
 		return true, nil
 	}
@@ -945,10 +980,11 @@ func isOwnedGroupEmptyWith(
 		targetPID = ops.selfPID
 	}
 	ownerOpID := tags.OperationID
+	ownerLaunchID := tags.LaunchID
 	selfAncestors := buildAncestors(ops.selfPID, byPID)
 	rootReused, rootNotLiveVerified := isRootStatusReusedOrUnverified(rootPID, rootStartToken, byPID)
-	if rootReused && tracked && ownerOpID != "" {
-		invalidateLaunchPGIDPlatform(pgid, rootStartToken, tags)
+	if rootReused && ops.guard != nil {
+		invalidateLaunchGuardPlatform(ops.guard)
 	}
 	regEntries, activeOps := ops.snapshotRegistryAndActiveOps()
 	regIndex := indexRegistryEntriesByIdentity(regEntries)
@@ -965,7 +1001,7 @@ func isOwnedGroupEmptyWith(
 		// owned by this launch nor proven to belong to a reused root / foreign
 		// owner / resident, fail closed so WaitEmpty never falsely confirms
 		// cleanup while an identity-unknown process remains in pgid.
-		if !p.envKnown() && !hasProvenOwnerIdentity(p, rootPID, rootStartToken, ownerOpID, targetInstance, targetPID, tracked, regIndex) {
+		if !p.envKnown() && !hasProvenOwnerIdentity(p, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, regIndex) {
 			if !rootReused && !isProcessProtectedFromGroupOwner(
 				lineageProcessInfo{PID: p.PID, PPID: p.PPID, PGID: p.PGID, UID: p.UID, StartToken: p.StartToken, Name: p.Name, ExecPath: p.ExecPath, Args: p.Args, Env: p.Env, CWD: p.CWD},
 				ancInfos,
@@ -977,6 +1013,7 @@ func isOwnedGroupEmptyWith(
 				ops.selfPID,
 				selfAncestors,
 				ownerOpID,
+				ownerLaunchID,
 				targetInstance,
 				targetPID,
 				tracked,
@@ -998,6 +1035,7 @@ func isOwnedGroupEmptyWith(
 			ops.selfPID,
 			selfAncestors,
 			ownerOpID,
+			ownerLaunchID,
 			targetInstance,
 			targetPID,
 			tracked,
@@ -1027,6 +1065,7 @@ func isOwnedGroupEmptyWith(
 				ops.selfPID,
 				selfAncestors,
 				ownerOpID,
+				ownerLaunchID,
 				targetInstance,
 				targetPID,
 				tracked,

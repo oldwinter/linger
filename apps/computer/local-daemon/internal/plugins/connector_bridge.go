@@ -154,6 +154,7 @@ type connectorBridgeServer struct {
 	httpClient      *http.Client
 	httpSession     *httpMCPSession
 	closeOnce       sync.Once
+	closeErr        error
 }
 
 func openConnectorBridgeServer(
@@ -209,7 +210,6 @@ func (b *connectorBridgeServer) waitReady(ctx context.Context) error {
 }
 
 func (b *connectorBridgeServer) close() error {
-	var closeErr error
 	b.closeOnce.Do(func() {
 		b.cancel()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -223,12 +223,13 @@ func (b *connectorBridgeServer) close() error {
 		b.stdioSession = nil
 		initCloseErr := b.initCloseErr
 		b.mu.Unlock()
+		var sessionCloseErr error
 		if session != nil {
-			closeErr = session.close()
+			sessionCloseErr = session.close()
 		}
-		closeErr = errors.Join(closeErr, initCloseErr)
+		b.closeErr = errors.Join(sessionCloseErr, initCloseErr)
 	})
-	return closeErr
+	return b.closeErr
 }
 
 func (b *connectorBridgeServer) handle(w http.ResponseWriter, r *http.Request) {

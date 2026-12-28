@@ -115,11 +115,39 @@ func (c *PiCatalog) Merge(diagnostics []provider.RuntimeDiagnostic, source *Over
 // saved endpoint alongside it.
 // External subscription Runtimes (Codex, Claude, Antigravity) are never
 // modified.
+func filterOversizedManagedByokModels(models []provider.RuntimeModel) ([]provider.RuntimeModel, bool) {
+	var filtered []provider.RuntimeModel
+	for i, model := range models {
+		if IsByokRuntimeModel(model.ID) && len(model.ID) > maxRuntimeModelSelectorBytes {
+			if filtered == nil {
+				filtered = make([]provider.RuntimeModel, 0, len(models)-1)
+				filtered = append(filtered, models[:i]...)
+			}
+			continue
+		}
+		if filtered != nil {
+			filtered = append(filtered, model)
+		}
+	}
+	if filtered == nil {
+		return models, false
+	}
+	return filtered, true
+}
+
 func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *OverlayState, endpoints []PiCapabilities) []provider.RuntimeDiagnostic {
 	shaped := append([]provider.RuntimeDiagnostic(nil), diagnostics...)
 	changed := false
 	for index, diagnostic := range shaped {
 		if diagnostic.Type != "pi" || len(diagnostic.Models) == 0 {
+			continue
+		}
+		if filtered, dropped := filterOversizedManagedByokModels(diagnostic.Models); dropped {
+			diagnostic.Models = filtered
+			shaped[index].Models = filtered
+			changed = true
+		}
+		if len(diagnostic.Models) == 0 {
 			continue
 		}
 		if source != nil && source.Mode == "byok" && source.RuntimeModel != "" && source.ModelLabel != "" {

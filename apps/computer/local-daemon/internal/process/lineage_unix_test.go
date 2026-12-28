@@ -921,8 +921,8 @@ func TestRunLineageReapNeverSIGKILLsNewRound2TargetAndHandlesRescanOrProbeErrors
 		if len(sigkillPIDs) != 1 || sigkillPIDs[0] != 711 {
 			t.Fatalf("sigkillPIDs = %v, want ONLY [711] (newly appeared PID 712 must not receive SIGKILL without SIGTERM)", sigkillPIDs)
 		}
-		if report.Remaining != 0 {
-			t.Fatalf("expected PID 711 confirmed exited, got %+v", report)
+		if report.Remaining != 1 || len(report.Survivors) != 1 || report.Survivors[0].PID != 712 || report.Survivors[0].Code != "new_target_pending" {
+			t.Fatalf("expected PID 711 exited and newly discovered PID 712 reported as new_target_pending, got %+v", report)
 		}
 	})
 

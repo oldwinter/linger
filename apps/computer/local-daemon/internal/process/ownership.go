@@ -21,9 +21,11 @@ type ownership struct {
 	started          bool
 	rootExited       bool
 	lineageTracked   bool
+	launchID         string
 	lineageRootPID   int
 	lineageRootToken string
 	lineageTags      LineageTags
+	lineageGuard     *launchGuardState
 }
 
 // Keys represent launches, not reusable operating-system process numbers.
@@ -53,6 +55,20 @@ func start(cmd *exec.Cmd, options runOptions) error {
 		return errors.New("command already has process ownership")
 	}
 	Prepare(cmd)
+	var preTags LineageTags
+	var preTracked bool
+	var preGuard *launchGuardState
+	if tags, ok := extractLineageTagsFromEnv(cmd.Env); ok {
+		launchID := newLaunchID()
+		tags.LaunchID = launchID
+		cmd.Env = withEnvOverride(cmd.Env, EnvLaunchID, launchID)
+		preTags = tags
+		preTracked = true
+		preGuard = newLaunchGuardState()
+		lease.launchID = launchID
+		lease.lineageTags = tags
+		lease.lineageGuard = preGuard
+	}
 	err := lease.resource.create(cmd, options)
 	if err == nil {
 		err = cmd.Start()
@@ -61,27 +77,31 @@ func start(cmd *exec.Cmd, options runOptions) error {
 	var trackedPGID int
 	var trackedToken string
 	var trackedTags LineageTags
+	var trackedGuard *launchGuardState
 	if err == nil {
 		err = lease.resource.attach(cmd)
 		lease.started = err == nil
 		if err == nil && cmd.Process != nil {
 			lease.lineageRootPID = cmd.Process.Pid
 			lease.lineageRootToken = lookupProcessStartTokenPlatform(cmd.Process.Pid)
-			if tags, ok := extractLineageTagsFromEnv(cmd.Env); ok {
+			if preTracked {
 				lease.lineageTracked = true
-				lease.lineageTags = tags
 				trackedPID = cmd.Process.Pid
 				trackedPGID = lease.resource.processGroupID()
 				trackedToken = lease.lineageRootToken
-				trackedTags = tags
+				trackedTags = preTags
+				trackedGuard = preGuard
 			}
 		}
 	}
 	lease.mu.Unlock()
-	if trackedPID > 1 {
-		trackLineageProcessPlatform(trackedPID, trackedToken, trackedTags)
-		if trackedPGID > 1 && trackedToken != "" {
-			registerLaunchWatcherPlatform(lease, trackedPGID, trackedPID, trackedToken, trackedTags)
+	if trackedPID > 1 && preTracked {
+		// Register the kernel event watcher FIRST so fork/exit events are
+		// captured within microseconds of cmd.Start(), and any missed root
+		// registration is recorded on trackedGuard as an observation gap.
+		registerLaunchWatcherPlatform(lease, trackedPGID, trackedPID, trackedToken, trackedTags, trackedGuard)
+		if trackedToken != "" {
+			trackLineageProcessPlatform(trackedPID, trackedToken, trackedTags)
 		}
 	}
 	if err != nil {
@@ -104,14 +124,16 @@ func MarkRootExited(cmd *exec.Cmd) {
 		return
 	}
 	var (
+		lease              *ownership
 		tracked            bool
 		pgid               int
 		rootPID            int
 		immutableRootToken string
 		tags               LineageTags
+		guard              *launchGuardState
 	)
 	if v, ok := launches.Load(cmd); ok {
-		lease := v.(*ownership)
+		lease = v.(*ownership)
 		lease.mu.Lock()
 		wasExited := lease.rootExited
 		lease.rootExited = true
@@ -121,11 +143,15 @@ func MarkRootExited(cmd *exec.Cmd) {
 			rootPID = lease.lineageRootPID
 			immutableRootToken = lease.lineageRootToken
 			tags = lease.lineageTags
+			guard = lease.lineageGuard
 		}
 		lease.mu.Unlock()
 	}
-	if tracked && pgid > 1 && immutableRootToken != "" {
-		snapshotLaunchDescendantsPlatform(pgid, rootPID, immutableRootToken, true, tags)
+	if tracked {
+		syncLaunchWatcherBarrierPlatform(lease)
+		if pgid > 1 && immutableRootToken != "" {
+			snapshotLaunchDescendantsPlatform(pgid, rootPID, immutableRootToken, true, tags, guard)
+		}
 	}
 }
 
@@ -150,8 +176,60 @@ func SnapshotLaunchDescendants(cmd *exec.Cmd) {
 	immutableRootToken := lease.lineageRootToken
 	rootExited := lease.rootExited
 	tags := lease.lineageTags
+	guard := lease.lineageGuard
 	lease.mu.Unlock()
-	snapshotLaunchDescendantsPlatform(pgid, rootPID, immutableRootToken, rootExited, tags)
+	syncLaunchWatcherBarrierPlatform(lease)
+	if pgid > 1 && immutableRootToken != "" {
+		snapshotLaunchDescendantsPlatform(pgid, rootPID, immutableRootToken, rootExited, tags, guard)
+	}
+}
+
+// HasObservationGap reports whether process-lineage observation for cmd
+// encountered a gap (for example a missed root watch registration or an
+// unattributable fork+exit) such that detached descendant escape cannot be
+// ruled out.
+func HasObservationGap(cmd *exec.Cmd) bool {
+	if cmd == nil {
+		return false
+	}
+	v, ok := launches.Load(cmd)
+	if !ok {
+		return false
+	}
+	lease := v.(*ownership)
+	lease.mu.Lock()
+	tracked := lease.lineageTracked
+	guard := lease.lineageGuard
+	lease.mu.Unlock()
+	if !tracked || guard == nil {
+		return false
+	}
+	syncLaunchWatcherBarrierPlatform(lease)
+	return guard.hasObservationGap()
+}
+
+// ReapLaunchLineage terminates verified descendants belonging strictly to cmd's
+// own launch without touching live sibling launches sharing the same OperationID.
+func ReapLaunchLineage(cmd *exec.Cmd, budget time.Duration) ReapReport {
+	if cmd == nil {
+		return ReapReport{}
+	}
+	v, ok := launches.Load(cmd)
+	if !ok {
+		return ReapReport{}
+	}
+	lease := v.(*ownership)
+	lease.mu.Lock()
+	tracked := lease.started && lease.lineageTracked
+	lease.mu.Unlock()
+	if !tracked {
+		return ReapReport{}
+	}
+	syncLaunchWatcherBarrierPlatform(lease)
+	if budget <= 0 {
+		return reapLaunchLineagePlatform(lease)
+	}
+	return reapLaunchLineageBoundedPlatform(lease, budget)
 }
 
 // Wait waits for an owned command started via Start or StartDirectChild and
@@ -183,9 +261,13 @@ func Signal(cmd *exec.Cmd, signal syscall.Signal) error {
 	immutableRootToken := lease.lineageRootToken
 	rootExited := lease.rootExited
 	tags := lease.lineageTags
+	guard := lease.lineageGuard
 	lease.mu.Unlock()
 	if tracked && (signal == syscall.SIGTERM || signal == syscall.SIGKILL) {
-		snapshotLaunchDescendantsPlatform(pgid, rootPID, immutableRootToken, rootExited, tags)
+		syncLaunchWatcherBarrierPlatform(lease)
+		if pgid > 1 && immutableRootToken != "" {
+			snapshotLaunchDescendantsPlatform(pgid, rootPID, immutableRootToken, rootExited, tags, guard)
+		}
 	}
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
@@ -196,7 +278,7 @@ func Signal(cmd *exec.Cmd, signal syscall.Signal) error {
 	if lease.rootExited {
 		rootToken = ""
 	}
-	return lease.resource.signal(signal, rootPID, rootToken, tracked, tags)
+	return lease.resource.signal(signal, rootPID, rootToken, tracked, tags, guard)
 }
 
 // WaitEmpty verifies the owned OS container. It does not infer successful
@@ -214,14 +296,14 @@ func WaitEmpty(cmd *exec.Cmd, budget time.Duration) bool {
 		lease := v.(*ownership)
 		lease.mu.Lock()
 		rootToken := lease.lineageRootToken
-		immutableRootToken := lease.lineageRootToken
 		if lease.rootExited {
 			rootToken = ""
 		}
 		pgid := lease.resource.processGroupID()
 		tracked := lease.lineageTracked
 		tags := lease.lineageTags
-		empty, err := lease.resource.empty(lease.lineageRootPID, rootToken, tracked, tags)
+		guard := lease.lineageGuard
+		empty, err := lease.resource.empty(lease.lineageRootPID, rootToken, tracked, tags, guard)
 		started := lease.started
 		lease.mu.Unlock()
 		if !started || err != nil {
@@ -229,7 +311,7 @@ func WaitEmpty(cmd *exec.Cmd, budget time.Duration) bool {
 		}
 		if empty {
 			if tracked && pgid > 1 {
-				invalidateLaunchPGIDPlatform(pgid, immutableRootToken, tags)
+				invalidateLaunchGuardPlatform(guard)
 			}
 			return true
 		}
@@ -247,6 +329,10 @@ func Release(cmd *exec.Cmd) {
 	if v, ok := launches.LoadAndDelete(cmd); ok {
 		lease := v.(*ownership)
 		unregisterLaunchWatcherPlatform(lease)
+		retireLaunchGuardPlatform(lease.lineageGuard)
+		if lease.lineageTracked && lease.launchID != "" {
+			pruneDeadLaunchEntriesPlatform(lease.launchID)
+		}
 		lease.mu.Lock()
 		defer lease.mu.Unlock()
 		lease.resource.close()
@@ -264,6 +350,16 @@ func RunWindowed(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration) e
 func RunDirectChild(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration) error {
 	return runOwned(ctx, cmd, pipeBudget, runOptions{directChildOnly: true})
 }
+
+func hasNewTargetPendingSurvivor(survivors []ReapSurvivor) bool {
+	for _, s := range survivors {
+		if s.Code == "new_target_pending" {
+			return true
+		}
+	}
+	return false
+}
+
 func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, options runOptions) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -275,12 +371,16 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 	if cmd.Cancel != nil {
 		cmd.Cancel = func() error { return Signal(cmd, syscall.SIGKILL) }
 	}
-	var lineageOpID string
-	if tags, tracked := extractLineageTagsFromEnv(cmd.Env); tracked {
-		lineageOpID = tags.OperationID
-	}
 	if err := start(cmd, options); err != nil {
 		return err
+	}
+	var lease *ownership
+	var tracked bool
+	if v, ok := launches.Load(cmd); ok {
+		lease = v.(*ownership)
+		lease.mu.Lock()
+		tracked = lease.lineageTracked
+		lease.mu.Unlock()
 	}
 	finished := make(chan error, 1)
 	go func() {
@@ -321,28 +421,59 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 		}
 	}
 	cleanupDeadline := time.Now().Add(cleanupBudget)
-	SnapshotLaunchDescendants(cmd)
-	stopErr := Signal(cmd, syscall.SIGKILL)
-	var lineageRemaining int
-	if lineageOpID != "" {
-		lineageRemaining = reapOperationLineageBoundedPlatform(lineageOpID, time.Until(cleanupDeadline)).Remaining
-	}
-	groupEmpty := WaitEmpty(cmd, max(time.Until(cleanupDeadline), 0))
-	if groupEmpty && lineageOpID != "" && lineageRemaining > 0 {
-		lineageRemaining = reapOperationLineageBoundedPlatform(lineageOpID, max(time.Until(cleanupDeadline), 0)).Remaining
+	var (
+		stopErr          error
+		lineageRemaining int
+		groupEmpty       bool
+	)
+	const maxSyncReapPasses = 6
+	for pass := 0; pass < maxSyncReapPasses; pass++ {
+		SnapshotLaunchDescendants(cmd)
+		if err := Signal(cmd, syscall.SIGKILL); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			stopErr = errors.Join(stopErr, err)
+		}
+		var rep ReapReport
+		if tracked {
+			rep = reapLaunchLineageBoundedPlatform(lease, max(time.Until(cleanupDeadline), 0))
+			lineageRemaining = rep.Remaining
+		}
+		if lineageRemaining > 0 {
+			groupEmpty = WaitEmpty(cmd, 0)
+		} else {
+			groupEmpty = WaitEmpty(cmd, max(time.Until(cleanupDeadline), 0))
+		}
+		if groupEmpty && lineageRemaining == 0 {
+			break
+		}
+		if !time.Now().Before(cleanupDeadline) {
+			break
+		}
+		if groupEmpty && lineageRemaining > 0 && !hasNewTargetPendingSurvivor(rep.Survivors) {
+			break
+		}
 	}
 	if groupEmpty && lineageRemaining == 0 {
+		hasGap := tracked && HasObservationGap(cmd)
 		Release(cmd)
+		if hasGap {
+			return errors.Join(result, stopErr, ErrCleanupUnconfirmed)
+		}
 		return result
 	}
 	// Retain OS ownership handles and continue verified reaping in the
-	// background until BOTH the owned process group AND the launch-specific
-	// verified lineage actually drain.
-	go reapOwnedBackground(cmd, lineageOpID)
-	return errors.Join(result, stopErr, errors.New("owned command cleanup could not be confirmed"))
+	// background until BOTH the owned process group AND this launch's verified
+	// lineage actually drain (never touching sibling launches sharing opID).
+	go reapOwnedBackground(cmd, lease)
+	return errors.Join(result, stopErr, ErrCleanupUnconfirmed)
 }
 
-func reapOwnedBackground(cmd *exec.Cmd, opID string) {
+func reapOwnedBackground(cmd *exec.Cmd, lease *ownership) {
+	tracked := false
+	if lease != nil {
+		lease.mu.Lock()
+		tracked = lease.lineageTracked
+		lease.mu.Unlock()
+	}
 	for delay := 25 * time.Millisecond; ; delay = min(2*delay, time.Second) {
 		SnapshotLaunchDescendants(cmd)
 		groupEmpty := WaitEmpty(cmd, 0)
@@ -350,8 +481,8 @@ func reapOwnedBackground(cmd *exec.Cmd, opID string) {
 			_ = Signal(cmd, syscall.SIGKILL)
 		}
 		lineageRemaining := 0
-		if opID != "" {
-			lineageRemaining = ReapOperationLineage(opID, "").Remaining
+		if tracked {
+			lineageRemaining = reapLaunchLineagePlatform(lease).Remaining
 		}
 		if (groupEmpty || WaitEmpty(cmd, 0)) && lineageRemaining == 0 {
 			Release(cmd)

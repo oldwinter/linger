@@ -67,18 +67,18 @@ func (r *platformResource) attach(cmd *exec.Cmd) error {
 	return winprocess.Resume(cmd.Process.Pid)
 }
 func (*platformResource) processGroupID() int { return 0 }
-func (r *platformResource) signal(syscall.Signal, int, string, bool, LineageTags) error {
+func (r *platformResource) signal(syscall.Signal, int, string, bool, LineageTags, *launchGuardState) error {
 	if r.handle == 0 {
 		return os.ErrProcessDone
 	}
 	// empty also records current members, so a terminated process stays
 	// observable after it leaves the job's active count.
-	if empty, err := r.empty(0, "", false, LineageTags{}); err == nil && empty {
+	if empty, err := r.empty(0, "", false, LineageTags{}, nil); err == nil && empty {
 		return nil
 	}
 	return windows.TerminateJobObject(r.handle, 1)
 }
-func (r *platformResource) empty(int, string, bool, LineageTags) (bool, error) {
+func (r *platformResource) empty(int, string, bool, LineageTags, *launchGuardState) (bool, error) {
 	if r.handle == 0 {
 		return false, os.ErrProcessDone
 	}
