@@ -145,6 +145,7 @@ class WorldRadioController(
         }
         refreshNetworkStatus()
         val current = _state.value
+        WorldRadioPlaybackBus.setAirGapped(current.airGappedMode)
         val decision = WorldRadioPlaybackMachine.evaluatePlayRequest(
             station = station,
             isOnline = current.isOnline,
@@ -321,21 +322,27 @@ class WorldRadioController(
     }
 
     fun setAirGappedMode(enabled: Boolean) {
+        // Update controller state first so any error emitted when in-flight sockets cancel
+        // observes airGappedMode=true, then propagate fail-closed to the playback service
+        // BEFORE stopping ExoPlayer so sockets abort immediately and MediaSession cannot resume.
         _state.update { st ->
             st.copy(
                 airGappedMode = enabled,
                 playbackReason = if (enabled) WorldRadioPlaybackReason.OFFLINE_AIRGAPPED else WorldRadioPlaybackReason.NONE,
             )
         }
-        if (enabled && !_state.value.ambientPlaying) {
+        WorldRadioPlaybackBus.setAirGapped(enabled)
+        if (enabled) {
             stopExoPlayerOnly()
             bufferWatchdogJob?.cancel()
-            _state.update {
-                it.copy(
-                    playbackStatus = WorldRadioPlaybackStatus.OFFLINE_BLOCKED,
-                    playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
-                    networkMode = WorldRadioNetworkMode.OFFLINE_BLOCKED,
-                )
+            if (!_state.value.ambientPlaying) {
+                _state.update {
+                    it.copy(
+                        playbackStatus = WorldRadioPlaybackStatus.OFFLINE_BLOCKED,
+                        playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
+                        networkMode = WorldRadioNetworkMode.OFFLINE_BLOCKED,
+                    )
+                }
             }
             syncTimersLoop()
         }
@@ -737,7 +744,13 @@ class WorldRadioController(
                     mediaController = mc
                     val pending = pendingPlayStation
                     pendingPlayStation = null
-                    if (pending != null && !_state.value.ambientPlaying && !_state.value.isEffectivelyOffline) {
+                    if (_state.value.airGappedMode) {
+                        runCatching {
+                            mc.pause()
+                            mc.stop()
+                            mc.clearMediaItems()
+                        }
+                    } else if (pending != null && !_state.value.ambientPlaying && !_state.value.isEffectivelyOffline) {
                         applyStationToController(mc, pending)
                     }
                 } else {

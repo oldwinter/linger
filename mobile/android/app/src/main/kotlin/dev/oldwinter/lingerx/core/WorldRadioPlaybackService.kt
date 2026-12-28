@@ -2,6 +2,8 @@ package dev.oldwinter.lingerx.core
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -11,10 +13,6 @@ import androidx.media3.common.Metadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DataSource
-import androidx.media3.datasource.DataSpec
-import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.metadata.icy.IcyInfo
@@ -28,11 +26,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Process-local telemetry & control bus bridging [WorldRadioPlaybackService] and [WorldRadioController].
- * Keeps live ICY StreamTitle updates, playback state, error signals, and lock-screen
- * "Skip Next = Roam Next Station" commands decoupled and lifecycle-safe.
+ * Keeps live ICY StreamTitle updates, playback state, error signals, fail-closed Air-Gap state,
+ * and lock-screen "Skip Next = Roam Next Station" commands decoupled and lifecycle-safe.
  */
 object WorldRadioPlaybackBus {
     data class ServiceState(
@@ -51,6 +51,27 @@ object WorldRadioPlaybackBus {
 
     private val _roamNextRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val roamNextRequests: SharedFlow<Unit> = _roamNextRequests.asSharedFlow()
+
+    // Survives MediaSessionService destroy/recreate so enabling Air-Gap remains enforced fail-closed.
+    private val airGappedFlag = AtomicBoolean(false)
+    private val airGapCancelListener = AtomicReference<(() -> Unit)?>(null)
+
+    fun isAirGapped(): Boolean = airGappedFlag.get()
+
+    fun setAirGapped(enabled: Boolean) {
+        airGappedFlag.set(enabled)
+        if (enabled) {
+            runCatching { airGapCancelListener.get()?.invoke() }
+        }
+    }
+
+    internal fun setAirGapCancelListener(listener: (() -> Unit)?) {
+        airGapCancelListener.set(listener)
+    }
+
+    internal fun clearAirGapCancelListener(expected: () -> Unit) {
+        airGapCancelListener.compareAndSet(expected, null)
+    }
 
     fun updateStationContext(name: String, location: String) {
         _state.update {
@@ -98,51 +119,43 @@ object WorldRadioPlaybackBus {
     fun reset() {
         _state.value = ServiceState()
     }
+
+    internal fun resetForTests() {
+        airGappedFlag.set(false)
+        airGapCancelListener.set(null)
+        _state.value = ServiceState()
+    }
 }
 
 /**
  * Native Android Media3 [MediaSessionService] for World Radio HTTPS streaming:
- * - Strictly disables cross-protocol redirects (https -> http is blocked).
+ * - Enforces public-HTTPS-only SSRF, per-hop redirect (max 5), connect-time DNS public-IP,
+ *   `Proxy.NO_PROXY`, TLS 1.2+, and Air-Gap invariants via [WorldRadioHttpDataSource].
  * - Automatically pauses when headphones/Bluetooth disconnect (`setHandleAudioBecomingNoisy(true)`).
  * - Participates in Android audio focus (`USAGE_MEDIA` / `CONTENT_TYPE_MUSIC`, `handleAudioFocus = true`)
  *   so calls, QuickTalk, Live Voice, and Daily Briefing duck or pause radio cleanly.
  * - Extracts live ICY `IcyInfo.title` Now Playing metadata with zero microphone permissions.
- * - Exposes lock-screen & notification `Play/Pause` + `Skip Next (= Roam Next Station)` controls.
+ * - Exposes lock-screen & notification `Play/Pause` + `Skip Next (= Roam Next Station)` controls
+ *   with fail-closed Air-Gap gating on `prepare()` / `play()` / `setPlayWhenReady(true)`.
  */
 @OptIn(UnstableApi::class)
 class WorldRadioPlaybackService : MediaSessionService() {
 
     private var exoPlayer: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
+    private var streamClient: WorldRadioHttpStreamClient? = null
+    private var airGapTeardownCallback: (() -> Unit)? = null
 
     override fun onCreate() {
         super.onCreate()
 
-        // Enforce strict HTTPS without silent downgrade redirects and fast 4s dead-stream timeout.
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("LingerX-WorldRadio/1.0 (Android; Media3)")
-            .setConnectTimeoutMs(WorldRadioPlaybackMachine.BUFFER_TIMEOUT_MS.toInt())
-            .setReadTimeoutMs(WorldRadioPlaybackMachine.BUFFER_TIMEOUT_MS.toInt())
-            .setAllowCrossProtocolRedirects(false)
-            .setDefaultRequestProperties(mapOf("Icy-MetaData" to "1"))
-
-        val guardedFactory = DataSource.Factory {
-            val delegate = httpFactory.createDataSource()
-            object : DataSource by delegate {
-                override fun open(dataSpec: DataSpec): Long {
-                    val targetUrl = dataSpec.uri.toString()
-                    if (!WorldRadioUrlGuard.isSafeHttpsStreamUrl(targetUrl)) {
-                        throw HttpDataSource.HttpDataSourceException(
-                            "Blocked unsafe World Radio stream target",
-                            dataSpec,
-                            PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED,
-                            HttpDataSource.HttpDataSourceException.TYPE_OPEN,
-                        )
-                    }
-                    return delegate.open(dataSpec)
-                }
-            }
-        }
+        val client = WorldRadioHttpStreamClient.createProduction(
+            connectTimeoutMs = WorldRadioPlaybackMachine.BUFFER_TIMEOUT_MS,
+            readTimeoutMs = WorldRadioPlaybackMachine.BUFFER_TIMEOUT_MS,
+            isAirGapped = WorldRadioPlaybackBus::isAirGapped,
+        )
+        streamClient = client
+        val guardedFactory = WorldRadioHttpDataSource.Factory(client)
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -154,6 +167,22 @@ class WorldRadioPlaybackService : MediaSessionService() {
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .build()
+
+        val mainHandler = Handler(Looper.getMainLooper())
+        val onAirGapEnabled: () -> Unit = {
+            client.cancelAll()
+            mainHandler.post {
+                if (exoPlayer === player && WorldRadioPlaybackBus.isAirGapped()) {
+                    runCatching {
+                        player.pause()
+                        player.stop()
+                        player.clearMediaItems()
+                    }
+                }
+            }
+        }
+        airGapTeardownCallback = onAirGapEnabled
+        WorldRadioPlaybackBus.setAirGapCancelListener(onAirGapEnabled)
 
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -213,11 +242,43 @@ class WorldRadioPlaybackService : MediaSessionService() {
 
             override fun hasNextMediaItem(): Boolean = true
 
+            override fun prepare() {
+                if (WorldRadioPlaybackBus.isAirGapped()) {
+                    player.pause()
+                    player.stop()
+                    player.clearMediaItems()
+                    return
+                }
+                super.prepare()
+            }
+
+            override fun play() {
+                if (WorldRadioPlaybackBus.isAirGapped()) {
+                    player.pause()
+                    player.stop()
+                    player.clearMediaItems()
+                    return
+                }
+                super.play()
+            }
+
+            override fun setPlayWhenReady(playWhenReady: Boolean) {
+                if (playWhenReady && WorldRadioPlaybackBus.isAirGapped()) {
+                    player.pause()
+                    player.stop()
+                    player.clearMediaItems()
+                    return
+                }
+                super.setPlayWhenReady(playWhenReady)
+            }
+
             override fun seekToNext() {
+                if (WorldRadioPlaybackBus.isAirGapped()) return
                 WorldRadioPlaybackBus.requestRoamNext()
             }
 
             override fun seekToNextMediaItem() {
+                if (WorldRadioPlaybackBus.isAirGapped()) return
                 WorldRadioPlaybackBus.requestRoamNext()
             }
 
@@ -267,12 +328,16 @@ class WorldRadioPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        airGapTeardownCallback?.let { WorldRadioPlaybackBus.clearAirGapCancelListener(it) }
+        airGapTeardownCallback = null
         mediaSession?.run {
             release()
         }
         mediaSession = null
         exoPlayer?.release()
         exoPlayer = null
+        streamClient?.shutdown()
+        streamClient = null
         WorldRadioPlaybackBus.reset()
         super.onDestroy()
     }
