@@ -1,5 +1,5 @@
 import { AiBrain01Icon, ArrowDown01Icon } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import type { Message } from "@/i18n/messages";
@@ -18,6 +18,10 @@ import type {
 
 type AgentChangeView = NonNullable<DecisionMessageCard["agent_change"]>;
 type AgentChange = AgentChangeView["changes"][number];
+
+const LazySkillReviewDecision = lazy(async () => ({
+  default: (await import("./decision-skill-review-view")).SkillReviewDecision,
+}));
 
 const fieldNames: Record<string, Message<string>> = {
   description: cardsMessages.agentFieldDescription,
@@ -45,6 +49,25 @@ export function AgentChangeDecision(props: RoomMessageCardProps) {
   const [open, setOpen] = useState(false);
   const change = card.agent_change;
   if (!change) return null;
+
+  if (
+    change.skill_review &&
+    (change.action === "skill_publish" || change.action === "skill_install")
+  ) {
+    return (
+      <Suspense fallback={null}>
+        <LazySkillReviewDecision
+          agentName={change.agent_name}
+          card={card}
+          decision={decision}
+          open={open}
+          onOpenChange={setOpen}
+          review={change.skill_review}
+        />
+      </Suspense>
+    );
+  }
+
   const create = change.action === "create";
   const changes = validAgentChanges(change.changes);
   const description = changes.find(

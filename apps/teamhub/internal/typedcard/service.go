@@ -10,7 +10,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -29,18 +31,21 @@ var (
 
 // CreateResult is a card command's response and the card it names.
 type CreateResult struct {
-	Status     int
-	Body       []byte
-	Replay     bool
-	MessageID  string
-	DecisionID string
-	ExpiresAt  *time.Time
+	Status       int
+	Body         []byte
+	Replay       bool
+	MessageID    string
+	DecisionID   string
+	ExpiresAt    *time.Time
+	DecisionView json.RawMessage
 }
 
 type Service struct {
 	pool *pgxpool.Pool
 	// txBeginner overrides pool.Begin in unit tests; nil in production.
 	txBeginner func(context.Context) (pgx.Tx, error)
+	// jobInserter overrides jobs.InsertTx in unit tests; nil in production.
+	jobInserter func(context.Context, pgx.Tx, river.JobArgs, *river.InsertOpts) error
 
 	// mu guards all runtime-installed hook fields below so startup wiring or
 	// test reconfiguration cannot race with concurrent requests and workers.
@@ -54,6 +59,8 @@ type Service struct {
 	onboardingWebSearchNeeded OnboardingWebSearchNeeded
 	// executors run approved decisions by kind; the app registers them.
 	executors map[string]DecisionExecutor
+	// cleanups release staged resources when a decision is denied or expires.
+	cleanups map[string]DecisionCleanupHook
 	// herdrDeliverer types herdr answer cards' answers; the app installs it.
 	herdrDeliverer HerdrDeliverer
 	// herdrCoreDeliverer delivers herdr-core answer cards' text or keys; the app installs it.
@@ -81,6 +88,36 @@ type DecisionSettledEvent struct {
 
 // DecisionSettledHook reacts post-commit after a Human decides a Typed Card.
 type DecisionSettledHook func(ctx context.Context, event DecisionSettledEvent) error
+
+// DecisionCleanupHook releases staged resources after a decision terminates
+// without executing (for example, explicit denial or expiry).
+type DecisionCleanupHook func(ctx context.Context, decisionID, status string, request json.RawMessage)
+
+// RegisterDecisionCleanup installs a post-commit cleanup callback for decisions
+// of kind that transition to denied or expired.
+func (s *Service) RegisterDecisionCleanup(kind string, hook DecisionCleanupHook) {
+	if s == nil || kind == "" || hook == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.cleanups == nil {
+		s.cleanups = make(map[string]DecisionCleanupHook)
+	}
+	s.cleanups[kind] = hook
+	s.mu.Unlock()
+}
+
+func (s *Service) runDecisionCleanup(ctx context.Context, kind, decisionID, status string, request json.RawMessage) {
+	if s == nil || kind == "" {
+		return
+	}
+	s.mu.RLock()
+	hook := s.cleanups[kind]
+	s.mu.RUnlock()
+	if hook != nil {
+		hook(ctx, decisionID, status, request)
+	}
+}
 
 // OnDecisionSettled registers a post-commit hook invoked after a Human commits
 // a decision on a Typed Card.
@@ -114,6 +151,13 @@ func (s *Service) beginTx(ctx context.Context) (pgx.Tx, error) {
 		return s.txBeginner(ctx)
 	}
 	return s.pool.Begin(ctx)
+}
+
+func (s *Service) insertJobTx(ctx context.Context, tx pgx.Tx, args river.JobArgs, opts *river.InsertOpts) error {
+	if s.jobInserter != nil {
+		return s.jobInserter(ctx, tx, args, opts)
+	}
+	return jobs.InsertTx(ctx, tx, args, opts)
 }
 
 func (s *Service) connectionAuthorizer() ConnectionAuthorizer {

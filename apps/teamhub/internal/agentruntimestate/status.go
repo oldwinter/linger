@@ -490,12 +490,13 @@ type normalizedPresentationEvent struct {
 }
 
 type workingStatusEvent struct {
-	Type       string     `json:"type"`
-	Status     string     `json:"status"`
-	Stage      *string    `json:"stage,omitempty"`
-	QueueAhead *int32     `json:"queue_ahead,omitempty"`
-	Title      *string    `json:"title,omitempty"`
-	GoalState  *GoalState `json:"goal_state,omitempty"`
+	Type         string        `json:"type"`
+	Status       string        `json:"status"`
+	Stage        *string       `json:"stage,omitempty"`
+	QueueAhead   *int32        `json:"queue_ahead,omitempty"`
+	Title        *string       `json:"title,omitempty"`
+	GoalState    *GoalState    `json:"goal_state,omitempty"`
+	McpDiagnosis *McpDiagnosis `json:"mcp_diagnosis,omitempty"`
 }
 
 type stoppedStatusEvent struct {
@@ -637,6 +638,13 @@ func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentat
 				return normalizedPresentationEvent{}, ErrInvalid
 			}
 			event.GoalState = normalizedGoal
+		}
+		if event.McpDiagnosis != nil {
+			normalized, err := ValidateAndNormalizeMcpDiagnosis(event.McpDiagnosis)
+			if err != nil {
+				return normalizedPresentationEvent{}, ErrInvalid
+			}
+			event.McpDiagnosis = normalized
 		}
 		return normalizedEvent(event.Type, event)
 	case "plan.updated":

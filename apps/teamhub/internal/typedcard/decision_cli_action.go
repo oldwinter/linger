@@ -672,21 +672,22 @@ func verifyCliActionExecutionOwnership(
 	return nil
 }
 
-func decisionMetaOfMessage(ctx context.Context, tx pgx.Tx, messageID string) (string, *time.Time, error) {
+func decisionMetaOfMessage(ctx context.Context, tx pgx.Tx, messageID string) (string, *time.Time, json.RawMessage, error) {
 	var (
 		id        string
 		expiresAt pgtype.Timestamptz
+		view      json.RawMessage
 	)
-	err := tx.QueryRow(ctx, `SELECT id, expires_at FROM decisions WHERE message_id=$1`, messageID).Scan(&id, &expiresAt)
+	err := tx.QueryRow(ctx, `SELECT id, expires_at, view FROM decisions WHERE message_id=$1`, messageID).Scan(&id, &expiresAt, &view)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil, ErrIdempotencyConflict
+		return "", nil, nil, ErrIdempotencyConflict
 	}
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if expiresAt.Valid {
 		exp := expiresAt.Time.UTC()
-		return id, &exp, nil
+		return id, &exp, view, nil
 	}
-	return id, nil, nil
+	return id, nil, view, nil
 }

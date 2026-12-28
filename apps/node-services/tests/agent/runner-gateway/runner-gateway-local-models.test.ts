@@ -259,6 +259,7 @@ describe("Runner Gateway local models", () => {
     "system_telemetry_pinned_source",
     "runtime_catalog_diagnostic_codes",
     "runtime_diagnostics_pending",
+    "mcp_diagnosis",
   ] as const;
 
   // A Computer sends runner.local_models only when welcome names the family;
