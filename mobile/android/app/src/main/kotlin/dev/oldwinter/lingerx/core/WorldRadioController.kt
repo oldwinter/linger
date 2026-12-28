@@ -389,6 +389,10 @@ internal class WorldRadioPlaybackCoordinator(
     private fun retireUnplayedRequestAsOffline(preserveAmbient: Boolean) {
         cancelWatchdogInternal()
         pendingPlayRequest = null
+        pendingConnection?.let { conn ->
+            pendingConnection = null
+            runCatching { conn.handle.cancel() }
+        }
         clearPauseTracking()
         activeStreamGeneration = WorldRadioPlaybackBus.clearActiveStreamMetadata()
         val committed = stateFlow.updateAndGet { st ->
@@ -435,6 +439,20 @@ internal class WorldRadioPlaybackCoordinator(
             if (pending != null && pending.generation <= bus.resetGeneration) {
                 pendingPlayRequest = null
             }
+        }
+
+        // 1b. If Main observes offline or Air-Gapped with a matching unplayed pendingPlayRequest,
+        //     retire the pending request and in-flight connection identically to connectivity
+        //     reconciliation so a later reconnect + late future can never start playback from IDLE.
+        val currentBeforeBus = stateFlow.value
+        val activePending = pendingPlayRequest
+        if ((!currentBeforeBus.isOnline || currentBeforeBus.airGappedMode) &&
+            activePending != null &&
+            activePending.generation == expectedGen &&
+            expectedGen > 0L
+        ) {
+            retireUnplayedRequestAsOffline(preserveAmbient = currentBeforeBus.ambientPlaying)
+            return
         }
 
         // 2. Resolve generation-bound pause/resume sequence BEFORE evaluating errors or UI status.
@@ -648,6 +666,11 @@ internal class WorldRadioPlaybackCoordinator(
         if (armedWatchdogKey != expectedKey || activeWatchdogAlarmId != expectedAlarmId) return
         if (isEffectivelyPausedFor(expectedKey.generation, WorldRadioPlaybackBus.state.value)) return
         val st = stateFlow.value
+        val matchingPending = pendingPlayRequest?.takeIf { it.generation == expectedKey.generation }
+        if ((!st.isOnline || st.airGappedMode) && matchingPending != null) {
+            retireUnplayedRequestAsOffline(preserveAmbient = st.ambientPlaying)
+            return
+        }
         if (st.playbackStatus != WorldRadioPlaybackStatus.BUFFERING ||
             st.currentStation?.stationUuid != station.stationUuid
         ) {
@@ -753,7 +776,34 @@ internal class WorldRadioPlaybackCoordinator(
         val inFlight = pendingConnection
         if (inFlight != null && inFlight.id == connectionId) {
             pendingConnection = null
+            val capturedPending = pendingPlayRequest?.takeIf { it.generation == activeStreamGeneration }
+            if (capturedPending != null) {
+                pendingPlayRequest = null
+            }
             runCatching { inFlight.handle.cancel() }
+
+            if (released || capturedPending == null) return
+
+            val latestResetGen = WorldRadioPlaybackBus.state.value.resetGeneration
+            val predatesReset = latestResetGen > 0L && inFlight.initiatedAtGeneration <= latestResetGen
+            if (predatesReset || capturedPending.generation != activeStreamGeneration) {
+                return
+            }
+            if (isEffectivelyPausedFor(capturedPending.generation, WorldRadioPlaybackBus.state.value)) {
+                return
+            }
+            val currentState = stateFlow.value
+            if (currentState.ambientPlaying) {
+                return
+            }
+            if (!currentState.isOnline || currentState.airGappedMode) {
+                retireUnplayedRequestAsOffline(preserveAmbient = false)
+                return
+            }
+            handleActiveStreamFailure(
+                expectedGeneration = capturedPending.generation,
+                retryAttemptHint = capturedPending.retryAttempt,
+            )
         }
     }
 
