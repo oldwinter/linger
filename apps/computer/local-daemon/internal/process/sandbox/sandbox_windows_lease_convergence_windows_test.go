@@ -663,12 +663,19 @@ func TestWindowsMissingJournalUpgradeRollbackAndAliasRetryConvergence(t *testing
 		windowsSealMu.Lock()
 		capEntryID := windowsSealState[lCap.key].journalEntryID
 		windowsSealMu.Unlock()
-		fillAliases := make([]string, 0, maxWindowsACLJournalAliases)
-		for i := range maxWindowsACLJournalAliases {
-			fillAliases = append(fillAliases, `C:\cap\`+strings.Repeat("k", i+1))
+		capEntry, err := store.readEntryFile(capEntryID + ".json")
+		if err != nil {
+			t.Fatalf("read capEntry before fill: %v", err)
 		}
-		if err := store.recordAliases(capEntryID, fillAliases...); err != nil {
-			t.Fatalf("fill alias slots: %v", err)
+		remainingSlots := maxWindowsACLJournalAliases - len(capEntry.Aliases)
+		if remainingSlots > 0 {
+			fillAliases := make([]string, 0, remainingSlots)
+			for i := range remainingSlots {
+				fillAliases = append(fillAliases, `C:\cap\`+strings.Repeat("k", i+1))
+			}
+			if err := store.recordAliases(capEntryID, fillAliases...); err != nil {
+				t.Fatalf("fill %d remaining alias slots (initial=%d): %v", remainingSlots, len(capEntry.Aliases), err)
+			}
 		}
 		persistWindowsJournalAliases(lCap.key, journalDir, capEntryID, `C:\cap\overflow`)
 		persistWindowsJournalAliases(lCap.key, journalDir, "missing-entry-id", `C:\cap\missing`)
@@ -680,6 +687,192 @@ func TestWindowsMissingJournalUpgradeRollbackAndAliasRetryConvergence(t *testing
 		windowsSealMu.Unlock()
 		if queuedCapOps != 0 {
 			t.Fatalf("terminal alias cap/missing errors must not enqueue infinite retries, got %d ops", queuedCapOps)
+		}
+
+		// P2-3: Checked alias merge in enqueuePendingJournalOp drops overflowing
+		// SyncAliases ops from the queue and warns once instead of truncating.
+		prevAliasWarns := aliasWarns.Load()
+		basePendingAliases := make([]string, 0, maxWindowsACLJournalAliases)
+		for i := range maxWindowsACLJournalAliases {
+			basePendingAliases = append(basePendingAliases, `C:\pending\`+strings.Repeat("m", i+1))
+		}
+		enqueuePendingJournalOp(windowsPendingJournalOp{
+			kind:       windowsPendingJournalOpSyncAliases,
+			key:        lCap.key,
+			journalDir: journalDir,
+			entryID:    "pending-cap-entry",
+			aliases:    basePendingAliases,
+		})
+		enqueuePendingJournalOp(windowsPendingJournalOp{
+			kind:       windowsPendingJournalOpSyncAliases,
+			key:        lCap.key,
+			journalDir: journalDir,
+			entryID:    "pending-cap-entry",
+			aliases:    []string{`C:\pending\overflow-33`},
+		})
+		if aliasWarns.Load() != prevAliasWarns+1 {
+			t.Fatalf("expected 1 warning on enqueuePendingJournalOp alias overflow, got %d", aliasWarns.Load()-prevAliasWarns)
+		}
+		windowsSealMu.Lock()
+		remOverflowOps := len(windowsPendingJournalOps)
+		windowsSealMu.Unlock()
+		if remOverflowOps != 0 {
+			t.Fatalf("overflowing pending alias op must be dropped from retry queue, got %d", remOverflowOps)
+		}
+
+		// P2-4: Oversized (>64 KiB) journal file on disk maps to typed
+		// errWindowsJournalOversize and exits the retry queue instead of looping.
+		oversizeID := "oversize-journal-entry"
+		if err := os.WriteFile(filepath.Join(journalDir, oversizeID+".json"), []byte(strings.Repeat("z", maxWindowsACLLeaseJournalBytes+256)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		enqueuePendingJournalOp(windowsPendingJournalOp{
+			kind:       windowsPendingJournalOpSyncAliases,
+			key:        lCap.key,
+			journalDir: journalDir,
+			entryID:    oversizeID,
+			aliases:    []string{`C:\oversize\a`},
+		})
+		enqueuePendingJournalOp(windowsPendingJournalOp{
+			kind:       windowsPendingJournalOpRemoveOwner,
+			key:        windowsSealKey{fallbackPath: `c:\oversize-rm`},
+			journalDir: journalDir,
+			entryID:    oversizeID,
+			owner:      windowsACLLeaseJournalOwner{PID: 123, CreationTime: 456, InstanceID: "ov", Mode: "read-only"},
+		})
+		ovErr := RetryPendingUnlocks()
+		if !errors.Is(ovErr, errWindowsJournalOversize) {
+			t.Fatalf("RetryPendingUnlocks(oversize journal) = %v, want errWindowsJournalOversize", ovErr)
+		}
+		windowsSealMu.Lock()
+		remOvOps := len(windowsPendingJournalOps)
+		windowsSealMu.Unlock()
+		if remOvOps != 0 {
+			t.Fatalf("oversized journal ops must exit retry queue immediately, got %d remaining", remOvOps)
+		}
+	})
+
+	t.Run("failed_final_release_clears_peer_watch_and_ancestor_drain_scopes_to_matching_children", func(t *testing.T) {
+		journalDir := useIsolatedWindowsJournalDir(t)
+		resetPendingJournalOpsForTest(t)
+
+		origSchedule := windowsPendingRetrySchedule
+		origRemove := windowsACLJournalRemoveFn
+		windowsPendingRetrySchedule = nil
+		t.Cleanup(func() {
+			windowsPendingRetrySchedule = origSchedule
+			windowsACLJournalRemoveFn = origRemove
+		})
+
+		root := t.TempDir()
+
+		// P2-1: Failed final release of an entry that previously had
+		// awaitingPeerAncestor=true MUST clear awaitingPeerAncestor, keep
+		// pendingRestore=true, survive reconcilePeerWatchedAncestors/RetryPendingUnlocks
+		// without deletion, and converge once fault clears.
+		dirWatch := filepath.Join(root, "p21-watch-final")
+		if err := os.MkdirAll(dirWatch, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		origDirWatch := captureExactDACL(t, dirWatch)
+		watchPin, _, err := sealParentPinPathLease(dirWatch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		windowsSealMu.Lock()
+		windowsSealState[watchPin.key].awaitingPeerAncestor = true
+		windowsSealState[watchPin.key].appliedMode = windowsSealModeReadOnly
+		windowsSealMu.Unlock()
+
+		failRemove := true
+		windowsACLJournalRemoveFn = func(path string) error {
+			if failRemove {
+				return errors.New("simulated final release unlink fault")
+			}
+			return os.Remove(path)
+		}
+		if err := releaseWindowsSealLease(watchPin); !errors.Is(err, errWindowsJournalUnlinkFailed) {
+			t.Fatalf("failed final release err = %v, want errWindowsJournalUnlinkFailed", err)
+		}
+		windowsSealMu.Lock()
+		stW := windowsSealState[watchPin.key]
+		keptRetry := stW != nil && !stW.awaitingPeerAncestor && stW.pendingRestore
+		windowsSealMu.Unlock()
+		if !keptRetry {
+			t.Fatalf("failed final release must clear awaitingPeerAncestor and retain pendingRestore (journalDir=%s)", journalDir)
+		}
+		// Running RetryPendingUnlocks while fault persists must NOT drop the entry!
+		if err := RetryPendingUnlocks(); !errors.Is(err, errWindowsJournalUnlinkFailed) {
+			t.Fatalf("RetryPendingUnlocks(still failing) = %v, want errWindowsJournalUnlinkFailed", err)
+		}
+		windowsSealMu.Lock()
+		stillThere := windowsSealState[watchPin.key] != nil && windowsSealState[watchPin.key].pendingRestore
+		windowsSealMu.Unlock()
+		if !stillThere {
+			t.Fatal("reconcilePeerWatchedAncestors wrongly deleted pending failed final release")
+		}
+		failRemove = false
+		if err := RetryPendingUnlocks(); err != nil {
+			t.Fatalf("RetryPendingUnlocks(converge watchPin): %v", err)
+		}
+		assertExactDACLEqual(t, "dirWatch restored", origDirWatch, captureExactDACL(t, dirWatch))
+
+		// P2-2: Clearing ancestor A MUST drain ONLY deferred children under A
+		// (including alias spellings) and leave unrelated pending key B untouched!
+		ancA := filepath.Join(root, "p22-anc-a")
+		childA := filepath.Join(ancA, ".claude")
+		if err := os.MkdirAll(childA, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sibA := filepath.Join(childA, "sib.txt")
+		if err := os.WriteFile(sibA, []byte("init"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unrelB := filepath.Join(root, "p22-unrelated-b.txt")
+		if err := os.WriteFile(unrelB, []byte("b"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lB, _, err := sealReadOnlyPathLease(unrelB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Leave unrelated key B as a pendingRestore entry.
+		failRemove = true
+		if err := releaseWindowsSealLease(lB); err == nil {
+			t.Fatal("expected initial unlink failure on unrelated key B")
+		}
+		failRemove = false
+
+		lA, _, err := sealReadOnlyPathLease(ancA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lChildA, _, err := sealParentPinPathLease(childA)
+		if err != nil {
+			_ = releaseWindowsSealLease(lA)
+			t.Fatal(err)
+		}
+		defer func() { _ = releaseWindowsSealLease(lChildA) }()
+
+		// Release ancestor A: childA MUST wake immediately, while unrelated
+		// pending key B MUST remain untouched (still pendingRestore=true)!
+		if err := releaseWindowsSealLease(lA); err != nil {
+			t.Fatalf("releaseWindowsSealLease(ancA): %v", err)
+		}
+		if err := os.WriteFile(sibA, []byte("woken-a"), 0o600); err != nil {
+			t.Fatalf("deferred childA under ancA did not wake: %v", err)
+		}
+		windowsSealMu.Lock()
+		stB := windowsSealState[lB.key]
+		bUntouched := stB != nil && stB.pendingRestore && !stB.deferredByAncestor
+		windowsSealMu.Unlock()
+		if !bUntouched {
+			t.Fatal("clearing ancestor A unexpectedly drained unrelated pending key B")
+		}
+
+		// Clean up unrelated key B via explicit RetryPendingUnlocks.
+		if err := RetryPendingUnlocks(); err != nil {
+			t.Fatalf("RetryPendingUnlocks(cleanup B): %v", err)
 		}
 	})
 }

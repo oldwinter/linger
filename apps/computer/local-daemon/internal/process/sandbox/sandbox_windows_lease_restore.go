@@ -33,28 +33,70 @@ func RetryPendingUnlocks() error {
 	return errors.Join(errs...)
 }
 
-// releaseDeferredChildren synchronously wakes only deferred descendant keys
-// strictly distinct from excludeKey after excludeKey clears its ancestor
-// blocking state. It NEVER re-enters excludeKey or synchronously drains
-// pending journal ops, routing failing keys strictly to the async retry worker.
-func releaseDeferredChildren(excludeKey windowsSealKey) error {
-	return drainReadyUnlocks(&excludeKey)
+type windowsClearedAncestorFilter struct {
+	excludeKey windowsSealKey
+	normPaths  []string
 }
 
-func drainReadyUnlocks(excludeKey *windowsSealKey) error {
+func collectNormalizedAncestorPathsLocked(state *windowsSealedState) []string {
+	if state == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, 1+len(state.aliases))
+	out := make([]string, 0, 1+len(state.aliases))
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	add(state.normPath)
+	for alias := range state.aliases {
+		add(alias)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func matchesAnyClearedAncestorLocked(cleared []string, child *windowsSealedState) bool {
+	for _, ancNorm := range cleared {
+		if ancestorMatchesChildLocked(ancNorm, child) {
+			return true
+		}
+	}
+	return false
+}
+
+// releaseDeferredChildren synchronously wakes ONLY deferred descendant keys
+// strictly distinct from filter.excludeKey whose path/aliases lie under the
+// cleared ancestor's canonical path or recorded aliases. It NEVER drains
+// unrelated pending restores or synchronously executes pending journal ops.
+func releaseDeferredChildren(filter windowsClearedAncestorFilter) error {
+	return drainReadyUnlocks(&filter)
+}
+
+func drainReadyUnlocks(filter *windowsClearedAncestorFilter) error {
 	var errs []error
 	type readyEntry struct {
-		key      windowsSealKey
-		path     string
-		normPath string
-		depth    int
+		key       windowsSealKey
+		path      string
+		normPath  string
+		normPaths []string
+		depth     int
 	}
 	// Track keys excluded by caller or failed during this pass so a failing
 	// key is NEVER re-entered synchronously; it stays queued for the bounded
 	// asynchronous retry worker.
 	failedKeys := make(map[windowsSealKey]struct{})
-	if excludeKey != nil {
-		failedKeys[*excludeKey] = struct{}{}
+	var clearedAncestors []string
+	if filter != nil {
+		failedKeys[filter.excludeKey] = struct{}{}
+		clearedAncestors = append(clearedAncestors, filter.normPaths...)
 	}
 	for {
 		windowsSealMu.Lock()
@@ -69,17 +111,25 @@ func drainReadyUnlocks(excludeKey *windowsSealKey) error {
 			if state.desiredMode() == state.effectiveAppliedMode() {
 				continue
 			}
-			if !state.pendingRestore && !state.deferredByAncestor {
+			if filter != nil {
+				// Strictly drain ONLY deferred children matching the cleared
+				// ancestor (or an already-unblocked descendant directory in
+				// the same cleared subtree); never drain unrelated pending keys.
+				if !state.deferredByAncestor || !matchesAnyClearedAncestorLocked(clearedAncestors, state) {
+					continue
+				}
+			} else if !state.pendingRestore && !state.deferredByAncestor {
 				continue
 			}
 			if hasActiveSealedAncestorLocked(key, state) {
 				continue
 			}
 			ready = append(ready, readyEntry{
-				key:      key,
-				path:     state.path,
-				normPath: state.normPath,
-				depth:    windowsPathDepth(state.normPath),
+				key:       key,
+				path:      state.path,
+				normPath:  state.normPath,
+				normPaths: collectNormalizedAncestorPathsLocked(state),
+				depth:     windowsPathDepth(state.normPath),
 			})
 		}
 		windowsSealMu.Unlock()
@@ -111,6 +161,9 @@ func drainReadyUnlocks(excludeKey *windowsSealKey) error {
 			}
 			if unblocked {
 				progressed = true
+				if filter != nil && len(entry.normPaths) > 0 {
+					clearedAncestors = append(clearedAncestors, entry.normPaths...)
+				}
 			}
 		}
 		if !progressed {
@@ -197,6 +250,7 @@ func releaseWindowsSealKey(key windowsSealKey, targetPath string, mode windowsSe
 	journalEntryID := state.journalEntryID
 	journalOwner := state.journalOwner
 	aliases := snapshotAliasesLocked(state)
+	clearedNormPaths := collectNormalizedAncestorPathsLocked(state)
 	windowsSealMu.Unlock()
 
 	unblocked, trErr := finishTransitionWithSlot(
@@ -205,7 +259,10 @@ func releaseWindowsSealKey(key windowsSealKey, targetPath string, mode windowsSe
 		journalDir, journalEntryID, journalOwner,
 	)
 	if unblocked {
-		if childErr := releaseDeferredChildren(key); childErr != nil {
+		if childErr := releaseDeferredChildren(windowsClearedAncestorFilter{
+			excludeKey: key,
+			normPaths:  clearedNormPaths,
+		}); childErr != nil {
 			return errors.Join(trErr, childErr)
 		}
 	}
@@ -386,7 +443,10 @@ func finishTransitionWithSlot(
 				newlyQueued := !state.awaitingPeerAncestor
 				state.awaitingPeerAncestor = true
 				state.appliedMode = windowsSealModeReadOnly
-				state.pendingRestore = true
+				// Our own release committed cleanly; this entry is purely a
+				// peer-watch (pendingRestore stays false so peer-watch cleanup
+				// stays orthogonal from uncommitted local restore retries).
+				state.pendingRestore = false
 				state.deferredByAncestor = false
 				if newlyQueued {
 					schedulePendingRestoreRetryLocked()
@@ -420,7 +480,11 @@ func finishTransitionWithSlot(
 				ensurePendingRestoreRetryRunningLocked()
 			}
 		case windowsTransitionScheduleRetry:
+			// Clear peer-watch on a failed local restore/downgrade so
+			// reconcilePeerWatchedAncestors can NEVER delete this uncommitted
+			// pendingRestore entry before it commits cleanly.
 			newlyQueued := !state.pendingRestore
+			state.awaitingPeerAncestor = false
 			state.pendingRestore = true
 			state.deferredByAncestor = false
 			state.path = restorePath
@@ -531,6 +595,7 @@ func handleStaleAliasUnlock(key windowsSealKey, normPath string, isMismatch bool
 		return nil
 	}
 	wasReadOnlyDir := state.isDir && state.effectiveAppliedMode() == windowsSealModeReadOnly
+	clearedNormPaths := collectNormalizedAncestorPathsLocked(state)
 	state.releaseRef(windowsSealModeReadOnly)
 	delete(state.aliases, normPath)
 	delete(windowsSealPathToKey, normPath)
@@ -580,7 +645,10 @@ func handleStaleAliasUnlock(key windowsSealKey, normPath string, isMismatch bool
 			journalDir, journalEntryID, journalOwner,
 		)
 		if unblocked {
-			if childErr := releaseDeferredChildren(key); childErr != nil {
+			if childErr := releaseDeferredChildren(windowsClearedAncestorFilter{
+				excludeKey: key,
+				normPaths:  clearedNormPaths,
+			}); childErr != nil {
 				trErr = errors.Join(trErr, childErr)
 			}
 		}
@@ -622,7 +690,10 @@ func handleStaleAliasUnlock(key windowsSealKey, normPath string, isMismatch bool
 
 	var childErr error
 	if wasReadOnlyDir {
-		childErr = releaseDeferredChildren(key)
+		childErr = releaseDeferredChildren(windowsClearedAncestorFilter{
+			excludeKey: key,
+			normPaths:  clearedNormPaths,
+		})
 	}
 	if isMismatch {
 		return errors.Join(errSealIdentityMismatch, rmErr, childErr)

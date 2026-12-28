@@ -475,11 +475,15 @@ func acquireWindowsACLJournalAndApply(
 		return windowsACLJournalAcquireResult{}, err
 	}
 	owner := baseOwner.withMode(mode)
+	initialAliases, aliasErr := mergeWindowsJournalAliasesChecked(nil, cleanPath, extraAliases...)
+	if aliasErr != nil {
+		return windowsACLJournalAcquireResult{}, aliasErr
+	}
 	entry := windowsACLJournalEntry{
 		Version:            windowsACLJournalSchemaVersion,
 		CanonicalPath:      cleanPath,
 		NormalizedPath:     normPath,
-		Aliases:            mergeJournalAliases(nil, cleanPath, extraAliases...),
+		Aliases:            initialAliases,
 		IsDir:              isDir,
 		VolumeSerialNumber: fileID.volumeSerial,
 		FileIndexHigh:      fileID.fileIndexHigh,

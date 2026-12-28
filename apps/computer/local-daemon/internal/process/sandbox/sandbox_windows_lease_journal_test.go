@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestWindowsACLJournalMultiOwnerRegisterReleaseAndLocking(t *testing.T) {
@@ -448,7 +449,16 @@ func TestWindowsACLJournalCrossProcessLockSerializesConcurrentOwners(t *testing.
 			_, errs[idx] = store.registerOwner(base, owner, nil)
 		}(i)
 	}
-	wg.Wait()
+	waitDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for concurrent registerOwner workers")
+	}
 
 	for i, err := range errs {
 		if err != nil {
@@ -555,6 +565,9 @@ func TestWindowsACLJournalValidationOversizeCapAndMandatoryFileID(t *testing.T) 
 	if err := os.WriteFile(filepath.Join(corruptDir, "huge.json"), []byte(strings.Repeat("x", maxWindowsACLLeaseJournalBytes+128)), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if _, hugeErr := corruptStore.readEntryFile("huge.json"); !errors.Is(hugeErr, errWindowsJournalOversize) {
+		t.Fatalf("readEntryFile(huge.json) = %v, want errWindowsJournalOversize", hugeErr)
+	}
 	restoreCalled := false
 	summary, err := recoverWindowsACLJournalEntries(
 		corruptStore,
@@ -569,8 +582,8 @@ func TestWindowsACLJournalValidationOversizeCapAndMandatoryFileID(t *testing.T) 
 	if restoreCalled {
 		t.Fatal("recovery must never call restoreFn on unsupported schema, zero-File-ID, or oversize entries")
 	}
-	if err == nil || summary.Failed != 3 || !errors.Is(err, errInvalidWindowsFileIdentity) {
-		t.Fatalf("expected 3 failures including errInvalidWindowsFileIdentity, got summary=%+v err=%v", summary, err)
+	if err == nil || summary.Failed != 3 || !errors.Is(err, errInvalidWindowsFileIdentity) || !errors.Is(err, errWindowsJournalOversize) {
+		t.Fatalf("expected 3 failures including errInvalidWindowsFileIdentity and errWindowsJournalOversize, got summary=%+v err=%v", summary, err)
 	}
 }
 

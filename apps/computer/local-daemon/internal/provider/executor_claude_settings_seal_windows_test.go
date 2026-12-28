@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
@@ -315,7 +316,9 @@ func runClaudeSettingsSealWindowsParentPinEndToEnd(t *testing.T) {
 
 	// Capture production policy with existing settings files on disk and apply it.
 	prof2 := captureProfile("s-win-existing")
-	probeCmd := exec.Command(fakeClaudeExe, "-test.v", "-test.run=^TestClaudeSettingsSealWindowsChildHelper$")
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer probeCancel()
+	probeCmd := exec.CommandContext(probeCtx, fakeClaudeExe, "-test.v", "-test.run=^TestClaudeSettingsSealWindowsChildHelper$")
 	applied, err := sandbox.Apply(probeCmd, *prof2.SandboxPolicy, sandbox.ApplyOptions{RequireEnforcement: true})
 	if err != nil {
 		t.Fatalf("sandbox.Apply: %v", err)
@@ -345,6 +348,9 @@ func runClaudeSettingsSealWindowsParentPinEndToEnd(t *testing.T) {
 		HideWindow: true,
 	}
 	out, err := probeCmd.CombinedOutput()
+	if probeCtx.Err() != nil {
+		t.Fatalf("restricted Claude settings child timed out: %v\noutput:\n%s", probeCtx.Err(), out)
+	}
 	if err != nil {
 		t.Fatalf("restricted Claude settings child failed: %v\noutput:\n%s", err, out)
 	}

@@ -108,7 +108,16 @@ func enqueuePendingJournalOp(op windowsPendingJournalOp) {
 	existing, existed := windowsPendingJournalOps[opKey]
 	newlyQueued := !existed
 	if existed && op.kind == windowsPendingJournalOpSyncAliases {
-		merged := mergeJournalAliases(existing.aliases, "", op.aliases...)
+		merged, aliasErr := mergeWindowsJournalAliasesChecked(existing.aliases, "", op.aliases...)
+		if aliasErr != nil {
+			// Terminal alias cap overflow: drop the non-retryable sync op from
+			// the queue and warn outside windowsSealMu instead of silently
+			// discarding aliases or spinning forever.
+			delete(windowsPendingJournalOps, opKey)
+			windowsSealMu.Unlock()
+			windowsJournalAliasWarnFn(op.entryID, aliasErr)
+			return
+		}
 		if len(merged) > len(existing.aliases) {
 			newlyQueued = true
 		}
@@ -127,7 +136,11 @@ func persistWindowsJournalAliases(key windowsSealKey, journalDir, journalEntryID
 	if strings.TrimSpace(journalDir) == "" || strings.TrimSpace(journalEntryID) == "" {
 		return
 	}
-	aliases := mergeJournalAliases(nil, "", rawAliases...)
+	aliases, aliasErr := mergeWindowsJournalAliasesChecked(nil, "", rawAliases...)
+	if aliasErr != nil {
+		windowsJournalAliasWarnFn(journalEntryID, aliasErr)
+		return
+	}
 	if len(aliases) == 0 {
 		return
 	}
@@ -233,6 +246,10 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 		}
 		windowsSealMu.Unlock()
 		if _, err := store.removeOwnerOnly(op.entryID, op.owner, windowsProcessLivenessFn); err != nil {
+			if errors.Is(err, errWindowsJournalOversize) {
+				windowsPendingRetryWarnFn(err)
+				clearIfUnchanged()
+			}
 			return err
 		}
 		clearIfUnchanged()
@@ -277,6 +294,10 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 			},
 		)
 		if err != nil {
+			if errors.Is(err, errWindowsJournalOversize) {
+				windowsPendingRetryWarnFn(err)
+				clearIfUnchanged()
+			}
 			return err
 		}
 		clearIfUnchanged()
@@ -288,6 +309,10 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 		if !ok || state.refCount == 0 {
 			windowsSealMu.Unlock()
 			if _, err := store.removeOwnerOnly(op.entryID, op.owner, windowsProcessLivenessFn); err != nil {
+				if errors.Is(err, errWindowsJournalOversize) {
+					windowsPendingRetryWarnFn(err)
+					clearIfUnchanged()
+				}
 				return err
 			}
 			clearIfUnchanged()
@@ -326,6 +351,10 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 		}
 		effMode, err := store.updateOwnerMode(op.entryID, owner, desired, windowsProcessLivenessFn, applyFn)
 		if err != nil && !errors.Is(err, errWindowsJournalMissing) {
+			if errors.Is(err, errWindowsJournalOversize) {
+				windowsPendingRetryWarnFn(err)
+				clearIfUnchanged()
+			}
 			return err
 		}
 		windowsSealMu.Lock()
@@ -402,6 +431,15 @@ func reconcilePeerWatchedAncestors() error {
 			releaseSlot()
 			continue
 		}
+		if state.pendingRestore {
+			// An uncommitted local restore/downgrade retry owns this entry;
+			// clear the peer-watch flag and NEVER delete it here so
+			// drainReadyUnlocks retries it until committed cleanly.
+			state.awaitingPeerAncestor = false
+			windowsSealMu.Unlock()
+			releaseSlot()
+			continue
+		}
 		if state.effectiveReadOnlyRefs() > 0 {
 			state.awaitingPeerAncestor = false
 			windowsSealMu.Unlock()
@@ -433,6 +471,8 @@ func reconcilePeerWatchedAncestors() error {
 		windowsSealMu.Lock()
 		if cur, exists := windowsSealState[w.key]; exists && cur.awaitingPeerAncestor {
 			switch {
+			case cur.pendingRestore:
+				cur.awaitingPeerAncestor = false
 			case cur.effectiveReadOnlyRefs() > 0:
 				cur.awaitingPeerAncestor = false
 			case !peerStillReadOnly && cur.refCount == 0:

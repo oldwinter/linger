@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"golang.org/x/sys/windows"
@@ -289,13 +291,18 @@ func runRestrictedParentPinChild(t *testing.T, req winParentPinChildRequest) {
 		t.Fatalf("marshal child request: %v", err)
 	}
 
-	cmd := exec.Command(exe, "-test.v", "-test.run=^TestWindowsParentPinChildHelper$")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.v", "-test.run=^TestWindowsParentPinChildHelper$")
 	cmd.Env = append(os.Environ(), envWinParentPinChildReq+"="+string(payload))
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Token:      syscall.Token(token),
 		HideWindow: true,
 	}
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("restricted child timed out: %v\noutput:\n%s", ctx.Err(), out)
+	}
 	if err != nil {
 		t.Fatalf("restricted child failed: %v\noutput:\n%s", err, out)
 	}
@@ -356,13 +363,18 @@ func assertRestrictedChildBlockedDeleteAndRename(t *testing.T, targetPath string
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
-	cmd := exec.Command(exe, "-test.v", "-test.run=^TestWindowsParentPinProbeDeleteHelper$")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.v", "-test.run=^TestWindowsParentPinProbeDeleteHelper$")
 	cmd.Env = append(os.Environ(), envWinParentPinProbeDeleteReq+"="+targetPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Token:      syscall.Token(token),
 		HideWindow: true,
 	}
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("restricted delete probe child timed out for %s: %v\noutput:\n%s", targetPath, ctx.Err(), out)
+	}
 	if err != nil {
 		t.Fatalf("restricted delete probe child failed for %s: %v\noutput:\n%s", targetPath, err, out)
 	}

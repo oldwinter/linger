@@ -256,7 +256,11 @@ func parseWindowsACLJournalEntry(data []byte) (windowsACLJournalEntry, error) {
 				entry.Owners[i].Mode = windowsSealModeReadOnly.String()
 			}
 		}
-		entry.Aliases = mergeJournalAliases(entry.Aliases, entry.CanonicalPath)
+		mergedAliases, aliasErr := mergeWindowsJournalAliasesChecked(entry.Aliases, entry.CanonicalPath)
+		if aliasErr != nil {
+			return windowsACLJournalEntry{}, aliasErr
+		}
+		entry.Aliases = mergedAliases
 	}
 	if err := validateWindowsACLJournalEntry(entry); err != nil {
 		return windowsACLJournalEntry{}, err
@@ -264,17 +268,13 @@ func parseWindowsACLJournalEntry(data []byte) (windowsACLJournalEntry, error) {
 	return entry, nil
 }
 
-func mergeJournalAliases(existing []string, canonicalPath string, extras ...string) []string {
-	merged, _ := mergeJournalAliasesChecked(existing, canonicalPath, extras...)
-	return merged
-}
-
-func mergeJournalAliasesChecked(existing []string, canonicalPath string, extras ...string) (merged []string, capExceeded bool) {
+func mergeWindowsJournalAliasesChecked(existing []string, canonicalPath string, extras ...string) ([]string, error) {
 	seen := make(map[string]struct{}, len(existing)+len(extras)+1)
 	if canonNorm := strings.ToLower(strings.TrimSpace(canonicalPath)); canonNorm != "" {
 		seen[canonNorm] = struct{}{}
 	}
 	out := make([]string, 0, min(maxWindowsACLJournalAliases, len(existing)+len(extras)))
+	capExceeded := false
 	add := func(raw string) {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
@@ -297,10 +297,14 @@ func mergeJournalAliasesChecked(existing []string, canonicalPath string, extras 
 	for _, a := range extras {
 		add(a)
 	}
-	if len(out) == 0 {
-		return nil, capExceeded
+	var capErr error
+	if capExceeded {
+		capErr = fmt.Errorf("%w (limit %d)", errWindowsJournalAliasCapExceeded, maxWindowsACLJournalAliases)
 	}
-	return out, capExceeded
+	if len(out) == 0 {
+		return nil, capErr
+	}
+	return out, capErr
 }
 
 func isValidJournalFileID(volSerial, fileIndexHigh, fileIndexLow uint32) bool {

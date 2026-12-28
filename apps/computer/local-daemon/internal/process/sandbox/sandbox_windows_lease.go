@@ -383,10 +383,14 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 				state.path = target.cleanPath
 				state.normPath = normPath
 			}
+			clearedNormPaths := collectNormalizedAncestorPathsLocked(state)
 			windowsSealMu.Unlock()
 			releaseSlot()
 			if wasReadOnlyDir && appliedMode == windowsSealModeParentPin {
-				if childErr := releaseDeferredChildren(key); childErr != nil {
+				if childErr := releaseDeferredChildren(windowsClearedAncestorFilter{
+					excludeKey: key,
+					normPaths:  clearedNormPaths,
+				}); childErr != nil {
 					if rbErr := releaseWindowsSealKey(key, target.cleanPath, mode); rbErr != nil {
 						return windowsSealLease{}, false, errors.Join(childErr, rbErr)
 					}
@@ -523,12 +527,19 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 		},
 	)
 	if err != nil {
+		clearedNormPaths := []string{normPath}
+		if longNormPath != "" && longNormPath != normPath {
+			clearedNormPaths = append(clearedNormPaths, longNormPath)
+		}
 		if publishedState != nil && deferredReconc {
 			releaseSlot()
 			rbErr := releaseWindowsSealKey(key, target.cleanPath, mode)
 			var childErr error
 			if target.isDir {
-				childErr = releaseDeferredChildren(key)
+				childErr = releaseDeferredChildren(windowsClearedAncestorFilter{
+					excludeKey: key,
+					normPaths:  clearedNormPaths,
+				})
 			}
 			return windowsSealLease{}, false, errors.Join(err, rbErr, childErr)
 		}
@@ -536,7 +547,10 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 		releaseSlot()
 		var childErr error
 		if appliedAsRODir {
-			childErr = releaseDeferredChildren(key)
+			childErr = releaseDeferredChildren(windowsClearedAncestorFilter{
+				excludeKey: key,
+				normPaths:  clearedNormPaths,
+			})
 		}
 		return windowsSealLease{}, false, errors.Join(err, childErr)
 	}

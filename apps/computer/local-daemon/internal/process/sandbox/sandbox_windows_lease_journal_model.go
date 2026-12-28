@@ -76,12 +76,22 @@ func (s windowsACLJournalStore) writeEntryLocked(filename string, entry windowsA
 }
 
 func (s windowsACLJournalStore) readEntryFile(filename string) (windowsACLJournalEntry, error) {
-	data, err := privatefs.ReadFile(s.entryPath(filename), maxWindowsACLLeaseJournalBytes)
+	entryPath := s.entryPath(filename)
+	// Read with a max+1 limit so privatefs.ReadFile returns data at max+1
+	// bytes, and if privatefs rejects an even larger regular file (> max+1)
+	// with its untyped size error, Lstat structurally maps it to the typed
+	// errWindowsJournalOversize sentinel without string matching.
+	data, err := privatefs.ReadFile(entryPath, maxWindowsACLLeaseJournalBytes+1)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			if info, statErr := os.Lstat(entryPath); statErr == nil && info.Mode().IsRegular() && info.Size() > maxWindowsACLLeaseJournalBytes {
+				return windowsACLJournalEntry{}, fmt.Errorf("%w (%d bytes > %d): %w", errWindowsJournalOversize, info.Size(), maxWindowsACLLeaseJournalBytes, err)
+			}
+		}
 		return windowsACLJournalEntry{}, err
 	}
 	if len(data) > maxWindowsACLLeaseJournalBytes {
-		return windowsACLJournalEntry{}, fmt.Errorf("%w (%d bytes)", errWindowsJournalOversize, len(data))
+		return windowsACLJournalEntry{}, fmt.Errorf("%w (%d bytes > %d)", errWindowsJournalOversize, len(data), maxWindowsACLLeaseJournalBytes)
 	}
 	entry, err := parseWindowsACLJournalEntry(data)
 	if err != nil {
@@ -266,11 +276,23 @@ func (s windowsACLJournalStore) acquireOwnerAndApply(
 			}
 			otherSurviving = filterSurvivingOwners(existing.Owners, &owner, livenessFn)
 			existing.Owners = upsertJournalOwner(append([]windowsACLLeaseJournalOwner(nil), otherSurviving...), owner)
-			existing.Aliases = mergeJournalAliases(existing.Aliases, existing.CanonicalPath, append([]string{baseline.CanonicalPath}, baseline.Aliases...)...)
+			mergedAliases, aliasErr := mergeWindowsJournalAliasesChecked(
+				existing.Aliases,
+				existing.CanonicalPath,
+				append([]string{baseline.CanonicalPath}, baseline.Aliases...)...,
+			)
+			if aliasErr != nil {
+				return fmt.Errorf("merge Windows ACL journal aliases for %s: %w", filename, aliasErr)
+			}
+			existing.Aliases = mergedAliases
 			activeEntry = existing
 		}
 
-		activeEntry.Aliases = mergeJournalAliases(activeEntry.Aliases, activeEntry.CanonicalPath)
+		normalizedAliases, aliasErr := mergeWindowsJournalAliasesChecked(activeEntry.Aliases, activeEntry.CanonicalPath)
+		if aliasErr != nil {
+			return fmt.Errorf("normalize Windows ACL journal aliases for %s: %w", filename, aliasErr)
+		}
+		activeEntry.Aliases = normalizedAliases
 		if err := s.writeEntryLocked(filename, activeEntry); err != nil {
 			return err
 		}
@@ -359,10 +381,10 @@ func (s windowsACLJournalStore) recordAliases(entryID string, extraAliases ...st
 		if readErr != nil {
 			return readErr
 		}
-		merged, capExceeded := mergeJournalAliasesChecked(existing.Aliases, existing.CanonicalPath, extraAliases...)
+		merged, capErr := mergeWindowsJournalAliasesChecked(existing.Aliases, existing.CanonicalPath, extraAliases...)
 		if len(merged) == len(existing.Aliases) {
-			if capExceeded {
-				return fmt.Errorf("%w: %s (limit %d)", errWindowsJournalAliasCapExceeded, filename, maxWindowsACLJournalAliases)
+			if capErr != nil {
+				return fmt.Errorf("%w: %s", capErr, filename)
 			}
 			return nil
 		}
@@ -374,8 +396,8 @@ func (s windowsACLJournalStore) recordAliases(entryID string, extraAliases ...st
 		if writeErr := s.writeEntryLocked(filename, existing); writeErr != nil {
 			return writeErr
 		}
-		if capExceeded {
-			return fmt.Errorf("%w: %s (limit %d)", errWindowsJournalAliasCapExceeded, filename, maxWindowsACLJournalAliases)
+		if capErr != nil {
+			return fmt.Errorf("%w: %s", capErr, filename)
 		}
 		return nil
 	})

@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -273,7 +274,12 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		}
 		origOutsideDACL := captureExactDACL(t, outsideDir)
 		junctionDir := filepath.Join(root, "swapped-dir")
-		if out, err := exec.Command("cmd.exe", "/c", "mklink", "/J", junctionDir, outsideDir).CombinedOutput(); err != nil {
+		mklinkCtx, mklinkCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer mklinkCancel()
+		if out, err := exec.CommandContext(mklinkCtx, "cmd.exe", "/c", "mklink", "/J", junctionDir, outsideDir).CombinedOutput(); err != nil {
+			if mklinkCtx.Err() != nil {
+				t.Fatalf("mklink /J timed out: %v", mklinkCtx.Err())
+			}
 			t.Fatalf("mklink /J failed: %v (%s)", err, out)
 		}
 		if _, err := store.registerOwner(windowsACLJournalEntry{

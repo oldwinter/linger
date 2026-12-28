@@ -200,6 +200,32 @@ func TestWindowsACLJournalMissingUpgradeRollbackTaggedAndRecordAliasesErrors(t *
 		t.Fatalf("recordAliases(overflow 33rd alias) = %v, want errWindowsJournalAliasCapExceeded", err)
 	}
 
+	// P2-3: Checked alias merge in acquireOwnerAndApply rejects overflow past cap
+	// instead of silently discarding aliases.
+	capOverflowBase := capBase
+	capOverflowBase.CanonicalPath = `C:\alias\second-owner-overflow`
+	capOverflowBase.NormalizedPath = `c:\alias\second-owner-overflow`
+	if _, err := store.acquireOwnerAndApply(capOverflowBase, ownerB, alive, windowsACLJournalAcquireHooks{}); !errors.Is(err, errWindowsJournalAliasCapExceeded) {
+		t.Fatalf("acquireOwnerAndApply(alias overflow) = %v, want errWindowsJournalAliasCapExceeded", err)
+	}
+
+	// P2-4: Oversized journal files on disk (> 64 KiB, both at max+1 and >> max+1)
+	// map deterministically to typed errWindowsJournalOversize.
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"exact-max-plus-1.json", maxWindowsACLLeaseJournalBytes + 1},
+		{"well-over-max.json", maxWindowsACLLeaseJournalBytes + 512},
+	} {
+		if err := os.WriteFile(filepath.Join(journalDir, tc.name), []byte(strings.Repeat("x", tc.size)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, readErr := store.readEntryFile(tc.name); !errors.Is(readErr, errWindowsJournalOversize) {
+			t.Fatalf("readEntryFile(%s) = %v, want errWindowsJournalOversize", tc.name, readErr)
+		}
+	}
+
 	// 64 KiB budget cap on recordAliases returns errWindowsJournalAliasCapExceeded + errWindowsJournalOversize.
 	budgetBase := windowsACLJournalEntry{
 		CanonicalPath:      `C:\rh\budget.txt`,

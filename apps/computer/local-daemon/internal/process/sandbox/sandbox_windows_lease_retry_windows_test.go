@@ -83,10 +83,12 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 		proceed := make(chan struct{})
 		var unblockOnce sync.Once
 		unblock := func() { unblockOnce.Do(func() { close(proceed) }) }
-		t.Cleanup(unblock)
 
 		var pausedOnce sync.Once
 		origRestore := restoreWindowsDACLHandleFn
+		// Register global hook restore FIRST so LIFO cleanup unblocks and joins
+		// the spawned worker BEFORE mutating restoreWindowsDACLHandleFn back.
+		t.Cleanup(func() { restoreWindowsDACLHandleFn = origRestore })
 		restoreWindowsDACLHandleFn = func(handle windows.Handle, cleanPath, origSDDL string, wasProtected bool) error {
 			if matchesWindowsTestPath(cleanPath, ancDir) {
 				pausedOnce.Do(func() {
@@ -94,14 +96,25 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 					select {
 					case <-proceed:
 					case <-time.After(syncTimeout):
+						t.Errorf("paused restore hook timed out waiting for proceed on %s", ancDir)
 					}
 				})
 			}
 			return origRestore(handle, cleanPath, origSDDL, wasProtected)
 		}
-		t.Cleanup(func() { restoreWindowsDACLHandleFn = origRestore })
 
 		releaseErrCh := make(chan error, 1)
+		var joined atomic.Bool
+		t.Cleanup(func() {
+			unblock()
+			if !joined.Load() {
+				select {
+				case <-releaseErrCh:
+				case <-time.After(syncTimeout):
+					t.Errorf("timed out joining paused ancestor release worker during cleanup")
+				}
+			}
+		})
 		go func() {
 			releaseErrCh <- releaseWindowsSealLease(ancLease)
 		}()
@@ -119,14 +132,12 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 		stillBlocking := ancState != nil && ancState.reconcilingReadOnly && ancState.blocksDescendants()
 		windowsSealMu.Unlock()
 		if !stillBlocking {
-			unblock()
 			t.Fatal("ancestor stopped blocking descendants during unlocked ReadOnly release transition")
 		}
 
 		// Concurrent child ParentPin arriving mid-transition MUST be strictly deferred!
 		childLease, _, err := sealParentPinPathLease(childDir)
 		if err != nil {
-			unblock()
 			t.Fatalf("sealParentPinPathLease(childDir): %v", err)
 		}
 		defer func() { _ = releaseWindowsSealLease(childLease) }()
@@ -136,11 +147,9 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 		childDeferred := childState != nil && childState.deferredByAncestor && childState.appliedMode == windowsSealModeReadOnly
 		windowsSealMu.Unlock()
 		if !childDeferred {
-			unblock()
 			t.Fatal("child ParentPin bypassed ancestor blocking during mid-transition window")
 		}
 		if writeErr := os.WriteFile(sibling, []byte("blocked"), 0o600); writeErr == nil {
-			unblock()
 			t.Fatal("child sibling became writable while ancestor release was still mid-transition")
 		}
 
@@ -148,6 +157,7 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 		unblock()
 		select {
 		case err := <-releaseErrCh:
+			joined.Store(true)
 			if err != nil {
 				t.Fatalf("releaseWindowsSealLease(ancDir): %v", err)
 			}
@@ -234,10 +244,12 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 		proceed := make(chan struct{})
 		var unblockOnce sync.Once
 		unblock := func() { unblockOnce.Do(func() { close(proceed) }) }
-		t.Cleanup(unblock)
 
 		var pausedOnce sync.Once
 		origWrite := windowsACLJournalWriteFn
+		// Register global hook restore FIRST so LIFO cleanup unblocks and joins
+		// the worker BEFORE mutating windowsACLJournalWriteFn back.
+		t.Cleanup(func() { windowsACLJournalWriteFn = origWrite })
 		windowsACLJournalWriteFn = func(path string, data []byte, overwrite bool) error {
 			if strings.HasSuffix(strings.ToLower(path), strings.ToLower(ancEntryID+".json")) {
 				pausedOnce.Do(func() {
@@ -245,14 +257,25 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 					select {
 					case <-proceed:
 					case <-time.After(syncTimeout):
+						t.Errorf("paused write hook timed out waiting for proceed on %s", ancEntryID)
 					}
 				})
 			}
 			return os.WriteFile(path, data, 0o600)
 		}
-		t.Cleanup(func() { windowsACLJournalWriteFn = origWrite })
 
 		releaseErrCh := make(chan error, 1)
+		var joined atomic.Bool
+		t.Cleanup(func() {
+			unblock()
+			if !joined.Load() {
+				select {
+				case <-releaseErrCh:
+				case <-time.After(syncTimeout):
+					t.Errorf("timed out joining paused peer-handoff release worker during cleanup")
+				}
+			}
+		})
 		go func() {
 			releaseErrCh <- releaseWindowsSealLease(ancLease)
 		}()
@@ -265,7 +288,6 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 
 		childLease, _, err := sealParentPinPathLease(childDir)
 		if err != nil {
-			unblock()
 			t.Fatalf("sealParentPinPathLease(childDir): %v", err)
 		}
 		defer func() { _ = releaseWindowsSealLease(childLease) }()
@@ -273,6 +295,7 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 		unblock()
 		select {
 		case err := <-releaseErrCh:
+			joined.Store(true)
 			if err != nil {
 				t.Fatalf("releaseWindowsSealLease(ancDir with peer): %v", err)
 			}
@@ -823,10 +846,15 @@ func TestWindowsRetryWorkerKeepsNormalRetriesInitialBackoffAndDeterministicDedup
 		origSchedule := windowsPendingRetrySchedule
 		origWarn := windowsPendingRetryWarnFn
 		origRemove := windowsACLJournalRemoveFn
+		origRetryFn := retryPendingUnlocksFn
+		// Register global restores FIRST so LIFO cleanup unblocks faults, clears
+		// synthetic entries, and waits for the retry worker to exit BEFORE
+		// restoring global hooks!
 		t.Cleanup(func() {
 			windowsPendingRetrySchedule = origSchedule
 			windowsPendingRetryWarnFn = origWarn
 			windowsACLJournalRemoveFn = origRemove
+			retryPendingUnlocksFn = origRetryFn
 		})
 
 		windowsPendingRetryWarnFn = func(error) {}
@@ -845,6 +873,17 @@ func TestWindowsRetryWorkerKeepsNormalRetriesInitialBackoffAndDeterministicDedup
 		windowsPendingRetrySchedule = []time.Duration{30 * time.Millisecond, 100 * time.Millisecond, 220 * time.Millisecond}
 		var failUnlink atomic.Bool
 		failUnlink.Store(true)
+		t.Cleanup(func() {
+			failUnlink.Store(false)
+			windowsSealMu.Lock()
+			for k, st := range windowsSealState {
+				if strings.HasPrefix(st.normPath, `c:\p23-race-`) {
+					delete(windowsSealState, k)
+				}
+			}
+			windowsSealMu.Unlock()
+			waitForWindowsRetryWorkerIdle(t)
+		})
 		var tsMu sync.Mutex
 		var attemptTimes []time.Time
 		fourAttempts := make(chan struct{})
@@ -883,8 +922,6 @@ func TestWindowsRetryWorkerKeepsNormalRetriesInitialBackoffAndDeterministicDedup
 		}
 
 		// P2-3: Rapid concurrent enqueues racing with worker exit NEVER strand a retry.
-		origRetryFn := retryPendingUnlocksFn
-		t.Cleanup(func() { retryPendingUnlocksFn = origRetryFn })
 		windowsPendingRetrySchedule = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
 		var processed atomic.Int32
 		const totalItems = 12
