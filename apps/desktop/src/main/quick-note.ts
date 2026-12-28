@@ -26,6 +26,7 @@ import {
   type QuickPanelAskSnapshot,
   type QuickPanelContext,
   type QuickPanelDispatchResult,
+  type QuickPanelDisplayState,
   type QuickPanelMode,
   type QuickPanelPromoteResult,
   type QuickPanelRecentItem,
@@ -46,6 +47,8 @@ import {
   QUICK_PANEL_MIN_HEIGHT,
   QUICK_PANEL_SHADOW_INSET,
   QUICK_PANEL_WIDTH,
+  quickPanelPlacedBounds,
+  resolveQuickPanelDisplay,
   quickPanelPosition,
   quickPanelResizedBounds,
   quickPanelShadowInset,
@@ -187,6 +190,8 @@ export class QuickNoteModule implements Module {
   #stopping = false;
   #moduleSuspended = false;
   #lastShownAt = 0;
+  #focusedDisplayId: number | undefined;
+  #contentHeight = QUICK_PANEL_DEFAULT_HEIGHT;
   #closeTimer: NodeJS.Timeout | undefined;
   #autoClosePending = false;
   #autoClosePaused = false;
@@ -252,6 +257,41 @@ export class QuickNoteModule implements Module {
 
     handle(QUICK_NOTE_IPC.submit, (text: unknown) => this.#submit(text));
     handle(QUICK_NOTE_IPC.getContext, () => this.#getContext());
+    handle(QUICK_NOTE_IPC.setPlacement, (choice: unknown) => {
+      const win = this.#liveWindow();
+      if (!win) return;
+      if (choice === "cursor" || choice === "focused") {
+        ctx.config.update({ quickPanelPlacement: { mode: choice } });
+      } else {
+        const { displays } = this.#panelDisplay().state;
+        const index = displays.findIndex((display) => display.id === choice);
+        const display = displays[index];
+        if (!display || display.id === -1) return;
+        ctx.config.update({
+          quickPanelPlacement: {
+            mode: "fixed",
+            fixedDisplayId: display.id,
+            fixedDisplayIndex: index + 1,
+            fixedDisplayLabel: display.label || undefined,
+          },
+        });
+      }
+      this.#reposition(win);
+    });
+    const refreshPlacement = () => {
+      const win = this.#liveWindow();
+      if (!win?.isVisible() || this.#stopping) return;
+      this.#snapshotFocus(win);
+      this.#reposition(win);
+    };
+    screen.on?.("display-added", refreshPlacement);
+    screen.on?.("display-removed", refreshPlacement);
+    screen.on?.("display-metrics-changed", refreshPlacement);
+    this.#unsubscribe.push(() => {
+      screen.off?.("display-added", refreshPlacement);
+      screen.off?.("display-removed", refreshPlacement);
+      screen.off?.("display-metrics-changed", refreshPlacement);
+    });
     handle(QUICK_NOTE_IPC.setAskEffort, (effort: unknown) =>
       this.#setAskEffort(effort),
     );
@@ -302,6 +342,7 @@ export class QuickNoteModule implements Module {
       if (typeof height !== "number" || !Number.isFinite(height)) return;
       const win = this.#liveWindow();
       if (!win) return;
+      this.#contentHeight = clampQuickPanelContentHeight(height);
       const inset = quickPanelShadowInset(this.#platform);
       if (
         typeof win.getBounds === "function" &&
@@ -392,16 +433,13 @@ export class QuickNoteModule implements Module {
 
   show(mode: QuickPanelMode = "note"): void {
     if (!this.#ctx || this.#stopping || this.#moduleSuspended) return;
+    const existing = this.#liveWindow();
+    this.#snapshotFocus(existing);
     this.#mode = mode;
     this.#resetAutoClose();
     this.#ctx.bus.emit("quick-panel.shown", mode);
-    const existing = this.#liveWindow();
     if (existing) {
-      const wasHidden =
-        typeof existing.isVisible === "function" && !existing.isVisible();
-      if (wasHidden) {
-        this.#repositionToCursorDisplay(existing);
-      }
+      this.#reposition(existing);
       this.#lastShownAt = this.#now();
       existing.setTitle(this.#titleForMode(mode));
       this.#sendToWindow(existing, QUICK_NOTE_IPC.modeChanged, mode);
@@ -409,6 +447,7 @@ export class QuickNoteModule implements Module {
       existing.focus();
       return;
     }
+    this.#contentHeight = QUICK_PANEL_DEFAULT_HEIGHT;
     const baseOptions = quickPanelWindowOptions(
       this.#platform,
       QUICK_PANEL_DEFAULT_HEIGHT,
@@ -416,19 +455,10 @@ export class QuickNoteModule implements Module {
       currentShellColors().content,
     );
     const inset = quickPanelShadowInset(this.#platform);
-    const workArea = this.#cursorWorkArea();
-    const pos = quickPanelPosition(
-      {
-        width: baseOptions.width ?? QUICK_PANEL_WIDTH,
-        height: baseOptions.height ?? QUICK_PANEL_DEFAULT_HEIGHT,
-      },
-      workArea,
-      inset,
-    );
+    const { workArea } = this.#panelDisplay();
     const window = new BrowserWindow({
       ...baseOptions,
-      x: pos.x,
-      y: pos.y,
+      ...quickPanelPlacedBounds(this.#contentHeight, workArea, inset),
       webPreferences: {
         preload: this.#options.preload,
         session: this.#session(),
@@ -463,6 +493,7 @@ export class QuickNoteModule implements Module {
         return;
       }
       this.#lastShownAt = this.#now();
+      this.#reposition(window);
       window.show();
       window.focus();
     });
@@ -479,16 +510,42 @@ export class QuickNoteModule implements Module {
     void window.loadURL(QUICK_NOTE_URL).catch(() => undefined);
   }
 
-  #cursorWorkArea(): QuickPanelWorkArea {
+  #snapshotFocus(panel: BrowserWindow | undefined): void {
+    // Capture before show or bus notifications can move focus to the panel.
     try {
-      const point = screen?.getCursorScreenPoint?.();
-      const display =
-        (point ? screen?.getDisplayNearestPoint?.(point) : undefined) ??
-        screen?.getPrimaryDisplay?.();
-      return display?.workArea ?? FALLBACK_QUICK_PANEL_WORK_AREA;
+      const focused = BrowserWindow.getFocusedWindow?.();
+      if (focused && focused === panel && panel.isVisible()) return;
+      this.#focusedDisplayId =
+        focused && !focused.isDestroyed()
+          ? screen.getDisplayMatching(focused.getBounds()).id
+          : undefined;
     } catch {
-      return FALLBACK_QUICK_PANEL_WORK_AREA;
+      this.#focusedDisplayId = undefined;
     }
+  }
+
+  #panelDisplay(): {
+    workArea: QuickPanelWorkArea;
+    state: QuickPanelDisplayState;
+  } {
+    const placement = this.#ctx?.config.get().quickPanelPlacement ?? {
+      mode: "cursor",
+    };
+    const primary = screen.getPrimaryDisplay?.();
+    let cursor;
+    try {
+      const point = screen.getCursorScreenPoint?.();
+      if (point) cursor = screen.getDisplayNearestPoint?.(point);
+    } catch {
+      // Some window systems cannot expose global cursor coordinates.
+    }
+    return resolveQuickPanelDisplay(
+      placement,
+      screen.getAllDisplays?.() ?? [],
+      cursor,
+      primary,
+      this.#focusedDisplayId,
+    );
   }
 
   #workAreaForBounds(bounds: QuickPanelWorkArea): QuickPanelWorkArea {
@@ -501,27 +558,16 @@ export class QuickNoteModule implements Module {
     }
   }
 
-  #repositionToCursorDisplay(win: BrowserWindow): void {
-    if (
-      win.isDestroyed() ||
-      typeof win.getBounds !== "function" ||
-      typeof win.setBounds !== "function"
-    ) {
-      return;
-    }
-    const current = win.getBounds();
-    const workArea = this.#cursorWorkArea();
-    const pos = quickPanelPosition(
-      { width: current.width, height: current.height },
+  #reposition(win: BrowserWindow): void {
+    if (win.isDestroyed()) return;
+    const { workArea, state } = this.#panelDisplay();
+    const bounds = quickPanelPlacedBounds(
+      this.#contentHeight,
       workArea,
       quickPanelShadowInset(this.#platform),
     );
-    win.setBounds({
-      x: pos.x,
-      y: pos.y,
-      width: current.width,
-      height: current.height,
-    });
+    win.setBounds?.(bounds);
+    this.#sendToWindow(win, QUICK_NOTE_IPC.placementChanged, state);
   }
 
   #handleBlur(win: BrowserWindow): void {
