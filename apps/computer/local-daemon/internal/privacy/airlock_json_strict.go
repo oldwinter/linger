@@ -661,6 +661,11 @@ func isKnownNumericOrBoolTopLevelKey(key string) bool {
 	}
 }
 
+// isKnownContentObjectMetadataKey lists protocol keys whose values are
+// explicitly inspected by walkContentObject, collectContentMultimodalSlots, or
+// collectContentMetadataSlots so collectExtraContentObjectSlots does not
+// double-scan or rename schema key names. Every key listed here must have its
+// value scanned by one of those collectors.
 func isKnownContentObjectMetadataKey(key string) bool {
 	switch key {
 	case "text",
@@ -681,6 +686,7 @@ func isKnownContentObjectMetadataKey(key string) bool {
 		"function",
 		"tool_calls",
 		"audio",
+		"input_audio",
 		"input",
 		"metadata",
 		"role",
@@ -702,6 +708,7 @@ func isKnownContentObjectMetadataKey(key string) bool {
 		"image_url",
 		"file",
 		"file_data",
+		"file_url",
 		"url",
 		"cache_control",
 		"citations",

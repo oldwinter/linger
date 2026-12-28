@@ -392,7 +392,8 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 	}
 
 	// Collect all prompt text slots plus shadowed duplicate-key strings and inspect each one.
-	slots := collectPromptSlots(doc, proto)
+	trustedTokens := c.opaqueTokenCheckerForSession(sessionID)
+	slots := collectPromptSlots(doc, proto, trustedTokens)
 	if len(strictMeta.shadowedStrings) > 0 {
 		appendReadOnlyInspectionSlots(strictMeta.shadowedStrings, &slots)
 	}
@@ -407,14 +408,19 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		if text == "" {
 			continue
 		}
-		res := c.detector.Detect(ctx, text)
-		if res.ClassifierUsed {
-			classifierUsed = true
+		var findings []Finding
+		if slot.structuredOnly {
+			findings = c.detector.detectStructuredOnly(text)
+		} else {
+			res := c.detector.Detect(ctx, text)
+			if res.ClassifierUsed {
+				classifierUsed = true
+			}
+			if res.ClassifierDegraded {
+				classifierDegraded = true
+			}
+			findings = res.Findings
 		}
-		if res.ClassifierDegraded {
-			classifierDegraded = true
-		}
-		findings := res.Findings
 		if orgLock != nil {
 			if orgFindings := detectOrgSlotFindings(orgLock, text); len(orgFindings) > 0 {
 				findings = mergeFindingsWithOrgPrecedence(findings, orgFindings, len(text))
@@ -452,7 +458,7 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		for _, cat := range c.policy.Config().AllowCategories {
 			allowSet[cat] = struct{}{}
 		}
-		totalMasked := 0
+		filteredPerSlot := make([][]Finding, len(slots))
 		for i, slot := range slots {
 			if len(slotFindings[i]) == 0 {
 				continue
@@ -473,16 +479,23 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 				}
 				return out, nil, nil
 			}
-			masked, count := c.vault.Pseudonymize(sessionID, slot.get(), filtered)
+			filteredPerSlot[i] = filtered
+		}
+		totalMasked := 0
+		for i, filtered := range filteredPerSlot {
+			if len(filtered) == 0 {
+				continue
+			}
+			masked, count := c.vault.Pseudonymize(sessionID, slots[i].get(), filtered)
 			if count > 0 {
-				slot.set(masked)
+				slots[i].set(masked)
 				totalMasked += count
 			}
 		}
 		out.maskedCount = totalMasked
 	}
 	if out.action != ActionBlock && c.policy.Config().Mode == PolicyModeStrict {
-		if field, opaque := findOpaqueMultimodalField(doc, proto); opaque {
+		if field, opaque := findOpaqueMultimodalField(doc, proto, trustedTokens); opaque {
 			return reject(
 				http.StatusForbidden,
 				"PRIVACY_AIRLOCK_OPAQUE_MULTIMODAL",
@@ -765,16 +778,35 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	resp.Header.Set(HeaderAirlockMaskedCount, strconv.Itoa(inspected.maskedCount))
 
 	needsRehydration := t.core.vault.HasSession(inspected.sessionID)
-	if !needsRehydration {
+	captureTokens := resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices &&
+		t.core.shouldCaptureOpaqueTokens(proto)
+	if !needsRehydration && !captureTokens {
 		t.core.emitAudit(inspected, 0, max(resp.ContentLength, int64(0)))
 		return resp, nil
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
+		if !needsRehydration {
+			resp.Body = &opaqueTokenCaptureReadCloser{
+				src:      resp.Body,
+				observer: newOpaqueTokenSSEObserver(t.core.vault, inspected.sessionID, proto),
+				onDone: func(bytesRead int64) {
+					t.core.emitAudit(inspected, 0, bytesRead)
+				},
+			}
+			return resp, nil
+		}
 		resp.Header.Del("Content-Length")
 		resp.ContentLength = -1
-		countedBody := &countingReadCloser{src: resp.Body}
+		sseSrc := resp.Body
+		if captureTokens {
+			sseSrc = &opaqueTokenCaptureReadCloser{
+				src:      resp.Body,
+				observer: newOpaqueTokenSSEObserver(t.core.vault, inspected.sessionID, proto),
+			}
+		}
+		countedBody := &countingReadCloser{src: sseSrc}
 		resp.Body = NewRehydratingSSEReader(
 			countedBody,
 			t.core.vault,
@@ -805,7 +837,14 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 			return resp, nil
 		}
 		_ = resp.Body.Close()
-		rehydrated, count := t.core.rehydrateJSONBody(inspected.sessionID, proto, rawResp)
+		if captureTokens {
+			t.core.captureOpaqueTokensFromJSON(inspected.sessionID, proto, rawResp)
+		}
+		rehydrated := rawResp
+		count := 0
+		if needsRehydration {
+			rehydrated, count = t.core.rehydrateJSONBody(inspected.sessionID, proto, rawResp)
+		}
 		resp.Body = io.NopCloser(bytes.NewReader(rehydrated))
 		resp.ContentLength = int64(len(rehydrated))
 		resp.Header.Set("Content-Length", strconv.Itoa(len(rehydrated)))
@@ -903,7 +942,9 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	outReq.ContentLength = int64(len(inspected.rewrittenBody))
 	outReq.Header.Set("Content-Length", strconv.Itoa(len(inspected.rewrittenBody)))
 
-	if !h.core.vault.HasSession(inspected.sessionID) {
+	needsRehydration := h.core.vault.HasSession(inspected.sessionID)
+	captureTokens := h.core.shouldCaptureOpaqueTokens(proto)
+	if !needsRehydration && !captureTokens {
 		w.Header().Set(HeaderAirlockAction, string(inspected.action))
 		w.Header().Set(HeaderSessionID, inspected.sessionID)
 		w.Header().Set(HeaderAirlockMaskedCount, strconv.Itoa(inspected.maskedCount))
@@ -915,12 +956,14 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Stream-aware response interceptor: passes SSE chunks incrementally while
 	// buffering JSON responses cleanly so Content-Length stays accurate.
 	sw := &airlockResponseWriter{
-		dst:       w,
-		core:      h.core,
-		inspected: inspected,
-		proto:     proto,
-		header:    make(http.Header),
-		status:    http.StatusOK,
+		dst:              w,
+		core:             h.core,
+		inspected:        inspected,
+		proto:            proto,
+		header:           make(http.Header),
+		status:           http.StatusOK,
+		needsRehydration: needsRehydration,
+		captureTokens:    captureTokens,
 	}
 	h.next.ServeHTTP(sw, outReq)
 	sw.finish()
@@ -939,19 +982,22 @@ func (m *multiReadCloser) Close() error {
 }
 
 type airlockResponseWriter struct {
-	dst           http.ResponseWriter
-	core          *airlockCore
-	inspected     *inspectedRequest
-	proto         WireProtocol
-	header        http.Header
-	status        int
-	wroteHeader   bool
-	isSSE         bool
-	streamingRaw  bool
-	sse           *SSERehydrator
-	jsonBuf       bytes.Buffer
-	bytesReceived int64
-	flusher       http.Flusher
+	dst              http.ResponseWriter
+	core             *airlockCore
+	inspected        *inspectedRequest
+	proto            WireProtocol
+	header           http.Header
+	status           int
+	wroteHeader      bool
+	isSSE            bool
+	streamingRaw     bool
+	needsRehydration bool
+	captureTokens    bool
+	sse              *SSERehydrator
+	tokenObserver    *opaqueTokenSSEObserver
+	jsonBuf          bytes.Buffer
+	bytesReceived    int64
+	flusher          http.Flusher
 }
 
 func (w *airlockResponseWriter) Header() http.Header {
@@ -1002,7 +1048,12 @@ func (w *airlockResponseWriter) WriteHeader(code int) {
 	ct := strings.ToLower(w.header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
 		w.isSSE = true
-		w.sse = NewSSERehydrator(w.core.vault, w.inspected.sessionID, w.proto)
+		if w.needsRehydration {
+			w.sse = NewSSERehydrator(w.core.vault, w.inspected.sessionID, w.proto)
+		}
+		if w.captureTokens && code >= http.StatusOK && code < http.StatusMultipleChoices {
+			w.tokenObserver = newOpaqueTokenSSEObserver(w.core.vault, w.inspected.sessionID, w.proto)
+		}
 		copyHeaders(w.dst.Header(), w.header)
 		w.dst.Header().Del("Content-Length")
 		w.setAirlockHeaders(w.dst.Header())
@@ -1032,13 +1083,19 @@ func (w *airlockResponseWriter) Write(p []byte) (int, error) {
 	}
 	w.bytesReceived += int64(len(p))
 	if w.isSSE {
-		out := w.sse.ProcessChunk(string(p))
-		if out != "" {
-			if _, err := io.WriteString(w.dst, out); err != nil {
-				return 0, err
-			}
+		if w.tokenObserver != nil {
+			w.tokenObserver.Write(p)
 		}
-		return len(p), nil
+		if w.sse != nil {
+			out := w.sse.ProcessChunk(string(p))
+			if out != "" {
+				if _, err := io.WriteString(w.dst, out); err != nil {
+					return 0, err
+				}
+			}
+			return len(p), nil
+		}
+		return w.dst.Write(p)
 	}
 	if w.streamingRaw {
 		return w.dst.Write(p)
@@ -1060,13 +1117,20 @@ func (w *airlockResponseWriter) Flush() {
 
 func (w *airlockResponseWriter) finish() {
 	if w.isSSE {
-		if tail := w.sse.Flush(); tail != "" {
-			_, _ = io.WriteString(w.dst, tail)
+		if w.tokenObserver != nil {
+			w.tokenObserver.Flush()
+		}
+		rehydratedCount := 0
+		if w.sse != nil {
+			if tail := w.sse.Flush(); tail != "" {
+				_, _ = io.WriteString(w.dst, tail)
+			}
+			rehydratedCount = w.sse.RehydratedCount()
 		}
 		if w.flusher != nil {
 			w.flusher.Flush()
 		}
-		w.core.emitAudit(w.inspected, w.sse.RehydratedCount(), w.bytesReceived)
+		w.core.emitAudit(w.inspected, rehydratedCount, w.bytesReceived)
 		return
 	}
 	if w.streamingRaw {
@@ -1080,7 +1144,12 @@ func (w *airlockResponseWriter) finish() {
 	rehydratedCount := 0
 	ct := strings.ToLower(w.header.Get("Content-Type"))
 	if strings.Contains(ct, "application/json") || isJSONContentType(ct) {
-		raw, rehydratedCount = w.core.rehydrateJSONBody(w.inspected.sessionID, w.proto, raw)
+		if w.captureTokens && w.status >= http.StatusOK && w.status < http.StatusMultipleChoices {
+			w.core.captureOpaqueTokensFromJSON(w.inspected.sessionID, w.proto, raw)
+		}
+		if w.needsRehydration {
+			raw, rehydratedCount = w.core.rehydrateJSONBody(w.inspected.sessionID, w.proto, raw)
+		}
 	}
 	copyHeaders(w.dst.Header(), w.header)
 	w.setAirlockHeaders(w.dst.Header())
@@ -1100,159 +1169,7 @@ type textSlot struct {
 	get              func() string
 	set              func(string) // nil for decoded views that cannot update their parent
 	jsonStringEscape bool
-}
-
-// collectPromptSlots extracts mutable references to every user/system/assistant/tool
-// text string inside OpenAI Chat, OpenAI Responses, or Anthropic Messages request JSON,
-// staying strictly symmetric with response re-hydration fields (including thinking,
-// reasoning_content, summary, legacy function_call.arguments, and array-form output).
-func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
-	var slots []textSlot
-	addMapKey := func(m map[string]any, key string) {
-		if _, ok := m[key].(string); ok {
-			slots = append(slots, textSlot{
-				get: func() string { return m[key].(string) },
-				set: func(v string) { m[key] = v },
-			})
-		}
-	}
-	addJSONEncodedStringKey := func(m map[string]any, key string) {
-		registerJSONEncodedStringKey(m, key, &slots)
-	}
-
-	var walkContent func(parent map[string]any, key string)
-	var walkContentObject func(m map[string]any)
-	var walkContentSlice func(items []any)
-
-	walkContentObject = func(m map[string]any) {
-		if txtObj, ok := m["text"].(map[string]any); ok {
-			addMapKey(txtObj, "value")
-		} else {
-			addMapKey(m, "text")
-		}
-		addMapKey(m, "input_text")
-		addMapKey(m, "output_text")
-		addMapKey(m, "summary_text")
-		addJSONEncodedStringKey(m, "partial_json")
-		addMapKey(m, "transcript")
-		addJSONEncodedStringKey(m, "arguments")
-
-		for _, nestedKey := range []string{"content", "output", "thinking", "reasoning", "reasoning_content", "summary", "refusal"} {
-			if _, exists := m[nestedKey]; exists {
-				walkContent(m, nestedKey)
-			}
-		}
-		if fc, ok := m["function_call"].(map[string]any); ok {
-			addJSONEncodedStringKey(fc, "arguments")
-		}
-		if fn, ok := m["function"].(map[string]any); ok {
-			addJSONEncodedStringKey(fn, "arguments")
-		}
-		if tcs, ok := m["tool_calls"].([]any); ok {
-			for _, tcAny := range tcs {
-				tc, ok := tcAny.(map[string]any)
-				if !ok {
-					continue
-				}
-				if fn, ok := tc["function"].(map[string]any); ok {
-					addJSONEncodedStringKey(fn, "arguments")
-				}
-				addJSONEncodedStringKey(tc, "arguments")
-			}
-		}
-		if audio, ok := m["audio"].(map[string]any); ok {
-			addMapKey(audio, "transcript")
-		}
-		if inputVal, hasInput := m["input"]; hasInput {
-			switch inputVal.(type) {
-			case map[string]any:
-				collectPromptAllStrings(inputVal, 0, &slots, nil)
-			case string:
-				addJSONEncodedStringKey(m, "input")
-			default:
-				walkContent(m, "input")
-			}
-		}
-		if metaVal, hasMeta := m["metadata"]; hasMeta {
-			if _, ok := metaVal.(string); ok {
-				addJSONEncodedStringKey(m, "metadata")
-			} else {
-				collectPromptAllStrings(metaVal, 0, &slots, nil)
-			}
-		}
-		collectContentMultimodalSlots(m, walkContent, &slots)
-		collectExtraContentObjectSlots(m, &slots)
-	}
-
-	walkContentSlice = func(items []any) {
-		for i, elem := range items {
-			idx := i
-			switch typed := elem.(type) {
-			case string:
-				slots = append(slots, textSlot{
-					get: func() string { return items[idx].(string) },
-					set: func(v string) { items[idx] = v },
-				})
-			case map[string]any:
-				walkContentObject(typed)
-			case []any:
-				walkContentSlice(typed)
-			}
-		}
-	}
-
-	walkContent = func(parent map[string]any, key string) {
-		switch val := parent[key].(type) {
-		case string:
-			addMapKey(parent, key)
-		case map[string]any:
-			walkContentObject(val)
-		case []any:
-			walkContentSlice(val)
-		}
-	}
-
-	handledTopLevel := map[string]struct{}{
-		"metadata": {},
-	}
-	if metaVal, hasMeta := doc["metadata"]; hasMeta {
-		if _, ok := metaVal.(string); ok {
-			addJSONEncodedStringKey(doc, "metadata")
-		} else {
-			collectPromptAllStrings(metaVal, 0, &slots, nil)
-		}
-	}
-
-	switch proto {
-	case ProtocolOpenAIChat:
-		handledTopLevel["messages"] = struct{}{}
-		if msgs, ok := doc["messages"].([]any); ok {
-			for _, msgAny := range msgs {
-				if msg, ok := msgAny.(map[string]any); ok {
-					walkContentObject(msg)
-				}
-			}
-		}
-	case ProtocolOpenAIResponses:
-		handledTopLevel["instructions"] = struct{}{}
-		handledTopLevel["input"] = struct{}{}
-		walkContent(doc, "instructions")
-		walkContent(doc, "input")
-	case ProtocolAnthropicMessages:
-		handledTopLevel["system"] = struct{}{}
-		handledTopLevel["messages"] = struct{}{}
-		walkContent(doc, "system")
-		if msgs, ok := doc["messages"].([]any); ok {
-			for _, msgAny := range msgs {
-				if msg, ok := msgAny.(map[string]any); ok {
-					walkContentObject(msg)
-				}
-			}
-		}
-	}
-	collectTopLevelMCPToolSlots(doc, &slots)
-	collectExtraTopLevelSlots(doc, handledTopLevel, &slots)
-	return slots
+	structuredOnly   bool
 }
 
 // collectResponseSlots extracts mutable text references inside non-streaming JSON
