@@ -36,8 +36,21 @@ import { cn } from "@/lib/cn";
 
 import { mcpDiagnosisMessages as m } from "./mcp-diagnosis.messages";
 import {
+  attachMcpRetryStorePin,
+  buildMcpRetryEntryKey,
+  clearMcpRetryEntryError,
   createRoomMcpDiagnosisSelector,
+  DEFAULT_MCP_RETRY_STORE_OWNER,
+  evictRecoveredMcpRetryEntries,
+  getMcpRetryStoreVersion,
+  getOrCreateMcpRetryEntry,
+  maybeEvictMcpRetryEntry,
+  notifyMcpRetryMutation,
+  peekMcpRetryEntry,
   resolveSafeMcpSettingsRoute,
+  subscribeMcpRetryStore,
+  syncActiveMcpDiagnosisTransition,
+  syncMcpRetryStoreAuth,
   type ActiveRoomMcpDiagnosis,
   type McpFailureReason,
 } from "./mcp-diagnosis-state";
@@ -103,84 +116,6 @@ export interface McpMissingDiagnosisHostProps {
   readonly tenantId: string;
 }
 
-interface RoomMcpRetryError {
-  readonly diagnosisSignature: string;
-  readonly message: string;
-  readonly nonNullEpoch: number;
-  readonly runId: string;
-}
-
-interface RoomMcpRetryState {
-  readonly inFlightRunIds: Set<string>;
-  lastError: RoomMcpRetryError | null;
-  lastNonNullSignature: string | null;
-  readonly listeners: Set<() => void>;
-  nonNullEpoch: number;
-  version: number;
-}
-
-const DEFAULT_MCP_RETRY_STORE_OWNER: object = {};
-const mcpRetryStores = new WeakMap<object, Map<string, RoomMcpRetryState>>();
-
-function peekRoomMcpRetryState(
-  owner: object,
-  storeRoomKey: string,
-): RoomMcpRetryState | undefined {
-  return mcpRetryStores.get(owner)?.get(storeRoomKey);
-}
-
-function getOrCreateRoomMcpRetryState(
-  owner: object,
-  storeRoomKey: string,
-): RoomMcpRetryState {
-  let byRoom = mcpRetryStores.get(owner);
-  if (!byRoom) {
-    byRoom = new Map<string, RoomMcpRetryState>();
-    mcpRetryStores.set(owner, byRoom);
-  }
-  let state = byRoom.get(storeRoomKey);
-  if (!state) {
-    state = {
-      inFlightRunIds: new Set(),
-      lastError: null,
-      lastNonNullSignature: null,
-      listeners: new Set(),
-      nonNullEpoch: 0,
-      version: 0,
-    };
-    byRoom.set(storeRoomKey, state);
-  }
-  return state;
-}
-
-function notifyRoomMcpRetryState(state: RoomMcpRetryState): void {
-  state.version += 1;
-  for (const listener of [...state.listeners]) {
-    listener();
-  }
-}
-
-function maybeEvictRoomMcpRetryState(
-  owner: object,
-  storeRoomKey: string,
-  state: RoomMcpRetryState,
-): void {
-  if (
-    state.inFlightRunIds.size > 0 ||
-    state.lastError !== null ||
-    state.listeners.size > 0
-  ) {
-    return;
-  }
-  const byRoom = mcpRetryStores.get(owner);
-  if (byRoom?.get(storeRoomKey) === state) {
-    byRoom.delete(storeRoomKey);
-    if (byRoom.size === 0) {
-      mcpRetryStores.delete(owner);
-    }
-  }
-}
-
 /**
  * Lazy-loadable room host that projects active MCP diagnosis state off the
  * static Room Chat bundle and renders 0px when all bound servers are healthy.
@@ -202,15 +137,16 @@ export function McpMissingDiagnosisHost({
   const [selector] = useState(() => createRoomMcpDiagnosisSelector());
   useEffect(() => selector.mount(), [selector]);
 
-  const diagnosis = useMemo(
+  const selection = useMemo(
     () =>
-      selector.select({
+      selector.selectWithRecovery({
         roomId,
         runStatuses,
         runtimePresentationEventsByRunStatusId,
       }),
     [roomId, runStatuses, runtimePresentationEventsByRunStatusId, selector],
   );
+  const { diagnosis, hasConfirmedRecovery, recoveredRunKeys } = selection;
 
   const effectiveRoomKey =
     roomId ??
@@ -219,23 +155,23 @@ export function McpMissingDiagnosisHost({
         typeof status?.room_id === "string" && status.room_id.length > 0,
     )?.room_id ??
     "";
-  const storeRoomKey = JSON.stringify([tenantId, effectiveRoomKey]);
   const currentSignature = diagnosis?.signature ?? null;
+  const retryRunId = diagnosis?.retryRunId;
+  const retryLockKey = diagnosis
+    ? (retryRunId ?? diagnosis.retryRunStatusId ?? diagnosis.signature)
+    : null;
+  const storeEntryKey = retryLockKey
+    ? buildMcpRetryEntryKey(tenantId, retryLockKey)
+    : null;
 
   const subscribeRetryStore = useCallback(
-    (onStoreChange: () => void) => {
-      const state = getOrCreateRoomMcpRetryState(storeOwner, storeRoomKey);
-      state.listeners.add(onStoreChange);
-      return () => {
-        state.listeners.delete(onStoreChange);
-        maybeEvictRoomMcpRetryState(storeOwner, storeRoomKey, state);
-      };
-    },
-    [storeOwner, storeRoomKey],
+    (onStoreChange: () => void) =>
+      subscribeMcpRetryStore(storeOwner, onStoreChange),
+    [storeOwner],
   );
   const getRetryStoreVersion = useCallback(
-    () => peekRoomMcpRetryState(storeOwner, storeRoomKey)?.version ?? 0,
-    [storeOwner, storeRoomKey],
+    () => getMcpRetryStoreVersion(storeOwner),
+    [storeOwner],
   );
 
   useSyncExternalStore(
@@ -244,88 +180,117 @@ export function McpMissingDiagnosisHost({
     getRetryStoreVersion,
   );
 
-  // Sync genuinely different non-null diagnosis transitions into the shared
-  // room retry state (pure during render; committed in useLayoutEffect).
+  // Sync genuinely different non-null diagnosis transitions and evict settled
+  // failed entries immediately on confirmed healthy recovery (pure during
+  // render; committed in useLayoutEffect).
   useLayoutEffect(() => {
-    if (currentSignature === null) return;
-    const state = getOrCreateRoomMcpRetryState(storeOwner, storeRoomKey);
-    if (
-      state.lastNonNullSignature !== null &&
-      state.lastNonNullSignature !== currentSignature
-    ) {
-      state.nonNullEpoch += 1;
-      state.lastError = null;
-      state.lastNonNullSignature = currentSignature;
-      notifyRoomMcpRetryState(state);
-    } else if (state.lastNonNullSignature !== currentSignature) {
-      state.lastNonNullSignature = currentSignature;
+    if (recoveredRunKeys.length > 0 || hasConfirmedRecovery) {
+      evictRecoveredMcpRetryEntries(
+        storeOwner,
+        tenantId,
+        effectiveRoomKey,
+        recoveredRunKeys,
+        hasConfirmedRecovery,
+      );
     }
-  }, [currentSignature, storeOwner, storeRoomKey]);
+    if (currentSignature !== null && storeEntryKey !== null) {
+      syncActiveMcpDiagnosisTransition(
+        storeOwner,
+        tenantId,
+        effectiveRoomKey,
+        storeEntryKey,
+        currentSignature,
+      );
+    }
+  }, [
+    currentSignature,
+    effectiveRoomKey,
+    hasConfirmedRecovery,
+    recoveredRunKeys,
+    storeEntryKey,
+    storeOwner,
+    tenantId,
+  ]);
 
-  if (!diagnosis) return null;
+  if (!diagnosis || !storeEntryKey || !retryLockKey) return null;
 
-  const retryRunId = diagnosis.retryRunId;
-  const retryLockKey =
-    retryRunId ?? diagnosis.retryRunStatusId ?? diagnosis.signature;
-  const sharedState = peekRoomMcpRetryState(storeOwner, storeRoomKey);
+  const sharedEntry = peekMcpRetryEntry(storeOwner, storeEntryKey);
   const isSameNonNullDiagnosis =
-    sharedState !== undefined &&
-    (sharedState.lastNonNullSignature === null ||
-      sharedState.lastNonNullSignature === diagnosis.signature);
-  const isRetrying = sharedState?.inFlightRunIds.has(retryLockKey) ?? false;
+    sharedEntry !== undefined &&
+    (sharedEntry.lastNonNullSignature === null ||
+      sharedEntry.lastNonNullSignature === diagnosis.signature);
+  const isRetrying = sharedEntry?.inFlight ?? false;
   const activeRetryError =
     isSameNonNullDiagnosis &&
-    sharedState.lastError !== null &&
-    sharedState.lastError.diagnosisSignature === diagnosis.signature &&
-    sharedState.lastError.nonNullEpoch === sharedState.nonNullEpoch
-      ? sharedState.lastError.message
+    sharedEntry.lastError !== null &&
+    sharedEntry.lastError.diagnosisSignature === diagnosis.signature &&
+    sharedEntry.lastError.nonNullEpoch === sharedEntry.nonNullEpoch
+      ? sharedEntry.lastError.message
       : null;
 
   async function handleHostRetry() {
-    if (!diagnosis || !redeliverRoomRun || !retryRunId) return;
-    const state = getOrCreateRoomMcpRetryState(storeOwner, storeRoomKey);
-    if (state.inFlightRunIds.has(retryLockKey)) return;
-
-    if (
-      state.lastNonNullSignature !== null &&
-      state.lastNonNullSignature !== diagnosis.signature
-    ) {
-      state.nonNullEpoch += 1;
-      state.lastError = null;
+    if (!diagnosis || !redeliverRoomRun || !retryRunId || !storeEntryKey) {
+      return;
     }
-    state.lastNonNullSignature = diagnosis.signature;
+    const releasePin = attachMcpRetryStorePin(storeOwner);
+    const { entry, store } = getOrCreateMcpRetryEntry(
+      storeOwner,
+      storeEntryKey,
+      effectiveRoomKey,
+    );
+    if (entry.inFlight) {
+      releasePin();
+      return;
+    }
+
+    const originAuthGeneration = entry.authGeneration;
+    if (
+      entry.lastNonNullSignature !== null &&
+      entry.lastNonNullSignature !== diagnosis.signature
+    ) {
+      entry.nonNullEpoch += 1;
+      entry.lastError = null;
+    }
+    entry.lastNonNullSignature = diagnosis.signature;
 
     const targetSignature = diagnosis.signature;
-    const targetNonNullEpoch = state.nonNullEpoch;
+    const targetNonNullEpoch = entry.nonNullEpoch;
 
-    state.inFlightRunIds.add(retryLockKey);
+    entry.inFlight = true;
     if (
-      state.lastError !== null &&
-      state.lastError.diagnosisSignature === targetSignature &&
-      state.lastError.nonNullEpoch === targetNonNullEpoch
+      entry.lastError !== null &&
+      entry.lastError.diagnosisSignature === targetSignature &&
+      entry.lastError.nonNullEpoch === targetNonNullEpoch
     ) {
-      state.lastError = null;
+      entry.lastError = null;
     }
-    notifyRoomMcpRetryState(state);
+    notifyMcpRetryMutation(store);
 
     try {
       await redeliverRoomRun(retryRunId);
+      const currentStore = syncMcpRetryStoreAuth(storeOwner);
+      if (currentStore.authGeneration !== originAuthGeneration) {
+        return;
+      }
       if (
-        state.lastError !== null &&
-        state.lastError.diagnosisSignature === targetSignature &&
-        state.lastError.nonNullEpoch === targetNonNullEpoch
+        entry.lastError !== null &&
+        entry.lastError.diagnosisSignature === targetSignature &&
+        entry.lastError.nonNullEpoch === targetNonNullEpoch
       ) {
-        state.lastError = null;
+        entry.lastError = null;
       }
     } catch (error) {
       // Persist failure even if the parent Room Chat temporarily unmounted the
-      // entire Host while redeliverRoomRun was in flight, provided no different
-      // diagnosis superseded this room's diagnosis generation.
+      // entire Host while redeliverRoomRun was in flight, provided the same
+      // authenticated session and diagnosis generation remain active.
+      const currentStore = syncMcpRetryStoreAuth(storeOwner);
       if (
-        state.lastNonNullSignature === targetSignature &&
-        state.nonNullEpoch === targetNonNullEpoch
+        currentStore.authGeneration === originAuthGeneration &&
+        currentStore.entries.get(storeEntryKey) === entry &&
+        entry.lastNonNullSignature === targetSignature &&
+        entry.nonNullEpoch === targetNonNullEpoch
       ) {
-        state.lastError = {
+        entry.lastError = {
           diagnosisSignature: targetSignature,
           message: resolveUserSafeRetryError(error, t),
           nonNullEpoch: targetNonNullEpoch,
@@ -333,25 +298,27 @@ export function McpMissingDiagnosisHost({
         };
       }
     } finally {
-      state.inFlightRunIds.delete(retryLockKey);
-      notifyRoomMcpRetryState(state);
-      maybeEvictRoomMcpRetryState(storeOwner, storeRoomKey, state);
+      entry.inFlight = false;
+      const currentStore = syncMcpRetryStoreAuth(storeOwner);
+      if (
+        currentStore.authGeneration === originAuthGeneration &&
+        currentStore.entries.get(storeEntryKey) === entry
+      ) {
+        maybeEvictMcpRetryEntry(currentStore, storeEntryKey);
+        notifyMcpRetryMutation(currentStore);
+      }
+      releasePin();
     }
   }
 
   return (
     <McpMissingDiagnosisBar
       diagnosis={diagnosis}
-      key={effectiveRoomKey}
+      key={retryLockKey}
       managedRetryError={activeRetryError}
       managedRetrying={isRetrying}
       onClearManagedRetryError={() => {
-        const state = peekRoomMcpRetryState(storeOwner, storeRoomKey);
-        if (!state) return;
-        state.lastError = null;
-        state.nonNullEpoch += 1;
-        notifyRoomMcpRetryState(state);
-        maybeEvictRoomMcpRetryState(storeOwner, storeRoomKey, state);
+        clearMcpRetryEntryError(storeOwner, storeEntryKey);
       }}
       onRetry={
         diagnosis.retryable && retryRunId && redeliverRoomRun

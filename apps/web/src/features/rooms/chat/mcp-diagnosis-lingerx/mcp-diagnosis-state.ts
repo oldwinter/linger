@@ -1,13 +1,23 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
+import { type QueryClient, QueryObserver } from "@tanstack/react-query";
 
-import type {
-  TeamHubRunStatus,
-  TeamHubRuntimePresentationEventRecord,
-} from "@/features/teamhub/teamhub-types";
+import {
+  teamHubIdentityQueryKey,
+  teamHubSessionQueryKey,
+} from "@/features/rooms/bootstrap-queries";
 import {
   normalizeEventOrdinalLabel,
   sortRecordsByEventOrdinal,
 } from "@/features/rooms/runtime-status/runtime-event-ordinal";
+import { registerTeamHubCacheCleaner } from "@/features/rooms/teamhub-cache-cleanup";
+import {
+  subscribeTeamHubSignOut,
+  teamHubAuthenticationSignals,
+} from "@/features/teamhub/teamhub-authentication";
+import type {
+  TeamHubRunStatus,
+  TeamHubRuntimePresentationEventRecord,
+} from "@/features/teamhub/teamhub-types";
 
 export type McpFailureReason =
   components["schemas"]["AgentRuntimeMcpFailureReason"];
@@ -83,6 +93,12 @@ export interface PerRunMcpDiagnosisSummary {
   readonly runHasDegraded: boolean;
 }
 
+export interface RoomMcpDiagnosisSelectionResult {
+  readonly diagnosis: ActiveRoomMcpDiagnosis | null;
+  readonly hasConfirmedRecovery: boolean;
+  readonly recoveredRunKeys: readonly string[];
+}
+
 export interface RoomMcpDiagnosisSelector {
   clear(): void;
   getCachedRunStatusIds(): readonly string[];
@@ -90,6 +106,9 @@ export interface RoomMcpDiagnosisSelector {
   select(
     input: SelectActiveRoomMcpDiagnosisInput,
   ): ActiveRoomMcpDiagnosis | null;
+  selectWithRecovery(
+    input: SelectActiveRoomMcpDiagnosisInput,
+  ): RoomMcpDiagnosisSelectionResult;
 }
 
 interface CachedRunSummaryEntry {
@@ -308,9 +327,9 @@ export function createRoomMcpDiagnosisSelector(): RoomMcpDiagnosisSelector {
     };
   }
 
-  function select(
+  function selectWithRecovery(
     input: SelectActiveRoomMcpDiagnosisInput,
-  ): ActiveRoomMcpDiagnosis | null {
+  ): RoomMcpDiagnosisSelectionResult {
     const effectiveRoomKey = resolveEffectiveRoomKey(
       input.roomId,
       input.runStatuses,
@@ -322,10 +341,15 @@ export function createRoomMcpDiagnosisSelector(): RoomMcpDiagnosisSelector {
 
     if (input.runStatuses.length === 0) {
       perRunCache.clear();
-      return null;
+      return {
+        diagnosis: null,
+        hasConfirmedRecovery: false,
+        recoveredRunKeys: [],
+      };
     }
 
     const activeRunStatusIds = new Set<string>();
+    const recoveredRunKeys: string[] = [];
     const diagnosis = projectActiveRoomMcpDiagnosis(
       input.runStatuses,
       (runStatusId) => {
@@ -348,13 +372,34 @@ export function createRoomMcpDiagnosisSelector(): RoomMcpDiagnosisSelector {
       },
     );
 
+    for (const runStatus of input.runStatuses) {
+      const cached = perRunCache.get(runStatus.id);
+      if (
+        cached?.summary.runCleared ||
+        (runStatus.status === "completed" && !cached?.summary.runHasDegraded)
+      ) {
+        if (runStatus.run_id) recoveredRunKeys.push(runStatus.run_id);
+        if (runStatus.id) recoveredRunKeys.push(runStatus.id);
+      }
+    }
+
     for (const cachedRunStatusId of perRunCache.keys()) {
       if (!activeRunStatusIds.has(cachedRunStatusId)) {
         perRunCache.delete(cachedRunStatusId);
       }
     }
 
-    return diagnosis;
+    return {
+      diagnosis,
+      hasConfirmedRecovery: diagnosis === null && recoveredRunKeys.length > 0,
+      recoveredRunKeys,
+    };
+  }
+
+  function select(
+    input: SelectActiveRoomMcpDiagnosisInput,
+  ): ActiveRoomMcpDiagnosis | null {
+    return selectWithRecovery(input).diagnosis;
   }
 
   function getCachedRunStatusIds(): readonly string[] {
@@ -366,7 +411,448 @@ export function createRoomMcpDiagnosisSelector(): RoomMcpDiagnosisSelector {
     getCachedRunStatusIds,
     mount,
     select,
+    selectWithRecovery,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated, QueryClient-scoped MCP Retry store (survives parent RoomChatImpl
+// conditional Host unmounts, isolates accounts across sign-out/clearTeamHubQueries,
+// keys locks by stable runId rather than mutable room_id, and evicts settled
+// failed entries immediately on confirmed healthy recovery).
+// ---------------------------------------------------------------------------
+
+const MAX_RETAINED_FAILED_MCP_RETRIES = 32;
+
+let globalMcpRetryAuthGeneration = 0;
+const mcpRetryAuthBoundaryListeners = new Set<() => void>();
+
+function notifyMcpRetryAuthBoundary(): void {
+  globalMcpRetryAuthGeneration += 1;
+  for (const listener of [...mcpRetryAuthBoundaryListeners]) {
+    listener();
+  }
+}
+
+registerTeamHubCacheCleaner(notifyMcpRetryAuthBoundary);
+subscribeTeamHubSignOut(notifyMcpRetryAuthBoundary);
+teamHubAuthenticationSignals.subscribe(notifyMcpRetryAuthBoundary);
+
+export interface McpRetryErrorRecord {
+  readonly diagnosisSignature: string;
+  readonly message: string;
+  readonly nonNullEpoch: number;
+  readonly runId: string;
+}
+
+export interface McpRunRetryEntry {
+  readonly authGeneration: number;
+  inFlight: boolean;
+  lastError: McpRetryErrorRecord | null;
+  lastNonNullSignature: string | null;
+  nonNullEpoch: number;
+  readonly roomKey: string;
+}
+
+interface McpRetryClientStore {
+  authGeneration: number;
+  readonly entries: Map<string, McpRunRetryEntry>;
+  lastGlobalAuthGeneration: number;
+  lastKnownAccountId: string;
+  lastKnownSessionId: string;
+  readonly lastNonNullByRoom: Map<
+    string,
+    { readonly entryKey: string; readonly signature: string }
+  >;
+  readonly listeners: Set<() => void>;
+  pinnedRefCount: number;
+  pinnedUnsubscribers: Array<() => void>;
+  version: number;
+}
+
+export const DEFAULT_MCP_RETRY_STORE_OWNER: object = {};
+const mcpRetryClientStores = new WeakMap<object, McpRetryClientStore>();
+
+function isQueryClient(owner: object): owner is QueryClient {
+  return (
+    typeof (owner as QueryClient).getQueryData === "function" &&
+    typeof (owner as QueryClient).getQueryCache === "function"
+  );
+}
+
+function getOrCreateMcpRetryClientStore(owner: object): McpRetryClientStore {
+  let store = mcpRetryClientStores.get(owner);
+  if (!store) {
+    store = {
+      authGeneration: 0,
+      entries: new Map(),
+      lastGlobalAuthGeneration: globalMcpRetryAuthGeneration,
+      lastKnownAccountId: "",
+      lastKnownSessionId: "",
+      lastNonNullByRoom: new Map(),
+      listeners: new Set(),
+      pinnedRefCount: 0,
+      pinnedUnsubscribers: [],
+      version: 0,
+    };
+    mcpRetryClientStores.set(owner, store);
+  }
+  return store;
+}
+
+function notifyMcpRetryStore(store: McpRetryClientStore): void {
+  store.version += 1;
+  for (const listener of [...store.listeners]) {
+    listener();
+  }
+}
+
+function clearStoreEntriesForAuthBoundary(store: McpRetryClientStore): void {
+  store.entries.clear();
+  store.lastNonNullByRoom.clear();
+}
+
+export function syncMcpRetryStoreAuth(owner: object): McpRetryClientStore {
+  const store = getOrCreateMcpRetryClientStore(owner);
+  let generationChanged = false;
+
+  if (store.lastGlobalAuthGeneration !== globalMcpRetryAuthGeneration) {
+    store.lastGlobalAuthGeneration = globalMcpRetryAuthGeneration;
+    store.authGeneration += 1;
+    store.lastKnownAccountId = "";
+    store.lastKnownSessionId = "";
+    clearStoreEntriesForAuthBoundary(store);
+    generationChanged = true;
+  }
+
+  if (!isQueryClient(owner)) {
+    return store;
+  }
+
+  const session = owner.getQueryData<{
+    readonly account_id?: string;
+    readonly id?: string;
+    readonly identity?: { readonly account?: { readonly id?: string } };
+  } | null>(teamHubSessionQueryKey);
+  const identity = owner.getQueryData<{
+    readonly account?: { readonly id?: string };
+  } | null>(teamHubIdentityQueryKey);
+
+  if (session === null || identity === null) {
+    if (store.lastKnownAccountId !== "" || store.lastKnownSessionId !== "") {
+      store.lastKnownAccountId = "";
+      store.lastKnownSessionId = "";
+      clearStoreEntriesForAuthBoundary(store);
+      if (!generationChanged) {
+        store.authGeneration += 1;
+      }
+    }
+    return store;
+  }
+
+  const accountId =
+    (typeof identity?.account?.id === "string" && identity.account.id) ||
+    (typeof session?.identity?.account?.id === "string" &&
+      session.identity.account.id) ||
+    (typeof session?.account_id === "string" && session.account_id) ||
+    "";
+  const sessionId = typeof session?.id === "string" ? session.id : "";
+
+  if (accountId !== "") {
+    if (
+      store.lastKnownAccountId !== "" &&
+      store.lastKnownAccountId !== accountId
+    ) {
+      store.lastKnownAccountId = accountId;
+      store.lastKnownSessionId = sessionId;
+      clearStoreEntriesForAuthBoundary(store);
+      if (!generationChanged) {
+        store.authGeneration += 1;
+        generationChanged = true;
+      }
+    } else if (store.lastKnownAccountId === "") {
+      store.lastKnownAccountId = accountId;
+    }
+  }
+
+  if (sessionId !== "") {
+    if (
+      store.lastKnownSessionId !== "" &&
+      store.lastKnownSessionId !== sessionId
+    ) {
+      store.lastKnownSessionId = sessionId;
+      clearStoreEntriesForAuthBoundary(store);
+      if (!generationChanged) {
+        store.authGeneration += 1;
+      }
+    } else if (store.lastKnownSessionId === "") {
+      store.lastKnownSessionId = sessionId;
+    }
+  }
+
+  return store;
+}
+
+export function attachMcpRetryStorePin(owner: object): () => void {
+  const store = syncMcpRetryStoreAuth(owner);
+  if (!isQueryClient(owner)) {
+    return () => {};
+  }
+  store.pinnedRefCount += 1;
+  if (store.pinnedRefCount === 1) {
+    const sessionObserver = new QueryObserver(owner, {
+      enabled: false,
+      queryKey: teamHubSessionQueryKey,
+    });
+    const identityObserver = new QueryObserver(owner, {
+      enabled: false,
+      queryKey: teamHubIdentityQueryKey,
+    });
+    store.pinnedUnsubscribers = [
+      sessionObserver.subscribe(() => {}),
+      identityObserver.subscribe(() => {}),
+    ];
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    store.pinnedRefCount = Math.max(0, store.pinnedRefCount - 1);
+    if (store.pinnedRefCount === 0) {
+      for (const unsub of store.pinnedUnsubscribers) {
+        unsub();
+      }
+      store.pinnedUnsubscribers = [];
+    }
+  };
+}
+
+export function subscribeMcpRetryStore(
+  owner: object,
+  onStoreChange: () => void,
+): () => void {
+  const releasePin = attachMcpRetryStorePin(owner);
+  const store = syncMcpRetryStoreAuth(owner);
+  store.listeners.add(onStoreChange);
+
+  const onAuthBoundary = () => {
+    const current = syncMcpRetryStoreAuth(owner);
+    notifyMcpRetryStore(current);
+  };
+  mcpRetryAuthBoundaryListeners.add(onAuthBoundary);
+
+  const unsubscribeCache = isQueryClient(owner)
+    ? owner.getQueryCache().subscribe((event) => {
+        if (
+          event?.type !== "added" &&
+          event?.type !== "updated" &&
+          event?.type !== "removed"
+        ) {
+          return;
+        }
+        const key = event.query?.queryKey;
+        if (
+          Array.isArray(key) &&
+          key[0] === "teamhub" &&
+          (key[1] === "session" || key[1] === "identity")
+        ) {
+          const prevGen = store.authGeneration;
+          const next = syncMcpRetryStoreAuth(owner);
+          if (next.authGeneration !== prevGen) {
+            notifyMcpRetryStore(next);
+          }
+        }
+      })
+    : () => {};
+
+  return () => {
+    store.listeners.delete(onStoreChange);
+    mcpRetryAuthBoundaryListeners.delete(onAuthBoundary);
+    unsubscribeCache();
+    releasePin();
+  };
+}
+
+export function getMcpRetryStoreVersion(owner: object): number {
+  const store = syncMcpRetryStoreAuth(owner);
+  return store.version * 1_000_003 + store.authGeneration;
+}
+
+export function buildMcpRetryEntryKey(
+  tenantId: string,
+  runLockKey: string,
+): string {
+  return JSON.stringify([tenantId, runLockKey]);
+}
+
+export function peekMcpRetryEntry(
+  owner: object,
+  entryKey: string,
+): McpRunRetryEntry | undefined {
+  const store = syncMcpRetryStoreAuth(owner);
+  const entry = store.entries.get(entryKey);
+  if (!entry || entry.authGeneration !== store.authGeneration) {
+    return undefined;
+  }
+  return entry;
+}
+
+export function getOrCreateMcpRetryEntry(
+  owner: object,
+  entryKey: string,
+  roomKey: string,
+): { readonly entry: McpRunRetryEntry; readonly store: McpRetryClientStore } {
+  const store = syncMcpRetryStoreAuth(owner);
+  let entry = store.entries.get(entryKey);
+  if (!entry || entry.authGeneration !== store.authGeneration) {
+    entry = {
+      authGeneration: store.authGeneration,
+      inFlight: false,
+      lastError: null,
+      lastNonNullSignature: null,
+      nonNullEpoch: 0,
+      roomKey,
+    };
+    store.entries.set(entryKey, entry);
+  }
+  return { entry, store };
+}
+
+function pruneExcessFailedEntries(store: McpRetryClientStore): void {
+  let retainedFailed = 0;
+  for (const entry of store.entries.values()) {
+    if (!entry.inFlight && entry.lastError !== null) {
+      retainedFailed += 1;
+    }
+  }
+  if (retainedFailed <= MAX_RETAINED_FAILED_MCP_RETRIES) return;
+  for (const [key, entry] of store.entries) {
+    if (retainedFailed <= MAX_RETAINED_FAILED_MCP_RETRIES) break;
+    if (!entry.inFlight && entry.lastError !== null) {
+      store.entries.delete(key);
+      retainedFailed -= 1;
+    }
+  }
+}
+
+export function maybeEvictMcpRetryEntry(
+  store: McpRetryClientStore,
+  entryKey: string,
+): void {
+  const entry = store.entries.get(entryKey);
+  if (!entry) return;
+  if (!entry.inFlight && entry.lastError === null) {
+    store.entries.delete(entryKey);
+  } else {
+    pruneExcessFailedEntries(store);
+  }
+}
+
+export function syncActiveMcpDiagnosisTransition(
+  owner: object,
+  tenantId: string,
+  roomKey: string,
+  entryKey: string,
+  signature: string,
+): void {
+  const store = syncMcpRetryStoreAuth(owner);
+  const roomScope = JSON.stringify([tenantId, roomKey]);
+  const prevForRoom = store.lastNonNullByRoom.get(roomScope);
+  let changed = false;
+
+  if (prevForRoom && prevForRoom.signature !== signature) {
+    const prevEntry = store.entries.get(prevForRoom.entryKey);
+    if (prevEntry && prevEntry.authGeneration === store.authGeneration) {
+      prevEntry.nonNullEpoch += 1;
+      prevEntry.lastError = null;
+      maybeEvictMcpRetryEntry(store, prevForRoom.entryKey);
+      changed = true;
+    }
+  }
+  store.lastNonNullByRoom.set(roomScope, { entryKey, signature });
+
+  const existing = store.entries.get(entryKey);
+  if (existing && existing.authGeneration === store.authGeneration) {
+    if (
+      existing.lastNonNullSignature !== null &&
+      existing.lastNonNullSignature !== signature
+    ) {
+      existing.nonNullEpoch += 1;
+      existing.lastError = null;
+      existing.lastNonNullSignature = signature;
+      maybeEvictMcpRetryEntry(store, entryKey);
+      changed = true;
+    } else if (existing.lastNonNullSignature !== signature) {
+      existing.lastNonNullSignature = signature;
+    }
+  }
+
+  if (changed) {
+    notifyMcpRetryStore(store);
+  }
+}
+
+export function evictRecoveredMcpRetryEntries(
+  owner: object,
+  tenantId: string,
+  roomKey: string,
+  recoveredRunKeys: readonly string[],
+  hasConfirmedRecovery: boolean,
+): void {
+  const store = syncMcpRetryStoreAuth(owner);
+  let changed = false;
+
+  for (const runKey of recoveredRunKeys) {
+    const entryKey = buildMcpRetryEntryKey(tenantId, runKey);
+    const entry = store.entries.get(entryKey);
+    if (entry && entry.authGeneration === store.authGeneration) {
+      if (entry.lastError !== null || !entry.inFlight) {
+        entry.lastError = null;
+        entry.nonNullEpoch += 1;
+        maybeEvictMcpRetryEntry(store, entryKey);
+        changed = true;
+      }
+    }
+  }
+
+  if (hasConfirmedRecovery) {
+    const roomScope = JSON.stringify([tenantId, roomKey]);
+    const prevForRoom = store.lastNonNullByRoom.get(roomScope);
+    if (prevForRoom) {
+      const prevEntry = store.entries.get(prevForRoom.entryKey);
+      if (prevEntry && prevEntry.authGeneration === store.authGeneration) {
+        prevEntry.lastError = null;
+        prevEntry.nonNullEpoch += 1;
+        maybeEvictMcpRetryEntry(store, prevForRoom.entryKey);
+        changed = true;
+      }
+      store.lastNonNullByRoom.delete(roomScope);
+    }
+  }
+
+  if (changed) {
+    notifyMcpRetryStore(store);
+  }
+}
+
+export function clearMcpRetryEntryError(owner: object, entryKey: string): void {
+  const store = syncMcpRetryStoreAuth(owner);
+  const entry = store.entries.get(entryKey);
+  if (!entry || entry.authGeneration !== store.authGeneration) return;
+  entry.lastError = null;
+  entry.nonNullEpoch += 1;
+  maybeEvictMcpRetryEntry(store, entryKey);
+  notifyMcpRetryStore(store);
+}
+
+export function notifyMcpRetryMutation(store: McpRetryClientStore): void {
+  notifyMcpRetryStore(store);
+}
+
+/** Test-only inspection helper verifying recovered/cleared MCP retry entries are evicted. */
+export function getMcpRetryStoreEntryCountForTest(owner: object): number {
+  const store = syncMcpRetryStoreAuth(owner);
+  return store.entries.size;
 }
 
 /**

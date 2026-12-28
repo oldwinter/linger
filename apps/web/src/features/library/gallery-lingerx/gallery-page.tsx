@@ -200,10 +200,10 @@ export function LibraryGalleryView({
   }, []);
 
   // Synchronize live scope refs and invalidate prior Undo actions whenever
-  // tenantId, accountId, sessionId, client, queryClient, or auth generation changes.
+  // tenantId, sessionKey, client, queryClient, or auth generation changes
+  // (initial identity hydration keeps the same authScopeKey and sessionKey).
   useLayoutEffect(() => {
     activeTenantIdRef.current = tenantId;
-    activeAccountIdRef.current = accountId;
     activeClientRef.current = client;
     activeAuthScopeKeyRef.current = authScopeKey;
     activeSessionKeyRef.current = sessionKey;
@@ -213,7 +213,6 @@ export function LibraryGalleryView({
       clearPendingSearchTimer();
     };
   }, [
-    accountId,
     authScopeKey,
     clearPendingSearchTimer,
     client,
@@ -221,6 +220,10 @@ export function LibraryGalleryView({
     sessionKey,
     tenantId,
   ]);
+
+  useLayoutEffect(() => {
+    activeAccountIdRef.current = accountId;
+  }, [accountId]);
 
   // Dismiss any visible Undo toasts immediately when a Clear POST succeeds for
   // this authenticated (queryClient, authScopeKey), even before refresh completes.
@@ -534,7 +537,6 @@ export function LibraryGalleryView({
       }
       hideInFlightKeysRef.current.add(hideKey);
 
-      const originAccountId = activeAccountIdRef.current;
       const originClient = activeClientRef.current;
       const originAuthEpoch = authEpochRef.current;
       const originScopeEpoch = scopeEpochRef.current;
@@ -544,17 +546,18 @@ export function LibraryGalleryView({
       );
       let undoToastShown = false;
 
-      const isStillOriginScope = () =>
+      const isStillBaseScope = () =>
         mountedRef.current &&
-        !undoRegistration.token.invalidated &&
         getCurrentGalleryScopeKey(queryClient, originTenantId) ===
           originAuthScopeKey &&
         activeSessionKeyRef.current === originSessionKey &&
         activeTenantIdRef.current === originTenantId &&
-        activeAccountIdRef.current === originAccountId &&
         activeClientRef.current === originClient &&
         authEpochRef.current === originAuthEpoch &&
         scopeEpochRef.current === originScopeEpoch;
+
+      const isStillOriginScope = () =>
+        !undoRegistration.token.invalidated && isStillBaseScope();
 
       const currentIdx = items.findIndex(
         (candidate) => candidate.document_version_id === versionId,
@@ -577,11 +580,21 @@ export function LibraryGalleryView({
           action: {
             label: t(m.undoAction),
             onClick: () => {
-              // Cross-tenant, session-replacement & logout isolation: never issue
-              // restore after switching tenants, accounts, sessions, signing out, or clearing.
+              // Cross-tenant, session-replacement, dismissal & Clear isolation:
+              // never issue restore after dismissal, switching tenants/accounts/sessions,
+              // signing out, or clearing.
               if (!isStillOriginScope()) return;
               if (restoreInFlightVersionIdsRef.current.has(versionId)) return;
               restoreInFlightVersionIdsRef.current.add(versionId);
+              // Dedicated in-flight Undo token tracks this restore operation
+              // independently of toast dismissal, while still invalidating
+              // immediately if Clear POST succeeds before restore settles.
+              const inFlightUndoOp = registerGalleryUndoToken(
+                queryClient,
+                originAuthScopeKey,
+              );
+              const isStillValidUndoFeedback = () =>
+                !inFlightUndoOp.token.invalidated && isStillBaseScope();
               void restoreMutation
                 .mutateAsync({
                   documentVersionId: versionId,
@@ -589,14 +602,14 @@ export function LibraryGalleryView({
                 })
                 .then(
                   () => {
-                    if (!isStillOriginScope()) return;
+                    if (!isStillValidUndoFeedback()) return;
                     showToast({
                       message: t(m.restoredToast),
                       tone: "success",
                     });
                   },
                   () => {
-                    if (!isStillOriginScope()) return;
+                    if (!isStillValidUndoFeedback()) return;
                     const errorText = t(m.restoreFailedToast);
                     setRestoreError(errorText);
                     showToast({ message: errorText, tone: "danger" });
@@ -604,6 +617,7 @@ export function LibraryGalleryView({
                 )
                 .finally(() => {
                   restoreInFlightVersionIdsRef.current.delete(versionId);
+                  inFlightUndoOp.release();
                 });
             },
           },
@@ -761,7 +775,6 @@ export function LibraryGalleryView({
       return;
     }
 
-    const originAccountId = activeAccountIdRef.current;
     const originClient = activeClientRef.current;
     const originAuthEpoch = authEpochRef.current;
     const originScopeEpoch = scopeEpochRef.current;
@@ -772,7 +785,6 @@ export function LibraryGalleryView({
         originAuthScopeKey &&
       activeSessionKeyRef.current === originSessionKey &&
       activeTenantIdRef.current === originTenantId &&
-      activeAccountIdRef.current === originAccountId &&
       activeClientRef.current === originClient &&
       authEpochRef.current === originAuthEpoch &&
       scopeEpochRef.current === originScopeEpoch;

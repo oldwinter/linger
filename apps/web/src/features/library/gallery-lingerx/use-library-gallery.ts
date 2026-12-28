@@ -4,6 +4,7 @@ import {
   hashKey,
   type InfiniteData,
   type QueryClient,
+  QueryObserver,
   useInfiniteQuery,
   useMutation,
   useMutationState,
@@ -21,6 +22,7 @@ import {
   teamHubIdentityQueryKey,
   teamHubSessionQueryKey,
 } from "@/features/rooms/bootstrap-queries";
+import { registerTeamHubCacheCleaner } from "@/features/rooms/teamhub-cache-cleanup";
 import { artifactPreviewCache } from "@/features/rooms/files/artifact-preview-cache";
 import { loadArtifactPreview } from "@/features/rooms/files/artifact-preview-loader";
 import { teamHubDocumentsQueryKey } from "@/features/teamhub/document-queries";
@@ -139,8 +141,9 @@ function withoutVersions(
   data: GalleryData,
   versionIds: ReadonlySet<string>,
   hiddenCountDirection: 1 | -1 | 0 = 0,
+  minimumHiddenDelta = 0,
 ): GalleryData {
-  if (!versionIds.size) return data;
+  if (!versionIds.size && minimumHiddenDelta <= 0) return data;
   const rawPages = Array.isArray(data?.pages) ? data.pages : [];
   const removed = new Set<string>();
   const perRoom = new Map<string, number>();
@@ -159,7 +162,10 @@ function withoutVersions(
     });
     return { ...page, items };
   });
-  if (!removed.size) return data;
+  const hiddenDelta = Math.max(removed.size, minimumHiddenDelta);
+  if (!removed.size && (hiddenCountDirection === 0 || hiddenDelta === 0)) {
+    return data;
+  }
   return {
     ...data,
     pages: pages.map((page) => {
@@ -176,9 +182,9 @@ function withoutVersions(
         typeof page?.hidden_count === "number" ? page.hidden_count : undefined;
       const nextHiddenCount =
         hiddenCountDirection === 1
-          ? (baseHiddenCount ?? 0) + removed.size
+          ? (baseHiddenCount ?? 0) + hiddenDelta
           : hiddenCountDirection === -1
-            ? Math.max(0, (baseHiddenCount ?? removed.size) - removed.size)
+            ? Math.max(0, (baseHiddenCount ?? hiddenDelta) - hiddenDelta)
             : baseHiddenCount;
       const baseTotalCount =
         typeof page?.total_count === "number" ? page.total_count : 0;
@@ -194,8 +200,8 @@ function withoutVersions(
   };
 }
 
-// Global monotonic generation incremented on any sign-out or auth boundary signal
-// so scope keys change immediately even if a sign-out happens while unmounted.
+// Global monotonic generation incremented on any sign-out, auth-required signal,
+// or clearTeamHubQueries() call so stale scopes invalidate even while unmounted.
 let globalGalleryAuthGeneration = 0;
 const galleryAuthBoundaryListeners = new Set<() => void>();
 
@@ -206,21 +212,55 @@ function notifyGalleryAuthBoundary(): void {
   }
 }
 
+registerTeamHubCacheCleaner(notifyGalleryAuthBoundary);
 subscribeTeamHubSignOut(notifyGalleryAuthBoundary);
 teamHubAuthenticationSignals.subscribe(notifyGalleryAuthBoundary);
 
-function readCurrentAccountAndSession(queryClient: QueryClient): {
+interface GalleryAuthTracker {
+  authGeneration: number;
+  lastGlobalAuthGeneration: number;
+  lastKnownAccountId: string;
+  lastKnownSessionId: string;
+  readonly listeners: Set<() => void>;
+  pinnedRefCount: number;
+  pinnedUnsubscribers: Array<() => void>;
+  unsubscribeCache: (() => void) | null;
+}
+
+const galleryAuthTrackers = new WeakMap<QueryClient, GalleryAuthTracker>();
+
+function getOrCreateAuthTracker(queryClient: QueryClient): GalleryAuthTracker {
+  let tracker = galleryAuthTrackers.get(queryClient);
+  if (!tracker) {
+    tracker = {
+      authGeneration: 0,
+      lastGlobalAuthGeneration: globalGalleryAuthGeneration,
+      lastKnownAccountId: "",
+      lastKnownSessionId: "",
+      listeners: new Set(),
+      pinnedRefCount: 0,
+      pinnedUnsubscribers: [],
+      unsubscribeCache: null,
+    };
+    galleryAuthTrackers.set(queryClient, tracker);
+  }
+  return tracker;
+}
+
+function readRawAccountAndSession(queryClient: QueryClient): {
   readonly accountId: string;
+  readonly explicitNullAuth: boolean;
   readonly sessionId: string;
 } {
   const session = queryClient.getQueryData<{
     readonly account_id?: string;
     readonly id?: string;
     readonly identity?: { readonly account?: { readonly id?: string } };
-  }>(teamHubSessionQueryKey);
+  } | null>(teamHubSessionQueryKey);
   const identity = queryClient.getQueryData<{
     readonly account?: { readonly id?: string };
-  }>(teamHubIdentityQueryKey);
+  } | null>(teamHubIdentityQueryKey);
+  const explicitNullAuth = session === null || identity === null;
   const accountId =
     (typeof identity?.account?.id === "string" && identity.account.id) ||
     (typeof session?.identity?.account?.id === "string" &&
@@ -228,29 +268,111 @@ function readCurrentAccountAndSession(queryClient: QueryClient): {
     (typeof session?.account_id === "string" && session.account_id) ||
     "";
   const sessionId = typeof session?.id === "string" ? session.id : "";
-  return { accountId, sessionId };
+  return { accountId, explicitNullAuth, sessionId };
 }
 
-function isFetchScopeStillCompatible(
-  started: {
-    readonly accountId: string;
-    readonly authGeneration: number;
-    readonly sessionId: string;
-    readonly tenantId: string;
-  },
-  queryClient: QueryClient,
-): boolean {
-  if (globalGalleryAuthGeneration !== started.authGeneration) {
-    return false;
+/**
+ * Synchronizes sticky authenticated identity for `queryClient`:
+ * - Initial `undefined -> s1` / `"" -> acct1` hydration adopts identity on the
+ *   SAME `authGeneration` (never resetting pending Clear/Hide ownership).
+ * - Cache GC eviction (`s1 -> undefined`) preserves `lastKnownSessionId` and
+ *   `lastKnownAccountId` on the SAME `authGeneration`.
+ * - Genuine replacement (`s1 -> s2`, `acct1 -> acct2`), explicit `null`, or
+ *   `clearTeamHubQueries()` / sign-out advances `authGeneration`.
+ */
+function syncAuthTracker(queryClient: QueryClient): GalleryAuthTracker {
+  const tracker = getOrCreateAuthTracker(queryClient);
+  let generationChanged = false;
+
+  if (tracker.lastGlobalAuthGeneration !== globalGalleryAuthGeneration) {
+    tracker.lastGlobalAuthGeneration = globalGalleryAuthGeneration;
+    tracker.authGeneration += 1;
+    tracker.lastKnownAccountId = "";
+    tracker.lastKnownSessionId = "";
+    generationChanged = true;
   }
-  const current = readCurrentAccountAndSession(queryClient);
-  if (started.accountId !== "" && current.accountId !== started.accountId) {
-    return false;
+
+  const { accountId, explicitNullAuth, sessionId } =
+    readRawAccountAndSession(queryClient);
+
+  if (explicitNullAuth) {
+    if (
+      tracker.lastKnownAccountId !== "" ||
+      tracker.lastKnownSessionId !== ""
+    ) {
+      tracker.lastKnownAccountId = "";
+      tracker.lastKnownSessionId = "";
+      if (!generationChanged) {
+        tracker.authGeneration += 1;
+      }
+    }
+    return tracker;
   }
-  if (started.sessionId !== "" && current.sessionId !== started.sessionId) {
-    return false;
+
+  if (accountId !== "") {
+    if (
+      tracker.lastKnownAccountId !== "" &&
+      tracker.lastKnownAccountId !== accountId
+    ) {
+      tracker.lastKnownAccountId = accountId;
+      tracker.lastKnownSessionId = sessionId;
+      if (!generationChanged) {
+        tracker.authGeneration += 1;
+        generationChanged = true;
+      }
+    } else if (tracker.lastKnownAccountId === "") {
+      tracker.lastKnownAccountId = accountId;
+    }
   }
-  return true;
+
+  if (sessionId !== "") {
+    if (
+      tracker.lastKnownSessionId !== "" &&
+      tracker.lastKnownSessionId !== sessionId
+    ) {
+      tracker.lastKnownSessionId = sessionId;
+      if (!generationChanged) {
+        tracker.authGeneration += 1;
+      }
+    } else if (tracker.lastKnownSessionId === "") {
+      tracker.lastKnownSessionId = sessionId;
+    }
+  }
+
+  return tracker;
+}
+
+function attachAuthTrackerPin(queryClient: QueryClient): () => void {
+  const tracker = syncAuthTracker(queryClient);
+  tracker.pinnedRefCount += 1;
+  if (tracker.pinnedRefCount === 1) {
+    // Passive QueryObservers (`enabled: false`) prevent TanStack Query's 300s
+    // GC timer from evicting session/identity entries out from under an active
+    // gallery page or in-flight mutation, while issuing zero network requests.
+    const sessionObserver = new QueryObserver(queryClient, {
+      enabled: false,
+      queryKey: teamHubSessionQueryKey,
+    });
+    const identityObserver = new QueryObserver(queryClient, {
+      enabled: false,
+      queryKey: teamHubIdentityQueryKey,
+    });
+    const unsubSession = sessionObserver.subscribe(() => {});
+    const unsubIdentity = identityObserver.subscribe(() => {});
+    tracker.pinnedUnsubscribers = [unsubSession, unsubIdentity];
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    tracker.pinnedRefCount = Math.max(0, tracker.pinnedRefCount - 1);
+    if (tracker.pinnedRefCount === 0) {
+      for (const unsub of tracker.pinnedUnsubscribers) {
+        unsub();
+      }
+      tracker.pinnedUnsubscribers = [];
+    }
+  };
 }
 
 export function buildGalleryScopeKey(
@@ -266,18 +388,14 @@ export function getCurrentGalleryScopeKey(
   queryClient: QueryClient,
   tenantId: string,
 ): string {
-  const { accountId, sessionId } = readCurrentAccountAndSession(queryClient);
-  return buildGalleryScopeKey(
-    tenantId,
-    accountId,
-    sessionId,
-    globalGalleryAuthGeneration,
-  );
+  const tracker = syncAuthTracker(queryClient);
+  return JSON.stringify([tenantId, tracker.authGeneration]);
 }
 
 /**
- * Reactively observes the authenticated `(tenantId, accountId, sessionId, authGen)`
- * scope directly from `queryClient`'s query cache (without issuing extra requests).
+ * Reactively observes the authenticated `(tenantId, authGeneration)` scope
+ * directly from `queryClient`'s query cache (without issuing extra requests),
+ * pinning session/identity entries against 300s GC eviction while mounted.
  */
 export function useGalleryAuthScope(
   queryClient: QueryClient,
@@ -285,6 +403,16 @@ export function useGalleryAuthScope(
 ): string {
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
+      const releasePin = attachAuthTrackerPin(queryClient);
+      const tracker = syncAuthTracker(queryClient);
+      let lastNotifiedGen = tracker.authGeneration;
+      const notifyIfChanged = () => {
+        const next = syncAuthTracker(queryClient);
+        if (next.authGeneration !== lastNotifiedGen) {
+          lastNotifiedGen = next.authGeneration;
+          onStoreChange();
+        }
+      };
       const unsubscribeCache = queryClient
         .getQueryCache()
         .subscribe((event) => {
@@ -301,13 +429,14 @@ export function useGalleryAuthScope(
             key[0] === "teamhub" &&
             (key[1] === "session" || key[1] === "identity")
           ) {
-            onStoreChange();
+            notifyIfChanged();
           }
         });
-      galleryAuthBoundaryListeners.add(onStoreChange);
+      galleryAuthBoundaryListeners.add(notifyIfChanged);
       return () => {
         unsubscribeCache();
-        galleryAuthBoundaryListeners.delete(onStoreChange);
+        galleryAuthBoundaryListeners.delete(notifyIfChanged);
+        releasePin();
       };
     },
     [queryClient],
@@ -337,14 +466,18 @@ export interface GalleryUndoToken {
 }
 
 interface GalleryScopeCoordinator {
-  authoritativeClearRefreshStarting: boolean;
+  activeAuthoritativeClearRefreshes: number;
   readonly clearCommits: ActiveClearCommit[];
   readonly hiddenTombstones: Map<string, number>;
   hideOverlappedPendingClear: boolean;
   inFlightClearCount: number;
   readonly inFlightFetches: Set<ActiveGalleryFetch>;
   inFlightHideCount: number;
+  latestClearEpoch: number;
+  latestRestoreEpoch: number;
   mutationEpoch: number;
+  readonly pendingClearRefreshQueryHashes: Set<string>;
+  releaseClearAuthPin: (() => void) | null;
   readonly stateListeners: Set<() => void>;
   readonly undoTokens: Set<GalleryUndoToken>;
   version: number;
@@ -374,14 +507,18 @@ function getOrCreateGalleryCoordinator(
   let entry = byScope.get(scopeKey);
   if (!entry) {
     entry = {
-      authoritativeClearRefreshStarting: false,
+      activeAuthoritativeClearRefreshes: 0,
       clearCommits: [],
       hiddenTombstones: new Map(),
       hideOverlappedPendingClear: false,
       inFlightClearCount: 0,
       inFlightFetches: new Set(),
       inFlightHideCount: 0,
+      latestClearEpoch: 0,
+      latestRestoreEpoch: 0,
       mutationEpoch: 0,
+      pendingClearRefreshQueryHashes: new Set(),
+      releaseClearAuthPin: null,
       stateListeners: new Set(),
       undoTokens: new Set(),
       version: 0,
@@ -409,7 +546,7 @@ function maybeEvictGalleryCoordinator(
     coordinator.inFlightClearCount > 0 ||
     coordinator.inFlightHideCount > 0 ||
     coordinator.inFlightFetches.size > 0 ||
-    coordinator.authoritativeClearRefreshStarting ||
+    coordinator.activeAuthoritativeClearRefreshes > 0 ||
     coordinator.stateListeners.size > 0
   ) {
     return;
@@ -419,8 +556,13 @@ function maybeEvictGalleryCoordinator(
   // Undo tokens retain `token.invalidated = true` directly on their objects.
   coordinator.hiddenTombstones.clear();
   coordinator.clearCommits.length = 0;
+  coordinator.pendingClearRefreshQueryHashes.clear();
   coordinator.hideOverlappedPendingClear = false;
   coordinator.undoTokens.clear();
+  if (coordinator.releaseClearAuthPin) {
+    coordinator.releaseClearAuthPin();
+    coordinator.releaseClearAuthPin = null;
+  }
   const byScope = galleryCoordinators.get(queryClient);
   if (byScope?.get(scopeKey) === coordinator) {
     byScope.delete(scopeKey);
@@ -446,6 +588,9 @@ export function registerGalleryUndoToken(
   coordinator.undoTokens.add(token);
   return {
     release: () => {
+      // Explicitly revoke dismissed/released tokens so retained callbacks
+      // invoked after dismissal (before or after Clear) dispatch 0 restores.
+      token.invalidated = true;
       const existing = peekGalleryCoordinator(queryClient, scopeKey);
       if (existing) {
         existing.undoTokens.delete(token);
@@ -479,6 +624,9 @@ export function tryAcquireGalleryClearLock(
     return false;
   }
   coordinator.inFlightClearCount += 1;
+  if (!coordinator.releaseClearAuthPin) {
+    coordinator.releaseClearAuthPin = attachAuthTrackerPin(queryClient);
+  }
   notifyCoordinatorListeners(coordinator);
   return true;
 }
@@ -493,6 +641,10 @@ export function releaseGalleryClearLock(
     0,
     coordinator.inFlightClearCount - 1,
   );
+  if (coordinator.inFlightClearCount === 0 && coordinator.releaseClearAuthPin) {
+    coordinator.releaseClearAuthPin();
+    coordinator.releaseClearAuthPin = null;
+  }
   notifyCoordinatorListeners(coordinator);
   maybeEvictGalleryCoordinator(queryClient, scopeKey, coordinator);
 }
@@ -598,7 +750,27 @@ function reconcilePageAgainstMutations(
     return false;
   });
 
+  // Reconcile global hidden_count independently of filter membership:
+  // if a Hide committed after this GET started for an item outside this
+  // filter's items list (e.g. uploaded Hide overlapping Generated refresh),
+  // include those extra tombstones in hidden_count.
+  let extraHiddenTombstones = 0;
+  for (const [id, tombstoneEpoch] of coordinator.hiddenTombstones) {
+    if (tombstoneEpoch > startedEpoch && !removed.has(id)) {
+      extraHiddenTombstones += 1;
+    }
+  }
+
+  const baseHiddenCount =
+    typeof page?.hidden_count === "number" ? page.hidden_count : undefined;
+
   if (removed.size === 0) {
+    if (extraHiddenTombstones > 0 && baseHiddenCount !== undefined) {
+      return {
+        ...page,
+        hidden_count: baseHiddenCount + extraHiddenTombstones,
+      };
+    }
     return page;
   }
 
@@ -617,13 +789,11 @@ function reconcilePageAgainstMutations(
   );
   const baseTotalCount =
     typeof page?.total_count === "number" ? page.total_count : 0;
-  const baseHiddenCount =
-    typeof page?.hidden_count === "number" ? page.hidden_count : undefined;
 
   return {
     ...page,
     ...(baseHiddenCount !== undefined
-      ? { hidden_count: baseHiddenCount + removed.size }
+      ? { hidden_count: baseHiddenCount + removed.size + extraHiddenTombstones }
       : {}),
     items: filteredItems,
     ...(clearedAllVisible
@@ -640,6 +810,7 @@ function withoutClearedScope(
   data: GalleryData,
   origin: TeamHubLibraryGalleryOriginFilter,
   roomId?: string,
+  minimumHiddenDelta = 0,
 ): GalleryData {
   const rawPages = Array.isArray(data?.pages) ? data.pages : [];
   const matchingIds = new Set<string>();
@@ -651,7 +822,7 @@ function withoutClearedScope(
       }
     }
   }
-  const updated = withoutVersions(data, matchingIds, 1);
+  const updated = withoutVersions(data, matchingIds, 1, minimumHiddenDelta);
   if (origin === "all" && !roomId) {
     return {
       ...updated,
@@ -688,23 +859,21 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     },
     initialPageParam: undefined,
     queryFn: async ({ pageParam }) => {
-      const startedAuthGeneration = globalGalleryAuthGeneration;
-      const startedIdentity = readCurrentAccountAndSession(queryClient);
-      const startedScopeKey = buildGalleryScopeKey(
-        tenantId,
-        startedIdentity.accountId,
-        startedIdentity.sessionId,
-        startedAuthGeneration,
-      );
+      const startedScopeKey = getCurrentGalleryScopeKey(queryClient, tenantId);
       const coordinator = getOrCreateGalleryCoordinator(
         queryClient,
         startedScopeKey,
       );
+      const qHash = hashKey(queryKey);
+      if (coordinator.activeAuthoritativeClearRefreshes > 0) {
+        coordinator.pendingClearRefreshQueryHashes.add(qHash);
+      }
       const fetchRecord: ActiveGalleryFetch = {
         filter: filters,
         isAuthoritativeClearRefresh:
-          coordinator.authoritativeClearRefreshStarting,
-        queryHash: hashKey(queryKey),
+          coordinator.activeAuthoritativeClearRefreshes > 0 ||
+          coordinator.pendingClearRefreshQueryHashes.has(qHash),
+        queryHash: qHash,
         startedEpoch: coordinator.mutationEpoch,
       };
       coordinator.inFlightFetches.add(fetchRecord);
@@ -727,17 +896,42 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         // Stale-session fence: never commit an earlier session's GET into a
         // replacement account/session's gallery cache.
         if (
-          !isFetchScopeStillCompatible(
-            {
-              accountId: startedIdentity.accountId,
-              authGeneration: startedAuthGeneration,
-              sessionId: startedIdentity.sessionId,
-              tenantId,
-            },
-            queryClient,
-          )
+          getCurrentGalleryScopeKey(queryClient, tenantId) !== startedScopeKey
         ) {
           throw new DOMException("Gallery session changed", "AbortError");
+        }
+        // Pre-Restore/Undo fence: if a Restore or Restore All committed while
+        // this visible GET was in flight (e.g. a held initial All GET), never
+        // overwrite the restored items with the stale pre-Restore snapshot.
+        if (
+          !filters.hiddenOnly &&
+          coordinator.latestRestoreEpoch > fetchRecord.startedEpoch
+        ) {
+          const freshStartedEpoch = coordinator.mutationEpoch;
+          const freshPage = await teamHubData(
+            client.api.GET("/v0/tenants/{tenantId}/library/gallery", {
+              params: {
+                path: { tenantId },
+                query: {
+                  limit: GALLERY_PAGE_SIZE,
+                  origin: filters.origin,
+                  ...(filters.roomId ? { room_id: filters.roomId } : {}),
+                  ...(filters.query ? { q: filters.query } : {}),
+                  ...(pageParam ? { cursor: pageParam } : {}),
+                },
+              },
+            }),
+          );
+          if (
+            getCurrentGalleryScopeKey(queryClient, tenantId) !== startedScopeKey
+          ) {
+            throw new DOMException("Gallery session changed", "AbortError");
+          }
+          return reconcilePageAgainstMutations(
+            freshPage,
+            coordinator,
+            freshStartedEpoch,
+          );
         }
         if (filters.hiddenOnly) {
           return page;
@@ -749,6 +943,19 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         );
       } finally {
         coordinator.inFlightFetches.delete(fetchRecord);
+        if (coordinator.pendingClearRefreshQueryHashes.has(qHash)) {
+          queueMicrotask(() => {
+            const cachedQuery = queryClient.getQueryCache().get(qHash);
+            if (!cachedQuery || cachedQuery.state.fetchStatus !== "fetching") {
+              coordinator.pendingClearRefreshQueryHashes.delete(qHash);
+              maybeEvictGalleryCoordinator(
+                queryClient,
+                startedScopeKey,
+                coordinator,
+              );
+            }
+          });
+        }
         maybeEvictGalleryCoordinator(queryClient, startedScopeKey, coordinator);
       }
     },
@@ -825,7 +1032,9 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     Error,
     { readonly documentVersionId: string; readonly targetTenantId?: string },
     {
+      readonly hideStartedEpoch: number;
       readonly originScopeKey: string;
+      readonly releaseAuthPin: () => void;
       readonly sourceKey: readonly unknown[];
       readonly targetTenantId: string;
     }
@@ -847,6 +1056,7 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       ),
     onMutate: ({ targetTenantId }) => {
       const effectiveTenantId = targetTenantId ?? tenantId;
+      const releaseAuthPin = attachAuthTrackerPin(queryClient);
       const originScopeKey = getCurrentGalleryScopeKey(
         queryClient,
         effectiveTenantId,
@@ -857,7 +1067,9 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       );
       coordinator.inFlightHideCount += 1;
       return {
+        hideStartedEpoch: coordinator.mutationEpoch,
         originScopeKey,
+        releaseAuthPin,
         sourceKey: queryKey,
         targetTenantId: effectiveTenantId,
       };
@@ -889,13 +1101,21 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         coordinator.hideOverlappedPendingClear = true;
       }
 
-      // Collect hashes of active authoritative post-Clear refreshes so we never
-      // cancel them, while cancelling every stale non-authoritative fetch across
-      // ALL visible filters (including inactive and initial GETs).
+      // Protect ALL pages of active or pending multi-page post-Clear
+      // authoritative refreshes (including remounted queries and page 2+),
+      // plus any fetch started after a Clear that committed after this Hide began.
+      const clearCommittedAfterHideStarted =
+        coordinator.latestClearEpoch > context.hideStartedEpoch;
       const getAuthoritativeRefreshHashes = () => {
-        const hashes = new Set<string>();
+        const hashes = new Set<string>(
+          coordinator.pendingClearRefreshQueryHashes,
+        );
         for (const fetchRecord of coordinator.inFlightFetches) {
-          if (fetchRecord.isAuthoritativeClearRefresh) {
+          if (
+            fetchRecord.isAuthoritativeClearRefresh ||
+            (clearCommittedAfterHideStarted &&
+              fetchRecord.startedEpoch >= coordinator.latestClearEpoch)
+          ) {
             hashes.add(fetchRecord.queryHash);
           }
         }
@@ -903,6 +1123,19 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       };
 
       const authoritativeBeforeCancel = getAuthoritativeRefreshHashes();
+      const cancelledFetchingHashes = new Set<string>();
+      for (const entry of queryClient.getQueryCache().findAll({
+        queryKey: effectiveTenantKey,
+      })) {
+        if (
+          entry.queryKey[effectiveTenantKey.length] !== "hidden" &&
+          !authoritativeBeforeCancel.has(entry.queryHash) &&
+          entry.state.fetchStatus === "fetching"
+        ) {
+          cancelledFetchingHashes.add(entry.queryHash);
+        }
+      }
+
       await queryClient.cancelQueries({
         predicate: (entry) =>
           entry.queryKey[effectiveTenantKey.length] !== "hidden" &&
@@ -919,8 +1152,8 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       }
 
       // Always remove the hidden version from all cached visible filter queries
-      // so a Hide in another filter (e.g. All while Generated Clear refreshes)
-      // is never silently discarded.
+      // AND reconcile global hidden_count independently of filter membership
+      // (so Generated reflects Hidden (N) even for an uploaded-image Hide).
       queryClient.setQueriesData<GalleryData>(
         {
           predicate: (entry) =>
@@ -928,20 +1161,25 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           queryKey: effectiveTenantKey,
         },
         (data) =>
-          data && withoutVersions(data, new Set([documentVersionId]), 1),
+          data && withoutVersions(data, new Set([documentVersionId]), 1, 1),
       );
 
+      // Guarantee a replacement fetch whenever reconciliation cancelled any
+      // active query (including context.sourceKey) so multi-page items and
+      // Load More are never stranded.
       const authoritativeAfterCancel = getAuthoritativeRefreshHashes();
       void queryClient.invalidateQueries({
         predicate: (entry) =>
           (entry.queryHash !== hashKey(context.sourceKey) ||
-            entry.state.data === undefined) &&
+            entry.state.data === undefined ||
+            cancelledFetchingHashes.has(entry.queryHash)) &&
           !authoritativeAfterCancel.has(entry.queryHash),
         queryKey: effectiveTenantKey,
       });
     },
     onSettled: (_data, _error, _variables, context) => {
       if (!context) return;
+      context.releaseAuthPin();
       const coordinator = peekGalleryCoordinator(
         queryClient,
         context.originScopeKey,
@@ -967,7 +1205,12 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       readonly item?: TeamHubLibraryGalleryItem;
       readonly targetTenantId?: string;
     },
-    { readonly originScopeKey: string; readonly targetTenantId: string }
+    {
+      readonly originClearEpoch: number;
+      readonly originScopeKey: string;
+      readonly releaseAuthPin: () => void;
+      readonly targetTenantId: string;
+    }
   >({
     mutationKey: restoreKey,
     mutationFn: ({ documentVersionId, targetTenantId }) =>
@@ -986,29 +1229,53 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       ),
     onMutate: ({ targetTenantId }) => {
       const effectiveTenantId = targetTenantId ?? tenantId;
+      const releaseAuthPin = attachAuthTrackerPin(queryClient);
+      const originScopeKey = getCurrentGalleryScopeKey(
+        queryClient,
+        effectiveTenantId,
+      );
+      const coordinator = peekGalleryCoordinator(queryClient, originScopeKey);
       return {
-        originScopeKey: getCurrentGalleryScopeKey(
-          queryClient,
-          effectiveTenantId,
-        ),
+        originClearEpoch: coordinator?.latestClearEpoch ?? 0,
+        originScopeKey,
+        releaseAuthPin,
         targetTenantId: effectiveTenantId,
       };
     },
-    onSuccess: (_result, { documentVersionId }, context) => {
+    onSuccess: async (_result, { documentVersionId }, context) => {
       if (
         getCurrentGalleryScopeKey(queryClient, context.targetTenantId) !==
         context.originScopeKey
       ) {
         return;
       }
-      const coordinator = peekGalleryCoordinator(
+      const coordinator = getOrCreateGalleryCoordinator(
         queryClient,
         context.originScopeKey,
       );
-      coordinator?.hiddenTombstones.delete(documentVersionId);
+      // If Clear succeeded while this Undo/Restore POST was in flight, do not
+      // mutate current gallery caches with stale restoration state.
+      if (coordinator.latestClearEpoch !== context.originClearEpoch) {
+        return;
+      }
+      coordinator.mutationEpoch += 1;
+      coordinator.latestRestoreEpoch = coordinator.mutationEpoch;
+      coordinator.hiddenTombstones.delete(documentVersionId);
       const effectiveTenantKey = libraryGalleryTenantQueryKey(
         context.targetTenantId,
       );
+      // Cancel any pre-Restore initial/background GETs so a held stale GET
+      // cannot overwrite the restored image after Restore commits.
+      await queryClient.cancelQueries({
+        queryKey: effectiveTenantKey,
+      });
+      if (
+        getCurrentGalleryScopeKey(queryClient, context.targetTenantId) !==
+          context.originScopeKey ||
+        coordinator.latestClearEpoch !== context.originClearEpoch
+      ) {
+        return;
+      }
       queryClient.setQueriesData<GalleryData>(
         {
           predicate: (entry) =>
@@ -1022,13 +1289,33 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         queryKey: effectiveTenantKey,
       });
     },
+    onSettled: (_data, _error, _variables, context) => {
+      if (!context) return;
+      context.releaseAuthPin();
+      const coordinator = peekGalleryCoordinator(
+        queryClient,
+        context.originScopeKey,
+      );
+      if (coordinator) {
+        maybeEvictGalleryCoordinator(
+          queryClient,
+          context.originScopeKey,
+          coordinator,
+        );
+      }
+    },
   });
 
   const restoreAllMutation = useMutation<
     TeamHubLibraryGalleryRestoreAllResult,
     Error,
     { readonly targetTenantId?: string } | undefined,
-    { readonly originScopeKey: string; readonly targetTenantId: string }
+    {
+      readonly originClearEpoch: number;
+      readonly originScopeKey: string;
+      readonly releaseAuthPin: () => void;
+      readonly targetTenantId: string;
+    }
   >({
     mutationFn: (variables) =>
       teamHubData(
@@ -1038,29 +1325,67 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       ),
     onMutate: (variables) => {
       const effectiveTenantId = variables?.targetTenantId ?? tenantId;
+      const releaseAuthPin = attachAuthTrackerPin(queryClient);
+      const originScopeKey = getCurrentGalleryScopeKey(
+        queryClient,
+        effectiveTenantId,
+      );
+      const coordinator = peekGalleryCoordinator(queryClient, originScopeKey);
       return {
-        originScopeKey: getCurrentGalleryScopeKey(
-          queryClient,
-          effectiveTenantId,
-        ),
+        originClearEpoch: coordinator?.latestClearEpoch ?? 0,
+        originScopeKey,
+        releaseAuthPin,
         targetTenantId: effectiveTenantId,
       };
     },
-    onSuccess: (_result, _variables, context) => {
+    onSuccess: async (_result, _variables, context) => {
       if (
         getCurrentGalleryScopeKey(queryClient, context.targetTenantId) !==
         context.originScopeKey
       ) {
         return;
       }
+      const coordinator = getOrCreateGalleryCoordinator(
+        queryClient,
+        context.originScopeKey,
+      );
+      if (coordinator.latestClearEpoch !== context.originClearEpoch) {
+        return;
+      }
+      coordinator.mutationEpoch += 1;
+      coordinator.latestRestoreEpoch = coordinator.mutationEpoch;
+      coordinator.hiddenTombstones.clear();
+      const effectiveTenantKey = libraryGalleryTenantQueryKey(
+        context.targetTenantId,
+      );
+      await queryClient.cancelQueries({
+        queryKey: effectiveTenantKey,
+      });
+      if (
+        getCurrentGalleryScopeKey(queryClient, context.targetTenantId) !==
+          context.originScopeKey ||
+        coordinator.latestClearEpoch !== context.originClearEpoch
+      ) {
+        return;
+      }
+      void queryClient.invalidateQueries({
+        queryKey: effectiveTenantKey,
+      });
+    },
+    onSettled: (_data, _error, _variables, context) => {
+      if (!context) return;
+      context.releaseAuthPin();
       const coordinator = peekGalleryCoordinator(
         queryClient,
         context.originScopeKey,
       );
-      coordinator?.hiddenTombstones.clear();
-      void queryClient.invalidateQueries({
-        queryKey: libraryGalleryTenantQueryKey(context.targetTenantId),
-      });
+      if (coordinator) {
+        maybeEvictGalleryCoordinator(
+          queryClient,
+          context.originScopeKey,
+          coordinator,
+        );
+      }
     },
   });
 
@@ -1073,14 +1398,20 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       roomId?: string;
       targetTenantId?: string;
     },
-    { readonly originScopeKey: string; readonly targetTenantId: string }
+    {
+      readonly originScopeKey: string;
+      readonly releaseAuthPin: () => void;
+      readonly targetTenantId: string;
+    }
   >({
     onMutate: ({ originScopeKey, targetTenantId }) => {
       const effectiveTenantId = targetTenantId ?? tenantId;
+      const releaseAuthPin = attachAuthTrackerPin(queryClient);
       return {
         originScopeKey:
           originScopeKey ??
           getCurrentGalleryScopeKey(queryClient, effectiveTenantId),
+        releaseAuthPin,
         targetTenantId: effectiveTenantId,
       };
     },
@@ -1114,6 +1445,7 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       );
       coordinator.mutationEpoch += 1;
       const clearEpoch = coordinator.mutationEpoch;
+      coordinator.latestClearEpoch = clearEpoch;
       coordinator.clearCommits.push({ epoch: clearEpoch, origin, roomId });
       coordinator.hideOverlappedPendingClear = false;
       for (const token of coordinator.undoTokens) {
@@ -1137,13 +1469,26 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         return result;
       }
 
+      // Mark all cached visible filter queries (including inactive multi-page
+      // queries that may remount after Clear finishes) as awaiting their
+      // authoritative post-Clear refresh so late Hides never cancel page 2+.
+      for (const entry of queryClient.getQueryCache().findAll({
+        queryKey: effectiveTenantKey,
+      })) {
+        if (entry.queryKey[effectiveTenantKey.length] !== "hidden") {
+          coordinator.pendingClearRefreshQueryHashes.add(entry.queryHash);
+        }
+      }
+
       queryClient.setQueriesData<GalleryData>(
         {
           predicate: (entry) =>
             entry.queryKey[effectiveTenantKey.length] !== "hidden",
           queryKey: effectiveTenantKey,
         },
-        (data) => data && withoutClearedScope(data, origin, roomId),
+        (data) =>
+          data &&
+          withoutClearedScope(data, origin, roomId, result.hidden_count),
       );
       return result;
     },
@@ -1180,24 +1525,26 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       const effectiveTenantKey = libraryGalleryTenantQueryKey(
         context.targetTenantId,
       );
-      coordinator.authoritativeClearRefreshStarting = true;
-      let invalidatePromise: Promise<void>;
+      coordinator.activeAuthoritativeClearRefreshes += 1;
       try {
-        invalidatePromise = queryClient.invalidateQueries({
+        await queryClient.invalidateQueries({
           queryKey: effectiveTenantKey,
         });
       } finally {
-        coordinator.authoritativeClearRefreshStarting = false;
-      }
-      try {
-        await invalidatePromise;
-      } finally {
+        coordinator.activeAuthoritativeClearRefreshes = Math.max(
+          0,
+          coordinator.activeAuthoritativeClearRefreshes - 1,
+        );
         maybeEvictGalleryCoordinator(
           queryClient,
           context.originScopeKey,
           coordinator,
         );
       }
+    },
+    onSettled: (_data, _error, _variables, context) => {
+      if (!context) return;
+      context.releaseAuthPin();
     },
   });
 

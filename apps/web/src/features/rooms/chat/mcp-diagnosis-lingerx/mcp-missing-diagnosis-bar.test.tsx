@@ -11,10 +11,16 @@ import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  clearTeamHubQueries,
+  teamHubIdentityQueryKey,
+  teamHubSessionQueryKey,
+} from "@/features/rooms/bootstrap-queries";
+import {
   collectVoiceElements,
   resetVoiceUiForTest,
   voiceRiskyTarget,
 } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
+import { beginTeamHubSignOut } from "@/features/teamhub/teamhub-authentication";
 import {
   TeamHubError,
   TeamHubTransportError,
@@ -30,6 +36,7 @@ import {
   McpMissingDiagnosisHost,
 } from "./mcp-missing-diagnosis-bar";
 import {
+  getMcpRetryStoreEntryCountForTest,
   resolveSafeMcpSettingsRoute,
   selectActiveRoomMcpDiagnosis,
   type ActiveRoomMcpDiagnosis,
@@ -1208,5 +1215,396 @@ describe("McpMissingDiagnosisBar", () => {
       ).toHaveTextContent("Something went wrong on the server. Try again.");
       failureView.unmount();
     }
+  });
+
+  it("isolates MCP Retry locks and errors across account sign-out and clearTeamHubQueries on the same QueryClient, tenant, room, and run in StrictMode", async () => {
+    const queryClient = new QueryClient();
+    const runStatuses = [
+      makeRunStatus({
+        id: "rs_auth_iso",
+        room_id: "room_auth_iso",
+        run_id: "run_auth_iso",
+      }),
+    ];
+    const degradedEvents: Readonly<
+      Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
+    > = {
+      rs_auth_iso: [
+        {
+          event: {
+            mcp_diagnosis: {
+              retryable: true,
+              servers: [
+                {
+                  display_name: "GitHub",
+                  reason: "start_failed",
+                  retryable: true,
+                  server_id: "github",
+                },
+              ],
+              settings_route: "/settings/services#mcp",
+              status: "degraded",
+            },
+            status: "working",
+            type: "status.changed",
+          },
+          event_ordinal: "1",
+          segment_id: "seg_auth_iso",
+        },
+      ],
+    };
+
+    // Case 1: Account 1 starts pending Retry -> unmount -> sign out + clearTeamHubQueries ->
+    // Account 2 mounts on same QueryClient/tenant/room/run -> Retry is ENABLED and late failure drops!
+    queryClient.setQueryData(teamHubIdentityQueryKey, {
+      account: { id: "acct_1" },
+    });
+    queryClient.setQueryData(teamHubSessionQueryKey, {
+      account_id: "acct_1",
+      id: "sess_1",
+    });
+
+    let rejectAcct1!: (reason?: unknown) => void;
+    const redeliverAcct1 = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectAcct1 = reject;
+        }),
+    );
+
+    const view1 = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <McpMissingDiagnosisHost
+              redeliverRoomRun={redeliverAcct1}
+              runStatuses={runStatuses}
+              runtimePresentationEventsByRunStatusId={degradedEvents}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+    expect(redeliverAcct1).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("mcp-diagnosis-retry")).toBeDisabled();
+    view1.unmount();
+
+    const endSignOut = beginTeamHubSignOut();
+    clearTeamHubQueries(queryClient);
+    endSignOut();
+    queryClient.setQueryData(teamHubIdentityQueryKey, {
+      account: { id: "acct_2" },
+    });
+    queryClient.setQueryData(teamHubSessionQueryKey, {
+      account_id: "acct_2",
+      id: "sess_2",
+    });
+
+    const redeliverAcct2 = vi.fn().mockResolvedValue(undefined);
+    const view2 = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <McpMissingDiagnosisHost
+              redeliverRoomRun={redeliverAcct2}
+              runStatuses={runStatuses}
+              runtimePresentationEventsByRunStatusId={degradedEvents}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // Account 2 sees an ENABLED Retry button (never inherits Account 1's lock!).
+    expect(screen.getByTestId("mcp-diagnosis-retry")).not.toBeDisabled();
+
+    // Account 1's late failure is silently dropped and never leaks into Account 2!
+    rejectAcct1(
+      new TeamHubError({
+        code: "INTERNAL_ERROR",
+        message: "Account 1 failed",
+        status: 500,
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(screen.queryByTestId("mcp-diagnosis-retry-error")).toBeNull();
+    view2.unmount();
+
+    // Case 2: Settled failure from Account 2 does not survive sign-out + clearTeamHubQueries into Account 3!
+    const failingAcct2 = vi.fn().mockRejectedValueOnce(
+      new TeamHubError({
+        code: "INTERNAL_ERROR",
+        message: "Account 2 settled error",
+        status: 500,
+      }),
+    );
+    const view3 = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <McpMissingDiagnosisHost
+              redeliverRoomRun={failingAcct2}
+              runStatuses={runStatuses}
+              runtimePresentationEventsByRunStatusId={degradedEvents}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+    expect(
+      await screen.findByTestId("mcp-diagnosis-retry-error"),
+    ).toBeVisible();
+    view3.unmount();
+
+    clearTeamHubQueries(queryClient);
+    queryClient.setQueryData(teamHubIdentityQueryKey, {
+      account: { id: "acct_3" },
+    });
+    queryClient.setQueryData(teamHubSessionQueryKey, {
+      account_id: "acct_3",
+      id: "sess_3",
+    });
+
+    const view4 = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <McpMissingDiagnosisHost
+              redeliverRoomRun={vi.fn()}
+              runStatuses={runStatuses}
+              runtimePresentationEventsByRunStatusId={degradedEvents}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    expect(screen.queryByTestId("mcp-diagnosis-retry-error")).toBeNull();
+    view4.unmount();
+  });
+
+  it("evicts 20/20 failed MCP Retry entries on confirmed healthy recovery and never redisplays stale errors in StrictMode", async () => {
+    const queryClient = new QueryClient();
+
+    for (let i = 1; i <= 20; i += 1) {
+      const rsId = `rs_rec_${i}`;
+      const runId = `run_rec_${i}`;
+      const roomId = `room_rec_${i}`;
+      const runStatuses = [
+        makeRunStatus({ id: rsId, room_id: roomId, run_id: runId }),
+      ];
+      const degradedEvent: TeamHubRuntimePresentationEventRecord = {
+        event: {
+          mcp_diagnosis: {
+            retryable: true,
+            servers: [
+              {
+                display_name: "GitHub",
+                reason: "start_failed",
+                retryable: true,
+                server_id: "github",
+              },
+            ],
+            settings_route: "/settings/services#mcp",
+            status: "degraded",
+          },
+          status: "working",
+          type: "status.changed",
+        },
+        event_ordinal: "1",
+        segment_id: `seg_rec_${i}`,
+      };
+      const healthyEvent: TeamHubRuntimePresentationEventRecord = {
+        event: {
+          mcp_diagnosis: {
+            retryable: false,
+            servers: [],
+            status: "healthy",
+          },
+          status: "working",
+          type: "status.changed",
+        },
+        event_ordinal: "2",
+        segment_id: `seg_rec_${i}`,
+      };
+
+      const failingRedeliver = vi.fn().mockRejectedValueOnce(
+        new TeamHubError({
+          code: "INTERNAL_ERROR",
+          message: "Failed retry",
+          status: 500,
+        }),
+      );
+
+      const view = render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter>
+              <McpMissingDiagnosisHost
+                redeliverRoomRun={failingRedeliver}
+                runStatuses={runStatuses}
+                runtimePresentationEventsByRunStatusId={{
+                  [rsId]: [degradedEvent],
+                }}
+                tenantId="tenant_acme"
+              />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+      fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+      expect(
+        await screen.findByTestId("mcp-diagnosis-retry-error"),
+      ).toBeVisible();
+
+      // Append confirmed healthy recovery event -> bar disappears AND failed entry is evicted!
+      view.rerender(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter>
+              <McpMissingDiagnosisHost
+                redeliverRoomRun={failingRedeliver}
+                runStatuses={runStatuses}
+                runtimePresentationEventsByRunStatusId={{
+                  [rsId]: [degradedEvent, healthyEvent],
+                }}
+                tenantId="tenant_acme"
+              />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      expect(screen.queryByTestId("mcp-missing-diagnosis-bar")).toBeNull();
+
+      // Returning to an identical diagnosis later MUST NOT redisplay the evicted stale error!
+      if (i === 1) {
+        view.rerender(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <MemoryRouter>
+                <McpMissingDiagnosisHost
+                  redeliverRoomRun={failingRedeliver}
+                  runStatuses={runStatuses}
+                  runtimePresentationEventsByRunStatusId={{
+                    [rsId]: [degradedEvent],
+                  }}
+                  tenantId="tenant_acme"
+                />
+              </MemoryRouter>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+        expect(screen.queryByTestId("mcp-diagnosis-retry-error")).toBeNull();
+      }
+      view.unmount();
+    }
+
+    expect(getMcpRetryStoreEntryCountForTest(queryClient)).toBe(0);
+  });
+
+  it("keeps MCP Retry lock stable across unmount/remount when room_id transitions from empty string to A in StrictMode", async () => {
+    const queryClient = new QueryClient();
+    let resolveRedeliver!: () => void;
+    const redeliverRoomRun = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveRedeliver = resolve;
+        }),
+    );
+
+    const degradedEvents: Readonly<
+      Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
+    > = {
+      rs_room_late: [
+        {
+          event: {
+            mcp_diagnosis: {
+              retryable: true,
+              servers: [
+                {
+                  display_name: "GitHub",
+                  reason: "timeout",
+                  retryable: true,
+                  server_id: "github",
+                },
+              ],
+              settings_route: "/settings/services#mcp",
+              status: "degraded",
+            },
+            status: "working",
+            type: "status.changed",
+          },
+          event_ordinal: "1",
+          segment_id: "seg_room_late",
+        },
+      ],
+    };
+
+    // Mount 1: room_id is empty string "".
+    const view1 = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <McpMissingDiagnosisHost
+              redeliverRoomRun={redeliverRoomRun}
+              runStatuses={[
+                makeRunStatus({
+                  id: "rs_room_late",
+                  room_id: "",
+                  run_id: "run_room_late",
+                }),
+              ]}
+              runtimePresentationEventsByRunStatusId={degradedEvents}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+    expect(redeliverRoomRun).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("mcp-diagnosis-retry")).toBeDisabled();
+    view1.unmount();
+
+    // Mount 2: status now has room_id "A" for the SAME run_id -> lock MUST stay active (strictly 1 POST!).
+    const view2 = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <McpMissingDiagnosisHost
+              redeliverRoomRun={redeliverRoomRun}
+              runStatuses={[
+                makeRunStatus({
+                  id: "rs_room_late",
+                  room_id: "A",
+                  run_id: "run_room_late",
+                }),
+              ]}
+              runtimePresentationEventsByRunStatusId={degradedEvents}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const retryBtn = screen.getByTestId("mcp-diagnosis-retry");
+    expect(retryBtn).toBeDisabled();
+    fireEvent.click(retryBtn);
+    expect(redeliverRoomRun).toHaveBeenCalledTimes(1);
+
+    resolveRedeliver();
+    await waitFor(() => {
+      expect(screen.getByTestId("mcp-diagnosis-retry")).not.toBeDisabled();
+    });
+    view2.unmount();
   });
 });
