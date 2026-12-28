@@ -1,6 +1,7 @@
 import {
   dehydrate,
   hydrate,
+  onlineManager,
   QueryClient,
   QueryClientProvider,
   useQuery,
@@ -14,7 +15,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { StrictMode } from "react";
+import { StrictMode, useLayoutEffect, useRef, useState } from "react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -49,8 +50,10 @@ import {
   localSpeechActionMutationKey,
   localSpeechQueryKey,
   reconcileRemovedModelsCleanup,
+  recordAcceptedLocalModelAction,
   recordLocalModelRemoval,
   resetVoiceSettingsQueueForTests,
+  subscribeLocalModelCleanup,
   voiceSettingsQueryOptions,
 } from "../voice-settings-queries";
 import { voiceSettingsQueryKey } from "../voice-settings-query-keys";
@@ -1045,9 +1048,15 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
 
     renderVoiceSettingsPage(runtime, "tenant-race");
 
-    // Wait for lazy vocabulary section to finish loading.
+    // Wait for lazy vocabulary section AND local speech computer/model inventory to load
+    // so parent language save always forwards local speech configure even under loaded CI.
     const vocabInput = await screen.findByLabelText("Add personal vocabulary");
     expect(screen.getByText("ExistingTerm")).toBeVisible();
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-speech-model="whisper-large-v3-turbo"]'),
+      ).not.toBeNull(),
+    );
 
     // 1. Trigger parent language save (PUT completes, local speech configure stays pending).
     const defaultLanguageSelect = screen.getByRole("combobox", {
@@ -3730,6 +3739,7 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
 
     let failCleanupGetOnce = false;
     const putBodies: unknown[] = [];
+    const postedActions: Array<{ action?: string; model_id?: string }> = [];
     let speechInventoryGets = 0;
 
     runtime.server
@@ -3757,10 +3767,14 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
         };
         return serverSettings;
       })
-      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => ({
-        action: (body as { action: string }).action,
-        computer_id: computerId,
-      }));
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+        const payload = body as { action: string; model_id?: string };
+        postedActions.push(payload);
+        return {
+          action: payload.action,
+          computer_id: computerId,
+        };
+      });
 
     const mounted = renderVoiceSettingsPage(runtime, tenant);
     const { queryClient } = mounted;
@@ -3811,11 +3825,20 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     const downloadBtn = await within(whisperRow).findByRole("button", {
       name: /^Download /u,
     });
+    const whisperDownloadsBefore = postedActions.filter(
+      (item) =>
+        item.action === "download" &&
+        item.model_id === "whisper-large-v3-turbo",
+    ).length;
     fireEvent.click(downloadBtn);
     await waitFor(() =>
       expect(
-        runtime.server.requestsTo("POST", LOCAL_SPEECH_ACTION_PATH).length,
-      ).toBeGreaterThanOrEqual(2),
+        postedActions.filter(
+          (item) =>
+            item.action === "download" &&
+            item.model_id === "whisper-large-v3-turbo",
+        ).length,
+      ).toBe(whisperDownloadsBefore + 1),
     );
     // Provisional download start MUST NOT discard recovery yet (P2-6)!
     expect(screen.getByRole("button", { name: "Retry cleanup" })).toBeVisible();
@@ -5145,6 +5168,1320 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     expect(finalStats.clientTenantEntries).toBe(0);
     expect(finalStats.weakClientRefs).toBe(0);
     expect(finalStats.activeInFlightOps).toBe(0);
+  });
+
+  it("blocks retained Delete confirmation callback during parent layout teardown on keyed A->B navigation, computer switch, and unavailable inventory (P2-1)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const compA = "comp-alpha";
+    const compB = "comp-beta";
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: compA,
+        display_name: "Alpha Mac",
+        status: "online",
+      },
+      {
+        ...template,
+        computer_id: compB,
+        display_name: "Beta Mac",
+        status: "online",
+      },
+    ];
+    let compAAvailable = true;
+    const removeCalls: unknown[] = [];
+    const putCalls: unknown[] = [];
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, ({ params }) => {
+        const cid = params.computerId!;
+        const base = makeLocalSpeechView(cid);
+        if (cid === compA && !compAAvailable) {
+          return { ...base, available: false, models: [] };
+        }
+        return base;
+      })
+      .on("GET", VOICE_SETTINGS_PATH, () =>
+        makeVoiceSettings({
+          local_computer_id: compA,
+          local_model_id: "whisper-large-v3-turbo",
+          speech_provider: "local",
+        }),
+      )
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+        putCalls.push(body);
+        return makeVoiceSettings(body as Partial<VoiceSettingsWire>);
+      })
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+        if ((body as { action: string }).action === "remove") {
+          removeCalls.push(body);
+        }
+        return {
+          action: (body as { action: string }).action,
+          computer_id: compA,
+        };
+      });
+
+    function readReactOnClick(el: HTMLElement): (() => void) | undefined {
+      const propKey = Object.keys(el).find((k) =>
+        k.startsWith("__reactProps$"),
+      );
+      if (!propKey) return undefined;
+      return (el as unknown as Record<string, { onClick?: () => void }>)[
+        propKey
+      ]?.onClick;
+    }
+
+    const retainedConfirmRef: { current: (() => void) | undefined } = {
+      current: undefined,
+    };
+    let setScopeState!: (next: {
+      computerId: string;
+      tenantId: string;
+    }) => void;
+
+    function LayoutTeardownHarness() {
+      const [scope, setScope] = useState({
+        computerId: compA,
+        tenantId: "tenant-a",
+      });
+      setScopeState = setScope;
+      const scopeKey = `${scope.tenantId}:${scope.computerId}`;
+      const prevScopeRef = useRef(scopeKey);
+      useLayoutEffect(() => {
+        if (prevScopeRef.current !== scopeKey) {
+          prevScopeRef.current = scopeKey;
+          // Invoke the previously captured Delete confirm callback DURING parent commit layout!
+          retainedConfirmRef.current?.();
+        }
+      }, [scopeKey]);
+      return (
+        <VoiceLocalModelsSection
+          computerId={scope.computerId}
+          key={scope.tenantId}
+          localInUse
+          tenantId={scope.tenantId}
+        />
+      );
+    }
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <LayoutTeardownHarness />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const openAndCapture = async () => {
+      const row = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>(
+          '[data-speech-model="whisper-large-v3-turbo"]',
+        );
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      fireEvent.click(within(row).getByRole("button", { name: /^Delete /u }));
+      const dialog = await screen.findByRole("dialog");
+      const confirmBtn = within(dialog).getByRole("button", { name: "Delete" });
+      const fn = readReactOnClick(confirmBtn);
+      expect(fn).toBeTypeOf("function");
+      return fn!;
+    };
+
+    // (a) Parent layout effect invokes retained callback during keyed A -> B navigation.
+    retainedConfirmRef.current = await openAndCapture();
+    act(() => {
+      setScopeState({ computerId: compA, tenantId: "tenant-b" });
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // (b) Parent layout effect invokes retained callback during computerId replacement compA -> compB.
+    retainedConfirmRef.current = await openAndCapture();
+    act(() => {
+      setScopeState({ computerId: compB, tenantId: "tenant-b" });
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // (c) Inventory becomes unavailable while Delete dialog is open -> token invalidated even after recovery!
+    act(() => {
+      setScopeState({ computerId: compA, tenantId: "tenant-a" });
+    });
+    const callbackBeforeUnavailable = await openAndCapture();
+    compAAvailable = false;
+    await queryClient.refetchQueries({
+      queryKey: localSpeechQueryKey("tenant-a", compA),
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    act(() => {
+      callbackBeforeUnavailable();
+    });
+    // Even after inventory turns available again, the old token remains permanently invalid.
+    compAAvailable = true;
+    await queryClient.refetchQueries({
+      queryKey: localSpeechQueryKey("tenant-a", compA),
+    });
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-speech-model="whisper-large-v3-turbo"]'),
+      ).not.toBeNull(),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => {
+      callbackBeforeUnavailable();
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(removeCalls).toEqual([]);
+    expect(putCalls).toEqual([]);
+  });
+
+  it("preserves a newer unconfirmed Download guard when an older activation acknowledgement settles (P2-2)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-older-activation-p22";
+    const computerId = "comp-studio";
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: computerId,
+        display_name: "Studio Mac",
+        status: "online",
+      },
+    ];
+    let serverSettings = makeVoiceSettings({
+      local_computer_id: computerId,
+      local_model_id: "whisper-large-v3-turbo",
+      speech_provider: "local",
+    });
+    const baseView = makeLocalSpeechView(computerId);
+    let modelState: "absent" | "idle" = "idle";
+    let failNextSettingsGet = false;
+    let resolveHeldActivationPut!: () => void;
+    const putBodies: unknown[] = [];
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, () => ({
+        ...baseView,
+        models: [
+          {
+            ...baseView.models[0]!,
+            active: modelState === "idle",
+            state: modelState,
+          },
+        ],
+      }))
+      .on("GET", VOICE_SETTINGS_PATH, () => {
+        if (failNextSettingsGet) {
+          failNextSettingsGet = false;
+          return teamHubErrorResponse(503, "SERVICE_UNAVAILABLE", "Outage");
+        }
+        return serverSettings;
+      })
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+        putBodies.push(body);
+        const next = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverSettings = next;
+        if (
+          (body as { local_model_id?: string }).local_model_id ===
+          "whisper-large-v3-turbo"
+        ) {
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveHeldActivationPut = () => resolve(next);
+          });
+        }
+        return next;
+      })
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => ({
+        action: (body as { action: string }).action,
+        computer_id: computerId,
+      }));
+
+    // 1. Older activation begins (seq 1) and its PUT response is held.
+    const clientA = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const activationPromise = activateLocalSpeechModel(
+      runtime.client,
+      tenant,
+      computerId,
+      "whisper-large-v3-turbo",
+      clientA,
+    );
+    await waitFor(() => expect(resolveHeldActivationPut).toBeDefined());
+
+    // 2. Client B mounts, removes X (seq 2) with failed initial cleanup -> Retry banner appears.
+    const { queryClient: clientB } = renderVoiceSettingsPage(runtime, tenant);
+    const whisperRow = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="whisper-large-v3-turbo"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    failNextSettingsGet = true;
+    fireEvent.click(
+      within(whisperRow).getByRole("button", { name: /^Delete /u }),
+    );
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        clientB.isMutating({
+          mutationKey: localSpeechActionMutationKey(tenant, computerId),
+        }),
+      ).toBe(0),
+    );
+
+    // 3. Daemon reports X absent -> Client B starts accepted Download (seq 3) while inventory stays absent.
+    modelState = "absent";
+    await clientB.refetchQueries({
+      queryKey: localSpeechQueryKey(tenant, computerId),
+    });
+    const downloadBtn = await within(whisperRow).findByRole("button", {
+      name: /^Download /u,
+    });
+    fireEvent.click(downloadBtn);
+    await waitFor(() =>
+      expect(
+        getLocalModelCleanupSnapshot(clientB, tenant).acceptedByTarget.size,
+      ).toBe(1),
+    );
+
+    // 4. Release the OLDER activation response (seq 1): MUST NOT erase newer accepted Download (seq 3)!
+    resolveHeldActivationPut();
+    await activationPromise;
+
+    // Initial cleanup queued behind activation now finishes failing -> Retry banner visible.
+    expect(
+      await screen.findByRole("button", { name: "Retry cleanup" }),
+    ).toBeVisible();
+    expect(
+      getLocalModelCleanupSnapshot(clientB, tenant).acceptedByTarget.size,
+    ).toBe(1);
+
+    // 5. Clicking Retry while Download remains unconfirmed MUST fail closed with 0 empty-model PUT!
+    fireEvent.click(screen.getByRole("button", { name: "Retry cleanup" }));
+    await waitFor(() =>
+      expect(getLocalModelCleanupSnapshot(clientB, tenant).retrying).toBe(
+        false,
+      ),
+    );
+    expect(putBodies).not.toContainEqual({ local_model_id: "" });
+    expect(screen.getByRole("button", { name: "Retry cleanup" })).toBeVisible();
+    expect(serverSettings.local_model_id).toBe("whisper-large-v3-turbo");
+  });
+
+  it("prevents obsolete removal evidence from clearing a reselected model on delayed Remove ack and held Retry inventory GET (P2-3)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-obsolete-removal-p23";
+    const computerId = "comp-studio";
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: computerId,
+        display_name: "Studio Mac",
+        status: "online",
+      },
+    ];
+    let serverSettings = makeVoiceSettings({
+      local_computer_id: computerId,
+      local_model_id: "whisper-large-v3-turbo",
+      speech_provider: "local",
+    });
+    const baseView = makeLocalSpeechView(computerId);
+    let modelState: "absent" | "idle" = "idle";
+    let holdRemovePost = false;
+    let resolveHeldRemove!: () => void;
+    let holdFirstRetryInventory = false;
+    let resolveHeldRetryInventory!: () => void;
+    let failInitialCleanupGet = false;
+    const putBodies: unknown[] = [];
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, () => {
+        const snapshot: TeamHubLocalSpeechView = {
+          ...baseView,
+          models: [
+            {
+              ...baseView.models[0]!,
+              active: modelState === "idle",
+              state: modelState,
+            },
+          ],
+        };
+        if (holdFirstRetryInventory) {
+          holdFirstRetryInventory = false;
+          return new Promise<TeamHubLocalSpeechView>((resolve) => {
+            resolveHeldRetryInventory = () => resolve(snapshot);
+          });
+        }
+        return snapshot;
+      })
+      .on("GET", VOICE_SETTINGS_PATH, () => {
+        if (failInitialCleanupGet) {
+          failInitialCleanupGet = false;
+          return teamHubErrorResponse(503, "SERVICE_UNAVAILABLE", "Outage");
+        }
+        return serverSettings;
+      })
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+        putBodies.push(body);
+        serverSettings = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        return serverSettings;
+      })
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+        const payload = body as { action: string };
+        if (payload.action === "remove" && holdRemovePost) {
+          holdRemovePost = false;
+          return new Promise((resolve) => {
+            resolveHeldRemove = () =>
+              resolve({ action: "remove", computer_id: computerId });
+          });
+        }
+        return { action: payload.action, computer_id: computerId };
+      });
+
+    // (a) Delayed Remove acknowledgement arrives AFTER another client reinstalled & activated X.
+    const { queryClient: clientB } = renderVoiceSettingsPage(runtime, tenant);
+    const whisperRow = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="whisper-large-v3-turbo"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    holdRemovePost = true;
+    fireEvent.click(
+      within(whisperRow).getByRole("button", { name: /^Delete /u }),
+    );
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    await waitFor(() => expect(resolveHeldRemove).toBeDefined());
+
+    // Another client reinstalls and activates X while Client B's Remove POST is still held.
+    const clientA = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    modelState = "idle";
+    await activateLocalSpeechModel(
+      runtime.client,
+      tenant,
+      computerId,
+      "whisper-large-v3-turbo",
+      clientA,
+    );
+
+    // Delayed Remove ack resolves -> MUST issue 0 empty-model PUT and preserve X!
+    resolveHeldRemove();
+    await waitFor(() =>
+      expect(
+        clientB.isMutating({
+          mutationKey: localSpeechActionMutationKey(tenant, computerId),
+        }),
+      ).toBe(0),
+    );
+    await enqueueVoiceSettingsMutation(clientB, tenant, async () => {
+      // Drain tenant queue.
+    });
+    expect(putBodies).not.toContainEqual({ local_model_id: "" });
+    expect(serverSettings.local_model_id).toBe("whisper-large-v3-turbo");
+
+    // (b) Retry holds absent inventory GET while independent coordinator selects Y, reinstalls X (idle),
+    //     and selects X again -> second post-settings inventory GET sees idle and aborts with 0 PUT!
+    failInitialCleanupGet = true;
+    fireEvent.click(
+      within(whisperRow).getByRole("button", { name: /^Delete /u }),
+    );
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    expect(
+      await screen.findByRole("button", { name: "Retry cleanup" }),
+    ).toBeVisible();
+
+    modelState = "absent";
+    holdFirstRetryInventory = true;
+    fireEvent.click(screen.getByRole("button", { name: "Retry cleanup" }));
+    await waitFor(() => expect(resolveHeldRetryInventory).toBeDefined());
+
+    // Independent coordinator (direct server state, no shared QueryClient): select Y -> reinstall X -> select X!
+    serverSettings = makeVoiceSettings({
+      local_computer_id: computerId,
+      local_model_id: "sensevoice-small",
+      speech_provider: "local",
+    });
+    modelState = "idle";
+    serverSettings = makeVoiceSettings({
+      local_computer_id: computerId,
+      local_model_id: "whisper-large-v3-turbo",
+      speech_provider: "local",
+    });
+
+    resolveHeldRetryInventory();
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Retry cleanup" }),
+      ).toBeNull(),
+    );
+    expect(putBodies).not.toContainEqual({ local_model_id: "" });
+    expect(serverSettings.local_model_id).toBe("whisper-large-v3-turbo");
+  });
+
+  it("fails closed on contradictory Retry inventory: wrong computer_id, offline computer, and duplicate [absent, loaded] rows (P2-4)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-contradictory-p24";
+    const computerId = "comp-studio";
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: computerId,
+        display_name: "Studio Mac",
+        status: "online",
+      },
+    ];
+    const baseView = makeLocalSpeechView(computerId);
+    let serverSettings = makeVoiceSettings({
+      local_computer_id: computerId,
+      local_model_id: "whisper-large-v3-turbo",
+      speech_provider: "local",
+    });
+    let inventoryVariant:
+      | "duplicate_rows"
+      | "normal"
+      | "offline_absent"
+      | "wrong_computer" = "normal";
+    let failInitialGet = false;
+    const putBodies: unknown[] = [];
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, () => {
+        if (inventoryVariant === "wrong_computer") {
+          return {
+            ...baseView,
+            available: true,
+            computer: { ...baseView.computer, computer_id: "comp-other" },
+            models: [
+              { ...baseView.models[0]!, active: false, state: "absent" },
+            ],
+          };
+        }
+        if (inventoryVariant === "offline_absent") {
+          return {
+            ...baseView,
+            available: true,
+            computer: { ...baseView.computer, status: "offline" },
+            models: [
+              { ...baseView.models[0]!, active: false, state: "absent" },
+            ],
+          };
+        }
+        if (inventoryVariant === "duplicate_rows") {
+          return {
+            ...baseView,
+            available: true,
+            models: [
+              { ...baseView.models[0]!, active: false, state: "absent" },
+              { ...baseView.models[0]!, active: true, state: "loaded" },
+            ],
+          };
+        }
+        return baseView;
+      })
+      .on("GET", VOICE_SETTINGS_PATH, () => {
+        if (failInitialGet) {
+          failInitialGet = false;
+          return teamHubErrorResponse(503, "SERVICE_UNAVAILABLE", "Outage");
+        }
+        return serverSettings;
+      })
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+        putBodies.push(body);
+        serverSettings = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        return serverSettings;
+      })
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => ({
+        action: (body as { action: string }).action,
+        computer_id: computerId,
+      }));
+
+    const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+    const whisperRow = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="whisper-large-v3-turbo"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    failInitialGet = true;
+    fireEvent.click(
+      within(whisperRow).getByRole("button", { name: /^Delete /u }),
+    );
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    expect(
+      await screen.findByRole("button", { name: "Retry cleanup" }),
+    ).toBeVisible();
+
+    for (const variant of [
+      "wrong_computer",
+      "offline_absent",
+      "duplicate_rows",
+    ] as const) {
+      inventoryVariant = variant;
+      fireEvent.click(screen.getByRole("button", { name: "Retry cleanup" }));
+      await waitFor(() =>
+        expect(getLocalModelCleanupSnapshot(queryClient, tenant).retrying).toBe(
+          false,
+        ),
+      );
+      expect(putBodies).toEqual([]);
+      expect(
+        screen.getByRole("button", { name: "Retry cleanup" }),
+      ).toBeVisible();
+      expect(
+        getLocalModelCleanupSnapshot(queryClient, tenant).pending,
+      ).toHaveLength(1);
+    }
+  });
+
+  it("resolves only the verified cleanup target when Retry sees selection switch to another pending absent model (P2-5)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-multi-pending-p25";
+    const computerId = "comp-studio";
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: computerId,
+        display_name: "Studio Mac",
+        status: "online",
+      },
+    ];
+    let serverSettings = makeVoiceSettings({
+      local_computer_id: computerId,
+      local_model_id: "whisper-large-v3-turbo",
+      speech_provider: "local",
+    });
+    const baseView = makeLocalSpeechView(computerId);
+    const absentTwoModels: TeamHubLocalSpeechView = {
+      ...baseView,
+      models: [
+        { ...baseView.models[0]!, active: false, state: "absent" },
+        {
+          active: false,
+          commercial_notice: null,
+          disk_size_bytes: 248_512_512,
+          engine: "sherpa-onnx",
+          gpu_supported: false,
+          id: "sensevoice-small",
+          language_count: 5,
+          languages: ["zh", "en"],
+          license: "MIT",
+          license_url: "https://example.com/license",
+          name: "SenseVoice Small (INT8)",
+          quality_rating: "fast-cjk",
+          ram_estimate_bytes: 629_145_600,
+          state: "absent",
+          vram_estimate_bytes: 0,
+        },
+      ],
+    };
+
+    let holdFirstInventoryGet = false;
+    let resolveFirstInventoryGet!: () => void;
+    let failSettingsGets = false;
+    const putBodies: unknown[] = [];
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, () => {
+        if (holdFirstInventoryGet) {
+          holdFirstInventoryGet = false;
+          return new Promise<TeamHubLocalSpeechView>((resolve) => {
+            resolveFirstInventoryGet = () => resolve(absentTwoModels);
+          });
+        }
+        return absentTwoModels;
+      })
+      .on("GET", VOICE_SETTINGS_PATH, () => {
+        if (failSettingsGets) {
+          return teamHubErrorResponse(503, "SERVICE_UNAVAILABLE", "Outage");
+        }
+        return serverSettings;
+      })
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+        putBodies.push(body);
+        serverSettings = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        return serverSettings;
+      });
+
+    const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-speech-model="whisper-large-v3-turbo"]'),
+      ).not.toBeNull(),
+    );
+
+    // Record TWO failed cleanup targets: X ("whisper-large-v3-turbo") and Y ("sensevoice-small").
+    failSettingsGets = true;
+    const targetX = recordLocalModelRemoval(
+      queryClient,
+      tenant,
+      computerId,
+      "whisper-large-v3-turbo",
+    );
+    await reconcileRemovedModelsCleanup({
+      client: runtime.client,
+      fallbackSettings: serverSettings,
+      isRetry: false,
+      queryClient,
+      targets: [targetX],
+      tenantId: tenant,
+    });
+    const targetY = recordLocalModelRemoval(
+      queryClient,
+      tenant,
+      computerId,
+      "sensevoice-small",
+    );
+    await reconcileRemovedModelsCleanup({
+      client: runtime.client,
+      fallbackSettings: serverSettings,
+      isRetry: false,
+      queryClient,
+      targets: [targetY],
+      tenantId: tenant,
+    });
+    failSettingsGets = false;
+    expect(
+      getLocalModelCleanupSnapshot(queryClient, tenant).pending,
+    ).toHaveLength(2);
+    expect(
+      await screen.findByRole("button", { name: "Retry cleanup" }),
+    ).toBeVisible();
+
+    // Hold X's inventory GET while selection switches to absent Y -> MUST resolve ONLY X (2 -> 1)!
+    holdFirstInventoryGet = true;
+    fireEvent.click(screen.getByRole("button", { name: "Retry cleanup" }));
+    await waitFor(() => expect(resolveFirstInventoryGet).toBeDefined());
+
+    serverSettings = makeVoiceSettings({
+      local_computer_id: computerId,
+      local_model_id: "sensevoice-small",
+      speech_provider: "local",
+    });
+    resolveFirstInventoryGet();
+
+    await waitFor(() =>
+      expect(getLocalModelCleanupSnapshot(queryClient, tenant).retrying).toBe(
+        false,
+      ),
+    );
+    expect(putBodies).toEqual([]);
+    const remaining = getLocalModelCleanupSnapshot(queryClient, tenant).pending;
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]?.modelId).toBe("sensevoice-small");
+    expect(screen.getByRole("button", { name: "Retry cleanup" })).toBeVisible();
+
+    // Subsequent Retry clears absent Y cleanly!
+    fireEvent.click(screen.getByRole("button", { name: "Retry cleanup" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Retry cleanup" }),
+      ).toBeNull(),
+    );
+    expect(putBodies).toEqual([{ local_model_id: "" }]);
+    expect(serverSettings.local_model_id).toBe("");
+  });
+
+  it("retains accepted-but-unreported Download and Remove duplicate protection across keyed A->B->A remounts (P2-6)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const computerId = "comp-studio";
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: computerId,
+        display_name: "Studio Mac",
+        status: "online",
+      },
+    ];
+    let speechView = makeLocalSpeechView(computerId);
+    speechView = {
+      ...speechView,
+      models: [
+        ...speechView.models,
+        {
+          active: false,
+          commercial_notice: null,
+          disk_size_bytes: 248_512_512,
+          engine: "sherpa-onnx",
+          gpu_supported: false,
+          id: "sensevoice-small",
+          language_count: 5,
+          languages: ["zh", "en"],
+          license: "MIT",
+          license_url: "https://example.com/license",
+          name: "SenseVoice Small (INT8)",
+          quality_rating: "fast-cjk",
+          ram_estimate_bytes: 629_145_600,
+          state: "absent",
+          vram_estimate_bytes: 0,
+        },
+      ],
+    };
+
+    let downloadPosts = 0;
+    let removePosts = 0;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, () => speechView)
+      .on("GET", VOICE_SETTINGS_PATH, () =>
+        makeVoiceSettings({
+          local_computer_id: computerId,
+          local_model_id: "whisper-large-v3-turbo",
+          speech_provider: "local",
+        }),
+      )
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body }) =>
+        makeVoiceSettings(body as Partial<VoiceSettingsWire>),
+      )
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+        const payload = body as { action: string };
+        if (payload.action === "download") downloadPosts += 1;
+        if (payload.action === "remove") removePosts += 1;
+        return { action: payload.action, computer_id: computerId };
+      });
+
+    let navigateFn!: ReturnType<typeof useNavigate>;
+    function NavHelper() {
+      navigateFn = useNavigate();
+      return null;
+    }
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={["/t/tenant-a/settings/voice"]}>
+              <NavHelper />
+              <Routes>
+                <Route
+                  element={<VoiceSettingsPage />}
+                  path="/t/:tenantId/settings/voice"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const senseRow = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="sensevoice-small"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    const whisperRow = document.querySelector<HTMLElement>(
+      '[data-speech-model="whisper-large-v3-turbo"]',
+    )!;
+
+    // 1. Trigger Download and Remove -> both receive immediate 202 Accepted while inventory stays unchanged!
+    fireEvent.click(
+      within(senseRow).getByRole("button", { name: /^Download /u }),
+    );
+    fireEvent.click(
+      within(whisperRow).getByRole("button", { name: /^Delete /u }),
+    );
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    await waitFor(() => {
+      expect(downloadPosts).toBe(1);
+      expect(removePosts).toBe(1);
+      expect(
+        getLocalModelStoreStatsForTests(queryClient).activeInFlightOps,
+      ).toBe(0);
+    });
+
+    // 2. Navigate keyed A -> B -> A AFTER 202 acceptance with UNCHANGED inventory.
+    act(() => {
+      void navigateFn("/t/tenant-b/settings/voice");
+    });
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-speech-model="sensevoice-small"]'),
+      ).not.toBeNull(),
+    );
+    act(() => {
+      void navigateFn("/t/tenant-a/settings/voice");
+    });
+
+    const remountedSense = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="sensevoice-small"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    const remountedWhisper = document.querySelector<HTMLElement>(
+      '[data-speech-model="whisper-large-v3-turbo"]',
+    )!;
+
+    // Both Download and Remove remain protected across remount (no repeat POST possible)!
+    expect(within(remountedSense).getByRole("progressbar")).toBeVisible();
+    expect(
+      within(remountedSense).queryByRole("button", { name: /^Download /u }),
+    ).toBeNull();
+    expect(within(remountedWhisper).getByText("Deleting…")).toBeVisible();
+    const deleteBtn = within(remountedWhisper).getByRole("button", {
+      name: /^Delete /u,
+    });
+    expect(deleteBtn).toBeDisabled();
+    fireEvent.click(deleteBtn);
+    expect(downloadPosts).toBe(1);
+    expect(removePosts).toBe(1);
+  });
+
+  it("releases paused offline mutation locks on unmount and queryClient.clear() with zero orphaned global ops (P2-7)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-offline-paused-p27";
+    const computerId = "comp-studio";
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: computerId,
+        display_name: "Studio Mac",
+        status: "online",
+      },
+    ];
+    let serverSettings = makeVoiceSettings({
+      local_computer_id: computerId,
+      local_model_id: "whisper-large-v3-turbo",
+      speech_provider: "local",
+    });
+    const baseView = makeLocalSpeechView(computerId);
+    const threeModelsView: TeamHubLocalSpeechView = {
+      ...baseView,
+      models: [
+        { ...baseView.models[0]!, active: true, state: "loaded" },
+        {
+          active: false,
+          commercial_notice: null,
+          disk_size_bytes: 248_512_512,
+          engine: "sherpa-onnx",
+          gpu_supported: false,
+          id: "sensevoice-small",
+          language_count: 5,
+          languages: ["zh", "en"],
+          license: "MIT",
+          license_url: "https://example.com/license",
+          name: "SenseVoice Small (INT8)",
+          quality_rating: "fast-cjk",
+          ram_estimate_bytes: 629_145_600,
+          state: "absent",
+          vram_estimate_bytes: 0,
+        },
+        {
+          active: false,
+          commercial_notice: null,
+          disk_size_bytes: 310_000_000,
+          engine: "sherpa-onnx",
+          gpu_supported: false,
+          id: "parakeet-tdt",
+          language_count: 1,
+          languages: ["en"],
+          license: "MIT",
+          license_url: "https://example.com/license",
+          name: "Parakeet TDT",
+          quality_rating: "high-multilingual",
+          ram_estimate_bytes: 500_000_000,
+          state: "idle",
+          vram_estimate_bytes: 0,
+        },
+      ],
+    };
+
+    let postCount = 0;
+    let putCount = 0;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, () => threeModelsView)
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+        putCount += 1;
+        serverSettings = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        return serverSettings;
+      })
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+        postCount += 1;
+        return {
+          action: (body as { action: string }).action,
+          computer_id: computerId,
+        };
+      });
+
+    const mounted = renderVoiceSettingsPage(runtime, tenant);
+    const { queryClient } = mounted;
+    const senseRow = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="sensevoice-small"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    const whisperRow = document.querySelector<HTMLElement>(
+      '[data-speech-model="whisper-large-v3-turbo"]',
+    )!;
+    const parakeetRow = document.querySelector<HTMLElement>(
+      '[data-speech-model="parakeet-tdt"]',
+    )!;
+
+    // Pause all TanStack mutations offline, then trigger Download + Remove + Use.
+    onlineManager.setOnline(false);
+    try {
+      fireEvent.click(
+        within(senseRow).getByRole("button", { name: /^Download /u }),
+      );
+      fireEvent.click(
+        within(whisperRow).getByRole("button", { name: /^Delete /u }),
+      );
+      fireEvent.click(
+        within(await screen.findByRole("dialog")).getByRole("button", {
+          name: "Delete",
+        }),
+      );
+      fireEvent.click(within(parakeetRow).getByRole("radio"));
+
+      await waitFor(() => {
+        const mutations = queryClient.getMutationCache().getAll();
+        expect(mutations).toHaveLength(3);
+        expect(mutations.every((mutation) => mutation.state.isPaused)).toBe(
+          true,
+        );
+      });
+      expect(postCount).toBe(0);
+      expect(putCount).toBe(0);
+      expect(
+        getLocalModelStoreStatsForTests(queryClient).activeInFlightOps,
+      ).toBe(3);
+
+      // Unmount -> queryClient.clear() -> reconnect: ALL 3 locks released, 0 requests!
+      mounted.unmount();
+      queryClient.clear();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(postCount).toBe(0);
+    expect(putCount).toBe(0);
+    const afterClearStats = getLocalModelStoreStatsForTests(queryClient);
+    expect(afterClearStats.activeInFlightOps).toBe(0);
+    expect(afterClearStats.clientTenantEntries).toBe(0);
+    expect(afterClearStats.weakClientRefs).toBe(0);
+
+    // Remounting on the same QueryClient finds all 3 controls unlocked and actionable!
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenant}/settings/voice`]}>
+              <Routes>
+                <Route
+                  element={<VoiceSettingsPage />}
+                  path="/t/:tenantId/settings/voice"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    const remountedSense = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="sensevoice-small"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    expect(
+      within(remountedSense).getByRole("button", { name: /^Download /u }),
+    ).toBeEnabled();
+    const remountedWhisper = document.querySelector<HTMLElement>(
+      '[data-speech-model="whisper-large-v3-turbo"]',
+    )!;
+    expect(
+      within(remountedWhisper).getByRole("button", { name: /^Delete /u }),
+    ).toBeEnabled();
+    const remountedParakeet = document.querySelector<HTMLElement>(
+      '[data-speech-model="parakeet-tdt"]',
+    )!;
+    expect(within(remountedParakeet).getByRole("radio")).toBeEnabled();
+  });
+
+  it("disables RuntimeFailureCard alternative-model control and blocks concurrent Use while Remove is pending on that target (P2-8)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-runtime-alt-lock-p28";
+    const computerId = "comp-studio";
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: computerId,
+        display_name: "Studio Mac",
+        status: "online",
+      },
+    ];
+    const baseView = makeLocalSpeechView(computerId);
+    const failedRuntimeView: TeamHubLocalSpeechView = {
+      ...baseView,
+      models: [
+        {
+          ...baseView.models[0]!,
+          active: true,
+          error: { code: "RUNTIME_START_FAILED", message: "CUDA init failed" },
+          state: "idle",
+        },
+        {
+          active: false,
+          commercial_notice: null,
+          disk_size_bytes: 248_512_512,
+          engine: "sherpa-onnx",
+          gpu_supported: false,
+          id: "sensevoice-small",
+          language_count: 5,
+          languages: ["zh", "en"],
+          license: "MIT",
+          license_url: "https://example.com/license",
+          name: "SenseVoice Small (INT8)",
+          quality_rating: "fast-cjk",
+          ram_estimate_bytes: 629_145_600,
+          state: "idle",
+          vram_estimate_bytes: 0,
+        },
+      ],
+      runtime: {
+        ...baseView.runtime!,
+        active_model: "whisper-large-v3-turbo",
+        state: "error",
+      },
+    };
+    let resolveHeldRemove!: () => void;
+    const putBodies: unknown[] = [];
+    const postActions: Array<{ action: string; model_id?: string }> = [];
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, () => failedRuntimeView)
+      .on("GET", VOICE_SETTINGS_PATH, () =>
+        makeVoiceSettings({
+          local_computer_id: computerId,
+          local_model_id: "whisper-large-v3-turbo",
+          speech_provider: "local",
+        }),
+      )
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+        putBodies.push(body);
+        return makeVoiceSettings(body as Partial<VoiceSettingsWire>);
+      })
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+        const payload = body as { action: string; model_id?: string };
+        postActions.push(payload);
+        if (payload.action === "remove") {
+          return new Promise((resolve) => {
+            resolveHeldRemove = () =>
+              resolve({ action: "remove", computer_id: computerId });
+          });
+        }
+        return { action: payload.action, computer_id: computerId };
+      });
+
+    function readReactOnClick(el: HTMLElement): (() => void) | undefined {
+      const propKey = Object.keys(el).find((k) =>
+        k.startsWith("__reactProps$"),
+      );
+      if (!propKey) return undefined;
+      return (el as unknown as Record<string, { onClick?: () => void }>)[
+        propKey
+      ]?.onClick;
+    }
+
+    renderVoiceSettingsPage(runtime, tenant);
+    const senseRow = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="sensevoice-small"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    const useAltBtn = await screen.findByRole("button", {
+      name: /Use .* instead/u,
+    });
+    expect(useAltBtn).toBeEnabled();
+
+    // Start held Remove on alternative model Y ("sensevoice-small").
+    fireEvent.click(
+      within(senseRow).getByRole("button", { name: /^Delete /u }),
+    );
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    await waitFor(() => expect(resolveHeldRemove).toBeDefined());
+
+    // "Use ... instead" MUST be disabled while Remove Y is in flight, and direct invocation dispatches 0 activation/configure/load!
+    expect(useAltBtn).toBeDisabled();
+    const altClick = readReactOnClick(useAltBtn);
+    act(() => {
+      altClick?.();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(putBodies).toEqual([]);
+    expect(postActions).toEqual([
+      { action: "remove", model_id: "sensevoice-small" },
+    ]);
+
+    // After 202 acceptance with unchanged inventory, "Use ... instead" STILL stays disabled (accepted-unreported)!
+    resolveHeldRemove();
+    await waitFor(() =>
+      expect(within(senseRow).getByText("Deleting…")).toBeVisible(),
+    );
+    expect(useAltBtn).toBeDisabled();
+    act(() => {
+      readReactOnClick(useAltBtn)?.();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(putBodies).toEqual([]);
+    expect(postActions).toEqual([
+      { action: "remove", model_id: "sensevoice-small" },
+    ]);
+  });
+
+  it("sweeps expired accepted Download records across 50 tenants on a long-lived QueryClient after 24h (P3-1)", () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const computerId = "comp-studio";
+    const baseNow = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow);
+    try {
+      // (a) Record accepted Downloads for 50 tenants on one long-lived client and unsubscribe all.
+      for (let i = 0; i < 50; i += 1) {
+        const tid = `tenant-expire-${i}`;
+        const unsub = subscribeLocalModelCleanup(queryClient, tid, () => {});
+        recordAcceptedLocalModelAction(queryClient, tid, {
+          action: "download",
+          computerId,
+          modelId: "whisper-large-v3-turbo",
+          requestedFrom: {
+            modelError: undefined,
+            modelState: "absent",
+            observedAt: "2026-11-28T10:00:00Z",
+          },
+        });
+        unsub();
+      }
+      expect(
+        getLocalModelStoreStatsForTests(queryClient).clientTenantEntries,
+      ).toBe(50);
+
+      // Advance clock 24 hours, then trigger unrelated tenant activity -> 0/50 expired records remain!
+      nowSpy.mockReturnValue(baseNow + 24 * 60 * 60 * 1_000);
+      const unsubOther = subscribeLocalModelCleanup(
+        queryClient,
+        "tenant-unrelated",
+        () => {},
+      );
+      unsubOther();
+
+      const statsAfterSweep = getLocalModelStoreStatsForTests(queryClient);
+      expect(statsAfterSweep.clientTenantEntries).toBe(0);
+      expect(statsAfterSweep.weakClientRefs).toBe(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // (b) Bounded expiry timer also sweeps 50 tenants automatically with ZERO unrelated tenant activity!
+    vi.useFakeTimers();
+    try {
+      const timedClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      for (let i = 0; i < 50; i += 1) {
+        recordAcceptedLocalModelAction(timedClient, `tenant-timer-${i}`, {
+          action: "download",
+          computerId,
+          modelId: "whisper-large-v3-turbo",
+          requestedFrom: {
+            modelError: undefined,
+            modelState: "absent",
+            observedAt: "2026-11-28T10:00:00Z",
+          },
+        });
+      }
+      expect(
+        getLocalModelStoreStatsForTests(timedClient).clientTenantEntries,
+      ).toBe(50);
+      vi.advanceTimersByTime(60_000);
+      const timedStats = getLocalModelStoreStatsForTests(timedClient);
+      expect(timedStats.clientTenantEntries).toBe(0);
+      expect(timedStats.weakClientRefs).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("contains zero banned jargon or register violations in both English and zh-CN catalogs", () => {
