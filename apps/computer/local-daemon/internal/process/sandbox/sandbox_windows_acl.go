@@ -90,7 +90,7 @@ func (p *pinnedWindowsTarget) Close() {
 }
 
 func isValidWindowsFileIdentity(id windowsFileIdentity) bool {
-	return id.volumeSerial != 0 || id.fileIndexHigh != 0 || id.fileIndexLow != 0
+	return id.volumeSerial != 0 && (id.fileIndexHigh != 0 || id.fileIndexLow != 0)
 }
 
 func isNameSurrogateReparseTag(reparseTag uint32) bool {
@@ -608,47 +608,6 @@ func inspectHandleNeedsExplicitSeal(handle windows.Handle, isDir bool) (needsSea
 	return needsSeal, hasNoPropagateDirACE, nil
 }
 
-func snapshotAndBuildReadOnlySDDLFromHandle(handle windows.Handle, isDir bool) (origSDDL string, wasProtected bool, sealedSDDL string, err error) {
-	origSD, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if err != nil {
-		return "", false, "", err
-	}
-	if origSD == nil {
-		return "", false, "", errNilWindowsSD
-	}
-	control, _, err := origSD.Control()
-	if err != nil {
-		return "", false, "", err
-	}
-	wasProtected = control&windows.SE_DACL_PROTECTED != 0
-	origDACL, _, err := origSD.DACL()
-	if err != nil {
-		return "", false, "", err
-	}
-	if origDACL == nil {
-		return "", false, "", errNilWindowsDACL
-	}
-	if origDACL.AceCount == 0 {
-		return "", false, "", errEmptyDenyAllDACL
-	}
-	if wasProtected {
-		origSDDL = origSD.String()
-		if origSDDL == "" {
-			return "", false, "", errors.New("protected windows security descriptor serialized empty")
-		}
-	} else {
-		origSDDL, err = buildUnprotectedRestoreSDDL(origDACL, isDir)
-		if err != nil {
-			return "", false, "", fmt.Errorf("snapshot unprotected DACL: %w", err)
-		}
-	}
-	sealedSDDL, err = buildReadOnlySealedSDDL(origDACL, isDir)
-	if err != nil {
-		return "", false, "", fmt.Errorf("build read-only DACL: %w", err)
-	}
-	return origSDDL, wasProtected, sealedSDDL, nil
-}
-
 func buildUnprotectedRestoreSDDL(dacl *windows.ACL, isDir bool) (string, error) {
 	if dacl == nil {
 		return "", errNilWindowsDACL
@@ -802,6 +761,8 @@ func expandFileGenericRights(mask uint32) uint32 {
 func stripWindowsWriteRights(mask uint32) uint32 {
 	return expandFileGenericRights(mask) & windowsReadExecuteMask
 }
+
+var applyWindowsSDDLToHandleFn = applyWindowsSDDLToHandle
 
 func applyWindowsSDDLToHandle(handle windows.Handle, sddl string, protectFlag windows.SECURITY_INFORMATION) error {
 	sd, err := windows.SecurityDescriptorFromString(sddl)
