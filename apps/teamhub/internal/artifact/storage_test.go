@@ -390,6 +390,37 @@ func TestDeleteDetachedIgnoresParentCancellationAndIsBounded(t *testing.T) {
 	}
 }
 
+func TestDeleteDetachedPreservesTighterLiveOuterDeadline(t *testing.T) {
+	parent, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	err := DeleteDetachedWithTimeout(parent, blockingDeleteStore{}, "object_0123456789abcdef0123456789abcdef", 5*time.Second)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("DeleteDetached error=%v, want deadline exceeded", err)
+	}
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("detached delete ignored tighter outer deadline: %s", elapsed)
+	}
+}
+
+func TestValidateObjectKeyAndErrNotFoundSentinel(t *testing.T) {
+	if err := ValidateObjectKey("object_0123456789abcdef0123456789abcdef"); err != nil {
+		t.Fatalf("ValidateObjectKey rejected valid key: %v", err)
+	}
+	for _, bad := range []string{"", "../object_0123456789abcdef0123456789abcdef", "tenant/skill/blob", "OBJECT_0123456789abcdef0123456789abcdef", "object_short"} {
+		if err := ValidateObjectKey(bad); !errors.Is(err, ErrInvalidObjectKey) {
+			t.Fatalf("ValidateObjectKey(%q) = %v, want ErrInvalidObjectKey", bad, err)
+		}
+	}
+	store, err := NewLocalStore(t.TempDir(), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Open(t.Context(), "object_0123456789abcdef0123456789abcdef"); !errors.Is(err, ErrNotFound) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Open(missing) = %v, want ErrNotFound / os.ErrNotExist", err)
+	}
+}
+
 func TestLocalStoreRejectsMaxInt64LimitAndNilReader(t *testing.T) {
 	root := t.TempDir()
 	if _, err := NewLocalStore(root, math.MaxInt64); err == nil {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/riverqueue/river"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
@@ -582,6 +583,166 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 		}
 	})
 
+	t.Run("runDecisionCleanup preserves tighter live outer deadline", func(t *testing.T) {
+		svc := &Service{}
+		outerCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		outerDeadline, _ := outerCtx.Deadline()
+
+		var gotDeadline time.Time
+		var hasDeadline bool
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _, _ string, _ json.RawMessage) {
+			gotDeadline, hasDeadline = ctx.Deadline()
+		})
+
+		svc.runDecisionCleanup(outerCtx, DecisionKindAgentChange, "dec_tight", "failed", []byte(`{}`))
+		if !hasDeadline || gotDeadline.After(outerDeadline) {
+			t.Fatalf("cleanup deadline = (%v, %v), want <= outer deadline %v", gotDeadline, hasDeadline, outerDeadline)
+		}
+	})
+
+	t.Run("cross-tx finishDecision rollback preserves staged blobs until retry commits failed", func(t *testing.T) {
+		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, key1, key2 := newApprovedSkillState(t, artifacts, false)
+		db := newLockOrderFakeDB(t, state)
+		commitErr := errors.New("finishDecision commit conflict")
+		failNextFinish := true
+		svc := &Service{
+			txBeginner: func(ctx context.Context) (pgx.Tx, error) {
+				tx, beginErr := db.begin(ctx)
+				if beginErr != nil {
+					return nil, beginErr
+				}
+				return &failNextFinishCommitTx{Tx: tx, commitErr: commitErr, armed: &failNextFinish}, nil
+			},
+		}
+		executorRuns := 0
+		svc.RegisterDecisionExecutor(DecisionKindAgentChange, DecisionExecutor{
+			Rerun: true,
+			Run: func(_ context.Context, _ ClaimedDecision) (DecisionResult, error) {
+				executorRuns++
+				// On both attempt 1 and retry attempt 2, staged objects must still be readable!
+				if present := countPresent(t, artifacts, key1, key2); present != 2 {
+					t.Fatalf("attempt %d: staged blobs = %d / 2 before finishDecision commit, want 2 / 2", executorRuns, present)
+				}
+				return DecisionResult{Status: "failed", Outcome: "the Skill conflicts with an existing managed default."}, nil
+			},
+		})
+		var calls int
+		var gotStatus string
+		var gotCtxErr error
+		var gotDeadline bool
+		registerLocalStoreCleanup(svc, artifacts, &calls, &gotStatus, &gotCtxErr, &gotDeadline)
+
+		// Attempt 1: finishDecision rolls back -> decision stays executing, cleanup does not run, blobs stay 2/2.
+		if _, err := svc.RunDecision(t.Context(), state.id); !errors.Is(err, commitErr) {
+			t.Fatalf("attempt 1 RunDecision err = %v, want %v", err, commitErr)
+		}
+		if snap := db.snapshot(); snap.status != "executing" {
+			t.Fatalf("after rollback decision status = %q, want executing", snap.status)
+		}
+		if calls != 0 {
+			t.Fatalf("cleanup must not run when finishDecision rolls back, got %d calls", calls)
+		}
+		if remaining := countPresent(t, artifacts, key1, key2); remaining != 2 {
+			t.Fatalf("after rollback staged blobs = %d / 2, want 2 / 2 intact for retry", remaining)
+		}
+
+		// Attempt 2: retry commits failed -> post-commit cleanup deletes blobs to 0/2.
+		if _, err := svc.RunDecision(t.Context(), state.id); err != nil {
+			t.Fatalf("attempt 2 RunDecision unexpected err: %v", err)
+		}
+		if snap := db.snapshot(); snap.status != "failed" {
+			t.Fatalf("after retry decision status = %q, want failed", snap.status)
+		}
+		if executorRuns != 2 || calls != 1 || gotStatus != "failed" {
+			t.Fatalf("got executorRuns=%d cleanupCalls=%d status=%q, want (2, 1, failed)", executorRuns, calls, gotStatus)
+		}
+		if remaining := countPresent(t, artifacts, key1, key2); remaining != 0 {
+			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 still readable after committed retry failure", remaining)
+		}
+	})
+
+	t.Run("cross-tx committed Skill publication survives finishDecision rollback and Sponsor permission loss on retry", func(t *testing.T) {
+		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, key1, key2 := newApprovedSkillState(t, artifacts, false)
+		db := newLockOrderFakeDB(t, state)
+		commitErr := errors.New("finishDecision commit conflict")
+		failNextFinish := true
+		svc := &Service{
+			txBeginner: func(ctx context.Context) (pgx.Tx, error) {
+				tx, beginErr := db.begin(ctx)
+				if beginErr != nil {
+					return nil, beginErr
+				}
+				return &failNextFinishCommitTx{Tx: tx, commitErr: commitErr, armed: &failNextFinish}, nil
+			},
+		}
+		committedPublication := false
+		sponsorHasPermission := true
+		svc.RegisterDecisionExecutor(DecisionKindAgentChange, DecisionExecutor{
+			Rerun: true,
+			Run: func(context.Context, ClaimedDecision) (DecisionResult, error) {
+				if committedPublication {
+					return DecisionResult{
+						Status: "succeeded",
+						Data: map[string]any{
+							"skill_id":         "skill_live_1",
+							"name":             "demo",
+							"manifest_version": "1.0.0",
+							"binding_version":  1,
+							"replayed":         true,
+						},
+					}, nil
+				}
+				if !sponsorHasPermission {
+					return DecisionResult{Status: "failed", Outcome: "the Sponsor is no longer active."}, nil
+				}
+				committedPublication = true
+				return DecisionResult{
+					Status: "succeeded",
+					Data: map[string]any{
+						"skill_id":         "skill_live_1",
+						"name":             "demo",
+						"manifest_version": "1.0.0",
+						"binding_version":  1,
+						"replayed":         false,
+					},
+				}, nil
+			},
+		})
+		var calls int
+		var gotStatus string
+		var gotCtxErr error
+		var gotDeadline bool
+		registerLocalStoreCleanup(svc, artifacts, &calls, &gotStatus, &gotCtxErr, &gotDeadline)
+
+		// Attempt 1 commits Skill publication, then finishDecision rolls back.
+		if _, err := svc.RunDecision(t.Context(), state.id); !errors.Is(err, commitErr) {
+			t.Fatalf("attempt 1 RunDecision err = %v, want %v", err, commitErr)
+		}
+		// Sponsor loses permission before retry.
+		sponsorHasPermission = false
+		if _, err := svc.RunDecision(t.Context(), state.id); err != nil {
+			t.Fatalf("attempt 2 RunDecision unexpected err: %v", err)
+		}
+		if snap := db.snapshot(); snap.status != "succeeded" {
+			t.Fatalf("decision status = %q, want succeeded", snap.status)
+		}
+		if calls != 0 {
+			t.Fatalf("cleanup must never run for committed publication, got %d calls", calls)
+		}
+		if remaining := countPresent(t, artifacts, key1, key2); remaining != 2 {
+			t.Fatalf("live published Skill blobs corrupted: %d / 2 readable, want 2 / 2 INTACT", remaining)
+		}
+	})
+
 	t.Run("uncommitted finishDecision commit error skips cleanup and preserves staged objects", func(t *testing.T) {
 		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
 		if err != nil {
@@ -661,4 +822,27 @@ type failCommitTx struct {
 func (t *failCommitTx) Commit(ctx context.Context) error {
 	_ = t.Tx.Rollback(ctx)
 	return t.commitErr
+}
+
+type failNextFinishCommitTx struct {
+	pgx.Tx
+	commitErr error
+	hitFinish bool
+	armed     *bool
+}
+
+func (t *failNextFinishCommitTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if *t.armed && strings.Contains(sql, "UPDATE decisions SET status=$2, result=$3, finished_at=clock_timestamp()") {
+		t.hitFinish = true
+	}
+	return t.Tx.Exec(ctx, sql, args...)
+}
+
+func (t *failNextFinishCommitTx) Commit(ctx context.Context) error {
+	if t.hitFinish && *t.armed {
+		*t.armed = false
+		_ = t.Tx.Rollback(ctx)
+		return t.commitErr
+	}
+	return t.Tx.Commit(ctx)
 }

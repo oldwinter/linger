@@ -18,6 +18,9 @@ import (
 )
 
 var (
+	// ErrNotFound reports that no object exists at the requested key.
+	// It aliases os.ErrNotExist so callers checking either sentinel match.
+	ErrNotFound         = os.ErrNotExist
 	ErrTooLarge         = errors.New("artifact content exceeds configured limit")
 	ErrInvalidObjectKey = errors.New("invalid artifact object key")
 	ErrObjectConflict   = errors.New("object key already contains different content")
@@ -70,7 +73,15 @@ func DeleteDetachedWithTimeout(parent context.Context, store ObjectStore, key st
 	if parent == nil {
 		parent = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), timeout)
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if deadline, ok := parent.Deadline(); ok && parent.Err() == nil && time.Until(deadline) < timeout {
+		ctx, cancel = context.WithDeadline(context.WithoutCancel(parent), deadline)
+	} else {
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(parent), timeout)
+	}
 	defer cancel()
 	return store.Delete(ctx, key)
 }
@@ -388,13 +399,15 @@ func (s *LocalStore) Delete(ctx context.Context, key string) error {
 
 func (s *LocalStore) objectPath(key string) (string, error) {
 	// A caller-provided key must not be treated as an arbitrary relative path; the fixed format and single basename together prevent directory escape.
-	if err := validateObjectKey(key); err != nil {
+	if err := ValidateObjectKey(key); err != nil {
 		return "", err
 	}
 	return filepath.Join(s.root, key), nil
 }
 
-func validateObjectKey(key string) error {
+// ValidateObjectKey reports whether key matches TeamHub's canonical immutable
+// artifact object key grammar (`object_<32 lowercase hex>`).
+func ValidateObjectKey(key string) error {
 	if !objectKeyPattern.MatchString(key) || filepath.Base(key) != key {
 		return ErrInvalidObjectKey
 	}

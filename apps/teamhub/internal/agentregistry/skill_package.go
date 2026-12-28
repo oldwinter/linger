@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"sort"
 	"time"
@@ -36,6 +37,9 @@ func (s *Service) deleteSkillPackageObjects(ctx context.Context, files []storedS
 }
 
 func (s *Service) readSkillPackageObject(ctx context.Context, objectKey string, size int64, expectedHash []byte) ([]byte, error) {
+	if s == nil || s.artifacts == nil {
+		return nil, errors.New("artifact object store is required")
+	}
 	// Database metadata defines the immutable content; reads verify the length and hash again and reject corrupted or replaced storage objects.
 	object, err := s.artifacts.Open(ctx, objectKey)
 	if err != nil {
@@ -48,7 +52,7 @@ func (s *Service) readSkillPackageObject(ctx context.Context, objectKey string, 
 	}
 	digest := sha256.Sum256(content)
 	if int64(len(content)) != size || !bytes.Equal(digest[:], expectedHash) {
-		return nil, errors.New("stored Skill Package file failed its immutable metadata check")
+		return nil, fmt.Errorf("%w: stored Skill Package file failed its immutable metadata check", artifactstore.ErrContentMismatch)
 	}
 	return content, nil
 }

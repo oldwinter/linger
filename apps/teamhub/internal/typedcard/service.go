@@ -125,7 +125,15 @@ func (s *Service) runDecisionCleanup(ctx context.Context, kind, decisionID, stat
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), decisionCleanupTimeout)
+	var (
+		cleanupCtx context.Context
+		cancel     context.CancelFunc
+	)
+	if deadline, ok := ctx.Deadline(); ok && ctx.Err() == nil && time.Until(deadline) < decisionCleanupTimeout {
+		cleanupCtx, cancel = context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	} else {
+		cleanupCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), decisionCleanupTimeout)
+	}
 	defer cancel()
 	hook(cleanupCtx, decisionID, status, request)
 }
