@@ -11,10 +11,14 @@ import {
   isOpsCanvasFallbackError,
   opsCanvasSnapshotQueryKey,
 } from "./ops-canvas-queries";
-import { patchZoneMemberConfirmedInSnapshot } from "./ops-canvas-sync-store";
+import {
+  getOpsCanvasTenantSyncStore,
+  patchZoneMemberConfirmedInSnapshot,
+} from "./ops-canvas-sync-store";
 import type {
   CreateOpsCanvasProjectZoneRequest,
   DeleteOpsCanvasProjectZoneResponse,
+  OpsCanvasGroupGeometry,
   OpsCanvasMobileOutlineResponse,
   OpsCanvasMountedContextResponse,
   OpsCanvasProjectZone,
@@ -123,20 +127,43 @@ function restoreRemovedZoneInSnapshot(
   snapshot: OpsCanvasSnapshotResponse,
   removedZone: OpsCanvasProjectZone,
   removedIndex: number,
+  removedFrame?: OpsCanvasGroupGeometry,
 ): OpsCanvasSnapshotResponse {
   if (!snapshot || typeof snapshot !== "object") return snapshot;
   const existing = safeActiveZones(snapshot.zones);
-  if (existing.some((item) => item.zoneId === removedZone.zoneId)) {
-    return snapshot;
+  const nextZones = existing.some((item) => item.zoneId === removedZone.zoneId)
+    ? existing
+    : (() => {
+        const insertAt = Math.max(0, Math.min(removedIndex, existing.length));
+        return [
+          ...existing.slice(0, insertAt),
+          removedZone,
+          ...existing.slice(insertAt),
+        ];
+      })();
+
+  // F11: Restore the zone's confirmed layout frame alongside the zone if missing
+  // from current.layout.groups, without reverting unrelated node/group layout edits.
+  let nextLayout = snapshot.layout;
+  if (
+    removedFrame &&
+    snapshot.layout &&
+    Array.isArray(snapshot.layout.groups)
+  ) {
+    const hasFrame = snapshot.layout.groups.some(
+      (g) => g && g.id === removedFrame.id,
+    );
+    if (!hasFrame) {
+      nextLayout = {
+        ...snapshot.layout,
+        groups: [...snapshot.layout.groups, removedFrame],
+      };
+    }
   }
-  const insertAt = Math.max(0, Math.min(removedIndex, existing.length));
-  const nextZones = [
-    ...existing.slice(0, insertAt),
-    removedZone,
-    ...existing.slice(insertAt),
-  ];
+
   return {
     ...snapshot,
+    layout: nextLayout,
     zones: nextZones,
   };
 }
@@ -532,12 +559,19 @@ export interface UpdateProjectZoneVariables {
 }
 
 interface UpdateZoneMutationContext {
-  readonly previousColor: string | undefined;
-  readonly previousTitle: string | undefined;
+  readonly mutatedColor?: {
+    readonly optimistic: string;
+    readonly previous: string | undefined;
+  };
+  readonly mutatedTitle?: {
+    readonly optimistic: string;
+    readonly previous: string;
+  };
   readonly targetTenantId: string;
 }
 
 interface RemoveZoneMutationContext {
+  readonly removedFrame: OpsCanvasGroupGeometry | undefined;
   readonly removedIndex: number;
   readonly removedZone: OpsCanvasProjectZone | undefined;
   readonly targetTenantId: string;
@@ -579,9 +613,10 @@ export function useUpdateOpsCanvasZone(defaultTenantId: string) {
       );
     },
     onError: (_error, variables, context) => {
-      // R4-11: Roll back ONLY the optimistically mutated zone fields against
-      // the current live snapshot so acknowledged layout PUTs are never wiped.
-      if (!context || context.previousTitle === undefined) return;
+      // R4-11 & F12: Roll back ONLY fields that THIS PATCH optimistically
+      // mutated AND that still carry our optimistic value (never clobbering
+      // unowned fields like `color` or newer SSE `title`!).
+      if (!context || (!context.mutatedTitle && !context.mutatedColor)) return;
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(context.targetTenantId),
         (current) => {
@@ -589,10 +624,28 @@ export function useUpdateOpsCanvasZone(defaultTenantId: string) {
           const existing = safeActiveZones(current.zones);
           const match = existing.find((z) => z.zoneId === variables.zoneId);
           if (!match) return current;
+          let changed = false;
+          let nextTitle = match.title;
+          let nextColor = match.color;
+          if (
+            context.mutatedTitle &&
+            match.title === context.mutatedTitle.optimistic
+          ) {
+            nextTitle = context.mutatedTitle.previous;
+            changed = true;
+          }
+          if (
+            context.mutatedColor &&
+            match.color === context.mutatedColor.optimistic
+          ) {
+            nextColor = context.mutatedColor.previous;
+            changed = true;
+          }
+          if (!changed) return current;
           return upsertZoneInSnapshot(current, {
             ...match,
-            color: context.previousColor ?? match.color,
-            title: context.previousTitle ?? match.title,
+            color: nextColor,
+            title: nextTitle,
           });
         },
       );
@@ -602,25 +655,43 @@ export function useUpdateOpsCanvasZone(defaultTenantId: string) {
       const key = opsCanvasSnapshotQueryKey(targetTenantId);
       const previousSnapshot =
         queryClient.getQueryData<OpsCanvasSnapshotResponse>(key);
-      let previousTitle: string | undefined;
-      let previousColor: string | undefined;
-      if (previousSnapshot && typeof variables.body.title === "string") {
+      let mutatedTitle:
+        | { readonly optimistic: string; readonly previous: string }
+        | undefined;
+      let mutatedColor:
+        | { readonly optimistic: string; readonly previous: string | undefined }
+        | undefined;
+      if (
+        previousSnapshot &&
+        (typeof variables.body.title === "string" ||
+          typeof variables.body.color === "string")
+      ) {
         const currentZones = safeActiveZones(previousSnapshot.zones);
         const match = currentZones.find((z) => z.zoneId === variables.zoneId);
         if (match) {
-          previousTitle = match.title;
-          previousColor = match.color;
+          if (typeof variables.body.title === "string") {
+            mutatedTitle = {
+              optimistic: variables.body.title,
+              previous: match.title,
+            };
+          }
+          if (typeof variables.body.color === "string") {
+            mutatedColor = {
+              optimistic: variables.body.color,
+              previous: match.color,
+            };
+          }
           queryClient.setQueryData<OpsCanvasSnapshotResponse>(
             key,
             upsertZoneInSnapshot(previousSnapshot, {
               ...match,
-              color: variables.body.color ?? match.color,
-              title: variables.body.title,
+              color: mutatedColor ? mutatedColor.optimistic : match.color,
+              title: mutatedTitle ? mutatedTitle.optimistic : match.title,
             }),
           );
         }
       }
-      return { previousColor, previousTitle, targetTenantId };
+      return { mutatedColor, mutatedTitle, targetTenantId };
     },
     onSettled: (_data, _error, variables) => {
       const targetTenantId = variables.tenantId || defaultTenantId;
@@ -675,15 +746,27 @@ export function useDeleteOpsCanvasZone(defaultTenantId: string) {
         ),
       );
     },
-    onError: (_error, _variables, context) => {
-      // R4-11: Re-insert ONLY the deleted zone onto the current live snapshot.
+    onError: (_error, variables, context) => {
+      const targetTenantId =
+        context?.targetTenantId ?? variables.tenantId ?? defaultTenantId;
+      getOpsCanvasTenantSyncStore(
+        queryClient,
+        targetTenantId,
+      ).releaseZoneFrameDuringLifecycle(variables.zoneId);
+      // R4-11 & F11: Re-insert ONLY the deleted zone and its confirmed frame
+      // onto the current live snapshot without reverting unrelated layout PUTs.
       if (!context?.removedZone) return;
-      const { removedIndex, removedZone, targetTenantId } = context;
+      const { removedFrame, removedIndex, removedZone } = context;
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
           current
-            ? restoreRemovedZoneInSnapshot(current, removedZone, removedIndex)
+            ? restoreRemovedZoneInSnapshot(
+                current,
+                removedZone,
+                removedIndex,
+                removedFrame,
+              )
             : current,
       );
     },
@@ -694,24 +777,43 @@ export function useDeleteOpsCanvasZone(defaultTenantId: string) {
         queryClient.getQueryData<OpsCanvasSnapshotResponse>(key);
       let removedZone: OpsCanvasProjectZone | undefined;
       let removedIndex = -1;
+      let removedFrame: OpsCanvasGroupGeometry | undefined;
       if (previousSnapshot) {
         const existing = safeActiveZones(previousSnapshot.zones);
         removedIndex = existing.findIndex((z) => z.zoneId === variables.zoneId);
         if (removedIndex >= 0) {
           removedZone = existing[removedIndex];
         }
+        if (Array.isArray(previousSnapshot.layout?.groups)) {
+          removedFrame = previousSnapshot.layout.groups.find(
+            (g) => g && g.id === variables.zoneId,
+          );
+          if (removedFrame) {
+            getOpsCanvasTenantSyncStore(
+              queryClient,
+              targetTenantId,
+            ).holdZoneFrameDuringLifecycle(variables.zoneId, removedFrame);
+          }
+        }
         queryClient.setQueryData<OpsCanvasSnapshotResponse>(
           key,
           removeZoneFromSnapshot(previousSnapshot, variables.zoneId),
         );
       }
-      return { removedIndex, removedZone, targetTenantId };
+      return { removedFrame, removedIndex, removedZone, targetTenantId };
     },
     onSettled: (_data, _error, variables) => {
       const targetTenantId = variables.tenantId || defaultTenantId;
       invalidateZoneReadCaches(queryClient, targetTenantId, {
         includeContext: true,
       });
+    },
+    onSuccess: (_data, variables) => {
+      const targetTenantId = variables.tenantId || defaultTenantId;
+      getOpsCanvasTenantSyncStore(
+        queryClient,
+        targetTenantId,
+      ).releaseZoneFrameDuringLifecycle(variables.zoneId);
     },
   });
 }
@@ -1048,15 +1150,27 @@ export function useArchiveOpsCanvasZone(defaultTenantId: string) {
         ),
       );
     },
-    onError: (_error, _variables, context) => {
-      // R4-11: Re-insert ONLY the archived zone onto the current live snapshot.
+    onError: (_error, variables, context) => {
+      const targetTenantId =
+        context?.targetTenantId ?? variables.tenantId ?? defaultTenantId;
+      getOpsCanvasTenantSyncStore(
+        queryClient,
+        targetTenantId,
+      ).releaseZoneFrameDuringLifecycle(variables.zoneId);
+      // R4-11 & F11: Re-insert ONLY the archived zone and its confirmed frame
+      // onto the current live snapshot without reverting unrelated layout PUTs.
       if (!context?.removedZone) return;
-      const { removedIndex, removedZone, targetTenantId } = context;
+      const { removedFrame, removedIndex, removedZone } = context;
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
           current
-            ? restoreRemovedZoneInSnapshot(current, removedZone, removedIndex)
+            ? restoreRemovedZoneInSnapshot(
+                current,
+                removedZone,
+                removedIndex,
+                removedFrame,
+              )
             : current,
       );
     },
@@ -1067,24 +1181,43 @@ export function useArchiveOpsCanvasZone(defaultTenantId: string) {
         queryClient.getQueryData<OpsCanvasSnapshotResponse>(key);
       let removedZone: OpsCanvasProjectZone | undefined;
       let removedIndex = -1;
+      let removedFrame: OpsCanvasGroupGeometry | undefined;
       if (previousSnapshot) {
         const existing = safeActiveZones(previousSnapshot.zones);
         removedIndex = existing.findIndex((z) => z.zoneId === variables.zoneId);
         if (removedIndex >= 0) {
           removedZone = existing[removedIndex];
         }
+        if (Array.isArray(previousSnapshot.layout?.groups)) {
+          removedFrame = previousSnapshot.layout.groups.find(
+            (g) => g && g.id === variables.zoneId,
+          );
+          if (removedFrame) {
+            getOpsCanvasTenantSyncStore(
+              queryClient,
+              targetTenantId,
+            ).holdZoneFrameDuringLifecycle(variables.zoneId, removedFrame);
+          }
+        }
         queryClient.setQueryData<OpsCanvasSnapshotResponse>(
           key,
           removeZoneFromSnapshot(previousSnapshot, variables.zoneId),
         );
       }
-      return { removedIndex, removedZone, targetTenantId };
+      return { removedFrame, removedIndex, removedZone, targetTenantId };
     },
     onSettled: (_data, _error, variables) => {
       const targetTenantId = variables.tenantId || defaultTenantId;
       invalidateZoneReadCaches(queryClient, targetTenantId, {
         includeContext: true,
       });
+    },
+    onSuccess: (_data, variables) => {
+      const targetTenantId = variables.tenantId || defaultTenantId;
+      getOpsCanvasTenantSyncStore(
+        queryClient,
+        targetTenantId,
+      ).releaseZoneFrameDuringLifecycle(variables.zoneId);
     },
   });
 }

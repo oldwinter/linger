@@ -179,10 +179,24 @@ export function clampViewportForApi(
 }
 
 /**
- * R4-19: True when `remote` (e.g. a PUT ACK or SSE echo rounded to 4 decimals
- * by `clampViewportForApi`) is the serialized equivalent of a higher-precision
- * local viewport, so local zoom precision can be preserved with 0px anchor drift.
+ * R4-19 & F14: True ONLY when `incoming` matches the exact 4-decimal serialized
+ * form of a local viewport that we actually sent in a PUT, so distinct remote
+ * higher-precision viewports (e.g. `0.253955` vs serialized `0.254`) are NEVER
+ * suppressed.
  */
+export function isExactSerializedViewportEcho(
+  localSent: OpsCanvasViewport | null | undefined,
+  incoming: OpsCanvasViewport | null | undefined,
+): boolean {
+  if (!localSent || !incoming) return false;
+  const serialized = clampViewportForApi(localSent);
+  return (
+    Math.abs(serialized.x - incoming.x) < 1e-6 &&
+    Math.abs(serialized.y - incoming.y) < 1e-6 &&
+    Math.abs(serialized.zoom - incoming.zoom) < 1e-9
+  );
+}
+
 export function isSerializedViewportEquivalent(
   local: OpsCanvasViewport | null | undefined,
   remote: OpsCanvasViewport | null | undefined,

@@ -200,6 +200,7 @@ export interface OpsCanvasHandoffOverlayRenderContext {
   readonly geometries: ReadonlyMap<string, OpsCanvasNodeGeometry>;
   readonly groups: readonly OpsCanvasGroupGeometry[];
   readonly measuredHeights: ReadonlyMap<string, number>;
+  readonly stageBounds: OpsCanvasWorldRect;
   readonly visibleBounds: OpsCanvasWorldRect;
   readonly spotlightNodeId: string | null;
   readonly viewport: OpsCanvasViewport;
@@ -220,7 +221,10 @@ export interface OpsCanvasStageProps {
   readonly viewport: OpsCanvasViewport;
   readonly viewportFlightToken?: number;
   readonly viewportFlushRef?: MutableRefObject<
-    | ((options?: { readonly wheelOnly?: boolean }) => OpsCanvasViewport | null)
+    | ((options?: {
+        readonly wheelOnly?: boolean;
+        readonly cancelFlightSilently?: boolean;
+      }) => OpsCanvasViewport | null)
     | null
   >;
   readonly selectedNodeId: string | null;
@@ -635,6 +639,11 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
   ]);
 
   const activeCullViewport = liveCullViewport ?? viewport;
+
+  const stageBounds = useMemo(
+    () => computeVisibleWorldBounds(activeCullViewport, stageSize, 0),
+    [activeCullViewport, stageSize],
+  );
 
   const visibleBounds = useMemo(
     () =>
@@ -2103,6 +2112,7 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
           measuredHeights,
           simple,
           spotlightNodeId,
+          stageBounds,
           viewport: activeCullViewport,
           visibleBounds,
         })}

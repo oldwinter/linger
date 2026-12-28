@@ -5,8 +5,9 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
-import type { ComponentProps } from "react";
+import { StrictMode, type ComponentProps } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -2734,7 +2735,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       });
     });
 
-    // [P2-08] Hydrating 0.254032 + ArrowDown pan preserves full float precision (never truncating to 0.25!)
+    // [P2-08 & F17] Hydrating 0.254032 + ArrowDown pan + rounded 0.254 PUT ACK preserves full 0.254032 in DOM!
     act(() => {
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(tenantId),
@@ -2758,6 +2759,23 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       expect(world.style.transform).toContain("-64px");
       expect(world.style.transform).toContain("scale(0.254032)");
     });
+    // Trigger a layout PUT while at 0.254032 and resolve with 4-decimal rounded 0.254 ->
+    // DOM transform MUST stay at scale(0.254032) with 0px drift!
+    const putsBeforeFloatAck = putBodies.length;
+    fireEvent.keyDown(screen.getByTestId("ops-canvas-group-resize-grp_plain"), {
+      key: "ArrowRight",
+    });
+    await waitFor(() => expect(putBodies.length).toBe(putsBeforeFloatAck + 1));
+    expect(putBodies[putBodies.length - 1]!.viewport?.zoom).toBe(0.254);
+    act(() => {
+      putResolvers[putResolvers.length - 1]!({
+        ...putBodies[putBodies.length - 1]!,
+        updatedAt: "2026-12-28T10:30:03.5Z",
+      });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(world.style.transform).toContain("-64px");
+    expect(world.style.transform).toContain("scale(0.254032)");
 
     // [P3-01] Ctrl-modified zero-detail click on resize handle is ignored (0 PUTs)
     const plainHandle = screen.getByTestId("ops-canvas-group-resize-grp_plain");
@@ -3201,5 +3219,464 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     // Next assistive activation (detail === 0) MUST select compactTask cleanly!
     fireEvent.click(compactTaskBtn, { detail: 0 });
     expect(compactTask.className).toContain("border-app-ink/60");
+  });
+
+  it("[F04, F08, F10, F11, F12, F13, F15, F16] closes StrictMode store splitting, speculative zone PUT leaks, repeated overlap ordinary-group drops, delete/archive frame preservation, field-scoped rename rollback, active-flight Auto-arrange, dense 320x164 pill escape, and visible-stage pill preference", async () => {
+    // [F15] Dense 320x164 grid (-3..3 x -3..4) with vacant cell (320, 492) -> 0-overlap placement!
+    const denseGridObstacles: Array<{
+      readonly left: number;
+      readonly right: number;
+      readonly top: number;
+      readonly bottom: number;
+    }> = [];
+    for (let gx = -3; gx <= 3; gx += 1) {
+      for (let gy = -3; gy <= 4; gy += 1) {
+        const x = gx * 320;
+        const y = gy * 164;
+        if (x === 320 && y === 492) continue;
+        denseGridObstacles.push({
+          bottom: y + 144,
+          left: x,
+          right: x + 300,
+          top: y,
+        });
+      }
+    }
+    const denseCurve = {
+      d: "M 150 144 C 150 150, 150 158, 150 164",
+      fromX: 150,
+      fromY: 144,
+      maxX: 150,
+      maxY: 164,
+      midX: 150,
+      midY: 154,
+      minX: 150,
+      minY: 144,
+      p1x: 150,
+      p1y: 150,
+      p2x: 150,
+      p2y: 158,
+      toX: 150,
+      toY: 164,
+      wireId: "hw_dense",
+    };
+    const densePos = findClearWirePillPosition(
+      denseCurve,
+      denseGridObstacles,
+      78,
+      16,
+    );
+    for (const rect of denseGridObstacles) {
+      const overlaps =
+        densePos.x - 78 < rect.right &&
+        densePos.x + 78 > rect.left &&
+        densePos.y - 16 < rect.bottom &&
+        densePos.y + 16 > rect.top;
+      expect(overlaps).toBe(false);
+    }
+
+    // [F16] Cards at (0,0) & (0,164) with viewport (0,0,1) stage [0..1200, 0..800] ->
+    // MUST pick visible (150, 333) strictly inside stageBounds (NOT clipped (150, -25))!
+    const topEdgeObstacles = [
+      { bottom: 144, left: 0, right: 300, top: 0 },
+      { bottom: 308, left: 0, right: 300, top: 164 },
+    ];
+    const stageBounds = { maxX: 1200, maxY: 800, minX: 0, minY: 0 };
+    const visiblePos = findClearWirePillPosition(
+      denseCurve,
+      topEdgeObstacles,
+      78,
+      16,
+      stageBounds,
+    );
+    expect(visiblePos.y - 16).toBeGreaterThanOrEqual(stageBounds.minY);
+    expect(visiblePos.y + 16).toBeLessThanOrEqual(stageBounds.maxY);
+    expect(visiblePos.x - 78).toBeGreaterThanOrEqual(stageBounds.minX);
+    expect(visiblePos.x + 78).toBeLessThanOrEqual(stageBounds.maxX);
+    for (const rect of topEdgeObstacles) {
+      const overlaps =
+        visiblePos.x - 78 < rect.right &&
+        visiblePos.x + 78 > rect.left &&
+        visiblePos.y - 16 < rect.bottom &&
+        visiblePos.y + 16 > rect.top;
+      expect(overlaps).toBe(false);
+    }
+
+    // [F04, F08, F10, F11, F12, F13] Real React 19 <StrictMode> warm-cache mount!
+    const tenantId = "tenant-r6-strict";
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const base = makePerfSnapshot();
+    // Pre-warm cache before mounting under <StrictMode> (reproduces exact F04 condition!)
+    queryClient.setQueryData(opsCanvasSnapshotQueryKey(tenantId), base);
+
+    const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+    const putResolvers: Array<
+      (l: OpsCanvasSnapshotResponse["layout"]) => void
+    > = [];
+    const postHandlers: Array<{
+      resolve: (v: unknown) => void;
+      reject: (e: Error) => void;
+    }> = [];
+    let archiveZoneReject!: (err: Error) => void;
+    let patchZoneReject!: (err: Error) => void;
+    const getResolvers: Array<(snap: OpsCanvasSnapshotResponse) => void> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () =>
+        new Promise((resolve) => {
+          getResolvers.push(resolve);
+        }),
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const layout = body as OpsCanvasSnapshotResponse["layout"];
+        putBodies.push(layout);
+        return new Promise((resolve) => {
+          putResolvers.push(resolve);
+        });
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members",
+      () =>
+        new Promise((resolve, reject) => {
+          postHandlers.push({ reject, resolve });
+        }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/archive",
+      () =>
+        new Promise((_resolve, reject) => {
+          archiveZoneReject = reject;
+        }),
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}",
+      () =>
+        new Promise((_resolve, reject) => {
+          patchZoneReject = reject;
+        }),
+    );
+
+    const renderStrict = () =>
+      render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <InterfaceContext.Provider
+                value={
+                  { simple: true } as unknown as NonNullable<
+                    React.ContextType<typeof InterfaceContext>
+                  >
+                }
+              >
+                <MemoryRouter initialEntries={[`/t/${tenantId}/studio#canvas`]}>
+                  <Routes>
+                    <Route
+                      element={
+                        <OpsCanvasView
+                          StudioApprovalDrawer={StubApprovalDrawer}
+                        />
+                      }
+                      path="/t/:tenantId/studio"
+                    />
+                  </Routes>
+                </MemoryRouter>
+              </InterfaceContext.Provider>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+    renderStrict();
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+      bottom: 800,
+      height: 800,
+      left: 0,
+      right: 1200,
+      toJSON: () => ({}),
+      top: 0,
+      width: 1200,
+      x: 0,
+      y: 0,
+    });
+
+    // [F04] Delayed GET started before PUT under StrictMode warm-cache mount MUST NOT overwrite 900 with 800!
+    void queryClient.invalidateQueries({
+      exact: true,
+      queryKey: opsCanvasSnapshotQueryKey(tenantId),
+    });
+    await waitFor(() => expect(getResolvers.length).toBeGreaterThanOrEqual(1));
+    const prePutGetResolver = getResolvers[0]!;
+    const task1 = screen.getByTestId("ops-canvas-node-task:t1");
+    fireEvent.pointerDown(task1, {
+      button: 0,
+      clientX: 840,
+      clientY: 100,
+      pointerId: 301,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 940,
+      clientY: 100,
+      pointerId: 301,
+    });
+    fireEvent.pointerUp(stage, { clientX: 940, clientY: 100, pointerId: 301 });
+    await waitFor(() => expect(putBodies.length).toBe(1));
+    expect(putBodies[0]!.nodes["task:t1"]?.x).toBe(900);
+    act(() => {
+      putResolvers[0]!({ ...putBodies[0]!, updatedAt: "2026-12-28T12:00:01Z" });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    act(() => {
+      prePutGetResolver(base);
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+      )?.layout.nodes["task:t1"]?.x,
+    ).toBe(900);
+    // Resolve any follow-up post-PUT resync GET with the committed 900 state
+    for (let i = 1; i < getResolvers.length; i += 1) {
+      act(() => {
+        getResolvers[i]!({
+          ...base,
+          layout: {
+            ...base.layout,
+            nodes: {
+              ...base.layout.nodes,
+              "task:t1": { ...base.layout.nodes["task:t1"]!, x: 900 },
+            },
+          },
+        });
+      });
+    }
+
+    // [F08] Drop room:r2 into Alpha (POST held) then drag Alpha +100px ->
+    // PUT MUST NOT include speculative room:r2 in Alpha's persisted nodeIds!
+    const room2 = screen.getByTestId("ops-canvas-node-room:r2");
+    fireEvent.pointerDown(room2, {
+      button: 0,
+      clientX: 120,
+      clientY: 340,
+      pointerId: 302,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 120,
+      clientY: 240,
+      pointerId: 302,
+    });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 240, pointerId: 302 });
+    await waitFor(() => expect(postHandlers.length).toBe(1));
+
+    const alphaHeader = screen
+      .getByTestId("ops-canvas-zone-pzone_alpha")
+      .querySelector("header")!;
+    const putsBeforeZoneDrag = putBodies.length;
+    fireEvent.pointerDown(alphaHeader, {
+      button: 0,
+      clientX: 120,
+      clientY: 60,
+      pointerId: 303,
+    });
+    fireEvent.pointerMove(stage, { clientX: 220, clientY: 60, pointerId: 303 });
+    fireEvent.pointerUp(stage, { clientX: 220, clientY: 60, pointerId: 303 });
+    await waitFor(() => expect(putBodies.length).toBe(putsBeforeZoneDrag + 1));
+    expect(
+      putBodies[putBodies.length - 1]!.groups.find(
+        (g) => g.id === "pzone_alpha",
+      )?.nodeIds,
+    ).not.toContain("room:r2");
+    act(() => {
+      putResolvers[putResolvers.length - 1]!({
+        ...putBodies[putBodies.length - 1]!,
+        updatedAt: "2026-12-28T12:00:02Z",
+      });
+      postHandlers[0]!.reject(new Error("rejected"));
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // [F10] Repeated drops 320 -> 220 -> 200 inside overlapping Alpha + grp_plain while POST held ->
+    // accepting POST MUST save Y=200 WITH room:r2 in grp_plain.nodeIds!
+    fireEvent.pointerDown(room2, {
+      button: 0,
+      clientX: 120,
+      clientY: 340,
+      pointerId: 304,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 120,
+      clientY: 240,
+      pointerId: 304,
+    });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 240, pointerId: 304 });
+    await waitFor(() => expect(postHandlers.length).toBe(2));
+
+    fireEvent.pointerDown(room2, {
+      button: 0,
+      clientX: 120,
+      clientY: 240,
+      pointerId: 305,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 120,
+      clientY: 220,
+      pointerId: 305,
+    });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 220, pointerId: 305 });
+    const putsBeforeF10Resolve = putBodies.length;
+    act(() => {
+      postHandlers[1]!.resolve({
+        mountedRefCount: 1,
+        revokedRefCount: 0,
+        zone: { ...base.zones![0]!, memberRoomIds: ["r1", "r2"] },
+      });
+    });
+    await waitFor(() =>
+      expect(putBodies.length).toBe(putsBeforeF10Resolve + 1),
+    );
+    const f10Put = putBodies[putBodies.length - 1]!;
+    expect(f10Put.nodes["room:r2"]?.y).toBe(200);
+    expect(f10Put.groups.find((g) => g.id === "grp_plain")?.nodeIds).toContain(
+      "room:r2",
+    );
+    act(() => {
+      putResolvers[putResolvers.length - 1]!({
+        ...f10Put,
+        updatedAt: "2026-12-28T12:00:03Z",
+      });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // [F12] Title-only zone rename PATCH held -> SSE updates title="newer" & color="#FF0000" ->
+    // reject PATCH MUST preserve BOTH title="newer" AND color="#FF0000"!
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-rename-pzone_alpha"));
+    const renameInput = screen.getByDisplayValue("Alpha Zone");
+    fireEvent.change(renameInput, { target: { value: "Alpha Optimistic" } });
+    fireEvent.keyDown(renameInput, { key: "Enter" });
+    await waitFor(() => expect(patchZoneReject).toBeDefined());
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (curr) =>
+          curr
+            ? {
+                ...curr,
+                zones: (curr.zones ?? []).map((z) =>
+                  z.zoneId === "pzone_alpha"
+                    ? { ...z, color: "#FF0000", title: "newer" }
+                    : z,
+                ),
+              }
+            : curr,
+      );
+    });
+    act(() => {
+      patchZoneReject(new Error("rename failed"));
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const afterF12Alpha = queryClient
+      .getQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+      )
+      ?.zones?.find((z) => z.zoneId === "pzone_alpha");
+    expect(afterF12Alpha?.title).toBe("newer");
+    expect(afterF12Alpha?.color).toBe("#FF0000");
+
+    // [F11] Saved Alpha frame (X=140 from earlier drag) + held optimistic archive + acked task move +
+    // reject archive -> restores Alpha WITH saved X=140 frame (NOT synthesized X=16) while task stays moved!
+    const alphaSavedXBeforeArchive = queryClient
+      .getQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+      )
+      ?.layout.groups.find((g) => g.id === "pzone_alpha")?.x;
+    expect(alphaSavedXBeforeArchive).toBe(140);
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-settings-pzone_alpha"));
+    await screen.findByTestId("ops-canvas-zone-inspector");
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-inspector-archive"));
+    const confirmArchiveBtn = within(
+      await screen.findByRole("dialog"),
+    ).getByRole("button", {
+      name: "Archive zone",
+    });
+    fireEvent.click(confirmArchiveBtn);
+    await waitFor(() => expect(archiveZoneReject).toBeDefined());
+    // Move unrelated task while archive is in flight & ACK it
+    const putsDuringArchive = putBodies.length;
+    fireEvent.pointerDown(task1, {
+      button: 0,
+      clientX: 940,
+      clientY: 100,
+      pointerId: 306,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 980,
+      clientY: 100,
+      pointerId: 306,
+    });
+    fireEvent.pointerUp(stage, {
+      clientX: 980,
+      clientY: 100,
+      pointerId: 306,
+    });
+    await waitFor(() => expect(putBodies.length).toBe(putsDuringArchive + 1));
+    // Saved Alpha frame MUST stay in the layout PUT payload until archive confirms!
+    expect(
+      putBodies[putBodies.length - 1]!.groups.find(
+        (g) => g.id === "pzone_alpha",
+      )?.x,
+    ).toBe(140);
+    act(() => {
+      putResolvers[putResolvers.length - 1]!({
+        ...putBodies[putBodies.length - 1]!,
+        updatedAt: "2026-12-28T12:00:04Z",
+      });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    act(() => {
+      archiveZoneReject(new Error("archive failed"));
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const afterF11Cache = queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+      opsCanvasSnapshotQueryKey(tenantId),
+    );
+    expect(afterF11Cache?.zones?.some((z) => z.zoneId === "pzone_alpha")).toBe(
+      true,
+    );
+    expect(
+      afterF11Cache?.layout.groups.find((g) => g.id === "pzone_alpha")?.x,
+    ).toBe(140);
+    expect(afterF11Cache?.layout.nodes["task:t1"]?.x).toBe(940);
+    const closeInspectorBtn = screen.queryByTestId(
+      "ops-canvas-zone-inspector-close",
+    );
+    if (closeInspectorBtn) fireEvent.click(closeInspectorBtn);
+
+    // [F13] Click Zoom In (starts active camera flight) -> immediately click Auto-arrange before next frame ->
+    // MUST persist the computed fit viewport (NOT old (40, 40, 1))!
+    const putsBeforeF13 = putBodies.length;
+    fireEvent.click(screen.getByTestId("ops-canvas-zoom-in"));
+    fireEvent.click(screen.getByTestId("ops-canvas-auto-arrange"));
+    await waitFor(() => expect(putBodies.length).toBe(putsBeforeF13 + 1));
+    const f13Vp = putBodies[putBodies.length - 1]!.viewport!;
+    expect(f13Vp.zoom).not.toBe(1);
+    expect(f13Vp.zoom).toBeLessThan(1.05);
+    act(() => {
+      putResolvers[putResolvers.length - 1]!({
+        ...putBodies[putBodies.length - 1]!,
+        updatedAt: "2026-12-28T12:00:05Z",
+      });
+    });
   });
 });

@@ -684,15 +684,14 @@ function computePillOverlapArea(
 /**
  * Picks a collision-free point along a cubic handoff curve so wire pills
  * (especially actionable approval pills) avoid overlapping cards, live resize
- * handles, and previously placed pills (P2-11, R4-20).
+ * handles, and previously placed pills while staying inside visible stage bounds
+ * whenever possible (P2-11, R4-20, F15, F16).
  *
- * Search order:
- * 1. On-curve points at candidate parameters `t`
- * 2. Small off-curve normal offsets
- * 3. Obstacle-derived clearance offsets computed from actual blocking obstacle
- *    extents along both the curve normal and cardinal axes (with cluster expansion),
- *    sorted by distance from the curve midpoint so dense vertical (`300x144`, 20px gap)
- *    and tall horizontal (`240px`) pairs always find the nearest zero-collision position.
+ * Ranking priority:
+ * 1. Zero overlap AND full pill rect strictly inside `stageBounds` (closest to midpoint)
+ * 2. Zero overlap anywhere (closest to midpoint)
+ * 3. Minimum overlap area inside `stageBounds`
+ * 4. Minimum overlap area anywhere
  */
 export function findClearWirePillPosition(
   curve: HandoffWireCurveGeometry,
@@ -704,22 +703,90 @@ export function findClearWirePillPosition(
   }[],
   pillHalfW: number,
   pillHalfH: number,
+  stageBounds?: {
+    readonly minX: number;
+    readonly maxX: number;
+    readonly minY: number;
+    readonly maxY: number;
+  } | null,
 ): { readonly x: number; readonly y: number } {
-  if (obstacleRects.length === 0) {
-    return { x: curve.midX, y: curve.midY };
-  }
   const margin = 8;
-  let bestPt: { readonly x: number; readonly y: number } = {
-    x: curve.midX,
-    y: curve.midY,
-  };
-  let bestOverlap = Infinity;
+  const padX = pillHalfW + margin + 1;
+  const padY = pillHalfH + margin + 1;
 
-  for (const t of WIRE_PILL_CANDIDATE_T) {
-    const pt =
-      t === 0.5
-        ? { x: curve.midX, y: curve.midY }
-        : evaluateCubicBezierPoint(curve, t);
+  const isInsideStage = (pt: {
+    readonly x: number;
+    readonly y: number;
+  }): boolean => {
+    if (!stageBounds) return true;
+    return (
+      pt.x - pillHalfW >= stageBounds.minX &&
+      pt.x + pillHalfW <= stageBounds.maxX &&
+      pt.y - pillHalfH >= stageBounds.minY &&
+      pt.y + pillHalfH <= stageBounds.maxY
+    );
+  };
+
+  if (obstacleRects.length === 0) {
+    const mid = { x: curve.midX, y: curve.midY };
+    if (isInsideStage(mid) || !stageBounds) {
+      return mid;
+    }
+    return {
+      x: Math.max(
+        stageBounds.minX + pillHalfW,
+        Math.min(stageBounds.maxX - pillHalfW, mid.x),
+      ),
+      y: Math.max(
+        stageBounds.minY + pillHalfH,
+        Math.min(stageBounds.maxY - pillHalfH, mid.y),
+      ),
+    };
+  }
+
+  const best: {
+    visibleClear: {
+      readonly x: number;
+      readonly y: number;
+      readonly dist2: number;
+    } | null;
+    anyClear: {
+      readonly x: number;
+      readonly y: number;
+      readonly dist2: number;
+    } | null;
+    visibleOverlap: {
+      readonly x: number;
+      readonly y: number;
+      readonly overlap: number;
+      readonly dist2: number;
+    } | null;
+    anyOverlap: {
+      readonly x: number;
+      readonly y: number;
+      readonly overlap: number;
+      readonly dist2: number;
+    };
+  } = {
+    anyClear: null,
+    anyOverlap: {
+      dist2: 0,
+      overlap: Infinity,
+      x: curve.midX,
+      y: curve.midY,
+    },
+    visibleClear: null,
+    visibleOverlap: null,
+  };
+
+  const evaluateCandidate = (pt: {
+    readonly x: number;
+    readonly y: number;
+  }): boolean => {
+    const dx = pt.x - curve.midX;
+    const dy = pt.y - curve.midY;
+    const dist2 = dx * dx + dy * dy;
+    const inside = isInsideStage(pt);
     const overlap = computePillOverlapArea(
       pt,
       obstacleRects,
@@ -727,13 +794,47 @@ export function findClearWirePillPosition(
       pillHalfH,
       margin,
     );
-    if (overlap === 0) return pt;
-    if (overlap < bestOverlap) {
-      bestOverlap = overlap;
-      bestPt = pt;
+    if (overlap === 0) {
+      if (inside) {
+        if (!best.visibleClear || dist2 < best.visibleClear.dist2) {
+          best.visibleClear = { dist2, x: pt.x, y: pt.y };
+        }
+        return true;
+      }
+      if (!best.anyClear || dist2 < best.anyClear.dist2) {
+        best.anyClear = { dist2, x: pt.x, y: pt.y };
+      }
+      return false;
     }
+    if (inside) {
+      if (
+        !best.visibleOverlap ||
+        overlap < best.visibleOverlap.overlap ||
+        (overlap === best.visibleOverlap.overlap &&
+          dist2 < best.visibleOverlap.dist2)
+      ) {
+        best.visibleOverlap = { dist2, overlap, x: pt.x, y: pt.y };
+      }
+    }
+    if (
+      overlap < best.anyOverlap.overlap ||
+      (overlap === best.anyOverlap.overlap && dist2 < best.anyOverlap.dist2)
+    ) {
+      best.anyOverlap = { dist2, overlap, x: pt.x, y: pt.y };
+    }
+    return false;
+  };
+
+  // Phase 1: On-curve candidates
+  for (const t of WIRE_PILL_CANDIDATE_T) {
+    const pt =
+      t === 0.5
+        ? { x: curve.midX, y: curve.midY }
+        : evaluateCubicBezierPoint(curve, t);
+    if (evaluateCandidate(pt)) return pt;
   }
 
+  // Phase 2: Small off-curve normal offsets
   for (const offset of WIRE_PILL_NORMAL_OFFSETS) {
     for (const t of WIRE_PILL_OFFCURVE_T) {
       const base =
@@ -745,29 +846,20 @@ export function findClearWirePillPosition(
         x: Math.round((base.x + normal.nx * offset) * 100) / 100,
         y: Math.round((base.y + normal.ny * offset) * 100) / 100,
       };
-      const overlap = computePillOverlapArea(
-        pt,
-        obstacleRects,
-        pillHalfW,
-        pillHalfH,
-        margin,
-      );
-      if (overlap === 0) return pt;
-      if (overlap < bestOverlap) {
-        bestOverlap = overlap;
-        bestPt = pt;
-      }
+      evaluateCandidate(pt);
+    }
+    if (best.visibleClear) {
+      return { x: best.visibleClear.x, y: best.visibleClear.y };
     }
   }
 
-  // R4-20: Obstacle-derived clearance search. Collect exact escape positions
-  // around blocking obstacles (along normal + cardinal axes) and expand across
-  // touching obstacle clusters so arbitrary card widths/heights always clear cleanly.
-  const padX = pillHalfW + margin + 1;
-  const padY = pillHalfH + margin + 1;
+  // Phase 3 (F15 & F16): Bounded obstacle-derived clearance + reachable gap +
+  // full cluster-perimeter search so dense multi-row/column grids always find
+  // either an interior vacant slot or a clean perimeter placement inside stageBounds.
   const derivedCandidates: Array<{
     readonly x: number;
     readonly y: number;
+    readonly inside: boolean;
     readonly dist2: number;
   }> = [];
   const seenKeys = new Set<string>();
@@ -780,7 +872,12 @@ export function findClearWirePillPosition(
     seenKeys.add(key);
     const dx = rx - curve.midX;
     const dy = ry - curve.midY;
-    derivedCandidates.push({ dist2: dx * dx + dy * dy, x: rx, y: ry });
+    derivedCandidates.push({
+      dist2: dx * dx + dy * dy,
+      inside: isInsideStage({ x: rx, y: ry }),
+      x: rx,
+      y: ry,
+    });
   };
 
   const addEscapePointsForRect = (
@@ -793,13 +890,20 @@ export function findClearWirePillPosition(
       readonly bottom: number;
     },
   ) => {
-    // Cardinal escape positions directly outside this obstacle
+    const cx = (rect.left + rect.right) / 2;
+    const cy = (rect.top + rect.bottom) / 2;
+
+    // Cardinal escapes aligned to base AND to obstacle center (reaches interior vacant cells!)
     pushCandidate(base.x, rect.top - padY);
     pushCandidate(base.x, rect.bottom + padY);
     pushCandidate(rect.left - padX, base.y);
     pushCandidate(rect.right + padX, base.y);
+    pushCandidate(cx, rect.top - padY);
+    pushCandidate(cx, rect.bottom + padY);
+    pushCandidate(rect.left - padX, cy);
+    pushCandidate(rect.right + padX, cy);
 
-    // Corner-diagonal escapes for tightly packed orthogonal grids
+    // Corner-diagonal escapes
     pushCandidate(rect.left - padX, rect.top - padY);
     pushCandidate(rect.right + padX, rect.top - padY);
     pushCandidate(rect.left - padX, rect.bottom + padY);
@@ -814,31 +918,53 @@ export function findClearWirePillPosition(
     ] as const;
     let minProj = Infinity;
     let maxProj = -Infinity;
-    for (const [cx, cy] of corners) {
-      const proj = (cx - base.x) * normal.nx + (cy - base.y) * normal.ny;
+    for (const [qx, qy] of corners) {
+      const proj = (qx - base.x) * normal.nx + (qy - base.y) * normal.ny;
       if (proj < minProj) minProj = proj;
       if (proj > maxProj) maxProj = proj;
     }
     const pillNormalHalf =
       Math.abs(normal.nx) * padX + Math.abs(normal.ny) * padY;
-    const posOffset = maxProj + pillNormalHalf;
-    const negOffset = minProj - pillNormalHalf;
     pushCandidate(
-      base.x + normal.nx * posOffset,
-      base.y + normal.ny * posOffset,
+      base.x + normal.nx * (maxProj + pillNormalHalf),
+      base.y + normal.ny * (maxProj + pillNormalHalf),
     );
     pushCandidate(
-      base.x + normal.nx * negOffset,
-      base.y + normal.ny * negOffset,
+      base.x + normal.nx * (minProj - pillNormalHalf),
+      base.y + normal.ny * (minProj - pillNormalHalf),
     );
   };
 
+  // Probe the nearest obstacles around the midpoint to catch reachable interior
+  // vacant cells (e.g. a single open slot inside a dense 7x8 grid — F15).
+  const nearestObstacles = obstacleRects
+    .map((rect) => {
+      const cx = (rect.left + rect.right) / 2;
+      const cy = (rect.top + rect.bottom) / 2;
+      const dx = cx - curve.midX;
+      const dy = cy - curve.midY;
+      return { dist2: dx * dx + dy * dy, rect };
+    })
+    .sort((a, b) => a.dist2 - b.dist2)
+    .slice(0, 36);
+
+  const midPt = { x: curve.midX, y: curve.midY };
+  const midNormal = evaluateCubicBezierNormal(curve, 0.5);
+  for (const item of nearestObstacles) {
+    const r = item.rect;
+    const cx = (r.left + r.right) / 2;
+    const cy = (r.top + r.bottom) / 2;
+    pushCandidate(cx, r.top - padY);
+    pushCandidate(cx, r.bottom + padY);
+    pushCandidate(r.left - padX, cy);
+    pushCandidate(r.right + padX, cy);
+  }
+
+  // Expand touching obstacle cluster to fixed point (bounded at 16 passes) to
+  // guarantee clean cluster-perimeter escapes even when no interior gap exists.
   for (const t of WIRE_PILL_OFFCURVE_T) {
-    const base =
-      t === 0.5
-        ? { x: curve.midX, y: curve.midY }
-        : evaluateCubicBezierPoint(curve, t);
-    const normal = evaluateCubicBezierNormal(curve, t);
+    const base = t === 0.5 ? midPt : evaluateCubicBezierPoint(curve, t);
+    const normal = t === 0.5 ? midNormal : evaluateCubicBezierNormal(curve, t);
 
     let clusterLeft = base.x - padX;
     let clusterRight = base.x + padX;
@@ -862,8 +988,7 @@ export function findClearWirePillPosition(
     }
 
     if (foundBlocking) {
-      // Expand cluster bounds by up to 2 passes to clear touching neighbor cards
-      for (let pass = 0; pass < 2; pass += 1) {
+      for (let pass = 0; pass < 16; pass += 1) {
         let expanded = false;
         const probeLeft = clusterLeft - padX * 2;
         const probeRight = clusterRight + padX * 2;
@@ -891,34 +1016,44 @@ export function findClearWirePillPosition(
             expanded = true;
           }
         }
-        addEscapePointsForRect(base, normal, {
-          bottom: clusterBottom,
-          left: clusterLeft,
-          right: clusterRight,
-          top: clusterTop,
-        });
+        if (pass < 3 || !expanded) {
+          addEscapePointsForRect(base, normal, {
+            bottom: clusterBottom,
+            left: clusterLeft,
+            right: clusterRight,
+            top: clusterTop,
+          });
+        }
         if (!expanded) break;
       }
     }
   }
 
-  derivedCandidates.sort((a, b) => a.dist2 - b.dist2);
-  for (const cand of derivedCandidates) {
-    const overlap = computePillOverlapArea(
-      cand,
-      obstacleRects,
-      pillHalfW,
-      pillHalfH,
-      margin,
-    );
-    if (overlap === 0) return { x: cand.x, y: cand.y };
-    if (overlap < bestOverlap) {
-      bestOverlap = overlap;
-      bestPt = { x: cand.x, y: cand.y };
+  // Evaluate visible candidates first (sorted by distance to midpoint), then
+  // off-stage candidates, capped at a bounded budget of 200 evaluations.
+  derivedCandidates.sort((a, b) => {
+    if (a.inside !== b.inside) return a.inside ? -1 : 1;
+    return a.dist2 - b.dist2;
+  });
+
+  const maxEvaluations = Math.min(derivedCandidates.length, 200);
+  for (let i = 0; i < maxEvaluations; i += 1) {
+    const cand = derivedCandidates[i]!;
+    if (evaluateCandidate(cand)) {
+      return { x: cand.x, y: cand.y };
+    }
+    // If we already finished all inside-stage candidates and found a clear one, stop early.
+    if (!cand.inside && best.anyClear) {
+      break;
     }
   }
 
-  return bestPt;
+  const chosenClear = best.visibleClear ?? best.anyClear;
+  if (chosenClear) {
+    return { x: chosenClear.x, y: chosenClear.y };
+  }
+  const chosenFallback = best.visibleOverlap ?? best.anyOverlap;
+  return { x: chosenFallback.x, y: chosenFallback.y };
 }
 
 /** Returns valid pending run entries even when a wire payload omits `pendingRuns`. */

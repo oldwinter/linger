@@ -120,6 +120,7 @@ export interface OpsCanvasHandoffWireLayerProps {
   readonly geometries: ReadonlyMap<string, OpsCanvasNodeGeometry>;
   readonly groups?: readonly OpsCanvasGroupGeometry[];
   readonly measuredHeights?: ReadonlyMap<string, number>;
+  readonly stageBounds?: OpsCanvasWorldRect;
   readonly visibleBounds?: OpsCanvasWorldRect;
   readonly spotlightNodeId?: string | null;
   readonly cardWidth: number;
@@ -407,6 +408,7 @@ export const OpsCanvasHandoffWireLayer = memo(
     readOnly,
     selectedWireId,
     spotlightNodeId = null,
+    stageBounds,
     visibleBounds,
     wires,
   }: OpsCanvasHandoffWireLayerProps) {
@@ -529,6 +531,7 @@ export const OpsCanvasHandoffWireLayer = memo(
           obstacleRects,
           pillHalfW,
           pillHalfH,
+          stageBounds,
         );
         // Reserve placed pill rect so subsequent wire pills never stack atop it
         obstacleRects.push({
@@ -556,6 +559,7 @@ export const OpsCanvasHandoffWireLayer = memo(
       nodes,
       readOnly,
       selectedWireId,
+      stageBounds,
       visibleBounds,
       wires,
     ]);

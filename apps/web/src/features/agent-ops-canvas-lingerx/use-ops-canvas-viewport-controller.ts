@@ -45,6 +45,7 @@ export interface OpsCanvasViewportController {
   readonly commitLiveViewport: () => void;
   readonly flushPendingViewportCommit: (options?: {
     readonly wheelOnly?: boolean;
+    readonly cancelFlightSilently?: boolean;
   }) => OpsCanvasViewport | null;
   readonly cancelCameraFlight: (commitInterrupted?: boolean) => void;
 }
@@ -207,15 +208,39 @@ export function useOpsCanvasViewportController({
   // Synchronously flushes any active camera flight, pending paint, or pending
   // wheel debounce so DOM transform, HUD %, and persisted layout stay aligned.
   // Returns the flushed viewport ONLY when an uncommitted local gesture was pending.
-  // When `wheelOnly` is true (e.g. rapid Zoom Out clicks or Auto-arrange), cancels
-  // any pending wheel debounce without reverting an in-progress camera flight back
-  // to its un-progressed start coordinates (R4-17).
+  // - `cancelFlightSilently`: cancels any in-flight camera glide (and wheel debounce
+  //   unless `wheelOnly` is also true) WITHOUT committing stale intermediate/start
+  //   coordinates back to React/persist (F13).
+  // - `wheelOnly`: flushes a pending wheel debounce without committing an active flight.
   const flushPendingViewportCommit = useCallback(
-    (options?: { readonly wheelOnly?: boolean }): OpsCanvasViewport | null => {
+    (options?: {
+      readonly wheelOnly?: boolean;
+      readonly cancelFlightSilently?: boolean;
+    }): OpsCanvasViewport | null => {
       const wheelOnly = Boolean(options?.wheelOnly);
+      const cancelFlightSilently = Boolean(options?.cancelFlightSilently);
       const hadFlight = flightRafRef.current !== null;
       const hadWheel = wheelDebounceRef.current !== null;
       const hadPaint = paintRafRef.current !== null;
+
+      if (cancelFlightSilently) {
+        if (hadFlight) {
+          cancelCameraFlight(false);
+        }
+        if (wheelOnly && hadWheel) {
+          cancelPaintRaf();
+          clearWheelDebounce();
+          const settled = clampViewportLive(liveViewportRef.current);
+          liveViewportRef.current = settled;
+          applyVisualViewport(settled);
+          commitNow(settled);
+          return settled;
+        }
+        cancelPaintRaf();
+        clearWheelDebounce();
+        return null;
+      }
+
       if (wheelOnly) {
         if (hadWheel) {
           cancelPaintRaf();

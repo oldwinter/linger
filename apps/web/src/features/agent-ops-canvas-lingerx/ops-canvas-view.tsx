@@ -660,7 +660,10 @@ function OpsCanvasWorkspace({
 
   const workspaceRef = useRef<HTMLElement>(null);
   const stageViewportFlushRef = useRef<
-    | ((options?: { readonly wheelOnly?: boolean }) => OpsCanvasViewport | null)
+    | ((options?: {
+        readonly wheelOnly?: boolean;
+        readonly cancelFlightSilently?: boolean;
+      }) => OpsCanvasViewport | null)
     | null
   >(null);
   const mountedRef = useRef(true);
@@ -706,10 +709,13 @@ function OpsCanvasWorkspace({
     [syncStore],
   );
 
-  // P2-04 & R4-17: Synchronously flush any pending stage wheel debounce / flight
-  // before HUD actions build or persist layout payloads.
+  // P2-04, R4-17 & F13: Synchronously flush any pending stage wheel debounce /
+  // flight before HUD actions build or persist layout payloads.
   const flushStageViewport = useCallback(
-    (options?: { readonly wheelOnly?: boolean }): OpsCanvasViewport => {
+    (options?: {
+      readonly wheelOnly?: boolean;
+      readonly cancelFlightSilently?: boolean;
+    }): OpsCanvasViewport => {
       const flushed = stageViewportFlushRef.current?.(options);
       if (flushed && !sameViewport(viewportRef.current, flushed)) {
         syncStore.recordViewport(flushed, viewportRef.current);
@@ -728,9 +734,13 @@ function OpsCanvasWorkspace({
         | OpsCanvasViewport
         | ((current: OpsCanvasViewport) => OpsCanvasViewport),
     ) => {
-      // R4-17: Flush/cancel any pending wheel debounce BEFORE computing or
-      // recording the target viewport (without snapping back an in-progress flight).
-      const current = flushStageViewport({ wheelOnly: true });
+      // R4-17 & F13: Cancel any superseded in-flight camera glide silently
+      // (without committing its un-progressed start coordinates!), and flush
+      // pending wheel debounces only when computing a relative updater zoom.
+      const current = flushStageViewport({
+        cancelFlightSilently: true,
+        wheelOnly: typeof next === "function",
+      });
       const resolved = typeof next === "function" ? next(current) : next;
       syncStore.recordViewport(resolved, current);
       viewportRef.current = resolved;
@@ -1207,14 +1217,26 @@ function OpsCanvasWorkspace({
           ? OPS_CANVAS_COMPACT_HEIGHT
           : OPS_CANVAS_DETAIL_HEIGHT);
 
-      // R4-09: Compute dependent ordinary-group membership ops as a pure list
-      // FIRST so they can be staged atomically with any zone transition (and
-      // discarded cleanly if the zone transition rejects!).
+      // R4-09 & F10: Compute dependent ordinary-group membership ops strictly
+      // against CONFIRMED ordinary-group state (`includeSpeculative: false`) so
+      // repeated drops inside an overlapping Zone + ordinary group while POST
+      // is held NEVER diff against optimistic membership and discard the staged add!
+      const confirmedProjected = latestSnapshot
+        ? syncStore.projectLayout(latestSnapshot, {
+            fallbackLens: lensRef.current,
+            fallbackViewport: liveVp,
+            forceInit: false,
+            includeSpeculative: false,
+            stageSize: stageSizeRef.current,
+          })
+        : null;
+      const confirmedGroups =
+        confirmedProjected?.reconciledGroups ?? latestGroups;
       const ordinaryGroupOps: StagedOrdinaryGroupOp[] = [];
-      if (dropped && latestGroups.length > 0) {
+      if (dropped && confirmedGroups.length > 0) {
         const centerX = dropped.x + cardW / 2;
         const centerY = dropped.y + cardH / 2;
-        for (const group of latestGroups) {
+        for (const group of confirmedGroups) {
           if (liveZonesById.has(group.id) || isProjectZoneGroupId(group.id)) {
             continue;
           }
@@ -1452,25 +1474,23 @@ function OpsCanvasWorkspace({
         syncStore.recordGroupPos(groupId, targetX, targetY);
       }
 
-      // F03 / P1-03 / R4-08: Apply member offsets ONLY to nodes still live and
-      // still belonging to this live group/zone; keep any member with an
-      // unresolved zone membership transition strictly speculative!
+      // F03 / P1-03 / R4-08 / F08: Apply member offsets ONLY to confirmed live
+      // members; keep any member with an unresolved zone membership transition
+      // strictly speculative (never writing unconfirmed positions or speculative
+      // zone memberships to persisted layout PUTs!).
       if (committedMove) {
         const latestNodeById = new Map<string, OpsCanvasNode>();
         for (const item of latestSnapshot?.nodes ?? []) {
           latestNodeById.set(item.id, item);
         }
         for (const [memberId, pos] of committedMove.memberPositions.entries()) {
-          if (liveMemberIds && !liveMemberIds.has(memberId)) {
-            continue;
-          }
           const memberNode =
             latestNodeById.get(memberId) ?? projectedById.get(memberId)?.node;
           const memberRef = nodeToZoneMember(memberNode);
-          const nextGen = syncStore.bumpNodeGen(memberId);
           if (
             syncStore.hasActiveMembershipTransitionForNode(memberId, memberRef)
           ) {
+            const nextGen = syncStore.bumpNodeGen(memberId);
             syncStore.updateSpeculativePlacement(memberId, {
               fallbackLens: lensRef.current,
               fallbackViewport: liveVp,
@@ -1482,6 +1502,10 @@ function OpsCanvasWorkspace({
             });
             continue;
           }
+          if (liveMemberIds && !liveMemberIds.has(memberId)) {
+            continue;
+          }
+          syncStore.bumpNodeGen(memberId);
           syncStore.recordNodePos(memberId, pos.x, pos.y);
         }
       }
@@ -2048,9 +2072,10 @@ function OpsCanvasWorkspace({
 
   const handleAutoArrange = useCallback(
     (nextLens: OpsCanvasLens = lensRef.current) => {
-      // R4-17: Flush/cancel any pending wheel debounce BEFORE computing and
-      // installing the fit viewport so persistLayout() saves the fit viewport.
-      flushStageViewport({ wheelOnly: true });
+      // R4-17 & F13: Silently cancel any active camera flight or wheel debounce
+      // BEFORE computing and installing the fit viewport so persistLayout()
+      // saves the computed fit target directly without restoring old flight state.
+      flushStageViewport({ cancelFlightSilently: true });
       const arranged = computeAutoLayout(nodes, edges, conflicts, nextLens);
       const nextViewport = computeFitViewport(
         [...arranged.values()],
@@ -2904,6 +2929,7 @@ function OpsCanvasWorkspace({
         readOnly={readOnly}
         selectedWireId={inspectingWireId}
         spotlightNodeId={context.spotlightNodeId}
+        stageBounds={context.stageBounds}
         visibleBounds={context.visibleBounds}
         wires={handoffWires}
       />
