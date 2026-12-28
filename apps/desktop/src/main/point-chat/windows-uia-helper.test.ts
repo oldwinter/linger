@@ -355,8 +355,20 @@ describe("windows-uia-helper", () => {
         ],
       },
       {
-        chunks: ["https://alice:synthetic-unterm-pass@example.com/hook"],
-        forbidden: ["synthetic-unterm-pass"],
+        chunks: [
+          "https://alice:synthetic-unterm-pass",
+          "morepass99",
+          "@example.com/hook",
+        ],
+        forbidden: ["synthetic-unterm-pass", "morepass99"],
+      },
+      {
+        chunks: ["https://alice:synthetic-interrupted-pass"],
+        forbidden: ["synthetic-interrupted-pass"],
+      },
+      {
+        chunks: ["https://alice:987654321", "0123"],
+        forbidden: ["987654321", "0123"],
       },
     ];
     for (const tc of unterminatedCases) {
@@ -374,6 +386,27 @@ describe("windows-uia-helper", () => {
         expect(rendered).not.toContain(marker);
       }
     }
+
+    // Genuine loopback URLs with ports and no '@' stay readable.
+    expect(
+      sanitizeHelperStderr(
+        "http://127.0.0.1:8080/health http://localhost:3000 https://[::1]:5173/api",
+      ),
+    ).toBe(
+      "http://127.0.0.1:8080/health http://localhost:3000 https://[::1]:5173/api",
+    );
+    // Split URL preserves @host/path once '@' arrives while keeping password redacted.
+    const splitUrlBuf = new StderrTailBuffer(256);
+    splitUrlBuf.append("https://alice:firsthalf");
+    expect(JSON.stringify(splitUrlBuf)).not.toContain("firsthalf");
+    expect(splitUrlBuf.read()).toBe("https://alice:[REDACTED]");
+    splitUrlBuf.append("secondhalf");
+    expect(JSON.stringify(splitUrlBuf)).not.toContain("secondhalf");
+    expect(splitUrlBuf.read()).toBe("https://alice:[REDACTED]");
+    splitUrlBuf.append("@example.com/path");
+    expect(splitUrlBuf.read()).toContain("@example.com/path");
+    expect(splitUrlBuf.read()).not.toContain("firsthalf");
+    expect(splitUrlBuf.read()).not.toContain("secondhalf");
 
     // Streamed StderrTailBuffer splits across completed lines and tail-truncation boundary.
     const buf = new StderrTailBuffer(256);
@@ -444,7 +477,7 @@ describe("windows-uia-helper", () => {
         "arer synthetic-stream-bearer\\nBa",
         "sic synthetic-stream-basic\\nCoo",
         "kie: session=synthetic-stream-cookie\\nSet-Coo",
-        "kie: sid=synthetic-stream-setcookie",
+        "kie: sid=synthetic-stream-setcookie\\nhttps://alice:synthetic-url-interrupted",
       ];
       chunks.forEach((chunk, idx) => {
         setTimeout(() => process.stderr.write(chunk), idx * 45);
@@ -481,6 +514,7 @@ describe("windows-uia-helper", () => {
       "synthetic-stream-basic",
       "synthetic-stream-cookie",
       "synthetic-stream-setcookie",
+      "synthetic-url-interrupted",
     ]) {
       expect(loggedTimeoutText).not.toContain(marker);
     }
@@ -492,7 +526,8 @@ describe("windows-uia-helper", () => {
       const chunks = [
         "Authorization: Be",
         "arer synthetic-crash-bearer\\nCoo",
-        "kie: session=synthetic-crash-cookie\\n",
+        "kie: session=synthetic-crash-cookie\\nhttps://bob:synthetic-crash-urlpart1",
+        "synthetic-crash-urlpart2@example.com/v1\\n",
       ];
       chunks.forEach((chunk, idx) => {
         setTimeout(() => process.stderr.write(chunk), idx * 45);
@@ -523,6 +558,8 @@ describe("windows-uia-helper", () => {
     expect(loggedExitText).toContain("[REDACTED]");
     expect(loggedExitText).not.toContain("synthetic-crash-bearer");
     expect(loggedExitText).not.toContain("synthetic-crash-cookie");
+    expect(loggedExitText).not.toContain("synthetic-crash-urlpart1");
+    expect(loggedExitText).not.toContain("synthetic-crash-urlpart2");
 
     await logger.close();
     const logFiles = readdirSync(logDir).filter((f) => f.endsWith(".log"));
@@ -537,8 +574,11 @@ describe("windows-uia-helper", () => {
       "synthetic-stream-basic",
       "synthetic-stream-cookie",
       "synthetic-stream-setcookie",
+      "synthetic-url-interrupted",
       "synthetic-crash-bearer",
       "synthetic-crash-cookie",
+      "synthetic-crash-urlpart1",
+      "synthetic-crash-urlpart2",
     ]) {
       expect(persistedLog).not.toContain(marker);
     }
@@ -559,8 +599,9 @@ describe("windows-uia-helper", () => {
           platform: "win32",
           cacheDir,
           idleTimeoutMs: 150,
+          hoverTimeoutMs: 5_000,
           coldReadyTimeoutMs: 45_000,
-          warmReadyTimeoutMs: 12_000,
+          warmReadyTimeoutMs: 20_000,
           log,
         }),
       );
@@ -597,8 +638,21 @@ describe("windows-uia-helper", () => {
       expect(listed).not.toBeNull();
       expect(Array.isArray(listed?.windows)).toBe(true);
 
-      // Wait past idleTimeoutMs so helper shuts down, then respawn against warm cache.
-      await new Promise((resolve) => setTimeout(resolve, 350));
+      // Wait until the idle shutdown actually fires, then respawn against warm cache.
+      const shutdownDeadline = Date.now() + 5_000;
+      while (
+        Date.now() < shutdownDeadline &&
+        !log.info.mock.calls.some(
+          (args) => args[0] === "point-chat native helper idle shutdown",
+        )
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(
+        log.info.mock.calls.some(
+          (args) => args[0] === "point-chat native helper idle shutdown",
+        ),
+      ).toBe(true);
       const listedWarm = await bridge.listVisibleWindows?.({
         bounds: { x: 0, y: 0, width: 1920, height: 1080 },
         excludePids: [process.pid],
@@ -620,8 +674,9 @@ describe("windows-uia-helper", () => {
         createPointNativeBridge({
           platform: "win32",
           cacheDir,
+          hoverTimeoutMs: 5_000,
           coldReadyTimeoutMs: 45_000,
-          warmReadyTimeoutMs: 12_000,
+          warmReadyTimeoutMs: 20_000,
           log,
         }),
       );
@@ -642,6 +697,7 @@ describe("windows-uia-helper", () => {
         createPointNativeBridge({
           platform: "win32",
           cacheDir,
+          hoverTimeoutMs: 5_000,
           coldReadyTimeoutMs: 45_000,
           warmReadyTimeoutMs: 45_000,
           log,
@@ -667,8 +723,9 @@ describe("windows-uia-helper", () => {
           createPointNativeBridge({
             platform: "win32",
             cacheDir: raceCacheDir,
+            hoverTimeoutMs: 5_000,
             coldReadyTimeoutMs: 45_000,
-            warmReadyTimeoutMs: 12_000,
+            warmReadyTimeoutMs: 20_000,
             log,
           }),
         ),
@@ -705,6 +762,7 @@ describe("windows-uia-helper", () => {
         createPointNativeBridge({
           platform: "win32",
           cacheDir: junctionDir,
+          hoverTimeoutMs: 5_000,
           coldReadyTimeoutMs: 45_000,
           log,
         }),

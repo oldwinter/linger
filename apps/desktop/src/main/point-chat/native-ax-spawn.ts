@@ -38,6 +38,10 @@ const MAX_STDERR_RAW_LINE_CHARS = 16_384;
 const NODE_SCRIPT_EXTENSIONS = new Set([".mjs", ".cjs", ".js"]);
 const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/iu;
 const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/iu;
+const LOOPBACK_URL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const URL_PORT_RE = /^\d{1,5}$/u;
+const INCOMPLETE_URL_USERINFO_RE =
+  /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}:\/\/)(\[[^\s\]/@"'<>]+\]|[^\s/@"'<>:[]+):([^\s/@"'<>]+)(?!@)/giu;
 
 function isWaylandSession(env: NodeJS.ProcessEnv): boolean {
   const sessionType = env.XDG_SESSION_TYPE?.trim().toLowerCase();
@@ -156,13 +160,30 @@ export function resolveSpawnSpec(
   return null;
 }
 
+function redactIncompleteUrlUserinfo(value: string): string {
+  return value.replace(
+    INCOMPLETE_URL_USERINFO_RE,
+    (match, scheme: string, userOrHost: string, secretOrPort: string) => {
+      if (
+        /^https?:\/\/$/iu.test(scheme) &&
+        LOOPBACK_URL_HOSTS.has(userOrHost.toLowerCase()) &&
+        URL_PORT_RE.test(secretOrPort)
+      ) {
+        return match;
+      }
+      return `${scheme}${userOrHost}:[REDACTED]`;
+    },
+  );
+}
+
 /**
  * Redacts authorization/cookie headers, bearer/basic tokens, embedded URL
- * credentials, query/flag secrets, and home prefixes from helper stderr output.
+ * credentials (including incomplete/interrupted `scheme://user:pass` before
+ * `@`), query/flag secrets, and home prefixes from helper stderr output.
  */
 export function sanitizeHelperStderr(raw: string): string {
   if (!raw) return "";
-  return redactCommandText(raw)
+  return redactIncompleteUrlUserinfo(redactCommandText(raw))
     .replace(
       /(\b(?:proxy-)?authorization[ \t]*[:=][ \t]*(?:(?:Bearer|Basic|Token)[ \t]+)?)[^\r\n]+/giu,
       "$1[REDACTED]",
