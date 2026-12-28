@@ -584,6 +584,9 @@ describe("Memory R3 regressions for Codex R2 findings (#2982)", () => {
         const linkSpy = vi
           .spyOn(fs, "link")
           .mockImplementation(async (from, to) => {
+            if (!String(to).includes("state.json.corrupt.")) {
+              return realLink(from, to);
+            }
             inLinkPhase = true;
             linkAttempts += 1;
             if (linkAttempts < 4) {
@@ -618,14 +621,19 @@ describe("Memory R3 regressions for Codex R2 findings (#2982)", () => {
         let swapLinkAttempts = 0;
         const swapLinkSpy = vi
           .spyOn(fs, "link")
-          .mockImplementation(async () => {
+          .mockImplementation(async (from, to) => {
+            if (!String(to).includes("state.json.corrupt.")) {
+              return realLink(from, to);
+            }
             swapLinkAttempts += 1;
-            await fs.rm(swapDir, { recursive: true, force: true });
-            await fs.symlink(
-              outsideDir,
-              swapDir,
-              process.platform === "win32" ? "junction" : "dir",
-            );
+            if (swapLinkAttempts === 1) {
+              await fs.rm(swapDir, { recursive: true, force: true });
+              await fs.symlink(
+                outsideDir,
+                swapDir,
+                process.platform === "win32" ? "junction" : "dir",
+              );
+            }
             throw Object.assign(new Error("perm"), { code: "EPERM" });
           });
         try {
@@ -652,11 +660,18 @@ describe("Memory R3 regressions for Codex R2 findings (#2982)", () => {
           .slice(0, 16);
         const occSnap = `${occFile}.corrupt.${occDigest}`;
         let occLinkAttempts = 0;
-        const occLinkSpy = vi.spyOn(fs, "link").mockImplementation(async () => {
-          occLinkAttempts += 1;
-          await fs.writeFile(occSnap, "preexisting-occupant", "utf8");
-          throw Object.assign(new Error("busy"), { code: "EBUSY" });
-        });
+        const occLinkSpy = vi
+          .spyOn(fs, "link")
+          .mockImplementation(async (from, to) => {
+            if (!String(to).includes("state.json.corrupt.")) {
+              return realLink(from, to);
+            }
+            occLinkAttempts += 1;
+            if (occLinkAttempts === 1) {
+              await fs.writeFile(occSnap, "preexisting-occupant", "utf8");
+            }
+            throw Object.assign(new Error("busy"), { code: "EBUSY" });
+          });
         try {
           const res = await readRecoverableJsonFile(occFile, () => undefined, {
             rootDir: root,

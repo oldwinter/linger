@@ -200,6 +200,9 @@ describe("Memory R4 regressions for Codex R3 P2 findings (#2982)", () => {
       const renameSpy = vi
         .spyOn(fs, "rename")
         .mockImplementation(async (from, to) => {
+          if (path.basename(String(to)) !== "note.md") {
+            return realRename(from, to);
+          }
           renameAttempts += 1;
           checksSeenBeforeAttempt.push(parentChecksDuringRename);
           if (renameAttempts <= 2) {
@@ -245,6 +248,9 @@ describe("Memory R4 regressions for Codex R3 P2 findings (#2982)", () => {
       const renameSpy = vi
         .spyOn(fs, "rename")
         .mockImplementation(async (from, to) => {
+          if (path.basename(String(to)) !== "note.md") {
+            return realRename(from, to);
+          }
           renameAttempts += 1;
           if (renameAttempts === 1) {
             await fs.rm(destDir, { recursive: true, force: true });
@@ -281,6 +287,9 @@ describe("Memory R4 regressions for Codex R3 P2 findings (#2982)", () => {
       const renameSpy = vi
         .spyOn(fs, "rename")
         .mockImplementation(async (from, to) => {
+          if (path.basename(String(to)) !== "state.json") {
+            return realRename(from, to);
+          }
           renameAttempts += 1;
           if (renameAttempts === 1) {
             await fs.rm(destDir, { recursive: true, force: true });
@@ -416,7 +425,15 @@ describe("Memory R4 regressions for Codex R3 P2 findings (#2982)", () => {
       });
       let unlinkAttempts = 0;
 
-      const renameSpy = vi.spyOn(fs, "rename").mockRejectedValue(renameEio);
+      const realRename = fs.rename.bind(fs);
+      const renameSpy = vi
+        .spyOn(fs, "rename")
+        .mockImplementation(async (from, to) => {
+          if (path.basename(String(to)) !== "rename-fail.txt") {
+            return realRename(from, to);
+          }
+          throw renameEio;
+        });
       const unlinkSpy = vi
         .spyOn(fs, "unlink")
         .mockImplementation(async (candidate) => {

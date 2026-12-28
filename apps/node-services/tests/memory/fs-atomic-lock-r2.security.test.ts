@@ -121,6 +121,7 @@ describe("Memory R2 atomic temp-file and lock hardening (#2982)", () => {
     it("re-verifies both temp file (identity + nlink === 1n) and destination on every Windows retry iteration", async () => {
       const outsideSecret = path.join(outsideDir, "retry-victim.json");
       await fs.writeFile(outsideSecret, '{"victim":true}\n', "utf8");
+      const realRename = fs.rename.bind(fs);
 
       await withPlatform("win32", async () => {
         // 1. Destination swapped to hardlink during transient EBUSY retry -> fails closed before 2nd rename.
@@ -128,9 +129,14 @@ describe("Memory R2 atomic temp-file and lock hardening (#2982)", () => {
         let renameCalls1 = 0;
         const renameSpy1 = vi
           .spyOn(fs, "rename")
-          .mockImplementation(async () => {
+          .mockImplementation(async (from, to) => {
+            if (path.basename(String(to)) !== "dest-retry-race.json") {
+              return realRename(from, to);
+            }
             renameCalls1 += 1;
-            await fs.link(outsideSecret, destRaceTarget);
+            if (renameCalls1 === 1) {
+              await fs.link(outsideSecret, destRaceTarget);
+            }
             throw Object.assign(new Error("busy"), { code: "EBUSY" });
           });
         try {
@@ -152,9 +158,14 @@ describe("Memory R2 atomic temp-file and lock hardening (#2982)", () => {
         let renameCalls2 = 0;
         const renameSpy2 = vi
           .spyOn(fs, "rename")
-          .mockImplementation(async (from) => {
+          .mockImplementation(async (from, to) => {
+            if (path.basename(String(to)) !== "temp-link-race.json") {
+              return realRename(from, to);
+            }
             renameCalls2 += 1;
-            await fs.link(String(from), tempExtraLink);
+            if (renameCalls2 === 1) {
+              await fs.link(String(from), tempExtraLink);
+            }
             throw Object.assign(new Error("perm"), { code: "EPERM" });
           });
         try {
@@ -169,17 +180,29 @@ describe("Memory R2 atomic temp-file and lock hardening (#2982)", () => {
 
         // 3. Temp file inode swapped during transient EACCES retry -> fails closed before 2nd rename
         // and identity-checked cleanup refuses to unlink the foreign swapped inode.
+        // Pre-create the replacement file before the temp file exists so atomic rename
+        // guarantees a strictly distinct inode (avoiding Linux ext4/tmpfs unlink-then-create reuse).
         const tempSwapTarget = path.join(memoryRoot, "temp-swap-race.json");
+        const swapReplacement = path.join(memoryRoot, "swap-replacement.json");
+        await fs.writeFile(swapReplacement, '{"swapped":true}\n', "utf8");
         let renameCalls3 = 0;
         let swappedTmpPath: string | undefined;
+        let originalTmpIno: bigint | undefined;
+        let swappedTmpIno: bigint | undefined;
         const renameSpy3 = vi
           .spyOn(fs, "rename")
-          .mockImplementation(async (from) => {
+          .mockImplementation(async (from, to) => {
+            if (path.basename(String(to)) !== "temp-swap-race.json") {
+              return realRename(from, to);
+            }
             renameCalls3 += 1;
-            const tmpPath = String(from);
-            swappedTmpPath = tmpPath;
-            await fs.unlink(tmpPath);
-            await fs.writeFile(tmpPath, '{"swapped":true}\n', "utf8");
+            if (renameCalls3 === 1) {
+              const tmpPath = String(from);
+              swappedTmpPath = tmpPath;
+              originalTmpIno = (await fs.lstat(tmpPath, { bigint: true })).ino;
+              await realRename(swapReplacement, tmpPath);
+              swappedTmpIno = (await fs.lstat(tmpPath, { bigint: true })).ino;
+            }
             throw Object.assign(new Error("access"), { code: "EACCES" });
           });
         try {
@@ -191,6 +214,9 @@ describe("Memory R2 atomic temp-file and lock hardening (#2982)", () => {
           renameSpy3.mockRestore();
         }
         expect(swappedTmpPath).toBeDefined();
+        expect(originalTmpIno).toBeDefined();
+        expect(swappedTmpIno).toBeDefined();
+        expect(swappedTmpIno).not.toBe(originalTmpIno);
         expect(await fs.readFile(swappedTmpPath!, "utf8")).toBe(
           '{"swapped":true}\n',
         );
@@ -198,11 +224,13 @@ describe("Memory R2 atomic temp-file and lock hardening (#2982)", () => {
         expect(await listTmpEntries(memoryRoot)).toEqual([]);
 
         // 4. markMemoryChanged also re-verifies on retry and recovers on clean transient EBUSY.
-        const realRename = fs.rename.bind(fs);
         let revCalls = 0;
         const revSpy = vi
           .spyOn(fs, "rename")
           .mockImplementation(async (from, to) => {
+            if (path.basename(String(to)) !== MEMORY_REVISION_FILE) {
+              return realRename(from, to);
+            }
             revCalls += 1;
             if (revCalls === 1) {
               throw Object.assign(new Error("transient"), { code: "EBUSY" });
