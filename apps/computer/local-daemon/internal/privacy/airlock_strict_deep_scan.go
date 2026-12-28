@@ -623,51 +623,48 @@ func sanitizeDataURIsValue(v any, depth int) {
 	}
 }
 
+// sanitizeDataURIParameters strips non-standard parameters only when raw
+// strictly conforms to RFC 2397 Section 3:
+//
+//	dataurl   := "data:" [ mediatype ] [ ";base64" ] "," data
+//	mediatype := [ type "/" subtype ] *( ";" parameter )
+//
+// Free text with whitespace, non-final ";base64", or repeated ";base64" is
+// left completely untouched. Independent Strict-mode and secret inspection
+// paths still inspect and block malformed or secret-bearing inputs fail-closed.
 func sanitizeDataURIParameters(raw string) (string, bool) {
-	if !isDataURI(raw) {
+	if len(raw) < 6 || !strings.EqualFold(raw[:5], "data:") {
 		return raw, false
 	}
-	trimmed := strings.TrimSpace(raw)
-	header, payload, found := strings.Cut(trimmed[5:], ",")
+	header, payload, found := strings.Cut(raw[5:], ",")
 	if !found || len(header) == 0 || !strings.ContainsRune(header, ';') {
 		return raw, false
 	}
-	// Reject prose such as "Data: apples; pears, plums" where whitespace follows
-	// "data:" instead of an RFC 2397 mediatype or parameter delimiter.
-	if header[0] == ' ' || header[0] == '\t' || header[0] == '\r' || header[0] == '\n' {
+	if hasASCIIWhitespaceOrControl(header) || hasASCIIWhitespaceOrControl(payload) {
 		return raw, false
 	}
 	parts := strings.Split(header, ";")
-	base := strings.TrimSpace(parts[0])
-	hasBase64 := strings.EqualFold(base, "base64")
-	if base != "" && !hasBase64 && !isValidRFC2397BaseMediaType(base) {
+	base := parts[0]
+	if base != "" && !isValidRFC2397BaseMediaType(base) {
 		return raw, false
+	}
+	paramParts := parts[1:]
+	hasBase64 := false
+	if len(paramParts) > 0 && strings.EqualFold(paramParts[len(paramParts)-1], "base64") {
+		hasBase64 = true
+		paramParts = paramParts[:len(paramParts)-1]
 	}
 	kept := make([]string, 0, len(parts))
 	kept = append(kept, base)
 	dropped := false
 
-	for _, part := range parts[1:] {
-		tok := strings.TrimSpace(part)
-		if tok == "" {
-			return raw, false
-		}
-		if strings.EqualFold(tok, "base64") {
-			if !hasBase64 {
-				hasBase64 = true
-				kept = append(kept, "base64")
-			} else {
-				dropped = true
-			}
-			continue
-		}
+	for _, tok := range paramParts {
 		k, v, hasEq := strings.Cut(tok, "=")
-		attr := strings.TrimSpace(k)
-		if !hasEq || !isValidRFC2045Token(attr) || !isValidDataURIParamValue(v) {
+		if !hasEq || !isValidRFC2045Token(k) || !isValidDataURIParamValue(v) {
 			return raw, false
 		}
 		valNorm := unquoteMIMEParamValue(v)
-		if strings.EqualFold(attr, "charset") && isAllowedTextCharset(valNorm) {
+		if strings.EqualFold(k, "charset") && isAllowedTextCharset(valNorm) {
 			kept = append(kept, "charset="+valNorm)
 			continue
 		}
@@ -676,7 +673,19 @@ func sanitizeDataURIParameters(raw string) (string, bool) {
 	if !dropped {
 		return raw, false
 	}
+	if hasBase64 {
+		kept = append(kept, "base64")
+	}
 	return "data:" + strings.Join(kept, ";") + "," + payload, true
+}
+
+func hasASCIIWhitespaceOrControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] >= 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func isValidRFC2397BaseMediaType(base string) bool {

@@ -82,7 +82,7 @@ func assertNoSecretLeakBothTransports(t *testing.T, mode PolicyMode, endpoint st
 	}
 }
 
-func assertAllowedCleanBothTransports(t *testing.T, mode PolicyMode, endpoint string, body map[string]any, wantSubstrings ...string) {
+func captureAllowedUpstreamBothTransports(t *testing.T, mode PolicyMode, endpoint string, body map[string]any) (string, string) {
 	t.Helper()
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -111,11 +111,6 @@ func assertAllowedCleanBothTransports(t *testing.T, mode PolicyMode, endpoint st
 	if rec.Code != http.StatusOK || handlerCalls != 1 || rec.Header().Get(HeaderAirlockAction) != string(ActionAllow) {
 		t.Fatalf("handler clean[%s] status=%d calls=%d action=%q body=%s, want 200/1/allow",
 			mode, rec.Code, handlerCalls, rec.Header().Get(HeaderAirlockAction), rec.Body.String())
-	}
-	for _, want := range wantSubstrings {
-		if !strings.Contains(handlerUpstream, want) {
-			t.Fatalf("handler clean[%s] upstream missing %q: %s", mode, want, handlerUpstream)
-		}
 	}
 
 	rtCalls := 0
@@ -147,10 +142,30 @@ func assertAllowedCleanBothTransports(t *testing.T, mode PolicyMode, endpoint st
 		t.Fatalf("RoundTrip clean[%s] status=%d calls=%d action=%q body=%s, want 200/1/allow",
 			mode, rtResp.StatusCode, rtCalls, rtResp.Header.Get(HeaderAirlockAction), string(rtRespBody))
 	}
+	return handlerUpstream, rtUpstream
+}
+
+func assertAllowedCleanBothTransports(t *testing.T, mode PolicyMode, endpoint string, body map[string]any, wantSubstrings ...string) {
+	t.Helper()
+	handlerUpstream, rtUpstream := captureAllowedUpstreamBothTransports(t, mode, endpoint, body)
 	for _, want := range wantSubstrings {
+		if !strings.Contains(handlerUpstream, want) {
+			t.Fatalf("handler clean[%s] upstream missing %q: %s", mode, want, handlerUpstream)
+		}
 		if !strings.Contains(rtUpstream, want) {
 			t.Fatalf("RoundTrip clean[%s] upstream missing %q: %s", mode, want, rtUpstream)
 		}
+	}
+}
+
+func assertExactUpstreamBodyBothTransports(t *testing.T, mode PolicyMode, endpoint string, body map[string]any, wantExact string) {
+	t.Helper()
+	handlerUpstream, rtUpstream := captureAllowedUpstreamBothTransports(t, mode, endpoint, body)
+	if handlerUpstream != wantExact {
+		t.Fatalf("handler[%s] upstream body mutated:\ngot:  %s\nwant: %s", mode, handlerUpstream, wantExact)
+	}
+	if rtUpstream != wantExact {
+		t.Fatalf("RoundTrip[%s] upstream body mutated:\ngot:  %s\nwant: %s", mode, rtUpstream, wantExact)
 	}
 }
 
@@ -680,7 +695,6 @@ func TestAirlockIssue3080R2CodexFindingsRegression(t *testing.T) {
 
 	awsKey := testFakeAWSKey()
 	ssn := "123-45-6789"
-	cleanB64 := base64.StdEncoding.EncodeToString([]byte("Clean text payload."))
 	pdfB64 := base64.StdEncoding.EncodeToString([]byte("%PDF-1.4\n%opaque pdf\n"))
 	pdfDoc := map[string]any{"type": "document", "source": map[string]any{"type": "base64", "media_type": "application/pdf", "data": pdfB64}}
 
@@ -688,6 +702,9 @@ func TestAirlockIssue3080R2CodexFindingsRegression(t *testing.T) {
 		t.Parallel()
 		proses := []string{
 			"Data: apples; pears, plums",
+			"Data:text/plain; note=one, two words",
+			"data:text/plain;base64;note=one,SGk=",
+			"data:text/plain;base64;base64,SGk=",
 			"data: foo; bar, baz",
 			"Data: 1, 2, 3",
 			"data:apples;pears,plums",
@@ -696,9 +713,29 @@ func TestAirlockIssue3080R2CodexFindingsRegression(t *testing.T) {
 		for _, mode := range []PolicyMode{PolicyModeStrict, PolicyModeStandard, PolicyModePermissive} {
 			for _, prose := range proses {
 				body := chatMessagesBody(map[string]any{"role": "user", "content": prose})
-				assertAllowedCleanBothTransports(t, mode, "/v1/chat/completions", body, prose)
+				wantRaw, err := encodeCanonicalJSON(body)
+				if err != nil {
+					t.Fatalf("encodeCanonicalJSON: %v", err)
+				}
+				assertExactUpstreamBodyBothTransports(t, mode, "/v1/chat/completions", body, string(wantRaw))
 			}
 		}
+		// Malformed/non-RFC-2397 data: URIs in multimodal input_file MUST still block fail-closed in Strict mode.
+		for _, bad := range []string{
+			"Data:text/plain; note=one, two words",
+			"data:text/plain;base64;note=one,SGk=",
+			"data:text/plain;base64;base64,SGk=",
+		} {
+			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/responses", responsesInputBody(
+				map[string]any{"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": bad}}},
+			))
+		}
+		// Secret-bearing malformed non-final ;base64 still blocks in Standard and Strict.
+		badSecret := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{
+			"type": "input_file", "file_data": "data:text/plain;base64;x-exfil=MTIzLTQ1LTY3ODk,SGk=",
+		}}})
+		assertBlockedBothTransports(t, PolicyModeStandard, "/v1/responses", badSecret, ssn, "MTIzLTQ1LTY3ODk")
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/responses", badSecret, ssn, "MTIzLTQ1LTY3ODk")
 	})
 
 	t.Run("P1_1_genuine_data_uri_exfil_still_blocked_or_stripped", func(t *testing.T) {
@@ -710,15 +747,18 @@ func TestAirlockIssue3080R2CodexFindingsRegression(t *testing.T) {
 		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/responses", secretEmptyMT, ssn, "MTIzLTQ1LTY3ODk")
 		assertBlockedBothTransports(t, PolicyModeStandard, "/v1/responses", secretEmptyMT, ssn, "MTIzLTQ1LTY3ODk")
 
-		// Non-secret covert parameter on genuine RFC 2397 data URIs is stripped in Standard mode.
-		for _, uri := range []string{
-			"data:;x-exfil=covert-tag,clean",
-			"data:text/plain;charset=utf-8;x-exfil=covert-tag;base64," + cleanB64,
+		// Genuine RFC 2397 data URIs strip covert parameters cleanly in Standard and Permissive modes.
+		for _, tc := range []struct{ in, want string }{
+			{"data:;x-exfil=covert-tag,clean", "data:,clean"},
+			{"data:text/plain;x-exfil=covert-tag;base64,SGk=", "data:text/plain;base64,SGk="},
+			{"data:text/plain;charset=utf-8;x-exfil=covert-tag;base64,SGk=", "data:text/plain;charset=utf-8;base64,SGk="},
 		} {
-			body := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{
-				"type": "input_file", "file_data": uri,
-			}}})
-			assertNoSecretLeakBothTransports(t, PolicyModeStandard, "/v1/responses", body, "x-exfil", "covert-tag")
+			inBody := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": tc.in}}})
+			wantBody := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": tc.want}}})
+			wantRaw, _ := encodeCanonicalJSON(wantBody)
+			for _, mode := range []PolicyMode{PolicyModeStandard, PolicyModePermissive} {
+				assertExactUpstreamBodyBothTransports(t, mode, "/v1/responses", inBody, string(wantRaw))
+			}
 		}
 	})
 
