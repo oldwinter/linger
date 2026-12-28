@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"sync"
 	"testing"
@@ -301,5 +302,155 @@ func TestComputeMeshStatusAtomicEndpointConsistencyAndCalmCooldownPeerLoss(t *te
 	_, actSecondCalm := ctrl.RefreshComputeMeshOnce(context.Background())
 	if actSecondCalm.Kind != computemesh.YieldActionNone || actSecondCalm.State != computemesh.YieldStateCooldown || actSecondCalm.TargetPeerID != "" {
 		t.Fatalf("second calm cooldown tick emitted duplicate action or stale target: %+v", actSecondCalm)
+	}
+}
+
+func TestComputeMeshSetGameModeDisableDeliversResumeActionOnceOffLock(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	ctrl := NewLocalAiController("local-node")
+	ctrl.SetStateDir(t.TempDir())
+	ctrl.now = clock
+	ctrl.gameMode = computemesh.NewGameModeYieldController(computemesh.GameModeConfig{
+		Enabled:           true,
+		EnterHoldDuration: 5 * time.Second,
+		CooldownDuration:  30 * time.Second,
+		Now:               clock,
+	})
+
+	var (
+		actMu   sync.Mutex
+		actions []computemesh.YieldAction
+	)
+	ctrl.SetOnYieldAction(func(act computemesh.YieldAction) {
+		// Calling mesh_status and idempotent set_game_mode inside the callback verifies
+		// neither ctrl.mu nor ctrl.persistMu is held when onYieldAction runs.
+		if _, err := ctrl.Execute("mesh_status", nil); err != nil {
+			t.Errorf("mesh_status inside onYieldAction failed: %v", err)
+		}
+		if act.Kind == computemesh.YieldActionResumeAfterCooldown && act.State == computemesh.YieldStateDisabled {
+			if _, err := ctrl.Execute("set_game_mode", json.RawMessage(`{"enabled":false}`)); err != nil {
+				t.Errorf("re-entrant set_game_mode(false) inside onYieldAction failed: %v", err)
+			}
+		}
+		actMu.Lock()
+		actions = append(actions, act)
+		actMu.Unlock()
+	})
+
+	highGPU := 85.0
+	var fgMu sync.Mutex
+	fgCtx := computemesh.ForegroundContext{
+		ProcessName:        "Cyberpunk2077",
+		IsFullscreen:       true,
+		ExternalGPUUtilPct: &highGPU,
+	}
+	ctrl.SetForegroundProbe(func(context.Context) computemesh.ForegroundContext {
+		fgMu.Lock()
+		defer fgMu.Unlock()
+		return fgCtx
+	})
+
+	telemetryProv := &fakeMeshTelemetryProvider{}
+	telemetryProv.Set(wire.SystemTelemetrySnapshot{
+		ObservedAt: now.Format(time.RFC3339),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "uma",
+			Thermal:      wire.SystemTelemetryThermal{State: "nominal"},
+		},
+	})
+	ctrl.SetSystemTelemetry(telemetryProv)
+
+	vramTotal := uint64(24) << 30
+	vramFree := uint64(18) << 30
+	vramUsed := uint64(6) << 30
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-p",
+		DisplayName:     "Peer P",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.1.65:18100/v1",
+		RTTMs:           4.0,
+		LastSeenAt:      now,
+		Telemetry: wire.SystemTelemetrySnapshot{
+			ObservedAt: now.Format(time.RFC3339),
+			Hardware: wire.SystemTelemetryHardware{
+				Architecture: "discrete",
+				Memory: wire.SystemTelemetryMemory{
+					TotalBytes:        vramTotal,
+					UsedBytes:         vramUsed,
+					FreeHeadroomBytes: vramFree,
+					VramTotalBytes:    &vramTotal,
+					VramUsedBytes:     &vramUsed,
+					VramFreeBytes:     &vramFree,
+					MemoryPressure:    "normal",
+				},
+				Thermal: wire.SystemTelemetryThermal{State: "nominal"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("UpsertPeer peer-p: %v", err)
+	}
+
+	// 1. Sustained pressure migrates to peer-p.
+	_, _ = ctrl.RefreshComputeMeshOnce(context.Background())
+	advance(6 * time.Second)
+	_, actMigrate := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actMigrate.Kind != computemesh.YieldActionMigrateToPeer || actMigrate.TargetPeerID != "peer-p" {
+		t.Fatalf("expected migrate to peer-p, got %+v", actMigrate)
+	}
+
+	// 2. Pressure clears as peer-p is removed -> first calm cooldown tick pauses background models.
+	lowGPU := 5.0
+	fgMu.Lock()
+	fgCtx = computemesh.ForegroundContext{ProcessName: "Notes", IsFullscreen: false, ExternalGPUUtilPct: &lowGPU}
+	fgMu.Unlock()
+	ctrl.MeshRouter().RemovePeer("peer-p")
+	advance(2 * time.Second)
+	_, actPause := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actPause.Kind != computemesh.YieldActionPauseBackgroundModels || actPause.State != computemesh.YieldStateCooldown {
+		t.Fatalf("expected immediate pause on cooldown entry, got %+v", actPause)
+	}
+
+	// 3. Disabling Game-Mode via set_game_mode(false) MUST deliver resume_after_cooldown once off-lock.
+	resp, err := ctrl.Execute("set_game_mode", json.RawMessage(`{"enabled":false}`))
+	if err != nil {
+		t.Fatalf("set_game_mode(false): %v", err)
+	}
+	if resp["enabled"] != false || resp["state"] != string(computemesh.YieldStateDisabled) {
+		t.Fatalf("unexpected set_game_mode(false) response: %+v", resp)
+	}
+
+	// 4. Disabling again and ticking after +35s must NOT emit duplicate resume actions.
+	if _, err := ctrl.Execute("set_game_mode", json.RawMessage(`{"enabled":false}`)); err != nil {
+		t.Fatalf("second set_game_mode(false): %v", err)
+	}
+	advance(35 * time.Second)
+	_, _ = ctrl.RefreshComputeMeshOnce(context.Background())
+
+	actMu.Lock()
+	got := append([]computemesh.YieldAction(nil), actions...)
+	actMu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("expected 3 delivered yield actions [migrate, pause, resume], got %d: %+v", len(got), got)
+	}
+	if got[0].Kind != computemesh.YieldActionMigrateToPeer ||
+		got[1].Kind != computemesh.YieldActionPauseBackgroundModels ||
+		got[2].Kind != computemesh.YieldActionResumeAfterCooldown ||
+		got[2].State != computemesh.YieldStateDisabled {
+		t.Fatalf("unexpected delivered action sequence: %+v", got)
 	}
 }

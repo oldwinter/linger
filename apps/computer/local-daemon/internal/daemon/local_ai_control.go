@@ -1756,7 +1756,6 @@ func (c *LocalAiController) meshStatus(ctx context.Context) map[string]any {
 
 func (c *LocalAiController) setGameMode(enabled bool) (map[string]any, error) {
 	c.persistMu.Lock()
-	defer c.persistMu.Unlock()
 
 	c.mu.RLock()
 	stateDir, storedSnap := c.snapshotAirlockConfigLocked()
@@ -1765,13 +1764,30 @@ func (c *LocalAiController) setGameMode(enabled bool) (map[string]any, error) {
 	storedSnap.GameModeEnabled = &enabledCopy
 
 	if err := c.persistAirlockConfigSnapshot(stateDir, storedSnap); err != nil {
+		c.persistMu.Unlock()
 		return nil, err
 	}
 
 	c.mu.Lock()
-	c.gameMode.SetEnabled(enabled)
+	action := c.gameMode.SetEnabled(enabled)
+	onYield := c.onYieldAction
 	resp := c.gameModeStatusLocked()
 	c.mu.Unlock()
+	c.persistMu.Unlock()
+
+	if action.Kind != computemesh.YieldActionNone {
+		slog.Info(
+			"compute_mesh.game_mode_transition",
+			"action", string(action.Kind),
+			"state", string(action.State),
+			"reason", action.ReasonCode,
+			"trigger_process", action.TriggerProcess,
+			"target_peer_id", action.TargetPeerID,
+		)
+		if onYield != nil {
+			onYield(action)
+		}
+	}
 	return resp, nil
 }
 
