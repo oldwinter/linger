@@ -27,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	localmodelsmultimodal "github.com/simplexai-labs/linger/localmodels-multimodal"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
@@ -36,8 +37,15 @@ import (
 const (
 	// ONNXEngineID is the managed engine ID for cross-platform ONNX Runtime.
 	ONNXEngineID = "onnx-runtime"
+	// ONNXResidentProviderName identifies ONNXAdapter in MemoryArbiter resident tracking.
+	ONNXResidentProviderName = "onnx_adapter"
 	// ONNXLauncherName is the verified launcher marker written into the managed venv.
 	ONNXLauncherName = "linger-onnx-server"
+
+	// onnxConservativeWorkerFloorBytes ensures a live, starting, or stopping
+	// ONNX worker subprocess is never reported as 0 bytes to MemoryArbiter even
+	// before a specific model ID is tagged.
+	onnxConservativeWorkerFloorBytes uint64 = 256 << 20
 
 	// ONNXModelEmbeddingID is the cross-platform Qwen3-Embedding-0.6B ONNX model ID.
 	ONNXModelEmbeddingID = "qwen3-embedding-0.6b-onnx"
@@ -97,6 +105,7 @@ type ONNXConfig struct {
 	PythonPath          string
 	ModuleDirectory     string
 	ExtraPathDirs       []string
+	Arbiter             *MemoryArbiter
 	IdleTTL             time.Duration
 	StartupTimeout      time.Duration
 	RequestTimeout      time.Duration
@@ -145,15 +154,39 @@ type OCRResult struct {
 }
 
 type onnxWorkerInstance struct {
-	cmd          *exec.Cmd
-	exited       chan struct{}
-	serverURL    string
-	serverToken  string
-	accelEnabled bool
-	loadedModels map[string]bool
-	inFlight     int
-	stale        bool
-	stopping     bool
+	cmd                *exec.Cmd
+	exited             chan struct{}
+	drained            chan struct{}
+	drainedOnce        sync.Once
+	evictCancel        context.CancelFunc
+	serverURL          string
+	serverToken        string
+	accelEnabled       bool
+	loadedModels       map[string]bool
+	pendingModels      map[string]int
+	lastRequestedModel string
+	inFlight           int
+	stale              bool
+	stopping           bool
+}
+
+func (w *onnxWorkerInstance) closeDrained() {
+	if w == nil || w.drained == nil {
+		return
+	}
+	w.drainedOnce.Do(func() {
+		close(w.drained)
+	})
+}
+
+func (w *onnxWorkerInstance) waitChan() chan struct{} {
+	if w == nil {
+		return nil
+	}
+	if w.exited != nil {
+		return w.exited
+	}
+	return w.drained
 }
 
 // ONNXAdapter manages the isolated loopback onnx_server.py worker with lazy
@@ -178,9 +211,14 @@ type ONNXAdapter struct {
 	extractedModuleDir string
 	extractErr         error
 
-	launchMu sync.Mutex
-	mu       sync.Mutex
-	closed   bool
+	launchMu  sync.Mutex
+	arbiterMu sync.Mutex
+	mu        sync.Mutex
+	closed    bool
+
+	arbiter           *MemoryArbiter
+	unregisterArbiter func()
+	evictEpoch        uint64
 
 	// Adapter-scoped lifecycle context canceled by Close to abort in-flight
 	// worker startups promptly; lazily initialized if struct is zero-valued.
@@ -203,6 +241,7 @@ type ONNXAdapter struct {
 	activeInst      *onnxWorkerInstance
 	starting        map[*onnxWorkerInstance]struct{}
 	draining        map[*onnxWorkerInstance]struct{}
+	stopping        map[*onnxWorkerInstance]struct{}
 	idleTimer       *time.Timer
 	stopWg          sync.WaitGroup
 
@@ -259,7 +298,7 @@ func NewONNXAdapter(cfg ONNXConfig) (*ONNXAdapter, error) {
 
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 
-	return &ONNXAdapter{
+	adapter := &ONNXAdapter{
 		cfg:                 cfg,
 		stateDir:            cleanState,
 		baseDir:             baseDir,
@@ -274,7 +313,310 @@ func NewONNXAdapter(cfg ONNXConfig) (*ONNXAdapter, error) {
 		now:                 nowFn,
 		closeCtx:            closeCtx,
 		closeCancel:         closeCancel,
-	}, nil
+	}
+	if cfg.Arbiter != nil {
+		adapter.AttachArbiter(cfg.Arbiter)
+	}
+	return adapter, nil
+}
+
+// AttachArbiter registers ONNXAdapter as an evictable ResidentProvider on
+// arbiter so MemoryArbiter accounts for ONNX worker RAM (including starting,
+// active, draining, and stopping workers) and yields workers cleanly under
+// unified-memory pressure. Passing nil detaches any previous registration.
+func (a *ONNXAdapter) AttachArbiter(arbiter *MemoryArbiter) {
+	if a == nil {
+		return
+	}
+	a.arbiterMu.Lock()
+	defer a.arbiterMu.Unlock()
+
+	if arbiter != nil && a.isClosed() {
+		return
+	}
+	if a.arbiter == arbiter && (arbiter == nil || a.unregisterArbiter != nil) {
+		return
+	}
+	if a.unregisterArbiter != nil {
+		a.unregisterArbiter()
+		a.arbiter = nil
+		a.unregisterArbiter = nil
+	}
+	if arbiter == nil || a.isClosed() {
+		return
+	}
+	unregister := arbiter.RegisterResidentProvider(ONNXResidentProviderName, ResidentProvider{
+		Modality:     ModalityONNX,
+		Snapshot:     a.residentArbiterSnapshot,
+		MemoryBytes:  a.residentArbiterMemoryBytes,
+		ActiveModels: a.residentArbiterActiveModels,
+		Evict:        a.Evict,
+	})
+	if a.isClosed() {
+		unregister()
+		return
+	}
+	a.arbiter = arbiter
+	a.unregisterArbiter = unregister
+}
+
+// Arbiter returns the MemoryArbiter currently attached to this ONNXAdapter.
+func (a *ONNXAdapter) Arbiter() *MemoryArbiter {
+	if a == nil {
+		return nil
+	}
+	a.arbiterMu.Lock()
+	defer a.arbiterMu.Unlock()
+	return a.arbiter
+}
+
+func (a *ONNXAdapter) detachArbiter() {
+	if a == nil {
+		return
+	}
+	a.arbiterMu.Lock()
+	unregister := a.unregisterArbiter
+	a.arbiter = nil
+	a.unregisterArbiter = nil
+	a.arbiterMu.Unlock()
+	if unregister != nil {
+		unregister()
+	}
+}
+
+func (a *ONNXAdapter) notifyArbiterResidentChanged() {
+	if arb := a.Arbiter(); arb != nil {
+		arb.NotifyResidentChanged()
+	}
+}
+
+// ONNXBreakdownFromActiveModels derives a consistent retrieval/non-retrieval
+// ONNXResidentMemoryBreakdown from a single snapshot generation's active model
+// list and total resident bytes without performing a second lock read.
+func ONNXBreakdownFromActiveModels(activeModels []string, reportedTotalBytes uint64) ONNXResidentMemoryBreakdown {
+	var out ONNXResidentMemoryBreakdown
+	if len(activeModels) == 0 && reportedTotalBytes == 0 {
+		return out
+	}
+	seen := make(map[string]struct{}, len(activeModels))
+	for _, raw := range activeModels {
+		id := strings.TrimSpace(raw)
+		if id == "" || id == ONNXEngineID {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		bytes := onnxModelEstimatedBytes(id)
+		out.TotalBytes += bytes
+		out.ActiveModels = append(out.ActiveModels, id)
+		if isONNXRetrievalModelID(id) {
+			out.RetrievalBytes += bytes
+			out.RetrievalModels = append(out.RetrievalModels, id)
+		} else {
+			out.NonRetrievalBytes += bytes
+			out.NonRetrievalModels = append(out.NonRetrievalModels, id)
+		}
+	}
+	if reportedTotalBytes > out.TotalBytes {
+		extra := reportedTotalBytes - out.TotalBytes
+		out.TotalBytes = reportedTotalBytes
+		out.NonRetrievalBytes += extra
+	}
+	slices.Sort(out.ActiveModels)
+	slices.Sort(out.RetrievalModels)
+	slices.Sort(out.NonRetrievalModels)
+	return out
+}
+
+func (a *ONNXAdapter) residentArbiterSnapshot() (modelID string, bytes uint64, activeModels []string) {
+	if a == nil {
+		return "", 0, nil
+	}
+	a.mu.Lock()
+	b, hasUntaggedWorker := a.residentMemoryBreakdownLocked()
+	a.mu.Unlock()
+	if b.TotalBytes > 0 {
+		if len(b.ActiveModels) == 1 {
+			return b.ActiveModels[0], b.TotalBytes, b.ActiveModels
+		}
+		return ONNXEngineID, b.TotalBytes, b.ActiveModels
+	}
+	if hasUntaggedWorker {
+		return ONNXEngineID, onnxConservativeWorkerFloorBytes, nil
+	}
+	return "", 0, nil
+}
+
+func (a *ONNXAdapter) residentArbiterMemoryBytes() (string, uint64) {
+	modelID, bytes, _ := a.residentArbiterSnapshot()
+	return modelID, bytes
+}
+
+func (a *ONNXAdapter) residentArbiterActiveModels() []string {
+	_, _, models := a.residentArbiterSnapshot()
+	return models
+}
+
+// Evict releases resident ONNX worker memory for MemoryArbiter pressure or
+// exclusive multimodal leases. Starting workers are canceled and reaped; idle
+// workers are stopped immediately; busy workers are detached to drain cleanly
+// without aborting active requests while Evict waits on an exit barrier until
+// all starting, draining, and stopping workers have exited and been reaped.
+func (a *ONNXAdapter) Evict(ctx context.Context) error {
+	if a == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	a.mu.Lock()
+	if a.closed {
+		workersDone := a.workersDone
+		a.mu.Unlock()
+		if workersDone == nil {
+			return nil
+		}
+		select {
+		case <-workersDone:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	a.evictEpoch++
+	closeCtx, _ := a.ensureCloseContextLocked()
+
+	var startingCancels []context.CancelFunc
+	var startingToSignal []*onnxWorkerInstance
+	for inst := range a.starting {
+		if inst == nil {
+			continue
+		}
+		inst.stopping = true
+		if inst.cmd != nil {
+			a.markStoppingLocked(inst)
+			startingToSignal = append(startingToSignal, inst)
+		}
+		if inst.evictCancel != nil {
+			startingCancels = append(startingCancels, inst.evictCancel)
+		}
+	}
+
+	stopInst, legacyCmd, legacyExited := a.detachActiveServerLocked(true)
+
+	waitChans := make([]chan struct{}, 0, len(a.starting)+len(a.draining)+len(a.stopping)+1)
+	seenCh := make(map[chan struct{}]struct{})
+	addWait := func(ch chan struct{}) {
+		if ch == nil {
+			return
+		}
+		if _, dup := seenCh[ch]; dup {
+			return
+		}
+		seenCh[ch] = struct{}{}
+		waitChans = append(waitChans, ch)
+	}
+	if stopInst != nil {
+		addWait(stopInst.waitChan())
+	} else if legacyExited != nil {
+		addWait(legacyExited)
+	}
+	for inst := range a.starting {
+		addWait(inst.waitChan())
+	}
+	for inst := range a.draining {
+		addWait(inst.waitChan())
+	}
+	for inst := range a.stopping {
+		addWait(inst.waitChan())
+	}
+	a.mu.Unlock()
+
+	for _, cancel := range startingCancels {
+		cancel()
+	}
+	for _, inst := range startingToSignal {
+		if inst.cmd != nil {
+			_ = process.Signal(inst.cmd, syscall.SIGTERM)
+		}
+	}
+
+	var errs []error
+	if stopInst != nil {
+		stopErr := a.stopDetachedProcess(ctx, closeCtx, stopInst.cmd, stopInst.exited)
+		a.finishStoppingWorker(stopInst)
+		a.stopWg.Done()
+		if stopErr != nil {
+			errs = append(errs, stopErr)
+		}
+	} else if legacyCmd != nil {
+		stopErr := a.stopDetachedProcess(ctx, closeCtx, legacyCmd, legacyExited)
+		a.stopWg.Done()
+		if stopErr != nil {
+			errs = append(errs, stopErr)
+		}
+	}
+
+	for _, ch := range waitChans {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			errs = append(errs, fmt.Errorf("onnx worker still exiting or draining in-flight calls: %w", ctx.Err()))
+			return errors.Join(errs...)
+		}
+	}
+	a.notifyArbiterResidentChanged()
+	return errors.Join(errs...)
+}
+
+func (a *ONNXAdapter) stopDetachedProcess(ctx, closeCtx context.Context, cmd *exec.Cmd, exited chan struct{}) error {
+	stopCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if closeCtx != nil {
+		stopAfter := context.AfterFunc(closeCtx, cancel)
+		defer stopAfter()
+	}
+	return a.stopProcess(stopCtx, cmd, exited)
+}
+
+func (a *ONNXAdapter) markStoppingLocked(inst *onnxWorkerInstance) {
+	if inst == nil {
+		return
+	}
+	inst.stopping = true
+	if a.stopping == nil {
+		a.stopping = make(map[*onnxWorkerInstance]struct{})
+	}
+	a.stopping[inst] = struct{}{}
+}
+
+func (a *ONNXAdapter) finishStoppingWorker(inst *onnxWorkerInstance) {
+	if inst == nil {
+		return
+	}
+	// When inst has a live OS process reaper goroutine (inst.exited != nil),
+	// keep inst in a.stopping until exited closes so stopping-worker memory
+	// accounting remains active until the OS process is actually reaped.
+	if inst.exited != nil {
+		select {
+		case <-inst.exited:
+		default:
+			return
+		}
+	}
+	a.mu.Lock()
+	delete(a.starting, inst)
+	delete(a.draining, inst)
+	delete(a.stopping, inst)
+	a.mu.Unlock()
+	inst.closeDrained()
+	a.notifyArbiterResidentChanged()
 }
 
 // Installed reports whether the managed onnx-runtime Python environment (or an
@@ -598,57 +940,108 @@ func onnxModelEstimatedBytes(modelID string) uint64 {
 	}
 }
 
-// ResidentMemoryBreakdown returns an atomic single-lock split of active ONNX
-// worker memory across retrieval (embedding/reranker) and non-retrieval (OCR)
-// models. Never spawns Python or fakes non-zero numbers.
+// ResidentMemoryBreakdown returns an atomic single-lock split of active,
+// starting, draining, and stopping ONNX worker memory across retrieval
+// (embedding/reranker) and non-retrieval (OCR) models. Never spawns Python or
+// drops stopping worker accounting before the process is reaped.
 func (a *ONNXAdapter) ResidentMemoryBreakdown() ONNXResidentMemoryBreakdown {
 	if a == nil {
 		return ONNXResidentMemoryBreakdown{}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	b, _ := a.residentMemoryBreakdownLocked()
+	return b
+}
+
+func (a *ONNXAdapter) residentMemoryBreakdownLocked() (ONNXResidentMemoryBreakdown, bool) {
 	var out ONNXResidentMemoryBreakdown
+	hasUntaggedWorker := false
 	seenActive := make(map[string]struct{})
 	seenRetrieval := make(map[string]struct{})
 	seenNonRetrieval := make(map[string]struct{})
-	addModels := func(models map[string]bool) {
-		for modelID, loaded := range models {
-			if !loaded {
-				continue
+	seenInst := make(map[*onnxWorkerInstance]struct{})
+
+	addModel := func(modelID string) {
+		bytes := onnxModelEstimatedBytes(modelID)
+		out.TotalBytes += bytes
+		if _, ok := seenActive[modelID]; !ok {
+			seenActive[modelID] = struct{}{}
+			out.ActiveModels = append(out.ActiveModels, modelID)
+		}
+		if isONNXRetrievalModelID(modelID) {
+			out.RetrievalBytes += bytes
+			if _, ok := seenRetrieval[modelID]; !ok {
+				seenRetrieval[modelID] = struct{}{}
+				out.RetrievalModels = append(out.RetrievalModels, modelID)
 			}
-			bytes := onnxModelEstimatedBytes(modelID)
-			out.TotalBytes += bytes
-			if _, ok := seenActive[modelID]; !ok {
-				seenActive[modelID] = struct{}{}
-				out.ActiveModels = append(out.ActiveModels, modelID)
-			}
-			if isONNXRetrievalModelID(modelID) {
-				out.RetrievalBytes += bytes
-				if _, ok := seenRetrieval[modelID]; !ok {
-					seenRetrieval[modelID] = struct{}{}
-					out.RetrievalModels = append(out.RetrievalModels, modelID)
-				}
-			} else {
-				out.NonRetrievalBytes += bytes
-				if _, ok := seenNonRetrieval[modelID]; !ok {
-					seenNonRetrieval[modelID] = struct{}{}
-					out.NonRetrievalModels = append(out.NonRetrievalModels, modelID)
-				}
+		} else {
+			out.NonRetrievalBytes += bytes
+			if _, ok := seenNonRetrieval[modelID]; !ok {
+				seenNonRetrieval[modelID] = struct{}{}
+				out.NonRetrievalModels = append(out.NonRetrievalModels, modelID)
 			}
 		}
 	}
-	if a.cmd != nil && a.serverURL != "" {
-		addModels(a.loadedModels)
+
+	addWorker := func(inst *onnxWorkerInstance) {
+		if inst == nil {
+			return
+		}
+		if _, dup := seenInst[inst]; dup {
+			return
+		}
+		seenInst[inst] = struct{}{}
+		perWorker := make(map[string]struct{}, len(inst.loadedModels)+len(inst.pendingModels))
+		for modelID, loaded := range inst.loadedModels {
+			if loaded && strings.TrimSpace(modelID) != "" {
+				perWorker[modelID] = struct{}{}
+			}
+		}
+		for modelID, count := range inst.pendingModels {
+			if count > 0 && strings.TrimSpace(modelID) != "" {
+				perWorker[modelID] = struct{}{}
+			}
+		}
+		if len(perWorker) == 0 {
+			if fallback := strings.TrimSpace(inst.lastRequestedModel); fallback != "" {
+				perWorker[fallback] = struct{}{}
+			} else if inst.cmd != nil || inst.serverURL != "" || inst.inFlight > 0 || inst.stopping {
+				hasUntaggedWorker = true
+			}
+		}
+		for modelID := range perWorker {
+			addModel(modelID)
+		}
+	}
+
+	if a.activeInst != nil {
+		addWorker(a.activeInst)
+	} else if a.cmd != nil && a.serverURL != "" {
+		added := false
+		for modelID, loaded := range a.loadedModels {
+			if loaded && strings.TrimSpace(modelID) != "" {
+				addModel(modelID)
+				added = true
+			}
+		}
+		if !added {
+			hasUntaggedWorker = true
+		}
+	}
+	for inst := range a.starting {
+		addWorker(inst)
 	}
 	for inst := range a.draining {
-		if inst != nil && inst.cmd != nil && inst.serverURL != "" {
-			addModels(inst.loadedModels)
-		}
+		addWorker(inst)
+	}
+	for inst := range a.stopping {
+		addWorker(inst)
 	}
 	slices.Sort(out.ActiveModels)
 	slices.Sort(out.RetrievalModels)
 	slices.Sort(out.NonRetrievalModels)
-	return out
+	return out, hasUntaggedWorker
 }
 
 // ResidentMemory returns the real estimated resident RAM used by currently
@@ -813,6 +1206,7 @@ func (a *ONNXAdapter) ReloadHardwareAccel(enabled bool) {
 		stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
 		defer cancel()
 		_ = a.stopProcess(stopCtx, stopInst.cmd, stopInst.exited)
+		a.finishStoppingWorker(stopInst)
 		return
 	}
 	if legacyCmd != nil {
@@ -865,7 +1259,7 @@ func (a *ONNXAdapter) OCR(ctx context.Context, req OCRRequest) (OCRResult, error
 		return OCRResult{}, fmt.Errorf("%w: download %s in Settings > Models > Local model first", ErrONNXModelNotInstalled, ONNXModelOCRID)
 	}
 
-	baseURL, token, inst, releaseCall, err := a.acquireServer(ctx)
+	baseURL, token, inst, releaseCall, err := a.acquireServerForModel(ctx, ONNXModelOCRID)
 	if err != nil {
 		return OCRResult{}, err
 	}
@@ -984,7 +1378,7 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 		}
 		if a.activeInst != nil {
 			if !a.activeInst.stopping {
-				a.activeInst.stopping = true
+				a.markStoppingLocked(a.activeInst)
 				toStop = append(toStop, processRef{cmd: a.activeInst.cmd, exited: a.activeInst.exited})
 			}
 		} else if a.cmd != nil {
@@ -993,14 +1387,17 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 		a.clearServerLocked()
 		for inst := range a.draining {
 			if inst != nil && !inst.stopping {
-				inst.stopping = true
+				a.markStoppingLocked(inst)
 				toStop = append(toStop, processRef{cmd: inst.cmd, exited: inst.exited})
 			}
 		}
 		a.draining = nil
 		for inst := range a.starting {
 			if inst != nil {
-				inst.stopping = true
+				a.markStoppingLocked(inst)
+				if inst.evictCancel != nil {
+					inst.evictCancel()
+				}
 				startingRefs = append(startingRefs, processRef{cmd: inst.cmd, exited: inst.exited})
 			}
 		}
@@ -1012,6 +1409,7 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 	a.mu.Unlock()
 
 	if !firstClose {
+		a.detachArbiter()
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1022,6 +1420,8 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+
+	a.detachArbiter()
 
 	allRefs := make([]processRef, 0, len(toStop)+len(startingRefs))
 	allRefs = append(allRefs, toStop...)
@@ -1207,9 +1607,13 @@ func (a *ONNXAdapter) handleProxyRetrieval(upstreamPath, requiredModelID string)
 			return
 		}
 
-		baseURL, token, inst, releaseCall, err := a.acquireServer(r.Context())
+		baseURL, token, inst, releaseCall, err := a.acquireServerForModel(r.Context(), requiredModelID)
 		if err != nil {
-			writeONNXProxyError(w, http.StatusServiceUnavailable, "ONNX_SERVER_UNAVAILABLE", err.Error())
+			if code, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+				writeONNXProxyError(w, http.StatusServiceUnavailable, code, localmodels.MemoryArbiterSafeMessage(code))
+				return
+			}
+			writeONNXProxyError(w, http.StatusServiceUnavailable, "ONNX_SERVER_UNAVAILABLE", "Local ONNX server is temporarily unavailable.")
 			return
 		}
 		defer releaseCall()
@@ -1286,6 +1690,9 @@ func (a *ONNXAdapter) detachActiveServerLocked(drainIfBusy bool) (stopInst *onnx
 	if inst != nil {
 		if drainIfBusy && inst.inFlight > 0 {
 			inst.stale = true
+			if inst.drained == nil {
+				inst.drained = make(chan struct{})
+			}
 			if a.draining == nil {
 				a.draining = make(map[*onnxWorkerInstance]struct{})
 			}
@@ -1293,7 +1700,10 @@ func (a *ONNXAdapter) detachActiveServerLocked(drainIfBusy bool) (stopInst *onnx
 			return nil, nil, nil
 		}
 		if !inst.stopping {
-			inst.stopping = true
+			if inst.drained == nil {
+				inst.drained = make(chan struct{})
+			}
+			a.markStoppingLocked(inst)
 			a.stopWg.Add(1)
 			return inst, nil, nil
 		}
@@ -1307,9 +1717,70 @@ func (a *ONNXAdapter) detachActiveServerLocked(drainIfBusy bool) (stopInst *onnx
 }
 
 func (a *ONNXAdapter) acquireServer(ctx context.Context) (baseURL, token string, inst *onnxWorkerInstance, release func(), err error) {
-	desiredAccel := GetHardwareAccel(a.stateDir).Enabled
+	return a.acquireServerForModel(ctx, "")
+}
 
-	// Fast path: reuse healthy running child if hardware accel setting matches.
+func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID string) (baseURL, token string, inst *onnxWorkerInstance, release func(), err error) {
+	desiredAccel := GetHardwareAccel(a.stateDir).Enabled
+	trimmedModel := strings.TrimSpace(targetModelID)
+	requiredDelta := onnxConservativeWorkerFloorBytes
+	if trimmedModel != "" {
+		requiredDelta = onnxModelEstimatedBytes(trimmedModel)
+	}
+
+	// Determine whether this request needs incremental ONNX memory (cold start
+	// or loading a new model ID onto an already-running worker) and atomically
+	// reserve with MemoryArbiter BEFORE spawning or executing the first request.
+	var (
+		resAdm        *ResidentAdmission
+		admittedDelta uint64
+	)
+	defer func() {
+		if resAdm != nil {
+			resAdm.Release()
+		}
+	}()
+
+	admitDelta := func(arb *MemoryArbiter, delta uint64) error {
+		if resAdm != nil {
+			resAdm.Release()
+			resAdm = nil
+			admittedDelta = 0
+		}
+		adm, admErr := arb.AdmitResident(ctx, ResidentAdmissionRequest{
+			ProviderName:     ONNXResidentProviderName,
+			Modality:         ModalityONNX,
+			ModelID:          trimmedModel,
+			IncrementalBytes: delta,
+		})
+		if admErr != nil {
+			return fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
+		}
+		resAdm = adm
+		admittedDelta = delta
+		return nil
+	}
+
+	arb := a.Arbiter()
+	if arb != nil {
+		a.mu.Lock()
+		alreadyAccounted := a.activeInst != nil &&
+			a.cmd != nil && a.serverURL != "" &&
+			a.hasRunningAccel && a.runningAccel == desiredAccel &&
+			trimmedModel != "" &&
+			(a.activeInst.loadedModels[trimmedModel] || a.activeInst.pendingModels[trimmedModel] > 0)
+		a.mu.Unlock()
+		delta := requiredDelta
+		if alreadyAccounted {
+			delta = 0
+		}
+		if err := admitDelta(arb, delta); err != nil {
+			return "", "", nil, nil, err
+		}
+	}
+
+	// Fast path: reuse healthy running child if hardware accel setting matches
+	// and our arbiter admission covers any incremental footprint for targetModelID.
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -1317,16 +1788,42 @@ func (a *ONNXAdapter) acquireServer(ctx context.Context) (baseURL, token string,
 	}
 	if a.cmd != nil && a.serverURL != "" && a.hasRunningAccel && a.runningAccel == desiredAccel {
 		active := a.activeInst
-		a.inFlight++
-		if active != nil {
-			active.inFlight++
+		modelAlreadyAccounted := active != nil && trimmedModel != "" &&
+			(active.loadedModels[trimmedModel] || active.pendingModels[trimmedModel] > 0)
+		if arb == nil || admittedDelta >= requiredDelta || modelAlreadyAccounted {
+			if arb != nil {
+				if admErr := arb.CheckResidentAdmission(ModalityONNX); admErr != nil {
+					a.mu.Unlock()
+					return "", "", nil, nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
+				}
+			}
+			a.inFlight++
+			if active != nil {
+				active.inFlight++
+				if trimmedModel != "" {
+					if active.pendingModels == nil {
+						active.pendingModels = make(map[string]int)
+					}
+					active.pendingModels[trimmedModel]++
+					active.lastRequestedModel = trimmedModel
+				}
+			}
+			a.stopIdleTimerLocked()
+			u, tok := a.serverURL, a.serverToken
+			a.mu.Unlock()
+			return u, tok, active, func() { a.releaseCall(active, trimmedModel) }, nil
 		}
-		a.stopIdleTimerLocked()
-		u, tok := a.serverURL, a.serverToken
-		a.mu.Unlock()
-		return u, tok, active, func() { a.releaseCall(active) }, nil
 	}
 	a.mu.Unlock()
+
+	// If a concurrent eviction or model change invalidated our 0-delta fast path,
+	// upgrade the arbiter reservation to the full incremental footprint BEFORE
+	// taking launchMu or spawning a new worker.
+	if arb != nil && admittedDelta < requiredDelta {
+		if err := admitDelta(arb, requiredDelta); err != nil {
+			return "", "", nil, nil, err
+		}
+	}
 
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
@@ -1339,15 +1836,28 @@ func (a *ONNXAdapter) acquireServer(ctx context.Context) (baseURL, token string,
 	}
 	if a.cmd != nil && a.serverURL != "" {
 		if a.hasRunningAccel && a.runningAccel == desiredAccel {
+			if arb != nil {
+				if admErr := arb.CheckResidentAdmission(ModalityONNX); admErr != nil {
+					a.mu.Unlock()
+					return "", "", nil, nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
+				}
+			}
 			active := a.activeInst
 			a.inFlight++
 			if active != nil {
 				active.inFlight++
+				if trimmedModel != "" {
+					if active.pendingModels == nil {
+						active.pendingModels = make(map[string]int)
+					}
+					active.pendingModels[trimmedModel]++
+					active.lastRequestedModel = trimmedModel
+				}
 			}
 			a.stopIdleTimerLocked()
 			u, tok := a.serverURL, a.serverToken
 			a.mu.Unlock()
-			return u, tok, active, func() { a.releaseCall(active) }, nil
+			return u, tok, active, func() { a.releaseCall(active, trimmedModel) }, nil
 		}
 		// Hardware acceleration preference toggled: detach current worker to stop
 		// immediately if idle or drain cleanly if requests are still in flight.
@@ -1357,6 +1867,7 @@ func (a *ONNXAdapter) acquireServer(ctx context.Context) (baseURL, token string,
 			stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
 			_ = a.stopProcess(stopCtx, stopInst.cmd, stopInst.exited)
 			cancel()
+			a.finishStoppingWorker(stopInst)
 			a.stopWg.Done()
 		} else if legacyCmd != nil {
 			stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
@@ -1368,18 +1879,32 @@ func (a *ONNXAdapter) acquireServer(ctx context.Context) (baseURL, token string,
 		a.mu.Unlock()
 	}
 
-	started, err := a.startServerLocked(ctx, desiredAccel)
+	if arb != nil {
+		if admErr := arb.CheckResidentAdmission(ModalityONNX); admErr != nil {
+			return "", "", nil, nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, admErr)
+		}
+	}
+	started, err := a.startServerLocked(ctx, desiredAccel, trimmedModel)
 	if err != nil {
 		return "", "", nil, nil, err
 	}
-	return started.serverURL, started.serverToken, started, func() { a.releaseCall(started) }, nil
+	return started.serverURL, started.serverToken, started, func() { a.releaseCall(started, trimmedModel) }, nil
 }
 
-func (a *ONNXAdapter) releaseCall(inst *onnxWorkerInstance) {
+func (a *ONNXAdapter) releaseCall(inst *onnxWorkerInstance, modelID string) {
 	var toStop *onnxWorkerInstance
 	a.mu.Lock()
-	if inst != nil && inst.inFlight > 0 {
-		inst.inFlight--
+	if inst != nil {
+		if inst.inFlight > 0 {
+			inst.inFlight--
+		}
+		if modelID != "" && inst.pendingModels != nil {
+			if inst.pendingModels[modelID] > 1 {
+				inst.pendingModels[modelID]--
+			} else {
+				delete(inst.pendingModels, modelID)
+			}
+		}
 	}
 	if a.activeInst == inst {
 		if a.inFlight > 0 {
@@ -1389,7 +1914,7 @@ func (a *ONNXAdapter) releaseCall(inst *onnxWorkerInstance) {
 			a.resetIdleTimerLocked()
 		}
 	} else if !a.closed && inst != nil && inst.stale && inst.inFlight == 0 && !inst.stopping {
-		inst.stopping = true
+		a.markStoppingLocked(inst)
 		a.stopWg.Add(1)
 		toStop = inst
 	}
@@ -1401,9 +1926,7 @@ func (a *ONNXAdapter) releaseCall(inst *onnxWorkerInstance) {
 			stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
 			_ = a.stopProcess(stopCtx, toStop.cmd, toStop.exited)
 			cancel()
-			a.mu.Lock()
-			delete(a.draining, toStop)
-			a.mu.Unlock()
+			a.finishStoppingWorker(toStop)
 		}()
 	}
 }
@@ -1440,6 +1963,7 @@ func (a *ONNXAdapter) reclaimIfIdle(expectedCmd *exec.Cmd) {
 		stopCtx, cancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
 		defer cancel()
 		_ = a.stopProcess(stopCtx, stopInst.cmd, stopInst.exited)
+		a.finishStoppingWorker(stopInst)
 		return
 	}
 	if legacyCmd != nil {
@@ -1517,7 +2041,7 @@ func (a *ONNXAdapter) resolveModuleDir() (string, error) {
 	return a.extractedModuleDir, nil
 }
 
-func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnabled bool) (*onnxWorkerInstance, error) {
+func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnabled bool, targetModelID string) (*onnxWorkerInstance, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1594,6 +2118,7 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 		_ = stdoutPipe.Close()
 		return nil, errors.New("onnx adapter is closed")
 	}
+	startEvictEpoch := a.evictEpoch
 	closeCtx, _ := a.ensureCloseContextLocked()
 	a.stopWg.Add(1)
 	a.mu.Unlock()
@@ -1613,12 +2138,23 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 	}
 
 	exited := make(chan struct{})
+	drained := make(chan struct{})
+	startCtx, cancel := context.WithTimeout(ctx, a.effectiveStartupTimeout())
+	defer cancel()
+	pending := make(map[string]int, 1)
+	if trimmed := strings.TrimSpace(targetModelID); trimmed != "" {
+		pending[trimmed] = 1
+	}
 	inst := &onnxWorkerInstance{
-		cmd:          cmd,
-		exited:       exited,
-		serverToken:  token,
-		accelEnabled: hardwareAccelEnabled,
-		loadedModels: make(map[string]bool),
+		cmd:                cmd,
+		exited:             exited,
+		drained:            drained,
+		evictCancel:        cancel,
+		serverToken:        token,
+		accelEnabled:       hardwareAccelEnabled,
+		loadedModels:       make(map[string]bool),
+		pendingModels:      pending,
+		lastRequestedModel: strings.TrimSpace(targetModelID),
 	}
 
 	type readyMsg struct {
@@ -1632,8 +2168,11 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 
 	// Drain stdoutPipe completely before calling process.Wait(cmd) to satisfy
 	// os/exec.Cmd.StdoutPipe's contract and avoid closing the pipe fd while the
-	// ready scanner is still reading.
+	// ready scanner is still reading. Stopping-worker accounting stays active
+	// until process.Wait/WaitEmpty/Release reap the OS process.
 	go func() {
+		defer a.notifyArbiterResidentChanged()
+		defer inst.closeDrained()
 		defer close(exited)
 		scanner := bufio.NewScanner(stdoutPipe)
 		scanner.Buffer(make([]byte, 1024), 64<<10)
@@ -1671,19 +2210,24 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 		}
 		delete(a.starting, inst)
 		delete(a.draining, inst)
+		delete(a.stopping, inst)
 		a.mu.Unlock()
 	}()
 
 	// Register the live starting worker before blocking on the ready handshake
-	// so concurrent Close sees and signals this process immediately.
+	// so concurrent Close, Evict, and MemoryArbiter accounting immediately see
+	// its pre-execution footprint and can signal it.
 	a.mu.Lock()
-	if a.closed {
-		inst.stopping = true
+	if a.closed || a.evictEpoch != startEvictEpoch {
+		a.markStoppingLocked(inst)
 		a.mu.Unlock()
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
-		return nil, errors.New("onnx adapter closed during startup")
+		if a.closed {
+			return nil, errors.New("onnx adapter closed during startup")
+		}
+		return nil, fmt.Errorf("%w: evicted during startup", ErrONNXServerFailed)
 	}
 	if a.starting == nil {
 		a.starting = make(map[*onnxWorkerInstance]struct{})
@@ -1691,14 +2235,13 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 	a.starting[inst] = struct{}{}
 	a.mu.Unlock()
 
-	unregisterStarting := func() {
+	moveStartingToStopping := func() {
 		a.mu.Lock()
 		delete(a.starting, inst)
+		a.markStoppingLocked(inst)
 		a.mu.Unlock()
 	}
 
-	startCtx, cancel := context.WithTimeout(ctx, a.effectiveStartupTimeout())
-	defer cancel()
 	stopCloseCancel := context.AfterFunc(closeCtx, cancel)
 	defer stopCloseCancel()
 
@@ -1706,7 +2249,7 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 	select {
 	case ready = <-readyCh:
 	case readErr := <-readErrCh:
-		unregisterStarting()
+		moveStartingToStopping()
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
@@ -1715,24 +2258,27 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 		}
 		return nil, fmt.Errorf("%w: %s", ErrONNXServerFailed, formatCLIExitError(readErr, stderrBuf.String()))
 	case <-exited:
-		unregisterStarting()
+		moveStartingToStopping()
 		if closeCtx.Err() != nil {
 			return nil, errors.New("onnx adapter closed during startup")
 		}
 		return nil, fmt.Errorf("%w: exited during startup: %s", ErrONNXServerFailed, sanitizeCLIDiagnostic(stderrBuf.String()))
 	case <-closeCtx.Done():
-		unregisterStarting()
+		moveStartingToStopping()
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
 		return nil, errors.New("onnx adapter closed during startup")
 	case <-startCtx.Done():
-		unregisterStarting()
+		moveStartingToStopping()
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
 		if closeCtx.Err() != nil {
 			return nil, errors.New("onnx adapter closed during startup")
+		}
+		if a.isEvictedSince(startEvictEpoch) {
+			return nil, fmt.Errorf("%w: evicted during startup", ErrONNXServerFailed)
 		}
 		return nil, fmt.Errorf("%w: startup timed out: %w", ErrONNXServerFailed, startCtx.Err())
 	}
@@ -1740,7 +2286,7 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 	rawURL := fmt.Sprintf("http://127.0.0.1:%d", ready.Port)
 	validURL := validatedLoopbackHTTPURL(rawURL)
 	if validURL == "" {
-		unregisterStarting()
+		moveStartingToStopping()
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
@@ -1749,13 +2295,24 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 
 	a.mu.Lock()
 	delete(a.starting, inst)
-	if a.closed || inst.stopping {
-		inst.stopping = true
+	var arbBlockedErr error
+	if arb := a.Arbiter(); arb != nil {
+		arbBlockedErr = arb.CheckResidentAdmission(ModalityONNX)
+	}
+	if a.closed || inst.stopping || a.evictEpoch != startEvictEpoch || arbBlockedErr != nil {
+		closedNow := a.closed
+		a.markStoppingLocked(inst)
 		a.mu.Unlock()
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.effectiveGracefulStopTimeout())
 		_ = a.stopProcess(stopCtx, cmd, exited)
 		stopCancel()
-		return nil, errors.New("onnx adapter closed during startup")
+		if arbBlockedErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrONNXServerFailed, arbBlockedErr)
+		}
+		if closedNow {
+			return nil, errors.New("onnx adapter closed during startup")
+		}
+		return nil, fmt.Errorf("%w: evicted during startup", ErrONNXServerFailed)
 	}
 	select {
 	case <-exited:
@@ -1781,6 +2338,12 @@ func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnable
 	releaseStartupTrack()
 	a.mu.Unlock()
 	return inst, nil
+}
+
+func (a *ONNXAdapter) isEvictedSince(epoch uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.evictEpoch != epoch
 }
 
 func (a *ONNXAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited chan struct{}) error {

@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
 
 const maxControlBodyBytes = 64 << 10
@@ -332,15 +334,25 @@ func writeControlGatewayErr(w http.ResponseWriter, err error, snap StatusSnapsho
 	msg := err.Error()
 	var gErr *GatewayError
 	if errors.As(err, &gErr) {
-		if gErr.Status > 0 {
-			status = gErr.Status
-		}
-		if gErr.Code != "" {
+		if localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
+			status = http.StatusServiceUnavailable
 			code = gErr.Code
+			msg = localmodels.MemoryArbiterSafeMessage(gErr.Code)
+		} else {
+			if gErr.Status > 0 {
+				status = gErr.Status
+			}
+			if gErr.Code != "" {
+				code = gErr.Code
+			}
+			if gErr.Message != "" {
+				msg = gErr.Message
+			}
 		}
-		if gErr.Message != "" {
-			msg = gErr.Message
-		}
+	} else if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		status = http.StatusServiceUnavailable
+		code = arbCode
+		msg = localmodels.MemoryArbiterSafeMessage(arbCode)
 	}
 	encoded, encErr := marshalJSONResponse(map[string]any{
 		"version": 1,

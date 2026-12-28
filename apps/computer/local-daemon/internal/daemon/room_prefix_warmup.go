@@ -188,7 +188,20 @@ func (d *Daemon) hasActiveRoomWarmupBlocker(agentID string) bool {
 	d.modelInvokeMu.Lock()
 	activeInvokes := len(d.modelInvokes)
 	d.modelInvokeMu.Unlock()
-	return activeInvokes > 0
+	if activeInvokes > 0 {
+		return true
+	}
+	return d.hasArbiterWarmupContention()
+}
+
+func (d *Daemon) hasArbiterWarmupContention() bool {
+	if d == nil || d.localMedia == nil {
+		return false
+	}
+	if arb := d.localMedia.Arbiter(); arb != nil {
+		return !arb.AllowSpeculativeWarmup()
+	}
+	return false
 }
 
 // clearRoomWarmupSlotLocked clears the active Layer-2 warm-up slot and returns
@@ -538,6 +551,16 @@ func (d *Daemon) runRoomPrefixWarmup(
 	case <-timer.C:
 	}
 
+	if d.hasArbiterWarmupContention() {
+		slog.Debug("local_models.room_prefix_warmup_skipped",
+			"agent_id", target.agentID,
+			"room_id", target.roomID,
+			"model", target.req.Model,
+			"engine", target.req.Engine,
+			"reason", "arbiter_contention",
+		)
+		return
+	}
 	if d.hasActiveRoomWarmupBlocker(target.agentID) || !d.roomWarmupStillEligible(target.roomID, target.contextKey, gen, expectedEpoch) {
 		return
 	}
@@ -566,6 +589,16 @@ func (d *Daemon) runRoomPrefixWarmup(
 			"model", target.req.Model,
 			"engine", target.req.Engine,
 			"reason", "session_has_history",
+		)
+		return
+	}
+	if d.hasArbiterWarmupContention() {
+		slog.Debug("local_models.room_prefix_warmup_skipped",
+			"agent_id", target.agentID,
+			"room_id", target.roomID,
+			"model", target.req.Model,
+			"engine", target.req.Engine,
+			"reason", "arbiter_contention",
 		)
 		return
 	}

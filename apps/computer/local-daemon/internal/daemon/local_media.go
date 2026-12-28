@@ -174,6 +174,14 @@ type localModelEngineTelemetryScraper interface {
 	ScrapeEngineTelemetry(ctx context.Context) (localmodels.EngineTelemetrySnapshot, error)
 }
 
+type localModelPinnedChecker interface {
+	IsModelPinned(modelID string) bool
+}
+
+type localModelAuxiliaryFootprintProvider interface {
+	LoadedAuxiliaryModels() []localmodels.AuxiliaryModelFootprint
+}
+
 // NewLocalMediaService builds a LocalMediaService with safe 24 GiB defaults.
 func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 	arbiter := opts.Arbiter
@@ -245,10 +253,13 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 			BaseDirectory:  modelBaseDir,
 			ToolsDirectory: opts.ToolsDirectory,
 			ExtraPathDirs:  extraPathDirs,
+			Arbiter:        arbiter,
 		})
 		if err != nil {
 			return nil, err
 		}
+	} else if arbiter != nil {
+		onnxAdapter.AttachArbiter(arbiter)
 	}
 	listenAddr := strings.TrimSpace(opts.ListenAddress)
 	if listenAddr == "" {
@@ -332,7 +343,7 @@ func resolveDefaultLocalMedia(explicit *LocalMediaService, stateDirectory string
 	var llmCtrl multimodal.LLMController
 	if lib != nil {
 		snapReader, hasSnap := lib.(localModelSnapshotReader)
-		llmCtrl = multimodal.NewSnapshotLLMController(
+		snapCtrl := multimodal.NewSnapshotLLMController(
 			func() *wire.LocalModelsSnapshot {
 				if !hasSnap {
 					return nil
@@ -357,6 +368,29 @@ func resolveDefaultLocalMedia(explicit *LocalMediaService, stateDirectory string
 				return nil
 			},
 		)
+		if pinnedChecker, ok := lib.(localModelPinnedChecker); ok {
+			snapCtrl.WithPinnedCheck(pinnedChecker.IsModelPinned)
+		}
+		if auxProv, ok := lib.(localModelAuxiliaryFootprintProvider); ok {
+			snapCtrl.WithAuxiliaryModels(func() []multimodal.LoadedModelInfo {
+				auxList := auxProv.LoadedAuxiliaryModels()
+				if len(auxList) == 0 {
+					return nil
+				}
+				out := make([]multimodal.LoadedModelInfo, 0, len(auxList))
+				for _, aux := range auxList {
+					out = append(out, multimodal.LoadedModelInfo{
+						ID:          aux.ID,
+						Engine:      aux.Engine,
+						MemoryBytes: aux.MemoryBytes,
+						Pinned:      aux.Pinned,
+						State:       aux.State,
+					})
+				}
+				return out
+			})
+		}
+		llmCtrl = snapCtrl
 	}
 	arbiter := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
 		HostTotalMemoryBytes:     hostTotal,
@@ -583,6 +617,15 @@ func (s *LocalMediaService) StatusPayload() map[string]any {
 	return s.StatusPayloadContext(context.Background())
 }
 
+// Arbiter returns the MemoryArbiter coordinating unified memory for this
+// local media service, or nil when unconfigured.
+func (s *LocalMediaService) Arbiter() *multimodal.MemoryArbiter {
+	if s == nil {
+		return nil
+	}
+	return s.arbiter
+}
+
 // ArbiterStatus returns the current multimodal MemoryArbiter snapshot without
 // performing any subprocess or network I/O.
 func (s *LocalMediaService) ArbiterStatus() (multimodal.ArbiterStatus, bool) {
@@ -798,23 +841,33 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 	mf := s.mflux.Status()
 	wv := s.wanVideo.Status()
 	ox := s.onnx.Status()
+	// Capture one consistent arbiter snapshot generation containing live LLMs,
+	// active reservations, ONNX, and Audio resident providers together so
+	// TotalResidentBytes and all breakdown fields come from a single generation.
 	arb := s.arbiter.Status()
 	var onnxBreakdown multimodal.ONNXResidentMemoryBreakdown
-	if s.onnx != nil {
+	if s.arbiter.HasResidentProviderForModality(multimodal.ModalityONNX) {
+		onnxBreakdown = multimodal.ONNXBreakdownFromActiveModels(arb.ONNXActiveModels, arb.ONNXResidentBytes)
+	} else if s.onnx != nil {
 		onnxBreakdown = s.onnx.ResidentMemoryBreakdown()
 		arb.ONNXResidentBytes = onnxBreakdown.TotalBytes
 		arb.ONNXActiveModels = onnxBreakdown.ActiveModels
+		arb.TotalResidentBytes = multimodal.ComputeArbiterTotalResidentBytes(arb, 0)
 	}
-	s.mu.Lock()
-	audioProbe := s.audioMemoryProbe
-	s.mu.Unlock()
-	if audioProbe != nil {
-		audioBytes, audioModels := audioProbe()
-		arb.AudioResidentBytes = audioBytes
-		arb.AudioActiveModels = audioModels
+	if !s.arbiter.HasResidentProviderForModality(multimodal.ModalityAudio) {
+		s.mu.Lock()
+		audioProbe := s.audioMemoryProbe
+		s.mu.Unlock()
+		if audioProbe != nil {
+			audioBytes, audioModels := audioProbe()
+			arb.AudioResidentBytes = audioBytes
+			arb.AudioActiveModels = audioModels
+			arb.TotalResidentBytes = multimodal.ComputeArbiterTotalResidentBytes(arb, 0)
+		}
 	}
 	// Deduplicate MLX Audio arbiter leases from the generic active_multimodal_bytes
-	// bucket so Audio memory is counted exactly once across dedicated audio + media segments.
+	// bucket without changing TotalResidentBytes (already single-counted in
+	// ComputeArbiterTotalResidentBytes).
 	if arb.ActiveModality == string(multimodal.ModalityAudio) && arb.ActiveMultimodalBytes > 0 {
 		if arb.ActiveMultimodalBytes > arb.AudioResidentBytes {
 			arb.AudioResidentBytes = arb.ActiveMultimodalBytes
@@ -1008,9 +1061,14 @@ func (s *LocalMediaService) OCR(ctx context.Context, rawPayload json.RawMessage)
 	})
 	if err != nil {
 		_, code := classifyLocalMediaError(err)
+		msg := err.Error()
+		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+			code = arbCode
+			msg = localmodels.MemoryArbiterSafeMessage(arbCode)
+		}
 		return nil, &multimodal.ManagerActionError{
 			Code:    code,
-			Message: err.Error(),
+			Message: msg,
 		}
 	}
 	return map[string]any{
@@ -1388,7 +1446,13 @@ func (s *LocalMediaService) handleOCR(w http.ResponseWriter, r *http.Request) {
 	res, err := s.onnx.OCR(r.Context(), req)
 	if err != nil {
 		status, code := classifyLocalMediaError(err)
-		writeLocalMediaError(w, status, code, err.Error())
+		msg := err.Error()
+		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+			status = http.StatusServiceUnavailable
+			code = arbCode
+			msg = localmodels.MemoryArbiterSafeMessage(arbCode)
+		}
+		writeLocalMediaError(w, status, code, msg)
 		return
 	}
 	writeLocalMediaJSON(w, http.StatusOK, res)
@@ -2026,6 +2090,10 @@ func classifyLocalMediaError(err error) (int, string) {
 		errors.Is(err, multimodal.ErrONNXNotInstalled),
 		errors.Is(err, multimodal.ErrONNXModelNotInstalled):
 		return http.StatusServiceUnavailable, "LOCAL_MEDIA_NOT_INSTALLED"
+	case errors.Is(err, multimodal.ErrMemoryArbiterExclusiveLeaseActive):
+		return http.StatusServiceUnavailable, multimodal.CodeArbiterExclusiveLeaseActive
+	case errors.Is(err, multimodal.ErrMemoryArbiterInsufficientHeadroom):
+		return http.StatusServiceUnavailable, multimodal.CodeArbiterInsufficientHeadroom
 	case errors.Is(err, multimodal.ErrExceedsMemoryBudget),
 		errors.Is(err, multimodal.ErrUnsupportedHeavyVideoModel):
 		return http.StatusConflict, "MEMORY_BUDGET_EXCEEDED"

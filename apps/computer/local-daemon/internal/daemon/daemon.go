@@ -818,6 +818,19 @@ func New(options Options) (*Daemon, error) {
 	if localMedia != nil {
 		sharedArbiter = localMedia.arbiter
 	}
+	if sharedArbiter != nil && options.LocalModels != nil {
+		if setter, ok := options.LocalModels.(interface {
+			SetMemoryArbiter(localmodels.MemoryArbiterGuard)
+		}); ok {
+			hasExisting := false
+			if checker, ok := options.LocalModels.(interface{ HasMemoryArbiter() bool }); ok {
+				hasExisting = checker.HasMemoryArbiter()
+			}
+			if options.LocalMedia != nil || !hasExisting {
+				setter.SetMemoryArbiter(sharedArbiter)
+			}
+		}
+	}
 	audioProvider := resolveDefaultAudioProvider(options.AudioProvider, options.StateDirectory, options.LocalModels, sharedArbiter)
 	if localMedia != nil && audioProvider != nil {
 		localMedia.SetAudioMemoryProbe(audioProvider.ResidentMemory)

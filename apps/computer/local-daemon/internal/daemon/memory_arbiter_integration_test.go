@@ -1,0 +1,518 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+)
+
+type panicEnsureLocalModels struct {
+	mu           sync.Mutex
+	activeLeases int
+	releases     int
+}
+
+func (p *panicEnsureLocalModels) ResolvePiModel(string) localmodels.PiModelBinding {
+	return localmodels.PiModelBinding{}
+}
+func (p *panicEnsureLocalModels) Act(context.Context, localmodels.Action, time.Time) (*wire.LocalModelActionRefusal, bool) {
+	return nil, true
+}
+func (p *panicEnsureLocalModels) Refresh(context.Context) wire.LocalModelsSnapshot {
+	return wire.LocalModelsSnapshot{Available: true}
+}
+func (p *panicEnsureLocalModels) EnsureLoaded(context.Context, string) error {
+	panic("simulated EnsureLoaded panic")
+}
+func (p *panicEnsureLocalModels) IsStandbyModel(string) bool                   { return false }
+func (p *panicEnsureLocalModels) WillLoad(string) bool                         { return false }
+func (p *panicEnsureLocalModels) IsLoadedHealthy(context.Context, string) bool { return true }
+func (p *panicEnsureLocalModels) AcquireUse(piModel string) func() {
+	_, rel, _ := p.AcquireUseChecked(piModel)
+	return rel
+}
+func (p *panicEnsureLocalModels) HasPendingUnload() bool                   { return false }
+func (p *panicEnsureLocalModels) WaitPendingUnloads(context.Context) error { return nil }
+func (p *panicEnsureLocalModels) RequiresUseLease(string) bool             { return true }
+func (p *panicEnsureLocalModels) IsModelLoadedReady(string) bool           { return true }
+func (p *panicEnsureLocalModels) ResolveDefaultLocalPiModel() string {
+	return "localmodels-omlx/chat-8b"
+}
+func (p *panicEnsureLocalModels) AcquireUseChecked(piModel string) (string, func(), bool) {
+	p.mu.Lock()
+	p.activeLeases++
+	p.mu.Unlock()
+	var once sync.Once
+	return piModel, func() {
+		once.Do(func() {
+			p.mu.Lock()
+			p.activeLeases--
+			p.releases++
+			p.mu.Unlock()
+		})
+	}, true
+}
+
+type piOperationResolver struct {
+	workingDirectory string
+	model            string
+}
+
+func (r piOperationResolver) Resolve(_ context.Context, _ protocol.Command, _ json.RawMessage) (provider.OperationSpec, error) {
+	return provider.OperationSpec{
+		Provider:         "pi",
+		Model:            r.model,
+		WorkingDirectory: r.workingDirectory,
+	}, nil
+}
+
+type arbiterDeniedLocalModels struct {
+	err error
+}
+
+func (a *arbiterDeniedLocalModels) ResolvePiModel(string) localmodels.PiModelBinding {
+	return localmodels.PiModelBinding{}
+}
+func (a *arbiterDeniedLocalModels) Act(context.Context, localmodels.Action, time.Time) (*wire.LocalModelActionRefusal, bool) {
+	return nil, true
+}
+func (a *arbiterDeniedLocalModels) Refresh(context.Context) wire.LocalModelsSnapshot {
+	return wire.LocalModelsSnapshot{Available: true}
+}
+func (a *arbiterDeniedLocalModels) EnsureLoaded(context.Context, string) error   { return a.err }
+func (a *arbiterDeniedLocalModels) IsStandbyModel(string) bool                   { return false }
+func (a *arbiterDeniedLocalModels) WillLoad(string) bool                         { return true }
+func (a *arbiterDeniedLocalModels) IsLoadedHealthy(context.Context, string) bool { return false }
+func (a *arbiterDeniedLocalModels) AcquireUse(string) func()                     { return func() {} }
+func (a *arbiterDeniedLocalModels) HasPendingUnload() bool                       { return false }
+func (a *arbiterDeniedLocalModels) WaitPendingUnloads(context.Context) error     { return nil }
+func (a *arbiterDeniedLocalModels) RequiresUseLease(string) bool                 { return true }
+func (a *arbiterDeniedLocalModels) IsModelLoadedReady(string) bool               { return false }
+func (a *arbiterDeniedLocalModels) ResolveDefaultLocalPiModel() string {
+	return "localmodels-omlx/chat-8b"
+}
+func (a *arbiterDeniedLocalModels) AcquireUseChecked(string) (string, func(), bool) {
+	return "", func() {}, false
+}
+func (a *arbiterDeniedLocalModels) CheckModelExecutionAllowed(string) error { return a.err }
+
+func TestDaemonNewWiresLocalMediaArbiterIntoLibraryAndWarmupSkipsOnContention(t *testing.T) {
+	t.Parallel()
+
+	lib := localmodels.New(localmodels.Options{
+		StateDirectory: t.TempDir(),
+		IdleUnloadTTL:  -1,
+	})
+	t.Cleanup(lib.Close)
+
+	arb := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		SafeBudgetBytes:      15*1024*1024*1024 + 512*1024*1024,
+		PinnedBytes:          1 << 30,
+	})
+	t.Cleanup(arb.Close)
+
+	localMedia, err := NewLocalMediaService(LocalMediaOptions{
+		Arbiter:        arb,
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	t.Cleanup(func() { _ = localMedia.Close(context.Background()) })
+
+	stream := &fakeStream{}
+	d, err := newTestDaemon(t, Options{
+		ComputerID:        "computer-arb-wire",
+		ControlPlane:      fakeControlPlane{stream: stream},
+		IdentityStore:     fakeStore{},
+		OperationResolver: prepareOperationResolver{workingDirectory: t.TempDir()},
+		LocalModels:       lib,
+		LocalMedia:        localMedia,
+	})
+	if err != nil {
+		t.Fatalf("newTestDaemon: %v", err)
+	}
+
+	// P1-1: Daemon.New MUST automatically wire LocalMedia's shared arbiter into Library.
+	if !lib.HasMemoryArbiter() {
+		t.Fatal("Daemon.New did not wire shared MemoryArbiter into LocalModels Library")
+	}
+
+	// P1-2: Layer-2 room prefix warm-up reports contention while ExclusiveLease or
+	// SoftYield/Coexist lease is active and clears immediately on release.
+	if d.hasArbiterWarmupContention() {
+		t.Fatal("hasArbiterWarmupContention = true while arbiter is idle")
+	}
+	exLease, err := arb.AcquireExclusive(context.Background(), multimodal.LeaseRequest{
+		Modality:           multimodal.ModalityVideo,
+		ModelID:            multimodal.PresetWan21T2V13BID,
+		EstimatedPeakBytes: 13 << 30,
+	})
+	if err != nil {
+		t.Fatalf("AcquireExclusive: %v", err)
+	}
+	if !d.hasArbiterWarmupContention() || !d.hasActiveRoomWarmupBlocker("agent-1") {
+		exLease.Release()
+		t.Fatal("Layer-2 room prefix warmup failed to detect active arbiter contention")
+	}
+	exLease.Release()
+	if d.hasArbiterWarmupContention() {
+		t.Fatal("hasArbiterWarmupContention remained true after ExclusiveLease release")
+	}
+}
+
+func TestLocalMediaStatusPayloadConsistentSingleGeneration(t *testing.T) {
+	t.Parallel()
+
+	arb := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		SafeBudgetBytes:      16 << 30,
+		PinnedBytes:          1 << 30,
+	})
+	t.Cleanup(arb.Close)
+
+	svc, err := NewLocalMediaService(LocalMediaOptions{
+		Arbiter:        arb,
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+	// Register both ONNX and Audio ResidentProviders after NewLocalMediaService
+	// initializes its default ONNXAdapter so Status() produces all breakdown
+	// fields from one consistent snapshot generation.
+	arb.RegisterResidentProvider(multimodal.ONNXResidentProviderName, multimodal.ResidentProvider{
+		Modality: multimodal.ModalityONNX,
+		Snapshot: func() (string, uint64, []string) {
+			total := uint64(750_000_000 + 512*(1<<20))
+			return multimodal.ONNXEngineID, total, []string{multimodal.ONNXModelEmbeddingID, multimodal.ONNXModelOCRID}
+		},
+	})
+	arb.RegisterResidentProvider("audio_provider_mlx", multimodal.ResidentProvider{
+		Modality: multimodal.ModalityAudio,
+		Snapshot: func() (string, uint64, []string) {
+			return multimodal.ModelIDQwen3ASR8Bit, 3_400_000_000, []string{multimodal.ModelIDQwen3ASR8Bit}
+		},
+	})
+
+	// Set a deliberately stale/conflicting out-of-band audio probe to prove
+	// statusPayloadWithManagerStatus trusts the single-generation arbiter snapshot
+	// rather than overwriting AudioResidentBytes out of band!
+	svc.SetAudioMemoryProbe(func() (uint64, []string) {
+		return 999_999_999, []string{"stale-out-of-band-audio"}
+	})
+
+	payload := svc.StatusPayloadContext(context.Background())
+	gotArb, ok := payload["arbiter"].(multimodal.ArbiterStatus)
+	if !ok {
+		t.Fatalf("arbiter payload type = %T, want multimodal.ArbiterStatus", payload["arbiter"])
+	}
+	wantONNX := uint64(750_000_000 + 512*(1<<20))
+	if gotArb.ONNXResidentBytes != wantONNX ||
+		gotArb.ONNXRetrievalResidentBytes != 750_000_000 ||
+		gotArb.ONNXResidentBytes-gotArb.ONNXRetrievalResidentBytes != 512*(1<<20) {
+		t.Fatalf("ONNX breakdown inconsistent: %+v", gotArb)
+	}
+	if gotArb.AudioResidentBytes != 3_400_000_000 || len(gotArb.AudioActiveModels) != 1 || gotArb.AudioActiveModels[0] != multimodal.ModelIDQwen3ASR8Bit {
+		t.Fatalf("AudioResidentBytes overwritten by stale out-of-band probe: %+v", gotArb)
+	}
+	wantTotal := uint64(1<<30) + wantONNX + 3_400_000_000
+	if gotArb.TotalResidentBytes != wantTotal {
+		t.Fatalf("TotalResidentBytes = %d, want %d (status=%+v)", gotArb.TotalResidentBytes, wantTotal, gotArb)
+	}
+}
+
+func TestEnsureAndAcquireLocalModelUsePanicSafePerRoundDefer(t *testing.T) {
+	t.Parallel()
+
+	lm := &panicEnsureLocalModels{}
+	stream := &fakeStream{}
+	d, err := newTestDaemon(t, Options{
+		ComputerID:        "computer-panic-lease",
+		ControlPlane:      fakeControlPlane{stream: stream},
+		IdentityStore:     fakeStore{},
+		OperationResolver: prepareOperationResolver{workingDirectory: t.TempDir()},
+		LocalModels:       lm,
+	})
+	if err != nil {
+		t.Fatalf("newTestDaemon: %v", err)
+	}
+
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		_, _, _, _ = d.ensureAndAcquireLocalModelUse(context.Background(), "pi", "localmodels-omlx/chat-8b")
+	}()
+	if !panicked {
+		t.Fatal("expected EnsureLoaded panic to propagate")
+	}
+
+	lm.mu.Lock()
+	active := lm.activeLeases
+	releases := lm.releases
+	lm.mu.Unlock()
+	if active != 0 || releases != 1 {
+		t.Fatalf("panic leaked local model use lease: active=%d releases=%d (want 0, 1)", active, releases)
+	}
+}
+
+func TestDaemonArbiterDenialSafeErrorsRetryableAndNotStandby(t *testing.T) {
+	t.Parallel()
+
+	secretModelAndBytes := "internal-secret-model-70b requested 14123456789 bytes vs wan2.1 13987654321 bytes"
+	arbErr := &localmodels.LocalModelLoadError{
+		Code:      localmodels.CodeMemoryArbiterExclusiveLeaseActive,
+		ModelID:   "localmodels-omlx/secret-model-70b",
+		Retryable: true,
+		Cause:     fmt.Errorf("%s", secretModelAndBytes),
+	}
+
+	// 1. operations.go + operation_start_prepare.go: emits retryable=true and sanitized
+	// failure.detail without leaking internal model names or byte numbers.
+	t.Run("OperationStartEmitsRetryableAndSafeDetail", func(t *testing.T) {
+		t.Parallel()
+		stream := &fakeStream{}
+		d, err := newTestDaemon(t, Options{
+			ComputerID:        "computer-1",
+			ControlPlane:      fakeControlPlane{stream: stream},
+			IdentityStore:     fakeStore{},
+			OperationResolver: piOperationResolver{workingDirectory: t.TempDir(), model: "localmodels-omlx/secret-model-70b"},
+			LocalModels:       &arbiterDeniedLocalModels{err: arbErr},
+		})
+		if err != nil {
+			t.Fatalf("newTestDaemon: %v", err)
+		}
+		d.runtimeFailureDetail.Store(true)
+		d.operationStream = stream
+		t.Cleanup(d.WaitForOperations)
+
+		start := daemonOperationStart("op-arb-retryable", "agent-1")
+		start.RuntimeType = "pi"
+		start.Payload = mustJSON(map[string]any{
+			"kind":    "run.start",
+			"runtime": map[string]any{"type": "pi", "model": "localmodels-omlx/secret-model-70b"},
+			"input":   map[string]any{"type": "text", "text": "hello"},
+		})
+		if err := d.handleOperationStart(context.Background(), stream, start); err != nil {
+			t.Fatalf("handleOperationStart: %v", err)
+		}
+		d.WaitForOperations()
+
+		var failedEvent *protocol.Event
+		for _, ev := range stream.snapshotEvents() {
+			if ev.Type == protocol.EventOperationFailed && ev.OperationID == "op-arb-retryable" {
+				cp := ev
+				failedEvent = &cp
+				break
+			}
+		}
+		if failedEvent == nil {
+			t.Fatalf("missing operation.failed event; events=%+v", stream.snapshotEvents())
+		}
+		rawPayload := string(failedEvent.Payload)
+		if strings.Contains(rawPayload, "internal-secret-model-70b") || strings.Contains(rawPayload, "14123456789") || strings.Contains(rawPayload, "13987654321") {
+			t.Fatalf("operation.failed leaked internal arbiter details: %s", rawPayload)
+		}
+		var doc struct {
+			Retryable bool `json:"retryable"`
+			Failure   struct {
+				Detail string `json:"detail"`
+			} `json:"failure"`
+		}
+		if err := json.Unmarshal(failedEvent.Payload, &doc); err != nil {
+			t.Fatalf("unmarshal operation.failed payload: %v", err)
+		}
+		if !doc.Retryable {
+			t.Fatalf("operation.failed retryable = false, want true (payload=%s)", rawPayload)
+		}
+		wantSafe := localmodels.MemoryArbiterSafeMessage(localmodels.CodeMemoryArbiterExclusiveLeaseActive)
+		if doc.Failure.Detail != wantSafe {
+			t.Fatalf("operation.failed failure.detail = %q, want %q", doc.Failure.Detail, wantSafe)
+		}
+	})
+
+	// 2. model_invoke.go (!wake branch): arbiter denial emits failure_code="runtime_unavailable"
+	// (NOT "local_model_standby"), does NOT increment standby reject counter, and sanitizes reason.
+	t.Run("ModelInvokeNonWakeDistinguishesArbiterFromStandby", func(t *testing.T) {
+		t.Parallel()
+		invoker := newFakeModelInvoker()
+		close(invoker.release)
+		stream := &fakeStream{}
+		d, err := newTestDaemon(t, Options{
+			ComputerID:        "computer-arb-invoke",
+			ControlPlane:      fakeControlPlane{stream: stream},
+			IdentityStore:     fakeStore{},
+			OperationResolver: prepareOperationResolver{workingDirectory: t.TempDir()},
+			ModelInvoker:      invoker,
+			LocalModels:       &arbiterDeniedLocalModels{err: arbErr},
+		})
+		if err != nil {
+			t.Fatalf("newTestDaemon: %v", err)
+		}
+		d.dialNetwork = func(context.Context, string, string) error { return nil }
+		d.modelInvokeFailureCode.Store(true)
+		t.Cleanup(d.WaitForOperations)
+
+		cmd := modelInvokeCommand("inv-arb-nowake", map[string]any{
+			"model":            "localmodels-omlx/secret-model-70b",
+			"wake_local_model": false,
+		})
+		cmd.RuntimeType = "pi"
+		if err := d.handleModelInvoke(context.Background(), stream, cmd); err != nil {
+			t.Fatalf("handleModelInvoke: %v", err)
+		}
+		d.WaitForOperations()
+
+		var invokedEvent *protocol.Event
+		for _, ev := range stream.snapshotEvents() {
+			if ev.Type == protocol.EventModelInvoked {
+				cp := ev
+				invokedEvent = &cp
+				break
+			}
+		}
+		if invokedEvent == nil {
+			t.Fatalf("missing model.invoked event; events=%+v", stream.snapshotEvents())
+		}
+		rawPayload := string(invokedEvent.Payload)
+		if strings.Contains(rawPayload, "internal-secret-model-70b") || strings.Contains(rawPayload, "14123456789") {
+			t.Fatalf("model_invoke leaked internal arbiter details: %s", rawPayload)
+		}
+		var doc struct {
+			Outcome     string `json:"outcome"`
+			FailureCode string `json:"failure_code"`
+			Reason      string `json:"reason"`
+		}
+		if err := json.Unmarshal(invokedEvent.Payload, &doc); err != nil {
+			t.Fatalf("unmarshal model_invoke payload: %v", err)
+		}
+		if doc.FailureCode != "runtime_unavailable" {
+			t.Fatalf("model_invoke failure_code = %q, want runtime_unavailable (not local_model_standby)", doc.FailureCode)
+		}
+		if doc.Outcome != string(provider.ModelInvokeRuntimeUnavailable) {
+			t.Fatalf("model_invoke outcome = %q, want %s", doc.Outcome, provider.ModelInvokeRuntimeUnavailable)
+		}
+		wantReasonPrefix := localmodels.MemoryArbiterSafeMessage(localmodels.CodeMemoryArbiterExclusiveLeaseActive)
+		if !strings.HasPrefix(doc.Reason, wantReasonPrefix) {
+			t.Fatalf("model_invoke reason = %q, want prefix %q", doc.Reason, wantReasonPrefix)
+		}
+		if invoker.calls() != 0 {
+			t.Fatalf("ModelInvoker invoked %d times while blocked by arbiter, want 0", invoker.calls())
+		}
+	})
+
+	// 3. local_media.go OCR HTTP endpoint returns safe HTTP 503 on arbiter denial.
+	t.Run("LocalMediaOCRReturnsSafeHTTP503OnArbiterDenial", func(t *testing.T) {
+		t.Parallel()
+		stateDir, baseDir, toolsDir, modDir, pyPath := setupDaemonONNXStub(t)
+		// Seed PP-OCRv6 files so ONNXAdapter passes installed check and hits MemoryArbiter.
+		ocrDir := filepath.Join(baseDir, "onnx", "pp-ocrv6-medium")
+		for _, rel := range []string{
+			filepath.Join("det", "inference.onnx"),
+			filepath.Join("det", "inference.yml"),
+			filepath.Join("rec", "inference.onnx"),
+			filepath.Join("rec", "inference.yml"),
+		} {
+			full := filepath.Join(ocrDir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatalf("mkdir ocr dir: %v", err)
+			}
+			if err := os.WriteFile(full, []byte("stub-weight"), 0o600); err != nil {
+				t.Fatalf("write stub ocr file: %v", err)
+			}
+		}
+
+		arb := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+			HostTotalMemoryBytes: 24 << 30,
+			SafeBudgetBytes:      15*1024*1024*1024 + 512*1024*1024,
+			PinnedBytes:          1 << 30,
+		})
+		t.Cleanup(arb.Close)
+
+		onnxAdapter, err := multimodal.NewONNXAdapter(multimodal.ONNXConfig{
+			StateDirectory:  stateDir,
+			BaseDirectory:   baseDir,
+			ToolsDirectory:  toolsDir,
+			PythonPath:      pyPath,
+			ModuleDirectory: modDir,
+			Arbiter:         arb,
+		})
+		if err != nil {
+			t.Fatalf("NewONNXAdapter: %v", err)
+		}
+		t.Cleanup(func() { _ = onnxAdapter.Close(context.Background()) })
+
+		svc, err := NewLocalMediaService(LocalMediaOptions{
+			Arbiter:        arb,
+			ONNX:           onnxAdapter,
+			StateDirectory: stateDir,
+		})
+		if err != nil {
+			t.Fatalf("NewLocalMediaService: %v", err)
+		}
+		if err := svc.Start(); err != nil {
+			t.Fatalf("svc.Start: %v", err)
+		}
+		t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+		exLease, err := arb.AcquireExclusive(context.Background(), multimodal.LeaseRequest{
+			Modality:           multimodal.ModalityVideo,
+			ModelID:            multimodal.PresetWan21T2V13BID,
+			EstimatedPeakBytes: 13 << 30,
+		})
+		if err != nil {
+			t.Fatalf("AcquireExclusive: %v", err)
+		}
+		defer exLease.Release()
+
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, svc.GatewayURL()+"/v1/local-media/ocr", bytes.NewReader(testPNGBytes))
+		req.Header.Set("Authorization", "Bearer "+svc.BearerToken())
+		req.Header.Set("Content-Type", "image/png")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /v1/local-media/ocr: %v", err)
+		}
+		rawBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("OCR HTTP status during ExclusiveLease = %d, want 503; body=%s", resp.StatusCode, string(rawBody))
+		}
+		if strings.Contains(string(rawBody), "wan2.1") || strings.Contains(string(rawBody), "13958643712") {
+			t.Fatalf("OCR HTTP error leaked internal arbiter details: %s", string(rawBody))
+		}
+		var errDoc struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rawBody, &errDoc); err != nil {
+			t.Fatalf("decode OCR error JSON: %v (body=%s)", err, string(rawBody))
+		}
+		if errDoc.Error.Code != localmodels.CodeMemoryArbiterExclusiveLeaseActive {
+			t.Fatalf("OCR error code = %q, want %s", errDoc.Error.Code, localmodels.CodeMemoryArbiterExclusiveLeaseActive)
+		}
+	})
+}

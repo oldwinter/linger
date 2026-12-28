@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
 
 const (
@@ -461,6 +463,40 @@ func (s *Service) prepareModelForEndpoint(
 			releaseSlot()
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
+			}
+			if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+				return nil, &resolutionError{
+					Status:       503,
+					ErrType:      "overloaded_error",
+					Code:         strings.ToLower(arbCode),
+					Message:      localmodels.MemoryArbiterSafeMessage(arbCode),
+					MetricTarget: canonicalID,
+				}
+			}
+			var gErr *GatewayError
+			if errors.As(err, &gErr) {
+				status := gErr.Status
+				if status <= 0 {
+					status = 503
+				}
+				code := strings.ToLower(strings.TrimSpace(gErr.Code))
+				if code == "" {
+					code = "model_load_failed"
+				}
+				msg := strings.TrimSpace(gErr.Message)
+				if localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
+					status = 503
+					msg = localmodels.MemoryArbiterSafeMessage(gErr.Code)
+				} else if msg == "" {
+					msg = fmt.Sprintf("Failed to load local model %q.", canonicalID)
+				}
+				return nil, &resolutionError{
+					Status:       status,
+					ErrType:      "overloaded_error",
+					Code:         code,
+					Message:      msg,
+					MetricTarget: canonicalID,
+				}
 			}
 			return nil, &resolutionError{
 				Status:       503,

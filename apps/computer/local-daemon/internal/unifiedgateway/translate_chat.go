@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
 
 type chatStreamTool struct {
@@ -760,6 +762,11 @@ func (s *Service) writePrepError(clientCtx context.Context, cw *countingResponse
 		if resErr.MetricTarget != "" {
 			metricTarget = resErr.MetricTarget
 		}
+	} else if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		status = http.StatusServiceUnavailable
+		errType = "overloaded_error"
+		code = strings.ToLower(arbCode)
+		msg = localmodels.MemoryArbiterSafeMessage(arbCode)
 	} else if isClientCancelled(clientCtx, cw) {
 		status = 499
 		state = "cancelled"

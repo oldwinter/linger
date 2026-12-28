@@ -88,6 +88,27 @@ func (l *Library) restoreManaged(ctx context.Context, tool *Tool, gen uint64, op
 		req.Busy = append(req.Busy, id)
 	}
 	l.mu.Unlock()
+	if arb := l.memoryArbiter(); arb != nil {
+		if targetID, estBytes, shouldAdmit := l.resolveRestoreAdmissionTarget(tool.StateDirectory, source, planID); shouldAdmit {
+			grant, admErr := arb.AdmitModelLoad(ctx, MemoryAdmissionRequest{
+				ModelID:        targetID,
+				EstimatedBytes: estBytes,
+				Pinned:         l.isModelPinnedByBackend(targetID),
+			})
+			if admErr != nil {
+				if code, _, isArb := IsMemoryArbiterError(admErr); isArb {
+					slog.Info("local_models.startup_restore_skipped_arbiter", "model", targetID, "code", code)
+					var skipped []string
+					if targetID != "" {
+						skipped = []string{targetID}
+					}
+					return RestoreResult{Skipped: skipped}, wrapArbiterLoadError(targetID, admErr)
+				}
+				return RestoreResult{}, admErr
+			}
+			defer grant.Release()
+		}
+	}
 	var client *KitClient
 	if selected {
 		defer l.holdKit()()

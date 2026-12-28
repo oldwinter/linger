@@ -633,7 +633,7 @@ func terminalPayloadForWithQuotaAndWorktree(spec provider.OperationSpec, result 
 			}
 			failure.Detail = provider.FormatFailureDetail(detailSource, result.Diagnostics)
 		}
-		payload := map[string]any{"code": "RUNTIME_EXECUTION_FAILED", "message": "Runtime execution failed", "retryable": false, "failure": failure}
+		payload := map[string]any{"code": "RUNTIME_EXECUTION_FAILED", "message": "Runtime execution failed", "retryable": result.Retryable, "failure": failure}
 		if diagnostics := result.Diagnostics.Sanitized(); diagnostics != nil {
 			payload["diagnostics"] = diagnostics
 			if spec.Provider == "codex" && (diagnostics.Signal != "" || diagnostics.ExitCode != nil) {

@@ -896,6 +896,7 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		return "", func() {}, false
 	}
 	var preemptCancels []context.CancelFunc
+	arb := l.memoryArbiter()
 	leased = make([]string, 0, len(ids))
 	for _, id := range ids {
 		// Never grant a use lease to a model that is not loaded or is reserved
@@ -907,12 +908,17 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 			if loaded, _, allowed := l.remoteOriginAllowedLocked(id); !loaded || !allowed {
 				continue
 			}
-		} else if l.current != nil {
-			if !l.current.Available {
+		} else {
+			if arb != nil && arb.AllowModelExecution(id, l.isModelPinnedByBackend(id)) != nil {
 				continue
 			}
-			if row := l.rowByIDLocked(id); row == nil || row.State != "loaded" {
-				continue
+			if l.current != nil {
+				if !l.current.Available {
+					continue
+				}
+				if row := l.rowByIDLocked(id); row == nil || row.State != "loaded" {
+					continue
+				}
 			}
 		}
 		if l.activity == nil {
@@ -1010,6 +1016,7 @@ func (l *Library) verifyLeasedModelsLocked(
 	if hasLocalLeased && hadSnapshot && (l.current == nil || !l.current.Available) {
 		return false
 	}
+	arb := l.memoryArbiter()
 	for _, id := range leased {
 		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
 			return false
@@ -1027,6 +1034,9 @@ func (l *Library) verifyLeasedModelsLocked(
 				return false
 			}
 			continue
+		}
+		if arb != nil && arb.AllowModelExecution(id, l.isModelPinnedByBackend(id)) != nil {
+			return false
 		}
 		if expectedInst := expectedInstances[id]; expectedInst != nil && l.piInstances[id] != expectedInst {
 			return false

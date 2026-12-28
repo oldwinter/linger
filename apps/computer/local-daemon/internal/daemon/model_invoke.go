@@ -168,6 +168,11 @@ func (d *Daemon) modelInvokeBlockedWithCode(command protocol.Command, request mo
 	}
 	if request.Model == "" && d.modelInvokeUnready != nil && d.modelInvokeUnready(command.RuntimeType) {
 		if !request.wakeLocalModel() {
+			if command.RuntimeType == "pi" {
+				if arbErr := d.checkLocalModelArbiterExecution(""); arbErr != nil {
+					return localModelInvokeFailure(context.Background(), "", arbErr), "runtime_unavailable"
+				}
+			}
 			return provider.ModelInvokeResult{Outcome: provider.ModelInvokeUnavailable, Reason: "Local model is on standby"}, "local_model_standby"
 		}
 		// When wake_local_model=true and a wakeable default local model (or an
@@ -248,13 +253,18 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 		// Take the use lease before checking health so an idle sweeper tick
 		// cannot start unloading the model between IsLoadedHealthy and Invoke,
 		// and pin the leased concrete local model ID so Pi never drifts to a
-		// different default model.
-		leasedModel, releaseLocalModel, healthy := d.acquireLocalModelUseForHealthyCheck(ctx, command.RuntimeType, request.Model)
+		// different default model. Distinguish MemoryArbiter denials from
+		// standby so active exclusive workloads are not misclassified as standby.
+		leasedModel, releaseLocalModel, healthy, arbiterErr := d.acquireLocalModelUseForHealthyCheckWithArbiter(ctx, command.RuntimeType, request.Model)
 		effectiveModel := request.Model
 		if leasedModel != "" {
 			effectiveModel = leasedModel
 		}
-		if !healthy {
+		if arbiterErr != nil {
+			releaseLocalModel()
+			result = localModelInvokeFailure(ctx, "", arbiterErr)
+			invokeFailureCode = localModelArbiterFailureCode(ctx)
+		} else if !healthy {
 			releaseLocalModel()
 			result = provider.ModelInvokeResult{Outcome: provider.ModelInvokeUnavailable, Reason: "Local model is on standby"}
 			invokeFailureCode = "local_model_standby"
@@ -537,6 +547,12 @@ func localModelInvokeFailure(ctx context.Context, _ string, err error) provider.
 			Reason:  airgap.ErrorCodeCloudModelBlocked + ": " + err.Error(),
 		}
 	}
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		return provider.ModelInvokeResult{
+			Outcome: provider.ModelInvokeRuntimeUnavailable,
+			Reason:  localmodels.MemoryArbiterSafeMessage(arbCode) + " (" + arbCode + ")",
+		}
+	}
 	if errors.Is(err, errLocalModelLeaseUnavailable) {
 		return provider.ModelInvokeResult{
 			Outcome: provider.ModelInvokeRuntimeUnavailable,
@@ -736,6 +752,13 @@ func localModelLoadFailureCode(ctx context.Context) string {
 		return "canceled"
 	}
 	return "local_model_load_failed"
+}
+
+func localModelArbiterFailureCode(ctx context.Context) string {
+	if ctx.Err() != nil {
+		return "canceled"
+	}
+	return "runtime_unavailable"
 }
 
 func modelBasenameLower(model string) string {

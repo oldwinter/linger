@@ -34,6 +34,7 @@ type localModelsCatalogAdapter struct {
 	speech         unifiedgateway.SpeechProvider
 	tts            unifiedgateway.TTSProvider
 	images         unifiedgateway.ImageProvider
+	localMedia     *daemon.LocalMediaService
 }
 
 func (a *localModelsCatalogAdapter) ListModels(_ context.Context) []unifiedgateway.ModelInfo {
@@ -202,26 +203,64 @@ func (a *localModelsCatalogAdapter) ResolveModel(ctx context.Context, requestedI
 	return model, found
 }
 
-func (a *localModelsCatalogAdapter) resolveOMLXEmbeddingServed(b *localmodels.OMLXBackend, modelID string) (string, bool) {
+func (a *localModelsCatalogAdapter) resolveOMLXEmbedding(b *localmodels.OMLXBackend, modelID string) (localmodels.OMLXEmbeddingModel, bool) {
 	if b == nil {
-		return "", false
+		return localmodels.OMLXEmbeddingModel{}, false
 	}
 	trimmed := strings.TrimSpace(modelID)
 	if trimmed == "" {
-		return "", false
+		return localmodels.OMLXEmbeddingModel{}, false
 	}
 	for _, em := range b.EmbeddingModels() {
 		if em.ID == trimmed || em.ServedModel == trimmed || localmodels.NormalizeOMLXModelID(em.ServedModel) == trimmed {
-			return strings.TrimSpace(em.ServedModel), true
+			return em, true
 		}
 	}
 	if desc, ok := b.RuntimeDescriptor(); ok {
 		served := strings.TrimSpace(desc.EmbeddingModel)
 		if served != "" && (served == trimmed || localmodels.NormalizeOMLXModelID(served) == trimmed) {
-			return served, true
+			id := localmodels.NormalizeOMLXModelID(served)
+			if id == "" {
+				id = served
+			}
+			return localmodels.OMLXEmbeddingModel{
+				ID:          id,
+				ServedModel: served,
+				BaseURL:     strings.TrimSpace(desc.BaseURL),
+				State:       "loaded",
+			}, true
 		}
 	}
-	return "", false
+	return localmodels.OMLXEmbeddingModel{}, false
+}
+
+func (a *localModelsCatalogAdapter) resolveOMLXEmbeddingServed(b *localmodels.OMLXBackend, modelID string) (string, bool) {
+	em, ok := a.resolveOMLXEmbedding(b, modelID)
+	if !ok {
+		return "", false
+	}
+	return strings.TrimSpace(em.ServedModel), true
+}
+
+func (a *localModelsCatalogAdapter) memoryArbiter() *multimodal.MemoryArbiter {
+	if a == nil || a.localMedia == nil {
+		return nil
+	}
+	return a.localMedia.Arbiter()
+}
+
+func mapArbiterGatewayError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		return &unifiedgateway.GatewayError{
+			Code:    arbCode,
+			Message: localmodels.MemoryArbiterSafeMessage(arbCode),
+			Status:  http.StatusServiceUnavailable,
+		}
+	}
+	return err
 }
 
 func refreshOMLXCatalogSnapshot(ctx context.Context, b *localmodels.OMLXBackend) {
@@ -239,7 +278,27 @@ func (a *localModelsCatalogAdapter) EnsureLoaded(ctx context.Context, modelID st
 	}
 	if a.omlxBackend != nil {
 		if b := a.omlxBackend(); b != nil {
-			if served, ok := a.resolveOMLXEmbeddingServed(b, modelID); ok {
+			if em, ok := a.resolveOMLXEmbedding(b, modelID); ok {
+				served := strings.TrimSpace(em.ServedModel)
+				canonID := strings.TrimSpace(em.ID)
+				if canonID == "" {
+					canonID = served
+				}
+				estBytes := localmodels.EstimateEmbeddingMemoryBytes(em)
+				if arb := a.memoryArbiter(); arb != nil {
+					// Direct oMLX embedding loads are explicitly gated through
+					// MemoryArbiter with their real footprint (blocking during
+					// active ExclusiveLease and enforcing constrained budgets).
+					grant, admErr := arb.AdmitModelLoad(ctx, localmodels.MemoryAdmissionRequest{
+						ModelID:        canonID,
+						EstimatedBytes: estBytes,
+						Pinned:         false,
+					})
+					if admErr != nil {
+						return mapArbiterGatewayError(admErr)
+					}
+					defer grant.Release()
+				}
 				if err := b.LoadModel(ctx, served); err != nil {
 					return err
 				}
@@ -251,17 +310,31 @@ func (a *localModelsCatalogAdapter) EnsureLoaded(ctx context.Context, modelID st
 	if a.library == nil {
 		return nil
 	}
-	return a.library.EnsureLoadedByID(ctx, modelID)
+	if err := a.library.EnsureLoadedByID(ctx, modelID); err != nil {
+		return mapArbiterGatewayError(err)
+	}
+	return nil
 }
 
 func (a *localModelsCatalogAdapter) AcquireLease(piModel string) (func(), bool) {
 	if a == nil {
 		return func() {}, false
 	}
-	// Embedding models on oMLX are pinned/lightweight auxiliary models outside
-	// Library's Pi lease table; verify the backend is still present and return
-	// a lightweight lease guard.
+	// Embedding models on oMLX sit outside Library's Pi lease table; still
+	// enforce MemoryArbiter execution rights uniformly (blocking during an
+	// active or pending ExclusiveLease).
 	if strings.HasPrefix(piModel, "omlx-embed:") {
+		embedID := strings.TrimSpace(strings.TrimPrefix(piModel, "omlx-embed:"))
+		if arb := a.memoryArbiter(); arb != nil {
+			if arb.AllowModelExecution(embedID, false) != nil {
+				return func() {}, false
+			}
+		}
+		if a.library != nil {
+			if a.library.CheckModelExecutionAllowed(embedID) != nil {
+				return func() {}, false
+			}
+		}
 		return func() {}, true
 	}
 	if a.library == nil {
@@ -560,6 +633,13 @@ func (a *localModelsCatalogAdapter) RemoveModel(ctx context.Context, modelID str
 }
 
 func mapLibraryRefusalError(refusal *wire.LocalModelActionRefusal) error {
+	if localmodels.IsMemoryArbiterRefusalCode(refusal.Code) {
+		return &unifiedgateway.GatewayError{
+			Code:    refusal.Code,
+			Message: localmodels.MemoryArbiterSafeMessage(refusal.Code),
+			Status:  http.StatusServiceUnavailable,
+		}
+	}
 	status := http.StatusBadRequest
 	switch refusal.Code {
 	case localmodels.CodeToolNotInstalled:
@@ -1168,6 +1248,7 @@ func newDaemonUnifiedGateway(
 		speech:         speechProvider,
 		tts:            ttsProvider,
 		images:         imageProvider,
+		localMedia:     localMedia,
 	}
 	svc, err := unifiedgateway.NewService(unifiedgateway.Options{
 		StateDirectory: stateDir,
