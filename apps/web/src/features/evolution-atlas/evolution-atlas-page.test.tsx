@@ -777,9 +777,12 @@ describe("EvolutionAtlasPage", () => {
     );
 
     if (manifestByExactVersion.get("v0.16.0")?.status === "ready") {
+      // Open via permanently sealed v0.15.0 spine badge and switch episodes in-theater so this
+      // remains drift-proof once a future v0.16.1 film replaces the shared v0.16 spine badge.
       fireEvent.click(
-        screen.getByTestId("evolution-spine-video-badge-v0.16.0"),
+        screen.getByTestId("evolution-spine-video-badge-v0.15.0"),
       );
+      fireEvent.click(screen.getByTestId("theater-episode-v0.16.0"));
       fireEvent.click(screen.getByTestId("theater-locate-in-atlas"));
       expect(
         screen.getByTestId("atlas-node-artifact-diff-offline-export-v016"),
