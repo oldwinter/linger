@@ -1416,3 +1416,145 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
     ).toBeTruthy();
   });
 });
+
+describe("Local vault search scope", () => {
+  const hit = {
+    vault_id: SAMPLE_VAULT.vault_id,
+    vault_name: SAMPLE_VAULT.label,
+    rel_path: "allowed/report-q4.md",
+    title: "Quarterly report",
+    start_line: 1,
+    end_line: 1,
+    snippet: "",
+    matchKind: "filename",
+  };
+  const gap = {
+    query: "report",
+    contentIndexState: "disabled",
+    degraded: true,
+    searchedScope: "none",
+    hits: [],
+  };
+
+  function mount() {
+    const rendered = renderWithProviders(
+      <LocalVaultSearchBox
+        tenantId="ten_1"
+        computerId="computer"
+        vaults={[SAMPLE_VAULT]}
+      />,
+    );
+    fireEvent.change(screen.getByRole("searchbox"), {
+      target: { value: "report" },
+    });
+    return rendered.fakeClient.POST;
+  }
+
+  it("labels each match and sends the selected mode to the computer", async () => {
+    const post = mount();
+    post.mockResolvedValueOnce({
+      data: {
+        hits: [
+          hit,
+          { ...hit, rel_path: "allowed/notes.md", matchKind: "content" },
+          { ...hit, rel_path: "allowed/report.md", matchKind: "both" },
+        ],
+        searchedScope: "all",
+      },
+    });
+    expect(screen.getByRole("button", { name: "All" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    const rows = await screen.findAllByRole("article");
+    expect(within(rows[0]!).getByText("Filename")).toBeVisible();
+    expect(within(rows[1]!).getByText("Content")).toBeVisible();
+    expect(within(rows[2]!).getByText("Filename and content")).toBeVisible();
+    expect(post).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        body: expect.objectContaining({ mode: "all" }),
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Content" }));
+    expect(screen.queryByRole("article")).toBeNull();
+    post.mockResolvedValueOnce({
+      data: {
+        hits: [],
+        degraded: false,
+        contentIndexState: "ready",
+        searchedScope: "content",
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(await screen.findByText("No matching notes found.")).toBeVisible();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(post).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        body: expect.objectContaining({ mode: "content" }),
+      }),
+    );
+  });
+
+  it.each(["disabled", "unavailable", "unindexed"])(
+    "offers a filename retry for a %s content index",
+    async (contentIndexState) => {
+      const search = vi
+        .fn()
+        .mockResolvedValueOnce({ ...gap, contentIndexState })
+        .mockResolvedValueOnce({ hits: [hit], searchedScope: "filename_only" });
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        localVaults: { list: async () => [SAMPLE_VAULT], search },
+      };
+      mount();
+      fireEvent.click(screen.getByRole("button", { name: "Content" }));
+      fireEvent.click(screen.getByRole("button", { name: "Search" }));
+      expect(await screen.findByRole("status")).toHaveTextContent(
+        "Searching file contents requires an active local index.",
+      );
+      expect(screen.queryByText("No matching notes found.")).toBeNull();
+      expect(search).toHaveBeenCalledWith(
+        expect.objectContaining({ mode: "content" }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Search filenames only" }),
+      );
+      expect(await screen.findByRole("article")).toHaveTextContent(
+        hit.rel_path,
+      );
+      expect(search).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mode: "filename", query: "report" }),
+      );
+      expect(screen.getByRole("button", { name: "Filename" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      expect(screen.queryByRole("status")).toBeNull();
+    },
+  );
+
+  it("shows a filename-only notice alongside degraded All hits in Chinese", async () => {
+    await setLanguage("zh-CN");
+    const post = mount();
+    for (const label of [
+      "\u5168\u90e8",
+      "\u6587\u4ef6\u540d",
+      "\u6b63\u6587",
+    ]) {
+      expect(screen.getByRole("button", { name: label })).toBeVisible();
+    }
+    post.mockResolvedValueOnce({
+      data: { ...gap, searchedScope: "filename_only", hits: [hit] },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: zhCN.localVaults.searchButton }),
+    );
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "\u672c\u6b21\u4ec5\u641c\u7d22\u4e86\u6587\u4ef6\u540d",
+    );
+    expect(screen.getByRole("article")).toHaveTextContent(hit.rel_path);
+    expect(screen.queryByText(zhCN.localVaults.searchEmpty)).toBeNull();
+  });
+});

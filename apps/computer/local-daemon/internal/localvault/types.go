@@ -75,27 +75,31 @@ func newVaultError(code, message string, status int) *VaultError {
 
 // VaultRecord is the host-authoritative persisted configuration of one mounted vault.
 type VaultRecord struct {
-	VaultID         string     `json:"vault_id"`
-	TenantID        string     `json:"tenant_id,omitempty"`
-	OwnerActorID    string     `json:"owner_actor_id,omitempty"`
-	RootPath        string     `json:"root_path"`
-	Label           string     `json:"label"`
-	VaultName       string     `json:"vault_name"`
-	IsObsidianVault bool       `json:"is_obsidian_vault"`
-	AccessMode      AccessMode `json:"access_mode"`
-	WritableSubpath string     `json:"writable_subpath,omitempty"`
-	CreatedAt       string     `json:"created_at"`
-	UpdatedAt       string     `json:"updated_at"`
+	DisableContentIndex bool       `json:"disable_content_index,omitempty"`
+	Exclude             []string   `json:"exclude,omitempty"`
+	VaultID             string     `json:"vault_id"`
+	TenantID            string     `json:"tenant_id,omitempty"`
+	OwnerActorID        string     `json:"owner_actor_id,omitempty"`
+	RootPath            string     `json:"root_path"`
+	Label               string     `json:"label"`
+	VaultName           string     `json:"vault_name"`
+	IsObsidianVault     bool       `json:"is_obsidian_vault"`
+	AccessMode          AccessMode `json:"access_mode"`
+	WritableSubpath     string     `json:"writable_subpath,omitempty"`
+	CreatedAt           string     `json:"created_at"`
+	UpdatedAt           string     `json:"updated_at"`
 }
 
 // MountRequest configures a local directory mount on the host machine.
 type MountRequest struct {
-	TenantID        string     `json:"tenant_id,omitempty"`
-	OwnerActorID    string     `json:"owner_actor_id,omitempty"`
-	RootPath        string     `json:"root_path"`
-	Label           string     `json:"label,omitempty"`
-	AccessMode      AccessMode `json:"access_mode,omitempty"`
-	WritableSubpath string     `json:"writable_subpath,omitempty"`
+	DisableContentIndex bool       `json:"disable_content_index,omitempty"`
+	Exclude             []string   `json:"exclude,omitempty"`
+	TenantID            string     `json:"tenant_id,omitempty"`
+	OwnerActorID        string     `json:"owner_actor_id,omitempty"`
+	RootPath            string     `json:"root_path"`
+	Label               string     `json:"label,omitempty"`
+	AccessMode          AccessMode `json:"access_mode,omitempty"`
+	WritableSubpath     string     `json:"writable_subpath,omitempty"`
 }
 
 // AccessUpdateRequest updates the host-side access contract for an existing vault.
@@ -145,8 +149,17 @@ type ReindexResult struct {
 	IndexedAt    string `json:"indexed_at"`
 }
 
+// SearchCaller binds owner-facing searches to the authenticated enrollment.
+// Private host callers may omit it. MCP always supplies its own ID allowlist.
+type SearchCaller struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+}
+
 // SearchRequest queries one or more authorized vaults.
 type SearchRequest struct {
+	Mode        string            `json:"mode,omitempty"`
+	Caller      *SearchCaller     `json:"caller,omitempty"`
 	Query       string            `json:"query"`
 	Vault       string            `json:"vault,omitempty"`
 	Tags        []string          `json:"tags,omitempty"`
@@ -157,6 +170,7 @@ type SearchRequest struct {
 
 // SearchHit is one bounded excerpt returned by vault_search.
 type SearchHit struct {
+	MatchKind       string   `json:"matchKind,omitempty"`
 	VaultID         string   `json:"vault_id"`
 	VaultName       string   `json:"vault_name"`
 	IsObsidianVault bool     `json:"is_obsidian_vault"`
@@ -172,10 +186,13 @@ type SearchHit struct {
 
 // SearchResponse returns ranked snippets across authorized vaults.
 type SearchResponse struct {
-	Query      string      `json:"query"`
-	TotalHits  int         `json:"total_hits"`
-	DurationMs int64       `json:"duration_ms"`
-	Hits       []SearchHit `json:"hits"`
+	ContentIndexState string      `json:"contentIndexState,omitempty"`
+	Degraded          bool        `json:"degraded"`
+	SearchedScope     string      `json:"searchedScope"`
+	Query             string      `json:"query"`
+	TotalHits         int         `json:"total_hits"`
+	DurationMs        int64       `json:"duration_ms"`
+	Hits              []SearchHit `json:"hits"`
 }
 
 // ReadRequest retrieves a bounded slice of one note by relative path or wikilink.

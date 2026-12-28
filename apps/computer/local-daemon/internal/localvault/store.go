@@ -93,18 +93,21 @@ CREATE INDEX IF NOT EXISTS vault_links_target_idx ON vault_links(raw_target);
 // VaultStore owns one vault's private SQLite FTS5 index inside LingerX's cache
 // directory. It never writes inside the user's vault directory.
 type VaultStore struct {
-	syncMu       sync.Mutex
-	mu           sync.RWMutex
-	db           *sql.DB
-	dbPath       string
-	closed       bool
-	lastSyncedAt time.Time
-	lastError    string
-	counts       storeCounts
-	countsValid  bool
-	now          func() time.Time
-	readNoteFn   func(root *os.Root, relPath string, maxBytes int64) ([]byte, error)
-	walkDirFn    func(fsys fs.FS, root string, fn fs.WalkDirFunc) error
+	mountedRoot         string
+	disableContentIndex bool
+	exclude             []string
+	syncMu              sync.Mutex
+	mu                  sync.RWMutex
+	db                  *sql.DB
+	dbPath              string
+	closed              bool
+	lastSyncedAt        time.Time
+	lastError           string
+	counts              storeCounts
+	countsValid         bool
+	now                 func() time.Time
+	readNoteFn          func(root *os.Root, relPath string, maxBytes int64) ([]byte, error)
+	walkDirFn           func(fsys fs.FS, root string, fn fs.WalkDirFunc) error
 }
 
 func isUnderSkippedDir(relPath string, skipped map[string]bool) bool {
@@ -221,6 +224,9 @@ func (s *VaultStore) setLastError(msg string) {
 // and Read queries never stall behind disk scans, and zero-change incremental
 // syncs skip SQLite write transactions entirely.
 func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal string, forceFull bool) (ReindexResult, error) {
+	if s.disableContentIndex {
+		return ReindexResult{VaultID: vaultID, VaultName: vaultName}, nil
+	}
 	started := time.Now()
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
@@ -252,7 +258,7 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 	}
 	s.mu.RUnlock()
 
-	root, err := os.OpenRoot(rootReal)
+	root, err := s.openVaultRoot(rootReal)
 	if err != nil {
 		s.setLastError(err.Error())
 		return ReindexResult{}, newVaultError(ErrCodeInvalidPath, "Mounted vault directory is missing or inaccessible.", http.StatusBadRequest)
@@ -286,6 +292,12 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 		if rel == "." {
 			return nil
 		}
+		if excluded(rel, s.exclude) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		name := d.Name()
 		// Never follow symlinks during indexing.
 		if d.Type()&fs.ModeSymlink != 0 {
@@ -303,10 +315,10 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 		if !IsMarkdownFile(name) {
 			return nil
 		}
-		normRel := path.Clean(strings.ReplaceAll(rel, `\`, "/"))
-		if isSensitiveVaultPath(normRel) {
+		if !validIndexPath(rel) {
 			return nil
 		}
+		normRel := rel
 		info, ierr := d.Info()
 		if ierr != nil || !info.Mode().IsRegular() || info.Size() > MaxNoteFileBytes {
 			//nolint:nilerr // intentionally skip vanished, non-regular, or oversized entries
@@ -495,12 +507,20 @@ func (s *VaultStore) Sync(ctx context.Context, vaultID, vaultName, rootReal stri
 	return res, nil
 }
 
+func validIndexPath(rel string) bool {
+	_, err := ValidateRelativePath(rel)
+	return err == nil
+}
+
 // SyncSingleFile reindexes one known relative file immediately (e.g. after append_inbox).
 func (s *VaultStore) SyncSingleFile(ctx context.Context, rootReal, relPath string) error {
+	if s.disableContentIndex || excluded(relPath, s.exclude) {
+		return nil
+	}
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 
-	root, err := os.OpenRoot(rootReal)
+	root, err := s.openVaultRoot(rootReal)
 	if err != nil {
 		return err
 	}
@@ -843,21 +863,8 @@ func (s *VaultStore) Stale(ttl time.Duration) bool {
 	return s.now().Sub(s.lastSyncedAt) > ttl
 }
 
-// Search executes a BM25-ranked CJK+EN FTS5 search with optional tag,
-// frontmatter, and path_prefix filtering. All outer SQL cursors are materialized
-// and closed before loading tags so concurrent readers never exhaust the SQLite pool.
-func (s *VaultStore) Search(ctx context.Context, record VaultRecord, req SearchRequest, limit int) ([]SearchHit, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed {
-		return nil, errors.New("vault store is closed")
-	}
-	if limit <= 0 {
-		limit = DefaultSearchLimit
-	}
-	if limit > MaxSearchLimit {
-		limit = MaxSearchLimit
-	}
+// searchIndexedLocked materializes and closes the SQL cursor before loading tags.
+func (s *VaultStore) searchIndexedLocked(ctx context.Context, root *os.Root, record VaultRecord, req SearchRequest, limit int) ([]SearchHit, error) {
 	ftsQuery := BuildFTSQuery(req.Query)
 	if strings.TrimSpace(req.Query) != "" && ftsQuery == "" {
 		return []SearchHit{}, nil
@@ -876,6 +883,9 @@ func (s *VaultStore) Search(ctx context.Context, record VaultRecord, req SearchR
 	)
 	if ftsQuery != "" {
 		whereClauses = append(whereClauses, `vault_chunks_fts MATCH ?`)
+		if req.Mode == "content" {
+			ftsQuery = "body_tok : (" + ftsQuery + ")"
+		}
 		args = append(args, ftsQuery)
 	}
 	if pathPrefix != "" {
@@ -954,7 +964,7 @@ func (s *VaultStore) Search(ctx context.Context, record VaultRecord, req SearchR
 		}
 		// Keep the highest-ranked matching chunk per note so multi-section notes
 		// do not crowd out distinct matching notes in bounded Agent/UI snippets.
-		if seenNotes[r.noteID] {
+		if seenNotes[r.noteID] || !s.searchable(root, r.relPath) {
 			continue
 		}
 		if len(req.Frontmatter) > 0 && !matchesFrontmatterFilter(fmRaw, req.Frontmatter) {
@@ -982,6 +992,7 @@ func (s *VaultStore) Search(ctx context.Context, record VaultRecord, req SearchR
 			score = 0.01
 		}
 		hits = append(hits, SearchHit{
+			MatchKind:       "content",
 			VaultID:         record.VaultID,
 			VaultName:       record.VaultName,
 			IsObsidianVault: record.IsObsidianVault,
