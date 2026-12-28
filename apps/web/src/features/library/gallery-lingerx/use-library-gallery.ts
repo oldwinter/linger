@@ -52,16 +52,27 @@ export interface GalleryFilters {
 }
 
 /** Root query key for one Tenant's Library Image Gallery (nested under documents for SSE). */
-export function libraryGalleryTenantQueryKey(tenantId: string) {
-  return [...teamHubDocumentsQueryKey, "gallery", tenantId] as const;
+export function libraryGalleryTenantQueryKey(
+  tenantId: string,
+  authScopeKey?: string,
+) {
+  return authScopeKey !== undefined
+    ? ([
+        ...teamHubDocumentsQueryKey,
+        "gallery",
+        tenantId,
+        authScopeKey,
+      ] as const)
+    : ([...teamHubDocumentsQueryKey, "gallery", tenantId] as const);
 }
 
 export function libraryGalleryQueryKey(
   tenantId: string,
   filters: GalleryFilters,
+  authScopeKey?: string,
 ) {
   return [
-    ...libraryGalleryTenantQueryKey(tenantId),
+    ...libraryGalleryTenantQueryKey(tenantId, authScopeKey),
     filters.hiddenOnly ? "hidden" : "visible",
     filters.origin,
     filters.roomId,
@@ -496,10 +507,18 @@ interface GalleryScopeGenerations {
 }
 
 interface GalleryScopeState {
+  activeInvalidationPromise: Promise<void> | null;
   inFlightClearCount: number;
   releaseClearAuthPin: (() => void) | null;
   readonly stateListeners: Set<() => void>;
   readonly undoTokens: Set<GalleryUndoToken>;
+}
+
+interface FullRefreshProgress {
+  readonly expectedPages: number;
+  fetchedPages: number;
+  readonly seenCursors: Set<string>;
+  readonly startGen: number;
 }
 
 // WeakMap-backed numeric generations and per-Query metadata (zero strong Query references).
@@ -514,12 +533,8 @@ const galleryScopeStates = new WeakMap<
 
 let globalGalleryFetchSeq = 0;
 const queryLatestFetchSeq = new WeakMap<object, number>();
-const queryFetchStartGen = new WeakMap<object, number>();
-const queryPrefixGen = new WeakMap<object, number>();
-const queryPendingPrefixGen = new WeakMap<
-  object,
-  { readonly gen: number; readonly prevDataUpdateCount: number }
->();
+const queryFullRefreshProgress = new WeakMap<object, FullRefreshProgress>();
+const queryFreshPrefixGen = new WeakMap<object, number>();
 
 function getOrCreateScopeGenerations(
   queryClient: QueryClient,
@@ -550,6 +565,7 @@ function getOrCreateGalleryScopeState(
   let state = byScope.get(scopeKey);
   if (!state) {
     state = {
+      activeInvalidationPromise: null,
       inFlightClearCount: 0,
       releaseClearAuthPin: null,
       stateListeners: new Set(),
@@ -566,6 +582,7 @@ function maybeEvictGalleryScopeState(
   state: GalleryScopeState,
 ): void {
   if (
+    state.activeInvalidationPromise !== null ||
     state.inFlightClearCount > 0 ||
     state.stateListeners.size > 0 ||
     state.undoTokens.size > 0
@@ -706,23 +723,13 @@ interface ScopedMutationContext {
   readonly targetTenantId: string;
 }
 
-function getCommittedPrefixGen(query: {
-  readonly state: { readonly dataUpdateCount: number };
-}): number | undefined {
-  const pending = queryPendingPrefixGen.get(query);
-  if (pending && query.state.dataUpdateCount !== pending.prevDataUpdateCount) {
-    queryPrefixGen.set(query, pending.gen);
-    queryPendingPrefixGen.delete(query);
-  }
-  return queryPrefixGen.get(query);
-}
-
 export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const authScopeKey = useGalleryAuthScope(queryClient, tenantId);
   const queryKey = useMemo(
-    () => libraryGalleryQueryKey(tenantId, filters),
-    [filters, tenantId],
+    () => libraryGalleryQueryKey(tenantId, filters, authScopeKey),
+    [authScopeKey, filters, tenantId],
   );
 
   const query = useInfiniteQuery<
@@ -740,7 +747,12 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     },
     initialPageParam: undefined,
     queryFn: async ({ pageParam }) => {
-      const startedScopeKey = getCurrentGalleryScopeKey(queryClient, tenantId);
+      const startedScopeKey = authScopeKey;
+      if (
+        getCurrentGalleryScopeKey(queryClient, tenantId) !== startedScopeKey
+      ) {
+        throw new DOMException("Gallery session changed", "AbortError");
+      }
       const originQuery = queryClient
         .getQueryCache()
         .find({ exact: true, queryKey });
@@ -776,12 +788,16 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         galleryScopeGenerations.get(queryClient)?.get(startedScopeKey)
           ?.mutationGeneration ?? 0;
 
-      // Never append a cursor page onto a pre-mutation prefix whose page-1
-      // refresh has not yet committed; redirect to a clean page-1 refetch.
+      // Never append a cursor page onto a pre-mutation prefix whose real
+      // network page-1 refresh has not yet succeeded. When the query is already
+      // in an error state, surface the error without re-triggering background
+      // invalidations so persistent 503s never loop.
       if (isFetchMore && originQuery) {
-        const committedPrefixGen = getCommittedPrefixGen(originQuery) ?? 0;
+        const committedPrefixGen = queryFreshPrefixGen.get(originQuery) ?? 0;
         if (committedPrefixGen !== currentMutationGen()) {
-          schedulePage1Refresh();
+          if (originQuery.state.status !== "error") {
+            schedulePage1Refresh();
+          }
           throw new DOMException("Gallery prefix invalidated", "AbortError");
         }
       }
@@ -791,14 +807,18 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         const startedGen = currentMutationGen();
         if (!isFetchMore && originQuery) {
           if (pageParam === undefined) {
-            queryFetchStartGen.set(originQuery, startedGen);
-            queryPendingPrefixGen.set(originQuery, {
-              gen: startedGen,
-              prevDataUpdateCount: originQuery.state.dataUpdateCount,
+            const existingPages = (
+              originQuery.state.data as GalleryData | undefined
+            )?.pages?.length;
+            queryFullRefreshProgress.set(originQuery, {
+              expectedPages: Math.max(1, existingPages ?? 0),
+              fetchedPages: 0,
+              seenCursors: new Set<string>(),
+              startGen: startedGen,
             });
           } else {
-            const page1Gen = queryFetchStartGen.get(originQuery);
-            if (page1Gen !== undefined && page1Gen !== startedGen) {
+            const progress = queryFullRefreshProgress.get(originQuery);
+            if (progress && progress.startGen !== startedGen) {
               schedulePage1Refresh();
               throw new DOMException(
                 "Gallery generation shifted",
@@ -841,6 +861,28 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           );
         }
 
+        // Advance prefix freshness ONLY when the final page of a real network
+        // full refresh succeeds (never on manual setQueryData or Load More).
+        if (!isFetchMore && originQuery) {
+          const progress = queryFullRefreshProgress.get(originQuery);
+          if (progress && progress.startGen === startedGen) {
+            progress.fetchedPages += 1;
+            const nextCursor = page?.page?.has_more
+              ? page.page.next_cursor
+              : undefined;
+            const hasMoreUnique =
+              Boolean(nextCursor) && !progress.seenCursors.has(nextCursor!);
+            if (nextCursor) progress.seenCursors.add(nextCursor);
+            if (
+              !hasMoreUnique ||
+              progress.fetchedPages >= progress.expectedPages
+            ) {
+              queryFreshPrefixGen.set(originQuery, startedGen);
+              queryFullRefreshProgress.delete(originQuery);
+            }
+          }
+        }
+
         return page;
       }
 
@@ -850,10 +892,10 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     staleTime: 30_000,
   });
 
-  const authScopeKey = useGalleryAuthScope(queryClient, tenantId);
-  const tenantKey = libraryGalleryTenantQueryKey(tenantId);
-  const hideKey = [...tenantKey, "hide", authScopeKey];
-  const restoreKey = [...tenantKey, "restore", authScopeKey];
+  const tenantScopeKey = libraryGalleryTenantQueryKey(tenantId, authScopeKey);
+  const hideKey = [...tenantScopeKey, "hide"];
+  const restoreKey = [...tenantScopeKey, "restore"];
+  const restoreAllKey = [...tenantScopeKey, "restore-all"];
   const pendingHides = useMutationState({
     filters: { mutationKey: hideKey, status: "pending" },
     select: (mutation) => {
@@ -869,6 +911,11 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       (mutation.state.variables as { readonly documentVersionId: string })
         .documentVersionId,
   });
+  const isRestoringAll =
+    useMutationState({
+      filters: { mutationKey: restoreAllKey, status: "pending" },
+      select: () => true,
+    }).length > 0;
   const visible = useMemo(() => {
     if (!query.data) return query.data;
     return filters.hiddenOnly
@@ -899,7 +946,7 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       ? undefined
       : queryClient
           .getQueriesData<InfiniteData<TeamHubLibraryGalleryPage>>({
-            queryKey: libraryGalleryTenantQueryKey(tenantId),
+            queryKey: tenantScopeKey,
           })
           .map(([, data]) => data?.pages[0]?.hidden_count)
           .find((count): count is number => typeof count === "number");
@@ -909,17 +956,31 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       : undefined) ??
     cachedTenantHiddenCount ??
     0;
+  const currentScopeMutationGen =
+    galleryScopeGenerations.get(queryClient)?.get(authScopeKey)
+      ?.mutationGeneration ?? 0;
+  const activeCachedQuery = queryClient
+    .getQueryCache()
+    .find({ exact: true, queryKey });
+  const activeFreshPrefixGen = activeCachedQuery
+    ? (queryFreshPrefixGen.get(activeCachedQuery) ?? 0)
+    : 0;
+  const isHiddenCountStale =
+    query.isError &&
+    !query.isFetchNextPageError &&
+    currentScopeMutationGen > activeFreshPrefixGen;
   const rooms = useMemo(
     () => validGalleryRooms(firstPage?.rooms),
     [firstPage?.rooms],
   );
 
   // Unconditional post-mutation fence: bump scope generation, cancel all
-  // in-flight queries (visible + Hidden), and invalidate every tenant view.
+  // in-flight queries (visible + Hidden) in this auth scope, and await
+  // invalidation settlement so per-item locks and pending display overlays
+  // stay active until the replacement refresh settles (succeed or fail).
   const commitScopedInvalidation = async (
     context: ScopedMutationContext,
     options?: {
-      readonly awaitInvalidate?: boolean;
       readonly isClear?: boolean;
     },
   ) => {
@@ -940,6 +1001,7 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     }
     const effectiveTenantKey = libraryGalleryTenantQueryKey(
       context.targetTenantId,
+      context.originScopeKey,
     );
     await queryClient.cancelQueries({ queryKey: effectiveTenantKey });
     if (
@@ -948,10 +1010,42 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     ) {
       return;
     }
+    const scopeState = getOrCreateGalleryScopeState(
+      queryClient,
+      context.originScopeKey,
+    );
     const invalidatePromise = queryClient.invalidateQueries({
       queryKey: effectiveTenantKey,
     });
-    if (options?.awaitInvalidate) await invalidatePromise;
+    scopeState.activeInvalidationPromise = invalidatePromise;
+    const waitForSupersedingInvalidation = async (
+      previous: Promise<void>,
+    ): Promise<void> => {
+      const current = scopeState.activeInvalidationPromise;
+      if (
+        current === null ||
+        current === previous ||
+        getCurrentGalleryScopeKey(queryClient, context.targetTenantId) !==
+          context.originScopeKey
+      ) {
+        return;
+      }
+      await current;
+      await waitForSupersedingInvalidation(current);
+    };
+    try {
+      await invalidatePromise;
+      await waitForSupersedingInvalidation(invalidatePromise);
+    } finally {
+      if (scopeState.activeInvalidationPromise === invalidatePromise) {
+        scopeState.activeInvalidationPromise = null;
+      }
+      maybeEvictGalleryScopeState(
+        queryClient,
+        context.originScopeKey,
+        scopeState,
+      );
+    }
   };
 
   const beginScopedMutation = (
@@ -971,7 +1065,11 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
   const hideMutation = useMutation<
     void,
     Error,
-    { readonly documentVersionId: string; readonly targetTenantId?: string },
+    {
+      readonly documentVersionId: string;
+      readonly originScopeKey?: string;
+      readonly targetTenantId?: string;
+    },
     ScopedMutationContext
   >({
     mutationFn: ({ documentVersionId, targetTenantId }) =>
@@ -989,7 +1087,8 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         ),
       ),
     mutationKey: hideKey,
-    onMutate: ({ targetTenantId }) => beginScopedMutation(targetTenantId),
+    onMutate: ({ originScopeKey, targetTenantId }) =>
+      beginScopedMutation(targetTenantId, originScopeKey),
     onSettled: (_d, _e, _v, context) => context?.releaseAuthPin(),
     onSuccess: (_d, _v, context) => commitScopedInvalidation(context),
   });
@@ -1000,6 +1099,7 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     {
       readonly documentVersionId: string;
       readonly item?: TeamHubLibraryGalleryItem;
+      readonly originScopeKey?: string;
       readonly targetTenantId?: string;
     },
     ScopedMutationContext
@@ -1019,7 +1119,8 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         ),
       ),
     mutationKey: restoreKey,
-    onMutate: ({ targetTenantId }) => beginScopedMutation(targetTenantId),
+    onMutate: ({ originScopeKey, targetTenantId }) =>
+      beginScopedMutation(targetTenantId, originScopeKey),
     onSettled: (_d, _e, _v, context) => context?.releaseAuthPin(),
     onSuccess: (_r, _v, context) => commitScopedInvalidation(context),
   });
@@ -1027,7 +1128,11 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
   const restoreAllMutation = useMutation<
     TeamHubLibraryGalleryRestoreAllResult,
     Error,
-    { readonly targetTenantId?: string } | undefined,
+    | {
+        readonly originScopeKey?: string;
+        readonly targetTenantId?: string;
+      }
+    | undefined,
     ScopedMutationContext
   >({
     mutationFn: (variables) =>
@@ -1036,7 +1141,9 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           params: { path: { tenantId: variables?.targetTenantId ?? tenantId } },
         }),
       ),
-    onMutate: (variables) => beginScopedMutation(variables?.targetTenantId),
+    mutationKey: restoreAllKey,
+    onMutate: (variables) =>
+      beginScopedMutation(variables?.targetTenantId, variables?.originScopeKey),
     onSettled: (_d, _e, _v, context) => context?.releaseAuthPin(),
     onSuccess: (_r, _v, context) => commitScopedInvalidation(context),
   });
@@ -1064,7 +1171,6 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     onSettled: (_d, _e, _v, context) => context?.releaseAuthPin(),
     onSuccess: (_r, _v, context) =>
       commitScopedInvalidation(context, {
-        awaitInvalidate: true,
         isClear: true,
       }),
   });
@@ -1073,6 +1179,8 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     clearMutation,
     hiddenCount,
     hideMutation,
+    isHiddenCountStale,
+    isRestoringAll,
     items,
     query,
     restoreAllMutation,

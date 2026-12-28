@@ -179,8 +179,8 @@ export function LibraryGalleryView({
   const authEpochRef = useRef(0);
   const activeUndoToastIdsRef = useRef<Set<string>>(new Set());
   const hideInFlightKeysRef = useRef<Set<string>>(new Set());
-  const restoreInFlightVersionIdsRef = useRef<Set<string>>(new Set());
-  const restoreAllInFlightRef = useRef(false);
+  const restoreInFlightKeysRef = useRef<Set<string>>(new Set());
+  const restoreAllInFlightKeysRef = useRef<Set<string>>(new Set());
   const searchDebounceTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
 
@@ -238,12 +238,13 @@ export function LibraryGalleryView({
   useEffect(() => {
     mountedRef.current = true;
     const hideInFlightKeys = hideInFlightKeysRef.current;
-    const restoreInFlightVersionIds = restoreInFlightVersionIdsRef.current;
+    const restoreInFlightKeys = restoreInFlightKeysRef.current;
+    const restoreAllInFlightKeys = restoreAllInFlightKeysRef.current;
     return () => {
       mountedRef.current = false;
       hideInFlightKeys.clear();
-      restoreInFlightVersionIds.clear();
-      restoreAllInFlightRef.current = false;
+      restoreInFlightKeys.clear();
+      restoreAllInFlightKeys.clear();
     };
   }, []);
 
@@ -351,6 +352,8 @@ export function LibraryGalleryView({
     clearMutation,
     hiddenCount,
     hideMutation,
+    isHiddenCountStale,
+    isRestoringAll,
     items,
     query,
     restoreAllMutation,
@@ -379,12 +382,17 @@ export function LibraryGalleryView({
   );
 
   const handleRestoreItem = useCallback(
-    (item: TeamHubLibraryGalleryItem) => {
-      const versionId = item.document_version_id;
-      if (restoreInFlightVersionIdsRef.current.has(versionId)) return;
-
+    async (item: TeamHubLibraryGalleryItem): Promise<void> => {
       const originTenantId = tenantId;
+      const originAuthScopeKey = getCurrentGalleryScopeKey(
+        queryClient,
+        originTenantId,
+      );
       const originSessionKey = sessionKey;
+      const versionId = item.document_version_id;
+      const restoreLockKey = `${originSessionKey}::${versionId}`;
+      if (restoreInFlightKeysRef.current.has(restoreLockKey)) return;
+
       const originAuthEpoch = authEpochRef.current;
       const originScopeEpoch = scopeEpochRef.current;
       const wasLastHiddenItem =
@@ -402,7 +410,7 @@ export function LibraryGalleryView({
       }
 
       setRestoreError(null);
-      restoreInFlightVersionIdsRef.current.add(versionId);
+      restoreInFlightKeysRef.current.add(restoreLockKey);
       setRestoringVersionsState((current) => {
         const next = new Set(
           current.sessionKey === originSessionKey ? current.ids : [],
@@ -413,49 +421,47 @@ export function LibraryGalleryView({
 
       const isStillActiveScope = () =>
         mountedRef.current &&
+        getCurrentGalleryScopeKey(queryClient, originTenantId) ===
+          originAuthScopeKey &&
         activeSessionKeyRef.current === originSessionKey &&
         activeTenantIdRef.current === originTenantId &&
         authEpochRef.current === originAuthEpoch &&
         scopeEpochRef.current === originScopeEpoch;
 
-      void restoreMutation
-        .mutateAsync({
+      try {
+        await restoreMutation.mutateAsync({
           documentVersionId: versionId,
           item,
+          originScopeKey: originAuthScopeKey,
           targetTenantId: originTenantId,
-        })
-        .then(
-          () => {
-            if (!isStillActiveScope()) return;
-            showToast({ message: t(m.restoredToast), tone: "success" });
-            if (wasLastHiddenItem) {
-              setLightboxVersionId(null);
-              updateUrlState({ hiddenOnly: false });
-            }
-          },
-          () => {
-            if (!isStillActiveScope()) return;
-            const errorText = t(m.restoreFailedToast);
-            setRestoreError(errorText);
-            showToast({ message: errorText, tone: "danger" });
-          },
-        )
-        .finally(() => {
-          restoreInFlightVersionIdsRef.current.delete(versionId);
-          if (mountedRef.current) {
-            setRestoringVersionsState((current) => {
-              if (
-                current.sessionKey !== originSessionKey ||
-                !current.ids.has(versionId)
-              ) {
-                return current;
-              }
-              const next = new Set(current.ids);
-              next.delete(versionId);
-              return { ids: next, sessionKey: originSessionKey };
-            });
-          }
         });
+        if (!isStillActiveScope()) return;
+        showToast({ message: t(m.restoredToast), tone: "success" });
+        if (wasLastHiddenItem) {
+          setLightboxVersionId(null);
+          updateUrlState({ hiddenOnly: false });
+        }
+      } catch {
+        if (!isStillActiveScope()) return;
+        const errorText = t(m.restoreFailedToast);
+        setRestoreError(errorText);
+        showToast({ message: errorText, tone: "danger" });
+      } finally {
+        restoreInFlightKeysRef.current.delete(restoreLockKey);
+        if (mountedRef.current) {
+          setRestoringVersionsState((current) => {
+            if (
+              current.sessionKey !== originSessionKey ||
+              !current.ids.has(versionId)
+            ) {
+              return current;
+            }
+            const next = new Set(current.ids);
+            next.delete(versionId);
+            return { ids: next, sessionKey: originSessionKey };
+          });
+        }
+      }
     },
     [
       hiddenCount,
@@ -463,6 +469,7 @@ export function LibraryGalleryView({
       items,
       lightboxVersionId,
       query.hasNextPage,
+      queryClient,
       restoreMutation,
       sessionKey,
       setLightboxVersionId,
@@ -474,22 +481,33 @@ export function LibraryGalleryView({
   );
 
   const handleRestoreAll = useCallback(() => {
-    if (restoreAllInFlightRef.current) return;
-
     const originTenantId = tenantId;
+    const originAuthScopeKey = getCurrentGalleryScopeKey(
+      queryClient,
+      originTenantId,
+    );
+    const originSessionKey = sessionKey;
+    if (restoreAllInFlightKeysRef.current.has(originSessionKey)) return;
+
     const originAuthEpoch = authEpochRef.current;
     const originScopeEpoch = scopeEpochRef.current;
-    restoreAllInFlightRef.current = true;
+    restoreAllInFlightKeysRef.current.add(originSessionKey);
     setRestoreError(null);
 
     const isStillActiveScope = () =>
       mountedRef.current &&
+      getCurrentGalleryScopeKey(queryClient, originTenantId) ===
+        originAuthScopeKey &&
+      activeSessionKeyRef.current === originSessionKey &&
       activeTenantIdRef.current === originTenantId &&
       authEpochRef.current === originAuthEpoch &&
       scopeEpochRef.current === originScopeEpoch;
 
     void restoreAllMutation
-      .mutateAsync({ targetTenantId: originTenantId })
+      .mutateAsync({
+        originScopeKey: originAuthScopeKey,
+        targetTenantId: originTenantId,
+      })
       .then(
         (result) => {
           if (!isStillActiveScope()) return;
@@ -511,10 +529,12 @@ export function LibraryGalleryView({
         },
       )
       .finally(() => {
-        restoreAllInFlightRef.current = false;
+        restoreAllInFlightKeysRef.current.delete(originSessionKey);
       });
   }, [
+    queryClient,
     restoreAllMutation,
+    sessionKey,
     setLightboxVersionId,
     setRestoreError,
     t,
@@ -571,6 +591,7 @@ export function LibraryGalleryView({
       try {
         await hideMutation.mutateAsync({
           documentVersionId: versionId,
+          originScopeKey: originAuthScopeKey,
           targetTenantId: originTenantId,
         });
         if (!isStillOriginScope()) return;
@@ -584,8 +605,9 @@ export function LibraryGalleryView({
               // never issue restore after dismissal, switching tenants/accounts/sessions,
               // signing out, or clearing.
               if (!isStillOriginScope()) return;
-              if (restoreInFlightVersionIdsRef.current.has(versionId)) return;
-              restoreInFlightVersionIdsRef.current.add(versionId);
+              const undoRestoreKey = `${originSessionKey}::${versionId}`;
+              if (restoreInFlightKeysRef.current.has(undoRestoreKey)) return;
+              restoreInFlightKeysRef.current.add(undoRestoreKey);
               // Dedicated in-flight Undo token tracks this restore operation
               // independently of toast dismissal, while still invalidating
               // immediately if Clear POST succeeds before restore settles.
@@ -598,6 +620,7 @@ export function LibraryGalleryView({
               void restoreMutation
                 .mutateAsync({
                   documentVersionId: versionId,
+                  originScopeKey: originAuthScopeKey,
                   targetTenantId: originTenantId,
                 })
                 .then(
@@ -616,7 +639,7 @@ export function LibraryGalleryView({
                   },
                 )
                 .finally(() => {
-                  restoreInFlightVersionIdsRef.current.delete(versionId);
+                  restoreInFlightKeysRef.current.delete(undoRestoreKey);
                   inFlightUndoOp.release();
                 });
             },
@@ -758,11 +781,23 @@ export function LibraryGalleryView({
     [accountId, client, navigate, setLightboxVersionId, t, tenantId],
   );
 
-  const { fetchNextPage, hasNextPage, isFetching } = query;
-  const handleLoadMore = useCallback(() => {
-    if (hasNextPage && !isFetching)
+  const isRefreshError = query.isError && !query.isFetchNextPageError;
+  const { fetchNextPage, hasNextPage, isFetching, refetch } = query;
+  const handleLoadMore = useCallback(
+    (trigger?: unknown) => {
+      if (!hasNextPage || isFetching) return;
+      if (isRefreshError) {
+        // Pause automatic IntersectionObserver / Lightbox prefetch calls
+        // (invoked without a user event/trigger) while a page-1 refresh error
+        // is active, while letting explicit user clicks recover cleanly.
+        if (trigger === undefined) return;
+        void refetch();
+        return;
+      }
       void fetchNextPage({ cancelRefetch: false });
-  }, [fetchNextPage, hasNextPage, isFetching]);
+    },
+    [fetchNextPage, hasNextPage, isFetching, isRefreshError, refetch],
+  );
 
   const handleConfirmClear = useCallback(async () => {
     const originTenantId = tenantId;
@@ -807,7 +842,10 @@ export function LibraryGalleryView({
       const refreshFailed = queryClient
         .getQueryCache()
         .findAll({
-          queryKey: libraryGalleryTenantQueryKey(originTenantId),
+          queryKey: libraryGalleryTenantQueryKey(
+            originTenantId,
+            originAuthScopeKey,
+          ),
           type: "active",
         })
         .some((entry) => entry.state.status === "error");
@@ -859,7 +897,7 @@ export function LibraryGalleryView({
   }, [clearPendingSearchTimer, tenantId, updateUrlState]);
 
   const hasActiveFilters = Boolean(roomId || urlQuery);
-  const showHiddenToggle = hiddenCount > 0 || hiddenOnly;
+  const showHiddenToggle = hiddenCount > 0 || hiddenOnly || isHiddenCountStale;
 
   return (
     <section
@@ -951,7 +989,7 @@ export function LibraryGalleryView({
             >
               <Icon icon={EyeOffIcon} size={13} />
               <span className="tabular-nums">
-                {hiddenCount > 0
+                {hiddenCount > 0 && !isHiddenCountStale
                   ? t(m.hiddenToggleWithCount, { count: hiddenCount })
                   : t(m.hiddenToggle)}
               </span>
@@ -969,8 +1007,8 @@ export function LibraryGalleryView({
                 </span>
                 <Button
                   data-testid="gallery-restore-all-button"
-                  disabled={restoreAllMutation.isPending}
-                  loading={restoreAllMutation.isPending}
+                  disabled={isRestoringAll}
+                  loading={isRestoringAll}
                   onClick={handleRestoreAll}
                   size="compact"
                   tone="secondary"
@@ -1168,7 +1206,9 @@ export function LibraryGalleryView({
             const target = items[idx];
             if (target) setLightboxVersionId(target.document_version_id);
           }}
-          onRestoreItem={handleRestoreItem}
+          onRestoreItem={(item) => {
+            void handleRestoreItem(item);
+          }}
           restoringVersionIds={restoringVersionIds}
           revocationEpoch={query.dataUpdatedAt}
         />
@@ -1177,7 +1217,7 @@ export function LibraryGalleryView({
       {lightboxIndex >= 0 ? (
         <GalleryLightbox
           activeIndex={lightboxIndex}
-          isFetchNextPageError={query.isFetchNextPageError}
+          isFetchNextPageError={query.isFetchNextPageError || isRefreshError}
           canAnnotate={Boolean(accountId)}
           hasMore={Boolean(query.hasNextPage)}
           items={items}

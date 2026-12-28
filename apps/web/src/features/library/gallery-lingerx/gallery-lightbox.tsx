@@ -54,6 +54,7 @@ const LazyMediaAnnotationStudio = lazy(async () => ({
 const ZOOM_STEPS = [1, 1.5, 2, 3] as const;
 const DOWNLOAD_GESTURE_COOLDOWN_MS = 400;
 const HIDE_GESTURE_COOLDOWN_MS = 400;
+const RESTORE_GESTURE_COOLDOWN_MS = 400;
 
 function formatLightboxTimestamp(iso: string | null | undefined): string {
   if (!iso) return "";
@@ -85,8 +86,10 @@ export interface GalleryLightboxProps {
     item: TeamHubLibraryGalleryItem,
   ) => Promise<void> | void;
   readonly onJumpToConversation: (item: TeamHubLibraryGalleryItem) => void;
-  readonly onLoadMore: () => void;
-  readonly onRestoreItem?: (item: TeamHubLibraryGalleryItem) => void;
+  readonly onLoadMore: (trigger?: unknown) => void;
+  readonly onRestoreItem?: (
+    item: TeamHubLibraryGalleryItem,
+  ) => Promise<void> | void;
   readonly onSelectIndex: (index: number) => void;
   readonly revocationEpoch: number;
   readonly totalCount: number;
@@ -125,6 +128,8 @@ export function GalleryLightbox({
   >(() => new Set<string>());
   const [hideInFlight, setHideInFlight] = useState(false);
   const [hideCooldownActive, setHideCooldownActive] = useState(false);
+  const [restoreInFlight, setRestoreInFlight] = useState(false);
+  const [restoreCooldownActive, setRestoreCooldownActive] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState<{
     readonly status: "copied" | "failed";
     readonly versionId: string;
@@ -136,6 +141,9 @@ export function GalleryLightbox({
   const hideInFlightRef = useRef(false);
   const hideCooldownUntilRef = useRef(0);
   const hideCooldownTimerRef = useRef<number | null>(null);
+  const restoreInFlightRef = useRef(false);
+  const restoreCooldownUntilRef = useRef(0);
+  const restoreCooldownTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
 
   const activeVersionId = item?.document_version_id ?? null;
@@ -164,6 +172,12 @@ export function GalleryLightbox({
       if (hideCooldownTimerRef.current !== null) {
         window.clearTimeout(hideCooldownTimerRef.current);
         hideCooldownTimerRef.current = null;
+      }
+      restoreInFlightRef.current = false;
+      restoreCooldownUntilRef.current = 0;
+      if (restoreCooldownTimerRef.current !== null) {
+        window.clearTimeout(restoreCooldownTimerRef.current);
+        restoreCooldownTimerRef.current = null;
       }
       if (copyFeedbackTimerRef.current !== null) {
         window.clearTimeout(copyFeedbackTimerRef.current);
@@ -205,7 +219,7 @@ export function GalleryLightbox({
     if (activeIndex < items.length - 1) {
       onSelectIndex(activeIndex + 1);
     } else if (hasMore) {
-      onLoadMore();
+      onLoadMore(true);
     }
   }, [activeIndex, hasMore, items.length, onLoadMore, onSelectIndex]);
 
@@ -446,7 +460,39 @@ export function GalleryLightbox({
     }
   }
 
+  async function handleLightboxRestore(
+    event?: ReactMouseEvent<HTMLButtonElement>,
+  ) {
+    if (
+      !item ||
+      !onRestoreItem ||
+      restoreInFlightRef.current ||
+      Date.now() < restoreCooldownUntilRef.current ||
+      (event !== undefined && event.detail >= 2)
+    ) {
+      return;
+    }
+    restoreInFlightRef.current = true;
+    restoreCooldownUntilRef.current = Date.now() + RESTORE_GESTURE_COOLDOWN_MS;
+    setRestoreInFlight(true);
+    setRestoreCooldownActive(true);
+    if (restoreCooldownTimerRef.current !== null) {
+      window.clearTimeout(restoreCooldownTimerRef.current);
+    }
+    restoreCooldownTimerRef.current = window.setTimeout(() => {
+      restoreCooldownTimerRef.current = null;
+      setRestoreCooldownActive(false);
+    }, RESTORE_GESTURE_COOLDOWN_MS);
+    try {
+      await onRestoreItem(item);
+    } finally {
+      restoreInFlightRef.current = false;
+      setRestoreInFlight(false);
+    }
+  }
+
   const hiding = hideInFlight || hideCooldownActive;
+  const restoring = restoreInFlight || restoreCooldownActive;
 
   const activeCopyStatus =
     copyFeedback?.versionId === activeVersionId ? copyFeedback.status : null;
@@ -718,7 +764,8 @@ export function GalleryLightbox({
                 })}
                 className="!border-white/15 !bg-white/15 !text-white hover:!bg-white/25"
                 data-testid="gallery-lightbox-restore"
-                onClick={() => onRestoreItem(item)}
+                disabled={restoring}
+                onClick={(event) => void handleLightboxRestore(event)}
                 size="compact"
                 tone="ghost"
                 type="button"
