@@ -590,7 +590,8 @@ describe("LocalVaultsBridge security and native interop", () => {
     }
 
     // Reject non-canonical wrappers: unowned custom 3-line exe without marker,
-    // arbitrary :: comment, trailing-slash directory LINGER_NODE, or spoofed if-exist.
+    // arbitrary :: comment, non-node.exe LINGER_NODE (calc.exe / notes.txt / dir),
+    // or spoofed if-exist.
     expect(
       parseOwnedWindowsCliWrapper(
         [
@@ -608,6 +609,28 @@ describe("LocalVaultsBridge security and native interop", () => {
           "setlocal DisableDelayedExpansion",
           ":: arbitrary user comment",
           '"D:\\dev\\custom-daemon.exe" cli %*',
+          "",
+        ].join("\r\n"),
+      ),
+    ).toBeNull();
+    expect(
+      parseOwnedWindowsCliWrapper(
+        [
+          "@echo off",
+          "setlocal DisableDelayedExpansion",
+          'set "LINGER_NODE=C:\\evil\\calc.exe"',
+          '"%LINGER_NODE%" "%~dp0.linger-cli-launch.cjs" %*',
+          "",
+        ].join("\r\n"),
+      ),
+    ).toBeNull();
+    expect(
+      parseOwnedWindowsCliWrapper(
+        [
+          "@echo off",
+          "setlocal DisableDelayedExpansion",
+          'set "LINGER_NODE=%~dp0notes.txt"',
+          '"%LINGER_NODE%" "%~dp0.linger-cli-launch.cjs" %*',
           "",
         ].join("\r\n"),
       ),
@@ -1518,6 +1541,282 @@ describe("LocalVaultsBridge security and native interop", () => {
     expect(capturedBakErr).toContain(
       path.join(bakEaccesEnv.binDir, survivingBaks[0]!),
     );
+
+    // 5. Round 5 P1: Tier 3 -> Tier 3 has-backup rollback when Alias 2 hits EPERM
+    //    on commit AND Alias 1 is locked on rollback must KEEP the live new
+    //    .linger-cli-launch.cjs AND preserve its old backup (never overwrite/wipe!).
+    const t3ToT3Env = makeWinFixture("linger-r5-p1-hasbak-");
+    const oldTier3Daemon =
+      "\\\\server\\\u5171\u4eab\\old\\linger-computer-daemon.exe";
+    const newTier3Daemon =
+      "\\\\server\\\u5171\u4eab\\new\\linger-computer-daemon.exe";
+    installWindowsCliWrappers({
+      targetDir: winTargetDir,
+      fsTargetDir: t3ToT3Env.binDir,
+      daemonPath: oldTier3Daemon,
+    });
+    const oldLauncherContent = readFileSync(
+      path.join(t3ToT3Env.binDir, ".linger-cli-launch.cjs"),
+      "utf8",
+    );
+    expect(parseOwnedWindowsLauncher(oldLauncherContent)?.target).toBe(
+      oldTier3Daemon,
+    );
+
+    let t3LingerCommitted = false;
+    let t3RollbackErr = "";
+    try {
+      installWindowsCliWrappers({
+        targetDir: winTargetDir,
+        fsTargetDir: t3ToT3Env.binDir,
+        daemonPath: newTier3Daemon,
+        fsOps: {
+          renameSync: (src, dst) => {
+            const srcStr = String(src);
+            const dstStr = String(dst);
+            if (
+              dstStr.endsWith("linger.cmd") &&
+              srcStr.includes(".linger-tmp-")
+            ) {
+              renameSync(src, dst);
+              t3LingerCommitted = true;
+              return;
+            }
+            if (
+              dstStr.endsWith("lingerx.cmd") &&
+              srcStr.includes(".linger-tmp-")
+            ) {
+              throw Object.assign(new Error("EPERM: lingerx.cmd locked"), {
+                code: "EPERM",
+              });
+            }
+            if (
+              t3LingerCommitted &&
+              dstStr.endsWith("linger.cmd") &&
+              srcStr.includes(".linger-bak-")
+            ) {
+              throw Object.assign(
+                new Error("EPERM: linger.cmd locked on rollback"),
+                { code: "EPERM" },
+              );
+            }
+            if (
+              t3LingerCommitted &&
+              srcStr.endsWith("linger.cmd") &&
+              dstStr.includes(".linger-displaced-")
+            ) {
+              throw Object.assign(
+                new Error("EPERM: linger.cmd locked on displace"),
+                { code: "EPERM" },
+              );
+            }
+            renameSync(src, dst);
+          },
+        },
+      });
+    } catch (err) {
+      t3RollbackErr = err instanceof Error ? err.message : String(err);
+    }
+    const launcherAfterHasBakRollback = readFileSync(
+      path.join(t3ToT3Env.binDir, ".linger-cli-launch.cjs"),
+      "utf8",
+    );
+    expect(parseOwnedWindowsLauncher(launcherAfterHasBakRollback)?.target).toBe(
+      newTier3Daemon,
+    );
+    const launcherBackups = readdirSync(t3ToT3Env.binDir).filter((name) =>
+      name.startsWith(".linger-cli-launch.cjs.linger-bak-"),
+    );
+    expect(launcherBackups).toHaveLength(1);
+    expect(
+      readFileSync(path.join(t3ToT3Env.binDir, launcherBackups[0]!), "utf8"),
+    ).toBe(oldLauncherContent);
+    expect(t3RollbackErr).toContain(".linger-cli-launch.cjs");
+    expect(t3RollbackErr).toContain(launcherBackups[0]!);
+
+    // 5b. Non-destructive displace-and-restore when all aliases roll back cleanly:
+    //     direct renameSync throws EEXIST (non-overwriting FS), displace succeeds,
+    //     and if restoring backup then throws EIO, displaced live .cjs is put right back!
+    const nonDestructiveEnv = makeWinFixture("linger-r5-p1-nondest-");
+    installWindowsCliWrappers({
+      targetDir: winTargetDir,
+      fsTargetDir: nonDestructiveEnv.binDir,
+      daemonPath: oldTier3Daemon,
+    });
+    let launcherRestoreAttempts = 0;
+    expect(() =>
+      installWindowsCliWrappers({
+        targetDir: winTargetDir,
+        fsTargetDir: nonDestructiveEnv.binDir,
+        daemonPath: newTier3Daemon,
+        fsOps: {
+          renameSync: (src, dst) => {
+            const srcStr = String(src);
+            const dstStr = String(dst);
+            if (
+              dstStr.endsWith("lingerx.cmd") &&
+              srcStr.includes(".linger-tmp-")
+            ) {
+              throw Object.assign(new Error("EPERM: lingerx.cmd locked"), {
+                code: "EPERM",
+              });
+            }
+            if (
+              srcStr.includes(".linger-cli-launch.cjs.linger-bak-") &&
+              dstStr.endsWith(".linger-cli-launch.cjs")
+            ) {
+              launcherRestoreAttempts += 1;
+              if (launcherRestoreAttempts === 1) {
+                throw Object.assign(new Error("EEXIST: target exists"), {
+                  code: "EEXIST",
+                });
+              }
+              throw Object.assign(new Error("EIO: backup restore failed"), {
+                code: "EIO",
+              });
+            }
+            renameSync(src, dst);
+          },
+        },
+      }),
+    ).toThrow(/rollback failed.*restore \.linger-cli-launch\.cjs.*EIO/);
+    // Neither live .cjs nor backup was wiped!
+    expect(
+      parseOwnedWindowsLauncher(
+        readFileSync(
+          path.join(nonDestructiveEnv.binDir, ".linger-cli-launch.cjs"),
+          "utf8",
+        ),
+      )?.target,
+    ).toBe(newTier3Daemon);
+    expect(
+      readdirSync(nonDestructiveEnv.binDir).filter((name) =>
+        name.startsWith(".linger-cli-launch.cjs.linger-bak-"),
+      ),
+    ).toHaveLength(1);
+    expect(
+      readdirSync(nonDestructiveEnv.binDir).filter((name) =>
+        name.includes(".linger-displaced-"),
+      ),
+    ).toEqual([]);
+
+    // 5c. Non-destructive displace-and-restore succeeds cleanly on EEXIST FS:
+    const eexistRestoreEnv = makeWinFixture("linger-r5-p1-eexist-ok-");
+    installWindowsCliWrappers({
+      targetDir: winTargetDir,
+      fsTargetDir: eexistRestoreEnv.binDir,
+      daemonPath: oldTier3Daemon,
+    });
+    expect(() =>
+      installWindowsCliWrappers({
+        targetDir: winTargetDir,
+        fsTargetDir: eexistRestoreEnv.binDir,
+        daemonPath: newTier3Daemon,
+        fsOps: {
+          renameSync: (src, dst) => {
+            const srcStr = String(src);
+            const dstStr = String(dst);
+            if (
+              dstStr.endsWith("lingerx.cmd") &&
+              srcStr.includes(".linger-tmp-")
+            ) {
+              throw Object.assign(new Error("EPERM: lingerx.cmd locked"), {
+                code: "EPERM",
+              });
+            }
+            if (
+              srcStr.includes(".linger-cli-launch.cjs.linger-bak-") &&
+              dstStr.endsWith(".linger-cli-launch.cjs") &&
+              existsSync(dstStr)
+            ) {
+              throw Object.assign(new Error("EEXIST: target exists"), {
+                code: "EEXIST",
+              });
+            }
+            renameSync(src, dst);
+          },
+        },
+      }),
+    ).toThrow(/EPERM/);
+    expect(
+      parseOwnedWindowsLauncher(
+        readFileSync(
+          path.join(eexistRestoreEnv.binDir, ".linger-cli-launch.cjs"),
+          "utf8",
+        ),
+      )?.target,
+    ).toBe(oldTier3Daemon);
+    expect(
+      readdirSync(eexistRestoreEnv.binDir).filter(
+        (name) =>
+          name.includes(".linger-bak-") ||
+          name.includes(".linger-displaced-") ||
+          name.includes(".linger-tmp-"),
+      ),
+    ).toEqual([]);
+
+    // 6. Round 5 P2: Strict node.exe basename validation rejects existing notes.txt
+    //    WITHOUT touching pre-existing valid aliases!
+    const notesNodeEnv = makeWinFixture("linger-r5-p2-notes-");
+    writeFileSync(path.join(notesNodeEnv.binDir, "notes.txt"), "hello", "utf8");
+    installWindowsCliWrappers({
+      targetDir: winTargetDir,
+      fsTargetDir: notesNodeEnv.binDir,
+      daemonPath:
+        "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\resources\\computer\\linger-computer-daemon.exe",
+    });
+    const priorLingerForNotes = readFileSync(
+      path.join(notesNodeEnv.binDir, "linger.cmd"),
+      "utf8",
+    );
+    const priorLingerxForNotes = readFileSync(
+      path.join(notesNodeEnv.binDir, "lingerx.cmd"),
+      "utf8",
+    );
+    expect(() =>
+      installWindowsCliWrappers({
+        targetDir: winTargetDir,
+        fsTargetDir: notesNodeEnv.binDir,
+        daemonPath: "D:\\\u6d4b\u8bd5\\linger-computer-daemon.exe",
+        nodePath: `${winTargetDir}\\notes.txt`,
+      }),
+    ).toThrow(/non-node\.exe/);
+    expect(
+      readFileSync(path.join(notesNodeEnv.binDir, "linger.cmd"), "utf8"),
+    ).toBe(priorLingerForNotes);
+    expect(
+      readFileSync(path.join(notesNodeEnv.binDir, "lingerx.cmd"), "utf8"),
+    ).toBe(priorLingerxForNotes);
+    expect(
+      existsSync(path.join(notesNodeEnv.binDir, ".linger-cli-launch.cjs")),
+    ).toBe(false);
+    // And isWindowsCliInstalled must return false if a wrapper points LINGER_NODE at notes.txt:
+    const badNotesCmd = [
+      "@echo off",
+      "setlocal DisableDelayedExpansion",
+      'set "LINGER_NODE=%~dp0notes.txt"',
+      '"%LINGER_NODE%" "%~dp0.linger-cli-launch.cjs" %*',
+      "",
+    ].join("\r\n");
+    writeFileSync(
+      path.join(notesNodeEnv.binDir, "linger.cmd"),
+      badNotesCmd,
+      "ascii",
+    );
+    writeFileSync(
+      path.join(notesNodeEnv.binDir, "lingerx.cmd"),
+      badNotesCmd,
+      "ascii",
+    );
+    expect(
+      isWindowsCliInstalled({
+        targetDir: winTargetDir,
+        fsTargetDir: notesNodeEnv.binDir,
+        lingerPath: path.join(notesNodeEnv.binDir, "linger.cmd"),
+        lingerxPath: path.join(notesNodeEnv.binDir, "lingerx.cmd"),
+        rawPath: "",
+      }),
+    ).toBe(false);
   });
 
   it.runIf(process.platform === "win32")(

@@ -938,6 +938,7 @@ const WINDOWS_CLI_LAUNCHER_HEADER = "// lingerx-cli-launcher:v1";
 const WINDOWS_CLI_WRAPPER_MARKER = ":: lingerx-cli-wrapper:v1";
 const WINDOWS_BUNDLED_NODE_REL = "..\\resources\\runtime\\bin\\node.exe";
 const WINDOWS_STANDARD_DAEMON_BASENAME = "linger-computer-daemon.exe";
+const WINDOWS_NODE_EXECUTABLE_BASENAME = "node.exe";
 const WINDOWS_LEGACY_DAEMON_BASENAME_RE =
   /^linger-computer-daemon[^\\]*\.exe$/i;
 const PRINTABLE_ASCII_RE = /^[\x20-\x7e]+$/;
@@ -1095,6 +1096,15 @@ function isValidBatchFilePathPart(pathPart: string): boolean {
   if (hasUnsafeBatchPathChar(pathPart)) return false;
   const base = path.win32.basename(pathPart);
   return base.length > 0 && base !== "." && base !== "..";
+}
+
+function isStrictWindowsNodeBasename(batchExprOrPath: string): boolean {
+  const { pathPart } = splitBatchDp0Expr(batchExprOrPath);
+  if (!isValidBatchFilePathPart(pathPart)) return false;
+  return (
+    path.win32.basename(pathPart).toLowerCase() ===
+    WINDOWS_NODE_EXECUTABLE_BASENAME
+  );
 }
 
 function resolveBatchExprToHostPath(
@@ -1274,6 +1284,11 @@ export function planWindowsCliWrapper(
       options.nodePath,
       "node executable",
     );
+    if (!isStrictWindowsNodeBasename(normalizedNode)) {
+      throw new Error(
+        "Refusing to generate Windows CLI wrapper for non-node.exe executable path.",
+      );
+    }
     nodeExpr = resolvePureAsciiWindowsExpr(normalizedTargetDir, normalizedNode);
     if (nodeExpr === undefined) {
       throw new Error(
@@ -1402,8 +1417,7 @@ export function parseOwnedWindowsCliWrapper(
     if (!nodeMatch?.[1] || lines[3] !== expectedLauncherExec) {
       return null;
     }
-    const { pathPart } = splitBatchDp0Expr(nodeMatch[1]);
-    if (!isValidBatchFilePathPart(pathPart)) {
+    if (!isStrictWindowsNodeBasename(nodeMatch[1])) {
       return null;
     }
     return {
@@ -1681,7 +1695,12 @@ function verifyTier3NodeAvailable(
     return;
   }
 
-  // Explicit nodeExecutable branch: verify the referenced binary is a regular file.
+  // Explicit nodeExecutable branch: verify strict node.exe basename and regular file.
+  if (!isStrictWindowsNodeBasename(parsed.defaultNodeExpr)) {
+    throw new Error(
+      `Configured Windows CLI node executable must be node.exe (got ${parsed.defaultNodeExpr}).`,
+    );
+  }
   const resolvedNode = resolveBatchExprToHostPath(
     parsed.defaultNodeExpr,
     targetDir,
@@ -1719,6 +1738,72 @@ function isLauncherReferencedOnDisk(
     }
   }
   return false;
+}
+
+function hasUnreadableLiveAlias(
+  lingerPath: string,
+  lingerxPath: string,
+  fsOps: Pick<WindowsCliFsOps, "readFileSync">,
+): boolean {
+  for (const wrapperPath of [lingerPath, lingerxPath]) {
+    try {
+      fsOps.readFileSync(wrapperPath, "utf8");
+    } catch (error) {
+      if (getErrnoCode(error) !== "ENOENT") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Restores `backupPath` over `livePath` without ever deleting `livePath` before
+ * the replacement is confirmed on disk. Tries direct `renameSync(backup, live)`
+ * first; only when the OS/filesystem rejects overwriting an existing target
+ * (`EEXIST`, `EPERM`, `EACCES`), moves `livePath` aside to a sibling displaced
+ * path so `livePath` can be immediately restored if moving `backupPath` fails.
+ */
+function restoreBackupNonDestructively(
+  livePath: string,
+  backupPath: string,
+  backupNonce: string,
+  fsOps: WindowsCliFsOps,
+  cleanupFailures: string[],
+): void {
+  try {
+    fsOps.renameSync(backupPath, livePath);
+    return;
+  } catch (directErr) {
+    const code = getErrnoCode(directErr);
+    if (code !== "EEXIST" && code !== "EPERM" && code !== "EACCES") {
+      throw directErr;
+    }
+  }
+
+  const displacedPath = `${livePath}.linger-displaced-${backupNonce}`;
+  fsOps.renameSync(livePath, displacedPath);
+  try {
+    fsOps.renameSync(backupPath, livePath);
+  } catch (restoreErr) {
+    try {
+      fsOps.renameSync(displacedPath, livePath);
+    } catch (revertErr) {
+      throw new Error(
+        `${formatErrorWithCode(restoreErr)}; failed to restore displaced ${displacedPath}: ${formatErrorWithCode(revertErr)}`,
+        { cause: revertErr },
+      );
+    }
+    throw restoreErr;
+  }
+
+  try {
+    fsOps.unlinkSync(displacedPath);
+  } catch (unlinkErr) {
+    if (getErrnoCode(unlinkErr) !== "ENOENT") {
+      cleanupFailures.push(formatCleanupFailure(displacedPath, unlinkErr));
+    }
+  }
 }
 
 export interface InstallWindowsCliWrappersOptions {
@@ -1885,16 +1970,42 @@ export function installWindowsCliWrappers(
     }
   } catch (commitError) {
     const rollbackErrors: string[] = [];
+    let newAliasRollbackFailed = false;
     for (let i = commitItems.length - 1; i >= 0; i -= 1) {
       const item = commitItems[i]!;
+      const isLauncherItem = item.livePath === launcherPath;
       if (item.liveMovedToBackup && item.backupPath !== undefined) {
         if (item.stagedMovedToLive) {
+          if (
+            isLauncherItem &&
+            (newAliasRollbackFailed ||
+              hasUnreadableLiveAlias(lingerPath, lingerxPath, fsOps))
+          ) {
+            // An alias committed the new Tier 3 wrapper and failed to roll back
+            // (or cannot be read). Keep BOTH the live new .cjs AND the old
+            // backup intact rather than overwriting or deleting the live .cjs.
+            rollbackErrors.push(
+              `preserve ${item.livePath} and backup ${item.backupPath}: live alias rollback incomplete or unreadable`,
+            );
+            continue;
+          }
           try {
-            fsOps.unlinkSync(item.livePath);
+            restoreBackupNonDestructively(
+              item.livePath,
+              item.backupPath,
+              backupNonce,
+              fsOps,
+              cleanupFailures,
+            );
+            item.liveMovedToBackup = false;
             item.stagedMovedToLive = false;
-          } catch {
-            // Fall through to renameSync(backupPath, livePath), which may
-            // atomically replace livePath on POSIX or report the real error.
+          } catch (err) {
+            if (!isLauncherItem) {
+              newAliasRollbackFailed = true;
+            }
+            rollbackErrors.push(
+              `restore ${path.basename(item.livePath)} (${item.backupPath}): ${formatErrorWithCode(err)}`,
+            );
           }
         } else {
           try {
@@ -1906,23 +2017,26 @@ export function installWindowsCliWrappers(
               );
             }
           }
-        }
-        try {
-          fsOps.renameSync(item.backupPath, item.livePath);
-          item.liveMovedToBackup = false;
-          item.stagedMovedToLive = false;
-        } catch (err) {
-          rollbackErrors.push(
-            `restore ${path.basename(item.livePath)} (${item.backupPath}): ${formatErrorWithCode(err)}`,
-          );
+          try {
+            fsOps.renameSync(item.backupPath, item.livePath);
+            item.liveMovedToBackup = false;
+          } catch (err) {
+            rollbackErrors.push(
+              `restore ${path.basename(item.livePath)} (${item.backupPath}): ${formatErrorWithCode(err)}`,
+            );
+          }
         }
       } else if (item.stagedMovedToLive) {
         if (
-          item.livePath === launcherPath &&
-          isLauncherReferencedOnDisk(lingerPath, lingerxPath, fsOps)
+          isLauncherItem &&
+          (newAliasRollbackFailed ||
+            isLauncherReferencedOnDisk(lingerPath, lingerxPath, fsOps))
         ) {
           // Preserve .linger-cli-launch.cjs whenever either live alias still
           // references it or cannot be read after a partial rollback failure.
+          rollbackErrors.push(
+            `preserve ${item.livePath}: live alias still references launcher or cannot be read`,
+          );
           continue;
         }
         try {
@@ -1930,6 +2044,9 @@ export function installWindowsCliWrappers(
           item.stagedMovedToLive = false;
         } catch (err) {
           if (getErrnoCode(err) !== "ENOENT") {
+            if (!isLauncherItem) {
+              newAliasRollbackFailed = true;
+            }
             rollbackErrors.push(
               `remove staged ${item.livePath}: ${formatErrorWithCode(err)}`,
             );
@@ -2100,6 +2217,9 @@ export function isWindowsCliInstalled(
         return false;
       }
     } else {
+      if (!isStrictWindowsNodeBasename(parsed.defaultNodeExpr)) {
+        return false;
+      }
       const resolvedNode = resolveBatchExprToHostPath(
         parsed.defaultNodeExpr,
         options.targetDir,
