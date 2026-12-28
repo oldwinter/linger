@@ -4,6 +4,7 @@ import (
 	"os"
 	stdpath "path"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -150,6 +151,8 @@ func ordinaryWorkspacePath(path, cwd, workspace string, taskLinks []CodexTaskLin
 			return false
 		}
 		resolved = filepath.Join(cwd, filepath.FromSlash(rawSlash))
+	} else if !validateAbsCodexPatchPath(path, workspace) {
+		return false
 	}
 
 	relative, err := filepath.Rel(workspace, filepath.Clean(resolved))
@@ -174,8 +177,9 @@ func ordinaryWorkspacePath(path, cwd, workspace string, taskLinks []CodexTaskLin
 	if IsProtectedWorkspacePath(relative) {
 		return false
 	}
+	parts := strings.Split(cleanSlashRel, "/")
 	current := workspace
-	for _, part := range strings.Split(cleanSlashRel, "/") {
+	for idx, part := range parts {
 		current = filepath.Join(current, part)
 		info, err := os.Lstat(current)
 		if os.IsNotExist(err) {
@@ -185,11 +189,64 @@ func ordinaryWorkspacePath(path, cwd, workspace string, taskLinks []CodexTaskLin
 		if err != nil {
 			return false
 		}
-		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 && !taskLink(workspace, current, taskLinks) {
-			return false
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || isSweepPlatformReparsePoint(current, info) {
+			if !taskLink(workspace, current, taskLinks) {
+				return false
+			}
+			continue
+		}
+		if !info.IsDir() {
+			if idx < len(parts)-1 {
+				return false
+			}
+			if !codexPatchTargetSafeLinkCount(current, info) {
+				return false
+			}
 		}
 	}
 	return true
+}
+
+func hasRawParentTraversalSegment(slashed string) bool {
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// validateAbsCodexPatchPath checks raw pre-clean segments of an absolute patch
+// path against the workspace prefix so paths such as "C:\ws\.git\..\safe.txt"
+// or "/ws/nul/../safe.txt" are rejected consistently with relative paths
+// without rejecting benign parent directories above workspace.
+func validateAbsCodexPatchPath(rawPath, workspace string) bool {
+	rawSlash := strings.ReplaceAll(rawPath, `\`, "/")
+	wsSlash := strings.TrimRight(strings.ReplaceAll(filepath.Clean(workspace), `\`, "/"), "/")
+	if wsSlash == "" {
+		return false
+	}
+	hasPrefix := false
+	if len(rawSlash) > len(wsSlash) && rawSlash[len(wsSlash)] == '/' {
+		if runtime.GOOS == "windows" || hasValidWindowsDriveRoot(wsSlash) {
+			hasPrefix = strings.EqualFold(rawSlash[:len(wsSlash)], wsSlash)
+		} else {
+			hasPrefix = rawSlash[:len(wsSlash)] == wsSlash
+		}
+	}
+	if hasPrefix {
+		tail := rawSlash[len(wsSlash)+1:]
+		if strings.ContainsRune(tail, ':') {
+			return false
+		}
+		return !hasRawParentTraversalSegment(tail) &&
+			!hasProtectedSegment(tail, false) &&
+			!hasWindowsReservedDeviceSegment(tail)
+	}
+	if hasSweepNTFSADSColon(rawPath) {
+		return false
+	}
+	return !hasRawParentTraversalSegment(rawSlash)
 }
 
 func taskLink(workspace, path string, taskLinks []CodexTaskLink) bool {
