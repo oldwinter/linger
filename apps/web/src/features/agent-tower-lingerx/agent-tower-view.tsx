@@ -11,10 +11,11 @@ import {
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
-import { Link, useLocation, useParams } from "react-router";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { useTheme } from "@/app/theme";
 import { Icon } from "@/components/ui/icon";
 import { opsCanvasEntryMessages as cm } from "@/features/agent-ops-canvas-lingerx/ops-canvas-entry.messages";
@@ -23,6 +24,11 @@ import { useT } from "@/i18n/use-translation";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import type { StudioApprovalDrawer as ApprovalDrawer } from "../live-studio/studio-approval-drawer";
+import {
+  parseStudioHash,
+  type StudioSelectionHandoff,
+  type StudioSelectionStore,
+} from "../live-studio/studio-hash";
 import { usePrefersReducedMotion } from "../live-studio/queries";
 import { AgentTowerStageController, nextApprovalKey } from "./stage-controller";
 import type { LoadingProgress } from "./crew-director";
@@ -124,26 +130,14 @@ function useTime(enabled: boolean) {
   }, [enabled]);
   return now;
 }
-interface StudioSelectionHandoff {
-  actorId?: string | null;
-  roomId?: string | null;
-}
 function makeHandoffKey(actorId?: string | null, roomId?: string | null) {
   return `${actorId ?? ""}\0${roomId ?? ""}`;
-}
-function parseHashSelection(hash: string): StudioSelectionHandoff {
-  const [, query = ""] = hash.split("?");
-  if (!query) return {};
-  const params = new URLSearchParams(query);
-  return {
-    actorId: params.get("actor"),
-    roomId: params.get("room"),
-  };
 }
 interface StudioProps {
   StudioApprovalDrawer: typeof ApprovalDrawer;
   initialSelection?: StudioSelectionHandoff;
   onSelectionChange?: (selection: StudioSelectionHandoff) => void;
+  selectionStore?: StudioSelectionStore;
 }
 export default function AgentTowerView(props: StudioProps) {
   const { tenantId = "" } = useParams();
@@ -154,10 +148,12 @@ function Headquarters({
   StudioApprovalDrawer,
   initialSelection,
   onSelectionChange,
+  selectionStore,
 }: { tenant: string } & StudioProps) {
   const t = useT(),
     { resolved } = useTheme(),
-    location = useLocation();
+    location = useLocation(),
+    navigate = useNavigate();
   const simple = useInterfaceMode()?.simple ?? true;
   const [clothes, setClothes] = useState(() => readOutfits(tenant));
   const [layout, setLayout] = useState<Layout>("auto");
@@ -176,6 +172,7 @@ function Headquarters({
     total: 0,
   });
   const [hiddenPins, setHiddenPins] = useState(0);
+  const [invalidatedSeq, setInvalidatedSeq] = useState(0);
   const appliedHandoffKey = useRef<string | null>(null);
   const {
     building,
@@ -187,6 +184,7 @@ function Headquarters({
     canReview,
     visible = true,
     ready = true,
+    snapshotActorIds,
     inboxReady = true,
     refreshDesks,
   } = useTower(tenant, layout, clothes, simple);
@@ -259,23 +257,41 @@ function Headquarters({
   if (approving && !approveOpen) setPanel(null);
   // A suspended activity query briefly has no running tasks. Keep the desk
   // identity, not the disappearing projection, until we have a fresh read.
-  const deskRemoved = !visit && !!desk && !owner && ready;
+  // Also close the card if an authoritative snapshot confirms the actor left.
+  const actorMissingFromSnapshot =
+    !!desk && snapshotActorIds !== undefined && !snapshotActorIds.has(desk.id);
+  const deskRemoved =
+    !visit && !!desk && ((!owner && ready) || actorMissingFromSnapshot);
   if (!visible && desk && !visit && !fallback) {
     setPanel(null);
     setPosition({ ...position, visit: { stop: "checking", guest: soloist() } });
   } else if (deskRemoved) {
-    setPosition({ focus: suite ? focus : overview });
+    setPosition({
+      focus: suite && !actorMissingFromSnapshot ? focus : overview,
+    });
     setPanel(null);
+    setInvalidatedSeq((seq) => seq + 1);
   }
   const inboxIds = () => new Set(inbox.decisions.map((d) => d.decision_id));
   if (visit && !checking && !visit.seen && inboxReady) {
     setPosition({ ...position, visit: { ...visit, seen: inboxIds() } });
   }
+  const parsedHash = parseStudioHash(location.hash);
+  const stripStaleHashParams = () => {
+    if (parsedHash.view === "#tower" && parsedHash.hasSelectionParams) {
+      void navigate(location.pathname + "#tower", { replace: true });
+    }
+  };
+  const syncSelection = (next: StudioSelectionHandoff) => {
+    selectionStore?.set(next);
+    onSelectionChange?.(next);
+  };
   const popover = panel === "theme" || panel === "layout" || panel === "perks";
   const open = (next: Focus) => {
     setPosition({ focus: next });
     setPanel(next.floor === 0 ? "energy" : null);
-    onSelectionChange?.({ actorId: null, roomId: next.room ?? null });
+    syncSelection({ actorId: null, roomId: next.room ?? null });
+    if (!next.room) stripStaleHashParams();
   };
   const select = (key: string | null, next = focus) => {
     const slot = key ? building.slots.find((s) => s.key === key) : undefined;
@@ -284,7 +300,8 @@ function Headquarters({
     const nextRoom = slot?.room ?? next.room ?? null;
     setPosition({ focus: next, desk: slot ? deskIdentity(slot) : undefined });
     setPanel(null);
-    onSelectionChange?.({ actorId: nextActor, roomId: nextRoom });
+    syncSelection({ actorId: nextActor, roomId: nextRoom });
+    if (!nextActor && !nextRoom) stripStaleHashParams();
   };
   const jumpNextApproval = () => {
     if (!approvalSlots.length) return;
@@ -292,17 +309,30 @@ function Headquarters({
     const nextSlot = approvalSlots[(currentIdx + 1) % approvalSlots.length]!;
     select(nextSlot.key, roomOf(nextSlot));
   };
-  const hashSelection = parseHashSelection(location.hash);
   const resolvedSelection =
     initialSelection ??
-    (hashSelection.actorId || hashSelection.roomId ? hashSelection : undefined);
+    (parsedHash.hasSelectionParams ? parsedHash.selection : undefined);
   const handoffKey = makeHandoffKey(
     resolvedSelection?.actorId,
     resolvedSelection?.roomId,
   );
-  const isPlaceholderOnly =
-    building.slots.length === 0 &&
-    building.suites.every((s) => s.id === homeId);
+  // Propagate confirmed desk/actor invalidation to the shared selection store
+  // and strip stale ?actor=&room= hash params so shortcuts or view switches
+  // cannot resurrect an invalidated selection.
+  useEffect(() => {
+    if (invalidatedSeq === 0) return;
+    selectionStore?.set({ actorId: null, roomId: null });
+    if (parsedHash.view === "#tower" && parsedHash.hasSelectionParams) {
+      void navigate(location.pathname + "#tower", { replace: true });
+    }
+  }, [
+    invalidatedSeq,
+    location.pathname,
+    navigate,
+    parsedHash.hasSelectionParams,
+    parsedHash.view,
+    selectionStore,
+  ]);
   useEffect(() => {
     const targetActor = resolvedSelection?.actorId;
     const targetRoom = resolvedSelection?.roomId;
@@ -311,40 +341,78 @@ function Headquarters({
       return;
     }
     if (appliedHandoffKey.current === handoffKey) return;
-    const slot = targetActor
-      ? (building.slots.find(
-          (s) => s.id === targetActor && (!targetRoom || s.room === targetRoom),
-        ) ?? building.slots.find((s) => s.id === targetActor))
+    const liveSlots =
+      snapshotActorIds === undefined
+        ? building.slots
+        : building.slots.filter((s) => snapshotActorIds.has(s.id));
+    const exactSlot = targetActor
+      ? targetRoom
+        ? liveSlots.find((s) => s.id === targetActor && s.room === targetRoom)
+        : liveSlots.find((s) => s.id === targetActor && s.room !== homeId)
+      : undefined;
+    const fallbackSlot = targetActor
+      ? liveSlots.find((s) => s.id === targetActor)
       : undefined;
     const matchingRoom = targetRoom
       ? building.suites.find((s) => s.id === targetRoom && s.id !== homeId)
       : undefined;
-    // Do not consume cold-load URL handoff against the empty @studio placeholder
-    // before real roster/room/snapshot data arrives.
-    if (!slot && !matchingRoom && (!ready || isPlaceholderOnly)) return;
+    // While staggered cold-load queries (rooms, roster, live snapshot) are
+    // still hydrating, only consume an exact (actor, room) match (or exact
+    // real room match for room-only handoffs). Defer fallbacks and missing-
+    // target dismissal until all sources reach authoritative readiness.
+    if (!ready) {
+      if (targetActor && !exactSlot) return;
+      if (!targetActor && targetRoom && !matchingRoom) return;
+    }
     appliedHandoffKey.current = handoffKey;
-    if (slot) {
+    const chosenSlot = exactSlot ?? fallbackSlot;
+    if (chosenSlot) {
       setPosition((prev) =>
-        prev.desk?.id === slot.id && prev.desk.room === slot.room
+        prev.desk?.id === chosenSlot.id && prev.desk.room === chosenSlot.room
           ? prev
-          : { focus: roomOf(slot), desk: deskIdentity(slot) },
+          : { focus: roomOf(chosenSlot), desk: deskIdentity(chosenSlot) },
       );
+      selectionStore?.set({
+        actorId: chosenSlot.id,
+        roomId: chosenSlot.room,
+      });
       return;
     }
-    if (matchingRoom) {
+    const targetActorRemoved =
+      Boolean(targetActor) &&
+      snapshotActorIds !== undefined &&
+      !snapshotActorIds.has(targetActor!);
+    if (matchingRoom && !targetActorRemoved) {
       setPosition({
         focus: { floor: matchingRoom.floor, room: matchingRoom.id },
       });
+      selectionStore?.set({ actorId: null, roomId: matchingRoom.id });
+      return;
     }
+    selectionStore?.set({ actorId: null, roomId: null });
   }, [
     building.slots,
     building.suites,
     handoffKey,
-    isPlaceholderOnly,
     ready,
     resolvedSelection?.actorId,
     resolvedSelection?.roomId,
+    selectionStore,
+    snapshotActorIds,
   ]);
+  const slotKeys = building.slots.map((s) => s.key).join("\0");
+  const pinRefs = useMemo(() => {
+    const map = new Map<string, (el: HTMLButtonElement | null) => void>();
+    if (!slotKeys) return map;
+    for (const key of slotKeys.split("\0")) {
+      map.set(key, (el) => {
+        if (el) pins.current.set(key, el);
+        else pins.current.delete(key);
+        stage.current?.bind(key, el);
+      });
+    }
+    return map;
+  }, [slotKeys]);
   function travel(target: Destination, guest?: string) {
     if (approveOpen) return;
     setPanel(null);
@@ -671,11 +739,7 @@ function Headquarters({
                   : "border-border bg-app-surface/90 text-app-ink hover:bg-app-surface")
               }
               hidden
-              ref={(el) => {
-                if (el) pins.current.set(s.key, el);
-                else pins.current.delete(s.key);
-                stage.current?.bind(s.key, el);
-              }}
+              ref={pinRefs.get(s.key)}
               onPointerEnter={() => stage.current?.highlight(s.key)}
               onPointerLeave={() => stage.current?.highlight(null)}
               onFocus={() => stage.current?.interact()}
@@ -708,7 +772,7 @@ function Headquarters({
             <Link
               className={pill}
               onClick={() => {
-                onSelectionChange?.({
+                syncSelection({
                   actorId: actor?.id ?? null,
                   roomId: actor?.room ?? current.room ?? null,
                 });
@@ -717,7 +781,13 @@ function Headquarters({
             >
               2D
             </Link>
-            <Link className={pill} to="#canvas">
+            <Link
+              className={pill}
+              onClick={() => {
+                selectionStore?.set({ actorId: null, roomId: null });
+              }}
+              to="#canvas"
+            >
               {t(cm.canvasViewTab)}
             </Link>
             <div className="hidden items-center border-l border-border pl-1 md:flex">

@@ -25,6 +25,7 @@ export interface NameplateScratch {
   occupied: Bounds[];
   placements: Map<string, Bounds>;
   faces: FaceEntry[];
+  facePool: FaceEntry[];
   pool: Bounds[];
 }
 
@@ -33,6 +34,7 @@ export function createNameplateScratch(): NameplateScratch {
     occupied: [],
     placements: new Map(),
     faces: [],
+    facePool: [],
     pool: [],
   };
 }
@@ -58,6 +60,7 @@ export function placeNameplates(
   const occupied = scratch ? scratch.occupied : [];
   const placements = scratch ? scratch.placements : new Map<string, Bounds>();
   const faces = scratch ? scratch.faces : [];
+  const facePool = scratch ? scratch.facePool : [];
   const pool = scratch ? scratch.pool : [];
   occupied.length = 0;
   placements.clear();
@@ -90,7 +93,15 @@ export function placeNameplates(
     occupied.push(
       allocBounds(seat.x - radius, seat.head - radius, radius * 2, radius * 2),
     );
-    faces.push({ seat, radius });
+    let face = facePool[i];
+    if (!face) {
+      face = { seat, radius };
+      if (scratch) facePool.push(face);
+    } else {
+      face.seat = seat;
+      face.radius = radius;
+    }
+    faces.push(face);
   }
   // Sorting is stable so that equal priorities follow the seating plan.
   faces.sort(

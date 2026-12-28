@@ -42,6 +42,7 @@ import {
   hasDesktopUpdateBridge,
 } from "@/features/desktop-update/desktop-update-entry";
 import { SetupTelemetryEntry } from "@/features/setup-telemetry/setup-telemetry-entry";
+import { isTowerHash } from "@/features/live-studio/studio-hash";
 import { authMessages } from "@/features/auth/auth.messages";
 import { setCleanupScope } from "./safe-cleanup-lingerx/cleanup-session";
 import { useLogout } from "@/features/auth/use-logout";
@@ -1152,8 +1153,7 @@ function RoomShellContent({
       const studio = "/t/" + encodeURIComponent(tenantId) + "/studio";
       void navigate(
         tower
-          ? location.pathname === studio &&
-            (location.hash === "#tower" || location.hash.startsWith("#tower?"))
+          ? location.pathname === studio && isTowerHash(location.hash)
             ? studio
             : studio + "#tower"
           : `/t/${tenantId}/settings/general`,

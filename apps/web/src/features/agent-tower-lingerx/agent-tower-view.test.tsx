@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 import { LiveStudioPage } from "../live-studio/live-studio-page";
+import { createStudioSelectionStore } from "../live-studio/studio-hash";
 import { TeamHubRuntimeProvider } from "../teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
@@ -15,6 +16,7 @@ import { StrictMode, type ComponentProps } from "react";
 const stage = vi.hoisted(() => ({
   fail: false,
   updateScene: vi.fn(),
+  bind: vi.fn(),
   events: undefined as
     | {
         loading?: (p: { loaded: number; total: number }) => void;
@@ -25,6 +27,7 @@ const stage = vi.hoisted(() => ({
 afterEach(() => {
   stage.fail = false;
   stage.updateScene.mockClear();
+  stage.bind.mockClear();
   stage.events = undefined;
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -39,7 +42,8 @@ vi.mock("./stage-controller", async (original) => {
         if (stage.fail) throw new Error("WebGL2 graphics context unavailable");
         stage.events = events;
       }
-      bind(_key: string, el: HTMLElement | null) {
+      bind(key: string, el: HTMLElement | null) {
+        stage.bind(key, el);
         if (el) el.hidden = false;
       }
       updateScene = stage.updateScene;
@@ -530,5 +534,178 @@ it("gates useTime 60s interval when both day and season are fixed", () => {
     expect(clearIntervalSpy.mock.calls.length).toBeGreaterThan(clearsBefore);
   } finally {
     unmount();
+  }
+});
+
+it.each(["rooms-first", "roster-first"] as const)(
+  "defers #tower?actor=a&room=Design handoff across staggered %s hydration until exact match arrives",
+  (order) => {
+    const state = {
+      ready: false,
+      people:
+        order === "roster-first"
+          ? [{ name: "Nova", id: "a", outfit: "codex" as const }]
+          : ([] as { name: string; id: string; outfit: "codex" }[]),
+      rooms:
+        order === "rooms-first"
+          ? [
+              {
+                id: "Design",
+                title: "Design",
+                state: "idle" as const,
+                members: [] as string[],
+              },
+            ]
+          : ([] as {
+              id: string;
+              title: string;
+              state: "idle";
+              members: string[];
+            }[]),
+    };
+    vi.spyOn(tower, "useTower").mockImplementation(
+      (_tenant, layout) =>
+        ({
+          building: plan(
+            {
+              people: state.people,
+              rooms: state.rooms,
+              signals: [],
+              home: "Home",
+            },
+            layout,
+          ),
+          inbox: { decisions: [] },
+          online: true,
+          quota: false,
+          routines: 0,
+          ready: state.ready,
+        }) as unknown as ReturnType<typeof tower.useTower>,
+    );
+
+    const view = () => (
+      <MemoryRouter
+        initialEntries={["/t/north/studio#tower?actor=a&room=Design"]}
+      >
+        <Routes>
+          <Route
+            path="/t/:tenantId/studio"
+            element={<AgentTowerView StudioApprovalDrawer={Drawer} />}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+    const app = render(view());
+    try {
+      // Intermediate staggered frame must NOT consume handoff prematurely.
+      expect(screen.queryByTestId("tower-card")).toBeNull();
+
+      // Remaining queries settle: exact (a, Design) match selects Nova.
+      state.ready = true;
+      state.people = [{ name: "Nova", id: "a", outfit: "codex" }];
+      state.rooms = [
+        { id: "Design", title: "Design", state: "idle", members: ["a"] },
+      ];
+      app.rerender(view());
+      expect(
+        within(screen.getByTestId("tower-card")).getByRole("heading"),
+      ).toHaveTextContent("Nova");
+    } finally {
+      app.unmount();
+    }
+  },
+);
+
+it("clears shared selection store immediately when a selected desk resolves or authoritative snapshot drops the actor, and keeps pin refs stable across overflow updates", () => {
+  const store = createStudioSelectionStore({ actorId: "a", roomId: "Design" });
+  const state = {
+    workActive: true,
+    snapshotActorIds: new Set(["a", "b"]),
+  };
+  vi.spyOn(tower, "useTower").mockImplementation(
+    (_tenant, layout) =>
+      ({
+        building: plan(
+          {
+            people: [
+              { name: "Nova", id: "a", outfit: "codex" },
+              { name: "Lyra", id: "b", outfit: "claude" },
+            ],
+            rooms: [
+              { id: "Design", title: "Design", state: "idle", members: ["a"] },
+              {
+                id: "Research",
+                title: "Research",
+                state: "idle",
+                members: ["b"],
+              },
+            ],
+            signals: state.workActive
+              ? [{ actor: "a", room: "Design", state: "working", work: "wa" }]
+              : [],
+            home: "Home",
+          },
+          layout,
+        ),
+        inbox: { decisions: [] },
+        online: true,
+        quota: false,
+        routines: 0,
+        ready: true,
+        snapshotActorIds: state.snapshotActorIds,
+      }) as unknown as ReturnType<typeof tower.useTower>,
+  );
+
+  const view = () => (
+    <MemoryRouter
+      initialEntries={["/t/north/studio#tower?actor=a&room=Design"]}
+    >
+      <Routes>
+        <Route
+          path="/t/:tenantId/studio"
+          element={
+            <AgentTowerView
+              StudioApprovalDrawer={Drawer}
+              initialSelection={store.get()}
+              selectionStore={store}
+            />
+          }
+        />
+      </Routes>
+    </MemoryRouter>
+  );
+  const app = render(view());
+  try {
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+
+    // Overflow state update must NOT cause React to transiently detach/reattach pins.
+    stage.bind.mockClear();
+    act(() => {
+      stage.events?.overflow?.(6);
+    });
+    expect(screen.getByTestId("tower-pin-overflow")).toBeVisible();
+    expect(stage.bind).not.toHaveBeenCalled();
+
+    // Resolving Nova's working desk closes the card and immediately clears shared store!
+    state.workActive = false;
+    app.rerender(view());
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    expect(store.get()).toEqual({ actorId: null, roomId: null });
+
+    // Select Lyra, then drop Lyra from authoritative snapshot even while roster keeps her:
+    // Tower card closes immediately and clears shared store.
+    fireEvent.click(button("Lyra"));
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Lyra");
+    expect(store.get()).toEqual({ actorId: "b", roomId: "Research" });
+    state.snapshotActorIds = new Set(["a"]);
+    app.rerender(view());
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    expect(store.get()).toEqual({ actorId: null, roomId: null });
+  } finally {
+    app.unmount();
   }
 });

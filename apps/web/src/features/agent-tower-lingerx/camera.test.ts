@@ -4,6 +4,7 @@ import {
   Camera,
   CLOSEUP_ZOOM_MAX,
   CLOSEUP_ZOOM_MIN,
+  detailFraming,
   framing,
   overview,
   OVERVIEW_ZOOM_MAX,
@@ -242,3 +243,142 @@ it.each([false, true])(
     }
   },
 );
+
+it.each([false, true])(
+  "keeps animated (non-reduced) Ctrl-wheel cursor anchor pinned within 2px on frames 5, 10, 15, 20 and settled (perspective %s)",
+  (perspective) => {
+    const tower = building(4, 4);
+    const width = 1000;
+    const height = 700;
+    const cursorX = 750;
+    const cursorY = 300;
+    const ndcX = (cursorX / width) * 2 - 1;
+    const ndcY = 1 - (cursorY / height) * 2;
+    const camera = new Camera();
+    camera.perspective = perspective;
+    camera.update(tower, width / height, 0.016, true);
+
+    const raycaster = new T.Raycaster();
+    raycaster.setFromCamera(new T.Vector2(ndcX, ndcY), camera.current);
+    const viewDir = new T.Vector3();
+    camera.current.getWorldDirection(viewDir);
+    const frameTarget = framing(
+      tower,
+      overview,
+      width / height,
+      0.19,
+      0.19,
+      perspective,
+    ).center;
+    const plane = new T.Plane().setFromNormalAndCoplanarPoint(
+      viewDir,
+      frameTarget,
+    );
+    const anchor = new T.Vector3();
+    expect(raycaster.ray.intersectPlane(plane, anchor)).not.toBeNull();
+
+    // Six Ctrl-wheel burst events (-20 each, 0.01 sensitivity matching stage-controller)
+    for (let i = 0; i < 6; i++) {
+      camera.dollyAt(-20, ndcX, ndcY, 0.01);
+    }
+
+    const checkAnchor = () => {
+      const projected = anchor.clone().project(camera.current);
+      const px = ((projected.x + 1) * width) / 2;
+      const py = ((1 - projected.y) * height) / 2;
+      expect(Math.abs(px - cursorX)).toBeLessThan(2);
+      expect(Math.abs(py - cursorY)).toBeLessThan(2);
+    };
+
+    for (let frame = 1; frame <= 20; frame++) {
+      camera.update(tower, width / height, 1 / 60, false);
+      if (frame === 5 || frame === 10 || frame === 15 || frame === 20) {
+        checkAnchor();
+      }
+    }
+    camera.update(tower, width / height, 0.016, true);
+    checkAnchor();
+  },
+);
+
+it.each([false, true])(
+  "keeps real tower floor-slab geometry vertices inside NDC [-1, 1] after orbit (160, 200), zoom 4.5, and five diagonal pans (perspective %s)",
+  (perspective) => {
+    const tower = building(4, 4);
+    const sampleVerts: T.Vector3[] = [];
+    const tmp = new T.Vector3();
+    for (let f = 0; f <= tower.roof; f++) {
+      const y0 = elevation(f);
+      for (let ix = -4; ix <= 4; ix++) {
+        for (let iz = -4; iz <= 4; iz++) {
+          const x = (ix / 4) * (tower.width * 0.5);
+          const z = (iz / 4) * (tower.depth * 0.5);
+          sampleVerts.push(new T.Vector3(x, y0, z));
+          sampleVerts.push(new T.Vector3(x, y0 + 4.4, z));
+        }
+      }
+    }
+    expect(sampleVerts.length).toBeGreaterThan(100);
+
+    const aspect = 1000 / 700;
+    const diagonals: [number, number][] = [
+      [720, 540],
+      [-720, -540],
+      [720, -540],
+      [-720, 540],
+    ];
+    for (const [dx, dy] of diagonals) {
+      const camera = new Camera();
+      camera.perspective = perspective;
+      camera.update(tower, aspect, 0.016, true);
+      camera.orbit(160, 200);
+      camera.dolly(-100_000);
+      expect(camera.zoomLevel).toBeCloseTo(OVERVIEW_ZOOM_MAX, 5);
+      camera.update(tower, aspect, 0.016, true);
+      for (let i = 0; i < 5; i++) {
+        camera.pan(dx, dy, 700);
+      }
+      camera.update(tower, aspect, 0.016, true);
+      camera.current.updateMatrixWorld(true);
+      let inViewport = 0;
+      for (const v of sampleVerts) {
+        tmp.copy(v).project(camera.current);
+        if (
+          tmp.x >= -1 &&
+          tmp.x <= 1 &&
+          tmp.y >= -1 &&
+          tmp.y <= 1 &&
+          tmp.z >= -1 &&
+          tmp.z <= 1
+        ) {
+          inViewport++;
+        }
+      }
+      expect(inViewport).toBeGreaterThan(0);
+    }
+  },
+);
+
+it("reuses the framing output object when provided to avoid per-frame allocations", () => {
+  const tower = building(2, 2);
+  const out = { center: new T.Vector3(), size: 0, fov: 33 };
+  const a = framing(
+    tower,
+    overview,
+    16 / 9,
+    0.19,
+    0.19,
+    false,
+    out.center,
+    out,
+  );
+  expect(a).toBe(out);
+  const b = detailFraming(
+    { kind: "desk", center: new T.Vector3(1, 2, 3) },
+    16 / 9,
+    false,
+    out,
+  );
+  expect(b).toBe(out);
+  expect(b.center.x).toBe(1);
+});

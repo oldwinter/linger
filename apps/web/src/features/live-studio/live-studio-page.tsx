@@ -13,6 +13,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { Link, useLocation, useParams } from "react-router";
 
@@ -21,10 +22,19 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { opsCanvasEntryMessages as cm } from "@/features/agent-ops-canvas-lingerx/ops-canvas-entry.messages";
+import { tenantRoomsQueryKey } from "@/features/rooms/room-queries";
+import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 
 import "@/app/live-studio.css";
 import { liveStudioMessages as m } from "./live-studio.messages";
+import {
+  buildTowerHash,
+  createStudioSelectionStore,
+  parseStudioHash,
+  type StudioSelectionHandoff,
+  type StudioSelectionStore,
+} from "./studio-hash";
 import {
   liveStudioSnapshotQueryKey,
   splitActiveDuration,
@@ -53,34 +63,7 @@ const OpsCanvas = lazy(
   () => import("@/features/agent-ops-canvas-lingerx/ops-canvas-view"),
 );
 
-export interface StudioSelectionHandoff {
-  actorId?: string | null;
-  roomId?: string | null;
-}
-
-function parseStudioHash(hash: string): {
-  view: string;
-  selection: StudioSelectionHandoff;
-} {
-  const [view = "", query = ""] = hash.split("?");
-  if (!query) return { view, selection: {} };
-  const params = new URLSearchParams(query);
-  return {
-    view,
-    selection: {
-      actorId: params.get("actor"),
-      roomId: params.get("room"),
-    },
-  };
-}
-
-function studioHashTarget(view: "#tower", selection: StudioSelectionHandoff) {
-  const params = new URLSearchParams();
-  if (selection.actorId) params.set("actor", selection.actorId);
-  if (selection.roomId) params.set("room", selection.roomId);
-  const query = params.toString();
-  return query ? `${view}?${query}` : view;
-}
+export type { StudioSelectionHandoff };
 
 function TowerLoadingFallback({
   pathname,
@@ -152,42 +135,103 @@ export function LiveStudioPage() {
   const queryClient = useQueryClient();
   const { resolved } = useTheme();
   const t = useT();
-  const [sharedSelection, setSharedSelection] =
-    useState<StudioSelectionHandoff>({});
-  const { view: hashView, selection: hashSelection } = useMemo(
+  const parsedHash = useMemo(
     () => parseStudioHash(location.hash),
     [location.hash],
   );
-  // Clear shared selection whenever an authoritative live snapshot confirms
-  // the selected actor has been removed, across both 2D and 3D views.
+  const {
+    view: hashView,
+    selection: hashSelection,
+    hasSelectionParams: hasHashSelection,
+  } = parsedHash;
+  const [selectionStore] = useState(() =>
+    createStudioSelectionStore(
+      hashView === "#tower" && hasHashSelection ? hashSelection : {},
+    ),
+  );
+  const sharedSelection = useSyncExternalStore(
+    selectionStore.subscribe,
+    selectionStore.get,
+  );
+
+  // Synchronize route-driven hash transitions:
+  // - Entering plain #canvas (click or browser history) clears shared selection
+  //   so returning to #tower or 2D never resurrects an old selection.
+  // - Navigating to parameterized #tower?actor=...&room=... while mounted syncs
+  //   the shared selection so keyboard view toggles (Ctrl/Cmd+Shift+O) follow it.
   useEffect(() => {
-    if (!tenantId || !sharedSelection.actorId) return;
-    const key = liveStudioSnapshotQueryKey(tenantId);
-    const pruneIfRemoved = () => {
-      const state = queryClient.getQueryState<LiveStudioSnapshotResponse>(key);
-      const agents = state?.data?.agents;
-      if (!Array.isArray(agents)) return;
-      const exists = agents.some(
-        (agent) => agent?.actor_id === sharedSelection.actorId,
-      );
-      if (!exists) {
-        setSharedSelection({ actorId: null, roomId: null });
+    if (hashView === "#canvas") {
+      selectionStore.set({ actorId: null, roomId: null });
+    } else if (hashView === "#tower" && hasHashSelection) {
+      selectionStore.set({
+        actorId: hashSelection.actorId ?? null,
+        roomId: hashSelection.roomId ?? null,
+      });
+    }
+  }, [
+    hashSelection.actorId,
+    hashSelection.roomId,
+    hashView,
+    hasHashSelection,
+    selectionStore,
+  ]);
+
+  // Clear shared selection whenever an authoritative live snapshot confirms
+  // the selected actor has been removed, or cached tenant rooms confirm the
+  // selected room was archived/deleted, across both 2D and 3D views.
+  useEffect(() => {
+    if (!tenantId) return;
+    const snapshotKey = liveStudioSnapshotQueryKey(tenantId);
+    const roomsKey = tenantRoomsQueryKey(tenantId);
+    const pruneInvalidSelection = () => {
+      const current = selectionStore.get();
+      if (!current.actorId && !current.roomId) return;
+      let nextActorId = current.actorId ?? null;
+      let nextRoomId = current.roomId ?? null;
+      if (nextActorId) {
+        const snapState =
+          queryClient.getQueryState<LiveStudioSnapshotResponse>(snapshotKey);
+        const agents = snapState?.data?.agents;
+        if (
+          Array.isArray(agents) &&
+          !agents.some((agent) => agent?.actor_id === nextActorId)
+        ) {
+          nextActorId = null;
+          nextRoomId = null;
+        }
+      }
+      if (nextRoomId) {
+        const roomState = queryClient.getQueryState<{
+          items?: TeamHubRoomListItem[];
+        }>(roomsKey);
+        const items = roomState?.data?.items;
+        if (
+          Array.isArray(items) &&
+          !items.some(
+            (room) => room && !room.archived_at && room.id === nextRoomId,
+          )
+        ) {
+          nextRoomId = null;
+        }
+      }
+      if (
+        nextActorId !== (current.actorId ?? null) ||
+        nextRoomId !== (current.roomId ?? null)
+      ) {
+        selectionStore.set({ actorId: nextActorId, roomId: nextRoomId });
       }
     };
-    pruneIfRemoved();
+    pruneInvalidSelection();
     return queryClient.getQueryCache().subscribe((event) => {
       if (event.type === "updated" || event.type === "added") {
-        pruneIfRemoved();
+        pruneInvalidSelection();
       }
     });
-  }, [queryClient, sharedSelection.actorId, tenantId]);
+  }, [queryClient, selectionStore, tenantId]);
 
-  const hasHashSelection = Boolean(
-    hashSelection.actorId || hashSelection.roomId,
-  );
   const effectiveSelection = useMemo<StudioSelectionHandoff>(
     () =>
-      hasHashSelection
+      hashView === "#tower" && hasHashSelection
         ? {
             actorId: hashSelection.actorId ?? null,
             roomId: hashSelection.roomId ?? null,
@@ -200,17 +244,16 @@ export function LiveStudioPage() {
       hasHashSelection,
       hashSelection.actorId,
       hashSelection.roomId,
+      hashView,
       sharedSelection,
     ],
   );
-  const handleSelectionChange = useCallback((next: StudioSelectionHandoff) => {
-    setSharedSelection((prev) =>
-      prev.actorId === (next.actorId ?? null) &&
-      prev.roomId === (next.roomId ?? null)
-        ? prev
-        : { actorId: next.actorId ?? null, roomId: next.roomId ?? null },
-    );
-  }, []);
+  const handleSelectionChange = useCallback(
+    (next: StudioSelectionHandoff) => {
+      selectionStore.set(next);
+    },
+    [selectionStore],
+  );
 
   if (hashView === "#canvas") {
     return (
@@ -242,6 +285,7 @@ export function LiveStudioPage() {
             StudioApprovalDrawer={StudioApprovalDrawer}
             initialSelection={effectiveSelection}
             onSelectionChange={handleSelectionChange}
+            selectionStore={selectionStore}
           />
         </Suspense>
       </main>
@@ -251,6 +295,7 @@ export function LiveStudioPage() {
     <StudioCards
       initialSelection={effectiveSelection}
       onSelectionChange={handleSelectionChange}
+      selectionStore={selectionStore}
     />
   );
 }
@@ -258,9 +303,11 @@ export function LiveStudioPage() {
 function StudioCards({
   initialSelection,
   onSelectionChange,
+  selectionStore,
 }: {
   initialSelection: StudioSelectionHandoff;
   onSelectionChange: (selection: StudioSelectionHandoff) => void;
+  selectionStore: StudioSelectionStore;
 }) {
   const t = useT();
   const { tenantId = "" } = useParams();
@@ -270,6 +317,9 @@ function StudioCards({
   const [redactTimelapse, setRedactTimelapse] = useState(true);
   const [selectedActorId, setSelectedActorId] = useState<string | null>(
     () => initialSelection.actorId ?? null,
+  );
+  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(
+    () => initialSelection.roomId ?? null,
   );
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [resolvedNotice, setResolvedNotice] = useState<string | null>(null);
@@ -312,14 +362,27 @@ function StudioCards({
   // links retain stale actor/room identifiers.
   if (hasAuthoritativeSnapshot && selectedActorId && !selectedAgent) {
     setSelectedActorId(null);
+    setSelectedRoomId(null);
+  }
+
+  // Also reflect external room pruning (e.g. room archived/deleted) from the
+  // shared selection store when no actor is selected or room was cleared.
+  if (
+    selectedRoomId &&
+    initialSelection.roomId === null &&
+    (selectedActorId ?? null) === (initialSelection.actorId ?? null)
+  ) {
+    setSelectedRoomId(null);
   }
 
   const selectActor = useCallback(
     (nextActorId: string | null, roomId?: string | null) => {
+      const nextRoomId = nextActorId ? (roomId ?? null) : null;
       setSelectedActorId(nextActorId);
+      setSelectedRoomId(nextRoomId);
       onSelectionChange({
         actorId: nextActorId,
-        roomId: roomId ?? null,
+        roomId: nextRoomId,
       });
     },
     [onSelectionChange],
@@ -331,24 +394,22 @@ function StudioCards({
     tenantId,
   });
 
+  // Preserve the incoming roomId alongside a valid actorId (e.g., sibling
+  // station in a different room than snapshot's representative room_id) as
+  // well as room-only selections until explicitly changed in 2D or confirmed
+  // removed.
   const viewHandoff = useMemo<StudioSelectionHandoff>(() => {
-    if (hasAuthoritativeSnapshot) {
-      return {
-        actorId: selectedAgent?.actor_id ?? null,
-        roomId: selectedAgent?.room_id ?? null,
-      };
+    if (hasAuthoritativeSnapshot && selectedActorId && !selectedAgent) {
+      return { actorId: null, roomId: null };
     }
-    return {
-      actorId: selectedAgent?.actor_id ?? selectedActorId,
-      roomId:
-        selectedAgent?.room_id ??
-        (selectedActorId ? (initialSelection.roomId ?? null) : null),
-    };
+    const actorId = selectedAgent?.actor_id ?? selectedActorId ?? null;
+    const roomId = selectedRoomId ?? selectedAgent?.room_id ?? null;
+    return { actorId, roomId };
   }, [
     hasAuthoritativeSnapshot,
-    initialSelection.roomId,
     selectedActorId,
     selectedAgent,
+    selectedRoomId,
   ]);
 
   const timelapseEvents = useMemo(
@@ -393,9 +454,7 @@ function StudioCards({
             aria-label={t(cm.canvasEntryAria)}
             className="ml-auto rounded-full border border-border bg-app-surface px-4 py-2 text-sm font-medium hover:bg-app-hover"
             onClick={() => {
-              if (!viewHandoff.actorId && !viewHandoff.roomId) {
-                onSelectionChange({ actorId: null, roomId: null });
-              }
+              selectionStore.set({ actorId: null, roomId: null });
             }}
             to="#canvas"
           >
@@ -405,7 +464,7 @@ function StudioCards({
             className="rounded-full border border-border bg-app-surface px-4 py-2 text-sm font-medium hover:bg-app-hover"
             aria-label={"3D · " + t(m.pageTitle)}
             onClick={() => onSelectionChange(viewHandoff)}
-            to={studioHashTarget("#tower", viewHandoff)}
+            to={buildTowerHash(viewHandoff)}
           >
             3D
           </Link>

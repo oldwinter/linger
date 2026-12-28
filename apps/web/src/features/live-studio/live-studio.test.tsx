@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -16,6 +16,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { LiveStudioPage } from "./live-studio-page";
+import { buildTowerHash, isTowerHash, parseStudioHash } from "./studio-hash";
 import { resolveStudioLocalTimeOfDay } from "./studio-micro-office";
 import {
   classifyDecisionRisk,
@@ -1498,5 +1499,115 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     );
     expect(towerLink.getAttribute("href")).toMatch(/#tower$/);
     expect(canvasLink.getAttribute("href")).toMatch(/#canvas$/);
+  });
+
+  it("clears shared selection on #canvas round-trip, preserves sibling roomId and room-only handoff across 3D <-> 2D, and parses Studio hashes cleanly", async () => {
+    expect(parseStudioHash("#tower?actor=a&room=rb")).toEqual({
+      view: "#tower",
+      rawView: "#tower",
+      selection: { actorId: "a", roomId: "rb" },
+      hasSelectionParams: true,
+    });
+    expect(isTowerHash("#tower?actor=a&room=rb")).toBe(true);
+    expect(isTowerHash("#canvas")).toBe(false);
+    expect(buildTowerHash({ actorId: null, roomId: "rb" })).toBe(
+      "#tower?room=rb",
+    );
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () =>
+        makeSevenStateSnapshot(),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", () => ({
+        events: [],
+        generated_at: "2026-12-05T10:10:00Z",
+        redacted: true,
+        summary: {
+          active_duration_sec: 0,
+          approvals_pending: 0,
+          completed_count: 0,
+          errors_count: 0,
+          waiting_quota_count: 0,
+        },
+        window_hours: 12,
+      }));
+    const tenantId = runtime.seed.tenant.id;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    // Mount with sibling room handoff (actor-working has representative room-main,
+    // but incoming handoff carries sibling room-sibling).
+    let nav!: (to: string) => void;
+    function NavHarness() {
+      const navigate = useNavigate();
+      nav = (to) => {
+        void navigate(to);
+      };
+      return <LiveStudioPage />;
+    }
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={[
+              `/t/${tenantId}/studio#tower?actor=actor-working&room=room-sibling`,
+            ]}
+          >
+            <Routes>
+              <Route element={<NavHarness />} path="/t/:tenantId/studio" />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    try {
+      // Navigate 3D -> 2D (simulating Ctrl/Cmd+Shift+O shortcut): preserves actor-working AND room-sibling!
+      act(() => nav(`/t/${tenantId}/studio`));
+      expect(
+        await screen.findByTestId("live-studio-approval-drawer"),
+      ).toBeVisible();
+      const towerLink = screen.getByRole("link", { name: /^3D/ });
+      expect(towerLink.getAttribute("href")).toContain(
+        "#tower?actor=actor-working&room=room-sibling",
+      );
+
+      // Mounted hash update to another actor (actor-needs-you in room-launch) syncs to 2D shortcut!
+      act(() =>
+        nav(
+          `/t/${tenantId}/studio#tower?actor=actor-needs-you&room=room-launch`,
+        ),
+      );
+      act(() => nav(`/t/${tenantId}/studio`));
+      expect(
+        await screen.findByTestId("live-studio-approval-drawer"),
+      ).toBeVisible();
+      expect(
+        screen.getByRole("link", { name: /^3D/ }).getAttribute("href"),
+      ).toContain("#tower?actor=actor-needs-you&room=room-launch");
+
+      // Plain #canvas round-trip clears shared selection so returning to 2D does NOT resurrect actor-needs-you.
+      act(() => nav(`/t/${tenantId}/studio#canvas`));
+      act(() => nav(`/t/${tenantId}/studio`));
+      await screen.findByTestId("live-studio-page");
+      expect(
+        screen.queryByTestId("live-studio-approval-drawer"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("link", { name: /^3D/ }).getAttribute("href"),
+      ).toMatch(/#tower$/);
+
+      // Room-only handoff (#tower?room=room-solo) survives 3D -> 2D round-trip!
+      act(() => nav(`/t/${tenantId}/studio#tower?room=room-solo`));
+      act(() => nav(`/t/${tenantId}/studio`));
+      await screen.findByTestId("live-studio-page");
+      expect(
+        screen.getByRole("link", { name: /^3D/ }).getAttribute("href"),
+      ).toContain("#tower?room=room-solo");
+    } finally {
+      unmount();
+      queryClient.clear();
+    }
   });
 });

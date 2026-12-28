@@ -1165,29 +1165,48 @@ export class AgentTowerStageController {
     transform: string,
   ) {
     const prev = this.pinStyles.get(pin);
+    if (hidden) {
+      if (prev) {
+        if (prev.hidden) return;
+        pin.hidden = true;
+        prev.hidden = true;
+      } else {
+        pin.hidden = true;
+        this.pinStyles.set(pin, {
+          hidden: true,
+          opacity: pin.style.opacity,
+          pointerEvents: pin.style.pointerEvents,
+          transform: pin.style.transform,
+        });
+      }
+      return;
+    }
+    const wasHidden = !prev || prev.hidden;
     if (
-      prev &&
-      prev.hidden === hidden &&
+      !wasHidden &&
       prev.opacity === opacity &&
       prev.pointerEvents === pointerEvents &&
       prev.transform === transform
     )
       return;
-    if (!prev || prev.hidden !== hidden) pin.hidden = hidden;
-    if (!hidden) {
-      if (!prev || prev.opacity !== opacity) pin.style.opacity = opacity;
-      if (!prev || prev.pointerEvents !== pointerEvents)
-        pin.style.pointerEvents = pointerEvents;
-      if (!prev || prev.transform !== transform)
-        pin.style.transform = transform;
-    }
+    if (wasHidden) pin.hidden = false;
+    if (wasHidden || prev.opacity !== opacity) pin.style.opacity = opacity;
+    if (wasHidden || prev.pointerEvents !== pointerEvents)
+      pin.style.pointerEvents = pointerEvents;
+    if (wasHidden || prev.transform !== transform)
+      pin.style.transform = transform;
     if (prev) {
-      prev.hidden = hidden;
+      prev.hidden = false;
       prev.opacity = opacity;
       prev.pointerEvents = pointerEvents;
       prev.transform = transform;
     } else {
-      this.pinStyles.set(pin, { hidden, opacity, pointerEvents, transform });
+      this.pinStyles.set(pin, {
+        hidden: false,
+        opacity,
+        pointerEvents,
+        transform,
+      });
     }
   }
   private positionPins(
@@ -1262,8 +1281,8 @@ export class AgentTowerStageController {
       const box = positions.get(key);
       if (!box) hiddenOverflow++;
       // Dense views still expose each visible desk to keyboard and screen readers.
-      const opacity = box || pin === focused ? "" : "0";
-      const pointerEvents = box ? "" : "none";
+      const opacity = box || pin === focused ? "1" : "0";
+      const pointerEvents = box ? "auto" : "none";
       const transform = box
         ? `translate(${Math.round(box.left)}px,${Math.round(box.top)}px)`
         : `translate(12px,${fallbackTop}px)`;
@@ -1276,19 +1295,17 @@ export class AgentTowerStageController {
   }
   bind(key: string, pin: HTMLElement | null) {
     const old = this.pins.get(key);
-    if (old) {
+    if (old && old !== pin) {
       this.resize?.unobserve(old);
       this.pinStyles.delete(old);
     }
     if (pin) {
-      this.pins.set(key, pin);
-      this.resize?.observe(pin);
+      if (old !== pin) {
+        this.pins.set(key, pin);
+        this.resize?.observe(pin);
+      }
     } else {
       this.pins.delete(key);
-      if (!this.pins.size && this.lastOverflow !== 0) {
-        this.lastOverflow = 0;
-        this.events.overflow?.(0);
-      }
     }
   }
   preview(canvas: HTMLCanvasElement | null) {

@@ -76,14 +76,17 @@ it("gives the focused seat priority and keeps even a compacted seat reachable", 
   expect(apart(fallback.get("design")!, blocked)).toBe(true);
 });
 
-it("reuses the scratch Map and pooled Bounds objects across steady-state frames", () => {
+it("reuses the scratch Map, pooled Bounds, and pooled face descriptors across steady-state frames", () => {
   const scratch = createNameplateScratch();
   const first = placeNameplates([seat], [], 375, 756, scratch);
   const firstBounds = first.get("launch");
+  const firstFace = scratch.facePool[0];
   const firstLeft = firstBounds?.left;
   expect(firstBounds).toBeDefined();
+  expect(firstFace).toBeDefined();
   const second = placeNameplates([{ ...seat, x: 210 }], [], 375, 756, scratch);
   expect(second).toBe(first);
   expect(second.get("launch")).toBe(firstBounds);
+  expect(scratch.facePool[0]).toBe(firstFace);
   expect(second.get("launch")?.left).not.toBe(firstLeft);
 });

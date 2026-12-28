@@ -75,7 +75,7 @@ describe("Stage lifecycle with real geometry and a recording renderer", () => {
     host = document.createElement("div");
     Object.defineProperties(host, {
       clientWidth: { configurable: true, value: 1120 },
-      clientHeight: { value: 800 },
+      clientHeight: { configurable: true, value: 800 },
     });
     vi.stubGlobal(
       "ResizeObserver",
@@ -1074,6 +1074,126 @@ describe("Stage lifecycle with real geometry and a recording renderer", () => {
       vi.advanceTimersByTime(32);
       expect(loadingSpy).toHaveBeenLastCalledWith({ loaded: 0, total: 0 });
       expect(overflowSpy).toHaveBeenLastCalledWith(0);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("does not oscillate overflow on transient pin re-binding at 375x812 across 6 steady-state frames", () => {
+    vi.spyOn(Models.prototype, "instance").mockResolvedValue(undefined);
+    const overflowValues: number[] = [];
+    const overflowSpy = vi.fn((count: number) => overflowValues.push(count));
+    Object.defineProperties(host, {
+      clientWidth: { configurable: true, value: 375 },
+      clientHeight: { configurable: true, value: 812 },
+    });
+    const sixAgents = plan(
+      {
+        people: Array.from({ length: 6 }, (_, i) => ({
+          id: `a${i}`,
+          name: `Agent ${i}`,
+          outfit: "codex" as const,
+        })),
+        home: "Studio",
+        rooms: [
+          {
+            id: "r0",
+            title: "Lab",
+            state: "idle",
+            members: Array.from({ length: 6 }, (_, i) => `a${i}`),
+          },
+        ],
+        signals: [],
+      },
+      "auto",
+    );
+    const controller = new AgentTowerStageController(host, {
+      ...events,
+      overflow: overflowSpy,
+    });
+    try {
+      const pins = sixAgents.slots.map((s) => {
+        const el = document.createElement("button");
+        Object.defineProperties(el, {
+          offsetWidth: { value: 96 },
+          offsetHeight: { value: 24 },
+        });
+        controller.bind(s.key, el);
+        return { key: s.key, el };
+      });
+      controller.updateScene({ ...scene, plan: sixAgents, reduce: false });
+      vi.advanceTimersByTime(32);
+      expect(overflowValues).toEqual([6]);
+
+      // Simulate transient pin ref unbind + rebind during reconciliation across 6 frames:
+      // overflow must stay stable at 6 with ZERO [6, 0] oscillation.
+      for (let frame = 0; frame < 6; frame++) {
+        for (const p of pins) controller.bind(p.key, null);
+        for (const p of pins) controller.bind(p.key, p.el);
+        vi.advanceTimersByTime(32);
+      }
+      expect(overflowValues).toEqual([6]);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("restores opacity 1 and clickable pointer-events when a nameplate goes blocked -> offscreen -> visible", () => {
+    vi.spyOn(Models.prototype, "instance").mockResolvedValue(undefined);
+    const office = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+        signals: [{ actor: "a", room: "r0", state: "working", task: "t1" }],
+      },
+      "auto",
+    );
+    const controller = new AgentTowerStageController(host, events);
+    const pin = document.createElement("button");
+    try {
+      controller.bind(office.slots[0]!.key, pin);
+      let screenPos = { x: 2, y: 2 };
+      const projectSpy = vi
+        .spyOn(T.Vector3.prototype, "project")
+        .mockImplementation(function (this: T.Vector3) {
+          this.x = (screenPos.x / 1120) * 2 - 1;
+          this.y = 1 - (screenPos.y / 800) * 2;
+          this.z = 0;
+          return this;
+        });
+
+      // Step 1: projected at (2, 2) -> cannot fit inside margin, gets opacity: 0 & pointer-events: none
+      controller.updateScene({ ...scene, plan: office, reduce: true });
+      vi.advanceTimersByTime(32);
+      expect(pin.hidden).toBe(false);
+      expect(pin.style.opacity).toBe("0");
+      expect(pin.style.pointerEvents).toBe("none");
+
+      // Step 2: projected offscreen at (-35, -35) -> hidden = true
+      screenPos = { x: -35, y: -35 };
+      controller.updateScene({
+        ...scene,
+        plan: office,
+        reduce: true,
+        online: true,
+      });
+      vi.advanceTimersByTime(32);
+      expect(pin.hidden).toBe(true);
+
+      // Step 3: re-enters onscreen at (400, 300) -> visible, opacity === "1", clickable!
+      screenPos = { x: 400, y: 300 };
+      controller.updateScene({
+        ...scene,
+        plan: office,
+        reduce: true,
+        online: false,
+      });
+      vi.advanceTimersByTime(32);
+      expect(pin.hidden).toBe(false);
+      expect(pin.style.opacity).toBe("1");
+      expect(pin.style.pointerEvents).toBe("auto");
+      projectSpy.mockRestore();
     } finally {
       controller.dispose();
     }

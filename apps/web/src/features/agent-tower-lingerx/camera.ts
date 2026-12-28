@@ -17,19 +17,130 @@ export const OVERVIEW_ZOOM_MAX = 4.5;
 export const CLOSEUP_ZOOM_MIN = 0.65;
 export const CLOSEUP_ZOOM_MAX = 1.8;
 
+export interface FramingResult {
+  center: T.Vector3;
+  size: number;
+  fov: number;
+}
+
+interface Point2D {
+  x: number;
+  y: number;
+}
+
+function cross2D(o: Point2D, a: Point2D, b: Point2D) {
+  return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+}
+
+/**
+ * Clamp `(u, v)` into the 2D convex hull of `points` (up to 8 projected 3D box
+ * corners) using preallocated scratch buffers so steady-state frames incur
+ * zero heap allocations.
+ */
+function clampPointToConvexHull(
+  u: number,
+  v: number,
+  points: Point2D[],
+  hull: Point2D[],
+  out: Point2D,
+) {
+  points.sort((a, b) => a.x - b.x || a.y - b.y);
+  let k = 0;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i]!;
+    while (k >= 2 && cross2D(hull[k - 2]!, hull[k - 1]!, p) <= 1e-9) k--;
+    hull[k++] = p;
+  }
+  const lower = k + 1;
+  for (let i = points.length - 2; i >= 0; i--) {
+    const p = points[i]!;
+    while (k >= lower && cross2D(hull[k - 2]!, hull[k - 1]!, p) <= 1e-9) k--;
+    hull[k++] = p;
+  }
+  const count = k > 1 ? k - 1 : k;
+  if (count === 0) {
+    out.x = 0;
+    out.y = 0;
+    return;
+  }
+  if (count === 1) {
+    out.x = hull[0]!.x;
+    out.y = hull[0]!.y;
+    return;
+  }
+  if (count === 2) {
+    const a = hull[0]!;
+    const b = hull[1]!;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    const t =
+      lenSq > 1e-12
+        ? T.MathUtils.clamp(((u - a.x) * dx + (v - a.y) * dy) / lenSq, 0, 1)
+        : 0;
+    out.x = a.x + dx * t;
+    out.y = a.y + dy * t;
+    return;
+  }
+
+  let inside = true;
+  for (let i = 0; i < count; i++) {
+    const a = hull[i]!;
+    const b = hull[(i + 1) % count]!;
+    if ((b.x - a.x) * (v - a.y) - (b.y - a.y) * (u - a.x) < -1e-9) {
+      inside = false;
+      break;
+    }
+  }
+  if (inside) {
+    out.x = u;
+    out.y = v;
+    return;
+  }
+
+  let bestDistSq = Infinity;
+  let bestX = hull[0]!.x;
+  let bestY = hull[0]!.y;
+  for (let i = 0; i < count; i++) {
+    const a = hull[i]!;
+    const b = hull[(i + 1) % count]!;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    const t =
+      lenSq > 1e-12
+        ? T.MathUtils.clamp(((u - a.x) * dx + (v - a.y) * dy) / lenSq, 0, 1)
+        : 0;
+    const cx = a.x + dx * t;
+    const cy = a.y + dy * t;
+    const dSq = (u - cx) * (u - cx) + (v - cy) * (v - cy);
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestX = cx;
+      bestY = cy;
+    }
+  }
+  out.x = bestX;
+  out.y = bestY;
+}
+
 export function detailFraming(
   detail: Detail,
   aspect: number,
   perspective: boolean,
-) {
+  out?: FramingResult,
+): FramingResult {
   const desk = detail.kind === "desk";
   const width = desk ? 3.13 : 3.83;
   const height = desk ? 1.92 : 1.75;
-  return {
-    center: detail.center,
-    size: Math.max(height, width / aspect) * (perspective ? 1.09 : 1),
-    fov: 23,
-  };
+  const size = Math.max(height, width / aspect) * (perspective ? 1.09 : 1);
+  if (out) {
+    out.center.copy(detail.center);
+    out.size = size;
+    out.fov = 23;
+    return out;
+  }
+  return { center: detail.center, size, fov: 23 };
 }
 
 export function framing(
@@ -40,14 +151,15 @@ export function framing(
   pitch: number,
   perspective: boolean,
   targetCenter?: T.Vector3,
-) {
+  out?: FramingResult,
+): FramingResult {
   const suite = plan.suites.find((r) => r.id === focus.room);
   const all = focus.floor === null;
   const portrait = aspect < 0.83;
   let w = suite?.width ?? plan.width + 3,
     d = plan.depth + 1;
   const height = all ? elevation(plan.roof) + 8.6 : 4.8;
-  const center = (targetCenter ?? new T.Vector3()).set(
+  const center = (out?.center ?? targetCenter ?? new T.Vector3()).set(
     suite?.x ?? 1.03,
     all ? (elevation(plan.roof) - 1.2) / 2 : elevation(focus.floor!) + 1.86,
     0,
@@ -90,20 +202,38 @@ export function framing(
     (perspective
       ? 2 * Math.tan(T.MathUtils.degToRad(fov / 2)) * nearExtent
       : 0);
+  if (out) {
+    out.size = size;
+    out.fov = fov;
+    return out;
+  }
   return { center, size, fov };
 }
 
 export class Camera {
   private ortho = new T.OrthographicCamera(-1, 1, 1, -1, 0.05, 1000);
   private cinema = new T.PerspectiveCamera(33, 1, 0.05, 1000);
+  private baseCenter = new T.Vector3();
   private center = new T.Vector3();
   private panOffset = new T.Vector3();
   private desiredPan = new T.Vector3();
-  private towerHalfExtents = new T.Vector3(8, 8, 5);
+  private towerBoxMin = new T.Vector3(-8, 0, -5);
+  private towerBoxMax = new T.Vector3(8, 16, 5);
+  private lastFrameCenter = new T.Vector3(0, 8, 0);
   private scratchRight = new T.Vector3();
   private scratchUp = new T.Vector3();
-  private scratchFrameCenter = new T.Vector3();
-  private scratchTargetCenter = new T.Vector3();
+  private scratchFrame: FramingResult = {
+    center: new T.Vector3(),
+    size: 0,
+    fov: 33,
+  };
+  private scratchCorner = new T.Vector3();
+  private scratchProjPoints: Point2D[] = Array.from({ length: 8 }, () => ({
+    x: 0,
+    y: 0,
+  }));
+  private scratchHull: Point2D[] = new Array<Point2D>(16);
+  private scratchClamped: Point2D = { x: 0, y: 0 };
   private baseSize = 0;
   private size = 0;
   private lastAspect = 1;
@@ -161,50 +291,76 @@ export class Camera {
   }
 
   /**
-   * Constrain pan offset inside the projected tower envelope so the building
-   * stays comfortably reachable in the camera frustum at every zoom level
-   * (including zoom 4.5 in both orthographic and perspective modes).
+   * Constrain pan offset inside the rotated 2D convex hull of the tower's 8
+   * projected 3D bounding-box corners so the viewport center ray always
+   * intersects the building volume at every orbit angle, zoom level (even 4.5),
+   * and projection mode (orthographic and perspective).
    */
   private clampPan() {
     this.computeTargetAxes(this.scratchRight, this.scratchUp);
     const right = this.scratchRight;
     const up = this.scratchUp;
-    const ext = this.towerHalfExtents;
 
-    const projHalfX =
-      Math.abs(right.x) * ext.x +
-      Math.abs(right.y) * ext.y +
-      Math.abs(right.z) * ext.z;
-    const projHalfY =
-      Math.abs(up.x) * ext.x + Math.abs(up.y) * ext.y + Math.abs(up.z) * ext.z;
+    if (this.detail) {
+      const curRight = T.MathUtils.clamp(
+        this.desiredPan.dot(right),
+        -1.35,
+        1.35,
+      );
+      const curUp = T.MathUtils.clamp(this.desiredPan.dot(up), -0.9, 0.9);
+      this.desiredPan
+        .copy(right)
+        .multiplyScalar(curRight)
+        .addScaledVector(up, curUp);
+      return;
+    }
 
-    const activeZoom = this.detail?.zoom ?? this.zoom;
+    // Project the 8 corners of the tower's 3D bounding box onto camera (right, up)
+    // and compute the closest point on their 2D convex hull `H`. Allowing a bounded
+    // offset of at most 55% of the target viewport half-extents outside `H` guarantees
+    // real building geometry stays inside central NDC [-0.55, +0.55] at every orbit
+    // angle and zoom level (including zoom 4.5) while keeping cursor-anchored zoom
+    // unclamped across normal interactive zooms.
+    const min = this.towerBoxMin;
+    const max = this.towerBoxMax;
+    const fc = this.lastFrameCenter;
+    let idx = 0;
+    for (let sx = 0; sx <= 1; sx++) {
+      for (let sy = 0; sy <= 1; sy++) {
+        for (let sz = 0; sz <= 1; sz++) {
+          this.scratchCorner.set(
+            (sx ? max.x : min.x) - fc.x,
+            (sy ? max.y : min.y) - fc.y,
+            (sz ? max.z : min.z) - fc.z,
+          );
+          const pt = this.scratchProjPoints[idx++]!;
+          pt.x = this.scratchCorner.dot(right);
+          pt.y = this.scratchCorner.dot(up);
+        }
+      }
+    }
+
+    const u = this.desiredPan.dot(right);
+    const v = this.desiredPan.dot(up);
+    clampPointToConvexHull(
+      u,
+      v,
+      this.scratchProjPoints,
+      this.scratchHull,
+      this.scratchClamped,
+    );
     const targetH =
       this.baseSize > 0
-        ? this.baseSize / Math.max(OVERVIEW_ZOOM_MIN, activeZoom)
+        ? this.baseSize / Math.max(OVERVIEW_ZOOM_MIN, this.zoom)
         : this.size || 16;
-    const targetW = targetH * Math.max(0.2, this.lastAspect);
-
-    // Keep the camera target center within the tower footprint (leaving at
-    // least half of the viewport overlapping the building at high zoom, and
-    // tightening smoothly when zoomed out).
-    const maxRight = this.detail
-      ? 1.35
-      : Math.max(0.5, Math.min(projHalfX, projHalfX + targetW * 0.15));
-    const maxUp = this.detail
-      ? 0.9
-      : Math.max(0.5, Math.min(projHalfY, projHalfY + targetH * 0.15));
-
-    const curRight = T.MathUtils.clamp(
-      this.desiredPan.dot(right),
-      -maxRight,
-      maxRight,
-    );
-    const curUp = T.MathUtils.clamp(this.desiredPan.dot(up), -maxUp, maxUp);
+    const marginY = targetH * 0.5 * 0.55;
+    const marginX = marginY * Math.max(0.2, this.lastAspect);
+    const du = T.MathUtils.clamp(u - this.scratchClamped.x, -marginX, marginX);
+    const dv = T.MathUtils.clamp(v - this.scratchClamped.y, -marginY, marginY);
     this.desiredPan
       .copy(right)
-      .multiplyScalar(curRight)
-      .addScaledVector(up, curUp);
+      .multiplyScalar(this.scratchClamped.x + du)
+      .addScaledVector(up, this.scratchClamped.y + dv);
   }
 
   reset(focus: Focus) {
@@ -332,15 +488,20 @@ export class Camera {
     const focusSuite = this.focus.room
       ? plan.suites.find((s) => s.id === this.focus.room)
       : undefined;
-    const halfW = focusSuite
-      ? focusSuite.width * 0.5 + 0.8
-      : plan.width * 0.5 + 1.2;
-    const halfH =
+    const boxMinX = focusSuite
+      ? focusSuite.x - focusSuite.width * 0.5
+      : -plan.width * 0.5;
+    const boxMaxX = focusSuite
+      ? focusSuite.x + focusSuite.width * 0.5
+      : plan.width * 0.5;
+    const boxMinY = this.focus.floor === null ? 0 : elevation(this.focus.floor);
+    const boxMaxY =
       this.focus.floor === null
-        ? Math.max(3, (elevation(plan.roof) + 3.2) * 0.5)
-        : 2.4;
-    const halfD = plan.depth * 0.5 + 0.8;
-    this.towerHalfExtents.set(halfW, halfH, halfD);
+        ? elevation(plan.roof) + 4.4
+        : elevation(this.focus.floor) + 4.4;
+    const halfD = plan.depth * 0.5;
+    this.towerBoxMin.set(boxMinX, boxMinY, -halfD);
+    this.towerBoxMax.set(boxMaxX, boxMaxY, halfD);
 
     const k = !this.size || reduce ? 1 : 1 - Math.exp(-dt * 7);
     if (this.detail?.kind !== detail?.kind) {
@@ -361,8 +522,8 @@ export class Camera {
     const targetPitch = this.detail?.pitch ?? this.desiredPitch;
     this.yaw += (targetYaw - this.yaw) * k;
     this.pitch += (targetPitch - this.pitch) * k;
-    const { center, size, fov } = detail
-      ? detailFraming(detail, aspect, this.perspective)
+    const frame = detail
+      ? detailFraming(detail, aspect, this.perspective, this.scratchFrame)
       : framing(
           plan,
           this.focus,
@@ -370,15 +531,21 @@ export class Camera {
           this.yaw,
           this.pitch,
           this.perspective,
-          this.scratchFrameCenter,
+          this.scratchFrame.center,
+          this.scratchFrame,
         );
+    const { center, size, fov } = frame;
+    this.lastFrameCenter.copy(center);
     this.baseSize = size;
     this.clampPan();
+    // Apply the exact same single damping factor `k` to baseCenter, panOffset,
+    // and frustum size so cursor-anchored wheel zoom stays pinned (<1px drift)
+    // on every intermediate animated frame as well as settled state.
+    this.baseCenter.lerp(center, k);
     this.panOffset.lerp(this.desiredPan, k);
     const targetSize = size / (this.detail?.zoom ?? this.zoom);
     this.size += (targetSize - this.size) * k;
-    this.scratchTargetCenter.copy(center).add(this.panOffset);
-    this.center.lerp(this.scratchTargetCenter, k);
+    this.center.copy(this.baseCenter).add(this.panOffset);
     const targetCrop = detail ? 1 : 0;
     this.crop += (targetCrop - this.crop) * k;
 
@@ -386,7 +553,7 @@ export class Camera {
       Math.abs(targetYaw - this.yaw) < 1e-4 &&
       Math.abs(targetPitch - this.pitch) < 1e-4 &&
       Math.abs(targetSize - this.size) < 1e-3 &&
-      this.center.distanceToSquared(this.scratchTargetCenter) < 1e-5 &&
+      this.baseCenter.distanceToSquared(center) < 1e-5 &&
       this.panOffset.distanceToSquared(this.desiredPan) < 1e-5 &&
       Math.abs(targetCrop - this.crop) < 1e-3 &&
       Math.abs(fov - this.cinema.fov) < 1e-3;
@@ -396,8 +563,9 @@ export class Camera {
       this.yaw = targetYaw;
       this.pitch = targetPitch;
       this.size = targetSize;
-      this.center.copy(this.scratchTargetCenter);
+      this.baseCenter.copy(center);
       this.panOffset.copy(this.desiredPan);
+      this.center.copy(center).add(this.desiredPan);
       this.crop = targetCrop;
     }
 

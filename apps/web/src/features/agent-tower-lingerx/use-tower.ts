@@ -96,10 +96,11 @@ export function useTower(
     isError: roomError,
     isPending: roomsPending,
   } = useQuery(roomOptions);
-  const { data: snapshot, isPending: snapshotPending } = useLiveStudioSnapshot(
-    tenantId,
-    visible,
-  );
+  const {
+    data: snapshot,
+    isPending: snapshotPending,
+    isPlaceholderData: snapshotPlaceholder,
+  } = useLiveStudioSnapshot(tenantId, visible);
   const { data: inbox, error: inboxError } = useNeedsYouInbox(
     tenantId,
     visible,
@@ -205,11 +206,29 @@ export function useTower(
       layout,
     ],
   );
+  const snapshotActorIds = useMemo(
+    () =>
+      !snapshotPending &&
+      !snapshotPlaceholder &&
+      Array.isArray(snapshot?.agents)
+        ? new Set(
+            snapshot.agents
+              .map((a) => a?.actor_id)
+              .filter((id): id is string => Boolean(id)),
+          )
+        : undefined,
+    [snapshot?.agents, snapshotPending, snapshotPlaceholder],
+  );
   return {
     building,
     inbox,
     visible,
-    ready: !agentsPending && !roomsPending && !snapshotPending,
+    ready:
+      !agentsPending &&
+      !roomsPending &&
+      !snapshotPending &&
+      !snapshotPlaceholder,
+    snapshotActorIds,
     inboxReady: cache.getQueryState(inboxKey)?.status === "success",
     canReview:
       available &&
