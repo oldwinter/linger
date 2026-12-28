@@ -1,31 +1,32 @@
 import { isBlockedUriValue } from "./artifact-export-css-sanitize";
+import {
+  AUTOLINK_AT_RE,
+  BLANK_LINE_AT_RE,
+  type CodeSpan,
+  type SpanCursor,
+  TAG_NAME_AT_RE,
+  codeSpanEndAt,
+  isAsciiWhitespace,
+  isBlankAt,
+  scanTagEnd,
+  stripUnclosedForbiddenTags,
+  testAt,
+} from "./artifact-export-xml-spans";
 
-export type CodeSpan = readonly [number, number];
+export {
+  type CodeSpan,
+  type SpanCursor,
+  TAG_NAME_AT_RE,
+  codeSpanEndAt,
+  isAsciiWhitespace,
+  scanTagEnd,
+  stripUnclosedForbiddenTags,
+};
 
-export interface SpanCursor {
-  index: number;
-}
-
-export const TAG_NAME_AT_RE =
-  /([a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)?)(?=$|[\s/>])/iuy;
-
-const AUTOLINK_AT_RE =
-  /<(?:[a-z][a-z0-9+.-]{1,31}:[^\s<>]*|[^\s<>@]+@[^\s<>@]+)>/iuy;
-const NESTED_TAG_AT_RE =
-  /<[a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)?(?:[\s/>]|$)/iuy;
-const BLANK_LINE_AT_RE = /\r?\n[ \t]*\r?\n/uy;
 const BLANK_LINE_SEARCH_RE = /\r?\n[ \t]*\r?\n/gu;
 const COMMONMARK_ESCAPE_RE = /\\([!"#$%&'()*+,./:;<=>?@[\\\]^_`{|}~-])/gu;
-const FORBIDDEN_UNCLOSED_NAME_AT_RE =
-  /\/?(?:[a-z][a-z0-9_-]*:)?([a-z][a-z0-9_-]*)(?=$|[\r\n \t/])/iuy;
-const STARTS_WITH_ATTR_AT_RE = /[ \t/]+[a-z_:][a-z0-9_.:-]*[ \t]*=/iuy;
-const ATTR_PREFIX_AT_RE =
-  /[ \t/]+(?:[a-z_:][a-z0-9_.:-]*[ \t/]+)*[a-z_:][a-z0-9_.:-]*[ \t]*=/iuy;
 const MAX_BARE_DEST_PAREN_DEPTH = 32;
 const MAX_REFDEF_LABEL_LEN = 999;
-
-export const isAsciiWhitespace = (ch: string): boolean =>
-  ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
 
 function isAsciiPunctuation(ch: string): boolean {
   const code = ch.charCodeAt(0);
@@ -41,82 +42,6 @@ function isAsciiPunctuation(ch: string): boolean {
 export function unescapeCommonMarkPunctuation(input: string): string {
   if (!input.includes("\\")) return input;
   return input.replace(COMMONMARK_ESCAPE_RE, "$1");
-}
-
-const testAt = (re: RegExp, input: string, index: number): boolean => {
-  re.lastIndex = index;
-  return re.test(input);
-};
-
-const isBlankAt = (input: string, i: number): boolean =>
-  (input[i] === "\n" || input[i] === "\r") &&
-  testAt(BLANK_LINE_AT_RE, input, i);
-
-export function scanTagEnd(
-  input: string,
-  start: number,
-  mode: "decl" | "raw-tag" | "tag",
-  markdownMode = false,
-  limit = input.length,
-): { readonly end: number; readonly closed: boolean } {
-  let quote: '"' | "'" | null = null;
-  let expectQuote = mode === "decl";
-  for (let i = start; i < limit; i += 1) {
-    const ch = input[i]!;
-    if (markdownMode && mode !== "decl" && isBlankAt(input, i))
-      return { end: i, closed: false };
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if ((ch === '"' || ch === "'") && (mode === "decl" || expectQuote)) {
-      quote = ch;
-      expectQuote = false;
-      continue;
-    }
-    if (ch === ">") return { end: i, closed: true };
-    if (mode === "decl") continue;
-    if (ch === "=") expectQuote = true;
-    else if (!isAsciiWhitespace(ch)) expectQuote = false;
-    if (
-      ch === "<" &&
-      (testAt(AUTOLINK_AT_RE, input, i) ||
-        (mode === "tag" && testAt(NESTED_TAG_AT_RE, input, i)))
-    ) {
-      return { end: i, closed: false };
-    }
-  }
-  return { end: limit, closed: false };
-}
-
-export function codeSpanEndAt(
-  spans: readonly CodeSpan[],
-  cursor: SpanCursor,
-  pos: number,
-): number {
-  while (cursor.index < spans.length && spans[cursor.index]![1] <= pos) {
-    cursor.index += 1;
-  }
-  if (cursor.index < spans.length) {
-    const span = spans[cursor.index]!;
-    if (pos > span[0] && pos < span[1]) return span[1];
-  }
-  return -1;
-}
-
-function codeSpanEndAtInclusive(
-  spans: readonly CodeSpan[],
-  cursor: SpanCursor,
-  pos: number,
-): number {
-  while (cursor.index < spans.length && spans[cursor.index]![1] <= pos) {
-    cursor.index += 1;
-  }
-  if (cursor.index < spans.length) {
-    const span = spans[cursor.index]!;
-    if (pos >= span[0] && pos < span[1]) return span[1];
-  }
-  return -1;
 }
 
 interface TickRun {
@@ -199,9 +124,7 @@ export function findInlineCodeSpans(input: string): readonly CodeSpan[] {
       precedingBackslashes = 0;
       if (escapedFirst) {
         pushRun(i, j, false, true);
-        if (len > 1) {
-          pushRun(i + 1, j, i + 1 >= protectedUntil, false);
-        }
+        if (len > 1) pushRun(i + 1, j, i + 1 >= protectedUntil, false);
       } else {
         pushRun(i, j, i >= protectedUntil, true);
       }
@@ -246,303 +169,6 @@ export function findInlineCodeSpans(input: string): readonly CodeSpan[] {
   return spans;
 }
 
-function findUnquotedGtInLine(
-  input: string,
-  start: number,
-  lineEnd: number,
-): { readonly gtPos: number; readonly sawQuote: boolean } {
-  let quote: '"' | "'" | null = null;
-  let sawQuote = false;
-  for (let i = start; i < lineEnd; i += 1) {
-    const ch = input[i]!;
-    if (quote) {
-      if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-      sawQuote = true;
-    } else if (ch === ">") return { gtPos: i, sawQuote };
-  }
-  return { gtPos: -1, sawQuote };
-}
-
-export function stripUnclosedForbiddenTags(
-  input: string,
-  markdownMode: boolean,
-  spans: readonly CodeSpan[],
-  forbiddenTags: ReadonlySet<string>,
-): string {
-  let nextLt = input.indexOf("<");
-  if (nextLt === -1) return input;
-  const lastGt = input.lastIndexOf(">");
-  let lastNonWs = input.length - 1;
-  while (lastNonWs >= 0 && isAsciiWhitespace(input[lastNonWs]!)) lastNonWs -= 1;
-
-  const spanCursor: SpanCursor = { index: 0 };
-  let out = "";
-  let copied = 0;
-  let lineStart = 0;
-  let nextGt = -2;
-
-  while (lineStart < input.length && nextLt !== -1) {
-    const nlIdx = input.indexOf("\n", lineStart);
-    const nextLineStart = nlIdx === -1 ? input.length : nlIdx + 1;
-    const lineEnd =
-      nlIdx === -1
-        ? input.length
-        : nlIdx > lineStart && input[nlIdx - 1] === "\r"
-          ? nlIdx - 1
-          : nlIdx;
-    if (nextLt < lineStart) nextLt = input.indexOf("<", lineStart);
-    if (nextLt === -1 || nextLt >= lineEnd) {
-      lineStart = nextLineStart;
-      continue;
-    }
-    if (nextGt === -2 || (nextGt !== -1 && nextGt < lineStart))
-      nextGt = input.indexOf(">", lineStart);
-    const lineHasGt = nextGt !== -1 && nextGt < lineEnd;
-    let knownUnquotedGt = -1;
-
-    for (let pos = nextLt; pos < lineEnd; ) {
-      if (nextLt !== -1 && nextLt < pos) nextLt = input.indexOf("<", pos);
-      if (nextLt === -1 || nextLt >= lineEnd) break;
-      const lt = nextLt;
-      const spanEnd = codeSpanEndAt(spans, spanCursor, lt);
-      if (spanEnd !== -1) {
-        pos = spanEnd < lineEnd ? spanEnd : lineEnd;
-        continue;
-      }
-      FORBIDDEN_UNCLOSED_NAME_AT_RE.lastIndex = lt + 1;
-      const nameMatch = FORBIDDEN_UNCLOSED_NAME_AT_RE.exec(input);
-      if (!nameMatch || !forbiddenTags.has(nameMatch[1]!.toLowerCase())) {
-        pos = lt + 1;
-        continue;
-      }
-      const afterName = lt + 1 + nameMatch[0].length;
-      let p = lt - 1;
-      while (p >= lineStart && (input[p] === " " || input[p] === "\t")) p -= 1;
-      const prev = p >= 0 ? input[p] : undefined;
-      const operandPrev = prev !== undefined && /[A-Za-z0-9_)\]]/u.test(prev);
-      const tagCtx =
-        prev === undefined || prev === "\n" || prev === "\r" || prev === ">";
-      let nextNonWs = afterName;
-      while (
-        nextNonWs < lineEnd &&
-        (input[nextNonWs] === " " || input[nextNonWs] === "\t")
-      )
-        nextNonWs += 1;
-      const emptyTail = nextNonWs === lineEnd;
-      const startsWithAttr =
-        !emptyTail && testAt(STARTS_WITH_ATTR_AT_RE, input, afterName);
-      const nonOperandAttrPrefix =
-        !startsWithAttr &&
-        !emptyTail &&
-        !operandPrev &&
-        testAt(ATTR_PREFIX_AT_RE, input, afterName);
-      const standaloneEof =
-        tagCtx &&
-        emptyTail &&
-        (lineEnd > lastNonWs || (!markdownMode && lastGt < lineEnd));
-      if (!startsWithAttr && !nonOperandAttrPrefix && !standaloneEof) {
-        pos = lt + 1;
-        continue;
-      }
-      if (lineHasGt) {
-        if (knownUnquotedGt >= afterName) {
-          pos = lt + 1;
-          continue;
-        }
-        const gtScan = findUnquotedGtInLine(input, afterName, lineEnd);
-        if (gtScan.gtPos !== -1) {
-          if (!gtScan.sawQuote) knownUnquotedGt = gtScan.gtPos;
-          pos = lt + 1;
-          continue;
-        }
-      }
-      out += input.slice(copied, lt);
-      copied = lineEnd;
-      break;
-    }
-    lineStart = nextLineStart;
-  }
-  return copied === 0 ? input : out + input.slice(copied);
-}
-
-function scanEndTagEnd(
-  input: string,
-  start: number,
-): { readonly end: number; readonly closed: boolean } {
-  let quote: '"' | "'" | null = null;
-  let expectQuote = false;
-  for (let i = start; i < input.length; i += 1) {
-    const ch = input[i]!;
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if ((ch === '"' || ch === "'") && expectQuote) {
-      quote = ch;
-      expectQuote = false;
-      continue;
-    }
-    if (ch === ">") return { closed: true, end: i };
-    if (ch === "=") expectQuote = true;
-    else if (!isAsciiWhitespace(ch)) expectQuote = false;
-  }
-  return { closed: false, end: input.length };
-}
-
-export interface StyleCloseTagMatch {
-  readonly start: number;
-  readonly end: number;
-  readonly closed: boolean;
-  readonly normalized: string;
-}
-
-/**
- * Finds the next HTML5-compliant closing tag for a `<style>` element
- * (`</style>` / `</style >` / `</style/x>` / `</style attr>`), returning
- * a clean normalized close tag when junk attributes/slashes are present.
- */
-export function findStyleCloseTag(
-  html: string,
-  bodyStart: number,
-  tagName: string,
-): StyleCloseTagMatch | null {
-  const target = tagName.toLowerCase();
-  const targetLen = target.length;
-  let pos = bodyStart;
-  while (pos < html.length) {
-    const idx = html.indexOf("</", pos);
-    if (idx === -1) return null;
-    const nameStart = idx + 2;
-    const afterName = nameStart + targetLen;
-    if (
-      afterName < html.length &&
-      html.slice(nameStart, afterName).toLowerCase() === target
-    ) {
-      const boundary = html[afterName]!;
-      if (boundary === ">") {
-        return {
-          closed: true,
-          end: afterName + 1,
-          normalized: html.slice(idx, afterName + 1),
-          start: idx,
-        };
-      }
-      if (isAsciiWhitespace(boundary) || boundary === "/") {
-        const scan = scanEndTagEnd(html, afterName);
-        if (!scan.closed) {
-          return {
-            closed: false,
-            end: scan.end,
-            normalized: "",
-            start: idx,
-          };
-        }
-        const between = html.slice(afterName, scan.end);
-        const whitespaceOnly = /^[ \t\n\r\f]*$/u.test(between);
-        return {
-          closed: true,
-          end: scan.end + 1,
-          normalized: whitespaceOnly
-            ? html.slice(idx, scan.end + 1)
-            : `</${tagName}>`,
-          start: idx,
-        };
-      }
-    }
-    pos = idx + 2;
-  }
-  return null;
-}
-
-/**
- * Scans an XML `<!...>` declaration (e.g. `<!DOCTYPE ...>` with optional
- * internal `[...]` DTD subset and comments) in a single linear forward pass.
- */
-export function scanXmlDeclarationEnd(html: string, start: number): number {
-  let quote: '"' | "'" | null = null;
-  let bracketDepth = 0;
-  for (let i = start; i < html.length; i += 1) {
-    const ch = html[i]!;
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (bracketDepth > 0 && html.startsWith("<!--", i)) {
-      const commentEnd = html.indexOf("-->", i + 4);
-      if (commentEnd === -1) return html.length;
-      i = commentEnd + 2;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (ch === "[") {
-      bracketDepth += 1;
-      continue;
-    }
-    if (ch === "]" && bracketDepth > 0) {
-      bracketDepth -= 1;
-      continue;
-    }
-    if (ch === ">" && bracketDepth === 0) {
-      return i + 1;
-    }
-  }
-  return html.length;
-}
-
-const SVG_META_DECL_RE = /<(?:\?|!(?!--|\[CDATA\[))/u;
-
-/**
- * Strips XML processing instructions (`<?...?>`) and non-comment/non-CDATA
- * `<!...>` declarations (such as `<!DOCTYPE ...>` / internal DTD subsets) from
- * SVG markup in a single O(N) forward pass before DOM parsing.
- */
-export function stripSvgMarkupMeta(svg: string): string {
-  if (!SVG_META_DECL_RE.test(svg)) return svg;
-  const out: string[] = [];
-  let copiedUpTo = 0;
-  let i = 0;
-  let edited = false;
-  while (i < svg.length) {
-    const lt = svg.indexOf("<", i);
-    if (lt === -1) break;
-    if (svg.startsWith("<!--", lt)) {
-      const end = svg.indexOf("-->", lt + 4);
-      i = end === -1 ? svg.length : end + 3;
-      continue;
-    }
-    if (svg.startsWith("<![CDATA[", lt)) {
-      const end = svg.indexOf("]]>", lt + 9);
-      i = end === -1 ? svg.length : end + 3;
-      continue;
-    }
-    const next = svg[lt + 1];
-    if (next === "?") {
-      if (lt > copiedUpTo) out.push(svg.slice(copiedUpTo, lt));
-      const piEnd = svg.indexOf("?>", lt + 2);
-      i = piEnd === -1 ? svg.length : piEnd + 2;
-      copiedUpTo = i;
-      edited = true;
-      continue;
-    }
-    if (next === "!") {
-      if (lt > copiedUpTo) out.push(svg.slice(copiedUpTo, lt));
-      i = scanXmlDeclarationEnd(svg, lt + 2);
-      copiedUpTo = i;
-      edited = true;
-      continue;
-    }
-    i = lt + 1;
-  }
-  if (!edited) return svg;
-  if (copiedUpTo < svg.length) out.push(svg.slice(copiedUpTo));
-  return out.join("");
-}
-
 function isBlockedMarkdownDestination(
   rawDest: string,
   isImage: boolean,
@@ -574,19 +200,25 @@ function consumeBlockquotePrefix(
   let i = pos;
   let depth = 0;
   while (depth < maxDepth && i < input.length) {
-    let j = i;
-    while (j < input.length && (input[j] === " " || input[j] === "\t")) {
-      j += 1;
-    }
+    let j = skipHorizontalWs(input, i);
     if (j >= input.length || input[j] !== ">") break;
     j += 1;
-    if (j < input.length && (input[j] === " " || input[j] === "\t")) {
-      j += 1;
-    }
+    if (j < input.length && (input[j] === " " || input[j] === "\t")) j += 1;
     i = j;
     depth += 1;
   }
   return { depth, next: i };
+}
+
+function normalizeRefLabel(rawLabel: string, quoteDepth: number): string {
+  const unwrapped =
+    quoteDepth > 0 && rawLabel.includes("\n")
+      ? rawLabel.replace(/\n[ \t]*(?:>[ \t]?)+/gu, "\n")
+      : rawLabel;
+  return unwrapped
+    .trim()
+    .replace(/[ \t\r\n]+/gu, " ")
+    .toLowerCase();
 }
 
 function skipInlineLinkWs(
@@ -600,9 +232,8 @@ function skipInlineLinkWs(
     if (ch === "\n" || ch === "\r") {
       if (isBlankAt(input, i)) return -1;
       i += 1;
-      if (quoteDepth > 0) {
+      if (quoteDepth > 0)
         i = consumeBlockquotePrefix(input, i, quoteDepth).next;
-      }
       continue;
     }
     if (isAsciiWhitespace(ch)) {
@@ -654,8 +285,96 @@ function parseAngleBracketDest(
       k += 2;
       continue;
     }
-    if (ch === ">") {
-      return { dest: input.slice(start + 1, k), end: k + 1 };
+    if (ch === ">") return { dest: input.slice(start + 1, k), end: k + 1 };
+    k += 1;
+  }
+  return null;
+}
+
+function parseBareDest(
+  input: string,
+  start: number,
+  stopOnUnmatchedCloseParen: boolean,
+): { readonly dest: string; readonly end: number } | null {
+  let k = start;
+  let parenDepth = 0;
+  while (k < input.length) {
+    const ch = input[k]!;
+    const code = ch.charCodeAt(0);
+    if (code <= 0x20 || code === 0x7f) break;
+    if (
+      ch === "\\" &&
+      k + 1 < input.length &&
+      isAsciiPunctuation(input[k + 1]!)
+    ) {
+      k += 2;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      if (parenDepth > MAX_BARE_DEST_PAREN_DEPTH) return null;
+      k += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (parenDepth === 0) {
+        if (stopOnUnmatchedCloseParen) break;
+        return null;
+      }
+      parenDepth -= 1;
+      k += 1;
+      continue;
+    }
+    k += 1;
+  }
+  if (parenDepth !== 0 || k === start) return null;
+  return { dest: input.slice(start, k), end: k };
+}
+
+/**
+ * Parses a CommonMark link label `[...]` (strictly at most 999 chars inside
+ * brackets, no unescaped `[`, no blank line). When `allowEmpty` is true, also
+ * accepts collapsed empty `[]`.
+ */
+function parseBracketLabelAt(
+  input: string,
+  openIdx: number,
+  quoteDepth: number,
+  allowEmpty: boolean,
+): { readonly raw: string; readonly end: number } | null {
+  if (input[openIdx] !== "[") return null;
+  const labelStart = openIdx + 1;
+  if (allowEmpty && input[labelStart] === "]") {
+    return { end: labelStart + 1, raw: "" };
+  }
+  const maxCloseIdx = Math.min(
+    input.length - 1,
+    labelStart + MAX_REFDEF_LABEL_LEN,
+  );
+  let hasNonWs = false;
+  let k = labelStart;
+  while (k <= maxCloseIdx) {
+    const ch = input[k]!;
+    if (ch === "]") {
+      return hasNonWs ? { end: k + 1, raw: input.slice(labelStart, k) } : null;
+    }
+    if (k === labelStart + MAX_REFDEF_LABEL_LEN) return null;
+    if ((ch === "\n" || ch === "\r") && isBlankAt(input, k)) return null;
+    if (
+      ch === "\\" &&
+      k + 1 < input.length &&
+      isAsciiPunctuation(input[k + 1]!)
+    ) {
+      if (k + 2 > labelStart + MAX_REFDEF_LABEL_LEN) return null;
+      hasNonWs = true;
+      k += 2;
+      continue;
+    }
+    if (ch === "[") return null;
+    if (!isAsciiWhitespace(ch)) {
+      if (!(quoteDepth > 0 && ch === ">" && k > 0 && input[k - 1] === "\n")) {
+        hasNonWs = true;
+      }
     }
     k += 1;
   }
@@ -679,56 +398,19 @@ function parseInlineLinkTail(
 
   let i = skipInlineLinkWs(input, openParenIdx + 1, quoteDepth);
   if (i === -1 || i >= input.length) return null;
-  if (input[i] === ")") {
-    return { dest: "", end: i + 1 };
-  }
+  if (input[i] === ")") return { dest: "", end: i + 1 };
 
-  let dest: string;
-  if (input[i] === "<") {
-    const parsed = parseAngleBracketDest(input, i);
-    if (!parsed) return null;
-    dest = parsed.dest;
-    i = parsed.end;
-  } else {
-    let k = i;
-    let parenDepth = 0;
-    while (k < input.length) {
-      const ch = input[k]!;
-      const code = ch.charCodeAt(0);
-      if (code <= 0x20 || code === 0x7f) break;
-      if (
-        ch === "\\" &&
-        k + 1 < input.length &&
-        isAsciiPunctuation(input[k + 1]!)
-      ) {
-        k += 2;
-        continue;
-      }
-      if (ch === "(") {
-        parenDepth += 1;
-        if (parenDepth > MAX_BARE_DEST_PAREN_DEPTH) return null;
-        k += 1;
-        continue;
-      }
-      if (ch === ")") {
-        if (parenDepth === 0) break;
-        parenDepth -= 1;
-        k += 1;
-        continue;
-      }
-      k += 1;
-    }
-    if (parenDepth !== 0 || k === i) return null;
-    dest = input.slice(i, k);
-    i = k;
-  }
+  const parsedDest =
+    input[i] === "<"
+      ? parseAngleBracketDest(input, i)
+      : parseBareDest(input, i, true);
+  if (!parsedDest) return null;
+  const { dest } = parsedDest;
+  const afterDest = parsedDest.end;
 
-  const afterDest = i;
-  i = skipInlineLinkWs(input, i, quoteDepth);
+  i = skipInlineLinkWs(input, afterDest, quoteDepth);
   if (i === -1 || i >= input.length) return null;
-  if (input[i] === ")") {
-    return { dest, end: i + 1 };
-  }
+  if (input[i] === ")") return { dest, end: i + 1 };
   if (i === afterDest) return null;
 
   const titleEnd = parseLinkTitle(input, i);
@@ -738,132 +420,228 @@ function parseInlineLinkTail(
   return { dest, end: i + 1 };
 }
 
-function tryParseBlockedRefDef(
+interface ParsedRefDef {
+  readonly end: number;
+  readonly normalizedLabel: string;
+  readonly blockedForLink: boolean;
+  readonly blockedForImage: boolean;
+}
+
+/**
+ * Parses a complete CommonMark §4.7 link reference definition starting at a
+ * line boundary. Strictly enforces the 999-character label limit and requires
+ * no trailing non-whitespace prose on the same line, returning `null` for
+ * incomplete definitions so prose stays intact.
+ */
+function parseRefDefAt(
   input: string,
   bq: { readonly next: number; readonly depth: number },
-): number {
-  let i = skipHorizontalWs(input, bq.next);
-  if (i >= input.length || input[i] !== "[") return -1;
+): ParsedRefDef | null {
+  const openIdx = skipHorizontalWs(input, bq.next);
+  const label = parseBracketLabelAt(input, openIdx, bq.depth, false);
+  if (!label || input[label.end] !== ":") return null;
 
-  let k = i + 1;
-  const labelLimit = Math.min(input.length, k + MAX_REFDEF_LABEL_LEN);
-  let hasNonWs = false;
-  let labelClose = -1;
-  while (k < labelLimit) {
-    const ch = input[k]!;
-    if ((ch === "\n" || ch === "\r") && isBlankAt(input, k)) return -1;
-    if (
-      ch === "\\" &&
-      k + 1 < input.length &&
-      isAsciiPunctuation(input[k + 1]!)
-    ) {
-      hasNonWs = true;
-      k += 2;
-      continue;
-    }
-    if (ch === "[") return -1;
-    if (ch === "]") {
-      labelClose = k;
-      break;
-    }
-    if (!isAsciiWhitespace(ch)) {
-      if (!(bq.depth > 0 && ch === ">" && k > 0 && input[k - 1] === "\n")) {
-        hasNonWs = true;
-      }
-    }
-    k += 1;
-  }
-  if (labelClose === -1 || !hasNonWs || input[labelClose + 1] !== ":") {
-    return -1;
-  }
-
-  i = skipHorizontalWs(input, labelClose + 2);
+  let i = skipHorizontalWs(input, label.end + 1);
   if (i < input.length && input[i] === "\n") {
     i += 1;
-    if (bq.depth > 0) {
-      i = consumeBlockquotePrefix(input, i, bq.depth).next;
-    }
+    if (bq.depth > 0) i = consumeBlockquotePrefix(input, i, bq.depth).next;
     i = skipHorizontalWs(input, i);
   }
-  if (i >= input.length || input[i] === "\n") return -1;
+  if (i >= input.length || input[i] === "\n") return null;
 
-  let dest: string;
-  let destEnd: number;
-  if (input[i] === "<") {
-    const parsed = parseAngleBracketDest(input, i);
-    if (!parsed) return -1;
-    dest = parsed.dest;
-    destEnd = parsed.end;
-  } else {
-    let end = i;
-    while (end < input.length) {
-      const code = input.charCodeAt(end);
-      if (code <= 0x20 || code === 0x7f) break;
-      if (
-        input[end] === "\\" &&
-        end + 1 < input.length &&
-        isAsciiPunctuation(input[end + 1]!)
-      ) {
-        end += 2;
-        continue;
-      }
-      end += 1;
-    }
-    if (end === i) return -1;
-    dest = input.slice(i, end);
-    destEnd = end;
-  }
+  const parsedDest =
+    input[i] === "<"
+      ? parseAngleBracketDest(input, i)
+      : parseBareDest(input, i, false);
+  if (!parsedDest) return null;
 
-  if (!isBlockedMarkdownDestination(dest, false)) return -1;
-
-  const afterDestWs = skipHorizontalWs(input, destEnd);
-  const destLineEnd = lineEndAt(input, destEnd);
-  let end = destLineEnd;
-  if (afterDestWs > destEnd && afterDestWs < destLineEnd) {
+  const afterDestWs = skipHorizontalWs(input, parsedDest.end);
+  const destLineEnd = lineEndAt(input, parsedDest.end);
+  let end: number;
+  if (afterDestWs < destLineEnd) {
+    if (afterDestWs === parsedDest.end) return null;
     const titleEnd = parseLinkTitle(input, afterDestWs);
-    if (titleEnd !== -1) {
-      const titleLineEnd = lineEndAt(input, titleEnd);
-      if (skipHorizontalWs(input, titleEnd) === titleLineEnd) {
-        end = titleLineEnd;
+    if (titleEnd === -1) return null;
+    const titleLineEnd = lineEndAt(input, titleEnd);
+    if (skipHorizontalWs(input, titleEnd) !== titleLineEnd) return null;
+    end = titleLineEnd;
+  } else {
+    end = destLineEnd;
+    if (destLineEnd < input.length) {
+      let nextStart = destLineEnd + 1;
+      if (bq.depth > 0) {
+        nextStart = consumeBlockquotePrefix(input, nextStart, bq.depth).next;
       }
-    }
-  } else if (afterDestWs === destLineEnd && destLineEnd < input.length) {
-    let nextStart = destLineEnd + 1;
-    if (bq.depth > 0) {
-      nextStart = consumeBlockquotePrefix(input, nextStart, bq.depth).next;
-    }
-    nextStart = skipHorizontalWs(input, nextStart);
-    const titleEnd = parseLinkTitle(input, nextStart);
-    if (titleEnd !== -1) {
-      const titleLineEnd = lineEndAt(input, titleEnd);
-      if (skipHorizontalWs(input, titleEnd) === titleLineEnd) {
-        end = titleLineEnd;
+      nextStart = skipHorizontalWs(input, nextStart);
+      const titleEnd = parseLinkTitle(input, nextStart);
+      if (titleEnd !== -1) {
+        const titleLineEnd = lineEndAt(input, titleEnd);
+        if (skipHorizontalWs(input, titleEnd) === titleLineEnd) {
+          end = titleLineEnd;
+        }
       }
     }
   }
-  return end;
+
+  const blockedForLink = isBlockedMarkdownDestination(parsedDest.dest, false);
+  const blockedForImage =
+    blockedForLink || isBlockedMarkdownDestination(parsedDest.dest, true);
+  return {
+    blockedForImage,
+    blockedForLink,
+    end,
+    normalizedLabel: normalizeRefLabel(label.raw, bq.depth),
+  };
+}
+
+function collectRefDefs(
+  input: string,
+  codeSpans: readonly CodeSpan[],
+  firstByLabel: Map<string, ParsedRefDef>,
+): ReadonlyMap<number, ParsedRefDef> {
+  const byLineStart = new Map<number, ParsedRefDef>();
+  if (!input.includes("]:")) return byLineStart;
+
+  const spanCursor: SpanCursor = { index: 0 };
+  let nextCommentClose = -2;
+  let i = 0;
+
+  while (i < input.length) {
+    const lineStart = i;
+    const lineEnd = lineEndAt(input, lineStart);
+    const inCodeSpan = codeSpanEndAt(codeSpans, spanCursor, lineStart, true);
+    if (inCodeSpan !== -1) {
+      i = lineEndAt(input, inCodeSpan) + 1;
+      continue;
+    }
+
+    const bq = consumeBlockquotePrefix(input, lineStart, 16);
+    const parsed = parseRefDefAt(input, bq);
+    if (parsed) {
+      byLineStart.set(lineStart, parsed);
+      if (!firstByLabel.has(parsed.normalizedLabel)) {
+        firstByLabel.set(parsed.normalizedLabel, parsed);
+      }
+      i = parsed.end < input.length ? parsed.end + 1 : input.length;
+      continue;
+    }
+
+    let pos = lineStart;
+    while (pos < lineEnd) {
+      const ch = input[pos]!;
+      if (ch === "`") {
+        const spanEnd = codeSpanEndAt(codeSpans, spanCursor, pos, true);
+        if (spanEnd !== -1) {
+          pos = spanEnd;
+          continue;
+        }
+      } else if (ch === "<" && input.startsWith("<!--", pos)) {
+        if (
+          nextCommentClose === -2 ||
+          (nextCommentClose !== -1 && nextCommentClose < pos + 4)
+        ) {
+          nextCommentClose = input.indexOf("-->", pos + 4);
+        }
+        if (nextCommentClose !== -1) {
+          pos = nextCommentClose + 3;
+          continue;
+        }
+      }
+      pos += 1;
+    }
+    i = pos > lineEnd ? lineEndAt(input, pos) + 1 : lineEnd + 1;
+  }
+
+  return byLineStart;
 }
 
 interface BracketFrame {
   readonly prefixIdx: number;
   readonly isImage: boolean;
   readonly quoteDepth: number;
+  readonly labelStart: number;
+  hasUnescapedBracket: boolean;
 }
 
-/**
- * Strips dangerous Markdown inline links, external/dangerous inline images,
- * dangerous autolinks, and dangerous single/multi-line link reference
- * definitions in a single linear pass while preserving nested/escaped/multiline
- * legitimate Markdown, inline code spans, and closed HTML comments.
- */
-export function stripDangerousMarkdownLinks(
+interface ExternalRefDefSlot {
+  readonly slotIdx: number;
+  readonly normalizedLabel: string;
+}
+
+interface RewrittenMarkdownSegment {
+  readonly original: string;
+  readonly out: string[];
+  edited: boolean;
+  readonly externalRefDefSlots: readonly ExternalRefDefSlot[];
+}
+
+function resolveRefMatch(
   input: string,
-  codeSpans: readonly CodeSpan[] = [],
-): string {
-  if (!input.includes("[") && !input.includes("<")) return input;
+  closeBracketIdx: number,
+  frame: BracketFrame,
+  firstByLabel: ReadonlyMap<string, ParsedRefDef>,
+): {
+  readonly label: string;
+  readonly def: ParsedRefDef;
+  readonly end: number;
+} | null {
+  const refLabel =
+    input[closeBracketIdx + 1] === "["
+      ? parseBracketLabelAt(input, closeBracketIdx + 1, frame.quoteDepth, true)
+      : null;
+  if (refLabel !== null) {
+    let effective: string | null = null;
+    if (refLabel.raw.length > 0) {
+      effective = normalizeRefLabel(refLabel.raw, frame.quoteDepth);
+    } else if (
+      !frame.hasUnescapedBracket &&
+      closeBracketIdx - frame.labelStart <= MAX_REFDEF_LABEL_LEN
+    ) {
+      effective = normalizeRefLabel(
+        input.slice(frame.labelStart, closeBracketIdx),
+        frame.quoteDepth,
+      );
+    }
+    const def = effective ? firstByLabel.get(effective) : undefined;
+    return def && effective
+      ? { def, end: refLabel.end, label: effective }
+      : null;
+  }
+
+  if (
+    !frame.hasUnescapedBracket &&
+    closeBracketIdx - frame.labelStart <= MAX_REFDEF_LABEL_LEN
+  ) {
+    const shortcutLabel = normalizeRefLabel(
+      input.slice(frame.labelStart, closeBracketIdx),
+      frame.quoteDepth,
+    );
+    const def = shortcutLabel ? firstByLabel.get(shortcutLabel) : undefined;
+    if (def) return { def, end: closeBracketIdx + 1, label: shortcutLabel };
+  }
+  return null;
+}
+
+function rewriteMarkdownLinksSegment(
+  input: string,
+  codeSpans: readonly CodeSpan[],
+  firstByLabel: ReadonlyMap<string, ParsedRefDef>,
+  byLineStart: ReadonlyMap<number, ParsedRefDef>,
+  linkReferencedLabels: Set<string>,
+  imageStrippedLabels: Set<string>,
+): RewrittenMarkdownSegment {
+  if (!input.includes("[") && !input.includes("<")) {
+    return {
+      edited: false,
+      externalRefDefSlots: [],
+      original: input,
+      out: [],
+    };
+  }
 
   const out: string[] = [];
   const stack: BracketFrame[] = [];
+  const externalRefDefSlots: ExternalRefDefSlot[] = [];
   const spanCursor: SpanCursor = { index: 0 };
   const closeParenCursor = { value: -2 };
   let nextCommentClose = -2;
@@ -874,53 +652,54 @@ export function stripDangerousMarkdownLinks(
   let lineQuoteDepth = 0;
 
   const flushRun = (end: number) => {
-    if (end > runStart) {
-      out.push(input.slice(runStart, end));
-    }
+    if (end > runStart) out.push(input.slice(runStart, end));
     runStart = end;
   };
 
   for (let i = 0; i < input.length; ) {
     if (atLineStart) {
       atLineStart = false;
-      const bq = consumeBlockquotePrefix(input, i, 16);
-      lineQuoteDepth = bq.depth;
-      const refDefEnd = tryParseBlockedRefDef(input, bq);
-      if (refDefEnd !== -1) {
-        flushRun(i);
-        edited = true;
-        i = refDefEnd;
-        runStart = i;
-        continue;
+      const refDef = byLineStart.get(i);
+      if (refDef) {
+        if (refDef.blockedForLink) {
+          flushRun(i);
+          edited = true;
+          i = refDef.end;
+          runStart = i;
+          continue;
+        }
+        if (refDef.blockedForImage) {
+          flushRun(i);
+          const slotIdx = out.length;
+          out.push(input.slice(i, refDef.end));
+          externalRefDefSlots.push({
+            normalizedLabel: refDef.normalizedLabel,
+            slotIdx,
+          });
+          i = refDef.end;
+          runStart = i;
+          continue;
+        }
       }
+      lineQuoteDepth = consumeBlockquotePrefix(input, i, 16).depth;
     }
 
     const ch = input[i]!;
     if (ch === "\n") {
-      if (stack.length > 0 && isBlankAt(input, i)) {
-        stack.length = 0;
-      }
+      if (stack.length > 0 && isBlankAt(input, i)) stack.length = 0;
       i += 1;
       atLineStart = true;
       continue;
     }
 
     if (ch === "\\") {
-      if (i + 1 < input.length && isAsciiPunctuation(input[i + 1]!)) {
-        i += 2;
-      } else {
-        i += 1;
-      }
+      i += i + 1 < input.length && isAsciiPunctuation(input[i + 1]!) ? 2 : 1;
       continue;
     }
 
     if (ch === "`") {
-      const spanEnd = codeSpanEndAtInclusive(codeSpans, spanCursor, i);
-      if (spanEnd !== -1) {
-        i = spanEnd;
-        continue;
-      }
-      i += 1;
+      const spanEnd = codeSpanEndAt(codeSpans, spanCursor, i, true);
+      i = spanEnd !== -1 ? spanEnd : i + 1;
       continue;
     }
 
@@ -980,11 +759,21 @@ export function stripDangerousMarkdownLinks(
 
     if (ch === "[" || (ch === "!" && input[i + 1] === "[")) {
       const isImage = ch === "!";
+      if (stack.length > 0) {
+        stack[stack.length - 1]!.hasUnescapedBracket = true;
+      }
       flushRun(i);
       const prefixIdx = out.length;
       out.push(isImage ? "![" : "[");
-      stack.push({ isImage, prefixIdx, quoteDepth: lineQuoteDepth });
-      i += isImage ? 2 : 1;
+      const labelStart = i + (isImage ? 2 : 1);
+      stack.push({
+        hasUnescapedBracket: false,
+        isImage,
+        labelStart,
+        prefixIdx,
+        quoteDepth: lineQuoteDepth,
+      });
+      i = labelStart;
       runStart = i;
       continue;
     }
@@ -1011,6 +800,31 @@ export function stripDangerousMarkdownLinks(
           continue;
         }
       }
+
+      if (firstByLabel.size > 0) {
+        const refMatch = resolveRefMatch(input, i, frame, firstByLabel);
+        if (refMatch) {
+          const blocked = frame.isImage
+            ? refMatch.def.blockedForImage
+            : refMatch.def.blockedForLink;
+          if (frame.isImage && blocked) {
+            imageStrippedLabels.add(refMatch.label);
+          } else if (!frame.isImage) {
+            linkReferencedLabels.add(refMatch.label);
+          }
+          if (blocked) {
+            flushRun(i);
+            out[frame.prefixIdx] = "";
+            edited = true;
+            i = refMatch.end;
+            runStart = i;
+            continue;
+          }
+          i = refMatch.end;
+          continue;
+        }
+      }
+
       i += 1;
       continue;
     }
@@ -1018,7 +832,85 @@ export function stripDangerousMarkdownLinks(
     i += 1;
   }
 
-  if (!edited) return input;
   flushRun(input.length);
-  return out.join("");
+  return { edited, externalRefDefSlots, original: input, out };
+}
+
+function finalizeRewrittenSegment(
+  rewritten: RewrittenMarkdownSegment,
+  linkReferencedLabels: ReadonlySet<string>,
+  imageStrippedLabels: ReadonlySet<string>,
+): string {
+  for (const slot of rewritten.externalRefDefSlots) {
+    if (
+      imageStrippedLabels.has(slot.normalizedLabel) &&
+      !linkReferencedLabels.has(slot.normalizedLabel)
+    ) {
+      rewritten.out[slot.slotIdx] = "";
+      rewritten.edited = true;
+    }
+  }
+  return rewritten.edited ? rewritten.out.join("") : rewritten.original;
+}
+
+export interface MarkdownProseSegmentInput {
+  readonly text: string;
+  readonly isFence: boolean;
+  readonly codeSpans: readonly CodeSpan[];
+}
+
+/**
+ * Strips dangerous Markdown links, external/dangerous inline and reference
+ * images, dangerous autolinks, and dangerous/image-only external reference
+ * definitions across all prose segments of a Markdown document so reference
+ * definitions separated by fenced code blocks resolve accurately.
+ */
+export function stripDangerousMarkdownLinksAcrossSegments(
+  segments: readonly MarkdownProseSegmentInput[],
+): string[] {
+  const firstByLabel = new Map<string, ParsedRefDef>();
+  const lineMaps: (ReadonlyMap<number, ParsedRefDef> | null)[] = segments.map(
+    (seg) =>
+      seg.isFence
+        ? null
+        : collectRefDefs(seg.text, seg.codeSpans, firstByLabel),
+  );
+  const linkReferencedLabels = new Set<string>();
+  const imageStrippedLabels = new Set<string>();
+  const rewritten = segments.map((seg, idx) =>
+    seg.isFence
+      ? null
+      : rewriteMarkdownLinksSegment(
+          seg.text,
+          seg.codeSpans,
+          firstByLabel,
+          lineMaps[idx]!,
+          linkReferencedLabels,
+          imageStrippedLabels,
+        ),
+  );
+  return segments.map((seg, idx) =>
+    seg.isFence
+      ? seg.text
+      : finalizeRewrittenSegment(
+          rewritten[idx]!,
+          linkReferencedLabels,
+          imageStrippedLabels,
+        ),
+  );
+}
+
+/**
+ * Strips dangerous Markdown inline links, external/dangerous inline and
+ * reference-style images, dangerous autolinks, and dangerous single/multi-line
+ * link reference definitions in linear O(N) time while preserving nested,
+ * escaped, multiline legitimate Markdown, inline code spans, and comments.
+ */
+export function stripDangerousMarkdownLinks(
+  input: string,
+  codeSpans: readonly CodeSpan[] = [],
+): string {
+  return stripDangerousMarkdownLinksAcrossSegments([
+    { codeSpans, isFence: false, text: input },
+  ])[0]!;
 }

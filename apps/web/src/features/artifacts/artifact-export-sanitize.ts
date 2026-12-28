@@ -13,14 +13,21 @@ import {
   TAG_NAME_AT_RE,
   codeSpanEndAt,
   findInlineCodeSpans,
-  findStyleCloseTag,
   isAsciiWhitespace,
   scanTagEnd,
-  scanXmlDeclarationEnd,
   stripDangerousMarkdownLinks,
-  stripSvgMarkupMeta,
+  stripDangerousMarkdownLinksAcrossSegments,
   stripUnclosedForbiddenTags,
 } from "./artifact-export-markdown-spans";
+import {
+  extractXmlStyleText,
+  findStyleCloseTag,
+  isPreviewStyleElement,
+  isPreviewStyleStartTag,
+  scanXmlDeclarationEnd,
+  stripLingerPreviewComments,
+  stripSvgMarkupMeta,
+} from "./artifact-export-xml-spans";
 
 export { isSafeOfflineImageUrl, stripInvalidXmlChars, stripUnsafeCssUrls };
 
@@ -48,10 +55,6 @@ const RESOURCE_TAG_NAMES = wordSet("img image use feimage");
 
 const LINGER_PREVIEW_CLASS_RE =
   /\.linger-(?:office-preview|preview-zoom|preview-bridge|preview-overlay)/iu;
-const LINGER_PREVIEW_COMMENT_RE =
-  /<!--\s*(?:linger|lingerx)[a-z0-9_-]*[\s\S]*?-->/giu;
-const LINGER_PREVIEW_STYLE_RE =
-  /<style\b[^>]*(?:data-linger-[a-z0-9_-]+|id=["'][^"']*linger[^"']*preview[^"']*["'])[^>]*>[\s\S]*?<\/style(?:[\s/](?:[^>"']|"[^"]*"|'[^']*')*)?>/giu;
 const MAX_SANITIZE_PASSES = 5;
 const PROCESSING_INSTRUCTION_NODE = 7;
 const DOCUMENT_TYPE_NODE = 10;
@@ -105,6 +108,7 @@ interface HtmlSanitizeOptions {
   readonly stripExternalUrls: boolean;
   readonly strictSvg?: boolean;
   readonly markdownMode?: boolean;
+  readonly deferMarkdownLinks?: boolean;
 }
 
 const PREVIEW_CONTAINER_ATTRS =
@@ -166,9 +170,7 @@ function sanitizeDomTree(root: ParentNode, options: HtmlSanitizeOptions): void {
       );
     const isPreviewEl =
       PREVIEW_CONTAINER_ATTRS.some((attr) => element.hasAttribute(attr)) ||
-      (tagLower === "style" &&
-        (element.hasAttribute("data-linger-preview") ||
-          element.hasAttribute("data-linger-bridge")));
+      (tagLower === "style" && isPreviewStyleElement(element));
     if (isForbiddenMeta || isPreviewEl) {
       element.remove();
       continue;
@@ -296,23 +298,15 @@ function isStandaloneBooleanAttr(
   return !prevPath && !nextPath;
 }
 
-function sanitizeStyleBody(cssBody: string, strictSvg: boolean): string | null {
-  if (!strictSvg)
+function sanitizeStyleBody(cssBody: string, xmlMode: boolean): string | null {
+  if (!xmlMode)
     return LINGER_PREVIEW_CLASS_RE.test(cssBody)
       ? null
       : stripUnsafeCssUrls(cssBody);
-  const cdata = /^(\s*<!\[CDATA\[)([\s\S]*?)(\]\]>\s*)$/u.exec(cssBody);
-  if (cdata) {
-    return LINGER_PREVIEW_CLASS_RE.test(cdata[2]!)
-      ? null
-      : `${cdata[1]!}${stripUnsafeCssUrls(cdata[2]!).replaceAll("]]>", "")}${cdata[3]!}`;
-  }
-  const decoded = decodeHtmlEntitiesBounded(cssBody, {
-    preserveWhitespace: true,
-  });
-  return LINGER_PREVIEW_CLASS_RE.test(decoded)
+  const extracted = extractXmlStyleText(cssBody);
+  return LINGER_PREVIEW_CLASS_RE.test(extracted)
     ? null
-    : escapeXmlStyleText(stripUnsafeCssUrls(decoded));
+    : escapeXmlStyleText(stripUnsafeCssUrls(extracted));
 }
 
 function appendUnmodifiedSpan(
@@ -450,6 +444,7 @@ function sanitizeTagsAndStyles(
   codeSpans: readonly CodeSpan[] = [],
 ): string {
   const spanCursor: SpanCursor = { index: 0 };
+  let foreignDepth = 0;
   let out = "";
   let i = 0;
   const copyTo = (lt: number, end: number) => {
@@ -467,14 +462,23 @@ function sanitizeTagsAndStyles(
       continue;
     }
 
+    const inXmlContext = Boolean(options.strictSvg) || foreignDepth > 0;
     const nextChar = html[lt + 1];
-    if (html.startsWith("<!--", lt) || html.startsWith("<![CDATA[", lt)) {
-      const isComment = html.startsWith("<!--", lt);
-      const end = html.indexOf(
-        isComment ? "-->" : "]]>",
-        lt + (isComment ? 4 : 9),
-      );
+    if (html.startsWith("<!--", lt)) {
+      const end = html.indexOf("-->", lt + 4);
       copyTo(lt, end === -1 ? html.length : end + 3);
+      continue;
+    }
+    if (html.startsWith("<![CDATA[", lt)) {
+      if (inXmlContext) {
+        const end = html.indexOf("]]>", lt + 9);
+        copyTo(lt, end === -1 ? html.length : end + 3);
+      } else {
+        // HTML5 §13.2.5.41: outside SVG/MathML foreign content, `<![CDATA[`
+        // is parsed as a bogus comment ending at the first `>`.
+        const gt = html.indexOf(">", lt + 2);
+        copyTo(lt, gt === -1 ? html.length : gt + 1);
+      }
       continue;
     }
     if (nextChar === "?") {
@@ -497,6 +501,16 @@ function sanitizeTagsAndStyles(
       continue;
     }
     if (nextChar === "/") {
+      if (!options.strictSvg && foreignDepth > 0) {
+        TAG_NAME_AT_RE.lastIndex = lt + 2;
+        const closeMatch = TAG_NAME_AT_RE.exec(html);
+        if (closeMatch) {
+          const closeLocal = localNameOf(closeMatch[1]!.toLowerCase());
+          if (closeLocal === "svg" || closeLocal === "math") {
+            foreignDepth -= 1;
+          }
+        }
+      }
       const scan = scanTagEnd(html, lt + 2, "decl");
       copyTo(lt, scan.closed ? scan.end + 1 : scan.end);
       continue;
@@ -540,11 +554,20 @@ function sanitizeTagsAndStyles(
     const isSelfClosing =
       isClosed &&
       html[scan.end - 1] === "/" &&
-      (Boolean(options.strictSvg) ||
+      (inXmlContext ||
         scan.end - 1 === afterName ||
         beforeSlash === '"' ||
         beforeSlash === "'" ||
         (beforeSlash !== undefined && isAsciiWhitespace(beforeSlash)));
+
+    if (
+      !options.strictSvg &&
+      isClosed &&
+      !isSelfClosing &&
+      (localTag === "svg" || localTag === "math")
+    ) {
+      foreignDepth += 1;
+    }
 
     const cleanedAttrs = sanitizeStartTagAttributes(
       html.slice(afterName, isSelfClosing ? scan.end - 1 : scan.end),
@@ -555,13 +578,25 @@ function sanitizeTagsAndStyles(
       ? `<${tagName}${cleanedAttrs}${isSelfClosing ? "/>" : ">"}`
       : `<${tagName}${cleanedAttrs}`;
 
-    if (localTag === "style" && isClosed && !isSelfClosing) {
+    if (localTag === "style" && isClosed) {
+      const previewStyle = isPreviewStyleStartTag(rawTag);
+      if (isSelfClosing) {
+        if (!previewStyle) out += rebuiltOpen;
+        i = nextI;
+        continue;
+      }
       const bodyStart = scan.end + 1;
-      const closeMatch = findStyleCloseTag(html, bodyStart, tagName);
+      const closeMatch = findStyleCloseTag(html, bodyStart, tagName, {
+        xmlMode: inXmlContext,
+      });
+      if (previewStyle) {
+        i = closeMatch ? closeMatch.end : html.length;
+        continue;
+      }
       const body = html.slice(bodyStart, closeMatch?.start ?? html.length);
       const nextBody =
         options.stripExternalUrls || options.markdownMode
-          ? sanitizeStyleBody(body, Boolean(options.strictSvg))
+          ? sanitizeStyleBody(body, inXmlContext)
           : body;
       if (nextBody !== null)
         out += `${rebuiltOpen}${nextBody}${closeMatch ? closeMatch.normalized : ""}`;
@@ -607,10 +642,12 @@ function stripHtmlWithRegexFallback(
       const tail = cleaned.slice(lastGt + 1);
       for (let p = 0; p < MAX_SANITIZE_PASSES; p += 1) {
         const before = head;
-        if (head.includes("<!--"))
-          head = head.replace(LINGER_PREVIEW_COMMENT_RE, "");
-        if (head.includes("</"))
-          head = head.replace(LINGER_PREVIEW_STYLE_RE, "");
+        if (head.includes("<!--") && /<!--\s*linger/iu.test(head)) {
+          head = stripLingerPreviewComments(
+            head,
+            mdMode ? findInlineCodeSpans(head) : [],
+          );
+        }
         if (head.includes("/"))
           head = head.replace(FORBIDDEN_SELF_CLOSING_TAG_RE, "");
         if (head.includes("</")) {
@@ -632,7 +669,7 @@ function stripHtmlWithRegexFallback(
     const tagSpans =
       afterUnclosed === cleaned ? spans : getCodeSpans(afterUnclosed, mdMode);
     cleaned = sanitizeTagsAndStyles(afterUnclosed, options, tagSpans);
-    if (mdMode) {
+    if (mdMode && !options.deferMarkdownLinks) {
       const linkSpans =
         cleaned === afterUnclosed ? tagSpans : getCodeSpans(cleaned, true);
       cleaned = stripDangerousMarkdownLinks(cleaned, linkSpans);
@@ -649,10 +686,7 @@ export function stripLingerPreviewScriptsFromHtml(
 ): string {
   const stripExternalUrls = options?.stripExternalUrls ?? true;
   if (!rawHtml) return "";
-  const preCleaned = stripInvalidXmlChars(rawHtml).replace(
-    LINGER_PREVIEW_COMMENT_RE,
-    "",
-  );
+  const preCleaned = stripLingerPreviewComments(stripInvalidXmlChars(rawHtml));
   if (typeof DOMParser !== "undefined") {
     try {
       const isFull = /<!doctype|<html\b|<head\b|<body\b/iu.test(preCleaned);
@@ -707,22 +741,21 @@ export function stripLingerPreviewScriptsFromMarkdown(
   const lines = stripInvalidXmlChars(rawMarkdown)
     .replace(/\r\n?/gu, "\n")
     .split("\n");
-  const segments: string[] = [];
+  const rawSegments: { readonly text: string; readonly isFence: boolean }[] =
+    [];
   let prose: string[] = [];
-  const flush = () => {
+  const flushRaw = () => {
     if (prose.length === 0) return;
-    const stripped = stripHtmlWithRegexFallback(prose.join("\n"), {
-      markdownMode: true,
-      stripExternalUrls: false,
-    });
+    rawSegments.push({ isFence: false, text: prose.join("\n") });
     prose = [];
-    segments.push(stripped);
   };
   for (let idx = 0; idx < lines.length; ) {
     const line = lines[idx]!;
-    const fence = /^(`{3,}|~{3,})/u.exec(line.trim());
-    if (fence) {
-      flush();
+    const fence = /^(`{3,}|~{3,})(.*)$/u.exec(line.trim());
+    const isValidFence =
+      fence !== null && !(fence[1]![0] === "`" && fence[2]!.includes("`"));
+    if (isValidFence) {
+      flushRaw();
       const closeRe = new RegExp(
         `^${fence[1]![0]!}{${fence[1]!.length},}\\s*$`,
         "u",
@@ -736,17 +769,60 @@ export function stripLingerPreviewScriptsFromMarkdown(
           break;
         }
       }
-      segments.push(codeLines.join("\n"));
+      rawSegments.push({ isFence: true, text: codeLines.join("\n") });
     } else {
       prose.push(line);
       idx += 1;
     }
   }
-  flush();
-  return segments
-    .join("\n")
-    .replace(/\n{3,}/gu, "\n\n")
-    .trim();
+  flushRaw();
+
+  const mdHtmlOpts: HtmlSanitizeOptions = {
+    deferMarkdownLinks: true,
+    markdownMode: true,
+    stripExternalUrls: false,
+  };
+  const afterHtml = rawSegments.map((seg) => {
+    if (seg.isFence) {
+      return {
+        codeSpans: [] as readonly CodeSpan[],
+        isFence: true,
+        text: seg.text,
+      };
+    }
+    const htmlCleaned = stripHtmlWithRegexFallback(seg.text, mdHtmlOpts);
+    return {
+      codeSpans: findInlineCodeSpans(htmlCleaned),
+      isFence: false,
+      text: htmlCleaned,
+    };
+  });
+
+  const afterLinks = stripDangerousMarkdownLinksAcrossSegments(afterHtml);
+  const finalSegments = afterLinks.map((text, idx) => {
+    const orig = rawSegments[idx]!;
+    if (orig.isFence) return text;
+    let current = text;
+    if (current !== afterHtml[idx]!.text && current.includes("<")) {
+      current = stripHtmlWithRegexFallback(current, {
+        markdownMode: true,
+        stripExternalUrls: false,
+      });
+    }
+    const edited = current !== orig.text;
+    if (!edited) return current;
+    let normalized = current.replace(/\n{3,}/gu, "\n\n");
+    if (/^\n+$/u.test(normalized)) return "";
+    if (idx > 0 && rawSegments[idx - 1]!.isFence) {
+      normalized = normalized.replace(/^\n{2,}/u, "\n");
+    }
+    if (idx + 1 < rawSegments.length && rawSegments[idx + 1]!.isFence) {
+      normalized = normalized.replace(/\n{2,}$/u, "\n");
+    }
+    return normalized;
+  });
+
+  return finalSegments.join("\n").trim();
 }
 
 /** Converts sanitized HTML to readable Markdown without external network access. */
