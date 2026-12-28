@@ -5,6 +5,7 @@ import { type ReactNode, useId, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { showToast } from "@/components/ui/toast-store";
 import {
   SegmentedTabs,
   type SegmentedTab,
@@ -30,6 +31,15 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
 import { RoutineBacktest } from "./routine-backtest";
+import {
+  type LocalRoutineDraft,
+  discardRoutineDraft,
+  readRoutineDraft,
+  routineDraftKey,
+  saveRoutineDraft,
+} from "./routine-local-draft";
+import { useRoutinePreflight } from "./routine-preflight";
+import { RoutinePreflightPanel } from "./routine-preflight-panel";
 import { RoutinePrecheckField, validRoutinePrecheck } from "./routine-precheck";
 import { precheckMessages } from "./routine-precheck.messages";
 import { modeMessages } from "../interface-mode/mode.messages";
@@ -62,7 +72,10 @@ import {
   RoutineWorkItemSelector,
   WatchPrEditor,
 } from "./routine-dialog-editors";
-import { teamHubIdentityQueryKey } from "../room-queries";
+import {
+  teamHubIdentityQueryKey,
+  teamHubIdentityQueryOptions,
+} from "../room-queries";
 import {
   applyMentionGuardrails,
   buildInitialRoutineDraft,
@@ -126,13 +139,29 @@ export interface RoutineDialogProps {
 }
 
 export default function RoutineDialogContent(props: RoutineDialogProps) {
-  const sessionKey = `${props.roomId}:${
-    props.routine?.id ??
-    (props.createSessionKey !== undefined
-      ? `new:${props.createSessionKey}`
-      : "new")
-  }`;
-  return <RoutineDialogForm key={sessionKey} {...props} />;
+  const identity = useQuery({
+    ...teamHubIdentityQueryOptions(props.client),
+    enabled: !props.accountId,
+    staleTime: Infinity,
+  });
+  if (!props.accountId && identity.isPending) return null;
+  const account = props.accountId ?? identity.data?.account.id;
+  const draftKey = routineDraftKey(
+    account,
+    props.tenantId,
+    props.roomId,
+    props.routine?.id,
+    props.mentionActorId,
+  );
+  const sessionKey = JSON.stringify([
+    account,
+    props.tenantId,
+    props.roomId,
+    props.routine?.id,
+    props.createSessionKey,
+    props.mentionActorId,
+  ]);
+  return <RoutineDialogForm key={sessionKey} {...props} draftKey={draftKey} />;
 }
 
 function RoutineDialogForm({
@@ -140,6 +169,7 @@ function RoutineDialogForm({
   agentScoped = false,
   meetingRoom,
   client,
+  draftKey,
   initialPrefill,
   mentionActorId,
   mentionOptions,
@@ -149,7 +179,7 @@ function RoutineDialogForm({
   roomId,
   routine,
   tenantId,
-}: RoutineDialogProps) {
+}: RoutineDialogProps & { draftKey: string | null }) {
   const t = useT();
   const queryClient = useQueryClient();
   const completed = useInterfaceMode()?.completed;
@@ -162,6 +192,9 @@ function RoutineDialogForm({
   const [initial] = useState<RoutineDraft>(() =>
     buildInitialRoutineDraft(baselineRoutine, meetingRoom, initialPrefill, t),
   );
+  const [local, setLocal] = useState(() => readRoutineDraft(draftKey));
+  const [resumed, setResumed] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
   const [draft, setDraft] = useState<RoutineDraft>(() => initial);
   const [name, setName] = useState(
     baselineRoutine?.name ??
@@ -306,6 +339,52 @@ function RoutineDialogForm({
       : null;
 
   const mutatingRef = useRef(false);
+  const preflight = useRoutinePreflight(client, tenantId ?? "", mention, draft);
+  const { copy } = preflight;
+  const draftConflict =
+    local && local.revision !== (baselineRoutine?.revision ?? null);
+  const saveBlocked =
+    preflight.blocked || preflight.checking || Boolean(local && !resumed);
+
+  function saveLocal() {
+    if (mutatingRef.current || (local && !resumed)) return;
+    const value: LocalRoutineDraft = {
+      enabled: false,
+      revision: baselineRoutine?.revision ?? null,
+      name,
+      mention,
+      draft,
+    };
+    if (!saveRoutineDraft(draftKey, value)) {
+      setLocalError(copy.failed);
+      return;
+    }
+    onClose();
+  }
+
+  function resumeLocal(value: LocalRoutineDraft) {
+    setError(null);
+    setLocalError(null);
+    setRruleDraftError(null);
+    setConfirmingDelete(false);
+    setDraft(value.draft);
+    setName(value.name);
+    setMention(value.mention);
+    if (value.draft.kind === "once") setOnceMode("date");
+    setTimezoneEdited(value.draft.timezone !== initial.timezone);
+    setResumed(true);
+  }
+
+  function discardLocal() {
+    if (!local || mutatingRef.current) return;
+    if (!discardRoutineDraft(draftKey, local)) {
+      setLocalError(copy.clearFailed);
+      return;
+    }
+    setLocal(null);
+    setLocalError(null);
+    if (resumed) onClose();
+  }
 
   const captureDialogProvisioningScope =
     (): ActiveRoutineProvisioningScope | null => {
@@ -326,6 +405,7 @@ function RoutineDialogForm({
   const save = useMutation({
     onMutate: () => captureDialogProvisioningScope(),
     mutationFn: async () => {
+      if ((await preflight.recheck()).blocked) return null;
       const trimmedModel = draft.modelOverride.trim();
       const trimmedPrecheck = draft.precheckCommand.trim();
       const trimmedWorkItem = draft.workItemId.trim();
@@ -409,6 +489,7 @@ function RoutineDialogForm({
       const advancedPatch: Partial<TeamHubRoutineUpdateRequest> =
         baselineRoutine
           ? {
+              ...(resumed ? { enabled: true } : {}),
               ...(trimmedModel !== (baselineRoutine.model_override ?? "")
                 ? { model_override: trimmedModel || null }
                 : {}),
@@ -590,6 +671,10 @@ function RoutineDialogForm({
       );
     },
     onSuccess: (saved, _variables, saveScope) => {
+      if (!saved) return;
+      if (resumed && local && !discardRoutineDraft(draftKey, local)) {
+        showToast({ message: copy.clearFailed, tone: "danger" });
+      }
       if (!baselineRoutine || isDirty) {
         completed?.("routines", saved.id + ":" + saved.revision);
       }
@@ -777,7 +862,9 @@ function RoutineDialogForm({
   }
 
   function requestClose() {
-    if (!busy) onClose();
+    if (busy || mutatingRef.current) return;
+    if (resumed) discardLocal();
+    else onClose();
   }
 
   const cadence = (() => {
@@ -834,7 +921,7 @@ function RoutineDialogForm({
       closeOnBackdrop
       footer={
         <>
-          {baselineRoutine ? (
+          {baselineRoutine && !resumed ? (
             confirmingDelete ? (
               <div
                 aria-label={t(m.confirmRoutineDeletion)}
@@ -888,7 +975,17 @@ function RoutineDialogForm({
               </Button>
             )
           ) : null}
-          {baselineRoutine ? (
+          {resumed && (
+            <Button
+              disabled={busy}
+              tone="ghost"
+              type="button"
+              onClick={requestClose}
+            >
+              {t(commonMessages.cancel)}
+            </Button>
+          )}
+          {baselineRoutine && !resumed ? (
             <Button
               aria-describedby={isDirty ? runNowHintId : undefined}
               disabled={busy || isDirty}
@@ -906,7 +1003,7 @@ function RoutineDialogForm({
             </Button>
           ) : null}
           <Button
-            disabled={busy}
+            disabled={busy || saveBlocked}
             form={formId}
             loading={save.isPending}
             tone="primary"
@@ -916,9 +1013,11 @@ function RoutineDialogForm({
               ? baselineRoutine
                 ? t(m.saving)
                 : t(m.creating)
-              : baselineRoutine
-                ? t(commonMessages.save)
-                : t(m.create)}
+              : resumed
+                ? copy.enable
+                : baselineRoutine
+                  ? t(commonMessages.save)
+                  : t(m.create)}
           </Button>
         </>
       }
@@ -932,7 +1031,7 @@ function RoutineDialogForm({
         id={formId}
         onSubmit={(event) => {
           event.preventDefault();
-          if (mutatingRef.current || busy) return;
+          if (mutatingRef.current || busy || saveBlocked) return;
           mutatingRef.current = true;
           setError(null);
           save.mutate();
@@ -944,7 +1043,44 @@ function RoutineDialogForm({
               {roomContext}
             </div>
           ) : null}
-          {!baselineRoutine && initialPrefill?.banner ? (
+          {local && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-app-surface-soft px-3 py-2 text-xs">
+              <strong className="font-semibold">{copy.disabled}</strong>
+              <div className="flex flex-wrap gap-1">
+                {!resumed && (
+                  <Button
+                    disabled={Boolean(draftConflict)}
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                    onClick={() => resumeLocal(local)}
+                  >
+                    {copy.resume}
+                  </Button>
+                )}
+                <Button
+                  tone="ghost"
+                  size="compact"
+                  type="button"
+                  onClick={discardLocal}
+                >
+                  {copy.discard}
+                </Button>
+              </div>
+              {draftConflict && <p role="alert">{copy.conflict}</p>}
+            </div>
+          )}
+          {(!local || resumed) && (
+            <RoutinePreflightPanel
+              status={preflight}
+              tenantId={tenantId}
+              onSave={saveLocal}
+              resumed={resumed}
+              error={localError}
+            />
+          )}
+          {local && !resumed && localError && <p role="alert">{localError}</p>}
+          {!resumed && !baselineRoutine && initialPrefill?.banner ? (
             <div
               className="rounded-lg border border-(--app-status-success-text)/30 bg-(--app-status-success-surface) px-3 py-2 text-xs text-foreground"
               data-testid="routine-teach-task-prefill-banner"
@@ -1110,7 +1246,8 @@ function RoutineDialogForm({
               />
             ) : draft.mode === "event_listener" ? (
               <RoutineEventListenerEditor
-                client={client}
+                key={String(resumed)}
+                connections={preflight.connections}
                 disabled={busy}
                 initialRedactedLocked={initialEventRulesRedacted}
                 isEditing={isEditingEventListener}
@@ -1121,7 +1258,7 @@ function RoutineDialogForm({
                   !isEditingEventListener ||
                   hasCadenceDraftChanged(initial, draft)
                 }
-                tenantId={tenantId}
+                webhooks={preflight.webhooks}
               />
             ) : draft.mode === "rrule" ? (
               <RoutineRRuleEditor
