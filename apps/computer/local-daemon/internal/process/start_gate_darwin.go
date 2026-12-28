@@ -413,7 +413,9 @@ type startGate struct {
 func prepareBypassEnvSanitize(cmd *exec.Cmd) *startGate {
 	effectiveEnv := cmd.Env
 	if effectiveEnv == nil {
-		effectiveEnv = os.Environ()
+		// Use cmd.Environ() rather than os.Environ() so os/exec's automatic
+		// PWD=cmd.Dir adjustment is preserved whenever cmd.Env is nil.
+		effectiveEnv = cmd.Environ()
 	}
 	if !envHasReservedExecGateKey(effectiveEnv) {
 		return nil
@@ -426,29 +428,16 @@ func prepareBypassEnvSanitize(cmd *exec.Cmd) *startGate {
 	}
 }
 
-// prepareStartGatePlatform validates command NUL bytes, strips reserved
-// internal start-gate variables from ALL launches (including untracked,
-// Credential, and inherited-environment bypasses), and installs a controlled
-// 2-pipe exec gate on Darwin for tracked launches so the child stays alive and
-// blocked on gateR until the parent has captured its birth StartToken and
-// attached kqueue EVFILT_PROC.
-func prepareStartGatePlatform(cmd *exec.Cmd, tracked bool) (*startGate, error) {
-	if cmd == nil || cmd.Path == "" {
-		return nil, nil
+// prepareStartGatePlatform strips reserved internal start-gate variables from
+// ALL launches (including untracked, Credential, and inherited-environment
+// bypasses), and installs a controlled 2-pipe exec gate on Darwin for tracked
+// launches so the child stays alive and blocked on gateR until the parent has
+// captured its birth StartToken and attached kqueue EVFILT_PROC.
+func prepareStartGatePlatform(cmd *exec.Cmd, tracked bool) *startGate {
+	if cmd == nil || cmd.Err != nil || cmd.Path == "" {
+		return nil
 	}
-	if cmd.Err != nil {
-		return nil, cmd.Err
-	}
-	// Reject NUL bytes consistently across Path, Args, and Env with a
-	// fork/exec *os.PathError wrapping syscall.EINVAL before spawning.
-	if hasNulByte(cmd.Path) || hasAnyNulByte(cmd.Args) || hasAnyNulByte(cmd.Env) {
-		return nil, &os.PathError{
-			Op:   "fork/exec",
-			Path: cmd.Path,
-			Err:  syscall.EINVAL,
-		}
-	}
-	return buildStartGatePlatform(cmd, tracked), nil
+	return buildStartGatePlatform(cmd, tracked)
 }
 
 func buildStartGatePlatform(cmd *exec.Cmd, tracked bool) *startGate {
@@ -725,6 +714,12 @@ func (g *startGate) release(ctx context.Context, pid int) (*deferredStdinCopy, e
 			var buf [32 * 1024]byte
 			for {
 				nr, rerr := origStdin.Read(buf[:])
+				// Record any non-EOF read error BEFORE attempting the final
+				// write so an expected EPIPE/ErrClosed write error after the
+				// child exits never drops a legal (n > 0, err) Read failure.
+				if rerr != nil && rerr != io.EOF {
+					sc.setErr(rerr)
+				}
 				if nr > 0 {
 					if werr := writeFullFile(stdinW, buf[:nr]); werr != nil {
 						if !isSkipStdinCopyErr(werr) {
@@ -734,9 +729,6 @@ func (g *startGate) release(ctx context.Context, pid int) (*deferredStdinCopy, e
 					}
 				}
 				if rerr != nil {
-					if rerr != io.EOF {
-						sc.setErr(rerr)
-					}
 					return
 				}
 			}

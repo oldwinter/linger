@@ -400,22 +400,38 @@ func TestR4P2D_SIGTERMReplacementChildInSeparateSessionIsReaped(t *testing.T) {
 	dir := t.TempDir()
 	helperPIDFile := filepath.Join(dir, "helper.pid")
 	replacementPIDFile := filepath.Join(dir, "replacement.pid")
+	readyFIFO := filepath.Join(dir, "ready.fifo")
+	holdFIFO := filepath.Join(dir, "hold.fifo")
 	helperScript := filepath.Join(dir, "sigterm-helper.sh")
 	launcherScript := filepath.Join(dir, "launcher.sh")
+	if err := syscall.Mkfifo(readyFIFO, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(holdFIFO, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	// Separate-session helper traps SIGTERM, spawns a replacement /bin/sleep 30,
-	// writes its PID to REPLACEMENT_PID, and exits cleanly.
-	helperBody := `#!/bin/sh
+	// writes its PID to REPLACEMENT_PID, and exits cleanly. Uses POSIX FIFOs
+	// instead of 20-50Hz /bin/sleep polling loops so SIGTERM replacement reaping
+	// is tested deterministically without hammering Darwin's sub-15us reap->fork
+	// kernel observability boundary. Prefer bash when present so read on a FIFO
+	// interrupts immediately on trapped SIGTERM across both macOS and Linux.
+	helperShebang := "#!/bin/sh"
+	if bashPath, err := exec.LookPath("bash"); err == nil && bashPath != "" {
+		helperShebang = "#!" + bashPath
+	}
+	helperBody := helperShebang + `
 on_term() {
   /bin/sleep 30 >/dev/null 2>&1 </dev/null &
   echo $! > "$REPLACEMENT_PID"
   exit 0
 }
 trap on_term TERM
+exec 3<>"$HOLD_FIFO"
 echo $$ > "$HELPER_PID"
-while true; do
-  /bin/sleep 0.05
-done
+echo ready > "$READY_FIFO"
+read -r _ <&3
 `
 	if err := os.WriteFile(helperScript, []byte(helperBody), 0o700); err != nil {
 		t.Fatal(err)
@@ -429,12 +445,7 @@ elif command -v perl >/dev/null 2>&1; then
 else
   python3 -c 'import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' "$HELPER_SCRIPT" >/dev/null 2>&1 </dev/null &
 fi
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-  if [ -s "$HELPER_PID" ]; then
-    break
-  fi
-  /bin/sleep 0.02
-done
+read -r _ < "$READY_FIFO"
 echo ok
 `
 	if err := os.WriteFile(launcherScript, []byte(launcherBody), 0o700); err != nil {
@@ -446,6 +457,8 @@ echo ok
 	env := InjectLineageEnv(map[string]string{
 		"PATH":            os.Getenv("PATH"),
 		"HELPER_SCRIPT":   helperScript,
+		"READY_FIFO":      readyFIFO,
+		"HOLD_FIFO":       holdFIFO,
 		"HELPER_PID":      helperPIDFile,
 		"REPLACEMENT_PID": replacementPIDFile,
 	}, LineageTags{OperationID: "op-r4-p2d-replacement"})

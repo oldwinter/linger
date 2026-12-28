@@ -882,10 +882,16 @@ func signalOwnedGroupWith(
 	// deliver signals per-PID leaves-first (bottom-up, with rootPID strictly
 	// last) with atomic pre-signal revalidation + kill so no parent exits and
 	// reparents live descendants to PID 1 before leaves are signaled.
+	var depths map[int]int
+	maxDepth := 0
 	if len(eligible) > 1 {
-		depths := make(map[int]int, len(eligible))
+		depths = make(map[int]int, len(eligible))
 		for _, p := range eligible {
-			depths[p.PID] = len(collectAncestorInfos(p.PID, byPID))
+			d := len(collectAncestorInfos(p.PID, byPID))
+			depths[p.PID] = d
+			if d > maxDepth {
+				maxDepth = d
+			}
 		}
 		slices.SortStableFunc(eligible, func(a, b lineageProcessInfo) int {
 			if a.PID == rootPID && b.PID != rootPID {
@@ -900,11 +906,40 @@ func signalOwnedGroupWith(
 			return b.PID - a.PID
 		})
 	}
+	// For real OS SIGKILL on a multi-process tree using per-PID leaves-first
+	// delivery, freeze non-leaf processes with SIGSTOP first (using the exact
+	// same atomic ownership verification) so a waiting parent cannot wake up
+	// and fork new children between killing its leaves and killing the parent.
+	// Resume any frozen process that does not subsequently receive SIGKILL.
+	var stoppedParents []lineageProcessInfo
+	if sig == syscall.SIGKILL && len(eligible) > 1 && ops.killPID == nil && ops.signalProc == nil && ops.signalAtomic == nil {
+		for i := len(eligible) - 1; i >= 0; i-- {
+			p := eligible[i]
+			if p.StartToken == "" {
+				continue
+			}
+			if p.PID == rootPID || depths[p.PID] < maxDepth {
+				if signalOwnedPID(p.PID, p.StartToken, syscall.SIGSTOP, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops) {
+					stoppedParents = append(stoppedParents, p)
+				}
+			}
+		}
+	}
+	killed := make(map[int]bool, len(eligible))
 	for _, p := range eligible {
 		if p.StartToken == "" {
 			continue
 		}
-		signalOwnedPID(p.PID, p.StartToken, sig, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
+		if signalOwnedPID(p.PID, p.StartToken, sig, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops) {
+			killed[p.PID] = true
+		}
+	}
+	for _, p := range stoppedParents {
+		if !killed[p.PID] {
+			_ = signalVerifiedLineageProcessAtomic(p.PID, p.StartToken, syscall.SIGCONT, func(send func() bool) bool {
+				return send()
+			})
+		}
 	}
 	return nil
 }

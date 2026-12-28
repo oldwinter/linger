@@ -29,17 +29,32 @@ func TestR5P1_1_DarwinDelayedDoubleForkWhileRootStaysAliveReportsObservationGap(
 		t.Skip("python3 not found")
 	}
 
+	var activeReapedFile atomic.Pointer[string]
 	delayHook := func() {
-		time.Sleep(60 * time.Millisecond)
+		start := time.Now()
+		if ptr := activeReapedFile.Load(); ptr != nil && *ptr != "" {
+			deadline := start.Add(1500 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				if _, statErr := os.Stat(*ptr); statErr == nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+		if rem := 60*time.Millisecond - time.Since(start); rem > 0 {
+			time.Sleep(rem)
+		}
 	}
 	sharedDarwinWatcher.onBeforeHandleEvents.Store(&delayHook)
 	t.Cleanup(func() {
+		activeReapedFile.Store(nil)
 		sharedDarwinWatcher.onBeforeHandleEvents.Store(nil)
 	})
 
 	script := `
 import os, sys, time
 pid_file = sys.argv[1]
+reaped_file = sys.argv[2]
 pid = os.fork()
 if pid == 0:
     # Intermediate child spawns setsid /bin/sleep and exits immediately.
@@ -55,22 +70,27 @@ if pid == 0:
     with open(pid_file, "w") as f:
         f.write(str(gp))
     os._exit(0)
-# Root reaps intermediate child while staying alive across the 60ms watcher delay.
+# Root reaps intermediate child while staying alive across the watcher delay.
 os.waitpid(pid, 0)
+with open(reaped_file, "w") as f:
+    f.write("reaped")
 time.sleep(0.15)
 `
 
 	for trial := range 3 {
 		dir := t.TempDir()
 		pidFile := filepath.Join(dir, "escaped.pid")
+		reapedFile := filepath.Join(dir, "reaped")
+		activeReapedFile.Store(&reapedFile)
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		cmd := exec.CommandContext(ctx, pythonBin, "-c", script, pidFile)
+		cmd := exec.CommandContext(ctx, pythonBin, "-c", script, pidFile, reapedFile)
 		env := InjectLineageEnv(map[string]string{"PATH": os.Getenv("PATH")}, LineageTags{
 			OperationID: "op-r5-p1-1-darwin-" + strconv.Itoa(trial),
 		})
 		cmd.Env = r4EnvSlice(env)
 
 		runErr := Run(ctx, cmd, 250*time.Millisecond)
+		activeReapedFile.Store(nil)
 		cancel()
 
 		if raw, rerr := os.ReadFile(pidFile); rerr == nil {

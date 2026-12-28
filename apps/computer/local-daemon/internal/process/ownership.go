@@ -10,10 +10,38 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
+
+func hasNulByteString(s string) bool {
+	return strings.IndexByte(s, 0) >= 0
+}
+
+func hasAnyNulByteStrings(values []string) bool {
+	for _, v := range values {
+		if hasNulByteString(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateStartCmdNul(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Path == "" {
+		return nil
+	}
+	if hasNulByteString(cmd.Path) || hasAnyNulByteStrings(cmd.Args) || hasAnyNulByteStrings(cmd.Env) {
+		return &os.PathError{
+			Op:   "fork/exec",
+			Path: cmd.Path,
+			Err:  syscall.EINVAL,
+		}
+	}
+	return nil
+}
 
 type deferredStdinCopy struct {
 	writer    *os.File
@@ -98,6 +126,27 @@ func start(ctx context.Context, cmd *exec.Cmd, options runOptions) error {
 		lease.mu.Unlock()
 		return errors.New("command already has process ownership")
 	}
+	// Honor any existing cmd.Err first, then validate caller-supplied Path,
+	// Args, and Env for NUL bytes BEFORE lineage env overrides (such as
+	// replacing LINGERX_LAUNCH_ID). Delegate preflight failures through
+	// cmd.Start() without spawning so os/exec closes pre-created pipe ends.
+	if cmd != nil && cmd.Err != nil {
+		err := cmd.Start()
+		lease.mu.Unlock()
+		Release(cmd)
+		return fmt.Errorf("start owned command: %w", err)
+	}
+	if validationErr := validateStartCmdNul(cmd); validationErr != nil {
+		cmd.Err = validationErr
+		err := cmd.Start()
+		cmd.Err = nil
+		if err == nil {
+			err = validationErr
+		}
+		lease.mu.Unlock()
+		Release(cmd)
+		return fmt.Errorf("start owned command: %w", err)
+	}
 	Prepare(cmd)
 	var preTags LineageTags
 	var preTracked bool
@@ -116,7 +165,7 @@ func start(ctx context.Context, cmd *exec.Cmd, options runOptions) error {
 	err := lease.resource.create(cmd, options)
 	var gate *startGate
 	if err == nil {
-		gate, err = prepareStartGatePlatform(cmd, preTracked)
+		gate = prepareStartGatePlatform(cmd, preTracked)
 	}
 	if err == nil {
 		err = cmd.Start()
@@ -305,8 +354,9 @@ func Wait(cmd *exec.Cmd) error {
 	if cmd == nil {
 		return os.ErrProcessDone
 	}
-	err := cmd.Wait()
-	MarkRootExited(cmd)
+	// Pin stdinCopy under the lease lock at Wait entry so a concurrent Release
+	// deleting the lease while Wait blocks in MarkRootExited's barrier never
+	// drops a completed stdin reader error.
 	var sc *deferredStdinCopy
 	if v, ok := launches.Load(cmd); ok {
 		lease := v.(*ownership)
@@ -314,6 +364,8 @@ func Wait(cmd *exec.Cmd) error {
 		sc = lease.stdinCopy
 		lease.mu.Unlock()
 	}
+	err := cmd.Wait()
+	MarkRootExited(cmd)
 	if sc != nil {
 		sc.closeWriter()
 		if stdinErr := sc.awaitErr(25 * time.Millisecond); err == nil && stdinErr != nil {
