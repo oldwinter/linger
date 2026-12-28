@@ -335,11 +335,43 @@ func isQuotedSignedValOpener(value string, quotePos int, quote rune) bool {
 		return false
 	}
 	nextR, _ := utf8.DecodeRuneInString(value[nextPos:])
-	if nextR == quote || unicode.IsSpace(nextR) || nextR < 0x20 || nextR == 0x7f {
+	return unicode.IsLetter(nextR) || unicode.IsDigit(nextR) || nextR == '_'
+}
+
+func signedParamHasDirectValue(
+	value string,
+	valStart int,
+	state *signedParamScanState,
+	seenQuoteOnLine [3]bool,
+) bool {
+	if valStart >= len(value) {
 		return false
 	}
-	switch nextR {
-	case ')', ']', '}', '>', ',', ';', '&':
+	if closeDelim, wrapped := signedParamWrapperClose(value[valStart]); wrapped {
+		openDelim := value[valStart]
+		if openDelim != closeDelim {
+			if !state.bracketClosersBuilt {
+				state.bracketClosers = buildSignedParamBracketClosers(value)
+				state.bracketClosersBuilt = true
+			}
+			if _, ok := state.bracketClosers[valStart]; ok {
+				return true
+			}
+		} else if seenQuoteOnLine[signedParamQuoteSlot(openDelim)] {
+			return true
+		}
+		if valStart+1 >= len(value) {
+			return false
+		}
+		r, _ := utf8.DecodeRuneInString(value[valStart+1:])
+		return !unicode.IsSpace(r) && r >= 0x20 && r != 0x7f && r != '&' && r != ';' && r != ','
+	}
+	r, _ := utf8.DecodeRuneInString(value[valStart:])
+	if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+		return false
+	}
+	switch r {
+	case '&', ';', ',', '\'', '"', '`', '(', ')', '[', ']', '{', '}', '<', '>':
 		return false
 	}
 	return true
@@ -496,11 +528,40 @@ func redactSignedParams(value string) string {
 	state := signedParamScanState{
 		signedValStarts: make(map[int]struct{}, len(validMatches)),
 	}
-	for i, m := range validMatches {
-		if i+1 < len(validMatches) && validMatches[i+1].keyStart == m.valStart {
-			continue
+	skipEmpty := make([]bool, len(validMatches))
+	hasDirectValue := make([]bool, len(validMatches))
+	hasTargetValue := make([]bool, len(validMatches))
+	cursor := len(value)
+	var seenQuoteOnLine [3]bool
+	for i := len(validMatches) - 1; i >= 0; i-- {
+		m := validMatches[i]
+		targetCursor := m.valStart + 1
+		if targetCursor > len(value) {
+			targetCursor = len(value)
 		}
-		if m.valStart < len(value) {
+		for cursor > targetCursor {
+			r, size := utf8.DecodeLastRuneInString(value[:cursor])
+			cursor -= size
+			if isLineBreakRune(r) {
+				seenQuoteOnLine = [3]bool{}
+				continue
+			}
+			if r == '"' || r == '\'' || r == '`' {
+				seenQuoteOnLine[signedParamQuoteSlot(byte(r))] = true
+			}
+		}
+		if i+1 < len(validMatches) && validMatches[i+1].keyStart == m.valStart {
+			nextHasTarget := (m.valStart > m.eqEnd && hasTargetValue[i+1]) ||
+				(m.valStart == m.eqEnd && !skipEmpty[i+1] && hasDirectValue[i+1])
+			if nextHasTarget {
+				skipEmpty[i] = true
+				hasTargetValue[i] = true
+				continue
+			}
+		}
+		hasDirectValue[i] = signedParamHasDirectValue(value, m.valStart, &state, seenQuoteOnLine)
+		hasTargetValue[i] = hasDirectValue[i]
+		if hasDirectValue[i] && m.valStart < len(value) {
 			if closeDelim, wrapped := signedParamWrapperClose(value[m.valStart]); wrapped && closeDelim == value[m.valStart] {
 				state.signedValStarts[m.valStart] = struct{}{}
 			}
@@ -513,10 +574,10 @@ func redactSignedParams(value string) string {
 		if m.keyStart < pos {
 			continue
 		}
-		if i+1 < len(validMatches) && validMatches[i+1].keyStart == m.valStart {
+		if skipEmpty[i] {
 			// Empty assignment immediately followed by another signed assignment
-			// (e.g. sig=\u2028token="fixture"): leave this key= intact so the next
-			// assignment redacts its full value cleanly.
+			// with a real value (e.g. sig=\u2028token="fixture"): leave this key=
+			// intact so the next assignment redacts its full value cleanly.
 			continue
 		}
 		valEnd := scanSignedParamValue(value, m.valStart, &state)

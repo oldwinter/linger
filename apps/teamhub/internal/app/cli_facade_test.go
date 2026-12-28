@@ -387,8 +387,36 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 			want: "sig=[REDACTED]",
 		},
 		{
+			in:   "sig=sig=",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig=sig=,ok",
+			want: "[REDACTED],ok",
+		},
+		{
+			in:   "sig=sig= sig=sig=,ok",
+			want: "[REDACTED] [REDACTED],ok",
+		},
+		{
+			in:   `sig=sig= token="fixture"`,
+			want: "[REDACTED] [REDACTED]",
+		},
+		{
 			in:   `sig="left fixture token="`,
 			want: "[REDACTED]",
+		},
+		{
+			in:   `sig="left fixture token=".`,
+			want: "[REDACTED].",
+		},
+		{
+			in:   "sig=\"left fixture token=\"\u2014NOT approved",
+			want: "[REDACTED]\u2014NOT approved",
+		},
+		{
+			in:   `sig="left fixture token=":`,
+			want: "[REDACTED]:",
 		},
 		{
 			in:   `sig="left fixture token=", ok`,
