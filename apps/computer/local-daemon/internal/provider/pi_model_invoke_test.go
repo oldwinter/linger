@@ -1434,24 +1434,80 @@ data: [DONE]
 		}
 	}
 
-	// Malformed native JSON schemas (including non-JSON surrounding whitespace)
-	// fail cleanly before serialization or spawn.
-	for _, rawBadSchema := range []string{`{"type":`, "\f{}", "{}\v", "\u00a0{}"} {
-		resBadSchema := invoker.Invoke(t.Context(), ModelInvokeRequest{
-			RuntimeType:        "pi",
-			Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
-			LocalEngine:        "omlx",
-			Mode:               ModelInvokeStructured,
-			ReasoningEffort:    "none",
-			Instructions:       "Return JSON.",
-			Input:              "Say ok.",
-			OutputSchema:       json.RawMessage(rawBadSchema),
-			PiNativeJSONSchema: true,
-			Timeout:            15 * time.Second,
-		})
-		if resBadSchema.Outcome != ModelInvokeFailed || resBadSchema.Reason != "Pi native output schema is invalid" {
-			t.Fatalf("malformed native schema %q invoke = %+v", rawBadSchema, resBadSchema)
+	// Malformed native JSON schemas (empty, whitespace-only, non-JSON
+	// surrounding whitespace, invalid UTF-8) fail cleanly before serialization
+	// or spawn on both local and BYOK models.
+	for _, targetModel := range []string{
+		"localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		"localmodels-byok/gpt-4o",
+	} {
+		for _, badSchema := range []json.RawMessage{
+			nil,
+			json.RawMessage(""),
+			json.RawMessage(" \r\n\t "),
+			json.RawMessage(`{"type":`),
+			json.RawMessage("\f{}"),
+			json.RawMessage("{}\v"),
+			json.RawMessage("\u00a0{}"),
+			json.RawMessage("{\"type\":\"object\",\"title\":\"\xff\"}"),
+		} {
+			resBadSchema := invoker.Invoke(t.Context(), ModelInvokeRequest{
+				RuntimeType:        "pi",
+				Model:              targetModel,
+				LocalEngine:        "omlx",
+				Mode:               ModelInvokeStructured,
+				ReasoningEffort:    "none",
+				Instructions:       "Return JSON.",
+				Input:              "Say ok.",
+				OutputSchema:       badSchema,
+				PiNativeJSONSchema: true,
+				Timeout:            15 * time.Second,
+			})
+			if resBadSchema.Outcome != ModelInvokeFailed || resBadSchema.Reason != "Pi native output schema is invalid" {
+				t.Fatalf("malformed native schema %q on %s invoke = %+v", string(badSchema), targetModel, resBadSchema)
+			}
 		}
+	}
+
+	// RFC 8259 whitespace-padded valid JSON object succeeds and emits response_format.
+	resPaddedSchema := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Return JSON.",
+		Input:              "Say ok.",
+		OutputSchema:       json.RawMessage(" \r\n\t {\"type\":\"object\"}\n "),
+		PiNativeJSONSchema: true,
+		Timeout:            15 * time.Second,
+	})
+	if resPaddedSchema.Outcome != ModelInvokeCompleted {
+		t.Fatalf("real Pi padded native schema invoke = %+v", resPaddedSchema)
+	}
+	reqPaddedSchema := <-capturedCh
+	rfPadded, _ := reqPaddedSchema.Body["response_format"].(map[string]any)
+	if rfPadded["type"] != "json_schema" {
+		t.Fatalf("real Pi padded native schema missing json_schema: %+v", reqPaddedSchema.Body)
+	}
+
+	// Plain-text calls remain valid even when capability flag PiNativeJSONSchema is set.
+	resTextWithCap := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeText,
+		ReasoningEffort:    "none",
+		Input:              "Plain text turn.",
+		PiNativeJSONSchema: true,
+		Timeout:            15 * time.Second,
+	})
+	if resTextWithCap.Outcome != ModelInvokeCompleted {
+		t.Fatalf("real Pi text call with PiNativeJSONSchema capability = %+v", resTextWithCap)
+	}
+	reqTextWithCap := <-capturedCh
+	if _, hasRF := reqTextWithCap.Body["response_format"]; hasRF {
+		t.Fatalf("real Pi text call unexpectedly sent response_format: %+v", reqTextWithCap.Body)
 	}
 
 	for _, cloudModel := range []string{

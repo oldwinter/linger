@@ -81,6 +81,9 @@ func invokePiModel(
 	}
 	if request.Mode == ModelInvokeStructured {
 		if request.PiNativeJSONSchema {
+			if err := native.ValidatePiNativeOutputSchema(request.OutputSchema); err != nil {
+				return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Pi native output schema is invalid"}
+			}
 			reqOpts.Schema = request.OutputSchema
 		} else {
 			prompt = structuredModelInvokeInput(request)

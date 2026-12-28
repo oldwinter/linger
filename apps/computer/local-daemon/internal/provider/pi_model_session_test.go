@@ -832,10 +832,24 @@ data: [DONE]
 		}
 	}
 
-	// Malformed native JSON schemas (including non-JSON surrounding whitespace)
-	// fail cleanly before resident startup.
-	for _, rawBadSchema := range []string{`{"type":`, "\f{}", "{}\v", "\u00a0{}"} {
-		resBadSchema := invoker.Invoke(t.Context(), ModelInvokeRequest{
+	// Malformed native JSON schemas (empty, whitespace-only, non-JSON
+	// surrounding whitespace, invalid UTF-8) fail cleanly directly inside the
+	// resident session wrapper without falling back to one-shot or spawning Pi.
+	installedPi, okPi, errPi := invoker.Lookup(t.Context(), "pi")
+	if errPi != nil || !okPi {
+		t.Fatalf("Lookup(pi) = %v, %v", okPi, errPi)
+	}
+	for _, badSchema := range []json.RawMessage{
+		nil,
+		json.RawMessage(""),
+		json.RawMessage(" \r\n\t "),
+		json.RawMessage(`{"type":`),
+		json.RawMessage("\f{}"),
+		json.RawMessage("{}\v"),
+		json.RawMessage("\u00a0{}"),
+		json.RawMessage("{\"type\":\"object\",\"title\":\"\xff\"}"),
+	} {
+		badReq := ModelInvokeRequest{
 			RuntimeType:        "pi",
 			Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
 			LocalEngine:        "omlx",
@@ -843,15 +857,68 @@ data: [DONE]
 			ReasoningEffort:    "none",
 			Instructions:       "Short voice assistant.",
 			Input:              "bad schema turn",
-			OutputSchema:       json.RawMessage(rawBadSchema),
+			OutputSchema:       badSchema,
 			PiNativeJSONSchema: true,
 			SessionKey:         "voice-live:real-pi-bad-schema",
 			StreamDeltas:       true,
 			Timeout:            15 * time.Second,
-		})
-		if resBadSchema.Outcome != ModelInvokeFailed || resBadSchema.Reason != "Pi native output schema is invalid" {
-			t.Fatalf("real Pi resident malformed native schema %q = %+v", rawBadSchema, resBadSchema)
 		}
+		resDirect, handled := invoker.piSessionInvoke(t.Context(), badReq, installedPi)
+		if !handled || resDirect.Outcome != ModelInvokeFailed || resDirect.Reason != "Pi native output schema is invalid" {
+			t.Fatalf("piSessionInvoke(%q) = %+v, handled=%v; want handled failed invalid schema", string(badSchema), resDirect, handled)
+		}
+		resBadSchema := invoker.Invoke(t.Context(), badReq)
+		if resBadSchema.Outcome != ModelInvokeFailed || resBadSchema.Reason != "Pi native output schema is invalid" {
+			t.Fatalf("real Pi resident malformed native schema %q = %+v", string(badSchema), resBadSchema)
+		}
+	}
+
+	// RFC 8259 whitespace-padded valid JSON object succeeds in resident mode
+	// and sends response_format json_schema.
+	resPadded := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Short voice assistant.",
+		Input:              "padded schema turn",
+		OutputSchema:       json.RawMessage(" \r\n\t {\"type\":\"object\"}\n "),
+		PiNativeJSONSchema: true,
+		SessionKey:         "voice-live:real-pi-padded-schema",
+		StreamDeltas:       true,
+		Timeout:            15 * time.Second,
+	})
+	if resPadded.Outcome != ModelInvokeCompleted || !resPadded.StatefulSession {
+		t.Fatalf("real Pi resident padded schema = %+v", resPadded)
+	}
+	reqPadded := <-capturedCh
+	rfPadded, _ := reqPadded.Body["response_format"].(map[string]any)
+	if rfPadded["type"] != "json_schema" {
+		t.Fatalf("real Pi resident padded schema missing json_schema: %+v", reqPadded.Body)
+	}
+
+	// Plain-text resident call succeeds even when PiNativeJSONSchema capability
+	// flag is set alongside nil OutputSchema (matching daemon/model_invoke.go).
+	resTextResident := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeText,
+		ReasoningEffort:    "none",
+		Instructions:       "Short voice assistant.",
+		Input:              "plain text resident turn",
+		PiNativeJSONSchema: true,
+		SessionKey:         "voice-live:real-pi-text-cap",
+		StreamDeltas:       true,
+		Timeout:            15 * time.Second,
+	})
+	if resTextResident.Outcome != ModelInvokeCompleted || !resTextResident.StatefulSession {
+		t.Fatalf("real Pi resident text with PiNativeJSONSchema capability = %+v", resTextResident)
+	}
+	reqTextResident := <-capturedCh
+	if _, hasRF := reqTextResident.Body["response_format"]; hasRF {
+		t.Fatalf("real Pi resident text unexpectedly sent response_format: %+v", reqTextResident.Body)
 	}
 
 	resCloud := invoker.Invoke(t.Context(), ModelInvokeRequest{

@@ -163,7 +163,7 @@ func piModelCallRequestOptions(runtime PiModelRuntime, call PiModelCall) PiReque
 		MaxTokens:             call.MaxTokens,
 		DisableThinking:       call.PiDisableThinking,
 	}
-	if call.PiNativeJSONSchema && hasPiNativeOutputSchema(call.OutputSchema) {
+	if call.PiNativeJSONSchema {
 		reqOpts.Schema = call.OutputSchema
 	}
 	return ApplyLocalOMLXRequestOptions(reqOpts, runtime.Model, runtime.LocalEngine, call.Effort)
@@ -172,12 +172,10 @@ func piModelCallRequestOptions(runtime PiModelRuntime, call PiModelCall) PiReque
 func piModelSessionSignature(runtime PiModelRuntime, call PiModelCall) string {
 	digest := sha256.New()
 	modePart := "text"
-	if hasPiNativeOutputSchema(call.OutputSchema) {
-		if call.PiNativeJSONSchema {
-			modePart = "structured-native"
-		} else {
-			modePart = "structured"
-		}
+	if call.PiNativeJSONSchema {
+		modePart = "structured-native"
+	} else if hasPiNativeOutputSchema(call.OutputSchema) {
+		modePart = "structured"
 	}
 	envPart := strings.Join(piShapeEnv(childEnvironment(runtime.Environment)), "\x00")
 	reqOpts := piModelCallRequestOptions(runtime, call)
@@ -243,6 +241,11 @@ func (s *PiModelSessions) Run(
 	runtime PiModelRuntime,
 	call PiModelCall,
 ) (PiModelAnswer, error) {
+	if call.PiNativeJSONSchema {
+		if err := ValidatePiNativeOutputSchema(call.OutputSchema); err != nil {
+			return PiModelAnswer{}, err
+		}
+	}
 	sig := piModelSessionSignature(runtime, call)
 	cfg := s.poolConfig()
 	reused := true
@@ -311,7 +314,7 @@ func startPiModelSession(
 		return nil, ErrPiModelAuthenticationRequired
 	}
 	if call.PiNativeJSONSchema {
-		if _, err := validatePiNativeOutputSchema(call.OutputSchema); err != nil {
+		if err := ValidatePiNativeOutputSchema(call.OutputSchema); err != nil {
 			return nil, err
 		}
 	}

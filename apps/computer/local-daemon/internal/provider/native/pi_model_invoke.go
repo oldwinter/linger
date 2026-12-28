@@ -10,6 +10,7 @@ import (
 	"maps"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
@@ -112,7 +113,7 @@ type PiRequestOptions struct {
 // NeedsExtension reports whether any request override requires loading the
 // before_provider_request Pi extension.
 func (o PiRequestOptions) NeedsExtension() bool {
-	return hasPiNativeOutputSchema(o.Schema) ||
+	return o.Schema != nil ||
 		len(o.Messages) > 0 ||
 		o.ReasoningBudgetTokens > 0 ||
 		o.Temperature != nil ||
@@ -130,14 +131,17 @@ func (o PiRequestOptions) NeedsExtension() bool {
 // before_provider_request extension into scratchDir and returns the extension
 // path to pass to `pi --extension`.
 func WritePiStructuredOutputExtension(scratchDir string, schema json.RawMessage, reasoningBudget int) (string, error) {
+	if err := ValidatePiNativeOutputSchema(schema); err != nil {
+		return "", err
+	}
 	return WritePiRequestOptionsExtension(scratchDir, PiRequestOptions{
 		Schema:                schema,
 		ReasoningBudgetTokens: reasoningBudget,
 	})
 }
 
-// ErrPiInvalidOutputSchema reports that a caller supplied a non-empty native
-// JSON output schema that is not a valid JSON object.
+// ErrPiInvalidOutputSchema reports that a caller supplied an empty, invalid
+// UTF-8, or malformed native JSON output schema that is not a valid JSON object.
 var ErrPiInvalidOutputSchema = errors.New("Pi native output schema is invalid JSON")
 
 func isJSONWhitespaceByte(b byte) bool {
@@ -160,17 +164,28 @@ func hasPiNativeOutputSchema(raw json.RawMessage) bool {
 	return len(trimJSONWhitespace(raw)) > 0
 }
 
-// validatePiNativeOutputSchema validates the exact raw bytes that will be
-// marshaled as PiRequestOptions.Schema. Empty or RFC 8259 whitespace-only
-// input normalizes to nil; any non-empty input must be a single valid JSON
-// object with no invalid surrounding whitespace or trailing tokens.
-func validatePiNativeOutputSchema(raw json.RawMessage) (json.RawMessage, error) {
+// ValidatePiNativeOutputSchema validates an explicitly required native JSON
+// output schema. The exact raw bytes must be valid UTF-8 encoding a single
+// valid RFC 8259 JSON object (optional RFC 8259 whitespace around it only),
+// never empty or whitespace-only.
+func ValidatePiNativeOutputSchema(raw json.RawMessage) error {
 	trimmed := trimJSONWhitespace(raw)
-	if len(trimmed) == 0 {
+	if len(trimmed) == 0 || !utf8.Valid(raw) || !json.Valid(raw) || trimmed[0] != '{' {
+		return ErrPiInvalidOutputSchema
+	}
+	return nil
+}
+
+// validateOptionalPiNativeOutputSchema validates PiRequestOptions.Schema when
+// populated. Nil keeps schema omitted for plain-text calls; any explicitly
+// supplied non-nil value (including empty or whitespace-only bytes) must be a
+// valid UTF-8 JSON object.
+func validateOptionalPiNativeOutputSchema(raw json.RawMessage) (json.RawMessage, error) {
+	if raw == nil {
 		return nil, nil
 	}
-	if !json.Valid(raw) || trimmed[0] != '{' {
-		return nil, ErrPiInvalidOutputSchema
+	if err := ValidatePiNativeOutputSchema(raw); err != nil {
+		return nil, err
 	}
 	return raw, nil
 }
@@ -180,7 +195,7 @@ func validatePiNativeOutputSchema(raw json.RawMessage) (json.RawMessage, error) 
 // enable_thinking=false disable) and the embedded before_provider_request
 // extension into scratchDir.
 func WritePiRequestOptionsExtension(scratchDir string, opts PiRequestOptions) (string, error) {
-	schema, err := validatePiNativeOutputSchema(opts.Schema)
+	schema, err := validateOptionalPiNativeOutputSchema(opts.Schema)
 	if err != nil {
 		return "", err
 	}
@@ -206,6 +221,9 @@ func WritePiRequestOptionsExtension(scratchDir string, opts PiRequestOptions) (s
 // An explicit message list excludes Pi's runtime metadata (including its
 // working directory) from requests that produce public text.
 func writePiStructuredOutputExtension(scratchDir string, schema json.RawMessage, messages []map[string]string, reasoningBudget int) (string, error) {
+	if err := ValidatePiNativeOutputSchema(schema); err != nil {
+		return "", err
+	}
 	return WritePiRequestOptionsExtension(scratchDir, PiRequestOptions{
 		Schema:                schema,
 		Messages:              messages,

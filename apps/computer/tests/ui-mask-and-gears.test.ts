@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
@@ -3207,3 +3208,562 @@ it("strips spoofed or malformed baseline-invalidation directives before applying
     },
   ]);
 });
+
+it("binds overlapping 96-budget owners, Pi retry policies (409/x-should-retry/exhausted), and HTTP 103 Early Hints in real Pi 1.5.2", async () => {
+  const { THINKING_GEAR_REACTION_TOKENS, registerThinkingBudgetGears } =
+    await loadPiMcp();
+  const piAgentDir = realpathSync(
+    path.resolve(
+      process.cwd(),
+      "apps/computer/node_modules/@earendil-works/pi-coding-agent",
+    ),
+  );
+  const { stream } = (await import(
+    pathToFileURL(
+      path.resolve(piAgentDir, "../pi-ai/dist/api/openai-completions.js"),
+    ).href
+  )) as {
+    stream: (
+      model: Record<string, unknown>,
+      context: Record<string, unknown>,
+      options: Record<string, unknown>,
+    ) => { result: () => Promise<Record<string, unknown>> };
+  };
+
+  interface GearHandle {
+    h: Record<string, Handler>;
+    model: Record<string, unknown>;
+    next: () => unknown;
+  }
+  const makeGear = (model: Record<string, unknown>): GearHandle => {
+    const h: Record<string, Handler> = {};
+    expect(
+      registerThinkingBudgetGears(
+        {
+          on(name: string, fn: Handler) {
+            h[name] = fn;
+          },
+        },
+        {
+          enabled: true,
+          budget: {
+            field: "reasoning_budget",
+            model: `${String(model.provider)}/${String(model.id)}`,
+          },
+        },
+      ),
+    ).toBe(true);
+    const clean = () =>
+      h.tool_result?.({
+        toolName: "mcp__computer__ui_exec",
+        content: [{ type: "text", text: "ok" }],
+      });
+    clean();
+    return {
+      h,
+      model,
+      next() {
+        h.agent_end?.({});
+        h.agent_start?.({});
+        clean();
+        const out = h.before_provider_request?.(
+          { payload: { max_tokens: 4096 } },
+          { model },
+        ) as Record<string, unknown> | undefined;
+        h.session_shutdown?.({});
+        return out?.reasoning_budget ?? null;
+      },
+    };
+  };
+
+  // 1. Shared-96 ownership matrix (distinct providers, same-provider instances,
+  // explicit 96, sibling, separate paths, explicit 256), Pi 1.5.2 retry policy
+  // (500, 409, 408, 429, 403+x-should-retry:true, 500+x-should-retry:false,
+  // exhausted 500, socket destroy), and interim HTTP 103 Early Hints (103->422,
+  // 103->400, 103->200).
+  const modes = [
+    "explicit96",
+    "providers",
+    "sibling",
+    "retry",
+    "exhausted",
+    "exhausted-no-retry-header",
+    "net",
+    "separate-paths",
+    "explicit256",
+    "same-provider-instances",
+    "409",
+    "408",
+    "429",
+    "403-retry",
+    "103-422",
+    "103-400",
+    "103-200",
+  ] as const;
+
+  for (const mode of modes) {
+    for (const rejected of ["A", "B"] as const) {
+      const retryCode = (
+        {
+          retry: 500,
+          "409": 409,
+          "408": 408,
+          "429": 429,
+          "403-retry": 403,
+        } as Record<string, number | undefined>
+      )[mode];
+      const is103 = mode.startsWith("103-");
+      const single = Boolean(retryCode) || is103;
+      const isExhausted =
+        mode === "exhausted" ||
+        mode === "exhausted-no-retry-header" ||
+        mode === "net";
+      if ((single && rejected === "B") || (isExhausted && rejected === "A")) {
+        continue;
+      }
+      let resolveSeen!: () => void;
+      const seen = new Promise<void>((resolve) => {
+        resolveSeen = resolve;
+      });
+      let resolveRelease!: () => void;
+      const release = new Promise<void>((resolve) => {
+        resolveRelease = resolve;
+      });
+      let wireCount = 0;
+      const server = createServer((req, res) => {
+        void (async () => {
+          let raw = "";
+          for await (const bytes of req) {
+            raw += String(bytes);
+          }
+          const parsed = JSON.parse(raw) as {
+            messages: Array<{ content: string }>;
+          };
+          const who = parsed.messages.at(-1)?.content ?? "";
+          const firstAttempt = wireCount === 0;
+          wireCount += 1;
+          let code: number;
+          if (who === "A" && mode === "net") {
+            code = 0;
+          } else if (
+            who === "A" &&
+            (mode === "exhausted" ||
+              mode === "exhausted-no-retry-header" ||
+              (retryCode && firstAttempt))
+          ) {
+            code = retryCode ?? 500;
+          } else if (is103) {
+            code = Number(mode.slice(4));
+          } else {
+            code = who === rejected ? 422 : 200;
+          }
+          if (who === "A") {
+            resolveSeen();
+            await release;
+          }
+          if (code === 0) {
+            req.socket.destroy();
+            return;
+          }
+          if (is103) {
+            res.writeEarlyHints({
+              link: "</style.css>; rel=preload; as=style",
+            });
+          }
+          if (code === 403) {
+            res.setHeader("x-should-retry", "true");
+          }
+          if (who === "A" && mode === "exhausted-no-retry-header") {
+            res.setHeader("x-should-retry", "false");
+          }
+          if (code !== 200) {
+            res.setHeader("retry-after-ms", "1");
+            res.writeHead(code, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({ error: { message: "fixture", status: code } }),
+            );
+          } else {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end(
+              'data: {"id":"ok","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+            );
+          }
+        })();
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      try {
+        const addr = server.address() as AddressInfo;
+        const a = makeGear({
+          provider: "localmodels-lib-a",
+          id: "qwen",
+          api: "openai-completions",
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 65536,
+          maxTokens: 8192,
+        });
+        const explicit =
+          single ||
+          mode === "explicit96" ||
+          mode === "explicit256" ||
+          isExhausted ||
+          mode === "retry";
+        const b = explicit
+          ? a
+          : makeGear({
+              ...a.model,
+              provider:
+                mode === "same-provider-instances"
+                  ? a.model.provider
+                  : "localmodels-lib-b",
+              id: mode === "sibling" ? "other" : "qwen",
+              baseUrl:
+                mode === "separate-paths"
+                  ? `${String(a.model.baseUrl)}b`
+                  : a.model.baseUrl,
+            });
+        const runCall = async (target: GearHandle, who: "A" | "B") => {
+          const msg = await stream(
+            target.model,
+            {
+              messages: [{ role: "user", content: who, timestamp: Date.now() }],
+            },
+            {
+              apiKey: "fixture",
+              maxTokens: 4096,
+              reasoningEffort: "high",
+              maxRetries:
+                retryCode || mode === "exhausted-no-retry-header" ? 1 : 0,
+              maxRetryDelayMs: 5,
+              onPayload: (payload: Record<string, unknown>) => {
+                if (who === "B" && explicit) {
+                  payload.reasoning_budget =
+                    mode === "explicit256"
+                      ? 256
+                      : THINKING_GEAR_REACTION_TOKENS;
+                }
+                return (
+                  target.h.before_provider_request?.(
+                    { payload },
+                    { model: target.model },
+                  ) ?? payload
+                );
+              },
+              onResponse: (r: unknown) =>
+                target.h.after_provider_response?.(r, { model: target.model }),
+            },
+          ).result();
+          target.h.message_start?.({ message: msg }, { model: target.model });
+          target.h.message_end?.({ message: msg }, { model: target.model });
+        };
+        const callA = runCall(a, "A");
+        await Promise.race([
+          seen,
+          callA.then(() => {
+            throw new Error(`missing request A for ${mode}/${rejected}`);
+          }),
+        ]);
+        if (single || isExhausted) {
+          resolveRelease();
+          await callA;
+        }
+        if (!single) {
+          await runCall(b, "B");
+        }
+        resolveRelease();
+        await callA;
+
+        const next = [a.next(), ...(explicit ? [] : [b.next()])];
+        const expectADisabled =
+          mode === "103-200"
+            ? false
+            : is103 || (rejected === "A" && !isExhausted);
+        const expected = [
+          expectADisabled ? null : THINKING_GEAR_REACTION_TOKENS,
+          ...(explicit
+            ? []
+            : [rejected === "B" ? null : THINKING_GEAR_REACTION_TOKENS]),
+        ];
+        expect(next, `${mode}/${rejected}`).toEqual(expected);
+      } finally {
+        resolveRelease();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  }
+  // 2. Byte-for-byte identical wire bodies (same user prompt, same model, same
+  // 96) stay isolated across explicit96, distinct providers, same-provider
+  // instances, and exhausted 500.
+  for (const mode of [
+    "explicit96",
+    "providers",
+    "same-provider-instances",
+    "exhausted",
+  ] as const) {
+    for (const rejected of ["A", "B"] as const) {
+      if (mode === "exhausted" && rejected === "A") continue;
+      let reqIndex = 0;
+      let resolveSeen!: () => void;
+      const seen = new Promise<void>((resolve) => {
+        resolveSeen = resolve;
+      });
+      let resolveRelease!: () => void;
+      const release = new Promise<void>((resolve) => {
+        resolveRelease = resolve;
+      });
+      const server = createServer((req, res) => {
+        void (async () => {
+          for await (const chunk of req) {
+            void chunk;
+          }
+          reqIndex += 1;
+          const who = reqIndex === 1 ? "A" : "B";
+          if (who === "A") {
+            resolveSeen();
+            await release;
+          }
+          const code =
+            who === "A" && mode === "exhausted"
+              ? 500
+              : who === rejected
+                ? 422
+                : 200;
+          if (code !== 200) {
+            res.writeHead(code, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({ error: { message: "fixture", status: code } }),
+            );
+          } else {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end(
+              'data: {"id":"ok","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+            );
+          }
+        })();
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      try {
+        const addr = server.address() as AddressInfo;
+        const a = makeGear({
+          provider: "localmodels-lib-a",
+          id: "qwen",
+          api: "openai-completions",
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 65536,
+          maxTokens: 8192,
+        });
+        const explicit = mode === "explicit96" || mode === "exhausted";
+        const b = explicit
+          ? a
+          : makeGear({
+              ...a.model,
+              provider:
+                mode === "same-provider-instances"
+                  ? a.model.provider
+                  : "localmodels-lib-b",
+            });
+        const runIdentical = async (target: GearHandle, who: "A" | "B") => {
+          const msg = await stream(
+            target.model,
+            {
+              messages: [{ role: "user", content: "same", timestamp: 12345 }],
+            },
+            {
+              apiKey: "fixture",
+              maxTokens: 4096,
+              reasoningEffort: "high",
+              maxRetries: 0,
+              onPayload: (payload: Record<string, unknown>) => {
+                if (who === "B" && explicit) {
+                  payload.reasoning_budget = THINKING_GEAR_REACTION_TOKENS;
+                }
+                return (
+                  target.h.before_provider_request?.(
+                    { payload },
+                    { model: target.model },
+                  ) ?? payload
+                );
+              },
+              onResponse: (r: unknown) =>
+                target.h.after_provider_response?.(r, { model: target.model }),
+            },
+          ).result();
+          target.h.message_start?.({ message: msg }, { model: target.model });
+          target.h.message_end?.({ message: msg }, { model: target.model });
+        };
+        const callA = runIdentical(a, "A");
+        await seen;
+        if (mode === "exhausted") {
+          resolveRelease();
+          await callA;
+        }
+        await runIdentical(b, "B");
+        resolveRelease();
+        await callA;
+        const next = [a.next(), ...(explicit ? [] : [b.next()])];
+        const expected = [
+          rejected === "A" && mode !== "exhausted"
+            ? null
+            : THINKING_GEAR_REACTION_TOKENS,
+          ...(explicit
+            ? []
+            : [rejected === "B" ? null : THINKING_GEAR_REACTION_TOKENS]),
+        ];
+        expect(next, `identical/${mode}/${rejected}`).toEqual(expected);
+      } finally {
+        resolveRelease();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  }
+
+  // 3. A 409 retry sleeping in backoff on the same gear instance is not
+  // canceled by an intervening explicit-96 422 and still disables on its own
+  // final 422 attempt.
+  {
+    let aAttempts = 0;
+    let resolveFirstAttempt!: () => void;
+    const firstAttemptDone = new Promise<void>((resolve) => {
+      resolveFirstAttempt = resolve;
+    });
+    const server = createServer((req, res) => {
+      void (async () => {
+        let raw = "";
+        for await (const chunk of req) {
+          raw += String(chunk);
+        }
+        const parsed = JSON.parse(raw) as {
+          messages: Array<{ content: string }>;
+        };
+        const who = parsed.messages.at(-1)?.content ?? "";
+        if (who === "A") {
+          aAttempts += 1;
+          if (aAttempts === 1) {
+            res.writeHead(409, {
+              "content-type": "application/json",
+              "retry-after-ms": "40",
+            });
+            res.end(JSON.stringify({ error: { message: "conflict" } }));
+            resolveFirstAttempt();
+            return;
+          }
+        }
+        res.writeHead(422, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({ error: { message: "rejected", status: 422 } }),
+        );
+      })();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    try {
+      const addr = server.address() as AddressInfo;
+      const g = makeGear({
+        provider: "localmodels-lib-a",
+        id: "qwen",
+        api: "openai-completions",
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 65536,
+        maxTokens: 8192,
+      });
+      const runOne = async (who: "A" | "B", explicit: boolean) => {
+        const msg = await stream(
+          g.model,
+          { messages: [{ role: "user", content: who, timestamp: Date.now() }] },
+          {
+            apiKey: "fixture",
+            maxTokens: 4096,
+            reasoningEffort: "high",
+            maxRetries: explicit ? 0 : 1,
+            maxRetryDelayMs: 200,
+            onPayload: (payload: Record<string, unknown>) => {
+              if (explicit) {
+                payload.reasoning_budget = THINKING_GEAR_REACTION_TOKENS;
+              }
+              return (
+                g.h.before_provider_request?.(
+                  { payload },
+                  { model: g.model },
+                ) ?? payload
+              );
+            },
+          },
+        ).result();
+        g.h.message_start?.({ message: msg }, { model: g.model });
+        g.h.message_end?.({ message: msg }, { model: g.model });
+      };
+      const callA = runOne("A", false);
+      await firstAttemptDone;
+      await runOne("B", true);
+      await callA;
+      expect(aAttempts).toBe(2);
+      expect(g.next()).toBeNull();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+  // 4. Verify in a clean Node process with --expose-gc that all six undici
+  // diagnostic channels return to zero subscribers after explicit shutdown and
+  // after garbage collection of abandoned registrations.
+  const thinkGearsUrl = pathToFileURL(
+    path.resolve(process.cwd(), "apps/computer/tools/pi-think-gears.mjs"),
+  ).href;
+  const gcScript = `
+    import assert from "node:assert/strict";
+    import dc from "node:diagnostics_channel";
+    import { registerThinkingBudgetGears } from ${JSON.stringify(thinkGearsUrl)};
+    const channels = [
+      "undici:request:create",
+      "undici:request:bodyChunkSent",
+      "undici:request:bodySent",
+      "undici:request:headers",
+      "undici:request:trailers",
+      "undici:request:error",
+    ];
+    const bindManagedOption = (budget) => () => budget;
+    const assertZero = (label) => {
+      for (const name of channels) {
+        assert.equal(dc.hasSubscribers(name), false, label + ":" + name);
+      }
+    };
+    for (let i = 0; i < 25; i += 1) {
+      const h = {};
+      const model = { provider: "localmodels-lib-a", id: "qwen", baseUrl: "http://127.0.0.1:" + (31000 + i) + "/v1", reasoning: true };
+      registerThinkingBudgetGears({ on: (k, f) => (h[k] = f) }, { enabled: true, budget: { field: "reasoning_budget", model: "localmodels-lib-a/qwen" } }, { bindManagedOption });
+      h.tool_result({ toolName: "mcp__computer__ui_exec", content: [{ type: "text", text: "ok" }] });
+      h.before_provider_request({ payload: { model: "qwen", max_tokens: 4096 } }, { model });
+      h.session_shutdown();
+    }
+    assertZero("after-shutdown");
+    for (let i = 0; i < 25; i += 1) {
+      const h = {};
+      const model = { provider: "localmodels-lib-a", id: "qwen", baseUrl: "http://127.0.0.1:" + (41000 + i) + "/v1", reasoning: true };
+      registerThinkingBudgetGears({ on: (k, f) => (h[k] = f) }, { enabled: true, budget: { field: "reasoning_budget", model: "localmodels-lib-a/qwen" } }, { bindManagedOption });
+      h.tool_result({ toolName: "mcp__computer__ui_exec", content: [{ type: "text", text: "ok" }] });
+      h.before_provider_request({ payload: { model: "qwen", max_tokens: 4096 } }, { model });
+    }
+    for (let i = 0; i < 10; i += 1) {
+      globalThis.gc();
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assertZero("after-gc");
+  `;
+  execFileSync(
+    process.execPath,
+    ["--expose-gc", "--input-type=module", "-e", gcScript],
+    { stdio: "pipe", timeout: 15_000 },
+  );
+}, 60_000);

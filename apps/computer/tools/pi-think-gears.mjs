@@ -1,6 +1,7 @@
 // Adaptive thinking-budget gears for local inference backends during active UI
 // loops (staged alongside extensions/pi-mcp.mjs).
 
+import { createHash } from "node:crypto";
 import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import {
   estimateContentCharsAndImages,
@@ -23,6 +24,8 @@ const REASONING_BUDGET_FIELDS = [
 
 const MAX_IDENTIFIED_PENDING = 256;
 const MAX_ANON_PENDING = 512;
+const MAX_TRANSPORT_DECISIONS = 256;
+const MAX_SETTLED_TRANSPORT_DECISIONS = 64;
 
 const WIRE_SCALAR_KEYS = new Set([
   "model",
@@ -53,8 +56,83 @@ function isRejectedBudgetStatus(status) {
   return status === 400 || status === 422;
 }
 
-function isRetryableTransportStatus(status) {
-  return status === 408 || status === 429 || status >= 500;
+function isInterimHttpStatus(status) {
+  return typeof status !== "number" || status < 200;
+}
+
+function decodeHeaderAtom(raw, encoding) {
+  if (typeof raw === "string") return raw;
+  if (Buffer.isBuffer(raw)) return raw.toString(encoding);
+  if (ArrayBuffer.isView(raw)) {
+    return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString(
+      encoding,
+    );
+  }
+  return String(raw ?? "");
+}
+
+function readRawResponseHeader(rawHeaders, targetLower) {
+  if (!rawHeaders) return "";
+  if (Array.isArray(rawHeaders)) {
+    const values = [];
+    for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+      if (
+        decodeHeaderAtom(rawHeaders[i], "latin1").toLowerCase() === targetLower
+      ) {
+        values.push(decodeHeaderAtom(rawHeaders[i + 1], "utf8").trim());
+      }
+    }
+    return values.join(", ");
+  }
+  if (typeof rawHeaders.get === "function") {
+    return String(rawHeaders.get(targetLower) ?? "").trim();
+  }
+  if (typeof rawHeaders === "object") {
+    for (const [key, val] of Object.entries(rawHeaders)) {
+      if (key.toLowerCase() === targetLower && typeof val === "string") {
+        return val.trim();
+      }
+    }
+  }
+  return "";
+}
+
+// Mirrors Pi 1.5.2 provider-retry.js isRetryableProviderError semantics.
+function isRetryableTransportResponse(statusCode, shouldRetryHeader) {
+  if (statusCode === undefined) return true;
+  if (typeof statusCode !== "number" || statusCode < 400) return false;
+  if (shouldRetryHeader === "true") return true;
+  if (shouldRetryHeader === "false") return false;
+  return (
+    statusCode === 408 ||
+    statusCode === 409 ||
+    statusCode === 429 ||
+    statusCode >= 500
+  );
+}
+
+function hashJsonPayload(obj) {
+  let serialized;
+  try {
+    serialized = JSON.stringify(obj);
+  } catch {
+    return null;
+  }
+  if (typeof serialized !== "string") return null;
+  const bytes = Buffer.from(serialized, "utf8");
+  return {
+    hash: createHash("sha256").update(bytes).digest("hex"),
+    byteLen: bytes.byteLength,
+  };
+}
+
+function pickEarliest(items, compare) {
+  if (items.length === 0) return null;
+  let best = items[0];
+  for (let i = 1; i < items.length; i += 1) {
+    if (compare(items[i], best) < 0) best = items[i];
+  }
+  return best;
 }
 
 function isDisabledThinkingToken(value) {
@@ -347,6 +425,8 @@ function createTopLevelJsonScanner(budgetFields) {
       if (typeof chunk === "string") feed(chunk);
       else if (ArrayBuffer.isView(chunk)) {
         feed(decoder.decode(chunk, { stream: true }));
+      } else if (chunk instanceof ArrayBuffer) {
+        feed(decoder.decode(new Uint8Array(chunk), { stream: true }));
       }
     },
     finish() {
@@ -378,11 +458,14 @@ function isInjectedWirePayload(fields, target) {
 
 // Process-wide undici diagnostics hub keyed by normalized HTTP origin. Uses
 // WeakRef + FinalizationRegistry so abandoned harnesses leak zero listeners or
-// memory while active sessions share one O(1)-dispatched subscription set.
+// memory while active sessions share one O(1)-dispatched subscription set and
+// bind each HTTP attempt (and its retry chain) exclusively to its owner decision.
 const sharedUndiciTrackersByOrigin = new Map();
 const sharedUndiciTrackedRequests = new WeakMap();
 let sharedUndiciInFlightCount = 0;
 let sharedUndiciUnsubscribers = [];
+let sharedDecisionSeq = 0;
+let sharedSerializeSeq = 0;
 
 function maybeUnsubscribeSharedUndici() {
   if (
@@ -403,6 +486,135 @@ const sharedUndiciRegistry =
         maybeUnsubscribeSharedUndici();
       })
     : null;
+
+function bindUndiciState(state) {
+  if (state.decision || state.byteLen === 0) return state.decision;
+  const refs = sharedUndiciTrackersByOrigin.get(state.origin);
+  if (!refs || refs.size === 0) return null;
+
+  const eligible = [];
+  for (const ref of [...refs]) {
+    const tracker = ref.deref();
+    if (!tracker) {
+      refs.delete(ref);
+      continue;
+    }
+    tracker.collectEligibleDecisions(state.origin, state.normPath, eligible);
+  }
+  if (refs.size === 0) sharedUndiciTrackersByOrigin.delete(state.origin);
+  if (eligible.length === 0) return null;
+
+  const exactHashMatches = (d) =>
+    (Boolean(d.expectedWireHash) &&
+      d.expectedWireHash === state.wireHash &&
+      (d.expectedWireLen < 0 || d.expectedWireLen === state.byteLen)) ||
+    (Boolean(d.observedWireHash) &&
+      d.observedWireHash === state.wireHash &&
+      (d.observedWireLen < 0 || d.observedWireLen === state.byteLen));
+
+  // Tier 1: Exact wire body digest + freshly serialized via toJSON (initial or retry).
+  let chosen = pickEarliest(
+    eligible.filter(
+      (d) =>
+        d.serializedForNextAttempt &&
+        exactHashMatches(d) &&
+        (d.inFlightAttempts === 0 || d.awaitingRetry),
+    ),
+    (a, b) => a.serializeSeq - b.serializeSeq || a.seq - b.seq,
+  );
+
+  // Tier 2: Exact wire body digest + undispatched initial attempt (covers explicit
+  // caller-supplied 96 and cloned payloads where toJSON did not fire).
+  if (!chosen) {
+    chosen = pickEarliest(
+      eligible.filter(
+        (d) => !d.dispatched && d.inFlightAttempts === 0 && exactHashMatches(d),
+      ),
+      (a, b) => a.seq - b.seq,
+    );
+  }
+
+  // Tier 3: Exact wire body digest + awaiting retry (covers retries whose
+  // serialized string was reused or cloned without invoking toJSON).
+  if (!chosen) {
+    chosen = pickEarliest(
+      eligible.filter(
+        (d) =>
+          d.awaitingRetry && d.inFlightAttempts === 0 && exactHashMatches(d),
+      ),
+      (a, b) => a.seq - b.seq,
+    );
+  }
+
+  // Tier 4: Undispatched wire-field fallback for raw fetch() callers with
+  // reformatted JSON whitespace/key order or downstream payload-cloning hooks.
+  // Never matches already-dispatched or awaitingRetry decisions.
+  if (!chosen) {
+    chosen = pickEarliest(
+      eligible.filter(
+        (d) =>
+          !d.dispatched &&
+          d.inFlightAttempts === 0 &&
+          d.wireLooksInjected &&
+          isInjectedWirePayload(state.fields, d),
+      ),
+      (a, b) => a.seq - b.seq,
+    );
+  }
+
+  if (!chosen) return null;
+  state.decision = chosen;
+  state.claimed = true;
+  chosen.dispatched = true;
+  chosen.serializedForNextAttempt = false;
+  chosen.awaitingRetry = false;
+  chosen.inFlightAttempts += 1;
+  chosen.observedWireHash = state.wireHash;
+  chosen.observedWireLen = state.byteLen;
+  chosen.owner.onDecisionClaimed(chosen);
+  return chosen;
+}
+
+function evaluateUndiciState(state) {
+  if (state.evaluated || state.statusCode === undefined) return;
+  state.evaluated = true;
+  const decision = state.decision;
+  if (!decision || decision.settled) return;
+  if (isRejectedBudgetStatus(state.statusCode) && decision.injected) {
+    decision.owner.markUnsupported(decision.modelKey);
+  }
+  if (isRetryableTransportResponse(state.statusCode, state.shouldRetryHeader)) {
+    state.retryable = true;
+    decision.awaitingRetry = true;
+    return;
+  }
+  decision.awaitingRetry = false;
+  decision.settled = true;
+  decision.terminalError = state.statusCode >= 400;
+}
+
+function finalizeUndiciState(state, isError) {
+  if (state.claimed && state.decision) {
+    state.claimed = false;
+    const decision = state.decision;
+    decision.inFlightAttempts = Math.max(0, decision.inFlightAttempts - 1);
+    if (
+      !decision.settled &&
+      (state.retryable || (isError && state.statusCode === undefined))
+    ) {
+      decision.awaitingRetry = true;
+    }
+    return;
+  }
+  if (isError && state.statusCode === undefined && state.byteLen === 0) {
+    const refs = sharedUndiciTrackersByOrigin.get(state.origin);
+    if (!refs) return;
+    for (const ref of [...refs]) {
+      const tracker = ref.deref();
+      if (tracker) tracker.notePreBodyError(state.origin, state.normPath);
+    }
+  }
+}
 
 function ensureSharedUndiciListeners() {
   if (sharedUndiciUnsubscribers.length > 0) return;
@@ -429,38 +641,57 @@ function ensureSharedUndiciListeners() {
       .replace(/\/+/gu, "/")
       .replace(/\/+$/u, "");
     if (!INFERENCE_ENDPOINT_RE.test(normPath)) return;
-    const matches = [];
     const budgetFields = new Set();
+    let hasTarget = false;
     for (const ref of [...refs]) {
       const tracker = ref.deref();
       if (!tracker) {
         refs.delete(ref);
         continue;
       }
-      const match = tracker.matchRequest(origin, normPath);
-      if (match) {
-        matches.push(match);
-        for (const field of match.budgetFields) budgetFields.add(field);
+      if (tracker.collectBudgetFields(origin, normPath, budgetFields)) {
+        hasTarget = true;
       }
     }
     if (refs.size === 0) sharedUndiciTrackersByOrigin.delete(origin);
-    if (matches.length === 0) {
+    if (!hasTarget) {
       maybeUnsubscribeSharedUndici();
       return;
     }
     sharedUndiciInFlightCount += 1;
     sharedUndiciTrackedRequests.set(request, {
-      matches,
+      origin,
+      normPath,
       scanner: createTopLevelJsonScanner(budgetFields),
+      hash: createHash("sha256"),
+      byteLen: 0,
       fields: null,
+      wireHash: "",
       bodyDone: false,
       statusCode: undefined,
+      shouldRetryHeader: "",
+      evaluated: false,
+      retryable: false,
+      decision: null,
+      claimed: false,
     });
   });
 
   listen("request:bodyChunkSent", ({ request, chunk }) => {
     const state = sharedUndiciTrackedRequests.get(request);
-    if (state && !state.bodyDone) state.scanner.push(chunk);
+    if (!state || state.bodyDone || !chunk) return;
+    state.scanner.push(chunk);
+    if (typeof chunk === "string") {
+      state.hash.update(chunk, "utf8");
+      state.byteLen += Buffer.byteLength(chunk, "utf8");
+    } else if (ArrayBuffer.isView(chunk)) {
+      state.hash.update(chunk);
+      state.byteLen += chunk.byteLength;
+    } else if (chunk instanceof ArrayBuffer) {
+      const view = new Uint8Array(chunk);
+      state.hash.update(view);
+      state.byteLen += view.byteLength;
+    }
   });
 
   listen("request:bodySent", ({ request }) => {
@@ -468,19 +699,27 @@ function ensureSharedUndiciListeners() {
     if (!state || state.bodyDone) return;
     state.bodyDone = true;
     state.fields = state.scanner.finish();
+    state.wireHash = state.hash.digest("hex");
+    bindUndiciState(state);
     if (state.statusCode !== undefined) {
-      for (const m of state.matches)
-        m.onEvaluate(state.fields, state.statusCode);
+      evaluateUndiciState(state);
     }
   });
 
   listen("request:headers", ({ request, response }) => {
     const state = sharedUndiciTrackedRequests.get(request);
     if (!state) return;
-    state.statusCode = response?.statusCode;
+    const statusCode = response?.statusCode;
+    // Ignore interim 1xx responses (e.g. 100 Continue, 103 Early Hints) so the
+    // final HTTP status on the same request is always evaluated.
+    if (isInterimHttpStatus(statusCode)) return;
+    state.statusCode = statusCode;
+    state.shouldRetryHeader = readRawResponseHeader(
+      response?.headers,
+      "x-should-retry",
+    );
     if (state.bodyDone) {
-      for (const m of state.matches)
-        m.onEvaluate(state.fields, state.statusCode);
+      evaluateUndiciState(state);
     }
   });
 
@@ -490,14 +729,13 @@ function ensureSharedUndiciListeners() {
     if (!state.bodyDone) {
       state.bodyDone = true;
       state.fields = state.scanner.finish();
+      state.wireHash = state.hash.digest("hex");
+      bindUndiciState(state);
     }
     if (state.statusCode !== undefined) {
-      for (const m of state.matches)
-        m.onEvaluate(state.fields, state.statusCode);
+      evaluateUndiciState(state);
     }
-    for (const m of state.matches) {
-      m.onFinish(state.fields, state.statusCode, isError);
-    }
+    finalizeUndiciState(state, isError);
     sharedUndiciTrackedRequests.delete(request);
     sharedUndiciInFlightCount = Math.max(0, sharedUndiciInFlightCount - 1);
     maybeUnsubscribeSharedUndici();
@@ -507,7 +745,7 @@ function ensureSharedUndiciListeners() {
   listen("request:error", ({ request }) => finishRequest(request, true));
 }
 
-function registerOriginTracker(origin, ref, tracker) {
+function registerOriginTracker(origin, ref, tracker, unregisterToken) {
   let set = sharedUndiciTrackersByOrigin.get(origin);
   if (!set) {
     set = new Set();
@@ -515,18 +753,18 @@ function registerOriginTracker(origin, ref, tracker) {
   }
   if (!set.has(ref)) {
     set.add(ref);
-    sharedUndiciRegistry?.register(tracker, { origin, ref }, ref);
+    sharedUndiciRegistry?.register(tracker, { origin, ref }, unregisterToken);
   }
   ensureSharedUndiciListeners();
 }
 
-function unregisterOriginTracker(origin, ref) {
+function unregisterOriginTracker(origin, ref, unregisterToken) {
   const set = sharedUndiciTrackersByOrigin.get(origin);
   if (set) {
     set.delete(ref);
     if (set.size === 0) sharedUndiciTrackersByOrigin.delete(origin);
   }
-  sharedUndiciRegistry?.unregister(ref);
+  if (unregisterToken) sharedUndiciRegistry?.unregister(unregisterToken);
   maybeUnsubscribeSharedUndici();
 }
 
@@ -562,10 +800,11 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   let activeAssistantEntry = null;
   const unsupportedModels = new Set();
 
-  // Tier 1: Request-owned HTTP transport observation via the shared undici hub.
-  const transportTargetsByOrigin = new Map();
+  // Tier 1: Per-decision HTTP transport ownership via the shared undici hub.
+  const transportOriginTokens = new Map();
+  const transportDecisions = [];
   const transportObservedOrigins = new Set();
-  let instanceInFlightUndici = 0;
+  let preBodyTransportErrors = 0;
 
   // Tier 2: Explicit hook identity correlation (requestId / request / payload).
   const identifiedById = new Map();
@@ -593,108 +832,206 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     }
   };
 
+  const pruneTransportDecisions = () => {
+    let settledCount = 0;
+    for (const d of transportDecisions) {
+      if (d.settled) settledCount += 1;
+    }
+    while (settledCount > MAX_SETTLED_TRANSPORT_DECISIONS) {
+      const idx = transportDecisions.findIndex((d) => d.settled);
+      if (idx < 0) break;
+      transportDecisions.splice(idx, 1);
+      settledCount -= 1;
+    }
+    while (transportDecisions.length > MAX_TRANSPORT_DECISIONS) {
+      const idx = transportDecisions.findIndex(
+        (d) => d.settled || d.inFlightAttempts === 0,
+      );
+      transportDecisions.splice(idx >= 0 ? idx : 0, 1);
+    }
+  };
+
   const tracker = {
-    matchRequest(origin, normPath) {
-      const originTargets = transportTargetsByOrigin.get(origin);
-      if (!originTargets || originTargets.size === 0) return null;
-      const matchingTargets = [];
-      const budgetFields = new Set();
-      for (const target of originTargets.values()) {
-        if (matchesTargetPath(normPath, target.basePath)) {
-          matchingTargets.push(target);
-          budgetFields.add(target.field);
-          target.pendingErrorReleases = 0;
+    collectBudgetFields(origin, normPath, outFields) {
+      let matched = false;
+      for (const decision of transportDecisions) {
+        if (
+          !decision.settled &&
+          decision.origin === origin &&
+          matchesTargetPath(normPath, decision.basePath)
+        ) {
+          outFields.add(decision.field);
+          matched = true;
         }
       }
-      if (matchingTargets.length === 0) return null;
-      transportObservedOrigins.add(origin);
-      for (const target of matchingTargets) {
-        if (activeAssistantEntry?.modelKey === target.modelKey) {
+      return matched;
+    },
+    collectEligibleDecisions(origin, normPath, outList) {
+      for (const decision of transportDecisions) {
+        if (
+          !decision.settled &&
+          decision.origin === origin &&
+          matchesTargetPath(normPath, decision.basePath)
+        ) {
+          outList.push(decision);
+        }
+      }
+    },
+    onDecisionClaimed(decision) {
+      transportObservedOrigins.add(decision.origin);
+      preBodyTransportErrors = 0;
+      if (decision.anonEntry) {
+        if (activeAssistantEntry === decision.anonEntry) {
           activeAssistantEntry = null;
         }
-        for (let i = pending.length - 1; i >= 0; i -= 1) {
-          if (pending[i].modelKey === target.modelKey) pending.splice(i, 1);
-        }
+        removeAnon(decision.anonEntry);
+        decision.anonEntry = null;
       }
-      instanceInFlightUndici += 1;
-      let evaluated = false;
-      let released = false;
-      return {
-        budgetFields,
-        onEvaluate(fields, statusCode) {
-          if (evaluated || statusCode === undefined) return;
-          evaluated = true;
-          const matched = matchingTargets.find(
-            (target) =>
-              target.pendingInjections > 0 &&
-              isInjectedWirePayload(fields, target),
-          );
-          if (!matched) return;
-          if (isRejectedBudgetStatus(statusCode)) {
-            unsupportedModels.add(matched.modelKey);
-            if (!released) {
-              released = true;
-              matched.pendingInjections = Math.max(
-                0,
-                matched.pendingInjections - 1,
-              );
-            }
-            return;
-          }
-          if (!isRetryableTransportStatus(statusCode) && !released) {
-            released = true;
-            matched.pendingInjections = Math.max(
-              0,
-              matched.pendingInjections - 1,
-            );
-          }
-        },
-        onFinish(fields, statusCode, isError) {
-          instanceInFlightUndici = Math.max(0, instanceInFlightUndici - 1);
-          if (isError && statusCode === undefined && !released) {
-            const errored = matchingTargets.find(
-              (target) =>
-                target.pendingInjections > 0 &&
-                (isInjectedWirePayload(fields, target) ||
-                  Object.keys(fields ?? {}).length === 0),
-            );
-            if (errored) errored.pendingErrorReleases += 1;
-          }
-        },
-      };
+      if (activeAssistantEntry?.modelKey === decision.modelKey) {
+        activeAssistantEntry = null;
+      }
+      for (let i = pending.length - 1; i >= 0; i -= 1) {
+        if (pending[i].modelKey === decision.modelKey) pending.splice(i, 1);
+      }
+    },
+    markUnsupported(modelKey) {
+      if (modelKey) unsupportedModels.add(modelKey);
+    },
+    notePreBodyError(origin, normPath) {
+      const hasUndispatched = transportDecisions.some(
+        (d) =>
+          !d.settled &&
+          !d.dispatched &&
+          d.origin === origin &&
+          matchesTargetPath(normPath, d.basePath),
+      );
+      if (hasUndispatched) preBodyTransportErrors += 1;
     },
   };
   const trackerRef = new WeakRef(tracker);
 
-  const registerTransportTarget = (model, hint, payloadModel, injected) => {
+  const ensureOriginRegistered = (origin) => {
+    if (!origin || transportOriginTokens.has(origin)) return;
+    const token = { origin };
+    transportOriginTokens.set(origin, token);
+    registerOriginTracker(origin, trackerRef, tracker, token);
+  };
+
+  const onDecisionSerialize = (decision, plainPayload) => {
+    if (decision.settled) return;
+    const fingerprint = hashJsonPayload(plainPayload);
+    if (fingerprint) {
+      decision.expectedWireHash = fingerprint.hash;
+      decision.expectedWireLen = fingerprint.byteLen;
+    }
+    decision.serializedForNextAttempt = true;
+    decision.serializeSeq = ++sharedSerializeSeq;
+  };
+
+  const registerTransportDecision = (
+    model,
+    hint,
+    payloadModel,
+    payloadOut,
+    injected,
+  ) => {
     const parsedUrl = parseTargetBaseUrl(model?.baseUrl ?? model?.baseURL);
-    if (!parsedUrl || !hint) return "";
-    let originTargets = transportTargetsByOrigin.get(parsedUrl.origin);
-    if (!originTargets) {
-      originTargets = new Map();
-      transportTargetsByOrigin.set(parsedUrl.origin, originTargets);
-      registerOriginTracker(parsedUrl.origin, trackerRef, tracker);
+    if (!parsedUrl || !hint) return { origin: "", decision: null };
+    const targetShape = {
+      field: hint.field,
+      value: reactionTokens,
+      payloadModel,
+    };
+    const wireLooksInjected =
+      injected || isInjectedWirePayload(payloadOut, targetShape);
+    if (!wireLooksInjected) {
+      return { origin: parsedUrl.origin, decision: null };
     }
-    let target = originTargets.get(hint.model);
-    if (!target) {
-      target = {
-        basePath: parsedUrl.basePath,
-        modelKey: hint.model,
-        payloadModel,
-        field: hint.field,
-        value: reactionTokens,
-        pendingInjections: 0,
-        pendingErrorReleases: 0,
-      };
-      originTargets.set(hint.model, target);
-    } else {
-      target.basePath = parsedUrl.basePath;
-      target.payloadModel = payloadModel;
-      target.field = hint.field;
-      target.value = reactionTokens;
+    ensureOriginRegistered(parsedUrl.origin);
+    const fingerprint = hashJsonPayload(payloadOut);
+    const decision = {
+      seq: ++sharedDecisionSeq,
+      serializeSeq: 0,
+      owner: tracker,
+      origin: parsedUrl.origin,
+      basePath: parsedUrl.basePath,
+      modelKey: hint.model,
+      payloadModel,
+      field: hint.field,
+      value: reactionTokens,
+      injected,
+      wireLooksInjected,
+      expectedWireHash: fingerprint?.hash ?? "",
+      expectedWireLen: fingerprint?.byteLen ?? -1,
+      observedWireHash: "",
+      observedWireLen: -1,
+      serializedForNextAttempt: false,
+      dispatched: false,
+      inFlightAttempts: 0,
+      awaitingRetry: false,
+      settled: false,
+      terminalError: false,
+      messageConsumed: false,
+      anonEntry: null,
+    };
+    transportDecisions.push(decision);
+    pruneTransportDecisions();
+    return { origin: parsedUrl.origin, decision };
+  };
+
+  const consumeTransportDecisionOnMessageEnd = (modelKey, isError) => {
+    const matchesModel = (d) => !modelKey || d.modelKey === modelKey;
+    // 1. Prefer an already-settled decision whose polarity matches this message
+    //    so another request's completion never cancels an active retry chain.
+    const settledIdx = transportDecisions.findIndex(
+      (d) =>
+        d.settled &&
+        !d.messageConsumed &&
+        d.terminalError === isError &&
+        matchesModel(d),
+    );
+    if (settledIdx >= 0) {
+      transportDecisions[settledIdx].messageConsumed = true;
+      transportDecisions.splice(settledIdx, 1);
+      return;
     }
-    if (injected) target.pendingInjections += 1;
-    return parsedUrl.origin;
+    if (!isError) return;
+    // 2. On assistant error with no settled terminal error, retire the oldest
+    //    awaiting-retry decision (exhausted retries, e.g. maxRetries: 0 on 500
+    //    or socket error) so subsequent explicit requests cannot reuse it.
+    const retryIdx = transportDecisions.findIndex(
+      (d) =>
+        !d.settled &&
+        d.awaitingRetry &&
+        d.inFlightAttempts === 0 &&
+        matchesModel(d),
+    );
+    if (retryIdx >= 0) {
+      const retired = transportDecisions[retryIdx];
+      retired.settled = true;
+      retired.awaitingRetry = false;
+      retired.messageConsumed = true;
+      transportDecisions.splice(retryIdx, 1);
+      return;
+    }
+    // 3. If a pre-body transport error occurred (e.g. ECONNREFUSED before any
+    //    body bytes were sent), retire the oldest undispatched decision.
+    if (preBodyTransportErrors > 0) {
+      const undispatchedIdx = transportDecisions.findIndex(
+        (d) =>
+          !d.settled &&
+          !d.dispatched &&
+          d.inFlightAttempts === 0 &&
+          matchesModel(d),
+      );
+      if (undispatchedIdx >= 0) {
+        const retired = transportDecisions[undispatchedIdx];
+        retired.settled = true;
+        retired.messageConsumed = true;
+        transportDecisions.splice(undispatchedIdx, 1);
+        preBodyTransportErrors = Math.max(0, preBodyTransportErrors - 1);
+      }
+    }
   };
 
   const findIdentified = (event) => {
@@ -777,10 +1114,17 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     }
     if (!preserveWarmups) {
       identifiedById.clear();
-      for (const origin of transportTargetsByOrigin.keys()) {
-        unregisterOriginTracker(origin, trackerRef);
+      for (const decision of transportDecisions) {
+        decision.settled = true;
+        decision.awaitingRetry = false;
+        decision.anonEntry = null;
       }
-      transportTargetsByOrigin.clear();
+      transportDecisions.length = 0;
+      preBodyTransportErrors = 0;
+      for (const [origin, token] of transportOriginTokens.entries()) {
+        unregisterOriginTracker(origin, trackerRef, token);
+      }
+      transportOriginTokens.clear();
       transportObservedOrigins.clear();
     }
   };
@@ -910,22 +1254,7 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     assistantStreaming = false;
     const isError = event.message.stopReason === "error";
     const eventModelKey = resolveModelKey(ctx?.model, event);
-    if (instanceInFlightUndici === 0) {
-      for (const originTargets of transportTargetsByOrigin.values()) {
-        for (const target of originTargets.values()) {
-          if (
-            (!eventModelKey || target.modelKey === eventModelKey) &&
-            target.pendingErrorReleases > 0
-          ) {
-            target.pendingInjections = Math.max(
-              0,
-              target.pendingInjections - target.pendingErrorReleases,
-            );
-            target.pendingErrorReleases = 0;
-          }
-        }
-      }
-    }
+    consumeTransportDecisionOnMessageEnd(eventModelKey, isError);
     let entry = activeAssistantEntry;
     activeAssistantEntry = null;
     if (!entry) {
@@ -1054,10 +1383,20 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
           ? model.id.trim()
           : "";
 
-    const recordDecision = (injected, modelKey = ctxModelKey) => {
-      const origin = hint
-        ? registerTransportTarget(model, hint, payloadModel, injected)
-        : "";
+    const recordDecision = (
+      injected,
+      modelKey = ctxModelKey,
+      payloadOut = event.payload,
+    ) => {
+      const { origin, decision } = hint
+        ? registerTransportDecision(
+            model,
+            hint,
+            payloadModel,
+            payloadOut,
+            injected,
+          )
+        : { origin: "", decision: null };
       if (requestId || requestObj) {
         const entry = {
           modelKey,
@@ -1082,9 +1421,9 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
         }
         if (requestObj) identifiedByObj.set(requestObj, entry);
         if (payloadObj) identifiedByObj.set(payloadObj, entry);
-        return;
+        return decision;
       }
-      if (origin && transportObservedOrigins.has(origin)) return;
+      if (origin && transportObservedOrigins.has(origin)) return decision;
       while (pending.length >= MAX_ANON_PENDING) {
         const drop =
           pending.find(
@@ -1098,14 +1437,17 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
         removeAnon(drop);
         commitTentative(drop);
       }
-      pending.push({
+      const anonEntry = {
         modelKey,
         injected,
         isWarmup,
         identified: false,
         responseState: "pending",
         okMayBeInjected: false,
-      });
+      };
+      pending.push(anonEntry);
+      if (decision) decision.anonEntry = anonEntry;
+      return decision;
     };
 
     if (assistantStreaming || isWarmup) {
@@ -1126,11 +1468,28 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
       recordDecision(false, hint.model);
       return undefined;
     }
-    recordDecision(true, hint.model);
-    return {
+    const outPayload = {
       ...event.payload,
       [hint.field]: reactionTokens,
     };
+    const decision = recordDecision(true, hint.model, outPayload);
+    if (
+      decision &&
+      !Object.hasOwn(event.payload, "toJSON") &&
+      typeof event.payload.toJSON !== "function"
+    ) {
+      Object.defineProperty(outPayload, "toJSON", {
+        value() {
+          const plain = { ...this };
+          onDecisionSerialize(decision, plain);
+          return plain;
+        },
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+    }
+    return outPayload;
   });
 
   return true;
