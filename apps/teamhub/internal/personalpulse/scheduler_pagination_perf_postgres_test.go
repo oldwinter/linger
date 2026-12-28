@@ -260,24 +260,32 @@ type pulseExplainEnvelope struct {
 }
 
 type pulseExplainPlanNode struct {
-	NodeType     string                 `json:"Node Type"`
-	RelationName string                 `json:"Relation Name"`
-	IndexName    string                 `json:"Index Name"`
-	ActualRows   int64                  `json:"Actual Rows"`
-	ActualLoops  int64                  `json:"Actual Loops"`
-	SharedHit    int64                  `json:"Shared Hit Blocks"`
-	SharedRead   int64                  `json:"Shared Read Blocks"`
-	Plans        []pulseExplainPlanNode `json:"Plans"`
+	NodeType            string                 `json:"Node Type"`
+	RelationName        string                 `json:"Relation Name"`
+	IndexName           string                 `json:"Index Name"`
+	ActualRows          int64                  `json:"Actual Rows"`
+	ActualLoops         int64                  `json:"Actual Loops"`
+	RowsRemovedByFilter int64                  `json:"Rows Removed by Filter"`
+	HeapFetches         int64                  `json:"Heap Fetches"`
+	SharedHit           int64                  `json:"Shared Hit Blocks"`
+	SharedRead          int64                  `json:"Shared Read Blocks"`
+	Plans               []pulseExplainPlanNode `json:"Plans"`
 }
 
 type pulseExplainSummary struct {
-	Rows          int64
-	SharedHit     int64
-	SharedRead    int64
-	EditionsLoops int64
-	CurationLoops int64
-	RiverJobLoops int64
-	ExecutionMS   float64
+	Rows                int64
+	SharedHit           int64
+	SharedRead          int64
+	ActorsLoops         int64
+	CurationLoops       int64
+	StateLoops          int64
+	RiverJobLoops       int64
+	EditionsLoops       int64
+	EditionsRowsScanned int64
+	EditionsSeqScans    int64
+	EditionsPkeyScans   int64
+	EditionsHeapFetches int64
+	ExecutionMS         float64
 }
 
 func collectPulseExplainSummary(env pulseExplainEnvelope) pulseExplainSummary {
@@ -290,12 +298,24 @@ func collectPulseExplainSummary(env pulseExplainEnvelope) pulseExplainSummary {
 	var walk func(n pulseExplainPlanNode)
 	walk = func(n pulseExplainPlanNode) {
 		switch n.RelationName {
-		case "personal_pulse_editions":
-			summary.EditionsLoops += n.ActualLoops
+		case "actors":
+			summary.ActorsLoops += n.ActualLoops
 		case "personal_pulse_curation":
 			summary.CurationLoops += n.ActualLoops
+		case "personal_pulse_state":
+			summary.StateLoops += n.ActualLoops
 		case "river_job":
 			summary.RiverJobLoops += n.ActualLoops
+		case "personal_pulse_editions":
+			summary.EditionsLoops += n.ActualLoops
+			summary.EditionsRowsScanned += n.ActualLoops * (n.ActualRows + n.RowsRemovedByFilter)
+			summary.EditionsHeapFetches += n.HeapFetches
+			if n.ActualLoops > 0 && n.NodeType == "Seq Scan" {
+				summary.EditionsSeqScans++
+			}
+			if n.ActualLoops > 0 && n.IndexName == "personal_pulse_editions_pkey" {
+				summary.EditionsPkeyScans++
+			}
 		}
 		for _, child := range n.Plans {
 			walk(child)
@@ -316,6 +336,8 @@ func formatSQLLiteralTimestamptz(ts pgtype.Timestamptz) string {
 	return "'" + ts.Time.UTC().Format(time.RFC3339Nano) + "'::timestamptz"
 }
 
+const candidateExplainPrepareTypes = "(timestamptz, boolean, text, text, boolean, integer, timestamptz, timestamptz)"
+
 func explainCandidateOwnersPG(
 	t *testing.T,
 	ctx context.Context,
@@ -324,15 +346,15 @@ func explainCandidateOwnersPG(
 	arg store.ListPulseSynthesisCandidateOwnersParams,
 ) pulseExplainSummary {
 	t.Helper()
-	execArgs := fmt.Sprintf("%t, %t, %s, %s, %s, %s, %s, %d",
+	execArgs := fmt.Sprintf("%s, %t, %s, %s, %t, %d, %s, %s",
+		formatSQLLiteralTimestamptz(arg.InFlightCutoff),
 		arg.HasCursor,
-		arg.CursorHasGeneratedAt,
-		formatSQLLiteralTimestamptz(arg.CursorGeneratedAt),
 		formatSQLLiteralText(arg.CursorTenantID),
 		formatSQLLiteralText(arg.CursorOwnerActorID),
-		formatSQLLiteralTimestamptz(arg.IncrementalCutoff),
-		formatSQLLiteralTimestamptz(arg.InFlightCutoff),
+		arg.CursorHasGeneratedAt,
 		arg.LimitRows,
+		formatSQLLiteralTimestamptz(arg.IncrementalCutoff),
+		formatSQLLiteralTimestamptz(arg.CursorGeneratedAt),
 	)
 	// Warm once using the prepared statement so shared buffers and generic plan cache are primed.
 	if _, err := conn.Exec(ctx, fmt.Sprintf("EXECUTE %s(%s)", stmtName, execArgs)); err != nil {
@@ -352,7 +374,7 @@ func explainCandidateOwnersPG(
 	return collectPulseExplainSummary(parsed[0])
 }
 
-func seedPulseWorkloadDatasetPG(t *testing.T, pool *pgxpool.Pool, nUsers int) {
+func seedPulseWorkloadDatasetPG(t *testing.T, pool *pgxpool.Pool, nUsers, editionsPerHistoryOwner int) {
 	t.Helper()
 	mustExecPG(t, pool, `
 		INSERT INTO public.accounts (id, email, password_hash, generation_language)
@@ -415,8 +437,8 @@ func seedPulseWorkloadDatasetPG(t *testing.T, pool *pgxpool.Pool, nUsers int) {
 			'2026-12-28 05:00:00+00'::timestamptz - make_interval(hours => (i % 24) + 1 + d * 24),
 			'2026-12-28 05:00:00+00'::timestamptz - make_interval(hours => (i % 24) + 1 + d * 24)
 		FROM generate_series(1, $1) AS g(i)
-		CROSS JOIN generate_series(0, 5) AS days(d)
-		WHERE i % 3 <> 0`, nUsers)
+		CROSS JOIN generate_series(0, $2 - 1) AS days(d)
+		WHERE i % 3 <> 0`, nUsers, editionsPerHistoryOwner)
 
 	mustExecPG(t, pool, `
 		INSERT INTO public.river_job (
@@ -603,9 +625,31 @@ func TestListPulseSynthesisCandidateOwnersParityEdgeCasesPostgres(t *testing.T) 
 					t.Fatalf("expected 14 eligible edge-case candidates, got %d", totalSeen)
 				}
 
-				// Defensive cursor combinations: HasCursor=false with CursorHasGeneratedAt=true,
-				// and HasCursor=true with CursorHasGeneratedAt=true and NULL CursorGeneratedAt.
+				// Defensive cursor & WindowAgg frame-boundary combinations:
+				// - LimitRows = 0, 1, exact NULL count (9), exact NULL count + 1 (10)
+				// - HasCursor=false with CursorHasGeneratedAt=true
+				// - HasCursor=true with CursorHasGeneratedAt=true and NULL CursorGeneratedAt
 				edgeParams := []store.ListPulseSynthesisCandidateOwnersParams{
+					{
+						IncrementalCutoff: toPGTimestamptz(incCutoff),
+						InFlightCutoff:    toPGTimestamptz(inFlightCutoff),
+						LimitRows:         0,
+					},
+					{
+						IncrementalCutoff: toPGTimestamptz(incCutoff),
+						InFlightCutoff:    toPGTimestamptz(inFlightCutoff),
+						LimitRows:         1,
+					},
+					{
+						IncrementalCutoff: toPGTimestamptz(incCutoff),
+						InFlightCutoff:    toPGTimestamptz(inFlightCutoff),
+						LimitRows:         9,
+					},
+					{
+						IncrementalCutoff: toPGTimestamptz(incCutoff),
+						InFlightCutoff:    toPGTimestamptz(inFlightCutoff),
+						LimitRows:         10,
+					},
 					{
 						IncrementalCutoff:    toPGTimestamptz(incCutoff),
 						InFlightCutoff:       toPGTimestamptz(inFlightCutoff),
@@ -647,7 +691,7 @@ func TestListPulseSynthesisCandidateOwnersFiveHundredParityAndWorkloadGuardPostg
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	const nUsers = 1000
-	seedPulseWorkloadDatasetPG(t, pool, nUsers)
+	seedPulseWorkloadDatasetPG(t, pool, nUsers, 6)
 	mustExecPG(t, pool, "VACUUM ANALYZE")
 
 	clock := time.Date(2026, 12, 28, 5, 0, 0, 0, time.UTC)
@@ -711,53 +755,85 @@ func TestListPulseSynthesisCandidateOwnersFiveHundredParityAndWorkloadGuardPostg
 	}
 
 	probeCases := []struct {
-		name             string
-		params           store.ListPulseSynthesisCandidateOwnersParams
-		wantRows         int
-		maxEditionsLoops int64
-		maxTotalBuffers  int64
+		name                   string
+		params                 store.ListPulseSynthesisCandidateOwnersParams
+		wantRows               int
+		maxOwnerTableLoops     int64
+		maxEditionsLoops       int64
+		maxEditionsRowsScanned int64
+		maxTotalBuffers        int64
 	}{
 		{
-			name:             "first_page",
-			params:           makeParams(nil, 100),
-			wantRows:         100,
-			maxEditionsLoops: 1,
-			maxTotalBuffers:  450,
+			name:                   "first_page",
+			params:                 makeParams(nil, 100),
+			wantRows:               100,
+			maxOwnerTableLoops:     1,
+			maxEditionsLoops:       350,
+			maxEditionsRowsScanned: 350,
+			maxTotalBuffers:        750,
 		},
 		{
-			name:             "null_cursor_page",
-			params:           makeParams(&cNull, 100),
-			wantRows:         100,
-			maxEditionsLoops: 1,
-			maxTotalBuffers:  450,
+			name:                   "null_cursor_page",
+			params:                 makeParams(&cNull, 100),
+			wantRows:               100,
+			maxOwnerTableLoops:     1,
+			maxEditionsLoops:       350,
+			maxEditionsRowsScanned: 350,
+			maxTotalBuffers:        750,
 		},
 		{
-			name:             "boundary_page",
-			params:           makeParams(&cBoundary, 100),
-			wantRows:         100,
-			maxEditionsLoops: 101,
-			maxTotalBuffers:  900,
+			name:                   "boundary_page",
+			params:                 makeParams(&cBoundary, 100),
+			wantRows:               100,
+			maxOwnerTableLoops:     1,
+			maxEditionsLoops:       1050,
+			maxEditionsRowsScanned: 1050,
+			maxTotalBuffers:        2300,
 		},
 		{
-			name:             "middle_page",
-			params:           makeParams(&cMid, 100),
-			wantRows:         100,
-			maxEditionsLoops: 101,
-			maxTotalBuffers:  900,
+			name:                   "middle_page",
+			params:                 makeParams(&cMid, 100),
+			wantRows:               100,
+			maxOwnerTableLoops:     1,
+			maxEditionsLoops:       1050,
+			maxEditionsRowsScanned: 1050,
+			maxTotalBuffers:        2400,
 		},
 		{
-			name:             "empty_after_last",
-			params:           makeParams(&cLast, 100),
-			wantRows:         0,
-			maxEditionsLoops: 1,
-			maxTotalBuffers:  450,
+			name:                   "empty_after_last",
+			params:                 makeParams(&cLast, 100),
+			wantRows:               0,
+			maxOwnerTableLoops:     1,
+			maxEditionsLoops:       780,
+			maxEditionsRowsScanned: 10,
+			maxTotalBuffers:        1700,
 		},
 		{
-			name:             "empty_past_max",
-			params:           makeParams(&pastMaxCur, 100),
-			wantRows:         0,
-			maxEditionsLoops: 1,
-			maxTotalBuffers:  450,
+			name:                   "empty_past_max",
+			params:                 makeParams(&pastMaxCur, 100),
+			wantRows:               0,
+			maxOwnerTableLoops:     1,
+			maxEditionsLoops:       780,
+			maxEditionsRowsScanned: 0,
+			maxTotalBuffers:        1700,
+		},
+		{
+			name: "empty_null_cursor_ts_short_circuit",
+			params: store.ListPulseSynthesisCandidateOwnersParams{
+				IncrementalCutoff:    toPGTimestamptz(incCutoff),
+				InFlightCutoff:       toPGTimestamptz(inFlightCutoff),
+				HasCursor:            true,
+				CursorHasGeneratedAt: true,
+				CursorGeneratedAt:    pgtype.Timestamptz{Valid: false},
+				CursorTenantID:       "ten_000001",
+				CursorOwnerActorID:   "act_000001",
+				LimitRows:            100,
+			},
+			wantRows:               0,
+			maxOwnerTableLoops:     0,
+			maxEditionsLoops:       0,
+			maxEditionsRowsScanned: 0,
+			maxTotalBuffers:        0,
 		},
 	}
 
@@ -766,7 +842,7 @@ func TestListPulseSynthesisCandidateOwnersFiveHundredParityAndWorkloadGuardPostg
 			withPlanCacheModeConn(t, ctx, pool, mode, func(conn *pgx.Conn) {
 				q := store.New(conn)
 				const explainStmt = "pulse_cand_explain"
-				if _, err := conn.Exec(ctx, "PREPARE "+explainStmt+" (boolean, boolean, timestamptz, text, text, timestamptz, timestamptz, integer) AS "+liveSQL); err != nil {
+				if _, err := conn.Exec(ctx, "PREPARE "+explainStmt+" "+candidateExplainPrepareTypes+" AS "+liveSQL); err != nil {
 					t.Fatalf("prepare live candidate query: %v", err)
 				}
 
@@ -813,20 +889,33 @@ func TestListPulseSynthesisCandidateOwnersFiveHundredParityAndWorkloadGuardPostg
 
 					ex := explainCandidateOwnersPG(t, ctx, conn, explainStmt, tc.params)
 					totalBuffers := ex.SharedHit + ex.SharedRead
+					if ex.ActorsLoops > tc.maxOwnerTableLoops ||
+						ex.CurationLoops > tc.maxOwnerTableLoops ||
+						ex.StateLoops > tc.maxOwnerTableLoops ||
+						ex.RiverJobLoops > tc.maxOwnerTableLoops {
+						t.Fatalf("%s (%s): owner table scans exceeded guard=%d (actors=%d cur=%d state=%d river=%d)",
+							tc.name, mode, tc.maxOwnerTableLoops, ex.ActorsLoops, ex.CurationLoops, ex.StateLoops, ex.RiverJobLoops)
+					}
+					if ex.EditionsSeqScans > 0 || ex.EditionsPkeyScans > 0 {
+						t.Fatalf("%s (%s): unexpected personal_pulse_editions scan plan (seq_scans=%d pkey_scans=%d)",
+							tc.name, mode, ex.EditionsSeqScans, ex.EditionsPkeyScans)
+					}
 					if ex.EditionsLoops > tc.maxEditionsLoops {
-						t.Fatalf("%s (%s): personal_pulse_editions loops=%d exceeds guard=%d (legacy LATERAL regression)",
+						t.Fatalf("%s (%s): personal_pulse_editions loops=%d exceeds guard=%d",
 							tc.name, mode, ex.EditionsLoops, tc.maxEditionsLoops)
+					}
+					if ex.EditionsRowsScanned > tc.maxEditionsRowsScanned {
+						t.Fatalf("%s (%s): personal_pulse_editions scanned_rows=%d exceeds guard=%d",
+							tc.name, mode, ex.EditionsRowsScanned, tc.maxEditionsRowsScanned)
 					}
 					if totalBuffers > tc.maxTotalBuffers {
 						t.Fatalf("%s (%s): total buffers=%d (hit=%d read=%d) exceeds guard=%d",
 							tc.name, mode, totalBuffers, ex.SharedHit, ex.SharedRead, tc.maxTotalBuffers)
 					}
-					if ex.CurationLoops > 1 || ex.RiverJobLoops > 1 {
-						t.Fatalf("%s (%s): unexpected nested loop over curation=%d or river_job=%d",
-							tc.name, mode, ex.CurationLoops, ex.RiverJobLoops)
-					}
-					t.Logf("WORKLOAD_1K[%s/%s]: rows=%d hit=%d read=%d ed_loops=%d cur_loops=%d river_loops=%d exec_ms=%.3f",
-						mode, tc.name, ex.Rows, ex.SharedHit, ex.SharedRead, ex.EditionsLoops, ex.CurationLoops, ex.RiverJobLoops, ex.ExecutionMS)
+					t.Logf("WORKLOAD_1K_6ED[%s/%s]: rows=%d hit=%d read=%d actors=%d cur=%d st=%d river=%d ed_loops=%d ed_rows=%d exec_ms=%.3f",
+						mode, tc.name, ex.Rows, ex.SharedHit, ex.SharedRead,
+						ex.ActorsLoops, ex.CurationLoops, ex.StateLoops, ex.RiverJobLoops,
+						ex.EditionsLoops, ex.EditionsRowsScanned, ex.ExecutionMS)
 				}
 			})
 		})
@@ -853,5 +942,185 @@ func TestListPulseSynthesisCandidateOwnersFiveHundredParityAndWorkloadGuardPostg
 	st2 := svc.lastSynthesisSweepStats()
 	if n2 != 0 || st2.RowsScanned != 500 || !st2.Wrapped || !st2.ReachedEOF {
 		t.Fatalf("Round 2 unexpected wrap-around stats: n=%d stats=%+v", n2, st2)
+	}
+}
+
+func TestListPulseSynthesisCandidateOwnersLongHistoryScalingGuardPostgres(t *testing.T) {
+	pool := openPulseTestPool(t)
+	ctx := context.Background()
+
+	// 1,000 owners x 90 editions/history-owner = 60,030 edition rows.
+	// Guards against O(total_editions) regressions (such as full-table GROUP BY
+	// or pkey backward filtering over historical editions) across both plan modes.
+	const (
+		nUsers          = 1000
+		editionsPerUser = 90
+	)
+	seedPulseWorkloadDatasetPG(t, pool, nUsers, editionsPerUser)
+	mustExecPG(t, pool, "VACUUM ANALYZE")
+
+	clock := time.Date(2026, 12, 28, 5, 0, 0, 0, time.UTC)
+	incCutoff := clock.Add(-IncrementalSynthesisCooldown)
+	inFlightCutoff := clock.Add(-GeneratingInFlightWindow)
+
+	liveSQL := captureLiveCandidateOwnersSQL(t)
+
+	var fullRef []store.ListPulseSynthesisCandidateOwnersRow
+	withPlanCacheModeConn(t, ctx, pool, "force_custom_plan", func(conn *pgx.Conn) {
+		fullRef = queryReferenceCandidatesPG(t, ctx, conn, store.ListPulseSynthesisCandidateOwnersParams{
+			IncrementalCutoff: toPGTimestamptz(incCutoff),
+			InFlightCutoff:    toPGTimestamptz(inFlightCutoff),
+			LimitRows:         int32(nUsers + 10),
+		})
+	})
+	if len(fullRef) != 764 {
+		t.Fatalf("expected 764 eligible candidates for 1k x 90 dataset, got %d", len(fullRef))
+	}
+
+	nullCount := 0
+	for _, r := range fullRef {
+		if !r.LastGeneratedAt.Valid {
+			nullCount++
+		}
+	}
+	nonNullCount := len(fullRef) - nullCount
+	cNull := cursorFromCandidate(fullRef[99])
+	cMid := cursorFromCandidate(fullRef[nullCount+nonNullCount/2])
+	cLast := cursorFromCandidate(fullRef[len(fullRef)-1])
+
+	makeParams := func(cur *synthesisCursor, limit int32) store.ListPulseSynthesisCandidateOwnersParams {
+		p := store.ListPulseSynthesisCandidateOwnersParams{
+			IncrementalCutoff: toPGTimestamptz(incCutoff),
+			InFlightCutoff:    toPGTimestamptz(inFlightCutoff),
+			LimitRows:         limit,
+		}
+		if cur != nil {
+			p.HasCursor = true
+			p.CursorHasGeneratedAt = cur.hasGeneratedAt
+			if cur.hasGeneratedAt {
+				p.CursorGeneratedAt = toPGTimestamptz(cur.generatedAt)
+			}
+			p.CursorTenantID = cur.tenantID
+			p.CursorOwnerActorID = cur.ownerActorID
+		}
+		return p
+	}
+
+	pastMaxCur := synthesisCursor{
+		hasGeneratedAt: true,
+		generatedAt:    clock,
+		tenantID:       "ten_999999",
+		ownerActorID:   "act_999999",
+	}
+
+	// With 60,030 total editions, an O(total_editions) GROUP BY scan reads
+	// 60,030 rows per page, and a pkey-filtered latest_ed reads ~9,000 rows on
+	// middle_page. Index-Only per-owner probing keeps scanned rows O(owners)
+	// (<= 350 on NULL prefix, <= 1,050 on middle_page, 0 on empty_past_max).
+	cases := []struct {
+		name                   string
+		params                 store.ListPulseSynthesisCandidateOwnersParams
+		wantRows               int
+		maxEditionsLoops       int64
+		maxEditionsRowsScanned int64
+		maxTotalBuffers        int64
+	}{
+		{
+			name:                   "first_page",
+			params:                 makeParams(nil, 100),
+			wantRows:               100,
+			maxEditionsLoops:       350,
+			maxEditionsRowsScanned: 350,
+			maxTotalBuffers:        1100,
+		},
+		{
+			name:                   "null_cursor_page",
+			params:                 makeParams(&cNull, 100),
+			wantRows:               100,
+			maxEditionsLoops:       350,
+			maxEditionsRowsScanned: 350,
+			maxTotalBuffers:        1100,
+		},
+		{
+			name:                   "middle_page",
+			params:                 makeParams(&cMid, 100),
+			wantRows:               100,
+			maxEditionsLoops:       1050,
+			maxEditionsRowsScanned: 1050,
+			maxTotalBuffers:        3500,
+		},
+		{
+			name:                   "empty_after_last",
+			params:                 makeParams(&cLast, 100),
+			wantRows:               0,
+			maxEditionsLoops:       780,
+			maxEditionsRowsScanned: 10,
+			maxTotalBuffers:        2500,
+		},
+		{
+			name:                   "empty_past_max",
+			params:                 makeParams(&pastMaxCur, 100),
+			wantRows:               0,
+			maxEditionsLoops:       780,
+			maxEditionsRowsScanned: 0,
+			maxTotalBuffers:        2500,
+		},
+	}
+
+	for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+		t.Run(mode, func(t *testing.T) {
+			withPlanCacheModeConn(t, ctx, pool, mode, func(conn *pgx.Conn) {
+				q := store.New(conn)
+				const explainStmt = "pulse_cand_long_hist_explain"
+				if _, err := conn.Exec(ctx, "PREPARE "+explainStmt+" "+candidateExplainPrepareTypes+" AS "+liveSQL); err != nil {
+					t.Fatalf("prepare live candidate query: %v", err)
+				}
+
+				for _, tc := range cases {
+					got, err := q.ListPulseSynthesisCandidateOwners(ctx, tc.params)
+					if err != nil {
+						t.Fatalf("%s query failed: %v", tc.name, err)
+					}
+					want := queryReferenceCandidatesPG(t, ctx, conn, tc.params)
+					if len(got) != tc.wantRows {
+						t.Fatalf("%s returned %d rows, want %d", tc.name, len(got), tc.wantRows)
+					}
+					if !reflect.DeepEqual(toComparableCandidates(got), toComparableCandidates(want)) {
+						t.Fatalf("%s parity mismatch under %s", tc.name, mode)
+					}
+
+					ex := explainCandidateOwnersPG(t, ctx, conn, explainStmt, tc.params)
+					totalBuffers := ex.SharedHit + ex.SharedRead
+					if ex.ActorsLoops > 1 || ex.CurationLoops > 1 || ex.StateLoops > 1 || ex.RiverJobLoops > 1 {
+						t.Fatalf("%s (%s): owner table scans exceeded 1 (actors=%d cur=%d state=%d river=%d)",
+							tc.name, mode, ex.ActorsLoops, ex.CurationLoops, ex.StateLoops, ex.RiverJobLoops)
+					}
+					if ex.EditionsSeqScans > 0 || ex.EditionsPkeyScans > 0 {
+						t.Fatalf("%s (%s): unexpected personal_pulse_editions scan plan (seq_scans=%d pkey_scans=%d)",
+							tc.name, mode, ex.EditionsSeqScans, ex.EditionsPkeyScans)
+					}
+					if ex.EditionsHeapFetches > 0 {
+						t.Fatalf("%s (%s): expected Index-Only Scan with 0 heap fetches after VACUUM ANALYZE, got %d",
+							tc.name, mode, ex.EditionsHeapFetches)
+					}
+					if ex.EditionsLoops > tc.maxEditionsLoops {
+						t.Fatalf("%s (%s): personal_pulse_editions loops=%d exceeds guard=%d",
+							tc.name, mode, ex.EditionsLoops, tc.maxEditionsLoops)
+					}
+					if ex.EditionsRowsScanned > tc.maxEditionsRowsScanned {
+						t.Fatalf("%s (%s): personal_pulse_editions scanned_rows=%d exceeds guard=%d (O(total_editions) regression)",
+							tc.name, mode, ex.EditionsRowsScanned, tc.maxEditionsRowsScanned)
+					}
+					if totalBuffers > tc.maxTotalBuffers {
+						t.Fatalf("%s (%s): total buffers=%d (hit=%d read=%d) exceeds guard=%d",
+							tc.name, mode, totalBuffers, ex.SharedHit, ex.SharedRead, tc.maxTotalBuffers)
+					}
+					t.Logf("WORKLOAD_1K_90ED[%s/%s]: rows=%d hit=%d read=%d actors=%d cur=%d st=%d river=%d ed_loops=%d ed_rows=%d heap_fetches=%d exec_ms=%.3f",
+						mode, tc.name, ex.Rows, ex.SharedHit, ex.SharedRead,
+						ex.ActorsLoops, ex.CurationLoops, ex.StateLoops, ex.RiverJobLoops,
+						ex.EditionsLoops, ex.EditionsRowsScanned, ex.EditionsHeapFetches, ex.ExecutionMS)
+				}
+			})
+		})
 	}
 }
