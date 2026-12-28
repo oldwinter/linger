@@ -286,6 +286,9 @@ func (c *GameModeYieldController) Evaluate(snap wire.SystemTelemetrySnapshot, fg
 			c.cooldownSince = now
 		}
 		if now.Sub(c.cooldownSince) < c.cfg.CooldownDuration {
+			if c.activeAction == YieldActionMigrateToPeer && c.targetPeerID != "" && peerID != c.targetPeerID {
+				return c.reconcileYieldTargetLocked(peerID, now)
+			}
 			return YieldAction{
 				Kind:           YieldActionNone,
 				State:          c.state,
@@ -432,10 +435,13 @@ func (c *GameModeYieldController) detectPressure(snap wire.SystemTelemetrySnapsh
 	}
 
 	// 3. VRAM / unified memory headroom drop driven by non-LLM apps.
-	freeBytes, totalBytes := freeAndTotalMemoryBytes(snap.Hardware)
-	externalMem := max(fg.ExternalVRAMBytes, snap.Hardware.Memory.ActiveAppsBytes)
-	if totalBytes > 0 && externalMem >= defaultExternalAppsShareBytesMin {
-		freePct := (float64(freeBytes) / float64(totalBytes)) * 100.0
+	headroom := resolveMemoryHeadroom(snap.Hardware)
+	externalMem := fg.ExternalVRAMBytes
+	if !useDiscreteVRAMAccounting(snap.Hardware) || hasDiscreteGPUPoolProvenance(snap.Hardware.Memory) {
+		externalMem = max(externalMem, snap.Hardware.Memory.ActiveAppsBytes)
+	}
+	if headroom.freeKnown && headroom.totalKnown && headroom.totalBytes > 0 && externalMem >= defaultExternalAppsShareBytesMin {
+		freePct := (float64(headroom.freeBytes) / float64(headroom.totalBytes)) * 100.0
 		if isFinite(freePct) && freePct <= c.cfg.LowHeadroomThresholdPct {
 			return true, "vram_headroom_drop"
 		}

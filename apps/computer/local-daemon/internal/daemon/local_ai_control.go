@@ -1302,8 +1302,8 @@ func (c *LocalAiController) RefreshComputeMeshOnce(ctx context.Context) (compute
 	}
 
 	tickWG.Wait()
-	if shouldProbeForeground && strings.TrimSpace(fg.PreferredPeerID) == "" {
-		fg.PreferredPeerID = c.bestHealthyRemotePeerID()
+	if shouldProbeForeground {
+		fg.PreferredPeerID = c.resolveEligiblePreferredPeerID(fg.PreferredPeerID)
 	}
 
 	action := c.gameMode.Evaluate(snap, fg)
@@ -1328,6 +1328,22 @@ func (c *LocalAiController) bestHealthyRemotePeerID() string {
 		return dec.TargetPeerID
 	}
 	return ""
+}
+
+func (c *LocalAiController) resolveEligiblePreferredPeerID(requested string) string {
+	dec, ok := c.meshRouter.SelectFailoverPeer()
+	if !ok {
+		return ""
+	}
+	requested = strings.TrimSpace(requested)
+	if requested != "" {
+		for _, cand := range dec.Candidates {
+			if cand.PeerID == requested && cand.Eligible {
+				return requested
+			}
+		}
+	}
+	return dec.TargetPeerID
 }
 
 func extractLocalMeshModels(snap *wire.LocalModelsSnapshot) (endpointURL string, loaded, available []string) {
@@ -1688,12 +1704,12 @@ func (c *LocalAiController) meshStatus(ctx context.Context) map[string]any {
 		c.RefreshComputeMeshOnce(ctx)
 	}
 
-	rawPeers := c.meshRouter.SnapshotPeers()
+	rawPeers, failoverDec := c.meshRouter.SnapshotMeshStatus()
 	failoverTarget := ""
 	eligibleRemote := make(map[string]bool, len(rawPeers))
-	if dec, ok := c.meshRouter.SelectFailoverPeer(); ok {
-		failoverTarget = dec.TargetPeerID
-		for _, cand := range dec.Candidates {
+	if failoverDec != nil {
+		failoverTarget = failoverDec.TargetPeerID
+		for _, cand := range failoverDec.Candidates {
 			if cand.Eligible {
 				eligibleRemote[cand.PeerID] = true
 			}

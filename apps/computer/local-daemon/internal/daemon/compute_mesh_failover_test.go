@@ -154,3 +154,148 @@ func TestComputeMeshFailoverAndGameModeRejectInvalidAndStalePeers(t *testing.T) 
 		t.Fatalf("mesh_status failover_target_id = %q for stale peer a, want empty", got)
 	}
 }
+
+func TestComputeMeshStatusAtomicEndpointConsistencyAndCalmCooldownPeerLoss(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 28, 11, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	ctrl := NewLocalAiController("comp-mac-24gb")
+	ctrl.now = clock
+	ctrl.gameMode = computemesh.NewGameModeYieldController(computemesh.GameModeConfig{
+		Enabled:                       true,
+		EnterHoldDuration:             5 * time.Second,
+		CooldownDuration:              30 * time.Second,
+		ExternalGPUUtilThresholdPct:   65.0,
+		FullscreenGPUUtilThresholdPct: 45.0,
+		Now:                           clock,
+	})
+
+	var fgMu sync.Mutex
+	extGPU := 85.0
+	fgCtx := computemesh.ForegroundContext{
+		ProcessName:        "Cyberpunk2077",
+		IsFullscreen:       true,
+		ExternalGPUUtilPct: &extGPU,
+		PreferredPeerID:    "nonexistent-stale-peer",
+	}
+	ctrl.SetForegroundProbe(func(context.Context) computemesh.ForegroundContext {
+		fgMu.Lock()
+		defer fgMu.Unlock()
+		return fgCtx
+	})
+
+	telemetryProv := &fakeMeshTelemetryProvider{}
+	telemetryProv.Set(wire.SystemTelemetrySnapshot{
+		ObservedAt: now.Format(time.RFC3339),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "uma",
+			Thermal:      wire.SystemTelemetryThermal{State: "nominal"},
+		},
+	})
+	ctrl.SetSystemTelemetry(telemetryProv)
+
+	vramTotal := uint64(24) << 30
+	vramFree := uint64(18) << 30
+	vramUsed := uint64(6) << 30
+	peerSnap := wire.SystemTelemetrySnapshot{
+		ObservedAt: now.Format(time.RFC3339),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "discrete",
+			Memory: wire.SystemTelemetryMemory{
+				TotalBytes:        vramTotal,
+				UsedBytes:         vramUsed,
+				FreeHeadroomBytes: vramFree,
+				VramTotalBytes:    &vramTotal,
+				VramUsedBytes:     &vramUsed,
+				VramFreeBytes:     &vramFree,
+				MemoryPressure:    "normal",
+			},
+			Thermal: wire.SystemTelemetryThermal{State: "nominal"},
+		},
+	}
+
+	// Register peer-p with mDNS 10ms + Tailscale 249ms, then degrade mDNS to 251ms (> 250ms cap).
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-p",
+		DisplayName:     "Peer P",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.1.60:18100/v1",
+		RTTMs:           10.0,
+		AltEndpoints: []computemesh.PeerEndpoint{
+			{Source: computemesh.DiscoverySourceTailscale, URL: "http://100.64.0.60:18100/v1", RTTMs: 249.0},
+		},
+		LastSeenAt: now,
+		Telemetry:  peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer peer-p: %v", err)
+	}
+	advance(2 * time.Second)
+	ctrl.MeshRouter().UpdateTelemetry("peer-p", peerSnap, 251.0)
+
+	// mesh_status must advertise Tailscale 249ms in BOTH the healthy peer row and failover_target_id.
+	status, err := ctrl.Execute("mesh_status", nil)
+	if err != nil {
+		t.Fatalf("mesh_status: %v", err)
+	}
+	if status["failover_target_id"] != "peer-p" {
+		t.Fatalf("failover_target_id = %v, want peer-p", status["failover_target_id"])
+	}
+	peers := status["peers"].([]map[string]any)
+	foundP := false
+	for _, p := range peers {
+		if p["id"] == "peer-p" {
+			foundP = true
+			if p["transport"] != string(computemesh.DiscoverySourceTailscale) || p["latency_ms"] != 249.0 || p["healthy"] != true {
+				t.Fatalf("mesh_status peer-p row advertised stale/over-cap endpoint: %+v", p)
+			}
+		}
+	}
+	if !foundP {
+		t.Fatalf("peer-p missing from mesh_status peers: %+v", peers)
+	}
+
+	// Custom invalid PreferredPeerID from probe must be overridden by router-eligible peer-p.
+	_, _ = ctrl.RefreshComputeMeshOnce(context.Background())
+	advance(6 * time.Second)
+	_, actMigrate := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actMigrate.Kind != computemesh.YieldActionMigrateToPeer || actMigrate.TargetPeerID != "peer-p" {
+		t.Fatalf("expected migrate to router-eligible peer-p (ignoring nonexistent probe peer), got %+v", actMigrate)
+	}
+
+	// Pressure clears -> enter cooldown, and peer-p is removed.
+	lowGPU := 5.0
+	fgMu.Lock()
+	fgCtx = computemesh.ForegroundContext{ProcessName: "Notes", IsFullscreen: false, ExternalGPUUtilPct: &lowGPU}
+	fgMu.Unlock()
+	ctrl.MeshRouter().RemovePeer("peer-p")
+	advance(2 * time.Second)
+	_, _ = ctrl.RefreshComputeMeshOnce(context.Background())
+
+	// Subsequent calm cooldown tick must clear rerouted_peer_id instead of reporting removed peer-p.
+	advance(5 * time.Second)
+	_, actCalmDrop := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actCalmDrop.Kind != computemesh.YieldActionPauseBackgroundModels || actCalmDrop.State != computemesh.YieldStateCooldown || actCalmDrop.TargetPeerID != "" {
+		t.Fatalf("expected calm cooldown peer-loss reconciliation, got %+v", actCalmDrop)
+	}
+	statusCooldown, err := ctrl.Execute("mesh_status", nil)
+	if err != nil {
+		t.Fatalf("mesh_status during cooldown: %v", err)
+	}
+	gm := statusCooldown["game_mode"].(map[string]any)
+	if gm["state"] != string(computemesh.YieldStateCooldown) || gm["rerouted_peer_id"] != "" || statusCooldown["failover_target_id"] != "" {
+		t.Fatalf("cooldown mesh_status retained dead rerouted_peer_id: gm=%+v failover=%v", gm, statusCooldown["failover_target_id"])
+	}
+}
