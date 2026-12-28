@@ -389,7 +389,7 @@ func hasConfirmedFenceStatus(resultJSON json.RawMessage) bool {
 	return hasFenceStatus(resultJSON, "confirmed")
 }
 
-func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult json.RawMessage) ([]byte, error) {
+func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult json.RawMessage, originalHandoffExists bool) ([]byte, error) {
 	stored := map[string]any{
 		"outcome":                res.Outcome,
 		"reconciled_from_failed": true,
@@ -416,7 +416,21 @@ func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult jso
 			if hadPending, ok := prev["had_pending_confirmation"].(bool); ok && hadPending {
 				stored["had_pending_confirmation"] = true
 			}
+			if absentAtSucc, ok := prev["room_original_handoff_absent_at_succeeded"].(bool); ok && absentAtSucc {
+				stored["room_original_handoff_absent_at_succeeded"] = true
+			}
 		}
+	}
+	if originalHandoffExists {
+		if _, hasOrig := stored["room_original_handoff_status"]; !hasOrig {
+			if hadPending, _ := stored["had_pending_confirmation"].(bool); hadPending {
+				stored["room_original_handoff_status"] = "failed_pending_confirmation"
+			} else {
+				stored["room_original_handoff_status"] = "failed"
+			}
+		}
+	} else {
+		stored["room_original_handoff_absent_at_succeeded"] = true
 	}
 	return json.Marshal(stored)
 }
@@ -436,7 +450,11 @@ func (s *Service) reconcileFailedDecisionToSucceededInTx(
 	if err != nil || !found {
 		return false, err
 	}
-	encoded, err := encodeReconciledDecisionResult(replayed, prevResult)
+	var originalHandoffExists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id = $1)`, typedcard.DecisionHandoffMessageID(claim.ID)).Scan(&originalHandoffExists); err != nil {
+		return false, err
+	}
+	encoded, err := encodeReconciledDecisionResult(replayed, prevResult, originalHandoffExists)
 	if err != nil {
 		return false, err
 	}

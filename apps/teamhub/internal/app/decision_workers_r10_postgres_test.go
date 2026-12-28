@@ -247,24 +247,25 @@ func TestDecisionRunWorkerPostgresR10RoomSweepBroadCatchupAfterDiscard(t *testin
 			}
 
 			// Step 2: Inject transient Room handoff write failure by locking
-			// message_cards FOR UPDATE (acquired exclusively by HandOffDecision,
-			// never by claimDecision/finishDecision/cleanup) while Sweep 1
-			// recovers stalled executing -> commits terminal state (and cleans
-			// blobs on normal failed), then fails Room HandOffDecision with 55P03!
-			cardLockTx, err := pool.Begin(ctx)
+			// rooms FOR UPDATE (acquired exclusively during Room publication
+			// AdvanceCards/LockCardRooms, never by finishDecision for confirmed
+			// failed or direct succeeded) while Sweep 1 recovers stalled
+			// executing -> commits terminal state (and cleans blobs on normal
+			// failed), then fails Room HandOffDecision with 55P03!
+			roomLockTx, err := pool.Begin(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = cardLockTx.Rollback(ctx) }()
-			var lockedCard int
-			if err := cardLockTx.QueryRow(ctx, `SELECT 1 FROM message_cards WHERE message_id = (SELECT message_id FROM decisions WHERE id = $1) FOR UPDATE`, decisionID).Scan(&lockedCard); err != nil {
+			defer func() { _ = roomLockTx.Rollback(ctx) }()
+			var lockedRoom int
+			if err := roomLockTx.QueryRow(ctx, `SELECT 1 FROM rooms WHERE id = $1 FOR UPDATE`, f.roomID).Scan(&lockedRoom); err != nil {
 				t.Fatal(err)
 			}
 
 			stats1, err1 := timeoutApp.typedCards.SweepPendingSkillPublishCleanups(ctx)
 			var pgErr *pgconn.PgError
 			if !errors.As(err1, &pgErr) || pgErr.Code != "55P03" {
-				t.Fatalf("sweep 1 under card lock = (%+v, %v), want 55P03 on Room handoff", stats1, err1)
+				t.Fatalf("sweep 1 under room lock = (%+v, %v), want 55P03 on Room handoff", stats1, err1)
 			}
 			if bodies := f.listRoomHandoffBodies(t); len(bodies) != 0 {
 				t.Fatalf("Room messages after faulted sweep 1 = %v, want 0", bodies)
@@ -296,8 +297,8 @@ func TestDecisionRunWorkerPostgresR10RoomSweepBroadCatchupAfterDiscard(t *testin
 				}
 			}
 
-			// Step 3: Clear card lock -> brand-new fresh service Sweep 2 MUST catch up the Room notice (0 -> 1)!
-			if err := cardLockTx.Rollback(ctx); err != nil {
+			// Step 3: Clear room lock -> brand-new fresh service Sweep 2 MUST catch up the Room notice (0 -> 1)!
+			if err := roomLockTx.Rollback(ctx); err != nil {
 				t.Fatal(err)
 			}
 			freshCards := typedcard.New(pool)

@@ -1237,17 +1237,20 @@ func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDe
 	}
 	defer tx.Rollback(ctx)
 
-	var isRoomSkillFailure bool
+	var (
+		isRoomSkillFailure bool
+		dbMessageID        string
+	)
 	if s.pool != nil && result.Status == "failed" && isSkillPublishView(claim.Kind, claim.View) {
 		var dbRoomID string
-		if err := tx.QueryRow(ctx, `SELECT room_id, alter_ego_task_id IS NULL FROM decisions WHERE id=$1`, claim.ID).Scan(&dbRoomID, &isRoomSkillFailure); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		if err := tx.QueryRow(ctx, `SELECT room_id, message_id, alter_ego_task_id IS NULL FROM decisions WHERE id=$1`, claim.ID).Scan(&dbRoomID, &dbMessageID, &isRoomSkillFailure); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return finishDecisionOutcome{}, err
 		}
 		if isRoomSkillFailure && dbRoomID != "" {
-			// Follow canonical typedcard lock order (room-membership ->
-			// decisions/message_cards -> unified-agent-skill-policy -> rooms)
-			// so an unfenced failed/pending commit can atomically occupy BASE's
-			// original Room handoff ID in the exact same transaction.
+			// Follow canonical lock order (room-membership -> decisions ->
+			// message_cards -> unified-agent-skill-policy -> rooms) so a
+			// contended message_cards row never blocks while holding the
+			// tenant-wide Skill policy shared lock.
 			if err := store.New(tx).AcquireAdvisoryTransactionLock(ctx, "room-membership|"+dbRoomID); err != nil {
 				return finishDecisionOutcome{}, err
 			}
@@ -1278,6 +1281,15 @@ func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDe
 			}
 			if claim.ClaimToken != "" && dbClaimToken != claim.ClaimToken {
 				return finishDecisionOutcome{finalStatus: currentStatus, ownershipLost: true}, nil
+			}
+			if isRoomSkillFailure && dbMessageID != "" {
+				// Acquire message_cards FOR UPDATE BEFORE reconciler acquires
+				// AcquireUnifiedSkillPolicySharedLock so card-row contention
+				// never holds the tenant-wide policy lock.
+				var cardLocked int
+				if cardErr := tx.QueryRow(ctx, `SELECT 1 FROM message_cards WHERE message_id=$1 FOR UPDATE`, dbMessageID).Scan(&cardLocked); cardErr != nil && !errors.Is(cardErr, pgx.ErrNoRows) {
+					return finishDecisionOutcome{finalStatus: currentStatus}, cardErr
+				}
 			}
 			claimForReconcile := claim
 			if len(dbView) > 0 {
@@ -1571,7 +1583,7 @@ func handOffDecisionInTxWithOptions(ctx context.Context, tx pgx.Tx, decisionID s
 			}
 			return notice, roomHandoffOutcomeTerminalSkipped, nil
 		}
-		targetID, isOriginalID, shouldPublish, resolveErr := resolveRoomHandoffPublishTarget(ctx, tx, decisionID, decision, notice.Status, notice.Text, recordRoomStatus)
+		targetID, isOriginalID, shouldPublish, resolveErr := resolveRoomHandoffPublishTarget(ctx, tx, decisionID, decision, notice.Status, recordRoomStatus)
 		if resolveErr != nil {
 			return DecisionNotice{}, roomHandoffOutcomeNone, resolveErr
 		}

@@ -390,9 +390,10 @@ WHERE id = $1`, decID); err != nil {
 						t.Fatalf("BASE retry handoff = (published=%v, err=%v), want (false, nil)", published, err)
 					}
 
-					// Wipe notification markers and retry -> exact body check keeps strictly 1 message at originalID!
+					// Clear room_notified_status (leaving atomic room_original_handoff_status provenance intact)
+					// and retry -> structured provenance keeps strictly 1 message at originalID!
 					if _, err := pool.Exec(ctx, `UPDATE decisions
-SET result = result - 'room_notified_status' - 'room_notified_at' - 'room_original_handoff_status' - 'reconciled_notice_delivered_at'
+SET result = result - 'room_notified_status' - 'room_notified_at' - 'reconciled_notice_delivered_at'
 WHERE id = $1`, decID); err != nil {
 						t.Fatal(err)
 					}

@@ -129,6 +129,18 @@ func roomOriginalHandoffStatus(resultJSON json.RawMessage) string {
 	return ""
 }
 
+func wasOriginalRoomHandoffAbsentAtSucceeded(resultJSON json.RawMessage) bool {
+	if len(resultJSON) == 0 {
+		return false
+	}
+	var env map[string]any
+	if json.Unmarshal(resultJSON, &env) != nil || env == nil {
+		return false
+	}
+	absent, _ := env["room_original_handoff_absent_at_succeeded"].(bool)
+	return absent
+}
+
 func hasNotifiedDelegatedStatus(resultJSON json.RawMessage, targetStatus string) bool {
 	current := currentDelegatedNotifiedStatus(resultJSON)
 	if current == "" {
@@ -177,29 +189,31 @@ const (
 	roomHandoffOutcomeTerminalSkipped
 )
 
+// DecisionHandoffMessageID returns the deterministic Room handoff Message ID
+// used for a decision's initial Room Agent handoff (matching legacy BASE).
+func DecisionHandoffMessageID(decisionID string) string {
+	return decisionHandoffMessageID(decisionID)
+}
+
 func decisionStatusHandoffMessageID(decisionID, noticeStatus string) string {
 	digest := sha256.Sum256([]byte("decision-handoff:" + decisionID + ":" + noticeStatus))
 	return "message_" + hex.EncodeToString(digest[:16])
 }
 
-// originalRoomHandoffAlreadyCoversStatus reports whether an already-persisted
-// Room message at BASE's original decisionHandoffMessageID(decisionID) already
-// represents noticeStatus (or a higher-rank status) so no follow-up message
-// should be emitted.
-func originalRoomHandoffAlreadyCoversStatus(
-	existingBody string,
-	decision decisionRecord,
-	noticeStatus, noticeText string,
-) bool {
-	if noticeText != "" && strings.HasSuffix(existingBody, " "+noticeText) {
-		return true
-	}
+// originalRoomHandoffAlreadyCoversStatus reports, using pure structured
+// decision metadata and DB causality (never message prose), whether an
+// already-persisted Room message at BASE's original decisionHandoffMessageID
+// already represents noticeStatus or a higher-rank status.
+func originalRoomHandoffAlreadyCoversStatus(decision decisionRecord, noticeStatus string) bool {
 	if origStatus := roomOriginalHandoffStatus(decision.Result); origStatus != "" {
 		return decisionNotificationRank(origStatus) >= decisionNotificationRank(noticeStatus)
 	}
 	switch noticeStatus {
 	case "succeeded":
-		return !isReconciledFromFailed(decision.Result) && !hadPendingConfirmation(decision.Result)
+		if !isReconciledFromFailed(decision.Result) && !hadPendingConfirmation(decision.Result) {
+			return true
+		}
+		return wasOriginalRoomHandoffAbsentAtSucceeded(decision.Result)
 	case "failed":
 		return !hadPendingConfirmation(decision.Result)
 	default:
@@ -212,51 +226,37 @@ func originalRoomHandoffAlreadyCoversStatus(
 // handoff ID, and whether publishing should proceed.
 //
 // For Skill publish decisions backed by PostgreSQL, first-vs-followup ID
-// selection is grounded strictly in whether BASE's originalID row actually
-// exists in messages: if originalID is absent, ANY status writes into
-// originalID first so subsequent unmodified BASE retries deduplicate against
-// originalID; if originalID exists with a different prior outcome (such as
-// pending or legacy BASE failed), the follow-up status uses its deterministic
-// status-scoped ID (reconciled_succeeded or confirmed_failed).
+// selection is grounded strictly in whether BASE's originalID row exists in
+// messages plus structured causal state in decisions.result (never message
+// prose): if originalID is absent, ANY status writes into originalID first so
+// subsequent unmodified BASE retries deduplicate against originalID; if
+// originalID exists with a different prior outcome, the follow-up status uses
+// its deterministic status-scoped ID (reconciled_succeeded or confirmed_failed).
 // Caller holds FOR UPDATE OF decision, card.
 func resolveRoomHandoffPublishTarget(
 	ctx context.Context,
 	tx pgx.Tx,
 	decisionID string,
 	decision decisionRecord,
-	noticeStatus, noticeText string,
+	noticeStatus string,
 	recordRoomStatus bool,
 ) (string, bool, bool, error) {
 	if hasNotifiedRoomStatus(decision.Result, noticeStatus) {
 		return "", false, false, nil
 	}
 	originalID := decisionHandoffMessageID(decisionID)
-	if !recordRoomStatus || !isSkillPublishView(decision.Kind, decision.View) {
-		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1)`, originalID).Scan(&exists); err != nil {
-			return "", false, false, err
-		}
-		if exists {
-			return "", false, false, nil
-		}
-		return originalID, true, true, nil
-	}
-
-	var existingBody string
-	err := tx.QueryRow(ctx, `SELECT body FROM messages WHERE id=$1`, originalID).Scan(&existingBody)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return originalID, true, true, nil
-	}
-	if err != nil {
+	var originalExists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1)`, originalID).Scan(&originalExists); err != nil {
 		return "", false, false, err
 	}
-
-	if originalRoomHandoffAlreadyCoversStatus(existingBody, decision, noticeStatus, noticeText) {
-		originalStatus := ""
-		if noticeText != "" && strings.HasSuffix(existingBody, " "+noticeText) {
-			originalStatus = noticeStatus
-		}
-		if err := recordRoomNotifiedStatusInTx(ctx, tx, decisionID, decision.Result, noticeStatus, originalStatus); err != nil {
+	if !originalExists {
+		return originalID, true, true, nil
+	}
+	if !recordRoomStatus || !isSkillPublishView(decision.Kind, decision.View) {
+		return "", false, false, nil
+	}
+	if originalRoomHandoffAlreadyCoversStatus(decision, noticeStatus) {
+		if err := recordRoomNotifiedStatusInTx(ctx, tx, decisionID, decision.Result, noticeStatus, ""); err != nil {
 			return "", false, false, err
 		}
 		return "", false, false, nil
@@ -321,6 +321,9 @@ func recordRoomNotifiedStatusInTx(ctx context.Context, tx pgx.Tx, decisionID str
 	}
 	if originalHandoffStatus != "" && roomOriginalHandoffStatus(currentResult) == "" {
 		patch["room_original_handoff_status"] = originalHandoffStatus
+		if originalHandoffStatus == "succeeded" {
+			patch["room_original_handoff_absent_at_succeeded"] = true
+		}
 	}
 	if targetStatus == "failed_pending_confirmation" {
 		patch["had_pending_confirmation"] = true
