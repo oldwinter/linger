@@ -1558,48 +1558,184 @@ func TestPropertyDrainReasonPreservationAndAckWait_4fc2b2e5b(t *testing.T) {
 			// Simulate one active operation goroutine tracked by operationWG.
 			opCtx, opCancel := context.WithCancelCause(context.Background())
 			opFinished := atomic.Bool{}
+			workerDone := make(chan struct{})
 			d.activeOperations["op-worker"] = &activeOperation{
 				identity: OperationIdentity{OperationID: "op-worker"},
 				cancel:   opCancel,
 			}
 			d.operationWG.Add(1)
 			go func() {
+				defer close(workerDone)
 				defer d.operationWG.Done()
 				<-opCtx.Done()
 				opFinished.Store(true)
 			}()
 
-			if connected && unackedCount > 0 && ackArrives {
-				go func() {
-					time.Sleep(5 * time.Millisecond)
-					for _, id := range ids {
-						_ = ledger.Acknowledge(context.Background(), id, 1)
-					}
-				}()
-			}
+			drainCtx, cancelDrain := context.WithTimeout(context.Background(), 5*time.Second)
+			var helperWG sync.WaitGroup
+			defer func() {
+				cancelDrain()
+				opCancel(nil)
+				d.operationWG.Wait()
+				helperWG.Wait()
+			}()
 
-			timeout := 500 * time.Millisecond
-			if connected && unackedCount > 0 && !ackArrives {
-				timeout = 12 * time.Millisecond
+			if connected && unackedCount > 0 {
+				helperWG.Add(1)
+				if ackArrives {
+					go func() {
+						defer helperWG.Done()
+						select {
+						case <-workerDone:
+						case <-drainCtx.Done():
+							return
+						}
+						timer := time.NewTimer(5 * time.Millisecond)
+						defer timer.Stop()
+						select {
+						case <-timer.C:
+						case <-drainCtx.Done():
+							return
+						}
+						for _, id := range ids {
+							_ = ledger.Acknowledge(context.Background(), id, 1)
+						}
+					}()
+				} else {
+					go func() {
+						defer helperWG.Done()
+						select {
+						case <-workerDone:
+						case <-drainCtx.Done():
+							return
+						}
+						timer := time.NewTimer(15 * time.Millisecond)
+						defer timer.Stop()
+						select {
+						case <-timer.C:
+							cancelDrain()
+						case <-drainCtx.Done():
+						}
+					}()
+				}
 			}
-			drainCtx, cancelDrain := context.WithTimeout(context.Background(), timeout)
-			defer cancelDrain()
 
 			d.DrainAndWait(drainCtx, DesktopQuitStopTasksReason)
+			drainErr := drainCtx.Err()
 
 			if !opFinished.Load() {
 				rt.Fatalf("DrainAndWait returned before WaitForOperations finished active worker")
+			}
+			d.activeMu.Lock()
+			gotReason := d.activeOperations["op-worker"].reason
+			d.activeMu.Unlock()
+			if gotReason != DesktopQuitStopTasksReason {
+				rt.Fatalf("op-worker reason = %q, want %q", gotReason, DesktopQuitStopTasksReason)
 			}
 			if connected && unackedCount > 0 {
 				if ackArrives {
 					if rem := ledger.Unacknowledged(); rem != 0 {
 						rt.Fatalf("DrainAndWait returned early with %d unacknowledged events", rem)
 					}
-				} else if drainCtx.Err() == nil {
-					rt.Fatalf("DrainAndWait returned early without ack or ctx cancellation")
+					if drainErr != nil {
+						rt.Fatalf("DrainAndWait did not finish before ctx ended while waiting for acks: %v", drainErr)
+					}
+				} else {
+					if !errors.Is(drainErr, context.Canceled) {
+						rt.Fatalf("DrainAndWait returned without explicit ctx cancellation (err=%v)", drainErr)
+					}
+					if rem := ledger.Unacknowledged(); rem != unackedCount {
+						rt.Fatalf("unacknowledged events = %d, want %d when ack never arrives", rem, unackedCount)
+					}
 				}
+			} else if drainErr != nil {
+				rt.Fatalf("DrainAndWait unexpectedly waited until ctx ended (connected=%v unacked=%d): %v", connected, unackedCount, drainErr)
 			}
 		})
+	})
+
+	t.Run("DrainAndWaitReturnsWhenCtxExpiresBeforeWorkerCompletes", func(t *testing.T) {
+		ledger := NewMemoryLedger()
+		d := &Daemon{
+			ledger:             ledger,
+			activeOperations:   make(map[string]*activeOperation),
+			preparedOperations: make(map[string]*preparedOperation),
+			providerPrepares:   make(map[string]*providerPrepare),
+			sessionCompacts:    make(map[string]*sessionCompact),
+			ttsStreams:         make(map[string]*ttsStreamEntry),
+			herdrCoreStreams:   make(map[string]*herdrCoreAttachBridge),
+		}
+		d.setGatewayState("connected")
+
+		opCanceled := make(chan struct{})
+		releaseWorker := make(chan struct{})
+		workerExited := atomic.Bool{}
+		var cancelOnce sync.Once
+		d.activeOperations["op-stuck"] = &activeOperation{
+			identity: OperationIdentity{OperationID: "op-stuck"},
+			cancel: func(error) {
+				cancelOnce.Do(func() { close(opCanceled) })
+			},
+		}
+		d.operationWG.Add(1)
+		go func() {
+			defer d.operationWG.Done()
+			<-releaseWorker
+			workerExited.Store(true)
+		}()
+
+		drainCtx, cancelDrain := context.WithCancel(context.Background())
+		drainDone := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() { close(releaseWorker) })
+		}
+		defer func() {
+			cancelDrain()
+			release()
+			d.operationWG.Wait()
+			<-drainDone
+		}()
+
+		go func() {
+			defer close(drainDone)
+			d.DrainAndWait(drainCtx, DesktopQuitStopTasksReason)
+		}()
+
+		select {
+		case <-opCanceled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("DrainAndWait did not cancel active operation op-stuck")
+		}
+
+		select {
+		case <-drainDone:
+			t.Fatal("DrainAndWait returned prematurely while active worker was blocked and drainCtx was live")
+		case <-time.After(25 * time.Millisecond):
+		}
+		if workerExited.Load() {
+			t.Fatal("blocked worker exited before releaseWorker closed")
+		}
+
+		cancelDrain()
+		select {
+		case <-drainDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("DrainAndWait did not return promptly after drainCtx was canceled")
+		}
+
+		if !errors.Is(drainCtx.Err(), context.Canceled) {
+			t.Fatalf("drainCtx.Err() = %v, want context.Canceled", drainCtx.Err())
+		}
+		if workerExited.Load() {
+			t.Fatal("blocked worker exited before releaseWorker closed")
+		}
+		d.activeMu.Lock()
+		gotReason := d.activeOperations["op-stuck"].reason
+		d.activeMu.Unlock()
+		if gotReason != DesktopQuitStopTasksReason {
+			t.Fatalf("op-stuck reason = %q, want %q", gotReason, DesktopQuitStopTasksReason)
+		}
 	})
 }
 
