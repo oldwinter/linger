@@ -627,11 +627,13 @@ func TestAirlockCleanRequestsZeroRegression(t *testing.T) {
 	strictCfg.BlockCategories = []EntityCategory{CategoryPrivateKey, CategoryAPIKey}
 
 	cases := []struct {
-		name     string
-		endpoint string
-		body     map[string]any
-		respJSON string
-		check    func(t *testing.T, fwd string)
+		name         string
+		endpoint     string
+		seedBody     map[string]any
+		seedRespJSON string
+		body         map[string]any
+		respJSON     string
+		check        func(t *testing.T, fwd string)
 	}{
 		{
 			name:     "clean openai chat with tools numbers and string-literal arguments",
@@ -688,6 +690,12 @@ func TestAirlockCleanRequestsZeroRegression(t *testing.T) {
 		{
 			name:     "clean anthropic messages with dated model id and thinking signature",
 			endpoint: "/v1/messages",
+			seedBody: map[string]any{
+				"model":      "claude-sonnet-4-5-20250929",
+				"max_tokens": 512,
+				"messages":   []map[string]any{{"role": "user", "content": "Check release notes."}},
+			},
+			seedRespJSON: `{"content":[{"type":"thinking","thinking":"Checking normal steps.","signature":"EqoBCkYICxgCKkB9z8y7x6w5v4u3t2s1r0q9p8o7n6m5l4k3j2i1h0g"},{"type":"text","text":"Ready."}]}`,
 			body: map[string]any{
 				"model":      "claude-sonnet-4-5-20250929",
 				"max_tokens": 512,
@@ -740,16 +748,34 @@ func TestAirlockCleanRequestsZeroRegression(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var upstreamBody []byte
+			respJSON := tc.respJSON
 			handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				upstreamBody, _ = io.ReadAll(r.Body)
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, tc.respJSON)
+				_, _ = io.WriteString(w, respJSON)
 			}), AirlockConfig{
-				Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
-				Policy:   NewPolicyEngine(strictCfg),
-				Vault:    NewVault(VaultConfig{}),
-				Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+				Detector:      NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+				Policy:        NewPolicyEngine(strictCfg),
+				Vault:         NewVault(VaultConfig{}),
+				Logger:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
+				SessionIDFunc: func(*http.Request) string { return "clean-session-" + tc.name },
 			})
+
+			if tc.seedBody != nil {
+				respJSON = tc.seedRespJSON
+				seedRaw, err := json.Marshal(tc.seedBody)
+				if err != nil {
+					t.Fatalf("marshal seed body: %v", err)
+				}
+				seedReq := httptest.NewRequest(http.MethodPost, tc.endpoint, bytes.NewReader(seedRaw))
+				seedReq.Header.Set("Content-Type", "application/json")
+				seedRec := httptest.NewRecorder()
+				handler.ServeHTTP(seedRec, seedReq)
+				if seedRec.Code != http.StatusOK {
+					t.Fatalf("seed status = %d, want 200 (body=%s)", seedRec.Code, seedRec.Body.String())
+				}
+				respJSON = tc.respJSON
+			}
 
 			raw, err := json.Marshal(tc.body)
 			if err != nil {
