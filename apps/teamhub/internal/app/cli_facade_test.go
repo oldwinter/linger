@@ -387,6 +387,18 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 			want: "sig=[REDACTED]",
 		},
 		{
+			in:   `sig=sig=token="fixture"`,
+			want: "sig=sig=[REDACTED]",
+		},
+		{
+			in:   "sig=sig=token={fixture}",
+			want: "sig=sig=[REDACTED]",
+		},
+		{
+			in:   `sig=sig=token= "fixture"`,
+			want: "sig=sig=[REDACTED]",
+		},
+		{
 			in:   "sig=sig=",
 			want: "[REDACTED]",
 		},
@@ -457,6 +469,11 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 		{
 			in:            "sig=\u2029token={fixture}",
 			wantSensitive: "sig=\u2029[REDACTED]",
+			wantRationale: "sig= [REDACTED]",
+		},
+		{
+			in:            "sig=\u2028sig=sig=",
+			wantSensitive: "sig=\u2028[REDACTED]",
 			wantRationale: "sig= [REDACTED]",
 		},
 	} {

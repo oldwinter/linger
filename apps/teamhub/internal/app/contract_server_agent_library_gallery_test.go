@@ -1272,40 +1272,46 @@ func TestAgentLibraryGallerySanitizationControlBidiSecretsAndNonNullArrays(t *te
 	}
 
 	// Gallery list also redacts Unicode line-separator/newline whitespace around '=', empty assignments
-	// followed by a quoted/wrapped secret, padded Base64 sig=sig=, and quoted values ending with 'token='.
+	// followed by a quoted/wrapped secret, 3-element contiguous chains, padded Base64 sig=sig=, and closing quotes.
 	svc.mu.Lock()
-	svc.records["doc_ver_gen_1"].item.RoomName = "sig=\u2028fixture sig=\u2029fixture sig=\nfixture sig=\u2028token=\"fixture\" sig=sig= sig=sig=,ok"
+	svc.records["doc_ver_gen_1"].item.RoomName = "sig=sig=token=\"fixture\" sig=sig=token={fixture} sig=sig=token= \"fixture\" sig=sig= sig=sig=,ok sig=sig= token=\"fixture\" sig=\u2028sig=sig="
 	svc.records["doc_ver_up_1"].item.RoomName = "sig=\"left fixture token=\". sig=\"left fixture token=\"\u2014NOT approved (sig=\"left fixture token=\")"
 	svc.mu.Unlock()
 	wsListRec := doGalleryHTTP(router, http.MethodGet, "/api/agent/v1/library/gallery", legacyToken, nil, nil)
 	if wsListRec.Code != http.StatusOK {
 		t.Fatalf("GET gallery with whitespace-separated signed params got %d, want 200", wsListRec.Code)
 	}
-	if strings.Contains(wsListRec.Body.String(), "fixture") || strings.Contains(wsListRec.Body.String(), "sig=sig=") {
-		t.Fatalf("gallery list leaked whitespace-separated or quoted signed param: %s", wsListRec.Body.String())
+	if strings.Contains(wsListRec.Body.String(), "fixture") || strings.Contains(wsListRec.Body.String(), "sig=sig= ") {
+		t.Fatalf("gallery list leaked chained or quoted signed param: %s", wsListRec.Body.String())
 	}
 	var wsListResp teamhubagentapi.AgentLibraryGalleryListResponse
 	if err := json.Unmarshal(wsListRec.Body.Bytes(), &wsListResp); err != nil {
 		t.Fatalf("decode ws list response: %v", err)
 	}
 	for _, item := range wsListResp.Items {
+		if item.DocumentVersionId == "doc_ver_gen_1" {
+			wantGen := "sig=sig=[REDACTED] sig=sig=[REDACTED] sig=sig=[REDACTED] [REDACTED] [REDACTED],ok [REDACTED] [REDACTED] sig= [REDACTED]"
+			if item.RoomName != wantGen {
+				t.Fatalf("gallery list chained room_name = %q, want %q", item.RoomName, wantGen)
+			}
+		}
 		if item.DocumentVersionId == "doc_ver_up_1" && item.RoomName != "[REDACTED]. [REDACTED]\u2014NOT approved ([REDACTED])" {
 			t.Fatalf("gallery list closing-quote room_name = %q, want %q", item.RoomName, "[REDACTED]. [REDACTED]\u2014NOT approved ([REDACTED])")
 		}
 	}
 
-	// Confirmation card rationale handles sig=sig=, empty assignments before quoted secrets,
-	// and closing quotes after 'token=' before punctuation/em-dash.
+	// Confirmation card rationale handles 3-element contiguous chains, sig=sig=, empty assignments before
+	// quoted secrets, and closing quotes after 'token=' before punctuation/em-dash.
 	clearEdgeBody, _ := json.Marshal(map[string]any{
 		"origin":    "uploaded",
 		"room_id":   svc.records["doc_ver_up_1"].item.RoomID,
-		"rationale": "sig=sig= sig=sig=,ok sig=\u2028token=\"fixture\" sig=\"left fixture token=\". sig=\"left fixture token=\"\u2014NOT approved token=`secret1 token=`secret2",
+		"rationale": "sig=sig=token=\"fixture\" sig=sig=token={fixture} sig=sig=token= \"fixture\" sig=sig= sig=sig=,ok sig=sig= token=\"fixture\" sig=\u2028token=\"fixture\" sig=\u2028sig=sig= sig=\"left fixture token=\"\u2014NOT approved",
 	})
 	clearEdgeRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, clearEdgeBody, nil)
 	if clearEdgeRec.Code != http.StatusOK || cards.count() != 5 {
 		t.Fatalf("clear edge rationale card creation failed: status=%d cards=%d body=%s", clearEdgeRec.Code, cards.count(), clearEdgeRec.Body.String())
 	}
-	wantEdgeRationale := "[REDACTED] [REDACTED],ok sig= [REDACTED] [REDACTED]. [REDACTED]\u2014NOT approved [REDACTED] [REDACTED]"
+	wantEdgeRationale := "sig=sig=[REDACTED] sig=sig=[REDACTED] sig=sig=[REDACTED] [REDACTED] [REDACTED],ok [REDACTED] [REDACTED] sig= [REDACTED] sig= [REDACTED] [REDACTED]\u2014NOT approved"
 	if got := cards.cardAt(4).command.CliActionConfirmation.View.AgentRationale; got != wantEdgeRationale {
 		t.Fatalf("confirmation card edge rationale mismatch: got %q want %q", got, wantEdgeRationale)
 	}

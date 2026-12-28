@@ -530,7 +530,8 @@ func redactSignedParams(value string) string {
 	}
 	skipEmpty := make([]bool, len(validMatches))
 	hasDirectValue := make([]bool, len(validMatches))
-	hasTargetValue := make([]bool, len(validMatches))
+	contiguousChainHasDirectValue := make([]bool, len(validMatches))
+	hasAnyRedaction := make([]bool, len(validMatches))
 	cursor := len(value)
 	var seenQuoteOnLine [3]bool
 	for i := len(validMatches) - 1; i >= 0; i-- {
@@ -550,18 +551,23 @@ func redactSignedParams(value string) string {
 				seenQuoteOnLine[signedParamQuoteSlot(byte(r))] = true
 			}
 		}
-		if i+1 < len(validMatches) && validMatches[i+1].keyStart == m.valStart {
-			nextHasTarget := (m.valStart > m.eqEnd && hasTargetValue[i+1]) ||
-				(m.valStart == m.eqEnd && !skipEmpty[i+1] && hasDirectValue[i+1])
-			if nextHasTarget {
-				skipEmpty[i] = true
-				hasTargetValue[i] = true
-				continue
-			}
+		contiguousLink := i+1 < len(validMatches) && m.eqEnd == validMatches[i+1].keyStart
+		spacedLink := !contiguousLink && i+1 < len(validMatches) && m.valStart == validMatches[i+1].keyStart
+		if !contiguousLink && !spacedLink {
+			hasDirectValue[i] = signedParamHasDirectValue(value, m.valStart, &state, seenQuoteOnLine)
 		}
-		hasDirectValue[i] = signedParamHasDirectValue(value, m.valStart, &state, seenQuoteOnLine)
-		hasTargetValue[i] = hasDirectValue[i]
-		if hasDirectValue[i] && m.valStart < len(value) {
+		if hasDirectValue[i] {
+			contiguousChainHasDirectValue[i] = true
+		} else if contiguousLink {
+			contiguousChainHasDirectValue[i] = contiguousChainHasDirectValue[i+1]
+		}
+		if contiguousLink {
+			skipEmpty[i] = contiguousChainHasDirectValue[i+1]
+		} else if spacedLink {
+			skipEmpty[i] = hasAnyRedaction[i+1]
+		}
+		hasAnyRedaction[i] = hasDirectValue[i] || skipEmpty[i] || contiguousLink
+		if !skipEmpty[i] && hasDirectValue[i] && m.valStart < len(value) {
 			if closeDelim, wrapped := signedParamWrapperClose(value[m.valStart]); wrapped && closeDelim == value[m.valStart] {
 				state.signedValStarts[m.valStart] = struct{}{}
 			}
