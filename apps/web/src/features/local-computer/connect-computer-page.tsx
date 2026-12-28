@@ -71,6 +71,13 @@ interface LatestConnectContext {
   readonly contextKey: string | null;
 }
 
+class SupersededEnrollmentAttemptError extends Error {
+  constructor() {
+    super("Superseded enrollment attempt");
+    this.name = "SupersededEnrollmentAttemptError";
+  }
+}
+
 function extractVerifiedSession(data: unknown): VerifiedSession | null {
   if (typeof data !== "object" || data === null) return null;
   const record = data as {
@@ -114,7 +121,13 @@ export function ConnectComputerPage({
   const queryClient = useQueryClient();
   const location = useLocation();
   const sessionQueryOptions = teamHubSessionQueryOptions(client);
-  const session = useQuery(sessionQueryOptions);
+  const [sessionRemoved, setSessionRemoved] = useState(false);
+  const [, setSessionCacheEpoch] = useState(0);
+  const sessionRemovedRef = useRef(false);
+  const session = useQuery({
+    ...sessionQueryOptions,
+    enabled: !sessionRemoved,
+  });
   const tenants = useQuery(teamHubTenantsQueryOptions(client));
   const [requestedTenantId, setRequestedTenantId] = useState("");
   const [replacement, setReplacement] = useState<ReplacementState | null>(null);
@@ -127,8 +140,11 @@ export function ConnectComputerPage({
     tenants.data?.items[0];
 
   const verifiedSession =
-    session.status === "success" ? extractVerifiedSession(session.data) : null;
+    !sessionRemoved && session.status === "success"
+      ? extractVerifiedSession(session.data)
+      : null;
   const sessionUnavailable =
+    sessionRemoved ||
     session.isError ||
     (session.status === "success" && verifiedSession === null);
   const contextKey =
@@ -172,9 +188,9 @@ export function ConnectComputerPage({
     contextKey: null,
   });
   const sessionRefetchTrackerRef = useRef({
-    fetchStartUpdateCount: 0,
+    completedFetchGen: 0,
     inconclusiveAttemptId: null as number | null,
-    sawFetching: false,
+    startedFetchGen: 0,
   });
 
   useEffect(() => {
@@ -200,27 +216,76 @@ export function ConnectComputerPage({
       }
       const tracker = sessionRefetchTrackerRef.current;
       if (event.type === "removed") {
-        tracker.sawFetching = false;
+        sessionRemovedRef.current = true;
         tracker.inconclusiveAttemptId = attemptSeqRef.current;
-        return;
-      }
-      const state = event.query.state;
-      if (state.fetchStatus === "fetching") {
-        if (!tracker.sawFetching) {
-          tracker.sawFetching = true;
-          tracker.fetchStartUpdateCount = state.dataUpdateCount;
+        if (mountedRef.current) {
+          setSessionRemoved(true);
+          setSessionCacheEpoch((epoch) => epoch + 1);
         }
         return;
       }
-      if (tracker.sawFetching) {
-        tracker.sawFetching = false;
+      if (event.type === "added") {
+        const addedState = event.query.state;
         if (
-          state.status !== "success" ||
-          state.dataUpdateCount <= tracker.fetchStartUpdateCount
+          sessionRemovedRef.current &&
+          (addedState.status !== "pending" ||
+            addedState.fetchStatus === "fetching")
         ) {
-          tracker.inconclusiveAttemptId = attemptSeqRef.current;
-        } else if (tracker.inconclusiveAttemptId === attemptSeqRef.current) {
-          tracker.inconclusiveAttemptId = null;
+          sessionRemovedRef.current = false;
+          if (mountedRef.current) {
+            setSessionRemoved(false);
+            setSessionCacheEpoch((epoch) => epoch + 1);
+          }
+        }
+        return;
+      }
+      if (event.type !== "updated") {
+        return;
+      }
+      const state = event.query.state;
+      const action = event.action;
+      if (action.type === "fetch") {
+        tracker.startedFetchGen += 1;
+        if (sessionRemovedRef.current) {
+          sessionRemovedRef.current = false;
+          if (mountedRef.current) {
+            setSessionRemoved(false);
+            setSessionCacheEpoch((epoch) => epoch + 1);
+          }
+        }
+        return;
+      }
+      if (action.type === "success") {
+        if (!action.manual) {
+          tracker.completedFetchGen = Math.max(
+            tracker.completedFetchGen + 1,
+            tracker.startedFetchGen,
+          );
+          if (tracker.inconclusiveAttemptId === attemptSeqRef.current) {
+            tracker.inconclusiveAttemptId = null;
+          }
+        }
+        if (sessionRemovedRef.current) {
+          sessionRemovedRef.current = false;
+          if (mountedRef.current) {
+            setSessionRemoved(false);
+            setSessionCacheEpoch((epoch) => epoch + 1);
+          }
+        }
+        return;
+      }
+      if (
+        action.type === "error" ||
+        (state.fetchStatus === "idle" &&
+          tracker.startedFetchGen > tracker.completedFetchGen)
+      ) {
+        tracker.inconclusiveAttemptId = attemptSeqRef.current;
+      }
+      if (sessionRemovedRef.current && state.status === "error") {
+        sessionRemovedRef.current = false;
+        if (mountedRef.current) {
+          setSessionRemoved(false);
+          setSessionCacheEpoch((epoch) => epoch + 1);
         }
       }
     });
@@ -292,28 +357,41 @@ export function ConnectComputerPage({
         );
       }
       if (!query.promise) return false;
-      const beforeUpdateCount = liveState.dataUpdateCount;
+      const completedBefore =
+        sessionRefetchTrackerRef.current.completedFetchGen;
       try {
         await query.promise;
         const afterState = queryClient.getQueryState(
           sessionQueryOptions.queryKey,
         );
-        // Reject if verification failed or reverted (e.g. cancelled query)
-        // without advancing dataUpdateCount via a fresh successful response.
-        verificationInconclusive =
-          !afterState ||
-          afterState.status !== "success" ||
-          afterState.dataUpdateCount <= beforeUpdateCount;
+        // Require a real non-manual fetch success (not merely a manual
+        // setQueryData write followed by a cancelled/reverted refetch).
+        const fetchActuallySucceeded =
+          sessionRefetchTrackerRef.current.completedFetchGen >
+            completedBefore && afterState?.status === "success";
+        verificationInconclusive = !fetchActuallySucceeded;
+        if (verificationInconclusive) {
+          sessionRefetchTrackerRef.current.inconclusiveAttemptId =
+            attempt.attemptId;
+        }
       } catch {
         // Cancelled or failed verification; never trust reverted cached success
-        // unless a subsequent refetch succeeds.
+        // unless a subsequent real fetch succeeds.
         verificationInconclusive = true;
+        sessionRefetchTrackerRef.current.inconclusiveAttemptId =
+          attempt.attemptId;
       }
     }
   }
 
   const enrollment = useMutation({
+    retry: false,
     mutationFn: async (attempt: EnrollmentAttempt) => {
+      // Synchronously revalidate live session right before network dispatch to
+      // close TanStack Query's async mutate() -> mutationFn gap.
+      if (!isAttemptLiveSessionValidSync(attempt)) {
+        throw new SupersededEnrollmentAttemptError();
+      }
       return await teamHubData(
         client.api.POST("/v0/tenants/{tenantId}/local-computer-enrollments", {
           params: { path: { tenantId: attempt.tenantId } },
@@ -355,6 +433,9 @@ export function ConnectComputerPage({
       navigateToCallback(callback.toString());
     },
     onError: async (error, attempt) => {
+      if (error instanceof SupersededEnrollmentAttemptError) {
+        return;
+      }
       while (
         queryClient.getQueryState(sessionQueryOptions.queryKey)?.fetchStatus ===
         "fetching"
@@ -425,9 +506,9 @@ export function ConnectComputerPage({
     setEnrollmentErrorContext(null);
     const attemptId = ++attemptSeqRef.current;
     sessionRefetchTrackerRef.current = {
-      fetchStartUpdateCount: 0,
+      completedFetchGen: 0,
       inconclusiveAttemptId: null,
-      sawFetching: false,
+      startedFetchGen: 0,
     };
     activeActionRef.current = { attemptId, kind: "enroll" };
     try {
@@ -615,14 +696,18 @@ export function ConnectComputerPage({
             >
               <span>
                 {t(
-                  session.isError
+                  session.isError || sessionRemoved
                     ? authMessages.sessionExpired
                     : authMessages.sessionNotEstablished,
                 )}
               </span>
               <Button
                 disabled={session.isFetching}
-                onClick={() => void session.refetch()}
+                onClick={() => {
+                  sessionRemovedRef.current = false;
+                  setSessionRemoved(false);
+                  void session.refetch();
+                }}
                 size="compact"
                 tone="secondary"
                 type="button"

@@ -1092,18 +1092,44 @@ describe("ConnectComputerPage", () => {
         .getQueryCache()
         .find({ queryKey: teamHubSessionQueryKey, exact: true });
       expect(sessionQuery?.promise).toBeDefined();
+      const sessionPromise = sessionQuery!.promise!;
 
-      // Resolve enrollment so onSuccess attaches its continuation to sessionQuery.promise,
-      // then queue session replacement (s9) right after sessionQuery.promise resolves
-      // (before onSuccess's continuation executes side effects).
+      // Explicit continuation-registration barrier: intercept the await on
+      // sessionQuery.promise via a custom thenable so we resume strictly AFTER
+      // awaitPendingSessionRefetches registers its continuation on sessionPromise.
+      let resolveContinuationAttached!: () => void;
+      const continuationAttached = new Promise<void>((resolve) => {
+        resolveContinuationAttached = resolve;
+      });
+      const trackedThenable = {
+        then(
+          onFulfilled?: ((value: unknown) => unknown) | null,
+          onRejected?: ((reason: unknown) => unknown) | null,
+        ) {
+          const next = sessionPromise.then(onFulfilled, onRejected);
+          resolveContinuationAttached();
+          return next;
+        },
+      };
+      Object.defineProperty(sessionQuery, "promise", {
+        configurable: true,
+        value: trackedThenable,
+        writable: true,
+      });
+
       resolveEnrollment({
         authorization_code: "c".repeat(43),
         computer_id: "computer-1",
         enrollment_id: "enrollment-microtask",
         expires_at: "2026-07-30T12:00:00Z",
       });
-      await Promise.resolve();
-      void sessionQuery!.promise!.then(() => {
+      await continuationAttached;
+      Object.defineProperty(sessionQuery, "promise", {
+        configurable: true,
+        value: sessionPromise,
+        writable: true,
+      });
+      void sessionPromise.then(() => {
         queryClient.setQueryData(teamHubSessionQueryKey, {
           account_id: runtime.seed.identity.account.id,
           created_at: "2026-10-15T00:00:00Z",
@@ -1175,11 +1201,41 @@ describe("ConnectComputerPage", () => {
       void queryClient.refetchQueries({ queryKey: teamHubSessionQueryKey });
       await waitFor(() => expect(resolveRefetch).toBeDefined());
 
+      const sessionQuery = queryClient
+        .getQueryCache()
+        .find({ queryKey: teamHubSessionQueryKey, exact: true });
+      const sessionPromise = sessionQuery!.promise!;
+      let resolveContinuationAttached!: () => void;
+      const continuationAttached = new Promise<void>((resolve) => {
+        resolveContinuationAttached = resolve;
+      });
+      const trackedThenable = {
+        then(
+          onFulfilled?: ((value: unknown) => unknown) | null,
+          onRejected?: ((reason: unknown) => unknown) | null,
+        ) {
+          const next = sessionPromise.then(onFulfilled, onRejected);
+          resolveContinuationAttached();
+          return next;
+        },
+      };
+      Object.defineProperty(sessionQuery, "promise", {
+        configurable: true,
+        value: trackedThenable,
+        writable: true,
+      });
+
       resolveEnrollment({
         authorization_code: "c".repeat(43),
         computer_id: "computer-1",
         enrollment_id: "enrollment-cancelled-refetch",
         expires_at: "2026-07-30T12:00:00Z",
+      });
+      await continuationAttached;
+      Object.defineProperty(sessionQuery, "promise", {
+        configurable: true,
+        value: sessionPromise,
+        writable: true,
       });
       await queryClient.cancelQueries({ queryKey: teamHubSessionQueryKey });
       await flushPending(queryClient);
@@ -1211,10 +1267,261 @@ describe("ConnectComputerPage", () => {
       });
       await waitFor(() => expect(connectButton).toBeEnabled());
 
-      queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
-      fireEvent.click(connectButton);
+      act(() => {
+        queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
+        fireEvent.click(connectButton);
+      });
       await flushPending(queryClient);
       expect(createEnrollment).not.toHaveBeenCalled();
+    }
+  });
+
+  it("rejects cancelled session refetch even after manual setQueryData bump (P1-1), aborts stale mutate->mutationFn attempts with 0 POSTs (P2-1), and reactively recovers from idle session cache removal (P2-2)", async () => {
+    const flushPending = async (queryClient: QueryClient) => {
+      await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    // P1-1: manual setQueryData (bumping dataUpdateCount) + cancelled refetch MUST stay inconclusive (0 publishes, 0 redirects, 0 stale errors).
+    {
+      const runtime = createTestTeamHubRuntime();
+      let holdNextRefetch = false;
+      let resolveRefetch!: (value: unknown) => void;
+      runtime.server.on("GET", "/v0/session", () => {
+        if (!holdNextRefetch) {
+          return {
+            account_id: runtime.seed.identity.account.id,
+            created_at: "2026-10-15T00:00:00Z",
+            expires_at: "2026-10-16T00:00:00Z",
+            id: "s1",
+            identity: runtime.seed.identity,
+          };
+        }
+        return new Promise((resolve) => {
+          resolveRefetch = resolve;
+        });
+      });
+      let resolveEnrollment!: (value: unknown) => void;
+      serveEnrollment(
+        runtime,
+        () =>
+          new Promise((resolve) => {
+            resolveEnrollment = resolve;
+          }),
+      );
+      const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      renderStrictPage(
+        runtime,
+        navigateToCallback,
+        validConnectPath(),
+        false,
+        queryClient,
+      );
+
+      const connectButton = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() => expect(connectButton).toBeEnabled());
+      fireEvent.click(connectButton);
+      await waitFor(() => expect(resolveEnrollment).toBeDefined());
+
+      holdNextRefetch = true;
+      void queryClient.refetchQueries({ queryKey: teamHubSessionQueryKey });
+      await waitFor(() => expect(resolveRefetch).toBeDefined());
+
+      // Manual cache write bumps dataUpdateCount (like session-activity touch) before cancellation.
+      act(() => {
+        queryClient.setQueryData(teamHubSessionQueryKey, (prev) => prev);
+      });
+      await act(async () => {
+        await queryClient.cancelQueries({ queryKey: teamHubSessionQueryKey });
+      });
+
+      resolveEnrollment({
+        authorization_code: "c".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-manual-set-then-cancel",
+        expires_at: "2026-07-30T12:00:00Z",
+      });
+      await flushPending(queryClient);
+      expect(navigateToCallback).not.toHaveBeenCalled();
+
+      // A real qualifying replacement fetch succeeds -> next attempt succeeds cleanly.
+      holdNextRefetch = false;
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: teamHubSessionQueryKey });
+      });
+      fireEvent.click(connectButton);
+      await waitFor(() => expect(resolveEnrollment).toBeDefined());
+      resolveEnrollment({
+        authorization_code: "d".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-after-real-refetch",
+        expires_at: "2026-07-30T12:00:00Z",
+      });
+      await waitFor(() => expect(navigateToCallback).toHaveBeenCalledOnce());
+      cleanup();
+    }
+
+    // P2-1: swapping or removing session synchronously right after clicking Connect (before mutationFn runs) sends 0 POSTs.
+    {
+      const runtime = createTestTeamHubRuntime();
+      const createEnrollment = serveEnrollment(runtime, () => ({
+        authorization_code: "e".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-should-not-fire",
+        expires_at: "2026-07-30T12:00:00Z",
+      }));
+      const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      renderStrictPage(
+        runtime,
+        navigateToCallback,
+        validConnectPath(),
+        false,
+        queryClient,
+      );
+
+      const connectButton = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() => expect(connectButton).toBeEnabled());
+
+      // Click Connect and synchronously replace session with s9 before mutationFn enters.
+      act(() => {
+        fireEvent.click(connectButton);
+        queryClient.setQueryData(teamHubSessionQueryKey, {
+          account_id: runtime.seed.identity.account.id,
+          created_at: "2026-10-15T00:00:00Z",
+          expires_at: "2026-10-16T00:00:00Z",
+          id: "s9",
+          identity: runtime.seed.identity,
+        });
+      });
+      await flushPending(queryClient);
+      expect(createEnrollment).not.toHaveBeenCalled();
+      expect(navigateToCallback).not.toHaveBeenCalled();
+      expect(screen.queryByRole("alert")).toBeNull();
+
+      // Lock was released cleanly -> next click under live s9 succeeds.
+      await waitFor(() => expect(connectButton).toBeEnabled());
+      fireEvent.click(connectButton);
+      await waitFor(() => expect(createEnrollment).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(navigateToCallback).toHaveBeenCalledOnce());
+      cleanup();
+    }
+
+    // P2-2: idle removeQueries clears stale email, disables Connect, shows alert + Try again, rebinds s9 with live observer, and leaves 0 observers on unmount.
+    {
+      const runtime = createTestTeamHubRuntime();
+      const createEnrollment = serveEnrollment(runtime, () => ({
+        authorization_code: "f".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-after-rebind",
+        expires_at: "2026-07-30T12:00:00Z",
+      }));
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const mounted = renderStrictPage(
+        runtime,
+        vi.fn(),
+        validConnectPath(),
+        false,
+        queryClient,
+      );
+
+      const connectButton = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() => expect(connectButton).toBeEnabled());
+      expect(await screen.findByText(/Signed in as/)).toHaveTextContent(
+        "jenny",
+      );
+
+      // Remove session query while idle: stale email must disappear, Connect disabled, alert + Try again visible.
+      act(() => {
+        queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
+      });
+      await waitFor(() => expect(connectButton).toBeDisabled());
+      expect(screen.queryByText(/Signed in as/)).toBeNull();
+      expect(screen.getByRole("alert")).toBeVisible();
+      expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+
+      fireEvent.click(connectButton);
+      fireEvent.click(connectButton);
+      fireEvent.click(connectButton);
+      expect(createEnrollment).not.toHaveBeenCalled();
+
+      // Replacing with s9 rebinds live observer and surfaces s9 identity.
+      act(() => {
+        queryClient.setQueryData(teamHubSessionQueryKey, {
+          account_id: runtime.seed.identity.account.id,
+          created_at: "2026-10-15T00:00:00Z",
+          expires_at: "2026-10-16T00:00:00Z",
+          id: "s9",
+          identity: {
+            ...runtime.seed.identity,
+            account: {
+              ...runtime.seed.identity.account,
+              email: "rebound-s9@example.com",
+            },
+          },
+        });
+      });
+      expect(await screen.findByText(/Signed in as/)).toHaveTextContent(
+        "rebound-s9@example.com",
+      );
+      await waitFor(() => expect(connectButton).toBeEnabled());
+      const reboundQuery = queryClient
+        .getQueryCache()
+        .find({ queryKey: teamHubSessionQueryKey, exact: true });
+      expect(reboundQuery?.getObserversCount()).toBe(1);
+
+      // Unmount leaves 0 lingering observers.
+      mounted.unmount();
+      expect(reboundQuery?.getObserversCount()).toBe(0);
+    }
+
+    // P2-2 recovery via Try again button after idle removal.
+    {
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      renderStrictPage(
+        runtime,
+        vi.fn(),
+        validConnectPath(),
+        false,
+        queryClient,
+      );
+      const connectButton = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() => expect(connectButton).toBeEnabled());
+
+      act(() => {
+        queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
+      });
+      const retryButton = await screen.findByRole("button", {
+        name: "Try again",
+      });
+      expect(connectButton).toBeDisabled();
+
+      fireEvent.click(retryButton);
+      await waitFor(() => expect(connectButton).toBeEnabled());
+      expect(await screen.findByText(/Signed in as/)).toHaveTextContent(
+        "jenny",
+      );
     }
   });
 
@@ -1276,12 +1583,16 @@ describe("ConnectComputerPage", () => {
 
       // P2-2: if live session cache is removed right before clicking Replace, callback is blocked synchronously.
       const savedSession = queryClient.getQueryData(teamHubSessionQueryKey);
-      queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
-      fireEvent.click(
-        screen.getByRole("button", { name: "Replace local identity" }),
-      );
+      act(() => {
+        queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
+        fireEvent.click(
+          screen.getByRole("button", { name: "Replace local identity" }),
+        );
+      });
       expect(navigateToCallback).not.toHaveBeenCalled();
-      queryClient.setQueryData(teamHubSessionQueryKey, savedSession);
+      act(() => {
+        queryClient.setQueryData(teamHubSessionQueryKey, savedSession);
+      });
 
       // Navigate A -> B -> A: stale replacement prompt MUST be cleared and reconnect re-enabled.
       act(() => {

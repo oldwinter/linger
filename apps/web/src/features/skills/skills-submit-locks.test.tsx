@@ -1128,6 +1128,153 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
         cleanup();
       }
 
+      // Part 1c (P2-3): Canonically identical write-mode edits (case change, trailing whitespace, edit-then-undo)
+      // after partial binding failure reuse the published manifest (0 duplicate POSTs), while genuinely
+      // different content publishes a new manifest with a fresh key.
+      {
+        const runtime = createTestTeamHubRuntime();
+        const queryClient = new QueryClient({
+          defaultOptions: { queries: { retry: false } },
+        });
+        const onManifestPublished = vi.fn();
+        const onClose = vi.fn();
+        const putAttempts: string[] = [];
+        const postKeys: string[] = [];
+        let failAgentB = true;
+        let versionSeq = 0;
+
+        runtime.server
+          .on("POST", CATALOG_ROUTE, ({ request }) => {
+            versionSeq += 1;
+            postKeys.push(request.headers.get("Idempotency-Key") ?? "");
+            return {
+              ...BASE_MANIFEST,
+              manifest_version: `1.0.${versionSeq}`,
+              package_name: "qa-skill",
+              skill_id: `skill-canonical-${versionSeq}`,
+            };
+          })
+          .on("GET", BINDINGS_ROUTE, () => ({
+            binding_version: 3,
+            items: [],
+          }))
+          .on("PUT", BINDING_PUT_ROUTE, ({ params }) => {
+            putAttempts.push(params.agentId ?? "");
+            if (params.agentId === "agent-b" && failAgentB) {
+              return teamHubErrorResponse(503, "UNAVAILABLE", "Agent B busy");
+            }
+            return {
+              id: `binding-${params.agentId}`,
+              skill: {
+                ...BASE_MANIFEST,
+                manifest_version: `1.0.${versionSeq}`,
+                skill_id: `skill-canonical-${versionSeq}`,
+              },
+            };
+          });
+
+        render(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <SkillUploadDialog
+                  agents={[
+                    makeAgent("agent-a", "Alpha"),
+                    makeAgent("agent-b", "Beta"),
+                    makeAgent("agent-c", "Gamma"),
+                  ]}
+                  onClose={onClose}
+                  onManifestPublished={onManifestPublished}
+                  tenantId="tenant-qa"
+                />
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+
+        const nameInput = screen.getByLabelText("Skill name (slash slug)");
+        const descInput = screen.getByLabelText("Description");
+        fireEvent.change(nameInput, { target: { value: "qa-skill" } });
+        fireEvent.change(descInput, {
+          target: { value: "Verify release checklist." },
+        });
+        fireEvent.click(screen.getByLabelText("Alpha"));
+        fireEvent.click(screen.getByLabelText("Beta"));
+        fireEvent.click(screen.getByRole("button", { name: "Create & Bind" }));
+
+        expect(await screen.findByRole("status")).toHaveTextContent("Beta");
+        expect(runtime.server.requestsTo("POST", CATALOG_ROUTE)).toHaveLength(
+          1,
+        );
+        expect(putAttempts).toEqual(["agent-a", "agent-b"]);
+
+        // Normalization-equivalent edits: case change + trailing whitespace + edit-then-undo + adding Gamma.
+        fireEvent.change(nameInput, { target: { value: "temporary-other" } });
+        fireEvent.change(nameInput, { target: { value: "QA-SKILL" } });
+        fireEvent.change(descInput, {
+          target: { value: "Verify release checklist.   " },
+        });
+        fireEvent.click(screen.getByLabelText("Gamma"));
+        failAgentB = false;
+
+        fireEvent.click(screen.getByRole("button", { name: "Create & Bind" }));
+        await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+        expect(runtime.server.requestsTo("POST", CATALOG_ROUTE)).toHaveLength(
+          1,
+        );
+        expect(putAttempts).toEqual([
+          "agent-a",
+          "agent-b",
+          "agent-b",
+          "agent-c",
+        ]);
+        expect(onManifestPublished).toHaveBeenCalledTimes(1);
+        cleanup();
+
+        // Genuinely different canonical content publishes a new manifest with a distinct key.
+        const onCloseFresh = vi.fn();
+        failAgentB = true;
+        render(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <SkillUploadDialog
+                  agents={[
+                    makeAgent("agent-a", "Alpha"),
+                    makeAgent("agent-b", "Beta"),
+                  ]}
+                  onClose={onCloseFresh}
+                  onManifestPublished={onManifestPublished}
+                  tenantId="tenant-qa"
+                />
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+
+        fireEvent.change(screen.getByLabelText("Skill name (slash slug)"), {
+          target: { value: "qa-skill" },
+        });
+        fireEvent.change(screen.getByLabelText("Description"), {
+          target: { value: "First canonical description." },
+        });
+        fireEvent.click(screen.getByLabelText("Alpha"));
+        fireEvent.click(screen.getByLabelText("Beta"));
+        fireEvent.click(screen.getByRole("button", { name: "Create & Bind" }));
+        expect(await screen.findByRole("status")).toHaveTextContent("Beta");
+        expect(postKeys).toHaveLength(2);
+
+        fireEvent.change(screen.getByLabelText("Description"), {
+          target: { value: "Genuinely updated description." },
+        });
+        failAgentB = false;
+        fireEvent.click(screen.getByRole("button", { name: "Create & Bind" }));
+        await waitFor(() => expect(onCloseFresh).toHaveBeenCalledTimes(1));
+        expect(postKeys).toHaveLength(3);
+        expect(postKeys[2]).not.toBe(postKeys[1]);
+        cleanup();
+      }
+
       // Part 2: True synchronous MutationCache.prototype.build throw unlocks SkillUploadDialog for retry.
       {
         const runtime = createTestTeamHubRuntime();

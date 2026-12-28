@@ -151,8 +151,9 @@ function ScopedSkillUploadDialog({
     : selectedAgentIds.filter((id) => availableAgentIds.has(id)).sort();
 
   function markContentChanged(clearRetryKey = false) {
+    // Keep any saved publication record until submit time so normalization-
+    // equivalent edits (or edit-then-undo) can still match canonical output.
     draftGenRef.current += 1;
-    publishedManifestRef.current = null;
     setPartialWarning(null);
     if (clearRetryKey) {
       submitKeyRef.current = null;
@@ -400,16 +401,35 @@ function ScopedSkillUploadDialog({
     setValidationError(null);
     setPartialWarning(null);
     const currentFile = mode === "upload" ? selectedFile : null;
+    const normalizedWriteSlug =
+      mode === "write" ? normalizeSkillSlug(name) : "";
+    const canonicalWriteMarkdown =
+      mode === "write" &&
+      isValidSkillName(normalizedWriteSlug) &&
+      description.trim().length > 0
+        ? buildSkillMarkdown({
+            body,
+            description,
+            name: normalizedWriteSlug,
+          })
+        : null;
     const contentFingerprint =
       mode === "write"
-        ? JSON.stringify([
-            tenantId,
-            fixedAgentId ?? "",
-            "write",
-            normalizeSkillSlug(name),
-            description,
-            body,
-          ])
+        ? canonicalWriteMarkdown !== null
+          ? JSON.stringify([
+              tenantId,
+              fixedAgentId ?? "",
+              "write",
+              canonicalWriteMarkdown,
+            ])
+          : JSON.stringify([
+              tenantId,
+              fixedAgentId ?? "",
+              "write-invalid",
+              normalizedWriteSlug,
+              description,
+              body,
+            ])
         : JSON.stringify([
             tenantId,
             fixedAgentId ?? "",
@@ -418,14 +438,17 @@ function ScopedSkillUploadDialog({
             selectedFile?.size ?? -1,
             selectedFile?.lastModified ?? -1,
           ]);
+    const hasSubmittableContent =
+      mode === "write" ? canonicalWriteMarkdown !== null : currentFile !== null;
     const existingPublication =
       !fixedAgentId &&
+      hasSubmittableContent &&
       publishedManifestRef.current !== null &&
       publishedManifestRef.current.contentFingerprint === contentFingerprint &&
       (mode !== "upload" || publishedManifestRef.current.file === currentFile)
         ? publishedManifestRef.current
         : null;
-    if (!existingPublication) {
+    if (!existingPublication && hasSubmittableContent) {
       publishedManifestRef.current = null;
     }
     const targetAgentIds = existingPublication
