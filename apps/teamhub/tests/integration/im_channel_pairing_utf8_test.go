@@ -465,7 +465,18 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 			{name: "mixed_with_4byte_emoji_256_runes_384_bytes", id: mixed256},
 		}
 
-		var latestBindingID, latestCardID string
+		seedBaseline := func(t *testing.T, baselineCardID string) string {
+			t.Helper()
+			res, cfgErr := svc.ConfigureProvider(ctx, tenantID, accountID, humanActorID, "dingtalk", creds, map[string]any{
+				"card_template_id": baselineCardID,
+				"display_label":    "DingTalk Card Baseline",
+			})
+			if cfgErr != nil {
+				t.Fatalf("seed DingTalk baseline: %v", cfgErr)
+			}
+			return res.Binding.ID
+		}
+
 		for _, tc := range validCases {
 			t.Run("accept_and_inherit/"+tc.name, func(t *testing.T) {
 				validRes, cfgErr := svc.ConfigureProvider(ctx, tenantID, accountID, humanActorID, "dingtalk", creds, map[string]any{
@@ -509,8 +520,6 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 				if inheritedCard != tc.id {
 					t.Fatalf("PG inherited card_template_id (%s) bytes=%d, want exact bytes=%d", tc.name, len(inheritedCard), len(tc.id))
 				}
-				latestBindingID = editRes.Binding.ID
-				latestCardID = tc.id
 			})
 		}
 
@@ -525,6 +534,7 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 			{name: "control_char", id: "tpl\npg"},
 		} {
 			t.Run("reject_no_side_effects/"+tc.name, func(t *testing.T) {
+				baselineBindingID := seedBaseline(t, mixed256)
 				if _, err := svc.ConfigureProvider(ctx, tenantID, accountID, humanActorID, "dingtalk", creds, map[string]any{
 					"card_template_id": tc.id,
 				}); !errors.Is(err, imchannel.ErrInvalid) {
@@ -540,9 +550,9 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 				).Scan(&currentID, &currentCard); scanErr != nil {
 					t.Fatalf("query dingtalk binding after rejected %s: %v", tc.name, scanErr)
 				}
-				if currentID != latestBindingID || currentCard != latestCardID {
+				if currentID != baselineBindingID || currentCard != mixed256 {
 					t.Fatalf("rejected %s mutated PG binding: id=%q (want %q), cardBytes=%d (want %d)",
-						tc.name, currentID, latestBindingID, len(currentCard), len(latestCardID))
+						tc.name, currentID, baselineBindingID, len(currentCard), len(mixed256))
 				}
 			})
 		}
