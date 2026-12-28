@@ -344,6 +344,7 @@ export class GlobalDictationController implements Module {
     this.#capsuleVisible = false;
     this.#capsuleView?.hide();
     this.#capsuleView?.destroy();
+    this.#disposePlatformProbe();
     this.#syncEscapeHook();
     this.#emitState();
   }
@@ -1557,6 +1558,19 @@ export class GlobalDictationController implements Module {
   async #awaitPendingTeardowns(): Promise<void> {
     while (this.#pendingTeardowns.size > 0) {
       await Promise.allSettled([...this.#pendingTeardowns]);
+    }
+  }
+
+  #disposePlatformProbe(): void {
+    const dispose = this.#platformProbe.dispose;
+    if (typeof dispose !== "function") return;
+    try {
+      const result = dispose.call(this.#platformProbe);
+      if (result && typeof (result as PromiseLike<void>).then === "function") {
+        void this.#trackTeardown(Promise.resolve(result));
+      }
+    } catch {
+      // Best-effort platform probe teardown during shutdown.
     }
   }
 
