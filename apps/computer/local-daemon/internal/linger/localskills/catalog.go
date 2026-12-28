@@ -216,25 +216,40 @@ func (c *Catalog) packageSkill(_ context.Context, command Command) (packagedOutc
 		return false
 	}
 	roots := c.skillRootsForRuntime(command.RuntimeType)
-	for _, root := range roots {
+	canonicalRoots := make([]string, len(roots))
+	for i, root := range roots {
+		if resolved, err := resolveCanonicalPath(root); err == nil {
+			canonicalRoots[i] = filepath.Clean(resolved)
+		}
+	}
+	for rootIdx, root := range roots {
 		source := filepath.Join(root, command.SkillName)
 		sourceInfo, sourceInfoErr := os.Lstat(source)
 		if errors.Is(sourceInfoErr, os.ErrNotExist) {
 			continue
 		}
-		if sourceInfoErr != nil || sourceInfo.Mode()&os.ModeIrregular != 0 {
+		isJunction := sourceInfoErr == nil && isDirectoryJunction(source, sourceInfo)
+		if sourceInfoErr != nil || (sourceInfo.Mode()&os.ModeIrregular != 0 && !isJunction) {
 			unsafeErr := &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
 			if recordErr(unsafeErr) {
 				return packagedOutcome{}, unsafeErr
 			}
 			continue
 		}
-		if !sourceInfo.IsDir() && sourceInfo.Mode()&os.ModeSymlink == 0 {
+		if !sourceInfo.IsDir() && sourceInfo.Mode()&os.ModeSymlink == 0 && !isJunction {
 			continue
 		}
-		canonicalRoot, rootErr := filepath.EvalSymlinks(root)
-		canonicalSource, sourceErr := filepath.EvalSymlinks(source)
-		if rootErr != nil || sourceErr != nil || !isPathInside(canonicalRoot, canonicalSource) {
+		canonicalRoot := canonicalRoots[rootIdx]
+		if canonicalRoot == "" {
+			if resolved, rootErr := resolveCanonicalPath(root); rootErr == nil {
+				canonicalRoot = filepath.Clean(resolved)
+			}
+		}
+		canonicalSource, sourceErr := resolveCanonicalPath(source)
+		if canonicalRoot == "" || sourceErr != nil || !isPathInside(canonicalRoot, canonicalSource) {
+			if sourceErr == nil && canonicalSource != "" && isOwnedCrossRootSkillTarget(roots, canonicalRoots, rootIdx, canonicalSource, command.SkillName) {
+				continue
+			}
 			unsafeErr := &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
 			if recordErr(unsafeErr) {
 				return packagedOutcome{}, unsafeErr
@@ -306,6 +321,38 @@ func (c *Catalog) packageSkill(_ context.Context, command Command) (packagedOutc
 		return packagedOutcome{}, firstErr
 	}
 	return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_NOT_FOUND", Message: "Local Skill was not found in allowed runtime directories"}
+}
+
+// isOwnedCrossRootSkillTarget reports whether canonicalSource resolves inside a
+// later owned root and matches that root's same-name Skill directory entry, so
+// packageSkill can defer cross-root aliases to their owning root for full
+// validation.
+func isOwnedCrossRootSkillTarget(roots, canonicalRoots []string, currentIdx int, canonicalSource, skillName string) bool {
+	if canonicalSource == "" || filepath.Base(canonicalSource) != skillName {
+		return false
+	}
+	for otherIdx := currentIdx + 1; otherIdx < len(roots); otherIdx++ {
+		otherRoot := canonicalRoots[otherIdx]
+		if otherRoot == "" || !isPathInside(otherRoot, canonicalSource) {
+			continue
+		}
+		otherSource := filepath.Join(roots[otherIdx], skillName)
+		otherInfo, lstatErr := os.Lstat(otherSource)
+		if lstatErr != nil {
+			continue
+		}
+		if !otherInfo.IsDir() && otherInfo.Mode()&os.ModeSymlink == 0 && !isDirectoryJunction(otherSource, otherInfo) {
+			continue
+		}
+		resolvedOther, err := resolveCanonicalPath(otherSource)
+		if err != nil || filepath.Clean(resolvedOther) != canonicalSource {
+			continue
+		}
+		if targetInfo, statErr := os.Stat(canonicalSource); statErr == nil && targetInfo.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 func archiveInspectedSkillZIP(packageName string, files []SkillFile) ([]byte, error) {
@@ -459,7 +506,7 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 	roots := c.skillRootsForRuntime(command.RuntimeType)
 	canonicalRoots := make([]string, len(roots))
 	for i, root := range roots {
-		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		if resolved, err := resolveCanonicalPath(root); err == nil {
 			canonicalRoots[i] = filepath.Clean(resolved)
 		}
 	}
@@ -504,7 +551,7 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 		}
 		scannedEntries += count
 		for _, source := range directories {
-			nativePath, evalErr := filepath.EvalSymlinks(source)
+			nativePath, evalErr := resolveCanonicalPath(source)
 			if evalErr == nil && nativePath != "" {
 				nativePath = filepath.Clean(nativePath)
 				if seenReadyDirs[nativePath] {
@@ -562,8 +609,10 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 			// Defer unsupported candidates keyed by canonical path so a later
 			// owning-root or canonical-name candidate can replace them as ready.
 			if nativePath != "" {
-				if _, exists := deferredUnsupported[nativePath]; !exists {
+				if prior, exists := deferredUnsupported[nativePath]; !exists {
 					deferredUnsupportedOrder = append(deferredUnsupportedOrder, nativePath)
+					deferredUnsupported[nativePath] = deferredUnsupportedEntry{item: *item, source: source}
+				} else if filepath.Base(prior.source) != filepath.Base(nativePath) && filepath.Base(source) == filepath.Base(nativePath) {
 					deferredUnsupported[nativePath] = deferredUnsupportedEntry{item: *item, source: source}
 				}
 				continue
