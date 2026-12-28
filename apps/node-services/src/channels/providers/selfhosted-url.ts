@@ -10,14 +10,45 @@ import {
 } from "@linger/service-kit/netaddr";
 import { lookup as dnsLookup } from "node:dns";
 import { lookup as dnsLookupPromise } from "node:dns/promises";
-import { Agent } from "undici";
+import { Agent, type Dispatcher } from "undici";
 
 import {
   isNodeAirgapBlockingOutbound,
   recordNodeAirgapBlocked,
+  registerNodeAirgapPoolEvictor,
 } from "../../airgap-runtime.js";
 
 const MAX_SELF_HOSTED_URL_BYTES = 2048;
+const SELF_HOSTED_SHARED_AGENT_OPTIONS = {
+  connections: 16,
+  pipelining: 1,
+  keepAliveTimeout: 10_000,
+  keepAliveMaxTimeout: 30_000,
+  maxOrigins: 128,
+  allowH2: false,
+} as const;
+const SELF_HOSTED_EPHEMERAL_AGENT_OPTIONS = {
+  connections: 1,
+  pipelining: 1,
+  keepAliveTimeout: 1_000,
+  keepAliveMaxTimeout: 1_000,
+  maxOrigins: 4,
+  allowH2: false,
+} as const;
+
+type SelfHostedDispatcherMode = "public" | "private";
+
+interface SharedSelfHostedDispatcher {
+  readonly agent: Agent;
+  readonly dispatcher: Agent;
+}
+
+const sharedDispatchers = new Map<
+  SelfHostedDispatcherMode,
+  SharedSelfHostedDispatcher
+>();
+const pendingSharedCloses = new Set<Promise<void>>();
+let airgapPoolEvictorRegistered = false;
 
 export interface ResolvedSelfHostedAddress {
   readonly address: string;
@@ -279,6 +310,109 @@ function guardedLookup(
   };
 }
 
+function extractDispatchTarget(options: Dispatcher.DispatchOptions): string {
+  const origin =
+    typeof options.origin === "string"
+      ? options.origin
+      : options.origin instanceof URL
+        ? options.origin.toString()
+        : "";
+  if (!origin) return typeof options.path === "string" ? options.path : "";
+  try {
+    return new URL(origin).hostname || origin;
+  } catch {
+    return origin;
+  }
+}
+
+function scheduleSharedAgentClose(agent: Agent): Promise<void> {
+  const pending = agent
+    .close()
+    .catch(() => undefined)
+    .finally(() => {
+      pendingSharedCloses.delete(pending);
+    });
+  pendingSharedCloses.add(pending);
+  return pending;
+}
+
+function wrapSelfHostedDispatcherWithAirgapGuard(
+  agent: Agent,
+  evictSharedOnBlock: boolean,
+): Agent {
+  const guardedDispatch: Dispatcher["dispatch"] = (options, handler) => {
+    if (isNodeAirgapBlockingOutbound()) {
+      recordNodeAirgapBlocked(
+        "channel",
+        "sync",
+        extractDispatchTarget(options),
+      );
+      if (evictSharedOnBlock) {
+        void closeSelfHostedDispatchers();
+      }
+      throw new AirgapBlockedError(
+        "Air-Gapped Mode blocked self-hosted channel traffic.",
+      );
+    }
+    return agent.dispatch(options, handler);
+  };
+
+  return new Proxy(agent, {
+    get(target, prop) {
+      if (prop === "dispatch") {
+        return guardedDispatch;
+      }
+      const value: unknown = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+function getSharedSelfHostedDispatcher(allowPrivateNetwork: boolean): Agent {
+  if (!airgapPoolEvictorRegistered) {
+    airgapPoolEvictorRegistered = true;
+    registerNodeAirgapPoolEvictor(() => {
+      void closeSelfHostedDispatchers();
+    });
+  }
+  const mode: SelfHostedDispatcherMode = allowPrivateNetwork
+    ? "private"
+    : "public";
+  const existing = sharedDispatchers.get(mode);
+  if (existing && !existing.agent.closed && !existing.agent.destroyed) {
+    return existing.dispatcher;
+  }
+  const agent = new Agent({
+    ...SELF_HOSTED_SHARED_AGENT_OPTIONS,
+    connect: { lookup: guardedLookup(allowPrivateNetwork) },
+  });
+  const dispatcher = wrapSelfHostedDispatcherWithAirgapGuard(agent, true);
+  sharedDispatchers.set(mode, { agent, dispatcher });
+  return dispatcher;
+}
+
+/**
+ * Closes and evicts all cached reusable self-hosted Undici agents.
+ * Safe to call on service shutdown, Air-Gapped Mode activation, or teardown.
+ */
+export async function closeSelfHostedDispatchers(): Promise<void> {
+  if (sharedDispatchers.size > 0) {
+    const entries = [...sharedDispatchers.values()];
+    sharedDispatchers.clear();
+    for (const entry of entries) {
+      void scheduleSharedAgentClose(entry.agent);
+    }
+  }
+  if (pendingSharedCloses.size > 0) {
+    await Promise.allSettled([...pendingSharedCloses]);
+  }
+}
+
+/** Test-only helper that closes and resets cached self-hosted dispatchers. */
+export async function resetSelfHostedDispatchersForTests(): Promise<void> {
+  await closeSelfHostedDispatchers();
+}
+
 /** Fetch with DNS validation bound to undici's connect-time lookup hook. */
 export async function fetchSelfHosted(
   url: string,
@@ -339,20 +473,33 @@ export async function fetchSelfHosted(
     onBeforePhysicalFetch?.();
     return fetchImpl(normalized, { ...init, redirect: "manual" });
   }
-  const dispatcher = new Agent({
-    connect: { lookup: guardedLookup(allowPrivateNetwork, lookupImpl) },
-  });
-  onBeforePhysicalFetch?.();
-  try {
-    return await fetch(normalized, {
-      ...init,
-      redirect: "manual",
-      dispatcher,
-    } as RequestInit & { dispatcher: Agent });
-  } catch (error) {
-    void dispatcher.close().catch(() => undefined);
-    throw error;
+  if (lookupImpl) {
+    const ephemeral = new Agent({
+      ...SELF_HOSTED_EPHEMERAL_AGENT_OPTIONS,
+      connect: { lookup: guardedLookup(allowPrivateNetwork, lookupImpl) },
+    });
+    const dispatcher = wrapSelfHostedDispatcherWithAirgapGuard(
+      ephemeral,
+      false,
+    );
+    try {
+      onBeforePhysicalFetch?.();
+      return await fetch(normalized, {
+        ...init,
+        redirect: "manual",
+        dispatcher,
+      } as RequestInit & { dispatcher: Agent });
+    } finally {
+      void ephemeral.close().catch(() => undefined);
+    }
   }
+  const dispatcher = getSharedSelfHostedDispatcher(allowPrivateNetwork);
+  onBeforePhysicalFetch?.();
+  return await fetch(normalized, {
+    ...init,
+    redirect: "manual",
+    dispatcher,
+  } as RequestInit & { dispatcher: Agent });
 }
 
 export function redactSelfHostedSecret(value: string, secret: string): string {

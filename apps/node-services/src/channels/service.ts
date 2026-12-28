@@ -24,6 +24,7 @@ import {
   createDefaultChannelProviderRegistry,
   type ChannelProviderRegistry,
 } from "./providers/registry.js";
+import { closeSelfHostedDispatchers } from "./providers/selfhosted-url.js";
 import {
   ChannelSupervisor,
   isSupportedChannelProvider,
@@ -589,7 +590,11 @@ export async function startChannelsService(
       offAirgap();
       offModules();
       unmount();
-      await supervisor?.stop();
+      try {
+        await supervisor?.stop();
+      } finally {
+        await closeSelfHostedDispatchers();
+      }
     },
   };
 }
