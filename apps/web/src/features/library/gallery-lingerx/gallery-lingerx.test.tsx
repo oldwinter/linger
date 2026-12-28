@@ -4189,4 +4189,460 @@ describe("LibraryGalleryView", () => {
       clearToasts();
     }
   });
+
+  // ---------------------------------------------------------------------------
+  // R18 Plan A-2 Final Closure Regression Tests (#6535060760: P2-1, P3-1)
+  // ---------------------------------------------------------------------------
+
+  it("[R18 P2-1] bridges cold unresolved mutation invalidation across first /v0/me hydration for Hide, Restore, Clear, and Restore All across offset and keyset (8/8) while never bridging across clearTeamHubQueries in StrictMode", async () => {
+    for (const paginationMode of ["offset", "keyset"] as const) {
+      for (const action of [
+        "hide",
+        "restore",
+        "clear",
+        "restore-all",
+      ] as const) {
+        const runtime = createTestTeamHubRuntime();
+        const isHiddenView = action === "restore" || action === "restore-all";
+        const all35 = Array.from({ length: 35 }, (_, idx) =>
+          makeGalleryItem(idx + 1, {
+            filename: `r18-${paginationMode}-${action}-${idx + 1}.png`,
+            origin: "generated",
+          }),
+        );
+        const hidden = new Set<string>(
+          isHiddenView ? all35.map((item) => item.document_version_id) : [],
+        );
+        let resolveIdentityMe: (() => void) | undefined;
+        let resolveMutation: (() => void) | undefined;
+        let getCount = 0;
+
+        runtime.server
+          .on("GET", "/v0/me", async () => {
+            await new Promise<void>((resolve) => {
+              resolveIdentityMe = resolve;
+            });
+            return {
+              account: {
+                created_at: "2026-12-25T00:00:00Z",
+                email: "alice@example.test",
+                id: "account-alice",
+              },
+              actors: [
+                {
+                  created_at: "2026-12-25T00:00:00Z",
+                  display_name: "Alice",
+                  id: "actor-alice",
+                  kind: "human",
+                  tenant_id: "tenant-northstar",
+                },
+              ],
+            };
+          })
+          .on("GET", "/v0/tenants/{tenantId}/library/gallery", ({ query }) => {
+            getCount += 1;
+            const hiddenOnly = query.get("hidden_only") === "true";
+            const cursor = query.get("cursor");
+            const pool = all35.filter((item) =>
+              hiddenOnly
+                ? hidden.has(item.document_version_id)
+                : !hidden.has(item.document_version_id),
+            );
+            let start = 0;
+            if (cursor) {
+              if (paginationMode === "offset") {
+                start = Number(cursor.replace("off:", ""));
+              } else {
+                const idx = pool.findIndex(
+                  (item) =>
+                    item.document_version_id === cursor.replace("ks:", ""),
+                );
+                start = idx >= 0 ? idx + 1 : pool.length;
+              }
+            }
+            const slice = pool.slice(start, start + 30);
+            const hasMore = start + 30 < pool.length;
+            const nextCursor = hasMore
+              ? paginationMode === "offset"
+                ? `off:${start + 30}`
+                : `ks:${slice[slice.length - 1]!.document_version_id}`
+              : undefined;
+            return {
+              hidden_count: hidden.size,
+              items: slice,
+              page: {
+                has_more: hasMore,
+                ...(nextCursor ? { next_cursor: nextCursor } : {}),
+              },
+              rooms: [
+                {
+                  id: "room-studio",
+                  image_count: pool.length,
+                  name: "Shared Studio",
+                },
+              ],
+              total_count: pool.length,
+            };
+          })
+          .on(
+            "DELETE",
+            "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+            async ({ params }) => {
+              await new Promise<void>((resolve) => {
+                resolveMutation = resolve;
+              });
+              hidden.add(params.documentVersionId!);
+              return undefined;
+            },
+          )
+          .on(
+            "POST",
+            "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore",
+            async ({ params }) => {
+              await new Promise<void>((resolve) => {
+                resolveMutation = resolve;
+              });
+              hidden.delete(params.documentVersionId!);
+              return {
+                document_version_id: params.documentVersionId!,
+                restored: true,
+              };
+            },
+          )
+          .on(
+            "POST",
+            "/v0/tenants/{tenantId}/library/gallery/clear",
+            async () => {
+              await new Promise<void>((resolve) => {
+                resolveMutation = resolve;
+              });
+              for (const item of all35) hidden.add(item.document_version_id);
+              return { hidden_count: all35.length };
+            },
+          )
+          .on(
+            "POST",
+            "/v0/tenants/{tenantId}/library/gallery/restore-all",
+            async () => {
+              await new Promise<void>((resolve) => {
+                resolveMutation = resolve;
+              });
+              hidden.clear();
+              return { restored_count: all35.length };
+            },
+          );
+
+        const queryClient = new QueryClient({
+          defaultOptions: {
+            mutations: { retry: false },
+            queries: { retry: false },
+          },
+        });
+        const initialPath = isHiddenView
+          ? "/t/tenant-northstar/library?tab=gallery&hidden=1"
+          : "/t/tenant-northstar/library?tab=gallery";
+        const router = createMemoryRouter(
+          [
+            {
+              element: (
+                <div data-testid="library-document-scroll">
+                  <LibraryGalleryView tenantId="tenant-northstar" />
+                </div>
+              ),
+              path: "/t/:tenantId/library",
+            },
+          ],
+          { initialEntries: [initialPath] },
+        );
+        const view = render(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <RouterProvider router={router} />
+                <ToastViewport />
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+
+        // Cold mount while /v0/me is pending: 30/35 cards load in unresolved scope.
+        expect(await screen.findAllByTestId("gallery-card")).toHaveLength(30);
+        await waitFor(() => expect(resolveIdentityMe).toBeDefined());
+
+        // Start the mutation while still unresolved.
+        if (action === "hide") {
+          const card1 = screen
+            .getAllByTestId("gallery-card")
+            .find(
+              (el) => el.getAttribute("data-gallery-version-id") === "ver-1",
+            )!;
+          fireEvent.click(within(card1).getByTestId("gallery-card-hide"));
+        } else if (action === "restore") {
+          const card1 = screen
+            .getAllByTestId("gallery-card")
+            .find(
+              (el) => el.getAttribute("data-gallery-version-id") === "ver-1",
+            )!;
+          fireEvent.click(within(card1).getByTestId("gallery-card-restore"));
+        } else if (action === "clear") {
+          fireEvent.click(screen.getByTestId("gallery-clear-button"));
+          const dialog = await screen.findByRole("dialog");
+          fireEvent.click(
+            within(dialog).getByRole("button", { name: /Clear gallery/i }),
+          );
+        } else {
+          fireEvent.click(screen.getByTestId("gallery-restore-all-button"));
+        }
+        await waitFor(() => expect(resolveMutation).toBeDefined());
+
+        // Hydrate /v0/me to the active account and wait for its fresh pre-commit GET to land!
+        const getsBeforeHydration = getCount;
+        resolveIdentityMe?.();
+        await waitFor(() =>
+          expect(getCount).toBeGreaterThan(getsBeforeHydration),
+        );
+        expect(await screen.findAllByTestId("gallery-card")).toHaveLength(30);
+
+        // Commit the cold-start mutation -> MUST bridge and invalidate the hydrated resolved scope!
+        resolveMutation?.();
+        if (action === "hide" || action === "restore") {
+          await waitFor(() => {
+            const ids = screen
+              .getAllByTestId("gallery-card")
+              .map((el) => el.getAttribute("data-gallery-version-id"));
+            expect(ids).toHaveLength(30);
+            expect(ids).not.toContain("ver-1");
+            expect(ids).toContain("ver-31");
+          });
+          fireEvent.click(screen.getByTestId("gallery-load-more-button"));
+          await waitFor(() => {
+            const ids = screen
+              .getAllByTestId("gallery-card")
+              .map((el) => el.getAttribute("data-gallery-version-id"));
+            expect(ids).toHaveLength(34);
+            expect(ids).not.toContain("ver-1");
+            expect(ids).toContain("ver-31");
+          });
+        } else {
+          await waitFor(() => {
+            expect(screen.queryAllByTestId("gallery-card")).toHaveLength(0);
+          });
+        }
+
+        view.unmount();
+        clearToasts();
+        expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
+      }
+    }
+
+    // Negative guard: cold unresolved mutation MUST NOT bridge across clearTeamHubQueries() logout!
+    const logoutRuntime = createTestTeamHubRuntime();
+    const logoutItems = [makeGalleryItem(1, { filename: "logout-1.png" })];
+    let resolveLogoutMe: (() => void) | undefined;
+    let resolveLogoutHide: (() => void) | undefined;
+    let logoutGets = 0;
+
+    logoutRuntime.server
+      .on("GET", "/v0/me", async () => {
+        await new Promise<void>((resolve) => {
+          resolveLogoutMe = resolve;
+        });
+        return {
+          account: {
+            created_at: "2026-12-25T00:00:00Z",
+            email: "bob@example.test",
+            id: "account-bob",
+          },
+          actors: [],
+        };
+      })
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", () => {
+        logoutGets += 1;
+        return {
+          hidden_count: 0,
+          items: logoutItems,
+          page: { has_more: false },
+          rooms: [],
+          total_count: 1,
+        };
+      })
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+        async () => {
+          await new Promise<void>((resolve) => {
+            resolveLogoutHide = resolve;
+          });
+          return undefined;
+        },
+      );
+
+    const logoutQc = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    const logoutRouter = createMemoryRouter(
+      [
+        {
+          element: <LibraryGalleryView tenantId="tenant-northstar" />,
+          path: "/t/:tenantId/library",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library?tab=gallery"] },
+    );
+    const logoutView = render(
+      <StrictMode>
+        <QueryClientProvider client={logoutQc}>
+          <TeamHubRuntimeProvider runtime={logoutRuntime}>
+            <RouterProvider router={logoutRouter} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(1);
+    await waitFor(() => expect(resolveLogoutMe).toBeDefined());
+    fireEvent.click(
+      within(screen.getAllByTestId("gallery-card")[0]!).getByTestId(
+        "gallery-card-hide",
+      ),
+    );
+    await waitFor(() => expect(resolveLogoutHide).toBeDefined());
+
+    // Logout / clearTeamHubQueries() happens before Account B resolves -> MUST NOT bridge!
+    act(() => {
+      clearTeamHubQueries(logoutQc);
+      logoutQc.setQueryData(teamHubSessionQueryKey, {
+        account_id: "account-bob",
+        id: "session-bob",
+      });
+    });
+    resolveLogoutMe?.();
+    await waitFor(() => expect(logoutGets).toBeGreaterThanOrEqual(2));
+    const getsAfterBobLoad = logoutGets;
+
+    resolveLogoutHide?.();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(logoutGets).toBe(getsAfterBobLoad);
+
+    logoutView.unmount();
+    clearToasts();
+    expect(getGalleryScopeStateCountForTest(logoutQc)).toBe(0);
+  });
+
+  it("[R18 P3-1] preserves debounced search typed during cold /v0/me hydration and still clears search draft and URL query on real resolved A -> B switch in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const items = [
+      makeGalleryItem(1, { filename: "artwork-1.png" }),
+      makeGalleryItem(2, { filename: "landscape-2.png" }),
+    ];
+    let resolveIdentityMe: (() => void) | undefined;
+    const queriedTerms: string[] = [];
+
+    runtime.server
+      .on("GET", "/v0/me", async () => {
+        await new Promise<void>((resolve) => {
+          resolveIdentityMe = resolve;
+        });
+        return {
+          account: {
+            created_at: "2026-12-25T00:00:00Z",
+            email: "alice@example.test",
+            id: "account-alice",
+          },
+          actors: [],
+        };
+      })
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", ({ query }) => {
+        const q = query.get("q") ?? "";
+        if (q) queriedTerms.push(q);
+        const filtered = q
+          ? items.filter((item) => item.filename.includes(q))
+          : items;
+        return {
+          hidden_count: 0,
+          items: filtered,
+          page: { has_more: false },
+          rooms: [],
+          total_count: filtered.length,
+        };
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    const router = createMemoryRouter(
+      [
+        {
+          element: <LibraryGalleryView tenantId="tenant-northstar" />,
+          path: "/t/:tenantId/library",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library?tab=gallery"] },
+    );
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(2);
+    await waitFor(() => expect(resolveIdentityMe).toBeDefined());
+
+    // Type "artwork-1" BEFORE /v0/me finishes hydrating, then immediately resolve /v0/me.
+    fireEvent.change(screen.getByTestId("gallery-search-input"), {
+      target: { value: "artwork-1" },
+    });
+    expect(screen.getByTestId("gallery-search-input")).toHaveValue("artwork-1");
+    resolveIdentityMe?.();
+
+    // Debounced 200ms search MUST survive first hydration and filter down to artwork-1!
+    await waitFor(
+      () => {
+        expect(router.state.location.search).toBe("?tab=gallery&q=artwork-1");
+        expect(queriedTerms).toContain("artwork-1");
+        expect(screen.getAllByTestId("gallery-card")).toHaveLength(1);
+      },
+      { timeout: 3_000 },
+    );
+
+    // Real resolved Account A -> Account B switch MUST clear both search draft and URL ?q= param!
+    act(() => {
+      queryClient.setQueryData(
+        teamHubIdentityQueryOptions(runtime.client).queryKey,
+        {
+          account: {
+            created_at: "2026-12-25T00:00:00Z",
+            email: "bob@example.test",
+            id: "account-bob",
+          },
+          actors: [],
+        },
+      );
+      queryClient.setQueryData(teamHubSessionQueryKey, {
+        account_id: "account-bob",
+        id: "session-bob",
+      });
+    });
+
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?tab=gallery");
+      expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
+      expect(screen.getAllByTestId("gallery-card")).toHaveLength(2);
+    });
+
+    view.unmount();
+    expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
+  });
 });

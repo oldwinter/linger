@@ -63,6 +63,7 @@ import {
 import {
   getCurrentGalleryScopeKey,
   invalidateGalleryUndoTokensForScope,
+  isDirectUnresolvedToFirstResolvedScope,
   libraryGalleryTenantQueryKey,
   registerGalleryUndoToken,
   releaseGalleryClearLock,
@@ -103,7 +104,9 @@ export function LibraryGalleryView({
   const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
   const accountId = identityQuery.data?.account.id;
   const authScopeKey = useGalleryAuthScope(queryClient, tenantId);
-  const sessionKey = `${authScopeKey}::c${getObjectIdentity(client)}::q${getObjectIdentity(queryClient)}`;
+  const clientId = getObjectIdentity(client);
+  const queryClientId = getObjectIdentity(queryClient);
+  const sessionKey = `${authScopeKey}::c${clientId}::q${queryClientId}`;
   const isCurrentSessionClearing = useGalleryClearPending(
     queryClient,
     authScopeKey,
@@ -116,16 +119,36 @@ export function LibraryGalleryView({
   );
   const { hiddenOnly, origin, query: urlQuery, roomId } = urlState;
 
-  // Draft search input stays in sync with external URL changes (e.g. Back/Reset)
-  // without triggering cascading setState inside useEffect.
+  // Draft search input stays in sync with external URL changes (e.g. Back/Reset),
+  // preserves typed input across initial cold unresolved -> first resolved hydration,
+  // and resets immediately on real account/session/tenant switches.
   const [searchDraftState, setSearchDraftState] = useState<{
+    readonly authScopeKey: string;
+    readonly clientId: number;
+    readonly queryClientId: number;
     readonly syncedQuery: string;
     readonly tenantId: string;
     readonly value: string;
-  }>(() => ({ syncedQuery: urlQuery, tenantId, value: urlQuery }));
-  const searchDraft =
+  }>(() => ({
+    authScopeKey,
+    clientId,
+    queryClientId,
+    syncedQuery: urlQuery,
+    tenantId,
+    value: urlQuery,
+  }));
+  const isSameDraftScope =
     searchDraftState.tenantId === tenantId &&
-    searchDraftState.syncedQuery === urlQuery
+    searchDraftState.clientId === clientId &&
+    searchDraftState.queryClientId === queryClientId &&
+    (searchDraftState.authScopeKey === authScopeKey ||
+      isDirectUnresolvedToFirstResolvedScope(
+        queryClient,
+        tenantId,
+        searchDraftState.authScopeKey,
+      ));
+  const searchDraft =
+    isSameDraftScope && searchDraftState.syncedQuery === urlQuery
       ? searchDraftState.value
       : urlQuery;
 
@@ -176,6 +199,20 @@ export function LibraryGalleryView({
   const activeAuthScopeKeyRef = useRef(authScopeKey);
   const activeSessionKeyRef = useRef(sessionKey);
   const activeHiddenOnlyRef = useRef(hiddenOnly);
+  const activeUrlQueryRef = useRef(urlQuery);
+  const prevScopeRef = useRef<{
+    readonly authScopeKey: string;
+    readonly clientId: number;
+    readonly queryClientId: number;
+    readonly sessionKey: string;
+    readonly tenantId: string;
+  }>({
+    authScopeKey,
+    clientId,
+    queryClientId,
+    sessionKey,
+    tenantId,
+  });
   const scopeEpochRef = useRef(0);
   const authEpochRef = useRef(0);
   const activeUndoToastIdsRef = useRef<Set<string>>(new Set());
@@ -309,41 +346,115 @@ export function LibraryGalleryView({
   const latestUpdateUrlStateRef = useRef(updateUrlState);
   useLayoutEffect(() => {
     activeHiddenOnlyRef.current = hiddenOnly;
+    activeUrlQueryRef.current = urlQuery;
     latestUpdateUrlStateRef.current = updateUrlState;
-  }, [hiddenOnly, updateUrlState]);
+  }, [hiddenOnly, updateUrlState, urlQuery]);
+
+  // On a real account/session switch (not cold unresolved -> first resolved
+  // hydration), clear any committed search query param to prevent leakage.
+  useLayoutEffect(() => {
+    const prev = prevScopeRef.current;
+    prevScopeRef.current = {
+      authScopeKey,
+      clientId,
+      queryClientId,
+      sessionKey,
+      tenantId,
+    };
+    if (prev.sessionKey === sessionKey) return;
+    const isFirstHydration =
+      prev.tenantId === tenantId &&
+      prev.clientId === clientId &&
+      prev.queryClientId === queryClientId &&
+      isDirectUnresolvedToFirstResolvedScope(
+        queryClient,
+        tenantId,
+        prev.authScopeKey,
+      );
+    if (!isFirstHydration && activeUrlQueryRef.current) {
+      latestUpdateUrlStateRef.current({ query: "" });
+    }
+  }, [
+    authScopeKey,
+    clientId,
+    queryClient,
+    queryClientId,
+    sessionKey,
+    tenantId,
+  ]);
+
+  // Schedule debounced search updates declaratively so a pending draft typed
+  // before cold /v0/me hydration cleanly reschedules after first hydration.
+  useEffect(() => {
+    const trimmed = searchDraft.trim();
+    if (trimmed === urlQuery) {
+      return;
+    }
+    clearPendingSearchTimer();
+    const scheduledScopeEpoch = scopeEpochRef.current;
+    searchDebounceTimerRef.current = window.setTimeout(() => {
+      searchDebounceTimerRef.current = null;
+      if (scopeEpochRef.current !== scheduledScopeEpoch) return;
+      setSearchDraftState((current) =>
+        current.tenantId === tenantId
+          ? {
+              ...current,
+              authScopeKey,
+              clientId,
+              queryClientId,
+              syncedQuery: trimmed,
+            }
+          : current,
+      );
+      latestUpdateUrlStateRef.current({ query: trimmed });
+    }, SEARCH_DEBOUNCE_MS);
+    return () => {
+      clearPendingSearchTimer();
+    };
+  }, [
+    authScopeKey,
+    clearPendingSearchTimer,
+    clientId,
+    queryClientId,
+    searchDraft,
+    sessionKey,
+    tenantId,
+    urlQuery,
+  ]);
 
   const handleSearchChange = useCallback(
     (nextValue: string) => {
       setSearchDraftState({
+        authScopeKey,
+        clientId,
+        queryClientId,
         syncedQuery: urlQuery,
         tenantId,
         value: nextValue,
       });
-      clearPendingSearchTimer();
-      const trimmed = nextValue.trim();
-      if (trimmed === urlQuery) {
-        return;
-      }
-      const scheduledScopeEpoch = scopeEpochRef.current;
-      searchDebounceTimerRef.current = window.setTimeout(() => {
-        searchDebounceTimerRef.current = null;
-        if (scopeEpochRef.current !== scheduledScopeEpoch) return;
-        setSearchDraftState((current) =>
-          current.tenantId === tenantId
-            ? { ...current, syncedQuery: trimmed }
-            : current,
-        );
-        updateUrlState({ query: trimmed });
-      }, SEARCH_DEBOUNCE_MS);
     },
-    [clearPendingSearchTimer, tenantId, updateUrlState, urlQuery],
+    [authScopeKey, clientId, queryClientId, tenantId, urlQuery],
   );
 
   const handleClearSearch = useCallback(() => {
     clearPendingSearchTimer();
-    setSearchDraftState({ syncedQuery: "", tenantId, value: "" });
+    setSearchDraftState({
+      authScopeKey,
+      clientId,
+      queryClientId,
+      syncedQuery: "",
+      tenantId,
+      value: "",
+    });
     updateUrlState({ query: "" });
-  }, [clearPendingSearchTimer, tenantId, updateUrlState]);
+  }, [
+    authScopeKey,
+    clearPendingSearchTimer,
+    clientId,
+    queryClientId,
+    tenantId,
+    updateUrlState,
+  ]);
 
   const filters = useMemo(
     () => ({
@@ -899,9 +1010,23 @@ export function LibraryGalleryView({
 
   const handleResetFilters = useCallback(() => {
     clearPendingSearchTimer();
-    setSearchDraftState({ syncedQuery: "", tenantId, value: "" });
+    setSearchDraftState({
+      authScopeKey,
+      clientId,
+      queryClientId,
+      syncedQuery: "",
+      tenantId,
+      value: "",
+    });
     updateUrlState({ query: "", roomId: "" });
-  }, [clearPendingSearchTimer, tenantId, updateUrlState]);
+  }, [
+    authScopeKey,
+    clearPendingSearchTimer,
+    clientId,
+    queryClientId,
+    tenantId,
+    updateUrlState,
+  ]);
 
   const hasActiveFilters = Boolean(roomId || urlQuery);
   const showHiddenToggle = hiddenCount > 0 || hiddenOnly || isHiddenCountStale;

@@ -242,6 +242,7 @@ type GalleryAuthState = "resolved" | "unauthenticated" | "unresolved";
 interface GalleryAuthTracker {
   authGeneration: number;
   authState: GalleryAuthState;
+  hydratedFromUnresolvedGen: number | null;
   lastGlobalAuthGeneration: number;
   lastKnownAccountId: string;
   lastKnownSessionId: string;
@@ -282,6 +283,7 @@ function syncAuthTracker(queryClient: QueryClient): GalleryAuthTracker {
     tracker = {
       authGeneration: 0,
       authState: nextAuthState,
+      hydratedFromUnresolvedGen: null,
       lastGlobalAuthGeneration: globalGalleryAuthGeneration,
       lastKnownAccountId: nextAuthState === "resolved" ? accountId : "",
       lastKnownSessionId: nextAuthState === "resolved" ? sessionId : "",
@@ -300,6 +302,7 @@ function syncAuthTracker(queryClient: QueryClient): GalleryAuthTracker {
     tracker.lastGlobalAuthGeneration = globalGalleryAuthGeneration;
     tracker.authGeneration += 1;
     tracker.authState = nextAuthState;
+    tracker.hydratedFromUnresolvedGen = null;
     tracker.lastKnownAccountId = nextAuthState === "resolved" ? accountId : "";
     tracker.lastKnownSessionId = nextAuthState === "resolved" ? sessionId : "";
     changed = true;
@@ -311,6 +314,7 @@ function syncAuthTracker(queryClient: QueryClient): GalleryAuthTracker {
     ) {
       tracker.authGeneration += 1;
       tracker.authState = "unauthenticated";
+      tracker.hydratedFromUnresolvedGen = null;
       tracker.lastKnownAccountId = "";
       tracker.lastKnownSessionId = "";
       changed = true;
@@ -319,13 +323,24 @@ function syncAuthTracker(queryClient: QueryClient): GalleryAuthTracker {
     if (tracker.authState !== "unresolved") {
       tracker.authGeneration += 1;
       tracker.authState = "unresolved";
+      tracker.hydratedFromUnresolvedGen = null;
       changed = true;
     }
   } else if (tracker.authState !== "resolved") {
     // Isolate any data fetched while auth was unresolved/unauthenticated from
     // the resolved account scope so cold /v0/me hydration never blends profiles.
+    // Record the direct cold unresolved -> first resolved generation so an
+    // in-flight cold-start mutation can still invalidate the hydrated cache.
+    const isDirectColdFirstResolution =
+      tracker.authState === "unresolved" &&
+      !tracker.lastKnownAccountId &&
+      !tracker.lastKnownSessionId;
+    const prevGen = tracker.authGeneration;
     tracker.authGeneration += 1;
     tracker.authState = "resolved";
+    tracker.hydratedFromUnresolvedGen = isDirectColdFirstResolution
+      ? prevGen
+      : null;
     tracker.lastKnownAccountId = accountId;
     tracker.lastKnownSessionId = sessionId;
     changed = true;
@@ -339,6 +354,7 @@ function syncAuthTracker(queryClient: QueryClient): GalleryAuthTracker {
         tracker.lastKnownSessionId = sessionId;
         if (!changed) {
           tracker.authGeneration += 1;
+          tracker.hydratedFromUnresolvedGen = null;
           changed = true;
         }
       } else if (!tracker.lastKnownAccountId) {
@@ -353,6 +369,7 @@ function syncAuthTracker(queryClient: QueryClient): GalleryAuthTracker {
         tracker.lastKnownSessionId = sessionId;
         if (!changed) {
           tracker.authGeneration += 1;
+          tracker.hydratedFromUnresolvedGen = null;
           changed = true;
         }
       } else if (!tracker.lastKnownSessionId) {
@@ -469,6 +486,25 @@ export function getCurrentGalleryScopeKey(
 ): string {
   const tracker = syncAuthTracker(queryClient);
   return JSON.stringify([tenantId, tracker.authGeneration, tracker.authState]);
+}
+
+/** True ONLY when the active scope is the direct cold `unresolved -> first resolved` hydration for `originScopeKey` with no intervening clear/logout/account switch. */
+export function isDirectUnresolvedToFirstResolvedScope(
+  queryClient: QueryClient,
+  tenantId: string,
+  originScopeKey: string,
+): boolean {
+  const tracker = syncAuthTracker(queryClient);
+  if (
+    tracker.authState !== "resolved" ||
+    tracker.hydratedFromUnresolvedGen === null
+  ) {
+    return false;
+  }
+  return (
+    originScopeKey ===
+    JSON.stringify([tenantId, tracker.hydratedFromUnresolvedGen, "unresolved"])
+  );
 }
 
 /** Reactively observes the `(tenantId, authGeneration, authState)` scope while pinning session/identity entries. */
@@ -1057,6 +1093,29 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     [firstPage?.rooms],
   );
 
+  const resolveTargetScopeKey = (
+    targetTenantId: string,
+    originScopeKey: string,
+  ): string | null => {
+    const currentScopeKey = getCurrentGalleryScopeKey(
+      queryClient,
+      targetTenantId,
+    );
+    if (currentScopeKey === originScopeKey) {
+      return originScopeKey;
+    }
+    if (
+      isDirectUnresolvedToFirstResolvedScope(
+        queryClient,
+        targetTenantId,
+        originScopeKey,
+      )
+    ) {
+      return currentScopeKey;
+    }
+    return null;
+  };
+
   // Unconditional post-mutation fence: bump scope generation, cancel all
   // in-flight queries (visible + Hidden) in this auth scope, and await
   // invalidation settlement so per-item locks and pending display overlays
@@ -1066,29 +1125,30 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     options?: {
       readonly isClear?: boolean;
     },
-  ) => {
-    if (
-      getCurrentGalleryScopeKey(queryClient, context.targetTenantId) !==
-      context.originScopeKey
-    ) {
-      return;
-    }
-    const gens = getOrCreateScopeGenerations(
-      queryClient,
+  ): Promise<void> => {
+    const targetScopeKey = resolveTargetScopeKey(
+      context.targetTenantId,
       context.originScopeKey,
     );
+    if (targetScopeKey === null) {
+      return;
+    }
+    const gens = getOrCreateScopeGenerations(queryClient, targetScopeKey);
     gens.mutationGeneration += 1;
     if (options?.isClear) {
       gens.clearEpoch += 1;
       invalidateGalleryUndoTokensForScope(queryClient, context.originScopeKey);
+      if (targetScopeKey !== context.originScopeKey) {
+        invalidateGalleryUndoTokensForScope(queryClient, targetScopeKey);
+      }
     }
     const effectiveTenantKey = libraryGalleryTenantQueryKey(
       context.targetTenantId,
-      context.originScopeKey,
+      targetScopeKey,
     );
     const scopeState = getOrCreateGalleryScopeState(
       queryClient,
-      context.originScopeKey,
+      targetScopeKey,
     );
     // Register the superseding settlement handle SYNCHRONOUSLY before
     // cancelQueries() can settle a prior invalidation so per-item locks and
@@ -1106,23 +1166,39 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         current === null ||
         current === previous ||
         getCurrentGalleryScopeKey(queryClient, context.targetTenantId) !==
-          context.originScopeKey
+          targetScopeKey
       ) {
         return;
       }
       await current;
       await waitForSupersedingInvalidation(current);
     };
+    let hydratedTargetScopeKey: string | null = null;
     try {
       try {
         await queryClient.cancelQueries({ queryKey: effectiveTenantKey });
-        if (
-          getCurrentGalleryScopeKey(queryClient, context.targetTenantId) !==
-          context.originScopeKey
-        ) {
+        const postCancelScopeKey = resolveTargetScopeKey(
+          context.targetTenantId,
+          context.originScopeKey,
+        );
+        if (postCancelScopeKey === null) {
+          return;
+        }
+        if (postCancelScopeKey !== targetScopeKey) {
+          hydratedTargetScopeKey = postCancelScopeKey;
           return;
         }
         await queryClient.invalidateQueries({ queryKey: effectiveTenantKey });
+        const postInvalidateScopeKey = resolveTargetScopeKey(
+          context.targetTenantId,
+          context.originScopeKey,
+        );
+        if (
+          postInvalidateScopeKey !== null &&
+          postInvalidateScopeKey !== targetScopeKey
+        ) {
+          hydratedTargetScopeKey = postInvalidateScopeKey;
+        }
       } finally {
         if (scopeState.activeInvalidationPromise === settlementPromise) {
           scopeState.activeInvalidationPromise = null;
@@ -1131,10 +1207,17 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       }
       await waitForSupersedingInvalidation(settlementPromise);
     } finally {
-      maybeEvictGalleryScopeState(
-        queryClient,
-        context.originScopeKey,
-        scopeState,
+      maybeEvictGalleryScopeState(queryClient, targetScopeKey, scopeState);
+    }
+    // If cold unresolved -> first resolved hydration landed while invalidating
+    // the unresolved scope, bridge once onto the newly hydrated resolved scope.
+    if (hydratedTargetScopeKey !== null) {
+      await commitScopedInvalidation(
+        {
+          ...context,
+          originScopeKey: hydratedTargetScopeKey,
+        },
+        options,
       );
     }
   };
