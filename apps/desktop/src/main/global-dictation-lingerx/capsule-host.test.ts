@@ -337,4 +337,117 @@ describe("ElectronDictationCapsuleView render-process-gone recovery", () => {
 
     capsule.destroy();
   });
+
+  it("replays locale and latest fallback state on every reload, resets readiness during navigation, and detaches all listeners on destroy (P2-2)", async () => {
+    const onClosed = vi.fn();
+    const capsule = new ElectronDictationCapsuleView({
+      preloadPath: "/app/preload/capsule.cjs",
+      platform: "darwin",
+      initialLanguage: "zh-CN",
+      callbacks: {
+        onToggleExpand: vi.fn(),
+        onCancel: vi.fn(),
+        onCopyLast: vi.fn(),
+        onClosed,
+      },
+    });
+
+    const fallbackPayload = samplePayload({
+      state: "fallback_memory_only",
+      expanded: true,
+      hasLastDictation: true,
+      blockedReason: "no_editable_target",
+      noticeCode: "no_editable_target",
+      noticeMessage:
+        "No editable text field was detected. Copy your last dictation from memory.",
+    });
+
+    capsule.showInactive(fallbackPayload);
+    const win = electronState.windows[0]!;
+    const wc = win.webContents;
+
+    // Initial load replays both language messages and fallback state.
+    wc.emit("did-finish-load");
+    expect(wc.send).toHaveBeenCalledWith(
+      GLOBAL_DICTATION_CAPSULE_IPC.languageChanged,
+      resolvePageMessages(globalDictationCapsuleMessages, "zh-CN"),
+    );
+    expect(wc.send).toHaveBeenCalledWith(
+      GLOBAL_DICTATION_CAPSULE_IPC.stateEvent,
+      fallbackPayload,
+    );
+
+    // Reload starts -> readiness resets so intermediate updates do NOT fire into a reloading document.
+    wc.send.mockClear();
+    wc.emit("did-start-loading");
+    const updatedFallback = samplePayload({
+      ...fallbackPayload,
+      elapsedMs: 14_000,
+    });
+    capsule.update(updatedFallback);
+    capsule.setLanguage("en");
+    expect(wc.send).not.toHaveBeenCalled();
+
+    // Protocol handler serves freshly localized HTML on reload.
+    const appHandler = electronState.protocolHandlers.get("app");
+    const reloadedRes = (await appHandler!(
+      new Request("app://global-dictation/"),
+    )) as Response;
+    const reloadedHtml = await reloadedRes.text();
+    expect(reloadedHtml).toContain('<html lang="en"');
+
+    // Second did-finish-load (after reload) deterministically replays BOTH current locale and latest fallback state.
+    wc.emit("did-finish-load");
+    expect(wc.send).toHaveBeenCalledWith(
+      GLOBAL_DICTATION_CAPSULE_IPC.languageChanged,
+      resolvePageMessages(globalDictationCapsuleMessages, "en"),
+    );
+    expect(wc.send).toHaveBeenCalledWith(
+      GLOBAL_DICTATION_CAPSULE_IPC.stateEvent,
+      updatedFallback,
+    );
+
+    // A third reload via did-start-navigation + did-finish-load also replays expanded state changes cleanly.
+    wc.send.mockClear();
+    wc.emit("did-start-navigation", {}, "app://global-dictation/", false, true);
+    capsule.setExpanded(false);
+    expect(wc.send).not.toHaveBeenCalled();
+    wc.emit("did-finish-load");
+    expect(wc.send).toHaveBeenCalledWith(
+      GLOBAL_DICTATION_CAPSULE_IPC.languageChanged,
+      resolvePageMessages(globalDictationCapsuleMessages, "en"),
+    );
+    expect(wc.send).toHaveBeenCalledWith(
+      GLOBAL_DICTATION_CAPSULE_IPC.stateEvent,
+      { ...updatedFallback, expanded: false },
+    );
+
+    // destroy() removes all reload/load listeners cleanly and does not trigger external onClosed.
+    capsule.destroy();
+    expect(wc.listenerCount("did-start-loading")).toBe(0);
+    expect(wc.listenerCount("did-start-navigation")).toBe(0);
+    expect(wc.listenerCount("did-finish-load")).toBe(0);
+    expect(wc.listenerCount("render-process-gone")).toBe(0);
+    expect(onClosed).not.toHaveBeenCalled();
+
+    // External window close notifies onClosed once so Escape shortcut is released.
+    const secondCapsule = new ElectronDictationCapsuleView({
+      preloadPath: "/app/preload/capsule.cjs",
+      platform: "darwin",
+      callbacks: {
+        onToggleExpand: vi.fn(),
+        onCancel: vi.fn(),
+        onCopyLast: vi.fn(),
+        onClosed,
+      },
+    });
+    secondCapsule.showInactive(fallbackPayload);
+    const secondWin = electronState.windows[1]!;
+    const secondWc = secondWin.webContents;
+    secondWin.destroyed = true;
+    secondWc.destroyed = true;
+    secondWin.emit("closed");
+    expect(onClosed).toHaveBeenCalledTimes(1);
+    secondCapsule.destroy();
+  });
 });

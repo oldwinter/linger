@@ -9,6 +9,7 @@ import type { Language } from "../../i18n/language.js";
 import type {
   GlobalDictationBlockedReason,
   GlobalDictationMode,
+  GlobalDictationNoticeCode,
   GlobalDictationState,
   GlobalDictationTranscriptionDestination,
 } from "../../shared/global-dictation-api.js";
@@ -41,9 +42,11 @@ export interface GlobalDictationCapsulePayload {
   readonly expanded: boolean;
   readonly transcriptionDestination: GlobalDictationTranscriptionDestination;
   readonly providerLabel: string;
+  readonly providerEngine?: string | null;
   readonly elapsedMs: number;
   readonly maxDurationMs: number;
   readonly blockedReason: GlobalDictationBlockedReason | null;
+  readonly noticeCode?: GlobalDictationNoticeCode | null;
   readonly noticeMessage: string | null;
   readonly hasLastDictation: boolean;
   readonly testSession: boolean;

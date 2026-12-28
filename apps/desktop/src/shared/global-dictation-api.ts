@@ -29,6 +29,7 @@ export const GLOBAL_DICTATION_BLOCKED_REASONS = [
   "secure_text_field",
   "accessibility_permission_missing",
   "microphone_permission_missing",
+  "no_audio_input_device",
   "focus_lost",
   "no_editable_target",
   "clipboard_preserve_failed",
@@ -41,6 +42,32 @@ export const GLOBAL_DICTATION_BLOCKED_REASONS = [
 ] as const;
 export type GlobalDictationBlockedReason =
   (typeof GLOBAL_DICTATION_BLOCKED_REASONS)[number];
+
+export const GLOBAL_DICTATION_NOTICE_CODES = [
+  "meeting_recording_active",
+  "meeting_recording_started",
+  "shortcut_conflict",
+  "microphone_permission_missing",
+  "no_audio_input_device",
+  "audio_capture_start_failed",
+  "audio_capture_stopped",
+  "airgap_cloud_blocked",
+  "asr_unavailable",
+  "auto_inject_disabled",
+  "accessibility_permission_missing",
+  "secure_text_field",
+  "focus_lost",
+  "no_editable_target",
+  "clipboard_preserve_failed",
+  "injection_failed",
+  "max_duration_reached",
+  "dictation_cancelled",
+  "clipboard_restore_failed",
+  "test_dictation_finished",
+  "test_dictation_max_duration",
+] as const;
+export type GlobalDictationNoticeCode =
+  (typeof GLOBAL_DICTATION_NOTICE_CODES)[number];
 
 export const GLOBAL_DICTATION_STOP_REASONS = [
   "user_release",
@@ -119,6 +146,7 @@ export interface GlobalDictationStateSnapshot {
   readonly previewExpanded: boolean;
   readonly transcriptionDestination: GlobalDictationTranscriptionDestination;
   readonly providerLabel: string;
+  readonly providerEngine?: string | null;
   readonly elapsedMs: number;
   readonly maxDurationMs: number;
   /**
@@ -129,6 +157,7 @@ export interface GlobalDictationStateSnapshot {
   readonly lastDictationCharCount: number;
   readonly blockedReason: GlobalDictationBlockedReason | null;
   readonly stopReason: GlobalDictationStopReason | null;
+  readonly noticeCode?: GlobalDictationNoticeCode | null;
   readonly noticeMessage: string | null;
   readonly permissions: GlobalDictationPermissionsState;
   readonly capsuleVisible: boolean;

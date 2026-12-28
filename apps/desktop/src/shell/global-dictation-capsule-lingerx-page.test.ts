@@ -36,6 +36,7 @@ function samplePayload(
     elapsedMs: 12_500,
     maxDurationMs: 300_000,
     blockedReason: "no_editable_target",
+    noticeCode: "no_editable_target",
     noticeMessage:
       "No editable text field was detected. Copy your last dictation from memory.",
     hasLastDictation: true,
@@ -57,22 +58,32 @@ function mountCapsulePage(options?: {
   const toggleExpand = vi.fn();
   const cancel = vi.fn();
   const copyLast = vi.fn();
+  const offStateSpies: Array<ReturnType<typeof vi.fn>> = [];
+  const offLanguageSpies: Array<ReturnType<typeof vi.fn>> = [];
 
   Object.defineProperty(window, "lingerDictationCapsule", {
     configurable: true,
     value: {
       onState: vi.fn((cb: (payload: GlobalDictationCapsulePayload) => void) => {
         stateListener = cb;
-        return () => {
-          stateListener = undefined;
-        };
+        const off = vi.fn(() => {
+          if (stateListener === cb) {
+            stateListener = undefined;
+          }
+        });
+        offStateSpies.push(off);
+        return off;
       }),
       onLanguageChanged: vi.fn(
         (cb: (payload: ResolvedPageMessages) => void) => {
           langListener = cb;
-          return () => {
-            langListener = undefined;
-          };
+          const off = vi.fn(() => {
+            if (langListener === cb) {
+              langListener = undefined;
+            }
+          });
+          offLanguageSpies.push(off);
+          return off;
         },
       ),
       toggleExpand,
@@ -91,18 +102,29 @@ function mountCapsulePage(options?: {
       );
   document.documentElement.innerHTML = html;
   document.documentElement.lang = language;
-  const scripts = [...document.querySelectorAll("script")].filter(
-    (s) => !s.type || s.type === "text/javascript",
-  );
-  for (const script of scripts) {
-    window.eval(script.textContent ?? "");
-  }
+  const runInlineScripts = (): void => {
+    const scripts = [...document.querySelectorAll("script")].filter(
+      (s) => !s.type || s.type === "text/javascript",
+    );
+    for (const script of scripts) {
+      window.eval(script.textContent ?? "");
+    }
+  };
+  runInlineScripts();
 
   return {
     pushState: (payload: unknown) =>
       stateListener?.(payload as GlobalDictationCapsulePayload),
     pushLanguage: (lang: "en" | "zh-CN") =>
       langListener?.(resolvePageMessages(globalDictationCapsuleMessages, lang)),
+    reinitScript: () => {
+      // Re-run only the capsule controller IIFE without redeclaring messages.html top-level consts.
+      const capsuleScript =
+        [...rawPage.matchAll(/<script>([\s\S]*?)<\/script>/gu)][0]?.[1] ?? "";
+      window.eval(capsuleScript);
+    },
+    offStateSpies,
+    offLanguageSpies,
     toggleExpand,
     cancel,
     copyLast,
@@ -111,6 +133,10 @@ function mountCapsulePage(options?: {
 
 describe("global-dictation-capsule-lingerx.html (#2929)", () => {
   afterEach(() => {
+    const cleanup = (
+      window as Window & { __lingerDictationCleanup?: () => void }
+    ).__lingerDictationCleanup;
+    cleanup?.();
     document.documentElement.innerHTML = "";
     Reflect.deleteProperty(window, "lingerDictationCapsule");
   });
@@ -226,10 +252,22 @@ describe("global-dictation-capsule-lingerx.html (#2929)", () => {
       "Cloud transcription",
     );
 
-    // Empty preview renders localized waiting text with data-empty="true".
-    page.pushState(samplePayload({ expanded: true, previewText: "" }));
+    // Empty preview renders localized waiting text while listening and saved-in-memory guidance during fallback.
+    page.pushState(
+      samplePayload({ state: "listening", expanded: true, previewText: "" }),
+    );
     expect(preview.dataset.empty).toBe("true");
     expect(preview.textContent).toBe("Waiting for speech\u2026");
+
+    page.pushState(
+      samplePayload({
+        state: "fallback_memory_only",
+        expanded: true,
+        previewText: "",
+      }),
+    );
+    expect(preview.dataset.empty).toBe("true");
+    expect(preview.textContent).toBe("Saved in memory. Click Copy to paste.");
 
     document.getElementById("expand-btn")?.click();
     expect(page.toggleExpand).toHaveBeenCalledTimes(1);
@@ -294,6 +332,145 @@ describe("global-dictation-capsule-lingerx.html (#2929)", () => {
     expect(document.getElementById("badge")?.textContent).toBe("Local ASR");
     expect(document.getElementById("expand-btn")?.textContent).toBe("Expand");
     expect(document.getElementById("cancel-btn")?.textContent).toBe("Esc");
+  });
+
+  it("localizes recovery notices, ASR provider engines, and waiting placeholders 100% in zh-CN while keeping custom notices safe via textContent (P2-3)", () => {
+    const zh = zhCN.globalDictationCapsule;
+    const page = mountCapsulePage({ language: "zh-CN" });
+
+    // Fallback recovery notice + Local ASR (SenseVoice) in expanded zh-CN.
+    page.pushState(
+      samplePayload({
+        state: "fallback_memory_only",
+        expanded: true,
+        previewText: "",
+        transcriptionDestination: "local",
+        providerLabel: "Local ASR (SenseVoice)",
+        providerEngine: "SenseVoice",
+        blockedReason: "no_editable_target",
+        noticeCode: "no_editable_target",
+        noticeMessage:
+          "No editable text field was detected. Copy your last dictation from memory.",
+        hasLastDictation: true,
+      }),
+    );
+    expect(document.getElementById("status")?.textContent).toBe(
+      zh.statusFallbackMemoryOnly,
+    );
+    expect(document.getElementById("badge")?.textContent).toBe(
+      zh.badgeLocalWithEngine.replace("{engine}", "SenseVoice"),
+    );
+    expect(document.getElementById("preview")?.textContent).toBe(
+      zh.previewFallbackMemoryOnly,
+    );
+    expect(document.getElementById("notice")?.textContent).toBe(
+      zh.noticeNoEditableTarget,
+    );
+    expect(document.getElementById("status")?.title).toContain(
+      zh.noticeNoEditableTarget,
+    );
+
+    // Compact zh-CN with legacy providerLabel (no providerEngine) still localizes Local ASR (SenseVoice).
+    page.pushState(
+      samplePayload({
+        state: "listening",
+        expanded: false,
+        previewText: "",
+        transcriptionDestination: "local",
+        providerLabel: "Local ASR (SenseVoice)",
+        providerEngine: null,
+        blockedReason: null,
+        noticeCode: null,
+        noticeMessage: null,
+        hasLastDictation: false,
+      }),
+    );
+    expect(document.getElementById("badge")?.textContent).toBe(zh.badgeLocal);
+    expect(document.getElementById("badge")?.title).toBe(
+      zh.badgeLocalWithEngine.replace("{engine}", "SenseVoice"),
+    );
+    expect(document.getElementById("preview")?.textContent).toBe(
+      zh.previewEmpty,
+    );
+
+    // Auto-insert disabled and no-audio-device structured notices render in zh-CN.
+    page.pushState(
+      samplePayload({
+        state: "fallback_memory_only",
+        expanded: true,
+        noticeCode: "auto_inject_disabled",
+        noticeMessage:
+          "Auto-insert is off. Copy your last dictation when ready.",
+      }),
+    );
+    expect(document.getElementById("notice")?.textContent).toBe(
+      zh.noticeAutoInjectDisabled,
+    );
+
+    page.pushState(
+      samplePayload({
+        state: "blocked",
+        expanded: true,
+        previewText: "",
+        blockedReason: "no_audio_input_device",
+        noticeCode: "no_audio_input_device",
+        noticeMessage: "No microphone detected.",
+        hasLastDictation: false,
+      }),
+    );
+    expect(document.getElementById("notice")?.textContent).toBe(
+      zh.noticeNoAudioInputDevice,
+    );
+    expect(document.getElementById("preview")?.textContent).toBe(
+      zh.previewBlocked,
+    );
+
+    // Custom unstructured notice (no noticeCode) renders safely via textContent without HTML execution.
+    const unsafeNotice = '<img src="x" onerror="window.__xss = 1"> Custom hint';
+    page.pushState(
+      samplePayload({
+        state: "blocked",
+        expanded: true,
+        blockedReason: null,
+        noticeCode: null,
+        noticeMessage: unsafeNotice,
+        hasLastDictation: false,
+      }),
+    );
+    const noticeEl = document.getElementById("notice")!;
+    expect(noticeEl.textContent).toBe(unsafeNotice);
+    expect(noticeEl.querySelector("img")).toBeNull();
+  });
+
+  it("disposes IPC subscriptions and key/click listeners cleanly on re-init so Escape fires cancel() exactly once (P3-1)", () => {
+    const page = mountCapsulePage({ language: "en" });
+    expect(page.offStateSpies).toHaveLength(1);
+    expect(page.offLanguageSpies).toHaveLength(1);
+
+    // Re-initialize the script on the same window/DOM.
+    page.reinitScript();
+    expect(page.offStateSpies[0]).toHaveBeenCalledTimes(1);
+    expect(page.offLanguageSpies[0]).toHaveBeenCalledTimes(1);
+    expect(page.offStateSpies).toHaveLength(2);
+    expect(page.offLanguageSpies).toHaveLength(2);
+
+    page.pushState(samplePayload({ expanded: false }));
+
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(page.cancel).toHaveBeenCalledTimes(1);
+
+    document.getElementById("expand-btn")?.click();
+    document.getElementById("copy-btn")?.click();
+    document.getElementById("cancel-btn")?.click();
+    expect(page.toggleExpand).toHaveBeenCalledTimes(1);
+    expect(page.copyLast).toHaveBeenCalledTimes(1);
+    expect(page.cancel).toHaveBeenCalledTimes(2);
   });
 
   it("renders English fallback labels safely when loaded standalone without localizePage injection", () => {

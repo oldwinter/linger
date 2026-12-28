@@ -117,6 +117,9 @@ export function wireGlobalDictation(
       onCopyLast: () => {
         void controllerRef.current?.copyLastDictation();
       },
+      onClosed: () => {
+        controllerRef.current?.handleCapsuleVisibilityLost();
+      },
     },
   });
 

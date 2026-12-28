@@ -40,6 +40,7 @@ export interface ElectronDictationCapsuleCallbacks {
   readonly onToggleExpand: () => void;
   readonly onCancel: () => void;
   readonly onCopyLast: () => void;
+  readonly onClosed?: () => void;
 }
 
 export interface ElectronDictationCapsuleOptions {
@@ -62,7 +63,6 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
   #expanded = false;
   #ready = false;
   #language: Language;
-  #loadedLanguage: Language;
   #pendingPayload: GlobalDictationCapsulePayload | null = null;
   #protocolRegistered = false;
   #ipcBound = false;
@@ -89,7 +89,6 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
     this.#preloadPath = options.preloadPath;
     this.#platform = options.platform ?? process.platform;
     this.#language = options.initialLanguage ?? SOURCE_LANGUAGE;
-    this.#loadedLanguage = this.#language;
     this.#callbacks = options.callbacks;
     this.#log = options.log;
   }
@@ -122,6 +121,9 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
 
   setExpanded(expanded: boolean): void {
     this.#expanded = expanded;
+    if (this.#pendingPayload) {
+      this.#pendingPayload = { ...this.#pendingPayload, expanded };
+    }
     this.#reposition();
   }
 
@@ -133,7 +135,6 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
       translator(language)(globalDictationCapsuleMessages.pageTitle),
     );
     if (!this.#ready) return;
-    this.#loadedLanguage = language;
     this.#window.webContents.send(
       GLOBAL_DICTATION_CAPSULE_IPC.languageChanged,
       resolvePageMessages(globalDictationCapsuleMessages, language),
@@ -217,7 +218,6 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
           return new Response("Not found", { status: 404 });
         }
         const language = this.#language;
-        this.#loadedLanguage = language;
         const localizedHtml = localizePage(
           capsuleHtml,
           messagesHtml,
@@ -272,6 +272,19 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
     wc.setWindowOpenHandler(() => ({ action: "deny" }));
     const preventNavigation = (event: Electron.Event): void =>
       event.preventDefault();
+    const onDidStartLoading = (): void => {
+      if (this.#destroyed || this.#window !== win) return;
+      this.#ready = false;
+    };
+    const onDidStartNavigation = (
+      _event?: Electron.Event,
+      _url?: string,
+      isInPlace?: boolean,
+      isMainFrame?: boolean,
+    ): void => {
+      if (isInPlace === true || isMainFrame === false) return;
+      onDidStartLoading();
+    };
     const onDidFinishLoad = (): void => {
       if (
         this.#destroyed ||
@@ -282,16 +295,13 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
         return;
       }
       this.#ready = true;
-      if (this.#language !== this.#loadedLanguage) {
-        this.#loadedLanguage = this.#language;
-        win.setTitle(
-          translator(this.#language)(globalDictationCapsuleMessages.pageTitle),
-        );
-        wc.send(
-          GLOBAL_DICTATION_CAPSULE_IPC.languageChanged,
-          resolvePageMessages(globalDictationCapsuleMessages, this.#language),
-        );
-      }
+      win.setTitle(
+        translator(this.#language)(globalDictationCapsuleMessages.pageTitle),
+      );
+      wc.send(
+        GLOBAL_DICTATION_CAPSULE_IPC.languageChanged,
+        resolvePageMessages(globalDictationCapsuleMessages, this.#language),
+      );
       if (this.#pendingPayload) {
         wc.send(GLOBAL_DICTATION_CAPSULE_IPC.stateEvent, this.#pendingPayload);
       }
@@ -303,6 +313,8 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
       if (!wc.isDestroyed()) {
         wc.removeListener("will-navigate", preventNavigation);
         wc.removeListener("will-attach-webview", preventNavigation);
+        wc.removeListener("did-start-loading", onDidStartLoading);
+        wc.removeListener("did-start-navigation", onDidStartNavigation);
         wc.removeListener("did-finish-load", onDidFinishLoad);
         wc.removeListener("render-process-gone", onRenderProcessGone);
       }
@@ -333,20 +345,27 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
           // Ignore teardown errors on an already failing BrowserWindow.
         }
       }
+      this.#callbacks.onClosed?.();
     };
     const onClosed = (): void => {
       detachListeners();
-      if (this.#window === win) {
+      const wasActiveWindow = this.#window === win;
+      if (wasActiveWindow) {
         this.#window = null;
         this.#visible = false;
         this.#ready = false;
         this.#pendingPayload = null;
       }
+      if (!this.#destroyed && wasActiveWindow) {
+        this.#callbacks.onClosed?.();
+      }
     };
 
     wc.on("will-navigate", preventNavigation);
     wc.on("will-attach-webview", preventNavigation);
-    wc.once("did-finish-load", onDidFinishLoad);
+    wc.on("did-start-loading", onDidStartLoading);
+    wc.on("did-start-navigation", onDidStartNavigation);
+    wc.on("did-finish-load", onDidFinishLoad);
     wc.on("render-process-gone", onRenderProcessGone);
     win.once("closed", onClosed);
     this.#detachWindowListeners = detachListeners;

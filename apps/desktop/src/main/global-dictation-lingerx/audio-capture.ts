@@ -25,10 +25,14 @@ const MAX_CAPTURE_PCM_BYTES = BYTES_PER_SECOND * 305; // Bounded just above 5 mi
 const PARTIAL_EMIT_INTERVAL_MS = 1_500;
 const MAX_PROBE_OUTPUT_BYTES = 64 * 1024;
 const MAX_DIAGNOSTIC_STDERR_CHARS = 512;
+const WINMM_SZPNAME_MAX_CHARS = 31;
 export const DEFAULT_CAPTURE_SIGKILL_GRACE_MS = 1_500;
 export const DEFAULT_CAPTURE_EXIT_WAIT_MS = 2_000;
 export const DEFAULT_CAPTURE_STDERR_MAX_BYTES = 8 * 1024;
+export const DEFAULT_CAPTURE_STDERR_CLOSE_GRACE_MS = 100;
+export const DEFAULT_CAPTURE_STARTUP_PROBE_MS = 350;
 export const DEFAULT_WINDOWS_PROBE_TIMEOUT_MS = 3_000;
+export const DEFAULT_WINDOWS_TASKKILL_TIMEOUT_MS = 1_500;
 
 export class AudioCaptureAbortedError extends Error {
   constructor(message = "Audio capture was aborted before starting.") {
@@ -37,9 +41,30 @@ export class AudioCaptureAbortedError extends Error {
   }
 }
 
+export type AudioCaptureErrorCode =
+  | "no_audio_input_device"
+  | "capture_utility_unavailable"
+  | "probe_timed_out"
+  | "device_open_failed";
+
+export class AudioCaptureError extends Error {
+  readonly code: AudioCaptureErrorCode;
+
+  constructor(code: AudioCaptureErrorCode, message: string) {
+    super(message);
+    this.name = "AudioCaptureError";
+    this.code = code;
+  }
+}
+
 export interface WindowsDshowAudioDevice {
   readonly name: string;
   readonly alternativeName?: string;
+  /**
+   * 0-based DirectShow disambiguation index for duplicate friendly names that
+   * lack a unique `alternativeName` (passed via `-audio_device_number`).
+   */
+  readonly duplicateIndex?: number;
 }
 
 export interface WindowsDefaultAudioEndpointHint {
@@ -62,29 +87,41 @@ const ANSI_ESCAPE_RE = new RegExp(
 );
 
 // Resolves Windows default capture endpoint IDs via Core Audio COM
-// (IMMDeviceEnumerator) and falls back to WinMM waveInGetDevCapsW(0) so we can
-// match the user's preferred microphone against ffmpeg's DirectShow list even
-// for non-ASCII or duplicate friendly names.
-const WINDOWS_DEFAULT_AUDIO_ENDPOINT_PS = `
+// (IMMDeviceEnumerator with explicit [PreserveSig] HRESULT vtable bindings)
+// and falls back to WinMM's preferred waveform input device via
+// waveInMessage(WAVE_MAPPER, DRVM_MAPPER_PREFERRED_GET) -> waveInGetDevCapsW
+// so we match the user's preferred microphone against ffmpeg's DirectShow list
+// even for non-ASCII or duplicate friendly names.
+export const WINDOWS_DEFAULT_AUDIO_ENDPOINT_PS = `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $code = @'
 using System;
 using System.Runtime.InteropServices;
 
 public static class LingerDefaultAudioProbe {
+  private const uint WAVE_MAPPER = 0xFFFFFFFFu;
+  private const uint DRVM_MAPPER_PREFERRED_GET = 0x2015u;
+
   [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
   private class MMDeviceEnumerator {}
 
   [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
   private interface IMMDevice {
+    [PreserveSig]
     int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, out IntPtr ppInterface);
+    [PreserveSig]
     int OpenPropertyStore(int stgmAccess, out IntPtr ppProperties);
+    [PreserveSig]
     int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+    [PreserveSig]
+    int GetState(out int pdwState);
   }
 
   [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
   private interface IMMDeviceEnumerator {
+    [PreserveSig]
     int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IntPtr ppDevices);
+    [PreserveSig]
     int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
   }
 
@@ -99,6 +136,9 @@ public static class LingerDefaultAudioProbe {
     public ushort wChannels;
     public ushort wReserved1;
   }
+
+  [DllImport("winmm.dll")]
+  private static extern uint waveInMessage(UIntPtr hwi, uint uMsg, out uint dw1, out uint dw2);
 
   [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
   private static extern uint waveInGetDevCapsW(UIntPtr uDeviceID, out WAVEINCAPSW pwic, uint cbwic);
@@ -123,8 +163,12 @@ public static class LingerDefaultAudioProbe {
 
   public static string GetWaveInDefaultName() {
     try {
+      uint preferredId = WAVE_MAPPER;
+      uint flags = 0;
+      uint msgRes = waveInMessage(new UIntPtr(WAVE_MAPPER), DRVM_MAPPER_PREFERRED_GET, out preferredId, out flags);
+      if (msgRes != 0 || preferredId == WAVE_MAPPER) return "";
       WAVEINCAPSW caps;
-      uint res = waveInGetDevCapsW(UIntPtr.Zero, out caps, (uint)Marshal.SizeOf(typeof(WAVEINCAPSW)));
+      uint res = waveInGetDevCapsW(new UIntPtr(preferredId), out caps, (uint)Marshal.SizeOf(typeof(WAVEINCAPSW)));
       return res == 0 && caps.szPname != null ? caps.szPname : "";
     } catch {
       return "";
@@ -150,17 +194,51 @@ function stripNullBytes(value: string): string {
 }
 
 /**
+ * Returns true when a DirectShow audio device can be safely passed to
+ * `ffmpeg -f dshow -i audio=...`. Rejects colon-delimited names that lack a
+ * colon-free `Alternative name` because ffmpeg's `dshow` demuxer splits
+ * `video=...:audio=...` on `:`.
+ */
+export function isSafeWindowsDshowAudioDevice(
+  device: WindowsDshowAudioDevice,
+): boolean {
+  const alt = device.alternativeName?.trim();
+  if (alt) {
+    return !alt.includes(":");
+  }
+  const name = device.name.trim();
+  return name.length > 0 && !name.includes(":");
+}
+
+/**
  * Parses `ffmpeg -hide_banner -list_devices true -f dshow -i dummy` output
  * across both modern ffmpeg (`"Name" (audio)` + `Alternative name "..."`) and
  * legacy ffmpeg (`DirectShow audio devices` section + `"Name"` +
- * `Alternative name "..."`). Ignores video-only and `(none)` devices.
+ * `Alternative name "..."`). Ignores video-only, `(none)`, and unsafe
+ * colon-delimited devices that lack a safe `Alternative name`, while
+ * preserving duplicate USB device names distinctly.
  */
 export function parseWindowsDshowAudioDevices(
   output: string,
 ): WindowsDshowAudioDevice[] {
-  const devices: Array<{ name: string; alternativeName?: string }> = [];
+  const rawDevices: Array<{
+    name: string;
+    alternativeName?: string;
+    duplicateIndex?: number;
+  }> = [];
+  const nameCounts = new Map<string, number>();
   let section: "none" | "video" | "audio" = "none";
   let lastAudioDeviceIndex = -1;
+
+  const pushAudioDevice = (name: string): void => {
+    const seenCount = nameCounts.get(name) ?? 0;
+    nameCounts.set(name, seenCount + 1);
+    rawDevices.push({
+      name,
+      ...(seenCount > 0 ? { duplicateIndex: seenCount } : {}),
+    });
+    lastAudioDeviceIndex = rawDevices.length - 1;
+  };
 
   for (const rawLine of output.split(/\r?\n/)) {
     const line = stripNullBytes(rawLine).replace(DSHOW_PREFIX_RE, "").trim();
@@ -183,10 +261,10 @@ export function parseWindowsDshowAudioDevices(
       if (
         altName &&
         lastAudioDeviceIndex >= 0 &&
-        devices[lastAudioDeviceIndex] &&
-        !devices[lastAudioDeviceIndex]!.alternativeName
+        rawDevices[lastAudioDeviceIndex] &&
+        !rawDevices[lastAudioDeviceIndex]!.alternativeName
       ) {
-        devices[lastAudioDeviceIndex]!.alternativeName = altName;
+        rawDevices[lastAudioDeviceIndex]!.alternativeName = altName;
       }
       lastAudioDeviceIndex = -1;
       continue;
@@ -201,8 +279,7 @@ export function parseWindowsDshowAudioDevices(
       const isAudio =
         kindTokens.includes("audio") && !kindTokens.includes("none");
       if (isAudio && name) {
-        devices.push({ name });
-        lastAudioDeviceIndex = devices.length - 1;
+        pushAudioDevice(name);
       } else {
         lastAudioDeviceIndex = -1;
       }
@@ -214,8 +291,7 @@ export function parseWindowsDshowAudioDevices(
       if (legacyMatch) {
         const name = legacyMatch[1]?.trim() ?? "";
         if (name) {
-          devices.push({ name });
-          lastAudioDeviceIndex = devices.length - 1;
+          pushAudioDevice(name);
           continue;
         }
       }
@@ -224,12 +300,28 @@ export function parseWindowsDshowAudioDevices(
     lastAudioDeviceIndex = -1;
   }
 
-  return devices;
+  return rawDevices
+    .filter(isSafeWindowsDshowAudioDevice)
+    .map((device): WindowsDshowAudioDevice => {
+      // When a distinct Alternative name is present, it uniquely identifies
+      // the DirectShow device without needing `-audio_device_number`.
+      if (device.alternativeName) {
+        return {
+          name: device.name,
+          alternativeName: device.alternativeName,
+        };
+      }
+      return device.duplicateIndex !== undefined && device.duplicateIndex > 0
+        ? { name: device.name, duplicateIndex: device.duplicateIndex }
+        : { name: device.name };
+    });
 }
 
 /**
  * Parses the JSON line produced by `WINDOWS_DEFAULT_AUDIO_ENDPOINT_PS`.
  * Returns `null` on empty or malformed output so callers fall back cleanly.
+ * Preserves trailing spaces on `defaultDeviceName` so a 31-character truncated
+ * WinMM `szPname` ending in whitespace keeps its exact 31-character length.
  */
 export function parseWindowsDefaultAudioEndpointOutput(
   rawStdout: string,
@@ -255,10 +347,11 @@ export function parseWindowsDefaultAudioEndpointOutput(
     typeof obj.consoleEndpointId === "string" && obj.consoleEndpointId.trim()
       ? stripNullBytes(obj.consoleEndpointId.trim())
       : undefined;
-  const defaultDeviceName =
-    typeof obj.defaultDeviceName === "string" && obj.defaultDeviceName.trim()
-      ? stripNullBytes(obj.defaultDeviceName.trim())
-      : undefined;
+  const rawDefaultName =
+    typeof obj.defaultDeviceName === "string"
+      ? stripNullBytes(obj.defaultDeviceName).replace(/[\r\n]+/g, "")
+      : "";
+  const defaultDeviceName = rawDefaultName.trim() ? rawDefaultName : undefined;
   if (!communicationsEndpointId && !consoleEndpointId && !defaultDeviceName) {
     return null;
   }
@@ -291,31 +384,39 @@ function deviceMatchesEndpointGuid(
 /**
  * Orders enumerated DirectShow audio capture devices so the user's Windows
  * default communications/recording microphone comes first, preserving all
- * remaining devices in enumeration order as safe fallbacks.
+ * remaining safe devices in enumeration order as fallbacks.
  */
 export function selectWindowsDshowAudioDevices(
   devices: readonly WindowsDshowAudioDevice[],
   hint?: WindowsDefaultAudioEndpointHint | null,
 ): WindowsDshowAudioDevice[] {
-  if (devices.length <= 1 || !hint) {
-    return [...devices];
+  const safeDevices = devices.filter(isSafeWindowsDshowAudioDevice);
+  if (safeDevices.length <= 1 || !hint) {
+    return [...safeDevices];
   }
 
   const commGuid = extractGuid(hint.communicationsEndpointId);
   const consoleGuid = extractGuid(hint.consoleEndpointId);
-  const normalizedName = hint.defaultDeviceName?.trim().toLowerCase() ?? "";
+  const rawHintName = hint.defaultDeviceName
+    ? stripNullBytes(hint.defaultDeviceName).replace(/[\r\n]+/g, "")
+    : "";
+  const rawHintLower = rawHintName.toLowerCase();
+  const trimmedHintLower = rawHintLower.trim();
+  const isTruncatedWinmmHint = rawHintName.length === WINMM_SZPNAME_MAX_CHARS;
 
   const score = (device: WindowsDshowAudioDevice): number => {
     if (commGuid && deviceMatchesEndpointGuid(device, commGuid)) return 0;
     if (consoleGuid && deviceMatchesEndpointGuid(device, consoleGuid)) return 1;
-    if (normalizedName) {
+    if (trimmedHintLower) {
       const candidate = device.name.trim().toLowerCase();
-      if (candidate === normalizedName) return 2;
+      if (candidate === trimmedHintLower) return 2;
       // WinMM `waveInGetDevCapsW` truncates `szPname` to 31 UTF-16 code units.
+      // Match strictly forward against longer DirectShow friendly names so a
+      // short device like "Mic" can never match a truncated 31-char hint.
       if (
-        normalizedName.length >= 3 &&
-        (candidate.startsWith(normalizedName) ||
-          normalizedName.startsWith(candidate))
+        isTruncatedWinmmHint &&
+        candidate.length > rawHintLower.length &&
+        candidate.startsWith(rawHintLower)
       ) {
         return 3;
       }
@@ -323,7 +424,7 @@ export function selectWindowsDshowAudioDevices(
     return 4;
   };
 
-  return devices
+  return safeDevices
     .map((device, index) => ({ device, index, rank: score(device) }))
     .sort((a, b) => a.rank - b.rank || a.index - b.index)
     .map((entry) => entry.device);
@@ -333,11 +434,17 @@ export function selectWindowsDshowAudioDevices(
  * Formats a DirectShow `-i` argument value for `ffmpeg` (`shell: false`).
  * Prefers DirectShow's `Alternative name` when available because it avoids
  * colon delimiter collisions, duplicate friendly names, and non-ASCII
- * codepage issues on Windows.
+ * codepage issues on Windows. Rejects unsafe colon-delimited names without a
+ * colon-free `Alternative name`.
  */
 export function formatWindowsDshowAudioInput(
   device: WindowsDshowAudioDevice,
 ): string {
+  if (!isSafeWindowsDshowAudioDevice(device)) {
+    throw new Error(
+      `DirectShow audio device "${device.name}" contains a colon delimiter without a safe Alternative name.`,
+    );
+  }
   const target = device.alternativeName?.trim() || device.name.trim();
   return `audio=${target}`;
 }
@@ -374,14 +481,14 @@ export function sanitizeCaptureStderr(
   return `... ${cleaned.slice(cleaned.length - maxChars).trimStart()}`;
 }
 
-interface BoundedStderrCollector {
+export interface BoundedStderrCollector {
   push(chunk: Buffer | string): void;
   drain(stream: Readable | null | undefined): void;
   readSanitized(): string;
   clear(): void;
 }
 
-function createBoundedStderrCollector(
+export function createBoundedStderrCollector(
   maxBytes = DEFAULT_CAPTURE_STDERR_MAX_BYTES,
 ): BoundedStderrCollector {
   const limit = Math.max(64, Math.round(maxBytes));
@@ -390,40 +497,46 @@ function createBoundedStderrCollector(
   let truncated = false;
 
   const push = (chunk: Buffer | string): void => {
-    const buf =
-      typeof chunk === "string"
-        ? Buffer.from(chunk, "utf8")
-        : Buffer.isBuffer(chunk)
-          ? chunk
-          : null;
+    const fromString = typeof chunk === "string";
+    const buf = fromString
+      ? Buffer.from(chunk, "utf8")
+      : Buffer.isBuffer(chunk)
+        ? chunk
+        : null;
     if (!buf || buf.byteLength === 0) return;
 
-    if (buf.byteLength >= limit) {
-      for (const existing of chunks) existing.fill(0);
-      chunks.length = 0;
-      chunks.push(Buffer.from(buf.subarray(buf.byteLength - limit)));
-      totalBytes = limit;
-      truncated = true;
-      return;
-    }
-
-    chunks.push(Buffer.from(buf));
-    totalBytes += buf.byteLength;
-
-    while (totalBytes > limit && chunks.length > 0) {
-      const excess = totalBytes - limit;
-      const head = chunks[0]!;
-      if (head.byteLength <= excess) {
-        head.fill(0);
-        chunks.shift();
-        totalBytes -= head.byteLength;
-        truncated = true;
-      } else {
-        const sliced = Buffer.from(head.subarray(excess));
-        head.fill(0);
-        chunks[0] = sliced;
+    try {
+      if (buf.byteLength >= limit) {
+        for (const existing of chunks) existing.fill(0);
+        chunks.length = 0;
+        chunks.push(Buffer.from(buf.subarray(buf.byteLength - limit)));
         totalBytes = limit;
         truncated = true;
+        return;
+      }
+
+      chunks.push(Buffer.from(buf));
+      totalBytes += buf.byteLength;
+
+      while (totalBytes > limit && chunks.length > 0) {
+        const excess = totalBytes - limit;
+        const head = chunks[0]!;
+        if (head.byteLength <= excess) {
+          head.fill(0);
+          chunks.shift();
+          totalBytes -= head.byteLength;
+          truncated = true;
+        } else {
+          const sliced = Buffer.from(head.subarray(excess));
+          head.fill(0);
+          chunks[0] = sliced;
+          totalBytes = limit;
+          truncated = true;
+        }
+      }
+    } finally {
+      if (fromString) {
+        buf.fill(0);
       }
     }
   };
@@ -445,8 +558,12 @@ function createBoundedStderrCollector(
 
   const readSanitized = (): string => {
     if (chunks.length === 0) return "";
-    const text = Buffer.concat(chunks, totalBytes).toString("utf8");
-    return sanitizeCaptureStderr(text, truncated);
+    const combined = Buffer.concat(chunks, totalBytes);
+    try {
+      return sanitizeCaptureStderr(combined.toString("utf8"), truncated);
+    } finally {
+      combined.fill(0);
+    }
   };
 
   const clear = (): void => {
@@ -537,6 +654,12 @@ interface CaptureCommand {
 function buildWindowsFfmpegCaptureCommand(
   device: WindowsDshowAudioDevice,
 ): CaptureCommand {
+  const deviceDisambiguationArgs =
+    !device.alternativeName &&
+    typeof device.duplicateIndex === "number" &&
+    device.duplicateIndex > 0
+      ? ["-audio_device_number", String(device.duplicateIndex)]
+      : [];
   return {
     file: "ffmpeg",
     args: [
@@ -545,6 +668,7 @@ function buildWindowsFfmpegCaptureCommand(
       "error",
       "-f",
       "dshow",
+      ...deviceDisambiguationArgs,
       "-i",
       formatWindowsDshowAudioInput(device),
       "-ac",
@@ -646,20 +770,97 @@ export type AudioCaptureSpawnImpl = (
   },
 ) => ChildProcess;
 
+export type WindowsTaskkillSpawnImpl = (
+  file: string,
+  args: readonly string[],
+  options: {
+    readonly stdio: "ignore";
+    readonly detached: false;
+    readonly shell: false;
+    readonly windowsHide: true;
+  },
+) => ChildProcess;
+
+/**
+ * Terminates a Windows process tree (`/PID <pid> /T /F`) without flashing a
+ * console window (`windowsHide: true`, `shell: false`) so descendant processes
+ * such as `csc.exe` launched by PowerShell `Add-Type` are never orphaned.
+ */
+export function createWindowsTaskkillTreeKiller(
+  timeoutMs = DEFAULT_WINDOWS_TASKKILL_TIMEOUT_MS,
+  spawnImpl?: WindowsTaskkillSpawnImpl,
+): (pid: number) => Promise<void> {
+  const boundedTimeoutMs = Math.max(50, Math.round(timeoutMs));
+  return (pid: number): Promise<void> => {
+    if (!Number.isInteger(pid) || pid <= 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let killer: ChildProcess;
+      try {
+        killer = spawnImpl
+          ? spawnImpl("taskkill", ["/PID", String(pid), "/T", "/F"], {
+              stdio: "ignore",
+              detached: false,
+              shell: false,
+              windowsHide: true,
+            })
+          : spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+              stdio: "ignore",
+              detached: false,
+              shell: false,
+              windowsHide: true,
+            });
+      } catch {
+        resolve();
+        return;
+      }
+
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        killer.off("exit", finish);
+        killer.off("close", finish);
+        resolve();
+      };
+
+      const timer = setTimeout(() => {
+        try {
+          killer.kill("SIGKILL");
+        } catch {
+          // Ignore kill errors on an already-exited taskkill process.
+        }
+        finish();
+      }, boundedTimeoutMs);
+      timer.unref?.();
+
+      killer.on("error", finish);
+      killer.once("exit", finish);
+      killer.once("close", finish);
+    });
+  };
+}
+
 export interface DefaultAudioCaptureOptions {
   readonly platform?: NodeJS.Platform;
   readonly sigkillGraceMs?: number;
   readonly exitWaitTimeoutMs?: number;
+  readonly startupProbeTimeoutMs?: number;
+  readonly stderrCloseGraceMs?: number;
   readonly windowsProbeTimeoutMs?: number;
   readonly maxStderrBytes?: number;
   readonly spawnImpl?: AudioCaptureSpawnImpl;
   readonly killProcessGroup?: (pid: number, signal: NodeJS.Signals) => void;
+  readonly killWindowsProcessTree?: (pid: number) => void | Promise<void>;
 }
 
 interface ChildLifecycleOptions {
   readonly sigkillGraceMs: number;
   readonly exitWaitTimeoutMs: number;
   readonly killProcessGroup: (pid: number, signal: NodeJS.Signals) => void;
+  readonly killWindowsProcessTree?: (pid: number) => void | Promise<void>;
 }
 
 interface ChildLifecycleController {
@@ -725,20 +926,43 @@ function attachChildLifecycle(
     }
   };
 
+  const dispatchDirectKillEscalation = (): void => {
+    if (exited) return;
+    sendSignal("SIGTERM");
+    if (!exited && sigkillTimer === undefined) {
+      sigkillTimer = setTimeout(() => {
+        sigkillTimer = undefined;
+        if (!exited) {
+          sendSignal("SIGKILL");
+        }
+      }, options.sigkillGraceMs);
+      sigkillTimer.unref?.();
+    }
+  };
+
   const terminate = (): Promise<void> => {
     options.onBeforeTerminate?.();
     if (terminatePromise) return terminatePromise;
     if (!exited && !terminating) {
       terminating = true;
-      sendSignal("SIGTERM");
-      if (!exited) {
-        sigkillTimer = setTimeout(() => {
-          sigkillTimer = undefined;
-          if (!exited) {
-            sendSignal("SIGKILL");
-          }
-        }, options.sigkillGraceMs);
-        sigkillTimer.unref?.();
+      if (
+        options.platform === "win32" &&
+        typeof activeChild.pid === "number" &&
+        activeChild.pid > 0 &&
+        options.killWindowsProcessTree
+      ) {
+        // Terminate the full Windows process tree (`/PID <pid> /T /F`) while
+        // the parent PID is still alive so descendants (e.g. `csc.exe`) are
+        // killed too; fall back to direct child termination if still alive.
+        void Promise.resolve(options.killWindowsProcessTree(activeChild.pid))
+          .catch(() => undefined)
+          .finally(() => {
+            if (!exited) {
+              dispatchDirectKillEscalation();
+            }
+          });
+      } else {
+        dispatchDirectKillEscalation();
       }
     }
     if (exited) {
@@ -859,6 +1083,29 @@ function runBoundedProbeCommand(
     child.stdout?.on("data", onStdout);
     child.stderr?.on("data", onStderr);
 
+    const readAndZeroProbeOutput = (): {
+      readonly stdout: string;
+      readonly stderr: string;
+    } => {
+      const stdoutBuf = Buffer.concat(stdoutChunks, stdoutBytes);
+      const stderrBuf = Buffer.concat(stderrChunks, stderrBytes);
+      try {
+        return {
+          stdout: stdoutBuf.toString("utf8"),
+          stderr: stderrBuf.toString("utf8"),
+        };
+      } finally {
+        stdoutBuf.fill(0);
+        stderrBuf.fill(0);
+        for (const c of stdoutChunks) c.fill(0);
+        for (const c of stderrChunks) c.fill(0);
+        stdoutChunks.length = 0;
+        stderrChunks.length = 0;
+        stdoutBytes = 0;
+        stderrBytes = 0;
+      }
+    };
+
     const cleanupListeners = (): void => {
       clearTimeout(timeoutTimer);
       options.signal.removeEventListener("abort", onAbort);
@@ -872,6 +1119,10 @@ function runBoundedProbeCommand(
       if (settled) return;
       settled = true;
       cleanupListeners();
+      for (const c of stdoutChunks) c.fill(0);
+      for (const c of stderrChunks) c.fill(0);
+      stdoutChunks.length = 0;
+      stderrChunks.length = 0;
       resolve(outcome);
     };
 
@@ -879,6 +1130,10 @@ function runBoundedProbeCommand(
       if (settled) return;
       settled = true;
       cleanupListeners();
+      for (const c of stdoutChunks) c.fill(0);
+      for (const c of stderrChunks) c.fill(0);
+      stdoutChunks.length = 0;
+      stderrChunks.length = 0;
       // Guard against late ENOENT after abort/timeout.
       child.on("error", () => undefined);
       void lifecycle.terminate().then(() => {
@@ -906,10 +1161,11 @@ function runBoundedProbeCommand(
         finish({ kind: "aborted" });
         return;
       }
+      const { stdout, stderr } = readAndZeroProbeOutput();
       finish({
         kind: "completed",
-        stdout: Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8"),
-        stderr: Buffer.concat(stderrChunks, stderrBytes).toString("utf8"),
+        stdout,
+        stderr,
         exitCode,
         signal,
         timedOut,
@@ -919,10 +1175,11 @@ function runBoundedProbeCommand(
     const timeoutTimer = setTimeout(() => {
       if (settled) return;
       timedOut = true;
+      const { stdout, stderr } = readAndZeroProbeOutput();
       terminateAndFinish({
         kind: "completed",
-        stdout: Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8"),
-        stderr: Buffer.concat(stderrChunks, stderrBytes).toString("utf8"),
+        stdout,
+        stderr,
         exitCode: child.exitCode,
         signal: child.signalCode,
         timedOut: true,
@@ -995,7 +1252,10 @@ async function resolveWindowsCaptureCommands(options: {
     if (dshowOutcome.kind === "unavailable") {
       probeAbort.abort();
       await defaultEndpointProbePromise;
-      throw new Error("No local microphone capture utility is available.");
+      throw new AudioCaptureError(
+        "capture_utility_unavailable",
+        "No local microphone capture utility is available.",
+      );
     }
 
     const devices = parseWindowsDshowAudioDevices(
@@ -1006,10 +1266,20 @@ async function resolveWindowsCaptureCommands(options: {
       probeAbort.abort();
       await defaultEndpointProbePromise;
       const detail = sanitizeCaptureStderr(dshowOutcome.stderr);
-      const base = dshowOutcome.timedOut
-        ? "Timed out probing Windows audio capture devices (ffmpeg DirectShow)."
-        : "No Windows microphone (DirectShow audio capture device) was found. Connect or enable an audio input device in Windows Sound Settings and try again.";
-      throw new Error(detail ? `${base} (${detail})` : base);
+      if (dshowOutcome.timedOut) {
+        const base =
+          "Timed out probing Windows audio capture devices (ffmpeg DirectShow).";
+        throw new AudioCaptureError(
+          "probe_timed_out",
+          detail ? `${base} (${detail})` : base,
+        );
+      }
+      const base =
+        "No Windows microphone (DirectShow audio capture device) was found. Connect or enable an audio input device in Windows Sound Settings and try again.";
+      throw new AudioCaptureError(
+        "no_audio_input_device",
+        detail ? `${base} (${detail})` : base,
+      );
     }
 
     let endpointHint: WindowsDefaultAudioEndpointHint | null = null;
@@ -1046,7 +1316,10 @@ type SpawnAttemptResult =
       readonly child: ChildProcess;
       readonly stderrCollector: BoundedStderrCollector;
       readonly detachStderrListener: () => void;
+      readonly initialChunks: Buffer[];
+      readonly detachStartupStdout: () => void;
     }
+  | { readonly kind: "failed"; readonly error: Error }
   | { readonly kind: "unavailable" }
   | { readonly kind: "aborted" };
 
@@ -1056,6 +1329,8 @@ function trySpawnCapture(
   signal: AbortSignal,
   lifecycleOpts: ChildLifecycleOptions,
   maxStderrBytes: number,
+  startupProbeTimeoutMs: number,
+  stderrCloseGraceMs: number,
   spawnImpl?: AudioCaptureSpawnImpl,
 ): Promise<SpawnAttemptResult> {
   // Fail closed before invoking spawn if the caller already aborted.
@@ -1065,6 +1340,7 @@ function trySpawnCapture(
 
   return new Promise((resolve) => {
     let settled = false;
+    let spawned = false;
     let child: ChildProcess;
     const detached = platform !== "win32";
     try {
@@ -1095,17 +1371,110 @@ function trySpawnCapture(
       child.stderr?.off("data", onStderrData);
     };
 
+    const initialChunks: Buffer[] = [];
+    let initialBytes = 0;
+    let startupTimer: ReturnType<typeof setTimeout> | undefined;
+    let exitGraceTimer: ReturnType<typeof setTimeout> | undefined;
+    let earlyExitInfo: {
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    } | null = null;
+
+    const clearTimers = (): void => {
+      if (startupTimer !== undefined) {
+        clearTimeout(startupTimer);
+        startupTimer = undefined;
+      }
+      if (exitGraceTimer !== undefined) {
+        clearTimeout(exitGraceTimer);
+        exitGraceTimer = undefined;
+      }
+    };
+
+    const zeroInitialChunks = (): void => {
+      for (const chunk of initialChunks) {
+        chunk.fill(0);
+      }
+      initialChunks.length = 0;
+      initialBytes = 0;
+    };
+
+    const onStartupStdout = (data: Buffer): void => {
+      if (!Buffer.isBuffer(data) || data.byteLength === 0) return;
+      const remaining = MAX_CAPTURE_PCM_BYTES - initialBytes;
+      if (remaining > 0) {
+        const slice =
+          data.byteLength <= remaining ? data : data.subarray(0, remaining);
+        initialChunks.push(Buffer.from(slice));
+        initialBytes += slice.byteLength;
+      }
+      // First PCM byte proves the audio device opened and is streaming.
+      if (!settled && spawned && !earlyExitInfo) {
+        commitSpawned();
+      }
+    };
+
+    const detachStartupStdout = (): void => {
+      child.stdout?.off("data", onStartupStdout);
+    };
+
+    const detachStartupLifecycle = (): void => {
+      clearTimers();
+      child.off("error", onError);
+      child.off("spawn", onSpawn);
+      child.off("exit", onEarlyExit);
+      child.off("close", onEarlyClose);
+      signal.removeEventListener("abort", onAbort);
+    };
+
+    const commitSpawned = (): void => {
+      if (settled) return;
+      if (signal.aborted) {
+        abortSpawnedChild();
+        return;
+      }
+      settled = true;
+      detachStartupLifecycle();
+      resolve({
+        kind: "spawned",
+        child,
+        stderrCollector,
+        detachStderrListener,
+        initialChunks,
+        detachStartupStdout,
+      });
+    };
+
+    const failEarlyExit = (
+      code: number | null,
+      exitSignal: NodeJS.Signals | null,
+    ): void => {
+      if (settled) return;
+      settled = true;
+      detachStartupLifecycle();
+      detachStartupStdout();
+      zeroInitialChunks();
+      stderrCollector.drain(child.stderr);
+      const stderrDetail = stderrCollector.readSanitized();
+      detachStderrListener();
+      stderrCollector.clear();
+      resolve({
+        kind: "failed",
+        error: formatUnexpectedExitError(code, exitSignal, stderrDetail),
+      });
+    };
+
     const abortSpawnedChild = (): void => {
       if (settled) return;
       settled = true;
+      detachStartupLifecycle();
+      detachStartupStdout();
+      zeroInitialChunks();
       detachStderrListener();
       stderrCollector.clear();
       // Keep a no-op error listener so a late ENOENT spawn failure after abort
       // can never trigger an unhandled EventEmitter crash.
       child.on("error", () => undefined);
-      child.off("error", onError);
-      child.off("spawn", onSpawn);
-      signal.removeEventListener("abort", onAbort);
       const lifecycle = attachChildLifecycle(child, {
         platform,
         ...lifecycleOpts,
@@ -1119,13 +1488,72 @@ function trySpawnCapture(
       abortSpawnedChild();
     };
 
-    const onError = (): void => {
+    const onError = (err: Error): void => {
       if (settled) return;
+      if (signal.aborted) {
+        abortSpawnedChild();
+        return;
+      }
       settled = true;
+      detachStartupLifecycle();
+      detachStartupStdout();
+      zeroInitialChunks();
       detachStderrListener();
       stderrCollector.clear();
-      signal.removeEventListener("abort", onAbort);
-      resolve(signal.aborted ? { kind: "aborted" } : { kind: "unavailable" });
+      resolve(
+        spawned ? { kind: "failed", error: err } : { kind: "unavailable" },
+      );
+    };
+
+    const onEarlyClose = (
+      code: number | null,
+      exitSignal: NodeJS.Signals | null,
+    ): void => {
+      if (settled) return;
+      if (signal.aborted) {
+        abortSpawnedChild();
+        return;
+      }
+      const finalCode = earlyExitInfo ? earlyExitInfo.code : code;
+      const finalSignal = earlyExitInfo ? earlyExitInfo.signal : exitSignal;
+      earlyExitInfo = null;
+      failEarlyExit(finalCode, finalSignal);
+    };
+
+    const onEarlyExit = (
+      code: number | null,
+      exitSignal: NodeJS.Signals | null,
+    ): void => {
+      if (settled || earlyExitInfo) return;
+      if (signal.aborted) {
+        abortSpawnedChild();
+        return;
+      }
+      earlyExitInfo = { code, signal: exitSignal };
+      if (startupTimer !== undefined) {
+        clearTimeout(startupTimer);
+        startupTimer = undefined;
+      }
+      detachStartupStdout();
+      zeroInitialChunks();
+      // Wait briefly through `close` so trailing stderr lines flushed after
+      // `exit` (e.g. DirectShow "Device busy") are captured for diagnostics.
+      const stderrStream = child.stderr;
+      if (
+        !stderrStream ||
+        stderrStream.readableEnded ||
+        stderrStream.destroyed
+      ) {
+        failEarlyExit(code, exitSignal);
+        return;
+      }
+      exitGraceTimer = setTimeout(() => {
+        exitGraceTimer = undefined;
+        const info = earlyExitInfo;
+        earlyExitInfo = null;
+        failEarlyExit(info?.code ?? code, info?.signal ?? exitSignal);
+      }, stderrCloseGraceMs);
+      exitGraceTimer.unref?.();
     };
 
     const onSpawn = (): void => {
@@ -1134,19 +1562,40 @@ function trySpawnCapture(
         abortSpawnedChild();
         return;
       }
-      settled = true;
-      child.off("error", onError);
-      signal.removeEventListener("abort", onAbort);
-      resolve({
-        kind: "spawned",
-        child,
-        stderrCollector,
-        detachStderrListener,
-      });
+      spawned = true;
+      if (child.exitCode !== null || child.signalCode !== null) {
+        onEarlyExit(child.exitCode, child.signalCode);
+        return;
+      }
+      // If PCM audio already arrived or the startup probe window is 0ms,
+      // commit immediately.
+      if (initialBytes > 0 || startupProbeTimeoutMs <= 0) {
+        commitSpawned();
+        return;
+      }
+      startupTimer = setTimeout(() => {
+        startupTimer = undefined;
+        if (settled || earlyExitInfo) return;
+        if (child.exitCode !== null || child.signalCode !== null) {
+          onEarlyExit(child.exitCode, child.signalCode);
+          return;
+        }
+        commitSpawned();
+      }, startupProbeTimeoutMs);
+      startupTimer.unref?.();
     };
 
+    // Handle an already-exited child synchronously (e.g. reused mock handle).
+    if (child.exitCode !== null || child.signalCode !== null) {
+      failEarlyExit(child.exitCode, child.signalCode);
+      return;
+    }
+
+    child.stdout?.on("data", onStartupStdout);
     signal.addEventListener("abort", onAbort, { once: true });
     child.once("error", onError);
+    child.once("exit", onEarlyExit);
+    child.once("close", onEarlyClose);
     child.once("spawn", onSpawn);
   });
 }
@@ -1169,6 +1618,14 @@ export function createDefaultAudioCapture(
     sigkillGraceMs + 50,
     Math.round(cfg.exitWaitTimeoutMs ?? DEFAULT_CAPTURE_EXIT_WAIT_MS),
   );
+  const startupProbeTimeoutMs = Math.max(
+    0,
+    Math.round(cfg.startupProbeTimeoutMs ?? DEFAULT_CAPTURE_STARTUP_PROBE_MS),
+  );
+  const stderrCloseGraceMs = Math.max(
+    1,
+    Math.round(cfg.stderrCloseGraceMs ?? DEFAULT_CAPTURE_STDERR_CLOSE_GRACE_MS),
+  );
   const windowsProbeTimeoutMs = Math.max(
     50,
     Math.round(cfg.windowsProbeTimeoutMs ?? DEFAULT_WINDOWS_PROBE_TIMEOUT_MS),
@@ -1182,10 +1639,16 @@ export function createDefaultAudioCapture(
     ((pid: number, signal: NodeJS.Signals) => {
       process.kill(-pid, signal);
     });
+  const killWindowsProcessTree =
+    cfg.killWindowsProcessTree ??
+    (platform === "win32" && process.platform === "win32"
+      ? createWindowsTaskkillTreeKiller()
+      : undefined);
   const lifecycleOpts: ChildLifecycleOptions = {
     sigkillGraceMs,
     exitWaitTimeoutMs,
     killProcessGroup,
+    ...(killWindowsProcessTree ? { killWindowsProcessTree } : {}),
   };
 
   return {
@@ -1207,6 +1670,7 @@ export function createDefaultAudioCapture(
 
       let spawned: Extract<SpawnAttemptResult, { kind: "spawned" }> | null =
         null;
+      let lastFailureError: Error | null = null;
       for (const cmd of commands) {
         if (options.signal.aborted) {
           throw new AudioCaptureAbortedError();
@@ -1217,10 +1681,22 @@ export function createDefaultAudioCapture(
           options.signal,
           lifecycleOpts,
           maxStderrBytes,
+          startupProbeTimeoutMs,
+          stderrCloseGraceMs,
           cfg.spawnImpl,
         );
         if (attempt.kind === "aborted") {
           throw new AudioCaptureAbortedError();
+        }
+        if (attempt.kind === "failed") {
+          if (
+            !lastFailureError ||
+            (attempt.error.message.includes("): ") &&
+              !lastFailureError.message.includes("): "))
+          ) {
+            lastFailureError = attempt.error;
+          }
+          continue;
         }
         if (attempt.kind === "spawned") {
           spawned = attempt;
@@ -1229,6 +1705,9 @@ export function createDefaultAudioCapture(
       }
       if (!spawned || !spawned.child.stdout) {
         if (spawned) {
+          spawned.detachStartupStdout();
+          for (const chunk of spawned.initialChunks) chunk.fill(0);
+          spawned.initialChunks.length = 0;
           spawned.detachStderrListener();
           spawned.stderrCollector.clear();
           await attachChildLifecycle(spawned.child, {
@@ -1239,7 +1718,16 @@ export function createDefaultAudioCapture(
         if (options.signal.aborted) {
           throw new AudioCaptureAbortedError();
         }
-        throw new Error("No local microphone capture utility is available.");
+        if (lastFailureError) {
+          throw new AudioCaptureError(
+            "device_open_failed",
+            lastFailureError.message,
+          );
+        }
+        throw new AudioCaptureError(
+          "capture_utility_unavailable",
+          "No local microphone capture utility is available.",
+        );
       }
 
       const activeChild = spawned.child;
@@ -1250,23 +1738,48 @@ export function createDefaultAudioCapture(
       let totalBytes = 0;
       let lastPartialSampledBytes = 0;
       let stopped = false;
+      let unexpectedExitReported = false;
+      let pendingExitInfo: {
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      } | null = null;
       const startedAt = Date.now();
 
-      const clearBuffers = (): void => {
+      // Transfer any PCM chunks buffered during the startup probe seamlessly
+      // before handing stdout off to the active listener.
+      spawned.detachStartupStdout();
+      for (const initialChunk of spawned.initialChunks) {
+        chunks.push(initialChunk);
+        totalBytes += initialChunk.byteLength;
+      }
+      spawned.initialChunks.length = 0;
+
+      const clearPcmChunks = (): void => {
         for (const chunk of chunks) {
           chunk.fill(0);
         }
         chunks.length = 0;
         totalBytes = 0;
         lastPartialSampledBytes = 0;
+      };
+
+      const clearBuffers = (): void => {
+        clearPcmChunks();
         stderrCollector.clear();
       };
 
       let partialTimer: ReturnType<typeof setInterval> | undefined;
+      let exitGraceTimer: ReturnType<typeof setTimeout> | undefined;
       const clearPartialTimer = (): void => {
         if (partialTimer !== undefined) {
           clearInterval(partialTimer);
           partialTimer = undefined;
+        }
+      };
+      const clearExitGraceTimer = (): void => {
+        if (exitGraceTimer !== undefined) {
+          clearTimeout(exitGraceTimer);
+          exitGraceTimer = undefined;
         }
       };
 
@@ -1282,15 +1795,19 @@ export function createDefaultAudioCapture(
 
       const detachActiveListeners = (): void => {
         clearPartialTimer();
+        clearExitGraceTimer();
+        pendingExitInfo = null;
         options.signal.removeEventListener("abort", onAbort);
         activeStdout.off("data", onStdoutData);
         detachStderrListener();
         activeChild.off("exit", onUnexpectedExit);
+        activeChild.off("close", onUnexpectedClose);
       };
 
       const onAbort = (): void => {
         if (stopped) return;
         stopped = true;
+        unexpectedExitReported = true;
         detachActiveListeners();
         clearBuffers();
         void lifecycle.terminate();
@@ -1299,10 +1816,44 @@ export function createDefaultAudioCapture(
       const onChildError = (err: Error): void => {
         if (stopped) return;
         stopped = true;
+        unexpectedExitReported = true;
         detachActiveListeners();
         clearBuffers();
         void lifecycle.terminate();
         options.onError?.(err);
+      };
+
+      const finalizeUnexpectedExit = (
+        code: number | null,
+        signal: NodeJS.Signals | null,
+      ): void => {
+        if (unexpectedExitReported) return;
+        unexpectedExitReported = true;
+        clearExitGraceTimer();
+        pendingExitInfo = null;
+        activeChild.off("close", onUnexpectedClose);
+        stderrCollector.drain(activeChild.stderr);
+        const stderrDetail = stderrCollector.readSanitized();
+        detachStderrListener();
+        clearBuffers();
+        options.onError?.(
+          formatUnexpectedExitError(code, signal, stderrDetail),
+        );
+      };
+
+      const onUnexpectedClose = (
+        code: number | null,
+        signal: NodeJS.Signals | null,
+      ): void => {
+        if (!pendingExitInfo && stopped) return;
+        stopped = true;
+        clearPartialTimer();
+        options.signal.removeEventListener("abort", onAbort);
+        activeStdout.off("data", onStdoutData);
+        activeChild.off("exit", onUnexpectedExit);
+        const finalCode = pendingExitInfo ? pendingExitInfo.code : code;
+        const finalSignal = pendingExitInfo ? pendingExitInfo.signal : signal;
+        finalizeUnexpectedExit(finalCode, finalSignal);
       };
 
       const onUnexpectedExit = (
@@ -1311,13 +1862,28 @@ export function createDefaultAudioCapture(
       ): void => {
         if (stopped) return;
         stopped = true;
-        stderrCollector.drain(activeChild.stderr);
-        const stderrDetail = stderrCollector.readSanitized();
-        detachActiveListeners();
-        clearBuffers();
-        options.onError?.(
-          formatUnexpectedExitError(code, signal, stderrDetail),
-        );
+        pendingExitInfo = { code, signal };
+        // Halt sampling and zeroize PCM immediately while waiting briefly
+        // through `close` so trailing stderr flushed after `exit` is retained.
+        clearPartialTimer();
+        options.signal.removeEventListener("abort", onAbort);
+        activeStdout.off("data", onStdoutData);
+        clearPcmChunks();
+        const stderrStream = activeChild.stderr;
+        if (
+          !stderrStream ||
+          stderrStream.readableEnded ||
+          stderrStream.destroyed
+        ) {
+          finalizeUnexpectedExit(code, signal);
+          return;
+        }
+        exitGraceTimer = setTimeout(() => {
+          exitGraceTimer = undefined;
+          const info = pendingExitInfo;
+          finalizeUnexpectedExit(info?.code ?? code, info?.signal ?? signal);
+        }, stderrCloseGraceMs);
+        exitGraceTimer.unref?.();
       };
 
       const lifecycle = attachChildLifecycle(activeChild, {
@@ -1329,6 +1895,7 @@ export function createDefaultAudioCapture(
       // Handle an abort or premature exit that landed right as trySpawnCapture settled.
       if (options.signal.aborted) {
         stopped = true;
+        unexpectedExitReported = true;
         detachActiveListeners();
         clearBuffers();
         await lifecycle.terminate();
@@ -1336,6 +1903,7 @@ export function createDefaultAudioCapture(
       }
       if (activeChild.exitCode !== null || activeChild.signalCode !== null) {
         stopped = true;
+        unexpectedExitReported = true;
         stderrCollector.drain(activeChild.stderr);
         const stderrDetail = stderrCollector.readSanitized();
         detachActiveListeners();
@@ -1371,16 +1939,21 @@ export function createDefaultAudioCapture(
       activeStdout.on("data", onStdoutData);
       options.signal.addEventListener("abort", onAbort, { once: true });
       activeChild.once("exit", onUnexpectedExit);
+      activeChild.once("close", onUnexpectedClose);
       // Keep error listener attached so late shutdown errors never crash EventEmitter.
       activeChild.on("error", onChildError);
 
       return {
         async stop(): Promise<Buffer | null> {
           if (stopped) {
+            unexpectedExitReported = true;
+            detachActiveListeners();
+            clearBuffers();
             await lifecycle.terminate();
             return null;
           }
           stopped = true;
+          unexpectedExitReported = true;
           detachActiveListeners();
           let wav: Buffer | null = null;
           let encodeError: unknown;
@@ -1410,6 +1983,7 @@ export function createDefaultAudioCapture(
         },
         cancel(): Promise<void> {
           stopped = true;
+          unexpectedExitReported = true;
           detachActiveListeners();
           clearBuffers();
           return lifecycle.terminate();

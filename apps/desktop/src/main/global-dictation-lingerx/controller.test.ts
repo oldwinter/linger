@@ -19,7 +19,11 @@ import { EventBus, ModuleHost } from "../modules.js";
 import type { DesktopPermissionHost } from "../system-permissions.js";
 import { tempDirectory } from "../test-support.js";
 import type { GlobalDictationAsrClient } from "./asr-client.js";
-import { createDefaultAudioCapture } from "./audio-capture.js";
+import {
+  AudioCaptureError,
+  DEFAULT_CAPTURE_STARTUP_PROBE_MS,
+  createDefaultAudioCapture,
+} from "./audio-capture.js";
 import type {
   GlobalDictationCapsulePayload,
   GlobalDictationCapsuleView,
@@ -1023,13 +1027,17 @@ describe("GlobalDictationController", () => {
     controller.updateSettings({ enabled: true, mode: "hands_free" });
 
     // 1. 5-minute circuit breaker escalates hung child #1 to SIGKILL.
-    await controller.handleShortcutPress();
+    const start1 = controller.handleShortcutPress();
+    await vi.advanceTimersByTimeAsync(DEFAULT_CAPTURE_STARTUP_PROBE_MS);
+    await start1;
     const pid1 = nextPid;
     await vi.advanceTimersByTimeAsync(GLOBAL_DICTATION_MAX_DURATION_MS + 200);
     expect(signalsByPid.get(pid1)).toEqual(["SIGTERM", "SIGKILL"]);
 
     // 2. Meeting recording preemption escalates hung child #2 to SIGKILL.
-    await controller.handleShortcutPress();
+    const start2 = controller.handleShortcutPress();
+    await vi.advanceTimersByTimeAsync(DEFAULT_CAPTURE_STARTUP_PROBE_MS);
+    await start2;
     const pid2 = nextPid;
     bus.emit("meeting-recording.changed", true);
     expect(signalsByPid.get(pid2)).toEqual(["SIGTERM"]);
@@ -1038,7 +1046,9 @@ describe("GlobalDictationController", () => {
 
     // 3. App quit / host.stop() escalates hung child #3 to SIGKILL and waits for exit.
     bus.emit("meeting-recording.changed", false);
-    await controller.handleShortcutPress();
+    const start3 = controller.handleShortcutPress();
+    await vi.advanceTimersByTimeAsync(DEFAULT_CAPTURE_STARTUP_PROBE_MS);
+    await start3;
     const pid3 = nextPid;
     const stopPromise = host.stop("quit");
     expect(signalsByPid.get(pid3)).toEqual(["SIGTERM"]);
@@ -1441,7 +1451,9 @@ describe("GlobalDictationController", () => {
       mode: "hold_to_talk",
       livePreviewEnabled: false,
     });
-    await controller.handleShortcutPress();
+    const firstPress = controller.handleShortcutPress();
+    await vi.advanceTimersByTimeAsync(DEFAULT_CAPTURE_STARTUP_PROBE_MS);
+    await firstPress;
     spawnedChildren[0]!.stdout.write(Buffer.from([1, 2, 3, 4]));
     await vi.advanceTimersByTimeAsync(4_500);
     expect(seenPartialWavs).toHaveLength(0);
@@ -1452,7 +1464,9 @@ describe("GlobalDictationController", () => {
     // 2. livePreviewEnabled: true -> skips ticks while ASR partial is in flight,
     //    and zeroizes partial WAV buffers in finally once ASR settles.
     controller.updateSettings({ livePreviewEnabled: true });
-    await controller.handleShortcutPress();
+    const secondPress = controller.handleShortcutPress();
+    await vi.advanceTimersByTimeAsync(DEFAULT_CAPTURE_STARTUP_PROBE_MS);
+    await secondPress;
     spawnedChildren[1]!.stdout.write(Buffer.from([10, 20, 30, 40]));
     await vi.advanceTimersByTimeAsync(1_500);
     expect(seenPartialWavs).toHaveLength(1);
@@ -1505,6 +1519,96 @@ describe("GlobalDictationController", () => {
 
     h.bus.emit("language.changed", "en");
     expect(h.capsuleView.setLanguage).toHaveBeenCalledWith("en");
+
+    await h.host.stop("quit");
+  });
+
+  it("P2-1: keeps Escape dismissal active while non-focusable fallback or blocked capsule is visible and unregisters on hide/close", async () => {
+    const h = createHarness({
+      finalText: "fallback text retained in memory",
+      probeResult: { status: "not_editable", isSecureInput: false },
+    });
+    await h.host.start();
+    h.controller.updateSettings({
+      enabled: true,
+      mode: "hold_to_talk",
+      autoInject: false,
+    });
+
+    await h.controller.handleShortcutPress();
+    expect(h.escapeHook.register).toHaveBeenCalledTimes(1);
+    expect(h.escapeHook.unregister).not.toHaveBeenCalled();
+
+    // Stopping listening enters fallback_memory_only with the capsule visible:
+    // Escape hook MUST remain registered (never unregistered while visible).
+    const fallbackRes = await h.controller.handleShortcutRelease();
+    expect(fallbackRes.state.state).toBe("fallback_memory_only");
+    expect(fallbackRes.state.noticeCode).toBe("auto_inject_disabled");
+    expect(h.capsuleView.isVisible()).toBe(true);
+    expect(h.escapeHook.unregister).not.toHaveBeenCalled();
+
+    // Pressing Escape dismisses the non-focusable fallback capsule and unregisters Escape cleanly.
+    h.triggerEscape();
+    await vi.waitFor(() => {
+      expect(h.capsuleView.isVisible()).toBe(false);
+    });
+    expect(h.controller.getState().state).toBe("idle");
+    expect(h.escapeHook.unregister).toHaveBeenCalledTimes(1);
+    // RAM buffer remains copyable until explicitly cleared/disabled/quit.
+    expect(h.controller.getState().hasLastDictation).toBe(true);
+
+    // Clearing last dictation while fallback capsule is visible also unregisters Escape cleanly.
+    await h.controller.handleShortcutPress();
+    await h.controller.handleShortcutRelease();
+    expect(h.capsuleView.isVisible()).toBe(true);
+    expect(h.escapeHook.register).toHaveBeenCalledTimes(2);
+    expect(h.escapeHook.unregister).toHaveBeenCalledTimes(1);
+    h.controller.clearLastDictation();
+    expect(h.capsuleView.isVisible()).toBe(false);
+    expect(h.escapeHook.unregister).toHaveBeenCalledTimes(2);
+
+    // External capsule close/crash releases Escape hook immediately.
+    await h.controller.handleShortcutPress();
+    await h.controller.handleShortcutRelease();
+    expect(h.escapeHook.register).toHaveBeenCalledTimes(3);
+    h.capsuleView.hide();
+    h.controller.handleCapsuleVisibilityLost();
+    expect(h.escapeHook.unregister).toHaveBeenCalledTimes(3);
+
+    await h.host.stop("quit");
+  });
+
+  it("P3-5: maps no-audio-input-device capture errors to actionable no_audio_input_device guidance instead of microphone_permission_missing", async () => {
+    const h = createHarness({
+      platform: "win32",
+      microphoneState: "granted",
+    });
+    h.audioCaptureStartSpy.mockRejectedValueOnce(
+      new AudioCaptureError(
+        "no_audio_input_device",
+        "No Windows microphone (DirectShow audio capture device) was found.",
+      ),
+    );
+    await h.host.start();
+    h.controller.updateSettings({ enabled: true, mode: "hold_to_talk" });
+
+    const res = await h.controller.handleShortcutPress();
+    expect(res.ok).toBe(false);
+    expect(res.blockedReason).toBe("no_audio_input_device");
+    expect(res.blockedReason).not.toBe("microphone_permission_missing");
+    expect(res.state.state).toBe("blocked");
+    expect(res.state.blockedReason).toBe("no_audio_input_device");
+    expect(res.state.noticeCode).toBe("no_audio_input_device");
+    expect(res.state.noticeMessage).toMatch(/No microphone detected/i);
+    // Capsule stays visible with Escape active so user can dismiss the error notice.
+    expect(h.capsuleView.isVisible()).toBe(true);
+    expect(h.escapeHook.register).toHaveBeenCalledTimes(2);
+    expect(h.escapeHook.unregister).toHaveBeenCalledTimes(1);
+    h.triggerEscape();
+    await vi.waitFor(() => {
+      expect(h.capsuleView.isVisible()).toBe(false);
+    });
+    expect(h.escapeHook.unregister).toHaveBeenCalledTimes(2);
 
     await h.host.stop("quit");
   });
