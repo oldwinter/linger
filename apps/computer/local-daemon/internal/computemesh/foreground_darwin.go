@@ -5,12 +5,9 @@ package computemesh
 import (
 	"bytes"
 	"context"
-	"errors"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
@@ -113,18 +110,6 @@ func runForegroundCmd(parent context.Context, name string, args ...string) (stri
 	cmd := exec.CommandContext(ctx, name, args...)
 	process.Prepare(cmd)
 	cmd.WaitDelay = foregroundProbeWaitDelay
-	cmd.Cancel = func() error {
-		if cmd.Process == nil || cmd.Process.Pid <= 1 {
-			return nil
-		}
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
 	out := &limitedForegroundBuffer{max: foregroundProbeMaxOutputBytes}
 	cmd.Stdout = out
 	if err := cmd.Run(); err != nil {

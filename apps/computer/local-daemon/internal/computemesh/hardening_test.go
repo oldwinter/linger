@@ -989,3 +989,530 @@ func TestMeshRouterAndGameModeConcurrentHardening(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestR2DiscreteVRAMReconciledAndNoHostRAMFallback(t *testing.T) {
+	now := time.Date(2026, 12, 28, 11, 0, 0, 0, time.UTC)
+
+	t.Run("P2_2_RawVramFreeCannotOverrideReconciledSpillover", func(t *testing.T) {
+		// Replays internal/telemetry/telemetry_test.go:774-800,834-840:
+		// 16 GiB total VRAM, 2 GiB raw used, 14 GiB raw free, 16+2+1 GiB reconciled spillover.
+		hw := wire.SystemTelemetryHardware{
+			Architecture: "discrete",
+			Platform:     "windows",
+			Memory: wire.SystemTelemetryMemory{
+				TotalBytes:              16 * giB,
+				UsedBytes:               16 * giB,
+				ModelWeightsBytes:       16 * giB,
+				KvCacheBytes:            2 * giB,
+				ComputeBufferBytes:      1 * giB,
+				FreeHeadroomBytes:       0,
+				VramTotalBytes:          uptr(16 * giB),
+				VramUsedBytes:           uptr(2 * giB),
+				VramFreeBytes:           uptr(14 * giB),
+				SystemRamTotalBytes:     32 * giB,
+				SystemRamAvailableBytes: 20 * giB,
+			},
+		}
+		free, total := freeAndTotalMemoryBytes(hw)
+		if free != 0 || total != 16*giB {
+			t.Fatalf("spillover discrete free/total = (%d, %d), want (0, %d)", free, total, 16*giB)
+		}
+
+		// Router must reject 4 GiB cold load on this peer.
+		router := NewMeshRouter(RouterConfig{Now: func() time.Time { return now }})
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "win-spillover",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.61:8080/v1",
+			RTTMs:           3.0,
+			LastSeenAt:      now,
+			AvailableModels: []string{"qwen3-8b"},
+			Telemetry:       wire.SystemTelemetrySnapshot{Hardware: hw},
+		}); err != nil {
+			t.Fatalf("UpsertPeer: %v", err)
+		}
+		if dec, err := router.SelectPeer(RouteRequest{
+			ModelID:             "qwen3-8b",
+			RequiredMemoryBytes: 4 * giB,
+			AllowColdLoad:       true,
+		}); err == nil {
+			t.Fatalf("router admitted 4 GiB cold load despite reconciled zero VRAM: %+v", dec)
+		}
+
+		// WDDM under-report: 16 GiB total, 2 GiB raw used, 14 GiB raw free, 12 GiB reconciled used -> 4 GiB free.
+		wddmUnder := wire.SystemTelemetryHardware{
+			Architecture: "discrete",
+			Platform:     "windows",
+			Memory: wire.SystemTelemetryMemory{
+				TotalBytes:         16 * giB,
+				UsedBytes:          12 * giB,
+				ModelWeightsBytes:  10 * giB,
+				KvCacheBytes:       1 * giB,
+				ComputeBufferBytes: 1 * giB,
+				FreeHeadroomBytes:  4 * giB,
+				VramTotalBytes:     uptr(16 * giB),
+				VramUsedBytes:      uptr(2 * giB),
+				VramFreeBytes:      uptr(14 * giB),
+			},
+		}
+		freeUnder, totalUnder := freeAndTotalMemoryBytes(wddmUnder)
+		if freeUnder != 4*giB || totalUnder != 16*giB {
+			t.Fatalf("WDDM under-report free/total = (%d, %d), want (%d, %d)", freeUnder, totalUnder, 4*giB, 16*giB)
+		}
+	})
+
+	t.Run("P2_3_DiscreteWithoutVramTotalNeverFallsThroughToHostRAM", func(t *testing.T) {
+		// NVIDIA discrete GPU with total N/A (nil or 0), used 8 GiB, free 0, host 24 GiB w/ 16 GiB avail.
+		for _, totalPtr := range []*uint64{nil, uptr(0)} {
+			hw := wire.SystemTelemetryHardware{
+				Architecture: "discrete",
+				Platform:     "linux",
+				Memory: wire.SystemTelemetryMemory{
+					TotalBytes:              24 * giB,
+					UsedBytes:               8 * giB,
+					FreeHeadroomBytes:       16 * giB,
+					SystemRamTotalBytes:     24 * giB,
+					SystemRamUsedBytes:      8 * giB,
+					SystemRamAvailableBytes: 16 * giB,
+					VramTotalBytes:          totalPtr,
+					VramUsedBytes:           uptr(8 * giB),
+					VramFreeBytes:           uptr(0),
+				},
+			}
+			free, total := freeAndTotalMemoryBytes(hw)
+			if free != 0 {
+				t.Fatalf("discrete without VramTotal leaked host RAM: free=%d total=%d, want free=0", free, total)
+			}
+
+			router := NewMeshRouter(RouterConfig{Now: func() time.Time { return now }})
+			if err := router.UpsertPeer(PeerNode{
+				PeerID:          "nvidia-no-total",
+				Online:          true,
+				DiscoverySource: DiscoverySourceMDNS,
+				EndpointURL:     "http://192.168.1.62:8080/v1",
+				RTTMs:           2.0,
+				LastSeenAt:      now,
+				AvailableModels: []string{"qwen3-8b"},
+				Telemetry:       wire.SystemTelemetrySnapshot{Hardware: hw},
+			}); err != nil {
+				t.Fatalf("UpsertPeer: %v", err)
+			}
+			if dec, err := router.SelectPeer(RouteRequest{
+				ModelID:             "qwen3-8b",
+				RequiredMemoryBytes: 4 * giB,
+				AllowColdLoad:       true,
+			}); err == nil {
+				t.Fatalf("discrete GPU without VramTotal admitted 4 GiB cold load using host RAM: %+v", dec)
+			}
+		}
+	})
+
+	t.Run("P3_1_MissingVMStatOnMacUMADoesNotSynthesizeFullRAM", func(t *testing.T) {
+		// 24 GiB Mac, working set 18 GiB, model weights 4 GiB, missing vm_stat:
+		// collector.go yields TotalBytes=24GiB, UsedBytes=4GiB, FreeHeadroomBytes=20GiB,
+		// SystemRamTotalBytes=24GiB, SystemRamAvailableBytes=0, SystemRamUsedBytes=24GiB.
+		hw := wire.SystemTelemetryHardware{
+			Architecture: "uma",
+			Platform:     "darwin",
+			Memory: wire.SystemTelemetryMemory{
+				TotalBytes:                 24 * giB,
+				UsedBytes:                  4 * giB,
+				RecommendedWorkingSetBytes: uptr(18 * giB),
+				ModelWeightsBytes:          4 * giB,
+				OsWiredBytes:               uptr(0),
+				CompressedBytes:            uptr(0),
+				ActiveAppsBytes:            0,
+				FreeHeadroomBytes:          20 * giB,
+				SystemRamTotalBytes:        24 * giB,
+				SystemRamUsedBytes:         24 * giB,
+				SystemRamAvailableBytes:    0,
+			},
+		}
+		free, total := freeAndTotalMemoryBytes(hw)
+		if free != 14*giB || total != 18*giB {
+			t.Fatalf("missing vm_stat 24GB Mac free/total = (%d, %d), want (%d, %d)", free, total, 14*giB, 18*giB)
+		}
+	})
+}
+
+func TestR2EndpointValidationRTTFreshnessCapSelectionJSONAndHalfOpen(t *testing.T) {
+	t.Run("P2_4_RejectsUnparsableAltEndpointBeforeRanking", func(t *testing.T) {
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		router := NewMeshRouter(RouterConfig{Now: func() time.Time { return now }})
+
+		// Primary "http://p" with NaN RTT + unparsable alt "http://[" with 1ms RTT must NOT pick "http://[".
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-malformed-alt",
+			Online:          true,
+			DiscoverySource: DiscoverySourceTailscale,
+			EndpointURL:     "http://p",
+			RTTMs:           math.NaN(),
+			AltEndpoints: []PeerEndpoint{
+				{Source: DiscoverySourceMDNS, URL: "http://[", RTTMs: 1.0},
+			},
+			LastSeenAt:   now,
+			LoadedModels: []string{"qwen3-8b"},
+		}); err != nil {
+			t.Fatalf("UpsertPeer with valid primary http://p failed: %v", err)
+		}
+		snaps := router.SnapshotPeers()
+		if len(snaps) != 1 || snaps[0].EndpointURL != "http://p" {
+			t.Fatalf("malformed alt URL was selected: %+v", snaps)
+		}
+		if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+			t.Fatalf("expected invalid_rtt rejection when only malformed alt had finite RTT, got %+v", dec)
+		}
+
+		// Peer with ONLY unparsable/invalid-scheme endpoints must be rejected by UpsertPeer.
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:      "peer-all-bad-url",
+			Online:      true,
+			EndpointURL: "http://[",
+			RTTMs:       1.0,
+			AltEndpoints: []PeerEndpoint{
+				{Source: DiscoverySourceMDNS, URL: "ftp://192.168.1.9:8080", RTTMs: 1.0},
+				{Source: DiscoverySourceTailscale, URL: "http:///nohost", RTTMs: 1.0},
+			},
+		}); err == nil {
+			t.Fatal("expected ErrInvalidPeer when all remote endpoints are unparsable or invalid")
+		}
+	})
+
+	t.Run("P3_2_SnapshotRoundTripAndStaleInvalidRTTDoNotExtendEligibility", func(t *testing.T) {
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		router := NewMeshRouter(RouterConfig{
+			PeerStaleTTL: 60 * time.Second,
+			Now:          func() time.Time { return now },
+		})
+
+		// (a) Upsert NaN RTT -> rejected -> round-trip SnapshotPeers().PeerNode back to UpsertPeer -> still rejected!
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-nan",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.70:8080/v1",
+			RTTMs:           math.NaN(),
+			LastSeenAt:      now,
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false),
+		}); err != nil {
+			t.Fatalf("UpsertPeer peer-nan: %v", err)
+		}
+		if _, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+			t.Fatal("expected initial NaN RTT rejection")
+		}
+		roundTripped := router.SnapshotPeers()[0].PeerNode
+		if err := router.UpsertPeer(roundTripped); err != nil {
+			t.Fatalf("round-trip UpsertPeer: %v", err)
+		}
+		if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+			t.Fatalf("round-tripped NaN peer unexpectedly admitted at 0ms: %+v", dec)
+		}
+
+		// (b) 1ms valid RTT at t=0 followed at +61s by NaN RTT UpdateTelemetry must NOT stay eligible!
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-stale-rtt",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.71:8080/v1",
+			RTTMs:           1.0,
+			LastSeenAt:      now,
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false),
+		}); err != nil {
+			t.Fatalf("UpsertPeer peer-stale-rtt: %v", err)
+		}
+		if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err != nil || dec.TargetPeerID != "peer-stale-rtt" {
+			t.Fatalf("expected peer-stale-rtt eligible at t=0, got %+v err=%v", dec, err)
+		}
+		now = now.Add(61 * time.Second)
+		router.UpdateTelemetry("peer-stale-rtt", makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false), math.NaN())
+		if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+			t.Fatalf("NaN RTT update at +61s refreshed eligibility indefinitely: %+v", dec)
+		}
+	})
+
+	t.Run("P3_3_TransportPreferenceAppliesAfterMaxRTTCap", func(t *testing.T) {
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		router := NewMeshRouter(RouterConfig{Now: func() time.Time { return now }})
+
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-dual",
+			Online:          true,
+			DiscoverySource: DiscoverySourceTailscale,
+			EndpointURL:     "http://100.64.0.77:8080/v1",
+			RTTMs:           9.0,
+			AltEndpoints: []PeerEndpoint{
+				{Source: DiscoverySourceMDNS, URL: "http://192.168.1.77:8080/v1", RTTMs: 11.0},
+			},
+			LastSeenAt:   now,
+			LoadedModels: []string{"qwen3-8b"},
+			Telemetry:    makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false),
+		}); err != nil {
+			t.Fatalf("UpsertPeer peer-dual: %v", err)
+		}
+
+		// With cap=10ms, Tailscale 9ms must be selected rather than rejecting via mDNS 11ms.
+		dec, err := router.SelectPeer(RouteRequest{
+			ModelID:            "qwen3-8b",
+			MaxAcceptableRTTMs: 10.0,
+		})
+		if err != nil {
+			t.Fatalf("SelectPeer cap=10ms failed instead of choosing 9ms Tailscale endpoint: %v (candidates=%+v)", err, dec.Candidates)
+		}
+		if dec.TargetEndpoint != "http://100.64.0.77:8080/v1" || dec.DiscoverySource != DiscoverySourceTailscale {
+			t.Fatalf("expected Tailscale 9ms endpoint, got %s (%s)", dec.TargetEndpoint, dec.DiscoverySource)
+		}
+
+		// With cap=50ms, both are in-cap so mDNS 11ms wins via 3ms LAN preference.
+		decWide, err := router.SelectPeer(RouteRequest{
+			ModelID:            "qwen3-8b",
+			MaxAcceptableRTTMs: 50.0,
+		})
+		if err != nil || decWide.TargetEndpoint != "http://192.168.1.77:8080/v1" || decWide.DiscoverySource != DiscoverySourceMDNS {
+			t.Fatalf("expected mDNS 11ms under 50ms cap, got %+v err=%v", decWide, err)
+		}
+	})
+
+	t.Run("P3_4_FullJSONSafeTelemetrySanitization", func(t *testing.T) {
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		router := NewMeshRouter(RouterConfig{Now: func() time.Time { return now }})
+
+		badSnap := buildFullyPopulatedTelemetrySnapshot()
+		badSnap.Hardware.Thermal.GpuTempC = fptr(math.Inf(1))
+		badSnap.Hardware.Cpu.LoadAvg = []float64{math.NaN(), math.Inf(-1)}
+		badSnap.Inference.DecodeTokS = math.NaN()
+		badSnap.Inference.LoadedModels[0].WarmDecodeTokS = fptr(math.Inf(1))
+		badSnap.History[0].TtftMs = fptr(math.NaN())
+		badSnap.Events[0].Detail = json.RawMessage(`{"bad":NaN}`)
+
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:       "peer-json",
+			Online:       true,
+			EndpointURL:  "http://192.168.1.80:8080/v1",
+			RTTMs:        2.0,
+			LastSeenAt:   now,
+			LoadedModels: []string{"qwen3-8b"},
+			Telemetry:    badSnap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer: %v", err)
+		}
+		if _, err := json.Marshal(router.SnapshotPeers()); err != nil {
+			t.Fatalf("SnapshotPeers JSON marshal failed after UpsertPeer with non-finite telemetry: %v", err)
+		}
+
+		badSnap2 := makeDiscreteTelemetry(24, 18, math.NaN(), math.Inf(1), 0, 4, 0, false)
+		badSnap2.Inference.DecodeTokS = math.NaN()
+		badSnap2.Events = []wire.SystemTelemetryEvent{
+			{ID: "e2", TimestampMs: 1, Kind: "err", Severity: "warn", Subsystem: "mesh", Summary: "x", Detail: json.RawMessage(`Infinity`)},
+		}
+		router.UpdateTelemetry("peer-json", badSnap2, 2.5)
+		if _, err := json.Marshal(router.SnapshotPeers()); err != nil {
+			t.Fatalf("SnapshotPeers JSON marshal failed after UpdateTelemetry with non-finite telemetry: %v", err)
+		}
+	})
+
+	t.Run("P3_5_SnapshotAndSelectPersistCircuitRollbackReanchorConsistently", func(t *testing.T) {
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		router := NewMeshRouter(RouterConfig{
+			PeerStaleTTL:     2 * time.Hour,
+			FailureThreshold: 1,
+			OpenCooldown:     30 * time.Second,
+			Now:              func() time.Time { return now },
+		})
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:       "peer-cb",
+			Online:       true,
+			EndpointURL:  "http://192.168.1.85:8080/v1",
+			RTTMs:        2.0,
+			LastSeenAt:   now,
+			LoadedModels: []string{"qwen3-8b"},
+			Telemetry:    makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false),
+		}); err != nil {
+			t.Fatalf("UpsertPeer: %v", err)
+		}
+
+		// Circuit opens at 12:00:00; clock rolls back to 11:00:00.
+		if st := router.RecordFailure("peer-cb"); st != CircuitOpen {
+			t.Fatalf("expected CircuitOpen, got %s", st)
+		}
+		now = time.Date(2026, 12, 28, 11, 0, 0, 0, time.UTC)
+		snaps := router.SnapshotPeers()
+		wantExpiry := now.Add(30 * time.Second)
+		if snaps[0].CircuitOpensUntil == nil || !snaps[0].CircuitOpensUntil.Equal(wantExpiry) {
+			t.Fatalf("SnapshotPeers CircuitOpensUntil = %v, want %v", snaps[0].CircuitOpensUntil, wantExpiry)
+		}
+
+		// At exact promised expiry (11:00:30), SelectPeer must allow half-open probe instead of shifting expiry to 11:01:00.
+		now = wantExpiry
+		dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+		if err != nil || dec.TargetPeerID != "peer-cb" {
+			t.Fatalf("SelectPeer at SnapshotPeers promised expiry %v failed: dec=%+v err=%v", wantExpiry, dec, err)
+		}
+	})
+
+	t.Run("P3_6_AtomicHalfOpenSingleProbeReservation", func(t *testing.T) {
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		router := NewMeshRouter(RouterConfig{
+			PeerStaleTTL:     time.Minute,
+			FailureThreshold: 1,
+			OpenCooldown:     20 * time.Second,
+			Now:              func() time.Time { return now },
+		})
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:       "peer-ho",
+			Online:       true,
+			EndpointURL:  "http://192.168.1.86:8080/v1",
+			RTTMs:        2.0,
+			LastSeenAt:   now,
+			LoadedModels: []string{"qwen3-8b"},
+			Telemetry:    makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false),
+		}); err != nil {
+			t.Fatalf("UpsertPeer: %v", err)
+		}
+
+		_ = router.RecordFailure("peer-ho")
+		now = now.Add(20 * time.Second)
+		router.UpdateTelemetry("peer-ho", makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false), 2.0)
+
+		// First SelectPeer wins the single half-open probe.
+		dec1, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+		if err != nil || dec1.TargetPeerID != "peer-ho" {
+			t.Fatalf("first half-open SelectPeer failed: dec=%+v err=%v", dec1, err)
+		}
+
+		// Second SelectPeer before RecordSuccess/RecordFailure must be rejected (probe already in flight).
+		dec2, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+		if err == nil {
+			t.Fatalf("second SelectPeer also won single half-open probe: %+v", dec2)
+		}
+
+		// After probe timeout fallback without settlement, a new probe is allowed (no permanent wedge).
+		now = now.Add(20 * time.Second)
+		router.UpdateTelemetry("peer-ho", makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false), 2.0)
+		dec3, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+		if err != nil || dec3.TargetPeerID != "peer-ho" {
+			t.Fatalf("half-open probe did not recover after timeout fallback: dec=%+v err=%v", dec3, err)
+		}
+
+		// Concurrent race: only 1 of 16 goroutines can win a single half-open probe.
+		router.RecordFailure("peer-ho")
+		now = now.Add(20 * time.Second)
+		router.UpdateTelemetry("peer-ho", makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false), 2.0)
+		var (
+			wg   sync.WaitGroup
+			mu   sync.Mutex
+			wins int
+		)
+		for range 16 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if d, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil && d.TargetPeerID == "peer-ho" {
+					mu.Lock()
+					wins++
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		if wins != 1 {
+			t.Fatalf("concurrent half-open probe wins = %d, want exactly 1", wins)
+		}
+		router.RecordSuccess("peer-ho")
+	})
+
+	t.Run("P2_1_SelectFailoverPeerStrictlyClosedRemoteAndReadOnlyHalfOpen", func(t *testing.T) {
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		router := NewMeshRouter(RouterConfig{
+			PeerStaleTTL:     60 * time.Second,
+			FailureThreshold: 1,
+			OpenCooldown:     20 * time.Second,
+			Now:              func() time.Time { return now },
+		})
+
+		// Local peer must never be selected as failover target.
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:      "local",
+			IsLocal:     true,
+			Online:      true,
+			EndpointURL: "http://127.0.0.1:8080/v1",
+			LastSeenAt:  now,
+			Telemetry:   makeDiscreteTelemetry(24, 20, 5, 50, 0, 4, 0, false),
+		}); err != nil {
+			t.Fatalf("upsert local: %v", err)
+		}
+
+		// Peer with 0 free VRAM out of 24 GiB must be rejected as failover.
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "a-full-vram",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.90:8080/v1",
+			RTTMs:           1.0,
+			LastSeenAt:      now,
+			Telemetry:       makeDiscreteTelemetry(24, 0, 10, 50, 0, 4, 0, false),
+		}); err != nil {
+			t.Fatalf("upsert a-full-vram: %v", err)
+		}
+
+		// Half-open peer must NOT be selected by SelectFailoverPeer, and calling
+		// SelectFailoverPeer must NOT consume its single half-open probe reservation.
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "b-half-open",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.91:8080/v1",
+			RTTMs:           1.0,
+			LastSeenAt:      now,
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       makeDiscreteTelemetry(24, 20, 10, 50, 0, 4, 0, false),
+		}); err != nil {
+			t.Fatalf("upsert b-half-open: %v", err)
+		}
+		_ = router.RecordFailure("b-half-open")
+		now = now.Add(20 * time.Second)
+		router.UpdateTelemetry("b-half-open", makeDiscreteTelemetry(24, 20, 10, 50, 0, 4, 0, false), 1.0)
+
+		if dec, ok := router.SelectFailoverPeer(); ok {
+			t.Fatalf("SelectFailoverPeer unexpectedly selected non-closed or zero-headroom peer: %+v", dec)
+		}
+
+		// Confirm SelectFailoverPeer did NOT consume b-half-open's single probe slot.
+		probeDec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+		if err != nil || probeDec.TargetPeerID != "b-half-open" {
+			t.Fatalf("SelectFailoverPeer consumed or blocked b-half-open probe: dec=%+v err=%v", probeDec, err)
+		}
+
+		// Add two healthy closed remote peers: c-slow (Tailscale 80ms) and d-fast (mDNS 2ms).
+		// SelectFailoverPeer must rank d-fast above lexicographically earlier c-slow.
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "c-slow",
+			Online:          true,
+			DiscoverySource: DiscoverySourceTailscale,
+			EndpointURL:     "http://100.64.0.92:8080/v1",
+			RTTMs:           80.0,
+			LastSeenAt:      now,
+			Telemetry:       makeDiscreteTelemetry(24, 10, 20, 60, 2, 4, 1, false),
+		}); err != nil {
+			t.Fatalf("upsert c-slow: %v", err)
+		}
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "d-fast",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.93:8080/v1",
+			RTTMs:           2.0,
+			LastSeenAt:      now,
+			Telemetry:       makeDiscreteTelemetry(24, 20, 10, 50, 0, 4, 0, false),
+		}); err != nil {
+			t.Fatalf("upsert d-fast: %v", err)
+		}
+
+		dec, ok := router.SelectFailoverPeer()
+		if !ok || dec.TargetPeerID != "d-fast" {
+			t.Fatalf("SelectFailoverPeer = (%+v, %v), want d-fast", dec, ok)
+		}
+	})
+}

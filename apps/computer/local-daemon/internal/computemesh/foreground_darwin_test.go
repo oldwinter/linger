@@ -4,6 +4,7 @@ package computemesh
 
 import (
 	"bytes"
+	"context"
 	"testing"
 	"time"
 )
@@ -44,5 +45,22 @@ func TestLimitedForegroundBufferCapsOutputAndDrainsWrites(t *testing.T) {
 	}
 	if got := out.buf.String(); got != "AAAAAAAAAAAAAAAA" {
 		t.Fatalf("buffer contents = %q, want 16 As", got)
+	}
+}
+
+func TestRunForegroundCmdSafeCancellationAndShortLivedExit(t *testing.T) {
+	t.Parallel()
+
+	// Short-lived command exits cleanly and returns stdout.
+	out, ok := runForegroundCmd(context.Background(), "/bin/echo", "ASN:0x0-0x1")
+	if !ok || out != "ASN:0x0-0x1\n" {
+		t.Fatalf("runForegroundCmd echo = (%q, %v), want (ASN:0x0-0x1\\n, true)", out, ok)
+	}
+
+	// Slow command terminates cleanly on parent context cancellation without PID/PGID reuse races.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, ok := runForegroundCmd(ctx, "/bin/sleep", "5"); ok {
+		t.Fatal("expected cancelled sleep command to fail cleanly")
 	}
 }

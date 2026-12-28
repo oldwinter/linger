@@ -233,9 +233,6 @@ func NewLocalAiController(computerID string) *LocalAiController {
 	sessionID := generateOpaqueAirlockSessionID()
 	ctrl := &LocalAiController{
 		computerID: computerID,
-		meshRouter: computemesh.NewMeshRouter(computemesh.RouterConfig{
-			Now: nowFn,
-		}),
 		gameMode: computemesh.NewGameModeYieldController(computemesh.GameModeConfig{
 			Enabled: true,
 			Now:     nowFn,
@@ -263,6 +260,9 @@ func NewLocalAiController(computerID string) *LocalAiController {
 		classifierTimeout: hotOMLXClassifierTimeout,
 		now:               nowFn,
 	}
+	ctrl.meshRouter = computemesh.NewMeshRouter(computemesh.RouterConfig{
+		Now: ctrl.currentMeshTime,
+	})
 	ctrl.l2Classifier = &hotOMLXClassifier{controller: ctrl}
 	ctrl.classifierRouter = privacy.NewClassifierRouter(privacy.ClassifierEngineL1Only, ctrl.l2Classifier)
 	ctrl.autoReview = autoreview.NewGate(autoreview.GateOptions{
@@ -1324,10 +1324,8 @@ func (c *LocalAiController) RefreshComputeMeshOnce(ctx context.Context) (compute
 }
 
 func (c *LocalAiController) bestHealthyRemotePeerID() string {
-	for _, peer := range c.meshRouter.SnapshotPeers() {
-		if !peer.IsLocal && peer.Online && peer.CircuitState == computemesh.CircuitClosed && peer.ThermallyHealthy {
-			return peer.PeerID
-		}
+	if dec, ok := c.meshRouter.SelectFailoverPeer(); ok {
+		return dec.TargetPeerID
 	}
 	return ""
 }
@@ -1689,14 +1687,30 @@ func (c *LocalAiController) meshStatus(ctx context.Context) map[string]any {
 	if len(c.meshRouter.SnapshotPeers()) == 0 {
 		c.RefreshComputeMeshOnce(ctx)
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
 
 	rawPeers := c.meshRouter.SnapshotPeers()
-	peers := make([]map[string]any, 0, len(rawPeers))
 	failoverTarget := ""
+	eligibleRemote := make(map[string]bool, len(rawPeers))
+	if dec, ok := c.meshRouter.SelectFailoverPeer(); ok {
+		failoverTarget = dec.TargetPeerID
+		for _, cand := range dec.Candidates {
+			if cand.Eligible {
+				eligibleRemote[cand.PeerID] = true
+			}
+		}
+	}
+
+	c.mu.RLock()
+	computerID := c.computerID
+	gm := c.gameModeStatusLocked()
+	c.mu.RUnlock()
+
+	peers := make([]map[string]any, 0, len(rawPeers))
 	for _, peer := range rawPeers {
-		healthy := peer.Online && peer.CircuitState == computemesh.CircuitClosed
+		healthy := peer.Online && peer.CircuitState == computemesh.CircuitClosed && peer.ThermallyHealthy
+		if !peer.IsLocal {
+			healthy = eligibleRemote[peer.PeerID]
+		}
 		freeGB := float64(peer.FreeMemoryBytes) / float64(1<<30)
 		totalGB := float64(peer.TotalMemoryBytes) / float64(1<<30)
 		models := peer.LoadedModels
@@ -1719,17 +1733,13 @@ func (c *LocalAiController) meshStatus(ctx context.Context) map[string]any {
 			"loaded_models":     models,
 			"is_local":          peer.IsLocal,
 		})
-		if failoverTarget == "" && !peer.IsLocal && healthy {
-			failoverTarget = peer.PeerID
-		}
 	}
-	gm := c.gameModeStatusLocked()
 	return map[string]any{
-		"computer_id":        c.computerID,
+		"computer_id":        computerID,
 		"peers":              peers,
 		"game_mode":          gm,
 		"failover_target_id": failoverTarget,
-		"is_local_fallback":  len(peers) <= 1,
+		"is_local_fallback":  failoverTarget == "",
 		"supported":          true,
 		"online":             true,
 	}

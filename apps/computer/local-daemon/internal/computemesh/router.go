@@ -4,7 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
+	"net/url"
+	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +34,9 @@ type RouterConfig struct {
 	FailureThreshold int
 	// OpenCooldown is how long an open circuit stays open before allowing a half-open probe.
 	OpenCooldown time.Duration
+	// HalfOpenProbeTimeout bounds how long an unconfirmed half-open probe reservation stays active
+	// before another probe is permitted (defaults to OpenCooldown when <= 0).
+	HalfOpenProbeTimeout time.Duration
 	// MaxPeers bounds the total number of tracked peers (defaults to 1024 when <= 0).
 	MaxPeers int
 	// Now overrides the clock in tests.
@@ -90,11 +97,14 @@ type RouteDecision struct {
 }
 
 type peerRecord struct {
-	node                PeerNode
-	rttInvalid          bool
-	circuitState        CircuitState
-	consecutiveFailures int
-	openedAt            time.Time
+	node                  PeerNode
+	endpoints             []PeerEndpoint
+	lastValidRTTAt        time.Time
+	circuitState          CircuitState
+	consecutiveFailures   int
+	openedAt              time.Time
+	halfOpenProbeInFlight bool
+	halfOpenProbeSince    time.Time
 }
 
 // MeshRouter tracks LAN mDNS and Tailscale peer Local Computers, maintains
@@ -118,6 +128,9 @@ func NewMeshRouter(cfg RouterConfig) *MeshRouter {
 	}
 	if cfg.OpenCooldown <= 0 {
 		cfg.OpenCooldown = defaultOpenCooldown
+	}
+	if cfg.HalfOpenProbeTimeout <= 0 {
+		cfg.HalfOpenProbeTimeout = cfg.OpenCooldown
 	}
 	if cfg.MaxPeers <= 0 {
 		cfg.MaxPeers = defaultMaxPeers
@@ -149,21 +162,35 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 	if peer.IsLocal && peer.DiscoverySource == "" {
 		peer.DiscoverySource = DiscoverySourceLocal
 	}
-	// Resolve fastest reachable endpoint when AltEndpoints are supplied (e.g., LAN mDNS + Tailscale).
-	resolvedURL, resolvedSrc, resolvedRTT, validRTT := resolveBestEndpointWithValidity(peer)
+	// Resolve fastest reachable valid endpoint when AltEndpoints are supplied (e.g., LAN mDNS + Tailscale).
+	endpoints := collectPeerEndpoints(peer)
+	if !peer.IsLocal && len(endpoints) == 0 {
+		return fmt.Errorf("%w: remote peer requires a valid endpoint URL", ErrInvalidPeer)
+	}
+	resolvedURL, resolvedSrc, resolvedRTT, validRTT := resolveEndpointFromList(
+		endpoints,
+		math.Inf(1),
+		strings.TrimSpace(peer.EndpointURL),
+		peer.DiscoverySource,
+	)
 	if !peer.IsLocal && resolvedURL == "" {
-		return fmt.Errorf("%w: remote peer requires a non-empty endpoint", ErrInvalidPeer)
+		return fmt.Errorf("%w: remote peer requires a valid endpoint URL", ErrInvalidPeer)
 	}
 	peer.EndpointURL = resolvedURL
 	peer.DiscoverySource = resolvedSrc
 	peer.RTTMs = resolvedRTT
-	rttInvalid := !peer.IsLocal && !validRTT
+	peer.RTTInvalid = !peer.IsLocal && !validRTT
+	var lastValidRTTAt time.Time
+	if !peer.IsLocal && validRTT {
+		lastValidRTTAt = peer.LastSeenAt
+	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if existing, ok := r.peers[peer.PeerID]; ok {
 		existing.node = sanitizeClonedPeer(clonePeerNode(peer))
-		existing.rttInvalid = rttInvalid
+		existing.endpoints = clonePeerEndpoints(endpoints)
+		existing.lastValidRTTAt = lastValidRTTAt
 		if !peer.IsLocal && len(r.peers) > r.cfg.MaxPeers {
 			now := r.now()
 			for len(r.peers) > r.cfg.MaxPeers {
@@ -187,9 +214,10 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 		}
 	}
 	r.peers[peer.PeerID] = &peerRecord{
-		node:         sanitizeClonedPeer(clonePeerNode(peer)),
-		rttInvalid:   rttInvalid,
-		circuitState: CircuitClosed,
+		node:           sanitizeClonedPeer(clonePeerNode(peer)),
+		endpoints:      clonePeerEndpoints(endpoints),
+		lastValidRTTAt: lastValidRTTAt,
+		circuitState:   CircuitClosed,
 	}
 	return nil
 }
@@ -244,12 +272,17 @@ func (r *MeshRouter) UpdateTelemetry(peerID string, snap wire.SystemTelemetrySna
 	if !ok {
 		return false
 	}
+	now := r.now()
 	rec.node.Telemetry = cloneTelemetrySnapshot(snap)
-	rec.node.LastSeenAt = r.now()
+	rec.node.LastSeenAt = now
 	rec.node.Online = true
 	if isValidRTT(rttMs) {
 		rec.node.RTTMs = rttMs
-		rec.rttInvalid = false
+		rec.node.RTTInvalid = false
+		if !rec.node.IsLocal {
+			rec.lastValidRTTAt = now
+			updateActiveEndpointRTT(rec, rttMs)
+		}
 	}
 	return true
 }
@@ -265,6 +298,8 @@ func (r *MeshRouter) RecordSuccess(peerID string) {
 	rec.consecutiveFailures = 0
 	rec.circuitState = CircuitClosed
 	rec.openedAt = time.Time{}
+	rec.halfOpenProbeInFlight = false
+	rec.halfOpenProbeSince = time.Time{}
 }
 
 // RecordFailure records a failed call to peerID and trips the circuit breaker once
@@ -277,7 +312,10 @@ func (r *MeshRouter) RecordFailure(peerID string) CircuitState {
 		return CircuitClosed
 	}
 	now := r.now()
+	r.reanchorCircuitsLocked(now)
 	effective := r.effectiveCircuitStateLocked(rec, now)
+	rec.halfOpenProbeInFlight = false
+	rec.halfOpenProbeSince = time.Time{}
 	rec.consecutiveFailures++
 	if effective == CircuitHalfOpen || rec.consecutiveFailures >= r.cfg.FailureThreshold {
 		rec.circuitState = CircuitOpen
@@ -288,24 +326,23 @@ func (r *MeshRouter) RecordFailure(peerID string) CircuitState {
 
 // SnapshotPeers returns a deterministic snapshot of all peers and their circuit-breaker state.
 func (r *MeshRouter) SnapshotPeers() []PeerRuntimeStatus {
-	r.mu.RLock()
+	now := r.lockReadWithReanchoredCircuits()
 	defer r.mu.RUnlock()
-	now := r.now()
 	out := make([]PeerRuntimeStatus, 0, len(r.peers))
 	for _, rec := range r.peers {
 		state := r.effectiveCircuitStateLocked(rec, now)
 		freeBytes, totalBytes := freeAndTotalMemoryBytes(rec.node.Telemetry.Hardware)
 		var opensUntil *time.Time
 		if state == CircuitOpen && !rec.openedAt.IsZero() {
-			anchor := rec.openedAt
-			if now.Before(anchor) {
-				anchor = now
-			}
-			until := anchor.Add(r.cfg.OpenCooldown)
+			until := rec.openedAt.Add(r.cfg.OpenCooldown)
 			opensUntil = &until
 		}
+		nodeSnap := clonePeerNode(rec.node)
+		if !rec.node.IsLocal && !rec.lastValidRTTAt.IsZero() && now.Sub(rec.lastValidRTTAt) > r.cfg.PeerStaleTTL {
+			nodeSnap.RTTInvalid = true
+		}
 		out = append(out, PeerRuntimeStatus{
-			PeerNode:            clonePeerNode(rec.node),
+			PeerNode:            nodeSnap,
 			CircuitState:        state,
 			ConsecutiveFailures: rec.consecutiveFailures,
 			CircuitOpensUntil:   opensUntil,
@@ -324,19 +361,86 @@ func (r *MeshRouter) SnapshotPeers() []PeerRuntimeStatus {
 	return out
 }
 
+// SelectFailoverPeer selects the highest-scoring eligible remote peer whose
+// circuit breaker is currently closed, using the router's clock, freshness TTL,
+// RTT/URL validation, thermal/memory checks, and score ranking. It is strictly
+// read-only with respect to half-open probe reservations (it never picks local
+// nodes or half-open circuits).
+func (r *MeshRouter) SelectFailoverPeer() (RouteDecision, bool) {
+	now := r.lockReadWithReanchoredCircuits()
+	defer r.mu.RUnlock()
+
+	req := RouteRequest{AllowColdLoad: true}
+	candidates := make([]CandidateEvaluation, 0, len(r.peers))
+	var bestRemote *candidatePick
+
+	for _, rec := range r.peers {
+		if rec.node.IsLocal {
+			continue
+		}
+		state := r.effectiveCircuitStateLocked(rec, now)
+		if state != CircuitClosed {
+			reject := "circuit_open"
+			if state == CircuitHalfOpen {
+				reject = "circuit_half_open"
+			}
+			candidates = append(candidates, CandidateEvaluation{
+				PeerID:          rec.node.PeerID,
+				DisplayName:     rec.node.DisplayName,
+				IsLocal:         false,
+				DiscoverySource: rec.node.DiscoverySource,
+				EndpointURL:     rec.node.EndpointURL,
+				Eligible:        false,
+				RejectReason:    reject,
+				CircuitState:    state,
+			})
+			continue
+		}
+		resolvedNode, eval, warm := r.evaluateRecordLocked(rec, state, req, defaultMaxRTTMs, now, true)
+		candidates = append(candidates, eval)
+		if !eval.Eligible {
+			continue
+		}
+		pick := &candidatePick{
+			node: resolvedNode,
+			eval: eval,
+			warm: warm,
+		}
+		if isBetterCandidate(pick, bestRemote) {
+			bestRemote = pick
+		}
+	}
+
+	sortCandidates(candidates)
+	if bestRemote == nil {
+		return RouteDecision{
+			ReasonCode: "no_eligible_peer",
+			Candidates: candidates,
+		}, false
+	}
+	return RouteDecision{
+		TargetPeerID:    bestRemote.node.PeerID,
+		DisplayName:     bestRemote.node.DisplayName,
+		TargetEndpoint:  bestRemote.node.EndpointURL,
+		DiscoverySource: bestRemote.node.DiscoverySource,
+		IsLocalFallback: false,
+		ModelWarm:       bestRemote.warm,
+		Score:           bestRemote.eval.Score.Total,
+		ReasonCode:      "optimal_remote_peer",
+		Candidates:      candidates,
+	}, true
+}
+
 // SelectPeer scores every known peer against req and selects the best eligible
 // remote or local target, falling back cleanly to the local machine when remote
-// peers are unavailable or circuit-broken.
+// peers are unavailable or circuit-broken. Winning half-open probes are reserved
+// atomically so at most one probe is in flight per peer at a time.
 func (r *MeshRouter) SelectPeer(req RouteRequest) (RouteDecision, error) {
-	r.mu.RLock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	now := r.now()
-	if r.hasFutureOpenCircuitLocked(now) {
-		r.mu.RUnlock()
-		r.reanchorOpenCircuits()
-		r.mu.RLock()
-		now = r.now()
-	}
-	defer r.mu.RUnlock()
+	r.reanchorCircuitsLocked(now)
 
 	maxRTT := req.MaxAcceptableRTTMs
 	if !isFinite(maxRTT) || maxRTT <= 0 {
@@ -353,17 +457,13 @@ func (r *MeshRouter) SelectPeer(req RouteRequest) (RouteDecision, error) {
 			hasRemotePeer = true
 		}
 		state := r.effectiveCircuitStateLocked(rec, now)
-		peer := rec.node
-		if !peer.IsLocal && rec.rttInvalid {
-			peer.RTTMs = math.NaN()
-		}
-		eval, warm := r.evaluateCandidate(peer, state, req, maxRTT, now)
+		resolvedNode, eval, warm := r.evaluateRecordLocked(rec, state, req, maxRTT, now, false)
 		candidates = append(candidates, eval)
 		if !eval.Eligible {
 			continue
 		}
 		pick := &candidatePick{
-			node: rec.node,
+			node: resolvedNode,
 			eval: eval,
 			warm: warm,
 		}
@@ -376,15 +476,17 @@ func (r *MeshRouter) SelectPeer(req RouteRequest) (RouteDecision, error) {
 		}
 	}
 
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].Eligible != candidates[j].Eligible {
-			return candidates[i].Eligible
+	sortCandidates(candidates)
+
+	reserveIfHalfOpen := func(pick *candidatePick) {
+		if pick == nil || pick.node.IsLocal || pick.eval.CircuitState != CircuitHalfOpen {
+			return
 		}
-		if candidates[i].Score.Total != candidates[j].Score.Total {
-			return candidates[i].Score.Total > candidates[j].Score.Total
+		if rec, ok := r.peers[pick.node.PeerID]; ok {
+			rec.halfOpenProbeInFlight = true
+			rec.halfOpenProbeSince = now
 		}
-		return candidates[i].PeerID < candidates[j].PeerID
-	})
+	}
 
 	// Choose winner between best eligible remote and local fallback.
 	if bestRemote != nil && localPick != nil {
@@ -402,6 +504,7 @@ func (r *MeshRouter) SelectPeer(req RouteRequest) (RouteDecision, error) {
 			}, nil
 		}
 		if bestRemote.eval.Score.Total >= localPick.eval.Score.Total {
+			reserveIfHalfOpen(bestRemote)
 			return RouteDecision{
 				TargetPeerID:    bestRemote.node.PeerID,
 				DisplayName:     bestRemote.node.DisplayName,
@@ -428,6 +531,7 @@ func (r *MeshRouter) SelectPeer(req RouteRequest) (RouteDecision, error) {
 	}
 
 	if bestRemote != nil {
+		reserveIfHalfOpen(bestRemote)
 		return RouteDecision{
 			TargetPeerID:    bestRemote.node.PeerID,
 			DisplayName:     bestRemote.node.DisplayName,
@@ -465,6 +569,18 @@ func (r *MeshRouter) SelectPeer(req RouteRequest) (RouteDecision, error) {
 	}, ErrNoEligiblePeer
 }
 
+func sortCandidates(candidates []CandidateEvaluation) {
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].Eligible != candidates[j].Eligible {
+			return candidates[i].Eligible
+		}
+		if candidates[i].Score.Total != candidates[j].Score.Total {
+			return candidates[i].Score.Total > candidates[j].Score.Total
+		}
+		return candidates[i].PeerID < candidates[j].PeerID
+	})
+}
+
 type candidatePick struct {
 	node PeerNode
 	eval CandidateEvaluation
@@ -481,22 +597,47 @@ func isBetterCandidate(a, b *candidatePick) bool {
 	return a.node.PeerID < b.node.PeerID
 }
 
-func (r *MeshRouter) hasFutureOpenCircuitLocked(now time.Time) bool {
+func (r *MeshRouter) lockReadWithReanchoredCircuits() time.Time {
+	r.mu.RLock()
+	now := r.now()
+	if r.hasFutureCircuitAnchorLocked(now) {
+		r.mu.RUnlock()
+		r.mu.Lock()
+		r.reanchorCircuitsLocked(r.now())
+		r.mu.Unlock()
+		r.mu.RLock()
+		now = r.now()
+	}
+	return now
+}
+
+func (r *MeshRouter) hasFutureCircuitAnchorLocked(now time.Time) bool {
 	for _, rec := range r.peers {
 		if rec.circuitState == CircuitOpen && !rec.openedAt.IsZero() && now.Before(rec.openedAt) {
+			return true
+		}
+		if rec.halfOpenProbeInFlight && !rec.halfOpenProbeSince.IsZero() && now.Before(rec.halfOpenProbeSince) {
+			return true
+		}
+		if !rec.node.IsLocal && !rec.lastValidRTTAt.IsZero() && now.Before(rec.lastValidRTTAt) {
 			return true
 		}
 	}
 	return false
 }
 
-func (r *MeshRouter) reanchorOpenCircuits() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	now := r.now()
+func (r *MeshRouter) reanchorCircuitsLocked(now time.Time) {
 	for _, rec := range r.peers {
 		if rec.circuitState == CircuitOpen && !rec.openedAt.IsZero() && now.Before(rec.openedAt) {
 			rec.openedAt = now
+			rec.halfOpenProbeInFlight = false
+			rec.halfOpenProbeSince = time.Time{}
+		}
+		if rec.halfOpenProbeInFlight && !rec.halfOpenProbeSince.IsZero() && now.Before(rec.halfOpenProbeSince) {
+			rec.halfOpenProbeSince = now
+		}
+		if !rec.node.IsLocal && !rec.lastValidRTTAt.IsZero() && now.Before(rec.lastValidRTTAt) {
+			rec.lastValidRTTAt = now
 		}
 	}
 }
@@ -508,12 +649,132 @@ func (r *MeshRouter) effectiveCircuitStateLocked(rec *peerRecord, now time.Time)
 	return rec.circuitState
 }
 
+func (r *MeshRouter) halfOpenProbeActiveLocked(rec *peerRecord, now time.Time) bool {
+	if !rec.halfOpenProbeInFlight || rec.halfOpenProbeSince.IsZero() {
+		return false
+	}
+	if now.Before(rec.halfOpenProbeSince) {
+		return true
+	}
+	return now.Sub(rec.halfOpenProbeSince) < r.cfg.HalfOpenProbeTimeout
+}
+
+func (r *MeshRouter) evaluateRecordLocked(
+	rec *peerRecord,
+	circuit CircuitState,
+	req RouteRequest,
+	maxRTT float64,
+	now time.Time,
+	requirePositiveMeasuredHeadroom bool,
+) (PeerNode, CandidateEvaluation, bool) {
+	peer := rec.node
+	if !isFinite(maxRTT) || maxRTT <= 0 {
+		maxRTT = defaultMaxRTTMs
+	}
+	if !peer.IsLocal {
+		if circuit == CircuitHalfOpen && r.halfOpenProbeActiveLocked(rec, now) {
+			return peer, CandidateEvaluation{
+				PeerID:          peer.PeerID,
+				DisplayName:     peer.DisplayName,
+				IsLocal:         peer.IsLocal,
+				DiscoverySource: peer.DiscoverySource,
+				EndpointURL:     peer.EndpointURL,
+				CircuitState:    circuit,
+				RejectReason:    "half_open_probe_in_flight",
+			}, false
+		}
+		// Resolve best valid in-cap endpoint before scoring so transport preference
+		// applies strictly among endpoints within maxRTT.
+		endpoints := rec.endpoints
+		if len(endpoints) == 0 {
+			endpoints = collectPeerEndpoints(peer)
+		}
+		if len(endpoints) == 0 {
+			return peer, CandidateEvaluation{
+				PeerID:          peer.PeerID,
+				DisplayName:     peer.DisplayName,
+				IsLocal:         peer.IsLocal,
+				DiscoverySource: peer.DiscoverySource,
+				EndpointURL:     peer.EndpointURL,
+				CircuitState:    circuit,
+				RejectReason:    "invalid_endpoint",
+			}, false
+		}
+		if !rec.lastValidRTTAt.IsZero() && now.Sub(rec.lastValidRTTAt) > r.cfg.PeerStaleTTL {
+			return peer, CandidateEvaluation{
+				PeerID:          peer.PeerID,
+				DisplayName:     peer.DisplayName,
+				IsLocal:         peer.IsLocal,
+				DiscoverySource: peer.DiscoverySource,
+				EndpointURL:     peer.EndpointURL,
+				CircuitState:    circuit,
+				RejectReason:    "rtt_stale",
+			}, false
+		}
+		if peer.RTTInvalid {
+			return peer, CandidateEvaluation{
+				PeerID:          peer.PeerID,
+				DisplayName:     peer.DisplayName,
+				IsLocal:         peer.IsLocal,
+				DiscoverySource: peer.DiscoverySource,
+				EndpointURL:     peer.EndpointURL,
+				CircuitState:    circuit,
+				RejectReason:    "invalid_rtt",
+			}, false
+		}
+		inCapURL, inCapSrc, inCapRTT, inCapOK := resolveEndpointFromList(
+			endpoints,
+			maxRTT,
+			peer.EndpointURL,
+			peer.DiscoverySource,
+		)
+		if !inCapOK {
+			_, _, _, anyValidRTT := resolveEndpointFromList(
+				endpoints,
+				math.Inf(1),
+				peer.EndpointURL,
+				peer.DiscoverySource,
+			)
+			reject := "rtt_exceeds_limit"
+			if !anyValidRTT {
+				reject = "invalid_rtt"
+			}
+			return peer, CandidateEvaluation{
+				PeerID:          peer.PeerID,
+				DisplayName:     peer.DisplayName,
+				IsLocal:         peer.IsLocal,
+				DiscoverySource: peer.DiscoverySource,
+				EndpointURL:     peer.EndpointURL,
+				CircuitState:    circuit,
+				RejectReason:    reject,
+			}, false
+		}
+		peer.EndpointURL = inCapURL
+		peer.DiscoverySource = inCapSrc
+		peer.RTTMs = inCapRTT
+	}
+
+	eval, warm := r.evaluateCandidateWithOptions(peer, circuit, req, maxRTT, now, requirePositiveMeasuredHeadroom)
+	return peer, eval, warm
+}
+
 func (r *MeshRouter) evaluateCandidate(
 	peer PeerNode,
 	circuit CircuitState,
 	req RouteRequest,
 	maxRTT float64,
 	now time.Time,
+) (CandidateEvaluation, bool) {
+	return r.evaluateCandidateWithOptions(peer, circuit, req, maxRTT, now, false)
+}
+
+func (r *MeshRouter) evaluateCandidateWithOptions(
+	peer PeerNode,
+	circuit CircuitState,
+	req RouteRequest,
+	maxRTT float64,
+	now time.Time,
+	requirePositiveMeasuredHeadroom bool,
 ) (CandidateEvaluation, bool) {
 	eval := CandidateEvaluation{
 		PeerID:          peer.PeerID,
@@ -549,7 +810,11 @@ func (r *MeshRouter) evaluateCandidate(
 		return eval, false
 	}
 	if !peer.IsLocal {
-		if !isValidRTT(peer.RTTMs) {
+		if !isValidEndpointURL(peer.EndpointURL) {
+			eval.RejectReason = "invalid_endpoint"
+			return eval, false
+		}
+		if peer.RTTInvalid || !isValidRTT(peer.RTTMs) {
 			eval.RejectReason = "invalid_rtt"
 			return eval, false
 		}
@@ -567,6 +832,10 @@ func (r *MeshRouter) evaluateCandidate(
 	modelAvail := modelWarm || containsModel(peer.AvailableModels, wantModel)
 
 	freeBytes, totalBytes := freeAndTotalMemoryBytes(peer.Telemetry.Hardware)
+	if requirePositiveMeasuredHeadroom && hasZeroMeasuredHeadroom(peer.Telemetry.Hardware, freeBytes, totalBytes) {
+		eval.RejectReason = "insufficient_vram_headroom"
+		return eval, false
+	}
 	if !modelWarm {
 		if !req.AllowColdLoad {
 			eval.RejectReason = "model_not_loaded"
@@ -651,46 +920,198 @@ func (r *MeshRouter) evaluateCandidate(
 	return eval, modelWarm
 }
 
+func hasZeroMeasuredHeadroom(hw wire.SystemTelemetryHardware, freeBytes, totalBytes uint64) bool {
+	if totalBytes > 0 && freeBytes == 0 {
+		return true
+	}
+	if isDiscreteArchitecture(hw.Architecture) && hw.Memory.VramFreeBytes != nil && *hw.Memory.VramFreeBytes == 0 {
+		return true
+	}
+	return false
+}
+
+func isValidEndpointURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if u.User != nil {
+		return false
+	}
+	host := u.Hostname()
+	if host == "" || strings.ContainsAny(host, " \t\r\n[]") {
+		return false
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	if strings.Contains(u.Host, ":") {
+		if _, _, err := net.SplitHostPort(u.Host); err != nil {
+			if ip := net.ParseIP(strings.Trim(u.Host, "[]")); ip == nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func collectPeerEndpoints(peer PeerNode) []PeerEndpoint {
+	out := make([]PeerEndpoint, 0, 1+len(peer.AltEndpoints))
+	add := func(src DiscoverySource, rawURL string, rtt float64, markedInvalid bool) {
+		u := strings.TrimSpace(rawURL)
+		if u == "" {
+			return
+		}
+		if !peer.IsLocal && !isValidEndpointURL(u) {
+			return
+		}
+		storedRTT := -1.0
+		if !markedInvalid && isValidRTT(rtt) {
+			storedRTT = rtt
+		}
+		for i := range out {
+			if out[i].URL == u && out[i].Source == src {
+				if isValidRTT(storedRTT) && (!isValidRTT(out[i].RTTMs) || storedRTT < out[i].RTTMs) {
+					out[i].RTTMs = storedRTT
+				}
+				return
+			}
+		}
+		out = append(out, PeerEndpoint{
+			Source: src,
+			URL:    u,
+			RTTMs:  storedRTT,
+		})
+	}
+	add(peer.DiscoverySource, peer.EndpointURL, peer.RTTMs, peer.RTTInvalid)
+	for _, alt := range peer.AltEndpoints {
+		add(alt.Source, alt.URL, alt.RTTMs, false)
+	}
+	return out
+}
+
+func clonePeerEndpoints(eps []PeerEndpoint) []PeerEndpoint {
+	if eps == nil {
+		return nil
+	}
+	return append([]PeerEndpoint(nil), eps...)
+}
+
+func updateActiveEndpointRTT(rec *peerRecord, rttMs float64) {
+	updated := false
+	for i := range rec.endpoints {
+		if rec.endpoints[i].URL == rec.node.EndpointURL && rec.endpoints[i].Source == rec.node.DiscoverySource {
+			rec.endpoints[i].RTTMs = rttMs
+			updated = true
+		}
+	}
+	if !updated {
+		for i := range rec.endpoints {
+			if rec.endpoints[i].URL == rec.node.EndpointURL {
+				rec.endpoints[i].RTTMs = rttMs
+				updated = true
+			}
+		}
+	}
+	if !updated && isValidEndpointURL(rec.node.EndpointURL) {
+		rec.endpoints = append(rec.endpoints, PeerEndpoint{
+			Source: rec.node.DiscoverySource,
+			URL:    rec.node.EndpointURL,
+			RTTMs:  rttMs,
+		})
+	}
+}
+
 func resolveBestEndpoint(peer PeerNode) (string, DiscoverySource, float64) {
-	u, src, rtt, _ := resolveBestEndpointWithValidity(peer)
+	endpoints := collectPeerEndpoints(peer)
+	u, src, rtt, _ := resolveEndpointFromList(
+		endpoints,
+		math.Inf(1),
+		strings.TrimSpace(peer.EndpointURL),
+		peer.DiscoverySource,
+	)
 	return u, src, rtt
 }
 
-func resolveBestEndpointWithValidity(peer PeerNode) (string, DiscoverySource, float64, bool) {
-	bestURL := strings.TrimSpace(peer.EndpointURL)
-	bestSrc := peer.DiscoverySource
-	bestRTT := math.Inf(1)
-	hasValidRTT := false
-	if bestURL != "" && isValidRTT(peer.RTTMs) {
-		bestRTT = peer.RTTMs
-		hasValidRTT = true
+func resolveEndpointFromList(
+	endpoints []PeerEndpoint,
+	maxRTT float64,
+	preferURL string,
+	preferSrc DiscoverySource,
+) (string, DiscoverySource, float64, bool) {
+	if len(endpoints) == 0 {
+		return "", preferSrc, 0, false
 	}
 
-	for _, alt := range peer.AltEndpoints {
-		u := strings.TrimSpace(alt.URL)
-		if u == "" {
+	isBetterInCap := func(a, b PeerEndpoint) bool {
+		if a.RTTMs != b.RTTMs {
+			return a.RTTMs < b.RTTMs
+		}
+		aPref := a.URL == preferURL && a.Source == preferSrc
+		bPref := b.URL == preferURL && b.Source == preferSrc
+		if aPref != bPref {
+			return aPref
+		}
+		if a.URL != b.URL {
+			return a.URL < b.URL
+		}
+		return a.Source < b.Source
+	}
+
+	var (
+		fastest   PeerEndpoint
+		hasInCap  bool
+		bestMDNS  PeerEndpoint
+		hasMDNS   bool
+		fallback  PeerEndpoint
+		hasFallbk bool
+	)
+
+	for _, ep := range endpoints {
+		if !hasFallbk ||
+			(ep.Source == DiscoverySourceMDNS && fallback.Source == DiscoverySourceTailscale) {
+			fallback = ep
+			hasFallbk = true
+		}
+		if !isValidRTT(ep.RTTMs) || ep.RTTMs > maxRTT {
 			continue
 		}
-		altValid := isValidRTT(alt.RTTMs)
-		altRTT := math.Inf(1)
-		if altValid {
-			altRTT = alt.RTTMs
+		if !hasInCap || isBetterInCap(ep, fastest) {
+			fastest = ep
+			hasInCap = true
 		}
-		if bestURL == "" {
-			bestURL, bestSrc, bestRTT, hasValidRTT = u, alt.Source, altRTT, altValid
-			continue
-		}
-		// Prefer LAN mDNS over Tailscale when RTT is comparable or lower.
-		preferMDNS := alt.Source == DiscoverySourceMDNS && bestSrc == DiscoverySourceTailscale &&
-			((altValid && (!hasValidRTT || altRTT <= bestRTT+3.0)) || (!hasValidRTT && !altValid))
-		if altRTT < bestRTT || preferMDNS {
-			bestURL, bestSrc, bestRTT, hasValidRTT = u, alt.Source, altRTT, altValid
+		if ep.Source == DiscoverySourceMDNS && (!hasMDNS || isBetterInCap(ep, bestMDNS)) {
+			bestMDNS = ep
+			hasMDNS = true
 		}
 	}
-	if !hasValidRTT {
-		return bestURL, bestSrc, 0, false
+
+	if hasInCap {
+		// Prefer LAN mDNS over Tailscale among in-cap endpoints when RTT is comparable or lower.
+		if fastest.Source == DiscoverySourceTailscale && hasMDNS && bestMDNS.RTTMs <= fastest.RTTMs+3.0 {
+			return bestMDNS.URL, bestMDNS.Source, bestMDNS.RTTMs, true
+		}
+		return fastest.URL, fastest.Source, fastest.RTTMs, true
 	}
-	return bestURL, bestSrc, bestRTT, true
+
+	if hasFallbk {
+		return fallback.URL, fallback.Source, 0, false
+	}
+	return "", preferSrc, 0, false
 }
 
 func sanitizeClonedPeer(p PeerNode) PeerNode {
@@ -969,5 +1390,98 @@ func cloneTelemetrySnapshot(s wire.SystemTelemetrySnapshot) wire.SystemTelemetry
 		cp.Events = events
 	}
 
+	sanitizeTelemetrySnapshot(&cp)
 	return cp
+}
+
+var jsonRawMessageType = reflect.TypeOf(json.RawMessage(nil))
+
+// sanitizeTelemetrySnapshot recursively normalizes non-finite float values and
+// invalid json.RawMessage payloads so snapshots never fail json.Marshal.
+func sanitizeTelemetrySnapshot(s *wire.SystemTelemetrySnapshot) {
+	sanitizeReflectValue(reflect.ValueOf(s).Elem())
+}
+
+func sanitizeReflectValue(v reflect.Value) {
+	if !v.IsValid() {
+		return
+	}
+	if v.Type() == jsonRawMessageType {
+		if v.CanSet() {
+			raw, _ := v.Interface().(json.RawMessage)
+			if len(raw) > 0 && !json.Valid(raw) {
+				v.Set(reflect.Zero(jsonRawMessageType))
+			}
+		}
+		return
+	}
+	switch v.Kind() {
+	case reflect.Float64, reflect.Float32:
+		if v.CanSet() && !isFinite(v.Float()) {
+			v.SetFloat(0)
+		}
+	case reflect.Pointer:
+		if v.IsNil() {
+			return
+		}
+		elem := v.Elem()
+		if elem.Kind() == reflect.Float64 || elem.Kind() == reflect.Float32 {
+			if !isFinite(elem.Float()) && v.CanSet() {
+				v.Set(reflect.Zero(v.Type()))
+			}
+			return
+		}
+		sanitizeReflectValue(elem)
+	case reflect.Struct:
+		for i := range v.NumField() {
+			sanitizeReflectValue(v.Field(i))
+		}
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			sanitizeReflectValue(v.Index(i))
+		}
+	case reflect.Map:
+		if v.IsNil() {
+			return
+		}
+		iter := v.MapRange()
+		for iter.Next() {
+			mk := iter.Key()
+			mv := iter.Value()
+			if cleaned, changed := sanitizeAnyValue(mv); changed {
+				v.SetMapIndex(mk, cleaned)
+			}
+		}
+	case reflect.Interface:
+		if v.IsNil() || !v.CanSet() {
+			return
+		}
+		if cleaned, changed := sanitizeAnyValue(v.Elem()); changed {
+			v.Set(cleaned)
+		}
+	}
+}
+
+func sanitizeAnyValue(v reflect.Value) (reflect.Value, bool) {
+	if !v.IsValid() {
+		return v, false
+	}
+	switch v.Kind() {
+	case reflect.Float64:
+		if !isFinite(v.Float()) {
+			return reflect.ValueOf(float64(0)), true
+		}
+	case reflect.Float32:
+		if !isFinite(v.Float()) {
+			return reflect.ValueOf(float32(0)), true
+		}
+	case reflect.Interface:
+		if v.IsNil() {
+			return v, false
+		}
+		return sanitizeAnyValue(v.Elem())
+	case reflect.Slice, reflect.Map, reflect.Pointer, reflect.Struct:
+		sanitizeReflectValue(v)
+	}
+	return v, false
 }
