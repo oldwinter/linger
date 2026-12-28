@@ -5,6 +5,7 @@ import {
   type SpanCursor,
   codeSpanEndAt,
   findInlineCodeSpans,
+  stripDangerousMarkdownLinks,
   stripUnclosedForbiddenTags,
 } from "./artifact-export-markdown-spans";
 import {
@@ -19,6 +20,20 @@ import {
   stripLingerPreviewScriptsFromMarkdown,
   stripUnsafeCssUrls,
 } from "./artifact-export-sanitize";
+import {
+  FIXTURE_EXT,
+  FIXTURE_PNG,
+  FIXTURE_RECT,
+  FIXTURE_SVG_OPEN,
+  HTML_EXACT_PARITY_CASES,
+  HTML_STRIP_VECTOR_CASES,
+  MD_LEGITIMATE_VERBATIM_CASES,
+  MD_PROSE_BOUNDARY_CASES,
+  MD_STRIP_EXACT_CASES,
+  SVG_EXACT_PARITY_CASES,
+  SVG_META_STRIP_CASES,
+  buildScaledRefImageDoc,
+} from "./artifact-export-sanitize.fixtures";
 
 const SAFE_PNG_DATA_URI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
 
@@ -716,66 +731,29 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
     expect(cleaned).not.toContain("evil.example");
   });
 
-  it("strips nested, escaped, multiline, CommonMark-escaped, and Unicode-folded ref Markdown links/images with 999 code-point and indented-code boundaries (#2991)", () => {
+  it("strips nested, escaped, multiline, CommonMark-escaped, HTML-block/tilde-separated, and Unicode-folded ref Markdown links/images with 999 code-point and scale boundaries (#2991)", () => {
     const md = stripLingerPreviewScriptsFromMarkdown;
-    const png = "data:image/png;base64,AA==";
-    const ext = "https://example.invalid/track.png";
-    const safe = "https://docs.example.invalid/page";
-    const e999 = "😀".repeat(999);
-    const py = "```py\ndef a():\n    pass\n\n\ndef b():\n    pass\n```";
-    for (const row of [
-      "[a [b]](javascript:void(0)) ===> a [b]",
-      `[![alt](${png})](javascript:void(0)) ===> ![alt](${png})`,
-      "[foo\\]](javascript:void(0)) ===> foo\\]",
-      "[click\nhere](javascript:void(0)) ===> click\nhere",
-      "[ref]:\njavascript:void(0) ===> ",
-      "[click](javascript\\:void(0)) ===> click",
-      `![a [b]](${ext}) ===> a [b]`,
-      `[![alt](${ext})](${safe}) ===> [alt](${safe})`,
-      `[![alt](${ext})](javascript:void(0)) ===> alt`,
-      '[click](\n  javascript:void(0)\n  "multiline\ntitle"\n) ===> click',
-      "![nested \\[img\\]](https\\://example.invalid/t.png) ===> nested \\[img\\]",
-      "[click](<javascript\\:void(0)>) ===> click",
-      "[foo\\\\](javascript:void(0)) ===> foo\\\\",
-      "[`]`](javascript:void(0)) ===> `]`",
-      "a<b[click](javascript:void(0))>c ===> a<bclick>c",
-      `![alt][ext]\n\n[ext]: ${ext} ===> alt`,
-      `![ext][]\n\n[ext]: ${ext} ===> ext`,
-      `![ext]\n\n[ext]: ${ext} ===> ext`,
-      `![ALT][  EXT  ]\n\n[ext]:\n  ${ext} ===> ALT`,
-      `![a [b]][ext]\n\n[ext]: ${ext} ===> a [b]`,
-      `[![alt][ext]](${safe})\n\n[ext]: ${ext} ===> [alt](${safe})`,
-      `See [D][s] & ![P][s].\n\n[s]: ${ext} ===> See [D][s] & P.\n\n[s]: ${ext}`,
-      `![t][e]\n\n${py}\n\n[e]: ${ext} ===> t\n\n${py}`,
-      `[${"a".repeat(999)}]: javascript:void(0)\nKeep 999 ===> Keep 999`,
-      `[${e999}]: javascript:void(0)\nKeep cp999 ===> Keep cp999`,
-      `![${e999}]\n\n[${e999}]: ${ext} ===> ${e999}`,
-      '[ref]:\njavascript:void(0)\n"t" trailing prose ===> "t" trailing prose',
-      "```inline```\n\n<script>x()</script>\n\nKeep ===> ```inline```\n\nKeep",
-      "    ```ts\n    a=1\n\n<script>x()</script>\n\nK ===>     ```ts\n    a=1\n\nK",
-    ]) {
-      const [inp, exp] = row.split(" ===> ");
-      expect(md(inp!)).toBe(exp!);
-    }
-    for (const pair of ["ß|SS", "ẞ|ss", "ς|Σ", "ﬁ|FI", "a\u00a0\t b|a  b"]) {
-      const [u, d] = pair.split("|");
-      expect(md(`![alt][${u!}]\n\n[${d!}]: ${ext}`)).toBe("alt");
-    }
-    for (const p of ["    ", "\t", ">     "]) {
-      expect(md(`${p}[x]: ${png}\n\n![t][x]\n\n[x]: ${ext}`)).toBe(
-        `${p}[x]: ${png}\n\nt`,
-      );
+    for (const [inp, exp] of MD_STRIP_EXACT_CASES) {
+      expect(md(inp)).toBe(exp);
     }
     expect(md("\\` [click](javascript:void(0)) `")).not.toContain(
       "javascript:",
     );
-    for (const prose of [
-      `[${"a".repeat(1000)}]: javascript:void(0)\nKeep 1000`,
-      `[${"😀".repeat(1000)}]: javascript:void(0)\nKeep cp1000`,
-      "[ref]: javascript:void(0) trailing prose\nNext line",
-      '[ref]: javascript:void(0) "t" trailing prose\nNext line',
-    ])
+    expect(
+      stripDangerousMarkdownLinks(
+        `~~~\n[x]: ${FIXTURE_PNG}\n~~~\n\n![alt][x]\n\n[x]: ${FIXTURE_EXT}`,
+      ),
+    ).toBe(`~~~\n[x]: ${FIXTURE_PNG}\n~~~\n\nalt\n\n`);
+    expect(
+      stripDangerousMarkdownLinks(
+        `[${"a".repeat(500)}\r\n${"b".repeat(498)}]: javascript:void(0)\r\nKeep`,
+      ),
+    ).toBe("\r\nKeep");
+    for (const prose of MD_PROSE_BOUNDARY_CASES) {
       expect(md(prose)).toBe(prose);
+    }
+    const scaled = buildScaledRefImageDoc(200);
+    expect(md(scaled.input)).toBe(scaled.expected);
     const refs = buildOfflineMarkdownString({
       content:
         '[foo\\]]:\n  javascript\\:void(0)\n  "title"\nKeep1\n\n[multi\nref]:\n  <javascript:void(0)>\nKeep2\n\n> [qref]:\n> javascript:void(0)\n> Keep3\n\n> [click\n> here](\n> javascript:void(0)\n> )',
@@ -787,37 +765,7 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
   });
 
   it("preserves legitimate escaped, multiline, nested, referenced, code-literal, blank-line-fenced, and commented Markdown verbatim (#2991)", () => {
-    const D = "https://docs.example.invalid";
-    for (const input of [
-      `\\[literal\\](${D}/not-a-link)`,
-      `[escaped \\] label](${D}/guide)`,
-      `[escaped \\\\ backslash](${D}/guide)`,
-      `[Balanced](${D}/wiki/Markdown_(markup))`,
-      `[Escaped parens](${D}/a\\(1\\))`,
-      `[Quoted title](${D}/guide "Say \\"hello\\" (v2)")`,
-      `\\![escaped bang link](${D}/page)`,
-      `[API [v2]](${D}/api)`,
-      `[![Badge](${SAFE_PNG_DATA_URI})](${D}/guide)`,
-      `![Alt [text]](${SAFE_PNG_DATA_URI})`,
-      `![Safe][ß]\n\n[SS]: ${SAFE_PNG_DATA_URI}`,
-      "![Local Blob](blob:http://localhost/abc-123)",
-      "matrix[i][j] = items[0][1] + (a + b)",
-      `[Read the\nfull guide](${D}/guide)`,
-      `[Guide](\n  ${D}/guide\n  "Docs\nTitle"\n)`,
-      `See [Architecture][arch].\n\n[arch]:\n  ${D}/arch\n  "Architecture Guide"`,
-      `> [Quoted\n> guide](${D}/quote)\n>\n> [qref]:\n>   ${D}/qref`,
-      "Use `[click](javascript:void(0))` and `![img](https://example.invalid/a.png)` and `<javascript:void(0)>`",
-      'Use ```<script>literal()</script>``` and `<iframe src="x"></iframe>` safely.',
-      "\\\\`[click](javascript:void(0))`",
-      "`[click](javascript:void(0))\\`",
-      "`line1\n[ref]:\njavascript:void(0)\nline2`",
-      "`a`\n\n\n`b`",
-      "```py\n\ndef a():\n    pass\n\n\ndef b():\n    pass\n\n```",
-      "```md\n    ```\n<script>literal()</script>\n```",
-      "````md\n```html\n<script>literal()</script>\n```\n````",
-      '~~~html\n<style>a{color:red}</style/x><img src=x onerror="void(0)">\n~~~',
-      `<!-- Review note: [doc](${D}/ref) -->\n\nBody text.`,
-    ]) {
+    for (const input of MD_LEGITIMATE_VERBATIM_CASES) {
       expect(stripLingerPreviewScriptsFromMarkdown(input)).toBe(input);
       expect(
         buildOfflineMarkdownString({ content: input, kind: "markdown" }),
@@ -825,20 +773,10 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
     }
   });
 
-  it("matches HTML5 </style>, single-pass CSS entities, trailing prose, and foreign CDATA boundaries with DOM parity (#2991)", () => {
+  it("matches HTML5 </style>, <style/> vs XML self-closing, multiline templates, single-pass CSS entities, trailing prose, and foreign CDATA boundaries with DOM parity (#2991)", () => {
     const ht = stripLingerPreviewScriptsFromHtml;
     const md = stripLingerPreviewScriptsFromMarkdown;
-    const U = "https://example.invalid";
-    for (const p of [
-      '<style>a{color:red}</style/x><img src=x onerror="void(0)">',
-      `<style>a{color:red}</style foo><img src="${U}/t.png" onerror="void(0)">`,
-      '<style>a{color:red}</style attr="1>2"><img src=x onerror="void(0)">',
-      `<style>body{background:url(${U}/bg.png)}</style/x><img src=x onerror="void(0)">`,
-      '<style><![CDATA[</style><img src=x onerror="void(0)">',
-      '<![CDATA[x><img src=x onerror="void(0)">',
-      '<![CDATA["x><img src=x onerror="void(0)">',
-      '<div><svg><desc><![CDATA[x><img src="x" onerror="void(0)"></desc></svg></div>',
-    ]) {
+    for (const p of HTML_STRIP_VECTOR_CASES) {
       const pr = buildOfflinePrintableHtml({
         content: p,
         kind: "html",
@@ -847,32 +785,20 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
       for (const out of [ht(p), md(p), pr])
         expect(out).not.toMatch(/onerror|example\.invalid/iu);
     }
-    for (const s of [
-      '<style>.a::after { content: "A &amp; B &#x26;"; }</style><p>Keep</p>',
-      '<p style="content: &quot;A &amp;amp; B&quot;; color: navy">Keep</p>',
-      '<div><svg><style>.a::after { content: "A &amp; B &amp;amp; C"; }</style></svg></div>',
-    ])
-      expect(ht(s)).toBe(s);
-    for (const row of [
-      '<style>a{color:red}</style foo="unclosed><img src=x onerror="void(0)"> ===> <style>a{color:red}</style>',
-      '<style id="linger-preview-css">.a{color:red}</style><p>Keep</p> ===> <p>Keep</p>',
-      "<style>a{color:red}</STYLE><p>Trailing</p> ===> <style>a{color:red}</style><p>Trailing</p>",
-      "<script>x()</script>Trailing prose ===> Trailing prose",
-      "<template><b>x</b></template>Trailing prose ===> Trailing prose",
-      `<p style="content: &quot;A &amp;amp; B&quot;; background: &#x75;rl(${U}/x.png)">Keep</p> ===> <p style="content: &quot;A &amp;amp; B&quot;; background: none">Keep</p>`,
-      "<div><svg><text><![CDATA[Safe <script>literal</script> & 1 < 2]]></text></svg></div> ===> <div><svg><text>Safe &lt;script&gt;literal&lt;/script&gt; &amp; 1 &lt; 2</text></svg></div>",
-    ]) {
-      const [inp, exp] = row.split(" ===> ");
-      expect(ht(inp!)).toBe(exp!);
+    for (const [inp, exp] of HTML_EXACT_PARITY_CASES) {
+      // Legacy DOMSerializer expands <rect/> in HTML-foreign SVG to <rect></rect>.
+      const expected = inp.includes("<rect/></svg>")
+        ? exp.replace("<rect/>", "<rect></rect>")
+        : exp;
+      expect(ht(inp)).toBe(expected);
     }
+    // Legacy HTML5 DOM serialization expands foreign <style/>/<rect/> to explicit end tags.
+    expect(ht("<div><svg><style/>a{color:red}<rect/></svg></div>")).toBe(
+      "<div><svg><style></style>a{color:red}<rect></rect></svg></div>",
+    );
     expect(
       md('<style data-linger-preview="1">.a{color:red}</style/x><p>Keep</p>'),
     ).toBe("<p>Keep</p>");
-    const emb = ht(
-      `<div><svg><style><![CDATA[.a::after { content: "</style>"; background: url(${U}/x.png); }]]></style><rect/></svg></div>`,
-    );
-    expect(emb).toContain("&lt;/style&gt;");
-    expect(emb).not.toContain("example.invalid");
     const nc = "<style>/* </stylex> */ .ok{color:blue}</style><p>Safe</p>";
     expect(ht(nc)).toContain(".ok{color:blue}");
     expect(md(nc)).toContain(".ok{color:blue}");
@@ -880,25 +806,13 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
 
   it("strips SVG PIs/DTDs, partitions legitimate CDATA, enforces XML-only style closing and single-pass entities, and preserves Safe/desc (#2991)", () => {
     const sv = sanitizeSvgForOfflineExport;
-    const S = '<svg xmlns="http://www.w3.org/2000/svg">';
-    const R = '<rect width="10" height="10"/>';
-    const U = "https://example.invalid";
-    const w = (x: string) => `${S}${x}</svg>`;
     const ok = (x: string) =>
       expect(
         new DOMParser()
           .parseFromString(x, "image/svg+xml")
           .querySelector("parsererror"),
       ).toBeNull();
-    for (const inp of [
-      w(
-        `<?xml-stylesheet type="text/css" href="${U}/a.css"?><g><?custom-pi data="1"?>${R}</g>`,
-      ),
-      `<?xml version="1.0" encoding="UTF-8"?>\n<?xml-stylesheet type="text/css" href="${U}/p.css"?>\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "${U}/svg11.dtd">\n${w(R)}`,
-      `<!DOCTYPE svg [<!-- ]> --><!ENTITY ext SYSTEM "${U}/e.svg"><!ENTITY q "a]>b">]>${w(R)}`,
-      `<!DOCTYPE svg [<?pi don't break ]> ?><!ENTITY a "x]y'z">]>${w(R)}`,
-      `<!DOCTYPE svg [<?pi "unclosed ]> ?>]>${w(R)}`,
-    ]) {
+    for (const inp of SVG_META_STRIP_CASES) {
       const c = sv(inp);
       expect(c).toContain("<rect");
       expect(c).not.toMatch(
@@ -906,45 +820,27 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
       );
       ok(c);
     }
-    for (const x of [
-      '<style>.a::after { content: "A &amp;amp; B &amp; C"; }</style><desc>Safe</desc>',
-      "<desc><![CDATA[Safe <text> & 1 < 2]]></desc><text>A &amp; B</text>",
-      `<desc><![CDATA[Safe <script>literal</script> & text]]></desc>${R}`,
-    ]) {
-      expect(sv(w(x))).toBe(w(x));
-      ok(w(x));
-    }
-    for (const row of [
-      `<style><![CDATA[.a::after { content: "</style>"; background: url(${U}/x.png); }]]></style>${R} ===> <style>.a::after { content: "&lt;/style&gt;"; background: none; }</style>${R}`,
-      `<style>body { background: u<![CDATA[rl("${U}/x.png")]]>; }</style>${R} ===> <style>body { background: none; }</style>${R}`,
-      `<style><!-- </style> -->.a { fill: red; }</style>${R} ===> <style>.a { fill: red; }</style>${R}`,
-      '<style><![CDATA[.b::after { content: "A &amp; B"; }]]></style><desc>Safe</desc> ===> <style>.b::after { content: "A &amp;amp; B"; }</style><desc>Safe</desc>',
-      "<style>a{fill:red}</style   ><desc>Safe</desc> ===> <style>a{fill:red}</style><desc>Safe</desc>",
-      "<script><![CDATA[</script>]]><bad/></script><desc><![CDATA[Safe]]></desc> ===> <desc><![CDATA[Safe]]></desc>",
-    ]) {
-      const [a, b] = row.split(" ===> ");
-      const c = sv(w(a!));
-      expect(c).toBe(w(b!));
+    for (const [inp, exp] of SVG_EXACT_PARITY_CASES) {
+      const c = sv(inp);
+      expect(c).toBe(exp);
       ok(c);
     }
     for (const tag of ["</STYLE>", "</style/x>"]) {
       const c = sv(
-        w(`<style>/* ${tag} */ a{fill:red}</style><desc>Safe</desc>`),
+        `${FIXTURE_SVG_OPEN}<style>/* ${tag} */ a{fill:red}</style><desc>Safe</desc></svg>`,
       );
       expect(c).toContain("a{fill:red}");
       expect(c).toContain("<desc>Safe</desc>");
     }
     const mal = sv(
-      `<?xml-stylesheet href="${U}/a.css"?><!DOCTYPE svg [<!ENTITY ext SYSTEM "${U}/e.svg">]>${S}<?xml-stylesheet href="${U}/b.css"?>${R}<unclosed`,
+      `<?xml-stylesheet href="https://example.invalid/a.css"?><!DOCTYPE svg [<!ENTITY ext SYSTEM "https://example.invalid/e.svg">]>${FIXTURE_SVG_OPEN}<?xml-stylesheet href="https://example.invalid/b.css"?>${FIXTURE_RECT}<unclosed`,
     );
     expect(mal).toContain("<rect");
     expect(mal).not.toMatch(
       /xml-stylesheet|<!doctype|<!entity|<\?|example\.invalid/iu,
     );
     const leg = sv(
-      w(
-        '<!-- Diagram v1 --><title>Chart</title><desc>Offline summary</desc><metadata><author>Linger</author></metadata><defs><linearGradient id="g1"><stop offset="0%" stop-color="#fff"/></linearGradient></defs><style><![CDATA[text { fill: #111; }]]></style><text fill="url(#g1)">A &amp; B</text>',
-      ),
+      `${FIXTURE_SVG_OPEN}<!-- Diagram v1 --><title>Chart</title><desc>Offline summary</desc><metadata><author>Linger</author></metadata><defs><linearGradient id="g1"><stop offset="0%" stop-color="#fff"/></linearGradient></defs><style><![CDATA[text { fill: #111; }]]></style><text fill="url(#g1)">A &amp; B</text></svg>`,
     );
     for (const k of "<title>Chart</title>|<desc>Offline summary</desc>|<metadata>|url(#g1)|A &amp; B".split(
       "|",
@@ -953,7 +849,7 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
     ok(leg);
   });
 
-  it("handles nested brackets, unclosed preview/tag blocks, quoted lines, long namespaces/meta/ids, and SVG DTD/PI stress inputs in linear time (#2991)", () => {
+  it("handles nested brackets, unclosed preview/tag/template/end-tag blocks, long blank lines, long namespaces/meta/ids, and SVG DTD/PI stress inputs in linear time (#2991)", () => {
     const ht = stripLingerPreviewScriptsFromHtml;
     const md = stripLingerPreviewScriptsFromMarkdown;
     const sv = sanitizeSvgForOfflineExport;
@@ -979,11 +875,15 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
     expect(ht(`${r("<script>")}</p>`)).not.toContain("<script");
     expect(ht(tpl)).not.toContain("<template");
     expect(md(tpl)).toContain("<p>Safe</p>");
+    expect(ht(`<script>${r("</script a ", 4000)}`)).toBeDefined();
+    expect(ht(`<template>${r("</template a ", 4000)}`)).toBeDefined();
+    expect(md(`a${r(`\n${" ".repeat(20)}`, 4000)}b`)).toContain("b");
+    expect(md(`${r("<template a=1\n", 3000)}\n\n>`)).toBeDefined();
     const nsIn = `<${ns}>${r(`</${r("a", 4000)}x>`, 6)}</${ns}><img src=x onerror="void(0)">`;
     const stIn = `<style>${r("</stylex>")}a{color:red}</style/x><img src=x onerror="void(0)">`;
     expect(ht(nsIn)).not.toMatch(/onerror/iu);
     expect(md(stIn)).not.toMatch(/onerror/iu);
-    const sIn = `<!DOCTYPE svg [${r("<?pi don't ]> ?>", 2000)}]><svg xmlns="http://www.w3.org/2000/svg">${r('<?pi x="1"?>', 2000)}<rect width="1" height="1"/></svg>`;
+    const sIn = `<!DOCTYPE svg [${r("<?pi don't ]> ?>", 2000)}]>${FIXTURE_SVG_OPEN}${r('<?pi x="1"?>', 2000)}<rect width="1" height="1"/></svg>`;
     expect(sv(sIn)).toContain("<rect");
     expect(sv(sIn)).not.toContain("<?pi");
     expect(performance.now() - t0).toBeLessThan(2000);

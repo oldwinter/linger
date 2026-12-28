@@ -22,6 +22,14 @@ import {
   stripUnclosedForbiddenTags,
 } from "./artifact-export-html-markup";
 import {
+  MarkdownBlockTracker,
+  collapseLeadingNewlinesLinear,
+  collapseTrailingNewlinesLinear,
+  isFenceClose,
+  matchFenceOpen,
+  trimOuterBlankLinesLinear,
+} from "./artifact-export-markdown-blocks";
+import {
   type CodeSpan,
   findInlineCodeSpans,
   stripDangerousMarkdownLinks,
@@ -225,21 +233,21 @@ function stripHtmlWithRegexFallback(
   for (let pass = 0; pass < MAX_SANITIZE_PASSES; pass += 1) {
     const previous = cleaned;
     const spans = getProtectedSpans(cleaned, options);
-    const afterUnclosed = stripUnclosedForbiddenTags(
-      cleaned,
+    const mdSpans = mdMode ? spans : [];
+    const afterMarkup = sanitizeMarkupLinear(cleaned, options, mdSpans);
+    const spansForUnclosed =
+      afterMarkup === cleaned ? spans : getProtectedSpans(afterMarkup, options);
+    cleaned = stripUnclosedForbiddenTags(
+      afterMarkup,
       mdMode,
-      spans,
+      spansForUnclosed,
       FORBIDDEN_DOM_TAGS,
     );
-    const mdSpans = mdMode
-      ? afterUnclosed === cleaned
-        ? spans
-        : findInlineCodeSpans(afterUnclosed)
-      : [];
-    cleaned = sanitizeMarkupLinear(afterUnclosed, options, mdSpans);
     if (mdMode && !options.deferMarkdownLinks) {
       const linkSpans =
-        cleaned === afterUnclosed ? mdSpans : findInlineCodeSpans(cleaned);
+        cleaned === afterMarkup
+          ? spansForUnclosed
+          : findInlineCodeSpans(cleaned);
       cleaned = stripDangerousMarkdownLinks(cleaned, linkSpans);
     }
     if (cleaned === previous) break;
@@ -317,22 +325,26 @@ export function stripLingerPreviewScriptsFromMarkdown(
     rawSegments.push({ isFence: false, text: prose.join("\n") });
     prose = [];
   };
+  const tracker = new MarkdownBlockTracker();
   for (let idx = 0; idx < lines.length; ) {
     const line = lines[idx]!;
-    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
-    const isValidFence =
-      fence !== null && !(fence[1]![0] === "`" && fence[2]!.includes("`"));
-    if (isValidFence) {
+    const lineClass = tracker.advanceLine(line, 0, line.length);
+    const fence =
+      lineClass.kind === "fence" && lineClass.bq.depth === 0
+        ? matchFenceOpen(line.slice(lineClass.ind.next))
+        : null;
+    if (fence !== null) {
       flushRaw();
-      const closeRe = new RegExp(
-        `^ {0,3}${fence[1]![0]!}{${fence[1]!.length},}[ \\t]*$`,
-        "u",
-      );
       const codeLines: string[] = [line];
       for (idx += 1; idx < lines.length; idx += 1) {
         const candidate = lines[idx]!;
         codeLines.push(candidate);
-        if (closeRe.test(candidate)) {
+        const closeClass = tracker.advanceLine(candidate, 0, candidate.length);
+        if (
+          closeClass.bq.depth === 0 &&
+          closeClass.ind.cols <= 3 &&
+          isFenceClose(candidate.slice(closeClass.ind.next), fence)
+        ) {
           idx += 1;
           break;
         }
@@ -382,17 +394,15 @@ export function stripLingerPreviewScriptsFromMarkdown(
     let normalized = current.replace(/\n{3,}/gu, "\n\n");
     if (/^\n+$/u.test(normalized)) return "";
     if (idx > 0 && rawSegments[idx - 1]!.isFence) {
-      normalized = normalized.replace(/^\n{2,}/u, "\n");
+      normalized = collapseLeadingNewlinesLinear(normalized);
     }
     if (idx + 1 < rawSegments.length && rawSegments[idx + 1]!.isFence) {
-      normalized = normalized.replace(/\n{2,}$/u, "\n");
+      normalized = collapseTrailingNewlinesLinear(normalized);
     }
     return normalized;
   });
 
-  const joined = finalSegments
-    .join("\n")
-    .replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/gu, "");
+  const joined = trimOuterBlankLinesLinear(finalSegments.join("\n"));
   return /^(?: {4}|\t)/u.test(joined) ? joined.trimEnd() : joined.trim();
 }
 

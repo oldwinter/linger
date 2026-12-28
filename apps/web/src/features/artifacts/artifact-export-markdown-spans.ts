@@ -1,6 +1,16 @@
 import { isBlockedUriValue } from "./artifact-export-css-sanitize";
 import { stripUnclosedForbiddenTags } from "./artifact-export-html-markup";
 import {
+  type BlockquotePrefix,
+  MarkdownBlockTracker,
+  consumeBlockquotePrefix,
+  isAsciiPunctuation,
+  lineEndAt,
+  measureLineIndent,
+  normalizeRefLabel,
+  skipHorizontalWs,
+} from "./artifact-export-markdown-blocks";
+import {
   AUTOLINK_AT_RE,
   type CodeSpan,
   type SpanCursor,
@@ -24,16 +34,6 @@ const COMMONMARK_ESCAPE_RE = /\\([!"#$%&'()*+,./:;<=>?@[\\\]^_`{|}~-])/gu;
 const MAX_BARE_DEST_PAREN_DEPTH = 32;
 const MAX_REFDEF_LABEL_LEN = 999;
 
-function isAsciiPunctuation(ch: string): boolean {
-  const code = ch.charCodeAt(0);
-  return (
-    (code >= 0x21 && code <= 0x2f) ||
-    (code >= 0x3a && code <= 0x40) ||
-    (code >= 0x5b && code <= 0x60) ||
-    (code >= 0x7b && code <= 0x7e)
-  );
-}
-
 /** Unescapes CommonMark ASCII punctuation backslash escapes (e.g. `javascript\:void(0)`). */
 export function unescapeCommonMarkPunctuation(input: string): string {
   if (!input.includes("\\")) return input;
@@ -52,90 +52,29 @@ function isBlockedMarkdownDestination(
   );
 }
 
-function skipHorizontalWs(input: string, start: number): number {
-  let i = start;
-  while (i < input.length && (input[i] === " " || input[i] === "\t")) i += 1;
-  return i;
-}
-
-function lineEndAt(input: string, start: number): number {
-  const nl = input.indexOf("\n", start);
-  return nl === -1 ? input.length : nl;
-}
-
-/**
- * Consumes up to `maxDepth` CommonMark blockquote markers (`>`), enforcing
- * the CommonMark <= 3 column leading indentation rule (4+ spaces or a tab
- * starts an indented code block, not a blockquote or reference definition).
- */
-function consumeBlockquotePrefix(
-  input: string,
-  pos: number,
-  maxDepth: number,
-): { readonly next: number; readonly depth: number; readonly col: number } {
-  let i = pos;
-  let depth = 0;
-  let col = 0;
-  while (depth < maxDepth && i < input.length) {
-    let j = i;
-    let indent = 0;
-    let c = col;
-    while (j < input.length && (input[j] === " " || input[j] === "\t")) {
-      const step = input[j] === "\t" ? 4 - (c % 4) : 1;
-      indent += step;
-      c += step;
-      if (indent > 3) break;
-      j += 1;
-    }
-    if (indent > 3 || j >= input.length || input[j] !== ">") break;
-    j += 1;
-    c += 1;
-    if (j < input.length && input[j] === " ") {
-      j += 1;
-      c += 1;
-    } else if (j < input.length && input[j] === "\t") {
-      // CommonMark §2.2: tab after `>` expands to next 4-col stop; `>` consumes
-      // 1 optional space from that expansion, leaving the remaining spaces as
-      // normal indentation (never >= 4 columns on its own).
-      j += 1;
-      c += 4 - (c % 4);
-    }
-    i = j;
-    col = c;
-    depth += 1;
-  }
-  return { col, depth, next: i };
-}
-
-/**
- * CommonMark §4.7 reference label normalization: unwraps blockquote markers,
- * trims and collapses Unicode whitespace consistently, and performs full
- * Unicode case folding (`ß`/`ẞ`/`SS` -> `ss`, `ς`/`σ`/`Σ` -> `σ`, `ﬁ`/`FI` -> `fi`).
- */
-function normalizeRefLabel(rawLabel: string, quoteDepth: number): string {
-  const unwrapped =
-    quoteDepth > 0 && rawLabel.includes("\n")
-      ? rawLabel.replace(/\n[ \t]*(?:>[ \t]?)+/gu, "\n")
-      : rawLabel;
-  return unwrapped
-    .trim()
-    .replace(/\s+/gu, " ")
-    .toLowerCase()
-    .toUpperCase()
-    .toLowerCase();
-}
-
 function isWithinCodePointLimit(
   input: string,
   start: number,
   end: number,
   maxCodePoints: number,
+  quoteDepth: number,
 ): boolean {
   const utf16Len = end - start;
   if (utf16Len <= maxCodePoints) return true;
-  if (utf16Len > maxCodePoints * 2) return false;
+  if (quoteDepth === 0 && utf16Len > maxCodePoints * 2) return false;
   let count = 0;
   for (let i = start; i < end; ) {
+    const ch = input[i]!;
+    if (ch === "\n" || ch === "\r") {
+      count += 1;
+      if (count > maxCodePoints) return false;
+      i += ch === "\r" && input[i + 1] === "\n" ? 2 : 1;
+      if (quoteDepth > 0 && i < end) {
+        const bq = consumeBlockquotePrefix(input, i, quoteDepth);
+        i = Math.min(bq.next, end);
+      }
+      continue;
+    }
     count += 1;
     if (count > maxCodePoints) return false;
     const cp = input.codePointAt(i)!;
@@ -279,7 +218,23 @@ function parseBracketLabelAt(
       return hasNonWs ? { end: k + 1, raw: input.slice(labelStart, k) } : null;
     }
     if (codePoints >= MAX_REFDEF_LABEL_LEN) return null;
-    if ((ch === "\n" || ch === "\r") && isBlankAt(input, k)) return null;
+    if (ch === "\n" || ch === "\r") {
+      if (isBlankAt(input, k)) return null;
+      codePoints += 1;
+      k += ch === "\r" && input[k + 1] === "\n" ? 2 : 1;
+      if (quoteDepth > 0 && k < input.length) {
+        const bq = consumeBlockquotePrefix(input, k, quoteDepth);
+        k = bq.next;
+        const afterWs = skipHorizontalWs(input, k);
+        if (
+          afterWs < input.length &&
+          (input[afterWs] === "\n" || input[afterWs] === "\r")
+        ) {
+          return null;
+        }
+      }
+      continue;
+    }
     if (
       ch === "\\" &&
       k + 1 < input.length &&
@@ -295,9 +250,7 @@ function parseBracketLabelAt(
     const cp = input.codePointAt(k)!;
     const step = cp > 0xffff ? 2 : 1;
     if (step === 2 || (!isAsciiWhitespace(ch) && !/\s/u.test(ch))) {
-      if (!(quoteDepth > 0 && ch === ">" && k > 0 && input[k - 1] === "\n")) {
-        hasNonWs = true;
-      }
+      hasNonWs = true;
     }
     codePoints += 1;
     k += step;
@@ -351,45 +304,27 @@ interface ParsedRefDef {
   readonly blockedForImage: boolean;
 }
 
-function measureLineIndent(
-  input: string,
-  start: number,
-  lineEnd: number,
-  startCol: number,
-): { readonly cols: number; readonly next: number; readonly blank: boolean } {
-  let i = start;
-  let cols = 0;
-  let c = startCol;
-  while (i < lineEnd && (input[i] === " " || input[i] === "\t")) {
-    const step = input[i] === "\t" ? 4 - (c % 4) : 1;
-    cols += step;
-    c += step;
-    i += 1;
-  }
-  return { blank: i >= lineEnd || input[i] === "\r", cols, next: i };
-}
-
 function parseRefDefAt(
   input: string,
-  bq: { readonly next: number; readonly depth: number; readonly col: number },
+  bq: BlockquotePrefix,
 ): ParsedRefDef | null {
-  const ind = measureLineIndent(
-    input,
-    bq.next,
-    lineEndAt(input, bq.next),
-    bq.col,
-  );
+  const rawLineEnd = lineEndAt(input, bq.next);
+  const cleanLineEnd =
+    rawLineEnd > bq.next && input[rawLineEnd - 1] === "\r"
+      ? rawLineEnd - 1
+      : rawLineEnd;
+  const ind = measureLineIndent(input, bq.next, cleanLineEnd, bq.col);
   if (ind.blank || ind.cols > 3) return null;
   const label = parseBracketLabelAt(input, ind.next, bq.depth, false);
   if (!label || input[label.end] !== ":") return null;
 
   let i = skipHorizontalWs(input, label.end + 1);
-  if (i < input.length && input[i] === "\n") {
-    i += 1;
+  if (i < input.length && (input[i] === "\n" || input[i] === "\r")) {
+    i += input[i] === "\r" && input[i + 1] === "\n" ? 2 : 1;
     if (bq.depth > 0) i = consumeBlockquotePrefix(input, i, bq.depth).next;
     i = skipHorizontalWs(input, i);
   }
-  if (i >= input.length || input[i] === "\n") return null;
+  if (i >= input.length || input[i] === "\n" || input[i] === "\r") return null;
 
   const parsedDest =
     input[i] === "<"
@@ -398,26 +333,38 @@ function parseRefDefAt(
   if (!parsedDest) return null;
 
   const afterDestWs = skipHorizontalWs(input, parsedDest.end);
-  const destLineEnd = lineEndAt(input, parsedDest.end);
+  const destLineRawEnd = lineEndAt(input, parsedDest.end);
+  const destLineEnd =
+    destLineRawEnd > parsedDest.end && input[destLineRawEnd - 1] === "\r"
+      ? destLineRawEnd - 1
+      : destLineRawEnd;
   let end: number;
   if (afterDestWs < destLineEnd) {
     if (afterDestWs === parsedDest.end) return null;
     const titleEnd = parseLinkTitle(input, afterDestWs);
     if (titleEnd === -1) return null;
-    const titleLineEnd = lineEndAt(input, titleEnd);
+    const titleLineRawEnd = lineEndAt(input, titleEnd);
+    const titleLineEnd =
+      titleLineRawEnd > titleEnd && input[titleLineRawEnd - 1] === "\r"
+        ? titleLineRawEnd - 1
+        : titleLineRawEnd;
     if (skipHorizontalWs(input, titleEnd) !== titleLineEnd) return null;
     end = titleLineEnd;
   } else {
     end = destLineEnd;
-    if (destLineEnd < input.length) {
-      let nextStart = destLineEnd + 1;
+    if (destLineRawEnd < input.length) {
+      let nextStart = destLineRawEnd + 1;
       if (bq.depth > 0) {
         nextStart = consumeBlockquotePrefix(input, nextStart, bq.depth).next;
       }
       nextStart = skipHorizontalWs(input, nextStart);
       const titleEnd = parseLinkTitle(input, nextStart);
       if (titleEnd !== -1) {
-        const titleLineEnd = lineEndAt(input, titleEnd);
+        const titleLineRawEnd = lineEndAt(input, titleEnd);
+        const titleLineEnd =
+          titleLineRawEnd > titleEnd && input[titleLineRawEnd - 1] === "\r"
+            ? titleLineRawEnd - 1
+            : titleLineRawEnd;
         if (skipHorizontalWs(input, titleEnd) === titleLineEnd) {
           end = titleLineEnd;
         }
@@ -444,6 +391,7 @@ function collectRefDefs(
   const byLineStart = new Map<number, ParsedRefDef>();
   if (!input.includes("]:")) return byLineStart;
 
+  const tracker = new MarkdownBlockTracker();
   const spanCursor: SpanCursor = { index: 0 };
   let nextCommentClose = -2;
   let i = 0;
@@ -457,14 +405,21 @@ function collectRefDefs(
       continue;
     }
 
-    const bq = consumeBlockquotePrefix(input, lineStart, 16);
-    const parsed = parseRefDefAt(input, bq);
-    if (parsed) {
-      byLineStart.set(lineStart, parsed);
-      if (!firstByLabel.has(parsed.normalizedLabel)) {
-        firstByLabel.set(parsed.normalizedLabel, parsed);
+    const lineClass = tracker.advanceLine(input, lineStart, lineEnd);
+    if (lineClass.kind === "prose") {
+      const parsed = parseRefDefAt(input, lineClass.bq);
+      if (parsed) {
+        byLineStart.set(lineStart, parsed);
+        if (!firstByLabel.has(parsed.normalizedLabel)) {
+          firstByLabel.set(parsed.normalizedLabel, parsed);
+        }
+        tracker.resetToBlockBoundary();
+        const nextLineEnd = lineEndAt(input, parsed.end);
+        i = nextLineEnd < input.length ? nextLineEnd + 1 : input.length;
+        continue;
       }
-      i = parsed.end < input.length ? parsed.end + 1 : input.length;
+    } else {
+      i = lineEnd < input.length ? lineEnd + 1 : input.length;
       continue;
     }
 
@@ -542,6 +497,7 @@ function resolveRefMatch(
         frame.labelStart,
         closeBracketIdx,
         MAX_REFDEF_LABEL_LEN,
+        frame.quoteDepth,
       )
     ) {
       effective = normalizeRefLabel(
@@ -562,6 +518,7 @@ function resolveRefMatch(
       frame.labelStart,
       closeBracketIdx,
       MAX_REFDEF_LABEL_LEN,
+      frame.quoteDepth,
     )
   ) {
     const shortcutLabel = normalizeRefLabel(
@@ -594,6 +551,7 @@ function rewriteMarkdownLinksSegment(
   const out: string[] = [];
   const stack: BracketFrame[] = [];
   const externalRefDefSlots: ExternalRefDefSlot[] = [];
+  const tracker = new MarkdownBlockTracker();
   const spanCursor: SpanCursor = { index: 0 };
   const closeParenCursor = { value: -2 };
   let nextCommentClose = -2;
@@ -602,8 +560,6 @@ function rewriteMarkdownLinksSegment(
   let edited = false;
   let atLineStart = true;
   let lineQuoteDepth = 0;
-  let prevLineBlank = true;
-  let inIndentedCode = false;
 
   const flushRun = (end: number) => {
     if (end > runStart) out.push(input.slice(runStart, end));
@@ -614,24 +570,20 @@ function rewriteMarkdownLinksSegment(
     if (atLineStart) {
       atLineStart = false;
       const lineEnd = lineEndAt(input, i);
-      const bq = consumeBlockquotePrefix(input, i, 16);
-      const ind = measureLineIndent(input, bq.next, lineEnd, bq.col);
-      if (ind.blank) {
-        prevLineBlank = true;
-      } else if (ind.cols >= 4 && (prevLineBlank || inIndentedCode)) {
-        inIndentedCode = true;
-        prevLineBlank = false;
+      const lineClass = tracker.advanceLine(input, i, lineEnd);
+      if (
+        lineClass.kind === "indented-code" ||
+        lineClass.kind === "fence" ||
+        lineClass.kind === "html-block"
+      ) {
         if (stack.length > 0) stack.length = 0;
         i = lineEnd < input.length ? lineEnd + 1 : input.length;
         atLineStart = true;
         continue;
-      } else {
-        inIndentedCode = false;
-        prevLineBlank = false;
       }
       const refDef = byLineStart.get(i);
       if (refDef) {
-        prevLineBlank = true;
+        tracker.resetToBlockBoundary();
         if (refDef.blockedForLink) {
           flushRun(i);
           edited = true;
@@ -652,7 +604,7 @@ function rewriteMarkdownLinksSegment(
           continue;
         }
       }
-      lineQuoteDepth = bq.depth;
+      lineQuoteDepth = lineClass.bq.depth;
     }
 
     const ch = input[i]!;

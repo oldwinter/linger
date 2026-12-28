@@ -19,7 +19,6 @@ export const AUTOLINK_AT_RE =
   /<(?:[a-z][a-z0-9+.-]{1,31}:[^\s<>]*|[^\s<>@]+@[^\s<>@]+)>/iuy;
 const NESTED_TAG_AT_RE =
   /<[a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)?(?:[\s/>]|$)/iuy;
-export const BLANK_LINE_AT_RE = /\r?\n[ \t]*\r?\n/uy;
 export const LINGER_COMMENT_PREFIX_AT_RE =
   /\s*(?:linger|lingerx)[a-z0-9_-]*/iuy;
 const DATA_LINGER_ATTR_RE = /[\s/]data-linger-[a-z0-9_-]+(?=$|[\s/>=])/iu;
@@ -34,21 +33,26 @@ const XML_PREDEFINED_ENTITIES: Readonly<Record<string, string>> = {
   quot: '"',
 };
 
-const HTML_CSS_NAMED_ENTITIES: Readonly<Record<string, string>> = {
-  amp: "&",
-  apos: "'",
-  bsol: "\\",
-  colon: ":",
-  gt: ">",
-  lpar: "(",
-  lt: "<",
-  newline: "\n",
-  quot: '"',
-  rpar: ")",
-  semi: ";",
-  sol: "/",
-  tab: "\t",
-};
+const HTML_CSS_NAMED_ENTITIES: Readonly<Record<string, string>> =
+  Object.fromEntries(
+    [
+      "amp:&|apos:'|bsol:\\|bull:\u2022|cent:\u00a2|colon::|copy:\u00a9",
+      "darr:\u2193|deg:\u00b0|divide:\u00f7|euro:\u20ac|frac12:\u00bd",
+      "frac14:\u00bc|frac34:\u00be|gt:>|hellip:\u2026|laquo:\u00ab",
+      "larr:\u2190|ldquo:\u201c|lpar:(|lsquo:\u2018|lt:<|mdash:\u2014",
+      "micro:\u00b5|middot:\u00b7|nbsp:\u00a0|ndash:\u2013|newline:\n",
+      'para:\u00b6|plusmn:\u00b1|pound:\u00a3|quot:"|raquo:\u00bb',
+      "rarr:\u2192|rdquo:\u201d|reg:\u00ae|rpar:)|rsquo:\u2019",
+      "sect:\u00a7|semi:;|sol:/|sup2:\u00b2|sup3:\u00b3|tab:\t",
+      "times:\u00d7|trade:\u2122|uarr:\u2191|yen:\u00a5",
+    ]
+      .join("|")
+      .split("|")
+      .map((entry) => {
+        const sep = entry.indexOf(":");
+        return [entry.slice(0, sep), entry.slice(sep + 1)] as const;
+      }),
+  );
 
 const XML_ENTITY_ONCE_RE =
   /&(?:#x([0-9a-f]+);|#(\d+);|(amp|lt|gt|quot|apos);)/giu;
@@ -68,9 +72,25 @@ export const testAt = (re: RegExp, input: string, index: number): boolean => {
   return re.test(input);
 };
 
+/**
+ * Zero-regex single-pass blank-line probe starting at `\n` or `\r` at `i`.
+ * Returns `> 0` (the index right after the blank line's trailing newline) when
+ * `input[i]` starts `\r?\n[ \t]*\r?\n`, or `<= 0` (`-(nonWsIdx + 1)`) when not
+ * blank so callers can skip already-scanned horizontal whitespace in O(1).
+ */
+export function scanBlankLineAt(input: string, i: number): number {
+  const ch = input[i];
+  if (ch !== "\n" && ch !== "\r") return -(i + 1);
+  let j = ch === "\r" && input[i + 1] === "\n" ? i + 2 : i + 1;
+  while (j < input.length && (input[j] === " " || input[j] === "\t")) j += 1;
+  if (j < input.length && (input[j] === "\n" || input[j] === "\r")) {
+    return input[j] === "\r" && input[j + 1] === "\n" ? j + 2 : j + 1;
+  }
+  return -(j + 1);
+}
+
 export const isBlankAt = (input: string, i: number): boolean =>
-  (input[i] === "\n" || input[i] === "\r") &&
-  testAt(BLANK_LINE_AT_RE, input, i);
+  scanBlankLineAt(input, i) > 0;
 
 export function codeSpanEndAt(
   spans: readonly CodeSpan[],
@@ -221,12 +241,27 @@ export function scanTagEnd(
       }
     }
     const ch = input[i]!;
-    if (markdownMode && mode !== "decl" && isBlankAt(input, i)) {
-      return failAt(i);
+    if (markdownMode && mode !== "decl" && (ch === "\n" || ch === "\r")) {
+      const blankScan = scanBlankLineAt(input, i);
+      if (blankScan > 0) return failAt(i);
+      const nonWsIdx = Math.min(-blankScan - 1, limit);
+      if (nonWsIdx > i + 1) {
+        i = nonWsIdx - 1;
+      }
+      continue;
     }
     if (quote) {
       if (ch === quote) quote = null;
       continue;
+    }
+    if (
+      markdownMode &&
+      mode !== "decl" &&
+      ch === "`" &&
+      input[i + 1] === "`" &&
+      input[i + 2] === "`"
+    ) {
+      return failAt(i);
     }
     if ((ch === '"' || ch === "'") && (mode === "decl" || expectQuote)) {
       quote = ch;
@@ -375,10 +410,29 @@ export function isPreviewStyleElement(element: Element): boolean {
 export function scanEndTagEnd(
   input: string,
   start: number,
+  failCache?: ScanTagFailCache,
 ): { readonly end: number; readonly closed: boolean } {
   let quote: '"' | "'" | null = null;
   let expectQuote = false;
+  const failAt = (end: number) => {
+    if (
+      failCache &&
+      (failCache.mask !== null || end - start > FAIL_CACHE_THRESHOLD)
+    ) {
+      if (failCache.mask === null) {
+        failCache.mask = new Uint8Array(input.length);
+      }
+      markFailedTagPath(input, start, end, "tag", failCache.mask);
+    }
+    return { closed: false, end } as const;
+  };
   for (let i = start; i < input.length; i += 1) {
+    if (failCache?.mask) {
+      const bit = scanTagStateBit(quote, expectQuote);
+      if ((failCache.mask[i]! & bit) !== 0) {
+        return failAt(i);
+      }
+    }
     const ch = input[i]!;
     if (quote) {
       if (ch === quote) quote = null;
@@ -393,7 +447,7 @@ export function scanEndTagEnd(
     if (ch === "=") expectQuote = true;
     else if (!isAsciiWhitespace(ch)) expectQuote = false;
   }
-  return { closed: false, end: input.length };
+  return failAt(input.length);
 }
 
 export interface StyleCloseTagMatch {
@@ -419,16 +473,27 @@ export function findStyleCloseTag(
   bodyStart: number,
   tagName: string,
   mode: StyleCloseMode,
+  codeSpans: readonly CodeSpan[] = [],
+  endTagFailCache?: ScanTagFailCache,
 ): StyleCloseTagMatch | null {
   const skipXmlNodes = mode !== "html-rawtext";
   const strictXml = mode === "xml";
   const target = strictXml ? tagName : tagName.toLowerCase();
   const targetLen = target.length;
+  const spanCursor: SpanCursor = { index: 0 };
   let pos = bodyStart;
 
   while (pos < html.length) {
     const lt = skipXmlNodes ? html.indexOf("<", pos) : html.indexOf("</", pos);
     if (lt === -1) return null;
+
+    if (codeSpans.length > 0) {
+      const spanEnd = codeSpanEndAt(codeSpans, spanCursor, lt);
+      if (spanEnd !== -1) {
+        pos = spanEnd;
+        continue;
+      }
+    }
 
     if (skipXmlNodes) {
       if (html.startsWith("<![CDATA[", lt)) {
@@ -492,7 +557,7 @@ export function findStyleCloseTag(
           start: lt,
         };
       }
-      pos = afterName;
+      pos = wsEnd;
       continue;
     }
 
@@ -506,7 +571,7 @@ export function findStyleCloseTag(
       };
     }
     if (isAsciiWhitespace(boundary) || boundary === "/") {
-      const scan = scanEndTagEnd(html, afterName);
+      const scan = scanEndTagEnd(html, afterName, endTagFailCache);
       if (!scan.closed) {
         return {
           closed: false,
@@ -768,17 +833,21 @@ export function findInlineCodeSpans(input: string): readonly CodeSpan[] {
 
   for (let i = 0; i < input.length; ) {
     const ch = input[i]!;
-    if (isBlankAt(input, i)) {
-      if (runs.length > 0) {
-        flushParagraphCodeSpans(runs, runsByLen, paraStart, spans);
-        runs.length = 0;
-        runsByLen.clear();
+    if (ch === "\n" || ch === "\r") {
+      const blankScan = scanBlankLineAt(input, i);
+      if (blankScan > 0) {
+        if (runs.length > 0) {
+          flushParagraphCodeSpans(runs, runsByLen, paraStart, spans);
+          runs.length = 0;
+          runsByLen.clear();
+        }
+        i = blankScan;
+        paraStart = i;
+        precedingBackslashes = 0;
+        continue;
       }
-      BLANK_LINE_AT_RE.lastIndex = i;
-      const m = BLANK_LINE_AT_RE.exec(input);
-      i += m ? m[0].length : 1;
-      paraStart = i;
       precedingBackslashes = 0;
+      i = -blankScan - 1;
       continue;
     }
     if (ch === "`") {
