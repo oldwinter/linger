@@ -5,6 +5,7 @@ package sandbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -148,8 +149,16 @@ func TestSandboxSymlinkLoopHelperProcess(t *testing.T) {
 		}
 	}
 	if req.ExecBinPath != "" {
-		if err := exec.Command(req.ExecBinPath, "ok").Run(); err != nil {
-			report.ExecBinErr = err.Error()
+		innerCtx, innerCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := exec.CommandContext(innerCtx, req.ExecBinPath, "ok").Run()
+		timedOut := errors.Is(innerCtx.Err(), context.DeadlineExceeded)
+		innerCancel()
+		if err != nil {
+			if timedOut {
+				report.ExecBinErr = fmt.Sprintf("inner command %q timed out after 5s: %v", req.ExecBinPath, err)
+			} else {
+				report.ExecBinErr = err.Error()
+			}
 		}
 	}
 
@@ -174,6 +183,9 @@ func runSymlinkLoopProbe(t *testing.T, req symlinkLoopProbeRequest) symlinkLoopP
 	cmd.Env = append(os.Environ(), envSymlinkLoopProbeRequest+"="+string(encoded))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("symlink loop probe subprocess timed out after 10s (err=%v)\noutput:\n%s", err, out)
+		}
 		t.Fatalf("symlink loop probe subprocess failed: %v\noutput:\n%s", err, out)
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
@@ -196,10 +208,11 @@ func TestWalkAllowedTreeSkipsSymlinksAndBreaksCycles(t *testing.T) {
 	dirA := filepath.Join(root, "a")
 	dirB := filepath.Join(root, "b")
 	excludedDir := filepath.Join(root, "excluded")
+	excludedPrefixSibling := filepath.Join(root, "excluded2")
 	siblingDir := filepath.Join(root, "sibling")
 	allowedDir := filepath.Join(root, "allowed")
 
-	for _, dir := range []string{outside, dirA, dirB, excludedDir, siblingDir, allowedDir} {
+	for _, dir := range []string{outside, dirA, dirB, excludedDir, excludedPrefixSibling, siblingDir, allowedDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -269,12 +282,158 @@ func TestWalkAllowedTreeSkipsSymlinksAndBreaksCycles(t *testing.T) {
 		filepath.Join(canonicalRoot, "a"),
 		filepath.Join(canonicalRoot, "b"),
 		filepath.Join(canonicalRoot, "allowed"),
+		filepath.Join(canonicalRoot, "excluded2"),
 		filepath.Join(canonicalRoot, "sibling"),
 	} {
 		if !slices.Contains(added, want) {
 			t.Fatalf("walkAllowedTree missing expected sibling rule %q in %v", want, added)
 		}
 	}
+}
+
+func TestLinuxPathComponentBoundaries(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name               string
+		path               string
+		parent             string
+		wantWithin         bool
+		wantStrictAncestor bool
+	}{
+		{
+			name:               "exact_match",
+			path:               "/tmp",
+			parent:             "/tmp",
+			wantWithin:         true,
+			wantStrictAncestor: false,
+		},
+		{
+			name:               "root_exact_match",
+			path:               "/",
+			parent:             "/",
+			wantWithin:         true,
+			wantStrictAncestor: false,
+		},
+		{
+			name:               "root_strict_ancestor_of_tmp",
+			path:               "/tmp",
+			parent:             "/",
+			wantWithin:         true,
+			wantStrictAncestor: true,
+		},
+		{
+			name:               "tmp_not_ancestor_of_root",
+			path:               "/",
+			parent:             "/tmp",
+			wantWithin:         false,
+			wantStrictAncestor: false,
+		},
+		{
+			name:               "sibling_prefix_tmp_vs_tmp2",
+			path:               "/tmp2",
+			parent:             "/tmp",
+			wantWithin:         false,
+			wantStrictAncestor: false,
+		},
+		{
+			name:               "sibling_prefix_tmp2_child_vs_tmp",
+			path:               "/tmp2/file",
+			parent:             "/tmp",
+			wantWithin:         false,
+			wantStrictAncestor: false,
+		},
+		{
+			name:               "sibling_prefix_tmp_a_vs_tmp_ab",
+			path:               "/tmp/ab",
+			parent:             "/tmp/a",
+			wantWithin:         false,
+			wantStrictAncestor: false,
+		},
+		{
+			name:               "sibling_prefix_tmp_ab_child_vs_tmp_a",
+			path:               "/tmp/ab/child",
+			parent:             "/tmp/a",
+			wantWithin:         false,
+			wantStrictAncestor: false,
+		},
+		{
+			name:               "strict_descendant_single_level",
+			path:               "/tmp/a",
+			parent:             "/tmp",
+			wantWithin:         true,
+			wantStrictAncestor: true,
+		},
+		{
+			name:               "strict_descendant_nested",
+			path:               "/tmp/a/b/c",
+			parent:             "/tmp/a",
+			wantWithin:         true,
+			wantStrictAncestor: true,
+		},
+		{
+			name:               "parent_not_within_child",
+			path:               "/tmp/a",
+			parent:             "/tmp/a/b",
+			wantWithin:         false,
+			wantStrictAncestor: false,
+		},
+		{
+			name:               "relative_vs_absolute_mismatch",
+			path:               "tmp/a",
+			parent:             "/tmp",
+			wantWithin:         false,
+			wantStrictAncestor: false,
+		},
+		{
+			name:               "absolute_vs_relative_mismatch",
+			path:               "/tmp/a",
+			parent:             "tmp",
+			wantWithin:         false,
+			wantStrictAncestor: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isPathWithin(tc.path, tc.parent); got != tc.wantWithin {
+				t.Fatalf("isPathWithin(%q, %q) = %v, want %v", tc.path, tc.parent, got, tc.wantWithin)
+			}
+			if got := isStrictAncestor(tc.parent, tc.path); got != tc.wantStrictAncestor {
+				t.Fatalf("isStrictAncestor(%q, %q) = %v, want %v", tc.parent, tc.path, got, tc.wantStrictAncestor)
+			}
+		})
+	}
+
+	t.Run("walk_sub_excluded_preserves_prefix_siblings", func(t *testing.T) {
+		root := resolvePathPreserveMissing(t.TempDir())
+		dirA := filepath.Join(root, "a")
+		dirAB := filepath.Join(root, "ab")
+		dirA2 := filepath.Join(dirA, "secret")
+		dirA2Sibling := filepath.Join(dirA, "secret2")
+		for _, d := range []string{dirA2, dirA2Sibling, dirAB} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var added []string
+		if err := walkAllowedTree(root, []string{dirA2}, func(path string) error {
+			added = append(added, path)
+			return nil
+		}); err != nil {
+			t.Fatalf("walkAllowedTree failed: %v", err)
+		}
+
+		if slices.Contains(added, dirA2) || slices.Contains(added, dirA) {
+			t.Fatalf("walkAllowedTree must exclude %q and expand %q, got %v", dirA2, dirA, added)
+		}
+		for _, want := range []string{dirAB, dirA2Sibling} {
+			if !slices.Contains(added, want) {
+				t.Fatalf("walkAllowedTree dropped prefix-adjacent sibling %q (added=%v)", want, added)
+			}
+		}
+	})
 }
 
 func TestWalkAllowedTreeCycleGuardVisitedDirsAndPaths(t *testing.T) {
