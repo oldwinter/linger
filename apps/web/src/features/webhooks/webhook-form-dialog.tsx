@@ -327,7 +327,8 @@ export function WebhookFormDialog({
 
   return (
     <ModalDialog
-      closeOnBackdrop={!pending}
+      closeDisabled={pending}
+      closeOnBackdrop
       description={
         isEditing ? t(m.editDialogDescription) : t(m.createDialogDescription)
       }

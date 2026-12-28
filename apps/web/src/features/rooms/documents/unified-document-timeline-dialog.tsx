@@ -210,7 +210,8 @@ export function UnifiedDocumentTimelineDialog({
       </div>
       {confirmRestoreOpen && selectedHistory ? (
         <ModalDialog
-          closeOnBackdrop={!restore.isPending}
+          closeDisabled={restore.isPending}
+          closeOnBackdrop
           description={t(m.restoreCheckpointDescription)}
           footer={
             <>
@@ -232,9 +233,7 @@ export function UnifiedDocumentTimelineDialog({
               </Button>
             </>
           }
-          onClose={() => {
-            if (!restore.isPending) setConfirmRestoreOpen(false);
-          }}
+          onClose={() => setConfirmRestoreOpen(false)}
           size="sm"
           title={t(m.restoreCheckpointConfirm)}
         >

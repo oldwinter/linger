@@ -43,14 +43,11 @@ export function ConfirmDialog({
   voiceRisk = confirmTone === "danger" ? "never" : "confirm",
 }: ConfirmDialogProps) {
   const t = useT();
-  const handleCancel = () => {
-    if (!pending) onCancel();
-  };
 
   return (
     <ModalDialog
       closeDisabled={pending}
-      closeOnBackdrop={!pending}
+      closeOnBackdrop
       description={description}
       footer={
         <>
@@ -59,7 +56,7 @@ export function ConfirmDialog({
             data-autofocus=""
             data-voice-close=""
             disabled={pending}
-            onClick={handleCancel}
+            onClick={onCancel}
             size="compact"
             tone="secondary"
             type="button"
@@ -80,8 +77,7 @@ export function ConfirmDialog({
           </Button>
         </>
       }
-      onCancel={handleCancel}
-      onClose={handleCancel}
+      onClose={onCancel}
       returnFocusTo={returnFocusTo}
       size="sm"
       title={title}

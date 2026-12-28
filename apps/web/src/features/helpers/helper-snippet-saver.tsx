@@ -348,9 +348,8 @@ export function HelperSaveSnippetDialog({
           <OptionalRouterNavigator navigateRef={navigateRef} />
         ) : null}
         <ModalDialog
-          onClose={() => {
-            if (!createMutation.isPending) setConfirmPreview(false);
-          }}
+          closeDisabled={createMutation.isPending}
+          onClose={() => setConfirmPreview(false)}
           size="sm"
           title={t(m.saveSnippetPreviewTitle)}
           footer={
@@ -421,9 +420,8 @@ export function HelperSaveSnippetDialog({
     <>
       {inRouter ? <OptionalRouterNavigator navigateRef={navigateRef} /> : null}
       <ModalDialog
-        onClose={() => {
-          if (!isPending) onClose();
-        }}
+        closeDisabled={isPending}
+        onClose={onClose}
         size={isCreateMode ? "md" : "sm"}
         title={t(m.saveSnippetDialogTitle)}
         footer={

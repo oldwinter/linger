@@ -119,6 +119,7 @@ export function ModalDialog({
   ariaLabel?: string;
   children: ReactNode;
   className?: string;
+  /** Block Close, Escape and backdrop dismissal while an operation cannot be interrupted. */
   closeDisabled?: boolean;
   closeOnBackdrop?: boolean;
   /** Optional subtitle under the title. */
@@ -142,7 +143,9 @@ export function ModalDialog({
   trapFocus?: boolean;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const closeFromBackdrop = useEffectEvent(() => onClose());
+  const closeFromBackdrop = useEffectEvent(() => {
+    if (!closeDisabled) onClose();
+  });
   const resolveReturnFocus = useEffectEvent(() =>
     typeof returnFocusTo === "function"
       ? returnFocusTo()
@@ -307,7 +310,7 @@ export function ModalDialog({
           return;
         }
         event.preventDefault();
-        (onCancel ?? onClose)();
+        if (!closeDisabled) (onCancel ?? onClose)();
       }}
       onKeyDown={
         trapFocus
@@ -323,7 +326,7 @@ export function ModalDialog({
                 const dialog = dialogRef.current;
                 if (dialog && typeof dialog.showModal !== "function") {
                   event.preventDefault();
-                  (onCancel ?? onClose)();
+                  if (!closeDisabled) (onCancel ?? onClose)();
                 }
                 return;
               }

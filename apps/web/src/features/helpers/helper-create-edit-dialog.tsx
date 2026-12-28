@@ -746,9 +746,8 @@ export function HelperCreateEditDialog({
     );
     return (
       <ModalDialog
-        onClose={() => {
-          if (!mutation.isPending) setConfirmConversion(false);
-        }}
+        closeDisabled={mutation.isPending}
+        onClose={() => setConfirmConversion(false)}
         size="sm"
         title={t(m.convertPurposeTitle)}
         footer={
@@ -831,9 +830,8 @@ export function HelperCreateEditDialog({
 
   return (
     <ModalDialog
-      onClose={() => {
-        if (!mutation.isPending) onClose();
-      }}
+      closeDisabled={mutation.isPending}
+      onClose={onClose}
       size="md"
       title={title}
       footer={

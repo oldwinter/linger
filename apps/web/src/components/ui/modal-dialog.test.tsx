@@ -50,6 +50,9 @@ describe("ModalDialog", () => {
     expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
     fireEvent.click(close);
+    const dialog = screen.getByRole("dialog");
+    fireEvent.click(dialog);
+    fireEvent(dialog, new Event("cancel", { cancelable: true }));
     expect(onCancel).not.toHaveBeenCalled();
     rerender(<ConfirmDialog {...props} error="Cannot delete" />);
     expect(screen.getByRole("alert")).toHaveTextContent("Cannot delete");

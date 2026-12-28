@@ -983,9 +983,8 @@ export function StorageAssistantFoldersPanel({
       {/* Safe Migration Confirmation Dialog (root has px-5, cancel has data-voice-close="true") */}
       {frozenMigrate ? (
         <ModalDialog
-          onClose={() => {
-            if (!migratingInDialog) setFrozenMigrate(null);
-          }}
+          closeDisabled={migratingInDialog}
+          onClose={() => setFrozenMigrate(null)}
           size="md"
           title={t(m.assistantMigrateDialogTitle)}
           footer={

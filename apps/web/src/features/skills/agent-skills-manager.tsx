@@ -1345,7 +1345,8 @@ function ScopedAgentSkillsManager({
       {/* ModalDialog for JSON config editor */}
       {editingConfig && canEdit ? (
         <ModalDialog
-          closeOnBackdrop={!saveConfigMutation.isPending}
+          closeDisabled={saveConfigMutation.isPending}
+          closeOnBackdrop
           description={t(m.configModalDescription)}
           footer={
             <div className="flex items-center justify-end gap-2">
@@ -1394,10 +1395,8 @@ function ScopedAgentSkillsManager({
             </div>
           }
           onClose={() => {
-            if (!saveConfigMutation.isPending) {
-              setEditingConfig(null);
-              setConfigError(null);
-            }
+            setEditingConfig(null);
+            setConfigError(null);
           }}
           size="md"
           title={t(m.configModalTitle, { name: editingConfig.displayName })}
