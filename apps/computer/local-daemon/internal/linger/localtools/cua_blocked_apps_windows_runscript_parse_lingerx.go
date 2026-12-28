@@ -1,6 +1,250 @@
 package localtools
 
-import "strings"
+import (
+	"math"
+	"strings"
+)
+
+func unresolvedOrPartial(vals ...any) any {
+	var frags []string
+	for _, v := range vals {
+		frags = append(frags, collectPartialFragments(v)...)
+	}
+	if len(frags) > 0 {
+		return jsPartialString{fragments: frags}
+	}
+	return jsBoundRef{kind: jsRefUnresolved}
+}
+
+func (p *jsScriptParser) evalUnary(pos, depth int) (any, int, bool) {
+	if pos >= len(p.tokens) || depth > maxRunScriptValDepth {
+		if depth > maxRunScriptValDepth {
+			p.sawDynamicRisk = true
+		}
+		return jsBoundRef{kind: jsRefUnresolved}, pos, false
+	}
+	tok := p.tokens[pos]
+	if tok.kind == jsTokPunct {
+		switch tok.text {
+		case "!", "~":
+			val, next, ok := p.evalUnary(pos+1, depth+1)
+			if !ok {
+				return nil, pos, false
+			}
+			if tok.text == "!" {
+				if b, isBool := val.(bool); isBool {
+					return !b, next, true
+				}
+			}
+			return jsBoundRef{kind: jsRefUnresolved}, next, true
+		case "+", "-":
+			if pos+1 < len(p.tokens) && p.tokens[pos+1].kind == jsTokPunct && p.tokens[pos+1].text == tok.text {
+				_, next, ok := p.evalUnary(pos+2, depth+1)
+				if !ok {
+					return nil, pos, false
+				}
+				return jsBoundRef{kind: jsRefUnresolved}, next, true
+			}
+			val, next, ok := p.evalUnary(pos+1, depth+1)
+			if !ok {
+				return nil, pos, false
+			}
+			if n, isNum := val.(float64); isNum {
+				if tok.text == "-" {
+					return -n, next, true
+				}
+				return n, next, true
+			}
+			return jsBoundRef{kind: jsRefUnresolved}, next, true
+		}
+	}
+	if tok.kind == jsTokIdent {
+		switch tok.text {
+		case "typeof", "void", "delete", "await", "new":
+			_, next, ok := p.evalUnary(pos+1, depth+1)
+			if !ok {
+				return nil, pos, false
+			}
+			return jsBoundRef{kind: jsRefUnresolved}, next, true
+		}
+	}
+	return p.evalPostfix(pos, depth)
+}
+
+func (p *jsScriptParser) evalMultiplicative(pos, depth int) (any, int, bool) {
+	val, cur, ok := p.evalUnary(pos, depth)
+	if !ok {
+		return jsBoundRef{kind: jsRefUnresolved}, pos, false
+	}
+	for cur < len(p.tokens) && p.tokens[cur].kind == jsTokPunct {
+		op := p.tokens[cur].text
+		opLen := 1
+		if op == "*" && cur+1 < len(p.tokens) && p.tokens[cur+1].kind == jsTokPunct && p.tokens[cur+1].text == "*" {
+			op = "**"
+			opLen = 2
+		} else if op != "*" && op != "/" && op != "%" {
+			break
+		}
+		if cur+opLen < len(p.tokens) && p.tokens[cur+opLen].kind == jsTokPunct && p.tokens[cur+opLen].text == "=" {
+			break
+		}
+		rhs, afterRHS, rhsOK := p.evalUnary(cur+opLen, depth+1)
+		if !rhsOK {
+			break
+		}
+		ln, lok := val.(float64)
+		rn, rok := rhs.(float64)
+		if lok && rok {
+			var res float64
+			valid := true
+			switch op {
+			case "*":
+				res = ln * rn
+			case "/":
+				if rn == 0 {
+					valid = false
+				} else {
+					res = ln / rn
+				}
+			case "%":
+				if rn == 0 {
+					valid = false
+				} else {
+					res = math.Mod(ln, rn)
+				}
+			case "**":
+				res = math.Pow(ln, rn)
+			}
+			if valid && !math.IsNaN(res) && !math.IsInf(res, 0) {
+				val = res
+			} else {
+				val = jsBoundRef{kind: jsRefUnresolved}
+			}
+		} else {
+			val = jsBoundRef{kind: jsRefUnresolved}
+		}
+		cur = afterRHS
+	}
+	return val, cur, true
+}
+
+func (p *jsScriptParser) evalAdditive(pos, depth int) (any, int, bool) {
+	val, cur, ok := p.evalMultiplicative(pos, depth)
+	if !ok {
+		return jsBoundRef{kind: jsRefUnresolved}, pos, false
+	}
+	for cur < len(p.tokens) && p.tokens[cur].kind == jsTokPunct {
+		op := p.tokens[cur].text
+		if op != "+" && op != "-" {
+			break
+		}
+		if cur+1 < len(p.tokens) && p.tokens[cur+1].kind == jsTokPunct &&
+			(p.tokens[cur+1].text == "=" || p.tokens[cur+1].text == op) {
+			break
+		}
+		rhs, afterRHS, rhsOK := p.evalMultiplicative(cur+1, depth+1)
+		if !rhsOK {
+			break
+		}
+		if op == "-" {
+			ln, lok := val.(float64)
+			rn, rok := rhs.(float64)
+			if lok && rok {
+				val = ln - rn
+			} else {
+				val = jsBoundRef{kind: jsRefUnresolved}
+			}
+			cur = afterRHS
+			continue
+		}
+		if isUnresolvedJSValue(val) || isUnresolvedJSValue(rhs) {
+			val = unresolvedOrPartial(val, rhs)
+			cur = afterRHS
+			continue
+		}
+		if ln, lok := val.(float64); lok {
+			if rn, rok := rhs.(float64); rok {
+				val = ln + rn
+				cur = afterRHS
+				continue
+			}
+		}
+		ls, lok := jsPrimitiveToString(val)
+		rs, rok := jsPrimitiveToString(rhs)
+		if lok && rok {
+			val = ls + rs
+		} else {
+			val = unresolvedOrPartial(val, rhs)
+		}
+		cur = afterRHS
+	}
+	return val, cur, true
+}
+
+func (p *jsScriptParser) matchBinaryOp(cur int) (op string, opLen int, isLogical bool) {
+	if cur >= len(p.tokens) {
+		return "", 0, false
+	}
+	tok := p.tokens[cur]
+	if tok.kind == jsTokIdent && (tok.text == "in" || tok.text == "instanceof") {
+		return tok.text, 1, false
+	}
+	if tok.kind != jsTokPunct {
+		return "", 0, false
+	}
+	nextText := ""
+	if cur+1 < len(p.tokens) && p.tokens[cur+1].kind == jsTokPunct {
+		nextText = p.tokens[cur+1].text
+	}
+	thirdText := ""
+	if cur+2 < len(p.tokens) && p.tokens[cur+2].kind == jsTokPunct {
+		thirdText = p.tokens[cur+2].text
+	}
+	switch tok.text {
+	case "&", "|", "?":
+		if nextText == tok.text {
+			if thirdText == "=" {
+				return "", 0, false
+			}
+			return tok.text + tok.text, 2, true
+		}
+		if tok.text == "?" || nextText == "=" {
+			return "", 0, false
+		}
+		return tok.text, 1, false
+	case "^":
+		if nextText == "=" {
+			return "", 0, false
+		}
+		return "^", 1, false
+	case "=", "!":
+		if nextText != "=" {
+			return "", 0, false
+		}
+		if thirdText == "=" {
+			return tok.text + "==", 3, false
+		}
+		return tok.text + "=", 2, false
+	case "<", ">":
+		if nextText == tok.text {
+			if tok.text == ">" && thirdText == ">" {
+				if cur+3 < len(p.tokens) && p.tokens[cur+3].kind == jsTokPunct && p.tokens[cur+3].text == "=" {
+					return "", 0, false
+				}
+				return ">>>", 3, false
+			}
+			if thirdText == "=" {
+				return "", 0, false
+			}
+			return tok.text + tok.text, 2, false
+		}
+		if nextText == "=" {
+			return tok.text + "=", 2, false
+		}
+		return tok.text, 1, false
+	}
+	return "", 0, false
+}
 
 func (p *jsScriptParser) skipExpr(pos int, stopPuncts string) int {
 	depth := 0
@@ -28,6 +272,109 @@ func (p *jsScriptParser) skipExpr(pos int, stopPuncts string) int {
 	return pos
 }
 
+func (p *jsScriptParser) matchAssignOp(cur int) (opLen int, isSimple bool) {
+	if cur >= len(p.tokens) || p.tokens[cur].kind != jsTokPunct {
+		return 0, false
+	}
+	nextText := ""
+	if cur+1 < len(p.tokens) && p.tokens[cur+1].kind == jsTokPunct {
+		nextText = p.tokens[cur+1].text
+	}
+	thirdText := ""
+	if cur+2 < len(p.tokens) && p.tokens[cur+2].kind == jsTokPunct {
+		thirdText = p.tokens[cur+2].text
+	}
+	switch p.tokens[cur].text {
+	case "=":
+		if nextText == "=" || nextText == ">" {
+			return 0, false
+		}
+		return 1, true
+	case "+", "-", "/", "%", "^":
+		if nextText == "=" {
+			return 2, false
+		}
+	case "*":
+		if nextText == "=" {
+			return 2, false
+		}
+		if nextText == "*" && thirdText == "=" {
+			return 3, false
+		}
+	case "&", "|", "?":
+		if nextText == "=" && p.tokens[cur].text != "?" {
+			return 2, false
+		}
+		if nextText == p.tokens[cur].text && thirdText == "=" {
+			return 3, false
+		}
+	case "<", ">":
+		if nextText == p.tokens[cur].text {
+			if thirdText == "=" {
+				return 3, false
+			}
+			if p.tokens[cur].text == ">" && thirdText == ">" &&
+				cur+3 < len(p.tokens) && p.tokens[cur+3].kind == jsTokPunct && p.tokens[cur+3].text == "=" {
+				return 4, false
+			}
+		}
+	}
+	return 0, false
+}
+
+func (p *jsScriptParser) scanSubRange(start, end int) {
+	if start < 0 || end > len(p.tokens) || start >= end || (start == 0 && end == len(p.tokens)) {
+		return
+	}
+	child := &jsScriptParser{
+		tokens:         p.tokens[start:end],
+		env:            p.env,
+		sawDynamicRisk: p.sawDynamicRisk,
+		sawControlFlow: p.sawControlFlow,
+		onCall:         p.onCall,
+	}
+	child.scanStatements()
+	p.sawDynamicRisk = p.sawDynamicRisk || child.sawDynamicRisk
+	p.sawControlFlow = p.sawControlFlow || child.sawControlFlow
+}
+
+func (p *jsScriptParser) evalExprUntil(pos, depth int, stopPuncts string) (any, int, bool) {
+	end := p.skipExpr(pos, stopPuncts)
+	val, next, ok := p.evalExpr(pos, depth)
+	if ok && next == end {
+		return val, end, true
+	}
+	scanStart := pos
+	if ok && next > pos && next <= end {
+		scanStart = next
+	}
+	if scanStart < end {
+		p.scanSubRange(scanStart, end)
+	}
+	if ok {
+		return unresolvedOrPartial(val), end, false
+	}
+	return jsBoundRef{kind: jsRefUnresolved}, end, false
+}
+
+func (p *jsScriptParser) isInfixOperatorAt(pos int) bool {
+	if pos >= len(p.tokens) {
+		return false
+	}
+	tok := p.tokens[pos]
+	if tok.kind == jsTokIdent {
+		return tok.text == "in" || tok.text == "instanceof"
+	}
+	if tok.kind != jsTokPunct {
+		return false
+	}
+	switch tok.text {
+	case "+", "-", "*", "/", "%", "&", "|", "^", "<", ">", "=", "!", "?":
+		return true
+	}
+	return false
+}
+
 func (p *jsScriptParser) parseArray(pos, depth int) ([]any, int, bool) {
 	if pos >= len(p.tokens) || p.tokens[pos].kind != jsTokPunct || p.tokens[pos].text != "[" {
 		return nil, pos, false
@@ -43,7 +390,7 @@ func (p *jsScriptParser) parseArray(pos, depth int) ([]any, int, bool) {
 			spread = true
 			pos++
 		}
-		val, next, ok := p.evalExpr(pos, depth)
+		val, next, ok := p.evalExprUntil(pos, depth, ",]")
 		if ok {
 			if spread {
 				if sub, isArr := val.([]any); isArr {
@@ -54,11 +401,10 @@ func (p *jsScriptParser) parseArray(pos, depth int) ([]any, int, bool) {
 			} else {
 				out = append(out, val)
 			}
-			pos = next
 		} else {
-			out = append(out, jsBoundRef{kind: jsRefUnresolved})
-			pos = p.skipExpr(pos, ",]")
+			out = append(out, val)
 		}
+		pos = next
 		if pos < len(p.tokens) && p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == "," {
 			pos++
 		}
@@ -78,7 +424,7 @@ func (p *jsScriptParser) parseObject(pos, depth int) (map[string]any, int, bool)
 		}
 		if p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == "..." {
 			pos++
-			val, next, ok := p.evalExpr(pos, depth)
+			val, next, ok := p.evalExprUntil(pos, depth, ",}")
 			if ok {
 				if isCuaEscapeValue(val) {
 					p.sawDynamicRisk = true
@@ -90,11 +436,10 @@ func (p *jsScriptParser) parseObject(pos, depth int) (map[string]any, int, bool)
 				} else {
 					out[jsDynamicKeySentinel] = jsBoundRef{kind: jsRefUnresolved}
 				}
-				pos = next
 			} else {
 				out[jsDynamicKeySentinel] = jsBoundRef{kind: jsRefUnresolved}
-				pos = p.skipExpr(pos, ",}")
 			}
+			pos = next
 			if pos < len(p.tokens) && p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == "," {
 				pos++
 			}
@@ -103,16 +448,13 @@ func (p *jsScriptParser) parseObject(pos, depth int) (map[string]any, int, bool)
 		var key string
 		var keyOK bool
 		switch p.tokens[pos].kind {
-		case jsTokIdent, jsTokString:
+		case jsTokIdent, jsTokString, jsTokNumber:
 			key = p.tokens[pos].text
 			keyOK = true
 			pos++
 		case jsTokPunct:
 			if p.tokens[pos].text == "[" {
-				kv, nextPos, ok := p.evalExpr(pos+1, depth)
-				if !ok {
-					nextPos = p.skipExpr(pos+1, "]")
-				}
+				kv, nextPos, ok := p.evalExprUntil(pos+1, depth, "]")
 				if nextPos < len(p.tokens) && p.tokens[nextPos].kind == jsTokPunct && p.tokens[nextPos].text == "]" {
 					if ks, isStr := kv.(string); ok && isStr {
 						key = ks
@@ -126,7 +468,9 @@ func (p *jsScriptParser) parseObject(pos, depth int) (map[string]any, int, bool)
 		}
 		if !keyOK {
 			out[jsDynamicKeySentinel] = jsBoundRef{kind: jsRefUnresolved}
-			pos = p.skipExpr(pos, ",}")
+			end := p.skipExpr(pos, ",}")
+			p.scanSubRange(pos, end)
+			pos = end
 			if pos < len(p.tokens) && p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == "," {
 				pos++
 			}
@@ -134,18 +478,24 @@ func (p *jsScriptParser) parseObject(pos, depth int) (map[string]any, int, bool)
 		}
 		if pos < len(p.tokens) && p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == ":" {
 			pos++
-			val, next, ok := p.evalExpr(pos, depth)
-			if ok {
-				out[key] = val
-				pos = next
+			// Consume the full field value expression up to the top-level ',' or '}'.
+			// Nested calls inside the expression are inspected; unresolvable values
+			// only mark this known key's value as unresolved, never jsDynamicKeySentinel.
+			val, next, _ := p.evalExprUntil(pos, depth, ",}")
+			out[key] = val
+			pos = next
+		} else if pos >= len(p.tokens) || (p.tokens[pos].kind == jsTokPunct && (p.tokens[pos].text == "," || p.tokens[pos].text == "}")) {
+			if bound, ok := p.env[key]; ok {
+				out[key] = bound
 			} else {
 				out[key] = jsBoundRef{kind: jsRefUnresolved}
-				pos = p.skipExpr(pos, ",}")
 			}
-		} else if bound, ok := p.env[key]; ok {
-			out[key] = bound
 		} else {
-			out[key] = jsBoundRef{kind: jsRefUnresolved}
+			// Method shorthand, getter/setter, or unexpected syntax after property name.
+			out[jsDynamicKeySentinel] = jsBoundRef{kind: jsRefUnresolved}
+			end := p.skipExpr(pos, ",}")
+			p.scanSubRange(pos, end)
+			pos = end
 		}
 		if pos < len(p.tokens) && p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == "," {
 			pos++
@@ -169,7 +519,7 @@ func (p *jsScriptParser) parseCallArgs(pos, depth int) ([]any, int, bool) {
 			spread = true
 			pos++
 		}
-		val, next, ok := p.evalExpr(pos, depth)
+		val, next, ok := p.evalExprUntil(pos, depth, ",)")
 		if ok {
 			if spread {
 				if sub, isArr := val.([]any); isArr {
@@ -180,11 +530,10 @@ func (p *jsScriptParser) parseCallArgs(pos, depth int) ([]any, int, bool) {
 			} else {
 				args = append(args, val)
 			}
-			pos = next
 		} else {
-			args = append(args, jsBoundRef{kind: jsRefUnresolved})
-			pos = p.skipExpr(pos, ",)")
+			args = append(args, val)
 		}
+		pos = next
 		if pos < len(p.tokens) && p.tokens[pos].kind == jsTokPunct && p.tokens[pos].text == "," {
 			pos++
 		}
@@ -264,9 +613,15 @@ func (p *jsScriptParser) parseVarDecl(pos int) int {
 			}
 			if cur < len(p.tokens) && p.tokens[cur].kind == jsTokPunct && p.tokens[cur].text == "=" {
 				rhs, nextPos, ok := p.evalExpr(cur+1, 0)
-				if !ok {
-					rhs = jsBoundRef{kind: jsRefUnresolved}
-					nextPos = p.skipExpr(cur+1, ",;")
+				if !ok || p.isInfixOperatorAt(nextPos) {
+					end := p.skipExpr(cur+1, ",;")
+					scanFrom := cur + 1
+					if ok && nextPos > cur+1 && nextPos <= end {
+						scanFrom = nextPos
+					}
+					p.scanSubRange(scanFrom, end)
+					rhs = unresolvedOrPartial(rhs)
+					nextPos = end
 				}
 				for _, entry := range entries {
 					if entry.isRest {
@@ -304,9 +659,15 @@ func (p *jsScriptParser) parseVarDecl(pos int) int {
 			}
 			if cur < len(p.tokens) && p.tokens[cur].kind == jsTokPunct && p.tokens[cur].text == "=" {
 				rhs, nextPos, ok := p.evalExpr(cur+1, 0)
-				if !ok {
-					rhs = jsBoundRef{kind: jsRefUnresolved}
-					nextPos = p.skipExpr(cur+1, ",;")
+				if !ok || p.isInfixOperatorAt(nextPos) {
+					end := p.skipExpr(cur+1, ",;")
+					scanFrom := cur + 1
+					if ok && nextPos > cur+1 && nextPos <= end {
+						scanFrom = nextPos
+					}
+					p.scanSubRange(scanFrom, end)
+					rhs = unresolvedOrPartial(rhs)
+					nextPos = end
 				}
 				arr, isArr := rhs.([]any)
 				for idx, name := range names {
@@ -326,9 +687,15 @@ func (p *jsScriptParser) parseVarDecl(pos int) int {
 			cur++
 			if cur < len(p.tokens) && p.tokens[cur].kind == jsTokPunct && p.tokens[cur].text == "=" {
 				rhs, nextPos, ok := p.evalExpr(cur+1, 0)
-				if !ok {
-					rhs = jsBoundRef{kind: jsRefUnresolved}
-					nextPos = p.skipExpr(cur+1, ",;")
+				if !ok || p.isInfixOperatorAt(nextPos) {
+					end := p.skipExpr(cur+1, ",;")
+					scanFrom := cur + 1
+					if ok && nextPos > cur+1 && nextPos <= end {
+						scanFrom = nextPos
+					}
+					p.scanSubRange(scanFrom, end)
+					rhs = unresolvedOrPartial(rhs)
+					nextPos = end
 				}
 				p.bindVar(varName, rhs)
 				cur = nextPos
@@ -395,9 +762,15 @@ func (p *jsScriptParser) scanStatements() {
 			if i+2 < len(p.tokens) && p.tokens[i+1].kind == jsTokPunct {
 				if p.tokens[i+1].text == "=" && !(p.tokens[i+2].kind == jsTokPunct && (p.tokens[i+2].text == "=" || p.tokens[i+2].text == ">")) {
 					rhs, nextPos, ok := p.evalExpr(i+2, 0)
-					if !ok {
-						rhs = jsBoundRef{kind: jsRefUnresolved}
-						nextPos = p.skipExpr(i+2, ";")
+					if !ok || p.isInfixOperatorAt(nextPos) {
+						end := p.skipExpr(i+2, ";")
+						scanFrom := i + 2
+						if ok && nextPos > i+2 && nextPos <= end {
+							scanFrom = nextPos
+						}
+						p.scanSubRange(scanFrom, end)
+						rhs = unresolvedOrPartial(rhs)
+						nextPos = end
 					}
 					p.reassignVar(tok.text, rhs)
 					if nextPos <= i {
@@ -409,9 +782,15 @@ func (p *jsScriptParser) scanStatements() {
 				}
 				if p.tokens[i+1].text == "+" && p.tokens[i+2].kind == jsTokPunct && p.tokens[i+2].text == "=" {
 					rhs, nextPos, ok := p.evalExpr(i+3, 0)
-					if !ok {
+					if !ok || p.isInfixOperatorAt(nextPos) {
+						end := p.skipExpr(i+3, ";")
+						scanFrom := i + 3
+						if ok && nextPos > i+3 && nextPos <= end {
+							scanFrom = nextPos
+						}
+						p.scanSubRange(scanFrom, end)
 						p.reassignVar(tok.text, jsBoundRef{kind: jsRefUnresolved})
-						nextPos = p.skipExpr(i+3, ";")
+						nextPos = end
 					} else if prev, hasPrev := p.env[tok.text]; hasPrev && !p.sawControlFlow {
 						if ps, ok1 := jsPrimitiveToString(prev); ok1 {
 							if rs, ok2 := jsPrimitiveToString(rhs); ok2 {
@@ -443,6 +822,26 @@ func (p *jsScriptParser) scanStatements() {
 		}
 		if tok.kind == jsTokPunct {
 			switch tok.text {
+			case ".":
+				// Keep detached member accesses (e.g. after a regex literal like
+				// `/hello/.exec(text)`) as member invocations rather than bare calls,
+				// while still inspecting their call arguments for nested calls.
+				if i+1 < len(p.tokens) && p.tokens[i+1].kind == jsTokIdent {
+					member := p.tokens[i+1].text
+					if member == "constructor" {
+						p.sawDynamicRisk = true
+					}
+					if i+2 < len(p.tokens) && p.tokens[i+2].kind == jsTokPunct && p.tokens[i+2].text == "(" {
+						args, nextPos, _ := p.parseCallArgs(i+2, 0)
+						p.evalInvocation(jsBoundRef{kind: jsRefUnresolved}, jsBoundRef{kind: jsRefUnresolved}, "", member, false, args)
+						if nextPos > i {
+							i = nextPos
+							continue
+						}
+					}
+					i += 2
+					continue
+				}
 			case "(":
 				if i > 0 && p.tokens[i-1].kind == jsTokPunct && p.tokens[i-1].text == ")" {
 					args, nextPos, _ := p.parseCallArgs(i, 0)

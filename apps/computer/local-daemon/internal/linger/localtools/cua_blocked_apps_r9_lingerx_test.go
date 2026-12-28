@@ -493,3 +493,299 @@ func TestWindowsBlockedAppsR9PositiveControlsNoFalsePositives(t *testing.T) {
 		})
 	}
 }
+
+func TestWindowsBlockedAppsR9R2ObjectValueExpressionsAndFailClosedKeys(t *testing.T) {
+	op, store := newWin11BypassTestFixture(t)
+
+	allowedScripts := []struct {
+		name   string
+		script string
+	}{
+		{
+			name:   "fixed Notepad click with division and multiplication expressions",
+			script: `cua.call("click", { pid: 1001, window_id: 2001, x: 40 / 2, y: 20 * 2 });`,
+		},
+		{
+			name:   "fixed Notepad type_text with logical OR fallback expression",
+			script: `cua.call("type_text", { pid: 1001, window_id: 2001, text: label || "hello" });`,
+		},
+		{
+			name:   "fixed Notepad click with combined arithmetic and logical expressions",
+			script: `cua.call("click", { pid: 1001, window_id: 2001, x: (width || 40) / 2, y: 20 * 2 + 1 }); cua.call("type_text", { pid: 1001, window_id: 2001, text: prefix || "hello" });`,
+		},
+		{
+			name:   "fixed Notepad type_text with template fallback expression",
+			script: "cua.call(\"type_text\", { pid: 1001, window_id: 2001, text: `msg: ${label || \"hello\"}` });",
+		},
+		{
+			name:   "fixed Notepad click with ternary and regex predicate in non-target field",
+			script: `cua.call("click", { pid: 1001, window_id: 2001, x: /ok/.test(status) ? 40 / 2 : 20 * 2, y: 20 * 2 });`,
+		},
+		{
+			name:   "regex exec on variable alongside static Notepad open",
+			script: `const m = /hello/.exec(label); cua.call("open_app", { app: "Notepad.exe" });`,
+		},
+	}
+
+	for _, tc := range allowedScripts {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{"script": tc.script})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if err := op.checkBlockedComputerCall(context.Background(), "run_script", raw); err != nil {
+				t.Fatalf("allowed script %q falsely blocked: %v", tc.script, err)
+			}
+		})
+	}
+
+	blockedScripts := []struct {
+		name   string
+		script string
+	}{
+		{
+			name:   "computed dynamic key with blocked app value",
+			script: `cua.call("click", { pid: 1001, window_id: 2001, [k]: "1Password.exe" });`,
+		},
+		{
+			name:   "computed dynamic key on open_app",
+			script: `cua.call("open_app", { [k]: "1Password.exe" });`,
+		},
+		{
+			name:   "object spread of unknown extra variable",
+			script: `cua.call("click", { pid: 1001, window_id: 2001, ...extra });`,
+		},
+		{
+			name:   "object spread of mutated object variable",
+			script: `const extra = { x: 10 }; extra.app = "1Password.exe"; cua.call("click", { pid: 1001, window_id: 2001, ...extra });`,
+		},
+		{
+			name:   "nested blocked launch call inside comma value expression before arithmetic",
+			script: `cua.call("click", { pid: 1001, window_id: 2001, x: (cua.call("launch", { app: "1Password.exe" }), 40 / 2) });`,
+		},
+		{
+			name:   "nested blocked launch call inside comma value expression after arithmetic",
+			script: `cua.call("click", { pid: 1001, window_id: 2001, x: (40 / 2, cua.call("launch", { app: "1Password.exe" })) });`,
+		},
+		{
+			name:   "nested blocked launch call inside logical OR value expression",
+			script: `cua.call("type_text", { pid: 1001, window_id: 2001, text: label || cua.call("launch", { app: "1Password.exe" }) });`,
+		},
+		{
+			name:   "nested blocked launch call inside regex expression value",
+			script: `cua.call("click", { pid: 1001, window_id: 2001, x: /ok/.exec(cua.call("launch", { app: "1Password.exe" })) ? 10 : 20 });`,
+		},
+		{
+			name:   "dynamic target app field with logical OR",
+			script: `cua.call("open_app", { app: target || "Notepad.exe" });`,
+		},
+		{
+			name:   "dynamic target pid field on click",
+			script: `cua.call("click", { pid: dynamicPid || 1001, window_id: 2001, x: 40 / 2, y: 20 * 2 });`,
+		},
+		{
+			name:   "dynamic launcher process field",
+			script: `cua.call("launch_app", { process: dynProcess });`,
+		},
+		{
+			name:   "dynamic launcher command field",
+			script: `cua.call("shell", { command: dynCmd || "echo hi" });`,
+		},
+		{
+			name:   "dynamic launcher cmdline field",
+			script: `cua.call("launch", { cmdline: dynCmdline });`,
+		},
+		{
+			name:   "static blocked cmdline field",
+			script: `cua.call("launch", { cmdline: "1Password.exe" });`,
+		},
+		{
+			name:   "logical assignment mutating target variable",
+			script: `let target = "Notepad.exe"; target ||= "1Password.exe"; cua.call("open_app", { app: target });`,
+		},
+		{
+			name:   "dynamic launcher path field",
+			script: `cua.call("launch_app", { path: dynPath });`,
+		},
+		{
+			name:   "dynamic launcher exe field",
+			script: `cua.call("launch_app", { exe: dynExe });`,
+		},
+		{
+			name:   "dynamic launcher args field",
+			script: `cua.call("launch_app", { name: "cmd.exe", args: dynArgs });`,
+		},
+	}
+
+	for _, tc := range blockedScripts {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{"script": tc.script})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			assertWindowsCallBlocked(t, op, store, "run_script", string(raw))
+		})
+	}
+}
+
+func TestWindowsBlockedAppsR9R2SchtasksArgumentRoles(t *testing.T) {
+	backupStore := permission.NewCuaBlockedAppsStore("")
+	if _, err := backupStore.Save([]permission.CuaBlockedAppEntry{
+		{ID: "win-backup", Label: "Backup", MatchKind: permission.CuaMatchKindProcessName, Pattern: "Backup.exe", Source: permission.CuaBlockedSourceCustom},
+		{ID: "win-1p", Label: "1Password", MatchKind: permission.CuaMatchKindProcessName, Pattern: "1Password.exe", Source: permission.CuaBlockedSourceCustom},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	op := &operation{manager: &Manager{goos: "windows", cuaBlockedApps: backupStore}}
+
+	allowedCases := []struct {
+		name string
+		tool string
+		args string
+	}{
+		{
+			name: "schtasks query Daily Backup split args",
+			tool: "launch_app",
+			args: `{"name":"schtasks","additional_arguments":["/query","/tn","Daily Backup"]}`,
+		},
+		{
+			name: "schtasks.exe query Daily Backup single command string",
+			tool: "launch_app",
+			args: `{"name":"schtasks /query /tn \"Daily Backup\""}`,
+		},
+		{
+			name: "schtasks query Daily Backup single combined arg string",
+			tool: "launch_app",
+			args: `{"name":"schtasks.exe","additional_arguments":["/query /tn \"Daily Backup\""]}`,
+		},
+		{
+			name: "schtasks query Daily Backup via cmd /c",
+			tool: "launch_app",
+			args: `{"name":"cmd.exe","additional_arguments":["/c","schtasks /query /tn \"Daily Backup\""]}`,
+		},
+		{
+			name: "schtasks query Daily Backup via cmd /c split args",
+			tool: "launch_app",
+			args: `{"name":"cmd.exe","additional_arguments":["/c","schtasks","/query","/tn","Daily Backup"]}`,
+		},
+		{
+			name: "schtasks query Daily Backup via cmd /c single command string",
+			tool: "launch_app",
+			args: `{"name":"cmd /c schtasks /query /tn \"Daily Backup\""}`,
+		},
+		{
+			name: "schtasks query 1Password with fo LIST",
+			tool: "launch_app",
+			args: `{"name":"schtasks","additional_arguments":["/query","/tn","1Password","/fo","LIST"]}`,
+		},
+		{
+			name: "schtasks query 1Password with fo LIST single command string",
+			tool: "launch_app",
+			args: `{"name":"schtasks /query /tn \"1Password\" /fo LIST"}`,
+		},
+		{
+			name: "schtasks query 1Password with verbose and no-header flags",
+			tool: "launch_app",
+			args: `{"path":"C:\\Windows\\System32\\schtasks.exe","additional_arguments":["/query","/tn","1Password","/fo","CSV","/v","/nh"]}`,
+		},
+		{
+			name: "schtasks query Daily Backup inside run_script shell",
+			tool: "run_script",
+			args: `{"script":"cua.call(\"shell\", { command: 'schtasks /query /tn \"Daily Backup\"' });"}`,
+		},
+	}
+
+	for _, tc := range allowedCases {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			if err := op.checkBlockedComputerCall(context.Background(), tc.tool, json.RawMessage(tc.args)); err != nil {
+				t.Fatalf("allowed schtasks query %s(%s) falsely blocked: %v", tc.tool, tc.args, err)
+			}
+		})
+	}
+
+	blockedCases := []struct {
+		name string
+		tool string
+		args string
+	}{
+		{
+			name: "schtasks create with 1Password.exe",
+			tool: "launch_app",
+			args: `{"name":"schtasks","additional_arguments":["/create","/tn","t","/tr","1Password.exe"]}`,
+		},
+		{
+			name: "schtasks create with Backup.exe",
+			tool: "launch_app",
+			args: `{"name":"schtasks","additional_arguments":["/create","/tn","t","/tr","Backup.exe"]}`,
+		},
+		{
+			name: "schtasks create with cmd /c 1Password.exe",
+			tool: "launch_app",
+			args: `{"name":"schtasks","additional_arguments":["/create","/tn","t","/tr","cmd /c 1Password.exe"]}`,
+		},
+		{
+			name: "schtasks change with 1Password.exe",
+			tool: "launch_app",
+			args: `{"name":"schtasks","additional_arguments":["/change","/tn","t","/tr","1Password.exe"]}`,
+		},
+		{
+			name: "schtasks run 1Password task",
+			tool: "launch_app",
+			args: `{"name":"schtasks","additional_arguments":["/run","/tn","1Password"]}`,
+		},
+		{
+			name: "schtasks query mixed with /tr 1Password.exe",
+			tool: "launch_app",
+			args: `{"name":"schtasks","additional_arguments":["/query","/tn","Daily Backup","/tr","1Password.exe"]}`,
+		},
+		{
+			name: "schtasks query mixed with /create",
+			tool: "launch_app",
+			args: `{"name":"schtasks","additional_arguments":["/query","/create","/tn","t","/tr","1Password.exe"]}`,
+		},
+		{
+			name: "schtasks query with && command chaining in single string",
+			tool: "launch_app",
+			args: `{"name":"schtasks /query /tn \"Daily Backup\" && 1Password.exe"}`,
+		},
+		{
+			name: "schtasks query with && command chaining in arg value",
+			tool: "launch_app",
+			args: `{"name":"schtasks","additional_arguments":["/query","/tn","Daily Backup && 1Password.exe"]}`,
+		},
+		{
+			name: "schtasks query with separate chained args",
+			tool: "launch_app",
+			args: `{"name":"schtasks","additional_arguments":["/query","/tn","Daily Backup","&&","1Password.exe"]}`,
+		},
+		{
+			name: "cmd /c schtasks query chained with 1Password.exe",
+			tool: "launch_app",
+			args: `{"name":"cmd.exe","additional_arguments":["/c","schtasks /query /tn \"Daily Backup\" && 1Password.exe"]}`,
+		},
+		{
+			name: "ambiguous schtasks without /query pointing to 1Password",
+			tool: "launch_app",
+			args: `{"name":"schtasks","additional_arguments":["/tn","1Password"]}`,
+		},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			assertWindowsCallBlocked(t, op, backupStore, tc.tool, tc.args)
+		})
+	}
+
+	t.Run("block/explicitly blocked schtasks.exe still blocked even on /query", func(t *testing.T) {
+		schtasksStore := permission.NewCuaBlockedAppsStore("")
+		if _, err := schtasksStore.Save([]permission.CuaBlockedAppEntry{
+			{ID: "win-schtasks", Label: "Schtasks", MatchKind: permission.CuaMatchKindProcessName, Pattern: "schtasks.exe", Source: permission.CuaBlockedSourceCustom},
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		opSchtasks := &operation{manager: &Manager{goos: "windows", cuaBlockedApps: schtasksStore}}
+		assertWindowsCallBlocked(t, opSchtasks, schtasksStore, "launch_app", `{"name":"schtasks","additional_arguments":["/query","/tn","Daily Backup"]}`)
+		assertWindowsCallBlocked(t, opSchtasks, schtasksStore, "launch_app", `{"name":"cmd.exe","additional_arguments":["/c","schtasks /query /tn \"Daily Backup\""]}`)
+		assertWindowsCallBlocked(t, opSchtasks, schtasksStore, "launch_app", `{"name":"cmd.exe","additional_arguments":["/c","schtasks","/query","/tn","Daily Backup"]}`)
+	})
+}

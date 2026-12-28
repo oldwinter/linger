@@ -5,8 +5,8 @@ package permission
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -50,14 +50,30 @@ func TestEvaluateReadOnlySweep_R9UnixHardlinkRejectionAndDirectorySafety(t *test
 		t.Fatalf("os.Symlink(hl_outside.txt, sym_hl_outside.txt): %v", err)
 	}
 
-	// Verify the directory really has Unix Nlink >= 2 so our directory positive
-	// controls prove directories are never falsely rejected by link-count checks.
+	// Verify ws/sub is a real directory portably across Unix filesystems
+	// (including filesystems that report Nlink == 1 for directories).
 	dirInfo, err := os.Lstat(filepath.Join(ws, "sub"))
 	if err != nil {
 		t.Fatalf("lstat ws/sub: %v", err)
 	}
-	if st, ok := dirInfo.Sys().(*syscall.Stat_t); !ok || st.Nlink < 2 {
-		t.Fatalf("expected ws/sub directory Nlink >= 2 on Unix, got %+v", dirInfo.Sys())
+	if !dirInfo.IsDir() {
+		t.Fatalf("expected ws/sub to be a directory, got mode %v", dirInfo.Mode())
+	}
+	// Also verify with a mocked high-Nlink (>= 2) sweepFS that Unix directories
+	// are never rejected for multi-link counts.
+	mockHighNlinkFS := sweepFS{
+		evalSymlinks: filepath.EvalSymlinks,
+		lstat:        os.Lstat,
+		stat:         os.Stat,
+		linkCount: func(_ string, info os.FileInfo) (int64, error) {
+			if info != nil && info.IsDir() {
+				return 4, nil
+			}
+			return 1, nil
+		},
+	}
+	if reason := confineSweepPathWithSweepFS("sub", ws, runtime.GOOS, mockHighNlinkFS); reason != "" {
+		t.Fatalf("mocked high-Nlink Unix directory denied unexpectedly: %s", reason)
 	}
 
 	deniedCases := []struct {

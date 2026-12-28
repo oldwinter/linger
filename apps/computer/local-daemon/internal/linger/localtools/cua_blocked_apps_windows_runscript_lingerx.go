@@ -355,7 +355,7 @@ func lexJSScriptDepth(src string, depth int) ([]jsToken, bool) {
 
 func isWindowsRunScriptLaunchOrShellTool(tool string) bool {
 	switch strings.ToLower(strings.TrimSpace(tool)) {
-	case "open_app", "launch_app", "open_application", "open_url",
+	case "open_app", "launch", "launch_app", "open_application", "open_url",
 		"activate_app", "focus_window", "bring_to_front", "quit_app", "close_app",
 		"shell", "exec", "run_command", "run_cmd", "run_actions", "run_script",
 		"get_app", "app", "application":
@@ -413,7 +413,7 @@ func isWindowsRunScriptLaunchKey(key string) bool {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "name", "url", "urls", "command", "cmd",
+	case "name", "url", "urls", "command", "cmd", "cmdline", "command_line", "commandline",
 		"args", "arguments", "additional_arguments",
 		"actions", "read", "script", "script_file":
 		return true
@@ -598,7 +598,7 @@ func (op *operation) resolveWindowsRunScriptBodyCandidatesDepth(ctx context.Cont
 					out = append(out, op.resolveWindowsRunScriptBodyCandidatesDepth(ctx, nested, depth+1)...)
 				}
 				out = append(out, op.collectWindowsStepCandidates(lowTool, cleaned, 0)...)
-			case lowTool == "open_app":
+			case lowTool == "open_app", lowTool == "launch":
 				out = append(out, op.collectWindowsStepCandidates("launch_app", cleaned, 0)...)
 			case shellLike:
 				out = append(out, op.collectWindowsStepCandidates("launch_app", cleaned, 0)...)
@@ -627,7 +627,7 @@ func (op *operation) resolveWindowsRunScriptBodyCandidatesDepth(ctx context.Cont
 		switch low {
 		case "getapp", "app", "application":
 			inspectToolInvocation("launch_app", args)
-		case "launchapp", "openapp", "launch_app", "open_app", "open_application":
+		case "launch", "launchapp", "openapp", "launch_app", "open_app", "open_application":
 			inspectToolInvocation("launch_app", args)
 		case "openurl", "open_url":
 			inspectToolInvocation("open_url", args)

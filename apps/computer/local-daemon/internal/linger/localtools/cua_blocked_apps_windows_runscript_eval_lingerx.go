@@ -201,79 +201,77 @@ func (p *jsScriptParser) evalExpr(pos, depth int) (any, int, bool) {
 		}
 		return jsBoundRef{kind: jsRefUnresolved}, pos, false
 	}
-	val, cur, ok := p.evalPostfix(pos, depth)
+	baseIdent := ""
+	if p.tokens[pos].kind == jsTokIdent {
+		baseIdent = p.tokens[pos].text
+	}
+	val, cur, ok := p.evalAdditive(pos, depth)
 	if !ok {
 		return jsBoundRef{kind: jsRefUnresolved}, pos, false
 	}
-	for cur < len(p.tokens) && p.tokens[cur].kind == jsTokPunct {
-		op := p.tokens[cur].text
-		if op == "?" && !(cur+1 < len(p.tokens) && p.tokens[cur+1].kind == jsTokPunct && p.tokens[cur+1].text == ".") {
+	// Handle inline simple and compound assignment expressions (e.g., `x = expr`,
+	// `obj.app = expr`, `app ||= expr`).
+	if baseIdent != "" {
+		if assignLen, isSimple := p.matchAssignOp(cur); assignLen > 0 {
+			rhs, afterRHS, rhsOK := p.evalExpr(cur+assignLen, depth+1)
+			if !rhsOK {
+				return val, cur, true
+			}
+			if isSimple && cur == pos+1 {
+				p.reassignVar(baseIdent, rhs)
+				return rhs, afterRHS, true
+			}
+			if existing, exists := p.env[baseIdent]; exists {
+				if isCuaEscapeValue(existing) {
+					p.sawDynamicRisk = true
+				} else if ref, isRef := existing.(jsBoundRef); !isRef || ref.kind == jsRefUnresolved {
+					p.env[baseIdent] = jsBoundRef{kind: jsRefUnresolved}
+				}
+			} else if cur == pos+1 {
+				p.reassignVar(baseIdent, unresolvedOrPartial(val, rhs))
+			}
+			return unresolvedOrPartial(val, rhs), afterRHS, true
+		}
+	}
+	for cur < len(p.tokens) {
+		if op, opLen, isLogical := p.matchBinaryOp(cur); opLen > 0 {
+			rhs, afterRHS, rhsOK := p.evalAdditive(cur+opLen, depth+1)
+			if !rhsOK {
+				break
+			}
+			if isLogical {
+				val = unresolvedOrPartial(val, rhs)
+			} else {
+				_ = op
+				val = jsBoundRef{kind: jsRefUnresolved}
+			}
+			cur = afterRHS
+			continue
+		}
+		if p.tokens[cur].kind == jsTokPunct && p.tokens[cur].text == "?" &&
+			!(cur+1 < len(p.tokens) && p.tokens[cur+1].kind == jsTokPunct && (p.tokens[cur+1].text == "." || p.tokens[cur+1].text == "?")) {
 			p.sawControlFlow = true
 			tVal, afterT, tOK := p.evalExpr(cur+1, depth+1)
 			if !tOK {
-				afterT = p.skipExpr(cur+1, ":,;)]}")
+				endT := p.skipExpr(cur+1, ":,;)]}")
+				p.scanSubRange(cur+1, endT)
+				afterT = endT
 			}
 			var fVal any
 			if afterT < len(p.tokens) && p.tokens[afterT].kind == jsTokPunct && p.tokens[afterT].text == ":" {
 				var fOK bool
 				fVal, cur, fOK = p.evalExpr(afterT+1, depth+1)
 				if !fOK {
-					cur = p.skipExpr(afterT+1, ",;)]}")
+					endF := p.skipExpr(afterT+1, ",;)]}")
+					p.scanSubRange(afterT+1, endF)
+					cur = endF
 				}
 			} else {
 				cur = afterT
 			}
-			frags := append(collectPartialFragments(tVal), collectPartialFragments(fVal)...)
-			if len(frags) > 0 {
-				return jsPartialString{fragments: frags}, cur, true
-			}
-			return jsBoundRef{kind: jsRefUnresolved}, cur, true
+			return unresolvedOrPartial(tVal, fVal), cur, true
 		}
-		if op != "+" && op != "-" {
-			break
-		}
-		if cur+1 < len(p.tokens) && p.tokens[cur+1].kind == jsTokPunct &&
-			(p.tokens[cur+1].text == "=" || p.tokens[cur+1].text == op) {
-			break
-		}
-		rhs, afterRHS, rhsOK := p.evalPostfix(cur+1, depth+1)
-		if !rhsOK {
-			frags := collectPartialFragments(val)
-			return jsPartialString{fragments: frags}, p.skipExpr(cur+1, ",;)]}"), true
-		}
-		if op == "-" {
-			ln, lok := val.(float64)
-			rn, rok := rhs.(float64)
-			if lok && rok {
-				val = ln - rn
-			} else {
-				val = jsBoundRef{kind: jsRefUnresolved}
-			}
-			cur = afterRHS
-			continue
-		}
-		if isUnresolvedJSValue(val) || isUnresolvedJSValue(rhs) {
-			frags := append(collectPartialFragments(val), collectPartialFragments(rhs)...)
-			val = jsPartialString{fragments: frags}
-			cur = afterRHS
-			continue
-		}
-		if ln, lok := val.(float64); lok {
-			if rn, rok := rhs.(float64); rok {
-				val = ln + rn
-				cur = afterRHS
-				continue
-			}
-		}
-		ls, lok := jsPrimitiveToString(val)
-		rs, rok := jsPrimitiveToString(rhs)
-		if lok && rok {
-			val = ls + rs
-		} else {
-			frags := append(collectPartialFragments(val), collectPartialFragments(rhs)...)
-			val = jsPartialString{fragments: frags}
-		}
-		cur = afterRHS
+		break
 	}
 	return val, cur, true
 }
@@ -337,7 +335,12 @@ func (p *jsScriptParser) evalPrimary(pos, depth int) (any, int, bool) {
 		case "[":
 			return p.parseArray(pos, depth+1)
 		case "(":
-			if closePos := p.findMatchingParen(pos); closePos > pos && p.isArrowAt(closePos+1) {
+			closePos := p.findMatchingParen(pos)
+			if closePos < 0 {
+				p.sawDynamicRisk = true
+				return nil, pos, false
+			}
+			if p.isArrowAt(closePos + 1) {
 				var params []string
 				for j := pos + 1; j < closePos; j++ {
 					if p.tokens[j].kind == jsTokIdent {
@@ -348,34 +351,17 @@ func (p *jsScriptParser) evalPrimary(pos, depth int) (any, int, bool) {
 			}
 			cur := pos + 1
 			var lastVal any = jsBoundRef{kind: jsRefUnresolved}
-			for cur < len(p.tokens) {
-				if p.tokens[cur].kind == jsTokPunct && p.tokens[cur].text == ")" {
-					return lastVal, cur + 1, true
-				}
-				v, next, ok := p.evalExpr(cur, depth+1)
-				if !ok {
-					return nil, pos, false
-				}
+			for cur < closePos {
+				v, next, _ := p.evalExprUntil(cur, depth+1, ",)")
 				lastVal = v
 				cur = next
-				if cur < len(p.tokens) && p.tokens[cur].kind == jsTokPunct && p.tokens[cur].text == "," {
+				if cur < closePos && p.tokens[cur].kind == jsTokPunct && p.tokens[cur].text == "," {
 					cur++
 					continue
 				}
-				if cur < len(p.tokens) && p.tokens[cur].kind == jsTokPunct && p.tokens[cur].text == ")" {
-					return lastVal, cur + 1, true
-				}
-				return nil, pos, false
+				break
 			}
-			return nil, pos, false
-		case "-":
-			if pos+1 < len(p.tokens) && p.tokens[pos+1].kind == jsTokNumber {
-				return -p.tokens[pos+1].num, pos + 2, true
-			}
-		case "+":
-			if pos+1 < len(p.tokens) && p.tokens[pos+1].kind == jsTokNumber {
-				return p.tokens[pos+1].num, pos + 2, true
-			}
+			return lastVal, closePos + 1, true
 		}
 	}
 	return nil, pos, false
@@ -608,10 +594,7 @@ func (p *jsScriptParser) evalPostfix(pos, depth int) (any, int, bool) {
 			continue
 		}
 		if tok.kind == jsTokPunct && tok.text == "[" {
-			keyVal, afterKey, keyOK := p.evalExpr(cur+1, depth+1)
-			if !keyOK {
-				afterKey = p.skipExpr(cur+1, "]")
-			}
+			keyVal, afterKey, keyOK := p.evalExprUntil(cur+1, depth+1, "]")
 			if afterKey < len(p.tokens) && p.tokens[afterKey].kind == jsTokPunct && p.tokens[afterKey].text == "]" {
 				cur = afterKey + 1
 			} else {
