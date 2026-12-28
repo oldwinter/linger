@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { DialogCloseButton, ModalDialog } from "@/components/ui/modal-dialog";
@@ -25,6 +26,17 @@ import {
 import { assetMessages as m } from "./assets.messages";
 import { packSkill, snapshotsKey, type Snapshot } from "./package-files";
 
+interface RestoreRequest {
+  readonly attemptId: number;
+  readonly idempotencyKey: string;
+  readonly manifestVersion: string;
+}
+
+interface RestoreKeyState {
+  readonly key: string;
+  readonly target: string;
+}
+
 export function HistoryDrawer({
   tenantId,
   skillId,
@@ -48,6 +60,26 @@ export function HistoryDrawer({
   const { client } = useTeamHubRuntime();
   const { t, language } = useTranslation();
   const cache = useQueryClient();
+  const mountedRef = useRef(false);
+  const attemptSeqRef = useRef(0);
+  const activeAttemptRef = useRef<number | null>(null);
+  const restoreKeyRef = useRef<RestoreKeyState | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    // Invalidate prior skill/version attempts so late settlements never unlock
+    // a new submission or invoke stale restored callbacks.
+    attemptSeqRef.current += 1;
+    activeAttemptRef.current = null;
+    restoreKeyRef.current = null;
+    return () => {
+      mountedRef.current = false;
+      attemptSeqRef.current += 1;
+      activeAttemptRef.current = null;
+      restoreKeyRef.current = null;
+    };
+  }, [tenantId, skillId, version, agentId]);
+
   const list = useQuery({
     ...skillManifestsQueryOptions(client, tenantId),
     retry: false,
@@ -83,7 +115,7 @@ export function HistoryDrawer({
   });
   const restore = useMutation({
     networkMode: "always",
-    mutationFn: async (manifestVersion: string) => {
+    mutationFn: async ({ idempotencyKey, manifestVersion }: RestoreRequest) => {
       const revision = bindings.data?.binding_version;
       if (
         agentId &&
@@ -99,7 +131,7 @@ export function HistoryDrawer({
           {
             params: {
               path: { tenantId, skillId, manifestVersion },
-              header: idempotencyHeader(createTeamHubIdempotencyKey()),
+              header: idempotencyHeader(idempotencyKey),
             },
             body: agentId
               ? { agent_id: agentId, expected_binding_version: revision }
@@ -108,11 +140,65 @@ export function HistoryDrawer({
         ),
       );
     },
-    onSuccess: async (data) => {
+    onSuccess: async (data, variables) => {
+      if (restoreKeyRef.current?.key === variables.idempotencyKey) {
+        restoreKeyRef.current = null;
+      }
       await invalidateSkillQueries(cache, tenantId, agentId);
+      if (
+        !mountedRef.current ||
+        attemptSeqRef.current !== variables.attemptId
+      ) {
+        return;
+      }
       restored(data.manifest, data.binding);
     },
+    onSettled: (_data, _error, variables) => {
+      if (activeAttemptRef.current === variables.attemptId) {
+        activeAttemptRef.current = null;
+      }
+    },
   });
+
+  function handleClose() {
+    attemptSeqRef.current += 1;
+    activeAttemptRef.current = null;
+    restoreKeyRef.current = null;
+    close();
+  }
+
+  function handleRestore(manifestVersion: string) {
+    if (
+      activeAttemptRef.current !== null ||
+      restore.isPending ||
+      offline ||
+      (Boolean(agentId) && bindings.isPending)
+    ) {
+      return;
+    }
+    const target = JSON.stringify([
+      tenantId,
+      skillId,
+      agentId ?? "",
+      manifestVersion,
+    ]);
+    const idempotencyKey =
+      restoreKeyRef.current?.target === target
+        ? restoreKeyRef.current.key
+        : createTeamHubIdempotencyKey();
+    restoreKeyRef.current = { key: idempotencyKey, target };
+    const attemptId = ++attemptSeqRef.current;
+    activeAttemptRef.current = attemptId;
+    try {
+      restore.mutate({ attemptId, idempotencyKey, manifestVersion });
+    } catch (error) {
+      if (activeAttemptRef.current === attemptId) {
+        activeAttemptRef.current = null;
+      }
+      throw error;
+    }
+  }
+
   const time = new Intl.DateTimeFormat(formatLocale(language), {
     dateStyle: "medium",
     timeStyle: "short",
@@ -122,12 +208,12 @@ export function HistoryDrawer({
       ariaLabel={t(m.history)}
       className="ml-auto mr-0 h-dvh max-h-dvh w-full max-w-md p-0"
       closeOnBackdrop
-      onClose={close}
+      onClose={handleClose}
     >
       <div className="space-y-4 p-5 text-sm text-app-body">
         <div className="flex items-center justify-between">
           <h3 className="font-semibold text-app-ink">{t(m.history)}</h3>
-          <DialogCloseButton onClick={close} />
+          <DialogCloseButton onClick={handleClose} />
         </div>
         <p className="text-xs leading-5 text-app-muted">{t(m.intro)}</p>
         {agentId && canEdit && (
@@ -206,11 +292,12 @@ export function HistoryDrawer({
                           (Boolean(agentId) && bindings.isPending)
                         }
                         data-voice-risk="never"
-                        onClick={() => restore.mutate(item.manifest_version)}
+                        onClick={() => handleRestore(item.manifest_version)}
                       >
                         {t(
                           restore.isPending &&
-                            restore.variables === item.manifest_version
+                            restore.variables?.manifestVersion ===
+                              item.manifest_version
                             ? m.restoring
                             : m.restore,
                         )}

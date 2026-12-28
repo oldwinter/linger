@@ -5,8 +5,8 @@ import {
   SecurityCheckIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
-import { useMutation, useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -36,6 +36,34 @@ interface ConnectRequest {
   readonly state: string;
 }
 
+interface ActiveAction {
+  readonly attemptId: number;
+  readonly kind: "enroll" | "switch";
+}
+
+interface EnrollmentAttempt {
+  readonly accountId: string | null;
+  readonly attemptId: number;
+  readonly codeChallenge: string;
+  readonly contextKey: string;
+  readonly displayName: string;
+  readonly existingComputerId?: string;
+  readonly redirectUri: string;
+  readonly state: string;
+  readonly tenantId: string;
+}
+
+interface ReplacementState {
+  readonly contextKey: string;
+  readonly reason: "removed" | "wrong-account";
+}
+
+interface LatestConnectContext {
+  readonly accountId: string | null;
+  readonly contextKey: string | null;
+  readonly sessionFailed: boolean;
+}
+
 export function ConnectComputerPage({
   navigateToCallback = (url) => window.location.assign(url),
 }: {
@@ -48,68 +76,213 @@ export function ConnectComputerPage({
     [searchParams],
   );
   const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
   const location = useLocation();
-  const session = useQuery(teamHubSessionQueryOptions(client));
+  const sessionQueryOptions = teamHubSessionQueryOptions(client);
+  const session = useQuery(sessionQueryOptions);
   const tenants = useQuery(teamHubTenantsQueryOptions(client));
   const [requestedTenantId, setRequestedTenantId] = useState("");
-  const [replacementReason, setReplacementReason] = useState<
-    "removed" | "wrong-account" | null
-  >(null);
+  const [replacement, setReplacement] = useState<ReplacementState | null>(null);
+  const [switchEpoch, setSwitchEpoch] = useState(0);
   const selectedTenant =
     tenants.data?.items.find(({ id }) => id === requestedTenantId) ??
     tenants.data?.items[0];
+
+  const contextKey =
+    request && selectedTenant
+      ? JSON.stringify([
+          request.codeChallenge,
+          request.redirectUri.toString(),
+          request.state,
+          request.displayName,
+          request.existingComputerId ?? "",
+          selectedTenant.id,
+        ])
+      : null;
+  const sessionAccountId = session.data?.identity.account.id ?? null;
+  const replacementReason =
+    replacement && replacement.contextKey === contextKey
+      ? replacement.reason
+      : null;
+
+  const mountedRef = useRef(false);
+  const attemptSeqRef = useRef(0);
+  const activeActionRef = useRef<ActiveAction | null>(null);
+  const latestContextRef = useRef<LatestConnectContext>({
+    accountId: null,
+    contextKey: null,
+    sessionFailed: false,
+  });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      attemptSeqRef.current += 1;
+      activeActionRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const prev = latestContextRef.current;
+    const contextChanged = prev.contextKey !== contextKey;
+    const accountChanged =
+      prev.accountId !== null && prev.accountId !== sessionAccountId;
+    const sessionNewlyFailed = !prev.sessionFailed && session.isError;
+    latestContextRef.current = {
+      accountId: sessionAccountId,
+      contextKey,
+      sessionFailed: session.isError,
+    };
+    if (contextChanged || accountChanged || sessionNewlyFailed) {
+      // Invalidate any in-flight enrollment tied to prior PKCE params, tenant, or session.
+      attemptSeqRef.current += 1;
+      activeActionRef.current = null;
+    }
+  }, [contextKey, sessionAccountId, session.isError]);
+
   const enrollment = useMutation({
-    mutationFn: async () => {
-      if (!request || !selectedTenant) {
-        throw new Error("Connection request is unavailable.");
-      }
+    mutationFn: async (attempt: EnrollmentAttempt) => {
       return await teamHubData(
         client.api.POST("/v0/tenants/{tenantId}/local-computer-enrollments", {
-          params: { path: { tenantId: selectedTenant.id } },
+          params: { path: { tenantId: attempt.tenantId } },
           body: {
-            code_challenge: request.codeChallenge,
-            ...(request.existingComputerId
-              ? { computer_id: request.existingComputerId }
+            code_challenge: attempt.codeChallenge,
+            ...(attempt.existingComputerId
+              ? { computer_id: attempt.existingComputerId }
               : {}),
-            display_name: request.displayName,
-            redirect_uri: request.redirectUri.toString(),
+            display_name: attempt.displayName,
+            redirect_uri: attempt.redirectUri,
           },
         }),
       );
     },
-    onSuccess: (authorization) => {
-      if (!request) return;
+    onSuccess: (authorization, attempt) => {
+      const current = latestContextRef.current;
+      const cachedSession = queryClient.getQueryData(
+        sessionQueryOptions.queryKey,
+      );
+      const cachedAccountId = cachedSession?.identity?.account?.id ?? null;
+      if (
+        !mountedRef.current ||
+        attemptSeqRef.current !== attempt.attemptId ||
+        current.contextKey !== attempt.contextKey ||
+        current.sessionFailed ||
+        (attempt.accountId !== null &&
+          (current.accountId !== attempt.accountId ||
+            (cachedAccountId !== null &&
+              cachedAccountId !== attempt.accountId)))
+      ) {
+        return;
+      }
       publishLocalComputerEnrollment({
         computerId: authorization.computer_id,
-        tenantId: selectedTenant?.id ?? "",
+        tenantId: attempt.tenantId,
       });
-      const callback = request.redirectUri;
-      callback.searchParams.set("state", request.state);
+      const callback = safeLoopbackCallback(attempt.redirectUri);
+      if (!callback) return;
+      callback.searchParams.set("state", attempt.state);
       callback.searchParams.set("enrollment_id", authorization.enrollment_id);
       callback.searchParams.set("code", authorization.authorization_code);
       navigateToCallback(callback.toString());
     },
-    onError: (error) => {
+    onError: (error, attempt) => {
       if (
-        !request?.existingComputerId ||
+        !mountedRef.current ||
+        attemptSeqRef.current !== attempt.attemptId ||
+        latestContextRef.current.contextKey !== attempt.contextKey ||
+        !attempt.existingComputerId ||
         !requiresLocalIdentityReplacement(error)
       ) {
         return;
       }
-      setReplacementReason(
-        error instanceof TeamHubError && error.status === 410
-          ? "removed"
-          : "wrong-account",
-      );
+      setReplacement({
+        contextKey: attempt.contextKey,
+        reason:
+          error instanceof TeamHubError && error.status === 410
+            ? "removed"
+            : "wrong-account",
+      });
+    },
+    onSettled: (_data, _error, attempt) => {
+      if (activeActionRef.current?.attemptId === attempt.attemptId) {
+        activeActionRef.current = null;
+      }
     },
   });
   const switchAccount = useLogout({
     returnTo: `${location.pathname}${location.search}`,
   });
 
+  useEffect(() => {
+    if (
+      !switchAccount.isPending &&
+      activeActionRef.current?.kind === "switch"
+    ) {
+      activeActionRef.current = null;
+    }
+  }, [switchAccount.isPending, switchEpoch]);
+
+  function handleEnroll() {
+    if (
+      activeActionRef.current !== null ||
+      !request ||
+      !selectedTenant ||
+      !contextKey ||
+      enrollment.isPending ||
+      switchAccount.isPending ||
+      replacementReason !== null
+    ) {
+      return;
+    }
+    const attemptId = ++attemptSeqRef.current;
+    activeActionRef.current = { attemptId, kind: "enroll" };
+    try {
+      enrollment.mutate({
+        accountId: sessionAccountId,
+        attemptId,
+        codeChallenge: request.codeChallenge,
+        contextKey,
+        displayName: request.displayName,
+        existingComputerId: request.existingComputerId,
+        redirectUri: request.redirectUri.toString(),
+        state: request.state,
+        tenantId: selectedTenant.id,
+      });
+    } catch (error) {
+      if (activeActionRef.current?.attemptId === attemptId) {
+        activeActionRef.current = null;
+      }
+      throw error;
+    }
+  }
+
+  function handleSwitchAccount() {
+    if (
+      activeActionRef.current !== null ||
+      !session.data ||
+      switchAccount.isPending ||
+      enrollment.isPending
+    ) {
+      return;
+    }
+    const attemptId = ++attemptSeqRef.current;
+    activeActionRef.current = { attemptId, kind: "switch" };
+    setSwitchEpoch((count) => count + 1);
+    try {
+      switchAccount.mutate();
+    } catch (error) {
+      if (activeActionRef.current?.attemptId === attemptId) {
+        activeActionRef.current = null;
+      }
+      throw error;
+    }
+  }
+
   const confirmReplacement = () => {
     if (!request) return;
-    const callback = request.redirectUri;
+    const callback = safeLoopbackCallback(request.redirectUri.toString());
+    if (!callback) return;
     callback.searchParams.set("state", request.state);
     callback.searchParams.set("error", "local_computer_replacement_required");
     navigateToCallback(callback.toString());
@@ -117,7 +290,8 @@ export function ConnectComputerPage({
 
   const cancelReplacement = () => {
     if (!request) return;
-    const callback = request.redirectUri;
+    const callback = safeLoopbackCallback(request.redirectUri.toString());
+    if (!callback) return;
     callback.searchParams.set("state", request.state);
     callback.searchParams.set("error", "local_computer_replacement_cancelled");
     navigateToCallback(callback.toString());
@@ -272,7 +446,7 @@ export function ConnectComputerPage({
             disabled={
               !session.data || switchAccount.isPending || enrollment.isPending
             }
-            onClick={() => switchAccount.mutate()}
+            onClick={handleSwitchAccount}
             tone="ghost"
           >
             <Icon icon={Logout01Icon} size={16} />
@@ -287,7 +461,7 @@ export function ConnectComputerPage({
               enrollment.isPending ||
               replacementReason !== null
             }
-            onClick={() => enrollment.mutate()}
+            onClick={handleEnroll}
             tone="primary"
           >
             {enrollment.isPending

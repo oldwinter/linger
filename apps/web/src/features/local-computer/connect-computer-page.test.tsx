@@ -1,6 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, useLocation } from "react-router";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { StrictMode, useEffect } from "react";
+import { MemoryRouter, useLocation, useNavigate } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -11,10 +19,14 @@ import {
 } from "@/test/teamhub-test-server";
 
 import { browserRoomMessageOutbox } from "@/features/rooms/chat/room-message-outbox";
+import { teamHubSessionQueryKey } from "@/features/rooms/room-queries";
 
 import { ConnectComputerPage } from "./connect-computer-page";
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe("ConnectComputerPage", () => {
   it("creates a Tenant-scoped enrollment and returns only the short-lived code to loopback", async () => {
@@ -298,7 +310,298 @@ describe("ConnectComputerPage", () => {
     expect(location.pathname).toBe("/login");
     expect(location.searchParams.get("return_to")).toBe(route);
   });
+
+  it("blocks duplicate enrollment POSTs and cross-action switchAccount clicks synchronously under StrictMode, and unlocks on error", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveFirst!: (value: unknown) => void;
+    let attempt = 0;
+    const createEnrollment = serveEnrollment(runtime, () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return {
+        authorization_code: "d".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-2",
+        expires_at: "2026-07-30T12:00:00Z",
+      };
+    });
+    const logout = vi.fn(() => undefined);
+    runtime.server.on("POST", "/v0/auth/logout", logout);
+    vi.spyOn(browserRoomMessageOutbox, "clearAccount").mockResolvedValue();
+    const navigateToCallback = vi.fn();
+
+    renderStrictPage(runtime, navigateToCallback, validConnectPath());
+
+    const connectButton = await screen.findByRole("button", {
+      name: "Connect computer",
+    });
+    const switchButton = screen.getByRole("button", {
+      name: "Use another account",
+    });
+    await waitFor(() => {
+      expect(connectButton).toBeEnabled();
+      expect(switchButton).toBeEnabled();
+    });
+
+    // Rapid double-click on Connect computer + cross-click on Use another account.
+    fireEvent.click(connectButton);
+    fireEvent.click(connectButton);
+    fireEvent.click(switchButton);
+
+    await waitFor(() => expect(createEnrollment).toHaveBeenCalledTimes(1));
+    expect(logout).not.toHaveBeenCalled();
+
+    // Error releases the lock so a subsequent retry succeeds.
+    resolveFirst(teamHubErrorResponse(503, "UNAVAILABLE", "Temporary failure"));
+    expect(await screen.findByRole("alert")).toBeVisible();
+    await waitFor(() => expect(connectButton).toBeEnabled());
+
+    fireEvent.click(connectButton);
+    await waitFor(() => expect(createEnrollment).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(navigateToCallback).toHaveBeenCalledOnce());
+  });
+
+  it("blocks duplicate switchAccount mutations and cross-action enrollment clicks synchronously under StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveLogout!: (value: unknown) => void;
+    const logout = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveLogout = resolve;
+        }),
+    );
+    runtime.server.on("POST", "/v0/auth/logout", logout);
+    const createEnrollment = serveEnrollment(runtime, () => ({
+      authorization_code: "c".repeat(43),
+      computer_id: "computer-1",
+      enrollment_id: "enrollment-1",
+      expires_at: "2026-07-30T12:00:00Z",
+    }));
+    vi.spyOn(browserRoomMessageOutbox, "clearAccount").mockResolvedValue();
+
+    renderStrictPage(runtime, vi.fn(), validConnectPath(), true);
+
+    const switchButton = await screen.findByRole("button", {
+      name: "Use another account",
+    });
+    const connectButton = screen.getByRole("button", {
+      name: "Connect computer",
+    });
+    await waitFor(() => {
+      expect(switchButton).toBeEnabled();
+      expect(connectButton).toBeEnabled();
+    });
+
+    fireEvent.click(switchButton);
+    fireEvent.click(switchButton);
+    fireEvent.click(connectButton);
+
+    await waitFor(() => expect(logout).toHaveBeenCalledTimes(1));
+    expect(createEnrollment).not.toHaveBeenCalled();
+
+    // Failing logout releases the mutually-exclusive lock so enrollment works next.
+    resolveLogout(teamHubErrorResponse(503, "UNAVAILABLE", "Logout failed"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not confirm logout. Please retry.",
+    );
+    await waitFor(() => expect(connectButton).toBeEnabled());
+    fireEvent.click(connectButton);
+    await waitFor(() => expect(createEnrollment).toHaveBeenCalledTimes(1));
+  });
+
+  it("suppresses late enrollment redirect after unmount, OAuth param change, or session account change under StrictMode", async () => {
+    // Case 1: unmount mid-flight
+    {
+      const runtime = createTestTeamHubRuntime();
+      let resolveEnrollment!: (value: unknown) => void;
+      serveEnrollment(
+        runtime,
+        () =>
+          new Promise((resolve) => {
+            resolveEnrollment = resolve;
+          }),
+      );
+      const navigateToCallback = vi.fn();
+      const { unmount } = renderStrictPage(
+        runtime,
+        navigateToCallback,
+        validConnectPath(),
+      );
+      const connectButton = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() => expect(connectButton).toBeEnabled());
+      fireEvent.click(connectButton);
+      await waitFor(() => expect(resolveEnrollment).toBeDefined());
+
+      unmount();
+      resolveEnrollment({
+        authorization_code: "c".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-1",
+        expires_at: "2026-07-30T12:00:00Z",
+      });
+      await new Promise((resolve) => window.setTimeout(resolve, 25));
+      expect(navigateToCallback).not.toHaveBeenCalled();
+    }
+
+    // Case 2: OAuth/PKCE URL params change mid-flight
+    {
+      const runtime = createTestTeamHubRuntime();
+      let resolveEnrollment!: (value: unknown) => void;
+      serveEnrollment(
+        runtime,
+        () =>
+          new Promise((resolve) => {
+            resolveEnrollment = resolve;
+          }),
+      );
+      const navigateToCallback = vi.fn();
+      let navigateRoute!: (to: string) => void;
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter initialEntries={[validConnectPath()]}>
+                <ConnectComputerPage navigateToCallback={navigateToCallback} />
+                <RouteNavigator onReady={(fn) => (navigateRoute = fn)} />
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+      const connectButton = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() => expect(connectButton).toBeEnabled());
+      fireEvent.click(connectButton);
+      await waitFor(() => expect(resolveEnrollment).toBeDefined());
+
+      const nextQuery = new URLSearchParams({
+        code_challenge: "b".repeat(43),
+        display_name: "Bob's Mac",
+        redirect_uri: "http://127.0.0.1:45124/callback",
+        state: "t".repeat(43),
+      });
+      act(() => {
+        navigateRoute(`/connect-computer?${nextQuery.toString()}`);
+      });
+
+      resolveEnrollment({
+        authorization_code: "c".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-1",
+        expires_at: "2026-07-30T12:00:00Z",
+      });
+      await new Promise((resolve) => window.setTimeout(resolve, 25));
+      expect(navigateToCallback).not.toHaveBeenCalled();
+      cleanup();
+    }
+
+    // Case 3: account/session changes mid-flight
+    {
+      const runtime = createTestTeamHubRuntime();
+      let resolveEnrollment!: (value: unknown) => void;
+      serveEnrollment(
+        runtime,
+        () =>
+          new Promise((resolve) => {
+            resolveEnrollment = resolve;
+          }),
+      );
+      const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      renderStrictPage(
+        runtime,
+        navigateToCallback,
+        validConnectPath(),
+        false,
+        queryClient,
+      );
+
+      expect(await screen.findByText(/Signed in as/)).toBeVisible();
+      const connectButton = screen.getByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() => expect(connectButton).toBeEnabled());
+      fireEvent.click(connectButton);
+      await waitFor(() => expect(resolveEnrollment).toBeDefined());
+
+      act(() => {
+        queryClient.setQueryData(teamHubSessionQueryKey, {
+          account_id: "account-other",
+          created_at: "2026-10-15T00:00:00Z",
+          expires_at: "2026-10-16T00:00:00Z",
+          id: "session-other",
+          identity: {
+            ...structuredClone(runtime.seed.identity),
+            account: {
+              ...structuredClone(runtime.seed.identity.account),
+              email: "other@example.com",
+              id: "account-other",
+            },
+          },
+        });
+      });
+      expect(await screen.findByText("other@example.com")).toBeVisible();
+
+      resolveEnrollment({
+        authorization_code: "c".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-1",
+        expires_at: "2026-07-30T12:00:00Z",
+      });
+      await new Promise((resolve) => window.setTimeout(resolve, 25));
+      expect(navigateToCallback).not.toHaveBeenCalled();
+    }
+  });
 });
+
+function RouteNavigator({
+  onReady,
+}: {
+  readonly onReady: (navigate: (to: string) => void) => void;
+}) {
+  const navigate = useNavigate();
+  useEffect(() => {
+    onReady((to) => {
+      void navigate(to);
+    });
+  }, [navigate, onReady]);
+  return null;
+}
+
+const renderStrictPage = (
+  runtime: ReturnType<typeof createTestTeamHubRuntime>,
+  navigateToCallback: (url: string) => void,
+  route: string,
+  showLocation = false,
+  queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  }),
+) =>
+  render(
+    <StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[route]}>
+            <ConnectComputerPage navigateToCallback={navigateToCallback} />
+            {showLocation ? <LocationProbe /> : null}
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    </StrictMode>,
+  );
 
 const renderPage = (
   runtime: ReturnType<typeof createTestTeamHubRuntime>,

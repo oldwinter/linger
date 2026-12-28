@@ -4,7 +4,7 @@ import {
   Upload04Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -14,6 +14,7 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
+import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubAgentSkillBinding,
@@ -44,6 +45,17 @@ export interface SkillUploadResultMeta {
   readonly name: string;
 }
 
+interface UploadSubmitRequest {
+  readonly attemptId: number;
+  readonly idempotencyKey: string;
+}
+
+interface SubmitKeyState {
+  readonly file: File | null;
+  readonly fingerprint: string;
+  readonly key: string;
+}
+
 export function SkillUploadDialog({
   agents,
   fixedAgentId,
@@ -71,6 +83,23 @@ export function SkillUploadDialog({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(false);
+  const attemptSeqRef = useRef(0);
+  const activeAttemptRef = useRef<number | null>(null);
+  const submitKeyRef = useRef<SubmitKeyState | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    attemptSeqRef.current += 1;
+    activeAttemptRef.current = null;
+    submitKeyRef.current = null;
+    return () => {
+      mountedRef.current = false;
+      attemptSeqRef.current += 1;
+      activeAttemptRef.current = null;
+      submitKeyRef.current = null;
+    };
+  }, [tenantId, fixedAgentId]);
 
   const [mode, setMode] = useState<SkillUploadDialogMode>(initialMode);
   const [name, setName] = useState("");
@@ -84,8 +113,15 @@ export function SkillUploadDialog({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [partialWarning, setPartialWarning] = useState<string | null>(null);
 
+  function handleClose() {
+    attemptSeqRef.current += 1;
+    activeAttemptRef.current = null;
+    submitKeyRef.current = null;
+    onClose();
+  }
+
   const submitMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async ({ idempotencyKey }: UploadSubmitRequest) => {
       let fileToUpload: File;
       let displayName: string;
       if (mode === "write") {
@@ -121,6 +157,7 @@ export function SkillUploadDialog({
           tenantId,
           fixedAgentId,
           fileToUpload,
+          idempotencyKey,
         );
         await invalidateSkillQueries(queryClient, tenantId, fixedAgentId);
         return {
@@ -135,6 +172,7 @@ export function SkillUploadDialog({
         client,
         tenantId,
         fileToUpload,
+        { idempotencyKey },
       );
       let firstBinding: TeamHubAgentSkillBinding | undefined;
       const failedExtras: string[] = [];
@@ -174,7 +212,19 @@ export function SkillUploadDialog({
         manifest,
       };
     },
-    onSuccess: ({ binding, displayName, failedExtras, manifest }) => {
+    onSuccess: (
+      { binding, displayName, failedExtras, manifest },
+      variables,
+    ) => {
+      if (submitKeyRef.current?.key === variables.idempotencyKey) {
+        submitKeyRef.current = null;
+      }
+      if (
+        !mountedRef.current ||
+        attemptSeqRef.current !== variables.attemptId
+      ) {
+        return;
+      }
       if (manifest) {
         onManifestPublished?.(manifest, { name: displayName });
       }
@@ -187,14 +237,73 @@ export function SkillUploadDialog({
         );
         return;
       }
-      onClose();
+      handleClose();
     },
-    onError: (error) => {
+    onError: (error, variables) => {
+      if (
+        !mountedRef.current ||
+        attemptSeqRef.current !== variables.attemptId
+      ) {
+        return;
+      }
       setValidationError(
         error instanceof Error ? error.message : t(m.bindingActionFailed),
       );
     },
+    onSettled: (_data, _error, variables) => {
+      if (activeAttemptRef.current === variables.attemptId) {
+        activeAttemptRef.current = null;
+      }
+    },
   });
+
+  function handleSubmit() {
+    if (activeAttemptRef.current !== null || submitMutation.isPending) {
+      return;
+    }
+    setValidationError(null);
+    setPartialWarning(null);
+    const fingerprint =
+      mode === "write"
+        ? JSON.stringify([
+            tenantId,
+            fixedAgentId ?? "",
+            "write",
+            normalizeSkillSlug(name),
+            description,
+            body,
+          ])
+        : JSON.stringify([
+            tenantId,
+            fixedAgentId ?? "",
+            "upload",
+            selectedFile?.name ?? "",
+            selectedFile?.size ?? -1,
+            selectedFile?.lastModified ?? -1,
+          ]);
+    const sameTarget =
+      submitKeyRef.current !== null &&
+      submitKeyRef.current.fingerprint === fingerprint &&
+      (mode !== "upload" || submitKeyRef.current.file === selectedFile);
+    const idempotencyKey = sameTarget
+      ? submitKeyRef.current!.key
+      : createTeamHubIdempotencyKey();
+    submitKeyRef.current = {
+      file: mode === "upload" ? selectedFile : null,
+      fingerprint,
+      key: idempotencyKey,
+    };
+    const attemptId = ++attemptSeqRef.current;
+    activeAttemptRef.current = attemptId;
+    try {
+      submitMutation.mutate({ attemptId, idempotencyKey });
+    } catch (error) {
+      if (activeAttemptRef.current === attemptId) {
+        activeAttemptRef.current = null;
+      }
+      throw error;
+    }
+  }
 
   function toggleAgentSelection(agentId: string) {
     setSelectedAgentIds((current) =>
@@ -247,7 +356,7 @@ export function SkillUploadDialog({
           <Button
             data-voice-close=""
             disabled={submitMutation.isPending}
-            onClick={onClose}
+            onClick={handleClose}
             tone="secondary"
             type="button"
           >
@@ -256,11 +365,7 @@ export function SkillUploadDialog({
           <Button
             data-voice-risk="never"
             disabled={submitMutation.isPending}
-            onClick={() => {
-              setValidationError(null);
-              setPartialWarning(null);
-              submitMutation.mutate();
-            }}
+            onClick={handleSubmit}
             tone="primary"
             type="button"
           >
@@ -276,7 +381,7 @@ export function SkillUploadDialog({
           </Button>
         </div>
       }
-      onClose={onClose}
+      onClose={handleClose}
       size="lg"
       title={mode === "write" ? t(m.dialogCreateTitle) : t(m.dialogUploadTitle)}
     >
