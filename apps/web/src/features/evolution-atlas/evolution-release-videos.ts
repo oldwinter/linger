@@ -10,6 +10,16 @@ export type AtlasReleaseVideoAvailability =
 
 export interface AtlasDaemonVersionStatusLike {
   readonly status: AtlasReleaseVideoStatus;
+  readonly videoCached?: boolean;
+  readonly videoSizeBytes?: number;
+  readonly posterCached?: boolean;
+  readonly posterSizeBytes?: number;
+  readonly videoKey?: string;
+  readonly posterKey?: string;
+  readonly videoSha256?: string;
+  readonly posterSha256?: string;
+  readonly expectedVideoSizeBytes?: number;
+  readonly expectedPosterSizeBytes?: number;
 }
 
 export interface AtlasReleaseVideoEntry {
@@ -42,24 +52,148 @@ export const ATLAS_RELEASE_VIDEOS: readonly AtlasReleaseVideoEntry[] =
 export const READY_ATLAS_RELEASE_VIDEOS: readonly AtlasReleaseVideoEntry[] =
   ATLAS_RELEASE_VIDEOS.filter((entry) => entry.status === "ready");
 
+export const ATLAS_RELEASE_VIDEO_BY_VERSION: Readonly<
+  Record<string, AtlasReleaseVideoEntry>
+> = Object.fromEntries(
+  ATLAS_RELEASE_VIDEOS.map((entry) => [entry.version, entry]),
+);
+
+/**
+ * Returns true for releases whose media keys were switched in-place to a
+ * revision path (for example `v0.15.0/showtime-c/...`) so mixed-version clients
+ * strictly verify the running local-daemon actually serves the updated cut.
+ */
+export function requiresStrictDaemonMediaVerification(
+  entry: Pick<AtlasReleaseVideoEntry, "version" | "videoKey" | "posterKey">,
+): boolean {
+  return (
+    entry.videoKey !== `${entry.version}/lingerx-${entry.version}-atlas.mp4` ||
+    entry.posterKey !== `${entry.version}/poster.webp`
+  );
+}
+
+/**
+ * Detects whether a running local-daemon's status entry disagrees with Web's
+ * manifest on trusted media identity fields or (for replaced/remastered cuts)
+ * warm-cached file byte size.
+ */
+export function hasDaemonMediaIdentityMismatch(
+  entry: Pick<
+    AtlasReleaseVideoEntry,
+    | "version"
+    | "videoKey"
+    | "posterKey"
+    | "sha256"
+    | "sizeBytes"
+    | "posterSha256"
+    | "posterSizeBytes"
+  >,
+  daemonEntry?: AtlasDaemonVersionStatusLike,
+): boolean {
+  if (!daemonEntry || daemonEntry.status !== "ready") return false;
+
+  if (daemonEntry.videoKey && daemonEntry.videoKey !== entry.videoKey) {
+    return true;
+  }
+  if (daemonEntry.posterKey && daemonEntry.posterKey !== entry.posterKey) {
+    return true;
+  }
+  if (
+    daemonEntry.videoSha256 &&
+    entry.sha256 &&
+    daemonEntry.videoSha256.toLowerCase() !== entry.sha256.toLowerCase()
+  ) {
+    return true;
+  }
+  if (
+    daemonEntry.posterSha256 &&
+    entry.posterSha256 &&
+    daemonEntry.posterSha256.toLowerCase() !== entry.posterSha256.toLowerCase()
+  ) {
+    return true;
+  }
+  if (
+    typeof daemonEntry.expectedVideoSizeBytes === "number" &&
+    daemonEntry.expectedVideoSizeBytes > 0 &&
+    entry.sizeBytes > 0 &&
+    daemonEntry.expectedVideoSizeBytes !== entry.sizeBytes
+  ) {
+    return true;
+  }
+  if (
+    typeof daemonEntry.expectedPosterSizeBytes === "number" &&
+    daemonEntry.expectedPosterSizeBytes > 0 &&
+    entry.posterSizeBytes > 0 &&
+    daemonEntry.expectedPosterSizeBytes !== entry.posterSizeBytes
+  ) {
+    return true;
+  }
+
+  if (requiresStrictDaemonMediaVerification(entry)) {
+    if (
+      daemonEntry.videoCached &&
+      entry.sizeBytes > 0 &&
+      daemonEntry.videoSizeBytes !== entry.sizeBytes
+    ) {
+      return true;
+    }
+    if (
+      daemonEntry.posterCached &&
+      entry.posterSizeBytes > 0 &&
+      daemonEntry.posterSizeBytes !== entry.posterSizeBytes
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Resolves effective playback availability for a release film.
  * - Pure Web mode (`daemonVersions === undefined`): follows Web's static manifest.
  * - Local-daemon mode (`daemonVersions` populated by `/v0/atlas-videos/status`):
- *   defers to the running daemon's allowlisted catalog so an older daemon binary
- *   (e.g. v0.13.0 `7fef0763` where `v0.13.0` is still `upcoming` or older daemons
- *   predating the release) degrades honestly to `daemon_update_required` instead
- *   of advertising broken playback or misreporting 404 as a network outage.
+ *   defers to the running daemon's allowlisted catalog and media identity checks
+ *   so an older daemon binary (either predating a release or still carrying a
+ *   replaced cut's older asset) degrades honestly to `daemon_update_required`
+ *   instead of advertising broken playback or silently playing the wrong cut.
  */
 export function resolveAtlasReleaseVideoAvailability(
-  entry: Pick<AtlasReleaseVideoEntry, "version" | "status">,
+  entry: Pick<AtlasReleaseVideoEntry, "version" | "status"> &
+    Partial<
+      Pick<
+        AtlasReleaseVideoEntry,
+        | "videoKey"
+        | "posterKey"
+        | "sha256"
+        | "sizeBytes"
+        | "posterSha256"
+        | "posterSizeBytes"
+      >
+    >,
   daemonVersions?: Readonly<Record<string, AtlasDaemonVersionStatusLike>>,
 ): AtlasReleaseVideoAvailability {
   if (entry.status !== "ready") return "upcoming";
   if (!daemonVersions) return "ready";
   const daemonEntry = daemonVersions[entry.version];
   if (daemonEntry) {
-    return daemonEntry.status === "ready" ? "ready" : "daemon_update_required";
+    if (daemonEntry.status !== "ready") return "daemon_update_required";
+    const fullEntry =
+      entry.videoKey && entry.posterKey
+        ? {
+            version: entry.version,
+            videoKey: entry.videoKey,
+            posterKey: entry.posterKey,
+            sha256: entry.sha256 ?? "",
+            sizeBytes: entry.sizeBytes ?? 0,
+            posterSha256: entry.posterSha256 ?? "",
+            posterSizeBytes: entry.posterSizeBytes ?? 0,
+          }
+        : ATLAS_RELEASE_VIDEO_BY_VERSION[entry.version];
+    if (fullEntry && hasDaemonMediaIdentityMismatch(fullEntry, daemonEntry)) {
+      return "daemon_update_required";
+    }
+    return "ready";
   }
   return Object.keys(daemonVersions).length > 0
     ? "daemon_update_required"
@@ -105,12 +239,6 @@ export function findAdjacentPlayableAtlasReleaseVideo(
   }
   return null;
 }
-
-export const ATLAS_RELEASE_VIDEO_BY_VERSION: Readonly<
-  Record<string, AtlasReleaseVideoEntry>
-> = Object.fromEntries(
-  ATLAS_RELEASE_VIDEOS.map((entry) => [entry.version, entry]),
-);
 
 const MINOR_SERIES_MAP: Readonly<Record<string, AtlasReleaseVideoEntry>> =
   Object.fromEntries(

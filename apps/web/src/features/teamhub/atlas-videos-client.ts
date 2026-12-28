@@ -12,6 +12,12 @@ export interface AtlasVideoVersionCacheStatus {
   readonly videoSizeBytes: number;
   readonly posterCached: boolean;
   readonly posterSizeBytes: number;
+  readonly videoKey?: string;
+  readonly posterKey?: string;
+  readonly videoSha256?: string;
+  readonly posterSha256?: string;
+  readonly expectedVideoSizeBytes?: number;
+  readonly expectedPosterSizeBytes?: number;
 }
 
 export interface AtlasVideosStatusResponse {
@@ -33,12 +39,21 @@ export interface AtlasVideosClearCacheResult {
 
 export type AtlasVideoPreflightCacheState = "hit" | "miss" | "unknown";
 
+export interface AtlasVideoPreflightExpectedMedia {
+  readonly sizeBytes?: number;
+  readonly sha256?: string;
+  readonly videoKey?: string;
+  readonly posterKey?: string;
+  readonly strict?: boolean;
+}
+
 export type AtlasVideoPreflightResult =
   | { readonly ok: true; readonly cacheState: AtlasVideoPreflightCacheState }
   | {
       readonly ok: false;
       readonly code:
         | "air_gapped_uncached"
+        | "atlas_video_daemon_mismatch"
         | "atlas_video_unconfigured"
         | "atlas_video_integrity_mismatch"
         | "atlas_video_too_large"
@@ -129,6 +144,19 @@ export async function getAtlasVideosDaemonBridge(): Promise<AtlasVideosBridgeCon
   }
 }
 
+function readOptionalNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function readOptionalPositiveSafeInt(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
+    return value;
+  }
+  return undefined;
+}
+
 function parseVersionsMap(
   raw: unknown,
 ): Record<string, AtlasVideoVersionCacheStatus> {
@@ -139,6 +167,29 @@ function parseVersionsMap(
   )) {
     if (!value || typeof value !== "object") continue;
     const rec = value as Record<string, unknown>;
+    const videoKey = readOptionalNonEmptyString(rec.video_key ?? rec.videoKey);
+    const posterKey = readOptionalNonEmptyString(
+      rec.poster_key ?? rec.posterKey,
+    );
+    const videoSha256 = readOptionalNonEmptyString(
+      rec.video_sha256 ?? rec.videoSha256 ?? rec.sha256,
+    )?.toLowerCase();
+    const posterSha256 = readOptionalNonEmptyString(
+      rec.poster_sha256 ?? rec.posterSha256,
+    )?.toLowerCase();
+    const expectedVideoSizeBytes = readOptionalPositiveSafeInt(
+      rec.expected_video_size_bytes ??
+        rec.expectedVideoSizeBytes ??
+        rec.video_bytes ??
+        rec.size_bytes ??
+        rec.sizeBytes,
+    );
+    const expectedPosterSizeBytes = readOptionalPositiveSafeInt(
+      rec.expected_poster_size_bytes ??
+        rec.expectedPosterSizeBytes ??
+        rec.poster_bytes ??
+        rec.poster_expected_size_bytes,
+    );
     out[version] = {
       status: rec.status === "ready" ? "ready" : "upcoming",
       videoCached: Boolean(rec.video_cached ?? rec.videoCached),
@@ -153,6 +204,16 @@ function parseVersionsMap(
         Number.isFinite(rec.poster_size_bytes)
           ? rec.poster_size_bytes
           : 0,
+      ...(videoKey ? { videoKey } : {}),
+      ...(posterKey ? { posterKey } : {}),
+      ...(videoSha256 ? { videoSha256 } : {}),
+      ...(posterSha256 ? { posterSha256 } : {}),
+      ...(expectedVideoSizeBytes !== undefined
+        ? { expectedVideoSizeBytes }
+        : {}),
+      ...(expectedPosterSizeBytes !== undefined
+        ? { expectedPosterSizeBytes }
+        : {}),
     };
   }
   return out;
@@ -229,6 +290,7 @@ export async function fetchAtlasVideosStatus(
   try {
     const response = await activeFetch()(url, {
       method: "GET",
+      cache: "no-store",
       headers: {
         Accept: "application/json",
         Authorization: `Bearer ${bridge.token}`,
@@ -318,11 +380,66 @@ export function buildAtlasVideoDirectUrl(
   return `${cleanBase}/${cleanKey}`;
 }
 
+const STRICT_CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+)$/iu;
+const STRICT_NON_NEGATIVE_INT_RE = /^\d+$/u;
+
+function parseStrictPositiveSafeInt(raw: string | null): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!STRICT_NON_NEGATIVE_INT_RE.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
+ * Extracts the complete resource length from an HTTP preflight response:
+ * - For HTTP 206 Partial Content, parses ONLY the complete-length portion of a
+ *   strict RFC 9110 `Content-Range: bytes <start>-<end>/<total>` header (never
+ *   falling back to slice `Content-Length`, and rejecting `*` or malformed values).
+ * - For HTTP 200 OK without `Content-Range`, requires a complete positive
+ *   integer `Content-Length`.
+ */
+export function parseAtlasVideoPreflightTotalBytes(
+  response: Pick<Response, "status" | "headers">,
+): number | null {
+  const rawContentRange = response.headers.get("content-range");
+  if (response.status === 206) {
+    if (!rawContentRange) return null;
+    const match = STRICT_CONTENT_RANGE_RE.exec(rawContentRange.trim());
+    if (!match) return null;
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    const total = Number(match[3]);
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      !Number.isSafeInteger(total) ||
+      total <= 0 ||
+      start < 0 ||
+      start > end ||
+      end >= total
+    ) {
+      return null;
+    }
+    return total;
+  }
+
+  if (response.status === 200) {
+    if (rawContentRange !== null && rawContentRange.trim() !== "") {
+      return null;
+    }
+    return parseStrictPositiveSafeInt(response.headers.get("content-length"));
+  }
+
+  return null;
+}
+
 /**
  * Triggers the on-demand local-daemon fetch (or verifies an existing cache hit)
  * via a tiny 1-byte Range request so structured backend errors such as
- * `air_gapped_uncached`, `atlas_video_unconfigured`, or SHA-256 mismatch render
- * with exact diagnostics before attaching `<video src>`.
+ * `air_gapped_uncached`, `atlas_video_unconfigured`, SHA-256 mismatch, or
+ * stale-daemon media mismatch render with exact diagnostics before attaching
+ * `<video src>`.
  */
 export async function preflightAtlasVideoDaemonMedia(
   bridge: AtlasVideosBridgeConfig,
@@ -330,12 +447,14 @@ export async function preflightAtlasVideoDaemonMedia(
   kind: "video" | "poster",
   signal?: AbortSignal,
   timeoutMs: number = ATLAS_PREFLIGHT_TIMEOUT_MS,
+  expected?: AtlasVideoPreflightExpectedMedia,
 ): Promise<AtlasVideoPreflightResult> {
   const url = `${normalizeBase(bridge.baseUrl)}/v0/atlas-videos/media/${encodeURIComponent(version)}/${kind}`;
   const bounded = createBoundedAbortSignal(signal, timeoutMs);
   try {
     const response = await activeFetch()(url, {
       method: "GET",
+      cache: "no-store",
       headers: {
         Authorization: `Bearer ${bridge.token}`,
         Range: "bytes=0-0",
@@ -343,6 +462,55 @@ export async function preflightAtlasVideoDaemonMedia(
       signal: bounded.signal,
     });
     if (response.ok || response.status === 206) {
+      void response.body?.cancel().catch(() => undefined);
+
+      const headerSha = response.headers
+        .get("x-atlas-video-sha256")
+        ?.trim()
+        .toLowerCase();
+      if (
+        headerSha &&
+        expected?.sha256 &&
+        headerSha !== expected.sha256.trim().toLowerCase()
+      ) {
+        return {
+          ok: false,
+          code: "atlas_video_daemon_mismatch",
+          message:
+            "Local media gateway reported a different release media checksum than expected.",
+        };
+      }
+
+      const headerKey = response.headers.get("x-atlas-video-key")?.trim();
+      const expectedKey =
+        kind === "poster" ? expected?.posterKey : expected?.videoKey;
+      if (headerKey && expectedKey && headerKey !== expectedKey) {
+        return {
+          ok: false,
+          code: "atlas_video_daemon_mismatch",
+          message:
+            "Local media gateway reported a different release media key than expected.",
+        };
+      }
+
+      if (
+        expected?.strict &&
+        typeof expected.sizeBytes === "number" &&
+        expected.sizeBytes > 0
+      ) {
+        const totalBytes = parseAtlasVideoPreflightTotalBytes(response);
+        if (totalBytes === null || totalBytes !== expected.sizeBytes) {
+          return {
+            ok: false,
+            code: "atlas_video_daemon_mismatch",
+            message:
+              totalBytes === null
+                ? "Local media gateway did not report a verifiable total media size."
+                : `Local media gateway served ${totalBytes} B instead of expected ${expected.sizeBytes} B.`,
+          };
+        }
+      }
+
       return {
         ok: true,
         cacheState: parsePreflightCacheState(

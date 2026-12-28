@@ -57,6 +57,10 @@ export const evolutionReleaseVideoMessages = defineMessages(
     fallbackAirGappedTitle: "Offline in Air-Gapped Mode",
     fallbackAirGappedDescription:
       "Air-Gapped Mode blocks outbound fetches with 0 B sent. This release film is not cached locally yet—versions already played remain playable offline.",
+    fallbackDaemonMediaMismatchTitle:
+      "Update and restart local service to retry {version}",
+    fallbackDaemonMediaMismatchDescription:
+      "Your running local service still points to an older {version} release film or could not verify the updated media size. Playback was blocked to avoid playing the wrong cut. Update and restart LingerX local service, then try again.",
     fallbackDaemonUpdateTitle: "Update local service to watch {version}",
     fallbackDaemonUpdateDescription:
       "This release film is live, but your running local service still carries an older catalog. Update and restart LingerX local service to stream and cache it through the local gateway.",
