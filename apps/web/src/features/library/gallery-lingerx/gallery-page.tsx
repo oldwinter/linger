@@ -61,6 +61,7 @@ import {
   parseGalleryUrlState,
 } from "./gallery-url-state";
 import {
+  getBridgedUnresolvedOriginScopeKey,
   getCurrentGalleryScopeKey,
   invalidateGalleryUndoTokensForScope,
   isDirectUnresolvedToFirstResolvedScope,
@@ -107,6 +108,15 @@ export function LibraryGalleryView({
   const clientId = getObjectIdentity(client);
   const queryClientId = getObjectIdentity(queryClient);
   const sessionKey = `${authScopeKey}::c${clientId}::q${queryClientId}`;
+  const bridgedOriginScopeKey = getBridgedUnresolvedOriginScopeKey(
+    queryClient,
+    tenantId,
+    authScopeKey,
+  );
+  const bridgedOriginSessionKey =
+    bridgedOriginScopeKey !== null
+      ? `${bridgedOriginScopeKey}::c${clientId}::q${queryClientId}`
+      : null;
   const isCurrentSessionClearing = useGalleryClearPending(
     queryClient,
     authScopeKey,
@@ -119,9 +129,61 @@ export function LibraryGalleryView({
   );
   const { hiddenOnly, origin, query: urlQuery, roomId } = urlState;
 
-  // Draft search input stays in sync with external URL changes (e.g. Back/Reset),
-  // preserves typed input across initial cold unresolved -> first resolved hydration,
-  // and resets immediately on real account/session/tenant switches.
+  // Synchronously mask any committed URL `q` owned by a previous account/tenant
+  // scope BEFORE constructing gallery filters so zero cross-scope `GET ?q=<old>`
+  // fires on the first render after a resolved account or tenant switch.
+  const [searchScopeOwner, setSearchScopeOwner] = useState<{
+    readonly authScopeKey: string;
+    readonly clientId: number;
+    readonly maskedQuery: string | null;
+    readonly queryClientId: number;
+    readonly sessionKey: string;
+    readonly tenantId: string;
+  }>(() => ({
+    authScopeKey,
+    clientId,
+    maskedQuery: null,
+    queryClientId,
+    sessionKey,
+    tenantId,
+  }));
+  const isFirstHydrationFromOwner =
+    searchScopeOwner.tenantId === tenantId &&
+    searchScopeOwner.clientId === clientId &&
+    searchScopeOwner.queryClientId === queryClientId &&
+    isDirectUnresolvedToFirstResolvedScope(
+      queryClient,
+      tenantId,
+      searchScopeOwner.authScopeKey,
+    );
+  const nextScopeOwnerMaskedQuery =
+    searchScopeOwner.sessionKey === sessionKey || isFirstHydrationFromOwner
+      ? searchScopeOwner.maskedQuery !== null &&
+        urlQuery === searchScopeOwner.maskedQuery
+        ? searchScopeOwner.maskedQuery
+        : null
+      : urlQuery || null;
+  if (
+    searchScopeOwner.sessionKey !== sessionKey ||
+    searchScopeOwner.maskedQuery !== nextScopeOwnerMaskedQuery
+  ) {
+    setSearchScopeOwner({
+      authScopeKey,
+      clientId,
+      maskedQuery: nextScopeOwnerMaskedQuery,
+      queryClientId,
+      sessionKey,
+      tenantId,
+    });
+  }
+  const effectiveUrlQuery =
+    nextScopeOwnerMaskedQuery !== null && urlQuery === nextScopeOwnerMaskedQuery
+      ? ""
+      : urlQuery;
+
+  // Draft search input preserves typed text across cold unresolved -> first
+  // resolved hydration, and synchronously resets on any external URL change
+  // (e.g. Back/Reset) or genuine scope switch so abandoned drafts never resurrect.
   const [searchDraftState, setSearchDraftState] = useState<{
     readonly authScopeKey: string;
     readonly clientId: number;
@@ -133,9 +195,9 @@ export function LibraryGalleryView({
     authScopeKey,
     clientId,
     queryClientId,
-    syncedQuery: urlQuery,
+    syncedQuery: effectiveUrlQuery,
     tenantId,
-    value: urlQuery,
+    value: effectiveUrlQuery,
   }));
   const isSameDraftScope =
     searchDraftState.tenantId === tenantId &&
@@ -147,10 +209,24 @@ export function LibraryGalleryView({
         tenantId,
         searchDraftState.authScopeKey,
       ));
-  const searchDraft =
-    isSameDraftScope && searchDraftState.syncedQuery === urlQuery
-      ? searchDraftState.value
-      : urlQuery;
+  const isDraftStale =
+    !isSameDraftScope || searchDraftState.syncedQuery !== effectiveUrlQuery;
+  if (isDraftStale) {
+    setSearchDraftState({
+      authScopeKey,
+      clientId,
+      queryClientId,
+      syncedQuery: effectiveUrlQuery,
+      tenantId,
+      value: effectiveUrlQuery,
+    });
+  } else if (searchDraftState.authScopeKey !== authScopeKey) {
+    setSearchDraftState({
+      ...searchDraftState,
+      authScopeKey,
+    });
+  }
+  const searchDraft = isDraftStale ? effectiveUrlQuery : searchDraftState.value;
 
   // Session-scoped transient UI states automatically reset on tenant, account,
   // session ID, client, queryClient, or auth-generation change.
@@ -186,10 +262,12 @@ export function LibraryGalleryView({
   }>(() => ({ ids: new Set<string>(), sessionKey }));
   const restoringVersionIds = useMemo(
     () =>
-      restoringVersionsState.sessionKey === sessionKey
+      restoringVersionsState.sessionKey === sessionKey ||
+      (bridgedOriginSessionKey !== null &&
+        restoringVersionsState.sessionKey === bridgedOriginSessionKey)
         ? restoringVersionsState.ids
         : new Set<string>(),
-    [restoringVersionsState, sessionKey],
+    [bridgedOriginSessionKey, restoringVersionsState, sessionKey],
   );
 
   // Refs guarding cross-session & logout Undo isolation, debounce timers, and bulk restore locks.
@@ -199,20 +277,6 @@ export function LibraryGalleryView({
   const activeAuthScopeKeyRef = useRef(authScopeKey);
   const activeSessionKeyRef = useRef(sessionKey);
   const activeHiddenOnlyRef = useRef(hiddenOnly);
-  const activeUrlQueryRef = useRef(urlQuery);
-  const prevScopeRef = useRef<{
-    readonly authScopeKey: string;
-    readonly clientId: number;
-    readonly queryClientId: number;
-    readonly sessionKey: string;
-    readonly tenantId: string;
-  }>({
-    authScopeKey,
-    clientId,
-    queryClientId,
-    sessionKey,
-    tenantId,
-  });
   const scopeEpochRef = useRef(0);
   const authEpochRef = useRef(0);
   const activeUndoToastIdsRef = useRef<Set<string>>(new Set());
@@ -346,48 +410,25 @@ export function LibraryGalleryView({
   const latestUpdateUrlStateRef = useRef(updateUrlState);
   useLayoutEffect(() => {
     activeHiddenOnlyRef.current = hiddenOnly;
-    activeUrlQueryRef.current = urlQuery;
     latestUpdateUrlStateRef.current = updateUrlState;
-  }, [hiddenOnly, updateUrlState, urlQuery]);
+  }, [hiddenOnly, updateUrlState]);
 
-  // On a real account/session switch (not cold unresolved -> first resolved
-  // hydration), clear any committed search query param to prevent leakage.
+  // Clear any masked cross-scope `q` param from the URL once the replacement
+  // scope commits (filters already suppressed it synchronously during render).
   useLayoutEffect(() => {
-    const prev = prevScopeRef.current;
-    prevScopeRef.current = {
-      authScopeKey,
-      clientId,
-      queryClientId,
-      sessionKey,
-      tenantId,
-    };
-    if (prev.sessionKey === sessionKey) return;
-    const isFirstHydration =
-      prev.tenantId === tenantId &&
-      prev.clientId === clientId &&
-      prev.queryClientId === queryClientId &&
-      isDirectUnresolvedToFirstResolvedScope(
-        queryClient,
-        tenantId,
-        prev.authScopeKey,
-      );
-    if (!isFirstHydration && activeUrlQueryRef.current) {
+    if (
+      nextScopeOwnerMaskedQuery !== null &&
+      urlQuery === nextScopeOwnerMaskedQuery
+    ) {
       latestUpdateUrlStateRef.current({ query: "" });
     }
-  }, [
-    authScopeKey,
-    clientId,
-    queryClient,
-    queryClientId,
-    sessionKey,
-    tenantId,
-  ]);
+  }, [nextScopeOwnerMaskedQuery, sessionKey, urlQuery]);
 
   // Schedule debounced search updates declaratively so a pending draft typed
   // before cold /v0/me hydration cleanly reschedules after first hydration.
   useEffect(() => {
     const trimmed = searchDraft.trim();
-    if (trimmed === urlQuery) {
+    if (trimmed === effectiveUrlQuery) {
       return;
     }
     clearPendingSearchTimer();
@@ -415,11 +456,11 @@ export function LibraryGalleryView({
     authScopeKey,
     clearPendingSearchTimer,
     clientId,
+    effectiveUrlQuery,
     queryClientId,
     searchDraft,
     sessionKey,
     tenantId,
-    urlQuery,
   ]);
 
   const handleSearchChange = useCallback(
@@ -428,12 +469,12 @@ export function LibraryGalleryView({
         authScopeKey,
         clientId,
         queryClientId,
-        syncedQuery: urlQuery,
+        syncedQuery: effectiveUrlQuery,
         tenantId,
         value: nextValue,
       });
     },
-    [authScopeKey, clientId, queryClientId, tenantId, urlQuery],
+    [authScopeKey, clientId, effectiveUrlQuery, queryClientId, tenantId],
   );
 
   const handleClearSearch = useCallback(() => {
@@ -460,10 +501,10 @@ export function LibraryGalleryView({
     () => ({
       hiddenOnly,
       origin,
-      query: urlQuery,
+      query: effectiveUrlQuery,
       roomId,
     }),
-    [hiddenOnly, origin, roomId, urlQuery],
+    [effectiveUrlQuery, hiddenOnly, origin, roomId],
   );
 
   const {
@@ -509,7 +550,17 @@ export function LibraryGalleryView({
       const originSessionKey = sessionKey;
       const versionId = item.document_version_id;
       const restoreLockKey = `${originSessionKey}::${versionId}`;
-      if (restoreInFlightKeysRef.current.has(restoreLockKey)) return;
+      const bridgedRestoreLockKey =
+        bridgedOriginSessionKey !== null
+          ? `${bridgedOriginSessionKey}::${versionId}`
+          : null;
+      if (
+        restoreInFlightKeysRef.current.has(restoreLockKey) ||
+        (bridgedRestoreLockKey !== null &&
+          restoreInFlightKeysRef.current.has(bridgedRestoreLockKey))
+      ) {
+        return;
+      }
 
       const originAuthEpoch = authEpochRef.current;
       const originScopeEpoch = scopeEpochRef.current;
@@ -582,6 +633,7 @@ export function LibraryGalleryView({
       }
     },
     [
+      bridgedOriginSessionKey,
       hiddenCount,
       hiddenOnly,
       items,
@@ -604,7 +656,13 @@ export function LibraryGalleryView({
       originTenantId,
     );
     const originSessionKey = sessionKey;
-    if (restoreAllInFlightKeysRef.current.has(originSessionKey)) return;
+    if (
+      restoreAllInFlightKeysRef.current.has(originSessionKey) ||
+      (bridgedOriginSessionKey !== null &&
+        restoreAllInFlightKeysRef.current.has(bridgedOriginSessionKey))
+    ) {
+      return;
+    }
 
     const originAuthEpoch = authEpochRef.current;
     const originScopeEpoch = scopeEpochRef.current;
@@ -651,6 +709,7 @@ export function LibraryGalleryView({
         restoreAllInFlightKeysRef.current.delete(originSessionKey);
       });
   }, [
+    bridgedOriginSessionKey,
     queryClient,
     restoreAllMutation,
     sessionKey,
@@ -670,7 +729,15 @@ export function LibraryGalleryView({
       const originSessionKey = sessionKey;
       const versionId = item.document_version_id;
       const hideKey = `${originSessionKey}::${versionId}`;
-      if (hideInFlightKeysRef.current.has(hideKey)) {
+      const bridgedHideKey =
+        bridgedOriginSessionKey !== null
+          ? `${bridgedOriginSessionKey}::${versionId}`
+          : null;
+      if (
+        hideInFlightKeysRef.current.has(hideKey) ||
+        (bridgedHideKey !== null &&
+          hideInFlightKeysRef.current.has(bridgedHideKey))
+      ) {
         return;
       }
       hideInFlightKeysRef.current.add(hideKey);
@@ -782,6 +849,7 @@ export function LibraryGalleryView({
       }
     },
     [
+      bridgedOriginSessionKey,
       hideMutation,
       items,
       lightboxVersionId,

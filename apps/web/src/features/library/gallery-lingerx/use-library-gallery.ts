@@ -488,6 +488,49 @@ export function getCurrentGalleryScopeKey(
   return JSON.stringify([tenantId, tracker.authGeneration, tracker.authState]);
 }
 
+/** Returns the direct cold `unresolved` predecessor scope key if `scopeKey` is its first resolved hydration; otherwise `null`. */
+export function getBridgedUnresolvedOriginScopeKey(
+  queryClient: QueryClient,
+  tenantId: string,
+  scopeKey: string,
+): string | null {
+  const tracker = syncAuthTracker(queryClient);
+  if (
+    tracker.authState !== "resolved" ||
+    tracker.hydratedFromUnresolvedGen === null
+  ) {
+    return null;
+  }
+  const currentResolvedKey = JSON.stringify([
+    tenantId,
+    tracker.authGeneration,
+    "resolved",
+  ]);
+  if (scopeKey !== currentResolvedKey) {
+    return null;
+  }
+  return JSON.stringify([
+    tenantId,
+    tracker.hydratedFromUnresolvedGen,
+    "unresolved",
+  ]);
+}
+
+function getBridgedPredecessorScopeKey(
+  queryClient: QueryClient,
+  scopeKey: string,
+): string | null {
+  try {
+    const parsed: unknown = JSON.parse(scopeKey);
+    if (!Array.isArray(parsed) || typeof parsed[0] !== "string") {
+      return null;
+    }
+    return getBridgedUnresolvedOriginScopeKey(queryClient, parsed[0], scopeKey);
+  } catch {
+    return null;
+  }
+}
+
 /** True ONLY when the active scope is the direct cold `unresolved -> first resolved` hydration for `originScopeKey` with no intervening clear/logout/account switch. */
 export function isDirectUnresolvedToFirstResolvedScope(
   queryClient: QueryClient,
@@ -742,6 +785,7 @@ export function tryAcquireGalleryClearLock(
   queryClient: QueryClient,
   scopeKey: string,
 ): boolean {
+  if (isGalleryClearInFlight(queryClient, scopeKey)) return false;
   const state = getOrCreateGalleryScopeState(queryClient, scopeKey);
   if (state.inFlightClearCount > 0) return false;
   state.inFlightClearCount += 1;
@@ -769,9 +813,20 @@ export function isGalleryClearInFlight(
   queryClient: QueryClient,
   scopeKey: string,
 ): boolean {
-  return (
+  if (
     (galleryScopeStates.get(queryClient)?.get(scopeKey)?.inFlightClearCount ??
       0) > 0
+  ) {
+    return true;
+  }
+  const bridgedPredecessor = getBridgedPredecessorScopeKey(
+    queryClient,
+    scopeKey,
+  );
+  if (bridgedPredecessor === null) return false;
+  return (
+    (galleryScopeStates.get(queryClient)?.get(bridgedPredecessor)
+      ?.inFlightClearCount ?? 0) > 0
   );
 }
 
@@ -783,9 +838,28 @@ export function useGalleryClearPending(
     (onStoreChange: () => void) => {
       const state = getOrCreateGalleryScopeState(queryClient, scopeKey);
       state.stateListeners.add(onStoreChange);
+      const bridgedPredecessor = getBridgedPredecessorScopeKey(
+        queryClient,
+        scopeKey,
+      );
+      const bridgedState =
+        bridgedPredecessor !== null
+          ? galleryScopeStates.get(queryClient)?.get(bridgedPredecessor)
+          : undefined;
+      if (bridgedState) {
+        bridgedState.stateListeners.add(onStoreChange);
+      }
       return () => {
         state.stateListeners.delete(onStoreChange);
         maybeEvictGalleryScopeState(queryClient, scopeKey, state);
+        if (bridgedPredecessor !== null && bridgedState) {
+          bridgedState.stateListeners.delete(onStoreChange);
+          maybeEvictGalleryScopeState(
+            queryClient,
+            bridgedPredecessor,
+            bridgedState,
+          );
+        }
       };
     },
     [queryClient, scopeKey],
@@ -1007,8 +1081,35 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
   const hideKey = [...tenantScopeKey, "hide"];
   const restoreKey = [...tenantScopeKey, "restore"];
   const restoreAllKey = [...tenantScopeKey, "restore-all"];
+  const bridgedOriginScopeKey = getBridgedUnresolvedOriginScopeKey(
+    queryClient,
+    tenantId,
+    authScopeKey,
+  );
+  const matchesScopedMutationKey = (
+    mutationKey: readonly unknown[] | undefined,
+    action: "hide" | "restore" | "restore-all",
+  ): boolean => {
+    if (!Array.isArray(mutationKey)) return false;
+    const expectedLen = tenantScopeKey.length + 1;
+    if (mutationKey.length !== expectedLen) return false;
+    if (mutationKey[expectedLen - 1] !== action) return false;
+    const scopeIdx = tenantScopeKey.length - 1;
+    for (let i = 0; i < scopeIdx; i += 1) {
+      if (mutationKey[i] !== tenantScopeKey[i]) return false;
+    }
+    const keyScope = mutationKey[scopeIdx];
+    return (
+      keyScope === authScopeKey ||
+      (bridgedOriginScopeKey !== null && keyScope === bridgedOriginScopeKey)
+    );
+  };
   const pendingHides = useMutationState({
-    filters: { mutationKey: hideKey, status: "pending" },
+    filters: {
+      predicate: (mutation) =>
+        matchesScopedMutationKey(mutation.options.mutationKey, "hide"),
+      status: "pending",
+    },
     select: (mutation) => {
       const vars = mutation.state.variables as
         | string
@@ -1017,14 +1118,22 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     },
   });
   const pendingRestores = useMutationState({
-    filters: { mutationKey: restoreKey, status: "pending" },
+    filters: {
+      predicate: (mutation) =>
+        matchesScopedMutationKey(mutation.options.mutationKey, "restore"),
+      status: "pending",
+    },
     select: (mutation) =>
       (mutation.state.variables as { readonly documentVersionId: string })
         .documentVersionId,
   });
   const isRestoringAll =
     useMutationState({
-      filters: { mutationKey: restoreAllKey, status: "pending" },
+      filters: {
+        predicate: (mutation) =>
+          matchesScopedMutationKey(mutation.options.mutationKey, "restore-all"),
+        status: "pending",
+      },
       select: () => true,
     }).length > 0;
   const visible = useMemo(() => {
@@ -1136,10 +1245,12 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     const gens = getOrCreateScopeGenerations(queryClient, targetScopeKey);
     gens.mutationGeneration += 1;
     if (options?.isClear) {
-      gens.clearEpoch += 1;
+      // Strictly isolate Undo token invalidation & Clear toast dismissal to
+      // the originating scope — NEVER wipe a newly resolved account's Undo
+      // toast when an obsolete unresolved Clear settles across hydration.
       invalidateGalleryUndoTokensForScope(queryClient, context.originScopeKey);
-      if (targetScopeKey !== context.originScopeKey) {
-        invalidateGalleryUndoTokensForScope(queryClient, targetScopeKey);
+      if (targetScopeKey === context.originScopeKey) {
+        gens.clearEpoch += 1;
       }
     }
     const effectiveTenantKey = libraryGalleryTenantQueryKey(
@@ -1185,19 +1296,21 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           return;
         }
         if (postCancelScopeKey !== targetScopeKey) {
+          // Do NOT return early here — allow finally to settle the obsolete
+          // unresolved handle and then flow into the single-hop bridge below.
           hydratedTargetScopeKey = postCancelScopeKey;
-          return;
-        }
-        await queryClient.invalidateQueries({ queryKey: effectiveTenantKey });
-        const postInvalidateScopeKey = resolveTargetScopeKey(
-          context.targetTenantId,
-          context.originScopeKey,
-        );
-        if (
-          postInvalidateScopeKey !== null &&
-          postInvalidateScopeKey !== targetScopeKey
-        ) {
-          hydratedTargetScopeKey = postInvalidateScopeKey;
+        } else {
+          await queryClient.invalidateQueries({ queryKey: effectiveTenantKey });
+          const postInvalidateScopeKey = resolveTargetScopeKey(
+            context.targetTenantId,
+            context.originScopeKey,
+          );
+          if (
+            postInvalidateScopeKey !== null &&
+            postInvalidateScopeKey !== targetScopeKey
+          ) {
+            hydratedTargetScopeKey = postInvalidateScopeKey;
+          }
         }
       } finally {
         if (scopeState.activeInvalidationPromise === settlementPromise) {
@@ -1209,16 +1322,14 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     } finally {
       maybeEvictGalleryScopeState(queryClient, targetScopeKey, scopeState);
     }
-    // If cold unresolved -> first resolved hydration landed while invalidating
-    // the unresolved scope, bridge once onto the newly hydrated resolved scope.
+    // Single-hop bridge: if cold unresolved -> first resolved hydration landed
+    // while canceling/invalidating the unresolved scope, refresh the resolved
+    // scope once (without carrying isClear so the resolved scope's Undo stays intact).
     if (hydratedTargetScopeKey !== null) {
-      await commitScopedInvalidation(
-        {
-          ...context,
-          originScopeKey: hydratedTargetScopeKey,
-        },
-        options,
-      );
+      await commitScopedInvalidation({
+        ...context,
+        originScopeKey: hydratedTargetScopeKey,
+      });
     }
   };
 
