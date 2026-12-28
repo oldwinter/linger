@@ -233,10 +233,7 @@ async function formatLocalJobResult(
   const status = requiredString(data.status, "local media status");
   const artifactPath =
     typeof data.artifact_path === "string" ? data.artifact_path : undefined;
-  const maxBytes =
-    input.type === "video" || data.modality === "video"
-      ? MAX_LOCAL_VIDEO_ARTIFACT_BYTES
-      : MAX_LOCAL_IMAGE_ARTIFACT_BYTES;
+  const video = input.type === "video" || data.modality === "video";
 
   let files: Json[] | undefined;
   if (status === "completed" && typeof input.output === "string") {
@@ -245,12 +242,21 @@ async function formatLocalJobResult(
         "incomplete_response",
         `The completed local ${input.type === "video" ? "video" : "image"} job did not return an artifact path.`,
       );
-    files = await saveLocalArtifact(
-      artifactPath,
-      input.output,
-      maxBytes,
-      runtime,
-    );
+    try {
+      files = await saveLocalArtifact(
+        artifactPath,
+        input.output,
+        video ? MAX_LOCAL_VIDEO_ARTIFACT_BYTES : MAX_LOCAL_IMAGE_ARTIFACT_BYTES,
+        runtime,
+      );
+    } catch (error) {
+      if (!video || !isVideoTransportError(error)) throw error;
+      throw resumableVideoError(
+        input,
+        requestId,
+        `Video job ${requestId} completed, but the artifact download failed. Check this job again to download it without resubmitting.`,
+      );
+    }
   }
 
   const needsFollowUp =
@@ -306,6 +312,16 @@ async function formatLocalJobResult(
   });
 }
 
+function isVideoTransportError(error: unknown): boolean {
+  if (!(error instanceof CliError)) return false;
+  const status = error.details.http_status;
+  return (
+    error.code === "connection_failed" ||
+    status === 408 ||
+    (typeof status === "number" && status >= 500 && status < 600)
+  );
+}
+
 // A failed status read can be repeated by ID. A lost submit response cannot
 // be replayed safely, even when the transport reports a connection failure.
 async function requestLocalVideo(
@@ -317,18 +333,29 @@ async function requestLocalVideo(
 ): Promise<Json> {
   let response: Response;
   try {
+    if (!jobId) runtime.writeAttempts++;
     response = await runtime.context.client.request(endpoint, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body,
     });
   } catch (error) {
+    if (!(error instanceof CliError)) throw error;
     if (
-      !(error instanceof CliError) ||
-      (error.code !== "connection_failed" &&
-        error.details.http_status !== 408 &&
-        error.details.http_status !== 502 &&
-        error.details.http_status !== 504)
+      !isVideoTransportError(error) &&
+      !(
+        error.code === "dependency_unavailable" &&
+        error.details.http_status === undefined
+      )
+    )
+      throw error;
+    // TeamHub rejects a fenced submit or a missing engine before a job
+    // can start. Older relays also use dependency_unavailable for timeouts.
+    if (
+      !jobId &&
+      error.details.http_status === 503 &&
+      (error.code === "service_upgrading" ||
+        error.code === "provider_unavailable")
     )
       throw error;
     throw videoResponseLost(input, jobId);
@@ -346,18 +373,32 @@ function videoResponseLost(input: Json, jobId?: string): CliError {
   if (!jobId) {
     return new CliError(
       "outcome_unknown",
-      "Local video submission outcome is unknown. Received no job ID. Check the Local Computer before submitting again to avoid a duplicate job.",
+      "Local video submission outcome is unknown. Received no job ID. Do not resubmit. Check the Local Computer for an existing job.",
       { dispatched: true, retryable: false },
     );
   }
+  return resumableVideoError(
+    input,
+    jobId,
+    `The local status check for video job ${jobId} timed out or was interrupted. Completion is pending confirmation. Check this job again without resubmitting.`,
+  );
+}
+
+function resumableVideoError(
+  input: Json,
+  jobId: string,
+  message: string,
+): CliError {
   const next =
     sanitizeSuggestedCommand(localResumeCommand(input, jobId)) ??
-    localResumeCommand({ ...input, output: undefined }, jobId);
-  return new CliError(
-    "connection_failed",
-    `The local status check for video job ${jobId} timed out or was interrupted. Completion is pending confirmation. Check this job again without resubmitting.`,
-    { request_id: jobId, next_command: next, retryable: true },
-  );
+    sanitizeSuggestedCommand(
+      localResumeCommand({ ...input, output: undefined }, jobId),
+    );
+  return new CliError("connection_failed", message, {
+    request_id: jobId,
+    next_command: next,
+    retryable: true,
+  });
 }
 
 async function checkLocalJob(

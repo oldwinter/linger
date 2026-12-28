@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "./cli.js";
+import * as commandErrors from "./command-errors.js";
 import { writeCliConfig } from "./test-support/cli-config.js";
 
 const pngBytes = Buffer.from(
@@ -597,6 +598,158 @@ describe("video-gen --provider local", () => {
       expect(f.fetcher.mock.calls[0]![1]?.method).toBe("POST");
     },
   );
+
+  it.each([
+    [503, "dependency_unavailable"],
+    [500, "internal_error"],
+  ] as const)(
+    "distinguishes a lost %i submit from resumable status reads",
+    async (status, code) => {
+      const f = await createLocalMediaFixture(() =>
+        Response.json({ error: { code } }, { status }),
+      );
+      const format = vi.spyOn(commandErrors, "formatCommandError");
+      try {
+        const failed = await f.run(submit);
+        expect(failed.error.error).toMatchObject({
+          code: "outcome_unknown",
+          retryable: false,
+          next_action: "inspect_error",
+          details: { dispatched: true, retryable: false },
+        });
+        expect(failed.error.error.message).toContain("no job ID");
+        expect(format.mock.calls[0]![0].details.operation_rejected).not.toBe(
+          true,
+        );
+      } finally {
+        format.mockRestore();
+      }
+      const json = await f.run(poll);
+      expect(json.error.error).toMatchObject({
+        code: "connection_failed",
+        retryable: true,
+        details: { request_id: job, next_command: resume },
+      });
+      const human = await f.run(poll, false);
+      expect(human.rawStderr).toContain(`Request ID: ${job}`);
+      expect(human.rawStderr).toContain(resume);
+      expect(f.seenUrls.map((url) => url.split("/").at(-1))).toEqual([
+        "generations",
+        job,
+        job,
+      ]);
+      expect(f.fetcher.mock.calls[0]![1]?.method).toBe("POST");
+    },
+  );
+
+  it("keeps a missing video engine distinct from a lost daemon response", async () => {
+    const f = await createLocalMediaFixture(() =>
+      Response.json(
+        { error: { code: "provider_unavailable" } },
+        { status: 503 },
+      ),
+    );
+    const rejected = await f.run(submit);
+    expect(rejected.error.error).toMatchObject({
+      code: "provider_unavailable",
+      details: { dispatched: false },
+    });
+    expect(f.fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  const artifact = "/api/agent/v1/computer/local-media/artifacts/lmart_vid_1";
+  const completed = {
+    request_id: job,
+    model,
+    modality: "video",
+    status: "completed",
+    artifact_path: artifact,
+  };
+  for (const mode of ["sync", "poll"]) {
+    it.each(["timeout", "disconnect", 408, 500, 502, 503, 504] as const)(
+      `resumes a completed ${mode} video after an artifact %s without submitting again`,
+      async (failure) => {
+        let downloads = 0;
+        const f = await createLocalMediaFixture((url, init) => {
+          if (url.endsWith(artifact)) {
+            expect(init?.method).toBe("GET");
+            downloads++;
+            if (downloads > 1)
+              return new Response("video", {
+                headers: { "content-type": "video/mp4" },
+              });
+            if (failure === "timeout")
+              throw new DOMException("test", "TimeoutError");
+            if (failure === "disconnect") throw new TypeError("disconnected");
+            return new Response(null, { status: failure });
+          }
+          expect(init?.method).toBe("POST");
+          if (mode === "poll" && url.endsWith("/videos/generations"))
+            return Response.json({ request_id: job, model, status: "queued" });
+          return Response.json(completed);
+        });
+        if (mode === "poll")
+          expect((await f.run(submit)).result.requestId).toBe(job);
+        const output = ["--output", "snow.mp4"];
+        const failed = await f.run([
+          ...(mode === "sync" ? submit : poll),
+          ...output,
+        ]);
+        expect(failed.error.error).toMatchObject({
+          code: "connection_failed",
+          retryable: true,
+          message: expect.stringMatching(/completed.*download failed/u),
+          details: {
+            request_id: job,
+            next_command:
+              resume + ` --output '${path.join(f.cwd, "snow.mp4")}'`,
+          },
+        });
+        expect((await f.run([...poll, ...output])).result.status).toBe(
+          "completed",
+        );
+        expect(await readFile(path.join(f.cwd, "snow.mp4"), "utf8")).toBe(
+          "video",
+        );
+        expect(downloads).toBe(2);
+        expect(
+          f.seenUrls.filter((url) => url.endsWith("/videos/generations")),
+        ).toHaveLength(1);
+      },
+    );
+  }
+
+  it.each(["it's.mp4", "back\\slash.mp4"])(
+    "drops an unsafe output from the resume command for %s",
+    async (output) => {
+      const f = await createLocalMediaFixture((url) =>
+        url.endsWith(artifact)
+          ? new Response(null, { status: 503 })
+          : Response.json(completed),
+      );
+      const failed = await f.run([...submit, "--output", output]);
+      expect(failed.error.error.details).toMatchObject({
+        request_id: job,
+        next_command: resume,
+      });
+      expect(failed.rawStderr).not.toContain("--output");
+    },
+  );
+
+  it("keeps a local --output conflict intact after the artifact arrives", async () => {
+    const f = await createLocalMediaFixture(async (url) => {
+      if (!url.endsWith(artifact)) return Response.json(completed);
+      await writeFile(path.join(f.cwd, "taken.mp4"), "original");
+      return new Response("video");
+    });
+    const failed = await f.run([...submit, "--output", "taken.mp4"]);
+    expect(failed.error.error.code).toBe("invalid_input");
+    expect(failed.rawStderr).toContain("already exists");
+    expect(failed.rawStderr).not.toContain("--job");
+    expect(await readFile(path.join(f.cwd, "taken.mp4"), "utf8")).toBe(
+      "original",
+    );
+  });
 
   it("uses the current account for each poll and does not turn a denial into a pending job", async () => {
     const f = await createLocalMediaFixture((url, init) => {

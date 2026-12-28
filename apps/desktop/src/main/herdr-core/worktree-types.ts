@@ -165,6 +165,7 @@ export interface HerdrCoreWorktreePort {
     relPath: string,
     maxBytes?: number,
     range?: WorktreeLineRange,
+    signal?: AbortSignal,
   ):
     | WorktreeServiceResult<WorktreeFileResponse>
     | Promise<WorktreeServiceResult<WorktreeFileResponse>>;

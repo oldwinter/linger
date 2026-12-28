@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -254,5 +255,85 @@ func TestDiscoveryLateResultAndCancellation(t *testing.T) {
 	d.finish(key, stale, nil)
 	if d.begin(key) != nil {
 		t.Fatal("stale successful search cleared the cooldown")
+	}
+}
+
+func TestDiscoveryCapacityEvictsOnlyIdleScopes(t *testing.T) {
+	now := time.Unix(100, 0)
+	d := discoveryBackoff{clock: func() time.Time { return now }, states: make(map[discoveryScope]*discoveryState)}
+	for i := 0; i < maxDiscoveryScopes-2; i++ {
+		d.states[discoveryScope{connection: strconv.Itoa(i)}] = &discoveryState{timeouts: discoveryTimeoutThreshold, retryAt: now.Add(discoveryCooldown)}
+	}
+	probeKey := discoveryScope{connection: "probe"}
+	d.states[probeKey] = &discoveryState{timeouts: discoveryTimeoutThreshold, retryAt: now}
+	probe := d.begin(probeKey)
+	idle := discoveryScope{connection: "idle"}
+	d.finish(idle, d.begin(idle), context.DeadlineExceeded)
+	if probe == nil || len(d.states) != 4096 {
+		t.Fatal("expected a full backoff table with an active probe")
+	}
+	fresh := discoveryScope{connection: "new"}
+	attempt := d.begin(fresh)
+	if attempt == nil || d.states[fresh] != attempt || d.states[idle] != nil || len(d.states) != maxDiscoveryScopes {
+		t.Fatal("the new search must replace the only idle entry")
+	}
+	if d.states[probeKey] != probe || d.begin(probeKey) != nil {
+		t.Fatal("capacity eviction lost the in-flight probe")
+	}
+	for i := 0; i < maxDiscoveryScopes-2; i++ {
+		if d.begin(discoveryScope{connection: strconv.Itoa(i)}) != nil {
+			t.Fatalf("lost active cooldown for connection %d", i)
+		}
+	}
+}
+
+func TestDiscoveryCanceledProbeReleasesSlot(t *testing.T) {
+	key := discoveryScope{connection: "probe"}
+	now := time.Unix(100, 0)
+	d := discoveryBackoff{clock: func() time.Time { return now }}
+	for range discoveryTimeoutThreshold {
+		d.finish(key, d.begin(key), context.DeadlineExceeded)
+	}
+	now = now.Add(discoveryCooldown)
+	probe := d.begin(key)
+	if probe == nil || d.begin(key) != nil {
+		t.Fatal("expected exactly one probe")
+	}
+	d.finish(key, probe, context.Canceled)
+	retry := d.begin(key)
+	if retry == nil || d.begin(key) != nil {
+		t.Fatal("cancellation must free the slot without resetting the cooldown")
+	}
+	d.finish(key, retry, nil)
+	if d.states[key] != nil {
+		t.Fatal("successful replacement probe did not recover")
+	}
+}
+
+func TestDiscoveryStaleTimeoutAfterRecovery(t *testing.T) {
+	key := discoveryScope{connection: "late"}
+	now := time.Unix(100, 0)
+	d := discoveryBackoff{clock: func() time.Time { return now }}
+	late := d.begin(key)
+	for range discoveryTimeoutThreshold {
+		d.finish(key, d.begin(key), context.DeadlineExceeded)
+	}
+	now = now.Add(discoveryCooldown)
+	probe := d.begin(key)
+	if probe == nil {
+		t.Fatal("expected a recovery probe")
+	}
+	d.finish(key, probe, nil)
+	for range discoveryTimeoutThreshold - 1 {
+		d.finish(key, d.begin(key), context.DeadlineExceeded)
+	}
+	d.finish(key, late, context.DeadlineExceeded)
+	next := d.begin(key)
+	if next == nil || next.timeouts != discoveryTimeoutThreshold-1 || next.inFlight != 1 {
+		t.Fatalf("stale timeout changed the recovered epoch: %+v", next)
+	}
+	d.finish(key, next, context.DeadlineExceeded)
+	if d.begin(key) != nil {
+		t.Fatal("three current timeouts must still trip cooldown")
 	}
 }

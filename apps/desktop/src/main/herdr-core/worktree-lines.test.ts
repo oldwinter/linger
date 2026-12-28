@@ -1,5 +1,8 @@
+import { execFileSync } from "node:child_process";
 import {
   closeSync,
+  fstatSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -10,9 +13,33 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { HerdrCoreLocalBridge } from "./local-bridge.js";
 import { HerdrCoreWorktreeService } from "./worktree-service.js";
+
+// Preserve fs.read's custom promisify symbols while forcing real short reads.
+const io = vi.hoisted(() => ({
+  onRead: undefined as ((fd: number) => void) | undefined,
+  limit: undefined as number | undefined,
+  onClose: undefined as ((fd: number) => void) | undefined,
+}));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...fs,
+    read: new Proxy(fs.read, {
+      apply(target, receiver, args) {
+        io.onRead?.(args[0]);
+        if (io.limit) args[3] = Math.min(args[3], io.limit);
+        return Reflect.apply(target, receiver, args);
+      },
+    }),
+    closeSync(fd: number) {
+      fs.closeSync(fd);
+      io.onClose?.(fd);
+    },
+  };
+});
 
 async function withWorkspace(
   test: (root: string, service: HerdrCoreWorktreeService) => Promise<void>,
@@ -39,6 +66,7 @@ describe("local worktree line ranges", () => {
     ["a\r\n\r\nb\r\nc", 2, 2, "\r\nb\r\n", 2, true],
     ["a\n\nb", 2, 5, "\nb", 2, false],
     ["\n\n", 1, 1, "\n", 1, true],
+    ["x".repeat(65535) + "\r\nlast", 1, 1, "x".repeat(65535) + "\r\n", 1, true],
     ["x".repeat(65535) + "\n", 1, 1, "x".repeat(65535) + "\n", 1, false],
     ["x".repeat(65535) + "\ny", 1, 1, "x".repeat(65535) + "\n", 1, true],
   ] as const)(
@@ -101,11 +129,188 @@ describe("local worktree line ranges", () => {
     });
   });
 
+  it("accepts decimal ranges with either default and reports oversized lines over HTTP", async () => {
+    await withWorkspace(async (root, service) => {
+      writeFileSync(path.join(root, "file"), "first\n" + "line\n".repeat(201));
+      const bridge = new HerdrCoreLocalBridge({ worktreeService: service });
+      const port = await bridge.start();
+      try {
+        const request = (query: string) =>
+          fetch(
+            `http://127.0.0.1:${port}/herdr-core/worktrees/file?path=${encodeURIComponent(root)}&rel_path=file&${query}`,
+            { headers: { authorization: `Bearer ${bridge.token()}` } },
+          );
+        expect(await (await request("start_line=2")).json()).toMatchObject({
+          startLine: 2,
+          endLine: 201,
+          returnedLines: 200,
+          hasMore: true,
+        });
+        expect(await (await request("line_count=1")).json()).toMatchObject({
+          startLine: 1,
+          endLine: 1,
+          content: "first\n",
+          hasMore: true,
+        });
+        for (const key of ["start_line", "line_count"]) {
+          for (const value of [
+            "0x10",
+            "1e2",
+            "%2B1",
+            "01",
+            "1234567890123456",
+            "",
+          ]) {
+            const invalid = await request(`${key}=${value}`);
+            expect(invalid.status).toBe(400);
+            expect(await invalid.json()).toMatchObject({
+              error: { code: "INVALID_RANGE" },
+            });
+          }
+        }
+        writeFileSync(path.join(root, "file"), "x".repeat(300000));
+        const oversized = await request("line_count=1");
+        expect(oversized.status).toBe(413);
+        expect(await oversized.json()).toMatchObject({
+          error: { code: "RANGE_TOO_LARGE" },
+        });
+      } finally {
+        await bridge.stop();
+      }
+    });
+  });
+
+  it("cancels a pending bridge read when the client disconnects", async () => {
+    await withWorkspace(async (root, service) => {
+      let signal: AbortSignal | undefined;
+      vi.spyOn(service, "inspectFile").mockImplementationOnce(
+        (_root, _path, _max, _range, readSignal) => {
+          signal = readSignal;
+          return new Promise((resolve) =>
+            readSignal?.addEventListener(
+              "abort",
+              () =>
+                resolve({
+                  ok: false,
+                  status: 408,
+                  code: "READ_ABORTED",
+                  message: "Canceled",
+                }),
+              { once: true },
+            ),
+          );
+        },
+      );
+      const bridge = new HerdrCoreLocalBridge({ worktreeService: service });
+      const port = await bridge.start();
+      const client = new AbortController();
+      try {
+        const request = fetch(
+          `http://127.0.0.1:${port}/herdr-core/worktrees/file?path=${encodeURIComponent(root)}&rel_path=file&line_count=1`,
+          {
+            headers: { authorization: `Bearer ${bridge.token()}` },
+            signal: client.signal,
+          },
+        );
+        await vi.waitFor(() => expect(signal?.aborted).toBe(false));
+        client.abort();
+        await expect(request).rejects.toMatchObject({ name: "AbortError" });
+        await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+      } finally {
+        await bridge.stop();
+      }
+    });
+  });
+
+  it("stops after the pending read and closes the descriptor even if close reports an error", async () => {
+    await withWorkspace(async (root, service) => {
+      writeFileSync(path.join(root, "file"), "x".repeat(262144));
+      const controller = new AbortController();
+      const read = () =>
+        service.inspectFile(
+          root,
+          "file",
+          undefined,
+          { startLine: 2, lineCount: 1 },
+          controller.signal,
+        );
+      const reads: number[] = [];
+      const closed: number[] = [];
+      io.onRead = (fd) => reads.push(fd);
+      io.onClose = (fd) => {
+        closed.push(fd);
+        throw new Error("close error");
+      };
+      try {
+        const pending = read();
+        controller.abort();
+        expect(await pending).toMatchObject({
+          ok: false,
+          code: "READ_ABORTED",
+        });
+        expect(await read()).toMatchObject({ ok: false, code: "READ_ABORTED" });
+        expect(reads).toHaveLength(1);
+        expect(closed).toEqual(reads);
+        expect(() => fstatSync(reads[0]!)).toThrow(/EBADF/u);
+      } finally {
+        io.onRead = undefined;
+        io.onClose = undefined;
+      }
+    });
+  });
+
+  it.each([
+    ["a\nb\0c", 3],
+    ["ab\n\0c", 1],
+  ] as const)(
+    "discards previously counted lines on a binary second read (case %#)",
+    async (bytes, lineCount) => {
+      await withWorkspace(async (root, service) => {
+        writeFileSync(path.join(root, "file"), bytes);
+        io.limit = 3;
+        try {
+          expect(
+            await service.inspectFile(root, "file", undefined, {
+              startLine: 1,
+              lineCount,
+            }),
+          ).toMatchObject({
+            ok: true,
+            data: {
+              is_binary: true,
+              content: "",
+              returnedLines: 0,
+              line_count: 0,
+              endLine: 0,
+              hasMore: false,
+            },
+          });
+        } finally {
+          io.limit = undefined;
+        }
+      });
+    },
+  );
+
   it("rejects sensitive files, escaping links and invalid or oversized slices", async () => {
     await withWorkspace(async (root, service) => {
       const range = { startLine: 1, lineCount: 1 };
       const read = (file: string) =>
         service.inspectFile(root, file, undefined, range);
+      mkdirSync(path.join(root, "folder"));
+      expect(await read("folder")).toMatchObject({
+        ok: false,
+        status: 400,
+        code: "NOT_A_FILE",
+      });
+      if (process.platform !== "win32") {
+        execFileSync("mkfifo", [path.join(root, "fifo")]);
+        expect(await read("fifo")).toMatchObject({
+          ok: false,
+          status: 400,
+          code: "NOT_A_FILE",
+        });
+      }
       writeFileSync(path.join(root, ".env"), "private");
       expect(await read(".env")).toMatchObject({ ok: false, status: 403 });
       if (process.platform !== "win32") {
@@ -132,7 +337,7 @@ describe("local worktree line ranges", () => {
         { startLine: 1.5, lineCount: 2 },
       ]) {
         expect(
-          await service.inspectFile(root, "file", undefined, invalid),
+          await service.inspectFile(root, "missing", undefined, invalid),
         ).toMatchObject({ ok: false, status: 400 });
       }
       writeFileSync(path.join(root, "file"), "\0\ntext");
@@ -173,12 +378,10 @@ describe("local worktree line ranges", () => {
         const before = process.memoryUsage();
         let peakRSS = before.rss;
         let peakHeap = before.heapUsed;
-        let samples = 0;
         const sample = () => {
           const { rss, heapUsed } = process.memoryUsage();
           peakRSS = Math.max(peakRSS, rss);
           peakHeap = Math.max(peakHeap, heapUsed);
-          samples++;
         };
         const timer = setInterval(sample, 1);
         try {
@@ -205,17 +408,6 @@ describe("local worktree line ranges", () => {
         }
         const rssDelta = peakRSS - before.rss;
         const heapDelta = peakHeap - before.heapUsed;
-        process.stdout.write(
-          JSON.stringify({
-            mib,
-            startLine,
-            samples,
-            peakRSS,
-            rssDelta,
-            peakHeap,
-            heapDelta,
-          }) + "\n",
-        );
         expect(rssDelta).toBeLessThan(32 * 1024 * 1024);
         expect(heapDelta).toBeLessThan(16 * 1024 * 1024);
       });

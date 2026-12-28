@@ -3062,28 +3062,57 @@ export class HerdrCoreLocalBridge {
         : undefined;
       const start = query.get("start_line");
       const count = query.get("line_count");
-      const result = await worktreeService.inspectFile(
-        targetPath.path,
-        relPath,
-        maxBytes,
-        start === null && count === null
-          ? undefined
-          : {
-              startLine: Number(start ?? 1),
-              lineCount: Number(count ?? 200),
-            },
-      );
-      if (!result.ok) {
+      const decimal = /^[1-9]\d{0,14}$/u;
+      if (
+        (start !== null && !decimal.test(start)) ||
+        (count !== null && !decimal.test(count))
+      ) {
         writeError(
           res,
-          result.status,
-          result.code,
-          result.message,
+          400,
+          "INVALID_RANGE",
+          "Expected positive decimal line numbers.",
           extraHeaders,
         );
         return;
       }
-      writeJson(res, 200, result.data, extraHeaders);
+      const range =
+        start === null && count === null
+          ? undefined
+          : { startLine: Number(start ?? 1), lineCount: Number(count ?? 200) };
+      const controller = new AbortController();
+      const onClose = () => {
+        if (!res.writableFinished) controller.abort();
+      };
+      res.once("close", onClose);
+      // Node's server.requestTimeout covers the incoming request, not the file scan.
+      const timer = range
+        ? setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS)
+        : undefined;
+      try {
+        if (res.destroyed) return;
+        const result = await worktreeService.inspectFile(
+          targetPath.path,
+          relPath,
+          maxBytes,
+          range,
+          controller.signal,
+        );
+        if (!result.ok) {
+          writeError(
+            res,
+            result.status,
+            result.code,
+            result.message,
+            extraHeaders,
+          );
+          return;
+        }
+        writeJson(res, 200, result.data, extraHeaders);
+      } finally {
+        clearTimeout(timer);
+        res.off("close", onClose);
+      }
       return;
     }
 

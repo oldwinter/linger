@@ -749,6 +749,12 @@ function formatAppLaunchFailureDetail(error: unknown): string {
 }
 
 const readChunk = promisify(read);
+const readAborted = {
+  ok: false,
+  status: 408,
+  code: "READ_ABORTED",
+  message: "The file read was canceled or timed out.",
+} as const;
 
 // Own the already verified descriptor. Scan for LF in bytes (never part of
 // a UTF-8 continuation), then decode the complete requested slice exactly once.
@@ -760,6 +766,7 @@ async function readLineRange(
   >,
   maxBytes: number,
   { startLine, lineCount }: WorktreeLineRange,
+  signal?: AbortSignal,
 ): Promise<WorktreeServiceResult<WorktreeFileResponse>> {
   try {
     const chunk = Buffer.allocUnsafe(64 * 1024);
@@ -771,8 +778,10 @@ async function readLineRange(
     let hasMore = false;
     let binary = false;
     while (position < file.size_bytes) {
+      if (signal?.aborted) return readAborted;
       const size = Math.min(chunk.length, file.size_bytes - position);
       const { bytesRead } = await readChunk(fd, chunk, 0, size, position);
+      if (signal?.aborted) return readAborted;
       if (!bytesRead) break;
       const bytes = chunk.subarray(0, bytesRead);
       if (
@@ -814,13 +823,19 @@ async function readLineRange(
       }
       length += bytes.copy(slice, length, offset, end);
       if (returnedLines === lineCount) {
-        hasMore =
-          end < bytesRead ||
-          (await readChunk(fd, chunk, 0, 1, position)).bytesRead > 0;
+        hasMore = end < bytesRead;
+        if (!hasMore) {
+          hasMore = (await readChunk(fd, chunk, 0, 1, position)).bytesRead > 0;
+          if (signal?.aborted) return readAborted;
+          binary = hasMore && position < BINARY_SNIFF_BYTES && chunk[0] === 0;
+        }
         break;
       }
     }
-    if (length && slice[length - 1] !== 10) returnedLines++;
+    if (binary) {
+      returnedLines = 0;
+      hasMore = false;
+    } else if (length && slice[length - 1] !== 10) returnedLines++;
     return {
       ok: true,
       data: {
@@ -844,7 +859,11 @@ async function readLineRange(
       message: "Unable to read workspace file.",
     };
   } finally {
-    closeSync(fd);
+    try {
+      closeSync(fd);
+    } catch {
+      // A close failure must not replace the read result.
+    }
   }
 }
 
@@ -1820,7 +1839,8 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     targetPath: string,
     relPath: string | null | undefined,
     requestedMaxBytes: number | undefined,
-    range: WorktreeLineRange,
+    range: WorktreeLineRange | undefined,
+    signal?: AbortSignal,
   ):
     | WorktreeServiceResult<WorktreeFileResponse>
     | Promise<WorktreeServiceResult<WorktreeFileResponse>>;
@@ -1829,9 +1849,27 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     relPath: string | null | undefined,
     requestedMaxBytes?: number,
     range?: WorktreeLineRange,
+    signal?: AbortSignal,
   ):
     | WorktreeServiceResult<WorktreeFileResponse>
     | Promise<WorktreeServiceResult<WorktreeFileResponse>> {
+    if (
+      range &&
+      (!Number.isSafeInteger(range.startLine) ||
+        range.startLine < 1 ||
+        !Number.isSafeInteger(range.lineCount) ||
+        range.lineCount < 1 ||
+        range.lineCount > 10_000)
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_RANGE",
+        message:
+          "Expected a positive start_line and line_count from 1 to 10000.",
+      };
+    }
+    if (signal?.aborted) return readAborted;
     const validated = this.#validateInspectableRoot(targetPath);
     if (!validated.ok) return validated;
 
@@ -1906,21 +1944,6 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       }
       fileSize = st.size;
       if (range) {
-        if (
-          !Number.isSafeInteger(range.startLine) ||
-          range.startLine < 1 ||
-          !Number.isSafeInteger(range.lineCount) ||
-          range.lineCount < 1 ||
-          range.lineCount > 10_000
-        ) {
-          return {
-            ok: false,
-            status: 400,
-            code: "INVALID_RANGE",
-            message:
-              "Expected a positive start_line and line_count from 1 to 10000.",
-          };
-        }
         const result = readLineRange(
           fd,
           {
@@ -1931,6 +1954,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
           },
           maxBytes,
           range,
+          signal,
         );
         fd = undefined;
         return result;
