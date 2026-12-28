@@ -11,11 +11,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Readable } from "node:stream";
 
-import type {
-  GlobalDictationAudioCapture,
-  GlobalDictationAudioCaptureSession,
-} from "./controller.js";
-
 const SAMPLE_RATE = 16_000;
 const CHANNELS = 1;
 const BITS_PER_SAMPLE = 16;
@@ -33,6 +28,22 @@ export const DEFAULT_CAPTURE_STDERR_CLOSE_GRACE_MS = 100;
 export const DEFAULT_CAPTURE_STARTUP_PROBE_MS = 350;
 export const DEFAULT_WINDOWS_PROBE_TIMEOUT_MS = 3_000;
 export const DEFAULT_WINDOWS_TASKKILL_TIMEOUT_MS = 1_500;
+
+export interface GlobalDictationAudioCaptureSession {
+  stop(): Promise<Buffer | null>;
+  cancel(): void | Promise<void>;
+  /** Optional bounded promise resolving once the recorder process has exited. */
+  waitForExit?(): Promise<void>;
+}
+
+export interface GlobalDictationAudioCapture {
+  start(options: {
+    readonly onPartialAudio?: (wavChunk: Buffer, elapsedMs: number) => void;
+    readonly shouldSamplePartial?: () => boolean;
+    readonly onError?: (error: Error) => void;
+    readonly signal: AbortSignal;
+  }): Promise<GlobalDictationAudioCaptureSession>;
+}
 
 export class AudioCaptureAbortedError extends Error {
   constructor(message = "Audio capture was aborted before starting.") {

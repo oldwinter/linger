@@ -30,7 +30,11 @@ import {
   GlobalDictationAsrError,
   type GlobalDictationAsrClient,
 } from "./asr-client.js";
-import { AudioCaptureError } from "./audio-capture.js";
+import {
+  AudioCaptureError,
+  type GlobalDictationAudioCapture,
+  type GlobalDictationAudioCaptureSession,
+} from "./audio-capture.js";
 import type {
   GlobalDictationCapsulePayload,
   GlobalDictationCapsuleView,
@@ -52,21 +56,7 @@ import {
 
 const ELAPSED_TICK_MS = 1_000;
 
-export interface GlobalDictationAudioCaptureSession {
-  stop(): Promise<Buffer | null>;
-  cancel(): void | Promise<void>;
-  /** Optional bounded promise resolving once the recorder process has exited. */
-  waitForExit?(): Promise<void>;
-}
-
-export interface GlobalDictationAudioCapture {
-  start(options: {
-    readonly onPartialAudio?: (wavChunk: Buffer, elapsedMs: number) => void;
-    readonly shouldSamplePartial?: () => boolean;
-    readonly onError?: (error: Error) => void;
-    readonly signal: AbortSignal;
-  }): Promise<GlobalDictationAudioCaptureSession>;
-}
+export type { GlobalDictationAudioCapture, GlobalDictationAudioCaptureSession };
 
 export interface GlobalDictationMeetingRecordingMonitor {
   isMeetingRecordingActive(): boolean;
