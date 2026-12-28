@@ -330,7 +330,7 @@ func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 		chunk := bytes.Repeat([]byte("a"), 4096)
 		filled := 0
 		chunkFull := false
-		for i := 0; i < (mcpStdinPipeBufferSize*8)/len(chunk); i++ {
+		for i := 0; i < (mcpStdinPipeBufferSize*32)/len(chunk); i++ {
 			if err := stdinW.SetWriteDeadline(time.Now().Add(fillDeadline)); err != nil {
 				t.Fatalf("SetWriteDeadline(fill): %v", err)
 			}
@@ -433,6 +433,127 @@ func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 		}
 		if !bytes.Equal(gotAfter, after) {
 			t.Fatalf("post-reset read %q, want %q", gotAfter, after)
+		}
+	})
+
+	t.Run("close_interrupts_in_flight_write_and_is_idempotent", func(t *testing.T) {
+		t.Parallel()
+		stdinW, stdinR, err := newInterruptibleWindowsStdinPipe()
+		if err != nil {
+			t.Fatalf("newInterruptibleWindowsStdinPipe: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = stdinW.Close()
+			_ = stdinR.Close()
+		})
+
+		bigPayload := bytes.Repeat([]byte("c"), mcpStdinPipeBufferSize*4)
+		type writeOutcome struct {
+			n   int
+			err error
+		}
+		writeDone := make(chan writeOutcome, 1)
+		go func() {
+			wn, werr := stdinW.Write(bigPayload)
+			writeDone <- writeOutcome{n: wn, err: werr}
+		}()
+
+		var one [1]byte
+		readOneDone := make(chan error, 1)
+		go func() {
+			_, rerr := io.ReadFull(stdinR, one[:])
+			readOneDone <- rerr
+		}()
+		select {
+		case rerr := <-readOneDone:
+			if rerr != nil {
+				t.Fatalf("read 1 byte before Close: %v", rerr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("oversized write did not deliver first byte before Close")
+		}
+		waitPeekNamedPipeAvail(t, stdinR, 1, 2*time.Second)
+
+		if err := stdinW.Close(); err != nil {
+			t.Fatalf("first Close() = %v, want nil", err)
+		}
+		select {
+		case res := <-writeDone:
+			if !errors.Is(res.err, os.ErrClosed) {
+				t.Fatalf("Write interrupted by Close() = (%d, %v), want os.ErrClosed", res.n, res.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("in-flight Windows overlapped pipe write did not unblock on Close()")
+		}
+
+		if err := stdinW.Close(); err != nil {
+			t.Fatalf("second Close() = %v, want nil", err)
+		}
+		if err := stdinW.SetWriteDeadline(time.Time{}); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("SetWriteDeadline after Close = %v, want os.ErrClosed", err)
+		}
+		if n, err := stdinW.Write([]byte("after-close\n")); n != 0 || !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("Write after Close = (%d, %v), want (0, os.ErrClosed)", n, err)
+		}
+	})
+
+	t.Run("shortening_active_deadline_wakes_blocked_write_immediately", func(t *testing.T) {
+		t.Parallel()
+		stdinW, stdinR, err := newInterruptibleWindowsStdinPipe()
+		if err != nil {
+			t.Fatalf("newInterruptibleWindowsStdinPipe: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = stdinW.Close()
+			_ = stdinR.Close()
+		})
+
+		// Set a long future deadline so Write blocks in WaitForMultipleObjects,
+		// then verify SetWriteDeadline(past) wakes it immediately via wakeEvent.
+		if err := stdinW.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
+			t.Fatalf("SetWriteDeadline(30s) = %v, want nil", err)
+		}
+		bigPayload := bytes.Repeat([]byte("d"), mcpStdinPipeBufferSize*4)
+		type writeOutcome struct {
+			n   int
+			err error
+		}
+		writeDone := make(chan writeOutcome, 1)
+		go func() {
+			wn, werr := stdinW.Write(bigPayload)
+			writeDone <- writeOutcome{n: wn, err: werr}
+		}()
+
+		var one [1]byte
+		readOneDone := make(chan error, 1)
+		go func() {
+			_, rerr := io.ReadFull(stdinR, one[:])
+			readOneDone <- rerr
+		}()
+		select {
+		case rerr := <-readOneDone:
+			if rerr != nil {
+				t.Fatalf("read 1 byte under 30s deadline: %v", rerr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("oversized write did not deliver first byte under 30s deadline")
+		}
+		waitPeekNamedPipeAvail(t, stdinR, 1, 2*time.Second)
+
+		interruptAt := time.Now()
+		if err := stdinW.SetWriteDeadline(time.Unix(1, 0)); err != nil {
+			t.Fatalf("SetWriteDeadline(past) = %v, want nil", err)
+		}
+		select {
+		case res := <-writeDone:
+			if !errors.Is(res.err, os.ErrDeadlineExceeded) {
+				t.Fatalf("shortened-deadline Write = (%d, %v), want os.ErrDeadlineExceeded", res.n, res.err)
+			}
+			if elapsed := time.Since(interruptAt); elapsed >= 2*time.Second {
+				t.Fatalf("shortened deadline took %v to wake blocked write, want immediate wake", elapsed)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("shortening active deadline did not wake blocked Windows pipe write")
 		}
 	})
 }
