@@ -1326,6 +1326,14 @@ def _dsstore_python():
 _WHOLE_DISK_DEV_RE = re.compile(r"^/dev/disk\d+$")
 _PARTITION_DISK_DEV_RE = re.compile(r"^(/dev/disk\d+)s\d+(?:s\d+)*$")
 
+_DMG_STATUS_ATTACHED = "attached"
+_DMG_STATUS_NOT_ATTACHED = "not_attached"
+_DMG_STATUS_UNKNOWN = "unknown"
+
+
+class _UnconfirmedDmgDetachError(RuntimeError):
+    """Raised when a mounted DMG could not be confirmed detached."""
+
 
 def _decode_process_output(data):
     if not data:
@@ -1340,9 +1348,10 @@ def _parse_plist_output(raw_output, label):
     if not raw_output:
         return None
     raw = raw_output.encode("utf-8") if isinstance(raw_output, str) else bytes(raw_output)
-    xml_start = raw.find(b"<?xml")
-    if xml_start > 0:
-        raw = raw[xml_start:]
+    if not raw.startswith(b"bplist00"):
+        xml_start = raw.find(b"<?xml")
+        if xml_start > 0:
+            raw = raw[xml_start:]
     try:
         return plistlib.loads(raw)
     except (
@@ -1359,8 +1368,21 @@ def _parse_plist_output(raw_output, label):
         return None
 
 
+def _normalize_disk_device(dev_entry):
+    """Returns a validated whole-disk /dev/diskN device entry, or None."""
+    if not isinstance(dev_entry, str):
+        return None
+    cleaned = dev_entry.strip()
+    if _WHOLE_DISK_DEV_RE.match(cleaned):
+        return cleaned
+    match = _PARTITION_DISK_DEV_RE.match(cleaned)
+    if match:
+        return match.group(1)
+    return None
+
+
 def _select_whole_disk_dev_entry(entities):
-    """Selects the backing whole-disk /dev/diskN device entry from hdiutil system-entities."""
+    """Selects a validated backing whole-disk /dev/diskN device entry from hdiutil system-entities."""
     if not isinstance(entities, list):
         return None
     parsed = []
@@ -1387,10 +1409,10 @@ def _select_whole_disk_dev_entry(entities):
         if _WHOLE_DISK_DEV_RE.match(dev_entry):
             return dev_entry
     for dev_entry, _ in parsed:
-        match = _PARTITION_DISK_DEV_RE.match(dev_entry)
-        if match:
-            return match.group(1)
-    return parsed[0][0] if parsed else None
+        normalized = _normalize_disk_device(dev_entry)
+        if normalized:
+            return normalized
+    return None
 
 
 def _parse_attached_dmg_device(plist_output):
@@ -1404,10 +1426,12 @@ def _parse_attached_dmg_device(plist_output):
 def _query_attached_dmg(image_path):
     """Queries `hdiutil info -plist` for an attached disk image matching image_path.
 
-    Returns:
-        (True, dev_entry_or_none) if image_path is still attached,
-        (False, None) if hdiutil info succeeded and image_path is not attached,
-        (None, None) if hdiutil info failed or returned an unparseable payload.
+    Returns a strictly 3-state tuple `(status, dev_entry, detail)`:
+        ("attached", "/dev/diskN" or None, detail) if image_path matches an attached entry,
+        ("not_attached", None, "") ONLY when hdiutil info exits 0, parses as a dict with
+            a list `images`, every entry is a dict with a non-empty string `image-path`,
+            and none match canonical `os.path.realpath(image_path)`,
+        ("unknown", None, reason) otherwise (fail-closed).
     """
     result = subprocess.run(
         ["hdiutil", "info", "-plist"],
@@ -1416,33 +1440,54 @@ def _query_attached_dmg(image_path):
         check=False,
     )
     if result.returncode != 0:
-        stderr_text = _decode_process_output(result.stderr)
-        print(
-            f"warning: hdiutil info -plist failed (exit {result.returncode}): {stderr_text}",
-            file=sys.stderr,
-            flush=True,
-        )
-        return (None, None)
+        detail = _format_detach_diagnostic(result)
+        reason = f"hdiutil info -plist failed (exit {result.returncode}): {detail}"
+        print(f"warning: {reason}", file=sys.stderr, flush=True)
+        return (_DMG_STATUS_UNKNOWN, None, reason)
     payload = _parse_plist_output(result.stdout, "hdiutil info -plist")
     if not isinstance(payload, dict):
-        return (None, None)
+        return (
+            _DMG_STATUS_UNKNOWN,
+            None,
+            "hdiutil info -plist returned unparseable or non-dict plist",
+        )
     images = payload.get("images")
     if not isinstance(images, list):
-        return (None, None)
+        reason = "hdiutil info -plist payload is missing list 'images'"
+        print(f"warning: {reason}", file=sys.stderr, flush=True)
+        return (_DMG_STATUS_UNKNOWN, None, reason)
+
     target_real = os.path.realpath(image_path)
-    target_abs = os.path.abspath(image_path)
-    for image in images:
+    matched_without_dev = False
+    incomplete_reason = ""
+    for index, image in enumerate(images):
         if not isinstance(image, dict):
+            if not incomplete_reason:
+                incomplete_reason = f"hdiutil info -plist images[{index}] is not a dict"
             continue
         candidate = image.get("image-path")
-        if not isinstance(candidate, str) or not candidate:
+        if not isinstance(candidate, str) or not candidate.strip():
+            if not incomplete_reason:
+                incomplete_reason = (
+                    f"hdiutil info -plist images[{index}] is missing a valid image-path"
+                )
             continue
-        if (
-            os.path.realpath(candidate) == target_real
-            or os.path.abspath(candidate) == target_abs
-        ):
-            return (True, _select_whole_disk_dev_entry(image.get("system-entities")))
-    return (False, None)
+        if os.path.realpath(candidate.strip()) == target_real:
+            dev_entry = _select_whole_disk_dev_entry(image.get("system-entities"))
+            if dev_entry:
+                return (_DMG_STATUS_ATTACHED, dev_entry, "")
+            matched_without_dev = True
+
+    if matched_without_dev:
+        return (
+            _DMG_STATUS_ATTACHED,
+            None,
+            f"attached image {image_path} has no validated /dev/diskN system-entity",
+        )
+    if incomplete_reason:
+        print(f"warning: {incomplete_reason}", file=sys.stderr, flush=True)
+        return (_DMG_STATUS_UNKNOWN, None, incomplete_reason)
+    return (_DMG_STATUS_NOT_ATTACHED, None, "")
 
 
 def _run_hdiutil_detach(target, *, force=False):
@@ -1466,95 +1511,148 @@ def _format_detach_diagnostic(result):
     return stdout_text or "(no stderr)"
 
 
-def _detach_dmg_mount(target, *, image_path=None, attempts=5):
-    """Detaches a temporary mounted DMG by device entry (preferred) or mountpoint.
+def _detach_dmg_mount(mountpoint, attempts=5, *, image_path=None, device=None):
+    """Detaches a temporary mounted DMG, retrying briefly if macOS daemons hold a handle.
 
-    Retries briefly if macOS daemons hold a handle. When `image_path` is provided,
-    queries `hdiutil info -plist` after failed attempts so already-detached images
-    return cleanly, partially unmounted images switch to their exact `/dev/diskN`
-    device entry, and `-force` verifies no backing disk image remains attached.
+    When `image_path` is provided, re-verifies the backing whole-disk `/dev/diskN`
+    entry from `hdiutil info -plist` before EVERY detach and `-force` attempt so a
+    stale device number reassigned to another disk image is never touched, and fails
+    closed unless `hdiutil info -plist` explicitly confirms `not_attached`.
     """
     total_attempts = max(1, attempts)
-    current_target = target
-    last_error = ""
 
-    for attempt in range(1, total_attempts + 1):
-        result = _run_hdiutil_detach(current_target, force=False)
-        if result.returncode == 0:
-            return
-        last_error = _format_detach_diagnostic(result)
-        print(
-            f"hdiutil detach attempt {attempt}/{total_attempts} for {current_target} "
-            f"failed (exit {result.returncode}): {last_error}",
-            file=sys.stderr,
-            flush=True,
-        )
-
-        if image_path:
-            attached, resolved_dev = _query_attached_dmg(image_path)
-            if attached is False:
-                print(
-                    f"hdiutil info confirms {image_path} is already detached",
-                    file=sys.stderr,
-                    flush=True,
-                )
+    if not image_path:
+        if device is not None:
+            target = _normalize_disk_device(device)
+            if not target:
+                raise ValueError(f"Invalid macOS disk device: {device!r}")
+        else:
+            target = _normalize_disk_device(mountpoint) or os.path.realpath(mountpoint)
+        last_error = ""
+        for attempt in range(1, total_attempts + 1):
+            result = _run_hdiutil_detach(target, force=False)
+            if result.returncode == 0:
                 return
-            if attached is True and resolved_dev:
-                current_target = resolved_dev
-
-        if attempt == total_attempts:
-            break
-        time.sleep(attempt)
-
-    force_error = ""
-    for force_pass in range(2):
-        force_result = _run_hdiutil_detach(current_target, force=True)
-        force_error = _format_detach_diagnostic(force_result)
+            last_error = _format_detach_diagnostic(result)
+            print(
+                f"hdiutil detach attempt {attempt}/{total_attempts} for {target} "
+                f"failed (exit {result.returncode}): {last_error}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if attempt < total_attempts:
+                time.sleep(attempt)
+        force_result = _run_hdiutil_detach(target, force=True)
         if force_result.returncode == 0:
-            break
+            return
+        force_error = _format_detach_diagnostic(force_result)
         print(
-            f"hdiutil detach -force for {current_target} failed "
+            f"hdiutil detach -force for {target} failed "
             f"(exit {force_result.returncode}): {force_error}",
             file=sys.stderr,
             flush=True,
         )
-        if not image_path:
-            raise RuntimeError(
-                f"Failed to detach DMG {current_target} "
-                f"(exit={force_result.returncode}): {force_error or last_error}"
-            )
-        attached, resolved_dev = _query_attached_dmg(image_path)
-        if attached is False:
+        raise _UnconfirmedDmgDetachError(
+            f"Failed to detach DMG {target} "
+            f"(exit={force_result.returncode}): {force_error or last_error}"
+        )
+
+    last_error = ""
+    for attempt in range(1, total_attempts + 1):
+        status, verified_dev, info_detail = _query_attached_dmg(image_path)
+        if status == _DMG_STATUS_NOT_ATTACHED:
+            if attempt > 1 or last_error:
+                print(
+                    f"hdiutil info confirms {image_path} is detached",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return
+        if status != _DMG_STATUS_ATTACHED or not verified_dev:
+            last_error = info_detail or f"hdiutil info returned {status}"
             print(
-                f"hdiutil info confirms {image_path} is already detached after -force",
+                f"hdiutil detach attempt {attempt}/{total_attempts} skipped for {image_path}: "
+                f"{last_error}",
                 file=sys.stderr,
                 flush=True,
             )
-            return
-        if (
-            force_pass == 0
-            and attached is True
-            and resolved_dev
-            and resolved_dev != current_target
-        ):
-            current_target = resolved_dev
+            if attempt < total_attempts:
+                time.sleep(attempt)
             continue
-        raise RuntimeError(
-            f"Failed to detach DMG {current_target} (image={image_path}, "
-            f"exit={force_result.returncode}): {force_error or last_error}"
+
+        result = _run_hdiutil_detach(verified_dev, force=False)
+        if result.returncode == 0:
+            post_status, post_dev, post_detail = _query_attached_dmg(image_path)
+            if post_status == _DMG_STATUS_NOT_ATTACHED:
+                return
+            if post_status == _DMG_STATUS_ATTACHED:
+                last_error = (
+                    f"DMG {image_path} is still attached as {post_dev or verified_dev} "
+                    f"after hdiutil detach {verified_dev} exited 0"
+                )
+            else:
+                last_error = (
+                    f"could not confirm detach of {image_path} after hdiutil detach "
+                    f"{verified_dev} exited 0: {post_detail}"
+                )
+            print(f"warning: {last_error}", file=sys.stderr, flush=True)
+        else:
+            last_error = _format_detach_diagnostic(result)
+            print(
+                f"hdiutil detach attempt {attempt}/{total_attempts} for {verified_dev} "
+                f"failed (exit {result.returncode}): {last_error}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        if attempt < total_attempts:
+            time.sleep(attempt)
+
+    # Re-verify live attachment immediately before issuing -force so a stale
+    # device entry or unknown hdiutil info state can never force-detach another disk.
+    status, verified_dev, info_detail = _query_attached_dmg(image_path)
+    if status == _DMG_STATUS_NOT_ATTACHED:
+        print(
+            f"hdiutil info confirms {image_path} is detached before -force",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+    if status != _DMG_STATUS_ATTACHED or not verified_dev:
+        raise _UnconfirmedDmgDetachError(
+            f"Refusing hdiutil detach -force for {image_path} (initial_device={device!r}, "
+            f"status={status}): {info_detail or last_error or 'no diagnostics'}"
         )
 
-    if image_path:
-        attached, remaining_dev = _query_attached_dmg(image_path)
-        if attached is True:
-            time.sleep(0.5)
-            attached, remaining_dev = _query_attached_dmg(image_path)
-        if attached is True:
-            raise RuntimeError(
-                f"DMG {image_path} is still attached as {remaining_dev or current_target} "
-                f"after hdiutil detach -force {current_target} "
-                f"(stderr: {force_error})"
-            )
+    force_result = _run_hdiutil_detach(verified_dev, force=True)
+    force_error = _format_detach_diagnostic(force_result)
+    if force_result.returncode != 0:
+        print(
+            f"hdiutil detach -force for {verified_dev} failed "
+            f"(exit {force_result.returncode}): {force_error}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    post_status, remaining_dev, post_detail = _query_attached_dmg(image_path)
+    if post_status == _DMG_STATUS_NOT_ATTACHED:
+        return
+    if post_status == _DMG_STATUS_ATTACHED and force_result.returncode == 0:
+        time.sleep(0.5)
+        post_status, remaining_dev, post_detail = _query_attached_dmg(image_path)
+        if post_status == _DMG_STATUS_NOT_ATTACHED:
+            return
+    if post_status == _DMG_STATUS_ATTACHED:
+        raise _UnconfirmedDmgDetachError(
+            f"DMG {image_path} is still attached as {remaining_dev or verified_dev} "
+            f"after hdiutil detach -force {verified_dev} "
+            f"(exit={force_result.returncode}, stderr={force_error})"
+        )
+    raise _UnconfirmedDmgDetachError(
+        f"Failed to confirm DMG {image_path} is detached after hdiutil detach -force "
+        f"{verified_dev} (exit={force_result.returncode}, stderr={force_error}): "
+        f"{post_detail or last_error}"
+    )
 
 
 def _diskutil_supports_image_create():
@@ -1630,7 +1728,10 @@ def build_dmg_ulmo(stage, workdir, output, volume_name):
         )
         size_mb = max(64, (size * 12 // 10) // (1024 * 1024) + 64)
         rw_dmg = os.path.join(os.path.realpath(workdir), "rw-layout.dmg")
-        mountpoint = os.path.realpath(tempfile.mkdtemp(prefix="linger-dmg-mnt-", dir=workdir))
+        # Create mountpoint outside workdir so main()'s workdir cleanup can never
+        # recursively delete a still-mounted volume if detach fails.
+        mountpoint = os.path.realpath(tempfile.mkdtemp(prefix="linger-dmg-mnt-"))
+        mount_confirmed_detached = True
         try:
             run(
                 "hdiutil",
@@ -1645,25 +1746,41 @@ def build_dmg_ulmo(stage, workdir, output, volume_name):
                 rw_dmg,
                 stdout=subprocess.DEVNULL,
             )
-            attach_result = run(
-                "hdiutil",
-                "attach",
-                "-nobrowse",
-                "-noverify",
-                "-readwrite",
-                "-mountpoint",
-                mountpoint,
-                "-plist",
-                rw_dmg,
-                stdout=subprocess.PIPE,
-            )
-            detach_target = mountpoint
+            mount_confirmed_detached = False
+            try:
+                attach_result = run(
+                    "hdiutil",
+                    "attach",
+                    "-nobrowse",
+                    "-noverify",
+                    "-readwrite",
+                    "-mountpoint",
+                    mountpoint,
+                    "-plist",
+                    rw_dmg,
+                    stdout=subprocess.PIPE,
+                )
+            except BaseException:
+                # hdiutil attach may have partially attached rw_dmg before failing.
+                # Best-effort detach via hdiutil info(rw_dmg) while strictly
+                # preserving the original attach exception.
+                try:
+                    _detach_dmg_mount(mountpoint, image_path=rw_dmg)
+                    mount_confirmed_detached = True
+                except Exception as detach_error:
+                    print(
+                        f"warning: failed to confirm cleanup after hdiutil attach error "
+                        f"for {rw_dmg}: {detach_error}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                raise
+
+            dev_entry = None
             try:
                 dev_entry = _parse_attached_dmg_device(
                     getattr(attach_result, "stdout", None)
                 )
-                if dev_entry:
-                    detach_target = dev_entry
                 bg_dir = os.path.join(mountpoint, ".background")
                 os.makedirs(bg_dir, exist_ok=True)
                 bg_dst = os.path.join(bg_dir, "background.tiff")
@@ -1687,12 +1804,21 @@ def build_dmg_ulmo(stage, workdir, output, volume_name):
                     stdout=subprocess.DEVNULL,
                 )
             finally:
-                _detach_dmg_mount(detach_target, image_path=rw_dmg)
+                _detach_dmg_mount(mountpoint, image_path=rw_dmg, device=dev_entry)
+                mount_confirmed_detached = True
             _convert_to_ulmo(rw_dmg, output)
         finally:
-            if os.path.exists(rw_dmg):
-                os.remove(rw_dmg)
-            shutil.rmtree(mountpoint, ignore_errors=True)
+            if mount_confirmed_detached:
+                if os.path.exists(rw_dmg):
+                    os.remove(rw_dmg)
+                shutil.rmtree(mountpoint, ignore_errors=True)
+            else:
+                print(
+                    f"warning: skipping removal of {mountpoint} and {rw_dmg} because "
+                    "DMG detach was not confirmed",
+                    file=sys.stderr,
+                    flush=True,
+                )
     else:
         run(
             "hdiutil",
@@ -1927,7 +2053,14 @@ def main():
                 update_archive_format=args.update_archive_format,
             )
         finally:
-            shutil.rmtree(workdir, ignore_errors=True)
+            if os.path.exists(os.path.join(os.path.realpath(workdir), "rw-layout.dmg")):
+                print(
+                    f"warning: keeping {workdir} because rw-layout.dmg detach was not confirmed",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                shutil.rmtree(workdir, ignore_errors=True)
 
 
 if __name__ == "__main__":
