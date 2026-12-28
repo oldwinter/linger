@@ -435,10 +435,11 @@ func ParseAllowedTools(raw string) []string {
 // formatting (treating wildcards, oversized tokens, unbalanced or malformed
 // syntax, and declarations exceeding the tool budget as elevated), and returns
 // bounded display strings plus a canonical digest over the complete raw token
-// stream. Unchanged clean declarations within the budget keep exact digest
-// compatibility with pre-hardening idempotency records, while duplicates,
-// overflow past the budget, and malformed or suspicious syntax switch to a
-// domain-separated, length-prefixed digest over every raw occurrence.
+// stream. Unchanged clean declarations within the 100-occurrence budget
+// (including repeated tools) keep exact digest compatibility with pre-hardening
+// idempotency records, while overflow past the budget and malformed or
+// suspicious syntax switch to a domain-separated, length-prefixed digest over
+// every raw occurrence.
 func ParseAndClassifyAllowedTools(raw string) (displayTools []string, status string, elevated []string, canonicalDigest string) {
 	hLegacy := sha256.New()
 	hV2 := sha256.New()
@@ -470,7 +471,6 @@ func ParseAndClassifyAllowedTools(raw string) (displayTools []string, status str
 		_, _ = hV2.Write([]byte(rawToken))
 
 		if _, dup := seenRaw[rawToken]; dup {
-			legacyCompatible = false
 			return
 		}
 		if len(seenRaw) < maxTrackedUniqueTools {

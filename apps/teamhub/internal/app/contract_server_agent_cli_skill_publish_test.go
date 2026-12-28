@@ -284,7 +284,7 @@ func TestSkillPublishUpgradeReplayCompatibilityForUnchangedValidSkill(t *testing
 		t.Fatalf("unexpected replay confirmation response: %+v", replayResp)
 	}
 
-	// 2. Mutated, duplicate, post-scope-junk, or >100-token retries against the
+	// 2. Mutated, post-scope-junk, or >100-occurrence retries against the
 	// pre-upgrade record MUST still conflict (ErrConflict -> HTTP 409) and
 	// classify elevated threats fail-closed.
 	hundredBenign := make([]string, 100)
@@ -297,12 +297,91 @@ func TestSkillPublishUpgradeReplayCompatibilityForUnchangedValidSkill(t *testing
 		wantElevated bool
 	}{
 		{name: "mutated tool added", rawTools: "Read Grep", wantElevated: false},
-		{name: "duplicate raw occurrence", rawTools: "Read Read", wantElevated: false},
+		{name: "101 duplicate copies of Read", rawTools: strings.TrimSpace(strings.Repeat("Read ", 101)), wantElevated: true},
 		{name: "ambiguous post-scope text", rawTools: "Read(foo) extra", wantElevated: true},
 		{name: "over 100 unique tools", rawTools: strings.Join(hundredBenign, " ") + " ReadTool101", wantElevated: true},
 		{name: "100 unique plus duplicate #101", rawTools: strings.Join(hundredBenign, " ") + " ReadTool001", wantElevated: true},
 	}
 	for _, tc := range conflictCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, st, elev, mutatedDigest := skill.ParseAndClassifyAllowedTools(tc.rawTools)
+			if tc.wantElevated && (st != skill.AllowedToolsStatusElevated || len(elev) == 0) {
+				t.Fatalf("%s status = (%q, %v), want elevated", tc.name, st, elev)
+			}
+			mutatedHash := skillPublishConfirmationHash(roomID, opID, pkgDigest, action, source, mutatedDigest)
+			_, _, lookupErr := idempotency.Lookup(context.Background(), replayDB, idemKey, mutatedHash[:])
+			if !errors.Is(lookupErr, idempotency.ErrConflict) {
+				t.Fatalf("%s idempotency.Lookup err = %v, want ErrConflict", tc.name, lookupErr)
+			}
+		})
+	}
+}
+
+func TestSkillPublishUpgradeReplayCompatibilityForDuplicateToolsWithinCap(t *testing.T) {
+	t.Parallel()
+
+	const (
+		roomID    = "room_upgrade_dup_1"
+		agentID   = "agent_upgrade_dup_1"
+		opID      = "op-upgrade-dup-read-1"
+		action    = skill.ReviewActionInstall
+		source    = "https://github.com/acme/skills/read-grep-glob"
+		pkgDigest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+
+	// Simulate the exact pre-upgrade (baseline c13eb6833aec) stored hash for
+	// `allowed-tools: Read, Grep Glob Read` (<=100 raw occurrences, declared).
+	preUpgradeToolsHash := sha256.Sum256([]byte("Read\x00Grep\x00Glob\x00"))
+	preUpgradeToolsDigest := hex.EncodeToString(preUpgradeToolsHash[:])
+	if !strings.HasPrefix(preUpgradeToolsDigest, "6eec3ca108f7") {
+		t.Fatalf("unexpected baseline digest prefix: %s", preUpgradeToolsDigest)
+	}
+	preUpgradeRequestHash := skillPublishConfirmationHash(roomID, opID, pkgDigest, action, source, preUpgradeToolsDigest)
+
+	replayDB := fakeCommandReplayDB{
+		row: fakeCommandReplayRow{
+			requestHash:    preUpgradeRequestHash[:],
+			resourceID:     pgtype.Text{String: "msg_preupgrade_dup_1", Valid: true},
+			responseStatus: pgtype.Int4{Int32: http.StatusCreated, Valid: true},
+			responseBody:   []byte(`{"id":"msg_preupgrade_dup_1"}`),
+			state:          "completed",
+		},
+	}
+	idemKey := idempotency.AgentKey(agentID, "createAgentMessage:"+roomID, "skill-publish-"+opID)
+
+	// 1. Unchanged retry of `Read, Grep Glob Read` after server upgrade MUST
+	// replay cleanly (201 Created record, NOT idempotency.ErrConflict / 409).
+	tools, status, elevated, currentDigest := skill.ParseAndClassifyAllowedTools("Read, Grep Glob Read")
+	if status != skill.AllowedToolsStatusDeclared || len(elevated) != 0 || len(tools) != 3 {
+		t.Fatalf("ParseAndClassifyAllowedTools(Read, Grep Glob Read) = (%v, %q, %v)", tools, status, elevated)
+	}
+	if currentDigest != preUpgradeToolsDigest {
+		t.Fatalf("currentDigest = %s, want baseline %s", currentDigest, preUpgradeToolsDigest)
+	}
+	currentHash := skillPublishConfirmationHash(roomID, opID, pkgDigest, action, source, currentDigest)
+	rec, found, err := idempotency.Lookup(context.Background(), replayDB, idemKey, currentHash[:])
+	if err != nil || !found || rec.Status != http.StatusCreated || rec.ResourceID != "msg_preupgrade_dup_1" {
+		t.Fatalf("unchanged duplicate-within-cap upgrade replay = (%+v, found=%v, err=%v), want 201 replay", rec, found, err)
+	}
+
+	// 2. Real mutations or >100 raw occurrences (including duplicate #101)
+	// MUST still conflict (ErrConflict -> HTTP 409) and elevate fail-closed.
+	hundredBenign := make([]string, 100)
+	for i := range 100 {
+		hundredBenign[i] = fmt.Sprintf("ReadTool%03d", i+1)
+	}
+	overflowWithDup := "Read, Grep Glob " + strings.TrimSpace(strings.Repeat("Read ", 98))
+	for _, tc := range []struct {
+		name         string
+		rawTools     string
+		wantElevated bool
+	}{
+		{name: "mutated extra tool", rawTools: "Read, Grep Glob Bash", wantElevated: true},
+		{name: "mutated benign tool", rawTools: "Read, Grep Glob LS", wantElevated: false},
+		{name: "101 raw occurrences via repeated Read", rawTools: overflowWithDup, wantElevated: true},
+		{name: "100 unique plus duplicate #101", rawTools: strings.Join(hundredBenign, " ") + " ReadTool001", wantElevated: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			_, st, elev, mutatedDigest := skill.ParseAndClassifyAllowedTools(tc.rawTools)

@@ -175,29 +175,35 @@ func TestParseAndClassifyAllowedToolsFailsClosedPastToolCountLimit(t *testing.T)
 		t.Fatalf("100 benign + dup #101 two-step = (%q, %v), want elevated", statusTwoStep, elevatedTwoStep)
 	}
 
-	// Duplicates within the 100-token budget still deduplicate for display,
-	// while hashing every raw occurrence distinctly.
-	displayDupSmall, statusDupSmall, elevatedDupSmall, digestDupSmall := ParseAndClassifyAllowedTools("Read Grep Read")
-	_, _, _, digestUniqueSmall := ParseAndClassifyAllowedTools("Read Grep")
-	if statusDupSmall != AllowedToolsStatusDeclared || len(elevatedDupSmall) != 0 || !reflect.DeepEqual(displayDupSmall, []string{"Read", "Grep"}) {
-		t.Fatalf("Read Grep Read = (%v, %q, %v)", displayDupSmall, statusDupSmall, elevatedDupSmall)
+	// Duplicates within the 100-occurrence budget deduplicate for display and
+	// preserve baseline canonical digest compatibility for unchanged valid
+	// packages, while exceeding 100 raw occurrences switches to V2 framing.
+	displayDupSmall, statusDupSmall, elevatedDupSmall, digestDupSmall := ParseAndClassifyAllowedTools("Read, Grep Glob Read")
+	_, _, _, digestUniqueSmall := ParseAndClassifyAllowedTools("Read, Grep Glob")
+	if statusDupSmall != AllowedToolsStatusDeclared || len(elevatedDupSmall) != 0 || !reflect.DeepEqual(displayDupSmall, []string{"Read", "Grep", "Glob"}) {
+		t.Fatalf("Read, Grep Glob Read = (%v, %q, %v)", displayDupSmall, statusDupSmall, elevatedDupSmall)
 	}
-	if digestDupSmall == digestUniqueSmall {
-		t.Fatalf("duplicate raw occurrence within cap collided with deduplicated canonicalDigest")
+	if digestDupSmall != digestUniqueSmall {
+		t.Fatalf("valid <=100 duplicate declaration digest = %s, want baseline %s", digestDupSmall, digestUniqueSmall)
 	}
 
 	// 101 raw copies of a single benign token must fail closed and commit to
-	// the exact raw occurrence count.
+	// the exact raw occurrence count (distinct from <=100 and 102 copies).
+	repeated100 := strings.TrimSpace(strings.Repeat("Read ", 100))
 	repeated101 := strings.TrimSpace(strings.Repeat("Read ", 101))
 	repeated102 := strings.TrimSpace(strings.Repeat("Read ", 102))
+	_, statusRep100, _, digestRep100 := ParseAndClassifyAllowedTools(repeated100)
 	displayRep101, statusRep101, elevatedRep101, digestRep101 := ParseAndClassifyAllowedTools(repeated101)
 	_, _, _, digestRep102 := ParseAndClassifyAllowedTools(repeated102)
+	if statusRep100 != AllowedToolsStatusDeclared {
+		t.Fatalf("100x Read status = %q, want %q", statusRep100, AllowedToolsStatusDeclared)
+	}
 	if statusRep101 != AllowedToolsStatusElevated || len(elevatedRep101) == 0 {
 		t.Fatalf("101x Read = (%v, %q, %v), want elevated", displayRep101, statusRep101, elevatedRep101)
 	}
 	assertAllowedToolsCardInvariants(t, displayRep101, elevatedRep101)
-	if digestRep101 == digestRep102 {
-		t.Fatalf("101x Read and 102x Read produced identical canonicalDigest")
+	if digestRep101 == digestRep100 || digestRep101 == digestRep102 {
+		t.Fatalf("101x Read canonicalDigest failed to distinguish from 100x and 102x Read")
 	}
 
 	// Vector A: 100 benign tools + trailing elevated tools past token #100.
@@ -514,6 +520,7 @@ func TestParseAndClassifyAllowedToolsPreservesBaselineDigestForUnchangedValidSki
 		{name: "whitespace empty", raw: "   \n\t ", wantTokens: nil, wantStatus: AllowedToolsStatusEmpty},
 		{name: "single Read", raw: "Read", wantTokens: []string{"Read"}, wantStatus: AllowedToolsStatusDeclared},
 		{name: "comma and space valid", raw: "Read, Grep Glob", wantTokens: []string{"Read", "Grep", "Glob"}, wantStatus: AllowedToolsStatusDeclared},
+		{name: "comma and space valid with duplicate within cap", raw: "Read, Grep Glob Read", wantTokens: []string{"Read", "Grep", "Glob"}, wantStatus: AllowedToolsStatusDeclared},
 		{name: "scoped balanced", raw: "Read(docs/spec.md), Grep(pattern), Glob", wantTokens: []string{"Read(docs/spec.md)", "Grep(pattern)", "Glob"}, wantStatus: AllowedToolsStatusDeclared},
 		{name: "valid elevated Bash", raw: "Read Bash(git status)", wantTokens: []string{"Read", "Bash(git status)"}, wantStatus: AllowedToolsStatusElevated},
 		{name: "100 unique benign", raw: strings.Join(hundredBenign, " "), wantTokens: hundredBenign, wantStatus: AllowedToolsStatusDeclared},
@@ -533,14 +540,15 @@ func TestParseAndClassifyAllowedToolsPreservesBaselineDigestForUnchangedValidSki
 		})
 	}
 
-	// Hardened v2 inputs must diverge from baseline NUL-delimited digests and
-	// never collide with clean baseline skills.
+	// Hardened v2 inputs (overflow past 100 raw occurrences including duplicate
+	// #101, embedded NUL, and malformed post-scope syntax) must diverge from
+	// baseline NUL-delimited digests and never collide with clean skills.
 	_, _, _, readDigest := ParseAndClassifyAllowedTools("Read")
-	_, _, _, readDupDigest := ParseAndClassifyAllowedTools("Read Read")
+	_, _, _, readOverflow101Digest := ParseAndClassifyAllowedTools(strings.TrimSpace(strings.Repeat("Read ", 101)))
 	_, _, _, readSpaceGrepDigest := ParseAndClassifyAllowedTools("Read Grep")
 	_, _, _, readNulGrepDigest := ParseAndClassifyAllowedTools("Read\x00Grep")
-	if readDupDigest == readDigest {
-		t.Fatalf("duplicate raw occurrence collided with baseline single-Read digest")
+	if readOverflow101Digest == readDigest {
+		t.Fatalf("101x Read overflow collided with baseline single-Read digest")
 	}
 	if readNulGrepDigest == readSpaceGrepDigest {
 		t.Fatalf("embedded NUL token collided with baseline Read Grep digest")
