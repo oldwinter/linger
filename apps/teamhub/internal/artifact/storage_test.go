@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"testing"
 	"time"
@@ -423,38 +424,70 @@ func (s *delayedDeleteStore) Delete(ctx context.Context, _ string) error {
 	}
 }
 
-func TestValidateObjectKeyStagedNamespaceAndErrNotFoundSentinel(t *testing.T) {
-	if err := ValidateObjectKey("object_0123456789abcdef0123456789abcdef"); err != nil {
-		t.Fatalf("ValidateObjectKey rejected valid key: %v", err)
+func TestValidateObjectKeyDecisionBoundStagedKeysAndErrNotFoundSentinel(t *testing.T) {
+	baseObjectKeyPattern := regexp.MustCompile(`^object_[a-f0-9]{32}$`)
+
+	legacyKey := "object_0123456789abcdef0123456789abcdef"
+	if err := ValidateObjectKey(legacyKey); err != nil {
+		t.Fatalf("ValidateObjectKey rejected valid legacy key: %v", err)
 	}
-	batchA, err := NewStagedSkillBatchID()
-	if err != nil {
-		t.Fatal(err)
+	if IsDecisionBoundStagedSkillKey(legacyKey) {
+		t.Fatalf("IsDecisionBoundStagedSkillKey unexpectedly matched legacy key %q", legacyKey)
 	}
-	batchB, err := NewStagedSkillBatchID()
-	if err != nil {
-		t.Fatal(err)
+
+	decisionA := "decision_11111111111111111111111111111111"
+	decisionB := "decision_22222222222222222222222222222222"
+	for range 64 {
+		stagedKey, err := NewDecisionBoundStagedSkillKey("tenant_a", decisionA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stagedKey) != 39 || !baseObjectKeyPattern.MatchString(stagedKey) {
+			t.Fatalf("staged key %q (len=%d) failed unmodified BASE pattern %s", stagedKey, len(stagedKey), baseObjectKeyPattern.String())
+		}
+		if err := ValidateObjectKey(stagedKey); err != nil {
+			t.Fatalf("ValidateObjectKey rejected valid staged key %q: %v", stagedKey, err)
+		}
+		if !IsDecisionBoundStagedSkillKey(stagedKey) {
+			t.Fatalf("IsDecisionBoundStagedSkillKey(%q) = false, want true", stagedKey)
+		}
+		if err := ValidateDecisionBoundStagedSkillKey("tenant_a", decisionA, stagedKey); err != nil {
+			t.Fatalf("ValidateDecisionBoundStagedSkillKey rejected matching tenant+decision key: %v", err)
+		}
+		if err := ValidateDecisionBoundStagedSkillKey("tenant_b", decisionA, stagedKey); !errors.Is(err, ErrInvalidObjectKey) {
+			t.Fatalf("ValidateDecisionBoundStagedSkillKey accepted foreign tenant: %v", err)
+		}
+		if err := ValidateDecisionBoundStagedSkillKey("tenant_a", decisionB, stagedKey); !errors.Is(err, ErrInvalidObjectKey) {
+			t.Fatalf("ValidateDecisionBoundStagedSkillKey accepted mismatched same-tenant decision: %v", err)
+		}
+		flippedLast := stagedKey[:len(stagedKey)-1] + "0"
+		if flippedLast == stagedKey {
+			flippedLast = stagedKey[:len(stagedKey)-1] + "1"
+		}
+		if err := ValidateDecisionBoundStagedSkillKey("tenant_a", decisionA, flippedLast); !errors.Is(err, ErrInvalidObjectKey) {
+			t.Fatalf("ValidateDecisionBoundStagedSkillKey accepted tampered tag: %v", err)
+		}
 	}
-	stagedKeyA, err := NewStagedSkillObjectKey("tenant_a", batchA)
-	if err != nil {
-		t.Fatal(err)
+	if err := ValidateDecisionBoundStagedSkillKey("tenant_a", decisionA, legacyKey); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("ValidateDecisionBoundStagedSkillKey accepted untagged legacy key: %v", err)
 	}
-	if err := ValidateObjectKey(stagedKeyA); err != nil {
-		t.Fatalf("ValidateObjectKey rejected valid staged key %q: %v", stagedKeyA, err)
+	if _, err := NewDecisionBoundStagedSkillKey("", decisionA); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("NewDecisionBoundStagedSkillKey accepted empty tenant: %v", err)
 	}
-	if err := ValidateStagedSkillObjectKey("tenant_a", batchA, stagedKeyA); err != nil {
-		t.Fatalf("ValidateStagedSkillObjectKey rejected matching tenant+batch key: %v", err)
+	if _, err := NewDecisionBoundStagedSkillKey("tenant_a", ""); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("NewDecisionBoundStagedSkillKey accepted empty decision: %v", err)
 	}
-	if err := ValidateStagedSkillObjectKey("tenant_b", batchA, stagedKeyA); !errors.Is(err, ErrInvalidObjectKey) {
-		t.Fatalf("ValidateStagedSkillObjectKey accepted foreign tenant: %v", err)
+	if _, err := NewDecisionBoundStagedSkillKey("tenant\x00a", decisionA); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("NewDecisionBoundStagedSkillKey accepted null byte tenant: %v", err)
 	}
-	if err := ValidateStagedSkillObjectKey("tenant_a", batchB, stagedKeyA); !errors.Is(err, ErrInvalidObjectKey) {
-		t.Fatalf("ValidateStagedSkillObjectKey accepted mismatched batch: %v", err)
-	}
-	if err := ValidateStagedSkillObjectKey("tenant_a", batchA, "object_0123456789abcdef0123456789abcdef"); !errors.Is(err, ErrInvalidObjectKey) {
-		t.Fatalf("ValidateStagedSkillObjectKey accepted generic non-staged key: %v", err)
-	}
-	for _, bad := range []string{"", "../object_0123456789abcdef0123456789abcdef", "tenant/skill/blob", "OBJECT_0123456789abcdef0123456789abcdef", "object_short"} {
+	for _, bad := range []string{
+		"",
+		"../object_0123456789abcdef0123456789abcdef",
+		"tenant/skill/blob",
+		"OBJECT_0123456789abcdef0123456789abcdef",
+		"object_short",
+		"object_skillstage_0123456789abcdef_0123456789abcdef0123456789abcdef_0123456789abcdef0123456789abcdef",
+	} {
 		if err := ValidateObjectKey(bad); !errors.Is(err, ErrInvalidObjectKey) {
 			t.Fatalf("ValidateObjectKey(%q) = %v, want ErrInvalidObjectKey", bad, err)
 		}
@@ -463,7 +496,7 @@ func TestValidateObjectKeyStagedNamespaceAndErrNotFoundSentinel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Open(t.Context(), "object_0123456789abcdef0123456789abcdef"); !errors.Is(err, ErrNotFound) || !errors.Is(err, os.ErrNotExist) {
+	if _, err := store.Open(t.Context(), legacyKey); !errors.Is(err, ErrNotFound) || !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Open(missing) = %v, want ErrNotFound / os.ErrNotExist", err)
 	}
 }

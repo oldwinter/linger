@@ -28,13 +28,26 @@ func (s *Service) storeSkillPackageFiles(ctx context.Context, pkg skill.Package)
 	return stored, nil
 }
 
-func (s *Service) storeStagedSkillPackageFiles(ctx context.Context, tenantID, batchID string, pkg skill.Package) ([]storedSkillPackageFile, error) {
+func (s *Service) storeStagedSkillPackageFiles(ctx context.Context, tenantID, decisionID string, pkg skill.Package) ([]storedSkillPackageFile, error) {
 	stored := make([]storedSkillPackageFile, 0, len(pkg.Files))
+	usedKeys := make(map[string]struct{}, len(pkg.Files))
 	for _, file := range pkg.Files {
-		key, err := artifactstore.NewStagedSkillObjectKey(tenantID, batchID)
-		if err != nil {
+		var key string
+		for range 8 {
+			candidate, err := artifactstore.NewDecisionBoundStagedSkillKey(tenantID, decisionID)
+			if err != nil {
+				s.deleteSkillPackageObjects(ctx, stored)
+				return nil, err
+			}
+			if _, dup := usedKeys[candidate]; !dup {
+				key = candidate
+				usedKeys[candidate] = struct{}{}
+				break
+			}
+		}
+		if key == "" {
 			s.deleteSkillPackageObjects(ctx, stored)
-			return nil, err
+			return nil, artifactstore.ErrObjectConflict
 		}
 		size := int64(len(file.Content))
 		digest := sha256.Sum256(file.Content)

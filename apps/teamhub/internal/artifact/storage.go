@@ -24,16 +24,22 @@ var (
 	ErrObjectConflict   = errors.New("object key already contains different content")
 	ErrContentMismatch  = errors.New("content does not match declared evidence")
 	ErrInvalidRange     = errors.New("invalid artifact content range")
-	objectKeyPattern    = regexp.MustCompile(`^(?:object_[a-f0-9]{32}|object_skillstage_[a-f0-9]{16}_[a-f0-9]{32}_[a-f0-9]{32})$`)
+	objectKeyPattern    = regexp.MustCompile(`^object_[a-f0-9]{32}$`)
 )
 
 // ErrNotFound reports that no object exists at the requested key.
 // It aliases os.ErrNotExist so callers checking either sentinel match.
 var ErrNotFound = os.ErrNotExist
 
-var (
-	stagedSkillObjectKeyPattern = regexp.MustCompile(`^object_skillstage_([a-f0-9]{16})_([a-f0-9]{32})_([a-f0-9]{32})$`)
-	stagedSkillBatchIDPattern   = regexp.MustCompile(`^[a-f0-9]{32}$`)
+const (
+	// decisionBoundStagedSkillMarker identifies Skill confirmation objects whose
+	// 32-hex suffix encodes a 4-byte marker ("Sks1"), a 4-byte random nonce, and
+	// an 8-byte SHA-256 tag bound to (tenantID, decisionID, nonce). The total key
+	// remains 39 characters matching unmodified BASE ValidateObjectKey.
+	decisionBoundStagedSkillMarker   = "536b7331"
+	decisionBoundStagedSkillDomain   = "linger.skillstage.v1"
+	decisionBoundStagedSkillPrefix   = "object_" + decisionBoundStagedSkillMarker
+	decisionBoundStagedSkillNonceHex = 8
 )
 
 // Object describes an opaque content object produced by a successful write.
@@ -405,8 +411,7 @@ func (s *LocalStore) objectPath(key string) (string, error) {
 }
 
 // ValidateObjectKey reports whether key matches TeamHub's canonical immutable
-// artifact object key grammar (`object_<32 lowercase hex>` or a tenant- and
-// batch-scoped staged Skill key).
+// artifact object key grammar (`object_<32 lowercase hex>`).
 func ValidateObjectKey(key string) error {
 	if !objectKeyPattern.MatchString(key) || filepath.Base(key) != key {
 		return ErrInvalidObjectKey
@@ -414,53 +419,63 @@ func ValidateObjectKey(key string) error {
 	return nil
 }
 
-// StagedSkillTenantTag derives the deterministic 16-hex namespace tag binding
-// staged Skill confirmation objects to tenantID.
-func StagedSkillTenantTag(tenantID string) string {
-	trimmed := strings.TrimSpace(tenantID)
-	if trimmed == "" {
-		return ""
-	}
-	sum := sha256.Sum256([]byte("skill-stage-tenant:" + trimmed))
-	return hex.EncodeToString(sum[:8])
-}
-
-// NewStagedSkillBatchID returns a fresh 128-bit lowercase hex staging batch ID.
-func NewStagedSkillBatchID() (string, error) {
-	value := make([]byte, 16)
-	if _, err := rand.Read(value); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(value), nil
-}
-
-// NewStagedSkillObjectKey builds a unique immutable object key scoped to
-// tenantID and batchID inside the dedicated staged-Skill namespace.
-func NewStagedSkillObjectKey(tenantID, batchID string) (string, error) {
-	tag := StagedSkillTenantTag(tenantID)
-	if tag == "" || !stagedSkillBatchIDPattern.MatchString(batchID) {
+func decisionBoundStagedSkillTag(tenantID, decisionID, nonceHex string) (string, error) {
+	trimmedTenant := strings.TrimSpace(tenantID)
+	trimmedDecision := strings.TrimSpace(decisionID)
+	if trimmedTenant == "" || trimmedDecision == "" ||
+		strings.ContainsRune(trimmedTenant, 0) || strings.ContainsRune(trimmedDecision, 0) ||
+		len(nonceHex) != decisionBoundStagedSkillNonceHex {
 		return "", ErrInvalidObjectKey
 	}
-	nonce := make([]byte, 16)
+	payload := fmt.Sprintf("%s\x00%d:%s\x00%d:%s\x00%s",
+		decisionBoundStagedSkillDomain,
+		len(trimmedTenant), trimmedTenant,
+		len(trimmedDecision), trimmedDecision,
+		nonceHex,
+	)
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:8]), nil
+}
+
+// NewDecisionBoundStagedSkillKey builds a unique 39-character immutable object
+// key (`object_<32 lowercase hex>`) bound to tenantID and decisionID. Every
+// generated key passes unmodified BASE ValidateObjectKey while independently
+// proving ownership of the staged object to one tenant and one decision.
+func NewDecisionBoundStagedSkillKey(tenantID, decisionID string) (string, error) {
+	nonce := make([]byte, decisionBoundStagedSkillNonceHex/2)
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
 	}
-	return "object_skillstage_" + tag + "_" + batchID + "_" + hex.EncodeToString(nonce), nil
+	nonceHex := hex.EncodeToString(nonce)
+	tag, err := decisionBoundStagedSkillTag(tenantID, decisionID, nonceHex)
+	if err != nil {
+		return "", err
+	}
+	return decisionBoundStagedSkillPrefix + nonceHex + tag, nil
 }
 
-// ValidateStagedSkillObjectKey independently verifies that key belongs to the
-// dedicated staged-Skill namespace AND matches both tenantID and batchID.
-func ValidateStagedSkillObjectKey(tenantID, batchID, key string) error {
-	expectedTag := StagedSkillTenantTag(tenantID)
-	if expectedTag == "" || !stagedSkillBatchIDPattern.MatchString(batchID) || filepath.Base(key) != key {
+// IsDecisionBoundStagedSkillKey reports whether key carries the Sks1 marker for
+// a decision-bound staged Skill confirmation object.
+func IsDecisionBoundStagedSkillKey(key string) bool {
+	return ValidateObjectKey(key) == nil && strings.HasPrefix(key, decisionBoundStagedSkillPrefix)
+}
+
+// ValidateDecisionBoundStagedSkillKey independently verifies that key is a
+// decision-bound staged Skill key whose cryptographic tag matches both tenantID
+// and decisionID.
+func ValidateDecisionBoundStagedSkillKey(tenantID, decisionID, key string) error {
+	if !IsDecisionBoundStagedSkillKey(key) {
 		return ErrInvalidObjectKey
 	}
-	matches := stagedSkillObjectKeyPattern.FindStringSubmatch(key)
-	if len(matches) != 4 {
+	nonceStart := len(decisionBoundStagedSkillPrefix)
+	nonceEnd := nonceStart + decisionBoundStagedSkillNonceHex
+	nonceHex := key[nonceStart:nonceEnd]
+	gotTag := key[nonceEnd:]
+	expectedTag, err := decisionBoundStagedSkillTag(tenantID, decisionID, nonceHex)
+	if err != nil {
 		return ErrInvalidObjectKey
 	}
-	if subtle.ConstantTimeCompare([]byte(matches[1]), []byte(expectedTag)) != 1 ||
-		subtle.ConstantTimeCompare([]byte(matches[2]), []byte(batchID)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(gotTag), []byte(expectedTag)) != 1 {
 		return ErrInvalidObjectKey
 	}
 	return nil
@@ -468,10 +483,15 @@ func ValidateStagedSkillObjectKey(tenantID, batchID, key string) error {
 
 func newObjectKey() (string, error) {
 	value := make([]byte, 16)
-	if _, err := rand.Read(value); err != nil {
-		return "", err
+	for {
+		if _, err := rand.Read(value); err != nil {
+			return "", err
+		}
+		key := "object_" + hex.EncodeToString(value)
+		if !IsDecisionBoundStagedSkillKey(key) {
+			return key, nil
+		}
 	}
-	return "object_" + hex.EncodeToString(value), nil
 }
 
 type contextReader struct {

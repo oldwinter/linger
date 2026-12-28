@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -68,6 +69,14 @@ const (
 // cards wait until they are answered.
 const decisionTTL = 24 * time.Hour
 
+var decisionIDPattern = regexp.MustCompile(`^decision_[a-f0-9]{32}$`)
+
+// NewDecisionID generates a canonical decision identifier suitable for
+// binding pre-staged resources before CreateDecision persists the card.
+func NewDecisionID() string {
+	return idgen.New("decision")
+}
+
 // decisionRuns reports whether an approved decision of the kind runs an
 // executor.
 func decisionRuns(kind string) bool {
@@ -78,6 +87,10 @@ func decisionRuns(kind string) bool {
 
 // DecisionCommand opens a decision card for one Human in a Room.
 type DecisionCommand struct {
+	// DecisionID optionally supplies a pre-generated canonical decision ID
+	// (from NewDecisionID) so resources staged before CreateDecision can be
+	// cryptographically bound to the persisted decision row.
+	DecisionID     string
 	RunInbox       *agentauth.RunInbox
 	Principal      *agentcredential.Principal
 	DeciderActorID string
@@ -153,8 +166,7 @@ func (command DecisionCommand) draft() (decisionDraft, error) {
 			pub := change.Request.SkillPublish
 			if review == nil || pub == nil || strings.TrimSpace(review.SkillName) == "" ||
 				strings.TrimSpace(review.Source) == "" || len(review.PackageSHA256) != 64 ||
-				len(pub.StagedFiles) == 0 || strings.TrimSpace(pub.AgentManagementID) == "" ||
-				strings.TrimSpace(pub.StagingBatchID) == "" {
+				len(pub.StagedFiles) == 0 || strings.TrimSpace(pub.AgentManagementID) == "" {
 				return decisionDraft{}, ErrInvalid
 			}
 			if change.View.Changes == nil {
@@ -288,6 +300,9 @@ func (s *Service) CreateDecision(
 	draft, err := command.draft()
 	if err != nil {
 		return CreateResult{}, err
+	}
+	if command.DecisionID != "" && !decisionIDPattern.MatchString(command.DecisionID) {
+		return CreateResult{}, ErrInvalid
 	}
 	if command.CliActionConfirmation != nil {
 		if strings.TrimSpace(command.DeciderActorID) == "" ||
@@ -512,8 +527,12 @@ func (s *Service) CreateDecision(
 	if err != nil {
 		return CreateResult{}, err
 	}
+	decisionID := command.DecisionID
+	if decisionID == "" {
+		decisionID = idgen.New("decision")
+	}
 	insert := store.InsertDecisionParams{
-		ID: idgen.New("decision"), TenantID: authority.TenantID, RoomID: authority.RoomID, MessageID: message.Message.ID,
+		ID: decisionID, TenantID: authority.TenantID, RoomID: authority.RoomID, MessageID: message.Message.ID,
 		Kind: draft.kind, RequestedByActorID: author.ID, DeciderActorID: decider.ID,
 		AlterEgoTaskID: optionalText(command.AlterEgoTaskID), Request: requestJSON, View: viewJSON,
 		LifetimeSeconds: draft.lifetime.Seconds(),
@@ -1121,17 +1140,21 @@ func (s *Service) claimDecision(ctx context.Context, decisionID string) (Claimed
 	return claim, executor, run, tx.Commit(ctx)
 }
 
+func encodeDecisionStoredResult(result DecisionResult) ([]byte, error) {
+	stored := map[string]any{"outcome": truncateText(result.Outcome, 2000)}
+	if result.Data != nil {
+		stored["data"] = result.Data
+	}
+	return json.Marshal(stored)
+}
+
 // finishDecision records how a claimed run ended and triggers post-commit
 // cleanup when the decision terminates in failed status without taking effect.
 func (s *Service) finishDecision(ctx context.Context, claim ClaimedDecision, result DecisionResult) error {
 	if result.Status != "succeeded" && result.Status != "failed" && result.Status != "unknown" {
 		return ErrInvalid
 	}
-	stored := map[string]any{"outcome": truncateText(result.Outcome, 2000)}
-	if result.Data != nil {
-		stored["data"] = result.Data
-	}
-	encoded, err := json.Marshal(stored)
+	encoded, err := encodeDecisionStoredResult(result)
 	if err != nil {
 		return err
 	}
@@ -1140,6 +1163,32 @@ func (s *Service) finishDecision(ctx context.Context, claim ClaimedDecision, res
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if result.Status == "failed" {
+		if reconciler := s.decisionFailureReconciler(claim.Kind); reconciler != nil {
+			var currentStatus string
+			err = tx.QueryRow(ctx, `SELECT status FROM decisions WHERE id=$1 FOR UPDATE`, claim.ID).Scan(&currentStatus)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if currentStatus != "executing" {
+				return nil
+			}
+			reconciled, ok, reconcileErr := reconciler(ctx, tx, claim)
+			if reconcileErr != nil {
+				return reconcileErr
+			}
+			if ok && reconciled.Status == "succeeded" {
+				result = reconciled
+				encoded, err = encodeDecisionStoredResult(result)
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
 	tag, err := tx.Exec(ctx, `UPDATE decisions SET status=$2, result=$3, finished_at=clock_timestamp()
  WHERE id=$1 AND status='executing'`, claim.ID, result.Status, encoded)
 	if err != nil || tag.RowsAffected() == 0 {
@@ -1154,9 +1203,10 @@ func (s *Service) finishDecision(ctx context.Context, claim ClaimedDecision, res
 		return err
 	}
 	if result.Status == "failed" {
-		// Refuse to run cleanup against a tampered view/request pair whose own
-		// sealed payload_digest failed integrity verification.
-		if VerifyDecisionPayloadLock(claim.Kind, claim.View, claim.Request, nil) == nil {
+		// Refuse to run cleanup when either the stored payload_digest or the
+		// approved answer digest fails verification so a swapped request can
+		// never trigger deletion of another batch's staged objects.
+		if VerifyDecisionPayloadLock(claim.Kind, claim.View, claim.Request, claim.Answer) == nil {
 			s.runDecisionCleanup(ctx, claim.Kind, claim.TenantID, claim.ID, result.Status, claim.Request)
 		}
 	}

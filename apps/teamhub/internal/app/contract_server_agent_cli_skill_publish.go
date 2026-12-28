@@ -105,7 +105,8 @@ func (a *App) publishAgentSkillPackage(c *gin.Context) {
 	allowedTools, allowedToolsStatus, elevatedTools, allowedToolsDigest := skill.ParseAndClassifyAllowedTools(pkg.Frontmatter.AllowedTools)
 	packageSHA256 := hex.EncodeToString(pkg.SHA256[:])
 
-	stagingBatchID, stagedFiles, err := a.agents.StageSkillPackageFiles(ctx, auth.TenantID, pkg)
+	decisionID := typedcard.NewDecisionID()
+	stagedFiles, err := a.agents.StageSkillPackageFiles(ctx, auth.TenantID, decisionID, pkg)
 	if err != nil {
 		a.writeAgentSkillPackageRuntimeError(c, err)
 		return
@@ -142,7 +143,6 @@ func (a *App) publishAgentSkillPackage(c *gin.Context) {
 			SkillPublish: &typedcard.AgentSkillPublishRequest{
 				AgentManagementID: auth.AgentID,
 				OperationID:       operationID,
-				StagingBatchID:    stagingBatchID,
 				Action:            reviewAction,
 				Source:            sanitizedSource,
 				PackageSHA256:     packageSHA256,
@@ -154,6 +154,7 @@ func (a *App) publishAgentSkillPackage(c *gin.Context) {
 	hash := skillPublishConfirmationHash(roomID, operationID, packageSHA256, reviewAction, sanitizedSource, allowedToolsDigest)
 	claimedRunID := messagecreation.RunClaim(ctx)
 	result, err := a.typedCards.CreateDecision(ctx, roomID, auth.AgentID, "skill-publish-"+operationID, hash[:], typedcard.DecisionCommand{
+		DecisionID:     decisionID,
 		Principal:      auth.Principal,
 		DeciderActorID: auth.SponsorActorID,
 		ClaimedRunID:   claimedRunID,
@@ -161,7 +162,7 @@ func (a *App) publishAgentSkillPackage(c *gin.Context) {
 		AgentChange:    &decision,
 	})
 	if err != nil {
-		a.agents.DeleteStagedSkillPackageFiles(ctx, auth.TenantID, stagingBatchID, stagedFiles)
+		a.agents.DeleteStagedSkillPackageFiles(ctx, auth.TenantID, decisionID, stagedFiles)
 		a.writeDecisionRequestError(c, err)
 		return
 	}
@@ -169,7 +170,7 @@ func (a *App) publishAgentSkillPackage(c *gin.Context) {
 	responseReview := reviewView
 	if replayed {
 		// The original pending/settled decision owns its own staged objects.
-		a.agents.DeleteStagedSkillPackageFiles(ctx, auth.TenantID, stagingBatchID, stagedFiles)
+		a.agents.DeleteStagedSkillPackageFiles(ctx, auth.TenantID, decisionID, stagedFiles)
 		// Replay returns the stored decision's canonical review metadata, never
 		// echoing mutable incoming request headers.
 		var storedView typedcard.AgentChangeView

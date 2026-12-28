@@ -45,7 +45,6 @@ func TestSkillReviewDecisionDraftProjectionAndNotices(t *testing.T) {
 			SkillPublish: &AgentSkillPublishRequest{
 				AgentManagementID: "agent_mgmt_1",
 				OperationID:       "op-1",
-				StagingBatchID:    strings.Repeat("1", 32),
 				Action:            "install",
 				Source:            "https://github.com/acme/skills/release-helper",
 				PackageSHA256:     digest,
@@ -64,24 +63,15 @@ func TestSkillReviewDecisionDraftProjectionAndNotices(t *testing.T) {
 		t.Fatalf("draft = %+v", draft)
 	}
 
-	// Negative: reject skill decision without staged files or staging batch ID.
+	// Negative: reject skill decision without staged files.
 	invalidMissingStaged := *validInstall
 	invalidMissingStaged.Request.SkillPublish = &AgentSkillPublishRequest{
 		AgentManagementID: "agent_mgmt_1",
-		StagingBatchID:    strings.Repeat("1", 32),
 		PackageSHA256:     digest,
 	}
 	cmd := DecisionCommand{AgentChange: &invalidMissingStaged}
 	if _, err := cmd.draft(); err == nil {
 		t.Fatal("expected error when staged_files is empty")
-	}
-	invalidMissingBatch := *validInstall
-	batchless := *validInstall.Request.SkillPublish
-	batchless.StagingBatchID = ""
-	invalidMissingBatch.Request.SkillPublish = &batchless
-	cmdBatch := DecisionCommand{AgentChange: &invalidMissingBatch}
-	if _, err := cmdBatch.draft(); err == nil {
-		t.Fatal("expected error when staging_batch_id is empty")
 	}
 
 	// Projection includes skill_review with allowed_tools intact.
@@ -148,7 +138,6 @@ func TestSkillConfirmationCleanupRunsOnBothDenialAndExpiry(t *testing.T) {
 		SkillPublish: &AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
 			OperationID:       "op-clean",
-			StagingBatchID:    strings.Repeat("2", 32),
 			Action:            "install",
 			Source:            "https://github.com/acme/skills/demo",
 			PackageSHA256:     digest,
@@ -289,15 +278,12 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 
 	newApprovedSkillState := func(t *testing.T, artifacts *artifactstore.LocalStore, tamperAnswer bool) (*fakeDecisionState, string, string) {
 		t.Helper()
-		batchID, err := artifactstore.NewStagedSkillBatchID()
+		decisionID := NewDecisionID()
+		key1, err := artifactstore.NewDecisionBoundStagedSkillKey("tenant_1", decisionID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		key1, err := artifactstore.NewStagedSkillObjectKey("tenant_1", batchID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		key2, err := artifactstore.NewStagedSkillObjectKey("tenant_1", batchID)
+		key2, err := artifactstore.NewDecisionBoundStagedSkillKey("tenant_1", decisionID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -316,7 +302,6 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 			SkillPublish: &AgentSkillPublishRequest{
 				AgentManagementID: "agent_mgmt_1",
 				OperationID:       "op-finish",
-				StagingBatchID:    batchID,
 				Action:            "install",
 				Source:            "https://github.com/acme/skills/demo",
 				PackageSHA256:     digest,
@@ -363,7 +348,7 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 			t.Fatal(err)
 		}
 		return &fakeDecisionState{
-			id:               "dec_finish_1",
+			id:               decisionID,
 			tenantID:         "tenant_1",
 			roomID:           "room_1",
 			messageID:        "msg_1",
@@ -383,7 +368,7 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 	}
 
 	registerLocalStoreCleanup := func(svc *Service, artifacts *artifactstore.LocalStore, calls *int, gotStatus *string, gotCtxErr *error, gotDeadline *bool) {
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, tenantID, _ string, status string, raw json.RawMessage) {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, tenantID, decisionID, status string, raw json.RawMessage) {
 			*calls++
 			*gotStatus = status
 			*gotCtxErr = ctx.Err()
@@ -391,7 +376,7 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 			var req AgentChangeRequest
 			if json.Unmarshal(raw, &req) == nil && req.SkillPublish != nil {
 				for _, f := range req.SkillPublish.StagedFiles {
-					if artifactstore.ValidateStagedSkillObjectKey(tenantID, req.SkillPublish.StagingBatchID, f.ObjectKey) == nil {
+					if artifactstore.ValidateDecisionBoundStagedSkillKey(tenantID, decisionID, f.ObjectKey) == nil {
 						_ = artifacts.Delete(ctx, f.ObjectKey)
 					}
 				}
@@ -446,7 +431,7 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 		}
 	})
 
-	t.Run("payload lock mismatch runs post-commit cleanup without running executor", func(t *testing.T) {
+	t.Run("approved answer payload lock mismatch fails decision and skips cleanup fail-closed", func(t *testing.T) {
 		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
 		if err != nil {
 			t.Fatal(err)
@@ -477,11 +462,11 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 		if snap := db.snapshot(); snap.status != "failed" {
 			t.Fatalf("decision status = %q, want failed", snap.status)
 		}
-		if calls != 1 || gotStatus != "failed" {
-			t.Fatalf("cleanup = (calls=%d status=%q), want (1, failed)", calls, gotStatus)
+		if calls != 0 {
+			t.Fatalf("cleanup must fail closed when approved answer digest mismatches request, got %d calls", calls)
 		}
-		if remaining := countPresent(t, artifacts, key1, key2); remaining != 0 {
-			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 still readable after payload lock failure", remaining)
+		if remaining := countPresent(t, artifacts, key1, key2); remaining != 2 {
+			t.Fatalf("expected 2 / 2 blobs preserved when approved answer payload lock failed, got %d / 2", remaining)
 		}
 	})
 
@@ -841,6 +826,7 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 			Kind:     state.kind,
 			View:     state.view,
 			Request:  state.request,
+			Answer:   state.answer,
 		}, DecisionResult{Status: "failed", Outcome: "name conflict"})
 		if !errors.Is(err, commitErr) {
 			t.Fatalf("finishDecision err = %v, want %v", err, commitErr)
@@ -874,6 +860,7 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 			Kind:     state.kind,
 			View:     state.view,
 			Request:  state.request,
+			Answer:   state.answer,
 		}, DecisionResult{Status: "failed", Outcome: "stale duplicate finish"}); err != nil {
 			t.Fatalf("finishDecision unexpected err: %v", err)
 		}

@@ -97,6 +97,7 @@ func newPGSkillPublishFixture(t *testing.T, pool *pgxpool.Pool, artifacts *artif
 		Run:   f.agents.RunAgentChangeDecision,
 	})
 	f.cards.RegisterDecisionCleanup(typedcard.DecisionKindAgentChange, f.agents.CleanupSkillPublishDecision)
+	f.cards.RegisterDecisionFailureReconciler(typedcard.DecisionKindAgentChange, f.agents.ReconcileCommittedSkillPublishInTx)
 
 	mustExec := func(sql string, args ...any) {
 		t.Helper()
@@ -125,11 +126,24 @@ func newPGSkillPublishFixture(t *testing.T, pool *pgxpool.Pool, artifacts *artif
 	return f
 }
 
-func (f *pgSkillPublishFixture) createApprovedSkillDecision(t *testing.T, opID string) (string, string, []typedcard.StagedSkillFileRef, typedcard.AgentSkillPublishRequest) {
+func (f *pgSkillPublishFixture) createApprovedSkillDecision(t *testing.T, opID string) (string, []typedcard.StagedSkillFileRef, typedcard.AgentSkillPublishRequest) {
+	t.Helper()
+	decisionID, refs, publishReq := f.createPendingSkillDecision(t, opID)
+	if _, err := f.cards.DecideDecision(t.Context(), f.accountID, decisionID, typedcard.DecisionAnswerCommand{
+		ExpectedVersion: 1,
+		Decision:        "approve",
+	}); err != nil {
+		t.Fatalf("DecideDecision(approve): %v", err)
+	}
+	return decisionID, refs, publishReq
+}
+
+func (f *pgSkillPublishFixture) createPendingSkillDecision(t *testing.T, opID string) (string, []typedcard.StagedSkillFileRef, typedcard.AgentSkillPublishRequest) {
 	t.Helper()
 	ctx := t.Context()
 	pkg := makeTestSkillPackage(t)
-	batchID, refs, err := f.agents.StageSkillPackageFiles(ctx, f.tenantID, pkg)
+	decisionID := typedcard.NewDecisionID()
+	refs, err := f.agents.StageSkillPackageFiles(ctx, f.tenantID, decisionID, pkg)
 	if err != nil {
 		t.Fatalf("StageSkillPackageFiles: %v", err)
 	}
@@ -137,7 +151,6 @@ func (f *pgSkillPublishFixture) createApprovedSkillDecision(t *testing.T, opID s
 	publishReq := typedcard.AgentSkillPublishRequest{
 		AgentManagementID: f.agentMgmtID,
 		OperationID:       opID,
-		StagingBatchID:    batchID,
 		Action:            "install",
 		Source:            "https://github.com/acme/skills/demo-skill",
 		PackageSHA256:     pkgSHA,
@@ -145,6 +158,7 @@ func (f *pgSkillPublishFixture) createApprovedSkillDecision(t *testing.T, opID s
 	}
 	hash := sha256.Sum256([]byte(f.roomID + "\x00" + opID + "\x00" + pkgSHA))
 	created, err := f.cards.CreateDecision(ctx, f.roomID, f.agentMgmtID, "skill-publish-"+opID, hash[:], typedcard.DecisionCommand{
+		DecisionID:     decisionID,
 		DeciderActorID: f.sponsorActorID,
 		AgentChange: &typedcard.AgentChangeDecision{
 			View: typedcard.AgentChangeView{
@@ -169,13 +183,10 @@ func (f *pgSkillPublishFixture) createApprovedSkillDecision(t *testing.T, opID s
 	if err != nil {
 		t.Fatalf("CreateDecision: %v", err)
 	}
-	if _, err := f.cards.DecideDecision(ctx, f.accountID, created.DecisionID, typedcard.DecisionAnswerCommand{
-		ExpectedVersion: 1,
-		Decision:        "approve",
-	}); err != nil {
-		t.Fatalf("DecideDecision(approve): %v", err)
+	if created.DecisionID != decisionID {
+		t.Fatalf("created DecisionID = %q, want pre-generated %q", created.DecisionID, decisionID)
 	}
-	return created.DecisionID, batchID, refs, publishReq
+	return created.DecisionID, refs, publishReq
 }
 
 func TestSkillPublishDecisionPostgresR2StaleExecutorSerialization(t *testing.T) {
@@ -188,13 +199,13 @@ func TestSkillPublishDecisionPostgresR2StaleExecutorSerialization(t *testing.T) 
 			t.Fatal(err)
 		}
 		f := newPGSkillPublishFixture(t, pool, artifacts, "stale_first")
-		decisionID, _, refs, publishReq := f.createApprovedSkillDecision(t, "op_stale_1")
+		decisionID, refs, publishReq := f.createApprovedSkillDecision(t, "op_stale_1")
 
 		// Transition decision to executing (simulating Worker A claiming and loading staged files).
 		if _, err := pool.Exec(ctx, `UPDATE decisions SET status='executing' WHERE id=$1`, decisionID); err != nil {
 			t.Fatal(err)
 		}
-		pkg, storedFiles, err := f.agents.loadVerifiedStagedSkillPackage(ctx, f.tenantID, publishReq)
+		pkg, storedFiles, err := f.agents.loadVerifiedStagedSkillPackage(ctx, f.tenantID, decisionID, publishReq)
 		if err != nil {
 			t.Fatalf("loadVerifiedStagedSkillPackage: %v", err)
 		}
@@ -248,12 +259,12 @@ func TestSkillPublishDecisionPostgresR2StaleExecutorSerialization(t *testing.T) 
 			t.Fatal(err)
 		}
 		f := newPGSkillPublishFixture(t, pool, artifacts, "pub_first")
-		decisionID, _, refs, publishReq := f.createApprovedSkillDecision(t, "op_pub_first")
+		decisionID, refs, publishReq := f.createApprovedSkillDecision(t, "op_pub_first")
 
 		if _, err := pool.Exec(ctx, `UPDATE decisions SET status='executing' WHERE id=$1`, decisionID); err != nil {
 			t.Fatal(err)
 		}
-		pkg, storedFiles, err := f.agents.loadVerifiedStagedSkillPackage(ctx, f.tenantID, publishReq)
+		pkg, storedFiles, err := f.agents.loadVerifiedStagedSkillPackage(ctx, f.tenantID, decisionID, publishReq)
 		if err != nil {
 			t.Fatalf("loadVerifiedStagedSkillPackage: %v", err)
 		}
@@ -298,13 +309,14 @@ func TestSkillPublishDecisionPostgresR2CrossTenantAndTamperedPayloadProtection(t
 
 	// Tenant B has an in-flight staged Skill package NOT YET committed to any DB table!
 	pkgB := makeTestSkillPackage(t)
-	batchB, refsB, err := tenantB.agents.StageSkillPackageFiles(ctx, tenantB.tenantID, pkgB)
+	decBUncommitted := typedcard.NewDecisionID()
+	refsB, err := tenantB.agents.StageSkillPackageFiles(ctx, tenantB.tenantID, decBUncommitted, pkgB)
 	if err != nil {
 		t.Fatalf("Tenant B StageSkillPackageFiles: %v", err)
 	}
 
 	// Tenant A creates an approved Skill publish decision.
-	decA, _, refsA, _ := tenantA.createApprovedSkillDecision(t, "op_ten_a_tamper")
+	decA, refsA, _ := tenantA.createApprovedSkillDecision(t, "op_ten_a_tamper")
 
 	// Tamper Tenant A's stored request JSON in Postgres to point at Tenant B's in-flight staged blob!
 	var origReq json.RawMessage
@@ -328,10 +340,9 @@ func TestSkillPublishDecisionPostgresR2CrossTenantAndTamperedPayloadProtection(t
 	}
 
 	// Even if CleanupSkillPublishDecision is called directly with a forged request naming Tenant B's batch,
-	// authoritative DB tenant_id + ValidateStagedSkillObjectKey refuses to delete Tenant B's blobs!
+	// authoritative DB tenant_id + ValidateDecisionBoundStagedSkillKey refuses to delete Tenant B's blobs!
 	forgedReq := mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
 		AgentManagementID: tenantA.agentMgmtID,
-		StagingBatchID:    batchB,
 		PackageSHA256:     hex.EncodeToString(pkgB.SHA256[:]),
 		StagedFiles:       refsB,
 	})
@@ -341,7 +352,7 @@ func TestSkillPublishDecisionPostgresR2CrossTenantAndTamperedPayloadProtection(t
 	}
 
 	// Even if decA's DB row is re-sealed with a valid payload_digest pointing at Tenant B's in-flight batch,
-	// independent tenant-tag verification (ValidateStagedSkillObjectKey against decisions.tenant_id) MUST still block deletion!
+	// independent decision-bound key verification MUST still block deletion!
 	var viewA json.RawMessage
 	if err := pool.QueryRow(ctx, `SELECT view FROM decisions WHERE id=$1`, decA).Scan(&viewA); err != nil {
 		t.Fatal(err)
@@ -367,9 +378,9 @@ func TestSkillPublishDecisionPostgresR2CrossTenantAndTamperedPayloadProtection(t
 		t.Fatalf("Tenant B in-flight staged blobs deleted even with re-sealed Tenant A row: %d / 2 remain, want 2 / 2 INTACT", remaining)
 	}
 
-	// Positive control on real PG17: Tenant A's own untampered denied decision cleanly deletes 0/2 of Tenant A's blobs
+	// Positive control on real PG17: Tenant A's own untampered failed decision cleanly deletes 0/2 of Tenant A's blobs
 	// while still leaving Tenant B's 2/2 in-flight staged blobs completely untouched.
-	decAClean, _, refsAClean, _ := tenantA.createApprovedSkillDecision(t, "op_ten_a_clean_fail")
+	decAClean, refsAClean, _ := tenantA.createApprovedSkillDecision(t, "op_ten_a_clean_fail")
 	if _, err := pool.Exec(ctx, `UPDATE decisions SET status='failed', finished_at=clock_timestamp(), result='{"outcome":"policy conflict"}'::jsonb WHERE id=$1`, decAClean); err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +401,7 @@ func TestSkillPublishDecisionPostgresR2CommittedReplayAfterSponsorLoss(t *testin
 		t.Fatal(err)
 	}
 	f := newPGSkillPublishFixture(t, pool, artifacts, "replay_loss")
-	decisionID, _, refs, publishReq := f.createApprovedSkillDecision(t, "op_replay_loss")
+	decisionID, refs, publishReq := f.createApprovedSkillDecision(t, "op_replay_loss")
 
 	// Step 1: Claim executing and commit Skill publication (simulating commit followed by finishDecision rollback).
 	if _, err := pool.Exec(ctx, `UPDATE decisions SET status='executing' WHERE id=$1`, decisionID); err != nil {

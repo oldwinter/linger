@@ -62,6 +62,10 @@ type Service struct {
 	// cleanups release staged resources when a decision ends without taking effect
 	// (denied, expired, or terminal failed).
 	cleanups map[string]DecisionCleanupHook
+	// failureReconcilers run inside finishDecision's locked transaction before a
+	// failed transition commits so an already-committed domain side effect
+	// promotes the decision to succeeded instead of recording a stale failure.
+	failureReconcilers map[string]DecisionFailureReconciler
 	// cleanupTimeout optionally overrides decisionCleanupTimeout in unit tests.
 	cleanupTimeout time.Duration
 	// herdrDeliverer types herdr answer cards' answers; the app installs it.
@@ -97,6 +101,12 @@ type DecisionSettledHook func(ctx context.Context, event DecisionSettledEvent) e
 // tenantID is the authoritative tenant column from the committed decision row.
 type DecisionCleanupHook func(ctx context.Context, tenantID, decisionID, status string, request json.RawMessage)
 
+// DecisionFailureReconciler inspects domain state inside finishDecision's
+// locked transaction (while holding decisions FOR UPDATE) before a terminal
+// failed status commits. Returning (result, true, nil) with result.Status ==
+// "succeeded" promotes the decision to succeeded and prevents stale failures.
+type DecisionFailureReconciler func(ctx context.Context, tx pgx.Tx, claim ClaimedDecision) (DecisionResult, bool, error)
+
 // decisionCleanupTimeout bounds detached post-commit resource cleanup so
 // request cancellation or short caller request deadlines cannot strand staged
 // objects while shutdown stays bounded.
@@ -114,6 +124,31 @@ func (s *Service) RegisterDecisionCleanup(kind string, hook DecisionCleanupHook)
 	}
 	s.cleanups[kind] = hook
 	s.mu.Unlock()
+}
+
+// RegisterDecisionFailureReconciler installs a transaction-scoped reconciler
+// invoked inside finishDecision while holding the decision row lock before
+// committing a failed status.
+func (s *Service) RegisterDecisionFailureReconciler(kind string, reconciler DecisionFailureReconciler) {
+	if s == nil || kind == "" || reconciler == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.failureReconcilers == nil {
+		s.failureReconcilers = make(map[string]DecisionFailureReconciler)
+	}
+	s.failureReconcilers[kind] = reconciler
+	s.mu.Unlock()
+}
+
+func (s *Service) decisionFailureReconciler(kind string) DecisionFailureReconciler {
+	if s == nil || kind == "" {
+		return nil
+	}
+	s.mu.RLock()
+	reconciler := s.failureReconcilers[kind]
+	s.mu.RUnlock()
+	return reconciler
 }
 
 func (s *Service) effectiveDecisionCleanupTimeout() time.Duration {
