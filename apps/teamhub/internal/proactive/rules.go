@@ -218,6 +218,10 @@ var ErrInvalidRule = errors.New("proactive rule command is invalid")
 // ErrRuleLimitReached means the Human's proactive rule book already holds the maximum allowed rules.
 var ErrRuleLimitReached = errors.New("proactive rule limit reached")
 
+// errGuidelineStoreUnavailable distinguishes a nil Service or database pool from
+// input validation failures so nil-pool unit tests cannot false-pass.
+var errGuidelineStoreUnavailable = errors.New("proactive guideline store is unavailable")
+
 // ShadowDivergence is one matter a Run judged differently from a shadow rule.
 type ShadowDivergence struct {
 	ID               string    `json:"id"`
@@ -415,7 +419,7 @@ func isValidPGText(value string) bool {
 
 func (s *Service) withGuidelineLock(ctx context.Context, owner Owner, fn func(q *store.Queries) error) error {
 	if s == nil || s.pool == nil {
-		return ErrInvalidRule
+		return errGuidelineStoreUnavailable
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -578,24 +582,18 @@ func (s *Service) DeleteRuleIfExists(ctx context.Context, owner Owner, ruleID st
 	return err
 }
 
-// RecordMomentClue records or increments a quiet learning clue in the owner's
-// proactive guideline book so nightly Dreaming can generalize patterns into
-// shadow rules without polluting permanent Human-authored rule slots.
-func (s *Service) RecordMomentClue(ctx context.Context, owner Owner, clue Clue, changeNote string) (Clue, error) {
-	if s == nil {
-		return Clue{}, ErrInvalidRule
-	}
+func validateAndNormalizeMomentClueInput(owner Owner, clue Clue, changeNote string) (Clue, string, error) {
 	if strings.TrimSpace(owner.TenantID) == "" || strings.TrimSpace(owner.ActorID) == "" ||
 		!isValidPGText(owner.TenantID) || !isValidPGText(owner.ActorID) {
-		return Clue{}, ErrInvalidRule
+		return Clue{}, "", ErrInvalidRule
 	}
 	if !isValidPGText(clue.Matter) || !isValidPGText(clue.Kind) || !isValidPGText(clue.LastSeen) || !isValidPGText(changeNote) {
-		return Clue{}, ErrInvalidRule
+		return Clue{}, "", ErrInvalidRule
 	}
 	var clueTime *string
 	if clue.Time != nil {
 		if !isValidPGText(*clue.Time) {
-			return Clue{}, ErrInvalidRule
+			return Clue{}, "", ErrInvalidRule
 		}
 		trimmedTime := strings.TrimSpace(*clue.Time)
 		if utf8.RuneCountInString(trimmedTime) > maxClueTimeRunes {
@@ -607,7 +605,7 @@ func (s *Service) RecordMomentClue(ctx context.Context, owner Owner, clue Clue, 
 	}
 	matter := strings.TrimSpace(clue.Matter)
 	if matter == "" {
-		return Clue{}, ErrInvalidRule
+		return Clue{}, "", ErrInvalidRule
 	}
 	if utf8.RuneCountInString(matter) > maxClueMatterRunes {
 		matter = strings.TrimSpace(string([]rune(matter)[:maxClueMatterRunes]))
@@ -622,14 +620,33 @@ func (s *Service) RecordMomentClue(ctx context.Context, owner Owner, clue Clue, 
 	switch clue.Leaning {
 	case "remind_directly", "track_for_follow_up", "stay_silent":
 	default:
-		return Clue{}, ErrInvalidRule
+		return Clue{}, "", ErrInvalidRule
 	}
 	note := strings.TrimSpace(changeNote)
 	if utf8.RuneCountInString(note) > maxChangeNoteRunes {
-		return Clue{}, ErrInvalidRule
+		return Clue{}, "", ErrInvalidRule
 	}
 	if note == "" {
 		note = "recorded clue from Moments feedback"
+	}
+	return Clue{
+		Matter:  matter,
+		Kind:    kind,
+		Time:    clueTime,
+		Leaning: clue.Leaning,
+	}, note, nil
+}
+
+// RecordMomentClue records or increments a quiet learning clue in the owner's
+// proactive guideline book so nightly Dreaming can generalize patterns into
+// shadow rules without polluting permanent Human-authored rule slots.
+func (s *Service) RecordMomentClue(ctx context.Context, owner Owner, clue Clue, changeNote string) (Clue, error) {
+	normalized, note, err := validateAndNormalizeMomentClueInput(owner, clue, changeNote)
+	if err != nil {
+		return Clue{}, err
+	}
+	if s == nil {
+		return Clue{}, errGuidelineStoreUnavailable
 	}
 	for attempt := 0; ; attempt++ {
 		var saved Clue
@@ -654,27 +671,27 @@ func (s *Service) RecordMomentClue(ctx context.Context, owner Owner, clue Clue, 
 				if item.LastSeen != "" && item.LastSeen < cutoff {
 					continue
 				}
-				if strings.EqualFold(strings.TrimSpace(item.Kind), kind) &&
-					strings.EqualFold(strings.TrimSpace(item.Matter), matter) {
+				if strings.EqualFold(strings.TrimSpace(item.Kind), normalized.Kind) &&
+					strings.EqualFold(strings.TrimSpace(item.Matter), normalized.Matter) {
 					matchedIdx = len(kept)
 				}
 				kept = append(kept, item)
 			}
 
 			if matchedIdx >= 0 {
-				kept[matchedIdx].Leaning = clue.Leaning
+				kept[matchedIdx].Leaning = normalized.Leaning
 				kept[matchedIdx].Seen++
 				kept[matchedIdx].LastSeen = today
-				if clueTime != nil {
-					kept[matchedIdx].Time = clueTime
+				if normalized.Time != nil {
+					kept[matchedIdx].Time = normalized.Time
 				}
 				saved = kept[matchedIdx]
 			} else {
 				saved = Clue{
-					Matter:   matter,
-					Kind:     kind,
-					Time:     clueTime,
-					Leaning:  clue.Leaning,
+					Matter:   normalized.Matter,
+					Kind:     normalized.Kind,
+					Time:     normalized.Time,
+					Leaning:  normalized.Leaning,
 					Seen:     1,
 					LastSeen: today,
 				}

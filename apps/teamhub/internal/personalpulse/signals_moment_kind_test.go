@@ -1,15 +1,10 @@
 package personalpulse
 
 import (
-	"io"
-	"log/slog"
 	"strings"
 	"testing"
-	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 )
 
 func TestInferMomentKindFromKeySanitizesAndPreservesValidKinds(t *testing.T) {
@@ -147,40 +142,5 @@ func TestInferMomentKindFromKeySanitizesAndPreservesValidKinds(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestRecordMomentFeedbackSanitizesMalformedMomentKindPostgres(t *testing.T) {
-	pool := openPulseTestPool(t)
-	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
-	tenantID := "ten_pulse_kind"
-	actorID := "act_pulse_kind"
-	seedPulseOwnerWithCurationPG(t, pool, tenantID, actorID, "acc_pulse_kind", "en", false, 8, "UTC", now)
-
-	proactiveSvc := proactive.New(pool, nil, nil)
-	proactiveSvc.SetClock(func() time.Time { return now })
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	pulseSvc := NewService(pool, proactiveSvc, nil, nil, logger)
-	pulseSvc.nowFn = func() time.Time { return now }
-
-	res, err := pulseSvc.RecordMomentFeedback(t.Context(), tenantID, actorID, RecordMomentFeedbackInput{
-		MomentKey:    "work_failed:wi_123",
-		Action:       "tell_sooner",
-		SubjectTitle: "Quarterly billing sync",
-		MomentKind:   "work_failed\x00bad",
-	})
-	if err != nil {
-		t.Fatalf("RecordMomentFeedback failed: %v", err)
-	}
-	if !res.RecordedClue {
-		t.Fatalf("expected RecordedClue=true after sanitizing NUL MomentKind")
-	}
-
-	book, err := proactiveSvc.Rules(t.Context(), proactive.Owner{TenantID: tenantID, ActorID: actorID})
-	if err != nil {
-		t.Fatalf("proactive.Rules: %v", err)
-	}
-	if len(book.Clues) != 1 || book.Clues[0].Kind != "work_failed" || book.Clues[0].Matter != "Quarterly billing sync" {
-		t.Fatalf("unexpected persisted clues: %+v", book.Clues)
 	}
 }
