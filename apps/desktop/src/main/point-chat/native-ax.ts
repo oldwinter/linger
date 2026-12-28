@@ -69,6 +69,8 @@ interface QueuedHoverRequest {
 const READY_PROTOCOL = "linger-cg-query-v1";
 const DARWIN_HOVER_TIMEOUT_MS = 450;
 const WIN32_HOVER_TIMEOUT_MS = 550;
+const WIN32_LIST_WINDOWS_TIMEOUT_MS = 1_500;
+const WIN32_FIRST_QUERY_TIMEOUT_MS = 2_500;
 const LINUX_HOVER_TIMEOUT_MS = 300;
 const DEFAULT_MAX_CONSECUTIVE_TIMEOUTS = 3;
 const EXTRACT_CONTEXT_TIMEOUT_MS = 450;
@@ -99,11 +101,14 @@ class JsonLinePointBridge implements PointNativeBridge {
   ) => NativePointRect;
   private readonly idleTimeoutMs: number;
   private readonly hoverTimeoutMs: number;
+  private readonly listWindowsTimeoutMs: number;
+  private readonly firstQueryTimeoutMs: number;
   private readonly maxConsecutiveTimeouts: number;
   private readonly onHelperStderrChunk?: () => void;
 
   private child: ChildProcessWithoutNullStreams | null = null;
   private ready = false;
+  private hasCompletedQueryOnChild = false;
   private startPromise: Promise<boolean> | null = null;
   private stdoutBuffer = "";
   private readonly stderrBuffer = new StderrTailBuffer(MAX_STDERR_TAIL_CHARS);
@@ -130,6 +135,8 @@ class JsonLinePointBridge implements PointNativeBridge {
       readonly physicalToDipRect?: (rect: NativePointRect) => NativePointRect;
       readonly idleTimeoutMs: number;
       readonly hoverTimeoutMs: number;
+      readonly listWindowsTimeoutMs: number;
+      readonly firstQueryTimeoutMs: number;
       readonly maxConsecutiveTimeouts: number;
       readonly onHelperStderrChunk?: () => void;
     },
@@ -140,6 +147,8 @@ class JsonLinePointBridge implements PointNativeBridge {
     this.physicalToDipRect = options.physicalToDipRect;
     this.idleTimeoutMs = options.idleTimeoutMs;
     this.hoverTimeoutMs = options.hoverTimeoutMs;
+    this.listWindowsTimeoutMs = options.listWindowsTimeoutMs;
+    this.firstQueryTimeoutMs = options.firstQueryTimeoutMs;
     this.maxConsecutiveTimeouts = options.maxConsecutiveTimeouts;
     this.onHelperStderrChunk = options.onHelperStderrChunk;
   }
@@ -241,7 +250,7 @@ class JsonLinePointBridge implements PointNativeBridge {
         },
         exclude_pids: input.excludePids,
       },
-      this.hoverTimeoutMs,
+      this.listWindowsTimeoutMs,
     );
     if (!raw || raw[UNSUPPORTED_OPTIONAL_OP_KEY] === true) {
       return null;
@@ -583,6 +592,7 @@ class JsonLinePointBridge implements PointNativeBridge {
 
       this.child = child;
       this.ready = false;
+      this.hasCompletedQueryOnChild = false;
       this.consecutiveTimeouts = 0;
       this.stdoutBuffer = "";
       this.stderrBuffer.clear();
@@ -727,6 +737,7 @@ class JsonLinePointBridge implements PointNativeBridge {
     this.pending.delete(idKey);
     clearTimeout(entry.timer);
     this.consecutiveTimeouts = 0;
+    this.hasCompletedQueryOnChild = true;
 
     if (msg.ok === false) {
       if (msg.error === "unsupported_op") {
@@ -758,6 +769,16 @@ class JsonLinePointBridge implements PointNativeBridge {
     this.scheduleIdleShutdown();
   }
 
+  private resolveQueryTimeoutMs(baseTimeoutMs: number): number {
+    if (
+      !this.hasCompletedQueryOnChild &&
+      this.firstQueryTimeoutMs > baseTimeoutMs
+    ) {
+      return this.firstQueryTimeoutMs;
+    }
+    return baseTimeoutMs;
+  }
+
   private async sendRequest(
     body: Record<string, unknown>,
     timeoutMs: number,
@@ -767,6 +788,8 @@ class JsonLinePointBridge implements PointNativeBridge {
     if (!started || !this.child || !this.ready) return null;
 
     const activeChild = this.child;
+    const effectiveTimeoutMs = this.resolveQueryTimeoutMs(timeoutMs);
+    const isFirstQuery = !this.hasCompletedQueryOnChild;
     this.clearIdleTimer();
     const id = `pt_req_${++this.nextRequestSeq}`;
     const line = `${JSON.stringify({ ...body, id })}\n`;
@@ -777,7 +800,8 @@ class JsonLinePointBridge implements PointNativeBridge {
         this.consecutiveTimeouts += 1;
         this.log?.warn("point-chat native helper request timed out", {
           op: body.op,
-          timeoutMs,
+          timeoutMs: effectiveTimeoutMs,
+          firstQuery: isFirstQuery,
           consecutiveTimeouts: this.consecutiveTimeouts,
         });
         resolve(null);
@@ -786,8 +810,10 @@ class JsonLinePointBridge implements PointNativeBridge {
           this.consecutiveTimeouts >= this.maxConsecutiveTimeouts
         ) {
           this.teardownChild(true);
+        } else {
+          this.scheduleIdleShutdown();
         }
-      }, timeoutMs);
+      }, effectiveTimeoutMs);
       timer.unref();
 
       this.pending.set(id, {
@@ -816,6 +842,7 @@ class JsonLinePointBridge implements PointNativeBridge {
     if (this.child !== exited) return;
     this.child = null;
     this.ready = false;
+    this.hasCompletedQueryOnChild = false;
     this.consecutiveTimeouts = 0;
     this.stdoutBuffer = "";
     this.stderrBuffer.clear();
@@ -837,6 +864,7 @@ class JsonLinePointBridge implements PointNativeBridge {
     const child = this.child;
     this.child = null;
     this.ready = false;
+    this.hasCompletedQueryOnChild = false;
     this.consecutiveTimeouts = 0;
     this.stdoutBuffer = "";
     this.stderrBuffer.clear();
@@ -901,11 +929,24 @@ export function createPointNativeBridge(
       : options.platform === "linux"
         ? LINUX_HOVER_TIMEOUT_MS
         : DARWIN_HOVER_TIMEOUT_MS;
-  const hoverTimeoutMs =
+  const explicitHoverTimeout =
     typeof options.hoverTimeoutMs === "number" &&
     Number.isFinite(options.hoverTimeoutMs)
       ? Math.max(20, Math.trunc(options.hoverTimeoutMs))
-      : defaultHoverTimeoutMs;
+      : undefined;
+  const hoverTimeoutMs = explicitHoverTimeout ?? defaultHoverTimeoutMs;
+  const listWindowsTimeoutMs =
+    explicitHoverTimeout ??
+    (options.platform === "win32"
+      ? WIN32_LIST_WINDOWS_TIMEOUT_MS
+      : hoverTimeoutMs);
+  const firstQueryTimeoutMs =
+    typeof options.firstQueryTimeoutMs === "number" &&
+    Number.isFinite(options.firstQueryTimeoutMs)
+      ? Math.max(20, Math.trunc(options.firstQueryTimeoutMs))
+      : options.platform === "win32"
+        ? WIN32_FIRST_QUERY_TIMEOUT_MS
+        : 0;
   const maxConsecutiveTimeouts =
     typeof options.maxConsecutiveTimeouts === "number" &&
     Number.isFinite(options.maxConsecutiveTimeouts)
@@ -923,6 +964,8 @@ export function createPointNativeBridge(
       : undefined,
     idleTimeoutMs,
     hoverTimeoutMs,
+    listWindowsTimeoutMs,
+    firstQueryTimeoutMs,
     maxConsecutiveTimeouts,
     onHelperStderrChunk: options.onHelperStderrChunk,
   });

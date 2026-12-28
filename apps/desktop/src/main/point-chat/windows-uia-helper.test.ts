@@ -584,6 +584,107 @@ describe("windows-uia-helper", () => {
     }
   });
 
+  it("uses dedicated first-query budget after spawn/respawn while keeping steady-state hover budget and distinct query timeout handling", async () => {
+    const dir = tempDirectory();
+    const pidLog = path.join(dir, "pids.txt");
+    const helperPath = path.join(dir, "first-query-budget-helper.mjs");
+    writeFileSync(
+      helperPath,
+      `
+      import { appendFileSync } from "node:fs";
+      import readline from "node:readline";
+
+      appendFileSync(${JSON.stringify(pidLog)}, String(process.pid) + "\\n");
+      process.stdout.write(JSON.stringify({ ready: "linger-cg-query-v1" }) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        const req = JSON.parse(line);
+        const delayMs = req.x === 220 ? 220 : 5;
+        setTimeout(() => {
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: true,
+            kind: "ax_element",
+            token: "pt_" + req.x,
+            app_name: "Demo",
+            is_secure: false,
+            bounds: { x: req.x, y: req.y, width: 100, height: 40 },
+            depth_index: 0,
+            max_depth_index: 0,
+          }) + "\\n");
+        }, delayMs);
+      });
+      `,
+      "utf8",
+    );
+
+    const log = createSilentLog();
+    const bridge = track(
+      createPointNativeBridge({
+        platform: "win32",
+        helperBinaryPath: helperPath,
+        idleTimeoutMs: 80,
+        hoverTimeoutMs: 100,
+        firstQueryTimeoutMs: 600,
+        log,
+      }),
+    );
+
+    // 1. First post-spawn query (220ms > 100ms hoverTimeoutMs, < 600ms firstQueryTimeoutMs) succeeds.
+    const first = await bridge.hoverAt({ x: 220, y: 10, excludePids: [] });
+    expect(first?.token).toBe("pt_220");
+
+    // 2. Steady-state query (220ms > 100ms) times out cleanly as a request timeout (not startup timeout).
+    const timedOut = await bridge.hoverAt({ x: 220, y: 10, excludePids: [] });
+    expect(timedOut).toBeNull();
+    expect(log.warn).toHaveBeenCalledWith(
+      "point-chat native helper request timed out",
+      expect.objectContaining({
+        op: "point_element_at",
+        timeoutMs: 100,
+        firstQuery: false,
+        consecutiveTimeouts: 1,
+      }),
+    );
+    expect(
+      log.warn.mock.calls.some(
+        (args) => args[0] === "point-chat native helper ready banner timed out",
+      ),
+    ).toBe(false);
+
+    // 3. Subsequent fast query succeeds on the same live helper PID without respawning.
+    const steady = await bridge.hoverAt({ x: 10, y: 10, excludePids: [] });
+    expect(steady?.token).toBe("pt_10");
+    expect(readFileSync(pidLog, "utf8").trim().split("\n")).toHaveLength(1);
+
+    // 4. Wait for idle shutdown, then verify respawned helper again gets firstQueryTimeoutMs.
+    const shutdownDeadline = Date.now() + 2_000;
+    while (
+      Date.now() < shutdownDeadline &&
+      !log.info.mock.calls.some(
+        (args) => args[0] === "point-chat native helper idle shutdown",
+      )
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(
+      log.info.mock.calls.some(
+        (args) => args[0] === "point-chat native helper idle shutdown",
+      ),
+    ).toBe(true);
+
+    const respawnFirst = await bridge.hoverAt({
+      x: 220,
+      y: 20,
+      excludePids: [],
+    });
+    expect(respawnFirst?.token).toBe("pt_220");
+    const pids = readFileSync(pidLog, "utf8").trim().split("\n");
+    expect(pids).toHaveLength(2);
+    expect(pids[0]).not.toBe(pids[1]);
+  });
+
   const describeWin32 = process.platform === "win32" ? describe : describe.skip;
 
   describeWin32("real Windows PowerShell 5.1 UIA assembly cache", () => {
@@ -593,15 +694,12 @@ describe("windows-uia-helper", () => {
       const expectedArch = resolveExpectedWindowsPowerShellArch();
       const log = createSilentLog();
 
-      // 1. Cold start + idle respawn warm hit + real UIA query.
+      // 1. Cold start + idle respawn warm hit + real UIA query using production default ready/query budgets.
       const bridge = track(
         createPointNativeBridge({
           platform: "win32",
           cacheDir,
           idleTimeoutMs: 150,
-          hoverTimeoutMs: 5_000,
-          coldReadyTimeoutMs: 45_000,
-          warmReadyTimeoutMs: 20_000,
           log,
         }),
       );
@@ -674,9 +772,6 @@ describe("windows-uia-helper", () => {
         createPointNativeBridge({
           platform: "win32",
           cacheDir,
-          hoverTimeoutMs: 5_000,
-          coldReadyTimeoutMs: 45_000,
-          warmReadyTimeoutMs: 20_000,
           log,
         }),
       );
@@ -697,9 +792,6 @@ describe("windows-uia-helper", () => {
         createPointNativeBridge({
           platform: "win32",
           cacheDir,
-          hoverTimeoutMs: 5_000,
-          coldReadyTimeoutMs: 45_000,
-          warmReadyTimeoutMs: 45_000,
           log,
         }),
       );
@@ -723,9 +815,6 @@ describe("windows-uia-helper", () => {
           createPointNativeBridge({
             platform: "win32",
             cacheDir: raceCacheDir,
-            hoverTimeoutMs: 5_000,
-            coldReadyTimeoutMs: 45_000,
-            warmReadyTimeoutMs: 20_000,
             log,
           }),
         ),
@@ -762,8 +851,6 @@ describe("windows-uia-helper", () => {
         createPointNativeBridge({
           platform: "win32",
           cacheDir: junctionDir,
-          hoverTimeoutMs: 5_000,
-          coldReadyTimeoutMs: 45_000,
           log,
         }),
       );

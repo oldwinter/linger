@@ -168,6 +168,7 @@ export interface PointNativeBridgeOptions {
   readonly physicalToDipRect?: (rect: NativePointRect) => NativePointRect;
   readonly idleTimeoutMs?: number;
   readonly hoverTimeoutMs?: number;
+  readonly firstQueryTimeoutMs?: number;
   readonly maxConsecutiveTimeouts?: number;
   readonly readyTimeoutMs?: number;
   readonly coldReadyTimeoutMs?: number;
