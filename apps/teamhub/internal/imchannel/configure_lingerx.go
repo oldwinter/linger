@@ -321,15 +321,11 @@ func (s *Service) ConfigureProvider(
 	if testRes.BotUsername != "" {
 		normCfg["bot_username"] = testRes.BotUsername
 	}
-	if label, _ := normCfg["display_label"].(string); strings.TrimSpace(label) == "" {
-		switch {
-		case testRes.DisplayLabel != "":
-			normCfg["display_label"] = testRes.DisplayLabel
-		case testRes.BotUsername != "":
-			normCfg["display_label"] = "@" + testRes.BotUsername
-		default:
-			normCfg["display_label"] = desc.DisplayName
-		}
+	rawDisplayLabel, _ := normCfg["display_label"].(string)
+	if label := resolveConfiguredDisplayLabel(rawDisplayLabel, testRes.DisplayLabel, testRes.BotUsername, desc.DisplayName); label != "" {
+		normCfg["display_label"] = label
+	} else {
+		delete(normCfg, "display_label")
 	}
 	// Never allow caller-supplied remote_user_id to bypass owner pairing-code claiming.
 	delete(normCfg, "remote_user_id")
@@ -406,6 +402,21 @@ func (s *Service) ConfigureProvider(
 		return res, revokeErr
 	}
 	return res, nil
+}
+
+func resolveConfiguredDisplayLabel(customLabel, nodeDisplayLabel, botUsername, providerDisplayName string) string {
+	if label := normalizeUTF8DisplayText(customLabel, imChannelDisplayLabelMaxBytes); label != "" {
+		return label
+	}
+	if label := normalizeUTF8DisplayText(nodeDisplayLabel, imChannelDisplayLabelMaxBytes); label != "" {
+		return label
+	}
+	if cleanUser := normalizeUTF8DisplayText(botUsername, imChannelDisplayLabelMaxBytes); cleanUser != "" {
+		if label := normalizeUTF8DisplayText("@"+cleanUser, imChannelDisplayLabelMaxBytes); label != "" {
+			return label
+		}
+	}
+	return normalizeUTF8DisplayText(providerDisplayName, imChannelDisplayLabelMaxBytes)
 }
 
 // preserveSelfHostedEdit keeps the encrypted token and non-secret endpoint

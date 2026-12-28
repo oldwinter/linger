@@ -2,6 +2,7 @@ package imchannel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -334,15 +335,298 @@ func TestProviderDisplayLabelUTF8BoundaryTruncationAndIdempotence(t *testing.T) 
 			{"display_label": strings.Repeat("a", 127) + "\tb"},
 			{"display_label": 42},
 			{"card_template_id": "tpl\x01bad"},
+			{"card_template_id": "tpl\x00bad"},
+			{"card_template_id": "tpl\xffbad"},
+			{"card_template_id": strings.Repeat("c", dingTalkCardTemplateMaxLen+1)},
+			{"card_template_id": strings.Repeat("a", dingTalkCardTemplateMaxLen-1) + "\u00e9"},
+			{"card_template_id": 123},
 		} {
 			if _, err := desc.NormalizeConfig(bad); !errors.Is(err, ErrInvalid) {
 				t.Fatalf("expected ErrInvalid for DingTalk config %#v, got %v", bad, err)
 			}
 		}
-		longCard := strings.Repeat("c", dingTalkCardTemplateMaxLen+5)
-		cfg, err := desc.NormalizeConfig(map[string]any{"card_template_id": longCard})
-		if err != nil || cfg["card_template_id"] != strings.Repeat("c", dingTalkCardTemplateMaxLen) {
-			t.Fatalf("DingTalk card_template_id behavior changed: %#v, %v", cfg, err)
+
+		// Valid card_template_id values up to 256 bytes are accepted verbatim without losing bytes.
+		exactASCII := strings.Repeat("c", dingTalkCardTemplateMaxLen)
+		exactUTF8 := strings.Repeat("a", dingTalkCardTemplateMaxLen-2) + "\u00e9" // 256 bytes
+		for _, tc := range []struct {
+			name  string
+			input string
+			want  string
+		}{
+			{name: "exact_256_ascii", input: exactASCII, want: exactASCII},
+			{name: "exact_256_utf8", input: exactUTF8, want: exactUTF8},
+			{name: "trimmed_valid", input: "  tpl_exact  ", want: "tpl_exact"},
+		} {
+			cfg, err := desc.NormalizeConfig(map[string]any{"card_template_id": tc.input})
+			if err != nil || cfg["card_template_id"] != tc.want {
+				t.Fatalf("DingTalk card_template_id %s = (%#v, %v), want %q", tc.name, cfg, err, tc.want)
+			}
+		}
+
+		// Optional/blank card_template_id remains omitted for default Markdown card semantics.
+		for _, blank := range []map[string]any{
+			{},
+			{"card_template_id": ""},
+			{"card_template_id": "   \t  "},
+			{"card_template_id": nil},
+		} {
+			cfg, err := desc.NormalizeConfig(blank)
+			if err != nil {
+				t.Fatalf("DingTalk optional card_template_id %#v failed: %v", blank, err)
+			}
+			if _, present := cfg["card_template_id"]; present {
+				t.Fatalf("DingTalk optional card_template_id %#v unexpectedly present: %#v", blank, cfg)
+			}
+		}
+	})
+}
+
+func TestConfigureProviderDisplayLabelFallbackAndDingTalkCardTemplateRejection(t *testing.T) {
+	t.Parallel()
+
+	hanzi43 := strings.Repeat("\u4e2d", 43) // 129 bytes
+	hanzi42 := strings.Repeat("\u4e2d", 42) // 126 bytes
+
+	t.Run("fallback_display_label_sanitization_truncation_and_priority", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name            string
+			customLabel     string
+			nodeLabel       string
+			botID           string
+			botUsername     string
+			wantDisplay     string
+			wantBotUsername string
+			wantBotID       string
+		}{
+			{
+				name:            "custom_label_wins_over_fallbacks",
+				customLabel:     "  Custom Bot  ",
+				nodeLabel:       "Node Label",
+				botID:           "bot_100",
+				botUsername:     "real_bot",
+				wantDisplay:     "Custom Bot",
+				wantBotUsername: "real_bot",
+				wantBotID:       "bot_100",
+			},
+			{
+				name:            "node_display_label_43_hanzi_129b_truncated_on_rune_boundary",
+				customLabel:     "",
+				nodeLabel:       hanzi43,
+				botID:           "bot_101",
+				botUsername:     "real_bot",
+				wantDisplay:     hanzi42,
+				wantBotUsername: "real_bot",
+				wantBotID:       "bot_101",
+			},
+			{
+				name:            "custom_cleaned_empty_falls_back_to_sanitized_node_label",
+				customLabel:     " \x00\xff ",
+				nodeLabel:       "Node\x00Label\xff",
+				botID:           "bot_102",
+				botUsername:     "real_bot",
+				wantDisplay:     "NodeLabel",
+				wantBotUsername: "real_bot",
+				wantBotID:       "bot_102",
+			},
+			{
+				name:            "node_display_label_whitespace_does_not_swallow_bot_username",
+				customLabel:     "   ",
+				nodeLabel:       "   \t\n  ",
+				botID:           "bot_103",
+				botUsername:     "real_bot",
+				wantDisplay:     "@real_bot",
+				wantBotUsername: "real_bot",
+				wantBotID:       "bot_103",
+			},
+			{
+				name:            "node_display_label_cleaned_empty_falls_back_to_43_hanzi_bot_username",
+				customLabel:     "",
+				nodeLabel:       "\x00\xff",
+				botID:           "bot_104",
+				botUsername:     hanzi43,
+				wantDisplay:     "@" + hanzi42,
+				wantBotUsername: hanzi43,
+				wantBotID:       "bot_104",
+			},
+			{
+				name:            "bot_username_126_ascii_plus_e_acute_capped_in_final_at_form",
+				customLabel:     "",
+				nodeLabel:       "",
+				botID:           "bot_105",
+				botUsername:     strings.Repeat("a", 126) + "\u00e9", // 128B raw -> 129B with '@'
+				wantDisplay:     "@" + strings.Repeat("a", 126),      // 127B valid UTF-8
+				wantBotUsername: strings.Repeat("a", 126) + "\u00e9",
+				wantBotID:       "bot_105",
+			},
+			{
+				name:            "bot_username_128_ascii_capped_in_final_at_form",
+				customLabel:     "",
+				nodeLabel:       "",
+				botID:           "bot_106",
+				botUsername:     strings.Repeat("a", 128),
+				wantDisplay:     "@" + strings.Repeat("a", 127),
+				wantBotUsername: strings.Repeat("a", 128),
+				wantBotID:       "bot_106",
+			},
+			{
+				name:            "whitespace_bot_username_with_empty_node_label_never_produces_lone_at",
+				customLabel:     "",
+				nodeLabel:       "",
+				botID:           "bot_107",
+				botUsername:     "   \t ",
+				wantDisplay:     "Telegram",
+				wantBotUsername: "   \t ",
+				wantBotID:       "bot_107",
+			},
+			{
+				name:            "whitespace_node_label_and_bot_username_falls_back_to_provider_default",
+				customLabel:     "",
+				nodeLabel:       "   ",
+				botID:           "bot_107b",
+				botUsername:     "   \t ",
+				wantDisplay:     "Telegram",
+				wantBotUsername: "   \t ",
+				wantBotID:       "bot_107b",
+			},
+			{
+				name:            "nul_invalid_bot_username_never_produces_lone_at_or_nul",
+				customLabel:     "",
+				nodeLabel:       "\x00",
+				botID:           "bot_108",
+				botUsername:     "\x00\xff",
+				wantDisplay:     "Telegram",
+				wantBotUsername: "\x00\ufffd", // json.Marshal encodes untouched raw 0xff as U+FFFD while preserving 0x00
+				wantBotID:       "bot_108",
+			},
+			{
+				name:            "all_empty_uses_provider_display_name",
+				customLabel:     "",
+				nodeLabel:       "",
+				botID:           "bot_109",
+				botUsername:     "",
+				wantDisplay:     "Telegram",
+				wantBotUsername: "",
+				wantBotID:       "bot_109",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				fs := newFakeStore()
+				fn := &fakeNode{testResult: NodeTestResult{
+					OK:           true,
+					BotID:        tc.botID,
+					BotUsername:  tc.botUsername,
+					DisplayLabel: tc.nodeLabel,
+				}}
+				svc := New(fs, &fakeCollab{}, &fakeDecisions{}, testSecretBox(t), fn, nil)
+				cfgInput := map[string]any{}
+				if tc.customLabel != "" {
+					cfgInput["display_label"] = tc.customLabel
+				}
+				res, err := svc.ConfigureProvider(
+					context.Background(),
+					"ten_1", "acc_1", "act_1", "telegram",
+					map[string]any{"bot_token": "12345:AAH_fallback_utf8_token_123456"},
+					cfgInput,
+				)
+				if err != nil {
+					t.Fatalf("ConfigureProvider: %v", err)
+				}
+				stored := fs.bindings[res.Binding.ID]
+				var cfg map[string]any
+				if err := json.Unmarshal(stored.ConfigJson, &cfg); err != nil {
+					t.Fatalf("unmarshal stored ConfigJson: %v", err)
+				}
+				gotDisplay, _ := cfg["display_label"].(string)
+				if !utf8.ValidString(gotDisplay) || strings.ContainsRune(gotDisplay, 0) || len(gotDisplay) > imChannelDisplayLabelMaxBytes {
+					t.Fatalf("stored display_label unsafe: %q (len=%d valid=%v)", gotDisplay, len(gotDisplay), utf8.ValidString(gotDisplay))
+				}
+				if gotDisplay != tc.wantDisplay {
+					t.Fatalf("stored display_label = %q (len=%d), want %q (len=%d)", gotDisplay, len(gotDisplay), tc.wantDisplay, len(tc.wantDisplay))
+				}
+				if res.Binding.DisplayLabel != tc.wantDisplay {
+					t.Fatalf("returned DisplayLabel = %q, want %q", res.Binding.DisplayLabel, tc.wantDisplay)
+				}
+				gotBotID, _ := cfg["bot_id"].(string)
+				if gotBotID != tc.wantBotID {
+					t.Fatalf("stored bot_id = %q, want %q", gotBotID, tc.wantBotID)
+				}
+				gotBotUsername, _ := cfg["bot_username"].(string)
+				if gotBotUsername != tc.wantBotUsername {
+					t.Fatalf("stored bot_username = %q, want %q (must not be rewritten)", gotBotUsername, tc.wantBotUsername)
+				}
+			})
+		}
+	})
+
+	t.Run("dingtalk_invalid_card_template_id_has_no_persistence_or_side_effects", func(t *testing.T) {
+		t.Parallel()
+		box := testSecretBox(t)
+		existingSealed, err := box.Seal([]byte(`{"client_id":"cli_orig","client_secret":"sec_orig"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		existingCfgJSON := []byte(`{"bot_id":"cli_orig","card_template_id":"tpl_orig","display_label":"Orig DingTalk"}`)
+		fs := newFakeStore()
+		fs.bindings["imc_dt_orig"] = store.ImChannelBinding{
+			ID:                "imc_dt_orig",
+			TenantID:          "ten_1",
+			AccountID:         "acc_1",
+			HumanActorID:      "act_1",
+			Provider:          "dingtalk",
+			Enabled:           true,
+			SealedCredentials: existingSealed,
+			ConfigJson:        append([]byte(nil), existingCfgJSON...),
+		}
+		fn := &fakeNode{testResult: NodeTestResult{OK: true, BotID: "cli_orig", BotUsername: "cli_orig"}}
+		svc := New(fs, &fakeCollab{}, &fakeDecisions{}, box, fn, nil)
+
+		invalidIDs := []string{
+			strings.Repeat("a", dingTalkCardTemplateMaxLen-1) + "\u00e9", // 255 ASCII + 2-byte e-acute = 257B
+			strings.Repeat("c", dingTalkCardTemplateMaxLen+1),            // 257B ASCII
+			"tpl\x00nul",
+			"tpl\xffinvalid",
+			"tpl\nctrl",
+		}
+		creds := map[string]any{"client_id": "cli_orig", "client_secret": "sec_orig"}
+		for _, badID := range invalidIDs {
+			if _, err := svc.TestProvider(context.Background(), "dingtalk", creds, map[string]any{"card_template_id": badID}); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("TestProvider(card_template_id len=%d) err = %v, want ErrInvalid", len(badID), err)
+			}
+			if _, err := svc.ConfigureProvider(context.Background(), "ten_1", "acc_1", "act_1", "dingtalk", creds, map[string]any{"card_template_id": badID}); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("ConfigureProvider(card_template_id len=%d) err = %v, want ErrInvalid", len(badID), err)
+			}
+		}
+
+		if fn.testCalls != 0 {
+			t.Fatalf("invalid card_template_id unexpectedly called Node TestChannel %d times", fn.testCalls)
+		}
+		if len(fn.revokeSnapshot()) != 0 {
+			t.Fatalf("invalid card_template_id unexpectedly triggered revokes: %v", fn.revokeSnapshot())
+		}
+		if fs.upsertCount.Load() != 0 {
+			t.Fatalf("invalid card_template_id unexpectedly upserted %d times", fs.upsertCount.Load())
+		}
+		if len(fs.bindings) != 1 || string(fs.bindings["imc_dt_orig"].ConfigJson) != string(existingCfgJSON) {
+			t.Fatalf("existing DingTalk binding mutated on rejected card_template_id: %+v", fs.bindings)
+		}
+
+		// Valid 256-byte card_template_id succeeds without losing any bytes.
+		exact256 := strings.Repeat("a", dingTalkCardTemplateMaxLen-2) + "\u00e9"
+		res, err := svc.ConfigureProvider(context.Background(), "ten_1", "acc_1", "act_1", "dingtalk", creds, map[string]any{"card_template_id": exact256})
+		if err != nil {
+			t.Fatalf("ConfigureProvider(exact 256B card_template_id): %v", err)
+		}
+		var persistedCfg map[string]any
+		if err := json.Unmarshal(fs.bindings[res.Binding.ID].ConfigJson, &persistedCfg); err != nil {
+			t.Fatalf("unmarshal persisted DingTalk config: %v", err)
+		}
+		if persistedCard, _ := persistedCfg["card_template_id"].(string); persistedCard != exact256 {
+			t.Fatalf("persisted card_template_id = %q (len=%d), want exact 256B %q", persistedCard, len(persistedCard), exact256)
 		}
 	})
 }

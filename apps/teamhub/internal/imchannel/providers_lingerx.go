@@ -368,33 +368,34 @@ func normalizeDingTalkConfig(raw map[string]any) (map[string]any, error) {
 	if len(raw) == 0 {
 		return out, nil
 	}
-	for _, key := range []string{"card_template_id", "display_label"} {
-		if value, ok := raw[key].(string); ok {
-			value = strings.TrimSpace(value)
-			if value == "" {
-				continue
+	if rawCard, present := raw["card_template_id"]; present && rawCard != nil {
+		value, ok := rawCard.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: card_template_id must be a string", ErrInvalid)
+		}
+		value = strings.TrimSpace(value)
+		if value != "" {
+			if hasInvalidIMString(value) || !isValidDingTalkCredential(value, dingTalkCardTemplateMaxLen) {
+				return nil, fmt.Errorf("%w: card_template_id is invalid", ErrInvalid)
 			}
-			maxLen := dingTalkCardTemplateMaxLen
-			if key == "display_label" {
-				maxLen = imChannelDisplayLabelMaxBytes
-				for _, r := range value {
-					if r < 0x20 || r == 0x7f {
-						return nil, fmt.Errorf("%w: %s contains control characters", ErrInvalid, key)
-					}
+			out["card_template_id"] = value
+		}
+	}
+	if rawLabel, present := raw["display_label"]; present && rawLabel != nil {
+		value, ok := rawLabel.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: display_label must be a string", ErrInvalid)
+		}
+		value = strings.TrimSpace(value)
+		if value != "" {
+			for _, r := range value {
+				if r < 0x20 || r == 0x7f {
+					return nil, fmt.Errorf("%w: display_label contains control characters", ErrInvalid)
 				}
-				value = normalizeUTF8DisplayText(value, maxLen)
-				if value == "" {
-					continue
-				}
-			} else if len(value) > maxLen {
-				value = value[:maxLen]
 			}
-			if !isValidDingTalkCredential(value, maxLen) {
-				return nil, fmt.Errorf("%w: %s contains control characters", ErrInvalid, key)
+			if normalized := normalizeUTF8DisplayText(value, imChannelDisplayLabelMaxBytes); normalized != "" {
+				out["display_label"] = normalized
 			}
-			out[key] = value
-		} else if raw[key] != nil {
-			return nil, fmt.Errorf("%w: %s must be a string", ErrInvalid, key)
 		}
 	}
 	return out, nil

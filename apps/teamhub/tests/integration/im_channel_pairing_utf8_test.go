@@ -2,7 +2,9 @@ package integration_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -13,9 +15,18 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
+type configurableIMNodeClient struct {
+	*stubIMNodeClient
+	testResult imchannel.NodeTestResult
+}
+
+func (n *configurableIMNodeClient) TestChannel(context.Context, string, map[string]any, map[string]any) (imchannel.NodeTestResult, error) {
+	return n.testResult, nil
+}
+
 func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) {
 	allowParallelIntegrationTest(t)
-	databaseURL := newIntegrationDatabaseWithoutSkills(t)
+	databaseURL := newIntegrationDatabase(t)
 	ctx := t.Context()
 
 	pool, err := pgxpool.New(ctx, databaseURL)
@@ -238,6 +249,219 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 				})
 				if secondErr != nil || secondRes.Claimed || secondRes.Reason != "already_paired" {
 					t.Fatalf("second claim = %+v, %v, want already_paired", secondRes, secondErr)
+				}
+			})
+		}
+	})
+
+	// 3. Exercise real ConfigureProvider fallback display_label paths against PG17
+	// and verify persisted JSONB + Service.ListForActor read-back without altering bot_id/bot_username.
+	t.Run("configure_fallback_display_label_persistence_and_readback", func(t *testing.T) {
+		hanzi43 := strings.Repeat("\u4e2d", 43) // 129 bytes
+		hanzi42 := strings.Repeat("\u4e2d", 42) // 126 bytes
+
+		fallbackCases := []struct {
+			name            string
+			customLabel     string
+			nodeResult      imchannel.NodeTestResult
+			wantDisplay     string
+			wantBotUsername string
+			wantBotID       string
+		}{
+			{
+				name:        "node_display_label_43_hanzi_129b",
+				customLabel: "   ",
+				nodeResult: imchannel.NodeTestResult{
+					OK:           true,
+					BotID:        "990021",
+					BotUsername:  "pg_fallback_bot",
+					DisplayLabel: hanzi43,
+				},
+				wantDisplay:     hanzi42,
+				wantBotUsername: "pg_fallback_bot",
+				wantBotID:       "990021",
+			},
+			{
+				name:        "custom_cleaned_empty_node_display_label_nul_no_22p05",
+				customLabel: " \x00\xff ",
+				nodeResult: imchannel.NodeTestResult{
+					OK:           true,
+					BotID:        "990022",
+					BotUsername:  "pg_fallback_bot",
+					DisplayLabel: "Node\x00Label\xff",
+				},
+				wantDisplay:     "NodeLabel",
+				wantBotUsername: "pg_fallback_bot",
+				wantBotID:       "990022",
+			},
+			{
+				name:        "node_display_label_whitespace_falls_back_to_at_bot_username_43_hanzi",
+				customLabel: "",
+				nodeResult: imchannel.NodeTestResult{
+					OK:           true,
+					BotID:        "990023",
+					BotUsername:  hanzi43,
+					DisplayLabel: "   \t  ",
+				},
+				wantDisplay:     "@" + hanzi42,
+				wantBotUsername: hanzi43,
+				wantBotID:       "990023",
+			},
+			{
+				name:        "bot_username_126_ascii_plus_e_acute_capped_in_final_at_form",
+				customLabel: "",
+				nodeResult: imchannel.NodeTestResult{
+					OK:           true,
+					BotID:        "990024",
+					BotUsername:  strings.Repeat("a", 126) + "\u00e9",
+					DisplayLabel: "\x00\xff",
+				},
+				wantDisplay:     "@" + strings.Repeat("a", 126),
+				wantBotUsername: strings.Repeat("a", 126) + "\u00e9",
+				wantBotID:       "990024",
+			},
+			{
+				name:        "whitespace_bot_username_with_empty_node_label_falls_back_to_provider_default_no_lone_at",
+				customLabel: "",
+				nodeResult: imchannel.NodeTestResult{
+					OK:           true,
+					BotID:        "990025",
+					BotUsername:  "   ",
+					DisplayLabel: "",
+				},
+				wantDisplay:     "Telegram",
+				wantBotUsername: "   ",
+				wantBotID:       "990025",
+			},
+			{
+				name:        "whitespace_node_label_and_bot_username_falls_back_to_provider_default",
+				customLabel: "",
+				nodeResult: imchannel.NodeTestResult{
+					OK:           true,
+					BotID:        "990026",
+					BotUsername:  "   ",
+					DisplayLabel: "   ",
+				},
+				wantDisplay:     "Telegram",
+				wantBotUsername: "   ",
+				wantBotID:       "990026",
+			},
+		}
+
+		for _, tc := range fallbackCases {
+			t.Run(tc.name, func(t *testing.T) {
+				customNode := &configurableIMNodeClient{
+					stubIMNodeClient: &stubIMNodeClient{},
+					testResult:       tc.nodeResult,
+				}
+				customSvc := imchannel.New(queries, stubIMCollab{}, nil, box, customNode, nil)
+				cfgInput := map[string]any{}
+				if tc.customLabel != "" {
+					cfgInput["display_label"] = tc.customLabel
+				}
+				res, cfgErr := customSvc.ConfigureProvider(
+					ctx, tenantID, accountID, humanActorID, "telegram",
+					map[string]any{"bot_token": "990011:AAH_pg_utf8_telegram_token_1234"},
+					cfgInput,
+				)
+				if cfgErr != nil {
+					t.Fatalf("ConfigureProvider failed against PG17: %v", cfgErr)
+				}
+
+				var persistedLabel, persistedBotID, persistedBotUsername string
+				if scanErr := pool.QueryRow(
+					ctx,
+					`SELECT COALESCE(config_json->>'display_label', ''),
+					        COALESCE(config_json->>'bot_id', ''),
+					        COALESCE(config_json->>'bot_username', '')
+					 FROM im_channel_bindings WHERE id = $1`,
+					res.Binding.ID,
+				).Scan(&persistedLabel, &persistedBotID, &persistedBotUsername); scanErr != nil {
+					t.Fatalf("query persisted fallback config: %v", scanErr)
+				}
+				if !utf8.ValidString(persistedLabel) || len(persistedLabel) > 128 || persistedLabel != tc.wantDisplay {
+					t.Fatalf("PG persisted display_label = %q (len=%d valid=%v), want %q (len=%d)",
+						persistedLabel, len(persistedLabel), utf8.ValidString(persistedLabel), tc.wantDisplay, len(tc.wantDisplay))
+				}
+				if persistedBotID != tc.wantBotID || persistedBotUsername != tc.wantBotUsername {
+					t.Fatalf("PG persisted bot_id=%q bot_username=%q, want bot_id=%q bot_username=%q",
+						persistedBotID, persistedBotUsername, tc.wantBotID, tc.wantBotUsername)
+				}
+				if res.Binding.DisplayLabel != tc.wantDisplay {
+					t.Fatalf("ConfigureProvider returned DisplayLabel = %q, want %q", res.Binding.DisplayLabel, tc.wantDisplay)
+				}
+
+				listRes, listErr := customSvc.ListForActor(ctx, tenantID, humanActorID)
+				if listErr != nil {
+					t.Fatalf("ListForActor: %v", listErr)
+				}
+				found := false
+				for _, b := range listRes.Bindings {
+					if b.Provider == "telegram" {
+						found = true
+						if b.ID != res.Binding.ID || b.DisplayLabel != tc.wantDisplay {
+							t.Fatalf("ListForActor telegram binding = %+v, want id=%s display=%q", b, res.Binding.ID, tc.wantDisplay)
+						}
+					}
+				}
+				if !found {
+					t.Fatalf("telegram binding missing from ListForActor")
+				}
+			})
+		}
+	})
+
+	// 4. Exercise DingTalk card_template_id exact-256B persistence and fail-closed rejection with zero PG side effects.
+	t.Run("dingtalk_card_template_id_contract_and_no_side_effects", func(t *testing.T) {
+		exact256 := strings.Repeat("a", 254) + "\u00e9" // 256 bytes valid UTF-8
+		creds := map[string]any{"client_id": "dt_pg_card", "client_secret": "dt_sec_card"}
+
+		validRes, cfgErr := svc.ConfigureProvider(ctx, tenantID, accountID, humanActorID, "dingtalk", creds, map[string]any{
+			"card_template_id": exact256,
+			"display_label":    "DingTalk Card Valid",
+		})
+		if cfgErr != nil {
+			t.Fatalf("ConfigureProvider(exact 256B card_template_id): %v", cfgErr)
+		}
+		var persistedCard string
+		if scanErr := pool.QueryRow(
+			ctx,
+			`SELECT COALESCE(config_json->>'card_template_id', '') FROM im_channel_bindings WHERE id = $1`,
+			validRes.Binding.ID,
+		).Scan(&persistedCard); scanErr != nil {
+			t.Fatalf("query persisted card_template_id: %v", scanErr)
+		}
+		if persistedCard != exact256 {
+			t.Fatalf("PG persisted card_template_id len=%d, want exact 256B", len(persistedCard))
+		}
+
+		for _, tc := range []struct {
+			name string
+			id   string
+		}{
+			{name: "255_ascii_plus_e_acute_257b", id: strings.Repeat("a", 255) + "\u00e9"},
+			{name: "nul_byte", id: "tpl\x00pg"},
+			{name: "invalid_utf8", id: "tpl\xffpg"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := svc.ConfigureProvider(ctx, tenantID, accountID, humanActorID, "dingtalk", creds, map[string]any{
+					"card_template_id": tc.id,
+				}); !errors.Is(err, imchannel.ErrInvalid) {
+					t.Fatalf("ConfigureProvider(%s) err = %v, want ErrInvalid", tc.name, err)
+				}
+				var currentID, currentCard string
+				if scanErr := pool.QueryRow(
+					ctx,
+					`SELECT id, COALESCE(config_json->>'card_template_id', '')
+					 FROM im_channel_bindings
+					 WHERE tenant_id = $1 AND human_actor_id = $2 AND provider = 'dingtalk'`,
+					tenantID, humanActorID,
+				).Scan(&currentID, &currentCard); scanErr != nil {
+					t.Fatalf("query dingtalk binding after rejected %s: %v", tc.name, scanErr)
+				}
+				if currentID != validRes.Binding.ID || currentCard != exact256 {
+					t.Fatalf("rejected %s mutated PG binding: id=%q (want %q), cardLen=%d (want 256)",
+						tc.name, currentID, validRes.Binding.ID, len(currentCard))
 				}
 			})
 		}
