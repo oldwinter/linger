@@ -842,6 +842,256 @@ it("guards thinking gears against cross-alias budgets, disabled thinking, struct
   }
 });
 
+it("handles Pi wire thinking controls, json_object, and per-request FIFO attribution under interleaving warmup and streaming 422s", async () => {
+  const { THINKING_GEAR_REACTION_TOKENS, registerThinkingBudgetGears } =
+    await loadPiMcp();
+
+  const makeHarness = (modelSelector: string, field = "reasoning_budget") => {
+    const handlers = new Map<string, Handler[]>();
+    const pi = {
+      on(event: string, fn: Handler) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+    };
+    expect(
+      registerThinkingBudgetGears(pi, {
+        enabled: true,
+        budget: { model: modelSelector, field },
+      }),
+    ).toBe(true);
+    const emit = (event: string, payload: unknown, ctx?: unknown) => {
+      let last: unknown;
+      for (const fn of handlers.get(event) ?? []) {
+        last = fn(payload, ctx);
+      }
+      return last;
+    };
+    return { emit };
+  };
+
+  const localCtx = {
+    model: {
+      provider: "localmodels-lib-omlx-qwen36",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8000/v1",
+      id: "Qwen3.6-35B-A3B",
+      reasoning: true,
+    },
+  };
+  const cleanUiResult = {
+    toolName: "mcp__computer__ui_exec",
+    isError: false,
+    content: [
+      { type: "text", text: "window_id=1 ok" },
+      { type: "text", text: JSON.stringify({ generation: 2, receipts: [] }) },
+    ],
+  };
+
+  // 1. P2-2: Pi wire controls (thinking_token_budget, thinking: "none",
+  // reasoning.effort: "none", reasoning.enabled: false) and json_object skip injection.
+  {
+    const { emit } = makeHarness(
+      "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    for (const payload of [
+      { thinking_token_budget: 256, max_tokens: 4096 },
+      { reasoning_token_budget: 256, max_tokens: 4096 },
+      { thinking: "none", max_tokens: 4096 },
+      { thinking: "disabled", max_tokens: 4096 },
+      { thinking: "off", max_tokens: 4096 },
+      { thinking: false, max_tokens: 4096 },
+      { thinking: { enabled: false }, max_tokens: 4096 },
+      { reasoning: { effort: "none" }, max_tokens: 4096 },
+      { reasoning: { effort: "off" }, max_tokens: 4096 },
+      { reasoning: { enabled: false }, max_tokens: 4096 },
+      { response_format: { type: "json_object" }, max_tokens: 4096 },
+      {
+        text: { format: { type: "json_object" } },
+        max_tokens: 4096,
+      },
+    ]) {
+      expect(
+        emit("before_provider_request", { payload }, localCtx),
+        JSON.stringify(payload),
+      ).toBeUndefined();
+      emit("after_provider_response", { status: 200, headers: {} }, localCtx);
+    }
+    const normal = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(normal.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+  }
+
+  // 2. P2-3 Scenario 1a: 1-token warmup interleaved BEFORE injected request A's
+  // HTTP 422 must NOT overwrite A's attribution; A's 422 disables future injection.
+  {
+    const { emit } = makeHarness(
+      "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    const reqA = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(reqA.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+    // Concurrent 1-token warmup probe arrives before A's 422.
+    expect(
+      emit("before_provider_request", { payload: { max_tokens: 1 } }, localCtx),
+    ).toBeUndefined();
+    // A fails with HTTP 422, then warmup returns 200.
+    emit("after_provider_response", { status: 422, headers: {} });
+    emit("after_provider_response", { status: 200, headers: {} });
+    // Next turn MUST NOT inject again.
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ),
+    ).toBeUndefined();
+  }
+
+  // 3. P2-3 Scenario 1b: 1-token warmup interleaved before A's message_end 422 error.
+  {
+    const { emit } = makeHarness(
+      "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    const reqA = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(reqA.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+    expect(
+      emit("before_provider_request", { payload: { max_tokens: 1 } }, localCtx),
+    ).toBeUndefined();
+    emit("message_end", {
+      message: {
+        role: "assistant",
+        stopReason: "error",
+        errorMessage: '{"status":422,"detail":"extra_forbidden"}',
+      },
+    });
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ),
+    ).toBeUndefined();
+  }
+
+  // 4. P2-3 Scenario 2a & 2b: HTTP 422 for skipped request B during A's stream
+  // must NOT disable A's model (both with and without prior status 200 event).
+  for (const emitInitial200 of [true, false]) {
+    const { emit } = makeHarness(
+      "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    const reqA = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(reqA.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+    if (emitInitial200) {
+      emit("after_provider_response", { status: 200, headers: {} });
+    }
+    emit("message_start", { message: { role: "assistant" } });
+    // Request B arrives during A's active stream and is skipped.
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ),
+    ).toBeUndefined();
+    // Request B receives HTTP 422 during A's stream.
+    emit("after_provider_response", { status: 422, headers: {} });
+    // Request A finishes cleanly.
+    emit("message_end", {
+      message: { role: "assistant", stopReason: "stop" },
+    });
+    // Next reaction turn MUST still inject 96.
+    const nextTurn = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(nextTurn.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+  }
+
+  // 5. Bounded FIFO queue prevents unbounded growth on dropped responses and
+  // isolates unrelated models when ctx.model is supplied.
+  {
+    const { emit } = makeHarness(
+      "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+      "reasoning_budget",
+    );
+    const otherModelCtx = {
+      model: {
+        provider: "openai",
+        id: "gpt-4o",
+        reasoning: false,
+      },
+    };
+    emit("tool_result", cleanUiResult);
+    for (let i = 0; i < 40; i += 1) {
+      emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096, reasoning_effort: "none" } },
+        localCtx,
+      );
+    }
+    emit("tool_result", cleanUiResult);
+    const injectedA = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(injectedA.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        otherModelCtx,
+      ),
+    ).toBeUndefined();
+    // 422 attributed to otherModelCtx must NOT disable localCtx.
+    emit(
+      "after_provider_response",
+      { status: 422, headers: {} },
+      otherModelCtx,
+    );
+    const stillActive = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(stillActive.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+    // 422 attributed to localCtx disables localCtx cleanly.
+    emit("after_provider_response", { status: 422, headers: {} }, localCtx);
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ),
+    ).toBeUndefined();
+  }
+});
+
 it("skips keepOne masking in real Pi when post-edit fallback would trigger premature threshold auto-compaction", async () => {
   const { registerUiObservationMasking } = await loadPiMcp();
   const piModule = (await import(

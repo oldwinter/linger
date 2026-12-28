@@ -2,6 +2,7 @@ package localmodels
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -385,5 +386,69 @@ func TestOMLXSpecPiAdapterEnablesCanDisableForBufferedStructuredOutput(t *testin
 	}
 	if got := caps.InvokeThinking("medium", true, true); got != "medium" {
 		t.Fatalf("streaming structured InvokeThinking = %q, want \"medium\"", got)
+	}
+}
+
+func TestOMLXMergeSamplingSettingsRejectsInvalidBoundsAndNonFiniteFloats(t *testing.T) {
+	t.Parallel()
+
+	qwen36 := ResolveOMLXProfile("Qwen3.6-35B-A3B-oQ3e", "qwen", 131072)
+	invalidOverrides := map[string]any{
+		"temperature":        float32(math.NaN()),
+		"top_p":              3.1,
+		"top_k":              -0.5,
+		"min_p":              float64(math.Inf(1)),
+		"presence_penalty":   -2.5,
+		"repetition_penalty": 0.0,
+		"extra_nan32":        float32(math.NaN()),
+		"extra_inf32":        float32(math.Inf(-1)),
+		"extra_nan64":        math.NaN(),
+		"extra_inf64":        math.Inf(1),
+	}
+	merged := OMLXMergeSamplingSettings(qwen36.FastSampling, invalidOverrides)
+
+	// Every invalid override must be rejected so defaults remain intact and JSON marshaling succeeds.
+	if merged["temperature"] != 0.7 {
+		t.Fatalf("temperature = %v, want default 0.7", merged["temperature"])
+	}
+	if merged["top_p"] != 0.8 {
+		t.Fatalf("top_p = %v, want default 0.8", merged["top_p"])
+	}
+	if merged["top_k"] != 20 {
+		t.Fatalf("top_k = %v, want default 20", merged["top_k"])
+	}
+	if merged["min_p"] != 0.0 {
+		t.Fatalf("min_p = %v, want default 0.0", merged["min_p"])
+	}
+	if merged["presence_penalty"] != 0.5 {
+		t.Fatalf("presence_penalty = %v, want default 0.5", merged["presence_penalty"])
+	}
+	if merged["repetition_penalty"] != 1.0 {
+		t.Fatalf("repetition_penalty = %v, want default 1.0", merged["repetition_penalty"])
+	}
+	for _, badKey := range []string{"extra_nan32", "extra_inf32", "extra_nan64", "extra_inf64"} {
+		if _, exists := merged[badKey]; exists {
+			t.Fatalf("non-finite key %q survived into merged map: %+v", badKey, merged)
+		}
+	}
+	if _, err := json.Marshal(merged); err != nil {
+		t.Fatalf("json.Marshal(merged) failed (non-finite float leaked): %v", err)
+	}
+
+	// Explicitly check top_k: -1, float32(-0.5), 1.5, and out-of-range temperature/top_p/repetition_penalty.
+	for _, badTopK := range []any{-1, int64(-1), -0.5, float32(-0.5), 1.5, float32(math.NaN()), "20"} {
+		out := OMLXMergeSamplingSettings(qwen36.FastSampling, map[string]any{"top_k": badTopK})
+		if out["top_k"] != 20 {
+			t.Fatalf("top_k=%#v produced %#v, want default 20", badTopK, out["top_k"])
+		}
+	}
+	// Valid top_k=0 and float64(12) integer overrides are accepted and normalized to int.
+	zeroOut := OMLXMergeSamplingSettings(qwen36.FastSampling, map[string]any{"top_k": 0})
+	if zeroOut["top_k"] != 0 {
+		t.Fatalf("top_k=0 produced %#v, want 0", zeroOut["top_k"])
+	}
+	floatIntOut := OMLXMergeSamplingSettings(qwen36.FastSampling, map[string]any{"top_k": float64(12)})
+	if floatIntOut["top_k"] != 12 {
+		t.Fatalf("top_k=12.0 produced %#v, want int(12)", floatIntOut["top_k"])
 	}
 }

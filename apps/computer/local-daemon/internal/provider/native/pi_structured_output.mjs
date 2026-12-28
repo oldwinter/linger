@@ -7,6 +7,8 @@ const REASONING_BUDGET_FIELDS = [
   "reasoning_budget",
   "thinking_budget_tokens",
   "thinking_budget",
+  "thinking_token_budget",
+  "reasoning_token_budget",
 ];
 const ENVELOPE_KEYS = [
   "schema",
@@ -16,6 +18,8 @@ const ENVELOPE_KEYS = [
   "reasoning_budget_field",
   "thinking_budget",
   "thinking_budget_tokens",
+  "thinking_token_budget",
+  "reasoning_token_budget",
   "temperature",
   "top_p",
   "top_k",
@@ -24,22 +28,51 @@ const ENVELOPE_KEYS = [
   "repetition_penalty",
   "max_tokens",
   "disable_thinking",
+  "local_model",
 ];
 
 function positiveTruncInt(value) {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
     return undefined;
   }
   const truncated = Math.trunc(value);
   return truncated > 0 ? truncated : undefined;
 }
 
-function nonNegativeTruncInt(value) {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
+function nonNegativeInt(value) {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    !Number.isSafeInteger(value)
+  ) {
     return undefined;
   }
-  const truncated = Math.trunc(value);
-  return truncated >= 0 ? truncated : undefined;
+  return value === 0 ? 0 : value;
+}
+
+function isPlainRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isDisabledThinkingToken(value) {
+  if (value === false) {
+    return true;
+  }
+  if (typeof value !== "string") {
+    return false;
+  }
+  const normalized = value.trim().toLowerCase();
+  return (
+    normalized === "none" ||
+    normalized === "off" ||
+    normalized === "disabled" ||
+    normalized === "false"
+  );
+}
+
+function isNonPositiveFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value <= 0;
 }
 
 function finiteInRange(value, minVal, maxVal, { minExclusive = false } = {}) {
@@ -79,29 +112,41 @@ const {
   repetition_penalty: rawRepetitionPenalty,
   max_tokens: maxTokens,
   disable_thinking: disableThinking,
+  local_model: rawLocalModel,
 } = envelope;
+
+const explicitLocalModel =
+  typeof rawLocalModel === "boolean" ? rawLocalModel : undefined;
 
 const explicitBudgetField =
   typeof rawBudgetField === "string" && BUDGET_FIELD_RE.test(rawBudgetField)
     ? rawBudgetField
     : "";
 
+const allBudgetFields =
+  explicitBudgetField && !REASONING_BUDGET_FIELDS.includes(explicitBudgetField)
+    ? [explicitBudgetField, ...REASONING_BUDGET_FIELDS]
+    : REASONING_BUDGET_FIELDS;
+
 let configuredBudget;
 let configuredBudgetField = explicitBudgetField || "reasoning_budget_tokens";
-for (const key of REASONING_BUDGET_FIELDS) {
+let strictestConfigKey = "";
+for (const key of allBudgetFields) {
   const parsed = positiveTruncInt(envelope[key]);
   if (parsed !== undefined) {
-    configuredBudget = parsed;
-    if (!explicitBudgetField) {
-      configuredBudgetField = key;
+    if (configuredBudget === undefined || parsed < configuredBudget) {
+      configuredBudget = parsed;
+      strictestConfigKey = key;
     }
-    break;
   }
+}
+if (!explicitBudgetField && strictestConfigKey) {
+  configuredBudgetField = strictestConfigKey;
 }
 
 const temperature = finiteInRange(rawTemperature, 0, 2);
 const topP = finiteInRange(rawTopP, 0, 1, { minExclusive: true });
-const topK = nonNegativeTruncInt(rawTopK);
+const topK = nonNegativeInt(rawTopK);
 const minP = finiteInRange(rawMinP, 0, 1);
 const presencePenalty = finiteInRange(rawPresencePenalty, -2, 2);
 const repetitionPenalty = finiteInRange(rawRepetitionPenalty, 0, 2, {
@@ -335,34 +380,222 @@ const FIXED_TEMPERATURE_MODEL_RE =
 
 const CLAUDE_MODEL_RE = /(?:^|[/:])claude(?:[-_.\s:]|$)/iu;
 
-function isPayloadThinkingDisabled(payload) {
-  const effort =
-    typeof payload.reasoning_effort === "string"
-      ? payload.reasoning_effort.trim().toLowerCase()
+const LOCAL_MODEL_SELECTOR_PREFIXES = [
+  "localmodels-lib-",
+  "localmodels/",
+  "localmodels-library/",
+  "localmodels-llm/",
+  "local-llama/",
+  "llama.cpp/",
+  "llamacpp/",
+  "omlx/",
+  "omlx-",
+  "o-mlx/",
+  "o-mlx-",
+  "mlx/",
+  "mlx-",
+  "ollama/",
+  "lmstudio/",
+  "lm-studio/",
+  "local:",
+];
+
+const NON_LOCAL_MODEL_APIS = new Set([
+  "anthropic-messages",
+  "openai-responses",
+  "google-generative-ai",
+  "bedrock-converse-stream",
+]);
+
+function isByokIdentifier(raw) {
+  if (typeof raw !== "string") return false;
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return false;
+  for (const rawSeg of lower.split("/")) {
+    const seg = rawSeg.trim();
+    if (seg === "localmodels-byok" || seg.startsWith("localmodels-byok-")) {
+      return true;
+    }
+    const colonIdx = seg.indexOf(":");
+    if (colonIdx >= 0) {
+      const after = seg.slice(colonIdx + 1).trim();
+      if (
+        after === "localmodels-byok" ||
+        after.startsWith("localmodels-byok-")
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasLocalModelRemainder(value, prefix) {
+  if (!value.startsWith(prefix)) return false;
+  const rest = value.slice(prefix.length).trim();
+  if (!rest) return false;
+  if (prefix.endsWith("-")) {
+    const slashIdx = rest.indexOf("/");
+    if (slashIdx >= 0) {
+      return (
+        rest.slice(0, slashIdx).trim() !== "" &&
+        rest.slice(slashIdx + 1).trim() !== ""
+      );
+    }
+  }
+  return true;
+}
+
+function isLocalModelSelector(modelId) {
+  if (typeof modelId !== "string") return false;
+  const lower = modelId.trim().toLowerCase();
+  if (
+    !lower ||
+    isByokIdentifier(lower) ||
+    lower === "extgw-magpie" ||
+    lower.startsWith("extgw-magpie/")
+  ) {
+    return false;
+  }
+  return LOCAL_MODEL_SELECTOR_PREFIXES.some((prefix) =>
+    hasLocalModelRemainder(lower, prefix),
+  );
+}
+
+function isLocalProviderName(provider, modelId) {
+  const lower =
+    typeof provider === "string" ? provider.trim().toLowerCase() : "";
+  if (
+    !lower ||
+    lower === "extgw-magpie" ||
+    isByokIdentifier(lower) ||
+    isByokIdentifier(modelId)
+  ) {
+    return false;
+  }
+  return (
+    lower === "localmodels" ||
+    lower === "localmodels-library" ||
+    lower === "localmodels-llm" ||
+    lower.startsWith("localmodels-lib-") ||
+    lower === "local-llama" ||
+    lower === "llama.cpp" ||
+    lower === "llamacpp" ||
+    lower === "omlx" ||
+    lower.startsWith("omlx-") ||
+    lower === "o-mlx" ||
+    lower.startsWith("o-mlx-") ||
+    lower === "mlx" ||
+    lower.startsWith("mlx-") ||
+    lower === "ollama" ||
+    lower === "lmstudio" ||
+    lower === "lm-studio"
+  );
+}
+
+function isAnthropicTarget(payloadModel, ctx) {
+  if (CLAUDE_MODEL_RE.test(payloadModel)) {
+    return true;
+  }
+  const api =
+    typeof ctx?.model?.api === "string"
+      ? ctx.model.api.trim().toLowerCase()
       : "";
-  if (effort === "none" || effort === "off") {
+  if (api === "anthropic-messages" || api.startsWith("anthropic")) {
+    return true;
+  }
+  const provider =
+    typeof ctx?.model?.provider === "string"
+      ? ctx.model.provider.trim().toLowerCase()
+      : "";
+  if (provider === "anthropic") {
+    return true;
+  }
+  const ctxId = typeof ctx?.model?.id === "string" ? ctx.model.id.trim() : "";
+  return CLAUDE_MODEL_RE.test(ctxId);
+}
+
+function isLocalSamplingTarget(event, ctx, payloadModel) {
+  if (explicitLocalModel === false) {
+    return false;
+  }
+  if (isAnthropicTarget(payloadModel, ctx)) {
+    return false;
+  }
+  const ctxProvider =
+    typeof ctx?.model?.provider === "string"
+      ? ctx.model.provider.trim().toLowerCase()
+      : "";
+  const ctxId = typeof ctx?.model?.id === "string" ? ctx.model.id.trim() : "";
+  const ctxApi =
+    typeof ctx?.model?.api === "string"
+      ? ctx.model.api.trim().toLowerCase()
+      : "";
+  if (
+    isByokIdentifier(ctxProvider) ||
+    isByokIdentifier(ctxId) ||
+    isByokIdentifier(payloadModel)
+  ) {
+    return false;
+  }
+  if (NON_LOCAL_MODEL_APIS.has(ctxApi)) {
+    return false;
+  }
+  if (ctxProvider !== "") {
+    return isLocalProviderName(ctxProvider, ctxId || payloadModel);
+  }
+  if (explicitLocalModel === true) {
+    return true;
+  }
+  if (hasStrictLoopbackTarget(event, ctx)) {
+    return true;
+  }
+  return isLocalModelSelector(payloadModel);
+}
+
+function isPayloadThinkingDisabled(payload) {
+  if (isDisabledThinkingToken(payload.reasoning_effort)) {
     return true;
   }
   if (payload.enable_thinking === false) {
     return true;
   }
   if (
-    payload.chat_template_kwargs &&
-    typeof payload.chat_template_kwargs === "object" &&
-    !Array.isArray(payload.chat_template_kwargs) &&
-    payload.chat_template_kwargs.enable_thinking === false
+    isPlainRecord(payload.chat_template_kwargs) &&
+    (payload.chat_template_kwargs.enable_thinking === false ||
+      payload.chat_template_kwargs.thinking === false)
   ) {
     return true;
   }
-  if (
-    payload.thinking &&
-    typeof payload.thinking === "object" &&
-    !Array.isArray(payload.thinking)
-  ) {
-    const thinkingType = String(payload.thinking.type ?? "")
-      .trim()
-      .toLowerCase();
-    if (thinkingType === "disabled" || payload.thinking.budget_tokens === 0) {
+  if (isDisabledThinkingToken(payload.thinking)) {
+    return true;
+  }
+  if (isPlainRecord(payload.thinking)) {
+    if (
+      payload.thinking.enabled === false ||
+      isDisabledThinkingToken(payload.thinking.type) ||
+      isDisabledThinkingToken(payload.thinking.effort) ||
+      isNonPositiveFiniteNumber(payload.thinking.budget_tokens)
+    ) {
+      return true;
+    }
+  }
+  if (isDisabledThinkingToken(payload.reasoning)) {
+    return true;
+  }
+  if (isPlainRecord(payload.reasoning)) {
+    if (
+      payload.reasoning.enabled === false ||
+      isDisabledThinkingToken(payload.reasoning.effort) ||
+      isDisabledThinkingToken(payload.reasoning.type) ||
+      isNonPositiveFiniteNumber(payload.reasoning.max_tokens) ||
+      isNonPositiveFiniteNumber(payload.reasoning.budget_tokens)
+    ) {
+      return true;
+    }
+  }
+  for (const key of allBudgetFields) {
+    if (isNonPositiveFiniteNumber(payload[key])) {
       return true;
     }
   }
@@ -370,32 +603,45 @@ function isPayloadThinkingDisabled(payload) {
 }
 
 function hasPositivePayloadBudget(payload) {
-  for (const key of REASONING_BUDGET_FIELDS) {
+  for (const key of allBudgetFields) {
     if (positiveTruncInt(payload[key]) !== undefined) {
       return true;
     }
   }
   if (
-    explicitBudgetField &&
-    positiveTruncInt(payload[explicitBudgetField]) !== undefined
+    isPlainRecord(payload.thinking) &&
+    positiveTruncInt(payload.thinking.budget_tokens) !== undefined
+  ) {
+    return true;
+  }
+  if (
+    isPlainRecord(payload.reasoning) &&
+    (positiveTruncInt(payload.reasoning.max_tokens) !== undefined ||
+      positiveTruncInt(payload.reasoning.budget_tokens) !== undefined)
   ) {
     return true;
   }
   return false;
 }
 
-function isClaudeTemperatureBlocked(payload, payloadModel, requestedTemp) {
-  if (!CLAUDE_MODEL_RE.test(payloadModel)) return false;
+function isClaudeTemperatureBlocked(
+  payload,
+  payloadModel,
+  requestedTemp,
+  isAnthropic,
+) {
+  if (!isAnthropic && !CLAUDE_MODEL_RE.test(payloadModel)) return false;
   if (
     (typeof requestedTemp === "number" && requestedTemp > 1.0) ||
     (typeof payload.temperature === "number" && payload.temperature > 1.0)
   ) {
     return true;
   }
-  const thinkingType =
-    payload.thinking && typeof payload.thinking === "object"
-      ? String(payload.thinking.type ?? "").toLowerCase()
-      : "";
+  const thinkingType = isPlainRecord(payload.thinking)
+    ? String(payload.thinking.type ?? "")
+        .trim()
+        .toLowerCase()
+    : "";
   if (thinkingType === "enabled" || thinkingType === "adaptive") {
     return true;
   }
@@ -409,8 +655,20 @@ function isClaudeTemperatureBlocked(payload, payloadModel, requestedTemp) {
     typeof payload.reasoning_effort === "string"
       ? payload.reasoning_effort.trim().toLowerCase()
       : "";
-  if (effort && effort !== "none" && effort !== "off") {
+  if (effort && !isDisabledThinkingToken(effort)) {
     return true;
+  }
+  if (isPlainRecord(payload.reasoning)) {
+    if (payload.reasoning.enabled === true) {
+      return true;
+    }
+    const rEffort =
+      typeof payload.reasoning.effort === "string"
+        ? payload.reasoning.effort.trim().toLowerCase()
+        : "";
+    if (rEffort && !isDisabledThinkingToken(rEffort)) {
+      return true;
+    }
   }
   return false;
 }
@@ -587,11 +845,24 @@ export default function registerStructuredOutputExtension(pi) {
     const payloadModel =
       typeof event.payload.model === "string" ? event.payload.model : "";
     const isFixedTempModel = FIXED_TEMPERATURE_MODEL_RE.test(payloadModel);
-    const isClaudeModel = CLAUDE_MODEL_RE.test(payloadModel);
+    const isAnthropic = isAnthropicTarget(payloadModel, ctx);
     const temperatureBlocked =
       isFixedTempModel ||
-      isClaudeTemperatureBlocked(event.payload, payloadModel, temperature);
-    const allowTemperature = temperature !== undefined && !temperatureBlocked;
+      isClaudeTemperatureBlocked(
+        event.payload,
+        payloadModel,
+        temperature,
+        isAnthropic,
+      );
+    const hasExistingTopP =
+      event.payload.top_p !== undefined && event.payload.top_p !== null;
+    const hasExistingTemp =
+      event.payload.temperature !== undefined &&
+      event.payload.temperature !== null;
+    const allowTemperature =
+      temperature !== undefined &&
+      !temperatureBlocked &&
+      !(isAnthropic && hasExistingTopP);
     const nextPayload = {
       ...event.payload,
       ...(messages ? { messages } : {}),
@@ -601,10 +872,12 @@ export default function registerStructuredOutputExtension(pi) {
       delete nextPayload.temperature;
     }
     if (!isFixedTempModel) {
-      if (isClaudeModel) {
+      if (isAnthropic) {
         if (
           !temperatureBlocked &&
           topP !== undefined &&
+          !hasExistingTemp &&
+          !hasExistingTopP &&
           nextPayload.temperature === undefined
         ) {
           nextPayload.top_p = topP;
@@ -613,17 +886,19 @@ export default function registerStructuredOutputExtension(pi) {
         if (topP !== undefined) {
           nextPayload.top_p = topP;
         }
-        if (topK !== undefined) {
-          nextPayload.top_k = topK;
-        }
-        if (minP !== undefined) {
-          nextPayload.min_p = minP;
-        }
-        if (presencePenalty !== undefined) {
-          nextPayload.presence_penalty = presencePenalty;
-        }
-        if (repetitionPenalty !== undefined) {
-          nextPayload.repetition_penalty = repetitionPenalty;
+        if (isLocalSamplingTarget(event, ctx, payloadModel)) {
+          if (topK !== undefined) {
+            nextPayload.top_k = topK;
+          }
+          if (minP !== undefined) {
+            nextPayload.min_p = minP;
+          }
+          if (presencePenalty !== undefined) {
+            nextPayload.presence_penalty = presencePenalty;
+          }
+          if (repetitionPenalty !== undefined) {
+            nextPayload.repetition_penalty = repetitionPenalty;
+          }
         }
       }
     }
@@ -664,12 +939,9 @@ export default function registerStructuredOutputExtension(pi) {
       }
     }
     if (disableThinking === true) {
-      const existingKwargs =
-        nextPayload.chat_template_kwargs &&
-        typeof nextPayload.chat_template_kwargs === "object" &&
-        !Array.isArray(nextPayload.chat_template_kwargs)
-          ? nextPayload.chat_template_kwargs
-          : {};
+      const existingKwargs = isPlainRecord(nextPayload.chat_template_kwargs)
+        ? nextPayload.chat_template_kwargs
+        : {};
       nextPayload.chat_template_kwargs = {
         ...existingKwargs,
         enable_thinking: false,
@@ -677,11 +949,9 @@ export default function registerStructuredOutputExtension(pi) {
       nextPayload.enable_thinking = false;
       delete nextPayload.reasoning_effort;
       delete nextPayload.thinking;
-      for (const key of REASONING_BUDGET_FIELDS) {
+      delete nextPayload.reasoning;
+      for (const key of allBudgetFields) {
         delete nextPayload[key];
-      }
-      if (explicitBudgetField) {
-        delete nextPayload[explicitBudgetField];
       }
     } else if (
       configuredBudget !== undefined &&
@@ -690,16 +960,18 @@ export default function registerStructuredOutputExtension(pi) {
       // Emit a single reasoning-budget field clamped to the lowest positive
       // budget so an existing tighter gear/caller cap is never raised and
       // conflicting alias keys are never sent together.
-      const budgetKeys = explicitBudgetField
-        ? [explicitBudgetField, ...REASONING_BUDGET_FIELDS]
-        : REASONING_BUDGET_FIELDS;
       let clampedBudget = configuredBudget;
-      let existingKey = "";
-      for (const key of budgetKeys) {
+      let strictestExistingKey = "";
+      let strictestExistingBudget;
+      for (const key of allBudgetFields) {
         const existing = positiveTruncInt(nextPayload[key]);
         if (existing !== undefined) {
-          if (!existingKey) {
-            existingKey = key;
+          if (
+            strictestExistingBudget === undefined ||
+            existing < strictestExistingBudget
+          ) {
+            strictestExistingBudget = existing;
+            strictestExistingKey = key;
           }
           if (existing < clampedBudget) {
             clampedBudget = existing;
@@ -707,8 +979,8 @@ export default function registerStructuredOutputExtension(pi) {
         }
       }
       const targetKey =
-        explicitBudgetField || existingKey || configuredBudgetField;
-      for (const key of budgetKeys) {
+        explicitBudgetField || strictestExistingKey || configuredBudgetField;
+      for (const key of allBudgetFields) {
         if (key !== targetKey) {
           delete nextPayload[key];
         }

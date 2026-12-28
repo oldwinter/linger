@@ -81,7 +81,13 @@ type PiModelCall struct {
 	OutputSchema              json.RawMessage
 	PiNativeJSONSchema        bool
 	PiReasoningBudgetTokens   int
+	PiReasoningBudgetField    string
 	Temperature               *float64
+	TopP                      *float64
+	TopK                      *int
+	MinP                      *float64
+	PresencePenalty           *float64
+	RepetitionPenalty         *float64
 	MaxTokens                 int
 	PiDisableThinking         bool
 	Effort                    string
@@ -156,10 +162,19 @@ func piModelSessionSignature(runtime PiModelRuntime, call PiModelCall) string {
 		}
 	}
 	envPart := strings.Join(piShapeEnv(childEnvironment(runtime.Environment)), "\x00")
-	tempPart := "default"
-	if call.Temperature != nil {
-		tempPart = fmt.Sprintf("%.4f", *call.Temperature)
+	formatOptionalFloat := func(v *float64) string {
+		if v == nil || !isFiniteFloat64(*v) {
+			return "default"
+		}
+		return fmt.Sprintf("%.4f", *v)
 	}
+	formatOptionalInt := func(v *int) string {
+		if v == nil {
+			return "default"
+		}
+		return fmt.Sprint(*v)
+	}
+	tempPart := formatOptionalFloat(call.Temperature)
 	parts := []string{
 		runtime.Executable,
 		runtime.Version,
@@ -173,7 +188,13 @@ func piModelSessionSignature(runtime PiModelRuntime, call PiModelCall) string {
 		call.Instructions,
 		string(call.OutputSchema),
 		fmt.Sprint(call.PiReasoningBudgetTokens),
+		strings.TrimSpace(call.PiReasoningBudgetField),
 		tempPart,
+		formatOptionalFloat(call.TopP),
+		formatOptionalInt(call.TopK),
+		formatOptionalFloat(call.MinP),
+		formatOptionalFloat(call.PresencePenalty),
+		formatOptionalFloat(call.RepetitionPenalty),
 		fmt.Sprint(call.MaxTokens),
 		fmt.Sprint(call.PiDisableThinking),
 		strings.TrimSpace(call.Effort),
@@ -301,13 +322,20 @@ func startPiModelSession(
 	extensionFile := ""
 	reqOpts := PiRequestOptions{
 		ReasoningBudgetTokens: call.PiReasoningBudgetTokens,
+		ReasoningBudgetField:  call.PiReasoningBudgetField,
 		Temperature:           call.Temperature,
+		TopP:                  call.TopP,
+		TopK:                  call.TopK,
+		MinP:                  call.MinP,
+		PresencePenalty:       call.PresencePenalty,
+		RepetitionPenalty:     call.RepetitionPenalty,
 		MaxTokens:             call.MaxTokens,
 		DisableThinking:       call.PiDisableThinking,
 	}
 	if call.PiNativeJSONSchema && len(bytes.TrimSpace(call.OutputSchema)) > 0 {
 		reqOpts.Schema = call.OutputSchema
 	}
+	reqOpts = ApplyLocalOMLXRequestOptions(reqOpts, runtime.Model, runtime.LocalEngine, call.Effort)
 	if reqOpts.NeedsExtension() {
 		extensionFile, err = WritePiRequestOptionsExtension(opTemp.Path, reqOpts)
 		if err != nil {

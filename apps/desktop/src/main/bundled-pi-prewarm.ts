@@ -90,31 +90,86 @@ const EXTGW_MAGPIE_LOCAL_BACKEND_PREFIXES = [
 
 const LOCAL_PI_MODEL_PREFIXES = [
   "localmodels-lib-",
+  "localmodels/",
   "localmodels-library/",
+  "localmodels-llm/",
   "local-llama/",
+  "llama.cpp/",
+  "llamacpp/",
   "omlx/",
   "omlx-",
   "o-mlx/",
   "o-mlx-",
   "mlx/",
   "mlx-",
+  "ollama/",
+  "lmstudio/",
+  "lm-studio/",
+  "local:",
 ] as const;
 
 /**
+ * Reports whether modelId targets a Daemon-managed BYOK model (including legacy
+ * localmodels/localmodels-byok and localmodels-library/localmodels-byok),
+ * matching Go's IsByokPiModel.
+ */
+export function isByokPiModelId(modelId: string): boolean {
+  const lower = modelId.trim().toLowerCase();
+  if (!lower) return false;
+  for (const rawSeg of lower.split("/")) {
+    const seg = rawSeg.trim();
+    if (seg === "localmodels-byok" || seg.startsWith("localmodels-byok-")) {
+      return true;
+    }
+    const colonIdx = seg.indexOf(":");
+    if (colonIdx >= 0) {
+      const after = seg.slice(colonIdx + 1).trim();
+      if (
+        after === "localmodels-byok" ||
+        after.startsWith("localmodels-byok-")
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasLocalModelRemainder(value: string, prefix: string): boolean {
+  if (!value.startsWith(prefix)) return false;
+  const rest = value.slice(prefix.length).trim();
+  if (!rest) return false;
+  if (prefix.endsWith("-")) {
+    const slashIdx = rest.indexOf("/");
+    if (slashIdx >= 0) {
+      return (
+        rest.slice(0, slashIdx).trim() !== "" &&
+        rest.slice(slashIdx + 1).trim() !== ""
+      );
+    }
+  }
+  return true;
+}
+
+/**
  * Reports whether modelId names a managed local inference model (llama.cpp,
- * oMLX, MLX, local library alias, or a local backend wrapped behind
- * extgw-magpie/) matching Go's IsLocalPiCompactionModel.
+ * oMLX, MLX, managed local library/agent alias, or a local backend wrapped
+ * behind extgw-magpie/) matching Go's IsLocalPiCompactionModel. Cloud and BYOK
+ * models (including localmodels/localmodels-byok and
+ * localmodels-library/localmodels-byok) return false.
  */
 export function isLocalPiModelId(modelId: string): boolean {
   const lower = modelId.trim().toLowerCase();
-  if (!lower || lower.startsWith("localmodels-byok")) return false;
+  if (!lower || isByokPiModelId(lower)) return false;
   if (lower.startsWith(EXTGW_MAGPIE_PREFIX)) {
     const inner = lower.slice(EXTGW_MAGPIE_PREFIX.length);
     return EXTGW_MAGPIE_LOCAL_BACKEND_PREFIXES.some((prefix) =>
-      inner.startsWith(prefix),
+      hasLocalModelRemainder(inner, prefix),
     );
   }
-  return LOCAL_PI_MODEL_PREFIXES.some((prefix) => lower.startsWith(prefix));
+  return LOCAL_PI_MODEL_PREFIXES.some((prefix) =>
+    hasLocalModelRemainder(lower, prefix),
+  );
 }
 
 /**
@@ -230,7 +285,25 @@ const STRIPPED_ENV_KEYS = new Set([
   "linger_pi_omlx_warmup",
   "linger_pi_warmup_read_only",
   "linger_pi_ui_budget",
+  "linger_pi_prefill_progress",
+  "linger_pi_omlx_cache_off",
+  "linger_pi_omlx_cache_store_off",
 ]);
+
+const WINDOWS_ABS_DRIVE_RE = /^[A-Za-z]:[\\/]/u;
+const WINDOWS_ABS_UNC_RE = /^\\\\[^\\/]+\\[^\\/]+/u;
+
+function isAbsoluteForPlatform(
+  filePath: string,
+  platform: NodeJS.Platform,
+): boolean {
+  if (platform === "win32") {
+    return (
+      WINDOWS_ABS_DRIVE_RE.test(filePath) || WINDOWS_ABS_UNC_RE.test(filePath)
+    );
+  }
+  return path.posix.isAbsolute(filePath);
+}
 
 function defaultIsRegularFile(filePath: string): boolean {
   try {
@@ -353,7 +426,10 @@ export class BundledPiPrewarmer implements BundledPiPrewarmHost {
       resolvedToolsNode = undefined;
     }
     const trimmedToolsNode = resolvedToolsNode?.trim();
-    if (trimmedToolsNode && platformPath.isAbsolute(trimmedToolsNode)) {
+    if (
+      trimmedToolsNode &&
+      isAbsoluteForPlatform(trimmedToolsNode, this.#platform)
+    ) {
       childEnv.LINGER_TOOLS_NODE_PATH = trimmedToolsNode;
     }
     let child: BundledPiChild;

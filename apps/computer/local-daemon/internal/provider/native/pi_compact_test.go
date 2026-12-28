@@ -1334,6 +1334,141 @@ func TestPiCompactionThresholdsForModel24GBLocalSoftWindow(t *testing.T) {
 	}
 }
 
+func TestPiCompactionModelClassificationCanonicalParity(t *testing.T) {
+	t.Parallel()
+
+	localIDs := []string{
+		"localmodels/localmodels-agent",
+		"localmodels-lib-qwen3/qwen3-8b-4bit",
+		"localmodels-lib-omlx-qwen35/Qwen3.5-9B-oQ4e",
+		"localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		"localmodels-library/localmodels-lib-gemma/gemma3-12b",
+		"localmodels-library/qwen3.5-9b",
+		"localmodels-llm/qwen3-8b",
+		"local-llama/qwen3.5-9b",
+		"llama.cpp/qwen3.gguf",
+		"llamacpp/llama-3.1-8b.gguf",
+		"omlx/qwen3-coder-30b",
+		"omlx-local/qwen3.5-9b",
+		"o-mlx/qwen3.5-9b",
+		"o-mlx-local/qwen3.5-9b",
+		"mlx/qwen3.5-9b",
+		"mlx-lm/qwen3.5-9b",
+		"ollama/qwen3:8b",
+		"lmstudio/qwen3-8b",
+		"lm-studio/gemma3-12b",
+		"local:qwen3-8b",
+		"extgw-magpie/omlx/qwen3.5-9b",
+		"extgw-magpie/o-mlx/qwen3.5-9b",
+		"extgw-magpie/omlx-server/qwen3.5-9b",
+		"extgw-magpie/omlx-serve/qwen3.5-9b",
+		"extgw-magpie/mlx/qwen3.5-9b",
+		"extgw-magpie/mlx-lm/qwen3.5-9b",
+		"extgw-magpie/mlx-serve/qwen3.5-9b",
+		"extgw-magpie/ollama/llama3",
+		"extgw-magpie/lmstudio/qwen3",
+		"extgw-magpie/lm-studio/qwen3",
+		"extgw-magpie/local-llama/qwen3",
+		"extgw-magpie/llama.cpp/qwen3",
+		"extgw-magpie/llamacpp/qwen3",
+	}
+	for _, id := range localIDs {
+		if !IsLocalPiCompactionModel(id) {
+			t.Fatalf("IsLocalPiCompactionModel(%q) = false, want true", id)
+		}
+		if IsByokPiModel(id) {
+			t.Fatalf("IsByokPiModel(%q) = true, want false", id)
+		}
+		reserve, keep := PiCompactionThresholdsForModel(id, 131072)
+		if trigger := 131072 - reserve; trigger != 32768 || reserve != 98304 || keep != 8192 {
+			t.Fatalf("128K thresholds for local %q = (reserve=%d, keep=%d, trigger=%d), want (98304, 8192, 32768)",
+				id, reserve, keep, trigger)
+		}
+	}
+
+	byokIDs := []string{
+		"localmodels-byok",
+		"localmodels-byok/gpt-5.4",
+		"localmodels-byok/claude-sonnet-4-6",
+		"localmodels-byok-openai/gpt-5.4",
+		"localmodels/localmodels-byok",
+		"localmodels-library/localmodels-byok",
+		"localmodels-library/localmodels-byok/claude-sonnet-4-6",
+		"omlx/localmodels-byok/claude-sonnet-4-6",
+		"local:localmodels-byok/gpt-5",
+		"extgw-magpie/omlx/localmodels-byok/gpt-5",
+	}
+	for _, id := range byokIDs {
+		if !IsByokPiModel(id) {
+			t.Fatalf("IsByokPiModel(%q) = false, want true", id)
+		}
+		if IsLocalPiCompactionModel(id) {
+			t.Fatalf("IsLocalPiCompactionModel(%q) = true, want false (BYOK)", id)
+		}
+		reserve, keep := PiCompactionThresholdsForModel(id, 131072)
+		if trigger := 131072 - reserve; trigger != 114688 || reserve != 16384 || keep != 16384 {
+			t.Fatalf("128K thresholds for BYOK %q = (reserve=%d, keep=%d, trigger=%d), want (16384, 16384, 114688)",
+				id, reserve, keep, trigger)
+		}
+	}
+
+	cloudAndInvalidIDs := []string{
+		"",
+		"   ",
+		"anthropic/claude-sonnet-4",
+		"openai/gpt-4o",
+		"openrouter/openai/gpt-5",
+		"extgw-magpie/anthropic/claude-sonnet-4-5",
+		"extgw-magpie/openai/gpt-5.4",
+		"localmodels/",
+		"localmodels-library/",
+		"localmodels-lib-",
+		"localmodels-lib-qwen/",
+		"omlx/",
+		"local:",
+		"extgw-magpie/omlx/",
+	}
+	for _, id := range cloudAndInvalidIDs {
+		if IsLocalPiCompactionModel(id) {
+			t.Fatalf("IsLocalPiCompactionModel(%q) = true, want false", id)
+		}
+		reserve, keep := PiCompactionThresholdsForModel(id, 131072)
+		if trigger := 131072 - reserve; trigger != 114688 || reserve != 16384 || keep != 16384 {
+			t.Fatalf("128K thresholds for cloud/invalid %q = (reserve=%d, keep=%d, trigger=%d), want (16384, 16384, 114688)",
+				id, reserve, keep, trigger)
+		}
+	}
+
+	// Paired window matrix verifying exact parity with TS computePiCompactionThresholds.
+	type windowExpect struct {
+		window    int
+		localRes  int
+		localKeep int
+		byokRes   int
+		byokKeep  int
+	}
+	for _, tc := range []windowExpect{
+		{window: 16384, localRes: 6144, localKeep: 2048, byokRes: 6144, byokKeep: 2048},
+		{window: 32768, localRes: 12288, localKeep: 4096, byokRes: 8192, byokKeep: 4096},
+		{window: 49152, localRes: 26624, localKeep: 6144, byokRes: 12288, byokKeep: 6144},
+		{window: 65536, localRes: 40960, localKeep: 6144, byokRes: 16384, byokKeep: 8192},
+		{window: 98304, localRes: 69632, localKeep: 7168, byokRes: 16384, byokKeep: 12288},
+		{window: 131072, localRes: 98304, localKeep: 8192, byokRes: 16384, byokKeep: 16384},
+		{window: 262144, localRes: 229376, localKeep: 8192, byokRes: 16384, byokKeep: 20000},
+	} {
+		lr, lk := PiCompactionThresholdsForModel("localmodels/localmodels-agent", tc.window)
+		if lr != tc.localRes || lk != tc.localKeep {
+			t.Fatalf("localmodels/localmodels-agent @ %d = (%d, %d), want (%d, %d)",
+				tc.window, lr, lk, tc.localRes, tc.localKeep)
+		}
+		br, bk := PiCompactionThresholdsForModel("localmodels-library/localmodels-byok", tc.window)
+		if br != tc.byokRes || bk != tc.byokKeep {
+			t.Fatalf("localmodels-library/localmodels-byok @ %d = (%d, %d), want (%d, %d)",
+				tc.window, br, bk, tc.byokRes, tc.byokKeep)
+		}
+	}
+}
+
 func TestSyncPiCompactionModelOverridesAndSafetyBoundary(t *testing.T) {
 	t.Parallel()
 	t.Run("atomically merges managed gateway and byok settings while preserving existing keys", func(t *testing.T) {

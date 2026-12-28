@@ -388,3 +388,230 @@ data: [DONE]
 	}
 	t.Logf("real Pi latency: turn1(cold)=%v turn2(warm)=%v", t1Dur, t2Dur)
 }
+
+func TestModelInvokerPiResidentSessionLocalOMLXSamplingLoopback(t *testing.T) {
+	t.Parallel()
+
+	capturedCh := make(chan piCapturedHTTPRequest, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&body) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		capturedCh <- piCapturedHTTPRequest{Body: body, Headers: r.Header.Clone()}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"reply":"{\"speech\":\"ok\",\"tool_calls\":[]}"}`))
+	}))
+	defer server.Close()
+
+	stubBin := writePiRPCHttpCaptureStub(t, server.URL)
+	root := t.TempDir()
+	agentDir := filepath.Join(root, "agent")
+	if err := os.MkdirAll(agentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	modelsJSON := fmt.Sprintf(`{"providers":{"localmodels-lib-omlx-qwen36":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"Qwen3.6-35B-A3B"}]},"localmodels-byok":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"gpt-4o"},{"id":"claude-3-5-sonnet-20241022"}]}}}`, server.URL+"/v1", server.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(agentDir, "models.json"), []byte(modelsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	invoker := ModelInvoker{
+		TempBase:      root,
+		StableWorkDir: t.TempDir(),
+		PiSessions:    &PiSessions{Root: filepath.Join(t.TempDir(), "pi-sessions")},
+		Lookup: func(_ context.Context, runtimeType string) (ModelInvokeRuntime, bool, error) {
+			return ModelInvokeRuntime{
+				ExecutablePath: stubBin,
+				Version:        "1.5.2",
+				Environment: map[string]string{
+					"HOME":                root,
+					"PI_CODING_AGENT_DIR": agentDir,
+					"PATH":                os.Getenv("PATH"),
+				},
+			}, runtimeType == "pi", nil
+		},
+	}
+	defer invoker.Close()
+
+	schema := json.RawMessage(`{"type":"object","properties":{"speech":{"type":"string"},"tool_calls":{"type":"array"}},"required":["speech","tool_calls"]}`)
+
+	// 1. Resident local oMLX Qwen3.6 session emits all extended samplers + json_schema across reused turns.
+	for turn := 1; turn <= 2; turn++ {
+		res := invoker.Invoke(t.Context(), ModelInvokeRequest{
+			RuntimeType:        "pi",
+			Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+			LocalEngine:        "omlx",
+			Mode:               ModelInvokeStructured,
+			ReasoningEffort:    "none",
+			Instructions:       "Short voice assistant.",
+			Input:              fmt.Sprintf("turn %d", turn),
+			OutputSchema:       schema,
+			PiNativeJSONSchema: true,
+			SessionKey:         "voice-live:omlx-qwen36",
+			StreamDeltas:       true,
+			Timeout:            15 * time.Second,
+		})
+		if res.Outcome != ModelInvokeCompleted || !res.StatefulSession {
+			t.Fatalf("resident local oMLX turn %d = %+v", turn, res)
+		}
+		req := <-capturedCh
+		if req.Body["temperature"] != 0.7 ||
+			req.Body["top_p"] != 0.8 ||
+			req.Body["top_k"] != float64(20) ||
+			req.Body["min_p"] != 0.0 ||
+			req.Body["presence_penalty"] != 0.5 ||
+			req.Body["repetition_penalty"] != 1.0 {
+			t.Fatalf("resident local oMLX turn %d missing extended samplers: %+v", turn, req.Body)
+		}
+		rf, _ := req.Body["response_format"].(map[string]any)
+		if rf["type"] != "json_schema" {
+			t.Fatalf("resident local oMLX turn %d missing json_schema: %+v", turn, req.Body)
+		}
+	}
+
+	// 2. Resident cloud/BYOK session NEVER receives local-only samplers.
+	for _, cloudModel := range []string{
+		"localmodels-byok/gpt-4o",
+		"localmodels-byok/claude-3-5-sonnet-20241022",
+	} {
+		resCloud := invoker.Invoke(t.Context(), ModelInvokeRequest{
+			RuntimeType:     "pi",
+			Model:           cloudModel,
+			LocalEngine:     "omlx",
+			Mode:            ModelInvokeText,
+			ReasoningEffort: "none",
+			Instructions:    "Short voice assistant.",
+			Input:           "hello cloud",
+			SessionKey:      "voice-live:" + cloudModel,
+			StreamDeltas:    true,
+			Timeout:         15 * time.Second,
+		})
+		if resCloud.Outcome != ModelInvokeCompleted || !resCloud.StatefulSession {
+			t.Fatalf("resident cloud %s = %+v", cloudModel, resCloud)
+		}
+		reqCloud := <-capturedCh
+		for _, forbidden := range []string{"top_k", "min_p", "presence_penalty", "repetition_penalty"} {
+			if _, leaked := reqCloud.Body[forbidden]; leaked {
+				t.Fatalf("resident cloud %s leaked local sampler %q: %+v", cloudModel, forbidden, reqCloud.Body)
+			}
+		}
+	}
+}
+
+func TestModelInvokerPiResidentSessionLocalOMLXSamplingRealCLI(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture launches the POSIX pnpm Pi shim")
+	}
+	pi, err := filepath.Abs("../../../node_modules/.bin/pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(pi); err != nil {
+		t.Skip("install Computer's pinned Pi with pnpm install to run the real Pi CLI fixture")
+	}
+	root := t.TempDir()
+	capturedCh := make(chan piCapturedHTTPRequest, 8)
+	var reqCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body map[string]any
+		if req.URL.Path != "/v1/chat/completions" || json.NewDecoder(req.Body).Decode(&body) != nil {
+			t.Error("unexpected Pi model request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		n := reqCount.Add(1)
+		capturedCh <- piCapturedHTTPRequest{Body: body, Headers: req.Header.Clone()}
+		w.Header().Set("Content-Type", "text/event-stream")
+		reply := fmt.Sprintf(`{"speech":"reply-%d","tool_calls":[]}`, n)
+		_, _ = fmt.Fprintf(w, `data: {"id":"test-%d","object":"chat.completion.chunk","created":1,"model":"Qwen3.6-35B-A3B","choices":[{"index":0,"delta":{"role":"assistant","content":%q},"finish_reason":null}]}
+
+data: {"id":"test-%d","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":%d,"completion_tokens":12,"total_tokens":%d}}
+
+data: [DONE]
+
+`, n, reply, n, 100*n, 100*n+12)
+	}))
+	defer server.Close()
+
+	modelsJSON := fmt.Sprintf(`{"providers":{"localmodels-lib-omlx-qwen36":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"Qwen3.6-35B-A3B","contextWindow":65536,"maxTokens":8192}]},"localmodels-byok":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"gpt-4o","contextWindow":128000,"maxTokens":4096},{"id":"claude-3-5-sonnet-20241022","contextWindow":200000,"maxTokens":4096}]}}}`, server.URL+"/v1", server.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(root, "models.json"), []byte(modelsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "settings.json"), []byte(`{"defaultProvider":"localmodels-lib-omlx-qwen36","defaultModel":"Qwen3.6-35B-A3B"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stableWorkDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	invoker := ModelInvoker{
+		TempBase:      root,
+		StableWorkDir: stableWorkDir,
+		PiSessions:    &PiSessions{Root: filepath.Join(t.TempDir(), "pi-sessions")},
+		Lookup: func(_ context.Context, runtimeType string) (ModelInvokeRuntime, bool, error) {
+			return ModelInvokeRuntime{
+				ExecutablePath: pi,
+				Environment:    map[string]string{"HOME": root, "PI_CODING_AGENT_DIR": root, "PATH": os.Getenv("PATH")},
+			}, runtimeType == "pi", nil
+		},
+	}
+	defer invoker.Close()
+
+	schema := json.RawMessage(`{"type":"object","properties":{"speech":{"type":"string"},"tool_calls":{"type":"array"}},"required":["speech","tool_calls"]}`)
+	for turn := 1; turn <= 2; turn++ {
+		res := invoker.Invoke(t.Context(), ModelInvokeRequest{
+			RuntimeType:        "pi",
+			Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+			LocalEngine:        "omlx",
+			Mode:               ModelInvokeStructured,
+			ReasoningEffort:    "none",
+			Instructions:       "Short voice assistant.",
+			Input:              fmt.Sprintf("spoken turn %d", turn),
+			OutputSchema:       schema,
+			PiNativeJSONSchema: true,
+			SessionKey:         "voice-live:real-pi-omlx",
+			StreamDeltas:       true,
+			Timeout:            15 * time.Second,
+		})
+		if res.Outcome != ModelInvokeCompleted || !res.StatefulSession {
+			t.Fatalf("real Pi resident local oMLX turn %d = %+v", turn, res)
+		}
+		req := <-capturedCh
+		if req.Body["temperature"] != 0.7 ||
+			req.Body["top_p"] != 0.8 ||
+			req.Body["top_k"] != float64(20) ||
+			req.Body["min_p"] != 0.0 ||
+			req.Body["presence_penalty"] != 0.5 ||
+			req.Body["repetition_penalty"] != 1.0 {
+			t.Fatalf("real Pi resident local oMLX turn %d missing extended samplers: %+v", turn, req.Body)
+		}
+		rf, _ := req.Body["response_format"].(map[string]any)
+		if rf["type"] != "json_schema" {
+			t.Fatalf("real Pi resident local oMLX turn %d missing json_schema: %+v", turn, req.Body)
+		}
+	}
+
+	resCloud := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:     "pi",
+		Model:           "localmodels-byok/gpt-4o",
+		LocalEngine:     "omlx",
+		Mode:            ModelInvokeText,
+		ReasoningEffort: "none",
+		Instructions:    "Short voice assistant.",
+		Input:           "hello cloud",
+		SessionKey:      "voice-live:real-pi-cloud",
+		StreamDeltas:    true,
+		Timeout:         15 * time.Second,
+	})
+	if resCloud.Outcome != ModelInvokeCompleted || !resCloud.StatefulSession {
+		t.Fatalf("real Pi resident cloud gpt-4o = %+v", resCloud)
+	}
+	reqCloud := <-capturedCh
+	for _, forbidden := range []string{"top_k", "min_p", "presence_penalty", "repetition_penalty"} {
+		if _, leaked := reqCloud.Body[forbidden]; leaked {
+			t.Fatalf("real Pi resident cloud gpt-4o leaked local sampler %q: %+v", forbidden, reqCloud.Body)
+		}
+	}
+}

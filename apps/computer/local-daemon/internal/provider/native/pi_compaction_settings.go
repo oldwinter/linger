@@ -80,40 +80,104 @@ func IsExternalGatewayPiModel(modelID string) bool {
 	return lower == "extgw-magpie" || strings.HasPrefix(lower, "extgw-magpie/")
 }
 
+// IsByokPiModel reports whether modelID targets a Daemon-managed BYOK model
+// (including localmodels-byok, localmodels-byok/*, localmodels-byok-*/*,
+// localmodels/localmodels-byok, and localmodels-library/localmodels-byok).
+func IsByokPiModel(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	if lower == "" {
+		return false
+	}
+	for _, rawSeg := range strings.Split(lower, "/") {
+		seg := strings.TrimSpace(rawSeg)
+		if seg == "localmodels-byok" || strings.HasPrefix(seg, "localmodels-byok-") {
+			return true
+		}
+		if colonIdx := strings.IndexByte(seg, ':'); colonIdx >= 0 {
+			after := strings.TrimSpace(seg[colonIdx+1:])
+			if after == "localmodels-byok" || strings.HasPrefix(after, "localmodels-byok-") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func piHasLocalModelRemainder(value, prefix string) bool {
+	rest, ok := strings.CutPrefix(value, prefix)
+	if !ok {
+		return false
+	}
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return false
+	}
+	if strings.HasSuffix(prefix, "-") {
+		if slashIdx := strings.IndexByte(rest, '/'); slashIdx >= 0 {
+			return strings.TrimSpace(rest[:slashIdx]) != "" && strings.TrimSpace(rest[slashIdx+1:]) != ""
+		}
+	}
+	return true
+}
+
 // IsLocalPiCompactionModel reports whether modelID targets a local inference
-// model (direct llama.cpp, oMLX, MLX, local library alias, or a local backend
-// wrapped behind extgw-magpie/) that benefits from bounded local KV-budget soft
-// compaction triggers across >16K context windows. Cloud and BYOK models return
-// false and keep standard thresholds.
+// model (direct llama.cpp, oMLX, MLX, managed local library/agent alias, or a
+// local backend wrapped behind extgw-magpie/) that benefits from bounded local
+// KV-budget soft compaction triggers across >16K context windows. Cloud and
+// BYOK models (including legacy localmodels/localmodels-byok and
+// localmodels-library/localmodels-byok) return false and keep standard
+// thresholds.
 func IsLocalPiCompactionModel(modelID string) bool {
 	lower := strings.ToLower(strings.TrimSpace(modelID))
-	if lower == "" || strings.HasPrefix(lower, "localmodels-byok") {
+	if lower == "" || IsByokPiModel(lower) {
 		return false
 	}
 	if inner, ok := strings.CutPrefix(lower, "extgw-magpie/"); ok {
-		return strings.HasPrefix(inner, "omlx/") ||
-			strings.HasPrefix(inner, "o-mlx/") ||
-			strings.HasPrefix(inner, "omlx-server/") ||
-			strings.HasPrefix(inner, "omlx-serve/") ||
-			strings.HasPrefix(inner, "mlx/") ||
-			strings.HasPrefix(inner, "mlx-lm/") ||
-			strings.HasPrefix(inner, "mlx-serve/") ||
-			strings.HasPrefix(inner, "ollama/") ||
-			strings.HasPrefix(inner, "lmstudio/") ||
-			strings.HasPrefix(inner, "lm-studio/") ||
-			strings.HasPrefix(inner, "local-llama/") ||
-			strings.HasPrefix(inner, "llama.cpp/") ||
-			strings.HasPrefix(inner, "llamacpp/")
+		for _, prefix := range []string{
+			"omlx/",
+			"o-mlx/",
+			"omlx-server/",
+			"omlx-serve/",
+			"mlx/",
+			"mlx-lm/",
+			"mlx-serve/",
+			"ollama/",
+			"lmstudio/",
+			"lm-studio/",
+			"local-llama/",
+			"llama.cpp/",
+			"llamacpp/",
+		} {
+			if piHasLocalModelRemainder(inner, prefix) {
+				return true
+			}
+		}
+		return false
 	}
-	return strings.HasPrefix(lower, "localmodels-lib-") ||
-		strings.HasPrefix(lower, "localmodels-library/") ||
-		strings.HasPrefix(lower, "local-llama/") ||
-		strings.HasPrefix(lower, "omlx/") ||
-		strings.HasPrefix(lower, "omlx-") ||
-		strings.HasPrefix(lower, "o-mlx/") ||
-		strings.HasPrefix(lower, "o-mlx-") ||
-		strings.HasPrefix(lower, "mlx/") ||
-		strings.HasPrefix(lower, "mlx-")
+	for _, prefix := range []string{
+		"localmodels-lib-",
+		"localmodels/",
+		"localmodels-library/",
+		"localmodels-llm/",
+		"local-llama/",
+		"llama.cpp/",
+		"llamacpp/",
+		"omlx/",
+		"omlx-",
+		"o-mlx/",
+		"o-mlx-",
+		"mlx/",
+		"mlx-",
+		"ollama/",
+		"lmstudio/",
+		"lm-studio/",
+		"local:",
+	} {
+		if piHasLocalModelRemainder(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // PiCompactionThresholdsForModel returns Pi's compaction.reserveTokens and

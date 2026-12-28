@@ -166,9 +166,28 @@ type ModelInvokeRequest struct {
 	// PiReasoningBudgetTokens bounds automatic reasoning before the first
 	// streamed reply. Zero leaves the engine's own policy unchanged.
 	PiReasoningBudgetTokens int
+	// PiReasoningBudgetField names the upstream reasoning-budget JSON key
+	// emitted when PiReasoningBudgetTokens > 0 (defaults to
+	// reasoning_budget_tokens when empty).
+	PiReasoningBudgetField string
 	// Temperature overrides the sampling temperature forwarded to Pi local
 	// models when non-nil (0.0 to 2.0).
 	Temperature *float64
+	// TopP overrides nucleus sampling probability forwarded to Pi models when
+	// non-nil (0 < top_p <= 1).
+	TopP *float64
+	// TopK overrides top-k sampling forwarded to local Pi models when non-nil
+	// (top_k >= 0).
+	TopK *int
+	// MinP overrides min-p sampling forwarded to local Pi models when non-nil
+	// (0 <= min_p <= 1).
+	MinP *float64
+	// PresencePenalty overrides presence_penalty forwarded to local Pi models
+	// when non-nil (-2 <= presence_penalty <= 2).
+	PresencePenalty *float64
+	// RepetitionPenalty overrides repetition_penalty forwarded to local Pi
+	// models when non-nil (0 < repetition_penalty <= 2).
+	RepetitionPenalty *float64
 	// MaxTokens caps generated tokens forwarded to Pi local models when > 0.
 	MaxTokens int
 	// PiDisableThinking forces chat_template_kwargs.enable_thinking=false (and

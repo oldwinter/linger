@@ -61,7 +61,7 @@ func invokePiModel(
 	}
 	extensionFile := ""
 	prompt := request.Input
-	isOMLX := native.IsOMLXPiModel(request.Model) || native.IsOMLXLocalEngine(request.LocalEngine)
+	isOMLX := native.IsLocalOMLXModel(request.Model, request.LocalEngine)
 	for k := range environment {
 		if strings.EqualFold(k, native.PiOMLXCacheStoreOffEnvKey) || strings.EqualFold(k, native.PiOMLXCacheOffEnvKey) {
 			delete(environment, k)
@@ -69,7 +69,13 @@ func invokePiModel(
 	}
 	reqOpts := native.PiRequestOptions{
 		ReasoningBudgetTokens: request.PiReasoningBudgetTokens,
+		ReasoningBudgetField:  request.PiReasoningBudgetField,
 		Temperature:           request.Temperature,
+		TopP:                  request.TopP,
+		TopK:                  request.TopK,
+		MinP:                  request.MinP,
+		PresencePenalty:       request.PresencePenalty,
+		RepetitionPenalty:     request.RepetitionPenalty,
 		MaxTokens:             request.MaxTokens,
 		DisableThinking:       request.PiDisableThinking,
 	}
@@ -80,6 +86,7 @@ func invokePiModel(
 			prompt = structuredModelInvokeInput(request)
 		}
 	}
+	reqOpts = native.ApplyLocalOMLXRequestOptions(reqOpts, request.Model, request.LocalEngine, request.ReasoningEffort)
 	if reqOpts.NeedsExtension() {
 		extensionFile, err = native.WritePiRequestOptionsExtension(scratch, reqOpts)
 		if err != nil {

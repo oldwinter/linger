@@ -42,7 +42,7 @@ func IsOMLXLocalEngine(engine string) bool {
 // oMLX headers (X-oMLX-Cache-Store: off) are never sent through external gateways.
 func IsOMLXPiModel(model string) bool {
 	lower := strings.ToLower(strings.TrimSpace(model))
-	if lower == "" || IsExternalGatewayPiModel(lower) {
+	if lower == "" || IsExternalGatewayPiModel(lower) || IsByokPiModel(lower) {
 		return false
 	}
 	lower = strings.TrimPrefix(lower, "localmodels-library/")
@@ -85,6 +85,7 @@ type PiRequestOptions struct {
 	RepetitionPenalty     *float64            `json:"repetition_penalty,omitempty"`
 	MaxTokens             int                 `json:"max_tokens,omitempty"`
 	DisableThinking       bool                `json:"disable_thinking,omitempty"`
+	LocalModel            bool                `json:"local_model,omitempty"`
 }
 
 // NeedsExtension reports whether any request override requires loading the
@@ -121,6 +122,7 @@ func WritePiRequestOptionsExtension(scratchDir string, opts PiRequestOptions) (s
 	if err := privatefs.EnsureDir(scratchDir); err != nil {
 		return "", err
 	}
+	opts = sanitizePiRequestOptionsSampling(opts)
 	data, err := json.Marshal(opts)
 	if err != nil {
 		return "", err
