@@ -2189,6 +2189,30 @@ func TestGetRoomLastConversationAtWorkPostgres(t *testing.T) {
 	exec("UPDATE messages SET message_kind='agent_runtime' WHERE room_id='tail' AND message_kind='conversation'")
 	exec("VACUUM ANALYZE messages")
 	check("tail_all_filtered", "tail", never, budget{12000, 220000, 100, 8, 0})
+	// With parallel plans available a low-memory history lookup used to read
+	// the entire messages table, even for an empty or runtime-only room.
+	check("mixed_empty", "room_empty", never, budget{20, 250, 100, 8, 0})
+	check("mixed_runtime_200", "room_only_runtime", never, budget{60, 1000, 100, 8, 0})
+	check("mixed_runtime_7000", "room_p2_7000_interleaved_runtime", never, budget{7300, 20000, 100, 8, 0})
+
+	// Use a separate 100,001-row room. Deleting the 4,096 newest rows from
+	// tail leaves empty index pages that even a one-row lookup must traverse.
+	exec(`INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, created_at)
+    SELECT 'sparse_'||id, tenant_id, 'room_empty', author_actor_id, body, segments, message_kind, created_at
+    FROM messages WHERE room_id='tail' AND created_at<'2026-01-04'`)
+	exec("VACUUM ANALYZE messages")
+	sparse := budget{6000, 210000, 100, 8, 0}
+	check("sparse_none", "room_empty", never, sparse)
+	for _, pos := range []int{1, 50001, 100001} {
+		id := fmt.Sprintf("sparse_tail%d", pos)
+		exec("UPDATE messages SET message_kind='conversation' WHERE id=$1", id)
+		limit := sparse
+		if pos == 100001 {
+			limit = budget{40, 250, 100, 8, 0}
+		}
+		check(id, "room_empty", at(pos), limit)
+		exec("UPDATE messages SET message_kind='agent_runtime' WHERE id=$1", id)
+	}
 }
 
 // TestGetRoomLastConversationAtMemoryBoundPostgres verifies R1 P2#1, R2 P2#1

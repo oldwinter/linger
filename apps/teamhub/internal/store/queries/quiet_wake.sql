@@ -49,19 +49,35 @@ WHERE room_id=sqlc.arg(room_id)::text AND delivered_at < now() - interval '1 day
 -- name: GetRoomLastConversationAt :one
 -- Only answers from a Run started by a delivered wake are excluded. Ordinary
 -- replies, including late results and Runs merely steered by a wake, reset quiet.
--- Use the same room selectivity for the history scans across prepared calls.
+-- Use the same room selectivity for the probe and history across prepared calls.
 -- Otherwise a large first room can keep later one-message rooms on custom plans.
 WITH target AS MATERIALIZED (SELECT sqlc.arg(room_id)::text AS id),
 recent AS MATERIALIZED (
   SELECT m.id, m.created_at, m.author_actor_id, m.local_run_id, m.message_kind
-  FROM messages m WHERE m.room_id=sqlc.arg(room_id)::text
+  FROM messages m WHERE m.room_id=(SELECT target.id FROM target)
   ORDER BY m.created_at DESC, m.id DESC
   LIMIT 32
 ),
+-- Reuse the probe and seek only the older part of this room's time index.
+-- Without a range bound PG17 can scan every room at low work_mem. The ID
+-- breaks timestamp ties so the two parts neither overlap nor skip replies.
+boundary AS MATERIALIZED (
+  SELECT r.created_at, r.id FROM recent r ORDER BY r.created_at, r.id LIMIT 1
+),
 room_conv AS MATERIALIZED (
   SELECT m.id, m.created_at, m.author_actor_id, m.local_run_id, a.kind AS author_kind
-  FROM messages m JOIN actors a ON a.id=m.author_actor_id
-  WHERE m.room_id=(SELECT target.id FROM target) AND m.message_kind='conversation'
+  FROM (
+    SELECT r.id, r.created_at, r.author_actor_id, r.local_run_id
+    FROM recent r WHERE r.message_kind='conversation'
+    UNION ALL
+    SELECT h.id, h.created_at, h.author_actor_id, h.local_run_id
+    -- Separate the two index ranges so PG can combine their bitmaps when
+    -- a room's messages are scattered across many heap pages.
+    FROM boundary b JOIN messages h
+      ON h.created_at < b.created_at OR (h.created_at=b.created_at AND h.id < b.id)
+    WHERE h.room_id=(SELECT target.id FROM target) AND h.message_kind='conversation'
+  ) m
+  JOIN actors a ON a.id=m.author_actor_id
 ),
 -- The small ordered probe is usually enough. Past it, keep walking the time
 -- index in conversational rooms. Two conversations at the other end suffice
@@ -78,6 +94,7 @@ tip AS (
     (SELECT m.created_at, m.author_actor_id, m.local_run_id
      FROM messages m
      WHERE m.room_id=(SELECT target.id FROM target) AND m.message_kind='conversation'
+       AND (m.created_at, m.id) < (SELECT b.created_at, b.id FROM boundary b)
        AND (EXISTS (
          SELECT 1 FROM (
            SELECT old.message_kind FROM messages old
@@ -98,7 +115,7 @@ tip_result AS (
       SELECT 1 FROM agent_local_run_inputs rel
       JOIN agent_runtime_inputs human_input ON human_input.context_key=rel.context_key AND human_input.input_id=rel.input_id
       JOIN messages hm ON hm.id=human_input.source_message_id
-        AND hm.room_id=(SELECT target.id FROM target) AND hm.message_kind='conversation'
+        AND hm.room_id=sqlc.arg(room_id)::text AND hm.message_kind='conversation'
       JOIN actors ha ON ha.id=hm.author_actor_id AND ha.kind='human'
       WHERE rel.run_id=tip.local_run_id AND rel.created_at<=tip.created_at
     ) THEN tip.created_at
