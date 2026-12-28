@@ -106,12 +106,13 @@ export type SpokenLanguageChangePlan =
   | { readonly ok: false; readonly reason: "invalid_code" | "limit_reached" };
 
 /**
- * Mirrors Go's rune-by-rune `strings.ToLower` (Unicode Simple_Lowercase_Mapping).
- * Across all Unicode scalar values (0..0x10FFFF), single-code-point JS
- * `toLowerCase()` matches Go identically except for U+0130 (Latin Capital
- * Letter I With Dot Above), which Go maps to "i" instead of "i\u0307".
- * Iterating per code point also avoids context-sensitive Greek final sigma
- * ("ΟΣ" -> "οσ", distinct from "ος").
+ * Mirrors Go's rune-by-rune `strings.ToLower` (Unicode Simple_Lowercase_Mapping)
+ * for standard scripts and everyday vocabulary terms: maps U+0130 (Latin
+ * Capital Letter I With Dot Above) to "i" instead of "i\u0307" and iterates per
+ * code point so context-sensitive Greek final sigma stays distinct ("ΟΣ" ->
+ * "οσ", distinct from "ος"). Rare scalars added between Unicode table versions
+ * (e.g. Go Unicode 17.0 vs. JS Unicode 18.0) may differ by runtime version;
+ * existing stored siblings remain preserved intact by exact-match removal.
  */
 export function goSimpleLowercase(value: string): string {
   let out = "";

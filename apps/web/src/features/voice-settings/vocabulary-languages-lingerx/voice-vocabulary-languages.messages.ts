@@ -20,11 +20,17 @@ export const voiceVocabularyLanguagesMessages = defineMessages(
     vocabShowLess: "Show fewer",
     vocabRemoveAria: "Remove {term}",
     vocabClearConfirmTitle: "Clear all personal vocabulary?",
-    vocabClearConfirmDescription:
-      "This removes all {count} saved words from your personal space. You can add or import them again anytime.",
+    vocabClearConfirmDescription: {
+      one: "This removes {count} saved word from your personal space. You can add or import it again anytime.",
+      other:
+        "This removes all {count} saved words from your personal space. You can add or import them again anytime.",
+    },
     vocabClearConfirmAction: "Clear all",
-    vocabClearChangedNotice:
-      "Your vocabulary list changed ({count} words now). Review the updated list before clearing.",
+    vocabClearChangedNotice: {
+      one: "Your vocabulary list changed ({count} word now). Review the updated list before clearing.",
+      other:
+        "Your vocabulary list changed ({count} words now). Review the updated list before clearing.",
+    },
     vocabErrorEmpty: "Enter at least one word before adding.",
     vocabErrorInvalidChars:
       "Words cannot include invisible formatting or control characters.",
@@ -57,7 +63,10 @@ export const voiceVocabularyLanguagesMessages = defineMessages(
     wikiAlreadyAdded: "Already added",
     wikiSelectAllVisible: "Select visible",
     wikiClearSelection: "Deselect all",
-    wikiQuotaSummary: "{selected} selected \u00b7 {remaining} slots left",
+    wikiQuotaSummary: {
+      one: "{selected} selected \u00b7 {count} slot left",
+      other: "{selected} selected \u00b7 {count} slots left",
+    },
     wikiConfirmImport: "Add selected ({count})",
     wikiImporting: "Importing\u2026",
     wikiLoading: "Reading suggestions from your Personal Wiki\u2026",

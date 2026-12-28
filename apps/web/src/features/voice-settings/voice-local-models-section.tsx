@@ -4,7 +4,7 @@ import {
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -153,6 +153,15 @@ export function VoiceLocalModelsSection({
   const [refreshingByComputer, setRefreshingByComputer] = useState<
     Record<string, number>
   >({});
+  const mountedRef = useRef(true);
+  const activeTenantRef = useRef(tenantId);
+  useEffect(() => {
+    mountedRef.current = true;
+    activeTenantRef.current = tenantId;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [tenantId]);
 
   const actionError = computerId
     ? (actionErrorByComputer[computerId] ?? null)
@@ -337,7 +346,15 @@ export function VoiceLocalModelsSection({
             await publishSettings(updated);
             await refreshVoiceMediaPolicy(client, actionTenantId);
           },
-        ).catch(() => undefined);
+        ).catch(() => {
+          if (
+            !mountedRef.current ||
+            activeTenantRef.current !== actionTenantId
+          ) {
+            return;
+          }
+          setComputerActionError(targetComputerId, t(m.errorSettingsSave));
+        });
       }
     },
     onSettled: (

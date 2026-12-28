@@ -14,9 +14,13 @@
     "vocabShowLess": "收起列表",
     "vocabRemoveAria": "移除「{term}」",
     "vocabClearConfirmTitle": "清空专属常用词？",
-    "vocabClearConfirmDescription": "将清空你个人空间中已保存的 {count} 个常用词。之后随时可以重新添加或从 Wiki 导入。",
+    "vocabClearConfirmDescription": {
+      "other": "将清空你个人空间中已保存的 {count} 个常用词。之后随时可以重新添加或从 Wiki 导入。"
+    },
     "vocabClearConfirmAction": "确认清空",
-    "vocabClearChangedNotice": "你的专属常用词已更新（当前共 {count} 个），请确认最新列表后再清空。",
+    "vocabClearChangedNotice": {
+      "other": "你的专属常用词已更新（当前共 {count} 个），请确认最新列表后再清空。"
+    },
     "vocabErrorEmpty": "请先输入至少一个词汇。",
     "vocabErrorInvalidChars": "词汇不能包含不可见的控制或格式字符。",
     "vocabErrorTooLong": "单个词汇长度不能超过 {max} 个字符。",
@@ -44,7 +48,9 @@
     "wikiAlreadyAdded": "已在词库中",
     "wikiSelectAllVisible": "全选当前结果",
     "wikiClearSelection": "取消选择",
-    "wikiQuotaSummary": "已选 {selected} · 剩余可添加 {remaining}",
+    "wikiQuotaSummary": {
+      "other": "已选 {selected} · 剩余可添加 {count}"
+    },
     "wikiConfirmImport": "导入已选（{count}）",
     "wikiImporting": "正在导入…",
     "wikiLoading": "正在从你的个人 Wiki 读取推荐词汇…",

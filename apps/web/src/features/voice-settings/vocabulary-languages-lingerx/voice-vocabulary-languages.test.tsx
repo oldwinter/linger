@@ -44,6 +44,7 @@ import {
   enqueueVoiceSettingsMutation,
   getVoiceSettingsCoordinatorCountForTests,
   localSpeechActionMutationKey,
+  localSpeechQueryKey,
   resetVoiceSettingsQueueForTests,
   voiceSettingsQueryOptions,
 } from "../voice-settings-queries";
@@ -794,28 +795,33 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
 
   it("handles empty Wiki suggestions and 404/501 graceful Chinese fallback", async () => {
     await setLanguage("zh-CN");
-    const runtime = createTestTeamHubRuntime();
-    runtime.server.on("GET", WIKI_SUGGESTIONS_PATH, () =>
-      teamHubErrorResponse(404, "NOT_FOUND", "Not found"),
-    );
+    for (const [status, code, message] of [
+      [404, "NOT_FOUND", "Not found"],
+      [501, "NOT_IMPLEMENTED", "Not implemented"],
+    ] as const) {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", WIKI_SUGGESTIONS_PATH, () =>
+        teamHubErrorResponse(status, code, message),
+      );
 
-    renderSection(runtime);
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: zhCnShard.voiceVocabularyLanguagesLingerx.vocabImportFromWiki,
-      }),
-    );
+      renderSection(runtime);
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: zhCnShard.voiceVocabularyLanguagesLingerx.vocabImportFromWiki,
+        }),
+      );
 
-    const dialog = await screen.findByRole("dialog", {
-      name: zhCnShard.voiceVocabularyLanguagesLingerx.wikiModalTitle,
-    });
-    expect(
-      await within(dialog).findByText(
-        zhCnShard.voiceVocabularyLanguagesLingerx.wikiUnsupported,
-      ),
-    ).toBeVisible();
+      const dialog = await screen.findByRole("dialog", {
+        name: zhCnShard.voiceVocabularyLanguagesLingerx.wikiModalTitle,
+      });
+      expect(
+        await within(dialog).findByText(
+          zhCnShard.voiceVocabularyLanguagesLingerx.wikiUnsupported,
+        ),
+      ).toBeVisible();
 
-    cleanup();
+      cleanup();
+    }
 
     const emptyRuntime = createTestTeamHubRuntime();
     emptyRuntime.server.on("GET", WIKI_SUGGESTIONS_PATH, () => ({
@@ -1285,9 +1291,7 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     const betaBox = await within(dialog).findByRole("checkbox", {
       name: /Beta/,
     });
-    expect(
-      within(dialog).getByText(/0 selected .* 1 slots left/),
-    ).toBeVisible();
+    expect(within(dialog).getByText(/0 selected .* 1 slot left/)).toBeVisible();
 
     // Clicking Beta must succeed (previously blocked by stale selectedKeys).
     fireEvent.click(betaBox);
@@ -1300,9 +1304,7 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     fireEvent.click(
       within(dialog).getByRole("button", { name: "Deselect all" }),
     );
-    expect(
-      within(dialog).getByText(/0 selected .* 1 slots left/),
-    ).toBeVisible();
+    expect(within(dialog).getByText(/0 selected .* 1 slot left/)).toBeVisible();
 
     fireEvent.click(
       within(dialog).getByRole("button", { name: "Select visible" }),
@@ -2492,7 +2494,7 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Clear all personal vocabulary?",
     });
-    expect(within(dialog).getByText(/all 1 saved words/)).toBeVisible();
+    expect(within(dialog).getByText(/removes 1 saved word\b/)).toBeVisible();
     fireEvent.click(within(dialog).getByRole("button", { name: "Clear all" }));
 
     // 3. FIFO reconciles ["Base", "Alpha"] (2 words) != confirmed ["Base"] -> aborts []!
@@ -2989,7 +2991,7 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
           : "Clear all";
       const expectedNotice =
         locale === "zh-CN"
-          ? zhCnShard.voiceVocabularyLanguagesLingerx.vocabClearChangedNotice.replace(
+          ? zhCnShard.voiceVocabularyLanguagesLingerx.vocabClearChangedNotice.other.replace(
               "{count}",
               "2",
             )
@@ -3818,6 +3820,509 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     ]);
   });
 
+  it("reconciles overlapping Client B read after Client A FIFO write completes without leaving stale cache fresh (P2-1)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-overlap-reconcile-p21";
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Base"],
+      speech_provider: "cloud",
+    });
+    let resolveClientAPatch!: () => void;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        const next = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverSettings = next;
+        return new Promise<VoiceSettingsWire>((resolve) => {
+          resolveClientAPatch = () => resolve(next);
+        });
+      });
+
+    // Mount Client B settings page showing ["Base"].
+    const { queryClient: clientB } = renderVoiceSettingsPage(runtime, tenant);
+    expect(await screen.findByText("Base")).toBeVisible();
+    expect(screen.queryByText("Alpha")).toBeNull();
+
+    // Client A starts FIFO PATCH committing ["Base", "Alpha"] on server, response held!
+    const clientA = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const clientAWrite = enqueueVoiceSettingsMutation(
+      clientA,
+      tenant,
+      async ({ publishSettings }) => {
+        const resp = await runtime.client.api.PATCH(VOICE_SETTINGS_PATH, {
+          body: { custom_vocabulary: ["Base", "Alpha"] },
+          params: { path: { tenantId: tenant } },
+        });
+        await publishSettings(resp.data!);
+        return resp.data!;
+      },
+    );
+    await waitFor(() => expect(resolveClientAPatch).toBeDefined());
+
+    // Client B fetches during Client A's active write: write-epoch guard returns cached ["Base"],
+    // and registers Client B for post-write reconciliation.
+    await clientB.refetchQueries({ queryKey: voiceSettingsQueryKey(tenant) });
+    expect(
+      clientB.getQueryData<VoiceSettingsWire>(voiceSettingsQueryKey(tenant))
+        ?.custom_vocabulary,
+    ).toEqual(["Base"]);
+
+    // Release Client A's PATCH -> Client B reconciles automatically and renders both Base & Alpha!
+    resolveClientAPatch();
+    await clientAWrite;
+    expect(await screen.findByText("Alpha")).toBeVisible();
+    expect(screen.getByText("Base")).toBeVisible();
+    // Also verify Scenario B: Client B's overlapping GET resolves AFTER Client A already finished.
+    let resolveDelayedBGet!: () => void;
+    let delayNextGet = false;
+    runtime.server.on("GET", VOICE_SETTINGS_PATH, () => {
+      if (delayNextGet) {
+        delayNextGet = false;
+        const staleSnapshot = makeVoiceSettings({
+          custom_vocabulary: ["Base", "Alpha"],
+          speech_provider: "cloud",
+        });
+        return new Promise<VoiceSettingsWire>((resolve) => {
+          resolveDelayedBGet = () => resolve(staleSnapshot);
+        });
+      }
+      return serverSettings;
+    });
+
+    let resolveClientAPatch2!: () => void;
+    runtime.server.on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+      const next = {
+        ...serverSettings,
+        ...(body as Partial<VoiceSettingsWire>),
+      };
+      serverSettings = next;
+      return new Promise<VoiceSettingsWire>((resolve) => {
+        resolveClientAPatch2 = () => resolve(next);
+      });
+    });
+
+    const clientAWrite2 = enqueueVoiceSettingsMutation(
+      clientA,
+      tenant,
+      async ({ publishSettings }) => {
+        const resp = await runtime.client.api.PATCH(VOICE_SETTINGS_PATH, {
+          body: { custom_vocabulary: ["Base", "Alpha", "Beta"] },
+          params: { path: { tenantId: tenant } },
+        });
+        await publishSettings(resp.data!);
+        return resp.data!;
+      },
+    );
+    await waitFor(() => expect(resolveClientAPatch2).toBeDefined());
+
+    delayNextGet = true;
+    const overlappingRefetchB = clientB.refetchQueries({
+      queryKey: voiceSettingsQueryKey(tenant),
+    });
+    await waitFor(() => expect(resolveDelayedBGet).toBeDefined());
+
+    // Client A finishes BEFORE Client B's overlapping GET resolves.
+    resolveClientAPatch2();
+    await clientAWrite2;
+    // Now Client B's overlapping GET resolves -> must still reconcile to include Beta!
+    resolveDelayedBGet();
+    await overlappingRefetchB;
+
+    expect(await screen.findByText("Beta")).toBeVisible();
+    expect(
+      clientB.getQueryData<VoiceSettingsWire>(voiceSettingsQueryKey(tenant))
+        ?.custom_vocabulary,
+    ).toEqual(["Base", "Alpha", "Beta"]);
+    expect(getVoiceSettingsCoordinatorCountForTests()).toBe(0);
+  });
+
+  it("surfaces scoped action error when post-remove authoritative settings GET fails with 503 (P2-2)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-remove-get-503-p22";
+    const computerId = "comp-studio";
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: computerId,
+        display_name: "Studio Mac",
+        status: "online",
+      },
+    ];
+    let serverSettings = makeVoiceSettings({
+      local_computer_id: computerId,
+      local_model_id: "sensevoice-small",
+      speech_provider: "local",
+    });
+    const baseView = makeLocalSpeechView(computerId);
+    let modelState: "absent" | "idle" = "idle";
+    let failNextSettingsGet = false;
+    const putBodies: unknown[] = [];
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, () => ({
+        ...baseView,
+        models: [
+          {
+            active: modelState === "idle",
+            commercial_notice: null,
+            disk_size_bytes: 248_512_512,
+            engine: "sherpa-onnx",
+            gpu_supported: false,
+            id: "sensevoice-small",
+            language_count: 5,
+            languages: ["zh", "en"],
+            license: "MIT",
+            license_url: "https://example.com/license",
+            name: "SenseVoice Small (INT8)",
+            quality_rating: "fast-cjk",
+            ram_estimate_bytes: 629_145_600,
+            state: modelState,
+            vram_estimate_bytes: 0,
+          },
+        ],
+      }))
+      .on("GET", VOICE_SETTINGS_PATH, () => {
+        if (failNextSettingsGet) {
+          failNextSettingsGet = false;
+          return teamHubErrorResponse(
+            503,
+            "SERVICE_UNAVAILABLE",
+            "Temporary settings outage",
+          );
+        }
+        return serverSettings;
+      })
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+        putBodies.push(body);
+        serverSettings = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        return serverSettings;
+      })
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+        const payload = body as { action: string };
+        if (payload.action === "remove") {
+          modelState = "absent";
+        }
+        return Response.json(
+          { action: payload.action, computer_id: computerId },
+          { status: 202 },
+        );
+      });
+
+    renderVoiceSettingsPage(runtime, tenant);
+    const senseRow = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="sensevoice-small"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    failNextSettingsGet = true;
+    fireEvent.click(
+      within(senseRow).getByRole("button", { name: /^Delete /u }),
+    );
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Could not save voice settings. Try again.",
+    );
+    expect(putBodies).toEqual([]);
+    expect(serverSettings.local_model_id).toBe("sensevoice-small");
+  });
+
+  it("rechecks latest speech inventory before forwarding queued language save configure when computer becomes Remote Kit (P2-3)", async () => {
+    for (const viewerIsOwner of [true, false]) {
+      cleanup();
+      resetVoiceSettingsQueueForTests();
+      const runtime = createTestTeamHubRuntime();
+      const tenant = `tenant-queued-remote-${viewerIsOwner ? "owner" : "member"}`;
+      const computerId = "comp-studio";
+      const template = runtime.seed.localComputers[0]!;
+      runtime.seed.localComputers = [
+        {
+          ...template,
+          computer_id: computerId,
+          display_name: "Studio Mac",
+          status: "online",
+        },
+      ];
+      let serverSettings = makeVoiceSettings({
+        custom_vocabulary: ["ExistingTerm"],
+        language: "auto",
+        local_computer_id: computerId,
+        local_model_id: "whisper-large-v3-turbo",
+        speech_provider: "local",
+      });
+      let speechView: TeamHubLocalSpeechView = makeLocalSpeechView(computerId);
+      let resolveHeldVocabPatch!: () => void;
+      const configurePosts: unknown[] = [];
+
+      runtime.server
+        .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+        .on("GET", LOCAL_SPEECH_PATH, () => speechView)
+        .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+        .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+          const next = {
+            ...serverSettings,
+            ...(body as Partial<VoiceSettingsWire>),
+          };
+          serverSettings = next;
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveHeldVocabPatch = () => resolve(next);
+          });
+        })
+        .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+          serverSettings = {
+            ...serverSettings,
+            ...(body as Partial<VoiceSettingsWire>),
+          };
+          return serverSettings;
+        })
+        .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+          if ((body as { action: string }).action === "configure") {
+            configurePosts.push(body);
+          }
+          return { action: (body as { action: string }).action };
+        });
+
+      const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+      const vocabInput = await screen.findByLabelText(
+        "Add personal vocabulary",
+      );
+      await waitFor(() =>
+        expect(
+          document.querySelector(
+            '[data-speech-model="whisper-large-v3-turbo"]',
+          ),
+        ).not.toBeNull(),
+      );
+
+      // 1. Hold vocabulary PATCH in FIFO queue.
+      fireEvent.change(vocabInput, { target: { value: "QueuedWord" } });
+      fireEvent.keyDown(vocabInput, { key: "Enter" });
+      await waitFor(() => expect(resolveHeldVocabPatch).toBeDefined());
+
+      // 2. Queue parent language save while computer is still local.
+      fireEvent.click(screen.getByRole("combobox", { name: "Language" }));
+      fireEvent.click(await screen.findByRole("option", { name: "English" }));
+
+      // 3. Before vocabulary PATCH completes, refresh speech inventory to Remote Kit.
+      speechView = {
+        ...speechView,
+        remote: true,
+        viewer_is_owner: viewerIsOwner,
+      };
+      await queryClient.refetchQueries({
+        queryKey: localSpeechQueryKey(tenant, computerId),
+      });
+      expect(
+        await screen.findByText(
+          "Recordings are sent to the remote Kit for transcription. Manage models on its host.",
+        ),
+      ).toBeVisible();
+
+      // 4. Release PATCH -> language PUT succeeds, but configure POST MUST NOT be sent!
+      resolveHeldVocabPatch();
+      await waitFor(() => expect(serverSettings.language).toBe("en"));
+      await enqueueVoiceSettingsMutation(queryClient, tenant, async () => {
+        // Drain queue.
+      });
+      expect(configurePosts).toEqual([]);
+      expect(serverSettings.custom_vocabulary).toEqual([
+        "ExistingTerm",
+        "QueuedWord",
+      ]);
+    }
+  });
+
+  it("unwinds writer count and evicts coordinator when a QueryCache subscriber throws synchronously during cancelQueries (P3-1)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-cancel-throw-p31";
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Stale"],
+      speech_provider: "cloud",
+    });
+    let resolveHeldGet!: () => void;
+    let holdFirstGet = true;
+
+    runtime.server.on("GET", VOICE_SETTINGS_PATH, () => {
+      if (holdFirstGet) {
+        holdFirstGet = false;
+        return new Promise<VoiceSettingsWire>((resolve) => {
+          resolveHeldGet = () => resolve(serverSettings);
+        });
+      }
+      return serverSettings;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(voiceSettingsQueryKey(tenant), serverSettings);
+
+    // Start a forced fetch so cancelQueries actually cancels an active fetch and notifies subscribers.
+    const opts = voiceSettingsQueryOptions(runtime.client, tenant);
+    const heldFetch = queryClient
+      .fetchQuery({ ...opts, staleTime: 0 })
+      .catch(() => undefined);
+    await waitFor(() => expect(resolveHeldGet).toBeDefined());
+
+    let throwOnNextUpdate = true;
+    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+      if (throwOnNextUpdate && event.type === "updated") {
+        throwOnNextUpdate = false;
+        throw new Error("boom in QueryCache subscriber");
+      }
+    });
+
+    await expect(
+      enqueueVoiceSettingsMutation(queryClient, tenant, async () => "ok"),
+    ).rejects.toThrow("boom in QueryCache subscriber");
+
+    unsubscribe();
+    resolveHeldGet();
+    await heldFetch;
+
+    // Wait for tail cleanup microtask and verify coordinator is evicted (0 leak).
+    await waitFor(() =>
+      expect(getVoiceSettingsCoordinatorCountForTests()).toBe(0),
+    );
+
+    // Subsequent fresh read MUST return updated server data (NOT stuck on cached "Stale")!
+    serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["FreshAfterThrow"],
+      speech_provider: "cloud",
+    });
+    const fresh = await queryClient.fetchQuery({ ...opts, staleTime: 0 });
+    expect(fresh.custom_vocabulary).toEqual(["FreshAfterThrow"]);
+    expect(getVoiceSettingsCoordinatorCountForTests()).toBe(0);
+  });
+
+  it("renders grammatically correct English singular and plural counts for clear-all and Wiki quota messages (P3-2)", async () => {
+    await setLanguage("en");
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-plural-check-p32";
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Alpha", "Beta"],
+      speech_provider: "cloud",
+    });
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("GET", WIKI_SUGGESTIONS_PATH, () => ({
+        suggestions: [
+          {
+            already_in_vocabulary: false,
+            page_id: "p-1",
+            page_title: "Page 1",
+            source_kind: "glossary",
+            term: "Gamma",
+          },
+          {
+            already_in_vocabulary: false,
+            page_id: "p-2",
+            page_title: "Page 2",
+            source_kind: "glossary",
+            term: "Delta",
+          },
+        ],
+      }));
+
+    const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+    const clearBtn = await screen.findByRole("button", { name: "Clear all" });
+
+    // Plural Clear All dialog (2 words) -> singular changed notice (1 word now)!
+    fireEvent.click(clearBtn);
+    const dialogPlural = await screen.findByRole("dialog", {
+      name: "Clear all personal vocabulary?",
+    });
+    expect(within(dialogPlural).getByText(/all 2 saved words/)).toBeVisible();
+
+    serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Alpha"],
+      speech_provider: "cloud",
+    });
+    fireEvent.click(
+      within(dialogPlural).getByRole("button", { name: "Clear all" }),
+    );
+    expect(
+      await screen.findByText(
+        "Your vocabulary list changed (1 word now). Review the updated list before clearing.",
+      ),
+    ).toBeVisible();
+
+    // Singular Clear All dialog (1 word) -> "removes 1 saved word" (NOT "all 1 saved words").
+    fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
+    const dialogSingular = await screen.findByRole("dialog", {
+      name: "Clear all personal vocabulary?",
+    });
+    expect(
+      within(dialogSingular).getByText(
+        "This removes 1 saved word from your personal space. You can add or import it again anytime.",
+      ),
+    ).toBeVisible();
+    fireEvent.click(
+      within(dialogSingular).getByRole("button", { name: "Cancel" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Wiki quota summary with 2 remaining slots -> "2 slots left", then 1 selected -> "1 slot left"!
+    serverSettings = makeVoiceSettings({
+      custom_vocabulary: Array.from({ length: 198 }, (_, idx) => `Word${idx}`),
+      speech_provider: "cloud",
+    });
+    await queryClient.refetchQueries({
+      queryKey: voiceSettingsQueryKey(tenant),
+    });
+    expect(await screen.findByText("198 / 200 words")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Import from Wiki" }));
+    const wikiDialog = await screen.findByRole("dialog", {
+      name: "Import terms from your Wiki",
+    });
+    expect(
+      await within(wikiDialog).findByText(/0 selected .* 2 slots left/),
+    ).toBeVisible();
+    fireEvent.click(
+      within(wikiDialog).getByRole("checkbox", { name: /Gamma/ }),
+    );
+    expect(
+      within(wikiDialog).getByText(/1 selected .* 1 slot left/),
+    ).toBeVisible();
+  });
+
   it("contains zero banned jargon or register violations in both English and zh-CN catalogs", () => {
     const bannedPatterns: readonly RegExp[] = [
       /\bprompt\b/iu,
@@ -3843,11 +4348,28 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
       /\bLinger\b/u,
     ];
 
-    const allEnglish = Object.entries(voiceVocabularyLanguagesMessages).map(
-      ([key, msg]) => [`en.${key}`, String(msg.source)] as const,
+    const flattenForms = (
+      prefix: string,
+      entries: readonly [string, string | Record<string, string>][],
+    ): Array<readonly [string, string]> =>
+      entries.flatMap(([key, value]) =>
+        typeof value === "string"
+          ? ([[`${prefix}.${key}`, value]] as const)
+          : Object.entries(value).map(
+              ([form, text]) => [`${prefix}.${key}.${form}`, text] as const,
+            ),
+      );
+
+    const allEnglish = flattenForms(
+      "en",
+      Object.entries(voiceVocabularyLanguagesMessages).map(
+        ([key, msg]) =>
+          [key, msg.source as string | Record<string, string>] as const,
+      ),
     );
-    const allZh = Object.entries(zhCnShard.voiceVocabularyLanguagesLingerx).map(
-      ([key, text]) => [`zh-CN.${key}`, text] as const,
+    const allZh = flattenForms(
+      "zh-CN",
+      Object.entries(zhCnShard.voiceVocabularyLanguagesLingerx),
     );
 
     const violations: string[] = [];

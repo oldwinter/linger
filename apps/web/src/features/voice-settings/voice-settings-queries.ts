@@ -145,9 +145,17 @@ export function localSpeechActionMutationKey(
 
 let globalVoiceSettingsWriteEpoch = 0;
 
+interface PendingReconcileClient {
+  readonly clientRef: WeakRef<QueryClient>;
+  readonly signal?: AbortSignal;
+}
+
 interface TenantVoiceSettingsCoordinator {
   activeReaders: number;
   inFlightWriters: number;
+  lastPublishedEpoch: number;
+  lastPublisher: WeakRef<QueryClient> | null;
+  pendingReconcileClients: PendingReconcileClient[];
   tail: Promise<void> | null;
   writeEpoch: number;
 }
@@ -187,6 +195,9 @@ function getOrCreateVoiceSettingsCoordinator(
     state = {
       activeReaders: 0,
       inFlightWriters: 0,
+      lastPublishedEpoch: -1,
+      lastPublisher: null,
+      pendingReconcileClients: [],
       tail: null,
       writeEpoch: globalVoiceSettingsWriteEpoch,
     };
@@ -206,9 +217,64 @@ function maybeEvictVoiceSettingsCoordinator(tenantId: string): void {
   if (
     entry.activeReaders === 0 &&
     entry.inFlightWriters === 0 &&
-    entry.tail === null
+    entry.tail === null &&
+    entry.pendingReconcileClients.length === 0
   ) {
     voiceSettingsCoordinatorByTenant.delete(tenantId);
+  }
+}
+
+function schedulePostReadReconcile(
+  queryClient: QueryClient,
+  queryKey: ReturnType<typeof voiceSettingsQueryKey>,
+  signal?: AbortSignal,
+): void {
+  const invalidateIfLive = () => {
+    if (signal?.aborted) return;
+    try {
+      void queryClient.invalidateQueries({ queryKey });
+    } catch {
+      // Ignore QueryCache subscriber errors during reconciliation.
+    }
+  };
+  const cache = queryClient.getQueryCache();
+  const query = cache.find({ exact: true, queryKey });
+  if (!query || query.state.fetchStatus !== "fetching") {
+    invalidateIfLive();
+    return;
+  }
+  const unsubscribe = cache.subscribe((event) => {
+    if (event.query !== query) return;
+    if (event.type === "removed") {
+      unsubscribe();
+      return;
+    }
+    if (
+      event.type === "updated" &&
+      event.query.state.fetchStatus !== "fetching"
+    ) {
+      unsubscribe();
+      invalidateIfLive();
+    }
+  });
+}
+
+function queueReconcileClient(
+  state: TenantVoiceSettingsCoordinator,
+  queryClient: QueryClient,
+  signal?: AbortSignal,
+): void {
+  const record: PendingReconcileClient = {
+    clientRef: new WeakRef(queryClient),
+    signal,
+  };
+  const existingIndex = state.pendingReconcileClients.findIndex(
+    (item) => item.clientRef.deref() === queryClient,
+  );
+  if (existingIndex >= 0) {
+    state.pendingReconcileClients[existingIndex] = record;
+  } else {
+    state.pendingReconcileClients.push(record);
   }
 }
 
@@ -252,38 +318,43 @@ export function enqueueVoiceSettingsMutation<T>(
   bumpWriteEpoch(state);
 
   const run = async (): Promise<T> => {
-    bumpWriteEpoch(state);
-    if (queryClient) {
-      await queryClient.cancelQueries({ queryKey });
-    }
-    const context: VoiceSettingsMutationContext = {
-      ensureFreshSettings: async (client) => {
-        const raw = await fetchVoiceSettingsRaw(client, tenantId);
-        // Capture an independent unaliased deep clone before touching
-        // QueryCache so in-place structuralSharing or mutating subscribers
-        // cannot alter the authoritative snapshot used by this write.
-        const authoritative = cloneVoiceSettingsSnapshot(raw);
-        if (queryClient) {
-          await queryClient.cancelQueries({ queryKey });
-          queryClient.setQueryData(queryKey, cloneVoiceSettingsSnapshot(raw));
-        }
-        return authoritative;
-      },
-      getLatestSettings: (fallback) =>
-        queryClient?.getQueryData<TeamHubVoiceSettings>(queryKey) ?? fallback,
-      publishSettings: async (updated) => {
-        bumpWriteEpoch(state);
-        if (queryClient) {
-          await queryClient.cancelQueries({ queryKey });
-          queryClient.setQueryData(
-            queryKey,
-            cloneVoiceSettingsSnapshot(updated),
-          );
-        }
-      },
-    };
     let failed = false;
     try {
+      bumpWriteEpoch(state);
+      if (queryClient) {
+        await queryClient.cancelQueries({ queryKey });
+      }
+      const context: VoiceSettingsMutationContext = {
+        ensureFreshSettings: async (client) => {
+          const raw = await fetchVoiceSettingsRaw(client, tenantId);
+          // Capture an independent unaliased deep clone before touching
+          // QueryCache so in-place structuralSharing or mutating subscribers
+          // cannot alter the authoritative snapshot used by this write.
+          const authoritative = cloneVoiceSettingsSnapshot(raw);
+          if (queryClient) {
+            await queryClient.cancelQueries({ queryKey });
+            queryClient.setQueryData(queryKey, cloneVoiceSettingsSnapshot(raw));
+          }
+          return authoritative;
+        },
+        getLatestSettings: (fallback) =>
+          queryClient?.getQueryData<TeamHubVoiceSettings>(queryKey) ?? fallback,
+        publishSettings: async (updated) => {
+          bumpWriteEpoch(state);
+          if (queryClient) {
+            await queryClient.cancelQueries({ queryKey });
+            queryClient.setQueryData(
+              queryKey,
+              cloneVoiceSettingsSnapshot(updated),
+            );
+            state.lastPublisher = new WeakRef(queryClient);
+            state.lastPublishedEpoch = state.writeEpoch;
+          } else {
+            state.lastPublisher = null;
+            state.lastPublishedEpoch = -1;
+          }
+        },
+      };
       return await task(context);
     } catch (error) {
       failed = true;
@@ -292,7 +363,31 @@ export function enqueueVoiceSettingsMutation<T>(
     } finally {
       state.inFlightWriters = Math.max(0, state.inFlightWriters - 1);
       if (failed && queryClient) {
-        void queryClient.invalidateQueries({ queryKey });
+        try {
+          void queryClient.invalidateQueries({ queryKey });
+        } catch {
+          // Ignore QueryCache subscriber errors during invalidation.
+        }
+      }
+      if (
+        state.inFlightWriters === 0 &&
+        state.pendingReconcileClients.length > 0
+      ) {
+        const toReconcile = state.pendingReconcileClients.splice(0);
+        const latestPublisher = state.lastPublisher?.deref();
+        for (const item of toReconcile) {
+          const targetClient = item.clientRef.deref();
+          if (!targetClient || item.signal?.aborted) continue;
+          if (failed && targetClient === queryClient) continue;
+          if (
+            !failed &&
+            targetClient === latestPublisher &&
+            state.lastPublishedEpoch === state.writeEpoch
+          ) {
+            continue;
+          }
+          schedulePostReadReconcile(targetClient, queryKey, item.signal);
+        }
       }
     }
   };
@@ -339,9 +434,20 @@ export function voiceSettingsQueryOptions(
           state.inFlightWriters > 0 ||
           state.writeEpoch !== startWriteEpoch;
         if (isStale) {
-          const cached = queryClient.getQueryData<TeamHubVoiceSettings>(
-            voiceSettingsQueryKey(tenantId),
-          );
+          const queryKey = voiceSettingsQueryKey(tenantId);
+          const alreadyPublishedToClient =
+            state.inFlightWriters === 0 &&
+            state.lastPublisher?.deref() === queryClient &&
+            state.lastPublishedEpoch === state.writeEpoch;
+          if (!signal?.aborted && !alreadyPublishedToClient) {
+            if (state.inFlightWriters > 0) {
+              queueReconcileClient(state, queryClient, signal);
+            } else {
+              schedulePostReadReconcile(queryClient, queryKey, signal);
+            }
+          }
+          const cached =
+            queryClient.getQueryData<TeamHubVoiceSettings>(queryKey);
           if (cached !== undefined) {
             return cached;
           }

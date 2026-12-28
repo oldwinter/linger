@@ -345,7 +345,7 @@ function WikiSuggestionsDialogFooter({
     <div className="flex w-full flex-wrap items-center justify-between gap-3">
       <span className="text-xs text-muted-foreground tabular-nums">
         {t(m.wikiQuotaSummary, {
-          remaining: remainingAfterSelection,
+          count: remainingAfterSelection,
           selected: selectedCount,
         })}
       </span>
