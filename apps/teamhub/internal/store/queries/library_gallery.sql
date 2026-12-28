@@ -1553,13 +1553,7 @@ WHERE account_id = sqlc.arg(account_id)::text
   AND document_version_id = sqlc.arg(document_version_id)::text;
 
 -- name: RestoreAllLibraryGalleryItems :one
-WITH deleted AS (
-    DELETE FROM gallery_hidden_items hidden
-    WHERE hidden.account_id = sqlc.arg(account_id)::text
-      AND hidden.tenant_id = sqlc.arg(tenant_id)::text
-    RETURNING hidden.document_version_id
-),
-principal AS MATERIALIZED (
+WITH principal AS MATERIALIZED (
     SELECT actor.id, actor.tenant_id
     FROM actors actor
     WHERE actor.account_id = sqlc.arg(account_id)::text
@@ -1577,7 +1571,7 @@ owned_agent_actors AS MATERIALIZED (
         reg.created_by_actor_id
     ) = p.id
 ),
-deleted_candidates AS MATERIALIZED (
+hidden_candidates AS MATERIALIZED (
     SELECT
         v.id AS document_version_id,
         d.id AS document_id,
@@ -1592,23 +1586,26 @@ deleted_candidates AS MATERIALIZED (
                 )
             )
         ) AS is_directly_accessible
-    FROM deleted del
-    JOIN principal p ON true
+    FROM gallery_hidden_items hidden
+    JOIN principal p
+      ON p.tenant_id = hidden.tenant_id
     JOIN document_versions v
-      ON v.id = del.document_version_id
-     AND v.tenant_id = p.tenant_id
+      ON v.id = hidden.document_version_id
+     AND v.tenant_id = hidden.tenant_id
     JOIN documents d
       ON d.id = v.document_id
      AND d.tenant_id = v.tenant_id
      AND d.status = 'active'
      AND d.purged_at IS NULL
-    WHERE lower(split_part(v.media_type, ';', 1)) IN (
-        'image/png',
-        'image/jpeg',
-        'image/webp',
-        'image/gif',
-        'image/avif'
-    )
+    WHERE hidden.account_id = sqlc.arg(account_id)::text
+      AND hidden.tenant_id = sqlc.arg(tenant_id)::text
+      AND lower(split_part(v.media_type, ';', 1)) IN (
+          'image/png',
+          'image/jpeg',
+          'image/webp',
+          'image/gif',
+          'image/avif'
+      )
       AND lower(v.filename) NOT LIKE '%.svg'
 ),
 accessible_rooms AS MATERIALIZED (
@@ -1621,7 +1618,7 @@ accessible_rooms AS MATERIALIZED (
       ON arm.room_id = COALESCE(r.parent_room_id, r.id)
      AND arm.tenant_id = r.tenant_id
      AND arm.actor_id = sqlc.arg(actor_id)::text
-    WHERE EXISTS (SELECT 1 FROM deleted_candidates)
+    WHERE EXISTS (SELECT 1 FROM hidden_candidates)
       AND r.tenant_id = sqlc.arg(tenant_id)::text
       AND r.deletion_started_at IS NULL
       AND r.deleted_at IS NULL
@@ -1634,11 +1631,11 @@ accessible_rooms AS MATERIALIZED (
           )
       )
 ),
-matched_deleted AS MATERIALIZED (
+matched_hidden AS MATERIALIZED (
     SELECT DISTINCT
-        dc.document_version_id,
-        dc.document_id,
-        dc.is_directly_accessible
+        hc.document_version_id,
+        hc.document_id,
+        hc.is_directly_accessible
     FROM messages m
     JOIN accessible_rooms ar
       ON ar.room_id = m.room_id
@@ -1646,29 +1643,29 @@ matched_deleted AS MATERIALIZED (
       ON author.id = m.author_actor_id
      AND author.tenant_id = m.tenant_id
     CROSS JOIN LATERAL jsonb_array_elements(m.attachments) item(value)
-    JOIN deleted_candidates dc
-      ON dc.document_id = item.value->>'document_id'
-     AND dc.document_version_id = item.value->>'document_version_id'
-    WHERE EXISTS (SELECT 1 FROM deleted_candidates)
+    JOIN hidden_candidates hc
+      ON hc.document_id = item.value->>'document_id'
+     AND hc.document_version_id = item.value->>'document_version_id'
+    WHERE EXISTS (SELECT 1 FROM hidden_candidates)
       AND m.tenant_id = sqlc.arg(tenant_id)::text
       AND m.message_kind = 'conversation'
       AND m.attachments <> '[]'::jsonb
       AND EXISTS (
           SELECT 1
           FROM jsonb_array_elements(m.segments) segment(value)
-          WHERE segment.value->>'document_id' = dc.document_id
+          WHERE segment.value->>'document_id' = hc.document_id
             AND (
                 (segment.value->>'type' = 'file'
-                 AND segment.value->>'document_version_id' = dc.document_version_id)
+                 AND segment.value->>'document_version_id' = hc.document_version_id)
                 OR (segment.value->>'type' = 'document'
                     AND segment.value->>'presentation' = 'card')
             )
       )
 ),
 unchecked_docs AS MATERIALIZED (
-    SELECT DISTINCT md.document_id
-    FROM matched_deleted md
-    WHERE NOT md.is_directly_accessible
+    SELECT DISTINCT mh.document_id
+    FROM matched_hidden mh
+    WHERE NOT mh.is_directly_accessible
 ),
 principal_member_rooms AS MATERIALIZED (
     SELECT room.id AS room_id
@@ -1762,15 +1759,27 @@ granted_unchecked_docs AS MATERIALIZED (
      AND binding.wiki_id = wiki.id
      AND binding.status = 'active'
      AND binding.binding_kind IN ('wiki_source', 'wiki_page')
+),
+restorable_versions AS MATERIALIZED (
+    SELECT mh.document_version_id
+    FROM matched_hidden mh
+    WHERE mh.is_directly_accessible
+       OR EXISTS (
+           SELECT 1
+           FROM granted_unchecked_docs gud
+           WHERE gud.document_id = mh.document_id
+       )
+),
+deleted AS (
+    DELETE FROM gallery_hidden_items hidden
+    USING restorable_versions rv
+    WHERE hidden.account_id = sqlc.arg(account_id)::text
+      AND hidden.tenant_id = sqlc.arg(tenant_id)::text
+      AND hidden.document_version_id = rv.document_version_id
+    RETURNING hidden.document_version_id
 )
 SELECT count(*)::bigint
-FROM matched_deleted md
-WHERE md.is_directly_accessible
-   OR EXISTS (
-       SELECT 1
-       FROM granted_unchecked_docs gud
-       WHERE gud.document_id = md.document_id
-   );
+FROM deleted;
 
 -- name: ClearLibraryGalleryItems :execrows
 WITH principal AS MATERIALIZED (
