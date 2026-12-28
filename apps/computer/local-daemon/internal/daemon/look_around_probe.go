@@ -22,6 +22,10 @@ func (d *Daemon) isAuthorizedForOwner(runnerID, tenantID, ownerActorID string) b
 // that the Agent Service supports read-only execute:look_around_probe RPCs.
 const serviceFeatureLookAroundProbe = "look_around_probe"
 
+// lookAroundProbeErrorSendTimeout bounds terminal error-frame delivery when
+// detaching from a canceled or expired operation context on a live stream.
+const lookAroundProbeErrorSendTimeout = 5 * time.Second
+
 // handleLookAroundProbeCommand runs a strictly read-only, shell-free Stage-0
 // Look Around workspace fingerprint and host wake-state probe inside the
 // requested authorized WorkspaceGrant without starting any LLM turn or Operation.
@@ -57,7 +61,17 @@ func (d *Daemon) handleLookAroundProbeCommand(ctx context.Context, stream gatewa
 		if marshalErr != nil {
 			return marshalErr
 		}
-		return stream.Send(ctx, protocol.Event{
+		sendCtx := ctx
+		if sendCtx.Err() != nil {
+			// Detach from a canceled or expired operation context with a short
+			// bounded deadline so a still-live gateway stream delivers the
+			// terminal failure frame instead of rejecting Send before writing,
+			// while a torn-down stream still fails fast on Send.
+			var cancelSend context.CancelFunc
+			sendCtx, cancelSend = context.WithTimeout(context.WithoutCancel(ctx), lookAroundProbeErrorSendTimeout)
+			defer cancelSend()
+		}
+		return stream.Send(sendCtx, protocol.Event{
 			Type:            protocol.EventCapabilityLookAroundProbeFailed,
 			ProtocolVersion: command.ProtocolVersion,
 			CommandID:       command.CommandID,
