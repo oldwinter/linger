@@ -1054,19 +1054,13 @@ export function syncActiveMcpDiagnosisTransition(
   }
 }
 
-export function evictRecoveredMcpRetryEntries(
+export function syncLiveMcpRunTimestamps(
   owner: object,
   tenantId: string,
-  recoveredRunKeys: readonly string[],
-  confirmedRecoveries: readonly ConfirmedMcpRunRecovery[] = [],
-  liveRunTimestamps: readonly LiveMcpRunTimestamp[] = [],
+  liveRunTimestamps: readonly LiveMcpRunTimestamp[],
 ): void {
+  if (liveRunTimestamps.length === 0) return;
   const store = syncMcpRetryStoreAuth(owner);
-  let changed = false;
-
-  // Synchronize live run timestamps BEFORE supersession comparisons so an
-  // active run updated in the same render (e.g. A@10:10 -> A@10:20 alongside
-  // healthy B@10:15) is never compared against its stale Retry timestamp.
   for (const live of liveRunTimestamps) {
     const keys = [
       ...(live.runId ? [buildMcpRetryEntryKey(tenantId, live.runId)] : []),
@@ -1083,6 +1077,21 @@ export function evictRecoveredMcpRetryEntries(
       }
     }
   }
+}
+
+export function evictRecoveredMcpRetryEntries(
+  owner: object,
+  tenantId: string,
+  recoveredRunKeys: readonly string[],
+  confirmedRecoveries: readonly ConfirmedMcpRunRecovery[] = [],
+  liveRunTimestamps: readonly LiveMcpRunTimestamp[] = [],
+): void {
+  // Synchronize live run timestamps BEFORE supersession comparisons so an
+  // active run updated in the same or a split render (e.g. A@10:10 -> A@10:20
+  // before healthy B@10:15) is never compared against its stale timestamp.
+  syncLiveMcpRunTimestamps(owner, tenantId, liveRunTimestamps);
+  const store = syncMcpRetryStoreAuth(owner);
+  let changed = false;
 
   const evictKey = (entryKey: string) => {
     const entry = store.entries.get(entryKey);

@@ -3063,4 +3063,212 @@ describe("McpMissingDiagnosisBar", () => {
       view.unmount();
     }
   });
+
+  it("synchronizes live run timestamps across split renders with empty or omitted events so older healthy B@10:15 never erases A updated 10:10 -> 10:20 (all 4 settled/pending x empty/omitted cases) in StrictMode", async () => {
+    const degradedAEvents: readonly TeamHubRuntimePresentationEventRecord[] = [
+      {
+        event: {
+          mcp_diagnosis: {
+            retryable: true,
+            servers: [
+              {
+                display_name: "GitHub",
+                reason: "start_failed",
+                retryable: true,
+                server_id: "github",
+              },
+            ],
+            settings_route: "/settings/services#mcp",
+            status: "degraded",
+          },
+          status: "working",
+          type: "status.changed",
+        },
+        event_ordinal: "1",
+        segment_id: "seg_split_a",
+      },
+    ];
+    const healthyBEvents: readonly TeamHubRuntimePresentationEventRecord[] = [
+      {
+        event: {
+          mcp_diagnosis: { retryable: false, servers: [], status: "healthy" },
+          status: "working",
+          type: "status.changed",
+        },
+        event_ordinal: "1",
+        segment_id: "seg_split_b",
+      },
+    ];
+    const neutralRun = makeRunStatus({
+      agent: {
+        display_name: "Helper",
+        id: "agent_neutral",
+        kind: "agent",
+      },
+      created_at: "2026-12-26T09:55:00Z",
+      id: "rs_split_neutral",
+      room_id: "room_split_ts",
+      run_id: "run_split_neutral",
+      status: "active",
+      updated_at: "2026-12-26T10:05:00Z",
+    });
+    const runAAt1010 = makeRunStatus({
+      created_at: "2026-12-26T10:00:00Z",
+      id: "rs_split_a",
+      room_id: "room_split_ts",
+      run_id: "run_split_a",
+      status: "active",
+      updated_at: "2026-12-26T10:10:00Z",
+    });
+    const runAAt1020 = makeRunStatus({
+      created_at: "2026-12-26T10:00:00Z",
+      id: "rs_split_a",
+      room_id: "room_split_ts",
+      run_id: "run_split_a",
+      status: "active",
+      updated_at: "2026-12-26T10:20:00Z",
+    });
+    const healthyBAt1015 = makeRunStatus({
+      created_at: "2026-12-26T10:12:00Z",
+      id: "rs_split_b",
+      room_id: "room_split_ts",
+      run_id: "run_split_b",
+      status: "completed",
+      updated_at: "2026-12-26T10:15:00Z",
+    });
+
+    for (const mode of ["settled", "pending"] as const) {
+      for (const gapKind of ["empty-array", "omitted-key"] as const) {
+        const queryClient = new QueryClient();
+        let rejectPending!: (reason?: unknown) => void;
+        const redeliver =
+          mode === "settled"
+            ? vi.fn().mockRejectedValueOnce(
+                new TeamHubError({
+                  code: "INTERNAL_ERROR",
+                  message: "Split fail A@10:10",
+                  status: 500,
+                }),
+              )
+            : vi.fn(
+                () =>
+                  new Promise<void>((_resolve, reject) => {
+                    rejectPending = reject;
+                  }),
+              );
+
+        const view = render(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <MemoryRouter>
+                <McpMissingDiagnosisHost
+                  redeliverRoomRun={redeliver}
+                  runStatuses={[neutralRun, runAAt1010]}
+                  runtimePresentationEventsByRunStatusId={{
+                    rs_split_a: degradedAEvents,
+                    rs_split_neutral: [],
+                  }}
+                  tenantId="tenant_acme"
+                />
+              </MemoryRouter>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+
+        fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+        if (mode === "settled") {
+          await waitFor(() => {
+            expect(
+              screen.getByTestId("mcp-diagnosis-retry-error"),
+            ).toHaveTextContent(
+              "Something went wrong on the server. Try again.",
+            );
+          });
+        } else {
+          expect(screen.getByTestId("mcp-diagnosis-retry")).toBeDisabled();
+        }
+
+        // Split render 1: update A to 10:20 with [] or omitted events while neutral run keeps Host mounted!
+        const splitGapMap: Record<
+          string,
+          readonly TeamHubRuntimePresentationEventRecord[]
+        > =
+          gapKind === "empty-array"
+            ? { rs_split_a: [], rs_split_neutral: [] }
+            : { rs_split_neutral: [] };
+        view.rerender(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <MemoryRouter>
+                <McpMissingDiagnosisHost
+                  redeliverRoomRun={redeliver}
+                  runStatuses={[neutralRun, runAAt1020]}
+                  runtimePresentationEventsByRunStatusId={splitGapMap}
+                  tenantId="tenant_acme"
+                />
+              </MemoryRouter>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+        expect(screen.queryByTestId("mcp-missing-diagnosis-bar")).toBeNull();
+
+        // Split render 2: omit A and introduce older healthy B@10:15!
+        view.rerender(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <MemoryRouter>
+                <McpMissingDiagnosisHost
+                  redeliverRoomRun={redeliver}
+                  runStatuses={[neutralRun, healthyBAt1015]}
+                  runtimePresentationEventsByRunStatusId={{
+                    rs_split_b: healthyBEvents,
+                    rs_split_neutral: [],
+                  }}
+                  tenantId="tenant_acme"
+                />
+              </MemoryRouter>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+
+        if (mode === "pending") {
+          await act(async () => {
+            rejectPending(
+              new TeamHubError({
+                code: "INTERNAL_ERROR",
+                message: "Split pending failure",
+                status: 500,
+              }),
+            );
+            await Promise.resolve();
+          });
+        }
+
+        // Split render 3: replay A@10:20 -> BOTH settled and pending feedback MUST be preserved!
+        view.rerender(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <MemoryRouter>
+                <McpMissingDiagnosisHost
+                  redeliverRoomRun={redeliver}
+                  runStatuses={[neutralRun, runAAt1020]}
+                  runtimePresentationEventsByRunStatusId={{
+                    rs_split_a: degradedAEvents,
+                    rs_split_neutral: [],
+                  }}
+                  tenantId="tenant_acme"
+                />
+              </MemoryRouter>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+        await waitFor(() => {
+          expect(
+            screen.getByTestId("mcp-diagnosis-retry-error"),
+          ).toHaveTextContent("Something went wrong on the server. Try again.");
+        });
+        view.unmount();
+      }
+    }
+  });
 });

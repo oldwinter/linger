@@ -51,6 +51,7 @@ import {
   resolveSafeMcpSettingsRoute,
   subscribeMcpRetryStore,
   syncActiveMcpDiagnosisTransition,
+  syncLiveMcpRunTimestamps,
   syncMcpRetryStoreAuth,
   type ActiveRoomMcpDiagnosis,
   type McpFailureReason,
@@ -190,10 +191,13 @@ export function McpMissingDiagnosisHost({
   const currentRunStatusId = diagnosis?.retryRunStatusId;
   const currentRunUpdatedAtMs = diagnosis?.runUpdatedAtMs;
 
-  // Synchronize active diagnosis metadata FIRST so current run timestamps
-  // (e.g. A updated 10:10 -> 10:20 in the same render as older healthy B@10:15)
-  // are up-to-date before recovery eviction runs.
+  // Synchronize live run timestamps unconditionally on EVERY committed
+  // selection containing run metadata (even during event gaps or when there
+  // are no recoveries) BEFORE recovery eviction runs.
   useLayoutEffect(() => {
+    if (liveRunTimestamps.length > 0) {
+      syncLiveMcpRunTimestamps(storeOwner, tenantId, liveRunTimestamps);
+    }
     if (currentSignature !== null && storeEntryKey !== null) {
       syncActiveMcpDiagnosisTransition(
         storeOwner,
