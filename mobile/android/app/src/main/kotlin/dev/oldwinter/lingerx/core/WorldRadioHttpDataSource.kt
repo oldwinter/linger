@@ -425,19 +425,21 @@ internal class WorldRadioHttpDataSource(
     }
 
     /**
-     * Session-scoped [HttpDataSource] view passed to every [TransferListener] callback so a stale
-     * session's `onTransferEnd` always observes its own URI/code/headers and can close only itself
-     * (never observing or closing a newer session after adapter reuse).
+     * Read/close-only session-scoped [HttpDataSource] view passed to every [TransferListener]
+     * callback so a stale session's callbacks always observe its own URI/code/headers, can close
+     * only itself, and can never open a new transfer or mutate shared parent adapter state
+     * (listeners or request properties).
      */
     private inner class SessionDataSourceView(
         private val session: TransferSession,
     ) : HttpDataSource {
         override fun addTransferListener(transferListener: TransferListener) {
-            this@WorldRadioHttpDataSource.addTransferListener(transferListener)
+            throw UnsupportedOperationException("Cannot add TransferListener on session callback DataSource view.")
         }
 
-        override fun open(dataSpec: DataSpec): Long =
-            this@WorldRadioHttpDataSource.open(dataSpec)
+        override fun open(dataSpec: DataSpec): Long {
+            throw UnsupportedOperationException("Cannot call open() on session callback DataSource view.")
+        }
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
             readFromSession(session, buffer, offset, length)
@@ -452,15 +454,15 @@ internal class WorldRadioHttpDataSource(
             synchronized(session.ioLock) { session.openedResponseHeaders }
 
         override fun setRequestProperty(name: String, value: String) {
-            this@WorldRadioHttpDataSource.setRequestProperty(name, value)
+            throw UnsupportedOperationException("Cannot mutate request properties on session callback DataSource view.")
         }
 
         override fun clearRequestProperty(name: String) {
-            this@WorldRadioHttpDataSource.clearRequestProperty(name)
+            throw UnsupportedOperationException("Cannot mutate request properties on session callback DataSource view.")
         }
 
         override fun clearAllRequestProperties() {
-            this@WorldRadioHttpDataSource.clearAllRequestProperties()
+            throw UnsupportedOperationException("Cannot mutate request properties on session callback DataSource view.")
         }
 
         override fun close() {
@@ -1014,8 +1016,15 @@ internal class WorldRadioHttpDataSource(
                 }
             }
             bytesToSkip = if (responseCode == 200 && dataSpec.position != 0L) dataSpec.position else 0L
-            // Never cap decoded gzip output at compressed Content-Length / DataSpec wire range length.
-            resolvedBytesToRead = C.LENGTH_UNSET.toLong()
+            // Honor DataSpec.length on full 200 gzip responses (matching Media3 DefaultHttpDataSource:
+            // decoded position/length bounds apply after gunzip), while keeping C.LENGTH_UNSET for
+            // unbounded 200 requests and complete-member 206 gzip responses (where DataSpec.length is
+            // the compressed wire range, not the decoded entity length).
+            resolvedBytesToRead = if (responseCode == 200 && dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                dataSpec.length
+            } else {
+                C.LENGTH_UNSET.toLong()
+            }
         } else {
             effectiveStream = rawStream
             bytesToSkip = if (responseCode == 200 && dataSpec.position != 0L) dataSpec.position else 0L

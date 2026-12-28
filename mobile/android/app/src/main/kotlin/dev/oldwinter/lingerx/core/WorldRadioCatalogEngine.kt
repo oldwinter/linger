@@ -534,10 +534,17 @@ object WorldRadioPlaybackMachine {
         )
     }
 
-    /** Pure state transition when device network connectivity changes. */
+    /**
+     * Pure state transition when device network connectivity changes.
+     * When returning online without Air-Gap or local ambient active, reconciles the latest
+     * [WorldRadioPlaybackBus.ServiceState] for [activeStreamGeneration] so an already-playing
+     * buffered stream does not stay stranded in `IDLE` if no new player event arrives.
+     */
     fun applyNetworkOnlineChange(
         state: WorldRadioUiState,
         online: Boolean,
+        bus: WorldRadioPlaybackBus.ServiceState? = null,
+        activeStreamGeneration: Long = 0L,
     ): WorldRadioUiState {
         if (state.isOnline == online) return state
         if (state.ambientPlaying) {
@@ -560,7 +567,7 @@ object WorldRadioPlaybackMachine {
         if (state.airGappedMode) {
             return state.copy(isOnline = true)
         }
-        return state.copy(
+        val onlineBase = state.copy(
             isOnline = true,
             playbackStatus = if (state.playbackStatus == WorldRadioPlaybackStatus.OFFLINE_BLOCKED) {
                 WorldRadioPlaybackStatus.IDLE
@@ -580,6 +587,14 @@ object WorldRadioPlaybackMachine {
             icyTitle = "",
             retryAttempt = 0,
         )
+        if (bus != null && activeStreamGeneration > 0L) {
+            return applyBusSnapshot(
+                state = onlineBase,
+                bus = bus,
+                activeStreamGeneration = activeStreamGeneration,
+            )
+        }
+        return onlineBase
     }
 
     /**

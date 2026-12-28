@@ -207,7 +207,7 @@ object WorldRadioPlaybackBus {
                 streamActive = false,
                 resetGeneration = nextGen,
                 lastErrorSeq = prev.lastErrorSeq,
-                lastErrorGeneration = prev.lastErrorGeneration,
+                lastErrorGeneration = 0L,
             )
         }
     }
@@ -221,9 +221,10 @@ object WorldRadioPlaybackBus {
 
 /**
  * Origin-bound [AnalyticsListener] bridging [ExoPlayer] callbacks to [WorldRadioPlaybackBus].
- * Extracts the originating stream generation strictly from [AnalyticsListener.EventTime]'s
- * [Timeline] window (falling back only to `currentTimeline`/`player.currentMediaItem` when
- * the event timeline is empty) and NEVER derives an event's generation from the bus's current state.
+ * Extracts the originating stream generation strictly from [AnalyticsListener.EventTime.timeline]
+ * and [AnalyticsListener.EventTime.windowIndex]; NEVER falls back to `currentTimeline`,
+ * `player.currentMediaItem`, or the bus so unattributable / empty-timeline events can never be
+ * misattributed to a newly selected station.
  */
 @OptIn(UnstableApi::class)
 internal class WorldRadioPlayerEventBridge(
@@ -232,13 +233,8 @@ internal class WorldRadioPlayerEventBridge(
     private val scratchWindow = Timeline.Window()
 
     internal fun extractOriginGeneration(eventTime: AnalyticsListener.EventTime): Long? {
-        mediaItemFromTimeline(eventTime.timeline, eventTime.windowIndex)?.let { item ->
-            return WorldRadioPlaybackBus.extractStreamGeneration(item)
-        }
-        mediaItemFromTimeline(eventTime.currentTimeline, eventTime.currentWindowIndex)?.let { item ->
-            return WorldRadioPlaybackBus.extractStreamGeneration(item)
-        }
-        return WorldRadioPlaybackBus.extractStreamGeneration(player.currentMediaItem)
+        val item = mediaItemFromTimeline(eventTime.timeline, eventTime.windowIndex) ?: return null
+        return WorldRadioPlaybackBus.extractStreamGeneration(item)
     }
 
     private fun mediaItemFromTimeline(timeline: Timeline, windowIndex: Int): MediaItem? {
@@ -267,8 +263,8 @@ internal class WorldRadioPlayerEventBridge(
     }
 
     override fun onMetadata(eventTime: AnalyticsListener.EventTime, metadata: Metadata) {
-        if (player.mediaItemCount == 0 || !player.playWhenReady || WorldRadioPlaybackBus.isAirGapped()) return
         val originGen = extractOriginGeneration(eventTime) ?: return
+        if (player.mediaItemCount == 0 || !player.playWhenReady || WorldRadioPlaybackBus.isAirGapped()) return
         for (i in 0 until metadata.length()) {
             val entry = metadata.get(i)
             if (entry is IcyInfo) {
@@ -278,8 +274,8 @@ internal class WorldRadioPlayerEventBridge(
     }
 
     override fun onMediaMetadataChanged(eventTime: AnalyticsListener.EventTime, mediaMetadata: MediaMetadata) {
-        if (player.mediaItemCount == 0 || !player.playWhenReady || WorldRadioPlaybackBus.isAirGapped()) return
         val originGen = extractOriginGeneration(eventTime) ?: return
+        if (player.mediaItemCount == 0 || !player.playWhenReady || WorldRadioPlaybackBus.isAirGapped()) return
         val title = mediaMetadata.title?.toString()
             ?: mediaMetadata.displayTitle?.toString()
         if (!title.isNullOrBlank()) {
