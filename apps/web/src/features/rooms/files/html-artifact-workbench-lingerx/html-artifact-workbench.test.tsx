@@ -674,6 +674,74 @@ describe("html-sandbox-bridge", () => {
     expect(relativeSessionCsp).toContain("connect-src 'none'");
   });
 
+  it("handles adversarial unquoted/quoted CSS url( payloads in linear O(n) time, respects CSS identifier boundaries, and avoids RAWTEXT/double entity decoding", () => {
+    const nonce = generateBridgeNonce();
+    const sessionPreviewUrl =
+      "http://127.0.0.1:8089/v0/document-previews/tok_css/index.html";
+    const expectedPrefix =
+      "http://127.0.0.1:8089/v0/document-previews/tok_css/";
+
+    // 1. P2-1: 20,000 repeated unquoted `url(` tokens must complete strictly in linear time.
+    const dosPayload = `<style>${"url(".repeat(20_000)})</style>`;
+    const t0 = performance.now();
+    const outDos = buildInstrumentedHtmlDocument(dosPayload, {
+      baseHref: sessionPreviewUrl,
+      nonce,
+    });
+    const elapsedMs = performance.now() - t0;
+    expect(outDos).toContain("url(");
+    expect(elapsedMs).toBeLessThan(200);
+
+    // 2. Valid trailing url(./logo.png) after malformed repeated url( prefixes is still rewritten.
+    const nestedAfterMalformed = `<style>${"url(".repeat(5_000)}url(./logo.png)</style>`;
+    const t1 = performance.now();
+    const outNested = buildInstrumentedHtmlDocument(nestedAfterMalformed, {
+      baseHref: sessionPreviewUrl,
+      nonce,
+    });
+    expect(performance.now() - t1).toBeLessThan(200);
+    expect(outNested).toContain(`url("${expectedPrefix}logo.png")`);
+
+    // Unclosed quoted url("... must also finish in O(n) without backtracking.
+    const unclosedQuoted = `<style>${'url("'.repeat(10_000)}</style>`;
+    const t2 = performance.now();
+    buildInstrumentedHtmlDocument(unclosedQuoted, {
+      baseHref: sessionPreviewUrl,
+      nonce,
+    });
+    expect(performance.now() - t2).toBeLessThan(200);
+
+    // 3. P3-1: CSS identifier boundary prevents rewriting foo-url(...) or my_url(...).
+    const boundaryHtml =
+      "<style>.a{--x:foo-url(./keep-dash.png);--y:my_url(./keep-under.png);background:url(./ok-tight.png);mask-image: url(./ok-spaced.png);}</style>";
+    const outBoundary = buildInstrumentedHtmlDocument(boundaryHtml, {
+      baseHref: sessionPreviewUrl,
+      nonce,
+    });
+    expect(outBoundary).toContain("foo-url(./keep-dash.png)");
+    expect(outBoundary).toContain("my_url(./keep-under.png)");
+    expect(outBoundary).toContain(
+      `background:url("${expectedPrefix}ok-tight.png")`,
+    );
+    expect(outBoundary).toContain(
+      `mask-image: url("${expectedPrefix}ok-spaced.png")`,
+    );
+
+    // 4. P3-2: <style> RAWTEXT never decodes HTML entities, and inline style="..." decodes once (no double-decoding).
+    const entityHtml = [
+      "<style>.raw{background:url('./raw.png?a=1&amp;b=2');}</style>",
+      `<div style="background:url('./inline.png?x=1&amp;amp=2')"></div>`,
+    ].join("");
+    const outEntity = buildInstrumentedHtmlDocument(entityHtml, {
+      baseHref: sessionPreviewUrl,
+      nonce,
+    });
+    expect(outEntity).toContain(`url("${expectedPrefix}raw.png?a=1&amp;b=2")`);
+    expect(outEntity).toContain(
+      `style="background:url(&quot;${expectedPrefix}inline.png?x=1&amp;amp=2&quot;)"`,
+    );
+  });
+
   it("enforces private handshake and bridge validation, finite guards, and code-point-safe truncation", () => {
     const fakeSource = {} as MessageEventSource;
     const otherSource = {} as MessageEventSource;

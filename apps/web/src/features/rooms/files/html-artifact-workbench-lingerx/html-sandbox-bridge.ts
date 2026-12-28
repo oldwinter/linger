@@ -874,7 +874,7 @@ function resolveRelativeSubresourceUrl(
   baseUrl: URL,
   allowedPrefix: string | null,
 ): string | null {
-  const trimmed = decodeBasicHtmlEntities(rawRef).trim();
+  const trimmed = rawRef.trim();
   if (!trimmed || hasControlChars(trimmed)) return null;
   if (
     trimmed.startsWith("#") ||
@@ -895,12 +895,11 @@ function resolveRelativeSubresourceUrl(
 }
 
 function rewriteSrcsetAttribute(
-  rawSrcset: string,
+  decodedSrcset: string,
   baseUrl: URL,
   allowedPrefix: string | null,
 ): string | null {
-  const decoded = decodeBasicHtmlEntities(rawSrcset);
-  const len = decoded.length;
+  const len = decodedSrcset.length;
   let i = 0;
   let changed = false;
   const parts: string[] = [];
@@ -908,28 +907,28 @@ function rewriteSrcsetAttribute(
   while (i < len) {
     while (
       i < len &&
-      (isAsciiWhitespace(decoded.charCodeAt(i)) ||
-        decoded.charCodeAt(i) === 0x2c)
+      (isAsciiWhitespace(decodedSrcset.charCodeAt(i)) ||
+        decodedSrcset.charCodeAt(i) === 0x2c)
     ) {
       i += 1;
     }
     if (i >= len) break;
 
     const urlStart = i;
-    while (i < len && !isAsciiWhitespace(decoded.charCodeAt(i))) {
+    while (i < len && !isAsciiWhitespace(decodedSrcset.charCodeAt(i))) {
       i += 1;
     }
-    let urlToken = decoded.slice(urlStart, i);
+    let urlToken = decodedSrcset.slice(urlStart, i);
     let descriptor = "";
     if (urlToken.endsWith(",")) {
       urlToken = urlToken.replace(/,+$/u, "");
     } else {
       const descStart = i;
-      while (i < len && decoded.charCodeAt(i) !== 0x2c) {
+      while (i < len && decodedSrcset.charCodeAt(i) !== 0x2c) {
         i += 1;
       }
-      descriptor = decoded.slice(descStart, i).trim();
-      if (i < len && decoded.charCodeAt(i) === 0x2c) i += 1;
+      descriptor = decodedSrcset.slice(descStart, i).trim();
+      if (i < len && decodedSrcset.charCodeAt(i) === 0x2c) i += 1;
     }
 
     const resolved = resolveRelativeSubresourceUrl(
@@ -946,6 +945,31 @@ function rewriteSrcsetAttribute(
   }
 
   return changed ? parts.join(", ") : null;
+}
+
+function isCssIdentChar(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x5f ||
+    code === 0x2d ||
+    code >= 0x80
+  );
+}
+
+function isIllegalUnquotedCssUrlChar(code: number): boolean {
+  return (
+    code <= 0x1f ||
+    code === 0x7f ||
+    code === 0x22 || // "
+    code === 0x27 || // '
+    code === 0x28 || // (
+    code === 0x5c || // \
+    code === 0x3b || // ;
+    code === 0x7b || // {
+    code === 0x7d // }
+  );
 }
 
 function rewriteCssRelativeUrls(
@@ -983,6 +1007,7 @@ function rewriteCssRelativeUrls(
     }
     if (
       (ch === 0x75 || ch === 0x55) &&
+      (i === 0 || !isCssIdentChar(css.charCodeAt(i - 1))) &&
       i + 3 < len &&
       css.slice(i, i + 4).toLowerCase() === "url("
     ) {
@@ -991,9 +1016,8 @@ function rewriteCssRelativeUrls(
         argStart += 1;
       }
       if (argStart >= len) break;
+
       const quote = css.charCodeAt(argStart);
-      let rawUrl = "";
-      let closeParen = -1;
       if (quote === 0x22 || quote === 0x27) {
         const valueStart = argStart + 1;
         let p = valueStart;
@@ -1001,40 +1025,81 @@ function rewriteCssRelativeUrls(
           if (css.charCodeAt(p) === 0x5c) p += 2;
           else p += 1;
         }
-        if (p < len) {
-          rawUrl = css.slice(valueStart, p);
-          let afterQuote = p + 1;
-          while (
-            afterQuote < len &&
-            isAsciiWhitespace(css.charCodeAt(afterQuote))
-          ) {
-            afterQuote += 1;
-          }
-          if (afterQuote < len && css.charCodeAt(afterQuote) === 0x29) {
-            closeParen = afterQuote;
-          }
+        if (p >= len) break;
+        const rawUrl = css.slice(valueStart, p);
+        let afterQuote = p + 1;
+        while (
+          afterQuote < len &&
+          isAsciiWhitespace(css.charCodeAt(afterQuote))
+        ) {
+          afterQuote += 1;
         }
-      } else {
-        const p = css.indexOf(")", argStart);
-        if (p !== -1) {
-          rawUrl = css.slice(argStart, p).trim();
-          closeParen = p;
-        }
-      }
-
-      if (closeParen !== -1 && rawUrl) {
-        const resolved = resolveRelativeSubresourceUrl(
-          rawUrl,
-          baseUrl,
-          allowedPrefix,
-        );
-        if (resolved && !/["'()\\\s]/u.test(resolved)) {
-          out += `${css.slice(lastEmit, i)}url("${resolved}")`;
-          lastEmit = closeParen + 1;
-          i = closeParen + 1;
+        if (afterQuote < len && css.charCodeAt(afterQuote) === 0x29) {
+          const resolved = resolveRelativeSubresourceUrl(
+            rawUrl,
+            baseUrl,
+            allowedPrefix,
+          );
+          if (resolved && !/["'()\\\s]/u.test(resolved)) {
+            out += `${css.slice(lastEmit, i)}url("${resolved}")`;
+            lastEmit = afterQuote + 1;
+          }
+          i = afterQuote + 1;
           continue;
         }
+        i = afterQuote;
+        continue;
       }
+
+      // Single-pass strict O(n) scan for unquoted CSS url(...).
+      let p = argStart;
+      let urlEnd = argStart;
+      let seenTrailingWhitespace = false;
+      let closedAt = -1;
+      let abortChar = -1;
+      while (p < len) {
+        const c = css.charCodeAt(p);
+        if (c === 0x29) {
+          closedAt = p;
+          break;
+        }
+        if (isAsciiWhitespace(c)) {
+          seenTrailingWhitespace = true;
+          p += 1;
+          continue;
+        }
+        if (seenTrailingWhitespace || isIllegalUnquotedCssUrlChar(c)) {
+          abortChar = c;
+          break;
+        }
+        urlEnd = p + 1;
+        p += 1;
+      }
+
+      if (closedAt !== -1) {
+        const rawUrl = css.slice(argStart, urlEnd);
+        if (rawUrl) {
+          const resolved = resolveRelativeSubresourceUrl(
+            rawUrl,
+            baseUrl,
+            allowedPrefix,
+          );
+          if (resolved && !/["'()\\\s]/u.test(resolved)) {
+            out += `${css.slice(lastEmit, i)}url("${resolved}")`;
+            lastEmit = closedAt + 1;
+          }
+        }
+        i = closedAt + 1;
+        continue;
+      }
+
+      if (abortChar !== -1) {
+        i = abortChar === 0x28 ? Math.max(i + 4, p - 3) : Math.max(i + 4, p);
+        continue;
+      }
+
+      // Unclosed unquoted url( reaching EOF: never rescan earlier prefixes.
+      break;
     }
     i += 1;
   }
@@ -1106,12 +1171,16 @@ function rewriteStartTagSubresourceAttributes(
       (attrName === "href" && lowerTagName === "link")
     ) {
       replacement = resolveRelativeSubresourceUrl(
-        rawVal,
+        decodeBasicHtmlEntities(rawVal),
         baseUrl,
         allowedPrefix,
       );
     } else if (attrName === "srcset" && SRCSET_ATTR_TAGS.has(lowerTagName)) {
-      replacement = rewriteSrcsetAttribute(rawVal, baseUrl, allowedPrefix);
+      replacement = rewriteSrcsetAttribute(
+        decodeBasicHtmlEntities(rawVal),
+        baseUrl,
+        allowedPrefix,
+      );
     } else if (attrName === "style") {
       const decodedStyle = decodeBasicHtmlEntities(rawVal);
       const rewrittenStyle = rewriteCssRelativeUrls(
