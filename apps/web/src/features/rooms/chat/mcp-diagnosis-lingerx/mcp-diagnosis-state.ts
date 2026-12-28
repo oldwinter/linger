@@ -30,6 +30,8 @@ export interface ActiveRoomMcpDiagnosis {
   readonly retryRunId?: string;
   readonly retryRunStatusId?: string;
   readonly retryable: boolean;
+  readonly runAgentId?: string;
+  readonly runUpdatedAtMs?: number;
   readonly servers: readonly McpServerDiagnosis[];
   readonly settingsRoute: string;
   readonly signature: string;
@@ -63,6 +65,7 @@ export function resolveSafeMcpSettingsRoute(
 
 interface AgentDiagnosisEntry {
   readonly agentActorId: string;
+  readonly agentId: string;
   readonly diagnosis: McpDiagnosis;
   readonly eventOrdinal: string;
   readonly runId?: string;
@@ -93,7 +96,17 @@ export interface PerRunMcpDiagnosisSummary {
   readonly runHasDegraded: boolean;
 }
 
+export interface ConfirmedMcpRunRecovery {
+  readonly agentKey: string;
+  readonly hasExplicitEventEvidence: boolean;
+  readonly roomKey: string;
+  readonly runId?: string;
+  readonly runStatusId: string;
+  readonly updatedAtMs: number;
+}
+
 export interface RoomMcpDiagnosisSelectionResult {
+  readonly confirmedRecoveries: readonly ConfirmedMcpRunRecovery[];
   readonly diagnosis: ActiveRoomMcpDiagnosis | null;
   readonly hasConfirmedRecovery: boolean;
   readonly recoveredRunKeys: readonly string[];
@@ -215,6 +228,7 @@ function projectActiveRoomMcpDiagnosis(
       activeByAgent.set(agentId, {
         agentActorId:
           summary.latestDegraded.diagnosis.agent_actor_id ?? agentId,
+        agentId,
         diagnosis: summary.latestDegraded.diagnosis,
         eventOrdinal: summary.latestDegraded.ordinal,
         runId: runStatus.run_id,
@@ -269,6 +283,8 @@ function projectActiveRoomMcpDiagnosis(
     retryRunId: retryEntry?.runId,
     retryRunStatusId: retryEntry?.runStatusId,
     retryable,
+    runAgentId: primary.agentId,
+    runUpdatedAtMs: primary.updatedAtMs,
     servers,
     settingsRoute,
     signature,
@@ -342,6 +358,7 @@ export function createRoomMcpDiagnosisSelector(): RoomMcpDiagnosisSelector {
     if (input.runStatuses.length === 0) {
       perRunCache.clear();
       return {
+        confirmedRecoveries: [],
         diagnosis: null,
         hasConfirmedRecovery: false,
         recoveredRunKeys: [],
@@ -371,10 +388,12 @@ export function createRoomMcpDiagnosisSelector(): RoomMcpDiagnosisSelector {
       },
     );
 
-    // Associate confirmed healthy recovery strictly with the recovered run
-    // itself (and any strictly older runs of the SAME agent superseded by a
-    // newer healthy run) so an older healthy Run B NEVER erases a newer
-    // failing Run A when Run A's events temporarily turn empty.
+    // Associate confirmed healthy recovery strictly with runs that have
+    // affirmative recovery evidence (never treating a completed run with empty
+    // or missing events as self-recovered!), while also emitting bounded
+    // `(agentKey, roomKey, updatedAtMs)` descriptors so a newer healthy run
+    // supersedes older Retry entries even when those older runs are omitted
+    // from `runStatuses`.
     const orderedRuns = [...input.runStatuses].sort((left, right) => {
       const leftTime = parseTimestampMs(left.updated_at ?? left.created_at);
       const rightTime = parseTimestampMs(right.updated_at ?? right.created_at);
@@ -382,24 +401,41 @@ export function createRoomMcpDiagnosisSelector(): RoomMcpDiagnosisSelector {
       return left.id.localeCompare(right.id);
     });
     const recoveredRunKeySet = new Set<string>();
+    const confirmedRecoveries: ConfirmedMcpRunRecovery[] = [];
     const earlierRunsByAgent = new Map<string, TeamHubRunStatus[]>();
 
     for (const runStatus of orderedRuns) {
       const cached = perRunCache.get(runStatus.id);
       const agentId = runStatus.agent.id;
-      const isRunRecovered =
-        Boolean(cached?.summary.runCleared) ||
-        (runStatus.status === "completed" && !cached?.summary.runHasDegraded);
-      if (isRunRecovered) {
-        if (runStatus.run_id) recoveredRunKeySet.add(runStatus.run_id);
-        if (runStatus.id) recoveredRunKeySet.add(runStatus.id);
-        const priorForAgent = earlierRunsByAgent.get(agentId);
-        if (priorForAgent) {
-          for (const earlier of priorForAgent) {
-            if (earlier.run_id) recoveredRunKeySet.add(earlier.run_id);
-            if (earlier.id) recoveredRunKeySet.add(earlier.id);
+      const hasExplicitEventEvidence = Boolean(cached?.summary.runCleared);
+      const isCompletedWithoutDegraded =
+        runStatus.status === "completed" && !cached?.summary.runHasDegraded;
+      if (hasExplicitEventEvidence || isCompletedWithoutDegraded) {
+        const runRoomKey =
+          (typeof runStatus.room_id === "string" && runStatus.room_id) ||
+          effectiveRoomKey ||
+          "";
+        confirmedRecoveries.push({
+          agentKey: agentId,
+          hasExplicitEventEvidence,
+          roomKey: runRoomKey,
+          runId: runStatus.run_id,
+          runStatusId: runStatus.id,
+          updatedAtMs: parseTimestampMs(
+            runStatus.updated_at ?? runStatus.created_at,
+          ),
+        });
+        if (hasExplicitEventEvidence) {
+          if (runStatus.run_id) recoveredRunKeySet.add(runStatus.run_id);
+          if (runStatus.id) recoveredRunKeySet.add(runStatus.id);
+          const priorForAgent = earlierRunsByAgent.get(agentId);
+          if (priorForAgent) {
+            for (const earlier of priorForAgent) {
+              if (earlier.run_id) recoveredRunKeySet.add(earlier.run_id);
+              if (earlier.id) recoveredRunKeySet.add(earlier.id);
+            }
+            priorForAgent.length = 0;
           }
-          priorForAgent.length = 0;
         }
       } else {
         let priorForAgent = earlierRunsByAgent.get(agentId);
@@ -419,8 +455,10 @@ export function createRoomMcpDiagnosisSelector(): RoomMcpDiagnosisSelector {
 
     const recoveredRunKeys = [...recoveredRunKeySet];
     return {
+      confirmedRecoveries,
       diagnosis,
-      hasConfirmedRecovery: diagnosis === null && recoveredRunKeys.length > 0,
+      hasConfirmedRecovery:
+        diagnosis === null && confirmedRecoveries.length > 0,
       recoveredRunKeys,
     };
   }
@@ -475,12 +513,16 @@ export interface McpRetryErrorRecord {
 }
 
 export interface McpRunRetryEntry {
+  agentKey: string;
   readonly authGeneration: number;
   inFlight: boolean;
   lastError: McpRetryErrorRecord | null;
   lastNonNullSignature: string | null;
   nonNullEpoch: number;
-  readonly roomKey: string;
+  roomKey: string;
+  runStatusId: string;
+  runUpdatedAtMs: number;
+  readonly tenantId: string;
 }
 
 interface McpPinnedQueryBinding {
@@ -502,6 +544,7 @@ interface McpRetryClientStore {
   pinnedIdentityBinding: McpPinnedQueryBinding | null;
   pinnedRefCount: number;
   pinnedSessionBinding: McpPinnedQueryBinding | null;
+  readonly rebindingSlots: Set<"identity" | "session">;
   unsubscribePinCache: (() => void) | null;
   version: number;
 }
@@ -530,6 +573,7 @@ function getOrCreateMcpRetryClientStore(owner: object): McpRetryClientStore {
       pinnedIdentityBinding: null,
       pinnedRefCount: 0,
       pinnedSessionBinding: null,
+      rebindingSlots: new Set(),
       unsubscribePinCache: null,
       version: 0,
     };
@@ -648,6 +692,12 @@ function rebindMcpPinnedObserver(
   store: McpRetryClientStore,
   slot: "identity" | "session",
 ): void {
+  // Guard against synchronous QueryCache `added` reentrancy triggered when
+  // `new QueryObserver(...)` creates a missing Query entry during delayed
+  // replacement-session hydration.
+  if (store.rebindingSlots.has(slot)) {
+    return;
+  }
   const queryKey =
     slot === "session" ? teamHubSessionQueryKey : teamHubIdentityQueryKey;
   const currentBinding =
@@ -658,22 +708,35 @@ function rebindMcpPinnedObserver(
   if (currentBinding && currentBinding.query === liveQuery && liveQuery) {
     return;
   }
-  if (currentBinding) {
-    currentBinding.unsubscribe();
-  }
-  const observer = new QueryObserver(queryClient, {
-    enabled: false,
-    queryKey,
-  });
-  const unsubscribe = observer.subscribe(() => {});
-  const boundQuery = queryClient
-    .getQueryCache()
-    .find({ exact: true, queryKey });
-  const nextBinding: McpPinnedQueryBinding = { query: boundQuery, unsubscribe };
-  if (slot === "session") {
-    store.pinnedSessionBinding = nextBinding;
-  } else {
-    store.pinnedIdentityBinding = nextBinding;
+  store.rebindingSlots.add(slot);
+  try {
+    if (currentBinding) {
+      currentBinding.unsubscribe();
+      if (slot === "session") {
+        store.pinnedSessionBinding = null;
+      } else {
+        store.pinnedIdentityBinding = null;
+      }
+    }
+    const observer = new QueryObserver(queryClient, {
+      enabled: false,
+      queryKey,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    const boundQuery = queryClient
+      .getQueryCache()
+      .find({ exact: true, queryKey });
+    const nextBinding: McpPinnedQueryBinding = {
+      query: boundQuery,
+      unsubscribe,
+    };
+    if (slot === "session") {
+      store.pinnedSessionBinding = nextBinding;
+    } else {
+      store.pinnedIdentityBinding = nextBinding;
+    }
+  } finally {
+    store.rebindingSlots.delete(slot);
   }
 }
 
@@ -807,23 +870,48 @@ export function peekMcpRetryEntry(
   return entry;
 }
 
+export interface McpRetryRunMetadata {
+  readonly agentKey?: string;
+  readonly roomKey: string;
+  readonly runStatusId?: string;
+  readonly runUpdatedAtMs?: number;
+  readonly tenantId: string;
+}
+
 export function getOrCreateMcpRetryEntry(
   owner: object,
   entryKey: string,
-  roomKey: string,
+  metadata: McpRetryRunMetadata,
 ): { readonly entry: McpRunRetryEntry; readonly store: McpRetryClientStore } {
   const store = syncMcpRetryStoreAuth(owner);
   let entry = store.entries.get(entryKey);
   if (!entry || entry.authGeneration !== store.authGeneration) {
     entry = {
+      agentKey: metadata.agentKey ?? "",
       authGeneration: store.authGeneration,
       inFlight: false,
       lastError: null,
       lastNonNullSignature: null,
       nonNullEpoch: 0,
-      roomKey,
+      roomKey: metadata.roomKey,
+      runStatusId: metadata.runStatusId ?? "",
+      runUpdatedAtMs: metadata.runUpdatedAtMs ?? 0,
+      tenantId: metadata.tenantId,
     };
     store.entries.set(entryKey, entry);
+  } else {
+    if (metadata.roomKey && !entry.roomKey) {
+      entry.roomKey = metadata.roomKey;
+    }
+    if (metadata.agentKey) {
+      entry.agentKey = metadata.agentKey;
+    }
+    if (metadata.runStatusId) {
+      entry.runStatusId = metadata.runStatusId;
+    }
+    if (typeof metadata.runUpdatedAtMs === "number") {
+      entry.runUpdatedAtMs = metadata.runUpdatedAtMs;
+    }
   }
   return { entry, store };
 }
@@ -889,6 +977,11 @@ export function syncActiveMcpDiagnosisTransition(
   roomKey: string,
   entryKey: string,
   signature: string,
+  metadata?: {
+    readonly agentKey?: string;
+    readonly runStatusId?: string;
+    readonly runUpdatedAtMs?: number;
+  },
 ): void {
   const store = syncMcpRetryStoreAuth(owner);
   const roomScope = roomKey ? JSON.stringify([tenantId, roomKey]) : null;
@@ -912,6 +1005,18 @@ export function syncActiveMcpDiagnosisTransition(
 
   const existing = store.entries.get(entryKey);
   if (existing && existing.authGeneration === store.authGeneration) {
+    if (roomKey && !existing.roomKey) {
+      existing.roomKey = roomKey;
+    }
+    if (metadata?.agentKey) {
+      existing.agentKey = metadata.agentKey;
+    }
+    if (metadata?.runStatusId) {
+      existing.runStatusId = metadata.runStatusId;
+    }
+    if (typeof metadata?.runUpdatedAtMs === "number") {
+      existing.runUpdatedAtMs = metadata.runUpdatedAtMs;
+    }
     if (
       existing.lastNonNullSignature !== null &&
       existing.lastNonNullSignature !== signature
@@ -940,22 +1045,76 @@ export function evictRecoveredMcpRetryEntries(
   owner: object,
   tenantId: string,
   recoveredRunKeys: readonly string[],
+  confirmedRecoveries: readonly ConfirmedMcpRunRecovery[] = [],
 ): void {
   const store = syncMcpRetryStoreAuth(owner);
   let changed = false;
 
-  for (const runKey of recoveredRunKeys) {
-    const entryKey = buildMcpRetryEntryKey(tenantId, runKey);
+  const evictKey = (entryKey: string) => {
     const entry = store.entries.get(entryKey);
-    if (entry && entry.authGeneration === store.authGeneration) {
-      // Unconditionally advance feedback epoch on confirmed recovery of this
-      // run—even while Retry is still pending—so a stale in-flight rejection
-      // cannot publish an error after recovery, while keeping entry.inFlight
-      // armed until settlement.
-      entry.lastError = null;
-      entry.nonNullEpoch += 1;
-      maybeEvictMcpRetryEntry(store, entryKey);
-      changed = true;
+    if (!entry || entry.authGeneration !== store.authGeneration) return;
+    // Unconditionally advance feedback epoch on confirmed recovery of this
+    // run—even while Retry is still pending—so a stale in-flight rejection
+    // cannot publish an error after recovery, while keeping entry.inFlight
+    // armed until settlement.
+    entry.lastError = null;
+    entry.nonNullEpoch += 1;
+    maybeEvictMcpRetryEntry(store, entryKey);
+    changed = true;
+  };
+
+  for (const runKey of recoveredRunKeys) {
+    evictKey(buildMcpRetryEntryKey(tenantId, runKey));
+  }
+
+  for (const recovery of confirmedRecoveries) {
+    const recRunIdKey = recovery.runId
+      ? buildMcpRetryEntryKey(tenantId, recovery.runId)
+      : null;
+    const recStatusKey = buildMcpRetryEntryKey(tenantId, recovery.runStatusId);
+
+    // Self-recovery of a previously degraded run requires affirmative event
+    // evidence (`mcp_diagnosis.status === "healthy"` or explicit non-degraded
+    // `stopped/completed` event), NEVER transient `[]` or omitted events.
+    if (recovery.hasExplicitEventEvidence) {
+      if (recRunIdKey) evictKey(recRunIdKey);
+      evictKey(recStatusKey);
+    }
+
+    // If this recovery run itself has an existing Retry entry without explicit
+    // event evidence, it is a previously degraded completed run with a
+    // transient event gap—never let it supersede other runs either.
+    const selfHasRetryEntry =
+      (recRunIdKey !== null && store.entries.has(recRunIdKey)) ||
+      store.entries.has(recStatusKey);
+    if (!recovery.hasExplicitEventEvidence && selfHasRetryEntry) {
+      continue;
+    }
+
+    // Supersede older omitted (or present) Retry entries for the same
+    // `(tenantId, roomKey, agentKey)` whose timestamp/ID precedes this newer
+    // confirmed healthy run.
+    if (!recovery.roomKey || !recovery.agentKey) continue;
+    for (const [entryKey, entry] of [...store.entries]) {
+      if (entry.authGeneration !== store.authGeneration) continue;
+      if (entry.tenantId !== tenantId) continue;
+      if (
+        entryKey === recRunIdKey ||
+        entryKey === recStatusKey ||
+        (entry.runStatusId !== "" && entry.runStatusId === recovery.runStatusId)
+      ) {
+        continue;
+      }
+      if (entry.roomKey !== recovery.roomKey) continue;
+      if (entry.agentKey !== recovery.agentKey) continue;
+      const isStrictlyNewer =
+        recovery.updatedAtMs > entry.runUpdatedAtMs ||
+        (recovery.updatedAtMs === entry.runUpdatedAtMs &&
+          entry.runStatusId !== "" &&
+          recovery.runStatusId.localeCompare(entry.runStatusId) > 0);
+      if (isStrictlyNewer) {
+        evictKey(entryKey);
+      }
     }
   }
 

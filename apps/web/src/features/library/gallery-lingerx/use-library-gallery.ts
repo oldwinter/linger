@@ -228,6 +228,7 @@ interface GalleryAuthTracker {
   pinnedIdentityBinding: PinnedQueryBinding | null;
   pinnedRefCount: number;
   pinnedSessionBinding: PinnedQueryBinding | null;
+  readonly rebindingSlots: Set<"identity" | "session">;
   unsubscribePinCache: (() => void) | null;
 }
 
@@ -245,6 +246,7 @@ function getOrCreateAuthTracker(queryClient: QueryClient): GalleryAuthTracker {
       pinnedIdentityBinding: null,
       pinnedRefCount: 0,
       pinnedSessionBinding: null,
+      rebindingSlots: new Set(),
       unsubscribePinCache: null,
     };
     galleryAuthTrackers.set(queryClient, tracker);
@@ -364,6 +366,12 @@ function rebindPinnedObserver(
   tracker: GalleryAuthTracker,
   slot: "identity" | "session",
 ): void {
+  // Guard against synchronous QueryCache `added` reentrancy triggered when
+  // `new QueryObserver(...)` builds a missing Query entry during delayed
+  // replacement-session hydration.
+  if (tracker.rebindingSlots.has(slot)) {
+    return;
+  }
   const queryKey =
     slot === "session" ? teamHubSessionQueryKey : teamHubIdentityQueryKey;
   const currentBinding =
@@ -374,22 +382,32 @@ function rebindPinnedObserver(
   if (currentBinding && currentBinding.query === liveQuery && liveQuery) {
     return;
   }
-  if (currentBinding) {
-    currentBinding.unsubscribe();
-  }
-  const observer = new QueryObserver(queryClient, {
-    enabled: false,
-    queryKey,
-  });
-  const unsubscribe = observer.subscribe(() => {});
-  const boundQuery = queryClient
-    .getQueryCache()
-    .find({ exact: true, queryKey });
-  const nextBinding: PinnedQueryBinding = { query: boundQuery, unsubscribe };
-  if (slot === "session") {
-    tracker.pinnedSessionBinding = nextBinding;
-  } else {
-    tracker.pinnedIdentityBinding = nextBinding;
+  tracker.rebindingSlots.add(slot);
+  try {
+    if (currentBinding) {
+      currentBinding.unsubscribe();
+      if (slot === "session") {
+        tracker.pinnedSessionBinding = null;
+      } else {
+        tracker.pinnedIdentityBinding = null;
+      }
+    }
+    const observer = new QueryObserver(queryClient, {
+      enabled: false,
+      queryKey,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    const boundQuery = queryClient
+      .getQueryCache()
+      .find({ exact: true, queryKey });
+    const nextBinding: PinnedQueryBinding = { query: boundQuery, unsubscribe };
+    if (slot === "session") {
+      tracker.pinnedSessionBinding = nextBinding;
+    } else {
+      tracker.pinnedIdentityBinding = nextBinding;
+    }
+  } finally {
+    tracker.rebindingSlots.delete(slot);
   }
 }
 
@@ -546,6 +564,11 @@ export interface GalleryUndoToken {
   invalidated: boolean;
 }
 
+interface PostRefreshReconcileEntry {
+  readonly hiddenVersionIds: Set<string>;
+  readonly tenantId: string;
+}
+
 interface GalleryScopeCoordinator {
   activeAuthoritativeClearRefreshes: number;
   readonly clearCommits: ActiveClearCommit[];
@@ -558,8 +581,9 @@ interface GalleryScopeCoordinator {
   latestClearEpoch: number;
   latestRestoreEpoch: number;
   mutationEpoch: number;
+  readonly networkFetchSeqByHash: Map<string, number>;
   readonly pendingClearRefreshQueryHashes: Set<string>;
-  readonly postRefreshReconcileByHash: Map<string, string>;
+  readonly postRefreshReconcileByHash: Map<string, PostRefreshReconcileEntry>;
   releaseClearAuthPin: (() => void) | null;
   readonly stateListeners: Set<() => void>;
   readonly undoTokens: Set<GalleryUndoToken>;
@@ -602,6 +626,7 @@ function getOrCreateGalleryCoordinator(
       latestClearEpoch: 0,
       latestRestoreEpoch: 0,
       mutationEpoch: 0,
+      networkFetchSeqByHash: new Map(),
       pendingClearRefreshQueryHashes: new Set(),
       postRefreshReconcileByHash: new Map(),
       releaseClearAuthPin: null,
@@ -632,7 +657,7 @@ function retireProtectedRefreshHash(
   runPostReconcile: boolean,
 ): void {
   coordinator.pendingClearRefreshQueryHashes.delete(qHash);
-  const reconcileTenantId = coordinator.postRefreshReconcileByHash.get(qHash);
+  const reconcile = coordinator.postRefreshReconcileByHash.get(qHash);
   coordinator.postRefreshReconcileByHash.delete(qHash);
   if (
     coordinator.pendingClearRefreshQueryHashes.size === 0 &&
@@ -640,20 +665,34 @@ function retireProtectedRefreshHash(
   ) {
     teardownProtectedRefreshWatcher(coordinator);
   }
-  if (runPostReconcile && reconcileTenantId) {
-    // Schedule a complete authoritative gallery reconciliation once the
-    // overlapping multi-page Clear refresh has actually settled so assembled
-    // infinite-query pages never resurrect a late-hidden image or drift counts.
-    queueMicrotask(() => {
-      if (
-        getCurrentGalleryScopeKey(queryClient, reconcileTenantId) !== scopeKey
-      ) {
-        return;
+  if (
+    runPostReconcile &&
+    reconcile &&
+    getCurrentGalleryScopeKey(queryClient, reconcile.tenantId) === scopeKey
+  ) {
+    // Apply outstanding Hide tombstones synchronously to the newly assembled
+    // infinite-query data BEFORE React flushes so a committed Hide is never
+    // visibly reversed while the corrective GET is held or if it rejects.
+    if (reconcile.hiddenVersionIds.size > 0) {
+      const cached = queryClient.getQueryCache().get(qHash);
+      const currentData = cached?.state.data as GalleryData | undefined;
+      if (cached && currentData) {
+        const patched = withoutVersions(
+          currentData,
+          reconcile.hiddenVersionIds,
+          1,
+        );
+        if (patched !== currentData) {
+          queryClient.setQueryData(cached.queryKey, patched);
+        }
       }
-      void queryClient.invalidateQueries({
-        predicate: (entry) => entry.queryHash === qHash,
-        queryKey: libraryGalleryTenantQueryKey(reconcileTenantId),
-      });
+    }
+    // Synchronously mark the query invalidated (triggering an immediate
+    // corrective GET if active, or marking stale for immediate refetch on
+    // remount within the 30s freshness window).
+    void queryClient.invalidateQueries({
+      predicate: (entry) => entry.queryHash === qHash,
+      queryKey: libraryGalleryTenantQueryKey(reconcile.tenantId),
     });
   }
   maybeEvictGalleryCoordinator(queryClient, scopeKey, coordinator);
@@ -716,7 +755,11 @@ function maybeRetireIdleProtectedHashes(
   ) {
     return;
   }
-  for (const qHash of [...coordinator.pendingClearRefreshQueryHashes]) {
+  const trackedHashes = new Set<string>([
+    ...coordinator.pendingClearRefreshQueryHashes,
+    ...coordinator.postRefreshReconcileByHash.keys(),
+  ]);
+  for (const qHash of trackedHashes) {
     const cached = queryClient.getQueryCache().get(qHash);
     if (!cached || cached.state.fetchStatus !== "fetching") {
       retireProtectedRefreshHash(
@@ -750,16 +793,19 @@ function maybeEvictGalleryCoordinator(
     coordinator.inFlightRestoreCount > 0 ||
     coordinator.inFlightFetches.size > 0 ||
     coordinator.activeAuthoritativeClearRefreshes > 0 ||
+    coordinator.postRefreshReconcileByHash.size > 0 ||
     coordinator.stateListeners.size > 0
   ) {
     return;
   }
   // Safe to clear temporary tombstones and clear commits once zero older
-  // fetches or mutations remain in flight for this scope. Already-invalidated
-  // Undo tokens retain `token.invalidated = true` directly on their objects.
+  // fetches, mutations, or pending post-refresh reconciliations remain in
+  // flight for this scope. Already-invalidated Undo tokens retain
+  // `token.invalidated = true` directly on their objects.
   teardownProtectedRefreshWatcher(coordinator);
   coordinator.hiddenTombstones.clear();
   coordinator.clearCommits.length = 0;
+  coordinator.networkFetchSeqByHash.clear();
   coordinator.pendingClearRefreshQueryHashes.clear();
   coordinator.postRefreshReconcileByHash.clear();
   coordinator.hideOverlappedPendingClear = false;
@@ -795,6 +841,33 @@ export function getGalleryProtectedHashCountForTest(
     total += coordinator.pendingClearRefreshQueryHashes.size;
   }
   return total;
+}
+
+/** Test-only inspection helper verifying pending post-refresh reconciliations retire on idle. */
+export function getGalleryPendingReconcileCountForTest(
+  queryClient: QueryClient,
+): number {
+  const byScope = galleryCoordinators.get(queryClient);
+  if (!byScope) return 0;
+  let total = 0;
+  for (const coordinator of byScope.values()) {
+    total += coordinator.postRefreshReconcileByHash.size;
+  }
+  return total;
+}
+
+/** Test-only inspection helper verifying protected refresh watchers tear down on idle. */
+export function hasGalleryProtectedRefreshWatcherForTest(
+  queryClient: QueryClient,
+): boolean {
+  const byScope = galleryCoordinators.get(queryClient);
+  if (!byScope) return false;
+  for (const coordinator of byScope.values()) {
+    if (coordinator.unsubscribeProtectedRefreshWatcher !== null) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function registerGalleryUndoToken(
@@ -864,6 +937,7 @@ export function releaseGalleryClearLock(
     coordinator.releaseClearAuthPin = null;
   }
   notifyCoordinatorListeners(coordinator);
+  maybeRetireIdleProtectedHashes(queryClient, scopeKey, coordinator);
   maybeEvictGalleryCoordinator(queryClient, scopeKey, coordinator);
 }
 
@@ -1011,6 +1085,8 @@ function withoutClearedScope(
   data: GalleryData,
   origin: TeamHubLibraryGalleryOriginFilter,
   roomId?: string,
+  confirmedClearedCount = 0,
+  filterCoversClearScope = false,
 ): GalleryData {
   const rawPages = Array.isArray(data?.pages) ? data.pages : [];
   const matchingIds = new Set<string>();
@@ -1023,17 +1099,64 @@ function withoutClearedScope(
     }
   }
   const updated = withoutVersions(data, matchingIds, 1);
+  // When a gallery was only partially loaded (e.g. 30 of 33 images) and Clear
+  // confirmed more cleared items than were loaded in memory, reconcile the
+  // pre-mutation snapshot ONCE using the unloaded delta so failed refreshes
+  // never undercount `Hidden (N)` (while skipping snapshots already updated by
+  // a network GET during Clear).
+  const unloadedClearedCount = Math.max(
+    0,
+    confirmedClearedCount - matchingIds.size,
+  );
+  const withUnloadedReconciled =
+    unloadedClearedCount > 0
+      ? {
+          ...updated,
+          pages: updated.pages.map((page) => {
+            const baseHiddenCount =
+              typeof page?.hidden_count === "number"
+                ? page.hidden_count
+                : undefined;
+            const baseTotalCount =
+              typeof page?.total_count === "number" ? page.total_count : 0;
+            const nextTotalCount = filterCoversClearScope
+              ? Math.max(0, baseTotalCount - unloadedClearedCount)
+              : baseTotalCount;
+            return {
+              ...page,
+              ...(baseHiddenCount !== undefined
+                ? { hidden_count: baseHiddenCount + unloadedClearedCount }
+                : {}),
+              ...(filterCoversClearScope
+                ? {
+                    ...(nextTotalCount === 0
+                      ? {
+                          page: {
+                            ...page.page,
+                            has_more: false,
+                            next_cursor: undefined,
+                          },
+                        }
+                      : {}),
+                    total_count: nextTotalCount,
+                  }
+                : {}),
+            };
+          }),
+        }
+      : updated;
+
   if (origin === "all" && !roomId) {
     return {
-      ...updated,
-      pages: updated.pages.map((page) => ({
+      ...withUnloadedReconciled,
+      pages: withUnloadedReconciled.pages.map((page) => ({
         ...page,
         page: { ...page.page, has_more: false, next_cursor: undefined },
         total_count: 0,
       })),
     };
   }
-  return updated;
+  return withUnloadedReconciled;
 }
 
 export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
@@ -1132,12 +1255,20 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           ) {
             throw new DOMException("Gallery session changed", "AbortError");
           }
+          coordinator.networkFetchSeqByHash.set(
+            qHash,
+            (coordinator.networkFetchSeqByHash.get(qHash) ?? 0) + 1,
+          );
           return reconcilePageAgainstMutations(
             freshPage,
             coordinator,
             freshStartedEpoch,
           );
         }
+        coordinator.networkFetchSeqByHash.set(
+          qHash,
+          (coordinator.networkFetchSeqByHash.get(qHash) ?? 0) + 1,
+        );
         if (filters.hiddenOnly) {
           return page;
         }
@@ -1379,8 +1510,9 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       );
 
       // For any protected multi-page Clear refresh currently fetching, mark it
-      // for full authoritative reconciliation once it finishes so assembled
-      // infinite-query pages never resurrect the hidden item or drift counts.
+      // for full authoritative reconciliation once it finishes (and track the
+      // committed Hide version ID so the assembled result is immediately
+      // patched before exposure even while the corrective GET is held/failing).
       const authoritativeAfterCancel = getAuthoritativeRefreshHashes();
       for (const entry of queryClient.getQueryCache().findAll({
         queryKey: effectiveTenantKey,
@@ -1390,10 +1522,20 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           authoritativeAfterCancel.has(entry.queryHash) &&
           entry.state.fetchStatus === "fetching"
         ) {
-          coordinator.postRefreshReconcileByHash.set(
+          let reconcileEntry = coordinator.postRefreshReconcileByHash.get(
             entry.queryHash,
-            effectiveTenantId,
           );
+          if (!reconcileEntry) {
+            reconcileEntry = {
+              hiddenVersionIds: new Set<string>(),
+              tenantId: effectiveTenantId,
+            };
+            coordinator.postRefreshReconcileByHash.set(
+              entry.queryHash,
+              reconcileEntry,
+            );
+          }
+          reconcileEntry.hiddenVersionIds.add(documentVersionId);
           ensureProtectedRefreshWatcher(
             queryClient,
             context.originScopeKey,
@@ -1504,6 +1646,9 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       coordinator.mutationEpoch += 1;
       coordinator.latestRestoreEpoch = coordinator.mutationEpoch;
       coordinator.hiddenTombstones.delete(documentVersionId);
+      for (const reconcile of coordinator.postRefreshReconcileByHash.values()) {
+        reconcile.hiddenVersionIds.delete(documentVersionId);
+      }
       const effectiveTenantKey = libraryGalleryTenantQueryKey(
         context.targetTenantId,
       );
@@ -1605,6 +1750,9 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       coordinator.mutationEpoch += 1;
       coordinator.latestRestoreEpoch = coordinator.mutationEpoch;
       coordinator.hiddenTombstones.clear();
+      for (const reconcile of coordinator.postRefreshReconcileByHash.values()) {
+        reconcile.hiddenVersionIds.clear();
+      }
       const effectiveTenantKey = libraryGalleryTenantQueryKey(
         context.targetTenantId,
       );
@@ -1680,6 +1828,16 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         getCurrentGalleryScopeKey(queryClient, effectiveTenantId);
       const effectiveTenantKey =
         libraryGalleryTenantQueryKey(effectiveTenantId);
+      const preClearCoordinator = peekGalleryCoordinator(
+        queryClient,
+        effectiveScopeKey,
+      );
+      const preClearNetworkSeq = new Map<string, number>();
+      if (preClearCoordinator) {
+        for (const [qHash, seq] of preClearCoordinator.networkFetchSeqByHash) {
+          preClearNetworkSeq.set(qHash, seq);
+        }
+      }
       const result = await teamHubData(
         client.api.POST("/v0/tenants/{tenantId}/library/gallery/clear", {
           body: {
@@ -1730,12 +1888,14 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       // Mark cached visible filter queries as awaiting their authoritative
       // post-Clear refresh so late Hides never cancel page 2+, and attach
       // completion watcher so every hash retires immediately on settlement.
-      for (const entry of queryClient.getQueryCache().findAll({
-        queryKey: effectiveTenantKey,
-      })) {
-        if (entry.queryKey[effectiveTenantKey.length] !== "hidden") {
-          coordinator.pendingClearRefreshQueryHashes.add(entry.queryHash);
-        }
+      const visibleEntries = queryClient
+        .getQueryCache()
+        .findAll({ queryKey: effectiveTenantKey })
+        .filter(
+          (entry) => entry.queryKey[effectiveTenantKey.length] !== "hidden",
+        );
+      for (const entry of visibleEntries) {
+        coordinator.pendingClearRefreshQueryHashes.add(entry.queryHash);
       }
       if (coordinator.pendingClearRefreshQueryHashes.size > 0) {
         ensureProtectedRefreshWatcher(
@@ -1745,14 +1905,36 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         );
       }
 
-      queryClient.setQueriesData<GalleryData>(
-        {
-          predicate: (entry) =>
-            entry.queryKey[effectiveTenantKey.length] !== "hidden",
-          queryKey: effectiveTenantKey,
-        },
-        (data) => data && withoutClearedScope(data, origin, roomId),
-      );
+      const confirmedClearedCount =
+        typeof result?.hidden_count === "number" &&
+        Number.isInteger(result.hidden_count) &&
+        result.hidden_count > 0
+          ? result.hidden_count
+          : 0;
+      for (const entry of visibleEntries) {
+        const currentData = entry.state.data as GalleryData | undefined;
+        if (!currentData) continue;
+        const wasNetworkRefetchedDuringClear =
+          (coordinator.networkFetchSeqByHash.get(entry.queryHash) ?? 0) !==
+          (preClearNetworkSeq.get(entry.queryHash) ?? 0);
+        const entryOrigin = entry.queryKey[effectiveTenantKey.length + 1];
+        const entryRoomId = entry.queryKey[effectiveTenantKey.length + 2];
+        const entrySearchQuery = entry.queryKey[effectiveTenantKey.length + 3];
+        const filterCoversClearScope =
+          (entryOrigin === "all" || entryOrigin === origin) &&
+          (!entryRoomId || entryRoomId === roomId) &&
+          !entrySearchQuery;
+        const updated = withoutClearedScope(
+          currentData,
+          origin,
+          roomId,
+          wasNetworkRefetchedDuringClear ? 0 : confirmedClearedCount,
+          filterCoversClearScope,
+        );
+        if (updated !== currentData) {
+          queryClient.setQueryData(entry.queryKey, updated);
+        }
+      }
       return result;
     },
     onError: (_error, _variables, context) => {

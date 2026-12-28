@@ -147,7 +147,7 @@ export function McpMissingDiagnosisHost({
       }),
     [roomId, runStatuses, runtimePresentationEventsByRunStatusId, selector],
   );
-  const { diagnosis, recoveredRunKeys } = selection;
+  const { confirmedRecoveries, diagnosis, recoveredRunKeys } = selection;
 
   const effectiveRoomKey =
     roomId ??
@@ -181,12 +181,21 @@ export function McpMissingDiagnosisHost({
     getRetryStoreVersion,
   );
 
+  const currentRunAgentId = diagnosis?.runAgentId;
+  const currentRunStatusId = diagnosis?.retryRunStatusId;
+  const currentRunUpdatedAtMs = diagnosis?.runUpdatedAtMs;
+
   // Sync genuinely different non-null diagnosis transitions and evict settled
   // failed entries immediately on confirmed healthy recovery (pure during
   // render; committed in useLayoutEffect).
   useLayoutEffect(() => {
-    if (recoveredRunKeys.length > 0) {
-      evictRecoveredMcpRetryEntries(storeOwner, tenantId, recoveredRunKeys);
+    if (recoveredRunKeys.length > 0 || confirmedRecoveries.length > 0) {
+      evictRecoveredMcpRetryEntries(
+        storeOwner,
+        tenantId,
+        recoveredRunKeys,
+        confirmedRecoveries,
+      );
     }
     if (currentSignature !== null && storeEntryKey !== null) {
       syncActiveMcpDiagnosisTransition(
@@ -195,9 +204,18 @@ export function McpMissingDiagnosisHost({
         effectiveRoomKey,
         storeEntryKey,
         currentSignature,
+        {
+          agentKey: currentRunAgentId,
+          runStatusId: currentRunStatusId,
+          runUpdatedAtMs: currentRunUpdatedAtMs,
+        },
       );
     }
   }, [
+    confirmedRecoveries,
+    currentRunAgentId,
+    currentRunStatusId,
+    currentRunUpdatedAtMs,
     currentSignature,
     effectiveRoomKey,
     recoveredRunKeys,
@@ -230,7 +248,13 @@ export function McpMissingDiagnosisHost({
     const { entry, store } = getOrCreateMcpRetryEntry(
       storeOwner,
       storeEntryKey,
-      effectiveRoomKey,
+      {
+        agentKey: diagnosis.runAgentId,
+        roomKey: effectiveRoomKey,
+        runStatusId: diagnosis.retryRunStatusId,
+        runUpdatedAtMs: diagnosis.runUpdatedAtMs,
+        tenantId,
+      },
     );
     if (entry.inFlight) {
       releasePin();
