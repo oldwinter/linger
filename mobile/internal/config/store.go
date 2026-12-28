@@ -456,14 +456,24 @@ func (m *MemorySecretsBackend) Delete(key string) error {
 	return nil
 }
 
+// storedHostProfile wraps HostProfile in linger.hosts.v1 with its internal
+// HMAC workspace proof so atomic host rotations commit profile metadata and
+// rebound proofs together in one PreferencesBackend write without exposing
+// WorkspaceProof on HostProfile DTOs.
+type storedHostProfile struct {
+	HostProfile
+	WorkspaceProof []byte `json:"workspace_proof,omitempty"`
+}
+
 // Store manages saved HostProfiles, AppPreferences, and host secrets.
 type Store struct {
-	mu       sync.RWMutex
-	prefs    PreferencesBackend
-	secrets  SecretsBackend
-	hosts    []HostProfile
-	app      AppPreferences
-	roomOrgs map[string]RoomSidebarOrganization
+	mu              sync.RWMutex
+	prefs           PreferencesBackend
+	secrets         SecretsBackend
+	hosts           []HostProfile
+	workspaceProofs map[string][]byte
+	app             AppPreferences
+	roomOrgs        map[string]RoomSidebarOrganization
 }
 
 // NewStore creates a Store backed by prefs and secrets and loads existing data.
@@ -475,13 +485,36 @@ func NewStore(prefs PreferencesBackend, secrets SecretsBackend) *Store {
 		secrets = defaultSecretsBackend()
 	}
 	s := &Store{
-		prefs:    prefs,
-		secrets:  secrets,
-		app:      AppPreferences{Theme: ThemeSystem, Language: LanguageSystem},
-		roomOrgs: map[string]RoomSidebarOrganization{},
+		prefs:           prefs,
+		secrets:         secrets,
+		workspaceProofs: map[string][]byte{},
+		app:             AppPreferences{Theme: ThemeSystem, Language: LanguageSystem},
+		roomOrgs:        map[string]RoomSidebarOrganization{},
 	}
 	s.Load()
 	return s
+}
+
+func cloneWorkspaceProofs(in map[string][]byte) map[string][]byte {
+	out := make(map[string][]byte, len(in))
+	for k, v := range in {
+		if len(v) > 0 {
+			out[k] = append([]byte(nil), v...)
+		}
+	}
+	return out
+}
+
+func (s *Store) persistHostsLocked(hosts []HostProfile, proofs map[string][]byte) error {
+	records := make([]storedHostProfile, len(hosts))
+	for i, h := range hosts {
+		rec := storedHostProfile{HostProfile: h}
+		if proof := proofs[h.ID]; len(proof) > 0 {
+			rec.WorkspaceProof = append([]byte(nil), proof...)
+		}
+		records[i] = rec
+	}
+	return s.prefs.Set(prefsHostsKey, records)
 }
 
 // Load reloads hosts and preferences from the underlying backend.
@@ -489,14 +522,23 @@ func (s *Store) Load() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var hosts []HostProfile
-	if s.prefs.Get(prefsHostsKey, &hosts) {
-		for i := range hosts {
-			normalizeLoadedHostRelayMaps(&hosts[i])
+	var stored []storedHostProfile
+	if s.prefs.Get(prefsHostsKey, &stored) {
+		hosts := make([]HostProfile, len(stored))
+		proofs := make(map[string][]byte, len(stored))
+		for i := range stored {
+			h := stored[i].HostProfile
+			normalizeLoadedHostRelayMaps(&h)
+			hosts[i] = h
+			if len(stored[i].WorkspaceProof) > 0 {
+				proofs[h.ID] = append([]byte(nil), stored[i].WorkspaceProof...)
+			}
 		}
 		s.hosts = hosts
+		s.workspaceProofs = proofs
 	} else {
 		s.hosts = nil
+		s.workspaceProofs = map[string][]byte{}
 	}
 
 	saved := storedPreferences{AppPreferences: AppPreferences{Theme: ThemeSystem, Language: LanguageSystem}}
@@ -675,7 +717,7 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 	if !updated {
 		hosts = append(hosts, cloneHostProfile(profile))
 	}
-	if err := s.prefs.Set(prefsHostsKey, hosts); err != nil {
+	if err := s.persistHostsLocked(hosts, s.workspaceProofs); err != nil {
 		return err
 	}
 	s.hosts = hosts
@@ -689,8 +731,12 @@ func (s *Store) UpdateHostRTT(id string, rttMs int) (bool, error) {
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
-			s.hosts[i].LastRTTMs = rttMs
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			candidate := cloneHostProfile(s.hosts[i])
+			candidate.LastRTTMs = rttMs
+			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 	}
 	return false, nil
@@ -705,9 +751,13 @@ func (s *Store) UpdateHostMeta(id, name, tailscaleURL string) (bool, error) {
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
-			s.hosts[i].Name = name
-			s.hosts[i].TailscaleURL = tailscaleURL
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			candidate := cloneHostProfile(s.hosts[i])
+			candidate.Name = name
+			candidate.TailscaleURL = tailscaleURL
+			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 	}
 	return false, nil
@@ -724,20 +774,18 @@ func (s *Store) UpdateActiveHostIdentity(id, accountID, tenantID string) (curren
 		return false, nil
 	}
 	for i := range s.hosts {
-		h := &s.hosts[i]
-		if h.ID != id {
+		if s.hosts[i].ID != id {
 			continue
 		}
 		if accountID == "" {
-			accountID = h.AccountID
+			accountID = s.hosts[i].AccountID
 		}
-		if h.AccountID == accountID && h.TenantID == tenantID {
+		if s.hosts[i].AccountID == accountID && s.hosts[i].TenantID == tenantID {
 			return true, nil
 		}
-		oldAccount, oldTenant := h.AccountID, h.TenantID
-		h.AccountID, h.TenantID = accountID, tenantID
-		if err := s.prefs.Set(prefsHostsKey, s.hosts); err != nil {
-			h.AccountID, h.TenantID = oldAccount, oldTenant
+		candidate := cloneHostProfile(s.hosts[i])
+		candidate.AccountID, candidate.TenantID = accountID, tenantID
+		if err := s.commitHostMutationLocked(i, candidate); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -752,9 +800,10 @@ func (s *Store) RecordHostConnection(id string, rttMs int) error {
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
-			s.hosts[i].LastConnectedAt = time.Now().UTC()
-			s.hosts[i].LastRTTMs = rttMs
-			return s.prefs.Set(prefsHostsKey, s.hosts)
+			candidate := cloneHostProfile(s.hosts[i])
+			candidate.LastConnectedAt = time.Now().UTC()
+			candidate.LastRTTMs = rttMs
+			return s.commitHostMutationLocked(i, candidate)
 		}
 	}
 	return nil
@@ -789,6 +838,7 @@ func (s *Store) UpdateHostRelayConfig(id string, update HostRelayUpdate) (bool, 
 		if update.RelayURL != nil {
 			h.setManualRelayURL(*update.RelayURL)
 		}
+		nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
 		if update.HostPublicKey != nil {
 			if publicKey != "" {
 				if err := s.ensureNoisePrivateKey(id); err != nil {
@@ -798,9 +848,10 @@ func (s *Store) UpdateHostRelayConfig(id string, update HostRelayUpdate) (bool, 
 			if h.HostPublicKey != publicKey {
 				// A different computer cannot inherit the old pairing proof.
 				// Leave the original workspace and its pending messages intact.
-				if err := s.ForgetWorkspaceProof(id); err != nil {
+				if err := s.prefs.Delete(workspaceProofKey(id)); err != nil {
 					return false, err
 				}
+				delete(nextProofs, id)
 				h.AddedAt = time.Now().UTC()
 				h.PhoneID, h.AccountID, h.AccountEmail, h.TenantID = "", "", "", ""
 			}
@@ -811,10 +862,11 @@ func (s *Store) UpdateHostRelayConfig(id string, update HostRelayUpdate) (bool, 
 		}
 		hosts := slices.Clone(s.hosts)
 		hosts[i] = h
-		if err := s.prefs.Set(prefsHostsKey, hosts); err != nil {
+		if err := s.persistHostsLocked(hosts, nextProofs); err != nil {
 			return false, err
 		}
 		s.hosts = hosts
+		s.workspaceProofs = nextProofs
 		return true, nil
 	}
 	return false, nil
@@ -880,16 +932,23 @@ type HostRelayWelcomeUpdate struct {
 	RelayHostID           string
 	RelaySPKIPins         map[string][]string
 	RelayStaticPublicKeys map[string]string
+	RebindWorkspaceProof  bool
+	WorkspaceKey          CredentialBinding
 }
 
 func (s *Store) commitHostMutationLocked(idx int, candidate HostProfile) error {
+	return s.commitHostAndProofMutationLocked(idx, candidate, s.workspaceProofs)
+}
+
+func (s *Store) commitHostAndProofMutationLocked(idx int, candidate HostProfile, nextProofs map[string][]byte) error {
 	staged := make([]HostProfile, len(s.hosts))
 	copy(staged, s.hosts)
 	staged[idx] = candidate
-	if err := s.prefs.Set(prefsHostsKey, staged); err != nil {
+	if err := s.persistHostsLocked(staged, nextProofs); err != nil {
 		return err
 	}
 	s.hosts[idx] = candidate
+	s.workspaceProofs = nextProofs
 	return nil
 }
 
@@ -958,6 +1017,7 @@ func (s *Store) ApplyHostRelayWelcomeUpdate(id string, update HostRelayWelcomeUp
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
+			prevPhoneID := s.hosts[i].PhoneID
 			candidate := cloneHostProfile(s.hosts[i])
 			mergeHostRelaySPKIPins(&candidate, normalizedPins)
 			mergeHostRelayStaticPublicKeys(&candidate, normalizedKeys)
@@ -974,7 +1034,19 @@ func (s *Store) ApplyHostRelayWelcomeUpdate(id string, update HostRelayWelcomeUp
 			if update.VPNNoiseURLs != nil {
 				candidate.VPNNoiseURLs = normalizedVPN
 			}
-			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+			nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
+			if candidate.PhoneID != prevPhoneID {
+				if update.RebindWorkspaceProof {
+					if proof := update.WorkspaceKey.proof(candidate); len(proof) > 0 {
+						nextProofs[id] = proof
+					} else {
+						delete(nextProofs, id)
+					}
+				} else {
+					delete(nextProofs, id)
+				}
+			}
+			if err := s.commitHostAndProofMutationLocked(i, candidate, nextProofs); err != nil {
 				return false, err
 			}
 			return true, nil
@@ -1105,16 +1177,20 @@ func (s *Store) UpdateHostPushSettings(id string, enabled, replies, decisions, w
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
+			candidate := cloneHostProfile(s.hosts[i])
 			r := replies
 			d := decisions
-			s.hosts[i].PushEnabled = enabled
-			s.hosts[i].PushReplies = &r
-			s.hosts[i].PushDecisions = &d
-			s.hosts[i].PushWhenActive = whenActive
+			candidate.PushEnabled = enabled
+			candidate.PushReplies = &r
+			candidate.PushDecisions = &d
+			candidate.PushWhenActive = whenActive
 			if normalizedURL != "" {
-				s.hosts[i].PushServiceURL = normalizedURL
+				candidate.PushServiceURL = normalizedURL
 			}
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 	}
 	return false, nil
@@ -1155,10 +1231,13 @@ func (s *Store) RemoveHost(id string) error {
 			return err
 		}
 	}
-	if err := s.prefs.Set(prefsHostsKey, filtered); err != nil {
+	nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
+	delete(nextProofs, id)
+	if err := s.persistHostsLocked(filtered, nextProofs); err != nil {
 		return err
 	}
 	s.hosts = filtered
+	s.workspaceProofs = nextProofs
 	_ = s.prefs.Delete(workspaceProofKey(id))
 	hostOrgPrefix := "host:" + strings.TrimSpace(id)
 	orgChanged := false

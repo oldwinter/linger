@@ -587,4 +587,48 @@ func TestApplyHostRelayWelcomeUpdateAtomicAndFailureRollback(t *testing.T) {
 		t.Fatalf("UpdateHostVPNNoiseURLs fail = (%v, %v)", ok, err)
 	}
 	assertConsistent("after individual UpdateHost* failures", newPin, newKey, "ws://192.168.1.20:39081", "ws://10.66.0.20:39081", "phone_v2")
+
+	// 4. Legacy workspace proof key is superseded atomically on PhoneID rotation and cleared by ForgetWorkspaceProof.
+	prefs.setFail(false)
+	curHost, _ := store.Host(initial.ID)
+	curHost.AccountID = "acct_legacy"
+	curHost.TenantID = "ten_legacy"
+	if err := store.UpsertHost(curHost); err != nil {
+		t.Fatalf("UpsertHost account: %v", err)
+	}
+	binding := BindCredentials("", []byte("noise-key-legacy"))
+	if err := prefs.Set(workspaceProofKey(initial.ID), binding.proof(curHost)); err != nil {
+		t.Fatalf("seed legacy proof: %v", err)
+	}
+	if !store.CanResumeWorkspace(curHost, binding) {
+		t.Fatal("expected legacy workspace proof to validate before rotation")
+	}
+	beforeSets = prefs.hostSetCount()
+	if ok, err := store.ApplyHostRelayWelcomeUpdate(initial.ID, HostRelayWelcomeUpdate{
+		PhoneID:              "phone_v3",
+		RebindWorkspaceProof: true,
+		WorkspaceKey:         binding,
+	}); err != nil || !ok {
+		t.Fatalf("ApplyHostRelayWelcomeUpdate rebind: ok=%v err=%v", ok, err)
+	}
+	if got := prefs.hostSetCount() - beforeSets; got != 1 {
+		t.Fatalf("expected 1 host Set on PhoneID+proof rotation, got %d", got)
+	}
+	reloadedStore := NewStore(prefs, secrets)
+	rotatedHost, _ := reloadedStore.Host(initial.ID)
+	if rotatedHost.PhoneID != "phone_v3" {
+		t.Fatalf("rotated PhoneID = %q, want phone_v3", rotatedHost.PhoneID)
+	}
+	if !store.CanResumeWorkspace(rotatedHost, binding) || !reloadedStore.CanResumeWorkspace(rotatedHost, binding) {
+		t.Fatal("expected rebound proof to validate on both live and reloaded stores")
+	}
+	if store.CanResumeWorkspace(curHost, binding) || reloadedStore.CanResumeWorkspace(curHost, binding) {
+		t.Fatal("stale legacy proof unexpectedly validated old PhoneID after embedded rebind")
+	}
+	if err := store.ForgetWorkspaceProof(initial.ID); err != nil {
+		t.Fatalf("ForgetWorkspaceProof: %v", err)
+	}
+	if store.CanResumeWorkspace(rotatedHost, binding) || NewStore(prefs, secrets).CanResumeWorkspace(rotatedHost, binding) {
+		t.Fatal("ForgetWorkspaceProof failed to revoke embedded and legacy proofs")
+	}
 }

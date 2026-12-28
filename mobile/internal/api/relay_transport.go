@@ -134,7 +134,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 				}
 			}
 		},
-		OnWelcomeSeq: func(welcome relaytransport.WelcomePayload, installSeq uint64) {
+		OnWelcomeSeq: func(welcome relaytransport.WelcomePayload, installSeq uint64, sec relaytransport.WelcomeSecuritySnapshot) {
 			if c == nil {
 				return
 			}
@@ -163,7 +163,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 			cb := c.onRelayWelcome
 			c.mu.Unlock()
 			if cbSeq != nil {
-				cbSeq(welcome, installSeq)
+				cbSeq(welcome, installSeq, sec)
 			} else if cb != nil {
 				cb(welcome)
 			}

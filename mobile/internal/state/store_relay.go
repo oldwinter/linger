@@ -260,8 +260,8 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		OnRTTUpdated: func(rtt time.Duration) {
 			s.handleRTTUpdated(myGen, rtt)
 		},
-		OnRelayWelcomeSeq: func(w relaytransport.WelcomePayload, installSeq uint64) {
-			_ = s.mergeRelayWelcomeWithSeq(profileID, myGen, profile.AddedAt, installSeq, clientPtr.Load(), w)
+		OnRelayWelcomeSeq: func(w relaytransport.WelcomePayload, installSeq uint64, sec relaytransport.WelcomeSecuritySnapshot) {
+			_ = s.mergeRelayWelcomeWithSecurity(profileID, myGen, profile.AddedAt, installSeq, clientPtr.Load(), w, sec)
 		},
 		OnRelayRevoked: func(err error) {
 			s.handleRelayRevokedForPairing(profileID, myGen, profile.HostPublicKey, profile.AddedAt, err)
@@ -739,8 +739,36 @@ func (s *AppStore) handleRTTUpdated(myGen uint64, rtt time.Duration) {
 	s.notify()
 }
 
+func mergeCumulativeWelcomePins(base, overlay map[string][]string) map[string][]string {
+	if len(base) == 0 {
+		return overlay
+	}
+	out := make(map[string][]string, len(base)+len(overlay))
+	for k, pins := range base {
+		out[k] = append([]string(nil), pins...)
+	}
+	for k, pins := range overlay {
+		out[k] = append([]string(nil), pins...)
+	}
+	return out
+}
+
+func mergeCumulativeWelcomeKeys(base, overlay map[string]string) map[string]string {
+	if len(base) == 0 {
+		return overlay
+	}
+	out := make(map[string]string, len(base)+len(overlay))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range overlay {
+		out[k] = v
+	}
+	return out
+}
+
 func (s *AppStore) mergeRelayWelcome(hostID string, connGen uint64, addedAt time.Time, w relaytransport.WelcomePayload) error {
-	return s.mergeRelayWelcomeWithSeq(hostID, connGen, addedAt, 0, nil, w)
+	return s.mergeRelayWelcomeWithSecurity(hostID, connGen, addedAt, 0, nil, w, relaytransport.WelcomeSecuritySnapshot{})
 }
 
 func (s *AppStore) mergeRelayWelcomeWithSeq(
@@ -751,8 +779,22 @@ func (s *AppStore) mergeRelayWelcomeWithSeq(
 	client *api.Client,
 	w relaytransport.WelcomePayload,
 ) error {
+	return s.mergeRelayWelcomeWithSecurity(hostID, connGen, addedAt, installSeq, client, w, relaytransport.WelcomeSecuritySnapshot{})
+}
+
+func (s *AppStore) mergeRelayWelcomeWithSecurity(
+	hostID string,
+	connGen uint64,
+	addedAt time.Time,
+	installSeq uint64,
+	client *api.Client,
+	w relaytransport.WelcomePayload,
+	cumSec relaytransport.WelcomeSecuritySnapshot,
+) error {
 	nodes := relaytransport.AdvertisedRelays(w.Relays, w.Relay)
 	relayPins, relayStaticKeys, secErr := relaytransport.ExtractRelaySecurityBatch(nodes)
+	mergedPins := mergeCumulativeWelcomePins(cumSec.SPKIPins, relayPins)
+	mergedKeys := mergeCumulativeWelcomeKeys(cumSec.StaticPublicKeys, relayStaticKeys)
 
 	isSupersededByLiveLocked := func() bool {
 		if installSeq == 0 {
@@ -822,13 +864,19 @@ func (s *AppStore) mergeRelayWelcomeWithSeq(
 		s.notify()
 		return secErr
 	}
-	updated, err := s.cfg.ApplyHostRelayWelcomeUpdate(hostID, config.HostRelayWelcomeUpdate{
+	rebindProof := strings.TrimSpace(w.PhoneID) != "" &&
+		strings.TrimSpace(w.PhoneID) != prof.PhoneID &&
+		s.outboxSessionLocked().Verified &&
+		s.workspaceKey != (config.CredentialBinding{})
+	_, err := s.cfg.ApplyHostRelayWelcomeUpdate(hostID, config.HostRelayWelcomeUpdate{
 		LANNoiseURLs:          w.LAN,
 		RelayURLs:             w.RelayURLs(),
 		VPNNoiseURLs:          w.VPN,
 		PhoneID:               w.PhoneID,
-		RelaySPKIPins:         relayPins,
-		RelayStaticPublicKeys: relayStaticKeys,
+		RelaySPKIPins:         mergedPins,
+		RelayStaticPublicKeys: mergedKeys,
+		RebindWorkspaceProof:  rebindProof,
+		WorkspaceKey:          s.workspaceKey,
 	})
 	if err != nil {
 		if isSupersededByLiveLocked() {
@@ -844,11 +892,6 @@ func (s *AppStore) mergeRelayWelcomeWithSeq(
 	}
 	if installSeq > s.lastWelcomeInstallSeq {
 		s.lastWelcomeInstallSeq = installSeq
-	}
-	if updated && strings.TrimSpace(w.PhoneID) != "" && strings.TrimSpace(w.PhoneID) != prof.PhoneID && s.outboxSessionLocked().Verified {
-		if refreshed, exists := s.cfg.Host(hostID); exists {
-			_ = s.cfg.RememberWorkspace(refreshed, s.workspaceKey)
-		}
 	}
 	s.mu.Unlock()
 	s.welcomePersistMu.Unlock()

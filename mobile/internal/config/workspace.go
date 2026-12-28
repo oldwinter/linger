@@ -59,16 +59,65 @@ func (key CredentialBinding) proof(h HostProfile) []byte {
 
 func (s *Store) CanResumeWorkspace(h HostProfile, key CredentialBinding) bool {
 	want := key.proof(h)
+	if len(want) == 0 {
+		return false
+	}
+	s.mu.RLock()
+	var embedded []byte
+	if proof := s.workspaceProofs[h.ID]; len(proof) > 0 {
+		embedded = append([]byte(nil), proof...)
+	}
+	s.mu.RUnlock()
+	if len(embedded) > 0 {
+		return hmac.Equal(want, embedded)
+	}
 	var saved []byte
-	return len(want) > 0 && s.prefs.Get(workspaceProofKey(h.ID), &saved) && hmac.Equal(want, saved)
+	return s.prefs.Get(workspaceProofKey(h.ID), &saved) && hmac.Equal(want, saved)
 }
 
 func (s *Store) RememberWorkspace(h HostProfile, key CredentialBinding) error {
-	return s.prefs.Set(workspaceProofKey(h.ID), key.proof(h))
+	proof := key.proof(h)
+	s.mu.Lock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == h.ID {
+			nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
+			if len(proof) > 0 {
+				nextProofs[h.ID] = append([]byte(nil), proof...)
+			} else {
+				delete(nextProofs, h.ID)
+			}
+			err := s.persistHostsLocked(s.hosts, nextProofs)
+			if err == nil {
+				s.workspaceProofs = nextProofs
+			}
+			s.mu.Unlock()
+			if err != nil {
+				return err
+			}
+			_ = s.prefs.Delete(workspaceProofKey(h.ID))
+			return nil
+		}
+	}
+	s.mu.Unlock()
+	return s.prefs.Set(workspaceProofKey(h.ID), proof)
 }
 
 func (s *Store) ForgetWorkspaceProof(id string) error {
-	return s.prefs.Delete(workspaceProofKey(id))
+	if err := s.prefs.Delete(workspaceProofKey(id)); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.workspaceProofs[id]) == 0 {
+		return nil
+	}
+	nextProofs := cloneWorkspaceProofs(s.workspaceProofs)
+	delete(nextProofs, id)
+	if err := s.persistHostsLocked(s.hosts, nextProofs); err != nil {
+		return err
+	}
+	s.workspaceProofs = nextProofs
+	return nil
 }
 
 // SavePairing brackets preference and secure-storage writes with a durable

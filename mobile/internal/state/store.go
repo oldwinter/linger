@@ -1531,8 +1531,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		OnRTTUpdated: func(rtt time.Duration) {
 			s.handleRTTUpdated(myGen, rtt)
 		},
-		OnRelayWelcomeSeq: func(w relaytransport.WelcomePayload, installSeq uint64) {
-			_ = s.mergeRelayWelcomeWithSeq(hostID, myGen, profile.AddedAt, installSeq, clientPtr.Load(), w)
+		OnRelayWelcomeSeq: func(w relaytransport.WelcomePayload, installSeq uint64, sec relaytransport.WelcomeSecuritySnapshot) {
+			_ = s.mergeRelayWelcomeWithSecurity(hostID, myGen, profile.AddedAt, installSeq, clientPtr.Load(), w, sec)
 		},
 		OnRelayRevoked: func(err error) {
 			s.handleRelayRevokedForPairing(hostID, myGen, profile.HostPublicKey, profile.AddedAt, err)

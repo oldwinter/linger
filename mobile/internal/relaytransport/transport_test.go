@@ -1385,10 +1385,9 @@ func TestTransportOnWelcomeSeqSuppressesSupersededWelcomeFromNestedTryLANUpgrade
 				}
 			}
 		},
-		OnWelcomeSeq: func(w WelcomePayload, seq uint64) {
-			_, keys, _ := ExtractRelaySecurityBatch(AdvertisedRelays(w.Relays, w.Relay))
+		OnWelcomeSeq: func(w WelcomePayload, seq uint64, sec WelcomeSecuritySnapshot) {
 			mu.Lock()
-			seen = append(seen, seenWelcome{seq: seq, key: keys[targetRelay]})
+			seen = append(seen, seenWelcome{seq: seq, key: sec.StaticPublicKeys[targetRelay]})
 			mu.Unlock()
 		},
 	})

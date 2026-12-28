@@ -248,7 +248,7 @@ type ClientConfig struct {
 	OnRouteEvent          func(relaytransport.RouteEvent)
 	OnRTTUpdated          func(time.Duration)
 	OnRelayWelcome        func(relaytransport.WelcomePayload)
-	OnRelayWelcomeSeq     func(relaytransport.WelcomePayload, uint64)
+	OnRelayWelcomeSeq     func(relaytransport.WelcomePayload, uint64, relaytransport.WelcomeSecuritySnapshot)
 	OnRelayApproved       func()
 	OnRelayRevoked        func(error)
 }
@@ -288,7 +288,7 @@ type Client struct {
 	onRouteEvent             func(relaytransport.RouteEvent)
 	onRTTUpdated             func(time.Duration)
 	onRelayWelcome           func(relaytransport.WelcomePayload)
-	onRelayWelcomeSeq        func(relaytransport.WelcomePayload, uint64)
+	onRelayWelcomeSeq        func(relaytransport.WelcomePayload, uint64, relaytransport.WelcomeSecuritySnapshot)
 	lastRTT                  time.Duration
 	lastRouteEvent           *relaytransport.RouteEvent
 	upgradeCount             int

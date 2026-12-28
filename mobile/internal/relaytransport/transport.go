@@ -85,6 +85,14 @@ type CandidateEndpoint struct {
 	URL  string
 }
 
+// WelcomeSecuritySnapshot carries the cumulative validated per-relay TLS SPKI
+// pins and Noise Ed25519 static public keys accumulated across Welcome payloads
+// on a Transport up through the winning session installSeq.
+type WelcomeSecuritySnapshot struct {
+	SPKIPins         map[string][]string
+	StaticPublicKeys map[string]string
+}
+
 // TransportConfig configures a reconnecting Noise_XK Transport across direct
 // LAN/Tailscale/virtual LAN gateway sockets and apps/relay / Companion Cloud
 // Relay nodes.
@@ -114,7 +122,7 @@ type TransportConfig struct {
 	OnPendingRouteEvent   func(installSeq uint64, tier, endpoint string)
 	OnRTTUpdated          func(time.Duration)
 	OnWelcome             func(WelcomePayload)
-	OnWelcomeSeq          func(WelcomePayload, uint64)
+	OnWelcomeSeq          func(WelcomePayload, uint64, WelcomeSecuritySnapshot)
 	OnApproved            func()
 	OnRevoked             func(error)
 	// RouteSeqClock is an optional shared monotonic sequence clock injected by
@@ -139,7 +147,7 @@ type Transport struct {
 	onPendingRouteEvent func(installSeq uint64, tier, endpoint string)
 	onRTTUpdated        func(time.Duration)
 	onWelcome           func(WelcomePayload)
-	onWelcomeSeq        func(WelcomePayload, uint64)
+	onWelcomeSeq        func(WelcomePayload, uint64, WelcomeSecuritySnapshot)
 	onApproved          func()
 	onRevoked           func(error)
 	closeCtx            context.Context
@@ -155,6 +163,8 @@ type Transport struct {
 	manualRelayURL          string
 	relaySPKIPins           map[string][]string
 	relayStaticPublicKeys   map[string]string
+	welcomeSPKIPins         map[string][]string
+	welcomeStaticKeys       map[string]string
 	preferredRoute          string
 	session                 *Session
 	lastInstalledSessionSeq uint64
@@ -432,8 +442,13 @@ func (t *Transport) SetRelaySPKIPins(endpointURL string, pins []string) error {
 	}
 	if len(pins) == 0 {
 		delete(t.relaySPKIPins, key)
+		delete(t.welcomeSPKIPins, key)
 	} else {
-		t.relaySPKIPins[key] = append([]string(nil), pins...)
+		copied := append([]string(nil), pins...)
+		t.relaySPKIPins[key] = copied
+		if _, exists := t.welcomeSPKIPins[key]; exists {
+			t.welcomeSPKIPins[key] = append([]string(nil), copied...)
+		}
 	}
 	t.routeSeq = t.routeSeqClock.Add(1)
 	t.mu.Unlock()
@@ -483,8 +498,12 @@ func (t *Transport) SetRelayStaticPublicKey(endpointURL, staticPublicKey string)
 	}
 	if canonical == "" {
 		delete(t.relayStaticPublicKeys, key)
+		delete(t.welcomeStaticKeys, key)
 	} else {
 		t.relayStaticPublicKeys[key] = canonical
+		if _, exists := t.welcomeStaticKeys[key]; exists {
+			t.welcomeStaticKeys[key] = canonical
+		}
 	}
 	t.routeSeq = t.routeSeqClock.Add(1)
 	t.mu.Unlock()
@@ -1192,24 +1211,25 @@ func (t *Transport) ClaimPendingRouteEvent(installSeq uint64, tier, endpoint str
 }
 
 type sessionInstallCallbacks struct {
-	transport      *Transport
-	suppressRoute  bool
-	routeCb        func(tier, endpoint string)
-	routeSeqCb     func(tier, endpoint string, installSeq uint64)
-	tier           string
-	endpoint       string
-	installSeq     uint64
-	eventCb        func(RouteEvent)
-	eventSeqCb     func(ev RouteEvent, installSeq uint64)
-	pendingEventCb func(installSeq uint64, tier, endpoint string)
-	shouldEmitEv   bool
-	ev             RouteEvent
-	welcomeCb      func(WelcomePayload)
-	welcomeSeqCb   func(WelcomePayload, uint64)
-	welcome        WelcomePayload
-	closeCandidate *Session
-	revokedCb      func(error)
-	revokedErr     error
+	transport       *Transport
+	suppressRoute   bool
+	routeCb         func(tier, endpoint string)
+	routeSeqCb      func(tier, endpoint string, installSeq uint64)
+	tier            string
+	endpoint        string
+	installSeq      uint64
+	eventCb         func(RouteEvent)
+	eventSeqCb      func(ev RouteEvent, installSeq uint64)
+	pendingEventCb  func(installSeq uint64, tier, endpoint string)
+	shouldEmitEv    bool
+	ev              RouteEvent
+	welcomeCb       func(WelcomePayload)
+	welcomeSeqCb    func(WelcomePayload, uint64, WelcomeSecuritySnapshot)
+	welcome         WelcomePayload
+	welcomeSecurity WelcomeSecuritySnapshot
+	closeCandidate  *Session
+	revokedCb       func(error)
+	revokedErr      error
 }
 
 func (c *sessionInstallCallbacks) emit() {
@@ -1275,7 +1295,7 @@ func (c *sessionInstallCallbacks) emit() {
 		}
 		if isCurrent {
 			if c.welcomeSeqCb != nil {
-				c.welcomeSeqCb(c.welcome, c.installSeq)
+				c.welcomeSeqCb(c.welcome, c.installSeq, c.welcomeSecurity)
 			} else if c.welcomeCb != nil {
 				c.welcomeCb(c.welcome)
 			}
@@ -1422,18 +1442,27 @@ func (t *Transport) installSessionForCtxWithFailedTier(
 		if t.relaySPKIPins == nil {
 			t.relaySPKIPins = map[string][]string{}
 		}
+		if t.welcomeSPKIPins == nil {
+			t.welcomeSPKIPins = map[string][]string{}
+		}
 		for key, pins := range welcomePins {
 			t.relaySPKIPins[key] = append([]string(nil), pins...)
+			t.welcomeSPKIPins[key] = append([]string(nil), pins...)
 		}
 	}
 	if len(welcomeStaticKeys) > 0 {
 		if t.relayStaticPublicKeys == nil {
 			t.relayStaticPublicKeys = map[string]string{}
 		}
+		if t.welcomeStaticKeys == nil {
+			t.welcomeStaticKeys = map[string]string{}
+		}
 		for key, staticKey := range welcomeStaticKeys {
 			t.relayStaticPublicKeys[key] = staticKey
+			t.welcomeStaticKeys[key] = staticKey
 		}
 	}
+	welcomeSecurity := t.cloneWelcomeSecuritySnapshotLocked()
 
 	strictFailedHigherTier := ""
 	if hadHigherTierFailure && isStrictlyHigherPriorityTier(failedHigherTier, tier) {
@@ -1543,23 +1572,41 @@ func (t *Transport) installSessionForCtxWithFailedTier(
 		go func() { _ = old.Close() }()
 	}
 	cbs := &sessionInstallCallbacks{
-		transport:      t,
-		suppressRoute:  suppressRouteCallbacks,
-		routeCb:        routeCb,
-		routeSeqCb:     routeSeqCb,
-		tier:           tier,
-		endpoint:       endpoint,
-		installSeq:     installSeq,
-		eventCb:        eventCb,
-		eventSeqCb:     eventSeqCb,
-		pendingEventCb: pendingEventCb,
-		shouldEmitEv:   cbsShouldEmitEv,
-		ev:             cbsEv,
-		welcomeCb:      welcomeCb,
-		welcomeSeqCb:   welcomeSeqCb,
-		welcome:        welcome,
+		transport:       t,
+		suppressRoute:   suppressRouteCallbacks,
+		routeCb:         routeCb,
+		routeSeqCb:      routeSeqCb,
+		tier:            tier,
+		endpoint:        endpoint,
+		installSeq:      installSeq,
+		eventCb:         eventCb,
+		eventSeqCb:      eventSeqCb,
+		pendingEventCb:  pendingEventCb,
+		shouldEmitEv:    cbsShouldEmitEv,
+		ev:              cbsEv,
+		welcomeCb:       welcomeCb,
+		welcomeSeqCb:    welcomeSeqCb,
+		welcome:         welcome,
+		welcomeSecurity: welcomeSecurity,
 	}
 	return true, emittedEv, installSeq, cbs, nil
+}
+
+func (t *Transport) cloneWelcomeSecuritySnapshotLocked() WelcomeSecuritySnapshot {
+	var snap WelcomeSecuritySnapshot
+	if len(t.welcomeSPKIPins) > 0 {
+		snap.SPKIPins = make(map[string][]string, len(t.welcomeSPKIPins))
+		for k, pins := range t.welcomeSPKIPins {
+			snap.SPKIPins[k] = append([]string(nil), pins...)
+		}
+	}
+	if len(t.welcomeStaticKeys) > 0 {
+		snap.StaticPublicKeys = make(map[string]string, len(t.welcomeStaticKeys))
+		for k, sk := range t.welcomeStaticKeys {
+			snap.StaticPublicKeys[k] = sk
+		}
+	}
+	return snap
 }
 
 // RoundTrip executes req over the active Noise_XK session, reconnecting once
@@ -1618,6 +1665,8 @@ func (t *Transport) Close() error {
 	t.activeTier = ""
 	t.activeEndpoint = ""
 	t.pendingUndeliveredEvent = nil
+	t.welcomeSPKIPins = nil
+	t.welcomeStaticKeys = nil
 	t.lastRTT = 0
 	if sess == nil {
 		t.routeSeq = t.routeSeqClock.Add(1)

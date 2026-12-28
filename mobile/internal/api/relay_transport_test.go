@@ -4518,13 +4518,12 @@ func TestClientOnRelayWelcomeSeqRejectsSupersededWelcomeFromNestedTryLANUpgrade(
 				}
 			}
 		},
-		OnRelayWelcomeSeq: func(w relaytransport.WelcomePayload, seq uint64) {
+		OnRelayWelcomeSeq: func(w relaytransport.WelcomePayload, seq uint64, sec relaytransport.WelcomeSecuritySnapshot) {
 			if seq == 0 {
 				t.Errorf("expected non-zero installSeq in OnRelayWelcomeSeq")
 			}
-			_, keys, _ := relaytransport.ExtractRelaySecurityBatch(relaytransport.AdvertisedRelays(w.Relays, w.Relay))
 			mu.Lock()
-			seenKeys = append(seenKeys, keys[targetRelay])
+			seenKeys = append(seenKeys, sec.StaticPublicKeys[targetRelay])
 			mu.Unlock()
 		},
 	})
