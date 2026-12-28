@@ -250,8 +250,9 @@ func newDirectLoopbackStopClient(timeout time.Duration) *http.Client {
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		transport = base.Clone()
 		transport.Proxy = nil
+		transport.DisableKeepAlives = true
 	} else {
-		transport = &http.Transport{Proxy: nil}
+		transport = &http.Transport{Proxy: nil, DisableKeepAlives: true}
 	}
 	return &http.Client{
 		Timeout:   timeout,
@@ -373,6 +374,7 @@ func stopAll(
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
 		httpClient = newDirectLoopbackStopClient(sidecarHTTPStopTimeout)
+		defer httpClient.CloseIdleConnections()
 	}
 
 	var stateDir string

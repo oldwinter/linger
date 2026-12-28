@@ -1671,6 +1671,15 @@ func (c *OMLXTelemetryClient) ResetStallDetector() {
 	}
 }
 
+// CloseIdleConnections closes any idle keep-alive connections held by an HTTP
+// transport cloned for this telemetry client.
+func (c *OMLXTelemetryClient) CloseIdleConnections() {
+	if c == nil {
+		return
+	}
+	closeOwnedHTTPTransport(c.client)
+}
+
 func (c *OMLXTelemetryClient) getLoopback(ctx context.Context, rawURL string) ([]byte, int, error) {
 	if validatedLoopbackURL(rawURL) == "" {
 		return nil, 0, errors.New("refusing non-loopback omlx telemetry request")
@@ -2787,4 +2796,26 @@ func wrapDirectLoopbackHTTPClient(base *http.Client, timeout time.Duration) *htt
 		return http.ErrUseLastResponse
 	}
 	return &cloned
+}
+
+// wrapOneShotDirectLoopbackHTTPClient wraps base for a single bounded loopback
+// call without pooling keep-alive connections across discarded transports.
+func wrapOneShotDirectLoopbackHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
+	client := wrapDirectLoopbackHTTPClient(base, timeout)
+	if tr, ok := client.Transport.(*http.Transport); ok && tr != nil {
+		tr.DisableKeepAlives = true
+	}
+	return client
+}
+
+// closeOwnedHTTPTransport closes idle connections on a concrete *http.Transport
+// allocated or cloned by a loopback wrapper without touching caller-supplied
+// custom RoundTripper implementations.
+func closeOwnedHTTPTransport(client *http.Client) {
+	if client == nil {
+		return
+	}
+	if tr, ok := client.Transport.(*http.Transport); ok && tr != nil {
+		tr.CloseIdleConnections()
+	}
 }

@@ -1428,11 +1428,25 @@ func TestStageDriftedEnginesBackgroundDuplicateCallDoesNotConsumeOneShotShouldYi
 	}
 	lib, fake := newDriftedPrefetchTestLibrary(t, modelID, piModel, slowScript)
 
+	dupsDone := make(chan struct{})
+	closeDupsDone := sync.OnceFunc(func() { close(dupsDone) })
+	t.Cleanup(closeDupsDone)
+
 	var oneShot atomic.Bool
 	var primaryConsumed atomic.Bool
 	var dupInvocations atomic.Int32
 
 	primaryShouldYield := func() bool {
+		// Wait until all concurrent duplicate callers have returned before
+		// allowing the primary's periodic yield watcher to consume oneShot and
+		// clear prefetchActive; otherwise scheduling lag (such as on Windows CI)
+		// can let a straggling duplicate miss deduplication and launch a new
+		// 30s primary pass.
+		select {
+		case <-dupsDone:
+		default:
+			return false
+		}
 		if oneShot.CompareAndSwap(true, false) {
 			primaryConsumed.Store(true)
 			return true
@@ -1466,6 +1480,7 @@ func TestStageDriftedEnginesBackgroundDuplicateCallDoesNotConsumeOneShotShouldYi
 		}()
 	}
 	dupWG.Wait()
+	closeDupsDone()
 
 	if got := dupInvocations.Load(); got != 0 {
 		t.Fatalf("duplicate callers invoked shouldYield %d times, want 0", got)
