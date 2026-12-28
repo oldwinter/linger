@@ -45,8 +45,10 @@ func waitForWindowsRetryWorkerIdle(t *testing.T) {
 // concurrent child ParentPin arriving mid-transition is strictly blocked/
 // deferred (both for a normal release and for a cross-process peer handoff).
 func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
+	const syncTimeout = 5 * time.Second
+
 	t.Run("normal_release_mid_transition_defers_child_then_wakes", func(t *testing.T) {
-		useIsolatedWindowsJournalDir(t)
+		journalDir := useIsolatedWindowsJournalDir(t)
 		resetPendingJournalOpsForTest(t)
 
 		origSchedule := windowsPendingRetrySchedule
@@ -68,16 +70,31 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sealReadOnlyPathLease(ancDir): %v", err)
 		}
+		// Ensure startup recovery is cleanly latched BEFORE pausing parent release
+		// so child acquire never blocks waiting on the paused parent keySlot.
+		if err := RecoverStaleWindowsACLLeases(); err != nil {
+			t.Fatalf("RecoverStaleWindowsACLLeases(pre-pause): %v", err)
+		}
+		if !isWindowsACLRecoveryLatched(journalDir) {
+			t.Fatal("expected startup recovery latched before pausing parent release")
+		}
 
 		entered := make(chan struct{})
 		proceed := make(chan struct{})
+		var unblockOnce sync.Once
+		unblock := func() { unblockOnce.Do(func() { close(proceed) }) }
+		t.Cleanup(unblock)
+
 		var pausedOnce sync.Once
 		origRestore := restoreWindowsDACLHandleFn
 		restoreWindowsDACLHandleFn = func(handle windows.Handle, cleanPath, origSDDL string, wasProtected bool) error {
 			if matchesWindowsTestPath(cleanPath, ancDir) {
 				pausedOnce.Do(func() {
 					close(entered)
-					<-proceed
+					select {
+					case <-proceed:
+					case <-time.After(syncTimeout):
+					}
 				})
 			}
 			return origRestore(handle, cleanPath, origSDDL, wasProtected)
@@ -89,7 +106,11 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 			releaseErrCh <- releaseWindowsSealLease(ancLease)
 		}()
 
-		<-entered
+		select {
+		case <-entered:
+		case <-time.After(syncTimeout):
+			t.Fatal("timed out waiting for ancestor release to enter paused restore hook")
+		}
 
 		// While ancDir release is paused outside windowsSealMu, blocksDescendants
 		// MUST still report true via reconcilingReadOnly!
@@ -98,16 +119,14 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 		stillBlocking := ancState != nil && ancState.reconcilingReadOnly && ancState.blocksDescendants()
 		windowsSealMu.Unlock()
 		if !stillBlocking {
-			close(proceed)
-			<-releaseErrCh
+			unblock()
 			t.Fatal("ancestor stopped blocking descendants during unlocked ReadOnly release transition")
 		}
 
 		// Concurrent child ParentPin arriving mid-transition MUST be strictly deferred!
 		childLease, _, err := sealParentPinPathLease(childDir)
 		if err != nil {
-			close(proceed)
-			<-releaseErrCh
+			unblock()
 			t.Fatalf("sealParentPinPathLease(childDir): %v", err)
 		}
 		defer func() { _ = releaseWindowsSealLease(childLease) }()
@@ -117,20 +136,23 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 		childDeferred := childState != nil && childState.deferredByAncestor && childState.appliedMode == windowsSealModeReadOnly
 		windowsSealMu.Unlock()
 		if !childDeferred {
-			close(proceed)
-			<-releaseErrCh
+			unblock()
 			t.Fatal("child ParentPin bypassed ancestor blocking during mid-transition window")
 		}
 		if writeErr := os.WriteFile(sibling, []byte("blocked"), 0o600); writeErr == nil {
-			close(proceed)
-			<-releaseErrCh
+			unblock()
 			t.Fatal("child sibling became writable while ancestor release was still mid-transition")
 		}
 
 		// Allow ancestor release to complete -> child wakes cleanly to ParentPin.
-		close(proceed)
-		if err := <-releaseErrCh; err != nil {
-			t.Fatalf("releaseWindowsSealLease(ancDir): %v", err)
+		unblock()
+		select {
+		case err := <-releaseErrCh:
+			if err != nil {
+				t.Fatalf("releaseWindowsSealLease(ancDir): %v", err)
+			}
+		case <-time.After(syncTimeout):
+			t.Fatal("timed out waiting for ancestor release to finish")
 		}
 		if err := os.WriteFile(sibling, []byte("woken"), 0o600); err != nil {
 			t.Fatalf("child sibling stayed blocked after ancestor finished releasing: %v", err)
@@ -200,15 +222,30 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 			t.Fatalf("seed peer-p11: %v", err)
 		}
 
+		// Ensure startup recovery is latched cleanly BEFORE pausing parent release.
+		if err := RecoverStaleWindowsACLLeases(); err != nil {
+			t.Fatalf("RecoverStaleWindowsACLLeases(pre-pause peer): %v", err)
+		}
+		if !isWindowsACLRecoveryLatched(journalDir) {
+			t.Fatal("expected startup recovery latched before pausing peer handoff release")
+		}
+
 		entered := make(chan struct{})
 		proceed := make(chan struct{})
+		var unblockOnce sync.Once
+		unblock := func() { unblockOnce.Do(func() { close(proceed) }) }
+		t.Cleanup(unblock)
+
 		var pausedOnce sync.Once
 		origWrite := windowsACLJournalWriteFn
 		windowsACLJournalWriteFn = func(path string, data []byte, overwrite bool) error {
 			if strings.HasSuffix(strings.ToLower(path), strings.ToLower(ancEntryID+".json")) {
 				pausedOnce.Do(func() {
 					close(entered)
-					<-proceed
+					select {
+					case <-proceed:
+					case <-time.After(syncTimeout):
+					}
 				})
 			}
 			return os.WriteFile(path, data, 0o600)
@@ -220,19 +257,27 @@ func TestWindowsParentPinMidTransitionAncestorReleaseBlocksChild(t *testing.T) {
 			releaseErrCh <- releaseWindowsSealLease(ancLease)
 		}()
 
-		<-entered
+		select {
+		case <-entered:
+		case <-time.After(syncTimeout):
+			t.Fatal("timed out waiting for peer-handoff release to enter paused write hook")
+		}
 
 		childLease, _, err := sealParentPinPathLease(childDir)
 		if err != nil {
-			close(proceed)
-			<-releaseErrCh
+			unblock()
 			t.Fatalf("sealParentPinPathLease(childDir): %v", err)
 		}
 		defer func() { _ = releaseWindowsSealLease(childLease) }()
 
-		close(proceed)
-		if err := <-releaseErrCh; err != nil {
-			t.Fatalf("releaseWindowsSealLease(ancDir with peer): %v", err)
+		unblock()
+		select {
+		case err := <-releaseErrCh:
+			if err != nil {
+				t.Fatalf("releaseWindowsSealLease(ancDir with peer): %v", err)
+			}
+		case <-time.After(syncTimeout):
+			t.Fatal("timed out waiting for peer-handoff ancestor release to finish")
 		}
 
 		// Seamless handoff: reconcilingReadOnly -> awaitingPeerAncestor, child still blocked!
@@ -362,21 +407,63 @@ func TestWindowsJournalMutexOpenErrorPropagationAndFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("global_no_privilege_falls_back_to_local", func(t *testing.T) {
-		for _, openErr := range []error{windows.ERROR_FILE_NOT_FOUND, windows.ERROR_ACCESS_DENIED} {
-			createWindowsMutexFn = func(_ *windows.SecurityAttributes, _ bool, name *uint16) (windows.Handle, error) {
-				if strings.HasPrefix(windows.UTF16PtrToString(name), `Global\`) {
-					return 0, windows.ERROR_ACCESS_DENIED
-				}
+	t.Run("global_open_file_not_found_retries_global_without_local_fallback", func(t *testing.T) {
+		// Transient race: peer closed Global\ between CreateMutex and OpenMutex;
+		// retry on the SAME Global\ name succeeds without ever touching Local\.
+		localCalled := false
+		globalCreateAttempts := 0
+		createWindowsMutexFn = func(_ *windows.SecurityAttributes, _ bool, name *uint16) (windows.Handle, error) {
+			n := windows.UTF16PtrToString(name)
+			if strings.HasPrefix(n, `Local\`) {
+				localCalled = true
 				return fakeLocal, nil
 			}
-			openWindowsMutexFn = func(_ uint32, _ bool, _ *uint16) (windows.Handle, error) {
-				return 0, openErr
+			globalCreateAttempts++
+			if globalCreateAttempts == 1 {
+				return 0, windows.ERROR_ACCESS_DENIED
 			}
-			h, gotName, err := openWindowsACLJournalMutex(nil, "test-fallback")
-			if err != nil || h != fakeLocal || gotName != `Local\test-fallback` {
-				t.Fatalf("openErr=%v: got (%v, %q, %v), want Local fallback", openErr, h, gotName, err)
+			return fakeGlobal, nil
+		}
+		openWindowsMutexFn = func(_ uint32, _ bool, _ *uint16) (windows.Handle, error) {
+			return 0, windows.ERROR_FILE_NOT_FOUND
+		}
+		h, gotName, err := openWindowsACLJournalMutex(nil, "test-retry-global")
+		if err != nil || h != fakeGlobal || gotName != `Global\test-retry-global` || localCalled || globalCreateAttempts != 2 {
+			t.Fatalf("transient race retry got (h=%v name=%q err=%v localCalled=%v attempts=%d)", h, gotName, err, localCalled, globalCreateAttempts)
+		}
+
+		// Exhausting all 3 retries on ERROR_FILE_NOT_FOUND MUST still NOT fall back to Local\.
+		localCalled = false
+		globalCreateAttempts = 0
+		createWindowsMutexFn = func(_ *windows.SecurityAttributes, _ bool, name *uint16) (windows.Handle, error) {
+			if strings.HasPrefix(windows.UTF16PtrToString(name), `Local\`) {
+				localCalled = true
 			}
+			globalCreateAttempts++
+			return 0, windows.ERROR_ACCESS_DENIED
+		}
+		_, _, err = openWindowsACLJournalMutex(nil, "test-exhaust-global")
+		if localCalled || globalCreateAttempts != maxWindowsMutexOpenRetries {
+			t.Fatalf("exhausted ERROR_FILE_NOT_FOUND: localCalled=%v attempts=%d want (false, %d)", localCalled, globalCreateAttempts, maxWindowsMutexOpenRetries)
+		}
+		if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			t.Fatalf("expected wrapped ERROR_FILE_NOT_FOUND + ERROR_ACCESS_DENIED, got %v", err)
+		}
+	})
+
+	t.Run("global_open_access_denied_falls_back_to_local", func(t *testing.T) {
+		createWindowsMutexFn = func(_ *windows.SecurityAttributes, _ bool, name *uint16) (windows.Handle, error) {
+			if strings.HasPrefix(windows.UTF16PtrToString(name), `Global\`) {
+				return 0, windows.ERROR_ACCESS_DENIED
+			}
+			return fakeLocal, nil
+		}
+		openWindowsMutexFn = func(_ uint32, _ bool, _ *uint16) (windows.Handle, error) {
+			return 0, windows.ERROR_ACCESS_DENIED
+		}
+		h, gotName, err := openWindowsACLJournalMutex(nil, "test-fallback")
+		if err != nil || h != fakeLocal || gotName != `Local\test-fallback` {
+			t.Fatalf("got (%v, %q, %v), want Local fallback", h, gotName, err)
 		}
 	})
 
@@ -406,12 +493,12 @@ func TestWindowsJournalMutexOpenErrorPropagationAndFallback(t *testing.T) {
 		}
 		openWindowsMutexFn = func(_ uint32, _ bool, name *uint16) (windows.Handle, error) {
 			if strings.HasPrefix(windows.UTF16PtrToString(name), `Global\`) {
-				return 0, windows.ERROR_FILE_NOT_FOUND
+				return 0, windows.ERROR_ACCESS_DENIED
 			}
 			return 0, windows.ERROR_INVALID_HANDLE
 		}
 		_, _, err := openWindowsACLJournalMutex(nil, "test-both-fail")
-		if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || !errors.Is(err, windows.ERROR_INVALID_HANDLE) {
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) || !errors.Is(err, windows.ERROR_INVALID_HANDLE) {
 			t.Fatalf("expected both Global OpenMutex and Local OpenMutex errors preserved, got %v", err)
 		}
 	})
@@ -727,5 +814,113 @@ func TestWindowsRetryWorkerKeepsNormalRetriesInitialBackoffAndDeterministicDedup
 		if err := RetryPendingUnlocks(); err != nil {
 			t.Fatalf("cleanup RetryPendingUnlocks: %v", err)
 		}
+	})
+
+	t.Run("repeated_failures_escalate_backoff_and_racing_enqueue_never_strands_retry", func(t *testing.T) {
+		useIsolatedWindowsJournalDir(t)
+		resetPendingJournalOpsForTest(t)
+
+		origSchedule := windowsPendingRetrySchedule
+		origWarn := windowsPendingRetryWarnFn
+		origRemove := windowsACLJournalRemoveFn
+		t.Cleanup(func() {
+			windowsPendingRetrySchedule = origSchedule
+			windowsPendingRetryWarnFn = origWarn
+			windowsACLJournalRemoveFn = origRemove
+		})
+
+		windowsPendingRetryWarnFn = func(error) {}
+		root := t.TempDir()
+		f1 := filepath.Join(root, "p24-backoff.txt")
+		if err := os.WriteFile(f1, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		l1, _, err := sealReadOnlyPathLease(f1)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// P2-4: Repeated failures on the SAME already-queued key MUST escalate
+		// backoff (30ms -> 100ms -> 220ms) instead of resetting to 30ms every tick.
+		windowsPendingRetrySchedule = []time.Duration{30 * time.Millisecond, 100 * time.Millisecond, 220 * time.Millisecond}
+		var failUnlink atomic.Bool
+		failUnlink.Store(true)
+		var tsMu sync.Mutex
+		var attemptTimes []time.Time
+		fourAttempts := make(chan struct{})
+		var closedFour sync.Once
+		windowsACLJournalRemoveFn = func(path string) error {
+			if failUnlink.Load() {
+				tsMu.Lock()
+				attemptTimes = append(attemptTimes, time.Now())
+				n := len(attemptTimes)
+				tsMu.Unlock()
+				if n >= 4 {
+					closedFour.Do(func() { close(fourAttempts) })
+				}
+				return errors.New("persistent backoff fault")
+			}
+			return os.Remove(path)
+		}
+		if err := releaseWindowsSealLease(l1); err == nil {
+			t.Fatal("expected initial unlink failure")
+		}
+		select {
+		case <-fourAttempts:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for backoff escalation attempts")
+		}
+		failUnlink.Store(false)
+		waitForWindowsRetryWorkerIdle(t)
+
+		tsMu.Lock()
+		// attemptTimes[0] is synchronous release; [1] is +30ms; [2] is +100ms; [3] is +220ms.
+		d1 := attemptTimes[2].Sub(attemptTimes[1])
+		d2 := attemptTimes[3].Sub(attemptTimes[2])
+		tsMu.Unlock()
+		if d2 < 140*time.Millisecond || d2 <= d1 {
+			t.Fatalf("expected exponential backoff escalation (d2 > d1 and >=140ms), got d1=%v d2=%v", d1, d2)
+		}
+
+		// P2-3: Rapid concurrent enqueues racing with worker exit NEVER strand a retry.
+		origRetryFn := retryPendingUnlocksFn
+		t.Cleanup(func() { retryPendingUnlocksFn = origRetryFn })
+		windowsPendingRetrySchedule = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
+		var processed atomic.Int32
+		const totalItems = 12
+		allDone := make(chan struct{})
+		var closeAll sync.Once
+		retryPendingUnlocksFn = func() error {
+			windowsSealMu.Lock()
+			for k, st := range windowsSealState {
+				if strings.HasPrefix(st.normPath, `c:\p23-race-`) {
+					delete(windowsSealState, k)
+					if processed.Add(1) >= totalItems {
+						closeAll.Do(func() { close(allDone) })
+					}
+				}
+			}
+			windowsSealMu.Unlock()
+			return nil
+		}
+		for i := range totalItems {
+			k := windowsSealKey{fallbackPath: `c:\p23-race-` + string(rune('a'+i))}
+			windowsSealMu.Lock()
+			windowsSealState[k] = &windowsSealedState{
+				appliedMode:    windowsSealModeReadOnly,
+				pendingRestore: true,
+				path:           k.fallbackPath,
+				normPath:       k.fallbackPath,
+			}
+			schedulePendingRestoreRetryLocked()
+			windowsSealMu.Unlock()
+			time.Sleep(12 * time.Millisecond)
+		}
+		select {
+		case <-allDone:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("last pending retry stranded racing worker exit: processed %d/%d", processed.Load(), totalItems)
+		}
+		waitForWindowsRetryWorkerIdle(t)
 	})
 }

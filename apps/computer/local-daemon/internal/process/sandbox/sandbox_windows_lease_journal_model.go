@@ -343,7 +343,9 @@ func (s windowsACLJournalStore) rollbackFailedAcquireLocked(
 
 // recordAliases persists additional deduplicated path aliases (such as hard
 // links or 8.3/long-path variants) onto an existing journal entry inside the
-// per-object lock without exceeding the bounded alias cap or 64 KiB entry limit.
+// per-object lock. It returns errWindowsJournalMissing if the journal entry is
+// absent and errWindowsJournalAliasCapExceeded if the alias count cap or 64 KiB
+// entry budget prevents storing any requested alias.
 func (s windowsACLJournalStore) recordAliases(entryID string, extraAliases ...string) error {
 	if strings.TrimSpace(entryID) == "" || len(extraAliases) == 0 {
 		return nil
@@ -352,22 +354,30 @@ func (s windowsACLJournalStore) recordAliases(entryID string, extraAliases ...st
 	return s.withEntryLock(entryID, func() error {
 		existing, readErr := s.readEntryFile(filename)
 		if errors.Is(readErr, os.ErrNotExist) {
-			return nil
+			return fmt.Errorf("%w: %s: %w", errWindowsJournalMissing, filename, readErr)
 		}
 		if readErr != nil {
 			return readErr
 		}
-		merged := mergeJournalAliases(existing.Aliases, existing.CanonicalPath, extraAliases...)
+		merged, capExceeded := mergeJournalAliasesChecked(existing.Aliases, existing.CanonicalPath, extraAliases...)
 		if len(merged) == len(existing.Aliases) {
+			if capExceeded {
+				return fmt.Errorf("%w: %s (limit %d)", errWindowsJournalAliasCapExceeded, filename, maxWindowsACLJournalAliases)
+			}
 			return nil
 		}
 		existing.Aliases = merged
 		existing.Version = windowsACLJournalSchemaVersion
 		if _, sizeErr := marshalWindowsACLJournalEntry(existing); errors.Is(sizeErr, errWindowsJournalOversize) {
-			// Keep existing journal intact rather than overflowing the 64 KiB cap.
-			return nil
+			return fmt.Errorf("%w: %s: %w", errWindowsJournalAliasCapExceeded, filename, sizeErr)
 		}
-		return s.writeEntryLocked(filename, existing)
+		if writeErr := s.writeEntryLocked(filename, existing); writeErr != nil {
+			return writeErr
+		}
+		if capExceeded {
+			return fmt.Errorf("%w: %s (limit %d)", errWindowsJournalAliasCapExceeded, filename, maxWindowsACLJournalAliases)
+		}
+		return nil
 	})
 }
 

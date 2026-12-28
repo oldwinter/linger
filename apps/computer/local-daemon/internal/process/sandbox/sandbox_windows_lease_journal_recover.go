@@ -3,6 +3,7 @@ package sandbox
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"sort"
 	"strings"
@@ -27,6 +28,13 @@ func (s windowsACLJournalStore) listEntries() ([]windowsACLJournalRecord, []erro
 		if readErr != nil {
 			if errors.Is(readErr, os.ErrNotExist) {
 				continue
+			}
+			if errors.Is(readErr, errWindowsJournalLegacyV1MissingFileID) {
+				slog.Default().Warn(
+					"process.sandbox.windows_journal_legacy_v1_missing_file_id",
+					"file", name,
+					"error", readErr,
+				)
 			}
 			errs = append(errs, readErr)
 			continue
@@ -58,6 +66,7 @@ type windowsACLRecoverySummary struct {
 	SkippedLiveOwner    int
 	SkippedUnknownOwner int
 	SkippedActive       int
+	MigrationRequired   int
 	Failed              int
 }
 
@@ -69,7 +78,16 @@ func recoverWindowsACLJournalEntries(
 	restoreFn func(entry windowsACLJournalEntry) (windowsACLRecoveryOutcome, error),
 ) (windowsACLRecoverySummary, error) {
 	records, listErrs := store.listEntries()
-	summary := windowsACLRecoverySummary{Failed: len(listErrs)}
+	migrationReq := 0
+	for _, listErr := range listErrs {
+		if errors.Is(listErr, errWindowsJournalLegacyV1MissingFileID) {
+			migrationReq++
+		}
+	}
+	summary := windowsACLRecoverySummary{
+		MigrationRequired: migrationReq,
+		Failed:            len(listErrs),
+	}
 	errs := append([]error(nil), listErrs...)
 	if len(records) == 0 {
 		return summary, errors.Join(errs...)

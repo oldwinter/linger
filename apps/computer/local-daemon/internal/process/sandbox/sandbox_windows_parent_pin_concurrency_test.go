@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -421,7 +422,12 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 
 		ancErrCh := make(chan error, 1)
 		go func() {
-			<-childApplying
+			select {
+			case <-childApplying:
+			case <-time.After(5 * time.Second):
+				ancErrCh <- errors.New("timed out waiting for childApplying")
+				return
+			}
 			ancErrCh <- releaseWindowsSealLease(roHomeLease)
 		}()
 
@@ -429,9 +435,15 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 		if pinErr != nil {
 			t.Fatalf("sealParentPinPathLease(interleaved): %v", pinErr)
 		}
-		if ancErr := <-ancErrCh; ancErr != nil {
+		select {
+		case ancErr := <-ancErrCh:
+			if ancErr != nil {
+				_ = releaseWindowsSealLease(pinClaudeLease)
+				t.Fatalf("concurrent ancestor release err = %v", ancErr)
+			}
+		case <-time.After(5 * time.Second):
 			_ = releaseWindowsSealLease(pinClaudeLease)
-			t.Fatalf("concurrent ancestor release err = %v", ancErr)
+			t.Fatal("timed out waiting for concurrent ancestor release")
 		}
 		if reconcileAttempts.Load() < 2 {
 			_ = releaseWindowsSealLease(pinClaudeLease)
@@ -518,7 +530,11 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 	})
 
 	t.Run("failed ancestor initial seal rollback does not strand deferred child ParentPin", func(t *testing.T) {
+		const syncTimeout = 5 * time.Second
 		useIsolatedWindowsJournalDir(t)
+		if err := RecoverStaleWindowsACLLeases(); err != nil {
+			t.Fatalf("RecoverStaleWindowsACLLeases(pre-pause): %v", err)
+		}
 		root := t.TempDir()
 		runtimeHome := filepath.Join(root, "rh-anc-fail")
 		claudeDir := filepath.Join(runtimeHome, ".claude")
@@ -534,13 +550,20 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 
 		ancEnteredApply := make(chan struct{})
 		releaseAncApply := make(chan struct{})
+		var unblockOnce sync.Once
+		unblock := func() { unblockOnce.Do(func() { close(releaseAncApply) }) }
+		t.Cleanup(unblock)
+
 		ancApplyErr := errors.New("simulated ancestor SetSecurityInfo failure")
 		var hooked atomic.Bool
 		origApply := applyWindowsSDDLToHandleFn
 		applyWindowsSDDLToHandleFn = func(handle windows.Handle, sddl string, flag windows.SECURITY_INFORMATION) error {
 			if hooked.CompareAndSwap(false, true) {
 				close(ancEnteredApply)
-				<-releaseAncApply
+				select {
+				case <-releaseAncApply:
+				case <-time.After(syncTimeout):
+				}
 				return ancApplyErr
 			}
 			return origApply(handle, sddl, flag)
@@ -553,25 +576,32 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 			ancErrCh <- err
 		}()
 
-		<-ancEnteredApply
+		select {
+		case <-ancEnteredApply:
+		case <-time.After(syncTimeout):
+			t.Fatal("timed out waiting for ancestor seal to enter apply hook")
+		}
 		// Child acquires ParentPin while ancestor is published as ReadOnly ->
 		// child defers under ancestor!
 		pinLease, _, err := sealParentPinPathLease(claudeDir)
 		if err != nil {
-			close(releaseAncApply)
-			<-ancErrCh
+			unblock()
 			t.Fatalf("sealParentPinPathLease under in-flight ancestor: %v", err)
 		}
 		defer func() { _ = releaseWindowsSealLease(pinLease) }()
 		if err := os.WriteFile(sibling, []byte("blocked-while-deferred"), 0o600); err == nil {
-			close(releaseAncApply)
-			<-ancErrCh
+			unblock()
 			t.Fatal("expected sibling blocked while child ParentPin is deferred under in-flight ancestor")
 		}
 
-		close(releaseAncApply)
-		if err := <-ancErrCh; !errors.Is(err, ancApplyErr) {
-			t.Fatalf("ancestor seal err = %v, want wrapped %v", err, ancApplyErr)
+		unblock()
+		select {
+		case err := <-ancErrCh:
+			if !errors.Is(err, ancApplyErr) {
+				t.Fatalf("ancestor seal err = %v, want wrapped %v", err, ancApplyErr)
+			}
+		case <-time.After(syncTimeout):
+			t.Fatal("timed out waiting for failed ancestor seal rollback")
 		}
 		if err := os.WriteFile(sibling, []byte("unstranded"), 0o600); err != nil {
 			t.Fatalf("child ParentPin remained stranded after failed ancestor rollback: %v", err)

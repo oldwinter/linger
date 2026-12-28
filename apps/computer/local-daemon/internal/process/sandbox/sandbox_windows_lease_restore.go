@@ -13,20 +13,13 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// RetryPendingUnlocks retries DACL restoration for any Windows seals whose
-// final unlock failed transiently or whose blocking ancestor (local or
-// cross-process peer) has since unlocked. It executes Win32 I/O and retry
-// backoffs outside windowsSealMu (serialized per key) shallowest-first and
-// returns any remaining errors.
+// RetryPendingUnlocks retries DACL restoration, peer-watched ancestor
+// reconciliation, and pending journal operations for any Windows seals whose
+// final unlock, downgrade, or journal persistence failed transiently or whose
+// blocking ancestor (local or cross-process peer) has since unlocked. It
+// executes Win32 I/O and retry backoffs outside windowsSealMu (serialized per
+// key) shallowest-first and returns any remaining errors.
 func RetryPendingUnlocks() error {
-	return drainReadyUnlocks()
-}
-
-func releaseDeferredChildren() error {
-	return drainReadyUnlocks()
-}
-
-func drainReadyUnlocks() error {
 	var errs []error
 	if peerErr := reconcilePeerWatchedAncestors(); peerErr != nil {
 		errs = append(errs, peerErr)
@@ -34,17 +27,35 @@ func drainReadyUnlocks() error {
 	if opErr := drainPendingJournalOps(); opErr != nil {
 		errs = append(errs, opErr)
 	}
+	if unlockErr := drainReadyUnlocks(nil); unlockErr != nil {
+		errs = append(errs, unlockErr)
+	}
+	return errors.Join(errs...)
+}
 
+// releaseDeferredChildren synchronously wakes only deferred descendant keys
+// strictly distinct from excludeKey after excludeKey clears its ancestor
+// blocking state. It NEVER re-enters excludeKey or synchronously drains
+// pending journal ops, routing failing keys strictly to the async retry worker.
+func releaseDeferredChildren(excludeKey windowsSealKey) error {
+	return drainReadyUnlocks(&excludeKey)
+}
+
+func drainReadyUnlocks(excludeKey *windowsSealKey) error {
+	var errs []error
 	type readyEntry struct {
 		key      windowsSealKey
 		path     string
 		normPath string
 		depth    int
 	}
-	// Track keys that failed during this pass so a persistently failing DACL
-	// or journal entry is NEVER retried synchronously in a loop; it stays
-	// pendingRestore=true for the bounded async retry worker.
+	// Track keys excluded by caller or failed during this pass so a failing
+	// key is NEVER re-entered synchronously; it stays queued for the bounded
+	// asynchronous retry worker.
 	failedKeys := make(map[windowsSealKey]struct{})
+	if excludeKey != nil {
+		failedKeys[*excludeKey] = struct{}{}
+	}
 	for {
 		windowsSealMu.Lock()
 		var ready []readyEntry
@@ -194,7 +205,7 @@ func releaseWindowsSealKey(key windowsSealKey, targetPath string, mode windowsSe
 		journalDir, journalEntryID, journalOwner,
 	)
 	if unblocked {
-		if childErr := releaseDeferredChildren(); childErr != nil {
+		if childErr := releaseDeferredChildren(key); childErr != nil {
 			return errors.Join(trErr, childErr)
 		}
 	}
@@ -331,9 +342,9 @@ func finishTransitionWithSlot(
 		)
 		if uErr == nil && effMode == windowsSealModeReadOnly {
 			// A cross-process peer still holds ReadOnly while we retain a local
-			// ParentPin: keep awaitingPeerAncestor independent of local refs so
-			// ancestor blocking stays enforced and deferred children wake once
-			// the peer clears.
+			// ParentPin: keep awaitingPeerAncestor independent of local refs or
+			// deferred children so ancestor blocking stays enforced and both
+			// this directory and any later children wake once the peer clears.
 			appliedModeOverride = windowsSealModeReadOnly
 			markPeerAncestorWatch = true
 			outcome = windowsTransitionOutcome{
@@ -341,13 +352,9 @@ func finishTransitionWithSlot(
 				triggerDeferred: false,
 				err:             nil,
 			}
-		} else if errors.Is(uErr, errWindowsJournalMissing) {
-			outcome = windowsTransitionOutcome{
-				action:          windowsTransitionKeepApplied,
-				triggerDeferred: false,
-				err:             uErr,
-			}
-		} else if uErr != nil && (outcome.err == nil || errors.Is(uErr, errWindowsJournalWriteFailed)) {
+		} else if uErr != nil && (outcome.err == nil || errors.Is(uErr, errWindowsJournalWriteFailed) || errors.Is(uErr, errWindowsJournalMissing)) {
+			// Retain ancestor blocking and async retry on any downgrade/journal
+			// error (including missing journal) until disk/journal converges.
 			outcome = windowsTransitionOutcome{
 				action:          windowsTransitionScheduleRetry,
 				triggerDeferred: false,
@@ -372,17 +379,26 @@ func finishTransitionWithSlot(
 		state.reconcilingReadOnly = false
 		switch outcome.action {
 		case windowsTransitionDeleteEntry:
-			state.closePinHandle()
-			if keepPeerAncestorWatch && hasLocalDeferredDescendantLocked(key, state) {
+			if keepPeerAncestorWatch && (state.refCount > 0 || hasLocalDeferredDescendantLocked(key, state)) {
+				if state.parentPinRefs == 0 {
+					state.closePinHandle()
+				}
+				newlyQueued := !state.awaitingPeerAncestor
 				state.awaitingPeerAncestor = true
 				state.appliedMode = windowsSealModeReadOnly
 				state.pendingRestore = true
 				state.deferredByAncestor = false
-				schedulePendingRestoreRetryLocked()
+				if newlyQueued {
+					schedulePendingRestoreRetryLocked()
+				} else {
+					ensurePendingRestoreRetryRunningLocked()
+				}
 			} else {
+				state.closePinHandle()
 				deleteWindowsSealEntryLocked(key, state)
 			}
 		case windowsTransitionMarkApplied:
+			newlyWatched := markPeerAncestorWatch && !state.awaitingPeerAncestor
 			state.appliedMode = appliedModeOverride
 			if desired != windowsSealModeNone {
 				state.journalOwner = state.journalOwner.withMode(desired)
@@ -391,16 +407,28 @@ func finishTransitionWithSlot(
 			state.pendingRestore = false
 			state.deferredByAncestor = false
 			if markPeerAncestorWatch {
-				schedulePendingRestoreRetryLocked()
+				if newlyWatched {
+					schedulePendingRestoreRetryLocked()
+				} else {
+					ensurePendingRestoreRetryRunningLocked()
+				}
 			}
 		case windowsTransitionKeepApplied:
 			state.pendingRestore = false
 			state.deferredByAncestor = false
+			if hasPendingRetryWorkLocked() {
+				ensurePendingRestoreRetryRunningLocked()
+			}
 		case windowsTransitionScheduleRetry:
+			newlyQueued := !state.pendingRestore
 			state.pendingRestore = true
 			state.deferredByAncestor = false
 			state.path = restorePath
-			schedulePendingRestoreRetryLocked()
+			if newlyQueued {
+				schedulePendingRestoreRetryLocked()
+			} else {
+				ensurePendingRestoreRetryRunningLocked()
+			}
 		}
 	}
 	windowsSealMu.Unlock()
@@ -552,7 +580,7 @@ func handleStaleAliasUnlock(key windowsSealKey, normPath string, isMismatch bool
 			journalDir, journalEntryID, journalOwner,
 		)
 		if unblocked {
-			if childErr := releaseDeferredChildren(); childErr != nil {
+			if childErr := releaseDeferredChildren(key); childErr != nil {
 				trErr = errors.Join(trErr, childErr)
 			}
 		}
@@ -594,7 +622,7 @@ func handleStaleAliasUnlock(key windowsSealKey, normPath string, isMismatch bool
 
 	var childErr error
 	if wasReadOnlyDir {
-		childErr = releaseDeferredChildren()
+		childErr = releaseDeferredChildren(key)
 	}
 	if isMismatch {
 		return errors.Join(errSealIdentityMismatch, rmErr, childErr)

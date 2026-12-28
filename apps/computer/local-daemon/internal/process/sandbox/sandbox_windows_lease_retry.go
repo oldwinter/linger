@@ -86,6 +86,13 @@ func compareWindowsSealKeys(a, b windowsSealKey) int {
 	return strings.Compare(a.fallbackPath, b.fallbackPath)
 }
 
+func isTerminalWindowsSealTargetError(err error) bool {
+	return errors.Is(err, errSealIdentityMismatch) ||
+		errors.Is(err, errUnsafeTargetReparsePoint) ||
+		errors.Is(err, errUnsafeAncestorReparsePoint) ||
+		isWindowsNotFoundError(err)
+}
+
 func enqueuePendingJournalOp(op windowsPendingJournalOp) {
 	if strings.TrimSpace(op.journalDir) == "" || strings.TrimSpace(op.entryID) == "" || op.kind == 0 {
 		return
@@ -98,11 +105,21 @@ func enqueuePendingJournalOp(op windowsPendingJournalOp) {
 	windowsSealMu.Lock()
 	windowsPendingJournalSeq++
 	op.seq = windowsPendingJournalSeq
-	if existing, ok := windowsPendingJournalOps[opKey]; ok && op.kind == windowsPendingJournalOpSyncAliases {
-		op.aliases = mergeJournalAliases(existing.aliases, "", op.aliases...)
+	existing, existed := windowsPendingJournalOps[opKey]
+	newlyQueued := !existed
+	if existed && op.kind == windowsPendingJournalOpSyncAliases {
+		merged := mergeJournalAliases(existing.aliases, "", op.aliases...)
+		if len(merged) > len(existing.aliases) {
+			newlyQueued = true
+		}
+		op.aliases = merged
 	}
 	windowsPendingJournalOps[opKey] = op
-	schedulePendingRestoreRetryLocked()
+	if newlyQueued {
+		schedulePendingRestoreRetryLocked()
+	} else {
+		ensurePendingRestoreRetryRunningLocked()
+	}
 	windowsSealMu.Unlock()
 }
 
@@ -116,6 +133,13 @@ func persistWindowsJournalAliases(key windowsSealKey, journalDir, journalEntryID
 	}
 	if err := openWindowsACLJournalStore(journalDir).recordAliases(journalEntryID, aliases...); err != nil {
 		windowsJournalAliasWarnFn(journalEntryID, err)
+		// Non-retryable cap/budget or missing-journal errors are logged and
+		// surfaced without spinning an infinite async retry loop.
+		if errors.Is(err, errWindowsJournalAliasCapExceeded) ||
+			errors.Is(err, errWindowsJournalOversize) ||
+			errors.Is(err, errWindowsJournalMissing) {
+			return
+		}
 		enqueuePendingJournalOp(windowsPendingJournalOp{
 			kind:       windowsPendingJournalOpSyncAliases,
 			key:        key,
@@ -176,11 +200,29 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 	store := openWindowsACLJournalStore(op.journalDir)
 	switch op.kind {
 	case windowsPendingJournalOpSyncAliases:
-		if err := store.recordAliases(op.entryID, op.aliases...); err != nil {
+		err := store.recordAliases(op.entryID, op.aliases...)
+		if err == nil {
+			clearIfUnchanged()
+			return nil
+		}
+		if errors.Is(err, errWindowsJournalMissing) {
+			windowsSealMu.Lock()
+			state, active := windowsSealState[op.key]
+			stillActive := active && state.refCount > 0
+			windowsSealMu.Unlock()
+			clearIfUnchanged()
+			if !stillActive {
+				return nil
+			}
+			windowsJournalAliasWarnFn(op.entryID, err)
 			return err
 		}
-		clearIfUnchanged()
-		return nil
+		if errors.Is(err, errWindowsJournalAliasCapExceeded) || errors.Is(err, errWindowsJournalOversize) {
+			windowsJournalAliasWarnFn(op.entryID, err)
+			clearIfUnchanged()
+			return err
+		}
+		return err
 
 	case windowsPendingJournalOpRemoveOwner:
 		windowsSealMu.Lock()
@@ -214,7 +256,9 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 				gone, dgErr := verifyAndRestoreWindowsDACLWithAliases(
 					op.canonicalPath, op.aliases, parentPinSDDL, true, op.fileID, op.hasFileID, op.isDir, op.hasFileID,
 				)
-				if gone {
+				if gone || isTerminalWindowsSealTargetError(dgErr) {
+					// Target is terminally absent or replaced: leave its DACL
+					// untouched and let releaseOwnerAndRestore clean up our owner.
 					return nil
 				}
 				return dgErr
@@ -223,8 +267,11 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 				gone, rErr := verifyAndRestoreWindowsDACLWithAliases(
 					op.canonicalPath, op.aliases, origSDDL, origProtected, op.fileID, op.hasFileID, op.isDir, op.hasFileID,
 				)
-				if gone || rErr == nil || errors.Is(rErr, errSealIdentityMismatch) {
-					return true, rErr
+				if gone || rErr == nil || isTerminalWindowsSealTargetError(rErr) {
+					// Verified terminal completion (restored, gone, or replaced
+					// without touching replacement DACL): delete journal and
+					// exit the retry queue unless journal unlink itself fails.
+					return true, nil
 				}
 				return false, rErr
 			},
@@ -268,7 +315,10 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 				gone, rErr := verifyAndRestoreWindowsDACLWithAliases(
 					restorePath, aliases, pinSDDL, true, fileID, hasFileID, isDir, hasFileID,
 				)
-				if gone || rErr != nil {
+				if gone || isTerminalWindowsSealTargetError(rErr) {
+					return true, nil
+				}
+				if rErr != nil {
 					return false, rErr
 				}
 				return true, nil
@@ -281,7 +331,11 @@ func executePendingJournalOp(opKey windowsPendingJournalOpKey, op windowsPending
 		windowsSealMu.Lock()
 		if cur, exists := windowsSealState[op.key]; exists && cur.desiredMode() == desired {
 			cur.journalOwner = cur.journalOwner.withMode(desired)
-			if err == nil && effMode == desired && !deferred {
+			if err == nil && effMode == windowsSealModeReadOnly {
+				cur.appliedMode = windowsSealModeReadOnly
+				cur.awaitingPeerAncestor = true
+				ensurePendingRestoreRetryRunningLocked()
+			} else if err == nil && effMode == desired && !deferred {
 				cur.appliedMode = desired
 				cur.awaitingPeerAncestor = false
 			}
@@ -446,6 +500,9 @@ func runWindowsPendingRetryWorker(schedule []time.Duration, wakeCh chan struct{}
 			windowsPendingRetryActive = false
 			windowsPendingRetryWake = nil
 			windowsPendingRetryResetBackoff = false
+			if hasPendingRetryWorkLocked() {
+				ensurePendingRestoreRetryRunningLocked()
+			}
 		}
 		windowsSealMu.Unlock()
 	}()
@@ -494,13 +551,9 @@ func runWindowsPendingRetryWorker(schedule []time.Duration, wakeCh chan struct{}
 					default:
 					}
 					stillHasWork := hasPendingRetryWorkLocked()
-					if !stillHasWork {
-						windowsPendingRetryActive = false
-						windowsPendingRetryWake = nil
-					}
 					windowsSealMu.Unlock()
 					if !stillHasWork {
-						return
+						continue
 					}
 					if schedule[0] > 0 {
 						initTimer := time.NewTimer(schedule[0])
@@ -556,9 +609,6 @@ func hasPendingRestoresLocked() bool {
 		return true
 	}
 	for key, state := range windowsSealState {
-		if state.reconcilingReadOnly {
-			continue
-		}
 		if state.desiredMode() != state.effectiveAppliedMode() &&
 			(state.pendingRestore || state.deferredByAncestor) &&
 			!hasActiveSealedAncestorLocked(key, state) {

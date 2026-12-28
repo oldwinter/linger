@@ -292,7 +292,7 @@ func recoverWindowsACLLeasesFromDir(dir string) (windowsACLRecoverySummary, erro
 		restoreJournalEntryOnWindowsLocked,
 	)
 	if summary.Recovered > 0 || summary.Downgraded > 0 {
-		if childErr := drainReadyUnlocks(); childErr != nil {
+		if childErr := RetryPendingUnlocks(); childErr != nil {
 			summary.Failed++
 			recErr = errors.Join(recErr, childErr)
 		}
@@ -486,7 +486,6 @@ func acquireWindowsACLJournalAndApply(
 		FileIndexLow:       fileID.fileIndexLow,
 	}
 	entryID := entry.entryID()
-	invalidateWindowsACLRecoveryLatch(dir)
 
 	var resolvedSnap windowsDACLSnapshot
 	verifyHandleID := func() error {

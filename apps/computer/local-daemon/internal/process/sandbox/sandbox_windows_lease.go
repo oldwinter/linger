@@ -270,6 +270,9 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 				if cur, ok := windowsSealState[key]; ok {
 					cur.reconcilingReadOnly = false
 				}
+				if hasPendingRetryWorkLocked() {
+					ensurePendingRestoreRetryRunningLocked()
+				}
 				windowsSealMu.Unlock()
 			}
 
@@ -304,6 +307,9 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 					if wasInactive {
 						state.path = target.cleanPath
 						state.normPath = normPath
+					}
+					if hasPendingRetryWorkLocked() {
+						ensurePendingRestoreRetryRunningLocked()
 					}
 					windowsSealMu.Unlock()
 					return lease, false, nil
@@ -363,8 +369,13 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 			state.pendingRestore = false
 			state.deferredByAncestor = false
 			if appliedMode == windowsSealModeReadOnly {
+				newlyWatched := !state.awaitingPeerAncestor
 				state.awaitingPeerAncestor = true
-				schedulePendingRestoreRetryLocked()
+				if newlyWatched {
+					schedulePendingRestoreRetryLocked()
+				} else {
+					ensurePendingRestoreRetryRunningLocked()
+				}
 			} else {
 				state.awaitingPeerAncestor = false
 			}
@@ -375,7 +386,7 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 			windowsSealMu.Unlock()
 			releaseSlot()
 			if wasReadOnlyDir && appliedMode == windowsSealModeParentPin {
-				if childErr := releaseDeferredChildren(); childErr != nil {
+				if childErr := releaseDeferredChildren(key); childErr != nil {
 					if rbErr := releaseWindowsSealKey(key, target.cleanPath, mode); rbErr != nil {
 						return windowsSealLease{}, false, errors.Join(childErr, rbErr)
 					}
@@ -517,7 +528,7 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 			rbErr := releaseWindowsSealKey(key, target.cleanPath, mode)
 			var childErr error
 			if target.isDir {
-				childErr = releaseDeferredChildren()
+				childErr = releaseDeferredChildren(key)
 			}
 			return windowsSealLease{}, false, errors.Join(err, rbErr, childErr)
 		}
@@ -525,7 +536,7 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 		releaseSlot()
 		var childErr error
 		if appliedAsRODir {
-			childErr = releaseDeferredChildren()
+			childErr = releaseDeferredChildren(key)
 		}
 		return windowsSealLease{}, false, errors.Join(err, childErr)
 	}

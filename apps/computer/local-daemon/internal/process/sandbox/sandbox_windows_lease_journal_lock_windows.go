@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	waitAbandoned    uint32 = 0x00000080
-	mutexModifyState uint32 = 0x00000001
-	mutexAccessMask  uint32 = windows.SYNCHRONIZE | mutexModifyState
+	waitAbandoned              uint32 = 0x00000080
+	mutexModifyState           uint32 = 0x00000001
+	mutexAccessMask            uint32 = windows.SYNCHRONIZE | mutexModifyState
+	maxWindowsMutexOpenRetries        = 3
 )
 
 // Test seams for unit-testing Global\ -> Local\ fallback and OpenMutex error
@@ -62,14 +63,21 @@ func createOrOpenWindowsJournalMutex(sa *windows.SecurityAttributes, fullName st
 	if err != nil {
 		return 0, false, fmt.Errorf("encode Windows ACL journal mutex name %s: %w", fullName, err)
 	}
-	handle, createErr := createWindowsMutexFn(sa, false, nameUTF16)
-	if handle != 0 {
-		return handle, false, nil
-	}
-	// If the named mutex already exists with least-privilege SYNCHRONIZE |
-	// MUTEX_MODIFY_STATE DACL, CreateMutex fails with ERROR_ACCESS_DENIED;
-	// OpenMutex requesting exact SYNCHRONIZE | MUTEX_MODIFY_STATE succeeds.
-	if errors.Is(createErr, windows.ERROR_ACCESS_DENIED) {
+	var lastErr error
+	for attempt := range maxWindowsMutexOpenRetries {
+		handle, createErr := createWindowsMutexFn(sa, false, nameUTF16)
+		if handle != 0 {
+			return handle, false, nil
+		}
+		if createErr == nil {
+			createErr = errors.New("CreateMutex returned zero handle")
+		}
+		// If the named mutex already exists with least-privilege SYNCHRONIZE |
+		// MUTEX_MODIFY_STATE DACL, CreateMutex fails with ERROR_ACCESS_DENIED;
+		// OpenMutex requesting exact SYNCHRONIZE | MUTEX_MODIFY_STATE succeeds.
+		if !errors.Is(createErr, windows.ERROR_ACCESS_DENIED) {
+			return 0, false, fmt.Errorf("create mutex %s: %w", fullName, createErr)
+		}
 		openHandle, openErr := openWindowsMutexFn(mutexAccessMask, false, nameUTF16)
 		if openErr == nil && openHandle != 0 {
 			return openHandle, false, nil
@@ -77,20 +85,20 @@ func createOrOpenWindowsJournalMutex(sa *windows.SecurityAttributes, fullName st
 		if openErr == nil {
 			openErr = errors.New("OpenMutex returned zero handle")
 		}
-		// Fall back from Global\ to Local\ ONLY when Global\ cannot be
-		// created or opened due to access denial (either missing
-		// SeCreateGlobalPrivilege where CreateMutex returns ERROR_ACCESS_DENIED
-		// and OpenMutex returns ERROR_FILE_NOT_FOUND, or an inaccessible
-		// existing Global\ mutex where OpenMutex returns ERROR_ACCESS_DENIED).
-		// Any other OpenMutex error is preserved directly without fallback.
-		canFallback := errors.Is(openErr, windows.ERROR_FILE_NOT_FOUND) ||
-			errors.Is(openErr, windows.ERROR_ACCESS_DENIED)
-		return 0, canFallback, fmt.Errorf("create mutex %s (%w); open mutex %s (%w)", fullName, createErr, fullName, openErr)
+		lastErr = fmt.Errorf("create mutex %s (%w); open mutex %s (%w)", fullName, createErr, fullName, openErr)
+		// If OpenMutex returns ERROR_FILE_NOT_FOUND, a peer may have closed the
+		// mutex between CreateMutex and OpenMutex: retry on the SAME Global\
+		// name up to maxWindowsMutexOpenRetries times and NEVER downgrade to
+		// Local\ on ERROR_FILE_NOT_FOUND.
+		if errors.Is(openErr, windows.ERROR_FILE_NOT_FOUND) && attempt+1 < maxWindowsMutexOpenRetries {
+			continue
+		}
+		// Fall back from Global\ to Local\ ONLY when OpenMutex also fails with
+		// ERROR_ACCESS_DENIED; preserve all other errors directly without fallback.
+		canFallback := errors.Is(openErr, windows.ERROR_ACCESS_DENIED)
+		return 0, canFallback, lastErr
 	}
-	if createErr == nil {
-		createErr = errors.New("CreateMutex returned zero handle")
-	}
-	return 0, false, fmt.Errorf("create mutex %s: %w", fullName, createErr)
+	return 0, false, lastErr
 }
 
 func openWindowsACLJournalMutex(sa *windows.SecurityAttributes, suffix string) (windows.Handle, string, error) {

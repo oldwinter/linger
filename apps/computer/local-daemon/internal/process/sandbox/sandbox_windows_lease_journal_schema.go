@@ -20,12 +20,14 @@ const (
 )
 
 var (
-	errInvalidWindowsFileIdentity   = errors.New("Windows NTFS file identity is invalid or zero")
-	errWindowsJournalOversize       = errors.New("Windows ACL journal entry exceeds 64 KiB limit")
-	errWindowsJournalWriteFailed    = errors.New("Windows ACL journal write failed")
-	errWindowsJournalUnlinkFailed   = errors.New("Windows ACL journal unlink failed")
-	errWindowsJournalMissing        = errors.New("Windows ACL journal entry missing")
-	errWindowsJournalRollbackFailed = errors.New("Windows ACL journal rollback failed")
+	errInvalidWindowsFileIdentity          = errors.New("Windows NTFS file identity is invalid or zero")
+	errWindowsJournalOversize              = errors.New("Windows ACL journal entry exceeds 64 KiB limit")
+	errWindowsJournalWriteFailed           = errors.New("Windows ACL journal write failed")
+	errWindowsJournalUnlinkFailed          = errors.New("Windows ACL journal unlink failed")
+	errWindowsJournalMissing               = errors.New("Windows ACL journal entry missing")
+	errWindowsJournalRollbackFailed        = errors.New("Windows ACL journal rollback failed")
+	errWindowsJournalAliasCapExceeded      = errors.New("Windows ACL journal alias cap exceeded")
+	errWindowsJournalLegacyV1MissingFileID = errors.New("legacy v1 Windows ACL journal entry is missing NTFS file identity; manual migration required")
 )
 
 type windowsSealMode uint8
@@ -263,21 +265,27 @@ func parseWindowsACLJournalEntry(data []byte) (windowsACLJournalEntry, error) {
 }
 
 func mergeJournalAliases(existing []string, canonicalPath string, extras ...string) []string {
+	merged, _ := mergeJournalAliasesChecked(existing, canonicalPath, extras...)
+	return merged
+}
+
+func mergeJournalAliasesChecked(existing []string, canonicalPath string, extras ...string) (merged []string, capExceeded bool) {
 	seen := make(map[string]struct{}, len(existing)+len(extras)+1)
 	if canonNorm := strings.ToLower(strings.TrimSpace(canonicalPath)); canonNorm != "" {
 		seen[canonNorm] = struct{}{}
 	}
 	out := make([]string, 0, min(maxWindowsACLJournalAliases, len(existing)+len(extras)))
 	add := func(raw string) {
-		if len(out) >= maxWindowsACLJournalAliases {
-			return
-		}
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
 			return
 		}
 		norm := strings.ToLower(trimmed)
 		if _, dup := seen[norm]; dup {
+			return
+		}
+		if len(out) >= maxWindowsACLJournalAliases {
+			capExceeded = true
 			return
 		}
 		seen[norm] = struct{}{}
@@ -290,9 +298,9 @@ func mergeJournalAliases(existing []string, canonicalPath string, extras ...stri
 		add(a)
 	}
 	if len(out) == 0 {
-		return nil
+		return nil, capExceeded
 	}
-	return out
+	return out, capExceeded
 }
 
 func isValidJournalFileID(volSerial, fileIndexHigh, fileIndexLow uint32) bool {
@@ -318,6 +326,9 @@ func validateWindowsACLJournalEntry(entry windowsACLJournalEntry) error {
 		return errors.New("Windows ACL journal entry has empty original_sddl")
 	}
 	if !isValidJournalFileID(entry.VolumeSerialNumber, entry.FileIndexHigh, entry.FileIndexLow) {
+		if entry.Version == windowsACLJournalSchemaVersionV1 {
+			return fmt.Errorf("%w: %s", errWindowsJournalLegacyV1MissingFileID, entry.CanonicalPath)
+		}
 		return errInvalidWindowsFileIdentity
 	}
 	if len(entry.Owners) == 0 {
