@@ -723,8 +723,9 @@ func (d *Daemon) cancelRoomPrefixWarmupForAgent(agentID string) {
 }
 
 // suspendRoomPrefixWarmup cancels any pending or in-flight Layer-2 Room
-// warm-up and suspends new warm-ups during a reversible update drain without
-// permanently closing warm-up for the Daemon lifetime.
+// warm-up, invalidates outstanding Room prepare epochs, and suspends new
+// warm-ups during a reversible update drain without permanently closing
+// warm-up for the Daemon lifetime.
 func (d *Daemon) suspendRoomPrefixWarmup() {
 	if d == nil {
 		return
@@ -733,7 +734,9 @@ func (d *Daemon) suspendRoomPrefixWarmup() {
 	d.roomWarmupSuspended = true
 	d.roomWarmupGen++
 	d.roomWarmupCapGen++
+	d.roomContextRuntimeEpoch++
 	cancel := d.clearRoomWarmupSlotLocked()
+	clear(d.roomContextRuntimes)
 	d.roomWarmupMu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -753,8 +756,9 @@ func (d *Daemon) resumeRoomPrefixWarmup() {
 	d.roomWarmupMu.Unlock()
 }
 
-// closeRoomPrefixWarmup cancels any pending or in-flight Layer-2 Room warm-up
-// and permanently prevents new ones from starting while the Daemon shuts down.
+// closeRoomPrefixWarmup cancels any pending or in-flight Layer-2 Room warm-up,
+// invalidates outstanding Room prepare epochs, and permanently prevents new
+// ones from starting while the Daemon shuts down.
 func (d *Daemon) closeRoomPrefixWarmup() {
 	if d == nil {
 		return
@@ -763,7 +767,9 @@ func (d *Daemon) closeRoomPrefixWarmup() {
 	d.roomWarmupClosed = true
 	d.roomWarmupGen++
 	d.roomWarmupCapGen++
+	d.roomContextRuntimeEpoch++
 	cancel := d.clearRoomWarmupSlotLocked()
+	clear(d.roomContextRuntimes)
 	d.roomWarmupMu.Unlock()
 	if cancel != nil {
 		cancel()

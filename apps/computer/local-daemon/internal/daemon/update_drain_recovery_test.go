@@ -11,7 +11,55 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
+
+type delayedReceiptStream struct {
+	*fakeStream
+	pausePrepareID string
+	paused         chan struct{}
+	release        chan struct{}
+	once           sync.Once
+}
+
+func (s *delayedReceiptStream) Send(ctx context.Context, event protocol.Event) error {
+	if event.Type == protocol.EventProviderPrepared && s.pausePrepareID != "" {
+		var payload map[string]any
+		if json.Unmarshal(event.Payload, &payload) == nil && payload["prepare_id"] == s.pausePrepareID {
+			s.once.Do(func() { close(s.paused) })
+			<-s.release
+		}
+	}
+	return s.fakeStream.Send(ctx, event)
+}
+
+type stagedPrepareBackend struct {
+	calls           atomic.Int32
+	firstStarted    chan struct{}
+	firstCanceled   chan struct{}
+	releaseFirstEnd chan struct{}
+}
+
+func (b *stagedPrepareBackend) Start(ctx context.Context, _ string, _ native.RunSpec) (*native.Run, error) {
+	if b.calls.Add(1) == 1 {
+		close(b.firstStarted)
+		<-ctx.Done()
+		close(b.firstCanceled)
+		<-b.releaseFirstEnd
+		events := make(chan native.Event)
+		outcome := make(chan native.Outcome, 1)
+		close(events)
+		outcome <- native.Outcome{Status: "failed", Error: "canceled"}
+		close(outcome)
+		return &native.Run{Events: events, Outcome: outcome}, nil
+	}
+	events := make(chan native.Event)
+	outcome := make(chan native.Outcome, 1)
+	close(events)
+	outcome <- native.Outcome{Status: "completed", Parked: true}
+	close(outcome)
+	return &native.Run{Events: events, Outcome: outcome}, nil
+}
 
 func TestUpdateDrainInterruptRecoveryRestoresRoomWarmupAndNegativeProbeCache(t *testing.T) {
 	t.Parallel()
@@ -339,6 +387,163 @@ func TestUpdateDrainInterruptRecoveryRestoresRoomWarmupAndNegativeProbeCache(t *
 		}
 		if f.daemon.IsDraining() {
 			t.Fatal("stale WaitForUpdateInterrupt re-enabled draining")
+		}
+	})
+
+	t.Run("delayed receipt from pre-interrupt prepare after rollback triggers zero stale warmups", func(t *testing.T) {
+		var warmupCalls atomic.Int32
+		f := newPiRoomWarmupFixture(t, func(opts *Options) {
+			opts.WarmupRoomPrefix = func(context.Context, RoomPrefixWarmupRequest) (int, error) {
+				warmupCalls.Add(1)
+				return 512, nil
+			}
+		})
+		f.daemon.touchParkedResident = func(string, string) bool { return true }
+
+		delayed := &delayedReceiptStream{
+			fakeStream:     f.stream,
+			pausePrepareID: "prep-pre-interrupt-delayed",
+			paused:         make(chan struct{}),
+			release:        make(chan struct{}),
+		}
+		t.Cleanup(func() {
+			select {
+			case <-delayed.release:
+			default:
+				close(delayed.release)
+			}
+		})
+
+		cmdPre := piProviderPrepareCmd("prep-pre-interrupt-delayed", "agent-1", "room-delayed-receipt", true)
+		if err := f.daemon.handleProviderPrepare(t.Context(), delayed, cmdPre); err != nil {
+			t.Fatalf("handleProviderPrepare(pre): %v", err)
+		}
+		select {
+		case <-delayed.paused:
+		case <-time.After(2 * time.Second):
+			t.Fatal("pre-interrupt prepare did not reach receipt send")
+		}
+
+		// Engage update interrupt and roll back while the pre-interrupt prepare
+		// is paused right before scheduling Layer-2 warmup.
+		if _, ok := f.daemon.BeginUpdateInterrupt(UpdateInstallShutdownReason); !ok {
+			t.Fatal("BeginUpdateInterrupt returned false")
+		}
+		if !f.daemon.EndUpdateDrain() {
+			t.Fatal("EndUpdateDrain returned false")
+		}
+
+		// Unblock the delayed pre-interrupt receipt and wait for completion.
+		close(delayed.release)
+		waitForProviderPrepared(t, f.stream, "prep-pre-interrupt-delayed")
+		f.daemon.preparationWG.Wait()
+		f.daemon.roomWarmupWG.Wait()
+
+		if got := warmupCalls.Load(); got != 0 {
+			t.Fatalf("delayed pre-interrupt receipt triggered %d stale warmups after rollback, want 0", got)
+		}
+
+		// A fresh post-rollback compose on the same room still warms cleanly (1/1).
+		cmdPost := piProviderPrepareCmd("prep-post-rollback-fresh", "agent-1", "room-delayed-receipt", true)
+		if err := f.daemon.handleProviderPrepare(t.Context(), f.stream, cmdPost); err != nil {
+			t.Fatalf("handleProviderPrepare(post): %v", err)
+		}
+		waitForProviderPrepared(t, f.stream, "prep-post-rollback-fresh")
+		f.daemon.preparationWG.Wait()
+		f.daemon.roomWarmupWG.Wait()
+
+		if got := warmupCalls.Load(); got != 1 {
+			t.Fatalf("post-rollback fresh compose warmups = %d, want 1", got)
+		}
+	})
+
+	t.Run("fresh same-room compose after rollback supersedes canceled pre-interrupt prepare and warms cleanly", func(t *testing.T) {
+		var warmupCalls atomic.Int32
+		staged := &stagedPrepareBackend{
+			firstStarted:    make(chan struct{}),
+			firstCanceled:   make(chan struct{}),
+			releaseFirstEnd: make(chan struct{}),
+		}
+		t.Cleanup(func() {
+			select {
+			case <-staged.releaseFirstEnd:
+			default:
+				close(staged.releaseFirstEnd)
+			}
+		})
+		f := newPiRoomWarmupFixture(t, func(opts *Options) {
+			opts.Executor.NewBackend = func(string, native.Profile) (native.Runtime, error) {
+				return staged, nil
+			}
+			opts.WarmupRoomPrefix = func(context.Context, RoomPrefixWarmupRequest) (int, error) {
+				warmupCalls.Add(1)
+				return 512, nil
+			}
+		})
+		f.daemon.touchParkedResident = func(string, string) bool { return false }
+
+		cmdPre := piProviderPrepareCmd("prep-same-room-pre", "agent-1", "room-same-compose", true)
+		if err := f.daemon.handleProviderPrepare(t.Context(), f.stream, cmdPre); err != nil {
+			t.Fatalf("handleProviderPrepare(pre): %v", err)
+		}
+		select {
+		case <-staged.firstStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("pre-interrupt cold prepare did not start")
+		}
+
+		if _, ok := f.daemon.BeginUpdateInterrupt(UpdateInstallShutdownReason); !ok {
+			t.Fatal("BeginUpdateInterrupt returned false")
+		}
+		select {
+		case <-staged.firstCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("pre-interrupt cold prepare was not canceled by BeginUpdateInterrupt")
+		}
+		if !f.daemon.EndUpdateDrain() {
+			t.Fatal("EndUpdateDrain returned false")
+		}
+
+		// Immediately submit a fresh same-room compose while the canceled
+		// pre-interrupt prepare still occupies providerPrepares[key].
+		cmdPost := piProviderPrepareCmd("prep-same-room-post", "agent-1", "room-same-compose", true)
+		if err := f.daemon.handleProviderPrepare(t.Context(), f.stream, cmdPost); err != nil {
+			t.Fatalf("handleProviderPrepare(post): %v", err)
+		}
+
+		// Must NOT coalesce into a synchronous already_ready receipt.
+		f.stream.mu.Lock()
+		for _, ev := range f.stream.events {
+			if ev.Type != protocol.EventProviderPrepared {
+				continue
+			}
+			var payload map[string]any
+			if json.Unmarshal(ev.Payload, &payload) == nil && payload["prepare_id"] == "prep-same-room-post" {
+				f.stream.mu.Unlock()
+				t.Fatalf("fresh same-room compose coalesced with canceled pre-interrupt prepare: %+v", payload)
+			}
+		}
+		f.stream.mu.Unlock()
+
+		// Release the canceled predecessor so the superseding prepare runs.
+		close(staged.releaseFirstEnd)
+
+		preReceipt := waitForProviderPrepared(t, f.stream, "prep-same-room-pre")
+		if preReceipt["outcome"] != "canceled" {
+			t.Fatalf("pre-interrupt receipt outcome = %v, want canceled", preReceipt["outcome"])
+		}
+		postReceipt := waitForProviderPrepared(t, f.stream, "prep-same-room-post")
+		if postReceipt["outcome"] != "ready" {
+			t.Fatalf("post-rollback fresh compose outcome = %v, want ready", postReceipt["outcome"])
+		}
+		f.daemon.preparationWG.Wait()
+		f.daemon.roomWarmupWG.Wait()
+
+		if got := staged.calls.Load(); got != 2 {
+			t.Fatalf("backend prepare calls = %d, want 2", got)
+		}
+		if got := warmupCalls.Load(); got != 1 {
+			t.Fatalf("post-rollback same-room warmups = %d/1, want 1/1", got)
 		}
 	})
 }

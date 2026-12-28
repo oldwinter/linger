@@ -1469,6 +1469,13 @@ func (d *Daemon) IsDraining() bool {
 	return d.draining
 }
 
+// IsClosing reports whether permanent terminal shutdown has started.
+func (d *Daemon) IsClosing() bool {
+	d.admissionMu.Lock()
+	defer d.admissionMu.Unlock()
+	return d.closing
+}
+
 // DrainingState reports whether new admissions are currently paused and the
 // structured reason when set.
 func (d *Daemon) DrainingState() (bool, string) {
@@ -1596,9 +1603,12 @@ func (d *Daemon) Drain() {
 	d.DrainWithReason("")
 }
 
-// DrainWithReason stops admissions and cancels in-flight Operations, assigning
-// reason to each active Operation that does not already have one.
-func (d *Daemon) DrainWithReason(reason string) {
+// BeginTerminalDrain synchronously establishes permanent terminal shutdown
+// fencing on the calling goroutine: it advances the monotonic drain epoch,
+// marks the Daemon closing and draining, permanently closes Layer-2 Room
+// prefix warm-up, cancels active work, and notifies the heartbeat loop
+// without blocking on network or worker teardown.
+func (d *Daemon) BeginTerminalDrain(reason string) {
 	if reason == "" {
 		reason = defaultShutdownReason
 	}
@@ -1627,8 +1637,14 @@ func (d *Daemon) DrainWithReason(reason string) {
 	}
 	d.activeMu.Unlock()
 	d.admissionMu.Unlock()
-	d.closeHerdrCoreStreams("daemon_draining")
 	d.notifyHeartbeat()
+}
+
+// DrainWithReason stops admissions and cancels in-flight Operations, assigning
+// reason to each active Operation that does not already have one.
+func (d *Daemon) DrainWithReason(reason string) {
+	d.BeginTerminalDrain(reason)
+	d.closeHerdrCoreStreams("daemon_draining")
 }
 
 func (d *Daemon) isUpdateDrainEpochCurrent(epoch uint64) bool {
@@ -1730,11 +1746,11 @@ func (d *Daemon) InterruptForUpdate(ctx context.Context, reason string) {
 	d.WaitForUpdateInterrupt(ctx, epoch)
 }
 
-// DrainAndWait stops admissions, cancels in-flight Operations with reason, and
-// waits until Operations finish and the live Gateway stream acknowledges their
-// terminal events or ctx ends.
-func (d *Daemon) DrainAndWait(ctx context.Context, reason string) {
-	d.DrainWithReason(reason)
+// WaitForTerminalDrain closes active PTY attach bridges and waits until
+// Operations finish and the live Gateway stream acknowledges their terminal
+// events or ctx ends. Callers should call BeginTerminalDrain first.
+func (d *Daemon) WaitForTerminalDrain(ctx context.Context) {
+	d.closeHerdrCoreStreams("daemon_draining")
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -1754,6 +1770,14 @@ func (d *Daemon) DrainAndWait(ctx context.Context, reason string) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// DrainAndWait stops admissions, cancels in-flight Operations with reason, and
+// waits until Operations finish and the live Gateway stream acknowledges their
+// terminal events or ctx ends.
+func (d *Daemon) DrainAndWait(ctx context.Context, reason string) {
+	d.BeginTerminalDrain(reason)
+	d.WaitForTerminalDrain(ctx)
 }
 
 func (d *Daemon) WaitForOperations() {

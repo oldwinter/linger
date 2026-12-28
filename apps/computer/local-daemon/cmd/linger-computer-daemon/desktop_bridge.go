@@ -303,8 +303,8 @@ type desktopBridge struct {
 	authSem                  chan struct{}
 
 	// drainTransitionMu serializes drain_enter, drain_exit, interrupt_for_update
-	// admission transitions, and disconnect release. Lock order is strictly
-	// drainTransitionMu -> mu.
+	// admission transitions, terminal shutdown start, and disconnect release.
+	// Lock order is strictly drainTransitionMu -> mu.
 	drainTransitionMu sync.Mutex
 
 	mu                        sync.Mutex
@@ -331,6 +331,7 @@ type desktopBridge struct {
 	onDrainExit               func()
 	onInterruptForUpdate      func(reason string)
 	onInterruptForUpdateStart func(reason string) func()
+	onShutdownStart           func(reason string) func()
 	onAirgapSet               func(enabled bool, source string) error
 	onModuleSet               func(module string, enabled bool) error
 	onDaemonModeSet           func(mode string) (string, int, int, error)
@@ -436,6 +437,16 @@ func (b *desktopBridge) SetUpdateDrainSnapshotHandler(onEnterSnapshot func(reaso
 func (b *desktopBridge) SetUpdateInterruptStartHandler(onStart func(reason string) func()) {
 	b.mu.Lock()
 	b.onInterruptForUpdateStart = onStart
+	b.mu.Unlock()
+}
+
+// SetShutdownStartHandler registers a two-phase terminal shutdown handler
+// whose synchronous phase establishes terminal shutdown ownership and
+// admission fencing on the calling goroutine before any returned wait
+// function runs asynchronously.
+func (b *desktopBridge) SetShutdownStartHandler(onStart func(reason string) func()) {
+	b.mu.Lock()
+	b.onShutdownStart = onStart
 	b.mu.Unlock()
 }
 
@@ -571,12 +582,21 @@ func (b *desktopBridge) failPendingLocked() {
 
 func (b *desktopBridge) requestShutdown(reason string) {
 	b.shutdownOnce.Do(func() {
+		b.drainTransitionMu.Lock()
 		b.mu.Lock()
 		b.shutdownRequested = true
-		fn := b.shutdown
+		startCb := b.onShutdownStart
+		legacyFn := b.shutdown
 		b.mu.Unlock()
-		if fn != nil {
-			go fn(reason)
+		var wait func()
+		if startCb != nil {
+			wait = startCb(reason)
+		}
+		b.drainTransitionMu.Unlock()
+		if wait != nil {
+			go wait()
+		} else if startCb == nil && legacyFn != nil {
+			go legacyFn(reason)
 		}
 	})
 }
@@ -894,7 +914,7 @@ func (b *desktopBridge) dropClient(client *desktopBridgeClient) bool {
 func (b *desktopBridge) handleDrainEnter(client *desktopBridgeClient, line desktopLine) {
 	b.drainTransitionMu.Lock()
 	b.mu.Lock()
-	if b.closed || b.active != client {
+	if b.closed || b.shutdownRequested || b.active != client {
 		b.mu.Unlock()
 		b.drainTransitionMu.Unlock()
 		return
@@ -933,7 +953,7 @@ func (b *desktopBridge) handleDrainExit(client *desktopBridgeClient) {
 	b.drainTransitionMu.Lock()
 	defer b.drainTransitionMu.Unlock()
 	b.mu.Lock()
-	if b.closed || b.active != client {
+	if b.closed || b.shutdownRequested || b.active != client {
 		b.mu.Unlock()
 		return
 	}
@@ -957,7 +977,7 @@ func (b *desktopBridge) handleDrainExit(client *desktopBridgeClient) {
 func (b *desktopBridge) handleInterruptForUpdate(client *desktopBridgeClient, reason string) {
 	b.drainTransitionMu.Lock()
 	b.mu.Lock()
-	if b.closed || b.active != client {
+	if b.closed || b.shutdownRequested || b.active != client {
 		b.mu.Unlock()
 		b.drainTransitionMu.Unlock()
 		return

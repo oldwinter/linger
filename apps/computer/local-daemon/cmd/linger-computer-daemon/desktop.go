@@ -189,8 +189,8 @@ type desktopChannel struct {
 	timeout time.Duration
 
 	// drainTransitionMu serializes drain_enter, drain_exit, interrupt_for_update
-	// admission transitions, and channel close. Lock order is strictly
-	// drainTransitionMu -> mu.
+	// admission transitions, terminal shutdown start, and channel close.
+	// Lock order is strictly drainTransitionMu -> mu.
 	drainTransitionMu sync.Mutex
 
 	mu sync.Mutex
@@ -207,6 +207,7 @@ type desktopChannel struct {
 	onDrainExit               func()
 	onInterruptForUpdate      func(reason string)
 	onInterruptForUpdateStart func(reason string) func()
+	onShutdownStart           func(reason string) func()
 	onAirgapSet               func(enabled bool, source string) error
 	onModuleSet               func(module string, enabled bool) error
 	onDaemonModeSet           func(mode string) (string, int, int, error)
@@ -256,13 +257,22 @@ func (c *desktopChannel) readWithShutdown(stdin io.Reader, shutdown func(reason 
 	c.mu.Lock()
 	c.closed = true
 	reason := c.shutdownReason
+	startCb := c.onShutdownStart
 	for id, reply := range c.pending {
 		close(reply)
 		delete(c.pending, id)
 	}
 	c.mu.Unlock()
+	var wait func()
+	if startCb != nil {
+		wait = startCb(reason)
+	}
 	c.drainTransitionMu.Unlock()
-	shutdown(reason)
+	if wait != nil {
+		wait()
+	} else if startCb == nil && shutdown != nil {
+		shutdown(reason)
+	}
 }
 
 func (c *desktopChannel) handleDrainEnter(line desktopLine) {
@@ -744,6 +754,7 @@ type desktopUpdateDrainController interface {
 	BeginUpdateDrainSnapshot(reason string) (bool, int, int)
 	EndUpdateDrain() bool
 	StartUpdateInterrupt(reason string) func()
+	StartShutdown(reason string) func()
 }
 
 func wireDesktopBridgeHandlers(
@@ -765,6 +776,7 @@ func wireDesktopBridgeHandlers(
 		)
 		bridge.SetUpdateDrainSnapshotHandler(drain.BeginUpdateDrainSnapshot)
 		bridge.SetUpdateInterruptStartHandler(drain.StartUpdateInterrupt)
+		bridge.SetShutdownStartHandler(drain.StartShutdown)
 		bridge.SetWorldRadioAirGapHandler(d.SetWorldRadioAirGapped)
 	} else if channel != nil {
 		channel.onStopComputerUseApp = d.StopComputerUseApp
@@ -773,6 +785,7 @@ func wireDesktopBridgeHandlers(
 		channel.onDrainEnterSnapshot = drain.BeginUpdateDrainSnapshot
 		channel.onDrainExit = func() { _ = drain.EndUpdateDrain() }
 		channel.onInterruptForUpdateStart = drain.StartUpdateInterrupt
+		channel.onShutdownStart = drain.StartShutdown
 		channel.onSetWorldRadioAirGapped = d.SetWorldRadioAirGapped
 	}
 }

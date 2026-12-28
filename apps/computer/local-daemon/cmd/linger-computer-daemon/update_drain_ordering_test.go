@@ -8,6 +8,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -673,6 +676,415 @@ func TestUpdateDrainRecoveryEndToEndRestoresWarmupAndNegativeProbeCache(t *testi
 			if got := probeCalls.Load(); got != 1 {
 				t.Fatalf("%s: negative capability probes across 2 cold rooms = %d, want 1 (cached)", recoveryMode, got)
 			}
+		})
+	}
+}
+
+type batchPrepareResolver struct {
+	workDir    string
+	piAgentDir string
+}
+
+func (r batchPrepareResolver) Resolve(_ context.Context, cmd protocol.Command, _ json.RawMessage) (provider.OperationSpec, error) {
+	spec := provider.OperationSpec{
+		OperationKind:    "run.start",
+		Provider:         cmd.RuntimeType,
+		ExecutablePath:   cmd.RuntimeType,
+		WorkingDirectory: r.workDir,
+		TenantID:         "tenant-1",
+		OwnerActorID:     "owner-1",
+		AgentID:          cmd.AgentID,
+		ScopeID:          "scope-1",
+	}
+	if cmd.RuntimeType == "pi" {
+		spec.Model = "localmodels/qwen3-32b"
+		spec.LocalEngine = "polystrata"
+		spec.ThinkingLevel = "low"
+		spec.SystemPrompt = "Cold room prompt for " + cmd.ExecutionContextKey
+		spec.CreateProviderSessionID = "sess-" + cmd.CommandID
+		spec.Environment = map[string]string{"PI_CODING_AGENT_DIR": r.piAgentDir}
+		spec.ContextWindow = 65536
+	}
+	return spec, nil
+}
+
+type fastShutdownObserveBackend struct {
+	runtimeType string
+	ready       chan<- struct{}
+	results     chan<- fastShutdownStopObservation
+}
+
+type fastShutdownStopObservation struct {
+	runtimeType  string
+	observedFast bool
+}
+
+func (b fastShutdownObserveBackend) Start(ctx context.Context, _ string, _ native.RunSpec) (*native.Run, error) {
+	events := make(chan native.Event)
+	outcome := make(chan native.Outcome, 1)
+	go func() {
+		defer close(events)
+		defer close(outcome)
+		b.ready <- struct{}{}
+		<-ctx.Done()
+		b.results <- fastShutdownStopObservation{
+			runtimeType:  b.runtimeType,
+			observedFast: native.FastShutdownActive(),
+		}
+		outcome <- native.Outcome{Status: "failed", Error: "canceled"}
+	}()
+	return &native.Run{Events: events, Outcome: outcome}, nil
+}
+
+func TestUpdateInterruptAcquiresFastShutdownBeforeCancelBatch(t *testing.T) {
+	t.Run("batch of 16 Pi and ACP prepares all observe fastShutdown=true on interrupt_for_update", func(t *testing.T) {
+		const (
+			piCount  = 8
+			acpCount = 8
+			total    = piCount + acpCount
+		)
+		workDir := t.TempDir()
+		piAgentDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(piAgentDir, "models.json"), []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		device, err := transport.GenerateIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		readyCh := make(chan struct{}, total)
+		resultsCh := make(chan fastShutdownStopObservation, total)
+		stream := &updateDrainLiveStream{
+			commands: make(chan protocol.Command, total+4),
+			prepared: make(chan map[string]any, total+4),
+		}
+		d, err := daemon.New(daemon.Options{
+			ComputerID:        "computer-batch-fast-shutdown",
+			ControlPlane:      mainTestControlPlane{stream: stream},
+			IdentityStore:     mainTestIdentityStore{value: device},
+			EnabledRuntimes:   []string{"pi", "antigravity"},
+			Runtimes:          []string{"pi", "antigravity"},
+			RuntimeHomeRoot:   t.TempDir(),
+			LocalModels:       updateDrainWarmupLibrary{},
+			OperationResolver: batchPrepareResolver{workDir: workDir, piAgentDir: piAgentDir},
+			Ledger:            daemon.NewMemoryLedger(),
+			Registrations:     registration.NewMemoryStore(),
+			Assignments:       assignment.NewMemoryStore(),
+			SampleHostMemory:  mainTestNormalHostMemory,
+			Executor: provider.Executor{
+				RuntimeHomeRoot: t.TempDir(),
+				NewBackend: func(kind string, _ native.Profile) (native.Runtime, error) {
+					return fastShutdownObserveBackend{
+						runtimeType: kind,
+						ready:       readyCh,
+						results:     resultsCh,
+					}, nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("daemon.New: %v", err)
+		}
+
+		runCtx, cancelRun := context.WithCancel(t.Context())
+		runDone := make(chan error, 1)
+		go func() {
+			runDone <- d.Run(runCtx)
+		}()
+		t.Cleanup(func() {
+			cancelRun()
+			d.Drain()
+			d.WaitForOperations()
+			<-runDone
+		})
+
+		stream.commands <- protocol.Command{Type: protocol.CommandRunnerWelcome, ConnectionEpoch: 1}
+		awaitCondition(t, "daemon connected", 3*time.Second, func() bool {
+			return d.GatewayState() == "connected"
+		})
+
+		ctrl := newUpdateDrainTestController(t, d, cancelRun)
+		bridge := newDesktopBridge(desktopBridgeOptions{SocketPath: "pipe-batch-fast-shutdown"})
+		wireDesktopBridgeHandlers(bridge, nil, d, ctrl)
+		peerConn, _ := startPipeBridgeClient(t, bridge)
+
+		for i := range total {
+			rt := "pi"
+			if i >= piCount {
+				rt = "antigravity"
+			}
+			prepID := "prep-batch-" + rt + "-" + strconv.Itoa(i)
+			contextKey, _ := json.Marshal([]string{"meta", "agent-1", "room", "room-batch-" + strconv.Itoa(i)})
+			payload, _ := json.Marshal(map[string]any{
+				"prepare_id": prepID,
+				"runtime":    map[string]any{"type": rt},
+				"session":    map[string]any{"provider": rt, "sessionId": "sess-" + prepID},
+			})
+			stream.commands <- protocol.Command{
+				Type:                protocol.CommandProviderPrepare,
+				ProtocolVersion:     protocol.Version,
+				CommandID:           "cmd-" + prepID,
+				RunnerID:            "computer-batch-fast-shutdown",
+				TenantID:            "tenant-1",
+				AgentID:             "agent-1",
+				RuntimeType:         rt,
+				ExecutionContextKey: string(contextKey),
+				ConnectionEpoch:     1,
+				Payload:             payload,
+			}
+		}
+
+		for i := range total {
+			select {
+			case <-readyCh:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("only %d/%d synthetic prepares started", i, total)
+			}
+		}
+
+		// Interrupt without any artificial scheduling barrier.
+		writeJSONLine(t, peerConn, map[string]any{"type": "interrupt_for_update", "reason": daemon.UpdateInstallShutdownReason})
+
+		var piObserved, acpObserved, missed int
+		for i := range total {
+			select {
+			case obs := <-resultsCh:
+				if !obs.observedFast {
+					missed++
+				}
+				switch obs.runtimeType {
+				case "pi":
+					piObserved++
+				case "antigravity":
+					acpObserved++
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("only %d/%d synthetic prepares observed cancellation", i, total)
+			}
+		}
+		if piObserved != piCount || acpObserved != acpCount || missed != 0 {
+			t.Fatalf("batch fastShutdown observations: pi=%d/%d acp=%d/%d missed=%d, want 0 missed",
+				piObserved, piCount, acpObserved, acpCount, missed)
+		}
+	})
+
+	t.Run("BeginUpdateInterrupt refusal releases newly acquired fastShutdown lease cleanly", func(t *testing.T) {
+		d := newUpdateDrainTestDaemon(t)
+		ctrl := newUpdateDrainTestController(t, d, nil)
+
+		// Permanently close the daemon directly so BeginUpdateInterrupt refuses
+		// while controlController has not yet acquired any fastShutdown lease.
+		d.DrainWithReason(daemon.DesktopQuitStopTasksReason)
+		if native.FastShutdownActive() {
+			t.Fatal("expected FastShutdownActive=false before refused StartUpdateInterrupt")
+		}
+
+		wait := ctrl.StartUpdateInterrupt(daemon.UpdateInstallShutdownReason)
+		if wait != nil {
+			t.Fatal("StartUpdateInterrupt returned non-nil wait after daemon terminal close")
+		}
+		if native.FastShutdownActive() {
+			t.Fatal("refused StartUpdateInterrupt leaked fastShutdown lease (FastShutdownActive=true)")
+		}
+	})
+}
+
+func TestUpdateDrainTerminalShutdownSynchronousFenceAcrossBridgeAndStdio(t *testing.T) {
+	modes := []struct {
+		name      string
+		maxProcs  int
+		iters     int
+		pipeIters int
+	}{
+		{name: "single_proc", maxProcs: 1, iters: 25, pipeIters: 10},
+		{name: "default_proc", maxProcs: 0, iters: 15, pipeIters: 8},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			if mode.maxProcs > 0 {
+				prev := runtime.GOMAXPROCS(mode.maxProcs)
+				t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+			}
+
+			t.Run("desktop_bridge shutdown immediately followed by drain_exit and SetDraining(false)", func(t *testing.T) {
+				for iter := range mode.iters {
+					d := newUpdateDrainTestDaemon(t)
+					ctx, cancel := context.WithCancel(t.Context())
+					ctrl := newUpdateDrainTestController(t, d, cancel)
+
+					bridge := newDesktopBridge(desktopBridgeOptions{SocketPath: "pipe-terminal-fence"})
+					wireDesktopBridgeHandlers(bridge, nil, d, ctrl)
+
+					serverConn, peerConn := net.Pipe()
+					client := &desktopBridgeClient{id: 1, conn: serverConn}
+					bridge.mu.Lock()
+					bridge.active = client
+					bridge.mu.Unlock()
+
+					bridge.handleInterruptForUpdate(client, daemon.UpdateInstallShutdownReason)
+					if !d.IsDraining() || !native.FastShutdownActive() {
+						t.Fatalf("iter %d: interrupt did not engage draining/fastShutdown", iter)
+					}
+
+					// Trigger terminal shutdown on the calling goroutine, then immediately
+					// issue drain_exit and control SetDraining(false) without yielding.
+					bridge.receive(client, desktopLine{Type: "shutdown", Reason: daemon.DesktopQuitStopTasksReason})
+					if !d.IsDraining() || !d.IsClosing() || !native.FastShutdownActive() {
+						t.Fatalf("iter %d after shutdown: draining=%t closing=%t fastShutdown=%t, want true/true/true",
+							iter, d.IsDraining(), d.IsClosing(), native.FastShutdownActive())
+					}
+
+					bridge.receive(client, desktopLine{Type: "drain_exit"})
+					if !d.IsDraining() || !d.IsClosing() || !native.FastShutdownActive() {
+						t.Fatalf("iter %d after immediate drain_exit: draining=%t closing=%t fastShutdown=%t, want true/true/true",
+							iter, d.IsDraining(), d.IsClosing(), native.FastShutdownActive())
+					}
+
+					res, err := ctrl.SetDraining(t.Context(), lingercontrol.DrainRequest{Draining: false})
+					if err != nil {
+						t.Fatalf("iter %d SetDraining(false): %v", iter, err)
+					}
+					if res["draining"] != true || !d.IsDraining() || !d.IsClosing() || !native.FastShutdownActive() {
+						t.Fatalf("iter %d after SetDraining(false): res=%+v draining=%t closing=%t fastShutdown=%t",
+							iter, res, d.IsDraining(), d.IsClosing(), native.FastShutdownActive())
+					}
+					if ctrl.EndUpdateDrain() {
+						t.Fatalf("iter %d: EndUpdateDrain returned true after bridge shutdown", iter)
+					}
+
+					awaitCondition(t, "async terminal shutdown wait to cancel context", 2*time.Second, func() bool {
+						return ctx.Err() != nil
+					})
+					_ = serverConn.Close()
+					_ = peerConn.Close()
+					ctrl.releaseFastShutdown()
+					cancel()
+				}
+			})
+
+			t.Run("desktop_bridge pipelined shutdown plus drain_exit with concurrent SetDraining(false)", func(t *testing.T) {
+				for iter := range mode.pipeIters {
+					d := newUpdateDrainTestDaemon(t)
+					ctx, cancel := context.WithCancel(t.Context())
+					ctrl := newUpdateDrainTestController(t, d, cancel)
+
+					bridge := newDesktopBridge(desktopBridgeOptions{SocketPath: "pipe-terminal-pipeline"})
+					wireDesktopBridgeHandlers(bridge, nil, d, ctrl)
+					peerConn, finished := startPipeBridgeClient(t, bridge)
+
+					writeJSONLine(t, peerConn, map[string]any{"type": "interrupt_for_update", "reason": daemon.UpdateInstallShutdownReason})
+					awaitCondition(t, "interrupt to engage draining and fastShutdown", 2*time.Second, func() bool {
+						return d.IsDraining() && native.FastShutdownActive()
+					})
+
+					stopPoll := make(chan struct{})
+					var drainingGlitches, fastGlitches, responseGlitches atomic.Int32
+					var pollWG sync.WaitGroup
+					pollWG.Add(1)
+					go func() {
+						defer pollWG.Done()
+						for {
+							select {
+							case <-stopPoll:
+								return
+							default:
+							}
+							if !d.IsDraining() {
+								drainingGlitches.Add(1)
+							}
+							if !native.FastShutdownActive() {
+								fastGlitches.Add(1)
+							}
+							if d.IsClosing() {
+								res, err := ctrl.SetDraining(t.Context(), lingercontrol.DrainRequest{Draining: false})
+								if err != nil || res["draining"] != true {
+									responseGlitches.Add(1)
+								}
+							}
+							runtime.Gosched()
+						}
+					}()
+
+					// Pipeline shutdown and drain_exit in one write so serveClient reads
+					// drain_exit immediately after shutdown before any async wait goroutine runs.
+					pipelined := `{"type":"shutdown","reason":"desktop_quit_stop_tasks"}` + "\n" + `{"type":"drain_exit"}` + "\n"
+					if _, err := peerConn.Write([]byte(pipelined)); err != nil {
+						t.Fatalf("iter %d write pipelined shutdown+drain_exit: %v", iter, err)
+					}
+
+					awaitCondition(t, "pipelined terminal shutdown context cancel", 2*time.Second, func() bool {
+						return ctx.Err() != nil
+					})
+					res, err := ctrl.SetDraining(t.Context(), lingercontrol.DrainRequest{Draining: false})
+					if err != nil || res["draining"] != true {
+						responseGlitches.Add(1)
+					}
+					close(stopPoll)
+					pollWG.Wait()
+					_ = peerConn.Close()
+					<-finished
+
+					if drainingGlitches.Load() != 0 || fastGlitches.Load() != 0 || responseGlitches.Load() != 0 {
+						t.Fatalf("iter %d glitches: draining=%d fastShutdown=%d setDrainingResp=%d, want 0/0/0",
+							iter, drainingGlitches.Load(), fastGlitches.Load(), responseGlitches.Load())
+					}
+					if !d.IsDraining() || !d.IsClosing() || !native.FastShutdownActive() {
+						t.Fatalf("iter %d final state: draining=%t closing=%t fastShutdown=%t, want true/true/true",
+							iter, d.IsDraining(), d.IsClosing(), native.FastShutdownActive())
+					}
+					ctrl.releaseFastShutdown()
+					cancel()
+				}
+			})
+
+			t.Run("desktopChannel stdio EOF synchronously establishes terminal fence before wait", func(t *testing.T) {
+				for iter := range mode.pipeIters {
+					d := newUpdateDrainTestDaemon(t)
+					ctx, cancel := context.WithCancel(t.Context())
+					ctrl := newUpdateDrainTestController(t, d, cancel)
+
+					channel := newDesktopChannel(io.Discard)
+					wireDesktopBridgeHandlers(nil, channel, d, ctrl)
+
+					var beforeWaitGlitches atomic.Int32
+					origStart := channel.onShutdownStart
+					channel.onShutdownStart = func(reason string) func() {
+						wait := origStart(reason)
+						return func() {
+							// Runs immediately after readWithShutdown releases drainTransitionMu
+							// and before WaitForTerminalDrain begins.
+							if !d.IsDraining() || !d.IsClosing() || !native.FastShutdownActive() {
+								beforeWaitGlitches.Add(1)
+							}
+							channel.handleDrainExit()
+							res, err := ctrl.SetDraining(t.Context(), lingercontrol.DrainRequest{Draining: false})
+							if err != nil || res["draining"] != true || !d.IsDraining() || !d.IsClosing() || !native.FastShutdownActive() {
+								beforeWaitGlitches.Add(1)
+							}
+							wait()
+						}
+					}
+
+					channel.receive(desktopLine{Type: "interrupt_for_update", Reason: daemon.UpdateInstallShutdownReason})
+					if !d.IsDraining() || !native.FastShutdownActive() {
+						t.Fatalf("iter %d: stdio interrupt did not engage draining/fastShutdown", iter)
+					}
+					channel.receive(desktopLine{Type: "shutdown", Reason: daemon.DesktopQuitStopTasksReason})
+					channel.readWithShutdown(strings.NewReader(""), ctrl.ShutdownWithReason)
+
+					if beforeWaitGlitches.Load() != 0 {
+						t.Fatalf("iter %d: stdio terminal fence saw %d glitches before wait", iter, beforeWaitGlitches.Load())
+					}
+					if ctx.Err() == nil || !d.IsDraining() || !d.IsClosing() || !native.FastShutdownActive() {
+						t.Fatalf("iter %d stdio final state: ctxCanceled=%t draining=%t closing=%t fastShutdown=%t",
+							iter, ctx.Err() != nil, d.IsDraining(), d.IsClosing(), native.FastShutdownActive())
+					}
+					ctrl.releaseFastShutdown()
+					cancel()
+				}
+			})
 		})
 	}
 }

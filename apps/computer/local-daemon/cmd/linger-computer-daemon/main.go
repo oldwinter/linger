@@ -1791,7 +1791,13 @@ func (c *controlController) Shutdown() {
 	c.ShutdownWithReason("")
 }
 
-func (c *controlController) ShutdownWithReason(reason string) {
+// StartShutdown synchronously establishes terminal shutdown ownership on the
+// calling goroutine: it acquires the terminal fast-shutdown lease, marks
+// terminalShuttingDown, advances the monotonic update-drain epoch, cancels any
+// in-flight update-interrupt wait, and permanently closes Daemon admission and
+// Layer-2 Room prefix warm-up before returning a closure that waits for
+// teardown and cancels the Daemon root context.
+func (c *controlController) StartShutdown(reason string) func() {
 	c.updateDrainMu.Lock()
 	c.terminalShuttingDown = true
 	c.updateDrainEpoch++
@@ -1800,19 +1806,30 @@ func (c *controlController) ShutdownWithReason(reason string) {
 	if c.terminalFastShutdownDrop == nil {
 		c.terminalFastShutdownDrop = native.AcquireFastShutdown()
 	}
+	if c.daemon != nil {
+		c.daemon.BeginTerminalDrain(reason)
+	}
 	c.updateDrainMu.Unlock()
 
 	if interruptCancel != nil {
 		interruptCancel()
 	}
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
-	defer drainCancel()
-	if c.daemon != nil {
-		c.daemon.DrainAndWait(drainCtx, reason)
+
+	return func() {
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
+		defer drainCancel()
+		if c.daemon != nil {
+			c.daemon.WaitForTerminalDrain(drainCtx)
+		}
+		if c.cancel != nil {
+			c.cancel()
+		}
 	}
-	if c.cancel != nil {
-		c.cancel()
-	}
+}
+
+func (c *controlController) ShutdownWithReason(reason string) {
+	wait := c.StartShutdown(reason)
+	wait()
 }
 
 func (c *controlController) ShutdownWithOptions(opts lingercontrol.ShutdownOptions) {
@@ -1881,10 +1898,11 @@ func (c *controlController) EndUpdateDrain() bool {
 
 // StartUpdateInterrupt synchronously transitions admission state into a
 // reversible update-interrupt drain, acquires the scoped update-interrupt
-// fast-shutdown lease, and returns an epoch-fenced wait closure to run
-// asynchronously. Any subsequent EndUpdateDrain or bridge disconnect cancels
-// the wait context, advances the epoch, and releases only the update-interrupt
-// fast-shutdown lease without disturbing a concurrent terminal shutdown.
+// fast-shutdown lease before canceling in-flight work, and returns an
+// epoch-fenced wait closure to run asynchronously. Any subsequent
+// EndUpdateDrain or bridge disconnect cancels the wait context, advances the
+// epoch, and releases only the update-interrupt fast-shutdown lease without
+// disturbing a concurrent terminal shutdown.
 func (c *controlController) StartUpdateInterrupt(reason string) func() {
 	c.updateDrainMu.Lock()
 	if c.terminalShuttingDown || c.daemon == nil {
@@ -1892,16 +1910,23 @@ func (c *controlController) StartUpdateInterrupt(reason string) func() {
 		return nil
 	}
 	prevCancel := c.updateInterruptCancel
+	var acquiredFastShutdown func()
+	if c.updateInterruptFastShutdownDrop == nil {
+		acquiredFastShutdown = native.AcquireFastShutdown()
+	}
 	daemonEpoch, ok := c.daemon.BeginUpdateInterrupt(reason)
 	if !ok {
+		if acquiredFastShutdown != nil {
+			acquiredFastShutdown()
+		}
 		c.updateDrainMu.Unlock()
 		return nil
 	}
+	if acquiredFastShutdown != nil {
+		c.updateInterruptFastShutdownDrop = acquiredFastShutdown
+	}
 	c.updateDrainEpoch++
 	ctrlEpoch := c.updateDrainEpoch
-	if c.updateInterruptFastShutdownDrop == nil {
-		c.updateInterruptFastShutdownDrop = native.AcquireFastShutdown()
-	}
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
 	c.updateInterruptCancel = waitCancel
 	waitHook := c.updateInterruptWaitHook
