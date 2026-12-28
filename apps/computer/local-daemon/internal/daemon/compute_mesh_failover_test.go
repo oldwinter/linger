@@ -792,3 +792,162 @@ func TestComputeMeshFutureNewcomerNeverPromotesViaSnapshotRoundTrip(t *testing.T
 		t.Fatalf("mesh_status failover_target_id = %q, want empty", got)
 	}
 }
+
+func TestComputeMeshR9LiveBatchPinningAndEventTimeInvalidation(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	now := t0
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	setNow := func(ts time.Time) {
+		clockMu.Lock()
+		now = ts
+		clockMu.Unlock()
+	}
+
+	ctrl := NewLocalAiController("comp-mac-24gb")
+	ctrl.now = clock
+	ctrl.gameMode = computemesh.NewGameModeYieldController(computemesh.GameModeConfig{
+		Enabled:                       true,
+		EnterHoldDuration:             5 * time.Second,
+		CooldownDuration:              30 * time.Second,
+		ExternalGPUUtilThresholdPct:   65.0,
+		FullscreenGPUUtilThresholdPct: 45.0,
+		Now:                           clock,
+	})
+
+	extGPU := 85.0
+	ctrl.SetForegroundProbe(func(context.Context) computemesh.ForegroundContext {
+		return computemesh.ForegroundContext{
+			ProcessName:        "Cyberpunk2077",
+			IsFullscreen:       true,
+			ExternalGPUUtilPct: &extGPU,
+		}
+	})
+	telemetryProv := &fakeMeshTelemetryProvider{}
+	telemetryProv.Set(wire.SystemTelemetrySnapshot{
+		ObservedAt: now.Format(time.RFC3339),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "uma",
+			Thermal:      wire.SystemTelemetryThermal{State: "nominal"},
+		},
+	})
+	ctrl.SetSystemTelemetry(telemetryProv)
+
+	vramTotal := uint64(24) << 30
+	vramFree := uint64(18) << 30
+	vramUsed := uint64(6) << 30
+	peerSnap := wire.SystemTelemetrySnapshot{
+		ObservedAt: now.Format(time.RFC3339),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "discrete",
+			Memory: wire.SystemTelemetryMemory{
+				TotalBytes:        vramTotal,
+				UsedBytes:         vramUsed,
+				FreeHeadroomBytes: vramFree,
+				VramTotalBytes:    &vramTotal,
+				VramUsedBytes:     &vramUsed,
+				VramFreeBytes:     &vramFree,
+				MemoryPressure:    "normal",
+			},
+			Thermal: wire.SystemTelemetryThermal{State: "nominal"},
+		},
+	}
+
+	// 1. P2-1: single batch at t0 with live 500ms A + explicit 500ms A@t0 + 64 live 600ms URLs.
+	urlA := "http://100.64.30.1:18100/v1"
+	alts := make([]computemesh.PeerEndpoint, 0, 65)
+	alts = append(alts, computemesh.PeerEndpoint{
+		Source:     computemesh.DiscoverySourceTailscale,
+		URL:        urlA,
+		RTTMs:      500.0,
+		MeasuredAt: t0,
+	})
+	for i := 1; i <= 64; i++ {
+		alts = append(alts, computemesh.PeerEndpoint{
+			Source: computemesh.DiscoverySourceTailscale,
+			URL:    "http://100.64.31." + itoaSmall(i) + ":18100/v1",
+			RTTMs:  600.0,
+		})
+	}
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-batch",
+		DisplayName:     "Batch Peer",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceTailscale,
+		EndpointURL:     urlA,
+		RTTMs:           500.0,
+		AltEndpoints:    alts,
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer batch: %v", err)
+	}
+	_, _ = ctrl.RefreshComputeMeshOnce(context.Background())
+
+	// At +1s, stale explicit 9ms A@t0 must NOT become eligible or attract Game-Mode migration.
+	setNow(t0.Add(time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-batch",
+		DisplayName:     "Batch Peer",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceTailscale,
+		EndpointURL:     urlA,
+		RTTMs:           9.0,
+		RTTMeasuredAt:   t0,
+		LastSeenAt:      clock(),
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer stale A@t0: %v", err)
+	}
+	if _, ok := ctrl.MeshRouter().SelectFailoverPeer(); ok {
+		t.Fatal("stale 9ms A@t0 became failover target after 65-key live batch")
+	}
+
+	// 2. P2-3: explicit +1s invalidation delivered at +4s must allow genuinely newer +3s 9ms sample at +5s,
+	// letting Game-Mode migrate cleanly instead of pausing locally.
+	setNow(t0.Add(4 * time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-batch",
+		DisplayName:     "Batch Peer",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceTailscale,
+		EndpointURL:     urlA,
+		RTTMs:           -1.0,
+		RTTMeasuredAt:   t0.Add(time.Second),
+		LastSeenAt:      clock(),
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer +1s invalid at +4s: %v", err)
+	}
+	setNow(t0.Add(5 * time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-batch",
+		DisplayName:     "Batch Peer",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceTailscale,
+		EndpointURL:     urlA,
+		RTTMs:           9.0,
+		RTTMeasuredAt:   t0.Add(3 * time.Second),
+		LastSeenAt:      clock(),
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer +3s valid at +5s: %v", err)
+	}
+	setNow(t0.Add(6 * time.Second))
+	_, act := ctrl.RefreshComputeMeshOnce(context.Background())
+	if act.Kind != computemesh.YieldActionMigrateToPeer || act.TargetPeerID != "peer-batch" {
+		t.Fatalf("Game-Mode failed to migrate to peer-batch with genuine +3s valid RTT: %+v", act)
+	}
+}
+
+func itoaSmall(n int) string {
+	if n < 10 {
+		return string(rune('0' + n))
+	}
+	return string([]rune{rune('0' + n/10), rune('0' + n%10)})
+}
