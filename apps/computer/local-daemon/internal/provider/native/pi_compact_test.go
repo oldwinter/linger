@@ -1339,9 +1339,12 @@ func TestPiCompactionModelClassificationCanonicalParity(t *testing.T) {
 
 	localIDs := []string{
 		"localmodels/localmodels-agent",
+		"localmodels/localmodels-byok-custom",
+		"localmodels-library/localmodels-byok-custom",
 		"localmodels-lib-qwen3/qwen3-8b-4bit",
 		"localmodels-lib-omlx-qwen35/Qwen3.5-9B-oQ4e",
 		"localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		"localmodels-lib-omlx-qwen36/localmodels-byok-Qwen3.6",
 		"localmodels-library/localmodels-lib-gemma/gemma3-12b",
 		"localmodels-library/qwen3.5-9b",
 		"localmodels-llm/qwen3-8b",
@@ -1349,6 +1352,7 @@ func TestPiCompactionModelClassificationCanonicalParity(t *testing.T) {
 		"llama.cpp/qwen3.gguf",
 		"llamacpp/llama-3.1-8b.gguf",
 		"omlx/qwen3-coder-30b",
+		"omlx/localmodels-byok-Qwen3.6",
 		"omlx-local/qwen3.5-9b",
 		"o-mlx/qwen3.5-9b",
 		"o-mlx-local/qwen3.5-9b",
@@ -1359,6 +1363,7 @@ func TestPiCompactionModelClassificationCanonicalParity(t *testing.T) {
 		"lm-studio/gemma3-12b",
 		"local:qwen3-8b",
 		"extgw-magpie/omlx/qwen3.5-9b",
+		"extgw-magpie/omlx/localmodels-byok-qwen",
 		"extgw-magpie/o-mlx/qwen3.5-9b",
 		"extgw-magpie/omlx-server/qwen3.5-9b",
 		"extgw-magpie/omlx-serve/qwen3.5-9b",
@@ -1392,11 +1397,9 @@ func TestPiCompactionModelClassificationCanonicalParity(t *testing.T) {
 		"localmodels-byok/claude-sonnet-4-6",
 		"localmodels-byok-openai/gpt-5.4",
 		"localmodels/localmodels-byok",
+		"localmodels/localmodels-byok/gpt-5",
 		"localmodels-library/localmodels-byok",
 		"localmodels-library/localmodels-byok/claude-sonnet-4-6",
-		"omlx/localmodels-byok/claude-sonnet-4-6",
-		"local:localmodels-byok/gpt-5",
-		"extgw-magpie/omlx/localmodels-byok/gpt-5",
 	}
 	for _, id := range byokIDs {
 		if !IsByokPiModel(id) {
@@ -1415,6 +1418,7 @@ func TestPiCompactionModelClassificationCanonicalParity(t *testing.T) {
 	cloudAndInvalidIDs := []string{
 		"",
 		"   ",
+		"localmodels-byok-foo",
 		"anthropic/claude-sonnet-4",
 		"openai/gpt-4o",
 		"openrouter/openai/gpt-5",
@@ -1429,6 +1433,9 @@ func TestPiCompactionModelClassificationCanonicalParity(t *testing.T) {
 		"extgw-magpie/omlx/",
 	}
 	for _, id := range cloudAndInvalidIDs {
+		if IsByokPiModel(id) {
+			t.Fatalf("IsByokPiModel(%q) = true, want false", id)
+		}
 		if IsLocalPiCompactionModel(id) {
 			t.Fatalf("IsLocalPiCompactionModel(%q) = true, want false", id)
 		}

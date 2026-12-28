@@ -83,7 +83,9 @@ func TestPiRequestOptionsNeedsExtensionAndSerialization(t *testing.T) {
 func TestApplyLocalOMLXRequestOptionsWiringAndCloudGuard(t *testing.T) {
 	t.Parallel()
 
-	// 1. Local oMLX Qwen3.6 fast path (effort=none or DisableThinking=true).
+	// 1. Local oMLX Qwen3.6 fast path (effort=none or DisableThinking=true)
+	// populates SamplingDefaults without turning defaults into explicit overrides
+	// so saved Pi samplingParams / samplingParamsByThinkingLevel survive.
 	fast := ApplyLocalOMLXRequestOptions(
 		PiRequestOptions{},
 		"localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
@@ -91,16 +93,25 @@ func TestApplyLocalOMLXRequestOptionsWiringAndCloudGuard(t *testing.T) {
 		"none",
 	)
 	if !fast.LocalModel ||
-		fast.Temperature == nil || *fast.Temperature != 0.7 ||
-		fast.TopP == nil || *fast.TopP != 0.8 ||
-		fast.TopK == nil || *fast.TopK != 20 ||
-		fast.MinP == nil || *fast.MinP != 0.0 ||
-		fast.PresencePenalty == nil || *fast.PresencePenalty != 0.5 ||
-		fast.RepetitionPenalty == nil || *fast.RepetitionPenalty != 1.0 {
-		t.Fatalf("unexpected Qwen3.6 fast oMLX options: %+v", fast)
+		!fast.NeedsExtension() ||
+		fast.Temperature != nil ||
+		fast.TopP != nil ||
+		fast.TopK != nil ||
+		fast.MinP != nil ||
+		fast.PresencePenalty != nil ||
+		fast.RepetitionPenalty != nil ||
+		fast.SamplingDefaults == nil ||
+		fast.SamplingDefaults.Temperature == nil || *fast.SamplingDefaults.Temperature != 0.7 ||
+		fast.SamplingDefaults.TopP == nil || *fast.SamplingDefaults.TopP != 0.8 ||
+		fast.SamplingDefaults.TopK == nil || *fast.SamplingDefaults.TopK != 20 ||
+		fast.SamplingDefaults.MinP == nil || *fast.SamplingDefaults.MinP != 0.0 ||
+		fast.SamplingDefaults.PresencePenalty == nil || *fast.SamplingDefaults.PresencePenalty != 0.5 ||
+		fast.SamplingDefaults.RepetitionPenalty == nil || *fast.SamplingDefaults.RepetitionPenalty != 1.0 {
+		t.Fatalf("unexpected Qwen3.6 fast oMLX options: %+v (defaults=%+v)", fast, fast.SamplingDefaults)
 	}
 
-	// 2. Local oMLX Qwen3.6 think path (effort=medium) preserves caller overrides.
+	// 2. Local oMLX Qwen3.6 think path (effort=medium) preserves explicit caller
+	// overrides in top-level fields and leaves unset fields in SamplingDefaults.
 	callerTemp := 0.25
 	callerTopK := 12
 	think := ApplyLocalOMLXRequestOptions(
@@ -116,16 +127,24 @@ func TestApplyLocalOMLXRequestOptionsWiringAndCloudGuard(t *testing.T) {
 	)
 	if !think.LocalModel ||
 		think.Temperature == nil || *think.Temperature != 0.25 ||
-		think.TopP == nil || *think.TopP != 0.95 ||
 		think.TopK == nil || *think.TopK != 12 ||
-		think.MinP == nil || *think.MinP != 0.0 ||
-		think.PresencePenalty == nil || *think.PresencePenalty != 0.0 ||
-		think.RepetitionPenalty == nil || *think.RepetitionPenalty != 1.0 ||
+		think.TopP != nil ||
+		think.MinP != nil ||
+		think.PresencePenalty != nil ||
+		think.RepetitionPenalty != nil ||
+		think.SamplingDefaults == nil ||
+		think.SamplingDefaults.Temperature != nil ||
+		think.SamplingDefaults.TopK != nil ||
+		think.SamplingDefaults.TopP == nil || *think.SamplingDefaults.TopP != 0.95 ||
+		think.SamplingDefaults.MinP == nil || *think.SamplingDefaults.MinP != 0.0 ||
+		think.SamplingDefaults.PresencePenalty == nil || *think.SamplingDefaults.PresencePenalty != 0.0 ||
+		think.SamplingDefaults.RepetitionPenalty == nil || *think.SamplingDefaults.RepetitionPenalty != 1.0 ||
 		think.ReasoningBudgetField != "reasoning_budget" {
-		t.Fatalf("unexpected Qwen3.6 think oMLX options: %+v", think)
+		t.Fatalf("unexpected Qwen3.6 think oMLX options: %+v (defaults=%+v)", think, think.SamplingDefaults)
 	}
 
-	// 3. Invalid non-finite / out-of-range caller overrides fall back cleanly to profile defaults.
+	// 3. Invalid non-finite / out-of-range caller overrides are stripped so
+	// fallback SamplingDefaults apply without clobbering saved Pi settings.
 	badTemp := math.NaN()
 	badTopP := 3.1
 	badTopK := -1
@@ -135,10 +154,28 @@ func TestApplyLocalOMLXRequestOptionsWiringAndCloudGuard(t *testing.T) {
 		"omlx",
 		"none",
 	)
-	if sanitized.Temperature == nil || *sanitized.Temperature != 0.7 ||
-		sanitized.TopP == nil || *sanitized.TopP != 0.8 ||
-		sanitized.TopK == nil || *sanitized.TopK != 20 {
-		t.Fatalf("invalid overrides were not sanitized back to defaults: %+v", sanitized)
+	if sanitized.Temperature != nil ||
+		sanitized.TopP != nil ||
+		sanitized.TopK != nil ||
+		sanitized.SamplingDefaults == nil ||
+		sanitized.SamplingDefaults.Temperature == nil || *sanitized.SamplingDefaults.Temperature != 0.7 ||
+		sanitized.SamplingDefaults.TopP == nil || *sanitized.SamplingDefaults.TopP != 0.8 ||
+		sanitized.SamplingDefaults.TopK == nil || *sanitized.SamplingDefaults.TopK != 20 {
+		t.Fatalf("invalid overrides were not sanitized cleanly to SamplingDefaults: %+v (defaults=%+v)", sanitized, sanitized.SamplingDefaults)
+	}
+
+	// 3b. Local model whose model-ID starts with "localmodels-byok-" stays local.
+	localByokPrefix := ApplyLocalOMLXRequestOptions(
+		PiRequestOptions{},
+		"localmodels-lib-omlx-qwen36/localmodels-byok-Qwen3.6",
+		"omlx",
+		"none",
+	)
+	if !IsLocalOMLXModel("localmodels-lib-omlx-qwen36/localmodels-byok-Qwen3.6", "omlx") ||
+		!localByokPrefix.LocalModel ||
+		localByokPrefix.SamplingDefaults == nil ||
+		localByokPrefix.SamplingDefaults.TopK == nil || *localByokPrefix.SamplingDefaults.TopK != 20 {
+		t.Fatalf("local model with localmodels-byok- name prefix was misclassified: %+v", localByokPrefix)
 	}
 
 	// 4. Cloud, BYOK, and external gateway models NEVER receive local oMLX samplers.
@@ -171,8 +208,61 @@ func TestApplyLocalOMLXRequestOptionsWiringAndCloudGuard(t *testing.T) {
 		)
 		if got.LocalModel || got.Temperature != nil || got.TopP != nil ||
 			got.TopK != nil || got.MinP != nil ||
-			got.PresencePenalty != nil || got.RepetitionPenalty != nil {
+			got.PresencePenalty != nil || got.RepetitionPenalty != nil ||
+			got.SamplingDefaults != nil {
 			t.Fatalf("cloud/BYOK model %q leaked local samplers: %+v", cloudModel, got)
 		}
+	}
+}
+
+func TestPiModelSessionSignatureRoundTripPrecisionAndSanitization(t *testing.T) {
+	t.Parallel()
+
+	rt := PiModelRuntime{
+		Executable:  "/bin/pi",
+		Version:     "1.5.2",
+		Model:       "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine: "omlx",
+	}
+	base := PiModelCall{
+		Session:      "s",
+		Instructions: "Rules.",
+		Effort:       "none",
+	}
+
+	// 5th-decimal float differences must invalidate resident session reuse.
+	p1, p2 := 0.81231, 0.81232
+	c1, c2 := base, base
+	c1.TopP, c2.TopP = &p1, &p2
+	if piModelSessionSignature(rt, c1) == piModelSessionSignature(rt, c2) {
+		t.Fatal("piModelSessionSignature collapsed top_p 0.81231 and 0.81232")
+	}
+
+	// Invalid out-of-range value (sanitized to default 0.8) must NOT collide with
+	// a valid value (0.99999) that rounds to the same 4-decimal string.
+	badP, validP := 1.00001, 0.99999
+	cBad, cValid := base, base
+	cBad.TopP, cValid.TopP = &badP, &validP
+	if piModelSessionSignature(rt, cBad) == piModelSessionSignature(rt, cValid) {
+		t.Fatal("piModelSessionSignature collapsed invalid top_p 1.00001 and valid 0.99999")
+	}
+	// Invalid top_p sanitizes to the same effective options as omitted top_p.
+	if piModelSessionSignature(rt, cBad) != piModelSessionSignature(rt, base) {
+		t.Fatal("sanitized invalid top_p should match omitted top_p effective signature")
+	}
+
+	// Signed zero (-0.0 vs +0.0) canonicalizes cleanly.
+	negZero, posZero := math.Copysign(0, -1), 0.0
+	cNeg, cPos := base, base
+	cNeg.Temperature, cPos.Temperature = &negZero, &posZero
+	if piModelSessionSignature(rt, cNeg) != piModelSessionSignature(rt, cPos) {
+		t.Fatal("piModelSessionSignature diverged on -0.0 vs +0.0")
+	}
+
+	// Warmup flag remains excluded from the signature so Turn 1 reuses warm sessions.
+	cWarm := c1
+	cWarm.Warmup = true
+	if piModelSessionSignature(rt, cWarm) != piModelSessionSignature(rt, c1) {
+		t.Fatal("Warmup must not change piModelSessionSignature")
 	}
 }

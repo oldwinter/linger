@@ -1090,6 +1090,212 @@ it("handles Pi wire thinking controls, json_object, and per-request FIFO attribu
       ),
     ).toBeUndefined();
   }
+
+  // 6. R3 P2-1a: Out-of-order 1-token warmup HTTP 200 BEFORE injected A fails
+  // via message_start + message_end HTTP 422 must preserve A's attribution and
+  // disable future reaction-gear injection.
+  {
+    const { emit } = makeHarness(
+      "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    const reqA = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(reqA.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+    // Overlapping 1-token warmup completes FIRST with HTTP 200.
+    expect(
+      emit("before_provider_request", { payload: { max_tokens: 1 } }, localCtx),
+    ).toBeUndefined();
+    emit("after_provider_response", { status: 200, headers: {} }, localCtx);
+    // Injected A fails pre-stream with HTTP 422 through message_start/message_end.
+    const errMsg = {
+      role: "assistant",
+      stopReason: "error",
+      errorMessage: JSON.stringify({ status: 422 }),
+    };
+    emit("message_start", { message: errMsg }, localCtx);
+    emit("message_end", { message: errMsg }, localCtx);
+    emit("agent_end", {});
+    emit("agent_start", {});
+    emit("tool_result", cleanUiResult);
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ),
+    ).toBeUndefined();
+  }
+
+  // 7. R3 P2-1b: Out-of-order warmup HTTP 200 BEFORE injected A's direct
+  // after_provider_response HTTP 422 also disables future injection.
+  {
+    const { emit } = makeHarness(
+      "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    const reqA = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(reqA.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+    expect(
+      emit("before_provider_request", { payload: { max_tokens: 1 } }, localCtx),
+    ).toBeUndefined();
+    emit("after_provider_response", { status: 200, headers: {} }, localCtx);
+    emit("after_provider_response", { status: 422, headers: {} }, localCtx);
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ),
+    ).toBeUndefined();
+  }
+
+  // 8. R3 P2-1c: When injected A gets HTTP 200 and streams cleanly while
+  // warmup B is still in flight, B's late HTTP 422 on the next turn must NOT
+  // disable the next injected request A2.
+  {
+    const { emit } = makeHarness(
+      "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    const reqA = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(reqA.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+    expect(
+      emit("before_provider_request", { payload: { max_tokens: 1 } }, localCtx),
+    ).toBeUndefined();
+    // A receives HTTP 200 and streams to completion.
+    emit("after_provider_response", { status: 200, headers: {} }, localCtx);
+    emit("message_start", { message: { role: "assistant" } }, localCtx);
+    emit(
+      "message_end",
+      { message: { role: "assistant", stopReason: "stop" } },
+      localCtx,
+    );
+    // Next turn sends injected A2; warmup B then returns a late HTTP 422.
+    emit("tool_result", cleanUiResult);
+    const reqA2 = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(reqA2.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+    emit("after_provider_response", { status: 422, headers: {} }, localCtx);
+    // A2 finishes cleanly -> model MUST remain enabled on the following turn.
+    emit("message_start", { message: { role: "assistant" } }, localCtx);
+    emit(
+      "message_end",
+      { message: { role: "assistant", stopReason: "stop" } },
+      localCtx,
+    );
+    const nextTurn = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(nextTurn.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+  }
+
+  // 9. R3 P2-1d: Consuming HTTP 200 followed by message_start for request A1
+  // must NOT double-consume a second pending injected request A2.
+  {
+    const { emit } = makeHarness(
+      "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    const reqA1 = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(reqA1.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+    const reqA2 = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(reqA2.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+    // A1 receives 200 + message_start + message_end(stop).
+    emit("after_provider_response", { status: 200, headers: {} }, localCtx);
+    emit("message_start", { message: { role: "assistant" } }, localCtx);
+    emit(
+      "message_end",
+      { message: { role: "assistant", stopReason: "stop" } },
+      localCtx,
+    );
+    // A2 then fails pre-stream with 422 -> MUST still disable the model.
+    const errA2 = {
+      role: "assistant",
+      stopReason: "error",
+      errorMessage: JSON.stringify({ status: 422 }),
+    };
+    emit("message_start", { message: errA2 }, localCtx);
+    emit("message_end", { message: errA2 }, localCtx);
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: { max_tokens: 4096 } },
+        localCtx,
+      ),
+    ).toBeUndefined();
+  }
+
+  // 10. R3 P2-1e: An evicted warmup's late HTTP 422 must NOT disable an
+  // unrelated newer injected request.
+  {
+    const { emit } = makeHarness(
+      "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+      "reasoning_budget",
+    );
+    emit("tool_result", cleanUiResult);
+    for (let i = 0; i < 18; i += 1) {
+      expect(
+        emit(
+          "before_provider_request",
+          { payload: { max_tokens: 1 } },
+          localCtx,
+        ),
+      ).toBeUndefined();
+    }
+    const injectedA = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(injectedA.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+    // 17 warmups return 200, then the 18th (evicted) warmup returns late 422.
+    for (let i = 0; i < 17; i += 1) {
+      emit("after_provider_response", { status: 200, headers: {} }, localCtx);
+    }
+    emit("after_provider_response", { status: 422, headers: {} }, localCtx);
+    // Injected A completes cleanly -> model must remain enabled.
+    emit("message_start", { message: { role: "assistant" } }, localCtx);
+    emit(
+      "message_end",
+      { message: { role: "assistant", stopReason: "stop" } },
+      localCtx,
+    );
+    const nextTurn = emit(
+      "before_provider_request",
+      { payload: { max_tokens: 4096 } },
+      localCtx,
+    ) as Record<string, unknown>;
+    expect(nextTurn.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
+  }
 });
 
 it("skips keepOne masking in real Pi when post-edit fallback would trigger premature threshold auto-compaction", async () => {

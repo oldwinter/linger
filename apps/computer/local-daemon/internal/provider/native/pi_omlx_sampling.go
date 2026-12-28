@@ -760,33 +760,59 @@ func IsLocalOMLXModel(model, localEngine string) bool {
 	return IsOMLXLocalEngine(localEngine)
 }
 
+func canonicalOptionalFloat64(v *float64, valid func(float64) bool) *float64 {
+	if v == nil || !valid(*v) {
+		return nil
+	}
+	f := *v
+	if f == 0 {
+		f = 0
+	}
+	return omlxFloat64Ptr(f)
+}
+
+func canonicalOptionalNonNegInt(v *int) *int {
+	if v == nil || *v < 0 {
+		return nil
+	}
+	return omlxIntPtr(*v)
+}
+
+func sanitizePiSamplingDefaults(defaults *PiSamplingDefaults) *PiSamplingDefaults {
+	if defaults == nil {
+		return nil
+	}
+	clean := &PiSamplingDefaults{
+		Temperature:       canonicalOptionalFloat64(defaults.Temperature, isValidOMLXTemperature),
+		TopP:              canonicalOptionalFloat64(defaults.TopP, isValidOMLXTopP),
+		TopK:              canonicalOptionalNonNegInt(defaults.TopK),
+		MinP:              canonicalOptionalFloat64(defaults.MinP, isValidOMLXMinP),
+		PresencePenalty:   canonicalOptionalFloat64(defaults.PresencePenalty, isValidOMLXPresencePenalty),
+		RepetitionPenalty: canonicalOptionalFloat64(defaults.RepetitionPenalty, isValidOMLXRepetitionPenalty),
+	}
+	if !clean.hasAny() {
+		return nil
+	}
+	return clean
+}
+
 func sanitizePiRequestOptionsSampling(opts PiRequestOptions) PiRequestOptions {
-	if opts.Temperature != nil && !isValidOMLXTemperature(*opts.Temperature) {
-		opts.Temperature = nil
-	}
-	if opts.TopP != nil && !isValidOMLXTopP(*opts.TopP) {
-		opts.TopP = nil
-	}
-	if opts.TopK != nil && *opts.TopK < 0 {
-		opts.TopK = nil
-	}
-	if opts.MinP != nil && !isValidOMLXMinP(*opts.MinP) {
-		opts.MinP = nil
-	}
-	if opts.PresencePenalty != nil && !isValidOMLXPresencePenalty(*opts.PresencePenalty) {
-		opts.PresencePenalty = nil
-	}
-	if opts.RepetitionPenalty != nil && !isValidOMLXRepetitionPenalty(*opts.RepetitionPenalty) {
-		opts.RepetitionPenalty = nil
-	}
+	opts.Temperature = canonicalOptionalFloat64(opts.Temperature, isValidOMLXTemperature)
+	opts.TopP = canonicalOptionalFloat64(opts.TopP, isValidOMLXTopP)
+	opts.TopK = canonicalOptionalNonNegInt(opts.TopK)
+	opts.MinP = canonicalOptionalFloat64(opts.MinP, isValidOMLXMinP)
+	opts.PresencePenalty = canonicalOptionalFloat64(opts.PresencePenalty, isValidOMLXPresencePenalty)
+	opts.RepetitionPenalty = canonicalOptionalFloat64(opts.RepetitionPenalty, isValidOMLXRepetitionPenalty)
+	opts.SamplingDefaults = sanitizePiSamplingDefaults(opts.SamplingDefaults)
 	opts.ReasoningBudgetField = strings.TrimSpace(opts.ReasoningBudgetField)
 	return opts
 }
 
-// ApplyLocalOMLXRequestOptions seeds PiRequestOptions with the canonical oMLX
-// family sampling profile (respecting explicit caller overrides) when targeting
-// a local oMLX model, and strictly prevents local-only samplers from leaking
-// onto cloud or BYOK models.
+// ApplyLocalOMLXRequestOptions populates PiRequestOptions.SamplingDefaults with
+// the canonical oMLX family sampling profile for unset fields (preserving the
+// precedence: explicit call options > saved Pi model settings > family defaults)
+// when targeting a local oMLX model, and strictly prevents local-only samplers
+// from leaking onto cloud or BYOK models.
 func ApplyLocalOMLXRequestOptions(opts PiRequestOptions, model, localEngine, effort string) PiRequestOptions {
 	opts = sanitizePiRequestOptionsSampling(opts)
 	if !IsLocalOMLXModel(model, localEngine) {
@@ -799,6 +825,15 @@ func ApplyLocalOMLXRequestOptions(opts PiRequestOptions, model, localEngine, eff
 			opts.MinP = nil
 			opts.PresencePenalty = nil
 			opts.RepetitionPenalty = nil
+			if opts.SamplingDefaults != nil {
+				opts.SamplingDefaults.TopK = nil
+				opts.SamplingDefaults.MinP = nil
+				opts.SamplingDefaults.PresencePenalty = nil
+				opts.SamplingDefaults.RepetitionPenalty = nil
+				if !opts.SamplingDefaults.hasAny() {
+					opts.SamplingDefaults = nil
+				}
+			}
 		}
 		return opts
 	}
@@ -811,44 +846,58 @@ func ApplyLocalOMLXRequestOptions(opts PiRequestOptions, model, localEngine, eff
 	profile := ResolveOMLXProfile(model, "", 0)
 	profileReq := OMLXProfileRequestForThinkingLevel(profile, effectiveLevel)
 
-	overrides := make(map[string]any, 6)
+	defaults := &PiSamplingDefaults{}
+	if opts.SamplingDefaults != nil {
+		*defaults = *opts.SamplingDefaults
+	}
+	if opts.Temperature == nil && defaults.Temperature == nil {
+		if v, ok := profileReq.Settings["temperature"].(float64); ok && isValidOMLXTemperature(v) {
+			defaults.Temperature = omlxFloat64Ptr(v)
+		}
+	}
+	if opts.TopP == nil && defaults.TopP == nil {
+		if v, ok := profileReq.Settings["top_p"].(float64); ok && isValidOMLXTopP(v) {
+			defaults.TopP = omlxFloat64Ptr(v)
+		}
+	}
+	if opts.TopK == nil && defaults.TopK == nil {
+		if v, ok := profileReq.Settings["top_k"].(int); ok && v >= 0 {
+			defaults.TopK = omlxIntPtr(v)
+		}
+	}
+	if opts.MinP == nil && defaults.MinP == nil {
+		if v, ok := profileReq.Settings["min_p"].(float64); ok && isValidOMLXMinP(v) {
+			defaults.MinP = omlxFloat64Ptr(v)
+		}
+	}
+	if opts.PresencePenalty == nil && defaults.PresencePenalty == nil {
+		if v, ok := profileReq.Settings["presence_penalty"].(float64); ok && isValidOMLXPresencePenalty(v) {
+			defaults.PresencePenalty = omlxFloat64Ptr(v)
+		}
+	}
+	if opts.RepetitionPenalty == nil && defaults.RepetitionPenalty == nil {
+		if v, ok := profileReq.Settings["repetition_penalty"].(float64); ok && isValidOMLXRepetitionPenalty(v) {
+			defaults.RepetitionPenalty = omlxFloat64Ptr(v)
+		}
+	}
 	if opts.Temperature != nil {
-		overrides["temperature"] = *opts.Temperature
+		defaults.Temperature = nil
 	}
 	if opts.TopP != nil {
-		overrides["top_p"] = *opts.TopP
+		defaults.TopP = nil
 	}
 	if opts.TopK != nil {
-		overrides["top_k"] = *opts.TopK
+		defaults.TopK = nil
 	}
 	if opts.MinP != nil {
-		overrides["min_p"] = *opts.MinP
+		defaults.MinP = nil
 	}
 	if opts.PresencePenalty != nil {
-		overrides["presence_penalty"] = *opts.PresencePenalty
+		defaults.PresencePenalty = nil
 	}
 	if opts.RepetitionPenalty != nil {
-		overrides["repetition_penalty"] = *opts.RepetitionPenalty
+		defaults.RepetitionPenalty = nil
 	}
-
-	merged := mergeOMLXSettingsMap(profileReq.Settings, overrides)
-	if v, ok := merged["temperature"].(float64); ok && isValidOMLXTemperature(v) {
-		opts.Temperature = omlxFloat64Ptr(v)
-	}
-	if v, ok := merged["top_p"].(float64); ok && isValidOMLXTopP(v) {
-		opts.TopP = omlxFloat64Ptr(v)
-	}
-	if v, ok := merged["top_k"].(int); ok && v >= 0 {
-		opts.TopK = omlxIntPtr(v)
-	}
-	if v, ok := merged["min_p"].(float64); ok && isValidOMLXMinP(v) {
-		opts.MinP = omlxFloat64Ptr(v)
-	}
-	if v, ok := merged["presence_penalty"].(float64); ok && isValidOMLXPresencePenalty(v) {
-		opts.PresencePenalty = omlxFloat64Ptr(v)
-	}
-	if v, ok := merged["repetition_penalty"].(float64); ok && isValidOMLXRepetitionPenalty(v) {
-		opts.RepetitionPenalty = omlxFloat64Ptr(v)
-	}
+	opts.SamplingDefaults = sanitizePiSamplingDefaults(defaults)
 	return opts
 }

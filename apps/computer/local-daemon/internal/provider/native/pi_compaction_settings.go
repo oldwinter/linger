@@ -80,22 +80,40 @@ func IsExternalGatewayPiModel(modelID string) bool {
 	return lower == "extgw-magpie" || strings.HasPrefix(lower, "extgw-magpie/")
 }
 
-// IsByokPiModel reports whether modelID targets a Daemon-managed BYOK model
-// (including localmodels-byok, localmodels-byok/*, localmodels-byok-*/*,
-// localmodels/localmodels-byok, and localmodels-library/localmodels-byok).
+// IsByokPiModel reports whether modelID targets a Daemon-managed BYOK model.
+// It matches internal/localmodels.IsByokRuntimeModel (exact "localmodels-byok",
+// "localmodels-byok/*", or legacy "*/localmodels-byok") and provider-position
+// BYOK prefixes ("localmodels-byok-<provider>/<model>" and legacy
+// "localmodels-library/localmodels-byok*/<model>"), without misclassifying
+// local models whose model-ID segment begins with "localmodels-byok-" (such as
+// "localmodels-lib-omlx-qwen36/localmodels-byok-Qwen3.6").
 func IsByokPiModel(modelID string) bool {
 	lower := strings.ToLower(strings.TrimSpace(modelID))
 	if lower == "" {
 		return false
 	}
-	for _, rawSeg := range strings.Split(lower, "/") {
-		seg := strings.TrimSpace(rawSeg)
-		if seg == "localmodels-byok" || strings.HasPrefix(seg, "localmodels-byok-") {
-			return true
-		}
-		if colonIdx := strings.IndexByte(seg, ':'); colonIdx >= 0 {
-			after := strings.TrimSpace(seg[colonIdx+1:])
-			if after == "localmodels-byok" || strings.HasPrefix(after, "localmodels-byok-") {
+	if lower == "localmodels-byok" ||
+		strings.HasSuffix(lower, "/localmodels-byok") ||
+		strings.HasPrefix(lower, "localmodels-byok/") {
+		return true
+	}
+	provider, rest, hasSlash := strings.Cut(lower, "/")
+	if !hasSlash {
+		return false
+	}
+	provider = strings.TrimSpace(provider)
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return false
+	}
+	if strings.HasPrefix(provider, "localmodels-byok-") {
+		return true
+	}
+	if provider == "localmodels-library" || provider == "localmodels" {
+		innerProvider, innerRest, hasInner := strings.Cut(rest, "/")
+		if hasInner && strings.TrimSpace(innerRest) != "" {
+			innerProvider = strings.TrimSpace(innerProvider)
+			if innerProvider == "localmodels-byok" || strings.HasPrefix(innerProvider, "localmodels-byok-") {
 				return true
 			}
 		}

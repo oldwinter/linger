@@ -491,3 +491,207 @@ it("enforces Pi wire thinking controls, strictest mixed budget alias, local-only
   }) as Record<string, unknown>;
   expect(Object.hasOwn(invalidPosFracOut, "top_k")).toBe(false);
 });
+
+it("preserves saved Pi sampling overrides below explicit call options, keeps localmodels-byok-* model names local, and clamps nested reasoning budgets without conflicting keys", async () => {
+  // 1. P2-2: Precedence is explicit call options > saved payload settings > sampling_defaults.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      local_model: true,
+      top_p: 0.55,
+      sampling_defaults: {
+        temperature: 0.7,
+        top_p: 0.8,
+        top_k: 20,
+        min_p: 0,
+        presence_penalty: 0.5,
+        repetition_penalty: 1,
+      },
+    }),
+  );
+  const precedenceEmit = await loadHooks(30);
+  const localOmlxCtx = {
+    model: {
+      provider: "localmodels-lib-omlx-qwen36",
+      id: "Qwen3.6-35B-A3B",
+      baseUrl: "http://127.0.0.1:8000/v1",
+    },
+  };
+  const merged = precedenceEmit(
+    "before_provider_request",
+    {
+      payload: {
+        model: "Qwen3.6-35B-A3B",
+        temperature: 0.17,
+        top_p: 0.83,
+        top_k: 0,
+        min_p: 0.1,
+      },
+    },
+    localOmlxCtx,
+  ) as Record<string, unknown>;
+  expect(merged).toMatchObject({
+    temperature: 0.17, // saved > default (0.7)
+    top_p: 0.55, // explicit > saved (0.83) > default (0.8)
+    top_k: 0, // saved 0 > default (20)
+    min_p: 0.1, // saved > default (0)
+    presence_penalty: 0.5, // unset -> default
+    repetition_penalty: 1, // unset -> default
+  });
+
+  // 2. P3-2: Local model whose model-ID starts with "localmodels-byok-" stays
+  // local, while true BYOK provider/alias selectors still block local samplers.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      sampling_defaults: {
+        temperature: 0.7,
+        top_p: 0.8,
+        top_k: 20,
+        min_p: 0,
+        presence_penalty: 0.5,
+        repetition_penalty: 1,
+      },
+    }),
+  );
+  const byokPrefixEmit = await loadHooks(31);
+  const localByokNameOut = byokPrefixEmit(
+    "before_provider_request",
+    { payload: { model: "localmodels-byok-Qwen3.6" } },
+    {
+      model: {
+        provider: "localmodels-lib-omlx-qwen36",
+        id: "localmodels-byok-Qwen3.6",
+        baseUrl: "http://127.0.0.1:8000/v1",
+      },
+    },
+  ) as Record<string, unknown>;
+  expect(localByokNameOut).toMatchObject({
+    temperature: 0.7,
+    top_p: 0.8,
+    top_k: 20,
+    min_p: 0,
+    presence_penalty: 0.5,
+    repetition_penalty: 1,
+  });
+
+  for (const byokCase of [
+    {
+      payload: { model: "Qwen3.6" },
+      ctx: { model: { provider: "localmodels-byok", id: "Qwen3.6" } },
+    },
+    {
+      payload: { model: "localmodels-byok" },
+      ctx: { model: { provider: "localmodels", id: "localmodels-byok" } },
+    },
+    {
+      payload: { model: "localmodels-byok" },
+      ctx: {
+        model: { provider: "localmodels-library", id: "localmodels-byok" },
+      },
+    },
+    {
+      payload: { model: "gpt-4o" },
+      ctx: { model: { provider: "localmodels-byok-openai", id: "gpt-4o" } },
+    },
+  ]) {
+    const out = byokPrefixEmit(
+      "before_provider_request",
+      { payload: byokCase.payload },
+      byokCase.ctx,
+    ) as Record<string, unknown>;
+    for (const localOnly of [
+      "top_k",
+      "min_p",
+      "presence_penalty",
+      "repetition_penalty",
+    ]) {
+      expect(out, JSON.stringify(byokCase)).not.toHaveProperty(localOnly);
+    }
+  }
+
+  // 3. P3-3: Nested reasoning/thinking budgets clamp consistently against
+  // top-level configured and payload budgets without emitting conflicting keys.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ reasoning_budget_tokens: 512 }),
+  );
+  const nestedBudgetEmit = await loadHooks(32);
+
+  // Nested tighter (32) + configured 512 -> preserves 32 only, no top-level 512.
+  const nestedCases = [
+    {
+      input: { reasoning: { max_tokens: 32 } },
+      expected: { reasoning: { max_tokens: 32 } },
+    },
+    {
+      input: { reasoning: { budget: 32 } },
+      expected: { reasoning: { budget: 32 } },
+    },
+    {
+      input: { thinking: { budget_tokens: 32 } },
+      expected: { thinking: { budget_tokens: 32 } },
+    },
+    {
+      input: { thinking: { type: "enabled", budget_tokens: 32 } },
+      expected: { thinking: { type: "enabled", budget_tokens: 32 } },
+    },
+    {
+      input: { reasoning: { max_tokens: 1024 } },
+      expected: { reasoning: { max_tokens: 512 } },
+    },
+    {
+      input: { thinking: { type: "enabled", budget_tokens: 1024 } },
+      expected: { thinking: { type: "enabled", budget_tokens: 512 } },
+    },
+    // Nested 32 + top-level 512 in payload -> clamps to single 32, strips top-level.
+    {
+      input: { thinking: { budget_tokens: 32 }, reasoning_budget_tokens: 512 },
+      expected: { thinking: { budget_tokens: 32 } },
+    },
+    // Top-level 32 + nested 512 in payload -> clamps to single 32, strips nested.
+    {
+      input: { thinking: { budget_tokens: 512 }, reasoning_budget_tokens: 32 },
+      expected: { reasoning_budget_tokens: 32 },
+    },
+    // Mixed nested (reasoning.budget=32 vs thinking.budget_tokens=64) -> keeps strictest 32 only.
+    {
+      input: { reasoning: { budget: 32 }, thinking: { budget_tokens: 64 } },
+      expected: { reasoning: { budget: 32 } },
+    },
+  ];
+  for (const tc of nestedCases) {
+    const snapshot = structuredClone(tc.input);
+    const out = nestedBudgetEmit("before_provider_request", {
+      payload: tc.input,
+    }) as Record<string, unknown>;
+    expect(out, JSON.stringify(tc.input)).toEqual(tc.expected);
+    // Input nested objects must never be mutated in place.
+    expect(tc.input).toEqual(snapshot);
+  }
+
+  // Non-positive nested budget disables thinking -> skips budget injection.
+  for (const disabledNested of [
+    { reasoning: { budget: 0 } },
+    { thinking: { max_tokens: 0 } },
+  ]) {
+    const out = nestedBudgetEmit("before_provider_request", {
+      payload: disabledNested,
+    }) as Record<string, unknown>;
+    expect(out).not.toHaveProperty("reasoning_budget_tokens");
+  }
+
+  // Explicit reasoning_budget_field + nested 32 -> routes 32 to explicit field and strips nested budget.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      reasoning_budget_tokens: 512,
+      reasoning_budget_field: "thinking_budget_tokens",
+    }),
+  );
+  const explicitNestedEmit = await loadHooks(33);
+  const routedNested = explicitNestedEmit("before_provider_request", {
+    payload: { reasoning: { max_tokens: 32 }, reasoning_budget_tokens: 256 },
+  }) as Record<string, unknown>;
+  expect(routedNested).toEqual({ thinking_budget_tokens: 32 });
+});

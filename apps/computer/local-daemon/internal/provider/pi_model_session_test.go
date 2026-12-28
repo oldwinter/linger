@@ -499,6 +499,190 @@ func TestModelInvokerPiResidentSessionLocalOMLXSamplingLoopback(t *testing.T) {
 	}
 }
 
+func TestModelInvokerPiResidentSessionSavedPrecisionAndByokPrefixRealCLI(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture launches the POSIX pnpm Pi shim")
+	}
+	pi, err := filepath.Abs("../../../node_modules/.bin/pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(pi); err != nil {
+		t.Skip("install Computer's pinned Pi with pnpm install to run the real Pi CLI fixture")
+	}
+	root := t.TempDir()
+	capturedCh := make(chan piCapturedHTTPRequest, 12)
+	var reqCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body map[string]any
+		if req.URL.Path != "/v1/chat/completions" || json.NewDecoder(req.Body).Decode(&body) != nil {
+			t.Error("unexpected Pi model request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		n := reqCount.Add(1)
+		capturedCh <- piCapturedHTTPRequest{Body: body, Headers: req.Header.Clone()}
+		w.Header().Set("Content-Type", "text/event-stream")
+		reply := fmt.Sprintf(`{"speech":"reply-%d","tool_calls":[]}`, n)
+		_, _ = fmt.Fprintf(w, `data: {"id":"test-%d","object":"chat.completion.chunk","created":1,"model":"Qwen3.6-35B-A3B","choices":[{"index":0,"delta":{"role":"assistant","content":%q},"finish_reason":null}]}
+
+data: {"id":"test-%d","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":%d,"completion_tokens":12,"total_tokens":%d}}
+
+data: [DONE]
+
+`, n, reply, n, 100*n, 100*n+12)
+	}))
+	defer server.Close()
+
+	modelsJSON := fmt.Sprintf(`{"providers":{"localmodels-lib-omlx-qwen36":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"Qwen3.6-35B-A3B","contextWindow":65536,"maxTokens":8192},{"id":"Qwen3.6-PartialSaved","samplingParams":{"temperature":0.17,"top_p":0.83,"top_k":13},"samplingParamsByThinkingLevel":{"off":{"top_k":11}},"contextWindow":65536,"maxTokens":8192},{"id":"Qwen3.6-FullSaved","samplingParams":{"temperature":0.17,"top_p":0.83,"top_k":13,"min_p":0.1,"presence_penalty":0.25,"repetition_penalty":1.3},"samplingParamsByThinkingLevel":{"off":{"top_k":11}},"contextWindow":65536,"maxTokens":8192},{"id":"localmodels-byok-Qwen3.6","contextWindow":65536,"maxTokens":8192}]}}}`, server.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(root, "models.json"), []byte(modelsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "settings.json"), []byte(`{"defaultProvider":"localmodels-lib-omlx-qwen36","defaultModel":"Qwen3.6-35B-A3B"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stableWorkDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	invoker := ModelInvoker{
+		TempBase:      root,
+		StableWorkDir: stableWorkDir,
+		PiSessions:    &PiSessions{Root: filepath.Join(t.TempDir(), "pi-sessions")},
+		Lookup: func(_ context.Context, runtimeType string) (ModelInvokeRuntime, bool, error) {
+			return ModelInvokeRuntime{
+				ExecutablePath: pi,
+				Environment:    map[string]string{"HOME": root, "PI_CODING_AGENT_DIR": root, "PATH": os.Getenv("PATH")},
+			}, runtimeType == "pi", nil
+		},
+	}
+	defer invoker.Close()
+
+	schema := json.RawMessage(`{"type":"object","properties":{"speech":{"type":"string"},"tool_calls":{"type":"array"}},"required":["speech","tool_calls"]}`)
+
+	// 1. Resident precision & invalid-to-valid refresh: 5th-decimal top_p changes
+	// (0.81231 -> 0.81232) and invalid (1.00001 -> fallback 0.8) to valid
+	// (0.99999) immediately take effect without serving stale sampling values.
+	for idx, tc := range []struct {
+		reqTopP  float64
+		wantTopP float64
+	}{
+		{reqTopP: 0.81231, wantTopP: 0.81231},
+		{reqTopP: 0.81232, wantTopP: 0.81232},
+		{reqTopP: 1.00001, wantTopP: 0.8},
+		{reqTopP: 0.99999, wantTopP: 0.99999},
+	} {
+		p := tc.reqTopP
+		resPrec := invoker.Invoke(t.Context(), ModelInvokeRequest{
+			RuntimeType:        "pi",
+			Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+			LocalEngine:        "omlx",
+			Mode:               ModelInvokeStructured,
+			ReasoningEffort:    "none",
+			TopP:               &p,
+			Instructions:       "Short voice assistant.",
+			Input:              fmt.Sprintf("precision turn %d", idx+1),
+			OutputSchema:       schema,
+			PiNativeJSONSchema: true,
+			SessionKey:         "voice-live:real-pi-precision",
+			StreamDeltas:       true,
+			Timeout:            15 * time.Second,
+		})
+		if resPrec.Outcome != ModelInvokeCompleted || !resPrec.StatefulSession {
+			t.Fatalf("real Pi resident precision turn %d = %+v", idx+1, resPrec)
+		}
+		reqPrec := <-capturedCh
+		if reqPrec.Body["top_p"] != tc.wantTopP {
+			t.Fatalf("real Pi resident precision turn %d top_p = %v, want %v (body=%+v)", idx+1, reqPrec.Body["top_p"], tc.wantTopP, reqPrec.Body)
+		}
+	}
+
+	// 2. All six saved values survive intact over family defaults in resident mode.
+	resFullSaved := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-FullSaved",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Short voice assistant.",
+		Input:              "full saved turn",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		SessionKey:         "voice-live:real-pi-full-saved",
+		StreamDeltas:       true,
+		Timeout:            15 * time.Second,
+	})
+	if resFullSaved.Outcome != ModelInvokeCompleted || !resFullSaved.StatefulSession {
+		t.Fatalf("real Pi resident full saved = %+v", resFullSaved)
+	}
+	reqFullSaved := <-capturedCh
+	if reqFullSaved.Body["temperature"] != 0.17 ||
+		reqFullSaved.Body["top_p"] != 0.83 ||
+		reqFullSaved.Body["top_k"] != float64(11) ||
+		reqFullSaved.Body["min_p"] != 0.1 ||
+		reqFullSaved.Body["presence_penalty"] != 0.25 ||
+		reqFullSaved.Body["repetition_penalty"] != 1.3 {
+		t.Fatalf("real Pi resident full saved sampling overwritten: %+v", reqFullSaved.Body)
+	}
+
+	// 3. Partial saved overrides survive while unset extended samplers receive profile defaults.
+	resSaved := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-PartialSaved",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Short voice assistant.",
+		Input:              "partial saved turn",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		SessionKey:         "voice-live:real-pi-partial-saved",
+		StreamDeltas:       true,
+		Timeout:            15 * time.Second,
+	})
+	if resSaved.Outcome != ModelInvokeCompleted || !resSaved.StatefulSession {
+		t.Fatalf("real Pi resident partial saved = %+v", resSaved)
+	}
+	reqSaved := <-capturedCh
+	if reqSaved.Body["temperature"] != 0.17 ||
+		reqSaved.Body["top_p"] != 0.83 ||
+		reqSaved.Body["top_k"] != float64(11) ||
+		reqSaved.Body["min_p"] != 0.0 ||
+		reqSaved.Body["presence_penalty"] != 0.5 ||
+		reqSaved.Body["repetition_penalty"] != 1.0 {
+		t.Fatalf("real Pi resident partial saved mismatch: %+v", reqSaved.Body)
+	}
+
+	// 4. Local model named "localmodels-byok-*" retains oMLX sampling in resident mode.
+	resByokPrefix := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/localmodels-byok-Qwen3.6",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Short voice assistant.",
+		Input:              "byok-prefix local turn",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		SessionKey:         "voice-live:real-pi-byok-prefix",
+		StreamDeltas:       true,
+		Timeout:            15 * time.Second,
+	})
+	if resByokPrefix.Outcome != ModelInvokeCompleted || !resByokPrefix.StatefulSession {
+		t.Fatalf("real Pi resident localmodels-byok-* model = %+v", resByokPrefix)
+	}
+	reqByokPrefix := <-capturedCh
+	if reqByokPrefix.Body["temperature"] != 0.7 ||
+		reqByokPrefix.Body["top_p"] != 0.8 ||
+		reqByokPrefix.Body["top_k"] != float64(20) ||
+		reqByokPrefix.Body["min_p"] != 0.0 ||
+		reqByokPrefix.Body["presence_penalty"] != 0.5 ||
+		reqByokPrefix.Body["repetition_penalty"] != 1.0 {
+		t.Fatalf("real Pi resident localmodels-byok-* local model omitted samplers: %+v", reqByokPrefix.Body)
+	}
+}
+
 func TestModelInvokerPiResidentSessionLocalOMLXSamplingRealCLI(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {

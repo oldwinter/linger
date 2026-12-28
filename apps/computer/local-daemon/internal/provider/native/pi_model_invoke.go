@@ -70,6 +70,27 @@ func WritePiOMLXCacheStoreOffExtension(scratchDir string) (string, error) {
 	return extPath, nil
 }
 
+// PiSamplingDefaults carries family-level sampling fallbacks applied only when
+// neither the caller nor Pi's saved model settings (samplingParams /
+// samplingParamsByThinkingLevel) already specify a field.
+type PiSamplingDefaults struct {
+	Temperature       *float64 `json:"temperature,omitempty"`
+	TopP              *float64 `json:"top_p,omitempty"`
+	TopK              *int     `json:"top_k,omitempty"`
+	MinP              *float64 `json:"min_p,omitempty"`
+	PresencePenalty   *float64 `json:"presence_penalty,omitempty"`
+	RepetitionPenalty *float64 `json:"repetition_penalty,omitempty"`
+}
+
+func (d *PiSamplingDefaults) hasAny() bool {
+	return d != nil && (d.Temperature != nil ||
+		d.TopP != nil ||
+		d.TopK != nil ||
+		d.MinP != nil ||
+		d.PresencePenalty != nil ||
+		d.RepetitionPenalty != nil)
+}
+
 // PiRequestOptions configures outbound provider request overrides injected by
 // the embedded before_provider_request Pi extension.
 type PiRequestOptions struct {
@@ -83,6 +104,7 @@ type PiRequestOptions struct {
 	MinP                  *float64            `json:"min_p,omitempty"`
 	PresencePenalty       *float64            `json:"presence_penalty,omitempty"`
 	RepetitionPenalty     *float64            `json:"repetition_penalty,omitempty"`
+	SamplingDefaults      *PiSamplingDefaults `json:"sampling_defaults,omitempty"`
 	MaxTokens             int                 `json:"max_tokens,omitempty"`
 	DisableThinking       bool                `json:"disable_thinking,omitempty"`
 	LocalModel            bool                `json:"local_model,omitempty"`
@@ -100,6 +122,7 @@ func (o PiRequestOptions) NeedsExtension() bool {
 		o.MinP != nil ||
 		o.PresencePenalty != nil ||
 		o.RepetitionPenalty != nil ||
+		o.SamplingDefaults.hasAny() ||
 		o.MaxTokens > 0 ||
 		o.DisableThinking
 }

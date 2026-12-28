@@ -1156,6 +1156,170 @@ func TestModelInvokerPiOneShotLocalOMLXSamplingAndCloudGuardLoopback(t *testing.
 	}
 }
 
+func TestModelInvokerPiOneShotSavedSamplingAndByokPrefixRealCLI(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture launches the POSIX pnpm Pi shim")
+	}
+	pi, err := filepath.Abs("../../../node_modules/.bin/pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(pi); err != nil {
+		t.Skip("install Computer's pinned Pi with pnpm install to run the real Pi CLI fixture")
+	}
+	root := t.TempDir()
+	capturedCh := make(chan piCapturedHTTPRequest, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body map[string]any
+		if req.URL.Path != "/v1/chat/completions" || json.NewDecoder(req.Body).Decode(&body) != nil {
+			t.Error("unexpected Pi model request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		capturedCh <- piCapturedHTTPRequest{Body: body, Headers: req.Header.Clone()}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, `data: {"id":"test","object":"chat.completion.chunk","created":1,"model":"Qwen3.6-35B-A3B","choices":[{"index":0,"delta":{"role":"assistant","content":"{\"answer\":\"ok\"}"},"finish_reason":null}]}
+
+data: {"id":"test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`)
+	}))
+	defer server.Close()
+
+	modelsJSON := fmt.Sprintf(`{"providers":{"localmodels-lib-omlx-qwen36":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"Qwen3.6-35B-A3B","samplingParams":{"temperature":0.17,"top_p":0.83,"top_k":13},"samplingParamsByThinkingLevel":{"off":{"top_k":11}},"contextWindow":65536,"maxTokens":8192},{"id":"Qwen3.6-FullSaved","samplingParams":{"temperature":0.17,"top_p":0.83,"top_k":13,"min_p":0.1,"presence_penalty":0.25,"repetition_penalty":1.3},"samplingParamsByThinkingLevel":{"off":{"top_k":11}},"contextWindow":65536,"maxTokens":8192},{"id":"localmodels-byok-Qwen3.6","contextWindow":65536,"maxTokens":8192}]}}}`, server.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(root, "models.json"), []byte(modelsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "settings.json"), []byte(`{"defaultProvider":"localmodels-lib-omlx-qwen36","defaultModel":"Qwen3.6-35B-A3B"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stableWorkDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	invoker := ModelInvoker{
+		TempBase:      root,
+		StableWorkDir: stableWorkDir,
+		Lookup: func(_ context.Context, runtimeType string) (ModelInvokeRuntime, bool, error) {
+			return ModelInvokeRuntime{
+				ExecutablePath: pi,
+				Environment:    map[string]string{"HOME": root, "PI_CODING_AGENT_DIR": root, "PATH": os.Getenv("PATH")},
+			}, runtimeType == "pi", nil
+		},
+	}
+
+	schema := json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}`)
+
+	// 1. All six saved values survive intact over family defaults.
+	resFullSaved := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-FullSaved",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Return JSON.",
+		Input:              "Say ok.",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		Timeout:            15 * time.Second,
+	})
+	if resFullSaved.Outcome != ModelInvokeCompleted {
+		t.Fatalf("real Pi one-shot full-saved invoke = %+v", resFullSaved)
+	}
+	reqFullSaved := <-capturedCh
+	if reqFullSaved.Body["temperature"] != 0.17 ||
+		reqFullSaved.Body["top_p"] != 0.83 ||
+		reqFullSaved.Body["top_k"] != float64(11) ||
+		reqFullSaved.Body["min_p"] != 0.1 ||
+		reqFullSaved.Body["presence_penalty"] != 0.25 ||
+		reqFullSaved.Body["repetition_penalty"] != 1.3 {
+		t.Fatalf("real Pi one-shot full saved sampling overwritten: %+v", reqFullSaved.Body)
+	}
+
+	// 2. Partial saved overrides survive while unset extended samplers receive profile defaults.
+	resSaved := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Return JSON.",
+		Input:              "Say ok.",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		Timeout:            15 * time.Second,
+	})
+	if resSaved.Outcome != ModelInvokeCompleted {
+		t.Fatalf("real Pi one-shot partial-saved invoke = %+v", resSaved)
+	}
+	reqSaved := <-capturedCh
+	if reqSaved.Body["temperature"] != 0.17 ||
+		reqSaved.Body["top_p"] != 0.83 ||
+		reqSaved.Body["top_k"] != float64(11) ||
+		reqSaved.Body["min_p"] != 0.0 ||
+		reqSaved.Body["presence_penalty"] != 0.5 ||
+		reqSaved.Body["repetition_penalty"] != 1.0 {
+		t.Fatalf("real Pi one-shot partial saved sampling mismatch: %+v", reqSaved.Body)
+	}
+
+	// 3. Explicit call option overrides saved setting without disturbing other saved/default fields.
+	explicitTopP := 0.55
+	resExplicit := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		TopP:               &explicitTopP,
+		Instructions:       "Return JSON.",
+		Input:              "Say ok.",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		Timeout:            15 * time.Second,
+	})
+	if resExplicit.Outcome != ModelInvokeCompleted {
+		t.Fatalf("real Pi one-shot explicit override invoke = %+v", resExplicit)
+	}
+	reqExplicit := <-capturedCh
+	if reqExplicit.Body["temperature"] != 0.17 ||
+		reqExplicit.Body["top_p"] != 0.55 ||
+		reqExplicit.Body["top_k"] != float64(11) ||
+		reqExplicit.Body["min_p"] != 0.0 ||
+		reqExplicit.Body["presence_penalty"] != 0.5 ||
+		reqExplicit.Body["repetition_penalty"] != 1.0 {
+		t.Fatalf("real Pi one-shot explicit override mismatch: %+v", reqExplicit.Body)
+	}
+
+	// 4. Local model whose model-ID starts with "localmodels-byok-" retains oMLX sampling.
+	resByokPrefix := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/localmodels-byok-Qwen3.6",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Return JSON.",
+		Input:              "Say ok.",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		Timeout:            15 * time.Second,
+	})
+	if resByokPrefix.Outcome != ModelInvokeCompleted {
+		t.Fatalf("real Pi one-shot localmodels-byok-* model invoke = %+v", resByokPrefix)
+	}
+	reqByokPrefix := <-capturedCh
+	if reqByokPrefix.Body["temperature"] != 0.7 ||
+		reqByokPrefix.Body["top_p"] != 0.8 ||
+		reqByokPrefix.Body["top_k"] != float64(20) ||
+		reqByokPrefix.Body["min_p"] != 0.0 ||
+		reqByokPrefix.Body["presence_penalty"] != 0.5 ||
+		reqByokPrefix.Body["repetition_penalty"] != 1.0 {
+		t.Fatalf("real Pi one-shot localmodels-byok-* local model omitted samplers: %+v", reqByokPrefix.Body)
+	}
+}
+
 func TestModelInvokerPiLocalOMLXSamplingAndCloudGuardRealCLI(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {

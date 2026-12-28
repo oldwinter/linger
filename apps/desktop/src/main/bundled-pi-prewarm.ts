@@ -109,24 +109,38 @@ const LOCAL_PI_MODEL_PREFIXES = [
 ] as const;
 
 /**
- * Reports whether modelId targets a Daemon-managed BYOK model (including legacy
- * localmodels/localmodels-byok and localmodels-library/localmodels-byok),
- * matching Go's IsByokPiModel.
+ * Reports whether modelId targets a Daemon-managed BYOK model, matching Go's
+ * IsByokPiModel (exact "localmodels-byok", "localmodels-byok/*", legacy
+ * "* /localmodels-byok", and provider-position "localmodels-byok-* /<model>"
+ * without misclassifying local model names prefixed with "localmodels-byok-").
  */
 export function isByokPiModelId(modelId: string): boolean {
   const lower = modelId.trim().toLowerCase();
   if (!lower) return false;
-  for (const rawSeg of lower.split("/")) {
-    const seg = rawSeg.trim();
-    if (seg === "localmodels-byok" || seg.startsWith("localmodels-byok-")) {
-      return true;
-    }
-    const colonIdx = seg.indexOf(":");
-    if (colonIdx >= 0) {
-      const after = seg.slice(colonIdx + 1).trim();
+  if (
+    lower === "localmodels-byok" ||
+    lower.endsWith("/localmodels-byok") ||
+    lower.startsWith("localmodels-byok/")
+  ) {
+    return true;
+  }
+  const slashIdx = lower.indexOf("/");
+  if (slashIdx < 0) return false;
+  const provider = lower.slice(0, slashIdx).trim();
+  const rest = lower.slice(slashIdx + 1).trim();
+  if (!rest) return false;
+  if (provider.startsWith("localmodels-byok-")) {
+    return true;
+  }
+  if (provider === "localmodels-library" || provider === "localmodels") {
+    const innerSlash = rest.indexOf("/");
+    if (innerSlash > 0) {
+      const innerProvider = rest.slice(0, innerSlash).trim();
+      const innerRest = rest.slice(innerSlash + 1).trim();
       if (
-        after === "localmodels-byok" ||
-        after.startsWith("localmodels-byok-")
+        innerRest !== "" &&
+        (innerProvider === "localmodels-byok" ||
+          innerProvider.startsWith("localmodels-byok-"))
       ) {
         return true;
       }
@@ -291,7 +305,7 @@ const STRIPPED_ENV_KEYS = new Set([
 ]);
 
 const WINDOWS_ABS_DRIVE_RE = /^[A-Za-z]:[\\/]/u;
-const WINDOWS_ABS_UNC_RE = /^\\\\[^\\/]+\\[^\\/]+/u;
+const WINDOWS_ABS_UNC_RE = /^[\\/]{2}[^\\/]+[\\/][^\\/]+/u;
 
 function isAbsoluteForPlatform(
   filePath: string,

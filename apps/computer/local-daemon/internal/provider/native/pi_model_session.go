@@ -151,6 +151,25 @@ type piModelSession struct {
 	requestedThinking string
 }
 
+func piModelCallRequestOptions(runtime PiModelRuntime, call PiModelCall) PiRequestOptions {
+	reqOpts := PiRequestOptions{
+		ReasoningBudgetTokens: call.PiReasoningBudgetTokens,
+		ReasoningBudgetField:  call.PiReasoningBudgetField,
+		Temperature:           call.Temperature,
+		TopP:                  call.TopP,
+		TopK:                  call.TopK,
+		MinP:                  call.MinP,
+		PresencePenalty:       call.PresencePenalty,
+		RepetitionPenalty:     call.RepetitionPenalty,
+		MaxTokens:             call.MaxTokens,
+		DisableThinking:       call.PiDisableThinking,
+	}
+	if call.PiNativeJSONSchema && len(bytes.TrimSpace(call.OutputSchema)) > 0 {
+		reqOpts.Schema = call.OutputSchema
+	}
+	return ApplyLocalOMLXRequestOptions(reqOpts, runtime.Model, runtime.LocalEngine, call.Effort)
+}
+
 func piModelSessionSignature(runtime PiModelRuntime, call PiModelCall) string {
 	digest := sha256.New()
 	modePart := "text"
@@ -162,19 +181,12 @@ func piModelSessionSignature(runtime PiModelRuntime, call PiModelCall) string {
 		}
 	}
 	envPart := strings.Join(piShapeEnv(childEnvironment(runtime.Environment)), "\x00")
-	formatOptionalFloat := func(v *float64) string {
-		if v == nil || !isFiniteFloat64(*v) {
-			return "default"
-		}
-		return fmt.Sprintf("%.4f", *v)
-	}
-	formatOptionalInt := func(v *int) string {
-		if v == nil {
-			return "default"
-		}
-		return fmt.Sprint(*v)
-	}
-	tempPart := formatOptionalFloat(call.Temperature)
+	reqOpts := piModelCallRequestOptions(runtime, call)
+	sigOpts := reqOpts
+	// OutputSchema is already included verbatim below; clear Schema here so
+	// malformed raw schema bytes cannot make json.Marshal drop sampling options.
+	sigOpts.Schema = nil
+	reqOptsJSON, _ := json.Marshal(sigOpts)
 	parts := []string{
 		runtime.Executable,
 		runtime.Version,
@@ -187,16 +199,8 @@ func piModelSessionSignature(runtime PiModelRuntime, call PiModelCall) string {
 		modePart,
 		call.Instructions,
 		string(call.OutputSchema),
-		fmt.Sprint(call.PiReasoningBudgetTokens),
-		strings.TrimSpace(call.PiReasoningBudgetField),
-		tempPart,
-		formatOptionalFloat(call.TopP),
-		formatOptionalInt(call.TopK),
-		formatOptionalFloat(call.MinP),
-		formatOptionalFloat(call.PresencePenalty),
-		formatOptionalFloat(call.RepetitionPenalty),
-		fmt.Sprint(call.MaxTokens),
-		fmt.Sprint(call.PiDisableThinking),
+		fmt.Sprint(reqOpts.NeedsExtension()),
+		string(reqOptsJSON),
 		strings.TrimSpace(call.Effort),
 	}
 	for _, part := range parts {
@@ -320,22 +324,7 @@ func startPiModelSession(
 		}
 	}
 	extensionFile := ""
-	reqOpts := PiRequestOptions{
-		ReasoningBudgetTokens: call.PiReasoningBudgetTokens,
-		ReasoningBudgetField:  call.PiReasoningBudgetField,
-		Temperature:           call.Temperature,
-		TopP:                  call.TopP,
-		TopK:                  call.TopK,
-		MinP:                  call.MinP,
-		PresencePenalty:       call.PresencePenalty,
-		RepetitionPenalty:     call.RepetitionPenalty,
-		MaxTokens:             call.MaxTokens,
-		DisableThinking:       call.PiDisableThinking,
-	}
-	if call.PiNativeJSONSchema && len(bytes.TrimSpace(call.OutputSchema)) > 0 {
-		reqOpts.Schema = call.OutputSchema
-	}
-	reqOpts = ApplyLocalOMLXRequestOptions(reqOpts, runtime.Model, runtime.LocalEngine, call.Effort)
+	reqOpts := piModelCallRequestOptions(runtime, call)
 	if reqOpts.NeedsExtension() {
 		extensionFile, err = WritePiRequestOptionsExtension(opTemp.Path, reqOpts)
 		if err != nil {

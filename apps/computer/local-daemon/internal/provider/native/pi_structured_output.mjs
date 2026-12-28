@@ -10,6 +10,8 @@ const REASONING_BUDGET_FIELDS = [
   "thinking_token_budget",
   "reasoning_token_budget",
 ];
+const NESTED_THINKING_BUDGET_KEYS = ["budget_tokens", "max_tokens", "budget"];
+const NESTED_REASONING_BUDGET_KEYS = ["max_tokens", "budget_tokens", "budget"];
 const ENVELOPE_KEYS = [
   "schema",
   "messages",
@@ -26,6 +28,7 @@ const ENVELOPE_KEYS = [
   "min_p",
   "presence_penalty",
   "repetition_penalty",
+  "sampling_defaults",
   "max_tokens",
   "disable_thinking",
   "local_model",
@@ -110,6 +113,7 @@ const {
   min_p: rawMinP,
   presence_penalty: rawPresencePenalty,
   repetition_penalty: rawRepetitionPenalty,
+  sampling_defaults: rawSamplingDefaults,
   max_tokens: maxTokens,
   disable_thinking: disableThinking,
   local_model: rawLocalModel,
@@ -152,6 +156,26 @@ const presencePenalty = finiteInRange(rawPresencePenalty, -2, 2);
 const repetitionPenalty = finiteInRange(rawRepetitionPenalty, 0, 2, {
   minExclusive: true,
 });
+const samplingDefaultsObj = isPlainRecord(rawSamplingDefaults)
+  ? rawSamplingDefaults
+  : {};
+const defaultTemperature = finiteInRange(samplingDefaultsObj.temperature, 0, 2);
+const defaultTopP = finiteInRange(samplingDefaultsObj.top_p, 0, 1, {
+  minExclusive: true,
+});
+const defaultTopK = nonNegativeInt(samplingDefaultsObj.top_k);
+const defaultMinP = finiteInRange(samplingDefaultsObj.min_p, 0, 1);
+const defaultPresencePenalty = finiteInRange(
+  samplingDefaultsObj.presence_penalty,
+  -2,
+  2,
+);
+const defaultRepetitionPenalty = finiteInRange(
+  samplingDefaultsObj.repetition_penalty,
+  0,
+  2,
+  { minExclusive: true },
+);
 const omlxCacheStoreOff = process.env.LINGER_PI_OMLX_CACHE_STORE_OFF === "1";
 delete process.env.LINGER_PI_OMLX_CACHE_STORE_OFF;
 const omlxCacheOff = process.env.LINGER_PI_OMLX_CACHE_OFF === "1";
@@ -407,22 +431,37 @@ const NON_LOCAL_MODEL_APIS = new Set([
   "bedrock-converse-stream",
 ]);
 
-function isByokIdentifier(raw) {
+function isByokProviderName(raw) {
+  if (typeof raw !== "string") return false;
+  const lower = raw.trim().toLowerCase();
+  return lower === "localmodels-byok" || lower.startsWith("localmodels-byok-");
+}
+
+function isByokModelSelector(raw) {
   if (typeof raw !== "string") return false;
   const lower = raw.trim().toLowerCase();
   if (!lower) return false;
-  for (const rawSeg of lower.split("/")) {
-    const seg = rawSeg.trim();
-    if (seg === "localmodels-byok" || seg.startsWith("localmodels-byok-")) {
-      return true;
-    }
-    const colonIdx = seg.indexOf(":");
-    if (colonIdx >= 0) {
-      const after = seg.slice(colonIdx + 1).trim();
-      if (
-        after === "localmodels-byok" ||
-        after.startsWith("localmodels-byok-")
-      ) {
+  if (
+    lower === "localmodels-byok" ||
+    lower.endsWith("/localmodels-byok") ||
+    lower.startsWith("localmodels-byok/")
+  ) {
+    return true;
+  }
+  const slashIdx = lower.indexOf("/");
+  if (slashIdx < 0) return false;
+  const provider = lower.slice(0, slashIdx).trim();
+  const rest = lower.slice(slashIdx + 1).trim();
+  if (!rest) return false;
+  if (provider.startsWith("localmodels-byok-")) {
+    return true;
+  }
+  if (provider === "localmodels-library" || provider === "localmodels") {
+    const innerSlash = rest.indexOf("/");
+    if (innerSlash > 0) {
+      const innerProvider = rest.slice(0, innerSlash).trim();
+      const innerRest = rest.slice(innerSlash + 1).trim();
+      if (innerRest && isByokProviderName(innerProvider)) {
         return true;
       }
     }
@@ -451,7 +490,7 @@ function isLocalModelSelector(modelId) {
   const lower = modelId.trim().toLowerCase();
   if (
     !lower ||
-    isByokIdentifier(lower) ||
+    isByokModelSelector(lower) ||
     lower === "extgw-magpie" ||
     lower.startsWith("extgw-magpie/")
   ) {
@@ -465,11 +504,14 @@ function isLocalModelSelector(modelId) {
 function isLocalProviderName(provider, modelId) {
   const lower =
     typeof provider === "string" ? provider.trim().toLowerCase() : "";
+  const trimmedModel = typeof modelId === "string" ? modelId.trim() : "";
+  const qualified = lower && trimmedModel ? `${lower}/${trimmedModel}` : "";
   if (
     !lower ||
     lower === "extgw-magpie" ||
-    isByokIdentifier(lower) ||
-    isByokIdentifier(modelId)
+    isByokProviderName(lower) ||
+    isByokModelSelector(qualified) ||
+    isByokModelSelector(trimmedModel)
   ) {
     return false;
   }
@@ -531,10 +573,12 @@ function isLocalSamplingTarget(event, ctx, payloadModel) {
     typeof ctx?.model?.api === "string"
       ? ctx.model.api.trim().toLowerCase()
       : "";
+  const qualifiedCtx = ctxProvider && ctxId ? `${ctxProvider}/${ctxId}` : "";
   if (
-    isByokIdentifier(ctxProvider) ||
-    isByokIdentifier(ctxId) ||
-    isByokIdentifier(payloadModel)
+    isByokProviderName(ctxProvider) ||
+    isByokModelSelector(qualifiedCtx) ||
+    isByokModelSelector(ctxId) ||
+    isByokModelSelector(payloadModel)
   ) {
     return false;
   }
@@ -551,6 +595,23 @@ function isLocalSamplingTarget(event, ctx, payloadModel) {
     return true;
   }
   return isLocalModelSelector(payloadModel);
+}
+
+function hasPayloadField(payload, key) {
+  return payload[key] !== undefined && payload[key] !== null;
+}
+
+function cloneStripNestedBudgetKeys(record, keys, keepKey = "") {
+  if (!isPlainRecord(record)) {
+    return undefined;
+  }
+  const cloned = { ...record };
+  for (const key of keys) {
+    if (key !== keepKey) {
+      delete cloned[key];
+    }
+  }
+  return Object.keys(cloned).length > 0 ? cloned : undefined;
 }
 
 function isPayloadThinkingDisabled(payload) {
@@ -575,7 +636,9 @@ function isPayloadThinkingDisabled(payload) {
       payload.thinking.enabled === false ||
       isDisabledThinkingToken(payload.thinking.type) ||
       isDisabledThinkingToken(payload.thinking.effort) ||
-      isNonPositiveFiniteNumber(payload.thinking.budget_tokens)
+      NESTED_THINKING_BUDGET_KEYS.some((key) =>
+        isNonPositiveFiniteNumber(payload.thinking[key]),
+      )
     ) {
       return true;
     }
@@ -588,8 +651,9 @@ function isPayloadThinkingDisabled(payload) {
       payload.reasoning.enabled === false ||
       isDisabledThinkingToken(payload.reasoning.effort) ||
       isDisabledThinkingToken(payload.reasoning.type) ||
-      isNonPositiveFiniteNumber(payload.reasoning.max_tokens) ||
-      isNonPositiveFiniteNumber(payload.reasoning.budget_tokens)
+      NESTED_REASONING_BUDGET_KEYS.some((key) =>
+        isNonPositiveFiniteNumber(payload.reasoning[key]),
+      )
     ) {
       return true;
     }
@@ -610,14 +674,17 @@ function hasPositivePayloadBudget(payload) {
   }
   if (
     isPlainRecord(payload.thinking) &&
-    positiveTruncInt(payload.thinking.budget_tokens) !== undefined
+    NESTED_THINKING_BUDGET_KEYS.some(
+      (key) => positiveTruncInt(payload.thinking[key]) !== undefined,
+    )
   ) {
     return true;
   }
   if (
     isPlainRecord(payload.reasoning) &&
-    (positiveTruncInt(payload.reasoning.max_tokens) !== undefined ||
-      positiveTruncInt(payload.reasoning.budget_tokens) !== undefined)
+    NESTED_REASONING_BUDGET_KEYS.some(
+      (key) => positiveTruncInt(payload.reasoning[key]) !== undefined,
+    )
   ) {
     return true;
   }
@@ -846,27 +913,32 @@ export default function registerStructuredOutputExtension(pi) {
       typeof event.payload.model === "string" ? event.payload.model : "";
     const isFixedTempModel = FIXED_TEMPERATURE_MODEL_RE.test(payloadModel);
     const isAnthropic = isAnthropicTarget(payloadModel, ctx);
+    const hasExistingTopP = hasPayloadField(event.payload, "top_p");
+    const hasExistingTemp = hasPayloadField(event.payload, "temperature");
+    const effectiveTemperature =
+      temperature !== undefined
+        ? temperature
+        : !hasExistingTemp
+          ? defaultTemperature
+          : undefined;
+    const effectiveTopP =
+      topP !== undefined ? topP : !hasExistingTopP ? defaultTopP : undefined;
     const temperatureBlocked =
       isFixedTempModel ||
       isClaudeTemperatureBlocked(
         event.payload,
         payloadModel,
-        temperature,
+        effectiveTemperature,
         isAnthropic,
       );
-    const hasExistingTopP =
-      event.payload.top_p !== undefined && event.payload.top_p !== null;
-    const hasExistingTemp =
-      event.payload.temperature !== undefined &&
-      event.payload.temperature !== null;
     const allowTemperature =
-      temperature !== undefined &&
+      effectiveTemperature !== undefined &&
       !temperatureBlocked &&
       !(isAnthropic && hasExistingTopP);
     const nextPayload = {
       ...event.payload,
       ...(messages ? { messages } : {}),
-      ...(allowTemperature ? { temperature } : {}),
+      ...(allowTemperature ? { temperature: effectiveTemperature } : {}),
     };
     if (temperatureBlocked) {
       delete nextPayload.temperature;
@@ -875,29 +947,53 @@ export default function registerStructuredOutputExtension(pi) {
       if (isAnthropic) {
         if (
           !temperatureBlocked &&
-          topP !== undefined &&
+          effectiveTopP !== undefined &&
           !hasExistingTemp &&
           !hasExistingTopP &&
           nextPayload.temperature === undefined
         ) {
-          nextPayload.top_p = topP;
+          nextPayload.top_p = effectiveTopP;
         }
       } else {
-        if (topP !== undefined) {
-          nextPayload.top_p = topP;
+        if (effectiveTopP !== undefined) {
+          nextPayload.top_p = effectiveTopP;
         }
         if (isLocalSamplingTarget(event, ctx, payloadModel)) {
-          if (topK !== undefined) {
-            nextPayload.top_k = topK;
+          const effectiveTopK =
+            topK !== undefined
+              ? topK
+              : !hasPayloadField(event.payload, "top_k")
+                ? defaultTopK
+                : undefined;
+          const effectiveMinP =
+            minP !== undefined
+              ? minP
+              : !hasPayloadField(event.payload, "min_p")
+                ? defaultMinP
+                : undefined;
+          const effectivePresencePenalty =
+            presencePenalty !== undefined
+              ? presencePenalty
+              : !hasPayloadField(event.payload, "presence_penalty")
+                ? defaultPresencePenalty
+                : undefined;
+          const effectiveRepetitionPenalty =
+            repetitionPenalty !== undefined
+              ? repetitionPenalty
+              : !hasPayloadField(event.payload, "repetition_penalty")
+                ? defaultRepetitionPenalty
+                : undefined;
+          if (effectiveTopK !== undefined) {
+            nextPayload.top_k = effectiveTopK;
           }
-          if (minP !== undefined) {
-            nextPayload.min_p = minP;
+          if (effectiveMinP !== undefined) {
+            nextPayload.min_p = effectiveMinP;
           }
-          if (presencePenalty !== undefined) {
-            nextPayload.presence_penalty = presencePenalty;
+          if (effectivePresencePenalty !== undefined) {
+            nextPayload.presence_penalty = effectivePresencePenalty;
           }
-          if (repetitionPenalty !== undefined) {
-            nextPayload.repetition_penalty = repetitionPenalty;
+          if (effectiveRepetitionPenalty !== undefined) {
+            nextPayload.repetition_penalty = effectiveRepetitionPenalty;
           }
         }
       }
@@ -958,34 +1054,108 @@ export default function registerStructuredOutputExtension(pi) {
       !isPayloadThinkingDisabled(nextPayload)
     ) {
       // Emit a single reasoning-budget field clamped to the lowest positive
-      // budget so an existing tighter gear/caller cap is never raised and
-      // conflicting alias keys are never sent together.
+      // budget across both top-level aliases and nested thinking/reasoning
+      // objects so a tighter caller/gear cap is never raised and conflicting
+      // budget keys are never emitted together.
       let clampedBudget = configuredBudget;
-      let strictestExistingKey = "";
-      let strictestExistingBudget;
+      let strictestTopKey = "";
+      let strictestTopBudget;
       for (const key of allBudgetFields) {
         const existing = positiveTruncInt(nextPayload[key]);
         if (existing !== undefined) {
           if (
-            strictestExistingBudget === undefined ||
-            existing < strictestExistingBudget
+            strictestTopBudget === undefined ||
+            existing < strictestTopBudget
           ) {
-            strictestExistingBudget = existing;
-            strictestExistingKey = key;
+            strictestTopBudget = existing;
+            strictestTopKey = key;
           }
           if (existing < clampedBudget) {
             clampedBudget = existing;
           }
         }
       }
-      const targetKey =
-        explicitBudgetField || strictestExistingKey || configuredBudgetField;
-      for (const key of allBudgetFields) {
-        if (key !== targetKey) {
+      let strictestNested;
+      const scanNestedBudgets = (container, keys) => {
+        const record = nextPayload[container];
+        if (!isPlainRecord(record)) {
+          return;
+        }
+        for (const key of keys) {
+          const existing = positiveTruncInt(record[key]);
+          if (existing !== undefined) {
+            if (!strictestNested || existing < strictestNested.budget) {
+              strictestNested = { container, key, budget: existing };
+            }
+            if (existing < clampedBudget) {
+              clampedBudget = existing;
+            }
+          }
+        }
+      };
+      scanNestedBudgets("thinking", NESTED_THINKING_BUDGET_KEYS);
+      scanNestedBudgets("reasoning", NESTED_REASONING_BUDGET_KEYS);
+
+      const useNested =
+        !explicitBudgetField &&
+        strictestNested !== undefined &&
+        (strictestTopBudget === undefined ||
+          strictestNested.budget <= strictestTopBudget);
+
+      if (useNested) {
+        for (const key of allBudgetFields) {
           delete nextPayload[key];
         }
+        for (const [container, keys] of [
+          ["thinking", NESTED_THINKING_BUDGET_KEYS],
+          ["reasoning", NESTED_REASONING_BUDGET_KEYS],
+        ]) {
+          if (!isPlainRecord(nextPayload[container])) {
+            continue;
+          }
+          const keepKey =
+            strictestNested.container === container ? strictestNested.key : "";
+          const cleaned = cloneStripNestedBudgetKeys(
+            nextPayload[container],
+            keys,
+            keepKey,
+          );
+          if (cleaned) {
+            if (keepKey) {
+              cleaned[keepKey] = clampedBudget;
+            }
+            nextPayload[container] = cleaned;
+          } else {
+            delete nextPayload[container];
+          }
+        }
+      } else {
+        const targetKey =
+          explicitBudgetField || strictestTopKey || configuredBudgetField;
+        for (const key of allBudgetFields) {
+          if (key !== targetKey) {
+            delete nextPayload[key];
+          }
+        }
+        for (const [container, keys] of [
+          ["thinking", NESTED_THINKING_BUDGET_KEYS],
+          ["reasoning", NESTED_REASONING_BUDGET_KEYS],
+        ]) {
+          if (!isPlainRecord(nextPayload[container])) {
+            continue;
+          }
+          const cleaned = cloneStripNestedBudgetKeys(
+            nextPayload[container],
+            keys,
+          );
+          if (cleaned) {
+            nextPayload[container] = cleaned;
+          } else {
+            delete nextPayload[container];
+          }
+        }
+        nextPayload[targetKey] = clampedBudget;
       }
-      nextPayload[targetKey] = clampedBudget;
     }
     // A warm-up only needs the model to read the prompt. It starts this
     // process, so its request is the first one. The environment holds the mark
