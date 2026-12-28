@@ -1,6 +1,8 @@
 package skill
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"reflect"
 	"slices"
@@ -155,10 +157,47 @@ func TestParseAndClassifyAllowedToolsFailsClosedPastToolCountLimit(t *testing.T)
 	}
 	assertAllowedToolsCardInvariants(t, display100, elevated100)
 
-	// Duplicate of an existing benign token keeps the unique set at 100.
+	// Duplicate token #101 MUST still overflow, elevate, and hash every raw
+	// occurrence deterministically before display deduplication.
 	displayDup, statusDup, elevatedDup, digestDup := ParseAndClassifyAllowedTools(hundredBenign + " ReadTool001")
-	if statusDup != AllowedToolsStatusDeclared || len(elevatedDup) != 0 || len(displayDup) != 100 || digestDup != digest100 {
-		t.Fatalf("100 benign + dup = (len=%d, %q, %v, sameDigest=%v)", len(displayDup), statusDup, elevatedDup, digestDup == digest100)
+	if statusDup != AllowedToolsStatusElevated || len(elevatedDup) == 0 || len(displayDup) != maxAllowedToolsCount {
+		t.Fatalf("100 benign + dup #101 = (len=%d, %q, %v), want (100, %q, non-empty)", len(displayDup), statusDup, elevatedDup, AllowedToolsStatusElevated)
+	}
+	assertAllowedToolsCardInvariants(t, displayDup, elevatedDup)
+	if digestDup == digest100 {
+		t.Fatalf("100 benign + dup #101 canonicalDigest collided with 100-token digest")
+	}
+	_, _, _, digestDupOther := ParseAndClassifyAllowedTools(hundredBenign + " ReadTool002")
+	if digestDupOther == digestDup || digestDupOther == digest100 {
+		t.Fatalf("mutating duplicate token #101 did not change canonicalDigest")
+	}
+	if statusTwoStep, elevatedTwoStep := ClassifyAllowedTools(ParseAllowedTools(hundredBenign + " ReadTool001")); statusTwoStep != AllowedToolsStatusElevated || len(elevatedTwoStep) == 0 {
+		t.Fatalf("100 benign + dup #101 two-step = (%q, %v), want elevated", statusTwoStep, elevatedTwoStep)
+	}
+
+	// Duplicates within the 100-token budget still deduplicate for display,
+	// while hashing every raw occurrence distinctly.
+	displayDupSmall, statusDupSmall, elevatedDupSmall, digestDupSmall := ParseAndClassifyAllowedTools("Read Grep Read")
+	_, _, _, digestUniqueSmall := ParseAndClassifyAllowedTools("Read Grep")
+	if statusDupSmall != AllowedToolsStatusDeclared || len(elevatedDupSmall) != 0 || !reflect.DeepEqual(displayDupSmall, []string{"Read", "Grep"}) {
+		t.Fatalf("Read Grep Read = (%v, %q, %v)", displayDupSmall, statusDupSmall, elevatedDupSmall)
+	}
+	if digestDupSmall == digestUniqueSmall {
+		t.Fatalf("duplicate raw occurrence within cap collided with deduplicated canonicalDigest")
+	}
+
+	// 101 raw copies of a single benign token must fail closed and commit to
+	// the exact raw occurrence count.
+	repeated101 := strings.TrimSpace(strings.Repeat("Read ", 101))
+	repeated102 := strings.TrimSpace(strings.Repeat("Read ", 102))
+	displayRep101, statusRep101, elevatedRep101, digestRep101 := ParseAndClassifyAllowedTools(repeated101)
+	_, _, _, digestRep102 := ParseAndClassifyAllowedTools(repeated102)
+	if statusRep101 != AllowedToolsStatusElevated || len(elevatedRep101) == 0 {
+		t.Fatalf("101x Read = (%v, %q, %v), want elevated", displayRep101, statusRep101, elevatedRep101)
+	}
+	assertAllowedToolsCardInvariants(t, displayRep101, elevatedRep101)
+	if digestRep101 == digestRep102 {
+		t.Fatalf("101x Read and 102x Read produced identical canonicalDigest")
 	}
 
 	// Vector A: 100 benign tools + trailing elevated tools past token #100.
@@ -242,9 +281,14 @@ func TestParseAndClassifyAllowedToolsFailsClosedPastToolCountLimit(t *testing.T)
 		t.Fatalf("mutating trailing token past dedup cap did not change canonicalDigest")
 	}
 
-	// Direct ClassifyAllowedTools fails closed when passed >100 benign tokens.
+	// Direct ClassifyAllowedTools fails closed when passed >100 raw tokens,
+	// including when token #101 is a duplicate.
 	if statusDirect, elevDirect := ClassifyAllowedTools(makeBenignAllowedToolsList(101)); statusDirect != AllowedToolsStatusElevated || len(elevDirect) == 0 {
 		t.Fatalf("ClassifyAllowedTools(101 benign) = (%q, %v), want elevated", statusDirect, elevDirect)
+	}
+	directWithDup := append(makeBenignAllowedToolsList(100), "ReadTool001")
+	if statusDirectDup, elevDirectDup := ClassifyAllowedTools(directWithDup); statusDirectDup != AllowedToolsStatusElevated || len(elevDirectDup) == 0 {
+		t.Fatalf("ClassifyAllowedTools(100 benign + dup #101) = (%q, %v), want elevated", statusDirectDup, elevDirectDup)
 	}
 }
 
@@ -288,6 +332,17 @@ func TestParseAndClassifyAllowedToolsFailsClosedOnUnbalancedAndMalformedSyntax(t
 		{name: "balanced paren with padded elevated tool", raw: "Read( Bash )"},
 		{name: "balanced paren with comma-separated elevated tool", raw: "Read(foo, Write)"},
 		{name: "invalid UTF-8 byte sequence", raw: string([]byte{'R', 'e', 'a', 'd', 0xff, 'B', 'a', 's', 'h'})},
+		{name: "space-separated trailing unknown text after scope", raw: "Read(foo) extra"},
+		{name: "space-separated trailing capitalized junk after scope", raw: "Read(foo) Extra"},
+		{name: "space-separated trailing flag after scope", raw: "Read(foo) --flag"},
+		{name: "space-separated trailing words then known tool", raw: "Read(foo) extra Grep"},
+		{name: "space-separated trailing unknown scoped text after scope", raw: "Read(foo) extra(arg)"},
+		{name: "comma-delimited item with trailing unknown text after scope", raw: "Read(foo) extra, Grep"},
+		{name: "comma-delimited item with trailing known tool after scope", raw: "Read(foo) Grep, Glob"},
+		{name: "comma-delimited item with glued tool after scope", raw: "Read(foo)Bash, Grep"},
+		{name: "comma-delimited second item with trailing text after scope", raw: "Read, Read(foo) extra"},
+		{name: "newline-separated scalar with trailing text on scoped line", raw: "Read(foo) extra\nGrep"},
+		{name: "YAML-list-like scalar string with post-scope text", raw: `["Read(foo) extra"]`},
 	}
 
 	for _, tc := range cases {
@@ -347,6 +402,10 @@ func TestParseAndClassifyAllowedToolsPositiveControls(t *testing.T) {
 		{name: "balanced scope with benign space", raw: "Read(docs/my notes.md) Grep(task)", want: []string{"Read(docs/my notes.md)", "Grep(task)"}},
 		{name: "multiline YAML declaration", raw: "Read\nGrep\nRead(docs/spec.md)\n", want: []string{"Read", "Grep", "Read(docs/spec.md)"}},
 		{name: "comma-separated balanced declarations", raw: "Read(docs/spec.md), Grep(pattern), Glob", want: []string{"Read(docs/spec.md)", "Grep(pattern)", "Glob"}},
+		{name: "space-separated scoped tool followed by known tool", raw: "Read(foo) Grep", want: []string{"Read(foo)", "Grep"}},
+		{name: "space-separated scoped tool followed by mcp tool", raw: "Read(foo) mcp__docs__search", want: []string{"Read(foo)", "mcp__docs__search"}},
+		{name: "comma-delimited scoped tool followed by custom tool", raw: "Read(foo), CustomTool", want: []string{"Read(foo)", "CustomTool"}},
+		{name: "newline-separated scoped tool followed by custom tool", raw: "Read(foo)\nCustomTool", want: []string{"Read(foo)", "CustomTool"}},
 		{name: "100 unique benign tools", raw: strings.Join(makeBenignAllowedToolsList(100), " "), want: makeBenignAllowedToolsList(100)},
 	}
 
@@ -371,5 +430,119 @@ func TestParseAndClassifyAllowedToolsPositiveControls(t *testing.T) {
 				t.Fatalf("canonicalDigest not deterministic: %q vs %q", digest1, digest2)
 			}
 		})
+	}
+}
+
+func TestAllowedToolsDelimiterContextForYAMLListItemsAndScalars(t *testing.T) {
+	t.Parallel()
+
+	// YAML sequence frontmatter (`allowed-tools: ["Read(foo) extra"]`) is
+	// rejected fail-closed at frontmatter parse time because allowed-tools must
+	// remain a string scalar.
+	yamlListSkill := []byte("---\nname: demo-skill\ndescription: Demo.\nallowed-tools:\n  - \"Read(foo) extra\"\n---\n\n# Body\n")
+	if _, err := ParsePackageFrontmatter(yamlListSkill); err == nil {
+		t.Fatalf("ParsePackageFrontmatter accepted YAML sequence allowed-tools, want error")
+	}
+
+	// Single pre-split list items (e.g. YAML sequence elements passed to
+	// ClassifyAllowedTools) must fail closed on ANY non-whitespace trailing
+	// text after a scoped tool's closing ')', even if the trailing word names a
+	// known tool.
+	for _, tc := range []struct {
+		name  string
+		items []string
+	}{
+		{name: "single list item trailing extra", items: []string{"Read(foo) extra"}},
+		{name: "single list item trailing known tool", items: []string{"Read(foo) Grep"}},
+		{name: "single list item glued Bash", items: []string{"Read(foo)Bash"}},
+		{name: "single list item trailing flag", items: []string{"Read(foo) --flag"}},
+		{name: "second list item trailing extra", items: []string{"Read(foo)", "Grep(bar) extra"}},
+	} {
+		t.Run("list-negative/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			status, elevated := ClassifyAllowedTools(tc.items)
+			if status != AllowedToolsStatusElevated || len(elevated) == 0 {
+				t.Fatalf("ClassifyAllowedTools(%v) = (%q, %v), want elevated", tc.items, status, elevated)
+			}
+		})
+	}
+
+	// Clean separate list items remain declared.
+	if status, elevated := ClassifyAllowedTools([]string{"Read(foo)", "Grep", "Glob"}); status != AllowedToolsStatusDeclared || len(elevated) != 0 {
+		t.Fatalf("ClassifyAllowedTools(clean items) = (%q, %v), want declared", status, elevated)
+	}
+
+	// Space-separated scalar with scoped tool + elevated known tool parses as
+	// two distinct entries so the elevated tool is surfaced cleanly.
+	display, status, elevated, _ := ParseAndClassifyAllowedTools("Read(foo) Bash(git status)")
+	if status != AllowedToolsStatusElevated || !reflect.DeepEqual(display, []string{"Read(foo)", "Bash(git status)"}) || !reflect.DeepEqual(elevated, []string{"Bash(git status)"}) {
+		t.Fatalf("Read(foo) Bash(git status) = (%v, %q, %v)", display, status, elevated)
+	}
+
+	// Space-separated scalar with trailing unrecognized text keeps the
+	// ambiguous span intact and elevates it distinctly from comma-separated tools.
+	displayJunk, statusJunk, elevatedJunk, digestJunk := ParseAndClassifyAllowedTools("Read(foo) extra")
+	if statusJunk != AllowedToolsStatusElevated || !reflect.DeepEqual(displayJunk, []string{"Read(foo) extra"}) || !reflect.DeepEqual(elevatedJunk, []string{"Read(foo) extra"}) {
+		t.Fatalf("Read(foo) extra = (%v, %q, %v)", displayJunk, statusJunk, elevatedJunk)
+	}
+	_, statusComma, _, digestComma := ParseAndClassifyAllowedTools("Read(foo), extra")
+	if statusComma != AllowedToolsStatusDeclared || digestJunk == digestComma {
+		t.Fatalf("Read(foo) extra vs Read(foo), extra failed to separate status/digest: commaStatus=%q sameDigest=%v", statusComma, digestJunk == digestComma)
+	}
+}
+
+func baselineAllowedToolsDigest(tokens ...string) string {
+	h := sha256.New()
+	for _, token := range tokens {
+		_, _ = h.Write([]byte(token))
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func TestParseAndClassifyAllowedToolsPreservesBaselineDigestForUnchangedValidSkills(t *testing.T) {
+	t.Parallel()
+
+	hundredBenign := makeBenignAllowedToolsList(100)
+	cases := []struct {
+		name       string
+		raw        string
+		wantTokens []string
+		wantStatus string
+	}{
+		{name: "empty", raw: "", wantTokens: nil, wantStatus: AllowedToolsStatusEmpty},
+		{name: "whitespace empty", raw: "   \n\t ", wantTokens: nil, wantStatus: AllowedToolsStatusEmpty},
+		{name: "single Read", raw: "Read", wantTokens: []string{"Read"}, wantStatus: AllowedToolsStatusDeclared},
+		{name: "comma and space valid", raw: "Read, Grep Glob", wantTokens: []string{"Read", "Grep", "Glob"}, wantStatus: AllowedToolsStatusDeclared},
+		{name: "scoped balanced", raw: "Read(docs/spec.md), Grep(pattern), Glob", wantTokens: []string{"Read(docs/spec.md)", "Grep(pattern)", "Glob"}, wantStatus: AllowedToolsStatusDeclared},
+		{name: "valid elevated Bash", raw: "Read Bash(git status)", wantTokens: []string{"Read", "Bash(git status)"}, wantStatus: AllowedToolsStatusElevated},
+		{name: "100 unique benign", raw: strings.Join(hundredBenign, " "), wantTokens: hundredBenign, wantStatus: AllowedToolsStatusDeclared},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, status, _, gotDigest := ParseAndClassifyAllowedTools(tc.raw)
+			wantDigest := baselineAllowedToolsDigest(tc.wantTokens...)
+			if status != tc.wantStatus {
+				t.Fatalf("status = %q, want %q", status, tc.wantStatus)
+			}
+			if gotDigest != wantDigest {
+				t.Fatalf("canonicalDigest(%q) = %s, want baseline %s", tc.raw, gotDigest, wantDigest)
+			}
+		})
+	}
+
+	// Hardened v2 inputs must diverge from baseline NUL-delimited digests and
+	// never collide with clean baseline skills.
+	_, _, _, readDigest := ParseAndClassifyAllowedTools("Read")
+	_, _, _, readDupDigest := ParseAndClassifyAllowedTools("Read Read")
+	_, _, _, readSpaceGrepDigest := ParseAndClassifyAllowedTools("Read Grep")
+	_, _, _, readNulGrepDigest := ParseAndClassifyAllowedTools("Read\x00Grep")
+	if readDupDigest == readDigest {
+		t.Fatalf("duplicate raw occurrence collided with baseline single-Read digest")
+	}
+	if readNulGrepDigest == readSpaceGrepDigest {
+		t.Fatalf("embedded NUL token collided with baseline Read Grep digest")
 	}
 }
