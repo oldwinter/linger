@@ -714,22 +714,50 @@ describe("Memory fs-utils symlink, FIFO, boundary, and size security hardening",
     // 4. Interleaved concurrent publish + read loop observing multiple live seq values.
     let publishing = true;
     let publishCount = 3;
-    let notifyPublished: (() => void) | undefined;
-    const waitForPublishTick = () =>
-      new Promise<void>((resolve) => {
-        notifyPublished = resolve;
+    let publisherDone = false;
+    let publisherError: Error | undefined;
+    let publishWaiter:
+      | {
+          readonly resolve: () => void;
+          readonly reject: (error: Error) => void;
+        }
+      | undefined;
+    const waitForPublishTick = async (): Promise<void> => {
+      if (publisherError !== undefined) {
+        throw publisherError;
+      }
+      if (publisherDone) {
+        throw new Error("Publisher exited before wave completed");
+      }
+      await new Promise<void>((resolve, reject) => {
+        publishWaiter = { resolve, reject };
       });
+    };
     const publisher = (async () => {
-      while (publishing || publishCount < 83) {
-        publishCount += 1;
-        await writeAtomicJsonFile(
-          target,
-          { seq: publishCount, ok: true },
-          memoryRoot,
-        );
-        const notify = notifyPublished;
-        notifyPublished = undefined;
-        notify?.();
+      try {
+        while (publishing || publishCount < 83) {
+          publishCount += 1;
+          await writeAtomicJsonFile(
+            target,
+            { seq: publishCount, ok: true },
+            memoryRoot,
+          );
+          const pending = publishWaiter;
+          publishWaiter = undefined;
+          pending?.resolve();
+        }
+      } catch (error) {
+        const failure =
+          error instanceof Error ? error : new Error(String(error));
+        publisherError = failure;
+        const pending = publishWaiter;
+        publishWaiter = undefined;
+        pending?.reject(failure);
+      } finally {
+        publisherDone = true;
+        const pending = publishWaiter;
+        publishWaiter = undefined;
+        pending?.reject(new Error("Publisher exited before wave completed"));
       }
     })();
 
@@ -774,6 +802,9 @@ describe("Memory fs-utils symlink, FIFO, boundary, and size security hardening",
     } finally {
       publishing = false;
       await publisher;
+    }
+    if (publisherError !== undefined) {
+      throw publisherError;
     }
 
     expect(publishCount).toBeGreaterThanOrEqual(83);
