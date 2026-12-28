@@ -115,7 +115,10 @@ type byokPathProxy struct {
 	capabilityToken string
 	airlockActive   bool
 	creds           ByokCredentials
+	listener        net.Listener
 	server          *http.Server
+	serveDone       chan struct{}
+	closeOnce       sync.Once
 	transport       *http.Transport
 }
 
@@ -320,7 +323,9 @@ func startByokPathProxyWithAirlock(
 		Handler:           handler,
 		ReadHeaderTimeout: 30 * time.Second,
 	}
+	serveDone := make(chan struct{})
 	go func() {
+		defer close(serveDone)
 		_ = server.Serve(listener)
 	}()
 	p := &byokPathProxy{
@@ -328,7 +333,9 @@ func startByokPathProxyWithAirlock(
 		capabilityToken: capabilityToken,
 		airlockActive:   airlockActive,
 		creds:           creds,
+		listener:        listener,
 		server:          server,
+		serveDone:       serveDone,
 		transport:       ownedTransport,
 	}
 	registerActiveByokProxy(p)
@@ -438,21 +445,32 @@ func (p *byokPathProxy) Matches(creds ByokCredentials, airlockActive bool) bool 
 		p.creds.Endpoint == creds.Endpoint
 }
 
-// Close shuts down the loopback proxy server, force-closing lingering
-// streaming connections if graceful shutdown exceeds its deadline.
+// Close shuts down the loopback proxy server, synchronously closing the
+// listening socket and joining the Serve goroutine so immediate dials fail and
+// port rebinds succeed deterministically even under GOMAXPROCS=1.
 func (p *byokPathProxy) Close() {
-	if p == nil || p.server == nil {
+	if p == nil {
 		return
 	}
-	unregisterActiveByokProxy(p)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := p.server.Shutdown(ctx); err != nil {
-		_ = p.server.Close()
-	}
-	if p.transport != nil {
-		p.transport.CloseIdleConnections()
-	}
+	p.closeOnce.Do(func() {
+		unregisterActiveByokProxy(p)
+		if p.listener != nil {
+			_ = p.listener.Close()
+		}
+		if p.server != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := p.server.Shutdown(ctx); err != nil {
+				_ = p.server.Close()
+			}
+		}
+		if p.serveDone != nil {
+			<-p.serveDone
+		}
+		if p.transport != nil {
+			p.transport.CloseIdleConnections()
+		}
+	})
 }
 
 // isUpstreamTimeoutError reports whether an upstream transport error represents

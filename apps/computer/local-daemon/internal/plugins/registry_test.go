@@ -253,6 +253,59 @@ func TestVersionProbeBoundsInheritedOutput(t *testing.T) {
 	}
 }
 
+func TestVersionProbeReapsSeparateGroupHelper(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("launcher fixture requires POSIX sh")
+	}
+	dir := t.TempDir()
+	launcher := filepath.Join(dir, "launcher")
+	ready := filepath.Join(dir, "detached_pid")
+	// Spawns /bin/sleep 30 in a separate session/PGID, stays alive briefly so
+	// its parent-child lineage is observed, then outputs version and exits
+	// while the separate-group child stays running.
+	script := "#!/bin/sh\n[ \"$1\" = --version ] || exit 2\n" +
+		spawnSeparateSessionSleepSnippet +
+		"spawn_detached_sleep \"$READY\"\n" +
+		"/bin/sleep 0.15\n" +
+		"echo version\n"
+	if err := os.WriteFile(launcher, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	got := probeExecutableVersion(t.Context(), launcher, map[string]string{
+		"READY": ready,
+		"PATH":  os.Getenv("PATH"),
+	})
+	if got != "version" {
+		t.Fatalf("probeExecutableVersion = %q, want %q", got, "version")
+	}
+	if elapsed := time.Since(start); elapsed > defaultVersionTimeout+time.Second {
+		t.Fatalf("version probe exceeded bound: %v", elapsed)
+	}
+	rawPID, err := os.ReadFile(ready)
+	if err != nil {
+		t.Fatal("launcher did not start separate-group child", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || pid <= 1 {
+		t.Fatalf("invalid child pid %q: %v", string(rawPID), err)
+	}
+	child, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		_ = child.Release()
+	})
+	for deadline := time.Now().Add(2 * time.Second); child.Signal(syscall.Signal(0)) == nil; {
+		if time.Now().After(deadline) {
+			t.Fatalf("version probe left separate-group sleep helper (pid=%d) alive", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestManagerConfigurePersistsPrivateStoreProbesAndIsolatesHarnessEnv(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fake ACP server uses POSIX sh")

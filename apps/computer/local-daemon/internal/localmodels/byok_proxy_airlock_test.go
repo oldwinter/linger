@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1181,5 +1184,271 @@ func TestSubscriptionPrimaryWithSecondarySelfHostedAirlockCatalogAndFallback(t *
 		if m.ID == hostedCreds.selector() {
 			t.Fatalf("closed secondary self-hosted Airlock proxy %q must not remain in ManagedPiCatalogModels", m.ID)
 		}
+	}
+}
+
+func TestAirlockProxyCloseUnderGOMAXPROCS1ClosesSocketAndAllowsRebind(t *testing.T) {
+	// Intentionally non-parallel because it temporarily pins GOMAXPROCS(1).
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	airlock := &stubAirlockProvider{
+		cfg: &privacy.AirlockConfig{
+			Detector: privacy.NewHybridDetector(privacy.DetectorConfig{}),
+			Policy:   privacy.NewPolicyEngine(privacy.DefaultPolicyConfig()),
+			Vault:    privacy.NewVault(privacy.VaultConfig{}),
+			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		},
+	}
+	airlock.active.Store(true)
+
+	for i := range 10 {
+		stateDir := t.TempDir()
+		creds := ByokCredentials{
+			Schema:        byokCredentialsSchema,
+			Protocol:      "openai-chat",
+			BaseURL:       upstream.URL,
+			Path:          "/v1",
+			Endpoint:      "/chat/completions",
+			APIKey:        "sk-gomaxprocs1",
+			ModelID:       "gpt-4o-mini",
+			ContextWindow: 128000,
+			KeySaved:      true,
+		}
+		if err := SaveByokCredentials(stateDir, creds); err != nil {
+			t.Fatal(err)
+		}
+		writeModelSourceJSON(t, stateDir, map[string]any{
+			"schema":        modelSourceSchema,
+			"mode":          "byok",
+			"runtime":       "pi",
+			"runtime_model": creds.selector(),
+			"gateway_url":   nil,
+			"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+		})
+
+		ms := NewModelSource(ModelSourceOptions{
+			StateDirectory: stateDir,
+			HTTPClient:     upstream.Client(),
+			Airlock:        airlock,
+		})
+		if err := ms.EnsureGatewayForModel(t.Context(), "pi", creds.selector()); err != nil {
+			ms.Close()
+			t.Fatalf("iter %d EnsureGatewayForModel: %v", i, err)
+		}
+		proxyBase := readManagedPiModels(ManagedPiDir(stateDir))[creds.providerID()].BaseURL
+		parsed, err := url.Parse(proxyBase)
+		if err != nil || parsed.Host == "" {
+			ms.Close()
+			t.Fatalf("iter %d invalid proxy URL %q: %v", i, proxyBase, err)
+		}
+
+		// Close must synchronously close the listening socket and join Serve
+		// even with GOMAXPROCS=1 so immediate dials fail and rebinds succeed.
+		ms.Close()
+
+		if conn, dialErr := net.DialTimeout("tcp4", parsed.Host, 200*time.Millisecond); dialErr == nil {
+			_ = conn.Close()
+			t.Fatalf("iter %d: immediate TCP connect to %s succeeded after Close under GOMAXPROCS=1", i, parsed.Host)
+		}
+		ln, listenErr := net.Listen("tcp4", parsed.Host)
+		if listenErr != nil {
+			t.Fatalf("iter %d: immediate port rebind on %s failed after Close under GOMAXPROCS=1: %v", i, parsed.Host, listenErr)
+		}
+		_ = ln.Close()
+	}
+}
+
+func TestApplyForgetSelfHostedAfterCloseReturnsErrorAndPreservesCredentials(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	hostedCreds := ByokCredentials{
+		selfHosted:    true,
+		Schema:        byokCredentialsSchema,
+		Protocol:      "openai-chat",
+		BaseURL:       "http://127.0.0.1:18080",
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-keep-me",
+		ModelID:       "qwen3-32b",
+		ContextWindow: 65536,
+		KeySaved:      true,
+	}
+	if err := SaveByokCredentials(stateDir, hostedCreds); err != nil {
+		t.Fatal(err)
+	}
+	writeModelSourceJSON(t, stateDir, map[string]any{
+		"schema":        modelSourceSchema,
+		"mode":          hostedDiskMode,
+		"runtime":       "pi",
+		"runtime_model": hostedCreds.selector(),
+		"gateway_url":   nil,
+		"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+	})
+	credsPath := credentialsPath(stateDir, true)
+	beforeBytes, err := os.ReadFile(credsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ms := NewModelSource(ModelSourceOptions{StateDirectory: stateDir})
+	ms.Close()
+
+	if _, err := ms.Apply(t.Context(), ModelSourceApply{
+		Mode:             "byok",
+		ForgetSelfHosted: true,
+	}); err == nil {
+		t.Fatal("expected Apply(ForgetSelfHosted) after Close to return error, got nil")
+	}
+
+	afterBytes, err := os.ReadFile(credsPath)
+	if err != nil {
+		t.Fatalf("self-hosted credentials removed or unreadable after closed ForgetSelfHosted: %v", err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("self-hosted credentials mutated after closed ForgetSelfHosted")
+	}
+}
+
+func TestLegacyOversizedByokAndSelfHostedCredentialsNeverMaterializeAndStayOnDisk(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+
+	// 104-byte raw BYOK model ID -> len("localmodels-byok/") = 17, total = 121 (> 120).
+	legacyByokModel := strings.Repeat("b", 104)
+	legacyByokCreds := ByokCredentials{
+		Schema:        byokCredentialsSchema,
+		Protocol:      "openai-chat",
+		BaseURL:       "http://127.0.0.1:18081",
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-legacy-byok",
+		ModelID:       legacyByokModel,
+		ContextWindow: 128000,
+		KeySaved:      true,
+	}
+	if len(legacyByokCreds.selector()) != 121 {
+		t.Fatalf("unexpected legacy BYOK selector len = %d", len(legacyByokCreds.selector()))
+	}
+
+	// 79-byte raw self-hosted model ID -> len("localmodels-byok-<24hex>/") = 42, total = 121 (> 120).
+	legacyHostedModel := strings.Repeat("h", 79)
+	legacyHostedCreds := ByokCredentials{
+		selfHosted:    true,
+		Schema:        byokCredentialsSchema,
+		Protocol:      "openai-chat",
+		BaseURL:       "http://127.0.0.1:18082",
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-legacy-hosted",
+		ModelID:       legacyHostedModel,
+		ContextWindow: 65536,
+		KeySaved:      true,
+	}
+	if len(legacyHostedCreds.selector()) != 121 {
+		t.Fatalf("unexpected legacy self-hosted selector len = %d", len(legacyHostedCreds.selector()))
+	}
+
+	// 1. Direct save and Pi profile / overlay write APIs must all reject > 120-byte selectors.
+	if err := SaveByokCredentials(stateDir, legacyByokCreds); err == nil {
+		t.Fatal("SaveByokCredentials accepted 121-byte BYOK selector")
+	}
+	if err := SaveByokCredentials(stateDir, legacyHostedCreds); err == nil {
+		t.Fatal("SaveByokCredentials accepted 121-byte self-hosted selector")
+	}
+	if _, _, err := WriteByokPiProfile(stateDir, legacyByokCreds, legacyByokCreds.BaseURL+"/v1", "openai-completions"); err == nil {
+		t.Fatal("WriteByokPiProfile accepted 121-byte BYOK selector")
+	}
+	if _, _, err := SyncByokProviderOnly(stateDir, legacyHostedCreds, legacyHostedCreds.BaseURL+"/v1", "openai-completions"); err == nil {
+		t.Fatal("SyncByokProviderOnly accepted 121-byte self-hosted selector")
+	}
+	if err := WriteModelSourceState(stateDir, storedModelSourceFile{
+		Mode:         "byok",
+		Runtime:      "pi",
+		RuntimeModel: legacyByokCreds.selector(),
+	}); err == nil {
+		t.Fatal("WriteModelSourceState accepted 121-byte BYOK selector")
+	}
+
+	// 2. Seed legacy 104-byte byok.json and 79-byte self-hosted.json directly on disk
+	//    (simulating files written by an older Daemon before the 120-byte guard).
+	writeRawPrivate := func(path string, doc any) []byte {
+		t.Helper()
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	byokPath := credentialsPath(stateDir, false)
+	hostedPath := credentialsPath(stateDir, true)
+	byokRaw := writeRawPrivate(byokPath, legacyByokCreds)
+	hostedRaw := writeRawPrivate(hostedPath, legacyHostedCreds)
+	writeModelSourceJSON(t, stateDir, map[string]any{
+		"schema":        modelSourceSchema,
+		"mode":          "byok",
+		"runtime":       "pi",
+		"runtime_model": legacyByokCreds.selector(),
+		"gateway_url":   nil,
+		"environment":   map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir)},
+	})
+
+	// 3. Loaders and overlay reader must reject > 120-byte selectors without touching disk.
+	if creds, err := LoadByokCredentials(stateDir); err == nil || creds != nil {
+		t.Fatalf("LoadByokCredentials unexpectedly loaded 104-byte legacy BYOK model: creds=%+v err=%v", creds, err)
+	}
+	if creds, err := loadEndpointCredentials(stateDir, true); err == nil || creds != nil {
+		t.Fatalf("loadEndpointCredentials(hosted) unexpectedly loaded 79-byte legacy model: creds=%+v err=%v", creds, err)
+	}
+	if overlay := ReadOverlay(stateDir); overlay != nil {
+		t.Fatalf("ReadOverlay unexpectedly exposed 121-byte BYOK overlay: %+v", overlay)
+	}
+
+	// 4. Startup reconcile and EnsureGatewayForModel must not materialize > 120-byte
+	//    selectors into models.json or active catalogs, while Status still opens cleanly.
+	ms := NewModelSource(ModelSourceOptions{StateDirectory: stateDir})
+	defer ms.Close()
+	ms.ReconcileOnStartup(t.Context())
+	if err := ms.EnsureGatewayForModel(t.Context(), "pi", legacyByokCreds.selector()); err == nil {
+		t.Fatal("EnsureGatewayForModel unexpectedly accepted legacy 121-byte BYOK selector")
+	}
+	if err := ms.EnsureGatewayForModel(t.Context(), "pi", legacyHostedCreds.selector()); err == nil {
+		t.Fatal("EnsureGatewayForModel unexpectedly accepted legacy 121-byte self-hosted selector")
+	}
+	if _, err := ms.Status(t.Context()); err != nil {
+		t.Fatalf("Status should remain readable so user can open Settings and fix model ID: %v", err)
+	}
+	modelsPath := filepath.Join(ManagedPiDir(stateDir), "models.json")
+	if _, err := os.Stat(modelsPath); !os.IsNotExist(err) {
+		for id, entry := range readManagedPiModels(ManagedPiDir(stateDir)) {
+			for _, m := range entry.Models {
+				if len(id+"/"+m.ID) > maxRuntimeModelSelectorBytes {
+					t.Fatalf("models.json materialized oversized selector %q", id+"/"+m.ID)
+				}
+			}
+		}
+	}
+	for _, m := range ManagedPiCatalogModels(stateDir, nil) {
+		if len(m.ID) > maxRuntimeModelSelectorBytes {
+			t.Fatalf("ManagedPiCatalogModels emitted oversized selector %q", m.ID)
+		}
+	}
+
+	// 5. Legacy credential files MUST stay intact on disk for user correction.
+	gotByok, err := os.ReadFile(byokPath)
+	if err != nil || !bytes.Equal(gotByok, byokRaw) {
+		t.Fatalf("legacy byok.json was deleted or altered on disk: err=%v", err)
+	}
+	gotHosted, err := os.ReadFile(hostedPath)
+	if err != nil || !bytes.Equal(gotHosted, hostedRaw) {
+		t.Fatalf("legacy self-hosted.json was deleted or altered on disk: err=%v", err)
 	}
 }

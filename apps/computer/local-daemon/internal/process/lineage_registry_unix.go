@@ -29,16 +29,96 @@ type lineageRegistryEntry struct {
 	ancestorKeys   []string
 }
 
+type launchPGIDKey struct {
+	opID           string
+	pgid           int
+	rootStartToken string
+}
+
+type launchPGIDState struct {
+	tainted           bool
+	orphanSweepClosed bool
+}
+
 type lineageRegistryStore struct {
-	mu             sync.Mutex
-	dir            string
-	loadedDir      string
-	entries        map[string]lineageRegistryEntry
-	probeFn        func(pid int, startToken string) ProcessProbeStatus
-	activeOpsFn    func() map[string]bool
-	isOpActiveFn   func(opID string) bool
-	beforeLockHook func()
-	maxEntries     int
+	mu               sync.Mutex
+	dir              string
+	loadedDir        string
+	entries          map[string]lineageRegistryEntry
+	launchPGIDStates map[launchPGIDKey]launchPGIDState
+	probeFn          func(pid int, startToken string) ProcessProbeStatus
+	activeOpsFn      func() map[string]bool
+	isOpActiveFn     func(opID string) bool
+	beforeLockHook   func()
+	maxEntries       int
+}
+
+func (s *lineageRegistryStore) invalidateLaunchPGID(opID string, pgid int, rootStartToken string) {
+	if s == nil || opID == "" || pgid <= 1 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.launchPGIDStates == nil {
+		s.launchPGIDStates = make(map[launchPGIDKey]launchPGIDState)
+	}
+	state := launchPGIDState{tainted: true, orphanSweepClosed: true}
+	s.launchPGIDStates[launchPGIDKey{opID: opID, pgid: pgid, rootStartToken: rootStartToken}] = state
+	// Also latch wildcard (empty rootStartToken) so any caller that lacks the
+	// immutable root token still observes permanent PGID invalidation for opID.
+	s.launchPGIDStates[launchPGIDKey{opID: opID, pgid: pgid}] = state
+}
+
+func (s *lineageRegistryStore) closeLaunchPGIDOrphanSweep(opID string, pgid int, rootStartToken string) {
+	if s == nil || opID == "" || pgid <= 1 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.launchPGIDStates == nil {
+		s.launchPGIDStates = make(map[launchPGIDKey]launchPGIDState)
+	}
+	key := launchPGIDKey{opID: opID, pgid: pgid, rootStartToken: rootStartToken}
+	cur := s.launchPGIDStates[key]
+	cur.orphanSweepClosed = true
+	s.launchPGIDStates[key] = cur
+}
+
+func (s *lineageRegistryStore) isLaunchPGIDOrphanAdoptAllowed(opID string, pgid int, rootStartToken string) bool {
+	if s == nil || opID == "" || pgid <= 1 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.launchPGIDStates[launchPGIDKey{opID: opID, pgid: pgid}]; ok && (cur.tainted || cur.orphanSweepClosed) {
+		return false
+	}
+	if cur, ok := s.launchPGIDStates[launchPGIDKey{opID: opID, pgid: pgid, rootStartToken: rootStartToken}]; ok && (cur.tainted || cur.orphanSweepClosed) {
+		return false
+	}
+	return true
+}
+
+func (s *lineageRegistryStore) isLaunchPGIDTainted(opID string, pgid int, rootStartToken string) bool {
+	if s == nil || opID == "" || pgid <= 1 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.launchPGIDStates[launchPGIDKey{opID: opID, pgid: pgid}]; ok && cur.tainted {
+		return true
+	}
+	if cur, ok := s.launchPGIDStates[launchPGIDKey{opID: opID, pgid: pgid, rootStartToken: rootStartToken}]; ok && cur.tainted {
+		return true
+	}
+	return false
+}
+
+func invalidateLaunchPGIDPlatform(pgid int, rootStartToken string, tags LineageTags) {
+	if pgid <= 1 || tags.OperationID == "" {
+		return
+	}
+	lineageRegistry.invalidateLaunchPGID(tags.OperationID, pgid, rootStartToken)
 }
 
 var lineageRegistry = &lineageRegistryStore{
@@ -516,24 +596,7 @@ func snapshotLineageDescendantsPlatform(rootPID int, rootStartToken string, tags
 }
 
 func snapshotLaunchDescendantsPlatform(pgid, rootPID int, immutableRootToken string, rootExited bool, tags LineageTags) {
-	if tags.OperationID == "" && (rootExited || immutableRootToken == "" || rootPID <= 1) {
-		return
-	}
-	snapshot, err := snapshotLineageProcesses()
-	if err != nil || len(snapshot) == 0 {
-		return
-	}
-	snapshotLaunchDescendantsFromSnapshot(
-		pgid,
-		rootPID,
-		immutableRootToken,
-		rootExited,
-		tags,
-		os.Getpid(),
-		snapshot,
-		lineageRegistry,
-		isProtectedByLiveResident,
-	)
+	sharedLaunchWatcher.snapshotNow(pgid, rootPID, immutableRootToken, rootExited, tags)
 }
 
 func startTokenNotBefore(candidate, root string) bool {
@@ -563,13 +626,18 @@ func startTokenNotBefore(candidate, root string) bool {
 
 // snapshotLaunchDescendantsFromSnapshot records verified descendants for a
 // tracked launch created by process.Start with an exclusive Setpgid process
-// group (pgid == rootPID). In addition to standard env-tagged descendants, it
-// pins strictly unreadable-env (e.g. macOS SIP Apple binaries with nil Env and
-// no tag conflict) descendants that are provably inside this launch's exclusive
-// process group (either via live PPID chain from the birth-verified root or as
-// a PPID=1 orphan born at/after rootStartToken while the kernel prevents PID
-// reuse of pgid). It fails closed on any foreign daemon, other active op, live
-// resident, reused rootPID, or partially-parsed/conflicting environment.
+// group (pgid == rootPID).
+//
+// In addition to standard env-tagged descendants, it:
+//   - pins live birth-verified parent chains ACROSS PGIDs (capturing children
+//     that call setsid()/setpgid(), including macOS SIP Apple binaries with
+//     completely unreadable Env) while respecting all daemon/op/resident/start-
+//     token vetoes; and
+//   - permanently invalidates a launch's PGID as soon as leader reuse, PGID
+//     drain (zero members), or foreign/other-op contamination is observed, and
+//     closes one-time post-root-exit PGID orphan adoption immediately after the
+//     first root-gone transition so later snapshots never misattribute an
+//     unrelated PPID=1 orphan by PGID.
 func snapshotLaunchDescendantsFromSnapshot(
 	pgid int,
 	rootPID int,
@@ -592,7 +660,7 @@ func snapshotLaunchDescendantsFromSnapshot(
 	}
 	snapshotLineageDescendantsFromSnapshot(liveRootPID, liveRootToken, tags, selfPID, snapshot, store)
 
-	if pgid <= 1 || tags.OperationID == "" || immutableRootToken == "" || rootPID <= 1 {
+	if tags.OperationID == "" || immutableRootToken == "" || rootPID <= 1 {
 		return
 	}
 	byPID := make(map[int]lineageProcessInfo, len(snapshot))
@@ -610,104 +678,202 @@ func snapshotLaunchDescendantsFromSnapshot(
 	selfAncestors := buildAncestors(selfPID, byPID)
 	selfPGID := byPID[selfPID].PGID
 	targetDaemonPGID := byPID[targetPID].PGID
-	if pgid == selfPID || pgid == selfPGID || pgid == targetDaemonPGID {
-		return
-	}
-	rootProc, rootExists := byPID[rootPID]
-	if rootExists && !isVerifiedRootProcess(rootProc, rootPID, immutableRootToken) {
-		// rootPID was reused by an unrelated process; fail closed.
-		return
-	}
-	rootAliveVerified := !rootExited && rootExists && isVerifiedRootProcess(rootProc, rootPID, immutableRootToken)
-
-	existingEntries, activeOps := store.snapshotWithActiveOps(nil)
-	regIndex := indexRegistryEntriesByIdentity(existingEntries)
 	if isProtectedResident == nil {
 		isProtectedResident = isProtectedByLiveResident
 	}
 
-	// Refuse SIP/unreadable-env expansion inside a shared PGID containing any
-	// foreign daemon, other active operation, tag conflict, or protected resident.
+	existingEntries, activeOps := store.snapshotWithActiveOps(nil)
+	regIndex := indexRegistryEntriesByIdentity(existingEntries)
+
+	rootProc, rootExists := byPID[rootPID]
+	rootReused := rootExists && !isVerifiedRootProcess(rootProc, rootPID, immutableRootToken)
+	rootAliveVerified := !rootExited && rootExists && isVerifiedRootProcess(rootProc, rootPID, immutableRootToken)
+
+	// Compute PGID contamination across snapshot for foreign/other-op/resident
+	// safety checks, and permanently invalidate this launch's PGID on leader
+	// reuse, PGID drain (zero members), or contamination.
+	pgidContaminated := make(map[int]bool)
+	otherActiveOpPGIDs := make(map[int]bool)
+	targetOpPGIDs := make(map[int]bool)
+	pgidMembersCount := 0
 	for _, p := range snapshot {
-		if p.PGID != pgid {
+		if p.PGID <= 1 {
 			continue
 		}
-		if p.EnvTagConflict {
-			return
+		if p.PGID == pgid {
+			pgidMembersCount++
+		}
+		if p.envKnown() && p.isManaged() && p.envValue(EnvOperationID) == tags.OperationID &&
+			!processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) &&
+			!hasOtherActiveRegistryOp(p.PID, p.StartToken, tags.OperationID, activeOps, regIndex) {
+			targetOpPGIDs[p.PGID] = true
+		}
+		if p.EnvTagConflict ||
+			processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) ||
+			hasForeignRegistryDaemon(p.PID, p.StartToken, targetInstance, targetPID, regIndex) ||
+			hasOtherOpEnv(p, tags.OperationID) ||
+			hasOtherActiveRegistryOp(p.PID, p.StartToken, tags.OperationID, activeOps, regIndex) ||
+			(!isVerifiedRootProcess(p, rootPID, immutableRootToken) && isProtectedResident(p.PID, p.envValue(EnvOperationID), collectAncestorsSlice(p.PID, byPID))) {
+			pgidContaminated[p.PGID] = true
+		}
+		if len(activeOps) > 0 && p.PGID != selfPGID && p.PGID != targetDaemonPGID {
+			if hasOtherActiveOpEnv(p, tags.OperationID, activeOps) ||
+				hasOtherActiveRegistryOp(p.PID, p.StartToken, tags.OperationID, activeOps, regIndex) {
+				if p.PID == p.PGID || !targetOpPGIDs[p.PGID] {
+					otherActiveOpPGIDs[p.PGID] = true
+				}
+			}
+		}
+	}
+
+	pgidUsable := pgid > 1 && pgid != selfPID && pgid != selfPGID && pgid != targetDaemonPGID
+	if pgidUsable {
+		if rootReused || pgidMembersCount == 0 || pgidContaminated[pgid] || store.isLaunchPGIDTainted(tags.OperationID, pgid, immutableRootToken) {
+			store.invalidateLaunchPGID(tags.OperationID, pgid, immutableRootToken)
+			pgidUsable = false
+		}
+	}
+
+	isLaunchDescendantVetoed := func(p lineageProcessInfo) bool {
+		if p.PID <= 1 || p.PID == selfPID || selfAncestors[p.PID] || p.isDaemonBinary() || p.EnvTagConflict {
+			return true
+		}
+		if p.StartToken == "" {
+			return true
+		}
+		if p.PID == rootPID && !isVerifiedRootProcess(p, rootPID, immutableRootToken) {
+			return true
 		}
 		if processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) ||
 			hasForeignRegistryDaemon(p.PID, p.StartToken, targetInstance, targetPID, regIndex) {
-			return
+			return true
 		}
 		if hasOtherOpEnv(p, tags.OperationID) ||
 			hasOtherActiveRegistryOp(p.PID, p.StartToken, tags.OperationID, activeOps, regIndex) {
-			return
+			return true
 		}
-		if !isVerifiedRootProcess(p, rootPID, immutableRootToken) {
-			if isProtectedResident(p.PID, "", collectAncestorsSlice(p.PID, byPID)) {
-				return
+		if p.PGID > 1 && p.PGID != pgid && (p.PGID == selfPGID || p.PGID == targetDaemonPGID || otherActiveOpPGIDs[p.PGID]) {
+			return true
+		}
+		for _, anc := range collectAncestorInfos(p.PID, byPID) {
+			if anc.PID == rootPID && !isVerifiedRootProcess(anc, rootPID, immutableRootToken) {
+				return true
+			}
+			if anc.EnvTagConflict ||
+				processOwnedByDifferentOrMissingDaemon(anc, targetInstance, targetPID) ||
+				hasForeignRegistryDaemon(anc.PID, anc.StartToken, targetInstance, targetPID, regIndex) ||
+				hasOtherActiveOpEnv(anc, tags.OperationID, activeOps) ||
+				hasOtherActiveRegistryOp(anc.PID, anc.StartToken, tags.OperationID, activeOps, regIndex) {
+				return true
+			}
+			if anc.PGID > 1 && anc.PGID != pgid && otherActiveOpPGIDs[anc.PGID] {
+				return true
+			}
+			if !isVerifiedRootProcess(anc, rootPID, immutableRootToken) &&
+				isProtectedResident(anc.PID, anc.envValue(EnvOperationID), nil) {
+				return true
 			}
 		}
+		return isProtectedResident(p.PID, p.envValue(EnvOperationID), collectAncestorsSlice(p.PID, byPID))
 	}
 
-	isCandidateSIPDescendant := func(p lineageProcessInfo) bool {
-		if p.PID <= 1 || p.PID == selfPID || selfAncestors[p.PID] || p.isDaemonBinary() {
+	isPinEligibleChild := func(p lineageProcessInfo) bool {
+		if isLaunchDescendantVetoed(p) {
 			return false
 		}
-		if p.PGID != pgid || p.StartToken == "" {
-			return false
+		if p.envKnown() {
+			return true
 		}
+		// Strictly unreadable environment (e.g., macOS SIP Apple binaries with
+		// nil Env and no tag conflict) may be pinned ONLY when its process group
+		// is uncontaminated (for the launch's own PGID, only while !tainted; for
+		// a child's separate PGID from setsid/setpgid, only while uncontaminated).
 		if !p.EnvReadFailed || len(p.Env) != 0 || p.EnvTagConflict {
 			return false
 		}
-		if p.PID == rootPID && !isVerifiedRootProcess(p, rootPID, immutableRootToken) {
+		if p.PGID == pgid && !pgidUsable {
 			return false
 		}
-		return !isProtectedResident(p.PID, "", collectAncestorsSlice(p.PID, byPID))
+		if p.PGID > 1 && (p.PGID == selfPGID || p.PGID == targetDaemonPGID || pgidContaminated[p.PGID]) {
+			return false
+		}
+		return true
 	}
 
+	verifiedTree := make(map[int]lineageProcessInfo)
 	pinned := make(map[int]lineageProcessInfo)
-	if rootAliveVerified {
-		verifiedTree := map[int]bool{rootPID: true}
-		for _, p := range snapshot {
-			if p.PGID != pgid || p.StartToken == "" {
-				continue
-			}
-			if hasMatchingOwnerRegistryEntry(p.PID, p.StartToken, tags.OperationID, targetInstance, targetPID, true, regIndex) {
-				verifiedTree[p.PID] = true
-			}
+	if rootAliveVerified && !isLaunchDescendantVetoed(rootProc) {
+		verifiedTree[rootPID] = rootProc
+	}
+	// Seed verifiedTree from already birth-verified entries owned by this launch
+	// across ALL PGIDs so cross-PGID descendants continue to have their own
+	// children pinned even after root exits.
+	for _, p := range snapshot {
+		if _, exists := verifiedTree[p.PID]; exists || p.StartToken == "" {
+			continue
 		}
+		if isLaunchDescendantVetoed(p) {
+			continue
+		}
+		if hasMatchingOwnerRegistryEntry(p.PID, p.StartToken, tags.OperationID, targetInstance, targetPID, true, regIndex) ||
+			(p.envKnown() && p.isManaged() && p.envValue(EnvOperationID) == tags.OperationID) {
+			verifiedTree[p.PID] = p
+		}
+	}
+
+	expandVerifiedTree := func() {
 		for changed := true; changed; {
 			changed = false
 			for _, p := range snapshot {
-				if verifiedTree[p.PID] || p.PGID != pgid || !verifiedTree[p.PPID] {
+				if _, seen := verifiedTree[p.PID]; seen {
 					continue
 				}
-				if p.PID <= 1 || p.PID == selfPID || selfAncestors[p.PID] || p.isDaemonBinary() || p.StartToken == "" {
+				parent, parentVerified := verifiedTree[p.PPID]
+				if !parentVerified {
 					continue
 				}
-				if isCandidateSIPDescendant(p) {
-					verifiedTree[p.PID] = true
-					pinned[p.PID] = p
-					changed = true
-				} else if p.envKnown() && (!p.isManaged() || p.envValue(EnvOperationID) == tags.OperationID) {
-					verifiedTree[p.PID] = true
-					changed = true
+				if !startTokenNotBefore(p.StartToken, parent.StartToken) || !startTokenNotBefore(p.StartToken, immutableRootToken) {
+					continue
 				}
+				if !isPinEligibleChild(p) {
+					continue
+				}
+				verifiedTree[p.PID] = p
+				pinned[p.PID] = p
+				changed = true
 			}
 		}
-	} else if !rootExists {
-		// Root exited before a descendant snapshot ran, and the kernel cannot
-		// recycle PID == pgid while any process holds PGID == pgid. Pin strictly
-		// unreadable-env orphans in this exclusive PGID born at or after root.
+	}
+
+	expandVerifiedTree()
+
+	// One-time exclusive-PGID orphan adoption when root exited before the first
+	// descendant snapshot ran (e.g., a fast-exiting shell wrapper that forked a
+	// SIP /bin/sleep in its exclusive PGID). Strictly forbidden once the PGID
+	// has ever been reused, drained, contaminated, or swept once.
+	if !rootExists && pgidUsable && store.isLaunchPGIDOrphanAdoptAllowed(tags.OperationID, pgid, immutableRootToken) {
 		for _, p := range snapshot {
-			if p.PPID != 1 || !isCandidateSIPDescendant(p) {
+			if p.PPID != 1 || p.PGID != pgid {
+				continue
+			}
+			if _, seen := verifiedTree[p.PID]; seen {
+				continue
+			}
+			if !p.EnvReadFailed || len(p.Env) != 0 || p.EnvTagConflict {
 				continue
 			}
 			if !startTokenNotBefore(p.StartToken, immutableRootToken) {
 				continue
 			}
+			if !isPinEligibleChild(p) {
+				continue
+			}
+			verifiedTree[p.PID] = p
 			pinned[p.PID] = p
+		}
+		store.closeLaunchPGIDOrphanSweep(tags.OperationID, pgid, immutableRootToken)
+		if len(pinned) > 0 {
+			expandVerifiedTree()
 		}
 	}
 

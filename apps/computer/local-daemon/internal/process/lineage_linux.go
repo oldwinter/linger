@@ -19,6 +19,83 @@ func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
 	return res.processes, err
 }
 
+// snapshotBasicProcessesPlatform collects only /proc/<pid>/stat metadata for
+// same-UID non-zombie processes without reading exe, cwd, cmdline, or environ
+// for unrelated processes.
+func snapshotBasicProcessesPlatform() ([]lineageProcessInfo, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	ownUID := uint32(os.Getuid())
+	out := make([]lineageProcessInfo, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 1 {
+			continue
+		}
+		procDir := filepath.Join("/proc", entry.Name())
+		fi, err := os.Stat(procDir)
+		if err != nil {
+			continue
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok || st.Uid != ownUID {
+			continue
+		}
+		statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
+		if err != nil {
+			continue
+		}
+		name, state, ppid, pgid, startToken, ok := parseLinuxProcStat(string(statBytes))
+		if !ok || state == "Z" || state == "X" {
+			continue
+		}
+		out = append(out, lineageProcessInfo{
+			PID:           pid,
+			PPID:          ppid,
+			PGID:          pgid,
+			UID:           st.Uid,
+			StartToken:    startToken,
+			Name:          name,
+			EnvReadFailed: true,
+		})
+	}
+	return out, nil
+}
+
+// enrichCandidateProcessPlatform reads exe, cmdline, and environ for a single
+// candidate process without reading cwd (unused by launch descendant tracking).
+func enrichCandidateProcessPlatform(info *lineageProcessInfo) {
+	if info == nil || info.PID <= 1 {
+		return
+	}
+	procDir := filepath.Join("/proc", strconv.Itoa(info.PID))
+	if exe, err := os.Readlink(filepath.Join(procDir, "exe")); err == nil {
+		info.ExecPath = strings.TrimSuffix(exe, " (deleted)")
+	} else {
+		info.ExecPath = ""
+	}
+	if cmdline, err := os.ReadFile(filepath.Join(procDir, "cmdline")); err == nil && len(cmdline) > 0 {
+		info.Args = parseNulSeparated(cmdline)
+	} else {
+		info.Args = nil
+	}
+	if envBytes, envErr := os.ReadFile(filepath.Join(procDir, "environ")); envErr != nil || len(envBytes) == 0 {
+		info.Env = nil
+		info.EnvReadFailed = true
+		info.EnvTagConflict = false
+	} else {
+		env, envOK, envConflict := parseLinuxEnviron(envBytes)
+		info.Env = env
+		info.EnvReadFailed = !envOK
+		info.EnvTagConflict = envConflict
+	}
+}
+
 func snapshotLineageProcessesWithStatus() (lineageSnapshotResult, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {

@@ -5,6 +5,7 @@ package process
 import (
 	"errors"
 	"os"
+	"slices"
 	"syscall"
 	"time"
 )
@@ -302,6 +303,21 @@ func runOperationLineageReap(opID, currentInstance string, ops lineageReapOps) R
 
 func reapOperationLineagePlatform(opID, _ string) ReapReport {
 	report := runOperationLineageReap(opID, CurrentDaemonInstanceID(), defaultLineageReapOps())
+	pruneAfterReap(report.Survivors)
+	return report
+}
+
+func reapOperationLineageBoundedPlatform(opID string, budget time.Duration) ReapReport {
+	ops := defaultLineageReapOps()
+	if budget <= 0 {
+		ops.termGrace = 0
+		ops.killGrace = 0
+	} else {
+		half := budget / 2
+		ops.termGrace = min(lineageTermGrace, half)
+		ops.killGrace = min(lineageKillGrace, budget-ops.termGrace)
+	}
+	report := runOperationLineageReap(opID, CurrentDaemonInstanceID(), ops)
 	pruneAfterReap(report.Survivors)
 	return report
 }
@@ -1003,7 +1019,7 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 		Matched: len(initialTargets),
 		Skipped: skipped,
 	}
-	sigtermSent := signalVerifiedTargets(initialTargets, syscall.SIGTERM, ops.selfPID, ownPGID, probeFn, signalOne)
+	sigtermSent := signalVerifiedTargets(initialTargets, byPID, syscall.SIGTERM, ops.selfPID, ownPGID, probeFn, signalOne)
 	report.Signaled = len(sigtermSent)
 
 	waitForTargetsGone(initialTargets, ops.termGrace, probeFn)
@@ -1035,7 +1051,7 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 			escalate[key] = fresh
 		}
 		if len(escalate) > 0 {
-			killed := signalVerifiedTargets(escalate, syscall.SIGKILL, ops.selfPID, ownPGID, probeFn, signalOne)
+			killed := signalVerifiedTargets(escalate, rescanByPID, syscall.SIGKILL, ops.selfPID, ownPGID, probeFn, signalOne)
 			report.Killed = len(killed)
 			waitForTargetsGone(escalate, ops.killGrace, probeFn)
 		}
@@ -1083,6 +1099,7 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 
 func signalVerifiedTargets(
 	targets map[lineageTargetKey]matchedLineageTarget,
+	byPID map[int]lineageProcessInfo,
 	sig syscall.Signal,
 	selfPID int,
 	ownPGID int,
@@ -1095,10 +1112,32 @@ func signalVerifiedTargets(
 		}
 		return verifyProcessIdentity(pid, startToken)
 	}
-	sent := make(map[lineageTargetKey]bool, len(targets))
+	// Signal leaves first (deepest ancestor depth first) so parent processes do
+	// not exit and reparent live children to PID 1 before leaves are signaled.
+	type orderedTarget struct {
+		key    lineageTargetKey
+		target matchedLineageTarget
+		depth  int
+	}
+	ordered := make([]orderedTarget, 0, len(targets))
 	for key, target := range targets {
-		p := target.info
-		if !IsKillableOwnership(target.ownership) {
+		ordered = append(ordered, orderedTarget{
+			key:    key,
+			target: target,
+			depth:  len(collectAncestorInfos(target.info.PID, byPID)),
+		})
+	}
+	slices.SortStableFunc(ordered, func(a, b orderedTarget) int {
+		if a.depth != b.depth {
+			return b.depth - a.depth
+		}
+		return b.target.info.PID - a.target.info.PID
+	})
+
+	sent := make(map[lineageTargetKey]bool, len(targets))
+	for _, item := range ordered {
+		p := item.target.info
+		if !IsKillableOwnership(item.target.ownership) {
 			continue
 		}
 		if p.PID <= 1 || p.PID == selfPID || p.PID == ownPGID || p.isDaemonBinary() {
@@ -1107,8 +1146,8 @@ func signalVerifiedTargets(
 		if !checkIdentity(p.PID, p.StartToken) {
 			continue
 		}
-		if signalOne(target, sig) {
-			sent[key] = true
+		if signalOne(item.target, sig) {
+			sent[item.key] = true
 		}
 	}
 	return sent

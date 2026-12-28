@@ -312,8 +312,15 @@ func (c *PiCatalog) MergeWithContext(
 			}
 		}
 	}
-	models := slices.Clone(pi.Models)
+	models := make([]provider.RuntimeModel, 0, len(pi.Models))
 	updatedModels := false
+	for _, model := range pi.Models {
+		if IsByokRuntimeModel(model.ID) && len(model.ID) > maxRuntimeModelSelectorBytes {
+			updatedModels = true
+			continue
+		}
+		models = append(models, model)
+	}
 	if snapshot != nil && snapshot.Available {
 		effectiveByID := make(map[string]int)
 		for _, row := range snapshot.Models {

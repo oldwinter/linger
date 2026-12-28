@@ -150,6 +150,7 @@ type connectorBridgeServer struct {
 	mu              sync.Mutex
 	previousFailure *browserAuthorization
 	stdioSession    *stdioRPCSession
+	initCloseErr    error
 	httpClient      *http.Client
 	httpSession     *httpMCPSession
 	closeOnce       sync.Once
@@ -220,10 +221,12 @@ func (b *connectorBridgeServer) close() error {
 		b.mu.Lock()
 		session := b.stdioSession
 		b.stdioSession = nil
+		initCloseErr := b.initCloseErr
 		b.mu.Unlock()
 		if session != nil {
 			closeErr = session.close()
 		}
+		closeErr = errors.Join(closeErr, initCloseErr)
 	})
 	return closeErr
 }
@@ -504,11 +507,15 @@ func (b *connectorBridgeServer) stdio(ctx context.Context) (*stdioRPCSession, er
 	if session = b.liveStdioLocked(); session != nil {
 		return session, nil
 	}
-	started, err := startStdioMCPSession(b.ctx, b.connector.executablePath, b.connector.spec.Args, b.connector.env)
+	started, err, initCloseErr := startStdioMCPSessionAttached(b.ctx, b.connector.executablePath, b.connector.spec.Args, b.connector.env, nil)
 	if err == nil {
 		b.stdioSession = started
+		return started, nil
 	}
-	return started, err
+	if initCloseErr != nil {
+		b.initCloseErr = errors.Join(b.initCloseErr, initCloseErr)
+	}
+	return nil, errors.Join(err, initCloseErr)
 }
 
 func (b *connectorBridgeServer) liveStdioLocked() *stdioRPCSession {

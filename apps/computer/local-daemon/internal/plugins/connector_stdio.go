@@ -143,6 +143,7 @@ func (s *stdioRPCSession) readLoop() {
 		// keep reaping verified descendants until the entire group and any
 		// tracked cross-PGID descendants actually exit.
 		for delay := 10 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+			process.SnapshotLaunchDescendants(s.cmd)
 			groupEmpty := process.WaitEmpty(s.cmd, 0)
 			if !groupEmpty {
 				_ = process.Signal(s.cmd, syscall.SIGKILL)
@@ -236,6 +237,7 @@ func (s *stdioRPCSession) call(ctx context.Context, method string, params any) (
 func (s *stdioRPCSession) stop() {
 	s.once.Do(func() {
 		close(s.closed)
+		process.SnapshotLaunchDescendants(s.cmd)
 		_ = process.Signal(s.cmd, syscall.SIGKILL)
 		_ = s.stdout.Close()
 		_ = s.stdin.Close()

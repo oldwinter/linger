@@ -2,6 +2,8 @@
 
 package process
 
+import "time"
+
 // Windows child containment relies on kernel Job Objects with
 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (see job_windows.go). Cross-PGID POSIX
 // lineage reaping is a safe no-op on Windows.
@@ -13,6 +15,12 @@ func trackLineageProcessPlatform(int, string, LineageTags) {}
 func snapshotLineageDescendantsPlatform(int, string, LineageTags) {}
 
 func snapshotLaunchDescendantsPlatform(int, int, string, bool, LineageTags) {}
+
+func registerLaunchWatcherPlatform(*ownership, int, int, string, LineageTags) {}
+
+func unregisterLaunchWatcherPlatform(*ownership) {}
+
+func invalidateLaunchPGIDPlatform(int, string, LineageTags) {}
 
 func snapshotOperationLineagePlatform(string) {}
 
@@ -33,6 +41,10 @@ func lookupProcessStartTokenPlatform(int) string {
 func pruneDeadLineageEntriesPlatform([]TrackedLineageEntry) {}
 
 func reapOperationLineagePlatform(string, string) ReapReport {
+	return ReapReport{}
+}
+
+func reapOperationLineageBoundedPlatform(string, time.Duration) ReapReport {
 	return ReapReport{}
 }
 

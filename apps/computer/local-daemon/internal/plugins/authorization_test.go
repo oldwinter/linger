@@ -456,3 +456,194 @@ done
 		}
 	}
 }
+
+// spawnSeparateSessionSleepSnippet returns POSIX shell code that launches
+// /bin/sleep 30 in a brand-new session/PGID (detached from the parent PGID)
+// and writes the spawned sleep PID to "$1". Works on both Linux (setsid) and
+// macOS/Darwin (perl POSIX::setsid or python3 os.setsid).
+const spawnSeparateSessionSleepSnippet = `
+spawn_detached_sleep() {
+  pid_file="$1"
+  if command -v setsid >/dev/null 2>&1; then
+    setsid /bin/sleep 30 >/dev/null 2>&1 </dev/null &
+    echo $! > "$pid_file"
+  elif command -v perl >/dev/null 2>&1; then
+    perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/sleep 30 >/dev/null 2>&1 </dev/null &
+    echo $! > "$pid_file"
+  else
+    python3 -c 'import os; os.setsid(); os.execv("/bin/sleep", ["/bin/sleep", "30"])' >/dev/null 2>&1 </dev/null &
+    echo $! > "$pid_file"
+  fi
+}
+`
+
+func TestStdioSeparateSessionDescendantReapedOnDisableCloseAndInitFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	for _, mode := range []string{"disable", "close", "init_failure"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			put := func(name, content string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			put("sample.json", `{"id":"sample","name":"Sample","connectors":[{"id":"chat","name":"Chat","transport":"stdio","command":"demo"}]}`)
+			put("demo", `#!/bin/sh
+`+spawnSeparateSessionSleepSnippet+`
+while IFS= read -r line; do
+ case "$line" in
+  *'"initialize"'*)
+   if test -f "$HOME/fail-init"; then
+     spawn_detached_sleep "$HOME/detached_pid"
+     /bin/sleep 0.5
+     echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"init failed"}}'
+     exit 1
+   fi
+   echo '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"experimental":{"io.linger/authorization":{"state":"required"}},"tools":{}}}}' ;;
+  *'"tools/list"'*)
+   echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"locked","data":{"code":"authentication_required"}}}' ;;
+  *'"io.linger/authorize"'*)
+   spawn_detached_sleep "$HOME/detached_pid"
+   while true; do /bin/sleep 1; done ;;
+ esac
+done
+`)
+			m := NewManager(Options{
+				ComputerID:       "test-computer",
+				StateDirectory:   filepath.Join(root, "state"),
+				PluginsDirectory: root,
+				Environment: func() map[string]string {
+					return map[string]string{"HOME": root, "PATH": root + ":" + os.Getenv("PATH")}
+				},
+			})
+			defer m.Close()
+			ctx := t.Context()
+			if _, err := m.Configure(ctx, ConfigureInput{PluginID: LocalPolicyPluginID, AllowUnverified: boolPtrForTest(true)}); err != nil {
+				t.Fatal(err)
+			}
+			fp := consent(t, m, "sample")
+			if _, err := m.Configure(ctx, ConfigureInput{PluginID: "sample", Enabled: boolPtrForTest(true), Fingerprint: fp}); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "init_failure" {
+				put("fail-init", "")
+			}
+			if _, err := m.Configure(ctx, ConfigureInput{PluginID: "sample", AuthorizeConnector: "chat", Fingerprint: fp}); err != nil {
+				t.Fatal(err)
+			}
+			var detached *os.Process
+			for deadline := time.Now().Add(3 * time.Second); ; {
+				data, _ := os.ReadFile(filepath.Join(root, "detached_pid"))
+				if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+					proc, err := os.FindProcess(pid)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() {
+						_ = syscall.Kill(pid, syscall.SIGKILL)
+						_ = proc.Release()
+					})
+					detached = proc
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("separate-session sleep helper never started")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			switch mode {
+			case "disable":
+				// Observe separate-session helper for 500ms before teardown,
+				// matching the Darwin/arm64 reproduction sequence.
+				time.Sleep(500 * time.Millisecond)
+				if _, err := m.Configure(ctx, ConfigureInput{PluginID: "sample", Enabled: boolPtrForTest(false), Fingerprint: fp}); err != nil {
+					t.Fatalf("disable failed: %v", err)
+				}
+			case "close":
+				time.Sleep(500 * time.Millisecond)
+				m.Close()
+			case "init_failure":
+				// Wait for the failed authorization attempt to finish its teardown.
+				for deadline := time.Now().Add(5 * time.Second); ; {
+					m.writeMu.Lock()
+					job := m.authorizations[connectorKey{"sample", "chat"}]
+					failed := job != nil && job.failed
+					draining := len(m.drainingAuths)
+					m.writeMu.Unlock()
+					if failed && draining == 0 {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("failed-init authorization did not settle (failed=%v draining=%d)", failed, draining)
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			}
+
+			for deadline := time.Now().Add(2 * time.Second); detached.Signal(syscall.Signal(0)) == nil; {
+				if time.Now().After(deadline) {
+					t.Fatalf("separate-session sleep (pid=%d) survived %s", detached.Pid, mode)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			m.writeMu.Lock()
+			draining := len(m.drainingAuths)
+			m.writeMu.Unlock()
+			if draining != 0 {
+				t.Fatalf("expected drainingAuths=0 after %s, got %d", mode, draining)
+			}
+		})
+	}
+}
+
+func TestStartStdioMCPSessionInitFailureReapsSeparateSessionDescendant(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	root := t.TempDir()
+	scriptPath := filepath.Join(root, "fail-server")
+	script := "#!/bin/sh\n" + spawnSeparateSessionSleepSnippet + `
+while IFS= read -r line; do
+ case "$line" in
+  *'"initialize"'*)
+   spawn_detached_sleep "$HOME/detached_pid"
+   /bin/sleep 0.5
+   echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"boom"}}'
+   exit 1 ;;
+ esac
+done
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"HOME": root, "PATH": os.Getenv("PATH")}
+	if session, err := startStdioMCPSession(t.Context(), scriptPath, nil, env); err == nil || session != nil {
+		t.Fatalf("expected init failure, got session=%v err=%v", session, err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "detached_pid"))
+	if err != nil {
+		t.Fatalf("detached sleep pid file missing: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 1 {
+		t.Fatalf("invalid pid %q: %v", string(data), err)
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		_ = proc.Release()
+	})
+	for deadline := time.Now().Add(2 * time.Second); proc.Signal(syscall.Signal(0)) == nil; {
+		if time.Now().After(deadline) {
+			t.Fatalf("separate-session sleep (pid=%d) survived failed stdio initialize", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

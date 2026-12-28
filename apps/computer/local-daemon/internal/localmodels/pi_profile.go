@@ -1539,6 +1539,9 @@ func SyncByokProviderOnly(stateDir string, creds ByokCredentials, piBaseURL, piA
 }
 
 func writeByokPiProfile(stateDir string, creds ByokCredentials, piBaseURL, piAPI string, setDefault bool) (piDir, runtimeModel string, err error) {
+	if creds.ModelID == "" || len(creds.selector()) > maxRuntimeModelSelectorBytes {
+		return "", "", &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Model ID exceeds the supported length."}
+	}
 	piDir = ManagedPiDir(stateDir)
 	if piDir == "" {
 		return "", "", &ModelSourceError{Code: CodeToolFailed, Message: "Model source state directory is not configured."}
@@ -2415,6 +2418,9 @@ func readNonSecretPiModelsCatalog(piDir string, managedOnly bool, allowProvider 
 			if seen[qualifiedID] || len([]rune(qualifiedID)) > provider.MaxRuntimeModelTextRunes {
 				continue
 			}
+			if (providerID == byokPiProviderID || isHostedPiProvider(providerID)) && len(qualifiedID) > maxRuntimeModelSelectorBytes {
+				continue
+			}
 			label := qualifiedID
 			nameLabel := false
 			if name := strings.TrimSpace(model.Name); name != "" && name != modelID && name != qualifiedID {
@@ -2855,6 +2861,9 @@ func lookupDeployAPIKeyFile(toolStateDir, modelID, baseURL string) string {
 func WriteModelSourceState(stateDir string, doc storedModelSourceFile) error {
 	if stateDir == "" {
 		return &ModelSourceError{Code: CodeToolFailed, Message: "Model source state directory is not configured."}
+	}
+	if (doc.Mode == "byok" || doc.Mode == hostedDiskMode) && len(strings.TrimSpace(doc.RuntimeModel)) > maxRuntimeModelSelectorBytes {
+		return &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Model ID exceeds the supported length."}
 	}
 	doc.Schema = modelSourceSchema
 	doc.RemoteKit = doc.Mode == "local" && IsRemoteKitModel(doc.RuntimeModel)

@@ -391,16 +391,16 @@ func (s *Service) TerminateComputerModelWork(ctx context.Context, tenantID, owne
 	return terminated, nil
 }
 
+// maxRuntimeModelSelectorLen matches agent_registrations.runtime_model and
+// pending_runtime_model CHECK (length(...) <= 120).
+const maxRuntimeModelSelectorLen = 120
+
 // SwitchComputerRuntime applies a model-source switch to the targeted Agents on
 // the Computer in one transaction: each keeps its Computer and workspace grant,
 // and a new Runtime type starts a new Runtime Assignment. Busy Agents follow
 // BusyPolicy: defer persists pending target columns to apply atomically once
 // active work drains; skip leaves busy Agents untouched; terminate ends active
 // Runs and switches immediately; legacy reject reports busy Agents for 409.
-// maxRuntimeModelSelectorLen matches agent_registrations.runtime_model and
-// pending_runtime_model CHECK (length(...) <= 120).
-const maxRuntimeModelSelectorLen = 120
-
 func (s *Service) SwitchComputerRuntime(ctx context.Context, input ComputerRuntimeSwitch) (ComputerRuntimeSwitchResult, error) {
 	if input.TenantID == "" || input.OwnerActorID == "" || input.ComputerID == "" || input.RuntimeType == "" || input.Model == "" || len(input.Model) > maxRuntimeModelSelectorLen {
 		return ComputerRuntimeSwitchResult{}, errors.New("invalid Computer Runtime switch")

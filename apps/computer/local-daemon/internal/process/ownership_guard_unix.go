@@ -611,6 +611,9 @@ func signalOwnedGroupWith(
 	}
 	selfAncestors := buildAncestors(ops.selfPID, byPID)
 	rootReused, rootNotLiveVerified := isRootStatusReusedOrUnverified(rootPID, rootStartToken, byPID)
+	if rootReused && tracked && ownerOpID != "" {
+		invalidateLaunchPGIDPlatform(pgid, rootStartToken, tags)
+	}
 	rootLiveVerifiedInPGID := isRootLiveVerifiedInPGID(rootPID, pgid, rootStartToken, byPID)
 
 	// Read lineage registry and live activeOps atomically inside lineageRegistry.mu
@@ -912,6 +915,9 @@ func isOwnedGroupEmptyWith(
 	ops = normalizeGroupSignalOps(ops)
 	err := ops.probeGroup(pgid)
 	if errors.Is(err, syscall.ESRCH) {
+		if tracked && tags.OperationID != "" {
+			invalidateLaunchPGIDPlatform(pgid, rootStartToken, tags)
+		}
 		return true, nil
 	}
 	if err != nil && !errors.Is(err, syscall.EPERM) {
@@ -941,6 +947,9 @@ func isOwnedGroupEmptyWith(
 	ownerOpID := tags.OperationID
 	selfAncestors := buildAncestors(ops.selfPID, byPID)
 	rootReused, rootNotLiveVerified := isRootStatusReusedOrUnverified(rootPID, rootStartToken, byPID)
+	if rootReused && tracked && ownerOpID != "" {
+		invalidateLaunchPGIDPlatform(pgid, rootStartToken, tags)
+	}
 	regEntries, activeOps := ops.snapshotRegistryAndActiveOps()
 	regIndex := indexRegistryEntriesByIdentity(regEntries)
 

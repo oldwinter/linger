@@ -245,6 +245,12 @@ func kitConnectionError(err error) error {
 func (m *ModelSource) forgetHosted(ctx context.Context) (wire.ModelSourceStatus, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return wire.ModelSourceStatus{}, &ModelSourceError{
+			Code:    CodeToolFailed,
+			Message: "Model source controller is closed.",
+		}
+	}
 	current := ReadOverlay(m.stateDir)
 	status, err := m.withSettingsSyncWriteLocked(func() (wire.ModelSourceStatus, error) {
 		m.resetByokProbeStateLocked()

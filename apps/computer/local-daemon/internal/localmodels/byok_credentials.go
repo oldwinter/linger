@@ -222,6 +222,10 @@ func loadEndpointCredentials(stateDir string, hosted bool) (*ByokCredentials, er
 		byokCredentialsCache.invalidate(path)
 		return nil, &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Saved BYOK model ID is invalid."}
 	}
+	if (hosted && !validHostedSelectorLength(modelID)) || (!hosted && !validByokSelectorLength(modelID)) {
+		byokCredentialsCache.invalidate(path)
+		return nil, &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Saved BYOK model ID exceeds the supported length."}
+	}
 	window := doc.ContextWindow
 	// Legacy files did not record whether the owner chose the saved window.
 	// Protect any positive value until a new save opts into automatic sizing.
@@ -278,6 +282,9 @@ func loadEndpointCredentials(stateDir string, hosted bool) (*ByokCredentials, er
 func SaveByokCredentials(stateDir string, creds ByokCredentials) error {
 	if stateDir == "" {
 		return &ModelSourceError{Code: CodeToolFailed, Message: "Model source state directory is not configured."}
+	}
+	if creds.ModelID == "" || len(creds.selector()) > maxRuntimeModelSelectorBytes {
+		return &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Model ID exceeds the supported length."}
 	}
 	creds.Schema = byokCredentialsSchema
 

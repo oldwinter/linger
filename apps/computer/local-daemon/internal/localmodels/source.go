@@ -175,6 +175,10 @@ func ReadOverlay(stateDir string) *OverlayState {
 		overlayFileCache.invalidate(path)
 		return nil
 	}
+	if doc.Mode == "byok" && len(strings.TrimSpace(doc.RuntimeModel)) > maxRuntimeModelSelectorBytes {
+		overlayFileCache.invalidate(path)
+		return nil
+	}
 	env := make(map[string]string)
 	if value := strings.TrimSpace(doc.Environment["PI_CODING_AGENT_DIR"]); value != "" && filepath.IsAbs(value) {
 		env["PI_CODING_AGENT_DIR"] = filepath.Clean(value)
@@ -730,6 +734,12 @@ func (m *ModelSource) withSettingsSyncWriteLocked(fn func() (wire.ModelSourceSta
 // Apply switches the Computer's active model source and runs synchronous
 // Runtime discovery when OnApplied is configured.
 func (m *ModelSource) Apply(ctx context.Context, apply ModelSourceApply) (wire.ModelSourceStatus, error) {
+	if m.closedFlag.Load() {
+		return wire.ModelSourceStatus{}, &ModelSourceError{
+			Code:    CodeToolFailed,
+			Message: "Model source controller is closed.",
+		}
+	}
 	if m.stateDir == "" {
 		return wire.ModelSourceStatus{}, &ModelSourceError{
 			Code:    CodeToolNotInstalled,

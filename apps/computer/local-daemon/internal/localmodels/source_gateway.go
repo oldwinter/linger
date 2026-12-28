@@ -38,7 +38,7 @@ func (m *ModelSource) GatewayMode(runtimeType string) string {
 // in-process path proxy when saved BYOK credentials use a non-standard custom
 // path. Returns true when model-source.json changed.
 func (m *ModelSource) ReconcileOnStartup(ctx context.Context) bool {
-	if m.stateDir == "" || m.oneShot {
+	if m.stateDir == "" || m.oneShot || m.closedFlag.Load() {
 		return false
 	}
 	if _, err := RepairManagedPiModels(m.stateDir); err != nil {
@@ -192,6 +192,14 @@ func (m *ModelSource) EnsureGatewayForModel(ctx context.Context, runtimeType, mo
 	}
 	if creds == nil {
 		return nil
+	}
+	if len(creds.selector()) > maxRuntimeModelSelectorBytes {
+		err := &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Saved BYOK model ID exceeds the supported length."}
+		if !isByokMode && !explicitByok {
+			slog.Warn("local_models.byok_secondary_sync_failed", "error", err)
+			return nil
+		}
+		return err
 	}
 	piBaseURL, piAPI, direct = DirectPiByokTarget(*creds)
 	airlockActive = m.airlockActive()

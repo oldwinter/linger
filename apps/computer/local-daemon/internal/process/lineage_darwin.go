@@ -71,6 +71,67 @@ func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
 	return res.processes, err
 }
 
+// snapshotBasicProcessesPlatform collects only kernel-table process metadata
+// (PID, PPID, PGID, UID, StartToken, Name) in a single sysctl without per-PID
+// kern.procargs2 or PROC_PIDVNODEPATHINFO syscalls. Callers enrich only the
+// small candidate subset via enrichCandidateProcessPlatform.
+func snapshotBasicProcessesPlatform() ([]lineageProcessInfo, error) {
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return nil, err
+	}
+	ownUID := uint32(os.Getuid())
+	out := make([]lineageProcessInfo, 0, len(procs))
+	for i := range procs {
+		kp := &procs[i]
+		pid := int(kp.Proc.P_pid)
+		if pid <= 1 || kp.Proc.P_stat == darwinProcZombie {
+			continue
+		}
+		uid := kp.Eproc.Ucred.Uid
+		if uid != ownUID {
+			continue
+		}
+		startToken, ok := formatDarwinStartToken(kp.Proc.P_starttime)
+		if !ok {
+			continue
+		}
+		out = append(out, lineageProcessInfo{
+			PID:           pid,
+			PPID:          int(kp.Eproc.Ppid),
+			PGID:          int(kp.Eproc.Pgid),
+			UID:           uid,
+			StartToken:    startToken,
+			Name:          darwinCommString(kp.Proc.P_comm),
+			EnvReadFailed: true,
+		})
+	}
+	return out, nil
+}
+
+// enrichCandidateProcessPlatform reads kern.procargs2 for a single candidate
+// process without reading CWD (unused by launch descendant tracking).
+func enrichCandidateProcessPlatform(info *lineageProcessInfo) {
+	if info == nil || info.PID <= 1 {
+		return
+	}
+	raw, envErr := unix.SysctlRaw("kern.procargs2", info.PID)
+	if envErr != nil || len(raw) < 4 {
+		info.ExecPath = ""
+		info.Args = nil
+		info.Env = nil
+		info.EnvReadFailed = true
+		info.EnvTagConflict = false
+		return
+	}
+	execPath, args, env, envOK, envConflict := parseDarwinProcArgs2(raw)
+	info.ExecPath = execPath
+	info.Args = args
+	info.Env = env
+	info.EnvReadFailed = !envOK
+	info.EnvTagConflict = envConflict
+}
+
 func snapshotLineageProcessesWithStatus() (lineageSnapshotResult, error) {
 	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
