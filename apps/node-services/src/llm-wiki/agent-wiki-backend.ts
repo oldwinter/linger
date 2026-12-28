@@ -562,16 +562,17 @@ class Generation {
   }
 
   #effectiveOutputLanguage(): string | undefined {
-    if (
-      this.request.summaryOnly &&
-      this.request.meetingOptions?.summaryOutputLanguage !== undefined
-    ) {
+    if (this.request.summaryOnly && this.request.meetingOptions) {
       return resolveMeetingSummaryOutputLanguage(
         this.request.meetingOptions.summaryOutputLanguage,
-        this.request.outputLanguage,
+        this.request.meetingOptions.outputLanguage ??
+          this.request.outputLanguage,
       );
     }
-    return this.request.outputLanguage;
+    return resolveMeetingSummaryOutputLanguage(
+      undefined,
+      this.request.outputLanguage,
+    );
   }
 
   // Include the same language instruction in token estimates and every
