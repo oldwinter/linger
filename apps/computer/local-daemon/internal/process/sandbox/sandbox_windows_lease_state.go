@@ -38,7 +38,9 @@ type windowsSealedState struct {
 	aliases            map[string]struct{}
 	pinHandle          windows.Handle
 	journalDir         string
+	journalEntryID     string
 	journalFile        string
+	journalOwner       windowsACLLeaseJournalOwner
 }
 
 func (s *windowsSealedState) effectiveReadOnlyRefs() int {

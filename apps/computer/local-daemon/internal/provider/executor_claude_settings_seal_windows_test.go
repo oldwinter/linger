@@ -224,6 +224,8 @@ func TestClaudeSettingsSealWindowsParentPinEndToEnd(t *testing.T) {
 
 func runClaudeSettingsSealWindowsParentPinEndToEnd(t *testing.T) {
 	t.Helper()
+	prevJournal := sandbox.ConfigureWindowsACLJournalDir(filepath.Join(t.TempDir(), "acl-journal"))
+	t.Cleanup(func() { sandbox.ConfigureWindowsACLJournalDir(prevJournal) })
 	root := t.TempDir()
 	hostHome := filepath.Join(root, "home")
 	workDir := filepath.Join(root, "workspace")

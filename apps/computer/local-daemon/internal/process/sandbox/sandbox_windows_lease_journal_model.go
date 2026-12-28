@@ -8,15 +8,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
 const (
 	windowsACLJournalSchemaVersion = 1
-	windowsACLJournalMaxEntryBytes = 64 * 1024
+	maxWindowsACLLeaseJournalBytes = 64 * 1024
+	windowsACLJournalLockTimeout   = 3 * time.Second
+)
+
+var (
+	errInvalidWindowsFileIdentity = errors.New("Windows NTFS file identity is invalid or zero")
+	errWindowsJournalOversize     = errors.New("Windows ACL journal entry exceeds 64 KiB limit")
 )
 
 type windowsSealMode uint8
@@ -39,6 +47,18 @@ func (m windowsSealMode) String() string {
 		return fmt.Sprintf("unknown(%d)", m)
 	}
 }
+
+// windowsProcessLiveness classifies whether a journal owner process generation
+// is confirmed alive, confirmed dead, or indeterminate (for example
+// ERROR_ACCESS_DENIED on OpenProcess). Zero value defaults to unknown so
+// recovery fails safe and never strips an active lease when liveness is unsure.
+type windowsProcessLiveness uint8
+
+const (
+	windowsProcessUnknown windowsProcessLiveness = iota
+	windowsProcessAlive
+	windowsProcessDead
+)
 
 type windowsTransitionAction uint8
 
@@ -119,22 +139,46 @@ func resolveWindowsTransitionOutcome(
 	}
 }
 
-// windowsACLJournalEntry records the pre-seal baseline security descriptor and
-// owning process generation for a single sealed or parent-pinned NTFS object so
-// a subsequent Daemon startup can safely restore it after an abrupt crash.
+// windowsACLLeaseJournalOwner identifies one active process instance holding a
+// lease on an NTFS object. Including CreationTime and InstanceID defeats PID
+// reuse and distinguishes concurrent holders cleanly.
+type windowsACLLeaseJournalOwner struct {
+	PID          int    `json:"pid"`
+	CreationTime uint64 `json:"creation_time"`
+	InstanceID   string `json:"instance_id"`
+}
+
+func validateWindowsACLJournalOwner(owner windowsACLLeaseJournalOwner) error {
+	if owner.PID <= 0 {
+		return fmt.Errorf("Windows ACL journal owner has invalid pid %d", owner.PID)
+	}
+	if owner.CreationTime == 0 {
+		return errors.New("Windows ACL journal owner has zero creation_time")
+	}
+	if strings.TrimSpace(owner.InstanceID) == "" {
+		return errors.New("Windows ACL journal owner has empty instance_id")
+	}
+	return nil
+}
+
+// windowsACLJournalEntry records the single immutable pre-seal baseline
+// security descriptor and all active owning process generations for one NTFS
+// file or directory, keyed by its mandatory non-zero NTFS File-ID.
 type windowsACLJournalEntry struct {
-	Version            int    `json:"version"`
-	CanonicalPath      string `json:"canonical_path"`
-	NormalizedPath     string `json:"normalized_path"`
-	IsDir              bool   `json:"is_dir"`
-	HasFileID          bool   `json:"has_file_id"`
-	VolumeSerialNumber uint32 `json:"volume_serial_number"`
-	FileIndexHigh      uint32 `json:"file_index_high"`
-	FileIndexLow       uint32 `json:"file_index_low"`
-	OrigSDDL           string `json:"orig_sddl"`
-	WasProtected       bool   `json:"was_protected"`
-	OwnerPID           int    `json:"owner_pid"`
-	OwnerCreateTime    uint64 `json:"owner_create_time"`
+	Version            int                           `json:"version"`
+	CanonicalPath      string                        `json:"canonical_path"`
+	NormalizedPath     string                        `json:"normalized_path"`
+	IsDir              bool                          `json:"is_dir"`
+	VolumeSerialNumber uint32                        `json:"volume_serial_number"`
+	FileIndexHigh      uint32                        `json:"file_index_high"`
+	FileIndexLow       uint32                        `json:"file_index_low"`
+	OriginalSDDL       string                        `json:"original_sddl"`
+	OriginalProtected  bool                          `json:"original_protected"`
+	Owners             []windowsACLLeaseJournalOwner `json:"owners"`
+}
+
+func isValidJournalFileID(volSerial, fileIndexHigh, fileIndexLow uint32) bool {
+	return volSerial != 0 && (fileIndexHigh != 0 || fileIndexLow != 0)
 }
 
 func validateWindowsACLJournalEntry(entry windowsACLJournalEntry) error {
@@ -147,57 +191,129 @@ func validateWindowsACLJournalEntry(entry windowsACLJournalEntry) error {
 	if strings.TrimSpace(entry.NormalizedPath) == "" {
 		return errors.New("Windows ACL journal entry has empty normalized_path")
 	}
-	if strings.TrimSpace(entry.OrigSDDL) == "" {
-		return errors.New("Windows ACL journal entry has empty orig_sddl")
+	if strings.TrimSpace(entry.OriginalSDDL) == "" {
+		return errors.New("Windows ACL journal entry has empty original_sddl")
 	}
-	if entry.OwnerPID <= 0 {
-		return fmt.Errorf("Windows ACL journal entry has invalid owner_pid %d", entry.OwnerPID)
+	if !isValidJournalFileID(entry.VolumeSerialNumber, entry.FileIndexHigh, entry.FileIndexLow) {
+		return errInvalidWindowsFileIdentity
 	}
-	if entry.OwnerCreateTime == 0 {
-		return errors.New("Windows ACL journal entry has zero owner_create_time")
+	if len(entry.Owners) == 0 {
+		return errors.New("Windows ACL journal entry has no owners")
 	}
-	if entry.HasFileID && entry.VolumeSerialNumber == 0 && entry.FileIndexHigh == 0 && entry.FileIndexLow == 0 {
-		return errors.New("Windows ACL journal entry has invalid zero file identity")
+	for _, owner := range entry.Owners {
+		if err := validateWindowsACLJournalOwner(owner); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func windowsACLJournalFilename(hasFileID bool, volSerial, fileIndexHigh, fileIndexLow uint32, normPath string) string {
-	var raw string
-	if hasFileID && (volSerial != 0 || fileIndexHigh != 0 || fileIndexLow != 0) {
-		raw = fmt.Sprintf("fid:%08x:%08x:%08x", volSerial, fileIndexHigh, fileIndexLow)
-	} else {
-		raw = "path:" + strings.ToLower(strings.TrimSpace(normPath))
+func marshalWindowsACLJournalEntry(entry windowsACLJournalEntry) ([]byte, error) {
+	if err := validateWindowsACLJournalEntry(entry); err != nil {
+		return nil, err
 	}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxWindowsACLLeaseJournalBytes {
+		return nil, fmt.Errorf("%w (%d bytes > %d)", errWindowsJournalOversize, len(data), maxWindowsACLLeaseJournalBytes)
+	}
+	return data, nil
+}
+
+func windowsACLJournalEntryID(volSerial, fileIndexHigh, fileIndexLow uint32) string {
+	raw := fmt.Sprintf("fid:%08x:%08x:%08x", volSerial, fileIndexHigh, fileIndexLow)
 	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:16]) + ".json"
+	return hex.EncodeToString(sum[:16])
+}
+
+func (e windowsACLJournalEntry) entryID() string {
+	return windowsACLJournalEntryID(e.VolumeSerialNumber, e.FileIndexHigh, e.FileIndexLow)
 }
 
 func (e windowsACLJournalEntry) filename() string {
-	return windowsACLJournalFilename(e.HasFileID, e.VolumeSerialNumber, e.FileIndexHigh, e.FileIndexLow, e.NormalizedPath)
+	return e.entryID() + ".json"
 }
 
 type windowsACLJournalRecord struct {
+	entryID  string
 	filename string
 	entry    windowsACLJournalEntry
 }
 
 type windowsACLJournalStore struct {
-	dir string
+	dir      string
+	lockFn   func(lockPath string) (func(), error)
+	removeFn func(path string) error
 }
 
 func newWindowsACLJournalStore(dir string) windowsACLJournalStore {
-	return windowsACLJournalStore{dir: filepath.Clean(dir)}
+	return windowsACLJournalStore{
+		dir:      filepath.Clean(dir),
+		lockFn:   acquireWindowsACLJournalLock,
+		removeFn: privatefs.RemoveFile,
+	}
+}
+
+func acquireWindowsACLJournalLock(lockPath string) (func(), error) {
+	deadline := time.Now().Add(windowsACLJournalLockTimeout)
+	backoff := 2 * time.Millisecond
+	for {
+		lockFile, acquired, err := privatefs.AcquireLock(lockPath)
+		if err != nil {
+			return nil, fmt.Errorf("acquire Windows ACL journal lock %s: %w", lockPath, err)
+		}
+		if acquired {
+			return func() { privatefs.ReleaseLock(lockFile) }, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for Windows ACL journal lock %s", lockPath)
+		}
+		time.Sleep(backoff)
+		if backoff < 25*time.Millisecond {
+			backoff *= 2
+			if backoff > 25*time.Millisecond {
+				backoff = 25 * time.Millisecond
+			}
+		}
+	}
 }
 
 func (s windowsACLJournalStore) entryPath(filename string) string {
 	return filepath.Join(s.dir, filename)
 }
 
+func (s windowsACLJournalStore) lockPath(entryID string) string {
+	return filepath.Join(s.dir, entryID+".lock")
+}
+
+func (s windowsACLJournalStore) withEntryLock(entryID string, fn func() error) error {
+	if strings.TrimSpace(entryID) == "" {
+		return errors.New("Windows ACL journal entryID is empty")
+	}
+	if err := privatefs.EnsureDir(s.dir); err != nil {
+		return fmt.Errorf("prepare Windows ACL journal dir %s: %w", s.dir, err)
+	}
+	lockFn := s.lockFn
+	if lockFn == nil {
+		lockFn = acquireWindowsACLJournalLock
+	}
+	unlock, err := lockFn(s.lockPath(entryID))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
+}
+
 func (s windowsACLJournalStore) readEntryFile(filename string) (windowsACLJournalEntry, error) {
-	data, err := privatefs.ReadFile(s.entryPath(filename), windowsACLJournalMaxEntryBytes)
+	data, err := privatefs.ReadFile(s.entryPath(filename), maxWindowsACLLeaseJournalBytes)
 	if err != nil {
 		return windowsACLJournalEntry{}, err
+	}
+	if len(data) > maxWindowsACLLeaseJournalBytes {
+		return windowsACLJournalEntry{}, fmt.Errorf("%w (%d bytes)", errWindowsJournalOversize, len(data))
 	}
 	var entry windowsACLJournalEntry
 	if err := json.Unmarshal(data, &entry); err != nil {
@@ -209,48 +325,185 @@ func (s windowsACLJournalStore) readEntryFile(filename string) (windowsACLJourna
 	return entry, nil
 }
 
-// writeEntry atomically persists entry inside the private journal directory
-// before any on-disk DACL mutation. If an entry owned by a different process
-// generation already exists on disk, writeEntry refuses to overwrite it so a
-// crashed or peer process's true baseline SDDL is never clobbered.
-func (s windowsACLJournalStore) writeEntry(entry windowsACLJournalEntry) (string, error) {
-	if err := validateWindowsACLJournalEntry(entry); err != nil {
-		return "", err
-	}
-	if err := privatefs.EnsureDir(s.dir); err != nil {
-		return "", fmt.Errorf("prepare Windows ACL journal dir %s: %w", s.dir, err)
-	}
-	filename := entry.filename()
-	existing, readErr := s.readEntryFile(filename)
-	if readErr == nil {
-		if existing.OwnerPID != entry.OwnerPID || existing.OwnerCreateTime != entry.OwnerCreateTime {
-			return "", fmt.Errorf(
-				"refusing to overwrite existing Windows ACL journal baseline for %s owned by pid %d (created %d)",
-				entry.CanonicalPath, existing.OwnerPID, existing.OwnerCreateTime,
-			)
-		}
-	} else if !errors.Is(readErr, os.ErrNotExist) {
-		return "", fmt.Errorf("inspect existing Windows ACL journal %s: %w", filename, readErr)
-	}
-	data, err := json.Marshal(entry)
-	if err != nil {
-		return "", err
-	}
-	if err := privatefs.WriteFile(s.entryPath(filename), data, false); err != nil {
-		return "", fmt.Errorf("write Windows ACL journal %s: %w", filename, err)
-	}
-	return filename, nil
-}
-
-func (s windowsACLJournalStore) removeEntry(filename string) error {
+func (s windowsACLJournalStore) removeEntryLocked(filename string) error {
 	if strings.TrimSpace(filename) == "" {
 		return nil
 	}
-	err := privatefs.RemoveFile(s.entryPath(filename))
+	removeFn := s.removeFn
+	if removeFn == nil {
+		removeFn = privatefs.RemoveFile
+	}
+	err := removeFn(s.entryPath(filename))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	return err
+}
+
+// registerOwner acquires the per-object cross-process lock, reads any existing
+// journal entry, preserves the single immutable original baseline captured by
+// the first owner, appends owner if absent, enforces the 64 KiB cap before
+// writing, and atomically publishes the journal entry before any DACL mutation.
+func (s windowsACLJournalStore) registerOwner(
+	baseline windowsACLJournalEntry,
+	owner windowsACLLeaseJournalOwner,
+	livenessFn func(pid int, createTime uint64) windowsProcessLiveness,
+) (entryID, filename, origSDDL string, origProtected bool, err error) {
+	if err := validateWindowsACLJournalOwner(owner); err != nil {
+		return "", "", "", false, err
+	}
+	baseline.Version = windowsACLJournalSchemaVersion
+	baseline.Owners = []windowsACLLeaseJournalOwner{owner}
+	if err := validateWindowsACLJournalEntry(baseline); err != nil {
+		return "", "", "", false, err
+	}
+	entryID = baseline.entryID()
+	filename = entryID + ".json"
+
+	err = s.withEntryLock(entryID, func() error {
+		existing, readErr := s.readEntryFile(filename)
+		switch {
+		case errors.Is(readErr, os.ErrNotExist):
+			data, marshalErr := marshalWindowsACLJournalEntry(baseline)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			if writeErr := privatefs.WriteFile(s.entryPath(filename), data, false); writeErr != nil {
+				return fmt.Errorf("write Windows ACL journal %s: %w", filename, writeErr)
+			}
+			origSDDL = baseline.OriginalSDDL
+			origProtected = baseline.OriginalProtected
+			return nil
+		case readErr != nil:
+			return fmt.Errorf("inspect existing Windows ACL journal %s: %w", filename, readErr)
+		default:
+			if existing.VolumeSerialNumber != baseline.VolumeSerialNumber ||
+				existing.FileIndexHigh != baseline.FileIndexHigh ||
+				existing.FileIndexLow != baseline.FileIndexLow ||
+				existing.IsDir != baseline.IsDir {
+				return fmt.Errorf("Windows ACL journal %s file identity collision", filename)
+			}
+			existing.Owners = filterSurvivingOwners(existing.Owners, nil, livenessFn)
+			if !slices.Contains(existing.Owners, owner) {
+				existing.Owners = append(existing.Owners, owner)
+			}
+			data, marshalErr := marshalWindowsACLJournalEntry(existing)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			if writeErr := privatefs.WriteFile(s.entryPath(filename), data, false); writeErr != nil {
+				return fmt.Errorf("update Windows ACL journal %s: %w", filename, writeErr)
+			}
+			origSDDL = existing.OriginalSDDL
+			origProtected = existing.OriginalProtected
+			return nil
+		}
+	})
+	if err != nil {
+		return "", "", "", false, err
+	}
+	return entryID, filename, origSDDL, origProtected, nil
+}
+
+// removeOwnerOnly removes owner under the per-object lock after a failed
+// initial DACL mutation whose on-disk baseline has been verified intact. It
+// preserves any other alive/unknown owners and propagates any delete error.
+func (s windowsACLJournalStore) removeOwnerOnly(
+	entryID string,
+	owner windowsACLLeaseJournalOwner,
+	livenessFn func(pid int, createTime uint64) windowsProcessLiveness,
+) (int, error) {
+	filename := entryID + ".json"
+	remaining := 0
+	err := s.withEntryLock(entryID, func() error {
+		existing, readErr := s.readEntryFile(filename)
+		if errors.Is(readErr, os.ErrNotExist) {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
+		surviving := filterSurvivingOwners(existing.Owners, &owner, livenessFn)
+		remaining = len(surviving)
+		if remaining == 0 {
+			return s.removeEntryLocked(filename)
+		}
+		existing.Owners = surviving
+		data, marshalErr := marshalWindowsACLJournalEntry(existing)
+		if marshalErr != nil {
+			return marshalErr
+		}
+		return privatefs.WriteFile(s.entryPath(filename), data, false)
+	})
+	return remaining, err
+}
+
+// releaseOwnerAndRestore coordinates final cross-process lease release under
+// the per-object exclusive lock: it removes owner (and any confirmed-dead
+// peers), preserves the DACL and journal if any alive/unknown owner remains,
+// and invokes restoreIfLastFn ONLY when zero surviving owners remain, deleting
+// the journal file only after restoreIfLastFn authorizes removal and
+// propagating any delete error.
+func (s windowsACLJournalStore) releaseOwnerAndRestore(
+	entryID string,
+	owner windowsACLLeaseJournalOwner,
+	fallbackSDDL string,
+	fallbackProtected bool,
+	livenessFn func(pid int, createTime uint64) windowsProcessLiveness,
+	restoreIfLastFn func(origSDDL string, origProtected bool) (shouldRemoveJournal bool, err error),
+) (otherOwnersRemain bool, err error) {
+	filename := entryID + ".json"
+	err = s.withEntryLock(entryID, func() error {
+		existing, readErr := s.readEntryFile(filename)
+		if errors.Is(readErr, os.ErrNotExist) {
+			_, restoreErr := restoreIfLastFn(fallbackSDDL, fallbackProtected)
+			return restoreErr
+		}
+		if readErr != nil {
+			return readErr
+		}
+		surviving := filterSurvivingOwners(existing.Owners, &owner, livenessFn)
+		if len(surviving) > 0 {
+			existing.Owners = surviving
+			data, marshalErr := marshalWindowsACLJournalEntry(existing)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			if writeErr := privatefs.WriteFile(s.entryPath(filename), data, false); writeErr != nil {
+				return fmt.Errorf("update Windows ACL journal %s: %w", filename, writeErr)
+			}
+			otherOwnersRemain = true
+			return nil
+		}
+		shouldRemove, restoreErr := restoreIfLastFn(existing.OriginalSDDL, existing.OriginalProtected)
+		if !shouldRemove {
+			return restoreErr
+		}
+		rmErr := s.removeEntryLocked(filename)
+		if rmErr != nil {
+			rmErr = fmt.Errorf("remove Windows ACL journal %s: %w", filename, rmErr)
+		}
+		return errors.Join(restoreErr, rmErr)
+	})
+	return otherOwnersRemain, err
+}
+
+func filterSurvivingOwners(
+	owners []windowsACLLeaseJournalOwner,
+	dropSelf *windowsACLLeaseJournalOwner,
+	livenessFn func(pid int, createTime uint64) windowsProcessLiveness,
+) []windowsACLLeaseJournalOwner {
+	surviving := make([]windowsACLLeaseJournalOwner, 0, len(owners))
+	for _, o := range owners {
+		if dropSelf != nil && o == *dropSelf {
+			continue
+		}
+		if livenessFn != nil && livenessFn(o.PID, o.CreationTime) == windowsProcessDead {
+			continue
+		}
+		surviving = append(surviving, o)
+	}
+	return surviving
 }
 
 func (s windowsACLJournalStore) listEntries() ([]windowsACLJournalRecord, []error) {
@@ -277,6 +530,7 @@ func (s windowsACLJournalStore) listEntries() ([]windowsACLJournalRecord, []erro
 			continue
 		}
 		records = append(records, windowsACLJournalRecord{
+			entryID:  strings.TrimSuffix(name, ".json"),
 			filename: name,
 			entry:    entry,
 		})
@@ -295,17 +549,19 @@ const (
 )
 
 type windowsACLRecoverySummary struct {
-	Recovered        int
-	CleanedMissing   int
-	CleanedMismatch  int
-	SkippedLiveOwner int
-	SkippedActive    int
-	Failed           int
+	Recovered           int
+	CleanedMissing      int
+	CleanedMismatch     int
+	SkippedLiveOwner    int
+	SkippedUnknownOwner int
+	SkippedActive       int
+	Failed              int
 }
 
 func recoverWindowsACLJournalEntries(
 	store windowsACLJournalStore,
-	ownerAliveFn func(pid int, createTime uint64) bool,
+	livenessFn func(pid int, createTime uint64) windowsProcessLiveness,
+	beforeEntryLock func(entry windowsACLJournalEntry) func(),
 	restoreFn func(entry windowsACLJournalEntry) (windowsACLRecoveryOutcome, error),
 ) (windowsACLRecoverySummary, error) {
 	records, listErrs := store.listEntries()
@@ -330,42 +586,103 @@ func recoverWindowsACLJournalEntries(
 	})
 
 	for _, rec := range records {
-		if ownerAliveFn != nil && ownerAliveFn(rec.entry.OwnerPID, rec.entry.OwnerCreateTime) {
-			summary.SkippedLiveOwner++
-			continue
+		var releaseOuter func()
+		if beforeEntryLock != nil {
+			releaseOuter = beforeEntryLock(rec.entry)
 		}
-		outcome, err := restoreFn(rec.entry)
-		switch outcome {
-		case windowsACLRecoveryRestored:
-			if rmErr := store.removeEntry(rec.filename); rmErr != nil {
-				summary.Failed++
-				errs = append(errs, fmt.Errorf("remove recovered journal %s: %w", rec.filename, rmErr))
-			} else {
-				summary.Recovered++
+		lockErr := store.withEntryLock(rec.entryID, func() error {
+			entry, readErr := store.readEntryFile(rec.filename)
+			if errors.Is(readErr, os.ErrNotExist) {
+				return nil
 			}
-		case windowsACLRecoveryTargetMissing:
-			if rmErr := store.removeEntry(rec.filename); rmErr != nil {
+			if readErr != nil {
 				summary.Failed++
-				errs = append(errs, fmt.Errorf("remove missing-target journal %s: %w", rec.filename, rmErr))
-			} else {
-				summary.CleanedMissing++
+				errs = append(errs, readErr)
+				return nil
 			}
-		case windowsACLRecoveryIdentityMismatch:
-			if rmErr := store.removeEntry(rec.filename); rmErr != nil {
+
+			var surviving []windowsACLLeaseJournalOwner
+			sawAlive := false
+			sawUnknown := false
+			for _, owner := range entry.Owners {
+				state := windowsProcessUnknown
+				if livenessFn != nil {
+					state = livenessFn(owner.PID, owner.CreationTime)
+				}
+				switch state {
+				case windowsProcessDead:
+					continue
+				case windowsProcessAlive:
+					sawAlive = true
+					surviving = append(surviving, owner)
+				default:
+					sawUnknown = true
+					surviving = append(surviving, owner)
+				}
+			}
+
+			if len(surviving) > 0 {
+				if len(surviving) != len(entry.Owners) {
+					entry.Owners = surviving
+					if data, marshalErr := marshalWindowsACLJournalEntry(entry); marshalErr != nil {
+						summary.Failed++
+						errs = append(errs, marshalErr)
+						return nil
+					} else if writeErr := privatefs.WriteFile(store.entryPath(rec.filename), data, false); writeErr != nil {
+						summary.Failed++
+						errs = append(errs, fmt.Errorf("prune dead owners in %s: %w", rec.filename, writeErr))
+						return nil
+					}
+				}
+				if sawAlive {
+					summary.SkippedLiveOwner++
+				} else if sawUnknown {
+					summary.SkippedUnknownOwner++
+				}
+				return nil
+			}
+
+			outcome, restoreErr := restoreFn(entry)
+			switch outcome {
+			case windowsACLRecoveryRestored:
+				if rmErr := store.removeEntryLocked(rec.filename); rmErr != nil {
+					summary.Failed++
+					errs = append(errs, fmt.Errorf("remove recovered journal %s: %w", rec.filename, rmErr))
+				} else {
+					summary.Recovered++
+				}
+			case windowsACLRecoveryTargetMissing:
+				if rmErr := store.removeEntryLocked(rec.filename); rmErr != nil {
+					summary.Failed++
+					errs = append(errs, fmt.Errorf("remove missing-target journal %s: %w", rec.filename, rmErr))
+				} else {
+					summary.CleanedMissing++
+				}
+			case windowsACLRecoveryIdentityMismatch:
+				if rmErr := store.removeEntryLocked(rec.filename); rmErr != nil {
+					summary.Failed++
+					errs = append(errs, fmt.Errorf("remove mismatched journal %s: %w", rec.filename, rmErr))
+				} else {
+					summary.CleanedMismatch++
+				}
+			case windowsACLRecoverySkippedActive:
+				summary.SkippedActive++
+			default:
 				summary.Failed++
-				errs = append(errs, fmt.Errorf("remove mismatched journal %s: %w", rec.filename, rmErr))
-			} else {
-				summary.CleanedMismatch++
+				if restoreErr != nil {
+					errs = append(errs, fmt.Errorf("recover %s: %w", entry.CanonicalPath, restoreErr))
+				} else {
+					errs = append(errs, fmt.Errorf("recover %s: unknown failure", entry.CanonicalPath))
+				}
 			}
-		case windowsACLRecoverySkippedActive:
-			summary.SkippedActive++
-		default:
+			return nil
+		})
+		if releaseOuter != nil {
+			releaseOuter()
+		}
+		if lockErr != nil {
 			summary.Failed++
-			if err != nil {
-				errs = append(errs, fmt.Errorf("recover %s: %w", rec.entry.CanonicalPath, err))
-			} else {
-				errs = append(errs, fmt.Errorf("recover %s: unknown failure", rec.entry.CanonicalPath))
-			}
+			errs = append(errs, fmt.Errorf("lock journal %s: %w", rec.filename, lockErr))
 		}
 	}
 	return summary, errors.Join(errs...)

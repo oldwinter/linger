@@ -3,6 +3,8 @@
 package sandbox
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -13,23 +15,54 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const windowsACLJournalSubdir = "LingerSandboxACLJournal"
+const (
+	windowsACLJournalSubdir   = "LingerSandboxACLJournal"
+	windowsProcessStillActive = uint32(259)
+)
 
 var (
 	windowsProcessOwnerOnce sync.Once
-	windowsProcessOwnerPID  int
-	windowsProcessOwnerTime uint64
+	windowsProcessOwner     windowsACLLeaseJournalOwner
 	windowsProcessOwnerErr  error
 
+	windowsJournalDirMu        sync.Mutex
+	windowsJournalConfigured   string
 	windowsJournalRecoveryMu   sync.Mutex
 	windowsJournalRecoveredDir = make(map[string]struct{})
 
 	// Test seams; never mutated in production.
-	windowsACLJournalDirFn = defaultWindowsACLJournalDir
-	windowsProcessAliveFn  = isWindowsProcessAlive
+	windowsACLJournalDirFn          = defaultWindowsACLJournalDir
+	windowsProcessLivenessFn        = probeWindowsProcessLiveness
+	openWindowsProcessForLivenessFn = openWindowsProcessForLiveness
+	getWindowsProcessExitCodeFn     = getWindowsProcessExitCode
+	getWindowsProcessCreateTimeFn   = getWindowsProcessCreateTime
+	closeWindowsProcessHandleFn     = windows.CloseHandle
+	verifyWindowsBaselineHandleFn   = verifyHandleMatchesBaseline
+	windowsACLJournalRemoveFn       func(path string) error
 )
 
+// ConfigureWindowsACLJournalDir sets the directory used to persist Windows ACL
+// lease baseline journals (and returns the previously configured path). Passing
+// an empty string restores the default user-cache directory.
+func ConfigureWindowsACLJournalDir(dir string) string {
+	cleaned := strings.TrimSpace(dir)
+	if cleaned != "" {
+		cleaned = filepath.Clean(cleaned)
+	}
+	windowsJournalDirMu.Lock()
+	prev := windowsJournalConfigured
+	windowsJournalConfigured = cleaned
+	windowsJournalDirMu.Unlock()
+	return prev
+}
+
 func defaultWindowsACLJournalDir() (string, error) {
+	windowsJournalDirMu.Lock()
+	configured := windowsJournalConfigured
+	windowsJournalDirMu.Unlock()
+	if configured != "" {
+		return configured, nil
+	}
 	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
 		return filepath.Join(filepath.Clean(cacheDir), windowsACLJournalSubdir), nil
 	}
@@ -40,9 +73,17 @@ func defaultWindowsACLJournalDir() (string, error) {
 	return filepath.Join(filepath.Clean(tempDir), windowsACLJournalSubdir), nil
 }
 
-func currentWindowsProcessOwner() (int, uint64, error) {
+func openWindowsACLJournalStore(dir string) windowsACLJournalStore {
+	store := newWindowsACLJournalStore(dir)
+	if windowsACLJournalRemoveFn != nil {
+		store.removeFn = windowsACLJournalRemoveFn
+	}
+	return store
+}
+
+func currentWindowsLeaseOwner() (windowsACLLeaseJournalOwner, error) {
 	windowsProcessOwnerOnce.Do(func() {
-		windowsProcessOwnerPID = os.Getpid()
+		pid := os.Getpid()
 		var created, exited, kernel, userTime windows.Filetime
 		if err := windows.GetProcessTimes(windows.CurrentProcess(), &created, &exited, &kernel, &userTime); err != nil {
 			windowsProcessOwnerErr = fmt.Errorf("query current process creation time: %w", err)
@@ -53,78 +94,123 @@ func currentWindowsProcessOwner() (int, uint64, error) {
 			windowsProcessOwnerErr = errors.New("current process creation time is zero")
 			return
 		}
-		windowsProcessOwnerTime = stamp
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			windowsProcessOwnerErr = fmt.Errorf("generate journal instance id: %w", err)
+			return
+		}
+		windowsProcessOwner = windowsACLLeaseJournalOwner{
+			PID:          pid,
+			CreationTime: stamp,
+			InstanceID:   hex.EncodeToString(nonce[:]),
+		}
 	})
-	return windowsProcessOwnerPID, windowsProcessOwnerTime, windowsProcessOwnerErr
+	return windowsProcessOwner, windowsProcessOwnerErr
 }
 
-// isWindowsProcessAlive reports whether the recorded (pid, createTime) process
-// generation is still alive. Comparing GetProcessTimes creation FILETIME
-// ensures a reused PID after process exit or reboot is recognized as dead.
-func isWindowsProcessAlive(pid int, createTime uint64) bool {
-	if pid < 1 || uint64(pid) > uint64(^uint32(0)) || createTime == 0 {
-		return false
-	}
-	selfPID, selfCreateTime, selfErr := currentWindowsProcessOwner()
-	if selfErr == nil && pid == selfPID {
-		return createTime == selfCreateTime
-	}
+func openWindowsProcessForLiveness(pid uint32) (windows.Handle, error) {
+	return windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+}
 
-	const queryAccess = windows.PROCESS_QUERY_LIMITED_INFORMATION | windows.SYNCHRONIZE
-	handle, err := windows.OpenProcess(queryAccess, false, uint32(pid))
-	if err != nil {
-		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) || errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-			return false
-		}
-		// Unknown transient kernel error: stay conservative and skip recovery.
-		return true
-	}
-	defer func() { _ = windows.CloseHandle(handle) }()
+func getWindowsProcessExitCode(handle windows.Handle) (uint32, error) {
+	var code uint32
+	err := windows.GetExitCodeProcess(handle, &code)
+	return code, err
+}
 
-	waitState, waitErr := windows.WaitForSingleObject(handle, 0)
-	if waitErr != nil {
-		return true
-	}
-	if waitState == windows.WAIT_OBJECT_0 {
-		return false
-	}
-
+func getWindowsProcessCreateTime(handle windows.Handle) (uint64, error) {
 	var created, exited, kernel, userTime windows.Filetime
 	if err := windows.GetProcessTimes(handle, &created, &exited, &kernel, &userTime); err != nil {
-		return true
+		return 0, err
 	}
-	stamp := uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime)
-	return stamp == createTime
+	return uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime), nil
 }
 
-func ensureWindowsACLJournalRecovered() {
+// probeWindowsProcessLiveness conservatively classifies a recorded (pid,
+// createTime) generation into Alive, Dead, or Unknown. ERROR_ACCESS_DENIED and
+// other indeterminate OS errors always return windowsProcessUnknown so recovery
+// never strips an active lease belonging to an elevated or restricted peer.
+func probeWindowsProcessLiveness(pid int, createTime uint64) windowsProcessLiveness {
+	if pid < 1 || uint64(pid) > uint64(^uint32(0)) || createTime == 0 {
+		return windowsProcessUnknown
+	}
+	if self, selfErr := currentWindowsLeaseOwner(); selfErr == nil && pid == self.PID {
+		if createTime == self.CreationTime {
+			return windowsProcessAlive
+		}
+		return windowsProcessDead
+	}
+
+	handle, err := openWindowsProcessForLivenessFn(uint32(pid))
+	if err != nil {
+		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			return windowsProcessDead
+		}
+		return windowsProcessUnknown
+	}
+	defer func() { _ = closeWindowsProcessHandleFn(handle) }()
+
+	exitCode, err := getWindowsProcessExitCodeFn(handle)
+	if err != nil {
+		return windowsProcessUnknown
+	}
+	if exitCode != windowsProcessStillActive {
+		return windowsProcessDead
+	}
+
+	stamp, err := getWindowsProcessCreateTimeFn(handle)
+	if err != nil || stamp == 0 {
+		return windowsProcessUnknown
+	}
+	if stamp != createTime {
+		return windowsProcessDead
+	}
+	return windowsProcessAlive
+}
+
+// ensureWindowsACLJournalRecovered runs startup recovery for the active journal
+// directory and latches completion ONLY when recovery completes with zero
+// retryable errors. Any transient failure leaves the latch unset and returns
+// the error so subsequent calls retry cleanly.
+func ensureWindowsACLJournalRecovered() error {
 	dir, err := windowsACLJournalDirFn()
 	if err != nil || strings.TrimSpace(dir) == "" {
-		return
+		return err
 	}
 	normDir := normalizeWindowsSealPath(dir)
 	windowsJournalRecoveryMu.Lock()
 	if _, done := windowsJournalRecoveredDir[normDir]; done {
 		windowsJournalRecoveryMu.Unlock()
-		return
+		return nil
 	}
-	windowsJournalRecoveredDir[normDir] = struct{}{}
 	windowsJournalRecoveryMu.Unlock()
 
-	_, _ = recoverWindowsACLLeasesFromDir(dir)
+	summary, recErr := recoverWindowsACLLeasesFromDir(dir)
+	if recErr == nil && summary.Failed == 0 {
+		windowsJournalRecoveryMu.Lock()
+		windowsJournalRecoveredDir[normDir] = struct{}{}
+		windowsJournalRecoveryMu.Unlock()
+	}
+	return recErr
 }
 
 // RecoverStaleWindowsACLLeases scans the persistent Windows ACL lease journal
-// for entries owned by dead processes (verified by PID + creation FILETIME),
-// verifies each target's NTFS file identity without following reparse points,
-// restores the original pre-seal DACL (including unprotected inheritance when
-// applicable), and removes recovered or obsolete journal entries.
+// under per-object cross-process locks, prunes confirmed-dead owners while
+// conservatively skipping alive or indeterminate owners, verifies exact NTFS
+// File-ID without following reparse points, restores pre-seal DACLs when zero
+// owners remain, and removes recovered or obsolete journal entries.
 func RecoverStaleWindowsACLLeases() error {
 	dir, err := windowsACLJournalDirFn()
 	if err != nil {
 		return err
 	}
-	_, recErr := recoverWindowsACLLeasesFromDir(dir)
+	summary, recErr := recoverWindowsACLLeasesFromDir(dir)
+	if recErr == nil && summary.Failed == 0 {
+		normDir := normalizeWindowsSealPath(dir)
+		windowsJournalRecoveryMu.Lock()
+		windowsJournalRecoveredDir[normDir] = struct{}{}
+		windowsJournalRecoveryMu.Unlock()
+	}
 	return recErr
 }
 
@@ -132,20 +218,31 @@ func recoverWindowsACLLeasesFromDir(dir string) (windowsACLRecoverySummary, erro
 	if strings.TrimSpace(dir) == "" {
 		return windowsACLRecoverySummary{}, errors.New("Windows ACL journal directory is empty")
 	}
-	store := newWindowsACLJournalStore(dir)
-	return recoverWindowsACLJournalEntries(store, windowsProcessAliveFn, restoreJournalEntryOnWindows)
+	store := openWindowsACLJournalStore(dir)
+	// Enforce strict global lock order: in-process keySlot -> cross-process
+	// <entryID>.lock -> windowsSealMu.
+	beforeEntryLock := func(entry windowsACLJournalEntry) func() {
+		expectedID := windowsFileIdentity{
+			volumeSerial:  entry.VolumeSerialNumber,
+			fileIndexHigh: entry.FileIndexHigh,
+			fileIndexLow:  entry.FileIndexLow,
+		}
+		key := makeWindowsSealKey(entry.CanonicalPath, expectedID, isValidWindowsFileIdentity(expectedID))
+		return acquireWindowsSealKeySlot(key)
+	}
+	return recoverWindowsACLJournalEntries(store, windowsProcessLivenessFn, beforeEntryLock, restoreJournalEntryOnWindowsLocked)
 }
 
-func restoreJournalEntryOnWindows(entry windowsACLJournalEntry) (windowsACLRecoveryOutcome, error) {
+func restoreJournalEntryOnWindowsLocked(entry windowsACLJournalEntry) (windowsACLRecoveryOutcome, error) {
 	expectedID := windowsFileIdentity{
 		volumeSerial:  entry.VolumeSerialNumber,
 		fileIndexHigh: entry.FileIndexHigh,
 		fileIndexLow:  entry.FileIndexLow,
 	}
-	key := makeWindowsSealKey(entry.CanonicalPath, expectedID, entry.HasFileID)
-
-	releaseSlot := acquireWindowsSealKeySlot(key)
-	defer releaseSlot()
+	if !isValidWindowsFileIdentity(expectedID) {
+		return windowsACLRecoveryFailed, errInvalidWindowsFileIdentity
+	}
+	key := makeWindowsSealKey(entry.CanonicalPath, expectedID, true)
 
 	windowsSealMu.Lock()
 	if state, ok := windowsSealState[key]; ok && state.refCount > 0 {
@@ -156,10 +253,10 @@ func restoreJournalEntryOnWindows(entry windowsACLJournalEntry) (windowsACLRecov
 
 	gone, err := verifyAndRestoreWindowsDACL(
 		entry.CanonicalPath,
-		entry.OrigSDDL,
-		entry.WasProtected,
+		entry.OriginalSDDL,
+		entry.OriginalProtected,
 		expectedID,
-		entry.HasFileID,
+		true,
 		entry.IsDir,
 		true,
 	)
@@ -184,39 +281,111 @@ func persistWindowsACLJournalBaseline(
 	hasFileID bool,
 	origSDDL string,
 	wasProtected bool,
-) (string, string, error) {
-	dir, err := windowsACLJournalDirFn()
-	if err != nil {
-		return "", "", err
+) (dir, entryID, filename, baselineSDDL string, baselineProtected bool, owner windowsACLLeaseJournalOwner, err error) {
+	if !hasFileID || !isValidWindowsFileIdentity(fileID) {
+		return "", "", "", "", false, windowsACLLeaseJournalOwner{}, errInvalidWindowsFileIdentity
 	}
-	pid, createTime, err := currentWindowsProcessOwner()
+	dir, err = windowsACLJournalDirFn()
 	if err != nil {
-		return "", "", err
+		return "", "", "", "", false, windowsACLLeaseJournalOwner{}, err
+	}
+	owner, err = currentWindowsLeaseOwner()
+	if err != nil {
+		return "", "", "", "", false, windowsACLLeaseJournalOwner{}, err
 	}
 	entry := windowsACLJournalEntry{
 		Version:            windowsACLJournalSchemaVersion,
 		CanonicalPath:      cleanPath,
 		NormalizedPath:     normPath,
 		IsDir:              isDir,
-		HasFileID:          hasFileID && isValidWindowsFileIdentity(fileID),
 		VolumeSerialNumber: fileID.volumeSerial,
 		FileIndexHigh:      fileID.fileIndexHigh,
 		FileIndexLow:       fileID.fileIndexLow,
-		OrigSDDL:           origSDDL,
-		WasProtected:       wasProtected,
-		OwnerPID:           pid,
-		OwnerCreateTime:    createTime,
+		OriginalSDDL:       origSDDL,
+		OriginalProtected:  wasProtected,
 	}
-	filename, err := newWindowsACLJournalStore(dir).writeEntry(entry)
+	entryID, filename, baselineSDDL, baselineProtected, err = openWindowsACLJournalStore(dir).registerOwner(entry, owner, windowsProcessLivenessFn)
 	if err != nil {
-		return "", "", err
+		return "", "", "", "", false, windowsACLLeaseJournalOwner{}, err
 	}
-	return dir, filename, nil
+	return dir, entryID, filename, baselineSDDL, baselineProtected, owner, nil
 }
 
-func removeWindowsACLJournalBaseline(dir, filename string) {
-	if strings.TrimSpace(dir) == "" || strings.TrimSpace(filename) == "" {
-		return
+func verifyHandleMatchesBaseline(handle windows.Handle, isDir bool, origSDDL string, wasProtected bool) error {
+	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("read current security descriptor: %w", err)
 	}
-	_ = newWindowsACLJournalStore(dir).removeEntry(filename)
+	if sd == nil {
+		return errNilWindowsSD
+	}
+	control, _, err := sd.Control()
+	if err != nil {
+		return err
+	}
+	curProtected := control&windows.SE_DACL_PROTECTED != 0
+	if curProtected != wasProtected {
+		return fmt.Errorf("protection bit changed (got protected=%v, want %v)", curProtected, wasProtected)
+	}
+	if wasProtected {
+		if sd.String() != origSDDL {
+			return errors.New("protected DACL differs from baseline")
+		}
+		return nil
+	}
+	curDACL, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	curRestoreSDDL, err := buildUnprotectedRestoreSDDL(curDACL, isDir)
+	if err != nil {
+		return err
+	}
+	if curRestoreSDDL != origSDDL {
+		return errors.New("unprotected explicit DACL differs from baseline")
+	}
+	return nil
+}
+
+// rollbackFailedInitialSealJournal runs when the initial SetSecurityInfo fails
+// after journal registration. Under the per-object cross-process lock it
+// preserves any peer live/unknown owners without touching the on-disk DACL;
+// when we are the sole remaining owner it verifies that the on-disk DACL is
+// still at baseline (or restores it first) BEFORE deleting the journal. If
+// on-disk state cannot be verified clean, the journal entry is retained for
+// crash recovery and the failure is returned. Any journal delete error is also
+// propagated.
+func rollbackFailedInitialSealJournal(
+	handle windows.Handle,
+	cleanPath string,
+	isDir bool,
+	journalDir, journalEntryID string,
+	owner windowsACLLeaseJournalOwner,
+	origSDDL string,
+	wasProtected bool,
+) error {
+	verifyOrRestore := func(baselineSDDL string, baselineProtected bool) (bool, error) {
+		if verifyErr := verifyWindowsBaselineHandleFn(handle, isDir, baselineSDDL, baselineProtected); verifyErr != nil {
+			if restoreErr := restoreWindowsDACLWithRetry(handle, cleanPath, baselineSDDL, baselineProtected); restoreErr != nil {
+				return false, fmt.Errorf("retain Windows ACL journal %s after failed seal rollback: %w", journalEntryID, errors.Join(verifyErr, restoreErr))
+			}
+		}
+		return true, nil
+	}
+	if strings.TrimSpace(journalDir) == "" || strings.TrimSpace(journalEntryID) == "" {
+		_, err := verifyOrRestore(origSDDL, wasProtected)
+		return err
+	}
+	_, err := openWindowsACLJournalStore(journalDir).releaseOwnerAndRestore(
+		journalEntryID,
+		owner,
+		origSDDL,
+		wasProtected,
+		windowsProcessLivenessFn,
+		verifyOrRestore,
+	)
+	if err != nil {
+		return fmt.Errorf("rollback Windows ACL journal %s: %w", journalEntryID, err)
+	}
+	return nil
 }

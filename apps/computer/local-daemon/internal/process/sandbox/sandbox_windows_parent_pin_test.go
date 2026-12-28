@@ -478,6 +478,7 @@ func TestIsAlreadyParentPinnedFailClosed(t *testing.T) {
 }
 
 func TestWindowsParentPinBlocksDeleteRenameSwapAndAllowsSiblings(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	for _, usePrivateFS := range []bool{false, true} {
 		name := "unprotected_standard_dirs"
 		if usePrivateFS {

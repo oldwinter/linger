@@ -18,6 +18,20 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestMain(m *testing.M) {
+	// Isolate the persistent Windows ACL lease journal inside a disposable temp
+	// directory so no sandbox test reads or writes the user profile journal.
+	tmpDir, err := os.MkdirTemp("", "linger-sandbox-win-journal-*")
+	if err != nil {
+		os.Exit(2)
+	}
+	prev := ConfigureWindowsACLJournalDir(filepath.Join(tmpDir, "acl-journal"))
+	code := m.Run()
+	ConfigureWindowsACLJournalDir(prev)
+	_ = os.RemoveAll(tmpDir)
+	os.Exit(code)
+}
+
 type testACEEntry struct {
 	AceType  uint8
 	AceFlags uint8

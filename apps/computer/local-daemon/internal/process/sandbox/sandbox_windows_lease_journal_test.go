@@ -6,176 +6,343 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
-func TestWindowsACLJournalStoreWriteReadValidateAndRemove(t *testing.T) {
+func TestWindowsACLJournalMultiOwnerRegisterReleaseAndLocking(t *testing.T) {
 	journalDir := filepath.Join(t.TempDir(), "acl-journal")
 	store := newWindowsACLJournalStore(journalDir)
 
-	entry := windowsACLJournalEntry{
-		Version:            windowsACLJournalSchemaVersion,
+	ownerA := windowsACLLeaseJournalOwner{PID: 4001, CreationTime: 100001, InstanceID: "inst-a"}
+	ownerB := windowsACLLeaseJournalOwner{PID: 4002, CreationTime: 100002, InstanceID: "inst-b"}
+	baselineA := windowsACLJournalEntry{
 		CanonicalPath:      `C:\Users\alice\rh\.claude\settings.json`,
 		NormalizedPath:     `c:\users\alice\rh\.claude\settings.json`,
 		IsDir:              false,
-		HasFileID:          true,
 		VolumeSerialNumber: 0x11223344,
 		FileIndexHigh:      0x00000001,
 		FileIndexLow:       0x0000ABCD,
-		OrigSDDL:           "D:",
-		WasProtected:       false,
-		OwnerPID:           4242,
-		OwnerCreateTime:    133500000000000000,
+		OriginalSDDL:       "D:",
+		OriginalProtected:  false,
 	}
 
-	filename, err := store.writeEntry(entry)
+	entryID, filename, origSDDL, origProt, err := store.registerOwner(baselineA, ownerA, nil)
 	if err != nil {
-		t.Fatalf("writeEntry: %v", err)
+		t.Fatalf("registerOwner(A): %v", err)
 	}
-	if !strings.HasSuffix(filename, ".json") {
-		t.Fatalf("unexpected journal filename %q", filename)
+	if origSDDL != "D:" || origProt {
+		t.Fatalf("registerOwner(A) baseline = (%q, %v), want (D:, false)", origSDDL, origProt)
 	}
 
-	// Deterministic filename for same NTFS File-ID, distinct for fallback path.
-	if got := entry.filename(); got != filename {
-		t.Fatalf("entry.filename() = %q, want %q", got, filename)
+	// Owner B sees an already-sealed DACL on disk and tries to register its own
+	// snapshot; registerOwner must preserve Owner A's immutable OriginalSDDL.
+	baselineB := baselineA
+	baselineB.OriginalSDDL = "D:P(A;;0x001200a9;;;S-1-5-21-1)"
+	baselineB.OriginalProtected = true
+	entryID2, filename2, origSDDL2, origProt2, err := store.registerOwner(baselineB, ownerB, nil)
+	if err != nil {
+		t.Fatalf("registerOwner(B): %v", err)
 	}
-	fallbackName := windowsACLJournalFilename(false, 0, 0, 0, entry.NormalizedPath)
-	if fallbackName == filename {
-		t.Fatalf("expected distinct filenames for File-ID vs fallback path, both got %q", filename)
+	if entryID2 != entryID || filename2 != filename {
+		t.Fatalf("entry ID/filename mismatch: (%s,%s) vs (%s,%s)", entryID2, filename2, entryID, filename)
+	}
+	if origSDDL2 != "D:" || origProt2 {
+		t.Fatalf("registerOwner(B) overwrote immutable baseline: got (%q, %v), want (D:, false)", origSDDL2, origProt2)
 	}
 
 	got, err := store.readEntryFile(filename)
 	if err != nil {
 		t.Fatalf("readEntryFile: %v", err)
 	}
-	if got != entry {
-		t.Fatalf("round-trip entry mismatch:\n  got:  %+v\n  want: %+v", got, entry)
+	if len(got.Owners) != 2 || !slices.Contains(got.Owners, ownerA) || !slices.Contains(got.Owners, ownerB) {
+		t.Fatalf("unexpected multi-owner list: %+v", got.Owners)
 	}
 
-	// Refuses to overwrite an existing baseline owned by another process generation.
-	otherOwner := entry
-	otherOwner.OwnerPID = 9999
-	otherOwner.OrigSDDL = "D:P(A;;0x001200a9;;;S-1-5-21-1)"
-	if _, err := store.writeEntry(otherOwner); err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
-		t.Fatalf("expected overwrite refusal for foreign owner, got %v", err)
+	// Releasing Owner A while Owner B is alive must NOT restore disk or delete journal.
+	livenessBothAlive := func(pid int, ct uint64) windowsProcessLiveness {
+		if (pid == ownerA.PID && ct == ownerA.CreationTime) || (pid == ownerB.PID && ct == ownerB.CreationTime) {
+			return windowsProcessAlive
+		}
+		return windowsProcessDead
+	}
+	restoreCalls := 0
+	otherRemain, err := store.releaseOwnerAndRestore(entryID, ownerA, "", false, livenessBothAlive, func(string, bool) (bool, error) {
+		restoreCalls++
+		return true, nil
+	})
+	if err != nil || !otherRemain || restoreCalls != 0 {
+		t.Fatalf("releaseOwner(A while B alive): otherRemain=%v restoreCalls=%d err=%v", otherRemain, restoreCalls, err)
 	}
 
-	// Same process generation may re-write cleanly.
-	if _, err := store.writeEntry(entry); err != nil {
-		t.Fatalf("same-owner writeEntry failed: %v", err)
+	gotAfterA, err := store.readEntryFile(filename)
+	if err != nil {
+		t.Fatalf("journal deleted while Owner B still alive: %v", err)
+	}
+	if !slices.Equal(gotAfterA.Owners, []windowsACLLeaseJournalOwner{ownerB}) {
+		t.Fatalf("owners after A release = %+v, want [%+v]", gotAfterA.Owners, ownerB)
 	}
 
-	// Dot-prefixed staging files and non-.json files are ignored by listEntries.
-	if err := os.WriteFile(filepath.Join(journalDir, ".staged.1234.tmp"), []byte("partial"), 0o600); err != nil {
-		t.Fatal(err)
+	// Releasing Owner B (last owner) invokes restore with the immutable baseline
+	// and propagates any journal delete error rather than swallowing it.
+	deleteErr := errors.New("simulated journal unlink error")
+	failDelete := true
+	store.removeFn = func(p string) error {
+		if failDelete {
+			return deleteErr
+		}
+		return os.Remove(p)
 	}
-	if err := os.WriteFile(filepath.Join(journalDir, "README.txt"), []byte("ignore"), 0o600); err != nil {
-		t.Fatal(err)
+	var restoredSDDL string
+	var restoredProt bool
+	otherRemain, err = store.releaseOwnerAndRestore(entryID, ownerB, "WRONG", true, livenessBothAlive, func(sddl string, prot bool) (bool, error) {
+		restoreCalls++
+		restoredSDDL = sddl
+		restoredProt = prot
+		return true, nil
+	})
+	if otherRemain || restoreCalls != 1 || restoredSDDL != "D:" || restoredProt {
+		t.Fatalf("releaseOwner(B) restore check failed: otherRemain=%v calls=%d sddl=%q prot=%v", otherRemain, restoreCalls, restoredSDDL, restoredProt)
 	}
-	records, listErrs := store.listEntries()
-	if len(listErrs) != 0 {
-		t.Fatalf("unexpected listEntries errors: %v", listErrs)
-	}
-	if len(records) != 1 || records[0].entry != entry {
-		t.Fatalf("unexpected listEntries records: %+v", records)
+	if !errors.Is(err, deleteErr) {
+		t.Fatalf("expected propagated journal delete error %v, got %v", deleteErr, err)
 	}
 
-	if err := store.removeEntry(filename); err != nil {
-		t.Fatalf("removeEntry: %v", err)
-	}
-	if err := store.removeEntry(filename); err != nil {
-		t.Fatalf("idempotent removeEntry failed: %v", err)
+	// Clean up with working delete.
+	failDelete = false
+	if _, err := store.removeOwnerOnly(entryID, ownerB, livenessBothAlive); err != nil {
+		t.Fatalf("removeOwnerOnly cleanup: %v", err)
 	}
 	if _, err := store.readEntryFile(filename); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected os.ErrNotExist after removeEntry, got %v", err)
+		t.Fatalf("expected journal file removed, got %v", err)
+	}
+
+	// Dead owners are pruned on registerOwner while preserving the immutable baseline.
+	staleDead := windowsACLLeaseJournalOwner{PID: 9999, CreationTime: 1, InstanceID: "stale-dead"}
+	if _, _, _, _, err := store.registerOwner(baselineA, staleDead, nil); err != nil {
+		t.Fatalf("registerOwner(staleDead): %v", err)
+	}
+	_, fnPruned, sddlPruned, protPruned, err := store.registerOwner(baselineB, ownerB, func(pid int, _ uint64) windowsProcessLiveness {
+		if pid == staleDead.PID {
+			return windowsProcessDead
+		}
+		return windowsProcessAlive
+	})
+	if err != nil {
+		t.Fatalf("registerOwner(prune dead): %v", err)
+	}
+	if sddlPruned != "D:" || protPruned {
+		t.Fatalf("registerOwner(prune dead) lost original baseline: (%q, %v)", sddlPruned, protPruned)
+	}
+	prunedEntry, err := store.readEntryFile(fnPruned)
+	if err != nil {
+		t.Fatalf("readEntryFile(pruned): %v", err)
+	}
+	if !slices.Equal(prunedEntry.Owners, []windowsACLLeaseJournalOwner{ownerB}) {
+		t.Fatalf("expected dead owner pruned on registerOwner, got %+v", prunedEntry.Owners)
 	}
 }
 
-func TestWindowsACLJournalValidationRejectsMalformedEntries(t *testing.T) {
-	valid := windowsACLJournalEntry{
-		Version:            windowsACLJournalSchemaVersion,
-		CanonicalPath:      `C:\rh\settings.json`,
-		NormalizedPath:     `c:\rh\settings.json`,
-		HasFileID:          true,
-		VolumeSerialNumber: 1,
-		FileIndexLow:       2,
-		OrigSDDL:           "D:",
-		OwnerPID:           100,
-		OwnerCreateTime:    12345,
+func TestWindowsACLJournalCrossProcessLockSerializesConcurrentOwners(t *testing.T) {
+	journalDir := filepath.Join(t.TempDir(), "acl-lock-concurrent")
+	store := newWindowsACLJournalStore(journalDir)
+
+	var inCritical atomic.Int32
+	var overlapDetected atomic.Bool
+	origLock := store.lockFn
+	store.lockFn = func(lockPath string) (func(), error) {
+		unlock, err := origLock(lockPath)
+		if err != nil {
+			return nil, err
+		}
+		if inCritical.Add(1) > 1 {
+			overlapDetected.Store(true)
+		}
+		return func() {
+			inCritical.Add(-1)
+			unlock()
+		}, nil
 	}
-	cases := []struct {
-		name   string
-		mutate func(*windowsACLJournalEntry)
+
+	base := windowsACLJournalEntry{
+		CanonicalPath:      `C:\rh\.claude\settings.json`,
+		NormalizedPath:     `c:\rh\.claude\settings.json`,
+		VolumeSerialNumber: 0x55AA,
+		FileIndexHigh:      0,
+		FileIndexLow:       0x77,
+		OriginalSDDL:       "D:",
+		OriginalProtected:  false,
+	}
+
+	const workers = 6
+	var wg sync.WaitGroup
+	errs := make([]error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			owner := windowsACLLeaseJournalOwner{
+				PID:          5000 + idx,
+				CreationTime: uint64(200000 + idx),
+				InstanceID:   strings.Repeat("a", idx+1),
+			}
+			_, _, _, _, errs[idx] = store.registerOwner(base, owner, nil)
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("worker %d registerOwner failed: %v", i, err)
+		}
+	}
+	if overlapDetected.Load() {
+		t.Fatal("detected overlapping critical sections across per-object journal lock")
+	}
+
+	entry, err := store.readEntryFile(base.filename())
+	if err != nil {
+		t.Fatalf("readEntryFile: %v", err)
+	}
+	if len(entry.Owners) != workers {
+		t.Fatalf("expected all %d concurrent owners preserved under lock, got %d", workers, len(entry.Owners))
+	}
+}
+
+func TestWindowsACLJournalValidationOversizeCapAndMandatoryFileID(t *testing.T) {
+	journalDir := filepath.Join(t.TempDir(), "acl-validate")
+	store := newWindowsACLJournalStore(journalDir)
+	validOwner := windowsACLLeaseJournalOwner{PID: 100, CreationTime: 12345, InstanceID: "inst-1"}
+
+	// 1. Mandatory valid non-zero File-ID on write AND validation.
+	for _, tc := range []struct {
+		name string
+		vol  uint32
+		hi   uint32
+		lo   uint32
 	}{
-		{"wrong_version", func(e *windowsACLJournalEntry) { e.Version = 99 }},
-		{"empty_canonical_path", func(e *windowsACLJournalEntry) { e.CanonicalPath = "  " }},
-		{"empty_normalized_path", func(e *windowsACLJournalEntry) { e.NormalizedPath = "" }},
-		{"empty_orig_sddl", func(e *windowsACLJournalEntry) { e.OrigSDDL = "" }},
-		{"nonpositive_pid", func(e *windowsACLJournalEntry) { e.OwnerPID = 0 }},
-		{"zero_create_time", func(e *windowsACLJournalEntry) { e.OwnerCreateTime = 0 }},
-		{"zero_file_id_when_has_file_id", func(e *windowsACLJournalEntry) {
-			e.HasFileID = true
-			e.VolumeSerialNumber = 0
-			e.FileIndexHigh = 0
-			e.FileIndexLow = 0
-		}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			candidate := valid
-			tc.mutate(&candidate)
-			if err := validateWindowsACLJournalEntry(candidate); err == nil {
-				t.Fatalf("expected validation error for %s, got nil", tc.name)
+		{"all_zero", 0, 0, 0},
+		{"zero_volume_serial", 0, 0, 42},
+		{"zero_file_index", 0xABCD, 0, 0},
+	} {
+		t.Run("reject_invalid_fileid_"+tc.name, func(t *testing.T) {
+			entry := windowsACLJournalEntry{
+				Version:            windowsACLJournalSchemaVersion,
+				CanonicalPath:      `C:\rh\settings.json`,
+				NormalizedPath:     `c:\rh\settings.json`,
+				VolumeSerialNumber: tc.vol,
+				FileIndexHigh:      tc.hi,
+				FileIndexLow:       tc.lo,
+				OriginalSDDL:       "D:",
+				Owners:             []windowsACLLeaseJournalOwner{validOwner},
+			}
+			if _, _, _, _, err := store.registerOwner(entry, validOwner, nil); !errors.Is(err, errInvalidWindowsFileIdentity) {
+				t.Fatalf("registerOwner(%s) = %v, want errInvalidWindowsFileIdentity", tc.name, err)
 			}
 		})
 	}
+
+	// 2. Symmetric 64 KiB cap enforced BEFORE touching disk on write.
+	oversizeDir := filepath.Join(t.TempDir(), "acl-oversize")
+	oversizeStore := newWindowsACLJournalStore(oversizeDir)
+	oversizeEntry := windowsACLJournalEntry{
+		CanonicalPath:      `C:\rh\settings.json`,
+		NormalizedPath:     `c:\rh\settings.json`,
+		VolumeSerialNumber: 0x1234,
+		FileIndexLow:       0x5678,
+		OriginalSDDL:       "D:P" + strings.Repeat("(A;;FA;;;SY)", maxWindowsACLLeaseJournalBytes/10),
+	}
+	if _, _, _, _, err := oversizeStore.registerOwner(oversizeEntry, validOwner, nil); !errors.Is(err, errWindowsJournalOversize) {
+		t.Fatalf("oversize registerOwner = %v, want errWindowsJournalOversize", err)
+	}
+	if entries, _ := os.ReadDir(oversizeDir); len(entries) > 0 {
+		for _, de := range entries {
+			if strings.HasSuffix(de.Name(), ".json") {
+				t.Fatalf("oversize write left unexpected journal file %q on disk", de.Name())
+			}
+		}
+	}
+
+	// 3. Recovery rejects legacy/corrupt zero-File-ID AND >64 KiB files without mutating disk.
+	corruptDir := filepath.Join(t.TempDir(), "acl-corrupt")
+	corruptStore := newWindowsACLJournalStore(corruptDir)
+	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	zeroFIDJSON := `{"version":1,"canonical_path":"C:\\rh\\s.json","normalized_path":"c:\\rh\\s.json","volume_serial_number":0,"file_index_high":0,"file_index_low":0,"original_sddl":"D:","owners":[{"pid":1,"creation_time":1,"instance_id":"x"}]}`
+	if err := os.WriteFile(filepath.Join(corruptDir, "zerofid.json"), []byte(zeroFIDJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "huge.json"), []byte(strings.Repeat("x", maxWindowsACLLeaseJournalBytes+128)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restoreCalled := false
+	summary, err := recoverWindowsACLJournalEntries(
+		corruptStore,
+		func(int, uint64) windowsProcessLiveness { return windowsProcessDead },
+		nil,
+		func(windowsACLJournalEntry) (windowsACLRecoveryOutcome, error) {
+			restoreCalled = true
+			return windowsACLRecoveryRestored, nil
+		},
+	)
+	if restoreCalled {
+		t.Fatal("recovery must never call restoreFn on zero-File-ID or oversize entries")
+	}
+	if err == nil || summary.Failed != 2 || !errors.Is(err, errInvalidWindowsFileIdentity) {
+		t.Fatalf("expected 2 failures including errInvalidWindowsFileIdentity, got summary=%+v err=%v", summary, err)
+	}
 }
 
-func TestRecoverWindowsACLJournalEntriesOrderingLivenessAndErrorHandling(t *testing.T) {
+func TestRecoverWindowsACLJournalEntriesThreeStateLivenessMultiOwnerAndOrdering(t *testing.T) {
 	journalDir := filepath.Join(t.TempDir(), "acl-recovery")
 	store := newWindowsACLJournalStore(journalDir)
 
-	mkEntry := func(path string, isDir bool, fidLow uint32, pid int, createTime uint64) windowsACLJournalEntry {
-		return windowsACLJournalEntry{
-			Version:            windowsACLJournalSchemaVersion,
+	deadOwner := windowsACLLeaseJournalOwner{PID: 5001, CreationTime: 1001, InstanceID: "dead-1"}
+	reusedPIDOwner := windowsACLLeaseJournalOwner{PID: 7000, CreationTime: 2001, InstanceID: "reused-old"}
+	liveOwner := windowsACLLeaseJournalOwner{PID: 7000, CreationTime: 9999, InstanceID: "live-now"}
+	unknownOwner := windowsACLLeaseJournalOwner{PID: 8000, CreationTime: 8888, InstanceID: "elevated-denied"}
+
+	register := func(path string, isDir bool, fidLow uint32, owners ...windowsACLLeaseJournalOwner) {
+		base := windowsACLJournalEntry{
 			CanonicalPath:      path,
 			NormalizedPath:     strings.ToLower(path),
 			IsDir:              isDir,
-			HasFileID:          true,
 			VolumeSerialNumber: 0xAA,
 			FileIndexLow:       fidLow,
-			OrigSDDL:           "D:",
-			WasProtected:       false,
-			OwnerPID:           pid,
-			OwnerCreateTime:    createTime,
+			OriginalSDDL:       "D:",
+			OriginalProtected:  false,
+		}
+		for _, o := range owners {
+			if _, _, _, _, err := store.registerOwner(base, o, nil); err != nil {
+				t.Fatalf("registerOwner(%s, %+v): %v", path, o, err)
+			}
 		}
 	}
 
-	entries := []windowsACLJournalEntry{
-		// Deepest child file (dead owner)
-		mkEntry(`C:\rh\.claude\settings.json`, false, 10, 5001, 1001),
-		// Middle dir (PID reused: same PID 7000 as live process, but OLD createTime 2001 != 9999)
-		mkEntry(`C:\rh\.claude`, true, 11, 7000, 2001),
-		// Shallowest root dir (dead owner)
-		mkEntry(`C:\rh`, true, 12, 5001, 1001),
-		// Live owner entry (PID 7000, current createTime 9999) -> must be skipped!
-		mkEntry(`C:\live\.claude\settings.json`, false, 13, 7000, 9999),
-		// Missing target (dead owner) -> cleaned up safely!
-		mkEntry(`C:\gone\settings.json`, false, 14, 5002, 1002),
-		// Mismatched / reparse-replaced target (dead owner) -> cleaned up without error!
-		mkEntry(`C:\swapped\settings.json`, false, 15, 5002, 1002),
-		// Transient failure target (dead owner) -> retained in journal for retry!
-		mkEntry(`C:\transient\settings.json`, false, 16, 5002, 1002),
-	}
-	for _, e := range entries {
-		if _, err := store.writeEntry(e); err != nil {
-			t.Fatalf("writeEntry(%s): %v", e.CanonicalPath, err)
-		}
-	}
+	// Shallowest-first chain: all owners dead (including PID reuse).
+	register(`C:\rh\.claude\settings.json`, false, 10, deadOwner)
+	register(`C:\rh\.claude`, true, 11, reusedPIDOwner)
+	register(`C:\rh`, true, 12, deadOwner)
+	// Multi-owner [dead, live]: must prune dead, keep live, NOT touch disk!
+	register(`C:\shared\live.json`, false, 13, deadOwner, liveOwner)
+	// Multi-owner [dead, unknown (ERROR_ACCESS_DENIED)]: must prune dead, keep unknown, NOT touch disk!
+	register(`C:\shared\unknown.json`, false, 14, deadOwner, unknownOwner)
+	// Missing target, mismatched target, and transient failure (all dead).
+	register(`C:\gone\settings.json`, false, 15, deadOwner)
+	register(`C:\swapped\settings.json`, false, 16, deadOwner)
+	register(`C:\transient\settings.json`, false, 17, deadOwner)
 
-	ownerAlive := func(pid int, createTime uint64) bool {
-		return pid == 7000 && createTime == 9999
+	livenessFn := func(pid int, ct uint64) windowsProcessLiveness {
+		switch {
+		case pid == liveOwner.PID && ct == liveOwner.CreationTime:
+			return windowsProcessAlive
+		case pid == unknownOwner.PID && ct == unknownOwner.CreationTime:
+			return windowsProcessUnknown
+		default:
+			return windowsProcessDead
+		}
 	}
 
 	failTransient := true
@@ -198,53 +365,52 @@ func TestRecoverWindowsACLJournalEntriesOrderingLivenessAndErrorHandling(t *test
 		}
 	}
 
-	summary, err := recoverWindowsACLJournalEntries(store, ownerAlive, restoreFn)
+	summary, err := recoverWindowsACLJournalEntries(store, livenessFn, nil, restoreFn)
 	if !errors.Is(err, transientErr) {
 		t.Fatalf("recover err = %v, want wrapped %v", err, transientErr)
 	}
 	if summary.Recovered != 3 || summary.CleanedMissing != 1 || summary.CleanedMismatch != 1 ||
-		summary.SkippedLiveOwner != 1 || summary.Failed != 1 {
+		summary.SkippedLiveOwner != 1 || summary.SkippedUnknownOwner != 1 || summary.Failed != 1 {
 		t.Fatalf("unexpected recovery summary: %+v", summary)
 	}
 
-	// Verify strict shallowest-first ordering for C:\rh -> C:\rh\.claude -> C:\rh\.claude\settings.json.
 	rhIdx := slices.Index(visitOrder, `C:\rh`)
 	claudeIdx := slices.Index(visitOrder, `C:\rh\.claude`)
 	settingsIdx := slices.Index(visitOrder, `C:\rh\.claude\settings.json`)
 	if rhIdx < 0 || claudeIdx < 0 || settingsIdx < 0 || !(rhIdx < claudeIdx && claudeIdx < settingsIdx) {
-		t.Fatalf("expected shallowest-first recovery order for rh -> .claude -> settings.json, got %v", visitOrder)
+		t.Fatalf("expected shallowest-first recovery order rh -> .claude -> settings.json, got %v", visitOrder)
 	}
-	if slices.Contains(visitOrder, `C:\live\.claude\settings.json`) {
-		t.Fatalf("live-owner entry must not be passed to restoreFn: %v", visitOrder)
+	if slices.Contains(visitOrder, `C:\shared\live.json`) || slices.Contains(visitOrder, `C:\shared\unknown.json`) {
+		t.Fatalf("live or unknown owner entries must never be passed to restoreFn: %v", visitOrder)
 	}
 
-	// Only live-owner and transient-failure entries may remain on disk.
+	// Verify dead owners were pruned while surviving live/unknown owners remained.
 	remaining, listErrs := store.listEntries()
 	if len(listErrs) != 0 {
 		t.Fatalf("unexpected remaining list errors: %v", listErrs)
 	}
-	var remPaths []string
+	remByPath := make(map[string]windowsACLJournalEntry, len(remaining))
 	for _, r := range remaining {
-		remPaths = append(remPaths, r.entry.CanonicalPath)
+		remByPath[r.entry.CanonicalPath] = r.entry
 	}
-	slices.Sort(remPaths)
-	wantRemaining := []string{`C:\live\.claude\settings.json`, `C:\transient\settings.json`}
-	if !slices.Equal(remPaths, wantRemaining) {
-		t.Fatalf("remaining journal entries = %v, want %v", remPaths, wantRemaining)
+	if len(remByPath) != 3 {
+		t.Fatalf("expected 3 remaining journal entries (live, unknown, transient), got %d", len(remByPath))
+	}
+	if !slices.Equal(remByPath[`C:\shared\live.json`].Owners, []windowsACLLeaseJournalOwner{liveOwner}) {
+		t.Fatalf("dead owner not pruned from live.json: %+v", remByPath[`C:\shared\live.json`].Owners)
+	}
+	if !slices.Equal(remByPath[`C:\shared\unknown.json`].Owners, []windowsACLLeaseJournalOwner{unknownOwner}) {
+		t.Fatalf("dead owner not pruned from unknown.json: %+v", remByPath[`C:\shared\unknown.json`].Owners)
 	}
 
-	// Second recovery pass succeeds once transient error clears.
+	// Retry clears transient failure while still respecting live and unknown owners.
 	failTransient = false
-	summary2, err2 := recoverWindowsACLJournalEntries(store, ownerAlive, restoreFn)
+	summary2, err2 := recoverWindowsACLJournalEntries(store, livenessFn, nil, restoreFn)
 	if err2 != nil {
 		t.Fatalf("second recovery err = %v, want nil", err2)
 	}
-	if summary2.Recovered != 1 || summary2.SkippedLiveOwner != 1 || summary2.Failed != 0 {
+	if summary2.Recovered != 1 || summary2.SkippedLiveOwner != 1 || summary2.SkippedUnknownOwner != 1 || summary2.Failed != 0 {
 		t.Fatalf("unexpected second recovery summary: %+v", summary2)
-	}
-	remaining2, _ := store.listEntries()
-	if len(remaining2) != 1 || remaining2[0].entry.CanonicalPath != `C:\live\.claude\settings.json` {
-		t.Fatalf("expected only live-owner entry remaining, got %+v", remaining2)
 	}
 }
 
@@ -254,47 +420,28 @@ func TestResolveWindowsTransitionOutcomeNeverMarksFailedDowngradeApplied(t *test
 
 	t.Run("downgrade_missing_target_does_not_mark_applied", func(t *testing.T) {
 		out := resolveWindowsTransitionOutcome(`C:\rh\.claude`, windowsSealModeParentPin, true, true, nil, false)
-		if out.action != windowsTransitionKeepApplied {
-			t.Fatalf("action = %v, want windowsTransitionKeepApplied", out.action)
-		}
-		if out.triggerDeferred || out.removeJournal {
-			t.Fatalf("failed downgrade must not triggerDeferred or removeJournal: %+v", out)
-		}
-		if !errors.Is(out.err, os.ErrNotExist) {
-			t.Fatalf("err = %v, want wrapped os.ErrNotExist", out.err)
+		if out.action != windowsTransitionKeepApplied || out.triggerDeferred || out.removeJournal || !errors.Is(out.err, os.ErrNotExist) {
+			t.Fatalf("unexpected missing downgrade outcome: %+v", out)
 		}
 	})
-
 	t.Run("downgrade_identity_mismatch_does_not_mark_applied", func(t *testing.T) {
 		out := resolveWindowsTransitionOutcome(`C:\rh\.claude`, windowsSealModeParentPin, true, false, mismatchErr, true)
-		if out.action != windowsTransitionKeepApplied {
-			t.Fatalf("action = %v, want windowsTransitionKeepApplied", out.action)
-		}
-		if out.triggerDeferred || out.removeJournal {
-			t.Fatalf("mismatched downgrade must not triggerDeferred or removeJournal: %+v", out)
-		}
-		if !errors.Is(out.err, mismatchErr) {
-			t.Fatalf("err = %v, want wrapped mismatchErr", out.err)
+		if out.action != windowsTransitionKeepApplied || out.triggerDeferred || out.removeJournal || !errors.Is(out.err, mismatchErr) {
+			t.Fatalf("unexpected mismatched downgrade outcome: %+v", out)
 		}
 	})
-
 	t.Run("downgrade_transient_error_schedules_retry_without_marking_applied", func(t *testing.T) {
 		out := resolveWindowsTransitionOutcome(`C:\rh\.claude`, windowsSealModeParentPin, true, false, transientErr, false)
-		if out.action != windowsTransitionScheduleRetry {
-			t.Fatalf("action = %v, want windowsTransitionScheduleRetry", out.action)
-		}
-		if out.triggerDeferred || out.removeJournal || !errors.Is(out.err, transientErr) {
+		if out.action != windowsTransitionScheduleRetry || out.triggerDeferred || out.removeJournal || !errors.Is(out.err, transientErr) {
 			t.Fatalf("unexpected transient downgrade outcome: %+v", out)
 		}
 	})
-
 	t.Run("downgrade_verified_write_success_marks_applied_and_keeps_journal", func(t *testing.T) {
 		out := resolveWindowsTransitionOutcome(`C:\rh\.claude`, windowsSealModeParentPin, true, false, nil, false)
 		if out.action != windowsTransitionMarkApplied || !out.triggerDeferred || out.removeJournal || out.err != nil {
 			t.Fatalf("unexpected successful downgrade outcome: %+v", out)
 		}
 	})
-
 	t.Run("final_restore_removes_journal_only_on_completion_gone_or_mismatch", func(t *testing.T) {
 		okOut := resolveWindowsTransitionOutcome(`C:\rh\.claude`, windowsSealModeNone, true, false, nil, false)
 		if okOut.action != windowsTransitionDeleteEntry || !okOut.removeJournal || !okOut.triggerDeferred || okOut.err != nil {

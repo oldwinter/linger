@@ -215,6 +215,8 @@ func runSandboxCleanups(cleanups *[]func()) {
 }
 
 func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
+	prevJournal := sandbox.ConfigureWindowsACLJournalDir(filepath.Join(t.TempDir(), "acl-journal"))
+	t.Cleanup(func() { sandbox.ConfigureWindowsACLJournalDir(prevJournal) })
 	root := filepath.Join(t.TempDir(), "Linger Runtime Dir")
 
 	// Case 1: Default inherited Windows ACL on a native .exe listed in ReadOnlyPaths

@@ -62,6 +62,8 @@ func isDACLProtected(t *testing.T, path string) bool {
 // read-only on Windows without blocking process.Start on the runtime executable,
 // bundled TeamHub CLI, or Node binary, and restores original ACLs on cleanup.
 func TestWindowsBuildOperationSandboxPolicyAllowsOwnedLaunchAcrossProviders(t *testing.T) {
+	prevJournal := sandbox.ConfigureWindowsACLJournalDir(filepath.Join(t.TempDir(), "acl-journal"))
+	t.Cleanup(func() { sandbox.ConfigureWindowsACLJournalDir(prevJournal) })
 	providers := []string{
 		"antigravity",
 		"codex",

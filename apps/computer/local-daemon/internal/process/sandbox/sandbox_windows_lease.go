@@ -5,8 +5,8 @@ package sandbox
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
-	"sort"
 	"sync"
 	"time"
 
@@ -80,7 +80,10 @@ func sealParentPinPathLease(path string) (windowsSealLease, bool, error) {
 }
 
 func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, bool, error) {
-	ensureWindowsACLJournalRecovered()
+	// Retryable startup recovery; never latches done on failure.
+	if recErr := ensureWindowsACLJournalRecovered(); recErr != nil {
+		slog.Warn("process.sandbox.windows_journal_recovery_failed", "error", recErr)
+	}
 
 	clean, err := canonicalCleanWindowsPath(path)
 	if err != nil {
@@ -164,7 +167,7 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 			if upgradeSDDL == "" {
 				return windowsSealLease{}, false, fmt.Errorf("missing precomputed read-only SDDL for %s", target.cleanPath)
 			}
-			if err := applyWindowsSDDLToHandle(target.handle, upgradeSDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION); err != nil {
+			if err := applyWindowsSDDLToHandleFn(target.handle, upgradeSDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION); err != nil {
 				return windowsSealLease{}, false, err
 			}
 			windowsSealMu.Lock()
@@ -224,7 +227,7 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 				}
 				return windowsSealLease{}, false, fmt.Errorf("missing precomputed parent-pin SDDL for %s", target.cleanPath)
 			}
-			if err := applyWindowsSDDLToHandle(target.handle, downgradeSDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION); err != nil {
+			if err := restoreWindowsDACLWithRetry(target.handle, target.cleanPath, downgradeSDDL, true); err != nil {
 				if pinHandle != 0 {
 					_ = windows.CloseHandle(pinHandle)
 				}
@@ -248,7 +251,12 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 			windowsSealMu.Unlock()
 			releaseSlot()
 			if wasReadOnlyDir {
-				_ = releaseDeferredChildren()
+				if childErr := releaseDeferredChildren(); childErr != nil {
+					if rbErr := releaseWindowsSealKey(key, target.cleanPath, mode); rbErr != nil {
+						return windowsSealLease{}, false, errors.Join(childErr, rbErr)
+					}
+					return windowsSealLease{}, false, childErr
+				}
 			}
 			return lease, false, nil
 		}
@@ -276,9 +284,10 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 		}
 	}
 
-	// Persist write-ahead baseline journal BEFORE modifying on-disk DACL so an
-	// abrupt crash can always recover the original security descriptor.
-	journalDir, journalFile, err := persistWindowsACLJournalBaseline(
+	// Persist write-ahead baseline journal under cross-process lock BEFORE
+	// modifying on-disk DACL so an abrupt crash or concurrent peer can always
+	// recover the single immutable original security descriptor.
+	journalDir, journalEntryID, journalFile, baselineSDDL, baselineProtected, journalOwner, err := persistWindowsACLJournalBaseline(
 		target.cleanPath,
 		normPath,
 		target.isDir,
@@ -292,71 +301,90 @@ func sealWindowsPathLease(path string, mode windowsSealMode) (windowsSealLease, 
 		return windowsSealLease{}, false, err
 	}
 
-	candidateState := &windowsSealedState{
-		isDir:    target.isDir,
-		normPath: normPath,
-		aliases:  map[string]struct{}{normPath: {}},
+	// Atomically publish state under windowsSealMu BEFORE applying the DACL
+	// (while still holding this key's exclusive slot) so a concurrent ancestor
+	// ReadOnly release can never miss this child and will serialize on this
+	// key's slot before reconciling descendants.
+	state := &windowsSealedState{
+		origSDDL:       baselineSDDL,
+		wasProtected:   baselineProtected,
+		readOnlySDDL:   snap.readOnlySDDL,
+		parentPinSDDL:  snap.parentPinSDDL,
+		isDir:          target.isDir,
+		fileID:         target.fileID,
+		hasFileID:      target.hasFileID,
+		path:           target.cleanPath,
+		normPath:       normPath,
+		aliases:        map[string]struct{}{normPath: {}},
+		pinHandle:      pinHandle,
+		journalDir:     journalDir,
+		journalEntryID: journalEntryID,
+		journalFile:    journalFile,
+		journalOwner:   journalOwner,
 	}
+	state.addRef(mode)
+
 	applyMode := mode
 	deferredByAncestor := false
-	if mode == windowsSealModeParentPin {
-		windowsSealMu.Lock()
-		if hasActiveSealedAncestorLocked(key, candidateState) {
-			// Do not punch a writable hole beneath an active ReadOnlySweep
-			// ancestor; keep this child sealed ReadOnly until the ancestor
-			// releases/downgrades, then transition cleanly to ParentPin.
-			applyMode = windowsSealModeReadOnly
-			deferredByAncestor = true
-		}
-		windowsSealMu.Unlock()
+	windowsSealMu.Lock()
+	if mode == windowsSealModeParentPin && hasActiveSealedAncestorLocked(key, state) {
+		applyMode = windowsSealModeReadOnly
+		deferredByAncestor = true
 	}
+	state.appliedMode = applyMode
+	state.deferredByAncestor = deferredByAncestor
+	windowsSealState[key] = state
+	windowsSealPathToKey[normPath] = key
+	windowsSealMu.Unlock()
 
 	sddlToApply := snap.readOnlySDDL
 	if applyMode == windowsSealModeParentPin {
 		sddlToApply = snap.parentPinSDDL
 	}
-	if err := applyWindowsSDDLToHandle(target.handle, sddlToApply, windows.PROTECTED_DACL_SECURITY_INFORMATION); err != nil {
-		closePinOnErr()
-		removeWindowsACLJournalBaseline(journalDir, journalFile)
-		return windowsSealLease{}, false, err
+	if applyErr := applyWindowsSDDLToHandleFn(target.handle, sddlToApply, windows.PROTECTED_DACL_SECURITY_INFORMATION); applyErr != nil {
+		rbErr := rollbackFailedInitialSealJournal(
+			target.handle,
+			target.cleanPath,
+			target.isDir,
+			journalDir,
+			journalEntryID,
+			journalOwner,
+			baselineSDDL,
+			baselineProtected,
+		)
+		windowsSealMu.Lock()
+		state.closePinHandle()
+		deleteWindowsSealEntryLocked(key, state)
+		windowsSealMu.Unlock()
+		return windowsSealLease{}, false, errors.Join(applyErr, rbErr)
 	}
 
-	// Close the race where the blocking ReadOnly ancestor released while we
-	// were applying the deferred ReadOnly DACL on disk.
+	// If the blocking ReadOnly ancestor released while we were applying the
+	// deferred ReadOnly DACL, reconcile immediately with bounded retry while
+	// still holding this key's slot; propagate any persistent error cleanly.
 	if deferredByAncestor {
 		windowsSealMu.Lock()
-		stillBlocked := hasActiveSealedAncestorLocked(key, candidateState)
+		stillBlocked := hasActiveSealedAncestorLocked(key, state)
 		windowsSealMu.Unlock()
 		if !stillBlocked {
-			if err := applyWindowsSDDLToHandle(target.handle, snap.parentPinSDDL, windows.PROTECTED_DACL_SECURITY_INFORMATION); err == nil {
-				applyMode = windowsSealModeParentPin
-				deferredByAncestor = false
+			if reconcileErr := restoreWindowsDACLWithRetry(target.handle, target.cleanPath, snap.parentPinSDDL, true); reconcileErr != nil {
+				windowsSealMu.Lock()
+				state.pendingRestore = true
+				state.deferredByAncestor = false
+				schedulePendingRestoreRetryLocked()
+				windowsSealMu.Unlock()
+				releaseSlot()
+				rbErr := releaseWindowsSealKey(key, target.cleanPath, mode)
+				return windowsSealLease{}, false, errors.Join(fmt.Errorf("reconcile parent-pin %s: %w", target.cleanPath, reconcileErr), rbErr)
 			}
+			windowsSealMu.Lock()
+			state.appliedMode = windowsSealModeParentPin
+			state.deferredByAncestor = false
+			state.pendingRestore = false
+			windowsSealMu.Unlock()
 		}
 	}
 
-	windowsSealMu.Lock()
-	state := &windowsSealedState{
-		appliedMode:        applyMode,
-		deferredByAncestor: deferredByAncestor,
-		origSDDL:           snap.origSDDL,
-		wasProtected:       snap.wasProtected,
-		readOnlySDDL:       snap.readOnlySDDL,
-		parentPinSDDL:      snap.parentPinSDDL,
-		isDir:              target.isDir,
-		fileID:             target.fileID,
-		hasFileID:          target.hasFileID,
-		path:               target.cleanPath,
-		normPath:           normPath,
-		aliases:            map[string]struct{}{normPath: {}},
-		pinHandle:          pinHandle,
-		journalDir:         journalDir,
-		journalFile:        journalFile,
-	}
-	state.addRef(mode)
-	windowsSealState[key] = state
-	windowsSealPathToKey[normPath] = key
-	windowsSealMu.Unlock()
 	return lease, false, nil
 }
 
@@ -439,497 +467,4 @@ func unlockByResolvedOrMapped(clean, normPath string, fileID windowsFileIdentity
 	}
 	windowsSealMu.Unlock()
 	return nil
-}
-
-// RetryPendingUnlocks retries DACL restoration for any Windows seals whose
-// final unlock failed transiently or whose blocking ancestor has since
-// unlocked. It executes Win32 I/O and retry backoffs outside windowsSealMu
-// (serialized per key) shallowest-first and returns any remaining errors.
-func RetryPendingUnlocks() error {
-	return drainReadyUnlocks()
-}
-
-func releaseDeferredChildren() error {
-	return drainReadyUnlocks()
-}
-
-func drainReadyUnlocks() error {
-	type readyEntry struct {
-		key   windowsSealKey
-		path  string
-		depth int
-	}
-	windowsSealMu.Lock()
-	var ready []readyEntry
-	for key, state := range windowsSealState {
-		if state.desiredMode() == state.effectiveAppliedMode() {
-			continue
-		}
-		if !state.pendingRestore && !state.deferredByAncestor {
-			continue
-		}
-		if hasActiveSealedAncestorLocked(key, state) {
-			continue
-		}
-		ready = append(ready, readyEntry{
-			key:   key,
-			path:  state.path,
-			depth: windowsPathDepth(state.normPath),
-		})
-	}
-	windowsSealMu.Unlock()
-	if len(ready) == 0 {
-		return nil
-	}
-	sort.Slice(ready, func(i, j int) bool {
-		if ready[i].depth != ready[j].depth {
-			return ready[i].depth < ready[j].depth
-		}
-		if len(ready[i].path) != len(ready[j].path) {
-			return len(ready[i].path) < len(ready[j].path)
-		}
-		return ready[i].path < ready[j].path
-	})
-	var errs []error
-	for _, entry := range ready {
-		if err := releaseReadyKey(entry.key, entry.path); err != nil {
-			errs = append(errs, fmt.Errorf("unlock %s: %w", entry.path, err))
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func releaseWindowsSealLease(lease windowsSealLease) error {
-	mode := lease.mode
-	if mode == windowsSealModeNone {
-		mode = windowsSealModeReadOnly
-	}
-	return releaseWindowsSealKey(lease.key, lease.path, mode)
-}
-
-func releaseWindowsSealKey(key windowsSealKey, targetPath string, mode windowsSealMode) error {
-	releaseSlot := acquireWindowsSealKeySlot(key)
-	defer releaseSlot()
-
-	windowsSealMu.Lock()
-	state, ok := windowsSealState[key]
-	if !ok {
-		windowsSealMu.Unlock()
-		return nil
-	}
-	if !state.releaseRef(mode) {
-		windowsSealMu.Unlock()
-		return nil
-	}
-	if state.parentPinRefs == 0 {
-		state.closePinHandle()
-	}
-	desired := state.desiredMode()
-	currentApplied := state.effectiveAppliedMode()
-	if desired == currentApplied {
-		windowsSealMu.Unlock()
-		return nil
-	}
-	if hasActiveSealedAncestorLocked(key, state) {
-		state.deferredByAncestor = true
-		state.pendingRestore = false
-		windowsSealMu.Unlock()
-		return nil
-	}
-	targetSDDL, targetProtected, err := state.transitionTarget(desired)
-	if err != nil {
-		windowsSealMu.Unlock()
-		return err
-	}
-	restorePath := targetPath
-	if restorePath == "" {
-		restorePath = state.path
-	}
-	wasReadOnlyDir := state.isDir && currentApplied == windowsSealModeReadOnly
-	isDir := state.isDir
-	fileID := state.fileID
-	hasFileID := state.hasFileID
-	windowsSealMu.Unlock()
-
-	return finishTransitionWithSlot(key, releaseSlot, restorePath, desired, wasReadOnlyDir, isDir, targetSDDL, targetProtected, fileID, hasFileID)
-}
-
-func releaseReadyKey(key windowsSealKey, targetPath string) error {
-	releaseSlot := acquireWindowsSealKeySlot(key)
-	defer releaseSlot()
-
-	windowsSealMu.Lock()
-	state, ok := windowsSealState[key]
-	if !ok {
-		windowsSealMu.Unlock()
-		return nil
-	}
-	desired := state.desiredMode()
-	currentApplied := state.effectiveAppliedMode()
-	if desired == currentApplied || hasActiveSealedAncestorLocked(key, state) ||
-		(!state.pendingRestore && !state.deferredByAncestor) {
-		windowsSealMu.Unlock()
-		return nil
-	}
-	targetSDDL, targetProtected, err := state.transitionTarget(desired)
-	if err != nil {
-		windowsSealMu.Unlock()
-		return err
-	}
-	restorePath := targetPath
-	if restorePath == "" {
-		restorePath = state.path
-	}
-	wasReadOnlyDir := state.isDir && currentApplied == windowsSealModeReadOnly
-	isDir := state.isDir
-	fileID := state.fileID
-	hasFileID := state.hasFileID
-	windowsSealMu.Unlock()
-
-	return finishTransitionWithSlot(key, releaseSlot, restorePath, desired, wasReadOnlyDir, isDir, targetSDDL, targetProtected, fileID, hasFileID)
-}
-
-func finishTransitionWithSlot(
-	key windowsSealKey,
-	releaseSlot func(),
-	restorePath string,
-	desired windowsSealMode,
-	wasReadOnlyDir bool,
-	expectedIsDir bool,
-	targetSDDL string,
-	targetProtected bool,
-	fileID windowsFileIdentity,
-	hasFileID bool,
-) error {
-	defer releaseSlot()
-	gone, err := verifyAndRestoreWindowsDACL(restorePath, targetSDDL, targetProtected, fileID, hasFileID, expectedIsDir, hasFileID)
-	outcome := resolveWindowsTransitionOutcome(
-		restorePath,
-		desired,
-		wasReadOnlyDir,
-		gone,
-		err,
-		errors.Is(err, errSealIdentityMismatch),
-	)
-
-	var journalDir, journalFile string
-	windowsSealMu.Lock()
-	state, ok := windowsSealState[key]
-	if ok {
-		switch outcome.action {
-		case windowsTransitionDeleteEntry:
-			journalDir, journalFile = state.journalDir, state.journalFile
-			state.closePinHandle()
-			deleteWindowsSealEntryLocked(key, state)
-		case windowsTransitionMarkApplied:
-			state.appliedMode = desired
-			state.pendingRestore = false
-			state.deferredByAncestor = false
-		case windowsTransitionKeepApplied:
-			state.pendingRestore = false
-			state.deferredByAncestor = false
-		case windowsTransitionScheduleRetry:
-			state.pendingRestore = true
-			state.deferredByAncestor = false
-			state.path = restorePath
-			schedulePendingRestoreRetryLocked()
-		}
-	}
-	windowsSealMu.Unlock()
-
-	if outcome.removeJournal {
-		removeWindowsACLJournalBaseline(journalDir, journalFile)
-	}
-
-	// Release this key's slot before draining deferred descendants so no
-	// goroutine ever holds more than one key slot at once.
-	releaseSlot()
-
-	outErr := outcome.err
-	if outcome.triggerDeferred {
-		if childErr := releaseDeferredChildren(); childErr != nil {
-			if outErr != nil {
-				return errors.Join(outErr, childErr)
-			}
-			return childErr
-		}
-	}
-	return outErr
-}
-
-func hasActiveSealedAncestorLocked(selfKey windowsSealKey, child *windowsSealedState) bool {
-	for candKey, cand := range windowsSealState {
-		if candKey == selfKey || !cand.blocksDescendants() {
-			continue
-		}
-		if ancestorMatchesChildLocked(cand.normPath, child) {
-			return true
-		}
-		for candAlias := range cand.aliases {
-			if ancestorMatchesChildLocked(candAlias, child) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func ancestorMatchesChildLocked(ancestorNorm string, child *windowsSealedState) bool {
-	if isStrictWindowsAncestor(ancestorNorm, child.normPath) {
-		return true
-	}
-	for childAlias := range child.aliases {
-		if isStrictWindowsAncestor(ancestorNorm, childAlias) {
-			return true
-		}
-	}
-	return false
-}
-
-func handleDeletedAlias(normPath string) error {
-	windowsSealMu.Lock()
-	key, ok := windowsSealPathToKey[normPath]
-	windowsSealMu.Unlock()
-	if !ok {
-		return nil
-	}
-
-	releaseSlot := acquireWindowsSealKeySlot(key)
-	defer releaseSlot()
-	windowsSealMu.Lock()
-	mappedKey, ok := windowsSealPathToKey[normPath]
-	if !ok || mappedKey != key {
-		windowsSealMu.Unlock()
-		return nil
-	}
-	state, exists := windowsSealState[key]
-	if !exists {
-		delete(windowsSealPathToKey, normPath)
-		windowsSealMu.Unlock()
-		return nil
-	}
-	if state.effectiveReadOnlyRefs() == 0 {
-		windowsSealMu.Unlock()
-		return nil
-	}
-	wasReadOnlyDir := state.isDir && state.effectiveAppliedMode() == windowsSealModeReadOnly
-	state.releaseRef(windowsSealModeReadOnly)
-	if state.refCount > 0 {
-		// Remove the deleted alias so repeated UnlockPath calls on the same
-		// deleted path cannot drain active aliases' refCount to zero. Never
-		// claim a pending downgrade succeeded when the target is absent.
-		delete(state.aliases, normPath)
-		delete(windowsSealPathToKey, normPath)
-		downgradeFailed := wasReadOnlyDir && state.effectiveReadOnlyRefs() == 0
-		desired := state.desiredMode()
-		windowsSealMu.Unlock()
-		if downgradeFailed {
-			return fmt.Errorf("downgrade %s to %s failed: target missing: %w", normPath, desired, os.ErrNotExist)
-		}
-		return nil
-	}
-	journalDir, journalFile := state.journalDir, state.journalFile
-	state.closePinHandle()
-	deleteWindowsSealEntryLocked(key, state)
-	windowsSealMu.Unlock()
-	removeWindowsACLJournalBaseline(journalDir, journalFile)
-	releaseSlot()
-
-	if wasReadOnlyDir {
-		return releaseDeferredChildren()
-	}
-	return nil
-}
-
-func handleIdentityMismatch(key windowsSealKey, normPath string) error {
-	releaseSlot := acquireWindowsSealKeySlot(key)
-	defer releaseSlot()
-	windowsSealMu.Lock()
-	mappedKey, ok := windowsSealPathToKey[normPath]
-	if !ok || mappedKey != key {
-		windowsSealMu.Unlock()
-		return nil
-	}
-	state, exists := windowsSealState[key]
-	if !exists {
-		delete(windowsSealPathToKey, normPath)
-		windowsSealMu.Unlock()
-		return nil
-	}
-	if state.effectiveReadOnlyRefs() == 0 {
-		windowsSealMu.Unlock()
-		return nil
-	}
-	wasReadOnlyDir := state.isDir && state.effectiveAppliedMode() == windowsSealModeReadOnly
-	state.releaseRef(windowsSealModeReadOnly)
-	if state.refCount > 0 {
-		// Do not mark a pending downgrade applied when identity mismatched.
-		delete(state.aliases, normPath)
-		delete(windowsSealPathToKey, normPath)
-		windowsSealMu.Unlock()
-		return errSealIdentityMismatch
-	}
-	journalDir, journalFile := state.journalDir, state.journalFile
-	state.closePinHandle()
-	deleteWindowsSealEntryLocked(key, state)
-	windowsSealMu.Unlock()
-	removeWindowsACLJournalBaseline(journalDir, journalFile)
-	releaseSlot()
-
-	if wasReadOnlyDir {
-		if childErr := releaseDeferredChildren(); childErr != nil {
-			return errors.Join(errSealIdentityMismatch, childErr)
-		}
-	}
-	return errSealIdentityMismatch
-}
-
-func verifyAndRestoreWindowsDACL(
-	cleanPath, origSDDL string,
-	wasProtected bool,
-	expectedID windowsFileIdentity,
-	checkID bool,
-	expectedIsDir bool,
-	checkIsDir bool,
-) (gone bool, err error) {
-	if _, statErr := lstatWindowsSealFn(cleanPath); statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return true, nil
-		}
-		return false, statErr
-	}
-	target, err := openPinnedWindowsTargetFn(cleanPath, windowsSealModifyAccess)
-	if err != nil {
-		if isWindowsNotFoundError(err) {
-			return true, nil
-		}
-		return false, err
-	}
-	defer target.Close()
-
-	if target.isNameSurrogate || target.isAppExecLink {
-		return false, errSealIdentityMismatch
-	}
-	if checkID && (!target.hasFileID || target.fileID != expectedID) {
-		return false, errSealIdentityMismatch
-	}
-	if checkIsDir && target.isDir != expectedIsDir {
-		return false, errSealIdentityMismatch
-	}
-	restoreErr := restoreWindowsDACLWithRetry(target.handle, target.cleanPath, origSDDL, wasProtected)
-	if restoreErr != nil && isWindowsNotFoundError(restoreErr) {
-		return true, nil
-	}
-	return false, restoreErr
-}
-
-func restoreWindowsDACLWithRetry(handle windows.Handle, cleanPath, origSDDL string, wasProtected bool) error {
-	err := restoreWindowsDACLHandleFn(handle, cleanPath, origSDDL, wasProtected)
-	if err == nil || isWindowsNotFoundError(err) {
-		return err
-	}
-	for _, backoff := range restoreRetryBackoffs {
-		if backoff > 0 {
-			time.Sleep(backoff)
-		}
-		err = restoreWindowsDACLHandleFn(handle, cleanPath, origSDDL, wasProtected)
-		if err == nil || isWindowsNotFoundError(err) {
-			return err
-		}
-	}
-	return err
-}
-
-func restoreWindowsDACLHandle(handle windows.Handle, _ string, origSDDL string, wasProtected bool) error {
-	var flag windows.SECURITY_INFORMATION = windows.UNPROTECTED_DACL_SECURITY_INFORMATION
-	if wasProtected {
-		flag = windows.PROTECTED_DACL_SECURITY_INFORMATION
-	}
-	return applyWindowsSDDLToHandle(handle, origSDDL, flag)
-}
-
-func isWindowsNotFoundError(err error) bool {
-	return errors.Is(err, os.ErrNotExist) ||
-		errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
-		errors.Is(err, windows.ERROR_PATH_NOT_FOUND)
-}
-
-func schedulePendingRestoreRetryLocked() {
-	if windowsPendingRetryActive || len(windowsPendingRetrySchedule) == 0 {
-		return
-	}
-	schedule := append([]time.Duration(nil), windowsPendingRetrySchedule...)
-	windowsPendingRetryActive = true
-	go func() {
-		cleared := false
-		defer func() {
-			if !cleared {
-				windowsSealMu.Lock()
-				windowsPendingRetryActive = false
-				windowsSealMu.Unlock()
-			}
-		}()
-		for _, delay := range schedule {
-			if delay > 0 {
-				time.Sleep(delay)
-			}
-			windowsSealMu.Lock()
-			if !hasPendingRestoresLocked() {
-				windowsPendingRetryActive = false
-				cleared = true
-				windowsSealMu.Unlock()
-				return
-			}
-			windowsSealMu.Unlock()
-
-			_ = RetryPendingUnlocks()
-
-			windowsSealMu.Lock()
-			if !hasPendingRestoresLocked() {
-				windowsPendingRetryActive = false
-				cleared = true
-				windowsSealMu.Unlock()
-				return
-			}
-			windowsSealMu.Unlock()
-		}
-		windowsSealMu.Lock()
-		windowsPendingRetryActive = false
-		cleared = true
-		windowsSealMu.Unlock()
-	}()
-}
-
-func hasPendingRestoresLocked() bool {
-	for key, state := range windowsSealState {
-		if state.desiredMode() != state.effectiveAppliedMode() &&
-			(state.pendingRestore || state.deferredByAncestor) &&
-			!hasActiveSealedAncestorLocked(key, state) {
-			return true
-		}
-	}
-	return false
-}
-
-func recordWindowsSealAliasLocked(key windowsSealKey, state *windowsSealedState, normPath string) {
-	if state.aliases == nil {
-		state.aliases = make(map[string]struct{}, 2)
-	}
-	state.aliases[normPath] = struct{}{}
-	windowsSealPathToKey[normPath] = key
-}
-
-func deleteWindowsSealEntryLocked(key windowsSealKey, state *windowsSealedState) {
-	delete(windowsSealState, key)
-	if state == nil {
-		return
-	}
-	for alias := range state.aliases {
-		if mapped, ok := windowsSealPathToKey[alias]; ok && mapped == key {
-			delete(windowsSealPathToKey, alias)
-		}
-	}
-	if mapped, ok := windowsSealPathToKey[state.normPath]; ok && mapped == key {
-		delete(windowsSealPathToKey, state.normPath)
-	}
 }

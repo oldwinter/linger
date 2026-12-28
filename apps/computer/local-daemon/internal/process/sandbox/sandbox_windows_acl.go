@@ -90,7 +90,7 @@ func (p *pinnedWindowsTarget) Close() {
 }
 
 func isValidWindowsFileIdentity(id windowsFileIdentity) bool {
-	return id.volumeSerial != 0 || id.fileIndexHigh != 0 || id.fileIndexLow != 0
+	return id.volumeSerial != 0 && (id.fileIndexHigh != 0 || id.fileIndexLow != 0)
 }
 
 func isNameSurrogateReparseTag(reparseTag uint32) bool {
@@ -761,6 +761,8 @@ func expandFileGenericRights(mask uint32) uint32 {
 func stripWindowsWriteRights(mask uint32) uint32 {
 	return expandFileGenericRights(mask) & windowsReadExecuteMask
 }
+
+var applyWindowsSDDLToHandleFn = applyWindowsSDDLToHandle
 
 func applyWindowsSDDLToHandle(handle windows.Handle, sddl string, protectFlag windows.SECURITY_INFORMATION) error {
 	sd, err := windows.SecurityDescriptorFromString(sddl)
