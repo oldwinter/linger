@@ -362,6 +362,7 @@
   /* Town motion: 150ms on the standard curve for state changes, ease-out for
      entrances, 200ms for layout (sidebar grid) transitions. */
   --app-emphasized-curve: cubic-bezier(0.4, 0, 0.2, 1);
+  --app-press-duration: 80ms;
   --app-micro-duration: 0.15s;
   --app-out-quint: cubic-bezier(0, 0, 0.2, 1);
   --app-floating-duration: 0.15s;
@@ -809,6 +810,20 @@ a[href][aria-disabled="true"],
 }
 
 @layer components {
+  .ui-progress-fill {
+    height: 100%;
+    border-radius: inherit;
+    transform-origin: left;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    :root:not([data-power-saving="on"]) .ui-progress-fill {
+      transition:
+        transform var(--app-emphasized-duration) var(--app-out-quint),
+        background-color var(--app-micro-duration) var(--app-emphasized-curve);
+    }
+  }
+
   .ui-button-compact {
     height: 1.75rem;
     border-radius: var(--radius-md);

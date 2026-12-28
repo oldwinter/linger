@@ -37,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -186,6 +187,7 @@ fun LiveApprovalsScreen(
         else -> "needs_you"
     }
     val needsYouListState = rememberLazyListState()
+    val reduceMotion = rememberUpdatedState(TownTheme.powerState.reduceMotion)
     var highlightedDecisionId by remember { mutableStateOf<String?>(null) }
     var highlightedRoomId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(resolvedFilter) {
@@ -287,7 +289,7 @@ fun LiveApprovalsScreen(
                 highlightedRoomId = req.roomId
                 val hasHeader = visibleDecisions.isNotEmpty() && visibleTerminals.isNotEmpty()
                 val scrollIdx = resolved.targetIndex + if (hasHeader) 1 else 0
-                needsYouListState.animateScrollToItem(scrollIdx)
+                needsYouListState.scrollToDestination(reduceMotion, scrollIdx)
                 onFocusConsumed(req.requestToken)
             }
             LiveApprovalFocusAction.CONSUME_NO_MATCH -> {

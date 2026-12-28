@@ -17024,7 +17024,7 @@
       "other": "{count} 个 Agent"
     },
     "builtinAlwaysEnabledHint": "内置平台 Skill 对适用的 Agent 始终生效，无法移除。",
-    "builtinCollapsedHint": "默认启用（只读），点击展开查看全部",
+    "builtinCollapsedHint": "默认启用，仅供查看",
     "builtinDomainCollaboration": "协作 ({count})",
     "builtinDomainDocuments": "文档与创作 ({count})",
     "builtinDomainOther": "其他 ({count})",

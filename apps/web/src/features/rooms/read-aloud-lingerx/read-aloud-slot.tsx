@@ -7,6 +7,7 @@ import {
   useRef,
 } from "react";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { showToast } from "@/components/ui/toast-store";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
@@ -220,7 +221,10 @@ export const ReadAloudRoomDock = memo(function ReadAloudRoomDock({
     const rows = document.querySelectorAll<HTMLElement>("[data-message-id]");
     for (const row of rows) {
       if (row.dataset.messageId === session.messageId) {
-        row.scrollIntoView({ behavior: "smooth", block: "center" });
+        row.scrollIntoView({
+          behavior: navigationScrollBehavior(),
+          block: "center",
+        });
         break;
       }
     }

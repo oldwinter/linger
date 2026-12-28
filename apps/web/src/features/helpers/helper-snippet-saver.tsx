@@ -600,7 +600,7 @@ export function HelperSaveSnippetDialog({
                       <button
                         aria-pressed={selected}
                         className={cn(
-                          "relative flex flex-row items-center gap-2 rounded-xl border px-3 py-2 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:flex-col sm:items-start",
+                          "relative flex flex-row items-center gap-2 rounded-xl border px-3 py-2 text-left transition-[background-color,border-color,box-shadow] duration-(--app-micro-duration) ease-(--app-emphasized-curve) motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:flex-col sm:items-start",
                           selected
                             ? "border-foreground/30 bg-accent shadow-xs"
                             : "border-border bg-card hover:border-border-hover hover:bg-app-hover",

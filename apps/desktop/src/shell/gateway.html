@@ -929,7 +929,8 @@
         height: 100%;
         border-radius: 999px;
         background: var(--ok);
-        transition: width 0.25s ease;
+        transform-origin: left;
+        transition: transform 200ms cubic-bezier(0, 0, 0.2, 1);
       }
 
       @media (max-width: 820px) {
@@ -967,6 +968,15 @@
         }
         .content {
           padding: 16px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .btn,
+        .nav-item,
+        .switch,
+        .switch::after,
+        .progress-fill {
+          transition: none;
         }
       }
     </style>
@@ -3213,6 +3223,9 @@
           renderCatalogSection();
         }
 
+        // Polling should leave the focused Cancel button and active transitions intact.
+        const catalogProgress = new Map();
+        let catalogLayout = null;
         function renderCatalogSection() {
           const sectionCard = $("catalog-section-card");
           if (!sectionCard) return;
@@ -3230,7 +3243,6 @@
             airgapBanner.classList.toggle("hidden", !airgapBlocked);
           }
           const list = $("catalog-models-list");
-          list.replaceChildren();
           const catalogModels = Array.isArray(catalog?.models)
             ? catalog.models.filter(
                 (item) =>
@@ -3239,6 +3251,34 @@
                   typeof item.id === "string",
               )
             : [];
+          const items = catalogModels.filter((item) => !item.installed);
+          const layout = JSON.stringify([
+            airgapBlocked,
+            t("actionCancelDownload"),
+            items.map((item) => [
+              item.id,
+              item.name,
+              item.installed,
+              item.state,
+              item.error,
+              item.engine,
+              item.quant,
+              item.capabilities,
+              item.downloadBytes,
+              item.memoryBytes,
+              item.contextTokens,
+              item.fits,
+              item.recommended,
+              state.busyModelIds.has(item.id),
+            ]),
+          ]);
+          if (catalogProgress.size && catalogLayout === layout) {
+            for (const item of items) catalogProgress.get(item.id)?.(item);
+            return;
+          }
+          catalogLayout = layout;
+          catalogProgress.clear();
+          list.replaceChildren();
           if (!catalog || (!catalog.available && catalogModels.length === 0)) {
             const empty = document.createElement("div");
             empty.className = "empty-state";
@@ -3246,7 +3286,6 @@
             list.appendChild(empty);
             return;
           }
-          const items = catalogModels.filter((item) => !item.installed);
           if (items.length === 0) {
             const empty = document.createElement("div");
             empty.className = "empty-state";
@@ -3325,10 +3364,6 @@
             controls.style.gap = "8px";
             const busy = state.busyModelIds.has(item.id);
             if (item.state === "downloading") {
-              const pct = Math.max(
-                0,
-                Math.min(100, Math.round(item.downloadPercent ?? 0)),
-              );
               const progWrap = document.createElement("div");
               progWrap.style.display = "flex";
               progWrap.style.flexDirection = "column";
@@ -3338,14 +3373,26 @@
               track.className = "progress-track";
               const fill = document.createElement("div");
               fill.className = "progress-fill";
-              fill.style.width = `${pct}%`;
               track.appendChild(fill);
               const pctText = document.createElement("span");
               pctText.className = "subtext";
-              pctText.textContent =
-                item.speedBps && item.speedBps > 0
-                  ? `${pct}% · ${formatBytes(item.speedBps)}/s`
-                  : `${pct}%`;
+              track.setAttribute("role", "progressbar");
+              track.setAttribute("aria-label", item.name || item.id);
+              pctText.style.fontVariantNumeric = "tabular-nums";
+              const update = ({ downloadPercent, speedBps }) => {
+                const pct = Math.max(
+                  0,
+                  Math.min(100, Math.round(downloadPercent ?? 0)),
+                );
+                track.setAttribute("aria-valuenow", String(pct));
+                fill.style.transform = `scaleX(${pct / 100})`;
+                pctText.textContent =
+                  speedBps > 0
+                    ? `${pct}% · ${formatBytes(speedBps)}/s`
+                    : `${pct}%`;
+              };
+              catalogProgress.set(item.id, update);
+              update(item);
               progWrap.append(track, pctText);
               const cancelBtn = document.createElement("button");
               cancelBtn.type = "button";

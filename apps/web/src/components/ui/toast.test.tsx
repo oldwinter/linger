@@ -4,6 +4,57 @@ import { describe, expect, it, vi } from "vitest";
 import { clearToasts, dismissToast, showToast, ToastViewport } from "./toast";
 
 describe("ToastViewport", () => {
+  it.each(["focus", "hover"])(
+    "keeps Undo available while %s remains",
+    (remaining) => {
+      vi.useFakeTimers();
+      render(<ToastViewport />);
+      act(() => {
+        showToast({
+          message: "Archived",
+          action: { label: "Undo", onClick: vi.fn() },
+        });
+        vi.advanceTimersByTime(3000);
+      });
+      const toast = screen.getByRole("status");
+      const undo = screen.getByRole("button", { name: "Undo" });
+      fireEvent.mouseEnter(toast);
+      fireEvent.focus(undo);
+      if (remaining === "focus") fireEvent.mouseLeave(toast);
+      else fireEvent.blur(undo);
+      act(() => {
+        vi.advanceTimersByTime(5000);
+      });
+      expect(undo).toBeVisible();
+      if (remaining === "focus") fireEvent.blur(undo);
+      else fireEvent.mouseLeave(toast);
+      act(() => {
+        vi.advanceTimersByTime(999);
+      });
+      expect(undo).toBeVisible();
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(screen.queryByRole("status")).toBeNull();
+    },
+  );
+
+  it("keeps Undo when a burst of passive notices fills the stack", () => {
+    render(<ToastViewport />);
+    const undo = vi.fn();
+    act(() => {
+      showToast({
+        message: "Archived",
+        action: { label: "Undo", onClick: undo },
+      });
+      for (const message of ["A", "B", "C"]) showToast({ message });
+    });
+    expect(screen.getAllByRole("status")).toHaveLength(3);
+    expect(screen.queryByText("A")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(undo).toHaveBeenCalledOnce();
+  });
+
   it("shows a toast with status role and auto-dismisses after 4000ms", () => {
     vi.useFakeTimers();
     render(<ToastViewport />);

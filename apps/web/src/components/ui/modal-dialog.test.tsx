@@ -8,6 +8,7 @@ import {
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { ConfirmDialog } from "./confirm-dialog";
 import { ModalDialog } from "./modal-dialog";
 
 // jsdom does not move focus on showModal, so mimic browsers: open the dialog and focus its first control.
@@ -33,6 +34,28 @@ describe("ModalDialog", () => {
 
   afterEach(() => {
     restore();
+  });
+
+  it("disables every dismissal control during confirmation and restores it on error", () => {
+    const onCancel = vi.fn();
+    const props = {
+      title: "Delete item?",
+      confirmLabel: "Delete",
+      onCancel,
+      onConfirm: vi.fn(),
+    };
+    const { rerender } = render(<ConfirmDialog {...props} pending />);
+    const close = screen.getByRole("button", { name: "Close" });
+    expect(close).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
+    fireEvent.click(close);
+    expect(onCancel).not.toHaveBeenCalled();
+    rerender(<ConfirmDialog {...props} error="Cannot delete" />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Cannot delete");
+    expect(close).toBeEnabled();
+    fireEvent.click(close);
+    expect(onCancel).toHaveBeenCalledOnce();
   });
 
   it("moves initial focus from the header close button into the body", () => {

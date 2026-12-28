@@ -531,13 +531,10 @@ function PerfModelRowList({
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                   <div
-                    className={cn(
-                      "h-full rounded-full transition-[width]",
-                      "duration-200 motion-reduce:transition-none",
-                    )}
+                    className={"ui-progress-fill"}
                     style={{
                       backgroundColor: "var(--telemetry-kv)",
-                      width: `${prefillPct}%`,
+                      transform: `scaleX(${prefillPct / 100})`,
                     }}
                   />
                 </div>
@@ -557,13 +554,10 @@ function PerfModelRowList({
                 </div>
                 <div className="relative h-1.5 w-full rounded-full bg-muted">
                   <div
-                    className={cn(
-                      "h-full rounded-full transition-[width]",
-                      "duration-200 motion-reduce:transition-none",
-                    )}
+                    className={"ui-progress-fill"}
                     style={{
                       backgroundColor: "var(--telemetry-weights)",
-                      width: `${decodePct}%`,
+                      transform: `scaleX(${decodePct / 100})`,
                     }}
                   />
                   {ceilingMarkerPct != null ? (

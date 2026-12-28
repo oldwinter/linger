@@ -49,11 +49,13 @@ export function ConfirmDialog({
 
   return (
     <ModalDialog
+      closeDisabled={pending}
       closeOnBackdrop={!pending}
       description={description}
       footer={
         <>
           <Button
+            className="max-w-full whitespace-normal wrap-anywhere"
             data-autofocus=""
             data-voice-close=""
             disabled={pending}
@@ -65,6 +67,7 @@ export function ConfirmDialog({
             {cancelLabel ?? t(commonMessages.cancel)}
           </Button>
           <Button
+            className="max-w-full whitespace-normal wrap-anywhere"
             data-voice-risk={voiceRisk}
             disabled={confirmDisabled}
             loading={pending}

@@ -80,12 +80,12 @@ export function LiveRunCalmProgressStrip({
         >
           <div
             className={cn(
-              "h-full rounded-full transition-[width] duration-200 motion-reduce:transition-none",
+              "ui-progress-fill",
               progress.allDone
                 ? "bg-app-success"
                 : "bg-[var(--app-progress-fill)]",
             )}
-            style={{ width: `${progress.percent}%` }}
+            style={{ transform: `scaleX(${progress.percent / 100})` }}
           />
         </div>
       </div>

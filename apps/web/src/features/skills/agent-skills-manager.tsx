@@ -1027,57 +1027,57 @@ function ScopedAgentSkillsManager({
               : undefined
           }
         >
-          <button
-            aria-expanded={effectiveLocalExpanded}
-            className="block w-full text-left transition-colors hover:bg-app-hover/60 focus-visible:bg-app-hover focus-visible:outline-none"
-            onClick={() => setShowLocalSection((value) => !value)}
-            type="button"
-          >
-            <SettingsRow icon={<Icon icon={LaptopIcon} size={16} />}>
-              <span className="min-w-0 flex-1">
-                <span className="line-clamp-2 text-xs font-medium leading-4 text-app-ink">
-                  {localComputersPending
-                    ? t(m.loadingSkills)
-                    : !isLocalComputerOnline
-                      ? t(m.localSummaryOffline, {
-                          computer: localComputerName,
-                        })
-                      : localScanPending
-                        ? t(m.scanningLocalSkills)
-                        : localScanError
-                          ? t(m.localSummaryUnavailable)
-                          : localScannedItems.length > 0
-                            ? t(m.localSummaryReady, {
-                                computer: localComputerName,
-                                count: localScannedItems.length,
-                              })
-                            : t(m.localSummaryEmpty, {
-                                computer: localComputerName,
-                              })}
+          {!isFiltering ? (
+            <button
+              aria-expanded={showLocalSection}
+              className="block w-full text-left transition-colors hover:bg-app-hover/60 focus-visible:bg-app-hover focus-visible:outline-none"
+              onClick={() => setShowLocalSection((value) => !value)}
+              type="button"
+            >
+              <SettingsRow icon={<Icon icon={LaptopIcon} size={16} />}>
+                <span className="min-w-0 flex-1">
+                  <span className="line-clamp-2 text-xs font-medium leading-4 text-app-ink">
+                    {localComputersPending
+                      ? t(m.loadingSkills)
+                      : !isLocalComputerOnline
+                        ? t(m.localSummaryOffline, {
+                            computer: localComputerName,
+                          })
+                        : localScanPending
+                          ? t(m.scanningLocalSkills)
+                          : localScanError
+                            ? t(m.localSummaryUnavailable)
+                            : localScannedItems.length > 0
+                              ? t(m.localSummaryReady, {
+                                  computer: localComputerName,
+                                  count: localScannedItems.length,
+                                })
+                              : t(m.localSummaryEmpty, {
+                                  computer: localComputerName,
+                                })}
+                  </span>
                 </span>
-              </span>
-              {!localComputersPending ? (
-                <span
-                  className={`town-badge shrink-0 ${
-                    isLocalComputerOnline
-                      ? "town-badge-success"
-                      : "town-badge-neutral"
-                  }`}
-                >
-                  {isLocalComputerOnline
-                    ? t(m.localReadOnlyBadge)
-                    : t(m.localOfflineBadge)}
-                </span>
-              ) : null}
-              <Icon
-                className="shrink-0 text-app-subtle"
-                icon={
-                  effectiveLocalExpanded ? ArrowDown01Icon : ArrowRight01Icon
-                }
-                size={14}
-              />
-            </SettingsRow>
-          </button>
+                {!localComputersPending ? (
+                  <span
+                    className={`town-badge shrink-0 ${
+                      isLocalComputerOnline
+                        ? "town-badge-success"
+                        : "town-badge-neutral"
+                    }`}
+                  >
+                    {isLocalComputerOnline
+                      ? t(m.localReadOnlyBadge)
+                      : t(m.localOfflineBadge)}
+                  </span>
+                ) : null}
+                <Icon
+                  className={`shrink-0 text-app-subtle transition-transform duration-(--app-micro-duration) ease-(--app-emphasized-curve) motion-reduce:transition-none ${showLocalSection ? "rotate-90" : ""}`}
+                  icon={ArrowRight01Icon}
+                  size={14}
+                />
+              </SettingsRow>
+            </button>
+          ) : null}
           {effectiveLocalExpanded ? (
             <LocalSkillsPanel
               boundSkillIds={explicitIds}
@@ -1108,7 +1108,8 @@ function ScopedAgentSkillsManager({
                   {t(showBuiltinSection ? m.collapseSection : m.expandSection)}
                 </span>
                 <Icon
-                  icon={showBuiltinSection ? ArrowDown01Icon : ArrowRight01Icon}
+                  className={`transition-transform duration-(--app-micro-duration) ease-(--app-emphasized-curve) motion-reduce:transition-none ${showBuiltinSection ? "rotate-90" : ""}`}
+                  icon={ArrowRight01Icon}
                   size={12}
                 />
               </SettingsGroupAction>

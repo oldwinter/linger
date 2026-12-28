@@ -10,6 +10,7 @@ import { QueryClientContext } from "@tanstack/react-query";
 import { type ReactNode, useContext, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
@@ -243,7 +244,7 @@ function useCarouselEdges(contents: number) {
     page(direction: -1 | 1) {
       const element = ref.current;
       element?.scrollBy({
-        behavior: "smooth",
+        behavior: navigationScrollBehavior(),
         left: direction * element.clientWidth * 0.8,
       });
     },

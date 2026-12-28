@@ -243,6 +243,11 @@
       .hidden {
         display: none !important;
       }
+      @media (prefers-reduced-motion: reduce) {
+        button {
+          transition: none;
+        }
+      }
     </style>
   </head>
   <body>

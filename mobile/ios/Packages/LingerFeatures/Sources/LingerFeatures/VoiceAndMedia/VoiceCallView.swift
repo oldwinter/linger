@@ -9,6 +9,7 @@ import UIKit
 /// bidirectional captions & transcript history drawer, AVAudioSession route indicator,
 /// interrupt/mute/speaker/captions/end-call dock, and permission/policy/error recovery.
 public struct VoiceCallView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
 
@@ -194,7 +195,7 @@ public struct VoiceCallView: View {
     // MARK: - Avatar Medallion & 19-Bar Acoustic Waveform
 
     private var avatarHeroStage: some View {
-        let level = CGFloat(min(max(state.audioLevel, 0), 1))
+        let level: CGFloat = reduceMotion ? 0 : CGFloat(min(max(state.audioLevel, 0), 1))
         let ringTint: Color = {
             if state.agentSpeaking { return colors.voiceAction }
             if state.localSpeaking { return colors.info }
@@ -221,7 +222,7 @@ public struct VoiceCallView: View {
                 .shadow(color: Color.black.opacity(colors.isDark ? 0.28 : 0.10), radius: 10, y: 4)
             }
             .frame(height: 196)
-            .animation(.easeOut(duration: 0.16), value: state.audioLevel)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: state.audioLevel)
 
             VStack(spacing: 4) {
                 Text(context?.agentName ?? TownL10n.string("ios_w8_voice_more_entry_title", language: language))
@@ -609,6 +610,7 @@ public struct VoiceCallView: View {
 // MARK: - 19-Bar Acoustic Waveform
 
 private struct VoiceWaveformBarsView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let active: Bool
     let level: Float
     let tint: Color
@@ -616,7 +618,7 @@ private struct VoiceWaveformBarsView: View {
     private let barCount = 19
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.08, paused: !active)) { context in
+        TimelineView(.animation(minimumInterval: 0.08, paused: !active || reduceMotion)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
             HStack(alignment: .center, spacing: 4) {
                 ForEach(0 ..< barCount, id: \.self) { idx in
@@ -632,6 +634,7 @@ private struct VoiceWaveformBarsView: View {
 
     private func barHeight(index: Int, time: TimeInterval) -> CGFloat {
         guard active else { return 0.14 }
+        if reduceMotion { return 0.5 }
         let center = Double(barCount - 1) / 2.0
         let dist = abs(Double(index) - center) / center
         let envelope = max(0.18, 1.0 - dist * 0.78)
