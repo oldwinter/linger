@@ -25,12 +25,29 @@ func appendManagedRuntimeToolReadOnlyPaths(readOnlyPaths []string, spec Operatio
 	return appendExistingReadOnlyPath(readOnlyPaths, webAccessCfg)
 }
 
-// appendClaudeSettingsReadOnlyPaths seals Claude Code's user settings files
-// against writes by sandboxed child processes. Both existing and not-yet-created
-// paths are included (along with their canonical symlink-resolved forms) so a
-// child cannot inject hooks, env overrides, or permissions into an absent
-// settings file or through a symlinked path alias.
-func appendClaudeSettingsReadOnlyPaths(readOnlyPaths []string, runtimeHomePath string, env map[string]string) []string {
+// appendClaudeSettingsReadOnlyPaths appends Claude Code user settings paths to
+// ReadOnlyPaths on platforms whose OS sandbox supports per-file read-only rules
+// inside a writable directory without stripping parent directory rights:
+//
+//   - darwin (Seatbelt): unconditionally seals both existing and absent
+//     settings.json / settings.local.json paths (plus legacy
+//     <runtimeHome>/settings.json and symlink-resolved canonical aliases), while
+//     sandbox_darwin.go pins writable ancestor directories against unlink,
+//     create, rename, and RENAME_SWAP substitution without blocking sibling
+//     writes inside <runtimeHome>/.claude/.
+//   - windows (NTFS DACL): seals existing settings.json / settings.local.json
+//     paths (sandbox_windows.go skips os.ErrNotExist); absent-file creation
+//     prevention is tracked in issue #2903.
+//   - linux (Landlock): intentionally omitted (in both normal and readOnlySweep
+//     modes) because Landlock's addAllowedTree omits every strict ancestor of
+//     any excluded ReadOnlyPaths entry, which would strip writeDir | readDir
+//     from <runtimeHome>, <runtimeHome>/.claude/, or writable temp roots
+//     (matching Pi's documented Landlock constraint). Landlock/bwrap per-file
+//     and absent-file sealing is tracked in issue #2903.
+func appendClaudeSettingsReadOnlyPaths(readOnlyPaths []string, goos, runtimeHomePath string, env map[string]string) []string {
+	if goos != "darwin" && goos != "windows" {
+		return readOnlyPaths
+	}
 	var configDirs []string
 	appendConfigDir := func(raw string) {
 		clean, ok := cleanAbsoluteSandboxCandidate(raw)
@@ -53,7 +70,7 @@ func appendClaudeSettingsReadOnlyPaths(readOnlyPaths []string, runtimeHomePath s
 			readOnlyPaths = appendUniqueSandboxPath(readOnlyPaths, resolved)
 		}
 	}
-	if overrideDir, ok := cleanAbsoluteSandboxCandidate(lookupEnvCaseInsensitive(env, "CLAUDE_CONFIG_DIR")); ok {
+	for _, overrideDir := range collectEnvValuesCaseInsensitive(env, "CLAUDE_CONFIG_DIR") {
 		appendConfigDir(overrideDir)
 	}
 	for _, dir := range configDirs {
@@ -66,6 +83,30 @@ func appendClaudeSettingsReadOnlyPaths(readOnlyPaths []string, runtimeHomePath s
 		}
 	}
 	return readOnlyPaths
+}
+
+// collectEnvValuesCaseInsensitive returns every non-empty trimmed value whose
+// key matches target case-insensitively, ordered deterministically by sorted
+// key name. An empty or whitespace-only exact key never shadows a populated
+// case-variant key.
+func collectEnvValuesCaseInsensitive(env map[string]string, target string) []string {
+	var keys []string
+	for key := range env {
+		if strings.EqualFold(key, target) {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	slices.Sort(keys)
+	values := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if trimmed := strings.TrimSpace(env[key]); trimmed != "" {
+			values = append(values, trimmed)
+		}
+	}
+	return values
 }
 
 // resolveSandboxPathPreserveMissing canonicalizes the deepest existing ancestor

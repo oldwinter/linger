@@ -14,6 +14,125 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
+func claudeSettingsSealedOnHostOS() bool {
+	return runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+}
+
+func TestAppendClaudeSettingsReadOnlyPathsCrossOSMatrix(t *testing.T) {
+	root := t.TempDir()
+	runtimeHome := filepath.Join(root, "runtime-home")
+	claudeDir := filepath.Join(runtimeHome, ".claude")
+	overrideDir := filepath.Join(root, "override-claude")
+	for _, dir := range []string{claudeDir, overrideDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	env := map[string]string{"CLAUDE_CONFIG_DIR": overrideDir}
+	expected := []string{
+		filepath.Join(claudeDir, "settings.json"),
+		resolveSandboxPathPreserveMissing(filepath.Join(claudeDir, "settings.json")),
+		filepath.Join(claudeDir, "settings.local.json"),
+		resolveSandboxPathPreserveMissing(filepath.Join(claudeDir, "settings.local.json")),
+		filepath.Join(runtimeHome, "settings.json"),
+		resolveSandboxPathPreserveMissing(filepath.Join(runtimeHome, "settings.json")),
+		filepath.Join(overrideDir, "settings.json"),
+		resolveSandboxPathPreserveMissing(filepath.Join(overrideDir, "settings.json")),
+		filepath.Join(overrideDir, "settings.local.json"),
+		resolveSandboxPathPreserveMissing(filepath.Join(overrideDir, "settings.local.json")),
+	}
+
+	for _, goos := range []string{"darwin", "windows"} {
+		t.Run(goos+"_seals_all_settings_paths", func(t *testing.T) {
+			got := appendClaudeSettingsReadOnlyPaths(nil, goos, runtimeHome, env)
+			for _, want := range expected {
+				if !slices.Contains(got, want) {
+					t.Fatalf("goos=%s missing expected sealed path %q in %v", goos, want, got)
+				}
+			}
+			if slices.Contains(got, claudeDir) || slices.Contains(got, runtimeHome) || slices.Contains(got, overrideDir) {
+				t.Fatalf("goos=%s must not seal parent directories in %v", goos, got)
+			}
+		})
+	}
+
+	t.Run("linux_preserves_writable_ancestors_for_landlock", func(t *testing.T) {
+		base := []string{filepath.Join(root, "existing-ro")}
+		got := appendClaudeSettingsReadOnlyPaths(base, "linux", runtimeHome, env)
+		if !slices.Equal(got, base) {
+			t.Fatalf("goos=linux modified ReadOnlyPaths: got %v, want %v", got, base)
+		}
+		for _, unexpected := range expected {
+			if slices.Contains(got, unexpected) {
+				t.Fatalf("goos=linux must not add child path %q to ReadOnlyPaths: %v", unexpected, got)
+			}
+		}
+	})
+}
+
+func TestCollectEnvValuesCaseInsensitiveDeterministicAndNoEmptyShadowing(t *testing.T) {
+	root := t.TempDir()
+	dirUpper := filepath.Join(root, "upper-dir")
+	dirMixed := filepath.Join(root, "mixed-dir")
+	dirLower := filepath.Join(root, "lower-dir")
+	for _, dir := range []string{dirUpper, dirMixed, dirLower} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("duplicate_case_variants_sorted_and_all_sealed", func(t *testing.T) {
+		env := map[string]string{
+			"claude_config_dir": "  " + dirLower + "  ",
+			"Claude_Config_Dir": dirMixed,
+			"CLAUDE_CONFIG_DIR": dirUpper,
+			"UNRELATED_KEY":     "/ignored/path",
+		}
+		// Sorted key order: CLAUDE_CONFIG_DIR < Claude_Config_Dir < claude_config_dir.
+		wantOrder := []string{dirUpper, dirMixed, dirLower}
+		for range 20 {
+			gotVals := collectEnvValuesCaseInsensitive(env, "CLAUDE_CONFIG_DIR")
+			if !slices.Equal(gotVals, wantOrder) {
+				t.Fatalf("collectEnvValuesCaseInsensitive = %v, want deterministic %v", gotVals, wantOrder)
+			}
+		}
+
+		for _, goos := range []string{"darwin", "windows"} {
+			got := appendClaudeSettingsReadOnlyPaths(nil, goos, "", env)
+			for _, dir := range wantOrder {
+				for _, name := range []string{"settings.json", "settings.local.json"} {
+					want := filepath.Join(dir, name)
+					if !slices.Contains(got, want) {
+						t.Fatalf("goos=%s ReadOnlyPaths missing %q: %v", goos, want, got)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("empty_whitespace_exact_key_does_not_shadow_variant", func(t *testing.T) {
+		env := map[string]string{
+			"CLAUDE_CONFIG_DIR": "   \t  ",
+			"claude_config_dir": dirLower,
+		}
+		gotVals := collectEnvValuesCaseInsensitive(env, "CLAUDE_CONFIG_DIR")
+		if !slices.Equal(gotVals, []string{dirLower}) {
+			t.Fatalf("collectEnvValuesCaseInsensitive = %v, want [%s]", gotVals, dirLower)
+		}
+
+		for _, goos := range []string{"darwin", "windows"} {
+			got := appendClaudeSettingsReadOnlyPaths(nil, goos, "", env)
+			for _, name := range []string{"settings.json", "settings.local.json"} {
+				want := filepath.Join(dirLower, name)
+				if !slices.Contains(got, want) {
+					t.Fatalf("goos=%s ReadOnlyPaths missing unshadowed variant %q: %v", goos, want, got)
+				}
+			}
+		}
+	})
+}
+
 func TestBuildOperationSandboxPolicyClaudeSettingsSealWhenAbsentAndExisting(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -59,16 +178,25 @@ func TestBuildOperationSandboxPolicyClaudeSettingsSealWhenAbsentAndExisting(t *t
 				if err := policy.Validate(); err != nil {
 					t.Fatalf("%s policy.Validate: %v", opKind, err)
 				}
-				for _, want := range []string{
+				targets := []string{
 					activeSettings,
 					resolveSandboxPathPreserveMissing(activeSettings),
 					localSettings,
 					resolveSandboxPathPreserveMissing(localSettings),
 					legacySettings,
 					resolveSandboxPathPreserveMissing(legacySettings),
-				} {
-					if !slices.Contains(policy.ReadOnlyPaths, want) {
-						t.Fatalf("%s ReadOnlyPaths missing %q: %v", opKind, want, policy.ReadOnlyPaths)
+				}
+				if claudeSettingsSealedOnHostOS() {
+					for _, want := range targets {
+						if !slices.Contains(policy.ReadOnlyPaths, want) {
+							t.Fatalf("%s ReadOnlyPaths missing %q: %v", opKind, want, policy.ReadOnlyPaths)
+						}
+					}
+				} else {
+					for _, unexpected := range targets {
+						if slices.Contains(policy.ReadOnlyPaths, unexpected) {
+							t.Fatalf("%s on %s must not add child settings path %q to ReadOnlyPaths: %v", opKind, runtime.GOOS, unexpected, policy.ReadOnlyPaths)
+						}
 					}
 				}
 				// Ensure the isolated runtime home itself stays writable so
@@ -107,6 +235,26 @@ func TestBuildOperationSandboxPolicyClaudeSettingsSealCanonicalSymlinkAlias(t *t
 		t.Fatal(err)
 	}
 
+	aliasTargets := []string{
+		filepath.Join(aliasRuntimeHome, ".claude", "settings.json"),
+		filepath.Join(realRuntimeHome, ".claude", "settings.json"),
+		filepath.Join(aliasRuntimeHome, ".claude", "settings.local.json"),
+		filepath.Join(realRuntimeHome, ".claude", "settings.local.json"),
+		filepath.Join(aliasRuntimeHome, "settings.json"),
+		filepath.Join(realRuntimeHome, "settings.json"),
+	}
+
+	// Verify helper canonical alias expansion explicitly for darwin and windows
+	// on every host OS.
+	for _, goos := range []string{"darwin", "windows"} {
+		got := appendClaudeSettingsReadOnlyPaths(nil, goos, aliasRuntimeHome, nil)
+		for _, want := range aliasTargets {
+			if !slices.Contains(got, want) {
+				t.Fatalf("goos=%s ReadOnlyPaths missing canonical/alias %q: %v", goos, want, got)
+			}
+		}
+	}
+
 	policy, _ := buildOperationSandboxPolicy(OperationSpec{
 		OperationKind:    "run.start",
 		Provider:         "claude",
@@ -118,16 +266,17 @@ func TestBuildOperationSandboxPolicyClaudeSettingsSealCanonicalSymlinkAlias(t *t
 	if err := policy.Validate(); err != nil {
 		t.Fatalf("policy.Validate: %v", err)
 	}
-	for _, want := range []string{
-		filepath.Join(aliasRuntimeHome, ".claude", "settings.json"),
-		filepath.Join(realRuntimeHome, ".claude", "settings.json"),
-		filepath.Join(aliasRuntimeHome, ".claude", "settings.local.json"),
-		filepath.Join(realRuntimeHome, ".claude", "settings.local.json"),
-		filepath.Join(aliasRuntimeHome, "settings.json"),
-		filepath.Join(realRuntimeHome, "settings.json"),
-	} {
-		if !slices.Contains(policy.ReadOnlyPaths, want) {
-			t.Fatalf("ReadOnlyPaths missing %q: %v", want, policy.ReadOnlyPaths)
+	if claudeSettingsSealedOnHostOS() {
+		for _, want := range aliasTargets {
+			if !slices.Contains(policy.ReadOnlyPaths, want) {
+				t.Fatalf("ReadOnlyPaths missing %q: %v", want, policy.ReadOnlyPaths)
+			}
+		}
+	} else {
+		for _, unexpected := range aliasTargets {
+			if slices.Contains(policy.ReadOnlyPaths, unexpected) {
+				t.Fatalf("host %s must not add child path %q to ReadOnlyPaths: %v", runtime.GOOS, unexpected, policy.ReadOnlyPaths)
+			}
 		}
 	}
 }
@@ -168,12 +317,21 @@ func TestBuildOperationSandboxPolicyClaudeConfigDirOverrideSealed(t *testing.T) 
 			if err := policy.Validate(); err != nil {
 				t.Fatalf("policy.Validate: %v", err)
 			}
-			for _, want := range []string{
+			overrideTargets := []string{
 				filepath.Join(customConfigDir, "settings.json"),
 				filepath.Join(customConfigDir, "settings.local.json"),
-			} {
-				if !slices.Contains(policy.ReadOnlyPaths, want) {
-					t.Fatalf("ReadOnlyPaths missing override %q: %v", want, policy.ReadOnlyPaths)
+			}
+			if claudeSettingsSealedOnHostOS() {
+				for _, want := range overrideTargets {
+					if !slices.Contains(policy.ReadOnlyPaths, want) {
+						t.Fatalf("ReadOnlyPaths missing override %q: %v", want, policy.ReadOnlyPaths)
+					}
+				}
+			} else {
+				for _, unexpected := range overrideTargets {
+					if slices.Contains(policy.ReadOnlyPaths, unexpected) {
+						t.Fatalf("host %s must not add child override %q to ReadOnlyPaths: %v", runtime.GOOS, unexpected, policy.ReadOnlyPaths)
+					}
 				}
 			}
 		})
@@ -240,13 +398,22 @@ func TestExecutorStartClaudeSealsActiveClaudeConfigDirSettings(t *testing.T) {
 		t.Fatal("expected CLAUDE_CONFIG_DIR to be set")
 	}
 	runtimeHome := filepath.Dir(claudeConfigDir)
-	for _, want := range []string{
+	targets := []string{
 		filepath.Join(claudeConfigDir, "settings.json"),
 		filepath.Join(claudeConfigDir, "settings.local.json"),
 		filepath.Join(runtimeHome, "settings.json"),
-	} {
-		if !slices.Contains(captured.SandboxPolicy.ReadOnlyPaths, want) {
-			t.Fatalf("SandboxPolicy.ReadOnlyPaths missing %q: %v", want, captured.SandboxPolicy.ReadOnlyPaths)
+	}
+	if claudeSettingsSealedOnHostOS() {
+		for _, want := range targets {
+			if !slices.Contains(captured.SandboxPolicy.ReadOnlyPaths, want) {
+				t.Fatalf("SandboxPolicy.ReadOnlyPaths missing %q: %v", want, captured.SandboxPolicy.ReadOnlyPaths)
+			}
+		}
+	} else {
+		for _, unexpected := range targets {
+			if slices.Contains(captured.SandboxPolicy.ReadOnlyPaths, unexpected) {
+				t.Fatalf("host %s must not add child settings path %q to ReadOnlyPaths: %v", runtime.GOOS, unexpected, captured.SandboxPolicy.ReadOnlyPaths)
+			}
 		}
 	}
 }

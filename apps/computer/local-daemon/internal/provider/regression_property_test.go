@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -243,13 +244,23 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 			}
 			if homeIsAbs && prov == "claude" {
 				_ = hasClaudeSettings
-				for _, wantSealed := range []string{
+				claudeSealed := []string{
 					filepath.Join(runtimeHome, ".claude", "settings.json"),
 					filepath.Join(runtimeHome, ".claude", "settings.local.json"),
 					filepath.Join(runtimeHome, "settings.json"),
-				} {
-					if !slices.Contains(policy.ReadOnlyPaths, wantSealed) {
-						rt.Fatalf("claude settings path %q missing from ReadOnlyPaths %v", wantSealed, policy.ReadOnlyPaths)
+				}
+				switch runtime.GOOS {
+				case "darwin", "windows":
+					for _, wantSealed := range claudeSealed {
+						if !slices.Contains(policy.ReadOnlyPaths, wantSealed) {
+							rt.Fatalf("claude settings path %q missing from ReadOnlyPaths %v", wantSealed, policy.ReadOnlyPaths)
+						}
+					}
+				default:
+					for _, unexpected := range claudeSealed {
+						if slices.Contains(policy.ReadOnlyPaths, unexpected) {
+							rt.Fatalf("%s must not add child claude settings path %q to ReadOnlyPaths %v", runtime.GOOS, unexpected, policy.ReadOnlyPaths)
+						}
 					}
 				}
 			}
