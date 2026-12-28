@@ -1,8 +1,19 @@
 import { outfits, type Outfit } from "./wardrobe";
 
 export type Clothes = Record<string, Outfit>;
+export type CharacterMode = "bots" | "minis";
+export type FigureOverrides = Record<string, string>;
+
+const FIGURE_ID_RE = /^(?:band|beat|note)_(?:0[1-9]|1[0-9]|2[0-7])$/;
+
 function key(tenant: string) {
   return "lingerx:tower:outfits:" + tenant;
+}
+function modeKey(tenant: string) {
+  return "lingerx:tower:outfits:mode:" + tenant;
+}
+function figuresKey(tenant: string) {
+  return "lingerx:tower:outfits:figures:" + tenant;
 }
 export function readOutfits(tenant: string): Clothes {
   try {
@@ -24,6 +35,60 @@ export function readOutfits(tenant: string): Clothes {
 export function saveOutfits(tenant: string, values: Clothes) {
   try {
     localStorage.setItem(key(tenant), JSON.stringify(values));
+  } catch {
+    /* Keep the session selection. */
+  }
+}
+
+export function readCharacterMode(tenant: string): CharacterMode {
+  try {
+    const value = localStorage.getItem(modeKey(tenant));
+    if (value === "minis" || value === "bots") return value;
+  } catch {
+    /* Storage can be unavailable. */
+  }
+  return "bots";
+}
+
+export function saveCharacterMode(tenant: string, mode: CharacterMode) {
+  try {
+    if (mode === "minis") localStorage.setItem(modeKey(tenant), mode);
+    else localStorage.removeItem(modeKey(tenant));
+  } catch {
+    /* Keep the session selection. */
+  }
+}
+
+export function readFigureOverrides(tenant: string): FigureOverrides {
+  try {
+    const values: unknown = JSON.parse(
+      localStorage.getItem(figuresKey(tenant)) ?? "{}",
+    );
+    if (values && typeof values === "object") {
+      return Object.fromEntries(
+        Object.entries(values).filter(
+          ([actorId, value]) =>
+            actorId !== "__proto__" &&
+            actorId !== "constructor" &&
+            actorId !== "prototype" &&
+            typeof value === "string" &&
+            FIGURE_ID_RE.test(value),
+        ),
+      );
+    }
+  } catch {
+    /* Storage can be unavailable. */
+  }
+  return {};
+}
+
+export function saveFigureOverrides(tenant: string, values: FigureOverrides) {
+  try {
+    if (Object.keys(values).length > 0) {
+      localStorage.setItem(figuresKey(tenant), JSON.stringify(values));
+    } else {
+      localStorage.removeItem(figuresKey(tenant));
+    }
   } catch {
     /* Keep the session selection. */
   }

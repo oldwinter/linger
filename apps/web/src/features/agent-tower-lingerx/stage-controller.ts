@@ -19,12 +19,20 @@ import {
   type ProjectedSeat,
 } from "./nameplates";
 import type { Plan } from "./plan";
+import type { CharacterMode } from "./preferences";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { Resonance } from "./resonance";
 import { PowerLoop } from "./power";
 import { Screens } from "./screens";
 import { buildTower, elevation, label, statusColor } from "./tower-builder";
+import {
+  acquireSharedFigureCache,
+  releaseSharedFigureCache,
+  type FigureCache,
+  type FigureCacheStats,
+} from "./pocket/figure-model";
 import { DeskDisplay } from "./pocket/scene/display";
+import { FloorDeskFigurines } from "./pocket/scene/floor-figurines";
 import { DeskCues } from "./pocket/scene/cues";
 import { Lighting } from "./pocket/scene/lighting";
 import { Backdrop } from "./pocket/scene/backdrop";
@@ -41,6 +49,8 @@ export interface SceneInput {
   perspective: boolean;
   selected: string | null;
   focus: Focus;
+  characterMode?: CharacterMode;
+  stowed?: ReadonlySet<string>;
   controls?: Element[];
   pocket?: {
     figure?: string;
@@ -64,6 +74,7 @@ interface World {
   screens: Screens;
   effects: Effects;
   display: DeskDisplay;
+  floorFigurines: FloorDeskFigurines;
   outside: T.Group;
   root: T.Group;
 }
@@ -123,7 +134,7 @@ function slotStateSignature(plan: Plan): string {
   let out = "";
   for (let i = 0; i < plan.slots.length; i++) {
     const s = plan.slots[i]!;
-    out += `${s.key}:${s.state}:${s.decision ?? ""}|`;
+    out += `${s.key}:${s.state}:${s.decision ?? ""}:${s.figure ?? ""}|`;
   }
   return out;
 }
@@ -137,6 +148,7 @@ export class AgentTowerStageController {
   private scene = new T.Scene();
   private camera = new Camera();
   private models = new Models({ persistent: true });
+  private figureCache?: FigureCache;
   private sky = new T.Color();
   private sun = new T.DirectionalLight(0xffebcb, 2.5);
   private lighting = new Lighting(this.scene, this.sun);
@@ -214,6 +226,7 @@ export class AgentTowerStageController {
     onlyKey: null as string | null,
     frustum: this.scratchFrustum,
     floorVisible: this.crewFloorVisible,
+    cameraPosition: undefined as T.Vector3 | undefined,
   };
 
   private power = new PowerLoop((time) => {
@@ -249,6 +262,7 @@ export class AgentTowerStageController {
         canvas: surface,
         alpha: false,
       }));
+      this.figureCache = acquireSharedFigureCache();
       renderer.toneMapping = T.ACESFilmicToneMapping;
       renderer.shadowMap.enabled = true;
       renderer.shadowMap.type = T.PCFShadowMap;
@@ -726,24 +740,36 @@ export class AgentTowerStageController {
     const slotStateChanged =
       old !== undefined && nextSlotSig !== this.lastSlotSig;
     this.lastSlotSig = nextSlotSig;
+    const modeChanged =
+      (old?.characterMode ?? "bots") !== (input.characterMode ?? "bots");
+    const stowedChanged = old?.stowed !== input.stowed;
     const urgentVisualChange =
       slotStateChanged ||
       focusChanged ||
+      modeChanged ||
+      stowedChanged ||
       old?.selected !== input.selected ||
       old?.pocket?.closeup !== input.pocket?.closeup;
     this.power.invalidate(input.reduce);
     if (urgentVisualChange && !input.reduce) {
       this.power.wake();
     }
-    this.pendingData ||= old?.plan !== input.plan;
+    if (modeChanged || stowedChanged) this.shadowDirty = true;
+    this.pendingData ||= old?.plan !== input.plan || modeChanged;
   }
-  private refresh({ plan }: SceneInput) {
+  private refresh(input: SceneInput) {
+    const { plan } = input;
     const w = this.world;
     if (!w) return;
-    // Detach the desk display stand before floor desk layers can be rebuilt.
+    // Detach desk stands before floor desk layers can be rebuilt.
     if (w.display.root.parent) w.display.root.removeFromParent();
     const desksChanged = w.tower.syncDesks(plan);
-    const crewChanged = w.crew.update(plan);
+    if (desksChanged) w.floorFigurines.detachAll();
+    const crewChanged = w.crew.update(plan, {
+      characterMode: input.characterMode ?? "bots",
+      selected: input.selected,
+      focusFloor: input.focus.floor,
+    });
     if (this.hover && !w.crew.people.has(this.hover)) {
       this.hover = null;
     }
@@ -773,6 +799,7 @@ export class AgentTowerStageController {
       this.power.invalidate();
     };
     const tower = buildTower(root, plan, theme, simple, screens, invalidate);
+    const figureCache = (this.figureCache ??= acquireSharedFigureCache());
     const crew = new Crew(
       root,
       this.models,
@@ -781,13 +808,16 @@ export class AgentTowerStageController {
       plan,
       invalidate,
       this.events.loading,
+      figureCache,
+      input.characterMode ?? "bots",
     );
     this.world = {
       root,
       weather,
       tower,
       crew,
-      display: new DeskDisplay(invalidate),
+      display: new DeskDisplay(invalidate, figureCache),
+      floorFigurines: new FloorDeskFigurines(figureCache, invalidate),
       outside,
       screens,
       effects: new Effects(root, () => this.power.invalidate()),
@@ -877,7 +907,9 @@ export class AgentTowerStageController {
       ? w.tower.desks.get(this.state.selected)
       : undefined;
     if (desk && desk.cup.parent?.visible) {
-      const toy = hitObject(desk.cup.visible ? desk.cup : w.display.stand);
+      const deskStand =
+        w.floorFigurines.getStand(this.state.selected!) ?? w.display.stand;
+      const toy = hitObject(desk.cup.visible ? desk.cup : deskStand);
       if (toy && toy.distance < nearest)
         return { kind: "pocket", target: "desk" };
     }
@@ -950,7 +982,8 @@ export class AgentTowerStageController {
     this.pendingData = false;
     const world = this.world!;
     const { plan, day, quota, focus, reduce, selected, online } = input;
-    const { tower, crew, effects, screens, display } = world;
+    const { tower, crew, effects, screens, display, floorFigurines } = world;
+    const characterMode = input.characterMode ?? "bots";
     const seat = selected ? crew.people.get(selected)?.slot : undefined;
     const cabinet = input.pocket?.closeup === "cabinet";
     const desk = input.pocket?.closeup === "desk" && seat;
@@ -977,8 +1010,19 @@ export class AgentTowerStageController {
       this.lighting.aim(Math.max(18, plan.width, elevation(plan.roof)), detail)
     )
       this.shadowDirty = true;
+    const figurinesChanged = floorFigurines.sync({
+      plan,
+      tower,
+      characterMode,
+      focusFloor: focus.floor,
+      focusRoom: focus.room,
+      selected,
+      detailActive: !!detail,
+      stowed: input.stowed,
+    });
+    if (figurinesChanged) this.shadowDirty = true;
     const cup =
-      seat && !cabinet && (desk || focus.room === seat.room)
+      seat && !cabinet && desk && characterMode === "bots"
         ? tower.desks.get(seat.key)?.cup
         : undefined;
     const before = display.stand.visible;
@@ -1105,6 +1149,7 @@ export class AgentTowerStageController {
     this.scratchCrewOptions.hover = detail ? null : this.hover;
     this.scratchCrewOptions.detail = !!detail;
     this.scratchCrewOptions.onlyKey = detail ? (desk ? selected : "") : null;
+    this.scratchCrewOptions.cameraPosition = c.position;
     const walking = crew.tick(
       t,
       dt,
@@ -1329,6 +1374,24 @@ export class AgentTowerStageController {
     this.power.interact(5100);
     this.world?.effects.start(kind, target);
   }
+  getTelemetry(): {
+    drawCalls: number;
+    triangles: number;
+    rebuilds: number;
+    floorDeskFigurines: number;
+    characterMode: CharacterMode;
+    figureCache: FigureCacheStats | null;
+  } {
+    const info = this.renderer?.info?.render;
+    return {
+      drawCalls: info?.calls ?? 0,
+      triangles: info?.triangles ?? 0,
+      rebuilds: this.rebuilds,
+      floorDeskFigurines: this.world?.floorFigurines.activeCount ?? 0,
+      characterMode: this.state?.characterMode ?? "bots",
+      figureCache: this.figureCache?.stats() ?? null,
+    };
+  }
   private clearWorld() {
     this.backdrop.release();
     if (this.lastOverflow !== 0) {
@@ -1338,6 +1401,7 @@ export class AgentTowerStageController {
     const w = this.world;
     if (!w) return;
     w.crew.dispose();
+    w.floorFigurines.dispose();
     w.display.dispose();
     w.tower.cabinet.dispose();
     w.effects.dispose();
@@ -1365,6 +1429,10 @@ export class AgentTowerStageController {
     this.clearWorld();
     this.backdrop.dispose();
     this.models.dispose();
+    if (this.figureCache) {
+      this.figureCache = undefined;
+      releaseSharedFigureCache();
+    }
     disposeTree(this.scene);
     this.reflections?.dispose();
     this.renderer?.domElement.remove();

@@ -32,7 +32,7 @@ import { tenantRoutinesQueryOptions } from "../routines/routines-queries";
 import { useSystemTelemetryStream } from "../system-monitor/system-monitor-queries";
 import { adapt } from "./tower-data-adapter";
 import { plan, type Layout } from "./plan";
-import type { Clothes } from "./preferences";
+import type { Clothes, FigureOverrides } from "./preferences";
 import { m } from "./tower.messages";
 import { deskRefresh } from "./pocket/desk-refresh";
 
@@ -85,6 +85,7 @@ export function useTower(
   layout: Layout,
   clothes: Clothes,
   simple: boolean,
+  figures: FigureOverrides = {},
 ) {
   const { client } = useTeamHubRuntime(),
     cache = useQueryClient(),
@@ -154,6 +155,7 @@ export function useTower(
   const failedRoomsJson = serializeFailedRooms(failedRooms);
   const failedRoomIdsJson = JSON.stringify(failedRoomIds);
   const clothesJson = JSON.stringify(clothes);
+  const figuresJson = JSON.stringify(figures);
 
   const stableRunningRoomIds = useMemo(
     () => JSON.parse(runningRoomIdsJson) as string[],
@@ -174,6 +176,10 @@ export function useTower(
   const stableClothes = useMemo(
     () => JSON.parse(clothesJson) as Clothes,
     [clothesJson],
+  );
+  const stableFigures = useMemo(
+    () => JSON.parse(figuresJson) as FigureOverrides,
+    [figuresJson],
   );
 
   const homeTitle = t(m.studio);
@@ -219,6 +225,7 @@ export function useTower(
           },
           inbox,
           clothes: stableClothes,
+          figures: stableFigures,
           simple,
           home: homeTitle,
           fallback: fallbackTitle,
@@ -238,6 +245,7 @@ export function useTower(
       stableFailedRoomIds,
       inbox,
       stableClothes,
+      stableFigures,
       simple,
       homeTitle,
       fallbackTitle,

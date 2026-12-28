@@ -1,4 +1,5 @@
 import {
+  Album02Icon,
   Cancel01Icon,
   RefreshIcon,
   Maximize01Icon,
@@ -28,6 +29,7 @@ import { opsCanvasEntryMessages as cm } from "@/features/agent-ops-canvas-linger
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
+import { figureKey, storeAgentAvatarKey } from "../rooms/members/agent-avatar";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import type { StudioApprovalDrawer as ApprovalDrawer } from "../live-studio/studio-approval-drawer";
 import {
@@ -55,11 +57,18 @@ import {
 import { perks, type Perk } from "./fx";
 import { homeId, type Layout, type Slot, type State, type Suite } from "./plan";
 import {
+  readCharacterMode,
+  readFigureOverrides,
   readOutfits,
+  saveCharacterMode,
+  saveFigureOverrides,
   saveOutfits,
   readStowed,
   saveStowed,
+  type CharacterMode,
 } from "./preferences";
+import { FigurePicker } from "./figure-picker";
+import type { Player } from "./pocket/album/seating";
 import { deskIdentity, findDesk, pendingFor, type Desk } from "./pocket/return";
 import PocketDialog from "./pocket/dialog";
 import {
@@ -187,6 +196,15 @@ function Headquarters({
     navigationType = useNavigationType();
   const simple = useInterfaceMode()?.simple ?? true;
   const [clothes, setClothes] = useState(() => readOutfits(tenant));
+  const [characterMode, setCharacterMode] = useState<CharacterMode>(() =>
+    readCharacterMode(tenant),
+  );
+  const [figureOverrides, setFigureOverrides] = useState(() =>
+    readFigureOverrides(tenant),
+  );
+  const [appearanceTab, setAppearanceTab] = useState<"minis" | "outfits">(() =>
+    readCharacterMode(tenant) === "minis" ? "minis" : "outfits",
+  );
   const [layout, setLayout] = useState<Layout>("auto");
   const [style, setStyle] = useState<Theme | "auto">("auto");
   const [day, setDay] = useState<Day | "auto">("auto");
@@ -234,7 +252,7 @@ function Headquarters({
     snapshotActorIds,
     inboxReady = true,
     refreshDesks,
-  } = useTower(tenant, layout, clothes, simple);
+  } = useTower(tenant, layout, clothes, simple, figureOverrides);
   const reduce = usePrefersReducedMotion(),
     now = useTime(day === "auto" || season === "auto");
   const theme =
@@ -331,7 +349,7 @@ function Headquarters({
   }
   const suite = focus.room ? rooms.get(focus.room) : undefined;
   const current =
-    visit && !checking
+    visit && (visit.stop === "cafe" || visit.stop === "cabinet")
       ? { floor: 1, room: null }
       : focus.room
         ? suite
@@ -1243,6 +1261,8 @@ function Headquarters({
       quota,
       perspective,
       focus: { floor: current.floor, room: current.room },
+      characterMode,
+      stowed,
       controls: Array.from(
         surface.current?.querySelectorAll("[data-tower-overlay]") ?? [],
       ),
@@ -1260,6 +1280,8 @@ function Headquarters({
     online,
     quota,
     perspective,
+    characterMode,
+    stowed,
     current.floor,
     current.room,
     panel,
@@ -1323,6 +1345,25 @@ function Headquarters({
     saveOutfits(tenant, next);
     setClothes(next);
     setPanel(null);
+  }
+  function changeCharacterMode(nextMode: CharacterMode) {
+    saveCharacterMode(tenant, nextMode);
+    setCharacterMode(nextMode);
+  }
+  function changeFigure(actorId: string, figureId?: Player) {
+    const next = { ...figureOverrides };
+    if (figureId) {
+      next[actorId] = figureId;
+      storeAgentAvatarKey(actorId, figureKey(figureId));
+    } else {
+      delete next[actorId];
+    }
+    saveFigureOverrides(tenant, next);
+    setFigureOverrides(next);
+  }
+  function openAppearancePanel(tab?: "minis" | "outfits") {
+    setAppearanceTab(tab ?? (characterMode === "minis" ? "minis" : "outfits"));
+    setPanel("outfit");
   }
   function hop(slot: Slot) {
     select(slot.key, roomOf(slot));
@@ -1440,6 +1481,7 @@ function Headquarters({
       ref={surface}
       aria-label={t(m.title)}
       data-testid="agent-tower"
+      data-character-mode={characterMode}
       className={
         (zen ? "fixed inset-0 z-50" : "relative h-full min-h-0 w-full flex-1") +
         " isolate overflow-hidden"
@@ -1530,7 +1572,7 @@ function Headquarters({
             >
               {t(cm.canvasViewTab)}
             </Link>
-            <div className="hidden items-center border-l border-border pl-1 md:flex">
+            <div className="hidden items-center border-l border-border pl-1 xl:flex">
               {(["auto", "loft", "tower"] as const).map((k) => (
                 <button
                   type="button"
@@ -1545,13 +1587,41 @@ function Headquarters({
             </div>
             <button
               type="button"
-              className={pill + " md:hidden"}
+              className={pill + " xl:hidden"}
               aria-label={t(m.building)}
               aria-expanded={panel === "layout"}
               onClick={() => toggle("layout")}
             >
               {t(m[layout])}
             </button>
+            <div
+              role="group"
+              aria-label={t(m.characterMode)}
+              data-testid="tower-character-mode"
+              className="flex items-center border-l border-border pl-1"
+            >
+              <button
+                type="button"
+                data-testid="tower-mode-bots"
+                title={t(m.modeBotsFull)}
+                aria-pressed={characterMode === "bots"}
+                className={choice(characterMode === "bots")}
+                onClick={() => changeCharacterMode("bots")}
+              >
+                {t(m.modeBots)}
+              </button>
+              <button
+                type="button"
+                data-testid="tower-mode-minis"
+                title={t(m.modeMinisFull)}
+                aria-pressed={characterMode === "minis"}
+                className={choice(characterMode === "minis")}
+                onClick={() => changeCharacterMode("minis")}
+              >
+                <span>{t(m.modeMinis)}</span>
+                <span className="tabular-nums opacity-75">81</span>
+              </button>
+            </div>
           </div>
           <div
             className={
@@ -1579,6 +1649,17 @@ function Headquarters({
                 </kbd>
               </button>
             )}
+            <button
+              type="button"
+              data-testid="tower-81-gallery-button"
+              aria-label={t(m.gallery81Label)}
+              title={t(m.gallery81Label)}
+              className={pill}
+              onClick={() => travel("album", owner?.figure)}
+            >
+              <Icon icon={Album02Icon} size={15} />
+              <span className="tabular-nums">{t(m.gallery81)}</span>
+            </button>
             <button
               type="button"
               className={choice(panel === "theme")}
@@ -1865,7 +1946,8 @@ function Headquarters({
           data-tower-overlay=""
           className={
             glass +
-            " absolute bottom-3 left-3 z-10 flex max-h-[46%] w-72 max-w-[calc(100%-100px)] flex-col gap-1.5 overflow-y-auto overscroll-contain p-3 sm:max-h-[75%]"
+            " absolute bottom-3 left-3 z-10 flex max-h-[58%] max-w-[calc(100%-100px)] flex-col gap-1.5 overflow-y-auto overscroll-contain p-3 sm:max-h-[78%] " +
+            (panel === "outfit" ? "w-80" : "w-72")
           }
         >
           <header className="flex items-center gap-2">
@@ -1886,34 +1968,83 @@ function Headquarters({
           </header>
           {panel === "outfit" ? (
             <>
-              <p className="text-xs">{t(m.wardrobe)}</p>
-              <div className="grid grid-cols-4 gap-1">
-                {(Object.keys(outfits) as Outfit[]).map((k) => (
+              <div
+                role="tablist"
+                aria-label={t(m.characterMode)}
+                className="grid grid-cols-2 gap-1 rounded-xl border border-border bg-app-surface-soft/75 p-0.5"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={appearanceTab === "minis"}
+                  data-testid="tower-tab-minis"
+                  className={
+                    "rounded-lg px-2 py-1.5 text-xs font-medium tabular-nums transition-colors focus-visible:ring-2 focus-visible:ring-ring " +
+                    (appearanceTab === "minis"
+                      ? "bg-app-ink text-app-surface shadow-xs"
+                      : "text-app-muted hover:text-app-ink")
+                  }
+                  onClick={() => setAppearanceTab("minis")}
+                >
+                  {t(m.tabMinis)}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={appearanceTab === "outfits"}
+                  data-testid="tower-tab-outfits"
+                  className={
+                    "rounded-lg px-2 py-1.5 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring " +
+                    (appearanceTab === "outfits"
+                      ? "bg-app-ink text-app-surface shadow-xs"
+                      : "text-app-muted hover:text-app-ink")
+                  }
+                  onClick={() => setAppearanceTab("outfits")}
+                >
+                  {t(m.tabOutfits)}
+                </button>
+              </div>
+              {appearanceTab === "minis" ? (
+                <FigurePicker
+                  currentFigure={actor.figure}
+                  hasOverride={Object.hasOwn(figureOverrides, actor.id)}
+                  characterMode={characterMode}
+                  onSelect={(figureId) => changeFigure(actor.id, figureId)}
+                  onReset={() => changeFigure(actor.id)}
+                  onSwitchToMinis={() => changeCharacterMode("minis")}
+                />
+              ) : (
+                <>
+                  <p className="text-xs text-app-muted">{t(m.wardrobe)}</p>
+                  <div className="grid grid-cols-4 gap-1">
+                    {(Object.keys(outfits) as Outfit[]).map((k) => (
+                      <button
+                        type="button"
+                        key={k}
+                        title={t(m[k])}
+                        aria-pressed={actor.outfit === k}
+                        className="rounded-xl p-1 hover:bg-app-hover"
+                        data-voice-risk="confirm"
+                        onClick={() => changeOutfit(actor.id, k)}
+                      >
+                        <img
+                          src={outfits[k].portrait}
+                          className="w-full"
+                          alt={t(m[k])}
+                        />
+                      </button>
+                    ))}
+                  </div>
                   <button
                     type="button"
-                    key={k}
-                    title={t(m[k])}
-                    aria-pressed={actor.outfit === k}
-                    className="rounded-xl p-1 hover:bg-app-hover"
+                    className={pill}
                     data-voice-risk="confirm"
-                    onClick={() => changeOutfit(actor.id, k)}
+                    onClick={() => changeOutfit(actor.id)}
                   >
-                    <img
-                      src={outfits[k].portrait}
-                      className="w-full"
-                      alt={t(m[k])}
-                    />
+                    {t(m.automatic)}
                   </button>
-                ))}
-              </div>
-              <button
-                type="button"
-                className={pill}
-                data-voice-risk="confirm"
-                onClick={() => changeOutfit(actor.id)}
-              >
-                {t(m.automatic)}
-              </button>
+                </>
+              )}
             </>
           ) : (
             <>
@@ -1992,7 +2123,7 @@ function Headquarters({
                 <button
                   type="button"
                   className={compact}
-                  onClick={() => setPanel("outfit")}
+                  onClick={() => openAppearancePanel()}
                 >
                   <Icon icon={Shirt01Icon} size={16} />
                   {t(m.outfit)}
