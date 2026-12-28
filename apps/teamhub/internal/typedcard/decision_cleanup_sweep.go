@@ -90,14 +90,90 @@ WHERE d.kind = $1
 ORDER BY coalesce(d.result->>'staged_cleanup_last_tried_at', '') ASC, d.created_at ASC, d.id ASC
 LIMIT $6`
 
-const sweepReconciledNoticePendingSQL = `SELECT id
+const sweepPendingNoticesFirstPageSQL = `SELECT id, alter_ego_task_id IS NOT NULL AS is_delegated, finished_at,
+       coalesce(result->>'notice_catchup_last_tried_at', '') AS last_tried_at
 FROM decisions
 WHERE kind = $1
-  AND status = 'succeeded'
-  AND coalesce(result->>'reconciled_from_failed', '') = 'true'
-  AND coalesce(result->>'reconciled_notice_delivered_at', '') = ''
-ORDER BY finished_at ASC NULLS LAST, id ASC
-LIMIT $2`
+  AND status IN ('failed', 'succeeded')
+  AND finished_at IS NOT NULL
+  AND coalesce(result->>'notice_catchup_last_tried_at', '') < $2
+  AND CASE
+        WHEN jsonb_typeof(request->'skill_publish'->'staged_files') = 'array'
+          THEN jsonb_array_length(request->'skill_publish'->'staged_files') > 0
+        ELSE false
+      END
+  AND (
+        (
+          $3::boolean
+          AND alter_ego_task_id IS NOT NULL
+          AND (
+                (status = 'succeeded' AND coalesce(result->>'delegated_notified_status', '') <> 'succeeded')
+             OR (status = 'failed' AND coalesce(result->>'fence_status', '') = 'pending'
+                 AND coalesce(result->>'delegated_notified_status', '') NOT IN ('failed_pending_confirmation', 'failed', 'succeeded')
+                 AND coalesce(result->>'delegated_notified_at', '') = '')
+             OR (status = 'failed' AND coalesce(result->>'fence_status', '') <> 'pending'
+                 AND coalesce(result->>'delegated_notified_status', '') NOT IN ('failed', 'succeeded')
+                 AND (
+                       coalesce(result->>'delegated_notified_at', '') = ''
+                    OR coalesce(result->>'delegated_notified_status', '') = 'failed_pending_confirmation'
+                     ))
+              )
+        )
+     OR (
+          alter_ego_task_id IS NULL
+          AND (
+                (status = 'succeeded' AND coalesce(result->>'reconciled_from_failed', '') = 'true'
+                 AND coalesce(result->>'room_notified_status', '') <> 'succeeded')
+             OR (status = 'failed' AND coalesce(result->>'fence_status', '') = 'confirmed'
+                 AND coalesce(result->>'room_notified_status', '') NOT IN ('failed', 'succeeded'))
+              )
+        )
+      )
+ORDER BY coalesce(result->>'notice_catchup_last_tried_at', '') ASC, finished_at ASC, id ASC
+LIMIT $4`
+
+const sweepPendingNoticesNextPageSQL = `SELECT id, alter_ego_task_id IS NOT NULL AS is_delegated, finished_at,
+       coalesce(result->>'notice_catchup_last_tried_at', '') AS last_tried_at
+FROM decisions
+WHERE kind = $1
+  AND status IN ('failed', 'succeeded')
+  AND finished_at IS NOT NULL
+  AND coalesce(result->>'notice_catchup_last_tried_at', '') < $2
+  AND CASE
+        WHEN jsonb_typeof(request->'skill_publish'->'staged_files') = 'array'
+          THEN jsonb_array_length(request->'skill_publish'->'staged_files') > 0
+        ELSE false
+      END
+  AND (
+        (
+          $3::boolean
+          AND alter_ego_task_id IS NOT NULL
+          AND (
+                (status = 'succeeded' AND coalesce(result->>'delegated_notified_status', '') <> 'succeeded')
+             OR (status = 'failed' AND coalesce(result->>'fence_status', '') = 'pending'
+                 AND coalesce(result->>'delegated_notified_status', '') NOT IN ('failed_pending_confirmation', 'failed', 'succeeded')
+                 AND coalesce(result->>'delegated_notified_at', '') = '')
+             OR (status = 'failed' AND coalesce(result->>'fence_status', '') <> 'pending'
+                 AND coalesce(result->>'delegated_notified_status', '') NOT IN ('failed', 'succeeded')
+                 AND (
+                       coalesce(result->>'delegated_notified_at', '') = ''
+                    OR coalesce(result->>'delegated_notified_status', '') = 'failed_pending_confirmation'
+                     ))
+              )
+        )
+     OR (
+          alter_ego_task_id IS NULL
+          AND (
+                (status = 'succeeded' AND coalesce(result->>'reconciled_from_failed', '') = 'true'
+                 AND coalesce(result->>'room_notified_status', '') <> 'succeeded')
+             OR (status = 'failed' AND coalesce(result->>'fence_status', '') = 'confirmed'
+                 AND coalesce(result->>'room_notified_status', '') NOT IN ('failed', 'succeeded'))
+              )
+        )
+      )
+  AND (coalesce(result->>'notice_catchup_last_tried_at', ''), finished_at, id) > ($4, $5, $6)
+ORDER BY coalesce(result->>'notice_catchup_last_tried_at', '') ASC, finished_at ASC, id ASC
+LIMIT $7`
 
 // SkillPublishCleanupSweepStats summarizes one sweep pass over uncompleted
 // terminal non-succeeded and stalled executing Skill publish decisions.
@@ -262,55 +338,150 @@ func (s *Service) fetchStalledExecutingSkillPublishPage(
 	return candidates, nil
 }
 
-func (s *Service) handOffAndDeliverReconciledNotice(ctx context.Context, decisionID string) error {
+type skillPublishNoticeCatchupCandidate struct {
+	ID          string
+	IsDelegated bool
+	FinishedAt  time.Time
+	LastTriedAt string
+}
+
+func (s *Service) hasNoticeDeliverer() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	has := s.noticeDeliverer != nil
+	s.mu.RUnlock()
+	return has
+}
+
+func (s *Service) markNoticeCatchupLastTriedBatch(ctx context.Context, decisionIDs []string, stamp string) error {
+	if len(decisionIDs) == 0 || s.pool == nil {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE decisions
+SET result = CASE
+		WHEN jsonb_typeof(result) = 'object' THEN result
+		ELSE '{}'::jsonb
+	END || jsonb_build_object('notice_catchup_last_tried_at', to_jsonb($2::text))
+WHERE id = ANY($1::text[])
+  AND status IN ('failed', 'succeeded')`, decisionIDs, stamp)
+	return err
+}
+
+func (s *Service) fetchPendingDecisionNoticesPage(
+	ctx context.Context,
+	sweepStamp string,
+	includeDelegated bool,
+	hasCursor bool,
+	cursorLastTried string,
+	cursorFinishedAt time.Time,
+	cursorID string,
+	batchSize int,
+) ([]skillPublishNoticeCatchupCandidate, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if !hasCursor {
+		rows, err = s.pool.Query(ctx, sweepPendingNoticesFirstPageSQL, DecisionKindAgentChange, sweepStamp, includeDelegated, batchSize)
+	} else {
+		rows, err = s.pool.Query(ctx, sweepPendingNoticesNextPageSQL, DecisionKindAgentChange, sweepStamp, includeDelegated, cursorLastTried, cursorFinishedAt, cursorID, batchSize)
+	}
+	if err != nil {
+		return nil, err
+	}
+	candidates := make([]skillPublishNoticeCatchupCandidate, 0, min(batchSize, 16))
+	for rows.Next() {
+		var item skillPublishNoticeCatchupCandidate
+		if scanErr := rows.Scan(&item.ID, &item.IsDelegated, &item.FinishedAt, &item.LastTriedAt); scanErr != nil {
+			rows.Close()
+			return nil, scanErr
+		}
+		candidates = append(candidates, item)
+	}
+	rowsErr := rows.Err()
+	rows.Close()
+	if rowsErr != nil {
+		return nil, rowsErr
+	}
+	return candidates, nil
+}
+
+func (s *Service) handOffAndDeliverDecisionNotice(ctx context.Context, decisionID string) error {
 	notice, err := s.HandOffDecision(ctx, decisionID)
 	if err != nil {
 		return err
 	}
 	if notice.AlterEgoTaskID != "" && notice.Text != "" {
-		if err := s.deliverDecisionNotice(ctx, notice); err != nil {
-			return err
-		}
-		return nil
+		return s.deliverDecisionNotice(ctx, notice)
 	}
-	return s.MarkReconciledNoticeDelivered(ctx, decisionID)
+	if notice.Status == "succeeded" {
+		return s.MarkReconciledNoticeDelivered(ctx, decisionID)
+	}
+	return nil
 }
 
-func (s *Service) sweepPendingReconciledNotices(ctx context.Context) error {
+// sweepPendingDecisionNotices catches up terminal Skill publish decisions whose
+// Room handoff or delegated Task notice was transiently interrupted or whose
+// fence_status advanced from pending to confirmed or reconciled succeeded. It
+// runs independently of staged_cleanup_completed_at and uses persistent
+// round-robin keyset pagination over notice_catchup_last_tried_at.
+func (s *Service) sweepPendingDecisionNotices(ctx context.Context, sweepStamp string, skipIDs map[string]struct{}) error {
 	if s.pool == nil {
 		return nil
 	}
-	rows, err := s.pool.Query(ctx, sweepReconciledNoticePendingSQL, DecisionKindAgentChange, skillPublishCleanupSweepBatchSize)
-	if err != nil {
-		return err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if scanErr := rows.Scan(&id); scanErr != nil {
-			rows.Close()
-			return scanErr
-		}
-		ids = append(ids, id)
-	}
-	rowsErr := rows.Err()
-	rows.Close()
-	if rowsErr != nil {
-		return rowsErr
-	}
-	var errs error
-	for _, id := range ids {
+	includeDelegated := s.hasNoticeDeliverer()
+	var (
+		hasCursor        bool
+		cursorLastTried  string
+		cursorFinishedAt time.Time
+		cursorID         string
+		errs             error
+	)
+	for range skillPublishCleanupSweepMaxBatches {
 		if ctx.Err() != nil {
 			return errors.Join(errs, ctx.Err())
 		}
-		if err := s.handOffAndDeliverReconciledNotice(ctx, id); err != nil {
-			errs = errors.Join(errs, err)
+		candidates, err := s.fetchPendingDecisionNoticesPage(ctx, sweepStamp, includeDelegated, hasCursor, cursorLastTried, cursorFinishedAt, cursorID, skillPublishCleanupSweepBatchSize)
+		if err != nil {
+			return errors.Join(errs, err)
+		}
+		if len(candidates) == 0 {
+			break
+		}
+		last := candidates[len(candidates)-1]
+		hasCursor = true
+		cursorLastTried = last.LastTriedAt
+		cursorFinishedAt = last.FinishedAt
+		cursorID = last.ID
+
+		retryIDs := make([]string, 0)
+		for _, item := range candidates {
+			if ctx.Err() != nil {
+				return errors.Join(errs, ctx.Err())
+			}
+			if _, skip := skipIDs[item.ID]; skip || s.isDecisionRunActive(item.ID) {
+				continue
+			}
+			if err := s.handOffAndDeliverDecisionNotice(ctx, item.ID); err != nil {
+				errs = errors.Join(errs, err)
+				retryIDs = append(retryIDs, item.ID)
+			}
+		}
+		if len(retryIDs) > 0 {
+			if markErr := s.markNoticeCatchupLastTriedBatch(ctx, retryIDs, sweepStamp); markErr != nil {
+				errs = errors.Join(errs, markErr)
+			}
+		}
+		if len(candidates) < skillPublishCleanupSweepBatchSize {
+			break
 		}
 	}
 	return errs
 }
 
-func (s *Service) sweepStalledExecutingSkillPublishes(ctx context.Context, sweepStamp string, attempted map[string]struct{}, stats *SkillPublishCleanupSweepStats) error {
+func (s *Service) sweepStalledExecutingSkillPublishes(ctx context.Context, sweepStamp string, attempted, noticeTried map[string]struct{}, stats *SkillPublishCleanupSweepStats) error {
 	if s.pool == nil {
 		return nil
 	}
@@ -352,6 +523,7 @@ func (s *Service) sweepStalledExecutingSkillPublishes(ctx context.Context, sweep
 			attempted[item.ID] = struct{}{}
 			notice, cleanupOutcome, finalStatus, runErr := s.runDecisionWithOutcome(ctx, item.ID)
 			if notice.AlterEgoTaskID != "" && notice.Text != "" {
+				noticeTried[item.ID] = struct{}{}
 				if deliverErr := s.deliverDecisionNotice(ctx, notice); deliverErr != nil {
 					errs = errors.Join(errs, deliverErr)
 				}
@@ -423,7 +595,7 @@ func (s *Service) SweepPendingSkillPublishCleanups(ctx context.Context) (SkillPu
 			continue
 		}
 		if outcome == DecisionCleanupOutcomeReconciled {
-			if notifyErr := s.handOffAndDeliverReconciledNotice(ctx, entry.decisionID); notifyErr != nil {
+			if notifyErr := s.handOffAndDeliverDecisionNotice(ctx, entry.decisionID); notifyErr != nil {
 				errs = errors.Join(errs, notifyErr)
 			}
 		}
@@ -438,10 +610,11 @@ func (s *Service) SweepPendingSkillPublishCleanups(ctx context.Context) (SkillPu
 		return stats, errors.Join(errs, err)
 	}
 
+	noticeTried := make(map[string]struct{})
 	// Recover stalled executing Skill publish decisions whose River job was
 	// discarded (for example after 5/5 SQLSTATE 55P03 lock-timeout exhaustion)
 	// before scanning terminal failed/denied/expired decisions.
-	if stallErr := s.sweepStalledExecutingSkillPublishes(ctx, sweepStamp, attempted, &stats); stallErr != nil {
+	if stallErr := s.sweepStalledExecutingSkillPublishes(ctx, sweepStamp, attempted, noticeTried, &stats); stallErr != nil {
 		errs = errors.Join(errs, stallErr)
 	}
 
@@ -493,7 +666,8 @@ func (s *Service) SweepPendingSkillPublishCleanups(ctx context.Context) (SkillPu
 			if outcome == DecisionCleanupOutcomeSkipped || outcome == DecisionCleanupOutcomeCleaned {
 				markTriedIDs = append(markTriedIDs, item.ID)
 			} else if outcome == DecisionCleanupOutcomeReconciled {
-				if notifyErr := s.handOffAndDeliverReconciledNotice(ctx, item.ID); notifyErr != nil {
+				noticeTried[item.ID] = struct{}{}
+				if notifyErr := s.handOffAndDeliverDecisionNotice(ctx, item.ID); notifyErr != nil {
 					errs = errors.Join(errs, notifyErr)
 				}
 			}
@@ -508,7 +682,7 @@ func (s *Service) SweepPendingSkillPublishCleanups(ctx context.Context) (SkillPu
 		}
 	}
 
-	if noticeErr := s.sweepPendingReconciledNotices(ctx); noticeErr != nil {
+	if noticeErr := s.sweepPendingDecisionNotices(ctx, sweepStamp, noticeTried); noticeErr != nil {
 		errs = errors.Join(errs, noticeErr)
 	}
 	return stats, errs

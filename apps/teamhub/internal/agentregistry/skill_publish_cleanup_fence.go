@@ -294,6 +294,10 @@ func (s *Service) collectUnreferencedStagedKeysLockedInTx(batchCtx context.Conte
 }
 
 func parseStagedCleanupDeletedKeys(resultJSON json.RawMessage) map[string]struct{} {
+	return parseStagedCleanupDeletedKeysFor(resultJSON, nil)
+}
+
+func parseStagedCleanupDeletedKeysFor(resultJSON json.RawMessage, allowedKeys []string) map[string]struct{} {
 	deleted := make(map[string]struct{})
 	if len(resultJSON) == 0 {
 		return deleted
@@ -306,27 +310,46 @@ func parseStagedCleanupDeletedKeys(resultJSON json.RawMessage) map[string]struct
 	if !ok {
 		return deleted
 	}
+	var allowed map[string]struct{}
+	if len(allowedKeys) > 0 {
+		allowed = make(map[string]struct{}, len(allowedKeys))
+		for _, k := range allowedKeys {
+			allowed[k] = struct{}{}
+		}
+	}
 	for _, entry := range rawList {
 		key, ok := entry.(string)
 		if !ok {
 			continue
 		}
 		key = strings.TrimSpace(key)
-		if key != "" {
-			deleted[key] = struct{}{}
+		if key == "" {
+			continue
 		}
+		if allowed != nil {
+			if _, ok := allowed[key]; !ok {
+				continue
+			}
+		}
+		deleted[key] = struct{}{}
 	}
 	return deleted
 }
 
-func mergeSortedDeletedKeys(existing map[string]struct{}, added []string) []string {
+func mergeSortedDeletedKeysFor(existing map[string]struct{}, added []string, allowedKeys []string) ([]string, map[string]struct{}) {
+	allowed := make(map[string]struct{}, len(allowedKeys))
+	for _, k := range allowedKeys {
+		allowed[k] = struct{}{}
+	}
 	merged := make(map[string]struct{}, len(existing)+len(added))
 	for k := range existing {
-		merged[k] = struct{}{}
+		if _, ok := allowed[k]; ok {
+			merged[k] = struct{}{}
+		}
 	}
 	for _, k := range added {
 		k = strings.TrimSpace(k)
-		if k != "" {
+		if _, ok := allowed[k]; ok {
 			merged[k] = struct{}{}
 		}
 	}
@@ -335,7 +358,31 @@ func mergeSortedDeletedKeys(existing map[string]struct{}, added []string) []stri
 		out = append(out, k)
 	}
 	sort.Strings(out)
-	return out
+	return out, merged
+}
+
+func allStagedKeysDeleted(requiredKeys []string, deletedSet map[string]struct{}) bool {
+	if len(requiredKeys) == 0 {
+		return false
+	}
+	for _, k := range requiredKeys {
+		if _, ok := deletedSet[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func hasPendingFenceStatus(resultJSON json.RawMessage) bool {
+	if len(resultJSON) == 0 {
+		return false
+	}
+	var env map[string]any
+	if json.Unmarshal(resultJSON, &env) != nil || env == nil {
+		return false
+	}
+	fs, _ := env["fence_status"].(string)
+	return strings.TrimSpace(fs) == "pending"
 }
 
 func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult json.RawMessage) ([]byte, error) {
@@ -349,7 +396,7 @@ func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult jso
 	if len(prevResult) > 0 {
 		var prev map[string]any
 		if json.Unmarshal(prevResult, &prev) == nil && prev != nil {
-			for _, field := range []string{"delegated_notified_at", "delegated_notified_status"} {
+			for _, field := range []string{"delegated_notified_at", "delegated_notified_status", "room_notified_at", "room_notified_status"} {
 				if val, ok := prev[field].(string); ok && strings.TrimSpace(val) != "" {
 					stored[field] = val
 				}
@@ -458,7 +505,9 @@ FOR UPDATE`, decisionID).Scan(
 	if len(validKeys) == 0 {
 		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
-	alreadyDeleted := parseStagedCleanupDeletedKeys(dbResult)
+	// Filter persisted deleted keys strictly against validKeys (exact set
+	// membership -- never trust unrelated injected keys or slice lengths).
+	alreadyDeleted := parseStagedCleanupDeletedKeysFor(dbResult, validKeys)
 	remainingKeys := make([]string, 0, len(validKeys))
 	for _, key := range validKeys {
 		if _, done := alreadyDeleted[key]; !done {
@@ -466,7 +515,7 @@ FOR UPDATE`, decisionID).Scan(
 		}
 	}
 	if len(remainingKeys) == 0 {
-		if len(validKeys) == len(dedupKeys) {
+		if len(validKeys) == len(dedupKeys) && allStagedKeysDeleted(validKeys, alreadyDeleted) {
 			completedAt := time.Now().UTC().Format(time.RFC3339Nano)
 			if _, execErr := tx.Exec(batchCtx, `UPDATE decisions
 SET result = CASE
@@ -507,6 +556,7 @@ WHERE id = $1
 	// Prove exhaustive account fencing inside the locked transaction BEFORE any
 	// staged blob may be deleted on any failed (or approved-answer) decision.
 	needsFence := dbStatus == "failed" || hasApproveDecisionAnswer(dbAnswer)
+	confirmedPendingFence := false
 	if needsFence {
 		insertedScopes, completedReplay, fenceErr := s.ensureSkillPublishFailedFencesInTx(batchCtx, tx, dbTenant, dbRequestedBy, decisionID)
 		if fenceErr != nil {
@@ -533,6 +583,21 @@ WHERE id = $1
 			}
 			return typedcard.DecisionCleanupOutcomeSkipped, nil
 		}
+		// Exhaustive fencing succeeded with no late publication: transition a
+		// previously pending fence_status to confirmed so Room and delegated
+		// Task notices advance to definitive non-application.
+		if dbStatus == "failed" && hasPendingFenceStatus(dbResult) {
+			if _, execErr := tx.Exec(batchCtx, `UPDATE decisions
+SET result = CASE
+		WHEN jsonb_typeof(result) = 'object' THEN result
+		ELSE '{}'::jsonb
+	END || '{"fence_status":"confirmed"}'::jsonb
+WHERE id = $1
+  AND status = 'failed'`, decisionID); execErr != nil {
+				return typedcard.DecisionCleanupOutcomeSkipped, execErr
+			}
+			confirmedPendingFence = true
+		}
 	}
 
 	deleteKeys, refErr := s.collectUnreferencedStagedKeysLockedInTx(batchCtx, tx, decisionID, dbStatus, remainingKeys)
@@ -540,6 +605,11 @@ WHERE id = $1
 		return typedcard.DecisionCleanupOutcomeSkipped, refErr
 	}
 	if len(deleteKeys) == 0 {
+		if confirmedPendingFence {
+			if commitErr := tx.Commit(batchCtx); commitErr != nil {
+				return typedcard.DecisionCleanupOutcomeSkipped, commitErr
+			}
+		}
 		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
 
@@ -553,8 +623,8 @@ WHERE id = $1
 	}
 
 	newlyDeleted, deleteErr := s.deleteStagedKeysInBatchWithProgress(batchCtx, decisionID, dbStatus, deleteKeys)
-	updatedDeleted := mergeSortedDeletedKeys(alreadyDeleted, newlyDeleted)
-	allComplete := deleteErr == nil && len(validKeys) == len(dedupKeys) && len(updatedDeleted) >= len(validKeys)
+	updatedDeleted, updatedDeletedSet := mergeSortedDeletedKeysFor(alreadyDeleted, newlyDeleted, validKeys)
+	allComplete := deleteErr == nil && len(validKeys) == len(dedupKeys) && allStagedKeysDeleted(validKeys, updatedDeletedSet)
 	if len(newlyDeleted) > 0 || allComplete {
 		if persistErr := s.recordStagedCleanupProgress(batchCtx, decisionID, updatedDeleted, allComplete); persistErr != nil {
 			if s.logger != nil {

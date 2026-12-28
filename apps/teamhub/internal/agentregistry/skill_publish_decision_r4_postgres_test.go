@@ -496,21 +496,42 @@ func TestSkillPublishDecisionPostgresR4LockTimeoutRetryableCleanup(t *testing.T)
 			t.Fatalf("expected 2 / 2 blobs on already-failed row while lock held, got %d / 2", remaining)
 		}
 
-		// Release lock, then re-run RunDecision on BOTH -> MUST reclaim 2/2 -> 0/2!
+		// Release lock and discard decisionID's River job (simulating River exhausting
+		// lock-timeout retries) -> brand-new restarted typedcard.Service MUST recover BOTH
+		// stalled executing decisionID AND already-failed decFailed automatically via
+		// SweepPendingSkillPublishCleanups (ZERO manual RunDecision calls!).
+		if _, err := pool.Exec(ctx, `UPDATE river_job
+SET state = 'discarded', attempt = 5, finalized_at = now()
+WHERE kind = 'decision.run' AND args->>'decision_id' = $1`, decisionID); err != nil {
+			t.Fatal(err)
+		}
 		if err := lockTx.Rollback(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.cards.RunDecision(ctx, decisionID); err != nil {
-			t.Fatalf("retry RunDecision after lock release: %v", err)
+		freshCards := typedcard.New(pool)
+		freshCards.RegisterDecisionExecutor(typedcard.DecisionKindAgentChange, typedcard.DecisionExecutor{
+			Rerun: true,
+			Run:   f.agents.RunAgentChangeDecision,
+		})
+		freshCards.RegisterDecisionCleanup(typedcard.DecisionKindAgentChange, f.agents.CleanupSkillPublishDecision)
+		freshCards.RegisterDecisionFailureReconciler(typedcard.DecisionKindAgentChange, f.agents.ReconcileCommittedSkillPublishInTx)
+
+		stats, sweepErr := freshCards.SweepPendingSkillPublishCleanups(ctx)
+		if sweepErr != nil || stats.Cleaned != 2 {
+			t.Fatalf("SweepPendingSkillPublishCleanups after timeout lock release = (%+v, %v), want ({Cleaned:2}, nil)", stats, sweepErr)
+		}
+		var finalStatus string
+		if err := pool.QueryRow(ctx, `SELECT status FROM decisions WHERE id=$1`, decisionID).Scan(&finalStatus); err != nil {
+			t.Fatal(err)
+		}
+		if finalStatus != "failed" {
+			t.Fatalf("decisionID status after automatic sweeper recovery = %q, want failed", finalStatus)
 		}
 		if remaining := countReadableStagedObjects(t, artifacts, refs[0].ObjectKey, refs[1].ObjectKey); remaining != 0 {
-			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 remain after retry RunDecision", remaining)
-		}
-		if _, err := f.cards.RunDecision(ctx, decFailed); err != nil {
-			t.Fatalf("retry already-failed RunDecision after lock release: %v", err)
+			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 remain after automatic sweeper recovery", remaining)
 		}
 		if remaining := countReadableStagedObjects(t, artifacts, refsFailed[0].ObjectKey, refsFailed[1].ObjectKey); remaining != 0 {
-			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 remain on already-failed row after retry RunDecision", remaining)
+			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 remain on already-failed row after automatic sweeper recovery", remaining)
 		}
 	})
 

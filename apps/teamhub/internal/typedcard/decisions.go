@@ -1391,117 +1391,6 @@ func (s *Service) ExpireDecision(ctx context.Context, decisionID string) (bool, 
 	return true, 0, nil
 }
 
-// DecisionNotice tells a delegated Task's AlterEgo how its decision ended;
-// the caller appends Text to the Task's private inbox.
-type DecisionNotice struct {
-	DecisionID        string
-	Status            string
-	AgentManagementID string
-	AlterEgoTaskID    string
-	Text              string
-}
-
-func decisionNoticeStatus(status string, resultJSON json.RawMessage) string {
-	if status == "failed" && len(resultJSON) > 0 {
-		var env map[string]any
-		if json.Unmarshal(resultJSON, &env) == nil && env != nil {
-			if fs, ok := env["fence_status"].(string); ok && strings.TrimSpace(fs) == "pending" {
-				return "failed_pending_confirmation"
-			}
-		}
-	}
-	return status
-}
-
-func hasNotifiedDelegatedStatus(resultJSON json.RawMessage, noticeStatus string) bool {
-	if len(resultJSON) == 0 {
-		return false
-	}
-	var env map[string]any
-	if json.Unmarshal(resultJSON, &env) != nil || env == nil {
-		return false
-	}
-	if notifiedStatus, ok := env["delegated_notified_status"].(string); ok && strings.TrimSpace(notifiedStatus) != "" {
-		return strings.TrimSpace(notifiedStatus) == noticeStatus
-	}
-	// Legacy rows that only recorded delegated_notified_at suppress repeat
-	// non-succeeded notices while still permitting a succeeded correction.
-	stamp, ok := env["delegated_notified_at"].(string)
-	if !ok || strings.TrimSpace(stamp) == "" {
-		return false
-	}
-	return noticeStatus != "succeeded"
-}
-
-func isReconciledFromFailed(resultJSON json.RawMessage) bool {
-	if len(resultJSON) == 0 {
-		return false
-	}
-	var env map[string]any
-	if json.Unmarshal(resultJSON, &env) != nil || env == nil {
-		return false
-	}
-	reconciled, _ := env["reconciled_from_failed"].(bool)
-	return reconciled
-}
-
-// MarkDelegatedNoticeDelivered records a durable status-scoped marker in
-// decisions.result so retries for the same outcome never re-emit duplicate
-// delegated Task notifications while a later failed->succeeded promotion can
-// still deliver one correction notice.
-func (s *Service) MarkDelegatedNoticeDelivered(ctx context.Context, decisionID, noticeStatus string) error {
-	if s == nil || s.pool == nil || strings.TrimSpace(decisionID) == "" {
-		return nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	noticeStatus = strings.TrimSpace(noticeStatus)
-	if noticeStatus == "" {
-		noticeStatus = "final"
-	}
-	stamp := time.Now().UTC().Format(time.RFC3339Nano)
-	patch := map[string]any{
-		"delegated_notified_at":     stamp,
-		"delegated_notified_status": noticeStatus,
-	}
-	if noticeStatus == "succeeded" {
-		patch["reconciled_notice_delivered_at"] = stamp
-	}
-	patchJSON, err := json.Marshal(patch)
-	if err != nil {
-		return err
-	}
-	_, err = s.pool.Exec(ctx, `UPDATE decisions
-SET result = CASE
-		WHEN jsonb_typeof(result) = 'object' THEN result
-		ELSE '{}'::jsonb
-	END || $2::jsonb
-WHERE id = $1
-  AND alter_ego_task_id IS NOT NULL`, decisionID, patchJSON)
-	return err
-}
-
-// MarkReconciledNoticeDelivered records that a reconciled failed->succeeded
-// decision has delivered its post-promotion handoff notice.
-func (s *Service) MarkReconciledNoticeDelivered(ctx context.Context, decisionID string) error {
-	if s == nil || s.pool == nil || strings.TrimSpace(decisionID) == "" {
-		return nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	stamp := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.pool.Exec(ctx, `UPDATE decisions
-SET result = CASE
-		WHEN jsonb_typeof(result) = 'object' THEN result
-		ELSE '{}'::jsonb
-	END || jsonb_build_object('reconciled_notice_delivered_at', to_jsonb($2::text))
-WHERE id = $1
-  AND status = 'succeeded'`, decisionID, stamp)
-	return err
-}
-
 // decisionRecord is the stored decision the projection and notices read.
 type decisionRecord = store.ListDecisionsByMessagesRow
 
@@ -1527,7 +1416,7 @@ func (s *Service) HandOffDecision(ctx context.Context, decisionID string) (Decis
 	if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+location.RoomID); err != nil {
 		return DecisionNotice{}, err
 	}
-	notice, err := handOffDecisionInTx(ctx, tx, decisionID)
+	notice, err := handOffDecisionInTxWithOptions(ctx, tx, decisionID, s.pool != nil)
 	if err != nil {
 		return DecisionNotice{}, err
 	}
@@ -1539,6 +1428,10 @@ func (s *Service) HandOffDecision(ctx context.Context, decisionID string) (Decis
 // deterministic Message ID so retries never emit duplicate card advances or
 // duplicate wake Messages.
 func handOffDecisionInTx(ctx context.Context, tx pgx.Tx, decisionID string) (DecisionNotice, error) {
+	return handOffDecisionInTxWithOptions(ctx, tx, decisionID, false)
+}
+
+func handOffDecisionInTxWithOptions(ctx context.Context, tx pgx.Tx, decisionID string, recordRoomStatus bool) (DecisionNotice, error) {
 	var decision decisionRecord
 	var notice DecisionNotice
 	var roomLive bool
@@ -1583,23 +1476,14 @@ func handOffDecisionInTx(ctx context.Context, tx pgx.Tx, decisionID string) (Dec
 	}
 	handoffMsgID := decisionHandoffMessageID(decisionID)
 	if notice.AlterEgoTaskID == "" && notice.Text != "" {
-		var alreadyHandedOff bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1)`, handoffMsgID).Scan(&alreadyHandedOff); err != nil {
-			return DecisionNotice{}, err
+		targetID, shouldPublish, resolveErr := resolveRoomHandoffPublishTarget(ctx, tx, decisionID, decision, notice.Status, recordRoomStatus)
+		if resolveErr != nil {
+			return DecisionNotice{}, resolveErr
 		}
-		if alreadyHandedOff {
-			if decision.Status != "succeeded" || !isReconciledFromFailed(decision.Result) {
-				return notice, nil
-			}
-			handoffMsgID = decisionCorrectionHandoffMessageID(decisionID)
-			var alreadyCorrected bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1)`, handoffMsgID).Scan(&alreadyCorrected); err != nil {
-				return DecisionNotice{}, err
-			}
-			if alreadyCorrected {
-				return notice, nil
-			}
+		if !shouldPublish {
+			return notice, nil
 		}
+		handoffMsgID = targetID
 	}
 	queries := store.New(tx)
 	if err := messagecreation.AdvanceCards(ctx, queries, decision.TenantID, decision.DeciderActorID, []string{decision.MessageID}); err != nil {
@@ -1613,6 +1497,11 @@ func handOffDecisionInTx(ctx context.Context, tx pgx.Tx, decisionID string) (Dec
 		}
 		if _, err := messagecreation.Publish(ctx, queries, handoff); err != nil {
 			return DecisionNotice{}, err
+		}
+		if recordRoomStatus && isSkillPublishView(decision.Kind, decision.View) {
+			if err := recordRoomNotifiedStatusInTx(ctx, tx, decisionID, decision.Result, notice.Status); err != nil {
+				return DecisionNotice{}, err
+			}
 		}
 	}
 	return notice, nil
@@ -1946,11 +1835,6 @@ func actorFromRoomAgent(authority store.GetRoomAgentMessageAuthorityRow) store.A
 // Room Agent handoff so retries cannot emit duplicate wake Messages.
 func decisionHandoffMessageID(decisionID string) string {
 	digest := sha256.Sum256([]byte("decision-handoff:" + decisionID))
-	return "message_" + hex.EncodeToString(digest[:16])
-}
-
-func decisionCorrectionHandoffMessageID(decisionID string) string {
-	digest := sha256.Sum256([]byte("decision-handoff:succeeded:" + decisionID))
 	return "message_" + hex.EncodeToString(digest[:16])
 }
 

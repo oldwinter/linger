@@ -363,6 +363,9 @@ func TestDecisionRunWorkerPostgresR8LegacyBaseNoticeDedup(t *testing.T) {
 		pool := setupRestartResumeHandlerPool(t)
 		f := newR8DelegatedSkillFixture(t, pool, 0)
 		decisionID, _, _ := f.createApprovedDelegatedDecision(t, "op_r8_base_succ")
+		if _, err := pool.Exec(ctx, `UPDATE decisions SET status = 'succeeded', finished_at = clock_timestamp(), result = '{"outcome":""}'::jsonb WHERE id = $1`, decisionID); err != nil {
+			t.Fatal(err)
+		}
 		baseEffects := f.countSubmitEffects(t)
 
 		succeededText := fmt.Sprintf("Skill confirmation %s (Install Skill): the sponsor approved it and TeamHub installed the Skill (skill_id skill_1, version 1.0.0, binding_version 1).", decisionID)
@@ -391,6 +394,9 @@ func TestDecisionRunWorkerPostgresR8LegacyBaseNoticeDedup(t *testing.T) {
 		pool := setupRestartResumeHandlerPool(t)
 		f := newR8DelegatedSkillFixture(t, pool, 0)
 		decisionID, _, _ := f.createApprovedDelegatedDecision(t, "op_r8_base_fail")
+		if _, err := pool.Exec(ctx, `UPDATE decisions SET status = 'failed', finished_at = clock_timestamp(), result = '{"outcome":"policy conflict"}'::jsonb WHERE id = $1`, decisionID); err != nil {
+			t.Fatal(err)
+		}
 		baseEffects := f.countSubmitEffects(t)
 
 		failedText := fmt.Sprintf("Skill confirmation %s (Install Skill): the sponsor approved it, but it was not applied: policy conflict", decisionID)
@@ -408,6 +414,11 @@ func TestDecisionRunWorkerPostgresR8LegacyBaseNoticeDedup(t *testing.T) {
 		}
 		if len(f.listSystemInputs(t)) != 1 || f.countSubmitEffects(t) != baseEffects+1 {
 			t.Fatalf("failed retry created duplicate: inputs=%d effectsDelta=%d", len(f.listSystemInputs(t)), f.countSubmitEffects(t)-baseEffects)
+		}
+
+		// Promote decisions.status to succeeded (as reconciliation does), then deliver succeeded correction -> MUST succeed once!
+		if _, err := pool.Exec(ctx, `UPDATE decisions SET status = 'succeeded' WHERE id = $1`, decisionID); err != nil {
+			t.Fatal(err)
 		}
 
 		// R8 delivers succeeded correction -> MUST succeed once (2 inputs total), then repeat is suppressed!

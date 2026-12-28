@@ -2,9 +2,11 @@ package taskdelegation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
@@ -20,23 +22,124 @@ func normalizeSystemInputBody(body string) string {
 	return body
 }
 
+func decisionNoticeRank(status string) int {
+	switch strings.TrimSpace(status) {
+	case "":
+		return 0
+	case "failed_pending_confirmation":
+		return 1
+	case "failed":
+		return 2
+	case "succeeded":
+		return 3
+	default:
+		return 2
+	}
+}
+
+func liveDecisionNoticeStatus(dbStatus string, dbResult json.RawMessage) string {
+	if dbStatus == "failed" && len(dbResult) > 0 {
+		var env map[string]any
+		if json.Unmarshal(dbResult, &env) == nil && env != nil {
+			if fs, ok := env["fence_status"].(string); ok && strings.TrimSpace(fs) == "pending" {
+				return "failed_pending_confirmation"
+			}
+		}
+	}
+	return dbStatus
+}
+
+func currentDelegatedNotifiedStatus(dbResult json.RawMessage) string {
+	if len(dbResult) == 0 {
+		return ""
+	}
+	var env map[string]any
+	if json.Unmarshal(dbResult, &env) != nil || env == nil {
+		return ""
+	}
+	if s, ok := env["delegated_notified_status"].(string); ok && strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s)
+	}
+	if stamp, ok := env["delegated_notified_at"].(string); ok && strings.TrimSpace(stamp) != "" {
+		return "legacy_notified"
+	}
+	return ""
+}
+
+func isDelegatedStatusAlreadyNotified(current, target string) bool {
+	if current == "" {
+		return false
+	}
+	if current == "legacy_notified" {
+		return target != "succeeded"
+	}
+	return decisionNoticeRank(current) >= decisionNoticeRank(target)
+}
+
+func isLiveDecisionStatusPermitted(dbKind, dbStatus string, dbResult json.RawMessage, targetStatus string) bool {
+	live := liveDecisionNoticeStatus(dbStatus, dbResult)
+	if live == targetStatus {
+		return true
+	}
+	// Runtime permission decisions hand off while status is still "approved".
+	if dbKind == "runtime_permission" && dbStatus == "approved" && targetStatus == "approved" {
+		return true
+	}
+	return false
+}
+
+func recordDelegatedNoticeInTx(ctx context.Context, tx pgx.Tx, decisionID, noticeStatus string) error {
+	stamp := time.Now().UTC().Format(time.RFC3339Nano)
+	patch := map[string]any{
+		"delegated_notified_at":     stamp,
+		"delegated_notified_status": noticeStatus,
+	}
+	if noticeStatus == "succeeded" {
+		patch["reconciled_notice_delivered_at"] = stamp
+	}
+	patchJSON, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE decisions
+SET result = CASE
+		WHEN jsonb_typeof(result) = 'object' THEN result
+		ELSE '{}'::jsonb
+	END || $2::jsonb
+WHERE id = $1`, decisionID, patchJSON)
+	return err
+}
+
 // SendDecisionSystemInput wakes a delegated Task's AlterEgo with one decision
-// notice at most once per (decisionID, noticeStatus). Inside the same
-// transaction as AppendTaskInput it checks:
-//  1. command_replays scoped by (agentManagementID, taskID, decisionID, noticeStatus)
-//     (and legacy single-key receipts for non-succeeded notices so a later
-//     succeeded correction after unfenced failure is still delivered once), and
-//  2. legacy persisted system inputs in task_input_revisions while holding the
-//     work_items row lock (LockTaskExecutionSnapshot), so any notice already
-//     written by an unmodified BASE replica via SendSystemInput is detected,
-//     backfilled into command_replays, and never duplicated.
+// notice at most once per (decisionID, noticeStatus) while serializing
+// cross-status transitions under decisions FOR UPDATE.
 //
-// Rolling-cutover invariant: BASE->new (including concurrent BASE-locked-first)
-// and new->new deliveries are strictly deduplicated per (decisionID, noticeStatus).
-// Unmodified BASE SendSystemInput performs no idempotency check of its own, so a
-// paused legacy goroutine that has not yet acquired LockTaskExecutionSnapshot
-// before a new replica commits could still append once until all replicas run
-// this version.
+// Inside one atomic transaction (lock order: per-agent idempotency advisory
+// lock -> decisions FOR UPDATE -> work_items FOR UPDATE via
+// LockTaskExecutionSnapshot):
+//  1. Re-verifies the live decisions row status and enforces monotonic rank
+//     ("" < "failed_pending_confirmation" < "failed" < "succeeded") so a stale
+//     pending notice can never deliver after or downgrade a confirmed/succeeded
+//     notification.
+//  2. Deduplicates strictly by command_replays keyed by
+//     (agentManagementID, taskID, decisionID, noticeStatus) so distinct
+//     decisions with identical notice text (for example two decision_connection
+//     approvals for the same app) never collide.
+//  3. Runs a legacy task_input_revisions backfill check ONLY for agent_change
+//     notices whose canonical body embeds the unique decisionID and was created
+//     at or after the decision row, so BASE->new retries deduplicate without
+//     false collisions across distinct decisions.
+//  4. Persists task_input_revisions, submit_agent_turn effect, command_replays,
+//     and decisions.result.delegated_notified_status atomically.
+//
+// Rolling-upgrade deployment boundary: BASE->new (including concurrent
+// BASE-locked-first) and new->new deliveries are strictly deduplicated per
+// (decisionID, noticeStatus). Unmodified pre-#2994 BASE SendSystemInput only
+// verifies the Task exists and is not canceled before appending without
+// checking decisions or command_replays (so pre-#2994 BASE->BASE already
+// duplicated notifications on retry). Operators requiring zero duplicate
+// notifications across a mixed-version cutover must drain in-flight pre-#2994
+// decision.run workers before deploying this binary.
 func (s *Service) SendDecisionSystemInput(
 	ctx context.Context,
 	decisionID, noticeStatus, agentManagementID, taskID, body string,
@@ -70,21 +173,62 @@ func (s *Service) SendDecisionSystemInput(
 	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
 		return ChangeResult{}, err
 	}
-	if _, _, found, err := idempotency.Stored(ctx, tx, idemKey); err != nil {
+
+	// Lock the decision row BEFORE checking replay/legacy tables or writing any
+	// Task input so cross-status deliveries (pending vs confirmed failed vs
+	// succeeded) serialize strictly and can never run out of order or downgrade
+	// delegated_notified_status.
+	var (
+		dbKind      string
+		dbStatus    string
+		dbResult    json.RawMessage
+		dbCreatedAt time.Time
+	)
+	if err := tx.QueryRow(ctx, `SELECT kind, status, result, created_at
+FROM decisions
+WHERE id = $1
+FOR UPDATE`, decisionID).Scan(&dbKind, &dbStatus, &dbResult, &dbCreatedAt); errors.Is(err, pgx.ErrNoRows) {
+		return ChangeResult{}, ErrNotFound
+	} else if err != nil {
 		return ChangeResult{}, err
-	} else if found {
+	}
+
+	if !isLiveDecisionStatusPermitted(dbKind, dbStatus, dbResult, noticeStatus) {
+		if err := tx.Commit(ctx); err != nil {
+			return ChangeResult{}, err
+		}
+		return ChangeResult{TaskID: taskID, Delivery: "stale_skipped", Replay: true}, nil
+	}
+	currentNotified := currentDelegatedNotifiedStatus(dbResult)
+	if isDelegatedStatusAlreadyNotified(currentNotified, noticeStatus) {
 		if err := tx.Commit(ctx); err != nil {
 			return ChangeResult{}, err
 		}
 		return ChangeResult{TaskID: taskID, Delivery: "replayed", Replay: true}, nil
 	}
-	// Back-compat with prior single-key receipts: suppress duplicate non-succeeded
-	// notices while still permitting a succeeded correction notice once.
-	if noticeStatus != "succeeded" {
+
+	if _, _, found, err := idempotency.Stored(ctx, tx, idemKey); err != nil {
+		return ChangeResult{}, err
+	} else if found {
+		if err := recordDelegatedNoticeInTx(ctx, tx, decisionID, noticeStatus); err != nil {
+			return ChangeResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return ChangeResult{}, err
+		}
+		return ChangeResult{TaskID: taskID, Delivery: "replayed", Replay: true}, nil
+	}
+	// Back-compat with prior single-key receipts (before status suffixing):
+	// suppress duplicate initial notices without blocking confirmed failed or
+	// succeeded promotions.
+	if noticeStatus != "succeeded" && !(noticeStatus == "failed" && currentNotified == "failed_pending_confirmation") {
 		legacyKey := idempotency.AgentKey(agentManagementID, operation, decisionID)
 		if _, _, found, err := idempotency.Stored(ctx, tx, legacyKey); err != nil {
 			return ChangeResult{}, err
 		} else if found {
+			if err := recordDelegatedNoticeInTx(ctx, tx, decisionID, noticeStatus); err != nil {
+				return ChangeResult{}, err
+			}
 			if err := tx.Commit(ctx); err != nil {
 				return ChangeResult{}, err
 			}
@@ -100,9 +244,8 @@ func (s *Service) SendDecisionSystemInput(
 	} else if err != nil {
 		return ChangeResult{}, err
 	}
-	// Acquire the same work_items row lock that BASE SendSystemInput acquires via
-	// AppendTaskInput so an in-flight legacy delivery commits before we inspect
-	// task_input_revisions.
+	// Lock work_items AFTER decisions so any in-flight legacy BASE
+	// SendSystemInput commits before we inspect task_input_revisions.
 	if _, err := queries.LockTaskExecutionSnapshot(ctx, taskID); errors.Is(err, pgx.ErrNoRows) {
 		return ChangeResult{}, ErrNotFound
 	} else if err != nil {
@@ -114,28 +257,38 @@ func (s *Service) SendDecisionSystemInput(
 		"notice_status": noticeStatus,
 		"task_id":       taskID,
 	})
-	var legacyDelivered bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+
+	// Legacy BASE detection is strictly scoped to agent_change notices that
+	// carry the unique decisionID in their canonical body (never matching
+	// decision_connection or other decision kinds without embedded decisionID).
+	if dbKind == "agent_change" && strings.Contains(body, decisionID) {
+		var legacyDelivered bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
 	SELECT 1
 	FROM task_input_revisions
 	WHERE task_id = $1
 	  AND cause = 'system'
-	  AND input_manifest->'public_context_message'->>'raw_message' = $2
-)`, taskID, body).Scan(&legacyDelivered); err != nil {
-		return ChangeResult{}, err
-	}
-	if legacyDelivered {
-		if err := idempotency.Save(ctx, tx, idemKey, reqHash, idempotency.Record{
-			ResourceID: taskID,
-			Status:     http.StatusOK,
-			Body:       []byte(`{"delivered":true,"backfilled_legacy":true}`),
-		}); err != nil {
+	  AND created_at >= $2
+	  AND input_manifest->'public_context_message'->>'raw_message' = $3
+)`, taskID, dbCreatedAt.Add(-time.Second), body).Scan(&legacyDelivered); err != nil {
 			return ChangeResult{}, err
 		}
-		if err := tx.Commit(ctx); err != nil {
-			return ChangeResult{}, err
+		if legacyDelivered {
+			if err := idempotency.Save(ctx, tx, idemKey, reqHash, idempotency.Record{
+				ResourceID: taskID,
+				Status:     http.StatusOK,
+				Body:       []byte(`{"delivered":true,"backfilled_legacy":true}`),
+			}); err != nil {
+				return ChangeResult{}, err
+			}
+			if err := recordDelegatedNoticeInTx(ctx, tx, decisionID, noticeStatus); err != nil {
+				return ChangeResult{}, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return ChangeResult{}, err
+			}
+			return ChangeResult{TaskID: taskID, Delivery: "replayed", Replay: true}, nil
 		}
-		return ChangeResult{TaskID: taskID, Delivery: "replayed", Replay: true}, nil
 	}
 
 	result, err := taskexecution.AppendTaskInput(ctx, queries, taskexecution.TaskInput{
@@ -149,6 +302,9 @@ func (s *Service) SendDecisionSystemInput(
 		Status:     http.StatusOK,
 		Body:       []byte(`{"delivered":true}`),
 	}); err != nil {
+		return ChangeResult{}, err
+	}
+	if err := recordDelegatedNoticeInTx(ctx, tx, decisionID, noticeStatus); err != nil {
 		return ChangeResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
