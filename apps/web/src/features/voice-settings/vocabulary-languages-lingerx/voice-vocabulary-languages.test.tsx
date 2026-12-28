@@ -18,6 +18,7 @@ import { StrictMode } from "react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
 import {
   collectVoiceElements,
   resetVoiceUiForTest,
@@ -4321,6 +4322,479 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     expect(
       within(wikiDialog).getByText(/1 selected .* 1 slot left/),
     ).toBeVisible();
+  });
+
+  it("rechecks latest local computers cache before forwarding queued language save configure when computer goes offline or is removed (R12 P2-1)", async () => {
+    for (const mode of ["offline", "removed"] as const) {
+      cleanup();
+      resetVoiceSettingsQueueForTests();
+      const runtime = createTestTeamHubRuntime();
+      const tenant = `tenant-queued-computer-${mode}`;
+      const computerId = "comp-studio";
+      const template = runtime.seed.localComputers[0]!;
+      runtime.seed.localComputers = [
+        {
+          ...template,
+          computer_id: computerId,
+          display_name: "Studio Mac",
+          status: "online",
+        },
+      ];
+      let serverSettings = makeVoiceSettings({
+        custom_vocabulary: ["ExistingTerm"],
+        language: "auto",
+        local_computer_id: computerId,
+        local_model_id: "whisper-large-v3-turbo",
+        speech_provider: "local",
+      });
+      // Keep speech inventory cached as online & available to prove the guard
+      // checks localComputersQueryKey independently of localSpeechQueryKey.
+      const cachedOnlineSpeechView = makeLocalSpeechView(computerId);
+      let resolveHeldVocabPatch!: () => void;
+      const configurePosts: unknown[] = [];
+
+      runtime.server
+        .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+        .on("GET", LOCAL_SPEECH_PATH, () => cachedOnlineSpeechView)
+        .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+        .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+          const next = {
+            ...serverSettings,
+            ...(body as Partial<VoiceSettingsWire>),
+          };
+          serverSettings = next;
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveHeldVocabPatch = () => resolve(next);
+          });
+        })
+        .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+          serverSettings = {
+            ...serverSettings,
+            ...(body as Partial<VoiceSettingsWire>),
+          };
+          return serverSettings;
+        })
+        .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+          if ((body as { action: string }).action === "configure") {
+            configurePosts.push(body);
+          }
+          return { action: (body as { action: string }).action };
+        });
+
+      const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+      const vocabInput = await screen.findByLabelText(
+        "Add personal vocabulary",
+      );
+      await waitFor(() =>
+        expect(
+          document.querySelector(
+            '[data-speech-model="whisper-large-v3-turbo"]',
+          ),
+        ).not.toBeNull(),
+      );
+
+      // 1. Hold vocabulary PATCH in FIFO queue.
+      fireEvent.change(vocabInput, { target: { value: "QueuedWord" } });
+      fireEvent.keyDown(vocabInput, { key: "Enter" });
+      await waitFor(() => expect(resolveHeldVocabPatch).toBeDefined());
+
+      // 2. Queue parent language save while Computer is still online.
+      fireEvent.click(screen.getByRole("combobox", { name: "Language" }));
+      fireEvent.click(await screen.findByRole("option", { name: "English" }));
+
+      // 3. Refresh computersQuery so Computer becomes offline or removed while
+      // localSpeechQueryKey stays cached and online.
+      runtime.seed.localComputers =
+        mode === "offline"
+          ? [
+              {
+                ...template,
+                computer_id: computerId,
+                display_name: "Studio Mac",
+                status: "offline",
+              },
+            ]
+          : [];
+      await queryClient.refetchQueries({
+        queryKey: localComputersQueryKey(tenant),
+      });
+
+      // 4. Release PATCH -> language PUT succeeds, strictly 0 configure POSTs!
+      resolveHeldVocabPatch();
+      await waitFor(() => expect(serverSettings.language).toBe("en"));
+      await enqueueVoiceSettingsMutation(queryClient, tenant, async () => {
+        // Drain queue.
+      });
+      expect(configurePosts).toEqual([]);
+      expect(serverSettings.custom_vocabulary).toEqual([
+        "ExistingTerm",
+        "QueuedWord",
+      ]);
+    }
+  });
+
+  it("keeps post-remove cleanup error alert visible when inventory transitions to unavailable or offline and across Refresh clicks (R12 P2-2)", async () => {
+    for (const viewMode of ["unavailable", "offline"] as const) {
+      for (const failureStage of ["get-503", "put-503"] as const) {
+        cleanup();
+        resetVoiceSettingsQueueForTests();
+        const runtime = createTestTeamHubRuntime();
+        const tenant = `tenant-remove-early-return-${viewMode}-${failureStage}`;
+        const computerId = "comp-studio";
+        const template = runtime.seed.localComputers[0]!;
+        runtime.seed.localComputers = [
+          {
+            ...template,
+            computer_id: computerId,
+            display_name: "Studio Mac",
+            status: "online",
+          },
+        ];
+        let serverSettings = makeVoiceSettings({
+          local_computer_id: computerId,
+          local_model_id: "sensevoice-small",
+          speech_provider: "local",
+        });
+        const baseView = makeLocalSpeechView(computerId);
+        let removed = false;
+        let failCleanupGet = false;
+        let refreshPosts = 0;
+
+        const unavailableSpeechView = (): TeamHubLocalSpeechView => ({
+          ...baseView,
+          available: false,
+          models: [],
+          reason: { code: "TOOL_NOT_INSTALLED", detail: "Missing" },
+        });
+        const offlineSpeechView = (): TeamHubLocalSpeechView => ({
+          ...baseView,
+          available: true,
+          computer: {
+            computer_id: computerId,
+            display_name: "Studio Mac",
+            status: "offline",
+          },
+          models: [],
+        });
+
+        runtime.server
+          .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+          .on("GET", LOCAL_SPEECH_PATH, () => {
+            if (removed) {
+              return viewMode === "unavailable"
+                ? unavailableSpeechView()
+                : offlineSpeechView();
+            }
+            return {
+              ...baseView,
+              models: [
+                {
+                  active: true,
+                  commercial_notice: null,
+                  disk_size_bytes: 248_512_512,
+                  engine: "sherpa-onnx",
+                  gpu_supported: false,
+                  id: "sensevoice-small",
+                  language_count: 5,
+                  languages: ["zh", "en"],
+                  license: "MIT",
+                  license_url: "https://example.com/license",
+                  name: "SenseVoice Small (INT8)",
+                  quality_rating: "fast-cjk",
+                  ram_estimate_bytes: 629_145_600,
+                  state: "idle",
+                  vram_estimate_bytes: 0,
+                },
+              ],
+            };
+          })
+          .on("POST", LOCAL_SPEECH_PATH, () => {
+            refreshPosts += 1;
+            return unavailableSpeechView();
+          })
+          .on("GET", VOICE_SETTINGS_PATH, () => {
+            if (failCleanupGet) {
+              failCleanupGet = false;
+              return teamHubErrorResponse(
+                503,
+                "SERVICE_UNAVAILABLE",
+                "Temporary settings outage",
+              );
+            }
+            return serverSettings;
+          })
+          .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+            if (failureStage === "put-503") {
+              return teamHubErrorResponse(
+                503,
+                "SERVICE_UNAVAILABLE",
+                "Temporary settings write outage",
+              );
+            }
+            serverSettings = {
+              ...serverSettings,
+              ...(body as Partial<VoiceSettingsWire>),
+            };
+            return serverSettings;
+          })
+          .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+            const payload = body as { action: string };
+            if (payload.action === "remove") {
+              removed = true;
+              if (failureStage === "get-503") {
+                failCleanupGet = true;
+              }
+              if (viewMode === "offline") {
+                runtime.seed.localComputers = [
+                  {
+                    ...template,
+                    computer_id: computerId,
+                    display_name: "Studio Mac",
+                    status: "offline",
+                  },
+                ];
+              }
+            }
+            return Response.json(
+              { action: payload.action, computer_id: computerId },
+              { status: 202 },
+            );
+          });
+
+        renderVoiceSettingsPage(runtime, tenant);
+        const senseRow = await waitFor(() => {
+          const el = document.querySelector<HTMLElement>(
+            '[data-speech-model="sensevoice-small"]',
+          );
+          expect(el).not.toBeNull();
+          return el!;
+        });
+
+        fireEvent.click(
+          within(senseRow).getByRole("button", { name: /^Delete /u }),
+        );
+        fireEvent.click(
+          within(await screen.findByRole("dialog")).getByRole("button", {
+            name: "Delete",
+          }),
+        );
+
+        // Verify the early-return branch actually replaced the model list AND
+        // the scoped cleanup error alert remains visible inside Speech to text!
+        await waitFor(() =>
+          expect(
+            document.querySelector('[data-speech-model="sensevoice-small"]'),
+          ).toBeNull(),
+        );
+        const speechSection = screen
+          .getByRole("heading", { name: "Speech to text" })
+          .closest("section");
+        expect(speechSection).not.toBeNull();
+        const alert = await within(speechSection!).findByRole("alert");
+        expect(alert).toHaveTextContent(
+          "Could not save voice settings. Try again.",
+        );
+        expect(serverSettings.local_model_id).toBe("sensevoice-small");
+
+        if (viewMode === "unavailable") {
+          const refreshButton = await within(speechSection!).findByRole(
+            "button",
+            {
+              name: "Refresh",
+            },
+          );
+          fireEvent.click(refreshButton);
+          await waitFor(() => expect(refreshPosts).toBe(1));
+          await waitFor(() => expect(refreshButton).toBeEnabled());
+          expect(within(speechSection!).getByRole("alert")).toHaveTextContent(
+            "Could not save voice settings. Try again.",
+          );
+        }
+      }
+    }
+  });
+
+  it("coalesces overlapping Client B reads to one reconciliation GET and does not restart explicitly cancelled reads (R12 P3-1)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-reconcile-coalesce-cancel-p31";
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Base"],
+      speech_provider: "cloud",
+    });
+    let getCount = 0;
+    let delayNextGet = false;
+    let resolveDelayedGet: (() => void) | undefined;
+    let resolveClientAPatch: (() => void) | undefined;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, () => {
+        getCount += 1;
+        if (delayNextGet) {
+          delayNextGet = false;
+          const staleSnapshot = {
+            ...serverSettings,
+            custom_vocabulary: [...(serverSettings.custom_vocabulary ?? [])],
+          };
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveDelayedGet = () => resolve(staleSnapshot);
+          });
+        }
+        return serverSettings;
+      })
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        const next = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverSettings = next;
+        return new Promise<VoiceSettingsWire>((resolve) => {
+          resolveClientAPatch = () => resolve(next);
+        });
+      });
+
+    const { queryClient: clientB } = renderVoiceSettingsPage(runtime, tenant);
+    expect(await screen.findByText("Base")).toBeVisible();
+    const queryKey = voiceSettingsQueryKey(tenant);
+    await waitFor(() =>
+      expect(clientB.getQueryState(queryKey)?.fetchStatus).toBe("idle"),
+    );
+
+    const clientA = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    // Case A: Client B completes overlapping read #1, then starts delayed read #2,
+    // Client A finishes, then read #2 settles normally -> strictly ONE reconcile GET!
+    resolveClientAPatch = undefined;
+    const clientAWrite1 = enqueueVoiceSettingsMutation(
+      clientA,
+      tenant,
+      async ({ publishSettings }) => {
+        const resp = await runtime.client.api.PATCH(VOICE_SETTINGS_PATH, {
+          body: { custom_vocabulary: ["Base", "Alpha"] },
+          params: { path: { tenantId: tenant } },
+        });
+        await publishSettings(resp.data!);
+        return resp.data!;
+      },
+    );
+    await waitFor(() => expect(resolveClientAPatch).toBeDefined());
+
+    // Overlapping read #1 completes while Client A is in flight.
+    await clientB.refetchQueries({ queryKey });
+
+    // Delayed overlapping read #2 starts while Client A is still in flight.
+    delayNextGet = true;
+    resolveDelayedGet = undefined;
+    const read2Promise = clientB.refetchQueries({ queryKey });
+    await waitFor(() => expect(resolveDelayedGet).toBeDefined());
+    const getCountBeforeSettle = getCount;
+
+    // Client A completes while read #2 is still fetching.
+    resolveClientAPatch!();
+    await clientAWrite1;
+    expect(getCount).toBe(getCountBeforeSettle);
+
+    // Resolve read #2 -> coalesced post-read reconcile fires ONCE (NOT twice!).
+    resolveDelayedGet!();
+    await read2Promise;
+    expect(await screen.findByText("Alpha")).toBeVisible();
+    await waitFor(() =>
+      expect(clientB.getQueryState(queryKey)?.fetchStatus).toBe("idle"),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(getCount - getCountBeforeSettle).toBe(1);
+    expect(
+      clientB.getQueryData<VoiceSettingsWire>(queryKey)?.custom_vocabulary,
+    ).toEqual(["Base", "Alpha"]);
+    expect(getVoiceSettingsCoordinatorCountForTests()).toBe(0);
+
+    // Case B1: Client B explicitly cancels delayed read #2 AFTER Client A finishes
+    // -> strictly ZERO restarted GETs and fetchStatus stays "idle".
+    resolveClientAPatch = undefined;
+    const clientAWrite2 = enqueueVoiceSettingsMutation(
+      clientA,
+      tenant,
+      async ({ publishSettings }) => {
+        const resp = await runtime.client.api.PATCH(VOICE_SETTINGS_PATH, {
+          body: { custom_vocabulary: ["Base", "Alpha", "Beta"] },
+          params: { path: { tenantId: tenant } },
+        });
+        await publishSettings(resp.data!);
+        return resp.data!;
+      },
+    );
+    await waitFor(() => expect(resolveClientAPatch).toBeDefined());
+
+    await clientB.refetchQueries({ queryKey });
+    delayNextGet = true;
+    resolveDelayedGet = undefined;
+    const cancelledReadAfterWrite = clientB
+      .refetchQueries({ queryKey })
+      .catch(() => undefined);
+    await waitFor(() => expect(resolveDelayedGet).toBeDefined());
+
+    resolveClientAPatch!();
+    await clientAWrite2;
+    const getCountBeforeCancel1 = getCount;
+
+    await clientB.cancelQueries({ queryKey });
+    resolveDelayedGet!();
+    await cancelledReadAfterWrite;
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(getCount).toBe(getCountBeforeCancel1);
+    expect(clientB.getQueryState(queryKey)?.fetchStatus).toBe("idle");
+    expect(getVoiceSettingsCoordinatorCountForTests()).toBe(0);
+
+    // Case B2: Client B explicitly cancels delayed read #2 BEFORE Client A finishes
+    // -> strictly ZERO restarted GETs when Client A later completes.
+    resolveClientAPatch = undefined;
+    const clientAWrite3 = enqueueVoiceSettingsMutation(
+      clientA,
+      tenant,
+      async ({ publishSettings }) => {
+        const resp = await runtime.client.api.PATCH(VOICE_SETTINGS_PATH, {
+          body: { custom_vocabulary: ["Base", "Alpha", "Beta", "Gamma"] },
+          params: { path: { tenantId: tenant } },
+        });
+        await publishSettings(resp.data!);
+        return resp.data!;
+      },
+    );
+    await waitFor(() => expect(resolveClientAPatch).toBeDefined());
+
+    await clientB.refetchQueries({ queryKey });
+    delayNextGet = true;
+    resolveDelayedGet = undefined;
+    const cancelledReadBeforeWrite = clientB
+      .refetchQueries({ queryKey })
+      .catch(() => undefined);
+    await waitFor(() => expect(resolveDelayedGet).toBeDefined());
+    const getCountBeforeCancel2 = getCount;
+
+    await clientB.cancelQueries({ queryKey });
+    resolveClientAPatch!();
+    await clientAWrite3;
+    resolveDelayedGet!();
+    await cancelledReadBeforeWrite;
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(getCount).toBe(getCountBeforeCancel2);
+    expect(clientB.getQueryState(queryKey)?.fetchStatus).toBe("idle");
+    expect(getVoiceSettingsCoordinatorCountForTests()).toBe(0);
   });
 
   it("contains zero banned jargon or register violations in both English and zh-CN catalogs", () => {

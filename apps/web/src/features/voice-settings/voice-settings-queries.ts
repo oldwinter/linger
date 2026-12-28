@@ -224,11 +224,32 @@ function maybeEvictVoiceSettingsCoordinator(tenantId: string): void {
   }
 }
 
+const pendingPostReadUnsubByClient = new WeakMap<
+  QueryClient,
+  Map<string, () => void>
+>();
+
+function clearPendingPostReadReconcile(
+  queryClient: QueryClient,
+  tenantId: string,
+): void {
+  const byTenant = pendingPostReadUnsubByClient.get(queryClient);
+  const existing = byTenant?.get(tenantId);
+  if (!existing) return;
+  byTenant?.delete(tenantId);
+  if (byTenant && byTenant.size === 0) {
+    pendingPostReadUnsubByClient.delete(queryClient);
+  }
+  existing();
+}
+
 function schedulePostReadReconcile(
   queryClient: QueryClient,
+  tenantId: string,
   queryKey: ReturnType<typeof voiceSettingsQueryKey>,
   signal?: AbortSignal,
 ): void {
+  clearPendingPostReadReconcile(queryClient, tenantId);
   const invalidateIfLive = () => {
     if (signal?.aborted) return;
     try {
@@ -243,20 +264,31 @@ function schedulePostReadReconcile(
     invalidateIfLive();
     return;
   }
+  let byTenant = pendingPostReadUnsubByClient.get(queryClient);
+  if (!byTenant) {
+    byTenant = new Map<string, () => void>();
+    pendingPostReadUnsubByClient.set(queryClient, byTenant);
+  }
   const unsubscribe = cache.subscribe((event) => {
     if (event.query !== query) return;
     if (event.type === "removed") {
-      unsubscribe();
+      clearPendingPostReadReconcile(queryClient, tenantId);
       return;
     }
     if (
       event.type === "updated" &&
       event.query.state.fetchStatus !== "fetching"
     ) {
-      unsubscribe();
-      invalidateIfLive();
+      if (event.action.type === "pause") return;
+      clearPendingPostReadReconcile(queryClient, tenantId);
+      // Only reconcile after normal fetch settlement; explicit cancelQueries
+      // dispatches setState and must not restart a cancelled request.
+      if (event.action.type === "success") {
+        invalidateIfLive();
+      }
     }
   });
+  byTenant.set(tenantId, unsubscribe);
 }
 
 function queueReconcileClient(
@@ -342,6 +374,7 @@ export function enqueueVoiceSettingsMutation<T>(
         publishSettings: async (updated) => {
           bumpWriteEpoch(state);
           if (queryClient) {
+            clearPendingPostReadReconcile(queryClient, tenantId);
             await queryClient.cancelQueries({ queryKey });
             queryClient.setQueryData(
               queryKey,
@@ -386,7 +419,12 @@ export function enqueueVoiceSettingsMutation<T>(
           ) {
             continue;
           }
-          schedulePostReadReconcile(targetClient, queryKey, item.signal);
+          schedulePostReadReconcile(
+            targetClient,
+            tenantId,
+            queryKey,
+            item.signal,
+          );
         }
       }
     }
@@ -426,6 +464,17 @@ export function voiceSettingsQueryOptions(
       const state = getOrCreateVoiceSettingsCoordinator(tenantId);
       const startedWhileWriting = state.inFlightWriters > 0;
       const startWriteEpoch = state.writeEpoch;
+      if (state.pendingReconcileClients.length > 0) {
+        const existingIndex = state.pendingReconcileClients.findIndex(
+          (item) => item.clientRef.deref() === queryClient,
+        );
+        if (existingIndex >= 0) {
+          state.pendingReconcileClients[existingIndex] = {
+            clientRef: new WeakRef(queryClient),
+            signal,
+          };
+        }
+      }
       state.activeReaders += 1;
       try {
         const fetched = await fetchVoiceSettingsRaw(client, tenantId, signal);
@@ -443,7 +492,12 @@ export function voiceSettingsQueryOptions(
             if (state.inFlightWriters > 0) {
               queueReconcileClient(state, queryClient, signal);
             } else {
-              schedulePostReadReconcile(queryClient, queryKey, signal);
+              schedulePostReadReconcile(
+                queryClient,
+                tenantId,
+                queryKey,
+                signal,
+              );
             }
           }
           const cached =

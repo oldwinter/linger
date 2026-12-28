@@ -23,7 +23,10 @@ import {
   useProviderKeyForm,
 } from "@/features/apps/provider-key-form";
 import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
-import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import {
+  localComputersQueryKey,
+  localComputersQueryOptions,
+} from "@/features/local-computer/local-computer-queries";
 import { useAutoDownloadSource } from "@/features/local-models/use-auto-download-source";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import {
@@ -55,6 +58,7 @@ import {
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubLocalComputerPage,
   TeamHubLocalSpeechView,
   TeamHubUpdateVoiceSettingsRequest,
   TeamHubVoiceMediaPolicy,
@@ -268,6 +272,21 @@ export function VoiceSettingsPage() {
             patch,
           );
           await publishSettings(updated);
+          const latestComputers =
+            queryClient.getQueryData<TeamHubLocalComputerPage>(
+              localComputersQueryKey(requestTenantId),
+            );
+          const computerStillOnline = Boolean(
+            requestComputerId &&
+            requestComputerOnline &&
+            (latestComputers && Array.isArray(latestComputers.items)
+              ? latestComputers.items.some(
+                  (item) =>
+                    item.computer_id === requestComputerId &&
+                    item.status === "online",
+                )
+              : true),
+          );
           const speechKey = requestComputerId
             ? localSpeechQueryKey(requestTenantId, requestComputerId)
             : undefined;
@@ -277,8 +296,8 @@ export function VoiceSettingsPage() {
           const speechView =
             forwardConfigure &&
             requestLocalSpeech &&
-            requestComputerId &&
-            requestComputerOnline
+            computerStillOnline &&
+            requestComputerId
               ? speechState &&
                 !speechState.isInvalidated &&
                 speechState.fetchStatus !== "fetching" &&
@@ -297,8 +316,7 @@ export function VoiceSettingsPage() {
           const shouldForward = Boolean(
             forwardConfigure &&
             requestLocalSpeech &&
-            requestComputerId &&
-            requestComputerOnline &&
+            computerStillOnline &&
             speechView?.available &&
             speechView.computer?.status !== "offline" &&
             speechView.viewer_is_owner &&
@@ -315,8 +333,8 @@ export function VoiceSettingsPage() {
           const shouldForwardTts = Boolean(
             forwardTtsConfigure &&
             requestLocalSpeech &&
+            computerStillOnline &&
             requestComputerId &&
-            requestComputerOnline &&
             !isRemoteAudio(
               queryClient,
               localTtsQueryKey(requestTenantId, requestComputerId),

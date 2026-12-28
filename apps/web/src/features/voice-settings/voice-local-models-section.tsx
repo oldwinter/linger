@@ -440,7 +440,6 @@ export function VoiceLocalModelsSection({
       setComputerActionError(targetComputerId, speechActionErrorCopy(code, t));
     },
     onMutate: (targetComputerId) => {
-      clearComputerActionError(targetComputerId);
       if (targetComputerId) {
         setRefreshingByComputer((current) => ({
           ...current,
@@ -616,6 +615,9 @@ export function VoiceLocalModelsSection({
         : undefined;
     return (
       <div className="space-y-3">
+        {actionError ? (
+          <FormFeedback tone="danger">{actionError}</FormFeedback>
+        ) : null}
         <UnavailableCard
           actions={
             <Button onClick={() => void speechQuery.refetch()} size="compact">
@@ -635,6 +637,9 @@ export function VoiceLocalModelsSection({
   if (isOffline && (!view || !view.available || viewModels.length === 0)) {
     return (
       <div className="space-y-3">
+        {actionError ? (
+          <FormFeedback tone="danger">{actionError}</FormFeedback>
+        ) : null}
         <UnavailableCard
           onSwitchToCloud={onSwitchToCloud}
           tenantId={tenantId}
@@ -663,6 +668,9 @@ export function VoiceLocalModelsSection({
       <div className="space-y-3">
         {view.remote ? (
           <FormFeedback tone="info">{t(m.remoteTranscription)}</FormFeedback>
+        ) : null}
+        {actionError ? (
+          <FormFeedback tone="danger">{actionError}</FormFeedback>
         ) : null}
         <UnavailableCard
           actions={
