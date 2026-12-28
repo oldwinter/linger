@@ -169,6 +169,12 @@ internal class WorldRadioPlaybackCoordinator(
         onCancelWatchdog()
     }
 
+    private fun detachAndCancelPendingConnection() {
+        val conn = pendingConnection ?: return
+        pendingConnection = null
+        runCatching { conn.handle.cancel() }
+    }
+
     private fun isEffectivelyPausedFor(
         generation: Long,
         bus: WorldRadioPlaybackBus.ServiceState,
@@ -221,11 +227,19 @@ internal class WorldRadioPlaybackCoordinator(
                 stopPlaybackOnly()
                 cancelWatchdogInternal()
                 val committed = stateFlow.updateAndGet { st ->
-                    if (decision.status == WorldRadioPlaybackStatus.OFFLINE_BLOCKED &&
-                        !st.isEffectivelyOffline &&
-                        !st.ambientPlaying
-                    ) {
-                        WorldRadioPlaybackMachine.applyStopAmbient(st).copy(currentStation = station)
+                    if (decision.status == WorldRadioPlaybackStatus.OFFLINE_BLOCKED && !st.isEffectivelyOffline) {
+                        if (st.ambientPlaying) {
+                            st.copy(
+                                currentStation = station,
+                                playbackStatus = WorldRadioPlaybackStatus.AMBIENT_LOCAL,
+                                playbackReason = WorldRadioPlaybackReason.NONE,
+                                icyTitle = "",
+                                retryAttempt = 0,
+                                networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
+                            )
+                        } else {
+                            WorldRadioPlaybackMachine.applyStopAmbient(st).copy(currentStation = station)
+                        }
                     } else {
                         WorldRadioPlaybackMachine.applyPlayRequestDenied(st, station, decision)
                     }
@@ -277,6 +291,10 @@ internal class WorldRadioPlaybackCoordinator(
                 networkMode = WorldRadioNetworkMode.STREAMING_HTTPS,
             )
         }
+        if (committed.isEffectivelyOffline) {
+            retireUnplayedRequestAsOffline()
+            return stateFlow.value
+        }
         val streamGen = WorldRadioPlaybackBus.updateStationContext(
             name = station.name,
             location = listOf(station.city, station.country).filter { it.isNotBlank() }.joinToString(", "),
@@ -295,9 +313,69 @@ internal class WorldRadioPlaybackCoordinator(
         return committed
     }
 
+    /**
+     * Unified Next / Auto-Roam entry point. When offline or Air-Gapped, commits the offline
+     * state atomically and retires any matching unplayed [pendingPlayRequest] (and detaches +
+     * cancels any unfinished [pendingConnection]) outside the CAS lambda so a later reconnect
+     * and late controller future can never start playback from `IDLE`.
+     */
+    fun requestRoamNext(autoTriggered: Boolean = false): WorldRadioUiState {
+        val st = stateFlow.value
+        if (st.isEffectivelyOffline) {
+            val capturedGen = activeStreamGeneration
+            val committed = stateFlow.updateAndGet { cur ->
+                if (!cur.isEffectivelyOffline) {
+                    cur
+                } else if (cur.ambientPlaying) {
+                    cur.copy(
+                        playbackStatus = WorldRadioPlaybackStatus.AMBIENT_LOCAL,
+                        playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
+                        icyTitle = "",
+                        retryAttempt = 0,
+                        networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
+                    )
+                } else {
+                    WorldRadioPlaybackMachine.applyStopAmbient(cur)
+                }
+            }
+            if (committed.isEffectivelyOffline ||
+                committed.playbackStatus == WorldRadioPlaybackStatus.OFFLINE_BLOCKED
+            ) {
+                if (capturedGen > 0L && pendingPlayRequest?.generation == capturedGen) {
+                    retireUnplayedRequestAsOffline()
+                    return stateFlow.value
+                }
+                detachAndCancelPendingConnection()
+                if (committed.playbackStatus != WorldRadioPlaybackStatus.BUFFERING) {
+                    cancelWatchdogInternal()
+                }
+            }
+            onSyncTimers(committed)
+            return committed
+        }
+        val pool = st.filteredStations.ifEmpty { st.allStations }
+        val next = WorldRadioCatalogEngine.pickNextRoamStation(
+            candidates = pool,
+            currentStation = st.currentStation,
+            failedUuids = if (autoTriggered) failedSessionUuids else emptySet(),
+            recentUuids = recentStationUuids.toSet(),
+        )
+        if (next == null) {
+            val committed = stateFlow.updateAndGet {
+                it.copy(
+                    playbackReason = WorldRadioPlaybackReason.NO_MATCHING_STATIONS,
+                )
+            }
+            onSyncTimers(committed)
+            return committed
+        }
+        return requestPlayStation(next, resetRetries = true)
+    }
+
     fun pauseActivePlayback(): WorldRadioUiState {
         cancelWatchdogInternal()
         pendingPlayRequest = null
+        detachAndCancelPendingConnection()
         dispatchedStartupGeneration = 0L
         dispatchedStartupRetryAttempt = 0
         val mc = cachedController
@@ -355,6 +433,7 @@ internal class WorldRadioPlaybackCoordinator(
     fun stopPlaybackOnly() {
         cancelWatchdogInternal()
         pendingPlayRequest = null
+        detachAndCancelPendingConnection()
         clearPauseTracking()
         activeStreamGeneration = WorldRadioPlaybackBus.clearActiveStreamMetadata()
         cachedController?.let { mc ->
@@ -396,10 +475,7 @@ internal class WorldRadioPlaybackCoordinator(
     private fun retireUnplayedRequestAsOffline() {
         cancelWatchdogInternal()
         pendingPlayRequest = null
-        pendingConnection?.let { conn ->
-            pendingConnection = null
-            runCatching { conn.handle.cancel() }
-        }
+        detachAndCancelPendingConnection()
         clearPauseTracking()
         activeStreamGeneration = WorldRadioPlaybackBus.clearActiveStreamMetadata()
         val committed = stateFlow.updateAndGet { st ->
@@ -887,6 +963,7 @@ internal class WorldRadioPlaybackCoordinator(
                 return
             }
             cancelWatchdogInternal()
+            detachAndCancelPendingConnection()
             val committed = if (!currentState.ambientPlaying &&
                 currentState.playbackStatus == WorldRadioPlaybackStatus.BUFFERING
             ) {
@@ -907,6 +984,11 @@ internal class WorldRadioPlaybackCoordinator(
                 currentState
             }
             onSyncTimers(committed)
+            return
+        }
+
+        if (currentState.airGappedMode && pendingPlayRequest != null) {
+            retireUnplayedRequestAsOffline()
             return
         }
 
@@ -931,10 +1013,7 @@ internal class WorldRadioPlaybackCoordinator(
         released = true
         cancelWatchdogInternal()
         stopPlaybackOnly()
-        pendingConnection?.let { conn ->
-            runCatching { conn.handle.cancel() }
-        }
-        pendingConnection = null
+        detachAndCancelPendingConnection()
         cachedController?.let { mc ->
             runCatching { mc.release() }
         }
@@ -976,6 +1055,7 @@ internal class WorldRadioPlaybackCoordinator(
             if (existing.isConnected && !(latestResetGen > 0L && cachedControllerGeneration <= latestResetGen)) {
                 cachedControllerGeneration = cachedControllerGeneration.coerceAtLeast(streamGeneration)
                 pendingPlayRequest = null
+                detachAndCancelPendingConnection()
                 dispatchedStartupGeneration = streamGeneration
                 dispatchedStartupRetryAttempt = retryAttempt
                 existing.playStation(station, streamGeneration)
@@ -1288,42 +1368,7 @@ class WorldRadioController(
     }
 
     fun roamNext(autoTriggered: Boolean = false) {
-        val st = _state.value
-        if (st.isEffectivelyOffline) {
-            val committed = _state.updateAndGet {
-                if (!it.isEffectivelyOffline) {
-                    it
-                } else if (it.ambientPlaying) {
-                    it.copy(
-                        playbackStatus = WorldRadioPlaybackStatus.AMBIENT_LOCAL,
-                        playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
-                        icyTitle = "",
-                        retryAttempt = 0,
-                        networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
-                    )
-                } else {
-                    WorldRadioPlaybackMachine.applyStopAmbient(it)
-                }
-            }
-            syncTimersLoop(committed)
-            return
-        }
-        val pool = st.filteredStations.ifEmpty { st.allStations }
-        val next = WorldRadioCatalogEngine.pickNextRoamStation(
-            candidates = pool,
-            currentStation = st.currentStation,
-            failedUuids = if (autoTriggered) failedSessionUuids else emptySet(),
-            recentUuids = recentStationUuids.toSet(),
-        )
-        if (next == null) {
-            _state.update {
-                it.copy(
-                    playbackReason = WorldRadioPlaybackReason.NO_MATCHING_STATIONS,
-                )
-            }
-            return
-        }
-        playStation(next, resetRetries = true)
+        coordinator.requestRoamNext(autoTriggered = autoTriggered)
     }
 
     /** Tunes the nearest visible station to the globe's central magnetic reticle. */
