@@ -6135,6 +6135,118 @@ class WorldRadioTransportSecurityTest {
         }
     }
 
+    @Test
+    fun `staleOnlineSampleSupersededByOfflineCallbackStopsPreviousPlayerAndBlocksNewStation`() {
+        // [R17 P2] Play A on connected cached controller -> select B -> sampler returns true ->
+        // background applyNetworkOnlineState(false) completes BEFORE sampleConnectivityForPlay commits ->
+        // MUST preserve isOnline=false, commit B as OFFLINE_BLOCKED, stop A once, keep history=[A],
+        // inactive bus, and 0 watchdog alarm!
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3")
+        val stationB = testStation("st-b", "Station B", "https://origin.radio.test/b.mp3")
+
+        val h = CoordinatorTestHarness(listOf(stationA, stationB))
+        h.coordinator.requestPlayStation(stationA)
+        val genA = h.coordinator.activeStreamGeneration
+        val ctrlA = FakeMediaControllerHandle()
+        h.connections.single().completeSuccess(ctrlA)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_READY,
+            isPlaying = true,
+            playWhenReady = true,
+            expectedGeneration = genA,
+        )
+        h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PLAYING, h.state.value.playbackStatus)
+        assertEquals(0, ctrlA.stoppedCount)
+
+        // Sampler reads true, then offline callback completes BEFORE sampleConnectivityForPlay commits!
+        h.onAfterSampleConnectivity = {
+            h.networkOnline = false
+            h.coordinator.applyNetworkOnlineState(false)
+        }
+        h.coordinator.requestPlayStation(stationB, resetRetries = true)
+
+        assertFalse("Stale true sample must NEVER overwrite newer offline callback", h.state.value.isOnline)
+        assertEquals(stationB, h.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, h.state.value.playbackStatus)
+        assertEquals(WorldRadioPlaybackReason.OFFLINE_AIRGAPPED, h.state.value.playbackReason)
+        assertEquals(WorldRadioNetworkMode.OFFLINE_BLOCKED, h.state.value.networkMode)
+        assertEquals(listOf("st-a"), ctrlA.playedCalls.map { it.first.stationUuid })
+        assertEquals(1, ctrlA.stoppedCount)
+        assertFalse("Bus stream must be inactive", WorldRadioPlaybackBus.state.value.streamActive)
+        assertFalse("No watchdog alarm may remain armed", h.watchdogActive)
+        assertFalse(h.timersActive)
+    }
+
+    @Test
+    fun `staleOfflineSampleSupersededByOnlineCallbackPreservesOnlineIdleState`() {
+        // [R17 P2] Reverse direction: start offline -> select B -> sampler returns false ->
+        // background applyNetworkOnlineState(true) completes BEFORE sampleConnectivityForPlay commits ->
+        // MUST preserve isOnline=true, commit B as IDLE/NONE (NEVER stuck OFFLINE_BLOCKED!), 0 plays of B!
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3")
+        val stationB = testStation("st-b", "Station B", "https://origin.radio.test/b.mp3")
+
+        val h = CoordinatorTestHarness(listOf(stationA, stationB))
+        h.networkOnline = false
+        h.coordinator.onNetworkOnlineChanged(false)
+        assertFalse(h.state.value.isOnline)
+
+        // Sampler reads false, then online callback completes BEFORE sampleConnectivityForPlay commits!
+        h.onAfterSampleConnectivity = {
+            h.networkOnline = true
+            h.coordinator.applyNetworkOnlineState(true)
+        }
+        h.coordinator.requestPlayStation(stationB, resetRetries = true)
+
+        assertTrue("Stale false sample must NEVER overwrite newer online callback", h.state.value.isOnline)
+        assertEquals(stationB, h.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+        assertEquals(WorldRadioPlaybackReason.NONE, h.state.value.playbackReason)
+        assertEquals(WorldRadioNetworkMode.IDLE, h.state.value.networkMode)
+        assertTrue("Superseded stale sample must not start B", h.connections.isEmpty())
+        assertFalse(h.watchdogActive)
+        assertFalse(h.timersActive)
+    }
+
+    @Test
+    fun `idleStationSelectionAndFilterChangesAfterStopDoNotIssueExtraStops`() {
+        // [R17 P3] Start A -> select B without autoplay -> IDLE, stopCount==1, bus inactive ->
+        // select C without autoplay -> filter selecting D -> stopCount MUST remain strictly 1
+        // and bus streamGeneration MUST NOT advance!
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3").copy(lat = 10.0, lon = 10.0, countryCode = "DE")
+        val stationB = testStation("st-b", "Station B", "https://origin.radio.test/b.mp3").copy(lat = 20.0, lon = 20.0, countryCode = "FR")
+        val stationC = testStation("st-c", "Station C", "https://origin.radio.test/c.mp3").copy(lat = 30.0, lon = 30.0, countryCode = "GB")
+        val stationD = testStation("st-d", "Station D", "https://origin.radio.test/d.mp3").copy(lat = 40.0, lon = 40.0, countryCode = "JP")
+
+        val h = CoordinatorTestHarness(listOf(stationA, stationB, stationC, stationD))
+        h.coordinator.requestPlayStation(stationA)
+        val ctrlA = FakeMediaControllerHandle()
+        h.connections.single().completeSuccess(ctrlA)
+        assertEquals(0, ctrlA.stoppedCount)
+
+        // Select B without autoplay -> stops A once, sets IDLE, bus inactive.
+        h.coordinator.selectStationWithoutAutoPlay(stationB)
+        assertEquals(stationB, h.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+        assertEquals(1, ctrlA.stoppedCount)
+        assertFalse(WorldRadioPlaybackBus.state.value.streamActive)
+        val genAfterStop = WorldRadioPlaybackBus.state.value.streamGeneration
+
+        // Select C without autoplay (via dial/globe coordinates) -> ZERO extra stops, bus gen unchanged!
+        h.coordinator.tuneNearestToCoordinates(latDeg = 30.0, lonDeg = 30.0, autoPlay = false)
+        assertEquals(stationC, h.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+        assertEquals("Idle selection C must not issue extra stopAndClear", 1, ctrlA.stoppedCount)
+        assertEquals("Idle selection C must not advance bus generation", genAfterStop, WorldRadioPlaybackBus.state.value.streamGeneration)
+
+        // Apply filter selecting D -> ZERO extra stops, bus gen unchanged!
+        h.coordinator.applyFilteredStations(filtered = listOf(stationD), selectFirstIfMissing = true)
+        assertEquals(stationD, h.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+        assertEquals("Idle filter change to D must not issue extra stopAndClear", 1, ctrlA.stoppedCount)
+        assertEquals("Idle filter change to D must not advance bus generation", genAfterStop, WorldRadioPlaybackBus.state.value.streamGeneration)
+    }
+
     private fun testStation(uuid: String, name: String, url: String): WorldRadioStation =
         WorldRadioStation(
             stationUuid = uuid,
@@ -6269,6 +6381,7 @@ class WorldRadioTransportSecurityTest {
         var timersActive: Boolean = false
         var networkOnline: Boolean = true
         var connectivitySamplesCount: Int = 0
+        var onAfterSampleConnectivity: (() -> Unit)? = null
 
         val coordinator: WorldRadioPlaybackCoordinator = WorldRadioPlaybackCoordinator(
             stateFlow = state,
@@ -6293,7 +6406,13 @@ class WorldRadioTransportSecurityTest {
             },
             sampleOnlineConnectivity = {
                 connectivitySamplesCount++
-                networkOnline
+                val sampled = networkOnline
+                val hook = onAfterSampleConnectivity
+                if (hook != null) {
+                    onAfterSampleConnectivity = null
+                    hook()
+                }
+                sampled
             },
         )
     }

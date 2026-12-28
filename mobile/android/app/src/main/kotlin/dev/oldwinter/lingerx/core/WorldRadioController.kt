@@ -97,6 +97,15 @@ internal class WorldRadioPlaybackCoordinator(
         val retryAttempt: Int,
     )
 
+    internal data class ConnectivitySampleResult(
+        val online: Boolean,
+        val superseded: Boolean,
+    )
+
+    private val connectivityLock = Any()
+    private var connectivityRevision: Long = 0L
+    private var latestPublishedOnline: Boolean = stateFlow.value.isOnline
+
     private var nextConnectionId: Long = 1L
     private var pendingConnection: PendingConnection? = null
     private var cachedController: WorldRadioMediaControllerHandle? = null
@@ -185,24 +194,43 @@ internal class WorldRadioPlaybackCoordinator(
     }
 
     /**
-     * Pure play-time connectivity sample: queries current network online state and updates ONLY
-     * `isOnline` (plus clearing stale bus ICY title if offline) WITHOUT reconciling the outgoing
-     * station's bus snapshot, so outgoing errors or `STATE_IDLE` cannot corrupt the incoming play's
-     * `retryAttempt` or trigger duplicate auto-skips.
+     * Pure play-time connectivity sample: queries current network online state strictly outside
+     * [connectivityLock], then commits ONLY if no newer [applyNetworkOnlineState] callback advanced
+     * [connectivityRevision] in the meantime (preventing stale samples from clobbering newer
+     * callbacks in either direction).
      */
-    fun sampleConnectivityForPlay(): Boolean {
-        val online = sampleOnlineConnectivity()
-        if (!online) {
-            stateFlow.update { st ->
-                if (!st.isOnline) st else st.copy(isOnline = false)
-            }
-            WorldRadioPlaybackBus.clearIcyTitle()
-        } else if (!stateFlow.value.isOnline) {
-            stateFlow.update { st ->
-                if (st.isOnline) st else st.copy(isOnline = true)
+    internal fun sampleConnectivityForPlay(): ConnectivitySampleResult {
+        val revBefore = synchronized(connectivityLock) { connectivityRevision }
+        val sampledOnline = sampleOnlineConnectivity()
+        var wentOffline = false
+        val result = synchronized(connectivityLock) {
+            if (connectivityRevision != revBefore) {
+                ConnectivitySampleResult(
+                    online = latestPublishedOnline,
+                    superseded = true,
+                )
+            } else {
+                connectivityRevision += 1L
+                latestPublishedOnline = sampledOnline
+                if (stateFlow.value.isOnline != sampledOnline) {
+                    stateFlow.updateAndGet { cur ->
+                        wentOffline = cur.isOnline && !sampledOnline
+                        if (cur.isOnline == sampledOnline) cur else cur.copy(isOnline = sampledOnline)
+                    }
+                }
+                ConnectivitySampleResult(
+                    online = sampledOnline,
+                    superseded = false,
+                )
             }
         }
-        return online
+        if (wentOffline) {
+            offlineTransitionEpoch.incrementAndGet()
+        }
+        if (!result.superseded && !result.online) {
+            WorldRadioPlaybackBus.clearIcyTitle()
+        }
+        return result
     }
 
     /**
@@ -218,12 +246,15 @@ internal class WorldRadioPlaybackCoordinator(
         if (resetRetries) {
             failedSessionUuids.clear()
         }
-        val online = sampleConnectivityForPlay()
+        val sample = sampleConnectivityForPlay()
         val current = stateFlow.value
         WorldRadioPlaybackBus.setAirGapped(current.airGappedMode)
+        if (!sample.online || sample.superseded) {
+            return denyStationPlayOffline(station)
+        }
         val decision = WorldRadioPlaybackMachine.evaluatePlayRequest(
             station = station,
-            isOnline = online,
+            isOnline = sample.online,
             airGappedMode = current.airGappedMode,
         )
         return when (decision) {
@@ -299,14 +330,20 @@ internal class WorldRadioPlaybackCoordinator(
         }
     }
 
-    private fun hasActiveOrPendingHttpsStream(state: WorldRadioUiState): Boolean =
-        pendingPlayRequest != null ||
+    private fun hasActiveOrPendingHttpsStream(state: WorldRadioUiState): Boolean {
+        val busSnap = WorldRadioPlaybackBus.state.value
+        val hasActiveBusStream = activeStreamGeneration > 0L &&
+            busSnap.streamActive &&
+            busSnap.streamGeneration == activeStreamGeneration
+        return pendingPlayRequest != null ||
             pendingConnection != null ||
-            activeStreamGeneration > 0L ||
+            dispatchedStartupGeneration > 0L ||
+            hasActiveBusStream ||
             (!state.ambientPlaying &&
                 (state.playbackStatus == WorldRadioPlaybackStatus.BUFFERING ||
                     state.playbackStatus == WorldRadioPlaybackStatus.PLAYING ||
                     state.playbackStatus == WorldRadioPlaybackStatus.PAUSED))
+    }
 
     private fun resolveFilteredSelection(
         cur: WorldRadioUiState,
@@ -1091,12 +1128,16 @@ internal class WorldRadioPlaybackCoordinator(
      */
     fun applyNetworkOnlineState(online: Boolean): WorldRadioUiState {
         var wentOffline = false
-        val committed = stateFlow.updateAndGet { st ->
-            wentOffline = st.isOnline && !online
-            WorldRadioPlaybackMachine.applyNetworkOnlineChange(
-                state = st,
-                online = online,
-            )
+        val committed = synchronized(connectivityLock) {
+            connectivityRevision += 1L
+            latestPublishedOnline = online
+            stateFlow.updateAndGet { st ->
+                wentOffline = st.isOnline && !online
+                WorldRadioPlaybackMachine.applyNetworkOnlineChange(
+                    state = st,
+                    online = online,
+                )
+            }
         }
         if (wentOffline) {
             offlineTransitionEpoch.incrementAndGet()
