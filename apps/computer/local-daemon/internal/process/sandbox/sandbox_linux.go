@@ -180,7 +180,7 @@ func ApplyCurrentProcess(policy Policy) error {
 			}
 		}
 		for _, devPath := range []string{"/dev/null", "/dev/tty", "/dev/ptmx", "/dev/pts"} {
-			_ = addLandlockPathRule(fd, devPath, writeDir, writeFile)
+			_ = addLandlockPathRule(fd, resolvePathPreserveMissing(devPath), writeDir, writeFile)
 		}
 	} else {
 		// Standard mode: preserve normal host execution (including PTYs, temp,
@@ -386,35 +386,121 @@ func canonicalList(paths []string) []string {
 	return out
 }
 
+type dirIdentity struct {
+	dev uint64
+	ino uint64
+}
+
 // addAllowedTree adds Landlock rules for root while skipping any excluded path
 // and expanding intermediate directories that contain excluded descendants.
 func addAllowedTree(rulesetFD int, root string, excluded []string, dirAccess, fileAccess uint64) error {
+	return walkAllowedTree(root, excluded, func(path string) error {
+		return addLandlockPathRule(rulesetFD, path, dirAccess, fileAccess)
+	})
+}
+
+// walkAllowedTree resolves root once and walks non-symlink descendants,
+// expanding only directories that are strict ancestors of an excluded path.
+// Skipping symlinks prevents symlink-loop recursion (such as /usr/bin/X11 -> .)
+// and prevents symlinks inside an expanded directory from granting access to
+// excluded paths or escaping a bounded root.
+func walkAllowedTree(root string, excluded []string, addRule func(path string) error) error {
 	cleanRoot := resolvePathPreserveMissing(root)
+	visitedPaths := make(map[string]struct{})
+	visitedDirs := make(map[dirIdentity]struct{})
+	return walkAllowedTreeRecursive(cleanRoot, excluded, visitedPaths, visitedDirs, addRule)
+}
+
+func walkAllowedTreeRecursive(
+	cur string,
+	excluded []string,
+	visitedPaths map[string]struct{},
+	visitedDirs map[dirIdentity]struct{},
+	addRule func(path string) error,
+) error {
 	for _, ex := range excluded {
-		if isPathWithin(cleanRoot, ex) {
+		if isPathWithin(cur, ex) {
 			return nil
 		}
 	}
-	hasExcludedChild := false
+	var subExcluded []string
 	for _, ex := range excluded {
-		if isStrictAncestor(cleanRoot, ex) {
-			hasExcludedChild = true
-			break
+		if isStrictAncestor(cur, ex) {
+			subExcluded = append(subExcluded, ex)
 		}
 	}
-	if !hasExcludedChild {
-		return addLandlockPathRule(rulesetFD, cleanRoot, dirAccess, fileAccess)
+	if len(subExcluded) == 0 {
+		return addRule(cur)
 	}
-	entries, err := os.ReadDir(cleanRoot)
+	if _, seen := visitedPaths[cur]; seen {
+		return nil
+	}
+
+	dirFD, err := unix.Open(cur, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, unix.ENOENT) ||
+			errors.Is(err, unix.ENOTDIR) ||
+			errors.Is(err, unix.ELOOP) ||
+			errors.Is(err, unix.EACCES) ||
+			errors.Is(err, unix.EPERM) {
 			return nil
 		}
 		return err
 	}
+	var st unix.Stat_t
+	if err := unix.Fstat(dirFD, &st); err != nil {
+		_ = unix.Close(dirFD)
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			return nil
+		}
+		return err
+	}
+	var dirKey dirIdentity
+	if st.Ino != 0 {
+		dirKey = dirIdentity{dev: st.Dev, ino: st.Ino}
+		if _, seen := visitedDirs[dirKey]; seen {
+			_ = unix.Close(dirFD)
+			return nil
+		}
+	}
+
+	dirFile := os.NewFile(uintptr(dirFD), cur)
+	entries, readErr := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) ||
+			errors.Is(readErr, os.ErrPermission) ||
+			errors.Is(readErr, unix.EACCES) ||
+			errors.Is(readErr, unix.EPERM) {
+			return nil
+		}
+		return readErr
+	}
+	slices.SortFunc(entries, func(a, b os.DirEntry) int {
+		return strings.Compare(a.Name(), b.Name())
+	})
+
+	visitedPaths[cur] = struct{}{}
+	defer delete(visitedPaths, cur)
+	if st.Ino != 0 {
+		visitedDirs[dirKey] = struct{}{}
+		defer delete(visitedDirs, dirKey)
+	}
+
 	for _, entry := range entries {
-		child := filepath.Join(cleanRoot, entry.Name())
-		if err := addAllowedTree(rulesetFD, child, excluded, dirAccess, fileAccess); err != nil {
+		// Go's ReadDir resolves DT_UNKNOWN via lstatat before returning, and
+		// both directory expansion and addLandlockPathRule enforce O_NOFOLLOW
+		// so symlink entries are never traversed or granted rules even under
+		// concurrent replacement.
+		if entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		name := entry.Name()
+		if name == "" || name == "." || name == ".." || strings.ContainsRune(name, filepath.Separator) {
+			continue
+		}
+		child := filepath.Join(cur, name)
+		if err := walkAllowedTreeRecursive(child, subExcluded, visitedPaths, visitedDirs, addRule); err != nil {
 			return err
 		}
 	}
@@ -422,18 +508,27 @@ func addAllowedTree(rulesetFD int, root string, excluded []string, dirAccess, fi
 }
 
 func addLandlockPathRule(rulesetFD int, path string, dirAccess, fileAccess uint64) error {
-	pathFD, err := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+	// O_PATH|O_NOFOLLOW opens a trailing symlink without following it so Fstat
+	// can drop symlinks atomically and prevent TOCTOU symlink escapes.
+	pathFD, err := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.EACCES) {
+		if errors.Is(err, unix.ENOENT) ||
+			errors.Is(err, unix.ENOTDIR) ||
+			errors.Is(err, unix.ELOOP) ||
+			errors.Is(err, unix.EACCES) ||
+			errors.Is(err, unix.EPERM) {
 			return nil
 		}
 		return fmt.Errorf("open landlock rule path %q: %w", path, err)
 	}
-	defer func() { _ = unix.Close(pathFD) }()
-
 	var st unix.Stat_t
 	if err := unix.Fstat(pathFD, &st); err != nil {
+		_ = unix.Close(pathFD)
 		return fmt.Errorf("fstat landlock rule path %q: %w", path, err)
+	}
+	if (st.Mode & unix.S_IFMT) == unix.S_IFLNK {
+		_ = unix.Close(pathFD)
+		return nil
 	}
 	allowed := fileAccess
 	if (st.Mode & unix.S_IFMT) == unix.S_IFDIR {
@@ -452,6 +547,7 @@ func addLandlockPathRule(rulesetFD int, path string, dirAccess, fileAccess uint6
 		0,
 		0,
 	)
+	_ = unix.Close(pathFD)
 	if errno != 0 {
 		return fmt.Errorf("landlock_add_rule(%q): %w", path, errno)
 	}
@@ -459,11 +555,20 @@ func addLandlockPathRule(rulesetFD int, path string, dirAccess, fileAccess uint6
 }
 
 func isPathWithin(path, parent string) bool {
-	rel, err := filepath.Rel(parent, path)
-	if err != nil {
+	cleanPath := filepath.Clean(path)
+	cleanParent := filepath.Clean(parent)
+	if filepath.IsAbs(cleanPath) != filepath.IsAbs(cleanParent) {
 		return false
 	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+	if cleanParent == "/" {
+		return strings.HasPrefix(cleanPath, "/")
+	}
+	if cleanPath == cleanParent {
+		return true
+	}
+	return len(cleanPath) > len(cleanParent) &&
+		cleanPath[len(cleanParent)] == os.PathSeparator &&
+		strings.HasPrefix(cleanPath, cleanParent)
 }
 
 func isStrictAncestor(ancestor, descendant string) bool {
