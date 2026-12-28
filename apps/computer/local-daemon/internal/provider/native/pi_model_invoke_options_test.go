@@ -2,9 +2,11 @@ package native
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -164,29 +166,43 @@ func TestApplyLocalOMLXRequestOptionsWiringAndCloudGuard(t *testing.T) {
 		t.Fatalf("invalid overrides were not sanitized cleanly to SamplingDefaults: %+v (defaults=%+v)", sanitized, sanitized.SamplingDefaults)
 	}
 
-	// 3b. Local model whose model-ID starts with "localmodels-byok-" stays local.
-	localByokPrefix := ApplyLocalOMLXRequestOptions(
-		PiRequestOptions{},
+	// 3b. Local models whose model-ID starts with "localmodels-byok-" (including
+	// nested slash namespaces) stay local.
+	for _, localSelector := range []string{
 		"localmodels-lib-omlx-qwen36/localmodels-byok-Qwen3.6",
-		"omlx",
-		"none",
-	)
-	if !IsLocalOMLXModel("localmodels-lib-omlx-qwen36/localmodels-byok-Qwen3.6", "omlx") ||
-		!localByokPrefix.LocalModel ||
-		localByokPrefix.SamplingDefaults == nil ||
-		localByokPrefix.SamplingDefaults.TopK == nil || *localByokPrefix.SamplingDefaults.TopK != 20 {
-		t.Fatalf("local model with localmodels-byok- name prefix was misclassified: %+v", localByokPrefix)
+		"localmodels-lib-omlx-qwen36/localmodels-byok-lab/Qwen3.6-35B-A3B",
+	} {
+		localByokPrefix := ApplyLocalOMLXRequestOptions(
+			PiRequestOptions{},
+			localSelector,
+			"omlx",
+			"none",
+		)
+		if !IsLocalOMLXModel(localSelector, "omlx") ||
+			!localByokPrefix.LocalModel ||
+			localByokPrefix.SamplingDefaults == nil ||
+			localByokPrefix.SamplingDefaults.TopK == nil || *localByokPrefix.SamplingDefaults.TopK != 20 {
+			t.Fatalf("local model %q was misclassified: %+v", localSelector, localByokPrefix)
+		}
 	}
 
-	// 4. Cloud, BYOK, and external gateway models NEVER receive local oMLX samplers.
+	// 4. Empty/default, cloud, BYOK, and external gateway models NEVER receive
+	// local oMLX samplers or generic family SamplingDefaults even when an oMLX
+	// engine hint is supplied.
 	explicitTopK := 20
 	explicitMinP := 0.05
 	explicitPresence := 0.5
 	explicitRep := 1.05
+	defaultTemp := 0.7
+	defaultTopP := 0.9
 	for _, cloudModel := range []string{
+		"",
+		"default",
+		"pi-default",
 		"localmodels-byok/gpt-4o",
 		"localmodels-byok/claude-3-5-sonnet-20241022",
 		"localmodels-library/localmodels-byok",
+		"localmodels-library/localmodels-byok-lab/Qwen3.6-35B-A3B",
 		"localmodels/localmodels-byok",
 		"openai/gpt-4o",
 		"anthropic/claude-sonnet-4-6",
@@ -201,6 +217,11 @@ func TestApplyLocalOMLXRequestOptionsWiringAndCloudGuard(t *testing.T) {
 				MinP:              &explicitMinP,
 				PresencePenalty:   &explicitPresence,
 				RepetitionPenalty: &explicitRep,
+				SamplingDefaults: &PiSamplingDefaults{
+					Temperature: &defaultTemp,
+					TopP:        &defaultTopP,
+					TopK:        &explicitTopK,
+				},
 			},
 			cloudModel,
 			"omlx",
@@ -210,7 +231,7 @@ func TestApplyLocalOMLXRequestOptionsWiringAndCloudGuard(t *testing.T) {
 			got.TopK != nil || got.MinP != nil ||
 			got.PresencePenalty != nil || got.RepetitionPenalty != nil ||
 			got.SamplingDefaults != nil {
-			t.Fatalf("cloud/BYOK model %q leaked local samplers: %+v", cloudModel, got)
+			t.Fatalf("non-local or empty model %q leaked local samplers: %+v", cloudModel, got)
 		}
 	}
 }
@@ -264,5 +285,57 @@ func TestPiModelSessionSignatureRoundTripPrecisionAndSanitization(t *testing.T) 
 	cWarm.Warmup = true
 	if piModelSessionSignature(rt, cWarm) != piModelSessionSignature(rt, c1) {
 		t.Fatal("Warmup must not change piModelSessionSignature")
+	}
+}
+
+func TestPiNativeSchemaValidationRejectsMalformedSchemasBeforeMarshal(t *testing.T) {
+	t.Parallel()
+
+	rt := PiModelRuntime{
+		Root:        t.TempDir(),
+		Dir:         t.TempDir(),
+		Executable:  "/nonexistent/pi",
+		Version:     "1.5.2",
+		Model:       "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine: "omlx",
+	}
+
+	for _, raw := range []string{
+		`{"type":`,
+		`not-json`,
+		`[]`,
+		`"object"`,
+		`null`,
+		`true`,
+	} {
+		schema := json.RawMessage(raw)
+		if _, err := WritePiRequestOptionsExtension(t.TempDir(), PiRequestOptions{Schema: schema}); !errors.Is(err, ErrPiInvalidOutputSchema) || strings.Contains(err.Error(), "MarshalJSON") {
+			t.Fatalf("WritePiRequestOptionsExtension(%s) err = %v, want ErrPiInvalidOutputSchema without MarshalJSON", raw, err)
+		}
+
+		q := PiModelCall{
+			Session:            "malformed-schema",
+			Effort:             "none",
+			PiNativeJSONSchema: true,
+			OutputSchema:       schema,
+		}
+		sigFor := func(p, temp float64) string {
+			c := q
+			c.TopP = &p
+			c.Temperature = &temp
+			return piModelSessionSignature(rt, c)
+		}
+		if sigFor(0.81231, 0) == sigFor(0.81232, 0) ||
+			sigFor(1.00001, 0) == sigFor(0.99999, 0) ||
+			sigFor(0.81231, math.Copysign(0, -1)) != sigFor(0.81231, 0) {
+			t.Fatalf("signature precision failed for malformed schema %s", raw)
+		}
+
+		var sessions PiModelSessions
+		defer sessions.Close()
+		_, err := sessions.Run(t.Context(), rt, q)
+		if !errors.Is(err, ErrPiInvalidOutputSchema) || strings.Contains(err.Error(), "MarshalJSON") {
+			t.Fatalf("PiModelSessions.Run(%s) err = %v, want ErrPiInvalidOutputSchema without MarshalJSON", raw, err)
+		}
 	}
 }

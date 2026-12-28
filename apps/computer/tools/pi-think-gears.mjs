@@ -244,10 +244,18 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     let state = evictedNonInjectedByModel.get(key);
     if (!state && create) {
       state = {
-        warmup: 0,
-        nonWarmup: 0,
+        anonWarmup: 0,
+        anonNonWarmup: 0,
+        identifiedWarmup: 0,
+        identifiedNonWarmup: 0,
         speculativeWarmupOk: 0,
-        minSeq: Number.POSITIVE_INFINITY,
+        speculativeNonWarmupOk: 0,
+        settledNonWarmupOk: 0,
+        minAnonWarmupSeq: Number.POSITIVE_INFINITY,
+        minAnonNonWarmupSeq: Number.POSITIVE_INFINITY,
+        minIdentifiedWarmupSeq: Number.POSITIVE_INFINITY,
+        minIdentifiedNonWarmupSeq: Number.POSITIVE_INFINITY,
+        minSpecWarmupSeq: Number.POSITIVE_INFINITY,
       };
       evictedNonInjectedByModel.set(key, state);
     }
@@ -257,17 +265,38 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   const cleanupEvictedState = (modelKey) => {
     const key = evictedKeyFor(modelKey);
     const state = evictedNonInjectedByModel.get(key);
+    if (!state) {
+      return;
+    }
+    if (state.anonWarmup === 0) {
+      state.minAnonWarmupSeq = Number.POSITIVE_INFINITY;
+    }
+    if (state.anonNonWarmup === 0) {
+      state.minAnonNonWarmupSeq = Number.POSITIVE_INFINITY;
+    }
+    if (state.identifiedWarmup === 0) {
+      state.minIdentifiedWarmupSeq = Number.POSITIVE_INFINITY;
+    }
+    if (state.identifiedNonWarmup === 0) {
+      state.minIdentifiedNonWarmupSeq = Number.POSITIVE_INFINITY;
+    }
+    if (state.speculativeWarmupOk === 0) {
+      state.minSpecWarmupSeq = Number.POSITIVE_INFINITY;
+    }
     if (
-      state &&
-      state.warmup === 0 &&
-      state.nonWarmup === 0 &&
-      state.speculativeWarmupOk === 0
+      state.anonWarmup === 0 &&
+      state.anonNonWarmup === 0 &&
+      state.identifiedWarmup === 0 &&
+      state.identifiedNonWarmup === 0 &&
+      state.speculativeWarmupOk === 0 &&
+      state.speculativeNonWarmupOk === 0 &&
+      state.settledNonWarmupOk === 0
     ) {
       evictedNonInjectedByModel.delete(key);
     }
   };
 
-  const pickEvictedState = (modelKey, field) => {
+  const pickEvictedState = (modelKey, field, seqField = "") => {
     if (modelKey) {
       const exact = getEvictedState(modelKey, false);
       return exact && exact[field] > 0 ? { key: modelKey, state: exact } : null;
@@ -276,13 +305,111 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     let oldestState = null;
     for (const [key, state] of evictedNonInjectedByModel.entries()) {
       if (state[field] > 0) {
-        if (!oldestState || state.minSeq < oldestState.minSeq) {
+        const seq = seqField ? state[seqField] : 0;
+        const oldestSeq =
+          oldestState && seqField ? oldestState[seqField] : Infinity;
+        if (!oldestState || seq < oldestSeq) {
           oldestKey = key;
           oldestState = state;
         }
       }
     }
     return oldestState ? { key: oldestKey, state: oldestState } : null;
+  };
+
+  const pickOldestEvictedPair = (
+    modelKey,
+    fieldA,
+    seqFieldA,
+    fieldB,
+    seqFieldB,
+  ) => {
+    const candA = pickEvictedState(modelKey, fieldA, seqFieldA);
+    const candB = pickEvictedState(modelKey, fieldB, seqFieldB);
+    if (!candA && !candB) {
+      return null;
+    }
+    if (candA && !candB) {
+      return {
+        target: candA,
+        field: fieldA,
+        seqField: seqFieldA,
+        isWarmup: true,
+      };
+    }
+    if (!candA && candB) {
+      return {
+        target: candB,
+        field: fieldB,
+        seqField: seqFieldB,
+        isWarmup: false,
+      };
+    }
+    if (candA.state[seqFieldA] <= candB.state[seqFieldB]) {
+      return {
+        target: candA,
+        field: fieldA,
+        seqField: seqFieldA,
+        isWarmup: true,
+      };
+    }
+    return {
+      target: candB,
+      field: fieldB,
+      seqField: seqFieldB,
+      isWarmup: false,
+    };
+  };
+
+  const hasEvictedIdentified = (modelKey) =>
+    Boolean(
+      pickOldestEvictedPair(
+        modelKey,
+        "identifiedWarmup",
+        "minIdentifiedWarmupSeq",
+        "identifiedNonWarmup",
+        "minIdentifiedNonWarmupSeq",
+      ),
+    );
+
+  const consumeEvictedIdentified = (modelKey) => {
+    const picked = pickOldestEvictedPair(
+      modelKey,
+      "identifiedWarmup",
+      "minIdentifiedWarmupSeq",
+      "identifiedNonWarmup",
+      "minIdentifiedNonWarmupSeq",
+    );
+    if (!picked) {
+      return false;
+    }
+    picked.target.state[picked.field] -= 1;
+    cleanupEvictedState(picked.target.key);
+    return true;
+  };
+
+  const isModelBlocked = (modelKey) => {
+    if (!modelKey) {
+      return false;
+    }
+    if (unsupportedModels.has(modelKey)) {
+      return true;
+    }
+    if (
+      activeAssistantEntry &&
+      activeAssistantEntry.injected &&
+      activeAssistantEntry.modelKey === modelKey &&
+      activeAssistantEntry.responseState === "tentative_rejected"
+    ) {
+      return true;
+    }
+    const modelQueue = pendingByModel.get(modelKey);
+    return Boolean(
+      modelQueue?.some(
+        (entry) =>
+          entry.injected && entry.responseState === "tentative_rejected",
+      ),
+    );
   };
 
   const removePendingEntry = (entry) => {
@@ -308,14 +435,15 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   };
 
   const evictOldestFrom = (queue) => {
-    // Prefer evicting an entry that has already received an HTTP response, then
-    // a non-injected entry (such as a warmup), so live injected requests keep
+    // Prefer evicting an already-settled entry that cannot affect future
+    // attribution, then a non-injected entry, so live injected requests keep
     // their exact attribution slot whenever possible.
     const candidate =
       queue.find(
         (item) =>
           item.responseState !== "pending" &&
-          !(item.isWarmup && item.okMayBeMain),
+          item.responseState !== "tentative_rejected" &&
+          !item.okMayBeInjected,
       ) ??
       queue.find((item) => !item.injected) ??
       queue[0];
@@ -323,26 +451,61 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
       return;
     }
     removePendingEntry(candidate);
+    if (
+      candidate.injected &&
+      candidate.responseState === "tentative_rejected" &&
+      candidate.modelKey
+    ) {
+      unsupportedModels.add(candidate.modelKey);
+      return;
+    }
     if (!candidate.injected && candidate.responseState === "pending") {
       const state = getEvictedState(candidate.modelKey, true);
-      if (candidate.isWarmup) {
-        state.warmup += 1;
+      if (candidate.requestId !== "") {
+        if (candidate.isWarmup) {
+          state.identifiedWarmup += 1;
+          if (candidate.seq < state.minIdentifiedWarmupSeq) {
+            state.minIdentifiedWarmupSeq = candidate.seq;
+          }
+        } else {
+          state.identifiedNonWarmup += 1;
+          if (candidate.seq < state.minIdentifiedNonWarmupSeq) {
+            state.minIdentifiedNonWarmupSeq = candidate.seq;
+          }
+        }
+      } else if (candidate.isWarmup) {
+        state.anonWarmup += 1;
+        if (candidate.seq < state.minAnonWarmupSeq) {
+          state.minAnonWarmupSeq = candidate.seq;
+        }
       } else {
-        state.nonWarmup += 1;
-      }
-      if (candidate.seq < state.minSeq) {
-        state.minSeq = candidate.seq;
+        state.anonNonWarmup += 1;
+        if (candidate.seq < state.minAnonNonWarmupSeq) {
+          state.minAnonNonWarmupSeq = candidate.seq;
+        }
       }
     } else if (
-      candidate.isWarmup &&
+      !candidate.injected &&
       candidate.responseState === "ok" &&
-      candidate.okMayBeMain
+      candidate.okMayBeInjected
     ) {
       const state = getEvictedState(candidate.modelKey, true);
-      state.speculativeWarmupOk += 1;
-      if (candidate.seq < state.minSeq) {
-        state.minSeq = candidate.seq;
+      if (candidate.isWarmup) {
+        state.speculativeWarmupOk += 1;
+        if (candidate.seq < state.minSpecWarmupSeq) {
+          state.minSpecWarmupSeq = candidate.seq;
+        }
+      } else {
+        state.speculativeNonWarmupOk += 1;
+        state.settledNonWarmupOk += 1;
       }
+    } else if (
+      !candidate.injected &&
+      !candidate.isWarmup &&
+      candidate.responseState === "ok"
+    ) {
+      const state = getEvictedState(candidate.modelKey, true);
+      state.settledNonWarmupOk += 1;
     }
   };
 
@@ -365,37 +528,64 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   };
 
   const clearPending = ({ preserveWarmups = false } = {}) => {
+    if (
+      activeAssistantEntry?.injected &&
+      activeAssistantEntry.responseState === "tentative_rejected" &&
+      activeAssistantEntry.modelKey
+    ) {
+      unsupportedModels.add(activeAssistantEntry.modelKey);
+    }
     activeAssistantEntry = null;
     if (!preserveWarmups) {
+      for (const entry of pendingQueue) {
+        if (
+          entry.injected &&
+          entry.responseState === "tentative_rejected" &&
+          entry.modelKey
+        ) {
+          unsupportedModels.add(entry.modelKey);
+        }
+      }
       pendingQueue.length = 0;
       pendingByModel.clear();
       evictedNonInjectedByModel.clear();
       return;
     }
     for (const entry of [...pendingQueue]) {
+      if (
+        entry.injected &&
+        entry.responseState === "tentative_rejected" &&
+        entry.modelKey
+      ) {
+        unsupportedModels.add(entry.modelKey);
+      }
       if (!entry.isWarmup || entry.responseState !== "pending") {
         removePendingEntry(entry);
       }
     }
     for (const [key, state] of [...evictedNonInjectedByModel.entries()]) {
-      state.nonWarmup = 0;
+      state.anonNonWarmup = 0;
+      state.identifiedNonWarmup = 0;
       state.speculativeWarmupOk = 0;
-      if (state.warmup === 0) {
-        evictedNonInjectedByModel.delete(key);
-      }
+      state.speculativeNonWarmupOk = 0;
+      state.settledNonWarmupOk = 0;
+      cleanupEvictedState(key);
     }
   };
 
-  const findExactPending = (event) => {
+  const findExactPending = (event, modelKey) => {
     const reqId =
       typeof event?.requestId === "string" ? event.requestId.trim() : "";
     if (reqId) {
       const exact = pendingQueue.find((entry) => entry.requestId === reqId);
       if (exact) {
-        return { matched: true, entry: exact };
+        return { matched: true, entry: exact, hasRequestId: true };
       }
-      if (pendingQueue.some((entry) => entry.requestId !== "")) {
-        return { matched: true, entry: null };
+      if (
+        hasEvictedIdentified(modelKey) ||
+        pendingQueue.some((entry) => entry.requestId !== "")
+      ) {
+        return { matched: true, entry: null, hasRequestId: true };
       }
     }
     if (event?.request && typeof event.request === "object") {
@@ -403,7 +593,7 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
         (entry) => entry.requestObj === event.request,
       );
       if (exact) {
-        return { matched: true, entry: exact };
+        return { matched: true, entry: exact, hasRequestId: false };
       }
     }
     if (event?.payload && typeof event.payload === "object") {
@@ -411,63 +601,95 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
         (entry) => entry.payloadObj === event.payload,
       );
       if (exact) {
-        return { matched: true, entry: exact };
+        return { matched: true, entry: exact, hasRequestId: false };
       }
     }
-    return { matched: false, entry: null };
+    return { matched: false, entry: null, hasRequestId: false };
   };
 
-  const countSpeculativeWarmupOk = (source, modelKey) => {
+  const countUnresolvedInjected = (source, modelKey) => {
     let count = 0;
     for (const item of source) {
-      if (item.isWarmup && item.responseState === "ok" && item.okMayBeMain) {
+      if (
+        item.injected &&
+        (item.responseState === "pending" ||
+          item.responseState === "tentative_rejected")
+      ) {
+        count += 1;
+      }
+    }
+    if (
+      activeAssistantEntry?.injected &&
+      (!modelKey || activeAssistantEntry.modelKey === modelKey) &&
+      (activeAssistantEntry.responseState === "pending" ||
+        activeAssistantEntry.responseState === "tentative_rejected")
+    ) {
+      count += 1;
+    }
+    return count;
+  };
+
+  const countSpeculativeOk = (source, modelKey) => {
+    let count = 0;
+    for (const item of source) {
+      if (
+        !item.injected &&
+        item.responseState === "ok" &&
+        item.okMayBeInjected
+      ) {
         count += 1;
       }
     }
     if (modelKey) {
       const evicted = getEvictedState(modelKey, false);
       if (evicted) {
-        count += evicted.speculativeWarmupOk;
+        count += evicted.speculativeWarmupOk + evicted.speculativeNonWarmupOk;
       }
     } else {
       for (const state of evictedNonInjectedByModel.values()) {
-        count += state.speculativeWarmupOk;
+        count += state.speculativeWarmupOk + state.speculativeNonWarmupOk;
       }
     }
     return count;
   };
 
-  const reconcileSpeculativeWarmupOk = (modelKey) => {
+  const reconcileSpeculativeOk = (modelKey) => {
     const source = modelKey
       ? (pendingByModel.get(modelKey) ?? [])
       : pendingQueue;
-    let pendingMains = 0;
-    const specWarmups = [];
-    for (const item of source) {
-      if (!item.isWarmup && item.responseState === "pending") {
-        pendingMains += 1;
-      } else if (
-        item.isWarmup &&
-        item.responseState === "ok" &&
-        item.okMayBeMain
-      ) {
-        specWarmups.push(item);
-      }
-    }
-    let excess = countSpeculativeWarmupOk(source, modelKey) - pendingMains;
+    const unresolvedInjected = countUnresolvedInjected(source, modelKey);
+    const specEntries = source.filter(
+      (item) =>
+        !item.injected && item.responseState === "ok" && item.okMayBeInjected,
+    );
+    let excess = countSpeculativeOk(source, modelKey) - unresolvedInjected;
     while (excess > 0) {
-      const evictedTarget = pickEvictedState(modelKey, "speculativeWarmupOk");
-      if (evictedTarget) {
-        evictedTarget.state.speculativeWarmupOk -= 1;
-        cleanupEvictedState(evictedTarget.key);
+      const evictedWarmup = pickEvictedState(modelKey, "speculativeWarmupOk");
+      if (evictedWarmup) {
+        evictedWarmup.state.speculativeWarmupOk -= 1;
+        cleanupEvictedState(evictedWarmup.key);
         excess -= 1;
         continue;
       }
-      const settled = specWarmups.shift();
+      const evictedNonWarmup = pickEvictedState(
+        modelKey,
+        "speculativeNonWarmupOk",
+      );
+      if (evictedNonWarmup) {
+        evictedNonWarmup.state.speculativeNonWarmupOk -= 1;
+        cleanupEvictedState(evictedNonWarmup.key);
+        excess -= 1;
+        continue;
+      }
+      const settled = specEntries.shift();
       if (!settled) {
         break;
       }
-      removePendingEntry(settled);
+      if (settled.isWarmup) {
+        removePendingEntry(settled);
+      } else {
+        settled.okMayBeInjected = false;
+      }
       excess -= 1;
     }
   };
@@ -478,37 +700,147 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
       : pendingQueue;
     const specWarmup = source.find(
       (item) =>
-        item.isWarmup && item.responseState === "ok" && item.okMayBeMain,
+        !item.injected &&
+        item.isWarmup &&
+        item.responseState === "ok" &&
+        item.okMayBeInjected,
     );
     if (specWarmup) {
       specWarmup.responseState = "pending";
-      specWarmup.okMayBeMain = false;
+      specWarmup.okMayBeInjected = false;
       return true;
     }
     const evictedTarget = pickEvictedState(modelKey, "speculativeWarmupOk");
     if (evictedTarget) {
+      const restoredSeq = evictedTarget.state.minSpecWarmupSeq;
       evictedTarget.state.speculativeWarmupOk -= 1;
-      evictedTarget.state.warmup += 1;
+      evictedTarget.state.anonWarmup += 1;
+      if (restoredSeq < evictedTarget.state.minAnonWarmupSeq) {
+        evictedTarget.state.minAnonWarmupSeq = restoredSeq;
+      }
+      cleanupEvictedState(evictedTarget.key);
       return true;
     }
     return false;
   };
 
+  const hasAmbiguousNonInjected = (source, modelKey) => {
+    if (countSpeculativeOk(source, modelKey) > 0) {
+      return true;
+    }
+    if (
+      source.some((item) => !item.injected && item.responseState === "pending")
+    ) {
+      return true;
+    }
+    return Boolean(
+      pickOldestEvictedPair(
+        modelKey,
+        "anonWarmup",
+        "minAnonWarmupSeq",
+        "anonNonWarmup",
+        "minAnonNonWarmupSeq",
+      ),
+    );
+  };
+
+  const consumeNonInjectedForRefutedRejection = (modelKey) => {
+    const source = modelKey
+      ? (pendingByModel.get(modelKey) ?? [])
+      : pendingQueue;
+    const specWarmup = source.find(
+      (item) =>
+        !item.injected &&
+        item.isWarmup &&
+        item.responseState === "ok" &&
+        item.okMayBeInjected,
+    );
+    if (specWarmup) {
+      removePendingEntry(specWarmup);
+      reconcileSpeculativeOk(modelKey);
+      return;
+    }
+    const evictedSpecWarmup = pickEvictedState(modelKey, "speculativeWarmupOk");
+    if (evictedSpecWarmup) {
+      evictedSpecWarmup.state.speculativeWarmupOk -= 1;
+      cleanupEvictedState(evictedSpecWarmup.key);
+      reconcileSpeculativeOk(modelKey);
+      return;
+    }
+    const pendingWarmup = source.find(
+      (item) =>
+        !item.injected && item.isWarmup && item.responseState === "pending",
+    );
+    if (pendingWarmup) {
+      removePendingEntry(pendingWarmup);
+      reconcileSpeculativeOk(modelKey);
+      return;
+    }
+    const evictedAnonWarmup = pickEvictedState(
+      modelKey,
+      "anonWarmup",
+      "minAnonWarmupSeq",
+    );
+    if (evictedAnonWarmup) {
+      evictedAnonWarmup.state.anonWarmup -= 1;
+      cleanupEvictedState(evictedAnonWarmup.key);
+      reconcileSpeculativeOk(modelKey);
+      return;
+    }
+    const specNonWarmup = source.find(
+      (item) =>
+        !item.injected &&
+        !item.isWarmup &&
+        item.responseState === "ok" &&
+        item.okMayBeInjected,
+    );
+    if (specNonWarmup) {
+      specNonWarmup.okMayBeInjected = false;
+      specNonWarmup.responseState = "rejected";
+      reconcileSpeculativeOk(modelKey);
+      return;
+    }
+    const evictedSpecNonWarmup = pickEvictedState(
+      modelKey,
+      "speculativeNonWarmupOk",
+    );
+    if (evictedSpecNonWarmup) {
+      evictedSpecNonWarmup.state.speculativeNonWarmupOk -= 1;
+      cleanupEvictedState(evictedSpecNonWarmup.key);
+      reconcileSpeculativeOk(modelKey);
+      return;
+    }
+    const pendingNonWarmup = source.find(
+      (item) =>
+        !item.injected && !item.isWarmup && item.responseState === "pending",
+    );
+    if (pendingNonWarmup) {
+      pendingNonWarmup.responseState = "rejected";
+      reconcileSpeculativeOk(modelKey);
+      return;
+    }
+    const evictedAnonNonWarmup = pickEvictedState(
+      modelKey,
+      "anonNonWarmup",
+      "minAnonNonWarmupSeq",
+    );
+    if (evictedAnonNonWarmup) {
+      evictedAnonNonWarmup.state.anonNonWarmup -= 1;
+      cleanupEvictedState(evictedAnonNonWarmup.key);
+    }
+    reconcileSpeculativeOk(modelKey);
+  };
+
   const consumePendingForMessage = (event, ctx, { isError = false } = {}) => {
-    const exact = findExactPending(event);
+    const modelKey = resolveModelKey(ctx?.model, event);
+    const exact = findExactPending(event, modelKey);
     if (exact.matched) {
       if (!exact.entry) {
         return null;
       }
       removePendingEntry(exact.entry);
-      if (isError) {
-        reconcileSpeculativeWarmupOk(exact.entry.modelKey);
-      } else if (exact.entry.responseState === "pending") {
-        restoreSpeculativeWarmupOk(exact.entry.modelKey);
-      }
       return exact.entry;
     }
-    const modelKey = resolveModelKey(ctx?.model, event);
     const source = modelKey ? pendingByModel.get(modelKey) : pendingQueue;
     if (!source || source.length === 0) {
       return null;
@@ -520,22 +852,48 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     let entry;
     if (isError) {
       entry =
-        nonWarmups.find((item) => item.responseState === "pending") ??
+        nonWarmups.find(
+          (item) => item.responseState === "tentative_rejected",
+        ) ??
         nonWarmups.find((item) => item.responseState === "rejected") ??
+        nonWarmups.find((item) => item.responseState === "pending") ??
         nonWarmups[0];
     } else {
-      entry =
-        nonWarmups.find((item) => item.responseState === "ok") ??
-        nonWarmups.find((item) => item.responseState === "pending") ??
-        nonWarmups[0];
+      entry = nonWarmups.find((item) => item.responseState === "ok");
+      if (!entry) {
+        const evictedSettled = pickEvictedState(modelKey, "settledNonWarmupOk");
+        if (evictedSettled) {
+          evictedSettled.state.settledNonWarmupOk -= 1;
+          const wasSpeculative =
+            evictedSettled.state.speculativeNonWarmupOk > 0;
+          if (wasSpeculative) {
+            evictedSettled.state.speculativeNonWarmupOk -= 1;
+          }
+          cleanupEvictedState(evictedSettled.key);
+          return {
+            seq: 0,
+            modelKey:
+              evictedSettled.key === "__global__" ? "" : evictedSettled.key,
+            injected: false,
+            field: "",
+            isWarmup: false,
+            requestId: "",
+            requestObj: null,
+            payloadObj: null,
+            responseState: "ok",
+            okMayBeInjected: wasSpeculative,
+            evicted: true,
+          };
+        }
+        entry =
+          nonWarmups.find((item) => item.responseState === "pending") ??
+          nonWarmups.find(
+            (item) => item.responseState === "tentative_rejected",
+          ) ??
+          nonWarmups[0];
+      }
     }
     removePendingEntry(entry);
-    const scopeKey = modelKey || entry.modelKey;
-    if (isError) {
-      reconcileSpeculativeWarmupOk(scopeKey);
-    } else if (entry.responseState === "pending") {
-      restoreSpeculativeWarmupOk(scopeKey);
-    }
     return entry;
   };
 
@@ -570,10 +928,14 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
 
   pi.on("after_provider_response", (event, ctx) => {
     const rejected = isRejectedBudgetStatus(event?.status);
-    const exact = findExactPending(event);
+    const modelKey = resolveModelKey(ctx?.model, event);
+    const exact = findExactPending(event, modelKey);
     if (exact.matched) {
       const entry = exact.entry;
       if (!entry) {
+        if (exact.hasRequestId) {
+          consumeEvictedIdentified(modelKey);
+        }
         return undefined;
       }
       if (rejected) {
@@ -584,112 +946,134 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
           removePendingEntry(entry);
         } else {
           entry.responseState = "rejected";
-          reconcileSpeculativeWarmupOk(entry.modelKey);
         }
+        reconcileSpeculativeOk(entry.modelKey);
       } else if (entry.isWarmup) {
         removePendingEntry(entry);
       } else {
         entry.responseState = "ok";
+        if (entry.injected) {
+          reconcileSpeculativeOk(entry.modelKey);
+        }
       }
       return undefined;
     }
 
-    const modelKey = resolveModelKey(ctx?.model, event);
     const source = modelKey
       ? (pendingByModel.get(modelKey) ?? [])
       : pendingQueue;
 
     if (rejected) {
-      const evictedWarmup = pickEvictedState(modelKey, "warmup");
-      const evictedNonWarmup = pickEvictedState(modelKey, "nonWarmup");
       const firstPending = source.find(
         (item) => item.responseState === "pending",
       );
       const firstPendingSeq = firstPending
         ? firstPending.seq
         : Number.POSITIVE_INFINITY;
-      let chosenEvicted = null;
-      let chosenField = "";
-      if (evictedWarmup && evictedWarmup.state.minSeq < firstPendingSeq) {
-        chosenEvicted = evictedWarmup;
-        chosenField = "warmup";
-      }
+      const oldestEvicted = pickOldestEvictedPair(
+        modelKey,
+        "anonWarmup",
+        "minAnonWarmupSeq",
+        "anonNonWarmup",
+        "minAnonNonWarmupSeq",
+      );
       if (
-        evictedNonWarmup &&
-        evictedNonWarmup.state.minSeq < firstPendingSeq &&
-        (!chosenEvicted ||
-          evictedNonWarmup.state.minSeq < chosenEvicted.state.minSeq)
+        oldestEvicted &&
+        oldestEvicted.target.state[oldestEvicted.seqField] < firstPendingSeq
       ) {
-        chosenEvicted = evictedNonWarmup;
-        chosenField = "nonWarmup";
-      }
-      if (chosenEvicted) {
-        chosenEvicted.state[chosenField] -= 1;
-        cleanupEvictedState(chosenEvicted.key);
+        oldestEvicted.target.state[oldestEvicted.field] -= 1;
+        cleanupEvictedState(oldestEvicted.target.key);
         return undefined;
       }
       if (!firstPending) {
+        if (oldestEvicted) {
+          oldestEvicted.target.state[oldestEvicted.field] -= 1;
+          cleanupEvictedState(oldestEvicted.target.key);
+        }
         return undefined;
       }
-      if (firstPending.injected && firstPending.modelKey) {
+      if (!firstPending.injected) {
+        if (firstPending.isWarmup) {
+          removePendingEntry(firstPending);
+        } else {
+          firstPending.responseState = "rejected";
+        }
+        return undefined;
+      }
+      const scopeKey = modelKey || firstPending.modelKey;
+      if (hasAmbiguousNonInjected(source, scopeKey)) {
+        // Hold the rejection tentatively until either a successful assistant
+        // message proves this injected call succeeded or the turn/run ends.
+        firstPending.responseState = "tentative_rejected";
+        return undefined;
+      }
+      if (firstPending.modelKey) {
         unsupportedModels.add(firstPending.modelKey);
       }
-      if (firstPending.isWarmup) {
-        removePendingEntry(firstPending);
-      } else {
-        firstPending.responseState = "rejected";
-        reconcileSpeculativeWarmupOk(modelKey || firstPending.modelKey);
-      }
+      firstPending.responseState = "rejected";
+      reconcileSpeculativeOk(scopeKey);
       return undefined;
     }
 
-    // Non-rejected response (e.g. HTTP 200): settle warmups without discarding
-    // in-flight injected requests, and retain non-warmup entries in "ok" state
-    // until message_start/message_end claims them so 200 + message_start never
-    // double-consumes a second pending request.
-    let pendingMains = 0;
-    for (const item of source) {
-      if (!item.isWarmup && item.responseState === "pending") {
-        pendingMains += 1;
-      }
-    }
-    const speculativeCount = countSpeculativeWarmupOk(source, modelKey);
+    // Non-rejected anonymous response (e.g. HTTP 200): settle any pending
+    // non-injected request uniformly before touching injected requests so an
+    // overlapping warmup, thinking-disabled, explicit-budget, or structured
+    // request never masks an injected request's later HTTP 422.
+    const unresolvedInjected = countUnresolvedInjected(source, modelKey);
+    const speculativeCount = countSpeculativeOk(source, modelKey);
+    const canBeSpeculative = unresolvedInjected > speculativeCount;
 
-    const evictedWarmup = pickEvictedState(modelKey, "warmup");
-    if (evictedWarmup) {
-      evictedWarmup.state.warmup -= 1;
-      if (pendingMains > speculativeCount) {
-        evictedWarmup.state.speculativeWarmupOk += 1;
-      }
-      cleanupEvictedState(evictedWarmup.key);
-      return undefined;
-    }
-
-    const pendingWarmup = source.find(
-      (item) => item.isWarmup && item.responseState === "pending",
+    const oldestEvicted = pickOldestEvictedPair(
+      modelKey,
+      "anonWarmup",
+      "minAnonWarmupSeq",
+      "anonNonWarmup",
+      "minAnonNonWarmupSeq",
     );
-    if (pendingWarmup) {
-      if (pendingMains > speculativeCount) {
-        pendingWarmup.responseState = "ok";
-        pendingWarmup.okMayBeMain = true;
+    if (oldestEvicted) {
+      const evictedSeq = oldestEvicted.target.state[oldestEvicted.seqField];
+      oldestEvicted.target.state[oldestEvicted.field] -= 1;
+      if (!oldestEvicted.isWarmup) {
+        oldestEvicted.target.state.settledNonWarmupOk += 1;
+      }
+      if (canBeSpeculative) {
+        if (oldestEvicted.isWarmup) {
+          oldestEvicted.target.state.speculativeWarmupOk += 1;
+          if (evictedSeq < oldestEvicted.target.state.minSpecWarmupSeq) {
+            oldestEvicted.target.state.minSpecWarmupSeq = evictedSeq;
+          }
+        } else {
+          oldestEvicted.target.state.speculativeNonWarmupOk += 1;
+        }
+      }
+      cleanupEvictedState(oldestEvicted.target.key);
+      return undefined;
+    }
+
+    const pendingNonInjected = source.find(
+      (item) => !item.injected && item.responseState === "pending",
+    );
+    if (pendingNonInjected) {
+      if (pendingNonInjected.isWarmup) {
+        if (canBeSpeculative) {
+          pendingNonInjected.responseState = "ok";
+          pendingNonInjected.okMayBeInjected = true;
+        } else {
+          removePendingEntry(pendingNonInjected);
+        }
       } else {
-        removePendingEntry(pendingWarmup);
+        pendingNonInjected.responseState = "ok";
+        pendingNonInjected.okMayBeInjected = canBeSpeculative;
       }
       return undefined;
     }
 
-    const evictedNonWarmup = pickEvictedState(modelKey, "nonWarmup");
-    if (evictedNonWarmup) {
-      evictedNonWarmup.state.nonWarmup -= 1;
-      cleanupEvictedState(evictedNonWarmup.key);
-      return undefined;
-    }
-
-    const pendingMain = source.find(
-      (item) => !item.isWarmup && item.responseState === "pending",
+    const pendingInjected = source.find(
+      (item) => item.injected && item.responseState === "pending",
     );
-    if (pendingMain) {
-      pendingMain.responseState = "ok";
+    if (pendingInjected) {
+      pendingInjected.responseState = "ok";
+      reconcileSpeculativeOk(modelKey || pendingInjected.modelKey);
     }
     return undefined;
   });
@@ -698,25 +1082,78 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     if (event?.message?.role === "assistant") {
       assistantStreaming = false;
       const isError = event.message.stopReason === "error";
-      const entry =
+      let entry =
         activeAssistantEntry ??
         consumePendingForMessage(event, ctx, { isError });
       activeAssistantEntry = null;
-      if (
-        entry?.injected &&
-        entry.modelKey &&
+      const hasRejectedStatus =
         isError &&
         typeof event.message.errorMessage === "string" &&
-        typeof deps.extractStructuredFieldsFromText === "function"
+        typeof deps.extractStructuredFieldsFromText === "function" &&
+        (() => {
+          const parsedState = { statusCode: undefined, tokens: new Set() };
+          deps.extractStructuredFieldsFromText(
+            event.message.errorMessage,
+            parsedState,
+          );
+          return isRejectedBudgetStatus(parsedState.statusCode);
+        })();
+
+      if (
+        hasRejectedStatus &&
+        entry &&
+        !entry.injected &&
+        entry.okMayBeInjected
       ) {
-        const parsedState = { statusCode: undefined, tokens: new Set() };
-        deps.extractStructuredFieldsFromText(
-          event.message.errorMessage,
-          parsedState,
+        const modelKey = resolveModelKey(ctx?.model, event) || entry.modelKey;
+        const source = modelKey ? pendingByModel.get(modelKey) : pendingQueue;
+        const pendingInjected = source?.find(
+          (item) =>
+            item.injected &&
+            (item.responseState === "pending" ||
+              item.responseState === "tentative_rejected"),
         );
-        if (isRejectedBudgetStatus(parsedState.statusCode)) {
+        if (pendingInjected) {
+          if (entry.evicted) {
+            const state = getEvictedState(entry.modelKey, true);
+            state.settledNonWarmupOk += 1;
+            if (entry.okMayBeInjected) {
+              state.speculativeNonWarmupOk += 1;
+            }
+          } else {
+            enqueuePending(entry);
+          }
+          removePendingEntry(pendingInjected);
+          entry = pendingInjected;
+        }
+      }
+
+      if (!entry) {
+        return undefined;
+      }
+      const scopeKey = resolveModelKey(ctx?.model, event) || entry.modelKey;
+      if (isError) {
+        if (
+          entry.injected &&
+          entry.modelKey &&
+          (hasRejectedStatus ||
+            entry.responseState === "rejected" ||
+            entry.responseState === "tentative_rejected")
+        ) {
           unsupportedModels.add(entry.modelKey);
         }
+        reconcileSpeculativeOk(scopeKey);
+      } else if (entry.injected) {
+        if (entry.responseState === "tentative_rejected") {
+          consumeNonInjectedForRefutedRejection(scopeKey);
+        } else if (entry.responseState === "pending") {
+          restoreSpeculativeWarmupOk(scopeKey);
+          reconcileSpeculativeOk(scopeKey);
+        } else {
+          reconcileSpeculativeOk(scopeKey);
+        }
+      } else {
+        reconcileSpeculativeOk(scopeKey);
       }
     }
     return undefined;
@@ -761,7 +1198,7 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
         requestObj,
         payloadObj,
         responseState: "pending",
-        okMayBeMain: false,
+        okMayBeInjected: false,
       });
     };
 
@@ -775,7 +1212,7 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
       return undefined;
     }
     const hint = budgetFor(model);
-    if (!hint || unsupportedModels.has(hint.model)) {
+    if (!hint || isModelBlocked(hint.model)) {
       recordDecision(false, hint?.model || ctxModelKey);
       return undefined;
     }

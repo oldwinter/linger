@@ -137,11 +137,29 @@ func WritePiStructuredOutputExtension(scratchDir string, schema json.RawMessage,
 	})
 }
 
+// ErrPiInvalidOutputSchema reports that a caller supplied a non-empty native
+// JSON output schema that is not a valid JSON object.
+var ErrPiInvalidOutputSchema = errors.New("Pi native output schema is invalid JSON")
+
+func validatePiNativeOutputSchema(raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if !json.Valid(trimmed) || trimmed[0] != '{' {
+		return ErrPiInvalidOutputSchema
+	}
+	return nil
+}
+
 // WritePiRequestOptionsExtension writes outbound request options (optional JSON
 // schema, sampling temperature, max_tokens, reasoning budget, and explicit
 // enable_thinking=false disable) and the embedded before_provider_request
 // extension into scratchDir.
 func WritePiRequestOptionsExtension(scratchDir string, opts PiRequestOptions) (string, error) {
+	if err := validatePiNativeOutputSchema(opts.Schema); err != nil {
+		return "", err
+	}
 	if err := privatefs.EnsureDir(scratchDir); err != nil {
 		return "", err
 	}

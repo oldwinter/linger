@@ -90,6 +90,9 @@ func invokePiModel(
 	if reqOpts.NeedsExtension() {
 		extensionFile, err = native.WritePiRequestOptionsExtension(scratch, reqOpts)
 		if err != nil {
+			if errors.Is(err, native.ErrPiInvalidOutputSchema) {
+				return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Pi native output schema is invalid"}
+			}
 			return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Could not prepare Pi request options extension"}
 		}
 		if isOMLX {
@@ -155,6 +158,9 @@ func piUncodedBadRequest(raw string) bool {
 // structured outcomes without forwarding raw Pi messages that may contain
 // provider URLs or credentials.
 func classifyPiModelInvokeFailure(err error, answer native.Outcome) ModelInvokeResult {
+	if errors.Is(err, native.ErrPiInvalidOutputSchema) {
+		return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Pi native output schema is invalid"}
+	}
 	if errors.Is(err, native.ErrPiUnsupportedEffort) {
 		return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Pi background reasoning effort is unsupported"}
 	}

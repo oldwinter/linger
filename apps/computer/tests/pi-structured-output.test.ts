@@ -695,3 +695,108 @@ it("preserves saved Pi sampling overrides below explicit call options, keeps loc
   }) as Record<string, unknown>;
   expect(routedNested).toEqual({ thinking_budget_tokens: 32 });
 });
+
+it("keeps slash-containing local model IDs local and blocks sampling_defaults on cloud and BYOK targets", async () => {
+  // 1. A slash inside a local model ID under a local provider must not be
+  // re-parsed as a BYOK provider selector.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({
+      local_model: true,
+      sampling_defaults: {
+        temperature: 0.7,
+        top_p: 0.8,
+        top_k: 20,
+        min_p: 0,
+        presence_penalty: 0.5,
+        repetition_penalty: 1,
+      },
+    }),
+  );
+  const nestedLocalEmit = await loadHooks(40);
+  for (const modelId of [
+    "localmodels-byok-lab/Qwen3.6-35B-A3B",
+    "localmodels-byok/Qwen3.6-35B-A3B",
+  ]) {
+    const out = nestedLocalEmit(
+      "before_provider_request",
+      { payload: { model: modelId } },
+      {
+        model: {
+          provider: "localmodels-lib-omlx-qwen36",
+          id: modelId,
+          api: "openai-completions",
+          baseUrl: "http://127.0.0.1:8000/v1",
+        },
+      },
+    ) as Record<string, unknown>;
+    expect(out, modelId).toMatchObject({
+      model: modelId,
+      temperature: 0.7,
+      top_p: 0.8,
+      top_k: 20,
+      min_p: 0,
+      presence_penalty: 0.5,
+      repetition_penalty: 1,
+    });
+  }
+
+  // 2. Even with local_model:true or local_model:false, sampling_defaults must
+  // never apply temperature, top_p, or local-only samplers to cloud or BYOK
+  // targets (including loopback-proxied BYOK/OpenAI or Anthropic models).
+  for (const [sessionId, localFlag] of [
+    [41, false],
+    [42, true],
+    [43, undefined],
+  ] as const) {
+    writeFileSync(
+      path.join(directory, "structured.json"),
+      JSON.stringify({
+        ...(localFlag === undefined ? {} : { local_model: localFlag }),
+        sampling_defaults: {
+          temperature: 0.7,
+          top_p: 0.9,
+          top_k: 40,
+          min_p: 0.05,
+          presence_penalty: 0.5,
+          repetition_penalty: 1.05,
+        },
+      }),
+    );
+    const emit = await loadHooks(sessionId);
+    for (const target of [
+      {
+        provider: "localmodels-byok",
+        id: "gpt-4o",
+        api: "openai-completions",
+        baseUrl: "http://127.0.0.1:8000/v1",
+      },
+      {
+        provider: "localmodels-library",
+        id: "localmodels-byok-lab/Qwen3.6-35B-A3B",
+        api: "openai-completions",
+        baseUrl: "http://127.0.0.1:8000/v1",
+      },
+      {
+        provider: "openai",
+        id: "gpt-4o",
+        api: "openai-completions",
+        baseUrl: "http://127.0.0.1:8000/v1",
+      },
+      {
+        provider: "anthropic",
+        id: "claude-3-5-sonnet",
+        api: "anthropic-messages",
+      },
+    ]) {
+      const out = emit(
+        "before_provider_request",
+        { payload: { model: target.id } },
+        { model: target },
+      ) as Record<string, unknown>;
+      expect(out, JSON.stringify({ localFlag, target })).toEqual({
+        model: target.id,
+      });
+    }
+  }
+});

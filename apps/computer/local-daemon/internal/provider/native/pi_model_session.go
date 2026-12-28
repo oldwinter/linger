@@ -311,6 +311,11 @@ func startPiModelSession(
 	if runtime.Model != "" && runtime.Model != piDefaultModel && !IsManagedPiModel(runtime.Model) {
 		return nil, ErrPiModelAuthenticationRequired
 	}
+	if call.PiNativeJSONSchema {
+		if err := validatePiNativeOutputSchema(call.OutputSchema); err != nil {
+			return nil, err
+		}
+	}
 	opTemp, err := localworkspace.PreparePrivateTemp(runtime.Root, "linger-pi-session-")
 	if err != nil {
 		return nil, err

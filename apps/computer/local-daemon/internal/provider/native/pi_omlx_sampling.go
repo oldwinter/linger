@@ -744,20 +744,20 @@ func ResolveOMLXProfile(modelID, explicitFamily string, contextWindow uint64) OM
 }
 
 // IsLocalOMLXModel reports whether model and localEngine target a direct local
-// oMLX/MLX model, strictly rejecting BYOK, external gateways, and cloud model
-// selectors.
+// oMLX/MLX model, strictly rejecting empty/default selectors, BYOK, external
+// gateways, and cloud model selectors.
 func IsLocalOMLXModel(model, localEngine string) bool {
 	trimmed := strings.TrimSpace(model)
-	if trimmed != "" {
-		if IsByokPiModel(trimmed) || IsExternalGatewayPiModel(trimmed) {
-			return false
-		}
-		if IsOMLXPiModel(trimmed) {
-			return true
-		}
-		return IsOMLXLocalEngine(localEngine) && IsLocalPiCompactionModel(trimmed)
+	if trimmed == "" || isPiDefaultModelAlias(trimmed) {
+		return false
 	}
-	return IsOMLXLocalEngine(localEngine)
+	if IsByokPiModel(trimmed) || IsExternalGatewayPiModel(trimmed) {
+		return false
+	}
+	if IsOMLXPiModel(trimmed) {
+		return true
+	}
+	return IsOMLXLocalEngine(localEngine) && IsLocalPiCompactionModel(trimmed)
 }
 
 func canonicalOptionalFloat64(v *float64, valid func(float64) bool) *float64 {
@@ -825,15 +825,7 @@ func ApplyLocalOMLXRequestOptions(opts PiRequestOptions, model, localEngine, eff
 			opts.MinP = nil
 			opts.PresencePenalty = nil
 			opts.RepetitionPenalty = nil
-			if opts.SamplingDefaults != nil {
-				opts.SamplingDefaults.TopK = nil
-				opts.SamplingDefaults.MinP = nil
-				opts.SamplingDefaults.PresencePenalty = nil
-				opts.SamplingDefaults.RepetitionPenalty = nil
-				if !opts.SamplingDefaults.hasAny() {
-					opts.SamplingDefaults = nil
-				}
-			}
+			opts.SamplingDefaults = nil
 		}
 		return opts
 	}

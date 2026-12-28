@@ -1,6 +1,15 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { expect, it } from "vitest";
 
 type Handler = (...args: unknown[]) => unknown;
@@ -1297,6 +1306,352 @@ it("handles Pi wire thinking controls, json_object, and per-request FIFO attribu
     expect(nextTurn.reasoning_budget).toBe(THINKING_GEAR_REACTION_TOKENS);
   }
 });
+
+it("attributes overlapping non-injected 200s, anonymous 422 orderings, and identified eviction counts cleanly in real Pi and hook traces", async () => {
+  const { THINKING_GEAR_REACTION_TOKENS, registerThinkingBudgetGears } =
+    await loadPiMcp();
+
+  // 1. Real Pi OpenAI completions loopback: an overlapping non-injected
+  // request (warmup, thinking-disabled with or without message events) that
+  // returns HTTP 200 first must never mask an injected request's HTTP 422.
+  const piPkgDir = realpathSync(
+    path.resolve(
+      import.meta.dirname,
+      "../node_modules/@earendil-works/pi-coding-agent",
+    ),
+  );
+  const piAiUrl = pathToFileURL(
+    path.resolve(piPkgDir, "../pi-ai/dist/api/openai-completions.js"),
+  ).href;
+  const { stream } = (await import(piAiUrl)) as {
+    stream: (
+      model: Record<string, unknown>,
+      context: Record<string, unknown>,
+      options: Record<string, unknown>,
+    ) => { result: () => Promise<Record<string, unknown>> };
+  };
+
+  for (const mode of ["none", "warm", "disabled", "disabled+message"]) {
+    const handlers: Record<string, Handler> = {};
+    let resolveSeen!: () => void;
+    const seen = new Promise<void>((resolve) => {
+      resolveSeen = resolve;
+    });
+    let resolveRelease!: () => void;
+    const release = new Promise<void>((resolve) => {
+      resolveRelease = resolve;
+    });
+    const server = createServer((req, res) => {
+      void (async () => {
+        let raw = "";
+        for await (const chunk of req) {
+          raw += String(chunk);
+        }
+        const body = JSON.parse(raw) as Record<string, unknown>;
+        if (body.reasoning_budget === THINKING_GEAR_REACTION_TOKENS) {
+          resolveSeen();
+          await release;
+          res.writeHead(422, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: { message: "invalid option", status: 422 },
+            }),
+          );
+        } else {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(
+            'data: {"id":"ok","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          );
+        }
+      })();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    try {
+      const addr = server.address() as AddressInfo;
+      const model = {
+        provider: "localmodels-lib-omlx-qwen36",
+        id: "Qwen3.6",
+        api: "openai-completions",
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        reasoning: true,
+        thinkingLevelMap: { off: "none" },
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 65536,
+        maxTokens: 8192,
+      };
+      expect(
+        registerThinkingBudgetGears(
+          {
+            on(name: string, fn: Handler) {
+              handlers[name] = fn;
+            },
+          },
+          {
+            enabled: true,
+            budget: {
+              field: "reasoning_budget",
+              model: `${model.provider}/${model.id}`,
+            },
+          },
+        ),
+      ).toBe(true);
+      const clean = () =>
+        handlers.tool_result?.({
+          toolName: "mcp__computer__ui_exec",
+          content: [{ type: "text", text: "ok" }],
+        });
+      const runCall = (
+        maxTokens: number,
+        reasoningEffort: string | undefined,
+      ) =>
+        stream(
+          model,
+          {
+            messages: [{ role: "user", content: "ok", timestamp: Date.now() }],
+          },
+          {
+            apiKey: "fixture",
+            maxTokens,
+            reasoningEffort,
+            maxRetries: 0,
+            onPayload: (payload: unknown) =>
+              handlers.before_provider_request?.({ payload }, { model }),
+            onResponse: (response: unknown) => {
+              handlers.after_provider_response?.(response, { model });
+            },
+          },
+        ).result();
+
+      clean();
+      const injectedCall = runCall(4096, "high");
+      await Promise.race([
+        seen,
+        injectedCall.then(() => {
+          throw new Error(`expected injected request for mode ${mode}`);
+        }),
+      ]);
+      if (mode !== "none") {
+        const otherMsg = await runCall(mode === "warm" ? 1 : 4096, undefined);
+        expect(otherMsg.stopReason).toBe("stop");
+        if (mode === "disabled+message") {
+          handlers.message_start?.({ message: otherMsg }, { model });
+          handlers.message_end?.({ message: otherMsg }, { model });
+        }
+      }
+      resolveRelease();
+      const rejectedMsg = await injectedCall;
+      expect(rejectedMsg.stopReason).toBe("error");
+      handlers.message_start?.({ message: rejectedMsg }, { model });
+      handlers.message_end?.({ message: rejectedMsg }, { model });
+      handlers.agent_end?.({});
+      handlers.agent_start?.({});
+      clean();
+      const nextPayload = handlers.before_provider_request?.(
+        { payload: { max_tokens: 4096 } },
+        { model },
+      ) as Record<string, unknown> | undefined;
+      expect(nextPayload?.reasoning_budget, mode).toBeUndefined();
+    } finally {
+      resolveRelease();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  // 2. Anonymous response-ordering matrix across warmups, thinking-disabled
+  // calls, structured-output calls, explicit budgets, and overflow evictions.
+  const model = {
+    provider: "localmodels-lib-omlx-qwen36",
+    id: "Qwen3.6",
+    reasoning: true,
+    api: "openai-completions",
+    baseUrl: "http://127.0.0.1:8000/v1",
+  };
+  const runTrace = (seq: string) => {
+    const handlers: Record<string, Handler> = {};
+    expect(
+      registerThinkingBudgetGears(
+        {
+          on(name: string, fn: Handler) {
+            handlers[name] = fn;
+          },
+        },
+        {
+          enabled: true,
+          budget: {
+            field: "reasoning_budget",
+            model: `${model.provider}/${model.id}`,
+          },
+        },
+      ),
+    ).toBe(true);
+    const request = (payload: Record<string, unknown>) =>
+      (
+        handlers.before_provider_request?.({ payload }, { model }) as
+          | Record<string, unknown>
+          | undefined
+      )?.reasoning_budget;
+    const clean = () =>
+      handlers.tool_result?.({
+        toolName: "mcp__computer__ui_exec",
+        content: [{ type: "text", text: "ok" }],
+      });
+    const injected: Array<unknown> = [];
+    for (const op of seq) {
+      const msg = (error: boolean) => ({
+        message: {
+          role: "assistant",
+          stopReason: error ? "error" : "stop",
+          ...(error ? { errorMessage: JSON.stringify({ status: 422 }) } : {}),
+        },
+      });
+      if (op === "T") clean();
+      if (op === "I") injected.push(request({ max_tokens: 4096 }));
+      if (op === "W") request({ max_tokens: 1 });
+      if (op === "S") {
+        request({ max_tokens: 4096, reasoning_effort: "none" });
+      }
+      if (op === "J") {
+        request({
+          max_tokens: 4096,
+          response_format: { type: "json_object" },
+        });
+      }
+      if (op === "B") {
+        request({ max_tokens: 4096, reasoning_budget: 256 });
+      }
+      if (op === "O" || op === "R") {
+        handlers.after_provider_response?.(
+          { status: op === "O" ? 200 : 422, headers: {} },
+          { model },
+        );
+      }
+      if (op === "M" || op === "E") {
+        handlers.message_start?.(msg(op === "E"), { model });
+        handlers.message_end?.(msg(op === "E"), { model });
+      }
+    }
+    handlers.agent_end?.({});
+    handlers.agent_start?.({});
+    clean();
+    return {
+      injected,
+      next: request({ max_tokens: 4096 }) ?? null,
+    };
+  };
+
+  for (const seq of [
+    "TIE",
+    "TIWOE",
+    "TIIOME",
+    "TISOE",
+    "TISOME",
+    "TIJOE",
+    "TIJOME",
+    "TIBOE",
+    "TIBOME",
+    "TSIOE",
+    "TSIOME",
+    "T" + "S".repeat(18) + "I" + "O".repeat(18) + "M".repeat(18) + "E",
+    "TIWOR",
+    "TIWRO",
+  ]) {
+    expect(runTrace(seq).next, seq).toBeNull();
+  }
+
+  for (const seq of [
+    "WTIOMR",
+    "WTIORM",
+    "WTIR",
+    "TIWORM",
+    "T" + "W".repeat(18) + "I" + "O".repeat(17) + "ROM",
+    "WTI" + "W".repeat(17) + "O".repeat(17) + "ROM",
+    "WTI" + "W".repeat(32) + "O".repeat(32) + "ROM",
+    "TSIREM",
+  ]) {
+    expect(runTrace(seq).next, seq).toBe(THINKING_GEAR_REACTION_TOKENS);
+  }
+
+  // 3. Evicted identified non-injected requests must decrement cleanly across
+  // forward, reverse, and mixed non-warmup arrivals without swallowing a later
+  // anonymous HTTP 422 on an injected call.
+  for (const order of ["fifo", "reverse"] as const) {
+    for (const kind of ["warmup", "disabled"] as const) {
+      for (const count of [16, 17, 32, 128]) {
+        const handlers: Record<string, Handler> = {};
+        expect(
+          registerThinkingBudgetGears(
+            {
+              on(name: string, fn: Handler) {
+                handlers[name] = fn;
+              },
+            },
+            {
+              enabled: true,
+              budget: {
+                field: "reasoning_budget",
+                model: `${model.provider}/${model.id}`,
+              },
+            },
+          ),
+        ).toBe(true);
+        const nonInjectedPayload =
+          kind === "warmup"
+            ? { max_tokens: 1 }
+            : { max_tokens: 4096, reasoning_effort: "none" };
+        for (let i = 0; i < count; i += 1) {
+          handlers.before_provider_request?.(
+            { requestId: String(i), payload: nonInjectedPayload },
+            { model },
+          );
+        }
+        for (let i = 0; i < count; i += 1) {
+          const id = order === "fifo" ? i : count - 1 - i;
+          handlers.after_provider_response?.(
+            { requestId: String(id), status: 200, headers: {} },
+            { model },
+          );
+        }
+        const clean = () =>
+          handlers.tool_result?.({
+            toolName: "mcp__computer__ui_exec",
+            content: [{ type: "text", text: "ok" }],
+          });
+        clean();
+        const initial = (
+          handlers.before_provider_request?.(
+            { payload: { max_tokens: 4096 } },
+            { model },
+          ) as Record<string, unknown> | undefined
+        )?.reasoning_budget;
+        expect(initial, `${order}/${kind}/${count}`).toBe(
+          THINKING_GEAR_REACTION_TOKENS,
+        );
+        let swallowed = 0;
+        for (let i = 0; i < count + 1; i += 1) {
+          handlers.after_provider_response?.(
+            { status: 422, headers: {} },
+            { model },
+          );
+          clean();
+          const next = (
+            handlers.before_provider_request?.(
+              { payload: { max_tokens: 4096 } },
+              { model },
+            ) as Record<string, unknown> | undefined
+          )?.reasoning_budget;
+          if (next !== THINKING_GEAR_REACTION_TOKENS) {
+            break;
+          }
+          swallowed += 1;
+        }
+        expect(swallowed, `${order}/${kind}/${count}`).toBe(0);
+      }
+    }
+  }
+}, 30_000);
 
 it("skips keepOne masking in real Pi when post-edit fallback would trigger premature threshold auto-compaction", async () => {
   const { registerUiObservationMasking } = await loadPiMcp();

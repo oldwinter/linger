@@ -510,8 +510,7 @@ function isLocalProviderName(provider, modelId) {
     !lower ||
     lower === "extgw-magpie" ||
     isByokProviderName(lower) ||
-    isByokModelSelector(qualified) ||
-    isByokModelSelector(trimmedModel)
+    isByokModelSelector(qualified)
   ) {
     return false;
   }
@@ -573,20 +572,14 @@ function isLocalSamplingTarget(event, ctx, payloadModel) {
     typeof ctx?.model?.api === "string"
       ? ctx.model.api.trim().toLowerCase()
       : "";
-  const qualifiedCtx = ctxProvider && ctxId ? `${ctxProvider}/${ctxId}` : "";
-  if (
-    isByokProviderName(ctxProvider) ||
-    isByokModelSelector(qualifiedCtx) ||
-    isByokModelSelector(ctxId) ||
-    isByokModelSelector(payloadModel)
-  ) {
-    return false;
-  }
   if (NON_LOCAL_MODEL_APIS.has(ctxApi)) {
     return false;
   }
   if (ctxProvider !== "") {
     return isLocalProviderName(ctxProvider, ctxId || payloadModel);
+  }
+  if (isByokModelSelector(ctxId) || isByokModelSelector(payloadModel)) {
+    return false;
   }
   if (explicitLocalModel === true) {
     return true;
@@ -913,16 +906,21 @@ export default function registerStructuredOutputExtension(pi) {
       typeof event.payload.model === "string" ? event.payload.model : "";
     const isFixedTempModel = FIXED_TEMPERATURE_MODEL_RE.test(payloadModel);
     const isAnthropic = isAnthropicTarget(payloadModel, ctx);
+    const isLocalTarget = isLocalSamplingTarget(event, ctx, payloadModel);
     const hasExistingTopP = hasPayloadField(event.payload, "top_p");
     const hasExistingTemp = hasPayloadField(event.payload, "temperature");
     const effectiveTemperature =
       temperature !== undefined
         ? temperature
-        : !hasExistingTemp
+        : isLocalTarget && !hasExistingTemp
           ? defaultTemperature
           : undefined;
     const effectiveTopP =
-      topP !== undefined ? topP : !hasExistingTopP ? defaultTopP : undefined;
+      topP !== undefined
+        ? topP
+        : isLocalTarget && !hasExistingTopP
+          ? defaultTopP
+          : undefined;
     const temperatureBlocked =
       isFixedTempModel ||
       isClaudeTemperatureBlocked(
@@ -958,7 +956,7 @@ export default function registerStructuredOutputExtension(pi) {
         if (effectiveTopP !== undefined) {
           nextPayload.top_p = effectiveTopP;
         }
-        if (isLocalSamplingTarget(event, ctx, payloadModel)) {
+        if (isLocalTarget) {
           const effectiveTopK =
             topK !== undefined
               ? topK
@@ -1166,7 +1164,7 @@ export default function registerStructuredOutputExtension(pi) {
       nextPayload.max_tokens = 1;
       warmup = "capped";
     }
-    if (schema && typeof schema === "object") {
+    if (isPlainRecord(schema)) {
       nextPayload.response_format = {
         type: "json_schema",
         json_schema: {

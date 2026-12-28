@@ -719,11 +719,11 @@ data: [DONE]
 	}))
 	defer server.Close()
 
-	modelsJSON := fmt.Sprintf(`{"providers":{"localmodels-lib-omlx-qwen36":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"Qwen3.6-35B-A3B","contextWindow":65536,"maxTokens":8192}]},"localmodels-byok":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"gpt-4o","contextWindow":128000,"maxTokens":4096},{"id":"claude-3-5-sonnet-20241022","contextWindow":200000,"maxTokens":4096}]}}}`, server.URL+"/v1", server.URL+"/v1")
+	modelsJSON := fmt.Sprintf(`{"providers":{"localmodels-lib-omlx-qwen36":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"Qwen3.6-35B-A3B","contextWindow":65536,"maxTokens":8192},{"id":"localmodels-byok-lab/Qwen3.6-35B-A3B","contextWindow":65536,"maxTokens":8192}]},"localmodels-byok":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"gpt-4o","contextWindow":128000,"maxTokens":4096},{"id":"claude-3-5-sonnet-20241022","contextWindow":200000,"maxTokens":4096}]}}}`, server.URL+"/v1", server.URL+"/v1")
 	if err := os.WriteFile(filepath.Join(root, "models.json"), []byte(modelsJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "settings.json"), []byte(`{"defaultProvider":"localmodels-lib-omlx-qwen36","defaultModel":"Qwen3.6-35B-A3B"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "settings.json"), []byte(`{"defaultProvider":"localmodels-byok","defaultModel":"gpt-4o"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	stableWorkDir, err := filepath.EvalSymlinks(t.TempDir())
@@ -777,6 +777,80 @@ data: [DONE]
 		}
 	}
 
+	// Slash-containing local model ID under a local provider retains full oMLX
+	// sampling in resident sessions.
+	resNestedLocal := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/localmodels-byok-lab/Qwen3.6-35B-A3B",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Short voice assistant.",
+		Input:              "nested local model turn",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		SessionKey:         "voice-live:real-pi-nested-local",
+		StreamDeltas:       true,
+		Timeout:            15 * time.Second,
+	})
+	if resNestedLocal.Outcome != ModelInvokeCompleted || !resNestedLocal.StatefulSession {
+		t.Fatalf("real Pi resident nested local oMLX = %+v", resNestedLocal)
+	}
+	reqNestedLocal := <-capturedCh
+	if reqNestedLocal.Body["temperature"] != 0.7 ||
+		reqNestedLocal.Body["top_p"] != 0.8 ||
+		reqNestedLocal.Body["top_k"] != float64(20) ||
+		reqNestedLocal.Body["min_p"] != 0.0 ||
+		reqNestedLocal.Body["presence_penalty"] != 0.5 ||
+		reqNestedLocal.Body["repetition_penalty"] != 1.0 {
+		t.Fatalf("real Pi resident nested local oMLX missing extended samplers: %+v", reqNestedLocal.Body)
+	}
+
+	// Empty model with an oMLX engine hint while Pi defaults to BYOK GPT-4o must
+	// not leak generic family defaults onto the cloud default model.
+	resEmptyDefault := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Short voice assistant.",
+		Input:              "default cloud turn",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		SessionKey:         "voice-live:real-pi-empty-default",
+		StreamDeltas:       true,
+		Timeout:            15 * time.Second,
+	})
+	if resEmptyDefault.Outcome != ModelInvokeCompleted || !resEmptyDefault.StatefulSession {
+		t.Fatalf("real Pi resident empty-model BYOK default = %+v", resEmptyDefault)
+	}
+	reqEmptyDefault := <-capturedCh
+	for _, forbidden := range []string{"temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty"} {
+		if _, leaked := reqEmptyDefault.Body[forbidden]; leaked {
+			t.Fatalf("real Pi resident empty-model BYOK default leaked %q: %+v", forbidden, reqEmptyDefault.Body)
+		}
+	}
+
+	// Malformed native JSON schema fails cleanly before resident startup.
+	resBadSchema := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Short voice assistant.",
+		Input:              "bad schema turn",
+		OutputSchema:       json.RawMessage(`{"type":`),
+		PiNativeJSONSchema: true,
+		SessionKey:         "voice-live:real-pi-bad-schema",
+		StreamDeltas:       true,
+		Timeout:            15 * time.Second,
+	})
+	if resBadSchema.Outcome != ModelInvokeFailed || resBadSchema.Reason != "Pi native output schema is invalid" {
+		t.Fatalf("real Pi resident malformed native schema = %+v", resBadSchema)
+	}
+
 	resCloud := invoker.Invoke(t.Context(), ModelInvokeRequest{
 		RuntimeType:     "pi",
 		Model:           "localmodels-byok/gpt-4o",
@@ -793,9 +867,9 @@ data: [DONE]
 		t.Fatalf("real Pi resident cloud gpt-4o = %+v", resCloud)
 	}
 	reqCloud := <-capturedCh
-	for _, forbidden := range []string{"top_k", "min_p", "presence_penalty", "repetition_penalty"} {
+	for _, forbidden := range []string{"temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty"} {
 		if _, leaked := reqCloud.Body[forbidden]; leaked {
-			t.Fatalf("real Pi resident cloud gpt-4o leaked local sampler %q: %+v", forbidden, reqCloud.Body)
+			t.Fatalf("real Pi resident cloud gpt-4o leaked sampler %q: %+v", forbidden, reqCloud.Body)
 		}
 	}
 }
