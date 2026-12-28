@@ -112,25 +112,16 @@ func piDiagnosticIsRecoveredFallback(entry piWireDiagnostic) bool {
 
 // collectAllDiagnosticHTTPStatuses scans EVERY non-recovered diagnostic entry
 // (not only the last one) and collects EVERY explicit HTTP error status
-// (400..599) across all status keys on entry.Details and entry.Error.
+// (400..599) across all status keys (matched case-insensitively) on
+// entry.Details and entry.Error.
 func collectAllDiagnosticHTTPStatuses(entries []piWireDiagnostic) []int {
 	var statuses []int
 	for _, entry := range entries {
 		if piDiagnosticIsRecoveredFallback(entry) {
 			continue
 		}
-		for _, key := range structuredHTTPStatusKeys {
-			raw, ok := entry.Details[key]
-			if !ok {
-				continue
-			}
-			if st, ok := integralNumber(raw); ok && isHTTPErrorStatus(st) {
-				statuses = append(statuses, int(st))
-			}
-		}
-		if rawNestedErr, ok := entry.Details["error"]; ok {
-			statuses = append(statuses, extractAllAPIErrorDataStatuses(rawNestedErr)...)
-		}
+		statuses = append(statuses, collectAllStructuredHTTPStatusesFromFields(entry.Details, false)...)
+		statuses = append(statuses, collectNestedErrorFieldStatuses(entry.Details)...)
 		if errPayload, ok := parseAPIErrorPayload(entry.Error); ok {
 			statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(errPayload)...)
 		}
@@ -160,7 +151,7 @@ func piStructuredErrorFromDiagnostics(entries []piWireDiagnostic) (StructuredAPI
 		}
 		if candidate.Code == "" {
 			for _, key := range piDiagnosticCodeKeys {
-				raw, ok := entry.Details[key]
+				raw, ok := lookupJSONFieldCI(entry.Details, key)
 				if !ok {
 					continue
 				}
@@ -203,7 +194,7 @@ func piDiagnosticsIndicateContextOverflow(entries []piWireDiagnostic) bool {
 			}
 		}
 		for _, key := range piDiagnosticCodeKeys {
-			raw, ok := entry.Details[key]
+			raw, ok := lookupJSONFieldCI(entry.Details, key)
 			if !ok {
 				continue
 			}

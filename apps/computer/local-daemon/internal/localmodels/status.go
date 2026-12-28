@@ -210,6 +210,23 @@ func decodeRawStorageClaimPath(rawVal json.RawMessage) (cleaned string, present 
 	return filepath.Clean(text), true, false
 }
 
+func lookupRawJSONFieldCI(fields map[string]json.RawMessage, exactKey string) (json.RawMessage, bool) {
+	if raw, ok := fields[exactKey]; ok {
+		return raw, true
+	}
+	var keys []string
+	for k := range fields {
+		if strings.EqualFold(k, exactKey) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, false
+	}
+	slices.Sort(keys)
+	return fields[keys[0]], true
+}
+
 // rawModelClaimFromModelAndRawStorage extracts compact ownership and storage
 // path claims directly from the raw status.json storage payload BEFORE
 // sanitizeStorage drops malformed/overflowed inventories for the public wire
@@ -228,7 +245,7 @@ func rawModelClaimFromModelAndRawStorage(model wire.LocalModel, rawStorage json.
 		claim.IndeterminateInventory = true
 		return claim
 	}
-	if rawDir, ok := fields["dir"]; ok {
+	if rawDir, ok := lookupRawJSONFieldCI(fields, "dir"); ok {
 		dir, _, bad := decodeRawStorageClaimPath(rawDir)
 		if bad || (dir != "" && !filepath.IsAbs(dir)) {
 			claim.IndeterminateInventory = true
@@ -237,7 +254,7 @@ func rawModelClaimFromModelAndRawStorage(model wire.LocalModel, rawStorage json.
 			claim.Dir = dir
 		}
 	}
-	if rawDedicated, ok := fields["dedicated_dir"]; ok {
+	if rawDedicated, ok := lookupRawJSONFieldCI(fields, "dedicated_dir"); ok {
 		val := bytes.TrimSpace(rawDedicated)
 		if len(val) > 0 && !bytes.Equal(val, []byte("null")) {
 			var dedicated bool
@@ -248,7 +265,7 @@ func rawModelClaimFromModelAndRawStorage(model wire.LocalModel, rawStorage json.
 			}
 		}
 	}
-	if rawPrimary, ok := fields["primary_path"]; ok {
+	if rawPrimary, ok := lookupRawJSONFieldCI(fields, "primary_path"); ok {
 		primary, _, bad := decodeRawStorageClaimPath(rawPrimary)
 		if bad || (primary != "" && !filepath.IsAbs(primary)) {
 			claim.IndeterminateInventory = true
@@ -257,7 +274,30 @@ func rawModelClaimFromModelAndRawStorage(model wire.LocalModel, rawStorage json.
 			claim.PrimaryPath = primary
 		}
 	}
-	if rawFilesVal, ok := fields["files"]; ok {
+	filesPresent := false
+	if rawFilesPresent, ok := lookupRawJSONFieldCI(fields, "files_present"); ok {
+		val := bytes.TrimSpace(rawFilesPresent)
+		if len(val) > 0 {
+			var fp bool
+			if json.Unmarshal(val, &fp) == nil && !bytes.Equal(val, []byte("null")) {
+				filesPresent = fp
+			} else {
+				claim.IndeterminateInventory = true
+			}
+		}
+	}
+	hasPositiveDiskBytes := false
+	if rawDiskBytes, ok := lookupRawJSONFieldCI(fields, "disk_bytes"); ok {
+		val := bytes.TrimSpace(rawDiskBytes)
+		if len(val) > 0 && !bytes.Equal(val, []byte("null")) {
+			var db float64
+			if json.Unmarshal(val, &db) == nil && db > 0 {
+				hasPositiveDiskBytes = true
+			}
+		}
+	}
+	usablePresentFiles := 0
+	if rawFilesVal, ok := lookupRawJSONFieldCI(fields, "files"); ok {
 		val := bytes.TrimSpace(rawFilesVal)
 		if len(val) > 0 && !bytes.Equal(val, []byte("null")) {
 			var rawEntries []json.RawMessage
@@ -280,7 +320,7 @@ func rawModelClaimFromModelAndRawStorage(model wire.LocalModel, rawStorage json.
 					continue
 				}
 				presentFile := true
-				if rawPresent, hasPresent := entryFields["present"]; hasPresent {
+				if rawPresent, hasPresent := lookupRawJSONFieldCI(entryFields, "present"); hasPresent {
 					pv := bytes.TrimSpace(rawPresent)
 					if len(pv) > 0 && !bytes.Equal(pv, []byte("null")) {
 						var b bool
@@ -291,7 +331,7 @@ func rawModelClaimFromModelAndRawStorage(model wire.LocalModel, rawStorage json.
 						}
 					}
 				}
-				rawPath := entryFields["path"]
+				rawPath, _ := lookupRawJSONFieldCI(entryFields, "path")
 				cleaned, _, bad := decodeRawStorageClaimPath(rawPath)
 				if bad {
 					claim.IndeterminateInventory = true
@@ -308,12 +348,18 @@ func rawModelClaimFromModelAndRawStorage(model wire.LocalModel, rawStorage json.
 					}
 					continue
 				}
+				if presentFile {
+					usablePresentFiles++
+				}
 				if _, dup := seen[cleaned]; !dup {
 					seen[cleaned] = struct{}{}
 					claim.FilePaths = append(claim.FilePaths, cleaned)
 				}
 			}
 		}
+	}
+	if (filesPresent || hasPositiveDiskBytes) && usablePresentFiles == 0 {
+		claim.IndeterminateInventory = true
 	}
 	return claim
 }

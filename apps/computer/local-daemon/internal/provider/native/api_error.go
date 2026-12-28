@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -31,15 +32,84 @@ type apiErrorPayload struct {
 	HTTPStatusCode       json.RawMessage `json:"httpStatusCode"`
 	HTTPStatus           json.RawMessage `json:"http_status_code"`
 	Message              string          `json:"message"`
+	allStatuses          []int
 }
 
 func isHTTPErrorStatus(value int64) bool { return value >= 400 && value <= 599 }
 
 var structuredHTTPStatusKeys = []string{"status", "statusCode", "status_code", "httpStatus", "http_status", "httpStatusCode", "http_status_code"}
 
+func isStructuredHTTPStatusKeyCI(key string) bool {
+	for _, candidate := range structuredHTTPStatusKeys {
+		if strings.EqualFold(key, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+func lookupJSONFieldCI(fields map[string]json.RawMessage, exactKey string) (json.RawMessage, bool) {
+	if raw, ok := fields[exactKey]; ok {
+		return raw, true
+	}
+	var matches []string
+	for k := range fields {
+		if strings.EqualFold(k, exactKey) {
+			matches = append(matches, k)
+		}
+	}
+	if len(matches) == 0 {
+		return nil, false
+	}
+	slices.Sort(matches)
+	return fields[matches[0]], true
+}
+
+func collectAllStructuredHTTPStatusesFromFields(fields map[string]json.RawMessage, includeNumericCode bool) []int {
+	if len(fields) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var statuses []int
+	for _, k := range keys {
+		if !isStructuredHTTPStatusKeyCI(k) && (!includeNumericCode || !strings.EqualFold(k, "code")) {
+			continue
+		}
+		if status, ok := integralNumber(fields[k]); ok && isHTTPErrorStatus(status) {
+			statuses = append(statuses, int(status))
+		}
+	}
+	return statuses
+}
+
+func collectNestedErrorFieldStatuses(fields map[string]json.RawMessage) []int {
+	if len(fields) == 0 {
+		return nil
+	}
+	var errKeys []string
+	for k := range fields {
+		if strings.EqualFold(k, "error") {
+			errKeys = append(errKeys, k)
+		}
+	}
+	if len(errKeys) == 0 {
+		return nil
+	}
+	slices.Sort(errKeys)
+	var statuses []int
+	for _, k := range errKeys {
+		statuses = append(statuses, extractAllAPIErrorDataStatuses(fields[k])...)
+	}
+	return statuses
+}
+
 func structuredHTTPErrorStatus(fields map[string]json.RawMessage) *int {
 	for _, key := range structuredHTTPStatusKeys {
-		raw, ok := fields[key]
+		raw, ok := lookupJSONFieldCI(fields, key)
 		if !ok {
 			continue
 		}
@@ -73,10 +143,16 @@ func apiErrorPayloadHTTPStatus(payload apiErrorPayload) *int {
 			return intPointer(int(status))
 		}
 	}
+	if len(payload.allStatuses) > 0 {
+		return intPointer(payload.allStatuses[0])
+	}
 	return nil
 }
 
 func apiErrorPayloadAllHTTPStatuses(payload apiErrorPayload) []int {
+	if len(payload.allStatuses) > 0 {
+		return slices.Clone(payload.allStatuses)
+	}
 	var statuses []int
 	for _, raw := range []json.RawMessage{
 		payload.Status,
@@ -140,27 +216,33 @@ func decodeJSONStringField(raw json.RawMessage) string {
 }
 
 func apiErrorPayloadFromFields(fields map[string]json.RawMessage) apiErrorPayload {
+	field := func(key string) json.RawMessage {
+		raw, _ := lookupJSONFieldCI(fields, key)
+		return raw
+	}
 	return apiErrorPayload{
-		Code:                 fields["code"],
-		ErrorCode:            fields["errorCode"],
-		ErrorCodeSnake:       fields["error_code"],
-		Reason:               decodeJSONStringField(fields["reason"]),
-		Type:                 decodeJSONStringField(fields["type"]),
-		Status:               fields["status"],
-		StatusCode:           fields["statusCode"],
-		StatusCodeSnake:      fields["status_code"],
-		HTTPStatusShort:      fields["httpStatus"],
-		HTTPStatusShortSnake: fields["http_status"],
-		HTTPStatusCode:       fields["httpStatusCode"],
-		HTTPStatus:           fields["http_status_code"],
-		Message:              decodeJSONStringField(fields["message"]),
+		Code:                 field("code"),
+		ErrorCode:            field("errorCode"),
+		ErrorCodeSnake:       field("error_code"),
+		Reason:               decodeJSONStringField(field("reason")),
+		Type:                 decodeJSONStringField(field("type")),
+		Status:               field("status"),
+		StatusCode:           field("statusCode"),
+		StatusCodeSnake:      field("status_code"),
+		HTTPStatusShort:      field("httpStatus"),
+		HTTPStatusShortSnake: field("http_status"),
+		HTTPStatusCode:       field("httpStatusCode"),
+		HTTPStatus:           field("http_status_code"),
+		Message:              decodeJSONStringField(field("message")),
+		allStatuses:          collectAllStructuredHTTPStatusesFromFields(fields, true),
 	}
 }
 
 // parseAPIErrorPayload decodes a JSON object into apiErrorPayload via
-// map[string]json.RawMessage so non-string optional text fields (such as
-// "message": [] or "message": {...}) never fail decoding or drop HTTP status
-// and error-code fields.
+// map[string]json.RawMessage with case-insensitive key matching so both
+// non-string optional text fields (such as "message": []) and uppercase/mixed
+// key casing (such as "StatusCode" or "STATUS") preserve every HTTP status
+// and error-code field deterministically.
 func parseAPIErrorPayload(raw json.RawMessage) (apiErrorPayload, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -182,10 +264,41 @@ func parseAPIErrorEnvelope(raw json.RawMessage) (apiErrorEnvelope, bool) {
 	if json.Unmarshal(trimmed, &fields) != nil {
 		return apiErrorEnvelope{}, false
 	}
+	errField, _ := lookupJSONFieldCI(fields, "error")
+	var extraErrors []json.RawMessage
+	var errKeys []string
+	for k := range fields {
+		if strings.EqualFold(k, "error") {
+			errKeys = append(errKeys, k)
+		}
+	}
+	if len(errKeys) > 1 {
+		slices.Sort(errKeys)
+		for _, k := range errKeys {
+			extraErrors = append(extraErrors, fields[k])
+		}
+	}
 	return apiErrorEnvelope{
 		apiErrorPayload: apiErrorPayloadFromFields(fields),
-		Error:           fields["error"],
+		Error:           errField,
+		allErrorFields:  extraErrors,
 	}, true
+}
+
+func apiErrorEnvelopeAllStatuses(body apiErrorEnvelope) []int {
+	statuses := apiErrorPayloadAllHTTPStatuses(body.apiErrorPayload)
+	if len(body.allErrorFields) > 0 {
+		for _, rawErr := range body.allErrorFields {
+			if nestedPayload, ok := parseAPIErrorPayload(rawErr); ok {
+				statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
+			}
+		}
+		return statuses
+	}
+	if nestedPayload, ok := parseAPIErrorPayload(body.Error); ok {
+		statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
+	}
+	return statuses
 }
 
 func extractAllAPIErrorDataStatuses(raw json.RawMessage) []int {
@@ -193,11 +306,7 @@ func extractAllAPIErrorDataStatuses(raw json.RawMessage) []int {
 	if !ok {
 		return nil
 	}
-	statuses := apiErrorPayloadAllHTTPStatuses(body.apiErrorPayload)
-	if nestedPayload, ok := parseAPIErrorPayload(body.Error); ok {
-		statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
-	}
-	return statuses
+	return apiErrorEnvelopeAllStatuses(body)
 }
 
 func extractAllStructuredHTTPStatuses(text string) []int {
@@ -210,10 +319,7 @@ func extractAllStructuredHTTPStatuses(text string) []int {
 		statuses = append(statuses, *prefixStatus)
 	}
 	scanAPIErrorEnvelopes(rest, func(body apiErrorEnvelope) bool {
-		statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(body.apiErrorPayload)...)
-		if nestedPayload, ok := parseAPIErrorPayload(body.Error); ok {
-			statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
-		}
+		statuses = append(statuses, apiErrorEnvelopeAllStatuses(body)...)
 		return false
 	})
 	return statuses
@@ -239,26 +345,13 @@ func parseStructuredHTTPStatus(text string) *int {
 }
 
 func apiErrorPayloadHasHTTPStatus(payload apiErrorPayload, target int64) bool {
-	for _, raw := range []json.RawMessage{
-		payload.Status,
-		payload.StatusCode,
-		payload.StatusCodeSnake,
-		payload.HTTPStatusShort,
-		payload.HTTPStatusShortSnake,
-		payload.HTTPStatusCode,
-		payload.HTTPStatus,
-		payload.Code,
-	} {
-		if status, ok := integralNumber(raw); ok && status == target {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(apiErrorPayloadAllHTTPStatuses(payload), int(target))
 }
 
 type apiErrorEnvelope struct {
 	apiErrorPayload
-	Error json.RawMessage `json:"error"`
+	Error          json.RawMessage `json:"error"`
+	allErrorFields []json.RawMessage
 }
 
 func scanAPIErrorEnvelopes(text string, visit func(apiErrorEnvelope) bool) {
@@ -301,11 +394,7 @@ func structuredErrorMessageIndicatesHTTP413(text string) bool {
 	}
 	found := false
 	scanAPIErrorEnvelopes(text, func(body apiErrorEnvelope) bool {
-		if apiErrorPayloadHasHTTPStatus(body.apiErrorPayload, 413) {
-			found = true
-			return true
-		}
-		if nestedPayload, ok := parseAPIErrorPayload(body.Error); ok && apiErrorPayloadHasHTTPStatus(nestedPayload, 413) {
+		if slices.Contains(apiErrorEnvelopeAllStatuses(body), 413) {
 			found = true
 			return true
 		}
@@ -328,10 +417,7 @@ func ParseStructuredAPIError(text string) (StructuredAPIError, bool) {
 		if statusCode != nil {
 			allStatuses = append(allStatuses, *statusCode)
 		}
-		allStatuses = append(allStatuses, apiErrorPayloadAllHTTPStatuses(body.apiErrorPayload)...)
-		if nestedPayload, ok := parseAPIErrorPayload(body.Error); ok {
-			allStatuses = append(allStatuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
-		}
+		allStatuses = append(allStatuses, apiErrorEnvelopeAllStatuses(body)...)
 		unifiedStatus, unifiedDecided := resolveContradictoryOr413HTTPStatus(allStatuses)
 
 		if nested, ok := decodeAPIErrorObject(body.Error); ok {
@@ -406,11 +492,10 @@ func decodeAPIErrorData(raw json.RawMessage) (StructuredAPIError, bool) {
 		top.StatusCode = apiErrorPayloadHTTPStatus(body.apiErrorPayload)
 	}
 
-	allStatuses := apiErrorPayloadAllHTTPStatuses(body.apiErrorPayload)
+	allStatuses := apiErrorEnvelopeAllStatuses(body)
 	var out StructuredAPIError
 	if nestedPayload, ok := parseAPIErrorPayload(body.Error); ok {
 		out, _ = structuredAPIErrorFromPayload(nestedPayload)
-		allStatuses = append(allStatuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
 		if apiErrorPayloadHasHTTPStatus(nestedPayload, 413) {
 			out.StatusCode = intPointer(413)
 		} else {

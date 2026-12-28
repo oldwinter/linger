@@ -5458,3 +5458,190 @@ func TestOMLXWave2R9CanceledBackendReadNeverPoisonsCarryForwardViaHandlesModel(t
 		return err == nil && lib.ActiveJobCount() == 0
 	})
 }
+
+// TestOMLXWave2R10FilesPresentTrueWithMissingOrEmptyFilesFailsClosed verifies
+// Codex R9 finding #1: when a non-dedicated idle peer Y (directory = weights
+// root, primary = y.bin) reports files_present: true (or malformed non-boolean
+// files_present) with files missing, null, or [], public sanitizeStorage still
+// yields nil storage while rawModelClaimFromModelAndRawStorage marks
+// IndeterminateInventory = true so X targeting shared fails closed at BOTH
+// preflight (HTTP 400, 0 download calls) AND mid-copy fenced commit
+// (DOWNLOAD_FAILED, Y's existing bytes in shared/config.json untouched).
+func TestOMLXWave2R10FilesPresentTrueWithMissingOrEmptyFilesFailsClosed(t *testing.T) {
+	runCase := func(t *testing.T, name string, buildPeerStorage func(modelsDir, primaryPath string) map[string]any) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			fake := newFakeTool(t)
+			modelsDir := filepath.Join(fake.tool.BaseDirectory, "models")
+			sharedDir := filepath.Join(modelsDir, "shared-r10")
+			if err := os.MkdirAll(sharedDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			origConfig := []byte(`{"owner":"r10-peer-companion-original"}`)
+			if err := os.WriteFile(filepath.Join(sharedDir, "config.json"), origConfig, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			yPrimary := filepath.Join(modelsDir, "y.bin")
+			if err := os.WriteFile(yPrimary, []byte("peer-y-primary"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			writeStatus := func(degradedPeer bool) {
+				rowX := model("r10-target-x:4bit", "idle")
+				rowX["engine"] = "omlx"
+				xPrimary := filepath.Join(sharedDir, "config.json")
+				rowX["storage"] = map[string]any{
+					"dir":           sharedDir,
+					"dedicated_dir": true,
+					"primary_path":  xPrimary,
+					"disk_bytes":    128,
+					"files_present": true,
+					"files": []map[string]any{
+						{"path": xPrimary, "role": "other", "size_bytes": 128, "present": true},
+					},
+				}
+
+				rowY := model("r10-peer-y:4bit", "idle")
+				rowY["engine"] = "llama.cpp"
+				if degradedPeer {
+					rowY["storage"] = buildPeerStorage(modelsDir, yPrimary)
+				} else {
+					rowY["storage"] = map[string]any{
+						"dir":           modelsDir,
+						"dedicated_dir": false,
+						"primary_path":  yPrimary,
+						"disk_bytes":    128,
+						"files_present": true,
+						"files": []map[string]any{
+							{"path": yPrimary, "role": "weights", "size_bytes": 128, "present": true},
+						},
+					}
+				}
+				st := status(rowX, rowY)
+				st["host"].(map[string]any)["models_dir"] = modelsDir
+				fake.write("status.json", st)
+			}
+
+			// Start with a valid disjoint peer Y so mid-copy fenced commit rejection is exercised first.
+			writeStatus(false)
+			lib := New(Options{
+				Tool:              &fake.tool,
+				Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+				StateDirectory:    t.TempDir(),
+				JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+				ProgressInterval:  20 * time.Millisecond,
+				IdleSweepInterval: time.Hour,
+			})
+			t.Cleanup(lib.Close)
+			lib.Refresh(context.Background())
+
+			fake.script("download", fakeScript{
+				AvailableFiles: []string{"config.json"},
+				Lines: []fakeLine{
+					{Line: progressLine("r10-target-x:4bit", "download", 1, 1)},
+					{Line: resultLine("r10-target-x:4bit")},
+				},
+			})
+			var hookFired atomic.Bool
+			lib.mu.Lock()
+			lib.testBeforeSelectiveCommitRename = func() {
+				hookFired.Store(true)
+				writeStatus(true)
+				lib.Refresh(context.Background())
+			}
+			lib.mu.Unlock()
+
+			handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+				Library:      lib,
+				HostPlatform: "darwin",
+				HostArch:     "arm64",
+			})
+			recStart := httptest.NewRecorder()
+			handler.ServeHTTP(recStart, httptest.NewRequest(
+				http.MethodPost,
+				"/v1/local-models/omlx/download",
+				strings.NewReader(`{"model_id":"r10-target-x:4bit","selected_files":["config.json"]}`),
+			))
+			if recStart.Code != http.StatusOK {
+				t.Fatalf("mid-copy setup download expected 200 OK, got %d %s", recStart.Code, recStart.Body.String())
+			}
+			waitFor(t, "mid-copy files_present indeterminate inventory rejected", func() bool {
+				return hookFired.Load() && lib.ActiveJobCount() == 0
+			})
+			lib.mu.Lock()
+			lib.testBeforeSelectiveCommitRename = nil
+			commitErr := lib.selectiveCommitErrors["r10-target-x:4bit"]
+			lib.mu.Unlock()
+			if commitErr == nil || commitErr.Code != "DOWNLOAD_FAILED" {
+				t.Fatalf("expected DOWNLOAD_FAILED on mid-copy files_present indeterminate peer, got %+v", commitErr)
+			}
+			if peerRow := lib.catalogRowForModel("r10-peer-y:4bit"); peerRow == nil || peerRow.Storage != nil {
+				t.Fatalf("expected sanitizeStorage to keep public peer storage nil, got %+v", peerRow)
+			}
+			if got, err := os.ReadFile(filepath.Join(sharedDir, "config.json")); err != nil || string(got) != string(origConfig) {
+				t.Fatalf("shared-r10/config.json was modified on mid-copy commit: got=%q err=%v", string(got), err)
+			}
+
+			// Preflight against the exact same status.json must ALSO fail closed with HTTP 400 and 0 new download calls.
+			beforeDownloadCalls := countFakeToolCallsContaining(fake.calls(), "download")
+			recPre := httptest.NewRecorder()
+			handler.ServeHTTP(recPre, httptest.NewRequest(
+				http.MethodPost,
+				"/v1/local-models/omlx/download",
+				strings.NewReader(`{"model_id":"r10-target-x:4bit","selected_files":["config.json"]}`),
+			))
+			if recPre.Code != http.StatusBadRequest || !strings.Contains(recPre.Body.String(), "invalid_selected_files") {
+				t.Fatalf("preflight expected 400 invalid_selected_files, got %d %s", recPre.Code, recPre.Body.String())
+			}
+			if afterDownloadCalls := countFakeToolCallsContaining(fake.calls(), "download"); afterDownloadCalls != beforeDownloadCalls {
+				t.Fatalf("blocked preflight must not spawn any download call, grew %d -> %d", beforeDownloadCalls, afterDownloadCalls)
+			}
+			if got, err := os.ReadFile(filepath.Join(sharedDir, "config.json")); err != nil || string(got) != string(origConfig) {
+				t.Fatalf("shared-r10/config.json was modified after preflight rejection: got=%q err=%v", string(got), err)
+			}
+		})
+	}
+
+	runCase(t, "files_null", func(modelsDir, primaryPath string) map[string]any {
+		return map[string]any{
+			"dir":           modelsDir,
+			"dedicated_dir": false,
+			"primary_path":  primaryPath,
+			"disk_bytes":    0,
+			"files_present": true,
+			"files":         nil,
+		}
+	})
+
+	runCase(t, "files_omitted", func(modelsDir, primaryPath string) map[string]any {
+		return map[string]any{
+			"dir":           modelsDir,
+			"dedicated_dir": false,
+			"primary_path":  primaryPath,
+			"disk_bytes":    0,
+			"files_present": true,
+		}
+	})
+
+	runCase(t, "files_empty_array", func(modelsDir, primaryPath string) map[string]any {
+		return map[string]any{
+			"dir":           modelsDir,
+			"dedicated_dir": false,
+			"primary_path":  primaryPath,
+			"disk_bytes":    0,
+			"files_present": true,
+			"files":         []map[string]any{},
+		}
+	})
+
+	runCase(t, "files_present_malformed_non_bool", func(modelsDir, primaryPath string) map[string]any {
+		return map[string]any{
+			"dir":           modelsDir,
+			"dedicated_dir": false,
+			"primary_path":  primaryPath,
+			"disk_bytes":    0,
+			"files_present": "yes",
+			"files":         []map[string]any{},
+		}
+	})
+}

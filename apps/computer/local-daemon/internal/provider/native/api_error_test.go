@@ -1396,5 +1396,170 @@ func TestOMLXHTTP503MetalOOMRawPiEventsAndClassification(t *testing.T) {
 					turnEnd.failureCode, turnEnd.diagnostics)
 			}
 		})
+
+		// 17. R10 P2: Case-insensitive key matching inside framed json.RawMessage
+		// envelopes (top-level, direct error sub-object, and diagnostic Details).
+		t.Run("r10_case_insensitive_keys_in_framed_envelopes", func(t *testing.T) {
+			for _, tc := range []struct {
+				name            string
+				rawMsg          string
+				wantStatus      int
+				wantFailureCode string
+				wantDiagCode    string
+				wantAllStatuses []int
+			}{
+				{
+					name:            "uppercase_StatusCode_500_vetoes_nested_503_metal_oom",
+					rawMsg:          `{"StatusCode":500,"error":{"status":503,"code":"metal_oom"}}`,
+					wantStatus:      500,
+					wantFailureCode: "",
+					wantDiagCode:    "",
+					wantAllStatuses: []int{500, 503},
+				},
+				{
+					name:            "uppercase_StatusCode_413_overrides_nested_503_metal_oom",
+					rawMsg:          `{"StatusCode":413,"error":{"status":503,"code":"metal_oom"}}`,
+					wantStatus:      413,
+					wantFailureCode: "context_too_long",
+					wantDiagCode:    "contextWindowExceeded",
+					wantAllStatuses: []int{413, 503},
+				},
+				{
+					name:            "all_caps_STATUS_500_and_Error_StatusCode_503_Code_metal_oom_vetoed",
+					rawMsg:          `{"STATUS":500,"Error":{"StatusCode":503,"Code":"metal_oom"}}`,
+					wantStatus:      500,
+					wantFailureCode: "",
+					wantDiagCode:    "",
+					wantAllStatuses: []int{500, 503},
+				},
+				{
+					name:            "same_object_mixed_case_status_503_and_Status_500_vetoed",
+					rawMsg:          `{"status":503,"Status":500,"Error":{"Code":"metal_oom"}}`,
+					wantStatus:      500,
+					wantFailureCode: "",
+					wantDiagCode:    "",
+					wantAllStatuses: []int{500, 503},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					gotStatuses := extractAllStructuredHTTPStatuses(tc.rawMsg)
+					if len(gotStatuses) != len(tc.wantAllStatuses) {
+						t.Fatalf("extractAllStructuredHTTPStatuses(%q) = %v, want %v", tc.rawMsg, gotStatuses, tc.wantAllStatuses)
+					}
+					for _, want := range tc.wantAllStatuses {
+						found := false
+						for _, got := range gotStatuses {
+							if got == want {
+								found = true
+								break
+							}
+						}
+						if !found {
+							t.Fatalf("extractAllStructuredHTTPStatuses(%q) = %v missing %d", tc.rawMsg, gotStatuses, want)
+						}
+					}
+
+					parsed, ok := ParseStructuredAPIError(tc.rawMsg)
+					if !ok || parsed.StatusCode == nil || *parsed.StatusCode != tc.wantStatus {
+						t.Fatalf("ParseStructuredAPIError(%q) = (%+v, %v), want StatusCode=%d", tc.rawMsg, parsed, ok, tc.wantStatus)
+					}
+					fc, diag := ClassifyStructuredAPIError(parsed)
+					if fc != tc.wantFailureCode || diag.Code != tc.wantDiagCode || diag.StatusCode == nil || *diag.StatusCode != tc.wantStatus {
+						t.Fatalf("ClassifyStructuredAPIError(%+v) = (%q, %+v), want (%q, code=%q status=%d)",
+							parsed, fc, diag, tc.wantFailureCode, tc.wantDiagCode, tc.wantStatus)
+					}
+
+					// Retry path via errorMessage:
+					turnR := newTestPiTurn(t)
+					raw, _ := json.Marshal(map[string]any{
+						"type":         "auto_retry_start",
+						"errorMessage": tc.rawMsg,
+					})
+					var frame piEventFrame
+					if err := json.Unmarshal(raw, &frame); err != nil {
+						t.Fatal(err)
+					}
+					turnR.apply(frame, time.Unix(1_700_000_000, 0))
+					select {
+					case ev := <-turnR.events:
+						if ev.Kind != EventRetry || ev.Diagnostics == nil ||
+							ev.Diagnostics.Code == "metal_oom" ||
+							ev.Diagnostics.Code != tc.wantDiagCode ||
+							ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != tc.wantStatus {
+							t.Fatalf("%s retry errorMessage got %+v diag=%+v, want code=%q status=%d",
+								tc.name, ev, ev.Diagnostics, tc.wantDiagCode, tc.wantStatus)
+						}
+					default:
+						t.Fatalf("%s expected EventRetry", tc.name)
+					}
+
+					// Retry path via structured event.error object:
+					turnRObj := newTestPiTurn(t)
+					rawObj, _ := json.Marshal(map[string]any{
+						"type":  "auto_retry_start",
+						"error": json.RawMessage(tc.rawMsg),
+					})
+					var frameObj piEventFrame
+					if err := json.Unmarshal(rawObj, &frameObj); err != nil {
+						t.Fatal(err)
+					}
+					turnRObj.apply(frameObj, time.Unix(1_700_000_000, 0))
+					select {
+					case ev := <-turnRObj.events:
+						if ev.Kind != EventRetry || ev.Diagnostics == nil ||
+							ev.Diagnostics.Code == "metal_oom" ||
+							ev.Diagnostics.Code != tc.wantDiagCode ||
+							ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != tc.wantStatus {
+							t.Fatalf("%s retry event.error got %+v diag=%+v, want code=%q status=%d",
+								tc.name, ev, ev.Diagnostics, tc.wantDiagCode, tc.wantStatus)
+						}
+					default:
+						t.Fatalf("%s expected EventRetry", tc.name)
+					}
+
+					// message_end path:
+					turnEnd := newTestPiTurn(t)
+					turnEnd.applyMessageEnd(parseMsg(map[string]any{
+						"role":         "assistant",
+						"model":        "omlx/qwen3-8b:4bit",
+						"stopReason":   "error",
+						"errorMessage": tc.rawMsg,
+					}), time.Unix(1_700_000_000, 0))
+					if turnEnd.failureCode != tc.wantFailureCode || turnEnd.diagnostics.Code != tc.wantDiagCode ||
+						turnEnd.diagnostics.StatusCode == nil || *turnEnd.diagnostics.StatusCode != tc.wantStatus {
+						t.Fatalf("%s message_end got failureCode=%q diag=%+v, want (%q, code=%q status=%d)",
+							tc.name, turnEnd.failureCode, turnEnd.diagnostics, tc.wantFailureCode, tc.wantDiagCode, tc.wantStatus)
+					}
+				})
+			}
+
+			// Also verify case-insensitive Details status key in diagnostics:
+			turnDiag := newTestPiTurn(t)
+			rawDiag, _ := json.Marshal(map[string]any{
+				"type": "auto_retry_start",
+				"diagnostics": []any{
+					map[string]any{
+						"type":    "provider_error",
+						"Error":   map[string]any{"Status": 503, "Code": "metal_oom"},
+						"details": map[string]any{"StatusCode": 500},
+					},
+				},
+			})
+			var frameDiag piEventFrame
+			if err := json.Unmarshal(rawDiag, &frameDiag); err != nil {
+				t.Fatal(err)
+			}
+			turnDiag.apply(frameDiag, time.Unix(1_700_000_000, 0))
+			select {
+			case ev := <-turnDiag.events:
+				if ev.Kind != EventRetry || ev.Diagnostics == nil ||
+					ev.Diagnostics.Code == "metal_oom" ||
+					ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != 500 {
+					t.Fatalf("case-insensitive diagnostic Details.StatusCode=500 expected non-oom status=500, got %+v diag=%+v", ev, ev.Diagnostics)
+				}
+			default:
+				t.Fatal("expected EventRetry for case-insensitive diagnostic Details test")
+			}
+		})
 	})
 }
