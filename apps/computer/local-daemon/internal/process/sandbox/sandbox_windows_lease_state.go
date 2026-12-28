@@ -20,26 +20,27 @@ type windowsSealLease struct {
 }
 
 type windowsSealedState struct {
-	refCount           int
-	readOnlyRefs       int
-	parentPinRefs      int
-	appliedMode        windowsSealMode
-	pendingRestore     bool
-	deferredByAncestor bool
-	origSDDL           string
-	wasProtected       bool
-	readOnlySDDL       string
-	parentPinSDDL      string
-	isDir              bool
-	fileID             windowsFileIdentity
-	hasFileID          bool
-	path               string
-	normPath           string
-	aliases            map[string]struct{}
-	pinHandle          windows.Handle
-	journalDir         string
-	journalEntryID     string
-	journalOwner       windowsACLLeaseJournalOwner
+	refCount             int
+	readOnlyRefs         int
+	parentPinRefs        int
+	appliedMode          windowsSealMode
+	pendingRestore       bool
+	deferredByAncestor   bool
+	awaitingPeerAncestor bool
+	origSDDL             string
+	wasProtected         bool
+	readOnlySDDL         string
+	parentPinSDDL        string
+	isDir                bool
+	fileID               windowsFileIdentity
+	hasFileID            bool
+	path                 string
+	normPath             string
+	aliases              map[string]struct{}
+	pinHandle            windows.Handle
+	journalDir           string
+	journalEntryID       string
+	journalOwner         windowsACLLeaseJournalOwner
 }
 
 func (s *windowsSealedState) effectiveReadOnlyRefs() int {
@@ -76,7 +77,7 @@ func (s *windowsSealedState) blocksDescendants() bool {
 	if !s.isDir {
 		return false
 	}
-	if s.effectiveReadOnlyRefs() > 0 {
+	if s.effectiveReadOnlyRefs() > 0 || s.awaitingPeerAncestor {
 		return true
 	}
 	return (s.pendingRestore || s.deferredByAncestor) && s.effectiveAppliedMode() == windowsSealModeReadOnly

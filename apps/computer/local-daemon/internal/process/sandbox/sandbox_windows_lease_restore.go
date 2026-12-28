@@ -14,9 +14,10 @@ import (
 )
 
 // RetryPendingUnlocks retries DACL restoration for any Windows seals whose
-// final unlock failed transiently or whose blocking ancestor has since
-// unlocked. It executes Win32 I/O and retry backoffs outside windowsSealMu
-// (serialized per key) shallowest-first and returns any remaining errors.
+// final unlock failed transiently or whose blocking ancestor (local or
+// cross-process peer) has since unlocked. It executes Win32 I/O and retry
+// backoffs outside windowsSealMu (serialized per key) shallowest-first and
+// returns any remaining errors.
 func RetryPendingUnlocks() error {
 	return drainReadyUnlocks()
 }
@@ -26,6 +27,11 @@ func releaseDeferredChildren() error {
 }
 
 func drainReadyUnlocks() error {
+	var errs []error
+	if peerErr := reconcilePeerWatchedAncestors(); peerErr != nil {
+		errs = append(errs, peerErr)
+	}
+
 	type readyEntry struct {
 		key   windowsSealKey
 		path  string
@@ -34,6 +40,9 @@ func drainReadyUnlocks() error {
 	windowsSealMu.Lock()
 	var ready []readyEntry
 	for key, state := range windowsSealState {
+		if state.awaitingPeerAncestor {
+			continue
+		}
 		if state.desiredMode() == state.effectiveAppliedMode() {
 			continue
 		}
@@ -51,7 +60,7 @@ func drainReadyUnlocks() error {
 	}
 	windowsSealMu.Unlock()
 	if len(ready) == 0 {
-		return nil
+		return errors.Join(errs...)
 	}
 	sort.Slice(ready, func(i, j int) bool {
 		if ready[i].depth != ready[j].depth {
@@ -62,11 +71,85 @@ func drainReadyUnlocks() error {
 		}
 		return ready[i].path < ready[j].path
 	})
-	var errs []error
 	for _, entry := range ready {
 		if err := releaseReadyKey(entry.key, entry.path); err != nil {
 			errs = append(errs, fmt.Errorf("unlock %s: %w", entry.path, err))
 		}
+	}
+	return errors.Join(errs...)
+}
+
+// reconcilePeerWatchedAncestors checks any local ancestor directory whose own
+// local ReadOnly refs dropped to zero while a cross-process ReadOnly peer was
+// still active and a local descendant held a deferred ParentPin. As soon as the
+// cross-process peer releases or dies (or no local deferred descendant remains),
+// the watcher clears so drainReadyUnlocks immediately reconciles the child.
+func reconcilePeerWatchedAncestors() error {
+	type peerWatch struct {
+		key            windowsSealKey
+		journalDir     string
+		journalEntryID string
+	}
+	windowsSealMu.Lock()
+	var watches []peerWatch
+	for key, state := range windowsSealState {
+		if !state.awaitingPeerAncestor {
+			continue
+		}
+		watches = append(watches, peerWatch{
+			key:            key,
+			journalDir:     state.journalDir,
+			journalEntryID: state.journalEntryID,
+		})
+	}
+	windowsSealMu.Unlock()
+	if len(watches) == 0 {
+		return nil
+	}
+
+	var errs []error
+	for _, w := range watches {
+		releaseSlot := acquireWindowsSealKeySlot(w.key)
+		windowsSealMu.Lock()
+		state, ok := windowsSealState[w.key]
+		if !ok || !state.awaitingPeerAncestor || state.refCount > 0 {
+			windowsSealMu.Unlock()
+			releaseSlot()
+			continue
+		}
+		if !hasLocalDeferredDescendantLocked(w.key, state) {
+			state.closePinHandle()
+			deleteWindowsSealEntryLocked(w.key, state)
+			windowsSealMu.Unlock()
+			releaseSlot()
+			continue
+		}
+		jDir := state.journalDir
+		jEntryID := state.journalEntryID
+		windowsSealMu.Unlock()
+
+		peerStillReadOnly := false
+		if strings.TrimSpace(jDir) != "" && strings.TrimSpace(jEntryID) != "" {
+			peerMode, err := openWindowsACLJournalStore(jDir).inspectEffectiveMode(jEntryID, windowsProcessLivenessFn)
+			if err != nil {
+				errs = append(errs, err)
+				peerStillReadOnly = true
+			} else {
+				peerStillReadOnly = peerMode == windowsSealModeReadOnly
+			}
+		}
+
+		windowsSealMu.Lock()
+		if cur, exists := windowsSealState[w.key]; exists && cur.awaitingPeerAncestor && cur.refCount == 0 {
+			if !peerStillReadOnly {
+				cur.closePinHandle()
+				deleteWindowsSealEntryLocked(w.key, cur)
+			} else {
+				schedulePendingRestoreRetryLocked()
+			}
+		}
+		windowsSealMu.Unlock()
+		releaseSlot()
 	}
 	return errors.Join(errs...)
 }
@@ -214,6 +297,7 @@ func finishTransitionWithSlot(
 
 	var outcome windowsTransitionOutcome
 	appliedModeOverride := desired
+	keepPeerAncestorWatch := false
 	hasJournal := strings.TrimSpace(journalDir) != "" && strings.TrimSpace(journalEntryID) != ""
 
 	switch {
@@ -238,13 +322,13 @@ func finishTransitionWithSlot(
 			},
 		)
 		if otherRemain {
+			keepPeerAncestorWatch = wasReadOnlyDir && remainingMode == windowsSealModeReadOnly
 			outcome = windowsTransitionOutcome{
 				action:          windowsTransitionDeleteEntry,
 				triggerDeferred: wasReadOnlyDir && remainingMode != windowsSealModeReadOnly,
 				err:             jErr,
 			}
 		} else if jErr != nil && outcome.action == windowsTransitionKeepApplied {
-			// Journal lock/read/downgrade failure before restoreIfLastFn ran: retry later.
 			outcome = windowsTransitionOutcome{
 				action: windowsTransitionScheduleRetry,
 				err:    jErr,
@@ -266,8 +350,6 @@ func finishTransitionWithSlot(
 			},
 		)
 		if uErr == nil && effMode == windowsSealModeReadOnly {
-			// Another live/unknown peer process still holds ReadOnly: keep
-			// ReadOnly on disk without weakening peer enforcement.
 			appliedModeOverride = windowsSealModeReadOnly
 			outcome = windowsTransitionOutcome{
 				action:          windowsTransitionMarkApplied,
@@ -294,7 +376,18 @@ func finishTransitionWithSlot(
 		switch outcome.action {
 		case windowsTransitionDeleteEntry:
 			state.closePinHandle()
-			deleteWindowsSealEntryLocked(key, state)
+			if keepPeerAncestorWatch && hasLocalDeferredDescendantLocked(key, state) {
+				// Retain a lightweight peer-ancestor watcher so deferred local
+				// child ParentPin directories are woken as soon as the cross-
+				// process ReadOnly peer finishes or crashes.
+				state.awaitingPeerAncestor = true
+				state.appliedMode = windowsSealModeReadOnly
+				state.pendingRestore = true
+				state.deferredByAncestor = false
+				schedulePendingRestoreRetryLocked()
+			} else {
+				deleteWindowsSealEntryLocked(key, state)
+			}
 		case windowsTransitionMarkApplied:
 			state.appliedMode = appliedModeOverride
 			if desired != windowsSealModeNone {
@@ -328,6 +421,29 @@ func finishTransitionWithSlot(
 		}
 	}
 	return outErr
+}
+
+func hasLocalDeferredDescendantLocked(ancKey windowsSealKey, anc *windowsSealedState) bool {
+	if anc == nil || !anc.isDir {
+		return false
+	}
+	for childKey, child := range windowsSealState {
+		if childKey == ancKey || child.awaitingPeerAncestor {
+			continue
+		}
+		if !child.deferredByAncestor && child.desiredMode() == child.effectiveAppliedMode() {
+			continue
+		}
+		if ancestorMatchesChildLocked(anc.normPath, child) {
+			return true
+		}
+		for ancAlias := range anc.aliases {
+			if ancestorMatchesChildLocked(ancAlias, child) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func hasActiveSealedAncestorLocked(selfKey windowsSealKey, child *windowsSealedState) bool {
@@ -366,56 +482,19 @@ func handleDeletedAlias(normPath string) error {
 	if !ok {
 		return nil
 	}
-
-	releaseSlot := acquireWindowsSealKeySlot(key)
-	defer releaseSlot()
-	windowsSealMu.Lock()
-	mappedKey, ok := windowsSealPathToKey[normPath]
-	if !ok || mappedKey != key {
-		windowsSealMu.Unlock()
-		return nil
-	}
-	state, exists := windowsSealState[key]
-	if !exists {
-		delete(windowsSealPathToKey, normPath)
-		windowsSealMu.Unlock()
-		return nil
-	}
-	if state.effectiveReadOnlyRefs() == 0 {
-		windowsSealMu.Unlock()
-		return nil
-	}
-	wasReadOnlyDir := state.isDir && state.effectiveAppliedMode() == windowsSealModeReadOnly
-	state.releaseRef(windowsSealModeReadOnly)
-	if state.refCount > 0 {
-		delete(state.aliases, normPath)
-		delete(windowsSealPathToKey, normPath)
-		downgradeFailed := wasReadOnlyDir && state.effectiveReadOnlyRefs() == 0
-		desired := state.desiredMode()
-		windowsSealMu.Unlock()
-		if downgradeFailed {
-			return fmt.Errorf("downgrade %s to %s failed: target missing: %w", normPath, desired, os.ErrNotExist)
-		}
-		return nil
-	}
-	journalDir, journalEntryID, journalOwner := state.journalDir, state.journalEntryID, state.journalOwner
-	state.closePinHandle()
-	deleteWindowsSealEntryLocked(key, state)
-	windowsSealMu.Unlock()
-
-	var rmErr error
-	if strings.TrimSpace(journalDir) != "" && strings.TrimSpace(journalEntryID) != "" {
-		_, rmErr = openWindowsACLJournalStore(journalDir).removeOwnerOnly(journalEntryID, journalOwner, windowsProcessLivenessFn)
-	}
-	releaseSlot()
-
-	if wasReadOnlyDir {
-		return errors.Join(rmErr, releaseDeferredChildren())
-	}
-	return rmErr
+	return handleStaleAliasUnlock(key, normPath, false)
 }
 
 func handleIdentityMismatch(key windowsSealKey, normPath string) error {
+	return handleStaleAliasUnlock(key, normPath, true)
+}
+
+// handleStaleAliasUnlock releases one ReadOnly ref when normPath is missing or
+// identity-mismatched. Before abandoning the entry on final release or
+// downgrade, it checks ALL remaining recorded aliases by verified non-reparse
+// handle + exact NTFS File-ID via finishTransitionWithSlot so a surviving hard
+// link is always restored cleanly without touching any replacement object.
+func handleStaleAliasUnlock(key windowsSealKey, normPath string, isMismatch bool) error {
 	releaseSlot := acquireWindowsSealKeySlot(key)
 	defer releaseSlot()
 	windowsSealMu.Lock()
@@ -436,11 +515,65 @@ func handleIdentityMismatch(key windowsSealKey, normPath string) error {
 	}
 	wasReadOnlyDir := state.isDir && state.effectiveAppliedMode() == windowsSealModeReadOnly
 	state.releaseRef(windowsSealModeReadOnly)
-	if state.refCount > 0 {
-		delete(state.aliases, normPath)
-		delete(windowsSealPathToKey, normPath)
+	delete(state.aliases, normPath)
+	delete(windowsSealPathToKey, normPath)
+
+	desired := state.desiredMode()
+	currentApplied := state.effectiveAppliedMode()
+	if desired == currentApplied {
 		windowsSealMu.Unlock()
-		return errSealIdentityMismatch
+		if isMismatch {
+			return errSealIdentityMismatch
+		}
+		return nil
+	}
+
+	remainingAliases := snapshotAliasesLocked(state)
+	if len(remainingAliases) > 0 && state.hasFileID {
+		if hasActiveSealedAncestorLocked(key, state) {
+			state.deferredByAncestor = true
+			state.pendingRestore = false
+			state.path = remainingAliases[0]
+			state.normPath = normalizeWindowsSealPath(remainingAliases[0])
+			windowsSealMu.Unlock()
+			if isMismatch {
+				return errSealIdentityMismatch
+			}
+			return nil
+		}
+		targetSDDL, targetProtected, err := state.transitionTarget(desired)
+		if err != nil {
+			windowsSealMu.Unlock()
+			return err
+		}
+		isDir := state.isDir
+		fileID := state.fileID
+		hasFileID := state.hasFileID
+		journalDir := state.journalDir
+		journalEntryID := state.journalEntryID
+		journalOwner := state.journalOwner
+		windowsSealMu.Unlock()
+
+		trErr := finishTransitionWithSlot(
+			key, releaseSlot, remainingAliases[0], remainingAliases, desired, wasReadOnlyDir, isDir,
+			targetSDDL, targetProtected, fileID, hasFileID,
+			journalDir, journalEntryID, journalOwner,
+		)
+		if isMismatch && trErr == nil {
+			return nil
+		}
+		if isMismatch && !errors.Is(trErr, errSealIdentityMismatch) {
+			return errors.Join(errSealIdentityMismatch, trErr)
+		}
+		return trErr
+	}
+
+	if state.refCount > 0 {
+		windowsSealMu.Unlock()
+		if isMismatch {
+			return errSealIdentityMismatch
+		}
+		return fmt.Errorf("downgrade %s to %s failed: target missing: %w", normPath, desired, os.ErrNotExist)
 	}
 	journalDir, journalEntryID, journalOwner := state.journalDir, state.journalEntryID, state.journalOwner
 	state.closePinHandle()
@@ -453,12 +586,20 @@ func handleIdentityMismatch(key windowsSealKey, normPath string) error {
 	}
 	releaseSlot()
 
+	var childErr error
 	if wasReadOnlyDir {
-		return errors.Join(errSealIdentityMismatch, rmErr, releaseDeferredChildren())
+		childErr = releaseDeferredChildren()
 	}
-	return errors.Join(errSealIdentityMismatch, rmErr)
+	if isMismatch {
+		return errors.Join(errSealIdentityMismatch, rmErr, childErr)
+	}
+	return errors.Join(rmErr, childErr)
 }
 
+// verifyAndRestoreWindowsDACLWithAliases checks EVERY recorded alias by
+// non-reparse handle + exact NTFS File-ID BEFORE failing on a stale or replaced
+// primary alias, ensuring a surviving hard link is still restored cleanly
+// without touching any replacement object at the stale alias.
 func verifyAndRestoreWindowsDACLWithAliases(
 	primaryPath string,
 	aliases []string,
@@ -469,19 +610,55 @@ func verifyAndRestoreWindowsDACLWithAliases(
 	expectedIsDir bool,
 	checkIsDir bool,
 ) (gone bool, err error) {
-	gone, err = verifyAndRestoreWindowsDACL(primaryPath, origSDDL, wasProtected, expectedID, checkID, expectedIsDir, checkIsDir)
-	if !gone || !checkID || len(aliases) == 0 {
-		return gone, err
+	candidates := make([]string, 0, 1+len(aliases))
+	seen := make(map[string]struct{}, 1+len(aliases))
+	addCand := func(p string) {
+		if strings.TrimSpace(p) == "" {
+			return
+		}
+		norm := normalizeWindowsSealPath(p)
+		if _, dup := seen[norm]; dup {
+			return
+		}
+		seen[norm] = struct{}{}
+		candidates = append(candidates, p)
 	}
-	primaryNorm := normalizeWindowsSealPath(primaryPath)
-	for _, alias := range aliases {
-		if alias == "" || alias == primaryNorm {
+	addCand(primaryPath)
+	if checkID {
+		for _, alias := range aliases {
+			addCand(alias)
+		}
+	}
+
+	var (
+		firstMismatchErr  error
+		firstTransientErr error
+	)
+	for _, cand := range candidates {
+		candGone, candErr := verifyAndRestoreWindowsDACL(cand, origSDDL, wasProtected, expectedID, checkID, expectedIsDir, checkIsDir)
+		if !candGone && candErr == nil {
+			return false, nil
+		}
+		if candGone {
 			continue
 		}
-		aliasGone, aliasErr := verifyAndRestoreWindowsDACL(alias, origSDDL, wasProtected, expectedID, checkID, expectedIsDir, checkIsDir)
-		if !aliasGone {
-			return false, aliasErr
+		if errors.Is(candErr, errSealIdentityMismatch) ||
+			errors.Is(candErr, errUnsafeTargetReparsePoint) ||
+			errors.Is(candErr, errUnsafeAncestorReparsePoint) {
+			if firstMismatchErr == nil {
+				firstMismatchErr = candErr
+			}
+			continue
 		}
+		if firstTransientErr == nil {
+			firstTransientErr = candErr
+		}
+	}
+	if firstTransientErr != nil {
+		return false, firstTransientErr
+	}
+	if firstMismatchErr != nil {
+		return false, firstMismatchErr
 	}
 	return true, nil
 }
@@ -604,6 +781,9 @@ func schedulePendingRestoreRetryLocked() {
 
 func hasPendingRestoresLocked() bool {
 	for key, state := range windowsSealState {
+		if state.awaitingPeerAncestor && hasLocalDeferredDescendantLocked(key, state) {
+			return true
+		}
 		if state.desiredMode() != state.effectiveAppliedMode() &&
 			(state.pendingRestore || state.deferredByAncestor) &&
 			!hasActiveSealedAncestorLocked(key, state) {

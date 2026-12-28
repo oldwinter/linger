@@ -214,14 +214,19 @@ func runSandboxCleanups(cleanups *[]func()) {
 	}
 }
 
-func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
+func isolateNativeWindowsACLJournalDir(t *testing.T) {
+	t.Helper()
 	prevJournal := sandbox.ConfigureWindowsACLJournalDir(filepath.Join(t.TempDir(), "acl-journal"))
 	t.Cleanup(func() { sandbox.ConfigureWindowsACLJournalDir(prevJournal) })
+}
+
+func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "Linger Runtime Dir")
 
 	// Case 1: Default inherited Windows ACL on a native .exe listed in ReadOnlyPaths
 	// (mirrors buildOperationSandboxPolicy + appendManagedRuntimeToolReadOnlyPaths).
 	t.Run("inherited_acl_exe", func(t *testing.T) {
+		isolateNativeWindowsACLJournalDir(t)
 		runtimeExe := filepath.Join(root, "bin", "fake-runtime.exe")
 		copyTestExecutable(t, runtimeExe)
 		origDACL := captureWindowsDACL(t, runtimeExe)
@@ -263,6 +268,7 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 
 	// Case 2: Owner-only protected DACL (matching agy.exe / codex.exe state on Windows 11).
 	t.Run("owner_only_acl_exe", func(t *testing.T) {
+		isolateNativeWindowsACLJournalDir(t)
 		ownerOnlyExe := filepath.Join(root, "owner-only", "codex.exe")
 		copyTestExecutable(t, ownerOnlyExe)
 		sid, err := privatefs.CurrentSID()
@@ -324,6 +330,7 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 
 	// Case 3: Executable inside a ReadOnlyPaths directory (mirrors spec.TeamHubCLIBin).
 	t.Run("exe_inside_read_only_dir", func(t *testing.T) {
+		isolateNativeWindowsACLJournalDir(t)
 		cliDir := filepath.Join(root, "teamhub-cli")
 		cliExe := filepath.Join(cliDir, "teamhub.exe")
 		copyTestExecutable(t, cliExe)
@@ -371,6 +378,7 @@ func TestOwnedCommandWithSandboxStartsExecutableInReadOnlyPaths(t *testing.T) {
 
 	// Case 4: Batch (.cmd) wrapper with spaces in path sealed in ReadOnlyPaths.
 	t.Run("cmd_wrapper_with_spaces", func(t *testing.T) {
+		isolateNativeWindowsACLJournalDir(t)
 		wrapperPath := filepath.Join(root, "wrapper dir", "fake cli.cmd")
 		if err := os.MkdirAll(filepath.Dir(wrapperPath), 0o700); err != nil {
 			t.Fatal(err)

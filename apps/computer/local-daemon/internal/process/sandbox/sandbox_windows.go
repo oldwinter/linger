@@ -121,7 +121,9 @@ func applyPlatform(_ *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, erro
 	if recErr := ensureWindowsACLJournalRecovered(); recErr != nil {
 		windowsSandboxLogger(opts.Logger).Warn("process.sandbox.windows_journal_recovery_failed", "error", recErr)
 	}
-	_ = RetryPendingUnlocks()
+	if retryErr := RetryPendingUnlocks(); retryErr != nil {
+		windowsSandboxLogger(opts.Logger).Warn("process.sandbox.windows_pending_unlock_retry_failed", "error", retryErr)
+	}
 
 	seen := make(map[windowsSealKey]struct{}, len(policy.ReadOnlyPaths))
 	candidates := make([]windowsSealCandidate, 0, len(policy.ReadOnlyPaths))
@@ -270,7 +272,9 @@ func applyPlatform(_ *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, erro
 		pending = nil
 		cleanupMu.Unlock()
 		if len(toRelease) == 0 {
-			_ = RetryPendingUnlocks()
+			if retryErr := RetryPendingUnlocks(); retryErr != nil {
+				windowsSandboxLogger(opts.Logger).Warn("process.sandbox.windows_pending_unlock_retry_failed", "error", retryErr)
+			}
 			return
 		}
 		// Unlock every acquired lease shallowest-first; never let one failure

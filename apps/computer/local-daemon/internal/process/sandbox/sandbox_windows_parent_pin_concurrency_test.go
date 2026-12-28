@@ -55,6 +55,9 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 			WritablePaths: []string{runtimeHome},
 			ReadOnlyPaths: []string{f1},
 		}, ApplyOptions{RequireEnforcement: true})
+		if appliedA.Cleanup != nil {
+			defer appliedA.Cleanup()
+		}
 		if err != nil {
 			t.Fatalf("Apply A: %v", err)
 		}
@@ -62,15 +65,16 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 			WritablePaths: []string{runtimeHome},
 			ReadOnlyPaths: []string{f2},
 		}, ApplyOptions{RequireEnforcement: true})
+		if appliedB.Cleanup != nil {
+			defer appliedB.Cleanup()
+		}
 		if err != nil {
-			appliedA.Cleanup()
 			t.Fatalf("Apply B: %v", err)
 		}
 
 		appliedA.Cleanup()
 		assertExactDACLEqual(t, "f1 restored while Session B holds parent-pin", origF1, captureExactDACL(t, f1))
 		if !captureExactDACL(t, claudeDir).Protected {
-			appliedB.Cleanup()
 			t.Fatal("claudeDir lost parent-pin protection while Session B was still active")
 		}
 		assertRestrictedChildBlockedDeleteAndRename(t, f2)
@@ -229,6 +233,9 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 			ReadOnlySweep: true,
 			ReadOnlyPaths: []string{runtimeHome},
 		}, ApplyOptions{RequireEnforcement: true})
+		if sweepApplied.Cleanup != nil {
+			defer sweepApplied.Cleanup()
+		}
 		if err != nil {
 			t.Fatalf("Apply(sweep): %v", err)
 		}
@@ -237,30 +244,27 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 			WritablePaths: []string{runtimeHome},
 			ReadOnlyPaths: []string{settings},
 		}, ApplyOptions{RequireEnforcement: true})
+		if stdApplied.Cleanup != nil {
+			defer stdApplied.Cleanup()
+		}
 		if err != nil {
-			sweepApplied.Cleanup()
 			t.Fatalf("Apply(standard under sweep): %v", err)
 		}
 
 		if err := os.WriteFile(sibling, []byte("should-fail\n"), 0o600); err == nil {
-			stdApplied.Cleanup()
-			sweepApplied.Cleanup()
 			t.Fatal("sibling became writable while ancestor ReadOnlySweep was still active")
 		}
 
 		sweepApplied.Cleanup()
 
 		if err := os.WriteFile(sibling, []byte("writable-after-sweep\n"), 0o600); err != nil {
-			stdApplied.Cleanup()
 			t.Fatalf("sibling stayed read-only after ancestor sweep released: %v", err)
 		}
 		tmpCred := filepath.Join(claudeDir, ".credentials.json.tmp")
 		if err := os.WriteFile(tmpCred, []byte(`{"token":"new"}`), 0o600); err != nil {
-			stdApplied.Cleanup()
 			t.Fatalf("create sibling tmp after ancestor sweep released: %v", err)
 		}
 		if err := os.Rename(tmpCred, cred); err != nil {
-			stdApplied.Cleanup()
 			t.Fatalf("atomic replace sibling cred after ancestor sweep released: %v", err)
 		}
 		assertRestrictedChildBlockedDeleteAndRename(t, settings)
@@ -303,6 +307,9 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 					WritablePaths: []string{runtimeHome},
 					ReadOnlyPaths: []string{settings},
 				}, ApplyOptions{RequireEnforcement: true})
+				if stdApplied.Cleanup != nil {
+					defer stdApplied.Cleanup()
+				}
 				if err != nil {
 					t.Fatalf("Apply(standard): %v", err)
 				}
@@ -310,28 +317,26 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 					ReadOnlySweep: true,
 					ReadOnlyPaths: []string{runtimeHome},
 				}, ApplyOptions{RequireEnforcement: true})
+				if sweepApplied.Cleanup != nil {
+					defer sweepApplied.Cleanup()
+				}
 				if err != nil {
-					stdApplied.Cleanup()
 					t.Fatalf("Apply(sweep): %v", err)
 				}
 
 				if err := os.WriteFile(sibling, []byte("blocked-by-sweep\n"), 0o600); err == nil {
-					sweepApplied.Cleanup()
-					stdApplied.Cleanup()
 					t.Fatal("sibling was writable while concurrent ReadOnlySweep was active")
 				}
 
 				if releasePinFirst {
 					stdApplied.Cleanup()
 					if err := os.WriteFile(sibling, []byte("still-blocked\n"), 0o600); err == nil {
-						sweepApplied.Cleanup()
 						t.Fatal("releasing ParentPin weakened active ReadOnlySweep")
 					}
 					sweepApplied.Cleanup()
 				} else {
 					sweepApplied.Cleanup()
 					if err := os.WriteFile(sibling, []byte("writable-after-sweep\n"), 0o600); err != nil {
-						stdApplied.Cleanup()
 						t.Fatalf("sibling remained read-only after sweep downgrade to ParentPin: %v", err)
 					}
 					assertRestrictedChildBlockedDeleteAndRename(t, settings)
@@ -702,10 +707,16 @@ func TestWindowsParentPinDowngradeFailsClosedOnMissingOrMismatchedTarget(t *test
 				t.Fatalf("sealReadOnlyPathLease: %v", err)
 			}
 
+			dirShortNorm := normalizeWindowsSealPath(dir)
+			dirLongNorm := dirShortNorm
+			if longAlias := expandWindowsLongPathAlias(dir); longAlias != "" {
+				dirLongNorm = normalizeWindowsSealPath(longAlias)
+			}
 			origOpen := openPinnedWindowsTargetFn
 			injectFault := true
 			openPinnedWindowsTargetFn = func(rawPath string, access uint32) (*pinnedWindowsTarget, error) {
-				if injectFault && strings.EqualFold(filepath.Clean(rawPath), filepath.Clean(dir)) {
+				norm := normalizeWindowsSealPath(rawPath)
+				if injectFault && (norm == dirShortNorm || norm == dirLongNorm) {
 					if tc.fault == "missing" {
 						return nil, &os.PathError{Op: "open target", Path: rawPath, Err: windows.ERROR_FILE_NOT_FOUND}
 					}

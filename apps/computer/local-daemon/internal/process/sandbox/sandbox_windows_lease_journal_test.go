@@ -37,8 +37,8 @@ func TestWindowsACLJournalMultiOwnerRegisterReleaseAndLocking(t *testing.T) {
 		t.Fatalf("registerOwner(A) = %+v", regA)
 	}
 
-	// Owner B sees an already-sealed DACL on disk and tries to register its own
-	// snapshot; registerOwner must preserve Owner A's immutable OriginalSDDL.
+	// Owner B sees an already-sealed DACL on disk; registerOwner must preserve
+	// Owner A's immutable OriginalSDDL and never overwrite it.
 	baselineB := baselineA
 	baselineB.OriginalSDDL = "D:P(A;;0x001200a9;;;S-1-5-21-1)"
 	baselineB.OriginalProtected = true
@@ -147,7 +147,7 @@ func TestWindowsACLJournalMultiOwnerRegisterReleaseAndLocking(t *testing.T) {
 		t.Fatalf("expected journal file removed, got %v", err)
 	}
 
-	// Dead owners are pruned on registerOwner while preserving the immutable baseline.
+	// Dead owners are pruned on registerOwner while preserving immutable baseline.
 	staleDead := windowsACLLeaseJournalOwner{PID: 9999, CreationTime: 1, InstanceID: "stale-dead", Mode: "read-only"}
 	if _, err := store.registerOwner(baselineA, staleDead, nil); err != nil {
 		t.Fatalf("registerOwner(staleDead): %v", err)
@@ -173,15 +173,14 @@ func TestWindowsACLJournalMultiOwnerRegisterReleaseAndLocking(t *testing.T) {
 	}
 }
 
-func TestWindowsACLJournalBaselineCaptureRunsInsidePerObjectLockAndMixedModeDowngrade(t *testing.T) {
-	journalDir := filepath.Join(t.TempDir(), "acl-capture-lock")
+func TestWindowsACLJournalApplyAndCaptureStrictlyInsideLockAndLocalModeUpgrades(t *testing.T) {
+	journalDir := filepath.Join(t.TempDir(), "acl-lock-apply")
 	store := newWindowsACLJournalStore(journalDir)
 
 	var lockHeld atomic.Bool
-	var capturedUnderLock atomic.Bool
 	origLock := store.lockFn
-	store.lockFn = func(lockPath string) (func(), error) {
-		unlock, err := origLock(lockPath)
+	store.lockFn = func(dir, entryID string) (func(), error) {
+		unlock, err := origLock(dir, entryID)
 		if err != nil {
 			return nil, err
 		}
@@ -192,8 +191,8 @@ func TestWindowsACLJournalBaselineCaptureRunsInsidePerObjectLockAndMixedModeDown
 		}, nil
 	}
 
-	ownerA := windowsACLLeaseJournalOwner{PID: 4101, CreationTime: 1001, InstanceID: "a", Mode: "read-only"}
-	ownerB := windowsACLLeaseJournalOwner{PID: 4102, CreationTime: 1002, InstanceID: "b", Mode: "read-only"}
+	peerRO := windowsACLLeaseJournalOwner{PID: 4101, CreationTime: 1001, InstanceID: "peer-ro", Mode: "read-only"}
+	localPin := windowsACLLeaseJournalOwner{PID: 4102, CreationTime: 1002, InstanceID: "local", Mode: "parent-pin"}
 	base := windowsACLJournalEntry{
 		CanonicalPath:      `C:\rh\.claude`,
 		NormalizedPath:     `c:\rh\.claude`,
@@ -202,60 +201,132 @@ func TestWindowsACLJournalBaselineCaptureRunsInsidePerObjectLockAndMixedModeDown
 		FileIndexLow:       0x88,
 	}
 
-	reg, err := store.registerOwnerWithCapture(base, ownerA, nil, func() (windowsACLJournalCapturedBaseline, error) {
-		capturedUnderLock.Store(lockHeld.Load())
-		return windowsACLJournalCapturedBaseline{
-			origSDDL:      "D:",
-			origProtected: false,
-			parentPinSDDL: "D:P(A;;0x001201bf;;;S-1-5-21-1)(A;OICIIO;FA;;;S-1-5-21-1)",
-		}, nil
+	// 1. First owner: captureFreshBaselineFn AND applyInsideLockFn MUST run inside lock.
+	var capturedUnderLock, appliedUnderLock bool
+	regPeer, err := store.acquireOwnerAndApply(base, peerRO, nil, windowsACLJournalAcquireHooks{
+		captureFreshBaselineFn: func() (windowsACLJournalCapturedBaseline, error) {
+			capturedUnderLock = lockHeld.Load()
+			return windowsACLJournalCapturedBaseline{
+				origSDDL:      "D:",
+				origProtected: false,
+				parentPinSDDL: "D:P(A;;0x001201bf;;;S-1-5-21-1)(A;OICIIO;FA;;;S-1-5-21-1)",
+			}, nil
+		},
+		applyInsideLockFn: func(effectiveMode windowsSealMode, _ windowsACLJournalEntry) error {
+			appliedUnderLock = lockHeld.Load()
+			if effectiveMode != windowsSealModeReadOnly {
+				return errors.New("expected read-only effective mode")
+			}
+			return nil
+		},
 	})
 	if err != nil {
-		t.Fatalf("registerOwnerWithCapture: %v", err)
+		t.Fatalf("acquireOwnerAndApply(peerRO): %v", err)
 	}
-	if !capturedUnderLock.Load() {
-		t.Fatal("captureBaselineFn was NOT invoked inside per-object cross-process lock")
-	}
-
-	// Register live peer ownerB also in ReadOnly mode.
-	if _, err := store.registerOwnerWithCapture(base, ownerB, nil, func() (windowsACLJournalCapturedBaseline, error) {
-		return windowsACLJournalCapturedBaseline{origSDDL: "D:P(WRONG)", origProtected: true}, nil
-	}); err != nil {
-		t.Fatalf("registerOwnerWithCapture(B): %v", err)
+	if !capturedUnderLock || !appliedUnderLock {
+		t.Fatalf("expected capture (%v) and apply (%v) strictly inside lock", capturedUnderLock, appliedUnderLock)
 	}
 
-	// Owner A downgrades locally ReadOnly -> ParentPin while Owner B still holds ReadOnly:
-	// disk MUST NOT be downgraded (applyFn must not run!) and effectiveMode stays ReadOnly.
-	livenessBothAlive := func(int, uint64) windowsProcessLiveness { return windowsProcessAlive }
-	applyCalled := false
-	effMode, err := store.updateOwnerMode(reg.entryID, ownerA, windowsSealModeParentPin, livenessBothAlive, func(windowsSealMode, string) (bool, error) {
-		applyCalled = true
-		return true, nil
+	// 2. Second owner (localPin) on existing journal: MUST NOT call captureFreshBaselineFn
+	// (reads existing live journal FIRST) and MUST preserve OriginalSDDL!
+	freshCaptureCalled := false
+	var secondEffective windowsSealMode
+	regLocal, err := store.acquireOwnerAndApply(base, localPin, nil, windowsACLJournalAcquireHooks{
+		captureFreshBaselineFn: func() (windowsACLJournalCapturedBaseline, error) {
+			freshCaptureCalled = true
+			return windowsACLJournalCapturedBaseline{origSDDL: "POISONED", origProtected: true}, nil
+		},
+		deriveExistingSDDLsFn: func(existing windowsACLJournalEntry) (string, error) {
+			if existing.OriginalSDDL != "D:" || existing.OriginalProtected {
+				return "", errors.New("existing immutable baseline altered")
+			}
+			return existing.ParentPinSDDL, nil
+		},
+		applyInsideLockFn: func(effectiveMode windowsSealMode, _ windowsACLJournalEntry) error {
+			if !lockHeld.Load() {
+				return errors.New("apply not under lock")
+			}
+			secondEffective = effectiveMode
+			return nil
+		},
 	})
-	if err != nil || effMode != windowsSealModeReadOnly || applyCalled {
-		t.Fatalf("downgrade under live ReadOnly peer: effMode=%v applyCalled=%v err=%v", effMode, applyCalled, err)
+	if err != nil {
+		t.Fatalf("acquireOwnerAndApply(localPin): %v", err)
+	}
+	if freshCaptureCalled {
+		t.Fatal("captureFreshBaselineFn must NEVER run when a live journal entry already exists")
+	}
+	if regLocal.origSDDL != "D:" || regLocal.origProtected || secondEffective != windowsSealModeReadOnly {
+		t.Fatalf("unexpected second acquire result: reg=%+v eff=%v", regLocal, secondEffective)
 	}
 
-	// Now Owner B releases its ReadOnly lease -> remaining Owner A holds ParentPin,
-	// so Owner B MUST downgrade disk from ReadOnly to ParentPin!
-	var downgradedTo string
+	// 3. P1-2: Local owner upgrades its own mode ParentPin -> ReadOnly even though
+	// disk is ALREADY ReadOnly from peerRO! When peerRO later releases, disk MUST
+	// STAY ReadOnly (NO downgrade!) because local owner recorded ReadOnly!
+	livenessBothAlive := func(int, uint64) windowsProcessLiveness { return windowsProcessAlive }
+	effMode, err := store.updateOwnerMode(regPeer.entryID, localPin, windowsSealModeReadOnly, livenessBothAlive, nil)
+	if err != nil || effMode != windowsSealModeReadOnly {
+		t.Fatalf("updateOwnerMode(local -> ReadOnly): eff=%v err=%v", effMode, err)
+	}
+	downgradeCalled := false
 	otherRemain, remMode, err := store.releaseOwnerAndRestore(
-		reg.entryID,
-		ownerB,
+		regPeer.entryID,
+		peerRO,
 		"",
 		false,
 		livenessBothAlive,
-		func(pinSDDL string) error {
-			downgradedTo = pinSDDL
+		func(string) error {
+			downgradeCalled = true
 			return nil
 		},
 		func(string, bool) (bool, error) {
-			t.Fatal("must not restore full baseline while Owner A holds ParentPin")
+			t.Fatal("must not restore full baseline while local owner holds ReadOnly")
 			return false, nil
 		},
 	)
-	if err != nil || !otherRemain || remMode != windowsSealModeParentPin || downgradedTo == "" {
-		t.Fatalf("release Owner B while Owner A ParentPin: otherRemain=%v remMode=%v downgradedTo=%q err=%v", otherRemain, remMode, downgradedTo, err)
+	if err != nil || !otherRemain || remMode != windowsSealModeReadOnly || downgradeCalled {
+		t.Fatalf("peer release wrongly downgraded active local ReadOnly: otherRemain=%v remMode=%v downgradeCalled=%v err=%v", otherRemain, remMode, downgradeCalled, err)
+	}
+
+	// Verify inspectEffectiveMode observes surviving live mode, dead-owner clear, and missing entry.
+	inspectedLive, err := store.inspectEffectiveMode(regPeer.entryID, livenessBothAlive)
+	if err != nil || inspectedLive != windowsSealModeReadOnly {
+		t.Fatalf("inspectEffectiveMode(live) = (%v, %v), want (read-only, nil)", inspectedLive, err)
+	}
+	inspectedDead, err := store.inspectEffectiveMode(regPeer.entryID, func(int, uint64) windowsProcessLiveness { return windowsProcessDead })
+	if err != nil || inspectedDead != windowsSealModeNone {
+		t.Fatalf("inspectEffectiveMode(all dead) = (%v, %v), want (none, nil)", inspectedDead, err)
+	}
+	inspectedMissing, err := store.inspectEffectiveMode("nonexistent-entry-id", livenessBothAlive)
+	if err != nil || inspectedMissing != windowsSealModeNone {
+		t.Fatalf("inspectEffectiveMode(missing) = (%v, %v), want (none, nil)", inspectedMissing, err)
+	}
+
+	// 4. Failed apply inside acquireOwnerAndApply runs rollbackIfSoleOwnerFn strictly INSIDE lock.
+	soleBase := base
+	soleBase.FileIndexLow = 0x99
+	applyErr := errors.New("apply failure")
+	var rollbackUnderLock bool
+	_, err = store.acquireOwnerAndApply(soleBase, peerRO, nil, windowsACLJournalAcquireHooks{
+		captureFreshBaselineFn: func() (windowsACLJournalCapturedBaseline, error) {
+			return windowsACLJournalCapturedBaseline{origSDDL: "D:", origProtected: false}, nil
+		},
+		applyInsideLockFn: func(windowsSealMode, windowsACLJournalEntry) error {
+			return applyErr
+		},
+		rollbackIfSoleOwnerFn: func(origSDDL string, origProt bool) (bool, error) {
+			rollbackUnderLock = lockHeld.Load()
+			if origSDDL != "D:" || origProt {
+				return false, errors.New("wrong rollback baseline")
+			}
+			return true, nil
+		},
+	})
+	if !errors.Is(err, applyErr) || !rollbackUnderLock {
+		t.Fatalf("expected wrapped applyErr with rollback under lock: err=%v rollbackUnderLock=%v", err, rollbackUnderLock)
+	}
+	if _, statErr := os.Stat(store.entryPath(soleBase.filename())); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected failed sole acquire journal removed, got %v", statErr)
 	}
 }
 
@@ -266,8 +337,8 @@ func TestWindowsACLJournalCrossProcessLockSerializesConcurrentOwners(t *testing.
 	var inCritical atomic.Int32
 	var overlapDetected atomic.Bool
 	origLock := store.lockFn
-	store.lockFn = func(lockPath string) (func(), error) {
-		unlock, err := origLock(lockPath)
+	store.lockFn = func(dir, entryID string) (func(), error) {
+		unlock, err := origLock(dir, entryID)
 		if err != nil {
 			return nil, err
 		}
@@ -359,21 +430,41 @@ func TestWindowsACLJournalValidationOversizeCapAndMandatoryFileID(t *testing.T) 
 		})
 	}
 
-	// 2. Symmetric 64 KiB cap enforced BEFORE creating journal dir or .lock file on disk.
-	oversizeDir := filepath.Join(t.TempDir(), "acl-oversize")
-	oversizeStore := newWindowsACLJournalStore(oversizeDir)
-	oversizeEntry := windowsACLJournalEntry{
-		CanonicalPath:      `C:\rh\settings.json`,
-		NormalizedPath:     `c:\rh\settings.json`,
-		VolumeSerialNumber: 0x1234,
-		FileIndexLow:       0x5678,
-		OriginalSDDL:       "D:P" + strings.Repeat("(A;;FA;;;SY)", maxWindowsACLLeaseJournalBytes/10),
-	}
-	if _, err := oversizeStore.registerOwner(oversizeEntry, validOwner, nil); !errors.Is(err, errWindowsJournalOversize) {
-		t.Fatalf("oversize registerOwner = %v, want errWindowsJournalOversize", err)
-	}
-	if entries, statErr := os.ReadDir(oversizeDir); !errors.Is(statErr, os.ErrNotExist) && len(entries) > 0 {
-		t.Fatalf("oversize write must not create ANY .json or .lock files on disk; found %d entries", len(entries))
+	// 2. P2-5: Symmetric 64 KiB cap on BOTH static AND dynamic captured SDDL
+	// leaves ZERO files (.json or .lock) in the journal directory!
+	for _, dynamicCapture := range []bool{false, true} {
+		label := "static_oversize"
+		if dynamicCapture {
+			label = "dynamic_captured_oversize"
+		}
+		t.Run(label, func(t *testing.T) {
+			oversizeDir := filepath.Join(t.TempDir(), "acl-oversize")
+			oversizeStore := newWindowsACLJournalStore(oversizeDir)
+			hugeSDDL := "D:P" + strings.Repeat("(A;;FA;;;SY)", maxWindowsACLLeaseJournalBytes/10)
+			entry := windowsACLJournalEntry{
+				CanonicalPath:      `C:\rh\settings.json`,
+				NormalizedPath:     `c:\rh\settings.json`,
+				VolumeSerialNumber: 0x1234,
+				FileIndexLow:       0x5678,
+			}
+			var err error
+			if dynamicCapture {
+				_, err = oversizeStore.acquireOwnerAndApply(entry, validOwner, nil, windowsACLJournalAcquireHooks{
+					captureFreshBaselineFn: func() (windowsACLJournalCapturedBaseline, error) {
+						return windowsACLJournalCapturedBaseline{origSDDL: hugeSDDL, origProtected: true}, nil
+					},
+				})
+			} else {
+				entry.OriginalSDDL = hugeSDDL
+				_, err = oversizeStore.registerOwner(entry, validOwner, nil)
+			}
+			if !errors.Is(err, errWindowsJournalOversize) {
+				t.Fatalf("%s err = %v, want errWindowsJournalOversize", label, err)
+			}
+			if entries, statErr := os.ReadDir(oversizeDir); !errors.Is(statErr, os.ErrNotExist) && len(entries) > 0 {
+				t.Fatalf("%s must leave 0 files (.json or .lock) on disk; found %d entries", label, len(entries))
+			}
+		})
 	}
 
 	// 3. Recovery rejects legacy v1 schema, zero-File-ID, and >64 KiB files without mutating disk.
@@ -421,6 +512,7 @@ func TestRecoverWindowsACLJournalEntriesThreeStateLivenessMultiOwnerAndOrdering(
 	liveRO := windowsACLLeaseJournalOwner{PID: 7000, CreationTime: 9999, InstanceID: "live-ro", Mode: "read-only"}
 	livePin := windowsACLLeaseJournalOwner{PID: 7001, CreationTime: 9998, InstanceID: "live-pin", Mode: "parent-pin"}
 	unknownRO := windowsACLLeaseJournalOwner{PID: 8000, CreationTime: 8888, InstanceID: "elevated-denied", Mode: "read-only"}
+	unknownPin := windowsACLLeaseJournalOwner{PID: 8001, CreationTime: 8887, InstanceID: "elevated-pin", Mode: "parent-pin"}
 
 	register := func(path string, isDir bool, fidLow uint32, owners ...windowsACLLeaseJournalOwner) {
 		base := windowsACLJournalEntry{
@@ -452,6 +544,9 @@ func TestRecoverWindowsACLJournalEntriesThreeStateLivenessMultiOwnerAndOrdering(
 	register(`C:\shared\unknown.json`, false, 14, deadRO, unknownRO)
 	// Multi-owner [dead ReadOnly, live ParentPin] on a dir: MUST downgrade disk ReadOnly -> ParentPin!
 	register(`C:\shared\mixed-dir`, true, 18, deadRO, livePin)
+	// P2-3: Multi-owner [dead ReadOnly, unknown ParentPin] on a dir: MUST tally SkippedUnknownOwner
+	// BEFORE early return even when downgrade runs!
+	register(`C:\shared\unknown-pin-dir`, true, 19, deadRO, unknownPin)
 	// Missing target, mismatched target, and transient failure (all dead).
 	register(`C:\gone\settings.json`, false, 15, deadRO)
 	register(`C:\swapped\settings.json`, false, 16, deadRO)
@@ -461,7 +556,7 @@ func TestRecoverWindowsACLJournalEntriesThreeStateLivenessMultiOwnerAndOrdering(
 		switch {
 		case (pid == liveRO.PID && ct == liveRO.CreationTime) || (pid == livePin.PID && ct == livePin.CreationTime):
 			return windowsProcessAlive
-		case pid == unknownRO.PID && ct == unknownRO.CreationTime:
+		case (pid == unknownRO.PID && ct == unknownRO.CreationTime) || (pid == unknownPin.PID && ct == unknownPin.CreationTime):
 			return windowsProcessUnknown
 		default:
 			return windowsProcessDead
@@ -497,12 +592,12 @@ func TestRecoverWindowsACLJournalEntriesThreeStateLivenessMultiOwnerAndOrdering(
 	if !errors.Is(err, transientErr) {
 		t.Fatalf("recover err = %v, want wrapped %v", err, transientErr)
 	}
-	if summary.Recovered != 3 || summary.Downgraded != 1 || summary.CleanedMissing != 1 || summary.CleanedMismatch != 1 ||
-		summary.SkippedLiveOwner != 2 || summary.SkippedUnknownOwner != 1 || summary.Failed != 1 {
+	if summary.Recovered != 3 || summary.Downgraded != 2 || summary.CleanedMissing != 1 || summary.CleanedMismatch != 1 ||
+		summary.SkippedLiveOwner != 2 || summary.SkippedUnknownOwner != 2 || summary.Failed != 1 {
 		t.Fatalf("unexpected recovery summary: %+v", summary)
 	}
-	if !slices.Equal(downgradedDirs, []string{`C:\shared\mixed-dir`}) {
-		t.Fatalf("expected mixed-dir downgraded from dead ReadOnly to live ParentPin, got %v", downgradedDirs)
+	if !slices.Contains(downgradedDirs, `C:\shared\mixed-dir`) || !slices.Contains(downgradedDirs, `C:\shared\unknown-pin-dir`) {
+		t.Fatalf("expected mixed-dir and unknown-pin-dir downgraded, got %v", downgradedDirs)
 	}
 
 	rhIdx := slices.Index(visitOrder, `C:\rh`)
@@ -510,9 +605,6 @@ func TestRecoverWindowsACLJournalEntriesThreeStateLivenessMultiOwnerAndOrdering(
 	settingsIdx := slices.Index(visitOrder, `C:\rh\.claude\settings.json`)
 	if rhIdx < 0 || claudeIdx < 0 || settingsIdx < 0 || !(rhIdx < claudeIdx && claudeIdx < settingsIdx) {
 		t.Fatalf("expected shallowest-first recovery order rh -> .claude -> settings.json, got %v", visitOrder)
-	}
-	if slices.Contains(visitOrder, `C:\shared\live.json`) || slices.Contains(visitOrder, `C:\shared\unknown.json`) || slices.Contains(visitOrder, `C:\shared\mixed-dir`) {
-		t.Fatalf("live/unknown/mixed entries must never call full restoreFn: %v", visitOrder)
 	}
 
 	// Verify dead owners were pruned while surviving live/unknown owners remained.
@@ -524,8 +616,8 @@ func TestRecoverWindowsACLJournalEntriesThreeStateLivenessMultiOwnerAndOrdering(
 	for _, r := range remaining {
 		remByPath[r.entry.CanonicalPath] = r.entry
 	}
-	if len(remByPath) != 4 {
-		t.Fatalf("expected 4 remaining journal entries (live, unknown, mixed-dir, transient), got %d", len(remByPath))
+	if len(remByPath) != 5 {
+		t.Fatalf("expected 5 remaining journal entries, got %d", len(remByPath))
 	}
 	if !slices.Equal(remByPath[`C:\shared\live.json`].Owners, []windowsACLLeaseJournalOwner{liveRO}) {
 		t.Fatalf("dead owner not pruned from live.json: %+v", remByPath[`C:\shared\live.json`].Owners)
@@ -536,6 +628,9 @@ func TestRecoverWindowsACLJournalEntriesThreeStateLivenessMultiOwnerAndOrdering(
 	if !slices.Equal(remByPath[`C:\shared\mixed-dir`].Owners, []windowsACLLeaseJournalOwner{livePin}) {
 		t.Fatalf("dead ReadOnly owner not pruned from mixed-dir: %+v", remByPath[`C:\shared\mixed-dir`].Owners)
 	}
+	if !slices.Equal(remByPath[`C:\shared\unknown-pin-dir`].Owners, []windowsACLLeaseJournalOwner{unknownPin}) {
+		t.Fatalf("dead ReadOnly owner not pruned from unknown-pin-dir: %+v", remByPath[`C:\shared\unknown-pin-dir`].Owners)
+	}
 
 	// Retry clears transient failure while still respecting live and unknown owners.
 	failTransient = false
@@ -543,7 +638,7 @@ func TestRecoverWindowsACLJournalEntriesThreeStateLivenessMultiOwnerAndOrdering(
 	if err2 != nil {
 		t.Fatalf("second recovery err = %v, want nil", err2)
 	}
-	if summary2.Recovered != 1 || summary2.Downgraded != 0 || summary2.SkippedLiveOwner != 2 || summary2.SkippedUnknownOwner != 1 || summary2.Failed != 0 {
+	if summary2.Recovered != 1 || summary2.Downgraded != 0 || summary2.SkippedLiveOwner != 2 || summary2.SkippedUnknownOwner != 2 || summary2.Failed != 0 {
 		t.Fatalf("unexpected second recovery summary: %+v", summary2)
 	}
 }
