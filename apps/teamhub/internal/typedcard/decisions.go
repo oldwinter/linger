@@ -1075,25 +1075,28 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 // result, and hands it off. It returns the notice for a delegated Task's
 // AlterEgo, which the caller delivers.
 func (s *Service) RunDecision(ctx context.Context, decisionID string) (DecisionNotice, error) {
-	notice, _, _, err := s.runDecisionWithOutcome(ctx, decisionID)
-	return notice, err
+	notice, _, _, handOffErr, runErr := s.runDecisionWithOutcome(ctx, decisionID)
+	if handOffErr != nil {
+		return DecisionNotice{}, handOffErr
+	}
+	return notice, runErr
 }
 
-func (s *Service) runDecisionWithOutcome(ctx context.Context, decisionID string) (DecisionNotice, DecisionCleanupOutcome, string, error) {
+func (s *Service) runDecisionWithOutcome(ctx context.Context, decisionID string) (DecisionNotice, DecisionCleanupOutcome, string, error, error) {
 	endRun := s.beginActiveDecisionRun(decisionID)
 	defer endRun()
 	if handled, err := s.deliverHerdrAnswer(ctx, decisionID); handled || err != nil {
-		return DecisionNotice{}, DecisionCleanupOutcomeSkipped, "", err
+		return DecisionNotice{}, DecisionCleanupOutcomeSkipped, "", nil, err
 	}
 	if handled, err := s.deliverHerdrCoreAnswer(ctx, decisionID); handled || err != nil {
-		return DecisionNotice{}, DecisionCleanupOutcomeSkipped, "", err
+		return DecisionNotice{}, DecisionCleanupOutcomeSkipped, "", nil, err
 	}
 	claim, executor, run, err := s.claimDecision(ctx, decisionID)
 	if errors.Is(err, ErrNotFound) {
-		return DecisionNotice{}, DecisionCleanupOutcomeSkipped, "", nil
+		return DecisionNotice{}, DecisionCleanupOutcomeSkipped, "", nil, nil
 	}
 	if err != nil {
-		return DecisionNotice{}, DecisionCleanupOutcomeSkipped, "", err
+		return DecisionNotice{}, DecisionCleanupOutcomeSkipped, "", nil, err
 	}
 	var (
 		cleanupOutcome = DecisionCleanupOutcomeSkipped
@@ -1102,15 +1105,15 @@ func (s *Service) runDecisionWithOutcome(ctx context.Context, decisionID string)
 	)
 	if run {
 		if notice, ok, lockErr := s.checkClaimedDecisionPayloadLock(ctx, decisionID, claim); !ok {
-			return notice, DecisionCleanupOutcomeSkipped, "failed", lockErr
+			return notice, DecisionCleanupOutcomeSkipped, "failed", nil, lockErr
 		}
 		result, err := executor.Run(ctx, claim)
 		if err != nil {
-			return DecisionNotice{}, DecisionCleanupOutcomeSkipped, claim.Status, err
+			return DecisionNotice{}, DecisionCleanupOutcomeSkipped, claim.Status, nil, err
 		}
 		cleanupOutcome, finalStatus, cleanupErr, err = s.finishDecisionWithCleanup(ctx, claim, result)
 		if err != nil {
-			return DecisionNotice{}, DecisionCleanupOutcomeSkipped, claim.Status, err
+			return DecisionNotice{}, DecisionCleanupOutcomeSkipped, claim.Status, nil, err
 		}
 	} else if isTerminalCleanupStatus(claim.Status) &&
 		shouldRunDecisionCleanup(claim.Kind, claim.Status, claim.View, claim.Request, claim.Answer) {
@@ -1118,15 +1121,20 @@ func (s *Service) runDecisionWithOutcome(ctx context.Context, decisionID string)
 		if cleanupOutcome == DecisionCleanupOutcomeReconciled {
 			finalStatus = "succeeded"
 		}
+		// Never emit a definitive "not applied" notice for an already-failed
+		// Skill publish row while cleanup/replay verification was deferred.
+		if cleanupErr != nil && claim.Status == "failed" && isSkillPublishView(claim.Kind, claim.View) {
+			return DecisionNotice{}, cleanupOutcome, finalStatus, nil, cleanupErr
+		}
 	}
-	notice, err := s.HandOffDecision(ctx, decisionID)
-	if err != nil {
-		return DecisionNotice{}, cleanupOutcome, finalStatus, err
+	notice, handOffErr := s.HandOffDecision(ctx, decisionID)
+	if handOffErr != nil {
+		return DecisionNotice{}, cleanupOutcome, finalStatus, handOffErr, cleanupErr
 	}
 	if cleanupOutcome == DecisionCleanupOutcomeReconciled && notice.AlterEgoTaskID == "" {
 		_ = s.MarkReconciledNoticeDelivered(ctx, decisionID)
 	}
-	return notice, cleanupOutcome, finalStatus, cleanupErr
+	return notice, cleanupOutcome, finalStatus, nil, cleanupErr
 }
 
 // claimDecision marks an approved decision executing before its executor runs
@@ -1400,27 +1408,32 @@ type decisionRecord = store.ListDecisionsByMessagesRow
 // returned. It does nothing while the decision has not ended; an approved
 // Runtime permission has, for its Agent may retry now.
 func (s *Service) HandOffDecision(ctx context.Context, decisionID string) (DecisionNotice, error) {
+	notice, _, err := s.handOffDecisionWithOutcome(ctx, decisionID)
+	return notice, err
+}
+
+func (s *Service) handOffDecisionWithOutcome(ctx context.Context, decisionID string) (DecisionNotice, roomHandoffOutcome, error) {
 	tx, err := s.beginTx(ctx)
 	if err != nil {
-		return DecisionNotice{}, err
+		return DecisionNotice{}, roomHandoffOutcomeNone, err
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
 	location, err := queries.LocateDecision(ctx, decisionID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return DecisionNotice{}, nil
+		return DecisionNotice{}, roomHandoffOutcomeTerminalSkipped, nil
 	}
 	if err != nil {
-		return DecisionNotice{}, err
+		return DecisionNotice{}, roomHandoffOutcomeNone, err
 	}
 	if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+location.RoomID); err != nil {
-		return DecisionNotice{}, err
+		return DecisionNotice{}, roomHandoffOutcomeNone, err
 	}
-	notice, err := handOffDecisionInTxWithOptions(ctx, tx, decisionID, s.pool != nil)
+	notice, outcome, err := handOffDecisionInTxWithOptions(ctx, tx, decisionID, s.pool != nil)
 	if err != nil {
-		return DecisionNotice{}, err
+		return DecisionNotice{}, roomHandoffOutcomeNone, err
 	}
-	return notice, tx.Commit(ctx)
+	return notice, outcome, tx.Commit(ctx)
 }
 
 // handOffDecisionInTx is HandOffDecision in the caller's transaction. The
@@ -1428,10 +1441,11 @@ func (s *Service) HandOffDecision(ctx context.Context, decisionID string) (Decis
 // deterministic Message ID so retries never emit duplicate card advances or
 // duplicate wake Messages.
 func handOffDecisionInTx(ctx context.Context, tx pgx.Tx, decisionID string) (DecisionNotice, error) {
-	return handOffDecisionInTxWithOptions(ctx, tx, decisionID, false)
+	notice, _, err := handOffDecisionInTxWithOptions(ctx, tx, decisionID, false)
+	return notice, err
 }
 
-func handOffDecisionInTxWithOptions(ctx context.Context, tx pgx.Tx, decisionID string, recordRoomStatus bool) (DecisionNotice, error) {
+func handOffDecisionInTxWithOptions(ctx context.Context, tx pgx.Tx, decisionID string, recordRoomStatus bool) (DecisionNotice, roomHandoffOutcome, error) {
 	var decision decisionRecord
 	var notice DecisionNotice
 	var roomLive bool
@@ -1449,62 +1463,80 @@ func handOffDecisionInTxWithOptions(ctx context.Context, tx pgx.Tx, decisionID s
 		&decision.DeciderActorID, &decision.Status, &decision.Request, &decision.View, &decision.Answer, &decision.Result,
 		&decision.AlterEgoTaskID, &notice.AgentManagementID, &roomLive)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return DecisionNotice{}, nil
+		if recordRoomStatus {
+			if skipErr := recordRoomNotificationSkippedInTx(ctx, tx, decisionID, "room_deleted"); skipErr != nil {
+				return DecisionNotice{}, roomHandoffOutcomeNone, skipErr
+			}
+		}
+		return DecisionNotice{}, roomHandoffOutcomeTerminalSkipped, nil
 	}
 	if err != nil {
-		return DecisionNotice{}, err
+		return DecisionNotice{}, roomHandoffOutcomeNone, err
 	}
 	notice.DecisionID = decisionID
 	notice.Status = decisionNoticeStatus(decision.Status, decision.Result)
 	notice.AlterEgoTaskID = decision.AlterEgoTaskID.String
 	if !decisionEnded(decision.Status) && (decision.Kind != DecisionKindRuntimePermission || decision.Status != "approved") {
-		return DecisionNotice{}, nil
+		return DecisionNotice{}, roomHandoffOutcomeNone, nil
 	}
 	if notice.AlterEgoTaskID != "" && hasNotifiedDelegatedStatus(decision.Result, notice.Status) {
-		return DecisionNotice{}, nil
+		return DecisionNotice{}, roomHandoffOutcomeAlreadyDelivered, nil
 	}
 	if isNonBlockingSearchKeyTip(decision.Kind, decision.View) {
-		queries := store.New(tx)
-		if err := messagecreation.AdvanceCards(ctx, queries, decision.TenantID, decision.DeciderActorID, []string{decision.MessageID}); err != nil {
-			return DecisionNotice{}, err
+		if roomLive {
+			queries := store.New(tx)
+			if err := messagecreation.AdvanceCards(ctx, queries, decision.TenantID, decision.DeciderActorID, []string{decision.MessageID}); err != nil {
+				return DecisionNotice{}, roomHandoffOutcomeNone, err
+			}
 		}
-		return DecisionNotice{}, nil
+		return DecisionNotice{}, roomHandoffOutcomeNone, nil
 	}
 	notice.Text, err = decisionNoticeText(decisionID, decision)
 	if err != nil {
-		return DecisionNotice{}, err
+		return DecisionNotice{}, roomHandoffOutcomeNone, err
 	}
 	handoffMsgID := decisionHandoffMessageID(decisionID)
 	if notice.AlterEgoTaskID == "" && notice.Text != "" {
+		if !roomLive {
+			if recordRoomStatus && isSkillPublishView(decision.Kind, decision.View) {
+				if skipErr := recordRoomNotificationSkippedInTx(ctx, tx, decisionID, "room_deleted"); skipErr != nil {
+					return DecisionNotice{}, roomHandoffOutcomeNone, skipErr
+				}
+			}
+			return notice, roomHandoffOutcomeTerminalSkipped, nil
+		}
 		targetID, shouldPublish, resolveErr := resolveRoomHandoffPublishTarget(ctx, tx, decisionID, decision, notice.Status, recordRoomStatus)
 		if resolveErr != nil {
-			return DecisionNotice{}, resolveErr
+			return DecisionNotice{}, roomHandoffOutcomeNone, resolveErr
 		}
 		if !shouldPublish {
-			return notice, nil
+			return notice, roomHandoffOutcomeAlreadyDelivered, nil
 		}
 		handoffMsgID = targetID
 	}
 	queries := store.New(tx)
-	if err := messagecreation.AdvanceCards(ctx, queries, decision.TenantID, decision.DeciderActorID, []string{decision.MessageID}); err != nil {
-		return DecisionNotice{}, err
+	if roomLive {
+		if err := messagecreation.AdvanceCards(ctx, queries, decision.TenantID, decision.DeciderActorID, []string{decision.MessageID}); err != nil {
+			return DecisionNotice{}, roomHandoffOutcomeNone, err
+		}
 	}
 	if notice.AlterEgoTaskID == "" && notice.Text != "" && roomLive {
 		handoff, err := decisionHandoffWithID(ctx, queries, handoffMsgID, decision.TenantID, decision.RoomID, decision.MessageID,
 			decision.DeciderActorID, decision.RequestedByActorID, " "+notice.Text)
 		if err != nil {
-			return DecisionNotice{}, err
+			return DecisionNotice{}, roomHandoffOutcomeNone, err
 		}
 		if _, err := messagecreation.Publish(ctx, queries, handoff); err != nil {
-			return DecisionNotice{}, err
+			return DecisionNotice{}, roomHandoffOutcomeNone, err
 		}
 		if recordRoomStatus && isSkillPublishView(decision.Kind, decision.View) {
 			if err := recordRoomNotifiedStatusInTx(ctx, tx, decisionID, decision.Result, notice.Status); err != nil {
-				return DecisionNotice{}, err
+				return DecisionNotice{}, roomHandoffOutcomeNone, err
 			}
 		}
+		return notice, roomHandoffOutcomeDelivered, nil
 	}
-	return notice, nil
+	return notice, roomHandoffOutcomeNone, nil
 }
 
 func decisionEnded(status string) bool {

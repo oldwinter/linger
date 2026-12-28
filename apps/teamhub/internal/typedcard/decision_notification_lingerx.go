@@ -119,14 +119,35 @@ func isSkillPublishView(kind string, viewJSON json.RawMessage) bool {
 	return json.Unmarshal(viewJSON, &view) == nil && view.IsSkillAction()
 }
 
+type roomHandoffOutcome uint8
+
+const (
+	roomHandoffOutcomeNone roomHandoffOutcome = iota
+	roomHandoffOutcomeDelivered
+	roomHandoffOutcomeAlreadyDelivered
+	roomHandoffOutcomeTerminalSkipped
+)
+
 func decisionStatusHandoffMessageID(decisionID, noticeStatus string) string {
 	digest := sha256.Sum256([]byte("decision-handoff:" + decisionID + ":" + noticeStatus))
 	return "message_" + hex.EncodeToString(digest[:16])
 }
 
-func decisionRoomHandoffMessageID(decisionID, kind string, viewJSON json.RawMessage, noticeStatus string) string {
+// decisionRoomHandoffMessageID preserves BASE's exact decisionHandoffMessageID
+// for normal first terminal outcomes (direct succeeded, confirmed failed,
+// denied, expired, and all non-Skill decisions) so mixed-version BASE/new
+// deliveries never emit duplicate Room messages. Distinct status-scoped IDs
+// are used strictly for failed_pending_confirmation and for reconciled
+// failed->succeeded corrections (deterministic across retries and never blocked
+// when legacy BASE failed already occupied decisionHandoffMessageID).
+func decisionRoomHandoffMessageID(decisionID, kind string, viewJSON, resultJSON json.RawMessage, noticeStatus string) string {
 	if isSkillPublishView(kind, viewJSON) {
-		return decisionStatusHandoffMessageID(decisionID, noticeStatus)
+		if noticeStatus == "failed_pending_confirmation" {
+			return decisionStatusHandoffMessageID(decisionID, noticeStatus)
+		}
+		if noticeStatus == "succeeded" && isReconciledFromFailed(resultJSON) {
+			return decisionStatusHandoffMessageID(decisionID, "succeeded")
+		}
 	}
 	return decisionHandoffMessageID(decisionID)
 }
@@ -145,7 +166,7 @@ func resolveRoomHandoffPublishTarget(
 	if hasNotifiedRoomStatus(decision.Result, noticeStatus) {
 		return "", false, nil
 	}
-	targetID := decisionRoomHandoffMessageID(decisionID, decision.Kind, decision.View, noticeStatus)
+	targetID := decisionRoomHandoffMessageID(decisionID, decision.Kind, decision.View, decision.Result, noticeStatus)
 	var exists bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1)`, targetID).Scan(&exists); err != nil {
 		return "", false, err
@@ -158,43 +179,30 @@ func resolveRoomHandoffPublishTarget(
 		}
 		return "", false, nil
 	}
-	// Mixed-version BASE compatibility for Skill publish Room handoffs:
-	// unmodified BASE wrote non-pending terminal handoffs under legacy
-	// decisionHandoffMessageID(decisionID). If that legacy message already exists
-	// and this decision was neither reconciled from failed nor transitioned from
-	// pending to confirmed, suppress a duplicate Room message.
-	if isSkillPublishView(decision.Kind, decision.View) &&
-		noticeStatus != "failed_pending_confirmation" &&
-		!isReconciledFromFailed(decision.Result) &&
-		roomNotifiedStatus(decision.Result) == "" &&
-		!hasConfirmedFenceStatus(decision.Result) {
-		legacyID := decisionHandoffMessageID(decisionID)
-		var legacyExists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1)`, legacyID).Scan(&legacyExists); err != nil {
-			return "", false, err
-		}
-		if legacyExists {
-			if recordRoomStatus {
-				if err := recordRoomNotifiedStatusInTx(ctx, tx, decisionID, decision.Result, noticeStatus); err != nil {
-					return "", false, err
-				}
-			}
-			return "", false, nil
-		}
-	}
 	return targetID, true, nil
 }
 
-func hasConfirmedFenceStatus(resultJSON json.RawMessage) bool {
-	if len(resultJSON) == 0 {
-		return false
+func recordRoomNotificationSkippedInTx(ctx context.Context, tx pgx.Tx, decisionID, reason string) error {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return nil
 	}
-	var env map[string]any
-	if json.Unmarshal(resultJSON, &env) != nil || env == nil {
-		return false
+	stamp := time.Now().UTC().Format(time.RFC3339Nano)
+	patchJSON, err := json.Marshal(map[string]any{
+		"room_notification_skipped_reason": reason,
+		"room_notification_skipped_at":     stamp,
+	})
+	if err != nil {
+		return err
 	}
-	fs, _ := env["fence_status"].(string)
-	return strings.TrimSpace(fs) == "confirmed"
+	_, err = tx.Exec(ctx, `UPDATE decisions
+SET result = CASE
+		WHEN jsonb_typeof(result) = 'object' THEN result
+		ELSE '{}'::jsonb
+	END || $2::jsonb
+WHERE id = $1
+  AND alter_ego_task_id IS NULL`, decisionID, patchJSON)
+	return err
 }
 
 func recordRoomNotifiedStatusInTx(ctx context.Context, tx pgx.Tx, decisionID string, currentResult json.RawMessage, targetStatus string) error {

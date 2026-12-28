@@ -73,12 +73,18 @@ VALUES ($1, $2, $3, $4, 'personal_notice', 'decision_requested', 1)`,
 		t.Fatalf("R8-P1-1 collision: 2 distinct connection_auth decisions produced inputs=%d effectsDelta=%d, want (2, 2)",
 			len(inputs), f.countSubmitEffects(t)-baseEffects)
 	}
-	var backfilled int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM command_replays WHERE response_body::text LIKE '%backfilled_legacy%'`).Scan(&backfilled); err != nil {
+	var totalNoticeReplays, deliveredReplays, backfilled int
+	if err := pool.QueryRow(ctx, `SELECT count(*),
+       count(*) FILTER (WHERE convert_from(response_body, 'UTF8') = '{"delivered":true}'),
+       count(*) FILTER (WHERE convert_from(response_body, 'UTF8') LIKE '%backfilled_legacy%')
+FROM command_replays
+WHERE scope = $1
+  AND operation = $2`, "agent:"+f.agentMgmtID, "deliverDecisionNotice:"+f.taskID).Scan(&totalNoticeReplays, &deliveredReplays, &backfilled); err != nil {
 		t.Fatal(err)
 	}
-	if backfilled != 0 {
-		t.Fatalf("expected 0 backfilled_legacy receipts for distinct decision_connection rows, got %d", backfilled)
+	if totalNoticeReplays != 2 || deliveredReplays != 2 || backfilled != 0 {
+		t.Fatalf("expected 2 delivered and 0 backfilled_legacy receipts for distinct decision_connection rows, got total=%d delivered=%d backfilled=%d",
+			totalNoticeReplays, deliveredReplays, backfilled)
 	}
 
 	// Retrying both decisions must NOT emit any 3rd or 4th input!

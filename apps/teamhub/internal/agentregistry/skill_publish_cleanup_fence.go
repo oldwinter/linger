@@ -373,7 +373,7 @@ func allStagedKeysDeleted(requiredKeys []string, deletedSet map[string]struct{})
 	return true
 }
 
-func hasPendingFenceStatus(resultJSON json.RawMessage) bool {
+func hasConfirmedFenceStatus(resultJSON json.RawMessage) bool {
 	if len(resultJSON) == 0 {
 		return false
 	}
@@ -382,7 +382,7 @@ func hasPendingFenceStatus(resultJSON json.RawMessage) bool {
 		return false
 	}
 	fs, _ := env["fence_status"].(string)
-	return strings.TrimSpace(fs) == "pending"
+	return strings.TrimSpace(fs) == "confirmed"
 }
 
 func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult json.RawMessage) ([]byte, error) {
@@ -396,7 +396,14 @@ func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult jso
 	if len(prevResult) > 0 {
 		var prev map[string]any
 		if json.Unmarshal(prevResult, &prev) == nil && prev != nil {
-			for _, field := range []string{"delegated_notified_at", "delegated_notified_status", "room_notified_at", "room_notified_status"} {
+			for _, field := range []string{
+				"delegated_notified_at",
+				"delegated_notified_status",
+				"room_notified_at",
+				"room_notified_status",
+				"room_notification_skipped_reason",
+				"room_notification_skipped_at",
+			} {
 				if val, ok := prev[field].(string); ok && strings.TrimSpace(val) != "" {
 					stored[field] = val
 				}
@@ -583,10 +590,11 @@ WHERE id = $1
 			}
 			return typedcard.DecisionCleanupOutcomeSkipped, nil
 		}
-		// Exhaustive fencing succeeded with no late publication: transition a
-		// previously pending fence_status to confirmed so Room and delegated
-		// Task notices advance to definitive non-application.
-		if dbStatus == "failed" && hasPendingFenceStatus(dbResult) {
+		// Exhaustive fencing succeeded with no late publication: mark
+		// fence_status confirmed (both for previously pending failures and for
+		// legacy unverified failed rows) so Room and delegated Task notices
+		// advance to definitive non-application only after replay verification.
+		if dbStatus == "failed" && !hasConfirmedFenceStatus(dbResult) {
 			if _, execErr := tx.Exec(batchCtx, `UPDATE decisions
 SET result = CASE
 		WHEN jsonb_typeof(result) = 'object' THEN result
@@ -701,17 +709,20 @@ func (s *Service) ReconcileCommittedSkillPublishInTx(ctx context.Context, tx pgx
 	if err != nil {
 		return typedcard.DecisionResult{}, false, err
 	}
-	if completedReplay && len(pub.PackageSHA256) == 64 {
-		replayed, found, replayErr := s.lookupCommittedSkillPublishReplayWithDB(ctx, tx, claim, pub)
-		if replayErr != nil {
-			return typedcard.DecisionResult{}, false, replayErr
-		}
-		if found {
-			if delErr := deleteInsertedSkillPublishFencesInTx(ctx, tx, claim.TenantID, claim.RequestedByActorID, claim.ID, insertedScopes); delErr != nil {
-				return typedcard.DecisionResult{}, false, delErr
+	if completedReplay {
+		if len(pub.PackageSHA256) == 64 {
+			replayed, found, replayErr := s.lookupCommittedSkillPublishReplayWithDB(ctx, tx, claim, pub)
+			if replayErr != nil {
+				return typedcard.DecisionResult{}, false, replayErr
 			}
-			return replayed, true, nil
+			if found {
+				if delErr := deleteInsertedSkillPublishFencesInTx(ctx, tx, claim.TenantID, claim.RequestedByActorID, claim.ID, insertedScopes); delErr != nil {
+					return typedcard.DecisionResult{}, false, delErr
+				}
+				return replayed, true, nil
+			}
 		}
+		return typedcard.DecisionResult{}, false, nil
 	}
-	return typedcard.DecisionResult{}, false, nil
+	return typedcard.DecisionResult{Status: "failed", FenceStatus: "confirmed"}, true, nil
 }

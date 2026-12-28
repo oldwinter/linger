@@ -132,14 +132,15 @@ WHERE id = $1`, decisionID, patchJSON)
 //  4. Persists task_input_revisions, submit_agent_turn effect, command_replays,
 //     and decisions.result.delegated_notified_status atomically.
 //
-// Rolling-upgrade deployment boundary: BASE->new (including concurrent
-// BASE-locked-first) and new->new deliveries are strictly deduplicated per
-// (decisionID, noticeStatus). Unmodified pre-#2994 BASE SendSystemInput only
-// verifies the Task exists and is not canceled before appending without
-// checking decisions or command_replays (so pre-#2994 BASE->BASE already
-// duplicated notifications on retry). Operators requiring zero duplicate
-// notifications across a mixed-version cutover must drain in-flight pre-#2994
-// decision.run workers before deploying this binary.
+// Rolling-upgrade deployment boundary: new->new deliveries are strictly
+// deduplicated per (decisionID, noticeStatus) for every decision kind, and
+// cross-version BASE->new legacy backfill applies only to ID-bearing
+// agent_change (skill_publish) decisions whose canonical body embeds
+// decisionID. Legacy non-ID-bearing decisions (such as connection_auth) and
+// unmodified pre-#2994 BASE SendSystemInput (which only verifies the Task
+// exists and is not canceled without checking decisions or command_replays)
+// require draining in-flight pre-#2994 decision.run workers during cutover
+// when zero duplicate retry inputs are required.
 func (s *Service) SendDecisionSystemInput(
 	ctx context.Context,
 	decisionID, noticeStatus, agentManagementID, taskID, body string,
