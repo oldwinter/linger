@@ -1052,6 +1052,7 @@ export function DocumentVersionPreview({
             documentId={document.id}
             documentTitle={documentTitle}
             filename={previewFilename}
+            key={`${document.id}:${preview.version.id ?? versionId ?? ""}`}
             kind={preview.decision.kind}
             mediaType={resolveArtifactPreviewMediaType(
               previewFilename,

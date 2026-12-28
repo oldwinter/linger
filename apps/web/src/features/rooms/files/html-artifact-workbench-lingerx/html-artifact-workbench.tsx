@@ -566,6 +566,39 @@ function useWorkbenchBridge({
   }, [closeBridgePort, instrumentedSrcDoc, isInstrumented, nonce]);
 }
 
+const FOREGROUND_MODAL_SELECTOR =
+  'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+
+function isVisibleModalElement(element: Element): boolean {
+  if (!element.isConnected) return false;
+  if (element instanceof HTMLElement && element.hidden) return false;
+  if (element.closest("[hidden], [aria-hidden='true']")) return false;
+  return true;
+}
+
+function hasForegroundModalDialog(workbenchRoot: HTMLElement | null): boolean {
+  if (typeof document === "undefined") return false;
+  if (hasOpenModalDialog()) {
+    const candidates = document.querySelectorAll(FOREGROUND_MODAL_SELECTOR);
+    for (const el of candidates) {
+      if (!isVisibleModalElement(el)) continue;
+      if (workbenchRoot && el.contains(workbenchRoot)) continue;
+      return true;
+    }
+    return false;
+  }
+  const candidates = document.querySelectorAll(FOREGROUND_MODAL_SELECTOR);
+  for (const el of candidates) {
+    if (!isVisibleModalElement(el)) continue;
+    if (el.tagName === "DIALOG" && el.getAttribute("role") === "group") {
+      continue;
+    }
+    if (workbenchRoot && el.contains(workbenchRoot)) continue;
+    return true;
+  }
+  return false;
+}
+
 function useWorkbenchShortcuts({
   errorDrawerOpen,
   hasOpenBubble,
@@ -573,6 +606,7 @@ function useWorkbenchShortcuts({
   onCloseBubble,
   onCloseErrorDrawer,
   onSelectMode,
+  workbenchRef,
 }: {
   readonly errorDrawerOpen: boolean;
   readonly hasOpenBubble: boolean;
@@ -580,10 +614,11 @@ function useWorkbenchShortcuts({
   readonly onCloseBubble: () => void;
   readonly onCloseErrorDrawer: () => void;
   readonly onSelectMode: (mode: WorkbenchInteractionMode) => void;
+  readonly workbenchRef: RefObject<HTMLDivElement | null>;
 }) {
   const onCaptureKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (isImeKeyEvent(event)) return;
-    if (hasOpenModalDialog()) return;
+    if (hasForegroundModalDialog(workbenchRef.current)) return;
     if (event.key === "Escape") {
       if (hasOpenBubble) {
         event.preventDefault();
@@ -677,6 +712,16 @@ function useWorkbenchAnnotations({
     setBubbleText(pin.comment);
   };
 
+  const allocatePinId = () => {
+    if (
+      typeof globalThis.crypto !== "undefined" &&
+      typeof globalThis.crypto.randomUUID === "function"
+    ) {
+      return `pin-${globalThis.crypto.randomUUID()}`;
+    }
+    return `pin-${++nextIdRef.current}`;
+  };
+
   const commitPinBubble = () => {
     if (committingPinRef.current) return;
     const trimmed = bubbleText.trim();
@@ -684,29 +729,37 @@ function useWorkbenchAnnotations({
       closePinBubble();
       return;
     }
-    if (editingPinId) {
-      committingPinRef.current = true;
-      setPins((current) =>
-        current.map((pin) =>
-          pin.id === editingPinId ? { ...pin, comment: trimmed } : pin,
-        ),
-      );
-      closePinBubble();
-      return;
-    }
-    if (draftPin) {
-      committingPinRef.current = true;
-      const nextPin: HtmlWorkbenchPin = {
-        ...draftPin,
-        comment: trimmed,
-        id: `pin-${++nextIdRef.current}`,
-      };
-      setPins((current) =>
-        current.length >= HTML_WORKBENCH_MAX_PINS
-          ? current
-          : [...current, nextPin],
-      );
-      closePinBubble();
+    committingPinRef.current = true;
+    let committed = false;
+    try {
+      if (editingPinId) {
+        setPins((current) =>
+          current.map((pin) =>
+            pin.id === editingPinId ? { ...pin, comment: trimmed } : pin,
+          ),
+        );
+        closePinBubble();
+        committed = true;
+        return;
+      }
+      if (draftPin) {
+        const nextPin: HtmlWorkbenchPin = {
+          ...draftPin,
+          comment: trimmed,
+          id: allocatePinId(),
+        };
+        setPins((current) =>
+          current.length >= HTML_WORKBENCH_MAX_PINS
+            ? current
+            : [...current, nextPin],
+        );
+        closePinBubble();
+        committed = true;
+      }
+    } finally {
+      if (!committed) {
+        committingPinRef.current = false;
+      }
     }
   };
 
@@ -788,6 +841,7 @@ function HtmlArtifactWorkbenchInner({
   const [notice, setNotice] = useState<FeedbackNotice | null>(null);
   const [nonce] = useState<string>(() => generateBridgeNonce());
 
+  const workbenchRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const nextIdRef = useRef(1);
@@ -902,6 +956,7 @@ function HtmlArtifactWorkbenchInner({
     onCloseBubble: annotations.closePinBubble,
     onCloseErrorDrawer: () => setErrorDrawerOpen(false),
     onSelectMode: setMode,
+    workbenchRef,
   });
 
   const activeEditingPin = annotations.editingPinId
@@ -929,6 +984,7 @@ function HtmlArtifactWorkbenchInner({
       data-html-workbench-mode={mode}
       data-html-workbench-preset={preset}
       data-testid="html-artifact-workbench"
+      ref={workbenchRef}
     >
       <WorkbenchToolbar
         errorDrawerOpen={errorDrawerOpen}

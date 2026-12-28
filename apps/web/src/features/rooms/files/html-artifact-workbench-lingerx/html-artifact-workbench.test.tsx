@@ -742,6 +742,104 @@ describe("html-sandbox-bridge", () => {
     );
   });
 
+  it("fails closed on malformed baseHref inputs, confines non-preview directories, and safely decodes srcset commas, CSS escapes, and HTML attribute references", () => {
+    const nonce = generateBridgeNonce();
+    const probeHtml =
+      '<img alt="Local" src="./a.png"><img alt="Escape" src="../../api/v1/secret">';
+
+    // P1-1: Malformed preview-session / credentialed / delimiter-bearing baseHref values fail closed completely.
+    const malformedBases = [
+      "http://127.0.0.1:8080/v0/document-previews/tok;evil/index.html",
+      "/v0/document-previews/..%2fadmin/index.html",
+      "http://user:pass@localhost:8080/v0/document-previews/tok/index.html",
+      "http://127.0.0.1:8080/v0/document-previews/tok,evil/index.html",
+      "http://127.0.0.1:8080/v0/document-previews/tok evil/index.html",
+    ];
+    for (const badBase of malformedBases) {
+      const csp = buildWorkbenchSandboxCsp(badBase);
+      expect(csp).toContain("base-uri 'none'");
+      expect(csp).not.toContain("http://127.0.0.1:8080");
+      expect(csp).not.toContain("http://localhost:8080");
+      const doc = buildInstrumentedHtmlDocument(probeHtml, {
+        baseHref: badBase,
+        nonce,
+      });
+      expect(doc).not.toContain("<base ");
+      expect(doc).toContain('src="./a.png"');
+      expect(doc).toContain('src="../../api/v1/secret"');
+    }
+
+    // P1-1: Valid non-preview baseHref still enforces mandatory directory-prefix confinement.
+    const nonPreviewBase = "https://preview.example/docs/sub/index.html";
+    const nonPreviewDoc = buildInstrumentedHtmlDocument(probeHtml, {
+      baseHref: nonPreviewBase,
+      nonce,
+    });
+    expect(nonPreviewDoc).toContain(
+      'src="https://preview.example/docs/sub/a.png"',
+    );
+    expect(nonPreviewDoc).toContain('src="../../api/v1/secret"');
+    expect(nonPreviewDoc).not.toContain(
+      "https://preview.example/api/v1/secret",
+    );
+
+    // P2-1: Linear srcset trailing-comma trimming handles repeated interior and trailing commas without backtracking.
+    const sessionBase =
+      "http://127.0.0.1:8089/v0/document-previews/tok_esc/index.html";
+    const sessionPrefix = "http://127.0.0.1:8089/v0/document-previews/tok_esc/";
+    const srcsetDoc = buildInstrumentedHtmlDocument(
+      '<img srcset="a,,b.png 1x, ./logo.png 2x"><img srcset="a,,b.png,,, ./second.png 2x">',
+      { baseHref: sessionBase, nonce },
+    );
+    expect(srcsetDoc).toContain(
+      `srcset="${sessionPrefix}a,,b.png 1x, ${sessionPrefix}logo.png 2x"`,
+    );
+    expect(srcsetDoc).toContain(
+      `srcset="${sessionPrefix}a,,b.png, ${sessionPrefix}second.png 2x"`,
+    );
+
+    // P2-2: CSS backslash & hex escape decoding in quoted url(...) with strict prefix confinement.
+    const cssEscapeDoc = buildInstrumentedHtmlDocument(
+      [
+        `<style>`,
+        `.a{background:url("blue\\ sky.png");}`,
+        `.b{background:url('logo\\20 dark.png');}`,
+        `.c{background:url("a\\2f ../inside.png");}`,
+        `.d{background:url("a\\2f ../../secret.png");}`,
+        `.e{background:url("\\2e\\2e\\2f secret.png");}`,
+        `</style>`,
+      ].join(""),
+      { baseHref: sessionBase, nonce },
+    );
+    expect(cssEscapeDoc).toContain(`url("${sessionPrefix}blue%20sky.png")`);
+    expect(cssEscapeDoc).toContain(`url("${sessionPrefix}logo%20dark.png")`);
+    expect(cssEscapeDoc).toContain(`url("${sessionPrefix}inside.png")`);
+    expect(cssEscapeDoc).not.toContain("/document-previews/secret.png");
+    expect(cssEscapeDoc).toContain(`url("a\\2f ../../secret.png")`);
+    expect(cssEscapeDoc).toContain(`url("\\2e\\2e\\2f secret.png")`);
+
+    // P2-3: Single-pass HTML attribute character reference decoder (no double decode + numeric refs + confinement).
+    const attrEntityDoc = buildInstrumentedHtmlDocument(
+      [
+        '<img alt="Double" src="a&amp;lt;b.png">',
+        '<img alt="DecSpace" src="logo&#32;dark.png">',
+        '<img alt="HexSpace" src="logo&#x20;dark.png">',
+        '<img alt="EncodedTraversal" src="&#x2e;&#x2e;/secret.png">',
+      ].join(""),
+      { baseHref: sessionBase, nonce },
+    );
+    expect(attrEntityDoc).toContain(`src="${sessionPrefix}a&amp;lt;b.png"`);
+    expect(attrEntityDoc).not.toContain("a%3Cb.png");
+    expect(attrEntityDoc).toContain(
+      `alt="DecSpace" src="${sessionPrefix}logo%20dark.png"`,
+    );
+    expect(attrEntityDoc).toContain(
+      `alt="HexSpace" src="${sessionPrefix}logo%20dark.png"`,
+    );
+    expect(attrEntityDoc).toContain('src="&#x2e;&#x2e;/secret.png"');
+    expect(attrEntityDoc).not.toContain("/document-previews/secret.png");
+  });
+
   it("enforces private handshake and bridge validation, finite guards, and code-point-safe truncation", () => {
     const fakeSource = {} as MessageEventSource;
     const otherSource = {} as MessageEventSource;
@@ -1950,6 +2048,161 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
       );
     } finally {
       window.removeEventListener("keydown", modalEscHandler);
+    }
+  });
+
+  it("releases Escape for single-attribute foreground dialogs (role=dialog or aria-modal=true) and unlocks pin-save ref after a transient throw", () => {
+    const outerEscHandler = vi.fn();
+    window.addEventListener("keydown", outerEscHandler);
+
+    try {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      queryClient.setQueryData(teamHubIdentityQueryKey, {
+        account: { id: "acct-p24" },
+      });
+      const renderTree = (
+        modalVariant: "none" | "role-only" | "aria-modal-only",
+      ) => (
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <HtmlArtifactWorkbench
+              documentId="doc-single-attr-modal"
+              filename="dialogs.html"
+              textContent="<!doctype html><html><body><button id='cta'>Save</button></body></html>"
+            />
+            {modalVariant === "role-only" ? (
+              <div data-testid="role-only-dialog" role="dialog">
+                Role Only Dialog
+              </div>
+            ) : modalVariant === "aria-modal-only" ? (
+              <div aria-modal="true" data-testid="aria-modal-only-dialog">
+                Aria Modal Only Dialog
+              </div>
+            ) : null}
+          </QueryClientProvider>
+        </StrictMode>
+      );
+
+      const { rerender } = render(renderTree("role-only"));
+      const frame = screen.getByTitle<HTMLIFrameElement>(
+        "Preview dialogs.html",
+      );
+      const bridge = connectWorkbenchBridge(frame);
+
+      fireEvent.click(screen.getByTestId("html-workbench-mode-annotate"));
+      expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+        "data-html-workbench-mode",
+        "annotate",
+      );
+
+      // P2-4: Foreground <div role="dialog"> without aria-modal="true" receives Escape unintercepted.
+      const escRoleOnly = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "Escape",
+      });
+      act(() => {
+        window.dispatchEvent(escRoleOnly);
+      });
+      expect(escRoleOnly.defaultPrevented).toBe(false);
+      expect(outerEscHandler).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+        "data-html-workbench-mode",
+        "annotate",
+      );
+
+      // P2-4: Foreground <div aria-modal="true"> without role="dialog" receives Escape unintercepted.
+      rerender(renderTree("aria-modal-only"));
+      const escAriaOnly = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "Escape",
+      });
+      act(() => {
+        window.dispatchEvent(escAriaOnly);
+      });
+      expect(escAriaOnly.defaultPrevented).toBe(false);
+      expect(outerEscHandler).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+        "data-html-workbench-mode",
+        "annotate",
+      );
+
+      // With no foreground modal open, Escape exits Annotate mode normally.
+      rerender(renderTree("none"));
+      fireEvent.keyDown(document.body, { key: "Escape", keyCode: 27 });
+      expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+        "data-html-workbench-mode",
+        "view",
+      );
+
+      // P3-2: Transient throw during pin ID allocation unlocks committingPinRef so retry succeeds,
+      // while rapid double-click on the succeeding save still deduplicates to strictly 1 pin.
+      fireEvent.click(screen.getByTestId("html-workbench-mode-annotate"));
+      bridge.send({
+        channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+        nonce: bridge.nonce,
+        payload: {
+          anchorDocX: 120,
+          anchorDocY: 80,
+          docHeight: 800,
+          docWidth: 600,
+          scrollX: 0,
+          scrollY: 0,
+          selector: "button#cta",
+          tagName: "button",
+          textExcerpt: "Save",
+        },
+        type: "element-pick",
+      });
+      fireEvent.change(screen.getByTestId("html-workbench-pin-textarea"), {
+        target: { value: "Retry after transient throw" },
+      });
+
+      const originalRandomUuid = globalThis.crypto.randomUUID.bind(
+        globalThis.crypto,
+      );
+      let failOnce = true;
+      const uuidSpy = vi
+        .spyOn(globalThis.crypto, "randomUUID")
+        .mockImplementation(() => {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error("Transient entropy failure");
+          }
+          return originalRandomUuid();
+        });
+
+      const saveBtn = screen.getByTestId("html-workbench-pin-save");
+      // Catch the simulated throw on the first attempt without letting React tear down the test.
+      const onWindowError = (event: ErrorEvent) => event.preventDefault();
+      window.addEventListener("error", onWindowError);
+      try {
+        try {
+          fireEvent.click(saveBtn);
+        } catch {
+          // Expected transient throw on first attempt.
+        }
+      } finally {
+        window.removeEventListener("error", onWindowError);
+      }
+
+      // Draft bubble remains open and unlocked; double-clicking Save now succeeds with strictly 1 pin.
+      expect(screen.getByTestId("html-workbench-pin-bubble")).toBeVisible();
+      act(() => {
+        saveBtn.click();
+        saveBtn.click();
+      });
+      expect(uuidSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("html-workbench-pin-1")).toHaveTextContent("1");
+      expect(screen.queryByTestId("html-workbench-pin-2")).toBeNull();
+      expect(screen.getByTestId("html-workbench-pins-tray")).toHaveTextContent(
+        "Retry after transient throw",
+      );
+    } finally {
+      window.removeEventListener("keydown", outerEscHandler);
     }
   });
 

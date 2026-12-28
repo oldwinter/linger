@@ -24,17 +24,105 @@ function isSafeLocalPreviewOrigin(parsed: URL): boolean {
   return false;
 }
 
-function parseSafeBaseUrl(rawHref: string | undefined): URL | null {
+const PREVIEW_SESSION_PREFIX_START_RE = /^\/v0\/document-previews(?:\/|$)/iu;
+const PREVIEW_SESSION_PATH_RE =
+  /^\/v0\/document-previews\/([A-Za-z0-9._~%-]+)\//u;
+
+interface ValidatedBaseContext {
+  readonly baseUrl: URL;
+  readonly cspSourcePrefix: string;
+  readonly allowedRewritePrefix: string;
+}
+
+function hasUnsafeBaseHrefChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (
+      code <= 0x20 ||
+      code === 0x7f ||
+      code === 0x3b || // ;
+      code === 0x2c || // ,
+      code === 0x5c // \
+    ) {
+      return true;
+    }
+  }
+  return /\s/u.test(value);
+}
+
+function hasEncodedTraversalOrBackslash(value: string): boolean {
+  const lower = value.toLowerCase();
+  if (lower.includes("%5c")) return true;
+  if (
+    lower.includes("%2e%2e") ||
+    lower.includes("..%2f") ||
+    lower.includes("%2f..")
+  ) {
+    return true;
+  }
+  return /(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/u.test(lower);
+}
+
+function sanitizeCspOriginToken(origin: string): string | null {
+  if (!origin || origin === "null") return null;
+  if (!/^https?:\/\/[^;\s,]+$/u.test(origin)) return null;
+  return origin;
+}
+
+function resolvePreviewSessionCspPrefix(
+  parsed: URL,
+  safeOrigin: string,
+): string | null {
+  const match = PREVIEW_SESSION_PATH_RE.exec(parsed.pathname);
+  if (!match?.[1]) return null;
+  const token = match[1];
+  const lowerToken = token.toLowerCase();
+  if (
+    token === "." ||
+    token === ".." ||
+    lowerToken.includes("%2e") ||
+    lowerToken.includes("%2f") ||
+    lowerToken.includes("%5c")
+  ) {
+    return null;
+  }
+  const candidate = `${safeOrigin}/v0/document-previews/${token}/`;
+  if (!/^https?:\/\/[^;\s,]+$/u.test(candidate)) return null;
+  return candidate;
+}
+
+function resolveDirectoryRewritePrefix(
+  parsed: URL,
+  safeOrigin: string,
+): string | null {
+  const lastSlash = parsed.pathname.lastIndexOf("/");
+  const dirPath =
+    lastSlash >= 0 ? parsed.pathname.slice(0, lastSlash + 1) : "/";
+  if (
+    hasUnsafeBaseHrefChars(dirPath) ||
+    hasEncodedTraversalOrBackslash(dirPath)
+  ) {
+    return null;
+  }
+  return `${safeOrigin}${dirPath}`;
+}
+
+function parseValidatedBaseContext(
+  rawHref: string | undefined,
+): ValidatedBaseContext | null {
   if (!rawHref) return null;
   const trimmed = rawHref.trim();
-  if (!trimmed || hasControlChars(trimmed)) return null;
+  if (
+    !trimmed ||
+    hasUnsafeBaseHrefChars(trimmed) ||
+    hasEncodedTraversalOrBackslash(trimmed)
+  ) {
+    return null;
+  }
+
+  let parsed: URL;
   try {
-    let parsed: URL;
-    if (
-      trimmed.startsWith("/") &&
-      !trimmed.startsWith("//") &&
-      !trimmed.startsWith("/\\")
-    ) {
+    if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
       if (
         typeof window === "undefined" ||
         typeof window.location?.href !== "string"
@@ -45,43 +133,42 @@ function parseSafeBaseUrl(rawHref: string | undefined): URL | null {
     } else {
       parsed = new URL(trimmed);
     }
-    if (parsed.protocol === "https:" || isSafeLocalPreviewOrigin(parsed)) {
-      return parsed;
-    }
-    return null;
   } catch {
     return null;
   }
-}
 
-function sanitizeCspOriginToken(origin: string): string | null {
-  if (!origin || origin === "null") return null;
-  if (!/^https?:\/\/[^;\s,]+$/u.test(origin)) return null;
-  return origin;
-}
+  if (parsed.username || parsed.password) return null;
+  if (!(parsed.protocol === "https:" || isSafeLocalPreviewOrigin(parsed))) {
+    return null;
+  }
 
-const PREVIEW_SESSION_PATH_RE =
-  /^\/v0\/document-previews\/([A-Za-z0-9._~%-]+)\//u;
-
-function resolvePreviewSessionCspPrefix(
-  parsed: URL,
-  safeOrigin: string,
-): string | null {
-  const match = PREVIEW_SESSION_PATH_RE.exec(parsed.pathname);
-  if (!match?.[1]) return null;
-  const token = match[1];
+  const safeOrigin = sanitizeCspOriginToken(parsed.origin);
+  if (!safeOrigin) return null;
   if (
-    token === "." ||
-    token === ".." ||
-    token.toLowerCase().includes("%2e") ||
-    token.toLowerCase().includes("%2f") ||
-    token.toLowerCase().includes("%5c")
+    hasUnsafeBaseHrefChars(parsed.pathname) ||
+    hasEncodedTraversalOrBackslash(parsed.pathname)
   ) {
     return null;
   }
-  const candidate = `${safeOrigin}/v0/document-previews/${token}/`;
-  if (!/^https?:\/\/[^;\s,]+$/u.test(candidate)) return null;
-  return candidate;
+
+  // Fail closed for any /v0/document-previews/ path whose session token is invalid.
+  if (PREVIEW_SESSION_PREFIX_START_RE.test(parsed.pathname)) {
+    const sessionPrefix = resolvePreviewSessionCspPrefix(parsed, safeOrigin);
+    if (!sessionPrefix) return null;
+    return {
+      allowedRewritePrefix: sessionPrefix,
+      baseUrl: parsed,
+      cspSourcePrefix: sessionPrefix,
+    };
+  }
+
+  const directoryPrefix = resolveDirectoryRewritePrefix(parsed, safeOrigin);
+  if (!directoryPrefix) return null;
+  return {
+    allowedRewritePrefix: directoryPrefix,
+    baseUrl: parsed,
+    cspSourcePrefix: safeOrigin,
+  };
 }
 
 /**
@@ -92,20 +179,14 @@ function resolvePreviewSessionCspPrefix(
  *
  * When `baseHref` targets a TeamHub `/v0/document-previews/<token>/` session,
  * local HTTP subresource sources and `base-uri` are narrowed strictly to that
- * validated preview-session directory prefix.
+ * validated preview-session directory prefix (and malformed preview-session
+ * URLs fail closed to `'none'`).
  */
 export function buildWorkbenchSandboxCsp(baseHref?: string): string {
-  const safeUrl = parseSafeBaseUrl(baseHref);
-  const safeOrigin = safeUrl ? sanitizeCspOriginToken(safeUrl.origin) : null;
-  const previewSessionPrefix =
-    safeUrl && safeOrigin
-      ? resolvePreviewSessionCspPrefix(safeUrl, safeOrigin)
-      : null;
+  const ctx = parseValidatedBaseContext(baseHref);
   const localHttpPrefix =
-    safeUrl && safeUrl.protocol === "http:" && safeOrigin
-      ? `${previewSessionPrefix ?? safeOrigin} `
-      : "";
-  const baseUriValue = previewSessionPrefix ?? safeOrigin ?? "'none'";
+    ctx && ctx.baseUrl.protocol === "http:" ? `${ctx.cspSourcePrefix} ` : "";
+  const baseUriValue = ctx ? ctx.cspSourcePrefix : "'none'";
   return `${[
     "default-src 'none'",
     `script-src 'unsafe-inline' ${localHttpPrefix}https: data: blob:`,
@@ -860,22 +941,177 @@ const SRC_ATTR_TAGS = new Set([
 const SRCSET_ATTR_TAGS = new Set(["img", "source"]);
 const EXPLICIT_URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
 
+const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
+  amp: "&",
+  apos: "'",
+  gt: ">",
+  lt: "<",
+  nbsp: "\u00a0",
+  quot: '"',
+};
+
+function safeUnicodeFromCodePoint(codePoint: number): string {
+  if (
+    !Number.isFinite(codePoint) ||
+    codePoint <= 0 ||
+    codePoint > 0x10ffff ||
+    (codePoint >= 0xd800 && codePoint <= 0xdfff)
+  ) {
+    return "\ufffd";
+  }
+  return String.fromCodePoint(codePoint);
+}
+
+/**
+ * Single-pass HTML attribute character reference decoder supporting standard
+ * named entities plus decimal (`&#32;`) and hexadecimal (`&#x20;`) numeric
+ * references without ever re-scanning emitted text.
+ */
 function decodeBasicHtmlEntities(value: string): string {
-  return value
-    .replace(/&amp;/gu, "&")
-    .replace(/&quot;/gu, '"')
-    .replace(/&#39;|&#x27;/giu, "'")
-    .replace(/&lt;/gu, "<")
-    .replace(/&gt;/gu, ">");
+  const len = value.length;
+  let out = "";
+  let i = 0;
+
+  while (i < len) {
+    const amp = value.indexOf("&", i);
+    if (amp === -1) {
+      return i === 0 ? value : out + value.slice(i);
+    }
+    if (amp > i) {
+      out += value.slice(i, amp);
+    }
+
+    const maxSemi = Math.min(len, amp + 12);
+    let semi = -1;
+    for (let p = amp + 1; p < maxSemi; p += 1) {
+      const c = value.charCodeAt(p);
+      if (c === 0x3b) {
+        semi = p;
+        break;
+      }
+      if (c === 0x26 || isAsciiWhitespace(c)) {
+        break;
+      }
+    }
+
+    if (semi > amp + 1) {
+      const entity = value.slice(amp + 1, semi);
+      let decoded: string | null = null;
+      if (entity.charCodeAt(0) === 0x23) {
+        const second = entity.charCodeAt(1);
+        if (second === 0x78 || second === 0x58) {
+          const hex = entity.slice(2);
+          if (/^[0-9a-fA-F]{1,6}$/u.test(hex)) {
+            decoded = safeUnicodeFromCodePoint(Number.parseInt(hex, 16));
+          }
+        } else {
+          const dec = entity.slice(1);
+          if (/^[0-9]{1,7}$/u.test(dec)) {
+            decoded = safeUnicodeFromCodePoint(Number.parseInt(dec, 10));
+          }
+        }
+      } else if (
+        Object.prototype.hasOwnProperty.call(NAMED_HTML_ENTITIES, entity)
+      ) {
+        decoded = NAMED_HTML_ENTITIES[entity] ?? null;
+      }
+
+      if (decoded !== null) {
+        out += decoded;
+        i = semi + 1;
+        continue;
+      }
+    }
+
+    out += "&";
+    i = amp + 1;
+  }
+
+  return out;
+}
+
+function isHexDigitCode(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x46) ||
+    (code >= 0x61 && code <= 0x66)
+  );
+}
+
+/**
+ * Single-pass CSS Syntax Level 3 string escape decoder for quoted CSS
+ * `url("...")` / `url('...')` values (handles `\<1-6 hex>[ws]`, line
+ * continuations `\<newline>`, and literal character escapes).
+ */
+function decodeCssStringEscapes(raw: string): string {
+  const len = raw.length;
+  let out = "";
+  let i = 0;
+
+  while (i < len) {
+    const slash = raw.indexOf("\\", i);
+    if (slash === -1) {
+      return i === 0 ? raw : out + raw.slice(i);
+    }
+    if (slash > i) {
+      out += raw.slice(i, slash);
+    }
+    const next = slash + 1;
+    if (next >= len) {
+      out += "\ufffd";
+      break;
+    }
+    const nextCode = raw.charCodeAt(next);
+    if (
+      nextCode === 0x0d &&
+      next + 1 < len &&
+      raw.charCodeAt(next + 1) === 0x0a
+    ) {
+      i = next + 2;
+      continue;
+    }
+    if (nextCode === 0x0a || nextCode === 0x0d || nextCode === 0x0c) {
+      i = next + 1;
+      continue;
+    }
+    if (isHexDigitCode(nextCode)) {
+      let hexEnd = next + 1;
+      const maxHexEnd = Math.min(len, next + 6);
+      while (hexEnd < maxHexEnd && isHexDigitCode(raw.charCodeAt(hexEnd))) {
+        hexEnd += 1;
+      }
+      const codePoint = Number.parseInt(raw.slice(next, hexEnd), 16);
+      out += safeUnicodeFromCodePoint(codePoint);
+      let after = hexEnd;
+      if (after < len) {
+        const ws = raw.charCodeAt(after);
+        if (
+          ws === 0x0d &&
+          after + 1 < len &&
+          raw.charCodeAt(after + 1) === 0x0a
+        ) {
+          after += 2;
+        } else if (isAsciiWhitespace(ws)) {
+          after += 1;
+        }
+      }
+      i = after;
+      continue;
+    }
+    out += raw[next]!;
+    i = next + 1;
+  }
+
+  return out;
 }
 
 function resolveRelativeSubresourceUrl(
   rawRef: string,
   baseUrl: URL,
-  allowedPrefix: string | null,
+  allowedPrefix: string,
 ): string | null {
   const trimmed = rawRef.trim();
-  if (!trimmed || hasControlChars(trimmed)) return null;
+  if (!trimmed || hasControlChars(trimmed) || !allowedPrefix) return null;
   if (
     trimmed.startsWith("#") ||
     trimmed.startsWith("//") ||
@@ -890,14 +1126,15 @@ function resolveRelativeSubresourceUrl(
     return null;
   }
   if (resolved.origin !== baseUrl.origin) return null;
-  if (allowedPrefix && !resolved.href.startsWith(allowedPrefix)) return null;
+  if (hasEncodedTraversalOrBackslash(resolved.pathname)) return null;
+  if (!resolved.href.startsWith(allowedPrefix)) return null;
   return resolved.href;
 }
 
 function rewriteSrcsetAttribute(
   decodedSrcset: string,
   baseUrl: URL,
-  allowedPrefix: string | null,
+  allowedPrefix: string,
 ): string | null {
   const len = decodedSrcset.length;
   let i = 0;
@@ -921,7 +1158,11 @@ function rewriteSrcsetAttribute(
     let urlToken = decodedSrcset.slice(urlStart, i);
     let descriptor = "";
     if (urlToken.endsWith(",")) {
-      urlToken = urlToken.replace(/,+$/u, "");
+      let end = urlToken.length;
+      while (end > 0 && urlToken.charCodeAt(end - 1) === 0x2c) {
+        end -= 1;
+      }
+      urlToken = urlToken.slice(0, end);
     } else {
       const descStart = i;
       while (i < len && decodedSrcset.charCodeAt(i) !== 0x2c) {
@@ -975,7 +1216,7 @@ function isIllegalUnquotedCssUrlChar(code: number): boolean {
 function rewriteCssRelativeUrls(
   css: string,
   baseUrl: URL,
-  allowedPrefix: string | null,
+  allowedPrefix: string,
 ): string {
   const len = css.length;
   let out = "";
@@ -1026,7 +1267,7 @@ function rewriteCssRelativeUrls(
           else p += 1;
         }
         if (p >= len) break;
-        const rawUrl = css.slice(valueStart, p);
+        const rawUrl = decodeCssStringEscapes(css.slice(valueStart, p));
         let afterQuote = p + 1;
         while (
           afterQuote < len &&
@@ -1112,7 +1353,7 @@ function rewriteStartTagSubresourceAttributes(
   lowerTagName: string,
   attrStartOffset: number,
   baseUrl: URL,
-  allowedPrefix: string | null,
+  allowedPrefix: string,
 ): string {
   const len = tagText.length;
   let i = attrStartOffset;
@@ -1214,7 +1455,7 @@ function rewriteStartTagSubresourceAttributes(
 function rewriteRelativeSubresourceUrls(
   html: string,
   baseUrl: URL,
-  allowedPrefix: string | null,
+  allowedPrefix: string,
 ): string {
   const len = html.length;
   let out = "";
@@ -1310,25 +1551,22 @@ export function buildInstrumentedHtmlDocument(
     readonly baseHref?: string;
   },
 ): string {
-  const safeBaseUrl = parseSafeBaseUrl(options.baseHref);
-  const safeOrigin = safeBaseUrl
-    ? sanitizeCspOriginToken(safeBaseUrl.origin)
-    : null;
-  const sessionPrefix =
-    safeBaseUrl && safeOrigin
-      ? resolvePreviewSessionCspPrefix(safeBaseUrl, safeOrigin)
-      : null;
+  const baseCtx = parseValidatedBaseContext(options.baseHref);
   const hasAuthorBase = hasExistingBaseTag(rawHtml);
   const rewrittenHtml =
-    safeBaseUrl && !hasAuthorBase
-      ? rewriteRelativeSubresourceUrls(rawHtml, safeBaseUrl, sessionPrefix)
+    baseCtx && !hasAuthorBase
+      ? rewriteRelativeSubresourceUrls(
+          rawHtml,
+          baseCtx.baseUrl,
+          baseCtx.allowedRewritePrefix,
+        )
       : rawHtml;
 
   const cspPolicy = buildWorkbenchSandboxCsp(options.baseHref);
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${escapeHtmlAttribute(cspPolicy)}">`;
   const baseTag =
-    safeBaseUrl && !hasAuthorBase
-      ? `<base href="${escapeHtmlAttribute(safeBaseUrl.href)}">`
+    baseCtx && !hasAuthorBase
+      ? `<base href="${escapeHtmlAttribute(baseCtx.baseUrl.href)}">`
       : "";
   const headInjection = `${cspMeta}${baseTag}${buildProbeScriptTag(options.nonce)}`;
 

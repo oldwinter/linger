@@ -290,6 +290,89 @@ describe("Document Version media preview", () => {
     clearHtmlViewportPreferences();
   });
 
+  it("isolates HTML workbench preview state when switching from document A to document B", async () => {
+    clearHtmlViewportPreferences();
+    const { runtime } = await mediaDocument("cross-doc-isolation");
+    const docA = await seedRoomUpload(runtime, "cross-doc-a", {
+      file: new File(
+        ["<html><body><h1>Doc A</h1></body></html>"],
+        "doc-a.html",
+        {
+          type: "text/html",
+        },
+      ),
+      representationFormat: "html",
+    });
+    const docB = await seedRoomUpload(runtime, "cross-doc-b", {
+      file: new File(
+        ["<html><body><h1>Doc B</h1></body></html>"],
+        "doc-b.html",
+        {
+          type: "text/html",
+        },
+      ),
+      representationFormat: "html",
+    });
+    runtime.server.on(
+      "POST",
+      "/v0/document-versions/{documentVersionId}/preview-sessions",
+      ({ params }) => ({
+        expires_at: "2030-01-01T00:00:00Z",
+        preview_url: `http://127.0.0.1:8089/v0/document-previews/tok-${params.documentVersionId}/index.html`,
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const renderDoc = (doc: typeof docA) => (
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <DocumentVersionPreview client={runtime.client} document={doc} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>
+    );
+
+    const view = render(renderDoc(docA));
+    const frameA = await screen.findByTitle("Preview doc-a.html");
+    await waitFor(() => {
+      expect(frameA.getAttribute("srcdoc")).toContain("<h1>Doc A</h1>");
+    });
+
+    // Enter Annotate mode and select Tablet preset on document A.
+    fireEvent.click(screen.getByTestId("html-workbench-mode-annotate"));
+    fireEvent.click(screen.getByRole("radio", { name: "Tablet" }));
+    expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+      "data-html-workbench-mode",
+      "annotate",
+    );
+    expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+      "data-html-workbench-preset",
+      "tablet",
+    );
+
+    // Switch to document B inside the same mounted DocumentVersionPreview:
+    // workbench state resets cleanly to view mode and document B's default preset/srcdoc.
+    view.rerender(renderDoc(docB));
+    const frameB = await screen.findByTitle("Preview doc-b.html");
+    await waitFor(() => {
+      expect(frameB.getAttribute("srcdoc")).toContain("<h1>Doc B</h1>");
+    });
+    expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+      "data-html-workbench-mode",
+      "view",
+    );
+    expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+      "data-html-workbench-preset",
+      "auto",
+    );
+
+    view.unmount();
+    clearHtmlViewportPreferences();
+  });
+
   it("loads the selected immutable Version through the canonical Document API", async () => {
     const { document, initialVersion, runtime } =
       await mediaDocument("canonical");
