@@ -897,6 +897,10 @@ func (r *MeshRouter) buildPeerRuntimeStatusLocked(rec *peerRecord, now time.Time
 		opensUntil = &until
 	}
 	nodeSnap := clonePeerNode(rec.node)
+	liveEndpointURL := nodeSnap.EndpointURL
+	liveDiscoverySource := nodeSnap.DiscoverySource
+	liveRTTMs := nodeSnap.RTTMs
+	liveRTTValid := !nodeSnap.RTTInvalid && isValidRTT(nodeSnap.RTTMs)
 	if !rec.node.IsLocal {
 		exportLastSeen := nodeSnap.LastSeenAt
 		var oldestValidRTTAt time.Time
@@ -906,6 +910,22 @@ func (r *MeshRouter) buildPeerRuntimeStatusLocked(rec *peerRecord, now time.Time
 			}
 			if oldestValidRTTAt.IsZero() || ts.Before(oldestValidRTTAt) {
 				oldestValidRTTAt = ts
+			}
+		}
+		if overrideEP != nil {
+			liveEndpointURL = overrideEP.url
+			liveDiscoverySource = overrideEP.source
+			liveRTTMs = overrideEP.rttMs
+			liveRTTValid = true
+		} else if ep, found := findTrackedEndpoint(rec.endpoints, nodeSnap.EndpointURL, nodeSnap.DiscoverySource); found {
+			liveEndpointURL = ep.url
+			liveDiscoverySource = ep.source
+			if ep.rttInvalid || !isValidRTT(ep.rttMs) || isEndpointExpired(ep, now, r.cfg.PeerStaleTTL) {
+				liveRTTMs = 0
+				liveRTTValid = false
+			} else {
+				liveRTTMs = ep.rttMs
+				liveRTTValid = true
 			}
 		}
 		if overrideEP != nil && !isCrossRewindEndpoint(*overrideEP, exportLastSeen) {
@@ -947,6 +967,10 @@ func (r *MeshRouter) buildPeerRuntimeStatusLocked(rec *peerRecord, now time.Time
 		TotalMemoryBytes:    totalBytes,
 		ActiveQueueDepth:    saturatingAddUint64(rec.node.Telemetry.Inference.QueuedRequestsCount, rec.node.Telemetry.Inference.ActiveRequestsCount),
 		ThermallyHealthy:    !isPeerThermallyUnhealthy(rec.node.Telemetry),
+		LiveEndpointURL:     liveEndpointURL,
+		LiveDiscoverySource: liveDiscoverySource,
+		LiveRTTMs:           liveRTTMs,
+		LiveRTTValid:        liveRTTValid,
 	}
 }
 
@@ -2014,6 +2038,9 @@ func updateActiveEndpointRTT(rec *peerRecord, rttMs float64, now time.Time) {
 }
 
 func isCrossRewindEndpoint(ep trackedEndpoint, exportLastSeen time.Time) bool {
+	if !ep.observedRTTAt.IsZero() && !ep.rttTTLAnchorAt.IsZero() && ep.rttTTLAnchorAt.Before(ep.observedRTTAt) {
+		return true
+	}
 	return !exportLastSeen.IsZero() && !ep.observedRTTAt.IsZero() && ep.observedRTTAt.After(exportLastSeen)
 }
 

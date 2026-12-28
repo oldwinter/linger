@@ -100,13 +100,17 @@ type PeerNode struct {
 // PeerRuntimeStatus exposes a peer's merged live telemetry and circuit-breaker state.
 type PeerRuntimeStatus struct {
 	PeerNode
-	CircuitState        CircuitState `json:"circuit_state"`
-	ConsecutiveFailures int          `json:"consecutive_failures"`
-	CircuitOpensUntil   *time.Time   `json:"circuit_opens_until,omitempty"`
-	FreeMemoryBytes     uint64       `json:"free_memory_bytes"`
-	TotalMemoryBytes    uint64       `json:"total_memory_bytes"`
-	ActiveQueueDepth    uint64       `json:"active_queue_depth"`
-	ThermallyHealthy    bool         `json:"thermally_healthy"`
+	CircuitState        CircuitState    `json:"circuit_state"`
+	ConsecutiveFailures int             `json:"consecutive_failures"`
+	CircuitOpensUntil   *time.Time      `json:"circuit_opens_until,omitempty"`
+	FreeMemoryBytes     uint64          `json:"free_memory_bytes"`
+	TotalMemoryBytes    uint64          `json:"total_memory_bytes"`
+	ActiveQueueDepth    uint64          `json:"active_queue_depth"`
+	ThermallyHealthy    bool            `json:"thermally_healthy"`
+	LiveEndpointURL     string          `json:"-"`
+	LiveDiscoverySource DiscoverySource `json:"-"`
+	LiveRTTMs           float64         `json:"-"`
+	LiveRTTValid        bool            `json:"-"`
 }
 
 type memoryHeadroom struct {

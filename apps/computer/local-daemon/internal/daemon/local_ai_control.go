@@ -1774,13 +1774,21 @@ func (c *LocalAiController) meshStatus(ctx context.Context) map[string]any {
 		if models == nil {
 			models = []string{}
 		}
+		endpointURL := peer.EndpointURL
+		transport := peer.DiscoverySource
+		latencyMs := peer.RTTMs
+		if peer.LiveEndpointURL != "" {
+			endpointURL = peer.LiveEndpointURL
+			transport = peer.LiveDiscoverySource
+			latencyMs = peer.LiveRTTMs
+		}
 		peers = append(peers, map[string]any{
 			"id":                peer.PeerID,
 			"display_name":      peer.DisplayName,
-			"endpoint_url":      peer.EndpointURL,
-			"transport":         string(peer.DiscoverySource),
+			"endpoint_url":      endpointURL,
+			"transport":         string(transport),
 			"healthy":           healthy,
-			"latency_ms":        peer.RTTMs,
+			"latency_ms":        latencyMs,
 			"free_vram_gb":      freeGB,
 			"total_vram_gb":     totalGB,
 			"active_slots":      peer.Telemetry.Inference.ActiveSlots,

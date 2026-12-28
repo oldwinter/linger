@@ -1706,3 +1706,212 @@ func TestComputeMeshR15CrossRewindSnapshotAndImmutableCutoffSeq(t *testing.T) {
 		t.Fatalf("mesh_status failover_target_id = %q after -320 replay, want empty", got)
 	}
 }
+
+func TestComputeMeshR16ShortRewindAndLiveMeshStatusParity(t *testing.T) {
+	t.Parallel()
+
+	profiles := []struct {
+		name      string
+		rewindSec int
+		saveSec   int
+		expireSec int
+	}{
+		{name: "short_30s", rewindSec: -30, saveSec: 29, expireSec: 31},
+		{name: "short_59s", rewindSec: -59, saveSec: 0, expireSec: 2},
+		{name: "long_7200s", rewindSec: -7200, saveSec: -7141, expireSec: -7139},
+	}
+
+	findMeshPeerRow := func(t *testing.T, status map[string]any, peerID string) map[string]any {
+		t.Helper()
+		rows, ok := status["peers"].([]map[string]any)
+		if !ok {
+			t.Fatalf("unexpected peers type %T", status["peers"])
+		}
+		for _, row := range rows {
+			if row["id"] == peerID {
+				return row
+			}
+		}
+		t.Fatalf("peer %q not found in mesh_status rows %+v", peerID, rows)
+		return nil
+	}
+
+	for _, prof := range profiles {
+		t.Run(prof.name, func(t *testing.T) {
+			t0 := time.Date(2026, 12, 29, 3, 0, 0, 0, time.UTC)
+			var mu sync.Mutex
+			cur := t0
+			clock := func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return cur
+			}
+			setNow := func(next time.Time) {
+				mu.Lock()
+				cur = next
+				mu.Unlock()
+			}
+
+			ctrl := NewLocalAiController("comp-mac-24gb")
+			ctrl.now = clock
+			ctrl.gameMode = computemesh.NewGameModeYieldController(computemesh.GameModeConfig{
+				Enabled:                       true,
+				EnterHoldDuration:             5 * time.Second,
+				CooldownDuration:              30 * time.Second,
+				ExternalGPUUtilThresholdPct:   65.0,
+				FullscreenGPUUtilThresholdPct: 45.0,
+				Now:                           clock,
+			})
+
+			extGPU := 85.0
+			ctrl.SetForegroundProbe(func(context.Context) computemesh.ForegroundContext {
+				return computemesh.ForegroundContext{
+					ProcessName:        "Cyberpunk2077",
+					IsFullscreen:       true,
+					ExternalGPUUtilPct: &extGPU,
+				}
+			})
+			telemetryProv := &fakeMeshTelemetryProvider{}
+			telemetryProv.Set(wire.SystemTelemetrySnapshot{
+				ObservedAt: t0.Format(time.RFC3339),
+				Hardware: wire.SystemTelemetryHardware{
+					Architecture: "uma",
+					Thermal:      wire.SystemTelemetryThermal{State: "nominal"},
+				},
+			})
+			ctrl.SetSystemTelemetry(telemetryProv)
+
+			vramTotal := uint64(24) << 30
+			vramFree := uint64(18) << 30
+			vramUsed := uint64(6) << 30
+			peerSnap := wire.SystemTelemetrySnapshot{
+				ObservedAt: t0.Format(time.RFC3339),
+				Hardware: wire.SystemTelemetryHardware{
+					Architecture: "discrete",
+					Memory: wire.SystemTelemetryMemory{
+						TotalBytes:        vramTotal,
+						UsedBytes:         vramUsed,
+						FreeHeadroomBytes: vramFree,
+						VramTotalBytes:    &vramTotal,
+						VramUsedBytes:     &vramUsed,
+						VramFreeBytes:     &vramFree,
+						MemoryPressure:    "normal",
+					},
+					Thermal: wire.SystemTelemetryThermal{State: "nominal"},
+				},
+			}
+
+			// Repro A: 10ms primary + UpdateTelemetry(NaN) at saveSec -> mesh_status shows healthy 10ms;
+			// reimport at expireSec must NOT migrate Game Mode!
+			if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+				PeerID:          "peer-r16-a",
+				DisplayName:     "Peer R16 A",
+				Online:          true,
+				DiscoverySource: computemesh.DiscoverySourceMDNS,
+				EndpointURL:     "http://192.168.50.60:18100/v1",
+				RTTMs:           10.0,
+				LastSeenAt:      t0,
+				Telemetry:       peerSnap,
+			}); err != nil {
+				t.Fatalf("UpsertPeer A: %v", err)
+			}
+			setNow(t0.Add(time.Duration(prof.rewindSec) * time.Second))
+			_ = ctrl.MeshRouter().SnapshotPeers()
+			setNow(t0.Add(time.Duration(prof.saveSec) * time.Second))
+			ctrl.MeshRouter().UpdateTelemetry("peer-r16-a", peerSnap, math.NaN())
+
+			statusA, err := ctrl.Execute("mesh_status", nil)
+			if err != nil {
+				t.Fatalf("mesh_status A: %v", err)
+			}
+			rowA := findMeshPeerRow(t, statusA, "peer-r16-a")
+			if rowA["healthy"] != true || rowA["endpoint_url"] != "http://192.168.50.60:18100/v1" || rowA["transport"] != "mdns" || rowA["latency_ms"] != 10.0 {
+				t.Fatalf("Repro A mesh_status row mismatch at saveSec=%d: %+v", prof.saveSec, rowA)
+			}
+			if statusA["failover_target_id"] != "peer-r16-a" {
+				t.Fatalf("Repro A failover_target_id = %v, want peer-r16-a", statusA["failover_target_id"])
+			}
+
+			meshPeersA, _ := ctrl.MeshRouter().SnapshotMeshStatus()
+			var savedA computemesh.PeerNode
+			for _, p := range meshPeersA {
+				if p.PeerID == "peer-r16-a" {
+					savedA = p.PeerNode
+				}
+			}
+
+			setNow(t0.Add(time.Duration(prof.expireSec) * time.Second))
+			ctrl.MeshRouter().RemovePeer("peer-r16-a")
+			if err := ctrl.MeshRouter().UpsertPeer(savedA); err != nil {
+				t.Fatalf("reimport savedA: %v", err)
+			}
+			_, _ = ctrl.RefreshComputeMeshOnce(context.Background())
+			setNow(t0.Add(time.Duration(prof.expireSec+6) * time.Second))
+			_, actA := ctrl.RefreshComputeMeshOnce(context.Background())
+			if actA.Kind == computemesh.YieldActionMigrateToPeer || actA.TargetPeerID != "" {
+				t.Fatalf("Repro A reimport hijacked Game-Mode: %+v", actA)
+			}
+
+			// Repro B: mDNS 10ms + Tailscale 9ms + UpdateTelemetry(500ms) at saveSec ->
+			// mesh_status shows healthy selected tailscale 9ms; reimport at expireSec must NOT migrate!
+			ctrl.MeshRouter().RemovePeer("peer-r16-a")
+			setNow(t0)
+			if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+				PeerID:          "peer-r16-b",
+				DisplayName:     "Peer R16 B",
+				Online:          true,
+				DiscoverySource: computemesh.DiscoverySourceMDNS,
+				EndpointURL:     "http://192.168.50.61:18100/v1",
+				RTTMs:           10.0,
+				AltEndpoints: []computemesh.PeerEndpoint{
+					{Source: computemesh.DiscoverySourceTailscale, URL: "http://100.64.50.61:18100/v1", RTTMs: 9.0},
+				},
+				LastSeenAt: t0,
+				Telemetry:  peerSnap,
+			}); err != nil {
+				t.Fatalf("UpsertPeer B: %v", err)
+			}
+			setNow(t0.Add(time.Duration(prof.rewindSec) * time.Second))
+			_ = ctrl.MeshRouter().SnapshotPeers()
+			setNow(t0.Add(time.Duration(prof.saveSec) * time.Second))
+			ctrl.MeshRouter().UpdateTelemetry("peer-r16-b", peerSnap, 500.0)
+
+			statusB, err := ctrl.Execute("mesh_status", nil)
+			if err != nil {
+				t.Fatalf("mesh_status B: %v", err)
+			}
+			rowB := findMeshPeerRow(t, statusB, "peer-r16-b")
+			if rowB["healthy"] != true || rowB["endpoint_url"] != "http://100.64.50.61:18100/v1" || rowB["transport"] != "tailscale" || rowB["latency_ms"] != 9.0 {
+				t.Fatalf("Repro B mesh_status row mismatch at saveSec=%d: %+v", prof.saveSec, rowB)
+			}
+			if statusB["failover_target_id"] != "peer-r16-b" {
+				t.Fatalf("Repro B failover_target_id = %v, want peer-r16-b", statusB["failover_target_id"])
+			}
+
+			meshPeersB, _ := ctrl.MeshRouter().SnapshotMeshStatus()
+			var savedB computemesh.PeerNode
+			for _, p := range meshPeersB {
+				if p.PeerID == "peer-r16-b" {
+					savedB = p.PeerNode
+				}
+			}
+
+			setNow(t0.Add(time.Duration(prof.expireSec) * time.Second))
+			ctrl.MeshRouter().RemovePeer("peer-r16-b")
+			if err := ctrl.MeshRouter().UpsertPeer(savedB); err != nil {
+				t.Fatalf("reimport savedB: %v", err)
+			}
+			_, actB := ctrl.RefreshComputeMeshOnce(context.Background())
+			if actB.Kind == computemesh.YieldActionMigrateToPeer || actB.TargetPeerID != "" {
+				t.Fatalf("Repro B reimport hijacked Game-Mode: %+v", actB)
+			}
+			statusAfter, err := ctrl.Execute("mesh_status", nil)
+			if err != nil {
+				t.Fatalf("mesh_status after Repro B reimport: %v", err)
+			}
+			if got := statusAfter["failover_target_id"]; got != "" {
+				t.Fatalf("Repro B failover_target_id = %q after reimport, want empty", got)
+			}
+		})
+	}
+}

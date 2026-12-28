@@ -5221,3 +5221,193 @@ func TestR15FinalTwoP2Closures(t *testing.T) {
 		})
 	})
 }
+
+func TestR16ShortRewindSnapshotsAndLiveRuntimeFields(t *testing.T) {
+	t.Parallel()
+
+	snap := makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false)
+
+	profiles := []struct {
+		name      string
+		rewindSec int
+		saveSec   int
+		expireSec int
+	}{
+		{name: "short_rewind_30s", rewindSec: -30, saveSec: 29, expireSec: 31},
+		{name: "short_rewind_59s", rewindSec: -59, saveSec: 0, expireSec: 2},
+		{name: "long_rewind_7200s", rewindSec: -7200, saveSec: -7141, expireSec: -7139},
+	}
+
+	for _, prof := range profiles {
+		for _, source := range []string{"SnapshotPeers", "SnapshotMeshStatus"} {
+			t.Run(prof.name+"_NaN_"+source, func(t *testing.T) {
+				t0 := time.Date(2026, 12, 29, 2, 0, 0, 0, time.UTC)
+				now := t0
+				router := NewMeshRouter(RouterConfig{
+					PeerStaleTTL: 60 * time.Second,
+					Now:          func() time.Time { return now },
+				})
+
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-r16-nan",
+					DisplayName:     "R16-NaN",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     "http://192.168.1.254:8080/v1",
+					RTTMs:           10.0,
+					LastSeenAt:      t0,
+					LoadedModels:    []string{"qwen3-8b"},
+					Telemetry:       snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer t0: %v", err)
+				}
+
+				now = t0.Add(time.Duration(prof.rewindSec) * time.Second)
+				_ = router.SnapshotPeers()
+
+				now = t0.Add(time.Duration(prof.saveSec) * time.Second)
+				if !router.UpdateTelemetry("peer-r16-nan", snap, math.NaN()) {
+					t.Fatalf("UpdateTelemetry NaN returned false")
+				}
+
+				var status PeerRuntimeStatus
+				if source == "SnapshotPeers" {
+					status = router.SnapshotPeers()[0]
+				} else {
+					meshPeers, fo := router.SnapshotMeshStatus()
+					if fo == nil || fo.TargetEndpoint != "http://192.168.1.254:8080/v1" {
+						t.Fatalf("expected live failover at saveSec=%d, got %+v", prof.saveSec, fo)
+					}
+					status = meshPeers[0]
+				}
+				// Live fields must report real 10ms in-memory selection while PeerNode export stays filtered.
+				if status.LiveEndpointURL != "http://192.168.1.254:8080/v1" || status.LiveDiscoverySource != DiscoverySourceMDNS || status.LiveRTTMs != 10.0 || !status.LiveRTTValid {
+					t.Fatalf("unexpected live runtime fields: url=%q src=%q rtt=%v valid=%v",
+						status.LiveEndpointURL, status.LiveDiscoverySource, status.LiveRTTMs, status.LiveRTTValid)
+				}
+				if !status.RTTInvalid || status.RTTMs != 0 {
+					t.Fatalf("exported PeerNode leaked rewound primary RTT: %+v", status.PeerNode)
+				}
+
+				// Round-trip BOTH PeerRuntimeStatus JSON and PeerNode JSON into PeerNode (json:"-" prevents Live* leakage).
+				statusJSON, err := json.Marshal(status)
+				if err != nil {
+					t.Fatalf("json.Marshal(status): %v", err)
+				}
+				nodeJSON, err := json.Marshal(status.PeerNode)
+				if err != nil {
+					t.Fatalf("json.Marshal(node): %v", err)
+				}
+				var fromStatus, fromNode PeerNode
+				if err := json.Unmarshal(statusJSON, &fromStatus); err != nil {
+					t.Fatalf("json.Unmarshal(statusJSON): %v", err)
+				}
+				if err := json.Unmarshal(nodeJSON, &fromNode); err != nil {
+					t.Fatalf("json.Unmarshal(nodeJSON): %v", err)
+				}
+
+				now = t0.Add(time.Duration(prof.expireSec) * time.Second)
+				if dec, ok := router.SelectFailoverPeer(); ok {
+					t.Fatalf("expected expiry at expireSec=%d, got %+v", prof.expireSec, dec)
+				}
+				for _, reimport := range []PeerNode{fromStatus, fromNode} {
+					router.RemovePeer("peer-r16-nan")
+					if err := router.UpsertPeer(reimport); err != nil {
+						t.Fatalf("reimport: %v", err)
+					}
+					if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+						t.Fatalf("reimport revived expired rewound RTT (SelectPeer): %+v", dec)
+					}
+					if dec, ok := router.SelectFailoverPeer(); ok {
+						t.Fatalf("reimport revived expired rewound RTT (SelectFailoverPeer): %+v", dec)
+					}
+					if _, fo := router.SnapshotMeshStatus(); fo != nil {
+						t.Fatalf("reimport revived expired rewound RTT (SnapshotMeshStatus): %+v", fo)
+					}
+				}
+			})
+
+			t.Run(prof.name+"_Dual500ms_"+source, func(t *testing.T) {
+				t0 := time.Date(2026, 12, 29, 2, 10, 0, 0, time.UTC)
+				now := t0
+				router := NewMeshRouter(RouterConfig{
+					PeerStaleTTL: 60 * time.Second,
+					Now:          func() time.Time { return now },
+				})
+
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-r16-dual",
+					DisplayName:     "R16-Dual",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     "http://192.168.1.249:8080/v1",
+					RTTMs:           10.0,
+					AltEndpoints: []PeerEndpoint{
+						{Source: DiscoverySourceTailscale, URL: "http://100.64.1.249:8080/v1", RTTMs: 9.0},
+					},
+					LastSeenAt:   t0,
+					LoadedModels: []string{"qwen3-8b"},
+					Telemetry:    snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer t0: %v", err)
+				}
+
+				now = t0.Add(time.Duration(prof.rewindSec) * time.Second)
+				_ = router.SnapshotPeers()
+
+				now = t0.Add(time.Duration(prof.saveSec) * time.Second)
+				if !router.UpdateTelemetry("peer-r16-dual", snap, 500.0) {
+					t.Fatalf("UpdateTelemetry 500ms returned false")
+				}
+
+				var status PeerRuntimeStatus
+				if source == "SnapshotPeers" {
+					status = router.SnapshotPeers()[0]
+					if status.LiveEndpointURL != "http://192.168.1.249:8080/v1" || status.LiveRTTMs != 500.0 || !status.LiveRTTValid {
+						t.Fatalf("SnapshotPeers unexpected live fields: %+v", status)
+					}
+				} else {
+					meshPeers, fo := router.SnapshotMeshStatus()
+					if fo == nil || fo.TargetEndpoint != "http://100.64.1.249:8080/v1" {
+						t.Fatalf("expected live failover to TS 9ms at saveSec=%d, got %+v", prof.saveSec, fo)
+					}
+					status = meshPeers[0]
+					if status.LiveEndpointURL != "http://100.64.1.249:8080/v1" || status.LiveDiscoverySource != DiscoverySourceTailscale || status.LiveRTTMs != 9.0 || !status.LiveRTTValid {
+						t.Fatalf("SnapshotMeshStatus live fields did not match selected TS 9ms: url=%q src=%q rtt=%v valid=%v",
+							status.LiveEndpointURL, status.LiveDiscoverySource, status.LiveRTTMs, status.LiveRTTValid)
+					}
+				}
+				if len(status.AltEndpoints) != 0 || status.EndpointURL != "http://192.168.1.249:8080/v1" || status.RTTMs != 500.0 {
+					t.Fatalf("exported PeerNode leaked rewound TS 9ms alt: %+v", status.PeerNode)
+				}
+
+				statusJSON, err := json.Marshal(status)
+				if err != nil {
+					t.Fatalf("json.Marshal(status): %v", err)
+				}
+				var fromStatus PeerNode
+				if err := json.Unmarshal(statusJSON, &fromStatus); err != nil {
+					t.Fatalf("json.Unmarshal(statusJSON): %v", err)
+				}
+
+				now = t0.Add(time.Duration(prof.expireSec) * time.Second)
+				if dec, ok := router.SelectFailoverPeer(); ok {
+					t.Fatalf("expected expiry at expireSec=%d, got %+v", prof.expireSec, dec)
+				}
+				router.RemovePeer("peer-r16-dual")
+				if err := router.UpsertPeer(fromStatus); err != nil {
+					t.Fatalf("reimport fromStatus: %v", err)
+				}
+				if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+					t.Fatalf("reimport revived expired rewound TS 9ms (SelectPeer): %+v", dec)
+				}
+				if dec, ok := router.SelectFailoverPeer(); ok {
+					t.Fatalf("reimport revived expired rewound TS 9ms (SelectFailoverPeer): %+v", dec)
+				}
+				if _, fo := router.SnapshotMeshStatus(); fo != nil {
+					t.Fatalf("reimport revived expired rewound TS 9ms (SnapshotMeshStatus): %+v", fo)
+				}
+			})
+		}
+	}
+}
