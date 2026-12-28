@@ -7,6 +7,16 @@ import {
   stripInvalidXmlChars,
   stripUnsafeCssUrls,
 } from "./artifact-export-css-sanitize";
+import {
+  type CodeSpan,
+  type SpanCursor,
+  TAG_NAME_AT_RE,
+  codeSpanEndAt,
+  findInlineCodeSpans,
+  isAsciiWhitespace,
+  scanTagEnd,
+  stripUnclosedForbiddenTags,
+} from "./artifact-export-markdown-spans";
 
 export { isSafeOfflineImageUrl, stripInvalidXmlChars, stripUnsafeCssUrls };
 
@@ -234,64 +244,11 @@ const isUnsafeLinkTag = (tagText: string): boolean =>
 const escapeXmlStyleText = (s: string): string =>
   s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
-const isAsciiWhitespace = (ch: string): boolean =>
-  ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
-
 const skipWs = (input: string, start: number): number => {
   let i = start;
   while (i < input.length && isAsciiWhitespace(input[i]!)) i += 1;
   return i;
 };
-
-const AUTOLINK_AT_RE =
-  /<(?:[a-z][a-z0-9+.-]{1,31}:[^\s<>]*|[^\s<>@]+@[^\s<>@]+)>/iuy;
-const NESTED_TAG_AT_RE =
-  /<[a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)?(?:[\s/>]|$)/iuy;
-const TAG_NAME_AT_RE =
-  /([a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)?)(?=$|[\s/>])/iuy;
-const BLANK_LINE_AT_RE = /\r?\n[ \t]*\r?\n/uy;
-const testAt = (re: RegExp, input: string, index: number): boolean => {
-  re.lastIndex = index;
-  return re.test(input);
-};
-const isBlankAt = (input: string, i: number): boolean =>
-  (input[i] === "\n" || input[i] === "\r") &&
-  testAt(BLANK_LINE_AT_RE, input, i);
-
-function scanTagEnd(
-  input: string,
-  start: number,
-  mode: "decl" | "raw-tag" | "tag",
-  markdownMode = false,
-): { readonly end: number; readonly closed: boolean } {
-  let quote: '"' | "'" | null = null;
-  let expectQuote = mode === "decl";
-  for (let i = start; i < input.length; i += 1) {
-    const ch = input[i]!;
-    if (markdownMode && mode !== "decl" && isBlankAt(input, i))
-      return { end: i, closed: false };
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if ((ch === '"' || ch === "'") && (mode === "decl" || expectQuote)) {
-      quote = ch;
-      expectQuote = false;
-      continue;
-    }
-    if (ch === ">") return { end: i, closed: true };
-    if (mode === "decl") continue;
-    if (ch === "=") expectQuote = true;
-    else if (!isAsciiWhitespace(ch)) expectQuote = false;
-    if (
-      ch === "<" &&
-      (testAt(AUTOLINK_AT_RE, input, i) ||
-        (mode === "tag" && testAt(NESTED_TAG_AT_RE, input, i)))
-    )
-      return { end: i, closed: false };
-  }
-  return { end: input.length, closed: false };
-}
 
 function isStandaloneBooleanAttr(
   slice: string,
@@ -464,15 +421,12 @@ function sanitizeStartTagAttributes(
     : attrSlice;
 }
 
-type CodeSpan = readonly [number, number];
-const spanEndAt = (spans: readonly CodeSpan[], pos: number): number =>
-  spans.find(([s, e]) => pos > s && pos < e)?.[1] ?? -1;
-
 function sanitizeTagsAndStyles(
   html: string,
   options: HtmlSanitizeOptions,
   codeSpans: readonly CodeSpan[] = [],
 ): string {
+  const spanCursor: SpanCursor = { index: 0 };
   let out = "";
   let i = 0;
   const copyTo = (lt: number, end: number) => {
@@ -484,7 +438,7 @@ function sanitizeTagsAndStyles(
     if (lt === -1) return out + html.slice(i);
     out += html.slice(i, lt);
 
-    const spanEnd = spanEndAt(codeSpans, lt);
+    const spanEnd = codeSpanEndAt(codeSpans, spanCursor, lt);
     if (spanEnd !== -1) {
       copyTo(lt, spanEnd);
       continue;
@@ -591,112 +545,13 @@ const FORBIDDEN_UNPAIRED_TAG_RE = new RegExp(
   `<\\/?(?:[a-z][a-z0-9_-]*:)?(?:${FORBIDDEN_TAG_NAMES_SRC})(?:[\\s/](?:[^>"']|"[^"]*"|'[^']*')*)?>`,
   "giu",
 );
-const FORBIDDEN_UNCLOSED_TAG_SRC = `<\\/?(?:[a-z][a-z0-9_-]*:)?(?:${FORBIDDEN_TAG_NAMES_SRC})([ \\t/](?:[^>\\r\\n"']|"[^"\\r\\n]*"|'[^'\\r\\n]*')*(?:"[^"\\r\\n]*|'[^'\\r\\n]*)?)?(?=\\r?$|$)`;
-const STARTS_WITH_ATTR_RE = /^[ \t/]+[a-z_:][a-z0-9_.:-]*[ \t]*=/iu;
-const ATTR_PREFIX_RE =
-  /^[ \t/]+(?:[a-z_:][a-z0-9_.:-]*[ \t/]+)*[a-z_:][a-z0-9_.:-]*[ \t]*=/iu;
-
-const countTicks = (s: string, i: number): number => {
-  let j = i;
-  while (j < s.length && s[j] === "`") j += 1;
-  return j - i;
-};
-
-function findMatchingTicks(input: string, start: number, len: number): number {
-  for (let k = start; k < input.length && !isBlankAt(input, k); ) {
-    if (input[k] !== "`") {
-      k += 1;
-      continue;
-    }
-    const closeLen = countTicks(input, k);
-    if (closeLen === len) return k + closeLen;
-    k += closeLen;
-  }
-  return -1;
-}
-
-function findInlineCodeSpans(input: string): readonly CodeSpan[] {
-  const spans: [number, number][] = [];
-  const failed = new Set<number>();
-  for (let i = 0; i < input.length; ) {
-    if (isBlankAt(input, i)) {
-      failed.clear();
-      i += 1;
-    } else if (input[i] === "<") {
-      const cEnd = input.startsWith("<!--", i)
-        ? input.indexOf("-->", i + 4)
-        : -1;
-      if (cEnd !== -1) {
-        i = cEnd + 3;
-        continue;
-      }
-      TAG_NAME_AT_RE.lastIndex = i + 1;
-      const m = TAG_NAME_AT_RE.exec(input);
-      const scan = m
-        ? scanTagEnd(input, i + 1 + m[1]!.length, "tag", true)
-        : null;
-      i = scan?.closed ? scan.end + 1 : i + 1;
-    } else if (input[i] === "`") {
-      const len = countTicks(input, i);
-      const bodyStart = i + len;
-      const found = failed.has(len)
-        ? -1
-        : findMatchingTicks(input, bodyStart, len);
-      if (found !== -1) spans.push([i, found]);
-      else failed.add(len);
-      i = found !== -1 ? found : bodyStart;
-    } else i += 1;
-  }
-  return spans;
-}
-
-const getCodeSpans = (input: string, mdMode: boolean): readonly CodeSpan[] =>
-  mdMode && input.includes("`") ? findInlineCodeSpans(input) : [];
-
-function stripUnclosedForbiddenTags(
-  input: string,
-  markdownMode: boolean,
-  spans: readonly CodeSpan[],
-): string {
-  const re = new RegExp(FORBIDDEN_UNCLOSED_TAG_SRC, "gimu");
-  let out = "";
-  let copied = 0;
-  for (let match = re.exec(input); match !== null; match = re.exec(input)) {
-    const offset = match.index;
-    const spanEnd = spanEndAt(spans, offset);
-    if (spanEnd !== -1) {
-      re.lastIndex = spanEnd;
-      continue;
-    }
-    const tail = match[1] ?? "";
-    let p = offset - 1;
-    while (p >= 0 && (input[p] === " " || input[p] === "\t")) p -= 1;
-    const prev = p >= 0 ? input[p] : undefined;
-    const operandPrev = prev !== undefined && /[A-Za-z0-9_)\]]/u.test(prev);
-    const tagCtx =
-      prev === undefined || prev === "\n" || prev === "\r" || prev === ">";
-    const end = offset + match[0].length;
-    const rest = input.slice(end);
-    const strip =
-      STARTS_WITH_ATTR_RE.test(tail) ||
-      (!operandPrev && ATTR_PREFIX_RE.test(tail)) ||
-      (tagCtx &&
-        tail.trim().length === 0 &&
-        (rest.trim().length === 0 || (!markdownMode && !rest.includes(">"))));
-    if (!strip) {
-      re.lastIndex = offset + 1;
-      continue;
-    }
-    out += input.slice(copied, offset);
-    copied = end;
-  }
-  return copied === 0 ? input : out + input.slice(copied);
-}
-
 const FORBIDDEN_TEMPLATE_RE =
   /<(?:[a-z][a-z0-9_-]*:)?template(?:[\s/](?:[^>"']|"[^"]*"|'[^']*')*)?>(?:(?!<(?:[a-z][a-z0-9_-]*:)?template\b)[\s\S])*?<\/(?:[a-z][a-z0-9_-]*:)?template\s*>/giu;
 const FORBIDDEN_PAIRED_RE =
   /<(?:[a-z][a-z0-9_-]*:)?(script|noscript|iframe|object|embed|applet|frame|frameset|foreignobject|animate|animatecolor|animatemotion|animatetransform|set|mpath)(?:[\s/](?:[^>"']|"[^"]*"|'[^']*')*)?>[\s\S]*?<\/(?:[a-z][a-z0-9_-]*:)?\1\s*>/giu;
+
+const getCodeSpans = (input: string, mdMode: boolean): readonly CodeSpan[] =>
+  mdMode ? findInlineCodeSpans(input) : [];
 
 function stripHtmlWithRegexFallback(
   html: string,
@@ -706,29 +561,38 @@ function stripHtmlWithRegexFallback(
   const mdMode = Boolean(options.markdownMode);
   for (let pass = 0; pass < MAX_SANITIZE_PASSES; pass += 1) {
     const previous = cleaned;
-    for (let p = 0; p < MAX_SANITIZE_PASSES; p += 1) {
-      const before = cleaned;
-      cleaned = cleaned
-        .replace(LINGER_PREVIEW_COMMENT_RE, "")
-        .replace(LINGER_PREVIEW_STYLE_RE, "")
-        .replace(FORBIDDEN_SELF_CLOSING_TAG_RE, "")
-        .replace(FORBIDDEN_TEMPLATE_RE, "")
-        .replace(FORBIDDEN_PAIRED_RE, "");
-      if (cleaned === before) break;
+    const lastGt = cleaned.lastIndexOf(">");
+    if (lastGt !== -1) {
+      let head = cleaned.slice(0, lastGt + 1);
+      const tail = cleaned.slice(lastGt + 1);
+      for (let p = 0; p < MAX_SANITIZE_PASSES; p += 1) {
+        const before = head;
+        if (head.includes("<!--"))
+          head = head.replace(LINGER_PREVIEW_COMMENT_RE, "");
+        if (head.includes("</"))
+          head = head.replace(LINGER_PREVIEW_STYLE_RE, "");
+        if (head.includes("/"))
+          head = head.replace(FORBIDDEN_SELF_CLOSING_TAG_RE, "");
+        if (head.includes("</")) {
+          head = head
+            .replace(FORBIDDEN_TEMPLATE_RE, "")
+            .replace(FORBIDDEN_PAIRED_RE, "");
+        }
+        if (head === before) break;
+      }
+      cleaned = head.replace(FORBIDDEN_UNPAIRED_TAG_RE, "") + tail;
     }
-    const afterUnpaired = cleaned.replace(FORBIDDEN_UNPAIRED_TAG_RE, "");
-    const spans = getCodeSpans(afterUnpaired, mdMode);
+    const spans = getCodeSpans(cleaned, mdMode);
     const afterUnclosed = stripUnclosedForbiddenTags(
-      afterUnpaired,
+      cleaned,
       mdMode,
       spans,
+      FORBIDDEN_DOM_TAGS,
     );
     cleaned = sanitizeTagsAndStyles(
       afterUnclosed,
       options,
-      afterUnclosed === afterUnpaired
-        ? spans
-        : getCodeSpans(afterUnclosed, mdMode),
+      afterUnclosed === cleaned ? spans : getCodeSpans(afterUnclosed, mdMode),
     );
     if (cleaned === previous) break;
   }

@@ -2,6 +2,12 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  type SpanCursor,
+  codeSpanEndAt,
+  findInlineCodeSpans,
+  stripUnclosedForbiddenTags,
+} from "./artifact-export-markdown-spans";
+import {
   buildOfflineMarkdownString,
   buildOfflinePrintableHtml,
 } from "./artifact-export-offline";
@@ -599,5 +605,71 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
     expect(
       stripLingerPreviewScriptsFromMarkdown(backtickInsideTagAttr),
     ).not.toContain("onerror");
+  });
+
+  it("handles large comparison, distinct-backtick, and interleaved inline-code stress inputs in linear time", () => {
+    const t0 = performance.now();
+
+    const repeatedComparisons = "n<BASE ".repeat(2000).trim();
+    expect(stripLingerPreviewScriptsFromMarkdown(repeatedComparisons)).toBe(
+      repeatedComparisons,
+    );
+    expect(
+      buildOfflineMarkdownString({
+        content: repeatedComparisons,
+        kind: "markdown",
+      }),
+    ).toBe(repeatedComparisons);
+
+    const leadingHtmlComparisons = `<p>ok</p>\n${repeatedComparisons}`;
+    expect(stripLingerPreviewScriptsFromMarkdown(leadingHtmlComparisons)).toBe(
+      leadingHtmlComparisons,
+    );
+
+    const repeatedWithAttack = `${"n<BASE ".repeat(2000)}<Script src="https://evil.example/a.js"`;
+    const cleanedAttack =
+      stripLingerPreviewScriptsFromMarkdown(repeatedWithAttack);
+    expect(cleanedAttack).toBe(repeatedComparisons);
+    expect(cleanedAttack).not.toMatch(/<Script/iu);
+
+    const distinctTicks = Array.from({ length: 256 }, (_, idx) =>
+      "`".repeat(idx + 1),
+    ).join(" ");
+    expect(findInlineCodeSpans(distinctTicks)).toEqual([]);
+    expect(stripLingerPreviewScriptsFromMarkdown(distinctTicks)).toBe(
+      distinctTicks,
+    );
+
+    const multiTicksWithCodeAndAttack = `${Array.from({ length: 256 }, (_, idx) => "`".repeat(idx + 2)).join(" ")} \`<base href="https://example.com"\` <Script src="https://evil.example/a.js"`;
+    const cleanedTicks = stripLingerPreviewScriptsFromMarkdown(
+      multiTicksWithCodeAndAttack,
+    );
+    expect(cleanedTicks).toContain('`<base href="https://example.com"`');
+    expect(cleanedTicks).not.toMatch(/<Script/iu);
+
+    const interleaved = "`c` a<b n<BASE ".repeat(2000).trim();
+    const spans = findInlineCodeSpans(interleaved);
+    expect(spans).toHaveLength(2000);
+    const cursor: SpanCursor = { index: 0 };
+    let matchedInside = 0;
+    for (const [start] of spans) {
+      if (codeSpanEndAt(spans, cursor, start + 1) !== -1) matchedInside += 1;
+    }
+    expect(matchedInside).toBe(2000);
+    expect(stripLingerPreviewScriptsFromMarkdown(interleaved)).toBe(
+      interleaved,
+    );
+
+    const closedLineStress = `${"<script a=1 ".repeat(2000)}>`;
+    expect(
+      stripUnclosedForbiddenTags(
+        closedLineStress,
+        true,
+        [],
+        new Set(["script"]),
+      ),
+    ).toBe(closedLineStress);
+
+    expect(performance.now() - t0).toBeLessThan(2000);
   });
 });
