@@ -636,6 +636,8 @@ func Release(cmd *exec.Cmd) {
 
 // Run handles a bounded helper operation, including descendants holding pipes.
 // Longer-lived protocol clients use Start/Signal/WaitEmpty/Release directly.
+// When cleanup is confirmed with no stop error, Run returns the bare command
+// or context error (preserving direct *exec.ExitError and context.Cause checks).
 // If Run returns ErrCleanupUnconfirmed, cmd.Wait may still be running in the
 // background while ownership is retained; callers must classify exit status via
 // errors.As(err, &exitErr) and must not read cmd.ProcessState directly.
@@ -873,7 +875,10 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 		if hasGap {
 			return errors.Join(result, stopErr, ErrCleanupUnconfirmed)
 		}
-		return errors.Join(result, stopErr)
+		if stopErr != nil {
+			return errors.Join(result, stopErr)
+		}
+		return result
 	}
 	// Retain OS ownership handles and continue verified reaping in the
 	// background until BOTH the owned process group AND this launch's verified

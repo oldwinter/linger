@@ -1106,3 +1106,33 @@ func TestR13P1B_ExitCodeClassificationViaErrorsAsIsRaceFreeOnTimedOutRun(t *test
 		t.Fatal("retained ownership lease never released after child expired")
 	})
 }
+
+// TestR14_RunReturnsBareErrorWhenCleanupConfirmed verifies that when process.Run
+// confirms cleanup with zero stop errors and zero observation gaps, it returns
+// the bare context cause or bare *exec.ExitError (not wrapped in errors.Join),
+// matching callers such as internal/uiruntime that distinguish clean stop
+// errors from joined cleanup failures.
+func TestR14_RunReturnsBareErrorWhenCleanupConfirmed(t *testing.T) {
+	t.Run("canceled_context_returns_exact_cause", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cmd := exec.Command("/bin/sleep", "5")
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			cancel()
+		}()
+		err := Run(ctx, cmd, 250*time.Millisecond)
+		if err != context.Cause(ctx) { //nolint:errorlint // Contract check: clean cancellation must return bare cause, not errors.Join.
+			t.Fatalf("expected bare context cause %T(%v), got %T(%v)", context.Cause(ctx), context.Cause(ctx), err, err)
+		}
+	})
+
+	t.Run("nonzero_exit_returns_bare_exit_error", func(t *testing.T) {
+		cmd := exec.Command("/bin/sh", "-c", "exit 7")
+		err := Run(t.Context(), cmd, 250*time.Millisecond)
+		exitErr, ok := err.(*exec.ExitError) //nolint:errorlint // Contract check: clean exit must return bare *exec.ExitError, not errors.Join.
+		if !ok || exitErr.ExitCode() != 7 {
+			t.Fatalf("expected bare *exec.ExitError(7), got %T(%v)", err, err)
+		}
+	})
+}

@@ -3281,6 +3281,31 @@ func (w *darwinKqueueWatcher) commitDiscovered(
 		addBasicWithAncestors(pid)
 	}
 
+	// Extend launchParentPIDs deterministically across the completed byPID
+	// parent->children graph before validating links so late parents added via
+	// PGID enumeration or ancestor traversal (at arbitrary depth) cannot bypass
+	// edge validation for their children regardless of Go map iteration order.
+	childrenByPPID := make(map[int][]int, len(byPID))
+	for pid, info := range byPID {
+		if info.PPID > 1 && info.PPID != pid {
+			childrenByPPID[info.PPID] = append(childrenByPPID[info.PPID], pid)
+		}
+	}
+	parentQueue := make([]int, 0, len(launchParentPIDs))
+	for pid := range launchParentPIDs {
+		parentQueue = append(parentQueue, pid)
+	}
+	for len(parentQueue) > 0 {
+		parentPID := parentQueue[0]
+		parentQueue = parentQueue[1:]
+		for _, childPID := range childrenByPPID[parentPID] {
+			if !launchParentPIDs[childPID] {
+				launchParentPIDs[childPID] = true
+				parentQueue = append(parentQueue, childPID)
+			}
+		}
+	}
+
 	// Validate every positive PPID link targeting a launch parent against the
 	// final selected parent and child tokens before snapshot tree expansion.
 	// Require either a matching recorded verified edge or (for pure PGID/walk
