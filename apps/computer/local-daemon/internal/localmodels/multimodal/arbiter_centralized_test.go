@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3877,5 +3878,762 @@ func TestR4_P2_6_PrimaryOMLXAndAuxiliaryDiskOnlySnapshotsResolveFullFootprint(t 
 	t.Cleanup(arb.Close)
 	if st := arb.Status(); st.LoadedLLMBytes != 2*wantFootprint {
 		t.Fatalf("arbiter Status().LoadedLLMBytes = %d, want %d", st.LoadedLLMBytes, 2*wantFootprint)
+	}
+}
+
+func TestR5_P1_1_LeasedMLXProtectedFromEvictionAndRevalidatesOverlapBeforeSpawn(t *testing.T) {
+	t.Parallel()
+
+	const (
+		budgetBytes uint64 = 5_000_000_000
+		mlxBytes    uint64 = 3_400_000_000
+		llmBytes    uint64 = 2_000_000_000
+	)
+
+	var unloadCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/asr/transcribe":
+			_, _ = w.Write([]byte(`{"text":"ok","language":"en","duration_ms":50,"model":"lx-qwen3-asr-1.7b-8bit","effective_device":"metal"}`))
+		case "/v1/unload":
+			unloadCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"unload failed"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	arb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 * giB,
+		SafeBudgetBytes:      budgetBytes,
+		PinnedBytes:          0,
+		UnloadTimeout:        120 * time.Millisecond,
+	})
+	t.Cleanup(arb.Close)
+
+	worker1Done := make(chan struct{})
+	worker2Done := make(chan struct{})
+	var spawnCount atomic.Int32
+	var liveWorkers atomic.Int32
+	var peakLiveWorkers atomic.Int32
+
+	prov, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: t.TempDir(),
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+		Arbiter:        arb,
+		HTTPClient:     srv.Client(),
+		WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+			n := spawnCount.Add(1)
+			cur := liveWorkers.Add(1)
+			for {
+				prev := peakLiveWorkers.Load()
+				if cur <= prev || peakLiveWorkers.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			doneCh := worker1Done
+			if n >= 2 {
+				doneCh = worker2Done
+			}
+			go func() {
+				<-doneCh
+				liveWorkers.Add(-1)
+			}()
+			return &managedAudioWorker{
+				engine:       engine,
+				baseURL:      srv.URL,
+				bearerToken:  "tok-r5-p1-1",
+				useGPU:       useGPU,
+				loadedModels: map[string]bool{},
+				done:         doneCh,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioProvider: %v", err)
+	}
+	t.Cleanup(func() {
+		for _, ch := range []chan struct{}{worker1Done, worker2Done} {
+			select {
+			case <-ch:
+			default:
+				close(ch)
+			}
+		}
+		_ = prov.Close(context.Background())
+	})
+
+	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	// 1. First MLX Transcribe loads worker #1 (3.4 GB on 5 GB budget).
+	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+		ModelID:        ModelIDQwen3ASR8Bit,
+		AudioWavBase64: wavB64,
+	}); err != nil {
+		t.Fatalf("initial MLX Transcribe: %v", err)
+	}
+	if got := arb.Status().AudioResidentBytes; got != mlxBytes {
+		t.Fatalf("initial AudioResidentBytes = %d, want %d", got, mlxBytes)
+	}
+
+	// 2. Hold MLX engineLock so a second Transcribe pauses right after acquiring
+	// its reusable-overlap arbiter lease and before acquireWorkerInternal locks p.mu.
+	mlxEngineMu := prov.engineLock(EngineMLXAudio)
+	mlxEngineMu.Lock()
+	mlxEngineLocked := true
+	defer func() {
+		if mlxEngineLocked {
+			mlxEngineMu.Unlock()
+		}
+	}()
+
+	secondDone := make(chan error, 1)
+	go func() {
+		_, tErr := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+			ModelID:        ModelIDQwen3ASR8Bit,
+			AudioWavBase64: wavB64,
+		})
+		secondDone <- tErr
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := arb.Status(); st.ActiveLeases == 1 && st.ActiveModality == string(ModalityAudio) {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if st := arb.Status(); st.ActiveLeases != 1 || st.TotalResidentBytes > budgetBytes {
+		t.Fatalf("paused second Transcribe did not hold active MLX lease within budget: %+v", st)
+	}
+
+	// 3. Defense Layer 1 (arbiter.go): A concurrent 2 GB LLM admission MUST NOT
+	// evict the actively leased MLX worker and MUST fail with insufficient headroom.
+	if adm, admErr := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+		ModelID:        "llm-2gb",
+		EstimatedBytes: llmBytes,
+	}); !errors.Is(admErr, ErrMemoryArbiterInsufficientHeadroom) {
+		if adm != nil {
+			adm.Release()
+		}
+		t.Fatalf("AdmitLLM(2 GB) while MLX lease active err = %v, want ErrMemoryArbiterInsufficientHeadroom", admErr)
+	}
+	if unloadCalls.Load() != 0 {
+		t.Fatalf("AdmitLLM triggered %d /v1/unload calls against leased MLX worker, want 0", unloadCalls.Load())
+	}
+	if st := arb.Status(); st.AudioResidentBytes != mlxBytes || st.TotalResidentBytes > budgetBytes {
+		t.Fatalf("arbiter status after refused LLM admission = %+v", st)
+	}
+
+	// 4. Defense Layer 2 (audio_provider.go): Even if worker #1 moves to stopping
+	// concurrently (with HTTP 500 /v1/unload and blocked exit) while the second
+	// Transcribe is still paused under its stale overlap grant, resuming MUST
+	// revalidate without overlap and refuse instead of spawning a second 3.4 GB worker.
+	evictCtx, evictCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	evictErr := prov.unloadEngineWithWait(evictCtx, EngineMLXAudio)
+	evictCancel()
+	if !errors.Is(evictErr, context.DeadlineExceeded) {
+		t.Fatalf("unloadEngineWithWait while worker1Done open err = %v, want DeadlineExceeded", evictErr)
+	}
+	if unloadCalls.Load() != 1 {
+		t.Fatalf("expected 1 HTTP 500 /v1/unload from unloadEngineWithWait, got %d", unloadCalls.Load())
+	}
+
+	mlxEngineLocked = false
+	mlxEngineMu.Unlock()
+
+	var secondErr error
+	select {
+	case secondErr = <-secondDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for resumed second MLX Transcribe")
+	}
+	if secondErr == nil {
+		t.Fatal("resumed second Transcribe succeeded by overcommitting 6.8 GB on 5 GB budget")
+	}
+	if code, retryable, isArb := ArbiterErrorCode(secondErr); !isArb || !retryable || code != CodeArbiterInsufficientHeadroom {
+		t.Fatalf("resumed second Transcribe err = %v (code=%q retryable=%v isArb=%v), want CodeArbiterInsufficientHeadroom", secondErr, code, retryable, isArb)
+	}
+	if spawnCount.Load() != 1 {
+		t.Fatalf("spawnCount = %d, want 1 (must not spawn a second MLX worker while worker #1 is stopping)", spawnCount.Load())
+	}
+	if peakLiveWorkers.Load() > 1 {
+		t.Fatalf("peakLiveWorkers = %d, want <= 1 (peak concurrent MLX memory must stay <= 5 GB)", peakLiveWorkers.Load())
+	}
+	if st := arb.Status(); st.TotalResidentBytes > budgetBytes || st.AudioResidentBytes != mlxBytes {
+		t.Fatalf("post-refusal status violated 5 GB invariant: %+v", st)
+	}
+
+	// 5. Once stopping worker #1 exits and is reaped, a fresh MLX Transcribe succeeds.
+	close(worker1Done)
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if arb.Status().AudioResidentBytes == 0 && liveWorkers.Load() == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := arb.Status().AudioResidentBytes; got != 0 {
+		t.Fatalf("AudioResidentBytes after worker1 reaped = %d, want 0", got)
+	}
+	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+		ModelID:        ModelIDQwen3ASR8Bit,
+		AudioWavBase64: wavB64,
+	}); err != nil {
+		t.Fatalf("MLX Transcribe after worker1 reaped failed: %v", err)
+	}
+	if spawnCount.Load() != 2 || peakLiveWorkers.Load() != 1 {
+		t.Fatalf("after clean recovery: spawnCount=%d peakLiveWorkers=%d, want 2 and 1", spawnCount.Load(), peakLiveWorkers.Load())
+	}
+	if st := arb.Status(); st.TotalResidentBytes != mlxBytes || st.TotalResidentBytes > budgetBytes {
+		t.Fatalf("post-recovery TotalResidentBytes = %d, want %d (<= %d)", st.TotalResidentBytes, mlxBytes, budgetBytes)
+	}
+}
+
+func TestR5_P1_2_DelayedUnloadHTTP200FencedByModelLoadGen(t *testing.T) {
+	t.Parallel()
+
+	const (
+		budgetBytes   uint64 = 3 << 30 // 3 GiB = 3,221,225,472
+		llmBytes      uint64 = 2 << 30 // 2 GiB = 2,147,483,648
+		funasrBytes   uint64 = 1_288_490_188
+		kokoroBytes   uint64 = 805_306_368
+		combinedBytes uint64 = funasrBytes + kokoroBytes // 2,093,796,556
+	)
+
+	firstUnloadEntered := make(chan struct{})
+	releaseFirstUnload := make(chan struct{})
+	var unloadSeq atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/asr/transcribe":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"text":"ok","language":"en","duration_ms":50,"model":"lx-funasr-nano-int8","effective_device":"cpu"}`))
+		case "/v1/tts/synthesize":
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("X-Audio-Sample-Rate", "24000")
+			w.Header().Set("X-Audio-Duration-Ms", "100")
+			w.Header().Set("X-Effective-Device", "cpu")
+			_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+		case "/v1/unload":
+			if unloadSeq.Add(1) == 1 {
+				close(firstUnloadEntered)
+				<-releaseFirstUnload
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	arb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 * giB,
+		SafeBudgetBytes:      budgetBytes,
+		PinnedBytes:          0,
+		UnloadTimeout:        5 * time.Second,
+	})
+	t.Cleanup(arb.Close)
+
+	workerDone := make(chan struct{})
+	var spawnCount atomic.Int32
+	prov, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: t.TempDir(),
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+		Arbiter:        arb,
+		HTTPClient:     srv.Client(),
+		WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+			spawnCount.Add(1)
+			return &managedAudioWorker{
+				engine:       engine,
+				baseURL:      srv.URL,
+				bearerToken:  "tok-r5-p1-2",
+				useGPU:       useGPU,
+				loadedModels: map[string]bool{},
+				done:         workerDone,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioProvider: %v", err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-releaseFirstUnload:
+		default:
+			close(releaseFirstUnload)
+		}
+		select {
+		case <-workerDone:
+		default:
+			close(workerDone)
+		}
+		_ = prov.Close(context.Background())
+	})
+
+	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	// 1. Load FunASR on the Sherpa worker.
+	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+		ModelID:        ModelIDFunASRNano,
+		AudioWavBase64: wavB64,
+	}); err != nil {
+		t.Fatalf("initial FunASR Transcribe: %v", err)
+	}
+
+	// 2. Start /v1/unload for FunASR and hold its HTTP 200 response in flight.
+	unloadDone := make(chan struct{})
+	go func() {
+		defer close(unloadDone)
+		prov.UnloadModel(context.Background(), ModelIDFunASRNano)
+	}()
+	select {
+	case <-firstUnloadEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for FunASR /v1/unload request")
+	}
+
+	// 3. While /v1/unload is delayed in flight, load Kokoro AND reload FunASR on
+	// the SAME Sherpa worker (2,093,796,556 bytes on 3 GiB budget).
+	if _, err := prov.Synthesize(context.Background(), localmodels.TtsSynthesizeRequest{
+		ModelID: ModelIDKokoroV11,
+		Input:   "hello",
+	}); err != nil {
+		t.Fatalf("Kokoro Synthesize during delayed FunASR unload: %v", err)
+	}
+	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+		ModelID:        ModelIDFunASRNano,
+		AudioWavBase64: wavB64,
+	}); err != nil {
+		t.Fatalf("FunASR reload Transcribe during delayed FunASR unload: %v", err)
+	}
+	if spawnCount.Load() != 1 {
+		t.Fatalf("expected single shared Sherpa worker, got %d spawns", spawnCount.Load())
+	}
+
+	// 4. Release the stale HTTP 200 /v1/unload reply and wait for UnloadModel to finish.
+	close(releaseFirstUnload)
+	select {
+	case <-unloadDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for delayed UnloadModel to return")
+	}
+
+	// 5. Stale /v1/unload MUST NOT clear FunASR: AudioResidentBytes stays at 2,093,796,556
+	// and a competing 2 GiB LLM load MUST be refused on the 3 GiB budget.
+	if st := arb.Status(); st.AudioResidentBytes != combinedBytes {
+		t.Fatalf("AudioResidentBytes after stale HTTP 200 /v1/unload = %d, want %d", st.AudioResidentBytes, combinedBytes)
+	}
+	if adm, admErr := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+		ModelID:               "llm-2gib",
+		EstimatedBytes:        llmBytes,
+		DisallowResidentEvict: true,
+	}); !errors.Is(admErr, ErrMemoryArbiterInsufficientHeadroom) {
+		if adm != nil {
+			adm.Release()
+		}
+		t.Fatalf("AdmitLLM(2 GiB) after stale FunASR /v1/unload err = %v, want ErrMemoryArbiterInsufficientHeadroom", admErr)
+	}
+
+	// 6. A fresh UnloadModel(FunASR) with no subsequent reload cleanly drops FunASR
+	// to Kokoro-only (805,306,368 bytes), freeing room for the 2 GiB LLM.
+	prov.UnloadModel(context.Background(), ModelIDFunASRNano)
+	if st := arb.Status(); st.AudioResidentBytes != kokoroBytes {
+		t.Fatalf("AudioResidentBytes after fresh FunASR unload = %d, want %d", st.AudioResidentBytes, kokoroBytes)
+	}
+	adm, err := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+		ModelID:               "llm-2gib",
+		EstimatedBytes:        llmBytes,
+		DisallowResidentEvict: true,
+	})
+	if err != nil {
+		t.Fatalf("AdmitLLM(2 GiB) after fresh FunASR unload failed: %v", err)
+	}
+	adm.Release()
+}
+
+func TestR5_P2_1_CanceledStartupRetainedThroughDoneBeforeCloseUnregisters(t *testing.T) {
+	t.Parallel()
+
+	const funasrBytes uint64 = 1_288_490_188
+
+	t.Run("RealSpawnWorkerStdoutHeldPastGrace", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX script subprocess stdout holder test runs on Unix")
+		}
+
+		rootDir := t.TempDir()
+		stateDir := filepath.Join(rootDir, "state")
+		baseDir := filepath.Join(rootDir, "base")
+		toolsDir := filepath.Join(rootDir, "tools")
+		modDir := filepath.Join(rootDir, "mod")
+		for _, dir := range []string{stateDir, baseDir, toolsDir, modDir} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", dir, err)
+			}
+		}
+
+		// Populate required FunASR files so preflightReady and verifyManagedAudioEngine pass.
+		funasrEntry, ok := lookupAudioCatalog(ModelIDFunASRNano)
+		if !ok {
+			t.Fatal("missing catalog entry for ModelIDFunASRNano")
+		}
+		modelDir := filepath.Join(baseDir, "multimodal", EngineSherpaONNX, funasrEntry.DirName)
+		for _, rel := range requiredAudioModelFiles(ModelIDFunASRNano) {
+			full := filepath.Join(modelDir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", full, err)
+			}
+			if err := os.WriteFile(full, []byte("weights"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", full, err)
+			}
+		}
+
+		venvBin := filepath.Join(toolsDir, "multimodal", EngineSherpaONNX, "venv", "bin")
+		if err := os.MkdirAll(venvBin, 0o700); err != nil {
+			t.Fatalf("mkdir venvBin: %v", err)
+		}
+		cliPath := filepath.Join(venvBin, "sherpa-onnx-cli")
+		if err := os.WriteFile(cliPath, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatalf("write sherpa-onnx-cli: %v", err)
+		}
+
+		startedFile := filepath.Join(rootDir, "started")
+		holdFile := filepath.Join(rootDir, "hold")
+		if err := os.WriteFile(holdFile, []byte("hold"), 0o600); err != nil {
+			t.Fatalf("write holdFile: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Remove(holdFile) })
+
+		// Fake python worker double-forks a detached stdout holder with scrubbed
+		// env so stdout (fd 1) stays open past spawnWorker's 2s cancel wait
+		// window until holdFile is removed.
+		fakePython := fmt.Sprintf(`#!/usr/bin/env python3
+import os, subprocess, sys, time
+hold = %q
+started = %q
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import os, sys, time\nend = time.time() + 30\n"
+            "while os.path.exists(sys.argv[1]) and time.time() < end:\n    time.sleep(0.05)\n",
+            hold,
+        ],
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=1,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    with open(started, "w", encoding="utf-8") as fh:
+        fh.write(str(holder.pid))
+    os._exit(0)
+os.waitpid(pid, 0)
+while os.path.exists(hold):
+    time.sleep(0.05)
+`, holdFile, startedFile)
+		pyPath := filepath.Join(venvBin, "python")
+		if err := os.WriteFile(pyPath, []byte(fakePython), 0o700); err != nil {
+			t.Fatalf("write fake python: %v", err)
+		}
+
+		mgr, err := NewManager(ManagerConfig{
+			StateDirectory:  stateDir,
+			BaseDirectory:   baseDir,
+			ToolsDirectory:  toolsDir,
+			ModuleDirectory: modDir,
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      16 * giB,
+			PinnedBytes:          0,
+		})
+		t.Cleanup(arb.Close)
+
+		prov, err := NewAudioProvider(AudioProviderConfig{
+			Manager:        mgr,
+			StateDirectory: stateDir,
+			Arbiter:        arb,
+		})
+		if err != nil {
+			t.Fatalf("NewAudioProvider: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Remove(holdFile)
+			_ = prov.Close(context.Background())
+		})
+
+		startCtx, startCancel := context.WithCancel(context.Background())
+		startErrCh := make(chan error, 1)
+		go func() {
+			_, _, sErr := prov.ensureWorker(startCtx, funasrEntry)
+			startErrCh <- sErr
+		}()
+
+		waitForFile(t, startedFile, 10*time.Second)
+		startCancel()
+
+		// Wait for ensureWorker to return after its 2s grace window while stdout is still held open.
+		select {
+		case sErr := <-startErrCh:
+			if !errors.Is(sErr, context.Canceled) {
+				t.Fatalf("canceled ensureWorker err = %v, want context.Canceled", sErr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for canceled ensureWorker to return")
+		}
+
+		// Even past the 2s cancel window, stdout/done is still open -> bytes stay
+		// accounted and Close(shortCtx) MUST NOT return nil or unregister.
+		if got := arb.Status().AudioResidentBytes; got < funasrBytes {
+			t.Fatalf("AudioResidentBytes while canceled startup stdout open = %d, want >= %d", got, funasrBytes)
+		}
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		closeErr := prov.Close(shortCtx)
+		shortCancel()
+		if !errors.Is(closeErr, context.DeadlineExceeded) {
+			t.Fatalf("Close(shortCtx) while canceled startup stdout open = %v, want DeadlineExceeded", closeErr)
+		}
+		if !arb.HasResidentProviderForModality(ModalityAudio) {
+			t.Fatal("AudioProvider unregistered from arbiter while canceled startup stdout was still open")
+		}
+
+		// Release the stdout holder -> child exits -> Close returns nil and unregisters cleanly.
+		if err := os.Remove(holdFile); err != nil {
+			t.Fatalf("remove holdFile: %v", err)
+		}
+		finalCtx, finalCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer finalCancel()
+		if err := prov.Close(finalCtx); err != nil {
+			t.Fatalf("Close after canceled startup exited failed: %v", err)
+		}
+		if arb.HasResidentProviderForModality(ModalityAudio) {
+			t.Fatal("AudioProvider remained registered on arbiter after canceled startup exited")
+		}
+		if got := arb.Status().AudioResidentBytes; got != 0 {
+			t.Fatalf("AudioResidentBytes after Close completed = %d, want 0", got)
+		}
+	})
+}
+
+func TestR5_P2_2_RejectedSherpaStartupImmediateExitNeverLeaksStoppingWorkers(t *testing.T) {
+	t.Parallel()
+
+	arb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 * giB,
+		SafeBudgetBytes:      16 * giB,
+		PinnedBytes:          0,
+		UnloadTimeout:        5 * time.Second,
+	})
+	t.Cleanup(arb.Close)
+
+	var (
+		gateMu    sync.Mutex
+		enteredCh chan struct{}
+		releaseCh chan struct{}
+	)
+	prov, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: t.TempDir(),
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+		Arbiter:        arb,
+		WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+			gateMu.Lock()
+			ent := enteredCh
+			rel := releaseCh
+			gateMu.Unlock()
+			close(ent)
+			<-rel
+			// Immediate process exit: done channel is already closed on return.
+			done := make(chan struct{})
+			close(done)
+			return &managedAudioWorker{
+				engine:       engine,
+				baseURL:      "http://127.0.0.1:1",
+				bearerToken:  "tok-r5-p2-2",
+				useGPU:       useGPU,
+				loadedModels: map[string]bool{},
+				done:         done,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioProvider: %v", err)
+	}
+	t.Cleanup(func() { _ = prov.Close(context.Background()) })
+
+	entry, ok := lookupAudioCatalog(ModelIDFunASRNano)
+	if !ok {
+		t.Fatal("missing catalog entry for ModelIDFunASRNano")
+	}
+
+	const iterations = 200
+	for i := range iterations {
+		ent := make(chan struct{})
+		rel := make(chan struct{})
+		gateMu.Lock()
+		enteredCh = ent
+		releaseCh = rel
+		gateMu.Unlock()
+
+		startDone := make(chan error, 1)
+		go func() {
+			_, _, sErr := prov.ensureWorker(context.Background(), entry)
+			startDone <- sErr
+		}()
+
+		select {
+		case <-ent:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iter %d: timed out waiting for WorkerStarter", i)
+		}
+
+		// Advance sherpaEvictEpoch mid-startup so the immediately-exited worker
+		// is rejected and handed to registerStopLocked + waitReaped.
+		prov.mu.Lock()
+		prov.sherpaEvictEpoch++
+		prov.mu.Unlock()
+		close(rel)
+
+		select {
+		case sErr := <-startDone:
+			if sErr == nil {
+				t.Fatalf("iter %d: expected rejected startup error, got nil", i)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iter %d: timed out waiting for rejected ensureWorker", i)
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			prov.mu.Lock()
+			stoppingLen := len(prov.stoppingWorkers)
+			prov.mu.Unlock()
+			if stoppingLen == 0 && arb.Status().AudioResidentBytes == 0 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		prov.mu.Lock()
+		stoppingLen := len(prov.stoppingWorkers)
+		prov.mu.Unlock()
+		if stoppingLen != 0 || arb.Status().AudioResidentBytes != 0 {
+			t.Fatalf("iter %d: leaked stopping worker (len=%d, AudioResidentBytes=%d)", i, stoppingLen, arb.Status().AudioResidentBytes)
+		}
+	}
+}
+
+func TestR5_P2_3_CloseClosesManagerAndUnsubscribesBeforeCloseDoneAfterTimeout(t *testing.T) {
+	t.Parallel()
+
+	workerDone := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"ok","language":"en","duration_ms":50,"model":"lx-funasr-nano-int8","effective_device":"cpu"}`))
+	}))
+	defer srv.Close()
+
+	arb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 * giB,
+		SafeBudgetBytes:      16 * giB,
+		PinnedBytes:          0,
+	})
+	t.Cleanup(arb.Close)
+
+	prov, err := NewAudioProvider(AudioProviderConfig{
+		StateDirectory: t.TempDir(),
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+		Arbiter:        arb,
+		HTTPClient:     srv.Client(),
+		WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+			return &managedAudioWorker{
+				engine:       engine,
+				baseURL:      srv.URL,
+				bearerToken:  "tok-r5-p2-3",
+				useGPU:       useGPU,
+				loadedModels: map[string]bool{},
+				done:         workerDone,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAudioProvider: %v", err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-workerDone:
+		default:
+			close(workerDone)
+		}
+		_ = prov.Close(context.Background())
+	})
+
+	if prov.manager == nil {
+		t.Fatal("expected AudioProvider to own a non-nil Manager")
+	}
+	prov.manager.mu.Lock()
+	initClosed := prov.manager.closed
+	initUnsub := prov.manager.unsubAirgap
+	prov.manager.mu.Unlock()
+	if initClosed || initUnsub == nil {
+		t.Fatalf("before Close: manager.closed=%v unsubAirgap_nil=%v, want false and non-nil", initClosed, initUnsub == nil)
+	}
+
+	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
+		ModelID:        ModelIDFunASRNano,
+		AudioWavBase64: wavB64,
+	}); err != nil {
+		t.Fatalf("Transcribe: %v", err)
+	}
+
+	// 1. First Close(shortCtx) times out while workerDone is still open.
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	firstErr := prov.Close(shortCtx)
+	shortCancel()
+	if !errors.Is(firstErr, context.DeadlineExceeded) {
+		t.Fatalf("first Close(shortCtx) err = %v, want DeadlineExceeded", firstErr)
+	}
+	if !arb.HasResidentProviderForModality(ModalityAudio) {
+		t.Fatal("AudioProvider unregistered before workerDone closed")
+	}
+
+	// 2. Unblock worker exit and call second Close(ctx) -> MUST return nil,
+	// unregister from arbiter, AND leave p.manager closed and unsubscribed.
+	close(workerDone)
+	longCtx, longCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer longCancel()
+	if err := prov.Close(longCtx); err != nil {
+		t.Fatalf("second Close(longCtx) failed: %v", err)
+	}
+	if arb.HasResidentProviderForModality(ModalityAudio) {
+		t.Fatal("AudioProvider remained registered on arbiter after second Close")
+	}
+	if got := arb.Status().AudioResidentBytes; got != 0 {
+		t.Fatalf("AudioResidentBytes after second Close = %d, want 0", got)
+	}
+	prov.manager.mu.Lock()
+	mgrClosed := prov.manager.closed
+	mgrUnsubNil := prov.manager.unsubAirgap == nil
+	prov.manager.mu.Unlock()
+	if !mgrClosed || !mgrUnsubNil {
+		t.Fatalf("after second Close: manager.closed=%v unsubAirgap_nil=%v, want true and true", mgrClosed, mgrUnsubNil)
 	}
 }

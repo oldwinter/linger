@@ -673,6 +673,8 @@ type LeaseRequest struct {
 	EstimatedPeakBytes   uint64
 	RequireExclusive     bool
 	DisallowSoftYield    bool
+
+	disallowResidentOverlap bool
 }
 
 // Lease represents an active unified-memory grant held by a multimodal workload.
@@ -687,8 +689,9 @@ type Lease struct {
 	YieldReason        string
 	AcquiredAt         time.Time
 
-	arbiter     *MemoryArbiter
-	releaseOnce sync.Once
+	usedReusableOverlap bool
+	arbiter             *MemoryArbiter
+	releaseOnce         sync.Once
 }
 
 // Release frees the multimodal lease, restores yielded_to_modality tracking,
@@ -834,42 +837,43 @@ type MemoryArbiter struct {
 
 	leaseSeq atomic.Uint64
 
-	mu                    sync.Mutex
-	closed                bool
-	slotBusy              bool
-	activeSlotGen         uint64
-	slotGenSeq            uint64
-	waiters               []*arbiterWaiter
-	stateVersion          uint64
-	admissionVersion      uint64
-	leaseChangedCh        chan struct{}
-	evictingResidents     bool
-	admittingExclusive    bool
-	admittingModality     Modality
-	admittingModelID      string
-	admittingProviderName string
-	admittingPeakBytes    uint64
-	activeLeaseID         string
-	activeLeaseSlotGen    uint64
-	activeModality        Modality
-	activeModelID         string
-	activeProviderName    string
-	activeStrategy        Strategy
-	activeMultimodalBytes uint64
-	exclusiveActive       bool
-	yieldedToModality     string
-	yieldedModels         []string
-	lastLoadedLLMBytes    uint64
-	lastPinnedBytes       uint64
-	onEvent               func(ArbiterEvent)
-	residentGenSeq        uint64
-	residents             []registeredResidentProvider
-	llmAdmissions         map[string]*activeLLMAdmission
-	residentAdmissions    map[string]*activeResidentAdmission
-	modelUseLeases        map[string]int
-	modelUnloading        map[string]int
-	unloadTokenSeq        uint64
-	activeUnloadTokens    map[uint64][]string
+	mu                       sync.Mutex
+	closed                   bool
+	slotBusy                 bool
+	activeSlotGen            uint64
+	slotGenSeq               uint64
+	waiters                  []*arbiterWaiter
+	stateVersion             uint64
+	admissionVersion         uint64
+	leaseChangedCh           chan struct{}
+	evictingResidents        bool
+	admittingExclusive       bool
+	admittingModality        Modality
+	admittingModelID         string
+	admittingProviderName    string
+	admittingPeakBytes       uint64
+	admittingDisallowOverlap bool
+	activeLeaseID            string
+	activeLeaseSlotGen       uint64
+	activeModality           Modality
+	activeModelID            string
+	activeProviderName       string
+	activeStrategy           Strategy
+	activeMultimodalBytes    uint64
+	exclusiveActive          bool
+	yieldedToModality        string
+	yieldedModels            []string
+	lastLoadedLLMBytes       uint64
+	lastPinnedBytes          uint64
+	onEvent                  func(ArbiterEvent)
+	residentGenSeq           uint64
+	residents                []registeredResidentProvider
+	llmAdmissions            map[string]*activeLLMAdmission
+	residentAdmissions       map[string]*activeResidentAdmission
+	modelUseLeases           map[string]int
+	modelUnloading           map[string]int
+	unloadTokenSeq           uint64
+	activeUnloadTokens       map[uint64][]string
 }
 
 var _ localmodels.MemoryArbiterGuard = (*MemoryArbiter)(nil)
@@ -1172,7 +1176,7 @@ func (a *MemoryArbiter) Status() ArbiterStatus {
 	if a == nil {
 		return ArbiterStatus{}
 	}
-	snap, err := a.captureConsistentSnapshot(context.Background(), "", "", true)
+	snap, err := a.captureConsistentSnapshot(context.Background(), "", "", true, false)
 	if err != nil {
 		return ArbiterStatus{
 			SafeBudgetBytes:      a.safeBudgetBytes,
@@ -1549,7 +1553,7 @@ func (a *MemoryArbiter) AdmitResident(ctx context.Context, req ResidentAdmission
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		snap, err := a.captureConsistentSnapshot(ctx, "", "", false)
+		snap, err := a.captureConsistentSnapshot(ctx, "", "", false, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1683,7 +1687,7 @@ func (a *MemoryArbiter) AvailableLLMHeadroom(ctx context.Context) (availableByte
 	if err := ctx.Err(); err != nil {
 		return 0, false, err
 	}
-	snap, err := a.captureConsistentSnapshot(ctx, "", "", false)
+	snap, err := a.captureConsistentSnapshot(ctx, "", "", false, false)
 	if err != nil {
 		return 0, false, err
 	}
@@ -1726,7 +1730,7 @@ func (a *MemoryArbiter) AdmitLLM(ctx context.Context, req LLMAdmissionRequest) (
 			return nil, err
 		}
 
-		snap, err := a.captureConsistentSnapshot(ctx, "", "", false)
+		snap, err := a.captureConsistentSnapshot(ctx, "", "", false, false)
 		if err != nil {
 			return nil, err
 		}
@@ -2214,6 +2218,8 @@ func inspectRegisteredResidents(
 	registered []registeredResidentProvider,
 	skipEvictModality Modality,
 	skipEvictProvider string,
+	protectedProviders map[string]struct{},
+	protectedModalities map[Modality]struct{},
 	resAdmissions []*activeResidentAdmission,
 ) residentInspectionSummary {
 	var out residentInspectionSummary
@@ -2337,7 +2343,11 @@ func inspectRegisteredResidents(
 		default:
 			out.otherBytes = saturatingAddUint64(out.otherBytes, resBytes)
 		}
+		_, providerProtected := protectedProviders[rp.name]
+		_, modalityProtected := protectedModalities[rp.provider.Modality]
 		skipEvict := rp.provider.Evict == nil ||
+			providerProtected ||
+			modalityProtected ||
 			(skipEvictProvider != "" && rp.name == skipEvictProvider) ||
 			(skipEvictProvider == "" && skipEvictModality != "" && rp.provider.Modality == skipEvictModality)
 		if skipEvict {
@@ -2528,6 +2538,7 @@ func (a *MemoryArbiter) captureConsistentSnapshot(
 	skipEvictModality Modality,
 	skipEvictProvider string,
 	forStatus bool,
+	forSlotAdmission bool,
 ) (consistentArbiterSnapshot, error) {
 	for attempt := 0; ; attempt++ {
 		if !forStatus && ctx != nil {
@@ -2564,6 +2575,7 @@ func (a *MemoryArbiter) captureConsistentSnapshot(
 		admittingModelID := a.admittingModelID
 		admittingProviderName := a.admittingProviderName
 		admittingPeakBytes := a.admittingPeakBytes
+		admittingDisallowOverlap := a.admittingDisallowOverlap
 		yieldedToModality := a.yieldedToModality
 		yieldedModels := slices.Clone(a.yieldedModels)
 		queuedWaiters := len(a.waiters)
@@ -2589,7 +2601,43 @@ func (a *MemoryArbiter) captureConsistentSnapshot(
 			}
 		}
 
-		resSummary := inspectRegisteredResidents(registeredResidents, skipEvictModality, skipEvictProvider, resAdmissions)
+		var protectedProviders map[string]struct{}
+		var protectedModalities map[Modality]struct{}
+		protectResident := func(providerName string, modality Modality) {
+			if name := strings.TrimSpace(providerName); name != "" {
+				if protectedProviders == nil {
+					protectedProviders = make(map[string]struct{}, 2)
+				}
+				protectedProviders[name] = struct{}{}
+				return
+			}
+			if modality != "" {
+				if protectedModalities == nil {
+					protectedModalities = make(map[Modality]struct{}, 2)
+				}
+				protectedModalities[modality] = struct{}{}
+			}
+		}
+		if activeLeaseID != "" {
+			protectResident(activeProviderName, activeModality)
+		}
+		if !forSlotAdmission && admittingModality != "" {
+			protectResident(admittingProviderName, admittingModality)
+		}
+		for _, adm := range resAdmissions {
+			if adm != nil {
+				protectResident(adm.providerName, adm.modality)
+			}
+		}
+
+		resSummary := inspectRegisteredResidents(
+			registeredResidents,
+			skipEvictModality,
+			skipEvictProvider,
+			protectedProviders,
+			protectedModalities,
+			resAdmissions,
+		)
 
 		a.mu.Lock()
 		v2 := a.stateVersion
@@ -2734,14 +2782,16 @@ func (a *MemoryArbiter) captureConsistentSnapshot(
 		reservedMedia := max(activeMultimodalBytes, admittingPeakBytes)
 		effModality := activeModality
 		effProviderName := activeProviderName
+		effDisallowOverlap := false
 		if effModality == "" {
 			effModality = admittingModality
 			effProviderName = admittingProviderName
+			effDisallowOverlap = admittingDisallowOverlap
 		}
 		var activeAudioOverlapBytes uint64
 		effectiveAudioAndMedia := saturatingAddUint64(reservedMedia, resSummary.audioBytes)
 		nonOverlappingAudioBytes := resSummary.audioBytes
-		if effModality == ModalityAudio && reservedMedia > 0 {
+		if effModality == ModalityAudio && reservedMedia > 0 && !effDisallowOverlap {
 			activeAudioOverlapBytes = min(resSummary.audioOverlapBytes(effProviderName), resSummary.audioBytes)
 			nonOverlappingAudioBytes = resSummary.audioBytes - activeAudioOverlapBytes
 			effectiveAudioAndMedia = saturatingAddUint64(nonOverlappingAudioBytes, max(reservedMedia, activeAudioOverlapBytes))
@@ -2967,6 +3017,7 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 	a.admittingModelID = trimmedModelID
 	a.admittingProviderName = resolvedProvider
 	a.admittingPeakBytes = req.EstimatedPeakBytes
+	a.admittingDisallowOverlap = req.disallowResidentOverlap
 	a.stateVersion++
 	a.broadcastLeaseChangedLocked()
 	a.mu.Unlock()
@@ -2982,6 +3033,7 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 		a.admittingModelID = ""
 		a.admittingProviderName = ""
 		a.admittingPeakBytes = 0
+		a.admittingDisallowOverlap = false
 		a.stateVersion++
 		a.broadcastLeaseChangedLocked()
 		a.mu.Unlock()
@@ -3024,7 +3076,7 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 			}
 		}
 
-		snap, err := a.captureConsistentSnapshot(ctx, skipEvictModality, skipEvictProvider, false)
+		snap, err := a.captureConsistentSnapshot(ctx, skipEvictModality, skipEvictProvider, false, true)
 		if err != nil {
 			return nil, err
 		}
@@ -3071,10 +3123,12 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 		// charging stopping/non-reusable workers and distinct audio engines
 		// (such as Sherpa-ONNX) in full.
 		requestedPeak := req.EstimatedPeakBytes
-		if !exclusive && req.Modality == ModalityAudio && snap.activeAudioOverlapBytes > 0 {
+		usedReusableOverlap := false
+		if !exclusive && req.Modality == ModalityAudio && !req.disallowResidentOverlap && snap.activeAudioOverlapBytes > 0 {
 			overlap := min(snap.activeAudioOverlapBytes, nonEvictableBytes)
 			nonEvictableBytes -= overlap
 			requestedPeak = max(requestedPeak, overlap)
+			usedReusableOverlap = overlap > 0
 		}
 
 		fixedFloorBytes := saturatingAddUint64(pinnedBytes, nonEvictableBytes, snap.incrementalReservedLLMBytes)
@@ -3246,15 +3300,16 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 		leaseID := "mm_lease_" + strconv.FormatUint(a.leaseSeq.Add(1), 10)
 		now := a.now().UTC()
 		lease := &Lease{
-			ID:                 leaseID,
-			Modality:           req.Modality,
-			ModelID:            trimmedModelID,
-			Strategy:           strategy,
-			EstimatedPeakBytes: req.EstimatedPeakBytes,
-			YieldedModels:      slices.Clone(yieldedModels),
-			YieldReason:        appliedYield,
-			AcquiredAt:         now,
-			arbiter:            a,
+			ID:                  leaseID,
+			Modality:            req.Modality,
+			ModelID:             trimmedModelID,
+			Strategy:            strategy,
+			EstimatedPeakBytes:  req.EstimatedPeakBytes,
+			YieldedModels:       slices.Clone(yieldedModels),
+			YieldReason:         appliedYield,
+			AcquiredAt:          now,
+			usedReusableOverlap: usedReusableOverlap,
+			arbiter:             a,
 		}
 
 		a.mu.Lock()
@@ -3272,6 +3327,7 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 		a.admittingModelID = ""
 		a.admittingProviderName = ""
 		a.admittingPeakBytes = 0
+		a.admittingDisallowOverlap = false
 		a.activeLeaseID = leaseID
 		a.activeLeaseSlotGen = slotGen
 		a.activeModality = req.Modality
