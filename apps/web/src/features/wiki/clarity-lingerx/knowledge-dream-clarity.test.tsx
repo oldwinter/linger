@@ -183,13 +183,32 @@ function makeInterfaceContextValue(simple: boolean): InterfaceContextValue {
   } as unknown as InterfaceContextValue;
 }
 
-function createQueryClient() {
-  return new QueryClient({
+function createQueryClient(options?: { readonly seedAuth?: boolean }) {
+  const client = new QueryClient({
     defaultOptions: {
       mutations: { retry: false },
       queries: { retry: false },
     },
   });
+  if (options?.seedAuth !== false) {
+    client.setQueryData(teamHubSessionQueryKey, {
+      account_id: "acc_wiki_default",
+      created_at: "2026-12-27T00:00:00Z",
+      expires_at: "2027-01-27T00:00:00Z",
+      id: "sess_wiki_default",
+    });
+    client.setQueryData(teamHubIdentityQueryKey, {
+      account: {
+        created_at: "2026-12-01T00:00:00Z",
+        display_name: "Wiki User",
+        email: "wiki@example.test",
+        id: "acc_wiki_default",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      actors: [],
+    });
+  }
+  return client;
 }
 
 function makeMockVaultClient(): {
@@ -1466,5 +1485,208 @@ describe("cross-tenant isolation, visual hierarchy, and voice-risk markers acros
     expect(snapshotCalls).toBeGreaterThan(callsBeforeClear);
     expect(wikiMomentsCalls).toBe(0);
     view.unmount();
+  });
+
+  it("R5 P1-3: enforces order-independent post-clear boundaries across both insertion orders, 2 consecutive clear cycles, and blocks cold unowned Wiki reads with 0 Moments calls", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let currentAccount: "acc-a" | "acc-b" | "acc-c" = "acc-a";
+    let snapshotCalls = 0;
+    let statusCalls = 0;
+    let wikiMomentsCalls = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => {
+        wikiMomentsCalls += 1;
+        return makeEdition();
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () => {
+        statusCalls += 1;
+        return makeCurationStatus({
+          local_morning_hour:
+            currentAccount === "acc-a"
+              ? 7
+              : currentAccount === "acc-b"
+                ? 11
+                : 15,
+        });
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/recovery/snapshots",
+      () => {
+        snapshotCalls += 1;
+        const note =
+          currentAccount === "acc-a"
+            ? "Note for A"
+            : currentAccount === "acc-b"
+              ? "Note for B"
+              : "Note for C";
+        return makeSnapshots({
+          items: [
+            {
+              asset_count: 5,
+              assets_summary: [],
+              composite_sha256: "c".repeat(64),
+              created_at: "2026-12-27T07:00:00.000Z",
+              id: `snap_${currentAccount}_${snapshotCalls}`,
+              note,
+              pinned: false,
+              redaction_count: 0,
+              scope: "workspace",
+              total_bytes: 8000,
+              trigger: "nightly_dreaming",
+            },
+          ],
+        });
+      },
+    );
+
+    const seedAccount = (
+      qc: QueryClient,
+      accountId: "acc-a" | "acc-b" | "acc-c",
+      sessionId: string,
+    ) => {
+      qc.setQueryData(teamHubSessionQueryKey, {
+        account_id: accountId,
+        created_at: "2026-12-27T00:00:00Z",
+        expires_at: "2027-01-27T00:00:00Z",
+        id: sessionId,
+      });
+      qc.setQueryData(teamHubIdentityQueryKey, {
+        account: {
+          created_at: "2026-12-01T00:00:00Z",
+          display_name: accountId,
+          email: `${accountId}@example.test`,
+          id: accountId,
+          updated_at: "2026-12-01T00:00:00Z",
+        },
+        actors: [],
+      });
+    };
+
+    // Order 1: Mount Wiki BEFORE any auth queries exist (sentinel inserted FIRST)
+    const qcOrder1 = createQueryClient({ seedAuth: false });
+    const view1 = render(
+      <StrictMode>
+        <QueryClientProvider client={qcOrder1}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <InterfaceContext.Provider value={makeInterfaceContextValue(false)}>
+              <MemoryRouter initialEntries={[`/t/${tenantId}/library/wiki`]}>
+                <DreamCurationCard tenantId={tenantId} />
+              </MemoryRouter>
+            </InterfaceContext.Provider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // Cold unowned client MUST NOT issue private Wiki reads before auth resolves
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(statusCalls).toBe(0);
+    expect(snapshotCalls).toBe(0);
+    expect(screen.queryByTestId("wiki-dream-curation-card")).toBeNull();
+
+    // Hydrate Account A -> loads Note for A
+    currentAccount = "acc-a";
+    act(() => {
+      seedAccount(qcOrder1, "acc-a", "sess-a1");
+    });
+    expect(await screen.findByText("Note for A")).toBeVisible();
+    const callsAfterA1 = snapshotCalls;
+
+    // 1st queryClient.clear() (sentinel removed BEFORE A in insertion order!)
+    act(() => {
+      qcOrder1.clear();
+    });
+    await waitFor(() => expect(screen.queryByText("Note for A")).toBeNull());
+    expect(snapshotCalls).toBe(callsAfterA1);
+
+    // Hydrate Account B -> loads Note for B
+    currentAccount = "acc-b";
+    act(() => {
+      seedAccount(qcOrder1, "acc-b", "sess-b1");
+    });
+    expect(await screen.findByText("Note for B")).toBeVisible();
+    expect(screen.queryByText("Note for A")).toBeNull();
+    const callsAfterB1 = snapshotCalls;
+    expect(callsAfterB1).toBeGreaterThan(callsAfterA1);
+
+    // 2nd consecutive queryClient.clear() on the SAME continuously mounted Wiki card!
+    act(() => {
+      qcOrder1.clear();
+    });
+    await waitFor(() => expect(screen.queryByText("Note for B")).toBeNull());
+    expect(snapshotCalls).toBe(callsAfterB1);
+
+    // Hydrate Account C -> loads Note for C
+    currentAccount = "acc-c";
+    act(() => {
+      seedAccount(qcOrder1, "acc-c", "sess-c1");
+    });
+    expect(await screen.findByText("Note for C")).toBeVisible();
+    expect(screen.queryByText("Note for B")).toBeNull();
+    expect(snapshotCalls).toBeGreaterThan(callsAfterB1);
+    view1.unmount();
+
+    // Order 2: Auth seeded BEFORE Wiki mounts -> 2 consecutive clearTeamHubQueries cycles
+    currentAccount = "acc-a";
+    const qcOrder2 = createQueryClient({ seedAuth: false });
+    seedAccount(qcOrder2, "acc-a", "sess-a2");
+    const view2 = render(
+      <StrictMode>
+        <QueryClientProvider client={qcOrder2}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <InterfaceContext.Provider value={makeInterfaceContextValue(false)}>
+              <MemoryRouter initialEntries={[`/t/${tenantId}/library/wiki`]}>
+                <DreamCurationCard tenantId={tenantId} />
+              </MemoryRouter>
+            </InterfaceContext.Provider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    expect(await screen.findByText("Note for A")).toBeVisible();
+    const callsAfterA2 = snapshotCalls;
+
+    // 1st clearTeamHubQueries() (cleaners run BEFORE removeQueries!)
+    act(() => {
+      clearTeamHubQueries(qcOrder2);
+    });
+    await waitFor(() => expect(screen.queryByText("Note for A")).toBeNull());
+    expect(snapshotCalls).toBe(callsAfterA2);
+
+    currentAccount = "acc-b";
+    act(() => {
+      seedAccount(qcOrder2, "acc-b", "sess-b2");
+    });
+    expect(await screen.findByText("Note for B")).toBeVisible();
+    const callsAfterB2 = snapshotCalls;
+    expect(callsAfterB2).toBeGreaterThan(callsAfterA2);
+
+    // 2nd consecutive clearTeamHubQueries() on the same continuously mounted card
+    act(() => {
+      clearTeamHubQueries(qcOrder2);
+    });
+    await waitFor(() => expect(screen.queryByText("Note for B")).toBeNull());
+    expect(snapshotCalls).toBe(callsAfterB2);
+
+    currentAccount = "acc-c";
+    act(() => {
+      seedAccount(qcOrder2, "acc-c", "sess-c2");
+    });
+    expect(await screen.findByText("Note for C")).toBeVisible();
+    expect(snapshotCalls).toBeGreaterThan(callsAfterB2);
+    expect(wikiMomentsCalls).toBe(0);
+    view2.unmount();
   });
 });

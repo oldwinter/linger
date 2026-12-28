@@ -51,7 +51,7 @@ import {
   useMarkMomentsSeen,
   useMomentsEdition,
   usePersonalPulseCuration,
-  usePulseAuthEpoch,
+  usePulseAuthStatus,
   useRecordMomentFeedback,
   useRefreshMomentsEdition,
   useSendToAnotherMe,
@@ -131,11 +131,12 @@ function dayScopedMomentKey(day: string, key: string): string {
 
 export function MomentsPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
-  const authEpoch = usePulseAuthEpoch();
+  const authStatus = usePulseAuthStatus();
+  const accountScope = authStatus.resolvedAccountId ?? "";
   return (
     <MomentsPageContent
-      authEpoch={authEpoch}
-      key={`${tenantId}\0${authEpoch}`}
+      authEpoch={authStatus.authEpoch}
+      key={`${tenantId}\0${authStatus.authEpoch}\0${accountScope}`}
       tenantId={tenantId}
     />
   );
@@ -1139,15 +1140,18 @@ function MomentsStreamSection({
             editionDay: selectedDay,
           })
         }
-        onPromoteRuleDraftChange={(draft) =>
+        onPromoteRuleDraftChange={(draft) => {
+          if (pendingFeedbackKeys.has(scopedKey)) {
+            return;
+          }
           dispatchDayView({
             day: selectedDay,
             draft,
             editionIdentity,
             key: item.key,
             type: "update_promoting_draft",
-          })
-        }
+          });
+        }}
         onPromoteRuleSubmit={(target, action, rule) =>
           void handleFeedback(target, action, {
             editionDay: rule.day,

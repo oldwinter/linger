@@ -1273,11 +1273,16 @@ describe("Personal Pulse v2 R2 closure regressions (P1-P3 under StrictMode)", ()
     const queryClient = new QueryClient({
       defaultOptions: {
         mutations: { retry: false },
-        queries: { retry: false },
+        queries: { gcTime: 300_000, retry: false },
       },
     });
+    queryClient.setQueryData(
+      teamHubSessionQueryKey,
+      makeTestSession("sess-a", "acc-a"),
+    );
 
-    // 1. Initial undefined -> s1 hydration and 300s GC (s1 -> undefined) must NOT break open Delete dialog
+    // 1. Passive observer pins session across 300s GC window so open Delete dialog stays usable,
+    // while a same-tenant account switch immediately closes the dialog and blocks retained clicks.
     const ideaView = render(
       <StrictMode>
         <QueryClientProvider client={queryClient}>
@@ -1299,21 +1304,6 @@ describe("Personal Pulse v2 R2 closure regressions (P1-P3 under StrictMode)", ()
       }),
     );
     expect(await screen.findByRole("dialog")).toBeVisible();
-
-    // Hydrate session undefined -> s1: dialog MUST remain open
-    act(() => {
-      queryClient.setQueryData(
-        teamHubSessionQueryKey,
-        makeTestSession("sess-a", "acc-a"),
-      );
-    });
-    expect(screen.getByRole("dialog")).toBeVisible();
-
-    // Simulate 300s GC eviction (s1 -> undefined): dialog MUST remain open
-    act(() => {
-      queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
-    });
-    expect(screen.getByRole("dialog")).toBeVisible();
 
     // Real same-tenant account switch (s1 -> s2): even firing the retained Session-A
     // confirm button synchronously BEFORE React unmounts the dialog MUST emit 0 DELETEs,
@@ -4009,8 +3999,8 @@ describe("Personal Pulse v2 R4 closure regressions (3 P1 + 6 P2 + 2 P3 under Str
       expect(await screen.findByText("Private Idea acc-b")).toBeVisible();
       expect(createdIdeaCalls).toEqual([]);
 
-      // Case B: Un-hydrated cold QueryClient where A's Ideas loaded BEFORE auth hydrated ->
-      // attempting offline capture, delegation, and deletion MUST all reject synchronously!
+      // Case B: Un-hydrated cold QueryClient MUST NOT load private Ideas pre-auth
+      // and MUST reject offline writes until principal resolves cleanly.
       view.unmount();
       currentAccount = "acc-a";
       const coldQc = new QueryClient({
@@ -4032,7 +4022,10 @@ describe("Personal Pulse v2 R4 closure regressions (3 P1 + 6 P2 + 2 P3 under Str
           </QueryClientProvider>
         </StrictMode>,
       );
-      expect(await screen.findByText("Private Idea acc-a")).toBeVisible();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.queryByText("Private Idea acc-a")).toBeNull();
 
       onlineManager.setOnline(false);
       const captureInput = screen.getByPlaceholderText(
@@ -4041,20 +4034,6 @@ describe("Personal Pulse v2 R4 closure regressions (3 P1 + 6 P2 + 2 P3 under Str
       fireEvent.change(captureInput, { target: { value: "A private note" } });
       fireEvent.submit(captureInput.closest("form")!);
 
-      const cardA = screen.getByTestId("idea-card-idea_acc-a");
-      fireEvent.click(within(cardA).getByTestId("idea-delegate-btn"));
-      fireEvent.click(
-        within(cardA).getByRole("button", {
-          name: /Delete.*Private Idea acc-a/i,
-        }),
-      );
-      const maybeDialog = screen.queryByRole("dialog");
-      if (maybeDialog) {
-        fireEvent.click(
-          within(maybeDialog).getByRole("button", { name: /^Delete$/i }),
-        );
-      }
-
       // Now hydrate Account B and resume online -> ZERO cross-account writes!
       currentAccount = "acc-b";
       act(() => {
@@ -4062,9 +4041,8 @@ describe("Personal Pulse v2 R4 closure regressions (3 P1 + 6 P2 + 2 P3 under Str
         onlineManager.setOnline(true);
       });
       await coldQc.resumePausedMutations();
-      await act(async () => {
-        await Promise.resolve();
-      });
+      expect(await screen.findByText("Private Idea acc-b")).toBeVisible();
+      expect(screen.queryByText("Private Idea acc-a")).toBeNull();
 
       expect(deletedIdeaCalls).toEqual([]);
       expect(createdIdeaCalls).toEqual([]);
@@ -4912,6 +4890,745 @@ describe("Personal Pulse v2 R4 closure regressions (3 P1 + 6 P2 + 2 P3 under Str
       }
       await Promise.resolve();
     });
+    view.unmount();
+  });
+
+  it("R5 P1-1: removing both auth queries while keeping the sentinel rejects pre-submit and mid-await writes without using historical lastKnownEffectiveAccountId", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let createCalls = 0;
+    let messagePostCalls = 0;
+    let resolveAnotherMe!: (res: { room_id: string }) => void;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (): PersonalIdeaListResponse => ({
+        counts: { dismissed: 0, fresh: 1, incubating: 0, promoted: 0 },
+        items: [
+          makeIdea(tenantId, {
+            id: "idea_a_live",
+            run_prompt: "Private prompt A",
+            title: "Live Idea A",
+          }),
+        ],
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      () => {
+        createCalls += 1;
+        return makeIdea(tenantId, { id: "idea_created", title: "Created" });
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/another-me",
+      async () =>
+        await new Promise<{ room_id: string }>((resolve) => {
+          resolveAnotherMe = resolve;
+        }),
+    );
+    runtime.server.on("POST", "/v0/rooms/{roomId}/messages", () => {
+      messagePostCalls += 1;
+      return { id: "msg_1" };
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    seedTestAuth(queryClient, runtime, "acc-a", "sess-a");
+
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/ideas`]}>
+              <Routes>
+                <Route element={<IdeasPage />} path="/t/:tenantId/ideas" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const cardA = await screen.findByTestId("idea-card-idea_a_live");
+
+    // 1. Start delegation while Session A + Identity A agree, then remove BOTH auth queries mid-await
+    fireEvent.click(within(cardA).getByTestId("idea-delegate-btn"));
+    await waitFor(() => expect(resolveAnotherMe).toBeDefined());
+
+    act(() => {
+      queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
+      queryClient.removeQueries({ queryKey: teamHubIdentityQueryKey });
+    });
+
+    await act(async () => {
+      resolveAnotherMe({ room_id: "room_acc_a" });
+      await Promise.resolve();
+    });
+    expect(messagePostCalls).toBe(0);
+
+    // 2. While BOTH auth queries remain absent (sentinel still intact), quick-create MUST NOT dispatch!
+    const captureInput = screen.getByPlaceholderText(/Jot down a quick idea/i);
+    fireEvent.change(captureInput, { target: { value: "Must not post" } });
+    fireEvent.submit(captureInput.closest("form")!);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(createCalls).toBe(0);
+    view.unmount();
+  });
+
+  it("R5 P1-2: cold QueryClient unowned data is never actionable or retained once Account B hydrates within freshness window", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let currentAccount: "acc-a" | "acc-b" = "acc-a";
+    let ideaGets = 0;
+    const delegatedPayloads: Array<{ roomId: string; text: string }> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (): PersonalIdeaListResponse => {
+        ideaGets += 1;
+        return {
+          counts: { dismissed: 0, fresh: 1, incubating: 0, promoted: 0 },
+          items: [
+            makeIdea(tenantId, {
+              id: `idea_${currentAccount}`,
+              run_prompt: `Secret prompt ${currentAccount}`,
+              title: `Private Idea ${currentAccount}`,
+            }),
+          ],
+        };
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (): PersonalGoalListResponse => ({
+        items: [
+          makeGoal(tenantId, {
+            contract_locked: false,
+            id: `goal_${currentAccount}`,
+            title: `Private Goal ${currentAccount}`,
+          }),
+        ],
+        recommendations: [],
+        summary: {
+          achieved: 0,
+          active: 1,
+          locked_contracts: 0,
+          total_checkpoints: 1,
+          verified_checkpoints: 0,
+        },
+      }),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+      room_id: `room_${currentAccount}`,
+    }));
+    runtime.server.on("POST", "/v0/rooms/{roomId}/messages", (req) => {
+      const body = req.body as { text?: string } | undefined;
+      delegatedPayloads.push({
+        roomId: req.params.roomId ?? "",
+        text: body?.text ?? "",
+      });
+      return { id: "msg_delegate" };
+    });
+
+    // 1. IdeasPage on cold QueryClient: 0 unowned GETs; hydrating B loads ONLY B's card
+    const coldIdeasQc = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    const ideasView = render(
+      <StrictMode>
+        <QueryClientProvider client={coldIdeasQc}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/ideas`]}>
+              <Routes>
+                <Route element={<IdeasPage />} path="/t/:tenantId/ideas" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(ideaGets).toBe(0);
+    expect(screen.queryByText("Private Idea acc-a")).toBeNull();
+
+    currentAccount = "acc-b";
+    act(() => {
+      seedTestAuth(coldIdeasQc, runtime, "acc-b", "sess-b");
+    });
+    expect(await screen.findByText("Private Idea acc-b")).toBeVisible();
+    expect(screen.queryByText("Private Idea acc-a")).toBeNull();
+    expect(delegatedPayloads).toEqual([]);
+    ideasView.unmount();
+
+    // 2. GoalsPage cold unowned read -> hydrating Account B within 15s discards A's Goal & open editor!
+    currentAccount = "acc-a";
+    const coldGoalsQc = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    const goalsView = render(
+      <StrictMode>
+        <QueryClientProvider client={coldGoalsQc}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/goals`]}>
+              <Routes>
+                <Route element={<GoalsPage />} path="/t/:tenantId/goals" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    expect(
+      (await screen.findAllByRole("heading", { name: "Private Goal acc-a" }))
+        .length,
+    ).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: "Edit brief" }));
+    expect(screen.getByDisplayValue("Private Goal acc-a")).toBeVisible();
+
+    currentAccount = "acc-b";
+    act(() => {
+      seedTestAuth(coldGoalsQc, runtime, "acc-b", "sess-b");
+    });
+    expect(
+      (await screen.findAllByRole("heading", { name: "Private Goal acc-b" }))
+        .length,
+    ).toBeGreaterThan(0);
+    expect(screen.queryByDisplayValue("Private Goal acc-a")).toBeNull();
+    expect(screen.queryByText("Private Goal acc-a")).toBeNull();
+    goalsView.unmount();
+  });
+
+  it("R5 P2-1: delayed GC removal of an obsolete auth query never detaches the replacement query passive observer across 300s and 600s", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (): PersonalIdeaListResponse => ({
+        counts: { dismissed: 0, fresh: 1, incubating: 0, promoted: 0 },
+        items: [makeIdea(tenantId, { id: "idea_gc", title: "GC Safe Idea" })],
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { gcTime: 300_000, retry: false },
+      },
+    });
+    seedTestAuth(queryClient, runtime, "acc-a", "sess-a");
+
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/ideas`]}>
+              <Routes>
+                <Route element={<IdeasPage />} path="/t/:tenantId/ideas" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByText("GC Safe Idea")).toBeVisible();
+
+    vi.useFakeTimers();
+    try {
+      // Remove and recreate BOTH auth queries -> old instances have scheduled 300s GC timers
+      act(() => {
+        queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
+        queryClient.removeQueries({ queryKey: teamHubIdentityQueryKey });
+        seedTestAuth(queryClient, runtime, "acc-a", "sess-a-replacement");
+      });
+
+      const liveSessionQuery = queryClient
+        .getQueryCache()
+        .find({ exact: true, queryKey: teamHubSessionQueryKey });
+      const liveIdentityQuery = queryClient
+        .getQueryCache()
+        .find({ exact: true, queryKey: teamHubIdentityQueryKey });
+      expect(liveSessionQuery?.getObserversCount()).toBe(1);
+      expect(liveIdentityQuery?.getObserversCount()).toBe(1);
+
+      // Advance >300s (fires obsolete query GC removal!) -> replacement observers MUST stay at 1!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300_005);
+      });
+      expect(liveSessionQuery?.getObserversCount()).toBe(1);
+      expect(liveIdentityQuery?.getObserversCount()).toBe(1);
+
+      // Advance >600s -> replacement queries STILL remain pinned in cache with 1 observer each!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300_005);
+      });
+      expect(queryClient.getQueryData(teamHubSessionQueryKey)).toBeDefined();
+      expect(queryClient.getQueryData(teamHubIdentityQueryKey)).toBeDefined();
+      expect(liveSessionQuery?.getObserversCount()).toBe(1);
+      expect(liveIdentityQuery?.getObserversCount()).toBe(1);
+
+      // Unmount transitions observers cleanly 1 -> 0 while both live queries remain present
+      view.unmount();
+      expect(liveSessionQuery?.getObserversCount()).toBe(0);
+      expect(liveIdentityQuery?.getObserversCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("R5 P2-2: unrelated Goal mutations never suppress Goal A Spawn Work Item receipt or cache upsert", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let resolveSpawnA!: (res: {
+      goal: PersonalGoal;
+      work_item: { id: string; number: number; status: string; title: string };
+    }) => void;
+
+    const goalA = makeGoal(tenantId, {
+      contract_locked: false,
+      id: "goal_spawn_a",
+      linked_work_items: [],
+      title: "Goal A Spawner",
+    });
+    const goalC = makeGoal(tenantId, {
+      contract_locked: false,
+      id: "goal_other_c",
+      status: "active",
+      title: "Goal C Unrelated",
+    });
+    let liveGoals: PersonalGoal[] = [goalA, goalC];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (req): PersonalGoalListResponse => {
+        const status = req.query.get("status") ?? "all";
+        const filtered =
+          status === "all"
+            ? liveGoals
+            : liveGoals.filter((item) => item.status === status);
+        return {
+          items: filtered,
+          recommendations: [],
+          summary: {
+            achieved: liveGoals.filter((g) => g.status === "achieved").length,
+            active: liveGoals.filter((g) => g.status === "active").length,
+            locked_contracts: 0,
+            total_checkpoints: liveGoals.length,
+            verified_checkpoints: 0,
+          },
+        };
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item",
+      async () =>
+        await new Promise((resolve) => {
+          resolveSpawnA = resolve;
+        }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (req) => {
+        const body = req.body as { title?: string };
+        const created = makeGoal(tenantId, {
+          contract_locked: false,
+          id: "goal_created_b",
+          title: body?.title ?? "Goal B Quick",
+        });
+        liveGoals = [created, ...liveGoals];
+        return created;
+      },
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/goals`);
+    expect(
+      (await screen.findAllByRole("heading", { name: "Goal A Spawner" }))
+        .length,
+    ).toBeGreaterThan(0);
+
+    // Start deferred Spawn Work Item on Goal A
+    fireEvent.click(
+      within(screen.getByTestId("goal-coach-inspector")).getByRole("button", {
+        name: /Let assistant move it forward/i,
+      }),
+    );
+    await waitFor(() => expect(resolveSpawnA).toBeDefined());
+
+    // Quick-create unrelated Goal B while Goal A's spawn is in flight!
+    const quickInput = screen.getByPlaceholderText(
+      /What goal do you want to move forward next/i,
+    );
+    fireEvent.change(quickInput, { target: { value: "Goal B Quick" } });
+    fireEvent.submit(quickInput.closest("form")!);
+    expect(
+      (await screen.findAllByRole("heading", { name: "Goal B Quick" })).length,
+    ).toBeGreaterThan(0);
+
+    // Now resolve Goal A's successful spawn -> receipt banner + Work Item link MUST appear!
+    const spawnedGoalA = makeGoal(tenantId, {
+      contract_locked: false,
+      id: "goal_spawn_a",
+      linked_work_items: [
+        {
+          id: "wi_a_99",
+          kind: "task",
+          number: 99,
+          priority: "medium",
+          state: "open",
+          title: "Spawned Task A",
+          updated_at: "2026-12-27T09:00:00Z",
+        },
+      ],
+      title: "Goal A Spawner",
+    });
+    liveGoals = liveGoals.map((g) =>
+      g.id === "goal_spawn_a" ? spawnedGoalA : g,
+    );
+    await act(async () => {
+      resolveSpawnA({
+        goal: spawnedGoalA,
+        work_item: {
+          id: "wi_a_99",
+          number: 99,
+          status: "open",
+          title: "Spawned Task A",
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByText(/Spawned and linked Work Item/i),
+    ).toBeVisible();
+    const link = screen.getByRole("link", { name: /^Work Item$/i });
+    expect(link).toHaveAttribute("href", `/t/${tenantId}/dashboard/wi_a_99`);
+    view.unmount();
+  });
+
+  it("R5 P2-3: disables the standing-rule input while submission V1 is in flight", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let resolvePromote!: (res: PersonalMomentFeedbackResponse) => void;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => makeEdition(tenantId),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      () => makeCuration(),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/moments/feedback",
+      async (req) => {
+        const body = req.body as {
+          promote_to_rule?: boolean;
+          rule_text?: string;
+        };
+        if (body.promote_to_rule) {
+          return await new Promise<PersonalMomentFeedbackResponse>(
+            (resolve) => {
+              resolvePromote = resolve;
+            },
+          );
+        }
+        return {
+          action: "stay_silent",
+          moment_key: "moment:alex_reply",
+          saved_to_pocket_note: false,
+          updated_at: "2026-12-27T09:00:00Z",
+        };
+      },
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/moments`);
+    expect(
+      await screen.findByText("Reply to Alex on migration window"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByTestId("moment-less-like-this"));
+    const keepRuleBtn = await screen.findByRole("button", {
+      name: /Keep as standing rule/i,
+    });
+    fireEvent.click(keepRuleBtn);
+
+    const ruleInput = await screen.findByPlaceholderText(/Standing rule/i);
+    fireEvent.change(ruleInput, { target: { value: "Rule V1" } });
+    const saveRuleBtn = screen.getByRole("button", {
+      name: /Save rule/i,
+    });
+    fireEvent.click(saveRuleBtn);
+
+    await waitFor(() => expect(resolvePromote).toBeDefined());
+    // While V1 submission is pending, input and Save button MUST be disabled!
+    expect(ruleInput).toBeDisabled();
+    expect(saveRuleBtn).toBeDisabled();
+
+    await act(async () => {
+      resolvePromote({
+        action: "stay_silent",
+        applied_rule_text: "Rule V1",
+        moment_key: "moment:alex_reply",
+        saved_to_pocket_note: false,
+        updated_at: "2026-12-27T09:00:00Z",
+      });
+      await Promise.resolve();
+    });
+    expect(await screen.findByText(/Rule V1/i)).toBeVisible();
+    view.unmount();
+  });
+
+  it("R5 P3-1: deleting a Completed Goal decrements the Completed summary bucket even when a stale Active cache precedes it in insertion order", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let deleted = false;
+    const deferResolvers: Array<(res: PersonalGoalListResponse) => void> = [];
+    let deferPostDelete = false;
+
+    const goalInActive = makeGoal(tenantId, {
+      contract_locked: false,
+      id: "goal_moved",
+      status: "active",
+      title: "Moved Goal",
+    });
+    const goalOtherActive = makeGoal(tenantId, {
+      contract_locked: false,
+      id: "goal_stay_active",
+      status: "active",
+      title: "Still Active Goal",
+    });
+    const goalInCompleted = makeGoal(tenantId, {
+      contract_locked: false,
+      id: "goal_moved",
+      status: "achieved",
+      title: "Moved Goal",
+    });
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      async (req) => {
+        const status = req.query.get("status") ?? "all";
+        if (deferPostDelete) {
+          return await new Promise<PersonalGoalListResponse>((resolve) => {
+            deferResolvers.push(resolve);
+          });
+        }
+        if (status === "active") {
+          // Stale Active cache (inserted FIRST) still has goal_moved as active!
+          return {
+            items: [goalInActive, goalOtherActive],
+            recommendations: [],
+            summary: {
+              achieved: 0,
+              active: 2,
+              locked_contracts: 0,
+              total_checkpoints: 2,
+              verified_checkpoints: 0,
+            },
+          };
+        }
+        if (status === "achieved") {
+          // Fresh Completed cache (inserted SECOND) has goal_moved as achieved!
+          return {
+            items: deleted ? [] : [goalInCompleted],
+            recommendations: [],
+            summary: {
+              achieved: deleted ? 0 : 1,
+              active: 1,
+              locked_contracts: 0,
+              total_checkpoints: 2,
+              verified_checkpoints: 0,
+            },
+          };
+        }
+        return {
+          items: [],
+          recommendations: [],
+          summary: {
+            achieved: deleted ? 0 : 1,
+            active: 1,
+            locked_contracts: 0,
+            total_checkpoints: 1,
+            verified_checkpoints: 0,
+          },
+        };
+      },
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      () => {
+        deleted = true;
+        return new Response(null, { status: 204 });
+      },
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/goals`);
+    // 1. Load stale Active cache FIRST
+    expect(
+      await screen.findByRole("tab", { name: /^In progress \(2\)$/i }),
+    ).toBeVisible();
+
+    // 2. Switch to Completed tab (fresher Completed cache inserted SECOND)
+    fireEvent.click(screen.getByRole("tab", { name: /^Completed$/i }));
+    expect(
+      await screen.findByRole("tab", { name: /^Completed \(1\)$/i }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("tab", { name: /^In progress \(1\)$/i }),
+    ).toBeVisible();
+
+    // 3. Delete goal_moved from Completed while deferring post-delete GET refetches
+    deferPostDelete = true;
+    fireEvent.click(
+      within(screen.getByTestId("goal-coach-inspector")).getByRole("button", {
+        name: /Delete goal/i,
+      }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Delete Goal/i }),
+    );
+
+    // Completed MUST decrement 1 -> 0, while In progress MUST STAY at 1 (NOT decremented to 0!)
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.getByRole("tab", { name: /^Completed$/i })).toBeVisible();
+      expect(
+        screen.getByRole("tab", { name: /^In progress \(1\)$/i }),
+      ).toBeVisible();
+    });
+
+    await act(async () => {
+      for (const resolve of deferResolvers) {
+        resolve({
+          items: [],
+          recommendations: [],
+          summary: {
+            achieved: 0,
+            active: 1,
+            locked_contracts: 0,
+            total_checkpoints: 1,
+            verified_checkpoints: 0,
+          },
+        });
+      }
+      await Promise.resolve();
+    });
+    view.unmount();
+  });
+
+  it("R5 P3-2: switching to an uncached Completed tab with placeholder data does not temporarily erase known positive tab counts", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let resolveCompleted!: (res: PersonalGoalListResponse) => void;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      async (req) => {
+        const status = req.query.get("status") ?? "all";
+        if (status === "achieved") {
+          return await new Promise<PersonalGoalListResponse>((resolve) => {
+            resolveCompleted = resolve;
+          });
+        }
+        return {
+          items: [
+            makeGoal(tenantId, {
+              id: "goal_active_1",
+              status: "active",
+              title: "Active Goal One",
+            }),
+          ],
+          recommendations: [],
+          summary: {
+            achieved: 2,
+            active: 1,
+            locked_contracts: 0,
+            total_checkpoints: 3,
+            verified_checkpoints: 2,
+          },
+        };
+      },
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/goals`);
+    expect(
+      await screen.findByRole("tab", { name: /^In progress \(1\)$/i }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("tab", { name: /^Completed \(2\)$/i }),
+    ).toBeVisible();
+
+    // Switch to uncached Completed tab while GET is pending (placeholder data from Active is displayed)
+    fireEvent.click(screen.getByRole("tab", { name: /^Completed \(2\)$/i }));
+    await waitFor(() => expect(resolveCompleted).toBeDefined());
+
+    // Known positive counts MUST NOT flicker/erase to 0 while placeholder data is shown!
+    expect(
+      screen.getByRole("tab", { name: /^Completed \(2\)$/i }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("tab", { name: /^In progress \(1\)$/i }),
+    ).toBeVisible();
+
+    await act(async () => {
+      resolveCompleted({
+        items: [
+          makeGoal(tenantId, {
+            id: "goal_done_1",
+            status: "achieved",
+            title: "Done Goal One",
+          }),
+          makeGoal(tenantId, {
+            id: "goal_done_2",
+            status: "achieved",
+            title: "Done Goal Two",
+          }),
+        ],
+        recommendations: [],
+        summary: {
+          achieved: 2,
+          active: 1,
+          locked_contracts: 0,
+          total_checkpoints: 3,
+          verified_checkpoints: 2,
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(
+      screen.getByRole("tab", { name: /^Completed \(2\)$/i }),
+    ).toBeVisible();
     view.unmount();
   });
 });

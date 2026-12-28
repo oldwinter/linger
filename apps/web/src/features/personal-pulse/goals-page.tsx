@@ -53,7 +53,7 @@ import {
   useDeletePersonalGoal,
   usePersonalGoals,
   usePromoteIdeaToGoal,
-  usePulseAuthEpoch,
+  usePulseAuthStatus,
   useRefreshPersonalGoals,
   useSendToAnotherMe,
   useSpawnGoalWorkItem,
@@ -208,17 +208,23 @@ interface PendingDeleteGoalToken {
 
 export function GoalsPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
-  const authEpoch = usePulseAuthEpoch();
+  const authStatus = usePulseAuthStatus();
+  const principalScope = authStatus.resolvedAccountId ?? "__unowned__";
   return (
     <GoalsPageContent
-      authEpoch={authEpoch}
-      key={`${tenantId}\0${authEpoch}`}
+      authEpoch={authStatus.authEpoch}
+      key={`${tenantId}\0${authStatus.authEpoch}\0${principalScope}`}
+      principalScope={principalScope}
       tenantId={tenantId}
     />
   );
 }
 
-function useGoalsPageController(authEpoch: number, tenantId: string) {
+function useGoalsPageController(
+  authEpoch: number,
+  principalScope: string,
+  tenantId: string,
+) {
   const { language, t } = useTranslation();
   const queryClient = useQueryClient();
   const runtime = useOptionalTeamHubRuntime();
@@ -293,7 +299,13 @@ function useGoalsPageController(authEpoch: number, tenantId: string) {
 
   function resolveBucketCount(bucket: "active" | "achieved"): number {
     const currentState = queryClient.getQueryState<PersonalGoalListResponse>(
-      personalGoalsQueryKey(tenantId, statusFilter, language, authEpoch),
+      personalGoalsQueryKey(
+        tenantId,
+        statusFilter,
+        language,
+        authEpoch,
+        principalScope,
+      ),
     );
     const serverVal =
       !goalsQuery.isPlaceholderData && !currentState?.isInvalidated
@@ -301,16 +313,29 @@ function useGoalsPageController(authEpoch: number, tenantId: string) {
         : 0;
     if (serverVal > 0) return serverVal;
     if (
+      !goalsQuery.isPlaceholderData &&
       goalsQuery.data !== undefined &&
       (statusFilter === bucket || statusFilter === "all")
     ) {
       return goals.filter((g) => g.status === bucket).length;
     }
     const bucketState = queryClient.getQueryState<PersonalGoalListResponse>(
-      personalGoalsQueryKey(tenantId, bucket, language, authEpoch),
+      personalGoalsQueryKey(
+        tenantId,
+        bucket,
+        language,
+        authEpoch,
+        principalScope,
+      ),
     );
     const allState = queryClient.getQueryState<PersonalGoalListResponse>(
-      personalGoalsQueryKey(tenantId, "all", language, authEpoch),
+      personalGoalsQueryKey(
+        tenantId,
+        "all",
+        language,
+        authEpoch,
+        principalScope,
+      ),
     );
     const countFromState = (
       state:
@@ -355,6 +380,8 @@ function useGoalsPageController(authEpoch: number, tenantId: string) {
     let bestUpdatedAt = -1;
     for (const [key, data] of cachedEntries) {
       if (!data?.summary) continue;
+      const meta = key[4] as { readonly principalScope?: string } | undefined;
+      if ((meta?.principalScope ?? "__unowned__") !== principalScope) continue;
       const st = queryClient.getQueryState<PersonalGoalListResponse>(key);
       const updatedAt = st?.dataUpdatedAt ?? 0;
       const val = safeNonNegativeCount(data.summary[bucket]);
@@ -364,7 +391,10 @@ function useGoalsPageController(authEpoch: number, tenantId: string) {
       }
     }
     if (bestSummary > 0) return bestSummary;
-    return goals.filter((g) => g.status === bucket).length;
+    if (!goalsQuery.isPlaceholderData) {
+      return goals.filter((g) => g.status === bucket).length;
+    }
+    return 0;
   }
 
   const activeCount = resolveBucketCount("active");
@@ -655,7 +685,10 @@ function useGoalsPageController(authEpoch: number, tenantId: string) {
     const scopeSeq = scopeSeqRef.current;
     setDeleteError(null);
     try {
-      await deleteGoal.mutateAsync(targetGoalId);
+      await deleteGoal.mutateAsync({
+        goalId: targetGoalId,
+        previousStatus: ownedGoal.status,
+      });
       if (!isCurrentScope(reqScope, scopeSeq)) return;
       clearGoalError(targetGoalId);
       setDeletingGoal(null);
@@ -700,7 +733,7 @@ function useGoalsPageController(authEpoch: number, tenantId: string) {
         goalTitle: targetGoal.title,
         title,
       });
-      if (!isCurrentScope(reqScope, scopeSeq) || res.superseded) return;
+      if (!isCurrentScope(reqScope, scopeSeq) || res.goalDeleted) return;
       setBanner({
         linkLabel: t(m.checkpointOpenWorkItem),
         linkTo: `/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(res.workItem.id)}`,
@@ -1019,9 +1052,11 @@ function GoalRecommendationsSection({
 
 function GoalsPageContent({
   authEpoch,
+  principalScope,
   tenantId,
 }: {
   readonly authEpoch: number;
+  readonly principalScope: string;
   readonly tenantId: string;
 }) {
   const { t } = useTranslation();
@@ -1056,7 +1091,7 @@ function GoalsPageContent({
     statusFilter,
     statusTabs,
     updateGoal,
-  } = useGoalsPageController(authEpoch, tenantId);
+  } = useGoalsPageController(authEpoch, principalScope, tenantId);
 
   return (
     <main

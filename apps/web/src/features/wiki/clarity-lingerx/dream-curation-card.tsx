@@ -1,9 +1,10 @@
 import { ArrowUpRight01Icon } from "@hugeicons/core-free-icons";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import {
+  isPulseAuthValidForEpoch,
   useDreamCurationStatus,
   usePulseAuthStatus,
 } from "@/features/personal-pulse/queries";
@@ -48,28 +49,42 @@ function formatSnapshotTimestamp(iso: string | null, locale: string): string {
  */
 export function DreamCurationCard({ tenantId }: DreamCurationCardProps) {
   const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useQueryClient();
   const interfaceMode = useInterfaceMode();
   const simple = interfaceMode?.simple ?? false;
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
 
   const authStatus = usePulseAuthStatus();
-  const principalScope = authStatus.resolvedAccountId ?? "__unowned__";
-  const enabled =
-    Boolean(runtime && tenantId) &&
+  const resolvedAccountId = authStatus.resolvedAccountId;
+  const hasLivePrincipal =
+    typeof resolvedAccountId === "string" &&
+    resolvedAccountId.length > 0 &&
     !authStatus.isMismatched &&
     !authStatus.isSignedOut &&
     !authStatus.awaitingPostClearPrincipal;
+  const enabled = Boolean(runtime && tenantId) && hasLivePrincipal;
   const statusQuery = useDreamCurationStatus(tenantId, { enabled });
 
   const snapshotsQuery = useQuery({
     enabled,
     placeholderData: undefined,
     queryFn: async ({ signal }) => {
-      if (!runtime) {
+      if (!runtime || !resolvedAccountId) {
         throw new Error("TeamHub runtime unavailable");
       }
-      return await teamHubData(
+      if (
+        !isPulseAuthValidForEpoch(
+          queryClient,
+          runtime,
+          authStatus.authEpoch,
+          undefined,
+          resolvedAccountId,
+        )
+      ) {
+        throw new Error("Session changed");
+      }
+      const data = await teamHubData(
         runtime.client.api.GET("/v0/tenants/{tenantId}/recovery/snapshots", {
           params: {
             path: { tenantId },
@@ -81,13 +96,26 @@ export function DreamCurationCard({ tenantId }: DreamCurationCardProps) {
           signal,
         }),
       );
+      if (
+        signal.aborted ||
+        !isPulseAuthValidForEpoch(
+          queryClient,
+          runtime,
+          authStatus.authEpoch,
+          undefined,
+          resolvedAccountId,
+        )
+      ) {
+        throw new Error("Session changed");
+      }
+      return data;
     },
     queryKey: [
       "wiki-dream-clarity",
       "nightly-snapshots",
       tenantId,
       authStatus.authEpoch,
-      principalScope,
+      resolvedAccountId ?? "",
     ],
     refetchOnWindowFocus: false,
     retry: false,

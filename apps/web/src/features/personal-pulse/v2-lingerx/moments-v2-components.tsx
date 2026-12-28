@@ -894,7 +894,8 @@ function MomentFeedbackFooter({
       {isPromotingThisItem && promotingRule ? (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-app-surface-soft p-2">
           <input
-            className="min-w-0 flex-1 bg-transparent text-xs text-foreground placeholder:text-app-placeholder focus:outline-none"
+            className="min-w-0 flex-1 bg-transparent text-xs text-foreground placeholder:text-app-placeholder focus:outline-none disabled:opacity-60"
+            disabled={isFeedbackPending || actionsDisabled}
             maxLength={190}
             onChange={(event) => onPromoteRuleDraftChange(event.target.value)}
             placeholder={t(v2m.momentRulePlaceholder)}
@@ -914,7 +915,11 @@ function MomentFeedbackFooter({
           <Button
             className="rounded-lg"
             data-voice-risk="confirm"
-            disabled={!promotingRule.draft.trim() || actionsDisabled}
+            disabled={
+              isFeedbackPending ||
+              !promotingRule.draft.trim() ||
+              actionsDisabled
+            }
             loading={isFeedbackPending}
             onClick={() =>
               onPromoteRuleSubmit(item, promotingRule.action, promotingRule)

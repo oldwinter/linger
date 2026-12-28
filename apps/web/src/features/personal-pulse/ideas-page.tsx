@@ -44,7 +44,7 @@ import {
   useDistillPersonalIdeas,
   usePersonalIdeas,
   usePromoteIdeaToGoal,
-  usePulseAuthEpoch,
+  usePulseAuthStatus,
   useSendToAnotherMe,
   useUpdatePersonalIdea,
   type PersonalIdea,
@@ -124,11 +124,12 @@ function safeNonNegativeCount(value: number | null | undefined): number {
 
 export function IdeasPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
-  const authEpoch = usePulseAuthEpoch();
+  const authStatus = usePulseAuthStatus();
+  const accountScope = authStatus.resolvedAccountId ?? "";
   return (
     <IdeasPageContent
-      authEpoch={authEpoch}
-      key={`${tenantId}\0${authEpoch}`}
+      authEpoch={authStatus.authEpoch}
+      key={`${tenantId}\0${authStatus.authEpoch}\0${accountScope}`}
       tenantId={tenantId}
     />
   );
