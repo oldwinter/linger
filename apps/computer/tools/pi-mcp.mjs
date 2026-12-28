@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import { readFileSync, lstatSync } from "node:fs";
 import { isAbsolute, posix, win32 } from "node:path";
@@ -89,32 +89,130 @@ const STRUCTURED_UI_PROMPT_MARKERS = [
   "file:///",
 ];
 
+function isByokOrGatewayToken(raw) {
+  const t = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (!t) {
+    return false;
+  }
+  if (
+    t === "localmodels-byok" ||
+    t.startsWith("localmodels-byok-") ||
+    t.startsWith("localmodels-byok/") ||
+    t === "extgw-magpie" ||
+    t.startsWith("extgw-") ||
+    t === "magpie" ||
+    t.startsWith("magpie-")
+  ) {
+    return true;
+  }
+  if (t.startsWith("localmodels-library/")) {
+    const rest = t.slice("localmodels-library/".length);
+    if (isByokOrGatewayToken(rest)) {
+      return true;
+    }
+    const slash = rest.indexOf("/");
+    if (slash > 0 && isByokOrGatewayToken(rest.slice(0, slash))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isByokOrGatewayModel(model) {
   const provider =
     typeof model?.provider === "string"
       ? model.provider.trim().toLowerCase()
       : "";
   const id = typeof model?.id === "string" ? model.id.trim().toLowerCase() : "";
+  if (isByokOrGatewayToken(provider) || isByokOrGatewayToken(id)) {
+    return true;
+  }
+  if (id.endsWith("/localmodels-byok")) {
+    return true;
+  }
+  const slash = id.indexOf("/");
+  if (slash > 0) {
+    const head = id.slice(0, slash).trim();
+    const rest = id.slice(slash + 1).trim();
+    if (
+      isByokOrGatewayToken(head) ||
+      (head === "localmodels-library" && isByokOrGatewayToken(rest))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const CANONICAL_LOCAL_PROVIDERS = new Set([
+  "localmodels",
+  "localmodels-library",
+  "localmodels-llm",
+  "omlx",
+  "o-mlx",
+  "omlx-server",
+  "omlx-serve",
+  "mlx",
+  "mlx-lm",
+  "ollama",
+  "llama.cpp",
+  "llamacpp",
+  "llama-cpp",
+  "lmstudio",
+  "lm-studio",
+  "polystrata",
+  "strata",
+  "strata-poly",
+]);
+
+function isCanonicalLocalProvider(provider) {
+  const p = typeof provider === "string" ? provider.trim().toLowerCase() : "";
+  if (!p || isByokOrGatewayToken(p)) {
+    return false;
+  }
+  if (p.startsWith("localmodels-library/")) {
+    const rest = p.slice("localmodels-library/".length).trim();
+    return rest.length > 0 && !isByokOrGatewayToken(rest);
+  }
+  if (CANONICAL_LOCAL_PROVIDERS.has(p)) {
+    return true;
+  }
   return (
-    provider === "localmodels-byok" ||
-    provider.startsWith("localmodels-byok-") ||
-    provider === "extgw-magpie" ||
-    id === "localmodels-byok" ||
-    id.startsWith("localmodels-byok/") ||
-    id.endsWith("/localmodels-byok") ||
-    id.startsWith("extgw-magpie/")
+    p.startsWith("localmodels-lib-") ||
+    p.startsWith("omlx-") ||
+    p.startsWith("o-mlx-")
   );
 }
 
 /**
- * Reports whether a Pi model targets a Linger-managed local inference runtime
- * (excluding cloud providers, BYOK endpoints, and external gateways).
+ * Reports whether a Pi model targets a canonical local inference runtime
+ * (matching internal/localmodels/source.go). Authoritative provider checks run
+ * first so cloud providers, BYOK endpoints, and external gateways always
+ * return false regardless of model ID substrings or local engine hints.
  */
 export function isLocalModelForContextAwareMcp(model) {
   if (!isPlainRecord(model) || isByokOrGatewayModel(model)) {
     return false;
   }
-  return isLocalManagedModel(model) || isOMLXModel(model);
+  const provider =
+    typeof model.provider === "string"
+      ? model.provider.trim().toLowerCase()
+      : "";
+  const id = typeof model.id === "string" ? model.id.trim().toLowerCase() : "";
+  if (provider) {
+    return isCanonicalLocalProvider(provider);
+  }
+  if (id && id !== "pi-default" && id !== "default") {
+    const slash = id.indexOf("/");
+    if (slash > 0) {
+      return isCanonicalLocalProvider(id.slice(0, slash));
+    }
+    return isCanonicalLocalProvider(id);
+  }
+  if (typeof model.engine === "string" && model.engine.trim()) {
+    return isCanonicalLocalProvider(model.engine);
+  }
+  return false;
 }
 
 function isComputerUiToolName(name) {
@@ -195,32 +293,39 @@ export function hasStructuredUiContext({
 
 /**
  * Resolves whether the local `computer` MCP server should be deferred behind
- * `tool_search` on the current turn. Honors explicit config exposure, global
- * deferral opt-out, active UI signals, and restricts automatic deferral to
- * constrained (<= 64K) local models only.
+ * `tool_search` on the current turn. Separates automatic context-aware
+ * deferral (`exposure: "auto"` / `contextAware: true`) from explicit forced
+ * overrides, promotes to direct whenever `uiActive === true`, honors the
+ * global deferral kill switch, and restricts automatic deferral to constrained
+ * (<= 64K) canonical local models only.
  */
 export function resolveDeferComputerMcp({
   deferComputer,
   model,
   contextWindow,
   exposure,
+  contextAware,
   uiActive,
 } = {}) {
-  if (exposure === "deferred") {
-    return true;
-  }
   if (exposure === "direct") {
     return false;
   }
-  if (deferComputer !== undefined) {
-    return Boolean(deferComputer);
+  if (uiActive === true) {
+    return false;
+  }
+  const isAuto = exposure === "auto" || contextAware === true;
+  if (exposure === "deferred" && !isAuto) {
+    return true;
   }
   const envRaw = process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
   if (envRaw === "0" || envRaw === "false") {
     return false;
   }
-  if (uiActive === true) {
-    return false;
+  if (deferComputer !== undefined) {
+    return Boolean(deferComputer);
+  }
+  if (model === undefined && contextWindow === undefined) {
+    return contextAware === true;
   }
   if (!isLocalModelForContextAwareMcp(model)) {
     return false;
@@ -488,13 +593,11 @@ export function managedServerExposure(
     deferComputer,
     contextWindow,
     exposure,
+    contextAware,
     model,
     uiActive,
   } = {},
 ) {
-  if (exposure === "deferred") {
-    return "deferred";
-  }
   if (exposure === "direct") {
     return "direct";
   }
@@ -504,10 +607,14 @@ export function managedServerExposure(
       model,
       contextWindow,
       exposure,
+      contextAware,
       uiActive,
     })
       ? "deferred"
       : "direct";
+  }
+  if (exposure === "deferred") {
+    return "deferred";
   }
   const effectiveDefer =
     deferExternal === undefined
@@ -571,6 +678,7 @@ export function loadManagedMcpConfig(
         model,
         uiActive,
         exposure: config.exposure,
+        contextAware: config.contextAware === true,
       });
       const explicitDescription =
         typeof config.description === "string" && config.description.trim()
@@ -1468,6 +1576,26 @@ export async function mountManagedMcp(
     },
   });
 
+  let computerConfigExposure;
+  let computerConfigContextAware = false;
+  const refreshComputerConfigHints = () => {
+    computerConfigExposure = undefined;
+    computerConfigContextAware = false;
+    try {
+      const rawConfig = JSON.parse(readFileSync(configPath, "utf8"));
+      const rawComputer = rawConfig?.mcpServers?.computer;
+      if (isPlainRecord(rawComputer)) {
+        computerConfigExposure =
+          typeof rawComputer.exposure === "string"
+            ? rawComputer.exposure
+            : undefined;
+        computerConfigContextAware = rawComputer.contextAware === true;
+      }
+    } catch {
+      // loadManagedMcpConfig below validates and throws on unsafe/malformed files.
+    }
+  };
+  refreshComputerConfigHints();
   let lastDeferExternal = resolveDeferExternalMcp();
   const initialConfig = loadManagedMcpConfig(configPath, {
     deferExternal: lastDeferExternal,
@@ -1506,16 +1634,11 @@ export async function mountManagedMcp(
   };
 
   const sync = async ({ model, contextWindow, uiActive } = {}) => {
+    refreshComputerConfigHints();
     const deferExternal = resolveDeferExternalMcp({ contextWindow });
-    const deferComputer = resolveDeferComputerMcp({
-      model,
-      contextWindow,
-      uiActive,
-    });
     lastDeferExternal = deferExternal;
     const loaded = loadManagedMcpConfig(configPath, {
       deferExternal,
-      deferComputer,
       contextWindow,
       model,
       uiActive,
@@ -1595,6 +1718,8 @@ export async function mountManagedMcp(
       model,
       contextWindow,
       uiActive,
+      exposure: computerConfigExposure,
+      contextAware: computerConfigContextAware,
     });
     if (nextDeferComputer === lastDeferComputer) {
       return false;
@@ -1712,14 +1837,34 @@ function isOpenAiCompatibleApiName(api) {
   );
 }
 
+const EXPLICIT_NON_OMLX_CLOUD_PROVIDERS = new Set([
+  "openrouter",
+  "openai",
+  "anthropic",
+  "google",
+  "google-vertex",
+  "gemini",
+  "amazon-bedrock",
+  "bedrock",
+  "vertex",
+  "xai",
+  "deepseek",
+  "mistral",
+  "groq",
+  "together",
+  "fireworks",
+  "azure",
+  "cohere",
+]);
+
 function isExplicitNonOmlxProvider(provider) {
   if (typeof provider !== "string" || !provider.trim()) {
     return false;
   }
   const lower = provider.trim().toLowerCase();
   return (
-    lower === "localmodels-byok" ||
-    lower.startsWith("localmodels-byok-") ||
+    isByokOrGatewayToken(lower) ||
+    EXPLICIT_NON_OMLX_CLOUD_PROVIDERS.has(lower) ||
     lower === "llama.cpp" ||
     lower === "llamacpp" ||
     lower === "llama-cpp" ||
@@ -1736,6 +1881,9 @@ function matchesOmlxIdentifier(raw) {
     .trim()
     .toLowerCase()
     .replace(/^localmodels-library\//u, "");
+  if (lower.startsWith("mlx-community/") || lower === "mlx-community") {
+    return false;
+  }
   return (
     lower === "omlx" ||
     lower === "o-mlx" ||
@@ -1762,6 +1910,12 @@ export function isOMLXModel(model) {
   if (!model || typeof model !== "object") {
     return false;
   }
+  if (
+    isByokOrGatewayModel(model) ||
+    isExplicitNonOmlxProvider(model.provider)
+  ) {
+    return false;
+  }
   if (typeof model.engine === "string" && model.engine.trim()) {
     const engine = model.engine.trim().toLowerCase();
     if (
@@ -1785,14 +1939,16 @@ export function isOMLXModel(model) {
       return false;
     }
   }
+  const provider =
+    typeof model.provider === "string" ? model.provider.trim() : "";
+  if (matchesOmlxIdentifier(provider)) {
+    return true;
+  }
   if (
-    matchesOmlxIdentifier(model.provider) ||
+    (!provider || isLocalManagedModel(model)) &&
     matchesOmlxIdentifier(model.id)
   ) {
     return true;
-  }
-  if (isExplicitNonOmlxProvider(model.provider)) {
-    return false;
   }
   const baseUrl =
     typeof model.baseUrl === "string"
@@ -5953,6 +6109,28 @@ function isMatchingFenceCloseAtLineStart(text, lineStart, fenceChar, fenceLen) {
   return len;
 }
 
+function isIndentedCodeLineAtLineStart(text, lineStart) {
+  const len = text.length;
+  let cols = 0;
+  for (let i = lineStart; i < len; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c === 32) {
+      cols += 1;
+      if (cols >= 4) {
+        return true;
+      }
+    } else if (c === 9) {
+      cols += 4 - (cols % 4);
+      if (cols >= 4) {
+        return true;
+      }
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
 function isBlockquoteAtLineStart(text, lineStart) {
   const len = text.length;
   let i = lineStart;
@@ -5964,43 +6142,125 @@ function isBlockquoteAtLineStart(text, lineStart) {
   return i < len && text[i] === ">";
 }
 
-function findInlineCodeSpanEnd(text, start) {
-  const len = text.length;
-  let tickLen = 0;
-  while (start + tickLen < len && text[start + tickLen] === "`") {
-    tickLen += 1;
-  }
-  let i = start + tickLen;
-  while (i < len) {
-    if (text[i] === "\n") {
-      // Inline code spans do not cross paragraph breaks.
-      let j = i + 1;
-      while (
-        j < len &&
-        (text[j] === " " || text[j] === "\t" || text[j] === "\r")
-      ) {
-        j += 1;
+// Lazily indexes backtick runs per paragraph in a single linear pass so
+// inline code span matching runs in strictly O(N) time even on adversarial
+// inputs with thousands of unmatched backtick runs.
+function createInlineCodeIndex() {
+  let paraStart = -1;
+  let paraEnd = -1;
+  let steps = 0;
+  const runsByLen = new Map();
+  const cursors = new Map();
+
+  const ensureParagraph = (text, start) => {
+    if (start >= paraStart && start < paraEnd) {
+      return;
+    }
+    runsByLen.clear();
+    cursors.clear();
+    paraStart = start;
+    const len = text.length;
+    let i = start;
+    while (i < len) {
+      steps += 1;
+      if (text[i] === "\n") {
+        const lineStart = i + 1;
+        if (lineStart >= len) {
+          paraEnd = len;
+          return;
+        }
+        if (
+          isBlockquoteAtLineStart(text, lineStart) ||
+          matchFenceOpenAtLineStart(text, lineStart) !== null
+        ) {
+          paraEnd = lineStart;
+          return;
+        }
+        let j = lineStart;
+        while (
+          j < len &&
+          (text[j] === " " || text[j] === "\t" || text[j] === "\r")
+        ) {
+          steps += 1;
+          j += 1;
+        }
+        if (j >= len || text[j] === "\n") {
+          paraEnd = lineStart;
+          return;
+        }
+        i += 1;
+        continue;
       }
-      if (j < len && text[j] === "\n") {
-        return -1;
+      if (text[i] === "`") {
+        const runStart = i;
+        while (i < len && text[i] === "`") {
+          steps += 1;
+          i += 1;
+        }
+        const runLen = i - runStart;
+        let list = runsByLen.get(runLen);
+        if (!list) {
+          list = [];
+          runsByLen.set(runLen, list);
+          cursors.set(runLen, 0);
+        }
+        list.push(runStart);
+        continue;
       }
       i += 1;
-      continue;
     }
-    if (text[i] === "`") {
-      let run = 0;
-      while (i + run < len && text[i + run] === "`") {
-        run += 1;
+    paraEnd = len;
+  };
+
+  return {
+    getSteps() {
+      return steps;
+    },
+    findEnd(text, start) {
+      const len = text.length;
+      let tickLen = 0;
+      while (start + tickLen < len && text[start + tickLen] === "`") {
+        steps += 1;
+        tickLen += 1;
       }
-      if (run === tickLen) {
-        return i + run;
+      if (tickLen === 0) {
+        return -1;
       }
-      i += run;
-      continue;
+      ensureParagraph(text, start);
+      const runs = runsByLen.get(tickLen);
+      if (!runs) {
+        return -1;
+      }
+      let cursor = cursors.get(tickLen) ?? 0;
+      while (cursor < runs.length && runs[cursor] <= start) {
+        steps += 1;
+        cursor += 1;
+      }
+      cursors.set(tickLen, cursor);
+      if (cursor < runs.length) {
+        return runs[cursor] + tickLen;
+      }
+      return -1;
+    },
+  };
+}
+
+function payloadLooksJsonLike(raw) {
+  let trimmed = raw.trim();
+  if (trimmed.startsWith("```")) {
+    const firstNewline = trimmed.indexOf("\n");
+    if (firstNewline !== -1) {
+      const header = trimmed
+        .slice(3, firstNewline)
+        .replace(/\r$/u, "")
+        .trim()
+        .toLowerCase();
+      if (header === "" || header === "json") {
+        trimmed = trimmed.slice(firstNewline + 1).trim();
+      }
     }
-    i += 1;
   }
-  return -1;
+  return trimmed.startsWith("{") || trimmed.startsWith("[");
 }
 
 function findTagBlockClose(
@@ -6014,10 +6274,15 @@ function findTagBlockClose(
     text.length,
     contentStart + maxBlockChars + closeLower.length,
   );
+  const jsonLike = payloadLooksJsonLike(
+    text.slice(contentStart, Math.min(limit, contentStart + 512)),
+  );
   let inString = false;
   let escaped = false;
   let fallbackClose = -1;
+  let steps = 0;
   for (let i = contentStart; i < limit; i += 1) {
+    steps += 1;
     const ch = text[i];
     if (inString) {
       if (escaped) {
@@ -6027,6 +6292,7 @@ function findTagBlockClose(
       } else if (ch === '"') {
         inString = false;
       } else if (
+        !jsonLike &&
         fallbackClose === -1 &&
         ch === "<" &&
         matchesAsciiCaseInsensitiveAt(text, i, closeLower)
@@ -6041,23 +6307,24 @@ function findTagBlockClose(
     }
     if (ch === "<") {
       if (matchesAsciiCaseInsensitiveAt(text, i, closeLower)) {
-        return { closePos: i, nested: false };
+        return { closePos: i, nested: false, steps };
       }
       if (matchesAsciiCaseInsensitiveAt(text, i, openLower)) {
-        return { closePos: -1, nested: true };
+        return { closePos: -1, nested: true, steps };
       }
     }
   }
-  if (fallbackClose !== -1) {
-    return { closePos: fallbackClose, nested: false };
+  if (!jsonLike && fallbackClose !== -1) {
+    return { closePos: fallbackClose, nested: false, steps };
   }
-  return { closePos: -1, nested: false };
+  return { closePos: -1, nested: false, steps };
 }
 
 /**
- * Single-pass linear-time scanner for top-level raw `<tool_call>...</tool_call>`,
- * `<|tool_call|>...<|/tool_call|>`, and fenced `tool_call` blocks. Skips
- * opaque markdown code fences, inline backtick spans, and `>` blockquotes so
+ * Single-pass strictly linear-time O(N) scanner for top-level raw
+ * `<tool_call>...</tool_call>`, `<|tool_call|>...<|/tool_call|>`, and fenced
+ * `tool_call` blocks. Skips opaque markdown code fences, CommonMark 4-space/tab
+ * indented code lines, inline backtick spans, and `>` blockquotes so
  * documentation examples are never treated as executable tool calls.
  */
 export function extractRawToolCallBlocks(
@@ -6065,15 +6332,20 @@ export function extractRawToolCallBlocks(
   {
     maxScanChars = RAW_TOOL_CALL_MAX_SCAN_CHARS,
     maxBlockChars = RAW_TOOL_CALL_MAX_BLOCK_CHARS,
+    stats,
   } = {},
 ) {
   if (typeof text !== "string" || text.length === 0) {
+    if (isPlainRecord(stats)) stats.steps = 0;
     return { blocks: [], malformed: false, exceededBounds: false };
   }
   if (text.length > maxScanChars) {
+    if (isPlainRecord(stats)) stats.steps = 1;
     return { blocks: [], malformed: false, exceededBounds: true };
   }
   const blocks = [];
+  const inlineCodeIndex = createInlineCodeIndex();
+  let steps = 0;
   let malformed = false;
   let exceededBounds = false;
   const len = text.length;
@@ -6081,15 +6353,21 @@ export function extractRawToolCallBlocks(
   let atLineStart = true;
 
   while (i < len) {
+    steps += 1;
     if (atLineStart) {
-      if (isBlockquoteAtLineStart(text, i)) {
+      if (
+        isIndentedCodeLineAtLineStart(text, i) ||
+        isBlockquoteAtLineStart(text, i)
+      ) {
         const lineEnd = findLineEnd(text, i);
+        steps += lineEnd - i;
         i = lineEnd < len ? lineEnd + 1 : len;
         atLineStart = true;
         continue;
       }
       const fence = matchFenceOpenAtLineStart(text, i);
       if (fence) {
+        steps += fence.contentStart - i;
         const blockStart = i;
         let lineCursor = fence.contentStart;
         let closeEnd = -1;
@@ -6102,11 +6380,13 @@ export function extractRawToolCallBlocks(
             fence.fenceLen,
           );
           if (matchedEnd !== -1) {
+            steps += matchedEnd - lineCursor;
             closeLineStart = lineCursor;
             closeEnd = matchedEnd;
             break;
           }
           const nextEnd = findLineEnd(text, lineCursor);
+          steps += nextEnd - lineCursor + 1;
           lineCursor = nextEnd < len ? nextEnd + 1 : len;
         }
         if (fence.info === "tool_call") {
@@ -6138,13 +6418,14 @@ export function extractRawToolCallBlocks(
 
     const ch = text[i];
     if (ch === "`") {
-      const spanEnd = findInlineCodeSpanEnd(text, i);
+      const spanEnd = inlineCodeIndex.findEnd(text, i);
       if (spanEnd !== -1) {
         i = spanEnd;
         atLineStart = i > 0 && text[i - 1] === "\n";
         continue;
       }
       while (i < len && text[i] === "`") {
+        steps += 1;
         i += 1;
       }
       atLineStart = false;
@@ -6168,13 +6449,18 @@ export function extractRawToolCallBlocks(
       }
       if (kind) {
         const contentStart = i + openLower.length;
-        const { closePos, nested } = findTagBlockClose(
+        const {
+          closePos,
+          nested,
+          steps: tagSteps,
+        } = findTagBlockClose(
           text,
           contentStart,
           openLower,
           closeLower,
           maxBlockChars,
         );
+        steps += tagSteps;
         if (nested || closePos === -1) {
           if (!nested && text.length - contentStart > maxBlockChars) {
             exceededBounds = true;
@@ -6200,6 +6486,9 @@ export function extractRawToolCallBlocks(
     i += 1;
   }
 
+  if (isPlainRecord(stats)) {
+    stats.steps = steps + inlineCodeIndex.getSteps();
+  }
   return { blocks, malformed, exceededBounds };
 }
 
@@ -6518,7 +6807,6 @@ export function repairRawToolCallsFromMessage(
   pi,
   {
     model,
-    turnSeq = 1,
     maxScanChars = RAW_TOOL_CALL_MAX_SCAN_CHARS,
     maxBlockChars = RAW_TOOL_CALL_MAX_BLOCK_CHARS,
     maxCalls = RAW_TOOL_CALL_MAX_CALLS,
@@ -6609,12 +6897,12 @@ export function repairRawToolCallsFromMessage(
     }
   }
 
-  const safeTurnSeq = positiveInt(turnSeq) ?? 1;
+  const randomHex = randomBytes(6).toString("hex");
   for (let idx = 0; idx < repairedCalls.length; idx += 1) {
     const call = repairedCalls[idx];
     nextContent.push({
       type: "toolCall",
-      id: `repaired_tc_${safeTurnSeq}_${idx + 1}`,
+      id: `repaired_tc_${randomHex}_${idx + 1}`,
       name: call.name,
       arguments: call.arguments,
     });
@@ -6639,20 +6927,13 @@ export function registerLocalRawToolCallRepair(pi) {
   if (typeof pi?.on !== "function") {
     return false;
   }
-  let turnSeq = 0;
-  pi.on("session_start", () => {
-    turnSeq = 0;
-    return undefined;
-  });
   pi.on("message_end", (event, ctx) => {
     const repaired = repairRawToolCallsFromMessage(event?.message, pi, {
       model: ctx?.model,
-      turnSeq: turnSeq + 1,
     });
     if (!repaired) {
       return undefined;
     }
-    turnSeq += 1;
     return { message: repaired.message };
   });
   return true;

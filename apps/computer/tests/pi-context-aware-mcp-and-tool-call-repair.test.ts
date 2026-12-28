@@ -62,6 +62,7 @@ interface PiMcpModule {
   hasStructuredUiContext: (opts?: Record<string, unknown>) => boolean;
   isLocalModelForContextAwareMcp: (model: unknown) => boolean;
   isLocalModelForRawToolCallRepair: (model: unknown) => boolean;
+  isOMLXModel: (model: unknown) => boolean;
   loadManagedMcpConfig: (
     configPath: string,
     opts?: Record<string, unknown>,
@@ -419,17 +420,102 @@ describe("Gap A: context-aware computer MCP exposure", () => {
         id: "qwen3-14b",
       }),
     ).toBe(true);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "ollama",
+        id: "qwen3:8b",
+      }),
+    ).toBe(true);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "llama.cpp",
+        id: "qwen3-8b",
+      }),
+    ).toBe(true);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "lmstudio",
+        id: "qwen3-8b",
+      }),
+    ).toBe(true);
 
+    // Authoritative provider check first: cloud / unknown / BYOK / gateway
+    // providers must return false regardless of mlx-community/* or engine hints.
     expect(piMcp.isLocalModelForContextAwareMcp(cloudClaude)).toBe(false);
     expect(piMcp.isLocalModelForContextAwareMcp(cloudOpenAi)).toBe(false);
     expect(piMcp.isLocalModelForContextAwareMcp(byokOmlxAlias)).toBe(false);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "openrouter",
+        id: "mlx-community/test",
+        contextWindow: 32768,
+        engine: "llama.cpp",
+      }),
+    ).toBe(false);
+    expect(
+      piMcp.isOMLXModel({
+        provider: "openrouter",
+        id: "mlx-community/test",
+        contextWindow: 32768,
+      }),
+    ).toBe(false);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "amazon-bedrock",
+        id: "demo",
+        engine: "llama.cpp",
+      }),
+    ).toBe(false);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "google-vertex",
+        id: "gemini-2.5-pro",
+        engine: "llama.cpp",
+      }),
+    ).toBe(false);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "xai",
+        id: "grok-4",
+      }),
+    ).toBe(false);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "deepseek",
+        id: "deepseek-r1",
+      }),
+    ).toBe(false);
     expect(
       piMcp.isLocalModelForContextAwareMcp({
         provider: "localmodels-byok-custom",
         id: "qwen3",
       }),
     ).toBe(false);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "localmodels-library",
+        id: "localmodels-byok/qwen3-8b",
+      }),
+    ).toBe(false);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "localmodels-library/localmodels-byok",
+        id: "qwen3-8b",
+      }),
+    ).toBe(false);
     expect(piMcp.isLocalModelForContextAwareMcp(extGateway)).toBe(false);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "extgw-custom",
+        id: "omlx/qwen3-8b",
+      }),
+    ).toBe(false);
+    expect(
+      piMcp.isLocalModelForContextAwareMcp({
+        provider: "custom-cloud",
+        id: "mlx-community/test",
+      }),
+    ).toBe(false);
     expect(piMcp.isLocalModelForContextAwareMcp(undefined)).toBe(false);
   });
 
@@ -525,13 +611,64 @@ describe("Gap A: context-aware computer MCP exposure", () => {
         uiActive: false,
       }),
     ).toBe(false);
+    // Explicit deferred without uiActive stays deferred; uiActive: true promotes computer to direct.
     expect(
       piMcp.resolveDeferComputerMcp({
         model: cloudClaude,
         exposure: "deferred",
-        uiActive: true,
+        uiActive: false,
       }),
     ).toBe(true);
+    expect(
+      piMcp.managedServerExposure("computer", {
+        exposure: "deferred",
+      }),
+    ).toBe("deferred");
+    expect(
+      piMcp.managedServerExposure("computer", {
+        exposure: "deferred",
+        uiActive: true,
+      }),
+    ).toBe("direct");
+    // Context-aware auto deferral promotes cleanly on uiActive, cloud, and >64K models.
+    expect(
+      piMcp.managedServerExposure("computer", {
+        exposure: "auto",
+        contextAware: true,
+      }),
+    ).toBe("deferred");
+    expect(
+      piMcp.managedServerExposure("computer", {
+        exposure: "auto",
+        contextAware: true,
+        model: localQwen32k,
+        uiActive: false,
+      }),
+    ).toBe("deferred");
+    expect(
+      piMcp.managedServerExposure("computer", {
+        exposure: "auto",
+        contextAware: true,
+        model: localQwen32k,
+        uiActive: true,
+      }),
+    ).toBe("direct");
+    expect(
+      piMcp.managedServerExposure("computer", {
+        exposure: "auto",
+        contextAware: true,
+        model: cloudClaude,
+        uiActive: false,
+      }),
+    ).toBe("direct");
+    expect(
+      piMcp.managedServerExposure("computer", {
+        exposure: "auto",
+        contextAware: true,
+        model: localLarge128k,
+        uiActive: false,
+      }),
+    ).toBe("direct");
 
     // Global kill switch disables automatic computer deferral.
     process.env.LINGER_PI_DEFER_EXTERNAL_MCP = "0";
@@ -754,6 +891,93 @@ describe("Gap A: context-aware computer MCP exposure", () => {
     });
     expect(loaded.servers[0]?.config.exposure).toBe("direct");
   });
+
+  it("promotes Go-serialized context-aware auto-deferred computer to direct on follow-up 32K UI-active turns", async () => {
+    // Matches the exact mcp.json shape emitted by Go localtools/ui_runtime.go + mcpproxy/local.go.
+    const cfgPath = createTempMcpConfig({
+      computer: {
+        type: "http",
+        url: "http://127.0.0.1:41237/mcp/computer",
+        tool_timeout_sec: 600,
+        exposure: "auto",
+        contextAware: true,
+        description: piMcp.DEFERRED_COMPUTER_SERVER_DESCRIPTION,
+      },
+    });
+
+    const harness = createFakePiHarness(true);
+    const fakeMcpExtension = harness.pi.fakeMcpExtension as (
+      pi: Record<string, unknown>,
+    ) => Promise<void>;
+    let uiModeActive = false;
+    let handle: ManagedMcpHandle | null = null;
+
+    (
+      harness.pi.on as (
+        e: string,
+        h: (ev: unknown, ctx: unknown) => unknown,
+      ) => void
+    )("before_agent_start", async (event, ctx) => {
+      if (!handle) return;
+      const ev = event as { prompt?: string; images?: unknown[] };
+      const c = ctx as {
+        model?: { provider?: string; id?: string; contextWindow?: number };
+        sessionManager?: { getBranch?: () => unknown[] };
+      };
+      const uiActive = piMcp.hasStructuredUiContext({
+        prompt: ev?.prompt,
+        images: ev?.images,
+        messages: c?.sessionManager?.getBranch?.(),
+        uiModeActive,
+      });
+      if (
+        handle.needsSyncForTurn({
+          model: c?.model,
+          contextWindow: c?.model?.contextWindow,
+          uiActive,
+        })
+      ) {
+        await handle.sync({
+          model: c?.model,
+          contextWindow: c?.model?.contextWindow,
+          uiActive,
+        });
+      }
+    });
+
+    handle = await piMcp.mountManagedMcp(
+      harness.pi,
+      cfgPath,
+      fakeMcpExtension,
+      {
+        onAdoptedSync: () => {
+          uiModeActive = false;
+        },
+      },
+    );
+
+    // Initial mount starts deferred for Turn 0 without eager computer tools.
+    expect(harness.servers.get("computer")?.exposure).toBe("deferred");
+
+    // Turn 0: 32K local non-UI coding prompt stays deferred.
+    await harness.emit(
+      "before_agent_start",
+      { prompt: "Refactor parser.go" },
+      { model: localQwen32k },
+    );
+    expect(harness.servers.get("computer")?.exposure).toBe("deferred");
+    expect(harness.getActiveTools()).not.toContain("mcp__computer__ui_exec");
+
+    // Turn 1: 32K local follow-up turn becomes UI-active (URL + ui_exec) and MUST promote to direct!
+    await harness.emit(
+      "before_agent_start",
+      { prompt: "Open https://example.com with ui_exec and inspect the page" },
+      { model: localQwen32k },
+    );
+    expect(harness.servers.get("computer")?.exposure).toBe("direct");
+    expect(harness.getActiveTools()).toContain("mcp__computer__ui_exec");
+    expect(harness.getActiveTools()).toContain("mcp__computer__ui_reset");
+  });
 });
 
 describe("Gap B: local raw <tool_call> emission repair", () => {
@@ -839,7 +1063,7 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       { type: "text", text: "Let me inspect the manifest." },
       {
         type: "toolCall",
-        id: "repaired_tc_2_1",
+        id: expect.stringMatching(/^repaired_tc_[0-9a-f]{12}_1$/u),
         name: "read",
         arguments: { path: "package.json" },
       },
@@ -864,7 +1088,7 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
         ],
       },
       pi,
-      { model: localOmlx, turnSeq: 3 },
+      { model: localOmlx },
     );
     expect(multi).toBeDefined();
     expect(multi!.repairedCount).toBe(3);
@@ -872,19 +1096,19 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
     expect(multi!.message.content).toEqual([
       {
         type: "toolCall",
-        id: "repaired_tc_3_1",
+        id: expect.stringMatching(/^repaired_tc_[0-9a-f]{12}_1$/u),
         name: "read",
         arguments: { path: "a.ts" },
       },
       {
         type: "toolCall",
-        id: "repaired_tc_3_2",
+        id: expect.stringMatching(/^repaired_tc_[0-9a-f]{12}_2$/u),
         name: "bash",
         arguments: { command: "git status" },
       },
       {
         type: "toolCall",
-        id: "repaired_tc_3_3",
+        id: expect.stringMatching(/^repaired_tc_[0-9a-f]{12}_3$/u),
         name: "tool_search",
         arguments: { query: "computer" },
       },
@@ -912,7 +1136,7 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
     expect(trailingComma!.message.content).toEqual([
       {
         type: "toolCall",
-        id: "repaired_tc_1_1",
+        id: expect.stringMatching(/^repaired_tc_[0-9a-f]{12}_1$/u),
         name: "write",
         arguments: { path: "notes.txt", content: "line 1\nline 2\tend" },
       },
@@ -937,14 +1161,44 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
     expect(embeddedTag!.message.content).toEqual([
       {
         type: "toolCall",
-        id: "repaired_tc_1_1",
+        id: expect.stringMatching(/^repaired_tc_[0-9a-f]{12}_1$/u),
         name: "write",
         arguments: { path: "doc.md", content: "literal </tool_call> tag" },
       },
     ]);
+
+    // Escaped quotes inside JSON strings must not exit string state before </tool_call>.
+    const escapedQuotedTag = piMcp.repairRawToolCallsFromMessage(
+      {
+        role: "assistant",
+        stopReason: "stop",
+        content: [
+          {
+            type: "text",
+            text: '<tool_call>{"name": "write", "arguments": {"path": "doc.md", "content": "a \\" </tool_call> b \\\\"}}</tool_call>',
+          },
+        ],
+      },
+      pi,
+      { model: localQwen },
+    );
+    expect(escapedQuotedTag).toBeDefined();
+    expect(escapedQuotedTag!.message.content[0]).toMatchObject({
+      type: "toolCall",
+      name: "write",
+      arguments: { path: "doc.md", content: 'a " </tool_call> b \\' },
+    });
+
+    // Unclosed JSON string containing </tool_call> must fail closed as malformed.
+    const unclosedQuoted = '<tool_call>{"text": "foo </tool_call> bar"';
+    expect(piMcp.extractRawToolCallBlocks(unclosedQuoted)).toEqual({
+      blocks: [],
+      malformed: true,
+      exceededBounds: false,
+    });
   });
 
-  it("strictly ignores <tool_call> inside markdown code fences, inline backticks, and blockquotes", () => {
+  it("strictly ignores <tool_call> inside markdown code fences, 4-space/tab indented code, inline backticks, and blockquotes", () => {
     const { pi } = makeMockPi();
     const examples = [
       'Example XML:\n```xml\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>\n```',
@@ -952,8 +1206,16 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       'Bare fence:\n```\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>\n```',
       'Tilde fence:\n~~~\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>\n~~~',
       'Nested 4-backtick fence:\n````markdown\n```tool_call\n{"name": "read", "arguments": {"path": "a.ts"}}\n```\n````',
+      'Literal ` backtick before fence:\n```xml\n`\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>\n```',
+      'Literal ` backtick before blockquote:\n> ` <tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       'Inline code: `<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>`',
       '> <tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      '    <tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      '\t<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      ' \t<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      '  \t<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      '   \t<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      '    ```tool_call\n    {"name": "read", "arguments": {"path": "a.ts"}}\n    ```',
     ];
 
     for (const text of examples) {
@@ -970,6 +1232,17 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
         ),
       ).toBeUndefined();
     }
+
+    // 0-3 leading spaces are NOT CommonMark indented code blocks and still repair cleanly.
+    for (const prefix of ["", " ", "  ", "   "]) {
+      const text = `${prefix}<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>`;
+      expect(piMcp.extractRawToolCallBlocks(text).blocks).toHaveLength(1);
+    }
+
+    // 4-space indented JSON inside a top-level <tool_call> still extracts and repairs.
+    const indentedBody =
+      '<tool_call>\n    {"name": "read", "arguments": {"path": "a.ts"}}\n</tool_call>';
+    expect(piMcp.extractRawToolCallBlocks(indentedBody).blocks).toHaveLength(1);
   });
 
   it("fails closed on unregistered tools, deferred/inactive tools, invalid_tool_call, prototype pollution, malformed/truncated/oversized/over-depth payloads, and non-stop turns", () => {
@@ -1144,31 +1417,74 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
     const hookResult = onMessageEnd!(
       { message: rawMessage },
       { model: localQwen },
-    ) as { message: { stopReason: string; content: unknown[] } } | undefined;
+    ) as
+      | { message: { stopReason: string; content: Array<{ id?: string }> } }
+      | undefined;
     expect(hookResult).toBeDefined();
     expect(hookResult!.message.stopReason).toBe("toolUse");
     expect(hookResult!.message.content).toEqual([
       {
         type: "toolCall",
-        id: "repaired_tc_1_1",
+        id: expect.stringMatching(/^repaired_tc_[0-9a-f]{12}_1$/u),
         name: "read",
         arguments: { path: "README.md" },
       },
     ]);
+
+    // P2-3: Two consecutive session_start() / process-restart cycles must produce strictly distinct IDs.
+    const secondHookResult = onMessageEnd!(
+      { message: rawMessage },
+      { model: localQwen },
+    ) as { message: { content: Array<{ id?: string }> } } | undefined;
+    expect(secondHookResult).toBeDefined();
+    const firstId = hookResult!.message.content[0]?.id;
+    const secondId = secondHookResult!.message.content[0]?.id;
+    expect(firstId).toMatch(/^repaired_tc_[0-9a-f]{12}_1$/u);
+    expect(secondId).toMatch(/^repaired_tc_[0-9a-f]{12}_1$/u);
+    expect(firstId).not.toBe(secondId);
+
+    const { pi: restartedPi, handlers: restartedHandlers } = makeMockPi();
+    expect(piMcp.registerLocalRawToolCallRepair(restartedPi)).toBe(true);
+    const restartedResult = restartedHandlers.get("message_end")?.[0]?.(
+      { message: rawMessage },
+      { model: localQwen },
+    ) as { message: { content: Array<{ id?: string }> } } | undefined;
+    const restartedId = restartedResult?.message?.content?.[0]?.id;
+    expect(restartedId).toMatch(/^repaired_tc_[0-9a-f]{12}_1$/u);
+    expect(restartedId).not.toBe(firstId);
+    expect(restartedId).not.toBe(secondId);
   });
 
-  it("maintains linear-time performance on large adversarial inputs without ReDoS", () => {
+  it("maintains strictly linear O(n) performance on large adversarial inputs including 20000+ unmatched backtick runs", () => {
     const { pi } = makeMockPi();
+    const increasingRuns = Array.from(
+      { length: 200 },
+      (_, idx) => `${"`".repeat(idx + 1)} `,
+    ).join("");
+    const manyUnmatched = `${"`a ``b ```c ".repeat(4_000)}${"`".repeat(4)}unmatched`;
+    const strictlyUnmatched = Array.from(
+      { length: 10 },
+      () =>
+        `${Array.from({ length: 60 }, (_, k) => `${"`".repeat(k + 1)}x`).join("")}\n\n`,
+    ).join("");
     const adversarialInputs = [
+      increasingRuns,
+      manyUnmatched,
+      strictlyUnmatched,
       `${"`".repeat(1)}${"a".repeat(200_000)}`,
       `<tool_call>${",   ".repeat(8_000)}</tool_call>`,
       `${"```xml\n".repeat(1)}${'<tool_call>{"name":"read"}</tool_call>\n'.repeat(4_000)}\`\`\``,
       `${'> <tool_call>{"name":"read"}</tool_call>\n'.repeat(4_000)}`,
+      `${'    <tool_call>{"name":"read"}</tool_call>\n'.repeat(4_000)}`,
       `${"[".repeat(10_000)}${"]".repeat(10_000)}`,
     ];
 
     const startMs = performance.now();
     for (const input of adversarialInputs) {
+      const stats: { steps?: number } = {};
+      piMcp.extractRawToolCallBlocks(input, { stats });
+      expect(stats.steps).toBeTypeOf("number");
+      expect(stats.steps!).toBeLessThanOrEqual(input.length * 8 + 64);
       piMcp.repairRawToolCallsFromMessage(
         {
           role: "assistant",
@@ -1181,7 +1497,18 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       piMcp.repairRawToolCallJson(input);
     }
     const elapsedMs = performance.now() - startMs;
-    expect(elapsedMs).toBeLessThan(250);
+    expect(elapsedMs).toBeLessThan(2500);
+
+    // Deterministic O(n) step verification on 20,000+ unmatched backtick runs.
+    for (const tickInput of [
+      increasingRuns,
+      manyUnmatched,
+      strictlyUnmatched,
+    ]) {
+      const stats: { steps?: number } = {};
+      piMcp.extractRawToolCallBlocks(tickInput, { stats });
+      expect(stats.steps!).toBeLessThanOrEqual(tickInput.length * 8 + 64);
+    }
   });
 
   it("managedExtension wires registerLocalRawToolCallRepair on non-warmup runs", async () => {

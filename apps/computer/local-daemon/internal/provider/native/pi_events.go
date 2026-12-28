@@ -670,7 +670,6 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 			!t.oneShot &&
 			!hadOpenCompositions &&
 			!piMessageHasToolCall(message.Content) &&
-			!piHasVisibleText(t.output) &&
 			piIsLocalRawToolCallModel(t.localEngine, pinnedModel, message.Provider, message.Model) &&
 			piHasUnrecoveredRawToolCall(rawText):
 			t.rawToolCallLeak = true

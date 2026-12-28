@@ -13,24 +13,26 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name     string
-		spec     provider.OperationSpec
-		wantExp  string
-		wantDesc bool
+		name             string
+		spec             provider.OperationSpec
+		wantExp          string
+		wantContextAware bool
+		wantDesc         bool
 	}{
 		{
-			name: "fresh non-UI constrained 32K local managed Pi defers computer",
+			name: "fresh non-UI constrained 32K local managed Pi emits context-aware auto deferral",
 			spec: provider.OperationSpec{
 				Provider:      "pi",
 				Model:         "localmodels-lib-qwen3-8b/qwen3-8b",
 				ContextWindow: 32768,
 				Prompt:        "Refactor the parser in internal/parser.go",
 			},
-			wantExp:  "deferred",
-			wantDesc: true,
+			wantExp:          "auto",
+			wantContextAware: true,
+			wantDesc:         true,
 		},
 		{
-			name: "fresh non-UI 64K boundary oMLX local Pi defers computer",
+			name: "fresh non-UI 64K boundary oMLX local Pi emits context-aware auto deferral",
 			spec: provider.OperationSpec{
 				Provider:      "pi",
 				Model:         "omlx/qwen3.5-9b",
@@ -38,11 +40,12 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 				ContextWindow: 65536,
 				Prompt:        "Explain how mutexes work in Go",
 			},
-			wantExp:  "deferred",
-			wantDesc: true,
+			wantExp:          "auto",
+			wantContextAware: true,
+			wantDesc:         true,
 		},
 		{
-			name: "default local Pi model with LocalEngine defers computer",
+			name: "default local Pi model with LocalEngine emits context-aware auto deferral",
 			spec: provider.OperationSpec{
 				Provider:      "pi",
 				Model:         "pi-default",
@@ -50,8 +53,9 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 				ContextWindow: 32768,
 				Prompt:        "Summarize CHANGELOG.md",
 			},
-			wantExp:  "deferred",
-			wantDesc: true,
+			wantExp:          "auto",
+			wantContextAware: true,
+			wantDesc:         true,
 		},
 		{
 			name: "structured UI prompt URL keeps computer direct",
@@ -61,8 +65,9 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 				ContextWindow: 32768,
 				Prompt:        "Inspect https://example.com/dashboard",
 			},
-			wantExp:  "",
-			wantDesc: false,
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
 		},
 		{
 			name: "structured UI prompt tool marker keeps computer direct",
@@ -72,8 +77,9 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 				ContextWindow: 32768,
 				Prompt:        "Use ui_exec to check the active window",
 			},
-			wantExp:  "",
-			wantDesc: false,
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
 		},
 		{
 			name: "resumed session keeps computer unset for dynamic transcript sync",
@@ -84,8 +90,9 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 				ResumeSessionID: "sess-123",
 				Prompt:          "Continue",
 			},
-			wantExp:  "",
-			wantDesc: false,
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
 		},
 		{
 			name: "resume after yield keeps computer unset",
@@ -96,8 +103,9 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 				ResumeAfterYield: true,
 				Prompt:           "Continue",
 			},
-			wantExp:  "",
-			wantDesc: false,
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
 		},
 		{
 			name: "large >64K local window keeps computer direct",
@@ -107,8 +115,9 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 				ContextWindow: 131072,
 				Prompt:        "Write a unit test",
 			},
-			wantExp:  "",
-			wantDesc: false,
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
 		},
 		{
 			name: "unknown context window fails safe to direct",
@@ -118,8 +127,9 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 				ContextWindow: 0,
 				Prompt:        "Write a unit test",
 			},
-			wantExp:  "",
-			wantDesc: false,
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
 		},
 		{
 			name: "cloud Anthropic model is untouched",
@@ -129,8 +139,9 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 				ContextWindow: 32768,
 				Prompt:        "Write a unit test",
 			},
-			wantExp:  "",
-			wantDesc: false,
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
 		},
 		{
 			name: "cloud OpenAI model is untouched",
@@ -140,8 +151,48 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 				ContextWindow: 32768,
 				Prompt:        "Write a unit test",
 			},
-			wantExp:  "",
-			wantDesc: false,
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
+		},
+		{
+			name: "cloud OpenRouter mlx-community model is untouched even with LocalEngine populated",
+			spec: provider.OperationSpec{
+				Provider:      "pi",
+				Model:         "openrouter/mlx-community/test",
+				LocalEngine:   "llama.cpp",
+				ContextWindow: 32768,
+				Prompt:        "Write a unit test",
+			},
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
+		},
+		{
+			name: "cloud Amazon Bedrock model is untouched even with LocalEngine populated",
+			spec: provider.OperationSpec{
+				Provider:      "pi",
+				Model:         "amazon-bedrock/demo",
+				LocalEngine:   "llama.cpp",
+				ContextWindow: 32768,
+				Prompt:        "Write a unit test",
+			},
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
+		},
+		{
+			name: "cloud Google Vertex model is untouched even with LocalEngine populated",
+			spec: provider.OperationSpec{
+				Provider:      "pi",
+				Model:         "google-vertex/gemini-2.5-pro",
+				LocalEngine:   "llama.cpp",
+				ContextWindow: 32768,
+				Prompt:        "Write a unit test",
+			},
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
 		},
 		{
 			name: "BYOK PolyStrata model is untouched even when LocalEngine is populated",
@@ -152,8 +203,22 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 				ContextWindow: 32768,
 				Prompt:        "Write a unit test",
 			},
-			wantExp:  "",
-			wantDesc: false,
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
+		},
+		{
+			name: "nested localmodels-library/localmodels-byok model is untouched",
+			spec: provider.OperationSpec{
+				Provider:      "pi",
+				Model:         "localmodels-library/localmodels-byok/qwen3-8b",
+				LocalEngine:   "polystrata",
+				ContextWindow: 32768,
+				Prompt:        "Write a unit test",
+			},
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
 		},
 		{
 			name: "external gateway is untouched",
@@ -165,8 +230,22 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 				ExternalGateway: &provider.ExternalGatewayBinding{ProviderID: "magpie"},
 				Prompt:          "Write a unit test",
 			},
-			wantExp:  "",
-			wantDesc: false,
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
+		},
+		{
+			name: "extgw-* prefix without ExternalGateway binding is still untouched",
+			spec: provider.OperationSpec{
+				Provider:      "pi",
+				Model:         "extgw-custom/omlx/qwen3-8b",
+				LocalEngine:   "omlx",
+				ContextWindow: 32768,
+				Prompt:        "Write a unit test",
+			},
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
 		},
 		{
 			name: "non-Pi runtime is untouched",
@@ -176,8 +255,9 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 				ContextWindow: 32768,
 				Prompt:        "Write a unit test",
 			},
-			wantExp:  "",
-			wantDesc: false,
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
 		},
 		{
 			name: "explicit LINGER_PI_DEFER_EXTERNAL_MCP=0 disables deferral",
@@ -188,17 +268,21 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 				Prompt:        "Write a unit test",
 				Environment:   map[string]string{"LINGER_PI_DEFER_EXTERNAL_MCP": "0"},
 			},
-			wantExp:  "",
-			wantDesc: false,
+			wantExp:          "",
+			wantContextAware: false,
+			wantDesc:         false,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			gotExp, gotDesc := computerMCPExposureForSpec(tc.spec)
+			gotExp, gotContextAware, gotDesc := computerMCPExposureForSpec(tc.spec)
 			if gotExp != tc.wantExp {
 				t.Fatalf("exposure = %q, want %q", gotExp, tc.wantExp)
+			}
+			if gotContextAware != tc.wantContextAware {
+				t.Fatalf("contextAware = %v, want %v", gotContextAware, tc.wantContextAware)
 			}
 			if (gotDesc != "") != tc.wantDesc {
 				t.Fatalf("description = %q, want non-empty=%v", gotDesc, tc.wantDesc)
@@ -207,7 +291,7 @@ func TestComputerMCPExposureForSpec(t *testing.T) {
 	}
 }
 
-func TestLocalBindingSerializesDeferredExposureWithoutBreakingPermissionGates(t *testing.T) {
+func TestLocalBindingSerializesContextAwareAutoExposureWithoutBreakingPermissionGates(t *testing.T) {
 	t.Parallel()
 
 	set, err := mcpproxy.Open(t.Context(), nil, mcpproxy.OperationIdentity{
@@ -219,22 +303,23 @@ func TestLocalBindingSerializesDeferredExposureWithoutBreakingPermissionGates(t 
 	}
 	t.Cleanup(func() { _ = set.Close() })
 
-	exposure, description := computerMCPExposureForSpec(provider.OperationSpec{
+	exposure, contextAware, description := computerMCPExposureForSpec(provider.OperationSpec{
 		Provider:      "pi",
 		Model:         "localmodels-lib-qwen3-8b/qwen3-8b",
 		ContextWindow: 32768,
 		Prompt:        "Explain Go interfaces",
 	})
 	if err := set.AddLocal(mcpproxy.LocalBinding{
-		Name:        "computer",
-		URL:         "http://127.0.0.1:41999/mcp/computer",
-		ToolNames:   []string{"ui_exec", "ui_reset"},
-		WaitReady:   func(context.Context) error { return nil },
-		Close:       func() error { return nil },
-		Exposure:    exposure,
-		Description: description,
+		Name:         "computer",
+		URL:          "http://127.0.0.1:41999/mcp/computer",
+		ToolNames:    []string{"ui_exec", "ui_reset"},
+		WaitReady:    func(context.Context) error { return nil },
+		Close:        func() error { return nil },
+		Exposure:     exposure,
+		ContextAware: contextAware,
+		Description:  description,
 	}); err != nil {
-		t.Fatalf("AddLocal deferred: %v", err)
+		t.Fatalf("AddLocal auto context-aware: %v", err)
 	}
 
 	var parsed struct {
@@ -244,8 +329,11 @@ func TestLocalBindingSerializesDeferredExposureWithoutBreakingPermissionGates(t 
 		t.Fatalf("unmarshal set.Config: %v", err)
 	}
 	comp := parsed.MCPServers["computer"]
-	if comp["exposure"] != "deferred" {
-		t.Fatalf("computer exposure = %v, want deferred", comp["exposure"])
+	if comp["exposure"] != "auto" {
+		t.Fatalf("computer exposure = %v, want auto", comp["exposure"])
+	}
+	if comp["contextAware"] != true {
+		t.Fatalf("computer contextAware = %v, want true", comp["contextAware"])
 	}
 	if comp["description"] != deferredComputerServerDescription {
 		t.Fatalf("computer description = %v, want %q", comp["description"], deferredComputerServerDescription)
@@ -255,6 +343,38 @@ func TestLocalBindingSerializesDeferredExposureWithoutBreakingPermissionGates(t 
 	names := set.LocalToolNames()
 	if len(names) != 2 || names[0] != "mcp__computer__ui_exec" || names[1] != "mcp__computer__ui_reset" {
 		t.Fatalf("LocalToolNames() = %v, want [mcp__computer__ui_exec mcp__computer__ui_reset]", names)
+	}
+
+	// Explicit forced deferred binding omits contextAware so it stays distinct from auto deferral.
+	explicitSet, err := mcpproxy.Open(t.Context(), nil, mcpproxy.OperationIdentity{
+		OperationID:      "op-explicit-deferred",
+		ExecutionLeaseID: "lease-explicit-deferred",
+	})
+	if err != nil {
+		t.Fatalf("mcpproxy.Open explicit deferred: %v", err)
+	}
+	t.Cleanup(func() { _ = explicitSet.Close() })
+	if err := explicitSet.AddLocal(mcpproxy.LocalBinding{
+		Name:      "computer",
+		URL:       "http://127.0.0.1:41997/mcp/computer",
+		ToolNames: []string{"ui_exec", "ui_reset"},
+		WaitReady: func(context.Context) error { return nil },
+		Close:     func() error { return nil },
+		Exposure:  "deferred",
+	}); err != nil {
+		t.Fatalf("AddLocal explicit deferred: %v", err)
+	}
+	var parsedExplicit struct {
+		MCPServers map[string]map[string]any `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(explicitSet.Config(), &parsedExplicit); err != nil {
+		t.Fatalf("unmarshal explicitSet.Config: %v", err)
+	}
+	if parsedExplicit.MCPServers["computer"]["exposure"] != "deferred" {
+		t.Fatalf("explicit deferred exposure = %v, want deferred", parsedExplicit.MCPServers["computer"]["exposure"])
+	}
+	if _, exists := parsedExplicit.MCPServers["computer"]["contextAware"]; exists {
+		t.Fatalf("explicit deferred unexpectedly serialized contextAware: %v", parsedExplicit.MCPServers["computer"])
 	}
 
 	// Empty exposure/description omits optional keys for full backwards compatibility.
@@ -284,6 +404,9 @@ func TestLocalBindingSerializesDeferredExposureWithoutBreakingPermissionGates(t 
 	}
 	if _, exists := parsedDirect.MCPServers["computer"]["exposure"]; exists {
 		t.Fatalf("direct computer entry unexpectedly serialized exposure: %v", parsedDirect.MCPServers["computer"])
+	}
+	if _, exists := parsedDirect.MCPServers["computer"]["contextAware"]; exists {
+		t.Fatalf("direct computer entry unexpectedly serialized contextAware: %v", parsedDirect.MCPServers["computer"])
 	}
 	if _, exists := parsedDirect.MCPServers["computer"]["description"]; exists {
 		t.Fatalf("direct computer entry unexpectedly serialized description: %v", parsedDirect.MCPServers["computer"])

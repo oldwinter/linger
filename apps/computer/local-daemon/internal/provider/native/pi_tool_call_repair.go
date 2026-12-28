@@ -1,46 +1,16 @@
 package native
 
-import (
-	"encoding/json"
-	"strings"
-)
+import "strings"
 
 const (
 	piRawToolCallMaxScanBytes  = 256 * 1024
 	piRawToolCallMaxBlockBytes = 32 * 1024
-	piRawToolCallMaxCalls      = 8
-	piRawToolCallMaxDepth      = 16
-	piRawToolCallMaxNameBytes  = 128
 
 	piRawToolCallOpenTag        = "<tool_call>"
 	piRawToolCallCloseTag       = "</tool_call>"
 	piRawSpecialToolCallOpenTag = "<|tool_call|>"
 	piRawSpecialToolCallClose   = "<|/tool_call|>"
 )
-
-var piRawToolCallForbiddenKeys = map[string]bool{
-	"__proto__":   true,
-	"constructor": true,
-	"prototype":   true,
-}
-
-var piNonLocalCloudProviders = map[string]bool{
-	"anthropic":  true,
-	"openai":     true,
-	"google":     true,
-	"gemini":     true,
-	"xai":        true,
-	"openrouter": true,
-	"bedrock":    true,
-	"vertex":     true,
-	"deepseek":   true,
-	"mistral":    true,
-	"groq":       true,
-	"together":   true,
-	"fireworks":  true,
-	"azure":      true,
-	"cohere":     true,
-}
 
 type piRawToolCallBlock struct {
 	Kind  string
@@ -49,34 +19,31 @@ type piRawToolCallBlock struct {
 	Raw   string
 }
 
-type piRepairedToolCall struct {
-	Name      string
-	Arguments map[string]any
-}
-
 type piRawToolCallScan struct {
 	Blocks            []piRawToolCallBlock
 	Malformed         bool
 	ExceededBounds    bool
 	UnclosedJSONLike  bool
 	OversizedJSONLike bool
+	UnclosedFenced    bool
+	OversizedFenced   bool
+	scanSteps         int
 }
 
-func piIsExplicitNonLocalProviderOrModel(provider, model string) bool {
-	p := strings.ToLower(strings.TrimSpace(provider))
-	m := strings.ToLower(strings.TrimSpace(model))
-	if p != "" {
-		if IsByokPiProvider(p) || p == "extgw-magpie" || piNonLocalCloudProviders[p] {
-			return true
-		}
+func piIsByokOrGatewayToken(token string) bool {
+	t := strings.ToLower(strings.TrimSpace(token))
+	if t == "" {
+		return false
 	}
-	if m != "" {
-		if m == "localmodels-byok" || strings.HasPrefix(m, "localmodels-byok/") || strings.HasSuffix(m, "/localmodels-byok") {
+	if IsByokPiProvider(t) || piIsExternalGatewayProvider(t) {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(t, "localmodels-library/"); ok {
+		if IsByokPiProvider(rest) || piIsExternalGatewayProvider(rest) {
 			return true
 		}
-		if mp, _, ok := strings.Cut(m, "/"); ok {
-			mp = strings.TrimSpace(mp)
-			if IsByokPiProvider(mp) || mp == "extgw-magpie" || piNonLocalCloudProviders[mp] {
+		if seg, _, hasSlash := strings.Cut(rest, "/"); hasSlash {
+			if IsByokPiProvider(seg) || piIsExternalGatewayProvider(seg) {
 				return true
 			}
 		}
@@ -84,20 +51,112 @@ func piIsExplicitNonLocalProviderOrModel(provider, model string) bool {
 	return false
 }
 
-// piIsLocalRawToolCallModel reports whether raw textual <tool_call> recovery
-// applies to the turn's model. Only local managed and oMLX/MLX models qualify;
-// cloud providers, BYOK endpoints, and external gateways always return false.
-func piIsLocalRawToolCallModel(localEngine, pinnedModel, provider, model string) bool {
-	if piIsExplicitNonLocalProviderOrModel(provider, model) || piIsExplicitNonLocalProviderOrModel("", pinnedModel) {
+func piModelIDIsByokOrGateway(id string) bool {
+	m := strings.ToLower(strings.TrimSpace(id))
+	if m == "" {
 		return false
 	}
-	if IsLocalManagedPiProvider(provider) || IsLocalManagedPiModel(pinnedModel) {
+	if piIsByokOrGatewayToken(m) {
 		return true
 	}
-	qualified := piQualifiedModel(provider, model)
-	if IsLocalManagedPiModel(qualified) || IsOMLXPiModel(qualified) || IsOMLXPiModel(pinnedModel) {
+	if strings.HasSuffix(m, "/localmodels-byok") {
 		return true
 	}
+	if head, rest, ok := strings.Cut(m, "/"); ok {
+		if piIsByokOrGatewayToken(head) {
+			return true
+		}
+		if head == "localmodels-library" && piModelIDIsByokOrGateway(rest) {
+			return true
+		}
+	}
+	return false
+}
+
+func piIsCanonicalLocalProvider(provider string) bool {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if p == "" || piIsByokOrGatewayToken(p) {
+		return false
+	}
+	if rest, ok := strings.CutPrefix(p, "localmodels-library/"); ok {
+		return strings.TrimSpace(rest) != "" && !piIsByokOrGatewayToken(rest)
+	}
+	switch {
+	case p == "localmodels",
+		p == "localmodels-library",
+		p == "localmodels-llm",
+		strings.HasPrefix(p, "localmodels-lib-"),
+		p == "omlx", p == "o-mlx", p == "omlx-server", p == "omlx-serve",
+		strings.HasPrefix(p, "omlx-"), strings.HasPrefix(p, "o-mlx-"),
+		p == "mlx", p == "mlx-lm",
+		p == "ollama",
+		p == "llama.cpp", p == "llamacpp", p == "llama-cpp",
+		p == "lmstudio", p == "lm-studio",
+		p == "polystrata", p == "strata", p == "strata-poly":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsLocalRawToolCallModel reports whether a Pi turn targets a canonical local
+// inference runtime (matching internal/localmodels/source.go). Authoritative
+// provider checks run first so cloud providers, BYOK endpoints, and external
+// gateways always return false regardless of model ID substrings or localEngine.
+func IsLocalRawToolCallModel(localEngine, pinnedModel, provider, model string) bool {
+	return piIsLocalRawToolCallModel(localEngine, pinnedModel, provider, model)
+}
+
+func piIsLocalRawToolCallModel(localEngine, pinnedModel, provider, model string) bool {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	m := strings.ToLower(strings.TrimSpace(model))
+	pinned := strings.ToLower(strings.TrimSpace(pinnedModel))
+	if pinned == "pi-default" || pinned == "default" {
+		pinned = ""
+	}
+	if m == "pi-default" || m == "default" {
+		m = ""
+	}
+
+	// Authoritative provider check first: any non-empty provider outside the
+	// canonical local provider set immediately returns false.
+	if p != "" {
+		if !piIsCanonicalLocalProvider(p) {
+			return false
+		}
+		return !piModelIDIsByokOrGateway(m)
+	}
+
+	// Next check an explicit qualified provider prefix on model (e.g.
+	// "amazon-bedrock/demo" or "openrouter/mlx-community/test").
+	if m != "" {
+		if piModelIDIsByokOrGateway(m) {
+			return false
+		}
+		if mp, rest, ok := strings.Cut(m, "/"); ok && strings.TrimSpace(mp) != "" {
+			if !piIsCanonicalLocalProvider(mp) {
+				return false
+			}
+			return !piModelIDIsByokOrGateway(rest)
+		}
+	}
+
+	// Next check pinnedModel when provided (e.g. OperationSpec.Model).
+	if pinned != "" {
+		if piModelIDIsByokOrGateway(pinned) {
+			return false
+		}
+		if pp, rest, ok := strings.Cut(pinned, "/"); ok && strings.TrimSpace(pp) != "" {
+			if !piIsCanonicalLocalProvider(pp) {
+				return false
+			}
+			return !piModelIDIsByokOrGateway(rest)
+		}
+		return piIsCanonicalLocalProvider(pinned)
+	}
+
+	// Only fall back to localEngine when neither provider nor qualified model
+	// identifies a model (e.g. pi-default / default local run).
 	return normalizePiLocalEngine(localEngine) != ""
 }
 
@@ -203,6 +262,28 @@ func piMatchFenceCloseAtLineStart(text string, lineStart int, fenceChar byte, fe
 	return n
 }
 
+func piIsIndentedCodeLineAtLineStart(text string, lineStart int) bool {
+	n := len(text)
+	cols := 0
+	for i := lineStart; i < n; i++ {
+		switch text[i] {
+		case ' ':
+			cols++
+			if cols >= 4 {
+				return true
+			}
+		case '\t':
+			cols += 4 - (cols % 4)
+			if cols >= 4 {
+				return true
+			}
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func piIsBlockquoteAtLineStart(text string, lineStart int) bool {
 	n := len(text)
 	i := lineStart
@@ -214,47 +295,106 @@ func piIsBlockquoteAtLineStart(text string, lineStart int) bool {
 	return i < n && text[i] == '>'
 }
 
-func piFindInlineCodeSpanEnd(text string, start int) int {
-	n := len(text)
-	tickLen := 0
-	for start+tickLen < n && text[start+tickLen] == '`' {
-		tickLen++
+// piInlineCodeIndex lazily indexes backtick runs in the current paragraph in
+// one linear pass so inline code span matching runs in strictly O(N) time even
+// on adversarial inputs with thousands of unmatched backtick runs.
+type piInlineCodeIndex struct {
+	paraStart int
+	paraEnd   int
+	runsByLen map[int][]int
+	cursors   map[int]int
+	steps     int
+}
+
+func (idx *piInlineCodeIndex) ensureParagraph(text string, start int) {
+	if start >= idx.paraStart && start < idx.paraEnd {
+		return
 	}
-	i := start + tickLen
+	n := len(text)
+	if idx.runsByLen == nil {
+		idx.runsByLen = make(map[int][]int)
+		idx.cursors = make(map[int]int)
+	} else {
+		clear(idx.runsByLen)
+		clear(idx.cursors)
+	}
+	idx.paraStart = start
+	i := start
 	for i < n {
+		idx.steps++
 		if text[i] == '\n' {
-			j := i + 1
+			lineStart := i + 1
+			if lineStart >= n {
+				idx.paraEnd = n
+				return
+			}
+			if piIsBlockquoteAtLineStart(text, lineStart) {
+				idx.paraEnd = lineStart
+				return
+			}
+			if _, isFence := piMatchFenceOpenAtLineStart(text, lineStart); isFence {
+				idx.paraEnd = lineStart
+				return
+			}
+			j := lineStart
 			for j < n && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r') {
+				idx.steps++
 				j++
 			}
-			if j < n && text[j] == '\n' {
-				return -1
+			if j >= n || text[j] == '\n' {
+				idx.paraEnd = lineStart
+				return
 			}
 			i++
 			continue
 		}
 		if text[i] == '`' {
-			run := 0
-			for i+run < n && text[i+run] == '`' {
-				run++
+			runStart := i
+			for i < n && text[i] == '`' {
+				idx.steps++
+				i++
 			}
-			if run == tickLen {
-				return i + run
-			}
-			i += run
+			runLen := i - runStart
+			idx.runsByLen[runLen] = append(idx.runsByLen[runLen], runStart)
 			continue
 		}
 		i++
 	}
+	idx.paraEnd = n
+}
+
+func (idx *piInlineCodeIndex) findEnd(text string, start int) int {
+	n := len(text)
+	tickLen := 0
+	for start+tickLen < n && text[start+tickLen] == '`' {
+		idx.steps++
+		tickLen++
+	}
+	if tickLen == 0 {
+		return -1
+	}
+	idx.ensureParagraph(text, start)
+	runs := idx.runsByLen[tickLen]
+	cursor := idx.cursors[tickLen]
+	for cursor < len(runs) && runs[cursor] <= start {
+		idx.steps++
+		cursor++
+	}
+	idx.cursors[tickLen] = cursor
+	if cursor < len(runs) {
+		return runs[cursor] + tickLen
+	}
 	return -1
 }
 
-func piFindTagBlockClose(text string, contentStart int, openLower, closeLower string, maxBlockBytes int) (closePos int, nested bool) {
+func piFindTagBlockClose(text string, contentStart int, openLower, closeLower string, maxBlockBytes int) (closePos int, nested bool, steps int) {
 	limit := min(len(text), contentStart+maxBlockBytes+len(closeLower))
+	jsonLike := piPayloadLooksJSONLike(text[contentStart:min(limit, contentStart+512)])
 	inString := false
 	escaped := false
 	fallbackClose := -1
 	for i := contentStart; i < limit; i++ {
+		steps++
 		ch := text[i]
 		if inString {
 			if escaped {
@@ -263,7 +403,7 @@ func piFindTagBlockClose(text string, contentStart int, openLower, closeLower st
 				escaped = true
 			} else if ch == '"' {
 				inString = false
-			} else if fallbackClose == -1 && ch == '<' && piMatchesASCIICaseInsensitiveAt(text, i, closeLower) {
+			} else if !jsonLike && fallbackClose == -1 && ch == '<' && piMatchesASCIICaseInsensitiveAt(text, i, closeLower) {
 				fallbackClose = i
 			}
 			continue
@@ -274,34 +414,51 @@ func piFindTagBlockClose(text string, contentStart int, openLower, closeLower st
 		}
 		if ch == '<' {
 			if piMatchesASCIICaseInsensitiveAt(text, i, closeLower) {
-				return i, false
+				return i, false, steps
 			}
 			if piMatchesASCIICaseInsensitiveAt(text, i, openLower) {
-				return -1, true
+				return -1, true, steps
 			}
 		}
 	}
-	if fallbackClose != -1 {
-		return fallbackClose, false
+	if !jsonLike && fallbackClose != -1 {
+		return fallbackClose, false, steps
 	}
-	return -1, false
+	return -1, false, steps
+}
+
+func piStripOptionalLeadingJSONFence(body string) string {
+	trimmed := strings.TrimSpace(body)
+	if !strings.HasPrefix(trimmed, "```") {
+		return trimmed
+	}
+	firstNL := strings.IndexByte(trimmed, '\n')
+	if firstNL < 0 {
+		return trimmed
+	}
+	header := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(trimmed[3:firstNL], "\r")))
+	if header != "" && header != "json" {
+		return trimmed
+	}
+	inner := trimmed[firstNL+1:]
+	if closeIdx := strings.LastIndex(inner, "\n```"); closeIdx >= 0 && strings.TrimSpace(inner[closeIdx+4:]) == "" {
+		inner = inner[:closeIdx]
+	}
+	return strings.TrimSpace(inner)
 }
 
 func piPayloadLooksJSONLike(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return false
-	}
-	trimmed = piUnwrapSingleInnerJSONFence(trimmed)
+	trimmed := piStripOptionalLeadingJSONFence(raw)
 	if trimmed == "" {
 		return false
 	}
 	return trimmed[0] == '{' || trimmed[0] == '['
 }
 
-// piExtractRawToolCallBlocks scans text in linear O(N) time for top-level raw
-// <tool_call>, <|tool_call|>, and fenced ```tool_call blocks while skipping
-// opaque markdown code fences, inline backtick spans, and blockquote lines.
+// piExtractRawToolCallBlocks scans text in strictly linear O(N) time for
+// top-level raw <tool_call>, <|tool_call|>, and fenced ```tool_call blocks
+// while skipping opaque markdown code fences, CommonMark 4-space/tab indented
+// code lines, inline backtick spans, and blockquote lines.
 func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 	if len(text) == 0 {
 		return piRawToolCallScan{}
@@ -310,13 +467,17 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 		return piRawToolCallScan{ExceededBounds: true}
 	}
 	var res piRawToolCallScan
+	var inlineIdx piInlineCodeIndex
+	steps := 0
 	n := len(text)
 	i := 0
 	atLineStart := true
 	for i < n {
+		steps++
 		if atLineStart {
-			if piIsBlockquoteAtLineStart(text, i) {
+			if piIsIndentedCodeLineAtLineStart(text, i) || piIsBlockquoteAtLineStart(text, i) {
 				lineEnd := piFindLineEnd(text, i)
+				steps += lineEnd - i
 				if lineEnd < n {
 					i = lineEnd + 1
 				} else {
@@ -326,17 +487,20 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 				continue
 			}
 			if fence, ok := piMatchFenceOpenAtLineStart(text, i); ok {
+				steps += fence.contentStart - i
 				blockStart := i
 				lineCursor := fence.contentStart
 				closeEnd := -1
 				closeLineStart := -1
 				for lineCursor < n {
 					if matchedEnd := piMatchFenceCloseAtLineStart(text, lineCursor, fence.fenceChar, fence.fenceLen); matchedEnd != -1 {
+						steps += matchedEnd - lineCursor
 						closeLineStart = lineCursor
 						closeEnd = matchedEnd
 						break
 					}
 					nextEnd := piFindLineEnd(text, lineCursor)
+					steps += nextEnd - lineCursor + 1
 					if nextEnd < n {
 						lineCursor = nextEnd + 1
 					} else {
@@ -346,7 +510,8 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 				if fence.info == "tool_call" {
 					if closeEnd == -1 {
 						res.Malformed = true
-						sampleEnd := min(n, fence.contentStart+256)
+						res.UnclosedFenced = strings.TrimSpace(text[fence.contentStart:]) != ""
+						sampleEnd := min(n, fence.contentStart+512)
 						if piPayloadLooksJSONLike(text[fence.contentStart:sampleEnd]) {
 							res.UnclosedJSONLike = true
 						}
@@ -355,7 +520,8 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 					raw := text[fence.contentStart:closeLineStart]
 					if len(raw) > piRawToolCallMaxBlockBytes {
 						res.ExceededBounds = true
-						if piPayloadLooksJSONLike(raw[:min(len(raw), 256)]) {
+						res.OversizedFenced = true
+						if piPayloadLooksJSONLike(raw[:min(len(raw), 512)]) {
 							res.OversizedJSONLike = true
 						}
 						break
@@ -382,12 +548,13 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 
 		ch := text[i]
 		if ch == '`' {
-			if spanEnd := piFindInlineCodeSpanEnd(text, i); spanEnd != -1 {
+			if spanEnd := inlineIdx.findEnd(text, i); spanEnd != -1 {
 				i = spanEnd
 				atLineStart = i > 0 && text[i-1] == '\n'
 				continue
 			}
 			for i < n && text[i] == '`' {
+				steps++
 				i++
 			}
 			atLineStart = false
@@ -407,9 +574,10 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 			}
 			if kind != "" {
 				contentStart := i + len(openLower)
-				closePos, nested := piFindTagBlockClose(text, contentStart, openLower, closeLower, piRawToolCallMaxBlockBytes)
+				closePos, nested, tagSteps := piFindTagBlockClose(text, contentStart, openLower, closeLower, piRawToolCallMaxBlockBytes)
+				steps += tagSteps
 				if nested || closePos == -1 {
-					sampleEnd := min(n, contentStart+256)
+					sampleEnd := min(n, contentStart+512)
 					jsonLike := piPayloadLooksJSONLike(text[contentStart:sampleEnd])
 					if !nested && n-contentStart > piRawToolCallMaxBlockBytes {
 						res.ExceededBounds = true
@@ -423,7 +591,7 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 				raw := text[contentStart:closePos]
 				if len(raw) > piRawToolCallMaxBlockBytes {
 					res.ExceededBounds = true
-					res.OversizedJSONLike = piPayloadLooksJSONLike(raw[:min(len(raw), 256)])
+					res.OversizedJSONLike = piPayloadLooksJSONLike(raw[:min(len(raw), 512)])
 					break
 				}
 				blockEnd := closePos + len(closeLower)
@@ -442,301 +610,23 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 		atLineStart = ch == '\n'
 		i++
 	}
+	res.scanSteps = steps + inlineIdx.steps
 	return res
 }
 
-func piUnwrapSingleInnerJSONFence(body string) string {
-	if !strings.HasPrefix(body, "```") || !strings.HasSuffix(body, "```") || len(body) < 7 {
-		return body
-	}
-	firstNL := strings.IndexByte(body, '\n')
-	if firstNL < 0 {
-		return body
-	}
-	header := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(body[3:firstNL], "\r")))
-	if header != "" && header != "json" {
-		return body
-	}
-	closeIdx := strings.LastIndex(body, "\n```")
-	if closeIdx < 0 || closeIdx+4 != len(body) {
-		return body
-	}
-	return strings.TrimSpace(body[firstNL+1 : closeIdx])
-}
-
-func piNormalizeAndBoundJSONText(body string, maxDepth int) (string, bool) {
-	var out strings.Builder
-	out.Grow(len(body))
-	inString := false
-	escaped := false
-	depth := 0
-	n := len(body)
-
-	for i := 0; i < n; i++ {
-		ch := body[i]
-		if inString {
-			if escaped {
-				out.WriteByte(ch)
-				escaped = false
-				continue
-			}
-			if ch == '\\' {
-				out.WriteByte(ch)
-				escaped = true
-				continue
-			}
-			if ch == '"' {
-				out.WriteByte(ch)
-				inString = false
-				continue
-			}
-			switch ch {
-			case '\n':
-				out.WriteString(`\n`)
-			case '\r':
-				out.WriteString(`\r`)
-			case '\t':
-				out.WriteString(`\t`)
-			default:
-				if ch < 0x20 {
-					return "", false
-				}
-				out.WriteByte(ch)
-			}
-			continue
-		}
-
-		if ch == '"' {
-			inString = true
-			out.WriteByte(ch)
-			continue
-		}
-		if ch == '{' || ch == '[' {
-			depth++
-			if depth > maxDepth {
-				return "", false
-			}
-			out.WriteByte(ch)
-			continue
-		}
-		if ch == '}' || ch == ']' {
-			depth--
-			if depth < 0 {
-				return "", false
-			}
-			out.WriteByte(ch)
-			continue
-		}
-		if ch == ',' {
-			nextIdx := i + 1
-			for nextIdx < n {
-				ws := body[nextIdx]
-				if ws == ' ' || ws == '\t' || ws == '\n' || ws == '\r' {
-					nextIdx++
-					continue
-				}
-				break
-			}
-			if nextIdx < n && (body[nextIdx] == '}' || body[nextIdx] == ']') {
-				continue
-			}
-		}
-		out.WriteByte(ch)
-	}
-	if inString || depth != 0 {
-		return "", false
-	}
-	return out.String(), true
-}
-
-func piHasForbiddenJSONKeys(value any, maxDepth int) bool {
-	type frame struct {
-		val   any
-		depth int
-	}
-	stack := []frame{{val: value, depth: 0}}
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if cur.depth > maxDepth {
-			return true
-		}
-		switch typed := cur.val.(type) {
-		case map[string]any:
-			for k, v := range typed {
-				if piRawToolCallForbiddenKeys[k] {
-					return true
-				}
-				stack = append(stack, frame{val: v, depth: cur.depth + 1})
-			}
-		case []any:
-			for _, v := range typed {
-				stack = append(stack, frame{val: v, depth: cur.depth + 1})
-			}
-		}
-	}
-	return false
-}
-
-func piParseSafeJSONContainer(raw string, maxDepth int) (any, bool) {
-	body := strings.TrimSpace(raw)
-	if len(body) == 0 || len(body) > piRawToolCallMaxBlockBytes {
-		return nil, false
-	}
-	body = piUnwrapSingleInnerJSONFence(body)
-	if len(body) == 0 || len(body) > piRawToolCallMaxBlockBytes {
-		return nil, false
-	}
-	if body[0] != '{' && body[0] != '[' {
-		return nil, false
-	}
-	normalized, ok := piNormalizeAndBoundJSONText(body, maxDepth)
-	if !ok {
-		return nil, false
-	}
-	var parsed any
-	if err := json.Unmarshal([]byte(normalized), &parsed); err != nil {
-		return nil, false
-	}
-	switch parsed.(type) {
-	case map[string]any, []any:
-	default:
-		return nil, false
-	}
-	if piHasForbiddenJSONKeys(parsed, maxDepth) {
-		return nil, false
-	}
-	return parsed, true
-}
-
-func piNormalizeToolCallObject(obj map[string]any, maxDepth int) (piRepairedToolCall, bool) {
-	target := obj
-	if fn, ok := obj["function"].(map[string]any); ok {
-		if _, hasTopName := obj["name"].(string); !hasTopName {
-			target = fn
-		}
-	}
-	rawName, ok := target["name"].(string)
-	if !ok {
-		return piRepairedToolCall{}, false
-	}
-	name := strings.TrimSpace(rawName)
-	if name == "" || len(name) > piRawToolCallMaxNameBytes || strings.ContainsAny(name, " \t\r\n") {
-		return piRepairedToolCall{}, false
-	}
-	var rawArgs any
-	hasArgs := false
-	for _, key := range []string{"arguments", "args", "parameters"} {
-		if v, exists := target[key]; exists {
-			rawArgs = v
-			hasArgs = true
-			break
-		}
-	}
-	args := map[string]any{}
-	if hasArgs && rawArgs != nil {
-		switch typed := rawArgs.(type) {
-		case map[string]any:
-			args = typed
-		case string:
-			trimmed := strings.TrimSpace(typed)
-			if trimmed != "" {
-				parsed, ok := piParseSafeJSONContainer(trimmed, max(1, maxDepth-1))
-				if !ok {
-					return piRepairedToolCall{}, false
-				}
-				parsedMap, ok := parsed.(map[string]any)
-				if !ok {
-					return piRepairedToolCall{}, false
-				}
-				args = parsedMap
-			}
-		default:
-			return piRepairedToolCall{}, false
-		}
-	}
-	return piRepairedToolCall{Name: name, Arguments: args}, true
-}
-
-// piRepairRawToolCallJSON validates and minimally repairs a JSON tool-call
-// payload extracted from a raw <tool_call> block.
-func piRepairRawToolCallJSON(raw string) ([]piRepairedToolCall, bool) {
-	parsed, ok := piParseSafeJSONContainer(raw, piRawToolCallMaxDepth)
-	if !ok {
-		return nil, false
-	}
-	var entries []map[string]any
-	switch typed := parsed.(type) {
-	case map[string]any:
-		entries = []map[string]any{typed}
-	case []any:
-		if len(typed) == 0 || len(typed) > piRawToolCallMaxCalls {
-			return nil, false
-		}
-		entries = make([]map[string]any, 0, len(typed))
-		for _, item := range typed {
-			m, ok := item.(map[string]any)
-			if !ok {
-				return nil, false
-			}
-			entries = append(entries, m)
-		}
-	default:
-		return nil, false
-	}
-	calls := make([]piRepairedToolCall, 0, len(entries))
-	for _, entry := range entries {
-		call, ok := piNormalizeToolCallObject(entry, piRawToolCallMaxDepth)
-		if !ok {
-			return nil, false
-		}
-		calls = append(calls, call)
-	}
-	return calls, true
-}
-
-// piParseAllowedRawToolCalls extracts, repairs, and allowlist-validates raw
-// <tool_call> payloads from text. Fails closed if any extracted block is
-// malformed, oversized, exceeds call bounds, or names an unallowed tool.
-func piParseAllowedRawToolCalls(text string, allowed map[string]bool) ([]piRepairedToolCall, bool) {
-	if len(allowed) == 0 {
-		return nil, false
-	}
-	scan := piExtractRawToolCallBlocks(text)
-	if scan.Malformed || scan.ExceededBounds || len(scan.Blocks) == 0 {
-		return nil, false
-	}
-	var out []piRepairedToolCall
-	for _, blk := range scan.Blocks {
-		calls, ok := piRepairRawToolCallJSON(blk.Raw)
-		if !ok || len(calls) == 0 {
-			return nil, false
-		}
-		for _, call := range calls {
-			if call.Name == "invalid_tool_call" || !allowed[call.Name] {
-				return nil, false
-			}
-			out = append(out, call)
-			if len(out) > piRawToolCallMaxCalls {
-				return nil, false
-			}
-		}
-	}
-	if len(out) == 0 {
-		return nil, false
-	}
-	return out, true
-}
-
-// piHasUnrecoveredRawToolCall reports whether raw assistant text contains a
-// top-level JSON-like raw <tool_call>, <|tool_call|>, or ```tool_call block
-// outside markdown code fences, inline backticks, and blockquotes.
+// piHasUnrecoveredRawToolCall reports whether raw assistant text contains an
+// unrecovered top-level raw <tool_call>, <|tool_call|>, or ```tool_call block
+// (closed, unclosed, malformed, or oversized) outside markdown code fences,
+// CommonMark indented code blocks, inline backticks, and blockquotes.
 func piHasUnrecoveredRawToolCall(text string) bool {
 	scan := piExtractRawToolCallBlocks(text)
-	if scan.UnclosedJSONLike || scan.OversizedJSONLike {
+	if scan.UnclosedJSONLike || scan.OversizedJSONLike || scan.UnclosedFenced || scan.OversizedFenced {
 		return true
 	}
 	for _, blk := range scan.Blocks {
+		if blk.Kind == "fenced_tool_call" && strings.TrimSpace(blk.Raw) != "" {
+			return true
+		}
 		if piPayloadLooksJSONLike(blk.Raw) {
 			return true
 		}

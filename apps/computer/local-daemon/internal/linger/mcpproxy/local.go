@@ -37,9 +37,14 @@ type LocalBinding struct {
 	ResolveTarget func(ctx context.Context, tool string, input json.RawMessage) *permission.Desktop
 	// Timeout bounds an orchestration call; zero uses the ordinary tool limit.
 	Timeout time.Duration
-	// Exposure optionally sets the MCP server exposure mode ("direct" or
-	// "deferred") written into the managed MCP configuration.
+	// Exposure optionally sets the MCP server exposure mode ("direct",
+	// "deferred", or "auto") written into the managed MCP configuration.
 	Exposure string
+	// ContextAware marks an automatic exposure hint (such as non-UI local
+	// computer deferral) so the Pi extension starts deferred on Turn 0 and
+	// dynamically promotes to direct whenever a turn becomes UI-active or
+	// switches to a larger/cloud model.
+	ContextAware bool
 	// Description optionally describes a deferred MCP server for tool_search
 	// discovery.
 	Description string
@@ -74,6 +79,9 @@ func (s *Set) AddLocal(binding LocalBinding) error {
 	}
 	if exposure := strings.TrimSpace(binding.Exposure); exposure != "" {
 		entry["exposure"] = exposure
+	}
+	if binding.ContextAware {
+		entry["contextAware"] = true
 	}
 	if description := strings.TrimSpace(binding.Description); description != "" {
 		entry["description"] = description

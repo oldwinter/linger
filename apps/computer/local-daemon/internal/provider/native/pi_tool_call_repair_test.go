@@ -14,17 +14,10 @@ import (
 	"time"
 )
 
-func TestPiRawToolCallParsingAndRepair(t *testing.T) {
+func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 	t.Parallel()
 
-	allowed := map[string]bool{
-		"read":        true,
-		"write":       true,
-		"bash":        true,
-		"tool_search": true,
-	}
-
-	t.Run("parses valid xml, special token, fenced tool_call, arrays, and function envelopes", func(t *testing.T) {
+	t.Run("detects top-level xml, special token, and fenced tool_call blocks", func(t *testing.T) {
 		t.Parallel()
 		input := strings.Join([]string{
 			`Let me check.`,
@@ -35,123 +28,165 @@ func TestPiRawToolCallParsingAndRepair(t *testing.T) {
 			"```",
 		}, "\n")
 
-		calls, ok := piParseAllowedRawToolCalls(input, allowed)
-		if !ok {
-			t.Fatalf("expected valid raw tool calls to parse")
+		scan := piExtractRawToolCallBlocks(input)
+		if scan.Malformed || scan.ExceededBounds {
+			t.Fatalf("unexpected scan error flags: %+v", scan)
 		}
-		if len(calls) != 3 {
-			t.Fatalf("len(calls) = %d, want 3: %+v", len(calls), calls)
+		if len(scan.Blocks) != 3 {
+			t.Fatalf("len(Blocks) = %d, want 3: %+v", len(scan.Blocks), scan.Blocks)
 		}
-		if calls[0].Name != "read" || calls[0].Arguments["path"] != "go.mod" {
-			t.Fatalf("call[0] = %+v", calls[0])
-		}
-		if calls[1].Name != "bash" || calls[1].Arguments["command"] != "go version" {
-			t.Fatalf("call[1] = %+v", calls[1])
-		}
-		if calls[2].Name != "tool_search" || calls[2].Arguments["query"] != "computer" {
-			t.Fatalf("call[2] = %+v", calls[2])
+		if !piHasUnrecoveredRawToolCall(input) {
+			t.Fatal("expected piHasUnrecoveredRawToolCall = true")
 		}
 	})
 
-	t.Run("repairs trailing commas, unescaped newlines/tabs, inner json fence, and embedded close tags", func(t *testing.T) {
+	t.Run("handles quoted closing tags inside JSON string arguments without premature close", func(t *testing.T) {
 		t.Parallel()
-		input := "<tool_call>\n```json\n{\"name\": \"write\", \"arguments\": {\"path\": \"a.txt\", \"content\": \"hello\nworld\t</tool_call>\",},}\n```\n</tool_call>"
-		calls, ok := piParseAllowedRawToolCalls(input, allowed)
-		if !ok || len(calls) != 1 {
-			t.Fatalf("expected repaired call, got ok=%v calls=%+v", ok, calls)
+		cases := []string{
+			`<tool_call>{"name": "write", "arguments": {"path": "a.txt", "content": "foo </tool_call> bar"}}</tool_call>`,
+			`<tool_call>{"name": "write", "arguments": {"content": "escaped \" </tool_call> \\\" end"}}</tool_call>`,
+			"<tool_call>\n```json\n{\"name\": \"write\", \"arguments\": {\"content\": \"hello\\n</tool_call>\\tworld\"}}\n```\n</tool_call>",
 		}
-		if calls[0].Name != "write" || calls[0].Arguments["content"] != "hello\nworld\t</tool_call>" {
-			t.Fatalf("repaired call = %+v", calls[0])
+		for _, input := range cases {
+			scan := piExtractRawToolCallBlocks(input)
+			if scan.Malformed || len(scan.Blocks) != 1 {
+				t.Fatalf("input %q: scan = %+v, want 1 clean block", input, scan)
+			}
+			if !strings.Contains(scan.Blocks[0].Raw, "</tool_call>") {
+				t.Fatalf("input %q: block raw prematurely truncated at embedded tag: %q", input, scan.Blocks[0].Raw)
+			}
+			if !piHasUnrecoveredRawToolCall(input) {
+				t.Fatalf("input %q: expected piHasUnrecoveredRawToolCall = true", input)
+			}
+		}
+
+		// Unclosed JSON string containing </tool_call> must remain unclosed/malformed.
+		unclosedQuoted := `<tool_call>{"text": "foo </tool_call> bar"`
+		scan := piExtractRawToolCallBlocks(unclosedQuoted)
+		if !scan.Malformed || !scan.UnclosedJSONLike || len(scan.Blocks) != 0 {
+			t.Fatalf("unclosed quoted tag scan = %+v, want Malformed+UnclosedJSONLike+0 blocks", scan)
+		}
+		if !piHasUnrecoveredRawToolCall(unclosedQuoted) {
+			t.Fatal("expected unclosed quoted tag to report unrecovered raw tool call")
 		}
 	})
 
-	t.Run("ignores markdown fences, inline backticks, and blockquotes", func(t *testing.T) {
+	t.Run("ignores markdown fences, 4-space/tab indented code, inline backticks, and blockquotes", func(t *testing.T) {
 		t.Parallel()
-		examples := []string{
+		ignored := []string{
 			"```xml\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n```",
 			"```json\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n```",
 			"```\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n```",
 			"~~~\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n~~~",
 			"````markdown\n```tool_call\n{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}\n```\n````",
+			"Literal ` backtick before fence:\n```xml\n`\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n```",
+			"Literal ` backtick before blockquote:\n> ` <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 			"Inline `<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>` example.",
 			"> <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"    <tool_call>{}</tool_call>",
+			"\t<tool_call>{}</tool_call>",
+			" \t<tool_call>{}</tool_call>",
+			"  \t<tool_call>{}</tool_call>",
+			"   \t<tool_call>{}</tool_call>",
+			"    ```tool_call\n    {}\n    ```",
+			"\t```tool_call\n\t{}\n\t```",
 		}
-		for _, text := range examples {
+		for _, text := range ignored {
+			scan := piExtractRawToolCallBlocks(text)
+			if len(scan.Blocks) != 0 {
+				t.Fatalf("piExtractRawToolCallBlocks(%q).Blocks = %d, want 0", text, len(scan.Blocks))
+			}
 			if piHasUnrecoveredRawToolCall(text) {
 				t.Fatalf("piHasUnrecoveredRawToolCall(%q) = true, want false", text)
 			}
-			if calls, ok := piParseAllowedRawToolCalls(text, allowed); ok || len(calls) != 0 {
-				t.Fatalf("piParseAllowedRawToolCalls(%q) = (%+v, %v), want empty/false", text, calls, ok)
+		}
+
+		// 0 to 3 leading spaces are NOT CommonMark indented code blocks.
+		for _, prefix := range []string{"", " ", "  ", "   "} {
+			text := prefix + `<tool_call>{"name":"read","arguments":{"path":"a.go"}}</tool_call>`
+			scan := piExtractRawToolCallBlocks(text)
+			if len(scan.Blocks) != 1 {
+				t.Fatalf("prefix %q: expected 1 block, got %+v", prefix, scan)
 			}
+			if !piHasUnrecoveredRawToolCall(text) {
+				t.Fatalf("prefix %q: expected piHasUnrecoveredRawToolCall = true", prefix)
+			}
+		}
+
+		// Indented JSON lines inside a top-level <tool_call> block are still extracted.
+		indentedBody := "<tool_call>\n    {\"name\": \"read\", \"arguments\": {\"path\": \"a.go\"}}\n</tool_call>"
+		if scan := piExtractRawToolCallBlocks(indentedBody); len(scan.Blocks) != 1 || !piHasUnrecoveredRawToolCall(indentedBody) {
+			t.Fatalf("indented JSON body inside top-level tag: scan = %+v", scan)
 		}
 	})
 
-	t.Run("fails closed on unregistered tools, prototype pollution, malformed payloads, and bounds", func(t *testing.T) {
+	t.Run("flags unclosed, malformed fenced, and oversized raw tool calls while ignoring non-JSON xml prose", func(t *testing.T) {
 		t.Parallel()
-		rejected := []string{
-			`<tool_call>{"name": "undeclared_tool", "arguments": {}}</tool_call>`,
-			`<tool_call>{"name": "invalid_tool_call", "arguments": {}}</tool_call>`,
-			`<tool_call>{"name": "read", "arguments": {"path": "a.go", "__proto__": {"x": 1}}}</tool_call>`,
-			`<tool_call>{"name": "read", "arguments": {"constructor": {}}}</tool_call>`,
-			`<tool_call>{"name": "read", "arguments": {"prototype": {}}}</tool_call>`,
-			`<tool_call>not json prose</tool_call>`,
-			`<tool_call>   </tool_call>`,
-			`<tool_call>{"name": "read", "arguments": {"path": "a.go"}}`,
-			`<tool_call><tool_call>{"name": "read", "arguments": {"path": "a.go"}}</tool_call></tool_call>`,
-			`<tool_call>{"name": "read", "arguments": [1, 2]}</tool_call>`,
-			`<tool_call>{"name": "read", "arguments": {"path": "a.go",,}}</tool_call>`,
+		detected := []string{
+			`<tool_call>{}`,
+			"```tool_call\n{}\n```",
+			"```tool_call\n{broken",
+			"```tool_call\nread(path='a.go')\n```",
+			"Let me check.\n<tool_call>{}",
+			"Let me check.\n<tool_call>\n```json\n{\"name\":\"read\"",
+			`<tool_call>{"name":"read","arguments":{"path":"` + strings.Repeat("a", piRawToolCallMaxBlockBytes+64) + `"}}</tool_call>`,
 		}
-		for _, text := range rejected {
-			if calls, ok := piParseAllowedRawToolCalls(text, allowed); ok {
-				t.Fatalf("expected rejection for %q, got %+v", text, calls)
+		for _, text := range detected {
+			if !piHasUnrecoveredRawToolCall(text) {
+				t.Fatalf("piHasUnrecoveredRawToolCall(%q) = false, want true", text)
 			}
 		}
-
-		// Exceeds max call count.
-		var many strings.Builder
-		for range piRawToolCallMaxCalls + 1 {
-			many.WriteString(`<tool_call>{"name": "read", "arguments": {"path": "x.go"}}</tool_call>`)
-		}
-		if _, ok := piParseAllowedRawToolCalls(many.String(), allowed); ok {
-			t.Fatal("expected rejection when call count exceeds piRawToolCallMaxCalls")
-		}
-
-		// Exceeds max nesting depth.
-		deep := `{"name":"read","arguments":` + strings.Repeat(`{"a":`, piRawToolCallMaxDepth+2) + `1` + strings.Repeat(`}`, piRawToolCallMaxDepth+2) + `}`
-		if _, ok := piRepairRawToolCallJSON(deep); ok {
-			t.Fatal("expected rejection when JSON nesting exceeds piRawToolCallMaxDepth")
-		}
-
-		// Oversized block (> 32 KiB).
-		big := `<tool_call>{"name":"read","arguments":{"path":"` + strings.Repeat("a", piRawToolCallMaxBlockBytes+64) + `"}}</tool_call>`
-		if _, ok := piParseAllowedRawToolCalls(big, allowed); ok {
-			t.Fatal("expected rejection for oversized raw tool_call block")
-		}
-		if !piHasUnrecoveredRawToolCall(big) {
-			t.Fatal("expected oversized JSON-like raw tool_call block to be flagged as unrecovered leak")
-		}
-
-		// Non-JSON prose inside <tool_call> is not treated as an unrecovered JSON tool call leak.
 		if piHasUnrecoveredRawToolCall("<tool_call>plain prose example</tool_call>") {
 			t.Fatal("expected non-JSON prose inside <tool_call> not to trigger leak detection")
 		}
 	})
 
-	t.Run("runs in linear time on large adversarial inputs", func(t *testing.T) {
+	t.Run("runs in strictly linear O(n) time on large adversarial inputs including 20000+ unmatched backtick runs", func(t *testing.T) {
 		t.Parallel()
+		var backtickRuns strings.Builder
+		for i := 1; i <= 200; i++ {
+			backtickRuns.WriteString(strings.Repeat("`", i))
+			backtickRuns.WriteByte(' ')
+		}
+		// 20,000+ backticks across alternating unmatched patterns within 256 KiB scan cap.
+		var manyUnmatched strings.Builder
+		for i := 0; i < 4000; i++ {
+			manyUnmatched.WriteString("`a ``b ```c ")
+		}
+		manyUnmatched.WriteString("````unmatched")
+
+		// Strictly unmatched backtick runs (1..200 repeated across paragraphs, >20,000 backticks).
+		var strictlyUnmatched strings.Builder
+		for p := 0; p < 10; p++ {
+			for k := 1; k <= 60; k++ {
+				strictlyUnmatched.WriteString(strings.Repeat("`", k))
+				strictlyUnmatched.WriteByte('x')
+			}
+			strictlyUnmatched.WriteString("\n\n")
+		}
+
 		inputs := []string{
+			backtickRuns.String(),
+			manyUnmatched.String(),
+			strictlyUnmatched.String(),
 			"`" + strings.Repeat("a", 200_000),
 			"<tool_call>" + strings.Repeat(",   ", 8_000) + "</tool_call>",
 			strings.Repeat("> <tool_call>{\"name\":\"read\"}</tool_call>\n", 4_000),
-			strings.Repeat("[", 10_000) + strings.Repeat("]", 10_000),
+			strings.Repeat("    <tool_call>{\"name\":\"read\"}</tool_call>\n", 4_000),
 		}
 		start := time.Now()
-		for _, in := range inputs {
-			_, _ = piParseAllowedRawToolCalls(in, allowed)
+		for idx, in := range inputs {
+			scan := piExtractRawToolCallBlocks(in)
+			maxLinearSteps := 8*len(in) + 64
+			if scan.scanSteps > maxLinearSteps {
+				t.Fatalf("input[%d] (len=%d) took %d scan steps, exceeding linear O(n) bound %d", idx, len(in), scan.scanSteps, maxLinearSteps)
+			}
 			_ = piHasUnrecoveredRawToolCall(in)
 		}
-		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-			t.Fatalf("adversarial scan took %v, expected linear-time < 500ms", elapsed)
+		// Keep a generous -race-safe runaway ceiling alongside deterministic O(n) step verification
+		// so 208-vCPU -race contention and shared CI VMs never flake on wall-clock jitter.
+		if elapsed := time.Since(start); elapsed > 2500*time.Millisecond {
+			t.Fatalf("adversarial scan took %v, expected < 2.5s under -race", elapsed)
 		}
 	})
 }
@@ -159,29 +194,127 @@ func TestPiRawToolCallParsingAndRepair(t *testing.T) {
 func TestPiIsLocalRawToolCallModel(t *testing.T) {
 	t.Parallel()
 
-	if !piIsLocalRawToolCallModel("", "", "localmodels-lib-qwen3-8b", "qwen3-8b") {
-		t.Fatal("localmodels-lib-* provider must be classified local")
+	localCases := []struct {
+		name        string
+		localEngine string
+		pinnedModel string
+		provider    string
+		model       string
+	}{
+		{"localmodels-lib", "", "", "localmodels-lib-qwen3-8b", "qwen3-8b"},
+		{"localmodels", "", "", "localmodels", "qwen3-8b"},
+		{"localmodels-library non-byok", "", "localmodels-library/qwen3-8b", "", ""},
+		{"omlx pinned", "omlx", "omlx/qwen3.5-9b", "", ""},
+		{"ollama provider", "", "", "ollama", "qwen3:8b"},
+		{"lmstudio provider", "", "", "lmstudio", "qwen3-8b"},
+		{"llama.cpp provider", "", "", "llama.cpp", "qwen3-8b"},
+		{"localEngine fallback without explicit provider", "llama.cpp", "", "", ""},
+		{"localEngine fallback on pi-default", "llama.cpp", "pi-default", "", ""},
 	}
-	if !piIsLocalRawToolCallModel("omlx", "omlx/qwen3.5-9b", "", "") {
-		t.Fatal("oMLX model must be classified local")
+	for _, tc := range localCases {
+		if !piIsLocalRawToolCallModel(tc.localEngine, tc.pinnedModel, tc.provider, tc.model) {
+			t.Fatalf("%s: expected true", tc.name)
+		}
 	}
-	if !piIsLocalRawToolCallModel("llama.cpp", "", "", "") {
-		t.Fatal("localEngine llama.cpp without non-local provider must be classified local")
+
+	nonLocalCases := []struct {
+		name        string
+		localEngine string
+		pinnedModel string
+		provider    string
+		model       string
+	}{
+		{"amazon-bedrock with localEngine", "llama.cpp", "amazon-bedrock/demo", "amazon-bedrock", "demo"},
+		{"amazon-bedrock pinned only with localEngine", "llama.cpp", "amazon-bedrock/demo", "", "demo"},
+		{"google-vertex with localEngine", "llama.cpp", "", "google-vertex", "gemini-2.5-pro"},
+		{"openrouter with mlx-community model id", "llama.cpp", "openrouter/mlx-community/test", "openrouter", "mlx-community/test"},
+		{"openrouter model id without provider", "llama.cpp", "", "", "openrouter/mlx-community/test"},
+		{"anthropic cloud", "llama.cpp", "anthropic/claude-sonnet-4-5", "anthropic", "claude-sonnet-4-5"},
+		{"openai cloud", "llama.cpp", "openai/gpt-5", "openai", "gpt-5"},
+		{"google cloud", "llama.cpp", "google/gemini-2.5-pro", "google", "gemini-2.5-pro"},
+		{"xai cloud", "llama.cpp", "xai/grok-4", "xai", "grok-4"},
+		{"deepseek cloud", "llama.cpp", "deepseek/deepseek-r1", "deepseek", "deepseek-r1"},
+		{"arbitrary unknown cloud provider", "llama.cpp", "", "my-cloud-vendor", "mlx-community/qwen"},
+		{"BYOK with localEngine", "polystrata", "localmodels-byok/qwen3-8b", "localmodels-byok", "qwen3-8b"},
+		{"localmodels-library/localmodels-byok nested", "polystrata", "localmodels-library/localmodels-byok/qwen3-8b", "localmodels-library", "localmodels-byok/qwen3-8b"},
+		{"localmodels-library/localmodels-byok pinned", "polystrata", "localmodels-library/localmodels-byok/qwen3-8b", "", ""},
+		{"extgw-magpie", "omlx", "extgw-magpie/qwen3-8b", "extgw-magpie", "qwen3-8b"},
+		{"extgw-* prefix", "omlx", "extgw-custom/omlx/qwen3-8b", "extgw-custom", "omlx/qwen3-8b"},
+		{"bare mlx-community id without local provider", "llama.cpp", "", "", "mlx-community/test"},
 	}
-	if piIsLocalRawToolCallModel("", "anthropic/claude-sonnet-4-5", "anthropic", "claude-sonnet-4-5") {
-		t.Fatal("anthropic cloud model must never be classified local")
+	for _, tc := range nonLocalCases {
+		if piIsLocalRawToolCallModel(tc.localEngine, tc.pinnedModel, tc.provider, tc.model) {
+			t.Fatalf("%s: expected false", tc.name)
+		}
 	}
-	if piIsLocalRawToolCallModel("", "openai/gpt-5", "openai", "gpt-5") {
-		t.Fatal("openai cloud model must never be classified local")
+}
+
+func TestPiMarkupFilterRawToolCallsAndMarkdownProtection(t *testing.T) {
+	t.Parallel()
+
+	// R1 Repro #2: unclosed XML JSON, fenced tool_call, and quoted </tool_call> must never leak.
+	suppressed := []struct {
+		name     string
+		input    string
+		want     string
+		detected bool
+	}{
+		{"unclosed xml json", "<tool_call>{}", "", true},
+		{"fenced tool_call", "```tool_call\n{}\n```", "", true},
+		{"fenced tool_call with surrounding prose", "Before\n```tool_call\n{\"name\":\"read\"}\n```\nAfter", "Before\nAfter", true},
+		{"quoted close tag in json string", `<tool_call>{"text":"foo </tool_call> bar"}</tool_call>`, "", true},
+		{"quoted close tag with trailing prose", `<tool_call>{"text":"foo </tool_call> bar"}</tool_call>Done`, "Done", true},
+		{"escaped quote before quoted close tag", `<tool_call>{"text":"a \" </tool_call> b \\"} </tool_call>Done`, "Done", true},
+		{"unclosed quoted close tag", `<tool_call>{"text":"foo </tool_call> bar"`, "", true},
+		{"inner json fence with quoted close tag", "<tool_call>\n```json\n{\"text\":\"foo </tool_call> bar\"}\n```\n</tool_call>OK", "OK", true},
+		{"special tool_call with quoted close tag", `<|tool_call|>{"text":"<|/tool_call|>"}<|/tool_call|>OK`, "OK", true},
 	}
-	if piIsLocalRawToolCallModel("", "google/gemini-2.5-pro", "google", "gemini-2.5-pro") {
-		t.Fatal("google cloud model must never be classified local")
+	for _, tc := range suppressed {
+		if got := piHasUnrecoveredRawToolCall(tc.input); got != tc.detected {
+			t.Fatalf("%s: piHasUnrecoveredRawToolCall = %v, want %v", tc.name, got, tc.detected)
+		}
+		if got := piFilterMarkup(tc.input); got != tc.want {
+			t.Fatalf("%s: piFilterMarkup = %q, want %q", tc.name, got, tc.want)
+		}
+		// Byte-by-byte streaming check: verify zero leaked markup during push AND after flush.
+		var f piMarkupFilter
+		var streamed strings.Builder
+		for i := range len(tc.input) {
+			streamed.WriteString(f.push(tc.input[i : i+1]))
+		}
+		final := streamed.String() + f.flush()
+		if final != tc.want {
+			t.Fatalf("%s: bytewise streamed+flush = %q, want %q", tc.name, final, tc.want)
+		}
+		if tc.want == "" && streamed.String() != "" {
+			t.Fatalf("%s: streamed leaked %q before flush", tc.name, streamed.String())
+		}
 	}
-	if piIsLocalRawToolCallModel("polystrata", "localmodels-byok/qwen3-8b", "localmodels-byok", "qwen3-8b") {
-		t.Fatal("BYOK model must never be classified local even with LocalEngine=polystrata")
+
+	// Ordinary markdown fences, 4-space/tab indented code, and blockquotes must NOT be stripped.
+	preserved := []string{
+		"```xml\n<tool_call>{\"name\":\"read\"}</tool_call>\n```",
+		"```json\n{\"action\":\"NO_REPLY\"}\n```",
+		"````markdown\n```tool_call\n{}\n```\n````",
+		"    <tool_call>{}</tool_call>",
+		"\t<tool_call>{}</tool_call>",
+		"   \t<tool_call>{}</tool_call>",
+		"    ```tool_call\n    {}\n    ```",
+		"> <tool_call>{}</tool_call>",
+		"Intro:\n    <tool_call>{}</tool_call>\nDone",
 	}
-	if piIsLocalRawToolCallModel("omlx", "extgw-magpie/qwen3-8b", "extgw-magpie", "qwen3-8b") {
-		t.Fatal("external gateway model must never be classified local")
+	for _, sample := range preserved {
+		if got := piFilterMarkup(sample); got != sample {
+			t.Fatalf("preserved sample %q was altered to %q", sample, got)
+		}
+		var f piMarkupFilter
+		var out strings.Builder
+		for i := range len(sample) {
+			out.WriteString(f.push(sample[i : i+1]))
+		}
+		if got := out.String() + f.flush(); got != sample {
+			t.Fatalf("bytewise preserved sample %q was altered to %q", sample, got)
+		}
 	}
 }
 
@@ -189,9 +322,10 @@ type inProcessPiScriptStep struct {
 	provider string
 	model    string
 	text     string
+	deltas   []string
 }
 
-func runInProcessPiTurnScript(t *testing.T, localEngine, requestedModel string, steps []inProcessPiScriptStep) (Outcome, []string) {
+func runInProcessPiTurnScript(t *testing.T, localEngine, requestedModel string, steps []inProcessPiScriptStep) (Outcome, []string, string) {
 	t.Helper()
 
 	sessionDir := t.TempDir()
@@ -324,6 +458,19 @@ func runInProcessPiTurnScript(t *testing.T, localEngine, requestedModel string, 
 				})
 				writeFrame(map[string]any{"type": "agent_start"})
 				writeFrame(map[string]any{
+					"type":    "message_start",
+					"message": map[string]any{"role": "assistant"},
+				})
+				for _, delta := range step.deltas {
+					writeFrame(map[string]any{
+						"type": "message_update",
+						"assistantMessageEvent": map[string]any{
+							"type":  "text_delta",
+							"delta": delta,
+						},
+					})
+				}
+				writeFrame(map[string]any{
 					"type": "message_end",
 					"message": map[string]any{
 						"role":       "assistant",
@@ -350,17 +497,30 @@ func runInProcessPiTurnScript(t *testing.T, localEngine, requestedModel string, 
 		t.Fatal(err)
 	}
 
+	var streamedMu sync.Mutex
+	var streamed strings.Builder
+	eventsDone := make(chan struct{})
 	go turn.drive("Run the requested step")
 	go func() {
-		for range turn.events {
+		defer close(eventsDone)
+		for ev := range turn.events {
+			if ev.Kind == EventText {
+				streamedMu.Lock()
+				streamed.WriteString(ev.Body)
+				streamedMu.Unlock()
+			}
 		}
 	}()
 
 	outcome := <-turn.outcome
+	<-eventsDone
 	promptsMu.Lock()
 	gotPrompts := append([]string(nil), prompts...)
 	promptsMu.Unlock()
-	return outcome, gotPrompts
+	streamedMu.Lock()
+	gotStreamed := streamed.String()
+	streamedMu.Unlock()
+	return outcome, gotPrompts, gotStreamed
 }
 
 func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
@@ -369,7 +529,7 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 	t.Cleanup(func() { piTreeCheck.Store(prevTree) })
 
 	t.Run("local model recovers on bounded retry after unrecovered raw tool_call leak", func(t *testing.T) {
-		outcome, prompts := runInProcessPiTurnScript(t, "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", []inProcessPiScriptStep{
+		outcome, prompts, _ := runInProcessPiTurnScript(t, "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", []inProcessPiScriptStep{
 			{
 				provider: "localmodels-lib-qwen3-8b",
 				model:    "qwen3-8b",
@@ -395,8 +555,86 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 		}
 	})
 
+	t.Run("unclosed XML, malformed fenced tool_call, and prose-prefixed raw tool_call trigger bounded retry and never stream raw markup", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			text   string
+			deltas []string
+		}{
+			{
+				name:   "unclosed xml tool_call",
+				text:   "<tool_call>{}",
+				deltas: []string{"<tool_", "call>{", "}"},
+			},
+			{
+				name:   "malformed fenced tool_call",
+				text:   "```tool_call\n{}\n```",
+				deltas: []string{"``", "`tool_call\n", "{}\n``", "`"},
+			},
+			{
+				name:   "prose prefix before unclosed tool_call",
+				text:   "Let me check.\n<tool_call>{}",
+				deltas: []string{"Let me check.\n", "<tool_call>", "{}"},
+			},
+			{
+				name:   "prose prefix before malformed fenced tool_call",
+				text:   "Let me check.\n```tool_call\n{}\n```",
+				deltas: []string{"Let me check.\n", "```tool_call\n", "{}\n```"},
+			},
+			{
+				name:   "quoted close tag inside json argument",
+				text:   `<tool_call>{"name":"undeclared","arguments":{"text":"foo </tool_call> bar"}}</tool_call>`,
+				deltas: []string{`<tool_call>{"name":"undeclared","arguments":{"text":"foo `, `</tool_call> bar"}}`, `</tool_call>`},
+			},
+		}
+		for _, tc := range cases {
+			outcome, prompts, streamed := runInProcessPiTurnScript(t, "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", []inProcessPiScriptStep{
+				{
+					provider: "localmodels-lib-qwen3-8b",
+					model:    "qwen3-8b",
+					text:     tc.text,
+					deltas:   tc.deltas,
+				},
+				{
+					provider: "localmodels-lib-qwen3-8b",
+					model:    "qwen3-8b",
+					text:     "Recovered cleanly.",
+					deltas:   []string{"Recovered cleanly."},
+				},
+			})
+			if outcome.Status != statusCompleted || outcome.Output != "Recovered cleanly." {
+				t.Fatalf("%s: outcome = %+v, want recovered completion", tc.name, outcome)
+			}
+			if len(prompts) != 2 || prompts[1] != piRawToolCallRetryText {
+				t.Fatalf("%s: prompts = %q, want 2 prompts with raw retry", tc.name, prompts)
+			}
+			if strings.Contains(streamed, "<tool_call>") || strings.Contains(streamed, "```tool_call") || strings.Contains(streamed, "</tool_call>") {
+				t.Fatalf("%s: streamed deltas leaked raw tool_call markup: %q", tc.name, streamed)
+			}
+
+			// Verify exhaustion fails cleanly without leaking raw markup.
+			failedOutcome, failedPrompts, failedStreamed := runInProcessPiTurnScript(t, "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", []inProcessPiScriptStep{
+				{
+					provider: "localmodels-lib-qwen3-8b",
+					model:    "qwen3-8b",
+					text:     tc.text,
+					deltas:   tc.deltas,
+				},
+			})
+			if failedOutcome.Status != statusFailed || failedOutcome.Output != "" {
+				t.Fatalf("%s exhausted: outcome = %+v, want failed with empty output", tc.name, failedOutcome)
+			}
+			if len(failedPrompts) != 1+piMaxInvalidToolCallRetries {
+				t.Fatalf("%s exhausted: prompts = %d, want %d", tc.name, len(failedPrompts), 1+piMaxInvalidToolCallRetries)
+			}
+			if strings.Contains(failedStreamed, "<tool_call>") || strings.Contains(failedStreamed, "```tool_call") || strings.Contains(failedStreamed, "</tool_call>") {
+				t.Fatalf("%s exhausted: streamed deltas leaked raw tool_call markup: %q", tc.name, failedStreamed)
+			}
+		}
+	})
+
 	t.Run("local model fails cleanly with invalid_tool_call diagnostics after bounded retries exhaust", func(t *testing.T) {
-		outcome, prompts := runInProcessPiTurnScript(t, "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", []inProcessPiScriptStep{
+		outcome, prompts, _ := runInProcessPiTurnScript(t, "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", []inProcessPiScriptStep{
 			{
 				provider: "localmodels-lib-qwen3-8b",
 				model:    "qwen3-8b",
@@ -417,36 +655,46 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 		}
 	})
 
-	t.Run("cloud gateway model passes through untouched without local raw tool_call retries", func(t *testing.T) {
-		outcome, prompts := runInProcessPiTurnScript(t, "", "extgw-magpie/claude-sonnet-4-5", []inProcessPiScriptStep{
+	t.Run("cloud providers pass through untouched without local raw tool_call retries even with LocalEngine set", func(t *testing.T) {
+		gwOutcome, gwPrompts, _ := runInProcessPiTurnScript(t, "llama.cpp", "extgw-magpie/claude-sonnet-4-5", []inProcessPiScriptStep{
 			{
 				provider: "extgw-magpie",
 				model:    "claude-sonnet-4-5",
 				text:     `<tool_call>{"name": "undeclared_tool", "arguments": {}}</tool_call>`,
 			},
 		})
-		if outcome.Status != statusCompleted {
-			t.Fatalf("cloud gateway outcome = %+v, want completed pass-through", outcome)
-		}
-		if len(prompts) != 1 {
-			t.Fatalf("cloud gateway prompts count = %d, want 1 (no local retries)", len(prompts))
+		if gwOutcome.Status != statusCompleted || len(gwPrompts) != 1 {
+			t.Fatalf("cloud gateway outcome = %+v prompts=%d, want completed pass-through", gwOutcome, len(gwPrompts))
 		}
 
-		// Direct applyMessageEnd check for built-in cloud provider IDs as well.
-		for _, prov := range []string{"anthropic", "openai", "google"} {
+		for _, prov := range []string{"anthropic", "openai", "google", "google-vertex", "amazon-bedrock", "openrouter"} {
 			turn := newTestPiTurn(t)
+			turn.localEngine = "llama.cpp"
+			turn.requestedModel = prov + "/mlx-community/test"
 			turn.apply(piEventFrame{
 				Type:    "message_end",
-				Message: json.RawMessage(`{"role":"assistant","provider":"` + prov + `","model":"model-x","stopReason":"stop","content":[{"type":"text","text":"<tool_call>{\"name\":\"undeclared_tool\",\"arguments\":{}}</tool_call>"}]}`),
+				Message: json.RawMessage(`{"role":"assistant","provider":"` + prov + `","model":"mlx-community/test","stopReason":"stop","content":[{"type":"text","text":"<tool_call>{\"name\":\"undeclared_tool\",\"arguments\":{}}</tool_call>"}]}`),
 			}, time.Now())
 			if turn.rawToolCallLeak || turn.failure != "" {
 				t.Fatalf("cloud provider %q must never trigger rawToolCallLeak (leak=%v failure=%q)", prov, turn.rawToolCallLeak, turn.failure)
 			}
 		}
+
+		// Pinned cloud model with empty message.provider still blocks localEngine fallback.
+		pinnedCloudTurn := newTestPiTurn(t)
+		pinnedCloudTurn.localEngine = "llama.cpp"
+		pinnedCloudTurn.requestedModel = "amazon-bedrock/demo"
+		pinnedCloudTurn.apply(piEventFrame{
+			Type:    "message_end",
+			Message: json.RawMessage(`{"role":"assistant","provider":"","model":"demo","stopReason":"stop","content":[{"type":"text","text":"<tool_call>{}"}]}`),
+		}, time.Now())
+		if pinnedCloudTurn.rawToolCallLeak || pinnedCloudTurn.failure != "" {
+			t.Fatalf("pinned amazon-bedrock/demo must never trigger rawToolCallLeak (leak=%v failure=%q)", pinnedCloudTurn.rawToolCallLeak, pinnedCloudTurn.failure)
+		}
 	})
 
 	t.Run("BYOK model passes through untouched even when LocalEngine is populated", func(t *testing.T) {
-		outcome, prompts := runInProcessPiTurnScript(t, "polystrata", "localmodels-byok/qwen3-8b", []inProcessPiScriptStep{
+		outcome, prompts, _ := runInProcessPiTurnScript(t, "polystrata", "localmodels-byok/qwen3-8b", []inProcessPiScriptStep{
 			{
 				provider: "localmodels-byok",
 				model:    "qwen3-8b",
@@ -461,20 +709,26 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 		}
 	})
 
-	t.Run("local model markdown code fence example does not trigger retry", func(t *testing.T) {
-		fenced := "Use this format:\n```xml\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n```"
-		outcome, prompts := runInProcessPiTurnScript(t, "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", []inProcessPiScriptStep{
-			{
-				provider: "localmodels-lib-qwen3-8b",
-				model:    "qwen3-8b",
-				text:     fenced,
-			},
-		})
-		if outcome.Status != statusCompleted {
-			t.Fatalf("fenced example outcome = %+v, want completed", outcome)
+	t.Run("local model markdown code fence and indented code examples do not trigger retry", func(t *testing.T) {
+		examples := []string{
+			"Use this format:\n```xml\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n```",
+			"Indented example:\n    <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"Tab example:\n\t<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 		}
-		if len(prompts) != 1 {
-			t.Fatalf("fenced example prompts count = %d, want 1", len(prompts))
+		for _, text := range examples {
+			outcome, prompts, _ := runInProcessPiTurnScript(t, "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", []inProcessPiScriptStep{
+				{
+					provider: "localmodels-lib-qwen3-8b",
+					model:    "qwen3-8b",
+					text:     text,
+				},
+			})
+			if outcome.Status != statusCompleted || outcome.Output != text {
+				t.Fatalf("markdown example %q: outcome = %+v, want completed with text preserved", text, outcome)
+			}
+			if len(prompts) != 1 {
+				t.Fatalf("markdown example %q: prompts count = %d, want 1", text, len(prompts))
+			}
 		}
 	})
 }

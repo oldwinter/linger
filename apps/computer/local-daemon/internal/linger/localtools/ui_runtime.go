@@ -72,23 +72,7 @@ func isLocalComputerModel(spec provider.OperationSpec) bool {
 	if effective == "" || strings.EqualFold(effective, "pi-default") || strings.EqualFold(effective, "default") {
 		effective = strings.TrimSpace(spec.DefaultModel)
 	}
-	if effective != "" {
-		lower := strings.ToLower(effective)
-		if lower == "localmodels-byok" || strings.HasPrefix(lower, "localmodels-byok/") || strings.HasSuffix(lower, "/localmodels-byok") {
-			return false
-		}
-		if prov, _, ok := strings.Cut(effective, "/"); ok {
-			if native.IsByokPiProvider(prov) || strings.EqualFold(strings.TrimSpace(prov), "extgw-magpie") {
-				return false
-			}
-			return native.IsLocalManagedPiModel(effective) || native.IsOMLXPiModel(effective)
-		}
-		if native.IsOMLXPiModel(effective) {
-			return true
-		}
-		return false
-	}
-	return strings.TrimSpace(spec.LocalEngine) != ""
+	return native.IsLocalRawToolCallModel(spec.LocalEngine, effective, "", "")
 }
 
 func hasStructuredUIIntent(prompt string) bool {
@@ -105,29 +89,30 @@ func hasStructuredUIIntent(prompt string) bool {
 }
 
 // computerMCPExposureForSpec selects initial exposure for the local computer
-// MCP server. Fresh non-UI turns on constrained (<= 64K) local Pi models defer
-// computer tools behind tool_search to save static schema tokens while keeping
-// UI-active runs, resumed sessions, large windows, BYOK, and cloud models direct.
-func computerMCPExposureForSpec(spec provider.OperationSpec) (string, string) {
+// MCP server. Fresh non-UI turns on constrained (<= 64K) local Pi models emit
+// context-aware automatic deferral ("auto", contextAware=true) so Turn 0 defers
+// computer tools behind tool_search while follow-up UI-active turns, larger
+// windows, BYOK, and cloud models automatically promote to direct exposure.
+func computerMCPExposureForSpec(spec provider.OperationSpec) (exposure string, contextAware bool, description string) {
 	if !isLocalComputerModel(spec) {
-		return "", ""
+		return "", false, ""
 	}
 	if raw, ok := spec.Environment["LINGER_PI_DEFER_EXTERNAL_MCP"]; ok {
 		trimmed := strings.TrimSpace(strings.ToLower(raw))
 		if trimmed == "0" || trimmed == "false" {
-			return "", ""
+			return "", false, ""
 		}
 	}
 	if strings.TrimSpace(spec.ResumeSessionID) != "" || spec.PreviousSession != nil || spec.ResumeAfterYield {
-		return "", ""
+		return "", false, ""
 	}
 	if spec.ContextWindow <= 0 || spec.ContextWindow > computerMCPDeferMaxContextWindow {
-		return "", ""
+		return "", false, ""
 	}
 	if hasStructuredUIIntent(spec.Prompt) {
-		return "", ""
+		return "", false, ""
 	}
-	return "deferred", deferredComputerServerDescription
+	return "auto", true, deferredComputerServerDescription
 }
 
 // maxReturnedTextBytes caps a single returned observation or text value sent
@@ -369,7 +354,7 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 	if u.pauseGate != nil {
 		bindingTimeout += defaultMaxPauseBudget
 	}
-	exposure, description := computerMCPExposureForSpec(spec)
+	exposure, contextAware, description := computerMCPExposureForSpec(spec)
 	if err = set.AddLocal(mcpproxy.LocalBinding{
 		Name:            "computer",
 		URL:             server.url,
@@ -379,6 +364,7 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		Timeout:         bindingTimeout,
 		WaitingForHuman: u.waitingForPhone.Load,
 		Exposure:        exposure,
+		ContextAware:    contextAware,
 		Description:     description,
 	}); err != nil {
 		return errors.Join(err, u.close())

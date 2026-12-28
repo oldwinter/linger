@@ -38,6 +38,7 @@ var (
 const piToolBlockLimit = 16 * 1024
 
 const piAltQuote = `<|"|>`
+const piFenceHeaderLimit = 256
 
 type piMarkupState uint8
 
@@ -48,12 +49,22 @@ const (
 	piObject
 	piAngle
 	piXMLToolBlock
+	piSpecialToolBlock
 	piSkipName
 	piPrivateBlock
 	piChannelName
 	piSuppressChannel
 	piLeadJSON
 	piTagAttrs
+	piFenceHeader
+	piFenceOpaque
+	piFenceToolCall
+)
+
+const (
+	piToolPayloadUnknown uint8 = iota
+	piToolPayloadJSON
+	piToolPayloadOther
 )
 
 // piPrivateBlockTags are reasoning/scratchpad tags whose contents must never
@@ -314,6 +325,28 @@ type piMarkupFilter struct {
 	attrQuote           byte
 	leadRuneBuf         []byte
 	leadInvisiblePrefix []byte
+
+	// Markdown line-start protection (4-space/tab indented code, blockquotes,
+	// ordinary opaque fences) plus fenced ```tool_call suppression and JSON
+	// double-quoted string tracking inside XML/special tool_call blocks.
+	lineIndentCols   int
+	lineIndentDone   bool
+	linePassthrough  bool
+	lineLeadStart    int
+	lineLeadSpaces   []byte
+	fenceChar        byte
+	fenceLen         int
+	fenceInfoSeen    bool
+	fenceInfoStart   int
+	fenceCloseSpaces int
+	fenceCloseCount  int
+	fenceCloseTrail  bool
+	fenceCloseBad    bool
+	toolPayloadKind  uint8
+	toolInnerFence   uint8
+	toolInnerInfo    []byte
+	toolJSONInString bool
+	toolJSONEscaped  bool
 }
 
 const piLeadJSONLimit = 64 * 1024
@@ -326,22 +359,170 @@ func piFilterMarkup(text string) string {
 	return visible + f.flush()
 }
 
+func (f *piMarkupFilter) resetLineStart() {
+	f.lineIndentCols = 0
+	f.lineIndentDone = false
+	f.linePassthrough = false
+	f.lineLeadSpaces = f.lineLeadSpaces[:0]
+	f.lineLeadStart = len(f.leadInvisiblePrefix)
+}
+
+func (f *piMarkupFilter) resetFenceCloseLine() {
+	f.fenceCloseSpaces = 0
+	f.fenceCloseCount = 0
+	f.fenceCloseTrail = false
+	f.fenceCloseBad = false
+}
+
+func (f *piMarkupFilter) resetToolPayloadTracking() {
+	f.toolPayloadKind = piToolPayloadUnknown
+	f.toolInnerFence = 0
+	f.toolInnerInfo = f.toolInnerInfo[:0]
+	f.toolJSONInString = false
+	f.toolJSONEscaped = false
+}
+
+func (f *piMarkupFilter) emitLineLeadSpaces(out *strings.Builder) {
+	if len(f.lineLeadSpaces) > 0 {
+		out.Write(f.lineLeadSpaces)
+		f.lineLeadSpaces = f.lineLeadSpaces[:0]
+	}
+}
+
+func (f *piMarkupFilter) consumeFenceCloseByte(c byte) bool {
+	if c == '\n' {
+		closed := !f.fenceCloseBad && f.fenceCloseCount >= f.fenceLen
+		f.resetFenceCloseLine()
+		return closed
+	}
+	if f.fenceCloseBad {
+		return false
+	}
+	if f.fenceCloseCount == 0 {
+		if c == ' ' && f.fenceCloseSpaces < 3 {
+			f.fenceCloseSpaces++
+			return false
+		}
+		if c == f.fenceChar {
+			f.fenceCloseCount = 1
+			return false
+		}
+		f.fenceCloseBad = true
+		return false
+	}
+	if !f.fenceCloseTrail && c == f.fenceChar {
+		f.fenceCloseCount++
+		return false
+	}
+	if c == ' ' || c == '\t' || c == '\r' {
+		f.fenceCloseTrail = true
+		return false
+	}
+	f.fenceCloseBad = true
+	return false
+}
+
+func (f *piMarkupFilter) advanceToolJSONState(c byte) bool {
+	switch f.toolPayloadKind {
+	case piToolPayloadUnknown:
+		if f.toolInnerFence > 0 {
+			if f.toolInnerFence < 3 {
+				if c == '`' {
+					f.toolInnerFence++
+					return false
+				}
+				f.toolPayloadKind = piToolPayloadOther
+				f.toolInnerFence = 0
+				return false
+			}
+			if c == '\n' {
+				hdr := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(string(f.toolInnerInfo), "\r")))
+				f.toolInnerFence = 0
+				f.toolInnerInfo = f.toolInnerInfo[:0]
+				if hdr != "" && hdr != "json" {
+					f.toolPayloadKind = piToolPayloadOther
+				}
+				return false
+			}
+			if len(f.toolInnerInfo) >= 32 {
+				f.toolPayloadKind = piToolPayloadOther
+				f.toolInnerFence = 0
+				f.toolInnerInfo = f.toolInnerInfo[:0]
+				return false
+			}
+			f.toolInnerInfo = append(f.toolInnerInfo, c)
+			return false
+		}
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			return false
+		case '{', '[':
+			f.toolPayloadKind = piToolPayloadJSON
+			return false
+		case '`':
+			f.toolInnerFence = 1
+			f.toolInnerInfo = f.toolInnerInfo[:0]
+			return false
+		default:
+			f.toolPayloadKind = piToolPayloadOther
+			return false
+		}
+	case piToolPayloadJSON:
+		if f.toolJSONInString {
+			if f.toolJSONEscaped {
+				f.toolJSONEscaped = false
+			} else if c == '\\' {
+				f.toolJSONEscaped = true
+			} else if c == '"' {
+				f.toolJSONInString = false
+			}
+			return true
+		}
+		if c == '"' {
+			f.toolJSONInString = true
+			f.toolJSONEscaped = false
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func piSpecialToolCloseSuffix(held []byte) bool {
+	for _, tag := range []string{"<|/tool_call|>", "<|end|>", "<|return|>", "<|final|>"} {
+		if len(held) >= len(tag) && strings.EqualFold(string(held[len(held)-len(tag):]), tag) {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *piMarkupFilter) flush() string {
-	// Unclosed private reasoning/channel content and unresolved lead JSON
-	// are dropped at EOF rather than released as literal text, so a
+	// Unclosed private reasoning/channel content, fenced tool_call blocks,
+	// special tool_call blocks, JSON-like XML tool_call blocks, and unresolved
+	// lead JSON are dropped at EOF rather than released as literal text, so a
 	// truncated private/control payload can never reach visible output
 	// through the flush path.
 	switch f.state {
-	case piPrivateBlock, piSuppressChannel, piChannelName, piTagAttrs, piLeadJSON:
+	case piPrivateBlock, piSuppressChannel, piChannelName, piTagAttrs, piLeadJSON, piFenceToolCall, piSpecialToolBlock:
 		*f = piMarkupFilter{}
 		return ""
+	case piFenceHeader:
+		if f.fenceLen >= 3 && f.fenceInfoSeen {
+			info := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(string(f.held[f.fenceInfoStart:]), "\r")))
+			if info == "tool_call" {
+				*f = piMarkupFilter{}
+				return ""
+			}
+		}
 	case piXMLToolBlock:
-		if f.toolOverflow {
+		if f.toolOverflow || f.toolPayloadKind == piToolPayloadJSON {
 			*f = piMarkupFilter{}
 			return ""
 		}
 	}
-	literal := string(f.leadInvisiblePrefix) + string(f.leadRuneBuf) + string(f.held)
+	literal := string(f.leadInvisiblePrefix) + string(f.lineLeadSpaces) + string(f.leadRuneBuf) + string(f.held)
 	*f = piMarkupFilter{}
 	return literal
 }
@@ -352,6 +533,7 @@ func (f *piMarkupFilter) emitLeadPrefix(out *strings.Builder) {
 	if len(f.leadInvisiblePrefix) > 0 {
 		out.Write(f.leadInvisiblePrefix)
 		f.leadInvisiblePrefix = f.leadInvisiblePrefix[:0]
+		f.lineLeadStart = 0
 	}
 }
 
@@ -374,15 +556,23 @@ func (f *piMarkupFilter) consumeLeadRune(c byte, out *strings.Builder) {
 	f.emitLeadPrefix(out)
 	out.Write(buf)
 	f.leadDone = true
+	f.lineIndentDone = true
 }
 
 // hasUnclosedControl reports whether the filter is currently holding an
 // unterminated model control fragment (<tool_call>, <tool_response>,
-// call:name{..., response:name{..., or <|... / truncated control tag) at EOF.
+// ```tool_call, <|tool_call|>, call:name{..., response:name{..., or <|... /
+// truncated control tag) at EOF.
 func (f *piMarkupFilter) hasUnclosedControl() bool {
 	switch f.state {
-	case piXMLToolBlock, piObject, piPrivateBlock, piSuppressChannel, piLeadJSON, piChannelName, piTagAttrs:
+	case piXMLToolBlock, piSpecialToolBlock, piFenceToolCall, piObject, piPrivateBlock, piSuppressChannel, piLeadJSON, piChannelName, piTagAttrs:
 		return true
+	case piFenceHeader:
+		if f.fenceLen >= 3 && f.fenceInfoSeen {
+			info := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(string(f.held[f.fenceInfoStart:]), "\r")))
+			return info == "tool_call"
+		}
+		return false
 	case piAngle:
 		if f.angleSuppress {
 			return true
@@ -497,6 +687,30 @@ func (f *piMarkupFilter) push(chunk string) string {
 func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 	switch f.state {
 	case piPlain:
+		// Line-passthrough mode preserves 4-space/tab indented code lines and
+		// Markdown blockquote lines verbatim until the end of the line.
+		if f.linePassthrough {
+			if !f.leadDone {
+				if c == '\n' {
+					f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, c)
+					f.resetLineStart()
+					return
+				}
+				if c == ' ' || c == '\t' || c == '\r' {
+					f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, c)
+					return
+				}
+				f.emitLeadPrefix(out)
+				f.leadDone = true
+				out.WriteByte(c)
+				return
+			}
+			out.WriteByte(c)
+			if c == '\n' {
+				f.resetLineStart()
+			}
+			return
+		}
 		// leadDone tracks whether any *visible* public byte has been
 		// emitted yet. Silently consumed private blocks, channels, tokens,
 		// and leading invisible runes (whitespace/unicode.Cf buffered across
@@ -504,6 +718,99 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		// buffered when "{" is the first visible token after them.
 		if !f.leadDone && (len(f.leadRuneBuf) > 0 || c >= 0x80) {
 			f.consumeLeadRune(c, out)
+			return
+		}
+		if !f.lineIndentDone {
+			switch c {
+			case ' ':
+				f.lineIndentCols++
+				if !f.leadDone {
+					f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, c)
+					if f.lineIndentCols >= 4 {
+						f.linePassthrough = true
+						f.lineIndentDone = true
+					}
+					return
+				}
+				if f.lineIndentCols >= 4 {
+					f.emitLineLeadSpaces(out)
+					out.WriteByte(c)
+					f.linePassthrough = true
+					f.lineIndentDone = true
+					return
+				}
+				f.lineLeadSpaces = append(f.lineLeadSpaces, c)
+				return
+			case '\t':
+				f.lineIndentCols += 4 - (f.lineIndentCols % 4)
+				if !f.leadDone {
+					f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, c)
+					f.linePassthrough = true
+					f.lineIndentDone = true
+					return
+				}
+				f.emitLineLeadSpaces(out)
+				out.WriteByte(c)
+				f.linePassthrough = true
+				f.lineIndentDone = true
+				return
+			case '\n':
+				if !f.leadDone {
+					f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, c)
+					f.resetLineStart()
+					return
+				}
+				f.emitLineLeadSpaces(out)
+				out.WriteByte(c)
+				f.resetLineStart()
+				return
+			case '>':
+				if !f.leadDone {
+					f.emitLeadPrefix(out)
+					f.leadDone = true
+				} else {
+					f.emitLineLeadSpaces(out)
+				}
+				out.WriteByte(c)
+				f.lineIndentDone = true
+				f.linePassthrough = true
+				return
+			case '`', '~':
+				f.held = f.held[:0]
+				if !f.leadDone {
+					if f.lineLeadStart < len(f.leadInvisiblePrefix) {
+						f.held = append(f.held, f.leadInvisiblePrefix[f.lineLeadStart:]...)
+						f.leadInvisiblePrefix = f.leadInvisiblePrefix[:f.lineLeadStart]
+					}
+				} else if len(f.lineLeadSpaces) > 0 {
+					f.held = append(f.held, f.lineLeadSpaces...)
+					f.lineLeadSpaces = f.lineLeadSpaces[:0]
+				}
+				f.held = append(f.held, c)
+				f.fenceChar = c
+				f.fenceLen = 1
+				f.fenceInfoSeen = false
+				f.fenceInfoStart = 0
+				f.state = piFenceHeader
+				return
+			}
+			if !f.leadDone && unicode.IsSpace(rune(c)) {
+				// Non-indent ASCII whitespace (\r, \v, \f) before visible content.
+				f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, c)
+				return
+			}
+			if f.leadDone {
+				f.emitLineLeadSpaces(out)
+			}
+			f.lineIndentDone = true
+		}
+		if c == '\n' {
+			if !f.leadDone {
+				f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, c)
+			} else {
+				out.WriteByte(c)
+			}
+			f.resetLineStart()
 			return
 		}
 		switch c {
@@ -530,6 +837,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				// is dropped with the candidate object.
 				f.leadDone = true
 				f.leadInvisiblePrefix = f.leadInvisiblePrefix[:0]
+				f.lineLeadStart = 0
 				f.leadJSONControl = false
 				f.leadOverflow = false
 				f.state = piLeadJSON
@@ -559,6 +867,84 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			return
 		}
 		f.held = append(f.held, c)
+	case piFenceHeader:
+		if !f.fenceInfoSeen && c == f.fenceChar {
+			f.fenceLen++
+			f.held = append(f.held, c)
+			if len(f.held) >= piFenceHeaderLimit {
+				f.emitLeadPrefix(out)
+				f.leadDone = true
+				f.lineIndentDone = true
+				out.Write(f.held)
+				f.held = f.held[:0]
+				f.state = piPlain
+			}
+			return
+		}
+		if f.fenceLen < 3 {
+			held := f.held
+			f.held = nil
+			f.emitLeadPrefix(out)
+			f.leadDone = true
+			f.lineIndentDone = true
+			out.Write(held)
+			f.state = piPlain
+			f.consume(c, out)
+			return
+		}
+		if !f.fenceInfoSeen {
+			f.fenceInfoSeen = true
+			f.fenceInfoStart = len(f.held)
+		}
+		if c == '\n' {
+			info := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(string(f.held[f.fenceInfoStart:]), "\r")))
+			if info == "tool_call" {
+				f.held = f.held[:0]
+				f.sawToolTag = true
+				f.resetFenceCloseLine()
+				f.state = piFenceToolCall
+				return
+			}
+			f.emitLeadPrefix(out)
+			f.leadDone = true
+			out.Write(f.held)
+			out.WriteByte('\n')
+			f.held = f.held[:0]
+			f.resetFenceCloseLine()
+			f.state = piFenceOpaque
+			return
+		}
+		if f.fenceChar == '`' && c == '`' {
+			// CommonMark: backtick fence info strings cannot contain '`'.
+			f.emitLeadPrefix(out)
+			f.leadDone = true
+			f.lineIndentDone = true
+			out.Write(f.held)
+			out.WriteByte(c)
+			f.held = f.held[:0]
+			f.state = piPlain
+			return
+		}
+		f.held = append(f.held, c)
+		if len(f.held) >= piFenceHeaderLimit {
+			f.emitLeadPrefix(out)
+			f.leadDone = true
+			f.lineIndentDone = true
+			out.Write(f.held)
+			f.held = f.held[:0]
+			f.state = piPlain
+		}
+	case piFenceOpaque:
+		out.WriteByte(c)
+		if f.consumeFenceCloseByte(c) {
+			f.state = piPlain
+			f.resetLineStart()
+		}
+	case piFenceToolCall:
+		if f.consumeFenceCloseByte(c) {
+			f.state = piPlain
+			f.resetLineStart()
+		}
 	case piPrefix:
 		if c == f.prefix[len(f.held)] {
 			f.held = append(f.held, c)
@@ -681,6 +1067,15 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 					// subsequent public prose.
 					return
 				default:
+					if lowerCore == "tool_call" {
+						// Direct <|tool_call|> block: suppress until matching
+						// <|/tool_call|> (or Harmony <|end|>/<|return|>/<|final|>)
+						// while tracking JSON double-quoted strings.
+						f.sawToolTag = true
+						f.resetToolPayloadTracking()
+						f.state = piSpecialToolBlock
+						return
+					}
 					if piPrivateDirectTokens[lowerCore] {
 						// Direct private special token (<|analysis|>, ...):
 						// suppress like a private channel payload until an
@@ -726,6 +1121,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				f.privPendingName = ""
 				f.privMismatch = false
 				f.privPendingOpen = false
+				f.resetToolPayloadTracking()
 				f.state = piXMLToolBlock
 				return
 			}
@@ -746,8 +1142,49 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			f.consume(b, out)
 		}
 		f.consume(c, out)
+	case piSpecialToolBlock:
+		f.held = append(f.held, c)
+		inJSONString := f.advanceToolJSONState(c)
+		if !inJSONString && piSpecialToolCloseSuffix(f.held) {
+			f.held = f.held[:0]
+			f.resetToolPayloadTracking()
+			f.state = piPlain
+			if !f.leadDone {
+				f.resetLineStart()
+			}
+			return
+		}
+		f.trimPrivateWindow()
 	case piXMLToolBlock:
 		f.held = append(f.held, c)
+		inJSONString := f.advanceToolJSONState(c)
+		if inJSONString {
+			f.trimXMLHeld()
+			return
+		}
+		if f.toolPayloadKind == piToolPayloadJSON {
+			if name, ok := piPrivateCloseSuffix(f.held); ok {
+				if !f.privMismatch {
+					if n := len(f.privStack); n > 0 && f.privStack[n-1] == name {
+						f.privStack = f.privStack[:n-1]
+						if len(f.privStack) == 0 {
+							f.held = f.held[:0]
+							f.closeTag = ""
+							f.toolOverflow = false
+							f.privPendingName = ""
+							f.resetToolPayloadTracking()
+							f.state = piPlain
+							return
+						}
+					} else {
+						f.privMismatch = true
+						f.toolOverflow = true
+					}
+				}
+			}
+			f.trimXMLHeld()
+			return
+		}
 		if f.privPendingOpen {
 			if f.attrQuote != 0 {
 				if c == f.attrQuote {
@@ -1020,6 +1457,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				f.privPendingName = ""
 				f.privMismatch = false
 				f.privPendingOpen = false
+				f.resetToolPayloadTracking()
 				f.state = piXMLToolBlock
 			} else {
 				f.held = f.held[:0]

@@ -138,6 +138,24 @@ var piMarkupExamples = map[string]string{
 	`<think><think arg='a>b'>x</think>private-note`:     "",
 	`<think><think arg="a/>b">x</think></think>Visible`: "Visible",
 	`<TOOL_CALL/>OK`: "OK",
+
+	// P1-8 R2 P2-2: fenced tool_call suppression, quoted </tool_call> inside
+	// JSON strings, unclosed JSON <tool_call>, and Markdown fence/indent/quote preservation.
+	`<tool_call>{}`:         "",
+	"```tool_call\n{}\n```": "",
+	"Before\n```tool_call\n{\"name\":\"read\"}\n```\nAfter":                             "Before\nAfter",
+	`<tool_call>{"text":"foo </tool_call> bar"}</tool_call>After`:                       "After",
+	`<tool_call>{"text":"foo \" </tool_call> \\"} </tool_call>After`:                    "After",
+	`<tool_call>{"text":"foo </tool_call> bar"`:                                         "",
+	"<tool_call>\n```json\n{\"text\":\"foo </tool_call> bar\"}\n```\n</tool_call>After": "After",
+	`<|tool_call|>{"text":"<|/tool_call|>"}<|/tool_call|>After`:                         "After",
+	"```xml\n<tool_call>{\"name\":\"read\"}</tool_call>\n```":                           "```xml\n<tool_call>{\"name\":\"read\"}</tool_call>\n```",
+	"```json\n{\"action\":\"NO_REPLY\"}\n```":                                           "```json\n{\"action\":\"NO_REPLY\"}\n```",
+	"````markdown\n```tool_call\n{}\n```\n````":                                         "````markdown\n```tool_call\n{}\n```\n````",
+	"    <tool_call>{}</tool_call>":                                                     "    <tool_call>{}</tool_call>",
+	"\t<tool_call>{}</tool_call>":                                                       "\t<tool_call>{}</tool_call>",
+	"   \t<tool_call>{}</tool_call>":                                                    "   \t<tool_call>{}</tool_call>",
+	"> <tool_call>{}</tool_call>":                                                       "> <tool_call>{}</tool_call>",
 }
 
 func TestPiMarkupToolBlockOverflowNeverReplays(t *testing.T) {
