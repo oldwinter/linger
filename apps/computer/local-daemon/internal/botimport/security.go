@@ -168,6 +168,9 @@ func SafeReadWithinRoot(rootDir, targetPath string, maxBytes int64) ([]byte, err
 		return nil, ErrSymlinkEscapeBlocked
 	}
 	if lstatInfo.Mode()&os.ModeSymlink == 0 && !lstatInfo.Mode().IsRegular() {
+		if lstatInfo.Mode()&os.ModeIrregular != 0 || isReparsePoint(targetPath, lstatInfo) {
+			return nil, ErrSymlinkEscapeBlocked
+		}
 		return nil, ErrSensitivePathBlocked
 	}
 	realTarget, err := filepath.EvalSymlinks(targetPath)

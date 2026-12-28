@@ -191,18 +191,7 @@ func decodeHistoryAssetManifest(value []byte) ([]HistoryAsset, error) {
 }
 
 func verifyHistoryAssets(ctx context.Context, tx pgx.Tx, documentID string, manifest []HistoryAsset) error {
-	for _, asset := range manifest {
-		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM document_assets
-			WHERE id=$1 AND document_id=$2 AND sha256=$3 AND size_bytes=$4 AND status='available')`,
-			asset.AssetID, documentID, asset.SHA256, asset.SizeBytes).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			return ErrRevisionUnavailable
-		}
-	}
-	return nil
+	return verifyHistoryAssetsWithQuerier(ctx, tx, documentID, manifest)
 }
 
 // CreateHistoryCheckpoint records a manual History point of the body's

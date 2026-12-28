@@ -8,8 +8,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -397,27 +395,9 @@ func (s *Service) loadRevisionProjectionPlan(
 	if err != nil {
 		return exportPlan{}, ErrRevisionUnavailable
 	}
-	slices.SortFunc(manifest, func(left, right HistoryAsset) int {
-		return strings.Compare(left.AssetID, right.AssetID)
-	})
-	for _, item := range manifest {
-		var asset ExportAsset
-		err := s.pool.QueryRow(ctx, `SELECT id,filename,media_type,sha256,size_bytes
-			FROM document_assets WHERE id=$1 AND tenant_id=$2 AND document_id=$3
-			 AND sha256=$4 AND size_bytes=$5 AND status='available'`, item.AssetID,
-			tenantID, documentID, item.SHA256, item.SizeBytes).Scan(
-			&asset.ID, &asset.Filename, &asset.MediaType, &asset.SHA256, &asset.SizeBytes,
-		)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return exportPlan{}, ErrRevisionUnavailable
-		}
-		if err != nil {
-			return exportPlan{}, err
-		}
-		plan.Assets = append(plan.Assets, asset)
-	}
-	if plan.Assets == nil {
-		plan.Assets = []ExportAsset{}
+	plan.Assets, err = loadRevisionExportAssets(ctx, s.pool, tenantID, documentID, manifest)
+	if err != nil {
+		return exportPlan{}, err
 	}
 	if plan.CompleteThreadIDs == nil {
 		plan.CompleteThreadIDs = []string{}

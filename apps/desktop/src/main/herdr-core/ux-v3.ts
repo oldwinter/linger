@@ -220,6 +220,7 @@ export interface HerdrCoreUxV3Options {
   readonly agyHomeDir?: string;
   readonly now?: () => number;
   readonly hmacKey?: Buffer;
+  readonly onBackgroundWorkChanged?: () => void;
 }
 
 const SECRET_PATTERNS: readonly RegExp[] = [
@@ -523,6 +524,7 @@ export class HerdrCoreUxV3Service {
   readonly #agyHomeDir: string;
   readonly #now: () => number;
   readonly #hmacKey: Buffer;
+  readonly #onBackgroundWorkChanged?: () => void;
   #loading?: Promise<void>;
   #archiveWrite = Promise.resolve();
   #scheduleWrite = Promise.resolve();
@@ -572,11 +574,82 @@ export class HerdrCoreUxV3Service {
       options.hmacKey && options.hmacKey.byteLength >= 32
         ? Buffer.from(options.hmacKey)
         : randomBytes(32);
+    this.#onBackgroundWorkChanged = options.onBackgroundWorkChanged;
   }
 
   dispose(): void {
     this.#disposed = true;
     this.#inFlightReplies.clear();
+    try {
+      this.#onBackgroundWorkChanged?.();
+    } catch {
+      // Ignore scheduler listener errors during disposal.
+    }
+  }
+
+  async ensureLoaded(): Promise<void> {
+    if (this.#disposed) return;
+    await this.#ensureLoaded();
+  }
+
+  hasActiveBackgroundWorkSync(): boolean {
+    if (this.#disposed) return false;
+    if (
+      this.#sleepSettings.auto_sleep_enabled ||
+      this.#sleepSettings.pty_emergency_archive_enabled
+    ) {
+      return true;
+    }
+    for (const item of this.#scheduledSends.values()) {
+      if (item.status !== "sent") return true;
+    }
+    for (const item of this.#scheduledResumes.values()) {
+      if (
+        item.status !== "resumed" &&
+        Number.isFinite(Date.parse(item.resume_at))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  hasDueBackgroundWorkSync(): boolean {
+    if (this.#disposed) return false;
+    if (
+      this.#sleepSettings.auto_sleep_enabled ||
+      this.#sleepSettings.pty_emergency_archive_enabled
+    ) {
+      return true;
+    }
+    const nowMs = this.#now();
+    for (const item of this.#scheduledSends.values()) {
+      if (item.status === "sent") continue;
+      const nextMs = Date.parse(item.next_check_at);
+      if (!Number.isFinite(nextMs) || nowMs >= nextMs) {
+        return true;
+      }
+    }
+    for (const item of this.#scheduledResumes.values()) {
+      if (item.status === "resumed") continue;
+      const targetMs = Date.parse(item.resume_at);
+      if (!Number.isFinite(targetMs) || nowMs < targetMs) continue;
+      const lastFired = this.#lastResumeFiredAt.get(item.address) ?? 0;
+      if (lastFired > 0 && nowMs - lastFired < RESUME_ANTI_BOUNCE_MS) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  #notifyBackgroundWorkChanged(): void {
+    if (this.#disposed) return;
+    try {
+      this.#onBackgroundWorkChanged?.();
+    } catch {
+      // Never let a scheduler listener break UX v3 state transitions.
+    }
   }
 
   pastSessionCacheSize(): number {
@@ -983,6 +1056,7 @@ export class HerdrCoreUxV3Service {
         }
       }
     }
+    this.#notifyBackgroundWorkChanged();
   }
 
   enrichTerminal(terminal: HerdrCoreTerminal): HerdrCoreTerminal {
@@ -1042,6 +1116,7 @@ export class HerdrCoreUxV3Service {
       `${JSON.stringify(next, null, 2)}\n`,
     );
     this.#sleepSettings = next;
+    this.#notifyBackgroundWorkChanged();
     return { ...next };
   }
 
@@ -1772,6 +1847,7 @@ export class HerdrCoreUxV3Service {
       created_at: nowIso,
     };
     this.#scheduledSends.set(id, item);
+    this.#notifyBackgroundWorkChanged();
     await this.#saveSchedule(
       "scheduled-sends.json",
       this.#scheduledSends.values(),
@@ -1797,6 +1873,7 @@ export class HerdrCoreUxV3Service {
       }
     }
     if (removed > 0) {
+      this.#notifyBackgroundWorkChanged();
       await this.#saveSchedule(
         "scheduled-sends.json",
         this.#scheduledSends.values(),
@@ -1870,6 +1947,7 @@ export class HerdrCoreUxV3Service {
       }
     }
     if (dirty && !this.#disposed) {
+      this.#notifyBackgroundWorkChanged();
       await this.#saveSchedule(
         "scheduled-sends.json",
         this.#scheduledSends.values(),
@@ -1915,6 +1993,7 @@ export class HerdrCoreUxV3Service {
       created_at: nowIso,
     };
     this.#scheduledResumes.set(resume.address, resume);
+    this.#notifyBackgroundWorkChanged();
     await this.#saveSchedule(
       "scheduled-resumes.json",
       this.#scheduledResumes.values(),
@@ -1928,6 +2007,7 @@ export class HerdrCoreUxV3Service {
     await this.#ensureLoaded();
     const deleted = this.#scheduledResumes.delete(address.trim());
     if (deleted) {
+      this.#notifyBackgroundWorkChanged();
       await this.#saveSchedule(
         "scheduled-resumes.json",
         this.#scheduledResumes.values(),
@@ -1974,6 +2054,7 @@ export class HerdrCoreUxV3Service {
       dirty = true;
     }
     if (dirty && !this.#disposed) {
+      this.#notifyBackgroundWorkChanged();
       await this.#saveSchedule(
         "scheduled-resumes.json",
         this.#scheduledResumes.values(),

@@ -10,7 +10,7 @@ import AgentTowerView from "./agent-tower-view";
 import { plan } from "./plan";
 import * as tower from "./use-tower";
 import type { StudioApprovalDrawer } from "../live-studio/studio-approval-drawer";
-import type { ComponentProps } from "react";
+import { StrictMode, type ComponentProps } from "react";
 
 const stage = vi.hoisted(() => ({ fail: false, updateScene: vi.fn() }));
 afterEach(() => {
@@ -188,6 +188,76 @@ it("keeps each popover clear of the directory and shares wardrobe changes across
     expect(localStorage.getItem("lingerx:tower:outfits:north")).toContain(
       "orange-cat",
     );
+  } finally {
+    unmount();
+  }
+});
+it("renders unknown and null agent states under StrictMode without crashing by falling back to idle labels", () => {
+  vi.spyOn(tower, "useTower").mockImplementation((_tenant, layout, clothes) => {
+    const building = plan(
+      {
+        people: [
+          {
+            name: "Future Bot",
+            id: "actor-future-bot",
+            outfit: clothes["actor-future-bot"] ?? "codex",
+          },
+          {
+            name: "Null Bot",
+            id: "actor-null-bot",
+            outfit: clothes["actor-null-bot"] ?? "claude",
+          },
+        ],
+        rooms: [],
+        signals: [
+          {
+            actor: "actor-future-bot",
+            room: "room-unlisted-future",
+            state: "paused_rate_limit" as never,
+          },
+          {
+            actor: "actor-null-bot",
+            room: "room-unlisted-future",
+            state: null as never,
+          },
+        ],
+        home: "Home",
+      },
+      layout,
+    );
+    return {
+      building,
+      inbox: { decisions: [] },
+      online: true,
+      quota: false,
+      routines: 0,
+    } as unknown as ReturnType<typeof tower.useTower>;
+  });
+
+  const { unmount } = render(
+    <StrictMode>
+      <MemoryRouter initialEntries={["/t/north/studio#tower"]}>
+        <Routes>
+          <Route
+            path="/t/:tenantId/studio"
+            element={<AgentTowerView StudioApprovalDrawer={Drawer} />}
+          />
+        </Routes>
+      </MemoryRouter>
+    </StrictMode>,
+  );
+  try {
+    const futurePin = button("Future Bot");
+    expect(futurePin).toHaveAttribute("title", "Future Bot · On a break");
+    const nullPin = button("Null Bot");
+    expect(nullPin).toHaveAttribute("title", "Null Bot · On a break");
+
+    fireEvent.click(futurePin);
+    const card = screen.getByTestId("tower-card");
+    expect(within(card).getByText("On a break")).toBeVisible();
+
+    fireEvent.click(within(card).getByRole("button", { name: "See the desk" }));
+    expect(screen.getByText("On a break")).toBeVisible();
   } finally {
     unmount();
   }

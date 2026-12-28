@@ -3,7 +3,7 @@ import * as T from "three";
 import { plan, homeId, type Input, type Signal } from "./plan";
 import { framing, overview, Camera } from "./camera";
 import { pathToLift } from "./crew-director";
-import { adapt, safeTitle } from "./tower-data-adapter";
+import { adapt, normalizeAgentState, safeTitle } from "./tower-data-adapter";
 import { uniform, outfits } from "./wardrobe";
 import { localResource } from "./models";
 import { rotationDelta } from "./pose";
@@ -273,5 +273,74 @@ describe("Offline sculptures and local labels", () => {
       "material",
       "trees",
     ]);
+  });
+  it("normalizes unknown or null agent states to idle and sorts unknown states deterministically without NaN", () => {
+    expect(normalizeAgentState("working")).toBe("working");
+    expect(normalizeAgentState("paused_rate_limit")).toBe("idle");
+    expect(normalizeAgentState(null)).toBe("idle");
+    expect(normalizeAgentState(undefined)).toBe("idle");
+    expect(normalizeAgentState(123)).toBe("idle");
+
+    const adapted = adapt({
+      activity: {
+        runningRoomIds: [],
+        failedRooms: [],
+        failedRoomIds: [],
+        runningTasks: [],
+      },
+      snapshot: {
+        agents: [
+          {
+            actor_id: "actor-future-bot",
+            display_name: "Future Bot",
+            room_id: "room-unlisted-future",
+            state: "paused_rate_limit",
+          },
+          {
+            actor_id: "actor-null-bot",
+            display_name: "Null Bot",
+            room_id: "room-unlisted-future",
+            state: null,
+          },
+        ],
+      },
+      inbox: { decisions: [], waiting_work_items: [] },
+      clothes: {},
+      home: "Studio",
+      fallback: "Assistant",
+      simple: true,
+      untitled: "Room",
+      rooms: [],
+    } as unknown as Parameters<typeof adapt>[0]);
+
+    expect(adapted.signals).toMatchObject([
+      { actor: "actor-future-bot", state: "idle" },
+      { actor: "actor-null-bot", state: "idle" },
+    ]);
+
+    const directInput = office(3, [
+      {
+        actor: "n",
+        room: "r0",
+        state: "paused_rate_limit" as Signal["state"],
+      },
+      { actor: "n", room: "r1", state: "working" },
+      { actor: "n", room: "r2", state: null as unknown as Signal["state"] },
+    ]);
+    const forward = plan(directInput, "auto");
+    const reversed = plan(
+      {
+        ...directInput,
+        signals: [...directInput.signals].reverse(),
+      },
+      "auto",
+    );
+    expect(forward.slots.map((s) => [s.room, s.label])).toEqual(
+      reversed.slots.map((s) => [s.room, s.label]),
+    );
+    expect(forward.slots.find((s) => s.room === "r1")?.label).toBe("Nova'1");
+    expect(forward.suites.find((suite) => suite.id === "r0")?.state).toBe(
+      "idle",
+    );
   });
 });

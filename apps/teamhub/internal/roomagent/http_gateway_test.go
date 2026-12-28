@@ -222,6 +222,15 @@ func TestHTTPGatewayPackagesLocalSkillAndMapsErrors(t *testing.T) {
 		case "upgrade":
 			w.WriteHeader(http.StatusConflict)
 			_, _ = w.Write([]byte(`{"error":{"code":"local_skill_capability_unavailable","message":"Upgrade Local Computer"}}`))
+		case "upgrade_upper":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"LOCAL_SKILL_CAPABILITY_UNAVAILABLE","message":"Upgrade Local Computer to import local Skills"}}`))
+		case "upgrade_legacy_empty":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{}`))
+		case "runtime_unavailable":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"LOCAL_RUNTIME_UNAVAILABLE","message":"antigravity unavailable at /Users/alice/.secret"}}`))
 		}
 	}))
 	t.Cleanup(server.Close)
@@ -262,9 +271,172 @@ func TestHTTPGatewayPackagesLocalSkillAndMapsErrors(t *testing.T) {
 		t.Fatalf("expected ErrLocalSkillCapabilityUnavailable, got %v", err)
 	}
 
+	mode = "upgrade_upper"
+	if _, err := gateway.PackageLocalSkill(context.Background(), cmd); !errors.Is(err, ErrLocalSkillCapabilityUnavailable) {
+		t.Fatalf("expected ErrLocalSkillCapabilityUnavailable on uppercase code, got %v", err)
+	}
+
+	mode = "upgrade_legacy_empty"
+	if _, err := gateway.PackageLocalSkill(context.Background(), cmd); !errors.Is(err, ErrLocalSkillCapabilityUnavailable) {
+		t.Fatalf("expected ErrLocalSkillCapabilityUnavailable on legacy 409 without code, got %v", err)
+	}
+
+	mode = "runtime_unavailable"
+	if _, err := gateway.PackageLocalSkill(context.Background(), cmd); !errors.Is(err, ErrLocalRuntimeUnavailable) || errors.Is(err, ErrLocalSkillCapabilityUnavailable) {
+		t.Fatalf("expected ErrLocalRuntimeUnavailable, got %v", err)
+	}
+
 	invalid := cmd
 	invalid.ComputerID = "../escape"
 	if _, err := gateway.PackageLocalSkill(context.Background(), invalid); !errors.Is(err, ErrLocalComputerNotFound) {
 		t.Fatalf("expected ErrLocalComputerNotFound on invalid opaque ID, got %v", err)
+	}
+}
+
+func TestHTTPGatewayScanLocalSkillsMapsStructuredConflictErrors(t *testing.T) {
+	expiresAt := time.Date(2026, time.December, 20, 10, 0, 0, 0, time.UTC)
+	var status int
+	var contentType string
+	var payload string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/tenants/tenant_1/owners/actor_owner/local-computers/computer_1/skill-scans" {
+			t.Fatalf("unexpected request=%s %s", r.Method, r.URL.Path)
+		}
+		if contentType != "" {
+			w.Header().Set("Content-Type", contentType)
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(payload))
+	}))
+	t.Cleanup(server.Close)
+	gateway, err := NewHTTPGateway(server.URL, "service-secret", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := LocalSkillScanCommand{
+		TenantID: "tenant_1", OwnerActorID: "actor_owner", ComputerID: "computer_1",
+		CommandID: "cmd_scan_1", ScanID: "scan_1", RuntimeType: "antigravity", ExpiresAt: expiresAt,
+	}
+
+	for _, tc := range []struct {
+		name           string
+		status         int
+		contentType    string
+		payload        string
+		wantSentinel   error
+		wantCode       string
+		mustNotContain string
+	}{
+		{
+			name:         "runtime unavailable uppercase",
+			status:       http.StatusConflict,
+			contentType:  "application/json",
+			payload:      `{"error":{"code":"LOCAL_RUNTIME_UNAVAILABLE","message":"secret /Users/alice/.gemini token=sk-secret"}}`,
+			wantSentinel: ErrLocalRuntimeUnavailable,
+		},
+		{
+			name:         "runtime unavailable lowercase",
+			status:       http.StatusConflict,
+			contentType:  "application/json",
+			payload:      `{"error":{"code":"local_runtime_unavailable","message":"antigravity not ready"}}`,
+			wantSentinel: ErrLocalRuntimeUnavailable,
+		},
+		{
+			name:         "capability unavailable uppercase",
+			status:       http.StatusConflict,
+			contentType:  "application/json",
+			payload:      `{"error":{"code":"LOCAL_SKILL_CAPABILITY_UNAVAILABLE","message":"Upgrade Local Computer"}}`,
+			wantSentinel: ErrLocalSkillCapabilityUnavailable,
+		},
+		{
+			name:         "capability unavailable legacy lowercase",
+			status:       http.StatusConflict,
+			contentType:  "application/json",
+			payload:      `{"error":{"code":"local_skill_capability_unavailable","message":"Upgrade Local Computer"}}`,
+			wantSentinel: ErrLocalSkillCapabilityUnavailable,
+		},
+		{
+			name:         "legacy 409 without code",
+			status:       http.StatusConflict,
+			contentType:  "application/json",
+			payload:      `{"error":{"message":"legacy conflict"}}`,
+			wantSentinel: ErrLocalSkillCapabilityUnavailable,
+		},
+		{
+			name:         "legacy 409 empty json object",
+			status:       http.StatusConflict,
+			contentType:  "application/json",
+			payload:      `{}`,
+			wantSentinel: ErrLocalSkillCapabilityUnavailable,
+		},
+		{
+			name:         "legacy 409 plain empty body",
+			status:       http.StatusConflict,
+			contentType:  "text/plain",
+			payload:      ``,
+			wantSentinel: ErrLocalSkillCapabilityUnavailable,
+		},
+		{
+			name:           "directory unreadable preserves distinct code without leaking upstream message",
+			status:         http.StatusConflict,
+			contentType:    "application/json",
+			payload:        `{"error":{"code":"LOCAL_SKILL_DIRECTORY_UNREADABLE","message":"open /Users/alice/.codex/skills: permission denied token=sk-live"}}`,
+			wantCode:       "LOCAL_SKILL_DIRECTORY_UNREADABLE",
+			mustNotContain: "sk-live",
+		},
+		{
+			name:           "malformed conflict code does not collapse into upgrade required or leak raw code",
+			status:         http.StatusConflict,
+			contentType:    "application/json",
+			payload:        `{"error":{"code":"bad code /etc/passwd","message":"stderr leak"}}`,
+			wantCode:       "LOCAL_SKILL_OPERATION_FAILED",
+			mustNotContain: "/etc/passwd",
+		},
+		{
+			name:         "computer offline 503",
+			status:       http.StatusServiceUnavailable,
+			contentType:  "application/json",
+			payload:      `{"error":{"code":"local_computer_offline","message":"offline"}}`,
+			wantSentinel: ErrLocalComputerNotFound,
+		},
+		{
+			name:         "computer not found 404",
+			status:       http.StatusNotFound,
+			contentType:  "application/json",
+			payload:      `{"error":{"code":"local_computer_not_found","message":"missing"}}`,
+			wantSentinel: ErrLocalComputerNotFound,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status = tc.status
+			contentType = tc.contentType
+			payload = tc.payload
+			_, err := gateway.ScanLocalSkills(context.Background(), cmd)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if tc.wantSentinel != nil {
+				if !errors.Is(err, tc.wantSentinel) {
+					t.Fatalf("got err=%v, want %v", err, tc.wantSentinel)
+				}
+				if !errors.Is(tc.wantSentinel, ErrLocalSkillCapabilityUnavailable) && errors.Is(err, ErrLocalSkillCapabilityUnavailable) {
+					t.Fatalf("err=%v must not match ErrLocalSkillCapabilityUnavailable", err)
+				}
+				return
+			}
+			var gwErr *LocalSkillGatewayError
+			if !errors.As(err, &gwErr) {
+				t.Fatalf("expected *LocalSkillGatewayError, got %T (%v)", err, err)
+			}
+			if errors.Is(err, ErrLocalSkillCapabilityUnavailable) {
+				t.Fatalf("structured conflict %v must not match ErrLocalSkillCapabilityUnavailable", err)
+			}
+			if gwErr.Code != tc.wantCode {
+				t.Fatalf("code=%q, want %q", gwErr.Code, tc.wantCode)
+			}
+			if tc.mustNotContain != "" && strings.Contains(err.Error(), tc.mustNotContain) {
+				t.Fatalf("error %q leaked sensitive substring %q", err.Error(), tc.mustNotContain)
+			}
+		})
 	}
 }

@@ -142,6 +142,7 @@ type ComputerAgentModelStatus struct {
 	RuntimeType             string
 	Model                   string
 	ReasoningEffort         string
+	ConfigurationRevision   int64
 	FollowsAnotherMeRuntime bool
 	Busy                    bool
 	PendingSwitch           *PendingRuntimeTarget
@@ -238,6 +239,7 @@ func (s *Service) ListComputerAgentModelStatuses(ctx context.Context, tenantID, 
 			RuntimeType:             row.LocalRuntimeType,
 			Model:                   row.RuntimeModel,
 			ReasoningEffort:         row.RuntimeReasoningEffort.String,
+			ConfigurationRevision:   row.ConfigurationRevision,
 			FollowsAnotherMeRuntime: row.FollowsAnotherMeRuntime,
 			Busy:                    row.Busy,
 		}
