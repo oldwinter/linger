@@ -2668,6 +2668,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     const restoreOpacity = this.#effectiveCardOpacity();
     this.#screenshotHideInFlight = true;
     if (region) this.#pushCardState();
+    let appIconDataUrl = capture.appIconDataUrl;
     let outcome: Awaited<
       ReturnType<typeof ch.captureScreenshotOnDemandForCard>
     >;
@@ -2697,6 +2698,17 @@ export class PointChatController implements Module, PointChatDesktopHost {
         canCaptureRegion,
         isAborted,
       });
+      if (
+        region &&
+        this.#pendingScreenshot &&
+        outcome.kind === "captured" &&
+        outcome.shot &&
+        outcome.primaryHit?.appPath
+      ) {
+        appIconDataUrl =
+          (await this.#iconCache.getIconDataUrl(outcome.primaryHit.appPath)) ??
+          appIconDataUrl;
+      }
     } finally {
       if (!isAborted()) {
         this.#screenshotHideInFlight = false;
@@ -2770,7 +2782,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
         bounds: region.crop,
         displayId: capture.displayId,
         displayBounds: region.display.bounds,
-        appIconDataUrl: capture.appIconDataUrl,
+        appIconDataUrl,
         sanitized: ch.sanitizeRegionCaptureHint(
           outcome.primaryHit,
           region.crop,
@@ -2796,6 +2808,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
         postPolicy === "block_all" ||
         postPolicy === "no_screenshot"
       ) {
+        outcome.shot?.bytes.fill(0);
         return;
       }
     }

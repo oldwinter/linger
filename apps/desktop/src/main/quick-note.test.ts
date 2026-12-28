@@ -110,7 +110,10 @@ const fake = vi.hoisted(() => {
   }
 
   return {
-    foreground: vi.fn<() => Promise<typeof primaryWorkArea | null>>(),
+    foreground:
+      vi.fn<(signal: AbortSignal) => Promise<typeof primaryWorkArea | null>>(),
+    prewarm: vi.fn(),
+    dispose: vi.fn(),
     screenToDipRect: vi.fn(
       (_win: null, bounds: typeof primaryWorkArea) => bounds,
     ),
@@ -149,7 +152,11 @@ const fake = vi.hoisted(() => {
 });
 
 vi.mock("./quick-panel-foreground.js", () => ({
-  foregroundWindowBounds: fake.foreground,
+  QuickPanelForeground: class {
+    foregroundWindowBounds = fake.foreground;
+    prewarm = fake.prewarm;
+    dispose = fake.dispose;
+  },
 }));
 vi.mock("electron", () => ({
   BrowserWindow: fake.FakeWindow,
@@ -248,6 +255,7 @@ const fixture = async (
     systemLanguages?: string[];
     platform?: NodeJS.Platform;
     now?: () => number;
+    focused?: boolean;
   } = {},
 ) => {
   const sessionCookie = vi.fn(async () =>
@@ -269,6 +277,9 @@ const fixture = async (
       serverUrl: SERVER,
       tenantId: "tenantId" in options ? options.tenantId : TENANT,
       computerId: "computer-1",
+      ...(options.focused
+        ? { quickPanelPlacement: { mode: "focused" as const } }
+        : {}),
     },
     bus,
   );
@@ -303,6 +314,8 @@ const respond = (given: readonly Response[]) => {
 
 beforeEach(() => {
   fake.foreground.mockReset().mockResolvedValue(null);
+  fake.prewarm.mockClear();
+  fake.dispose.mockClear();
   fake.screenToDipRect.mockClear();
   fake.screenEvents.removeAllListeners();
   fake.displays.length = 0;
@@ -422,14 +435,21 @@ describe("Quick Panel display placement", () => {
       expect(fake.foreground).not.toHaveBeenCalled();
       f.window.hide();
       f.host.ctx.config.update({ quickPanelPlacement: { mode: "focused" } });
-      fake.foreground.mockResolvedValueOnce(first.workArea);
+      const physical = { x: -2800, y: -180, width: 2800, height: 1700 };
+      fake.foreground.mockResolvedValueOnce(
+        platform === "win32" ? physical : first.workArea,
+      );
+      if (platform === "win32")
+        fake.screenToDipRect.mockReturnValueOnce(first.workArea);
       f.module.show();
       expect(f.window.isVisible()).toBe(false);
       await vi.waitFor(() => expect(f.window.isVisible()).toBe(true));
-      expect(fake.foreground).toHaveBeenCalledWith(platform);
+      expect(fake.foreground).toHaveBeenCalledWith(expect.any(AbortSignal));
       expect(fake.screenToDipRect).toHaveBeenCalledTimes(
         platform === "win32" ? 1 : 0,
       );
+      if (platform === "win32")
+        expect(fake.screenToDipRect).toHaveBeenCalledWith(null, physical);
       inside(f.window, first.workArea);
       f.host.ctx.config.update({ quickPanelPlacement: { mode: "cursor" } });
       f.module.show();
@@ -439,36 +459,82 @@ describe("Quick Panel display placement", () => {
     },
   );
 
-  it("prefers native bounds, then Electron, then cursor, and drops stale probes", async () => {
-    const f = await open();
-    f.choose("focused");
+  it("prewarms a saved focused preference and places a focused Electron window synchronously without probing", async () => {
+    fake.displays.push(first, second);
     fake.FakeWindow.getFocusedWindow.mockReturnValue({
       getBounds: vi.fn(() => first.workArea),
       isDestroyed: vi.fn(() => false),
     });
+    const f = await fixture({ platform: "win32", focused: true });
+    expect(fake.prewarm).toHaveBeenCalledOnce();
+    f.window.events.get("ready-to-show")?.();
+    inside(f.window, first.workArea);
+    f.window.hide();
+    fake.FakeWindow.getFocusedWindow.mockReturnValue({
+      getBounds: vi.fn(() => second.workArea),
+      isDestroyed: vi.fn(() => false),
+    });
+    fake.foreground.mockResolvedValueOnce(first.workArea);
+    f.module.show();
+    expect(f.window.isVisible()).toBe(true);
+    inside(f.window, second.workArea);
+    expect(fake.foreground).not.toHaveBeenCalled();
+    expect(fake.screenToDipRect).not.toHaveBeenCalled();
+    await f.host.stop("quit");
+    expect(fake.dispose).toHaveBeenCalledOnce();
+  });
+
+  it("uses the cursor when no Electron window is focused and the external probe throws or has no result", async () => {
+    const f = await open();
+    f.choose("focused");
+    expect(fake.prewarm).toHaveBeenCalledOnce();
+    fake.FakeWindow.getFocusedWindow.mockReturnValue(null);
     fake.foreground
-      .mockResolvedValueOnce(second.workArea)
-      .mockRejectedValueOnce(new Error("unavailable"));
-    for (const target of [second, first, first]) {
+      .mockRejectedValueOnce(new Error("unavailable"))
+      .mockResolvedValueOnce(null);
+    for (let i = 0; i < 2; i++) {
       f.window.hide();
       f.module.show();
       await vi.waitFor(() => expect(f.window.isVisible()).toBe(true));
-      inside(f.window, target.workArea);
+      inside(f.window, second.workArea);
     }
-    fake.FakeWindow.getFocusedWindow.mockReturnValue(null);
-    f.window.hide();
-    f.module.show();
-    await vi.waitFor(() => expect(f.window.isVisible()).toBe(true));
-    inside(f.window, second.workArea);
-    f.window.hide();
-    fake.foreground.mockResolvedValueOnce(first.workArea);
-    f.module.show();
-    f.module.setModuleSuspended(true);
-    await Promise.resolve();
-    expect(f.window.isVisible()).toBe(false);
-    expect(fake.windows).toHaveLength(1);
+    expect(fake.foreground).toHaveBeenCalledTimes(2);
     await f.host.stop("quit");
   });
+
+  it.each(["hotkey", "placement", "hide", "suspend", "stop"] as const)(
+    "aborts a pending foreground request on %s and ignores late results",
+    async (action) => {
+      const f = await open();
+      f.choose("focused");
+      fake.dispose.mockClear();
+      f.window.hide();
+      fake.FakeWindow.getFocusedWindow.mockReturnValue(null);
+      let respond!: (bounds: typeof first.workArea) => void;
+      const late = new Promise<typeof first.workArea>((resolve) => {
+        respond = resolve;
+      });
+      fake.foreground.mockReturnValueOnce(late);
+      f.module.toggle();
+      const [signal] = fake.foreground.mock.calls[0]!;
+      expect(signal.aborted).toBe(false);
+      if (action === "hotkey") f.module.toggle();
+      if (action === "placement") f.choose("cursor");
+      if (action === "hide") f.window.events.get("hide")?.();
+      if (action === "suspend") f.module.setModuleSuspended(true);
+      if (action === "stop") await f.host.stop("quit");
+      expect(signal.aborted).toBe(true);
+      respond(first.workArea);
+      await late;
+      expect(fake.screenToDipRect).not.toHaveBeenCalled();
+      expect(f.window.isVisible()).toBe(action === "hotkey");
+      if (action === "hotkey") inside(f.window, second.workArea);
+      if (action === "placement" || action === "suspend" || action === "stop")
+        expect(fake.dispose).toHaveBeenCalledOnce();
+      expect(fake.windows).toHaveLength(1);
+      if (action !== "stop") await f.host.stop("quit");
+    },
+  );
 
   it.each([0, -1, Infinity, NaN])(
     "rejects invalid work areas of size %s even on cursor and primary",

@@ -37,7 +37,7 @@ import quickNoteHtml from "../shell/quick-note.html";
 import { quickNoteMessages } from "../shell/quick-note.messages.js";
 import type { LanguageModule } from "./language.js";
 import { markTransientOverlayWindow } from "./dock-visibility-lingerx.js";
-import { foregroundWindowBounds } from "./quick-panel-foreground.js";
+import { QuickPanelForeground } from "./quick-panel-foreground.js";
 import type { Module, ModuleContext } from "./modules.js";
 import {
   BLUR_DISMISS_GRACE_MS,
@@ -193,7 +193,8 @@ export class QuickNoteModule implements Module {
   #moduleSuspended = false;
   #lastShownAt = 0;
   #focusedDisplayId: number | undefined;
-  #showSequence = 0;
+  readonly #foreground: QuickPanelForeground;
+  #focusRequest?: AbortController;
   #contentHeight = QUICK_PANEL_DEFAULT_HEIGHT;
   #closeTimer: NodeJS.Timeout | undefined;
   #autoClosePending = false;
@@ -210,6 +211,7 @@ export class QuickNoteModule implements Module {
     this.#options = options;
     this.#fetch = options.fetcher ?? ((...args) => fetch(...args));
     this.#platform = options.platform ?? process.platform;
+    this.#foreground = new QuickPanelForeground(this.#platform);
     this.#now = options.now ?? (() => Date.now());
   }
 
@@ -264,6 +266,7 @@ export class QuickNoteModule implements Module {
     handle(QUICK_NOTE_IPC.setPlacement, (choice: unknown) => {
       const win = this.#liveWindow();
       if (!win) return;
+      this.#cancelFocusRequest();
       if (choice === "cursor" || choice === "focused") {
         ctx.config.update({ quickPanelPlacement: { mode: choice } });
       } else {
@@ -284,7 +287,7 @@ export class QuickNoteModule implements Module {
           },
         });
       }
-      this.#showSequence++;
+      this.#syncForegroundProbe();
       this.#reposition(win);
     });
     const refreshPlacement = () => {
@@ -404,10 +407,13 @@ export class QuickNoteModule implements Module {
       ctx.bus.on("server.changed", onServerChange),
       ctx.bus.on("server.moved", onServerChange),
     );
+    this.#syncForegroundProbe();
   }
 
   async stop(): Promise<void> {
     this.#stopping = true;
+    this.#cancelFocusRequest();
+    this.#foreground.dispose();
     this.#invalidateAnotherMeCache();
     this.#stopAskPolling();
     for (const off of this.#unsubscribe.splice(0)) off();
@@ -418,6 +424,7 @@ export class QuickNoteModule implements Module {
   setModuleSuspended(suspended: boolean): void {
     if (this.#moduleSuspended === suspended) return;
     this.#moduleSuspended = suspended;
+    this.#syncForegroundProbe();
     if (suspended) {
       this.#invalidateAnotherMeCache();
       this.#stopAskPolling();
@@ -442,25 +449,44 @@ export class QuickNoteModule implements Module {
 
   show(mode: QuickPanelMode = "note"): void {
     if (!this.#ctx || this.#stopping || this.#moduleSuspended) return;
-    const sequence = ++this.#showSequence;
+    this.#cancelFocusRequest();
     const panelFocused = this.#snapshotFocus(this.#liveWindow());
     if (
       !panelFocused &&
+      this.#focusedDisplayId === undefined &&
       this.#ctx.config.get().quickPanelPlacement?.mode === "focused"
     ) {
-      void this.#showOnFocusedDisplay(mode, sequence);
+      void this.#showOnFocusedDisplay(mode);
       return;
     }
     this.#showWindow(mode);
   }
 
-  async #showOnFocusedDisplay(
-    mode: QuickPanelMode,
-    sequence: number,
-  ): Promise<void> {
+  #syncForegroundProbe(): void {
+    if (
+      !this.#moduleSuspended &&
+      !this.#stopping &&
+      this.#ctx?.config.get().quickPanelPlacement?.mode === "focused"
+    ) {
+      this.#foreground.prewarm();
+    } else {
+      this.#foreground.dispose();
+    }
+  }
+
+  #cancelFocusRequest(): void {
+    this.#focusRequest?.abort();
+    this.#focusRequest = undefined;
+  }
+
+  async #showOnFocusedDisplay(mode: QuickPanelMode): Promise<void> {
+    const request = new AbortController();
+    this.#focusRequest = request;
     try {
-      const bounds = await foregroundWindowBounds(this.#platform);
-      if (sequence !== this.#showSequence) return;
+      const bounds = await this.#foreground.foregroundWindowBounds(
+        request.signal,
+      );
+      if (request.signal.aborted) return;
       if (bounds) {
         const dip =
           this.#platform === "win32"
@@ -469,9 +495,11 @@ export class QuickNoteModule implements Module {
         this.#focusedDisplayId = screen.getDisplayMatching(dip).id;
       }
     } catch {
-      // Keep the Electron snapshot when the native probe or conversion fails.
+      // Use cursor placement if the OS probe or pixel conversion fails.
     }
-    if (sequence === this.#showSequence) this.#showWindow(mode);
+    if (request.signal.aborted) return;
+    this.#focusRequest = undefined;
+    this.#showWindow(mode);
   }
 
   #showWindow(mode: QuickPanelMode): void {
@@ -547,9 +575,12 @@ export class QuickNoteModule implements Module {
     window.on("blur", () => {
       this.#handleBlur(window);
     });
+    window.on("hide", () => {
+      if (this.#window === window) this.#cancelFocusRequest();
+    });
     window.on("closed", () => {
       if (this.#window !== window) return;
-      this.#showSequence++;
+      this.#cancelFocusRequest();
       this.#window = undefined;
       this.#stopAskPolling();
       this.#resetAutoClose();
@@ -628,6 +659,7 @@ export class QuickNoteModule implements Module {
     this.#stopAskPolling();
     this.#resetAutoClose();
     if (win.isDestroyed()) return;
+    this.#cancelFocusRequest();
     if (typeof win.hide === "function") {
       win.hide();
     } else {
@@ -655,13 +687,13 @@ export class QuickNoteModule implements Module {
   }
 
   #closeWindow(): void {
-    this.#showSequence++;
+    this.#cancelFocusRequest();
     const win = this.#liveWindow();
     if (win) win.close();
   }
 
   #destroyWindow(): void {
-    this.#showSequence++;
+    this.#cancelFocusRequest();
     const win = this.#window;
     this.#window = undefined;
     if (win && !win.isDestroyed()) win.destroy();

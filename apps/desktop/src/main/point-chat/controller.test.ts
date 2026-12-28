@@ -709,6 +709,9 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
       relaunch: vi.fn(),
     };
 
+    const getFileIcon = vi.fn(async (_path: string) =>
+      makeFakeImage({ width: 32, height: 32 }, 64),
+    );
     const controller = new PointChatController({
       overlayPreload: "/tmp/point-chat-overlay.cjs",
       cardPreload: "/tmp/point-chat-card.cjs",
@@ -724,9 +727,7 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
         getAllDisplays: () => mockState.getDisplays(),
         getSources,
       },
-      iconCache: new AppIconCache({
-        getFileIcon: async () => makeFakeImage({ width: 32, height: 32 }, 64),
-      }),
+      iconCache: new AppIconCache({ getFileIcon }),
     });
 
     const shortcuts = new GlobalShortcutModule();
@@ -761,6 +762,8 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
       service,
       nativeBridge,
       getSources,
+      getFileIcon,
+      mockIsolatedPng,
       quickNoteHide,
       mainWindowShow,
       mainWindowNavigate,
@@ -888,6 +891,72 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     expect(h.after.bytes.every((b) => b === 0)).toBe(true);
     await h.host.stop("quit");
   });
+
+  it("refreshes a changed app icon, keeps it when unavailable and restores the original on discard", async () => {
+    const h = await startRegion();
+    const original = h.state().capture?.appIconDataUrl;
+    const snapshot = await h.nativeBridge.listVisibleWindows();
+    const appPath = "/Applications/Editor.app";
+    Object.assign(snapshot.windows[0]!, { appName: "Editor", appPath });
+    h.nativeBridge.listVisibleWindows.mockResolvedValueOnce(snapshot);
+    const image = makeFakeImage({ width: 32, height: 32 }, 96);
+    h.getFileIcon.mockResolvedValueOnce(image);
+    await h.recapture();
+    const updated = h.state().capture?.appIconDataUrl;
+    expect(h.getFileIcon).toHaveBeenLastCalledWith(appPath, { size: "normal" });
+    expect(updated).toBe(
+      "data:image/png;base64," + image.toPNG().toString("base64"),
+    );
+    expect(updated).not.toEqual(original);
+    h.nativeBridge.listVisibleWindows.mockResolvedValueOnce(snapshot);
+    await h.recapture();
+    expect(h.getFileIcon).toHaveBeenCalledTimes(2);
+    expect(h.state().capture?.appIconDataUrl).toBe(updated);
+    Object.assign(snapshot.windows[0]!, {
+      appPath: "/Applications/Unavailable.app",
+    });
+    h.nativeBridge.listVisibleWindows.mockResolvedValueOnce(snapshot);
+    h.getFileIcon.mockRejectedValueOnce(new Error("unavailable"));
+    await h.recapture();
+    expect(h.state().capture?.appIconDataUrl).toBe(updated);
+    await h.invoke(POINT_CHAT_IPC.cardDiscardRecapture);
+    expect(h.state().capture?.appIconDataUrl).toBe(original);
+    await h.host.stop("quit");
+  });
+
+  it.each(["block_all", "no_screenshot"] as const)(
+    "wipes the first on-demand shot if returned identities trigger %s",
+    async (exclusionPolicy) => {
+      const h = await selectRegion(false);
+      const shot = h.mockIsolatedPng();
+      expect(shot.bytes.some((value) => value !== 0)).toBe(true);
+      const helper = vi
+        .spyOn(
+          await import("./controller-helpers.js"),
+          "captureScreenshotOnDemandForCard",
+        )
+        .mockResolvedValueOnce({
+          kind: "captured",
+          shot,
+          capturedIdentities: [
+            { appName: "Private", isSecure: false, exclusionPolicy },
+          ],
+        });
+      try {
+        await h.invoke(POINT_CHAT_IPC.cardToggleOption, {
+          includeScreenshot: true,
+        });
+        expect(helper).toHaveBeenCalledOnce();
+        expect(h.state().capture?.privacyExclusionPolicy).toBe(exclusionPolicy);
+        expect(h.state().capture?.screenshotDataUrl).toBeUndefined();
+        expect(h.state().regionPreview).toBeNull();
+        expect(shot.bytes.every((value) => value === 0)).toBe(true);
+      } finally {
+        helper.mockRestore();
+        await h.host.stop("quit");
+      }
+    },
+  );
 
   it("retries a denied first on-demand region screenshot after permission returns", async () => {
     const h = await selectRegion(false);
