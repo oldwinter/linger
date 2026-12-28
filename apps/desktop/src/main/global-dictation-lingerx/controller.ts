@@ -22,6 +22,7 @@ import {
   type GlobalDictationStopReason,
   type GlobalDictationTranscriptionDestination,
 } from "../../shared/global-dictation-api.js";
+import type { LanguageModule } from "../language.js";
 import type { Module, ModuleContext } from "../modules.js";
 import type { DesktopPermissionHost } from "../system-permissions.js";
 import {
@@ -230,6 +231,16 @@ export class GlobalDictationController implements Module {
     this.#unsubscribe.push(
       ctx.bus.on("meeting-recording.changed", (active) => {
         this.setMeetingRecordingActive(active);
+      }),
+    );
+
+    const languageModule = this.#optionalLanguageModule(ctx);
+    if (languageModule) {
+      this.#capsuleView?.setLanguage?.(languageModule.current());
+    }
+    this.#unsubscribe.push(
+      ctx.bus.on("language.changed", (language) => {
+        this.#capsuleView?.setLanguage?.(language);
       }),
     );
 
@@ -652,6 +663,15 @@ export class GlobalDictationController implements Module {
     };
   }
 
+  #optionalLanguageModule(ctx: ModuleContext): LanguageModule | undefined {
+    try {
+      return ctx.get<LanguageModule>("Language");
+    } catch {
+      // Language module may be absent in isolated controller tests.
+      return undefined;
+    }
+  }
+
   #syncGlobalShortcutModule(): void {
     if (!this.#ctx) return;
     try {
@@ -821,8 +841,11 @@ export class GlobalDictationController implements Module {
             }
             void this.#handlePartialAudio(session, wavChunk);
           },
-          onError: () => {
+          onError: (error) => {
             if (this.#activeSession !== session) return;
+            this.#ctx?.log.warn("global_dictation.audio_capture_error", {
+              error: error.message,
+            });
             this.#abortActiveSession("error");
             this.#previewText = "";
             this.#state = "blocked";
@@ -840,7 +863,12 @@ export class GlobalDictationController implements Module {
           return;
         }
         session.capture = startedCapture;
-      } catch {
+      } catch (error) {
+        if (!abortController.signal.aborted) {
+          this.#ctx?.log.warn("global_dictation.audio_capture_start_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
         startFailed = true;
       }
     })();

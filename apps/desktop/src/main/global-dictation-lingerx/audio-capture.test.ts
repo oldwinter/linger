@@ -7,11 +7,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AudioCaptureAbortedError,
   createDefaultAudioCapture,
+  formatWindowsDshowAudioInput,
+  parseWindowsDefaultAudioEndpointOutput,
+  parseWindowsDshowAudioDevices,
+  sanitizeCaptureStderr,
+  selectWindowsDshowAudioDevices,
 } from "./audio-capture.js";
 
 interface FakeChildHandle {
   readonly child: ChildProcess;
   readonly stdout: PassThrough;
+  readonly stderr: PassThrough;
   readonly signals: NodeJS.Signals[];
   emitExit: (code?: number | null, signal?: NodeJS.Signals | null) => void;
 }
@@ -19,9 +25,11 @@ interface FakeChildHandle {
 function createFakeChild(options?: {
   readonly pid?: number;
   readonly ignoreSigterm?: boolean;
+  readonly emitSpawn?: boolean;
 }): FakeChildHandle {
   const emitter = new EventEmitter();
   const stdout = new PassThrough();
+  const stderr = new PassThrough();
   const signals: NodeJS.Signals[] = [];
   let exitCode: number | null = null;
   let signalCode: NodeJS.Signals | null = null;
@@ -35,39 +43,73 @@ function createFakeChild(options?: {
     exitCode = code;
     signalCode = signal;
     stdout.end();
+    stderr.end();
     emitter.emit("exit", code, signal);
     emitter.emit("close", code, signal);
   };
 
-  const child = Object.assign(emitter, {
-    pid: options?.pid ?? 4242,
-    stdout,
-    get exitCode() {
-      return exitCode;
-    },
-    get signalCode() {
-      return signalCode;
-    },
-    get killed() {
-      return killed;
-    },
-    kill: vi.fn((sig?: NodeJS.Signals | number) => {
-      const resolved: NodeJS.Signals =
-        typeof sig === "string" ? sig : "SIGTERM";
-      signals.push(resolved);
-      killed = true;
-      if (resolved === "SIGKILL" || !options?.ignoreSigterm) {
-        queueMicrotask(() => emitExit(null, resolved));
-      }
-      return true;
+  const child = Object.defineProperties(
+    emitter,
+    Object.getOwnPropertyDescriptors({
+      pid: options?.pid ?? 4242,
+      stdout,
+      stderr,
+      get exitCode() {
+        return exitCode;
+      },
+      get signalCode() {
+        return signalCode;
+      },
+      get killed() {
+        return killed;
+      },
+      kill: vi.fn((sig?: NodeJS.Signals | number) => {
+        const resolved: NodeJS.Signals =
+          typeof sig === "string" ? sig : "SIGTERM";
+        signals.push(resolved);
+        killed = true;
+        if (resolved === "SIGKILL" || !options?.ignoreSigterm) {
+          queueMicrotask(() => emitExit(null, resolved));
+        }
+        return true;
+      }),
     }),
-  }) as unknown as ChildProcess;
+  ) as unknown as ChildProcess;
 
-  queueMicrotask(() => {
-    emitter.emit("spawn");
+  if (options?.emitSpawn !== false) {
+    queueMicrotask(() => {
+      emitter.emit("spawn");
+    });
+  }
+
+  return { child, stdout, stderr, signals, emitExit };
+}
+
+function createFakeProbeChild(options: {
+  readonly pid?: number;
+  readonly stdoutText?: string;
+  readonly stderrText?: string;
+  readonly exitCode?: number;
+  readonly enoent?: boolean;
+}): FakeChildHandle {
+  const handle = createFakeChild({
+    pid: options.pid ?? 4500,
+    emitSpawn: false,
   });
-
-  return { child, stdout, signals, emitExit };
+  queueMicrotask(() => {
+    if (options.enoent) {
+      handle.child.emit(
+        "error",
+        Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }),
+      );
+      return;
+    }
+    handle.child.emit("spawn");
+    if (options.stdoutText) handle.stdout.write(options.stdoutText);
+    if (options.stderrText) handle.stderr.write(options.stderrText);
+    handle.emitExit(options.exitCode ?? 0, null);
+  });
+  return handle;
 }
 
 afterEach(() => {
@@ -182,21 +224,47 @@ describe("P1-3: Audio capture SIGTERM -> SIGKILL escalation & exit waiting", () 
     expect(stopSignals).toEqual(["SIGTERM", "SIGKILL"]);
 
     // AbortSignal path (used by Esc cancel, meeting preemption, and dispose) on Windows.
-    const fakeWin = createFakeChild({ pid: 9004, ignoreSigterm: true });
+    const fakeWin = createFakeChild({
+      pid: 9004,
+      ignoreSigterm: true,
+      emitSpawn: false,
+    });
     const abortController = new AbortController();
+    const capturedWinArgs: string[][] = [];
     const captureWin = createDefaultAudioCapture({
       platform: "win32",
       sigkillGraceMs: 120,
       exitWaitTimeoutMs: 500,
-      spawnImpl: (_file, _args, opts) => {
+      spawnImpl: (file, args, opts) => {
         expect(opts.detached).toBe(false);
+        expect(opts.shell).toBe(false);
         expect(opts.windowsHide).toBe(true);
+        expect(opts.stdio).toEqual(["ignore", "pipe", "pipe"]);
+        if (file === "ffmpeg" && args.includes("-list_devices")) {
+          return createFakeProbeChild({
+            pid: 9005,
+            exitCode: 1,
+            stderrText:
+              '[dshow @ 000001] "Microphone (Realtek(R) Audio)" (audio)\r\n' +
+              '[dshow @ 000001]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{11111111-2222-3333-4444-555555555555}"\r\n',
+          }).child;
+        }
+        if (file === "powershell.exe") {
+          return createFakeProbeChild({ pid: 9006, stdoutText: "{}" }).child;
+        }
+        capturedWinArgs.push([...args]);
+        queueMicrotask(() => fakeWin.child.emit("spawn"));
         return fakeWin.child;
       },
     });
     const winSession = await captureWin.start({
       signal: abortController.signal,
     });
+    expect(capturedWinArgs).toHaveLength(1);
+    expect(capturedWinArgs[0]).not.toContain("audio=default");
+    expect(capturedWinArgs[0]).toContain(
+      "audio=@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{11111111-2222-3333-4444-555555555555}",
+    );
     abortController.abort();
     expect(fakeWin.signals).toEqual(["SIGTERM"]);
 
@@ -689,5 +757,426 @@ describe("P1-3: Audio capture SIGTERM -> SIGKILL escalation & exit waiting", () 
     } finally {
       fromSpy.mockRestore();
     }
+  });
+});
+
+describe("Win11 DirectShow audio capture resolution and bounded stderr (#2908)", () => {
+  it("parses modern ffmpeg DirectShow audio devices with Alternative names, colons, quotes, and non-ASCII names while skipping video/none devices", () => {
+    const nonAsciiMic = "\u9ea6\u514b\u98ce (Realtek(R) Audio)";
+    const modernOutput = [
+      '[dshow @ 000001e345678900] "Integrated Webcam" (video)',
+      '[dshow @ 000001e345678900]   Alternative name "@device_pnp_\\\\?\\usb#vid_1234"',
+      `[dshow @ 000001e345678900] "${nonAsciiMic}" (audio)`,
+      '[dshow @ 000001e345678900]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{11111111-2222-3333-4444-555555555555}"',
+      '[dshow @ 000001e345678900] "Line In: Studio "Pro"" (audio)',
+      '[dshow @ 000001e345678900]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"',
+      '[dshow @ 000001e345678900] "Disabled Virtual Mic" (none)',
+      '[dshow @ 000001e345678900]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{FFFFFFFF-0000-0000-0000-000000000000}"',
+      "[in#0 @ 000001e345678900] Error opening input: Immediate exit requested",
+    ].join("\r\n");
+
+    const parsed = parseWindowsDshowAudioDevices(modernOutput);
+    expect(parsed).toEqual([
+      {
+        name: nonAsciiMic,
+        alternativeName:
+          "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{11111111-2222-3333-4444-555555555555}",
+      },
+      {
+        name: 'Line In: Studio "Pro"',
+        alternativeName:
+          "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}",
+      },
+    ]);
+    expect(formatWindowsDshowAudioInput(parsed[0]!)).toBe(
+      "audio=@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{11111111-2222-3333-4444-555555555555}",
+    );
+  });
+
+  it("parses legacy ffmpeg DirectShow audio devices section with and without Alternative names", () => {
+    const legacyOutput = [
+      "[dshow @ 00000234] DirectShow video devices (some may be both video and audio devices)",
+      '[dshow @ 00000234]  "Integrated Camera"',
+      '[dshow @ 00000234]     Alternative name "@device_pnp_video_only"',
+      "[dshow @ 00000234] DirectShow audio devices",
+      '[dshow @ 00000234]  "Headset Microphone (2- Plantronics)"',
+      '[dshow @ 00000234]     Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{99999999-8888-7777-6666-555555555555}"',
+      '[dshow @ 00000234]  "Microphone Array (Intel SST)"',
+      "dummy: Immediate exit requested",
+    ].join("\n");
+
+    const parsed = parseWindowsDshowAudioDevices(legacyOutput);
+    expect(parsed).toEqual([
+      {
+        name: "Headset Microphone (2- Plantronics)",
+        alternativeName:
+          "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{99999999-8888-7777-6666-555555555555}",
+      },
+      {
+        name: "Microphone Array (Intel SST)",
+      },
+    ]);
+    expect(formatWindowsDshowAudioInput(parsed[1]!)).toBe(
+      "audio=Microphone Array (Intel SST)",
+    );
+  });
+
+  it("orders Windows DirectShow devices by communications default, console default, WinMM prefix match, then enumeration fallback", () => {
+    const builtIn = {
+      name: "Microphone Array (Intel Smart Sound Technology)",
+      alternativeName:
+        "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{11111111-1111-1111-1111-111111111111}",
+    };
+    const deskMic = {
+      name: "USB Condenser Studio Microphone Pro",
+      alternativeName:
+        "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{22222222-2222-2222-2222-222222222222}",
+    };
+    const headset = {
+      name: "Headset Microphone (Jabra Evolve2)",
+      alternativeName:
+        "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{33333333-3333-3333-3333-333333333333}",
+    };
+    const list = [builtIn, deskMic, headset];
+
+    // Communications default GUID takes priority over console default GUID.
+    expect(
+      selectWindowsDshowAudioDevices(list, {
+        communicationsEndpointId:
+          "{0.0.1.00000000}.{33333333-3333-3333-3333-333333333333}",
+        consoleEndpointId:
+          "{0.0.1.00000000}.{22222222-2222-2222-2222-222222222222}",
+      }),
+    ).toEqual([headset, deskMic, builtIn]);
+
+    // Console default GUID works when communications default is unset.
+    expect(
+      selectWindowsDshowAudioDevices(list, {
+        consoleEndpointId:
+          "{0.0.1.00000000}.{22222222-2222-2222-2222-222222222222}",
+      }),
+    ).toEqual([deskMic, builtIn, headset]);
+
+    // 31-character WinMM waveInGetDevCapsW truncation still selects the matching device.
+    expect(
+      selectWindowsDshowAudioDevices(list, {
+        defaultDeviceName: "USB Condenser Studio Microphone",
+      }),
+    ).toEqual([deskMic, builtIn, headset]);
+
+    // Missing/null hint preserves enumerated fallback order.
+    expect(selectWindowsDshowAudioDevices(list, null)).toEqual(list);
+
+    // Malformed PowerShell output degrades safely to null.
+    expect(parseWindowsDefaultAudioEndpointOutput("not-json")).toBeNull();
+    expect(parseWindowsDefaultAudioEndpointOutput("{}")).toBeNull();
+  });
+
+  it("uses the resolved Windows default communications microphone when multiple DirectShow devices exist and falls back cleanly when PowerShell fails", async () => {
+    const multiDshowOutput = [
+      '[dshow @ 000001] "Built-in Mic" (audio)',
+      '[dshow @ 000001]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{aaaa1111-1111-1111-1111-111111111111}"',
+      '[dshow @ 000001] "USB Headset Mic" (audio)',
+      '[dshow @ 000001]   Alternative name "@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{bbbb2222-2222-2222-2222-222222222222}"',
+    ].join("\r\n");
+
+    const spawnCalls: Array<{ file: string; args: readonly string[] }> = [];
+    const activeChild = createFakeChild({ pid: 9301, emitSpawn: false });
+    const capture = createDefaultAudioCapture({
+      platform: "win32",
+      spawnImpl: (file, args, opts) => {
+        expect(opts.shell).toBe(false);
+        expect(opts.windowsHide).toBe(true);
+        expect(opts.stdio).toEqual(["ignore", "pipe", "pipe"]);
+        spawnCalls.push({ file, args: [...args] });
+        if (file === "ffmpeg" && args.includes("-list_devices")) {
+          return createFakeProbeChild({
+            pid: 9302,
+            exitCode: 1,
+            stderrText: multiDshowOutput,
+          }).child;
+        }
+        if (file === "powershell.exe") {
+          return createFakeProbeChild({
+            pid: 9303,
+            exitCode: 0,
+            stdoutText: JSON.stringify({
+              communicationsEndpointId:
+                "{0.0.1.00000000}.{BBBB2222-2222-2222-2222-222222222222}",
+              consoleEndpointId:
+                "{0.0.1.00000000}.{AAAA1111-1111-1111-1111-111111111111}",
+            }),
+          }).child;
+        }
+        queueMicrotask(() => activeChild.child.emit("spawn"));
+        return activeChild.child;
+      },
+    });
+
+    const session = await capture.start({
+      signal: new AbortController().signal,
+    });
+    const captureCall = spawnCalls.find(
+      (call) => call.file === "ffmpeg" && !call.args.includes("-list_devices"),
+    );
+    expect(captureCall?.args).toContain(
+      "audio=@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{bbbb2222-2222-2222-2222-222222222222}",
+    );
+    await session.cancel();
+
+    // When PowerShell is unavailable (ENOENT), falls back cleanly to the first enumerated DirectShow device.
+    const fallbackArgs: string[][] = [];
+    const fallbackChild = createFakeChild({ pid: 9304, emitSpawn: false });
+    const fallbackCapture = createDefaultAudioCapture({
+      platform: "win32",
+      spawnImpl: (file, args) => {
+        if (file === "ffmpeg" && args.includes("-list_devices")) {
+          return createFakeProbeChild({
+            pid: 9305,
+            exitCode: 1,
+            stderrText: multiDshowOutput,
+          }).child;
+        }
+        if (file === "powershell.exe") {
+          return createFakeProbeChild({ pid: 9306, enoent: true }).child;
+        }
+        fallbackArgs.push([...args]);
+        queueMicrotask(() => fallbackChild.child.emit("spawn"));
+        return fallbackChild.child;
+      },
+    });
+    const fallbackSession = await fallbackCapture.start({
+      signal: new AbortController().signal,
+    });
+    expect(fallbackArgs[0]).toContain(
+      "audio=@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{aaaa1111-1111-1111-1111-111111111111}",
+    );
+    await fallbackSession.cancel();
+  });
+
+  it("surfaces a clear actionable error when no Windows audio capture device exists and reports unavailable when ffmpeg is missing", async () => {
+    const noAudioCapture = createDefaultAudioCapture({
+      platform: "win32",
+      spawnImpl: (file, args) => {
+        if (file === "ffmpeg" && args.includes("-list_devices")) {
+          return createFakeProbeChild({
+            pid: 9310,
+            exitCode: 1,
+            stderrText:
+              '[dshow @ 000001] "Integrated Webcam" (video)\r\n' +
+              "[dshow @ 000001] Could not enumerate audio only devices (or none found).\r\n",
+          }).child;
+        }
+        return createFakeProbeChild({ pid: 9311, stdoutText: "{}" }).child;
+      },
+    });
+
+    await expect(
+      noAudioCapture.start({ signal: new AbortController().signal }),
+    ).rejects.toThrow(
+      /No Windows microphone \(DirectShow audio capture device\) was found/i,
+    );
+
+    const missingFfmpeg = createDefaultAudioCapture({
+      platform: "win32",
+      spawnImpl: (file) => {
+        if (file === "ffmpeg") {
+          return createFakeProbeChild({ pid: 9312, enoent: true }).child;
+        }
+        return createFakeProbeChild({ pid: 9313, stdoutText: "{}" }).child;
+      },
+    });
+
+    await expect(
+      missingFfmpeg.start({ signal: new AbortController().signal }),
+    ).rejects.toThrow(/No local microphone capture utility is available/i);
+  });
+
+  it("captures bounded stderr and includes sanitized tail diagnostics on unexpected exit without OOM", async () => {
+    const fake = createFakeChild({ pid: 9320 });
+    const onError = vi.fn();
+    const capture = createDefaultAudioCapture({
+      platform: "darwin",
+      maxStderrBytes: 128,
+      spawnImpl: (_file, _args, opts) => {
+        expect(opts.stdio).toEqual(["ignore", "pipe", "pipe"]);
+        return fake.child;
+      },
+      killProcessGroup: (_pid, signal) => {
+        fake.emitExit(null, signal);
+      },
+    });
+
+    await capture.start({
+      signal: new AbortController().signal,
+      onError,
+    });
+
+    // Write far more than the 128-byte cap with ANSI escapes and control characters,
+    // followed by the fatal error message at the tail.
+    fake.stderr.write("warning-noise ".repeat(50));
+    fake.stderr.write(
+      "\u001b[31m[dshow @ 0x1] Could not find audio only device\u0007\r\n",
+    );
+    fake.emitExit(-5, null);
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    const err = onError.mock.calls[0]?.[0] as Error;
+    expect(err).toBeInstanceOf(Error);
+    expect(err.message).toContain("code: -5");
+    expect(err.message).toContain("... ");
+    expect(err.message).toContain(
+      "[dshow @ 0x1] Could not find audio only device",
+    );
+    expect(err.message).not.toContain("\u001b");
+    expect(err.message).not.toContain("\u0007");
+    expect(err.message.length).toBeLessThan(260);
+    expect(sanitizeCaptureStderr("  line1\r\n\tline2  ")).toBe("line1 line2");
+
+    // Premature exit right on spawn also surfaces captured stderr diagnostics.
+    const premature = createFakeChild({ pid: 9321, emitSpawn: false });
+    const prematureCapture = createDefaultAudioCapture({
+      platform: "darwin",
+      spawnImpl: () => {
+        queueMicrotask(() => {
+          premature.stderr.write("[avfoundation] Audio device unavailable\n");
+          premature.emitExit(1, null);
+          premature.child.emit("spawn");
+        });
+        return premature.child;
+      },
+    });
+    await expect(
+      prematureCapture.start({ signal: new AbortController().signal }),
+    ).rejects.toThrow(/Audio device unavailable/);
+  });
+
+  it("terminates hung Windows device probes via SIGTERM -> SIGKILL on AbortSignal and timeout without leaking processes", async () => {
+    vi.useFakeTimers();
+    const hungDshow = createFakeChild({
+      pid: 9330,
+      ignoreSigterm: true,
+      emitSpawn: true,
+    });
+    const hungPowerShell = createFakeChild({
+      pid: 9331,
+      ignoreSigterm: true,
+      emitSpawn: true,
+    });
+
+    const abortController = new AbortController();
+    const capture = createDefaultAudioCapture({
+      platform: "win32",
+      sigkillGraceMs: 100,
+      exitWaitTimeoutMs: 400,
+      windowsProbeTimeoutMs: 5_000,
+      spawnImpl: (file) =>
+        file === "ffmpeg" ? hungDshow.child : hungPowerShell.child,
+    });
+
+    let settled = false;
+    const startPromise = capture
+      .start({ signal: abortController.signal })
+      .catch((error: unknown) => {
+        settled = true;
+        return error;
+      });
+
+    await Promise.resolve();
+    abortController.abort();
+    await Promise.resolve();
+
+    // Both probes receive SIGTERM immediately and start() waits for exit before rejecting.
+    expect(hungDshow.signals).toEqual(["SIGTERM"]);
+    expect(hungPowerShell.signals).toEqual(["SIGTERM"]);
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(100);
+    const err = await startPromise;
+    expect(settled).toBe(true);
+    expect(err).toBeInstanceOf(AudioCaptureAbortedError);
+    expect(hungDshow.signals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(hungPowerShell.signals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Timeout path terminates a hung ffmpeg -list_devices probe cleanly.
+    const timedOutDshow = createFakeChild({
+      pid: 9332,
+      ignoreSigterm: true,
+      emitSpawn: true,
+    });
+    const timedOutPs = createFakeChild({
+      pid: 9333,
+      ignoreSigterm: true,
+      emitSpawn: true,
+    });
+    const timeoutCapture = createDefaultAudioCapture({
+      platform: "win32",
+      sigkillGraceMs: 100,
+      exitWaitTimeoutMs: 400,
+      windowsProbeTimeoutMs: 250,
+      spawnImpl: (file) =>
+        file === "ffmpeg" ? timedOutDshow.child : timedOutPs.child,
+    });
+
+    const timeoutPromise = timeoutCapture
+      .start({ signal: new AbortController().signal })
+      .catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(timedOutDshow.signals).toEqual(["SIGTERM"]);
+    await vi.advanceTimersByTimeAsync(100);
+    const timeoutErr = (await timeoutPromise) as Error;
+    expect(timeoutErr).toBeInstanceOf(Error);
+    expect(timeoutErr.message).toMatch(
+      /Timed out probing Windows audio capture/i,
+    );
+    expect(timedOutDshow.signals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(timedOutPs.signals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("preserves macOS (rec -> ffmpeg avfoundation) and Linux (arecord -> rec) capture paths", async () => {
+    const macCalls: Array<{ file: string; args: readonly string[] }> = [];
+    const macFfmpeg = createFakeChild({ pid: 9340, emitSpawn: false });
+    const macCapture = createDefaultAudioCapture({
+      platform: "darwin",
+      spawnImpl: (file, args) => {
+        macCalls.push({ file, args: [...args] });
+        if (file === "rec") {
+          return createFakeProbeChild({ pid: 9341, enoent: true }).child;
+        }
+        queueMicrotask(() => macFfmpeg.child.emit("spawn"));
+        return macFfmpeg.child;
+      },
+      killProcessGroup: (_pid, signal) => {
+        macFfmpeg.emitExit(null, signal);
+      },
+    });
+    const macSession = await macCapture.start({
+      signal: new AbortController().signal,
+    });
+    expect(macCalls.map((c) => c.file)).toEqual(["rec", "ffmpeg"]);
+    expect(macCalls[1]?.args).toEqual(
+      expect.arrayContaining(["-f", "avfoundation", "-i", ":0"]),
+    );
+    await macSession.cancel();
+
+    const linuxCalls: Array<{ file: string; args: readonly string[] }> = [];
+    const linuxArecord = createFakeChild({ pid: 9342 });
+    const linuxCapture = createDefaultAudioCapture({
+      platform: "linux",
+      spawnImpl: (file, args) => {
+        linuxCalls.push({ file, args: [...args] });
+        return linuxArecord.child;
+      },
+      killProcessGroup: (_pid, signal) => {
+        linuxArecord.emitExit(null, signal);
+      },
+    });
+    const linuxSession = await linuxCapture.start({
+      signal: new AbortController().signal,
+    });
+    expect(linuxCalls.map((c) => c.file)).toEqual(["arecord"]);
+    await linuxSession.cancel();
   });
 });

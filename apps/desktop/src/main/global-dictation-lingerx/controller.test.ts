@@ -125,6 +125,7 @@ function createHarness(opts: HarnessOptions = {}) {
       capsulePayloads.push(payload);
     }),
     setExpanded: vi.fn(),
+    setLanguage: vi.fn(),
     hide: vi.fn(() => {
       capsuleVisible = false;
     }),
@@ -1493,5 +1494,18 @@ describe("GlobalDictationController", () => {
     expect(transcribeSpy.mock.calls.length).toBe(callsAfterCrash);
 
     await host.stop("quit");
+  });
+
+  it("propagates language.changed events to the capsule view", async () => {
+    const h = createHarness();
+    await h.host.start();
+
+    h.bus.emit("language.changed", "zh-CN");
+    expect(h.capsuleView.setLanguage).toHaveBeenCalledWith("zh-CN");
+
+    h.bus.emit("language.changed", "en");
+    expect(h.capsuleView.setLanguage).toHaveBeenCalledWith("en");
+
+    await h.host.stop("quit");
   });
 });

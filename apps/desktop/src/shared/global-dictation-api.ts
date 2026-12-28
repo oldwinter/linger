@@ -179,6 +179,7 @@ export const GLOBAL_DICTATION_IPC = {
 
 export const GLOBAL_DICTATION_CAPSULE_IPC = {
   stateEvent: "global-dictation.capsule.state.event",
+  languageChanged: "global-dictation.capsule.language.changed",
   toggleExpand: "global-dictation.capsule.toggle-expand",
   cancel: "global-dictation.capsule.cancel",
   copyLast: "global-dictation.capsule.copy-last",

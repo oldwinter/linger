@@ -27,6 +27,7 @@ const electronState = vi.hoisted(() => {
     readonly setAlwaysOnTop = vi.fn();
     readonly setVisibleOnAllWorkspaces = vi.fn();
     readonly setMenuBarVisibility = vi.fn();
+    readonly setTitle = vi.fn();
     readonly setBounds = vi.fn();
     readonly loadURL = vi.fn(async () => undefined);
     readonly showInactive = vi.fn(() => {
@@ -107,7 +108,12 @@ vi.mock("electron", () => ({
 }));
 
 vi.mock("../../shell/global-dictation-capsule-lingerx.html", () => ({
-  default: "<html>capsule</html>",
+  default:
+    '<!doctype html><html lang="en"><head><title data-t="pageTitle">LingerX Dictation</title></head><body><script></script></body></html>',
+}));
+
+vi.mock("../../shell/messages.html", () => ({
+  default: "<script>const t = (k) => k;</script>",
 }));
 
 vi.mock("../airgap-guard.js", () => ({
@@ -122,7 +128,10 @@ vi.mock("../headless.js", () => ({
   headlessDisplay: () => false,
 }));
 
+import zhCN from "../../i18n/locales/zh-CN.json" with { type: "json" };
+import { resolvePageMessages } from "../../i18n/page.js";
 import { GLOBAL_DICTATION_CAPSULE_IPC } from "../../shared/global-dictation-api.js";
+import { globalDictationCapsuleMessages } from "../../shell/global-dictation-capsule-lingerx.messages.js";
 import type { Logger } from "../log.js";
 import { ElectronDictationCapsuleView } from "./capsule-host.js";
 import type { GlobalDictationCapsulePayload } from "./capsule-window.js";
@@ -271,5 +280,61 @@ describe("ElectronDictationCapsuleView render-process-gone recovery", () => {
     // Subsequent showInactive() after explicit destroy() stays closed.
     capsule.showInactive(samplePayload());
     expect(electronState.windows).toHaveLength(3);
+  });
+
+  it("serves localized HTML for zh-CN, pushes live language updates, and syncs language switches during initial load", async () => {
+    const capsule = new ElectronDictationCapsuleView({
+      preloadPath: "/app/preload/capsule.cjs",
+      platform: "darwin",
+      initialLanguage: "zh-CN",
+      callbacks: {
+        onToggleExpand: vi.fn(),
+        onCancel: vi.fn(),
+        onCopyLast: vi.fn(),
+      },
+    });
+
+    capsule.showInactive(samplePayload());
+    expect(electronState.windows).toHaveLength(1);
+    const win = electronState.windows[0]!;
+    expect((win.options as { title?: string }).title).toBe(
+      zhCN.globalDictationCapsule.pageTitle,
+    );
+
+    const appHandler = electronState.protocolHandlers.get("app");
+    expect(appHandler).toBeDefined();
+    const response = (await appHandler!(
+      new Request("app://global-dictation/"),
+    )) as Response;
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    expect(html).toContain('<html lang="zh-CN"');
+    expect(html).toContain(
+      zhCN.globalDictationCapsule.statusFallbackMemoryOnly,
+    );
+
+    // Language switch BEFORE did-finish-load is synced immediately on load.
+    capsule.setLanguage("en");
+    expect(win.setTitle).toHaveBeenCalledWith("LingerX Dictation");
+    expect(win.webContents.send).not.toHaveBeenCalled();
+
+    win.webContents.emit("did-finish-load");
+    expect(win.webContents.send).toHaveBeenCalledWith(
+      GLOBAL_DICTATION_CAPSULE_IPC.languageChanged,
+      resolvePageMessages(globalDictationCapsuleMessages, "en"),
+    );
+
+    // Live language switch AFTER did-finish-load updates title and pushes messages immediately.
+    win.webContents.send.mockClear();
+    capsule.setLanguage("zh-CN");
+    expect(win.setTitle).toHaveBeenCalledWith(
+      zhCN.globalDictationCapsule.pageTitle,
+    );
+    expect(win.webContents.send).toHaveBeenCalledWith(
+      GLOBAL_DICTATION_CAPSULE_IPC.languageChanged,
+      resolvePageMessages(globalDictationCapsuleMessages, "zh-CN"),
+    );
+
+    capsule.destroy();
   });
 });

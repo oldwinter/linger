@@ -10,8 +10,16 @@ import {
   type RenderProcessGoneDetails,
 } from "electron";
 
+import {
+  SOURCE_LANGUAGE,
+  translator,
+  type Language,
+} from "../../i18n/language.js";
+import { localizePage, resolvePageMessages } from "../../i18n/page.js";
 import { GLOBAL_DICTATION_CAPSULE_IPC } from "../../shared/global-dictation-api.js";
 import capsuleHtml from "../../shell/global-dictation-capsule-lingerx.html";
+import { globalDictationCapsuleMessages } from "../../shell/global-dictation-capsule-lingerx.messages.js";
+import messagesHtml from "../../shell/messages.html";
 import { attachAirgapSessionGuard } from "../airgap-guard.js";
 import { markTransientOverlayWindow } from "../dock-visibility-lingerx.js";
 import { headlessDisplay } from "../headless.js";
@@ -37,6 +45,7 @@ export interface ElectronDictationCapsuleCallbacks {
 export interface ElectronDictationCapsuleOptions {
   readonly preloadPath: string;
   readonly platform?: VoiceWindowPlatform;
+  readonly initialLanguage?: Language;
   readonly callbacks: ElectronDictationCapsuleCallbacks;
   readonly log?: Logger;
 }
@@ -52,6 +61,8 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
   #visible = false;
   #expanded = false;
   #ready = false;
+  #language: Language;
+  #loadedLanguage: Language;
   #pendingPayload: GlobalDictationCapsulePayload | null = null;
   #protocolRegistered = false;
   #ipcBound = false;
@@ -77,6 +88,8 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
   constructor(options: ElectronDictationCapsuleOptions) {
     this.#preloadPath = options.preloadPath;
     this.#platform = options.platform ?? process.platform;
+    this.#language = options.initialLanguage ?? SOURCE_LANGUAGE;
+    this.#loadedLanguage = this.#language;
     this.#callbacks = options.callbacks;
     this.#log = options.log;
   }
@@ -110,6 +123,21 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
   setExpanded(expanded: boolean): void {
     this.#expanded = expanded;
     this.#reposition();
+  }
+
+  setLanguage(language: Language): void {
+    if (this.#destroyed) return;
+    this.#language = language;
+    if (!this.#window || this.#window.isDestroyed()) return;
+    this.#window.setTitle(
+      translator(language)(globalDictationCapsuleMessages.pageTitle),
+    );
+    if (!this.#ready) return;
+    this.#loadedLanguage = language;
+    this.#window.webContents.send(
+      GLOBAL_DICTATION_CAPSULE_IPC.languageChanged,
+      resolvePageMessages(globalDictationCapsuleMessages, language),
+    );
   }
 
   hide(): void {
@@ -188,13 +216,21 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
         if (parsed.hostname !== "global-dictation") {
           return new Response("Not found", { status: 404 });
         }
-        return new Response(capsuleHtml, {
+        const language = this.#language;
+        this.#loadedLanguage = language;
+        const localizedHtml = localizePage(
+          capsuleHtml,
+          messagesHtml,
+          globalDictationCapsuleMessages,
+          language,
+        );
+        return new Response(localizedHtml, {
           status: 200,
           headers: {
             "content-type": "text/html; charset=utf-8",
             "cache-control": "no-store",
             "content-security-policy":
-              "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
+              "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
           },
         });
       } catch {
@@ -218,6 +254,8 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
       this.#preloadPath,
       GLOBAL_DICTATION_CAPSULE_PARTITION,
       workArea,
+      undefined,
+      translator(this.#language)(globalDictationCapsuleMessages.pageTitle),
     );
     const win = new BrowserWindow(opts);
     markTransientOverlayWindow(win);
@@ -244,6 +282,16 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
         return;
       }
       this.#ready = true;
+      if (this.#language !== this.#loadedLanguage) {
+        this.#loadedLanguage = this.#language;
+        win.setTitle(
+          translator(this.#language)(globalDictationCapsuleMessages.pageTitle),
+        );
+        wc.send(
+          GLOBAL_DICTATION_CAPSULE_IPC.languageChanged,
+          resolvePageMessages(globalDictationCapsuleMessages, this.#language),
+        );
+      }
       if (this.#pendingPayload) {
         wc.send(GLOBAL_DICTATION_CAPSULE_IPC.stateEvent, this.#pendingPayload);
       }
