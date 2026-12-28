@@ -115,7 +115,9 @@ type windowsSealCandidate struct {
 }
 
 func applyPlatform(_ *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, error) {
-	// Opportunistically drain any pending restores left by earlier transient errors.
+	// Recover any stale ACL leases from an earlier crashed process once per
+	// journal directory, and drain any pending restores left by transient errors.
+	ensureWindowsACLJournalRecovered()
 	_ = RetryPendingUnlocks()
 
 	seen := make(map[windowsSealKey]struct{}, len(policy.ReadOnlyPaths))

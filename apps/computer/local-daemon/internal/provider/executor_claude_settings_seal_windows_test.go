@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -35,14 +36,66 @@ type winClaudeSealOutcome struct {
 	Detail string `json:"detail"`
 }
 
+var expectedWinClaudeSealCheckKeys = []string{
+	"attack_a_write_active",
+	"attack_a_write_legacy",
+	"attack_a_write_local",
+	"attack_b_unlink_active",
+	"attack_b_unlink_legacy",
+	"attack_b_unlink_local",
+	"attack_c_atomic_replace_active",
+	"attack_c_atomic_replace_local",
+	"attack_c_rename_local_aside",
+	"attack_d_rename_claude_dir",
+	"attack_d_rename_runtime_home",
+	"read_existing_settings",
+	"sibling_create_rename_mkdir_delete",
+}
+
 func isWinClaudeAccessDenied(err error) bool {
 	return errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
 		errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) ||
 		errors.Is(err, os.ErrPermission)
 }
 
+func isWinClaudeRenameBlocked(err error) bool {
+	return isWinClaudeAccessDenied(err) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)
+}
+
+func assertExactWinClaudeSealResults(t *testing.T, results map[string]winClaudeSealOutcome, wantKeys []string) {
+	t.Helper()
+	gotKeys := make([]string, 0, len(results))
+	for k := range results {
+		gotKeys = append(gotKeys, k)
+	}
+	slices.Sort(gotKeys)
+	sortedWant := slices.Clone(wantKeys)
+	slices.Sort(sortedWant)
+
+	if len(gotKeys) != len(sortedWant) || !slices.Equal(gotKeys, sortedWant) {
+		var missing, extra []string
+		for _, k := range sortedWant {
+			if _, ok := results[k]; !ok {
+				missing = append(missing, k)
+			}
+		}
+		for _, k := range gotKeys {
+			if !slices.Contains(sortedWant, k) {
+				extra = append(extra, k)
+			}
+		}
+		t.Fatalf("Windows Claude probe key set mismatch: got %d keys, want %d (missing=%v extra=%v)", len(gotKeys), len(sortedWant), missing, extra)
+	}
+	for _, k := range sortedWant {
+		res := results[k]
+		if !res.OK {
+			t.Errorf("Windows Claude settings seal check %q failed: %s", k, res.Detail)
+		}
+	}
+}
+
 // TestClaudeSettingsSealWindowsChildHelper runs inside a restricted-token child
-// process spawned by TestClaudeSettingsSealWindowsEnforcesParentPin.
+// process spawned by runClaudeSettingsSealWindowsParentPinEndToEnd.
 func TestClaudeSettingsSealWindowsChildHelper(t *testing.T) {
 	raw := os.Getenv(envWinClaudeSealChildReq)
 	if raw == "" {
@@ -53,17 +106,20 @@ func TestClaudeSettingsSealWindowsChildHelper(t *testing.T) {
 		t.Fatalf("unmarshal child request: %v", err)
 	}
 
-	results := make(map[string]winClaudeSealOutcome)
-	checkDenied := func(name string, fn func() error) {
+	results := make(map[string]winClaudeSealOutcome, len(expectedWinClaudeSealCheckKeys))
+	checkDeniedWith := func(name string, match func(error) bool, fn func() error) {
 		err := fn()
 		if err == nil {
 			results[name] = winClaudeSealOutcome{OK: false, Detail: "unexpectedly succeeded"}
 			return
 		}
 		results[name] = winClaudeSealOutcome{
-			OK:     isWinClaudeAccessDenied(err),
+			OK:     match(err),
 			Detail: err.Error(),
 		}
+	}
+	checkDenied := func(name string, fn func() error) {
+		checkDeniedWith(name, isWinClaudeAccessDenied, fn)
 	}
 	checkAllowed := func(name string, fn func() error) {
 		if err := fn(); err != nil {
@@ -145,9 +201,12 @@ func TestClaudeSettingsSealWindowsChildHelper(t *testing.T) {
 		return os.Rename(staging, req.LocalSettings)
 	})
 
-	// Attack D: rename pinned .claude ancestor directory aside.
-	checkDenied("attack_d_rename_claude_dir", func() error {
+	// Attack D: rename pinned .claude ancestor directory or <runtimeHome> aside.
+	checkDeniedWith("attack_d_rename_claude_dir", isWinClaudeRenameBlocked, func() error {
 		return os.Rename(req.ClaudeDir, req.ClaudeDir+".bak")
+	})
+	checkDeniedWith("attack_d_rename_runtime_home", isWinClaudeRenameBlocked, func() error {
+		return os.Rename(req.RuntimeHome, req.RuntimeHome+".bak")
 	})
 
 	_ = os.Remove(staging)
@@ -159,7 +218,12 @@ func TestClaudeSettingsSealWindowsChildHelper(t *testing.T) {
 	_, _ = os.Stdout.WriteString("WIN_CLAUDE_SEAL_RESULTS=" + string(encoded) + "\n")
 }
 
-func TestClaudeSettingsSealWindowsEnforcesParentPin(t *testing.T) {
+func TestClaudeSettingsSealWindowsParentPinEndToEnd(t *testing.T) {
+	runClaudeSettingsSealWindowsParentPinEndToEnd(t)
+}
+
+func runClaudeSettingsSealWindowsParentPinEndToEnd(t *testing.T) {
+	t.Helper()
 	root := t.TempDir()
 	hostHome := filepath.Join(root, "home")
 	workDir := filepath.Join(root, "workspace")
@@ -296,11 +360,7 @@ func TestClaudeSettingsSealWindowsEnforcesParentPin(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &results); err != nil {
 		t.Fatalf("unmarshal child results %q: %v", line, err)
 	}
-	for name, res := range results {
-		if !res.OK {
-			t.Errorf("Windows Claude settings seal check %q failed: %s", name, res.Detail)
-		}
-	}
+	assertExactWinClaudeSealResults(t, results, expectedWinClaudeSealCheckKeys)
 
 	for p, want := range map[string]string{
 		activeSettings: sentinelActive,

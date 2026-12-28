@@ -184,4 +184,8 @@ func TestWindowsBuildOperationSandboxPolicyAllowsOwnedLaunchAcrossProviders(t *t
 			})
 		}
 	}
+
+	t.Run("ClaudeSettingsParentPinEndToEnd", func(t *testing.T) {
+		runClaudeSettingsSealWindowsParentPinEndToEnd(t)
+	})
 }

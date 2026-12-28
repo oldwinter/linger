@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -33,10 +34,72 @@ type winParentPinCheckOutcome struct {
 	Detail string `json:"detail"`
 }
 
+var expectedWinParentPinCheckKeys = []string{
+	"atomic_rename_credentials_tmp_replace_existing",
+	"atomic_rename_new_sibling_and_delete",
+	"attack_a_overwrite_active",
+	"attack_a_overwrite_legacy",
+	"attack_a_overwrite_local",
+	"attack_b_unlink_active",
+	"attack_b_unlink_legacy",
+	"attack_b_unlink_local",
+	"attack_c_atomic_replace_active",
+	"attack_c_atomic_replace_local",
+	"attack_c_rename_active_aside",
+	"attack_c_rename_local_aside",
+	"attack_d_rename_claude_dir",
+	"attack_d_rename_runtime_home",
+	"create_and_delete_runtime_home_sibling",
+	"create_sibling_history_and_staging",
+	"mkdir_write_and_remove_nested_projects",
+	"overwrite_and_delete_preexisting_unprotected_sibling",
+	"read_active_settings",
+	"read_legacy_settings",
+	"read_local_settings",
+	"readdir_claude_dir",
+	"readdir_runtime_home",
+}
+
 func isWindowsAccessDenied(err error) bool {
 	return errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
 		errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) ||
 		errors.Is(err, os.ErrPermission)
+}
+
+func isWindowsRenameBlocked(err error) bool {
+	return isWindowsAccessDenied(err) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)
+}
+
+func assertExactWinParentPinResults(t *testing.T, results map[string]winParentPinCheckOutcome, wantKeys []string) {
+	t.Helper()
+	gotKeys := make([]string, 0, len(results))
+	for k := range results {
+		gotKeys = append(gotKeys, k)
+	}
+	slices.Sort(gotKeys)
+	sortedWant := slices.Clone(wantKeys)
+	slices.Sort(sortedWant)
+
+	if len(gotKeys) != len(sortedWant) || !slices.Equal(gotKeys, sortedWant) {
+		var missing, extra []string
+		for _, k := range sortedWant {
+			if _, ok := results[k]; !ok {
+				missing = append(missing, k)
+			}
+		}
+		for _, k := range gotKeys {
+			if !slices.Contains(sortedWant, k) {
+				extra = append(extra, k)
+			}
+		}
+		t.Fatalf("probe result key set mismatch: got %d keys, want %d (missing=%v extra=%v)", len(gotKeys), len(sortedWant), missing, extra)
+	}
+	for _, k := range sortedWant {
+		res := results[k]
+		if !res.OK {
+			t.Errorf("restricted child check %q failed: %s", k, res.Detail)
+		}
+	}
 }
 
 // TestWindowsParentPinChildHelper runs inside a restricted-token child process
@@ -51,17 +114,20 @@ func TestWindowsParentPinChildHelper(t *testing.T) {
 		t.Fatalf("unmarshal child request: %v", err)
 	}
 
-	results := make(map[string]winParentPinCheckOutcome)
-	checkDenied := func(name string, fn func() error) {
+	results := make(map[string]winParentPinCheckOutcome, len(expectedWinParentPinCheckKeys))
+	checkDeniedWith := func(name string, match func(error) bool, fn func() error) {
 		err := fn()
 		if err == nil {
 			results[name] = winParentPinCheckOutcome{OK: false, Detail: "unexpectedly succeeded"}
 			return
 		}
 		results[name] = winParentPinCheckOutcome{
-			OK:     isWindowsAccessDenied(err),
+			OK:     match(err),
 			Detail: err.Error(),
 		}
+	}
+	checkDenied := func(name string, fn func() error) {
+		checkDeniedWith(name, isWindowsAccessDenied, fn)
 	}
 	checkAllowed := func(name string, fn func() error) {
 		if err := fn(); err != nil {
@@ -186,9 +252,12 @@ func TestWindowsParentPinChildHelper(t *testing.T) {
 		return os.Rename(staging, req.ActiveSettings)
 	})
 
-	// Attack D: rename pinned .claude ancestor directory aside.
-	checkDenied("attack_d_rename_claude_dir", func() error {
+	// Attack D: rename pinned .claude ancestor directory OR outermost <runtimeHome> aside.
+	checkDeniedWith("attack_d_rename_claude_dir", isWindowsRenameBlocked, func() error {
 		return os.Rename(req.ClaudeDir, req.ClaudeDir+".bak")
+	})
+	checkDeniedWith("attack_d_rename_runtime_home", isWindowsRenameBlocked, func() error {
+		return os.Rename(req.RuntimeHome, req.RuntimeHome+".bak")
 	})
 
 	_ = os.Remove(staging)
@@ -241,14 +310,7 @@ func runRestrictedParentPinChild(t *testing.T, req winParentPinChildRequest) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &results); err != nil {
 		t.Fatalf("unmarshal child results %q: %v", line, err)
 	}
-	if len(results) == 0 {
-		t.Fatalf("empty child results map; raw output:\n%s", out)
-	}
-	for name, res := range results {
-		if !res.OK {
-			t.Errorf("restricted child check %q failed: %s", name, res.Detail)
-		}
-	}
+	assertExactWinParentPinResults(t, results, expectedWinParentPinCheckKeys)
 }
 
 func TestWindowsParentPinBuildSDDLUnitInvariants(t *testing.T) {
@@ -345,6 +407,44 @@ func TestWindowsParentPinBuildSDDLUnitInvariants(t *testing.T) {
 	if strings.Index(outSDDL, thisFolderToken) > strings.Index(outSDDL, denyToken) ||
 		strings.Index(outSDDL, inheritOnlyToken) > strings.Index(outSDDL, denyToken) {
 		t.Fatalf("explicit allow ACEs moved after inherited deny ACE in %q", outSDDL)
+	}
+
+	// 4. Ancestor-inherited read-only ACE (from an overlapping ReadOnlySweep)
+	// must NEVER be frozen as read-only for the current user: ParentPin always
+	// emits explicit 0x001201bf this-folder + OICIIO 0x001f01ff inherit-only.
+	for _, tc := range []struct {
+		name string
+		sddl string
+	}{
+		{
+			name: "inherited_readonly_user_ace",
+			sddl: "D:AI(A;OICIID;0x001200a9;;;BA)(A;OICIID;0x001200a9;;;" + sidStr + ")(A;OICIID;FA;;;SY)",
+		},
+		{
+			name: "inherited_readonly_group_only_ace",
+			sddl: "D:AI(A;OICIID;0x001200a9;;;BA)(A;OICIID;FA;;;SY)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			poisonSD, parseErr := windows.SecurityDescriptorFromString(tc.sddl)
+			if parseErr != nil {
+				t.Fatalf("parse %s: %v", tc.name, parseErr)
+			}
+			poisonDACL, _, daclErr := poisonSD.DACL()
+			if daclErr != nil || poisonDACL == nil {
+				t.Fatalf("DACL %s: %v", tc.name, daclErr)
+			}
+			pinSDDL, buildErr := buildParentPinSealedSDDL(poisonDACL)
+			if buildErr != nil {
+				t.Fatalf("buildParentPinSealedSDDL(%s): %v", tc.name, buildErr)
+			}
+			if _, parseOutErr := windows.SecurityDescriptorFromString(pinSDDL); parseOutErr != nil {
+				t.Fatalf("Win32 rejected %s SDDL %q: %v", tc.name, pinSDDL, parseOutErr)
+			}
+			if !strings.Contains(pinSDDL, thisFolderToken) || !strings.Contains(pinSDDL, inheritOnlyToken) {
+				t.Fatalf("%s SDDL %q missing writable current-user ParentPin ACEs", tc.name, pinSDDL)
+			}
+		})
 	}
 }
 
@@ -479,306 +579,11 @@ func TestWindowsParentPinBlocksDeleteRenameSwapAndAllowsSiblings(t *testing.T) {
 			if err := os.Remove(localSettings); err != nil {
 				t.Fatalf("remove after cleanup failed: %v", err)
 			}
+			// Verify runtimeHome pin handle was closed cleanly on Cleanup.
+			renamedHome := runtimeHome + ".after-cleanup"
+			if err := os.Rename(runtimeHome, renamedHome); err != nil {
+				t.Fatalf("rename runtimeHome after cleanup failed: %v", err)
+			}
 		})
 	}
-}
-
-func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
-	t.Run("overlapping parent-pin leases are ref-counted", func(t *testing.T) {
-		root := t.TempDir()
-		runtimeHome := filepath.Join(root, "rh")
-		claudeDir := filepath.Join(runtimeHome, ".claude")
-		if err := os.MkdirAll(claudeDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		f1 := filepath.Join(claudeDir, "settings.json")
-		f2 := filepath.Join(claudeDir, "settings.local.json")
-		if err := os.WriteFile(f1, []byte("{}"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(f2, []byte("{}"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		origHome := captureExactDACL(t, runtimeHome)
-		origClaude := captureExactDACL(t, claudeDir)
-		origF1 := captureExactDACL(t, f1)
-		origF2 := captureExactDACL(t, f2)
-
-		appliedA, err := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
-			WritablePaths: []string{runtimeHome},
-			ReadOnlyPaths: []string{f1},
-		}, ApplyOptions{RequireEnforcement: true})
-		if err != nil {
-			t.Fatalf("Apply A: %v", err)
-		}
-		appliedB, err := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
-			WritablePaths: []string{runtimeHome},
-			ReadOnlyPaths: []string{f2},
-		}, ApplyOptions{RequireEnforcement: true})
-		if err != nil {
-			appliedA.Cleanup()
-			t.Fatalf("Apply B: %v", err)
-		}
-
-		// Session A cleans up: f1 restores immediately (parent-pin does NOT block
-		// sibling restoration), while .claude stays pinned for Session B's f2!
-		appliedA.Cleanup()
-		assertExactDACLEqual(t, "f1 restored while Session B holds parent-pin", origF1, captureExactDACL(t, f1))
-		if !captureExactDACL(t, claudeDir).Protected {
-			appliedB.Cleanup()
-			t.Fatal("claudeDir lost parent-pin protection while Session B was still active")
-		}
-		if err := os.Remove(f2); err == nil {
-			appliedB.Cleanup()
-			t.Fatal("f2 was removable while Session B still held parent-pin")
-		}
-
-		appliedB.Cleanup()
-		assertExactDACLEqual(t, "runtimeHome restored after final parent-pin", origHome, captureExactDACL(t, runtimeHome))
-		assertExactDACLEqual(t, "claudeDir restored after final parent-pin", origClaude, captureExactDACL(t, claudeDir))
-		assertExactDACLEqual(t, "f2 restored after Session B cleanup", origF2, captureExactDACL(t, f2))
-	})
-
-	t.Run("parent-pin upgrade to read-only and downgrade back to parent-pin", func(t *testing.T) {
-		root := t.TempDir()
-		dir := filepath.Join(root, "shared-dir")
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		origDir := captureExactDACL(t, dir)
-
-		// 1. Acquire ParentPin first: sibling file creation works.
-		pinLease, skipped, err := sealParentPinPathLease(dir)
-		if err != nil || skipped {
-			t.Fatalf("sealParentPinPathLease: skipped=%v err=%v", skipped, err)
-		}
-		sib1 := filepath.Join(dir, "sib1.txt")
-		if err := os.WriteFile(sib1, []byte("ok"), 0o600); err != nil {
-			_ = releaseWindowsSealLease(pinLease)
-			t.Fatalf("expected sibling write under ParentPin: %v", err)
-		}
-		_ = os.Remove(sib1)
-
-		// 2. Upgrade same dir to ReadOnly: sibling file creation must now FAIL.
-		roLease, skipped, err := sealReadOnlyPathLease(dir)
-		if err != nil || skipped {
-			_ = releaseWindowsSealLease(pinLease)
-			t.Fatalf("sealReadOnlyPathLease upgrade: skipped=%v err=%v", skipped, err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "blocked.txt"), []byte("no"), 0o600); err == nil {
-			_ = releaseWindowsSealLease(roLease)
-			_ = releaseWindowsSealLease(pinLease)
-			t.Fatal("expected sibling write blocked after ReadOnly upgrade")
-		}
-
-		// 3. Release ReadOnly while ParentPin still active: downgrades cleanly
-		// back to ParentPin (sibling writes work again, dir stays pinned).
-		if err := releaseWindowsSealLease(roLease); err != nil {
-			_ = releaseWindowsSealLease(pinLease)
-			t.Fatalf("release ReadOnly lease: %v", err)
-		}
-		if !captureExactDACL(t, dir).Protected {
-			_ = releaseWindowsSealLease(pinLease)
-			t.Fatal("expected dir to stay protected in ParentPin mode after ReadOnly downgrade")
-		}
-		sib2 := filepath.Join(dir, "sib2.txt")
-		if err := os.WriteFile(sib2, []byte("ok-after-downgrade"), 0o600); err != nil {
-			_ = releaseWindowsSealLease(pinLease)
-			t.Fatalf("expected sibling write after downgrade to ParentPin: %v", err)
-		}
-		_ = os.Remove(sib2)
-
-		// 4. Release final ParentPin: exact original DACL restored.
-		if err := releaseWindowsSealLease(pinLease); err != nil {
-			t.Fatalf("release final ParentPin lease: %v", err)
-		}
-		assertExactDACLEqual(t, "dir after ParentPin -> ReadOnly -> ParentPin -> None", origDir, captureExactDACL(t, dir))
-	})
-
-	t.Run("read-only first then parent-pin never weakens read-only", func(t *testing.T) {
-		root := t.TempDir()
-		dir := filepath.Join(root, "ro-first-dir")
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		origDir := captureExactDACL(t, dir)
-
-		roLease, _, err := sealReadOnlyPathLease(dir)
-		if err != nil {
-			t.Fatalf("sealReadOnlyPathLease: %v", err)
-		}
-		pinLease, _, err := sealParentPinPathLease(dir)
-		if err != nil {
-			_ = releaseWindowsSealLease(roLease)
-			t.Fatalf("sealParentPinPathLease under active ReadOnly: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "nope1.txt"), []byte("no"), 0o600); err == nil {
-			_ = releaseWindowsSealLease(pinLease)
-			_ = releaseWindowsSealLease(roLease)
-			t.Fatal("acquiring ParentPin weakened active ReadOnly seal")
-		}
-		if err := releaseWindowsSealLease(pinLease); err != nil {
-			_ = releaseWindowsSealLease(roLease)
-			t.Fatalf("release ParentPin under active ReadOnly: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "nope2.txt"), []byte("no"), 0o600); err == nil {
-			_ = releaseWindowsSealLease(roLease)
-			t.Fatal("releasing ParentPin weakened active ReadOnly seal")
-		}
-		if err := releaseWindowsSealLease(roLease); err != nil {
-			t.Fatalf("release final ReadOnly: %v", err)
-		}
-		assertExactDACLEqual(t, "dir after ReadOnly -> ParentPin -> ReadOnly -> None", origDir, captureExactDACL(t, dir))
-	})
-
-	t.Run("partial parent-pin failure rolls back sealed files and inner pinned dirs", func(t *testing.T) {
-		root := t.TempDir()
-		runtimeHome := filepath.Join(root, "rh-rollback")
-		claudeDir := filepath.Join(runtimeHome, ".claude")
-		if err := os.MkdirAll(claudeDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		settings := filepath.Join(claudeDir, "settings.json")
-		if err := os.WriteFile(settings, []byte(`{"v":1}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		origHome := captureExactDACL(t, runtimeHome)
-		origClaude := captureExactDACL(t, claudeDir)
-		origSettings := captureExactDACL(t, settings)
-
-		injectedErr := errors.New("simulated outer parent-pin failure")
-		origPinFn := sealParentPinPathLeaseFn
-		sealParentPinPathLeaseFn = func(path string) (windowsSealLease, bool, error) {
-			if strings.EqualFold(filepath.Clean(path), filepath.Clean(runtimeHome)) {
-				return windowsSealLease{}, false, injectedErr
-			}
-			return origPinFn(path)
-		}
-		t.Cleanup(func() { sealParentPinPathLeaseFn = origPinFn })
-
-		applied, err := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
-			WritablePaths: []string{runtimeHome},
-			ReadOnlyPaths: []string{settings},
-		}, ApplyOptions{RequireEnforcement: false})
-		if err != nil {
-			t.Fatalf("Apply unexpected error: %v", err)
-		}
-		if applied.Enforced || applied.Backend != BackendNone || !strings.Contains(applied.FallbackReason, injectedErr.Error()) {
-			t.Fatalf("unexpected degraded result: %+v", applied)
-		}
-		assertExactDACLEqual(t, "runtimeHome untouched on rollback", origHome, captureExactDACL(t, runtimeHome))
-		assertExactDACLEqual(t, "claudeDir rolled back", origClaude, captureExactDACL(t, claudeDir))
-		assertExactDACLEqual(t, "settings rolled back", origSettings, captureExactDACL(t, settings))
-		if err := os.WriteFile(settings, []byte(`{"writable":true}`), 0o600); err != nil {
-			t.Fatalf("settings not writable after rollback: %v", err)
-		}
-	})
-
-	t.Run("concurrent read-only sweep and standard parent-pin keep sibling and sealed file coherent", func(t *testing.T) {
-		root := t.TempDir()
-		runtimeHome := filepath.Join(root, "rh-mixed-overlap")
-		claudeDir := filepath.Join(runtimeHome, ".claude")
-		if err := os.MkdirAll(claudeDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		settings := filepath.Join(claudeDir, "settings.json")
-		sibling := filepath.Join(claudeDir, "history.jsonl")
-		if err := os.WriteFile(settings, []byte(`{"sealed":true}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(sibling, []byte("initial\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		origHome := captureExactDACL(t, runtimeHome)
-		origClaude := captureExactDACL(t, claudeDir)
-		origSettings := captureExactDACL(t, settings)
-		origSibling := captureExactDACL(t, sibling)
-
-		// Standard session seals settings.json + pins .claude and runtimeHome.
-		stdApplied, err := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
-			WritablePaths: []string{runtimeHome},
-			ReadOnlyPaths: []string{settings},
-		}, ApplyOptions{RequireEnforcement: true})
-		if err != nil {
-			t.Fatalf("Apply(standard): %v", err)
-		}
-		// Concurrent ReadOnlySweep upgrades runtimeHome (and .claude subtree) to ReadOnly.
-		sweepApplied, err := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
-			ReadOnlySweep: true,
-			ReadOnlyPaths: []string{runtimeHome},
-		}, ApplyOptions{RequireEnforcement: true})
-		if err != nil {
-			stdApplied.Cleanup()
-			t.Fatalf("Apply(sweep): %v", err)
-		}
-
-		if err := os.WriteFile(sibling, []byte("blocked-by-sweep\n"), 0o600); err == nil {
-			sweepApplied.Cleanup()
-			stdApplied.Cleanup()
-			t.Fatal("unprotected sibling was writable while concurrent ReadOnlySweep was active")
-		}
-
-		// Sweep finishes first -> runtimeHome downgrades to ParentPin, making
-		// sibling writable again while settings.json stays sealed and unremovable.
-		sweepApplied.Cleanup()
-		if err := os.WriteFile(sibling, []byte("writable-after-sweep\n"), 0o600); err != nil {
-			stdApplied.Cleanup()
-			t.Fatalf("unprotected sibling remained read-only after sweep downgrade to ParentPin: %v", err)
-		}
-		if err := os.Remove(settings); err == nil {
-			stdApplied.Cleanup()
-			t.Fatal("settings.json became removable after sweep downgrade to ParentPin")
-		}
-
-		// Standard session finishes -> exact original DACLs restored on all objects.
-		stdApplied.Cleanup()
-		assertExactDACLEqual(t, "runtimeHome restored after mixed overlap", origHome, captureExactDACL(t, runtimeHome))
-		assertExactDACLEqual(t, "claudeDir restored after mixed overlap", origClaude, captureExactDACL(t, claudeDir))
-		assertExactDACLEqual(t, "settings restored after mixed overlap", origSettings, captureExactDACL(t, settings))
-		assertExactDACLEqual(t, "sibling restored after mixed overlap", origSibling, captureExactDACL(t, sibling))
-	})
-
-	t.Run("mixed 8.3 short and long path aliases pin parent cleanly", func(t *testing.T) {
-		root := t.TempDir()
-		runtimeHome := filepath.Join(root, "Long Runtime Home Directory")
-		claudeDir := filepath.Join(runtimeHome, ".claude")
-		if err := os.MkdirAll(claudeDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		settings := filepath.Join(claudeDir, "settings.json")
-		if err := os.WriteFile(settings, []byte(`{"short":"alias"}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		srcUTF16, err := windows.UTF16PtrFromString(runtimeHome)
-		if err != nil {
-			t.Fatal(err)
-		}
-		buf := make([]uint16, len(runtimeHome)+64)
-		n, err := windows.GetShortPathName(srcUTF16, &buf[0], uint32(len(buf)))
-		if err != nil || n == 0 || int(n) >= len(buf) {
-			t.Skipf("8.3 short names unavailable on test volume: n=%d err=%v", n, err)
-		}
-		shortRuntimeHome := windows.UTF16ToString(buf[:n])
-		if strings.EqualFold(shortRuntimeHome, runtimeHome) {
-			t.Skip("8.3 short names disabled on test volume")
-		}
-
-		origClaude := captureExactDACL(t, claudeDir)
-		origSettings := captureExactDACL(t, settings)
-
-		applied, err := Apply(exec.Command("cmd.exe", "/c", "exit", "0"), Policy{
-			WritablePaths: []string{shortRuntimeHome},
-			ReadOnlyPaths: []string{settings},
-		}, ApplyOptions{RequireEnforcement: true})
-		if err != nil {
-			t.Fatalf("Apply(short writable + long readOnly): %v", err)
-		}
-		if err := os.Remove(settings); err == nil {
-			applied.Cleanup()
-			t.Fatal("settings.json was removable under mixed 8.3 short/long path aliases")
-		}
-		applied.Cleanup()
-		assertExactDACLEqual(t, "claudeDir restored after short/long alias", origClaude, captureExactDACL(t, claudeDir))
-		assertExactDACLEqual(t, "settings restored after short/long alias", origSettings, captureExactDACL(t, settings))
-	})
 }

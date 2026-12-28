@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"golang.org/x/sys/windows"
 )
 
@@ -23,6 +24,8 @@ const (
 		windows.FILE_WRITE_EA |
 		windows.FILE_WRITE_ATTRIBUTES
 )
+
+var currentWindowsUserSIDFn = privatefs.CurrentSID
 
 type windowsDACLSnapshot struct {
 	origSDDL      string
@@ -41,10 +44,11 @@ func stripWindowsParentPinRights(mask uint32) uint32 {
 
 // snapshotWindowsDACLFromHandle captures the pre-seal security descriptor and
 // builds the attenuated read-only SDDL (plus the split parent-pin SDDL for
-// directories) from the untouched original DACL on handle. Precomputing both
-// directory SDDLs ensures concurrent ReadOnly <-> ParentPin lease transitions
-// always preserve the true pre-seal baseline even for unprotected directories
-// whose restore SDDL is an empty "D:".
+// directories) from the untouched original DACL on handle. For unprotected
+// directories (!SE_DACL_PROTECTED), origSDDL records only explicit pre-lease
+// ACEs (never transient ancestor-inherited read-only ACEs), so final restore
+// with UNPROTECTED_DACL_SECURITY_INFORMATION cleanly re-inherits the restored
+// ancestor DACL.
 func snapshotWindowsDACLFromHandle(handle windows.Handle, isDir bool) (windowsDACLSnapshot, error) {
 	origSD, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
@@ -108,8 +112,11 @@ func snapshotWindowsDACLFromHandle(handle windows.Handle, isDir bool) (windowsDA
 // WRITE_DAC, and WRITE_OWNER (keeping FILE_ADD_FILE and FILE_ADD_SUBDIRECTORY
 // for sibling creation) plus an inherit-only (IO) ACE carrying the original
 // inheritable flags and mask so sibling files and subdirectories inherit full
-// rights including DELETE. Existing DENY ACEs, SYSTEM ACEs, and relative ACE
-// ordering are preserved verbatim, and invalid or unsupported DACLs fail closed.
+// rights including DELETE. It always guarantees the current user explicit
+// this-folder (0x001201BF) + inherit-only (OICIIO 0x001F01FF) ACEs rather than
+// freezing a transient ancestor-inherited read-only ACE from an overlapping
+// ReadOnlySweep. Existing DENY ACEs, SYSTEM ACEs, and relative ACE ordering
+// are preserved verbatim, and invalid or unsupported DACLs fail closed.
 func buildParentPinSealedSDDL(origDACL *windows.ACL) (string, error) {
 	if origDACL == nil {
 		return "", errNilWindowsDACL
@@ -117,9 +124,17 @@ func buildParentPinSealedSDDL(origDACL *windows.ACL) (string, error) {
 	if origDACL.AceCount == 0 {
 		return "", errEmptyDenyAllDACL
 	}
+	currentUserSID, err := currentWindowsUserSIDFn()
+	if err != nil {
+		return "", fmt.Errorf("resolve current user SID: %w", err)
+	}
+	currentUserSIDStr := currentUserSID.String()
 
-	aces := make([]string, 0, origDACL.AceCount*2)
+	aces := make([]string, 0, origDACL.AceCount*2+2)
 	origAllowCount := 0
+	hasUserThisFolder := false
+	hasUserInheritOnly := false
+	explicitInsertIdx := -1
 
 	for i := uint32(0); i < uint32(origDACL.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
@@ -129,6 +144,10 @@ func buildParentPinSealedSDDL(origDACL *windows.ACL) (string, error) {
 		aceType, ok := sddlAceType(ace.Header.AceType)
 		if !ok {
 			return "", fmt.Errorf("unsupported Windows ACE type %d", ace.Header.AceType)
+		}
+		isInherited := ace.Header.AceFlags&windows.INHERITED_ACE != 0
+		if isInherited && explicitInsertIdx < 0 {
+			explicitInsertIdx = len(aces)
 		}
 		aceSID := (*windows.SID)(unsafe.Pointer(&ace.SidStart)) //nolint:gosec // Win32 ACE stores the SID inline starting at SidStart
 
@@ -150,10 +169,31 @@ func buildParentPinSealedSDDL(origDACL *windows.ACL) (string, error) {
 			continue
 		}
 
+		isCurrentUser := currentUserSID != nil && aceSID.Equals(currentUserSID)
+		expandedMask := expandFileGenericRights(rawMask)
+
+		// Never freeze a transient ancestor-inherited read-only ACE (e.g. from
+		// an overlapping ReadOnlySweep on an ancestor) for the current user:
+		// upgrade it directly to the writable ParentPin split ACEs.
+		if isCurrentUser && isInherited && (expandedMask&windowsParentPinDirMask != windowsParentPinDirMask || expandedMask&fileAllAccess != fileAllAccess) {
+			if !hasUserThisFolder {
+				aces = append(aces, fmt.Sprintf("(A;;0x%08x;;;%s)", windowsParentPinDirMask, currentUserSIDStr))
+				hasUserThisFolder = true
+			}
+			if !hasUserInheritOnly {
+				aces = append(aces, fmt.Sprintf("(A;OICIIO;0x%08x;;;%s)", fileAllAccess, currentUserSIDStr))
+				hasUserInheritOnly = true
+			}
+			continue
+		}
+
 		if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE == 0 {
 			thisMask := stripWindowsParentPinRights(rawMask)
 			if thisMask != 0 {
 				aces = append(aces, fmt.Sprintf("(A;;0x%08x;;;%s)", thisMask, aceSID.String()))
+				if isCurrentUser && thisMask&windowsParentPinDirMask == windowsParentPinDirMask {
+					hasUserThisFolder = true
+				}
 			}
 		}
 
@@ -161,11 +201,34 @@ func buildParentPinSealedSDDL(origDACL *windows.ACL) (string, error) {
 			inheritFlags := (ace.Header.AceFlags & (windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE | windows.NO_PROPAGATE_INHERIT_ACE)) | windows.INHERIT_ONLY_ACE
 			flags := formatSDDLAceFlags(inheritFlags, true, true)
 			aces = append(aces, fmt.Sprintf("(A;%s;0x%08x;;;%s)", flags, rawMask, aceSID.String()))
+			if isCurrentUser &&
+				inheritFlags&(windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE) == (windows.OBJECT_INHERIT_ACE|windows.CONTAINER_INHERIT_ACE) &&
+				inheritFlags&windows.NO_PROPAGATE_INHERIT_ACE == 0 &&
+				expandedMask&fileAllAccess == fileAllAccess {
+				hasUserInheritOnly = true
+			}
 		}
 	}
 
 	if origAllowCount == 0 {
 		return "", errNoAllowACEs
+	}
+
+	var missingUserACEs []string
+	if !hasUserThisFolder {
+		missingUserACEs = append(missingUserACEs, fmt.Sprintf("(A;;0x%08x;;;%s)", windowsParentPinDirMask, currentUserSIDStr))
+	}
+	if !hasUserInheritOnly {
+		missingUserACEs = append(missingUserACEs, fmt.Sprintf("(A;OICIIO;0x%08x;;;%s)", fileAllAccess, currentUserSIDStr))
+	}
+	if len(missingUserACEs) > 0 {
+		if explicitInsertIdx < 0 || explicitInsertIdx > len(aces) {
+			aces = append(aces, missingUserACEs...)
+		} else {
+			tail := append([]string(nil), aces[explicitInsertIdx:]...)
+			aces = append(aces[:explicitInsertIdx], missingUserACEs...)
+			aces = append(aces, tail...)
+		}
 	}
 
 	var b strings.Builder
@@ -174,6 +237,43 @@ func buildParentPinSealedSDDL(origDACL *windows.ACL) (string, error) {
 		b.WriteString(entry)
 	}
 	return b.String(), nil
+}
+
+// openPinnedParentDirHandle opens a non-inheritable directory handle without
+// FILE_SHARE_DELETE using FILE_LIST_DIRECTORY (falling back to FILE_TRAVERSE)
+// so NTFS IoCheckShareAccess blocks renaming or deleting the pinned directory
+// (including the outermost WritablePaths root such as <runtimeHome>) and every
+// ancestor above it without modifying host directory DACLs outside WritablePaths.
+func openPinnedParentDirHandle(cleanPath string, expectedID windowsFileIdentity, checkID bool) (windows.Handle, error) {
+	name, err := windows.UTF16PtrFromString(win32SealPath(cleanPath))
+	if err != nil {
+		return 0, err
+	}
+	const (
+		shareMode = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE
+		flags     = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OPEN_REPARSE_POINT
+	)
+	handle, err := windows.CreateFile(name, windows.FILE_LIST_DIRECTORY, shareMode, nil, windows.OPEN_EXISTING, flags, 0)
+	if err != nil && errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		handle, err = windows.CreateFile(name, windows.FILE_TRAVERSE, shareMode, nil, windows.OPEN_EXISTING, flags, 0)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if err := verifyPinnedAncestorHandle(handle, cleanPath); err != nil {
+		_ = windows.CloseHandle(handle)
+		return 0, err
+	}
+	id, validID, isDir, err := fileIdentityFromHandle(handle)
+	if err != nil {
+		_ = windows.CloseHandle(handle)
+		return 0, err
+	}
+	if !isDir || (checkID && (!validID || id != expectedID)) {
+		_ = windows.CloseHandle(handle)
+		return 0, errSealIdentityMismatch
+	}
+	return handle, nil
 }
 
 // isAlreadyParentPinned probes a directory fail-closed for every right that a
