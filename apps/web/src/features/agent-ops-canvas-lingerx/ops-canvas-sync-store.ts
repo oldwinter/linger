@@ -24,6 +24,7 @@ import type {
   OpsCanvasSnapshotResponse,
   OpsCanvasStageSize,
   OpsCanvasViewport,
+  OpsCanvasZoneWikiRef,
 } from "./ops-canvas-types";
 import {
   clampViewportLive,
@@ -479,72 +480,221 @@ function advanceFieldTracker<T>(
   return "unchanged";
 }
 
-function computeLayoutTopologySignature(
+/**
+ * R10-03: Collision-proof canonical `JSON.stringify` signature over ALL
+ * persisted layout, viewport, node membership identity, zone metadata, and
+ * handoff wire topology fields — explicitly excluding ONLY volatile status,
+ * activity count, and timestamp fields that churn on `work_item.changed`.
+ */
+export function computeLayoutTopologySignature(
   snapshot: OpsCanvasSnapshotResponse,
 ): string {
   const normalized = normalizeOpsCanvasSnapshot(snapshot);
-  const nodeIds = normalized.nodes
-    .map((n) => `${n.kind}:${n.id}`)
-    .sort()
-    .join(",");
+
+  const nodes: Array<{
+    readonly agentId: string | null;
+    readonly approvalId: string | null;
+    readonly automationId: string | null;
+    readonly id: string;
+    readonly kind: string;
+    readonly parentRoomId: string | null;
+    readonly roomId: string | null;
+    readonly taskId: string | null;
+  }> = [];
+  for (const n of normalized.nodes) {
+    nodes.push({
+      agentId: n.agentId ?? null,
+      approvalId: n.approvalId ?? null,
+      automationId: n.automationId ?? null,
+      id: n.id,
+      kind: n.kind,
+      parentRoomId: n.parentRoomId ?? null,
+      roomId: n.roomId ?? null,
+      taskId: n.taskId ?? null,
+    });
+  }
+  nodes.sort((a, b) => a.id.localeCompare(b.id));
 
   const layout = normalized.layout;
-  const viewMode = layout?.viewMode ?? "";
   const vp = layout?.viewport;
-  const vpPart = vp ? `${vp.x},${vp.y},${vp.zoom}` : "";
+  const layoutNodeEntries: Array<
+    readonly [
+      string,
+      {
+        readonly height: number | null;
+        readonly width: number | null;
+        readonly x: number;
+        readonly y: number;
+      },
+    ]
+  > = [];
+  for (const [id, g] of Object.entries(layout?.nodes ?? {})) {
+    layoutNodeEntries.push([
+      id,
+      {
+        height: typeof g.height === "number" ? g.height : null,
+        width: typeof g.width === "number" ? g.width : null,
+        x: g.x,
+        y: g.y,
+      },
+    ]);
+  }
+  layoutNodeEntries.sort(([a], [b]) => a.localeCompare(b));
 
-  const nodeGeomEntries = Object.entries(layout?.nodes ?? {})
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([id, g]) => `${id}:${g.x},${g.y},${g.width ?? ""},${g.height ?? ""}`)
-    .join(";");
+  const groups: Array<{
+    readonly color: string | null;
+    readonly height: number;
+    readonly id: string;
+    readonly label: string;
+    readonly nodeIds: string[];
+    readonly width: number;
+    readonly x: number;
+    readonly y: number;
+  }> = [];
+  if (Array.isArray(layout?.groups)) {
+    for (const g of layout.groups) {
+      groups.push({
+        color: g.color ?? null,
+        height: g.height,
+        id: g.id,
+        label: g.label,
+        nodeIds: [...safeStringArray(g.nodeIds)].sort(),
+        width: g.width,
+        x: g.x,
+        y: g.y,
+      });
+    }
+  }
+  groups.sort((a, b) => a.id.localeCompare(b.id));
 
-  const groupEntries = (Array.isArray(layout?.groups) ? layout.groups : [])
-    .map((g) => ({
-      color: g.color ?? "",
-      height: g.height,
-      id: g.id,
-      label: g.label,
-      nodeIds: [...safeStringArray(g.nodeIds)].sort().join(","),
-      width: g.width,
-      x: g.x,
-      y: g.y,
-    }))
-    .sort((a, b) => a.id.localeCompare(b.id))
-    .map(
-      (g) =>
-        `${g.id}:${g.x},${g.y},${g.width},${g.height},${g.label},${g.color},[${g.nodeIds}]`,
-    )
-    .join(";");
-
-  const zoneEntries = safeActiveZones(normalized.zones)
-    .map((z) => ({
-      archivedAt: z.archivedAt ?? "",
-      color: z.color ?? "",
-      memberAgentIds: [...safeStringList(z.memberAgentIds)].sort().join(","),
-      memberRoomIds: [...safeStringList(z.memberRoomIds)].sort().join(","),
-      paused: z.paused ? "1" : "0",
-      title: z.title ?? "",
+  const zones: Array<{
+    readonly archivedAt: string | null;
+    readonly color: string | null;
+    readonly memberAgentIds: string[];
+    readonly memberRoomIds: string[];
+    readonly mountedSlotCount: number | null;
+    readonly operationId: string | null;
+    readonly paused: boolean;
+    readonly pausedAt: string | null;
+    readonly sharedWikiRefs: Array<{
+      readonly documentId: string | null;
+      readonly kind: string | null;
+      readonly readOnly: boolean;
+      readonly refId: string | null;
+      readonly title: string | null;
+      readonly wikiPageKey: string | null;
+    }>;
+    readonly title: string | null;
+    readonly zoneId: string;
+  }> = [];
+  const rawZones = Array.isArray(normalized.zones) ? normalized.zones : [];
+  for (const rawZone of rawZones) {
+    const z = normalizeProjectZone(rawZone);
+    if (!z) continue;
+    const wikiRefs: Array<{
+      readonly documentId: string | null;
+      readonly kind: string | null;
+      readonly readOnly: boolean;
+      readonly refId: string | null;
+      readonly title: string | null;
+      readonly wikiPageKey: string | null;
+    }> = [];
+    if (Array.isArray(z.sharedWikiRefs)) {
+      for (const ref of z.sharedWikiRefs) {
+        if (!ref || typeof ref !== "object") continue;
+        const r = ref as Partial<OpsCanvasZoneWikiRef>;
+        wikiRefs.push({
+          documentId: r.documentId ?? null,
+          kind: r.kind ?? null,
+          readOnly: Boolean(r.readOnly),
+          refId: r.refId ?? null,
+          title: r.title ?? null,
+          wikiPageKey: r.wikiPageKey ?? null,
+        });
+      }
+    }
+    wikiRefs.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+    zones.push({
+      archivedAt: z.archivedAt ?? null,
+      color: z.color ?? null,
+      memberAgentIds: [...safeStringList(z.memberAgentIds)].sort(),
+      memberRoomIds: [...safeStringList(z.memberRoomIds)].sort(),
+      mountedSlotCount:
+        typeof z.mountedSlotCount === "number" ? z.mountedSlotCount : null,
+      operationId: z.operationId ?? null,
+      paused: Boolean(z.paused),
+      pausedAt: z.pausedAt ?? null,
+      sharedWikiRefs: wikiRefs,
+      title: z.title ?? null,
       zoneId: z.zoneId,
-    }))
-    .sort((a, b) => a.zoneId.localeCompare(b.zoneId))
-    .map(
-      (z) =>
-        `${z.zoneId}:${z.title},${z.color},${z.archivedAt},${z.paused},r[${z.memberRoomIds}],a[${z.memberAgentIds}]`,
-    )
-    .join(";");
+    });
+  }
+  zones.sort((a, b) => a.zoneId.localeCompare(b.zoneId));
 
-  const wireParts: string[] = [];
+  const handoffWires: Array<{
+    readonly enabled: boolean;
+    readonly handIn: string | null;
+    readonly handoffPromptTemplate: string | null;
+    readonly maxHops: number | null;
+    readonly operationId: string | null;
+    readonly requireOwnerApproval: boolean;
+    readonly sendBackLimit: number | null;
+    readonly source: {
+      readonly id: string | null;
+      readonly kind: string | null;
+    } | null;
+    readonly sourceStepId: string | null;
+    readonly target: {
+      readonly id: string | null;
+      readonly kind: string | null;
+    } | null;
+    readonly targetStepId: string | null;
+    readonly trigger: string | null;
+    readonly wireId: string;
+    readonly workflowTemplateId: string | null;
+    readonly youReview: boolean | null;
+  }> = [];
   if (Array.isArray(normalized.handoffWires)) {
     for (const w of normalized.handoffWires) {
       if (!w || typeof w.wireId !== "string") continue;
-      wireParts.push(
-        `${w.wireId}:${w.source?.kind ?? ""}:${w.source?.id ?? ""}->${w.target?.kind ?? ""}:${w.target?.id ?? ""}:${w.enabled ? "1" : "0"}`,
-      );
+      handoffWires.push({
+        enabled: Boolean(w.enabled),
+        handIn: w.handIn ?? null,
+        handoffPromptTemplate: w.handoffPromptTemplate ?? null,
+        maxHops: typeof w.maxHops === "number" ? w.maxHops : null,
+        operationId: w.operationId ?? null,
+        requireOwnerApproval: Boolean(w.requireOwnerApproval),
+        sendBackLimit:
+          typeof w.sendBackLimit === "number" ? w.sendBackLimit : null,
+        source: w.source
+          ? { id: w.source.id ?? null, kind: w.source.kind ?? null }
+          : null,
+        sourceStepId: w.sourceStepId ?? null,
+        target: w.target
+          ? { id: w.target.id ?? null, kind: w.target.kind ?? null }
+          : null,
+        targetStepId: w.targetStepId ?? null,
+        trigger: w.trigger ?? null,
+        wireId: w.wireId,
+        workflowTemplateId: w.workflowTemplateId ?? null,
+        youReview: typeof w.youReview === "boolean" ? w.youReview : null,
+      });
     }
   }
-  const wireEntries = wireParts.sort().join(";");
+  handoffWires.sort((a, b) => a.wireId.localeCompare(b.wireId));
 
-  return `${nodeIds}|${viewMode}|${vpPart}|${nodeGeomEntries}|${groupEntries}|${zoneEntries}|${wireEntries}`;
+  return JSON.stringify({
+    handoffWires,
+    layout: {
+      groups,
+      nodes: layoutNodeEntries,
+      version: typeof layout?.version === "number" ? layout.version : null,
+      viewMode: layout?.viewMode ?? null,
+      viewport: vp ? { x: vp.x, y: vp.y, zoom: vp.zoom } : null,
+    },
+    nodes,
+    zones,
+  });
 }
 
 /**
@@ -634,9 +784,15 @@ export class OpsCanvasTenantSyncStore {
   private pendingNonLayoutRefresh = false;
   private inFlightOpId = 0;
   private pendingPut = false;
-  // Pillar 3 (R8-05, R8-06): Sequence-based layout-critical resync demand
-  private resyncRequestedSeq = 0;
-  private resyncServicedSeq = 0;
+  // Pillar 3 & R10-02: Dual-channel resync demand — genuine layout-critical
+  // invalidations are NEVER capped or discarded, while positively identified
+  // 1:1 `work_item.changed` companion bursts can short-circuit after unchanged
+  // canonical layout topology verification.
+  private genuineResyncRequestedSeq = 0;
+  private genuineResyncServicedSeq = 0;
+  private companionResyncRequestedSeq = 0;
+  private companionResyncServicedSeq = 0;
+  private staleRefetchArmedSeq: number | null = null;
   private lastPutContext: PendingLayoutPutContext | null = null;
   private lastConfirmedSnapshot: OpsCanvasSnapshotResponse | null = null;
 
@@ -739,6 +895,16 @@ export class OpsCanvasTenantSyncStore {
           this.pendingResumeAfterAuthoritativeCommit = false;
           this.resumeSuspendedMemberTransitions();
           this.resumeSuspendedFallbackPromotions();
+        }
+        // R10-01: Wake any resync waiters AFTER TanStack Query has committed
+        // the authoritative snapshot into QueryCache so `drainLayoutPutQueue`
+        // ALWAYS reads the newly committed snapshot (e.g. 580, never stale 440)!
+        if (this.activeFetchSettledResolvers.length > 0) {
+          const waiters = this.activeFetchSettledResolvers.splice(
+            0,
+            this.activeFetchSettledResolvers.length,
+          );
+          for (const resolve of waiters) resolve();
         }
         this.resumePendingPutAfterFreshSnapshot();
       });
@@ -860,8 +1026,16 @@ export class OpsCanvasTenantSyncStore {
     return this.pendingPut;
   }
 
+  hasPendingGenuineResync(): boolean {
+    return this.genuineResyncRequestedSeq > this.genuineResyncServicedSeq;
+  }
+
+  hasPendingCompanionResync(): boolean {
+    return this.companionResyncRequestedSeq > this.companionResyncServicedSeq;
+  }
+
   hasPendingResync(): boolean {
-    return this.resyncRequestedSeq > this.resyncServicedSeq;
+    return this.hasPendingGenuineResync() || this.hasPendingCompanionResync();
   }
 
   isBlockedByResyncFailure(): boolean {
@@ -869,8 +1043,11 @@ export class OpsCanvasTenantSyncStore {
   }
 
   /**
-   * Pillar 1 (R8-01, R8-02, R8-03, R8-04): Explicit full-snapshot GET lifecycle
-   * hook returning a monotonic integer `fetchEpoch` and current `writeEpoch`.
+   * Pillar 1 (R8-01, R8-02, R8-03, R8-04) & R10-01: Explicit full-snapshot GET
+   * lifecycle hook returning a monotonic integer `fetchEpoch` and current
+   * `writeEpoch`. If this GET is a warm-remount replacement fetch for a cache
+   * invalidated by an abandoned idle-SSE teardown (`R10-01`), automatically
+   * arms write-queue resync protection bound directly to this `fetchEpoch`.
    */
   beginAuthoritativeSnapshotFetch(): {
     readonly fetchEpoch: number;
@@ -884,13 +1061,76 @@ export class OpsCanvasTenantSyncStore {
       fetchEpoch,
     );
     this.activeAuthoritativeFetchCount += 1;
+    if (consumeTenantAbandonedIdleSse(this.queryClient, this.tenantId)) {
+      const cachedQuery = this.queryClient.getQueryCache().find({
+        exact: true,
+        queryKey: opsCanvasSnapshotQueryKey(this.tenantId),
+      });
+      if (
+        cachedQuery &&
+        cachedQuery.state.data !== undefined &&
+        cachedQuery.state.isInvalidated
+      ) {
+        this.genuineResyncRequestedSeq += 1;
+        this.staleRefetchArmedSeq = this.genuineResyncRequestedSeq;
+        this.requiredResyncFetchEpoch = Math.max(
+          this.requiredResyncFetchEpoch,
+          fetchEpoch,
+        );
+      }
+    }
     return { fetchEpoch, writeEpoch: this.writeEpoch };
   }
 
-  failAuthoritativeSnapshotFetch(fetchEpoch: number): void {
+  /**
+   * R10-01: Arms write-queue resync protection synchronously on warm remount
+   * when an abandoned idle-SSE teardown left a stale cached query pending
+   * replacement GET (binds to the active replacement GET if already started,
+   * or the imminent next GET if not started yet).
+   */
+  armStaleCacheRefetchLock(): number {
+    this.cancelPendingEviction();
+    this.genuineResyncRequestedSeq += 1;
+    this.staleRefetchArmedSeq = this.genuineResyncRequestedSeq;
+    const targetEpoch =
+      this.activeAuthoritativeFetchCount > 0 &&
+      this.latestActiveFetchEpoch >= this.requiredResyncFetchEpoch
+        ? this.latestActiveFetchEpoch
+        : this.fetchSeq + 1;
+    this.requiredResyncFetchEpoch = Math.max(
+      this.requiredResyncFetchEpoch,
+      targetEpoch,
+    );
+    return this.genuineResyncRequestedSeq;
+  }
+
+  failAuthoritativeSnapshotFetch(
+    fetchEpoch: number,
+    options?: { readonly aborted?: boolean },
+  ): void {
     // R9-01: A late failure from a superseded GET older than an already-accepted
     // authoritative GET must NEVER re-arm resyncBlockedByFailure.
     if (fetchEpoch < this.lastAcceptedAuthoritativeFetchEpoch) {
+      return;
+    }
+    // R10-01: If a warm-remount replacement GET is cancelled by immediate
+    // unmount while idle (no local writes), release the abandoned refetch lock
+    // and re-arm the warm-cache marker so 0 listeners leak AND next remount locks.
+    if (
+      options?.aborted &&
+      !this.putInFlight &&
+      !this.resyncInFlight &&
+      !this.pendingPut &&
+      !this.hasUnconfirmedLayoutDeltas() &&
+      this.staleRefetchArmedSeq !== null &&
+      this.genuineResyncRequestedSeq === this.staleRefetchArmedSeq
+    ) {
+      this.genuineResyncServicedSeq = Math.max(
+        this.genuineResyncServicedSeq,
+        this.staleRefetchArmedSeq,
+      );
+      this.staleRefetchArmedSeq = null;
+      markTenantAbandonedIdleSse(this.queryClient, this.tenantId);
       return;
     }
     if (
@@ -912,13 +1152,20 @@ export class OpsCanvasTenantSyncStore {
       this.activeAuthoritativeFetchCount -= 1;
     }
     if (this.activeFetchSettledResolvers.length > 0) {
-      const waiters = this.activeFetchSettledResolvers.splice(
-        0,
-        this.activeFetchSettledResolvers.length,
-      );
-      queueMicrotask(() => {
-        for (const resolve of waiters) resolve();
-      });
+      // Defer wakeup by one macrotask fallback so TanStack Query's own
+      // `query.setData(...)` commit (which wakes waiters immediately via
+      // QueryCache.subscribe above) ALWAYS lands BEFORE `drainLayoutPutQueue`
+      // reads `queryClient.getQueryData(queryKey)`, while errors/aborts still
+      // wake waiters promptly!
+      setTimeout(() => {
+        if (this.activeFetchSettledResolvers.length > 0) {
+          const waiters = this.activeFetchSettledResolvers.splice(
+            0,
+            this.activeFetchSettledResolvers.length,
+          );
+          for (const resolve of waiters) resolve();
+        }
+      }, 0);
     }
     this.scheduleIdleEvictionIfIdle();
   }
@@ -931,39 +1178,70 @@ export class OpsCanvasTenantSyncStore {
     this.endAuthoritativeSnapshotFetch();
   }
 
-  markPendingResync(): void {
+  markPendingResync(): number {
     this.cancelPendingEviction();
-    this.resyncRequestedSeq += 1;
+    this.genuineResyncRequestedSeq += 1;
     this.requiredResyncFetchEpoch = Math.max(
       this.requiredResyncFetchEpoch,
       this.fetchSeq + 1,
     );
+    return this.genuineResyncRequestedSeq;
   }
 
   /**
-   * R9-03: Arms resync demand for a debounced idle layout-critical SSE signal
-   * and returns its sequence token so immediate unmount before the 250ms
-   * debounce fires can release abandoned idle demand cleanly (0/32 listeners).
+   * R10-02: Arms resync demand ONLY for a positively identified 1:1 companion
+   * `ops-canvas` invalidation paired with `work_item.changed`.
+   */
+  markPendingCompanionResync(): number {
+    this.cancelPendingEviction();
+    this.companionResyncRequestedSeq += 1;
+    this.requiredResyncFetchEpoch = Math.max(
+      this.requiredResyncFetchEpoch,
+      this.fetchSeq + 1,
+    );
+    return this.companionResyncRequestedSeq;
+  }
+
+  /**
+   * R10-02: Handles reverse-order synchronous burst (`ops-canvas` arriving
+   * immediately before its paired `work_item.changed`): reclassifies that exact
+   * single genuine seq token into the companion channel without affecting any
+   * earlier or subsequent genuine invalidations.
+   */
+  reclassifyRecentResyncAsCompanion(genuineSeq: number): number | null {
+    if (
+      this.genuineResyncRequestedSeq === genuineSeq &&
+      this.genuineResyncRequestedSeq > this.genuineResyncServicedSeq
+    ) {
+      this.genuineResyncRequestedSeq -= 1;
+      if (this.staleRefetchArmedSeq === genuineSeq) {
+        this.staleRefetchArmedSeq = null;
+      }
+      this.companionResyncRequestedSeq += 1;
+      return this.companionResyncRequestedSeq;
+    }
+    return null;
+  }
+
+  /**
+   * R9-03 & R10-01: Arms resync demand for a debounced idle layout-critical
+   * SSE signal and returns its sequence token so immediate unmount of the LAST
+   * subscriber before the 250ms debounce fires can release abandoned idle demand
+   * cleanly (0/32 listeners).
    */
   markIdleSsePendingResync(): number {
-    this.cancelPendingEviction();
-    this.resyncRequestedSeq += 1;
-    this.requiredResyncFetchEpoch = Math.max(
-      this.requiredResyncFetchEpoch,
-      this.fetchSeq + 1,
-    );
-    return this.resyncRequestedSeq;
+    return this.markPendingResync();
   }
 
   /**
-   * R9-03: Releases an unserviced idle-SSE resync token on unmount/hide ONLY
-   * when no write-queue work, local deltas, or newer resync demand exists.
-   * Returns `true` when an unserviced idle-SSE demand was released so callers
-   * can mark warm cached queries stale (`refetchType: "none"`) for immediate
-   * replacement GET on remount.
+   * R9-03 & R10-01: Releases an unserviced idle-SSE resync token on last-subscriber
+   * unmount/hide ONLY when no write-queue work, local deltas, or newer resync
+   * demand exists. Returns `true` when an unserviced idle-SSE demand was released
+   * so callers can mark warm cached queries stale (`refetchType: "none"`) + arm
+   * warm-remount lock via `markTenantAbandonedIdleSse`.
    */
   releaseAbandonedIdleSseResync(armedSeq: number): boolean {
-    if (this.resyncServicedSeq >= armedSeq) {
+    if (this.genuineResyncServicedSeq >= armedSeq) {
       this.scheduleIdleEvictionIfIdle();
       return false;
     }
@@ -973,11 +1251,44 @@ export class OpsCanvasTenantSyncStore {
       this.pendingPut ||
       this.resyncBlockedByFailure ||
       this.hasUnconfirmedLayoutDeltas() ||
-      this.resyncRequestedSeq !== armedSeq
+      this.genuineResyncRequestedSeq !== armedSeq
     ) {
       return false;
     }
-    this.resyncServicedSeq = Math.max(this.resyncServicedSeq, armedSeq);
+    this.genuineResyncServicedSeq = Math.max(
+      this.genuineResyncServicedSeq,
+      armedSeq,
+    );
+    if (this.staleRefetchArmedSeq === armedSeq) {
+      this.staleRefetchArmedSeq = null;
+    }
+    this.scheduleIdleEvictionIfIdle();
+    return true;
+  }
+
+  /**
+   * R10-01 & R10-02: Releases an unserviced companion idle-SSE token on
+   * last-subscriber unmount/hide when completely idle.
+   */
+  releaseAbandonedIdleCompanionResync(armedCompanionSeq: number): boolean {
+    if (this.companionResyncServicedSeq >= armedCompanionSeq) {
+      this.scheduleIdleEvictionIfIdle();
+      return false;
+    }
+    if (
+      this.putInFlight ||
+      this.resyncInFlight ||
+      this.pendingPut ||
+      this.resyncBlockedByFailure ||
+      this.hasUnconfirmedLayoutDeltas() ||
+      this.companionResyncRequestedSeq !== armedCompanionSeq
+    ) {
+      return false;
+    }
+    this.companionResyncServicedSeq = Math.max(
+      this.companionResyncServicedSeq,
+      armedCompanionSeq,
+    );
     this.scheduleIdleEvictionIfIdle();
     return true;
   }
@@ -988,7 +1299,9 @@ export class OpsCanvasTenantSyncStore {
   }
 
   clearPendingResync(): void {
-    this.resyncServicedSeq = this.resyncRequestedSeq;
+    this.genuineResyncServicedSeq = this.genuineResyncRequestedSeq;
+    this.companionResyncServicedSeq = this.companionResyncRequestedSeq;
+    this.staleRefetchArmedSeq = null;
   }
 
   /**
@@ -1380,10 +1693,15 @@ export class OpsCanvasTenantSyncStore {
     this.lastAcceptedAuthoritativeSnapshot = withPreciseVp;
 
     if (isFreshForResync) {
-      this.resyncServicedSeq = Math.max(
-        this.resyncServicedSeq,
-        this.resyncRequestedSeq,
+      this.genuineResyncServicedSeq = Math.max(
+        this.genuineResyncServicedSeq,
+        this.genuineResyncRequestedSeq,
       );
+      this.companionResyncServicedSeq = Math.max(
+        this.companionResyncServicedSeq,
+        this.companionResyncRequestedSeq,
+      );
+      this.staleRefetchArmedSeq = null;
     }
 
     this.reconcileWithRemoteSnapshot(withPreciseVp, {
@@ -1576,10 +1894,15 @@ export class OpsCanvasTenantSyncStore {
     if (shouldResumeAfterResyncFailure) {
       this.resyncBlockedByFailure = false;
       this.resyncFailedAtMs = 0;
-      this.resyncServicedSeq = Math.max(
-        this.resyncServicedSeq,
-        this.resyncRequestedSeq,
+      this.genuineResyncServicedSeq = Math.max(
+        this.genuineResyncServicedSeq,
+        this.genuineResyncRequestedSeq,
       );
+      this.companionResyncServicedSeq = Math.max(
+        this.companionResyncServicedSeq,
+        this.companionResyncRequestedSeq,
+      );
+      this.staleRefetchArmedSeq = null;
       this.pendingPutResumeOnFreshSnapshot = true;
     }
 
@@ -2553,9 +2876,9 @@ export class OpsCanvasTenantSyncStore {
         Date.now() - this.resyncFailedAtMs >= 2_000
       ) {
         this.resyncFailedAtMs = Date.now();
-        this.resyncRequestedSeq = Math.max(
-          this.resyncRequestedSeq,
-          this.resyncServicedSeq + 1,
+        this.genuineResyncRequestedSeq = Math.max(
+          this.genuineResyncRequestedSeq,
+          this.genuineResyncServicedSeq + 1,
         );
         void this.drainStandaloneResync(context);
       }
@@ -2580,9 +2903,9 @@ export class OpsCanvasTenantSyncStore {
     this.cancelPendingEviction();
     this.lastPutContext = context;
     this.resyncFailedAtMs = Date.now();
-    this.resyncRequestedSeq = Math.max(
-      this.resyncRequestedSeq,
-      this.resyncServicedSeq + 1,
+    this.genuineResyncRequestedSeq = Math.max(
+      this.genuineResyncRequestedSeq,
+      this.genuineResyncServicedSeq + 1,
     );
     void this.drainStandaloneResync(context);
   }
@@ -2650,30 +2973,31 @@ export class OpsCanvasTenantSyncStore {
   }
 
   /**
-   * Invariant B, Pillar 3 & R9-01/R9-04: Single exclusive resync drain loop.
+   * Invariant B, Pillar 3 & R9-01/R10-02/R10-03: Single exclusive resync drain loop.
    * - Holds `resyncInFlight = true` continuously across chained layout-critical
-   *   resync signals (`resyncRequestedSeq > resyncServicedSeq`).
+   *   resync signals (`genuineResyncRequestedSeq > genuineResyncServicedSeq`).
    * - Awaits an already-in-flight authoritative GET covering `requiredResyncFetchEpoch`
-   *   instead of firing a duplicate GET (Idle-SSE race).
+   *   instead of firing a duplicate GET (Idle-SSE & warm-remount lock).
    * - Ignores superseded GET completions/failures (`fetchEpoch < lastAcceptedAuthoritativeFetchEpoch`)
    *   so an older GET #1 can NEVER overwrite a newer GET #2 (R9-01).
-   * - Prevents starvation when continuous companion `ops-canvas` invalidations
-   *   arrive with unchanged layout/zone topology signature across consecutive GETs
-   *   (R9-04), while always allowing GET #2 when layout/zones genuinely change (R7-02).
+   * - NEVER caps or discards genuine layout-critical invalidation chains (R10-02).
+   * - Restricts anti-starvation short-circuiting STRICTLY to positively identified
+   *   1:1 `work_item.changed` companion bursts (when zero genuine resync is
+   *   pending) after verifying two consecutive GETs carry an identical
+   *   collision-proof canonical layout topology signature (R10-02 & R10-03).
    */
   private async drainPendingResyncs(
     ctx: PendingLayoutPutContext,
   ): Promise<boolean> {
     if (!this.hasPendingResync()) return true;
     const MAX_CONSECUTIVE_RESYNC_FAILURES = 2;
-    const MAX_RESYNC_REDRAINS_PER_WRITE = 3;
     let consecutiveFailures = 0;
-    let redrainCount = 0;
-    let lastResyncLayoutSig: string | null = null;
+    let lastCompanionUnchangedSig: string | null = null;
     this.resyncInFlight = true;
     try {
       while (this.hasPendingResync()) {
-        const targetSeq = this.resyncRequestedSeq;
+        const targetGenuineSeq = this.genuineResyncRequestedSeq;
+        const targetCompanionSeq = this.companionResyncRequestedSeq;
         if (
           this.activeAuthoritativeFetchCount > 0 &&
           this.latestActiveFetchEpoch >= this.requiredResyncFetchEpoch
@@ -2689,7 +3013,8 @@ export class OpsCanvasTenantSyncStore {
           if (this.resyncBlockedByFailure) {
             consecutiveFailures += 1;
             if (
-              this.resyncRequestedSeq > targetSeq &&
+              (this.genuineResyncRequestedSeq > targetGenuineSeq ||
+                this.companionResyncRequestedSeq > targetCompanionSeq) &&
               consecutiveFailures < MAX_CONSECUTIVE_RESYNC_FAILURES
             ) {
               continue;
@@ -2697,13 +3022,13 @@ export class OpsCanvasTenantSyncStore {
             return false;
           }
           if (
-            lastResyncLayoutSig === null &&
+            !this.hasPendingGenuineResync() &&
+            lastCompanionUnchangedSig === null &&
             this.lastAcceptedAuthoritativeSnapshot
           ) {
-            lastResyncLayoutSig = computeLayoutTopologySignature(
+            lastCompanionUnchangedSig = computeLayoutTopologySignature(
               this.lastAcceptedAuthoritativeSnapshot,
             );
-            redrainCount += 1;
           }
         }
 
@@ -2711,9 +3036,13 @@ export class OpsCanvasTenantSyncStore {
         if (resyncResult.ok) {
           consecutiveFailures = 0;
           if (!resyncResult.superseded) {
-            this.resyncServicedSeq = Math.max(
-              this.resyncServicedSeq,
-              targetSeq,
+            this.genuineResyncServicedSeq = Math.max(
+              this.genuineResyncServicedSeq,
+              targetGenuineSeq,
+            );
+            this.companionResyncServicedSeq = Math.max(
+              this.companionResyncServicedSeq,
+              targetCompanionSeq,
             );
           }
           if (!this.hasPendingResync()) {
@@ -2722,30 +3051,29 @@ export class OpsCanvasTenantSyncStore {
           if (resyncResult.superseded) {
             continue;
           }
-          // R9-04: Always allow GET #2 when a signal arrives during GET #1
-          // (preserving R7-02: GET #1 (440) -> GET #2 (580) -> PUT (950/580)).
-          // If a follow-up GET returns the EXACT same layout/zone topology
-          // signature as the previous GET (companion work-item churn) OR we
-          // hit MAX_RESYNC_REDRAINS_PER_WRITE, stop deferring and flush the
-          // queued PUT now, scheduling a non-blocking post-idle refresh.
+          // R10-02: NEVER cap or discard genuine layout-critical invalidations!
+          if (this.hasPendingGenuineResync()) {
+            lastCompanionUnchangedSig = null;
+            continue;
+          }
+          // Only positively identified work_item.changed companion demand remains:
+          // verify canonical layout topology signature across consecutive GETs.
           const currentSig = resyncResult.snapshot
             ? computeLayoutTopologySignature(resyncResult.snapshot)
             : null;
           if (
-            (lastResyncLayoutSig !== null &&
-              currentSig !== null &&
-              currentSig === lastResyncLayoutSig) ||
-            redrainCount >= MAX_RESYNC_REDRAINS_PER_WRITE
+            lastCompanionUnchangedSig !== null &&
+            currentSig !== null &&
+            currentSig === lastCompanionUnchangedSig
           ) {
-            this.resyncServicedSeq = Math.max(
-              this.resyncServicedSeq,
-              this.resyncRequestedSeq,
+            this.companionResyncServicedSeq = Math.max(
+              this.companionResyncServicedSeq,
+              this.companionResyncRequestedSeq,
             );
             this.pendingNonLayoutRefresh = true;
             break;
           }
-          lastResyncLayoutSig = currentSig;
-          redrainCount += 1;
+          lastCompanionUnchangedSig = currentSig;
           continue;
         }
 
@@ -2760,7 +3088,8 @@ export class OpsCanvasTenantSyncStore {
 
         consecutiveFailures += 1;
         if (
-          this.resyncRequestedSeq > targetSeq &&
+          (this.genuineResyncRequestedSeq > targetGenuineSeq ||
+            this.companionResyncRequestedSeq > targetCompanionSeq) &&
           consecutiveFailures < MAX_CONSECUTIVE_RESYNC_FAILURES
         ) {
           continue;
@@ -4117,6 +4446,59 @@ const storesByQueryClient = new WeakMap<
   QueryClient,
   Map<string, OpsCanvasTenantSyncStore>
 >();
+
+// R10-01: Listener-free WeakMap tracking warm cached tenants whose last active
+// SSE subscriber unmounted before an idle-SSE debounce fired. Holds zero
+// QueryCache listeners, zero timers, and zero store instances; consumed on the
+// next warm remount to arm write-queue protection across the replacement GET.
+const abandonedIdleSseTenantsByClient = new WeakMap<QueryClient, Set<string>>();
+
+export function markTenantAbandonedIdleSse(
+  queryClient: QueryClient,
+  tenantId: string,
+): void {
+  const key = opsCanvasSnapshotQueryKey(tenantId);
+  const cachedQuery = queryClient
+    .getQueryCache()
+    .find({ exact: true, queryKey: key });
+  if (!cachedQuery || cachedQuery.state.data === undefined) {
+    abandonedIdleSseTenantsByClient.get(queryClient)?.delete(tenantId);
+    return;
+  }
+  void queryClient.invalidateQueries({
+    exact: true,
+    queryKey: key,
+    refetchType: "none",
+  });
+  let set = abandonedIdleSseTenantsByClient.get(queryClient);
+  if (!set) {
+    set = new Set();
+    abandonedIdleSseTenantsByClient.set(queryClient, set);
+  }
+  set.add(tenantId);
+}
+
+export function hasTenantAbandonedIdleSse(
+  queryClient: QueryClient,
+  tenantId: string,
+): boolean {
+  return Boolean(
+    abandonedIdleSseTenantsByClient.get(queryClient)?.has(tenantId),
+  );
+}
+
+export function consumeTenantAbandonedIdleSse(
+  queryClient: QueryClient,
+  tenantId: string,
+): boolean {
+  const set = abandonedIdleSseTenantsByClient.get(queryClient);
+  if (!set || !set.has(tenantId)) return false;
+  set.delete(tenantId);
+  if (set.size === 0) {
+    abandonedIdleSseTenantsByClient.delete(queryClient);
+  }
+  return true;
+}
 
 /**
  * R8-07: Non-creating lookup for late mutation callbacks / error rollbacks.

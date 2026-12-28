@@ -10,6 +10,7 @@ import {
 } from "./ops-canvas-model";
 import {
   type OpsCanvasTenantSyncStore,
+  computeLayoutTopologySignature,
   getOpsCanvasTenantSyncStore,
   normalizeOpsCanvasSnapshot,
   opsCanvasSnapshotQueryKey,
@@ -3127,14 +3128,15 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-28T16:00:01Z" });
     await flushMicrotasks();
 
-    // [R9-04] Continuous companion `ops-canvas` invalidations during EVERY GET
-    // (changing revision/status, unchanged layout/zone topology) MUST NOT starve
-    // queued layout PUTs — dispatches after 2 GETs!
+    // [R9-04 & R10-02] Continuous positively-identified companion `ops-canvas`
+    // invalidations during EVERY GET (changing revision/status, unchanged
+    // canonical layout/zone topology) MUST NOT starve queued layout PUTs —
+    // dispatches after 2 GETs!
     store.recordNodePos("task:t1", 960, 80);
     store.scheduleLayoutPut(ctx);
     await flushMicrotasks();
     expect(putBodies.length).toBe(3);
-    store.markPendingResync();
+    store.markPendingCompanionResync();
     store.recordNodePos("task:t1", 975, 80);
     store.scheduleLayoutPut(ctx);
     putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-28T16:00:02Z" });
@@ -3143,7 +3145,7 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     expect(getsBeforeR904).toBe(2); // GET #1 of R9-04 is now held
 
     // Emit companion invalidation during GET #1 -> resolve with unchanged layout
-    store.markPendingResync();
+    store.markPendingCompanionResync();
     getHandlers[1]!.resolve({
       ...snap580,
       layout: {
@@ -3159,7 +3161,7 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     expect(getHandlers.length).toBe(3); // GET #2 runs to verify
 
     // Emit ANOTHER companion invalidation during GET #2 -> resolve with same layout
-    store.markPendingResync();
+    store.markPendingCompanionResync();
     getHandlers[2]!.resolve({
       ...snap580,
       layout: {
@@ -3311,6 +3313,330 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     unsub();
     await new Promise((r) => setTimeout(r, 20));
     expect(peekOpsCanvasTenantSyncStore(queryClient, tenantId)).toBeUndefined();
+    expect(
+      (queryClient.getQueryCache() as unknown as { listeners: Set<unknown> })
+        .listeners.size,
+    ).toBe(0);
+  });
+
+  it("[R10-02, R10-03] never caps or discards genuine layout invalidation chains (440->440->580, 5-hop 440->480->520->560->580, combined zone+membership+viewport) and enforces collision-proof complete topology signatures", async () => {
+    // [R10-03] Collision resistance + field completeness of computeLayoutTopologySignature
+    const base = makeBaseSnapshot();
+    const twoGroupSnap: OpsCanvasSnapshotResponse = {
+      ...base,
+      layout: {
+        ...base.layout,
+        groups: [
+          {
+            height: 260,
+            id: "grp_a",
+            label: "Group A",
+            nodeIds: ["task:t1"],
+            width: 440,
+            x: 100,
+            y: 40,
+          },
+          {
+            height: 260,
+            id: "grp_b",
+            label: "Group B",
+            nodeIds: [],
+            width: 320,
+            x: 600,
+            y: 40,
+          },
+        ],
+      },
+    };
+    const collidingLabelSnap: OpsCanvasSnapshotResponse = {
+      ...base,
+      layout: {
+        ...base.layout,
+        groups: [
+          {
+            height: 260,
+            id: "grp_a",
+            label: "Group A,,[task:t1];grp_b:600,40,320,260,Group B,,[]",
+            nodeIds: ["task:t1"],
+            width: 440,
+            x: 100,
+            y: 40,
+          },
+        ],
+      },
+    };
+    expect(computeLayoutTopologySignature(twoGroupSnap)).not.toBe(
+      computeLayoutTopologySignature(collidingLabelSnap),
+    );
+
+    const baseSig = computeLayoutTopologySignature(base);
+    // Volatile-only changes MUST NOT change signature
+    expect(
+      computeLayoutTopologySignature({
+        ...base,
+        generatedAt: "2026-12-29T00:00:00Z",
+        nodes: base.nodes.map((n) => ({
+          ...n,
+          status: "done",
+          summary: "Volatile status changed",
+          updatedAt: "2026-12-29T00:00:00Z",
+        })),
+        revision: "rev-volatile-only",
+      }),
+    ).toBe(baseSig);
+
+    // Persisted layout.version change MUST change signature
+    expect(
+      computeLayoutTopologySignature({
+        ...base,
+        layout: { ...base.layout, version: (base.layout.version ?? 1) + 1 },
+      }),
+    ).not.toBe(baseSig);
+
+    // Persisted node roomId membership identity change MUST change signature
+    const withRoomBase: OpsCanvasSnapshotResponse = {
+      ...base,
+      nodes: [
+        ...base.nodes,
+        {
+          blockedBy: [],
+          id: "room:r1",
+          kind: "room",
+          roomId: "r1",
+          status: "waiting",
+          summary: "Room 1",
+          title: "Room 1",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+      ],
+      zones: [
+        {
+          archivedAt: undefined,
+          color: "#6366f1",
+          createdAt: "2026-12-28T10:00:00Z",
+          memberAgentIds: [],
+          memberRoomIds: ["r1"],
+          mountedSlotCount: 1,
+          paused: false,
+          sharedWikiRefs: [],
+          title: "Alpha",
+          updatedAt: "2026-12-28T10:00:00Z",
+          zoneId: "pzone_alpha",
+        },
+      ],
+    };
+    const roomBaseSig = computeLayoutTopologySignature(withRoomBase);
+    expect(
+      computeLayoutTopologySignature({
+        ...withRoomBase,
+        nodes: withRoomBase.nodes.map((n) =>
+          n.id === "room:r1" ? { ...n, roomId: "r1_rebound" } : n,
+        ),
+      }),
+    ).not.toBe(roomBaseSig);
+
+    // Persisted zone sharedWikiRefs change MUST change signature
+    expect(
+      computeLayoutTopologySignature({
+        ...withRoomBase,
+        zones: [
+          {
+            ...withRoomBase.zones![0]!,
+            sharedWikiRefs: [
+              {
+                documentId: "doc_1",
+                kind: "document",
+                readOnly: true,
+                refId: "ref_1",
+                title: "Spec",
+              },
+            ],
+          },
+        ],
+      }),
+    ).not.toBe(roomBaseSig);
+
+    // [R10-02a/b/c] Genuine layout-critical invalidation chains MUST drain 100%
+    // without ever capping or breaking early on identical intermediate widths!
+    const tenantId = "t_r10_genuine_chains";
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+    const unsub = store.subscribe(() => {});
+    commitAuthoritativeGet(store, queryClient, key, withRoomBase);
+
+    const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+    const putResolvers: Array<
+      (layout: OpsCanvasSnapshotResponse["layout"]) => void
+    > = [];
+    const getHandlers: Array<{
+      resolve: (snap: OpsCanvasSnapshotResponse) => void;
+    }> = [];
+
+    const mockClient = {
+      api: {
+        GET: () =>
+          new Promise((resolve) => {
+            getHandlers.push({ resolve: (data) => resolve({ data }) });
+          }),
+        PUT: (_path: string, opts: { body: unknown }) => {
+          const layout = opts.body as OpsCanvasSnapshotResponse["layout"];
+          putBodies.push(layout);
+          return new Promise((resolve) => {
+            putResolvers.push((data) => resolve({ data }));
+          });
+        },
+      },
+    } as unknown as Parameters<
+      OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+    >[0]["client"];
+
+    const ctx = {
+      client: mockClient,
+      fallbackLens: "topology" as const,
+      fallbackViewport: { x: 0, y: 0, zoom: 1 },
+      onError: () => {},
+      queryClient,
+      stageSize: { height: 800, width: 1200 },
+    };
+
+    const withWidth = (
+      width: number,
+      rev: string,
+      taskX: number,
+    ): OpsCanvasSnapshotResponse => ({
+      ...withRoomBase,
+      layout: {
+        ...withRoomBase.layout,
+        groups: withRoomBase.layout.groups.map((g) =>
+          g.id === "grp_plain" ? { ...g, width } : g,
+        ),
+        nodes: {
+          ...withRoomBase.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: taskX, y: 80 },
+        },
+      },
+      revision: rev,
+    });
+
+    // R10-02a: Standalone genuine sequence 440 -> 440 -> 580 MUST dispatch 950/580!
+    store.recordNodePos("task:t1", 900, 80);
+    store.scheduleLayoutPut(ctx);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(1);
+    store.markPendingResync();
+    store.recordNodePos("task:t1", 950, 80);
+    store.scheduleLayoutPut(ctx);
+    putResolvers[0]!({ ...putBodies[0]!, updatedAt: "2026-12-28T18:00:00Z" });
+    await flushMicrotasks();
+    expect(getHandlers.length).toBe(1);
+
+    // GET #1 returns 440 while genuine signal #2 arrives
+    store.markPendingResync();
+    getHandlers[0]!.resolve(withWidth(440, "rev-a1", 900));
+    await flushMicrotasks();
+    expect(getHandlers.length).toBe(2);
+    expect(putBodies.length).toBe(1);
+
+    // GET #2 ALSO returns 440 while genuine signal #3 arrives -> MUST NOT break early!
+    store.markPendingResync();
+    getHandlers[1]!.resolve(withWidth(440, "rev-a2", 900));
+    await flushMicrotasks();
+    expect(getHandlers.length).toBe(3);
+    expect(putBodies.length).toBe(1);
+
+    // GET #3 returns 580 -> dispatches 950/580!
+    getHandlers[2]!.resolve(withWidth(580, "rev-a3", 900));
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(2);
+    expect(putBodies[1]!.nodes["task:t1"]?.x).toBe(950);
+    expect(putBodies[1]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      580,
+    );
+    putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-28T18:00:01Z" });
+    await flushMicrotasks();
+
+    // R10-02b: Standalone genuine 5-hop sequence 440 -> 480 -> 520 -> 560 -> 580
+    // MUST drain all 5 hops and dispatch 970/580 (NEVER 970/560)!
+    store.recordNodePos("task:t1", 960, 80);
+    store.scheduleLayoutPut(ctx);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(3);
+    store.markPendingResync();
+    store.recordNodePos("task:t1", 970, 80);
+    store.scheduleLayoutPut(ctx);
+    putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-28T18:00:02Z" });
+    await flushMicrotasks();
+
+    const widths = [440, 480, 520, 560, 580];
+    for (let i = 0; i < widths.length; i += 1) {
+      expect(getHandlers.length).toBe(4 + i);
+      expect(putBodies.length).toBe(3);
+      if (i < widths.length - 1) {
+        store.markPendingResync();
+      }
+      getHandlers[3 + i]!.resolve(withWidth(widths[i]!, `rev-b${i}`, 960));
+      await flushMicrotasks();
+    }
+    expect(putBodies.length).toBe(4);
+    expect(putBodies[3]!.nodes["task:t1"]?.x).toBe(970);
+    expect(putBodies[3]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      580,
+    );
+    putResolvers[3]!({ ...putBodies[3]!, updatedAt: "2026-12-28T18:00:03Z" });
+    await flushMicrotasks();
+
+    // R10-02c: Combined zone-frame + membership + viewport genuine invalidation
+    // chain -> preserves every remote change!
+    store.recordNodePos("task:t1", 980, 80);
+    store.scheduleLayoutPut(ctx);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(5);
+    store.markPendingResync();
+    store.recordNodePos("task:t1", 990, 80);
+    store.scheduleLayoutPut(ctx);
+    putResolvers[4]!({ ...putBodies[4]!, updatedAt: "2026-12-28T18:00:04Z" });
+    await flushMicrotasks();
+    const baseIdx = getHandlers.length - 1;
+    // Hop 1: same layout while signal #2 arrives
+    store.markPendingResync();
+    getHandlers[baseIdx]!.resolve(withWidth(580, "rev-c1", 980));
+    await flushMicrotasks();
+    // Hop 2: zone frame + membership + viewport update
+    getHandlers[baseIdx + 1]!.resolve({
+      ...withWidth(610, "rev-c2", 980),
+      layout: {
+        ...withWidth(610, "rev-c2", 980).layout,
+        viewport: { x: -45, y: -30, zoom: 0.92 },
+      },
+      zones: [
+        {
+          ...withRoomBase.zones![0]!,
+          memberRoomIds: ["r1", "r99"],
+          title: "Alpha Updated",
+        },
+      ],
+    });
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(6);
+    expect(putBodies[5]!.nodes["task:t1"]?.x).toBe(990);
+    expect(putBodies[5]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      610,
+    );
+    expect(putBodies[5]!.viewport).toEqual({ x: -45, y: -30, zoom: 0.92 });
+    expect(
+      queryClient
+        .getQueryData<OpsCanvasSnapshotResponse>(key)
+        ?.zones?.find((z) => z.zoneId === "pzone_alpha")?.memberRoomIds,
+    ).toEqual(["r1", "r99"]);
+    putResolvers[5]!({ ...putBodies[5]!, updatedAt: "2026-12-28T18:00:05Z" });
+    await flushMicrotasks();
+
+    unsub();
+    await new Promise((r) => setTimeout(r, 20));
     expect(
       (queryClient.getQueryCache() as unknown as { listeners: Set<unknown> })
         .listeners.size,
