@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   LocalVaultsBridge,
   buildSafeObsidianOpenUri,
+  buildWindowsCliCmdWrapper,
   createDaemonControlRequester,
   resolveDaemonControlSocketPath,
   type DaemonControlRequester,
@@ -188,6 +189,61 @@ describe("LocalVaultsBridge security and native interop", () => {
     expect(existsSync(installed.lingerxPath)).toBe(true);
     if (process.platform !== "win32") {
       expect(readlinkSync(installed.lingerPath)).toBe(fakeDaemonV2);
+    }
+  });
+
+  it("builds pure-ASCII DisableDelayedExpansion Windows CLI wrappers using %~dp0 when sharing a root and escapes % on fallback (#3031)", () => {
+    // Standard install with CJK username, !VAR!, %OS%, and batch metacharacters:
+    // relative path cancels the shared prefix into pure 7-bit ASCII matching NSIS.
+    const standard = buildWindowsCliCmdWrapper(
+      "c:\\Users\\\u6d4b\u8bd5!HIJACK_VAR!100%OS%&(1)\\AppData\\Local\\Programs\\LingerX\\bin",
+      "C:\\Users\\\u6d4b\u8bd5!HIJACK_VAR!100%OS%&(1)\\AppData\\Local\\Programs\\LingerX\\resources\\computer\\linger-computer-daemon.exe",
+    );
+    expect(standard).toBe(
+      '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%~dp0..\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n',
+    );
+
+    // Hot-updated daemon under the same user profile with extended-length prefix:
+    const hotUpdated = buildWindowsCliCmdWrapper(
+      "C:\\Users\\\u6d4b\u8bd5\\AppData\\Local\\Programs\\LingerX\\bin",
+      "\\\\?\\C:\\Users\\\u6d4b\u8bd5\\.lingerx\\store\\runtime\\daemon\\abc123\\linger-computer-daemon.exe",
+    );
+    expect(hotUpdated).toBe(
+      '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%~dp0..\\..\\..\\..\\..\\.lingerx\\store\\runtime\\daemon\\abc123\\linger-computer-daemon.exe" cli %*\r\n',
+    );
+
+    // Cross-drive fallback keeps DisableDelayedExpansion and doubles literal "%".
+    const crossDrive = buildWindowsCliCmdWrapper(
+      "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\bin",
+      "D:\\Tools\\dir_100%OS%_!HIJACK!\\linger-computer-daemon.exe",
+    );
+    expect(crossDrive).toBe(
+      '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"D:\\Tools\\dir_100%%OS%%_!HIJACK!\\linger-computer-daemon.exe" cli %*\r\n',
+    );
+
+    // Cross-UNC-share fallback must not emit invalid "..\\.." above share root.
+    const crossShare = buildWindowsCliCmdWrapper(
+      "\\\\server\\share1\\LingerX\\bin",
+      "\\\\server\\share2\\LingerX\\linger-computer-daemon.exe",
+    );
+    expect(crossShare).toBe(
+      '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"\\\\server\\share2\\LingerX\\linger-computer-daemon.exe" cli %*\r\n',
+    );
+
+    // Reject control characters and embedded quotes that could inject batch lines.
+    for (const badPath of [
+      "",
+      'C:\\evil" & calc.exe',
+      "C:\\evil\r\ncalc.exe",
+      "C:\\evil\ncalc.exe",
+      "C:\\evil\0daemon.exe",
+    ]) {
+      expect(() =>
+        buildWindowsCliCmdWrapper(
+          "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\bin",
+          badPath,
+        ),
+      ).toThrow();
     }
   });
 });

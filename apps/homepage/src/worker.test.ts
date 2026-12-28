@@ -803,6 +803,7 @@ describe("Cloudflare Worker routes, Ed25519 fail-closed, caching & security", ()
       "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LingerX",
     );
     expect(ps1).toContain("lingerx.cmd");
+    expect(ps1).toContain("setlocal DisableDelayedExpansion");
     expect(ps1).toContain("windows-x64-portable.zip");
 
     // Ensure no PowerShell-level `exit` statement exists (which would close the user's shell).

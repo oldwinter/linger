@@ -871,7 +871,10 @@ export class LocalVaultsBridge {
           }
         }
         if (platform === "win32") {
-          const shim = `@echo off\r\n"${status.daemonPath}" cli %*\r\n`;
+          const shim = buildWindowsCliCmdWrapper(
+            status.targetDir,
+            status.daemonPath,
+          );
           writeFileSync(linkPath, shim, "utf8");
         } else {
           try {
@@ -897,6 +900,56 @@ export class LocalVaultsBridge {
       };
     }
   }
+}
+
+function stripWindowsExtendedPathPrefix(filePath: string): string {
+  if (filePath.startsWith("\\\\?\\UNC\\")) {
+    return `\\\\${filePath.slice("\\\\?\\UNC\\".length)}`;
+  }
+  if (filePath.startsWith("\\\\?\\")) {
+    return filePath.slice("\\\\?\\".length);
+  }
+  return filePath;
+}
+
+/**
+ * Builds a Windows cmd.exe CLI wrapper (`linger.cmd` / `lingerx.cmd`) that
+ * disables delayed expansion (blocking `!VAR!` expansion in both `%~dp0` and
+ * `%*`) and resolves the daemon relative to `%~dp0` whenever both paths share
+ * a Windows root, avoiding ANSI/UTF-8 console codepage mismatches on non-ASCII
+ * user profile paths and escaping any literal `%` characters as `%%`.
+ */
+export function buildWindowsCliCmdWrapper(
+  targetDir: string,
+  daemonPath: string,
+): string {
+  if (!daemonPath.trim() || /[\r\n"\0]/.test(daemonPath)) {
+    throw new Error(
+      "Refusing to generate Windows CLI wrapper for invalid daemon path.",
+    );
+  }
+  const normalizedTargetDir = stripWindowsExtendedPathPrefix(
+    targetDir,
+  ).replaceAll("/", "\\");
+  const normalizedDaemonPath = stripWindowsExtendedPathPrefix(
+    daemonPath,
+  ).replaceAll("/", "\\");
+  const targetRoot = path.win32.parse(normalizedTargetDir).root.toLowerCase();
+  const daemonRoot = path.win32.parse(normalizedDaemonPath).root.toLowerCase();
+  const relativeDaemon = path.win32.relative(
+    normalizedTargetDir,
+    normalizedDaemonPath,
+  );
+  const canUseRelative =
+    targetRoot.endsWith("\\") &&
+    targetRoot === daemonRoot &&
+    relativeDaemon.length > 0 &&
+    !path.win32.isAbsolute(relativeDaemon) &&
+    !relativeDaemon.startsWith("\\\\");
+  const targetExpr = canUseRelative
+    ? `%~dp0${relativeDaemon.replaceAll("%", "%%")}`
+    : normalizedDaemonPath.replaceAll("%", "%%");
+  return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${targetExpr}" cli %*\r\n`;
 }
 
 /**

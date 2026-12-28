@@ -53,6 +53,7 @@ for token in \
   'windows_x86_64_sha256' \
   'windows_x86_64_size' \
   'LingerX.lnk' \
+  'setlocal DisableDelayedExpansion' \
   'Uninstall\LingerX'; do
   grep -Fq "$token" "$INSTALL_PS1" || fail "install.ps1 missing required token: $token"
 done
