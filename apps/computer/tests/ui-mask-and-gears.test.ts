@@ -4726,3 +4726,472 @@ it("isolates shared-promise waiters, timer-joined retry completions, and disable
     }
   }
 }, 60_000);
+
+it("preserves direct transport ownership across joined timers, readiness signals, unhashable prompts, and accessor-backed wire controls in real Pi 1.5.2", async () => {
+  const { THINKING_GEAR_REACTION_TOKENS, registerThinkingBudgetGears } =
+    await loadPiMcp();
+  const piAgentDir = realpathSync(
+    path.resolve(
+      import.meta.dirname,
+      "../node_modules/@earendil-works/pi-coding-agent",
+    ),
+  );
+  const { stream } = (await import(
+    pathToFileURL(
+      path.resolve(piAgentDir, "../pi-ai/dist/api/openai-completions.js"),
+    ).href
+  )) as {
+    stream: (
+      model: Record<string, unknown>,
+      context: Record<string, unknown>,
+      options: Record<string, unknown>,
+    ) => { result: () => Promise<Record<string, unknown>> };
+  };
+
+  interface GearHandle {
+    h: Record<string, Handler>;
+    model: Record<string, unknown>;
+    next: () => unknown;
+  }
+  const makeGear = (model: Record<string, unknown>): GearHandle => {
+    const h: Record<string, Handler> = {};
+    expect(
+      registerThinkingBudgetGears(
+        {
+          on(name: string, fn: Handler) {
+            h[name] = fn;
+          },
+        },
+        {
+          enabled: true,
+          budget: {
+            field: "reasoning_budget",
+            model: `${String(model.provider)}/${String(model.id)}`,
+          },
+        },
+      ),
+    ).toBe(true);
+    const clean = () =>
+      h.tool_result?.({
+        toolName: "mcp__computer__ui_exec",
+        content: [{ type: "text", text: "ok" }],
+      });
+    clean();
+    return {
+      h,
+      model,
+      next() {
+        h.agent_end?.({});
+        h.agent_start?.({});
+        clean();
+        const out = h.before_provider_request?.(
+          { payload: { max_tokens: 4096 } },
+          { model },
+        ) as Record<string, unknown> | undefined;
+        h.session_shutdown?.({});
+        return out?.reasoning_budget ?? null;
+      },
+    };
+  };
+
+  const makeDeferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  };
+
+  const delayMs = (ms: number) =>
+    new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  // 1. Joined-timer retry isolation: awaiting a timer created during A's
+  // payload hook inside B's Promise.all completion must never retire A's
+  // live retry across 409, 429, 500, or 403 (x-should-retry: true).
+  for (const mode of ["retry-control", "retry-join"] as const) {
+    for (const firstStatus of [409, 429, 500, 403] as const) {
+      const seen = makeDeferred();
+      let aTimer: Promise<void> | undefined;
+      let attempts = 0;
+      const server = createServer((req, res) => {
+        void (async () => {
+          for await (const chunk of req) {
+            void chunk;
+          }
+          const id = String(req.headers["x-who"] ?? "");
+          if (id === "A") attempts += 1;
+          const status = id === "B" ? 500 : attempts === 1 ? firstStatus : 422;
+          res.writeHead(status, {
+            "content-type": "application/json",
+            "retry-after-ms": "180",
+            ...(status === 403 ? { "x-should-retry": "true" } : {}),
+          });
+          res.end(JSON.stringify({ error: { message: "fixture", status } }));
+          if (id === "A" && attempts === 1) seen.resolve();
+        })();
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      try {
+        const addr = server.address() as AddressInfo;
+        const a = makeGear({
+          provider: "localmodels-lib-a",
+          id: "qwen",
+          api: "openai-completions",
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 65536,
+          maxTokens: 8192,
+        });
+        const runCall = async (id: "A" | "B") => {
+          const result = stream(
+            a.model,
+            { messages: [{ role: "user", content: id, timestamp: 12345 }] },
+            {
+              apiKey: "fixture",
+              headers: { "x-who": id },
+              maxTokens: 4096,
+              reasoningEffort: "high",
+              maxRetries: id === "A" ? 1 : 0,
+              maxRetryDelayMs: 500,
+              onPayload: (payload: Record<string, unknown>) => {
+                if (id === "B") {
+                  payload.reasoning_budget = THINKING_GEAR_REACTION_TOKENS;
+                }
+                const out =
+                  a.h.before_provider_request?.(
+                    { payload },
+                    { model: a.model },
+                  ) ?? payload;
+                if (id === "A") aTimer = delayMs(80);
+                return out;
+              },
+              onResponse: (r: unknown) =>
+                a.h.after_provider_response?.(r, { model: a.model }),
+            },
+          ).result();
+          const msg =
+            id === "B"
+              ? (
+                  await Promise.all([
+                    result,
+                    mode === "retry-join" && aTimer ? aTimer : delayMs(80),
+                  ])
+                )[0]
+              : await result;
+          a.h.message_start?.({ message: msg }, { model: a.model });
+          a.h.message_end?.({ message: msg }, { model: a.model });
+        };
+
+        const callA = runCall("A");
+        await seen.promise;
+        await runCall("B");
+        await callA;
+        expect(attempts, `${mode}/${firstStatus} attempts`).toBe(2);
+        expect(a.next(), `${mode}/${firstStatus}`).toBeNull();
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  }
+
+  // 2. Readiness signals and unhashable prompts (message getter / nested
+  // toJSON) must never allow an independent unhooked POST with a distinct
+  // prompt to claim A's injected attempt.
+  for (const mode of [
+    "plain",
+    "signal",
+    "fetch-created-signal",
+    "getter",
+    "tojson",
+  ] as const) {
+    for (const reject of ["A", "B"] as const) {
+      const seen = makeDeferred();
+      let fetchReady: Promise<void> | undefined;
+      let calls = 0;
+      let atHook = 0;
+      const server = createServer((req, res) => {
+        void (async () => {
+          for await (const chunk of req) {
+            void chunk;
+          }
+          const id = String(req.headers["x-who"] ?? "");
+          const status = id === reject ? 422 : 200;
+          if (status === 200) {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end(
+              'data: {"id":"ok","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+            );
+          } else {
+            res.writeHead(422, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({ error: { message: "fixture", status: 422 } }),
+            );
+          }
+        })();
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      try {
+        const addr = server.address() as AddressInfo;
+        const a = makeGear({
+          provider: "localmodels-lib-a",
+          id: "qwen",
+          api: "openai-completions",
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 65536,
+          maxTokens: 8192,
+        });
+        const callA = (async () => {
+          const msg = await stream(
+            a.model,
+            { messages: [{ role: "user", content: "A", timestamp: 12345 }] },
+            {
+              apiKey: "fixture",
+              headers: { "x-who": "A" },
+              maxTokens: 4096,
+              reasoningEffort: "high",
+              maxRetries: 0,
+              fetch: async (...args: Parameters<typeof fetch>) => {
+                if (mode === "signal") {
+                  seen.resolve();
+                } else if (mode === "fetch-created-signal") {
+                  const inner = makeDeferred();
+                  fetchReady = inner.promise;
+                  seen.resolve();
+                  inner.resolve();
+                }
+                await delayMs(65);
+                return fetch(...args);
+              },
+              onPayload: (payload: Record<string, unknown>) => {
+                const firstMsg = (
+                  payload.messages as Array<Record<string, unknown>>
+                )[0];
+                if (!firstMsg) throw new Error("missing first message");
+                if (mode === "getter") {
+                  Object.defineProperty(firstMsg, "extra", {
+                    enumerable: true,
+                    get() {
+                      calls += 1;
+                      return 7;
+                    },
+                  });
+                } else if (mode === "tojson") {
+                  firstMsg.extra = {
+                    toJSON() {
+                      calls += 1;
+                      return 7;
+                    },
+                  };
+                }
+                const out =
+                  a.h.before_provider_request?.(
+                    { payload },
+                    { model: a.model },
+                  ) ?? payload;
+                atHook = calls;
+                return out;
+              },
+              onResponse: (r: unknown) =>
+                a.h.after_provider_response?.(r, { model: a.model }),
+            },
+          ).result();
+          a.h.message_start?.({ message: msg }, { model: a.model });
+          a.h.message_end?.({ message: msg }, { model: a.model });
+        })();
+
+        if (mode === "signal" || mode === "fetch-created-signal") {
+          await seen.promise;
+          if (fetchReady) await fetchReady;
+        } else {
+          await delayMs(10);
+        }
+        const res = await fetch(`${String(a.model.baseUrl)}/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-who": "B" },
+          body: JSON.stringify({
+            model: "qwen",
+            messages: [{ role: "user", content: "B" }],
+            reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+            max_tokens: 4096,
+          }),
+        });
+        await res.text();
+        await callA;
+
+        if (mode === "getter" || mode === "tojson") {
+          expect(atHook, `${mode}/${reject} before serialization`).toBe(0);
+          expect(calls, `${mode}/${reject} total evaluations`).toBe(1);
+        }
+        expect(a.next(), `${mode}/${reject}`).toBe(
+          reject === "A" ? null : THINKING_GEAR_REACTION_TOKENS,
+        );
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  }
+
+  // 3. Excluded, disabled, explicit-getter, and injected payloads must never
+  // evaluate stateful accessors during before_provider_request or alter wire
+  // controls on serialization.
+  for (const mode of [
+    "access-control",
+    "access-control-nested",
+    "access-sibling",
+    "access-sibling-nested",
+    "access-disabled",
+    "access-disabled-nested",
+    "access-enabled-explicit",
+    "access-enabled-explicit-nested",
+    "access-injected-extra",
+  ] as const) {
+    const disabled = mode.includes("disabled");
+    const nested = mode.endsWith("nested");
+    const injectedExtra = mode === "access-injected-extra";
+    const wire: Array<{
+      id: string;
+      budget: unknown;
+      enableThinking: unknown;
+      extra: unknown;
+    }> = [];
+    let calls = 0;
+    let atHook = 0;
+    const server = createServer((req, res) => {
+      void (async () => {
+        let body = "";
+        for await (const chunk of req) {
+          body += String(chunk);
+        }
+        const id = String(req.headers["x-who"] ?? "");
+        const parsed = JSON.parse(body) as {
+          reasoning_budget?: unknown;
+          chat_template_kwargs?: { enable_thinking?: unknown };
+          extra?: unknown;
+        };
+        wire.push({
+          id,
+          budget: parsed.reasoning_budget,
+          enableThinking: parsed.chat_template_kwargs?.enable_thinking,
+          extra: parsed.extra,
+        });
+        if (id === "C") {
+          res.writeHead(422, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({ error: { message: "fixture", status: 422 } }),
+          );
+        } else {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(
+            'data: {"id":"ok","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          );
+        }
+      })();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    try {
+      const addr = server.address() as AddressInfo;
+      const a = makeGear({
+        provider: "localmodels-lib-a",
+        id: "qwen",
+        api: "openai-completions",
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 65536,
+        maxTokens: 8192,
+      });
+      const otherModel = { ...a.model, provider: "localmodels-lib-b" };
+      const b = disabled
+        ? makeGear(otherModel)
+        : mode.startsWith("access-sibling")
+          ? { h: a.h, model: otherModel }
+          : a;
+
+      const runCall = async (id: "B" | "C") => {
+        const msg = await stream(
+          b.model,
+          { messages: [{ role: "user", content: id, timestamp: 12345 }] },
+          {
+            apiKey: "fixture",
+            headers: { "x-who": id },
+            maxTokens: 4096,
+            reasoningEffort: "high",
+            maxRetries: 0,
+            onPayload: (payload: Record<string, unknown>) => {
+              if (id === "B") {
+                if (injectedExtra) {
+                  Object.defineProperty(payload, "extra", {
+                    enumerable: true,
+                    get() {
+                      calls += 1;
+                      return calls;
+                    },
+                  });
+                } else if (nested) {
+                  payload.reasoning_budget = THINKING_GEAR_REACTION_TOKENS;
+                  payload.chat_template_kwargs = {
+                    get enable_thinking() {
+                      calls += 1;
+                      return calls === 1;
+                    },
+                  };
+                } else {
+                  Object.defineProperty(payload, "reasoning_budget", {
+                    enumerable: true,
+                    get() {
+                      calls += 1;
+                      return 95 + calls;
+                    },
+                  });
+                }
+                if (mode.startsWith("access-control")) return payload;
+              }
+              const out =
+                b.h.before_provider_request?.(
+                  { payload },
+                  { model: b.model },
+                ) ?? payload;
+              atHook = calls;
+              return out;
+            },
+            onResponse: (r: unknown) =>
+              b.h.after_provider_response?.(r, { model: b.model }),
+          },
+        ).result();
+        b.h.message_start?.({ message: msg }, { model: b.model });
+        b.h.message_end?.({ message: msg }, { model: b.model });
+      };
+
+      if (disabled) await runCall("C");
+      await runCall("B");
+      const last = wire.at(-1);
+      expect(atHook, `${mode} before serialization`).toBe(0);
+      expect(calls, `${mode} total getter calls`).toBe(1);
+      expect(last?.budget, `${mode} wire budget`).toBe(
+        THINKING_GEAR_REACTION_TOKENS,
+      );
+      if (nested) {
+        expect(last?.enableThinking, `${mode} wire enable_thinking`).toBe(true);
+      }
+      if (injectedExtra) {
+        expect(last?.extra, `${mode} wire extra`).toBe(1);
+      }
+      a.h.session_shutdown?.({});
+      if (disabled) b.h.session_shutdown?.({});
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+}, 60_000);
