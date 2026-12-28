@@ -676,6 +676,7 @@ export interface LingerPointChatOverlayApi {
 }
 
 export interface LingerPointChatCardApi {
+  readonly regionLabels: typeof import("../i18n/locales/point-chat-card.json");
   readonly platform: PointChatPlatform;
   readonly surface: PointChatSurface;
   readonly shadowInset: number;

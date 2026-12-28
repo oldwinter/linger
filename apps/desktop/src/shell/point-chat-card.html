@@ -430,6 +430,7 @@
 
       /* ── Inline Context Inspector Drawer ── */
       .region-preview {
+        flex: none;
         margin: 0 12px 6px;
         color: var(--secondary);
         font: 500 11px/1.4 var(--font-sans);
@@ -1376,7 +1377,9 @@
         padding: 4px 7px 3px 9px;
       }
 
-      main.panel[data-stage="composer"][data-compact="true"] .toggle-pill {
+      main.panel[data-stage="composer"][data-compact="true"]
+        .context-strip
+        .toggle-pill {
         display: none;
       }
 
@@ -2991,7 +2994,8 @@
       const regionNotice = document.getElementById("region-notice");
       const renderRegionPreview = () => {
         const preview = cardState.regionPreview;
-        const labels = api()?.regionLabels?.[MESSAGES.language];
+        const dict = api()?.regionLabels;
+        const labels = dict?.[MESSAGES.language] ?? dict?.en;
         regionPreview.hidden = !preview || !labels;
         const before = safeDataImageUrl(preview?.beforeDataUrl);
         const after = safeDataImageUrl(cardState.capture?.screenshotDataUrl);

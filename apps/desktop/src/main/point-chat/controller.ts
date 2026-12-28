@@ -712,8 +712,14 @@ export class PointChatController implements Module, PointChatDesktopHost {
     };
   }
 
+  #releaseBefore(): void {
+    if (!this.#region?.before) return;
+    this.#region.before.shot.bytes.fill(0);
+    this.#region.before = undefined;
+  }
+
   #clearFrames(): void {
-    this.#region?.before?.shot.bytes.fill(0);
+    this.#releaseBefore();
     this.#region = null;
     this.#pendingScreenshot?.bytes.fill(0);
     this.#pendingScreenshot = null;
@@ -931,8 +937,9 @@ export class PointChatController implements Module, PointChatDesktopHost {
               exclusionPolicy: capture.privacyExclusionPolicy ?? null,
             },
           ];
+    const before = this.#region?.before;
     return this.#evaluateIdentitiesPrivacy(
-      identities,
+      before ? [...identities, ...before.identities] : identities,
       this.#captureIdentitiesComplete,
       capture.mode,
       capture.privacyExclusionPolicy ?? null,
@@ -2471,6 +2478,12 @@ export class PointChatController implements Module, PointChatDesktopHost {
     if (incrementGen) {
       this.#sessionGen += 1;
       this.#submitInFlight = false;
+      // A cancelled capture cannot restore the card from its stale session.
+      if (this.#screenshotHideInFlight) {
+        this.#screenshotHideInFlight = false;
+        this.#syncCardOpacity();
+        if (this.#cardWindow?.isVisible?.() === false) this.#cardWindow.show();
+      }
     }
     this.#stopWatching();
     this.#sideChatId = null;
@@ -2575,7 +2588,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
   async #recaptureRegion(): Promise<void> {
     if (
       !this.#region ||
-      !this.#pendingScreenshot ||
+      (!this.#pendingScreenshot && !this.#region.error) ||
       !this.#includeScreenshot ||
       this.#submitInFlight ||
       this.#screenshotHideInFlight ||
@@ -2620,21 +2633,29 @@ export class PointChatController implements Module, PointChatDesktopHost {
     const canCaptureRegion = () => {
       if (isAborted() || !region || region !== this.#region) return false;
       if (
+        !this.#includeScreenshot ||
+        this.#selectedAgent()?.supportsVision === false
+      )
+        return false;
+      if (
         region.error === "displayChanged" ||
         !matchesRegionDisplay(
           region.display,
           region.crop,
-          screen.getAllDisplays(),
+          screen.getAllDisplays?.() ?? [],
         )
       ) {
         region.error = "displayChanged";
       } else if (!this.#probePermissions().screenRecordingGranted) {
         region.error = "permissionDenied";
+        if (!this.#pendingScreenshot)
+          this.#capture = {
+            ...capture,
+            screenshotUnavailableReason: "permission_denied",
+          };
       } else if (
         this.#privacyRulesVersion !== rulesVersionAtStart ||
-        this.#ctx?.config.pointChatPrivacyExclusionsCorrupted?.() ||
-        !this.#includeScreenshot ||
-        this.#selectedAgent()?.supportsVision === false
+        this.#ctx?.config.pointChatPrivacyExclusionsCorrupted?.()
       ) {
         region.error = "privacyBlocked";
       } else {
@@ -2749,6 +2770,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
         bounds: region.crop,
         displayId: capture.displayId,
         displayBounds: region.display.bounds,
+        appIconDataUrl: capture.appIconDataUrl,
         sanitized: ch.sanitizeRegionCaptureHint(
           outcome.primaryHit,
           region.crop,
@@ -2758,10 +2780,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
         maxScopeDepth: 0,
         screenshot: outcome.shot,
       });
-      this.#captureIdentities = this.#mergeCaptureIdentities(
-        region.before.identities,
-        outcome.capturedIdentities ?? [],
-      );
+      this.#captureIdentities = outcome.capturedIdentities ?? [];
       this.#reevaluateActiveCapturePrivacy();
       return;
     }
@@ -3139,7 +3158,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
           this.#sideChatReasoningEffort = effectiveReasoningEffort;
           this.#lastWatchActiveRun = null;
           this.#pendingTurnCapture = false;
-          if (this.#region?.before) this.#region.before.pending = false;
+          this.#releaseBefore();
           this.#bindPreviewServerMessageId(optimisticLocalId, res.messageId);
           this.#messages = this.#sanitizeTurnMessagesForCurrentPrivacy(
             ch.enrichMessagesWithLocalPreviews(
@@ -3188,7 +3207,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
           );
         }
         this.#pendingTurnCapture = false;
-        if (this.#region?.before) this.#region.before.pending = false;
+        this.#releaseBefore();
         if (this.#privacyRulesVersion !== rulesVersionAtSubmit) {
           this.#reevaluateActiveCapturePrivacy();
           this.#scrubHistoricalPreviewsForCurrentPrivacy();
@@ -3334,7 +3353,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
       !matchesRegionDisplay(
         this.#region.display,
         this.#region.crop,
-        screen.getAllDisplays(),
+        screen.getAllDisplays?.() ?? [],
       )
     ) {
       this.#region.error = "displayChanged";

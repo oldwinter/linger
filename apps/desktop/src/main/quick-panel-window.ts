@@ -32,6 +32,21 @@ export const FALLBACK_QUICK_PANEL_WORK_AREA: QuickPanelWorkArea = {
 
 type PanelDisplay = Pick<Display, "id" | "bounds" | "workArea" | "label">;
 
+export function hasPositiveWorkArea(
+  display: Pick<Display, "workArea"> | undefined,
+): boolean {
+  const area = display?.workArea;
+  return Boolean(
+    area &&
+    Number.isFinite(area.x) &&
+    Number.isFinite(area.y) &&
+    Number.isFinite(area.width) &&
+    area.width > 0 &&
+    Number.isFinite(area.height) &&
+    area.height > 0,
+  );
+}
+
 export function resolveQuickPanelDisplay(
   placement: QuickPanelPlacement,
   displays: readonly PanelDisplay[],
@@ -39,9 +54,7 @@ export function resolveQuickPanelDisplay(
   primary: PanelDisplay | undefined,
   focusedId?: number,
 ): { workArea: QuickPanelWorkArea; state: QuickPanelDisplayState } {
-  const visible = displays.filter(
-    (d) => d.workArea.width > 0 && d.workArea.height > 0,
-  );
+  const visible = displays.filter(hasPositiveWorkArea);
   // A transient display without a usable id can host the panel but cannot
   // safely be offered as a persistent pin.
   const available = visible.filter(
@@ -61,8 +74,7 @@ export function resolveQuickPanelDisplay(
   return {
     workArea:
       target?.workArea ??
-      cursor?.workArea ??
-      primary?.workArea ??
+      [cursor, primary].find(hasPositiveWorkArea)?.workArea ??
       FALLBACK_QUICK_PANEL_WORK_AREA,
     state: {
       choice:

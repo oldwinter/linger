@@ -27,6 +27,7 @@ const surface =
 const shadowInset = process.platform === "win32" ? 16 : 0;
 
 const api: LingerQuickNoteApi = {
+  placementLabels,
   platform: process.platform as LingerQuickNoteApi["platform"],
   surface,
   shadowInset,
@@ -77,6 +78,10 @@ const api: LingerQuickNoteApi = {
   openRoom: (roomId: string) =>
     ipcRenderer.send(QUICK_NOTE_IPC.openRoom, roomId),
   startPointChat: () => ipcRenderer.send(QUICK_NOTE_IPC.startPointChat),
+  getPlacement: () =>
+    ipcRenderer.invoke(
+      QUICK_NOTE_IPC.getPlacement,
+    ) as Promise<QuickPanelDisplayState>,
   setPlacement: (choice) =>
     ipcRenderer.invoke(QUICK_NOTE_IPC.setPlacement, choice) as Promise<void>,
   onPlacementChanged: (callback) => {
@@ -100,4 +105,4 @@ const api: LingerQuickNoteApi = {
   },
 };
 
-contextBridge.exposeInMainWorld("lingerQuickNote", { ...api, placementLabels });
+contextBridge.exposeInMainWorld("lingerQuickNote", api);

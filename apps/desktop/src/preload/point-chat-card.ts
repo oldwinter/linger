@@ -27,6 +27,7 @@ const cardSurface: PointChatSurface =
 const cardShadowInset = cardPlatform === "win32" ? 16 : 0;
 
 const api: LingerPointChatCardApi = {
+  regionLabels,
   platform: cardPlatform,
   surface: cardSurface,
   shadowInset: cardShadowInset,
@@ -123,7 +124,4 @@ const api: LingerPointChatCardApi = {
   close: () => ipcRenderer.send(POINT_CHAT_IPC.cardClose),
 };
 
-contextBridge.exposeInMainWorld("lingerPointChatCard", {
-  ...api,
-  regionLabels,
-});
+contextBridge.exposeInMainWorld("lingerPointChatCard", api);

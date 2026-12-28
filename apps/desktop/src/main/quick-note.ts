@@ -37,11 +37,13 @@ import quickNoteHtml from "../shell/quick-note.html";
 import { quickNoteMessages } from "../shell/quick-note.messages.js";
 import type { LanguageModule } from "./language.js";
 import { markTransientOverlayWindow } from "./dock-visibility-lingerx.js";
+import { foregroundWindowBounds } from "./quick-panel-foreground.js";
 import type { Module, ModuleContext } from "./modules.js";
 import {
   BLUR_DISMISS_GRACE_MS,
   clampQuickPanelContentHeight,
   FALLBACK_QUICK_PANEL_WORK_AREA,
+  hasPositiveWorkArea,
   QUICK_PANEL_DEFAULT_HEIGHT,
   QUICK_PANEL_MAX_HEIGHT,
   QUICK_PANEL_MIN_HEIGHT,
@@ -191,6 +193,7 @@ export class QuickNoteModule implements Module {
   #moduleSuspended = false;
   #lastShownAt = 0;
   #focusedDisplayId: number | undefined;
+  #showSequence = 0;
   #contentHeight = QUICK_PANEL_DEFAULT_HEIGHT;
   #closeTimer: NodeJS.Timeout | undefined;
   #autoClosePending = false;
@@ -257,16 +260,21 @@ export class QuickNoteModule implements Module {
 
     handle(QUICK_NOTE_IPC.submit, (text: unknown) => this.#submit(text));
     handle(QUICK_NOTE_IPC.getContext, () => this.#getContext());
+    handle(QUICK_NOTE_IPC.getPlacement, () => this.#panelDisplay().state);
     handle(QUICK_NOTE_IPC.setPlacement, (choice: unknown) => {
       const win = this.#liveWindow();
       if (!win) return;
       if (choice === "cursor" || choice === "focused") {
         ctx.config.update({ quickPanelPlacement: { mode: choice } });
       } else {
-        const { displays } = this.#panelDisplay().state;
+        const state = this.#panelDisplay().state;
+        const { displays } = state;
         const index = displays.findIndex((display) => display.id === choice);
         const display = displays[index];
-        if (!display || display.id === -1) return;
+        if (!display) {
+          this.#sendToWindow(win, QUICK_NOTE_IPC.placementChanged, state);
+          return;
+        }
         ctx.config.update({
           quickPanelPlacement: {
             mode: "fixed",
@@ -276,6 +284,7 @@ export class QuickNoteModule implements Module {
           },
         });
       }
+      this.#showSequence++;
       this.#reposition(win);
     });
     const refreshPlacement = () => {
@@ -433,8 +442,41 @@ export class QuickNoteModule implements Module {
 
   show(mode: QuickPanelMode = "note"): void {
     if (!this.#ctx || this.#stopping || this.#moduleSuspended) return;
+    const sequence = ++this.#showSequence;
+    const panelFocused = this.#snapshotFocus(this.#liveWindow());
+    if (
+      !panelFocused &&
+      this.#ctx.config.get().quickPanelPlacement?.mode === "focused"
+    ) {
+      void this.#showOnFocusedDisplay(mode, sequence);
+      return;
+    }
+    this.#showWindow(mode);
+  }
+
+  async #showOnFocusedDisplay(
+    mode: QuickPanelMode,
+    sequence: number,
+  ): Promise<void> {
+    try {
+      const bounds = await foregroundWindowBounds(this.#platform);
+      if (sequence !== this.#showSequence) return;
+      if (bounds) {
+        const dip =
+          this.#platform === "win32"
+            ? screen.screenToDipRect(null, bounds)
+            : bounds;
+        this.#focusedDisplayId = screen.getDisplayMatching(dip).id;
+      }
+    } catch {
+      // Keep the Electron snapshot when the native probe or conversion fails.
+    }
+    if (sequence === this.#showSequence) this.#showWindow(mode);
+  }
+
+  #showWindow(mode: QuickPanelMode): void {
+    if (!this.#ctx || this.#stopping || this.#moduleSuspended) return;
     const existing = this.#liveWindow();
-    this.#snapshotFocus(existing);
     this.#mode = mode;
     this.#resetAutoClose();
     this.#ctx.bus.emit("quick-panel.shown", mode);
@@ -486,6 +528,11 @@ export class QuickNoteModule implements Module {
     contents.on("did-finish-load", () => {
       if (this.#window === window && !window.isDestroyed()) {
         this.#sendToWindow(window, QUICK_NOTE_IPC.modeChanged, this.#mode);
+        this.#sendToWindow(
+          window,
+          QUICK_NOTE_IPC.placementChanged,
+          this.#panelDisplay().state,
+        );
       }
     });
     window.once("ready-to-show", () => {
@@ -502,6 +549,7 @@ export class QuickNoteModule implements Module {
     });
     window.on("closed", () => {
       if (this.#window !== window) return;
+      this.#showSequence++;
       this.#window = undefined;
       this.#stopAskPolling();
       this.#resetAutoClose();
@@ -510,18 +558,19 @@ export class QuickNoteModule implements Module {
     void window.loadURL(QUICK_NOTE_URL).catch(() => undefined);
   }
 
-  #snapshotFocus(panel: BrowserWindow | undefined): void {
+  #snapshotFocus(panel: BrowserWindow | undefined): boolean {
     // Capture before show or bus notifications can move focus to the panel.
     try {
       const focused = BrowserWindow.getFocusedWindow?.();
-      if (focused && focused === panel && panel.isVisible()) return;
+      if (focused && focused === panel && panel.isVisible()) return true;
       this.#focusedDisplayId =
-        focused && !focused.isDestroyed()
+        focused && focused !== panel && !focused.isDestroyed()
           ? screen.getDisplayMatching(focused.getBounds()).id
           : undefined;
     } catch {
       this.#focusedDisplayId = undefined;
     }
+    return false;
   }
 
   #panelDisplay(): {
@@ -552,7 +601,9 @@ export class QuickNoteModule implements Module {
     try {
       const display =
         screen?.getDisplayMatching?.(bounds) ?? screen?.getPrimaryDisplay?.();
-      return display?.workArea ?? FALLBACK_QUICK_PANEL_WORK_AREA;
+      return hasPositiveWorkArea(display)
+        ? display.workArea
+        : this.#panelDisplay().workArea;
     } catch {
       return FALLBACK_QUICK_PANEL_WORK_AREA;
     }
@@ -566,6 +617,7 @@ export class QuickNoteModule implements Module {
       workArea,
       quickPanelShadowInset(this.#platform),
     );
+    this.#lastShownAt = this.#now();
     win.setBounds?.(bounds);
     this.#sendToWindow(win, QUICK_NOTE_IPC.placementChanged, state);
   }
@@ -603,11 +655,13 @@ export class QuickNoteModule implements Module {
   }
 
   #closeWindow(): void {
+    this.#showSequence++;
     const win = this.#liveWindow();
     if (win) win.close();
   }
 
   #destroyWindow(): void {
+    this.#showSequence++;
     const win = this.#window;
     this.#window = undefined;
     if (win && !win.isDestroyed()) win.destroy();

@@ -58,6 +58,7 @@ export function matchesRegionDisplay(
   const live = displays.find((d) => d.id === saved.id);
   if (
     !live ||
+    !Number.isFinite(live.scaleFactor) ||
     live.scaleFactor !== saved.scaleFactor ||
     !(live.scaleFactor > 0)
   )

@@ -107,6 +107,7 @@ export interface QuickPanelAskFollowUpInput {
 export type QuickPanelSurface = "vibrant" | "translucent" | "solid";
 
 export interface LingerQuickNoteApi {
+  readonly placementLabels: typeof import("../i18n/locales/quick-panel-display.json");
   readonly platform: "darwin" | "win32" | "linux";
   readonly surface?: QuickPanelSurface;
   readonly shadowInset?: number;
@@ -130,6 +131,7 @@ export interface LingerQuickNoteApi {
   dispatch?(prompt: string): Promise<QuickPanelDispatchResult>;
   openRoom?(roomId: string): void;
   startPointChat?(): void;
+  getPlacement(): Promise<QuickPanelDisplayState>;
   setPlacement(choice: QuickPanelPlacementChoice): Promise<void>;
   onPlacementChanged(
     callback: (state: QuickPanelDisplayState) => void,
@@ -142,6 +144,7 @@ export interface LingerQuickNoteApi {
 }
 
 export const QUICK_NOTE_IPC = {
+  getPlacement: "quick-note.get-placement",
   setPlacement: "quick-note.set-placement",
   placementChanged: "quick-note.placement-changed",
   submit: "quick-note.submit",

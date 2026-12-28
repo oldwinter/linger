@@ -25,6 +25,8 @@ describe("point-chat geometry", () => {
     const bounds = { x: -1280, y: -100, width: 1280, height: 800 };
     const display = { id: 7, bounds, workArea: bounds, scaleFactor: 2 };
     expect(matchesRegionDisplay(display, bounds, [display])).toBe(true);
+    const invalid = { ...display, scaleFactor: Infinity };
+    expect(matchesRegionDisplay(invalid, bounds, [invalid])).toBe(false);
     for (const delta of [
       { x: -1281 },
       { y: -101 },

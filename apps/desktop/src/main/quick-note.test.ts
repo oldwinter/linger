@@ -51,12 +51,11 @@ const fake = vi.hoisted(() => {
       () => Pick<FakeWindow, "getBounds" | "isDestroyed"> | null
     >(() => null);
     readonly options: Record<string, unknown>;
-    readonly webContents = {
-      on: () => {},
+    readonly webContents = Object.assign(new EventEmitter(), {
       setWindowOpenHandler: () => {},
       reload: vi.fn(),
       send: vi.fn(),
-    };
+    });
     readonly events = new Map<string, () => void>();
     visible = true;
     bounds: { x: number; y: number; width: number; height: number };
@@ -111,6 +110,10 @@ const fake = vi.hoisted(() => {
   }
 
   return {
+    foreground: vi.fn<() => Promise<typeof primaryWorkArea | null>>(),
+    screenToDipRect: vi.fn(
+      (_win: null, bounds: typeof primaryWorkArea) => bounds,
+    ),
     handlers,
     listeners,
     pages,
@@ -145,6 +148,9 @@ const fake = vi.hoisted(() => {
   };
 });
 
+vi.mock("./quick-panel-foreground.js", () => ({
+  foregroundWindowBounds: fake.foreground,
+}));
 vi.mock("electron", () => ({
   BrowserWindow: fake.FakeWindow,
   ipcMain: {
@@ -167,6 +173,7 @@ vi.mock("electron", () => ({
   },
   nativeTheme: fake.theme,
   screen: {
+    screenToDipRect: fake.screenToDipRect,
     on: fake.screenEvents.on.bind(fake.screenEvents),
     off: fake.screenEvents.off.bind(fake.screenEvents),
     getAllDisplays: () => fake.displays,
@@ -195,9 +202,13 @@ vi.mock("../shell/messages.html", () => ({
 
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 
-const { ConfigStore } = await import("./config.js");
-const { resolveQuickPanelDisplay, quickPanelPlacedBounds } =
-  await import("./quick-panel-window.js");
+const { ConfigStore, desktopConfig, strictDesktopConfig } =
+  await import("./config.js");
+const {
+  resolveQuickPanelDisplay,
+  quickPanelPlacedBounds,
+  FALLBACK_QUICK_PANEL_WORK_AREA,
+} = await import("./quick-panel-window.js");
 const { EventBus, ModuleHost } = await import("./modules.js");
 const { LanguageModule } = await import("./language.js");
 const {
@@ -291,6 +302,8 @@ const respond = (given: readonly Response[]) => {
 };
 
 beforeEach(() => {
+  fake.foreground.mockReset().mockResolvedValue(null);
+  fake.screenToDipRect.mockClear();
   fake.screenEvents.removeAllListeners();
   fake.displays.length = 0;
   fake.FakeWindow.getFocusedWindow.mockReturnValue(null);
@@ -351,6 +364,136 @@ describe("Quick Panel display placement", () => {
       fake.handlers.get(QUICK_NOTE_IPC.setPlacement)!(event, choice);
     return { ...f, choose, event };
   };
+
+  it("hydrates on load and permits placement reads only from the panel", async () => {
+    const f = await open();
+    const get = fake.handlers.get(QUICK_NOTE_IPC.getPlacement)!;
+    expect(() => get({ ...f.event, sender: {} })).toThrow("Not allowed");
+    expect(() =>
+      get({ ...f.event, senderFrame: { url: "app://other/" } }),
+    ).toThrow("Not allowed");
+    const state = get(f.event);
+    expect(state).toMatchObject({
+      choice: "cursor",
+      displays: [{ id: 10 }, { id: 20 }],
+    });
+    f.window.webContents.send.mockClear();
+    f.window.webContents.emit("did-finish-load");
+    expect(f.window.webContents.send).toHaveBeenCalledWith(
+      QUICK_NOTE_IPC.placementChanged,
+      state,
+    );
+    await f.host.stop("quit");
+  });
+
+  it("refreshes a disconnected selection and ignores cross-display blur without changing the pin", async () => {
+    const f = await open();
+    const time = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1000);
+    f.window.setBounds.mockImplementationOnce((bounds) => {
+      f.window.bounds = bounds;
+      f.window.events.get("blur")?.();
+    });
+    f.choose(first.id);
+    expect(f.window.hide).not.toHaveBeenCalled();
+    fake.displays.pop();
+    f.window.webContents.send.mockClear();
+    f.choose(second.id);
+    expect(f.window.webContents.send).toHaveBeenCalledWith(
+      QUICK_NOTE_IPC.placementChanged,
+      expect.objectContaining({
+        choice: first.id,
+        displays: [expect.objectContaining({ id: first.id })],
+      }),
+    );
+    expect(f.host.ctx.config.get().quickPanelPlacement).toMatchObject({
+      fixedDisplayId: first.id,
+    });
+    time.mockRestore();
+    await f.host.stop("quit");
+  });
+
+  it.each(["darwin", "win32"] as const)(
+    "resolves external foreground before showing the panel on %s",
+    async (platform) => {
+      fake.displays.push(first, second);
+      const f = await fixture({ platform });
+      f.window.events.get("ready-to-show")?.();
+      inside(f.window, second.workArea);
+      expect(fake.foreground).not.toHaveBeenCalled();
+      f.window.hide();
+      f.host.ctx.config.update({ quickPanelPlacement: { mode: "focused" } });
+      fake.foreground.mockResolvedValueOnce(first.workArea);
+      f.module.show();
+      expect(f.window.isVisible()).toBe(false);
+      await vi.waitFor(() => expect(f.window.isVisible()).toBe(true));
+      expect(fake.foreground).toHaveBeenCalledWith(platform);
+      expect(fake.screenToDipRect).toHaveBeenCalledTimes(
+        platform === "win32" ? 1 : 0,
+      );
+      inside(f.window, first.workArea);
+      f.host.ctx.config.update({ quickPanelPlacement: { mode: "cursor" } });
+      f.module.show();
+      inside(f.window, second.workArea);
+      expect(fake.foreground).toHaveBeenCalledOnce();
+      await f.host.stop("quit");
+    },
+  );
+
+  it("prefers native bounds, then Electron, then cursor, and drops stale probes", async () => {
+    const f = await open();
+    f.choose("focused");
+    fake.FakeWindow.getFocusedWindow.mockReturnValue({
+      getBounds: vi.fn(() => first.workArea),
+      isDestroyed: vi.fn(() => false),
+    });
+    fake.foreground
+      .mockResolvedValueOnce(second.workArea)
+      .mockRejectedValueOnce(new Error("unavailable"));
+    for (const target of [second, first, first]) {
+      f.window.hide();
+      f.module.show();
+      await vi.waitFor(() => expect(f.window.isVisible()).toBe(true));
+      inside(f.window, target.workArea);
+    }
+    fake.FakeWindow.getFocusedWindow.mockReturnValue(null);
+    f.window.hide();
+    f.module.show();
+    await vi.waitFor(() => expect(f.window.isVisible()).toBe(true));
+    inside(f.window, second.workArea);
+    f.window.hide();
+    fake.foreground.mockResolvedValueOnce(first.workArea);
+    f.module.show();
+    f.module.setModuleSuspended(true);
+    await Promise.resolve();
+    expect(f.window.isVisible()).toBe(false);
+    expect(fake.windows).toHaveLength(1);
+    await f.host.stop("quit");
+  });
+
+  it.each([0, -1, Infinity, NaN])(
+    "rejects invalid work areas of size %s even on cursor and primary",
+    (size) => {
+      const invalid = {
+        ...first,
+        workArea: { ...first.workArea, width: size, height: size },
+      };
+      const { workArea, state } = resolveQuickPanelDisplay(
+        { mode: "cursor" },
+        [invalid],
+        invalid,
+        invalid,
+      );
+      expect(workArea).toBe(FALLBACK_QUICK_PANEL_WORK_AREA);
+      expect(state.displays).toEqual([]);
+      const bounds = quickPanelPlacedBounds(300, workArea, 16);
+      expect(bounds.width).toBeGreaterThan(0);
+      expect(bounds.height).toBeGreaterThan(0);
+      expect(
+        resolveQuickPanelDisplay({ mode: "cursor" }, [], invalid, second)
+          .workArea,
+      ).toEqual(second.workArea);
+    },
+  );
 
   it("resolves focus and cursor independently, dropping stale candidates before falling back to primary", () => {
     const transient = resolveQuickPanelDisplay(
@@ -419,6 +562,7 @@ describe("Quick Panel display placement", () => {
     f.window.hide();
     fake.FakeWindow.getFocusedWindow.mockReturnValue(null);
     f.module.show();
+    await vi.waitFor(() => expect(f.window.isVisible()).toBe(true));
     inside(f.window, second.workArea);
     await f.host.stop("quit");
   });
@@ -494,6 +638,12 @@ describe("Quick Panel display placement", () => {
       fixedDisplayIndex: 1,
     };
     new ConfigStore(filename).update({ quickPanelPlacement: pin });
+    expect(
+      strictDesktopConfig.safeParse({
+        quickPanelPlacement: pin,
+        displayName: "Desk",
+      }).success,
+    ).toBe(true);
     expect(new ConfigStore(filename).get().quickPanelPlacement).toEqual(pin);
     for (const invalid of [
       null,
@@ -503,7 +653,20 @@ describe("Quick Panel display placement", () => {
       { mode: "fixed" },
       { mode: "fixed", fixedDisplayId: "10" },
       { mode: "fixed", fixedDisplayId: -1 },
+      ...[NaN, Infinity, 1.5].map((fixedDisplayId) => ({
+        ...pin,
+        fixedDisplayId,
+      })),
+      { ...pin, fixedDisplayLabel: " " },
+      { ...pin, fixedDisplayIndex: 0 },
+      { ...pin, fixedDisplayIndex: -1 },
     ]) {
+      const input = { quickPanelPlacement: invalid, displayName: "Desk" };
+      expect(strictDesktopConfig.safeParse(input).success).toBe(false);
+      expect(desktopConfig.parse(input)).toMatchObject({
+        quickPanelPlacement: { mode: "cursor" },
+        displayName: "Desk",
+      });
       writeFileSync(
         filename,
         JSON.stringify({ quickPanelPlacement: invalid, displayName: "Desk" }),

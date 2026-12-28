@@ -1834,7 +1834,7 @@
         );
       };
 
-      const scheduleResize = () => {
+      const scheduleResize = (immediate = false) => {
         if (!window.lingerQuickNote?.resize) return;
         const apply = () => {
           resizeRaf = 0;
@@ -1854,7 +1854,8 @@
         };
         if (typeof requestAnimationFrame === "function") {
           if (resizeRaf) cancelAnimationFrame(resizeRaf);
-          resizeRaf = requestAnimationFrame(apply);
+          if (immediate === true) apply();
+          else resizeRaf = requestAnimationFrame(apply);
         } else {
           apply();
         }
@@ -2523,15 +2524,15 @@
         if (displayMenu.hidden) return;
         displayMenu.hidden = true;
         displayTrigger.setAttribute("aria-expanded", "false");
-        scheduleResize();
+        scheduleResize(true);
       };
       displayTrigger.append(
         createIcon("display", 16),
         createIcon("expand", 10),
       );
       const renderDisplays = () => {
-        const labels =
-          window.lingerQuickNote?.placementLabels?.[MESSAGES.language];
+        const dict = window.lingerQuickNote?.placementLabels;
+        const labels = dict?.[MESSAGES.language] ?? dict?.en;
         if (!displayState || !labels) return;
         const { choice, displays, unavailable } = displayState;
         const hadFocus = displayMenu.contains(document.activeElement);
@@ -2616,10 +2617,18 @@
         focusDisplayChoice();
         scheduleResize();
       });
-      window.lingerQuickNote?.onPlacementChanged?.((state) => {
+      const applyPlacement = (state) => {
         displayState = state;
         renderDisplays();
-      });
+      };
+      window.lingerQuickNote?.onPlacementChanged?.(applyPlacement);
+      // A newer push wins over a delayed initial reply.
+      void window.lingerQuickNote
+        ?.getPlacement?.()
+        .then((state) => {
+          if (!displayState) applyPlacement(state);
+        })
+        .catch(() => undefined);
 
       const appendInlineMarkdown = (parent, text) => {
         const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/gu;

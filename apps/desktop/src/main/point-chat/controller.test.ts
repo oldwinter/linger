@@ -185,6 +185,7 @@ const mockState = vi.hoisted(() => {
 
   return {
     FakeWindow,
+    screenEvents: new MiniEmitter(),
     ipcHandlers,
     ipcListeners,
     shortcutCallbacks,
@@ -251,6 +252,8 @@ vi.mock("electron", () => {
       themeSource: "system",
     }),
     screen: {
+      on: mockState.screenEvents.on.bind(mockState.screenEvents),
+      off: mockState.screenEvents.off.bind(mockState.screenEvents),
       getAllDisplays: () => mockState.getDisplays(),
       getPrimaryDisplay: () => mockState.getDisplays()[0],
       getCursorScreenPoint: () => ({ x: 100, y: 100 }),
@@ -767,9 +770,16 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
   };
 
   const crop = { x: 103, y: 119, width: 301, height: 187 };
-  const startRegion = async () => {
+  const selectRegion = async (includeScreenshot = true) => {
     const h = createHarness();
+    const snapshot = await h.nativeBridge.listVisibleWindows();
+    Object.assign(snapshot.windows[0]!, {
+      appPath: "/Applications/Safari.app",
+    });
+    h.nativeBridge.listVisibleWindows.mockResolvedValueOnce(snapshot);
     await h.host.start();
+    if (!includeScreenshot)
+      h.controller.updateSettings({ includeScreenshot: false });
     await h.controller.startSession();
     const sender = mockState.createdWindows[0]!.webContents;
     expect(
@@ -789,7 +799,14 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
       );
     const recapture = () => invoke(POINT_CHAT_IPC.cardRecaptureRegion);
     const state = () => h.controller.getCardState();
-    const before = await h.nativeBridge.captureWindow.mock.results[0]!.value;
+    return { ...h, card, invoke, recapture, state };
+  };
+
+  const startRegion = async () => {
+    const h = await selectRegion();
+    const { state } = h;
+    const before: Awaited<ReturnType<typeof h.nativeBridge.captureWindow>> =
+      await h.nativeBridge.captureWindow.mock.results[0]!.value;
     const bytes = Buffer.alloc(512, 0x42);
     const after = {
       ...before,
@@ -799,7 +816,7 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     h.nativeBridge.captureWindow.mockResolvedValueOnce(after);
     expect(state().capture?.screenshotDataUrl).toEqual(before.dataUrl);
     expect(state().regionPreview).toMatchObject({ busy: false });
-    return { ...h, card, invoke, recapture, state, before, after };
+    return { ...h, before, after };
   };
 
   it("compares the same exact crop, only attaches After on submit and wipes both buffers on close", async () => {
@@ -810,7 +827,10 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
       }),
     ).toThrow("Not allowed");
     expect(h.nativeBridge.captureWindow).toHaveBeenCalledTimes(1);
+    const icon = h.state().capture?.appIconDataUrl;
+    expect(icon).toBeTruthy();
     await h.recapture();
+    expect(h.state().capture?.appIconDataUrl).toBe(icon);
     expect(h.nativeBridge.captureWindow).toHaveBeenCalledTimes(2);
     for (const n of [1, 2])
       expect(h.nativeBridge.captureWindow).toHaveBeenNthCalledWith(
@@ -831,12 +851,164 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
         attachment: expect.objectContaining({ bytes: h.after.bytes }),
       }),
     );
+    expect(h.before.bytes.every((b) => b === 0)).toBe(true);
+    expect(h.after.bytes[0]).toBe(0x42);
+    expect(h.state().regionPreview?.beforeDataUrl).toBeUndefined();
+    expect(h.state().pendingTurnCapture).toBe(false);
+    await h.invoke(POINT_CHAT_IPC.cardSelectAgent, "actor_cloud");
+    expect(h.state().regionPreview?.beforeDataUrl).toBeUndefined();
+    await h.invoke(POINT_CHAT_IPC.cardDiscardRecapture);
+    expect(h.state().capture?.screenshotDataUrl).toBe(h.after.dataUrl);
     h.card.destroy();
     expect(h.state()).toMatchObject({ capture: null, regionPreview: null });
     for (const shot of [h.before, h.after])
       expect(shot.bytes.equals(Buffer.alloc(512))).toBe(true);
     await h.host.stop("quit");
   });
+
+  it("uses the last sent frame as the comparison baseline on each follow-up", async () => {
+    const h = await startRegion();
+    await h.recapture();
+    expect(
+      await h.invoke(POINT_CHAT_IPC.cardSubmit, { prompt: "First" }),
+    ).toEqual({ ok: true });
+    expect(h.state().stage).toBe("chat");
+    await h.recapture();
+    expect(h.state().regionPreview?.beforeDataUrl).toBe(h.after.dataUrl);
+    expect(h.state().capture?.screenshotDataUrl).not.toBe(h.after.dataUrl);
+    await h.invoke(POINT_CHAT_IPC.cardDiscardRecapture);
+    expect(h.state().capture?.screenshotDataUrl).toBe(h.after.dataUrl);
+    expect(h.state().pendingTurnCapture).toBe(false);
+    await h.recapture();
+    expect(
+      await h.invoke(POINT_CHAT_IPC.cardSubmit, { prompt: "Second" }),
+    ).toEqual({ ok: true });
+    expect(h.service.sendFollowUpTurn).toHaveBeenCalledOnce();
+    expect(h.state().regionPreview?.beforeDataUrl).toBeUndefined();
+    expect(h.after.bytes.every((b) => b === 0)).toBe(true);
+    await h.host.stop("quit");
+  });
+
+  it("retries a denied first on-demand region screenshot after permission returns", async () => {
+    const h = await selectRegion(false);
+    const status = h.permissions.permissions.status;
+    const granted = status();
+    status.mockReturnValue([]);
+    await h.invoke(POINT_CHAT_IPC.cardToggleOption, {
+      includeScreenshot: true,
+    });
+    expect(h.state().regionPreview?.error).toBe("permissionDenied");
+    expect(h.state().capture?.screenshotUnavailableReason).toBe(
+      "permission_denied",
+    );
+    expect(h.nativeBridge.captureWindow).not.toHaveBeenCalled();
+    status.mockReturnValue(granted);
+    await h.recapture();
+    expect(h.nativeBridge.captureWindow).toHaveBeenCalledOnce();
+    expect(h.state().capture?.screenshotDataUrl).toBeTruthy();
+    expect(h.state().capture?.screenshotUnavailableReason).toBeUndefined();
+    expect(h.state().regionPreview).toEqual({ busy: false });
+    await h.host.stop("quit");
+  });
+
+  it("retries a first image after a corrupt privacy list is repaired", async () => {
+    const h = await selectRegion(false);
+    const guard = vi
+      .spyOn(h.config, "pointChatPrivacyExclusionsCorrupted")
+      .mockReturnValue(true);
+    await h.invoke(POINT_CHAT_IPC.cardToggleOption, {
+      includeScreenshot: true,
+    });
+    expect(h.state().regionPreview?.error).toBe("privacyBlocked");
+    expect(h.nativeBridge.captureWindow).not.toHaveBeenCalled();
+    guard.mockRestore();
+    await h.recapture();
+    expect(h.nativeBridge.captureWindow).toHaveBeenCalledOnce();
+    expect(h.state().regionPreview?.error).toBeUndefined();
+    expect(h.state().capture?.screenshotDataUrl).toBeTruthy();
+    await h.host.stop("quit");
+  });
+
+  it("keeps the original available for discard if sending the update fails", async () => {
+    const h = await startRegion();
+    await h.recapture();
+    h.startSideChatTurn.mockRejectedValueOnce(new Error("offline"));
+    expect(
+      await h.invoke(POINT_CHAT_IPC.cardSubmit, { prompt: "Try" }),
+    ).toMatchObject({ ok: false });
+    expect(h.state().regionPreview?.beforeDataUrl).toBe(h.before.dataUrl);
+    expect(h.before.bytes[0]).toBe(0x41);
+    await h.invoke(POINT_CHAT_IPC.cardDiscardRecapture);
+    expect(h.state().capture?.screenshotDataUrl).toBe(h.before.dataUrl);
+    await h.host.stop("quit");
+  });
+
+  it("scrubs both frames when a new exclusion only matches the original window", async () => {
+    const h = await startRegion();
+    const snapshot = await h.nativeBridge.listVisibleWindows();
+    Object.assign(snapshot.windows[0]!, {
+      appName: "Editor",
+      bundleId: "org.example.Editor",
+      windowId: 99,
+      pid: 123,
+    });
+    h.nativeBridge.listVisibleWindows.mockResolvedValueOnce(snapshot);
+    await h.recapture();
+    expect(h.state().capture?.appName).toBe("Editor");
+    expect(h.state().regionPreview?.beforeDataUrl).toBeTruthy();
+    h.controller.updateSettings({
+      privacyExclusions: [
+        { id: "original", pattern: "Safari", policy: "no_screenshot" },
+      ],
+    });
+    expect(h.state().regionPreview).toBeNull();
+    for (const shot of [h.before, h.after])
+      expect(shot.bytes.every((b) => b === 0)).toBe(true);
+    await h.host.stop("quit");
+  });
+
+  it.each(["composer", "chat"])(
+    "silently drops a recapture if the agent switches to text in %s",
+    async (stage) => {
+      const h = await startRegion();
+      if (stage === "chat")
+        await h.invoke(POINT_CHAT_IPC.cardSubmit, { prompt: "First" });
+      let finish!: (shot: typeof h.after) => void;
+      const pending = new Promise<typeof h.after>((resolve) => {
+        finish = resolve;
+      });
+      h.nativeBridge.captureWindow.mockReset().mockReturnValueOnce(pending);
+      const capture = h.recapture();
+      await vi.waitFor(() =>
+        expect(h.nativeBridge.captureWindow).toHaveBeenCalledOnce(),
+      );
+      await h.invoke(POINT_CHAT_IPC.cardSelectAgent, "actor_text");
+      finish(h.after);
+      await capture;
+      expect(h.after.bytes.every((b) => b === 0)).toBe(true);
+      await h.invoke(POINT_CHAT_IPC.cardSelectAgent, "actor_am");
+      await h.invoke(POINT_CHAT_IPC.cardToggleOption, {
+        includeScreenshot: true,
+      });
+      expect(h.state().regionPreview).toEqual({ busy: false });
+      expect(h.state().capture?.screenshotDataUrl).toBe(h.before.dataUrl);
+      await h.host.stop("quit");
+    },
+  );
+
+  it.each(["display-metrics-changed", "display-removed"])(
+    "requires re-selection immediately on %s",
+    async (event) => {
+      const h = await startRegion();
+      const [first, second] = mockState.getDisplays();
+      if (event === "display-removed") mockState.setDisplays([second!]);
+      else first!.scaleFactor = 1;
+      mockState.screenEvents.emit(event, {}, first);
+      expect(h.state().regionPreview?.error).toBe("displayChanged");
+      expect(h.nativeBridge.captureWindow).toHaveBeenCalledOnce();
+      await h.host.stop("quit");
+    },
+  );
 
   it("discards only the update and cancels without saving or sending anything", async () => {
     const h = await startRegion();
