@@ -47,6 +47,7 @@ import {
   maybeEvictMcpRetryEntry,
   notifyMcpRetryMutation,
   peekMcpRetryEntry,
+  registerMcpRetryRoomMapping,
   resolveSafeMcpSettingsRoute,
   subscribeMcpRetryStore,
   syncActiveMcpDiagnosisTransition,
@@ -146,7 +147,7 @@ export function McpMissingDiagnosisHost({
       }),
     [roomId, runStatuses, runtimePresentationEventsByRunStatusId, selector],
   );
-  const { diagnosis, hasConfirmedRecovery, recoveredRunKeys } = selection;
+  const { diagnosis, recoveredRunKeys } = selection;
 
   const effectiveRoomKey =
     roomId ??
@@ -184,14 +185,8 @@ export function McpMissingDiagnosisHost({
   // failed entries immediately on confirmed healthy recovery (pure during
   // render; committed in useLayoutEffect).
   useLayoutEffect(() => {
-    if (recoveredRunKeys.length > 0 || hasConfirmedRecovery) {
-      evictRecoveredMcpRetryEntries(
-        storeOwner,
-        tenantId,
-        effectiveRoomKey,
-        recoveredRunKeys,
-        hasConfirmedRecovery,
-      );
+    if (recoveredRunKeys.length > 0) {
+      evictRecoveredMcpRetryEntries(storeOwner, tenantId, recoveredRunKeys);
     }
     if (currentSignature !== null && storeEntryKey !== null) {
       syncActiveMcpDiagnosisTransition(
@@ -205,7 +200,6 @@ export function McpMissingDiagnosisHost({
   }, [
     currentSignature,
     effectiveRoomKey,
-    hasConfirmedRecovery,
     recoveredRunKeys,
     storeEntryKey,
     storeOwner,
@@ -257,6 +251,13 @@ export function McpMissingDiagnosisHost({
     const targetNonNullEpoch = entry.nonNullEpoch;
 
     entry.inFlight = true;
+    registerMcpRetryRoomMapping(
+      store,
+      tenantId,
+      effectiveRoomKey,
+      storeEntryKey,
+      targetSignature,
+    );
     if (
       entry.lastError !== null &&
       entry.lastError.diagnosisSignature === targetSignature &&
