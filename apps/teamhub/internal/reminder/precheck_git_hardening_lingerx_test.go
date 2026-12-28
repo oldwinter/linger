@@ -63,6 +63,23 @@ func TestPrecheckPolicyRejectsDangerousGitFlags(t *testing.T) {
 		"git ls-files -mX /etc/passwd",
 		"git ls-files --exclude-from=/etc/passwd",
 		"git cat-file --filters HEAD:README.md",
+		"git log -1 --oneline --grep",
+		"git log -1 --oneline -S",
+		"git log -1 --oneline -G",
+		"git log -1 --oneline --grep -- .env",
+		"git log -1 --oneline --grep fix: HEAD:.env",
+		"git log -1 --oneline --grep fix: -- .env",
+		"git log -1 -p --pretty .env",
+		"git log -1 -p --format .env",
+		"git log -1 --find-object HEAD:.env",
+		"git branch",
+		"git branch --show-current foo",
+		"git branch --show-current --",
+		"git branch -- --show-current",
+		"git branch -D main",
+		"git branch new-branch",
+		"git branch -m main other",
+		"git branch --set-upstream-to=origin/main",
 	}
 	for _, cmd := range rejected {
 		c := cmd
@@ -77,6 +94,14 @@ func TestPrecheckPolicyRejectsDangerousGitFlags(t *testing.T) {
 		"git diff main..HEAD --stat",
 		"git diff --output-indicator-new=+ --quiet",
 		"git log -n 5 --oneline",
+		"git log -1 --oneline --grep fix:",
+		"git log -1 --oneline -S TODO:",
+		"git log -1 --oneline -G TODO:",
+		"git log -1 --oneline --since 2026-01-01T00:00:00Z",
+		"git log -1 --format=%h:%s",
+		"git log -1 --pretty=format:%h:%s",
+		"git branch --show-current",
+		"git -C subdir branch --show-current",
 		"git grep -n 'TODO'",
 		"git grep -c 'TODO'",
 		"git grep -o 'pattern'",
@@ -126,6 +151,7 @@ func TestPrecheckRejectsAbbreviatedAndChainedGitBeforeExecution(t *testing.T) {
 	}
 	runner := NewPrecheckRunner(PrecheckRunnerConfig{
 		Enabled: true,
+		WorkDir: dir,
 		BaseEnv: func() []string { return env },
 	})
 	control := "git grep -c TODO tracked.txt"
@@ -217,6 +243,7 @@ func TestPrecheckDisablesRepositoryGitDrivers(t *testing.T) {
 		}
 		runner := NewPrecheckRunner(PrecheckRunnerConfig{
 			Enabled: true,
+			WorkDir: dir,
 			BaseEnv: func() []string {
 				return []string{"HOME=" + dir, "PATH=" + filepath.Dir(git), "GIT_EXTERNAL_DIFF=./driver",
 					"GIT_CONFIG_GLOBAL=missing", "GIT_CONFIG_SYSTEM=missing"}
@@ -236,7 +263,7 @@ func TestPrecheckDisablesRepositoryGitDrivers(t *testing.T) {
 	setup("config", "filter.foo.clean", "./driver")
 	write(".gitattributes", "*.foo diff=foo filter=foo\n")
 	command := "git -C repo status"
-	res, err := runPrecheckCommand(t.Context(), command, 5*time.Second, []string{"HOME=" + home, "PATH=" + filepath.Dir(git)})
+	res, err := runPrecheckCommandWithWorkDir(t.Context(), command, 5*time.Second, []string{"HOME=" + home, "PATH=" + filepath.Dir(git)}, home)
 	if err != nil || !res.RejectedByPolicy {
 		t.Fatalf("repository filter check: %+v, %v", res, err)
 	}
@@ -322,13 +349,22 @@ func TestPrecheckRunnerHardensGitInvocationArgsAndEnv(t *testing.T) {
 		t.Fatalf("write fake git: %v", err)
 	}
 
+	workDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workDir, ".git"), 0o700); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write .git/HEAD: %v", err)
+	}
+
 	runner := NewPrecheckRunner(PrecheckRunnerConfig{
 		Enabled: true,
 		Timeout: 5 * time.Second,
+		WorkDir: workDir,
 		BaseEnv: func() []string {
 			return []string{
 				"PATH=" + binDir + ":/usr/bin:/bin",
-				"HOME=" + t.TempDir(),
+				"HOME=" + workDir,
 			}
 		},
 	})
