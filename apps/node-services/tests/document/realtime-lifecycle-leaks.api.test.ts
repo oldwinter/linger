@@ -32,6 +32,29 @@ function deferred<T = void>() {
   return { promise, resolve };
 }
 
+async function awaitBounded<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(
+          () => reject(new Error(`Timed out waiting for ${label}`)),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timeout !== undefined) {
+      clearTimeout(timeout);
+    }
+  }
+}
+
 function appendServerChange(text: string): DocumentChangeComputation {
   return async (stateBytes) => {
     const document = new Y.Doc({ gc: true });
@@ -51,8 +74,9 @@ function appendServerChange(text: string): DocumentChangeComputation {
   };
 }
 
-async function connectMultiplexedClient(input: {
-  websocketProvider: HocuspocusProviderWebsocket;
+async function connectClient(input: {
+  url?: string;
+  websocketProvider?: HocuspocusProviderWebsocket;
   documentName: string;
   token: string;
   sessionId?: string;
@@ -65,38 +89,112 @@ async function connectMultiplexedClient(input: {
   if (input.clientId !== undefined) {
     document.clientID = input.clientId;
   }
-  let provider!: HocuspocusProvider;
-  await new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(
-      () => reject(new Error("Timed out waiting for multiplexed Yjs sync")),
-      5_000,
-    );
-    provider = new HocuspocusProvider({
-      websocketProvider: input.websocketProvider,
-      document,
-      name: input.documentName,
-      sessionAwareness: input.sessionAwareness,
-      token: signConnectionToken({
-        actorKey: input.token,
-        documentName: input.documentName,
-        sessionId: input.sessionId,
-        expiresInMs: input.expiresInMs,
-      }),
-      onClose: ({ event }) => {
-        input.onClose?.(event);
-      },
-      onAuthenticationFailed: ({ reason }) => {
-        clearTimeout(timeout);
-        reject(new Error(`Authentication failed: ${reason}`));
-      },
-      onSynced: () => {
-        clearTimeout(timeout);
-        resolve();
-      },
+  let provider: HocuspocusProvider | undefined;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
+  try {
+    const token = signConnectionToken({
+      actorKey: input.token,
+      documentName: input.documentName,
+      sessionId: input.sessionId,
+      expiresInMs: input.expiresInMs,
     });
-    provider.attach();
-  });
-  return { document, provider };
+    await new Promise<void>((resolve, reject) => {
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (timeout !== undefined) {
+          clearTimeout(timeout);
+          timeout = undefined;
+        }
+        if (error !== undefined) {
+          reject(error);
+        } else {
+          resolve();
+        }
+      };
+      timeout = setTimeout(
+        () =>
+          finish(
+            new Error(
+              input.websocketProvider !== undefined
+                ? "Timed out waiting for multiplexed Yjs sync"
+                : "Timed out waiting for initial Yjs sync",
+            ),
+          ),
+        5_000,
+      );
+      const sharedConfig = {
+        document,
+        name: input.documentName,
+        token,
+        onClose: ({ event }: { event: { code: number; reason: string } }) => {
+          try {
+            input.onClose?.(event);
+          } catch (error) {
+            if (!settled) {
+              finish(error instanceof Error ? error : new Error(String(error)));
+              return;
+            }
+            throw error;
+          }
+        },
+        onAuthenticationFailed: ({ reason }: { reason: string }) => {
+          finish(new Error(`Authentication failed: ${reason}`));
+        },
+        onSynced: () => {
+          finish();
+        },
+      };
+      if (input.websocketProvider !== undefined) {
+        provider = new HocuspocusProvider({
+          ...sharedConfig,
+          websocketProvider: input.websocketProvider,
+          sessionAwareness: input.sessionAwareness,
+        });
+        provider.attach();
+      } else {
+        provider = new HocuspocusProvider({
+          ...sharedConfig,
+          url: input.url!,
+        });
+      }
+    });
+    return { document, provider: provider! };
+  } catch (error) {
+    provider?.destroy();
+    document.destroy();
+    throw error;
+  } finally {
+    if (timeout !== undefined) {
+      clearTimeout(timeout);
+    }
+  }
+}
+
+async function connectMultiplexedClient(input: {
+  websocketProvider: HocuspocusProviderWebsocket;
+  documentName: string;
+  token: string;
+  sessionId?: string;
+  expiresInMs?: number;
+  clientId?: number;
+  sessionAwareness?: boolean;
+  onClose?: (event: { code: number; reason: string }) => void;
+}): Promise<{ document: Y.Doc; provider: HocuspocusProvider }> {
+  return connectClient(input);
+}
+
+async function connectOwnedRealtimeClient(input: {
+  url: string;
+  documentName: string;
+  token: string;
+  sessionId?: string;
+  expiresInMs?: number;
+  clientId?: number;
+  onClose?: (event: { code: number; reason: string }) => void;
+}): Promise<{ document: Y.Doc; provider: HocuspocusProvider }> {
+  return connectClient(input);
 }
 
 describe("Document Runtime room lifecycle leaks", () => {
@@ -348,81 +446,203 @@ describe("Document Runtime room lifecycle leaks", () => {
       bodies.put(initial, { documentId: docB });
 
       const disconnects = new ConnectionDisconnects();
-      const realtime = await startRealtimeServer(bodies, { disconnects });
-      const sharedSocket = new HocuspocusProviderWebsocket({
-        url: wsUrl(realtime.address),
-      });
-
       const closeEventsB: Array<{ code: number; reason: string }> = [];
-      const clientA = await connectMultiplexedClient({
-        websocketProvider: sharedSocket,
-        documentName: docA,
-        token: "mux_a",
-        expiresInMs: 60_000,
-        clientId: 4242,
-      });
-      const clientB = await connectMultiplexedClient({
-        websocketProvider: sharedSocket,
-        documentName: docB,
-        token: "mux_b",
-        expiresInMs: 400,
-        clientId: 7373,
-        onClose: (event) => closeEventsB.push(event),
-      });
-      const observerA = await connectRealtimeClient({
-        documentName: docA,
-        token: "observer_a",
-        url: wsUrl(realtime.address),
-      });
-      const observerB = await connectRealtimeClient({
-        documentName: docB,
-        token: "observer_b",
-        url: wsUrl(realtime.address),
-      });
+      let firstCloseAtB: number | undefined;
+      let realtime: Awaited<ReturnType<typeof startRealtimeServer>> | undefined;
+      let sharedSocket: HocuspocusProviderWebsocket | undefined;
+      let observerA:
+        | Awaited<ReturnType<typeof connectOwnedRealtimeClient>>
+        | undefined;
+      let observerB:
+        | Awaited<ReturnType<typeof connectOwnedRealtimeClient>>
+        | undefined;
+      let clientA:
+        | Awaited<ReturnType<typeof connectMultiplexedClient>>
+        | undefined;
+      let clientB:
+        | Awaited<ReturnType<typeof connectMultiplexedClient>>
+        | undefined;
       let rejoinedA:
-        | Awaited<ReturnType<typeof connectRealtimeClient>>
+        | Awaited<ReturnType<typeof connectOwnedRealtimeClient>>
         | undefined;
       let hijackerB:
-        | Awaited<ReturnType<typeof connectRealtimeClient>>
+        | Awaited<ReturnType<typeof connectOwnedRealtimeClient>>
         | undefined;
+      let onObserverBAwarenessChange: (() => void) | undefined;
 
       try {
+        realtime = await startRealtimeServer(bodies, { disconnects });
+        const clientBConnected = deferred<number>();
+        const clientADisconnected = deferred();
+        const clientBDisconnected = deferred<number>();
+        let clientBDisconnectedCount = 0;
+        const hijackPayloads = new WeakSet<
+          Map<number, Record<string, unknown>>
+        >();
+        const hijackerFrameProcessed = deferred<number>();
+
+        realtime.hocuspocus.configuration.extensions.unshift({
+          async beforeHandleAwareness(payload) {
+            if (
+              payload.documentName === docB &&
+              payload.context?.actorId === "actor_hijacker_b"
+            ) {
+              const incoming = payload.states.get(7373) as
+                | { cursor?: { doc?: string } }
+                | undefined;
+              if (incoming?.cursor?.doc === "B-hijacked") {
+                hijackPayloads.add(payload.states);
+              }
+            }
+          },
+        });
+        realtime.hocuspocus.configuration.extensions.push({
+          async connected(payload) {
+            if (
+              payload.documentName === docB &&
+              payload.context.actorId === "actor_mux_b"
+            ) {
+              clientBConnected.resolve(payload.context.sessionExpiresAt);
+            }
+          },
+          async beforeHandleAwareness(payload) {
+            if (hijackPayloads.has(payload.states)) {
+              hijackerFrameProcessed.resolve(payload.states.size);
+            }
+          },
+          async onDisconnect(payload) {
+            if (
+              payload.documentName === docA &&
+              payload.context.actorId === "actor_mux_a"
+            ) {
+              clientADisconnected.resolve();
+            }
+            if (
+              payload.documentName === docB &&
+              payload.context.actorId === "actor_mux_b"
+            ) {
+              clientBDisconnectedCount += 1;
+              clientBDisconnected.resolve(Date.now());
+            }
+          },
+        });
+
+        // Pre-connect observers and clientA (including Doc A's initial
+        // awareness) so all non-B handshakes complete before clientB's bounded
+        // session token TTL begins ticking.
+        observerA = await connectOwnedRealtimeClient({
+          documentName: docA,
+          token: "observer_a",
+          url: wsUrl(realtime.address),
+        });
+        observerB = await connectOwnedRealtimeClient({
+          documentName: docB,
+          token: "observer_b",
+          url: wsUrl(realtime.address),
+        });
+
+        sharedSocket = new HocuspocusProviderWebsocket({
+          url: wsUrl(realtime.address),
+        });
+        clientA = await connectMultiplexedClient({
+          websocketProvider: sharedSocket,
+          documentName: docA,
+          token: "mux_a",
+          expiresInMs: 60_000,
+          clientId: 4242,
+        });
         clientA.provider.awareness!.setLocalState({
           cursor: { doc: "A" },
           user: { color: "#0f766e" },
         });
+        await expect
+          .poll(() => observerA!.provider.awareness!.getStates().get(4242), {
+            interval: 5,
+          })
+          .toMatchObject({
+            cursor: { doc: "A" },
+            user: { actorId: "actor_mux_a" },
+          });
+
+        const clientBExpiresInMs = 1_200;
+        const clientBSignNotBefore = Date.now();
+        clientB = await connectMultiplexedClient({
+          websocketProvider: sharedSocket,
+          documentName: docB,
+          token: "mux_b",
+          expiresInMs: clientBExpiresInMs,
+          clientId: 7373,
+          onClose: (event) => {
+            if (firstCloseAtB === undefined) {
+              firstCloseAtB = Date.now();
+            }
+            closeEventsB.push(event);
+          },
+        });
+        const clientBSignNotAfter = Date.now();
+        const clientBExpiresAt = await awaitBounded(
+          clientBConnected.promise,
+          2_000,
+          "Doc B server connected",
+        );
+        expect(clientBExpiresAt).toBeGreaterThanOrEqual(
+          clientBSignNotBefore + clientBExpiresInMs,
+        );
+        expect(clientBExpiresAt).toBeLessThanOrEqual(
+          clientBSignNotAfter + clientBExpiresInMs,
+        );
+        expect(
+          realtime.hocuspocus.documents.get(docA)?.getConnectionsCount(),
+        ).toBe(2);
+        expect(
+          realtime.hocuspocus.documents.get(docB)?.getConnectionsCount(),
+        ).toBe(2);
+        expect(disconnects.size).toBe(2);
+
         clientB.provider.awareness!.setLocalState({
           cursor: { doc: "B" },
           user: { color: "#1d4ed8" },
         });
         await expect
-          .poll(() => observerA.provider.awareness!.getStates().get(4242))
-          .toMatchObject({
-            cursor: { doc: "A" },
-            user: { actorId: "actor_mux_a" },
-          });
-        await expect
-          .poll(() => observerB.provider.awareness!.getStates().get(7373))
+          .poll(() => observerB!.provider.awareness!.getStates().get(7373), {
+            interval: 5,
+          })
           .toMatchObject({
             cursor: { doc: "B" },
             user: { actorId: "actor_mux_b" },
           });
+        expect(
+          observerA.provider.awareness!.getStates().get(4242),
+        ).toMatchObject({
+          cursor: { doc: "A" },
+          user: { actorId: "actor_mux_a" },
+        });
 
-        // Close Doc A on the shared socket while Doc B stays active.
+        // Close Doc A on the shared socket and confirm the server actually
+        // processed Doc A's disconnect while Doc B stays open and active.
         clientA.provider.destroy();
+        await awaitBounded(
+          clientADisconnected.promise,
+          2_000,
+          "Doc A server disconnect",
+        );
         await expect
-          .poll(() => observerA.provider.awareness!.getStates().has(4242))
+          .poll(() => observerA!.provider.awareness!.getStates().has(4242), {
+            interval: 5,
+          })
           .toBe(false);
+        expect(
+          realtime.hocuspocus.documents.get(docA)?.getConnectionsCount(),
+        ).toBe(1);
+        expect(disconnects.size).toBe(2);
 
         // Doc A's awareness ownership must have been released so a new client
         // using the same Yjs clientID (with a fresh clock past the disconnect
         // tombstone) can publish awareness on Doc A.
-        const rejoinedDocA = new Y.Doc({ gc: true });
-        rejoinedDocA.clientID = 4242;
-        rejoinedA = await connectRealtimeClient({
-          document: rejoinedDocA,
+        rejoinedA = await connectOwnedRealtimeClient({
           documentName: docA,
           token: "rejoined_a",
+          clientId: 4242,
           url: wsUrl(realtime.address),
         });
         const rejoinedMeta = rejoinedA.provider.awareness!.meta.get(4242);
@@ -434,21 +654,46 @@ describe("Document Runtime room lifecycle leaks", () => {
           user: { color: "#047857" },
         });
         await expect
-          .poll(() => observerA.provider.awareness!.getStates().get(4242))
+          .poll(() => observerA!.provider.awareness!.getStates().get(4242), {
+            interval: 5,
+          })
           .toMatchObject({
             cursor: { doc: "A-rejoined" },
             user: { actorId: "actor_rejoined_a" },
           });
 
+        // Confirm clientB is still active and has not closed prematurely.
+        expect(closeEventsB).toEqual([]);
+        expect(firstCloseAtB).toBeUndefined();
+        expect(clientBDisconnectedCount).toBe(0);
+        expect(
+          realtime.hocuspocus.documents.get(docB)?.getConnectionsCount(),
+        ).toBe(2);
+        expect(disconnects.size).toBe(2);
+
         // Doc B's awareness ownership must remain bound to clientB, preventing
         // another connection (even with a higher awareness clock) from taking
         // over clientB's clientID.
-        const hijackerDocB = new Y.Doc({ gc: true });
-        hijackerDocB.clientID = 7373;
-        hijackerB = await connectRealtimeClient({
-          document: hijackerDocB,
+        let allowPostExpiryTakeover = false;
+        let sawHijackedOnObserverB = false;
+        onObserverBAwarenessChange = () => {
+          const state = observerB!.provider.awareness!.getStates().get(7373) as
+            | { cursor?: { doc?: string }; user?: { actorId?: string } }
+            | undefined;
+          if (
+            state?.cursor?.doc === "B-hijacked" ||
+            (!allowPostExpiryTakeover &&
+              state?.user?.actorId === "actor_hijacker_b")
+          ) {
+            sawHijackedOnObserverB = true;
+          }
+        };
+        observerB.provider.awareness!.on("change", onObserverBAwarenessChange);
+
+        hijackerB = await connectOwnedRealtimeClient({
           documentName: docB,
           token: "hijacker_b",
+          clientId: 7373,
           url: wsUrl(realtime.address),
         });
         const hijackerMeta = hijackerB.provider.awareness!.meta.get(7373);
@@ -459,9 +704,19 @@ describe("Document Runtime room lifecycle leaks", () => {
           cursor: { doc: "B-hijacked" },
           user: { color: "#b91c1c" },
         });
-        // Give the hijacker's frame time to round-trip, then confirm observerB
+        // Wait deterministically for the server to finish authorizing the
+        // hijacker's frame, then confirm clientB is still active and observerB
         // never adopted the hijacker's state and still accepts clientB's update.
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(
+          await awaitBounded(
+            hijackerFrameProcessed.promise,
+            2_000,
+            "hijacker awareness authorization",
+          ),
+        ).toBe(0);
+        expect(closeEventsB).toEqual([]);
+        expect(firstCloseAtB).toBeUndefined();
+        expect(clientBDisconnectedCount).toBe(0);
         expect(
           observerB.provider.awareness!.getStates().get(7373),
         ).toMatchObject({
@@ -473,44 +728,112 @@ describe("Document Runtime room lifecycle leaks", () => {
           user: { color: "#1d4ed8" },
         });
         await expect
-          .poll(() => observerB.provider.awareness!.getStates().get(7373))
+          .poll(() => observerB!.provider.awareness!.getStates().get(7373), {
+            interval: 5,
+          })
           .toMatchObject({
             cursor: { doc: "B-active" },
             user: { actorId: "actor_mux_b" },
           });
+        expect(sawHijackedOnObserverB).toBe(false);
+        expect(closeEventsB).toEqual([]);
+        expect(firstCloseAtB).toBeUndefined();
+        expect(clientBDisconnectedCount).toBe(0);
+        expect(
+          realtime.hocuspocus.documents.get(docB)?.getConnectionsCount(),
+        ).toBe(3);
+        expect(disconnects.size).toBe(2);
 
-        // Doc B's expiry timer must not have been cancelled when Doc A closed.
+        // Doc B's expiry timer must not have been cancelled when Doc A closed:
+        // original clientB itself must expire at or after its signed deadline
+        // and within the 4,000 ms poll window without local teardown.
         await expect
           .poll(() => closeEventsB[0], { timeout: 4_000 })
           .toMatchObject({
             code: 1000,
             reason: "Document session expired",
           });
+        const serverDisconnectAtB = await awaitBounded(
+          clientBDisconnected.promise,
+          2_000,
+          "Doc B server disconnect",
+        );
+        expect(clientBDisconnectedCount).toBe(1);
+        expect(firstCloseAtB).toBeDefined();
+        expect(firstCloseAtB!).toBeGreaterThanOrEqual(clientBExpiresAt);
+        expect(firstCloseAtB!).toBeLessThanOrEqual(clientBExpiresAt + 4_000);
+        expect(serverDisconnectAtB).toBeGreaterThanOrEqual(clientBExpiresAt);
+        await expect
+          .poll(() => observerB!.provider.awareness!.getStates().has(7373), {
+            interval: 5,
+          })
+          .toBe(false);
 
+        // Server-side connection and disconnect-mark cleanup for expired
+        // clientB must already have completed before any local destroy.
+        expect(
+          realtime.hocuspocus.documents.get(docB)?.getConnectionsCount(),
+        ).toBe(2);
+        expect(disconnects.size).toBe(2);
+
+        // Once original clientB expires, its awareness ownership on Doc B must
+        // be released so another connection can claim clientID 7373.
+        allowPostExpiryTakeover = true;
+        const postExpiryMeta = hijackerB.provider.awareness!.meta.get(7373);
+        if (postExpiryMeta !== undefined) {
+          postExpiryMeta.clock = Math.max(postExpiryMeta.clock, 30);
+        }
+        hijackerB.provider.awareness!.setLocalState({
+          cursor: { doc: "B-after-expiry" },
+          user: { color: "#b91c1c" },
+        });
+        await expect
+          .poll(() => observerB!.provider.awareness!.getStates().get(7373), {
+            interval: 5,
+          })
+          .toMatchObject({
+            cursor: { doc: "B-after-expiry" },
+            user: { actorId: "actor_hijacker_b" },
+          });
+
+        // Close only the non-multiplexed peers first: both Documents and
+        // ConnectionDisconnects holders must already drop to zero without
+        // relying on a local clientB.provider.destroy() or sharedSocket.destroy().
         rejoinedA.provider.destroy();
         hijackerB.provider.destroy();
         observerA.provider.destroy();
         observerB.provider.destroy();
+
+        await expect
+          .poll(() => realtime!.hocuspocus.documents.size, { interval: 5 })
+          .toBe(0);
+        expect(disconnects.size).toBe(0);
+        expect(disconnects.hasHolders(docA)).toBe(false);
+        expect(disconnects.hasHolders(docB)).toBe(false);
+
         clientB.provider.destroy();
         sharedSocket.destroy();
-
-        await expect.poll(() => realtime.hocuspocus.documents.size).toBe(0);
-        expect(disconnects.size).toBe(0);
       } finally {
+        if (onObserverBAwarenessChange !== undefined) {
+          observerB?.provider.awareness?.off(
+            "change",
+            onObserverBAwarenessChange,
+          );
+        }
         rejoinedA?.provider.destroy();
         rejoinedA?.document.destroy();
         hijackerB?.provider.destroy();
         hijackerB?.document.destroy();
-        observerA.provider.destroy();
-        observerA.document.destroy();
-        observerB.provider.destroy();
-        observerB.document.destroy();
-        clientA.provider.destroy();
-        clientA.document.destroy();
-        clientB.provider.destroy();
-        clientB.document.destroy();
-        sharedSocket.destroy();
-        await realtime.destroy();
+        observerA?.provider.destroy();
+        observerA?.document.destroy();
+        observerB?.provider.destroy();
+        observerB?.document.destroy();
+        clientA?.provider.destroy();
+        clientA?.document.destroy();
+        clientB?.provider.destroy();
+        clientB?.document.destroy();
+        sharedSocket?.destroy();
+        await realtime?.destroy();
       }
     },
     15_000,
