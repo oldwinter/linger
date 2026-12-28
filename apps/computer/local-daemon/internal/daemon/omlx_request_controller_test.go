@@ -2,8 +2,12 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,6 +15,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
 func TestNormalizeOMLXOrigin(t *testing.T) {
@@ -371,5 +376,479 @@ func TestOMLXRequestControllerMountedV1SuffixMatching(t *testing.T) {
 			}
 			assertNoUnexpectedPaths("non-matching variants")
 		})
+	}
+}
+
+func TestOMLXRequestControllerSiblingMountPrecedence(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name               string
+		parentMount        string
+		childMount         string
+		parentPublished    []string
+		childPublished     []string
+		parentRawRoot      string
+		childConfigBaseURL string
+	}{
+		{
+			name:        "custom_and_custom_v1",
+			parentMount: "/custom",
+			childMount:  "/custom/v1",
+			parentPublished: []string{
+				"/custom/v1",
+				"/custom/V1",
+				"/custom//v1",
+				"/custom///V1/",
+			},
+			childPublished: []string{
+				"/custom/v1/v1",
+				"/custom/v1/V1",
+				"/custom/v1//v1",
+				"/custom/v1///V1/",
+			},
+			parentRawRoot:      "/custom",
+			childConfigBaseURL: "/custom/v1/v1",
+		},
+		{
+			name:        "root_and_v1",
+			parentMount: "",
+			childMount:  "/v1",
+			parentPublished: []string{
+				"/v1",
+				"/V1",
+				"//v1",
+				"///V1/",
+			},
+			childPublished: []string{
+				"/v1/v1",
+				"/v1/V1",
+				"/v1//v1",
+				"/v1///V1/",
+			},
+			parentRawRoot:      "",
+			childConfigBaseURL: "/v1/v1",
+		},
+	} {
+		for _, order := range []struct {
+			name        string
+			parentFirst bool
+		}{
+			{name: "parent_then_child", parentFirst: true},
+			{name: "child_then_parent", parentFirst: false},
+		} {
+			t.Run(tc.name+"/"+order.name, func(t *testing.T) {
+				t.Parallel()
+
+				var parentPrefill, parentAbort atomic.Int32
+				var childPrefill, childAbort atomic.Int32
+				var unexpectedMu sync.Mutex
+				var unexpectedPaths []string
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == tc.parentMount+"/admin/api/activity":
+						parentPrefill.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"active_models":{"models":[{"id":"Qwen3.5-9B","prefilling":[{"request_id":"req-parent","processed":111,"total":1000,"speed":800.0,"phase":"prefill"}]}]}}`))
+					case r.Method == http.MethodPost && r.URL.Path == tc.parentMount+"/admin/api/models/Qwen3.5-9B/requests/req-parent/abort":
+						parentAbort.Add(1)
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(`{"aborted":true}`))
+					case r.Method == http.MethodGet && r.URL.Path == tc.childMount+"/admin/api/activity":
+						childPrefill.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"active_models":{"models":[{"id":"Qwen3.5-9B","prefilling":[{"request_id":"req-child","processed":222,"total":1000,"speed":900.0,"phase":"prefill"}]}]}}`))
+					case r.Method == http.MethodPost && r.URL.Path == tc.childMount+"/admin/api/models/Qwen3.5-9B/requests/req-child/abort":
+						childAbort.Add(1)
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(`{"aborted":true}`))
+					default:
+						unexpectedMu.Lock()
+						unexpectedPaths = append(unexpectedPaths, r.Method+" "+r.URL.Path)
+						unexpectedMu.Unlock()
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				parentBackend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+					BaseURL: srv.URL + tc.parentMount,
+					APIKey:  "admin-secret",
+				})
+				if err != nil {
+					t.Fatalf("NewOMLXBackend(parent): %v", err)
+				}
+				t.Cleanup(func() { _ = parentBackend.Close(context.Background()) })
+
+				childBackend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+					BaseURL: srv.URL + tc.childConfigBaseURL,
+					APIKey:  "admin-secret",
+				})
+				if err != nil {
+					t.Fatalf("NewOMLXBackend(child): %v", err)
+				}
+				t.Cleanup(func() { _ = childBackend.Close(context.Background()) })
+
+				backends := []*localmodels.OMLXBackend{parentBackend, childBackend}
+				if !order.parentFirst {
+					backends = []*localmodels.OMLXBackend{childBackend, parentBackend}
+				}
+				ctrl := &daemonOMLXRequestController{
+					provider: fakeOMLXBackendsLibrary{backends: backends},
+				}
+
+				for _, suffix := range tc.parentPublished {
+					parentPrefill.Store(0)
+					parentAbort.Store(0)
+					childPrefill.Store(0)
+					childAbort.Store(0)
+
+					variant := srv.URL + suffix
+					sample, found, err := ctrl.PollPrefill(context.Background(), variant, "req-parent")
+					if err != nil || !found || sample.Processed != 111 {
+						t.Fatalf("PollPrefill(%q) = (%+v, %v, %v), want processed=111 on parent", variant, sample, found, err)
+					}
+					if err := ctrl.AbortRequest(context.Background(), variant, "Qwen3.5-9B", "req-parent"); err != nil {
+						t.Fatalf("AbortRequest(%q) = %v, want nil", variant, err)
+					}
+					if parentPrefill.Load() != 1 || parentAbort.Load() != 1 || childPrefill.Load() != 0 || childAbort.Load() != 0 {
+						t.Fatalf("%q hits: parent=%d/%d child=%d/%d, want 1/1 and 0/0",
+							variant, parentPrefill.Load(), parentAbort.Load(), childPrefill.Load(), childAbort.Load())
+					}
+				}
+
+				for _, suffix := range tc.childPublished {
+					parentPrefill.Store(0)
+					parentAbort.Store(0)
+					childPrefill.Store(0)
+					childAbort.Store(0)
+
+					variant := srv.URL + suffix
+					sample, found, err := ctrl.PollPrefill(context.Background(), variant, "req-child")
+					if err != nil || !found || sample.Processed != 222 {
+						t.Fatalf("PollPrefill(%q) = (%+v, %v, %v), want processed=222 on child", variant, sample, found, err)
+					}
+					if err := ctrl.AbortRequest(context.Background(), variant, "Qwen3.5-9B", "req-child"); err != nil {
+						t.Fatalf("AbortRequest(%q) = %v, want nil", variant, err)
+					}
+					if childPrefill.Load() != 1 || childAbort.Load() != 1 || parentPrefill.Load() != 0 || parentAbort.Load() != 0 {
+						t.Fatalf("%q hits: child=%d/%d parent=%d/%d, want 1/1 and 0/0",
+							variant, childPrefill.Load(), childAbort.Load(), parentPrefill.Load(), parentAbort.Load())
+					}
+				}
+
+				// Raw root fallback (Pass 2) routes parent's bare root cleanly to parent.
+				parentPrefill.Store(0)
+				parentAbort.Store(0)
+				childPrefill.Store(0)
+				childAbort.Store(0)
+				rawParent := srv.URL + tc.parentRawRoot
+				sample, found, err := ctrl.PollPrefill(context.Background(), rawParent, "req-parent")
+				if err != nil || !found || sample.Processed != 111 {
+					t.Fatalf("PollPrefill(%q raw root) = (%+v, %v, %v), want processed=111 on parent", rawParent, sample, found, err)
+				}
+				if err := ctrl.AbortRequest(context.Background(), rawParent, "Qwen3.5-9B", "req-parent"); err != nil {
+					t.Fatalf("AbortRequest(%q raw root) = %v, want nil", rawParent, err)
+				}
+				if parentPrefill.Load() != 1 || parentAbort.Load() != 1 || childPrefill.Load() != 0 || childAbort.Load() != 0 {
+					t.Fatalf("raw root %q hits: parent=%d/%d child=%d/%d, want 1/1 and 0/0",
+						rawParent, parentPrefill.Load(), parentAbort.Load(), childPrefill.Load(), childAbort.Load())
+				}
+
+				unexpectedMu.Lock()
+				gotUnexpected := append([]string(nil), unexpectedPaths...)
+				unexpectedMu.Unlock()
+				if len(gotUnexpected) > 0 {
+					t.Fatalf("unexpected paths hit: %v", gotUnexpected)
+				}
+			})
+		}
+	}
+}
+
+func TestOMLXRequestControllerReplaysJSTrackerStartedEvents(t *testing.T) {
+	t.Parallel()
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node required for JS request tracker replay test: %v", err)
+	}
+
+	piMCPPath, err := filepath.Abs(filepath.Join("..", "..", "..", "tools", "pi-mcp.mjs"))
+	if err != nil {
+		t.Fatalf("resolve pi-mcp.mjs path: %v", err)
+	}
+	if _, statErr := os.Stat(piMCPPath); statErr != nil {
+		t.Fatalf("stat pi-mcp.mjs: %v", statErr)
+	}
+
+	scratch := t.TempDir()
+	cacheOffExt, err := native.WritePiOMLXCacheStoreOffExtension(scratch)
+	if err != nil {
+		t.Fatalf("WritePiOMLXCacheStoreOffExtension: %v", err)
+	}
+	structuredExt, err := native.WritePiStructuredOutputExtension(scratch, json.RawMessage(`{"type":"object"}`), 0)
+	if err != nil {
+		t.Fatalf("WritePiStructuredOutputExtension: %v", err)
+	}
+
+	type mountCase struct {
+		name           string
+		mountPrefix    string
+		configBaseURL  string
+		publishedPath  string
+		requestID      string
+		processedValue int64
+		prefillHits    atomic.Int32
+		abortHits      atomic.Int32
+	}
+	mounts := []*mountCase{
+		{
+			name:           "root",
+			mountPrefix:    "",
+			configBaseURL:  "",
+			publishedPath:  "/v1",
+			requestID:      "req-replay-root",
+			processedValue: 301,
+		},
+		{
+			name:           "custom_v1",
+			mountPrefix:    "/custom/v1",
+			configBaseURL:  "/custom/v1/v1",
+			publishedPath:  "/custom/v1/v1",
+			requestID:      "req-replay-lower",
+			processedValue: 302,
+		},
+		{
+			name:           "custom_V1",
+			mountPrefix:    "/custom/V1",
+			configBaseURL:  "/custom/V1",
+			publishedPath:  "/custom/V1/v1",
+			requestID:      "req-replay-upper",
+			processedValue: 303,
+		},
+	}
+
+	var unexpectedMu sync.Mutex
+	var unexpectedPaths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, m := range mounts {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == m.publishedPath+"/chat/completions":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("X-oMLX-Request-ID", m.requestID)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("data: [DONE]\n\n"))
+				return
+			case r.Method == http.MethodGet && r.URL.Path == m.mountPrefix+"/admin/api/activity":
+				m.prefillHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				payload, _ := json.Marshal(map[string]any{
+					"active_models": map[string]any{
+						"models": []map[string]any{
+							{
+								"id": "Qwen3.5-9B",
+								"prefilling": []map[string]any{
+									{
+										"request_id": m.requestID,
+										"processed":  m.processedValue,
+										"total":      1000,
+										"speed":      900.0,
+										"phase":      "prefill",
+									},
+								},
+							},
+						},
+					},
+				})
+				_, _ = w.Write(payload)
+				return
+			case r.Method == http.MethodPost && r.URL.Path == m.mountPrefix+"/admin/api/models/Qwen3.5-9B/requests/"+m.requestID+"/abort":
+				m.abortHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"aborted":true}`))
+				return
+			}
+		}
+		unexpectedMu.Lock()
+		unexpectedPaths = append(unexpectedPaths, r.Method+" "+r.URL.Path)
+		unexpectedMu.Unlock()
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	backends := make([]*localmodels.OMLXBackend, 0, len(mounts))
+	for _, m := range mounts {
+		b, bErr := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+			BaseURL: srv.URL + m.configBaseURL,
+			APIKey:  "admin-secret",
+		})
+		if bErr != nil {
+			t.Fatalf("NewOMLXBackend(%s): %v", m.name, bErr)
+		}
+		t.Cleanup(func() { _ = b.Close(context.Background()) })
+		backends = append(backends, b)
+	}
+	ctrl := &daemonOMLXRequestController{
+		provider: fakeOMLXBackendsLibrary{backends: backends},
+	}
+
+	driver := filepath.Join(scratch, "replay_trackers.mjs")
+	script := `
+import { pathToFileURL } from "node:url";
+
+const [piMcpPath, cacheOffPath, structuredPath, serverUrl] = process.argv.slice(2);
+const { OMLX_REQUEST_STATUS_KEY, registerOMLXRequestTracking } = await import(pathToFileURL(piMcpPath).href);
+const { default: registerCacheOff } = await import(pathToFileURL(cacheOffPath).href);
+const { default: registerStructured } = await import(pathToFileURL(structuredPath).href);
+
+const trackers = [
+  { name: "pi-mcp", register: registerOMLXRequestTracking },
+  { name: "pi_omlx_cache_off", register: registerCacheOff },
+  { name: "pi_structured_output", register: registerStructured },
+];
+const mounts = [
+  { name: "root", baseUrl: serverUrl + "/v1" },
+  { name: "custom_v1", baseUrl: serverUrl + "/custom/v1/v1" },
+  { name: "custom_V1", baseUrl: serverUrl + "/custom/V1/v1" },
+];
+
+const results = [];
+for (const tracker of trackers) {
+  const hooks = new Map();
+  const pi = {
+    on(name, fn) {
+      const list = hooks.get(name) ?? [];
+      list.push(fn);
+      hooks.set(name, list);
+    },
+  };
+  const emit = (name, event, ctx) => {
+    for (const fn of hooks.get(name) ?? []) {
+      fn(event, ctx);
+    }
+  };
+  tracker.register(pi);
+  for (const mount of mounts) {
+    const started = [];
+    const ctx = {
+      model: {
+        provider: "localmodels-lib-omlx-qwen35",
+        id: "Qwen3.5-9B",
+        api: "openai-completions",
+        baseUrl: mount.baseUrl,
+      },
+      ui: {
+        setStatus(key, text) {
+          if (key === OMLX_REQUEST_STATUS_KEY) {
+            const parsed = JSON.parse(text);
+            if (parsed.state === "started") {
+              started.push(parsed);
+            }
+          }
+        },
+      },
+    };
+    emit("before_provider_request", { payload: { stream: true } }, ctx);
+    const resp = await fetch(mount.baseUrl + "/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    await resp.text();
+    results.push({ tracker: tracker.name, mount: mount.name, started });
+  }
+  emit("session_shutdown", {}, {});
+}
+process.stdout.write(JSON.stringify(results));
+`
+	if err := os.WriteFile(driver, []byte(script), 0o600); err != nil {
+		t.Fatalf("write replay driver: %v", err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, driver, piMCPPath, cacheOffExt, structuredExt, srv.URL)
+	cmd.Env = append(os.Environ(),
+		native.PiOMLXCacheStoreOffEnvKey+"=1",
+		native.PiOMLXCacheOffEnvKey+"=1",
+	)
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("node replay driver failed: %v\n%s", runErr, out)
+	}
+
+	type startedEvent struct {
+		State     string `json:"state"`
+		RequestID string `json:"requestId"`
+		Model     string `json:"model"`
+		BaseURL   string `json:"baseUrl"`
+	}
+	type trackerResult struct {
+		Tracker string         `json:"tracker"`
+		Mount   string         `json:"mount"`
+		Started []startedEvent `json:"started"`
+	}
+	var results []trackerResult
+	if err := json.Unmarshal(out, &results); err != nil {
+		t.Fatalf("decode node replay output: %v\nraw: %s", err, out)
+	}
+	if len(results) != 9 {
+		t.Fatalf("got %d tracker*mount results, want 9", len(results))
+	}
+
+	mountByName := make(map[string]*mountCase, len(mounts))
+	for _, m := range mounts {
+		mountByName[m.name] = m
+	}
+
+	for _, res := range results {
+		m := mountByName[res.Mount]
+		if m == nil {
+			t.Fatalf("unknown mount %q", res.Mount)
+		}
+		if len(res.Started) != 1 {
+			t.Fatalf("%s/%s emitted %d started events, want 1", res.Tracker, res.Mount, len(res.Started))
+		}
+		ev := res.Started[0]
+		wantBaseURL := srv.URL + m.publishedPath
+		if ev.BaseURL != wantBaseURL {
+			t.Fatalf("%s/%s emitted baseUrl=%q, want %q", res.Tracker, res.Mount, ev.BaseURL, wantBaseURL)
+		}
+		if ev.RequestID != m.requestID {
+			t.Fatalf("%s/%s emitted requestId=%q, want %q", res.Tracker, res.Mount, ev.RequestID, m.requestID)
+		}
+
+		for _, other := range mounts {
+			other.prefillHits.Store(0)
+			other.abortHits.Store(0)
+		}
+
+		sample, found, err := ctrl.PollPrefill(context.Background(), ev.BaseURL, ev.RequestID)
+		if err != nil || !found || sample.Processed != m.processedValue {
+			t.Fatalf("%s/%s replay PollPrefill(%q, %q) = (%+v, %v, %v), want processed=%d",
+				res.Tracker, res.Mount, ev.BaseURL, ev.RequestID, sample, found, err, m.processedValue)
+		}
+		if err := ctrl.AbortRequest(context.Background(), ev.BaseURL, ev.Model, ev.RequestID); err != nil {
+			t.Fatalf("%s/%s replay AbortRequest(%q, %q) = %v, want nil",
+				res.Tracker, res.Mount, ev.BaseURL, ev.RequestID, err)
+		}
+
+		for _, other := range mounts {
+			want := int32(0)
+			if other.name == m.name {
+				want = 1
+			}
+			if other.prefillHits.Load() != want || other.abortHits.Load() != want {
+				t.Fatalf("%s/%s replay hits on %s = %d/%d, want %d/%d",
+					res.Tracker, res.Mount, other.name, other.prefillHits.Load(), other.abortHits.Load(), want, want)
+			}
+		}
+	}
+
+	unexpectedMu.Lock()
+	gotUnexpected := append([]string(nil), unexpectedPaths...)
+	unexpectedMu.Unlock()
+	if len(gotUnexpected) > 0 {
+		t.Fatalf("unexpected paths hit during JS tracker replay: %v", gotUnexpected)
 	}
 }

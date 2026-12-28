@@ -1588,6 +1588,76 @@ export function registerOMLXPrefixWarmupHooks(pi) {
   });
 }
 
+const OMLX_API_ENDPOINT_SUFFIX_RE =
+  /\/+(?:chat\/+completions|completions|responses|messages|embeddings|models)$/iu;
+
+function normalizeOmlxBasePath(rawPathname) {
+  return String(rawPathname ?? "")
+    .replace(/\/+$/u, "")
+    .replace(OMLX_API_ENDPOINT_SUFFIX_RE, "")
+    .replace(/\/+$/u, "");
+}
+
+function parseLoopbackOmlxHttpBase(rawUrl) {
+  const value = rawUrl instanceof URL ? rawUrl.href : rawUrl;
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes("?") || trimmed.includes("#")) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== "http:" ||
+      !parsed.port ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return undefined;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+      return undefined;
+    }
+    if (/^\/+p(?:\/|$)/u.test(parsed.pathname)) {
+      return undefined;
+    }
+    return {
+      origin: parsed.origin,
+      baseUrl: parsed.origin + normalizeOmlxBasePath(parsed.pathname),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function resolvePendingOmlxConfig(queue, reqTarget) {
+  if (!queue || queue.length === 0) {
+    return undefined;
+  }
+  let idx = queue.findIndex((entry) => entry.baseUrl === reqTarget.baseUrl);
+  if (idx < 0) {
+    idx = queue.findIndex(
+      (entry) =>
+        reqTarget.baseUrl.length === entry.baseUrl.length + 3 &&
+        reqTarget.baseUrl.startsWith(entry.baseUrl) &&
+        reqTarget.baseUrl.slice(-3).toLowerCase() === "/v1",
+    );
+  }
+  if (idx < 0) {
+    idx = queue.findIndex((entry) => entry.baseUrl === entry.origin);
+  }
+  if (idx < 0) {
+    return undefined;
+  }
+  const [cfg] = queue.splice(idx, 1);
+  return cfg;
+}
+
 function parseStrictLoopbackOrigin(rawUrl) {
   const value = rawUrl instanceof URL ? rawUrl.href : rawUrl;
   if (typeof value !== "string" || !value.trim()) {
@@ -1606,7 +1676,7 @@ function parseStrictLoopbackOrigin(rawUrl) {
     if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
       return "";
     }
-    if (parsed.pathname.startsWith("/p/")) {
+    if (/^\/+p(?:\/|$)/u.test(parsed.pathname)) {
       return "";
     }
     return parsed.origin;
@@ -1837,19 +1907,28 @@ export function registerOMLXRequestTracking(pi) {
       if (!request || request.method !== "POST") {
         return;
       }
-      const path = String(request.path ?? "").split("?", 1)[0];
-      if (!/\/(chat\/completions|messages|responses)$/u.test(path)) {
+      const path = String(request.path ?? "")
+        .split(/[?#]/u, 1)[0]
+        .replace(/\/+$/u, "");
+      if (
+        !path.startsWith("/") ||
+        !/\/(?:chat\/+completions|completions|messages|responses)$/iu.test(path)
+      ) {
         return;
       }
-      const origin = String(request.origin ?? "");
+      const origin = String(request.origin ?? "").replace(/\/+$/u, "");
       if (!origin) {
         return;
       }
-      const queue = pendingConfigsByOrigin.get(origin);
-      if (!queue || queue.length === 0) {
+      const reqTarget = parseLoopbackOmlxHttpBase(origin + path);
+      if (!reqTarget || reqTarget.origin !== origin) {
         return;
       }
-      const cfg = queue.shift();
+      const queue = pendingConfigsByOrigin.get(origin);
+      const cfg = resolvePendingOmlxConfig(queue, reqTarget);
+      if (!cfg) {
+        return;
+      }
       if (queue.length === 0) {
         pendingConfigsByOrigin.delete(origin);
       }
@@ -1858,7 +1937,7 @@ export function registerOMLXRequestTracking(pi) {
       }
       const streamState = {
         origin: cfg.origin,
-        baseUrl: cfg.baseUrl,
+        baseUrl: reqTarget.baseUrl,
         model: cfg.model,
         send: cfg.send,
         requestId: "",
@@ -1986,7 +2065,8 @@ export function registerOMLXRequestTracking(pi) {
     pendingFallbackConfig = null;
     const pendingQueue = pendingConfigsByOrigin.get(cfg.origin);
     if (pendingQueue && pendingQueue.length > 0) {
-      pendingQueue.shift();
+      const idx = pendingQueue.indexOf(cfg);
+      pendingQueue.splice(idx >= 0 ? idx : 0, 1);
       if (pendingQueue.length === 0) {
         pendingConfigsByOrigin.delete(cfg.origin);
       }
@@ -2018,23 +2098,22 @@ export function registerOMLXRequestTracking(pi) {
     ) {
       return;
     }
-    let parsed;
-    try {
-      parsed = new URL(rawBase.trim());
-    } catch {
+    const baseTarget = parseLoopbackOmlxHttpBase(rawBase);
+    if (!baseTarget) {
       return;
     }
-    if (
-      parsed.protocol !== "http:" ||
-      !parsed.port ||
-      parsed.search ||
-      parsed.hash
-    ) {
-      return;
+    let resolvedBaseUrl = baseTarget.baseUrl;
+    if (resolvedBaseUrl === baseTarget.origin) {
+      const eventTarget = parseLoopbackOmlxHttpBase(
+        event?.baseUrl ?? event?.baseURL ?? event?.url,
+      );
+      if (eventTarget && eventTarget.origin === baseTarget.origin) {
+        resolvedBaseUrl = eventTarget.baseUrl;
+      }
     }
     const cfg = {
-      origin: parsed.origin,
-      baseUrl: parsed.origin,
+      origin: baseTarget.origin,
+      baseUrl: resolvedBaseUrl,
       model: typeof model.id === "string" ? model.id.trim() : "",
       send: ctx.ui.setStatus.bind(ctx.ui),
     };

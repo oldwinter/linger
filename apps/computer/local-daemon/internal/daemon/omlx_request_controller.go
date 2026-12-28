@@ -82,7 +82,7 @@ func parseCanonicalOMLXURL(raw string) (origin, path string, ok bool) {
 	return scheme + "://" + hostPort, strings.TrimRight(u.Path, "/"), true
 }
 
-func canonicalOMLXURL(raw string) string {
+func normalizeOMLXRoot(raw string) string {
 	origin, path, ok := parseCanonicalOMLXURL(raw)
 	if !ok {
 		return ""
@@ -105,13 +105,34 @@ func (c *daemonOMLXRequestController) matchBackend(baseURL string) *localmodels.
 	if c == nil || c.provider == nil {
 		return nil
 	}
-	wantRaw := canonicalOMLXURL(baseURL)
-	wantOrigin := normalizeOMLXOrigin(baseURL)
-	if wantRaw == "" || wantOrigin == "" {
+	wantPublished := normalizeOMLXOrigin(baseURL)
+	wantRoot := normalizeOMLXRoot(baseURL)
+	if wantPublished == "" || wantRoot == "" {
 		return nil
 	}
-	var strippedMatch *localmodels.OMLXBackend
-	for _, backend := range c.provider.OMLXBackends() {
+	backends := c.provider.OMLXBackends()
+	// Pass 1: when baseURL carries a trailing "/v1" segment, prefer matching a
+	// backend's published OpenAI URL (backend.BaseURL() + "/v1") across all
+	// registered backends so sibling mounts such as "/custom" and "/custom/v1"
+	// always route "/custom/v1" to "/custom" regardless of registration order.
+	if wantPublished != wantRoot {
+		for _, backend := range backends {
+			if backend == nil {
+				continue
+			}
+			backendBase := strings.TrimSpace(backend.BaseURL())
+			if backendBase == "" {
+				continue
+			}
+			if published := normalizeOMLXOrigin(backendBase + "/v1"); published != "" && published == wantPublished {
+				return backend
+			}
+		}
+	}
+	// Pass 2: fall back to raw-root matching when baseURL is a bare root or no
+	// backend's published OpenAI URL matched (for callers passing a bare
+	// backend root whose own mount path ends in "/v1").
+	for _, backend := range backends {
 		if backend == nil {
 			continue
 		}
@@ -119,21 +140,11 @@ func (c *daemonOMLXRequestController) matchBackend(baseURL string) *localmodels.
 		if backendBase == "" {
 			continue
 		}
-		// Snapshot publishes each backend's OpenAI endpoint at backend.BaseURL() + "/v1".
-		// Normalize that published URL rather than stripping backend.BaseURL() directly so
-		// mounts whose own path ends in "/v1" or "/V1" are not stripped twice.
-		publishedOrigin := normalizeOMLXOrigin(backendBase + "/v1")
-		if publishedOrigin == "" {
-			continue
-		}
-		if publishedOrigin == wantRaw {
+		if root := normalizeOMLXRoot(backendBase); root != "" && root == wantRoot {
 			return backend
 		}
-		if strippedMatch == nil && publishedOrigin == wantOrigin {
-			strippedMatch = backend
-		}
 	}
-	return strippedMatch
+	return nil
 }
 
 func (c *daemonOMLXRequestController) PollPrefill(ctx context.Context, baseURL, requestID string) (native.OMLXPrefillSample, bool, error) {
