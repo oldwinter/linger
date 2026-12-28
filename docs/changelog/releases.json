@@ -2,6 +2,84 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.17.0",
+      "publishedAt": "2026-12-29",
+      "zh": {
+        "headline": "扩展工具诊断与技能确认卡、专属语音词库与多语言、个人脉搏 v2 界面焕新与图片画廊命令行对齐",
+        "summary": "本次更新聚焦工具透明度、个性化语音与日常工作流控制。聊天内新增按需显示的扩展工具（MCP）不可用诊断条与默认失闭的技能发布/安装确认卡；「设置 › 语音」上线专属常用词库、只读个人 Wiki 词汇导入及独立的常说语言与纪要输出语言；个人脉搏（动态、点子、目标）全面焕新为自然直观的人话界面并解耦 Wiki 夜间整理透明卡；资料库图片画廊补齐命令行与本地 MCP 完整能力。同时带来 Windows 沙箱权限、命令行包装脚本、听写音频与焦点探测、HTML 预览工作台与离线导出、本地算力路由、服务端查询性能及 Android 远方电波的全面加固。",
+        "highlights": [
+          {
+            "icon": "shield",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "聊天内扩展工具（MCP）诊断条与默认失闭技能确认卡",
+            "summary": "当绑定的扩展工具（MCP 服务）出现启动失败、连接超时、缺少凭据或策略拦截时，聊天窗口内才会按需浮现精简诊断条（全部正常时不占空间），仅展示脱敏后的服务名称与规范化原因，提供展开详情、按需重试、直达配置页与关闭操作，并在工具恢复后自动消失。助手通过命令行或接口请求发布本地技能或安装外部技能时，改为先暂存文件并向主人发送确认卡片（在无确认房间或外部非所有者上下文中默认失闭拒绝写入），明确列出技能名、版本、脱敏来源、预授权工具范围（对高权限或通配工具发出醒目提示）、文件数与 SHA-256 指纹；批准前不写入技能或绑定，拒绝或过期后自动清理暂存文件。"
+          },
+          {
+            "icon": "message",
+            "module": "voice",
+            "actionPath": "settings/voice",
+            "title": "专属语音词库、只读 Wiki 词汇导入与独立常说/纪要语言",
+            "summary": "在「设置 › 语音」新增「专属词库与多语言」分区，横跨本机与云端语音模式通用且仅保存在个人空间内。支持手动添加或批量粘贴最多 200 个专属常用词（人名、项目名与缩写，单条最长 64 字），并支持打开只读弹窗从个人 Wiki（按联系人、客户、项目、常用术语、主题与知识条目筛选搜索）勾选导入推荐词，确认前绝不修改 Wiki 或词库；同时将「会中常说语言」（支持按主次顺序多选最多 8 种，便于中英混说或多语种对话）与「纪要输出语言」（默认跟随会议主要语言、不强行翻译）解耦，互不干扰。"
+          },
+          {
+            "icon": "sparkles",
+            "module": "wiki",
+            "actionPath": "moments",
+            "title": "个人脉搏 v2 自然语言界面焕新、Wiki 夜间整理卡解耦与图片画廊 CLI/MCP 对齐",
+            "summary": "全面改版个人脉搏的动态、点子与目标页面为自然直白的日常表达：动态页支持时段简报、不阻断阅读的整理进度条与本地快速摘要回退、偏好与每晚自动整理排期调节、30 天静默冷却与撤销、8 小时延后、存到随手记与设为常用提醒；点子与目标页支持一键交由助手推进、草稿版本冲突提示与默认折叠的高级约束锁。Wiki 首页的夜间整理只读透明卡改为独立读取整理状态与夜间恢复快照，展示每晚自动整理时间或暂停状态，不再拉取动态简报。资料库图片画廊同步上线 teamhub gallery list / hide / restore / restore-all / clear 命令行与本地 MCP 能力（面向主人的 Another Me、非任务上下文），支持按来源/房间/关键词与仅看已隐藏筛选、不改动原对话的可逆隐藏、--dry-run 预演与 --expected-version 版本校验，批量清空需经主人卡片确认，Web 端恢复全部隐藏图片也严格限定在当前可访问且未移入回收站的图片范围内。"
+          }
+        ],
+        "fixes": [
+          "Windows 安全与文件：在 Windows 沙箱中锁定可写父目录访问控制以防止子项被意外删除并完善租约日志恢复；跨平台统一拦截 Windows 根相对、盘符相对、UNC/设备前缀及 NTFS 备用数据流路径越界，同时保留只读 git 参数与含 .env 的常规文件名；加固 Windows CLI .cmd 包装脚本防范延迟变量展开冲突与中文代码页错乱，修复安装路径中的 % 转义，并在私有文件读取时允许删除共享、改用 POSIX 原子重命名以消除并发读取阻塞保存",
+          "Windows 听写与桌面：修复 Windows 11 音频采集设备识别并兼容新版 FFmpeg 输入流前缀，改进全局听写胶囊的布局、可见性/关闭生命周期与简体中文文案；为 Windows 全局听写引入常驻 UTF-8 焦点探测工作进程并调优冷启动超时（避免超时与中文乱码），为桌面指哪问哪辅助探测新增 DPAPI 封存程序集缓存、首查耗时预算与按行脱敏错误流",
+          "预览工作台与导出：为 HTML 预览工作台升级私有消息通道、独立内容安全策略与相对子资源解析、弹窗按 Esc 键保护及单批注保存，并将侧栏产物操作改为顺流停靠避免遮挡工具栏；以线性时间全面加固离线产物导出清洗（涵盖 Markdown 链接与引用、样式块、SVG 与模板标签）并规范 Windows 保留文件名；优化主动巡检卡片窄屏控件换行，避免挤压助手名称",
+          "界面稳健与流畅度：为系统监控缺失指标与 Webhook 密钥版本/限流徽标补齐空值防护，为统一网关、本地模型预设与存储迁移、相处默契、可选扩展审计、协作流转页、技能上传与历史、连接电脑及退出登录补齐同步防连点锁与会话校验；通过按运行缓存活动环与扩展诊断摘要、空闲时暂停 2 秒房间运行状态轮询，显著减少界面无效重绘与请求",
+          "本地模型与算力网络：加固算力网格路由校验、24 GiB 统一内存与独立显卡可用显存余量核算及游戏模式让位后的节点切换恢复；在请求取消时保持本地守护进程 MCP 通道存活并串行化写入（含可中断管道），确保电脑操控会话清理可靠确认；为本地模型与多模态扩展统一收紧额外命令行参数校验，规范挂载 /v1 路径的 oMLX 地址与回环 Host 校验（含 IPv6），平滑处理模型自动重启后的瞬态状态刷新，并在隐式安装 DeepSeek Harness 扩展时遵循中国区下载源镜像且区分网络/超时与无效包报错",
+          "沙箱隔离与安全校验：修复 Linux Landlock 沙箱中的符号链接循环与符号链接规则越界，限制 macOS 应用包清单与 XML/字符串解析的内存解码预算并校验编码声明；在本地记忆文件工具中强制符号链接隔离与有界原子读取；阻止命令预检中的 jq 模块导入与不安全原始 Shell 写法，收紧服务端只读 git 回退路径范围；在文档评论变更前优先校验访问权限并统一锁顺序，严格校验 Gmail 草稿 MIME 媒体类型与控制字符，并修复扩展诊断服务标识冲突、超长截断与可重试状态漂移",
+          "协作画布与服务端性能：当协作画布工作流模板调整目标指派或超限参数时自动提高变更风险等级，导入时仅在执行或审批策略变更时使待审运行失效（纯排版修改保留待审），清理被替换连线并同步复核与审批标志；为生活动态线索写入补充参数校验与并发串行锁；优化 PostgreSQL 17 下的助手历史收件箱、技能预演、静默唤醒（优先查近期消息）与活跃日期查询，并消除自托管服务请求中的连接池泄漏",
+          "Android 与进化星图：全面加固 Android 远方电波的 HTTPS 重定向、公网 IP DNS 解析、代理与纯本地飞行模式传输隔离，完善暂停、断网重连与缓冲看门狗恢复逻辑；进化星图新增 v0.16.1 版本里程碑与统计数据，上架 v0.16.0 发布片元数据，并将 v0.15.0 发布片切换为新版《What Time Is the Show?》同时补充跨版本本地服务播放保护"
+        ]
+      },
+      "en": {
+        "headline": "Missing MCP Diagnosis & Skill Review Cards, Personal Voice Vocabulary & Languages, Personal Pulse v2 UI & Gallery CLI Parity",
+        "summary": "This release strengthens tool transparency, personalized voice controls, and everyday workflows. Chat adds an on-demand missing extension tool (MCP) diagnosis bar and fail-closed Sponsor confirmation cards for Agent skill publish and install actions; Settings › Voice introduces personal vocabulary, read-only Personal Wiki term import, and independent Spoken and Summary output languages; Personal Pulse (Moments, Ideas, Goals) gets a human-language UI revamp alongside a decoupled Wiki nightly curation card; and the Library Image Gallery reaches full CLI and local MCP parity. Broad reliability, security, and performance upgrades span Windows sandbox permissions, CLI wrappers, dictation and focus probes, HTML workbench previews, offline exports, ComputeMesh, backend queries, and Android World Radio.",
+        "highlights": [
+          {
+            "icon": "shield",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "In-chat missing MCP diagnosis bar & fail-closed Sponsor skill confirmation card",
+            "summary": "Shows a compact diagnosis bar inside Room chat only when one or more bound extension tools (MCP servers) fail to start, time out, lack credentials, or are blocked by policy (taking zero space when all tools are healthy). It displays only sanitized server names and canonical reasons, with expandable details, Retry when retryable, a direct Check settings link, Dismiss, and automatic clearing once tools recover. Whenever an Agent requests to publish a local Skill or install an external Skill via CLI or API, files are staged and gated behind a fail-closed Sponsor confirmation card (rejected when no owner confirmation room is available or in external non-owner contexts) showing the skill name, version, sanitized source, pre-allowed tools with warnings for elevated or wildcard grants, file count, and SHA-256 digest; nothing writes to skills or bindings until approved, and rejected or expired staged files are cleaned up automatically."
+          },
+          {
+            "icon": "message",
+            "module": "voice",
+            "actionPath": "settings/voice",
+            "title": "Personal voice vocabulary, read-only Personal Wiki import & decoupled voice languages",
+            "summary": "Adds a Personal vocabulary & languages section in Settings › Voice that applies across both Local and Cloud voice modes and stays private to your account. Save up to 200 custom names, projects, and acronyms (individually or comma/newline-separated, up to 64 characters each) so transcripts and meeting summaries spell them your way, or open a read-only Personal Wiki import dialog to search and filter suggestions by source category (contacts, clients, projects, glossary, topics, notes) without changing anything until you confirm. Independently pick up to 8 ordered Spoken languages for mixed-language meetings alongside a separate Summary language (defaulting to matching the meeting's main language without forcing translation)."
+          },
+          {
+            "icon": "sparkles",
+            "module": "wiki",
+            "actionPath": "moments",
+            "title": "Personal Pulse v2 human-language UI, decoupled Wiki curation card & Library Image Gallery CLI/MCP parity",
+            "summary": "Rebuilds the Personal Pulse Moments, Ideas, and Goals pages in plain everyday language: Moments adds time-of-day briefs, non-blocking generation banners with quick local fallbacks, inline preference and nightly auto-organization schedule tuning, 30-day quieted-topic cooldowns with undo, 8-hour snooze, Save to Pocket Notes, and standing reminder rules; Ideas and Goals add assistant handoff, stale-revision conflict banners, and collapsed optional advanced constraint locks. The Wiki home page's read-only nightly curation card now reads dedicated curation status and nightly recovery snapshots instead of the Moments feed, surfacing the nightly schedule or paused state cleanly. Library Image Gallery adds teamhub gallery list, hide, restore, restore-all, and clear CLI commands and matching local MCP capabilities (for your Sponsor's AnotherMe outside Task contexts) with origin/room/search/hidden-only filters, reversible soft-hiding that leaves source chats untouched, --dry-run plans, --expected-version guards, and a Sponsor confirmation card for bulk clear, while Web restore-all is strictly scoped to currently accessible, non-trashed images."
+          }
+        ],
+        "fixes": [
+          "Windows Security & Files: Pinned writable ancestor access-control lists in the Windows sandbox to prevent unexpected child-file deletion with crash-safe lease journal recovery; blocked Windows root-relative, drive-relative, UNC/device, and NTFS alternate data stream out-of-bounds path access across OSes while preserving read-only git flags and ordinary filenames containing .env; hardened Windows CLI .cmd wrappers against DelayedExpansion conflicts and CJK codepage mismatches, escaped % in Windows installer wrapper paths, and enabled delete-sharing on private file reads with POSIX atomic replacement so concurrent readers no longer block saves",
+          "Windows Dictation & Desktop: Resolved Windows 11 DirectShow audio capture devices including modern FFmpeg input prefixes, and hardened global dictation capsule layout, visibility/close lifecycle, and Simplified Chinese localization; added a persistent UTF-8 Windows UIA focus probe worker with tuned cold-start timeouts for global dictation to prevent timeouts and CJK garbling, and added DPAPI-sealed UIA assembly caching, cold-start/first-query budgets, and line-redacted helper error streams for desktop point-and-chat",
+          "Workbench & Exports: Hardened HTML workbench previews with a private iframe messaging channel, standalone preview CSP with relative subresource resolution, modal Escape guards, and single-pin saving, and docked sidebar artifact actions in-flow so they never cover toolbar controls; hardened offline artifact export sanitization in linear time across Markdown links/references, styles, SVG, and template tags alongside Windows reserved filename handling; and wrapped Look Around controls cleanly on narrow cards before they squeeze agent names",
+          "UI Resilience & Smoothness: Guarded missing System Monitor telemetry fields and Webhook secret-epoch and rate-limit badges against null values, and added synchronous in-flight action locks and session verification across Unified Gateway, local model presets and storage relocation, Rearview, optional pack audits, How work moves, Skills upload and history, Connect Computer, and sign-out; memoized dock activity ring classification and per-run MCP diagnosis summaries and gated idle 2-second room run-status polling on active runs",
+          "Local Runtime & ComputeMesh: Hardened ComputeMesh routing validation, 24 GiB unified memory and discrete VRAM headroom accounting, and Game-Mode yield failover recovery; kept local-daemon MCP transports alive and serialized writes cleanly across cancelled requests (including interruptible pipes) so Computer Use session cleanup confirms reliably; tightened extra CLI argument validation across local models and multimodal sidecars, canonicalized mounted /v1 oMLX origins and loopback Host checks (including IPv6), smoothed post-load crash auto-restart refreshes, and honored the CN download source mirror for implicit DeepSeek Harness extension installs while classifying network and timeout errors separately from invalid packages",
+          "Sandbox & Security Hardening: Prevented Linux Landlock symlink-loop recursion and unsafe symlink rules, and bounded macOS app-bundle plist, XML, and strings decode budgets with stricter XML encoding checks; enforced symlink confinement and bounded atomic reads in local memory storage; blocked jq module imports and unsafe raw shell constructs during precheck while confining server fallback git paths; enforced document comment authorization before mention resolution with canonical lock ordering, validated Gmail draft MIME media types against ASCII control characters, and fixed MCP diagnosis identifier collisions, length overflows, and retryable drift after truncation",
+          "OpsCanvas & Backend Speed: Elevated OpsCanvas workflow diff risk when step targets or loop/hop caps change, invalidated awaiting runs on policy-changing imports while keeping pure layout edits intact, retired superseded wires, and synced review and owner-approval flags; validated proactive moment clue inputs with serialized concurrent writes; sped up PostgreSQL 17 agent history inbox, skill rehearsal, quiet-wake (checking recent messages first), and owner activity-date queries; and prevented HTTP connection-pool leaks with bounded shutdown cleanup in self-hosted node services",
+          "Android & Evolution Atlas: Hardened Android World Radio HTTPS redirects, public-IP DNS resolution, proxy handling, Air-Gap transport isolation, and pause, offline-reconnect, and buffering watchdog recovery; added v0.16.1 milestones and telemetry to Evolution Atlas, published v0.16.0 release film metadata, and switched the v0.15.0 release film to the updated What Time Is the Show? edition with mixed-version local daemon playback guards"
+        ]
+      }
+    },
+    {
       "version": "0.16.1",
       "publishedAt": "2026-12-28",
       "zh": {
