@@ -64,8 +64,13 @@ func AddJobWorkers(workers *river.Workers, service *Service, onFired func(Schedu
 	if logger == nil {
 		logger = slog.Default()
 	}
-	river.AddWorker(workers, &fireWorker{service: service, onFired: onFired, logger: logger})
+	river.AddWorker(workers, NewFireWorker(service, onFired, logger))
 	river.AddWorker(workers, &externalDeliveryWorker{service: service, logger: logger})
+}
+
+// NewFireWorker builds the scheduled occurrence worker used by River.
+func NewFireWorker(service *Service, onFired func(ScheduleResult), logger *slog.Logger) river.Worker[FireArgs] {
+	return &fireWorker{service: service, onFired: onFired, logger: logger}
 }
 
 type fireWorker struct {
