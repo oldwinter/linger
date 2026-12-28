@@ -38,28 +38,37 @@ func (s *Service) StageSkillPackageFiles(ctx context.Context, pkg skill.Package)
 }
 
 // DeleteStagedSkillPackageFiles removes staged objects that were never
-// referenced by a committed confirmation decision.
+// referenced by a committed Skill publication. It is idempotent and uses a
+// detached bounded context per object so request cancellation cannot strand
+// cleanup.
 func (s *Service) DeleteStagedSkillPackageFiles(ctx context.Context, refs []typedcard.StagedSkillFileRef) {
+	if s == nil || s.artifacts == nil {
+		return
+	}
 	for _, ref := range refs {
 		if strings.TrimSpace(ref.ObjectKey) == "" {
 			continue
 		}
 		if err := artifactstore.DeleteDetached(ctx, s.artifacts, ref.ObjectKey); err != nil {
-			s.logger.Error("remove staged Skill confirmation object", "object_key", ref.ObjectKey, "error", err)
+			if s.logger != nil {
+				s.logger.Error("remove staged Skill confirmation object", "object_key", ref.ObjectKey, "error", err)
+			}
 		}
 	}
 }
 
 // CleanupSkillPublishDecision removes staged Skill package blobs when an
-// agent_change Skill publish or install confirmation decision is denied or
-// expires without executing.
+// agent_change Skill publish or install confirmation decision ends without
+// taking effect (denied, expired, or terminal failed).
 func (s *Service) CleanupSkillPublishDecision(ctx context.Context, decisionID, status string, rawRequest json.RawMessage) {
 	if s == nil || len(rawRequest) == 0 {
 		return
 	}
 	var req typedcard.AgentChangeRequest
 	if err := json.Unmarshal(rawRequest, &req); err != nil {
-		s.logger.Error("decode Skill confirmation decision request for cleanup", "decision_id", decisionID, "status", status, "error", err)
+		if s.logger != nil {
+			s.logger.Error("decode Skill confirmation decision request for cleanup", "decision_id", decisionID, "status", status, "error", err)
+		}
 		return
 	}
 	if req.SkillPublish == nil || len(req.SkillPublish.StagedFiles) == 0 {
@@ -140,27 +149,37 @@ func (s *Service) CheckAgentSkillPublishPreconditions(ctx context.Context, tenan
 // runSkillPublishDecision executes an approved Skill publish or install
 // confirmation idempotently once, re-verifying every staged object hash and the
 // canonical package digest before committing any Skill or binding rows.
+// Terminal failed outcomes clean up unreferenced staged blobs idempotently;
+// transient errors and succeeded publications keep staged objects intact.
 func (s *Service) runSkillPublishDecision(ctx context.Context, decision typedcard.ClaimedDecision, req typedcard.AgentSkillPublishRequest) (typedcard.DecisionResult, error) {
+	fail := func(outcome string) (typedcard.DecisionResult, error) {
+		s.DeleteStagedSkillPackageFiles(ctx, req.StagedFiles)
+		return typedcard.DecisionResult{Status: "failed", Outcome: outcome}, nil
+	}
 	if strings.TrimSpace(req.AgentManagementID) == "" || len(req.PackageSHA256) != 64 || len(req.StagedFiles) == 0 {
-		return typedcard.DecisionResult{Status: "failed", Outcome: "the staged Skill package request is incomplete."}, nil
+		return fail("the staged Skill package request is incomplete.")
 	}
 	sponsor, err := s.queries.GetActor(ctx, store.GetActorParams{ID: decision.DeciderActorID, TenantID: decision.TenantID})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return typedcard.DecisionResult{Status: "failed", Outcome: "the Sponsor is no longer active."}, nil
+		return fail("the Sponsor is no longer active.")
 	}
 	if err != nil {
 		return typedcard.DecisionResult{}, err
 	}
 	if !sponsor.AccountID.Valid {
-		return typedcard.DecisionResult{Status: "failed", Outcome: "the Sponsor no longer has an account."}, nil
+		return fail("the Sponsor no longer has an account.")
 	}
 
 	pkg, storedFiles, outcome := s.loadVerifiedStagedSkillPackage(ctx, req)
 	if outcome != "" {
-		return typedcard.DecisionResult{Status: "failed", Outcome: outcome}, nil
+		return fail(outcome)
 	}
 
-	result, _, err := s.uploadAgentSkillPackageTx(
+	upload := s.uploadAgentSkillPackageTx
+	if s.skillPublishUploader != nil {
+		upload = s.skillPublishUploader
+	}
+	result, referenced, err := upload(
 		ctx,
 		SponsorSkillUploadCaller(sponsor.AccountID.String),
 		decision.TenantID,
@@ -171,8 +190,10 @@ func (s *Service) runSkillPublishDecision(ctx context.Context, decision typedcar
 		SkillPackageUploadOptions{},
 	)
 	if err != nil {
-		if reason, terminal := skillPublishDecisionFailure(err); terminal {
-			return typedcard.DecisionResult{Status: "failed", Outcome: reason}, nil
+		if !keepSkillPackageObjects(referenced, err) {
+			if reason, terminal := skillPublishDecisionFailure(err); terminal {
+				return fail(reason)
+			}
 		}
 		return typedcard.DecisionResult{}, err
 	}

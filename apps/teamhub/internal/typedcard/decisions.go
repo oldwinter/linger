@@ -1071,7 +1071,7 @@ func (s *Service) RunDecision(ctx context.Context, decisionID string) (DecisionN
 		if err != nil {
 			return DecisionNotice{}, err
 		}
-		if err := s.finishDecision(ctx, decisionID, result); err != nil {
+		if err := s.finishDecision(ctx, claim, result); err != nil {
 			return DecisionNotice{}, err
 		}
 	}
@@ -1120,8 +1120,9 @@ func (s *Service) claimDecision(ctx context.Context, decisionID string) (Claimed
 	return claim, executor, run, tx.Commit(ctx)
 }
 
-// finishDecision records how a claimed run ended.
-func (s *Service) finishDecision(ctx context.Context, decisionID string, result DecisionResult) error {
+// finishDecision records how a claimed run ended and triggers post-commit
+// cleanup when the decision terminates in failed status without taking effect.
+func (s *Service) finishDecision(ctx context.Context, claim ClaimedDecision, result DecisionResult) error {
 	if result.Status != "succeeded" && result.Status != "failed" && result.Status != "unknown" {
 		return ErrInvalid
 	}
@@ -1139,7 +1140,7 @@ func (s *Service) finishDecision(ctx context.Context, decisionID string, result 
 	}
 	defer tx.Rollback(ctx)
 	tag, err := tx.Exec(ctx, `UPDATE decisions SET status=$2, result=$3, finished_at=clock_timestamp()
- WHERE id=$1 AND status='executing'`, decisionID, result.Status, encoded)
+ WHERE id=$1 AND status='executing'`, claim.ID, result.Status, encoded)
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}
@@ -1148,7 +1149,13 @@ func (s *Service) finishDecision(ctx context.Context, decisionID string, result 
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if result.Status == "failed" {
+		s.runDecisionCleanup(ctx, claim.Kind, claim.ID, result.Status, claim.Request)
+	}
+	return nil
 }
 
 // ExpireDecision expires a decision nobody made in time, or a connection

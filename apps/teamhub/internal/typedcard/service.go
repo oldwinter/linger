@@ -59,7 +59,8 @@ type Service struct {
 	onboardingWebSearchNeeded OnboardingWebSearchNeeded
 	// executors run approved decisions by kind; the app registers them.
 	executors map[string]DecisionExecutor
-	// cleanups release staged resources when a decision is denied or expires.
+	// cleanups release staged resources when a decision ends without taking effect
+	// (denied, expired, or terminal failed).
 	cleanups map[string]DecisionCleanupHook
 	// herdrDeliverer types herdr answer cards' answers; the app installs it.
 	herdrDeliverer HerdrDeliverer
@@ -90,11 +91,15 @@ type DecisionSettledEvent struct {
 type DecisionSettledHook func(ctx context.Context, event DecisionSettledEvent) error
 
 // DecisionCleanupHook releases staged resources after a decision terminates
-// without executing (for example, explicit denial or expiry).
+// without taking effect (explicit denial, expiry, or terminal failed execution).
 type DecisionCleanupHook func(ctx context.Context, decisionID, status string, request json.RawMessage)
 
+// decisionCleanupTimeout bounds detached post-commit resource cleanup so
+// request cancellation cannot strand staged objects while shutdown stays bounded.
+const decisionCleanupTimeout = 30 * time.Second
+
 // RegisterDecisionCleanup installs a post-commit cleanup callback for decisions
-// of kind that transition to denied or expired.
+// of kind that transition to denied, expired, or terminal failed.
 func (s *Service) RegisterDecisionCleanup(kind string, hook DecisionCleanupHook) {
 	if s == nil || kind == "" || hook == nil {
 		return
@@ -114,9 +119,15 @@ func (s *Service) runDecisionCleanup(ctx context.Context, kind, decisionID, stat
 	s.mu.RLock()
 	hook := s.cleanups[kind]
 	s.mu.RUnlock()
-	if hook != nil {
-		hook(ctx, decisionID, status, request)
+	if hook == nil {
+		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), decisionCleanupTimeout)
+	defer cancel()
+	hook(cleanupCtx, decisionID, status, request)
 }
 
 // OnDecisionSettled registers a post-commit hook invoked after a Human commits

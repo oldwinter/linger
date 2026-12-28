@@ -1,8 +1,11 @@
 package typedcard
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/riverqueue/river"
+	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -263,4 +267,398 @@ func TestSkillConfirmationCleanupRunsOnBothDenialAndExpiry(t *testing.T) {
 			t.Fatal("cleanup must NOT run on approval before executor reads staged blobs")
 		}
 	})
+}
+
+func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
+	t.Parallel()
+
+	newApprovedSkillState := func(t *testing.T, artifacts *artifactstore.LocalStore, tamperPayload bool) (*fakeDecisionState, string, string) {
+		t.Helper()
+		obj1, err := artifacts.Put(t.Context(), bytes.NewReader([]byte("---\nname: demo\ndescription: demo\n---\n")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj2, err := artifacts.Put(t.Context(), bytes.NewReader([]byte("helper script")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest := hex.EncodeToString(obj1.SHA256[:])
+		reqJSON, err := json.Marshal(AgentChangeRequest{
+			SkillPublish: &AgentSkillPublishRequest{
+				AgentManagementID: "agent_mgmt_1",
+				OperationID:       "op-finish",
+				Action:            "install",
+				Source:            "https://github.com/acme/skills/demo",
+				PackageSHA256:     digest,
+				StagedFiles: []StagedSkillFileRef{
+					{Path: "SKILL.md", MediaType: "text/markdown", SizeBytes: obj1.Size, SHA256Hex: digest, ObjectKey: obj1.Key},
+					{Path: "helper.sh", MediaType: "text/plain", SizeBytes: obj2.Size, SHA256Hex: hex.EncodeToString(obj2.SHA256[:]), ObjectKey: obj2.Key},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		viewJSON, err := json.Marshal(AgentChangeView{
+			Action:    AgentChangeActionSkillInstall,
+			AgentName: "Nova",
+			Changes:   []AgentChange{},
+			SkillReview: &AgentSkillReviewView{
+				Action:             "install",
+				SkillName:          "demo",
+				ManifestVersion:    "1.0.0",
+				Source:             "https://github.com/acme/skills/demo",
+				AllowedTools:       []string{"Read"},
+				AllowedToolsStatus: "declared",
+				PackageSHA256:      digest,
+				FileCount:          2,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealedReqJSON, payloadDigest, err := sealDecisionRequestEnvelope(DecisionKindAgentChange, viewJSON, reqJSON, TriggerSourceForeground)
+		if err != nil {
+			t.Fatal(err)
+		}
+		approvedDigest := payloadDigest
+		if tamperPayload {
+			approvedDigest = "sha256:" + strings.Repeat("0", 64)
+		}
+		answerJSON, err := json.Marshal(decisionAnswer{
+			Decision:              "approve",
+			ApprovedPayloadDigest: approvedDigest,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &fakeDecisionState{
+			id:               "dec_finish_1",
+			tenantID:         "tenant_1",
+			roomID:           "room_1",
+			messageID:        "msg_1",
+			kind:             DecisionKindAgentChange,
+			requestedByID:    "actor_agent",
+			deciderID:        "actor_decider",
+			deciderAccountID: "acc_decider",
+			agentMgmtID:      "agent_mgmt_1",
+			status:           "approved",
+			cardVersion:      1,
+			request:          sealedReqJSON,
+			view:             viewJSON,
+			answer:           answerJSON,
+			expiresAt:        pgtype.Timestamptz{Time: time.Now().Add(time.Hour), Valid: true},
+			roomLive:         true,
+		}, obj1.Key, obj2.Key
+	}
+
+	registerLocalStoreCleanup := func(svc *Service, artifacts *artifactstore.LocalStore, calls *int, gotStatus *string, gotCtxErr *error, gotDeadline *bool) {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _ string, status string, raw json.RawMessage) {
+			*calls++
+			*gotStatus = status
+			*gotCtxErr = ctx.Err()
+			_, *gotDeadline = ctx.Deadline()
+			var req AgentChangeRequest
+			if json.Unmarshal(raw, &req) == nil && req.SkillPublish != nil {
+				for _, f := range req.SkillPublish.StagedFiles {
+					_ = artifactstore.DeleteDetached(ctx, artifacts, f.ObjectKey)
+				}
+			}
+		})
+	}
+
+	countPresent := func(t *testing.T, artifacts *artifactstore.LocalStore, keys ...string) int {
+		t.Helper()
+		present := 0
+		for _, key := range keys {
+			rc, err := artifacts.Open(t.Context(), key)
+			if err == nil {
+				_ = rc.Close()
+				present++
+			}
+		}
+		return present
+	}
+
+	t.Run("executor terminal failed runs post-commit cleanup and deletes staged objects", func(t *testing.T) {
+		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, key1, key2 := newApprovedSkillState(t, artifacts, false)
+		db := newLockOrderFakeDB(t, state)
+		svc := &Service{txBeginner: db.begin}
+		svc.RegisterDecisionExecutor(DecisionKindAgentChange, DecisionExecutor{
+			Rerun: true,
+			Run: func(context.Context, ClaimedDecision) (DecisionResult, error) {
+				return DecisionResult{Status: "failed", Outcome: "the Skill conflicts with an existing managed default."}, nil
+			},
+		})
+		var calls int
+		var gotStatus string
+		var gotCtxErr error
+		var gotDeadline bool
+		registerLocalStoreCleanup(svc, artifacts, &calls, &gotStatus, &gotCtxErr, &gotDeadline)
+
+		if _, err := svc.RunDecision(t.Context(), state.id); err != nil {
+			t.Fatalf("RunDecision error: %v", err)
+		}
+		if snap := db.snapshot(); snap.status != "failed" {
+			t.Fatalf("decision status = %q, want failed", snap.status)
+		}
+		if calls != 1 || gotStatus != "failed" || gotCtxErr != nil || !gotDeadline {
+			t.Fatalf("cleanup = (calls=%d status=%q ctxErr=%v deadline=%v), want (1, failed, nil, true)", calls, gotStatus, gotCtxErr, gotDeadline)
+		}
+		if remaining := countPresent(t, artifacts, key1, key2); remaining != 0 {
+			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 still readable after finishDecision(failed)", remaining)
+		}
+	})
+
+	t.Run("payload lock mismatch runs post-commit cleanup without running executor", func(t *testing.T) {
+		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, key1, key2 := newApprovedSkillState(t, artifacts, true)
+		db := newLockOrderFakeDB(t, state)
+		svc := &Service{txBeginner: db.begin}
+		executorCalled := false
+		svc.RegisterDecisionExecutor(DecisionKindAgentChange, DecisionExecutor{
+			Rerun: true,
+			Run: func(context.Context, ClaimedDecision) (DecisionResult, error) {
+				executorCalled = true
+				return DecisionResult{Status: "succeeded"}, nil
+			},
+		})
+		var calls int
+		var gotStatus string
+		var gotCtxErr error
+		var gotDeadline bool
+		registerLocalStoreCleanup(svc, artifacts, &calls, &gotStatus, &gotCtxErr, &gotDeadline)
+
+		if _, err := svc.RunDecision(t.Context(), state.id); err != nil {
+			t.Fatalf("RunDecision error: %v", err)
+		}
+		if executorCalled {
+			t.Fatal("executor must not run when payload lock check fails")
+		}
+		if snap := db.snapshot(); snap.status != "failed" {
+			t.Fatalf("decision status = %q, want failed", snap.status)
+		}
+		if calls != 1 || gotStatus != "failed" {
+			t.Fatalf("cleanup = (calls=%d status=%q), want (1, failed)", calls, gotStatus)
+		}
+		if remaining := countPresent(t, artifacts, key1, key2); remaining != 0 {
+			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 still readable after payload lock failure", remaining)
+		}
+	})
+
+	t.Run("succeeded decision preserves published objects and skips cleanup", func(t *testing.T) {
+		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, key1, key2 := newApprovedSkillState(t, artifacts, false)
+		db := newLockOrderFakeDB(t, state)
+		svc := &Service{txBeginner: db.begin}
+		svc.RegisterDecisionExecutor(DecisionKindAgentChange, DecisionExecutor{
+			Rerun: true,
+			Run: func(context.Context, ClaimedDecision) (DecisionResult, error) {
+				return DecisionResult{
+					Status: "succeeded",
+					Data: map[string]any{
+						"skill_id":         "skill_1",
+						"name":             "demo",
+						"manifest_version": "1.0.0",
+						"binding_version":  1,
+					},
+				}, nil
+			},
+		})
+		var calls int
+		var gotStatus string
+		var gotCtxErr error
+		var gotDeadline bool
+		registerLocalStoreCleanup(svc, artifacts, &calls, &gotStatus, &gotCtxErr, &gotDeadline)
+
+		if _, err := svc.RunDecision(t.Context(), state.id); err != nil {
+			t.Fatalf("RunDecision error: %v", err)
+		}
+		if snap := db.snapshot(); snap.status != "succeeded" {
+			t.Fatalf("decision status = %q, want succeeded", snap.status)
+		}
+		if calls != 0 {
+			t.Fatalf("cleanup must not run on succeeded decision, got %d calls", calls)
+		}
+		if remaining := countPresent(t, artifacts, key1, key2); remaining != 2 {
+			t.Fatalf("expected 2 / 2 published objects intact on succeeded decision, got %d / 2", remaining)
+		}
+	})
+
+	t.Run("transient executor error preserves staged objects and skips cleanup", func(t *testing.T) {
+		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, key1, key2 := newApprovedSkillState(t, artifacts, false)
+		db := newLockOrderFakeDB(t, state)
+		svc := &Service{txBeginner: db.begin}
+		transientErr := errors.New("temporary db outage")
+		svc.RegisterDecisionExecutor(DecisionKindAgentChange, DecisionExecutor{
+			Rerun: true,
+			Run: func(context.Context, ClaimedDecision) (DecisionResult, error) {
+				return DecisionResult{}, transientErr
+			},
+		})
+		var calls int
+		var gotStatus string
+		var gotCtxErr error
+		var gotDeadline bool
+		registerLocalStoreCleanup(svc, artifacts, &calls, &gotStatus, &gotCtxErr, &gotDeadline)
+
+		if _, err := svc.RunDecision(t.Context(), state.id); !errors.Is(err, transientErr) {
+			t.Fatalf("RunDecision err = %v, want %v", err, transientErr)
+		}
+		if snap := db.snapshot(); snap.status != "executing" {
+			t.Fatalf("decision status = %q, want executing", snap.status)
+		}
+		if calls != 0 {
+			t.Fatalf("cleanup must not run on transient error, got %d calls", calls)
+		}
+		if remaining := countPresent(t, artifacts, key1, key2); remaining != 2 {
+			t.Fatalf("expected 2 / 2 staged objects preserved on transient error, got %d / 2", remaining)
+		}
+	})
+
+	t.Run("unknown decision outcome preserves staged objects and skips cleanup", func(t *testing.T) {
+		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, key1, key2 := newApprovedSkillState(t, artifacts, false)
+		db := newLockOrderFakeDB(t, state)
+		svc := &Service{txBeginner: db.begin}
+		svc.RegisterDecisionExecutor(DecisionKindAgentChange, DecisionExecutor{
+			Rerun: true,
+			Run: func(context.Context, ClaimedDecision) (DecisionResult, error) {
+				return DecisionResult{Status: "unknown", Outcome: "commit outcome uncertain"}, nil
+			},
+		})
+		var calls int
+		var gotStatus string
+		var gotCtxErr error
+		var gotDeadline bool
+		registerLocalStoreCleanup(svc, artifacts, &calls, &gotStatus, &gotCtxErr, &gotDeadline)
+
+		if _, err := svc.RunDecision(t.Context(), state.id); err != nil {
+			t.Fatalf("RunDecision error: %v", err)
+		}
+		if snap := db.snapshot(); snap.status != "unknown" {
+			t.Fatalf("decision status = %q, want unknown", snap.status)
+		}
+		if calls != 0 {
+			t.Fatalf("cleanup must not run on unknown outcome, got %d calls", calls)
+		}
+		if remaining := countPresent(t, artifacts, key1, key2); remaining != 2 {
+			t.Fatalf("expected 2 / 2 staged objects preserved on unknown outcome, got %d / 2", remaining)
+		}
+	})
+
+	t.Run("runDecisionCleanup detaches canceled parent context with bounded deadline", func(t *testing.T) {
+		svc := &Service{}
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		var gotErr error
+		var hasDeadline bool
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _, _ string, _ json.RawMessage) {
+			gotErr = ctx.Err()
+			_, hasDeadline = ctx.Deadline()
+		})
+
+		svc.runDecisionCleanup(canceledCtx, DecisionKindAgentChange, "dec_canceled", "failed", []byte(`{}`))
+		if gotErr != nil || !hasDeadline {
+			t.Fatalf("cleanup ctx = (err=%v, hasDeadline=%v), want (nil, true)", gotErr, hasDeadline)
+		}
+	})
+
+	t.Run("uncommitted finishDecision commit error skips cleanup and preserves staged objects", func(t *testing.T) {
+		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, key1, key2 := newApprovedSkillState(t, artifacts, false)
+		state.status = "executing"
+		db := newLockOrderFakeDB(t, state)
+		commitErr := errors.New("connection dropped during commit")
+		svc := &Service{
+			txBeginner: func(ctx context.Context) (pgx.Tx, error) {
+				tx, beginErr := db.begin(ctx)
+				if beginErr != nil {
+					return nil, beginErr
+				}
+				return &failCommitTx{Tx: tx, commitErr: commitErr}, nil
+			},
+		}
+		var calls int
+		var gotStatus string
+		var gotCtxErr error
+		var gotDeadline bool
+		registerLocalStoreCleanup(svc, artifacts, &calls, &gotStatus, &gotCtxErr, &gotDeadline)
+
+		err = svc.finishDecision(t.Context(), ClaimedDecision{
+			ID:      state.id,
+			Kind:    state.kind,
+			Request: state.request,
+		}, DecisionResult{Status: "failed", Outcome: "name conflict"})
+		if !errors.Is(err, commitErr) {
+			t.Fatalf("finishDecision err = %v, want %v", err, commitErr)
+		}
+		if calls != 0 {
+			t.Fatalf("cleanup must not run when commit fails, got %d calls", calls)
+		}
+		if remaining := countPresent(t, artifacts, key1, key2); remaining != 2 {
+			t.Fatalf("expected 2 / 2 staged objects preserved when commit fails, got %d / 2", remaining)
+		}
+	})
+
+	t.Run("already settled finishDecision no-op skips cleanup", func(t *testing.T) {
+		artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, key1, key2 := newApprovedSkillState(t, artifacts, false)
+		state.status = "succeeded"
+		db := newLockOrderFakeDB(t, state)
+		svc := &Service{txBeginner: db.begin}
+		var calls int
+		var gotStatus string
+		var gotCtxErr error
+		var gotDeadline bool
+		registerLocalStoreCleanup(svc, artifacts, &calls, &gotStatus, &gotCtxErr, &gotDeadline)
+
+		if err := svc.finishDecision(t.Context(), ClaimedDecision{
+			ID:      state.id,
+			Kind:    state.kind,
+			Request: state.request,
+		}, DecisionResult{Status: "failed", Outcome: "stale duplicate finish"}); err != nil {
+			t.Fatalf("finishDecision unexpected err: %v", err)
+		}
+		if calls != 0 {
+			t.Fatalf("cleanup must not run when UPDATE matched 0 rows, got %d calls", calls)
+		}
+		if remaining := countPresent(t, artifacts, key1, key2); remaining != 2 {
+			t.Fatalf("expected 2 / 2 published objects untouched on zero-row finishDecision, got %d / 2", remaining)
+		}
+	})
+}
+
+type failCommitTx struct {
+	pgx.Tx
+	commitErr error
+}
+
+func (t *failCommitTx) Commit(ctx context.Context) error {
+	_ = t.Tx.Rollback(ctx)
+	return t.commitErr
 }

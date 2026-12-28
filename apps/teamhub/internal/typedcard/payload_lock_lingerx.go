@@ -828,7 +828,7 @@ func (s *Service) checkClaimedDecisionPayloadLock(ctx context.Context, decisionI
 	if VerifyDecisionPayloadLock(claim.Kind, claim.View, claim.Request, claim.Answer) == nil {
 		return DecisionNotice{}, true, nil
 	}
-	if err := s.finishDecision(ctx, decisionID, DecisionResult{
+	if err := s.finishDecision(ctx, claim, DecisionResult{
 		Status:  "failed",
 		Outcome: "payload_digest_mismatch: the approved payload changed before execution, so nothing ran. Request a fresh approval.",
 	}); err != nil {

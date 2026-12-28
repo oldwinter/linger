@@ -17,7 +17,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 )
@@ -64,6 +66,7 @@ type Service struct {
 	zoneContextMu        sync.RWMutex
 	zoneContextProvider  ZoneContextProvider
 	agentSharedRoomCheck func(ctx context.Context, tenantID, agentActorID, ownerActorID string) (bool, error)
+	skillPublishUploader func(context.Context, skillUploadCaller, string, string, string, skill.Package, []storedSkillPackageFile, SkillPackageUploadOptions) (idempotency.Result, bool, error)
 }
 
 // SetZoneContextProvider attaches a live read-only Project Context Zone
