@@ -24,9 +24,10 @@ const (
 
 	DefaultSettingsRoute = "/settings/services#mcp"
 
-	maxDiagnosisServers = 20
-	maxDiagnosisIDLen   = 64
-	maxDiagnosisNameLen = 64
+	maxDiagnosisServers      = 20
+	maxDiagnosisIDLen        = 64
+	maxDiagnosisSafeShortLen = 23
+	maxDiagnosisNameLen      = 64
 
 	defaultSafeServerID    = "mcp_server"
 	defaultSafeDisplayName = "MCP Server"
@@ -131,6 +132,64 @@ func looksLikeOpaqueSecret(token string) bool {
 		}
 	}
 	return hasDigit && (hasLower || hasUpper)
+}
+
+func isRoundTripSafeServerID(candidate string) bool {
+	return candidate != "" && len(candidate) <= maxDiagnosisIDLen && SanitizeServerID(candidate) == candidate
+}
+
+func truncateASCIIPrefix(base string, maxLen int) string {
+	if maxLen < 1 {
+		maxLen = 1
+	}
+	if len(base) <= maxLen {
+		return base
+	}
+	return base[:maxLen]
+}
+
+func allocateUniqueServerID(base string, used map[string]struct{}) string {
+	if isRoundTripSafeServerID(base) {
+		if _, exists := used[base]; !exists {
+			used[base] = struct{}{}
+			return base
+		}
+	}
+	for n := 2; ; n++ {
+		suffix := fmt.Sprintf("_%d", n)
+		candidate := truncateASCIIPrefix(base, maxDiagnosisIDLen-len(suffix)) + suffix
+		if isRoundTripSafeServerID(candidate) {
+			if _, exists := used[candidate]; !exists {
+				used[candidate] = struct{}{}
+				return candidate
+			}
+			continue
+		}
+		if shortPrefixLen := maxDiagnosisSafeShortLen - len(suffix); shortPrefixLen >= 1 {
+			shortCandidate := truncateASCIIPrefix(base, shortPrefixLen) + suffix
+			if isRoundTripSafeServerID(shortCandidate) {
+				if _, exists := used[shortCandidate]; !exists {
+					used[shortCandidate] = struct{}{}
+					return shortCandidate
+				}
+				continue
+			}
+		}
+		fallbackCandidate := truncateASCIIPrefix(defaultSafeServerID, maxDiagnosisSafeShortLen-len(suffix)) + suffix
+		if isRoundTripSafeServerID(fallbackCandidate) {
+			if _, exists := used[fallbackCandidate]; !exists {
+				used[fallbackCandidate] = struct{}{}
+				return fallbackCandidate
+			}
+		}
+	}
+}
+
+func deduplicateServerDiagnoses(servers []ServerDiagnosis) {
+	used := make(map[string]struct{}, len(servers))
+	for i := range servers {
+		servers[i].ServerID = allocateUniqueServerID(servers[i].ServerID, used)
+	}
 }
 
 // SanitizeServerID enforces a strict fail-closed identifier allowlist for MCP
@@ -279,13 +338,9 @@ func (s *Set) DiagnoseReadiness(ctx context.Context) DiagnosisSummary {
 		}()
 	}
 	var failed []ServerDiagnosis
-	anyRetryable := false
 	for range total {
 		outcome := <-results
 		if outcome.diag != nil {
-			if outcome.diag.Retryable {
-				anyRetryable = true
-			}
 			failed = append(failed, *outcome.diag)
 		}
 	}
@@ -293,20 +348,29 @@ func (s *Set) DiagnoseReadiness(ctx context.Context) DiagnosisSummary {
 		return DiagnosisSummary{Status: DiagnosisStatusHealthy}
 	}
 	sort.Slice(failed, func(i, j int) bool {
-		return failed[i].ServerID < failed[j].ServerID
+		if failed[i].ServerID != failed[j].ServerID {
+			return failed[i].ServerID < failed[j].ServerID
+		}
+		if failed[i].DisplayName != failed[j].DisplayName {
+			return failed[i].DisplayName < failed[j].DisplayName
+		}
+		if failed[i].Reason != failed[j].Reason {
+			return failed[i].Reason < failed[j].Reason
+		}
+		return !failed[i].Retryable && failed[j].Retryable
 	})
 	if len(failed) > maxDiagnosisServers {
 		failed = failed[:maxDiagnosisServers]
 	}
-	// Deduplicate fallback IDs so downstream validators never reject two
-	// sanitized servers with identical server_id.
-	seen := make(map[string]int, len(failed))
-	for i := range failed {
-		base := failed[i].ServerID
-		count := seen[base]
-		seen[base] = count + 1
-		if count > 0 {
-			failed[i].ServerID = fmt.Sprintf("%s_%d", base, count+1)
+	// Deduplicate fallback and colliding IDs after truncation so downstream
+	// validators never reject duplicate or oversized server_id values, and
+	// derive Retryable strictly from the retained servers.
+	deduplicateServerDiagnoses(failed)
+	anyRetryable := false
+	for _, srv := range failed {
+		if srv.Retryable {
+			anyRetryable = true
+			break
 		}
 	}
 	return DiagnosisSummary{

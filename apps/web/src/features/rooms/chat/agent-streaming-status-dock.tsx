@@ -2108,30 +2108,25 @@ function ForegroundExecutionSection({
       ? waitingElapsedByEntryKey.get(shownEntry.key)
       : undefined;
   const shownWaitingStale = Boolean(shownWaitingElapsed?.isStale);
+  const shownLiveRunEvents = shownLiveRun
+    ? runtimePresentationEventsByRunStatusId[shownLiveRun.id]
+    : undefined;
+  const canShowLiveActivityRing = Boolean(
+    shownLiveRun && !shownEntry?.waitingForDecision && !shownWaitingStale,
+  );
   // LingerX: upgrade the dock leading glyph into the live >_ / Python activity ring
   // while executing shell or Python commands, keeping Activity Sidebar glyphs intact
   // for generic thinking, reading, searching, and runtime phase notices.
+  // Depend only on the displayed Run's eligibility and its own event slice so
+  // updates to sibling Runs do not re-scan an unchanged Run's presentation log.
   const shownLiveActivityRingKind = useMemo(() => {
-    if (
-      !shownEntry ||
-      shownEntry.waitingForDecision ||
-      shownWaitingStale ||
-      !shownLiveRun ||
-      !shownEntry.runtimeStatus ||
-      !isLiveAgentRunStatus(shownEntry.runtimeStatus)
-    ) {
+    if (!canShowLiveActivityRing || !shownLiveRunEvents?.length) {
       return undefined;
     }
-    const kind = deriveLiveActivityKindFromPresentationEvents(
-      runtimePresentationEventsByRunStatusId[shownLiveRun.id],
-    );
+    const kind =
+      deriveLiveActivityKindFromPresentationEvents(shownLiveRunEvents);
     return kind === "shell" || kind === "python" ? kind : undefined;
-  }, [
-    runtimePresentationEventsByRunStatusId,
-    shownEntry,
-    shownLiveRun,
-    shownWaitingStale,
-  ]);
+  }, [canShowLiveActivityRing, shownLiveRunEvents]);
   const shownActivity = shownEntry?.runtimeStatus
     ? {
         runStatusId: shownEntry.runtimeStatus.runStatus.id,

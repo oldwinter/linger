@@ -16,8 +16,12 @@ export interface CommandOption {
   readonly optionalValue?: boolean;
   /** Optional value-shape predicate for `optionalValue` flags. When false and no other positional exists, the following token is preserved as a positional argument so bare flag usage before a sole positional ID still works. */
   readonly optionalValueMatches?: (value: string) => boolean;
-  /** When true, reject missing values or values starting with '-' cleanly as a usage error. */
-  readonly rejectLeadingHyphen?: boolean;
+  /**
+   * When true, reject missing values or any value starting with '-' cleanly as a usage error.
+   * When "separate-token", reject a separate-token value starting with '-' (e.g. `--query --hidden-only`)
+   * while allowing explicitly assigned inline values (e.g. `--query=-draft`).
+   */
+  readonly rejectLeadingHyphen?: boolean | "separate-token";
   /** The input field this flag's JSON value fills; "" is the whole input. Help lists its fields. */
   readonly json?: string;
 }

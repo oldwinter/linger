@@ -11,12 +11,12 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { roomActionsMessages as m } from "./room-actions.messages";
 import { requireRoomRouteParam } from "./room-route-params";
-import { roomRunStatusesQueryOptions } from "./room-queries";
 import { RuntimeFailureDiagnosticsDetails } from "./runtime-status/failure-diagnostics-card";
 import { RuntimeActivityPath } from "./runtime-status/runtime-activity-path-view";
 import { runtimeStatusMessages } from "./runtime-status/runtime-status.messages";
 import { roomRuntimePresentationEventsQueryOptions } from "./runtime-status/runtime-presentation-events-query";
 import { chooseRoomWorkRun } from "./room-work";
+import { useRoomRunStatusesQuery } from "./use-room-run-statuses-query";
 
 /**
  * A full page of the work happening in one Room. It keeps reading the run
@@ -29,10 +29,7 @@ export function RoomWorkPage() {
   const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
   const roomId = requireRoomRouteParam(params.roomId, "Room");
   const headingId = useId();
-  const runs = useQuery({
-    ...roomRunStatusesQueryOptions(client, tenantId, roomId),
-    refetchInterval: 2_000,
-  });
+  const runs = useRoomRunStatusesQuery(tenantId, roomId);
   const run = useMemo(
     () => chooseRoomWorkRun(runs.data?.items ?? []),
     [runs.data],

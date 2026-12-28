@@ -4488,6 +4488,11 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
         makeRelease("4.0.0", { backend: "4" }),
       );
       await orch.onBundleStaged("4.0.0");
+      // Step 1 enables autoInstallUpdatesWhenIdle with idleDebounceMs: 0; cancel
+      // the armed 0ms background auto-apply timer so 4.0.0 stays in ready until
+      // the explicit applyStaged() guard check runs below.
+      orch.cancelWait();
+      expect(orch.state()).toMatchObject({ kind: "ready", version: "4.0.0" });
       await store.addDenylist({
         appVersion: "4.0.0",
         failedAt: new Date().toISOString(),

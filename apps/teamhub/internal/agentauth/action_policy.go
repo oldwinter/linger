@@ -1638,4 +1638,46 @@ var actionPolicyTable = map[string]ActionPolicy{
 		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     true,
 	},
+
+	// Library Image Gallery CLI parity (AnotherMe-only, owner-scoped).
+	"gallery_list": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+	},
+	"gallery_hide": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
+	"gallery_restore": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
+	"gallery_restore_all": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
+	"gallery_clear": {
+		Tier:                     ActionTierC,
+		ReadOnlySweepAllowed:     false,
+		TaskContextAllowed:       false,
+		ExternalNonOwnerAllowed:  false,
+		GeneralAgentAllowed:      false,
+		Stage1SensitiveWrite:     true,
+		RequiresConfirmationCard: true,
+	},
 }

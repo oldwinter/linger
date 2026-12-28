@@ -578,10 +578,11 @@ func validatePrecheckStat(args []string, resolvedRoot string) error {
 			continue
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "--") {
+			if arg == "--terse" || arg == "--dereference" {
+				continue
+			}
 			name, _, hasEq := strings.Cut(arg, "=")
 			switch name {
-			case "--terse", "--dereference":
-				continue
 			case "--format", "--printf":
 				if !hasEq {
 					if i+1 >= len(args) {
@@ -595,10 +596,13 @@ func validatePrecheckStat(args []string, resolvedRoot string) error {
 			}
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			// Reject -f and -t outright because GNU coreutils treats them as
+			// 0-argument flags (--file-system / --terse) while BSD stat treats
+			// them as 1-argument format flags, creating a path-confinement gap.
 			switch arg {
-			case "-L", "-x", "-s", "-t":
+			case "-L", "-x", "-s":
 				continue
-			case "-f", "-c":
+			case "-c":
 				if i+1 >= len(args) {
 					return fmt.Errorf("stat %s requires a format argument", arg)
 				}
@@ -680,93 +684,18 @@ func validatePrecheckTest(args []string, resolvedRoot string) error {
 	}
 }
 
-var jqBlockedFilterTokens = []string{"$ENV", "env", "input_filename", "debug"}
-
-func validatePrecheckJQ(args []string, resolvedRoot string) error {
-	nullInput := false
-	afterDoubleDash := false
-	var positionals []string
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if !afterDoubleDash && arg == "--" {
-			afterDoubleDash = true
-			continue
-		}
-		if !afterDoubleDash && strings.HasPrefix(arg, "--") {
-			switch arg {
-			case "--exit-status", "--raw-output", "--compact-output", "--sort-keys", "--monochrome-output", "--slurp":
-				continue
-			case "--null-input":
-				nullInput = true
-				continue
-			case "--arg", "--argjson":
-				if i+2 >= len(args) {
-					return fmt.Errorf("jq %s requires a name and value", arg)
-				}
-				i += 2
-				continue
-			default:
-				return fmt.Errorf("jq flag %q is not allowed", arg)
-			}
-		}
-		if !afterDoubleDash && strings.HasPrefix(arg, "-") && len(arg) > 1 {
-			for _, ch := range arg[1:] {
-				switch ch {
-				case 'e', 'r', 'c', 'S', 'M', 's':
-				case 'n':
-					nullInput = true
-				default:
-					return fmt.Errorf("jq flag %q is not allowed", arg)
-				}
-			}
-			continue
-		}
-		positionals = append(positionals, arg)
-	}
-	if len(positionals) == 0 {
-		return errors.New("jq requires a filter expression")
-	}
-	filter := positionals[0]
-	for _, blocked := range jqBlockedFilterTokens {
-		if containsWord(filter, blocked) {
-			return fmt.Errorf("jq filter token %q is forbidden in read-only precheck", blocked)
-		}
-	}
-	files := positionals[1:]
-	if len(files) == 0 && !nullInput {
-		return errors.New("jq requires at least one workspace file operand (or -n)")
-	}
-	for _, file := range files {
-		if _, err := ConfinePath(resolvedRoot, file); err != nil {
-			return fmt.Errorf("jq file %q rejected: %w", file, err)
-		}
-	}
-	return nil
-}
-
-func containsWord(text, word string) bool {
-	if word == "" || !strings.Contains(text, word) {
-		return false
-	}
-	isIdent := func(b byte) bool {
-		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
-	}
-	start := 0
-	for {
-		idx := strings.Index(text[start:], word)
-		if idx < 0 {
-			return false
-		}
-		pos := start + idx
-		leftOK := pos == 0 || !isIdent(text[pos-1])
-		rightPos := pos + len(word)
-		rightOK := rightPos >= len(text) || !isIdent(text[rightPos])
-		if leftOK && rightOK {
-			return true
-		}
-		start = pos + 1
-	}
+var jqBlockedFilterTokens = map[string]struct{}{
+	"$ENV":            {},
+	"env":             {},
+	"input_filename":  {},
+	"debug":           {},
+	"import":          {},
+	"include":         {},
+	"module":          {},
+	"modulemeta":      {},
+	"get_jq_origin":   {},
+	"get_prog_origin": {},
+	"get_search_list": {},
 }
 
 func resolveGrantRoot(grantRoot string) (string, error) {
@@ -820,10 +749,10 @@ func ConfinePath(grantRoot, rawPath string) (string, error) {
 	if err != nil || !isWithinRel(rel) {
 		return "", errors.New("path escapes workspace grant")
 	}
-	if !filepath.IsAbs(trimmed) && permission.IsProtectedWorkspacePath(trimmed) {
+	if !filepath.IsAbs(trimmed) && (permission.IsProtectedWorkspacePath(trimmed) || hasProtectedDotEnvSegment(trimmed)) {
 		return "", errors.New("access to protected workspace path is forbidden")
 	}
-	if rel != "." && permission.IsProtectedWorkspacePath(rel) {
+	if rel != "." && (permission.IsProtectedWorkspacePath(rel) || hasProtectedDotEnvSegment(rel)) {
 		return "", errors.New("access to protected workspace path is forbidden")
 	}
 
@@ -837,10 +766,25 @@ func ConfinePath(grantRoot, rawPath string) (string, error) {
 	if err != nil || !isWithinRel(realRel) {
 		return "", errors.New("symlink target escapes workspace grant")
 	}
-	if realRel != "." && permission.IsProtectedWorkspacePath(realRel) {
+	if realRel != "." && (permission.IsProtectedWorkspacePath(realRel) || hasProtectedDotEnvSegment(realRel)) {
 		return "", errors.New("symlink target points to a protected workspace path")
 	}
 	return realPath, nil
+}
+
+func hasProtectedDotEnvSegment(relPath string) bool {
+	slashed := strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/")
+	for _, seg := range strings.Split(slashed, "/") {
+		lower := strings.ToLower(strings.TrimSpace(seg))
+		if idx := strings.IndexByte(lower, ':'); idx >= 0 {
+			lower = lower[:idx]
+		}
+		lower = strings.TrimRight(lower, " .")
+		if strings.HasPrefix(lower, ".env") {
+			return true
+		}
+	}
+	return false
 }
 
 func isWithinRel(rel string) bool {

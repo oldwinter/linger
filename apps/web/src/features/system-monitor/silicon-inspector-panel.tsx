@@ -12,7 +12,11 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
+  asNonEmptyString,
+  asRecord,
+  asString,
   clampPct,
+  finiteNumber,
   formatDurationCompact,
   formatGiB,
   formatInteger,
@@ -70,61 +74,68 @@ function thermalStateTone(
 }
 
 function buildMeters(
-  hardware: SystemTelemetryHardware,
+  hardware: SystemTelemetryHardware | null | undefined,
   language: Language,
   t: Translate,
 ): MeterSpec[] {
+  const gpu = hardware?.gpu;
+  const cpu = hardware?.cpu;
+  const power = hardware?.power;
+  const thermal = hardware?.thermal;
+
+  const gpuFreqMhz = finiteNumber(gpu?.freq_mhz);
+  const gpuCoreCount = finiteNumber(hardware?.gpu_core_count);
   const gpuLabel =
-    hardware.gpu.freq_mhz != null
+    gpuFreqMhz != null
       ? t(m.meterGpuLoadFreq, {
-          mhz: formatInteger(hardware.gpu.freq_mhz, language),
+          mhz: formatInteger(gpuFreqMhz, language),
         })
-      : hardware.gpu_core_count != null && hardware.gpu_core_count > 0
+      : gpuCoreCount != null && gpuCoreCount > 0
         ? t(m.meterGpuLoadCores, {
-            cores: formatInteger(hardware.gpu_core_count, language),
+            cores: formatInteger(gpuCoreCount, language),
           })
         : t(m.meterGpuLoad);
 
+  const totalCores = finiteNumber(cpu?.total_cores) ?? 0;
+  const logicalThreads = finiteNumber(cpu?.logical_threads);
   const cpuLabel =
-    hardware.cpu.total_cores > 0
-      ? hardware.cpu.logical_threads != null &&
-        hardware.cpu.logical_threads > hardware.cpu.total_cores
+    totalCores > 0
+      ? logicalThreads != null && logicalThreads > totalCores
         ? t(m.meterCpuLoadCoresThreads, {
-            cores: formatInteger(hardware.cpu.total_cores, language),
-            threads: formatInteger(hardware.cpu.logical_threads, language),
+            cores: formatInteger(totalCores, language),
+            threads: formatInteger(logicalThreads, language),
           })
         : t(m.meterCpuLoad, {
-            cores: formatInteger(hardware.cpu.total_cores, language),
+            cores: formatInteger(totalCores, language),
           })
       : t(m.meterCpuLoadSimple);
 
-  const hasPackagePower = hardware.power.package_w != null;
-  const hasGpuPower = !hasPackagePower && hardware.power.gpu_w != null;
-  const activePowerW = hasPackagePower
-    ? hardware.power.package_w
-    : hasGpuPower
-      ? hardware.power.gpu_w
-      : null;
+  const packageW = finiteNumber(power?.package_w);
+  const gpuW = finiteNumber(power?.gpu_w);
+  const limitW = finiteNumber(power?.limit_w);
+  const hasPackagePower = packageW != null;
+  const hasGpuPower = !hasPackagePower && gpuW != null;
+  const activePowerW = hasPackagePower ? packageW : hasGpuPower ? gpuW : null;
 
   const powerLabel = hasGpuPower ? t(m.meterGpuPower) : t(m.meterPackagePower);
 
   const powerValue =
     activePowerW != null
-      ? hardware.power.limit_w != null && hardware.power.limit_w > 0
-        ? `${activePowerW.toFixed(1)} / ${Math.round(hardware.power.limit_w)} W`
+      ? limitW != null && limitW > 0
+        ? `${activePowerW.toFixed(1)} / ${Math.round(limitW)} W`
         : `${activePowerW.toFixed(1)} W`
       : t(m.sensorUnavailable);
 
   const powerPct =
-    activePowerW != null &&
-    hardware.power.limit_w != null &&
-    hardware.power.limit_w > 0
-      ? clampPct((activePowerW / hardware.power.limit_w) * 100)
+    activePowerW != null && limitW != null && limitW > 0
+      ? clampPct((activePowerW / limitW) * 100)
       : null;
 
   const activeTempC =
-    hardware.thermal.gpu_temp_c ?? hardware.thermal.soc_temp_c ?? null;
-  const throttleCapC = hardware.thermal.throttle_temp_c ?? 100;
+    finiteNumber(thermal?.gpu_temp_c) ?? finiteNumber(thermal?.soc_temp_c);
+  const throttleTempC = finiteNumber(thermal?.throttle_temp_c);
+  const throttleCapC = throttleTempC ?? 100;
+  const cpuSpeedLimitPct = finiteNumber(thermal?.cpu_speed_limit_pct);
 
   const thermalMeter: MeterSpec =
     activeTempC != null
@@ -132,19 +143,19 @@ function buildMeters(
           id: "thermal",
           label: t(m.meterThermal),
           value:
-            hardware.thermal.throttle_temp_c != null
-              ? `${Math.round(activeTempC)}°C / ${Math.round(hardware.thermal.throttle_temp_c)}°C`
-              : `${Math.round(activeTempC)}°C`,
+            throttleTempC != null
+              ? `${Math.round(activeTempC)}\u00b0C / ${Math.round(throttleTempC)}\u00b0C`
+              : `${Math.round(activeTempC)}\u00b0C`,
           pct: clampPct((activeTempC / Math.max(1, throttleCapC)) * 100),
           warnAt: 82,
           dangerAt: 95,
         }
-      : hardware.thermal.cpu_speed_limit_pct != null
+      : cpuSpeedLimitPct != null
         ? {
             id: "thermal",
             label: t(m.meterThermalSpeedLimit),
-            value: `${Math.round(hardware.thermal.cpu_speed_limit_pct)}%`,
-            pct: clampPct(hardware.thermal.cpu_speed_limit_pct),
+            value: `${Math.round(cpuSpeedLimitPct)}%`,
+            pct: clampPct(cpuSpeedLimitPct),
             warnAt: 15,
             dangerAt: 35,
             inverted: true,
@@ -158,16 +169,18 @@ function buildMeters(
             dangerAt: 95,
           };
 
+  const gpuUtilPct = finiteNumber(gpu?.util_pct);
+  const cpuLoadPct = finiteNumber(cpu?.load_pct);
+
   return [
     {
       id: "gpu",
       label: gpuLabel,
       value:
-        hardware.gpu.util_pct != null
-          ? `${Math.round(hardware.gpu.util_pct)}%`
+        gpuUtilPct != null
+          ? `${Math.round(gpuUtilPct)}%`
           : t(m.sensorUnavailable),
-      pct:
-        hardware.gpu.util_pct != null ? clampPct(hardware.gpu.util_pct) : null,
+      pct: gpuUtilPct != null ? clampPct(gpuUtilPct) : null,
       warnAt: 85,
       dangerAt: 97,
     },
@@ -175,11 +188,10 @@ function buildMeters(
       id: "cpu",
       label: cpuLabel,
       value:
-        hardware.cpu.load_pct != null
-          ? `${Math.round(hardware.cpu.load_pct)}%`
+        cpuLoadPct != null
+          ? `${Math.round(cpuLoadPct)}%`
           : t(m.sensorUnavailable),
-      pct:
-        hardware.cpu.load_pct != null ? clampPct(hardware.cpu.load_pct) : null,
+      pct: cpuLoadPct != null ? clampPct(cpuLoadPct) : null,
       warnAt: 70,
       dangerAt: 90,
     },
@@ -200,24 +212,34 @@ export function SiliconInspectorPanel({
   inference,
   verbose,
 }: {
-  readonly hardware: SystemTelemetryHardware;
-  readonly inference: SystemTelemetryInference;
+  readonly hardware: SystemTelemetryHardware | null | undefined;
+  readonly inference: SystemTelemetryInference | null | undefined;
   readonly verbose: boolean;
 }) {
   const { language, t } = useTranslation();
   const reducedMotion = useReducedMotion();
   const meters = buildMeters(hardware, language, t);
+  const thermal = hardware?.thermal;
 
   const thermalLabel =
-    hardware.thermal.state === "nominal"
+    thermal?.state === "nominal"
       ? t(m.thermalNominal)
-      : hardware.thermal.state === "fair"
+      : thermal?.state === "fair"
         ? t(m.thermalFair)
-        : hardware.thermal.state === "serious"
+        : thermal?.state === "serious"
           ? t(m.thermalSerious)
-          : hardware.thermal.state === "critical"
+          : thermal?.state === "critical"
             ? t(m.thermalCritical)
             : t(m.thermalUnknown);
+
+  const hostSubtitleParts = [hardware?.chip_name, hardware?.os_label].filter(
+    (part): part is string =>
+      typeof part === "string" && part.trim().length > 0,
+  );
+  const hostSubtitle =
+    hostSubtitleParts.length > 0
+      ? hostSubtitleParts.join(" \u00b7 ")
+      : t(m.unavailableValue);
 
   return (
     <section
@@ -230,13 +252,13 @@ export function SiliconInspectorPanel({
             {t(m.inspectorTitle)}
           </h2>
           <p className="truncate text-xs text-muted-foreground">
-            {hardware.chip_name} · {hardware.os_label}
+            {hostSubtitle}
           </p>
         </div>
-        {hardware.thermal.throttling ? (
+        {thermal?.throttling === true ? (
           <StatusPill tone="danger">{t(m.thermalThrottled)}</StatusPill>
         ) : (
-          <StatusPill tone={thermalStateTone(hardware.thermal.state)}>
+          <StatusPill tone={thermalStateTone(thermal?.state)}>
             {thermalLabel}
           </StatusPill>
         )}
@@ -327,77 +349,91 @@ function VerboseHardwareDetails({
   inference,
   language,
 }: {
-  readonly hardware: SystemTelemetryHardware;
-  readonly inference: SystemTelemetryInference;
+  readonly hardware: SystemTelemetryHardware | null | undefined;
+  readonly inference: SystemTelemetryInference | null | undefined;
   readonly language: Language;
 }) {
   const { t } = useTranslation();
+  const power = hardware?.power;
+  const gpu = hardware?.gpu;
+  const disk = hardware?.disk;
+  const thermal = hardware?.thermal;
 
   const powerParts: string[] = [];
-  if (hardware.power.gpu_w != null) {
-    powerParts.push(`GPU ${hardware.power.gpu_w.toFixed(1)}W`);
+  const powerGpuW = finiteNumber(power?.gpu_w);
+  const powerCpuW = finiteNumber(power?.cpu_w);
+  const powerAneW = finiteNumber(power?.ane_w);
+  if (powerGpuW != null) {
+    powerParts.push(`GPU ${powerGpuW.toFixed(1)}W`);
   }
-  if (hardware.power.cpu_w != null) {
-    powerParts.push(`CPU ${hardware.power.cpu_w.toFixed(1)}W`);
+  if (powerCpuW != null) {
+    powerParts.push(`CPU ${powerCpuW.toFixed(1)}W`);
   }
-  if (hardware.power.ane_w != null) {
-    powerParts.push(`ANE ${hardware.power.ane_w.toFixed(1)}W`);
+  if (powerAneW != null) {
+    powerParts.push(`ANE ${powerAneW.toFixed(1)}W`);
   }
 
   const gpuDetailParts: string[] = [];
-  if (hardware.gpu.renderer_pct != null && hardware.gpu.tiler_pct != null) {
+  const rendererPct = finiteNumber(gpu?.renderer_pct);
+  const tilerPct = finiteNumber(gpu?.tiler_pct);
+  const aneUtilPct = finiteNumber(gpu?.ane_util_pct);
+  const aneCores = finiteNumber(hardware?.ane_cores);
+  if (rendererPct != null && tilerPct != null) {
     gpuDetailParts.push(
       t(m.gpuRendererTiler, {
-        renderer: Math.round(hardware.gpu.renderer_pct),
-        tiler: Math.round(hardware.gpu.tiler_pct),
+        renderer: Math.round(rendererPct),
+        tiler: Math.round(tilerPct),
       }),
     );
   }
-  if (hardware.gpu.ane_util_pct != null) {
-    gpuDetailParts.push(
-      t(m.aneUtilNote, { pct: Math.round(hardware.gpu.ane_util_pct) }),
-    );
-  } else if (hardware.ane_cores != null && hardware.ane_cores > 0) {
-    gpuDetailParts.push(t(m.aneCoresNote, { cores: hardware.ane_cores }));
+  if (aneUtilPct != null) {
+    gpuDetailParts.push(t(m.aneUtilNote, { pct: Math.round(aneUtilPct) }));
+  } else if (aneCores != null && aneCores > 0) {
+    gpuDetailParts.push(t(m.aneCoresNote, { cores: aneCores }));
   }
 
   const diskParts: string[] = [];
-  if (hardware.disk.free_bytes != null) {
+  const diskFreeBytes = finiteNumber(disk?.free_bytes);
+  const diskModelCacheBytes = finiteNumber(disk?.model_cache_bytes);
+  if (diskFreeBytes != null) {
     diskParts.push(
       t(m.diskFreeSummary, {
-        free: formatGiB(hardware.disk.free_bytes, language),
+        free: formatGiB(diskFreeBytes, language),
       }),
     );
   }
-  if (hardware.disk.model_cache_bytes != null) {
+  if (diskModelCacheBytes != null) {
     diskParts.push(
       t(m.diskModelCacheSummary, {
-        cache: formatGiB(hardware.disk.model_cache_bytes, language),
+        cache: formatGiB(diskModelCacheBytes, language),
       }),
     );
   }
 
+  const fanRpm = finiteNumber(thermal?.fan_rpm);
+  const fanMaxRpm = finiteNumber(thermal?.fan_max_rpm);
+  const fanPct = finiteNumber(thermal?.fan_pct);
   const coolingSummary =
-    hardware.thermal.fan_rpm != null
-      ? hardware.thermal.fan_max_rpm != null
+    fanRpm != null
+      ? fanMaxRpm != null
         ? t(m.coolingFanRpm, {
-            max: formatInteger(hardware.thermal.fan_max_rpm, language),
-            rpm: formatInteger(hardware.thermal.fan_rpm, language),
+            max: formatInteger(fanMaxRpm, language),
+            rpm: formatInteger(fanRpm, language),
           })
         : t(m.coolingFanRpmOnly, {
-            rpm: formatInteger(hardware.thermal.fan_rpm, language),
+            rpm: formatInteger(fanRpm, language),
           })
-      : hardware.thermal.fan_pct != null
-        ? t(m.coolingFanPct, { pct: Math.round(hardware.thermal.fan_pct) })
+      : fanPct != null
+        ? t(m.coolingFanPct, { pct: Math.round(fanPct) })
         : t(m.coolingPassive);
 
-  const cpuClusters = Array.isArray(hardware.cpu?.clusters)
+  const cpuClusters = Array.isArray(hardware?.cpu?.clusters)
     ? hardware.cpu.clusters.filter(
         (cluster): cluster is NonNullable<typeof cluster> =>
-          Boolean(cluster && typeof cluster === "object"),
+          asRecord(cluster) !== null,
       )
     : [];
-  const cpuLoadAvg = Array.isArray(hardware.cpu?.load_avg)
+  const cpuLoadAvg = Array.isArray(hardware?.cpu?.load_avg)
     ? hardware.cpu.load_avg.filter(
         (value): value is number =>
           typeof value === "number" && Number.isFinite(value),
@@ -406,7 +442,7 @@ function VerboseHardwareDetails({
   const loadedModels = Array.isArray(inference?.loaded_models)
     ? inference.loaded_models.filter(
         (model): model is SystemTelemetryLoadedModel =>
-          Boolean(model && typeof model === "object"),
+          asRecord(model) !== null,
       )
     : [];
 
@@ -423,35 +459,43 @@ function VerboseHardwareDetails({
                 {t(m.cpuLoadAvg, {
                   values: cpuLoadAvg
                     .map((value) => value.toFixed(2))
-                    .join(" · "),
+                    .join(" \u00b7 "),
                 })}
               </span>
             ) : null}
           </div>
           <div className="space-y-1.5">
-            {cpuClusters.map((cluster) => (
-              <div
-                className="grid grid-cols-[1fr_4.5rem_3rem] items-center gap-2 text-[11px] tabular-nums"
-                key={cluster.id}
-              >
-                <span className="truncate text-muted-foreground">
-                  {t(m.cpuClusterCores, {
-                    cores: cluster.cores,
-                    name: cluster.name,
-                  })}
-                </span>
-                <span className="font-mono text-right text-muted-foreground">
-                  {cluster.freq_ghz != null
-                    ? `${cluster.freq_ghz.toFixed(2)} GHz`
-                    : t(m.unavailableValue)}
-                </span>
-                <span className="font-mono text-right font-semibold text-foreground">
-                  {cluster.load_pct != null
-                    ? `${Math.round(cluster.load_pct)}%`
-                    : t(m.unavailableValue)}
-                </span>
-              </div>
-            ))}
+            {cpuClusters.map((cluster, index) => {
+              const clusterId =
+                asNonEmptyString(cluster.id) ?? `cluster-${index}`;
+              const clusterName = asString(cluster.name);
+              const clusterCores = finiteNumber(cluster.cores) ?? 0;
+              const clusterFreq = finiteNumber(cluster.freq_ghz);
+              const clusterLoad = finiteNumber(cluster.load_pct);
+              return (
+                <div
+                  className="grid grid-cols-[1fr_4.5rem_3rem] items-center gap-2 text-[11px] tabular-nums"
+                  key={clusterId}
+                >
+                  <span className="truncate text-muted-foreground">
+                    {t(m.cpuClusterCores, {
+                      cores: clusterCores,
+                      name: clusterName,
+                    })}
+                  </span>
+                  <span className="font-mono text-right text-muted-foreground">
+                    {clusterFreq != null
+                      ? `${clusterFreq.toFixed(2)} GHz`
+                      : t(m.unavailableValue)}
+                  </span>
+                  <span className="font-mono text-right font-semibold text-foreground">
+                    {clusterLoad != null
+                      ? `${Math.round(clusterLoad)}%`
+                      : t(m.unavailableValue)}
+                  </span>
+                </div>
+              );
+            })}
           </div>
         </div>
       ) : null}
@@ -468,7 +512,7 @@ function VerboseHardwareDetails({
             )}
           >
             {powerParts.length > 0
-              ? powerParts.join(" · ")
+              ? powerParts.join(" \u00b7 ")
               : t(m.sensorUnavailableRootless)}
           </div>
         </div>
@@ -484,7 +528,7 @@ function VerboseHardwareDetails({
             )}
           >
             {gpuDetailParts.length > 0
-              ? gpuDetailParts.join(" · ")
+              ? gpuDetailParts.join(" \u00b7 ")
               : t(m.sensorUnavailable)}
           </div>
         </div>
@@ -500,7 +544,7 @@ function VerboseHardwareDetails({
             )}
           >
             {diskParts.length > 0
-              ? diskParts.join(" · ")
+              ? diskParts.join(" \u00b7 ")
               : t(m.sensorUnavailable)}
           </div>
         </div>
@@ -510,8 +554,7 @@ function VerboseHardwareDetails({
           <div
             className={cn(
               "mt-1 break-words font-medium",
-              hardware.thermal.fan_rpm != null ||
-                hardware.thermal.fan_pct != null
+              fanRpm != null || fanPct != null
                 ? "text-foreground"
                 : "text-muted-foreground",
             )}
@@ -527,9 +570,9 @@ function VerboseHardwareDetails({
         </div>
         {loadedModels.length > 0 ? (
           <div className="space-y-2.5">
-            {loadedModels.map((model) => (
+            {loadedModels.map((model, index) => (
               <LoadedModelRuntimeCard
-                key={model.id}
+                key={asNonEmptyString(model.id) ?? `model-${index}`}
                 language={language}
                 model={model}
               />
@@ -548,23 +591,24 @@ function VerboseHardwareDetails({
 function hasOmlxTelemetry(model: SystemTelemetryLoadedModel): boolean {
   return (
     model.engine === "omlx" ||
-    model.hot_cache_used_bytes != null ||
-    model.paged_ssd_cache_used_bytes != null ||
-    model.cache_efficiency != null ||
-    model.ane_prefill_available != null ||
-    model.custom_kernels_total != null ||
-    model.waiting_requests != null ||
-    model.prefilling_requests != null ||
-    model.generating_requests != null ||
-    model.stalled != null ||
-    model.memory_guard_mode != null
+    finiteNumber(model.hot_cache_used_bytes) != null ||
+    finiteNumber(model.paged_ssd_cache_used_bytes) != null ||
+    finiteNumber(model.cache_efficiency) != null ||
+    typeof model.ane_prefill_available === "boolean" ||
+    finiteNumber(model.custom_kernels_total) != null ||
+    finiteNumber(model.waiting_requests) != null ||
+    finiteNumber(model.prefilling_requests) != null ||
+    finiteNumber(model.generating_requests) != null ||
+    typeof model.stalled === "boolean" ||
+    asNonEmptyString(model.memory_guard_mode) != null ||
+    asNonEmptyString(model.memory_pressure_level) != null
   );
 }
 
 function pressureLevelTone(
   level: string | null | undefined,
 ): "danger" | "neutral" | "warning" {
-  const normalized = (level ?? "").toLowerCase();
+  const normalized = typeof level === "string" ? level.toLowerCase() : "";
   if (normalized === "critical" || normalized === "high") return "danger";
   if (normalized === "warning" || normalized === "warn") return "warning";
   return "neutral";
@@ -579,83 +623,100 @@ function LoadedModelRuntimeCard({
 }) {
   const { t } = useTranslation();
   const showOmlx = hasOmlxTelemetry(model);
-  const trainedCtx = model.trained_context_tokens ?? 0;
-  const activeCtx = model.context_window ?? 0;
+  const modelId = asString(model.id);
+  const modelName = asString(model.name);
+  const modelEngine = asString(model.engine);
+  const modelQuant = asString(model.quant);
+  const slotsTotal = finiteNumber(model.slots) ?? 0;
+  const activeSlots = finiteNumber(model.active_slots) ?? 0;
+  const keepAliveRemainingSec = finiteNumber(model.keep_alive_remaining_sec);
+  const trainedCtx = finiteNumber(model.trained_context_tokens) ?? 0;
+  const activeCtx = finiteNumber(model.context_window) ?? 0;
   const ctxRatioPct =
     trainedCtx > 0 && activeCtx > 0
       ? clampPct((activeCtx / trainedCtx) * 100)
       : null;
+  const kvUsageRatio = finiteNumber(model.kv_cache_usage_ratio);
   const kvRatioPct =
-    model.kv_cache_usage_ratio != null &&
-    Number.isFinite(model.kv_cache_usage_ratio)
-      ? Math.round(clampPct(model.kv_cache_usage_ratio * 100))
-      : null;
-  const deferredCount = model.requests_deferred ?? 0;
+    kvUsageRatio != null ? Math.round(clampPct(kvUsageRatio * 100)) : null;
+  const deferredCount = finiteNumber(model.requests_deferred) ?? 0;
 
-  const hotUsed = model.hot_cache_used_bytes ?? null;
-  const hotMax = model.hot_cache_max_bytes ?? null;
+  const hotUsed = finiteNumber(model.hot_cache_used_bytes);
+  const hotMax = finiteNumber(model.hot_cache_max_bytes);
   const hotPct =
     hotUsed != null && hotMax != null && hotMax > 0
       ? clampPct((hotUsed / hotMax) * 100)
       : null;
 
-  const ssdUsed = model.paged_ssd_cache_used_bytes ?? null;
-  const ssdMax = model.paged_ssd_cache_max_bytes ?? null;
+  const ssdUsed = finiteNumber(model.paged_ssd_cache_used_bytes);
+  const ssdMax = finiteNumber(model.paged_ssd_cache_max_bytes);
   const ssdPct =
     ssdUsed != null && ssdMax != null && ssdMax > 0
       ? clampPct((ssdUsed / ssdMax) * 100)
       : null;
 
+  const cacheEfficiency = finiteNumber(model.cache_efficiency);
   const cacheHitPct =
-    model.cache_efficiency != null && Number.isFinite(model.cache_efficiency)
+    cacheEfficiency != null
       ? Math.round(
           clampPct(
-            model.cache_efficiency <= 1
-              ? model.cache_efficiency * 100
-              : model.cache_efficiency,
+            cacheEfficiency <= 1 ? cacheEfficiency * 100 : cacheEfficiency,
           ),
         )
       : null;
 
+  const avgPrefillTps = finiteNumber(model.avg_prefill_tps);
+  const avgGenerationTps = finiteNumber(model.avg_generation_tps);
+  const customKernelsAvailable =
+    finiteNumber(model.custom_kernels_available) ?? 0;
+  const customKernelsTotal = finiteNumber(model.custom_kernels_total);
+  const preflightRejections = finiteNumber(model.preflight_rejections) ?? 0;
+  const oldestActiveSeconds = finiteNumber(model.oldest_active_seconds);
+  const memoryGuardGb = finiteNumber(model.memory_guard_gb);
+  const memoryGuardMode = asNonEmptyString(model.memory_guard_mode);
+  const memoryPressureLevel = asNonEmptyString(model.memory_pressure_level);
+  const anePrefillAvailable = model.ane_prefill_available === true;
+  const nativeKernelActive = model.native_kernel_active === true;
+  const isStalled = model.stalled === true;
+
   const hasQueueStages =
-    model.waiting_requests != null ||
-    model.prefilling_requests != null ||
-    model.generating_requests != null;
+    finiteNumber(model.waiting_requests) != null ||
+    finiteNumber(model.prefilling_requests) != null ||
+    finiteNumber(model.generating_requests) != null;
 
   const hasThroughput =
-    (model.avg_prefill_tps != null && model.avg_prefill_tps > 0) ||
-    (model.avg_generation_tps != null && model.avg_generation_tps > 0);
+    (avgPrefillTps != null && avgPrefillTps > 0) ||
+    (avgGenerationTps != null && avgGenerationTps > 0);
 
-  const hasCustomKernels =
-    model.custom_kernels_total != null && model.custom_kernels_total > 0;
+  const hasCustomKernels = customKernelsTotal != null && customKernelsTotal > 0;
 
   return (
     <div
       className="space-y-2 rounded-lg border border-border/70 bg-card/60 p-2.5 text-[11px] tabular-nums"
-      data-loaded-model={model.id}
+      data-loaded-model={modelId}
     >
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <div className="min-w-0 break-words">
-          <span className="font-medium text-foreground">{model.name}</span>{" "}
+          <span className="font-medium text-foreground">{modelName}</span>{" "}
           <span className="text-muted-foreground">
-            ({model.engine}
-            {model.quant ? ` · ${model.quant}` : ""})
+            ({modelEngine}
+            {modelQuant ? ` \u00b7 ${modelQuant}` : ""})
           </span>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2 font-mono text-muted-foreground">
           <span>{formatGiB(model.vram_bytes, language)}</span>
-          {model.slots > 0 ? (
+          {slotsTotal > 0 ? (
             <span>
               {t(m.modelSlotsSummary, {
-                active: model.active_slots,
-                total: model.slots,
+                active: activeSlots,
+                total: slotsTotal,
               })}
             </span>
           ) : null}
-          {model.keep_alive_remaining_sec != null ? (
+          {keepAliveRemainingSec != null ? (
             <span className="inline-flex items-center gap-0.5 text-foreground">
               <Icon icon={Timer01Icon} size={11} />
-              {formatDurationCompact(model.keep_alive_remaining_sec)}
+              {formatDurationCompact(keepAliveRemainingSec)}
             </span>
           ) : null}
         </div>
@@ -665,7 +726,7 @@ function LoadedModelRuntimeCard({
         <div className="space-y-1">
           <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] text-muted-foreground">
             {ctxRatioPct != null ? (
-              <span data-context-gauge={model.id}>
+              <span data-context-gauge={modelId}>
                 {t(m.modelContextGauge, {
                   active: formatTokenCapacity(activeCtx),
                   trained: formatTokenCapacity(trainedCtx),
@@ -708,7 +769,7 @@ function LoadedModelRuntimeCard({
       {showOmlx ? (
         <div
           className="space-y-2 border-t border-border/60 pt-2"
-          data-omlx-telemetry={model.id}
+          data-omlx-telemetry={modelId}
         >
           {hotUsed != null || ssdUsed != null ? (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -776,31 +837,29 @@ function LoadedModelRuntimeCard({
               {hasThroughput ? (
                 <span className="font-mono">
                   {t(m.omlxAvgThroughput, {
-                    gen: formatRate(model.avg_generation_tps ?? 0, language),
-                    prefill: formatRate(model.avg_prefill_tps ?? 0, language),
+                    gen: formatRate(avgGenerationTps ?? 0, language),
+                    prefill: formatRate(avgPrefillTps ?? 0, language),
                   })}
                 </span>
               ) : null}
             </div>
           ) : null}
 
-          {hasQueueStages ||
-          (model.preflight_rejections ?? 0) > 0 ||
-          model.stalled ? (
+          {hasQueueStages || preflightRejections > 0 || isStalled ? (
             <div className="flex flex-wrap items-center justify-between gap-1.5">
               {hasQueueStages ? (
                 <span className="font-mono text-[10.5px] text-muted-foreground">
                   {t(m.omlxQueueStages, {
                     generating: formatInteger(
-                      model.generating_requests ?? 0,
+                      finiteNumber(model.generating_requests) ?? 0,
                       language,
                     ),
                     prefilling: formatInteger(
-                      model.prefilling_requests ?? 0,
+                      finiteNumber(model.prefilling_requests) ?? 0,
                       language,
                     ),
                     waiting: formatInteger(
-                      model.waiting_requests ?? 0,
+                      finiteNumber(model.waiting_requests) ?? 0,
                       language,
                     ),
                   })}
@@ -809,23 +868,19 @@ function LoadedModelRuntimeCard({
                 <span />
               )}
               <div className="flex flex-wrap items-center gap-1.5">
-                {(model.preflight_rejections ?? 0) > 0 ? (
+                {preflightRejections > 0 ? (
                   <StatusPill tone="warning">
                     {t(m.omlxPreflightRejections, {
-                      count: formatInteger(
-                        model.preflight_rejections ?? 0,
-                        language,
-                      ),
+                      count: formatInteger(preflightRejections, language),
                     })}
                   </StatusPill>
                 ) : null}
-                {model.stalled ? (
+                {isStalled ? (
                   <StatusPill tone="danger">
-                    {model.oldest_active_seconds != null &&
-                    model.oldest_active_seconds > 0
+                    {oldestActiveSeconds != null && oldestActiveSeconds > 0
                       ? t(m.omlxStalledSeconds, {
                           seconds: formatInteger(
-                            Math.round(model.oldest_active_seconds),
+                            Math.round(oldestActiveSeconds),
                             language,
                           ),
                         })
@@ -836,13 +891,13 @@ function LoadedModelRuntimeCard({
             </div>
           ) : null}
 
-          {model.ane_prefill_available ||
+          {anePrefillAvailable ||
           hasCustomKernels ||
-          model.native_kernel_active ||
-          model.memory_guard_mode ||
-          model.memory_pressure_level ? (
+          nativeKernelActive ||
+          memoryGuardMode !== null ||
+          memoryPressureLevel !== null ? (
             <div className="flex flex-wrap items-center gap-1.5">
-              {model.ane_prefill_available ? (
+              {anePrefillAvailable ? (
                 <span className="town-badge town-badge-neutral">
                   {t(m.omlxAnePrefillBadge)}
                 </span>
@@ -850,40 +905,32 @@ function LoadedModelRuntimeCard({
               {hasCustomKernels ? (
                 <span className="town-badge town-badge-neutral font-mono">
                   {t(m.omlxCustomKernelsBadge, {
-                    available: formatInteger(
-                      model.custom_kernels_available ?? 0,
-                      language,
-                    ),
-                    total: formatInteger(
-                      model.custom_kernels_total ?? 0,
-                      language,
-                    ),
+                    available: formatInteger(customKernelsAvailable, language),
+                    total: formatInteger(customKernelsTotal, language),
                   })}
                 </span>
-              ) : model.native_kernel_active ? (
+              ) : nativeKernelActive ? (
                 <span className="town-badge town-badge-neutral">
                   {t(m.omlxNativeKernelsBadge)}
                 </span>
               ) : null}
-              {model.memory_guard_mode ? (
+              {memoryGuardMode ? (
                 <span className="town-badge town-badge-neutral font-mono">
-                  {model.memory_guard_gb != null && model.memory_guard_gb > 0
+                  {memoryGuardGb != null && memoryGuardGb > 0
                     ? t(m.omlxMemoryGuardBadge, {
-                        gb: model.memory_guard_gb.toFixed(1),
-                        mode: model.memory_guard_mode,
+                        gb: memoryGuardGb.toFixed(1),
+                        mode: memoryGuardMode,
                       })
                     : t(m.omlxMemoryGuardModeOnly, {
-                        mode: model.memory_guard_mode,
+                        mode: memoryGuardMode,
                       })}
                 </span>
               ) : null}
-              {model.memory_pressure_level &&
-              model.memory_pressure_level.toLowerCase() !== "normal" ? (
-                <StatusPill
-                  tone={pressureLevelTone(model.memory_pressure_level)}
-                >
+              {memoryPressureLevel &&
+              memoryPressureLevel.toLowerCase() !== "normal" ? (
+                <StatusPill tone={pressureLevelTone(memoryPressureLevel)}>
                   {t(m.omlxPressureBadge, {
-                    level: model.memory_pressure_level,
+                    level: memoryPressureLevel,
                   })}
                 </StatusPill>
               ) : null}

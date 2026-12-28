@@ -7,6 +7,7 @@ import errno
 import hmac
 import inspect
 import io
+import ipaddress
 import json
 import os
 import select
@@ -467,6 +468,62 @@ class LoopbackAudioServer(ThreadingHTTPServer):
         return thread
 
 
+def _is_valid_port(port_text: str) -> bool:
+    if not port_text or len(port_text) > 5 or not port_text.isascii() or not port_text.isdigit():
+        return False
+    port = int(port_text)
+    return 1 <= port <= 65535
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Validate an RFC 3986 HTTP Host header value targeting loopback only."""
+    if not isinstance(host, str):
+        return False
+    cleaned = host.strip(" \t")
+    if not cleaned:
+        return False
+    for ch in cleaned:
+        if ord(ch) <= 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in "@/\\?#":
+            return False
+
+    if cleaned.startswith("["):
+        end = cleaned.find("]")
+        if end <= 1:
+            return False
+        rest = cleaned[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not _is_valid_port(rest[1:]):
+                return False
+        inner = cleaned[1:end]
+        if "[" in inner or "]" in inner or "%" in inner:
+            return False
+        try:
+            ip = ipaddress.ip_address(inner)
+        except ValueError:
+            return False
+        return isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is None and ip.is_loopback
+
+    if "[" in cleaned or "]" in cleaned:
+        return False
+
+    if ":" in cleaned:
+        hostname, port_text = cleaned.split(":", 1)
+        if ":" in port_text or not _is_valid_port(port_text):
+            return False
+    else:
+        hostname = cleaned
+
+    if not hostname:
+        return False
+    if hostname.lower() == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    return isinstance(ip, ipaddress.IPv4Address) and ip.is_loopback
+
+
 class _AudioRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -475,25 +532,10 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
         return
 
     def _valid_loopback_host(self) -> bool:
-        raw_host = (self.headers.get("Host") or "").strip().lower()
-        if not raw_host:
+        raw_host = self.headers.get("Host")
+        if raw_host is None or raw_host == "":
             return True
-        if raw_host.startswith("["):
-            end = raw_host.find("]")
-            if end < 0:
-                return False
-            hostname = raw_host[1:end]
-            rest = raw_host[end + 1 :]
-            if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
-                return False
-            return hostname == "::1"
-        if ":" in raw_host:
-            hostname, port = raw_host.rsplit(":", 1)
-            if not port.isdigit():
-                return False
-        else:
-            hostname = raw_host
-        return hostname in ("127.0.0.1", "localhost")
+        return _is_loopback_host(raw_host)
 
     def _authorized(self) -> bool:
         header = self.headers.get("Authorization", "")

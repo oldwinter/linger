@@ -996,4 +996,324 @@ describe("UnifiedGatewayPage", () => {
     await waitFor(() => expect(api.updateConfig).toHaveBeenCalledTimes(2));
     expect(api.updateConfig).toHaveBeenLastCalledWith({ port: 24681 });
   });
+
+  it("locks Start, Stop, Rotate Key, LAN enable, and Gateway Mode against rapid synchronous double-clicks and releases after rejection and success (#3036)", async () => {
+    const api = createMockBridge({ status: sampleStatus({ running: false }) });
+
+    // 1. Start rapid double-click: first attempt rejects -> lock releases -> second attempt succeeds.
+    let rejectStart!: (err: Error) => void;
+    let resolveStart!: (val: {
+      ok: true;
+      data: DesktopUnifiedGatewayStatus;
+    }) => void;
+    vi.mocked(api.start)
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectStart = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStart = resolve;
+          }),
+      );
+
+    renderGatewayPage();
+    const startBtn = await screen.findByTestId("unified-gateway-start-btn");
+
+    // Same-tick double-click before React re-renders disabled.
+    fireEvent.click(startBtn);
+    fireEvent.click(startBtn);
+    await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(api.start).toHaveBeenCalledTimes(1);
+
+    // Reject first start and confirm lock releases cleanly.
+    rejectStart(new Error("transient start failure"));
+    await screen.findByTestId("unified-gateway-error-banner");
+
+    fireEvent.click(screen.getByTestId("unified-gateway-start-btn"));
+    fireEvent.click(screen.getByTestId("unified-gateway-start-btn"));
+    await waitFor(() => expect(api.start).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    expect(api.start).toHaveBeenCalledTimes(2);
+
+    resolveStart({
+      ok: true,
+      data: sampleStatus({ running: true, enabled: true, boundPort: 23333 }),
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("unified-gateway-status-pill")).toHaveAttribute(
+        "data-gateway-state",
+        "running",
+      ),
+    );
+
+    // 2. Stop confirmation rapid double-click: rejects first -> releases -> succeeds second.
+    let rejectStop!: (err: Error) => void;
+    let resolveStop!: (val: {
+      ok: true;
+      data: DesktopUnifiedGatewayStatus;
+    }) => void;
+    vi.mocked(api.stop)
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectStop = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStop = resolve;
+          }),
+      );
+
+    fireEvent.click(screen.getByTestId("unified-gateway-stop-btn"));
+    const stopConfirm1 = screen.getByRole("button", { name: "Stop gateway" });
+    fireEvent.click(stopConfirm1);
+    fireEvent.click(stopConfirm1);
+    await waitFor(() => expect(api.stop).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(api.stop).toHaveBeenCalledTimes(1);
+
+    rejectStop(new Error("transient stop failure"));
+    await screen.findByTestId("unified-gateway-error-banner");
+
+    fireEvent.click(screen.getByTestId("unified-gateway-stop-btn"));
+    const stopConfirm2 = screen.getByRole("button", { name: "Stop gateway" });
+    fireEvent.click(stopConfirm2);
+    fireEvent.click(stopConfirm2);
+    await waitFor(() => expect(api.stop).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    expect(api.stop).toHaveBeenCalledTimes(2);
+
+    resolveStop({ ok: true, data: sampleStatus({ running: false }) });
+    await waitFor(() =>
+      expect(screen.getByTestId("unified-gateway-status-pill")).toHaveAttribute(
+        "data-gateway-state",
+        "stopped",
+      ),
+    );
+
+    // 3. Rotate API key confirmation rapid double-click: rejects first -> releases -> succeeds second.
+    let rejectRotate!: (err: Error) => void;
+    let resolveRotate!: (val: {
+      ok: true;
+      data: { apiKey: string; maskedKey: string };
+    }) => void;
+    vi.mocked(api.rotateKey)
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectRotate = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRotate = resolve;
+          }),
+      );
+
+    fireEvent.click(screen.getByTestId("unified-gateway-advanced-toggle"));
+    fireEvent.click(screen.getByTestId("unified-gateway-api-key-reset"));
+    const resetConfirm = screen.getByRole("button", { name: "Reset key" });
+    fireEvent.click(resetConfirm);
+    fireEvent.click(resetConfirm);
+    await waitFor(() => expect(api.rotateKey).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(api.rotateKey).toHaveBeenCalledTimes(1);
+
+    rejectRotate(new Error("rotate failure"));
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("unified-gateway-error-banner"),
+      ).toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset key" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reset key" }));
+    await waitFor(() => expect(api.rotateKey).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    expect(api.rotateKey).toHaveBeenCalledTimes(2);
+
+    vi.mocked(api.getStatus).mockResolvedValue(
+      sampleStatus({ running: false, maskedApiKey: "sk-lx-Lock...cdef" }),
+    );
+    resolveRotate({
+      ok: true,
+      data: {
+        apiKey: "sk-lx-LockedRotateKey0123456789abcdef",
+        maskedKey: "sk-lx-Lock...cdef",
+      },
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("unified-gateway-api-key-value"),
+      ).toHaveTextContent("sk-lx-LockedRotateKey0123456789abcdef"),
+    );
+
+    // 4. Model exposure switch rapid double-click dispatches updateConfig once.
+    let resolveExposure!: (val: {
+      ok: true;
+      data: DesktopUnifiedGatewayStatus;
+    }) => void;
+    vi.mocked(api.updateConfig).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveExposure = resolve;
+        }),
+    );
+    const exposeSwitch = screen.getByTestId("gateway-expose-model-qwen-2.5-7b");
+    fireEvent.click(exposeSwitch);
+    fireEvent.click(exposeSwitch);
+    await waitFor(() => expect(api.updateConfig).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(api.updateConfig).toHaveBeenCalledTimes(1);
+    resolveExposure({
+      ok: true,
+      data: sampleStatus({
+        modelExposure: { "qwen-2.5-7b": false, "gemma-3-4b": true },
+      }),
+    });
+    await waitFor(() => expect(exposeSwitch).not.toBeDisabled());
+  });
+
+  it("locks Enter Gateway Mode against rapid double-clicks and releases after rejection (#3036)", async () => {
+    createMockBridge();
+    let rejectCheckBusy!: (err: Error) => void;
+    let resolveCheckBusy!: (val: {
+      busy: boolean;
+      activeOperations: number;
+      activeModelInvokes: number;
+      voiceActive: boolean;
+      updateTransitioning: boolean;
+    }) => void;
+    const checkBusy = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectCheckBusy = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveCheckBusy = resolve;
+          }),
+      );
+    const enter = vi.fn(async () => ({
+      ok: true as const,
+      state: {
+        appMode: "gateway" as const,
+        phase: "gateway" as const,
+        stoppedServicesCount: 6,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        updatedAt: "2026-12-28T00:00:00Z",
+      },
+    }));
+    (window as { lingerDesktop?: Record<string, unknown> }).lingerDesktop = {
+      ...(window as { lingerDesktop?: Record<string, unknown> }).lingerDesktop,
+      gatewayMode: {
+        getState: vi.fn(),
+        checkBusy,
+        enter,
+        exit: vi.fn(),
+        onState: vi.fn(() => () => {}),
+      },
+    };
+
+    renderGatewayPage();
+    const enterBtn = await screen.findByTestId(
+      "unified-gateway-enter-mode-btn",
+    );
+    fireEvent.click(enterBtn);
+    fireEvent.click(enterBtn);
+    expect(checkBusy).toHaveBeenCalledTimes(1);
+
+    rejectCheckBusy(new Error("check failed"));
+    await screen.findByTestId("unified-gateway-error-banner");
+
+    fireEvent.click(enterBtn);
+    fireEvent.click(enterBtn);
+    expect(checkBusy).toHaveBeenCalledTimes(2);
+
+    resolveCheckBusy({
+      busy: false,
+      activeOperations: 0,
+      activeModelInvokes: 0,
+      voiceActive: false,
+      updateTransitioning: false,
+    });
+    await waitFor(() => expect(enter).toHaveBeenCalledTimes(1));
+  });
+
+  it("preserves the gateway lifecycle lock across unmount and remount until the in-flight start settles", async () => {
+    for (const remountRunning of [false, true]) {
+      const api = createMockBridge({
+        status: sampleStatus({ running: false }),
+      });
+      let resolveStart!: (val: {
+        ok: true;
+        data: DesktopUnifiedGatewayStatus;
+      }) => void;
+      vi.mocked(api.start).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStart = resolve;
+          }),
+      );
+
+      const first = renderGatewayPage();
+      fireEvent.click(await screen.findByTestId("unified-gateway-start-btn"));
+      await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
+
+      // Simulate switching away from the Settings tab while start() is still pending.
+      first.unmount();
+      vi.mocked(api.getStatus).mockResolvedValue(
+        sampleStatus({ running: remountRunning }),
+      );
+      const second = renderGatewayPage({ queryClient: first.queryClient });
+
+      if (remountRunning) {
+        const stopBtn = await screen.findByTestId("unified-gateway-stop-btn");
+        expect(stopBtn).toHaveAttribute("aria-busy", "true");
+        fireEvent.click(stopBtn);
+        const confirmBtn = screen.getByRole("button", { name: "Stop gateway" });
+        expect(confirmBtn).toBeDisabled();
+        fireEvent.click(confirmBtn);
+      } else {
+        const startBtn = await screen.findByTestId("unified-gateway-start-btn");
+        expect(startBtn).toBeDisabled();
+        fireEvent.click(startBtn);
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(
+        vi.mocked(api.start).mock.calls.length +
+          vi.mocked(api.stop).mock.calls.length,
+      ).toBe(1);
+
+      // Once the original start settles, the cross-mount lock releases cleanly.
+      const finalStatus = sampleStatus({
+        running: true,
+        enabled: true,
+        boundPort: 23333,
+      });
+      vi.mocked(api.getStatus).mockResolvedValue(finalStatus);
+      resolveStart({ ok: true, data: finalStatus });
+
+      await waitFor(() =>
+        expect(
+          screen.getByTestId("unified-gateway-stop-btn"),
+        ).not.toHaveAttribute("aria-busy", "true"),
+      );
+      second.unmount();
+    }
+  });
 });

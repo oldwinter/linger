@@ -179,8 +179,15 @@ function collectText(el: FakeElement): string {
     .join(" ");
 }
 
+async function flushMicrotasks(turns = 8): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
+}
+
 async function mountGatewayConsoleScript(options: {
   language?: "en" | "zh-CN";
+  waitForBootstrap?: boolean;
   gatewayModeState?: Record<string, unknown>;
   gatewayModeGetState?: () => Promise<unknown>;
   networkSnapshot?: () => Promise<unknown[]>;
@@ -599,8 +606,41 @@ async function mountGatewayConsoleScript(options: {
       : {}),
   };
 
+  const bootstrapPending = new Set<Promise<unknown>>();
+  let trackingBootstrap = options.waitForBootstrap === true;
+  const wrapBootstrap = (source: Record<string, unknown>) => {
+    const tracked: Record<string, unknown> = {};
+    for (const [section, methods] of Object.entries(source)) {
+      if (!methods || typeof methods !== "object") {
+        tracked[section] = methods;
+        continue;
+      }
+      const wrappedSection: Record<string, unknown> = { ...methods };
+      for (const [name, value] of Object.entries(wrappedSection)) {
+        if (typeof value !== "function" || name.startsWith("on")) continue;
+        wrappedSection[name] = (...args: unknown[]) => {
+          if (!trackingBootstrap) return value(...args);
+          let pending: Promise<unknown>;
+          try {
+            pending = Promise.resolve(value(...args));
+          } catch (error) {
+            return Promise.reject(error);
+          }
+          bootstrapPending.add(pending);
+          const cleanup = () => {
+            bootstrapPending.delete(pending);
+          };
+          pending.then(cleanup, cleanup);
+          return pending;
+        };
+      }
+      tracked[section] = wrappedSection;
+    }
+    return tracked;
+  };
+
   const sandboxWindow: Record<string, unknown> = {
-    lingerGatewayConsole: api,
+    lingerGatewayConsole: options.waitForBootstrap ? wrapBootstrap(api) : api,
   };
   const intervalCallbacks = new Map<number, () => unknown>();
   let nextIntervalId = 1;
@@ -632,8 +672,17 @@ async function mountGatewayConsoleScript(options: {
   for (const script of executableScripts) {
     vm.runInContext(script, context);
   }
-  // Allow async bootstrap() promises to settle.
-  await new Promise((r) => setTimeout(r, 20));
+  if (options.waitForBootstrap) {
+    await flushMicrotasks();
+    while (bootstrapPending.size > 0) {
+      await Promise.allSettled([...bootstrapPending]);
+      await flushMicrotasks();
+    }
+    trackingBootstrap = false;
+  } else {
+    // Allow async bootstrap() promises to settle.
+    await new Promise((r) => setTimeout(r, 20));
+  }
   return {
     byId,
     document,
@@ -1598,6 +1647,9 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     const tmpRoot = mkdtempSync(
       path.join(os.tmpdir(), "linger-gw-page-r6-race-"),
     );
+    let ctrl: GatewayModeController | undefined;
+    let releaseDelayedA: (() => void) | undefined;
+    let delayedAPromise: Promise<unknown> | undefined;
     try {
       const home = path.join(tmpRoot, "home");
       const instRoot = instanceRoot({ name: "desktop", home });
@@ -1653,7 +1705,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
           throw new Error("unused");
         },
       };
-      const ctrl = new GatewayModeController({
+      ctrl = new GatewayModeController({
         resourceManager: realBridge,
         resolveTargets: () => ({}),
         now: () => "2026-12-22T02:00:00.000Z",
@@ -1664,7 +1716,10 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
 
       // Gate request #2 (delayed healthy snapshot A, triggered by opening Resources tab).
       let callCount = 0;
-      let releaseDelayedA!: () => void;
+      let enteredDelayedA!: () => void;
+      const waitDelayedAReady = new Promise<void>((resolve) => {
+        enteredDelayedA = resolve;
+      });
       const delayedAGate = new Promise<void>((resolve) => {
         releaseDelayedA = resolve;
       });
@@ -1675,6 +1730,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
           const myCall = callCount;
           const snap = await realBridge.getSnapshot();
           if (myCall === 2) {
+            enteredDelayedA();
             await delayedAGate;
           }
           return snap;
@@ -1693,22 +1749,41 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
         (v) => v,
         gatedBridge,
         {
-          begin: () => ctrl.beginResourceSnapshotSync(),
+          begin: () => ctrl!.beginResourceSnapshotSync(),
           apply: (snapshot, seq) => {
-            ctrl.syncResourceSnapshot(snapshot, seq);
+            ctrl!.syncResourceSnapshot(snapshot, seq);
           },
         },
       );
       const invokeGetSnapshot = ipcHandlers.get(IPC.resourcesGetSnapshot)!;
 
+      let snapshotRequestCount = 0;
+      let refreshBPromise: Promise<unknown> | undefined;
+      let resolveRefreshBStarted!: () => void;
+      const waitRefreshBStarted = new Promise<void>((resolve) => {
+        resolveRefreshBStarted = resolve;
+      });
+
       const mounted = await mountGatewayConsoleScript({
         language: "zh-CN",
+        waitForBootstrap: true,
         gatewayModeState: ctrl.getState() as unknown as Record<string, unknown>,
-        resourcesSnapshot: async () => invokeGetSnapshot(),
+        resourcesSnapshot: () => {
+          snapshotRequestCount += 1;
+          const reqNum = snapshotRequestCount;
+          const pending = Promise.resolve(invokeGetSnapshot());
+          if (reqNum === 2) {
+            delayedAPromise = pending;
+          } else if (reqNum === 3) {
+            refreshBPromise = pending;
+            resolveRefreshBStarted();
+          }
+          return pending;
+        },
       });
       bus.on("gateway-mode.changed", () => {
         mounted.emitGatewayModeState(
-          ctrl.getState() as unknown as Record<string, unknown>,
+          ctrl!.getState() as unknown as Record<string, unknown>,
         );
       });
 
@@ -1723,8 +1798,8 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
 
       // 2. Click Resources tab -> fires delayed healthy snapshot A (call #2).
       await mounted.navItems.get("resources")!.dispatch("click");
-      await vi.waitFor(() => expect(callCount).toBe(2));
-      await new Promise((r) => setTimeout(r, 20));
+      await waitDelayedAReady;
+      expect(callCount).toBe(2);
 
       // 3. Truncate teamhub.json to 0 bytes & drop RSS to 0 -> click Refresh (snapshot B, call #3).
       writeFileSync(
@@ -1734,6 +1809,9 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       );
       reportedRssKb = 0;
       await mounted.byId.get("btn-refresh-resources")!.dispatch("click");
+      await waitRefreshBStarted;
+      await refreshBPromise;
+      await flushMicrotasks();
 
       const expectedPartialCapsule = zhCN.gatewayConsole.memoryCapsulePartial
         .replace("{used}", "0 B")
@@ -1745,19 +1823,18 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
         .replace("{total}", "6")
         .replace("{unknown}", "1");
 
-      await vi.waitFor(() => {
-        expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
-        expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
-          expectedPartialCapsule,
-        );
-      });
+      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+      expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+        expectedPartialCapsule,
+      );
       expect(ctrl.getState().stoppedServicesCount).toBe(5);
       expect(ctrl.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
 
       // 4. Switch back to Gateway tab, THEN release delayed healthy snapshot A!
       await mounted.navItems.get("gateway")!.dispatch("click");
-      releaseDelayedA();
-      await new Promise((r) => setTimeout(r, 40));
+      releaseDelayedA!();
+      await delayedAPromise;
+      await flushMicrotasks();
 
       // 5. Controller, topbar capsule, AND resources panel MUST all remain locked
       // on B (5/6 + 1 unknown, 600 MB, 0 B RSS) — NEVER reverting to A (6/6, 720 MB, 350 MB)!
@@ -1790,6 +1867,9 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
         zhCN.gatewayConsole.resourcesStoppedBadge,
       );
     } finally {
+      releaseDelayedA?.();
+      await delayedAPromise?.catch(() => undefined);
+      await ctrl?.stop();
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });

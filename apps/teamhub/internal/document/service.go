@@ -195,6 +195,7 @@ type Service struct {
 		afterAssetPutIfAbsent           func(assetID string)
 		afterAgentOrphanGuardRegistered func(documentID string)
 		afterAgentAssetsStored          func(documentID string) error
+		beforeGalleryAgentDML           func(ctx context.Context, action string)
 	}
 }
 

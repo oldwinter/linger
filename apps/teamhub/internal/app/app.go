@@ -265,6 +265,7 @@ type App struct {
 	agentMessagePins                  agentMessagePinsService
 	agentSideChats                    agentSideChatService
 	agentWikiPersonal                 agentWikiPersonalService
+	agentLibraryGallery               agentLibraryGalleryService
 	agentWikiMemory                   agentWikiMemoryService
 	agentStudio                       agentStudioService
 	agentLifeAlchemy                  agentLifeAlchemyService
@@ -720,6 +721,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 	application.registerRoomCliActionHandlers()
 	application.registerSideChatCliActionHandlers()
 	application.registerWikiPersonalCliActionHandlers()
+	application.registerLibraryGalleryCliActionHandlers()
 	application.registerWidgetCliActionHandlers()
 	application.registerBriefingCliActionHandlers()
 	broker.SetRoomTenantLookup(application.roomTenants.Lookup)
@@ -1555,9 +1557,18 @@ func (a *App) CloseContext(ctx context.Context) error {
 	}
 }
 
+func (a *App) agentLibraryGalleryNoStoreMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request != nil && c.Request.URL != nil && isAgentLibraryGalleryPath(c.Request.URL.Path) {
+			c.Header("Cache-Control", "no-store")
+		}
+		c.Next()
+	}
+}
+
 func (a *App) routes() *gin.Engine {
 	engine := gin.New()
-	engine.Use(a.requestContext(), a.cors(), gin.Recovery(), a.rejectURLNULMiddleware(), a.writeFenceMiddleware())
+	engine.Use(a.requestContext(), a.agentLibraryGalleryNoStoreMiddleware(), a.cors(), gin.Recovery(), a.rejectURLNULMiddleware(), a.writeFenceMiddleware())
 	// health, login, and idempotent logout are the only routes that bypass requireSession;
 	// all other resource APIs must be mounted under the authenticated group, and queries narrow permissions for Tenant/Room scopes.
 	engine.GET("/healthz", a.healthz)

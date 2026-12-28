@@ -164,6 +164,9 @@ function RelocationView({
   const [busyAction, setBusyAction] = useState(false);
   const pollRef = useRef<number | undefined>(undefined);
   const moveToast = useRef<string | undefined>(undefined);
+  const actionInFlightRef = useRef(false);
+  const pickFolderInFlightRef = useRef(false);
+  const cancelInFlightRef = useRef(false);
 
   const refresh = useCallback(async () => {
     if (!canUse || !api?.getModelStorage) return;
@@ -245,7 +248,8 @@ function RelocationView({
 
   const preflightFor = useCallback(
     async (pickedDir: string) => {
-      if (!api?.preflightRelocate) return;
+      if (!api?.preflightRelocate || actionInFlightRef.current) return;
+      actionInFlightRef.current = true;
       setBusyAction(true);
       setNotice(null);
       try {
@@ -258,6 +262,7 @@ function RelocationView({
       } catch {
         setNotice(t(ux.storageModelsFailedToast));
       } finally {
+        actionInFlightRef.current = false;
         setBusyAction(false);
       }
     },
@@ -265,7 +270,14 @@ function RelocationView({
   );
 
   const startMove = useCallback(async () => {
-    if (step.kind !== "preview" || !api?.relocateModels) return;
+    if (
+      step.kind !== "preview" ||
+      !api?.relocateModels ||
+      actionInFlightRef.current
+    ) {
+      return;
+    }
+    actionInFlightRef.current = true;
     setBusyAction(true);
     setNotice(null);
     try {
@@ -282,19 +294,33 @@ function RelocationView({
     } catch {
       setNotice(t(ux.storageModelsFailedToast));
     } finally {
+      actionInFlightRef.current = false;
       setBusyAction(false);
     }
   }, [api, mapRelocateError, refresh, step, t]);
 
   const cancelMove = useCallback(async () => {
-    if (!api?.cancelRelocateModels) return;
-    await api.cancelRelocateModels().catch(() => undefined);
-    void refresh();
+    if (!api?.cancelRelocateModels || cancelInFlightRef.current) return;
+    cancelInFlightRef.current = true;
+    try {
+      await Promise.resolve(api.cancelRelocateModels());
+    } catch {
+      // Ignore transient cancel IPC failures; refresh reconciles phase.
+    } finally {
+      cancelInFlightRef.current = false;
+    }
+    try {
+      await refresh();
+    } catch {
+      // Ignore transient refresh failures after cancel attempt.
+    }
   }, [api, refresh]);
 
   const pickFolder = useCallback(async () => {
+    if (pickFolderInFlightRef.current || actionInFlightRef.current) return;
     setNotice(null);
     if (api?.pickModelsDir) {
+      pickFolderInFlightRef.current = true;
       try {
         const picked = await api.pickModelsDir();
         if (picked?.path) {
@@ -305,6 +331,8 @@ function RelocationView({
       } catch {
         setNotice(t(ux.storageModelsFailedToast));
         return;
+      } finally {
+        pickFolderInFlightRef.current = false;
       }
     }
     setStep({ kind: "manualPath" });

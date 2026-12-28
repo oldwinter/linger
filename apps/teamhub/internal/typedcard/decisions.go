@@ -94,6 +94,11 @@ type DecisionCommand struct {
 	// indefinitely) or "background" (auto-expires after BackgroundApprovalTTL).
 	// When empty, CreateDecision infers it from RunID's visibility_kind.
 	TriggerSource string
+	// SharedIdempotencyKey optionally binds this decision creation to a domain
+	// idempotency namespace (e.g., Library Gallery Tier B + Tier C writes) inside
+	// the same transaction so reusing an operation_id across tiers fails closed
+	// with ErrIdempotencyConflict.
+	SharedIdempotencyKey *idempotency.Key
 	// Exactly one kind is set.
 	ConnectorWrite        *ConnectorWriteDecision
 	AgentChange           *AgentChangeDecision
@@ -354,10 +359,53 @@ func (s *Service) CreateDecision(
 		return CreateResult{}, err
 	}
 	if found {
-		if replay.DecisionID, replay.ExpiresAt, replay.DecisionView, err = decisionMetaOfMessage(ctx, tx, replay.MessageID); err != nil {
+		var (
+			status  string
+			expired bool
+		)
+		if replay.DecisionID, status, replay.ExpiresAt, expired, replay.DecisionView, err = decisionMetaOfMessage(ctx, tx, replay.MessageID); err != nil {
 			return CreateResult{}, err
 		}
+		if command.CliActionConfirmation != nil && (status != "pending" || expired) {
+			return CreateResult{}, ErrConflict
+		}
 		return replay, tx.Commit(ctx)
+	}
+	if sharedKey := command.SharedIdempotencyKey; sharedKey != nil && sharedKey.Key != "" {
+		if err := idempotency.Lock(ctx, tx, *sharedKey); err != nil {
+			return CreateResult{}, err
+		}
+		sharedReplay, sharedFound, sharedErr := idempotency.Lookup(ctx, tx, *sharedKey, requestHash)
+		if errors.Is(sharedErr, idempotency.ErrConflict) {
+			return CreateResult{}, ErrIdempotencyConflict
+		}
+		if sharedErr != nil {
+			return CreateResult{}, sharedErr
+		}
+		if sharedFound {
+			var (
+				status       string
+				expired      bool
+				decision     string
+				expiresAt    *time.Time
+				decisionView json.RawMessage
+			)
+			if decision, status, expiresAt, expired, decisionView, err = decisionMetaOfMessage(ctx, tx, sharedReplay.ResourceID); err != nil {
+				return CreateResult{}, err
+			}
+			if command.CliActionConfirmation != nil && (status != "pending" || expired) {
+				return CreateResult{}, ErrConflict
+			}
+			return CreateResult{
+				Status:       sharedReplay.Status,
+				Body:         sharedReplay.Body,
+				Replay:       true,
+				MessageID:    sharedReplay.ResourceID,
+				DecisionID:   decision,
+				ExpiresAt:    expiresAt,
+				DecisionView: decisionView,
+			}, tx.Commit(ctx)
+		}
 	}
 	queries := store.New(tx)
 	if bound := command.RunInbox; bound != nil {
@@ -422,6 +470,21 @@ func (s *Service) CreateDecision(
 		return CreateResult{}, err
 	}
 	if found {
+		if command.CliActionConfirmation != nil {
+			replayBody := pending.Body
+			if len(replayBody) == 0 {
+				replayBody = []byte("{}")
+			}
+			record := idempotency.Record{ResourceID: pending.MessageID, Status: http.StatusOK, Body: replayBody}
+			if err := idempotency.Save(ctx, tx, idempotency.AgentKey(author.ID, operation, idempotencyKey), requestHash, record); err != nil {
+				return CreateResult{}, err
+			}
+			if sharedKey := command.SharedIdempotencyKey; sharedKey != nil && sharedKey.Key != "" {
+				if err := idempotency.Save(ctx, tx, *sharedKey, requestHash, record); err != nil {
+					return CreateResult{}, err
+				}
+			}
+		}
 		return pending, tx.Commit(ctx)
 	}
 	content, err := messagecreation.Normalize([]messagecreation.Segment{
@@ -470,9 +533,14 @@ func (s *Service) CreateDecision(
 	if err != nil {
 		return CreateResult{}, err
 	}
-	if err := idempotency.Save(ctx, tx, idempotency.AgentKey(author.ID, operation, idempotencyKey), requestHash,
-		idempotency.Record{ResourceID: published.Message.ID, Status: http.StatusCreated, Body: published.Payload}); err != nil {
+	newRecord := idempotency.Record{ResourceID: published.Message.ID, Status: http.StatusCreated, Body: published.Payload}
+	if err := idempotency.Save(ctx, tx, idempotency.AgentKey(author.ID, operation, idempotencyKey), requestHash, newRecord); err != nil {
 		return CreateResult{}, err
+	}
+	if sharedKey := command.SharedIdempotencyKey; sharedKey != nil && sharedKey.Key != "" {
+		if err := idempotency.Save(ctx, tx, *sharedKey, requestHash, newRecord); err != nil {
+			return CreateResult{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return CreateResult{}, err

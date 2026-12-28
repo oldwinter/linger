@@ -950,6 +950,52 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       server_action: "briefing_dj_speak",
     });
 
+    // Library Image Gallery parity (5 endpoints mapped: Tier A list, Tier B hide/restore/restore-all, Tier C clear).
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/library/gallery"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["gallery", "list"],
+      server_action: "gallery_list",
+    });
+    expect(
+      byKey.get(
+        "DELETE /v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["gallery", "hide"],
+      server_action: "gallery_hide",
+    });
+    expect(
+      byKey.get(
+        "POST /v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["gallery", "restore"],
+      server_action: "gallery_restore",
+    });
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/library/gallery/restore-all"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["gallery", "restore-all"],
+      server_action: "gallery_restore_all",
+    });
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/library/gallery/clear"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "C",
+      mapped_cli: ["gallery", "clear"],
+      server_action: "gallery_clear",
+    });
+
     // 5. Physical Desktop IPC / browser-ephemeral virtual surfaces
     const virtualById = new Map(
       registry.virtual_surfaces.map((surface) => [surface.id, surface]),

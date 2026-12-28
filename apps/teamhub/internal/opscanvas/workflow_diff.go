@@ -14,10 +14,14 @@ import (
 //     handoff, or deleting a step with you_review: true) ALWAYS yields "elevated".
 //   - Adding ANY new tool or permission, or expanding privilege tier scope,
 //     ALWAYS yields "elevated".
-//   - Raising send_back_limit or max_hops, adding an unreviewed handoff, or
-//     introducing an external URI reference in a prompt ALWAYS yields "elevated".
+//   - Redirecting a step's assignee_hint or adding a step targeting a new live
+//     endpoint via assignee_hint ALWAYS yields "elevated".
+//   - Raising send_back_limit or max_hops, adding a step or handoff whose
+//     send_back_limit or max_hops exceeds defaults or the previous workflow's
+//     hop cap, adding an unreviewed handoff, or introducing an external URI
+//     reference in a prompt ALWAYS yields "elevated".
 //   - Wording, description, or prompt-only edits with intact review gates,
-//     unchanged tools/permissions, and non-increased limits yield "low".
+//     unchanged tools/permissions/targets, and non-increased limits yield "low".
 func DiffWorkflowTemplates(prev, next WorkflowTemplate, prevSHA, nextSHA string) WorkflowDiffResult {
 	result := WorkflowDiffResult{
 		RiskLevel:      WorkflowDiffRiskLow,
@@ -67,8 +71,12 @@ func DiffWorkflowTemplates(prev, next WorkflowTemplate, prevSHA, nextSHA string)
 
 	// 2. Step diffs.
 	prevSteps := make(map[string]WorkflowStep, len(prev.Steps))
+	prevAssignedEndpoints := make(map[string]struct{}, len(prev.Steps))
 	for _, s := range prev.Steps {
 		prevSteps[s.ID] = s
+		if ep, ok := parseEndpointFromAssigneeHint(s.AssigneeHint); ok {
+			prevAssignedEndpoints[ep.CanonicalNodeID()] = struct{}{}
+		}
 	}
 	nextSteps := make(map[string]WorkflowStep, len(next.Steps))
 	for _, s := range next.Steps {
@@ -117,6 +125,37 @@ func DiffWorkflowTemplates(prev, next WorkflowTemplate, prevSHA, nextSHA string)
 					"",
 					"permissions",
 					fmt.Sprintf("New step %q introduces permission(s): %s", id, strings.Join(newStep.Permissions, ", ")),
+				)
+			}
+			if ep, ok := parseEndpointFromAssigneeHint(newStep.AssigneeHint); ok {
+				if _, existed := prevAssignedEndpoints[ep.CanonicalNodeID()]; !existed {
+					impact = WorkflowDiffRiskElevated
+					addReason(
+						"assignee_hint_added",
+						id,
+						"",
+						"assignee_hint",
+						fmt.Sprintf("New step %q targets new assignee_hint %q", id, ep.CanonicalNodeID()),
+					)
+				}
+			} else if structuralExternalURIPattern.MatchString(newStep.AssigneeHint) {
+				impact = WorkflowDiffRiskElevated
+				addReason(
+					"external_egress_added",
+					id,
+					"",
+					"assignee_hint",
+					fmt.Sprintf("New step %q assignee_hint references an external URI", id),
+				)
+			}
+			if newStepLimit := effectiveRawSendBackLimit(newStep.SendBackLimit); newStepLimit > DefaultSendBackLimit {
+				impact = WorkflowDiffRiskElevated
+				addReason(
+					"send_back_limit_raised",
+					id,
+					"",
+					"send_back_limit",
+					fmt.Sprintf("New step %q sets send_back_limit %d above default %d", id, newStepLimit, DefaultSendBackLimit),
 				)
 			}
 			if structuralExternalURIPattern.MatchString(newStep.Prompt) {
@@ -186,8 +225,15 @@ func DiffWorkflowTemplates(prev, next WorkflowTemplate, prevSHA, nextSHA string)
 					fmt.Sprintf("Step %q agent_role changed from %q to %q", id, oldStep.AgentRole, newStep.AgentRole))
 			}
 			if oldStep.AssigneeHint != newStep.AssigneeHint {
-				recordStepField("assignee_hint", oldStep.AssigneeHint, newStep.AssigneeHint, WorkflowDiffRiskLow,
-					fmt.Sprintf("Step %q assignee_hint updated", id))
+				addReason(
+					"assignee_hint_changed",
+					id,
+					"",
+					"assignee_hint",
+					fmt.Sprintf("Step %q redirected assignee_hint from %q to %q", id, oldStep.AssigneeHint, newStep.AssigneeHint),
+				)
+				recordStepField("assignee_hint", oldStep.AssigneeHint, newStep.AssigneeHint, WorkflowDiffRiskElevated,
+					fmt.Sprintf("Step %q assignee_hint changed from %q to %q", id, oldStep.AssigneeHint, newStep.AssigneeHint))
 			}
 			if oldStep.HandIn != newStep.HandIn {
 				recordStepField("hand_in", string(oldStep.HandIn), string(newStep.HandIn), WorkflowDiffRiskLow,
@@ -221,8 +267,8 @@ func DiffWorkflowTemplates(prev, next WorkflowTemplate, prevSHA, nextSHA string)
 			}
 
 			// Hard invariant: raising send_back_limit -> ALWAYS elevated.
-			oldLimit := clampSendBackLimit(oldStep.SendBackLimit)
-			newLimit := clampSendBackLimit(newStep.SendBackLimit)
+			oldLimit := effectiveRawSendBackLimit(oldStep.SendBackLimit)
+			newLimit := effectiveRawSendBackLimit(newStep.SendBackLimit)
 			if oldLimit != newLimit {
 				impact := WorkflowDiffRiskLow
 				if newLimit > oldLimit {
@@ -297,12 +343,23 @@ func DiffWorkflowTemplates(prev, next WorkflowTemplate, prevSHA, nextSHA string)
 	}
 	effectiveHandoffSendBack := func(h WorkflowHandoff, stepMap map[string]WorkflowStep) int {
 		if h.SendBackLimit != nil {
-			return clampSendBackLimit(*h.SendBackLimit)
+			return effectiveRawSendBackLimit(*h.SendBackLimit)
 		}
 		if s, ok := stepMap[h.From]; ok {
-			return clampSendBackLimit(s.SendBackLimit)
+			return effectiveRawSendBackLimit(s.SendBackLimit)
 		}
 		return DefaultSendBackLimit
+	}
+
+	hasPrevHandoffs := len(prev.Handoffs) > 0
+	prevMaxHops := DefaultHandoffHops
+	if hasPrevHandoffs {
+		prevMaxHops = 0
+		for _, h := range prev.Handoffs {
+			if hops := effectiveRawHandoffHops(h.MaxHops); hops > prevMaxHops {
+				prevMaxHops = hops
+			}
+		}
 	}
 
 	prevHandoffs := make(map[string]WorkflowHandoff, len(prev.Handoffs))
@@ -339,6 +396,25 @@ func DiffWorkflowTemplates(prev, next WorkflowTemplate, prevSHA, nextSHA string)
 				impact = WorkflowDiffRiskElevated
 				addReason("unreviewed_handoff_added", newH.From, key, "you_review",
 					fmt.Sprintf("Added handoff %s without a you_review gate", key))
+			}
+			if newSB := effectiveHandoffSendBack(newH, nextSteps); newSB > DefaultSendBackLimit {
+				impact = WorkflowDiffRiskElevated
+				addReason("send_back_limit_raised", newH.From, key, "send_back_limit",
+					fmt.Sprintf("Added handoff %s with send_back_limit %d above default %d", key, newSB, DefaultSendBackLimit))
+			}
+			newHops := effectiveRawHandoffHops(newH.MaxHops)
+			hopsBaseline := DefaultHandoffHops
+			if hasPrevHandoffs && prevMaxHops < hopsBaseline {
+				hopsBaseline = prevMaxHops
+			}
+			if newHops > DefaultHandoffHops {
+				impact = WorkflowDiffRiskElevated
+				addReason("max_hops_raised", newH.From, key, "max_hops",
+					fmt.Sprintf("Added handoff %s with max_hops %d above default %d", key, newHops, DefaultHandoffHops))
+			} else if newHops > hopsBaseline {
+				impact = WorkflowDiffRiskElevated
+				addReason("max_hops_raised", newH.From, key, "max_hops",
+					fmt.Sprintf("Added handoff %s with max_hops %d above previous workflow maximum %d", key, newHops, hopsBaseline))
 			}
 			if structuralExternalURIPattern.MatchString(newH.Prompt) {
 				impact = WorkflowDiffRiskElevated
@@ -413,8 +489,8 @@ func DiffWorkflowTemplates(prev, next WorkflowTemplate, prevSHA, nextSHA string)
 					fmt.Sprintf("Handoff %s send_back_limit changed from %d to %d", key, oldSB, newSB))
 			}
 
-			oldHops := clampHandoffHops(oldH.MaxHops)
-			newHops := clampHandoffHops(newH.MaxHops)
+			oldHops := effectiveRawHandoffHops(oldH.MaxHops)
+			newHops := effectiveRawHandoffHops(newH.MaxHops)
 			if oldHops != newHops {
 				impact := WorkflowDiffRiskLow
 				if newHops > oldHops {
@@ -525,4 +601,18 @@ func hasNewExternalURI(before, after string) bool {
 		}
 	}
 	return false
+}
+
+func effectiveRawSendBackLimit(v int) int {
+	if v > MaxSendBackLimit {
+		return v
+	}
+	return clampSendBackLimit(v)
+}
+
+func effectiveRawHandoffHops(v int) int {
+	if v > MaxHandoffHops {
+		return v
+	}
+	return clampHandoffHops(v)
 }

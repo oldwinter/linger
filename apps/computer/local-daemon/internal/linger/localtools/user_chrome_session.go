@@ -66,7 +66,7 @@ func (m *Manager) checkoutUserChrome(ctx context.Context, op *operation, chrome 
 		m.userChromeSessions = map[string]*userChromeSession{}
 	}
 	existing := m.userChromeSessions[key]
-	if existing != nil && !existing.inUse && !existing.client.closed() && !existing.client.isRelayClosed() {
+	if existing != nil && !existing.inUse && existing.client.reusable() && !existing.client.isRelayClosed() {
 		existing.inUse = true
 		existing.idleGen++
 		if existing.idle != nil {
@@ -132,6 +132,9 @@ func (m *Manager) checkoutUserChrome(ctx context.Context, op *operation, chrome 
 // the next task; one with an unknown outcome or a rejected token stops now,
 // and its cleanup receipt is the task's.
 func (m *Manager) releaseUserChrome(session *userChromeSession, healthy bool) error {
+	if healthy && !session.client.reusable() {
+		healthy = false
+	}
 	m.mu.Lock()
 	session.inUse = false
 	shared := m.userChromeSessions[session.key] == session

@@ -2147,6 +2147,16 @@ paths:
     $ref: "../paths/agent-composite-views.yaml#/briefToday"
   /api/agent/v1/rooms/{roomId}/catchup:
     $ref: "../paths/agent-composite-views.yaml#/roomCatchup"
+  /api/agent/v1/library/gallery:
+    $ref: "../paths/agent-library-gallery.yaml#/list"
+  /api/agent/v1/library/gallery/hide:
+    $ref: "../paths/agent-library-gallery.yaml#/hide"
+  /api/agent/v1/library/gallery/restore:
+    $ref: "../paths/agent-library-gallery.yaml#/restore"
+  /api/agent/v1/library/gallery/restore-all:
+    $ref: "../paths/agent-library-gallery.yaml#/restoreAll"
+  /api/agent/v1/library/gallery/clear:
+    $ref: "../paths/agent-library-gallery.yaml#/clear"
 components:
   schemas:
     AgentEventStreamType:

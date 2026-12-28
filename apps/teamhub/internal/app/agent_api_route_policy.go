@@ -360,6 +360,13 @@ var agentAPIRoutePolicyTable = map[string]agentAPIRoutePolicy{
 	// Agent composite views (Wave 6).
 	http.MethodGet + " /api/agent/v1/brief/today":           actionRoutePolicy("brief_today"),
 	http.MethodGet + " /api/agent/v1/rooms/:roomId/catchup": actionRoutePolicy("room_catchup"),
+
+	// Library Image Gallery (AnotherMe-only).
+	http.MethodGet + " /api/agent/v1/library/gallery":              actionRoutePolicy("gallery_list"),
+	http.MethodPost + " /api/agent/v1/library/gallery/hide":        actionRoutePolicy("gallery_hide"),
+	http.MethodPost + " /api/agent/v1/library/gallery/restore":     actionRoutePolicy("gallery_restore"),
+	http.MethodPost + " /api/agent/v1/library/gallery/restore-all": actionRoutePolicy("gallery_restore_all"),
+	http.MethodPost + " /api/agent/v1/library/gallery/clear":       actionRoutePolicy("gallery_clear"),
 }
 
 func (p agentAPIRoutePolicy) allowsReadOnlySweep() bool {

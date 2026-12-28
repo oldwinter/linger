@@ -1,0 +1,207 @@
+list:
+  get:
+    tags: [Agent Business API]
+    operationId: listAgentLibraryGallery
+    summary: List cross-conversation Library Gallery raster images visible or soft-hidden for the calling AnotherMe's bound Human owner.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    parameters:
+      - name: origin
+        in: query
+        required: false
+        schema:
+          $ref: "../components/agent-library-gallery.yaml#/components/schemas/AgentLibraryGalleryOriginFilter"
+      - name: room_id
+        in: query
+        required: false
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 200
+      - name: hidden_only
+        in: query
+        required: false
+        schema:
+          type: boolean
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 1024
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+    responses:
+      "200":
+        description: Sanitized Library Gallery page for the bound Human owner.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-library-gallery.yaml#/components/schemas/AgentLibraryGalleryListResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+hide:
+  post:
+    tags: [Agent Business API]
+    operationId: hideAgentLibraryGalleryItem
+    summary: Soft-hide one accessible raster image version from the bound Human owner's Library Gallery without altering source messages or documents.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-library-gallery.yaml#/components/schemas/AgentLibraryGalleryHideRequest"
+    responses:
+      "200":
+        description: Soft-hide confirmation or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-library-gallery.yaml#/components/schemas/AgentLibraryGalleryHideResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+restore:
+  post:
+    tags: [Agent Business API]
+    operationId: restoreAgentLibraryGalleryItem
+    summary: Restore one soft-hidden raster image version to the bound Human owner's Library Gallery.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-library-gallery.yaml#/components/schemas/AgentLibraryGalleryRestoreRequest"
+    responses:
+      "200":
+        description: Restore result or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-library-gallery.yaml#/components/schemas/AgentLibraryGalleryRestoreResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+restoreAll:
+  post:
+    tags: [Agent Business API]
+    operationId: restoreAllAgentLibraryGalleryItems
+    summary: Restore all soft-hidden Library Gallery images for the bound Human owner in the authenticated Tenant.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-library-gallery.yaml#/components/schemas/AgentLibraryGalleryRestoreAllRequest"
+    responses:
+      "200":
+        description: Count of accessible gallery images restored or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-library-gallery.yaml#/components/schemas/AgentLibraryGalleryRestoreAllResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+clear:
+  post:
+    tags: [Agent Business API]
+    operationId: clearAgentLibraryGallery
+    summary: Request bulk soft-hide of visible Library Gallery images behind a Sponsor cli_action_confirmation card (Tier C).
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-library-gallery.yaml#/components/schemas/AgentLibraryGalleryClearRequest"
+    responses:
+      "200":
+        description: Sponsor confirmation card created or reused (CLI exits with code 6), or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-library-gallery.yaml#/components/schemas/AgentLibraryGalleryClearResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
