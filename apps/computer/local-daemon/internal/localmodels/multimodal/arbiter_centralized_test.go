@@ -5181,10 +5181,11 @@ func TestR6_P1_2_MLXCancelledASRHealthTimeoutRetainsLargerPossibleCharge(t *test
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"ok":            true,
-					"engine":        EngineMLXAudio,
-					"active_model":  ModelIDQwen3TTSCustomVoice,
-					"loaded_models": []string{ModelIDQwen3TTSCustomVoice},
+					"ok":              true,
+					"engine":          EngineMLXAudio,
+					"active_model":    ModelIDQwen3TTSCustomVoice,
+					"loaded_models":   []string{ModelIDQwen3TTSCustomVoice},
+					"active_requests": 0,
 				})
 			default:
 				w.WriteHeader(http.StatusNotFound)
@@ -5368,10 +5369,11 @@ func TestR6_P1_2_MLXCancelledASRHealthTimeoutRetainsLargerPossibleCharge(t *test
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"ok":            true,
-					"engine":        EngineMLXAudio,
-					"active_model":  ModelIDQwen3TTSCustomVoice,
-					"loaded_models": []string{ModelIDQwen3TTSCustomVoice},
+					"ok":              true,
+					"engine":          EngineMLXAudio,
+					"active_model":    ModelIDQwen3TTSCustomVoice,
+					"loaded_models":   []string{ModelIDQwen3TTSCustomVoice},
+					"active_requests": 0,
 				})
 			case "/v1/unload":
 				unloadCalls.Add(1)
@@ -5886,6 +5888,1546 @@ func TestR6_P1_3_ONNXEmbeddingsHTTP400RetainsLoadedEmbeddingCharge(t *testing.T)
 		wantWithOCR := combinedBytes + ocrBytes
 		if got := arb.Status().ONNXResidentBytes; got != wantWithOCR {
 			t.Fatalf("ONNXResidentBytes after OCR HTTP 500 = %d, want %d", got, wantWithOCR)
+		}
+	})
+}
+
+func TestR7_P1_1_SherpaCancelMidConstructionFencedByActiveRequests(t *testing.T) {
+	t.Parallel()
+
+	const (
+		kokoroBytes   uint64 = 805_306_368
+		funasrBytes   uint64 = 1_288_490_188
+		combinedBytes uint64 = kokoroBytes + funasrBytes // 2,093,796,556
+		llm14GiB      uint64 = 14 * giB                  // 15,032,385,536
+	)
+
+	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+
+	t.Run("PausedMidFunASRConstructionActiveRequests1FencesAndBlocks14GiBOvercommit", func(t *testing.T) {
+		t.Parallel()
+
+		var stateMu sync.Mutex
+		serverLoaded := map[string]bool{}
+		var activeReqs int
+		funasrConstructEntered := make(chan struct{})
+		var enteredOnce sync.Once
+		releaseFunASRConstruct := make(chan struct{})
+		funasrConstructDone := make(chan struct{})
+		var healthSawActive atomic.Int32
+		var unloadCalls atomic.Int32
+		serverDone := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/tts/synthesize":
+				stateMu.Lock()
+				activeReqs++
+				serverLoaded[ModelIDKokoroV11] = true
+				activeReqs--
+				stateMu.Unlock()
+				w.Header().Set("Content-Type", "audio/wav")
+				w.Header().Set("X-Audio-Sample-Rate", "24000")
+				w.Header().Set("X-Audio-Duration-Ms", "100")
+				w.Header().Set("X-Effective-Device", "cpu")
+				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+			case "/v1/asr/transcribe":
+				stateMu.Lock()
+				activeReqs++
+				stateMu.Unlock()
+				defer func() {
+					stateMu.Lock()
+					activeReqs--
+					stateMu.Unlock()
+					close(funasrConstructDone)
+				}()
+				_, _ = io.Copy(io.Discard, r.Body)
+				// Simulate FunASR construction in progress BEFORE loaded_models lists FunASR.
+				enteredOnce.Do(func() { close(funasrConstructEntered) })
+				select {
+				case <-releaseFunASRConstruct:
+				case <-serverDone:
+					return
+				}
+				// Publish FunASR into loaded_models STRICTLY BEFORE active_requests drops to 0.
+				stateMu.Lock()
+				serverLoaded[ModelIDFunASRNano] = true
+				stateMu.Unlock()
+			case "/health":
+				stateMu.Lock()
+				curActive := activeReqs
+				loaded := make([]string, 0, len(serverLoaded))
+				for id, ok := range serverLoaded {
+					if ok {
+						loaded = append(loaded, id)
+					}
+				}
+				stateMu.Unlock()
+				if curActive > 0 {
+					healthSawActive.Add(1)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":              true,
+					"engine":          EngineSherpaONNX,
+					"active_model":    ModelIDKokoroV11,
+					"loaded_models":   loaded,
+					"active_requests": curActive,
+				})
+			case "/v1/unload":
+				unloadCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		defer close(serverDone)
+
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+			PinnedBytes:          0,
+			UnloadTimeout:        150 * time.Millisecond,
+		})
+		t.Cleanup(arb.Close)
+
+		workerDone := make(chan struct{})
+		prov, err := NewAudioProvider(AudioProviderConfig{
+			StateDirectory: t.TempDir(),
+			HostGOOS:       "darwin",
+			HostGOARCH:     "arm64",
+			Arbiter:        arb,
+			HTTPClient:     srv.Client(),
+			WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+				return &managedAudioWorker{
+					engine:       engine,
+					baseURL:      srv.URL,
+					bearerToken:  "tok-r7-p1-1",
+					useGPU:       useGPU,
+					loadedModels: map[string]bool{},
+					done:         workerDone,
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAudioProvider: %v", err)
+		}
+		var releaseOnce sync.Once
+		releaseConstruct := func() {
+			releaseOnce.Do(func() { close(releaseFunASRConstruct) })
+		}
+		t.Cleanup(func() {
+			releaseConstruct()
+			select {
+			case <-workerDone:
+			default:
+				close(workerDone)
+			}
+			_ = prov.Close(context.Background())
+		})
+
+		// 1. Load Kokoro (805,306,368 bytes).
+		if _, err := prov.Synthesize(context.Background(), localmodels.TtsSynthesizeRequest{
+			ModelID: ModelIDKokoroV11,
+			Input:   "hello",
+		}); err != nil {
+			t.Fatalf("Kokoro Synthesize: %v", err)
+		}
+		if got := arb.Status().AudioResidentBytes; got != kokoroBytes {
+			t.Fatalf("AudioResidentBytes after Kokoro = %d, want %d", got, kokoroBytes)
+		}
+
+		// 2. Dispatch FunASR and cancel mid-construction while /health omits FunASR
+		// but reports active_requests: 1.
+		asrCtx, asrCancel := context.WithCancel(context.Background())
+		asrErrCh := make(chan error, 1)
+		go func() {
+			_, tErr := prov.Transcribe(asrCtx, localmodels.SpeechTranscribeRequest{
+				ModelID:        ModelIDFunASRNano,
+				AudioWavBase64: wavB64,
+			})
+			asrErrCh <- tErr
+		}()
+		select {
+		case <-funasrConstructEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for FunASR construction to start")
+		}
+		asrCancel()
+		select {
+		case tErr := <-asrErrCh:
+			if tErr == nil {
+				t.Fatal("expected cancelled FunASR Transcribe error")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for cancelled FunASR Transcribe to return")
+		}
+		if healthSawActive.Load() < 1 {
+			t.Fatalf("expected /health probe to observe active_requests=1 during construction, got %d", healthSawActive.Load())
+		}
+
+		// 3. Go MUST keep 2,093,796,556 charged and refuse 14 GiB (zero overcommit).
+		if got := arb.Status().AudioResidentBytes; got != combinedBytes {
+			t.Fatalf("AudioResidentBytes mid-construction = %d, want %d", got, combinedBytes)
+		}
+		if adm, admErr := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+			ModelID:               "llm-14gib",
+			EstimatedBytes:        llm14GiB,
+			DisallowResidentEvict: true,
+		}); !errors.Is(admErr, ErrMemoryArbiterInsufficientHeadroom) {
+			if adm != nil {
+				adm.Release()
+			}
+			t.Fatalf("AdmitLLM(14 GiB, DisallowResidentEvict) mid-construction err = %v, want ErrMemoryArbiterInsufficientHeadroom", admErr)
+		}
+
+		// 4. Finish FunASR construction in worker RAM -> loaded_models updated before active_requests=0.
+		releaseConstruct()
+		select {
+		case <-funasrConstructDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for FunASR construction handler to finish")
+		}
+		// Even after deferred reconciliation runs, FunASR stays charged (2,093,796,556).
+		if got := arb.Status().AudioResidentBytes; got != combinedBytes {
+			t.Fatalf("AudioResidentBytes after FunASR finished construction = %d, want %d", got, combinedBytes)
+		}
+
+		// 5. With eviction enabled, 14 GiB MUST evict Sherpa and refuse while unreaped.
+		if grant, admErr := arb.AdmitModelLoad(context.Background(), localmodels.MemoryAdmissionRequest{
+			ModelID:        "llm-14gib",
+			EstimatedBytes: llm14GiB,
+		}); !errors.Is(admErr, ErrMemoryArbiterInsufficientHeadroom) {
+			if grant != nil {
+				grant.Release()
+			}
+			t.Fatalf("AdmitModelLoad(14 GiB) while Sherpa unreaped err = %v, want ErrMemoryArbiterInsufficientHeadroom", admErr)
+		}
+		if unloadCalls.Load() < 1 {
+			t.Fatalf("expected AdmitModelLoad(14 GiB) to trigger Sherpa eviction, got %d /v1/unload calls", unloadCalls.Load())
+		}
+
+		// 6. Once worker exits and is reaped, 14 GiB is admitted cleanly.
+		close(workerDone)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if arb.Status().AudioResidentBytes == 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := arb.Status().AudioResidentBytes; got != 0 {
+			t.Fatalf("AudioResidentBytes after Sherpa reap = %d, want 0", got)
+		}
+		grant, err := arb.AdmitModelLoad(context.Background(), localmodels.MemoryAdmissionRequest{
+			ModelID:        "llm-14gib",
+			EstimatedBytes: llm14GiB,
+		})
+		if err != nil {
+			t.Fatalf("AdmitModelLoad(14 GiB) after Sherpa reap failed: %v", err)
+		}
+		grant.Release()
+	})
+
+	t.Run("MissingActiveRequestsOnCancelledDispatchFailsClosed", func(t *testing.T) {
+		t.Parallel()
+
+		asrEntered := make(chan struct{})
+		var enteredOnce sync.Once
+		serverDone := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/tts/synthesize":
+				w.Header().Set("Content-Type", "audio/wav")
+				w.Header().Set("X-Audio-Sample-Rate", "24000")
+				w.Header().Set("X-Audio-Duration-Ms", "100")
+				w.Header().Set("X-Effective-Device", "cpu")
+				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+			case "/v1/asr/transcribe":
+				_, _ = io.Copy(io.Discard, r.Body)
+				enteredOnce.Do(func() { close(asrEntered) })
+				select {
+				case <-r.Context().Done():
+				case <-serverDone:
+				}
+			case "/health":
+				// Legacy/mock worker omits active_requests while reporting only Kokoro.
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":            true,
+					"engine":        EngineSherpaONNX,
+					"active_model":  ModelIDKokoroV11,
+					"loaded_models": []string{ModelIDKokoroV11},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		defer close(serverDone)
+
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+			PinnedBytes:          0,
+		})
+		t.Cleanup(arb.Close)
+
+		workerDone := make(chan struct{})
+		prov, err := NewAudioProvider(AudioProviderConfig{
+			StateDirectory: t.TempDir(),
+			HostGOOS:       "darwin",
+			HostGOARCH:     "arm64",
+			Arbiter:        arb,
+			HTTPClient:     srv.Client(),
+			WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+				return &managedAudioWorker{
+					engine:       engine,
+					baseURL:      srv.URL,
+					bearerToken:  "tok-r7-p1-1-nofence",
+					useGPU:       useGPU,
+					loadedModels: map[string]bool{},
+					done:         workerDone,
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAudioProvider: %v", err)
+		}
+		t.Cleanup(func() {
+			close(workerDone)
+			_ = prov.Close(context.Background())
+		})
+
+		if _, err := prov.Synthesize(context.Background(), localmodels.TtsSynthesizeRequest{
+			ModelID: ModelIDKokoroV11,
+			Input:   "hello",
+		}); err != nil {
+			t.Fatalf("Kokoro Synthesize: %v", err)
+		}
+
+		asrCtx, asrCancel := context.WithCancel(context.Background())
+		asrErrCh := make(chan error, 1)
+		go func() {
+			_, tErr := prov.Transcribe(asrCtx, localmodels.SpeechTranscribeRequest{
+				ModelID:        ModelIDFunASRNano,
+				AudioWavBase64: wavB64,
+			})
+			asrErrCh <- tErr
+		}()
+		<-asrEntered
+		asrCancel()
+		if tErr := <-asrErrCh; tErr == nil {
+			t.Fatal("expected cancelled FunASR Transcribe error")
+		}
+
+		// Without active_requests fence, ambiguous cancelled dispatch MUST fail closed.
+		if got := arb.Status().AudioResidentBytes; got != combinedBytes {
+			t.Fatalf("AudioResidentBytes without active_requests fence = %d, want %d", got, combinedBytes)
+		}
+		if prov.reconcileEngineHealth(context.Background(), EngineSherpaONNX) {
+			t.Fatal("expected un-fenced /health reconciliation to fail closed on cancelled Sherpa dispatch")
+		}
+		if got := arb.Status().AudioResidentBytes; got != combinedBytes {
+			t.Fatalf("AudioResidentBytes after un-fenced reconcile = %d, want %d", got, combinedBytes)
+		}
+		if adm, admErr := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+			ModelID:               "llm-14gib",
+			EstimatedBytes:        llm14GiB,
+			DisallowResidentEvict: true,
+		}); !errors.Is(admErr, ErrMemoryArbiterInsufficientHeadroom) {
+			if adm != nil {
+				adm.Release()
+			}
+			t.Fatalf("AdmitLLM(14 GiB) without active_requests fence err = %v, want ErrMemoryArbiterInsufficientHeadroom", admErr)
+		}
+	})
+}
+
+func TestR7_P1_2_MLXCancelMidLoadFencedByActiveRequests(t *testing.T) {
+	t.Parallel()
+
+	const (
+		mlxTTSBytes uint64 = 2_800_000_000
+		mlxASRBytes uint64 = 3_400_000_000
+		llm12Pt5GiB uint64 = (12 * giB) + (512 << 20) // 13,421,772,800
+	)
+
+	asrEntry, ok := lookupAudioCatalog(ModelIDQwen3ASR8Bit)
+	if !ok {
+		t.Fatalf("lookupAudioCatalog(%s) not found", ModelIDQwen3ASR8Bit)
+	}
+
+	t.Run("PausedMidExplicitV1LoadActiveRequests1FencesAndBlocks12Point5GiBOvercommit", func(t *testing.T) {
+		t.Parallel()
+
+		var stateMu sync.Mutex
+		loadedModel := ""
+		activeReqs := 0
+		loadEntered := make(chan struct{})
+		var enteredOnce sync.Once
+		releaseLoad := make(chan struct{})
+		loadDone := make(chan struct{})
+		var healthSawActive atomic.Int32
+		var unloadCalls atomic.Int32
+		serverDone := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/tts/synthesize":
+				stateMu.Lock()
+				activeReqs++
+				loadedModel = ModelIDQwen3TTSCustomVoice
+				activeReqs--
+				stateMu.Unlock()
+				w.Header().Set("Content-Type", "audio/wav")
+				w.Header().Set("X-Audio-Sample-Rate", "24000")
+				w.Header().Set("X-Audio-Duration-Ms", "100")
+				w.Header().Set("X-Effective-Device", "metal")
+				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+			case "/v1/load":
+				stateMu.Lock()
+				activeReqs++
+				stateMu.Unlock()
+				defer func() {
+					stateMu.Lock()
+					activeReqs--
+					stateMu.Unlock()
+					close(loadDone)
+				}()
+				_, _ = io.Copy(io.Discard, r.Body)
+				// Pause mid-/v1/load while old TTS is still listed in /health.
+				enteredOnce.Do(func() { close(loadEntered) })
+				select {
+				case <-releaseLoad:
+				case <-serverDone:
+					return
+				}
+				// Replace TTS with ASR strictly BEFORE active_requests drops to 0.
+				stateMu.Lock()
+				loadedModel = ModelIDQwen3ASR8Bit
+				stateMu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true,"model":"lx-qwen3-asr-1.7b-8bit","effective_device":"metal"}`))
+			case "/health":
+				stateMu.Lock()
+				curActive := activeReqs
+				curModel := loadedModel
+				stateMu.Unlock()
+				if curActive > 0 {
+					healthSawActive.Add(1)
+				}
+				loaded := []string{}
+				if curModel != "" {
+					loaded = []string{curModel}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":              true,
+					"engine":          EngineMLXAudio,
+					"active_model":    curModel,
+					"loaded_models":   loaded,
+					"active_requests": curActive,
+				})
+			case "/v1/unload":
+				unloadCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		defer close(serverDone)
+
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+			PinnedBytes:          0,
+			UnloadTimeout:        150 * time.Millisecond,
+		})
+		t.Cleanup(arb.Close)
+
+		workerDone := make(chan struct{})
+		prov, err := NewAudioProvider(AudioProviderConfig{
+			StateDirectory: t.TempDir(),
+			HostGOOS:       "darwin",
+			HostGOARCH:     "arm64",
+			Arbiter:        arb,
+			HTTPClient:     srv.Client(),
+			WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+				return &managedAudioWorker{
+					engine:       engine,
+					baseURL:      srv.URL,
+					bearerToken:  "tok-r7-p1-2",
+					useGPU:       useGPU,
+					loadedModels: map[string]bool{},
+					done:         workerDone,
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAudioProvider: %v", err)
+		}
+		var releaseOnce sync.Once
+		releaseASRLoad := func() {
+			releaseOnce.Do(func() { close(releaseLoad) })
+		}
+		t.Cleanup(func() {
+			releaseASRLoad()
+			select {
+			case <-workerDone:
+			default:
+				close(workerDone)
+			}
+			_ = prov.Close(context.Background())
+		})
+
+		// 1. Warm MLX TTS (2.8 GB).
+		if _, err := prov.Synthesize(context.Background(), localmodels.TtsSynthesizeRequest{
+			ModelID: ModelIDQwen3TTSCustomVoice,
+			Input:   "hello",
+		}); err != nil {
+			t.Fatalf("MLX TTS Synthesize: %v", err)
+		}
+		if got := arb.Status().AudioResidentBytes; got != mlxTTSBytes {
+			t.Fatalf("AudioResidentBytes after MLX TTS = %d, want %d", got, mlxTTSBytes)
+		}
+
+		// 2. Cancel explicit /v1/load for ASR (3.4 GB) while paused mid-load.
+		loadCtx, loadCancel := context.WithCancel(context.Background())
+		loadErrCh := make(chan error, 1)
+		go func() {
+			loadErrCh <- prov.loadModelForAction(loadCtx, asrEntry)
+		}()
+		select {
+		case <-loadEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for MLX /v1/load to enter handler")
+		}
+		loadCancel()
+		select {
+		case lErr := <-loadErrCh:
+			if lErr == nil {
+				t.Fatal("expected cancelled MLX /v1/load error")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for cancelled MLX /v1/load to return")
+		}
+		if healthSawActive.Load() < 1 {
+			t.Fatalf("expected /health probe to observe active_requests=1 during MLX load, got %d", healthSawActive.Load())
+		}
+
+		// 3. Go MUST keep 3,400,000,000 charged and block 12.5 GiB overcommit.
+		if got := arb.Status().AudioResidentBytes; got != mlxASRBytes {
+			t.Fatalf("AudioResidentBytes mid-MLX-load = %d, want %d", got, mlxASRBytes)
+		}
+		if adm, admErr := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+			ModelID:               "llm-12.5gib",
+			EstimatedBytes:        llm12Pt5GiB,
+			DisallowResidentEvict: true,
+		}); !errors.Is(admErr, ErrMemoryArbiterInsufficientHeadroom) {
+			if adm != nil {
+				adm.Release()
+			}
+			t.Fatalf("AdmitLLM(12.5 GiB) mid-MLX-load err = %v, want ErrMemoryArbiterInsufficientHeadroom", admErr)
+		}
+
+		// 4. Worker finishes replacing TTS with ASR before active_requests drops to 0.
+		releaseASRLoad()
+		select {
+		case <-loadDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for MLX /v1/load handler to finish")
+		}
+		if got := arb.Status().AudioResidentBytes; got != mlxASRBytes {
+			t.Fatalf("AudioResidentBytes after MLX replaced TTS with ASR = %d, want %d", got, mlxASRBytes)
+		}
+
+		// 5. With eviction enabled, 12.5 GiB MUST evict MLX and refuse while unreaped.
+		if grant, admErr := arb.AdmitModelLoad(context.Background(), localmodels.MemoryAdmissionRequest{
+			ModelID:        "llm-12.5gib",
+			EstimatedBytes: llm12Pt5GiB,
+		}); !errors.Is(admErr, ErrMemoryArbiterInsufficientHeadroom) {
+			if grant != nil {
+				grant.Release()
+			}
+			t.Fatalf("AdmitModelLoad(12.5 GiB) while MLX unreaped err = %v, want ErrMemoryArbiterInsufficientHeadroom", admErr)
+		}
+		if unloadCalls.Load() < 1 {
+			t.Fatalf("expected AdmitModelLoad(12.5 GiB) to evict MLX, got %d /v1/unload calls", unloadCalls.Load())
+		}
+
+		// 6. After MLX worker reap, 12.5 GiB succeeds cleanly.
+		close(workerDone)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if arb.Status().AudioResidentBytes == 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		grant, err := arb.AdmitModelLoad(context.Background(), localmodels.MemoryAdmissionRequest{
+			ModelID:        "llm-12.5gib",
+			EstimatedBytes: llm12Pt5GiB,
+		})
+		if err != nil {
+			t.Fatalf("AdmitModelLoad(12.5 GiB) after MLX reap failed: %v", err)
+		}
+		grant.Release()
+	})
+
+	t.Run("MissingActiveRequestsOnCancelledMLXLoadFailsClosed", func(t *testing.T) {
+		t.Parallel()
+
+		loadEntered := make(chan struct{})
+		var enteredOnce sync.Once
+		serverDone := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/tts/synthesize":
+				w.Header().Set("Content-Type", "audio/wav")
+				w.Header().Set("X-Audio-Sample-Rate", "24000")
+				w.Header().Set("X-Audio-Duration-Ms", "100")
+				w.Header().Set("X-Effective-Device", "metal")
+				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+			case "/v1/load":
+				_, _ = io.Copy(io.Discard, r.Body)
+				enteredOnce.Do(func() { close(loadEntered) })
+				select {
+				case <-r.Context().Done():
+				case <-serverDone:
+				}
+			case "/health":
+				// Legacy mock omits active_requests while returning old TTS.
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":            true,
+					"engine":        EngineMLXAudio,
+					"active_model":  ModelIDQwen3TTSCustomVoice,
+					"loaded_models": []string{ModelIDQwen3TTSCustomVoice},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		defer close(serverDone)
+
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+			PinnedBytes:          0,
+		})
+		t.Cleanup(arb.Close)
+
+		workerDone := make(chan struct{})
+		prov, err := NewAudioProvider(AudioProviderConfig{
+			StateDirectory: t.TempDir(),
+			HostGOOS:       "darwin",
+			HostGOARCH:     "arm64",
+			Arbiter:        arb,
+			HTTPClient:     srv.Client(),
+			WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+				return &managedAudioWorker{
+					engine:       engine,
+					baseURL:      srv.URL,
+					bearerToken:  "tok-r7-p1-2-nofence",
+					useGPU:       useGPU,
+					loadedModels: map[string]bool{},
+					done:         workerDone,
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAudioProvider: %v", err)
+		}
+		t.Cleanup(func() {
+			close(workerDone)
+			_ = prov.Close(context.Background())
+		})
+
+		if _, err := prov.Synthesize(context.Background(), localmodels.TtsSynthesizeRequest{
+			ModelID: ModelIDQwen3TTSCustomVoice,
+			Input:   "hello",
+		}); err != nil {
+			t.Fatalf("MLX TTS Synthesize: %v", err)
+		}
+
+		loadCtx, loadCancel := context.WithCancel(context.Background())
+		loadErrCh := make(chan error, 1)
+		go func() {
+			loadErrCh <- prov.loadModelForAction(loadCtx, asrEntry)
+		}()
+		<-loadEntered
+		loadCancel()
+		if lErr := <-loadErrCh; lErr == nil {
+			t.Fatal("expected cancelled MLX /v1/load error")
+		}
+
+		if got := arb.Status().AudioResidentBytes; got != mlxASRBytes {
+			t.Fatalf("AudioResidentBytes without active_requests fence = %d, want %d", got, mlxASRBytes)
+		}
+		if prov.reconcileEngineHealth(context.Background(), EngineMLXAudio) {
+			t.Fatal("expected un-fenced MLX /health reconciliation to fail closed on cancelled load")
+		}
+		if adm, admErr := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+			ModelID:               "llm-12.5gib",
+			EstimatedBytes:        llm12Pt5GiB,
+			DisallowResidentEvict: true,
+		}); !errors.Is(admErr, ErrMemoryArbiterInsufficientHeadroom) {
+			if adm != nil {
+				adm.Release()
+			}
+			t.Fatalf("AdmitLLM(12.5 GiB) without active_requests fence err = %v, want ErrMemoryArbiterInsufficientHeadroom", admErr)
+		}
+	})
+}
+
+func setupR7StubONNXEnv(t *testing.T) (stateDir, baseDir, toolsDir, modDir, controlDir string) {
+	t.Helper()
+	stateDir, baseDir, toolsDir, modDir = setupStubONNXEnv(t, true, true, true)
+	controlDir = filepath.Join(filepath.Dir(stateDir), "r7-onnx-ctrl")
+	if err := os.MkdirAll(controlDir, 0o700); err != nil {
+		t.Fatalf("mkdir controlDir: %v", err)
+	}
+
+	stubServer := fmt.Sprintf(`
+import argparse, hmac, json, os, signal, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--host", default="127.0.0.1")
+parser.add_argument("--port", type=int, default=0)
+parser.add_argument("--models-root", required=True)
+parser.add_argument("--state-dir", default="")
+parser.add_argument("--hardware-accel-mode", default="auto")
+args = parser.parse_args()
+
+TOKEN = os.environ.get("LINGER_ONNX_AUTH_TOKEN", "")
+PROVIDER = "CoreMLExecutionProvider" if args.hardware_accel_mode == "gpu" else "CPUExecutionProvider"
+CTRL_DIR = %q
+STATE_LOCK = threading.Lock()
+ACTIVE_LOCK = threading.Lock()
+ACTIVE_REQS = 0
+LOADED = set()
+
+def ctrl_path(name):
+    return os.path.join(CTRL_DIR, name)
+
+def ctrl_exists(name):
+    return os.path.exists(ctrl_path(name))
+
+def touch_ctrl(name):
+    with open(ctrl_path(name), "w", encoding="utf-8") as fh:
+        fh.write("1\n")
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        return
+    def _send(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+    def _auth(self):
+        got = self.headers.get("Authorization", "")
+        if not got.startswith("Bearer ") or not hmac.compare_digest(got[7:], TOKEN):
+            self._send(401, {"error": {"code": "UNAUTHENTICATED", "message": "bad token"}})
+            return False
+        return True
+    def do_GET(self):
+        if not self._auth():
+            return
+        if self.path == "/health":
+            if ctrl_exists("health_fail"):
+                self._send(500, {"error": {"code": "HEALTH_FAILED", "message": "health unavailable"}})
+                return
+            with ACTIVE_LOCK:
+                active_before = ACTIVE_REQS
+            with STATE_LOCK:
+                loaded = sorted(LOADED)
+            with ACTIVE_LOCK:
+                active_after = ACTIVE_REQS
+            active_val = max(active_before, active_after)
+            if ctrl_exists("health_force_active_1"):
+                active_val = max(active_val, 1)
+            payload = {
+                "ok": True,
+                "status": "ok",
+                "provider": PROVIDER,
+                "loaded_models": loaded,
+            }
+            if not ctrl_exists("health_omit_active"):
+                payload["active_requests"] = active_val
+            if active_val > 0:
+                touch_ctrl("health_saw_active")
+            self._send(200, payload)
+            return
+        self._send(404, {"error": {"code": "NOT_FOUND", "message": "not found"}})
+    def do_POST(self):
+        global ACTIVE_REQS
+        if not self._auth():
+            return
+        with ACTIVE_LOCK:
+            ACTIVE_REQS += 1
+        ended = False
+        def end_once():
+            nonlocal ended
+            global ACTIVE_REQS
+            if not ended:
+                ended = True
+                with ACTIVE_LOCK:
+                    ACTIVE_REQS = max(0, ACTIVE_REQS - 1)
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            if self.path == "/v1/rerank":
+                doc = json.loads(raw.decode("utf-8"))
+                docs = doc.get("documents", [])
+                with STATE_LOCK:
+                    LOADED.add("qwen3-reranker-0.6b-onnx")
+                end_once()
+                self._send(200, {
+                    "model": "qwen3-reranker-0.6b-onnx",
+                    "provider": PROVIDER,
+                    "results": [{"index": i, "relevance_score": round(1.0 - i * 0.2, 4)} for i in range(len(docs))],
+                })
+                return
+            if self.path == "/v1/embeddings":
+                doc = json.loads(raw.decode("utf-8"))
+                inp = doc.get("input", [])
+                if isinstance(inp, str):
+                    inp = [inp]
+                if not inp:
+                    end_once()
+                    self._send(400, {"error": {"code": "INVALID_INPUT", "message": "input must not be empty"}})
+                    return
+                if ctrl_exists("pause_embed_before_load"):
+                    touch_ctrl("embed_paused")
+                    deadline = time.monotonic() + 10.0
+                    while not ctrl_exists("release_embed") and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    if not ctrl_exists("abort_embed_without_load"):
+                        with STATE_LOCK:
+                            LOADED.add("qwen3-embedding-0.6b-onnx")
+                    end_once()
+                    touch_ctrl("embed_done")
+                    if ctrl_exists("abort_embed_without_load"):
+                        self._send(400, {"error": {"code": "INVALID_INPUT", "message": "failed before load"}})
+                        return
+                    vec = [1.0] + [0.0] * 1023
+                    self._send(200, {
+                        "object": "list",
+                        "model": "qwen3-embedding-0.6b-onnx",
+                        "provider": PROVIDER,
+                        "data": [{"object": "embedding", "index": i, "embedding": vec} for i in range(len(inp))],
+                    })
+                    return
+                with STATE_LOCK:
+                    LOADED.add("qwen3-embedding-0.6b-onnx")
+                vec = [1.0] + [0.0] * 1023
+                end_once()
+                self._send(200, {
+                    "object": "list",
+                    "model": "qwen3-embedding-0.6b-onnx",
+                    "provider": PROVIDER,
+                    "data": [{"object": "embedding", "index": i, "embedding": vec} for i in range(len(inp))],
+                })
+                return
+            end_once()
+            self._send(404, {"error": {"code": "NOT_FOUND", "message": "not found"}})
+        finally:
+            end_once()
+
+srv = ThreadingHTTPServer((args.host, args.port), Handler)
+srv.daemon_threads = True
+def stop(*_a):
+    threading.Thread(target=srv.shutdown, daemon=True).start()
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+sys.stdout.write(json.dumps({"event": "ready", "host": args.host, "port": srv.server_address[1], "provider": PROVIDER}) + "\n")
+sys.stdout.flush()
+try:
+    srv.serve_forever(poll_interval=0.05)
+finally:
+    srv.server_close()
+`, controlDir)
+
+	serverPath := filepath.Join(modDir, "localmodels_multimodal", "workers", "onnx_server.py")
+	if err := os.WriteFile(serverPath, []byte(stubServer), 0o600); err != nil {
+		t.Fatalf("write r7 stub onnx_server.py: %v", err)
+	}
+	return stateDir, baseDir, toolsDir, modDir, controlDir
+}
+
+func TestR7_P1_3_ONNXCancelAfterDisconnectCheckFencedByActiveRequests(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rerankerBytes  uint64 = 645_864_371
+		embeddingBytes uint64 = 750_000_000
+		combinedBytes  uint64 = rerankerBytes + embeddingBytes // 1,395,864,371
+		llm14Pt5GiB    uint64 = (14 * giB) + (512 << 20)       // 15,569,256,448
+	)
+
+	postProxyCtx := func(ctx context.Context, proxyURL, proxyToken, path, body string) (int, string, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxyURL+path, strings.NewReader(body))
+		if err != nil {
+			return 0, "", err
+		}
+		req.Header.Set("Authorization", "Bearer "+proxyToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0, "", err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, rErr := io.ReadAll(resp.Body)
+		if rErr != nil {
+			return resp.StatusCode, "", rErr
+		}
+		return resp.StatusCode, string(raw), nil
+	}
+
+	waitFile := func(t *testing.T, path string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(path); err == nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for marker file %s", path)
+	}
+
+	t.Run("PausedAfterDisconnectCheckActiveRequests1FencesAndBlocks14Point5GiBOvercommit", func(t *testing.T) {
+		t.Parallel()
+
+		stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR7StubONNXEnv(t)
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+			PinnedBytes:          0,
+			UnloadTimeout:        5 * time.Second,
+		})
+		t.Cleanup(arb.Close)
+
+		adapter, err := NewONNXAdapter(ONNXConfig{
+			StateDirectory:  stateDir,
+			BaseDirectory:   baseDir,
+			ToolsDirectory:  toolsDir,
+			PythonPath:      "python3",
+			ModuleDirectory: modDir,
+			Arbiter:         arb,
+			IdleTTL:         5 * time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("NewONNXAdapter: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.WriteFile(filepath.Join(ctrlDir, "release_embed"), []byte("1"), 0o600)
+			_ = adapter.Close(context.Background())
+		})
+
+		proxyURL, proxyTok, err := adapter.StartRetrievalProxy()
+		if err != nil {
+			t.Fatalf("StartRetrievalProxy: %v", err)
+		}
+
+		// 1. Warm reranker (645,864,371 bytes).
+		code, body, err := postProxyCtx(context.Background(), proxyURL, proxyTok, "/v1/rerank", `{"query":"q","documents":["doc1"]}`)
+		if err != nil || code != http.StatusOK {
+			t.Fatalf("POST /v1/rerank = (%d, %s, %v), want 200", code, body, err)
+		}
+		if got := arb.Status().ONNXResidentBytes; got != rerankerBytes {
+			t.Fatalf("ONNXResidentBytes after rerank = %d, want %d", got, rerankerBytes)
+		}
+
+		// 2. Pause embeddings AFTER disconnect check and BEFORE adding embedding to LOADED.
+		if err := os.WriteFile(filepath.Join(ctrlDir, "pause_embed_before_load"), []byte("1"), 0o600); err != nil {
+			t.Fatalf("write pause_embed_before_load: %v", err)
+		}
+		embCtx, embCancel := context.WithCancel(context.Background())
+		embDone := make(chan error, 1)
+		go func() {
+			_, _, pErr := postProxyCtx(embCtx, proxyURL, proxyTok, "/v1/embeddings", `{"input":["hello"]}`)
+			embDone <- pErr
+		}()
+		waitFile(t, filepath.Join(ctrlDir, "embed_paused"))
+		embCancel()
+		select {
+		case pErr := <-embDone:
+			if pErr == nil {
+				t.Fatal("expected cancelled embeddings request to return error")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for cancelled embeddings request")
+		}
+
+		// Wait briefly for server-side proxy handler defer finishCall(/health) to observe active_requests=1.
+		waitFile(t, filepath.Join(ctrlDir, "health_saw_active"))
+
+		// 3. Go MUST retain 1,395,864,371 bytes and refuse 14.5 GiB when eviction disallowed.
+		if got := arb.Status().ONNXResidentBytes; got != combinedBytes {
+			t.Fatalf("ONNXResidentBytes mid-load with active_requests=1 = %d, want %d", got, combinedBytes)
+		}
+		if adm, admErr := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+			ModelID:               "llm-14.5gib",
+			EstimatedBytes:        llm14Pt5GiB,
+			DisallowResidentEvict: true,
+		}); !errors.Is(admErr, ErrMemoryArbiterInsufficientHeadroom) {
+			if adm != nil {
+				adm.Release()
+			}
+			t.Fatalf("AdmitLLM(14.5 GiB, DisallowResidentEvict) mid-load err = %v, want ErrMemoryArbiterInsufficientHeadroom", admErr)
+		}
+
+		// 4. Release Python worker to finish loading embeddings before active_requests drops to 0.
+		if err := os.WriteFile(filepath.Join(ctrlDir, "release_embed"), []byte("1"), 0o600); err != nil {
+			t.Fatalf("write release_embed: %v", err)
+		}
+		waitFile(t, filepath.Join(ctrlDir, "embed_done"))
+		if got := arb.Status().ONNXResidentBytes; got != combinedBytes {
+			t.Fatalf("ONNXResidentBytes after Python finished loading embeddings = %d, want %d", got, combinedBytes)
+		}
+
+		// 5. With eviction enabled, 14.5 GiB MUST evict ONNX before granting admission.
+		grant, err := arb.AdmitModelLoad(context.Background(), localmodels.MemoryAdmissionRequest{
+			ModelID:        "llm-14.5gib",
+			EstimatedBytes: llm14Pt5GiB,
+		})
+		if err != nil {
+			t.Fatalf("AdmitModelLoad(14.5 GiB) with eviction enabled failed: %v", err)
+		}
+		defer grant.Release()
+		if got := arb.Status().ONNXResidentBytes; got != 0 {
+			t.Fatalf("ONNXResidentBytes after 14.5 GiB eviction = %d, want 0", got)
+		}
+		if adapter.Running() {
+			t.Fatal("expected ONNX worker evicted before 14.5 GiB grant")
+		}
+	})
+
+	t.Run("MissingActiveRequestsOnCancelledEmbeddingsFailsClosed", func(t *testing.T) {
+		t.Parallel()
+
+		stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR7StubONNXEnv(t)
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+			PinnedBytes:          0,
+		})
+		t.Cleanup(arb.Close)
+
+		adapter, err := NewONNXAdapter(ONNXConfig{
+			StateDirectory:  stateDir,
+			BaseDirectory:   baseDir,
+			ToolsDirectory:  toolsDir,
+			PythonPath:      "python3",
+			ModuleDirectory: modDir,
+			Arbiter:         arb,
+			IdleTTL:         5 * time.Minute,
+		})
+		if err != nil {
+			t.Fatalf("NewONNXAdapter: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.WriteFile(filepath.Join(ctrlDir, "release_embed"), []byte("1"), 0o600)
+			_ = adapter.Close(context.Background())
+		})
+
+		proxyURL, proxyTok, err := adapter.StartRetrievalProxy()
+		if err != nil {
+			t.Fatalf("StartRetrievalProxy: %v", err)
+		}
+
+		code, body, err := postProxyCtx(context.Background(), proxyURL, proxyTok, "/v1/rerank", `{"query":"q","documents":["doc1"]}`)
+		if err != nil || code != http.StatusOK {
+			t.Fatalf("POST /v1/rerank = (%d, %s, %v), want 200", code, body, err)
+		}
+
+		// Legacy worker omits active_requests while returning only reranker on /health.
+		if err := os.WriteFile(filepath.Join(ctrlDir, "health_omit_active"), []byte("1"), 0o600); err != nil {
+			t.Fatalf("write health_omit_active: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ctrlDir, "pause_embed_before_load"), []byte("1"), 0o600); err != nil {
+			t.Fatalf("write pause_embed_before_load: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ctrlDir, "abort_embed_without_load"), []byte("1"), 0o600); err != nil {
+			t.Fatalf("write abort_embed_without_load: %v", err)
+		}
+		embCtx, embCancel := context.WithCancel(context.Background())
+		embDone := make(chan error, 1)
+		go func() {
+			_, _, pErr := postProxyCtx(embCtx, proxyURL, proxyTok, "/v1/embeddings", `{"input":["hello"]}`)
+			embDone <- pErr
+		}()
+		waitFile(t, filepath.Join(ctrlDir, "embed_paused"))
+		embCancel()
+		<-embDone
+		_ = os.WriteFile(filepath.Join(ctrlDir, "release_embed"), []byte("1"), 0o600)
+		waitFile(t, filepath.Join(ctrlDir, "embed_done"))
+
+		// Wait until proxy handler finishes its releaseCallWithReconcile.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			adapter.mu.Lock()
+			inFlight := adapter.inFlight
+			adapter.mu.Unlock()
+			if inFlight == 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		if got := arb.Status().ONNXResidentBytes; got != combinedBytes {
+			t.Fatalf("ONNXResidentBytes without active_requests fence = %d, want %d", got, combinedBytes)
+		}
+		if adapter.reconcileWorkerHealth(context.Background()) {
+			t.Fatal("expected un-fenced ONNX /health reconciliation to fail closed on cancelled dispatch")
+		}
+		if adm, admErr := arb.AdmitLLM(context.Background(), LLMAdmissionRequest{
+			ModelID:               "llm-14.5gib",
+			EstimatedBytes:        llm14Pt5GiB,
+			DisallowResidentEvict: true,
+		}); !errors.Is(admErr, ErrMemoryArbiterInsufficientHeadroom) {
+			if adm != nil {
+				adm.Release()
+			}
+			t.Fatalf("AdmitLLM(14.5 GiB) without active_requests fence err = %v, want ErrMemoryArbiterInsufficientHeadroom", admErr)
+		}
+	})
+}
+
+func TestR7_P2_ProductionHealthRetryPreventsUnnecessaryTTSAndRerankerEviction(t *testing.T) {
+	t.Parallel()
+
+	const (
+		mlxTTSBytes    uint64 = 2_800_000_000
+		mlxASRBytes    uint64 = 3_400_000_000
+		llm12Pt5GiB    uint64 = (12 * giB) + (512 << 20)
+		rerankerBytes  uint64 = 645_864_371
+		embeddingBytes uint64 = 750_000_000
+		combinedONNX   uint64 = rerankerBytes + embeddingBytes
+		llm14Pt5GiB    uint64 = (14 * giB) + (512 << 20)
+	)
+
+	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+
+	t.Run("MLXPreEvictionRefreshAndBackgroundRetryPreserveWarmTTSWithoutTestHelpers", func(t *testing.T) {
+		t.Parallel()
+
+		for _, mode := range []string{"immediate_pre_eviction_refresh", "background_retry_loop"} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+
+				var healthRecovered atomic.Bool
+				var healthCalls atomic.Int32
+				var unloadCalls atomic.Int32
+				asrEntered := make(chan struct{})
+				var enteredOnce sync.Once
+				serverDone := make(chan struct{})
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/v1/tts/synthesize":
+						w.Header().Set("Content-Type", "audio/wav")
+						w.Header().Set("X-Audio-Sample-Rate", "24000")
+						w.Header().Set("X-Audio-Duration-Ms", "100")
+						w.Header().Set("X-Effective-Device", "metal")
+						_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+					case "/v1/asr/transcribe":
+						_, _ = io.Copy(io.Discard, r.Body)
+						enteredOnce.Do(func() { close(asrEntered) })
+						// Cancelled before loading ASR; worker retains only warm TTS.
+						select {
+						case <-r.Context().Done():
+						case <-serverDone:
+						}
+					case "/health":
+						healthCalls.Add(1)
+						activeVal := 1
+						if healthRecovered.Load() {
+							activeVal = 0
+						}
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"ok":              true,
+							"engine":          EngineMLXAudio,
+							"active_model":    ModelIDQwen3TTSCustomVoice,
+							"loaded_models":   []string{ModelIDQwen3TTSCustomVoice},
+							"active_requests": activeVal,
+						})
+					case "/v1/unload":
+						unloadCalls.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"ok":true}`))
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer srv.Close()
+				defer close(serverDone)
+
+				arb := NewMemoryArbiter(ArbiterConfig{
+					HostTotalMemoryBytes: 24 * giB,
+					SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+					PinnedBytes:          0,
+					UnloadTimeout:        2 * time.Second,
+				})
+				t.Cleanup(arb.Close)
+
+				workerDone := make(chan struct{})
+				prov, err := NewAudioProvider(AudioProviderConfig{
+					StateDirectory: t.TempDir(),
+					HostGOOS:       "darwin",
+					HostGOARCH:     "arm64",
+					Arbiter:        arb,
+					HTTPClient:     srv.Client(),
+					WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+						return &managedAudioWorker{
+							engine:       engine,
+							baseURL:      srv.URL,
+							bearerToken:  "tok-r7-p2-mlx-" + mode,
+							useGPU:       useGPU,
+							loadedModels: map[string]bool{},
+							done:         workerDone,
+						}, nil
+					},
+				})
+				if err != nil {
+					t.Fatalf("NewAudioProvider: %v", err)
+				}
+				t.Cleanup(func() {
+					close(workerDone)
+					_ = prov.Close(context.Background())
+				})
+
+				// 1. Warm MLX TTS (2.8 GB).
+				if _, err := prov.Synthesize(context.Background(), localmodels.TtsSynthesizeRequest{
+					ModelID: ModelIDQwen3TTSCustomVoice,
+					Input:   "hello",
+				}); err != nil {
+					t.Fatalf("MLX TTS Synthesize: %v", err)
+				}
+
+				// 2. Cancel MLX ASR while initial /health reports active_requests=1 (inconclusive).
+				asrCtx, asrCancel := context.WithCancel(context.Background())
+				asrErrCh := make(chan error, 1)
+				go func() {
+					_, tErr := prov.Transcribe(asrCtx, localmodels.SpeechTranscribeRequest{
+						ModelID:        ModelIDQwen3ASR8Bit,
+						AudioWavBase64: wavB64,
+					})
+					asrErrCh <- tErr
+				}()
+				<-asrEntered
+				asrCancel()
+				if tErr := <-asrErrCh; tErr == nil {
+					t.Fatal("expected cancelled MLX ASR error")
+				}
+				if got := arb.Status().AudioResidentBytes; got != mlxASRBytes {
+					t.Fatalf("AudioResidentBytes while initial /health inconclusive = %d, want %d", got, mlxASRBytes)
+				}
+
+				// 3. Worker settles with active_requests=0 and only TTS loaded.
+				// ZERO test-only recovery helpers are called below.
+				healthRecovered.Store(true)
+
+				if mode == "background_retry_loop" {
+					deadline := time.Now().Add(5 * time.Second)
+					for time.Now().Before(deadline) {
+						if arb.Status().AudioResidentBytes == mlxTTSBytes {
+							break
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+					if got := arb.Status().AudioResidentBytes; got != mlxTTSBytes {
+						t.Fatalf("production background retry did not narrow MLX bytes: got %d, want %d (healthCalls=%d)",
+							got, mlxTTSBytes, healthCalls.Load())
+					}
+				}
+
+				// 4. Subsequent 12.5 GiB LLM admission MUST succeed WITHOUT evicting warm TTS.
+				grant, err := arb.AdmitModelLoad(context.Background(), localmodels.MemoryAdmissionRequest{
+					ModelID:        "llm-12.5gib",
+					EstimatedBytes: llm12Pt5GiB,
+				})
+				if err != nil {
+					t.Fatalf("AdmitModelLoad(12.5 GiB) failed: %v", err)
+				}
+				defer grant.Release()
+
+				if got := unloadCalls.Load(); got != 0 {
+					t.Fatalf("warm MLX TTS was unnecessarily evicted (%d /v1/unload calls)", got)
+				}
+				if got := arb.Status().AudioResidentBytes; got != mlxTTSBytes {
+					t.Fatalf("AudioResidentBytes after 12.5 GiB admission = %d, want %d", got, mlxTTSBytes)
+				}
+			})
+		}
+	})
+
+	t.Run("ONNXPreEvictionRefreshAndBackgroundRetryPreserveWarmRerankerWithoutTestHelpers", func(t *testing.T) {
+		t.Parallel()
+
+		postProxyCtx := func(ctx context.Context, proxyURL, proxyToken, path, body string) (int, string, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxyURL+path, strings.NewReader(body))
+			if err != nil {
+				return 0, "", err
+			}
+			req.Header.Set("Authorization", "Bearer "+proxyToken)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return 0, "", err
+			}
+			defer func() { _ = resp.Body.Close() }()
+			raw, rErr := io.ReadAll(resp.Body)
+			if rErr != nil {
+				return resp.StatusCode, "", rErr
+			}
+			return resp.StatusCode, string(raw), nil
+		}
+
+		for _, mode := range []string{"immediate_pre_eviction_refresh", "background_retry_loop"} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+
+				stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR7StubONNXEnv(t)
+				arb := NewMemoryArbiter(ArbiterConfig{
+					HostTotalMemoryBytes: 24 * giB,
+					SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+					PinnedBytes:          0,
+					UnloadTimeout:        5 * time.Second,
+				})
+				t.Cleanup(arb.Close)
+
+				adapter, err := NewONNXAdapter(ONNXConfig{
+					StateDirectory:  stateDir,
+					BaseDirectory:   baseDir,
+					ToolsDirectory:  toolsDir,
+					PythonPath:      "python3",
+					ModuleDirectory: modDir,
+					Arbiter:         arb,
+					IdleTTL:         5 * time.Minute,
+				})
+				if err != nil {
+					t.Fatalf("NewONNXAdapter: %v", err)
+				}
+				t.Cleanup(func() { _ = adapter.Close(context.Background()) })
+
+				proxyURL, proxyTok, err := adapter.StartRetrievalProxy()
+				if err != nil {
+					t.Fatalf("StartRetrievalProxy: %v", err)
+				}
+
+				// 1. Warm ONNX reranker (645,864,371 bytes).
+				code, body, err := postProxyCtx(context.Background(), proxyURL, proxyTok, "/v1/rerank", `{"query":"q","documents":["doc1"]}`)
+				if err != nil || code != http.StatusOK {
+					t.Fatalf("POST /v1/rerank = (%d, %s, %v), want 200", code, body, err)
+				}
+				if got := arb.Status().ONNXResidentBytes; got != rerankerBytes {
+					t.Fatalf("ONNXResidentBytes after rerank = %d, want %d", got, rerankerBytes)
+				}
+
+				// 2. Make initial /health inconclusive (active_requests=1), then send pre-load failing embeddings (400).
+				forceActiveFlag := filepath.Join(ctrlDir, "health_force_active_1")
+				if err := os.WriteFile(forceActiveFlag, []byte("1"), 0o600); err != nil {
+					t.Fatalf("write health_force_active_1: %v", err)
+				}
+				code, _, err = postProxyCtx(context.Background(), proxyURL, proxyTok, "/v1/embeddings", `{"input":[]}`)
+				if err != nil || code != http.StatusBadRequest {
+					t.Fatalf("POST /v1/embeddings(empty) = (%d, %v), want 400", code, err)
+				}
+				if got := arb.Status().ONNXResidentBytes; got != combinedONNX {
+					t.Fatalf("ONNXResidentBytes while initial /health inconclusive = %d, want %d", got, combinedONNX)
+				}
+
+				// 3. Worker settles with active_requests=0 and only reranker loaded.
+				// ZERO test-only recovery helpers are called below.
+				if err := os.Remove(forceActiveFlag); err != nil {
+					t.Fatalf("remove health_force_active_1: %v", err)
+				}
+
+				if mode == "background_retry_loop" {
+					deadline := time.Now().Add(5 * time.Second)
+					for time.Now().Before(deadline) {
+						if arb.Status().ONNXResidentBytes == rerankerBytes {
+							break
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+					if got := arb.Status().ONNXResidentBytes; got != rerankerBytes {
+						t.Fatalf("production background retry did not narrow ONNX bytes: got %d, want %d", got, rerankerBytes)
+					}
+				}
+
+				// 4. Subsequent 14.5 GiB LLM admission MUST succeed WITHOUT evicting warm reranker.
+				grant, err := arb.AdmitModelLoad(context.Background(), localmodels.MemoryAdmissionRequest{
+					ModelID:        "llm-14.5gib",
+					EstimatedBytes: llm14Pt5GiB,
+				})
+				if err != nil {
+					t.Fatalf("AdmitModelLoad(14.5 GiB) failed: %v", err)
+				}
+				defer grant.Release()
+
+				if !adapter.Running() {
+					t.Fatal("warm ONNX reranker worker was unnecessarily evicted")
+				}
+				if got := arb.Status().ONNXResidentBytes; got != rerankerBytes {
+					t.Fatalf("ONNXResidentBytes after 14.5 GiB admission = %d, want %d", got, rerankerBytes)
+				}
+			})
+		}
+	})
+
+	t.Run("ONNXCancelledEmbeddingsProductionRetryPreservesWarmRerankerWithoutTestHelpers", func(t *testing.T) {
+		t.Parallel()
+
+		postProxyCtx := func(ctx context.Context, proxyURL, proxyToken, path, body string) (int, string, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxyURL+path, strings.NewReader(body))
+			if err != nil {
+				return 0, "", err
+			}
+			req.Header.Set("Authorization", "Bearer "+proxyToken)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return 0, "", err
+			}
+			defer func() { _ = resp.Body.Close() }()
+			raw, rErr := io.ReadAll(resp.Body)
+			if rErr != nil {
+				return resp.StatusCode, "", rErr
+			}
+			return resp.StatusCode, string(raw), nil
+		}
+
+		waitFile := func(t *testing.T, path string) {
+			t.Helper()
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(path); err == nil {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for marker file %s", path)
+		}
+
+		for _, mode := range []string{"immediate_pre_eviction_refresh", "background_retry_loop"} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+
+				stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR7StubONNXEnv(t)
+				arb := NewMemoryArbiter(ArbiterConfig{
+					HostTotalMemoryBytes: 24 * giB,
+					SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+					PinnedBytes:          0,
+					UnloadTimeout:        5 * time.Second,
+				})
+				t.Cleanup(arb.Close)
+
+				adapter, err := NewONNXAdapter(ONNXConfig{
+					StateDirectory:  stateDir,
+					BaseDirectory:   baseDir,
+					ToolsDirectory:  toolsDir,
+					PythonPath:      "python3",
+					ModuleDirectory: modDir,
+					Arbiter:         arb,
+					IdleTTL:         5 * time.Minute,
+				})
+				if err != nil {
+					t.Fatalf("NewONNXAdapter: %v", err)
+				}
+				t.Cleanup(func() {
+					_ = os.WriteFile(filepath.Join(ctrlDir, "release_embed"), []byte("1"), 0o600)
+					_ = adapter.Close(context.Background())
+				})
+
+				proxyURL, proxyTok, err := adapter.StartRetrievalProxy()
+				if err != nil {
+					t.Fatalf("StartRetrievalProxy: %v", err)
+				}
+
+				// 1. Warm reranker (645,864,371 bytes).
+				code, body, err := postProxyCtx(context.Background(), proxyURL, proxyTok, "/v1/rerank", `{"query":"q","documents":["doc1"]}`)
+				if err != nil || code != http.StatusOK {
+					t.Fatalf("POST /v1/rerank = (%d, %s, %v), want 200", code, body, err)
+				}
+
+				// 2. Cancelled embeddings pauses before loading and will abort without loading.
+				if err := os.WriteFile(filepath.Join(ctrlDir, "pause_embed_before_load"), []byte("1"), 0o600); err != nil {
+					t.Fatalf("write pause_embed_before_load: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(ctrlDir, "abort_embed_without_load"), []byte("1"), 0o600); err != nil {
+					t.Fatalf("write abort_embed_without_load: %v", err)
+				}
+				embCtx, embCancel := context.WithCancel(context.Background())
+				embDone := make(chan error, 1)
+				go func() {
+					_, _, pErr := postProxyCtx(embCtx, proxyURL, proxyTok, "/v1/embeddings", `{"input":["hello"]}`)
+					embDone <- pErr
+				}()
+				waitFile(t, filepath.Join(ctrlDir, "embed_paused"))
+				embCancel()
+				if pErr := <-embDone; pErr == nil {
+					t.Fatal("expected cancelled embeddings error")
+				}
+				waitFile(t, filepath.Join(ctrlDir, "health_saw_active"))
+				if got := arb.Status().ONNXResidentBytes; got != combinedONNX {
+					t.Fatalf("ONNXResidentBytes while cancelled embed active = %d, want %d", got, combinedONNX)
+				}
+
+				// 3. Release worker to abort cleanly without loading embeddings (active_requests -> 0).
+				if err := os.WriteFile(filepath.Join(ctrlDir, "release_embed"), []byte("1"), 0o600); err != nil {
+					t.Fatalf("write release_embed: %v", err)
+				}
+				waitFile(t, filepath.Join(ctrlDir, "embed_done"))
+
+				if mode == "background_retry_loop" {
+					deadline := time.Now().Add(5 * time.Second)
+					for time.Now().Before(deadline) {
+						if arb.Status().ONNXResidentBytes == rerankerBytes {
+							break
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+					if got := arb.Status().ONNXResidentBytes; got != rerankerBytes {
+						t.Fatalf("production background retry did not narrow cancelled ONNX embed: got %d, want %d", got, rerankerBytes)
+					}
+				}
+
+				// 4. Subsequent 14.5 GiB admission MUST succeed WITHOUT evicting warm reranker.
+				grant, err := arb.AdmitModelLoad(context.Background(), localmodels.MemoryAdmissionRequest{
+					ModelID:        "llm-14.5gib",
+					EstimatedBytes: llm14Pt5GiB,
+				})
+				if err != nil {
+					t.Fatalf("AdmitModelLoad(14.5 GiB) failed: %v", err)
+				}
+				defer grant.Release()
+
+				if !adapter.Running() {
+					t.Fatal("warm ONNX reranker was unnecessarily evicted after cancelled embed recovery")
+				}
+				if got := arb.Status().ONNXResidentBytes; got != rerankerBytes {
+					t.Fatalf("ONNXResidentBytes after 14.5 GiB admission = %d, want %d", got, rerankerBytes)
+				}
+			})
 		}
 	})
 }

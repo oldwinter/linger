@@ -608,10 +608,25 @@ class ONNXInferenceRuntime:
         self._explicit_ocr_dir = ocr_dir
 
         self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._active_requests_lock = threading.Lock()
+        self._active_requests = 0
         self._embed_bundle: Optional[Dict[str, Any]] = None
         self._rerank_bundle: Optional[Dict[str, Any]] = None
         self._ocr_bundle: Optional[Dict[str, Any]] = None
         self._active_provider: str = ""
+
+    def _begin_active_request(self) -> None:
+        with self._active_requests_lock:
+            self._active_requests += 1
+
+    def _end_active_request(self) -> None:
+        with self._active_requests_lock:
+            self._active_requests = max(0, self._active_requests - 1)
+
+    def active_requests(self) -> int:
+        with self._active_requests_lock:
+            return self._active_requests
 
     def hardware_accel_enabled(self) -> bool:
         if self._hardware_accel_mode == "cpu":
@@ -677,7 +692,8 @@ class ONNXInferenceRuntime:
             )
         active = sess.get_providers()
         primary = active[0] if active else "CPUExecutionProvider"
-        self._active_provider = primary
+        with self._state_lock:
+            self._active_provider = primary
         return sess, primary
 
     def _load_json_safe(self, path: Path, trusted_root: Path) -> Dict[str, Any]:
@@ -741,7 +757,7 @@ class ONNXInferenceRuntime:
                 eos_tok = str(tok_cfg.get("eos_token") or "<|endoftext|>")
                 eos_id = tokenizer.token_to_id(eos_tok)
             sess, provider = self._create_session(onnx_path, trusted_root)
-            self._embed_bundle = {
+            bundle = {
                 "sess": sess,
                 "onnx_path": onnx_path,
                 "trusted_root": trusted_root,
@@ -754,7 +770,9 @@ class ONNXInferenceRuntime:
                 "hidden_size": int(config.get("hidden_size") or 1024),
                 "model_id": ONNX_MODEL_EMBEDDING_ID,
             }
-            return self._embed_bundle
+            with self._state_lock:
+                self._embed_bundle = bundle
+            return bundle
 
     def _ensure_reranker(self) -> Dict[str, Any]:
         with self._lock:
@@ -821,7 +839,7 @@ class ONNXInferenceRuntime:
             if pad_id is None:
                 pad_id = int(config.get("pad_token_id") or config.get("eos_token_id") or 0)
 
-            self._rerank_bundle = {
+            bundle = {
                 "sess": sess,
                 "onnx_path": onnx_path,
                 "trusted_root": trusted_root,
@@ -834,7 +852,9 @@ class ONNXInferenceRuntime:
                 "pad_id": int(pad_id),
                 "model_id": ONNX_MODEL_RERANKER_ID,
             }
-            return self._rerank_bundle
+            with self._state_lock:
+                self._rerank_bundle = bundle
+            return bundle
 
     def _ensure_ocr(self) -> Dict[str, Any]:
         with self._lock:
@@ -877,8 +897,7 @@ class ONNXInferenceRuntime:
                 if det_provider == rec_provider
                 else "CPUExecutionProvider"
             )
-            self._active_provider = active_provider
-            self._ocr_bundle = {
+            bundle = {
                 "det_sess": det_sess,
                 "rec_sess": rec_sess,
                 "det_onnx_path": det_onnx,
@@ -893,13 +912,17 @@ class ONNXInferenceRuntime:
                 "rec_provider": rec_provider,
                 "model_id": ONNX_MODEL_OCR_ID,
             }
-            return self._ocr_bundle
+            with self._state_lock:
+                self._active_provider = active_provider
+                self._ocr_bundle = bundle
+            return bundle
 
     def health(self) -> Dict[str, Any]:
         avail = self._available_ort_providers()
         desired = self.desired_providers()
         loaded: List[str] = []
-        with self._lock:
+        active_before = self.active_requests()
+        with self._state_lock:
             if self._embed_bundle is not None:
                 loaded.append(ONNX_MODEL_EMBEDDING_ID)
             if self._rerank_bundle is not None:
@@ -907,6 +930,7 @@ class ONNXInferenceRuntime:
             if self._ocr_bundle is not None:
                 loaded.append(ONNX_MODEL_OCR_ID)
             active_provider = self._active_provider or desired[0]
+        active_after = self.active_requests()
 
         embed_dir = self._resolve_model_dir(
             self._explicit_embedding_dir,
@@ -934,6 +958,7 @@ class ONNXInferenceRuntime:
             "available_providers": avail,
             "hardware_accel_enabled": self.hardware_accel_enabled(),
             "loaded_models": loaded,
+            "active_requests": max(active_before, active_after),
             "installed_models": {
                 "embedding": ONNX_MODEL_EMBEDDING_ID if embed_dir is not None else "",
                 "rerank": ONNX_MODEL_RERANKER_ID if rerank_dir is not None else "",
@@ -979,7 +1004,8 @@ class ONNXInferenceRuntime:
                     cpu_sess = self._create_cpu_session(onnx_path, trusted_root)
                     bundle["sess"] = cpu_sess
                     bundle["provider"] = "CPUExecutionProvider"
-                    self._active_provider = "CPUExecutionProvider"
+                    with self._state_lock:
+                        self._active_provider = "CPUExecutionProvider"
                 cpu_sess_ready = bundle["sess"]
             return list(cpu_sess_ready.run(list(output_names), feed))
 
@@ -1026,12 +1052,32 @@ class ONNXInferenceRuntime:
                     det_p = bundle.get("det_provider", "CPUExecutionProvider")
                     rec_p = bundle.get("rec_provider", "CPUExecutionProvider")
                     bundle["provider"] = det_p if det_p == rec_p else "CPUExecutionProvider"
-                    self._active_provider = bundle["provider"]
+                    with self._state_lock:
+                        self._active_provider = bundle["provider"]
                 cpu_sess_ready = bundle[sess_key]
                 cpu_input_name = bundle[input_key]
             return list(cpu_sess_ready.run(None, {cpu_input_name: tensor}))
 
     def embed(
+        self,
+        texts: Sequence[str],
+        *,
+        dimensions: Optional[int] = None,
+        requested_model: Optional[str] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        self._begin_active_request()
+        try:
+            return self._embed_impl(
+                texts,
+                dimensions=dimensions,
+                requested_model=requested_model,
+                cancel_check=cancel_check,
+            )
+        finally:
+            self._end_active_request()
+
+    def _embed_impl(
         self,
         texts: Sequence[str],
         *,
@@ -1169,6 +1215,29 @@ class ONNXInferenceRuntime:
         requested_model: Optional[str] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
+        self._begin_active_request()
+        try:
+            return self._rerank_impl(
+                query,
+                documents,
+                top_n=top_n,
+                instruction=instruction,
+                requested_model=requested_model,
+                cancel_check=cancel_check,
+            )
+        finally:
+            self._end_active_request()
+
+    def _rerank_impl(
+        self,
+        query: str,
+        documents: Sequence[str],
+        *,
+        top_n: Optional[int] = None,
+        instruction: Optional[str] = None,
+        requested_model: Optional[str] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
         import numpy as np
 
         clean_query = query.strip()[:MAX_RERANK_TEXT_CHARS]
@@ -1282,6 +1351,23 @@ class ONNXInferenceRuntime:
         }
 
     def ocr(
+        self,
+        image_bytes: bytes,
+        *,
+        requested_model: Optional[str] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        self._begin_active_request()
+        try:
+            return self._ocr_impl(
+                image_bytes,
+                requested_model=requested_model,
+                cancel_check=cancel_check,
+            )
+        finally:
+            self._end_active_request()
+
+    def _ocr_impl(
         self,
         image_bytes: bytes,
         *,
@@ -1478,7 +1564,44 @@ class _ONNXHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.runtime = runtime
         self.auth_token = auth_token
+        self._work_requests_lock = threading.Lock()
+        self._active_work_requests = 0
+        self._unclassified_requests: set[int] = set()
         super().__init__(server_address, _ONNXRequestHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        with self._work_requests_lock:
+            self._unclassified_requests.add(id(request))
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            with self._work_requests_lock:
+                self._unclassified_requests.discard(id(request))
+            raise
+
+    def finish_request(self, request: Any, client_address: Any) -> None:
+        try:
+            super().finish_request(request, client_address)
+        finally:
+            with self._work_requests_lock:
+                self._unclassified_requests.discard(id(request))
+
+    def mark_request_classified(self, request: Any) -> None:
+        with self._work_requests_lock:
+            self._unclassified_requests.discard(id(request))
+
+    def begin_work_request(self, request: Any) -> None:
+        with self._work_requests_lock:
+            self._active_work_requests += 1
+            self._unclassified_requests.discard(id(request))
+
+    def end_work_request(self) -> None:
+        with self._work_requests_lock:
+            self._active_work_requests = max(0, self._active_work_requests - 1)
+
+    def active_work_requests(self) -> int:
+        with self._work_requests_lock:
+            return self._active_work_requests + len(self._unclassified_requests)
 
 
 class _ONNXRequestHandler(BaseHTTPRequestHandler):
@@ -1618,13 +1741,24 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
         return parsed
 
     def do_GET(self) -> None:  # noqa: N802
+        srv: _ONNXHTTPServer = self.server  # type: ignore[assignment]
+        srv.mark_request_classified(self.connection)
         if not self._check_security_and_auth():
             return
         path = self.path.split("?", 1)[0]
         if path == "/health":
             try:
-                runtime: ONNXInferenceRuntime = self.server.runtime  # type: ignore[attr-defined]
-                self._send_json(HTTPStatus.OK, runtime.health())
+                runtime: ONNXInferenceRuntime = srv.runtime
+                active_before = srv.active_work_requests()
+                payload = dict(runtime.health())
+                active_after = srv.active_work_requests()
+                raw_runtime_active = payload.get("active_requests", 0)
+                if isinstance(raw_runtime_active, int) and not isinstance(raw_runtime_active, bool) and raw_runtime_active >= 0:
+                    runtime_active = raw_runtime_active
+                else:
+                    runtime_active = 0
+                payload["active_requests"] = max(active_before, active_after, runtime_active)
+                self._send_json(HTTPStatus.OK, payload)
             except (ClientDisconnectedError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
                 return
@@ -1634,10 +1768,21 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
         self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Unknown endpoint.")
 
     def do_POST(self) -> None:  # noqa: N802
+        srv: _ONNXHTTPServer = self.server  # type: ignore[assignment]
         if not self._check_security_and_auth():
+            srv.mark_request_classified(self.connection)
             return
+        srv.begin_work_request(self.connection)
+        work_ended = False
+
+        def _end_work_once() -> None:
+            nonlocal work_ended
+            if not work_ended:
+                work_ended = True
+                srv.end_work_request()
+
         path = self.path.split("?", 1)[0]
-        runtime: ONNXInferenceRuntime = self.server.runtime  # type: ignore[attr-defined]
+        runtime: ONNXInferenceRuntime = srv.runtime
         cancel_check = self._make_cancel_check()
         try:
             if path == "/v1/embeddings":
@@ -1661,6 +1806,7 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
                     requested_model=model_name,
                     cancel_check=cancel_check,
                 )
+                _end_work_once()
                 self._send_json(HTTPStatus.OK, res)
                 return
 
@@ -1685,6 +1831,7 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
                     requested_model=model_name,
                     cancel_check=cancel_check,
                 )
+                _end_work_once()
                 self._send_json(HTTPStatus.OK, res)
                 return
 
@@ -1720,21 +1867,27 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
                     requested_model=requested_model,
                     cancel_check=cancel_check,
                 )
+                _end_work_once()
                 self._send_json(HTTPStatus.OK, res)
                 return
 
+            _end_work_once()
             self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Unknown endpoint.")
         except (ClientDisconnectedError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
             return
         except RequestValidationError as exc:
+            _end_work_once()
             self._send_error_json(exc.status, exc.code, exc.message)
         except Exception as exc:
+            _end_work_once()
             self._send_error_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 "INFERENCE_FAILED",
                 f"Local ONNX inference failed: {exc}",
             )
+        finally:
+            _end_work_once()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

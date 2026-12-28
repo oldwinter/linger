@@ -792,7 +792,14 @@ type ResidentProvider struct {
 	Snapshot     func() (modelID string, bytes uint64, activeModels []string)
 	MemoryBytes  func() (modelID string, bytes uint64)
 	ActiveModels func() []string
-	Evict        func(ctx context.Context) error
+	// Reconcile optionally refreshes stale conservative residency (for example
+	// retrying an inconclusive /health probe when a worker is idle) before
+	// MemoryArbiter refuses admission or evicts a warm resident provider.
+	// Implementations must never hold provider or arbiter locks during I/O,
+	// must bound themselves to a short timeout, and must return true only when
+	// resident accounting narrowed or cleared.
+	Reconcile func(ctx context.Context) bool
+	Evict     func(ctx context.Context) error
 }
 
 type registeredResidentProvider struct {
@@ -1548,6 +1555,7 @@ func (a *MemoryArbiter) AdmitResident(ctx context.Context, req ResidentAdmission
 	providerName := strings.TrimSpace(req.ProviderName)
 	trimmedModel := strings.TrimSpace(req.ModelID)
 	trimmedGen := strings.TrimSpace(req.Generation)
+	reconciledOnce := false
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1594,6 +1602,12 @@ func (a *MemoryArbiter) AdmitResident(ctx context.Context, req ResidentAdmission
 		enforceCeiling := mediaActive || a.hasCalibratedBudget
 		projected := saturatingAddUint64(snap.currentResident, delta)
 		if delta > 0 && projected > a.safeBudgetBytes && enforceCeiling {
+			if !reconciledOnce && len(snap.resSummary.reconcilable) > 0 {
+				reconciledOnce = true
+				if a.reconcileResidentSnapshots(ctx, snap.resSummary.reconcilable) {
+					continue
+				}
+			}
 			if req.WaitForRelease && mediaActive && saturatingAddUint64(snap.currentNonMedia, delta) <= a.safeBudgetBytes {
 				ch := a.waitChForVersion(snap.version)
 				if ch == nil {
@@ -1724,6 +1738,7 @@ func (a *MemoryArbiter) AdmitLLM(ctx context.Context, req LLMAdmissionRequest) (
 
 	var evictedResidents []string
 	evictedOnce := false
+	reconciledOnce := false
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1902,6 +1917,12 @@ func (a *MemoryArbiter) AdmitLLM(ctx context.Context, req LLMAdmissionRequest) (
 		hasResidentProviders := snap.resSummary.totalBytes > 0
 		enforceCeiling := mediaActive || a.hasCalibratedBudget
 		if projected > a.safeBudgetBytes && (enforceCeiling || hasResidentProviders) {
+			if !reconciledOnce && len(snap.resSummary.reconcilable) > 0 {
+				reconciledOnce = true
+				if a.reconcileResidentSnapshots(ctx, snap.resSummary.reconcilable) {
+					continue
+				}
+			}
 			if !req.DisallowResidentEvict && !evictedOnce && len(snap.resSummary.evictable) > 0 {
 				var projectedAfterEvict uint64
 				if projected > snap.resSummary.evictableBytes {
@@ -2156,6 +2177,7 @@ type audioProviderResidency struct {
 
 type residentInspectionSummary struct {
 	evictable           []residentSnapshot
+	reconcilable        []residentSnapshot
 	evictableBytes      uint64
 	nonEvictableBytes   uint64
 	totalBytes          uint64
@@ -2342,6 +2364,15 @@ func inspectRegisteredResidents(
 			}
 		default:
 			out.otherBytes = saturatingAddUint64(out.otherBytes, resBytes)
+		}
+		if rp.provider.Reconcile != nil {
+			out.reconcilable = append(out.reconcilable, residentSnapshot{
+				name:        rp.name,
+				gen:         rp.gen,
+				modelID:     trimmedModel,
+				memoryBytes: resBytes,
+				provider:    rp.provider,
+			})
 		}
 		_, providerProtected := protectedProviders[rp.name]
 		_, modalityProtected := protectedModalities[rp.provider.Modality]
@@ -2897,6 +2928,25 @@ func (a *MemoryArbiter) runAuthorizedResidentEviction(ctx context.Context, targe
 	return a.evictResidentSnapshots(ctx, targets)
 }
 
+func (a *MemoryArbiter) reconcileResidentSnapshots(ctx context.Context, targets []residentSnapshot) bool {
+	if len(targets) == 0 {
+		return false
+	}
+	reconciledAny := false
+	for _, r := range targets {
+		if r.provider.Reconcile == nil {
+			continue
+		}
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		if r.provider.Reconcile(ctx) {
+			reconciledAny = true
+		}
+	}
+	return reconciledAny
+}
+
 func (a *MemoryArbiter) evictResidentSnapshots(ctx context.Context, targets []residentSnapshot) ([]string, error) {
 	var evicted []string
 	for _, r := range targets {
@@ -3052,6 +3102,7 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 	unloadedLLMSet := make(map[string]struct{})
 	var yieldedModels []string
 	didYieldAny := false
+	reconciledOnce := false
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -3134,6 +3185,14 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 		fixedFloorBytes := saturatingAddUint64(pinnedBytes, nonEvictableBytes, snap.incrementalReservedLLMBytes)
 		minRequired := saturatingAddUint64(fixedFloorBytes, requestedPeak)
 		totalBeforeYield := saturatingAddUint64(fixedFloorBytes, evictableLLMBytes, evictableResidentBytes, requestedPeak)
+
+		if !reconciledOnce && len(snap.resSummary.reconcilable) > 0 &&
+			((exclusive && minRequired > a.safeBudgetBytes) || (!exclusive && totalBeforeYield > a.safeBudgetBytes)) {
+			reconciledOnce = true
+			if a.reconcileResidentSnapshots(ctx, snap.resSummary.reconcilable) {
+				continue
+			}
+		}
 
 		var (
 			strategy     Strategy
