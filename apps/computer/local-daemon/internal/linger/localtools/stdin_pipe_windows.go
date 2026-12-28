@@ -60,16 +60,19 @@ func attachMCPStdinPipe(cmd *exec.Cmd) (io.WriteCloser, func(), error) {
 // outside mu, and acquires writeMu -> mu before closing the OS handles so no
 // active Write or SetWriteDeadline can ever race with handle teardown.
 type windowsOverlappedPipeWriter struct {
-	writeMu   sync.Mutex
-	mu        sync.Mutex
-	handle    windows.Handle
-	ioEvent   windows.Handle
-	wakeEvent windows.Handle
-	deadline  time.Time
-	closed    bool
-	closeOnce sync.Once
-	closeErr  error
-	name      string
+	writeMu      sync.Mutex
+	mu           sync.Mutex
+	handle       windows.Handle
+	ioEvent      windows.Handle
+	wakeEvent    windows.Handle
+	waitHandles  [2]windows.Handle
+	deadline     time.Time
+	closed       bool
+	closeOnce    sync.Once
+	closeErr     error
+	name         string
+	onBeforeWait func(waitMs uint32)
+	waitFn       func([]windows.Handle, bool, uint32) (uint32, error)
 }
 
 var _ interface {
@@ -89,11 +92,24 @@ func newWindowsOverlappedPipeWriter(handle windows.Handle, name string) (*window
 		return nil, fmt.Errorf("create MCP stdin pipe wake event: %w", err)
 	}
 	return &windowsOverlappedPipeWriter{
-		handle:    handle,
-		ioEvent:   ioEvent,
-		wakeEvent: wakeEvent,
-		name:      name,
+		handle:      handle,
+		ioEvent:     ioEvent,
+		wakeEvent:   wakeEvent,
+		waitHandles: [2]windows.Handle{ioEvent, wakeEvent},
+		name:        name,
 	}, nil
+}
+
+func (w *windowsOverlappedPipeWriter) setOnBeforeWait(fn func(waitMs uint32)) {
+	w.mu.Lock()
+	w.onBeforeWait = fn
+	w.mu.Unlock()
+}
+
+func (w *windowsOverlappedPipeWriter) setWaitFn(fn func([]windows.Handle, bool, uint32) (uint32, error)) {
+	w.mu.Lock()
+	w.waitFn = fn
+	w.mu.Unlock()
 }
 
 // zeroByteDeadlineWriteAmbiguous reports true because cancelling an overlapped
@@ -145,6 +161,7 @@ func (w *windowsOverlappedPipeWriter) Close() error {
 		closeHandle(&w.handle)
 		closeHandle(&w.ioEvent)
 		closeHandle(&w.wakeEvent)
+		w.waitHandles = [2]windows.Handle{windows.InvalidHandle, windows.InvalidHandle}
 		w.mu.Unlock()
 		w.writeMu.Unlock()
 
@@ -179,7 +196,7 @@ func (w *windowsOverlappedPipeWriter) Write(p []byte) (int, error) {
 		if end-total > maxWindowsWriteChunk {
 			end = total + maxWindowsWriteChunk
 		}
-		n, err := w.writeChunkLocked(p[total:end])
+		n, err := w.writeChunkLocked(p[total:end], end == len(p))
 		total += n
 		if err != nil {
 			return total, err
@@ -192,10 +209,10 @@ func (w *windowsOverlappedPipeWriter) Write(p []byte) (int, error) {
 }
 
 // writeChunkLocked writes one non-empty chunk while w.writeMu is held.
-// Using a dedicated helper ensures runtime.Pinner.Unpin runs via defer strictly
-// after the overlapped IRP has completed or been cancelled and reaped via
-// GetOverlappedResult(..., true).
-func (w *windowsOverlappedPipeWriter) writeChunkLocked(chunk []byte) (int, error) {
+// Using a dedicated helper ensures any pending overlapped IRP is cancelled and
+// reaped via GetOverlappedResult(..., true) strictly before runtime.Pinner.Unpin
+// runs, even during panic unwinding.
+func (w *windowsOverlappedPipeWriter) writeChunkLocked(chunk []byte, isLastChunk bool) (int, error) {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
@@ -220,7 +237,17 @@ func (w *windowsOverlappedPipeWriter) writeChunkLocked(chunk []byte) (int, error
 	var pinner runtime.Pinner
 	pinner.Pin(ov)
 	pinner.Pin(&chunk[0])
-	defer pinner.Unpin()
+	pinner.Pin(&w.waitHandles[0])
+	ioPending := false
+	defer func() {
+		if ioPending {
+			_ = windows.CancelIoEx(h, ov)
+			var ignored uint32
+			_ = windows.GetOverlappedResult(h, ov, &ignored, true)
+			ioPending = false
+		}
+		pinner.Unpin()
+	}()
 
 	var done uint32
 	err := windows.WriteFile(h, chunk, &done, ov)
@@ -240,8 +267,8 @@ func (w *windowsOverlappedPipeWriter) writeChunkLocked(chunk []byte) (int, error
 	if !errors.Is(err, windows.ERROR_IO_PENDING) {
 		return 0, w.mapAbortedOrPathErr(err)
 	}
+	ioPending = true
 
-	handles := []windows.Handle{ioEvent, wakeEvent}
 	const maxWaitDuration = time.Duration(math.MaxInt32) * time.Millisecond
 
 	for {
@@ -253,6 +280,8 @@ func (w *windowsOverlappedPipeWriter) writeChunkLocked(chunk []byte) (int, error
 		_ = windows.ResetEvent(wakeEvent)
 		isClosed := w.closed
 		dl := w.deadline
+		beforeWait := w.onBeforeWait
+		waitFn := w.waitFn
 		w.mu.Unlock()
 
 		var waitMs uint32 = windows.INFINITE
@@ -273,13 +302,20 @@ func (w *windowsOverlappedPipeWriter) writeChunkLocked(chunk []byte) (int, error
 		}
 
 		if isClosed || expired {
-			return w.cancelAndReapLocked(h, ov, isClosed)
+			return w.cancelAndReapLocked(h, ov, isClosed, &ioPending)
 		}
 
-		ev, werr := windows.WaitForMultipleObjects(handles, false, waitMs)
+		if beforeWait != nil {
+			beforeWait(waitMs)
+		}
+		if waitFn == nil {
+			waitFn = windows.WaitForMultipleObjects
+		}
+		ev, werr := waitFn(w.waitHandles[:], false, waitMs)
 		switch ev {
 		case windows.WAIT_OBJECT_0:
 			gerr := windows.GetOverlappedResult(h, ov, &done, true)
+			ioPending = false
 			if gerr == nil {
 				if done == 0 {
 					return 0, io.ErrShortWrite
@@ -292,19 +328,38 @@ func (w *windowsOverlappedPipeWriter) writeChunkLocked(chunk []byte) (int, error
 			continue
 		default:
 			_ = windows.CancelIoEx(h, ov)
-			_ = windows.GetOverlappedResult(h, ov, &done, true)
+			gerr := windows.GetOverlappedResult(h, ov, &done, true)
+			ioPending = false
 			if werr == nil {
 				werr = fmt.Errorf("WaitForMultipleObjects returned unexpected status %#x", ev)
 			}
-			return int(done), &os.PathError{Op: "write", Path: w.name, Err: werr}
+			waitPathErr := &os.PathError{Op: "write", Path: w.name, Err: werr}
+			w.mu.Lock()
+			closedNow := w.closed
+			w.mu.Unlock()
+			sentinel := os.ErrDeadlineExceeded
+			if closedNow {
+				sentinel = os.ErrClosed
+			}
+			if gerr == nil {
+				if int(done) == len(chunk) && isLastChunk {
+					return int(done), nil
+				}
+				return int(done), errors.Join(sentinel, waitPathErr)
+			}
+			if errors.Is(gerr, windows.ERROR_OPERATION_ABORTED) {
+				return int(done), errors.Join(sentinel, waitPathErr)
+			}
+			return int(done), errors.Join(sentinel, waitPathErr, &os.PathError{Op: "write", Path: w.name, Err: gerr})
 		}
 	}
 }
 
-func (w *windowsOverlappedPipeWriter) cancelAndReapLocked(h windows.Handle, ov *windows.Overlapped, closedHint bool) (int, error) {
+func (w *windowsOverlappedPipeWriter) cancelAndReapLocked(h windows.Handle, ov *windows.Overlapped, closedHint bool, ioPending *bool) (int, error) {
 	_ = windows.CancelIoEx(h, ov)
 	var done uint32
 	gerr := windows.GetOverlappedResult(h, ov, &done, true)
+	*ioPending = false
 	if gerr == nil {
 		if done == 0 {
 			return 0, io.ErrShortWrite

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,6 +70,32 @@ func waitPeekNamedPipeAvail(t *testing.T, f *os.File, minBytes uint32, timeout t
 	}
 }
 
+func closeBounded(t *testing.T, label string, closer io.Closer) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		done <- closer.Close()
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Errorf("%s Close() timed out after 5s", label)
+		return os.ErrDeadlineExceeded
+	}
+}
+
+//go:noinline
+func forceStackGrowth(depth int, seed byte) byte {
+	var frame [8 * 1024]byte
+	frame[0] = seed
+	frame[len(frame)-1] = seed ^ byte(depth)
+	if depth <= 1 {
+		return frame[0] ^ frame[len(frame)-1]
+	}
+	return forceStackGrowth(depth-1, frame[len(frame)-1]) ^ frame[0]
+}
+
 func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 	t.Parallel()
 
@@ -79,8 +106,8 @@ func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 			t.Fatalf("newInterruptibleWindowsStdinPipe: %v", err)
 		}
 		t.Cleanup(func() {
-			_ = stdinW.Close()
-			_ = stdinR.Close()
+			_ = closeBounded(t, "stdinW cleanup", stdinW)
+			_ = closeBounded(t, "stdinR cleanup", stdinR)
 		})
 
 		if err := stdinW.SetWriteDeadline(time.Time{}); err != nil {
@@ -130,8 +157,8 @@ func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 			t.Fatalf("newInterruptibleWindowsStdinPipe: %v", err)
 		}
 		t.Cleanup(func() {
-			_ = stdinW.Close()
-			_ = stdinR.Close()
+			_ = closeBounded(t, "stdinW cleanup", stdinW)
+			_ = closeBounded(t, "stdinR cleanup", stdinR)
 		})
 
 		// A payload strictly larger than the 64 KiB outbound pipe buffer delivers
@@ -195,8 +222,8 @@ func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 		}
 		stdoutR, stdoutW, err := os.Pipe()
 		if err != nil {
-			_ = stdinW.Close()
-			_ = stdinR.Close()
+			_ = closeBounded(t, "stdinW", stdinW)
+			_ = closeBounded(t, "stdinR", stdinR)
 			t.Fatal(err)
 		}
 		exited := make(chan struct{})
@@ -218,11 +245,20 @@ func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 		}
 		go client.read()
 		t.Cleanup(func() {
-			_ = client.close()
-			_ = stdinW.Close()
-			_ = stdinR.Close()
-			_ = stdoutR.Close()
-			_ = stdoutW.Close()
+			closeClientDone := make(chan struct{})
+			go func() {
+				_ = client.close()
+				close(closeClientDone)
+			}()
+			select {
+			case <-closeClientDone:
+			case <-time.After(5 * time.Second):
+				t.Error("client.close() timed out during cleanup")
+			}
+			_ = closeBounded(t, "stdinW cleanup", stdinW)
+			_ = closeBounded(t, "stdinR cleanup", stdinR)
+			_ = closeBounded(t, "stdoutR cleanup", stdoutR)
+			_ = closeBounded(t, "stdoutW cleanup", stdoutW)
 			exitOnce.Do(func() { close(exited) })
 			select {
 			case <-client.done:
@@ -319,8 +355,8 @@ func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 			t.Fatalf("newInterruptibleWindowsStdinPipe: %v", err)
 		}
 		t.Cleanup(func() {
-			_ = stdinW.Close()
-			_ = stdinR.Close()
+			_ = closeBounded(t, "stdinW cleanup", stdinW)
+			_ = closeBounded(t, "stdinR cleanup", stdinR)
 		})
 
 		// Deterministically fill the pipe buffer in bounded chunks with generous
@@ -368,7 +404,7 @@ func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 		beforeAvail := waitPeekNamedPipeAvail(t, stdinR, uint32(filled), 2*time.Second)
 
 		// Arm a bounded future write deadline synchronously before Write so
-		// WriteFile enters the kernel on the full pipe, blocks until the poller
+		// WriteFile enters the kernel on the full pipe, blocks until the
 		// deadline expires, and cancels cleanly with zero goroutine scheduling
 		// race.
 		if err := stdinW.SetWriteDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
@@ -443,8 +479,8 @@ func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 			t.Fatalf("newInterruptibleWindowsStdinPipe: %v", err)
 		}
 		t.Cleanup(func() {
-			_ = stdinW.Close()
-			_ = stdinR.Close()
+			_ = closeBounded(t, "stdinW cleanup", stdinW)
+			_ = closeBounded(t, "stdinR cleanup", stdinR)
 		})
 
 		bigPayload := bytes.Repeat([]byte("c"), mcpStdinPipeBufferSize*4)
@@ -474,7 +510,7 @@ func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 		}
 		waitPeekNamedPipeAvail(t, stdinR, 1, 2*time.Second)
 
-		if err := stdinW.Close(); err != nil {
+		if err := closeBounded(t, "stdinW first", stdinW); err != nil {
 			t.Fatalf("first Close() = %v, want nil", err)
 		}
 		select {
@@ -486,7 +522,7 @@ func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 			t.Fatal("in-flight Windows overlapped pipe write did not unblock on Close()")
 		}
 
-		if err := stdinW.Close(); err != nil {
+		if err := closeBounded(t, "stdinW second", stdinW); err != nil {
 			t.Fatalf("second Close() = %v, want nil", err)
 		}
 		if err := stdinW.SetWriteDeadline(time.Time{}); !errors.Is(err, os.ErrClosed) {
@@ -504,12 +540,21 @@ func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 			t.Fatalf("newInterruptibleWindowsStdinPipe: %v", err)
 		}
 		t.Cleanup(func() {
-			_ = stdinW.Close()
-			_ = stdinR.Close()
+			_ = closeBounded(t, "stdinW cleanup", stdinW)
+			_ = closeBounded(t, "stdinR cleanup", stdinR)
 		})
 
-		// Set a long future deadline so Write blocks in WaitForMultipleObjects,
-		// then verify SetWriteDeadline(past) wakes it immediately via wakeEvent.
+		longWaitSampled := make(chan uint32, 1)
+		var sampledOnce sync.Once
+		stdinW.setOnBeforeWait(func(waitMs uint32) {
+			if waitMs >= 10_000 {
+				sampledOnce.Do(func() { longWaitSampled <- waitMs })
+			}
+		})
+
+		// Set a long future deadline, synchronize on onBeforeWait confirming the
+		// writer sampled waitMs >= 10s, then shorten with SetWriteDeadline(past)
+		// to verify wakeEvent interrupts the blocked write immediately.
 		if err := stdinW.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
 			t.Fatalf("SetWriteDeadline(30s) = %v, want nil", err)
 		}
@@ -540,6 +585,15 @@ func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 		}
 		waitPeekNamedPipeAvail(t, stdinR, 1, 2*time.Second)
 
+		select {
+		case waitMs := <-longWaitSampled:
+			if waitMs < 10_000 {
+				t.Fatalf("sampled waitMs = %d, want >= 10000", waitMs)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Write did not sample long 30s deadline before wait")
+		}
+
 		interruptAt := time.Now()
 		if err := stdinW.SetWriteDeadline(time.Unix(1, 0)); err != nil {
 			t.Fatalf("SetWriteDeadline(past) = %v, want nil", err)
@@ -556,6 +610,224 @@ func TestWindowsInterruptibleStdinPipeDeadlines(t *testing.T) {
 			t.Fatal("shortening active deadline did not wake blocked Windows pipe write")
 		}
 	})
+
+	t.Run("forced_stack_growth_during_wait_keeps_pinned_handles_and_overlapped_valid", func(t *testing.T) {
+		t.Parallel()
+		stdinW, stdinR, err := newInterruptibleWindowsStdinPipe()
+		if err != nil {
+			t.Fatalf("newInterruptibleWindowsStdinPipe: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = closeBounded(t, "stdinW cleanup", stdinW)
+			_ = closeBounded(t, "stdinR cleanup", stdinR)
+		})
+
+		stackGrown := make(chan struct{})
+		var growOnce sync.Once
+		stdinW.setOnBeforeWait(func(uint32) {
+			growOnce.Do(func() {
+				// Force >512 KiB of goroutine stack growth/copy plus a GC cycle
+				// while ov, &chunk[0], and &w.waitHandles[0] are pinned and an
+				// overlapped WriteFile IRP is active in the kernel.
+				_ = forceStackGrowth(64, 0x5a)
+				runtime.GC()
+				close(stackGrown)
+			})
+		})
+
+		bigPayload := make([]byte, mcpStdinPipeBufferSize*4)
+		for i := range bigPayload {
+			bigPayload[i] = byte(i % 251)
+		}
+		type writeOutcome struct {
+			n   int
+			err error
+		}
+		writeDone := make(chan writeOutcome, 1)
+		go func() {
+			wn, werr := stdinW.Write(bigPayload)
+			writeDone <- writeOutcome{n: wn, err: werr}
+		}()
+
+		select {
+		case <-stackGrown:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Write did not reach onBeforeWait for stack growth test")
+		}
+
+		received := make([]byte, len(bigPayload))
+		readDone := make(chan error, 1)
+		go func() {
+			_, rerr := io.ReadFull(stdinR, received)
+			readDone <- rerr
+		}()
+
+		select {
+		case rerr := <-readDone:
+			if rerr != nil {
+				t.Fatalf("ReadFull after forced stack growth: %v", rerr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("ReadFull timed out after forced stack growth")
+		}
+		select {
+		case res := <-writeDone:
+			if res.err != nil || res.n != len(bigPayload) {
+				t.Fatalf("Write after forced stack growth = (%d, %v), want (%d, nil)", res.n, res.err, len(bigPayload))
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Write did not complete after forced stack growth")
+		}
+		if !bytes.Equal(received, bigPayload) {
+			t.Fatal("payload bytes corrupted after forced stack growth during overlapped wait")
+		}
+	})
+
+	t.Run("wait_failed_on_in_flight_oversized_write_fails_closed_and_retains_error", func(t *testing.T) {
+		t.Parallel()
+		stdinW, stdinR, err := newInterruptibleWindowsStdinPipe()
+		if err != nil {
+			t.Fatalf("newInterruptibleWindowsStdinPipe: %v", err)
+		}
+		stdoutR, stdoutW, err := os.Pipe()
+		if err != nil {
+			_ = closeBounded(t, "stdinW", stdinW)
+			_ = closeBounded(t, "stdinR", stdinR)
+			t.Fatal(err)
+		}
+		exited := make(chan struct{})
+		var exitOnce sync.Once
+		var stopCalled atomic.Bool
+		client := &mcpClient{
+			pending:   map[uint64]chan rpcReply{},
+			stdin:     stdinW,
+			stdout:    stdoutR,
+			writeSlot: make(chan struct{}, 1),
+			done:      make(chan struct{}),
+			exited:    exited,
+			stop: func() {
+				stopCalled.Store(true)
+				_ = stdinR.Close()
+				_ = stdoutW.Close()
+				exitOnce.Do(func() { close(exited) })
+			},
+		}
+		go client.read()
+		t.Cleanup(func() {
+			closeClientDone := make(chan struct{})
+			go func() {
+				_ = client.close()
+				close(closeClientDone)
+			}()
+			select {
+			case <-closeClientDone:
+			case <-time.After(5 * time.Second):
+				t.Error("client.close() timed out during cleanup")
+			}
+			_ = closeBounded(t, "stdinW cleanup", stdinW)
+			_ = closeBounded(t, "stdinR cleanup", stdinR)
+			_ = closeBounded(t, "stdoutR cleanup", stdoutR)
+			_ = closeBounded(t, "stdoutW cleanup", stdoutW)
+			exitOnce.Do(func() { close(exited) })
+			select {
+			case <-client.done:
+			case <-time.After(5 * time.Second):
+				t.Error("client.read did not exit during cleanup")
+			}
+		})
+
+		injectedWaitErr := windows.ERROR_INVALID_HANDLE
+		prefixObserved := make(chan struct{})
+		waitInvoked := make(chan struct{})
+		var waitOnce sync.Once
+		stdinW.setWaitFn(func([]windows.Handle, bool, uint32) (uint32, error) {
+			waitOnce.Do(func() { close(waitInvoked) })
+			select {
+			case <-prefixObserved:
+			case <-time.After(5 * time.Second):
+				t.Error("timed out waiting for prefix observation before WAIT_FAILED")
+			}
+			return uint32(windows.WAIT_FAILED), injectedWaitErr
+		})
+
+		journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &Manager{journal: journal, operations: map[*operation]bool{}}
+		op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+		c := &cuaSession{
+			op:           op,
+			client:       client,
+			label:        "win-wait-failed",
+			permitted:    true,
+			started:      true,
+			desktopCheck: func() error { return nil },
+		}
+		op.cua = c
+
+		bigArgs := json.RawMessage(fmt.Sprintf(`{"text":%q}`, strings.Repeat("y", mcpStdinPipeBufferSize*4)))
+		callDone := make(chan error, 1)
+		go func() {
+			_, callErr := c.call(t.Context(), "click", bigArgs)
+			callDone <- callErr
+		}()
+
+		var one [1]byte
+		readOneDone := make(chan error, 1)
+		go func() {
+			_, rerr := io.ReadFull(stdinR, one[:])
+			readOneDone <- rerr
+		}()
+		select {
+		case rerr := <-readOneDone:
+			if rerr != nil {
+				t.Fatalf("read 1 byte before WAIT_FAILED: %v", rerr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("oversized click did not deliver first byte before WAIT_FAILED")
+		}
+		waitPeekNamedPipeAvail(t, stdinR, 1, 2*time.Second)
+		select {
+		case <-waitInvoked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("overlapped write did not invoke waitFn")
+		}
+		close(prefixObserved)
+
+		select {
+		case callErr := <-callDone:
+			if !errors.Is(callErr, errOutcomeUnknown) || !errors.Is(callErr, os.ErrDeadlineExceeded) || !errors.Is(callErr, injectedWaitErr) {
+				t.Fatalf("WAIT_FAILED call err = %v, want errOutcomeUnknown + os.ErrDeadlineExceeded + %v", callErr, injectedWaitErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("WAIT_FAILED click did not return")
+		}
+
+		if !client.isWriteCorrupted() || client.reusable() {
+			t.Fatalf("WAIT_FAILED left client clean: corrupted=%v reusable=%v", client.isWriteCorrupted(), client.reusable())
+		}
+		if !journal.blocked() {
+			t.Fatal("WAIT_FAILED falsely cleared action journal")
+		}
+		followCtx, followCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		_, followErr := client.request(followCtx, "tools/call", map[string]any{"name": "end_session", "arguments": map[string]string{"session": c.label}})
+		followCancel()
+		if !errors.Is(followErr, io.ErrClosedPipe) {
+			t.Fatalf("follow-up request after WAIT_FAILED err = %v, want io.ErrClosedPipe", followErr)
+		}
+
+		drainErr := c.drain()
+		if !errors.Is(drainErr, mcpproxy.ErrCleanupUnconfirmed) {
+			t.Fatalf("drain err = %v, want ErrCleanupUnconfirmed", drainErr)
+		}
+		if !stopCalled.Load() || !client.isClosing() {
+			t.Fatalf("drain did not reclaim client after WAIT_FAILED: stop=%v closing=%v", stopCalled.Load(), client.isClosing())
+		}
+		if !journal.blocked() || c.ended {
+			t.Fatalf("drain cleared unconfirmed state after WAIT_FAILED: blocked=%v ended=%v", journal.blocked(), c.ended)
+		}
+	})
 }
 
 func TestAttachMCPStdinPipeWindowsSetsStdinAndClosesChildRead(t *testing.T) {
@@ -568,7 +840,7 @@ func TestAttachMCPStdinPipeWindowsSetsStdinAndClosesChildRead(t *testing.T) {
 	}
 	defer func() {
 		closeChildRead()
-		_ = stdinW.Close()
+		_ = closeBounded(t, "stdinW defer", stdinW)
 	}()
 
 	if _, ok := cmd.Stdin.(*os.File); !ok {
