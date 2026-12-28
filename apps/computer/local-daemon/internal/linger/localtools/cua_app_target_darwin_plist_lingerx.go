@@ -3,22 +3,49 @@ package localtools
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/xml"
-	"errors"
-	"io"
-	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
-	maxDarwinInfoPlistBytes    = 1 << 20
-	maxDarwinStringsFileBytes  = 256 << 10
-	maxDarwinPlistDepth        = 64
-	maxDarwinPlistTokens       = 50000
-	maxDarwinBplistObjects     = 65536
-	maxDarwinBplistDictEntries = 4096
+	maxDarwinInfoPlistBytes      = 1 << 20
+	maxDarwinStringsFileBytes    = 256 << 10
+	maxDarwinStringsDecodedBytes = maxDarwinStringsFileBytes * 2
+	maxDarwinPlistDepth          = 64
+	maxDarwinPlistTokens         = 50000
+	maxDarwinBplistObjects       = 65536
+	maxDarwinBplistDictEntries   = 4096
+	maxDarwinPlistValueBytes     = 4 << 10
+	maxDarwinPlistDecodedBytes   = 32 << 10
+	maxDarwinPlistDecodedObjects = 64
+	darwinPlistMinDecodeCharge   = 64
+	minWantedDarwinPlistKeyLen   = len("CFBundleName")
+	maxWantedDarwinPlistKeyLen   = len("CFBundleDisplayName-macos")
 )
+
+type darwinPlistDecodeBudget struct {
+	decodedObjects int
+	decodedBytes   int
+}
+
+func (b *darwinPlistDecodeBudget) nextValueLimit() (int, bool) {
+	if b.decodedObjects >= maxDarwinPlistDecodedObjects {
+		return 0, false
+	}
+	remaining := maxDarwinPlistDecodedBytes - b.decodedBytes
+	if remaining < darwinPlistMinDecodeCharge {
+		return 0, false
+	}
+	return min(maxDarwinPlistValueBytes, remaining), true
+}
+
+func (b *darwinPlistDecodeBudget) record(valLen int) bool {
+	b.decodedObjects++
+	b.decodedBytes += max(valLen, darwinPlistMinDecodeCharge)
+	return b.decodedObjects <= maxDarwinPlistDecodedObjects && b.decodedBytes <= maxDarwinPlistDecodedBytes
+}
 
 func sanitizeDarwinPlistString(raw string) string {
 	trimmed := strings.TrimSpace(raw)
@@ -47,6 +74,28 @@ func isWantedDarwinPlistKey(key string) bool {
 	}
 }
 
+func wantedDarwinPlistKeyBytes(raw []byte) (string, bool) {
+	if len(raw) < minWantedDarwinPlistKeyLen || len(raw) > maxWantedDarwinPlistKeyLen {
+		return "", false
+	}
+	switch string(raw) {
+	case "CFBundleIdentifier":
+		return "CFBundleIdentifier", true
+	case "CFBundleDisplayName":
+		return "CFBundleDisplayName", true
+	case "CFBundleDisplayName-macos":
+		return "CFBundleDisplayName-macos", true
+	case "CFBundleName":
+		return "CFBundleName", true
+	case "CFBundleName-macos":
+		return "CFBundleName-macos", true
+	case "CFBundleExecutable":
+		return "CFBundleExecutable", true
+	default:
+		return "", false
+	}
+}
+
 func needsDarwinPlutilFallback(data []byte) bool {
 	if bytes.HasPrefix(data, []byte("bplist")) && !bytes.HasPrefix(data, []byte("bplist00")) {
 		return true
@@ -65,160 +114,22 @@ func parseDarwinPlistStringMap(data []byte) (map[string]string, bool) {
 	return parseDarwinXMLPlistStringMap(data)
 }
 
-func parseDarwinXMLPlistStringMap(data []byte) (map[string]string, bool) {
-	trimmed := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
-	dec := xml.NewDecoder(bytes.NewReader(trimmed))
-	dec.Strict = true
+type bplistStringStatus uint8
 
-	var (
-		values       = make(map[string]string, 6)
-		sawPlist     bool
-		inRootDict   bool
-		rootDictDone bool
-		depth        int
-		hasKey       bool
-		currentKey   string
-		tokens       int
-	)
-	for {
-		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, false
-		}
-		tokens++
-		if tokens > maxDarwinPlistTokens {
-			return nil, false
-		}
-		switch elem := tok.(type) {
-		case xml.StartElement:
-			depth++
-			if depth > maxDarwinPlistDepth {
-				return nil, false
-			}
-			switch depth {
-			case 1:
-				if sawPlist || elem.Name.Local != "plist" {
-					return nil, false
-				}
-				sawPlist = true
-			case 2:
-				if !sawPlist || rootDictDone || elem.Name.Local != "dict" {
-					return nil, false
-				}
-				inRootDict = true
-			case 3:
-				if !inRootDict {
-					return nil, false
-				}
-				if !hasKey {
-					if elem.Name.Local != "key" {
-						return nil, false
-					}
-					text, ok := readDarwinXMLElementText(dec, &tokens)
-					if !ok {
-						return nil, false
-					}
-					depth--
-					currentKey = text
-					hasKey = true
-					continue
-				}
-				if elem.Name.Local == "string" {
-					text, ok := readDarwinXMLElementText(dec, &tokens)
-					if !ok {
-						return nil, false
-					}
-					depth--
-					if isWantedDarwinPlistKey(currentKey) {
-						values[currentKey] = text
-					}
-					currentKey = ""
-					hasKey = false
-					continue
-				}
-				if !skipDarwinXMLElement(dec, &depth, &tokens) {
-					return nil, false
-				}
-				currentKey = ""
-				hasKey = false
-			default:
-				return nil, false
-			}
-		case xml.CharData:
-			if strings.TrimSpace(string(elem)) != "" {
-				return nil, false
-			}
-		case xml.EndElement:
-			if depth == 2 && inRootDict {
-				if hasKey {
-					return nil, false
-				}
-				inRootDict = false
-				rootDictDone = true
-			}
-			depth--
-			if depth < 0 {
-				return nil, false
-			}
-		}
-	}
-	if !sawPlist || !rootDictDone || depth != 0 || hasKey {
-		return nil, false
-	}
-	return values, true
-}
+const (
+	bplistStringNotString bplistStringStatus = iota
+	bplistStringMalformed
+	bplistStringValid
+)
 
-func readDarwinXMLElementText(dec *xml.Decoder, tokens *int) (string, bool) {
-	var buf strings.Builder
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return "", false
-		}
-		*tokens++
-		if *tokens > maxDarwinPlistTokens {
-			return "", false
-		}
-		switch t := tok.(type) {
-		case xml.CharData:
-			buf.Write(t)
-		case xml.EndElement:
-			return buf.String(), true
-		case xml.StartElement:
-			return "", false
-		}
-	}
-}
-
-func skipDarwinXMLElement(dec *xml.Decoder, depth, tokens *int) bool {
-	targetDepth := *depth - 1
-	for *depth > targetDepth {
-		tok, err := dec.Token()
-		if err != nil {
-			return false
-		}
-		*tokens++
-		if *tokens > maxDarwinPlistTokens {
-			return false
-		}
-		switch tok.(type) {
-		case xml.StartElement:
-			*depth++
-			if *depth > maxDarwinPlistDepth {
-				return false
-			}
-		case xml.EndElement:
-			*depth--
-		}
-	}
-	return true
+type bplistStringMeta struct {
+	kind  byte
+	pos   uint64
+	count uint64
 }
 
 func parseDarwinBinaryPlistStringMap(data []byte) (map[string]string, bool) {
-	if len(data) < 40 || !bytes.HasPrefix(data, []byte("bplist00")) {
+	if len(data) < 40 || int64(len(data)) > maxDarwinInfoPlistBytes || !bytes.HasPrefix(data, []byte("bplist00")) {
 		return nil, false
 	}
 	trailerStart := uint64(len(data) - 32)
@@ -261,6 +172,10 @@ func parseDarwinBinaryPlistStringMap(data []byte) (map[string]string, bool) {
 	keysStart := pos
 	valsStart := pos + refsBytes
 	values := make(map[string]string, 6)
+	var (
+		valCache map[uint64]string
+		budget   darwinPlistDecodeBudget
+	)
 	for i := uint64(0); i < count; i++ {
 		kPos := keysStart + i*uint64(objectRefSize)
 		vPos := valsStart + i*uint64(objectRefSize)
@@ -273,17 +188,48 @@ func parseDarwinBinaryPlistStringMap(data []byte) (map[string]string, bool) {
 		if !keyOffOK {
 			return nil, false
 		}
-		key, keyOK := readBplistString(data, keyOff, offsetTableOffset)
-		if !keyOK || !isWantedDarwinPlistKey(key) {
+		keyMeta, keyStatus := inspectBplistString(data, keyOff, offsetTableOffset)
+		if keyStatus == bplistStringMalformed {
+			return nil, false
+		}
+		if keyStatus != bplistStringValid {
+			continue
+		}
+		key, wanted := matchBplistWantedKey(data, keyMeta)
+		if !wanted {
 			continue
 		}
 		valOff, valOffOK := bplistObjectOffset(data, offsetTableOffset, offsetIntSize, valRef)
 		if !valOffOK {
 			return nil, false
 		}
-		if val, valOK := readBplistString(data, valOff, offsetTableOffset); valOK {
-			values[key] = val
+		if cached, hit := valCache[valOff]; hit {
+			values[key] = cached
+			continue
 		}
+		valMeta, valStatus := inspectBplistString(data, valOff, offsetTableOffset)
+		if valStatus == bplistStringMalformed {
+			return nil, false
+		}
+		if valStatus != bplistStringValid {
+			continue
+		}
+		maxValBytes, withinBudget := budget.nextValueLimit()
+		if !withinBudget {
+			return nil, false
+		}
+		val, valOK := decodeBplistStringValue(data, valMeta, maxValBytes)
+		if !valOK {
+			return nil, false
+		}
+		if !budget.record(len(val)) {
+			return nil, false
+		}
+		if valCache == nil {
+			valCache = make(map[uint64]string, 6)
+		}
+		valCache[valOff] = val
+		values[key] = val
 	}
 	return values, true
 }
@@ -336,191 +282,103 @@ func readBplistLength(data []byte, pos, limit uint64, lowNibble byte) (length, n
 	return val, pos + byteLen, true
 }
 
-func readBplistString(data []byte, off, limit uint64) (string, bool) {
+func inspectBplistString(data []byte, off, limit uint64) (bplistStringMeta, bplistStringStatus) {
 	if off >= limit {
-		return "", false
+		return bplistStringMeta{}, bplistStringMalformed
 	}
 	marker := data[off]
 	kind := marker & 0xF0
+	if kind != 0x50 && kind != 0x60 && kind != 0x70 {
+		return bplistStringMeta{}, bplistStringNotString
+	}
 	count, pos, ok := readBplistLength(data, off+1, limit, marker&0x0F)
-	if !ok || count > maxDarwinInfoPlistBytes {
-		return "", false
+	if !ok {
+		return bplistStringMeta{}, bplistStringMalformed
 	}
 	switch kind {
 	case 0x50, 0x70:
 		if count > limit-pos {
-			return "", false
+			return bplistStringMeta{}, bplistStringMalformed
 		}
-		return string(data[pos : pos+count]), true
 	case 0x60:
 		if count > (limit-pos)/2 {
-			return "", false
+			return bplistStringMeta{}, bplistStringMalformed
 		}
-		units := make([]uint16, count)
-		for i := uint64(0); i < count; i++ {
-			units[i] = binary.BigEndian.Uint16(data[pos+i*2 : pos+i*2+2])
+	}
+	return bplistStringMeta{kind: kind, pos: pos, count: count}, bplistStringValid
+}
+
+func matchBplistWantedKey(data []byte, meta bplistStringMeta) (string, bool) {
+	if meta.count < uint64(minWantedDarwinPlistKeyLen) || meta.count > uint64(maxWantedDarwinPlistKeyLen) {
+		return "", false
+	}
+	switch meta.kind {
+	case 0x50, 0x70:
+		return wantedDarwinPlistKeyBytes(data[meta.pos : meta.pos+meta.count])
+	case 0x60:
+		var ascii [maxWantedDarwinPlistKeyLen]byte
+		raw := data[meta.pos : meta.pos+meta.count*2]
+		for i := range int(meta.count) {
+			if raw[i*2] != 0 || raw[i*2+1] >= 0x80 {
+				return "", false
+			}
+			ascii[i] = raw[i*2+1]
 		}
-		return string(utf16.Decode(units)), true
+		return wantedDarwinPlistKeyBytes(ascii[:meta.count])
 	default:
 		return "", false
 	}
 }
 
-func parseDarwinStringsFile(data []byte) map[string]string {
-	if len(data) == 0 || int64(len(data)) > maxDarwinStringsFileBytes {
-		return nil
+func decodeBplistStringValue(data []byte, meta bplistStringMeta, maxBytes int) (string, bool) {
+	if maxBytes < 0 || meta.count > uint64(maxBytes) {
+		return "", false
 	}
-	if values, ok := parseDarwinPlistStringMap(data); ok {
-		return values
+	switch meta.kind {
+	case 0x50, 0x70:
+		return string(data[meta.pos : meta.pos+meta.count]), true
+	case 0x60:
+		return decodeUTF16Bytes(data[meta.pos:meta.pos+meta.count*2], binary.BigEndian, maxBytes)
+	default:
+		return "", false
 	}
-	text := decodeDarwinStringsText(data)
-	if text == "" {
-		return nil
-	}
-	values := make(map[string]string, 4)
-	pos := 0
-	n := len(text)
-	for pos < n {
-		pos = skipDarwinStringsWSAndComments(text, pos)
-		if pos >= n {
-			break
-		}
-		key, next, ok := readDarwinStringsToken(text, pos)
-		if !ok {
-			break
-		}
-		pos = skipDarwinStringsWSAndComments(text, next)
-		if pos >= n || text[pos] != '=' {
-			break
-		}
-		pos = skipDarwinStringsWSAndComments(text, pos+1)
-		val, next, ok := readDarwinStringsToken(text, pos)
-		if !ok {
-			break
-		}
-		pos = skipDarwinStringsWSAndComments(text, next)
-		if pos < n && text[pos] == ';' {
-			pos++
-		}
-		if isWantedDarwinPlistKey(key) {
-			values[key] = val
-		}
-	}
-	return values
 }
 
-func decodeDarwinStringsText(data []byte) string {
-	if len(data) >= 2 && data[0] == 0xFE && data[1] == 0xFF {
-		return decodeDarwinUTF16(data[2:], binary.BigEndian)
+func decodeUTF16Bytes(b []byte, order binary.ByteOrder, maxOutBytes int) (string, bool) {
+	if len(b)%2 != 0 {
+		return "", false
 	}
-	if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xFE {
-		return decodeDarwinUTF16(data[2:], binary.LittleEndian)
+	n := len(b)
+	if n == 0 {
+		return "", true
 	}
-	if bytes.HasPrefix(data, []byte{0xEF, 0xBB, 0xBF}) {
-		data = data[3:]
+	if n/2 > maxOutBytes {
+		return "", false
 	}
-	return string(data)
-}
-
-func decodeDarwinUTF16(b []byte, order binary.ByteOrder) string {
-	count := len(b) / 2
-	units := make([]uint16, count)
-	for i := range count {
-		units[i] = order.Uint16(b[i*2 : i*2+2])
-	}
-	return string(utf16.Decode(units))
-}
-
-func skipDarwinStringsWSAndComments(s string, pos int) int {
-	n := len(s)
-	for pos < n {
-		switch s[pos] {
-		case ' ', '\t', '\r', '\n':
-			pos++
-		case '/':
-			if pos+1 < n && s[pos+1] == '/' {
-				pos += 2
-				for pos < n && s[pos] != '\n' {
-					pos++
-				}
-				continue
+	var buf strings.Builder
+	buf.Grow(min(n/2, maxOutBytes))
+	for i := 0; i < n; i += 2 {
+		u1 := order.Uint16(b[i : i+2])
+		var r rune
+		switch {
+		case u1 < 0xD800 || u1 >= 0xE000:
+			r = rune(u1)
+		case u1 < 0xDC00 && i+2 < n:
+			u2 := order.Uint16(b[i+2 : i+4])
+			if u2 >= 0xDC00 && u2 < 0xE000 {
+				r = utf16.DecodeRune(rune(u1), rune(u2))
+				i += 2
+			} else {
+				r = unicode.ReplacementChar
 			}
-			if pos+1 < n && s[pos+1] == '*' {
-				pos += 2
-				for pos+1 < n && (s[pos] != '*' || s[pos+1] != '/') {
-					pos++
-				}
-				if pos+1 < n {
-					pos += 2
-				} else {
-					pos = n
-				}
-				continue
-			}
-			return pos
 		default:
-			return pos
+			r = unicode.ReplacementChar
 		}
-	}
-	return pos
-}
-
-func readDarwinStringsToken(s string, pos int) (token string, next int, ok bool) {
-	n := len(s)
-	if pos >= n {
-		return "", pos, false
-	}
-	if s[pos] == '"' {
-		pos++
-		var buf strings.Builder
-		for pos < n {
-			ch := s[pos]
-			if ch == '"' {
-				return buf.String(), pos + 1, true
-			}
-			if ch == '\\' && pos+1 < n {
-				pos++
-				switch s[pos] {
-				case 'n':
-					buf.WriteByte('\n')
-				case 'r':
-					buf.WriteByte('\r')
-				case 't':
-					buf.WriteByte('\t')
-				case '\\', '"':
-					buf.WriteByte(s[pos])
-				case 'U', 'u':
-					if pos+4 < n {
-						if code, err := strconv.ParseUint(s[pos+1:pos+5], 16, 16); err == nil {
-							buf.WriteRune(rune(code))
-							pos += 4
-						} else {
-							buf.WriteByte(s[pos])
-						}
-					} else {
-						buf.WriteByte(s[pos])
-					}
-				default:
-					buf.WriteByte(s[pos])
-				}
-				pos++
-				continue
-			}
-			buf.WriteByte(ch)
-			pos++
+		rLen := utf8.RuneLen(r)
+		if buf.Len()+rLen > maxOutBytes {
+			return "", false
 		}
-		return "", pos, false
+		buf.WriteRune(r)
 	}
-	start := pos
-	for pos < n {
-		ch := s[pos]
-		if ch == '=' || ch == ';' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
-			break
-		}
-		pos++
-	}
-	if pos == start {
-		return "", pos, false
-	}
-	return s[start:pos], pos, true
+	return buf.String(), true
 }
