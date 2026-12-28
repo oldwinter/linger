@@ -221,7 +221,6 @@ export function VoiceVocabularyAndLanguagesSection({
     ) => PlannedPatch,
     errorMessage: string,
     options?: {
-      readonly forceFresh?: boolean;
       readonly skipEnsureFresh?: boolean;
     },
   ): Promise<VocabularyMutationOutcome> {
@@ -241,9 +240,7 @@ export function VoiceVocabularyAndLanguagesSection({
         async ({ ensureFreshSettings, publishSettings }) => {
           const latestSettings = options?.skipEnsureFresh
             ? settings
-            : await ensureFreshSettings(client, settings, {
-                forceFresh: options?.forceFresh,
-              });
+            : await ensureFreshSettings(client, settings);
           const planned = planAction(requestTenantId, latestSettings);
           if (planned.kind !== "patch") {
             return planned;
@@ -344,7 +341,6 @@ export function VoiceVocabularyAndLanguagesSection({
           t,
         ),
       t(m.vocabSaveFailed),
-      { forceFresh: true },
     );
   }
 

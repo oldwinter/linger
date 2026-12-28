@@ -144,16 +144,14 @@ export function localSpeechActionMutationKey(
   return ["teamhub", tenantId, "local-speech-action", computerId] as const;
 }
 
-let globalVoiceSettingsRevision = 1;
 let globalVoiceSettingsWriteEpoch = 0;
-let evictedHighWaterRevision = 1;
-let globalLocalModelLifecycleGen = 0;
+let globalLocalModelLifecycleSeq = 0;
+let nextLocalModelCleanupId = 0;
+let nextLocalModelActionLockId = 0;
 
 interface TenantVoiceSettingsCoordinator {
   activeReaders: number;
-  authoritativeRevision: number;
   inFlightWriters: number;
-  needsReconcile: boolean;
   tail: Promise<void> | null;
   writeEpoch: number;
 }
@@ -163,111 +161,26 @@ const voiceSettingsCoordinatorByTenant = new Map<
   TenantVoiceSettingsCoordinator
 >();
 
-interface InstalledVoiceSettingsRevision {
-  readonly data: TeamHubVoiceSettings;
-  readonly dataUpdatedAt: number;
-  readonly revision: number;
-}
-
-interface TrackedVoiceSettingsQuery {
-  readonly state: {
-    readonly data?: unknown;
-    readonly dataUpdatedAt: number;
-    readonly fetchStatus?: string;
-    readonly isInvalidated?: boolean;
-  };
-}
-
-/**
- * Binds each authoritative revision directly to the TanStack Query object
- * instance and its verified installed data identity/timestamp. Removing or
- * replacing a query produces a new Query instance (letting the old WeakMap
- * entry be GC'd even on a long-lived QueryClient), while invalidation,
- * external setQueryData, resetQueries, custom structuralSharing, or
- * reentrant QueryCache subscribers fail verification so subsequent writes
- * always reconcile from the server.
- */
-const revisionByVoiceSettingsQuery = new WeakMap<
-  object,
-  InstalledVoiceSettingsRevision
->();
-
-function cloneVoiceSettingsSnapshot(value: unknown): unknown {
+function cloneVoiceSettingsSnapshot<T>(value: T): T {
   if (value === null || typeof value !== "object") {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => cloneVoiceSettingsSnapshot(item));
+    return value.map((item) => cloneVoiceSettingsSnapshot(item)) as T;
   }
-  const out = Object.create(null) as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
   for (const key of Object.keys(value)) {
     const entry = (value as Record<string, unknown>)[key];
     if (entry !== undefined) {
-      out[key] = cloneVoiceSettingsSnapshot(entry);
+      Object.defineProperty(out, key, {
+        configurable: true,
+        enumerable: true,
+        value: cloneVoiceSettingsSnapshot(entry),
+        writable: true,
+      });
     }
   }
-  return out;
-}
-
-function areVoiceSettingsEqual(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) {
-    return true;
-  }
-  if (
-    left === null ||
-    right === null ||
-    typeof left !== "object" ||
-    typeof right !== "object"
-  ) {
-    return false;
-  }
-  if (Array.isArray(left) || Array.isArray(right)) {
-    if (!Array.isArray(left) || !Array.isArray(right)) {
-      return false;
-    }
-    if (left.length !== right.length) {
-      return false;
-    }
-    for (let index = 0; index < left.length; index += 1) {
-      if (!areVoiceSettingsEqual(left[index], right[index])) {
-        return false;
-      }
-    }
-    return true;
-  }
-  const leftRecord = left as Record<string, unknown>;
-  const rightRecord = right as Record<string, unknown>;
-  const leftKeys = Object.keys(leftRecord).filter(
-    (key) => leftRecord[key] !== undefined,
-  );
-  const rightKeys = Object.keys(rightRecord).filter(
-    (key) => rightRecord[key] !== undefined,
-  );
-  if (leftKeys.length !== rightKeys.length) {
-    return false;
-  }
-  for (const key of leftKeys) {
-    if (!Object.prototype.hasOwnProperty.call(rightRecord, key)) {
-      return false;
-    }
-    if (!areVoiceSettingsEqual(leftRecord[key], rightRecord[key])) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function findVoiceSettingsQuery(
-  queryClient: QueryClient,
-  tenantId: string,
-): TrackedVoiceSettingsQuery | undefined {
-  if (typeof queryClient.getQueryCache !== "function") {
-    return undefined;
-  }
-  return queryClient.getQueryCache().find({
-    exact: true,
-    queryKey: voiceSettingsQueryKey(tenantId),
-  });
+  return out as T;
 }
 
 function getOrCreateVoiceSettingsCoordinator(
@@ -277,23 +190,13 @@ function getOrCreateVoiceSettingsCoordinator(
   if (!state) {
     state = {
       activeReaders: 0,
-      authoritativeRevision: evictedHighWaterRevision,
       inFlightWriters: 0,
-      needsReconcile: false,
       tail: null,
       writeEpoch: globalVoiceSettingsWriteEpoch,
     };
     voiceSettingsCoordinatorByTenant.set(tenantId, state);
   }
   return state;
-}
-
-function bumpAuthoritativeRevision(
-  state: TenantVoiceSettingsCoordinator,
-): number {
-  globalVoiceSettingsRevision += 1;
-  state.authoritativeRevision = globalVoiceSettingsRevision;
-  return state.authoritativeRevision;
 }
 
 function bumpWriteEpoch(state: TenantVoiceSettingsCoordinator): void {
@@ -307,12 +210,8 @@ function maybeEvictVoiceSettingsCoordinator(tenantId: string): void {
   if (
     entry.activeReaders === 0 &&
     entry.inFlightWriters === 0 &&
-    !entry.needsReconcile &&
     entry.tail === null
   ) {
-    if (entry.authoritativeRevision > evictedHighWaterRevision) {
-      evictedHighWaterRevision = entry.authoritativeRevision;
-    }
     voiceSettingsCoordinatorByTenant.delete(tenantId);
   }
 }
@@ -330,15 +229,10 @@ async function fetchVoiceSettingsRaw(
   );
 }
 
-export interface EnsureFreshVoiceSettingsOptions {
-  readonly forceFresh?: boolean;
-}
-
 export interface VoiceSettingsMutationContext {
   ensureFreshSettings: (
     client: TeamHubClient,
     fallback: TeamHubVoiceSettings,
-    options?: EnsureFreshVoiceSettingsOptions,
   ) => Promise<TeamHubVoiceSettings>;
   getLatestSettings: (fallback: TeamHubVoiceSettings) => TeamHubVoiceSettings;
   publishSettings: (updated: TeamHubVoiceSettings) => Promise<void>;
@@ -346,11 +240,10 @@ export interface VoiceSettingsMutationContext {
 
 /**
  * Serializes all voice-settings writes per tenant in strict FIFO order,
- * cancels overlapping GET refetches, binds authoritative revisions to the
- * installed Query instance and verified data identity so invalidated,
- * unverified, lagging, restored, or reentrantly replaced caches cannot
- * overwrite acknowledged writes, and reconciles ambiguous failures before
- * subsequent replacement writes.
+ * cancels overlapping GET refetches, and performs an unconditional fresh
+ * server GET with an unaliased local deep clone for every read-modify-write
+ * operation so stale caches, cross-tab edits, or mutating QueryCache
+ * subscribers / structuralSharing callbacks can never corrupt writes.
  */
 export function enqueueVoiceSettingsMutation<T>(
   queryClient: QueryClient | undefined,
@@ -364,110 +257,32 @@ export function enqueueVoiceSettingsMutation<T>(
 
   const run = async (): Promise<T> => {
     bumpWriteEpoch(state);
-    const preCancelQuery = queryClient
-      ? findVoiceSettingsQuery(queryClient, tenantId)
-      : undefined;
-    const hadInvalidationOrFetchBeforeCancel = Boolean(
-      preCancelQuery?.state.isInvalidated ||
-      preCancelQuery?.state.fetchStatus === "fetching",
-    );
-    if (hadInvalidationOrFetchBeforeCancel && preCancelQuery) {
-      revisionByVoiceSettingsQuery.delete(preCancelQuery);
-    }
     if (queryClient) {
       await queryClient.cancelQueries({ queryKey });
     }
-    const installAuthoritativeIntoCache = async (
-      updated: TeamHubVoiceSettings,
-      revision: number,
-    ): Promise<boolean> => {
-      if (!queryClient) {
-        return false;
-      }
-      await queryClient.cancelQueries({ queryKey });
-      const expectedSnapshot = cloneVoiceSettingsSnapshot(updated);
-      const epochBeforeSet = globalVoiceSettingsWriteEpoch;
-      queryClient.setQueryData(queryKey, updated);
-      const installedQuery = findVoiceSettingsQuery(queryClient, tenantId);
-      const installedData =
-        queryClient.getQueryData<TeamHubVoiceSettings>(queryKey);
-      const verified =
-        globalVoiceSettingsWriteEpoch === epochBeforeSet &&
-        installedQuery !== undefined &&
-        !installedQuery.state.isInvalidated &&
-        installedQuery.state.fetchStatus !== "fetching" &&
-        installedData !== undefined &&
-        installedQuery.state.data === installedData &&
-        areVoiceSettingsEqual(installedData, expectedSnapshot);
-      if (verified) {
-        revisionByVoiceSettingsQuery.set(installedQuery, {
-          data: installedData,
-          dataUpdatedAt: installedQuery.state.dataUpdatedAt,
-          revision,
-        });
-        return true;
-      }
-      if (installedQuery) {
-        revisionByVoiceSettingsQuery.delete(installedQuery);
-      }
-      state.needsReconcile = true;
-      return false;
-    };
     const context: VoiceSettingsMutationContext = {
-      ensureFreshSettings: async (client, _fallback, options) => {
-        const cached =
-          queryClient?.getQueryData<TeamHubVoiceSettings>(queryKey);
-        const requiredRevision = Math.max(
-          1,
-          state.authoritativeRevision,
-          evictedHighWaterRevision,
-        );
-        const currentQuery = queryClient
-          ? findVoiceSettingsQuery(queryClient, tenantId)
-          : undefined;
-        const installedEntry = currentQuery
-          ? revisionByVoiceSettingsQuery.get(currentQuery)
-          : undefined;
-        const cacheMatchesAuthoritative =
-          !options?.forceFresh &&
-          !hadInvalidationOrFetchBeforeCancel &&
-          currentQuery !== undefined &&
-          !currentQuery.state.isInvalidated &&
-          currentQuery.state.fetchStatus !== "fetching" &&
-          installedEntry !== undefined &&
-          installedEntry.revision >= requiredRevision &&
-          installedEntry.data === cached &&
-          installedEntry.dataUpdatedAt === currentQuery.state.dataUpdatedAt;
-        const requiresReconcile =
-          Boolean(options?.forceFresh) ||
-          state.needsReconcile ||
-          !queryClient ||
-          cached === undefined ||
-          !cacheMatchesAuthoritative;
-        if (!requiresReconcile) {
-          return cached;
+      ensureFreshSettings: async (client) => {
+        const raw = await fetchVoiceSettingsRaw(client, tenantId);
+        // Capture an independent unaliased deep clone before touching
+        // QueryCache so in-place structuralSharing or mutating subscribers
+        // cannot alter the authoritative snapshot used by this write.
+        const authoritative = cloneVoiceSettingsSnapshot(raw);
+        if (queryClient) {
+          await queryClient.cancelQueries({ queryKey });
+          queryClient.setQueryData(queryKey, cloneVoiceSettingsSnapshot(raw));
         }
-        const fresh = await fetchVoiceSettingsRaw(client, tenantId);
-        const installed = await installAuthoritativeIntoCache(
-          fresh,
-          requiredRevision,
-        );
-        if (installed) {
-          state.needsReconcile = false;
-        }
-        return fresh;
+        return authoritative;
       },
       getLatestSettings: (fallback) =>
         queryClient?.getQueryData<TeamHubVoiceSettings>(queryKey) ?? fallback,
       publishSettings: async (updated) => {
-        const revision = bumpAuthoritativeRevision(state);
         bumpWriteEpoch(state);
-        const installed = await installAuthoritativeIntoCache(
-          updated,
-          revision,
-        );
-        if (installed) {
-          state.needsReconcile = false;
+        if (queryClient) {
+          await queryClient.cancelQueries({ queryKey });
+          queryClient.setQueryData(
+            queryKey,
+            cloneVoiceSettingsSnapshot(updated),
+          );
         }
       },
     };
@@ -476,8 +291,6 @@ export function enqueueVoiceSettingsMutation<T>(
       return await task(context);
     } catch (error) {
       failed = true;
-      state.needsReconcile = true;
-      bumpAuthoritativeRevision(state);
       bumpWriteEpoch(state);
       throw error;
     } finally {
@@ -504,132 +317,422 @@ export function enqueueVoiceSettingsMutation<T>(
   return result;
 }
 
-export interface PendingRemovedModelCleanup {
+export type LocalModelInFlightActionKind = "download" | "remove" | "use";
+
+export interface LocalModelInFlightActionLock {
+  readonly action: LocalModelInFlightActionKind;
   readonly computerId: string;
-  readonly generation: number;
+  readonly lockId: number;
   readonly modelId: string;
-  readonly observedAbsent?: boolean;
-  readonly removedObservedAt?: string;
+  readonly startedAtSeq: number;
+  readonly tenantId: string;
+}
+
+export interface PendingRemovedModelCleanup {
+  readonly cleanupId: number;
+  readonly computerId: string;
+  readonly createdAtSeq: number;
+  readonly modelId: string;
   readonly tenantId: string;
 }
 
 export interface LocalModelCleanupSnapshot {
+  readonly inFlightByTarget: ReadonlyMap<string, LocalModelInFlightActionKind>;
   readonly pending: readonly PendingRemovedModelCleanup[];
   readonly retrying: boolean;
 }
 
-interface TenantLocalModelCleanupEntry {
+interface UnconfirmedDownloadRecord {
+  readonly acceptedAtMs: number;
+  readonly startedAtSeq: number;
+}
+
+interface TenantLocalModelStoreEntry {
+  readonly activeInitialCleanups: Map<number, PendingRemovedModelCleanup>;
+  readonly inFlightActions: Map<string, LocalModelInFlightActionLock>;
   inFlightCleanups: number;
-  readonly latestGenByTarget: Map<string, number>;
   readonly listeners: Set<() => void>;
   pending: PendingRemovedModelCleanup[];
   retrying: boolean;
   snapshot: LocalModelCleanupSnapshot;
-  readonly tenantId: string;
+  readonly unconfirmedDownloads: Map<string, UnconfirmedDownloadRecord>;
 }
 
+const UNCONFIRMED_DOWNLOAD_TTL_MS = 60_000;
+
+const EMPTY_IN_FLIGHT_MAP: ReadonlyMap<string, LocalModelInFlightActionKind> =
+  new Map();
+
 const EMPTY_LOCAL_MODEL_CLEANUP_SNAPSHOT: LocalModelCleanupSnapshot = {
+  inFlightByTarget: EMPTY_IN_FLIGHT_MAP,
   pending: [],
   retrying: false,
 };
 
-const cleanupStoreByQueryClient = new WeakMap<
+const localModelStoreByQueryClient = new WeakMap<
   QueryClient,
-  Map<string, TenantLocalModelCleanupEntry>
+  Map<string, TenantLocalModelStoreEntry>
 >();
 
-const activeCleanupEntriesByTenant = new Map<
+const weakRefByQueryClient = new WeakMap<QueryClient, WeakRef<QueryClient>>();
+const knownCleanupClientRefs = new Set<WeakRef<QueryClient>>();
+const cleanupClientFinalizer =
+  typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry<WeakRef<QueryClient>>((ref) => {
+        knownCleanupClientRefs.delete(ref);
+      })
+    : undefined;
+
+interface InFlightReinstallOrActivationRecord {
+  readonly opId: number;
+  readonly startedAtSeq: number;
+}
+
+/**
+ * Tracks ONLY actively executing download/activation operations (deleted in
+ * finally so idle count is strictly 0) for cross-client Fail-Closed gating.
+ */
+const activeReinstallOrActivationByTenantTarget = new Map<
   string,
-  Set<TenantLocalModelCleanupEntry>
+  Map<number, InFlightReinstallOrActivationRecord>
 >();
 
 function localModelTargetKey(computerId: string, modelId: string): string {
   return `${computerId}\u0000${modelId}`;
 }
 
-function getOrCreateCleanupEntry(
+function localModelActionKey(
+  computerId: string,
+  modelId: string,
+  action: LocalModelInFlightActionKind,
+): string {
+  return `${computerId}\u0000${modelId}\u0000${action}`;
+}
+
+function globalTenantTargetKey(
+  tenantId: string,
+  computerId: string,
+  modelId: string,
+): string {
+  return `${tenantId}\u0000${computerId}\u0000${modelId}`;
+}
+
+function registerWeakQueryClient(queryClient: QueryClient): void {
+  let ref = weakRefByQueryClient.get(queryClient);
+  if (!ref) {
+    ref = new WeakRef(queryClient);
+    weakRefByQueryClient.set(queryClient, ref);
+    cleanupClientFinalizer?.register(queryClient, ref);
+  }
+  knownCleanupClientRefs.add(ref);
+}
+
+function pruneDeadWeakQueryClients(): void {
+  for (const ref of knownCleanupClientRefs) {
+    if (ref.deref() === undefined) {
+      knownCleanupClientRefs.delete(ref);
+    }
+  }
+}
+
+function trackInFlightReinstallOrActivation(
+  tenantId: string,
+  computerId: string,
+  modelId: string,
+  startedAtSeq: number,
+): () => void {
+  const key = globalTenantTargetKey(tenantId, computerId, modelId);
+  const opId = ++nextLocalModelActionLockId;
+  let ops = activeReinstallOrActivationByTenantTarget.get(key);
+  if (!ops) {
+    ops = new Map<number, InFlightReinstallOrActivationRecord>();
+    activeReinstallOrActivationByTenantTarget.set(key, ops);
+  }
+  ops.set(opId, { opId, startedAtSeq });
+  return () => {
+    const current = activeReinstallOrActivationByTenantTarget.get(key);
+    if (!current) return;
+    current.delete(opId);
+    if (current.size === 0) {
+      activeReinstallOrActivationByTenantTarget.delete(key);
+    }
+  };
+}
+
+function hasNewerInFlightReinstallOrActivation(
+  tenantId: string,
+  computerId: string,
+  modelId: string,
+  cleanupCreatedAtSeq: number,
+): boolean {
+  const ops = activeReinstallOrActivationByTenantTarget.get(
+    globalTenantTargetKey(tenantId, computerId, modelId),
+  );
+  if (!ops) return false;
+  for (const record of ops.values()) {
+    if (record.startedAtSeq > cleanupCreatedAtSeq) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getOrCreateLocalModelEntry(
   queryClient: QueryClient,
   tenantId: string,
-): TenantLocalModelCleanupEntry {
-  let tenantMap = cleanupStoreByQueryClient.get(queryClient);
+): TenantLocalModelStoreEntry {
+  registerWeakQueryClient(queryClient);
+  let tenantMap = localModelStoreByQueryClient.get(queryClient);
   if (!tenantMap) {
-    tenantMap = new Map<string, TenantLocalModelCleanupEntry>();
-    cleanupStoreByQueryClient.set(queryClient, tenantMap);
+    tenantMap = new Map<string, TenantLocalModelStoreEntry>();
+    localModelStoreByQueryClient.set(queryClient, tenantMap);
   }
   let entry = tenantMap.get(tenantId);
   if (!entry) {
     entry = {
+      activeInitialCleanups: new Map<number, PendingRemovedModelCleanup>(),
+      inFlightActions: new Map<string, LocalModelInFlightActionLock>(),
       inFlightCleanups: 0,
-      latestGenByTarget: new Map<string, number>(),
       listeners: new Set<() => void>(),
       pending: [],
       retrying: false,
       snapshot: EMPTY_LOCAL_MODEL_CLEANUP_SNAPSHOT,
-      tenantId,
+      unconfirmedDownloads: new Map<string, UnconfirmedDownloadRecord>(),
     };
     tenantMap.set(tenantId, entry);
   }
   return entry;
 }
 
-function syncActiveCleanupTracking(entry: TenantLocalModelCleanupEntry): void {
-  const isActive = entry.pending.length > 0 || entry.inFlightCleanups > 0;
-  let activeSet = activeCleanupEntriesByTenant.get(entry.tenantId);
-  if (isActive) {
-    if (!activeSet) {
-      activeSet = new Set<TenantLocalModelCleanupEntry>();
-      activeCleanupEntriesByTenant.set(entry.tenantId, activeSet);
-    }
-    activeSet.add(entry);
-    return;
-  }
-  if (activeSet) {
-    activeSet.delete(entry);
-    if (activeSet.size === 0) {
-      activeCleanupEntriesByTenant.delete(entry.tenantId);
+function pruneExpiredUnconfirmedDownloads(
+  entry: TenantLocalModelStoreEntry,
+): void {
+  const now = Date.now();
+  for (const [key, record] of entry.unconfirmedDownloads) {
+    if (now - record.acceptedAtMs > UNCONFIRMED_DOWNLOAD_TTL_MS) {
+      entry.unconfirmedDownloads.delete(key);
     }
   }
 }
 
-function commitCleanupSnapshot(entry: TenantLocalModelCleanupEntry): void {
+export function recordUnconfirmedLocalModelDownload(
+  queryClient: QueryClient,
+  tenantId: string,
+  computerId: string,
+  modelId: string,
+  startedAtSeq?: number,
+): void {
+  const entry = getOrCreateLocalModelEntry(queryClient, tenantId);
+  pruneExpiredUnconfirmedDownloads(entry);
+  const seq = startedAtSeq ?? ++globalLocalModelLifecycleSeq;
+  entry.unconfirmedDownloads.set(localModelTargetKey(computerId, modelId), {
+    acceptedAtMs: Date.now(),
+    startedAtSeq: seq,
+  });
+}
+
+export function clearUnconfirmedLocalModelDownload(
+  tenantId: string,
+  computerId: string,
+  modelId: string,
+  originatingQueryClient?: QueryClient,
+): void {
+  pruneDeadWeakQueryClients();
+  const key = localModelTargetKey(computerId, modelId);
+  const clientsToVisit = new Set<QueryClient>();
+  for (const ref of knownCleanupClientRefs) {
+    const client = ref.deref();
+    if (client) {
+      clientsToVisit.add(client);
+    }
+  }
+  if (originatingQueryClient) {
+    clientsToVisit.add(originatingQueryClient);
+  }
+  for (const client of clientsToVisit) {
+    const entry = localModelStoreByQueryClient.get(client)?.get(tenantId);
+    if (!entry) continue;
+    if (entry.unconfirmedDownloads.delete(key)) {
+      maybeEvictLocalModelEntry(client, tenantId);
+    }
+  }
+}
+
+function hasNewerUnconfirmedDownload(
+  tenantId: string,
+  computerId: string,
+  modelId: string,
+  cleanupCreatedAtSeq: number,
+  originatingQueryClient?: QueryClient,
+): boolean {
+  pruneDeadWeakQueryClients();
+  const key = localModelTargetKey(computerId, modelId);
+  const clientsToVisit = new Set<QueryClient>();
+  for (const ref of knownCleanupClientRefs) {
+    const client = ref.deref();
+    if (client) {
+      clientsToVisit.add(client);
+    }
+  }
+  if (originatingQueryClient) {
+    clientsToVisit.add(originatingQueryClient);
+  }
+  const now = Date.now();
+  for (const client of clientsToVisit) {
+    const entry = localModelStoreByQueryClient.get(client)?.get(tenantId);
+    if (!entry) continue;
+    const record = entry.unconfirmedDownloads.get(key);
+    if (!record) continue;
+    if (now - record.acceptedAtMs > UNCONFIRMED_DOWNLOAD_TTL_MS) {
+      entry.unconfirmedDownloads.delete(key);
+      maybeEvictLocalModelEntry(client, tenantId);
+      continue;
+    }
+    if (record.startedAtSeq > cleanupCreatedAtSeq) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildInFlightByTargetMap(
+  inFlightActions: ReadonlyMap<string, LocalModelInFlightActionLock>,
+): ReadonlyMap<string, LocalModelInFlightActionKind> {
+  if (inFlightActions.size === 0) {
+    return EMPTY_IN_FLIGHT_MAP;
+  }
+  const map = new Map<string, LocalModelInFlightActionKind>();
+  for (const lock of inFlightActions.values()) {
+    const targetKey = localModelTargetKey(lock.computerId, lock.modelId);
+    const existing = map.get(targetKey);
+    // Prioritize remove > download > use when rendering a row's pending badge.
+    if (
+      !existing ||
+      lock.action === "remove" ||
+      (lock.action === "download" && existing === "use")
+    ) {
+      map.set(targetKey, lock.action);
+    }
+  }
+  return map;
+}
+
+function commitLocalModelSnapshot(entry: TenantLocalModelStoreEntry): void {
+  const inFlightByTarget = buildInFlightByTargetMap(entry.inFlightActions);
   entry.snapshot =
-    entry.pending.length === 0 && !entry.retrying
+    entry.pending.length === 0 && !entry.retrying && inFlightByTarget.size === 0
       ? EMPTY_LOCAL_MODEL_CLEANUP_SNAPSHOT
       : {
+          inFlightByTarget,
           pending: [...entry.pending],
           retrying: entry.retrying,
         };
-  syncActiveCleanupTracking(entry);
   for (const listener of entry.listeners) {
     listener();
   }
 }
 
-function maybeEvictCleanupEntry(
+function maybeEvictLocalModelEntry(
   queryClient: QueryClient,
   tenantId: string,
 ): void {
-  const tenantMap = cleanupStoreByQueryClient.get(queryClient);
+  const tenantMap = localModelStoreByQueryClient.get(queryClient);
   const entry = tenantMap?.get(tenantId);
   if (!entry) return;
-  syncActiveCleanupTracking(entry);
+  pruneExpiredUnconfirmedDownloads(entry);
   if (
     entry.pending.length === 0 &&
+    entry.activeInitialCleanups.size === 0 &&
     !entry.retrying &&
     entry.inFlightCleanups === 0 &&
+    entry.inFlightActions.size === 0 &&
+    entry.unconfirmedDownloads.size === 0 &&
     entry.listeners.size === 0
   ) {
     tenantMap?.delete(tenantId);
+    if (tenantMap && tenantMap.size === 0) {
+      localModelStoreByQueryClient.delete(queryClient);
+      const ref = weakRefByQueryClient.get(queryClient);
+      if (ref) {
+        knownCleanupClientRefs.delete(ref);
+      }
+    }
   }
 }
 
-function isCleanupTargetCurrent(
-  entry: TenantLocalModelCleanupEntry,
-  target: PendingRemovedModelCleanup,
-): boolean {
-  const key = localModelTargetKey(target.computerId, target.modelId);
-  const latestGen = entry.latestGenByTarget.get(key);
-  return latestGen === undefined || latestGen === target.generation;
+export function getInFlightLocalModelAction(
+  snapshot: LocalModelCleanupSnapshot,
+  computerId: string,
+  modelId: string,
+): LocalModelInFlightActionKind | undefined {
+  return snapshot.inFlightByTarget.get(
+    localModelTargetKey(computerId, modelId),
+  );
+}
+
+const releaseGlobalOpByLockId = new Map<number, () => void>();
+
+export function acquireLocalModelInFlightAction(
+  queryClient: QueryClient,
+  tenantId: string,
+  computerId: string,
+  modelId: string,
+  action: LocalModelInFlightActionKind,
+): LocalModelInFlightActionLock | null {
+  const entry = getOrCreateLocalModelEntry(queryClient, tenantId);
+  const actionKey = localModelActionKey(computerId, modelId, action);
+  if (entry.inFlightActions.has(actionKey)) {
+    return null;
+  }
+  globalLocalModelLifecycleSeq += 1;
+  const startedAtSeq = globalLocalModelLifecycleSeq;
+  const lockId = ++nextLocalModelActionLockId;
+  const lock: LocalModelInFlightActionLock = {
+    action,
+    computerId,
+    lockId,
+    modelId,
+    startedAtSeq,
+    tenantId,
+  };
+  entry.inFlightActions.set(actionKey, lock);
+  if (action === "download" || action === "use") {
+    const releaseGlobal = trackInFlightReinstallOrActivation(
+      tenantId,
+      computerId,
+      modelId,
+      startedAtSeq,
+    );
+    releaseGlobalOpByLockId.set(lockId, releaseGlobal);
+  }
+  commitLocalModelSnapshot(entry);
+  return lock;
+}
+
+export function releaseLocalModelInFlightAction(
+  queryClient: QueryClient,
+  lock: LocalModelInFlightActionLock,
+): void {
+  const releaseGlobal = releaseGlobalOpByLockId.get(lock.lockId);
+  if (releaseGlobal) {
+    releaseGlobalOpByLockId.delete(lock.lockId);
+    releaseGlobal();
+  }
+  const entry = localModelStoreByQueryClient
+    .get(queryClient)
+    ?.get(lock.tenantId);
+  if (!entry) return;
+  const actionKey = localModelActionKey(
+    lock.computerId,
+    lock.modelId,
+    lock.action,
+  );
+  const existing = entry.inFlightActions.get(actionKey);
+  if (existing && existing.lockId === lock.lockId) {
+    entry.inFlightActions.delete(actionKey);
+    commitLocalModelSnapshot(entry);
+  }
+  maybeEvictLocalModelEntry(queryClient, lock.tenantId);
 }
 
 export function getLocalModelCleanupSnapshot(
@@ -637,7 +740,7 @@ export function getLocalModelCleanupSnapshot(
   tenantId: string,
 ): LocalModelCleanupSnapshot {
   return (
-    cleanupStoreByQueryClient.get(queryClient)?.get(tenantId)?.snapshot ??
+    localModelStoreByQueryClient.get(queryClient)?.get(tenantId)?.snapshot ??
     EMPTY_LOCAL_MODEL_CLEANUP_SNAPSHOT
   );
 }
@@ -647,11 +750,11 @@ export function subscribeLocalModelCleanup(
   tenantId: string,
   listener: () => void,
 ): () => void {
-  const entry = getOrCreateCleanupEntry(queryClient, tenantId);
+  const entry = getOrCreateLocalModelEntry(queryClient, tenantId);
   entry.listeners.add(listener);
   return () => {
     entry.listeners.delete(listener);
-    maybeEvictCleanupEntry(queryClient, tenantId);
+    maybeEvictLocalModelEntry(queryClient, tenantId);
   };
 }
 
@@ -660,119 +763,127 @@ export function recordLocalModelRemoval(
   tenantId: string,
   computerId: string,
   modelId: string,
-  removedObservedAt?: string,
 ): PendingRemovedModelCleanup {
-  const entry = getOrCreateCleanupEntry(queryClient, tenantId);
-  globalLocalModelLifecycleGen += 1;
-  const generation = globalLocalModelLifecycleGen;
-  const key = localModelTargetKey(computerId, modelId);
-  entry.latestGenByTarget.set(key, generation);
+  const entry = getOrCreateLocalModelEntry(queryClient, tenantId);
+  globalLocalModelLifecycleSeq += 1;
+  const createdAtSeq = globalLocalModelLifecycleSeq;
+  const cleanupId = ++nextLocalModelCleanupId;
+  const target: PendingRemovedModelCleanup = {
+    cleanupId,
+    computerId,
+    createdAtSeq,
+    modelId,
+    tenantId,
+  };
+  for (const [id, existing] of entry.activeInitialCleanups) {
+    if (existing.computerId === computerId && existing.modelId === modelId) {
+      entry.activeInitialCleanups.delete(id);
+    }
+  }
   const previousCount = entry.pending.length;
   entry.pending = entry.pending.filter(
     (item) => !(item.computerId === computerId && item.modelId === modelId),
   );
+  entry.activeInitialCleanups.set(cleanupId, target);
   if (entry.pending.length !== previousCount) {
-    commitCleanupSnapshot(entry);
+    commitLocalModelSnapshot(entry);
   }
-  return {
-    computerId,
-    generation,
-    modelId,
-    removedObservedAt,
-    tenantId,
-  };
+  return target;
 }
 
-export function markLocalModelCleanupObservedAbsent(
-  queryClient: QueryClient,
+/**
+ * Supersedes live cleanup targets strictly older than `operationStartedAtSeq`
+ * across all weakly known QueryClients, evicting every affected idle entry.
+ */
+function supersedeLocalModelCleanupsStartedBefore(
   tenantId: string,
   computerId: string,
   modelId: string,
+  operationStartedAtSeq: number,
+  originatingQueryClient?: QueryClient,
 ): void {
-  const entry = cleanupStoreByQueryClient.get(queryClient)?.get(tenantId);
-  if (!entry || entry.pending.length === 0) return;
-  let changed = false;
-  entry.pending = entry.pending.map((item) => {
-    if (
-      item.computerId === computerId &&
-      item.modelId === modelId &&
-      !item.observedAbsent
-    ) {
-      changed = true;
-      return { ...item, observedAbsent: true };
-    }
-    return item;
-  });
-  if (changed) {
-    commitCleanupSnapshot(entry);
-  }
-}
-
-export function supersedeLocalModelCleanup(
-  tenantId: string,
-  computerId: string,
-  modelId: string,
-  queryClient?: QueryClient,
-): void {
-  globalLocalModelLifecycleGen += 1;
-  const nextGen = globalLocalModelLifecycleGen;
-  const key = localModelTargetKey(computerId, modelId);
-  const entries = new Set<TenantLocalModelCleanupEntry>();
-  const activeSet = activeCleanupEntriesByTenant.get(tenantId);
-  if (activeSet) {
-    for (const item of activeSet) {
-      entries.add(item);
+  pruneDeadWeakQueryClients();
+  const clientsToVisit = new Set<QueryClient>();
+  for (const ref of knownCleanupClientRefs) {
+    const client = ref.deref();
+    if (client) {
+      clientsToVisit.add(client);
     }
   }
-  if (queryClient) {
-    const direct = cleanupStoreByQueryClient.get(queryClient)?.get(tenantId);
-    if (direct) {
-      entries.add(direct);
-    }
+  if (originatingQueryClient) {
+    clientsToVisit.add(originatingQueryClient);
   }
-  for (const entry of entries) {
-    entry.latestGenByTarget.set(key, nextGen);
+  for (const client of clientsToVisit) {
+    const entry = localModelStoreByQueryClient.get(client)?.get(tenantId);
+    if (!entry) continue;
+    let initialRemoved = false;
+    for (const [id, existing] of entry.activeInitialCleanups) {
+      if (
+        existing.computerId === computerId &&
+        existing.modelId === modelId &&
+        existing.createdAtSeq < operationStartedAtSeq
+      ) {
+        entry.activeInitialCleanups.delete(id);
+        initialRemoved = true;
+      }
+    }
     const before = entry.pending.length;
     entry.pending = entry.pending.filter(
-      (item) => !(item.computerId === computerId && item.modelId === modelId),
+      (item) =>
+        !(
+          item.computerId === computerId &&
+          item.modelId === modelId &&
+          item.createdAtSeq < operationStartedAtSeq
+        ),
     );
     if (entry.pending.length !== before) {
-      commitCleanupSnapshot(entry);
-    } else {
-      syncActiveCleanupTracking(entry);
+      commitLocalModelSnapshot(entry);
     }
-  }
-  if (queryClient) {
-    maybeEvictCleanupEntry(queryClient, tenantId);
+    if (entry.pending.length !== before || initialRemoved) {
+      maybeEvictLocalModelEntry(client, tenantId);
+    }
   }
 }
 
-function isRemovedModelReinstalledInView(
-  view: TeamHubLocalSpeechView | undefined,
+function isCleanupTargetLive(
+  entry: TenantLocalModelStoreEntry,
   target: PendingRemovedModelCleanup,
+  isRetry: boolean,
 ): boolean {
-  if (!view?.available) return false;
-  const model = voiceInventoryItems(view.models).find(
-    (item) => item.id === target.modelId,
-  );
-  if (!model) return false;
-  if (model.state === "downloading") {
-    return true;
+  if (isRetry) {
+    return entry.pending.some((item) => item.cleanupId === target.cleanupId);
   }
-  if (target.observedAbsent && model.state !== "absent") {
-    return true;
+  return entry.activeInitialCleanups.has(target.cleanupId);
+}
+
+type RetryInventoryVerdict = "absent" | "installed" | "uncertain";
+
+function classifyRetryInventoryModel(
+  view: TeamHubLocalSpeechView | undefined,
+  modelId: string,
+): RetryInventoryVerdict {
+  if (!view?.available || !Array.isArray(view.models)) {
+    return "uncertain";
+  }
+  const model = voiceInventoryItems(view.models).find(
+    (item) => item.id === modelId,
+  );
+  if (!model) {
+    return "uncertain";
+  }
+  if (model.state === "absent") {
+    return "absent";
   }
   if (
-    target.removedObservedAt !== undefined &&
-    view.observed_at !== undefined &&
-    view.observed_at > target.removedObservedAt &&
-    (model.state === "idle" ||
-      model.state === "loaded" ||
-      model.state === "loading")
+    model.state === "idle" ||
+    model.state === "loaded" ||
+    model.state === "loading"
   ) {
-    return true;
+    return "installed";
   }
-  return false;
+  // Provisional downloading/deleting/failed/unknown states fail closed so we
+  // neither clear a reinstalling model nor silently discard recovery.
+  return "uncertain";
 }
 
 export async function reconcileRemovedModelsCleanup({
@@ -790,84 +901,145 @@ export async function reconcileRemovedModelsCleanup({
   readonly targets: readonly PendingRemovedModelCleanup[];
   readonly tenantId: string;
 }): Promise<void> {
-  const entry = getOrCreateCleanupEntry(queryClient, tenantId);
-  if (isRetry) {
-    if (entry.retrying) return;
+  const existingEntry = localModelStoreByQueryClient
+    .get(queryClient)
+    ?.get(tenantId);
+  if (!existingEntry) {
+    return;
   }
-  const activeTargets = (
-    isRetry && targets.length === 0 ? entry.pending : targets
-  ).filter((target) => isCleanupTargetCurrent(entry, target));
-  if (activeTargets.length === 0) {
-    maybeEvictCleanupEntry(queryClient, tenantId);
+  if (isRetry && existingEntry.retrying) {
+    return;
+  }
+  const candidateTargets =
+    isRetry && targets.length === 0 ? existingEntry.pending : targets;
+  const liveTargets = candidateTargets.filter((target) =>
+    isCleanupTargetLive(existingEntry, target, isRetry),
+  );
+  if (liveTargets.length === 0) {
+    maybeEvictLocalModelEntry(queryClient, tenantId);
     return;
   }
   if (isRetry) {
-    entry.retrying = true;
-    commitCleanupSnapshot(entry);
+    existingEntry.retrying = true;
+    commitLocalModelSnapshot(existingEntry);
   }
-  entry.inFlightCleanups += 1;
-  syncActiveCleanupTracking(entry);
+  existingEntry.inFlightCleanups += 1;
   try {
     await enqueueVoiceSettingsMutation(
       queryClient,
       tenantId,
       async ({ ensureFreshSettings, publishSettings }) => {
-        const currentTargetsBeforeGet = activeTargets.filter((target) =>
-          isCleanupTargetCurrent(entry, target),
+        const liveBeforeGet = liveTargets.filter((target) =>
+          isCleanupTargetLive(existingEntry, target, isRetry),
         );
-        if (currentTargetsBeforeGet.length === 0) {
+        if (liveBeforeGet.length === 0) {
           return;
         }
-        const latestSettings = await ensureFreshSettings(
+        const initialSettings = await ensureFreshSettings(
           client,
           fallbackSettings,
-          { forceFresh: true },
         );
-        const currentTargets = currentTargetsBeforeGet.filter((target) =>
-          isCleanupTargetCurrent(entry, target),
+        const liveAfterFirstGet = liveBeforeGet.filter((target) =>
+          isCleanupTargetLive(existingEntry, target, isRetry),
         );
-        const matchedTarget = currentTargets.find((target) => {
+        const matchedTarget = liveAfterFirstGet.find((target) => {
           const matchesConfiguredComputer =
-            !latestSettings.local_computer_id ||
-            latestSettings.local_computer_id === target.computerId;
+            !initialSettings.local_computer_id ||
+            initialSettings.local_computer_id === target.computerId;
           return (
             matchesConfiguredComputer &&
-            latestSettings.local_model_id === target.modelId
+            initialSettings.local_model_id === target.modelId
           );
         });
         if (!matchedTarget) {
           return;
         }
-        const latestPendingEntry = entry.pending.find(
-          (item) =>
-            item.computerId === matchedTarget.computerId &&
-            item.modelId === matchedTarget.modelId &&
-            item.generation === matchedTarget.generation,
-        );
-        const effectiveTarget = latestPendingEntry ?? matchedTarget;
+        if (
+          hasNewerInFlightReinstallOrActivation(
+            tenantId,
+            matchedTarget.computerId,
+            matchedTarget.modelId,
+            matchedTarget.createdAtSeq,
+          ) ||
+          hasNewerUnconfirmedDownload(
+            tenantId,
+            matchedTarget.computerId,
+            matchedTarget.modelId,
+            matchedTarget.createdAtSeq,
+            queryClient,
+          )
+        ) {
+          throw new Error("LOCAL_MODEL_CLEANUP_DEFERRED_IN_FLIGHT");
+        }
         if (isRetry) {
+          const inventoryStartedAtSeq = ++globalLocalModelLifecycleSeq;
           const freshView = await teamHubData(
             client.api.GET(localSpeechPath, {
               params: {
                 path: {
-                  computerId: effectiveTarget.computerId,
+                  computerId: matchedTarget.computerId,
                   tenantId,
                 },
               },
             }),
-          ).catch(() => undefined);
-          if (isRemovedModelReinstalledInView(freshView, effectiveTarget)) {
-            supersedeLocalModelCleanup(
+          );
+          const verdict = classifyRetryInventoryModel(
+            freshView,
+            matchedTarget.modelId,
+          );
+          if (verdict === "uncertain") {
+            throw new Error("LOCAL_MODEL_CLEANUP_UNCERTAIN_INVENTORY");
+          }
+          if (verdict === "installed") {
+            clearUnconfirmedLocalModelDownload(
               tenantId,
-              effectiveTarget.computerId,
-              effectiveTarget.modelId,
+              matchedTarget.computerId,
+              matchedTarget.modelId,
+              queryClient,
+            );
+            supersedeLocalModelCleanupsStartedBefore(
+              tenantId,
+              matchedTarget.computerId,
+              matchedTarget.modelId,
+              inventoryStartedAtSeq,
               queryClient,
             );
             return;
           }
+          // Re-verify fresh voice settings AFTER the inventory GET returns so
+          // a concurrent switch to another model Y is never overwritten.
+          const recheckedSettings = await ensureFreshSettings(
+            client,
+            fallbackSettings,
+          );
+          const stillTargetsMatchedModel =
+            (!recheckedSettings.local_computer_id ||
+              recheckedSettings.local_computer_id ===
+                matchedTarget.computerId) &&
+            recheckedSettings.local_model_id === matchedTarget.modelId;
+          if (!stillTargetsMatchedModel) {
+            return;
+          }
         }
-        if (!isCleanupTargetCurrent(entry, effectiveTarget)) {
+        if (!isCleanupTargetLive(existingEntry, matchedTarget, isRetry)) {
           return;
+        }
+        if (
+          hasNewerInFlightReinstallOrActivation(
+            tenantId,
+            matchedTarget.computerId,
+            matchedTarget.modelId,
+            matchedTarget.createdAtSeq,
+          ) ||
+          hasNewerUnconfirmedDownload(
+            tenantId,
+            matchedTarget.computerId,
+            matchedTarget.modelId,
+            matchedTarget.createdAtSeq,
+            queryClient,
+          )
+        ) {
+          throw new Error("LOCAL_MODEL_CLEANUP_DEFERRED_IN_FLIGHT");
         }
         // The Human's Cloud or Local choice stays; only the removed model
         // stops being the saved one.
@@ -878,56 +1050,56 @@ export async function reconcileRemovedModelsCleanup({
         await refreshVoiceMediaPolicy(client, tenantId);
       },
     );
-    const resolvedByKey = new Map<string, number>();
-    for (const target of activeTargets) {
-      resolvedByKey.set(
-        localModelTargetKey(target.computerId, target.modelId),
-        target.generation,
-      );
+    const resolvedIds = new Set(liveTargets.map((target) => target.cleanupId));
+    for (const id of resolvedIds) {
+      existingEntry.activeInitialCleanups.delete(id);
     }
-    const before = entry.pending.length;
-    entry.pending = entry.pending.filter((item) => {
-      const resolvedGen = resolvedByKey.get(
-        localModelTargetKey(item.computerId, item.modelId),
-      );
-      return resolvedGen === undefined || item.generation > resolvedGen;
-    });
-    if (entry.pending.length !== before) {
-      commitCleanupSnapshot(entry);
+    const before = existingEntry.pending.length;
+    existingEntry.pending = existingEntry.pending.filter(
+      (item) => !resolvedIds.has(item.cleanupId),
+    );
+    if (existingEntry.pending.length !== before) {
+      commitLocalModelSnapshot(existingEntry);
     }
   } catch {
     let changed = false;
-    for (const target of activeTargets) {
-      if (!isCleanupTargetCurrent(entry, target)) {
+    for (const target of liveTargets) {
+      if (!isCleanupTargetLive(existingEntry, target, isRetry)) {
         continue;
       }
-      const existingIndex = entry.pending.findIndex(
-        (item) =>
-          item.computerId === target.computerId &&
-          item.modelId === target.modelId,
+      if (!isRetry) {
+        existingEntry.activeInitialCleanups.delete(target.cleanupId);
+      }
+      const alreadyPending = existingEntry.pending.some(
+        (item) => item.cleanupId === target.cleanupId,
       );
-      if (existingIndex === -1) {
-        entry.pending = [...entry.pending, target];
-        changed = true;
-      } else if (entry.pending[existingIndex]!.generation < target.generation) {
-        const next = [...entry.pending];
-        next[existingIndex] = target;
-        entry.pending = next;
+      if (!alreadyPending) {
+        existingEntry.pending = [
+          ...existingEntry.pending.filter(
+            (item) =>
+              !(
+                item.computerId === target.computerId &&
+                item.modelId === target.modelId
+              ),
+          ),
+          target,
+        ];
         changed = true;
       }
     }
     if (changed) {
-      commitCleanupSnapshot(entry);
+      commitLocalModelSnapshot(existingEntry);
     }
   } finally {
-    entry.inFlightCleanups = Math.max(0, entry.inFlightCleanups - 1);
+    existingEntry.inFlightCleanups = Math.max(
+      0,
+      existingEntry.inFlightCleanups - 1,
+    );
     if (isRetry) {
-      entry.retrying = false;
-      commitCleanupSnapshot(entry);
-    } else {
-      syncActiveCleanupTracking(entry);
+      existingEntry.retrying = false;
+      commitLocalModelSnapshot(existingEntry);
     }
-    maybeEvictCleanupEntry(queryClient, tenantId);
+    maybeEvictLocalModelEntry(queryClient, tenantId);
   }
 }
 
@@ -935,13 +1107,30 @@ export function getVoiceSettingsCoordinatorCountForTests(): number {
   return voiceSettingsCoordinatorByTenant.size;
 }
 
+export function getLocalModelStoreStatsForTests(queryClient?: QueryClient): {
+  readonly activeInFlightOps: number;
+  readonly clientTenantEntries: number;
+  readonly weakClientRefs: number;
+} {
+  pruneDeadWeakQueryClients();
+  return {
+    activeInFlightOps: activeReinstallOrActivationByTenantTarget.size,
+    clientTenantEntries: queryClient
+      ? (localModelStoreByQueryClient.get(queryClient)?.size ?? 0)
+      : 0,
+    weakClientRefs: knownCleanupClientRefs.size,
+  };
+}
+
 export function resetVoiceSettingsQueueForTests(): void {
   voiceSettingsCoordinatorByTenant.clear();
-  activeCleanupEntriesByTenant.clear();
-  globalVoiceSettingsRevision = 1;
+  knownCleanupClientRefs.clear();
+  activeReinstallOrActivationByTenantTarget.clear();
+  releaseGlobalOpByLockId.clear();
   globalVoiceSettingsWriteEpoch = 0;
-  evictedHighWaterRevision = 1;
-  globalLocalModelLifecycleGen = 0;
+  globalLocalModelLifecycleSeq = 0;
+  nextLocalModelCleanupId = 0;
+  nextLocalModelActionLockId = 0;
 }
 
 export function voiceSettingsQueryOptions(
@@ -953,15 +1142,13 @@ export function voiceSettingsQueryOptions(
       const state = getOrCreateVoiceSettingsCoordinator(tenantId);
       const startedWhileWriting = state.inFlightWriters > 0;
       const startWriteEpoch = state.writeEpoch;
-      const startAuthoritativeRevision = state.authoritativeRevision;
       state.activeReaders += 1;
       try {
         const fetched = await fetchVoiceSettingsRaw(client, tenantId, signal);
         const isStale =
           startedWhileWriting ||
           state.inFlightWriters > 0 ||
-          state.writeEpoch !== startWriteEpoch ||
-          state.authoritativeRevision !== startAuthoritativeRevision;
+          state.writeEpoch !== startWriteEpoch;
         if (isStale) {
           const cached = queryClient.getQueryData<TeamHubVoiceSettings>(
             voiceSettingsQueryKey(tenantId),
@@ -1105,40 +1292,66 @@ export async function activateLocalSpeechModel(
   modelId: string,
   queryClient?: QueryClient,
 ) {
-  return enqueueVoiceSettingsMutation(
-    queryClient,
+  // Capture lifecycle ordering when activation BEGINS so a delayed older
+  // activation response can never supersede a newer removal cleanup (P2-7),
+  // and track the in-flight activation so concurrent retries fail closed.
+  globalLocalModelLifecycleSeq += 1;
+  const startedAtSeq = globalLocalModelLifecycleSeq;
+  const releaseInFlight = trackInFlightReinstallOrActivation(
     tenantId,
-    async ({ publishSettings }) => {
-      supersedeLocalModelCleanup(tenantId, computerId, modelId, queryClient);
-      const settings = await putVoiceSettings(client, tenantId, {
-        local_computer_id: computerId,
-        local_model_id: modelId,
-        speech_provider: "local",
-      });
-      await publishSettings(settings);
-      supersedeLocalModelCleanup(tenantId, computerId, modelId, queryClient);
-      if (
-        !isRemoteAudio(queryClient, localSpeechQueryKey(tenantId, computerId))
-      ) {
-        await configureLocalComputerSpeech(
-          client,
+    computerId,
+    modelId,
+    startedAtSeq,
+  );
+  try {
+    return await enqueueVoiceSettingsMutation(
+      queryClient,
+      tenantId,
+      async ({ publishSettings }) => {
+        const settings = await putVoiceSettings(client, tenantId, {
+          local_computer_id: computerId,
+          local_model_id: modelId,
+          speech_provider: "local",
+        });
+        await publishSettings(settings);
+        clearUnconfirmedLocalModelDownload(
           tenantId,
           computerId,
-          settings,
           modelId,
+          queryClient,
         );
-        // Best-effort non-blocking prewarm so first-time runtime setup and weight
-        // loading happen before the user presses record.
-        void actOnLocalComputerSpeech(client, tenantId, computerId, {
-          action: "load",
-          model_id: modelId,
-          use_gpu: settings.use_gpu,
-        }).catch(() => undefined);
-      }
-      const policy = await refreshVoiceMediaPolicy(client, tenantId);
-      return { policy, settings };
-    },
-  );
+        supersedeLocalModelCleanupsStartedBefore(
+          tenantId,
+          computerId,
+          modelId,
+          startedAtSeq,
+          queryClient,
+        );
+        if (
+          !isRemoteAudio(queryClient, localSpeechQueryKey(tenantId, computerId))
+        ) {
+          await configureLocalComputerSpeech(
+            client,
+            tenantId,
+            computerId,
+            settings,
+            modelId,
+          );
+          // Best-effort non-blocking prewarm so first-time runtime setup and weight
+          // loading happen before the user presses record.
+          void actOnLocalComputerSpeech(client, tenantId, computerId, {
+            action: "load",
+            model_id: modelId,
+            use_gpu: settings.use_gpu,
+          }).catch(() => undefined);
+        }
+        const policy = await refreshVoiceMediaPolicy(client, tenantId);
+        return { policy, settings };
+      },
+    );
+  } finally {
+    releaseInFlight();
+  }
 }
 
 /**
