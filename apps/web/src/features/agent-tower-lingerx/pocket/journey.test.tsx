@@ -20,20 +20,25 @@ const stage = vi.hoisted(() => ({
     | { pocket: (target: "desk" | "cabinet" | "album" | "theatre") => void }
     | undefined,
 }));
-vi.mock("../stage-controller", () => ({
-  AgentTowerStageController: class {
-    constructor(_host: HTMLElement, events: typeof stage.events) {
-      stage.events = events;
-    }
-    bind(_key: string, el: HTMLElement | null) {
-      if (el) el.hidden = false;
-    }
-    updateScene = stage.update;
-    interact() {}
-    preview() {}
-    dispose() {}
-  },
-}));
+vi.mock("../stage-controller", async (original) => {
+  const actual = await original<typeof import("../stage-controller")>();
+  return {
+    ...actual,
+    AgentTowerStageController: class {
+      constructor(_host: HTMLElement, events: typeof stage.events) {
+        stage.events = events;
+      }
+      bind(_key: string, el: HTMLElement | null) {
+        if (el) el.hidden = false;
+      }
+      updateScene = stage.update;
+      interact() {}
+      preview() {}
+      reset() {}
+      dispose() {}
+    },
+  };
+});
 vi.mock("./theatre/venue", () => ({
   cast: ["band_01", "beat_12", "note_01"],
   openVenue: vi.fn(),

@@ -299,7 +299,13 @@ export function plan(input: Input, layout: Layout): Plan {
       width,
       depth,
       roof,
-      suites.map((r) => [r.id, r.floor, r.slots.map((s) => s.key)]),
+      suites.map((r) => [
+        r.id,
+        r.floor,
+        Math.round(r.x * 100),
+        Math.round(r.width * 100),
+        r.slots.length >= 5 ? 1 : 0,
+      ]),
     ]),
   };
 }
