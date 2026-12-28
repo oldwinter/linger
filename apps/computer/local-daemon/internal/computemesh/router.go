@@ -27,8 +27,7 @@ const (
 	defaultMaxRTTMs            = 250.0
 	defaultMaxPeers            = 1024
 	maxTrackedEndpointsPerPeer = 16
-	maxEndpointFloorsPerPeer   = 64
-	maxReanchoredExpiredTimes  = 8
+	maxRollbackIntervals       = 16
 )
 
 // RouterConfig controls peer freshness, circuit-breaker thresholds, and scoring weights.
@@ -102,41 +101,22 @@ type RouteDecision struct {
 	Candidates      []CandidateEvaluation `json:"candidates"`
 }
 
-type endpointKey struct {
-	source DiscoverySource
-	url    string
-}
-
 type timeInterval struct {
 	min time.Time
 	max time.Time
 }
 
-// rollbackAnchors tracks pre-rollback timestamps as up to
-// maxReanchoredExpiredTimes disjoint sorted intervals. When capacity is
-// exceeded, the two adjacent intervals with the smallest gap are merged so
-// distant clusters (e.g. a -2h rollback vs t0) never coalesce and the greatest
-// anchor is never lost.
+// rollbackAnchors tracks timestamps as up to maxRollbackIntervals disjoint
+// sorted intervals. When capacity is exceeded, the two adjacent intervals with
+// the smallest gap coalesce so distant clusters (e.g. a -2h rollback vs t0)
+// remain separate and the minimum and maximum bounds are never lost.
 type rollbackAnchors struct {
 	intervals []timeInterval
-}
-
-func (a *rollbackAnchors) isZero() bool {
-	return a == nil || len(a.intervals) == 0
 }
 
 func (a *rollbackAnchors) clear() {
 	if a != nil {
 		a.intervals = nil
-	}
-}
-
-func (a rollbackAnchors) clone() rollbackAnchors {
-	if len(a.intervals) == 0 {
-		return rollbackAnchors{}
-	}
-	return rollbackAnchors{
-		intervals: append([]timeInterval(nil), a.intervals...),
 	}
 }
 
@@ -187,7 +167,7 @@ func (a *rollbackAnchors) addInterval(lo, hi time.Time) {
 		out = append(out, timeInterval{min: lo, max: hi})
 	}
 
-	for len(out) > maxReanchoredExpiredTimes {
+	for len(out) > maxRollbackIntervals {
 		bestIdx := 0
 		bestGap := out[1].min.Sub(out[0].max)
 		for i := 1; i < len(out)-1; i++ {
@@ -209,17 +189,14 @@ func (a *rollbackAnchors) matches(ts, now time.Time) bool {
 		return false
 	}
 	for _, iv := range a.intervals {
-		if !iv.max.After(now) && !ts.After(iv.max) {
-			return true
-		}
-		if !ts.Before(iv.min) && !ts.After(iv.max) {
+		if !iv.min.After(now) && !ts.After(iv.max) {
 			return true
 		}
 	}
 	return false
 }
 
-func (a *rollbackAnchors) needsReconcile(now time.Time) bool {
+func (a *rollbackAnchors) needsPromote(now time.Time) bool {
 	if a == nil || now.IsZero() {
 		return false
 	}
@@ -231,174 +208,143 @@ func (a *rollbackAnchors) needsReconcile(now time.Time) bool {
 	return false
 }
 
-func (a *rollbackAnchors) promoteCaughtUp(now time.Time) time.Time {
-	if a == nil || now.IsZero() || len(a.intervals) == 0 {
-		return time.Time{}
-	}
-	var promoted time.Time
-	kept := a.intervals[:0]
-	for _, iv := range a.intervals {
-		if !iv.max.After(now) {
-			promoted = maxTime(promoted, iv.max)
-		} else {
-			kept = append(kept, iv)
-		}
-	}
-	if len(kept) == 0 {
-		a.intervals = nil
-	} else {
-		a.intervals = kept
-	}
-	return promoted
+// heartbeatFloor enforces monotonic peer-level LastSeenAt freshness across
+// expiries, live writes, supersessions, and nested clock rollbacks.
+type heartbeatFloor struct {
+	floorAt       time.Time       // monotonic current-window floor (<= now)
+	lastLiveAt    time.Time       // latest untimestamped live write (<= now)
+	pastCutoffs   rollbackAnchors // individual/coalesced cutoffs <= now (for rewind splitting)
+	futureAnchors rollbackAnchors // pre-rewind cutoffs / expired anchors > now (waiting for catch-up)
 }
 
-func (a *rollbackAnchors) mergeFrom(other *rollbackAnchors, now time.Time) time.Time {
-	if a == nil {
-		return time.Time{}
-	}
-	var promoted time.Time
-	if other != nil {
-		for _, iv := range other.intervals {
-			if !now.IsZero() && !iv.max.After(now) {
-				promoted = maxTime(promoted, iv.max)
-			} else {
-				a.addInterval(iv.min, iv.max)
-			}
-		}
-	}
-	promoted = maxTime(promoted, a.promoteCaughtUp(now))
-	return promoted
-}
-
-type freshnessFloor struct {
-	floorAt          time.Time       // monotonic floor in current clock window (<= now): highest timestamp expired, invalidated, or superseded
-	preRewindFloorAt time.Time       // prior-window floorAt shelved during a backward clock jump until clock catches up
-	lastLiveAt       time.Time       // latest untimestamped live write; re-anchored backward on clock rollback
-	reanchored       rollbackAnchors // pre-rollback anchors whose re-anchored sample expired or was superseded
-	lastTouched      uint64
-}
-
-func (f *freshnessFloor) isZero() bool {
-	return f == nil || (f.floorAt.IsZero() && f.preRewindFloorAt.IsZero() && f.lastLiveAt.IsZero() && f.reanchored.isZero())
-}
-
-func (f *freshnessFloor) advanceFloor(ts time.Time) {
+func (f *heartbeatFloor) addCutoff(ts, now time.Time) {
 	if f == nil || ts.IsZero() {
 		return
 	}
+	if !now.IsZero() && ts.After(now) {
+		f.futureAnchors.add(ts)
+		return
+	}
+	f.pastCutoffs.add(ts)
 	f.floorAt = maxTime(f.floorAt, ts)
 }
 
-func (f *freshnessFloor) needsReconcile(now time.Time) bool {
+func (f *heartbeatFloor) needsReconcile(now time.Time) bool {
 	if f == nil || now.IsZero() {
 		return false
 	}
-	if !f.floorAt.IsZero() && f.floorAt.After(now) {
-		return true
-	}
-	if !f.preRewindFloorAt.IsZero() && !f.preRewindFloorAt.After(now) {
-		return true
-	}
 	if !f.lastLiveAt.IsZero() && now.Before(f.lastLiveAt) {
 		return true
 	}
-	return f.reanchored.needsReconcile(now)
+	if !f.floorAt.IsZero() && f.floorAt.After(now) {
+		return true
+	}
+	return f.futureAnchors.needsPromote(now)
 }
 
-func (f *freshnessFloor) reconcile(now time.Time) {
+func (f *heartbeatFloor) reconcile(now time.Time) {
 	if f == nil || now.IsZero() {
 		return
 	}
-	if !f.floorAt.IsZero() && f.floorAt.After(now) {
-		f.preRewindFloorAt = maxTime(f.preRewindFloorAt, f.floorAt)
-		f.floorAt = time.Time{}
-	}
-	if !f.preRewindFloorAt.IsZero() && !f.preRewindFloorAt.After(now) {
-		f.advanceFloor(f.preRewindFloorAt)
-		f.preRewindFloorAt = time.Time{}
-	}
 	if !f.lastLiveAt.IsZero() && now.Before(f.lastLiveAt) {
+		f.futureAnchors.add(f.lastLiveAt)
 		f.lastLiveAt = now
 	}
-	f.advanceFloor(f.reanchored.promoteCaughtUp(now))
+	if !f.floorAt.IsZero() && f.floorAt.After(now) {
+		if len(f.pastCutoffs.intervals) == 0 {
+			f.futureAnchors.add(f.floorAt)
+			f.floorAt = time.Time{}
+		} else {
+			kept := f.pastCutoffs.intervals[:0]
+			var newFloor time.Time
+			for _, iv := range f.pastCutoffs.intervals {
+				if iv.max.After(now) {
+					f.futureAnchors.addInterval(iv.min, iv.max)
+				} else {
+					kept = append(kept, iv)
+					newFloor = maxTime(newFloor, iv.max)
+				}
+			}
+			if len(kept) == 0 {
+				f.pastCutoffs.intervals = nil
+			} else {
+				f.pastCutoffs.intervals = kept
+			}
+			f.floorAt = newFloor
+		}
+	}
+	if len(f.futureAnchors.intervals) > 0 {
+		kept := f.futureAnchors.intervals[:0]
+		for _, iv := range f.futureAnchors.intervals {
+			if !iv.max.After(now) {
+				f.pastCutoffs.addInterval(iv.min, iv.max)
+				f.floorAt = maxTime(f.floorAt, iv.max)
+			} else {
+				kept = append(kept, iv)
+			}
+		}
+		if len(kept) == 0 {
+			f.futureAnchors.intervals = nil
+		} else {
+			f.futureAnchors.intervals = kept
+		}
+	}
 }
 
-func (f *freshnessFloor) recordSupersession(prevAt time.Time, preRollback *rollbackAnchors, prevLiveAt, now time.Time) {
+func (f *heartbeatFloor) recordSupersession(prevAt time.Time, rollbacks *rollbackAnchors, now time.Time) {
 	if f == nil {
 		return
 	}
 	f.reconcile(now)
-	if !prevAt.IsZero() && !prevAt.After(now) {
-		f.advanceFloor(prevAt)
+	f.addCutoff(prevAt, now)
+	if rollbacks != nil {
+		for _, iv := range rollbacks.intervals {
+			if !now.IsZero() && !iv.max.After(now) {
+				f.pastCutoffs.addInterval(iv.min, iv.max)
+				f.floorAt = maxTime(f.floorAt, iv.max)
+			} else {
+				f.futureAnchors.addInterval(iv.min, iv.max)
+			}
+		}
 	}
-	if !prevLiveAt.IsZero() && !prevLiveAt.After(now) {
-		f.lastLiveAt = maxTime(f.lastLiveAt, prevLiveAt)
+	// Once floorAt reaches or exceeds lastLiveAt, floorAt subsumes the live cutoff.
+	if !f.lastLiveAt.IsZero() && !f.floorAt.Before(f.lastLiveAt) {
+		f.lastLiveAt = time.Time{}
 	}
-	f.advanceFloor(f.reanchored.mergeFrom(preRollback, now))
 }
 
-func (f *freshnessFloor) mergeFrom(other *freshnessFloor, now time.Time) {
-	if f == nil || other == nil || other.isZero() {
-		return
-	}
-	other.reconcile(now)
-	f.reconcile(now)
-	f.advanceFloor(other.floorAt)
-	f.preRewindFloorAt = maxTime(f.preRewindFloorAt, other.preRewindFloorAt)
-	f.lastLiveAt = maxTime(f.lastLiveAt, other.lastLiveAt)
-	f.advanceFloor(f.reanchored.mergeFrom(&other.reanchored, now))
-	f.reconcile(now)
-}
-
-// isExplicitTimestampAdmitted enforces the 5-part freshness invariant for any
-// explicit caller timestamp ts (never admitting future, expired, below-floor,
-// superseded-by-live, or older timestamps).
-func isExplicitTimestampAdmitted(
-	f *freshnessFloor,
+// admits enforces the peer-level LastSeenAt freshness invariant: never admitting
+// future, expired, below-floor, superseded-by-live, pre-rewind, or older heartbeats.
+func (f *heartbeatFloor) admits(
 	ts time.Time,
 	currentActiveAt time.Time,
-	activeLiveAt time.Time,
-	preRollback *rollbackAnchors,
+	activeRollbacks *rollbackAnchors,
 	now time.Time,
 	ttl time.Duration,
 ) bool {
 	if ts.IsZero() {
 		return true
 	}
-	// 1. Reject explicit future timestamps immediately (never clamp into valid routes).
 	if ts.After(now) {
 		return false
 	}
-	// 2. Reject expired timestamps.
 	if ttl > 0 && now.Sub(ts) > ttl {
 		return false
 	}
 	if f != nil {
-		// 3. Must be strictly newer than the monotonic floor (expired, invalidated, or superseded).
 		if !f.floorAt.IsZero() && !ts.After(f.floorAt) {
 			return false
 		}
-		if !f.preRewindFloorAt.IsZero() && !f.preRewindFloorAt.After(now) && !ts.After(f.preRewindFloorAt) {
-			return false
-		}
-		// 4. Must be strictly newer than the latest untimestamped live write.
 		if !f.lastLiveAt.IsZero() && !ts.After(f.lastLiveAt) {
 			return false
 		}
-		// Reject pre-rollback timestamps whose re-anchored sample already expired or was superseded.
-		if f.reanchored.matches(ts, now) {
+		if f.futureAnchors.matches(ts, now) {
 			return false
 		}
 	}
-	// Also enforce live-write floor stored directly on the surviving active record.
-	if !activeLiveAt.IsZero() && !ts.After(activeLiveAt) {
+	if activeRollbacks.matches(ts, now) {
 		return false
 	}
-	// Reject replay of an active sample's pre-rollback timestamps so it cannot extend its re-anchored TTL.
-	if preRollback.matches(ts, now) {
-		return false
-	}
-	// 5. Never let an older explicit timestamp overwrite newer active state.
 	if !currentActiveAt.IsZero() && ts.Before(currentActiveAt) {
 		return false
 	}
@@ -411,11 +357,7 @@ type trackedEndpoint struct {
 	rttMs          float64
 	rttInvalid     bool
 	expired        bool
-	admitted       bool
 	lastValidRTTAt time.Time
-	lastLiveAt     time.Time
-	invalidAt      time.Time // non-zero when invalidated against admitted state or expired from admitted state
-	rttRollbacks   rollbackAnchors
 }
 
 type peerRecord struct {
@@ -423,90 +365,13 @@ type peerRecord struct {
 	endpoints             []trackedEndpoint
 	heartbeatExpired      bool
 	heartbeatRollbacks    rollbackAnchors
-	heartbeatFloor        freshnessFloor
-	endpointFloors        map[endpointKey]*freshnessFloor
-	endpointFloorOverflow freshnessFloor
-	endpointFloorTouchSeq uint64
+	heartbeatFloor        heartbeatFloor
 	circuitState          CircuitState
 	consecutiveFailures   int
 	openedAt              time.Time
 	halfOpenProbeInFlight bool
 	halfOpenProbeSince    time.Time
 	halfOpenProbeGen      uint64
-}
-
-func (rec *peerRecord) hasTrackedAdmittedEndpointLocked(src DiscoverySource, urlStr string) bool {
-	for _, ep := range rec.endpoints {
-		if ep.source == src && ep.url == urlStr && ep.admitted {
-			return true
-		}
-	}
-	return false
-}
-
-func (rec *peerRecord) getEndpointFloorLocked(src DiscoverySource, urlStr string) *freshnessFloor {
-	if rec.endpointFloors != nil {
-		if f, ok := rec.endpointFloors[endpointKey{source: src, url: urlStr}]; ok {
-			return f
-		}
-	}
-	// Tracked admitted endpoints (len <= 16 < 64) are never evicted into endpointFloorOverflow.
-	if rec.hasTrackedAdmittedEndpointLocked(src, urlStr) {
-		return nil
-	}
-	if !rec.endpointFloorOverflow.isZero() {
-		return &rec.endpointFloorOverflow
-	}
-	return nil
-}
-
-func (rec *peerRecord) getOrCreateEndpointFloorLocked(src DiscoverySource, urlStr string, pinned map[endpointKey]bool, now time.Time) *freshnessFloor {
-	if rec.endpointFloors == nil {
-		rec.endpointFloors = make(map[endpointKey]*freshnessFloor)
-	}
-	key := endpointKey{source: src, url: urlStr}
-	rec.endpointFloorTouchSeq++
-	if f, ok := rec.endpointFloors[key]; ok {
-		f.lastTouched = rec.endpointFloorTouchSeq
-		return f
-	}
-	if len(rec.endpointFloors) >= maxEndpointFloorsPerPeer {
-		active := make(map[endpointKey]bool, len(rec.endpoints)+len(pinned))
-		for _, ep := range rec.endpoints {
-			active[endpointKey{source: ep.source, url: ep.url}] = true
-		}
-		for pk := range pinned {
-			active[pk] = true
-		}
-		var (
-			victimKey    endpointKey
-			victimActive bool
-			victimTouch  uint64
-			hasVictim    bool
-		)
-		for k, f := range rec.endpointFloors {
-			isActive := active[k]
-			if !hasVictim ||
-				(!isActive && victimActive) ||
-				(isActive == victimActive && (f.lastTouched < victimTouch ||
-					(f.lastTouched == victimTouch && (k.url < victimKey.url || (k.url == victimKey.url && k.source < victimKey.source))))) {
-				victimKey = k
-				victimActive = isActive
-				victimTouch = f.lastTouched
-				hasVictim = true
-			}
-		}
-		if hasVictim {
-			rec.endpointFloorOverflow.mergeFrom(rec.endpointFloors[victimKey], now)
-			delete(rec.endpointFloors, victimKey)
-		}
-	}
-	f := &freshnessFloor{lastTouched: rec.endpointFloorTouchSeq}
-	if !rec.hasTrackedAdmittedEndpointLocked(src, urlStr) {
-		f.mergeFrom(&rec.endpointFloorOverflow, now)
-	}
-	rec.endpointFloors[key] = f
-	return f
 }
 
 // MeshRouter tracks LAN mDNS and Tailscale peer Local Computers, maintains
@@ -596,105 +461,74 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 	}
 
 	rawIncomingLastSeen := peer.LastSeenAt
-	// Never insert a brand-new peer or evict an existing peer for an untrusted
-	// future LastSeenAt timestamp.
-	if !hasExisting && !rawIncomingLastSeen.IsZero() && rawIncomingLastSeen.After(now) {
+	// Reject explicit future heartbeats immediately without inserting newcomers,
+	// evicting existing peers, or mutating existing peer state.
+	if !rawIncomingLastSeen.IsZero() && rawIncomingLastSeen.After(now) {
 		return nil
 	}
 
-	target := existing
-	if !hasExisting {
-		target = &peerRecord{
-			endpointFloors: make(map[endpointKey]*freshnessFloor),
-			circuitState:   CircuitClosed,
-		}
-	}
-
-	// Evaluate heartbeat admission using the 5-part monotonic floor invariant.
 	var (
-		hbAccepted bool
-		hbExpired  bool
-		hbEff      time.Time
-		hbLive     bool
+		hbEff     time.Time
+		hbLive    bool
+		hbExpired bool
 	)
 	if rawIncomingLastSeen.IsZero() {
-		hbAccepted, hbEff, hbLive = true, now, true
-	} else {
+		hbEff, hbLive = now, true
+	} else if hasExisting {
 		var (
-			curActive   time.Time
-			preRollback *rollbackAnchors
+			curActive       time.Time
+			activeRollbacks *rollbackAnchors
 		)
-		if hasExisting && !existing.heartbeatExpired {
+		if !existing.heartbeatExpired {
 			curActive = existing.node.LastSeenAt
-			preRollback = &existing.heartbeatRollbacks
+			activeRollbacks = &existing.heartbeatRollbacks
 		}
-		if isExplicitTimestampAdmitted(&target.heartbeatFloor, rawIncomingLastSeen, curActive, time.Time{}, preRollback, now, r.cfg.PeerStaleTTL) {
-			hbAccepted, hbEff = true, rawIncomingLastSeen
-		} else if !hasExisting {
-			// Brand-new peer with already-expired past LastSeenAt: admit as sticky-expired.
-			hbAccepted, hbExpired = true, true
-			hbEff = rawIncomingLastSeen
-			target.heartbeatFloor.advanceFloor(rawIncomingLastSeen)
+		if !existing.heartbeatFloor.admits(rawIncomingLastSeen, curActive, activeRollbacks, now, r.cfg.PeerStaleTTL) {
+			return nil
+		}
+		hbEff = rawIncomingLastSeen
+	} else {
+		hbEff = rawIncomingLastSeen
+		if r.cfg.PeerStaleTTL > 0 && now.Sub(rawIncomingLastSeen) > r.cfg.PeerStaleTTL {
+			hbExpired = true
 		}
 	}
 
-	// Evaluate incoming endpoints independently against endpointFloors before dedup.
-	incomingCandidates := collectAndEvaluateRemoteEndpointsLocked(target, peer, rawIncomingLastSeen, now, r.cfg.PeerStaleTTL)
-	if len(incomingCandidates) == 0 {
+	endpoints := collectRemoteEndpoints(peer, hbEff, hbExpired)
+	if len(endpoints) == 0 {
 		return fmt.Errorf("%w: remote peer requires a valid endpoint URL", ErrInvalidPeer)
 	}
-	if !hasExisting && len(r.peers) >= r.cfg.MaxPeers && allCandidatesFutureRejected(incomingCandidates) {
-		return nil
-	}
-
-	omitFloorAt := hbEff
-	if hbExpired {
-		omitFloorAt = time.Time{}
-	}
-	preferURL, preferSrc := strings.TrimSpace(peer.EndpointURL), peer.DiscoverySource
-	if hasExisting && !hbAccepted {
-		preferURL, preferSrc = existing.node.EndpointURL, existing.node.DiscoverySource
-	}
-	mergedEndpoints, chosen, validRTT := mergeAndPruneRemoteEndpointsLocked(
-		target,
-		hasExisting,
-		incomingCandidates,
-		hbAccepted,
-		hbLive,
-		omitFloorAt,
-		preferURL,
-		preferSrc,
-		now,
-		r.cfg.PeerStaleTTL,
-	)
+	chosen, validRTT := selectCanonicalEndpoint(endpoints, now, r.cfg.PeerStaleTTL, strings.TrimSpace(peer.EndpointURL), peer.DiscoverySource)
 	if chosen.url == "" {
 		return fmt.Errorf("%w: remote peer requires a valid endpoint URL", ErrInvalidPeer)
 	}
+	endpoints = pruneAndBoundEndpoints(endpoints, chosen.url, chosen.source, now, r.cfg.PeerStaleTTL)
 
-	var nextNode PeerNode
-	if hasExisting && !hbAccepted {
-		// Rejected/stale/future heartbeat MUST NOT overwrite newer Online,
-		// DisplayName, Telemetry, LoadedModels, AvailableModels, or LastSeenAt.
-		nextNode = existing.node
-	} else {
-		if hasExisting && (hbLive || (!existing.heartbeatExpired && hbEff.After(existing.node.LastSeenAt))) {
-			target.heartbeatFloor.recordSupersession(existing.node.LastSeenAt, &existing.heartbeatRollbacks, time.Time{}, now)
-		}
-		if hbLive {
-			target.heartbeatFloor.lastLiveAt = now
-		}
-		nextNode = sanitizeClonedPeer(clonePeerNode(peer))
-		nextNode.LastSeenAt = hbEff
-		target.heartbeatExpired = hbExpired
-		if !hasExisting || hbLive || hbEff.After(existing.node.LastSeenAt) {
-			target.heartbeatRollbacks.clear()
-		}
+	target := existing
+	if !hasExisting {
+		target = &peerRecord{circuitState: CircuitClosed}
 	}
-	applyEndpointProjection(&nextNode, chosen, validRTT, mergedEndpoints, now, r.cfg.PeerStaleTTL)
+	if hasExisting && (hbLive || (!existing.heartbeatExpired && hbEff.After(existing.node.LastSeenAt))) {
+		target.heartbeatFloor.recordSupersession(existing.node.LastSeenAt, &existing.heartbeatRollbacks, now)
+	}
+	if hbLive {
+		target.heartbeatFloor.lastLiveAt = now
+	}
+	if hbExpired {
+		target.heartbeatFloor.addCutoff(hbEff, now)
+	}
+	if !hasExisting || hbLive || hbEff.After(existing.node.LastSeenAt) {
+		target.heartbeatRollbacks.clear()
+	}
+
+	nextNode := sanitizeClonedPeer(clonePeerNode(peer))
+	nextNode.LastSeenAt = hbEff
+	target.heartbeatExpired = hbExpired
+	applyEndpointProjection(&nextNode, chosen, validRTT, endpoints, now, r.cfg.PeerStaleTTL)
 
 	if hasExisting {
 		existing.node = nextNode
-		existing.endpoints = cloneTrackedEndpoints(mergedEndpoints)
+		existing.endpoints = cloneTrackedEndpoints(endpoints)
 		r.evictToCapacityLocked(r.cfg.MaxPeers, now)
 		return nil
 	}
@@ -704,7 +538,7 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 		return nil
 	}
 	target.node = nextNode
-	target.endpoints = cloneTrackedEndpoints(mergedEndpoints)
+	target.endpoints = cloneTrackedEndpoints(endpoints)
 	r.peers[peer.PeerID] = target
 	return nil
 }
@@ -733,15 +567,9 @@ func applyEndpointProjection(
 	if validRTT {
 		node.RTTMs = chosen.rttMs
 		node.RTTInvalid = false
-		node.RTTMeasuredAt = chosen.lastValidRTTAt
 	} else {
 		node.RTTMs = 0
 		node.RTTInvalid = !node.IsLocal
-		if !node.IsLocal {
-			node.RTTMeasuredAt = chosen.invalidAt
-		} else {
-			node.RTTMeasuredAt = time.Time{}
-		}
 	}
 	node.AltEndpoints = buildCanonicalAltEndpoints(endpoints, node.EndpointURL, node.DiscoverySource, now, ttl)
 }
@@ -801,7 +629,9 @@ func (r *MeshRouter) UpdateTelemetry(peerID string, snap wire.SystemTelemetrySna
 		return false
 	}
 	if !rec.node.IsLocal {
-		rec.heartbeatFloor.recordSupersession(rec.node.LastSeenAt, &rec.heartbeatRollbacks, time.Time{}, now)
+		if !rec.heartbeatExpired {
+			rec.heartbeatFloor.recordSupersession(rec.node.LastSeenAt, &rec.heartbeatRollbacks, now)
+		}
 		rec.heartbeatRollbacks.clear()
 		rec.heartbeatFloor.lastLiveAt = now
 	}
@@ -812,7 +642,6 @@ func (r *MeshRouter) UpdateTelemetry(peerID string, snap wire.SystemTelemetrySna
 	if isValidRTT(rttMs) {
 		rec.node.RTTMs = rttMs
 		rec.node.RTTInvalid = false
-		rec.node.RTTMeasuredAt = now
 		if !rec.node.IsLocal {
 			updateActiveEndpointRTT(rec, rttMs, now)
 		}
@@ -945,20 +774,13 @@ func (r *MeshRouter) buildPeerRuntimeStatusLocked(rec *peerRecord, now time.Time
 			nodeSnap.DiscoverySource = overrideEP.source
 			nodeSnap.RTTMs = overrideEP.rttMs
 			nodeSnap.RTTInvalid = false
-			nodeSnap.RTTMeasuredAt = overrideEP.lastValidRTTAt
 		} else if ep, found := findTrackedEndpoint(rec.endpoints, nodeSnap.EndpointURL, nodeSnap.DiscoverySource); found {
 			if ep.rttInvalid || !isValidRTT(ep.rttMs) || isEndpointExpired(ep, now, r.cfg.PeerStaleTTL) {
 				nodeSnap.RTTInvalid = true
-				if !ep.invalidAt.IsZero() {
-					nodeSnap.RTTMeasuredAt = ep.invalidAt
-				} else if ep.admitted && !ep.lastValidRTTAt.IsZero() {
-					nodeSnap.RTTMeasuredAt = ep.lastValidRTTAt
-				} else {
-					nodeSnap.RTTMeasuredAt = time.Time{}
-				}
+				nodeSnap.RTTMs = 0
 			} else {
 				nodeSnap.RTTInvalid = false
-				nodeSnap.RTTMeasuredAt = ep.lastValidRTTAt
+				nodeSnap.RTTMs = ep.rttMs
 			}
 		}
 		nodeSnap.AltEndpoints = buildCanonicalAltEndpoints(
@@ -1278,37 +1100,20 @@ func (r *MeshRouter) needsReconcileLocked(now time.Time) bool {
 			}
 		}
 		if !rec.node.IsLocal {
-			if rec.heartbeatFloor.needsReconcile(now) || rec.endpointFloorOverflow.needsReconcile(now) {
+			if rec.heartbeatFloor.needsReconcile(now) {
 				return true
 			}
-			if !rec.node.LastSeenAt.IsZero() {
-				if now.Before(rec.node.LastSeenAt) {
-					return true
-				}
-				if !rec.heartbeatExpired && now.Sub(rec.node.LastSeenAt) > r.cfg.PeerStaleTTL {
-					return true
-				}
-			}
-			if !rec.node.RTTInvalid && !rec.node.RTTMeasuredAt.IsZero() && now.Before(rec.node.RTTMeasuredAt) {
-				return true
-			}
-			for _, f := range rec.endpointFloors {
-				if f.needsReconcile(now) {
+			if !rec.heartbeatExpired && !rec.node.LastSeenAt.IsZero() {
+				if now.Before(rec.node.LastSeenAt) || now.Sub(rec.node.LastSeenAt) > r.cfg.PeerStaleTTL {
 					return true
 				}
 			}
 			for i := range rec.endpoints {
 				ep := &rec.endpoints[i]
-				if !ep.lastLiveAt.IsZero() && now.Before(ep.lastLiveAt) {
-					return true
-				}
-				if ep.lastValidRTTAt.IsZero() {
+				if ep.rttInvalid || ep.expired || ep.lastValidRTTAt.IsZero() {
 					continue
 				}
-				if now.Before(ep.lastValidRTTAt) {
-					return true
-				}
-				if !ep.rttInvalid && !ep.expired && now.Sub(ep.lastValidRTTAt) > r.cfg.PeerStaleTTL {
+				if now.Before(ep.lastValidRTTAt) || now.Sub(ep.lastValidRTTAt) > r.cfg.PeerStaleTTL {
 					return true
 				}
 			}
@@ -1336,66 +1141,37 @@ func (r *MeshRouter) reconcileAnchorsAndExpiryLocked(now time.Time) {
 		}
 		if !rec.node.IsLocal {
 			rec.heartbeatFloor.reconcile(now)
-			rec.endpointFloorOverflow.reconcile(now)
-			if !rec.node.LastSeenAt.IsZero() {
+			if !rec.heartbeatExpired && !rec.node.LastSeenAt.IsZero() {
 				if now.Before(rec.node.LastSeenAt) {
 					rec.heartbeatRollbacks.add(rec.node.LastSeenAt)
 					rec.node.LastSeenAt = now
 				} else if now.Sub(rec.node.LastSeenAt) > r.cfg.PeerStaleTTL {
 					rec.heartbeatExpired = true
-					rec.heartbeatFloor.recordSupersession(rec.node.LastSeenAt, &rec.heartbeatRollbacks, time.Time{}, now)
+					rec.heartbeatFloor.recordSupersession(rec.node.LastSeenAt, &rec.heartbeatRollbacks, now)
 					rec.heartbeatRollbacks.clear()
 				}
-			}
-			if !rec.node.RTTInvalid && !rec.node.RTTMeasuredAt.IsZero() && now.Before(rec.node.RTTMeasuredAt) {
-				rec.node.RTTMeasuredAt = now
-			}
-			for _, f := range rec.endpointFloors {
-				f.reconcile(now)
 			}
 			anyExpired := false
 			for i := range rec.endpoints {
 				ep := &rec.endpoints[i]
-				if !ep.lastLiveAt.IsZero() && now.Before(ep.lastLiveAt) {
-					ep.lastLiveAt = now
-				}
-				if ep.lastValidRTTAt.IsZero() {
+				if ep.rttInvalid || ep.expired || ep.lastValidRTTAt.IsZero() {
 					continue
 				}
 				if now.Before(ep.lastValidRTTAt) {
-					ep.rttRollbacks.add(ep.lastValidRTTAt)
 					ep.lastValidRTTAt = now
 					continue
 				}
-				if !ep.rttInvalid && now.Sub(ep.lastValidRTTAt) > r.cfg.PeerStaleTTL {
+				if now.Sub(ep.lastValidRTTAt) > r.cfg.PeerStaleTTL {
 					ep.expired = true
-					anyExpired = true
-					expiredAt := ep.lastValidRTTAt
-					f := rec.getOrCreateEndpointFloorLocked(ep.source, ep.url, nil, now)
-					f.recordSupersession(expiredAt, &ep.rttRollbacks, ep.lastLiveAt, now)
-					ep.rttRollbacks.clear()
 					ep.lastValidRTTAt = time.Time{}
-					ep.lastLiveAt = time.Time{}
-					if ep.admitted {
-						ep.invalidAt = expiredAt
-					}
+					anyExpired = true
 					if ep.url == rec.node.EndpointURL && ep.source == rec.node.DiscoverySource {
 						rec.node.RTTInvalid = true
-						rec.node.RTTMeasuredAt = ep.invalidAt
 					}
 				}
 			}
 			if anyExpired {
-				kept, dropped := splitSurvivingAndDroppedEndpoints(rec.endpoints, rec.node.EndpointURL, rec.node.DiscoverySource, now, r.cfg.PeerStaleTTL)
-				pinned := buildPinnedEndpointKeys(kept)
-				for _, ep := range dropped {
-					if !ep.admitted {
-						continue
-					}
-					f := rec.getOrCreateEndpointFloorLocked(ep.source, ep.url, pinned, now)
-					f.recordSupersession(ep.lastValidRTTAt, &ep.rttRollbacks, ep.lastLiveAt, now)
-				}
-				rec.endpoints = kept
+				rec.endpoints = pruneAndBoundEndpoints(rec.endpoints, rec.node.EndpointURL, rec.node.DiscoverySource, now, r.cfg.PeerStaleTTL)
 			}
 		}
 	}
@@ -1483,7 +1259,6 @@ func (r *MeshRouter) evaluateRecordLocked(
 		peer.DiscoverySource = inCapEP.source
 		peer.RTTMs = inCapEP.rttMs
 		peer.RTTInvalid = false
-		peer.RTTMeasuredAt = inCapEP.lastValidRTTAt
 	}
 
 	eval, warm := r.evaluateCandidateWithOptions(peer, circuit, req, maxRTT, now, requirePositiveMeasuredHeadroom, rec.heartbeatExpired)
@@ -1844,90 +1619,16 @@ func maxTime(times ...time.Time) time.Time {
 	return best
 }
 
-type evaluatedEndpointCandidate struct {
-	ep                    trackedEndpoint
-	explicitInvalid       bool      // admitted invalidation (truly untimestamped live or strictly newer explicit rawAt)
-	invalidAt             time.Time // admitted explicit invalidation timestamp; zero for untimestamped live invalidation
-	eventAt               time.Time // effective event timestamp for ranking admitted candidates (valid or invalid)
-	hasExplicitMeasuredAt bool      // true when caller supplied a non-zero endpoint MeasuredAt (not heartbeat fallback)
-	defeatedValidInBatch  bool      // true when a newer admitted invalid candidate defeated an older valid duplicate in the same batch
-	live                  bool      // caller omitted both MeasuredAt and LastSeenAt
-	expiredExplicit       bool      // non-future explicit sample (valid or invalid) rejected by admission check
-	rejectedAt            time.Time
-	futureRejected        bool // rejected because rawAt > now
-}
-
 func isBetterEndpointValue(a, b trackedEndpoint) bool {
-	aFresh := !a.rttInvalid && !a.expired
-	bFresh := !b.rttInvalid && !b.expired
-	if aFresh != bFresh {
-		return aFresh
+	aValid := !a.rttInvalid
+	bValid := !b.rttInvalid
+	if aValid != bValid {
+		return aValid
 	}
-	if aFresh {
-		if a.lastValidRTTAt.After(b.lastValidRTTAt) {
-			return true
-		}
-		if b.lastValidRTTAt.After(a.lastValidRTTAt) {
-			return false
-		}
+	if aValid {
 		return a.rttMs < b.rttMs
 	}
-	return !a.rttInvalid && a.expired && b.rttInvalid
-}
-
-func isBetterEvaluatedCandidate(a, b evaluatedEndpointCandidate) bool {
-	aValid := !a.ep.rttInvalid && !a.ep.expired
-	bValid := !b.ep.rttInvalid && !b.ep.expired
-	aAdmitted := aValid || a.explicitInvalid
-	bAdmitted := bValid || b.explicitInvalid
-	if aAdmitted != bAdmitted {
-		return aAdmitted
-	}
-	if aAdmitted {
-		// Rank by admitted event time first so a newer invalidation beats an older valid sample in either order.
-		if a.eventAt.After(b.eventAt) {
-			return true
-		}
-		if b.eventAt.After(a.eventAt) {
-			return false
-		}
-		// Only on an exact eventAt tie, prefer valid over invalid.
-		if aValid != bValid {
-			return aValid
-		}
-		if aValid {
-			if a.ep.rttMs != b.ep.rttMs {
-				return a.ep.rttMs < b.ep.rttMs
-			}
-			if a.live != b.live {
-				return a.live
-			}
-			return false
-		}
-		if a.live != b.live {
-			return a.live
-		}
-		return false
-	}
-	if a.expiredExplicit != b.expiredExplicit {
-		return a.expiredExplicit
-	}
-	if a.expiredExplicit && b.expiredExplicit {
-		return a.rejectedAt.After(b.rejectedAt)
-	}
 	return false
-}
-
-func allCandidatesFutureRejected(cands []evaluatedEndpointCandidate) bool {
-	if len(cands) == 0 {
-		return false
-	}
-	for _, c := range cands {
-		if !c.futureRejected {
-			return false
-		}
-	}
-	return true
 }
 
 func hasAnyValidEndpointURL(peer PeerNode) bool {
@@ -1943,22 +1644,32 @@ func hasAnyValidEndpointURL(peer PeerNode) bool {
 }
 
 func collectSimpleTrackedEndpoints(peer PeerNode, clampNow time.Time) []trackedEndpoint {
+	sampleAt := peer.LastSeenAt
+	if !clampNow.IsZero() && (sampleAt.IsZero() || sampleAt.After(clampNow)) {
+		sampleAt = clampNow
+	}
+	return collectEndpoints(peer, sampleAt, false, !peer.IsLocal)
+}
+
+func collectRemoteEndpoints(peer PeerNode, sampleAt time.Time, expired bool) []trackedEndpoint {
+	return collectEndpoints(peer, sampleAt, expired, true)
+}
+
+func collectEndpoints(peer PeerNode, sampleAt time.Time, expired bool, validateURL bool) []trackedEndpoint {
 	out := make([]trackedEndpoint, 0, 1+len(peer.AltEndpoints))
-	add := func(src DiscoverySource, rawURL string, rtt float64, markedInvalid bool, measuredAt time.Time) {
+	add := func(src DiscoverySource, rawURL string, rtt float64, markedInvalid bool) {
 		u := strings.TrimSpace(rawURL)
-		if u == "" || (!peer.IsLocal && !isValidEndpointURL(u)) {
+		if u == "" || (validateURL && !isValidEndpointURL(u)) {
 			return
 		}
 		ep := trackedEndpoint{source: src, url: u, rttMs: -1, rttInvalid: true}
 		if !markedInvalid && isValidRTT(rtt) {
-			sampleAt := measuredAt
-			if sampleAt.IsZero() {
-				sampleAt = peer.LastSeenAt
+			ep.rttMs = rtt
+			ep.rttInvalid = false
+			ep.expired = expired
+			if !expired {
+				ep.lastValidRTTAt = sampleAt
 			}
-			if !clampNow.IsZero() && (sampleAt.IsZero() || sampleAt.After(clampNow)) {
-				sampleAt = clampNow
-			}
-			ep.rttMs, ep.rttInvalid, ep.admitted, ep.lastValidRTTAt = rtt, false, true, sampleAt
 		}
 		for i := range out {
 			if out[i].url == u && out[i].source == src {
@@ -1970,369 +1681,27 @@ func collectSimpleTrackedEndpoints(peer PeerNode, clampNow time.Time) []trackedE
 		}
 		out = append(out, ep)
 	}
-	add(peer.DiscoverySource, peer.EndpointURL, peer.RTTMs, peer.RTTInvalid, peer.RTTMeasuredAt)
+	add(peer.DiscoverySource, peer.EndpointURL, peer.RTTMs, peer.RTTInvalid)
 	for _, alt := range peer.AltEndpoints {
-		add(alt.Source, alt.URL, alt.RTTMs, false, alt.MeasuredAt)
+		add(alt.Source, alt.URL, alt.RTTMs, false)
 	}
 	return out
 }
 
-func collectAndEvaluateRemoteEndpointsLocked(
-	target *peerRecord,
-	peer PeerNode,
-	rawPeerLastSeen time.Time,
-	now time.Time,
-	ttl time.Duration,
-) []evaluatedEndpointCandidate {
-	prevByKey := make(map[endpointKey]trackedEndpoint, len(target.endpoints))
-	for _, ep := range target.endpoints {
-		prevByKey[endpointKey{source: ep.source, url: ep.url}] = ep
-	}
-
-	dedup := make([]evaluatedEndpointCandidate, 0, 1+len(peer.AltEndpoints))
-	add := func(src DiscoverySource, rawURL string, rtt float64, markedInvalid bool, measuredAt time.Time) {
-		u := strings.TrimSpace(rawURL)
-		if u == "" || !isValidEndpointURL(u) {
-			return
-		}
-		k := endpointKey{source: src, url: u}
-		cand := evaluatedEndpointCandidate{
-			ep: trackedEndpoint{
-				source:     src,
-				url:        u,
-				rttMs:      -1,
-				rttInvalid: true,
-			},
-		}
-		var (
-			curActive    time.Time
-			activeLiveAt time.Time
-			preRollback  *rollbackAnchors
-			hasPrevValid bool
-		)
-		if prev, ok := prevByKey[k]; ok {
-			if prev.admitted && !prev.rttInvalid && !prev.expired {
-				curActive = prev.lastValidRTTAt
-				activeLiveAt = prev.lastLiveAt
-				preRollback = &prev.rttRollbacks
-				hasPrevValid = !prev.lastValidRTTAt.IsZero()
-			}
-		}
-		floor := target.getEndpointFloorLocked(src, u)
-		rawAt := measuredAt
-		if rawAt.IsZero() {
-			rawAt = rawPeerLastSeen
-		}
-		// Reject untrusted future endpoint timestamps BEFORE invalidation so a
-		// future-stamped negative/NaN/RTTInvalid sample never deletes valid RTTs
-		// or advances endpoint floors.
-		if !rawAt.IsZero() && rawAt.After(now) {
-			cand.futureRejected = true
-		} else if markedInvalid || !isValidRTT(rtt) {
-			if rawAt.IsZero() {
-				cand.explicitInvalid = true
-				cand.live = true
-				cand.eventAt = now
-			} else if isExplicitTimestampAdmitted(floor, rawAt, curActive, activeLiveAt, preRollback, now, ttl) &&
-				(!hasPrevValid || rawAt.After(curActive)) {
-				cand.explicitInvalid = true
-				cand.invalidAt = rawAt
-				cand.eventAt = rawAt
-				cand.hasExplicitMeasuredAt = !measuredAt.IsZero()
-			} else {
-				cand.expiredExplicit = true
-				cand.rejectedAt = rawAt
-			}
-		} else if rawAt.IsZero() {
-			cand.ep.rttMs = rtt
-			cand.ep.rttInvalid = false
-			cand.ep.expired = false
-			cand.ep.admitted = true
-			cand.ep.lastValidRTTAt = now
-			cand.ep.lastLiveAt = now
-			cand.eventAt = now
-			cand.live = true
-		} else {
-			if isExplicitTimestampAdmitted(floor, rawAt, curActive, activeLiveAt, preRollback, now, ttl) {
-				cand.ep.rttMs = rtt
-				cand.ep.rttInvalid = false
-				cand.ep.expired = false
-				cand.ep.admitted = true
-				cand.ep.lastValidRTTAt = rawAt
-				cand.eventAt = rawAt
-			} else {
-				cand.ep.rttMs = rtt
-				cand.ep.rttInvalid = false
-				cand.ep.expired = true
-				cand.expiredExplicit = true
-				cand.rejectedAt = rawAt
-			}
-		}
-
-		for i := range dedup {
-			if dedup[i].ep.url == u && dedup[i].ep.source == src {
-				prevValid := !dedup[i].ep.rttInvalid && !dedup[i].ep.expired
-				candValid := !cand.ep.rttInvalid && !cand.ep.expired
-				hadValid := prevValid || candValid || dedup[i].defeatedValidInBatch || cand.defeatedValidInBatch
-				if isBetterEvaluatedCandidate(cand, dedup[i]) {
-					dedup[i] = cand
-				}
-				if dedup[i].explicitInvalid && hadValid {
-					dedup[i].defeatedValidInBatch = true
-				}
-				return
-			}
-		}
-		dedup = append(dedup, cand)
-	}
-	add(peer.DiscoverySource, peer.EndpointURL, peer.RTTMs, peer.RTTInvalid, peer.RTTMeasuredAt)
-	for _, alt := range peer.AltEndpoints {
-		add(alt.Source, alt.URL, alt.RTTMs, false, alt.MeasuredAt)
-	}
-	return dedup
-}
-
-func buildPinnedEndpointKeys(eps []trackedEndpoint) map[endpointKey]bool {
-	pinned := make(map[endpointKey]bool, len(eps))
-	for _, ep := range eps {
-		pinned[endpointKey{source: ep.source, url: ep.url}] = true
-	}
-	return pinned
-}
-
-type pendingEndpointFloorOp struct {
-	key        endpointKey
-	cand       evaluatedEndpointCandidate
-	prev       trackedEndpoint
-	hasPrev    bool
-	isOmission bool
-}
-
-func mergeAndPruneRemoteEndpointsLocked(
-	target *peerRecord,
-	hasExisting bool,
-	incoming []evaluatedEndpointCandidate,
-	heartbeatAccepted bool,
-	heartbeatLive bool,
-	omitFloorAt time.Time,
-	preferURL string,
-	preferSrc DiscoverySource,
-	now time.Time,
-	ttl time.Duration,
-) ([]trackedEndpoint, trackedEndpoint, bool) {
-	prevByKey := make(map[endpointKey]trackedEndpoint, len(target.endpoints))
-	for _, ep := range target.endpoints {
-		prevByKey[endpointKey{source: ep.source, url: ep.url}] = ep
-	}
-
-	prepareAcceptedEndpoint := func(cand evaluatedEndpointCandidate, prev trackedEndpoint, hasPrev bool) trackedEndpoint {
-		ep := cand.ep
-		if cand.live {
-			ep.lastLiveAt = now
-			return ep
-		}
-		if hasPrev && prev.admitted && !prev.rttInvalid && !prev.expired && ep.lastValidRTTAt.Equal(prev.lastValidRTTAt) {
-			ep.rttRollbacks = prev.rttRollbacks.clone()
-			ep.lastLiveAt = prev.lastLiveAt
-		}
-		return ep
-	}
-
-	hasInvalidationTarget := func(cand evaluatedEndpointCandidate, prev trackedEndpoint, hasPrev bool) bool {
-		return (hasPrev && (prev.admitted || !prev.invalidAt.IsZero())) || cand.defeatedValidInBatch || cand.hasExplicitMeasuredAt
-	}
-
-	buildInvalidEndpoint := func(cand evaluatedEndpointCandidate, prev trackedEndpoint, hasPrev bool) trackedEndpoint {
-		ep := trackedEndpoint{
-			source:     cand.ep.source,
-			url:        cand.ep.url,
-			rttMs:      -1,
-			rttInvalid: true,
-			expired:    true,
-		}
-		if hasInvalidationTarget(cand, prev, hasPrev) {
-			ep.invalidAt = cand.eventAt
-		}
-		return ep
-	}
-
-	var (
-		merged    []trackedEndpoint
-		floorOps  []pendingEndpointFloorOp
-		freshOnly = hasExisting && !heartbeatAccepted
-	)
-
-	if freshOnly {
-		// Stale/rejected heartbeat: preserve existing endpoints and peer health,
-		// merging both independently admitted fresh valid updates and strictly
-		// newer admitted explicit invalidations for tracked endpoints.
-		merged = cloneTrackedEndpoints(target.endpoints)
-		for _, cand := range incoming {
-			k := endpointKey{source: cand.ep.source, url: cand.ep.url}
-			if cand.explicitInvalid {
-				if cand.invalidAt.IsZero() {
-					continue
-				}
-				if prev, hasPrev := prevByKey[k]; hasPrev && (prev.admitted || !prev.invalidAt.IsZero()) {
-					invEP := buildInvalidEndpoint(cand, prev, true)
-					for i := range merged {
-						if merged[i].url == invEP.url && merged[i].source == invEP.source {
-							merged[i] = invEP
-							break
-						}
-					}
-					floorOps = append(floorOps, pendingEndpointFloorOp{key: k, cand: cand, prev: prev, hasPrev: true})
-				} else if cand.defeatedValidInBatch &&
-					(target.heartbeatExpired || target.node.LastSeenAt.IsZero() || !cand.invalidAt.Before(target.node.LastSeenAt)) {
-					floorOps = append(floorOps, pendingEndpointFloorOp{key: k, cand: cand})
-				}
-				continue
-			}
-			if cand.ep.rttInvalid || cand.ep.expired {
-				continue
-			}
-			if prev, hasPrev := prevByKey[k]; hasPrev {
-				ep := prepareAcceptedEndpoint(cand, prev, true)
-				for i := range merged {
-					if merged[i].url == ep.url && merged[i].source == ep.source {
-						merged[i] = ep
-						break
-					}
-				}
-				floorOps = append(floorOps, pendingEndpointFloorOp{key: k, cand: cand, prev: prev, hasPrev: true})
-				continue
-			}
-			if !target.heartbeatExpired && !target.node.LastSeenAt.IsZero() && cand.ep.lastValidRTTAt.Before(target.node.LastSeenAt) {
-				continue
-			}
-			ep := prepareAcceptedEndpoint(cand, trackedEndpoint{}, false)
-			merged = append(merged, ep)
-			floorOps = append(floorOps, pendingEndpointFloorOp{key: k, cand: cand})
-		}
-	} else {
-		incomingKeys := make(map[endpointKey]bool, len(incoming))
-		merged = make([]trackedEndpoint, 0, len(incoming))
-		for _, cand := range incoming {
-			k := endpointKey{source: cand.ep.source, url: cand.ep.url}
-			incomingKeys[k] = true
-			prev, hasPrev := prevByKey[k]
-			prevFresh := hasPrev && !prev.rttInvalid && !prev.expired && !isEndpointExpired(prev, now, ttl)
-
-			switch {
-			case cand.explicitInvalid:
-				merged = append(merged, buildInvalidEndpoint(cand, prev, hasPrev))
-				if hasInvalidationTarget(cand, prev, hasPrev) {
-					floorOps = append(floorOps, pendingEndpointFloorOp{key: k, cand: cand, prev: prev, hasPrev: hasPrev})
-				}
-			case cand.futureRejected || cand.expiredExplicit:
-				if prevFresh {
-					merged = append(merged, prev)
-				} else {
-					ep := cand.ep
-					if hasPrev && !prev.invalidAt.IsZero() && ep.invalidAt.IsZero() {
-						ep.invalidAt = prev.invalidAt
-					}
-					merged = append(merged, ep)
-					floorOps = append(floorOps, pendingEndpointFloorOp{key: k, cand: cand, prev: prev, hasPrev: hasPrev})
-				}
-			default:
-				merged = append(merged, prepareAcceptedEndpoint(cand, prev, hasPrev))
-				floorOps = append(floorOps, pendingEndpointFloorOp{key: k, cand: cand, prev: prev, hasPrev: hasPrev})
-			}
-		}
-
-		// Advance floor only for previously admitted endpoints intentionally omitted
-		// by an accepted heartbeat; an older explicit heartbeat must NOT delete or
-		// set an omission floor for a fresher endpoint RTT (> omitFloorAt).
-		if hasExisting {
-			for k, prev := range prevByKey {
-				if incomingKeys[k] || !prev.admitted {
-					continue
-				}
-				prevFresh := !prev.rttInvalid && !prev.expired && !isEndpointExpired(prev, now, ttl)
-				if !heartbeatLive && !omitFloorAt.IsZero() && prevFresh && prev.lastValidRTTAt.After(omitFloorAt) {
-					merged = append(merged, prev)
-					continue
-				}
-				floorOps = append(floorOps, pendingEndpointFloorOp{key: k, prev: prev, hasPrev: true, isOmission: true})
-			}
-		}
-	}
-
-	chosen, validRTT := selectCanonicalEndpoint(merged, now, ttl, preferURL, preferSrc)
-	if chosen.url == "" {
-		return nil, chosen, false
-	}
-	kept, dropped := splitSurvivingAndDroppedEndpoints(merged, chosen.url, chosen.source, now, ttl)
-
-	// Pin all final surviving active endpoints (<= 16, unioned with <= 16 previous
-	// endpoints in getOrCreateEndpointFloorLocked) BEFORE mutating endpointFloors
-	// so large batches can never evict a surviving endpoint's floor or lastLiveAt.
-	pinned := buildPinnedEndpointKeys(kept)
-
-	for _, op := range floorOps {
-		switch {
-		case op.isOmission:
-			f := target.getOrCreateEndpointFloorLocked(op.key.source, op.key.url, pinned, now)
-			f.recordSupersession(maxTime(op.prev.lastValidRTTAt, omitFloorAt), &op.prev.rttRollbacks, op.prev.lastLiveAt, now)
-		case op.cand.explicitInvalid:
-			f := target.getOrCreateEndpointFloorLocked(op.key.source, op.key.url, pinned, now)
-			if op.cand.live || op.cand.invalidAt.IsZero() {
-				f.advanceFloor(now)
-				f.lastLiveAt = maxTime(f.lastLiveAt, now)
-			} else {
-				f.advanceFloor(op.cand.invalidAt)
-			}
-			if op.hasPrev && op.prev.admitted {
-				f.recordSupersession(op.prev.lastValidRTTAt, &op.prev.rttRollbacks, op.prev.lastLiveAt, now)
-			}
-		case op.cand.futureRejected || op.cand.expiredExplicit:
-			if op.cand.expiredExplicit && !op.cand.rejectedAt.IsZero() {
-				existingFloor := target.getEndpointFloorLocked(op.key.source, op.key.url)
-				if existingFloor == nil || op.cand.rejectedAt.After(existingFloor.floorAt) {
-					target.getOrCreateEndpointFloorLocked(op.key.source, op.key.url, pinned, now).advanceFloor(op.cand.rejectedAt)
-				}
-			}
-		default:
-			if op.cand.live {
-				f := target.getOrCreateEndpointFloorLocked(op.key.source, op.key.url, pinned, now)
-				if op.hasPrev && op.prev.admitted {
-					f.recordSupersession(op.prev.lastValidRTTAt, &op.prev.rttRollbacks, op.prev.lastLiveAt, now)
-				}
-				f.lastLiveAt = maxTime(f.lastLiveAt, now)
-			} else if op.hasPrev && op.prev.admitted && !op.prev.rttInvalid && !op.prev.expired && op.cand.ep.lastValidRTTAt.After(op.prev.lastValidRTTAt) {
-				f := target.getOrCreateEndpointFloorLocked(op.key.source, op.key.url, pinned, now)
-				f.recordSupersession(op.prev.lastValidRTTAt, &op.prev.rttRollbacks, op.prev.lastLiveAt, now)
-			}
-		}
-	}
-
-	for _, ep := range dropped {
-		if !ep.admitted {
-			continue
-		}
-		f := target.getOrCreateEndpointFloorLocked(ep.source, ep.url, pinned, now)
-		f.recordSupersession(ep.lastValidRTTAt, &ep.rttRollbacks, ep.lastLiveAt, now)
-	}
-
-	return kept, chosen, validRTT
-}
-
-func splitSurvivingAndDroppedEndpoints(
+func pruneAndBoundEndpoints(
 	eps []trackedEndpoint,
 	primaryURL string,
 	primarySrc DiscoverySource,
 	now time.Time,
 	ttl time.Duration,
-) ([]trackedEndpoint, []trackedEndpoint) {
+) []trackedEndpoint {
 	if len(eps) == 0 {
-		return eps, nil
+		return eps
 	}
 	var (
 		primary    trackedEndpoint
 		hasPrimary bool
 		freshAlts  []trackedEndpoint
-		dropped    []trackedEndpoint
 	)
 	for _, ep := range eps {
 		if !hasPrimary && ep.url == primaryURL && ep.source == primarySrc {
@@ -2341,7 +1710,6 @@ func splitSurvivingAndDroppedEndpoints(
 			continue
 		}
 		if ep.rttInvalid || ep.expired || !isValidRTT(ep.rttMs) || isEndpointExpired(ep, now, ttl) {
-			dropped = append(dropped, ep)
 			continue
 		}
 		freshAlts = append(freshAlts, ep)
@@ -2351,7 +1719,7 @@ func splitSurvivingAndDroppedEndpoints(
 			primary = freshAlts[0]
 			freshAlts = freshAlts[1:]
 		} else {
-			return eps[:1], dropped
+			return eps[:1]
 		}
 	}
 	maxAlts := maxTrackedEndpointsPerPeer - 1
@@ -2360,33 +1728,24 @@ func splitSurvivingAndDroppedEndpoints(
 			if freshAlts[i].rttMs != freshAlts[j].rttMs {
 				return freshAlts[i].rttMs < freshAlts[j].rttMs
 			}
-			if !freshAlts[i].lastValidRTTAt.Equal(freshAlts[j].lastValidRTTAt) {
-				return freshAlts[i].lastValidRTTAt.After(freshAlts[j].lastValidRTTAt)
-			}
 			if freshAlts[i].url != freshAlts[j].url {
 				return freshAlts[i].url < freshAlts[j].url
 			}
 			return freshAlts[i].source < freshAlts[j].source
 		})
-		dropped = append(dropped, freshAlts[maxAlts:]...)
 		freshAlts = freshAlts[:maxAlts]
 	}
-	kept := make([]trackedEndpoint, 0, 1+len(freshAlts))
-	kept = append(kept, primary)
-	kept = append(kept, freshAlts...)
-	return kept, dropped
+	out := make([]trackedEndpoint, 0, 1+len(freshAlts))
+	out = append(out, primary)
+	out = append(out, freshAlts...)
+	return out
 }
 
 func cloneTrackedEndpoints(eps []trackedEndpoint) []trackedEndpoint {
 	if eps == nil {
 		return nil
 	}
-	cp := make([]trackedEndpoint, len(eps))
-	for i, ep := range eps {
-		ep.rttRollbacks = ep.rttRollbacks.clone()
-		cp[i] = ep
-	}
-	return cp
+	return append([]trackedEndpoint(nil), eps...)
 }
 
 func findTrackedEndpoint(eps []trackedEndpoint, urlStr string, src DiscoverySource) (trackedEndpoint, bool) {
@@ -2415,19 +1774,10 @@ func isEndpointExpired(ep trackedEndpoint, now time.Time, ttl time.Duration) boo
 
 func updateActiveEndpointRTT(rec *peerRecord, rttMs float64, now time.Time) {
 	apply := func(ep *trackedEndpoint) {
-		f := rec.getOrCreateEndpointFloorLocked(ep.source, ep.url, nil, now)
-		if ep.admitted {
-			f.recordSupersession(ep.lastValidRTTAt, &ep.rttRollbacks, ep.lastLiveAt, now)
-		}
-		ep.rttRollbacks.clear()
-		f.lastLiveAt = now
 		ep.rttMs = rttMs
 		ep.rttInvalid = false
 		ep.expired = false
-		ep.admitted = true
 		ep.lastValidRTTAt = now
-		ep.lastLiveAt = now
-		ep.invalidAt = time.Time{}
 	}
 	updated := false
 	for i := range rec.endpoints {
@@ -2445,17 +1795,13 @@ func updateActiveEndpointRTT(rec *peerRecord, rttMs float64, now time.Time) {
 		}
 	}
 	if !updated && isValidEndpointURL(rec.node.EndpointURL) {
-		f := rec.getOrCreateEndpointFloorLocked(rec.node.DiscoverySource, rec.node.EndpointURL, nil, now)
-		f.lastLiveAt = now
 		rec.endpoints = append(rec.endpoints, trackedEndpoint{
 			source:         rec.node.DiscoverySource,
 			url:            rec.node.EndpointURL,
 			rttMs:          rttMs,
 			rttInvalid:     false,
 			expired:        false,
-			admitted:       true,
 			lastValidRTTAt: now,
-			lastLiveAt:     now,
 		})
 	}
 }
@@ -2476,23 +1822,17 @@ func buildCanonicalAltEndpoints(
 			continue
 		}
 		if ep.rttInvalid || !isValidRTT(ep.rttMs) || isEndpointExpired(ep, now, ttl) {
-			measuredAt := ep.invalidAt
-			if measuredAt.IsZero() && ep.admitted {
-				measuredAt = ep.lastValidRTTAt
-			}
 			alts = append(alts, PeerEndpoint{
-				Source:     ep.source,
-				URL:        ep.url,
-				RTTMs:      -1,
-				MeasuredAt: measuredAt,
+				Source: ep.source,
+				URL:    ep.url,
+				RTTMs:  -1,
 			})
 			continue
 		}
 		alts = append(alts, PeerEndpoint{
-			Source:     ep.source,
-			URL:        ep.url,
-			RTTMs:      ep.rttMs,
-			MeasuredAt: ep.lastValidRTTAt,
+			Source: ep.source,
+			URL:    ep.url,
+			RTTMs:  ep.rttMs,
 		})
 	}
 	if len(alts) == 0 {
@@ -2544,9 +1884,6 @@ func selectCanonicalEndpoint(
 	}
 	fallback.rttMs = 0
 	fallback.rttInvalid = true
-	if fallback.invalidAt.IsZero() && fallback.admitted {
-		fallback.invalidAt = fallback.lastValidRTTAt
-	}
 	fallback.lastValidRTTAt = time.Time{}
 	return fallback, false
 }

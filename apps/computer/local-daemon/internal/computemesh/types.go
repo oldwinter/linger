@@ -75,10 +75,9 @@ var (
 
 // PeerEndpoint represents one reachable transport address for a peer Local Computer.
 type PeerEndpoint struct {
-	Source     DiscoverySource `json:"source"`
-	URL        string          `json:"url"`
-	RTTMs      float64         `json:"rtt_ms"`
-	MeasuredAt time.Time       `json:"measured_at,omitempty"`
+	Source DiscoverySource `json:"source"`
+	URL    string          `json:"url"`
+	RTTMs  float64         `json:"rtt_ms"`
 }
 
 // PeerNode captures a Local Computer participating in the Compute Mesh.
@@ -92,7 +91,6 @@ type PeerNode struct {
 	AltEndpoints    []PeerEndpoint               `json:"alt_endpoints,omitempty"`
 	RTTMs           float64                      `json:"rtt_ms"`
 	RTTInvalid      bool                         `json:"rtt_invalid,omitempty"`
-	RTTMeasuredAt   time.Time                    `json:"rtt_measured_at,omitempty"`
 	LastSeenAt      time.Time                    `json:"last_seen_at"`
 	LoadedModels    []string                     `json:"loaded_models"`
 	AvailableModels []string                     `json:"available_models,omitempty"`
