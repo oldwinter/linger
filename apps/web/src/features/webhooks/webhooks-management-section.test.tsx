@@ -1515,4 +1515,179 @@ describe("WebhooksManagementSection", () => {
       resetLanguageForTest();
     },
   );
+
+  it.each(["en", "zh-CN"] as const)(
+    "omits secret epoch and rate-limit badges instead of rendering template placeholders when values are missing, null, or invalid (%s)",
+    async (language) => {
+      await setLanguage(language);
+      try {
+        const zh = language === "zh-CN";
+        const runtime = createTestTeamHubRuntime();
+        const tenantId = runtime.seed.tenant.id;
+
+        const omittedEpochEndpoint = makeEndpoint({
+          id: "wh_epoch_omitted",
+          name: "Webhook Alpha",
+          rate_limit_per_hour: 200,
+          tenant_id: tenantId,
+        });
+        Reflect.deleteProperty(omittedEpochEndpoint, "secret_epoch");
+
+        const nullEpochEndpoint = makeEndpoint({
+          id: "wh_epoch_null",
+          name: "Webhook Beta",
+          rate_limit_per_hour: null as unknown as number,
+          secret_epoch: null as unknown as number,
+          tenant_id: tenantId,
+        });
+
+        const zeroEpochEndpoint = makeEndpoint({
+          id: "wh_epoch_zero",
+          name: "Webhook Gamma",
+          rate_limit_per_hour: 0,
+          secret_epoch: 0,
+          tenant_id: tenantId,
+        });
+
+        const floatAndMissingNameEndpoint = makeEndpoint({
+          id: "wh_epoch_float",
+          name: undefined as unknown as string,
+          rate_limit_per_hour: -5,
+          secret_epoch: 1.5,
+          tenant_id: tenantId,
+        });
+
+        const validEpochEndpoint = makeEndpoint({
+          id: "wh_epoch_valid",
+          name: "Webhook Valid",
+          rate_limit_per_hour: 500,
+          secret_epoch: 2,
+          tenant_id: tenantId,
+        });
+
+        runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+          items: [
+            omittedEpochEndpoint,
+            nullEpochEndpoint,
+            zeroEpochEndpoint,
+            floatAndMissingNameEndpoint,
+            validEpochEndpoint,
+          ],
+        }));
+
+        const { queryClient } = renderWebhooks(runtime);
+
+        const omittedCard = await screen.findByTestId(
+          "webhook-card-wh_epoch_omitted",
+        );
+        const nullCard = screen.getByTestId("webhook-card-wh_epoch_null");
+        const zeroCard = screen.getByTestId("webhook-card-wh_epoch_zero");
+        const floatCard = screen.getByTestId("webhook-card-wh_epoch_float");
+        const validCard = screen.getByTestId("webhook-card-wh_epoch_valid");
+
+        const expectedEpochV2 = zh
+          ? zhCN.webhooks.secretEpochBadge.replace("{epoch}", "2")
+          : "Secret v2";
+        const expectedEpochPrefix = zh
+          ? zhCN.webhooks.secretEpochBadge.replace("{epoch}", "")
+          : "Secret v";
+        const expectedRate200 = zh
+          ? zhCN.webhooks.rateLimitSummary.replace("{count}", "200")
+          : "200/hr limit";
+        const expectedRate500 = zh
+          ? zhCN.webhooks.rateLimitSummary.replace("{count}", "500")
+          : "500/hr limit";
+        const rateLimitSuffix = zh
+          ? zhCN.webhooks.rateLimitSummary.split("{count}")[1]!.trim()
+          : "/hr limit";
+
+        for (const card of [omittedCard, nullCard, zeroCard, floatCard]) {
+          expect(card.textContent).not.toContain("{epoch}");
+          expect(card.textContent).not.toContain("{count}");
+          expect(card.textContent).not.toContain(expectedEpochPrefix);
+          expect(card.textContent).not.toContain("NaN");
+          expect(card.textContent).not.toContain("Infinity");
+          expect(card.textContent).not.toContain("null");
+        }
+
+        // Omitted secret_epoch still renders its valid rate limit cleanly.
+        expect(within(omittedCard).getByText(expectedRate200)).toBeVisible();
+
+        // Missing/null/zero/negative rate_limit_per_hour omits the rate-limit badge.
+        for (const card of [nullCard, zeroCard, floatCard]) {
+          expect(card.textContent).not.toContain(rateLimitSuffix);
+        }
+
+        // Confirm dialog falls back to endpoint id instead of literal {name} when name is omitted.
+        fireEvent.click(
+          within(floatCard).getByTestId("webhook-rotate-wh_epoch_float"),
+        );
+        const rotateDialog = await screen.findByRole("dialog", {
+          name: zh
+            ? zhCN.webhooks.rotateConfirmTitle
+            : "Rotate signing secret?",
+        });
+        expect(rotateDialog.textContent).toContain("wh_epoch_float");
+        expect(rotateDialog.textContent).not.toContain("{name}");
+        fireEvent.click(
+          within(rotateDialog).getByRole("button", {
+            name: zh ? zhCN.common.cancel : "Cancel",
+          }),
+        );
+
+        // Valid secret_epoch and rate_limit_per_hour render cleanly.
+        expect(within(validCard).getByText(expectedEpochV2)).toBeVisible();
+        expect(within(validCard).getByText(expectedRate500)).toBeVisible();
+        expect(validCard.textContent).not.toContain("{epoch}");
+        expect(validCard.textContent).not.toContain("{count}");
+
+        // Inject real in-memory JS NaN and Infinity directly into query cache
+        // (JSON serialization converts both to null).
+        const nanEpochEndpoint = makeEndpoint({
+          id: "wh_epoch_nan",
+          name: "Webhook Delta",
+          rate_limit_per_hour: Number.NaN,
+          secret_epoch: Number.NaN,
+          tenant_id: tenantId,
+        });
+        const infinityEpochEndpoint = makeEndpoint({
+          id: "wh_epoch_inf",
+          name: "Webhook Epsilon",
+          rate_limit_per_hour: Number.POSITIVE_INFINITY,
+          secret_epoch: Number.POSITIVE_INFINITY,
+          tenant_id: tenantId,
+        });
+        act(() => {
+          queryClient.setQueryData(webhooksQueryKey(tenantId), {
+            items: [
+              nanEpochEndpoint,
+              infinityEpochEndpoint,
+              validEpochEndpoint,
+            ],
+          });
+        });
+
+        const nanCard = await screen.findByTestId("webhook-card-wh_epoch_nan");
+        const infCard = screen.getByTestId("webhook-card-wh_epoch_inf");
+        for (const card of [nanCard, infCard]) {
+          expect(card.textContent).not.toContain("{epoch}");
+          expect(card.textContent).not.toContain("{count}");
+          expect(card.textContent).not.toContain(expectedEpochPrefix);
+          expect(card.textContent).not.toContain(rateLimitSuffix);
+          expect(card.textContent).not.toContain("NaN");
+          expect(card.textContent).not.toContain("Infinity");
+          expect(card.textContent).not.toContain("\u221e");
+        }
+        expect(
+          within(screen.getByTestId("webhook-card-wh_epoch_valid")).getByText(
+            expectedEpochV2,
+          ),
+        ).toBeVisible();
+        expect(document.body.textContent).not.toContain("{epoch}");
+        expect(document.body.textContent).not.toContain("{count}");
+      } finally {
+        resetLanguageForTest();
+      }
+    },
+  );
 });
