@@ -175,6 +175,7 @@ export function LibraryGalleryView({
   const activeClientRef = useRef(client);
   const activeAuthScopeKeyRef = useRef(authScopeKey);
   const activeSessionKeyRef = useRef(sessionKey);
+  const activeHiddenOnlyRef = useRef(hiddenOnly);
   const scopeEpochRef = useRef(0);
   const authEpochRef = useRef(0);
   const activeUndoToastIdsRef = useRef<Set<string>>(new Set());
@@ -304,6 +305,12 @@ export function LibraryGalleryView({
     },
     [setSearchParams],
   );
+
+  const latestUpdateUrlStateRef = useRef(updateUrlState);
+  useLayoutEffect(() => {
+    activeHiddenOnlyRef.current = hiddenOnly;
+    latestUpdateUrlStateRef.current = updateUrlState;
+  }, [hiddenOnly, updateUrlState]);
 
   const handleSearchChange = useCallback(
     (nextValue: string) => {
@@ -437,9 +444,9 @@ export function LibraryGalleryView({
         });
         if (!isStillActiveScope()) return;
         showToast({ message: t(m.restoredToast), tone: "success" });
-        if (wasLastHiddenItem) {
+        if (wasLastHiddenItem && activeHiddenOnlyRef.current) {
           setLightboxVersionId(null);
-          updateUrlState({ hiddenOnly: false });
+          latestUpdateUrlStateRef.current({ hiddenOnly: false });
         }
       } catch {
         if (!isStillActiveScope()) return;
@@ -476,7 +483,6 @@ export function LibraryGalleryView({
       setRestoreError,
       t,
       tenantId,
-      updateUrlState,
     ],
   );
 
@@ -511,7 +517,6 @@ export function LibraryGalleryView({
       .then(
         (result) => {
           if (!isStillActiveScope()) return;
-          setLightboxVersionId(null);
           showToast({
             message:
               result.restored_count > 0
@@ -519,7 +524,10 @@ export function LibraryGalleryView({
                 : t(m.restoreAllEmptyToast),
             tone: "success",
           });
-          updateUrlState({ hiddenOnly: false });
+          if (activeHiddenOnlyRef.current) {
+            setLightboxVersionId(null);
+            latestUpdateUrlStateRef.current({ hiddenOnly: false });
+          }
         },
         () => {
           if (!isStillActiveScope()) return;
@@ -539,7 +547,6 @@ export function LibraryGalleryView({
     setRestoreError,
     t,
     tenantId,
-    updateUrlState,
   ]);
 
   const handleHideItem = useCallback(

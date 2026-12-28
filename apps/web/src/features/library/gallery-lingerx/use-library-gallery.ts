@@ -237,8 +237,11 @@ interface PinnedQueryBinding {
   readonly unsubscribe: () => void;
 }
 
+type GalleryAuthState = "resolved" | "unauthenticated" | "unresolved";
+
 interface GalleryAuthTracker {
   authGeneration: number;
+  authState: GalleryAuthState;
   lastGlobalAuthGeneration: number;
   lastKnownAccountId: string;
   lastKnownSessionId: string;
@@ -252,30 +255,6 @@ interface GalleryAuthTracker {
 const galleryAuthTrackers = new WeakMap<QueryClient, GalleryAuthTracker>();
 
 function syncAuthTracker(queryClient: QueryClient): GalleryAuthTracker {
-  let tracker = galleryAuthTrackers.get(queryClient);
-  if (!tracker) {
-    tracker = {
-      authGeneration: 0,
-      lastGlobalAuthGeneration: globalGalleryAuthGeneration,
-      lastKnownAccountId: "",
-      lastKnownSessionId: "",
-      pinnedIdentityBinding: null,
-      pinnedRefCount: 0,
-      pinnedSessionBinding: null,
-      rebindingSlots: new Set(),
-      unsubscribePinCache: null,
-    };
-    galleryAuthTrackers.set(queryClient, tracker);
-  }
-  let changed = false;
-  if (tracker.lastGlobalAuthGeneration !== globalGalleryAuthGeneration) {
-    tracker.lastGlobalAuthGeneration = globalGalleryAuthGeneration;
-    tracker.authGeneration += 1;
-    tracker.lastKnownAccountId = "";
-    tracker.lastKnownSessionId = "";
-    changed = true;
-  }
-
   const session = queryClient.getQueryData<{
     readonly account_id?: string;
     readonly id?: string;
@@ -292,16 +271,64 @@ function syncAuthTracker(queryClient: QueryClient): GalleryAuthTracker {
     (typeof session?.account_id === "string" && session.account_id) ||
     "";
   const sessionId = typeof session?.id === "string" ? session.id : "";
+  const nextAuthState: GalleryAuthState = explicitNullAuth
+    ? "unauthenticated"
+    : accountId || sessionId
+      ? "resolved"
+      : "unresolved";
 
-  if (explicitNullAuth) {
-    if (tracker.lastKnownAccountId || tracker.lastKnownSessionId) {
+  let tracker = galleryAuthTrackers.get(queryClient);
+  if (!tracker) {
+    tracker = {
+      authGeneration: 0,
+      authState: nextAuthState,
+      lastGlobalAuthGeneration: globalGalleryAuthGeneration,
+      lastKnownAccountId: nextAuthState === "resolved" ? accountId : "",
+      lastKnownSessionId: nextAuthState === "resolved" ? sessionId : "",
+      pinnedIdentityBinding: null,
+      pinnedRefCount: 0,
+      pinnedSessionBinding: null,
+      rebindingSlots: new Set(),
+      unsubscribePinCache: null,
+    };
+    galleryAuthTrackers.set(queryClient, tracker);
+    return tracker;
+  }
+
+  let changed = false;
+  if (tracker.lastGlobalAuthGeneration !== globalGalleryAuthGeneration) {
+    tracker.lastGlobalAuthGeneration = globalGalleryAuthGeneration;
+    tracker.authGeneration += 1;
+    tracker.authState = nextAuthState;
+    tracker.lastKnownAccountId = nextAuthState === "resolved" ? accountId : "";
+    tracker.lastKnownSessionId = nextAuthState === "resolved" ? sessionId : "";
+    changed = true;
+  } else if (nextAuthState === "unauthenticated") {
+    if (
+      tracker.authState !== "unauthenticated" ||
+      tracker.lastKnownAccountId ||
+      tracker.lastKnownSessionId
+    ) {
+      tracker.authGeneration += 1;
+      tracker.authState = "unauthenticated";
       tracker.lastKnownAccountId = "";
       tracker.lastKnownSessionId = "";
-      if (!changed) {
-        tracker.authGeneration += 1;
-        changed = true;
-      }
+      changed = true;
     }
+  } else if (nextAuthState === "unresolved") {
+    if (tracker.authState !== "unresolved") {
+      tracker.authGeneration += 1;
+      tracker.authState = "unresolved";
+      changed = true;
+    }
+  } else if (tracker.authState !== "resolved") {
+    // Isolate any data fetched while auth was unresolved/unauthenticated from
+    // the resolved account scope so cold /v0/me hydration never blends profiles.
+    tracker.authGeneration += 1;
+    tracker.authState = "resolved";
+    tracker.lastKnownAccountId = accountId;
+    tracker.lastKnownSessionId = sessionId;
+    changed = true;
   } else {
     if (accountId) {
       if (
@@ -440,13 +467,11 @@ export function getCurrentGalleryScopeKey(
   queryClient: QueryClient,
   tenantId: string,
 ): string {
-  return JSON.stringify([
-    tenantId,
-    syncAuthTracker(queryClient).authGeneration,
-  ]);
+  const tracker = syncAuthTracker(queryClient);
+  return JSON.stringify([tenantId, tracker.authGeneration, tracker.authState]);
 }
 
-/** Reactively observes the `(tenantId, authGeneration)` scope while pinning session/identity entries. */
+/** Reactively observes the `(tenantId, authGeneration, authState)` scope while pinning session/identity entries. */
 export function useGalleryAuthScope(
   queryClient: QueryClient,
   tenantId: string,
@@ -454,11 +479,15 @@ export function useGalleryAuthScope(
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       const releasePin = attachAuthTrackerPin(queryClient);
-      let lastGen = syncAuthTracker(queryClient).authGeneration;
+      const readSignature = () => {
+        const tracker = syncAuthTracker(queryClient);
+        return `${tracker.authGeneration}:${tracker.authState}`;
+      };
+      let lastSignature = readSignature();
       const notifyIfChanged = () => {
-        const nextGen = syncAuthTracker(queryClient).authGeneration;
-        if (nextGen !== lastGen) {
-          lastGen = nextGen;
+        const nextSignature = readSignature();
+        if (nextSignature !== lastSignature) {
+          lastSignature = nextSignature;
           onStoreChange();
         }
       };
@@ -521,6 +550,11 @@ interface FullRefreshProgress {
   readonly startGen: number;
 }
 
+interface PendingFullRefreshCommit {
+  readonly fetchSeq: number;
+  readonly startGen: number;
+}
+
 // WeakMap-backed numeric generations and per-Query metadata (zero strong Query references).
 const galleryScopeGenerations = new WeakMap<
   QueryClient,
@@ -530,11 +564,43 @@ const galleryScopeStates = new WeakMap<
   QueryClient,
   Map<string, GalleryScopeState>
 >();
+const attachedFreshPrefixCacheSubscribers = new WeakMap<QueryClient, true>();
 
 let globalGalleryFetchSeq = 0;
 const queryLatestFetchSeq = new WeakMap<object, number>();
 const queryFullRefreshProgress = new WeakMap<object, FullRefreshProgress>();
+const queryPendingFullRefreshCommit = new WeakMap<
+  object,
+  PendingFullRefreshCommit
+>();
 const queryFreshPrefixGen = new WeakMap<object, number>();
+
+function ensureFreshPrefixCommitObserver(queryClient: QueryClient): void {
+  if (attachedFreshPrefixCacheSubscribers.has(queryClient)) return;
+  attachedFreshPrefixCacheSubscribers.set(queryClient, true);
+  queryClient.getQueryCache().subscribe((event) => {
+    if (event?.type !== "updated") return;
+    const action = event.action as
+      | { readonly manual?: boolean; readonly type?: string }
+      | undefined;
+    if (!action) return;
+    const query = event.query;
+    if (action.type === "success") {
+      // Never certify a prefix from manual setQueryData calls.
+      if (action.manual) return;
+      const pending = queryPendingFullRefreshCommit.get(query);
+      if (!pending) return;
+      if (queryLatestFetchSeq.get(query) === pending.fetchSeq) {
+        queryFreshPrefixGen.set(query, pending.startGen);
+      }
+      queryPendingFullRefreshCommit.delete(query);
+      return;
+    }
+    if (action.type === "error" || action.type === "setState") {
+      queryPendingFullRefreshCommit.delete(query);
+    }
+  });
+}
 
 function getOrCreateScopeGenerations(
   queryClient: QueryClient,
@@ -726,6 +792,7 @@ interface ScopedMutationContext {
 export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  ensureFreshPrefixCommitObserver(queryClient);
   const authScopeKey = useGalleryAuthScope(queryClient, tenantId);
   const queryKey = useMemo(
     () => libraryGalleryQueryKey(tenantId, filters, authScopeKey),
@@ -783,6 +850,9 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
             readonly fetchMore?: { readonly direction?: string };
           } | null
         )?.fetchMore?.direction !== undefined;
+      if (originQuery && (isFetchMore || pageParam === undefined)) {
+        queryPendingFullRefreshCommit.delete(originQuery);
+      }
 
       const currentMutationGen = () =>
         galleryScopeGenerations.get(queryClient)?.get(startedScopeKey)
@@ -861,8 +931,10 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           );
         }
 
-        // Advance prefix freshness ONLY when the final page of a real network
-        // full refresh succeeds (never on manual setQueryData or Load More).
+        // Arm prefix freshness commit ONLY on the final page of a real network
+        // full refresh; actual promotion happens inside the QueryCache
+        // non-manual `success` commit observer so cancellations between
+        // queryFn return and cache commit never certify a stale prefix.
         if (!isFetchMore && originQuery) {
           const progress = queryFullRefreshProgress.get(originQuery);
           if (progress && progress.startGen === startedGen) {
@@ -877,7 +949,10 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
               !hasMoreUnique ||
               progress.fetchedPages >= progress.expectedPages
             ) {
-              queryFreshPrefixGen.set(originQuery, startedGen);
+              queryPendingFullRefreshCommit.set(originQuery, {
+                fetchSeq,
+                startGen: startedGen,
+              });
               queryFullRefreshProgress.delete(originQuery);
             }
           }
@@ -941,21 +1016,6 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     items.length,
     typeof firstPage?.total_count === "number" ? firstPage.total_count : 0,
   );
-  const cachedTenantHiddenCount =
-    firstPage !== undefined
-      ? undefined
-      : queryClient
-          .getQueriesData<InfiniteData<TeamHubLibraryGalleryPage>>({
-            queryKey: tenantScopeKey,
-          })
-          .map(([, data]) => data?.pages[0]?.hidden_count)
-          .find((count): count is number => typeof count === "number");
-  const hiddenCount =
-    (typeof firstPage?.hidden_count === "number"
-      ? firstPage.hidden_count
-      : undefined) ??
-    cachedTenantHiddenCount ??
-    0;
   const currentScopeMutationGen =
     galleryScopeGenerations.get(queryClient)?.get(authScopeKey)
       ?.mutationGeneration ?? 0;
@@ -965,10 +1025,33 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
   const activeFreshPrefixGen = activeCachedQuery
     ? (queryFreshPrefixGen.get(activeCachedQuery) ?? 0)
     : 0;
+  let cachedTenantHiddenCount: number | undefined;
+  if (firstPage === undefined) {
+    for (const entry of queryClient
+      .getQueryCache()
+      .findAll({ queryKey: tenantScopeKey })) {
+      if ((queryFreshPrefixGen.get(entry) ?? 0) < currentScopeMutationGen) {
+        continue;
+      }
+      const count = (entry.state.data as GalleryData | undefined)?.pages[0]
+        ?.hidden_count;
+      if (typeof count === "number") {
+        cachedTenantHiddenCount = count;
+        break;
+      }
+    }
+  }
   const isHiddenCountStale =
-    query.isError &&
-    !query.isFetchNextPageError &&
-    currentScopeMutationGen > activeFreshPrefixGen;
+    firstPage !== undefined
+      ? currentScopeMutationGen > activeFreshPrefixGen
+      : cachedTenantHiddenCount === undefined && currentScopeMutationGen > 0;
+  const hiddenCount = isHiddenCountStale
+    ? 0
+    : ((typeof firstPage?.hidden_count === "number"
+        ? firstPage.hidden_count
+        : undefined) ??
+      cachedTenantHiddenCount ??
+      0);
   const rooms = useMemo(
     () => validGalleryRooms(firstPage?.rooms),
     [firstPage?.rooms],
@@ -1003,21 +1086,18 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       context.targetTenantId,
       context.originScopeKey,
     );
-    await queryClient.cancelQueries({ queryKey: effectiveTenantKey });
-    if (
-      getCurrentGalleryScopeKey(queryClient, context.targetTenantId) !==
-      context.originScopeKey
-    ) {
-      return;
-    }
     const scopeState = getOrCreateGalleryScopeState(
       queryClient,
       context.originScopeKey,
     );
-    const invalidatePromise = queryClient.invalidateQueries({
-      queryKey: effectiveTenantKey,
+    // Register the superseding settlement handle SYNCHRONOUSLY before
+    // cancelQueries() can settle a prior invalidation so per-item locks and
+    // pending display overlays never release prematurely across overlapping mutations.
+    let resolveSettlement!: () => void;
+    const settlementPromise = new Promise<void>((resolve) => {
+      resolveSettlement = resolve;
     });
-    scopeState.activeInvalidationPromise = invalidatePromise;
+    scopeState.activeInvalidationPromise = settlementPromise;
     const waitForSupersedingInvalidation = async (
       previous: Promise<void>,
     ): Promise<void> => {
@@ -1034,12 +1114,23 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       await waitForSupersedingInvalidation(current);
     };
     try {
-      await invalidatePromise;
-      await waitForSupersedingInvalidation(invalidatePromise);
-    } finally {
-      if (scopeState.activeInvalidationPromise === invalidatePromise) {
-        scopeState.activeInvalidationPromise = null;
+      try {
+        await queryClient.cancelQueries({ queryKey: effectiveTenantKey });
+        if (
+          getCurrentGalleryScopeKey(queryClient, context.targetTenantId) !==
+          context.originScopeKey
+        ) {
+          return;
+        }
+        await queryClient.invalidateQueries({ queryKey: effectiveTenantKey });
+      } finally {
+        if (scopeState.activeInvalidationPromise === settlementPromise) {
+          scopeState.activeInvalidationPromise = null;
+        }
+        resolveSettlement();
       }
+      await waitForSupersedingInvalidation(settlementPromise);
+    } finally {
       maybeEvictGalleryScopeState(
         queryClient,
         context.originScopeKey,

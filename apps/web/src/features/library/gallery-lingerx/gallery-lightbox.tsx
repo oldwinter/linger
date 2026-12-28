@@ -128,7 +128,9 @@ export function GalleryLightbox({
   >(() => new Set<string>());
   const [hideInFlight, setHideInFlight] = useState(false);
   const [hideCooldownActive, setHideCooldownActive] = useState(false);
-  const [restoreInFlight, setRestoreInFlight] = useState(false);
+  const [restoringVersionIds, setRestoringVersionIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set<string>());
   const [restoreCooldownActive, setRestoreCooldownActive] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState<{
     readonly status: "copied" | "failed";
@@ -141,7 +143,7 @@ export function GalleryLightbox({
   const hideInFlightRef = useRef(false);
   const hideCooldownUntilRef = useRef(0);
   const hideCooldownTimerRef = useRef<number | null>(null);
-  const restoreInFlightRef = useRef(false);
+  const restoreInFlightVersionIdsRef = useRef<Set<string>>(new Set());
   const restoreCooldownUntilRef = useRef(0);
   const restoreCooldownTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
@@ -158,6 +160,7 @@ export function GalleryLightbox({
     const downloadInFlight = downloadInFlightVersionIdsRef.current;
     const downloadCooldowns = downloadCooldownTimersRef.current;
     const copyInFlight = copyInFlightVersionIdsRef.current;
+    const restoreInFlight = restoreInFlightVersionIdsRef.current;
     return () => {
       mountedRef.current = false;
       activeVersionIdRef.current = null;
@@ -173,7 +176,7 @@ export function GalleryLightbox({
         window.clearTimeout(hideCooldownTimerRef.current);
         hideCooldownTimerRef.current = null;
       }
-      restoreInFlightRef.current = false;
+      restoreInFlight.clear();
       restoreCooldownUntilRef.current = 0;
       if (restoreCooldownTimerRef.current !== null) {
         window.clearTimeout(restoreCooldownTimerRef.current);
@@ -463,36 +466,51 @@ export function GalleryLightbox({
   async function handleLightboxRestore(
     event?: ReactMouseEvent<HTMLButtonElement>,
   ) {
+    if (!item || !onRestoreItem) return;
+    const targetVersionId = item.document_version_id;
     if (
-      !item ||
-      !onRestoreItem ||
-      restoreInFlightRef.current ||
+      restoreInFlightVersionIdsRef.current.has(targetVersionId) ||
       Date.now() < restoreCooldownUntilRef.current ||
       (event !== undefined && event.detail >= 2)
     ) {
       return;
     }
-    restoreInFlightRef.current = true;
+    restoreInFlightVersionIdsRef.current.add(targetVersionId);
     restoreCooldownUntilRef.current = Date.now() + RESTORE_GESTURE_COOLDOWN_MS;
-    setRestoreInFlight(true);
+    setRestoringVersionIds((current) => {
+      const next = new Set(current);
+      next.add(targetVersionId);
+      return next;
+    });
     setRestoreCooldownActive(true);
     if (restoreCooldownTimerRef.current !== null) {
       window.clearTimeout(restoreCooldownTimerRef.current);
     }
     restoreCooldownTimerRef.current = window.setTimeout(() => {
       restoreCooldownTimerRef.current = null;
-      setRestoreCooldownActive(false);
+      if (mountedRef.current) {
+        setRestoreCooldownActive(false);
+      }
     }, RESTORE_GESTURE_COOLDOWN_MS);
     try {
       await onRestoreItem(item);
     } finally {
-      restoreInFlightRef.current = false;
-      setRestoreInFlight(false);
+      restoreInFlightVersionIdsRef.current.delete(targetVersionId);
+      if (mountedRef.current) {
+        setRestoringVersionIds((current) => {
+          if (!current.has(targetVersionId)) return current;
+          const next = new Set(current);
+          next.delete(targetVersionId);
+          return next;
+        });
+      }
     }
   }
 
   const hiding = hideInFlight || hideCooldownActive;
-  const restoring = restoreInFlight || restoreCooldownActive;
+  const restoring =
+    (activeVersionId !== null && restoringVersionIds.has(activeVersionId)) ||
+    restoreCooldownActive;
 
   const activeCopyStatus =
     copyFeedback?.versionId === activeVersionId ? copyFeedback.status : null;

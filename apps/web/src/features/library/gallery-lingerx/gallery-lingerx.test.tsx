@@ -3445,4 +3445,748 @@ describe("LibraryGalleryView", () => {
 
     view.unmount();
   });
+
+  // ---------------------------------------------------------------------------
+  // R17 Plan A-2 Final Closure Regression Tests (#6534739372: P1-1, P2-1..P2-2, P3-1..P3-3)
+  // ---------------------------------------------------------------------------
+
+  it("[R17 P1-1] isolates unresolved cold /v0/me gallery data from resolved Account B (never mixes 30 A + 5 B or borrows A hidden count) in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const accountAItems = Array.from({ length: 35 }, (_, idx) =>
+      makeGalleryItem(idx + 1, {
+        filename: `cold-a-${idx + 1}.png`,
+        origin: "uploaded",
+      }),
+    );
+    const accountBItems = Array.from({ length: 5 }, (_, idx) =>
+      makeGalleryItem(idx + 201, {
+        filename: `cold-b-${idx + 201}.png`,
+        origin: "uploaded",
+      }),
+    );
+    let activeAccount: "A" | "B" = "A";
+    let resolveIdentityMe: (() => void) | undefined;
+
+    runtime.server
+      .on("GET", "/v0/me", async () => {
+        await new Promise<void>((resolve) => {
+          resolveIdentityMe = resolve;
+        });
+        return {
+          account: {
+            created_at: "2026-12-25T00:00:00Z",
+            email: "bob@example.test",
+            id: "account-bob",
+          },
+          actors: [
+            {
+              created_at: "2026-12-25T00:00:00Z",
+              display_name: "Bob",
+              id: "actor-bob",
+              kind: "human",
+              tenant_id: "tenant-northstar",
+            },
+          ],
+        };
+      })
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", ({ query }) => {
+        const cursor = query.get("cursor");
+        const pool = activeAccount === "A" ? accountAItems : accountBItems;
+        const start = cursor ? Number(cursor.replace("off:", "")) : 0;
+        const slice = pool.slice(start, start + 30);
+        const hasMore = start + 30 < pool.length;
+        return {
+          hidden_count: activeAccount === "A" ? 4 : 0,
+          items: slice,
+          page: {
+            has_more: hasMore,
+            ...(hasMore ? { next_cursor: `off:${start + 30}` } : {}),
+          },
+          rooms: [
+            {
+              id: "room-studio",
+              image_count: pool.length,
+              name: "Shared Studio",
+            },
+          ],
+          total_count: pool.length,
+        };
+      });
+
+    // Cold mount with NO pre-seeded identity so /v0/me stays pending while Account A's 30 cards load.
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <div data-testid="library-document-scroll">
+              <LibraryGalleryView tenantId="tenant-northstar" />
+            </div>
+          ),
+          path: "/t/:tenantId/library",
+        },
+      ],
+      {
+        initialEntries: ["/t/tenant-northstar/library?tab=gallery&origin=all"],
+      },
+    );
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(30);
+    expect(screen.getByTestId("gallery-hidden-toggle")).toHaveTextContent(
+      "Hidden (4)",
+    );
+    await waitFor(() => expect(resolveIdentityMe).toBeDefined());
+
+    // Hydrate /v0/me as Account B -> unresolved->resolved scope transition MUST fetch clean Account B page 1!
+    activeAccount = "B";
+    resolveIdentityMe?.();
+    await waitFor(() => {
+      const ids = screen
+        .getAllByTestId("gallery-card")
+        .map((el) => el.getAttribute("data-gallery-version-id"))
+        .sort();
+      expect(ids).toEqual([
+        "ver-201",
+        "ver-202",
+        "ver-203",
+        "ver-204",
+        "ver-205",
+      ]);
+    });
+    expect(
+      screen.queryByTestId("gallery-hidden-toggle"),
+    ).not.toBeInTheDocument();
+
+    view.unmount();
+    expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
+  });
+
+  it("[R17 P2-1] holds Hide and Restore locks and pending projections across overlapping superseding mutations (0 duplicate 1,2,1 requests or toasts) and releases on 503 in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const items = [
+      makeGalleryItem(1, { filename: "overlap-1.png" }),
+      makeGalleryItem(2, { filename: "overlap-2.png" }),
+      makeGalleryItem(3, { filename: "overlap-3.png" }),
+    ];
+    const hidden = new Set<string>();
+    const deleteIds: string[] = [];
+    const restoreIds: string[] = [];
+    let visibleRefreshCount = 0;
+    let resolveVisibleRefresh1: (() => void) | undefined;
+    let resolveVisibleRefresh2: (() => void) | undefined;
+    let hiddenRefreshCount = 0;
+    let resolveHiddenRefresh1: (() => void) | undefined;
+    let resolveHiddenRefresh2: (() => void) | undefined;
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/library/gallery",
+        async ({ query }) => {
+          const hiddenOnly = query.get("hidden_only") === "true";
+          if (!hiddenOnly && deleteIds.length > 0) {
+            visibleRefreshCount += 1;
+            if (visibleRefreshCount === 1) {
+              await new Promise<void>((resolve) => {
+                resolveVisibleRefresh1 = resolve;
+              });
+            } else if (visibleRefreshCount === 2) {
+              await new Promise<void>((resolve) => {
+                resolveVisibleRefresh2 = resolve;
+              });
+            }
+          }
+          if (hiddenOnly && restoreIds.length > 0) {
+            hiddenRefreshCount += 1;
+            if (hiddenRefreshCount === 1) {
+              await new Promise<void>((resolve) => {
+                resolveHiddenRefresh1 = resolve;
+              });
+            } else if (hiddenRefreshCount === 2) {
+              await new Promise<void>((resolve) => {
+                resolveHiddenRefresh2 = resolve;
+              });
+              return teamHubErrorResponse(
+                503,
+                "UNAVAILABLE",
+                "Superseding restore refresh failed",
+              );
+            }
+          }
+          const visible = items.filter((item) =>
+            hiddenOnly
+              ? hidden.has(item.document_version_id)
+              : !hidden.has(item.document_version_id),
+          );
+          return {
+            hidden_count: hidden.size,
+            items: visible,
+            page: { has_more: false },
+            rooms: [
+              {
+                id: "room-studio",
+                image_count: visible.length,
+                name: "Shared Studio",
+              },
+            ],
+            total_count: visible.length,
+          };
+        },
+      )
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+        ({ params }) => {
+          const id = params.documentVersionId!;
+          deleteIds.push(id);
+          hidden.add(id);
+          return undefined;
+        },
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore",
+        ({ params }) => {
+          const id = params.documentVersionId!;
+          restoreIds.push(id);
+          hidden.delete(id);
+          return { document_version_id: id, restored: true };
+        },
+      );
+
+    const { view } = renderGalleryInStrictMode(runtime);
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(3);
+
+    // Hide ver-1 -> hold refresh 1 -> Hide ver-2 -> cancels refresh 1 & holds refresh 2.
+    const card1 = screen
+      .getAllByTestId("gallery-card")
+      .find((el) => el.getAttribute("data-gallery-version-id") === "ver-1")!;
+    fireEvent.click(within(card1).getByTestId("gallery-card-hide"));
+    await waitFor(() => expect(resolveVisibleRefresh1).toBeDefined());
+
+    const card2 = screen
+      .getAllByTestId("gallery-card")
+      .find((el) => el.getAttribute("data-gallery-version-id") === "ver-2")!;
+    fireEvent.click(within(card2).getByTestId("gallery-card-hide"));
+    await waitFor(() => expect(resolveVisibleRefresh2).toBeDefined());
+
+    // Even after cancelQueries settled refresh 1, ver-1 MUST NOT resurrect while refresh 2 is held!
+    resolveVisibleRefresh1?.();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(
+      screen
+        .getAllByTestId("gallery-card")
+        .map((el) => el.getAttribute("data-gallery-version-id")),
+    ).toEqual(["ver-3"]);
+    expect(deleteIds).toEqual(["ver-1", "ver-2"]);
+
+    resolveVisibleRefresh2?.();
+    await waitFor(() => {
+      expect(
+        getToastsSnapshot().filter((toast) => toast.action?.label === "Undo"),
+      ).toHaveLength(2);
+    });
+    expect(deleteIds).toEqual(["ver-1", "ver-2"]);
+
+    // Switch to Hidden view -> overlapping Restore ver-1 (hold refresh 1) + Restore ver-2 (hold refresh 2 -> 503).
+    clearToasts();
+    fireEvent.click(screen.getByTestId("gallery-hidden-toggle"));
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(2);
+
+    const hiddenCard1 = screen
+      .getAllByTestId("gallery-card")
+      .find((el) => el.getAttribute("data-gallery-version-id") === "ver-1")!;
+    fireEvent.click(within(hiddenCard1).getByTestId("gallery-card-restore"));
+    await waitFor(() => expect(resolveHiddenRefresh1).toBeDefined());
+
+    const hiddenCard2 = screen
+      .getAllByTestId("gallery-card")
+      .find((el) => el.getAttribute("data-gallery-version-id") === "ver-2")!;
+    fireEvent.click(within(hiddenCard2).getByTestId("gallery-card-restore"));
+    await waitFor(() => expect(resolveHiddenRefresh2).toBeDefined());
+
+    // ver-1 MUST stay projected out while refresh 2 is held!
+    resolveHiddenRefresh1?.();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(screen.queryAllByTestId("gallery-card")).toHaveLength(0);
+    expect(restoreIds).toEqual(["ver-1", "ver-2"]);
+
+    // Even when superseding refresh 2 returns 503, both Restore locks release cleanly (0 wedge, 2 toasts, 0 duplicates).
+    resolveHiddenRefresh2?.();
+    await waitFor(() => {
+      expect(
+        getToastsSnapshot().filter((toast) =>
+          toast.message.includes("Restored to gallery"),
+        ),
+      ).toHaveLength(2);
+    });
+    expect(restoreIds).toEqual(["ver-1", "ver-2"]);
+
+    view.unmount();
+  });
+
+  it("[R17 P2-2] cancelling page-1 refresh between queryFn return and QueryCache commit never certifies stale prefix in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const uploads35 = Array.from({ length: 35 }, (_, idx) =>
+      makeGalleryItem(idx + 1, {
+        filename: `p22-commit-${idx + 1}.png`,
+        origin: "uploaded",
+      }),
+    );
+    const hidden = new Set<string>();
+    let holdPostHideRefresh = true;
+    let resolvePostHideRefresh: (() => void) | undefined;
+    const requestedCursorsAfterHide: Array<string | null> = [];
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/library/gallery",
+        async ({ query }) => {
+          const cursor = query.get("cursor");
+          if (hidden.has("ver-1")) {
+            requestedCursorsAfterHide.push(cursor);
+            if (!cursor && holdPostHideRefresh) {
+              holdPostHideRefresh = false;
+              await new Promise<void>((resolve) => {
+                resolvePostHideRefresh = resolve;
+              });
+            }
+          }
+          const visible = uploads35.filter(
+            (item) => !hidden.has(item.document_version_id),
+          );
+          const start = cursor ? Number(cursor.replace("off:", "")) : 0;
+          const slice = visible.slice(start, start + 30);
+          const hasMore = start + 30 < visible.length;
+          return {
+            hidden_count: hidden.size,
+            items: slice,
+            page: {
+              has_more: hasMore,
+              ...(hasMore ? { next_cursor: `off:${start + 30}` } : {}),
+            },
+            rooms: [
+              {
+                id: "room-studio",
+                image_count: visible.length,
+                name: "Shared Studio",
+              },
+            ],
+            total_count: visible.length,
+          };
+        },
+      )
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+        ({ params }) => {
+          hidden.add(params.documentVersionId!);
+          return undefined;
+        },
+      );
+
+    const { queryClient, view } = renderGalleryInStrictMode(
+      runtime,
+      "/t/tenant-northstar/library?tab=gallery&origin=all",
+    );
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(30);
+
+    const activeScope = getCurrentGalleryScopeKey(
+      queryClient,
+      "tenant-northstar",
+    );
+    const allKey = libraryGalleryQueryKey(
+      "tenant-northstar",
+      { origin: "all", query: "", roomId: "" },
+      activeScope,
+    );
+
+    const card1 = screen
+      .getAllByTestId("gallery-card")
+      .find((el) => el.getAttribute("data-gallery-version-id") === "ver-1")!;
+    fireEvent.click(within(card1).getByTestId("gallery-card-hide"));
+    await waitFor(() => expect(resolvePostHideRefresh).toBeDefined());
+
+    // Release the post-Hide page-1 HTTP response and cancel in the microtask
+    // window AFTER queryFn returns and BEFORE TanStack Query commits setData!
+    resolvePostHideRefresh?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    await queryClient.cancelQueries({ exact: true, queryKey: allKey });
+
+    // Wait for mutation settlement -> stale prefix still has ver-1 in cache (commit was cancelled).
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    const cachedAfterCancel =
+      queryClient.getQueryData<InfiniteData<TeamHubLibraryGalleryPage>>(allKey);
+    expect(
+      cachedAfterCancel?.pages[0]?.items.some(
+        (item) => item.document_version_id === "ver-1",
+      ),
+    ).toBe(true);
+
+    // Clicking Load More MUST refuse to append cursor "off:30" onto the uncertified stale prefix
+    // and instead fetch fresh page 1 -> then Load More recovers exact 34/34 (ver-1 absent, ver-31 present)!
+    fireEvent.click(screen.getByTestId("gallery-load-more-button"));
+    await waitFor(() => {
+      const ids = screen
+        .getAllByTestId("gallery-card")
+        .map((el) => el.getAttribute("data-gallery-version-id"));
+      expect(ids).toHaveLength(30);
+      expect(ids).toContain("ver-31");
+      expect(ids).not.toContain("ver-1");
+    });
+    expect(requestedCursorsAfterHide).toEqual([null, null]);
+
+    fireEvent.click(screen.getByTestId("gallery-load-more-button"));
+    await waitFor(() => {
+      const ids = screen
+        .getAllByTestId("gallery-card")
+        .map((el) => el.getAttribute("data-gallery-version-id"));
+      expect(ids).toHaveLength(34);
+      expect(ids).toContain("ver-31");
+      expect(ids).not.toContain("ver-1");
+    });
+
+    view.unmount();
+  });
+
+  it("[R17 P3-1] manual setQueryData after Clear + 503 and cold search never resurrect stale Hidden (3)/(7) counts in StrictMode", async () => {
+    for (const preExistingHidden of [3, 7] as const) {
+      const runtime = createTestTeamHubRuntime();
+      const generated3 = [1, 2, 3].map((n) =>
+        makeGalleryItem(n, {
+          filename: `r17-p31-${preExistingHidden}-gen-${n}.png`,
+          origin: "generated",
+        }),
+      );
+      const upload1 = makeGalleryItem(10, {
+        filename: `r17-p31-${preExistingHidden}-up-10.png`,
+        origin: "uploaded",
+      });
+      let clearCommitted = false;
+      let failAllRefresh = false;
+      let holdColdSearch = false;
+      let resolveColdSearch: (() => void) | undefined;
+
+      runtime.server
+        .on(
+          "GET",
+          "/v0/tenants/{tenantId}/library/gallery",
+          async ({ query }) => {
+            const origin = query.get("origin") ?? "generated";
+            const q = query.get("q") ?? "";
+            if (q && holdColdSearch) {
+              holdColdSearch = false;
+              await new Promise<void>((resolve) => {
+                resolveColdSearch = resolve;
+              });
+            }
+            if (origin === "all" && !q && failAllRefresh) {
+              return teamHubErrorResponse(503, "UNAVAILABLE", "Refresh failed");
+            }
+            const visible = clearCommitted
+              ? origin === "all"
+                ? [upload1]
+                : []
+              : origin === "all"
+                ? [upload1, ...generated3]
+                : generated3;
+            return {
+              hidden_count: clearCommitted
+                ? preExistingHidden + 3
+                : preExistingHidden,
+              items: visible,
+              page: { has_more: false },
+              rooms: [],
+              total_count: visible.length,
+            };
+          },
+        )
+        .on("POST", "/v0/tenants/{tenantId}/library/gallery/clear", () => {
+          clearCommitted = true;
+          failAllRefresh = true;
+          return { hidden_count: 3 };
+        });
+
+      const { queryClient, view } = renderGalleryInStrictMode(
+        runtime,
+        "/t/tenant-northstar/library?tab=gallery&origin=all",
+      );
+      expect(await screen.findAllByTestId("gallery-card")).toHaveLength(4);
+      expect(screen.getByTestId("gallery-hidden-toggle")).toHaveTextContent(
+        `Hidden (${preExistingHidden})`,
+      );
+
+      // Clear Generated while All refresh fails 503.
+      fireEvent.click(screen.getByRole("tab", { name: "AI generated" }));
+      expect(await screen.findAllByTestId("gallery-card")).toHaveLength(3);
+      fireEvent.click(screen.getByTestId("gallery-clear-button"));
+      const dialog = await screen.findByRole("dialog");
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: /Clear gallery/i }),
+      );
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole("tab", { name: "All images" }));
+      expect(await screen.findByTestId("gallery-refresh-error")).toBeVisible();
+      expect(screen.getByTestId("gallery-hidden-toggle")).toHaveTextContent(
+        /^Hidden$/,
+      );
+
+      // Manual no-op setQueryData clears query.isError -> MUST STILL NOT restore stale Hidden (3)/(7)!
+      const activeScope = getCurrentGalleryScopeKey(
+        queryClient,
+        "tenant-northstar",
+      );
+      const allKey = libraryGalleryQueryKey(
+        "tenant-northstar",
+        { origin: "all", query: "", roomId: "" },
+        activeScope,
+      );
+      act(() => {
+        queryClient.setQueryData<InfiniteData<TeamHubLibraryGalleryPage>>(
+          allKey,
+          (current) => current,
+        );
+      });
+      expect(screen.getByTestId("gallery-hidden-toggle")).toHaveTextContent(
+        /^Hidden$/,
+      );
+
+      // Open a cold search while its network response is held -> fallback MUST skip stale All (freshGen=0)
+      // and NEVER flash stale Hidden (3)/(7); only committed fresh count (6)/(10) is eligible!
+      holdColdSearch = true;
+      fireEvent.change(screen.getByTestId("gallery-search-input"), {
+        target: { value: "poster" },
+      });
+      await waitFor(() => expect(resolveColdSearch).toBeDefined());
+      expect(screen.getByTestId("gallery-hidden-toggle")).not.toHaveTextContent(
+        `Hidden (${preExistingHidden})`,
+      );
+      expect(screen.getByTestId("gallery-hidden-toggle")).toHaveTextContent(
+        `Hidden (${preExistingHidden + 3})`,
+      );
+
+      resolveColdSearch?.();
+      await waitFor(() => {
+        expect(screen.getByTestId("gallery-hidden-toggle")).toHaveTextContent(
+          `Hidden (${preExistingHidden + 3})`,
+        );
+      });
+
+      view.unmount();
+      clearToasts();
+    }
+  });
+
+  it("[R17 P3-2] allows Lightbox Restore on a deliberately navigated different image (ver-3) after 400ms cooldown while ver-1 POST is still in flight in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const items = [
+      makeGalleryItem(1, { filename: "r17-lb-1.png" }),
+      makeGalleryItem(2, { filename: "r17-lb-2.png" }),
+      makeGalleryItem(3, { filename: "r17-lb-3.png" }),
+    ];
+    const hidden = new Set<string>(["ver-1", "ver-2", "ver-3"]);
+    const restoredIds: string[] = [];
+    let resolveRestore1: (() => void) | undefined;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", ({ query }) => {
+        const hiddenOnly = query.get("hidden_only") === "true";
+        const visible = items.filter((item) =>
+          hiddenOnly
+            ? hidden.has(item.document_version_id)
+            : !hidden.has(item.document_version_id),
+        );
+        return {
+          hidden_count: hidden.size,
+          items: visible,
+          page: { has_more: false },
+          rooms: [
+            {
+              id: "room-studio",
+              image_count: visible.length,
+              name: "Shared Studio",
+            },
+          ],
+          total_count: visible.length,
+        };
+      })
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore",
+        async ({ params }) => {
+          const id = params.documentVersionId!;
+          restoredIds.push(id);
+          if (id === "ver-1") {
+            await new Promise<void>((resolve) => {
+              resolveRestore1 = resolve;
+            });
+          }
+          hidden.delete(id);
+          return { document_version_id: id, restored: true };
+        },
+      );
+
+    const { view } = renderGalleryInStrictMode(
+      runtime,
+      "/t/tenant-northstar/library?tab=gallery&hidden=1",
+    );
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(3);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Inspect r17-lb-1.png" }),
+    );
+    expect(await screen.findByTestId("gallery-lightbox-restore")).toBeVisible();
+
+    // Restore ver-1 (held in flight) -> Lightbox auto-advances to ver-2 and blocks immediate double-click.
+    fireEvent.click(screen.getByTestId("gallery-lightbox-restore"));
+    await waitFor(() => expect(resolveRestore1).toBeDefined());
+    expect(screen.getByTestId("gallery-lightbox-restore")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("gallery-lightbox-restore"));
+    expect(restoredIds).toEqual(["ver-1"]);
+
+    // Wait past 400ms gesture cooldown and deliberately navigate from ver-2 to ver-3 -> Restore on ver-3 MUST work while ver-1 is still pending!
+    await new Promise((resolve) => setTimeout(resolve, 440));
+    fireEvent.click(screen.getByTestId("gallery-lightbox-next"));
+    await waitFor(() => {
+      expect(screen.getByTestId("gallery-lightbox-restore")).toHaveAttribute(
+        "aria-label",
+        expect.stringContaining("r17-lb-3.png"),
+      );
+      expect(screen.getByTestId("gallery-lightbox-restore")).not.toBeDisabled();
+    });
+
+    fireEvent.click(screen.getByTestId("gallery-lightbox-restore"));
+    await waitFor(() => expect(restoredIds).toEqual(["ver-1", "ver-3"]));
+
+    resolveRestore1?.();
+    await waitFor(() => {
+      expect(restoredIds).toEqual(["ver-1", "ver-3"]);
+    });
+
+    view.unmount();
+  });
+
+  it("[R17 P3-3] late final Restore and Restore All refresh settlement never overwrites newer ?tab=gallery&origin=all navigation in StrictMode", async () => {
+    for (const mode of ["single", "all"] as const) {
+      const runtime = createTestTeamHubRuntime();
+      const item1 = makeGalleryItem(1, {
+        filename: `r17-url-${mode}-1.png`,
+        origin: "uploaded",
+      });
+      const hidden = new Set<string>(["ver-1"]);
+      let holdPostRestoreRefresh = false;
+      let resolvePostRestoreRefresh: (() => void) | undefined;
+
+      runtime.server
+        .on(
+          "GET",
+          "/v0/tenants/{tenantId}/library/gallery",
+          async ({ query }) => {
+            const hiddenOnly = query.get("hidden_only") === "true";
+            if (hiddenOnly && holdPostRestoreRefresh) {
+              holdPostRestoreRefresh = false;
+              await new Promise<void>((resolve) => {
+                resolvePostRestoreRefresh = resolve;
+              });
+            }
+            const visible = hiddenOnly
+              ? hidden.has("ver-1")
+                ? [item1]
+                : []
+              : !hidden.has("ver-1")
+                ? [item1]
+                : [];
+            return {
+              hidden_count: hidden.size,
+              items: visible,
+              page: { has_more: false },
+              rooms: [],
+              total_count: visible.length,
+            };
+          },
+        )
+        .on(
+          "POST",
+          "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore",
+          ({ params }) => {
+            hidden.delete(params.documentVersionId!);
+            holdPostRestoreRefresh = true;
+            return {
+              document_version_id: params.documentVersionId!,
+              restored: true,
+            };
+          },
+        )
+        .on(
+          "POST",
+          "/v0/tenants/{tenantId}/library/gallery/restore-all",
+          () => {
+            hidden.clear();
+            holdPostRestoreRefresh = true;
+            return { restored_count: 1 };
+          },
+        );
+
+      const { router, view } = renderGalleryInStrictMode(
+        runtime,
+        "/t/tenant-northstar/library?tab=gallery&hidden=1",
+      );
+      expect(await screen.findAllByTestId("gallery-card")).toHaveLength(1);
+
+      if (mode === "single") {
+        fireEvent.click(
+          within(screen.getAllByTestId("gallery-card")[0]!).getByTestId(
+            "gallery-card-restore",
+          ),
+        );
+      } else {
+        fireEvent.click(screen.getByTestId("gallery-restore-all-button"));
+      }
+      await waitFor(() => expect(resolvePostRestoreRefresh).toBeDefined());
+
+      // While post-Restore refresh is still held, user exits Hidden and switches to All images!
+      fireEvent.click(screen.getByTestId("gallery-back-to-visible"));
+      fireEvent.click(screen.getByRole("tab", { name: "All images" }));
+      await waitFor(() => {
+        expect(router.state.location.search).toBe("?tab=gallery&origin=all");
+      });
+
+      // Late Restore / Restore All settlement MUST NOT clobber ?tab=gallery&origin=all back to ?tab=gallery!
+      resolvePostRestoreRefresh?.();
+      await waitFor(() => {
+        expect(
+          getToastsSnapshot().some(
+            (toast) =>
+              toast.message.includes("Restored to gallery") ||
+              toast.message.includes("Restored 1 image"),
+          ),
+        ).toBe(true);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(router.state.location.search).toBe("?tab=gallery&origin=all");
+
+      view.unmount();
+      clearToasts();
+    }
+  });
 });
