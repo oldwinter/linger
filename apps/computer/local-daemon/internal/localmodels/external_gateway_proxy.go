@@ -401,6 +401,10 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 				"X-Forwarded-Host",
 				"X-Forwarded-Proto",
 				"Forwarded",
+				"Sec-Fetch-Mode",
+				"Sec-Fetch-Site",
+				"Sec-Fetch-Dest",
+				"Sec-Fetch-User",
 			} {
 				pr.Out.Header.Del(hdr)
 			}
@@ -677,11 +681,11 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Forbidden host.")
 		return
 	}
-	if r.Header.Get("Origin") != "" {
+	if len(r.Header.Values("Origin")) > 0 {
 		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Cross-origin requests are not allowed.")
 		return
 	}
-	if r.Header.Get("Sec-Fetch-Site") != "" || r.Header.Get("Sec-Fetch-Mode") != "" {
+	if isBrowserFetchRequest(r) {
 		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Browser fetch requests are not allowed.")
 		return
 	}
@@ -999,6 +1003,36 @@ func (t *dynamicExternalGatewayTransport) RoundTrip(req *http.Request) (*http.Re
 	// ignoring any client-supplied X-Linger-Privacy-Session header.
 	copied.SessionIDFunc = extgwLeaseVaultSessionID
 	return privacy.NewAirlockRoundTripper(t.base, copied).RoundTrip(req)
+}
+
+func isBrowserFetchRequest(r *http.Request) bool {
+	for _, hdr := range []string{
+		"Referer",
+		"Sec-Fetch-Site",
+		"Sec-Fetch-Dest",
+		"Sec-Fetch-User",
+		"Access-Control-Request-Method",
+		"Access-Control-Request-Headers",
+		"Access-Control-Request-Private-Network",
+	} {
+		if len(r.Header.Values(hdr)) > 0 {
+			return true
+		}
+	}
+	// Node.js's built-in WHATWG fetch (undici) unconditionally appends a lone
+	// "Sec-Fetch-Mode: cors" header on potentially trustworthy loopback URLs
+	// (http://127.0.0.1) without setting Origin, Referer, Sec-Fetch-Site,
+	// Sec-Fetch-Dest, or Sec-Fetch-User. Every Fetch-Metadata-capable browser
+	// always pairs Sec-Fetch-Mode with Sec-Fetch-Site (and Origin on CORS
+	// requests), so a lone "Sec-Fetch-Mode: cors" cannot come from a browser,
+	// while any other mode or duplicate header remains rejected.
+	modes := r.Header.Values("Sec-Fetch-Mode")
+	if len(modes) > 0 {
+		if len(modes) != 1 || !strings.EqualFold(strings.TrimSpace(modes[0]), "cors") {
+			return true
+		}
+	}
+	return false
 }
 
 func splitCapabilityPath(rawPath string) (token, rest string, ok bool) {
