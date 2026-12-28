@@ -19,13 +19,13 @@ import (
 func TestWindowsSkillScanUsesNativeHomesAndRejectsWritableACL(t *testing.T) {
 	for _, runtimeType := range []string{"codex", "claude"} {
 		t.Run(runtimeType, func(t *testing.T) {
-			home := filepath.Join(t.TempDir(), "Usuário Habilidade")
+			home := filepath.Join(t.TempDir(), "User \u00e9 Skill")
 			root := skillRoots(home, runtimeType, "")[0]
 			manifest := filepath.Join(root, "native-skill", "SKILL.md")
-			if err := privatefs.WriteFile(manifest, []byte("---\nname: native-skill\ndescription: Contenu français é\n---\n"), true); err != nil {
+			if err := privatefs.WriteFile(manifest, []byte("---\nname: native-skill\ndescription: Native skill \u00e9\n---\n"), true); err != nil {
 				t.Fatal(err)
 			}
-			if err := privatefs.WriteFile(filepath.Join(root, "native-skill", "scripts", "run.ps1"), []byte("Write-Output 'Café'\n"), true); err != nil {
+			if err := privatefs.WriteFile(filepath.Join(root, "native-skill", "scripts", "run.ps1"), []byte("Write-Output 'Cafe \u00e9'\n"), true); err != nil {
 				t.Fatal(err)
 			}
 			now := time.Now()
@@ -180,6 +180,185 @@ func TestWindowsSkillScanNTFSJunctionCrossRootDedup(t *testing.T) {
 			t.Fatalf("ancestor-junction package failed: %+v", packaged)
 		}
 	})
+
+	t.Run("cross_root_reverse_junction_packages_with_and_without_sha", func(t *testing.T) {
+		home := t.TempDir()
+		agentsRoot := filepath.Join(home, ".agents", "skills")
+		codexRoot := filepath.Join(home, ".codex", "skills")
+
+		codexReport := filepath.Join(codexRoot, "report")
+		writeSkillFile(t, filepath.Join(codexReport, "SKILL.md"),
+			"---\nname: report\ndescription: Codex report skill\n---\n", 0o600)
+		writeSkillFile(t, filepath.Join(codexReport, "references", "template.md"),
+			"CODEX_REPORT\n", 0o600)
+		// Reverse cross-root same-name junction in the root scanned first.
+		createMklinkJunction(t, codexReport, filepath.Join(agentsRoot, "report"))
+
+		// Cross-root mismatched-name junction must still fail packageSkill as unsafe.
+		codexOther := filepath.Join(codexRoot, "other-skill")
+		writeSkillFile(t, filepath.Join(codexOther, "SKILL.md"),
+			"---\nname: other-skill\ndescription: Other codex skill\n---\n", 0o600)
+		createMklinkJunction(t, codexOther, filepath.Join(agentsRoot, "wrong-name"))
+
+		catalog := openTestCatalog(t, home, now)
+		scan := testCommand(now)
+		scan.RuntimeType = "codex"
+		scanned := handleOutcome[scannedOutcome](t, catalog, scan)
+		if scanned.Outcome != wire.OutcomeSucceeded || len(scanned.Items) != 2 {
+			t.Fatalf("scan outcome=%q len=%d items=%+v, want succeeded/2", scanned.Outcome, len(scanned.Items), scanned.Items)
+		}
+		byName := make(map[string]Candidate, len(scanned.Items))
+		for _, item := range scanned.Items {
+			byName[item.Name] = item
+		}
+		reportCand, ok := byName["report"]
+		if !ok || reportCand.Importability != "ready" || reportCand.PackageSHA256 == "" {
+			t.Fatalf("report candidate = %+v, want ready", reportCand)
+		}
+
+		// Package without expected SHA must defer past .agents/skills/report to .codex/skills/report.
+		pkgNoSHA := handleOutcome[packagedOutcome](t, catalog, testPackageCommand(now, "codex", "report"))
+		if pkgNoSHA.Outcome != wire.OutcomeSucceeded || pkgNoSHA.PackageSHA256 != reportCand.PackageSHA256 {
+			t.Fatalf("package report without SHA = %+v, want succeeded/%s", pkgNoSHA, reportCand.PackageSHA256)
+		}
+
+		// Package with expected SHA must also succeed.
+		pkgWithSHACmd := testPackageCommand(now, "codex", "report")
+		pkgWithSHACmd.ExpectedPackageSHA256 = reportCand.PackageSHA256
+		pkgWithSHA := handleOutcome[packagedOutcome](t, catalog, pkgWithSHACmd)
+		if pkgWithSHA.Outcome != wire.OutcomeSucceeded || pkgWithSHA.PackageSHA256 != reportCand.PackageSHA256 {
+			t.Fatalf("package report with SHA = %+v, want succeeded/%s", pkgWithSHA, reportCand.PackageSHA256)
+		}
+
+		// Mismatched-name cross-root junction must remain rejected on packageSkill.
+		failedMismatch := handleOutcome[failedOutcome](t, catalog, testPackageCommand(now, "codex", "wrong-name"))
+		if failedMismatch.Outcome != wire.OutcomeFailed || failedMismatch.Error.Code != "LOCAL_SKILL_UNSAFE_PATH" {
+			t.Fatalf("package wrong-name = %+v, want LOCAL_SKILL_UNSAFE_PATH", failedMismatch)
+		}
+	})
+
+	t.Run("intra_root_mismatched_name_junction_scan_package_parity", func(t *testing.T) {
+		home := t.TempDir()
+		agentsRoot := filepath.Join(home, ".agents", "skills")
+
+		nestedReport := filepath.Join(agentsRoot, "group", "report")
+		writeSkillFile(t, filepath.Join(nestedReport, "SKILL.md"),
+			"---\nname: report\ndescription: Nested report skill\n---\n", 0o600)
+		// Mismatched entry name "shortcut" -> "group/report" (no top-level "report").
+		createMklinkJunction(t, nestedReport, filepath.Join(agentsRoot, "shortcut"))
+
+		nestedSame := filepath.Join(agentsRoot, "group", "same-name")
+		writeSkillFile(t, filepath.Join(nestedSame, "SKILL.md"),
+			"---\nname: same-name\ndescription: Nested same-name skill\n---\n", 0o600)
+		// Matching entry name "same-name" -> "group/same-name".
+		createMklinkJunction(t, nestedSame, filepath.Join(agentsRoot, "same-name"))
+
+		catalog := openTestCatalog(t, home, now)
+		scan := testCommand(now)
+		scan.RuntimeType = "codex"
+		scanned := handleOutcome[scannedOutcome](t, catalog, scan)
+		if scanned.Outcome != wire.OutcomeSucceeded || len(scanned.Items) != 2 {
+			t.Fatalf("scan outcome=%q len=%d items=%+v, want succeeded/2", scanned.Outcome, len(scanned.Items), scanned.Items)
+		}
+		byName := make(map[string]Candidate, len(scanned.Items))
+		for _, item := range scanned.Items {
+			byName[item.Name] = item
+		}
+
+		// "shortcut" -> "group/report" must NOT be advertised as ready.
+		reportCand, ok := byName["report"]
+		if !ok || reportCand.Importability != "unsupported" || reportCand.ErrorCode != "LOCAL_SKILL_NAME_MISMATCH" {
+			t.Fatalf("mismatched intra-root junction candidate = %+v, want unsupported/LOCAL_SKILL_NAME_MISMATCH", reportCand)
+		}
+		pkgReport := handleOutcome[failedOutcome](t, catalog, testPackageCommand(now, "codex", "report"))
+		if pkgReport.Outcome != wire.OutcomeFailed || pkgReport.Error.Code != "LOCAL_SKILL_NOT_FOUND" {
+			t.Fatalf("package report = %+v, want LOCAL_SKILL_NOT_FOUND", pkgReport)
+		}
+		pkgShortcut := handleOutcome[failedOutcome](t, catalog, testPackageCommand(now, "codex", "shortcut"))
+		if pkgShortcut.Outcome != wire.OutcomeFailed || pkgShortcut.Error.Code != "LOCAL_SKILL_NAME_MISMATCH" {
+			t.Fatalf("package shortcut = %+v, want LOCAL_SKILL_NAME_MISMATCH", pkgShortcut)
+		}
+
+		// Matching entry name "same-name" -> "group/same-name" is ready and packageable with or without SHA.
+		sameCand, ok := byName["same-name"]
+		if !ok || sameCand.Importability != "ready" || sameCand.PackageSHA256 == "" {
+			t.Fatalf("same-name candidate = %+v, want ready", sameCand)
+		}
+		pkgSameNoSHA := handleOutcome[packagedOutcome](t, catalog, testPackageCommand(now, "codex", "same-name"))
+		if pkgSameNoSHA.Outcome != wire.OutcomeSucceeded || pkgSameNoSHA.PackageSHA256 != sameCand.PackageSHA256 {
+			t.Fatalf("package same-name without SHA = %+v, want succeeded/%s", pkgSameNoSHA, sameCand.PackageSHA256)
+		}
+		pkgSameWithSHACmd := testPackageCommand(now, "codex", "same-name")
+		pkgSameWithSHACmd.ExpectedPackageSHA256 = sameCand.PackageSHA256
+		pkgSameWithSHA := handleOutcome[packagedOutcome](t, catalog, pkgSameWithSHACmd)
+		if pkgSameWithSHA.Outcome != wire.OutcomeSucceeded || pkgSameWithSHA.PackageSHA256 != sameCand.PackageSHA256 {
+			t.Fatalf("package same-name with SHA = %+v, want succeeded/%s", pkgSameWithSHA, sameCand.PackageSHA256)
+		}
+	})
+
+	t.Run("mixed_case_codex_home_and_drive_letter_normalization_parity", func(t *testing.T) {
+		home := t.TempDir()
+		codexHome := filepath.Join(home, "CustomCodexHome")
+		agentsRoot := filepath.Join(home, ".agents", "skills")
+		codexRoot := filepath.Join(codexHome, "skills")
+
+		writeSkillFile(t, filepath.Join(agentsRoot, "alpha", "SKILL.md"),
+			"---\nname: alpha\ndescription: Alpha skill\n---\n", 0o600)
+		writeSkillFile(t, filepath.Join(codexRoot, "beta", "SKILL.md"),
+			"---\nname: beta\ndescription: Beta skill\n---\n", 0o600)
+		writeSkillFile(t, filepath.Join(codexRoot, "gamma", "SKILL.md"),
+			"---\nname: gamma\ndescription: Gamma skill\n---\n", 0o600)
+		createMklinkJunction(t, filepath.Join(agentsRoot, "alpha"), filepath.Join(codexRoot, "alpha"))
+		createMklinkJunction(t, filepath.Join(codexRoot, "beta"), filepath.Join(agentsRoot, "beta"))
+
+		mixedCodexHome := strings.ToUpper(codexHome)
+		if len(mixedCodexHome) >= 2 && mixedCodexHome[1] == ':' {
+			mixedCodexHome = strings.ToLower(mixedCodexHome[:1]) + mixedCodexHome[1:]
+		}
+		catalog, err := Open(Options{
+			HomeDirectory: home,
+			CodexHome:     mixedCodexHome,
+			CurrentUID:    os.Getuid(),
+			Now:           func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		scan := testCommand(now)
+		scan.RuntimeType = "codex"
+		scanned := handleOutcome[scannedOutcome](t, catalog, scan)
+		if scanned.Outcome != wire.OutcomeSucceeded || len(scanned.Items) != 3 {
+			t.Fatalf("mixed-case CodexHome scan outcome=%q len=%d items=%+v, want succeeded/3", scanned.Outcome, len(scanned.Items), scanned.Items)
+		}
+		byName := make(map[string]Candidate, len(scanned.Items))
+		for _, item := range scanned.Items {
+			byName[item.Name] = item
+		}
+		for _, tc := range []struct {
+			name   string
+			source string
+		}{
+			{name: "alpha", source: "user"},
+			{name: "beta", source: "user"},
+			{name: "gamma", source: "codex"},
+		} {
+			cand, ok := byName[tc.name]
+			if !ok || cand.Importability != "ready" || cand.NativeSource != tc.source || cand.NativeEnabled == nil || !*cand.NativeEnabled {
+				t.Fatalf("mixed-case CodexHome candidate %q = %+v, want ready/%s", tc.name, cand, tc.source)
+			}
+			pkgNoSHA := handleOutcome[packagedOutcome](t, catalog, testPackageCommand(now, "codex", tc.name))
+			if pkgNoSHA.Outcome != wire.OutcomeSucceeded || pkgNoSHA.PackageSHA256 != cand.PackageSHA256 {
+				t.Fatalf("package %q without SHA = %+v, want succeeded/%s", tc.name, pkgNoSHA, cand.PackageSHA256)
+			}
+			pkgWithSHACmd := testPackageCommand(now, "codex", tc.name)
+			pkgWithSHACmd.ExpectedPackageSHA256 = cand.PackageSHA256
+			pkgWithSHA := handleOutcome[packagedOutcome](t, catalog, pkgWithSHACmd)
+			if pkgWithSHA.Outcome != wire.OutcomeSucceeded || pkgWithSHA.PackageSHA256 != cand.PackageSHA256 {
+				t.Fatalf("package %q with SHA = %+v, want succeeded/%s", tc.name, pkgWithSHA, cand.PackageSHA256)
+			}
+		}
+	})
 }
 
 func TestWindowsSkillScanNTFSJunctionSecurityInvariants(t *testing.T) {
@@ -219,7 +398,62 @@ func TestWindowsSkillScanNTFSJunctionSecurityInvariants(t *testing.T) {
 
 				failedPkg := handleOutcome[failedOutcome](t, catalog, testPackageCommand(now, runtimeType, "outside-skill"))
 				if failedPkg.Outcome != wire.OutcomeFailed || failedPkg.Error.Code != "LOCAL_SKILL_UNSAFE_PATH" {
-					t.Fatalf("package outside-skill = %+v, want LOCAL_SKILL_UNSAFE_PATH", failedPkg)
+					t.Fatalf("package outside-skill without SHA = %+v, want LOCAL_SKILL_UNSAFE_PATH", failedPkg)
+				}
+				withSHACmd := testPackageCommand(now, runtimeType, "outside-skill")
+				withSHACmd.ExpectedPackageSHA256 = strings.Repeat("a", 64)
+				failedPkgWithSHA := handleOutcome[failedOutcome](t, catalog, withSHACmd)
+				if failedPkgWithSHA.Outcome != wire.OutcomeFailed || failedPkgWithSHA.Error.Code != "LOCAL_SKILL_UNSAFE_PATH" {
+					t.Fatalf("package outside-skill with SHA = %+v, want LOCAL_SKILL_UNSAFE_PATH", failedPkgWithSHA)
+				}
+			})
+		}
+	})
+
+	t.Run("junction_named_skill_md_rejected_in_scan_and_package", func(t *testing.T) {
+		for _, runtimeType := range []string{"codex", "claude"} {
+			t.Run(runtimeType, func(t *testing.T) {
+				home := t.TempDir()
+				root := skillRoots(home, runtimeType, "")[0]
+				writeSkillFile(t, filepath.Join(root, "safe-skill", "SKILL.md"),
+					"---\nname: safe-skill\ndescription: Safe skill\n---\n", 0o600)
+
+				outsideDir := filepath.Join(t.TempDir(), "outside-manifest-dir")
+				writeSkillFile(t, filepath.Join(outsideDir, "secret.txt"), "SECRET_MANIFEST_TARGET\n", 0o600)
+				badSkillDir := filepath.Join(root, "junction-manifest")
+				if err := os.MkdirAll(badSkillDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				createMklinkJunction(t, outsideDir, filepath.Join(badSkillDir, "SKILL.md"))
+
+				catalog := openTestCatalog(t, home, now)
+				scan := testCommand(now)
+				scan.RuntimeType = runtimeType
+				scanned := handleOutcome[scannedOutcome](t, catalog, scan)
+				if scanned.Outcome != wire.OutcomeSucceeded || len(scanned.Items) != 2 {
+					t.Fatalf("scan outcome=%q len=%d items=%+v, want succeeded/2", scanned.Outcome, len(scanned.Items), scanned.Items)
+				}
+				byName := make(map[string]Candidate, len(scanned.Items))
+				for _, item := range scanned.Items {
+					byName[item.Name] = item
+				}
+				if byName["safe-skill"].Importability != "ready" {
+					t.Fatalf("safe-skill = %+v, want ready", byName["safe-skill"])
+				}
+				badCand := byName["junction-manifest"]
+				if badCand.Importability != "unsupported" || badCand.ErrorCode != "LOCAL_SKILL_SYMLINK_UNSUPPORTED" || badCand.ManifestExcerpt != "" {
+					t.Fatalf("junction-manifest = %+v, want unsupported/LOCAL_SKILL_SYMLINK_UNSUPPORTED with empty excerpt", badCand)
+				}
+
+				failedNoSHA := handleOutcome[failedOutcome](t, catalog, testPackageCommand(now, runtimeType, "junction-manifest"))
+				if failedNoSHA.Outcome != wire.OutcomeFailed || failedNoSHA.Error.Code != "LOCAL_SKILL_SYMLINK_UNSUPPORTED" {
+					t.Fatalf("package junction-manifest without SHA = %+v, want LOCAL_SKILL_SYMLINK_UNSUPPORTED", failedNoSHA)
+				}
+				withSHACmd := testPackageCommand(now, runtimeType, "junction-manifest")
+				withSHACmd.ExpectedPackageSHA256 = strings.Repeat("b", 64)
+				failedWithSHA := handleOutcome[failedOutcome](t, catalog, withSHACmd)
+				if failedWithSHA.Outcome != wire.OutcomeFailed || failedWithSHA.Error.Code != "LOCAL_SKILL_SYMLINK_UNSUPPORTED" {
+					t.Fatalf("package junction-manifest with SHA = %+v, want LOCAL_SKILL_SYMLINK_UNSUPPORTED", failedWithSHA)
 				}
 			})
 		}

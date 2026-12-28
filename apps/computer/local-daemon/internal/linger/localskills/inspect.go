@@ -176,6 +176,9 @@ func inspectCandidate(root, source string, currentUID int) *Candidate {
 			defer dir.Close()
 			var inspected *InspectedSkill
 			inspected, inspectErr = inspectSkillDir(dir, currentUID)
+			if inspectErr == nil && filepath.Base(source) != inspected.Name {
+				inspectErr = &catalogError{Code: "LOCAL_SKILL_NAME_MISMATCH", Message: "Local Skill name does not match its directory"}
+			}
 			if inspectErr == nil {
 				return &Candidate{
 					CandidateRef: candidateRef, Name: inspected.Name, Description: inspected.Description,
@@ -188,7 +191,7 @@ func inspectCandidate(root, source string, currentUID int) *Candidate {
 	}
 	var hasManifest bool
 	if dir != nil {
-		hasManifest = dir.hasRegularFile("SKILL.md")
+		hasManifest = dir.hasRegularFile("SKILL.md") || dir.hasLinkEntry("SKILL.md")
 	} else {
 		hasManifest = containsSkillManifest(source)
 	}
@@ -590,7 +593,7 @@ func isPathInside(root, candidate string) bool {
 
 func containsSkillManifest(source string) bool {
 	info, err := os.Lstat(filepath.Join(source, "SKILL.md"))
-	return err == nil && info.Mode().IsRegular()
+	return err == nil && (info.Mode().IsRegular() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0)
 }
 
 func readSafeManifestExcerptFromDir(dir *skillDir, currentUID int) string {
