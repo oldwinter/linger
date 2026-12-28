@@ -240,23 +240,22 @@ func hasMatchingOwnerRegistryEntry(
 		return false
 	}
 	for _, entry := range trackedEntriesForTarget(regIndex, pid, startToken) {
-		if ownerLaunchID != "" && entry.LaunchID != ownerLaunchID {
-			continue
-		}
-		if ownerOpID != "" && entry.OperationID != ownerOpID {
+		if ownerLaunchID != "" {
+			if entry.LaunchID != ownerLaunchID || ownerOpID == "" || entry.OperationID != ownerOpID {
+				continue
+			}
+		} else if ownerOpID != "" && entry.OperationID != ownerOpID {
 			continue
 		}
 		if entry.DaemonPID <= 1 || (targetPID > 1 && entry.DaemonPID != targetPID) {
 			continue
 		}
-		if targetInstance != "" {
-			if ownerLaunchID != "" {
-				if entry.DaemonInstance != targetInstance {
-					continue
-				}
-			} else if hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
+		if ownerLaunchID != "" {
+			if targetInstance == "" || entry.DaemonInstance != targetInstance {
 				continue
 			}
+		} else if targetInstance != "" && hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
+			continue
 		}
 		return true
 	}
@@ -286,12 +285,16 @@ func hasProvenOwnerIdentity(
 	if tracked && p.envKnown() && p.isManaged() &&
 		!processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) {
 		if ownerLaunchID != "" {
-			// Launch-scoped ownership requires all four identity fields to match
-			// strictly; never fall back to operation-only matching when LaunchID is set.
-			return p.envValue(EnvLaunchID) == ownerLaunchID &&
-				(ownerOpID == "" || p.envValue(EnvOperationID) == ownerOpID) &&
-				(targetInstance == "" || p.envValue(EnvDaemonInstance) == targetInstance) &&
-				(targetPID <= 1 || p.envValue(EnvDaemonPID) == strconv.Itoa(targetPID))
+			// Launch-scoped ownership requires all four non-empty identity fields
+			// (LaunchID, OperationID, DaemonInstance, DaemonPID) to match strictly;
+			// an empty owner OperationID must never act as a wildcard.
+			return ownerOpID != "" &&
+				p.envValue(EnvLaunchID) == ownerLaunchID &&
+				p.envValue(EnvOperationID) == ownerOpID &&
+				targetInstance != "" &&
+				p.envValue(EnvDaemonInstance) == targetInstance &&
+				targetPID > 1 &&
+				p.envValue(EnvDaemonPID) == strconv.Itoa(targetPID)
 		}
 		if ownerOpID != "" && p.envValue(EnvOperationID) == ownerOpID {
 			return (targetInstance == "" || p.envValue(EnvDaemonInstance) == targetInstance) &&
@@ -929,23 +932,22 @@ func signalUnverifiedGroupPerPID(
 			if entry.PID <= 1 || entry.StartToken == "" {
 				continue
 			}
-			if ownerLaunchID != "" && entry.LaunchID != ownerLaunchID {
-				continue
-			}
-			if ownerOpID != "" && entry.OperationID != ownerOpID {
+			if ownerLaunchID != "" {
+				if entry.LaunchID != ownerLaunchID || ownerOpID == "" || entry.OperationID != ownerOpID {
+					continue
+				}
+			} else if ownerOpID != "" && entry.OperationID != ownerOpID {
 				continue
 			}
 			if entry.DaemonPID <= 1 || entry.DaemonPID != targetPID {
 				continue
 			}
-			if targetInstance != "" {
-				if ownerLaunchID != "" {
-					if entry.DaemonInstance != targetInstance {
-						continue
-					}
-				} else if hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
+			if ownerLaunchID != "" {
+				if targetInstance == "" || entry.DaemonInstance != targetInstance {
 					continue
 				}
+			} else if targetInstance != "" && hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
+				continue
 			}
 			if entry.PID == rootPID && (rootStartToken == "" || entry.StartToken != rootStartToken) {
 				continue

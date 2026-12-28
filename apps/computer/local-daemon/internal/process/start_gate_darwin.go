@@ -121,6 +121,37 @@ func hasAnyNulByte(values []string) bool {
 	return false
 }
 
+// stripReservedExecGateEnv removes the internal start-gate variables from env
+// without altering ordering or deduplication of other keys (used for bypass
+// launches that delegate directly to os/exec).
+func stripReservedExecGateEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		eq := strings.IndexByte(kv, '=')
+		if eq > 0 {
+			k := kv[:eq]
+			if k == envExecGateFD || k == envExecAckFD {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func envHasReservedExecGateKey(env []string) bool {
+	for _, kv := range env {
+		eq := strings.IndexByte(kv, '=')
+		if eq > 0 {
+			k := kv[:eq]
+			if k == envExecGateFD || k == envExecAckFD {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // dedupEnvUnix normalizes environment entries using os/exec's POSIX last-wins
 // semantics for duplicate keys and unconditionally strips the reserved
 // internal start-gate variables so target processes never observe them.
@@ -368,6 +399,7 @@ type startGate struct {
 	origExtraFiles []*os.File
 	origStdin      io.Reader
 	swappedStdin   bool
+	restoreEnvOnly bool
 	stdinR         *os.File
 	stdinW         *os.File
 	gateR          *os.File
@@ -378,24 +410,54 @@ type startGate struct {
 	active         bool
 }
 
-// prepareStartGatePlatform installs a controlled 2-pipe exec gate on Darwin
-// for tracked launches so the child stays alive and blocked on gateR until the
-// parent has captured its birth StartToken and attached kqueue EVFILT_PROC
-// (eliminating ESRCH on fast-exiting roots such as /usr/bin/true).
-func prepareStartGatePlatform(cmd *exec.Cmd, tracked bool) *startGate {
-	if !tracked || cmd == nil || cmd.Err != nil || cmd.Path == "" {
+func prepareBypassEnvSanitize(cmd *exec.Cmd) *startGate {
+	effectiveEnv := cmd.Env
+	if effectiveEnv == nil {
+		effectiveEnv = os.Environ()
+	}
+	if !envHasReservedExecGateKey(effectiveEnv) {
 		return nil
 	}
-	if cmd.SysProcAttr != nil && (cmd.SysProcAttr.Credential != nil || cmd.SysProcAttr.Chroot != "") {
-		return nil
+	origEnv := cmd.Env
+	cmd.Env = stripReservedExecGateEnv(effectiveEnv)
+	return &startGate{
+		origEnv:        origEnv,
+		restoreEnvOnly: true,
 	}
-	// Preserve exact os/exec NUL validation errors without spawning a gate.
+}
+
+// prepareStartGatePlatform validates command NUL bytes, strips reserved
+// internal start-gate variables from ALL launches (including untracked,
+// Credential, and inherited-environment bypasses), and installs a controlled
+// 2-pipe exec gate on Darwin for tracked launches so the child stays alive and
+// blocked on gateR until the parent has captured its birth StartToken and
+// attached kqueue EVFILT_PROC.
+func prepareStartGatePlatform(cmd *exec.Cmd, tracked bool) (*startGate, error) {
+	if cmd == nil || cmd.Path == "" {
+		return nil, nil
+	}
+	if cmd.Err != nil {
+		return nil, cmd.Err
+	}
+	// Reject NUL bytes consistently across Path, Args, and Env with a
+	// fork/exec *os.PathError wrapping syscall.EINVAL before spawning.
 	if hasNulByte(cmd.Path) || hasAnyNulByte(cmd.Args) || hasAnyNulByte(cmd.Env) {
-		return nil
+		return nil, &os.PathError{
+			Op:   "fork/exec",
+			Path: cmd.Path,
+			Err:  syscall.EINVAL,
+		}
+	}
+	return buildStartGatePlatform(cmd, tracked), nil
+}
+
+func buildStartGatePlatform(cmd *exec.Cmd, tracked bool) *startGate {
+	if !tracked || (cmd.SysProcAttr != nil && (cmd.SysProcAttr.Credential != nil || cmd.SysProcAttr.Chroot != "")) {
+		return prepareBypassEnvSanitize(cmd)
 	}
 	selfExe, err := os.Executable()
 	if err != nil || selfExe == "" {
-		return nil
+		return prepareBypassEnvSanitize(cmd)
 	}
 	origArgs := slices.Clone(cmd.Args)
 	if len(origArgs) == 0 {
@@ -408,17 +470,17 @@ func prepareStartGatePlatform(cmd *exec.Cmd, tracked bool) *startGate {
 	}
 	payloadBytes, err := encodeExecGatePayload(cmd.Path, origArgs, normEnv, hasEnv)
 	if err != nil {
-		return nil
+		return prepareBypassEnvSanitize(cmd)
 	}
 	gateR, gateW, err := os.Pipe()
 	if err != nil {
-		return nil
+		return prepareBypassEnvSanitize(cmd)
 	}
 	ackR, ackW, err := os.Pipe()
 	if err != nil {
 		_ = gateR.Close()
 		_ = gateW.Close()
-		return nil
+		return prepareBypassEnvSanitize(cmd)
 	}
 
 	var stdinR, stdinW *os.File
@@ -435,7 +497,7 @@ func prepareStartGatePlatform(cmd *exec.Cmd, tracked bool) *startGate {
 				_ = gateW.Close()
 				_ = ackR.Close()
 				_ = ackW.Close()
-				return nil
+				return prepareBypassEnvSanitize(cmd)
 			}
 			origStdin = cmd.Stdin
 			swappedStdin = true
@@ -478,7 +540,15 @@ func prepareStartGatePlatform(cmd *exec.Cmd, tracked bool) *startGate {
 }
 
 func (g *startGate) afterStart(cmd *exec.Cmd, startErr error) {
-	if g == nil || !g.active {
+	if g == nil {
+		return
+	}
+	if g.restoreEnvOnly {
+		cmd.Env = g.origEnv
+		g.restoreEnvOnly = false
+		return
+	}
+	if !g.active {
 		return
 	}
 	cmd.Path = g.origPath
@@ -505,9 +575,34 @@ func (g *startGate) afterStart(cmd *exec.Cmd, startErr error) {
 	}
 }
 
-func (g *startGate) release(ctx context.Context, pid int) error {
+func isSkipStdinCopyErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	return errors.Is(err, syscall.EPIPE) || errors.Is(err, os.ErrClosed)
+}
+
+func newDeferredStdinCopy(writer *os.File) *deferredStdinCopy {
+	return &deferredStdinCopy{
+		writer: writer,
+		done:   make(chan struct{}),
+	}
+}
+
+func (sc *deferredStdinCopy) setErr(err error) {
+	if sc == nil || err == nil {
+		return
+	}
+	sc.mu.Lock()
+	if sc.err == nil {
+		sc.err = err
+	}
+	sc.mu.Unlock()
+}
+
+func (g *startGate) release(ctx context.Context, pid int) (*deferredStdinCopy, error) {
 	if g == nil || !g.active {
-		return nil
+		return nil, nil
 	}
 	g.active = false
 	gateW := g.gateW
@@ -541,7 +636,7 @@ func (g *startGate) release(ctx context.Context, pid int) error {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
 		closeDeferredStdin()
-		return context.Cause(handshakeCtx)
+		return nil, context.Cause(handshakeCtx)
 	}
 
 	done := make(chan struct{})
@@ -572,9 +667,9 @@ func (g *startGate) release(ctx context.Context, pid int) error {
 		}
 		closeDeferredStdin()
 		if err := handshakeCtx.Err(); err != nil {
-			return context.Cause(handshakeCtx)
+			return nil, context.Cause(handshakeCtx)
 		}
-		return &os.PathError{
+		return nil, &os.PathError{
 			Op:   "fork/exec",
 			Path: g.origPath,
 			Err:  syscall.EPIPE,
@@ -589,7 +684,7 @@ func (g *startGate) release(ctx context.Context, pid int) error {
 
 	if errno, hasErr := parseExecGateErrTail(ackTail); hasErr {
 		closeDeferredStdin()
-		return &os.PathError{
+		return nil, &os.PathError{
 			Op:   "fork/exec",
 			Path: g.origPath,
 			Err:  errno,
@@ -600,31 +695,55 @@ func (g *startGate) release(ctx context.Context, pid int) error {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
 		closeDeferredStdin()
-		return context.Cause(handshakeCtx)
+		return nil, context.Cause(handshakeCtx)
 	}
 	if writeErr != nil || readErr != nil || string(ackTail) != execGateMagicExec {
 		if pid > 1 {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
 		closeDeferredStdin()
-		return &os.PathError{
+		return nil, &os.PathError{
 			Op:   "fork/exec",
 			Path: g.origPath,
 			Err:  syscall.EPIPE,
 		}
 	}
 
-	// Exec transition confirmed: now begin copying deferred non-file stdin.
+	// Exec transition confirmed: now begin copying deferred non-file stdin,
+	// tracked on the ownership lease so Wait/Release always close stdinW
+	// promptly and surface non-EPIPE reader errors.
 	if g.stdinW != nil {
 		origStdin := g.origStdin
 		stdinW := g.stdinW
 		g.stdinW = nil
+		sc := newDeferredStdinCopy(stdinW)
 		go func() {
-			_, _ = io.Copy(stdinW, origStdin)
-			_ = stdinW.Close()
+			defer func() {
+				sc.closeWriter()
+				close(sc.done)
+			}()
+			var buf [32 * 1024]byte
+			for {
+				nr, rerr := origStdin.Read(buf[:])
+				if nr > 0 {
+					if werr := writeFullFile(stdinW, buf[:nr]); werr != nil {
+						if !isSkipStdinCopyErr(werr) {
+							sc.setErr(werr)
+						}
+						return
+					}
+				}
+				if rerr != nil {
+					if rerr != io.EOF {
+						sc.setErr(rerr)
+					}
+					return
+				}
+			}
 		}()
+		return sc, nil
 	}
-	return nil
+	return nil, nil
 }
 
 func (g *startGate) abort() {

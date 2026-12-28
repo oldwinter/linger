@@ -246,3 +246,55 @@ func TestR7P2_5_LinuxCookieWrapSkipsActiveAndQuarantinedCookies(t *testing.T) {
 		t.Fatalf("expected errLinuxCookieExhausted, got %v", exhaustErr)
 	}
 }
+
+// TestR8P1_2_LinuxStaleScanNeverPrunesReplacementBirthOrSkipsSubtree verifies
+// Codex R8 P1-2: visiting stale birth 700/11 before parent 601 lists live
+// replacement 700/22 never skips 700/22's subtree and never prunes 700/22.
+func TestR8P1_2_LinuxStaleScanNeverPrunesReplacementBirthOrSkipsSubtree(t *testing.T) {
+	var lost, retained int
+	for range 128 {
+		w := newLinuxPidfdWatcher()
+		lease := &ownership{started: true, launchID: "launch-r8-linux-birth"}
+		guard := newLaunchGuardState()
+		wl := &linuxWatchedLaunch{
+			lease:         lease,
+			guard:         guard,
+			watchedTokens: map[int]string{601: "10", 700: "11"},
+			watchedInfo:   make(map[int]lineageProcessInfo),
+			pidfds:        make(map[int]int),
+		}
+		w.launches[lease] = wl
+		w.inspectAllowZombieFn = func(id int) (lineageProcessInfo, string, bool) {
+			if id == 601 {
+				return lineageProcessInfo{PID: 601, StartToken: "10"}, "S", true
+			}
+			return lineageProcessInfo{PID: 700, PPID: 601, StartToken: "22"}, "S", true
+		}
+		visitedNew := false
+		w.directChildPIDsFn = func(id int) ([]int, bool, bool) {
+			if id == 601 {
+				return []int{700}, true, false
+			}
+			visitedNew = true
+			return nil, true, false
+		}
+		w.addPidfdFn = func(l *linuxWatchedLaunch, pid, _ int, tok string, _ bool) error {
+			l.watchedTokens[pid] = tok
+			return nil
+		}
+		w.commitDiscoveredFn = func(_ *linuxWatchedLaunch, b []linuxCapturedChild) {
+			if len(b) != 1 || b[0].info.StartToken != "22" {
+				t.Fatalf("unexpected commit batch: %+v", b)
+			}
+		}
+		w.scanWatchedChildren(wl)
+		if wl.watchedTokens[700] != "22" || !visitedNew {
+			lost++
+		} else {
+			retained++
+		}
+	}
+	if lost != 0 || retained != 128 {
+		t.Fatalf("expected 0 lost and 128 retained replacement births, got lost=%d retained=%d", lost, retained)
+	}
+}

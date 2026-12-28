@@ -524,19 +524,20 @@ func (s *lineageRegistryStore) snapshotWithActiveOpsAndGuard(
 }
 
 func hasIndependentLaunchEnvProof(p lineageProcessInfo, tags LineageTags, targetInstance string, targetPID int) bool {
-	if tags.LaunchID == "" || !p.envKnown() || !p.isManaged() || p.EnvTagConflict {
+	if tags.LaunchID == "" || tags.OperationID == "" || targetInstance == "" || targetPID <= 1 ||
+		!p.envKnown() || !p.isManaged() || p.EnvTagConflict {
 		return false
 	}
 	if p.envValue(EnvLaunchID) != tags.LaunchID {
 		return false
 	}
-	if tags.OperationID != "" && p.envValue(EnvOperationID) != tags.OperationID {
+	if p.envValue(EnvOperationID) != tags.OperationID {
 		return false
 	}
-	if targetInstance != "" && p.envValue(EnvDaemonInstance) != targetInstance {
+	if p.envValue(EnvDaemonInstance) != targetInstance {
 		return false
 	}
-	if targetPID > 1 && p.envValue(EnvDaemonPID) != strconv.Itoa(targetPID) {
+	if p.envValue(EnvDaemonPID) != strconv.Itoa(targetPID) {
 		return false
 	}
 	return true

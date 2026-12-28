@@ -121,20 +121,20 @@ func hasRegistryEntryForLaunch(
 	targetInstance string,
 	targetPID int,
 ) bool {
-	if launchID == "" || pid <= 1 || startToken == "" || len(regIndex) == 0 {
+	if launchID == "" || opID == "" || targetInstance == "" || targetPID <= 1 || pid <= 1 || startToken == "" || len(regIndex) == 0 {
 		return false
 	}
 	for _, entry := range trackedEntriesForTarget(regIndex, pid, startToken) {
 		if entry.LaunchID != launchID {
 			continue
 		}
-		if entry.DaemonPID <= 1 || (targetPID > 1 && entry.DaemonPID != targetPID) {
+		if entry.DaemonPID <= 1 || entry.DaemonPID != targetPID {
 			continue
 		}
-		if targetInstance != "" && entry.DaemonInstance != targetInstance {
+		if entry.DaemonInstance != targetInstance {
 			continue
 		}
-		if opID != "" && entry.OperationID != opID {
+		if entry.OperationID != opID {
 			continue
 		}
 		return true
@@ -342,8 +342,8 @@ func evaluateLaunchDirectWith(
 			return directMatchVetoed, OwnershipNone
 		}
 		if entry.LaunchID == launchID &&
-			(currentInstance == "" || entry.DaemonInstance == currentInstance) &&
-			(opID == "" || entry.OperationID == opID) {
+			opID != "" && entry.OperationID == opID &&
+			currentInstance != "" && entry.DaemonInstance == currentInstance {
 			hasAllowedRegistry = true
 		}
 	}
@@ -355,10 +355,12 @@ func evaluateLaunchDirectWith(
 		return directMatchAllowed, OwnershipNativeLease
 	}
 	if p.envKnown() && p.isManaged() &&
+		opID != "" &&
+		currentInstance != "" &&
 		p.envValue(EnvLaunchID) == launchID &&
 		p.envValue(EnvDaemonPID) == strconv.Itoa(selfPID) &&
-		(currentInstance == "" || p.envValue(EnvDaemonInstance) == currentInstance) &&
-		(opID == "" || p.envValue(EnvOperationID) == opID) {
+		p.envValue(EnvDaemonInstance) == currentInstance &&
+		p.envValue(EnvOperationID) == opID {
 		return directMatchAllowed, OwnershipManagedEnv
 	}
 	return directMatchAbsent, OwnershipNone

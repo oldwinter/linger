@@ -29,12 +29,21 @@ func closeDarwinWatcherForTest(w *darwinKqueueWatcher) func() {
 	var once sync.Once
 	w.mu.Lock()
 	loopDone := w.loopDone
+	exitLoopDone := w.exitLoopDone
 	w.mu.Unlock()
 	return func() {
 		once.Do(func() {
 			w.mu.Lock()
 			kq := w.kq
 			w.kq = -1
+			exitKQ := w.exitKQ
+			w.exitKQ = -1
+			if loopDone == nil {
+				loopDone = w.loopDone
+			}
+			if exitLoopDone == nil {
+				exitLoopDone = w.exitLoopDone
+			}
 			w.mu.Unlock()
 			w.barrierMu.Lock()
 			w.barrierKQ = -1
@@ -42,8 +51,14 @@ func closeDarwinWatcherForTest(w *darwinKqueueWatcher) func() {
 			if kq >= 0 {
 				_ = unix.Close(kq)
 			}
+			if exitKQ >= 0 {
+				_ = unix.Close(exitKQ)
+			}
 			if loopDone != nil {
 				<-loopDone
+			}
+			if exitLoopDone != nil {
+				<-exitLoopDone
 			}
 		})
 	}

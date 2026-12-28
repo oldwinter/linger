@@ -9,7 +9,9 @@ import (
 
 type startGate struct{}
 
-func prepareStartGatePlatform(*exec.Cmd, bool) *startGate { return nil }
-func (*startGate) afterStart(*exec.Cmd, error)            {}
-func (*startGate) release(context.Context, int) error     { return nil }
-func (*startGate) abort()                                 {}
+func prepareStartGatePlatform(*exec.Cmd, bool) (*startGate, error) { return nil, nil }
+func (*startGate) afterStart(*exec.Cmd, error)                     {}
+func (*startGate) release(context.Context, int) (*deferredStdinCopy, error) {
+	return nil, nil
+}
+func (*startGate) abort() {}

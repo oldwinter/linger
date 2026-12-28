@@ -552,22 +552,20 @@ func TestR7P2_5_DarwinUdataSlabQuarantinePreventsStaleCookieWrapCollision(t *tes
 		t.Fatalf("expected reclaimed slot attachment to succeed without gap, got %v", g2.gapReason.Load())
 	}
 
-	// Inject a stale NOTE_EXIT with a mismatched udata pointer: live watch must stay intact.
-	mismatchUdata := &darwinWatchUdataSlab[1]
-	if staleUdata == mismatchUdata {
-		mismatchUdata = &darwinWatchUdataSlab[2]
-	}
+	// Inject a stale NOTE_EXIT with the ACTUAL recycled slot 0 udata pointer:
+	// because the exact recorded birth (pid, tok) is still live, the watch
+	// must remain intact.
 	w.handleEvents([]unix.Kevent_t{{
 		Ident:  uint64(pid),
 		Filter: unix.EVFILT_PROC,
 		Fflags: unix.NOTE_EXIT,
-		Udata:  mismatchUdata,
+		Udata:  staleUdata,
 	}})
 
 	w.mu.Lock()
 	stillWatched := w.byPID[pid] != nil
 	w.mu.Unlock()
 	if !stillWatched {
-		t.Fatal("stale NOTE_EXIT with mismatched cookie deleted active watch")
+		t.Fatal("stale NOTE_EXIT with recycled identical cookie deleted active watch")
 	}
 }

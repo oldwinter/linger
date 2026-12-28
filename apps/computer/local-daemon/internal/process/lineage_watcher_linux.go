@@ -179,9 +179,15 @@ type linuxWatchedLaunch struct {
 	unregistered  atomic.Bool
 }
 
+type linuxBirthKey struct {
+	pid   int
+	token string
+}
+
 type linuxWatchedFD struct {
 	wl     *linuxWatchedLaunch
 	pid    int
+	token  string
 	cookie int32
 }
 
@@ -391,10 +397,23 @@ func (w *linuxPidfdWatcher) addPidfdLocked(
 		_ = unix.Close(pidfd)
 		return err
 	}
+	// Retire any superseded pidfd for an older birth on this same numeric PID
+	// before replacing wl.pidfds[pid].
+	if oldFD, hadOld := wl.pidfds[pid]; hadOld {
+		if oldItem, ok := w.byFD[oldFD]; ok && oldItem.wl == wl && oldItem.pid == pid {
+			w.retireCookieLocked(oldItem.cookie)
+		}
+		delete(w.byFD, oldFD)
+		if w.epfd >= 0 {
+			_ = epollCtlRetryEINTR(w.epfd, unix.EPOLL_CTL_DEL, oldFD, nil)
+		}
+		_ = unix.Close(oldFD)
+		delete(wl.pidfds, pid)
+	}
 	wl.watchedTokens[pid] = expectedToken
 	wl.watchedInfo[pid] = infoAfter
 	wl.pidfds[pid] = pidfd
-	w.byFD[pidfd] = linuxWatchedFD{wl: wl, pid: pid, cookie: cookie}
+	w.byFD[pidfd] = linuxWatchedFD{wl: wl, pid: pid, token: expectedToken, cookie: cookie}
 	return nil
 }
 
@@ -629,26 +648,28 @@ func (w *linuxPidfdWatcher) scanWatchedChildren(wl *linuxWatchedLaunch) {
 
 	w.mu.Lock()
 	tokens := make(map[int]string, len(wl.watchedTokens))
-	queue := make([]int, 0, len(wl.watchedTokens))
-	visitedParents := make(map[int]bool, len(wl.watchedTokens))
+	queue := make([]linuxBirthKey, 0, len(wl.watchedTokens))
+	visitedParents := make(map[linuxBirthKey]bool, len(wl.watchedTokens))
 	for pid, tok := range wl.watchedTokens {
+		key := linuxBirthKey{pid: pid, token: tok}
 		tokens[pid] = tok
-		queue = append(queue, pid)
-		visitedParents[pid] = true
+		queue = append(queue, key)
+		visitedParents[key] = true
 	}
 	w.mu.Unlock()
 
 	var discovered []linuxCapturedChild
-	var stalePIDs []int
+	var staleBirths []linuxBirthKey
 	supported := false
 	for len(queue) > 0 {
-		ppid := queue[0]
+		cur := queue[0]
 		queue = queue[1:]
-		expectedTok := tokens[ppid]
+		ppid := cur.pid
+		expectedTok := cur.token
 		if expectedTok != "" {
 			pInfo, _, pOK := inspectAllowZombie(ppid)
 			if !pOK || pInfo.StartToken != expectedTok {
-				stalePIDs = append(stalePIDs, ppid)
+				staleBirths = append(staleBirths, cur)
 				continue
 			}
 		}
@@ -668,11 +689,12 @@ func (w *linuxPidfdWatcher) scanWatchedChildren(wl *linuxWatchedLaunch) {
 				wl.guard.markObservationGap("listed child disappeared before pidfd watch attached")
 				continue
 			}
+			childKey := linuxBirthKey{pid: childPID, token: info.StartToken}
 			// Skip ONLY a still-verified identical birth (PID, StartToken).
 			if existingTok, known := tokens[childPID]; known && existingTok == info.StartToken {
-				if state != "Z" && !visitedParents[childPID] {
-					visitedParents[childPID] = true
-					queue = append(queue, childPID)
+				if state != "Z" && !visitedParents[childKey] {
+					visitedParents[childKey] = true
+					queue = append(queue, childKey)
 				}
 				continue
 			}
@@ -704,18 +726,29 @@ func (w *linuxPidfdWatcher) scanWatchedChildren(wl *linuxWatchedLaunch) {
 				parentToken: expectedTok,
 			})
 			tokens[childPID] = info.StartToken
-			if !visitedParents[childPID] {
-				visitedParents[childPID] = true
-				queue = append(queue, childPID)
+			if !visitedParents[childKey] {
+				visitedParents[childKey] = true
+				queue = append(queue, childKey)
 			}
 		}
 	}
-	if len(stalePIDs) > 0 {
+	if len(staleBirths) > 0 {
 		w.mu.Lock()
 		if w.launches[wl.lease] == wl {
-			for _, pid := range stalePIDs {
-				if wl.watchedTokens[pid] == tokens[pid] {
-					delete(wl.watchedTokens, pid)
+			for _, stale := range staleBirths {
+				if wl.watchedTokens[stale.pid] == stale.token {
+					delete(wl.watchedTokens, stale.pid)
+					if oldFD, hasFD := wl.pidfds[stale.pid]; hasFD {
+						if item, ok := w.byFD[oldFD]; ok && item.wl == wl && item.pid == stale.pid && item.token == stale.token {
+							w.retireCookieLocked(item.cookie)
+							delete(w.byFD, oldFD)
+							if w.epfd >= 0 {
+								_ = epollCtlRetryEINTR(w.epfd, unix.EPOLL_CTL_DEL, oldFD, nil)
+							}
+							_ = unix.Close(oldFD)
+							delete(wl.pidfds, stale.pid)
+						}
+					}
 				}
 			}
 		}

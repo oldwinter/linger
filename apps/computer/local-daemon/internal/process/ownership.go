@@ -15,6 +15,49 @@ import (
 	"time"
 )
 
+type deferredStdinCopy struct {
+	writer    *os.File
+	closeOnce sync.Once
+	done      chan struct{}
+	mu        sync.Mutex
+	err       error
+}
+
+func (sc *deferredStdinCopy) closeWriter() {
+	if sc == nil {
+		return
+	}
+	sc.closeOnce.Do(func() {
+		if sc.writer != nil {
+			_ = sc.writer.Close()
+		}
+	})
+}
+
+func (sc *deferredStdinCopy) awaitErr(grace time.Duration) error {
+	if sc == nil {
+		return nil
+	}
+	select {
+	case <-sc.done:
+	default:
+		if grace > 0 {
+			timer := time.NewTimer(grace)
+			select {
+			case <-sc.done:
+				timer.Stop()
+			case <-timer.C:
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	return sc.err
+}
+
 type ownership struct {
 	mu               sync.Mutex
 	resource         platformResource
@@ -26,6 +69,7 @@ type ownership struct {
 	lineageRootToken string
 	lineageTags      LineageTags
 	lineageGuard     *launchGuardState
+	stdinCopy        *deferredStdinCopy
 }
 
 // Keys represent launches, not reusable operating-system process numbers.
@@ -72,7 +116,9 @@ func start(ctx context.Context, cmd *exec.Cmd, options runOptions) error {
 	err := lease.resource.create(cmd, options)
 	var gate *startGate
 	if err == nil {
-		gate = prepareStartGatePlatform(cmd, preTracked)
+		gate, err = prepareStartGatePlatform(cmd, preTracked)
+	}
+	if err == nil {
 		err = cmd.Start()
 		gate.afterStart(cmd, err)
 	}
@@ -109,10 +155,16 @@ func start(ctx context.Context, cmd *exec.Cmd, options runOptions) error {
 			trackLineageProcessPlatform(trackedPID, trackedToken, trackedTags)
 		}
 	}
+	var stdinCopy *deferredStdinCopy
 	if err == nil {
-		err = gate.release(ctx, trackedPID)
+		stdinCopy, err = gate.release(ctx, trackedPID)
 	} else {
 		gate.abort()
+	}
+	if err == nil && stdinCopy != nil {
+		lease.mu.Lock()
+		lease.stdinCopy = stdinCopy
+		lease.mu.Unlock()
 	}
 	if err != nil {
 		// Wait must run outside the lock: it may wait for a concurrent Cancel.
@@ -255,6 +307,19 @@ func Wait(cmd *exec.Cmd) error {
 	}
 	err := cmd.Wait()
 	MarkRootExited(cmd)
+	var sc *deferredStdinCopy
+	if v, ok := launches.Load(cmd); ok {
+		lease := v.(*ownership)
+		lease.mu.Lock()
+		sc = lease.stdinCopy
+		lease.mu.Unlock()
+	}
+	if sc != nil {
+		sc.closeWriter()
+		if stdinErr := sc.awaitErr(25 * time.Millisecond); err == nil && stdinErr != nil {
+			err = stdinErr
+		}
+	}
 	return err
 }
 
@@ -392,8 +457,13 @@ func Release(cmd *exec.Cmd) {
 			pruneDeadLaunchEntriesPlatform(lease.launchID)
 		}
 		lease.mu.Lock()
-		defer lease.mu.Unlock()
+		sc := lease.stdinCopy
+		lease.stdinCopy = nil
 		lease.resource.close()
+		lease.mu.Unlock()
+		if sc != nil {
+			sc.closeWriter()
+		}
 	}
 }
 

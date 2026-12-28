@@ -261,3 +261,90 @@ func TestR7P1_4_LiveRootGroupSignalingRequiresFourFieldProofForNonRootMembers(t 
 		}
 	})
 }
+
+// TestR8P1_3_MissingOwnerOperationIDNeverActsAsWildcard verifies Codex R8
+// P1-3: a launch-scoped lease with an empty OperationID must never match
+// non-root members lacking OperationID in group signaling, per-PID fallback,
+// independent env proof, or launch-scoped registry evaluation.
+func TestR8P1_3_MissingOwnerOperationIDNeverActsAsWildcard(t *testing.T) {
+	daemon := lineageProcessInfo{PID: 500, PGID: 500, PPID: 1, Name: "linger-daemon", StartToken: "1700000000.000000"}
+	root := lineageProcessInfo{PID: 601, PGID: 601, PPID: 500, Name: "sleep", StartToken: "1710000000.000000"}
+	member := lineageProcessInfo{
+		PID:        700,
+		PGID:       601,
+		PPID:       1,
+		Name:       "sleep",
+		StartToken: "1710000001.000000",
+		Env: map[string]string{
+			EnvManaged:        "1",
+			EnvDaemonPID:      "500",
+			EnvDaemonInstance: "inst-r8",
+			EnvLaunchID:       "lid-r8",
+		},
+	}
+	tags := LineageTags{
+		OperationID:    "",
+		LaunchID:       "lid-r8",
+		DaemonInstance: "inst-r8",
+		DaemonPID:      500,
+	}
+
+	if hasIndependentLaunchEnvProof(member, tags, "inst-r8", 500) {
+		t.Fatal("hasIndependentLaunchEnvProof accepted empty OperationID wildcard")
+	}
+
+	var hits []int
+	ops := groupSignalOps{
+		selfPID: 500,
+		snapshot: func() ([]lineageProcessInfo, error) {
+			return []lineageProcessInfo{daemon, root, member}, nil
+		},
+		inspectPID: func(pid int) (lineageProcessInfo, bool) {
+			switch pid {
+			case 500:
+				return daemon, true
+			case 601:
+				return root, true
+			case 700:
+				return member, true
+			default:
+				return lineageProcessInfo{}, false
+			}
+		},
+		probe: func(int, string) ProcessProbeStatus { return ProbeAlive },
+		snapshotRegistryWith: func(fn func([]TrackedLineageEntry)) {
+			fn([]TrackedLineageEntry{{
+				PID:            700,
+				StartToken:     member.StartToken,
+				DaemonPID:      500,
+				DaemonInstance: "inst-r8",
+				LaunchID:       "lid-r8",
+				OperationID:    "",
+			}})
+		},
+		activeOps:           func() map[string]bool { return nil },
+		isProtectedResident: func(int, string, []int) bool { return false },
+		liveResidentPIDs:    func() []int { return nil },
+		killGroup: func(pg int, _ syscall.Signal) error {
+			hits = append(hits, -pg)
+			return nil
+		},
+		killPID: func(pid int, _ syscall.Signal) error {
+			hits = append(hits, pid)
+			return nil
+		},
+	}
+
+	if err := signalOwnedGroupWith(601, syscall.SIGTERM, 601, root.StartToken, true, tags, ops); err != nil {
+		t.Fatalf("signalOwnedGroupWith error: %v", err)
+	}
+	if !slices.Equal(hits, []int{601}) {
+		t.Fatalf("expected only verified root [601] to be signaled when owner OperationID is empty, got %v", hits)
+	}
+
+	hits = nil
+	signalUnverifiedGroupPerPID(601, syscall.SIGTERM, 601, "", tags.OperationID, tags.LaunchID, tags.DaemonInstance, tags.DaemonPID, true, ops)
+	if len(hits) != 0 {
+		t.Fatalf("expected per-PID fallback to send 0 signals when owner OperationID is empty, got %v", hits)
+	}
+}

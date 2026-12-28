@@ -1585,6 +1585,41 @@ func writeManagedPiSettings(piDir string, next piSettingsFile) error {
 	return writePrivateJSON(settingsPath, doc)
 }
 
+// clearManagedPiDefaultIfProvider acquires the settings.json file lock once,
+// rereads the latest settings document, and removes ONLY defaultProvider and
+// defaultModel when defaultProvider still matches provider — preserving
+// defaultThinkingLevel, unrelated defaults, and all custom fields against
+// concurrent writers.
+func clearManagedPiDefaultIfProvider(piDir, provider string) error {
+	if strings.TrimSpace(piDir) == "" || strings.TrimSpace(provider) == "" {
+		return nil
+	}
+	settingsPath := filepath.Join(piDir, "settings.json")
+	unlock, err := acquirePiFileLock(settingsPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	raw, err := readBounded(settingsPath, 256*1024)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var doc map[string]any
+	if decodeJSONUseNumber(raw, &doc) != nil || doc == nil {
+		return nil
+	}
+	curProvider, _ := doc["defaultProvider"].(string)
+	if strings.TrimSpace(curProvider) != provider {
+		return nil
+	}
+	delete(doc, "defaultProvider")
+	delete(doc, "defaultModel")
+	return writePrivateJSON(settingsPath, doc)
+}
+
 func providerHasModel(providers map[string]piProviderEntry, providerID, modelID string) bool {
 	if providerID == "" || modelID == "" {
 		return false
@@ -2800,15 +2835,11 @@ func SyncExternalGatewayPiProfile(
 		}
 	} else if setDefault && len(keptEntries) == 0 {
 		// When all gateway models were rejected and extgw-magpie was removed,
-		// clear any stale extgw-magpie default while leaving unrelated defaults
-		// and settings intact.
-		settings := readManagedPiSettings(piDir)
-		if settings.DefaultProvider == ExternalGatewayProviderMagpie {
-			settings.DefaultProvider = ""
-			settings.DefaultModel = ""
-			if err := writeManagedPiSettings(piDir, settings); err != nil {
-				return "", 0, err
-			}
+		// atomically reread under the settings lock and clear ONLY a still-
+		// active extgw-magpie default so concurrent non-gateway selections and
+		// thinking-level edits are preserved intact.
+		if err := clearManagedPiDefaultIfProvider(piDir, ExternalGatewayProviderMagpie); err != nil {
+			return "", 0, err
 		}
 	}
 	return piDir, len(keptEntries), nil

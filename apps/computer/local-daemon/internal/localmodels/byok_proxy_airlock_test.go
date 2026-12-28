@@ -2299,4 +2299,67 @@ func TestR6LocalModelsSelectorRawLengthAndGatewayDefaultBounds(t *testing.T) {
 			t.Fatalf("unrelated default provider was overwritten: %+v", otherAfter)
 		}
 	})
+
+	t.Run("R8_P2_5_concurrent_settings_writer_survives_gateway_default_cleanup", func(t *testing.T) {
+		stateDir := t.TempDir()
+		piDir := ManagedPiDir(stateDir)
+		if err := os.MkdirAll(piDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		settingsPath := filepath.Join(piDir, "settings.json")
+		initial := `{"defaultProvider":"extgw-magpie","defaultModel":"old","defaultThinkingLevel":"high","custom":"kept"}`
+		if err := os.WriteFile(settingsPath, []byte(initial), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		unlock, err := acquirePiFileLock(settingsPath)
+		if err != nil {
+			t.Fatalf("acquirePiFileLock: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, _, syncErr := SyncExternalGatewayPiProfile(
+				stateDir,
+				"",
+				[]ExternalGatewayModel{{ID: strings.Repeat("m", 121)}},
+				"http://127.0.0.1:41235/v1",
+				"",
+				true,
+				"",
+			)
+			done <- syncErr
+		}()
+
+		for range 250 {
+			if _, statErr := os.Stat(filepath.Join(piDir, "models.json")); statErr == nil {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(80 * time.Millisecond)
+
+		competing := `{"defaultProvider":"anthropic","defaultModel":"user-choice","defaultThinkingLevel":"low","custom":"kept"}`
+		if err := os.WriteFile(settingsPath, []byte(competing), 0o600); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+		unlock()
+
+		if syncErr := <-done; syncErr != nil {
+			t.Fatalf("SyncExternalGatewayPiProfile failed: %v", syncErr)
+		}
+
+		raw, err := os.ReadFile(settingsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal settings.json: %v", err)
+		}
+		if doc["defaultProvider"] != "anthropic" || doc["defaultModel"] != "user-choice" || doc["defaultThinkingLevel"] != "low" || doc["custom"] != "kept" {
+			t.Fatalf("concurrent non-gateway settings selection was clobbered: %s", string(raw))
+		}
+	})
 }
