@@ -37,6 +37,7 @@ from localmodels_multimodal.catalog_audio import (
 from localmodels_multimodal.state import is_platform_supported
 from localmodels_multimodal.workers._audio_http import (
     LoopbackAudioServer,
+    _is_loopback_host,
     encode_pcm16_wav,
     enforce_offline_env,
     is_wav_non_silent,
@@ -413,9 +414,12 @@ class LoopbackAudioServerTests(unittest.TestCase):
             "[::1]:65536",
             "127.0.0.1:0",
             "127.0.0.1:65536",
+            "::1",
+            "0:0:0:0:0:0:0:1",
         ]
         for bad_host in spoofed_hosts:
             with self.subTest(bad_host=bad_host):
+                self.assertFalse(_is_loopback_host(bad_host))
                 conn = http.client.HTTPConnection(host, port, timeout=5)
                 try:
                     conn.request(
@@ -429,8 +433,14 @@ class LoopbackAudioServerTests(unittest.TestCase):
                 finally:
                     conn.close()
 
-        for good_host in (f"127.0.0.1:{port}", f"[::1]:{port}", f"localhost:{port}"):
+        for good_host in (
+            f"127.0.0.1:{port}",
+            f"[::1]:{port}",
+            f"[0:0:0:0:0:0:0:1]:{port}",
+            f"localhost:{port}",
+        ):
             with self.subTest(good_host=good_host):
+                self.assertTrue(_is_loopback_host(good_host))
                 conn = http.client.HTTPConnection(host, port, timeout=5)
                 try:
                     conn.request(

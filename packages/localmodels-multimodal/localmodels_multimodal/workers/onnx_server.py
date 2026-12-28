@@ -220,6 +220,20 @@ def _check_cancelled(cancel_check: Optional[Callable[[], bool]]) -> None:
         raise ClientDisconnectedError("client disconnected during ONNX inference")
 
 
+_IPV6_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for name in (
+        "EAFNOSUPPORT",
+        "EPROTONOSUPPORT",
+        "EADDRNOTAVAIL",
+        "WSAEAFNOSUPPORT",
+        "WSAEPROTONOSUPPORT",
+        "WSAEADDRNOTAVAIL",
+    )
+    if (code := getattr(errno, name, None)) is not None
+)
+
+
 def _is_valid_port(port_text: str) -> bool:
     if not port_text or not port_text.isascii() or not port_text.isdigit():
         return False
@@ -228,6 +242,7 @@ def _is_valid_port(port_text: str) -> bool:
 
 
 def _is_loopback_host(host: str) -> bool:
+    """Validate an RFC 3986 HTTP Host header value targeting loopback only."""
     if not isinstance(host, str):
         return False
     cleaned = host.strip(" \t")
@@ -257,15 +272,6 @@ def _is_loopback_host(host: str) -> bool:
     if "[" in cleaned or "]" in cleaned:
         return False
 
-    try:
-        bare_ip = ipaddress.ip_address(cleaned)
-    except ValueError:
-        bare_ip = None
-    if bare_ip is not None:
-        if isinstance(bare_ip, ipaddress.IPv6Address):
-            return bare_ip.ipv4_mapped is None and bare_ip.is_loopback
-        return bare_ip.is_loopback
-
     if ":" in cleaned:
         hostname, port_text = cleaned.split(":", 1)
         if ":" in port_text or not _is_valid_port(port_text):
@@ -282,6 +288,37 @@ def _is_loopback_host(host: str) -> bool:
     except ValueError:
         return False
     return isinstance(ip, ipaddress.IPv4Address) and ip.is_loopback
+
+
+def _normalize_loopback_bind_host(host: str) -> Tuple[str, int]:
+    """Validate and normalize a server bind host, returning (host, address_family)."""
+    if not isinstance(host, str):
+        raise ValueError("Bind host must be a non-empty loopback address.")
+    cleaned = host.strip(" \t")
+    if not cleaned:
+        raise ValueError("Bind host must be a non-empty loopback address.")
+    for ch in cleaned:
+        if ord(ch) <= 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in "@/\\?#[]%":
+            raise ValueError(f"Invalid loopback bind host: {host!r}")
+    if cleaned.lower() == "localhost":
+        return "localhost", socket.AF_INET
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Invalid loopback bind host: {host!r}") from exc
+    if isinstance(ip, ipaddress.IPv4Address):
+        if not ip.is_loopback:
+            raise ValueError(f"Refusing to bind to non-loopback IPv4 address: {host!r}")
+        return str(ip), socket.AF_INET
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None or not ip.is_loopback:
+            raise ValueError(f"Refusing to bind to non-loopback IPv6 address: {host!r}")
+        if not socket.has_ipv6:
+            raise ValueError(
+                f"Cannot bind to IPv6 loopback host {str(ip)!r}: IPv6 is not supported on this host."
+            )
+        return str(ip), socket.AF_INET6
+    raise ValueError(f"Refusing to bind to non-loopback host: {host!r}")
 
 
 def _detect_image_mime(raw: bytes) -> Optional[str]:
@@ -1532,9 +1569,42 @@ class _ONNXHTTPServer(ThreadingHTTPServer):
         runtime: ONNXInferenceRuntime,
         auth_token: str,
     ) -> None:
+        raw_host, port = server_address
+        bind_host, family = _normalize_loopback_bind_host(raw_host)
+        if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
+            raise ValueError(f"Port must be in range 0..65535, got {port!r}")
+        self.address_family = family
         self.runtime = runtime
         self.auth_token = auth_token
-        super().__init__(server_address, _ONNXRequestHandler)
+        try:
+            super().__init__((bind_host, port), _ONNXRequestHandler)
+        except socket.gaierror as exc:
+            if family == socket.AF_INET6:
+                raise ValueError(
+                    f"Cannot bind to IPv6 loopback host {bind_host!r}: {exc}"
+                ) from exc
+            raise
+        except OSError as exc:
+            if family == socket.AF_INET6 and exc.errno in _IPV6_UNSUPPORTED_ERRNOS:
+                raise ValueError(
+                    f"Cannot bind to IPv6 loopback host {bind_host!r}: {exc}"
+                ) from exc
+            raise
+
+
+class _ONNXHTTPServerV6(_ONNXHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def _create_onnx_http_server(
+    host: str,
+    port: int,
+    runtime: ONNXInferenceRuntime,
+    auth_token: str,
+) -> _ONNXHTTPServer:
+    bind_host, family = _normalize_loopback_bind_host(host)
+    server_cls = _ONNXHTTPServerV6 if family == socket.AF_INET6 else _ONNXHTTPServer
+    return server_cls((bind_host, port), runtime, auth_token)
 
 
 class _ONNXRequestHandler(BaseHTTPRequestHandler):
@@ -1817,8 +1887,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    if not _is_loopback_host(args.host):
-        sys.stderr.write("Refusing to bind ONNX server to non-loopback address.\n")
+    try:
+        bind_host, _family = _normalize_loopback_bind_host(args.host)
+    except ValueError as exc:
+        sys.stderr.write(f"Refusing to bind ONNX server: {exc}\n")
         return 2
     if args.port < 0 or args.port > 65535:
         sys.stderr.write("Port must be in range 0..65535.\n")
@@ -1833,7 +1905,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rerank_dir=Path(args.rerank_dir) if args.rerank_dir else None,
         ocr_dir=Path(args.ocr_dir) if args.ocr_dir else None,
     )
-    server = _ONNXHTTPServer((args.host, args.port), runtime, token)
+    try:
+        server = _create_onnx_http_server(bind_host, args.port, runtime, token)
+    except ValueError as exc:
+        sys.stderr.write(f"Failed to bind ONNX server: {exc}\n")
+        return 2
     bound_host, bound_port = server.server_address[:2]
 
     def _shutdown_signal(_signum: int, _frame: Any) -> None:

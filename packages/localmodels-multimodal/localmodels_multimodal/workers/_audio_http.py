@@ -476,6 +476,7 @@ def _is_valid_port(port_text: str) -> bool:
 
 
 def _is_loopback_host(host: str) -> bool:
+    """Validate an RFC 3986 HTTP Host header value targeting loopback only."""
     if not isinstance(host, str):
         return False
     cleaned = host.strip(" \t")
@@ -504,15 +505,6 @@ def _is_loopback_host(host: str) -> bool:
 
     if "[" in cleaned or "]" in cleaned:
         return False
-
-    try:
-        bare_ip = ipaddress.ip_address(cleaned)
-    except ValueError:
-        bare_ip = None
-    if bare_ip is not None:
-        if isinstance(bare_ip, ipaddress.IPv6Address):
-            return bare_ip.ipv4_mapped is None and bare_ip.is_loopback
-        return bare_ip.is_loopback
 
     if ":" in cleaned:
         hostname, port_text = cleaned.split(":", 1)

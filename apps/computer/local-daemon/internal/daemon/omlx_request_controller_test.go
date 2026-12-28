@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
@@ -138,5 +139,147 @@ func TestOMLXRequestControllerOriginNormalizationMatching(t *testing.T) {
 	}
 	if prefillHits.Load() != wantTotal || abortHits.Load() != wantTotal {
 		t.Fatalf("non-matching URLs triggered backend: prefillHits=%d abortHits=%d, want %d", prefillHits.Load(), abortHits.Load(), wantTotal)
+	}
+}
+
+func TestOMLXRequestControllerMountedV1SuffixMatching(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name           string
+		mountPrefix    string
+		configBaseURL  string
+		wantSnapshotV1 string
+		matching       []string
+		nonMatching    []string
+	}{
+		{
+			name:           "uppercase_V1_mount_prefix",
+			mountPrefix:    "/custom/V1",
+			configBaseURL:  "/custom/V1",
+			wantSnapshotV1: "/custom/V1/v1",
+			matching: []string{
+				"/custom/V1/v1",
+				"/custom/V1/V1",
+				"/custom/V1//v1",
+				"/custom/V1///V1/",
+				"/custom/V1",
+			},
+			nonMatching: []string{
+				"/custom",
+				"/custom/v2",
+				"/custom/V2/v1",
+				"/custom/V1/v1/v1",
+				"",
+			},
+		},
+		{
+			name:           "configured_with_trailing_v1",
+			mountPrefix:    "",
+			configBaseURL:  "/v1",
+			wantSnapshotV1: "/v1",
+			matching: []string{
+				"/v1",
+				"/V1",
+				"//v1",
+				"///V1/",
+				"",
+			},
+			nonMatching: []string{
+				"/v1/v1",
+				"/v2/v1",
+				"/v10",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var prefillHits atomic.Int32
+			var abortHits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == tc.mountPrefix+"/health":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
+				case r.Method == http.MethodGet && r.URL.Path == tc.mountPrefix+"/v1/models/status":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"models":[{"id":"Qwen3.5-9B","loaded":true}]}`))
+				case r.Method == http.MethodGet && r.URL.Path == tc.mountPrefix+"/admin/api/activity":
+					prefillHits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"active_models":{"models":[{"id":"Qwen3.5-9B","prefilling":[{"request_id":"req-99","processed":450,"total":1000,"speed":950.0,"phase":"prefill"}]}]}}`))
+				case r.Method == http.MethodPost && r.URL.Path == tc.mountPrefix+"/admin/api/models/Qwen3.5-9B/requests/req-99/abort":
+					abortHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"aborted":true}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+				BaseURL: srv.URL + tc.configBaseURL,
+				APIKey:  "admin-secret",
+			})
+			if err != nil {
+				t.Fatalf("NewOMLXBackend: %v", err)
+			}
+			t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+			snap, specs, err := backend.Snapshot(context.Background(), time.Now())
+			if err != nil {
+				t.Fatalf("Snapshot: %v", err)
+			}
+			wantPublished := srv.URL + tc.wantSnapshotV1
+			if len(snap.Models) != 1 || snap.Models[0].Endpoint == nil || snap.Models[0].Endpoint.BaseURL != wantPublished {
+				t.Fatalf("Snapshot endpoint = %+v, want %q", snap.Models, wantPublished)
+			}
+			if len(specs) != 1 || specs[0].BaseURL != wantPublished {
+				t.Fatalf("Snapshot DirectPiModelSpec BaseURL = %+v, want %q", specs, wantPublished)
+			}
+
+			// Snapshot's health check probes /admin/api/activity once; reset counters
+			// so assertions count only PollPrefill and AbortRequest hits below.
+			prefillHits.Store(0)
+			abortHits.Store(0)
+
+			ctrl := &daemonOMLXRequestController{
+				provider: fakeOMLXBackendsLibrary{backends: []*localmodels.OMLXBackend{backend}},
+			}
+
+			for i, suffix := range tc.matching {
+				variant := srv.URL + suffix
+				sample, found, err := ctrl.PollPrefill(context.Background(), variant, "req-99")
+				if err != nil || !found || sample.Processed != 450 || sample.Total != 1000 {
+					t.Fatalf("PollPrefill(%q) = (%+v, %v, %v), want processed=450 total=1000", variant, sample, found, err)
+				}
+				if err := ctrl.AbortRequest(context.Background(), variant, "Qwen3.5-9B", "req-99"); err != nil {
+					t.Fatalf("AbortRequest(%q) = %v, want nil", variant, err)
+				}
+				wantHits := int32(i + 1)
+				if prefillHits.Load() != wantHits {
+					t.Fatalf("after %q: prefillHits = %d, want %d", variant, prefillHits.Load(), wantHits)
+				}
+				if abortHits.Load() != wantHits {
+					t.Fatalf("after %q: abortHits = %d, want %d", variant, abortHits.Load(), wantHits)
+				}
+			}
+
+			wantTotal := int32(len(tc.matching))
+			for _, suffix := range tc.nonMatching {
+				variant := srv.URL + suffix
+				if _, found, err := ctrl.PollPrefill(context.Background(), variant, "req-99"); err != nil || found {
+					t.Fatalf("PollPrefill(%q) = (%v, %v), want (false, nil)", variant, found, err)
+				}
+				if err := ctrl.AbortRequest(context.Background(), variant, "Qwen3.5-9B", "req-99"); err != nil {
+					t.Fatalf("AbortRequest(%q) = %v, want nil", variant, err)
+				}
+			}
+			if prefillHits.Load() != wantTotal || abortHits.Load() != wantTotal {
+				t.Fatalf("non-matching URLs triggered mounted backend: prefillHits=%d abortHits=%d, want %d", prefillHits.Load(), abortHits.Load(), wantTotal)
+			}
+		})
 	}
 }
