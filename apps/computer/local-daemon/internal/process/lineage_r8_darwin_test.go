@@ -270,8 +270,11 @@ func TestR8P2_1_ReservedGateEnvStrippedOnUntrackedCredentialInheritedAndGated(t 
 				if cmd.Env != nil {
 					t.Fatalf("inherited mode mutated cmd.Env to non-nil (%d entries)", len(cmd.Env))
 				}
+				if gotOldPWD, ok := envMap["OLDPWD"]; !ok || gotOldPWD != "/unrelated/oldpwd" {
+					t.Fatalf("inherited mode altered unrelated key OLDPWD (present=%v)", ok)
+				}
 				if gotPWD, ok := envMap["PWD"]; !ok || gotPWD != dir {
-					t.Fatalf("inherited mode PWD mismatch: present=%v got=%q want=%q", ok, gotPWD, dir)
+					t.Fatalf("inherited mode PWD mismatch (present=%v)", ok)
 				}
 			case "untracked":
 				if !slices.Equal(origEnv, cmd.Env) {

@@ -90,6 +90,7 @@ type ownership struct {
 	mu               sync.Mutex
 	resource         platformResource
 	started          bool
+	released         bool
 	rootExited       bool
 	lineageTracked   bool
 	launchID         string
@@ -102,6 +103,11 @@ type ownership struct {
 
 // Keys represent launches, not reusable operating-system process numbers.
 var launches sync.Map // *exec.Cmd -> *ownership
+
+var (
+	errStoppedProcessResumeFailed = errors.New("failed to resume stopped process with SIGCONT")
+	errParentFreezeFailed         = errors.New("failed to freeze parent process before per-PID SIGKILL")
+)
 
 // Prepare establishes process attributes before Start. It allocates no handles.
 func Prepare(cmd *exec.Cmd) { prepareScriptLauncher(cmd); preparePlatform(cmd) }
@@ -502,7 +508,9 @@ func signalWithoutBarrier(cmd *exec.Cmd, signal syscall.Signal) error {
 func Release(cmd *exec.Cmd) {
 	if v, ok := launches.LoadAndDelete(cmd); ok {
 		lease := v.(*ownership)
-		unregisterLaunchWatcherPlatform(lease)
+		if lease.lineageTracked {
+			unregisterLaunchWatcherPlatform(lease)
+		}
 		retireLaunchGuardPlatform(lease.lineageGuard)
 		evictLaunchWatcherCachePlatform(lease.launchID, lease.lineageRootPID)
 		if lease.lineageTracked && lease.launchID != "" {
@@ -512,6 +520,7 @@ func Release(cmd *exec.Cmd) {
 		sc := lease.stdinCopy
 		lease.stdinCopy = nil
 		lease.resource.close()
+		lease.released = true
 		lease.mu.Unlock()
 		if sc != nil {
 			sc.closeWriter()
@@ -548,8 +557,18 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 	if cmd.WaitDelay <= 0 {
 		cmd.WaitDelay = time.Second
 	}
+	var cancelErrMu sync.Mutex
+	var cancelErr error
 	if cmd.Cancel != nil {
-		cmd.Cancel = func() error { return Signal(cmd, syscall.SIGKILL) }
+		cmd.Cancel = func() error {
+			err := Signal(cmd, syscall.SIGKILL)
+			if err != nil && !errors.Is(err, os.ErrProcessDone) {
+				cancelErrMu.Lock()
+				cancelErr = errors.Join(cancelErr, err)
+				cancelErrMu.Unlock()
+			}
+			return err
+		}
 	}
 	if err := start(ctx, cmd, options); err != nil {
 		return err
@@ -566,9 +585,23 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 	go func() {
 		finished <- Wait(cmd)
 	}()
-	var result error
+	var (
+		result           error
+		stopErr          error
+		rootWaitTimedOut bool
+	)
+	mergeCancelErr := func() {
+		cancelErrMu.Lock()
+		ce := cancelErr
+		cancelErr = nil
+		cancelErrMu.Unlock()
+		if ce != nil {
+			stopErr = errors.Join(stopErr, ce)
+		}
+	}
 	select {
 	case result = <-finished:
+		mergeCancelErr()
 	case <-ctx.Done():
 		_ = Signal(cmd, syscall.SIGTERM)
 		graceWait := time.Second
@@ -578,9 +611,26 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 		grace := time.NewTimer(graceWait)
 		select {
 		case <-finished:
+			mergeCancelErr()
 		case <-grace.C:
-			_ = Signal(cmd, syscall.SIGKILL)
-			<-finished
+			if err := Signal(cmd, syscall.SIGKILL); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				stopErr = errors.Join(stopErr, err)
+			}
+			mergeCancelErr()
+			if stopErr != nil {
+				// Bound the post-SIGKILL wait when termination or SIGCONT
+				// rollback failed so a permanently stopped root cannot hang
+				// Run indefinitely before cleanup/ownership retention runs.
+				postWait := time.NewTimer(250 * time.Millisecond)
+				select {
+				case <-finished:
+				case <-postWait.C:
+					rootWaitTimedOut = true
+				}
+				postWait.Stop()
+			} else {
+				<-finished
+			}
 		}
 		grace.Stop()
 		result = context.Cause(ctx)
@@ -600,9 +650,13 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 			cleanupBudget = waitCap
 		}
 	}
+	if rootWaitTimedOut || errors.Is(stopErr, errStoppedProcessResumeFailed) {
+		if cleanupBudget > 250*time.Millisecond {
+			cleanupBudget = 250 * time.Millisecond
+		}
+	}
 	cleanupDeadline := time.Now().Add(cleanupBudget)
 	var (
-		stopErr          error
 		lineageRemaining int
 		groupEmpty       bool
 		barrierTimedOut  bool
@@ -618,6 +672,7 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 		if err := signalWithoutBarrier(cmd, syscall.SIGKILL); err != nil && !errors.Is(err, os.ErrProcessDone) {
 			stopErr = errors.Join(stopErr, err)
 		}
+		mergeCancelErr()
 		var rep ReapReport
 		if tracked {
 			rep = reapLaunchLineageBoundedPlatform(lease, max(time.Until(cleanupDeadline), 0))
@@ -655,29 +710,45 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 			break
 		}
 	}
-	if !barrierTimedOut && groupEmpty && lineageRemaining == 0 {
+	mergeCancelErr()
+	unresolvedStop := rootWaitTimedOut ||
+		errors.Is(stopErr, errStoppedProcessResumeFailed) ||
+		errors.Is(stopErr, errParentFreezeFailed)
+	if !unresolvedStop && !barrierTimedOut && groupEmpty && lineageRemaining == 0 {
 		hasGap := tracked && lease != nil && lease.lineageGuard.hasObservationGap()
 		Release(cmd)
 		if hasGap {
 			return errors.Join(result, stopErr, ErrCleanupUnconfirmed)
 		}
-		return result
+		return errors.Join(result, stopErr)
 	}
 	// Retain OS ownership handles and continue verified reaping in the
 	// background until BOTH the owned process group AND this launch's verified
 	// lineage actually drain (never touching sibling launches sharing opID).
-	go reapOwnedBackground(cmd, lease)
+	waitDone := finished
+	if !rootWaitTimedOut {
+		waitDone = nil
+	}
+	go reapOwnedBackground(cmd, lease, waitDone)
 	return errors.Join(result, stopErr, ErrCleanupUnconfirmed)
 }
 
-func reapOwnedBackground(cmd *exec.Cmd, lease *ownership) {
+func reapOwnedBackground(cmd *exec.Cmd, lease *ownership, waitDone <-chan error) {
 	tracked := false
 	if lease != nil {
 		lease.mu.Lock()
 		tracked = lease.lineageTracked
 		lease.mu.Unlock()
 	}
+	reapedRoot := waitDone == nil
 	for delay := 25 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+		if !reapedRoot {
+			select {
+			case <-waitDone:
+				reapedRoot = true
+			default:
+			}
+		}
 		SnapshotLaunchDescendants(cmd)
 		groupEmpty := WaitEmpty(cmd, 0)
 		if !groupEmpty {
@@ -687,7 +758,7 @@ func reapOwnedBackground(cmd *exec.Cmd, lease *ownership) {
 		if tracked {
 			lineageRemaining = reapLaunchLineagePlatform(lease).Remaining
 		}
-		if (groupEmpty || WaitEmpty(cmd, 0)) && lineageRemaining == 0 {
+		if reapedRoot && (groupEmpty || WaitEmpty(cmd, 0)) && lineageRemaining == 0 {
 			if tracked {
 				SnapshotLaunchDescendants(cmd)
 				if !WaitEmpty(cmd, 0) || hasLiveLaunchLineageTargetsPlatform(lease) {

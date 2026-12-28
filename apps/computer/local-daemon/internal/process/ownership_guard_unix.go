@@ -12,8 +12,6 @@ import (
 	"syscall"
 )
 
-var errStoppedProcessResumeFailed = errors.New("failed to resume stopped process with SIGCONT")
-
 type groupSignalOps struct {
 	selfPID                 int
 	snapshot                func() ([]lineageProcessInfo, error)
@@ -721,9 +719,9 @@ func signalOwnedGroupWith(
 	snapResult, err := ops.snapshotWithStatus()
 	if err != nil {
 		// Enumeration failed: cannot prove pgid exclusivity, so NEVER send a
-		// whole-group -pgid signal. Fall back to strict per-PID validated signals.
-		signalUnverifiedGroupPerPID(pgid, sig, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
-		return nil
+		// whole-group -pgid signal. Fall back to ordered, verified per-PID
+		// signaling with parent-freeze safety checks for SIGKILL.
+		return signalUnverifiedGroupPerPID(pgid, sig, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
 	}
 	snapshot := snapResult.processes
 
@@ -950,8 +948,46 @@ func signalOwnedGroupWith(
 
 	// Shared or unverified PGID: strictly forbid -pgid group signaling and
 	// deliver signals per-PID leaves-first (bottom-up, with rootPID strictly
-	// last) with atomic pre-signal revalidation + kill so no parent exits and
-	// reparents live descendants to PID 1 before leaves are signaled.
+	// last) with atomic pre-signal revalidation + parent freeze on SIGKILL.
+	return deliverPerPIDOrderedSignals(
+		eligible,
+		byPID,
+		sig,
+		rootPID,
+		rootStartToken,
+		ownerOpID,
+		ownerLaunchID,
+		targetInstance,
+		targetPID,
+		tracked,
+		ops,
+	)
+}
+
+// deliverPerPIDOrderedSignals delivers sig per-PID leaves-first (rootPID last)
+// with atomic pre-signal revalidation. For SIGKILL with freezeParentsForSIGKILL
+// enabled on a multi-process tree, it freezes actual parent nodes (derived from
+// verified parent->child edges in byPID, never depth heuristics) top-down with
+// SIGSTOP before killing leaves. If stopping a live or uncertain parent fails,
+// it aborts before killing children and returns an explicit unconfirmed error;
+// deferred SIGCONT rollback resumes any earlier stopped parent that did not
+// receive confirmed SIGKILL and is not proven exited, surfacing any resume failure.
+func deliverPerPIDOrderedSignals(
+	eligible []lineageProcessInfo,
+	byPID map[int]lineageProcessInfo,
+	sig syscall.Signal,
+	rootPID int,
+	rootStartToken string,
+	ownerOpID string,
+	ownerLaunchID string,
+	targetInstance string,
+	targetPID int,
+	tracked bool,
+	ops groupSignalOps,
+) (retErr error) {
+	if len(eligible) == 0 {
+		return nil
+	}
 	var depths map[int]int
 	var isParent map[int]bool
 	if len(eligible) > 1 {
@@ -986,13 +1022,6 @@ func signalOwnedGroupWith(
 			return b.PID - a.PID
 		})
 	}
-	// For production SIGKILL on a multi-process tree using per-PID leaves-first
-	// delivery, freeze actual parent nodes with SIGSTOP first (top-down, using
-	// the exact same birth and atomic ownership verification) so a waiting
-	// parent cannot wake up and fork new children between killing its leaves
-	// and killing the parent. Defer SIGCONT rollback for every successfully
-	// stopped parent until that exact parent receives confirmed SIGKILL (or is
-	// proven exited), surfacing any unresolved SIGCONT recovery failure.
 	var stoppedParents []lineageProcessInfo
 	killed := make(map[int]bool, len(eligible))
 	defer func() {
@@ -1020,6 +1049,22 @@ func signalOwnedGroupWith(
 			}
 			if signalOwnedPID(p.PID, p.StartToken, syscall.SIGSTOP, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops) {
 				stoppedParents = append(stoppedParents, p)
+				continue
+			}
+			// Stopping parent failed: distinguish a confirmed-exited birth
+			// (which cannot wake and spawn replacements) from a live or
+			// uncertain parent. Never kill children under a live/uncertain
+			// unfrozen parent; abort so deferred rollback resumes earlier stops.
+			parentExited := false
+			if cur, curOK := ops.inspectPID(p.PID); curOK {
+				if cur.StartToken != p.StartToken {
+					parentExited = true
+				}
+			} else if ops.probe(p.PID, p.StartToken) == ProbeExited {
+				parentExited = true
+			}
+			if !parentExited {
+				return fmt.Errorf("%w: %w (pid %d)", ErrCleanupUnconfirmed, errParentFreezeFailed, p.PID)
 			}
 		}
 	}
@@ -1045,7 +1090,7 @@ func signalUnverifiedGroupPerPID(
 	targetPID int,
 	tracked bool,
 	ops groupSignalOps,
-) {
+) error {
 	// Every fallback candidate MUST carry an immutable pinned StartToken.
 	// Never read a fresh OS StartToken for rootPID or pgid as proof of identity.
 	candidates := make(map[int]string)
@@ -1080,6 +1125,12 @@ func signalUnverifiedGroupPerPID(
 			candidates[entry.PID] = entry.StartToken
 		}
 	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	eligible := make([]lineageProcessInfo, 0, len(candidates))
+	eligibleSet := make(map[int]bool, len(candidates))
+	byPID := make(map[int]lineageProcessInfo, len(candidates)*2)
 	for pid, expectedStartToken := range candidates {
 		if expectedStartToken == "" {
 			continue
@@ -1091,8 +1142,62 @@ func signalUnverifiedGroupPerPID(
 		if live.PGID != pgid {
 			continue
 		}
-		signalOwnedPID(live.PID, expectedStartToken, sig, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
+		eligible = append(eligible, live)
+		eligibleSet[live.PID] = true
+		byPID[live.PID] = live
 	}
+	if len(eligible) == 0 {
+		return nil
+	}
+	// Populate ancestor chains for all verified fallback candidates so
+	// deliverPerPIDOrderedSignals computes real parent->child edges and ordering.
+	unverifiedTree := false
+	for _, p := range eligible {
+		seen := make(map[int]bool, 8)
+		cur := p
+		for steps := 0; steps < 128; steps++ {
+			if cur.PPID <= 1 || cur.PPID == cur.PID || seen[cur.PPID] {
+				break
+			}
+			seen[cur.PPID] = true
+			anc, exists := byPID[cur.PPID]
+			if !exists {
+				inspected, ok := ops.inspectPID(cur.PPID)
+				if !ok {
+					// Cannot verify whether a live unfrozen parent exists in
+					// this PGID above non-root candidate p.
+					if p.PID != rootPID {
+						unverifiedTree = true
+					}
+					break
+				}
+				anc = inspected
+				byPID[anc.PID] = anc
+			}
+			if anc.PGID == pgid && !eligibleSet[anc.PID] {
+				// Found a live parent in this PGID that is NOT in our pinned
+				// freezeable candidate set: killing p would wake anc unfrozen.
+				unverifiedTree = true
+			}
+			cur = anc
+		}
+	}
+	if sig == syscall.SIGKILL && ops.freezeParentsForSIGKILL && unverifiedTree {
+		return fmt.Errorf("%w: %w (unverifiable parent tree on enumeration error)", ErrCleanupUnconfirmed, errParentFreezeFailed)
+	}
+	return deliverPerPIDOrderedSignals(
+		eligible,
+		byPID,
+		sig,
+		rootPID,
+		rootStartToken,
+		ownerOpID,
+		ownerLaunchID,
+		targetInstance,
+		targetPID,
+		tracked,
+		ops,
+	)
 }
 
 func isOwnedGroupEmptyWith(

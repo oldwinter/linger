@@ -5,6 +5,7 @@ package process
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -299,11 +300,28 @@ time.sleep(0.12)
 			}
 
 			done := make(chan error, 1)
+			var joinRunOnce sync.Once
+			var runErr error
+			joinRun := func() error {
+				joinRunOnce.Do(func() {
+					runErr = <-done
+				})
+				return runErr
+			}
 			go func() { done <- Run(ctx, cmd, 250*time.Millisecond) }()
+			// Always cancel and join Run before closing the isolated watcher
+			// and restoring sharedDarwinWatcher, even if setup calls t.Fatal.
+			defer func() {
+				cancel()
+				_ = joinRun()
+				if gPID := getInt("g"); gPID > 1 {
+					if tok := r4TrackCleanupPID(t, gPID); tok != "" && verifyProcessIdentity(gPID, tok) {
+						_ = syscall.Kill(gPID, syscall.SIGKILL)
+					}
+				}
+			}()
 
 			if !until(func() bool { return getInt("root") > 1 }) {
-				cancel()
-				<-done
 				t.Fatal("root never started")
 			}
 			touch("go")
@@ -316,8 +334,6 @@ time.sleep(0.12)
 				defer w.mu.Unlock()
 				return w.byPID[a] != nil
 			}) {
-				cancel()
-				<-done
 				t.Fatal("child A never attached")
 			}
 			w.syncBarrier(newLaunchGuardState())
@@ -328,15 +344,36 @@ time.sleep(0.12)
 			ch := w.exitWatchMeta[aPID]
 			if ch == nil {
 				w.exitSamplesMu.Unlock()
-				cancel()
-				<-done
 				t.Fatal("child A metadata missing")
 			}
 			key := darwinExitSampleKey{pid: aPID, startAbs: ch.startAbs}
 			w.exitSamplesMu.Unlock()
 
-			cmds := make([]*exec.Cmd, 0, tc.extraCats)
-			inputs := make([]*os.File, 0, tc.extraCats)
+			type catHelper struct {
+				cmd    *exec.Cmd
+				in     io.WriteCloser
+				waited bool
+			}
+			helpers := make([]*catHelper, 0, tc.extraCats)
+			closeAndWaitHelpers := func() error {
+				var firstErr error
+				for _, h := range helpers {
+					if h.in != nil {
+						_ = h.in.Close()
+						h.in = nil
+					}
+				}
+				for _, h := range helpers {
+					if !h.waited {
+						h.waited = true
+						if err := h.cmd.Wait(); err != nil && firstErr == nil {
+							firstErr = err
+						}
+					}
+				}
+				return firstErr
+			}
+			defer func() { _ = closeAndWaitHelpers() }()
 			for range tc.extraCats {
 				cat := exec.Command("/bin/cat")
 				in, pipeErr := cat.StdinPipe()
@@ -344,10 +381,10 @@ time.sleep(0.12)
 					t.Fatal(pipeErr)
 				}
 				if startErr := cat.Start(); startErr != nil {
+					_ = in.Close()
 					t.Fatal(startErr)
 				}
-				cmds = append(cmds, cat)
-				inputs = append(inputs, in.(*os.File))
+				helpers = append(helpers, &catHelper{cmd: cat, in: in})
 				pid := cat.Process.Pid
 				_, keErr := keventRetryEINTR(goodFD, []unix.Kevent_t{{
 					Ident:  uint64(pid),
@@ -359,14 +396,6 @@ time.sleep(0.12)
 					t.Fatal(keErr)
 				}
 			}
-			defer func() {
-				for _, in := range inputs {
-					_ = in.Close()
-				}
-				for _, cat := range cmds {
-					_ = cat.Wait()
-				}
-			}()
 
 			var watchPID atomic.Int64
 			atExit := make(chan struct{}, 1)
@@ -424,13 +453,8 @@ time.sleep(0.12)
 						unblockFast()
 						return
 					}
-					for _, in := range inputs {
-						_ = in.Close()
-					}
-					for _, cat := range cmds {
-						if waitErr := cat.Wait(); waitErr != nil {
-							setupErr = waitErr.Error()
-						}
+					if waitErr := closeAndWaitHelpers(); waitErr != nil {
+						setupErr = waitErr.Error()
 					}
 					unblockFast()
 					select {
@@ -452,20 +476,15 @@ time.sleep(0.12)
 			w.syncBarrier(newLaunchGuardState())
 			w.onBeforeHandleEvents.Store(nil)
 
-			runErr := <-done
-			if gPID := getInt("g"); gPID > 1 {
-				if tok := r4TrackCleanupPID(t, gPID); tok != "" && verifyProcessIdentity(gPID, tok) {
-					_ = syscall.Kill(gPID, syscall.SIGKILL)
-				}
-			}
+			gotErr := joinRun()
 			if setupErr != "" {
 				t.Fatalf("%s setup error: %s", tc.name, setupErr)
 			}
 			if observedPeek < tc.wantPeek {
 				t.Fatalf("%s expected fast peek >= %d events, got %d", tc.name, tc.wantPeek, observedPeek)
 			}
-			if !errors.Is(runErr, ErrCleanupUnconfirmed) {
-				t.Fatalf("%s (peek=%d): expected ErrCleanupUnconfirmed, got %v", tc.name, observedPeek, runErr)
+			if !errors.Is(gotErr, ErrCleanupUnconfirmed) {
+				t.Fatalf("%s (peek=%d): expected ErrCleanupUnconfirmed, got %v", tc.name, observedPeek, gotErr)
 			}
 		})
 	}

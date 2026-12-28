@@ -255,7 +255,9 @@ func TestR7P1_4_LiveRootGroupSignalingRequiresFourFieldProofForNonRootMembers(t 
 				return nil
 			},
 		}
-		signalUnverifiedGroupPerPID(601, syscall.SIGTERM, 601, "", "op-r7-group", "lid-r7-group", "inst-r7", 500, true, ops)
+		if err := signalUnverifiedGroupPerPID(601, syscall.SIGTERM, 601, "", "op-r7-group", "lid-r7-group", "inst-r7", 500, true, ops); err != nil {
+			t.Fatalf("signalUnverifiedGroupPerPID error: %v", err)
+		}
 		if len(hits) != 0 {
 			t.Fatalf("expected fallback to reject entry missing LaunchID, got signals %v", hits)
 		}
@@ -343,7 +345,9 @@ func TestR8P1_3_MissingOwnerOperationIDNeverActsAsWildcard(t *testing.T) {
 	}
 
 	hits = nil
-	signalUnverifiedGroupPerPID(601, syscall.SIGTERM, 601, "", tags.OperationID, tags.LaunchID, tags.DaemonInstance, tags.DaemonPID, true, ops)
+	if err := signalUnverifiedGroupPerPID(601, syscall.SIGTERM, 601, "", tags.OperationID, tags.LaunchID, tags.DaemonInstance, tags.DaemonPID, true, ops); err != nil {
+		t.Fatalf("signalUnverifiedGroupPerPID error: %v", err)
+	}
 	if len(hits) != 0 {
 		t.Fatalf("expected per-PID fallback to send 0 signals when owner OperationID is empty, got %v", hits)
 	}
