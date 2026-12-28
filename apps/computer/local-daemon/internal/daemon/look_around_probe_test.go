@@ -150,4 +150,38 @@ func TestHandleLookAroundProbeCommandAuthWakeAndFingerprint(t *testing.T) {
 	if !respManual.Result.Awake || respManual.Result.WorkspaceFingerprint != resp1.Result.WorkspaceFingerprint {
 		t.Fatalf("manual probe expected same fingerprint %q, got %+v", resp1.Result.WorkspaceFingerprint, respManual.Result)
 	}
+
+	// Timed-out context maps cleanly to retryable LOOK_AROUND_PROBE_TIMEOUT.
+	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	timeoutFrame := baseFrame("cmd-timeout", "grant-1", false)
+	timeoutPayload, err := json.Marshal(timeoutFrame)
+	if err != nil {
+		t.Fatalf("marshal timeout frame: %v", err)
+	}
+	beforeTimeout := len(stream.snapshot())
+	if err := d.handleLookAroundProbeCommand(expiredCtx, stream, protocol.Command{
+		Type:            protocol.CommandCapabilityLookAroundProbe,
+		ProtocolVersion: protocol.Version,
+		CommandID:       timeoutFrame.CommandID,
+		RunnerID:        timeoutFrame.RunnerID,
+		TenantID:        timeoutFrame.TenantID,
+		OwnerActorID:    timeoutFrame.OwnerActorID,
+		ConnectionEpoch: timeoutFrame.ConnectionEpoch,
+		Payload:         timeoutPayload,
+	}); err != nil {
+		t.Fatalf("handleLookAroundProbeCommand(timeout): %v", err)
+	}
+	eventsAfterTimeout := stream.snapshot()
+	if len(eventsAfterTimeout) != beforeTimeout+1 {
+		t.Fatalf("expected 1 timeout event, got %d", len(eventsAfterTimeout)-beforeTimeout)
+	}
+	evTimeout := eventsAfterTimeout[len(eventsAfterTimeout)-1]
+	if evTimeout.Type != protocol.EventCapabilityLookAroundProbeFailed {
+		t.Fatalf("timeout event=%s, want failed", evTimeout.Type)
+	}
+	var timeoutFailed wire.CapabilityLookAroundProbeFailed
+	if err := wire.Decode(evTimeout.Payload, &timeoutFailed); err != nil || timeoutFailed.Error.Code != "LOOK_AROUND_PROBE_TIMEOUT" || !timeoutFailed.Error.Retryable {
+		t.Fatalf("expected retryable LOOK_AROUND_PROBE_TIMEOUT, got %+v err=%v", timeoutFailed, err)
+	}
 }

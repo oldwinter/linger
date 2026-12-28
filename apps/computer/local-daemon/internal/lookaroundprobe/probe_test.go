@@ -2,11 +2,16 @@ package lookaroundprobe
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/readonlygit"
 )
 
 func TestParseMacOSSystemState(t *testing.T) {
@@ -225,5 +230,198 @@ func TestNormalizeGitHubSlug(t *testing.T) {
 		if got := normalizeGitHubSlug(raw); got != want {
 			t.Fatalf("normalizeGitHubSlug(%q) = %q, want %q", raw, got, want)
 		}
+	}
+}
+
+func TestRunUnbornRepoVsDirtyAndCommitted(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	root := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	runGit("init", "-q")
+
+	// Genuine unborn repo must succeed deterministically with head="unborn".
+	entry, err := probeGitRepoBounded(context.Background(), nil, sanitizedReadOnlyCommandEnv(), root, ".", defaultProbeDeps())
+	if err != nil {
+		t.Fatalf("probeGitRepoBounded(unborn) error: %v", err)
+	}
+	if entry.Head != "unborn" {
+		t.Fatalf("unborn repo head=%q, want unborn", entry.Head)
+	}
+
+	r1, err := Run(context.Background(), Request{GrantRoot: root})
+	if err != nil {
+		t.Fatalf("Run(unborn 1) error: %v", err)
+	}
+	r2, err := Run(context.Background(), Request{GrantRoot: root})
+	if err != nil {
+		t.Fatalf("Run(unborn 2) error: %v", err)
+	}
+	if r1.RepoCount != 1 || r1.WorkspaceFingerprint == "" || r1.WorkspaceFingerprint != r2.WorkspaceFingerprint {
+		t.Fatalf("unborn repo probe not deterministic: r1=%+v r2=%+v", r1, r2)
+	}
+
+	// Dirtying the unborn repo changes the fingerprint while HEAD stays unborn.
+	if err := os.WriteFile(filepath.Join(root, "draft.txt"), []byte("wip\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rDirtyUnborn, err := Run(context.Background(), Request{GrantRoot: root})
+	if err != nil {
+		t.Fatalf("Run(unborn dirty) error: %v", err)
+	}
+	if rDirtyUnborn.WorkspaceFingerprint == r1.WorkspaceFingerprint {
+		t.Fatal("dirtying unborn repo did not change fingerprint")
+	}
+
+	// First commit transitions HEAD from unborn to a real commit OID.
+	runGit("add", "draft.txt")
+	runGit("commit", "-q", "-m", "initial")
+	rCommitted, err := Run(context.Background(), Request{GrantRoot: root})
+	if err != nil {
+		t.Fatalf("Run(committed) error: %v", err)
+	}
+	if rCommitted.WorkspaceFingerprint == r1.WorkspaceFingerprint || rCommitted.WorkspaceFingerprint == rDirtyUnborn.WorkspaceFingerprint {
+		t.Fatal("committing unborn repo did not produce a distinct fingerprint")
+	}
+}
+
+func TestRunGitTimeoutDoesNotMasqueradeAsUnbornOrCorruptFingerprint(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		failStage string
+		failErr   error
+	}{
+		{name: "prepare_timeout", failStage: "prepare", failErr: context.DeadlineExceeded},
+		{name: "head_timeout", failStage: "rev-parse", failErr: context.DeadlineExceeded},
+		{name: "status_timeout", failStage: "status", failErr: context.DeadlineExceeded},
+		{name: "refs_timeout", failStage: "for-each-ref", failErr: context.DeadlineExceeded},
+		{name: "head_canceled", failStage: "rev-parse", failErr: context.Canceled},
+		{name: "head_generic_error", failStage: "rev-parse", failErr: errors.New("corrupt repository")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			deps := probeDeps{
+				maxGitConcurrency: 2,
+				perGitTimeout:     time.Second,
+				prepareGit: func(_ context.Context, _ time.Duration, _ string, _ []string) (*readonlygit.Prepared, error) {
+					if tc.failStage == "prepare" {
+						return nil, tc.failErr
+					}
+					return &readonlygit.Prepared{}, nil
+				},
+				runGit: func(_ context.Context, _ time.Duration, _ string, _ []string, _ *readonlygit.Prepared, args ...string) ([]byte, error) {
+					if len(args) > 0 && args[0] == tc.failStage {
+						return nil, tc.failErr
+					}
+					switch args[0] {
+					case "rev-parse":
+						return []byte("0123456789abcdef0123456789abcdef01234567\n"), nil
+					case "status":
+						return []byte(""), nil
+					case "for-each-ref":
+						return []byte("refs/heads/main 0123456789abcdef0123456789abcdef01234567\n"), nil
+					default:
+						return nil, fmt.Errorf("unexpected git args: %v", args)
+					}
+				},
+			}
+
+			res, err := runWithDeps(context.Background(), Request{GrantRoot: root}, deps)
+			if !errors.Is(err, tc.failErr) {
+				t.Fatalf("runWithDeps() err=%v, want %v (res=%+v)", err, tc.failErr, res)
+			}
+			if res.WorkspaceFingerprint != "" {
+				t.Fatalf("expected empty WorkspaceFingerprint on %s, got %q", tc.name, res.WorkspaceFingerprint)
+			}
+		})
+	}
+}
+
+func TestRunEnforcesGitProbeConcurrencyCap(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	for i := 0; i < 6; i++ {
+		if err := os.MkdirAll(filepath.Join(root, fmt.Sprintf("repo-%02d", i), ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, limit := range []int{2, platformMaxGitProbeConcurrency()} {
+		t.Run(fmt.Sprintf("cap_%d", limit), func(t *testing.T) {
+			var active atomic.Int32
+			var peak atomic.Int32
+			track := func() func() {
+				cur := active.Add(1)
+				for {
+					prev := peak.Load()
+					if cur <= prev || peak.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				return func() {
+					active.Add(-1)
+				}
+			}
+
+			deps := probeDeps{
+				maxGitConcurrency: limit,
+				perGitTimeout:     time.Second,
+				prepareGit: func(_ context.Context, _ time.Duration, _ string, _ []string) (*readonlygit.Prepared, error) {
+					done := track()
+					defer done()
+					time.Sleep(10 * time.Millisecond)
+					return &readonlygit.Prepared{}, nil
+				},
+				runGit: func(_ context.Context, _ time.Duration, _ string, _ []string, _ *readonlygit.Prepared, args ...string) ([]byte, error) {
+					done := track()
+					defer done()
+					time.Sleep(10 * time.Millisecond)
+					if len(args) > 0 && args[0] == "rev-parse" {
+						return []byte("0123456789abcdef0123456789abcdef01234567\n"), nil
+					}
+					return nil, nil
+				},
+			}
+
+			res, err := runWithDeps(context.Background(), Request{GrantRoot: root}, deps)
+			if err != nil {
+				t.Fatalf("runWithDeps() error: %v", err)
+			}
+			if res.RepoCount != 6 || res.WorkspaceFingerprint == "" {
+				t.Fatalf("unexpected probe result: %+v", res)
+			}
+			if gotPeak := int(peak.Load()); gotPeak > limit {
+				t.Fatalf("concurrent git invocations peaked at %d, exceeding cap %d", gotPeak, limit)
+			} else if gotPeak < 2 {
+				t.Fatalf("expected bounded concurrency to exercise >=2 parallel slots, got peak=%d", gotPeak)
+			}
+		})
 	}
 }

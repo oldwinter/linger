@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -36,10 +37,46 @@ const (
 	maxGHRepos          = 5
 	maxDirDigestEntries = 256
 	perGitCmdTimeout    = 2500 * time.Millisecond
-	perGHCmdTimeout     = 3 * time.Second
-	minRemainingForGH   = 1500 * time.Millisecond
-	maxCmdOutputBytes   = 256 * 1024
+	// Windows Git process creation under antivirus and Job Object overhead
+	// needs a wider per-command budget and lower spawn concurrency to avoid
+	// self-inflicted timeout storms across multi-repo workspaces.
+	windowsPerGitCmdTimeout       = 6 * time.Second
+	defaultMaxGitProbeConcurrency = 6
+	windowsMaxGitProbeConcurrency = 3
+	perGHCmdTimeout               = 3 * time.Second
+	minRemainingForGH             = 1500 * time.Millisecond
+	maxCmdOutputBytes             = 256 * 1024
 )
+
+func platformMaxGitProbeConcurrency() int {
+	if runtime.GOOS == "windows" {
+		return windowsMaxGitProbeConcurrency
+	}
+	return defaultMaxGitProbeConcurrency
+}
+
+func platformPerGitCmdTimeout() time.Duration {
+	if runtime.GOOS == "windows" {
+		return windowsPerGitCmdTimeout
+	}
+	return perGitCmdTimeout
+}
+
+type probeDeps struct {
+	maxGitConcurrency int
+	perGitTimeout     time.Duration
+	prepareGit        func(ctx context.Context, timeout time.Duration, dir string, env []string) (*readonlygit.Prepared, error)
+	runGit            func(ctx context.Context, timeout time.Duration, dir string, env []string, prepared *readonlygit.Prepared, args ...string) ([]byte, error)
+}
+
+func defaultProbeDeps() probeDeps {
+	return probeDeps{
+		maxGitConcurrency: platformMaxGitProbeConcurrency(),
+		perGitTimeout:     platformPerGitCmdTimeout(),
+		prepareGit:        defaultPrepareGit,
+		runGit:            defaultRunPreparedGit,
+	}
+}
 
 var ghSlugPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
 
@@ -88,6 +125,23 @@ type probeDigestPayload struct {
 // Run executes a strictly read-only, shell-free Stage-0 fingerprint and
 // wake-state probe inside req.GrantRoot.
 func Run(ctx context.Context, req Request) (Result, error) {
+	return runWithDeps(ctx, req, defaultProbeDeps())
+}
+
+func runWithDeps(ctx context.Context, req Request, deps probeDeps) (Result, error) {
+	if deps.maxGitConcurrency <= 0 {
+		deps.maxGitConcurrency = platformMaxGitProbeConcurrency()
+	}
+	if deps.perGitTimeout <= 0 {
+		deps.perGitTimeout = platformPerGitCmdTimeout()
+	}
+	if deps.prepareGit == nil {
+		deps.prepareGit = defaultPrepareGit
+	}
+	if deps.runGit == nil {
+		deps.runGit = defaultRunPreparedGit
+	}
+
 	started := time.Now()
 	timeout := clampTimeout(req.Timeout)
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -122,35 +176,56 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	scopeNames := extractScopeRepoNames(req.ScopeRepos)
 	repoDirs := discoverGitRepos(resolvedRoot, scopeNames)
 
-	const maxGitProbeConcurrency = 6
-	repoSlots := make([]repoFingerprintEntry, len(repoDirs))
-	repoIncluded := make([]bool, len(repoDirs))
-	gitSem := make(chan struct{}, maxGitProbeConcurrency)
-	var repoWG sync.WaitGroup
-	for i, repoDir := range repoDirs {
-		if probeCtx.Err() != nil {
-			break
-		}
-		rel, relErr := filepath.Rel(resolvedRoot, repoDir)
-		if relErr != nil {
-			rel = "."
-		}
-		repoWG.Add(1)
-		go func(idx int, dir, relSlash string) {
-			defer repoWG.Done()
-			if probeCtx.Err() != nil {
-				return
+	repoEntries := make([]repoFingerprintEntry, len(repoDirs))
+	if len(repoDirs) > 0 {
+		gitEnv := sanitizedReadOnlyCommandEnv()
+		gitSem := make(chan struct{}, deps.maxGitConcurrency)
+		repoCtx, cancelRepos := context.WithCancel(probeCtx)
+		defer cancelRepos()
+
+		var (
+			repoWG   sync.WaitGroup
+			errMu    sync.Mutex
+			firstErr error
+		)
+		for i, repoDir := range repoDirs {
+			if repoCtx.Err() != nil {
+				break
 			}
-			repoSlots[idx] = probeGitRepoBounded(probeCtx, gitSem, dir, relSlash)
-			repoIncluded[idx] = true
-		}(i, repoDir, filepath.ToSlash(rel))
-	}
-	repoWG.Wait()
-	repoEntries := make([]repoFingerprintEntry, 0, len(repoDirs))
-	for i := range repoDirs {
-		if repoIncluded[i] {
-			repoEntries = append(repoEntries, repoSlots[i])
+			rel, relErr := filepath.Rel(resolvedRoot, repoDir)
+			if relErr != nil {
+				rel = "."
+			}
+			repoWG.Add(1)
+			go func(idx int, dir, relSlash string) {
+				defer repoWG.Done()
+				if repoCtx.Err() != nil {
+					return
+				}
+				entry, probeErr := probeGitRepoBounded(repoCtx, gitSem, gitEnv, dir, relSlash, deps)
+				if probeErr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = probeErr
+						cancelRepos()
+					}
+					errMu.Unlock()
+					return
+				}
+				repoEntries[idx] = entry
+			}(i, repoDir, filepath.ToSlash(rel))
 		}
+		repoWG.Wait()
+		if firstErr != nil {
+			return Result{}, firstErr
+		}
+		if probeCtx.Err() != nil {
+			return Result{}, fmt.Errorf("look around probe incomplete: %w", probeCtx.Err())
+		}
+	}
+
+	if probeCtx.Err() != nil {
+		return Result{}, probeCtx.Err()
 	}
 
 	payload := probeDigestPayload{
@@ -291,7 +366,32 @@ func acquireProbeSlot(ctx context.Context, sem chan struct{}) bool {
 	}
 }
 
-func probeGitRepoBounded(ctx context.Context, sem chan struct{}, repoDir, relPath string) repoFingerprintEntry {
+func isUnbornHeadError(err error) bool {
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == 1
+}
+
+func probeGitRepoBounded(
+	ctx context.Context,
+	sem chan struct{},
+	env []string,
+	repoDir, relPath string,
+	deps probeDeps,
+) (repoFingerprintEntry, error) {
+	if !acquireProbeSlot(ctx, sem) {
+		return repoFingerprintEntry{}, ctx.Err()
+	}
+	prepared, prepErr := deps.prepareGit(ctx, deps.perGitTimeout, repoDir, env)
+	if sem != nil {
+		<-sem
+	}
+	if prepErr != nil {
+		return repoFingerprintEntry{}, fmt.Errorf("prepare git probe for %s: %w", relPath, prepErr)
+	}
+
 	var (
 		headOut   []byte
 		headErr   error
@@ -313,7 +413,7 @@ func probeGitRepoBounded(ctx context.Context, sem chan struct{}, repoDir, relPat
 				<-sem
 			}
 		}()
-		headOut, headErr = runReadOnlyCommand(ctx, perGitCmdTimeout, repoDir, "git", "rev-parse", "HEAD")
+		headOut, headErr = deps.runGit(ctx, deps.perGitTimeout, repoDir, env, prepared, "rev-parse", "--verify", "--quiet", "HEAD")
 	}()
 	go func() {
 		defer wg.Done()
@@ -326,7 +426,7 @@ func probeGitRepoBounded(ctx context.Context, sem chan struct{}, repoDir, relPat
 				<-sem
 			}
 		}()
-		statusOut, statusErr = runReadOnlyCommand(ctx, perGitCmdTimeout, repoDir, "git", "status", "--porcelain")
+		statusOut, statusErr = deps.runGit(ctx, deps.perGitTimeout, repoDir, env, prepared, "status", "--porcelain")
 	}()
 	go func() {
 		defer wg.Done()
@@ -339,11 +439,12 @@ func probeGitRepoBounded(ctx context.Context, sem chan struct{}, repoDir, relPat
 				<-sem
 			}
 		}()
-		refsOut, refsErr = runReadOnlyCommand(
+		refsOut, refsErr = deps.runGit(
 			ctx,
-			perGitCmdTimeout,
+			deps.perGitTimeout,
 			repoDir,
-			"git",
+			env,
+			prepared,
 			"for-each-ref",
 			"--sort=refname",
 			"--format=%(refname) %(objectname)",
@@ -353,25 +454,31 @@ func probeGitRepoBounded(ctx context.Context, sem chan struct{}, repoDir, relPat
 	}()
 	wg.Wait()
 
-	head := strings.TrimSpace(string(headOut))
-	if headErr != nil || head == "" {
-		head = "unborn"
-	}
-	statusHash := sha256HexBytes(statusOut)
 	if statusErr != nil {
-		statusHash = "err"
+		return repoFingerprintEntry{}, fmt.Errorf("probe git status for %s: %w", relPath, statusErr)
 	}
-	refsHash := sha256HexBytes(refsOut)
 	if refsErr != nil {
-		refsHash = "err"
+		return repoFingerprintEntry{}, fmt.Errorf("probe git refs for %s: %w", relPath, refsErr)
+	}
+	var head string
+	if headErr != nil {
+		if !isUnbornHeadError(headErr) {
+			return repoFingerprintEntry{}, fmt.Errorf("probe git HEAD for %s: %w", relPath, headErr)
+		}
+		head = "unborn"
+	} else {
+		head = strings.TrimSpace(string(headOut))
+		if head == "" {
+			head = "unborn"
+		}
 	}
 
 	return repoFingerprintEntry{
 		RelPath:      relPath,
 		Head:         head,
-		StatusSHA256: statusHash,
-		RefsSHA256:   refsHash,
-	}
+		StatusSHA256: sha256HexBytes(statusOut),
+		RefsSHA256:   sha256HexBytes(refsOut),
+	}, nil
 }
 
 func hashWorkspaceDirEntries(resolvedRoot string) string {
@@ -551,6 +658,36 @@ func sanitizedReadOnlyCommandEnv() []string {
 	)
 }
 
+func defaultPrepareGit(ctx context.Context, timeout time.Duration, dir string, env []string) (*readonlygit.Prepared, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	prepared, err := readonlygit.Prepare(cmdCtx, dir, env, nil)
+	if err != nil {
+		if cmdCtx.Err() != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			return nil, fmt.Errorf("%w: %w", cmdCtx.Err(), err)
+		}
+		return nil, err
+	}
+	return prepared, nil
+}
+
+func defaultRunPreparedGit(
+	ctx context.Context,
+	timeout time.Duration,
+	dir string,
+	env []string,
+	prepared *readonlygit.Prepared,
+	args ...string,
+) ([]byte, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmdArgs, err := prepared.Args(args)
+	if err != nil {
+		return nil, err
+	}
+	return execReadOnlyCommand(cmdCtx, dir, env, "git", cmdArgs)
+}
+
 func runReadOnlyCommand(ctx context.Context, timeout time.Duration, dir, bin string, args ...string) ([]byte, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -561,10 +698,16 @@ func runReadOnlyCommand(ctx context.Context, timeout time.Duration, dir, bin str
 		var err error
 		cmdArgs, err = readonlygit.Args(cmdCtx, dir, env, args)
 		if err != nil {
+			if cmdCtx.Err() != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+				return nil, fmt.Errorf("%w: %w", cmdCtx.Err(), err)
+			}
 			return nil, err
 		}
 	}
+	return execReadOnlyCommand(cmdCtx, dir, env, bin, cmdArgs)
+}
 
+func execReadOnlyCommand(cmdCtx context.Context, dir string, env []string, bin string, cmdArgs []string) ([]byte, error) {
 	// #nosec G204 -- Fixed allowlisted binaries ("git", "gh") with validated arguments, no shell.
 	cmd := exec.CommandContext(cmdCtx, bin, cmdArgs...)
 	if dir != "" {
@@ -576,6 +719,9 @@ func runReadOnlyCommand(ctx context.Context, timeout time.Duration, dir, bin str
 	cmd.Stdout = &stdout
 	cmd.Stderr = nil
 	if err := process.Run(cmdCtx, cmd, 500*time.Millisecond); err != nil {
+		if cmdCtx.Err() != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			return nil, fmt.Errorf("%w: %w", cmdCtx.Err(), err)
+		}
 		return nil, err
 	}
 	return stdout.buf.Bytes(), nil

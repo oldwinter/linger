@@ -160,7 +160,14 @@ func ensureShadowRepo(shadowDir, mainObjectsDir string) error {
 		if err := os.MkdirAll(shadowDir, 0700); err != nil {
 			return err
 		}
-		cmd := exec.Command("git", "init", "--bare", shadowDir)
+		cmd := exec.Command(
+			"git",
+			"-c", "core.autocrlf=false",
+			"-c", "core.eol=lf",
+			"-c", "core.safecrlf=false",
+			"-c", "core.symlinks=false",
+			"init", "--bare", shadowDir,
+		)
 		process.Prepare(cmd)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("init shadow repo: %w: %s", err, strings.TrimSpace(string(out)))
@@ -182,10 +189,11 @@ func (s *ShadowCheckpointStore) shadowGitEnv(shadowDir, repoRoot string) []strin
 	base := os.Environ()
 	filtered := make([]string, 0, len(base)+8)
 	for _, kv := range base {
-		if strings.HasPrefix(kv, "GIT_DIR=") ||
-			strings.HasPrefix(kv, "GIT_WORK_TREE=") ||
-			strings.HasPrefix(kv, "GIT_INDEX_FILE=") ||
-			strings.HasPrefix(kv, "GIT_ALTERNATE_OBJECT_DIRECTORIES=") {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(key, "GIT_DIR") ||
+			strings.EqualFold(key, "GIT_WORK_TREE") ||
+			strings.EqualFold(key, "GIT_INDEX_FILE") ||
+			strings.EqualFold(key, "GIT_ALTERNATE_OBJECT_DIRECTORIES") {
 			continue
 		}
 		filtered = append(filtered, kv)
@@ -202,7 +210,17 @@ func (s *ShadowCheckpointStore) shadowGitEnv(shadowDir, repoRoot string) []strin
 }
 
 func (s *ShadowCheckpointStore) runShadowGit(ctx context.Context, shadowDir, repoRoot string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	// Disable line-ending conversion and symlink materialization so capture and
+	// rewind preserve exact raw file bytes regardless of host Git config.
+	gitArgs := make([]string, 0, len(args)+8)
+	gitArgs = append(gitArgs,
+		"-c", "core.autocrlf=false",
+		"-c", "core.eol=lf",
+		"-c", "core.safecrlf=false",
+		"-c", "core.symlinks=false",
+	)
+	gitArgs = append(gitArgs, args...)
+	cmd := exec.CommandContext(ctx, "git", gitArgs...)
 	process.Prepare(cmd)
 	cmd.Dir = repoRoot
 	cmd.Env = s.shadowGitEnv(shadowDir, repoRoot)
@@ -639,7 +657,7 @@ func findPoint(points []CheckpointPoint, address, messageOrID string) (Checkpoin
 
 func readTrackedFilesReadOnly(ctx context.Context, repoRoot string) map[string]struct{} {
 	out := make(map[string]struct{})
-	cmd := exec.CommandContext(ctx, "git", "ls-files", "-z")
+	cmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "ls-files", "-z")
 	process.Prepare(cmd)
 	cmd.Dir = repoRoot
 	raw, err := cmd.Output()

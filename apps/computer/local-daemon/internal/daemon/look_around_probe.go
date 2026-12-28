@@ -121,6 +121,14 @@ func (d *Daemon) handleLookAroundProbeCommand(ctx context.Context, stream gatewa
 		if errors.Is(probeErr, context.Canceled) {
 			return sendFailed("LOOK_AROUND_PROBE_CANCELED", "Look Around probe was canceled.", true)
 		}
+		if errors.Is(probeErr, context.DeadlineExceeded) {
+			slog.Warn("look_around_probe.execution_timed_out",
+				"command_id", request.CommandID,
+				"workspace_grant_id", request.WorkspaceGrantID,
+				"error", probeErr,
+			)
+			return sendFailed("LOOK_AROUND_PROBE_TIMEOUT", "Look Around probe timed out on this Computer.", true)
+		}
 		slog.Warn("look_around_probe.execution_failed",
 			"command_id", request.CommandID,
 			"workspace_grant_id", request.WorkspaceGrantID,
