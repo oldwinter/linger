@@ -111,16 +111,51 @@ func TestExternalGatewayM1BQueryWhitelistAndCaseInsensitiveKind(t *testing.T) {
 		}
 	}
 
-	// 4. Sec-Fetch-Mode rejected 403.
-	req, _ := http.NewRequest(http.MethodGet, lease.OpenAIBaseURL()+"/models", nil)
-	req.Header.Set("Sec-Fetch-Mode", "cors")
-	r, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("Sec-Fetch-Mode request: %v", err)
+	// 4. Non-cors Sec-Fetch-Mode (browser no-cors/navigate/websocket) and
+	// Sec-Fetch-Mode: cors paired with any browser fetch metadata are rejected 403,
+	// while a lone Node.js undici "Sec-Fetch-Mode: cors" header is allowed and
+	// stripped before reaching upstream.
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"no-cors", map[string]string{"Sec-Fetch-Mode": "no-cors"}},
+		{"navigate", map[string]string{"Sec-Fetch-Mode": "navigate"}},
+		{"same-origin", map[string]string{"Sec-Fetch-Mode": "same-origin"}},
+		{"websocket", map[string]string{"Sec-Fetch-Mode": "websocket"}},
+		{"cors-with-site", map[string]string{"Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "cross-site"}},
+		{"cors-with-dest", map[string]string{"Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"}},
+		{"cors-with-origin", map[string]string{"Sec-Fetch-Mode": "cors", "Origin": "https://evil.example"}},
+		{"cors-with-referer", map[string]string{"Sec-Fetch-Mode": "cors", "Referer": "https://evil.example/page"}},
+	} {
+		req, _ := http.NewRequest(http.MethodGet, lease.OpenAIBaseURL()+"/models", nil)
+		for k, v := range tc.headers {
+			req.Header.Set(k, v)
+		}
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s request: %v", tc.name, err)
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusForbidden || !strings.Contains(string(body), ExternalGatewayErrEndpointForbidden) {
+			t.Fatalf("%s status=%d body=%s, want 403 EXTGW_ENDPOINT_FORBIDDEN", tc.name, r.StatusCode, body)
+		}
 	}
-	_ = r.Body.Close()
-	if r.StatusCode != http.StatusForbidden {
-		t.Fatalf("Sec-Fetch-Mode status=%d, want 403", r.StatusCode)
+
+	undiciReq, _ := http.NewRequest(http.MethodGet, lease.OpenAIBaseURL()+"/models", nil)
+	undiciReq.Header.Set("Sec-Fetch-Mode", "cors")
+	undiciReq.Header.Set("Accept-Language", "*")
+	undiciResp, err := http.DefaultClient.Do(undiciReq)
+	if err != nil {
+		t.Fatalf("lone Sec-Fetch-Mode: cors request: %v", err)
+	}
+	_ = undiciResp.Body.Close()
+	if undiciResp.StatusCode != http.StatusOK {
+		t.Fatalf("lone Sec-Fetch-Mode: cors status=%d, want 200", undiciResp.StatusCode)
+	}
+	if got := lastHeaders.Get("Sec-Fetch-Mode"); got != "" {
+		t.Fatalf("Sec-Fetch-Mode header leaked upstream: %q", got)
 	}
 }
 
