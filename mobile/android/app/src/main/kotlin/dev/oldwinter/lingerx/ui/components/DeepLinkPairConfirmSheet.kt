@@ -44,6 +44,7 @@ fun DeepLinkPairConfirmSheet(
     val modeLabel = when (pending.mode) {
         PairConfirmationMode.LAN -> stringResource(R.string.pair_confirm_mode_lan)
         PairConfirmationMode.TAILSCALE -> stringResource(R.string.pair_confirm_mode_tailscale)
+        PairConfirmationMode.VPN -> stringResource(R.string.pair_confirm_mode_vpn)
         PairConfirmationMode.RELAY -> stringResource(R.string.pair_confirm_mode_relay)
         PairConfirmationMode.DIRECT -> stringResource(R.string.pair_confirm_mode_direct)
     }
@@ -137,11 +138,19 @@ fun DeepLinkPairConfirmSheet(
                     monospace = true,
                 )
 
-                if (!pending.secondaryEndpoint.isNullOrBlank()) {
-                    PairDetailLine(
+                val secondaryRoutes = pending.secondaryNonVpnEndpoints()
+                if (secondaryRoutes.isNotEmpty()) {
+                    PairEndpointListLine(
                         label = stringResource(R.string.pair_confirm_fallback_label),
-                        value = pending.secondaryEndpoint,
-                        monospace = true,
+                        endpoints = secondaryRoutes,
+                    )
+                }
+
+                val additionalVpnRoutes = pending.visibleAdditionalVpnEndpoints()
+                if (additionalVpnRoutes.isNotEmpty()) {
+                    PairEndpointListLine(
+                        label = stringResource(R.string.pair_confirm_vpn_routes_label),
+                        endpoints = additionalVpnRoutes,
                     )
                 }
 
@@ -213,6 +222,35 @@ fun DeepLinkPairConfirmSheet(
                     modifier = Modifier.weight(1f),
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun PairEndpointListLine(
+    label: String,
+    endpoints: List<String>,
+) {
+    val colors = TownTheme.colors
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = label,
+            style = TownTheme.typography.badge,
+            color = colors.inkMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        for (endpoint in endpoints) {
+            Text(
+                text = endpoint,
+                style = TownTheme.typography.code,
+                color = colors.ink,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

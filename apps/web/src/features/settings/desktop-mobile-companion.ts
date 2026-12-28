@@ -93,6 +93,122 @@ export interface DesktopMobileCompanionBridge {
   openWindow(): Promise<void>;
 }
 
+const DEFAULT_COMPANION_PORT = 48210;
+
+const PAIRING_OUTCOME_KINDS = new Set<DesktopMobileCompanionPairingOutcomeKind>(
+  ["paired", "expired", "locked", "session_unavailable", "closed"],
+);
+
+const normalizedBridgeCache = new WeakMap<
+  DesktopMobileCompanionBridge,
+  DesktopMobileCompanionBridge
+>();
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function asString(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function asTrimmedString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function asOptionalTrimmedString(value: unknown): string | undefined {
+  const trimmed = asTrimmedString(value);
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function asValidPort(value: unknown): number | undefined {
+  return typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 1 &&
+    value <= 65535
+    ? value
+    : undefined;
+}
+
+function normalizeStringList(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (entry): entry is string => typeof entry === "string" && entry.length > 0,
+  );
+}
+
+function normalizeCompanionDevice(
+  raw: unknown,
+): DesktopMobileCompanionDeviceState | null {
+  if (!isRecord(raw)) return null;
+  const deviceId = asTrimmedString(raw.deviceId) || asTrimmedString(raw.id);
+  if (!deviceId) return null;
+  const deviceName =
+    asTrimmedString(raw.deviceName) || asTrimmedString(raw.name) || deviceId;
+  const platform = asTrimmedString(raw.platform);
+  const appVersion = asOptionalTrimmedString(raw.appVersion);
+  const createdAt = asTrimmedString(raw.createdAt);
+  const lastSeenAt = asTrimmedString(raw.lastSeenAt);
+  const sessionMode =
+    raw.sessionMode === "dedicated" ? "dedicated" : "delegated";
+  const activeSse = raw.activeSse === true;
+  const activeConnections =
+    typeof raw.activeConnections === "number" &&
+    Number.isFinite(raw.activeConnections) &&
+    raw.activeConnections >= 0
+      ? Math.trunc(raw.activeConnections)
+      : 0;
+
+  return {
+    deviceId,
+    deviceName,
+    platform,
+    ...(appVersion ? { appVersion } : {}),
+    createdAt,
+    lastSeenAt,
+    sessionMode,
+    activeSse,
+    activeConnections,
+  };
+}
+
+function normalizeCompanionPairing(
+  raw: unknown,
+): DesktopMobileCompanionPairingState | undefined {
+  if (!isRecord(raw)) return undefined;
+  return {
+    pairId: asString(raw.pairId),
+    pin: typeof raw.pin === "string" ? raw.pin : "",
+    pairingUri: asString(raw.pairingUri),
+    qrSvg: asString(raw.qrSvg),
+    expiresAt:
+      typeof raw.expiresAt === "number" && Number.isFinite(raw.expiresAt)
+        ? raw.expiresAt
+        : 0,
+  };
+}
+
+function normalizeCompanionPairingOutcome(
+  raw: unknown,
+): DesktopMobileCompanionPairingOutcome | undefined {
+  if (!isRecord(raw) || typeof raw.kind !== "string") return undefined;
+  if (
+    !PAIRING_OUTCOME_KINDS.has(
+      raw.kind as DesktopMobileCompanionPairingOutcomeKind,
+    )
+  ) {
+    return undefined;
+  }
+  const deviceId = asOptionalTrimmedString(raw.deviceId);
+  const deviceName = asOptionalTrimmedString(raw.deviceName);
+  return {
+    kind: raw.kind as DesktopMobileCompanionPairingOutcomeKind,
+    at: typeof raw.at === "number" && Number.isFinite(raw.at) ? raw.at : 0,
+    ...(deviceId ? { deviceId } : {}),
+    ...(deviceName ? { deviceName } : {}),
+  };
+}
+
 /** Returns the Electron desktop Mobile Companion bridge when running in LingerX Desktop. */
 export function desktopMobileCompanion():
   | DesktopMobileCompanionBridge
@@ -111,34 +227,35 @@ export function desktopMobileCompanion():
   ) {
     return undefined;
   }
-  return candidate;
-}
+  const cached = normalizedBridgeCache.get(candidate);
+  if (cached) return cached;
 
-function normalizeStringList(value: unknown): readonly string[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter(
-    (entry): entry is string => typeof entry === "string" && entry.length > 0,
-  );
+  const wrapped: DesktopMobileCompanionBridge = {
+    getState: async () =>
+      normalizeDesktopMobileCompanionState(await candidate.getState()),
+    onState: (callback) =>
+      candidate.onState((rawNext) => {
+        callback(normalizeDesktopMobileCompanionState(rawNext));
+      }),
+    run: async (command) =>
+      normalizeDesktopMobileCompanionState(await candidate.run(command)),
+    openWindow: () =>
+      typeof candidate.openWindow === "function"
+        ? candidate.openWindow()
+        : Promise.resolve(),
+  };
+  normalizedBridgeCache.set(candidate, wrapped);
+  return wrapped;
 }
 
 /** Normalizes companion address buckets when IPC payloads contain null or partial shapes. */
-export function normalizeCompanionAddresses(
-  addresses: DesktopMobileCompanionState["addresses"] | null | undefined,
-): {
+export function normalizeCompanionAddresses(addresses: unknown): {
   readonly lan: readonly string[];
   readonly tailscale: readonly string[];
   readonly vpn: readonly string[];
   readonly dns: readonly string[];
 } {
-  const raw = addresses as
-    | {
-        readonly lan?: unknown;
-        readonly tailscale?: unknown;
-        readonly vpn?: unknown;
-        readonly dns?: unknown;
-      }
-    | null
-    | undefined;
+  const raw = isRecord(addresses) ? addresses : undefined;
   return {
     lan: normalizeStringList(raw?.lan),
     tailscale: normalizeStringList(raw?.tailscale),
@@ -147,27 +264,45 @@ export function normalizeCompanionAddresses(
   };
 }
 
-/** Normalizes paired device lists when IPC payloads return null or non-array values. */
+/** Normalizes paired device lists when IPC payloads return null, partial, or non-array values. */
 export function normalizeCompanionDevices(
-  devices: DesktopMobileCompanionState["devices"] | null | undefined,
+  devices: unknown,
 ): readonly DesktopMobileCompanionDeviceState[] {
   if (!Array.isArray(devices)) return [];
-  return devices.filter((device): device is DesktopMobileCompanionDeviceState =>
-    Boolean(device && typeof device === "object"),
-  );
+  const seen = new Set<string>();
+  const normalized: DesktopMobileCompanionDeviceState[] = [];
+  for (const entry of devices) {
+    const device = normalizeCompanionDevice(entry);
+    if (!device || seen.has(device.deviceId)) continue;
+    seen.add(device.deviceId);
+    normalized.push(device);
+  }
+  return normalized;
 }
 
 /** Normalizes a Desktop Mobile Companion IPC state snapshot to safe runtime defaults. */
-export function normalizeCompanionState(
-  state: DesktopMobileCompanionState,
+export function normalizeDesktopMobileCompanionState(
+  raw: unknown,
 ): DesktopMobileCompanionState {
-  const rawConfig = state.config as
-    | Partial<DesktopMobileCompanionConfigState>
-    | null
-    | undefined;
-  const normalizedAddresses = normalizeCompanionAddresses(state.addresses);
+  const source = isRecord(raw) ? raw : {};
+  const rawConfig = isRecord(source.config) ? source.config : {};
+  const normalizedAddresses = normalizeCompanionAddresses(source.addresses);
+  const error = asOptionalTrimmedString(source.error);
+  const listenPort = asValidPort(source.listenPort);
+  const customHost = asOptionalTrimmedString(rawConfig.customHost);
+  const pairing = normalizeCompanionPairing(source.pairing);
+  const lastPairingOutcome = normalizeCompanionPairingOutcome(
+    source.lastPairingOutcome,
+  );
+
   return {
-    ...state,
+    running: source.running === true,
+    ...(error ? { error } : {}),
+    hostId: asString(source.hostId),
+    hostName: asString(source.hostName),
+    desktopVersion: asString(source.desktopVersion),
+    tlsFingerprint: asString(source.tlsFingerprint),
+    shortFingerprint: asString(source.shortFingerprint),
     addresses: {
       lan: normalizedAddresses.lan,
       tailscale: normalizedAddresses.tailscale,
@@ -178,18 +313,35 @@ export function normalizeCompanionState(
         ? { dns: normalizedAddresses.dns }
         : {}),
     },
-    reachableUrls: Array.isArray(state.reachableUrls)
-      ? normalizeStringList(state.reachableUrls)
-      : undefined,
+    ...(Array.isArray(source.reachableUrls)
+      ? { reachableUrls: normalizeStringList(source.reachableUrls) }
+      : {}),
+    ...(listenPort !== undefined ? { listenPort } : {}),
+    mdnsActive: source.mdnsActive === true,
     config: {
-      enabled: rawConfig?.enabled ?? false,
-      port: rawConfig?.port ?? 48210,
-      advertiseMdns: rawConfig?.advertiseMdns ?? true,
-      tls: rawConfig?.tls ?? true,
-      ...(rawConfig?.customHost ? { customHost: rawConfig.customHost } : {}),
+      enabled: rawConfig.enabled === true,
+      port: asValidPort(rawConfig.port) ?? DEFAULT_COMPANION_PORT,
+      advertiseMdns:
+        typeof rawConfig.advertiseMdns === "boolean"
+          ? rawConfig.advertiseMdns
+          : true,
+      tls: typeof rawConfig.tls === "boolean" ? rawConfig.tls : true,
+      ...(customHost ? { customHost } : {}),
     },
-    devices: normalizeCompanionDevices(state.devices),
+    ...(pairing ? { pairing } : {}),
+    ...(typeof source.pairingInProgress === "boolean"
+      ? { pairingInProgress: source.pairingInProgress }
+      : {}),
+    ...(lastPairingOutcome ? { lastPairingOutcome } : {}),
+    devices: normalizeCompanionDevices(source.devices),
   };
+}
+
+/** Alias retained for existing callers of the Desktop Mobile Companion state normalizer. */
+export function normalizeCompanionState(
+  state: unknown,
+): DesktopMobileCompanionState {
+  return normalizeDesktopMobileCompanionState(state);
 }
 
 /** Builds deduplicated https/http URLs from customHost, LAN, and Tailscale addresses. */

@@ -8,7 +8,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,15 +97,19 @@ func parseSPKIPins(pins []string) ([][]byte, error) {
 }
 
 // NormalizeRelayEndpointKey normalizes a Relay endpoint URL to a canonical map
-// key (lowercase scheme and host, no trailing slash, http(s) mapped to ws(s))
-// so SPKI pins match regardless of formatting differences.
+// key (lowercase scheme with http(s) mapped to ws(s), canonical IPv6 or FQDN
+// without trailing root dot, default ports omitted, no path/trailing slash) so
+// SPKI pins and static public keys match regardless of formatting differences.
 func NormalizeRelayEndpointKey(raw string) string {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
 		return ""
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Host == "" {
+	if err != nil {
+		return ""
+	}
+	if parsed.Host == "" {
 		return strings.ToLower(trimmed)
 	}
 	scheme := strings.ToLower(parsed.Scheme)
@@ -112,7 +119,59 @@ func NormalizeRelayEndpointKey(raw string) string {
 	case "http":
 		scheme = "ws"
 	}
-	return scheme + "://" + strings.ToLower(parsed.Host)
+	if scheme == "" {
+		return ""
+	}
+
+	rawHost := parsed.Hostname()
+	if rawHost == "" {
+		return ""
+	}
+	var host string
+	if addr, ipErr := netip.ParseAddr(rawHost); ipErr == nil {
+		host = strings.ToLower(addr.String())
+		if strings.Contains(host, "%") {
+			host = strings.ReplaceAll(host, "%", "%25")
+		}
+	} else {
+		host = strings.ToLower(rawHost)
+		if strings.HasSuffix(host, ".") && !strings.HasSuffix(host, "..") {
+			candidate := strings.TrimSuffix(host, ".")
+			if candidate == "" {
+				return ""
+			}
+			if _, ipErr := netip.ParseAddr(candidate); ipErr != nil {
+				host = candidate
+			}
+		}
+	}
+
+	port := parsed.Port()
+	if port != "" {
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return ""
+			}
+		}
+		p, portErr := strconv.Atoi(port)
+		if portErr != nil || p < 1 || p > 65535 {
+			return ""
+		}
+		port = strconv.Itoa(p)
+		if (scheme == "wss" && port == "443") || (scheme == "ws" && port == "80") {
+			port = ""
+		}
+	}
+
+	var hostPort string
+	if port != "" {
+		hostPort = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		hostPort = "[" + host + "]"
+	} else {
+		hostPort = host
+	}
+	return scheme + "://" + hostPort
 }
 
 // VerifySPKIPinsConnection returns a tls.Config.VerifyConnection callback that

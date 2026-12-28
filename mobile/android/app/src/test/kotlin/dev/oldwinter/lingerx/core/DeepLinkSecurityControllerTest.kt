@@ -1001,4 +1001,129 @@ class DeepLinkSecurityControllerTest {
         assertEquals(listOf("lingerx://approvals"), h.routedLinks)
         assertTrue(h.confirmedPairs.isEmpty())
     }
+
+    private fun encodeRelayPairPayload(json: String): String {
+        val encoded = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(json.toByteArray(StandardCharsets.UTF_8))
+        return "lingerx://pair?d=$encoded"
+    }
+
+    @Test
+    fun `vpn-only and hybrid relay pair uris surface every vpn endpoint without hiding routes`() {
+        val vpn1 = "ws://10.66.0.5:48220"
+        val vpn2 = "wss://vpn-hidden.example.net:48220"
+        val lan1 = "ws://192.168.1.55:48220"
+        val relay1 = "wss://relay.linger.example/ws"
+
+        // 1. Single VPN-only URI is accepted with VPN mode and works through confirmation flow.
+        val singleVpnUri = encodeRelayPairPayload(
+            """{"v":1,"name":"VPN Studio","host_key":"$sampleHostKey","invite":"inv_vpn_1","vpn":["$vpn1/"]}""",
+        )
+        assertTrue(PairUriPreviewParser.isAcceptableDeepLink(singleVpnUri))
+        val singleVpn = PairUriPreviewParser.parse(singleVpnUri)
+        assertNotNull(singleVpn)
+        assertTrue(singleVpn!!.isRelayUri)
+        assertEquals(PairConfirmationMode.VPN, singleVpn.mode)
+        assertEquals(vpn1, singleVpn.targetAddress)
+        assertNull(singleVpn.secondaryEndpoint)
+        assertEquals(listOf(vpn1), singleVpn.vpnEndpoints)
+        assertEquals(emptyList<String>(), singleVpn.secondaryNonVpnEndpoints())
+        assertEquals(emptyList<String>(), singleVpn.visibleAdditionalVpnEndpoints())
+        assertEquals(listOf(vpn1), singleVpn.allDisplayedEndpoints())
+
+        val h = Harness(LingerUiState(nativeCoreActive = true, core = connected))
+        h.controller.handleDeepLink(singleVpnUri)
+        assertEquals(singleVpn, h.state.pendingPairConfirmation)
+        h.controller.confirmPendingPair()
+        assertEquals(listOf(singleVpnUri to true), h.confirmedPairs)
+
+        // 2. Multi-VPN-only URI surfaces primary and all additional VPN endpoints (deduped).
+        val multiVpnUri = encodeRelayPairPayload(
+            """{"v":1,"name":"VPN Dual","host_key":"$sampleHostKey","invite":"inv_vpn_2","vpn":["$vpn1/","$vpn2","$vpn1"]}""",
+        )
+        val multiVpn = PairUriPreviewParser.parse(multiVpnUri)
+        assertNotNull(multiVpn)
+        assertEquals(PairConfirmationMode.VPN, multiVpn!!.mode)
+        assertEquals(vpn1, multiVpn.targetAddress)
+        assertEquals(vpn2, multiVpn.secondaryEndpoint)
+        assertEquals(listOf(vpn1, vpn2), multiVpn.vpnEndpoints)
+        assertEquals(listOf(vpn2), multiVpn.visibleAdditionalVpnEndpoints())
+        assertEquals(listOf(vpn1, vpn2), multiVpn.allDisplayedEndpoints())
+
+        // 3. VPN-only with Tailscale CGNAT or Tailscale IPv6 ULA classifies as TAILSCALE.
+        for (tsEndpoint in listOf("ws://100.88.9.9:39081", "ws://[fd7a:115c:a1e0::1]:39081")) {
+            val tsVpnUri = encodeRelayPairPayload(
+                """{"v":1,"name":"TS VPN","host_key":"$sampleHostKey","invite":"inv_ts","vpn":["$tsEndpoint"]}""",
+            )
+            val parsed = PairUriPreviewParser.parse(tsVpnUri)
+            assertNotNull(parsed)
+            assertEquals(PairConfirmationMode.TAILSCALE, parsed!!.mode)
+            assertEquals(tsEndpoint, parsed.targetAddress)
+            assertEquals(listOf(tsEndpoint), parsed.vpnEndpoints)
+        }
+
+        // 4. Hybrid lan + 2 vpn endpoints: LAN primary + BOTH VPN routes explicitly surfaced.
+        val lanPlusVpnUri = encodeRelayPairPayload(
+            """{"v":1,"name":"Hybrid LAN+VPN","host_key":"$sampleHostKey","invite":"inv_hyb_1","lan":["$lan1"],"vpn":["$vpn1","$vpn2"]}""",
+        )
+        val lanPlusVpn = PairUriPreviewParser.parse(lanPlusVpnUri)
+        assertNotNull(lanPlusVpn)
+        assertEquals(PairConfirmationMode.LAN, lanPlusVpn!!.mode)
+        assertEquals(lan1, lanPlusVpn.targetAddress)
+        assertEquals(vpn1, lanPlusVpn.secondaryEndpoint)
+        assertEquals(emptyList<String>(), lanPlusVpn.secondaryNonVpnEndpoints())
+        assertEquals(listOf(vpn1, vpn2), lanPlusVpn.visibleAdditionalVpnEndpoints())
+        assertEquals(listOf(lan1, vpn1, vpn2), lanPlusVpn.allDisplayedEndpoints())
+
+        // 5. Hybrid vpn + relay: Relay primary + BOTH VPN routes explicitly surfaced.
+        val vpnPlusRelayUri = encodeRelayPairPayload(
+            """{"v":1,"name":"Hybrid VPN+Relay","host_key":"$sampleHostKey","invite":"inv_hyb_2","relay":"$relay1","vpn":["$vpn1","$vpn2"]}""",
+        )
+        val vpnPlusRelay = PairUriPreviewParser.parse(vpnPlusRelayUri)
+        assertNotNull(vpnPlusRelay)
+        assertEquals(PairConfirmationMode.RELAY, vpnPlusRelay!!.mode)
+        assertEquals(relay1, vpnPlusRelay.targetAddress)
+        assertEquals(emptyList<String>(), vpnPlusRelay.secondaryNonVpnEndpoints())
+        assertEquals(listOf(vpn1, vpn2), vpnPlusRelay.visibleAdditionalVpnEndpoints())
+        assertEquals(listOf(relay1, vpn1, vpn2), vpnPlusRelay.allDisplayedEndpoints())
+
+        // 6. Full hybrid lan + vpn + relay: Relay primary, LAN secondary, and BOTH VPN routes surfaced.
+        val fullHybridUri = encodeRelayPairPayload(
+            """{"v":1,"name":"Full Hybrid","host_key":"$sampleHostKey","invite":"inv_hyb_3","relays":[{"id":"r1","url":"$relay1"}],"lan":["$lan1"],"vpn":["$vpn1","$vpn2"]}""",
+        )
+        val fullHybrid = PairUriPreviewParser.parse(fullHybridUri)
+        assertNotNull(fullHybrid)
+        assertEquals(PairConfirmationMode.RELAY, fullHybrid!!.mode)
+        assertEquals(relay1, fullHybrid.targetAddress)
+        assertEquals(lan1, fullHybrid.secondaryEndpoint)
+        assertEquals(listOf(lan1), fullHybrid.secondaryNonVpnEndpoints())
+        assertEquals(listOf(vpn1, vpn2), fullHybrid.visibleAdditionalVpnEndpoints())
+        assertEquals(listOf(relay1, lan1, vpn1, vpn2), fullHybrid.allDisplayedEndpoints())
+    }
+
+    @Test
+    fun `malformed vpn endpoints fail closed even when lan or relay endpoints are valid`() {
+        val validLan = "ws://192.168.1.55:48220"
+        val badPayloads = listOf(
+            """{"v":1,"name":"Bad JS","host_key":"$sampleHostKey","invite":"inv","lan":["$validLan"],"vpn":["javascript:alert(1)"]}""",
+            """{"v":1,"name":"Bad File","host_key":"$sampleHostKey","invite":"inv","lan":["$validLan"],"vpn":["file:///etc/passwd"]}""",
+            """{"v":1,"name":"Bad FTP","host_key":"$sampleHostKey","invite":"inv","vpn":["ftp://10.66.0.5:48220"]}""",
+            """{"v":1,"name":"Bad Creds","host_key":"$sampleHostKey","invite":"inv","vpn":["ws://user:pass@10.66.0.5:48220"]}""",
+            """{"v":1,"name":"Bad Port Zero","host_key":"$sampleHostKey","invite":"inv","vpn":["ws://10.66.0.5:0"]}""",
+            """{"v":1,"name":"Bad Port High","host_key":"$sampleHostKey","invite":"inv","vpn":["ws://10.66.0.5:70000"]}""",
+            """{"v":1,"name":"Bad Empty Port","host_key":"$sampleHostKey","invite":"inv","vpn":["ws://10.66.0.5:"]}""",
+            """{"v":1,"name":"Bad Alpha Port","host_key":"$sampleHostKey","invite":"inv","vpn":["ws://10.66.0.5:abc"]}""",
+            """{"v":1,"name":"Bad Ctrl","host_key":"$sampleHostKey","invite":"inv","vpn":["ws://10.66.0.5:48220\u0007"]}""",
+            """{"v":1,"name":"Bad Bidi","host_key":"$sampleHostKey","invite":"inv","vpn":["ws://10.66.0.5:48220/\u202Eevil"]}""",
+            """{"v":1,"name":"Non-Array VPN","host_key":"$sampleHostKey","invite":"inv","vpn":"ws://10.66.0.5:48220"}""",
+            """{"v":1,"name":"Numeric VPN Item","host_key":"$sampleHostKey","invite":"inv","vpn":[12345]}""",
+            """{"v":1,"name":"Blank VPN Only","host_key":"$sampleHostKey","invite":"inv","vpn":["","   "]}""",
+        )
+
+        for (payload in badPayloads) {
+            val uri = encodeRelayPairPayload(payload)
+            assertNull("Expected malformed VPN payload to fail closed: $payload", PairUriPreviewParser.parse(uri))
+            assertFalse("Expected isAcceptableDeepLink to reject malformed VPN payload: $payload", PairUriPreviewParser.isAcceptableDeepLink(uri))
+        }
+    }
 }

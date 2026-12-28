@@ -8,6 +8,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -28,6 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 enum class PairConfirmationMode {
     LAN,
     TAILSCALE,
+    VPN,
     RELAY,
     DIRECT,
 }
@@ -51,9 +53,44 @@ data class PendingPairConfirmation(
     val identityKind: PairIdentityKind,
     val identitySummary: String,
     val secondaryEndpoint: String? = null,
+    val additionalEndpoints: List<String> = emptyList(),
+    val vpnEndpoints: List<String> = emptyList(),
     val secondaryIdentitySummary: String? = null,
     val tlsEnabled: Boolean = true,
-)
+) {
+    /**
+     * Secondary non-VPN routes shown alongside [targetAddress], deduplicated against
+     * [targetAddress] and [vpnEndpoints] so every route is shown once.
+     */
+    fun secondaryNonVpnEndpoints(): List<String> {
+        val vpnSet = vpnEndpoints.toSet()
+        val candidates = buildList {
+            addAll(additionalEndpoints)
+            if (!secondaryEndpoint.isNullOrBlank()) add(secondaryEndpoint)
+        }
+        return candidates
+            .filter { it.isNotBlank() && it != targetAddress && it !in vpnSet }
+            .distinct()
+    }
+
+    /**
+     * VPN endpoints not already displayed as [targetAddress], surfaced explicitly in the
+     * confirmation UI so hybrid or multi-VPN payloads never hide dialable endpoints.
+     */
+    fun visibleAdditionalVpnEndpoints(): List<String> =
+        vpnEndpoints
+            .filter { it.isNotBlank() && it != targetAddress }
+            .distinct()
+
+    /**
+     * Complete deduplicated set of endpoints surfaced in the confirmation UI.
+     */
+    fun allDisplayedEndpoints(): List<String> = buildList {
+        if (targetAddress.isNotBlank()) add(targetAddress)
+        addAll(secondaryNonVpnEndpoints())
+        addAll(visibleAdditionalVpnEndpoints())
+    }.distinct()
+}
 
 /**
  * Pure-Kotlin strict parser for external `lingerx://pair` and `linger://pair` URIs,
@@ -267,16 +304,35 @@ object PairUriPreviewParser {
             if (singleRelay !in relayUrls) relayUrls += singleRelay
         }
 
+        val rawLan = obj["lan"]
+        if (rawLan != null && rawLan !is JsonNull && rawLan !is JsonArray) return null
         val lanUrls = mutableListOf<String>()
-        (obj["lan"] as? JsonArray)?.forEach { item ->
-            val url = (item as? JsonPrimitive)?.contentOrNull?.trim()?.trimEnd('/')
-            if (!url.isNullOrEmpty()) {
+        (rawLan as? JsonArray)?.forEach { item ->
+            if (item is JsonNull) return@forEach
+            val prim = item as? JsonPrimitive ?: return null
+            if (!prim.isString) return null
+            val url = prim.content.trim().trimEnd('/')
+            if (url.isNotEmpty()) {
                 if (!isValidEndpointUrl(url)) return null
                 if (url !in lanUrls) lanUrls += url
             }
         }
 
-        if (relayUrls.isEmpty() && lanUrls.isEmpty()) return null
+        val rawVpn = obj["vpn"]
+        if (rawVpn != null && rawVpn !is JsonNull && rawVpn !is JsonArray) return null
+        val vpnUrls = mutableListOf<String>()
+        (rawVpn as? JsonArray)?.forEach { item ->
+            if (item is JsonNull) return@forEach
+            val prim = item as? JsonPrimitive ?: return null
+            if (!prim.isString) return null
+            val url = prim.content.trim().trimEnd('/')
+            if (url.isNotEmpty()) {
+                if (!isValidEndpointUrl(url)) return null
+                if (url !in vpnUrls) vpnUrls += url
+            }
+        }
+
+        if (relayUrls.isEmpty() && lanUrls.isEmpty() && vpnUrls.isEmpty()) return null
 
         val rawName = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         if (containsUnsafeChars(rawName)) return null
@@ -285,17 +341,33 @@ object PairUriPreviewParser {
 
         val mode: PairConfirmationMode
         val targetAddress: String
-        val secondaryEndpoint: String?
-        if (relayUrls.isNotEmpty()) {
-            mode = PairConfirmationMode.RELAY
-            targetAddress = relayUrls.first()
-            secondaryEndpoint = lanUrls.firstOrNull()
-        } else {
-            targetAddress = lanUrls.first()
-            val lanHost = extractUrlHost(targetAddress)
-            mode = if (isTailscaleHost(lanHost)) PairConfirmationMode.TAILSCALE else PairConfirmationMode.LAN
-            secondaryEndpoint = lanUrls.drop(1).firstOrNull()
+        val additionalEndpoints: List<String>
+        when {
+            relayUrls.isNotEmpty() -> {
+                mode = PairConfirmationMode.RELAY
+                targetAddress = relayUrls.first()
+                additionalEndpoints = (lanUrls + vpnUrls + relayUrls.drop(1))
+                    .filter { it != targetAddress }
+                    .distinct()
+            }
+            lanUrls.isNotEmpty() -> {
+                targetAddress = lanUrls.first()
+                val lanHost = extractUrlHost(targetAddress)
+                mode = if (isTailscaleHost(lanHost)) PairConfirmationMode.TAILSCALE else PairConfirmationMode.LAN
+                additionalEndpoints = (lanUrls.drop(1) + vpnUrls)
+                    .filter { it != targetAddress }
+                    .distinct()
+            }
+            else -> {
+                targetAddress = vpnUrls.first()
+                val vpnHost = extractUrlHost(targetAddress)
+                mode = if (isTailscaleHost(vpnHost)) PairConfirmationMode.TAILSCALE else PairConfirmationMode.VPN
+                additionalEndpoints = vpnUrls.drop(1)
+                    .filter { it != targetAddress }
+                    .distinct()
+            }
         }
+        val secondaryEndpoint = additionalEndpoints.firstOrNull()
 
         return PendingPairConfirmation(
             rawUri = rawUri,
@@ -306,6 +378,8 @@ object PairUriPreviewParser {
             identityKind = PairIdentityKind.RELAY_HOST_KEY,
             identitySummary = keyShortCode,
             secondaryEndpoint = secondaryEndpoint,
+            additionalEndpoints = additionalEndpoints,
+            vpnEndpoints = vpnUrls,
             tlsEnabled = true,
         )
     }
@@ -363,11 +437,11 @@ object PairUriPreviewParser {
         val name = params["name"]?.trim().orEmpty().ifBlank { host }.take(128)
         val scheme = if (tlsEnabled) "https" else "http"
         val targetAddress = "$scheme://${formatHostPort(host, port)}"
-        val secondaryEndpoint = when {
-            tsHost.isNotEmpty() -> "$scheme://${formatHostPort(tsHost, port)}"
-            relayUrl.isNotEmpty() -> relayUrl
-            else -> null
-        }
+        val additionalEndpoints = buildList {
+            if (tsHost.isNotEmpty()) add("$scheme://${formatHostPort(tsHost, port)}")
+            if (relayUrl.isNotEmpty()) add(relayUrl)
+        }.filter { it != targetAddress }.distinct()
+        val secondaryEndpoint = additionalEndpoints.firstOrNull()
         val mode = when {
             isTailscaleHost(host) -> PairConfirmationMode.TAILSCALE
             isPrivateOrLanHost(host) -> PairConfirmationMode.LAN
@@ -389,6 +463,7 @@ object PairUriPreviewParser {
             identityKind = identityKind,
             identitySummary = identitySummary,
             secondaryEndpoint = secondaryEndpoint,
+            additionalEndpoints = additionalEndpoints,
             secondaryIdentitySummary = secondaryIdentity,
             tlsEnabled = tlsEnabled,
         )
@@ -504,6 +579,25 @@ object PairUriPreviewParser {
         val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
         if (scheme !in setOf("ws", "wss", "http", "https")) return false
         if (uri.userInfo != null) return false
+        val rawAuthority = uri.rawAuthority.orEmpty()
+        if (rawAuthority.isEmpty() || rawAuthority.contains('@')) return false
+        val afterHost = if (rawAuthority.startsWith('[')) {
+            val closeBracket = rawAuthority.indexOf(']')
+            if (closeBracket < 0) return false
+            rawAuthority.substring(closeBracket + 1)
+        } else {
+            val colonIdx = rawAuthority.indexOf(':')
+            if (colonIdx < 0) "" else rawAuthority.substring(colonIdx)
+        }
+        if (afterHost.isNotEmpty()) {
+            if (!afterHost.startsWith(':')) return false
+            val portPart = afterHost.substring(1)
+            if (portPart.isEmpty() || !portPart.all { it in '0'..'9' }) return false
+            val parsedPort = portPart.toIntOrNull() ?: return false
+            if (parsedPort !in 1..65535 || uri.port != parsedPort) return false
+        } else if (uri.port != -1) {
+            return false
+        }
         val host = uri.host?.trim().orEmpty()
         return host.isNotEmpty() && isValidHost(host)
     }
@@ -519,7 +613,7 @@ object PairUriPreviewParser {
 
     private fun isTailscaleHost(rawHost: String): Boolean {
         val host = rawHost.trim().trim('[', ']').lowercase(Locale.ROOT)
-        if (host.endsWith(".ts.net")) return true
+        if (host.endsWith(".ts.net") || host.startsWith("fd7a:115c:a1e0:")) return true
         val octets = parseIpv4(host) ?: return false
         return octets[0] == 100 && octets[1] in 64..127
     }

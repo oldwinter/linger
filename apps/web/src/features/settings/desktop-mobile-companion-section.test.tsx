@@ -11,9 +11,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import { defineGlobalProperty } from "@/test/global-properties";
 
-import type {
-  DesktopMobileCompanionBridge,
-  DesktopMobileCompanionState,
+import {
+  desktopMobileCompanion,
+  normalizeDesktopMobileCompanionState,
+  type DesktopMobileCompanionBridge,
+  type DesktopMobileCompanionState,
 } from "./desktop-mobile-companion";
 import { DesktopMobileCompanionSection } from "./desktop-mobile-companion-section";
 
@@ -520,5 +522,184 @@ describe("DesktopMobileCompanionSection lifecycle", () => {
     const fallback = screen.getByTestId("companion-qr-fallback");
     expect(fallback).toBeVisible();
     expect(fallback).toHaveTextContent("QR code unavailable");
+  });
+
+  it("renders paired devices and supports revoke when platform is null or omitted, devices contain null entries, and pin is non-string", async () => {
+    let pushState: ((next: DesktopMobileCompanionState) => void) | undefined;
+    const malformedInitial = {
+      ...makeCompanionState({
+        pairing: {
+          pairId: "pair-bad-pin",
+          pin: null as unknown as string,
+          pairingUri: "lingerx://pair?p=1",
+          qrSvg: 42 as unknown as string,
+          expiresAt: Date.now() + 60_000,
+        },
+      }),
+      devices: [
+        null,
+        "invalid-entry",
+        { deviceName: "Missing ID" },
+        {
+          deviceId: "dev-null-platform",
+          deviceName: "Pixel Null Platform",
+          platform: null,
+          appVersion: "1.4.0",
+          createdAt: null,
+          lastSeenAt: null,
+          sessionMode: "dedicated",
+          activeSse: false,
+          activeConnections: "bad",
+        },
+        {
+          id: "dev-missing-platform",
+          name: "Legacy Phone",
+          activeSse: true,
+        },
+      ],
+    } as unknown as DesktopMobileCompanionState;
+
+    const afterRevoke = makeCompanionState({
+      devices: [
+        {
+          deviceId: "dev-missing-platform",
+          deviceName: "Legacy Phone",
+          platform: "",
+          createdAt: "",
+          lastSeenAt: "",
+          sessionMode: "delegated",
+          activeSse: true,
+          activeConnections: 0,
+        },
+      ],
+    });
+    const run = vi.fn(async () => afterRevoke);
+    const bridge: DesktopMobileCompanionBridge = {
+      getState: vi.fn(async () => malformedInitial),
+      onState: vi.fn((cb) => {
+        pushState = cb;
+        return () => {
+          if (pushState === cb) pushState = undefined;
+        };
+      }),
+      run,
+      openWindow: vi.fn(async () => undefined),
+    };
+
+    render(<DesktopMobileCompanionSection bridge={bridge} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("Pixel Null Platform")).toBeVisible();
+    expect(screen.getByText("Unknown · v1.4.0")).toBeVisible();
+    expect(screen.getByText("Last seen unavailable")).toBeVisible();
+    expect(screen.getByText("Legacy Phone")).toBeVisible();
+    expect(screen.getByText("Unknown")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Copy PIN" })).toBeNull();
+
+    // Revoking a device with null platform must succeed cleanly.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Revoke Pixel Null Platform" }),
+    );
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "Confirm revoke Pixel Null Platform",
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(run).toHaveBeenCalledWith({
+      op: "device.revoke",
+      deviceId: "dev-null-platform",
+    });
+    expect(screen.queryByText("Pixel Null Platform")).toBeNull();
+    expect(screen.getByText("Legacy Phone")).toBeVisible();
+
+    // Pushing a null root state or numeric pin via onState must never crash.
+    await act(async () => {
+      pushState?.(null as unknown as DesktopMobileCompanionState);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("No mobile devices paired yet.")).toBeVisible();
+
+    await act(async () => {
+      pushState?.({
+        ...makeCompanionState(),
+        pairing: {
+          pairId: "pair-num-pin",
+          pin: 123456,
+          pairingUri: "lingerx://pair?p=2",
+          qrSvg: "",
+          expiresAt: Date.now() + 60_000,
+        },
+      } as unknown as DesktopMobileCompanionState);
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("companion-qr-fallback")).toBeVisible();
+  });
+
+  it("normalizes getState, onState, and run payloads at the desktopMobileCompanion bridge boundary with stable identity", async () => {
+    let rawPush: ((next: DesktopMobileCompanionState) => void) | undefined;
+    const rawPayload = {
+      running: true,
+      hostName: "Desk Mac",
+      pairing: {
+        pairId: "p1",
+        pin: 987654,
+        pairingUri: null,
+        qrSvg: undefined,
+        expiresAt: Number.NaN,
+      },
+      devices: [
+        null,
+        {
+          deviceId: "dev-1",
+          deviceName: "Phone 1",
+          platform: null,
+          activeSse: true,
+        },
+      ],
+    } as unknown as DesktopMobileCompanionState;
+
+    defineGlobalProperty(window, "lingerDesktop", {
+      value: {
+        mobileCompanion: {
+          getState: vi.fn(async () => rawPayload),
+          onState: vi.fn((cb: (next: DesktopMobileCompanionState) => void) => {
+            rawPush = cb;
+            return () => undefined;
+          }),
+          run: vi.fn(
+            async () => null as unknown as DesktopMobileCompanionState,
+          ),
+          openWindow: vi.fn(async () => undefined),
+        },
+      },
+    });
+
+    const first = desktopMobileCompanion();
+    const second = desktopMobileCompanion();
+    expect(first).toBeDefined();
+    expect(first).toBe(second);
+
+    const initial = await first!.getState();
+    expect(initial.pairing?.pin).toBe("");
+    expect(initial.pairing?.expiresAt).toBe(0);
+    expect(initial.devices).toHaveLength(1);
+    expect(initial.devices[0]?.platform).toBe("");
+
+    const pushed: DesktopMobileCompanionState[] = [];
+    first!.onState((next) => pushed.push(next));
+    rawPush?.(rawPayload);
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]?.devices[0]?.platform).toBe("");
+
+    const afterRun = await first!.run({ op: "pairing.close" });
+    expect(afterRun.devices).toEqual([]);
+    expect(afterRun.config.port).toBe(48210);
+    expect(normalizeDesktopMobileCompanionState(undefined).devices).toEqual([]);
   });
 });

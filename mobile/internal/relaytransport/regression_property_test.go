@@ -62,12 +62,14 @@ func TestProperty_TLSSPKIPinVerificationAndNormalization_d696855a7(t *testing.T)
 			t.Fatalf("ParseSPKIPin unexpectedly accepted %q", badPin)
 		}
 
-		// NormalizeRelayEndpointKey idempotence, scheme mapping, lowercasing, path/slash stripping.
+		// NormalizeRelayEndpointKey idempotence, scheme mapping, lowercasing,
+		// default-port & trailing root-dot normalization, and path/slash stripping.
 		scheme := rapid.SampledFrom([]string{"http", "HTTP", "https", "HTTPS", "ws", "WS", "wss", "WSS"}).Draw(t, "scheme")
 		host := rapid.StringMatching(`[A-Za-z][A-Za-z0-9-]{0,12}\.[A-Za-z]{2,6}`).Draw(t, "host")
-		port := rapid.SampledFrom([]string{"", ":8443", ":443"}).Draw(t, "port")
+		trailingDot := rapid.SampledFrom([]string{"", "."}).Draw(t, "trailingDot")
+		port := rapid.SampledFrom([]string{"", ":", ":8443", ":443", ":0443", ":80", ":080"}).Draw(t, "port")
 		path := rapid.SampledFrom([]string{"", "/", "/v1/connect/abc", "/foo///"}).Draw(t, "path")
-		rawURL := " " + scheme + "://" + host + port + path + " "
+		rawURL := " " + scheme + "://" + host + trailingDot + port + path + " "
 		norm1 := NormalizeRelayEndpointKey(rawURL)
 		norm2 := NormalizeRelayEndpointKey(norm1)
 		if norm1 != norm2 {
@@ -79,7 +81,20 @@ func TestProperty_TLSSPKIPinVerificationAndNormalization_d696855a7(t *testing.T)
 		} else if wantScheme == "http" {
 			wantScheme = "ws"
 		}
-		wantKey := wantScheme + "://" + strings.ToLower(host+port)
+		wantPort := ""
+		switch port {
+		case ":8443":
+			wantPort = ":8443"
+		case ":443", ":0443":
+			if wantScheme != "wss" {
+				wantPort = ":443"
+			}
+		case ":80", ":080":
+			if wantScheme != "ws" {
+				wantPort = ":80"
+			}
+		}
+		wantKey := wantScheme + "://" + strings.ToLower(host) + wantPort
 		if norm1 != wantKey {
 			t.Fatalf("NormalizeRelayEndpointKey(%q) = %q, want %q", rawURL, norm1, wantKey)
 		}

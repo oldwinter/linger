@@ -114,4 +114,75 @@ func TestRelayPairingURIVPNBackwardCompatibilityAndValidation(t *testing.T) {
 			t.Fatalf("expected omitted vpn key when empty, got %s", string(decoded))
 		}
 	})
+
+	t.Run("hybrid lan+vpn, vpn+relay, and lan+vpn+relay payloads preserve all vpn endpoints", func(t *testing.T) {
+		vpnEndpoints := []string{"ws://10.66.0.5:48220", "wss://vpn-hidden.example.net:48220"}
+		combos := []struct {
+			name    string
+			payload RelayPairingPayload
+			wantLAN []string
+			wantRel []string
+		}{
+			{
+				name: "lan+vpn",
+				payload: RelayPairingPayload{
+					Version: 1,
+					Name:    "Hybrid LAN+VPN",
+					HostKey: hostKey,
+					Invite:  "inv_hyb_1",
+					LAN:     []string{"ws://192.168.1.55:48220"},
+					VPN:     vpnEndpoints,
+				},
+				wantLAN: []string{"ws://192.168.1.55:48220"},
+			},
+			{
+				name: "vpn+relay",
+				payload: RelayPairingPayload{
+					Version: 1,
+					Name:    "Hybrid VPN+Relay",
+					HostKey: hostKey,
+					Invite:  "inv_hyb_2",
+					Relay:   "wss://relay.linger.example/ws",
+					VPN:     vpnEndpoints,
+				},
+				wantRel: []string{"wss://relay.linger.example/ws"},
+			},
+			{
+				name: "lan+vpn+relay",
+				payload: RelayPairingPayload{
+					Version: 1,
+					Name:    "Full Hybrid",
+					HostKey: hostKey,
+					Invite:  "inv_hyb_3",
+					Relay:   "wss://relay.linger.example/ws",
+					LAN:     []string{"ws://192.168.1.55:48220"},
+					VPN:     vpnEndpoints,
+				},
+				wantLAN: []string{"ws://192.168.1.55:48220"},
+				wantRel: []string{"wss://relay.linger.example/ws"},
+			},
+		}
+
+		for _, tc := range combos {
+			t.Run(tc.name, func(t *testing.T) {
+				uri, err := FormatRelayPairingURI(tc.payload)
+				if err != nil {
+					t.Fatalf("FormatRelayPairingURI(%s): %v", tc.name, err)
+				}
+				parsed, err := ParseRelayPairingURI(uri)
+				if err != nil {
+					t.Fatalf("ParseRelayPairingURI(%s): %v", tc.name, err)
+				}
+				if !slices.Equal(parsed.VPNEndpoints(), vpnEndpoints) {
+					t.Fatalf("VPNEndpoints = %v, want %v", parsed.VPNEndpoints(), vpnEndpoints)
+				}
+				if len(tc.wantLAN) > 0 && !slices.Equal(parsed.LANEndpoints(), tc.wantLAN) {
+					t.Fatalf("LANEndpoints = %v, want %v", parsed.LANEndpoints(), tc.wantLAN)
+				}
+				if len(tc.wantRel) > 0 && !slices.Equal(parsed.RelayURLs(), tc.wantRel) {
+					t.Fatalf("RelayURLs = %v, want %v", parsed.RelayURLs(), tc.wantRel)
+				}
+			})
+		}
+	})
 }
