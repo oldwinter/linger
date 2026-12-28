@@ -877,6 +877,56 @@ class BuildDmgUlmoCleanupTest(unittest.TestCase):
         # Even though os.remove(rw_dmg) raised PermissionError, mountpoint was still rmdir'd.
         self.assertFalse(os.path.exists(seen_mp[0]))
 
+    def test_lstat_permission_error_during_attach_failure_preserves_attach_error(self):
+        stage = self._make_stage()
+        workdir = os.path.join(self.root, "work")
+        os.makedirs(workdir, exist_ok=True)
+        output = os.path.join(self.root, "out", "LingerX.dmg")
+        expected_rw = os.path.join(os.path.realpath(workdir), "rw-layout.dmg")
+        seen_mp = []
+        attach_err = subprocess.CalledProcessError(1, ("hdiutil", "attach"))
+        real_lstat = os.lstat
+        lstat_calls = [0]
+
+        def fake_lstat(path, *args, **kwargs):
+            if seen_mp and path == seen_mp[0]:
+                lstat_calls[0] += 1
+                raise PermissionError(13, "Permission denied", path)
+            return real_lstat(path, *args, **kwargs)
+
+        def fake_run(*cmd, **kwargs):
+            if cmd[:2] == ("hdiutil", "create"):
+                with open(expected_rw, "wb") as out:
+                    out.write(b"rw")
+                return _completed(cmd)
+            if cmd[:2] == ("hdiutil", "attach"):
+                seen_mp.append(cmd[cmd.index("-mountpoint") + 1])
+                raise attach_err
+            return _completed(cmd)
+
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(self.mac, "hdiutil_available", return_value=True),
+            mock.patch.object(self.mac, "_dsstore_python", return_value="/fake/python3"),
+            mock.patch.object(self.mac, "run", side_effect=fake_run),
+            mock.patch.object(self.mac, "_detach_dmg_mount"),
+            mock.patch.object(self.mac.os, "lstat", side_effect=fake_lstat),
+            mock.patch.object(self.mac.os, "rmdir") as rmdir_mock,
+            mock.patch.object(self.mac.shutil, "rmtree") as rmtree_mock,
+            mock.patch.object(sys, "stderr", stderr_buf),
+        ):
+            with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                self.mac.build_dmg_ulmo(stage, workdir, output, "LingerX 1.0.0")
+
+        self.addCleanup(shutil.rmtree, seen_mp[0], True)
+        self.assertIs(ctx.exception, attach_err)
+        self.assertEqual(lstat_calls[0], 1)
+        rmdir_mock.assert_not_called()
+        rmtree_mock.assert_not_called()
+        self.assertTrue(os.path.isdir(seen_mp[0]))
+        self.assertFalse(os.path.exists(expected_rw))
+        self.assertIn("Permission denied", stderr_buf.getvalue())
+
     def test_rw_dmg_permission_error_without_active_exception_still_removes_mountpoint_and_raises(self):
         stage = self._make_stage()
         workdir = os.path.join(self.root, "work")

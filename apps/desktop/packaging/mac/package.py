@@ -1658,39 +1658,36 @@ def _remove_empty_mountpoint(mountpoint, expected_stat):
     """Non-recursively removes mountpoint only if it is still the same unmounted directory."""
     try:
         current_stat = os.lstat(mountpoint)
-    except FileNotFoundError:
-        return True
-    if stat.S_ISLNK(current_stat.st_mode) or not stat.S_ISDIR(current_stat.st_mode):
-        print(
-            f"warning: refusing to remove mountpoint {mountpoint}: path is no longer a directory",
-            file=sys.stderr,
-            flush=True,
-        )
-        return False
-    if os.path.ismount(mountpoint):
-        print(
-            f"warning: refusing to remove mountpoint {mountpoint}: a volume is mounted there",
-            file=sys.stderr,
-            flush=True,
-        )
-        return False
-    if (
-        current_stat.st_dev != expected_stat.st_dev
-        or current_stat.st_ino != expected_stat.st_ino
-    ):
-        print(
-            f"warning: refusing to remove mountpoint {mountpoint}: directory identity changed",
-            file=sys.stderr,
-            flush=True,
-        )
-        return False
-    try:
+        if stat.S_ISLNK(current_stat.st_mode) or not stat.S_ISDIR(current_stat.st_mode):
+            print(
+                f"warning: refusing to remove mountpoint {mountpoint}: path is no longer a directory",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+        if os.path.ismount(mountpoint):
+            print(
+                f"warning: refusing to remove mountpoint {mountpoint}: a volume is mounted there",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+        if (
+            current_stat.st_dev != expected_stat.st_dev
+            or current_stat.st_ino != expected_stat.st_ino
+        ):
+            print(
+                f"warning: refusing to remove mountpoint {mountpoint}: directory identity changed",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
         os.rmdir(mountpoint)
     except FileNotFoundError:
         return True
     except OSError as error:
         print(
-            f"warning: failed to remove empty mountpoint {mountpoint}: {error}",
+            f"warning: failed to inspect or remove mountpoint {mountpoint}: {error}",
             file=sys.stderr,
             flush=True,
         )
