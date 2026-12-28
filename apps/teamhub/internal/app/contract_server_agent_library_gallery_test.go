@@ -1255,6 +1255,22 @@ func TestAgentLibraryGallerySanitizationControlBidiSecretsAndNonNullArrays(t *te
 		t.Fatalf("confirmation card boundary rationale mismatch: got %q want %q", got, wantBoundaryRationale)
 	}
 
+	// Confirmation card rationale redacts ALL wrapped value forms (backtick, braces, quotes, parens,
+	// brackets, angles, and unclosed wrappers) while preserving compound keys.
+	clearWrappedBody, _ := json.Marshal(map[string]any{
+		"origin":    "all",
+		"room_id":   svc.records["doc_ver_gen_1"].item.RoomID,
+		"rationale": "token=`fixture` sig={fixture} sig=\"fixture\" sig='fixture' sig=(fixture) sig=[fixture] sig=<fixture> token=`fixture sig={fixture show-token=false",
+	})
+	clearWrappedRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, clearWrappedBody, nil)
+	if clearWrappedRec.Code != http.StatusOK || cards.count() != 4 {
+		t.Fatalf("clear wrapped rationale card creation failed: status=%d cards=%d body=%s", clearWrappedRec.Code, cards.count(), clearWrappedRec.Body.String())
+	}
+	wantWrappedRationale := "[REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] show-token=false"
+	if got := cards.cardAt(3).command.CliActionConfirmation.View.AgentRationale; got != wantWrappedRationale {
+		t.Fatalf("confirmation card wrapped rationale mismatch: got %q want %q", got, wantWrappedRationale)
+	}
+
 	// Empty gallery serializes [] for items and rooms (never JSON null).
 	emptySvc := newFakeAgentLibraryGalleryService()
 	_, emptyRouter, _, _ := newAgentLibraryGalleryTestHarness(t, emptySvc, authz)

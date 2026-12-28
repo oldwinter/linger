@@ -306,6 +306,50 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 			in:   "`X-Goog-Signature=googfixture`",
 			want: "`[REDACTED]`",
 		},
+		{
+			in:   "token=`fixture`",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig={fixture}",
+			want: "[REDACTED]",
+		},
+		{
+			in:   `sig="fixture"`,
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig='fixture'",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig=(fixture)",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig=[fixture]",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig=<fixture>",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "token=`fixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "sig={fixture",
+			want: "[REDACTED]",
+		},
+		{
+			in:   "token=`fixture` and code=`safe`",
+			want: "[REDACTED] and code=`safe`",
+		},
+		{
+			in:   "sig={fixture},token=(secret)",
+			want: "[REDACTED],[REDACTED]",
+		},
 	} {
 		if got := SanitizeAgentRationale(tc.in); got != tc.want {
 			t.Fatalf("SanitizeAgentRationale(%q) = %q, want %q", tc.in, got, tc.want)

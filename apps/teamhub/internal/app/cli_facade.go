@@ -266,11 +266,122 @@ func (a *App) authorizeUserArtifactOwnerAction(
 var (
 	agentSensitiveSecretPatterns = agentruntimestate.SensitiveSecretPatterns()
 	agentURLSignedParamPattern   = regexp.MustCompile(`(?i)[?#&;](?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)=`)
-	agentSignedParamPattern      = regexp.MustCompile("(?i)(^|[^A-Za-z0-9_-])(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)[\\s\\p{Z}]*=[\\s\\p{Z}]*(?:[^\\s\\p{Z}&;'\"`()\\[\\]{}<>,]+|\"[^\"\\s\\p{Z}]+\"|'[^'\\s\\p{Z}]+')")
+	agentSignedParamKeyEqPattern = regexp.MustCompile(`(?i)(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)[ \t\p{Zs}]*=[ \t\p{Zs}]*`)
 )
 
 func isASCIIAlphaNum(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func isSignedParamKeyChar(b byte) bool {
+	return isASCIIAlphaNum(b) || b == '_' || b == '-'
+}
+
+func signedParamWrapperClose(open byte) (byte, bool) {
+	switch open {
+	case '"':
+		return '"', true
+	case '\'':
+		return '\'', true
+	case '`':
+		return '`', true
+	case '{':
+		return '}', true
+	case '[':
+		return ']', true
+	case '<':
+		return '>', true
+	case '(':
+		return ')', true
+	default:
+		return 0, false
+	}
+}
+
+func scanSignedParamValue(value string, valStart int) int {
+	if valStart >= len(value) {
+		return valStart
+	}
+	if closeDelim, wrapped := signedParamWrapperClose(value[valStart]); wrapped {
+		openDelim := value[valStart]
+		nestedPair := openDelim != closeDelim
+		depth := 1
+		for j := valStart + 1; j < len(value); j++ {
+			b := value[j]
+			if b == '\r' || b == '\n' {
+				break
+			}
+			if nestedPair && b == openDelim {
+				depth++
+				continue
+			}
+			if b == closeDelim {
+				depth--
+				if depth == 0 {
+					return j + 1
+				}
+			}
+		}
+		// Unclosed wrapper fallback: scan until whitespace/Unicode space or &, ;, ,
+		j := valStart + 1
+		for j < len(value) {
+			r, size := utf8.DecodeRuneInString(value[j:])
+			if unicode.IsSpace(r) || r < 0x20 || r == 0x7f || r == '&' || r == ';' || r == ',' {
+				break
+			}
+			j += size
+		}
+		if j > valStart+1 {
+			return j
+		}
+		return valStart
+	}
+
+	// Unquoted value: stop at whitespace/Unicode spaces or wrapping/delimiter punctuation.
+	j := valStart
+	for j < len(value) {
+		r, size := utf8.DecodeRuneInString(value[j:])
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			break
+		}
+		switch r {
+		case '&', ';', ',', '\'', '"', '`', '(', ')', '[', ']', '{', '}', '<', '>':
+			return j
+		}
+		j += size
+	}
+	return j
+}
+
+func redactSignedParams(value string) string {
+	var out strings.Builder
+	out.Grow(len(value))
+	pos := 0
+	for pos < len(value) {
+		loc := agentSignedParamKeyEqPattern.FindStringIndex(value[pos:])
+		if loc == nil {
+			out.WriteString(value[pos:])
+			break
+		}
+		keyStart := pos + loc[0]
+		valStart := pos + loc[1]
+		if keyStart > 0 && isSignedParamKeyChar(value[keyStart-1]) {
+			// Compound identifier such as show-token=false or my_sig=1; leave intact.
+			out.WriteString(value[pos:valStart])
+			pos = valStart
+			continue
+		}
+		valEnd := scanSignedParamValue(value, valStart)
+		if valEnd <= valStart {
+			out.WriteString(value[pos:valStart])
+			pos = valStart
+			continue
+		}
+		out.WriteString(value[pos:keyStart])
+		out.WriteString("[REDACTED]")
+		pos = valEnd
+	}
+	return out.String()
 }
 
 func httpSchemeLenAt(value string, pos int) int {
@@ -340,7 +451,7 @@ func redactSignedDownloadURLs(value string) string {
 		}
 		i = end
 	}
-	return agentSignedParamPattern.ReplaceAllString(out.String(), "${1}[REDACTED]")
+	return redactSignedParams(out.String())
 }
 
 // SanitizeAgentSensitiveText strips NUL/invalid UTF-8 bytes, signed download
