@@ -71,24 +71,84 @@ func (p *jsScriptParser) evalUnary(pos, depth int) (any, int, bool) {
 	return p.evalPostfix(pos, depth)
 }
 
+func (p *jsScriptParser) isUnaryStart(pos int) bool {
+	if pos >= len(p.tokens) {
+		return false
+	}
+	tok := p.tokens[pos]
+	if tok.kind == jsTokPunct {
+		switch tok.text {
+		case "!", "~", "+", "-":
+			return true
+		}
+	}
+	if tok.kind == jsTokIdent {
+		switch tok.text {
+		case "typeof", "void", "delete", "await", "new":
+			return true
+		}
+	}
+	return false
+}
+
+func (p *jsScriptParser) evalExponentiation(pos, depth int) (any, int, bool) {
+	if pos >= len(p.tokens) || depth > maxRunScriptValDepth {
+		if depth > maxRunScriptValDepth {
+			p.sawDynamicRisk = true
+		}
+		return jsBoundRef{kind: jsRefUnresolved}, pos, false
+	}
+	// Per ECMAScript, an unparenthesized UnaryExpression cannot be the base of
+	// `**`; parse unary expressions directly (including on the RHS of `**`).
+	if p.isUnaryStart(pos) {
+		return p.evalUnary(pos, depth)
+	}
+	val, cur, ok := p.evalPostfix(pos, depth)
+	if !ok {
+		return jsBoundRef{kind: jsRefUnresolved}, pos, false
+	}
+	if cur+1 < len(p.tokens) &&
+		p.tokens[cur].kind == jsTokPunct && p.tokens[cur].text == "*" &&
+		p.tokens[cur+1].kind == jsTokPunct && p.tokens[cur+1].text == "*" &&
+		!(cur+2 < len(p.tokens) && p.tokens[cur+2].kind == jsTokPunct && p.tokens[cur+2].text == "=") {
+		rhs, afterRHS, rhsOK := p.evalExponentiation(cur+2, depth+1)
+		if !rhsOK {
+			return val, cur, true
+		}
+		ln, lok := val.(float64)
+		rn, rok := rhs.(float64)
+		if lok && rok {
+			res := math.Pow(ln, rn)
+			if !math.IsNaN(res) && !math.IsInf(res, 0) {
+				val = res
+			} else {
+				val = jsBoundRef{kind: jsRefUnresolved}
+			}
+		} else {
+			val = jsBoundRef{kind: jsRefUnresolved}
+		}
+		cur = afterRHS
+	}
+	return val, cur, true
+}
+
 func (p *jsScriptParser) evalMultiplicative(pos, depth int) (any, int, bool) {
-	val, cur, ok := p.evalUnary(pos, depth)
+	val, cur, ok := p.evalExponentiation(pos, depth)
 	if !ok {
 		return jsBoundRef{kind: jsRefUnresolved}, pos, false
 	}
 	for cur < len(p.tokens) && p.tokens[cur].kind == jsTokPunct {
 		op := p.tokens[cur].text
-		opLen := 1
+		if op != "*" && op != "/" && op != "%" {
+			break
+		}
 		if op == "*" && cur+1 < len(p.tokens) && p.tokens[cur+1].kind == jsTokPunct && p.tokens[cur+1].text == "*" {
-			op = "**"
-			opLen = 2
-		} else if op != "*" && op != "/" && op != "%" {
 			break
 		}
-		if cur+opLen < len(p.tokens) && p.tokens[cur+opLen].kind == jsTokPunct && p.tokens[cur+opLen].text == "=" {
+		if cur+1 < len(p.tokens) && p.tokens[cur+1].kind == jsTokPunct && p.tokens[cur+1].text == "=" {
 			break
 		}
-		rhs, afterRHS, rhsOK := p.evalUnary(cur+opLen, depth+1)
+		rhs, afterRHS, rhsOK := p.evalExponentiation(cur+1, depth+1)
 		if !rhsOK {
 			break
 		}
@@ -112,8 +172,6 @@ func (p *jsScriptParser) evalMultiplicative(pos, depth int) (any, int, bool) {
 				} else {
 					res = math.Mod(ln, rn)
 				}
-			case "**":
-				res = math.Pow(ln, rn)
 			}
 			if valid && !math.IsNaN(res) && !math.IsInf(res, 0) {
 				val = res
@@ -812,6 +870,15 @@ func (p *jsScriptParser) scanStatements() {
 					continue
 				}
 			}
+			_, nextPos, ok := p.evalExpr(i, 0)
+			if ok && nextPos > i {
+				i = nextPos
+				continue
+			}
+			i++
+			continue
+		}
+		if tok.kind == jsTokRegex {
 			_, nextPos, ok := p.evalExpr(i, 0)
 			if ok && nextPos > i {
 				i = nextPos

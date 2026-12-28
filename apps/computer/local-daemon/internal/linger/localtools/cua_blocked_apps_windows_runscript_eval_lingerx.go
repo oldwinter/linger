@@ -291,6 +291,8 @@ func (p *jsScriptParser) evalPrimary(pos, depth int) (any, int, bool) {
 		return tok.bval, pos + 1, true
 	case jsTokNumber:
 		return tok.num, pos + 1, true
+	case jsTokRegex:
+		return jsBoundRef{kind: jsRefUnresolved}, pos + 1, true
 	case jsTokIdent:
 		if tok.text == "async" && pos+1 < len(p.tokens) {
 			nextTok := p.tokens[pos+1]

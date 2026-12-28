@@ -525,6 +525,22 @@ func TestWindowsBlockedAppsR9R2ObjectValueExpressionsAndFailClosedKeys(t *testin
 			name:   "regex exec on variable alongside static Notepad open",
 			script: `const m = /hello/.exec(label); cua.call("open_app", { app: "Notepad.exe" });`,
 		},
+		{
+			name:   "fixed Notepad type_text with comma inside regex literal ternary",
+			script: `cua.call("type_text", { pid: 1001, window_id: 2001, text: /foo,bar/.test(label) ? "yes" : "no" });`,
+		},
+		{
+			name:   "fixed Notepad type_text with char class braces and escaped slash regex",
+			script: `cua.call("type_text", { pid: 1001, window_id: 2001, text: /a[,}\/]b\/c/gi.test(label) ? "yes" : "no", x: 40 / 2 });`,
+		},
+		{
+			name:   "fixed Notepad click with regex slash inside char class and division",
+			script: `cua.call("click", { pid: 1001, window_id: 2001, x: /[a/b]/.test(label) ? 40 / 2 : 12 / 2 ** 2, y: 3 * 2 ** 2 });`,
+		},
+		{
+			name:   "fixed Notepad click with exponentiation PID expressions evaluating to 1001",
+			script: `cua.call("click", { pid: 989 + 3 * 2 ** 2, window_id: 2001 }); cua.call("click", { pid: 489 + 2 ** 3 ** 2, window_id: 2001 }); cua.call("click", { pid: 998 + 12 / 2 ** 2, window_id: 2001 }); cua.call("click", { pid: 997 + (-2) ** 2, window_id: 2001 });`,
+		},
 	}
 
 	for _, tc := range allowedScripts {
@@ -574,6 +590,38 @@ func TestWindowsBlockedAppsR9R2ObjectValueExpressionsAndFailClosedKeys(t *testin
 		{
 			name:   "nested blocked launch call inside regex expression value",
 			script: `cua.call("click", { pid: 1001, window_id: 2001, x: /ok/.exec(cua.call("launch", { app: "1Password.exe" })) ? 10 : 20 });`,
+		},
+		{
+			name:   "nested blocked launch call inside comma regex method call",
+			script: `cua.call("type_text", { pid: 1001, window_id: 2001, text: /foo,bar/.test(cua.call("launch", { app: "1Password.exe" })) ? "yes" : "no" });`,
+		},
+		{
+			name:   "computed dynamic key with comma regex value",
+			script: `cua.call("click", { pid: 1001, window_id: 2001, [k]: /foo,bar/ });`,
+		},
+		{
+			name:   "quote inside regex literal cannot swallow blocked launch call",
+			script: `const r = /a'b/; cua.call("launch", { app: "1Password.exe" }); const q = "'";`,
+		},
+		{
+			name:   "if-header followed by regex method call containing blocked launch",
+			script: `if (ok) /foo,bar/.test(cua.call("launch", { app: "1Password.exe" }));`,
+		},
+		{
+			name:   "exponentiation precedence targeting blocked PID 1002 via 3 * 2 ** 2",
+			script: `cua.call("click", { pid: 990 + 3 * 2 ** 2 });`,
+		},
+		{
+			name:   "exponentiation right-associativity targeting blocked PID 1002 via 2 ** 3 ** 2",
+			script: `cua.call("click", { pid: 490 + 2 ** 3 ** 2 });`,
+		},
+		{
+			name:   "exponentiation over division targeting blocked PID 1002 via 12 / 2 ** 2",
+			script: `cua.call("click", { pid: 999 + 12 / 2 ** 2 });`,
+		},
+		{
+			name:   "parenthesized negative base exponentiation targeting blocked PID 1002",
+			script: `cua.call("click", { pid: 998 + (-2) ** 2 });`,
 		},
 		{
 			name:   "dynamic target app field with logical OR",
@@ -787,5 +835,76 @@ func TestWindowsBlockedAppsR9R2SchtasksArgumentRoles(t *testing.T) {
 		assertWindowsCallBlocked(t, opSchtasks, schtasksStore, "launch_app", `{"name":"schtasks","additional_arguments":["/query","/tn","Daily Backup"]}`)
 		assertWindowsCallBlocked(t, opSchtasks, schtasksStore, "launch_app", `{"name":"cmd.exe","additional_arguments":["/c","schtasks /query /tn \"Daily Backup\""]}`)
 		assertWindowsCallBlocked(t, opSchtasks, schtasksStore, "launch_app", `{"name":"cmd.exe","additional_arguments":["/c","schtasks","/query","/tn","Daily Backup"]}`)
+	})
+}
+
+func TestWindowsBlockedAppsR9R3RunScriptNumericFoldingAndRegexLexer(t *testing.T) {
+	numCases := []struct {
+		expr string
+		want float64
+	}{
+		{expr: "3 * 2 ** 2", want: 12},
+		{expr: "2 ** 3 ** 2", want: 512},
+		{expr: "12 / 2 ** 2", want: 3},
+		{expr: "(-2) ** 2", want: 4},
+		{expr: "-(2 ** 2)", want: -4},
+		{expr: "2 ** -2", want: 0.25},
+		{expr: "40 / 2", want: 20},
+		{expr: "20 * 2", want: 40},
+		{expr: "12 / 2 ** 2 * 3", want: 9},
+	}
+	for _, tc := range numCases {
+		t.Run("fold/"+tc.expr, func(t *testing.T) {
+			tokens, truncated := lexJSScript(tc.expr)
+			if truncated {
+				t.Fatalf("lexJSScript(%q) truncated unexpectedly", tc.expr)
+			}
+			p := &jsScriptParser{tokens: tokens, env: map[string]any{}}
+			val, next, ok := p.evalExpr(0, 0)
+			if !ok || next != len(tokens) {
+				t.Fatalf("evalExpr(%q) = (%v, %d/%d, %v), want full parse", tc.expr, val, next, len(tokens), ok)
+			}
+			got, isNum := val.(float64)
+			if !isNum || got != tc.want {
+				t.Fatalf("evalExpr(%q) = %#v, want %v", tc.expr, val, tc.want)
+			}
+		})
+	}
+
+	for _, expr := range []string{"2 ** 1024", "(-2) ** 0.5"} {
+		t.Run("unresolved/"+expr, func(t *testing.T) {
+			tokens, _ := lexJSScript(expr)
+			p := &jsScriptParser{tokens: tokens, env: map[string]any{}}
+			val, next, ok := p.evalExpr(0, 0)
+			if !ok || next != len(tokens) {
+				t.Fatalf("evalExpr(%q) = (%v, %d/%d, %v), want full parse", expr, val, next, len(tokens), ok)
+			}
+			if !isUnresolvedJSValue(val) {
+				t.Fatalf("evalExpr(%q) = %#v, want unresolved value", expr, val)
+			}
+		})
+	}
+
+	t.Run("lexer/regex_vs_division_tokens", func(t *testing.T) {
+		toks, truncated := lexJSScript(`({ text: /foo,bar\/[a/}]b/gi.test(s), x: 40 / 2, y: (a + b) / 2 })`)
+		if truncated {
+			t.Fatalf("unexpected truncation")
+		}
+		regexCount := 0
+		divCount := 0
+		for _, tok := range toks {
+			if tok.kind == jsTokRegex {
+				regexCount++
+				if tok.text != `/foo,bar\/[a/}]b/gi` {
+					t.Fatalf("unexpected regex token text: %q", tok.text)
+				}
+			}
+			if tok.kind == jsTokPunct && tok.text == "/" {
+				divCount++
+			}
+		}
+		if regexCount != 1 || divCount != 2 {
+			t.Fatalf("got regexCount=%d divCount=%d, want 1 and 2", regexCount, divCount)
+		}
 	})
 }

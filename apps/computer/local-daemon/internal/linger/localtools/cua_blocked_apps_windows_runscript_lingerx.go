@@ -17,6 +17,7 @@ const (
 	jsTokString
 	jsTokNumber
 	jsTokBool
+	jsTokRegex
 	jsTokPunct
 )
 
@@ -168,6 +169,116 @@ func lexJSIntPrefix(src string, i int) (jsToken, int, bool) {
 	return jsToken{kind: jsTokNumber, text: src[i:j], num: float64(u), isInt: true}, j, true
 }
 
+func canStartJSRegex(tokens []jsToken) bool {
+	if len(tokens) == 0 {
+		return true
+	}
+	prev := tokens[len(tokens)-1]
+	switch prev.kind {
+	case jsTokNumber, jsTokString, jsTokBool, jsTokRegex:
+		return false
+	case jsTokIdent:
+		// Property accesses like `obj.return / 2` end a value expression.
+		if len(tokens) >= 2 && tokens[len(tokens)-2].kind == jsTokPunct && tokens[len(tokens)-2].text == "." {
+			return false
+		}
+		switch prev.text {
+		case "return", "case", "throw", "typeof", "void", "delete",
+			"in", "instanceof", "of", "new", "await", "yield",
+			"else", "do", "export", "default":
+			return true
+		default:
+			return false
+		}
+	case jsTokPunct:
+		switch prev.text {
+		case "]", "}", ".":
+			return false
+		case ")":
+			// Only control-flow headers (`if (...)`, `while (...)`, `for (...)`,
+			// `with (...)`) allow a regex literal immediately after `)`.
+			depth := 0
+			for j := len(tokens) - 1; j >= 0; j-- {
+				if tokens[j].kind != jsTokPunct {
+					continue
+				}
+				if tokens[j].text == ")" {
+					depth++
+				} else if tokens[j].text == "(" {
+					depth--
+					if depth == 0 {
+						if j > 0 && tokens[j-1].kind == jsTokIdent {
+							if j >= 2 && tokens[j-2].kind == jsTokPunct && tokens[j-2].text == "." {
+								return false
+							}
+							switch tokens[j-1].text {
+							case "if", "while", "for", "with":
+								return true
+							}
+						}
+						return false
+					}
+				}
+			}
+			return false
+		case "+", "-":
+			// Postfix `++` / `--` ends a value expression (`x++ / 2`), whereas
+			// unary/binary `+` / `-` expects an operand (`x + /re/`).
+			if len(tokens) >= 2 && tokens[len(tokens)-2].kind == jsTokPunct && tokens[len(tokens)-2].text == prev.text {
+				return false
+			}
+			return true
+		default:
+			return true
+		}
+	default:
+		return true
+	}
+}
+
+func scanJSRegexLiteral(src string, start int) (jsToken, int, bool) {
+	n := len(src)
+	if start >= n || src[start] != '/' {
+		return jsToken{}, start, false
+	}
+	j := start + 1
+	inClass := false
+	for j < n {
+		c := src[j]
+		if c == '\n' || c == '\r' {
+			return jsToken{}, start, false
+		}
+		if c == '\\' {
+			if j+1 >= n || src[j+1] == '\n' || src[j+1] == '\r' {
+				return jsToken{}, start, false
+			}
+			j += 2
+			continue
+		}
+		if inClass {
+			if c == ']' {
+				inClass = false
+			}
+			j++
+			continue
+		}
+		if c == '[' {
+			inClass = true
+			j++
+			continue
+		}
+		if c == '/' {
+			j++
+			for j < n && ((src[j] >= 'a' && src[j] <= 'z') || (src[j] >= 'A' && src[j] <= 'Z')) {
+				j++
+			}
+			return jsToken{kind: jsTokRegex, text: src[start:j]}, j, true
+		}
+		j++
+	}
+	return jsToken{}, start, false
+}
+
 func lexJSScriptDepth(src string, depth int) ([]jsToken, bool) {
 	if depth > maxRunScriptValDepth {
 		return nil, true
@@ -202,6 +313,13 @@ func lexJSScriptDepth(src string, depth int) ([]jsToken, bool) {
 				if i+1 < n {
 					i += 2
 				}
+				continue
+			}
+		}
+		if ch == '/' && canStartJSRegex(tokens) {
+			if tok, next, ok := scanJSRegexLiteral(src, i); ok {
+				tokens = append(tokens, tok)
+				i = next
 				continue
 			}
 		}
