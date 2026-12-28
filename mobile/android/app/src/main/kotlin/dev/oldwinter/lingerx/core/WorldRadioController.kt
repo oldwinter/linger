@@ -6,10 +6,10 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
-import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
@@ -73,6 +73,8 @@ class WorldRadioController(
     private var tickerJob: Job? = null
     private var activeListenSeconds = 0
     private var lastObservedErrorSeq = 0L
+    @Volatile
+    private var activeStreamGeneration: Long = 0L
 
     private var networkCallbackRegistered = false
     private val connectivityManager: ConnectivityManager?
@@ -87,12 +89,7 @@ class WorldRadioController(
     private val ambientEngine = WorldRadioAmbientEngine(appContext) {
         scope.launch(Dispatchers.Main) {
             _state.update { st ->
-                if (!st.ambientPlaying) st
-                else st.copy(
-                    ambientPlaying = false,
-                    playbackStatus = WorldRadioPlaybackStatus.IDLE,
-                    networkMode = WorldRadioNetworkMode.IDLE,
-                )
+                if (!st.ambientPlaying) st else WorldRadioPlaybackMachine.applyStopAmbient(st)
             }
             syncTimersLoop()
         }
@@ -156,19 +153,7 @@ class WorldRadioController(
                 stopExoPlayerOnly()
                 bufferWatchdogJob?.cancel()
                 _state.update { st ->
-                    st.copy(
-                        currentStation = station,
-                        playbackStatus = decision.status,
-                        playbackReason = decision.reason,
-                        icyTitle = "",
-                        networkMode = if (st.ambientPlaying) {
-                            WorldRadioNetworkMode.LOCAL_AMBIENT
-                        } else if (decision.status == WorldRadioPlaybackStatus.OFFLINE_BLOCKED) {
-                            WorldRadioNetworkMode.OFFLINE_BLOCKED
-                        } else {
-                            WorldRadioNetworkMode.IDLE
-                        },
-                    )
+                    WorldRadioPlaybackMachine.applyPlayRequestDenied(st, station, decision)
                 }
                 if (decision.reason == WorldRadioPlaybackReason.NON_HTTPS_BLOCKED) {
                     showToast(strings(R.string.world_radio_err_non_https), true)
@@ -199,7 +184,7 @@ class WorldRadioController(
                         networkMode = WorldRadioNetworkMode.STREAMING_HTTPS,
                     )
                 }
-                WorldRadioPlaybackBus.updateStationContext(
+                activeStreamGeneration = WorldRadioPlaybackBus.updateStationContext(
                     name = station.name,
                     location = listOf(station.city, station.country).filter { it.isNotBlank() }.joinToString(", "),
                 )
@@ -224,6 +209,7 @@ class WorldRadioController(
                 it.copy(
                     playbackStatus = WorldRadioPlaybackStatus.PAUSED,
                     playbackReason = WorldRadioPlaybackReason.NONE,
+                    retryAttempt = 0,
                     networkMode = WorldRadioNetworkMode.IDLE,
                 )
             }
@@ -249,6 +235,8 @@ class WorldRadioController(
                         WorldRadioPlaybackStatus.OFFLINE_BLOCKED
                     },
                     playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
+                    icyTitle = "",
+                    retryAttempt = 0,
                     networkMode = if (it.ambientPlaying) {
                         WorldRadioNetworkMode.LOCAL_AMBIENT
                     } else {
@@ -256,6 +244,7 @@ class WorldRadioController(
                     },
                 )
             }
+            syncTimersLoop()
             return
         }
         val pool = st.filteredStations.ifEmpty { st.allStations }
@@ -302,6 +291,7 @@ class WorldRadioController(
                     playbackStatus = WorldRadioPlaybackStatus.AMBIENT_LOCAL,
                     playbackReason = WorldRadioPlaybackReason.NONE,
                     icyTitle = "",
+                    retryAttempt = 0,
                     networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
                 )
             }
@@ -311,13 +301,7 @@ class WorldRadioController(
 
     fun stopAmbient() {
         ambientEngine.stop()
-        _state.update {
-            it.copy(
-                ambientPlaying = false,
-                playbackStatus = WorldRadioPlaybackStatus.IDLE,
-                networkMode = WorldRadioNetworkMode.IDLE,
-            )
-        }
+        _state.update { WorldRadioPlaybackMachine.applyStopAmbient(it) }
         syncTimersLoop()
     }
 
@@ -333,8 +317,8 @@ class WorldRadioController(
         if (enabled) {
             stopExoPlayerOnly()
             bufferWatchdogJob?.cancel()
-            syncTimersLoop()
         }
+        syncTimersLoop()
     }
 
     fun setLanguageFilterMode(mode: WorldRadioLanguageFilterMode) {
@@ -607,37 +591,16 @@ class WorldRadioController(
                     return@collect
                 }
 
-                val mappedStatus = when {
-                    bus.isPlaying -> {
-                        bufferWatchdogJob?.cancel()
-                        WorldRadioPlaybackStatus.PLAYING
-                    }
-                    bus.playbackState == Player.STATE_BUFFERING && bus.playWhenReady ->
-                        WorldRadioPlaybackStatus.BUFFERING
-                    bus.playbackState == Player.STATE_READY && !bus.playWhenReady && cur.playbackStatus != WorldRadioPlaybackStatus.IDLE ->
-                        WorldRadioPlaybackStatus.PAUSED
-                    else -> cur.playbackStatus
+                val next = WorldRadioPlaybackMachine.applyBusSnapshot(
+                    state = cur,
+                    bus = bus,
+                    activeStreamGeneration = activeStreamGeneration,
+                )
+                if (next.playbackStatus == WorldRadioPlaybackStatus.PLAYING) {
+                    bufferWatchdogJob?.cancel()
                 }
-                val netMode = when (mappedStatus) {
-                    WorldRadioPlaybackStatus.PLAYING,
-                    WorldRadioPlaybackStatus.BUFFERING,
-                    -> WorldRadioNetworkMode.STREAMING_HTTPS
-                    WorldRadioPlaybackStatus.AMBIENT_LOCAL -> WorldRadioNetworkMode.LOCAL_AMBIENT
-                    WorldRadioPlaybackStatus.OFFLINE_BLOCKED -> WorldRadioNetworkMode.OFFLINE_BLOCKED
-                    else -> WorldRadioNetworkMode.IDLE
-                }
-                _state.update { st ->
-                    st.copy(
-                        playbackStatus = mappedStatus,
-                        playbackReason = if (mappedStatus == WorldRadioPlaybackStatus.PLAYING) {
-                            WorldRadioPlaybackReason.NONE
-                        } else {
-                            st.playbackReason
-                        },
-                        retryAttempt = if (mappedStatus == WorldRadioPlaybackStatus.PLAYING) 0 else st.retryAttempt,
-                        icyTitle = if (bus.icyTitle.isNotBlank()) bus.icyTitle else st.icyTitle,
-                        networkMode = netMode,
-                    )
+                if (next != cur) {
+                    _state.value = next
                 }
                 syncTimersLoop()
             }
@@ -673,9 +636,12 @@ class WorldRadioController(
                 it.copy(
                     playbackStatus = WorldRadioPlaybackStatus.OFFLINE_BLOCKED,
                     playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
+                    icyTitle = "",
+                    retryAttempt = 0,
                     networkMode = WorldRadioNetworkMode.OFFLINE_BLOCKED,
                 )
             }
+            syncTimersLoop()
             return
         }
 
@@ -706,6 +672,8 @@ class WorldRadioController(
                     it.copy(
                         playbackStatus = WorldRadioPlaybackStatus.ERROR,
                         playbackReason = decision.reason,
+                        icyTitle = "",
+                        retryAttempt = 0,
                         networkMode = WorldRadioNetworkMode.IDLE,
                     )
                 }
@@ -773,6 +741,7 @@ class WorldRadioController(
 
     private fun stopExoPlayerOnly() {
         pendingPlayStation = null
+        activeStreamGeneration = WorldRadioPlaybackBus.clearActiveStreamMetadata()
         mediaController?.let { mc ->
             runCatching {
                 mc.pause()
@@ -1008,6 +977,11 @@ class WorldRadioController(
             }.getOrDefault(true)
         }
         _state.update { st -> WorldRadioPlaybackMachine.applyNetworkOnlineChange(st, online) }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            syncTimersLoop()
+        } else {
+            scope.launch(Dispatchers.Main) { syncTimersLoop() }
+        }
     }
 
     private fun buildFallbackExportJson(prefs: WorldRadioPreferencesDto): String {

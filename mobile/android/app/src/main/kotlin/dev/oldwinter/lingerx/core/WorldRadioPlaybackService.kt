@@ -36,6 +36,8 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object WorldRadioPlaybackBus {
     data class ServiceState(
+        val streamGeneration: Long = 0L,
+        val streamActive: Boolean = false,
         val playbackState: Int = Player.STATE_IDLE,
         val isPlaying: Boolean = false,
         val playWhenReady: Boolean = false,
@@ -61,6 +63,7 @@ object WorldRadioPlaybackBus {
     fun setAirGapped(enabled: Boolean) {
         airGappedFlag.set(enabled)
         if (enabled) {
+            clearActiveStreamMetadata()
             runCatching { airGapCancelListener.get()?.invoke() }
         }
     }
@@ -73,20 +76,55 @@ object WorldRadioPlaybackBus {
         airGapCancelListener.compareAndSet(expected, null)
     }
 
-    fun updateStationContext(name: String, location: String) {
-        _state.update {
-            it.copy(
+    fun updateStationContext(name: String, location: String): Long {
+        var nextGen = 0L
+        _state.update { prev ->
+            nextGen = prev.streamGeneration + 1L
+            prev.copy(
+                streamGeneration = nextGen,
+                streamActive = true,
+                playbackState = Player.STATE_IDLE,
+                isPlaying = false,
+                playWhenReady = false,
                 stationName = name,
                 stationLocation = location,
                 icyTitle = "",
                 lastErrorMessage = null,
             )
         }
+        return nextGen
     }
 
-    fun updatePlayerSnapshot(playbackState: Int, isPlaying: Boolean, playWhenReady: Boolean) {
-        _state.update {
-            it.copy(
+    fun clearActiveStreamMetadata(): Long {
+        var nextGen = 0L
+        _state.update { prev ->
+            nextGen = prev.streamGeneration + 1L
+            prev.copy(
+                streamGeneration = nextGen,
+                streamActive = false,
+                playbackState = Player.STATE_IDLE,
+                isPlaying = false,
+                playWhenReady = false,
+                icyTitle = "",
+                stationName = "",
+                stationLocation = "",
+                lastErrorMessage = null,
+            )
+        }
+        return nextGen
+    }
+
+    fun updatePlayerSnapshot(
+        playbackState: Int,
+        isPlaying: Boolean,
+        playWhenReady: Boolean,
+        expectedGeneration: Long? = null,
+    ) {
+        _state.update { prev ->
+            if (!prev.streamActive) return@update prev
+            if (expectedGeneration != null && prev.streamGeneration != expectedGeneration) return@update prev
+            if (airGappedFlag.get() && (isPlaying || playWhenReady)) return@update prev
+            prev.copy(
                 playbackState = playbackState,
                 isPlaying = isPlaying,
                 playWhenReady = playWhenReady,
@@ -94,10 +132,13 @@ object WorldRadioPlaybackBus {
         }
     }
 
-    fun updateIcyTitle(rawTitle: String?) {
+    fun updateIcyTitle(rawTitle: String?, expectedGeneration: Long? = null) {
+        if (airGappedFlag.get()) return
         val sanitized = WorldRadioCatalogEngine.sanitizeIcyTitle(rawTitle)
         if (sanitized.isEmpty()) return
         _state.update { prev ->
+            if (!prev.streamActive) return@update prev
+            if (expectedGeneration != null && prev.streamGeneration != expectedGeneration) return@update prev
             if (prev.icyTitle == sanitized) prev else prev.copy(icyTitle = sanitized)
         }
     }
@@ -117,7 +158,9 @@ object WorldRadioPlaybackBus {
     }
 
     fun reset() {
-        _state.value = ServiceState()
+        _state.update { prev ->
+            ServiceState(streamGeneration = prev.streamGeneration + 1L)
+        }
     }
 
     internal fun resetForTests() {
@@ -202,20 +245,24 @@ class WorldRadioPlaybackService : MediaSessionService() {
             }
 
             override fun onMetadata(metadata: Metadata) {
+                if (player.mediaItemCount == 0 || !player.playWhenReady || WorldRadioPlaybackBus.isAirGapped()) return
+                val gen = WorldRadioPlaybackBus.state.value.streamGeneration
                 for (i in 0 until metadata.length()) {
                     val entry = metadata.get(i)
                     if (entry is IcyInfo) {
-                        WorldRadioPlaybackBus.updateIcyTitle(entry.title)
+                        WorldRadioPlaybackBus.updateIcyTitle(entry.title, expectedGeneration = gen)
                     }
                 }
             }
 
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+                if (player.mediaItemCount == 0 || !player.playWhenReady || WorldRadioPlaybackBus.isAirGapped()) return
                 val title = mediaMetadata.title?.toString()
                     ?: mediaMetadata.displayTitle?.toString()
-                val stationName = WorldRadioPlaybackBus.state.value.stationName
+                val bus = WorldRadioPlaybackBus.state.value
+                val stationName = bus.stationName
                 if (!title.isNullOrBlank() && !title.equals(stationName, ignoreCase = true)) {
-                    WorldRadioPlaybackBus.updateIcyTitle(title)
+                    WorldRadioPlaybackBus.updateIcyTitle(title, expectedGeneration = bus.streamGeneration)
                 }
             }
 

@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.core
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -83,9 +84,10 @@ object WorldRadioUrlGuard {
     }
 
     /**
-     * Resolves an HTTP redirect `Location` header against [baseUrl] per RFC 3986 Section 5.2.2
-     * (preserving path segments on `?query`/`#fragment` references and handling empty-path
-     * base URIs) and validates that the resolved target is a safe public `https://` URL.
+     * Resolves an HTTP redirect `Location` header against [baseUrl] using OkHttp's WHATWG/RFC
+     * [okhttp3.HttpUrl.resolve] (preserving significant empty path segments such as `/a//b/`,
+     * query-only `?query`, fragment-only `#frag`, and empty-path bases) and validates that the
+     * resolved target is a safe public `https://` URL.
      */
     fun resolveRedirectUrl(baseUrl: String, locationHeader: String): String? {
         val validBase = validateHttpsStreamUrl(baseUrl) ?: return null
@@ -96,28 +98,27 @@ object WorldRadioUrlGuard {
             return null
         }
 
-        val baseUri = runCatching { URI(validBase) }.getOrNull() ?: return null
-        val scheme = baseUri.scheme ?: return null
-        val rawAuthority = baseUri.rawAuthority ?: return null
-        val rawPath = baseUri.rawPath.orEmpty()
-
-        val resolved = when {
-            trimmedLocation.startsWith("?") -> "$scheme://$rawAuthority$rawPath$trimmedLocation"
-            trimmedLocation.startsWith("#") -> {
-                val querySuffix = baseUri.rawQuery?.let { "?$it" }.orEmpty()
-                "$scheme://$rawAuthority$rawPath$querySuffix$trimmedLocation"
-            }
-            else -> {
-                val effectiveBase = if (rawPath.isEmpty()) {
-                    runCatching { URI("$scheme://$rawAuthority/") }.getOrNull() ?: return null
-                } else {
-                    baseUri
-                }
-                runCatching { effectiveBase.resolve(trimmedLocation).toASCIIString() }.getOrNull()
-                    ?: return null
-            }
+        // Pre-validate explicit-authority redirects before HttpUrl canonicalization so non-canonical
+        // numeric IP forms (e.g. octal/hex/shortened IPv4) or embedded userinfo cannot slip through.
+        if (trimmedLocation.startsWith("//")) {
+            validateHttpsStreamUrl("https:$trimmedLocation") ?: return null
+        } else if (hasExplicitScheme(trimmedLocation)) {
+            validateHttpsStreamUrl(trimmedLocation) ?: return null
         }
+
+        val baseHttpUrl = validBase.toHttpUrlOrNull() ?: return null
+        val resolved = baseHttpUrl.resolve(trimmedLocation)?.toString() ?: return null
         return validateHttpsStreamUrl(resolved)
+    }
+
+    private fun hasExplicitScheme(location: String): Boolean {
+        val colon = location.indexOf(':')
+        if (colon <= 0) return false
+        for (i in 0 until colon) {
+            val ch = location[i]
+            if (ch == '/' || ch == '?' || ch == '#') return false
+        }
+        return true
     }
 
     /**

@@ -407,8 +407,59 @@ object WorldRadioPlaybackMachine {
     }
 
     /**
+     * Pure state transition when a station play request is denied (offline, Air-Gap, or non-HTTPS).
+     * Preserves active local ambient playback (`AMBIENT_LOCAL` / `LOCAL_AMBIENT`) so tapping a
+     * station while ambient audio is running never strands `OFFLINE_BLOCKED` or stops break timers.
+     */
+    fun applyPlayRequestDenied(
+        state: WorldRadioUiState,
+        station: WorldRadioStation,
+        decision: PlaybackGateDecision.Deny,
+    ): WorldRadioUiState {
+        if (state.ambientPlaying) {
+            return state.copy(
+                currentStation = station,
+                playbackStatus = WorldRadioPlaybackStatus.AMBIENT_LOCAL,
+                playbackReason = decision.reason,
+                icyTitle = "",
+                retryAttempt = 0,
+                networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
+            )
+        }
+        return state.copy(
+            currentStation = station,
+            playbackStatus = decision.status,
+            playbackReason = decision.reason,
+            icyTitle = "",
+            retryAttempt = 0,
+            networkMode = if (decision.status == WorldRadioPlaybackStatus.OFFLINE_BLOCKED) {
+                WorldRadioNetworkMode.OFFLINE_BLOCKED
+            } else {
+                WorldRadioNetworkMode.IDLE
+            },
+        )
+    }
+
+    /**
+     * Pure state transition for stopping local ambient playback: restores `OFFLINE_BLOCKED`
+     * when effectively offline/Air-Gapped, or `IDLE` when online.
+     */
+    fun applyStopAmbient(state: WorldRadioUiState): WorldRadioUiState {
+        val offline = state.isEffectivelyOffline
+        return state.copy(
+            ambientPlaying = false,
+            playbackStatus = if (offline) WorldRadioPlaybackStatus.OFFLINE_BLOCKED else WorldRadioPlaybackStatus.IDLE,
+            playbackReason = if (offline) WorldRadioPlaybackReason.OFFLINE_AIRGAPPED else defaultIdleReason(state),
+            icyTitle = "",
+            retryAttempt = 0,
+            networkMode = if (offline) WorldRadioNetworkMode.OFFLINE_BLOCKED else WorldRadioNetworkMode.IDLE,
+        )
+    }
+
+    /**
      * Pure state transition for toggling Air-Gap mode:
-     * - Enabling blocks HTTPS playback (unless local ambient sound is active, which is preserved).
+     * - Enabling blocks HTTPS playback (clearing stale stream `icyTitle`/`retryAttempt`), while
+     *   preserving active local ambient sound (`AMBIENT_LOCAL` / `LOCAL_AMBIENT`).
      * - Disabling while online & idle resets `OFFLINE_BLOCKED` back to `IDLE`, while preserving
      *   active ambient playback or genuine offline state when `state.isOnline` is false.
      */
@@ -420,13 +471,19 @@ object WorldRadioPlaybackMachine {
             return if (state.ambientPlaying) {
                 state.copy(
                     airGappedMode = true,
+                    playbackStatus = WorldRadioPlaybackStatus.AMBIENT_LOCAL,
                     playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
+                    icyTitle = "",
+                    retryAttempt = 0,
+                    networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
                 )
             } else {
                 state.copy(
                     airGappedMode = true,
                     playbackStatus = WorldRadioPlaybackStatus.OFFLINE_BLOCKED,
                     playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
+                    icyTitle = "",
+                    retryAttempt = 0,
                     networkMode = WorldRadioNetworkMode.OFFLINE_BLOCKED,
                 )
             }
@@ -434,11 +491,15 @@ object WorldRadioPlaybackMachine {
         if (state.ambientPlaying) {
             return state.copy(
                 airGappedMode = false,
+                playbackStatus = WorldRadioPlaybackStatus.AMBIENT_LOCAL,
                 playbackReason = if (state.playbackReason == WorldRadioPlaybackReason.OFFLINE_AIRGAPPED) {
                     defaultIdleReason(state)
                 } else {
                     state.playbackReason
                 },
+                icyTitle = "",
+                retryAttempt = 0,
+                networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
             )
         }
         if (!state.isOnline) {
@@ -446,6 +507,8 @@ object WorldRadioPlaybackMachine {
                 airGappedMode = false,
                 playbackStatus = WorldRadioPlaybackStatus.OFFLINE_BLOCKED,
                 playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
+                icyTitle = "",
+                retryAttempt = 0,
                 networkMode = WorldRadioNetworkMode.OFFLINE_BLOCKED,
             )
         }
@@ -461,6 +524,8 @@ object WorldRadioPlaybackMachine {
             } else {
                 state.playbackReason
             },
+            icyTitle = "",
+            retryAttempt = 0,
             networkMode = if (state.networkMode == WorldRadioNetworkMode.OFFLINE_BLOCKED) {
                 WorldRadioNetworkMode.IDLE
             } else {
@@ -475,17 +540,24 @@ object WorldRadioPlaybackMachine {
         online: Boolean,
     ): WorldRadioUiState {
         if (state.isOnline == online) return state
+        if (state.ambientPlaying) {
+            return state.copy(
+                isOnline = online,
+                playbackStatus = WorldRadioPlaybackStatus.AMBIENT_LOCAL,
+                networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
+                icyTitle = "",
+                retryAttempt = 0,
+            )
+        }
         if (!online) {
             return state.copy(
                 isOnline = false,
-                playbackReason = if (!state.ambientPlaying) {
-                    WorldRadioPlaybackReason.OFFLINE_AIRGAPPED
-                } else {
-                    state.playbackReason
-                },
+                playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
+                icyTitle = "",
+                retryAttempt = 0,
             )
         }
-        if (state.airGappedMode || state.ambientPlaying) {
+        if (state.airGappedMode) {
             return state.copy(isOnline = true)
         }
         return state.copy(
@@ -505,6 +577,71 @@ object WorldRadioPlaybackMachine {
             } else {
                 state.playbackReason
             },
+            icyTitle = "",
+            retryAttempt = 0,
+        )
+    }
+
+    /**
+     * Pure state reducer applying a [WorldRadioPlaybackBus.ServiceState] snapshot to [WorldRadioUiState].
+     * Ignores late snapshots or ICY metadata from stopped or superseded stream generations, and never
+     * lets late metadata overwrite ambient, offline, or Air-Gapped states.
+     */
+    fun applyBusSnapshot(
+        state: WorldRadioUiState,
+        bus: WorldRadioPlaybackBus.ServiceState,
+        activeStreamGeneration: Long,
+    ): WorldRadioUiState {
+        if (state.ambientPlaying) return state
+        if (state.isEffectivelyOffline) {
+            return state.copy(
+                playbackStatus = WorldRadioPlaybackStatus.OFFLINE_BLOCKED,
+                playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
+                icyTitle = "",
+                retryAttempt = 0,
+                networkMode = WorldRadioNetworkMode.OFFLINE_BLOCKED,
+            )
+        }
+        if (!bus.streamActive || activeStreamGeneration <= 0L || bus.streamGeneration != activeStreamGeneration) {
+            return state
+        }
+
+        val mappedStatus = when {
+            bus.isPlaying -> WorldRadioPlaybackStatus.PLAYING
+            bus.playbackState == androidx.media3.common.Player.STATE_BUFFERING && bus.playWhenReady ->
+                WorldRadioPlaybackStatus.BUFFERING
+            bus.playbackState == androidx.media3.common.Player.STATE_READY &&
+                !bus.playWhenReady &&
+                state.playbackStatus != WorldRadioPlaybackStatus.IDLE ->
+                WorldRadioPlaybackStatus.PAUSED
+            else -> state.playbackStatus
+        }
+        val netMode = when (mappedStatus) {
+            WorldRadioPlaybackStatus.PLAYING,
+            WorldRadioPlaybackStatus.BUFFERING,
+            -> WorldRadioNetworkMode.STREAMING_HTTPS
+            WorldRadioPlaybackStatus.AMBIENT_LOCAL -> WorldRadioNetworkMode.LOCAL_AMBIENT
+            WorldRadioPlaybackStatus.OFFLINE_BLOCKED -> WorldRadioNetworkMode.OFFLINE_BLOCKED
+            else -> WorldRadioNetworkMode.IDLE
+        }
+        val allowLiveIcy = mappedStatus == WorldRadioPlaybackStatus.PLAYING ||
+            mappedStatus == WorldRadioPlaybackStatus.BUFFERING ||
+            mappedStatus == WorldRadioPlaybackStatus.PAUSED
+        val nextIcy = when {
+            !allowLiveIcy -> ""
+            bus.icyTitle.isNotBlank() -> bus.icyTitle
+            else -> state.icyTitle
+        }
+        return state.copy(
+            playbackStatus = mappedStatus,
+            playbackReason = if (mappedStatus == WorldRadioPlaybackStatus.PLAYING) {
+                WorldRadioPlaybackReason.NONE
+            } else {
+                state.playbackReason
+            },
+            retryAttempt = if (mappedStatus == WorldRadioPlaybackStatus.PLAYING) 0 else state.retryAttempt,
+            icyTitle = nextIcy,
+            networkMode = netMode,
         )
     }
 
