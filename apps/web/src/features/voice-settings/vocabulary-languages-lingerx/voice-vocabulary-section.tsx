@@ -14,56 +14,27 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
-import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
+import { describeVocabularyAddError } from "./voice-vocabulary-api";
 import { voiceVocabularyLanguagesMessages as m } from "./voice-vocabulary-languages.messages";
 import {
-  MAX_CUSTOM_VOCABULARY_TERM_RUNES,
   MAX_CUSTOM_VOCABULARY_TERMS,
   planVocabularyAddition,
   planVocabularyMerge,
-  removeVocabularyTerm,
   VOCABULARY_COLLAPSE_THRESHOLD,
   VOCABULARY_WARNING_THRESHOLD,
-  type VocabularyAddPlan,
 } from "./voice-vocabulary-model";
 
 import { WikiVocabularyImportDialog } from "./wiki-vocabulary-import-dialog";
 
-function describeVocabularyAddError(
-  plan: Extract<VocabularyAddPlan, { readonly ok: false }>,
-  t: Translate,
-): string {
-  switch (plan.reason) {
-    case "empty":
-      return t(m.vocabErrorEmpty);
-    case "invalid_chars":
-      return t(m.vocabErrorInvalidChars);
-    case "too_long":
-      return t(m.vocabErrorTooLong, { max: MAX_CUSTOM_VOCABULARY_TERM_RUNES });
-    case "duplicate_only":
-      return t(m.vocabErrorDuplicateOnly);
-    case "limit_reached":
-      return t(m.vocabErrorLimitReached, { max: MAX_CUSTOM_VOCABULARY_TERMS });
-    case "exceeds_limit":
-      return t(m.vocabErrorExceedsLimit, {
-        max: MAX_CUSTOM_VOCABULARY_TERMS,
-        remaining: plan.remaining ?? 0,
-      });
-    default: {
-      const _exhaustive: never = plan.reason;
-      return _exhaustive;
-    }
-  }
-}
-
 export interface VoiceVocabularySectionProps {
   readonly busy: boolean;
-  readonly onSaveVocabulary: (
-    nextTerms: readonly string[],
-    feedbackMessage: string,
+  readonly onAddVocabulary: (
+    candidateTerms: readonly string[],
   ) => Promise<boolean>;
+  readonly onClearVocabulary: () => Promise<boolean>;
+  readonly onRemoveVocabulary: (term: string) => Promise<boolean>;
   readonly settingsLoaded: boolean;
   readonly tenantId: string;
   readonly terms: readonly string[];
@@ -71,7 +42,9 @@ export interface VoiceVocabularySectionProps {
 
 export function VoiceVocabularySection({
   busy,
-  onSaveVocabulary,
+  onAddVocabulary,
+  onClearVocabulary,
+  onRemoveVocabulary,
   settingsLoaded,
   tenantId,
   terms,
@@ -102,10 +75,7 @@ export function VoiceVocabularySection({
     }
 
     setValidationError(null);
-    const saved = await onSaveVocabulary(
-      plan.next,
-      t(m.vocabSavedAdded, { count: plan.addedCount }),
-    );
+    const saved = await onAddVocabulary(plan.addedTerms);
     if (saved) {
       setDraft("");
     }
@@ -140,8 +110,7 @@ export function VoiceVocabularySection({
   async function handleRemoveTerm(term: string) {
     if (controlsDisabled) return;
     setValidationError(null);
-    const next = removeVocabularyTerm(terms, term);
-    await onSaveVocabulary(next, t(m.vocabSavedRemoved));
+    await onRemoveVocabulary(term);
   }
 
   async function handleConfirmWikiImport(
@@ -152,16 +121,13 @@ export function VoiceVocabularySection({
       return false;
     }
     setValidationError(null);
-    return onSaveVocabulary(
-      plan.next,
-      t(m.vocabSavedAdded, { count: plan.addedCount }),
-    );
+    return onAddVocabulary(plan.addedTerms);
   }
 
   async function handleConfirmClearAll() {
     if (controlsDisabled) return;
     setClearError(null);
-    const saved = await onSaveVocabulary([], t(m.vocabSavedCleared));
+    const saved = await onClearVocabulary();
     if (saved) {
       setClearOpen(false);
       setExpanded(false);

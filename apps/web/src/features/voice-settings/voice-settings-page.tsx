@@ -90,6 +90,33 @@ import { type VoiceSource, VoiceSourceSwitch } from "./voice-settings-layout";
 
 const SYSTEM_DEFAULT_DEVICE_VALUE = "__system_default__";
 
+const voiceSettingsSaveQueueByTenant = new Map<string, Promise<void>>();
+
+/**
+ * Serializes all voice-settings writes per tenant in FIFO order so parent
+ * speech/TTS updates and child vocabulary/language PATCHes never overwrite
+ * each other's TeamHub read-modify-upsert or React Query cache state.
+ */
+function enqueueVoiceSettingsSave<T>(
+  tenantId: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const previous =
+    voiceSettingsSaveQueueByTenant.get(tenantId) ?? Promise.resolve();
+  const result = previous.then(task, task);
+  const tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  voiceSettingsSaveQueueByTenant.set(tenantId, tail);
+  void tail.finally(() => {
+    if (voiceSettingsSaveQueueByTenant.get(tenantId) === tail) {
+      voiceSettingsSaveQueueByTenant.delete(tenantId);
+    }
+  });
+  return result;
+}
+
 const VoiceVocabularyAndLanguagesSection = lazy(() =>
   import("./vocabulary-languages-lingerx/voice-vocabulary-languages-section").then(
     (module) => ({
@@ -225,76 +252,95 @@ export function VoiceSettingsPage() {
   const settingsInFlightRef = useRef(false);
 
   const settingsMutation = useMutation({
-    mutationFn: async ({
+    mutationFn: ({
       forwardConfigure,
       forwardTtsConfigure,
       patch,
+      requestTenantId,
     }: {
       forwardConfigure?: boolean;
       forwardTtsConfigure?: boolean;
       patch: TeamHubUpdateVoiceSettingsRequest;
-    }) => {
-      const updated = await updateVoiceSettings(client, tenantId, patch);
-      const speechView =
-        forwardConfigure && localSpeech && computerId && computerOnline
-          ? (speechQuery.data ??
-            (await queryClient
-              .ensureQueryData(
-                localSpeechQueryOptions(client, tenantId, computerId),
-              )
-              .catch(() => undefined)))
-          : undefined;
-      const shouldForward = Boolean(
-        forwardConfigure &&
-        localSpeech &&
-        computerId &&
-        computerOnline &&
-        speechView?.available &&
-        speechView.viewer_is_owner &&
-        !speechView.remote,
-      );
-      if (shouldForward && computerId) {
-        await configureLocalComputerSpeech(
+      requestTenantId: string;
+    }) =>
+      enqueueVoiceSettingsSave(requestTenantId, async () => {
+        const updated = await updateVoiceSettings(
           client,
-          tenantId,
-          computerId,
+          requestTenantId,
+          patch,
+        );
+        queryClient.setQueryData(
+          voiceSettingsQueryKey(requestTenantId),
           updated,
         );
-      }
-      const shouldForwardTts = Boolean(
-        forwardTtsConfigure &&
-        localSpeech &&
-        computerId &&
-        computerOnline &&
-        !isRemoteAudio(queryClient, localTtsQueryKey(tenantId, computerId)),
-      );
-      if (shouldForwardTts && computerId) {
-        await configureLocalComputerTts(client, tenantId, computerId, updated);
-      }
-      return {
-        forwarded: shouldForward,
-        forwardedTts: shouldForwardTts,
-        updated,
-      };
-    },
+        const speechView =
+          forwardConfigure && localSpeech && computerId && computerOnline
+            ? (speechQuery.data ??
+              (await queryClient
+                .ensureQueryData(
+                  localSpeechQueryOptions(client, requestTenantId, computerId),
+                )
+                .catch(() => undefined)))
+            : undefined;
+        const shouldForward = Boolean(
+          forwardConfigure &&
+          localSpeech &&
+          computerId &&
+          computerOnline &&
+          speechView?.available &&
+          speechView.viewer_is_owner &&
+          !speechView.remote,
+        );
+        if (shouldForward && computerId) {
+          await configureLocalComputerSpeech(
+            client,
+            requestTenantId,
+            computerId,
+            updated,
+          );
+        }
+        const shouldForwardTts = Boolean(
+          forwardTtsConfigure &&
+          localSpeech &&
+          computerId &&
+          computerOnline &&
+          !isRemoteAudio(
+            queryClient,
+            localTtsQueryKey(requestTenantId, computerId),
+          ),
+        );
+        if (shouldForwardTts && computerId) {
+          await configureLocalComputerTts(
+            client,
+            requestTenantId,
+            computerId,
+            updated,
+          );
+        }
+        return {
+          forwarded: shouldForward,
+          forwardedTts: shouldForwardTts,
+          requestTenantId,
+          updated,
+        };
+      }),
     onError: () => setSaveError(t(m.errorSettingsSave)),
     onMutate: () => setSaveError(null),
     onSettled: () => {
       settingsInFlightRef.current = false;
     },
-    onSuccess: ({ forwarded, forwardedTts, updated }) => {
-      queryClient.setQueryData(voiceSettingsQueryKey(tenantId), updated);
+    onSuccess: ({ forwarded, forwardedTts, requestTenantId }) => {
       if (forwarded && computerId) {
         void queryClient.invalidateQueries({
-          queryKey: localSpeechQueryKey(tenantId, computerId),
+          queryKey: localSpeechQueryKey(requestTenantId, computerId),
         });
       }
       if (forwardedTts && computerId) {
         void queryClient.invalidateQueries({
-          queryKey: localTtsQueryKey(tenantId, computerId),
+          queryKey: localTtsQueryKey(requestTenantId, computerId),
         });
       }
-      void refreshVoiceMediaPolicy(client, tenantId);
+      void refreshVoiceMediaPolicy(client, requestTenantId);
     },
   });
 
@@ -305,7 +351,7 @@ export function VoiceSettingsPage() {
   }) {
     if (settingsInFlightRef.current || settingsMutation.isPending) return;
     settingsInFlightRef.current = true;
-    settingsMutation.mutate(variables);
+    settingsMutation.mutate({ ...variables, requestTenantId: tenantId });
   }
 
   function switchToCloud() {
@@ -509,10 +555,16 @@ export function VoiceSettingsPage() {
           )}
           <Suspense fallback={null}>
             <VoiceVocabularyAndLanguagesSection
+              enqueueSave={enqueueVoiceSettingsSave}
               key={tenantId}
               legacyLanguage={settings.language}
+              onRetryLoadSettings={() => {
+                void settingsQuery.refetch();
+              }}
               settings={settings}
+              settingsError={settingsQuery.isError && !settingsLoaded}
               settingsLoaded={settingsLoaded}
+              settingsRetrying={settingsQuery.isFetching}
               tenantId={tenantId}
             />
           </Suspense>

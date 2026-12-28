@@ -5,16 +5,48 @@ import { publishSpeechConfigChanged } from "@/features/rooms/voice-control/use-v
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import type { Translate } from "@/i18n/language";
 
+import { voiceVocabularyLanguagesMessages as m } from "./voice-vocabulary-languages.messages";
 import {
   isValidSummaryOutputLanguage,
+  MAX_CUSTOM_VOCABULARY_TERM_RUNES,
+  MAX_CUSTOM_VOCABULARY_TERMS,
   normalizeWireWikiSuggestions,
   type NormalizedWikiSuggestion,
+  type VocabularyAddPlan,
 } from "./voice-vocabulary-model";
 
 export type VoiceSettingsWire = components["schemas"]["VoiceSettings"];
 export type UpdateVoiceSettingsRequestWire =
   components["schemas"]["UpdateVoiceSettingsRequest"];
+
+export type VoiceSettingsSaveQueue = <T>(
+  tenantId: string,
+  task: () => Promise<T>,
+) => Promise<T>;
+
+const standaloneSaveQueueByTenant = new Map<string, Promise<void>>();
+
+export function enqueueStandaloneVoiceSettingsSave<T>(
+  tenantId: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const previous =
+    standaloneSaveQueueByTenant.get(tenantId) ?? Promise.resolve();
+  const result = previous.then(task, task);
+  const tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  standaloneSaveQueueByTenant.set(tenantId, tail);
+  void tail.finally(() => {
+    if (standaloneSaveQueueByTenant.get(tenantId) === tail) {
+      standaloneSaveQueueByTenant.delete(tenantId);
+    }
+  });
+  return result;
+}
 
 const VOICE_SETTINGS_PATH = "/v0/tenants/{tenantId}/voice-settings";
 const WIKI_SUGGESTIONS_PATH =
@@ -53,6 +85,33 @@ export type WikiSuggestionsErrorKind =
   | "failed"
   | "unauthorized"
   | "unsupported";
+
+export function describeVocabularyAddError(
+  plan: Extract<VocabularyAddPlan, { readonly ok: false }>,
+  t: Translate,
+): string {
+  switch (plan.reason) {
+    case "empty":
+      return t(m.vocabErrorEmpty);
+    case "invalid_chars":
+      return t(m.vocabErrorInvalidChars);
+    case "too_long":
+      return t(m.vocabErrorTooLong, { max: MAX_CUSTOM_VOCABULARY_TERM_RUNES });
+    case "duplicate_only":
+      return t(m.vocabErrorDuplicateOnly);
+    case "limit_reached":
+      return t(m.vocabErrorLimitReached, { max: MAX_CUSTOM_VOCABULARY_TERMS });
+    case "exceeds_limit":
+      return t(m.vocabErrorExceedsLimit, {
+        max: MAX_CUSTOM_VOCABULARY_TERMS,
+        remaining: plan.remaining ?? 0,
+      });
+    default: {
+      const _exhaustive: never = plan.reason;
+      return _exhaustive;
+    }
+  }
+}
 
 export function classifyWikiSuggestionsError(
   error: unknown,

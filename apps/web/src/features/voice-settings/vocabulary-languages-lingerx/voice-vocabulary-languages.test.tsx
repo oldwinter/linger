@@ -8,9 +8,21 @@ import {
   within,
 } from "@testing-library/react";
 import { StrictMode } from "react";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import {
+  collectVoiceElements,
+  resetVoiceUiForTest,
+  voiceClosesByEnglishName,
+  voiceRiskOfEnglishName,
+  voiceRiskyTarget,
+} from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubLocalSpeechView,
+  TeamHubVoiceMediaPolicy,
+} from "@/features/teamhub/teamhub-types";
 import { setLanguage } from "@/i18n/language";
 import zhCnShard from "@/i18n/locales/lingerx/voice-vocabulary-languages.zh-CN.json";
 import {
@@ -19,11 +31,16 @@ import {
 } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+import { VoiceSettingsPage } from "../voice-settings-page";
 import { voiceSettingsQueryKey } from "../voice-settings-query-keys";
-import type { VoiceSettingsWire } from "./voice-vocabulary-api";
+import {
+  voiceVocabularyWikiSuggestionsQueryKey,
+  type VoiceSettingsWire,
+} from "./voice-vocabulary-api";
 import { voiceVocabularyLanguagesMessages } from "./voice-vocabulary-languages.messages";
 import { VoiceVocabularyAndLanguagesSection } from "./voice-vocabulary-languages-section";
 import {
+  goSimpleLowercase,
   isValidStrictLanguageCode,
   isValidSummaryOutputLanguage,
   MAX_CUSTOM_VOCABULARY_TERMS,
@@ -37,6 +54,11 @@ import {
 } from "./voice-vocabulary-model";
 
 const VOICE_SETTINGS_PATH = "/v0/tenants/{tenantId}/voice-settings";
+const VOICE_POLICY_PATH = "/v0/tenants/{tenantId}/voice-media-policy";
+const LOCAL_SPEECH_PATH =
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech";
+const LOCAL_SPEECH_ACTION_PATH =
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech/actions";
 const WIKI_SUGGESTIONS_PATH =
   "/v0/tenants/{tenantId}/voice-settings/vocabulary/wiki-suggestions";
 
@@ -93,12 +115,127 @@ function renderSection(
   return {
     ...rendered,
     queryClient,
-    rerenderSection: (next: HarnessOptions) => rendered.rerender(ui(next)),
+    rerenderSection: (next: HarnessOptions) => {
+      if (next.settings !== undefined) {
+        queryClient.setQueryData(
+          voiceSettingsQueryKey(next.tenantId ?? tenantId),
+          next.settings,
+        );
+      }
+      rendered.rerender(ui(next));
+    },
+  };
+}
+
+function makeLocalSpeechView(computerId: string): TeamHubLocalSpeechView {
+  return {
+    available: true,
+    computer: {
+      computer_id: computerId,
+      display_name: "Studio Mac",
+      status: "online",
+    },
+    config: {
+      keep_loaded_seconds: 900,
+      language: "auto",
+      model_id: "whisper-large-v3-turbo",
+      use_gpu: true,
+    },
+    models: [
+      {
+        active: true,
+        commercial_notice: null,
+        disk_size_bytes: 601_882_624,
+        engine: "whisper.cpp",
+        gpu_supported: true,
+        id: "whisper-large-v3-turbo",
+        language_count: 99,
+        languages: ["auto"],
+        license: "MIT",
+        license_url:
+          "https://huggingface.co/openai/whisper-large-v3-turbo/blob/main/LICENSE",
+        name: "Whisper Large v3 Turbo (Q5_0)",
+        quality_rating: "high-multilingual",
+        ram_estimate_bytes: 1_288_490_188,
+        state: "loaded",
+        vram_estimate_bytes: 1_073_741_824,
+      },
+    ],
+    observed_at: "2026-11-26T13:20:00Z",
+    runtime: {
+      active_model: "whisper-large-v3-turbo",
+      active_sessions: 0,
+      effective_device: "metal",
+      engine: "whisper.cpp",
+      fallback_detail: null,
+      idle_remaining_seconds: 850,
+      keep_loaded_seconds: 900,
+      ram_used_bytes: 800_000_000,
+      requested_device: "gpu",
+      running: true,
+      state: "loaded",
+      vram_used_bytes: 900_000_000,
+    },
+    tool_version: "0.1.0.dev60",
+    viewer_is_owner: true,
+  };
+}
+
+function makeVoicePolicy(
+  overrides: Partial<TeamHubVoiceMediaPolicy> = {},
+): TeamHubVoiceMediaPolicy {
+  return {
+    active_speech_provider: "local",
+    local_speech_available: true,
+    local_speech_enabled: true,
+    local_speech_ready: true,
+    soniox_key: { can_save: true, source: "none" },
+    voice_available: true,
+    voice_media_supported: true,
+    xai_key: { can_save: true, source: "none" },
+    ...overrides,
+  };
+}
+
+function renderVoiceSettingsPage(
+  runtime: TestTeamHubRuntime,
+  tenantId = "tenant-northstar",
+  existingQueryClient?: QueryClient,
+) {
+  const queryClient =
+    existingQueryClient ??
+    new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+  const tree = () => (
+    <StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[`/t/${tenantId}/settings/voice`]}>
+            <Routes>
+              <Route
+                element={<VoiceSettingsPage />}
+                path="/t/:tenantId/settings/voice"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    </StrictMode>
+  );
+
+  const rendered = render(tree());
+  return {
+    ...rendered,
+    queryClient,
+    remount: () => render(tree()),
   };
 }
 
 afterEach(async () => {
   cleanup();
+  resetVoiceUiForTest();
   vi.restoreAllMocks();
   await setLanguage("en");
 });
@@ -210,8 +347,37 @@ describe("voice-vocabulary-model pure guards", () => {
     );
     expect(plan).toEqual({
       addedCount: 4,
+      addedTerms: ["Alice", "bob", "constructor", "toString"],
       next: ["__proto__", "Alice", "bob", "constructor", "toString"],
       ok: true,
+    });
+  });
+
+  it("matches Go strings.ToLower 1:1 for Greek final sigma and Turkish dotted capital I", () => {
+    const greekUpper = "\u039F\u03A3";
+    const greekFinal = "\u03BF\u03C2";
+    expect(goSimpleLowercase(greekUpper)).toBe("\u03BF\u03C3");
+    expect(goSimpleLowercase(greekFinal)).toBe(greekFinal);
+    expect(normalizeWireCustomVocabulary([greekUpper, greekFinal])).toEqual([
+      greekUpper,
+      greekFinal,
+    ]);
+    expect(planVocabularyAddition([greekUpper, greekFinal], "new")).toEqual({
+      addedCount: 1,
+      addedTerms: ["new"],
+      next: [greekUpper, greekFinal, "new"],
+      ok: true,
+    });
+
+    const turkishDottedCapitalI = "\u0130";
+    expect(goSimpleLowercase(turkishDottedCapitalI)).toBe("i");
+    expect(goSimpleLowercase(turkishDottedCapitalI)).not.toBe("i\u0307");
+    expect(normalizeWireCustomVocabulary([turkishDottedCapitalI, "i"])).toEqual(
+      [turkishDottedCapitalI],
+    );
+    expect(planVocabularyAddition([turkishDottedCapitalI], "i")).toEqual({
+      ok: false,
+      reason: "duplicate_only",
     });
   });
 
@@ -633,9 +799,9 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     expect(screen.getByRole("button", { name: "Portuguese" })).toBeDisabled();
     expect(screen.getByRole("button", { name: /Chinese/ })).toBeEnabled();
 
-    // Reset to auto sends ONLY { spoken_languages: [] } and carries voice-risk="confirm".
+    // Reset to default sends ONLY { spoken_languages: [] } and carries voice-risk="confirm".
     const resetSpokenBtn = screen.getByRole("button", {
-      name: "Reset to auto",
+      name: "Reset to default",
     });
     expect(resetSpokenBtn).toHaveAttribute("data-voice-risk", "confirm");
     fireEvent.click(resetSpokenBtn);
@@ -643,9 +809,24 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     expect(Object.keys(patchBodies[1]!)).toEqual(["spoken_languages"]);
     expect(patchBodies[1]).toEqual({ spoken_languages: [] });
 
-    // Summary output language select preserves extra "es-MX" and switches to explicit "auto_dominant".
+    // Lowercase stored preset "zh-cn" canonicalizes to preset option "zh-CN".
+    rerenderSection({
+      settings: makeVoiceSettings({
+        spoken_languages: [],
+        summary_output_language: "zh-cn",
+      }),
+    });
     const summarySelect = screen.getByRole("combobox", {
       name: "Summary language",
+    });
+    expect(summarySelect).toHaveTextContent("Simplified Chinese");
+
+    // Summary output language select preserves extra "es-MX" and switches to explicit "auto_dominant".
+    rerenderSection({
+      settings: makeVoiceSettings({
+        spoken_languages: [],
+        summary_output_language: "es-MX",
+      }),
     });
     expect(summarySelect).toHaveTextContent("es-MX");
     fireEvent.click(summarySelect);
@@ -703,15 +884,492 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
       tenantId: "tenant-b",
     });
 
-    // Late resolve from tenant-a must not pollute tenant-b cache or status banner.
+    // Late resolve from tenant-a must reconcile tenant-a's own cache without
+    // polluting tenant-b's cache or active status banner.
     resolveFirstPatch(makeVoiceSettings({ spoken_languages: ["zh"] }));
-    await Promise.resolve();
-    await Promise.resolve();
+    await waitFor(() =>
+      expect(
+        queryClient.getQueryData(voiceSettingsQueryKey("tenant-a")),
+      ).toEqual(makeVoiceSettings({ spoken_languages: ["zh"] })),
+    );
 
     expect(queryClient.getQueryData(voiceSettingsQueryKey("tenant-b"))).toEqual(
       tenantBSettings,
     );
     expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("serializes concurrent parent language save and child vocabulary PATCH without losing saved words", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const computerId = "comp-studio";
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: computerId,
+        display_name: "Studio Mac",
+        status: "online",
+      },
+    ];
+
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["ExistingTerm"],
+      language: "auto",
+      local_computer_id: computerId,
+      local_model_id: "whisper-large-v3-turbo",
+      speech_provider: "local",
+    });
+    const timeline: string[] = [];
+    let resolveLocalConfigure!: () => void;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, () => makeLocalSpeechView(computerId))
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+        timeline.push("put:start");
+        serverSettings = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        timeline.push("put:end");
+        return serverSettings;
+      })
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, () => {
+        timeline.push("configure:start");
+        return new Promise((resolve) => {
+          resolveLocalConfigure = () => {
+            timeline.push("configure:end");
+            resolve({ ok: true });
+          };
+        });
+      })
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        timeline.push("patch:start");
+        serverSettings = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        timeline.push("patch:end");
+        return serverSettings;
+      });
+
+    renderVoiceSettingsPage(runtime, "tenant-race");
+
+    // Wait for lazy vocabulary section to finish loading.
+    const vocabInput = await screen.findByLabelText("Add personal vocabulary");
+    expect(screen.getByText("ExistingTerm")).toBeVisible();
+
+    // 1. Trigger parent language save (PUT completes, local speech configure stays pending).
+    const defaultLanguageSelect = screen.getByRole("combobox", {
+      name: "Language",
+    });
+    fireEvent.click(defaultLanguageSelect);
+    fireEvent.click(await screen.findByRole("option", { name: "English" }));
+    await waitFor(() => expect(resolveLocalConfigure).toBeDefined());
+
+    // 2. While parent save is still in flight, submit a child vocabulary addition.
+    fireEvent.change(vocabInput, { target: { value: "ConcurrentWord" } });
+    fireEvent.keyDown(vocabInput, { key: "Enter" });
+
+    // Child PATCH must wait in the FIFO queue behind the parent operation.
+    await Promise.resolve();
+    expect(timeline).toEqual(["put:start", "put:end", "configure:start"]);
+
+    // 3. Complete parent local speech configure -> child PATCH now executes strictly after it.
+    resolveLocalConfigure();
+    await waitFor(() =>
+      expect(screen.getByText("ConcurrentWord")).toBeVisible(),
+    );
+    expect(timeline).toEqual([
+      "put:start",
+      "put:end",
+      "configure:start",
+      "configure:end",
+      "patch:start",
+      "patch:end",
+    ]);
+
+    // 4. Reverse direction: start a delayed child PATCH first, then trigger parent language save;
+    // parent PUT must wait in FIFO queue so child's newly saved word is never overwritten!
+    let resolveChildPatch!: () => void;
+    let delayNextPatch = true;
+    runtime.server.on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+      timeline.push("patch2:start");
+      serverSettings = {
+        ...serverSettings,
+        ...(body as Partial<VoiceSettingsWire>),
+      };
+      if (delayNextPatch) {
+        delayNextPatch = false;
+        return new Promise<VoiceSettingsWire>((resolve) => {
+          resolveChildPatch = () => {
+            timeline.push("patch2:end");
+            resolve(serverSettings);
+          };
+        });
+      }
+      timeline.push("patch2:end");
+      return serverSettings;
+    });
+    runtime.server.on("POST", LOCAL_SPEECH_ACTION_PATH, () => {
+      timeline.push("configure2:done");
+      return { ok: true };
+    });
+
+    fireEvent.change(vocabInput, { target: { value: "FollowUpWord" } });
+    fireEvent.keyDown(vocabInput, { key: "Enter" });
+    await waitFor(() => expect(resolveChildPatch).toBeDefined());
+
+    // Trigger parent language change while child PATCH is still pending.
+    fireEvent.click(defaultLanguageSelect);
+    fireEvent.click(await screen.findByRole("option", { name: "Japanese" }));
+    await Promise.resolve();
+    expect(timeline).toEqual([
+      "put:start",
+      "put:end",
+      "configure:start",
+      "configure:end",
+      "patch:start",
+      "patch:end",
+      "patch2:start",
+    ]);
+
+    resolveChildPatch();
+    await waitFor(() => expect(screen.getByText("FollowUpWord")).toBeVisible());
+    await waitFor(() => expect(serverSettings.language).toBe("ja"));
+    expect(timeline).toEqual([
+      "put:start",
+      "put:end",
+      "configure:start",
+      "configure:end",
+      "patch:start",
+      "patch:end",
+      "patch2:start",
+      "patch2:end",
+      "put:start",
+      "put:end",
+      "configure2:done",
+    ]);
+    expect(screen.getByText("ExistingTerm")).toBeVisible();
+    expect(screen.getByText("ConcurrentWord")).toBeVisible();
+    expect(serverSettings.custom_vocabulary).toEqual([
+      "ExistingTerm",
+      "ConcurrentWord",
+      "FollowUpWord",
+    ]);
+  });
+
+  it("reconciles successful vocabulary PATCH into cache even after unmount and retains both terms on remount", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: [],
+      speech_provider: "cloud",
+    });
+    let resolveFirstPatch!: (value: VoiceSettingsWire) => void;
+    let patchCallCount = 0;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        patchCallCount += 1;
+        const next = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverSettings = next;
+        if (patchCallCount === 1) {
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveFirstPatch = resolve;
+          });
+        }
+        return next;
+      });
+
+    const firstRender = renderVoiceSettingsPage(runtime, "tenant-unmount");
+    const input = await screen.findByLabelText("Add personal vocabulary");
+    fireEvent.change(input, { target: { value: "PersistedAcrossNav" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(resolveFirstPatch).toBeDefined());
+
+    // Unmount while the PATCH is still in flight.
+    firstRender.unmount();
+
+    // Resolve the in-flight PATCH after unmount; cache MUST still reconcile.
+    resolveFirstPatch(serverSettings);
+    await waitFor(() =>
+      expect(
+        firstRender.queryClient.getQueryData<VoiceSettingsWire>(
+          voiceSettingsQueryKey("tenant-unmount"),
+        )?.custom_vocabulary,
+      ).toEqual(["PersistedAcrossNav"]),
+    );
+
+    // Remount with the same QueryClient: term is immediately present from cache.
+    renderVoiceSettingsPage(runtime, "tenant-unmount", firstRender.queryClient);
+    expect(await screen.findByText("PersistedAcrossNav")).toBeVisible();
+
+    const inputAfterRemount = screen.getByLabelText("Add personal vocabulary");
+    fireEvent.change(inputAfterRemount, { target: { value: "SecondWord" } });
+    fireEvent.keyDown(inputAfterRemount, { key: "Enter" });
+
+    await waitFor(() => expect(screen.getByText("SecondWord")).toBeVisible());
+    expect(screen.getByText("PersistedAcrossNav")).toBeVisible();
+    expect(serverSettings.custom_vocabulary).toEqual([
+      "PersistedAcrossNav",
+      "SecondWord",
+    ]);
+  });
+
+  it("prunes stale Wiki selection keys on refresh at 199/200 so remaining slot stays selectable", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveRefresh!: (value: { suggestions: unknown[] }) => void;
+    runtime.server.on("GET", WIKI_SUGGESTIONS_PATH, () => {
+      return new Promise((resolve) => {
+        resolveRefresh = resolve;
+      });
+    });
+
+    const terms199 = Array.from(
+      { length: MAX_CUSTOM_VOCABULARY_TERMS - 1 },
+      (_, idx) => `Saved${idx + 1}`,
+    );
+    const { queryClient } = renderSection(runtime, {
+      settings: makeVoiceSettings({ custom_vocabulary: terms199 }),
+    });
+
+    // Seed cached suggestion A so user can select it before background refresh returns [B, C].
+    queryClient.setQueryData(
+      voiceVocabularyWikiSuggestionsQueryKey("tenant-northstar"),
+      [
+        {
+          alreadyInVocabulary: false,
+          key: "alpha",
+          pageId: "p-a",
+          pageTitle: "Page A",
+          sourceKind: "project",
+          term: "Alpha",
+        },
+      ],
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Import from Wiki" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Import terms from your Wiki",
+    });
+
+    const alphaBox = within(dialog).getByRole("checkbox", { name: /Alpha/ });
+    fireEvent.click(alphaBox);
+    expect(
+      within(dialog).getByText(/1 selected .* 0 slots left/),
+    ).toBeVisible();
+
+    // Refresh resolves with [Beta, Gamma] (Alpha disappeared).
+    await waitFor(() => expect(resolveRefresh).toBeDefined());
+    resolveRefresh({
+      suggestions: [
+        {
+          already_in_vocabulary: false,
+          page_id: "p-b",
+          page_title: "Page B",
+          source_kind: "project",
+          term: "Beta",
+        },
+        {
+          already_in_vocabulary: false,
+          page_id: "p-c",
+          page_title: "Page C",
+          source_kind: "project",
+          term: "Gamma",
+        },
+      ],
+    });
+
+    const betaBox = await within(dialog).findByRole("checkbox", {
+      name: /Beta/,
+    });
+    expect(
+      within(dialog).getByText(/0 selected .* 1 slots left/),
+    ).toBeVisible();
+
+    // Clicking Beta must succeed (previously blocked by stale selectedKeys).
+    fireEvent.click(betaBox);
+    expect(betaBox).toBeChecked();
+    expect(
+      within(dialog).getByText(/1 selected .* 0 slots left/),
+    ).toBeVisible();
+
+    // Deselect and verify Select visible selects up to the 1 remaining slot cleanly.
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Deselect all" }),
+    );
+    expect(
+      within(dialog).getByText(/0 selected .* 1 slots left/),
+    ).toBeVisible();
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Select visible" }),
+    );
+    expect(
+      within(dialog).getByText(/1 selected .* 0 slots left/),
+    ).toBeVisible();
+    expect(betaBox).toBeChecked();
+  });
+
+  it("keeps Wiki Deselect all and Clear search voice-actionable (not never/close) in both English and zh-CN", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", WIKI_SUGGESTIONS_PATH, () => ({
+      suggestions: [
+        {
+          already_in_vocabulary: false,
+          page_id: "p-1",
+          page_title: "Project / StarMap",
+          source_kind: "project",
+          term: "StarMap",
+        },
+      ],
+    }));
+
+    function stubDialogGeometry(dialogEl: HTMLElement) {
+      let top = 10;
+      const nodes = [
+        dialogEl,
+        ...dialogEl.querySelectorAll<HTMLElement>("button, input"),
+      ];
+      for (const el of nodes) {
+        const y = (top += 30);
+        el.getBoundingClientRect = () =>
+          ({
+            bottom: y + 24,
+            height: 24,
+            left: 40,
+            right: 240,
+            top: y,
+            width: 200,
+          }) as DOMRect;
+      }
+    }
+
+    // 1. English locale verification via real voice-ui-bridge classification & element collection.
+    await setLanguage("en");
+    renderSection(runtime);
+    fireEvent.click(screen.getByRole("button", { name: "Import from Wiki" }));
+    const enDialog = await screen.findByRole("dialog", {
+      name: "Import terms from your Wiki",
+    });
+    fireEvent.click(
+      await within(enDialog).findByRole("checkbox", { name: /StarMap/ }),
+    );
+    const enSearch = within(enDialog).getByLabelText("Filter Wiki suggestions");
+    fireEvent.change(enSearch, { target: { value: "Star" } });
+    stubDialogGeometry(enDialog);
+
+    const enDeselect = within(enDialog).getByRole("button", {
+      name: "Deselect all",
+    });
+    const enClearSearch = within(enDialog).getByRole("button", {
+      name: "Clear search",
+    });
+    expect(enClearSearch).not.toHaveAttribute("data-voice-close");
+    expect(voiceRiskOfEnglishName("Deselect all")).toBeUndefined();
+    expect(voiceRiskOfEnglishName("Clear search")).toBeUndefined();
+    expect(voiceClosesByEnglishName("Clear search")).toBe(false);
+    expect(voiceRiskyTarget(enDeselect, "Deselect all")).toBe(false);
+    expect(voiceRiskyTarget(enClearSearch, "Clear search")).toBe(false);
+    const enVoiceNames = collectVoiceElements().map((item) => item.name);
+    expect(enVoiceNames).toContain("Deselect all");
+    expect(enVoiceNames).toContain("Clear search");
+
+    cleanup();
+    resetVoiceUiForTest();
+
+    // 2. zh-CN locale verification via real voice-ui-bridge classification & element collection.
+    await setLanguage("zh-CN");
+    renderSection(runtime);
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: zhCnShard.voiceVocabularyLanguagesLingerx.vocabImportFromWiki,
+      }),
+    );
+    const zhDialog = await screen.findByRole("dialog", {
+      name: zhCnShard.voiceVocabularyLanguagesLingerx.wikiModalTitle,
+    });
+    fireEvent.click(
+      await within(zhDialog).findByRole("checkbox", { name: /StarMap/ }),
+    );
+    const zhSearch = within(zhDialog).getByLabelText(
+      zhCnShard.voiceVocabularyLanguagesLingerx.wikiSearchLabel,
+    );
+    fireEvent.change(zhSearch, { target: { value: "Star" } });
+    stubDialogGeometry(zhDialog);
+
+    const zhDeselectLabel =
+      zhCnShard.voiceVocabularyLanguagesLingerx.wikiClearSelection;
+    const zhClearSearchLabel =
+      zhCnShard.voiceVocabularyLanguagesLingerx.wikiClearSearch;
+    const zhDeselect = within(zhDialog).getByRole("button", {
+      name: zhDeselectLabel,
+    });
+    const zhClearSearch = within(zhDialog).getByRole("button", {
+      name: zhClearSearchLabel,
+    });
+    expect(zhClearSearch).not.toHaveAttribute("data-voice-close");
+    expect(voiceRiskyTarget(zhDeselect, zhDeselectLabel)).toBe(false);
+    expect(voiceRiskyTarget(zhClearSearch, zhClearSearchLabel)).toBe(false);
+    const zhVoiceNames = collectVoiceElements().map((item) => item.name);
+    expect(zhVoiceNames).toContain(zhDeselectLabel);
+    expect(zhVoiceNames).toContain(zhClearSearchLabel);
+  });
+
+  it("shows explicit error state and working Retry button when initial voice-settings fetch fails", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let failSettings = true;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, () => {
+        if (failSettings) {
+          return teamHubErrorResponse(
+            503,
+            "SERVICE_UNAVAILABLE",
+            "Settings load failed",
+          );
+        }
+        return makeVoiceSettings({
+          custom_vocabulary: ["RecoveredTerm"],
+          speech_provider: "cloud",
+        });
+      });
+
+    renderVoiceSettingsPage(runtime, "tenant-error");
+
+    expect(
+      await screen.findByText(
+        "Could not load personal vocabulary and language settings. Try again.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByLabelText("Add personal vocabulary")).toBeNull();
+
+    failSettings = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    expect(await screen.findByText("RecoveredTerm")).toBeVisible();
+    expect(screen.getByLabelText("Add personal vocabulary")).toBeEnabled();
   });
 
   it("contains zero banned jargon or register violations in both English and zh-CN catalogs", () => {

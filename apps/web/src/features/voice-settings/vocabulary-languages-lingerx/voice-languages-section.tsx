@@ -35,6 +35,14 @@ const LANGUAGE_LABELS = new Map<string, Message<string>>([
   ["hi", m.langHi],
 ]);
 
+const SUMMARY_PRESET_BY_LOWER = new Map<string, string>(
+  SUMMARY_LANGUAGE_PRESETS.map((code) => [code.toLowerCase(), code]),
+);
+
+function canonicalizeSummaryOutputLanguage(code: string): string {
+  return SUMMARY_PRESET_BY_LOWER.get(code.toLowerCase()) ?? code;
+}
+
 function formatLanguageOptionLabel(code: string, t: Translate): string {
   const message = LANGUAGE_LABELS.get(code.toLowerCase());
   return message ? t(message) : code;
@@ -43,9 +51,8 @@ function formatLanguageOptionLabel(code: string, t: Translate): string {
 export interface VoiceLanguagesSectionProps {
   readonly busy: boolean;
   readonly legacyLanguage: string;
-  readonly onUpdateSpokenLanguages: (
-    nextLanguages: readonly string[],
-  ) => Promise<boolean>;
+  readonly onClearSpokenLanguages: () => Promise<boolean>;
+  readonly onToggleSpokenLanguage: (code: string) => Promise<boolean>;
   readonly onUpdateSummaryOutputLanguage: (
     nextLanguage: string,
   ) => Promise<boolean>;
@@ -57,7 +64,8 @@ export interface VoiceLanguagesSectionProps {
 export function VoiceLanguagesSection({
   busy,
   legacyLanguage,
-  onUpdateSpokenLanguages,
+  onClearSpokenLanguages,
+  onToggleSpokenLanguage,
   onUpdateSummaryOutputLanguage,
   settingsLoaded,
   spokenLanguages,
@@ -93,6 +101,11 @@ export function VoiceLanguagesSection({
     return options;
   }, [spokenLanguages]);
 
+  const canonicalSummaryOutputLanguage = useMemo(
+    () => canonicalizeSummaryOutputLanguage(summaryOutputLanguage),
+    [summaryOutputLanguage],
+  );
+
   const displayedSummaryOptions = useMemo(() => {
     const seen = new Set<string>();
     const options: string[] = [];
@@ -100,11 +113,11 @@ export function VoiceLanguagesSection({
       seen.add(preset.toLowerCase());
       options.push(preset);
     }
-    if (!seen.has(summaryOutputLanguage.toLowerCase())) {
-      options.push(summaryOutputLanguage);
+    if (!seen.has(canonicalSummaryOutputLanguage.toLowerCase())) {
+      options.push(canonicalSummaryOutputLanguage);
     }
     return options;
-  }, [summaryOutputLanguage]);
+  }, [canonicalSummaryOutputLanguage]);
 
   const atSpokenLimit = spokenLanguages.length >= MAX_SPOKEN_LANGUAGES;
   const legacyNoteSuffix =
@@ -116,7 +129,7 @@ export function VoiceLanguagesSection({
     if (controlsDisabled) return;
     const plan = planSpokenLanguageToggle(spokenLanguages, code);
     if (!plan.ok) return;
-    void onUpdateSpokenLanguages(plan.next);
+    void onToggleSpokenLanguage(code);
   }
 
   return (
@@ -139,7 +152,7 @@ export function VoiceLanguagesSection({
               data-voice-risk="confirm"
               disabled={controlsDisabled}
               onClick={() => {
-                void onUpdateSpokenLanguages([]);
+                void onClearSpokenLanguages();
               }}
               size="compact"
               tone="ghost"
@@ -220,10 +233,15 @@ export function VoiceLanguagesSection({
             aria-label={t(m.summaryLanguageTitle)}
             disabled={controlsDisabled}
             onValueChange={(nextValue) => {
-              if (nextValue === summaryOutputLanguage) return;
+              if (
+                nextValue.toLowerCase() ===
+                canonicalSummaryOutputLanguage.toLowerCase()
+              ) {
+                return;
+              }
               void onUpdateSummaryOutputLanguage(nextValue);
             }}
-            value={summaryOutputLanguage}
+            value={canonicalSummaryOutputLanguage}
             variant="pill"
           >
             {displayedSummaryOptions.map((code) => (

@@ -104,9 +104,8 @@ function WikiSuggestionsFilterBar({
         />
         {searchQuery.length > 0 ? (
           <button
-            aria-label={t(commonMessages.close)}
+            aria-label={t(m.wikiClearSearch)}
             className="absolute inset-y-0 right-2 inline-flex items-center justify-center rounded-md px-1 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-            data-voice-close=""
             onClick={() => onSearchChange("")}
             type="button"
           >
@@ -270,6 +269,73 @@ function WikiSuggestionsList({
   );
 }
 
+function WikiSuggestionsDialogFooter({
+  disableConfirm,
+  importing,
+  onCancel,
+  onConfirm,
+  remainingAfterSelection,
+  selectedCount,
+}: {
+  readonly disableConfirm: boolean;
+  readonly importing: boolean;
+  readonly onCancel: () => void;
+  readonly onConfirm: () => void;
+  readonly remainingAfterSelection: number;
+  readonly selectedCount: number;
+}) {
+  const t = useT();
+  return (
+    <div className="flex w-full flex-wrap items-center justify-between gap-3">
+      <span className="text-xs text-muted-foreground tabular-nums">
+        {t(m.wikiQuotaSummary, {
+          remaining: remainingAfterSelection,
+          selected: selectedCount,
+        })}
+      </span>
+      <div className="flex items-center gap-2">
+        <Button
+          data-voice-close=""
+          disabled={importing}
+          onClick={onCancel}
+          size="compact"
+          tone="secondary"
+          type="button"
+        >
+          {t(commonMessages.cancel)}
+        </Button>
+        <Button
+          disabled={disableConfirm}
+          loading={importing}
+          onClick={onConfirm}
+          size="compact"
+          tone="primary"
+          type="button"
+        >
+          {importing
+            ? t(m.wikiImporting)
+            : t(m.wikiConfirmImport, { count: selectedCount })}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function pruneSelectedKeys(
+  keys: ReadonlySet<string>,
+  allowed: ReadonlySet<string>,
+  limit: number,
+): Set<string> {
+  const next = new Set<string>();
+  for (const key of keys) {
+    if (next.size >= limit) break;
+    if (allowed.has(key)) {
+      next.add(key);
+    }
+  }
+  return next;
+}
+
 export function WikiVocabularyImportDialog({
   existingTerms,
   onClose,
@@ -282,9 +348,6 @@ export function WikiVocabularyImportDialog({
   const [activeCategory, setActiveCategory] = useState<
     "all" | WikiSuggestionSourceKind
   >("all");
-  const [selectedKeys, setSelectedKeys] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const importLockRef = useRef(false);
@@ -333,18 +396,44 @@ export function WikiVocabularyImportDialog({
     [effectiveCategory, searchQuery, suggestions],
   );
 
-  const effectiveSelectedKeys = useMemo(() => {
+  const initialRemaining = remainingVocabularySlots(existingTerms.length);
+
+  const selectableKeySet = useMemo(() => {
     const valid = new Set<string>();
     for (const item of suggestions) {
-      if (item.alreadyInVocabulary || existingKeySet.has(item.key)) continue;
-      if (selectedKeys.has(item.key)) {
+      if (!item.alreadyInVocabulary && !existingKeySet.has(item.key)) {
         valid.add(item.key);
       }
     }
     return valid;
-  }, [existingKeySet, selectedKeys, suggestions]);
+  }, [existingKeySet, suggestions]);
 
-  const initialRemaining = remainingVocabularySlots(existingTerms.length);
+  const [selectionState, setSelectionState] = useState<{
+    readonly keys: ReadonlySet<string>;
+    readonly scope: ReadonlySet<string>;
+  }>(() => ({ keys: new Set(), scope: selectableKeySet }));
+
+  if (selectionState.scope !== selectableKeySet) {
+    setSelectionState({
+      keys: pruneSelectedKeys(
+        selectionState.keys,
+        selectableKeySet,
+        initialRemaining,
+      ),
+      scope: selectableKeySet,
+    });
+  }
+
+  const effectiveSelectedKeys = useMemo(
+    () =>
+      pruneSelectedKeys(
+        selectionState.keys,
+        selectableKeySet,
+        initialRemaining,
+      ),
+    [initialRemaining, selectableKeySet, selectionState.keys],
+  );
+
   const selectedCount = effectiveSelectedKeys.size;
   const remainingAfterSelection = Math.max(0, initialRemaining - selectedCount);
 
@@ -364,37 +453,48 @@ export function WikiVocabularyImportDialog({
   function toggleItem(key: string) {
     if (importLockRef.current || importing) return;
     setImportError(null);
-    setSelectedKeys((current) => {
-      const next = new Set(current);
+    setSelectionState((current) => {
+      const next = pruneSelectedKeys(
+        current.keys,
+        selectableKeySet,
+        initialRemaining,
+      );
+      if (!selectableKeySet.has(key)) {
+        return { keys: next, scope: selectableKeySet };
+      }
       if (next.has(key)) {
         next.delete(key);
-        return next;
+        return { keys: next, scope: selectableKeySet };
       }
       if (next.size >= initialRemaining) {
-        return current;
+        return { keys: next, scope: selectableKeySet };
       }
       next.add(key);
-      return next;
+      return { keys: next, scope: selectableKeySet };
     });
   }
 
   function handleSelectAllVisible() {
     if (importLockRef.current || importing) return;
     setImportError(null);
-    setSelectedKeys((current) => {
-      const next = new Set(current);
+    setSelectionState((current) => {
+      const next = pruneSelectedKeys(
+        current.keys,
+        selectableKeySet,
+        initialRemaining,
+      );
       for (const item of selectableVisible) {
         if (next.size >= initialRemaining) break;
         next.add(item.key);
       }
-      return next;
+      return { keys: next, scope: selectableKeySet };
     });
   }
 
   function handleClearSelection() {
     if (importLockRef.current || importing) return;
     setImportError(null);
-    setSelectedKeys(new Set());
+    setSelectionState({ keys: new Set(), scope: selectableKeySet });
   }
 
   async function handleConfirm() {
@@ -434,45 +534,21 @@ export function WikiVocabularyImportDialog({
       closeOnBackdrop={!importing}
       description={t(m.wikiModalDescription)}
       footer={
-        <div className="flex w-full flex-wrap items-center justify-between gap-3">
-          <span className="text-xs text-muted-foreground tabular-nums">
-            {t(m.wikiQuotaSummary, {
-              remaining: remainingAfterSelection,
-              selected: selectedCount,
-            })}
-          </span>
-          <div className="flex items-center gap-2">
-            <Button
-              data-voice-close=""
-              disabled={importing}
-              onClick={handleSafeClose}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              {t(commonMessages.cancel)}
-            </Button>
-            <Button
-              disabled={
-                importing ||
-                selectedCount === 0 ||
-                suggestionsQuery.isPending ||
-                suggestionsQuery.isError
-              }
-              loading={importing}
-              onClick={() => {
-                void handleConfirm();
-              }}
-              size="compact"
-              tone="primary"
-              type="button"
-            >
-              {importing
-                ? t(m.wikiImporting)
-                : t(m.wikiConfirmImport, { count: selectedCount })}
-            </Button>
-          </div>
-        </div>
+        <WikiSuggestionsDialogFooter
+          disableConfirm={
+            importing ||
+            selectedCount === 0 ||
+            suggestionsQuery.isPending ||
+            suggestionsQuery.isError
+          }
+          importing={importing}
+          onCancel={handleSafeClose}
+          onConfirm={() => {
+            void handleConfirm();
+          }}
+          remainingAfterSelection={remainingAfterSelection}
+          selectedCount={selectedCount}
+        />
       }
       onCancel={handleSafeClose}
       onClose={handleSafeClose}

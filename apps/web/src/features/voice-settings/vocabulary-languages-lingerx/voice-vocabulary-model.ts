@@ -74,6 +74,7 @@ export type TermValidationResult =
 export type VocabularyAddPlan =
   | {
       readonly addedCount: number;
+      readonly addedTerms: readonly string[];
       readonly next: string[];
       readonly ok: true;
     }
@@ -93,8 +94,24 @@ export type SpokenLanguageTogglePlan =
   | { readonly next: string[]; readonly ok: true }
   | { readonly ok: false; readonly reason: "invalid_code" | "limit_reached" };
 
+/**
+ * Mirrors Go's rune-by-rune `strings.ToLower` (Unicode Simple_Lowercase_Mapping).
+ * Across all Unicode scalar values (0..0x10FFFF), single-code-point JS
+ * `toLowerCase()` matches Go identically except for U+0130 (Latin Capital
+ * Letter I With Dot Above), which Go maps to "i" instead of "i\u0307".
+ * Iterating per code point also avoids context-sensitive Greek final sigma
+ * ("ΟΣ" -> "οσ", distinct from "ος").
+ */
+export function goSimpleLowercase(value: string): string {
+  let out = "";
+  for (const ch of value) {
+    out += ch === "\u0130" ? "i" : ch.toLowerCase();
+  }
+  return out;
+}
+
 export function normalizeVocabularyKey(term: string): string {
-  return term.trim().toLowerCase();
+  return goSimpleLowercase(term.trim());
 }
 
 export function unicodeCodePointLength(value: string): number {
@@ -317,6 +334,7 @@ export function planVocabularyMerge(
 
   return {
     addedCount: validCandidates.length,
+    addedTerms: validCandidates,
     next: [...normalizedExisting, ...validCandidates],
     ok: true,
   };
@@ -383,6 +401,16 @@ export function availableWikiSourceKinds(
   return WIKI_SOURCE_KINDS.filter((kind) => present.has(kind));
 }
 
+function matchesWikiNeedle(
+  item: NormalizedWikiSuggestion,
+  needle: string,
+): boolean {
+  return (
+    goSimpleLowercase(item.term).includes(needle) ||
+    goSimpleLowercase(item.pageTitle).includes(needle)
+  );
+}
+
 export function filterWikiSuggestions(
   suggestions: readonly NormalizedWikiSuggestion[],
   filter: {
@@ -390,17 +418,13 @@ export function filterWikiSuggestions(
     readonly sourceKind: "all" | WikiSuggestionSourceKind;
   },
 ): NormalizedWikiSuggestion[] {
-  const needle = filter.query.trim().toLowerCase();
+  const needle = goSimpleLowercase(filter.query.trim());
   const out: NormalizedWikiSuggestion[] = [];
   for (const item of suggestions) {
     if (filter.sourceKind !== "all" && item.sourceKind !== filter.sourceKind) {
       continue;
     }
-    if (
-      needle.length > 0 &&
-      !item.term.toLowerCase().includes(needle) &&
-      !item.pageTitle.toLowerCase().includes(needle)
-    ) {
+    if (needle.length > 0 && !matchesWikiNeedle(item, needle)) {
       continue;
     }
     out.push(item);
