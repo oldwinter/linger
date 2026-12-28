@@ -559,8 +559,12 @@ describe("direct TeamHub HTTP client", () => {
   });
 
   it("does NOT retry unrelated 503 dependency_unavailable without X-TeamHub-Write-Fence: upgrading", async () => {
-    for (const extraHeaders of [{}, { "X-TeamHub-Write-Fence": "other" }]) {
+    for (const fenceValue of [undefined, "other"]) {
       const sleeps: number[] = [];
+      const headers: Record<string, string> = { "Retry-After": "5" };
+      if (fenceValue !== undefined) {
+        headers["X-TeamHub-Write-Fence"] = fenceValue;
+      }
       const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(
         Response.json(
           {
@@ -573,10 +577,7 @@ describe("direct TeamHub HTTP client", () => {
           },
           {
             status: 503,
-            headers: {
-              "Retry-After": "5",
-              ...extraHeaders,
-            },
+            headers,
           },
         ),
       );

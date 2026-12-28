@@ -357,7 +357,7 @@ func signedParamHasDirectValue(
 			if _, ok := state.bracketClosers[valStart]; ok {
 				return true
 			}
-		} else if seenQuoteOnLine[signedParamQuoteSlot(openDelim)] {
+		} else if slot := signedParamQuoteSlot(openDelim); slot >= 0 && slot < len(seenQuoteOnLine) && seenQuoteOnLine[slot] {
 			return true
 		}
 		if valStart+1 >= len(value) {
@@ -441,7 +441,7 @@ func scanSignedParamValue(value string, valStart int, state *signedParamScanStat
 			}
 		} else {
 			quoteIdx := signedParamQuoteSlot(openDelim)
-			if valStart >= state.noCloserUntil[quoteIdx] {
+			if quoteIdx >= 0 && quoteIdx < len(state.noCloserUntil) && valStart >= state.noCloserUntil[quoteIdx] {
 				stoppedEarly := false
 				for j := valStart + 1; j < len(value); {
 					r, size := utf8.DecodeRuneInString(value[j:])
@@ -548,7 +548,9 @@ func redactSignedParams(value string) string {
 				continue
 			}
 			if r == '"' || r == '\'' || r == '`' {
-				seenQuoteOnLine[signedParamQuoteSlot(byte(r))] = true
+				if slot := signedParamQuoteSlot(byte(r)); slot >= 0 && slot < len(seenQuoteOnLine) {
+					seenQuoteOnLine[slot] = true
+				}
 			}
 		}
 		contiguousLink := i+1 < len(validMatches) && m.eqEnd == validMatches[i+1].keyStart

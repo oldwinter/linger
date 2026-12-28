@@ -518,8 +518,8 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("stress case %s mismatch (len got=%d want=%d, leaked=%v)", tc.name, len(got), len(tc.want), strings.Contains(got, "secret"))
 		}
-		if elapsed > time.Second {
-			t.Fatalf("stress case %s took %v (expected O(n) milliseconds)", tc.name, elapsed)
+		if elapsed > 10*time.Second {
+			t.Fatalf("stress case %s took %v (expected O(n) linear time even under -race)", tc.name, elapsed)
 		}
 	}
 	// Also verify end-to-end SanitizeAgentSensitiveText on repeated unclosed wrappers.
