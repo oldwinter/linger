@@ -581,6 +581,13 @@ function buildProbeScriptTag(nonce: string): string {
   const probeSource = `(function(){
 "use strict";
 try{if(document.currentScript)document.currentScript.remove();}catch(_e){}
+var NativeMessageChannel=typeof MessageChannel==="function"?MessageChannel:null;
+var nativePortProto=typeof MessagePort==="function"?MessagePort.prototype:null;
+var nativePortPost=nativePortProto&&typeof nativePortProto.postMessage==="function"?nativePortProto.postMessage:null;
+var nativePortStart=nativePortProto&&typeof nativePortProto.start==="function"?nativePortProto.start:null;
+var nativeParent=window.parent;
+var nativeParentPost=nativeParent&&typeof nativeParent.postMessage==="function"?nativeParent.postMessage:null;
+var nativeAddEventListener=typeof EventTarget==="function"&&EventTarget.prototype&&typeof EventTarget.prototype.addEventListener==="function"?EventTarget.prototype.addEventListener:null;
 var CHANNEL=${channelLiteral};
 var NONCE=${nonceLiteral};
 var MAX_ERRORS=${maxErrorsLiteral};
@@ -589,8 +596,50 @@ var mode="view";
 var prevCursor="";
 var hoverBox=null;
 var scrollRaf=0;
+var sendPortMessage=null;
+function onHostCommand(ev){
+  var d=ev&&ev.data;
+  if(!d||typeof d!=="object"||d.channel!==CHANNEL)return;
+  if(d.type==="set-mode"&&(d.mode==="view"||d.mode==="annotate")){
+    mode=d.mode;
+    if(document.documentElement){
+      if(mode==="annotate"){
+        prevCursor=document.documentElement.style.cursor||"";
+        document.documentElement.style.cursor="crosshair";
+      }else{
+        document.documentElement.style.cursor=prevCursor;
+        hideHoverBox();
+      }
+    }
+  }
+}
+if(NativeMessageChannel&&nativeParentPost){
+  try{
+    var channel=new NativeMessageChannel();
+    var port1=channel.port1;
+    var port2=channel.port2;
+    var postFn=nativePortPost||port1.postMessage;
+    if(typeof postFn==="function"){
+      sendPortMessage=postFn.bind(port1);
+    }
+    if(nativeAddEventListener){
+      nativeAddEventListener.call(port1,"message",onHostCommand);
+      if(nativePortStart){
+        try{nativePortStart.call(port1);}catch(_e){}
+      }else if(typeof port1.start==="function"){
+        try{port1.start();}catch(_e){}
+      }
+    }else{
+      port1.onmessage=onHostCommand;
+    }
+    nativeParentPost.call(nativeParent,{channel:CHANNEL,nonce:NONCE,type:"bridge-init"},"*",[port2]);
+  }catch(_e){
+    sendPortMessage=null;
+  }
+}
 function post(type,payload){
-  try{window.parent.postMessage({channel:CHANNEL,nonce:NONCE,type:type,payload:payload},"*");}catch(_e){}
+  if(!sendPortMessage)return;
+  try{sendPortMessage({channel:CHANNEL,nonce:NONCE,type:type,payload:payload});}catch(_e){}
 }
 function safeStr(v,maxLen){
   if(v==null)return "";
@@ -731,23 +780,6 @@ function scheduleScrollSync(){
 }
 window.addEventListener("scroll",scheduleScrollSync,{passive:true});
 window.addEventListener("resize",scheduleScrollSync,{passive:true});
-window.addEventListener("message",function(ev){
-  if(ev.source!==window.parent)return;
-  var d=ev.data;
-  if(!d||typeof d!=="object"||d.channel!==CHANNEL||d.nonce!==NONCE)return;
-  if(d.type==="set-mode"&&(d.mode==="view"||d.mode==="annotate")){
-    mode=d.mode;
-    if(document.documentElement){
-      if(mode==="annotate"){
-        prevCursor=document.documentElement.style.cursor||"";
-        document.documentElement.style.cursor="crosshair";
-      }else{
-        document.documentElement.style.cursor=prevCursor;
-        hideHoverBox();
-      }
-    }
-  }
-});
 function sendReady(){post("ready",readScroll());}
 if(document.readyState==="loading"){
   document.addEventListener("DOMContentLoaded",sendReady,{once:true});
@@ -828,19 +860,58 @@ function parseScrollPayload(raw: unknown): SandboxScrollPayload | null {
 }
 
 /**
- * 5-layer host validator for messages coming from the sandboxed HTML preview:
- * 1. Exact `event.source === expectedSource` window identity check.
- * 2. Plain-object envelope check.
- * 3. Channel + 128-bit nonce equality check.
- * 4. Strict message type whitelist.
- * 5. Per-field finite number bounds & Unicode code-point truncation.
+ * Validates the one-time `bridge-init` handshake over public `window.onmessage`
+ * and returns the transferred private `MessagePort` for subsequent bidirectional
+ * communication.
  */
-export function parseBridgeMessage(
-  event: Pick<MessageEvent, "data" | "source">,
+export function parseBridgeInitHandshake(
+  event: Pick<MessageEvent, "data" | "origin" | "ports" | "source">,
   expectedSource: MessageEventSource | null,
   expectedNonce: string,
-): ParsedBridgeMessage | null {
+): MessagePort | null {
   if (!expectedSource || event.source !== expectedSource) return null;
+  if (event.origin !== "null") return null;
+  if (!expectedNonce || expectedNonce.length < 16) return null;
+
+  const data: unknown = event.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const envelope = data as Record<string, unknown>;
+
+  if (
+    envelope.channel !== HTML_WORKBENCH_BRIDGE_CHANNEL ||
+    envelope.type !== "bridge-init" ||
+    typeof envelope.nonce !== "string" ||
+    envelope.nonce !== expectedNonce
+  ) {
+    return null;
+  }
+
+  const ports = event.ports;
+  if (!ports || ports.length !== 1) return null;
+  const port = ports[0];
+  if (
+    !port ||
+    typeof port.postMessage !== "function" ||
+    typeof port.close !== "function"
+  ) {
+    return null;
+  }
+
+  return port;
+}
+
+/**
+ * Host validator for operational messages arriving strictly over the bound
+ * private `MessagePort` established during the one-time `bridge-init` handshake:
+ * 1. Plain-object envelope check.
+ * 2. Channel + 128-bit nonce equality check.
+ * 3. Strict message type whitelist.
+ * 4. Per-field finite number bounds & Unicode code-point truncation.
+ */
+export function parseBridgeMessage(
+  event: Pick<MessageEvent, "data">,
+  expectedNonce: string,
+): ParsedBridgeMessage | null {
   if (!expectedNonce || expectedNonce.length < 16) return null;
 
   const data: unknown = event.data;

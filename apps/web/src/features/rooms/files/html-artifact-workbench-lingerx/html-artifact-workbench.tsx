@@ -22,6 +22,7 @@ import {
   useContext,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -42,6 +43,7 @@ import type { TeamHubCurrentIdentity } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { hasOpenModalDialog } from "@/lib/modal-presence";
 
 import { verifyArtifactDownloadIntegrity } from "../artifact-download-integrity";
 import { formatSafePreviewLoadError } from "../artifact-preview-loader";
@@ -57,6 +59,7 @@ import {
   HTML_WORKBENCH_MAX_ERRORS,
   HTML_WORKBENCH_MAX_PINS,
   HTML_WORKBENCH_MAX_SOURCE_BYTES,
+  parseBridgeInitHandshake,
   parseBridgeMessage,
   runtimeErrorFingerprint,
   type CapturedRuntimeError,
@@ -431,6 +434,7 @@ async function deliverPromptWithFallback(options: {
 
 function useWorkbenchBridge({
   iframeRef,
+  instrumentedSrcDoc,
   isInstrumented,
   mode,
   nonce,
@@ -439,6 +443,7 @@ function useWorkbenchBridge({
   onScroll,
 }: {
   readonly iframeRef: RefObject<HTMLIFrameElement | null>;
+  readonly instrumentedSrcDoc: string | null;
   readonly isInstrumented: boolean;
   readonly mode: WorkbenchInteractionMode;
   readonly nonce: string;
@@ -452,38 +457,41 @@ function useWorkbenchBridge({
   ) => void;
   readonly onScroll: (scroll: SandboxScrollPayload) => void;
 }) {
-  const postMode = useCallback(
-    (nextMode: WorkbenchInteractionMode) => {
-      if (!isInstrumented) return;
-      const frameWindow = iframeRef.current?.contentWindow;
-      if (!frameWindow) return;
-      try {
-        frameWindow.postMessage(
-          {
-            channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
-            mode: nextMode,
-            nonce,
-            type: "set-mode",
-          },
-          "*",
-        );
-      } catch {
-        // Sandboxed frame may still be initializing; ready handshake resends mode.
-      }
-    },
-    [iframeRef, isInstrumented, nonce],
-  );
+  const bridgePortRef = useRef<MessagePort | null>(null);
+  const handshakeLockedRef = useRef(false);
+
+  const closeBridgePort = useCallback(() => {
+    const activePort = bridgePortRef.current;
+    if (!activePort) return;
+    activePort.onmessage = null;
+    try {
+      activePort.close();
+    } catch {
+      // Ignore already-closed port errors during teardown.
+    }
+    bridgePortRef.current = null;
+  }, []);
+
+  const postMode = useCallback((nextMode: WorkbenchInteractionMode) => {
+    const port = bridgePortRef.current;
+    if (!port) return;
+    try {
+      port.postMessage({
+        channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+        mode: nextMode,
+        type: "set-mode",
+      });
+    } catch {
+      // Port may close concurrently during reload or unmount.
+    }
+  }, []);
 
   useEffect(() => {
     postMode(mode);
   }, [mode, postMode]);
 
-  const onMessage = useEffectEvent((event: MessageEvent) => {
-    const parsed = parseBridgeMessage(
-      event,
-      iframeRef.current?.contentWindow ?? null,
-      nonce,
-    );
+  const onPortMessage = useEffectEvent((event: MessageEvent) => {
+    const parsed = parseBridgeMessage(event, nonce);
     if (!parsed) return;
     if (parsed.type === "ready") {
       onScroll(parsed.payload);
@@ -518,11 +526,44 @@ function useWorkbenchBridge({
     );
   });
 
-  useEffect(() => {
-    if (!isInstrumented) return;
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, [isInstrumented]);
+  const onHandshake = useEffectEvent((event: MessageEvent) => {
+    if (handshakeLockedRef.current) return;
+    const port = parseBridgeInitHandshake(
+      event,
+      iframeRef.current?.contentWindow ?? null,
+      nonce,
+    );
+    if (!port) return;
+
+    handshakeLockedRef.current = true;
+    window.removeEventListener("message", onHandshake);
+    closeBridgePort();
+    bridgePortRef.current = port;
+    port.onmessage = (portEvent) => {
+      if (bridgePortRef.current !== port) return;
+      onPortMessage(portEvent);
+    };
+    if (typeof port.start === "function") {
+      try {
+        port.start();
+      } catch {
+        // Ignore runtimes where assigning onmessage already started the port.
+      }
+    }
+    postMode(mode);
+  });
+
+  useLayoutEffect(() => {
+    closeBridgePort();
+    handshakeLockedRef.current = false;
+    if (!isInstrumented || !instrumentedSrcDoc) return;
+    window.addEventListener("message", onHandshake);
+    return () => {
+      window.removeEventListener("message", onHandshake);
+      closeBridgePort();
+      handshakeLockedRef.current = false;
+    };
+  }, [closeBridgePort, instrumentedSrcDoc, isInstrumented, nonce]);
 }
 
 function useWorkbenchShortcuts({
@@ -542,6 +583,7 @@ function useWorkbenchShortcuts({
 }) {
   const onCaptureKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (isImeKeyEvent(event)) return;
+    if (hasOpenModalDialog()) return;
     if (event.key === "Escape") {
       if (hasOpenBubble) {
         event.preventDefault();
@@ -602,8 +644,10 @@ function useWorkbenchAnnotations({
   const [editingPinId, setEditingPinId] = useState<string | null>(null);
   const [bubbleText, setBubbleText] = useState("");
   const bubbleTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const committingPinRef = useRef(false);
 
   useEffect(() => {
+    committingPinRef.current = false;
     if (draftPin !== null || editingPinId !== null) {
       bubbleTextareaRef.current?.focus();
     }
@@ -620,24 +664,28 @@ function useWorkbenchAnnotations({
       showNotice("error", translate(m.maxPinsReached));
       return;
     }
+    committingPinRef.current = false;
     setEditingPinId(null);
     setDraftPin(pick);
     setBubbleText("");
   };
 
   const openPinForEdit = (pin: HtmlWorkbenchPin) => {
+    committingPinRef.current = false;
     setDraftPin(null);
     setEditingPinId(pin.id);
     setBubbleText(pin.comment);
   };
 
   const commitPinBubble = () => {
+    if (committingPinRef.current) return;
     const trimmed = bubbleText.trim();
     if (!trimmed) {
       closePinBubble();
       return;
     }
     if (editingPinId) {
+      committingPinRef.current = true;
       setPins((current) =>
         current.map((pin) =>
           pin.id === editingPinId ? { ...pin, comment: trimmed } : pin,
@@ -647,6 +695,7 @@ function useWorkbenchAnnotations({
       return;
     }
     if (draftPin) {
+      committingPinRef.current = true;
       const nextPin: HtmlWorkbenchPin = {
         ...draftPin,
         comment: trimmed,
@@ -814,6 +863,7 @@ function HtmlArtifactWorkbenchInner({
 
   useWorkbenchBridge({
     iframeRef,
+    instrumentedSrcDoc,
     isInstrumented,
     mode,
     nonce,

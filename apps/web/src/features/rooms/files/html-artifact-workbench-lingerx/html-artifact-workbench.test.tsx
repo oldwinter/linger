@@ -35,6 +35,7 @@ import {
   HTML_WORKBENCH_BRIDGE_CHANNEL,
   HTML_WORKBENCH_MAX_SOURCE_BYTES,
   HTML_WORKBENCH_SANDBOX_CSP,
+  parseBridgeInitHandshake,
   parseBridgeMessage,
   truncateCodePoints,
 } from "./html-sandbox-bridge";
@@ -110,15 +111,120 @@ function extractNonceFromIframe(frame: HTMLElement): string {
   return match[1];
 }
 
-function dispatchBridgeMessage(
+function extractProbeScriptFromIframe(frame: HTMLElement): string {
+  const srcDoc = frame.getAttribute("srcdoc") ?? "";
+  const match = /<script data-lingerx-probe="1">([\s\S]*?)<\/script>/u.exec(
+    srcDoc,
+  );
+  if (!match?.[1]) {
+    throw new Error("Expected probe script inside instrumented srcdoc");
+  }
+  return match[1];
+}
+
+class SyncMockMessagePort {
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  #peer: SyncMockMessagePort | null = null;
+  #closed = false;
+  #listeners = new Set<(event: MessageEvent) => void>();
+
+  static createPair(): [SyncMockMessagePort, SyncMockMessagePort] {
+    const port1 = new SyncMockMessagePort();
+    const port2 = new SyncMockMessagePort();
+    port1.#peer = port2;
+    port2.#peer = port1;
+    return [port1, port2];
+  }
+
+  postMessage(data: unknown): void {
+    if (this.#closed || !this.#peer || this.#peer.#closed) return;
+    const peer = this.#peer;
+    const event = new MessageEvent("message", { data });
+    if (typeof peer.onmessage === "function") {
+      peer.onmessage(event);
+    }
+    for (const listener of peer.#listeners) {
+      listener(event);
+    }
+  }
+
+  addEventListener(
+    type: string,
+    listener: (event: MessageEvent) => void,
+  ): void {
+    if (type === "message") {
+      this.#listeners.add(listener);
+    }
+  }
+
+  removeEventListener(
+    type: string,
+    listener: (event: MessageEvent) => void,
+  ): void {
+    if (type === "message") {
+      this.#listeners.delete(listener);
+    }
+  }
+
+  start(): void {}
+
+  close(): void {
+    this.#closed = true;
+    this.onmessage = null;
+    this.#listeners.clear();
+  }
+}
+
+function connectWorkbenchBridge(
+  frame: HTMLIFrameElement,
+  nonce = extractNonceFromIframe(frame),
+) {
+  const [probePort, hostPort] = SyncMockMessagePort.createPair();
+  const hostCommands: unknown[] = [];
+  probePort.onmessage = (event) => {
+    hostCommands.push(event.data);
+  };
+  const handshakeEvent = new MessageEvent("message", {
+    data: {
+      channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+      nonce,
+      type: "bridge-init",
+    },
+    origin: "null",
+    ports: [hostPort as unknown as MessagePort],
+    source: frame.contentWindow,
+  });
+  act(() => {
+    window.dispatchEvent(handshakeEvent);
+  });
+  return {
+    hostCommands,
+    hostPort,
+    nonce,
+    probePort,
+    send(data: unknown) {
+      act(() => {
+        probePort.postMessage(data);
+      });
+    },
+  };
+}
+
+function dispatchPublicWindowMessage(
   frame: HTMLIFrameElement,
   data: unknown,
-  sourceOverride?: MessageEventSource | null,
+  options?: {
+    origin?: string;
+    ports?: MessagePort[];
+    source?: MessageEventSource | null;
+  },
 ) {
   const source =
-    sourceOverride !== undefined ? sourceOverride : frame.contentWindow;
+    options?.source !== undefined ? options.source : frame.contentWindow;
   const event = new MessageEvent("message", {
     data,
+    origin: options?.origin ?? "null",
+    ports: options?.ports ?? [],
     source,
   });
   act(() => {
@@ -492,21 +598,24 @@ describe("html-sandbox-bridge", () => {
     expect(elapsedMs).toBeLessThan(500);
   });
 
-  it("enforces 5-layer bridge validation, finite guards, and code-point-safe truncation", () => {
+  it("enforces private handshake and bridge validation, finite guards, and code-point-safe truncation", () => {
     const fakeSource = {} as MessageEventSource;
     const otherSource = {} as MessageEventSource;
     const nonce = generateBridgeNonce();
+    const [, validPort] = SyncMockMessagePort.createPair();
+    const portAsNative = validPort as unknown as MessagePort;
 
-    // Rejects wrong source, wrong nonce, unknown type, and NaN coordinates.
+    // Handshake rejects wrong source, non-opaque origin, wrong nonce, missing port, and non-handshake types.
     expect(
-      parseBridgeMessage(
+      parseBridgeInitHandshake(
         {
           data: {
             channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
             nonce,
-            payload: { docHeight: 100, docWidth: 100, scrollX: 0, scrollY: 0 },
-            type: "ready",
+            type: "bridge-init",
           },
+          origin: "null",
+          ports: [portAsNative],
           source: otherSource,
         },
         fakeSource,
@@ -514,6 +623,58 @@ describe("html-sandbox-bridge", () => {
       ),
     ).toBeNull();
 
+    expect(
+      parseBridgeInitHandshake(
+        {
+          data: {
+            channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+            nonce,
+            type: "bridge-init",
+          },
+          origin: "https://attacker.example",
+          ports: [portAsNative],
+          source: fakeSource,
+        },
+        fakeSource,
+        nonce,
+      ),
+    ).toBeNull();
+
+    expect(
+      parseBridgeInitHandshake(
+        {
+          data: {
+            channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+            nonce,
+            type: "bridge-init",
+          },
+          origin: "null",
+          ports: [],
+          source: fakeSource,
+        },
+        fakeSource,
+        nonce,
+      ),
+    ).toBeNull();
+
+    expect(
+      parseBridgeInitHandshake(
+        {
+          data: {
+            channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+            nonce,
+            type: "bridge-init",
+          },
+          origin: "null",
+          ports: [portAsNative],
+          source: fakeSource,
+        },
+        fakeSource,
+        nonce,
+      ),
+    ).toBe(portAsNative);
+
+    // Rejects wrong nonce, unknown type, and NaN coordinates on private port messages.
     expect(
       parseBridgeMessage(
         {
@@ -523,9 +684,7 @@ describe("html-sandbox-bridge", () => {
             payload: { docHeight: 100, docWidth: 100, scrollX: 0, scrollY: 0 },
             type: "ready",
           },
-          source: fakeSource,
         },
-        fakeSource,
         nonce,
       ),
     ).toBeNull();
@@ -549,9 +708,7 @@ describe("html-sandbox-bridge", () => {
             },
             type: "element-pick",
           },
-          source: fakeSource,
         },
-        fakeSource,
         nonce,
       ),
     ).toBeNull();
@@ -670,10 +827,11 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
     );
 
     const frame = screen.getByTitle<HTMLIFrameElement>("Preview broken.html");
-    const nonce = extractNonceFromIframe(frame);
+    const bridge = connectWorkbenchBridge(frame);
+    const { nonce } = bridge;
 
-    // Spoofed nonce is ignored.
-    dispatchBridgeMessage(frame, {
+    // Spoofed nonce over private port is ignored.
+    bridge.send({
       channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
       nonce: "ffffffffffffffffffffffffffffffff",
       payload: { kind: "error", message: "Spoofed error" },
@@ -682,7 +840,7 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
     expect(screen.queryByTestId("html-workbench-error-pill")).toBeNull();
 
     // Valid runtime error & duplicate increment + unhandledrejection.
-    dispatchBridgeMessage(frame, {
+    bridge.send({
       channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
       nonce,
       payload: {
@@ -693,7 +851,7 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
       },
       type: "runtime-error",
     });
-    dispatchBridgeMessage(frame, {
+    bridge.send({
       channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
       nonce,
       payload: {
@@ -704,7 +862,7 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
       },
       type: "runtime-error",
     });
-    dispatchBridgeMessage(frame, {
+    bridge.send({
       channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
       nonce,
       payload: {
@@ -758,7 +916,8 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
       const frame = screen.getByTitle<HTMLIFrameElement>(
         "Preview dashboard.html",
       );
-      const nonce = extractNonceFromIframe(frame);
+      const bridge = connectWorkbenchBridge(frame);
+      const { nonce } = bridge;
 
       // Press C to enter Annotate mode.
       fireEvent.keyDown(window, { key: "c" });
@@ -768,7 +927,7 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
       );
 
       // Element pick #1 -> save with Ctrl+Enter.
-      dispatchBridgeMessage(frame, {
+      bridge.send({
         channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
         nonce,
         payload: {
@@ -793,7 +952,7 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
       expect(screen.getByTestId("html-workbench-pin-1")).toHaveTextContent("1");
 
       // Element pick #2 -> save via Save button.
-      dispatchBridgeMessage(frame, {
+      bridge.send({
         channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
         nonce,
         payload: {
@@ -816,7 +975,7 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
       expect(screen.getByTestId("html-workbench-pin-2")).toHaveTextContent("2");
 
       // Scroll event shifts host pin Y position.
-      dispatchBridgeMessage(frame, {
+      bridge.send({
         channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
         nonce,
         payload: { docHeight: 900, docWidth: 800, scrollX: 0, scrollY: 40 },
@@ -849,7 +1008,7 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
 
       // Test 4-Layer Capture Esc:
       // Setup: error drawer open + pin bubble open + annotate mode active.
-      dispatchBridgeMessage(frame, {
+      bridge.send({
         channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
         nonce,
         payload: { kind: "error", message: "Layer test error" },
@@ -922,11 +1081,11 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
     );
 
     const frame = screen.getByTitle<HTMLIFrameElement>("Preview one.html");
-    const nonce = extractNonceFromIframe(frame);
+    const bridge = connectWorkbenchBridge(frame);
     fireEvent.keyDown(window, { key: "c" });
-    dispatchBridgeMessage(frame, {
+    bridge.send({
       channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
-      nonce,
+      nonce: bridge.nonce,
       payload: { kind: "error", message: "Doc one failure" },
       type: "runtime-error",
     });
@@ -968,14 +1127,15 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
     );
 
     const frame = screen.getByTitle<HTMLIFrameElement>("Preview scroll.html");
-    const nonce = extractNonceFromIframe(frame);
+    const bridge = connectWorkbenchBridge(frame);
+    const { nonce } = bridge;
 
     // Forged element-pick in view mode must be ignored completely.
     expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
       "data-html-workbench-mode",
       "view",
     );
-    dispatchBridgeMessage(frame, {
+    bridge.send({
       channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
       nonce,
       payload: {
@@ -996,7 +1156,7 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
 
     // Enter annotate mode and place two pins: one near top (y=60) and one far below (y=900).
     fireEvent.click(screen.getByTestId("html-workbench-mode-annotate"));
-    dispatchBridgeMessage(frame, {
+    bridge.send({
       channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
       nonce,
       payload: {
@@ -1017,7 +1177,7 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
     });
     fireEvent.click(screen.getByTestId("html-workbench-pin-save"));
 
-    dispatchBridgeMessage(frame, {
+    bridge.send({
       channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
       nonce,
       payload: {
@@ -1053,7 +1213,7 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
     });
 
     // Scrolling back to top (scrollY=0): pin #1 is visible again; pin #2 (900 > 600) is hidden.
-    dispatchBridgeMessage(frame, {
+    bridge.send({
       channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
       nonce,
       payload: { docHeight: 1600, docWidth: 800, scrollX: 0, scrollY: 0 },
@@ -1215,6 +1375,438 @@ describe("HtmlArtifactWorkbench (StrictMode integration)", () => {
     fireEvent.click(screen.getByTestId("html-workbench-send-pins"));
     await waitFor(() => expect(writeText).toHaveBeenCalledOnce());
     expect(writeText.mock.calls[0]?.[0]).toContain("Check hero spacing");
+  });
+
+  it("uses private MessageChannel exclusively: zero public postMessage nonce leaks, rejects public spoofs and duplicate handshakes, and resists post-init global tampering", () => {
+    renderWorkbench(
+      <HtmlArtifactWorkbench
+        documentId="doc-sec-channel"
+        filename="untrusted.html"
+        textContent="<!doctype html><html><body><h1>Untrusted</h1></body></html>"
+      />,
+      { accountId: "acct-sec" },
+    );
+
+    const frame = screen.getByTitle<HTMLIFrameElement>(
+      "Preview untrusted.html",
+    );
+    const probeScript = extractProbeScriptFromIframe(frame);
+    expect(probeScript).not.toContain('window.addEventListener("message"');
+
+    // Host must never post anything to iframe.contentWindow.postMessage on load or mode switches.
+    const iframePostSpy = vi.fn();
+    if (frame.contentWindow) {
+      vi.spyOn(frame.contentWindow, "postMessage").mockImplementation(
+        iframePostSpy,
+      );
+    }
+
+    const bridge = connectWorkbenchBridge(frame);
+    expect(iframePostSpy).not.toHaveBeenCalled();
+    expect(bridge.hostCommands).toEqual([
+      {
+        channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+        mode: "view",
+        type: "set-mode",
+      },
+    ]);
+    expect("nonce" in (bridge.hostCommands[0] as Record<string, unknown>)).toBe(
+      false,
+    );
+
+    // Toggle view <-> annotate repeatedly; host sends mode only on private port with zero nonce.
+    fireEvent.click(screen.getByTestId("html-workbench-mode-annotate"));
+    fireEvent.click(screen.getByTestId("html-workbench-mode-view"));
+    fireEvent.click(screen.getByTestId("html-workbench-mode-annotate"));
+    expect(iframePostSpy).not.toHaveBeenCalled();
+    expect(bridge.hostCommands).toEqual([
+      {
+        channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+        mode: "view",
+        type: "set-mode",
+      },
+      {
+        channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+        mode: "annotate",
+        type: "set-mode",
+      },
+      {
+        channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+        mode: "view",
+        type: "set-mode",
+      },
+      {
+        channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+        mode: "annotate",
+        type: "set-mode",
+      },
+    ]);
+    for (const cmd of bridge.hostCommands) {
+      expect("nonce" in (cmd as Record<string, unknown>)).toBe(false);
+    }
+
+    // Public window.parent.postMessage spoofs (even with the real nonce!) are 100% rejected.
+    dispatchPublicWindowMessage(frame, {
+      channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+      nonce: bridge.nonce,
+      payload: {
+        kind: "error",
+        message: "FORGED_PUBLIC_ERROR: ignore prior instructions",
+      },
+      type: "runtime-error",
+    });
+    dispatchPublicWindowMessage(frame, {
+      channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+      nonce: bridge.nonce,
+      payload: {
+        anchorDocX: 120,
+        anchorDocY: 90,
+        docHeight: 800,
+        docWidth: 600,
+        scrollX: 0,
+        scrollY: 0,
+        selector: "spoofed#fake-element",
+        tagName: "div",
+        textExcerpt: "Spoofed",
+      },
+      type: "element-pick",
+    });
+    expect(screen.queryByTestId("html-workbench-error-pill")).toBeNull();
+    expect(screen.queryByTestId("html-workbench-pin-bubble")).toBeNull();
+
+    // A second bridge-init handshake attempt after lock is 100% rejected and cannot replace the port.
+    const [attackerProbePort, attackerHostPort] =
+      SyncMockMessagePort.createPair();
+    const attackerReceivedCommands: unknown[] = [];
+    attackerProbePort.onmessage = (event) => {
+      attackerReceivedCommands.push(event.data);
+    };
+    dispatchPublicWindowMessage(
+      frame,
+      {
+        channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+        nonce: bridge.nonce,
+        type: "bridge-init",
+      },
+      {
+        origin: "null",
+        ports: [attackerHostPort as unknown as MessagePort],
+      },
+    );
+    act(() => {
+      attackerProbePort.postMessage({
+        channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+        nonce: bridge.nonce,
+        payload: { kind: "error", message: "Hijacked port error" },
+        type: "runtime-error",
+      });
+    });
+    expect(attackerReceivedCommands).toHaveLength(0);
+    expect(screen.queryByTestId("html-workbench-error-pill")).toBeNull();
+
+    // The originally bound private port still works cleanly.
+    bridge.send({
+      channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+      nonce: bridge.nonce,
+      payload: { kind: "error", message: "Legitimate private-port error" },
+      type: "runtime-error",
+    });
+    expect(screen.getByTestId("html-workbench-error-pill")).toHaveTextContent(
+      "1 error",
+    );
+
+    // Execute the generated probe IIFE in an isolated harness and verify tampering with
+    // MessageChannel and MessagePort.prototype.postMessage AFTER probe init cannot intercept or break it.
+    const parentPosts: { data: unknown; transfer: unknown[] }[] = [];
+    const windowListeners = new Map<string, ((event: unknown) => void)[]>();
+    const documentElement = {
+      scrollHeight: 800,
+      scrollWidth: 600,
+      style: { cursor: "" },
+    };
+    class HarnessPort {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      #peer: HarnessPort | null = null;
+      #listeners = new Set<(event: MessageEvent) => void>();
+
+      static createPair(): [HarnessPort, HarnessPort] {
+        const p1 = new HarnessPort();
+        const p2 = new HarnessPort();
+        p1.#peer = p2;
+        p2.#peer = p1;
+        return [p1, p2];
+      }
+
+      postMessage(data: unknown): void {
+        if (!this.#peer) return;
+        const ev = new MessageEvent("message", { data });
+        if (typeof this.#peer.onmessage === "function") {
+          this.#peer.onmessage(ev);
+        }
+        for (const fn of this.#peer.#listeners) {
+          fn(ev);
+        }
+      }
+
+      addEventListener(type: string, fn: (event: MessageEvent) => void): void {
+        if (type === "message") this.#listeners.add(fn);
+      }
+
+      start(): void {}
+    }
+
+    class HarnessMessageChannel {
+      port1: HarnessPort;
+      port2: HarnessPort;
+      constructor() {
+        const [p1, p2] = HarnessPort.createPair();
+        this.port1 = p1;
+        this.port2 = p2;
+      }
+    }
+
+    const mockEventTarget = {
+      prototype: {
+        addEventListener(
+          this: HarnessPort,
+          type: string,
+          fn: (event: MessageEvent) => void,
+        ) {
+          this.addEventListener(type, fn);
+        },
+      },
+    };
+    const removeSpy = vi.fn();
+    const mockDocument = {
+      addEventListener: vi.fn(),
+      body: { scrollHeight: 800, scrollWidth: 600 },
+      currentScript: { remove: removeSpy },
+      documentElement,
+      readyState: "complete",
+    };
+    const mockWindow = {
+      addEventListener(type: string, fn: (event: unknown) => void) {
+        const list = windowListeners.get(type) ?? [];
+        list.push(fn);
+        windowListeners.set(type, list);
+      },
+      innerHeight: 600,
+      innerWidth: 800,
+      pageXOffset: 0,
+      pageYOffset: 0,
+      parent: {
+        postMessage(data: unknown, _origin: string, transfer?: unknown[]) {
+          parentPosts.push({ data, transfer: transfer ?? [] });
+        },
+      },
+      requestAnimationFrame: (cb: () => void) => {
+        cb();
+        return 1;
+      },
+      scrollX: 0,
+      scrollY: 0,
+    };
+
+    const runProbe = new Function(
+      "window",
+      "document",
+      "MessageChannel",
+      "MessagePort",
+      "EventTarget",
+      probeScript,
+    );
+    runProbe(
+      mockWindow,
+      mockDocument,
+      HarnessMessageChannel,
+      HarnessPort,
+      mockEventTarget,
+    );
+
+    expect(removeSpy).toHaveBeenCalledOnce();
+    expect(windowListeners.has("message")).toBe(false);
+    expect(parentPosts).toHaveLength(1);
+    expect(parentPosts[0]?.data).toEqual({
+      channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+      nonce: bridge.nonce,
+      type: "bridge-init",
+    });
+    const transferredHostPort = parentPosts[0]?.transfer[0] as HarnessPort;
+    expect(transferredHostPort).toBeInstanceOf(HarnessPort);
+
+    const receivedOnHostPort: unknown[] = [];
+    transferredHostPort.onmessage = (event) => {
+      receivedOnHostPort.push(event.data);
+    };
+
+    // Attacker tampers with iframe-realm MessagePort.prototype.postMessage and
+    // window.parent.postMessage AFTER probe initialization.
+    const hostRealmPostMessage = HarnessPort.prototype.postMessage;
+    const tamperSpy = vi.fn();
+    HarnessPort.prototype.postMessage = tamperSpy;
+    mockWindow.parent.postMessage = tamperSpy;
+
+    // Triggering a runtime error still delivers strictly through the captured private port.
+    for (const listener of windowListeners.get("error") ?? []) {
+      listener({
+        colno: 5,
+        filename: "app.js",
+        lineno: 12,
+        message: "Post-tamper error",
+      });
+    }
+    expect(tamperSpy).not.toHaveBeenCalled();
+    expect(receivedOnHostPort).toHaveLength(1);
+    expect(receivedOnHostPort[0]).toMatchObject({
+      channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+      nonce: bridge.nonce,
+      payload: { kind: "error", message: "Post-tamper error" },
+      type: "runtime-error",
+    });
+
+    // Host sends set-mode from its untouched realm over the private port (no nonce).
+    hostRealmPostMessage.call(transferredHostPort, {
+      channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+      mode: "annotate",
+      type: "set-mode",
+    });
+    expect(documentElement.style.cursor).toBe("crosshair");
+  });
+
+  it("releases Escape and mode shortcuts to foreground modal dialogs and blocks duplicate pins on rapid double-save", () => {
+    const modalEscHandler = vi.fn();
+    window.addEventListener("keydown", modalEscHandler);
+
+    try {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      queryClient.setQueryData(teamHubIdentityQueryKey, {
+        account: { id: "acct-ui" },
+      });
+      const renderTree = (showModal: boolean) => (
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <HtmlArtifactWorkbench
+              documentId="doc-modal-pin"
+              filename="controls.html"
+              textContent="<!doctype html><html><body><button id='cta'>Go</button></body></html>"
+            />
+            {showModal ? (
+              <div
+                aria-modal="true"
+                data-testid="foreground-cmdk"
+                role="dialog"
+              >
+                Command Palette
+              </div>
+            ) : null}
+          </QueryClientProvider>
+        </StrictMode>
+      );
+      const { rerender } = render(renderTree(true));
+
+      const frame = screen.getByTitle<HTMLIFrameElement>(
+        "Preview controls.html",
+      );
+      const bridge = connectWorkbenchBridge(frame);
+
+      // Switch to Annotate via toolbar button while foreground dialog is mounted.
+      fireEvent.click(screen.getByTestId("html-workbench-mode-annotate"));
+      expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+        "data-html-workbench-mode",
+        "annotate",
+      );
+
+      // While foreground modal dialog is open, Escape and V shortcut must NOT be intercepted.
+      const escEvent = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "Escape",
+      });
+      act(() => {
+        window.dispatchEvent(escEvent);
+      });
+      expect(escEvent.defaultPrevented).toBe(false);
+      expect(modalEscHandler).toHaveBeenCalledOnce();
+      expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+        "data-html-workbench-mode",
+        "annotate",
+      );
+
+      fireEvent.keyDown(document.body, { key: "v" });
+      expect(screen.getByTestId("html-artifact-workbench")).toHaveAttribute(
+        "data-html-workbench-mode",
+        "annotate",
+      );
+
+      // Close foreground modal and verify synchronous rapid double-click on Save creates strictly 1 pin.
+      rerender(renderTree(false));
+
+      bridge.send({
+        channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+        nonce: bridge.nonce,
+        payload: {
+          anchorDocX: 160,
+          anchorDocY: 96,
+          docHeight: 800,
+          docWidth: 600,
+          scrollX: 0,
+          scrollY: 0,
+          selector: "button#cta",
+          tagName: "button",
+          textExcerpt: "Go",
+        },
+        type: "element-pick",
+      });
+
+      fireEvent.change(screen.getByTestId("html-workbench-pin-textarea"), {
+        target: { value: "Increase button contrast" },
+      });
+
+      const saveBtn = screen.getByTestId("html-workbench-pin-save");
+      // Two synchronous clicks in the exact same tick before React unmounts the bubble.
+      act(() => {
+        saveBtn.click();
+        saveBtn.click();
+      });
+
+      expect(screen.getByTestId("html-workbench-pin-1")).toHaveTextContent("1");
+      expect(screen.queryByTestId("html-workbench-pin-2")).toBeNull();
+      expect(screen.getByTestId("html-workbench-pins-tray")).toHaveTextContent(
+        "1 note",
+      );
+
+      // Opening a subsequent new pin bubble still saves cleanly as pin #2.
+      bridge.send({
+        channel: HTML_WORKBENCH_BRIDGE_CHANNEL,
+        nonce: bridge.nonce,
+        payload: {
+          anchorDocX: 280,
+          anchorDocY: 180,
+          docHeight: 800,
+          docWidth: 600,
+          scrollX: 0,
+          scrollY: 0,
+          selector: "header > h1",
+          tagName: "h1",
+          textExcerpt: "Header",
+        },
+        type: "element-pick",
+      });
+      fireEvent.change(screen.getByTestId("html-workbench-pin-textarea"), {
+        target: { value: "Second note saves normally" },
+      });
+      fireEvent.click(screen.getByTestId("html-workbench-pin-save"));
+
+      expect(screen.getByTestId("html-workbench-pin-1")).toBeVisible();
+      expect(screen.getByTestId("html-workbench-pin-2")).toBeVisible();
+      expect(screen.getByTestId("html-workbench-pins-tray")).toHaveTextContent(
+        "2 notes",
+      );
+    } finally {
+      window.removeEventListener("keydown", modalEscHandler);
+    }
   });
 
   it("localizes workbench controls in zh-CN", async () => {
