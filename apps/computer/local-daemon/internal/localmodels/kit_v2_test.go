@@ -2,6 +2,7 @@ package localmodels
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -42,8 +44,18 @@ type builtTestV2Kit struct {
 	pycSourceMtime uint32
 }
 
+var windowsV2RuntimeArchiveCache sync.Map
+
 func buildRunnableV2RuntimeArchive(t *testing.T, rtVersion string, pyCfg fakeKitPythonConfig) builtTestV2Runtime {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		if cached, ok := windowsV2RuntimeArchiveCache.Load(rtVersion); ok {
+			rt := cached.(builtTestV2Runtime)
+			rt.archiveBytes = bytes.Clone(rt.archiveBytes)
+			rt.pyBytes = bytes.Clone(rt.pyBytes)
+			return rt
+		}
+	}
 	target := CurrentKitTarget()
 	parts := strings.SplitN(target, "-", 2)
 	pythonRel, pyBytes, _ := makeFakeKitPythonAndModuleFiles(t, pyCfg)
@@ -80,7 +92,7 @@ func buildRunnableV2RuntimeArchive(t *testing.T, rtVersion string, pyCfg fakeKit
 	if err != nil {
 		t.Fatal(err)
 	}
-	return builtTestV2Runtime{
+	built := builtTestV2Runtime{
 		pkg:            pkg,
 		version:        rtVersion,
 		pythonRel:      pythonRel,
@@ -90,6 +102,13 @@ func buildRunnableV2RuntimeArchive(t *testing.T, rtVersion string, pyCfg fakeKit
 		archiveBytes:   raw,
 		pyBytes:        pyBytes,
 	}
+	if runtime.GOOS == "windows" {
+		cachedCopy := built
+		cachedCopy.archiveBytes = bytes.Clone(built.archiveBytes)
+		cachedCopy.pyBytes = bytes.Clone(built.pyBytes)
+		windowsV2RuntimeArchiveCache.LoadOrStore(rtVersion, cachedCopy)
+	}
+	return built
 }
 
 func buildRunnableV2ThinKitArchive(

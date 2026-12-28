@@ -358,6 +358,43 @@ func TestLegacyStreamBoundsWholeLinesAndFlushesOnExit(t *testing.T) {
 	}
 }
 
+func TestRemoveLegacyFilesRetriesAfterChildExit(t *testing.T) {
+	t.Parallel()
+	// Simulate an initially unremovable path (such as a Windows file held open
+	// by a detached child) using a non-empty directory that becomes removable
+	// right before the child exit channel closes.
+	target := filepath.Join(t.TempDir(), "held-output")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	blocker := filepath.Join(target, "lock")
+	if err := os.WriteFile(blocker, []byte("busy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	removeLegacyFiles(done, target)
+
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("target disappeared before child exit: %v", err)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	close(done)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("removeLegacyFiles did not remove %q after child exit", target)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestLibraryTailCapturesRedactedRateLimitedStderr(t *testing.T) {
 	var buf bytes.Buffer
 	prevLogger := slog.Default()

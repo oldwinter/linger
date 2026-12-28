@@ -760,4 +760,199 @@ describe("Personal Pulse Ideas & Moments chaos resilience (#967)", () => {
     );
     await waitFor(() => expect(goalPostCalls).toBe(2));
   });
+
+  it("enforces synchronous useRef locks on MomentsPage Refresh, Mark read, and per-moment Feedback under StrictMode and releases after settlement", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+
+    let refreshGets = 0;
+    let seenPosts = 0;
+    const feedbackPostsByKey = new Map<string, number>();
+
+    let resolveRefresh!: (res: unknown) => void;
+    let resolveSeen!: (res: unknown) => void;
+    const resolveFeedbackByKey = new Map<string, (res: unknown) => void>();
+
+    const buildEdition = (newCount: number): PersonalMomentsEdition => ({
+      dreaming_rules: [],
+      edition_slot: "morning",
+      focus_priorities: [],
+      generated_at: new Date().toISOString(),
+      headline: "Morning edition",
+      metrics: {
+        active_goals: 1,
+        active_proactive_rules: 0,
+        completed_work_items: 2,
+        fresh_ideas: 0,
+        locked_contracts: 1,
+        verified_checkpoints: 1,
+      },
+      moments: [
+        {
+          category: "agent_work",
+          is_new: newCount > 0,
+          key: "moment_alpha",
+          kind: "work_completed",
+          source_label: "Work Items",
+          summary: "First verified deliverable",
+          timestamp: new Date().toISOString(),
+          title: "Alpha Milestone",
+        },
+        {
+          category: "agent_work",
+          is_new: false,
+          key: "moment_beta",
+          kind: "work_completed",
+          source_label: "Work Items",
+          summary: "Second verified deliverable",
+          timestamp: new Date().toISOString(),
+          title: "Beta Milestone",
+        },
+      ],
+      new_count: newCount,
+      reference_day: "2026-12-27",
+      summary_narration: "Two deliverables ready.",
+    });
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      async (request) => {
+        if (request.query.get("refresh") === "true") {
+          refreshGets += 1;
+          if (refreshGets === 1) {
+            return await new Promise((resolve) => {
+              resolveRefresh = resolve;
+            });
+          }
+          return buildEdition(1);
+        }
+        return buildEdition(1);
+      },
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/moments/seen",
+      async () => {
+        seenPosts += 1;
+        if (seenPosts === 1) {
+          return await new Promise((resolve) => {
+            resolveSeen = resolve;
+          });
+        }
+        return { last_seen_at: new Date().toISOString() };
+      },
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/moments/feedback",
+      async (request) => {
+        const key = String(
+          (request.body as { readonly moment_key?: string } | undefined)
+            ?.moment_key ?? "",
+        );
+        const nextCount = (feedbackPostsByKey.get(key) ?? 0) + 1;
+        feedbackPostsByKey.set(key, nextCount);
+        if (nextCount === 1) {
+          return await new Promise((resolve) => {
+            resolveFeedbackByKey.set(key, resolve);
+          });
+        }
+        return {
+          action: "acknowledge",
+          moment_key: key,
+          recorded_clue: false,
+          saved_to_pocket_note: false,
+          updated_at: new Date().toISOString(),
+        } satisfies PersonalMomentFeedbackResponse;
+      },
+    );
+
+    renderRoute(runtime, `/t/${tenantId}/moments`, { strict: true });
+
+    expect(await screen.findByText("Alpha Milestone")).toBeVisible();
+    expect(screen.getByText("Beta Milestone")).toBeVisible();
+
+    // 1. Refresh synchronous double-click -> strictly 1 GET ?refresh=true; failure releases lock.
+    const refreshButton = screen.getByRole("button", {
+      name: translate(m.refresh),
+    });
+    act(() => {
+      refreshButton.click();
+      refreshButton.click();
+    });
+    await waitFor(() => expect(refreshGets).toBe(1));
+
+    await act(async () => {
+      resolveRefresh(teamHubErrorResponse(500, "internal_error", "boom"));
+      await Promise.resolve();
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      translate(m.momentsRefreshFailed),
+    );
+    fireEvent.click(refreshButton);
+    await waitFor(() => expect(refreshGets).toBe(2));
+
+    // 2. Mark read synchronous double-click -> strictly 1 POST /seen; failure releases lock.
+    const markReadButton = screen.getByRole("button", {
+      name: translate(m.markEditionRead),
+    });
+    act(() => {
+      markReadButton.click();
+      markReadButton.click();
+    });
+    await waitFor(() => expect(seenPosts).toBe(1));
+
+    await act(async () => {
+      resolveSeen(teamHubErrorResponse(500, "internal_error", "boom"));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(markReadButton).not.toBeDisabled());
+    fireEvent.click(markReadButton);
+    await waitFor(() => expect(seenPosts).toBe(2));
+
+    // 3. Feedback synchronous double-click on same moment -> strictly 1 POST;
+    //    different moment remains independently clickable; settlement releases lock.
+    const doneButtons = screen.getAllByRole("button", {
+      name: translate(m.feedbackAcknowledge),
+    });
+    expect(doneButtons).toHaveLength(2);
+    const alphaDone = doneButtons[0]!;
+    const betaDone = doneButtons[1]!;
+
+    act(() => {
+      alphaDone.click();
+      alphaDone.click();
+      betaDone.click();
+      betaDone.click();
+    });
+    await waitFor(() => {
+      expect(feedbackPostsByKey.get("moment_alpha")).toBe(1);
+      expect(feedbackPostsByKey.get("moment_beta")).toBe(1);
+    });
+
+    await act(async () => {
+      resolveFeedbackByKey.get("moment_alpha")?.({
+        moment_key: "moment_alpha",
+      });
+      resolveFeedbackByKey.get("moment_beta")?.(
+        teamHubErrorResponse(500, "internal_error", "boom"),
+      );
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(alphaDone).not.toBeDisabled();
+      expect(betaDone).not.toBeDisabled();
+    });
+
+    fireEvent.click(alphaDone);
+    fireEvent.click(betaDone);
+    await waitFor(() => {
+      expect(feedbackPostsByKey.get("moment_alpha")).toBe(2);
+      expect(feedbackPostsByKey.get("moment_beta")).toBe(2);
+    });
+  });
 });
