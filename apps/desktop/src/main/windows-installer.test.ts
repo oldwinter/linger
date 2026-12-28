@@ -1953,25 +1953,34 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
           normalizeWinPath(inst.daemonExe),
         );
 
-        // Direct invocation must also propagate real exit code even when an
-        // explicit ERRORLEVEL env var tries to shadow %ERRORLEVEL%.
-        const directRes = spawnSync(
-          "cmd.exe",
-          ["/d", "/c", "linger --exit-code 6"],
-          {
-            cwd: ws.probeCwd,
-            env: mergeWinEnv({
-              ERRORLEVEL: "0",
-              LINGER_TEST_PROBE_OUT: ws.probeOut,
-              PATH: `${inst.binDir};${getCurrentPath()}`,
-              PATHEXT: ".COM;.EXE;.BAT;.CMD",
-            }),
-            encoding: "utf8",
-            windowsHide: true,
-          },
-        );
-        expect(directRes.error).toBeUndefined();
-        expect(directRes.status).toBe(6);
+        // Direct invocation must also propagate real exit codes (0, 2, 6) even
+        // when an explicit ERRORLEVEL env var tries to shadow %ERRORLEVEL%.
+        for (const expectedCode of [0, 2, 6] as const) {
+          ws.clearProbe();
+          const directRes = spawnSync(
+            "cmd.exe",
+            ["/d", "/c", `linger --exit-code ${expectedCode}`],
+            {
+              cwd: ws.probeCwd,
+              env: mergeWinEnv({
+                ERRORLEVEL: expectedCode === 0 ? "99" : "0",
+                LINGER_TEST_PROBE_OUT: ws.probeOut,
+                PATH: `${inst.binDir};${getCurrentPath()}`,
+                PATHEXT: ".COM;.EXE;.BAT;.CMD",
+              }),
+              encoding: "utf8",
+              windowsHide: true,
+            },
+          );
+          expect(directRes.error).toBeUndefined();
+          expect(
+            directRes.status,
+            `direct exit code ${expectedCode} stderr: ${directRes.stderr}`,
+          ).toBe(expectedCode);
+          expect(normalizeWinPath(ws.readProbe().execPath)).toBe(
+            normalizeWinPath(inst.daemonExe),
+          );
+        }
       } finally {
         ws.cleanup();
       }
@@ -2025,6 +2034,11 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
         ]);
 
         // Enter linger.cmd with DelayedExpansion ON and literal !HIJACK_VAR! + %TEMP% in %*.
+        // Wrap the direct batch transfer in a parenthesized block because cmd.exe
+        // skips Phase 5 delayed expansion on a naked top-level batch call; the
+        // parentheses force caller-side !ARG_BANG! -> !HIJACK_VAR! and !ARG_PCT! -> %TEMP%
+        // BEFORE entering linger.cmd, proving linger.cmd's DisableDelayedExpansion
+        // blocks a second expansion pass.
         const callerDelayed = path.join(ws.probeCwd, "caller-delayed-arg.bat");
         writeFileSync(
           callerDelayed,
@@ -2034,7 +2048,9 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
             'set "ARG_BANG=!HIJACK_VAR!"',
             'set "ARG_PCT=%%TEMP%%"',
             "setlocal EnableDelayedExpansion",
-            'linger --bang "!ARG_BANG!" --env "!ARG_PCT!"',
+            "(",
+            '  linger --bang "!ARG_BANG!" --env "!ARG_PCT!"',
+            ")",
             "",
           ].join("\r\n"),
           "ascii",
@@ -2062,6 +2078,50 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
           "--env",
           "%TEMP%",
         ]);
+
+        // Also test `call linger` under EnableDelayedExpansion (which runs Phase 5
+        // in the caller before invoking linger.cmd and returns control afterward).
+        const callerCallDelayed = path.join(
+          ws.probeCwd,
+          "caller-call-delayed-arg.bat",
+        );
+        writeFileSync(
+          callerCallDelayed,
+          [
+            "@echo off",
+            "setlocal DisableDelayedExpansion",
+            'set "ARG_BANG=!HIJACK_VAR!"',
+            "setlocal EnableDelayedExpansion",
+            'call linger --bang "!ARG_BANG!" --env "%%%%TEMP%%%%"',
+            "",
+          ].join("\r\n"),
+          "ascii",
+        );
+        ws.clearProbe();
+        const resCallDelayed = spawnSync(
+          "cmd.exe",
+          ["/d", "/v:on", "/c", callerCallDelayed],
+          {
+            cwd: ws.probeCwd,
+            env,
+            encoding: "utf8",
+            windowsHide: true,
+          },
+        );
+        expect(resCallDelayed.error).toBeUndefined();
+        expect(resCallDelayed.status, `stderr: ${resCallDelayed.stderr}`).toBe(
+          0,
+        );
+        const probeCallDelayed = ws.readProbe();
+        expect(normalizeWinPath(probeCallDelayed.execPath)).toBe(
+          normalizeWinPath(inst.daemonExe),
+        );
+        expect(probeCallDelayed.argv).toEqual([
+          "--bang",
+          "!HIJACK_VAR!",
+          "--env",
+          "%TEMP%",
+        ]);
       } finally {
         ws.cleanup();
       }
@@ -2069,11 +2129,12 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
   );
 
   it.runIf(process.platform === "win32")(
-    "resolves CJK install dir under default console codepage, chcp 65001 (UTF-8), and chcp 936 when supported",
+    "resolves CJK install dir and CJK arguments under default console codepage, chcp 65001 (UTF-8), and chcp 936 when supported",
     () => {
       const ws = createProbeWorkspace();
       try {
         const inst = ws.installAt("dir_cjk_\u6d4b\u8bd5");
+        const cjkArg = "\u4e2d\u6587\u53c2\u6570";
         const env = mergeWinEnv({
           LINGER_TEST_PROBE_OUT: ws.probeOut,
           PATH: `${inst.binDir};${getCurrentPath()}`,
@@ -2097,21 +2158,21 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
           expect(probe.argv).toEqual(expectedArgv);
         };
 
-        runCmd("linger --version --cp default", [
+        runCmd(`linger --version --cp default --title "${cjkArg}"`, [
           "--version",
           "--cp",
           "default",
+          "--title",
+          cjkArg,
         ]);
-        runCmd("chcp 65001 >nul && linger --version --cp utf8", [
-          "--version",
-          "--cp",
-          "utf8",
-        ]);
-        runCmd("chcp 65001 >nul && lingerx --version --cp utf8x", [
-          "--version",
-          "--cp",
-          "utf8x",
-        ]);
+        runCmd(
+          `chcp 65001 >nul && linger --version --cp utf8 --title "${cjkArg}"`,
+          ["--version", "--cp", "utf8", "--title", cjkArg],
+        );
+        runCmd(
+          `chcp 65001 >nul && lingerx --version --cp utf8x --title "${cjkArg}"`,
+          ["--version", "--cp", "utf8x", "--title", cjkArg],
+        );
 
         const cp936Probe = spawnSync("cmd.exe", ["/d", "/c", "chcp 936 >nul"], {
           cwd: ws.probeCwd,
@@ -2120,11 +2181,10 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
           windowsHide: true,
         });
         if (cp936Probe.status === 0) {
-          runCmd("chcp 936 >nul && linger --version --cp cp936", [
-            "--version",
-            "--cp",
-            "cp936",
-          ]);
+          runCmd(
+            `chcp 936 >nul && linger --version --cp cp936 --title "${cjkArg}"`,
+            ["--version", "--cp", "cp936", "--title", cjkArg],
+          );
         }
       } finally {
         ws.cleanup();

@@ -803,8 +803,30 @@ describe("Cloudflare Worker routes, Ed25519 fail-closed, caching & security", ()
       "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LingerX",
     );
     expect(ps1).toContain("lingerx.cmd");
-    expect(ps1).toContain("setlocal DisableDelayedExpansion");
     expect(ps1).toContain("windows-x64-portable.zip");
+
+    // Scope CLI wrapper assertions specifically to $cmdWrapper and both
+    // WriteAllText calls so whole-file matches on $uninstallLines cannot mask
+    // a regression in linger.cmd / lingerx.cmd.
+    const cmdWrapperMatches = [
+      ...ps1.matchAll(/^\s*\$cmdWrapper\s*=\s*"([^\n]+)"\s*$/gm),
+    ];
+    expect(cmdWrapperMatches).toHaveLength(1);
+    const cmdWrapperLiteral = cmdWrapperMatches[0]?.[1] ?? "";
+    expect(cmdWrapperLiteral).toBe(
+      '@echo off`r`nsetlocal DisableDelayedExpansion`r`n`"%~dp0..\\resources\\computer\\linger-computer-daemon.exe`" cli %*`r`n',
+    );
+    expect(/^[\x20-\x7e]+$/.test(cmdWrapperLiteral)).toBe(true);
+    for (const cmdName of ["lingerx.cmd", "linger.cmd"] as const) {
+      expect(ps1).toContain(
+        `[System.IO.File]::WriteAllText((Join-Path $binDir '${cmdName}'), $cmdWrapper, [System.Text.Encoding]::ASCII)`,
+      );
+    }
+    const uninstallBlockMatch =
+      /\$uninstallLines\s*=\s*@\(([\s\S]*?)\n\s*\)/.exec(ps1);
+    expect(uninstallBlockMatch?.[1]).toContain(
+      "'setlocal DisableDelayedExpansion'",
+    );
 
     // Ensure no PowerShell-level `exit` statement exists (which would close the user's shell).
     const psLinesOutsideCmd = ps1

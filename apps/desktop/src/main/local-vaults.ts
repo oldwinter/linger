@@ -7,6 +7,7 @@ import {
   mkdirSync,
   readFileSync,
   readlinkSync,
+  rmdirSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -28,6 +29,11 @@ import type {
   DesktopLocalVaultStatus,
 } from "../shared/api.js";
 import type { VaultFileResolution } from "./deep-link.js";
+import {
+  isAbsolutePlatformPath,
+  isWindowsDeviceNamespacePath,
+  stripWindowsExtendedPrefix,
+} from "./local-models-storage.js";
 import { sanitizeXdgEnv } from "./open-url.js";
 import { validateWorkspaceGrantPath } from "./workspace-grants.js";
 
@@ -477,6 +483,7 @@ export interface LocalVaultsBridgeOptions {
   readonly openObsidianUri: (uri: string) => Promise<void>;
   readonly showItemInFolder: (filePath: string) => void;
   readonly resolveDaemonExecutable: () => string | Promise<string>;
+  readonly nodeExecutable?: string;
   readonly resolveTenantId?: () => string | undefined;
   readonly resolveOwnerActorId?: () => string | undefined;
   readonly resolveEnv?: () => NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
@@ -790,20 +797,24 @@ export class LocalVaultsBridge {
       : (this.#options.env ?? process.env);
     const daemonPath = await this.#options.resolveDaemonExecutable();
 
+    const localAppData =
+      platform === "win32"
+        ? (getEnvCaseInsensitive(env, "LOCALAPPDATA") ??
+          path.win32.join(home, "AppData", "Local"))
+        : "";
     const targetDir =
       platform === "win32"
-        ? path.win32.join(
-            env.LOCALAPPDATA ?? path.win32.join(home, "AppData", "Local"),
-            "Programs",
-            "LingerX",
-            "bin",
-          )
+        ? path.win32.join(localAppData, "Programs", "LingerX", "bin")
         : path.join(home, ".local", "bin");
     const ext = platform === "win32" ? ".cmd" : "";
     const lingerPath = path.join(targetDir, `linger${ext}`);
     const lingerxPath = path.join(targetDir, `lingerx${ext}`);
 
-    const pathEntries = (env.PATH ?? "")
+    const rawPath =
+      platform === "win32"
+        ? (getEnvCaseInsensitive(env, "PATH") ?? "")
+        : (env.PATH ?? "");
+    const pathEntries = rawPath
       .split(platform === "win32" ? ";" : ":")
       .map((entry) => entry.trim())
       .filter(Boolean);
@@ -858,7 +869,29 @@ export class LocalVaultsBridge {
     }
     const platform = this.#options.platform ?? process.platform;
     try {
+      // Validate paths and compute the pure-ASCII Windows wrapper plan BEFORE
+      // creating directories or unlinking existing wrappers so invalid paths
+      // (such as Win32 device namespace or volume GUID paths) fail closed
+      // without disturbing working wrappers.
+      let winPlan: WindowsCliWrapperPlan | undefined;
+      if (platform === "win32") {
+        winPlan = planWindowsCliWrapper({
+          targetDir: status.targetDir,
+          daemonPath: status.daemonPath,
+          ...(this.#options.nodeExecutable
+            ? { nodePath: this.#options.nodeExecutable }
+            : {}),
+        });
+      }
       mkdirSync(status.targetDir, { recursive: true });
+      if (winPlan) {
+        winPlan = materializeWindowsCliSupport(
+          status.targetDir,
+          status.daemonPath,
+          winPlan,
+          this.#options.nodeExecutable,
+        );
+      }
       for (const linkPath of [status.lingerPath, status.lingerxPath]) {
         // Use lstatSync rather than existsSync so dangling symlinks left behind
         // by upgrades or moved bundles are removed cleanly instead of throwing EEXIST.
@@ -870,12 +903,8 @@ export class LocalVaultsBridge {
             throw error;
           }
         }
-        if (platform === "win32") {
-          const shim = buildWindowsCliCmdWrapper(
-            status.targetDir,
-            status.daemonPath,
-          );
-          writeFileSync(linkPath, shim, "utf8");
+        if (winPlan) {
+          writeFileSync(linkPath, winPlan.cmdContent, "ascii");
         } else {
           try {
             symlinkSync(status.daemonPath, linkPath);
@@ -902,54 +931,319 @@ export class LocalVaultsBridge {
   }
 }
 
-function stripWindowsExtendedPathPrefix(filePath: string): string {
-  if (filePath.startsWith("\\\\?\\UNC\\")) {
-    return `\\\\${filePath.slice("\\\\?\\UNC\\".length)}`;
+const WINDOWS_CLI_JUNCTION_NAME = ".linger-daemon-target";
+const WINDOWS_CLI_LAUNCHER_NAME = ".linger-cli-launch.cjs";
+const WINDOWS_DRIVE_ROOTED_RE = /^[A-Za-z]:\\/;
+const PRINTABLE_ASCII_RE = /^[\x20-\x7e]+$/;
+
+function hasUnsafeBatchPathChar(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f || code === 0x22) {
+      return true;
+    }
   }
-  if (filePath.startsWith("\\\\?\\")) {
-    return filePath.slice("\\\\?\\".length);
+  return false;
+}
+
+function getEnvCaseInsensitive(
+  env: Readonly<Record<string, string | undefined>>,
+  name: string,
+): string | undefined {
+  const upper = name.toUpperCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upper) {
+      return value;
+    }
   }
-  return filePath;
+  return undefined;
+}
+
+function isPurePrintableAsciiCrlf(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    const allowed =
+      code === 0x0a || code === 0x0d || (code >= 0x20 && code <= 0x7e);
+    if (!allowed) return false;
+  }
+  return true;
+}
+
+function escapeBatchPercent(value: string): string {
+  return value.replaceAll("%", "%%");
+}
+
+function encodePureAsciiJsString(value: string): string {
+  return JSON.stringify(value).replace(
+    /[^\x20-\x7e]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
+function formatDirectWindowsCmd(targetExpr: string): string {
+  return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${targetExpr}" cli %*\r\n`;
+}
+
+function normalizeValidatedWindowsPath(rawPath: string, label: string): string {
+  if (!rawPath.trim() || hasUnsafeBatchPathChar(rawPath)) {
+    throw new Error(
+      `Refusing to generate Windows CLI wrapper for invalid ${label}.`,
+    );
+  }
+  if (isWindowsDeviceNamespacePath(rawPath)) {
+    throw new Error(
+      `Refusing to generate Windows CLI wrapper for Win32 device namespace ${label}.`,
+    );
+  }
+  const normalized = stripWindowsExtendedPrefix(rawPath).replaceAll("/", "\\");
+  if (!isAbsolutePlatformPath(normalized, "win32")) {
+    throw new Error(
+      `Refusing to generate Windows CLI wrapper for non-absolute ${label}.`,
+    );
+  }
+  return normalized;
+}
+
+function resolvePureAsciiWindowsExpr(
+  normalizedTargetDir: string,
+  normalizedFilePath: string,
+): string | undefined {
+  const targetRoot = path.win32.parse(normalizedTargetDir).root.toLowerCase();
+  const fileRoot = path.win32.parse(normalizedFilePath).root.toLowerCase();
+  if (targetRoot.endsWith("\\") && targetRoot === fileRoot) {
+    const relative = path.win32.relative(
+      normalizedTargetDir,
+      normalizedFilePath,
+    );
+    if (
+      relative.length > 0 &&
+      !path.win32.isAbsolute(relative) &&
+      !relative.startsWith("\\\\") &&
+      PRINTABLE_ASCII_RE.test(relative)
+    ) {
+      return `%~dp0${escapeBatchPercent(relative)}`;
+    }
+  }
+  if (PRINTABLE_ASCII_RE.test(normalizedFilePath)) {
+    return escapeBatchPercent(normalizedFilePath);
+  }
+  return undefined;
+}
+
+export type WindowsCliWrapperPlan =
+  | {
+      readonly kind: "direct";
+      readonly cmdContent: string;
+    }
+  | {
+      readonly kind: "junction";
+      readonly junctionName: string;
+      readonly junctionTargetDir: string;
+      readonly cmdContent: string;
+    }
+  | {
+      readonly kind: "node-launcher";
+      readonly launcherFileName: string;
+      readonly launcherContent: string;
+      readonly cmdContent: string;
+    };
+
+export interface PlanWindowsCliWrapperOptions {
+  readonly targetDir: string;
+  readonly daemonPath: string;
+  readonly nodePath?: string;
+  readonly allowJunction?: boolean;
 }
 
 /**
- * Builds a Windows cmd.exe CLI wrapper (`linger.cmd` / `lingerx.cmd`) that
- * disables delayed expansion (blocking `!VAR!` expansion in both `%~dp0` and
- * `%*`) and resolves the daemon relative to `%~dp0` whenever both paths share
- * a Windows root, avoiding ANSI/UTF-8 console codepage mismatches on non-ASCII
- * user profile paths and escaping any literal `%` characters as `%%`.
+ * Plans a strictly 7-bit ASCII Windows cmd.exe CLI wrapper (`linger.cmd` /
+ * `lingerx.cmd`) that disables delayed expansion (`!VAR!`) and stays immune to
+ * CP936-vs-UTF-8 (`chcp 65001`) console codepage mismatches:
+ * 1. Pure-ASCII relative `%~dp0` when `targetDir` and `daemonPath` share a
+ *    root and cancel any non-ASCII prefix (standard & staged user installs).
+ * 2. Pure-ASCII absolute path with `%` doubled to `%%` when `daemonPath` is
+ *    pure 7-bit ASCII (cross-drive or cross-UNC-share ASCII paths).
+ * 3. Pure-ASCII NTFS directory junction (`.linger-daemon-target`) for local
+ *    drive non-ASCII directories with a pure-ASCII daemon filename.
+ * 4. Pure-ASCII `.linger-cli-launch.cjs` Node launcher encoding the Unicode
+ *    daemon path with `\uXXXX` escapes (for non-ASCII UNC shares, non-ASCII
+ *    filenames, or volumes where directory junctions are unavailable).
  */
-export function buildWindowsCliCmdWrapper(
-  targetDir: string,
-  daemonPath: string,
-): string {
-  if (!daemonPath.trim() || /[\r\n"\0]/.test(daemonPath)) {
-    throw new Error(
-      "Refusing to generate Windows CLI wrapper for invalid daemon path.",
-    );
-  }
-  const normalizedTargetDir = stripWindowsExtendedPathPrefix(
-    targetDir,
-  ).replaceAll("/", "\\");
-  const normalizedDaemonPath = stripWindowsExtendedPathPrefix(
-    daemonPath,
-  ).replaceAll("/", "\\");
-  const targetRoot = path.win32.parse(normalizedTargetDir).root.toLowerCase();
-  const daemonRoot = path.win32.parse(normalizedDaemonPath).root.toLowerCase();
-  const relativeDaemon = path.win32.relative(
+export function planWindowsCliWrapper(
+  options: PlanWindowsCliWrapperOptions,
+): WindowsCliWrapperPlan {
+  const normalizedTargetDir = normalizeValidatedWindowsPath(
+    options.targetDir,
+    "target directory",
+  );
+  const normalizedDaemonPath = normalizeValidatedWindowsPath(
+    options.daemonPath,
+    "daemon path",
+  );
+
+  const directExpr = resolvePureAsciiWindowsExpr(
     normalizedTargetDir,
     normalizedDaemonPath,
   );
-  const canUseRelative =
-    targetRoot.endsWith("\\") &&
-    targetRoot === daemonRoot &&
-    relativeDaemon.length > 0 &&
-    !path.win32.isAbsolute(relativeDaemon) &&
-    !relativeDaemon.startsWith("\\\\");
-  const targetExpr = canUseRelative
-    ? `%~dp0${relativeDaemon.replaceAll("%", "%%")}`
-    : normalizedDaemonPath.replaceAll("%", "%%");
-  return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${targetExpr}" cli %*\r\n`;
+  if (directExpr !== undefined) {
+    return {
+      kind: "direct",
+      cmdContent: formatDirectWindowsCmd(directExpr),
+    };
+  }
+
+  const daemonDir = path.win32.dirname(normalizedDaemonPath);
+  const daemonBase = path.win32.basename(normalizedDaemonPath);
+  if (
+    options.allowJunction !== false &&
+    WINDOWS_DRIVE_ROOTED_RE.test(normalizedDaemonPath) &&
+    daemonDir.length > 0 &&
+    daemonBase.length > 0 &&
+    PRINTABLE_ASCII_RE.test(daemonBase)
+  ) {
+    return {
+      kind: "junction",
+      junctionName: WINDOWS_CLI_JUNCTION_NAME,
+      junctionTargetDir: daemonDir,
+      cmdContent: formatDirectWindowsCmd(
+        `%~dp0${WINDOWS_CLI_JUNCTION_NAME}\\${escapeBatchPercent(daemonBase)}`,
+      ),
+    };
+  }
+
+  const launcherContent = [
+    '"use strict";',
+    'const { spawnSync } = require("node:child_process");',
+    `const target = ${encodePureAsciiJsString(normalizedDaemonPath)};`,
+    'const result = spawnSync(target, ["cli", ...process.argv.slice(2)], {',
+    '  stdio: "inherit",',
+    "  windowsHide: false,",
+    "});",
+    "if (result.error) {",
+    "  process.stderr.write(`${result.error.message}\\n`);",
+    "  process.exit(1);",
+    "}",
+    'process.exit(typeof result.status === "number" ? result.status : 1);',
+    "",
+  ].join("\r\n");
+
+  let nodeExpr: string | undefined;
+  if (options.nodePath) {
+    try {
+      const normalizedNode = normalizeValidatedWindowsPath(
+        options.nodePath,
+        "node executable",
+      );
+      nodeExpr = resolvePureAsciiWindowsExpr(
+        normalizedTargetDir,
+        normalizedNode,
+      );
+    } catch {
+      nodeExpr = undefined;
+    }
+  }
+
+  // Never wrap %* inside a parenthesized `if (...)` block because an unquoted
+  // ")" in caller arguments would prematurely close the batch block.
+  const cmdContent = nodeExpr
+    ? `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${nodeExpr}" "%~dp0${WINDOWS_CLI_LAUNCHER_NAME}" %*\r\n`
+    : [
+        "@echo off",
+        "setlocal DisableDelayedExpansion",
+        'if exist "%~dp0..\\resources\\runtime\\bin\\node.exe" goto :use_bundled',
+        `node.exe "%~dp0${WINDOWS_CLI_LAUNCHER_NAME}" %*`,
+        "goto :eof",
+        ":use_bundled",
+        `"%~dp0..\\resources\\runtime\\bin\\node.exe" "%~dp0${WINDOWS_CLI_LAUNCHER_NAME}" %*`,
+        "",
+      ].join("\r\n");
+
+  return {
+    kind: "node-launcher",
+    launcherFileName: WINDOWS_CLI_LAUNCHER_NAME,
+    launcherContent,
+    cmdContent,
+  };
+}
+
+function removeStaleFileOrJunction(targetPath: string): void {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+  if (stat.isDirectory()) {
+    rmdirSync(targetPath);
+    return;
+  }
+  if (stat.isSymbolicLink()) {
+    try {
+      unlinkSync(targetPath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "EPERM" || code === "EISDIR") {
+        rmdirSync(targetPath);
+        return;
+      }
+      throw error;
+    }
+    return;
+  }
+  unlinkSync(targetPath);
+}
+
+function materializeWindowsCliSupport(
+  targetDir: string,
+  daemonPath: string,
+  initialPlan: WindowsCliWrapperPlan,
+  nodePath?: string,
+): WindowsCliWrapperPlan {
+  const junctionPath = path.join(targetDir, WINDOWS_CLI_JUNCTION_NAME);
+  const launcherPath = path.join(targetDir, WINDOWS_CLI_LAUNCHER_NAME);
+
+  let plan = initialPlan;
+  if (plan.kind === "junction") {
+    try {
+      removeStaleFileOrJunction(junctionPath);
+      symlinkSync(plan.junctionTargetDir, junctionPath, "junction");
+      removeStaleFileOrJunction(launcherPath);
+    } catch {
+      try {
+        removeStaleFileOrJunction(junctionPath);
+      } catch {
+        // Best-effort cleanup when falling back to the pure-ASCII launcher.
+      }
+      plan = planWindowsCliWrapper({
+        targetDir,
+        daemonPath,
+        ...(nodePath ? { nodePath } : {}),
+        allowJunction: false,
+      });
+    }
+  }
+
+  if (plan.kind === "node-launcher") {
+    writeFileSync(launcherPath, plan.launcherContent, "ascii");
+    try {
+      removeStaleFileOrJunction(junctionPath);
+    } catch {
+      // Do not fail launcher setup if a stale junction path is blocked.
+    }
+  } else if (plan.kind === "direct") {
+    removeStaleFileOrJunction(junctionPath);
+    removeStaleFileOrJunction(launcherPath);
+  }
+
+  if (!isPurePrintableAsciiCrlf(plan.cmdContent)) {
+    throw new Error(
+      "Generated Windows CLI wrapper unexpectedly contained non-ASCII characters.",
+    );
+  }
+  return plan;
 }
 
 /**
