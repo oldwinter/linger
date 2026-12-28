@@ -45,6 +45,7 @@ const stage = vi.hoisted(() => ({
   fail: false,
   updateScene: vi.fn(),
   bind: vi.fn(),
+  treat: vi.fn(),
   events: undefined as
     | {
         loading?: (p: { loaded: number; total: number }) => void;
@@ -56,6 +57,7 @@ afterEach(() => {
   stage.fail = false;
   stage.updateScene.mockClear();
   stage.bind.mockClear();
+  stage.treat.mockClear();
   stage.events = undefined;
   clearStudioSelectionHistory();
   vi.restoreAllMocks();
@@ -76,6 +78,7 @@ vi.mock("./stage-controller", async (original) => {
         if (el) el.hidden = false;
       }
       updateScene = stage.updateScene;
+      treat = stage.treat;
       interact() {}
       preview() {}
       reset() {}
@@ -3179,11 +3182,12 @@ it("unconditionally disowns suspended desks on ordinary POP and PUSH navigation 
             ).toHaveTextContent("Nova");
             triggerNav();
           } else {
-            // Start navigation while `!ready` or `!fresh` (before activity rejects), then reject activity!
-            state.fresh = false;
+            // P3-R9-04: Block readiness (`ready=false`) across the navigation
+            // transition while cached `workA` is still present, then reject
+            // activity (`workA=false`) AFTER navigation.
+            state.ready = false;
             app.rerender(tree());
             triggerNav();
-            state.ready = false;
             state.workA = false;
             app.rerender(tree());
           }
@@ -3206,5 +3210,472 @@ it("unconditionally disowns suspended desks on ordinary POP and PUSH navigation 
         }
       }
     }
+  }
+});
+
+it("finalizes same-room canonical replacement (w1 -> w2) on untagged generation-0 entries under both warm mount and PUSH with real Query refetches (P2-R9-01)", async () => {
+  for (const mode of ["warm-mount", "push"] as const) {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let resolveRefetch!: () => void;
+    let fetchCount = 0;
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [
+          {
+            actor_id: "a",
+            display_name: "Nova",
+            role: "Researcher",
+            runtime: { placement: {} },
+          },
+          {
+            actor_id: "b",
+            display_name: "Lyra",
+            role: "Implementer",
+            runtime: { placement: {} },
+          },
+        ],
+        next_cursor: null,
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/rooms", () => ({
+        items: [
+          {
+            id: "Design",
+            tenant_id: tenantId,
+            title: "Design",
+            member_preview: [],
+          },
+          {
+            id: "Research",
+            tenant_id: tenantId,
+            title: "Research",
+            member_preview: [
+              { actor_id: "a", display_name: "Nova" },
+              { actor_id: "b", display_name: "Lyra" },
+            ],
+          },
+        ],
+        next_cursor: null,
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () => ({
+        agents: [
+          {
+            actor_id: "a",
+            avatar_key: "figure:polar_bear:BA4734",
+            compacting: false,
+            display_name: "Nova",
+            error_streak: 0,
+            role: "Researcher",
+            room_id: "Design",
+            state: "working",
+            updated_at: "2026-12-05T10:00:00Z",
+          },
+          {
+            actor_id: "b",
+            avatar_key: "figure:band_04:698470",
+            compacting: false,
+            display_name: "Lyra",
+            error_streak: 0,
+            role: "Implementer",
+            room_id: "Research",
+            state: "idle",
+            updated_at: "2026-12-05T10:01:00Z",
+          },
+        ],
+        handoff_edges: [],
+        studio_lighting: "day",
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        waiting: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/room-activity", () => {
+        fetchCount++;
+        if (fetchCount === 1) {
+          return new Promise((resolve) => {
+            resolveRefetch = () =>
+              resolve({
+                failed_room_ids: [],
+                failed_rooms: [],
+                running_room_ids: ["Design"],
+                running_tasks: [
+                  {
+                    assignee_agent_id: "a",
+                    assignee_name: "Nova",
+                    assignee_room_id: "Design",
+                    origin_room_id: "Design",
+                    status: "running",
+                    task_id: "t2",
+                    work_item_id: "w2",
+                  },
+                ],
+              });
+          });
+        }
+        return {
+          failed_room_ids: [],
+          failed_rooms: [],
+          running_room_ids: ["Design"],
+          running_tasks: [
+            {
+              assignee_agent_id: "a",
+              assignee_name: "Nova",
+              assignee_room_id: "Design",
+              origin_room_id: "Design",
+              status: "running",
+              task_id: "t2",
+              work_item_id: "w2",
+            },
+          ],
+        };
+      });
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const now = Date.now();
+    client.setQueryData(
+      tenantAgentsQueryKey(tenantId),
+      {
+        items: [
+          {
+            actor_id: "a",
+            display_name: "Nova",
+            role: "Researcher",
+            runtime: { placement: {} },
+          },
+          {
+            actor_id: "b",
+            display_name: "Lyra",
+            role: "Implementer",
+            runtime: { placement: {} },
+          },
+        ],
+        next_cursor: null,
+      },
+      { updatedAt: now },
+    );
+    client.setQueryData(
+      tenantRoomsQueryKey(tenantId),
+      {
+        items: [
+          {
+            id: "Design",
+            tenant_id: tenantId,
+            title: "Design",
+            member_preview: [],
+          },
+          {
+            id: "Research",
+            tenant_id: tenantId,
+            title: "Research",
+            member_preview: [
+              { actor_id: "a", display_name: "Nova" },
+              { actor_id: "b", display_name: "Lyra" },
+            ],
+          },
+        ],
+        next_cursor: null,
+      },
+      { updatedAt: now },
+    );
+    client.setQueryData(
+      liveStudioSnapshotQueryKey(tenantId),
+      {
+        agents: [
+          {
+            actor_id: "a",
+            avatar_key: "figure:polar_bear:BA4734",
+            compacting: false,
+            display_name: "Nova",
+            error_streak: 0,
+            role: "Researcher",
+            room_id: "Design",
+            state: "working",
+            updated_at: "2026-12-05T10:00:00Z",
+          },
+          {
+            actor_id: "b",
+            avatar_key: "figure:band_04:698470",
+            compacting: false,
+            display_name: "Lyra",
+            error_streak: 0,
+            role: "Implementer",
+            room_id: "Research",
+            state: "idle",
+            updated_at: "2026-12-05T10:01:00Z",
+          },
+        ],
+        handoff_edges: [],
+        studio_lighting: "day",
+      },
+      { updatedAt: now },
+    );
+    client.setQueryData(
+      needsYouInboxQueryKey(tenantId),
+      {
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        waiting: [],
+      },
+      { updatedAt: now },
+    );
+    // Seed cached `w1` in Design (stale on warm-mount, fresh on push before manual refetch).
+    client.setQueryData(
+      tenantRoomActivityQueryKey(tenantId),
+      {
+        failed_room_ids: [],
+        failed_rooms: [],
+        running_room_ids: ["Design"],
+        running_tasks: [
+          {
+            assignee_agent_id: "a",
+            assignee_name: "Nova",
+            assignee_room_id: "Design",
+            origin_room_id: "Design",
+            status: "running",
+            task_id: "t1",
+            work_item_id: "w1",
+          },
+        ],
+      },
+      { updatedAt: mode === "warm-mount" ? now - 20_000 : now },
+    );
+
+    let nav!: ReturnType<typeof useNavigate>;
+    let loc!: ReturnType<typeof useLocation>;
+    function Harness() {
+      nav = useNavigate();
+      loc = useLocation();
+      return <LiveStudioPage />;
+    }
+    const initialUrl =
+      mode === "warm-mount"
+        ? `/t/${tenantId}/studio#tower?actor=a&room=Design`
+        : `/t/${tenantId}/studio#tower?actor=b&room=Research`;
+    const app = render(
+      <QueryClientProvider client={client}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[initialUrl]}>
+            <Routes>
+              <Route path="/t/:tenantId/studio" element={<Harness />} />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    try {
+      await screen.findByTestId("agent-tower");
+      if (mode === "push") {
+        // Start an in-flight refetch holding cached w1, then perform an untagged PUSH (studioGen=0) to a/Design.
+        void client.refetchQueries({
+          queryKey: tenantRoomActivityQueryKey(tenantId),
+        });
+        await waitFor(() => expect(resolveRefetch).toBeTypeOf("function"));
+        act(() => {
+          void nav(`/t/${tenantId}/studio#tower?actor=a&room=Design`);
+        });
+      } else {
+        await waitFor(() => expect(resolveRefetch).toBeTypeOf("function"));
+      }
+      // Resolve refetch replacing w1 with w2 in Design on this untagged (studioGen=0) entry!
+      await act(async () => {
+        resolveRefetch();
+      });
+      await waitFor(() => {
+        const card = screen.getByTestId("tower-card");
+        expect(within(card).getByRole("heading")).toHaveTextContent("Nova");
+        const lastScene = stage.updateScene.mock.calls.at(-1)?.[0] as
+          | { selected?: string | null }
+          | undefined;
+        expect(lastScene?.selected).toBeTruthy();
+      });
+      expect(loc.hash).toBe("#tower?actor=a&room=Design");
+      // Repeating an identical refetch keeps w2 card & scene selected!
+      await act(async () => {
+        await client.refetchQueries({
+          queryKey: tenantRoomActivityQueryKey(tenantId),
+        });
+      });
+      expect(
+        within(screen.getByTestId("tower-card")).getByRole("heading"),
+      ).toHaveTextContent("Nova");
+      const lastSceneAfter = stage.updateScene.mock.calls.at(-1)?.[0] as
+        | { selected?: string | null }
+        | undefined;
+      expect(lastSceneAfter?.selected).toBeTruthy();
+    } finally {
+      app.unmount();
+      client.clear();
+    }
+  }
+});
+
+it("clears cleanly when w1 completes after untagged same-station recovery instead of rebinding to a/Research, preserves lastSlot on Escape close-up exit, closes suspended overview on Escape, withholds Visit room, and disables Buy coffee/Nudge while suspended (P2-R9-01, P3-R9-01..03)", () => {
+  const store = createStudioSelectionStore({}, "north-r9-all");
+  const state = {
+    ready: true,
+    fresh: false,
+    workA: true,
+  };
+  vi.spyOn(tower, "useTower").mockImplementation(
+    (_tenant, layout) =>
+      ({
+        building: plan(
+          {
+            people: [{ name: "Nova", id: "a", outfit: "codex" }],
+            // Nova is NOT a member_preview of Design, ONLY in Research (`rb`).
+            rooms: [
+              { id: "Design", title: "Design", state: "idle", members: [] },
+              {
+                id: "Research",
+                title: "Research",
+                state: "idle",
+                members: ["a"],
+              },
+            ],
+            signals: state.workA
+              ? [{ actor: "a", room: "Design", state: "working", work: "w1" }]
+              : [],
+            home: "Home",
+          },
+          layout,
+        ),
+        inbox: { decisions: [] },
+        online: true,
+        quota: false,
+        routines: 0,
+        visible: true,
+        ready: state.ready,
+        fresh: state.fresh,
+        snapshotActorIds: new Set(["a"]),
+      }) as unknown as ReturnType<typeof tower.useTower>,
+  );
+
+  let loc!: ReturnType<typeof useLocation>;
+  function Harness() {
+    loc = useLocation();
+    return (
+      <AgentTowerView StudioApprovalDrawer={Drawer} selectionStore={store} />
+    );
+  }
+  // Untagged (studioGen=undefined / 0) entry!
+  const tree = () => (
+    <MemoryRouter
+      initialEntries={["/t/north-r9-all/studio#tower?actor=a&room=Design"]}
+    >
+      <Routes>
+        <Route path="/t/:tenantId/studio" element={<Harness />} />
+      </Routes>
+    </MemoryRouter>
+  );
+  const app = render(tree());
+  try {
+    // 1. Mount untagged entry with !fresh -> provisional w1 in Design; settle fresh=true -> finalizes & clears provisional!
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+    state.fresh = true;
+    app.rerender(tree());
+
+    // 2. P3-R9-01: Enter desk close-up, exit via Escape, then fail activity -> lastSlot preserved (card stays mounted)!
+    fireEvent.click(screen.getByRole("button", { name: "See the desk" }));
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+
+    // Suspend via activity failure (`ready=false`, `workA=false`):
+    state.ready = false;
+    state.workA = false;
+    app.rerender(tree());
+    const suspendedCard = screen.getByTestId("tower-card");
+    expect(within(suspendedCard).getByRole("heading")).toHaveTextContent(
+      "Nova",
+    );
+
+    // 3. P3-R9-02: Separate Visit room link MUST be withheld while suspended!
+    expect(screen.queryByRole("link", { name: /Chats|Visit/i })).toBeNull();
+
+    // 4. P3-R9-03: Buy coffee and Nudge MUST be disabled with aria-disabled="true" and emit 0 scene FX dispatches!
+    stage.treat.mockClear();
+    const coffeeBtn = within(suspendedCard).getByRole("button", {
+      name: "Buy coffee",
+    });
+    const nudgeBtn = within(suspendedCard).getByRole("button", {
+      name: "Nudge",
+    });
+    expect(coffeeBtn).toBeDisabled();
+    expect(coffeeBtn).toHaveAttribute("aria-disabled", "true");
+    expect(nudgeBtn).toBeDisabled();
+    expect(nudgeBtn).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(coffeeBtn);
+    fireEvent.click(nudgeBtn);
+    expect(stage.treat).not.toHaveBeenCalled();
+
+    // Recover w1 (`ready=true, fresh=true`): Buy coffee and Nudge re-enable cleanly!
+    state.ready = true;
+    state.workA = true;
+    app.rerender(tree());
+    const recoveredCard = screen.getByTestId("tower-card");
+    const coffeeRecovered = within(recoveredCard).getByRole("button", {
+      name: "Buy coffee",
+    });
+    const nudgeRecovered = within(recoveredCard).getByRole("button", {
+      name: "Nudge",
+    });
+    expect(coffeeRecovered).not.toBeDisabled();
+    expect(nudgeRecovered).not.toBeDisabled();
+    fireEvent.click(coffeeRecovered);
+    expect(stage.treat).toHaveBeenCalledTimes(1);
+
+    // 5. P2-R9-01 (second repro): After untagged same-station recovery, completing w1 in Design
+    //    MUST clear cleanly instead of rebinding to `a/Research`!
+    state.workA = false;
+    app.rerender(tree());
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    expect(store.get()).toEqual({ actorId: null, roomId: null });
+    expect(loc.hash).toBe("#tower");
+    fireEvent.click(screen.getByRole("link", { name: "2D" }));
+    expect(store.get()).toEqual({ actorId: null, roomId: null });
+
+    // 6. P3-R9-02: Suspended overview selection MUST dismiss cleanly on Escape!
+    app.unmount();
+    state.ready = true;
+    state.fresh = true;
+    state.workA = true;
+    const overviewApp = render(
+      <MemoryRouter initialEntries={["/t/north-r9-all/studio#tower"]}>
+        <Routes>
+          <Route path="/t/:tenantId/studio" element={<Harness />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    try {
+      fireEvent.click(button("Nova'1"));
+      expect(
+        within(screen.getByTestId("tower-card")).getByRole("heading"),
+      ).toHaveTextContent("Nova");
+      state.ready = false;
+      state.workA = false;
+      overviewApp.rerender(
+        <MemoryRouter initialEntries={["/t/north-r9-all/studio#tower"]}>
+          <Routes>
+            <Route path="/t/:tenantId/studio" element={<Harness />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+      expect(screen.getByTestId("tower-card")).toBeVisible();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByTestId("tower-card")).toBeNull();
+      expect(store.get()).toEqual({ actorId: null, roomId: null });
+      expect(loc.hash).toBe("#tower");
+    } finally {
+      overviewApp.unmount();
+    }
+  } finally {
+    app.unmount();
   }
 });

@@ -654,11 +654,7 @@ function Headquarters({
         historyState.studioGen ?? 0,
         selectionStore?.currentGen() ?? 0,
       );
-      if (
-        location.hash !== canonicalHash ||
-        historyState.studioGen !== nextGen ||
-        historyState.studioCleared
-      ) {
+      if (location.hash !== canonicalHash) {
         expectedSyncRef.current = {
           prevLocationKey: location.key,
           prevHash: location.hash,
@@ -671,6 +667,18 @@ function Headquarters({
           state: { studioGen: nextGen } satisfies StudioHistoryState,
         });
         return;
+      }
+      if (historyState.studioGen !== nextGen || historyState.studioCleared) {
+        expectedSyncRef.current = {
+          prevLocationKey: location.key,
+          prevHash: location.hash,
+          hash: canonicalHash,
+          studioGen: nextGen,
+        };
+        void navigate(buildStudioUrl(location, canonicalHash), {
+          replace: true,
+          state: { studioGen: nextGen } satisfies StudioHistoryState,
+        });
       }
     }
     setPosition((prev) => ({
@@ -1264,17 +1272,19 @@ function Headquarters({
     checking,
     fallback,
   ]);
+  const exitCloseDesk = () =>
+    setPosition({
+      focus,
+      desk,
+      lastSlot: owner ?? position.lastSlot,
+      ...(position.provisional ? { provisional: position.provisional } : {}),
+    });
   const escapeAction = useEffectEvent(() => {
     if (panel) setPanel(null);
-    else if (closeDesk)
-      setPosition({
-        focus,
-        desk,
-        ...(position.provisional ? { provisional: position.provisional } : {}),
-      });
+    else if (closeDesk) exitCloseDesk();
     else if (checking) open(overview);
     else if (visit) leave();
-    else if (selected) select(null);
+    else if (selected || isSuspendedDesk) select(null);
     else if (zen) setZen(false);
     else if (current.floor !== null) open(overview);
     else return false;
@@ -1420,18 +1430,7 @@ function Headquarters({
       closeup={closeDesk}
       stowed={physical ? !figure : undefined}
       zoomDisabled={!closeDesk && isSuspendedDesk}
-      zoom={() =>
-        closeDesk
-          ? setPosition({
-              focus,
-              desk,
-              lastSlot: owner ?? position.lastSlot,
-              ...(position.provisional
-                ? { provisional: position.provisional }
-                : {}),
-            })
-          : travel("desk")
-      }
+      zoom={() => (closeDesk ? exitCloseDesk() : travel("desk"))}
       toggle={toggleStowed}
       visit={() => travel("cafe")}
     />
@@ -2003,8 +2002,18 @@ function Headquarters({
                     key={k}
                     type="button"
                     data-voice-risk="confirm"
-                    className={compact}
-                    onClick={() => stage.current?.treat(k, actor.key)}
+                    disabled={isSuspendedDesk}
+                    aria-disabled={isSuspendedDesk ? "true" : undefined}
+                    className={
+                      isSuspendedDesk
+                        ? "inline-flex min-h-9 cursor-not-allowed items-center justify-center gap-1 rounded-full px-1.5 text-xs font-medium text-app-muted opacity-50"
+                        : compact
+                    }
+                    onClick={
+                      isSuspendedDesk
+                        ? undefined
+                        : () => stage.current?.treat(k, actor.key)
+                    }
                   >
                     <img src={perks[k]} alt="" className="size-4" />
                     {t(k === "coffee" ? m.buy : m.nudge)}
@@ -2079,7 +2088,7 @@ function Headquarters({
           )}
         </div>
       )}
-      {!selected && !panel && !visit && (
+      {!selected && !actor && !panel && !visit && (
         <div
           data-tower-overlay=""
           className="pointer-events-none absolute inset-x-2 bottom-3 flex flex-wrap items-center justify-center gap-2"
