@@ -39,6 +39,14 @@ const (
 	maxSpecificRules = 20
 	// maxClues matches the DB CHECK constraint on proactive_guidelines.clues.
 	maxClues = 20
+	// maxChangeNoteRunes matches proactive_guidelines_change_note_check.
+	maxChangeNoteRunes = 4000
+	// maxClueMatterRunes matches Memory dreaming's clue matter limit.
+	maxClueMatterRunes = 120
+	// maxClueKindRunes matches Memory dreaming's clue kind limit.
+	maxClueKindRunes = 60
+	// maxClueTimeRunes matches Memory dreaming's clue time limit.
+	maxClueTimeRunes = 40
 	// clueRetentionDays matches Memory dreaming's 14-day clue retention window.
 	clueRetentionDays = 14
 	// maxDeletedRules bounds what deleted rules are remembered against
@@ -401,8 +409,12 @@ func (s *Service) changeRule(ctx context.Context, owner Owner, ruleID, note stri
 	}
 }
 
+func isValidPGText(value string) bool {
+	return utf8.ValidString(value) && !strings.ContainsRune(value, 0)
+}
+
 func (s *Service) withGuidelineLock(ctx context.Context, owner Owner, fn func(q *store.Queries) error) error {
-	if s.pool == nil {
+	if s == nil || s.pool == nil {
 		return ErrInvalidRule
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -570,19 +582,42 @@ func (s *Service) DeleteRuleIfExists(ctx context.Context, owner Owner, ruleID st
 // proactive guideline book so nightly Dreaming can generalize patterns into
 // shadow rules without polluting permanent Human-authored rule slots.
 func (s *Service) RecordMomentClue(ctx context.Context, owner Owner, clue Clue, changeNote string) (Clue, error) {
-	matter := strings.TrimSpace(clue.Matter)
-	if matter == "" || !utf8.ValidString(matter) || strings.ContainsRune(matter, 0) {
+	if s == nil {
 		return Clue{}, ErrInvalidRule
 	}
-	if utf8.RuneCountInString(matter) > 120 {
-		matter = string([]rune(matter)[:120])
+	if strings.TrimSpace(owner.TenantID) == "" || strings.TrimSpace(owner.ActorID) == "" ||
+		!isValidPGText(owner.TenantID) || !isValidPGText(owner.ActorID) {
+		return Clue{}, ErrInvalidRule
+	}
+	if !isValidPGText(clue.Matter) || !isValidPGText(clue.Kind) || !isValidPGText(clue.LastSeen) || !isValidPGText(changeNote) {
+		return Clue{}, ErrInvalidRule
+	}
+	var clueTime *string
+	if clue.Time != nil {
+		if !isValidPGText(*clue.Time) {
+			return Clue{}, ErrInvalidRule
+		}
+		trimmedTime := strings.TrimSpace(*clue.Time)
+		if utf8.RuneCountInString(trimmedTime) > maxClueTimeRunes {
+			trimmedTime = strings.TrimSpace(string([]rune(trimmedTime)[:maxClueTimeRunes]))
+		}
+		if trimmedTime != "" {
+			clueTime = &trimmedTime
+		}
+	}
+	matter := strings.TrimSpace(clue.Matter)
+	if matter == "" {
+		return Clue{}, ErrInvalidRule
+	}
+	if utf8.RuneCountInString(matter) > maxClueMatterRunes {
+		matter = strings.TrimSpace(string([]rune(matter)[:maxClueMatterRunes]))
 	}
 	kind := strings.TrimSpace(clue.Kind)
 	if kind == "" {
 		kind = "moments"
 	}
-	if utf8.RuneCountInString(kind) > 60 {
-		kind = string([]rune(kind)[:60])
+	if utf8.RuneCountInString(kind) > maxClueKindRunes {
+		kind = strings.TrimSpace(string([]rune(kind)[:maxClueKindRunes]))
 	}
 	switch clue.Leaning {
 	case "remind_directly", "track_for_follow_up", "stay_silent":
@@ -590,74 +625,80 @@ func (s *Service) RecordMomentClue(ctx context.Context, owner Owner, clue Clue, 
 		return Clue{}, ErrInvalidRule
 	}
 	note := strings.TrimSpace(changeNote)
+	if utf8.RuneCountInString(note) > maxChangeNoteRunes {
+		return Clue{}, ErrInvalidRule
+	}
 	if note == "" {
 		note = "recorded clue from Moments feedback"
 	}
 	for attempt := 0; ; attempt++ {
-		queries := store.New(s.pool)
-		guideline, err := latestGuideline(ctx, queries, owner)
-		if err != nil {
-			return Clue{}, err
-		}
-		now := s.clockNow().UTC()
-		today := now.Format("2006-01-02")
-		cutoff := now.AddDate(0, 0, -clueRetentionDays).Format("2006-01-02")
-
-		var existingClues []Clue
-		if len(guideline.Clues) > 0 {
-			_ = json.Unmarshal(guideline.Clues, &existingClues)
-		}
-		kept := make([]Clue, 0, len(existingClues)+1)
-		matchedIdx := -1
-		for _, item := range existingClues {
-			if item.LastSeen != "" && item.LastSeen < cutoff {
-				continue
-			}
-			if strings.EqualFold(strings.TrimSpace(item.Kind), kind) &&
-				strings.EqualFold(strings.TrimSpace(item.Matter), matter) {
-				matchedIdx = len(kept)
-			}
-			kept = append(kept, item)
-		}
-
 		var saved Clue
-		if matchedIdx >= 0 {
-			kept[matchedIdx].Leaning = clue.Leaning
-			kept[matchedIdx].Seen++
-			kept[matchedIdx].LastSeen = today
-			if clue.Time != nil {
-				kept[matchedIdx].Time = clue.Time
+		err := s.withGuidelineLock(ctx, owner, func(queries *store.Queries) error {
+			guideline, err := latestGuideline(ctx, queries, owner)
+			if err != nil {
+				return err
 			}
-			saved = kept[matchedIdx]
-		} else {
-			saved = Clue{
-				Matter:   matter,
-				Kind:     kind,
-				Time:     clue.Time,
-				Leaning:  clue.Leaning,
-				Seen:     1,
-				LastSeen: today,
-			}
-			kept = append(kept, saved)
-		}
+			now := s.clockNow().UTC()
+			today := now.Format("2006-01-02")
+			cutoff := now.AddDate(0, 0, -clueRetentionDays).Format("2006-01-02")
 
-		if len(kept) > maxClues {
-			slices.SortStableFunc(kept, func(a, b Clue) int {
-				if a.LastSeen != b.LastSeen {
-					return strings.Compare(b.LastSeen, a.LastSeen)
+			var existingClues []Clue
+			if len(guideline.Clues) > 0 {
+				if err := json.Unmarshal(guideline.Clues, &existingClues); err != nil {
+					return err
 				}
-				return b.Seen - a.Seen
-			})
-			kept = kept[:maxClues]
-		}
+			}
+			kept := make([]Clue, 0, len(existingClues)+1)
+			matchedIdx := -1
+			for _, item := range existingClues {
+				if item.LastSeen != "" && item.LastSeen < cutoff {
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(item.Kind), kind) &&
+					strings.EqualFold(strings.TrimSpace(item.Matter), matter) {
+					matchedIdx = len(kept)
+				}
+				kept = append(kept, item)
+			}
 
-		cluesJSON, err := json.Marshal(kept)
-		if err != nil {
-			return Clue{}, err
-		}
-		guideline.Clues = cluesJSON
-		err = s.insertGuidelineVersion(ctx, queries, owner, guideline.Version+1, guideline, note)
-		if attempt < 2 && isGuidelineVersionTaken(err) {
+			if matchedIdx >= 0 {
+				kept[matchedIdx].Leaning = clue.Leaning
+				kept[matchedIdx].Seen++
+				kept[matchedIdx].LastSeen = today
+				if clueTime != nil {
+					kept[matchedIdx].Time = clueTime
+				}
+				saved = kept[matchedIdx]
+			} else {
+				saved = Clue{
+					Matter:   matter,
+					Kind:     kind,
+					Time:     clueTime,
+					Leaning:  clue.Leaning,
+					Seen:     1,
+					LastSeen: today,
+				}
+				kept = append(kept, saved)
+			}
+
+			if len(kept) > maxClues {
+				slices.SortStableFunc(kept, func(a, b Clue) int {
+					if a.LastSeen != b.LastSeen {
+						return strings.Compare(b.LastSeen, a.LastSeen)
+					}
+					return b.Seen - a.Seen
+				})
+				kept = kept[:maxClues]
+			}
+
+			cluesJSON, err := json.Marshal(kept)
+			if err != nil {
+				return err
+			}
+			guideline.Clues = cluesJSON
+			return s.insertGuidelineVersion(ctx, queries, owner, guideline.Version+1, guideline, note)
+		})
+		if attempt < 8 && isGuidelineVersionTaken(err) {
 			continue
 		}
 		if err != nil {
