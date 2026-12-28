@@ -588,27 +588,21 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
     expect(cleaned).not.toContain("evil.example");
   });
 
-  it("strips nested, escaped, multiline, CommonMark-escaped, and reference-style Markdown links and images while honoring 999-char and incomplete-definition boundaries in node fallback (#2991)", () => {
-    const inlineSafePng = "data:image/png;base64,AA==";
+  it("strips nested, escaped, multiline, CommonMark-escaped, and Unicode-folded reference Markdown links/images while enforcing 999 code-point and indented-code boundaries in node fallback (#2991)", () => {
+    const png = "data:image/png;base64,AA==";
+    const ext = "https://example.invalid/track.png";
+    const safe = "https://docs.example.invalid/page";
+    const e999 = "😀".repeat(999);
     const expectedStrips: readonly (readonly [string, string])[] = [
       ["[a [b]](javascript:void(0))", "a [b]"],
-      [
-        `[![alt](${inlineSafePng})](javascript:void(0))`,
-        `![alt](${inlineSafePng})`,
-      ],
+      [`[![alt](${png})](javascript:void(0))`, `![alt](${png})`],
       ["[foo\\]](javascript:void(0))", "foo\\]"],
       ["[click\nhere](javascript:void(0))", "click\nhere"],
       ["[ref]:\njavascript:void(0)", ""],
       ["[click](javascript\\:void(0))", "click"],
-      ["![a [b]](https://example.invalid/track.png)", "a [b]"],
-      [
-        "[![alt](https://example.invalid/track.png)](https://safe.example.invalid/page)",
-        "[alt](https://safe.example.invalid/page)",
-      ],
-      [
-        "[![alt](https://example.invalid/track.png)](javascript:void(0))",
-        "alt",
-      ],
+      [`![a [b]](${ext})`, "a [b]"],
+      [`[![alt](${ext})](${safe})`, `[alt](${safe})`],
+      [`[![alt](${ext})](javascript:void(0))`, "alt"],
       ['[click](\n  javascript:void(0)\n  "multiline\ntitle"\n)', "click"],
       [
         "![nested \\[img\\]](https\\://example.invalid/track.png)",
@@ -618,54 +612,72 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
       ["[foo\\\\](javascript:void(0))", "foo\\\\"],
       ["[`]`](javascript:void(0))", "`]`"],
       ["a<b[click](javascript:void(0))>c", "a<bclick>c"],
-      ["![alt][ext]\n\n[ext]: https://example.invalid/track.png", "alt"],
-      ["![ext][]\n\n[ext]: https://example.invalid/track.png", "ext"],
-      ["![ext]\n\n[ext]: https://example.invalid/track.png", "ext"],
-      ["![ALT][  EXT  ]\n\n[ext]:\n  https://example.invalid/track.png", "ALT"],
-      ["![a [b]][ext]\n\n[ext]: https://example.invalid/track.png", "a [b]"],
+      [`![alt][ext]\n\n[ext]: ${ext}`, "alt"],
+      [`![ext][]\n\n[ext]: ${ext}`, "ext"],
+      [`![ext]\n\n[ext]: ${ext}`, "ext"],
+      [`![ALT][  EXT  ]\n\n[ext]:\n  ${ext}`, "ALT"],
+      [`![alt][ß]\n\n[SS]: ${ext}`, "alt"],
+      [`![alt][ẞ]\n\n[ss]: ${ext}`, "alt"],
+      [`![alt][ς]\n\n[Σ]: ${ext}`, "alt"],
+      [`![alt][ﬁ]\n\n[FI]: ${ext}`, "alt"],
+      [`![alt][a\u00a0\t b]\n\n[a  b]: ${ext}`, "alt"],
+      [`![a [b]][ext]\n\n[ext]: ${ext}`, "a [b]"],
+      [`[![alt][ext]](${safe})\n\n[ext]: ${ext}`, `[alt](${safe})`],
       [
-        "[![alt][ext]](https://docs.example.invalid/page)\n\n[ext]: https://example.invalid/track.png",
-        "[alt](https://docs.example.invalid/page)",
+        `See [Download][s] and ![Preview][s].\n\n[s]: ${ext}`,
+        `See [Download][s] and Preview.\n\n[s]: ${ext}`,
       ],
       [
-        "See [Download][shared] and ![Preview][shared].\n\n[shared]: https://docs.example.invalid/asset.png",
-        "See [Download][shared] and Preview.\n\n[shared]: https://docs.example.invalid/asset.png",
+        `    [x]: ${png}\n\n![tracker][x]\n\n[x]: ${ext}`,
+        `    [x]: ${png}\n\ntracker`,
       ],
       [
-        "![tracker][ext]\n\n```py\ndef a():\n    pass\n\n\ndef b():\n    pass\n```\n\n[ext]: https://example.invalid/track.png",
-        "tracker\n\n```py\ndef a():\n    pass\n\n\ndef b():\n    pass\n```",
+        `\t[x]: ${png}\n\n![tracker][x]\n\n[x]: ${ext}`,
+        `\t[x]: ${png}\n\ntracker`,
+      ],
+      [
+        `>     [x]: ${png}\n\n![tracker][x]\n\n[x]: ${ext}`,
+        `>     [x]: ${png}\n\ntracker`,
+      ],
+      [
+        `![t][e]\n\n\`\`\`py\ndef a():\n    pass\n\n\ndef b():\n    pass\n\`\`\`\n\n[e]: ${ext}`,
+        "t\n\n```py\ndef a():\n    pass\n\n\ndef b():\n    pass\n```",
       ],
       [`[${"a".repeat(999)}]: javascript:void(0)\nKeep 999`, "Keep 999"],
+      [`[${e999}]: javascript:void(0)\nKeep cp999`, "Keep cp999"],
+      [`![${e999}]\n\n[${e999}]: ${ext}`, e999],
       ['[ref]:\njavascript:void(0)\n"t" trailing prose', '"t" trailing prose'],
       ["```inline```\n\n<script>x()</script>\n\nKeep", "```inline```\n\nKeep"],
+      [
+        "    ```ts\n    const a = 1;\n\n<script>evil()</script>\n\nKeep",
+        "    ```ts\n    const a = 1;\n\nKeep",
+      ],
     ];
     for (const [input, expected] of expectedStrips) {
       expect(stripLingerPreviewScriptsFromMarkdown(input)).toBe(expected);
     }
-
     expect(
       stripLingerPreviewScriptsFromMarkdown(
         "\\` [click](javascript:void(0)) `",
       ),
     ).not.toContain("javascript:");
 
-    const nonDefinitions = [
+    for (const prose of [
       `[${"a".repeat(1000)}]: javascript:void(0)\nKeep 1000`,
+      `[${"😀".repeat(1000)}]: javascript:void(0)\nKeep cp1000`,
       "[ref]: javascript:void(0) trailing prose\nNext line",
       '[ref]: javascript:void(0) "t" trailing prose\nNext line',
-    ];
-    for (const prose of nonDefinitions) {
+    ]) {
       expect(stripLingerPreviewScriptsFromMarkdown(prose)).toBe(prose);
     }
 
-    const multilineRefs = [
-      '[foo\\]]:\n  javascript\\:void(0)\n  "title"\nKeep after escaped ref',
-      "[multi\nref]:\n  <javascript:void(0)>\nKeep after multiline label",
-      "> [qref]:\n> javascript:void(0)\n> Keep quote",
-      "> [click\n> here](\n> javascript:void(0)\n> )",
-    ].join("\n\n");
     const cleanRefs = buildOfflineMarkdownString({
-      content: multilineRefs,
+      content: [
+        '[foo\\]]:\n  javascript\\:void(0)\n  "title"\nKeep after escaped ref',
+        "[multi\nref]:\n  <javascript:void(0)>\nKeep after multiline label",
+        "> [qref]:\n> javascript:void(0)\n> Keep quote",
+        "> [click\n> here](\n> javascript:void(0)\n> )",
+      ].join("\n\n"),
       kind: "markdown",
     });
     expect(cleanRefs).toContain("Keep after escaped ref");
@@ -675,7 +687,7 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
     expect(cleanRefs).not.toMatch(/javascript|void\(0\)/iu);
   });
 
-  it("preserves legitimate escaped, multiline, nested, referenced, code-wrapped, blank-line-fenced, and commented Markdown verbatim in node fallback (#2991)", () => {
+  it("preserves legitimate escaped, multiline, nested, referenced, code-literal, blank-line-fenced, and commented Markdown verbatim in node fallback (#2991)", () => {
     const legitimateCases = [
       "\\[literal\\](https://docs.example.invalid/not-a-link)",
       "[escaped \\] label](https://docs.example.invalid/guide)",
@@ -687,7 +699,7 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
       "[API [v2]](https://docs.example.invalid/api)",
       `[![Badge](${SAFE_PNG_DATA_URI})](https://docs.example.invalid/guide)`,
       `![Alt [text]](${SAFE_PNG_DATA_URI})`,
-      `![Safe][ok]\n\n[ok]: ${SAFE_PNG_DATA_URI}`,
+      `![Safe][ß]\n\n[SS]: ${SAFE_PNG_DATA_URI}`,
       "![Local Blob](blob:http://localhost/abc-123)",
       "matrix[i][j] = items[0][1] + (a + b)",
       "[Read the\nfull guide](https://docs.example.invalid/guide)",
@@ -695,11 +707,14 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
       'See [Architecture][arch].\n\n[arch]:\n  https://docs.example.invalid/arch\n  "Architecture Guide"',
       "> [Quoted\n> guide](https://docs.example.invalid/quote)\n>\n> [qref]:\n>   https://docs.example.invalid/qref",
       "Use `[click](javascript:void(0))` and `![img](https://example.invalid/a.png)` and `<javascript:void(0)>`",
+      'Use ```<script>literal()</script>``` and `<iframe src="x"></iframe>` safely.',
       "\\\\`[click](javascript:void(0))`",
       "`[click](javascript:void(0))\\`",
       "`line1\n[ref]:\njavascript:void(0)\nline2`",
       "`a`\n\n\n`b`",
       "```py\n\ndef a():\n    pass\n\n\ndef b():\n    pass\n\n```",
+      "```md\n    ```\n<script>literal()</script>\n```",
+      "````md\n```html\n<script>literal()</script>\n```\n````",
       '~~~html\n<style>a{color:red}</style/x><img src=x onerror="void(0)">\n~~~',
       "<!-- Review note: [doc](https://docs.example.invalid/ref) -->\n\nBody text.",
     ];
@@ -711,8 +726,8 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
     }
   });
 
-  it("matches HTML5 </style> and CDATA boundaries in node fallback with DOM parity without false-closing on </stylex> (#2991)", () => {
-    const payloads = [
+  it("matches HTML5 </style>, single-pass CSS entities, trailing prose, and foreign CDATA boundaries in node fallback with DOM parity (#2991)", () => {
+    for (const payload of [
       '<style>a{color:red}</style/x><img src=x onerror="void(0)">',
       '<style>a{color:red}</style foo><img src="https://example.invalid/t.png" onerror="void(0)">',
       '<style>a{color:red}</style attr="1>2"><img src=x onerror="void(0)">',
@@ -720,8 +735,8 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
       '<style><![CDATA[</style><img src=x onerror="void(0)">',
       '<![CDATA[x><img src=x onerror="void(0)">',
       '<![CDATA["x><img src=x onerror="void(0)">',
-    ];
-    for (const payload of payloads) {
+      '<div><svg><desc><![CDATA[x><img src="x" onerror="void(0)"></desc></svg></div>',
+    ]) {
       for (const out of [
         stripLingerPreviewScriptsFromHtml(payload),
         stripLingerPreviewScriptsFromMarkdown(payload),
@@ -736,101 +751,153 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
       }
     }
 
-    expect(
-      stripLingerPreviewScriptsFromHtml(
+    const htmlExact: readonly (readonly [string, string])[] = [
+      [
         '<style>a{color:red}</style foo="unclosed><img src=x onerror="void(0)">',
-      ),
-    ).toBe("<style>a{color:red}</style>");
-    expect(
-      stripLingerPreviewScriptsFromHtml(
+        "<style>a{color:red}</style>",
+      ],
+      [
         '<style id="linger-preview-css">.a{color:red}</style><p>Keep</p>',
-      ),
-    ).toBe("<p>Keep</p>");
-    expect(
-      stripLingerPreviewScriptsFromHtml(
+        "<p>Keep</p>",
+      ],
+      [
         '<style data-linger-preview="1">.a{color:red}</style/x><p>Keep</p>',
-      ),
-    ).toBe("<p>Keep</p>");
+        "<p>Keep</p>",
+      ],
+      [
+        "<style>a{color:red}</STYLE><p>Trailing</p>",
+        "<style>a{color:red}</style><p>Trailing</p>",
+      ],
+      ["<script>x()</script>Trailing prose", "Trailing prose"],
+      ["<template><b>x</b></template>Trailing prose", "Trailing prose"],
+      [
+        '<style>.a::after { content: "A &amp; B &#x26;"; }</style><p>Keep</p>',
+        '<style>.a::after { content: "A &amp; B &#x26;"; }</style><p>Keep</p>',
+      ],
+      [
+        '<p style="content: &quot;A &amp;amp; B&quot;; color: navy">Keep</p>',
+        '<p style="content: &quot;A &amp;amp; B&quot;; color: navy">Keep</p>',
+      ],
+      [
+        '<p style="content: &quot;A &amp;amp; B&quot;; background: &#x75;rl(https://example.invalid/x.png)">Keep</p>',
+        '<p style="content: &quot;A &amp;amp; B&quot;; background: none">Keep</p>',
+      ],
+      [
+        '<div><svg><style>.a::after { content: "A &amp; B &amp;amp; C"; }</style></svg></div>',
+        '<div><svg><style>.a::after { content: "A &amp; B &amp;amp; C"; }</style></svg></div>',
+      ],
+      [
+        '<div><svg><style><![CDATA[.a::after { content: "</style>"; background: url(https://example.invalid/x.png); }]]></style><rect/></svg></div>',
+        '<div><svg><style>.a::after { content: "&lt;/style&gt;"; background: none; }</style><rect/></svg></div>',
+      ],
+      [
+        "<div><svg><text><![CDATA[Safe <script>literal</script> & 1 < 2]]></text></svg></div>",
+        "<div><svg><text>Safe &lt;script&gt;literal&lt;/script&gt; &amp; 1 &lt; 2</text></svg></div>",
+      ],
+    ];
+    for (const [input, expected] of htmlExact) {
+      expect(stripLingerPreviewScriptsFromHtml(input)).toBe(expected);
+    }
 
-    const embeddedSvgCdata =
-      '<div><svg><style><![CDATA[.a::after { content: "</style>"; background: url(https://example.invalid/x.png); }]]></style><rect/></svg></div>';
-    expect(stripLingerPreviewScriptsFromHtml(embeddedSvgCdata)).toBe(
-      '<div><svg><style>.a::after { content: "&lt;/style&gt;"; background: none; }</style><rect/></svg></div>',
-    );
-
-    const nonClosingStyleName =
+    const nonClose =
       "<style>/* </stylex> */ .ok{color:blue}</style><p>Safe</p>";
-    expect(stripLingerPreviewScriptsFromHtml(nonClosingStyleName)).toContain(
+    expect(stripLingerPreviewScriptsFromHtml(nonClose)).toContain(
       ".ok{color:blue}",
     );
-    expect(
-      stripLingerPreviewScriptsFromMarkdown(nonClosingStyleName),
-    ).toContain(".ok{color:blue}");
+    expect(stripLingerPreviewScriptsFromMarkdown(nonClose)).toContain(
+      ".ok{color:blue}",
+    );
   });
 
-  it("strips SVG ProcessingInstructions and DTDs (including DTD PIs with quotes) and aligns SVG CDATA/comment style semantics in node fallback (#2991)", () => {
-    const cleanExpected =
-      '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>';
-    const strippedCases = [
-      '<?xml version="1.0" encoding="UTF-8"?>\n<?xml-stylesheet type="text/css" href="https://example.invalid/p.css"?>\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "https://example.invalid/svg11.dtd">\n<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>',
-      '<!DOCTYPE svg [<!-- ]> --><!ENTITY ext SYSTEM "https://example.invalid/e.svg"><!ENTITY q "a]>b">]><svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>',
-      `<!DOCTYPE svg [<?pi don't break ]> ?><!ENTITY a "x]y'z">]><svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>`,
-      '<!DOCTYPE svg [<?pi "unclosed ]> ?>]><svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>',
-    ];
-    for (const input of strippedCases) {
+  it("strips SVG PIs/DTDs, partitions legitimate CDATA, enforces XML-only style closing and single-pass entities, and preserves Safe/desc in node fallback (#2991)", () => {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg">';
+    const rect = '<rect width="10" height="10"/>';
+    const cleanExpected = `${svg}${rect}</svg>`;
+    for (const input of [
+      `<?xml version="1.0" encoding="UTF-8"?>\n<?xml-stylesheet type="text/css" href="https://example.invalid/p.css"?>\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "https://example.invalid/svg11.dtd">\n${svg}${rect}</svg>`,
+      `<!DOCTYPE svg [<!-- ]> --><!ENTITY ext SYSTEM "https://example.invalid/e.svg"><!ENTITY q "a]>b">]>${svg}${rect}</svg>`,
+      `<!DOCTYPE svg [<?pi don't break ]> ?><!ENTITY a "x]y'z">]>${svg}${rect}</svg>`,
+      `<!DOCTYPE svg [<?pi "unclosed ]> ?>]>${svg}${rect}</svg>`,
+    ]) {
       expect(sanitizeSvgForOfflineExport(input)).toBe(cleanExpected);
     }
 
-    expect(
-      sanitizeSvgForOfflineExport(
-        '<svg xmlns="http://www.w3.org/2000/svg"><?xml-stylesheet type="text/css" href="https://example.invalid/a.css"?><g><?custom-pi data="1"?><rect width="10" height="10"/></g></svg>',
-      ),
-    ).toBe(
-      '<svg xmlns="http://www.w3.org/2000/svg"><g><rect width="10" height="10"/></g></svg>',
-    );
-    expect(
-      sanitizeSvgForOfflineExport(
-        '<svg xmlns="http://www.w3.org/2000/svg"><style><![CDATA[.a::after { content: "</style>"; background: url(https://example.invalid/x.png); }]]></style><rect width="10" height="10"/></svg>',
-      ),
-    ).toBe(
-      '<svg xmlns="http://www.w3.org/2000/svg"><style>.a::after { content: "&lt;/style&gt;"; background: none; }</style><rect width="10" height="10"/></svg>',
-    );
-    expect(
-      sanitizeSvgForOfflineExport(
-        '<svg xmlns="http://www.w3.org/2000/svg"><style>body { background: u<![CDATA[rl("https://example.invalid/x.png")]]>; }</style><rect width="10" height="10"/></svg>',
-      ),
-    ).toBe(
-      '<svg xmlns="http://www.w3.org/2000/svg"><style>body { background: none; }</style><rect width="10" height="10"/></svg>',
-    );
-    expect(
-      sanitizeSvgForOfflineExport(
-        '<svg xmlns="http://www.w3.org/2000/svg"><style><!-- </style> -->.a { fill: red; }</style><rect width="10" height="10"/></svg>',
-      ),
-    ).toBe(
-      '<svg xmlns="http://www.w3.org/2000/svg"><style>.a { fill: red; }</style><rect width="10" height="10"/></svg>',
-    );
+    const svgExact: readonly (readonly [string, string])[] = [
+      [
+        `${svg}<?xml-stylesheet type="text/css" href="https://example.invalid/a.css"?><g><?custom-pi data="1"?>${rect}</g></svg>`,
+        `${svg}<g>${rect}</g></svg>`,
+      ],
+      [
+        `${svg}<style><![CDATA[.a::after { content: "</style>"; background: url(https://example.invalid/x.png); }]]></style>${rect}</svg>`,
+        `${svg}<style>.a::after { content: "&lt;/style&gt;"; background: none; }</style>${rect}</svg>`,
+      ],
+      [
+        `${svg}<style>body { background: u<![CDATA[rl("https://example.invalid/x.png")]]>; }</style>${rect}</svg>`,
+        `${svg}<style>body { background: none; }</style>${rect}</svg>`,
+      ],
+      [
+        `${svg}<style><!-- </style> -->.a { fill: red; }</style>${rect}</svg>`,
+        `${svg}<style>.a { fill: red; }</style>${rect}</svg>`,
+      ],
+      [
+        `${svg}<style>.a::after { content: "A &amp;amp; B &amp; C"; }</style><desc>Safe</desc></svg>`,
+        `${svg}<style>.a::after { content: "A &amp;amp; B &amp; C"; }</style><desc>Safe</desc></svg>`,
+      ],
+      [
+        `${svg}<style><![CDATA[.b::after { content: "A &amp; B"; }]]></style><desc>Safe</desc></svg>`,
+        `${svg}<style>.b::after { content: "A &amp;amp; B"; }</style><desc>Safe</desc></svg>`,
+      ],
+      [
+        `${svg}<style>a{fill:red}</style   ><desc>Safe</desc></svg>`,
+        `${svg}<style>a{fill:red}</style><desc>Safe</desc></svg>`,
+      ],
+      [
+        `${svg}<desc><![CDATA[Safe <text> & 1 < 2]]></desc><text>A &amp; B</text></svg>`,
+        `${svg}<desc><![CDATA[Safe <text> & 1 < 2]]></desc><text>A &amp; B</text></svg>`,
+      ],
+      [
+        `${svg}<desc><![CDATA[Safe <script>literal</script> & text]]></desc>${rect}</svg>`,
+        `${svg}<desc><![CDATA[Safe <script>literal</script> & text]]></desc>${rect}</svg>`,
+      ],
+      [
+        `${svg}<script><![CDATA[</script>]]><bad/></script><desc><![CDATA[Safe]]></desc></svg>`,
+        `${svg}<desc><![CDATA[Safe]]></desc></svg>`,
+      ],
+    ];
+    for (const [input, expected] of svgExact) {
+      expect(sanitizeSvgForOfflineExport(input)).toBe(expected);
+    }
 
-    const unclosedPiSvg =
-      '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/><?xml-stylesheet href="https://example.invalid/unclosed.css"';
-    const cleanUnclosedPi = sanitizeSvgForOfflineExport(unclosedPiSvg);
+    for (const xmlStyleEdge of [
+      `${svg}<style>/* </STYLE> */ a{fill:red}</style><desc>Safe</desc></svg>`,
+      `${svg}<style>/* </style/x> */ a{fill:red}</style><desc>Safe</desc></svg>`,
+    ]) {
+      const clean = sanitizeSvgForOfflineExport(xmlStyleEdge);
+      expect(clean).toContain("a{fill:red}");
+      expect(clean).toContain("<desc>Safe</desc>");
+    }
+
+    const cleanUnclosedPi = sanitizeSvgForOfflineExport(
+      `${svg}${rect}<?xml-stylesheet href="https://example.invalid/unclosed.css"`,
+    );
     expect(cleanUnclosedPi).toContain("<rect");
     expect(cleanUnclosedPi).not.toMatch(/example\.invalid|<\?/u);
 
-    const legitimateSvg =
-      '<svg xmlns="http://www.w3.org/2000/svg"><!-- Diagram v1 --><title>Chart</title><desc>Offline summary</desc><metadata><author>Linger</author></metadata><defs><linearGradient id="g1"><stop offset="0%" stop-color="#fff"/></linearGradient></defs><style><![CDATA[text { fill: #111; }]]></style><text fill="url(#g1)">A &amp; B</text></svg>';
-    const cleanLegitimate = sanitizeSvgForOfflineExport(legitimateSvg);
-    expect(cleanLegitimate).toContain("<!-- Diagram v1 -->");
-    expect(cleanLegitimate).toContain("<title>Chart</title>");
-    expect(cleanLegitimate).toContain(
+    const cleanLegit = sanitizeSvgForOfflineExport(
+      `${svg}<!-- Diagram v1 --><title>Chart</title><desc>Offline summary</desc><metadata><author>Linger</author></metadata><defs><linearGradient id="g1"><stop offset="0%" stop-color="#fff"/></linearGradient></defs><style><![CDATA[text { fill: #111; }]]></style><text fill="url(#g1)">A &amp; B</text></svg>`,
+    );
+    expect(cleanLegit).toContain("<!-- Diagram v1 -->");
+    expect(cleanLegit).toContain("<title>Chart</title>");
+    expect(cleanLegit).toContain("<desc>Offline summary</desc>");
+    expect(cleanLegit).toContain(
       "<metadata><author>Linger</author></metadata>",
     );
-    expect(cleanLegitimate).toContain("url(#g1)");
-    expect(cleanLegitimate).toContain("A &amp; B");
+    expect(cleanLegit).toContain("url(#g1)");
+    expect(cleanLegit).toContain("A &amp; B");
   });
 
-  it("handles nested brackets, unclosed preview blocks, long namespaces, ref images, and SVG DTD/PI stress inputs in linear time in node fallback (#2991)", () => {
+  it("handles nested brackets, unclosed preview/tag blocks, quoted lines, long namespaces/meta/ids, and SVG DTD/PI stress inputs in linear time in node fallback (#2991)", () => {
     const t0 = performance.now();
-
     const nestedBrackets = `${"[".repeat(6000)}${"]".repeat(6000)}`;
     expect(stripLingerPreviewScriptsFromMarkdown(nestedBrackets)).toBe(
       nestedBrackets,
@@ -847,23 +914,50 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
         `${'<style data-linger-preview="1">'.repeat(4000)}</p>`,
       ),
     ).not.toContain("data-linger-preview");
-
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `<style id="${"linger".repeat(3000)}">a{color:red}</style><p>ok</p>`,
+      ),
+    ).toContain("<p>ok</p>");
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        `${'<script a="1" '.repeat(3000)}>`,
+      ),
+    ).toBeDefined();
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(`${'<a a="" b="'.repeat(3000)}>`),
+    ).toBeDefined();
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `<meta ${"a ".repeat(3000)}http-equiv="refresh" content="0"><p>ok</p>`,
+      ),
+    ).toBe("<p>ok</p>");
+    expect(
+      stripLingerPreviewScriptsFromHtml(`${"<script>".repeat(3000)}</p>`),
+    ).not.toContain("<script");
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `${"<template>".repeat(3000)}<b>x</b></template><p>Safe</p>`,
+      ),
+    ).toContain("<p>Safe</p>");
     const longNs = `${"a".repeat(4000)}:style`;
-    const nsStress = `<${longNs}>${`</${"a".repeat(4000)}x>`.repeat(6)}</${longNs}><img src=x onerror="void(0)">`;
-    expect(stripLingerPreviewScriptsFromHtml(nsStress)).not.toMatch(
-      /onerror/iu,
-    );
-
-    const repeatedStylePrefix = `<style>${"</stylex>".repeat(3000)}a{color:red}</style/x><img src=x onerror="void(0)">`;
-    expect(stripLingerPreviewScriptsFromHtml(repeatedStylePrefix)).not.toMatch(
-      /onerror/iu,
-    );
-
-    const repeatedSvgPis = `<!DOCTYPE svg [${"<?pi don't ]> ?>".repeat(2000)}]><svg xmlns="http://www.w3.org/2000/svg">${'<?pi x="1"?>'.repeat(2000)}<rect width="1" height="1"/></svg>`;
-    expect(sanitizeSvgForOfflineExport(repeatedSvgPis)).toBe(
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `<${longNs}>${`</${"a".repeat(4000)}x>`.repeat(6)}</${longNs}><img src=x onerror="void(0)">`,
+      ),
+    ).not.toMatch(/onerror/iu);
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `<style>${"</stylex>".repeat(3000)}a{color:red}</style/x><img src=x onerror="void(0)">`,
+      ),
+    ).not.toMatch(/onerror/iu);
+    expect(
+      sanitizeSvgForOfflineExport(
+        `<!DOCTYPE svg [${"<?pi don't ]> ?>".repeat(2000)}]><svg xmlns="http://www.w3.org/2000/svg">${'<?pi x="1"?>'.repeat(2000)}<rect width="1" height="1"/></svg>`,
+      ),
+    ).toBe(
       '<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>',
     );
-
     expect(performance.now() - t0).toBeLessThan(2000);
   });
 });
