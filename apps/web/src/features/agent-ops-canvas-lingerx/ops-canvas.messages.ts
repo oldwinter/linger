@@ -80,6 +80,7 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   groupDeleteEmpty: "Delete empty group",
   groupMemberCount: "{count} items",
   groupMoveAria: "Move group {label}",
+  groupResizeAria: "Resize group {label}",
   fallbackBannerEveryday:
     "Live board sync is temporarily unavailable. Showing a read-only overview.",
   fallbackBannerEngineering:
@@ -128,7 +129,8 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   errUnavailable: "Canvas sync is temporarily unavailable.",
   errGeneric: "Canvas action failed. Please try again.",
   stageAriaLabel: "Interactive operations canvas stage",
-  keyboardHint: "Drag to pan · Scroll to zoom · N jumps to next approval",
+  keyboardHint:
+    "Drag or Space+drag to pan · Pinch or scroll to zoom · N jumps to next approval",
   runBadge: "Run {id}",
   approvalFallbackRole: "Pending decision",
   // Wave A2a Live Handoff Wire UI

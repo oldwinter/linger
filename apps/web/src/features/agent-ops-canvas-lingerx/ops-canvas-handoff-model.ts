@@ -524,6 +524,7 @@ export function computeHandoffWireGeometry(
   cardHeight: number,
   laneIndex: number,
   laneCount: number,
+  toCardHeight = cardHeight,
 ): HandoffWireCurveGeometry {
   const safeCount = Math.max(1, laneCount);
   const laneOffset = (laneIndex - (safeCount - 1) / 2) * 28;
@@ -543,7 +544,7 @@ export function computeHandoffWireGeometry(
     p0x = fromGeom.x + cardWidth / 2;
     p0y = topToBottom ? fromGeom.y + cardHeight : fromGeom.y;
     p3x = toGeom.x + cardWidth / 2;
-    p3y = topToBottom ? toGeom.y : toGeom.y + cardHeight;
+    p3y = topToBottom ? toGeom.y : toGeom.y + toCardHeight;
     const dirY = topToBottom ? 1 : -1;
     const dy = Math.max(40, Math.abs(p3y - p0y) * 0.45) * dirY;
     p1x = p0x + laneOffset;
@@ -555,7 +556,7 @@ export function computeHandoffWireGeometry(
     p0x = leftToRight ? fromGeom.x + cardWidth : fromGeom.x;
     p0y = fromGeom.y + cardHeight / 2;
     p3x = leftToRight ? toGeom.x : toGeom.x + cardWidth;
-    p3y = toGeom.y + cardHeight / 2;
+    p3y = toGeom.y + toCardHeight / 2;
     const dirX = leftToRight ? 1 : -1;
     const dx = Math.max(56, Math.abs(p3x - p0x) * 0.42) * dirX;
     p1x = p0x + dx;

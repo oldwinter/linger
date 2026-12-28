@@ -1,23 +1,35 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
-  type WheelEvent as ReactWheelEvent,
+  type ReactNode,
 } from "react";
 
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
+import {
+  OpsCanvasDotGrid,
+  type OpsCanvasDotGridHandle,
+} from "./ops-canvas-dot-grid";
 import { OpsCanvasGroupLayer } from "./ops-canvas-group-layer";
+import { resolveWireEndpointNodeId } from "./ops-canvas-handoff-model";
 import { cullVisibleNodes } from "./ops-canvas-model";
-import { OpsCanvasNodeCard } from "./ops-canvas-node-card";
+import {
+  OpsCanvasNodeCard,
+  type OpsCanvasSpotlightState,
+} from "./ops-canvas-node-card";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type {
   OpsCanvasEdge,
   OpsCanvasEdgeKind,
   OpsCanvasGroupContextExtension,
   OpsCanvasGroupGeometry,
+  OpsCanvasHandoffWire,
   OpsCanvasHandoffWireExtension,
   OpsCanvasNodeGeometry,
   OpsCanvasProjectZone,
@@ -25,6 +37,7 @@ import type {
   OpsCanvasStageSize,
   OpsCanvasViewport,
   OpsCanvasWirePreview,
+  OpsCanvasWorldRect,
   OpsCanvasZoneDragFeedback,
 } from "./ops-canvas-types";
 import {
@@ -38,12 +51,18 @@ import {
   OPS_CANVAS_DEFAULT_STAGE_SIZE,
   OPS_CANVAS_DETAIL_HEIGHT,
   OPS_CANVAS_DETAIL_WIDTH,
+  OPS_CANVAS_GROUP_MAX_SIZE,
+  OPS_CANVAS_ORDINARY_GROUP_MIN_HEIGHT,
+  OPS_CANVAS_ORDINARY_GROUP_MIN_WIDTH,
+  OPS_CANVAS_ZONE_MIN_RESIZE_HEIGHT,
+  OPS_CANVAS_ZONE_MIN_RESIZE_WIDTH,
   clampCoordinate,
-  clampViewportForUi,
-  isCompactZoom,
+  clampFinite,
+  computeVisibleWorldBounds,
+  roundCoord,
   screenToWorld,
-  zoomViewportAroundPoint,
 } from "./ops-canvas-viewport";
+import { useOpsCanvasViewportController } from "./use-ops-canvas-viewport-controller";
 
 type StageDragSession =
   | {
@@ -62,7 +81,9 @@ type StageDragSession =
       readonly startClientY: number;
       readonly startNodeX: number;
       readonly startNodeY: number;
-      readonly moved: boolean;
+      latestNodeX: number;
+      latestNodeY: number;
+      moved: boolean;
     }
   | {
       readonly kind: "group";
@@ -76,13 +97,36 @@ type StageDragSession =
         string,
         { readonly x: number; readonly y: number }
       >;
-      readonly moved: boolean;
+      latestGroupX: number;
+      latestGroupY: number;
+      moved: boolean;
+    }
+  | {
+      readonly kind: "group_resize";
+      readonly pointerId: number;
+      readonly groupId: string;
+      readonly isZone: boolean;
+      readonly startClientX: number;
+      readonly startClientY: number;
+      readonly startWidth: number;
+      readonly startHeight: number;
+      latestWidth: number;
+      latestHeight: number;
+      moved: boolean;
     }
   | {
       readonly kind: "wire";
       readonly pointerId: number;
       readonly fromNodeId: string;
     };
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 function edgeStrokeToken(kind: OpsCanvasEdgeKind): string {
   switch (kind) {
@@ -133,20 +177,38 @@ function buildVerticalCubicBezierPath(
   return `M ${fromX} ${fromY} C ${fromX} ${fromY + dy}, ${toX} ${toY - dy}, ${toX} ${toY}`;
 }
 
+export interface OpsCanvasHandoffOverlayRenderContext {
+  readonly geometries: ReadonlyMap<string, OpsCanvasNodeGeometry>;
+  readonly measuredHeights: ReadonlyMap<string, number>;
+  readonly visibleBounds: OpsCanvasWorldRect;
+  readonly spotlightNodeId: string | null;
+  readonly viewport: OpsCanvasViewport;
+  readonly simple: boolean;
+  readonly compact: boolean;
+  readonly cardWidth: number;
+  readonly cardHeight: number;
+}
+
 export interface OpsCanvasStageProps {
   readonly projectedNodes: readonly OpsCanvasProjectedNode[];
   readonly edges: readonly OpsCanvasEdge[];
+  readonly handoffWires?: readonly OpsCanvasHandoffWire[];
   readonly geometries: ReadonlyMap<string, OpsCanvasNodeGeometry>;
   readonly groups: readonly OpsCanvasGroupGeometry[];
   readonly activeZones?: readonly OpsCanvasProjectZone[];
   readonly viewport: OpsCanvasViewport;
+  readonly viewportFlightToken?: number;
   readonly selectedNodeId: string | null;
   readonly expandedRoomNodeId: string | null;
   readonly readOnly: boolean;
+  readonly reducedMotion?: boolean;
   readonly simple: boolean;
   readonly tenantId: string;
   readonly cancellingRuleId: string | null;
   readonly handoffWireExtension?: OpsCanvasHandoffWireExtension;
+  readonly renderBuiltinHandoffOverlay?: (
+    context: OpsCanvasHandoffOverlayRenderContext,
+  ) => ReactNode;
   readonly groupContextExtension?: OpsCanvasGroupContextExtension;
   readonly onStageSizeChange: (size: OpsCanvasStageSize) => void;
   readonly onViewportChange: (viewport: OpsCanvasViewport) => void;
@@ -167,6 +229,12 @@ export interface OpsCanvasStageProps {
     >,
   ) => void;
   readonly onMoveGroupEnd: (groupId: string) => void;
+  readonly onResizeGroup?: (
+    groupId: string,
+    width: number,
+    height: number,
+  ) => void;
+  readonly onResizeGroupEnd?: (groupId: string) => void;
   readonly onRenameGroup: (groupId: string, nextLabel: string) => void;
   readonly onDeleteEmptyGroup: (groupId: string) => void;
   readonly onCompleteWire: (fromNodeId: string, toNodeId: string) => void;
@@ -177,10 +245,11 @@ export interface OpsCanvasStageProps {
 }
 
 /**
- * Zero-dependency 2D Ops Canvas stage powered by Pointer Events, single-layer
- * CSS `translate3d`/`scale`, SVG cubic Bezier edges, and viewport AABB culling.
+ * Zero-dependency 2D Ops Canvas stage powered by Pointer Events, rAF-coalesced
+ * compositor `translate3d`/`scale`, SVG `<pattern>` dot grid, semantic-zoom
+ * hysteresis, connected-edge spotlight, zone resize handles, and AABB culling.
  */
-export function OpsCanvasStage({
+export const OpsCanvasStage = memo(function OpsCanvasStage({
   activeZones,
   cancellingRuleId,
   edges,
@@ -189,6 +258,7 @@ export function OpsCanvasStage({
   groupContextExtension,
   groups,
   handoffWireExtension,
+  handoffWires,
   onCancelQueueRule,
   onCompleteWire,
   onDeleteEmptyGroup,
@@ -200,20 +270,38 @@ export function OpsCanvasStage({
   onMoveNodeEnd,
   onOpenApproval,
   onRenameGroup,
+  onResizeGroup,
+  onResizeGroupEnd,
   onSelectNode,
   onStageSizeChange,
   onToggleRoomPreview,
   onViewportChange,
   projectedNodes,
   readOnly,
+  reducedMotion = false,
+  renderBuiltinHandoffOverlay,
   selectedNodeId,
   simple,
   tenantId,
   viewport,
+  viewportFlightToken = 0,
 }: OpsCanvasStageProps) {
   const t = useT();
   const stageRef = useRef<HTMLDivElement>(null);
+  const worldRef = useRef<HTMLDivElement>(null);
+  const gridRef = useRef<OpsCanvasDotGridHandle>(null);
   const dragRef = useRef<StageDragSession | null>(null);
+  const dragRafRef = useRef<number | null>(null);
+  const wireRafRef = useRef<number | null>(null);
+  const pendingWirePointerRef = useRef<{
+    readonly clientX: number;
+    readonly clientY: number;
+    readonly fromNodeId: string;
+  } | null>(null);
+  const nodeElementsRef = useRef(new Map<string, HTMLElement>());
+  const nodeResizeObserverRef = useRef<ResizeObserver | null>(null);
+  const hoverFeedbackRef = useRef<OpsCanvasZoneDragFeedback | null>(null);
+
   const [stageSize, setStageSize] = useState<OpsCanvasStageSize>(
     OPS_CANVAS_DEFAULT_STAGE_SIZE,
   );
@@ -222,10 +310,132 @@ export function OpsCanvasStage({
   );
   const [dragHoverZoneFeedback, setDragHoverZoneFeedback] =
     useState<OpsCanvasZoneDragFeedback | null>(null);
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [isPanDragging, setIsPanDragging] = useState(false);
+  const [liveNodeDrag, setLiveNodeDrag] = useState<{
+    readonly nodeId: string;
+    readonly x: number;
+    readonly y: number;
+  } | null>(null);
+  const [liveGroupDrag, setLiveGroupDrag] = useState<{
+    readonly groupId: string;
+    readonly x: number;
+    readonly y: number;
+    readonly memberPositions: ReadonlyMap<
+      string,
+      { readonly x: number; readonly y: number }
+    >;
+  } | null>(null);
+  const [liveGroupResize, setLiveGroupResize] = useState<{
+    readonly groupId: string;
+    readonly width: number;
+    readonly height: number;
+  } | null>(null);
+  const [measuredHeights, setMeasuredHeights] = useState<Map<string, number>>(
+    () => new Map(),
+  );
+
+  const viewportController = useOpsCanvasViewportController({
+    flightToken: viewportFlightToken,
+    gridRef,
+    onCommitViewport: onViewportChange,
+    reducedMotion,
+    stageRef,
+    viewport,
+    worldRef,
+  });
+
+  const {
+    cancelCameraFlight,
+    commitLiveViewport,
+    compact,
+    isSpacePanning,
+    liveViewportRef,
+    setLiveViewport,
+  } = viewportController;
+
+  // Keep refs to frequently-read props so drag/pointer callbacks stay stable.
+  const geometriesRef = useRef(geometries);
+  const groupsRef = useRef(groups);
+  const activeZonesRef = useRef(activeZones);
+  const projectedByIdRef = useRef(new Map<string, OpsCanvasProjectedNode>());
+  geometriesRef.current = geometries;
+  groupsRef.current = groups;
+  activeZonesRef.current = activeZones;
+
+  useEffect(() => {
+    const map = new Map<string, OpsCanvasProjectedNode>();
+    for (const entry of projectedNodes) {
+      map.set(entry.node.id, entry);
+    }
+    projectedByIdRef.current = map;
+  }, [projectedNodes]);
+
+  // Measure rendered card heights cleanly via one shared ResizeObserver so SVG
+  // edges and handoff wires anchor to exact vertical midpoints on tall cards.
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return undefined;
+    const observer = new ResizeObserver((entries) => {
+      setMeasuredHeights((current) => {
+        let next: Map<string, number> | null = null;
+        for (const entry of entries) {
+          const el = entry.target as HTMLElement;
+          const nodeId = el.dataset.opsNodeId;
+          if (!nodeId || el.dataset.opsNodeTier === "compact") continue;
+          const h = Math.round(entry.contentRect.height || el.offsetHeight);
+          if (h < OPS_CANVAS_COMPACT_HEIGHT) continue;
+          const prev = current.get(nodeId);
+          if (prev === undefined || Math.abs(prev - h) > 2) {
+            if (!next) next = new Map(current);
+            next.set(nodeId, h);
+          }
+        }
+        return next ?? current;
+      });
+    });
+    nodeResizeObserverRef.current = observer;
+    for (const el of nodeElementsRef.current.values()) {
+      observer.observe(el);
+    }
+    return () => {
+      observer.disconnect();
+      nodeResizeObserverRef.current = null;
+    };
+  }, []);
+
+  const handleRegisterNodeElement = useCallback(
+    (nodeId: string, el: HTMLElement | null) => {
+      const prev = nodeElementsRef.current.get(nodeId);
+      if (prev && prev !== el) {
+        nodeResizeObserverRef.current?.unobserve(prev);
+        nodeElementsRef.current.delete(nodeId);
+      }
+      if (el) {
+        nodeElementsRef.current.set(nodeId, el);
+        nodeResizeObserverRef.current?.observe(el);
+        if (
+          el.dataset.opsNodeTier !== "compact" &&
+          el.offsetHeight >= OPS_CANVAS_COMPACT_HEIGHT
+        ) {
+          const measured = Math.round(el.offsetHeight);
+          setMeasuredHeights((current) => {
+            const existing = current.get(nodeId);
+            if (existing !== undefined && Math.abs(existing - measured) <= 2) {
+              return current;
+            }
+            const next = new Map(current);
+            next.set(nodeId, measured);
+            return next;
+          });
+        }
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     const el = stageRef.current;
-    if (!el) return;
+    if (!el) return undefined;
     const syncSize = () => {
       const rect = el.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
@@ -241,7 +451,23 @@ export function OpsCanvasStage({
     return () => observer.disconnect();
   }, [onStageSizeChange]);
 
-  const compact = isCompactZoom(viewport.zoom);
+  useEffect(() => {
+    return () => {
+      if (
+        dragRafRef.current !== null &&
+        typeof cancelAnimationFrame === "function"
+      ) {
+        cancelAnimationFrame(dragRafRef.current);
+      }
+      if (
+        wireRafRef.current !== null &&
+        typeof cancelAnimationFrame === "function"
+      ) {
+        cancelAnimationFrame(wireRafRef.current);
+      }
+    };
+  }, []);
+
   const activeCardWidth = compact
     ? OPS_CANVAS_COMPACT_WIDTH
     : OPS_CANVAS_DETAIL_WIDTH;
@@ -249,10 +475,19 @@ export function OpsCanvasStage({
     ? OPS_CANVAS_COMPACT_HEIGHT
     : OPS_CANVAS_DETAIL_HEIGHT;
 
+  const getNodeHeight = useCallback(
+    (nodeId: string): number => {
+      if (compact) return OPS_CANVAS_COMPACT_HEIGHT;
+      return measuredHeights.get(nodeId) ?? OPS_CANVAS_DETAIL_HEIGHT;
+    },
+    [compact, measuredHeights],
+  );
+
   const pinnedIds = useMemo(() => {
     const pinned = new Set<string>();
     if (selectedNodeId) pinned.add(selectedNodeId);
     if (expandedRoomNodeId) pinned.add(expandedRoomNodeId);
+    if (hoveredNodeId) pinned.add(hoveredNodeId);
     if (wirePreview?.fromNodeId) pinned.add(wirePreview.fromNodeId);
     if (wirePreview?.hoverTargetNodeId) {
       pinned.add(wirePreview.hoverTargetNodeId);
@@ -260,21 +495,68 @@ export function OpsCanvasStage({
     return pinned;
   }, [
     expandedRoomNodeId,
+    hoveredNodeId,
     selectedNodeId,
     wirePreview?.fromNodeId,
     wirePreview?.hoverTargetNodeId,
   ]);
 
+  const visibleBounds = useMemo(
+    () => computeVisibleWorldBounds(viewport, stageSize, 160),
+    [stageSize, viewport],
+  );
+
+  const effectiveGeometries = useMemo(() => {
+    if (!liveNodeDrag && !liveGroupDrag) return geometries;
+    const next = new Map(geometries);
+    if (liveNodeDrag) {
+      const prev = next.get(liveNodeDrag.nodeId);
+      if (prev) {
+        next.set(liveNodeDrag.nodeId, {
+          ...prev,
+          x: liveNodeDrag.x,
+          y: liveNodeDrag.y,
+        });
+      }
+    }
+    if (liveGroupDrag) {
+      for (const [memberId, pos] of liveGroupDrag.memberPositions.entries()) {
+        const prev = next.get(memberId);
+        if (prev) {
+          next.set(memberId, { ...prev, x: pos.x, y: pos.y });
+        }
+      }
+    }
+    return next;
+  }, [geometries, liveGroupDrag, liveNodeDrag]);
+
+  const effectiveGroups = useMemo(() => {
+    if (!liveGroupDrag && !liveGroupResize) return groups;
+    return groups.map((group) => {
+      if (liveGroupDrag && group.id === liveGroupDrag.groupId) {
+        return { ...group, x: liveGroupDrag.x, y: liveGroupDrag.y };
+      }
+      if (liveGroupResize && group.id === liveGroupResize.groupId) {
+        return {
+          ...group,
+          height: liveGroupResize.height,
+          width: liveGroupResize.width,
+        };
+      }
+      return group;
+    });
+  }, [groups, liveGroupDrag, liveGroupResize]);
+
   const visibleNodes = useMemo(
     () =>
       cullVisibleNodes(
         projectedNodes,
-        geometries,
+        effectiveGeometries,
         viewport,
         stageSize,
         pinnedIds,
       ),
-    [geometries, pinnedIds, projectedNodes, stageSize, viewport],
+    [effectiveGeometries, pinnedIds, projectedNodes, stageSize, viewport],
   );
 
   const visibleNodeIds = useMemo(
@@ -289,48 +571,191 @@ export function OpsCanvasStage({
           edge.kind !== "handoff_wire" &&
           (visibleNodeIds.has(edge.fromNodeId) ||
             visibleNodeIds.has(edge.toNodeId)) &&
-          geometries.has(edge.fromNodeId) &&
-          geometries.has(edge.toNodeId),
+          effectiveGeometries.has(edge.fromNodeId) &&
+          effectiveGeometries.has(edge.toNodeId),
       ),
-    [edges, geometries, visibleNodeIds],
+    [edges, effectiveGeometries, visibleNodeIds],
   );
 
-  const resolveHoverNodeId = (
-    clientX: number,
-    clientY: number,
-  ): string | null => {
-    if (typeof document.elementsFromPoint === "function") {
-      const elements = document.elementsFromPoint(clientX, clientY);
-      for (const el of elements) {
-        const nodeEl = el.closest<HTMLElement>("[data-ops-node-id]");
-        if (nodeEl?.dataset.opsNodeId) {
-          return nodeEl.dataset.opsNodeId;
+  // Precompute per-node zone arrays once so stationary cards keep referentially
+  // stable `memberZones` props across drags and zooms.
+  const zonesByNodeId = useMemo(() => {
+    const map = new Map<string, readonly OpsCanvasProjectZone[]>();
+    if (!activeZones || activeZones.length === 0) return map;
+    for (const entry of projectedNodes) {
+      const matched = getZonesForNode(activeZones, entry.node);
+      if (matched.length > 0) {
+        map.set(entry.node.id, matched);
+      }
+    }
+    return map;
+  }, [activeZones, projectedNodes]);
+
+  // Connected-edge & node spotlight driven by hovered or selected node.
+  const spotlightNodeId = hoveredNodeId ?? selectedNodeId;
+  const connectedNodeIds = useMemo(() => {
+    if (!spotlightNodeId) return null;
+    const connected = new Set<string>([spotlightNodeId]);
+    for (const edge of edges) {
+      if (edge.fromNodeId === spotlightNodeId) connected.add(edge.toNodeId);
+      else if (edge.toNodeId === spotlightNodeId)
+        connected.add(edge.fromNodeId);
+    }
+    if (handoffWires && handoffWires.length > 0) {
+      const rawNodes = projectedNodes.map((p) => p.node);
+      for (const wire of handoffWires) {
+        const fromId = resolveWireEndpointNodeId(
+          wire.source,
+          geometries,
+          rawNodes,
+        );
+        const toId = resolveWireEndpointNodeId(
+          wire.target,
+          geometries,
+          rawNodes,
+        );
+        if (fromId === spotlightNodeId && toId) connected.add(toId);
+        else if (toId === spotlightNodeId && fromId) connected.add(fromId);
+      }
+    }
+    return connected;
+  }, [edges, geometries, handoffWires, projectedNodes, spotlightNodeId]);
+
+  const handleNodeHoverChange = useCallback(
+    (nodeId: string, hovering: boolean) => {
+      if (dragRef.current) return;
+      setHoveredNodeId((current) => {
+        if (hovering) return nodeId;
+        return current === nodeId ? null : current;
+      });
+    },
+    [],
+  );
+
+  const resolveHoverNodeId = useCallback(
+    (clientX: number, clientY: number): string | null => {
+      if (typeof document.elementsFromPoint === "function") {
+        const elements = document.elementsFromPoint(clientX, clientY);
+        for (const el of elements) {
+          const nodeEl = el.closest<HTMLElement>("[data-ops-node-id]");
+          if (nodeEl?.dataset.opsNodeId) {
+            return nodeEl.dataset.opsNodeId;
+          }
         }
       }
-    }
-    const rect = stageRef.current?.getBoundingClientRect();
-    if (!rect) return null;
-    const world = screenToWorld(
-      clientX - rect.left,
-      clientY - rect.top,
-      viewport,
-    );
-    for (const entry of visibleNodes) {
-      const geom = geometries.get(entry.node.id);
-      if (!geom) continue;
-      if (
-        world.x >= geom.x &&
-        world.x <= geom.x + activeCardWidth &&
-        world.y >= geom.y &&
-        world.y <= geom.y + activeCardHeight
-      ) {
-        return entry.node.id;
+      const rect = stageRef.current?.getBoundingClientRect();
+      if (!rect) return null;
+      const world = screenToWorld(
+        clientX - rect.left,
+        clientY - rect.top,
+        liveViewportRef.current,
+      );
+      for (const entry of visibleNodes) {
+        const geom = geometriesRef.current.get(entry.node.id);
+        if (!geom) continue;
+        const h = getNodeHeight(entry.node.id);
+        if (
+          world.x >= geom.x &&
+          world.x <= geom.x + activeCardWidth &&
+          world.y >= geom.y &&
+          world.y <= geom.y + h
+        ) {
+          return entry.node.id;
+        }
       }
+      return null;
+    },
+    [activeCardWidth, getNodeHeight, liveViewportRef, visibleNodes],
+  );
+
+  const updateZoneHoverFeedback = useCallback(
+    (nodeId: string, nextX: number, nextY: number) => {
+      const zones = activeZonesRef.current;
+      if (!zones || zones.length === 0) return;
+      const draggedEntry = projectedByIdRef.current.get(nodeId);
+      if (!draggedEntry || !nodeToZoneMember(draggedEntry.node)) return;
+      const diff = computeNodeZoneMembershipDiff(
+        draggedEntry.node,
+        {
+          x: nextX + activeCardWidth / 2,
+          y: nextY + getNodeHeight(nodeId) / 2,
+        },
+        zones,
+        groupsRef.current,
+      );
+      const prev = hoverFeedbackRef.current;
+      if (diff.enteredZoneIds.length === 0 && diff.leftZoneIds.length === 0) {
+        if (prev !== null) {
+          hoverFeedbackRef.current = null;
+          setDragHoverZoneFeedback(null);
+        }
+        return;
+      }
+      if (
+        prev &&
+        prev.nodeId === nodeId &&
+        sameStringArray(prev.enteredZoneIds, diff.enteredZoneIds) &&
+        sameStringArray(prev.leftZoneIds, diff.leftZoneIds)
+      ) {
+        return;
+      }
+      const nextFeedback: OpsCanvasZoneDragFeedback = {
+        enteredZoneIds: diff.enteredZoneIds,
+        leftZoneIds: diff.leftZoneIds,
+        nodeId,
+      };
+      hoverFeedbackRef.current = nextFeedback;
+      setDragHoverZoneFeedback(nextFeedback);
+    },
+    [activeCardWidth, getNodeHeight],
+  );
+
+  const cancelPendingDragRaf = useCallback(() => {
+    if (
+      dragRafRef.current !== null &&
+      typeof cancelAnimationFrame === "function"
+    ) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
     }
-    return null;
-  };
+  }, []);
+
+  const cancelPendingWireRaf = useCallback(() => {
+    pendingWirePointerRef.current = null;
+    if (
+      wireRafRef.current !== null &&
+      typeof cancelAnimationFrame === "function"
+    ) {
+      cancelAnimationFrame(wireRafRef.current);
+      wireRafRef.current = null;
+    }
+  }, []);
+
+  const startPanSession = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      cancelCameraFlight();
+      const vp = liveViewportRef.current;
+      dragRef.current = {
+        kind: "pan",
+        pointerId: event.pointerId,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        startViewportX: vp.x,
+        startViewportY: vp.y,
+      };
+      setIsPanDragging(true);
+      stageRef.current?.setPointerCapture?.(event.pointerId);
+    },
+    [cancelCameraFlight, liveViewportRef],
+  );
 
   const handleStagePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    // Middle-mouse button OR Space+left-click pans from anywhere on the stage.
+    if (event.button === 1 || (isSpacePanning && event.button === 0)) {
+      event.preventDefault();
+      startPanSession(event);
+      return;
+    }
     if (event.button !== 0) return;
     if (
       (event.target as HTMLElement | null)?.closest(
@@ -340,98 +765,143 @@ export function OpsCanvasStage({
       return;
     }
     onSelectNode(null);
-    dragRef.current = {
-      kind: "pan",
-      pointerId: event.pointerId,
-      startClientX: event.clientX,
-      startClientY: event.clientY,
-      startViewportX: viewport.x,
-      startViewportY: viewport.y,
-    };
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    startPanSession(event);
   };
 
-  const handleNodePointerDown = (
-    nodeId: string,
-    event: ReactPointerEvent<HTMLElement>,
-  ) => {
-    if (readOnly || event.button !== 0) return;
-    const geom = geometries.get(nodeId);
-    if (!geom) return;
-    event.stopPropagation();
-    dragRef.current = {
-      kind: "node",
-      moved: false,
-      nodeId,
-      pointerId: event.pointerId,
-      startClientX: event.clientX,
-      startClientY: event.clientY,
-      startNodeX: geom.x,
-      startNodeY: geom.y,
-    };
-    onDragStateChange(true);
-    stageRef.current?.setPointerCapture?.(event.pointerId);
-  };
+  const handleNodePointerDown = useCallback(
+    (nodeId: string, event: ReactPointerEvent<HTMLElement>) => {
+      if (isSpacePanning || readOnly || event.button !== 0) return;
+      const geom = geometriesRef.current.get(nodeId);
+      if (!geom) return;
+      cancelCameraFlight();
+      event.stopPropagation();
+      dragRef.current = {
+        kind: "node",
+        latestNodeX: geom.x,
+        latestNodeY: geom.y,
+        moved: false,
+        nodeId,
+        pointerId: event.pointerId,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        startNodeX: geom.x,
+        startNodeY: geom.y,
+      };
+      onDragStateChange(true);
+      stageRef.current?.setPointerCapture?.(event.pointerId);
+    },
+    [cancelCameraFlight, isSpacePanning, onDragStateChange, readOnly],
+  );
 
-  const handleGroupPointerDown = (
-    groupId: string,
-    event: ReactPointerEvent<HTMLElement>,
-  ) => {
-    if (readOnly || event.button !== 0) return;
-    const group = groups.find((entry) => entry.id === groupId);
-    if (!group) return;
-    event.stopPropagation();
-    const memberStarts = new Map<
-      string,
-      { readonly x: number; readonly y: number }
-    >();
-    for (const memberId of group.nodeIds ?? []) {
-      const geom = geometries.get(memberId);
-      if (geom) {
-        memberStarts.set(memberId, { x: geom.x, y: geom.y });
+  const handleGroupPointerDown = useCallback(
+    (groupId: string, event: ReactPointerEvent<HTMLElement>) => {
+      if (isSpacePanning || readOnly || event.button !== 0) return;
+      const group = groupsRef.current.find((entry) => entry.id === groupId);
+      if (!group) return;
+      cancelCameraFlight();
+      event.stopPropagation();
+      const memberStarts = new Map<
+        string,
+        { readonly x: number; readonly y: number }
+      >();
+      for (const memberId of group.nodeIds ?? []) {
+        const geom = geometriesRef.current.get(memberId);
+        if (geom) {
+          memberStarts.set(memberId, { x: geom.x, y: geom.y });
+        }
       }
-    }
-    dragRef.current = {
-      kind: "group",
-      groupId,
-      memberStarts,
-      moved: false,
-      pointerId: event.pointerId,
-      startClientX: event.clientX,
-      startClientY: event.clientY,
-      startGroupX: group.x,
-      startGroupY: group.y,
-    };
-    onDragStateChange(true);
-    stageRef.current?.setPointerCapture?.(event.pointerId);
-  };
+      dragRef.current = {
+        kind: "group",
+        groupId,
+        latestGroupX: group.x,
+        latestGroupY: group.y,
+        memberStarts,
+        moved: false,
+        pointerId: event.pointerId,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        startGroupX: group.x,
+        startGroupY: group.y,
+      };
+      onDragStateChange(true);
+      stageRef.current?.setPointerCapture?.(event.pointerId);
+    },
+    [cancelCameraFlight, isSpacePanning, onDragStateChange, readOnly],
+  );
 
-  const handlePortPointerDown = (
-    fromNodeId: string,
-    event: ReactPointerEvent<HTMLButtonElement>,
-  ) => {
-    if (readOnly || event.button !== 0) return;
-    const rect = stageRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    event.stopPropagation();
-    const world = screenToWorld(
-      event.clientX - rect.left,
-      event.clientY - rect.top,
-      viewport,
-    );
-    dragRef.current = {
-      kind: "wire",
-      fromNodeId,
-      pointerId: event.pointerId,
-    };
-    setWirePreview({
-      fromNodeId,
-      hoverTargetNodeId: null,
-      toX: world.x,
-      toY: world.y,
-    });
-    stageRef.current?.setPointerCapture?.(event.pointerId);
-  };
+  const handleGroupResizePointerDown = useCallback(
+    (
+      groupId: string,
+      isZone: boolean,
+      event: ReactPointerEvent<HTMLButtonElement>,
+    ) => {
+      if (isSpacePanning || readOnly || event.button !== 0) return;
+      const group = groupsRef.current.find((entry) => entry.id === groupId);
+      if (!group) return;
+      cancelCameraFlight();
+      event.stopPropagation();
+      dragRef.current = {
+        groupId,
+        isZone,
+        kind: "group_resize",
+        latestHeight: group.height,
+        latestWidth: group.width,
+        moved: false,
+        pointerId: event.pointerId,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        startHeight: group.height,
+        startWidth: group.width,
+      };
+      onDragStateChange(true);
+      stageRef.current?.setPointerCapture?.(event.pointerId);
+    },
+    [cancelCameraFlight, isSpacePanning, onDragStateChange, readOnly],
+  );
+
+  const handlePortPointerDown = useCallback(
+    (fromNodeId: string, event: ReactPointerEvent<HTMLButtonElement>) => {
+      if (isSpacePanning || readOnly || event.button !== 0) return;
+      const rect = stageRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      cancelCameraFlight();
+      event.stopPropagation();
+      const world = screenToWorld(
+        event.clientX - rect.left,
+        event.clientY - rect.top,
+        liveViewportRef.current,
+      );
+      dragRef.current = {
+        fromNodeId,
+        kind: "wire",
+        pointerId: event.pointerId,
+      };
+      setWirePreview({
+        fromNodeId,
+        hoverTargetNodeId: null,
+        toX: world.x,
+        toY: world.y,
+      });
+      stageRef.current?.setPointerCapture?.(event.pointerId);
+    },
+    [cancelCameraFlight, isSpacePanning, liveViewportRef, readOnly],
+  );
+
+  const flushNodeDragLocal = useCallback(
+    (session: Extract<StageDragSession, { readonly kind: "node" }>) => {
+      setLiveNodeDrag({
+        nodeId: session.nodeId,
+        x: session.latestNodeX,
+        y: session.latestNodeY,
+      });
+      updateZoneHoverFeedback(
+        session.nodeId,
+        session.latestNodeX,
+        session.latestNodeY,
+      );
+    },
+    [updateZoneHoverFeedback],
+  );
 
   const handleStagePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     const session = dragRef.current;
@@ -440,94 +910,210 @@ export function OpsCanvasStage({
     if (session.kind === "pan") {
       const dx = event.clientX - session.startClientX;
       const dy = event.clientY - session.startClientY;
-      onViewportChange(
-        clampViewportForUi({
+      setLiveViewport(
+        {
           x: session.startViewportX + dx,
           y: session.startViewportY + dy,
-          zoom: viewport.zoom,
-        }),
+          zoom: liveViewportRef.current.zoom,
+        },
+        "none",
       );
       return;
     }
 
+    const activeZoom = liveViewportRef.current.zoom;
+
     if (session.kind === "node") {
-      const dx = (event.clientX - session.startClientX) / viewport.zoom;
-      const dy = (event.clientY - session.startClientY) / viewport.zoom;
+      const dx = (event.clientX - session.startClientX) / activeZoom;
+      const dy = (event.clientY - session.startClientY) / activeZoom;
       if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
-        dragRef.current = { ...session, moved: true };
+        session.moved = true;
       }
       const nextX = clampCoordinate(session.startNodeX + dx);
       const nextY = clampCoordinate(session.startNodeY + dy);
-      onMoveNode(session.nodeId, nextX, nextY);
+      session.latestNodeX = nextX;
+      session.latestNodeY = nextY;
 
-      if (activeZones && activeZones.length > 0) {
-        const draggedEntry = projectedNodes.find(
-          (entry) => entry.node.id === session.nodeId,
-        );
-        if (draggedEntry && nodeToZoneMember(draggedEntry.node)) {
-          const diff = computeNodeZoneMembershipDiff(
-            draggedEntry.node,
-            {
-              x: nextX + activeCardWidth / 2,
-              y: nextY + activeCardHeight / 2,
-            },
-            activeZones,
-            groups,
-          );
-          if (diff.enteredZoneIds.length > 0 || diff.leftZoneIds.length > 0) {
-            setDragHoverZoneFeedback({
-              enteredZoneIds: diff.enteredZoneIds,
-              leftZoneIds: diff.leftZoneIds,
-              nodeId: session.nodeId,
-            });
-          } else {
-            setDragHoverZoneFeedback(null);
+      // Immediate GPU transform on dragged card for zero-latency tracking.
+      const nodeEl = nodeElementsRef.current.get(session.nodeId);
+      if (nodeEl) {
+        nodeEl.style.transform = `translate3d(${nextX}px, ${nextY}px, 0)`;
+      }
+
+      if (typeof requestAnimationFrame !== "function") {
+        flushNodeDragLocal(session);
+        return;
+      }
+      if (dragRafRef.current === null) {
+        dragRafRef.current = requestAnimationFrame(() => {
+          dragRafRef.current = null;
+          const active = dragRef.current;
+          if (active && active.kind === "node") {
+            flushNodeDragLocal(active);
           }
-        }
+        });
       }
       return;
     }
 
     if (session.kind === "group") {
-      const dx = (event.clientX - session.startClientX) / viewport.zoom;
-      const dy = (event.clientY - session.startClientY) / viewport.zoom;
+      const dx = (event.clientX - session.startClientX) / activeZoom;
+      const dy = (event.clientY - session.startClientY) / activeZoom;
       if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
-        dragRef.current = { ...session, moved: true };
+        session.moved = true;
       }
-      const nextMembers = new Map<
-        string,
-        { readonly x: number; readonly y: number }
-      >();
+      const nextGroupX = clampCoordinate(session.startGroupX + dx);
+      const nextGroupY = clampCoordinate(session.startGroupY + dy);
+      session.latestGroupX = nextGroupX;
+      session.latestGroupY = nextGroupY;
+
+      const groupEl = stageRef.current?.querySelector<HTMLElement>(
+        `[data-ops-group-id="${typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(session.groupId) : session.groupId}"]`,
+      );
+      if (groupEl) {
+        groupEl.style.transform = `translate3d(${nextGroupX}px, ${nextGroupY}px, 0)`;
+      }
       for (const [memberId, start] of session.memberStarts.entries()) {
-        nextMembers.set(memberId, {
-          x: clampCoordinate(start.x + dx),
-          y: clampCoordinate(start.y + dy),
+        const memberEl = nodeElementsRef.current.get(memberId);
+        if (memberEl) {
+          memberEl.style.transform = `translate3d(${clampCoordinate(start.x + dx)}px, ${clampCoordinate(start.y + dy)}px, 0)`;
+        }
+      }
+
+      const flushGroupLocal = () => {
+        const active = dragRef.current;
+        if (!active || active.kind !== "group") return;
+        const deltaX = active.latestGroupX - active.startGroupX;
+        const deltaY = active.latestGroupY - active.startGroupY;
+        const nextMembers = new Map<
+          string,
+          { readonly x: number; readonly y: number }
+        >();
+        for (const [memberId, start] of active.memberStarts.entries()) {
+          nextMembers.set(memberId, {
+            x: clampCoordinate(start.x + deltaX),
+            y: clampCoordinate(start.y + deltaY),
+          });
+        }
+        setLiveGroupDrag({
+          groupId: active.groupId,
+          memberPositions: nextMembers,
+          x: active.latestGroupX,
+          y: active.latestGroupY,
+        });
+      };
+
+      if (typeof requestAnimationFrame !== "function") {
+        flushGroupLocal();
+        return;
+      }
+      if (dragRafRef.current === null) {
+        dragRafRef.current = requestAnimationFrame(() => {
+          dragRafRef.current = null;
+          flushGroupLocal();
         });
       }
-      onMoveGroup(
-        session.groupId,
-        clampCoordinate(session.startGroupX + dx),
-        clampCoordinate(session.startGroupY + dy),
-        nextMembers,
+      return;
+    }
+
+    if (session.kind === "group_resize") {
+      const dx = (event.clientX - session.startClientX) / activeZoom;
+      const dy = (event.clientY - session.startClientY) / activeZoom;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+        session.moved = true;
+      }
+      const minW = session.isZone
+        ? OPS_CANVAS_ZONE_MIN_RESIZE_WIDTH
+        : OPS_CANVAS_ORDINARY_GROUP_MIN_WIDTH;
+      const minH = session.isZone
+        ? OPS_CANVAS_ZONE_MIN_RESIZE_HEIGHT
+        : OPS_CANVAS_ORDINARY_GROUP_MIN_HEIGHT;
+      const nextWidth = roundCoord(
+        clampFinite(
+          session.startWidth + dx,
+          minW,
+          OPS_CANVAS_GROUP_MAX_SIZE,
+          session.startWidth,
+        ),
       );
+      const nextHeight = roundCoord(
+        clampFinite(
+          session.startHeight + dy,
+          minH,
+          OPS_CANVAS_GROUP_MAX_SIZE,
+          session.startHeight,
+        ),
+      );
+      session.latestWidth = nextWidth;
+      session.latestHeight = nextHeight;
+
+      const groupEl = stageRef.current?.querySelector<HTMLElement>(
+        `[data-ops-group-id="${typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(session.groupId) : session.groupId}"]`,
+      );
+      if (groupEl) {
+        groupEl.style.width = `${nextWidth}px`;
+        groupEl.style.height = `${nextHeight}px`;
+      }
+
+      if (typeof requestAnimationFrame !== "function") {
+        setLiveGroupResize({
+          groupId: session.groupId,
+          height: nextHeight,
+          width: nextWidth,
+        });
+        return;
+      }
+      if (dragRafRef.current === null) {
+        dragRafRef.current = requestAnimationFrame(() => {
+          dragRafRef.current = null;
+          const active = dragRef.current;
+          if (active && active.kind === "group_resize") {
+            setLiveGroupResize({
+              groupId: active.groupId,
+              height: active.latestHeight,
+              width: active.latestWidth,
+            });
+          }
+        });
+      }
       return;
     }
 
     if (session.kind === "wire") {
-      const rect = stageRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const world = screenToWorld(
-        event.clientX - rect.left,
-        event.clientY - rect.top,
-        viewport,
-      );
-      const hoverId = resolveHoverNodeId(event.clientX, event.clientY);
-      setWirePreview({
+      pendingWirePointerRef.current = {
+        clientX: event.clientX,
+        clientY: event.clientY,
         fromNodeId: session.fromNodeId,
-        hoverTargetNodeId: hoverId,
-        toX: world.x,
-        toY: world.y,
-      });
+      };
+      const flushWirePreview = () => {
+        const pending = pendingWirePointerRef.current;
+        if (!pending) return;
+        const rect = stageRef.current?.getBoundingClientRect();
+        if (!rect) return;
+        const world = screenToWorld(
+          pending.clientX - rect.left,
+          pending.clientY - rect.top,
+          liveViewportRef.current,
+        );
+        const hoverId = resolveHoverNodeId(pending.clientX, pending.clientY);
+        setWirePreview({
+          fromNodeId: pending.fromNodeId,
+          hoverTargetNodeId: hoverId,
+          toX: world.x,
+          toY: world.y,
+        });
+      };
+
+      if (typeof requestAnimationFrame !== "function") {
+        flushWirePreview();
+        return;
+      }
+      if (wireRafRef.current === null) {
+        wireRafRef.current = requestAnimationFrame(() => {
+          wireRafRef.current = null;
+          flushWirePreview();
+        });
+      }
     }
   };
 
@@ -535,10 +1121,23 @@ export function OpsCanvasStage({
     const session = dragRef.current;
     if (!session || session.pointerId !== event.pointerId) return;
     dragRef.current = null;
+    cancelPendingDragRaf();
+    cancelPendingWireRaf();
     stageRef.current?.releasePointerCapture?.(event.pointerId);
 
+    if (session.kind === "pan") {
+      setIsPanDragging(false);
+      commitLiveViewport();
+      return;
+    }
+
     if (session.kind === "node") {
+      hoverFeedbackRef.current = null;
       setDragHoverZoneFeedback(null);
+      setLiveNodeDrag(null);
+      if (session.moved) {
+        onMoveNode(session.nodeId, session.latestNodeX, session.latestNodeY);
+      }
       onDragStateChange(false, session.moved);
       if (session.moved) {
         onMoveNodeEnd(session.nodeId, {
@@ -550,9 +1149,46 @@ export function OpsCanvasStage({
     }
 
     if (session.kind === "group") {
+      setLiveGroupDrag(null);
+      if (session.moved) {
+        const deltaX = session.latestGroupX - session.startGroupX;
+        const deltaY = session.latestGroupY - session.startGroupY;
+        const nextMembers = new Map<
+          string,
+          { readonly x: number; readonly y: number }
+        >();
+        for (const [memberId, start] of session.memberStarts.entries()) {
+          nextMembers.set(memberId, {
+            x: clampCoordinate(start.x + deltaX),
+            y: clampCoordinate(start.y + deltaY),
+          });
+        }
+        onMoveGroup(
+          session.groupId,
+          session.latestGroupX,
+          session.latestGroupY,
+          nextMembers,
+        );
+      }
       onDragStateChange(false, session.moved);
       if (session.moved) {
         onMoveGroupEnd(session.groupId);
+      }
+      return;
+    }
+
+    if (session.kind === "group_resize") {
+      setLiveGroupResize(null);
+      if (session.moved) {
+        onResizeGroup?.(
+          session.groupId,
+          session.latestWidth,
+          session.latestHeight,
+        );
+      }
+      onDragStateChange(false, session.moved);
+      if (session.moved) {
+        onResizeGroupEnd?.(session.groupId);
       }
       return;
     }
@@ -574,10 +1210,24 @@ export function OpsCanvasStage({
     const session = dragRef.current;
     if (!session || session.pointerId !== event.pointerId) return;
     dragRef.current = null;
+    cancelPendingDragRaf();
+    cancelPendingWireRaf();
     stageRef.current?.releasePointerCapture?.(event.pointerId);
 
+    if (session.kind === "pan") {
+      setIsPanDragging(false);
+      commitLiveViewport();
+      return;
+    }
+
     if (session.kind === "node") {
+      hoverFeedbackRef.current = null;
       setDragHoverZoneFeedback(null);
+      setLiveNodeDrag(null);
+      const nodeEl = nodeElementsRef.current.get(session.nodeId);
+      if (nodeEl) {
+        nodeEl.style.transform = `translate3d(${session.startNodeX}px, ${session.startNodeY}px, 0)`;
+      }
       if (session.moved) {
         onMoveNode(session.nodeId, session.startNodeX, session.startNodeY);
       }
@@ -586,6 +1236,7 @@ export function OpsCanvasStage({
     }
 
     if (session.kind === "group") {
+      setLiveGroupDrag(null);
       if (session.moved) {
         onMoveGroup(
           session.groupId,
@@ -598,32 +1249,34 @@ export function OpsCanvasStage({
       return;
     }
 
+    if (session.kind === "group_resize") {
+      setLiveGroupResize(null);
+      const groupEl = stageRef.current?.querySelector<HTMLElement>(
+        `[data-ops-group-id="${typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(session.groupId) : session.groupId}"]`,
+      );
+      if (groupEl) {
+        groupEl.style.width = `${session.startWidth}px`;
+        groupEl.style.height = `${session.startHeight}px`;
+      }
+      if (session.moved) {
+        onResizeGroup?.(
+          session.groupId,
+          session.startWidth,
+          session.startHeight,
+        );
+      }
+      onDragStateChange(false, false);
+      return;
+    }
+
     if (session.kind === "wire") {
       setWirePreview(null);
     }
   };
 
-  const handleWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
-    const rect = stageRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const anchorX = event.clientX - rect.left;
-    const anchorY = event.clientY - rect.top;
-    const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
-    onViewportChange(
-      zoomViewportAroundPoint(
-        viewport,
-        viewport.zoom * factor,
-        anchorX,
-        anchorY,
-      ),
-    );
-  };
-
   const wireStartGeom = wirePreview
     ? geometries.get(wirePreview.fromNodeId)
     : undefined;
-
-  const gridSpacing = Math.max(12, Math.round(28 * viewport.zoom));
 
   const mergedGroupContextExtension = useMemo<
     OpsCanvasGroupContextExtension | undefined
@@ -639,34 +1292,41 @@ export function OpsCanvasStage({
   return (
     <div
       aria-label={t(m.stageAriaLabel)}
-      className="relative h-full min-h-0 w-full flex-1 touch-none select-none overflow-hidden bg-app-canvas"
+      className={cn(
+        "relative h-full min-h-0 w-full flex-1 touch-none select-none overflow-hidden bg-app-canvas",
+        isPanDragging
+          ? "cursor-grabbing"
+          : isSpacePanning
+            ? "cursor-grab"
+            : undefined,
+      )}
+      data-ops-space-pan={isSpacePanning ? "true" : "false"}
       data-ops-zoom={viewport.zoom.toFixed(2)}
       data-testid="ops-canvas-stage"
       onPointerCancel={cancelDragSession}
       onPointerDown={handleStagePointerDown}
       onPointerMove={handleStagePointerMove}
       onPointerUp={finishDragSession}
-      onWheel={handleWheel}
       ref={stageRef}
-      style={{
-        backgroundImage:
-          "radial-gradient(circle, var(--app-border) 1px, transparent 1px)",
-        backgroundPosition: `${viewport.x}px ${viewport.y}px`,
-        backgroundSize: `${gridSpacing}px ${gridSpacing}px`,
-      }}
     >
+      <OpsCanvasDotGrid ref={gridRef} viewport={viewport} />
+
       <div
-        className="absolute left-0 top-0 origin-top-left"
+        className="absolute left-0 top-0 origin-top-left will-change-transform"
         data-testid="ops-canvas-world"
+        ref={worldRef}
         style={{
           transform: `translate3d(${viewport.x}px, ${viewport.y}px, 0) scale(${viewport.zoom})`,
         }}
       >
         <OpsCanvasGroupLayer
           groupContextExtension={mergedGroupContextExtension}
-          groups={groups}
+          groups={effectiveGroups}
           onDeleteEmptyGroup={onDeleteEmptyGroup}
           onGroupPointerDown={handleGroupPointerDown}
+          onGroupResizePointerDown={
+            onResizeGroup ? handleGroupResizePointerDown : undefined
+          }
           onRenameGroup={onRenameGroup}
           readOnly={readOnly}
           simple={simple}
@@ -726,23 +1386,25 @@ export function OpsCanvasStage({
           </defs>
 
           {visibleEdges.map((edge) => {
-            const from = geometries.get(edge.fromNodeId)!;
-            const to = geometries.get(edge.toNodeId)!;
+            const from = effectiveGeometries.get(edge.fromNodeId)!;
+            const to = effectiveGeometries.get(edge.toNodeId)!;
+            const fromH = getNodeHeight(edge.fromNodeId);
+            const toH = getNodeHeight(edge.toNodeId);
             const sameColumn = Math.abs(from.x - to.x) < activeCardWidth * 0.6;
             let d: string;
             if (sameColumn) {
               const topToBottom = from.y <= to.y;
               const fromX = from.x + activeCardWidth / 2;
-              const fromY = topToBottom ? from.y + activeCardHeight : from.y;
+              const fromY = topToBottom ? from.y + fromH : from.y;
               const toX = to.x + activeCardWidth / 2;
-              const toY = topToBottom ? to.y : to.y + activeCardHeight;
+              const toY = topToBottom ? to.y : to.y + toH;
               d = buildVerticalCubicBezierPath(fromX, fromY, toX, toY);
             } else {
               const leftToRight = from.x <= to.x;
               const fromX = leftToRight ? from.x + activeCardWidth : from.x;
-              const fromY = from.y + activeCardHeight / 2;
+              const fromY = from.y + fromH / 2;
               const toX = leftToRight ? to.x : to.x + activeCardWidth;
-              const toY = to.y + activeCardHeight / 2;
+              const toY = to.y + toH / 2;
               d = buildCubicBezierPath(fromX, fromY, toX, toY);
             }
             const markerEnd =
@@ -754,8 +1416,26 @@ export function OpsCanvasStage({
                     ? "url(#ops-arrow-warning)"
                     : "url(#ops-arrow-default)";
 
+            const isEdgeConnected =
+              !spotlightNodeId ||
+              edge.fromNodeId === spotlightNodeId ||
+              edge.toNodeId === spotlightNodeId;
+            const isEdgeDimmed = Boolean(spotlightNodeId) && !isEdgeConnected;
+
             return (
-              <g data-ops-edge-kind={edge.kind} key={edge.id}>
+              <g
+                className="transition-opacity duration-150 motion-reduce:transition-none"
+                data-ops-edge-kind={edge.kind}
+                data-ops-edge-spotlight={
+                  spotlightNodeId
+                    ? isEdgeConnected
+                      ? "connected"
+                      : "dimmed"
+                    : "normal"
+                }
+                key={edge.id}
+                opacity={isEdgeDimmed ? 0.16 : 1}
+              >
                 <path
                   d={d}
                   fill="none"
@@ -763,7 +1443,9 @@ export function OpsCanvasStage({
                   stroke={edgeStrokeToken(edge.kind)}
                   strokeDasharray={edgeDashArray(edge.kind)}
                   strokeWidth={
-                    edge.kind === "conflict" || edge.kind === "queued_after"
+                    edge.kind === "conflict" ||
+                    edge.kind === "queued_after" ||
+                    (Boolean(spotlightNodeId) && isEdgeConnected)
                       ? 2.2
                       : 1.5
                   }
@@ -776,7 +1458,7 @@ export function OpsCanvasStage({
             <path
               d={buildCubicBezierPath(
                 wireStartGeom.x + activeCardWidth,
-                wireStartGeom.y + activeCardHeight / 2,
+                wireStartGeom.y + getNodeHeight(wirePreview.fromNodeId) / 2,
                 wirePreview.toX,
                 wirePreview.toY,
               )}
@@ -790,44 +1472,61 @@ export function OpsCanvasStage({
           ) : null}
         </svg>
 
+        {renderBuiltinHandoffOverlay?.({
+          cardHeight: activeCardHeight,
+          cardWidth: activeCardWidth,
+          compact,
+          geometries: effectiveGeometries,
+          measuredHeights,
+          simple,
+          spotlightNodeId,
+          viewport,
+          visibleBounds,
+        })}
+
         {handoffWireExtension?.renderOverlay?.({
           cardHeight: activeCardHeight,
           cardWidth: activeCardWidth,
           compact,
-          geometries,
+          geometries: effectiveGeometries,
           simple,
           viewport,
         })}
 
         {visibleNodes.map((projected) => {
-          const geometry = geometries.get(projected.node.id);
+          const nodeId = projected.node.id;
+          const geometry = effectiveGeometries.get(nodeId);
           if (!geometry) return null;
-          const memberZones =
-            activeZones && activeZones.length > 0
-              ? getZonesForNode(activeZones, projected.node)
-              : undefined;
+          const spotlightState: OpsCanvasSpotlightState = !spotlightNodeId
+            ? "normal"
+            : nodeId === spotlightNodeId
+              ? "active"
+              : connectedNodeIds?.has(nodeId)
+                ? "connected"
+                : "dimmed";
           return (
             <OpsCanvasNodeCard
               cancellingRuleId={cancellingRuleId}
               compact={compact}
               geometry={geometry}
-              isExpandedRoom={expandedRoomNodeId === projected.node.id}
-              isWireHoverTarget={
-                wirePreview?.hoverTargetNodeId === projected.node.id
-              }
-              key={projected.node.id}
-              memberZones={memberZones}
+              isExpandedRoom={expandedRoomNodeId === nodeId}
+              isWireHoverTarget={wirePreview?.hoverTargetNodeId === nodeId}
+              key={nodeId}
+              memberZones={zonesByNodeId.get(nodeId)}
               onCancelQueueRule={onCancelQueueRule}
               onDragPointerDown={handleNodePointerDown}
+              onHoverChange={handleNodeHoverChange}
               onInspectZoneContext={onInspectNodeContext}
               onOpenApproval={onOpenApproval}
               onPortPointerDown={handlePortPointerDown}
-              onSelect={(id) => onSelectNode(id)}
+              onRegisterElement={handleRegisterNodeElement}
+              onSelect={onSelectNode}
               onToggleRoomPreview={onToggleRoomPreview}
               projected={projected}
               readOnly={readOnly}
-              selected={selectedNodeId === projected.node.id}
+              selected={selectedNodeId === nodeId}
               simple={simple}
+              spotlightState={spotlightState}
               tenantId={tenantId}
             />
           );
@@ -835,4 +1534,4 @@ export function OpsCanvasStage({
       </div>
     </div>
   );
-}
+});

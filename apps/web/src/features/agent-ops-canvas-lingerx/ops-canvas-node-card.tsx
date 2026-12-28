@@ -11,7 +11,11 @@ import {
   Task01Icon,
 } from "@hugeicons/core-free-icons";
 import { useInfiniteQuery } from "@tanstack/react-query";
-import type { PointerEvent as ReactPointerEvent } from "react";
+import {
+  memo,
+  useCallback,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
@@ -44,6 +48,12 @@ import {
   OPS_CANVAS_DETAIL_HEIGHT,
   OPS_CANVAS_DETAIL_WIDTH,
 } from "./ops-canvas-viewport";
+
+export type OpsCanvasSpotlightState =
+  | "normal"
+  | "active"
+  | "connected"
+  | "dimmed";
 
 function kindIcon(kind: OpsCanvasNodeKind) {
   switch (kind) {
@@ -197,6 +207,7 @@ export interface OpsCanvasNodeCardProps {
   readonly geometry: OpsCanvasNodeGeometry;
   readonly compact: boolean;
   readonly selected: boolean;
+  readonly spotlightState?: OpsCanvasSpotlightState;
   readonly isWireHoverTarget: boolean;
   readonly isExpandedRoom: boolean;
   readonly readOnly: boolean;
@@ -217,15 +228,18 @@ export interface OpsCanvasNodeCardProps {
   readonly onToggleRoomPreview: (nodeId: string) => void;
   readonly onCancelQueueRule: (ruleId: string) => void;
   readonly onInspectZoneContext?: (nodeId: string) => void;
+  readonly onHoverChange?: (nodeId: string, hovering: boolean) => void;
+  readonly onRegisterElement?: (nodeId: string, el: HTMLElement | null) => void;
 }
 
 /**
- * 3-tier semantic zoom card:
- * - Tier 1 (`compact === true`, zoom < 0.65): 220x56 traffic-light pill
- * - Tier 2 (`compact === false`, zoom >= 0.65): 300x144 detail card + wire port
+ * 3-tier semantic zoom card kept on one persistent `<article>` root across
+ * compact and detail tiers so hysteresis transitions never unmount focus:
+ * - Tier 1 (`compact === true`): 220x56 traffic-light pill
+ * - Tier 2 (`compact === false`): 300x144+ detail card + wire port
  * - Tier 3 (single clicked expanded Room): on-demand recent-5-messages preview
  */
-export function OpsCanvasNodeCard({
+export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
   cancellingRuleId,
   compact,
   geometry,
@@ -234,15 +248,18 @@ export function OpsCanvasNodeCard({
   memberZones,
   onCancelQueueRule,
   onDragPointerDown,
+  onHoverChange,
   onInspectZoneContext,
   onOpenApproval,
   onPortPointerDown,
+  onRegisterElement,
   onSelect,
   onToggleRoomPreview,
   projected,
   readOnly,
   selected,
   simple,
+  spotlightState = "normal",
   tenantId,
 }: OpsCanvasNodeCardProps) {
   const t = useT();
@@ -253,70 +270,103 @@ export function OpsCanvasNodeCard({
     ? `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(node.roomId)}/chat`
     : null;
 
+  const setCardRef = useCallback(
+    (el: HTMLElement | null) => {
+      onRegisterElement?.(node.id, el);
+    },
+    [node.id, onRegisterElement],
+  );
+
   const borderClass = isWireHoverTarget
     ? "border-app-info ring-2 ring-ring"
     : projected.hasConflict || node.status === "error"
       ? "border-(--app-status-danger-border)"
       : isNeedsYou
         ? "border-(--app-status-warning-border)"
-        : selected
+        : selected || spotlightState === "active"
           ? "border-app-border-interactive ring-2 ring-ring"
-          : "border-border";
+          : spotlightState === "connected"
+            ? "border-app-info/70 shadow-md"
+            : "border-border";
+
+  const zClass = isExpandedRoom
+    ? "z-20"
+    : spotlightState === "active" || selected
+      ? "z-[18]"
+      : spotlightState === "connected"
+        ? "z-[12]"
+        : "z-[10]";
+
+  const spotlightOpacityClass =
+    spotlightState === "dimmed" ? "opacity-55" : "opacity-100";
 
   if (compact) {
     return (
-      <button
+      <article
         className={cn(
-          "absolute flex cursor-grab select-none items-center gap-2.5 rounded-2xl border bg-app-surface px-3.5 py-2.5 text-left text-app-ink shadow-sm transition-shadow hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing",
+          "absolute flex cursor-grab select-none rounded-2xl border bg-app-surface text-app-ink shadow-sm transition-[opacity,box-shadow] duration-150 hover:shadow-md active:cursor-grabbing motion-reduce:transition-none",
           borderClass,
+          zClass,
+          spotlightOpacityClass,
         )}
         data-ops-node-id={node.id}
         data-ops-node-kind={node.kind}
+        data-ops-node-spotlight={spotlightState}
         data-ops-node-status={node.status}
         data-ops-node-tier="compact"
         data-testid={`ops-canvas-node-${node.id}`}
-        data-voice-readonly=""
-        onClick={(event) => {
-          event.stopPropagation();
-          onSelect(node.id);
-          if (isNeedsYou) {
-            onOpenApproval(node.id);
-          }
-        }}
         onPointerDown={(event) => {
           if (readOnly) return;
           onDragPointerDown(node.id, event);
         }}
+        onPointerEnter={() => onHoverChange?.(node.id, true)}
+        onPointerLeave={() => onHoverChange?.(node.id, false)}
+        ref={setCardRef}
         style={{
+          contain: "layout style",
           height: `${OPS_CANVAS_COMPACT_HEIGHT}px`,
           transform: `translate3d(${geometry.x}px, ${geometry.y}px, 0)`,
           width: `${OPS_CANVAS_COMPACT_WIDTH}px`,
         }}
-        type="button"
       >
-        <CalmStatusDot size="sm" tone={statusToCalmTone(node.status)} />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-xs font-semibold text-app-ink">
-            {projected.title}
+        <button
+          className="flex size-full cursor-grab items-center gap-2.5 rounded-2xl px-3.5 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing"
+          data-voice-readonly=""
+          onClick={(event) => {
+            event.stopPropagation();
+            onSelect(node.id);
+            if (isNeedsYou) {
+              onOpenApproval(node.id);
+            }
+          }}
+          type="button"
+        >
+          <CalmStatusDot size="sm" tone={statusToCalmTone(node.status)} />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-xs font-semibold text-app-ink">
+              {projected.title}
+            </span>
+            <span className="block truncate text-2xs text-app-muted">
+              {t(kindLabelMessage(node.kind, simple))} ·{" "}
+              {t(statusLabelMessage(node.status))}
+            </span>
           </span>
-          <span className="block truncate text-2xs text-app-muted">
-            {t(kindLabelMessage(node.kind, simple))} ·{" "}
-            {t(statusLabelMessage(node.status))}
-          </span>
-        </span>
-      </button>
+        </button>
+      </article>
     );
   }
 
   return (
     <article
       className={cn(
-        "absolute flex cursor-grab select-none flex-col justify-between rounded-2xl border bg-app-surface p-3.5 text-app-ink shadow-sm transition-shadow hover:shadow-md active:cursor-grabbing",
+        "absolute flex cursor-grab select-none flex-col justify-between rounded-2xl border bg-app-surface p-3.5 text-app-ink shadow-sm transition-[opacity,box-shadow] duration-150 hover:shadow-md active:cursor-grabbing motion-reduce:transition-none",
         borderClass,
-        isExpandedRoom ? "z-20" : selected ? "z-10" : undefined,
+        zClass,
+        spotlightOpacityClass,
       )}
       data-ops-node-id={node.id}
       data-ops-node-kind={node.kind}
+      data-ops-node-spotlight={spotlightState}
       data-ops-node-status={node.status}
       data-ops-node-tier="detail"
       data-testid={`ops-canvas-node-${node.id}`}
@@ -328,7 +378,11 @@ export function OpsCanvasNodeCard({
         if (readOnly) return;
         onDragPointerDown(node.id, event);
       }}
+      onPointerEnter={() => onHoverChange?.(node.id, true)}
+      onPointerLeave={() => onHoverChange?.(node.id, false)}
+      ref={setCardRef}
       style={{
+        contain: "layout style",
         minHeight: `${OPS_CANVAS_DETAIL_HEIGHT}px`,
         transform: `translate3d(${geometry.x}px, ${geometry.y}px, 0)`,
         width: `${OPS_CANVAS_DETAIL_WIDTH}px`,
@@ -355,12 +409,12 @@ export function OpsCanvasNodeCard({
         </div>
       </div>
 
-      <p className="mt-2 line-clamp-2 text-xs leading-4 text-app-muted">
+      <p className="mt-1.5 line-clamp-2 text-xs leading-4 text-app-muted">
         {projected.summary}
       </p>
 
       {memberZones && memberZones.length > 0 ? (
-        <div className="mt-2 flex items-center">
+        <div className="mt-1.5 flex items-center">
           <button
             className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-border bg-app-surface-soft px-2 py-0.5 text-2xs font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             data-testid={`ops-canvas-node-zone-badge-${node.id}`}
@@ -398,7 +452,7 @@ export function OpsCanvasNodeCard({
       ) : null}
 
       {!simple && (projected.runBadgeId || projected.blockedByCount > 0) ? (
-        <div className="mt-2 flex flex-wrap items-center gap-1.5 text-2xs text-app-muted">
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-2xs text-app-muted">
           {projected.runBadgeId ? (
             <span className="rounded-md border border-border bg-app-surface-soft px-1.5 py-0.5 font-mono">
               {t(m.runBadge, { id: projected.runBadgeId })}
@@ -413,7 +467,7 @@ export function OpsCanvasNodeCard({
       ) : null}
 
       {projected.activeQueueRule ? (
-        <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-border bg-app-surface-soft px-2 py-1 text-2xs">
+        <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-border bg-app-surface-soft px-2 py-1 text-2xs">
           <span className="flex min-w-0 items-center gap-1 text-app-info">
             <Icon className="shrink-0" icon={Route01Icon} size={11} />
             <span className="truncate">
@@ -445,7 +499,7 @@ export function OpsCanvasNodeCard({
         </div>
       ) : null}
 
-      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           {isNeedsYou ? (
             <button
@@ -521,4 +575,4 @@ export function OpsCanvasNodeCard({
       ) : null}
     </article>
   );
-}
+});

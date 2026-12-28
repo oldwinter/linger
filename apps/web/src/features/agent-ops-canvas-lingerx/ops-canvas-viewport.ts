@@ -17,6 +17,13 @@ export const OPS_CANVAS_API_ZOOM_MAX = 8;
 export const OPS_CANVAS_UI_ZOOM_MIN = 0.25;
 export const OPS_CANVAS_UI_ZOOM_MAX = 2.0;
 export const OPS_CANVAS_SEMANTIC_ZOOM_THRESHOLD = 0.65;
+export const OPS_CANVAS_COMPACT_ENTER_ZOOM = 0.6;
+export const OPS_CANVAS_COMPACT_EXIT_ZOOM = 0.68;
+
+export const OPS_CANVAS_ORDINARY_GROUP_MIN_WIDTH = 240;
+export const OPS_CANVAS_ORDINARY_GROUP_MIN_HEIGHT = 160;
+export const OPS_CANVAS_ZONE_MIN_RESIZE_WIDTH = 320;
+export const OPS_CANVAS_ZONE_MIN_RESIZE_HEIGHT = 220;
 
 export const OPS_CANVAS_COMPACT_WIDTH = 220;
 export const OPS_CANVAS_COMPACT_HEIGHT = 56;
@@ -149,6 +156,77 @@ export function clampViewportForApi(
 
 export function isCompactZoom(zoom: number): boolean {
   return zoom < OPS_CANVAS_SEMANTIC_ZOOM_THRESHOLD;
+}
+
+/**
+ * Hysteresis-guarded semantic zoom tier resolver:
+ * - Enters compact mode below `0.60`
+ * - Returns to detail mode above `0.68`
+ * Prevents visual flicker and focus thrash while hovering near `0.65`.
+ */
+export function resolveSemanticZoomCompact(
+  zoom: number,
+  currentlyCompact: boolean,
+): boolean {
+  if (currentlyCompact) {
+    return zoom <= OPS_CANVAS_COMPACT_EXIT_ZOOM;
+  }
+  return zoom < OPS_CANVAS_COMPACT_ENTER_ZOOM;
+}
+
+export type OpsCanvasWheelGesture =
+  | { readonly kind: "zoom"; readonly factor: number }
+  | { readonly kind: "pan"; readonly dx: number; readonly dy: number };
+
+export interface WheelGestureInput {
+  readonly ctrlKey: boolean;
+  readonly metaKey: boolean;
+  readonly deltaMode: number;
+  readonly deltaX: number;
+  readonly deltaY: number;
+}
+
+/**
+ * Classifies pointer/trackpad wheel events into proportional zoom vs 2D pan:
+ * - `ctrlKey` / `metaKey` (macOS/browser pinch-to-zoom) -> smooth proportional zoom
+ * - `deltaMode !== 0` (line/page discrete mouse wheel) -> proportional zoom
+ * - Pixel deltas with `deltaX !== 0`, small/fractional magnitudes, or within an
+ *   active trackpad pan streak -> smooth 2D pan
+ * - Coarse vertical mouse wheel ticks (e.g. ±100/±120 px with `deltaX === 0`) -> proportional zoom
+ */
+export function classifyWheelGesture(
+  input: WheelGestureInput,
+  inTrackpadPanStreak = false,
+): OpsCanvasWheelGesture {
+  const dx = Number.isFinite(input.deltaX) ? input.deltaX : 0;
+  const dy = Number.isFinite(input.deltaY) ? input.deltaY : 0;
+
+  if (input.ctrlKey || input.metaKey) {
+    const clampedDy = clampFinite(dy, -120, 120, 0);
+    return { factor: Math.exp(-clampedDy * 0.008), kind: "zoom" };
+  }
+
+  if (input.deltaMode !== 0) {
+    const scale = input.deltaMode === 1 ? 0.045 : 0.14;
+    const clampedDy = clampFinite(dy, -20, 20, 0);
+    return { factor: Math.exp(-clampedDy * scale), kind: "zoom" };
+  }
+
+  const absX = Math.abs(dx);
+  const absY = Math.abs(dy);
+  const isDiscreteMouseTick =
+    !inTrackpadPanStreak &&
+    absX === 0 &&
+    absY >= 100 &&
+    Number.isInteger(absY) &&
+    (absY % 100 === 0 || absY % 120 === 0);
+
+  if (isDiscreteMouseTick) {
+    const clampedDy = clampFinite(dy, -360, 360, 0);
+    return { factor: Math.exp(-clampedDy * 0.0012), kind: "zoom" };
+  }
+
+  return { dx: -dx, dy: -dy, kind: "pan" };
 }
 
 export function screenToWorld(

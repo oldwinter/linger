@@ -18,7 +18,10 @@ import { useParams } from "react-router";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useDocumentVisibility } from "@/features/live-studio/queries";
+import {
+  useDocumentVisibility,
+  usePrefersReducedMotion,
+} from "@/features/live-studio/queries";
 import type { StudioApprovalDrawer as ApprovalDrawerComponent } from "@/features/live-studio/studio-approval-drawer";
 import type { LiveStudioAgentEntry } from "@/features/live-studio/types";
 import {
@@ -57,6 +60,8 @@ import { OpsCanvasHandoffWireLayer } from "./ops-canvas-handoff-wire-layer";
 import { OpsCanvasHud } from "./ops-canvas-hud";
 import { OpsCanvasMobileOutline } from "./ops-canvas-mobile-outline";
 import {
+  areGroupGeometriesEqual,
+  areNodeGeometriesEqual,
   computeAutoLayout,
   detectLocalCycle,
   isCompletableNodeKind,
@@ -77,7 +82,10 @@ import {
   useOpsCanvasSnapshot,
   useSaveOpsCanvasLayout,
 } from "./ops-canvas-queries";
-import { OpsCanvasStage } from "./ops-canvas-stage";
+import {
+  OpsCanvasStage,
+  type OpsCanvasHandoffOverlayRenderContext,
+} from "./ops-canvas-stage";
 import {
   OpsCanvasZoneContextPopover,
   type OpsCanvasZoneContextTarget,
@@ -565,6 +573,7 @@ function OpsCanvasWorkspace({
   const t = useT();
   const queryClient = useQueryClient();
   const visible = useDocumentVisibility();
+  const reducedMotion = usePrefersReducedMotion();
   const simple = useInterfaceMode()?.simple ?? true;
   const isMobile = useIsMobileViewport();
 
@@ -606,6 +615,18 @@ function OpsCanvasWorkspace({
   const [lens, setLens] = useState<OpsCanvasLens>("topology");
   const [viewport, setViewport] = useState<OpsCanvasViewport>(
     OPS_CANVAS_DEFAULT_VIEWPORT,
+  );
+  const [viewportFlightToken, setViewportFlightToken] = useState(0);
+  const flyViewportTo = useCallback(
+    (
+      next:
+        | OpsCanvasViewport
+        | ((current: OpsCanvasViewport) => OpsCanvasViewport),
+    ) => {
+      setViewport(next);
+      setViewportFlightToken((token) => token + 1);
+    },
+    [],
   );
   const [stageSize, setStageSize] = useState<OpsCanvasStageSize>(
     OPS_CANVAS_DEFAULT_STAGE_SIZE,
@@ -896,8 +917,10 @@ function OpsCanvasWorkspace({
           }
         }
       }
-      geometriesRef.current = merged;
-      setGeometries(merged);
+      if (forceInit || !areNodeGeometriesEqual(geometriesRef.current, merged)) {
+        geometriesRef.current = merged;
+        setGeometries(merged);
+      }
       const safeGroups = Array.isArray(snapshot.layout?.groups)
         ? snapshot.layout.groups
             .filter((group): group is OpsCanvasGroupGeometry =>
@@ -932,8 +955,13 @@ function OpsCanvasWorkspace({
         nextViewportForReconcile,
         stageSizeRef.current,
       );
-      groupsRef.current = reconciledGroups;
-      setGroups(reconciledGroups);
+      if (
+        forceInit ||
+        !areGroupGeometriesEqual(groupsRef.current, reconciledGroups)
+      ) {
+        groupsRef.current = reconciledGroups;
+        setGroups(reconciledGroups);
+      }
       if (forceInit) {
         setLens(nextLens);
         if (snapshot.layout?.viewport) {
@@ -1045,13 +1073,12 @@ function OpsCanvasWorkspace({
   );
 
   const handleMoveNode = useCallback((nodeId: string, x: number, y: number) => {
-    setGeometries((current) => {
-      const prev = current.get(nodeId);
-      if (!prev) return current;
-      const next = new Map(current);
-      next.set(nodeId, { ...prev, x, y });
-      return next;
-    });
+    const prev = geometriesRef.current.get(nodeId);
+    if (!prev || (prev.x === x && prev.y === y)) return;
+    const next = new Map(geometriesRef.current);
+    next.set(nodeId, { ...prev, x, y });
+    geometriesRef.current = next;
+    setGeometries(next);
   }, []);
 
   const handleMoveNodeEnd = useCallback(
@@ -1310,6 +1337,28 @@ function OpsCanvasWorkspace({
   );
 
   const handleMoveGroupEnd = useCallback(() => {
+    persistLayout(
+      geometriesRef.current,
+      groupsRef.current,
+      viewportRef.current,
+      lensRef.current,
+    );
+  }, [persistLayout]);
+
+  const handleResizeGroup = useCallback(
+    (groupId: string, width: number, height: number) => {
+      const prev = groupsRef.current.find((group) => group.id === groupId);
+      if (!prev || (prev.width === width && prev.height === height)) return;
+      const nextGroups = groupsRef.current.map((group) =>
+        group.id === groupId ? { ...group, height, width } : group,
+      );
+      groupsRef.current = nextGroups;
+      setGroups(nextGroups);
+    },
+    [],
+  );
+
+  const handleResizeGroupEnd = useCallback(() => {
     persistLayout(
       geometriesRef.current,
       groupsRef.current,
@@ -1765,10 +1814,10 @@ function OpsCanvasWorkspace({
         104,
       );
       setGeometries(arranged);
-      setViewport(nextViewport);
+      flyViewportTo(nextViewport);
       persistLayout(arranged, groupsRef.current, nextViewport, nextLens);
     },
-    [conflicts, edges, nodes, persistLayout, stageSize],
+    [conflicts, edges, flyViewportTo, nodes, persistLayout, stageSize],
   );
 
   const handleLensChange = useCallback(
@@ -1869,10 +1918,10 @@ function OpsCanvasWorkspace({
       const geom = geometriesRef.current.get(nodeId);
       setSelectedNodeId(nodeId);
       if (geom) {
-        setViewport(computeFlightViewport(geom, stageSize, 1));
+        flyViewportTo(computeFlightViewport(geom, stageSize, 1));
       }
     },
-    [stageSize],
+    [flyViewportTo, stageSize],
   );
 
   const handleRedLightFlight = useCallback(() => {
@@ -1882,10 +1931,10 @@ function OpsCanvasWorkspace({
     const target = needsYouNodes[index]!;
     const geom = geometriesRef.current.get(target.node.id);
     if (geom) {
-      setViewport(computeFlightViewport(geom, stageSize, 1));
+      flyViewportTo(computeFlightViewport(geom, stageSize, 1));
     }
     handleOpenApproval(target.node.id);
-  }, [handleOpenApproval, needsYouNodes, stageSize]);
+  }, [flyViewportTo, handleOpenApproval, needsYouNodes, stageSize]);
 
   const submitQueueAfter = useCallback(
     (waitForNodeId: string, queuedNodeId: string) => {
@@ -2340,7 +2389,7 @@ function OpsCanvasWorkspace({
 
   const handleZoomBy = useCallback(
     (deltaMultiplier: number) => {
-      setViewport((current) =>
+      flyViewportTo((current) =>
         zoomViewportAroundPoint(
           current,
           current.zoom * deltaMultiplier,
@@ -2349,11 +2398,11 @@ function OpsCanvasWorkspace({
         ),
       );
     },
-    [stageSize.height, stageSize.width],
+    [flyViewportTo, stageSize.height, stageSize.width],
   );
 
   const handleCenterZoom = useCallback(() => {
-    setViewport((current) =>
+    flyViewportTo((current) =>
       zoomViewportAroundPoint(
         current,
         1,
@@ -2361,13 +2410,13 @@ function OpsCanvasWorkspace({
         stageSize.height / 2,
       ),
     );
-  }, [stageSize.height, stageSize.width]);
+  }, [flyViewportTo, stageSize.height, stageSize.width]);
 
   const handleFitAll = useCallback(() => {
-    setViewport(
+    flyViewportTo(
       computeFitViewport([...geometriesRef.current.values()], stageSize, 104),
     );
-  }, [stageSize]);
+  }, [flyViewportTo, stageSize]);
 
   // Keyboard shortcuts: +, -, 0, N, arrows, Escape.
   // Never hijacks system modifiers (Cmd/Ctrl/Alt), form fields, or external modals.
@@ -2553,35 +2602,30 @@ function OpsCanvasWorkspace({
     ],
   );
 
-  const stageHandoffWireExtension = useMemo<OpsCanvasHandoffWireExtension>(
-    () => ({
-      renderOverlay: (context) => (
-        <>
-          <OpsCanvasHandoffWireLayer
-            cardHeight={context.cardHeight}
-            cardWidth={context.cardWidth}
-            compact={context.compact}
-            geometries={context.geometries}
-            nodes={nodes}
-            onInspectWire={handleInspectWire}
-            onOpenHandoffApproval={(wire, run, targetNodeId) =>
-              handleOpenHandoffApproval(wire, run, targetNodeId)
-            }
-            onRequestCutWire={handleRequestCutWire}
-            projectedById={projectedById}
-            readOnly={readOnly}
-            selectedWireId={inspectingWireId}
-            wires={handoffWires}
-          />
-          {handoffWireExtension?.renderOverlay?.(context)}
-        </>
-      ),
-    }),
+  const renderBuiltinHandoffOverlay = useCallback(
+    (context: OpsCanvasHandoffOverlayRenderContext) => (
+      <OpsCanvasHandoffWireLayer
+        cardHeight={context.cardHeight}
+        cardWidth={context.cardWidth}
+        compact={context.compact}
+        geometries={context.geometries}
+        measuredHeights={context.measuredHeights}
+        nodes={nodes}
+        onInspectWire={handleInspectWire}
+        onOpenHandoffApproval={handleOpenHandoffApproval}
+        onRequestCutWire={handleRequestCutWire}
+        projectedById={projectedById}
+        readOnly={readOnly}
+        selectedWireId={inspectingWireId}
+        spotlightNodeId={context.spotlightNodeId}
+        visibleBounds={context.visibleBounds}
+        wires={handoffWires}
+      />
+    ),
     [
       handleInspectWire,
       handleOpenHandoffApproval,
       handleRequestCutWire,
-      handoffWireExtension,
       handoffWires,
       inspectingWireId,
       nodes,
@@ -2589,6 +2633,41 @@ function OpsCanvasWorkspace({
       readOnly,
     ],
   );
+
+  const handleSelectNodeStable = useCallback((id: string | null) => {
+    setSelectedNodeId(id);
+    if (id === null) {
+      setExpandedRoomNodeId(null);
+    }
+  }, []);
+
+  const handleToggleRoomPreviewStable = useCallback((id: string) => {
+    setExpandedRoomNodeId((current) => (current === id ? null : id));
+  }, []);
+
+  const handleAutoArrangeClick = useCallback(() => {
+    handleAutoArrange();
+  }, [handleAutoArrange]);
+
+  const handleOpenZoneCreate = useCallback(() => {
+    dispatchOverlay({ type: "open_zone_create" });
+  }, []);
+
+  const handleExportCanvasClick = useCallback(() => {
+    void handleExportCanvas();
+  }, [handleExportCanvas]);
+
+  const handleRefreshCanvasClick = useCallback(() => {
+    void snapshotQuery.refetch();
+  }, [snapshotQuery]);
+
+  const handleZoomInClick = useCallback(() => {
+    handleZoomBy(1.15);
+  }, [handleZoomBy]);
+
+  const handleZoomOutClick = useCallback(() => {
+    handleZoomBy(1 / 1.15);
+  }, [handleZoomBy]);
 
   const inspectingFromNodeId = inspectingWire
     ? resolveWireEndpointNodeId(inspectingWire.source, geometries, nodes)
@@ -2649,7 +2728,7 @@ function OpsCanvasWorkspace({
 
       {statusNotice ? (
         <div
-          className="pointer-events-auto absolute left-1/2 top-16 z-30 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-(--app-status-success-border) bg-app-status-success-surface px-4 py-1.5 text-xs font-medium text-app-status-success-text shadow-lg backdrop-blur-md"
+          className="pointer-events-auto absolute left-1/2 top-[4.5rem] z-30 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-(--app-status-success-border) bg-app-status-success-surface px-4 py-1.5 text-xs font-medium text-app-status-success-text shadow-lg"
           data-testid="ops-canvas-status-notice"
           role="status"
           style={{
@@ -2726,7 +2805,8 @@ function OpsCanvasWorkspace({
             geometries={geometries}
             groupContextExtension={stageGroupContextExtension}
             groups={groups}
-            handoffWireExtension={stageHandoffWireExtension}
+            handoffWireExtension={handoffWireExtension}
+            handoffWires={handoffWires}
             onCancelQueueRule={handleCancelQueueRule}
             onCompleteWire={handleCompleteWire}
             onDeleteEmptyGroup={handleDeleteEmptyGroup}
@@ -2738,23 +2818,21 @@ function OpsCanvasWorkspace({
             onMoveNodeEnd={handleMoveNodeEnd}
             onOpenApproval={handleOpenApproval}
             onRenameGroup={handleRenameGroup}
-            onSelectNode={(id) => {
-              setSelectedNodeId(id);
-              if (id === null) {
-                setExpandedRoomNodeId(null);
-              }
-            }}
+            onResizeGroup={handleResizeGroup}
+            onResizeGroupEnd={handleResizeGroupEnd}
+            onSelectNode={handleSelectNodeStable}
             onStageSizeChange={setStageSize}
-            onToggleRoomPreview={(id) =>
-              setExpandedRoomNodeId((current) => (current === id ? null : id))
-            }
+            onToggleRoomPreview={handleToggleRoomPreviewStable}
             onViewportChange={setViewport}
             projectedNodes={projectedNodes}
             readOnly={readOnly}
+            reducedMotion={reducedMotion}
+            renderBuiltinHandoffOverlay={renderBuiltinHandoffOverlay}
             selectedNodeId={selectedNodeId}
             simple={simple}
             tenantId={tenantId}
             viewport={viewport}
+            viewportFlightToken={viewportFlightToken}
           />
 
           <OpsCanvasHud
@@ -2762,17 +2840,17 @@ function OpsCanvasWorkspace({
             isRefreshing={snapshotQuery.isFetching}
             lens={lens}
             needsYouCount={needsYouNodes.length}
-            onAutoArrange={() => handleAutoArrange()}
+            onAutoArrange={handleAutoArrangeClick}
             onCenterZoom={handleCenterZoom}
             onCreateGroup={handleCreateGroup}
-            onCreateZone={() => dispatchOverlay({ type: "open_zone_create" })}
-            onExportCanvas={() => void handleExportCanvas()}
+            onCreateZone={handleOpenZoneCreate}
+            onExportCanvas={handleExportCanvasClick}
             onFitAll={handleFitAll}
             onLensChange={handleLensChange}
             onRedLightFlight={handleRedLightFlight}
-            onRefresh={() => void snapshotQuery.refetch()}
-            onZoomIn={() => handleZoomBy(1.15)}
-            onZoomOut={() => handleZoomBy(1 / 1.15)}
+            onRefresh={handleRefreshCanvasClick}
+            onZoomIn={handleZoomInClick}
+            onZoomOut={handleZoomOutClick}
             readOnly={readOnly}
             simple={simple}
             zoom={viewport.zoom}

@@ -408,6 +408,59 @@ export function mergeNodeGeometries(
   return merged;
 }
 
+/** Structural equality check to prevent status-only SSE ticks from replacing geometry references. */
+export function areNodeGeometriesEqual(
+  a: ReadonlyMap<string, OpsCanvasNodeGeometry>,
+  b: ReadonlyMap<string, OpsCanvasNodeGeometry>,
+): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [id, geomA] of a.entries()) {
+    const geomB = b.get(id);
+    if (
+      !geomB ||
+      geomA.x !== geomB.x ||
+      geomA.y !== geomB.y ||
+      geomA.width !== geomB.width ||
+      geomA.height !== geomB.height
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Structural equality check for group/zone frame arrays during SSE reconciliation. */
+export function areGroupGeometriesEqual(
+  a: readonly OpsCanvasGroupGeometry[],
+  b: readonly OpsCanvasGroupGeometry[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ga = a[i]!;
+    const gb = b[i]!;
+    if (
+      ga.id !== gb.id ||
+      ga.label !== gb.label ||
+      ga.color !== gb.color ||
+      ga.x !== gb.x ||
+      ga.y !== gb.y ||
+      ga.width !== gb.width ||
+      ga.height !== gb.height
+    ) {
+      return false;
+    }
+    const membersA = ga.nodeIds ?? [];
+    const membersB = gb.nodeIds ?? [];
+    if (membersA.length !== membersB.length) return false;
+    for (let j = 0; j < membersA.length; j += 1) {
+      if (membersA[j] !== membersB[j]) return false;
+    }
+  }
+  return true;
+}
+
 /** AABB viewport culling keeping visible nodes plus pinned interactive nodes. */
 export function cullVisibleNodes<T extends { readonly node: OpsCanvasNode }>(
   items: readonly T[],

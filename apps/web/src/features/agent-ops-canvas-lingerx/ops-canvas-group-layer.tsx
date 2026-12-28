@@ -7,7 +7,7 @@ import {
   PlayIcon,
   Settings02Icon,
 } from "@hugeicons/core-free-icons";
-import { useState, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useState, type PointerEvent as ReactPointerEvent } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -31,6 +31,11 @@ export interface OpsCanvasGroupLayerProps {
     groupId: string,
     event: ReactPointerEvent<HTMLElement>,
   ) => void;
+  readonly onGroupResizePointerDown?: (
+    groupId: string,
+    isZone: boolean,
+    event: ReactPointerEvent<HTMLButtonElement>,
+  ) => void;
   readonly onRenameGroup: (groupId: string, nextLabel: string) => void;
   readonly onDeleteEmptyGroup: (groupId: string) => void;
 }
@@ -52,6 +57,11 @@ interface OrdinaryGroupFrameProps {
     groupId: string,
     event: ReactPointerEvent<HTMLElement>,
   ) => void;
+  readonly onGroupResizePointerDown?: (
+    groupId: string,
+    isZone: boolean,
+    event: ReactPointerEvent<HTMLButtonElement>,
+  ) => void;
   readonly onDeleteEmptyGroup: (groupId: string) => void;
 }
 
@@ -66,6 +76,7 @@ function OpsCanvasOrdinaryGroupFrame({
   onDeleteEmptyGroup,
   onDraftChange,
   onGroupPointerDown,
+  onGroupResizePointerDown,
   onStartEdit,
   readOnly,
   safeLabel,
@@ -172,6 +183,25 @@ function OpsCanvasOrdinaryGroupFrame({
           </div>
         ) : null}
       </header>
+      {!readOnly && onGroupResizePointerDown ? (
+        <button
+          aria-label={t(m.groupResizeAria, { label: safeLabel || group.id })}
+          className="absolute bottom-1 right-1 inline-flex size-5 cursor-nwse-resize items-end justify-end rounded-br-xl p-1 text-app-muted/70 transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-ops-group-resize={group.id}
+          data-testid={`ops-canvas-group-resize-${group.id}`}
+          data-voice-risk="confirm"
+          onPointerDown={(event) => {
+            event.stopPropagation();
+            onGroupResizePointerDown(group.id, false, event);
+          }}
+          type="button"
+        >
+          <span
+            aria-hidden="true"
+            className="block size-2.5 rounded-br-sm border-b-2 border-r-2 border-current"
+          />
+        </button>
+      ) : null}
     </section>
   );
 }
@@ -196,6 +226,11 @@ interface ProjectZoneFrameProps {
     groupId: string,
     event: ReactPointerEvent<HTMLElement>,
   ) => void;
+  readonly onGroupResizePointerDown?: (
+    groupId: string,
+    isZone: boolean,
+    event: ReactPointerEvent<HTMLButtonElement>,
+  ) => void;
 }
 
 function OpsCanvasProjectZoneFrame({
@@ -210,6 +245,7 @@ function OpsCanvasProjectZoneFrame({
   onCommitEdit,
   onDraftChange,
   onGroupPointerDown,
+  onGroupResizePointerDown,
   onStartEdit,
   readOnly,
   safeLabel,
@@ -437,6 +473,25 @@ function OpsCanvasProjectZoneFrame({
           {t(m.zoneDropOutsideRevokeHint)}
         </div>
       ) : null}
+      {!readOnly && onGroupResizePointerDown ? (
+        <button
+          aria-label={t(m.groupResizeAria, { label: safeLabel || zone.zoneId })}
+          className="absolute bottom-1 right-1 inline-flex size-5 cursor-nwse-resize items-end justify-end rounded-br-xl p-1 text-app-muted/75 transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-ops-group-resize={zone.zoneId}
+          data-testid={`ops-canvas-group-resize-${zone.zoneId}`}
+          data-voice-risk="confirm"
+          onPointerDown={(event) => {
+            event.stopPropagation();
+            onGroupResizePointerDown(zone.zoneId, true, event);
+          }}
+          type="button"
+        >
+          <span
+            aria-hidden="true"
+            className="block size-2.5 rounded-br-sm border-b-2 border-r-2 border-current"
+          />
+        </button>
+      ) : null}
     </section>
   );
 }
@@ -444,14 +499,15 @@ function OpsCanvasProjectZoneFrame({
 /**
  * Translucent boundary frames mapped to `layout.groups[]` (ordinary visual groups)
  * and `snapshot.zones[]` (Project Context Zones with subtle `color-mix` tinting,
- * read-only refs badge, owner-isolated Pause/Resume, Settings, Archive, and live
- * drag-hover mount/revoke feedback).
+ * read-only refs badge, owner-isolated Pause/Resume, Settings, Archive, resize
+ * handle, and live drag-hover mount/revoke feedback).
  */
-export function OpsCanvasGroupLayer({
+export const OpsCanvasGroupLayer = memo(function OpsCanvasGroupLayer({
   groupContextExtension,
   groups,
   onDeleteEmptyGroup,
   onGroupPointerDown,
+  onGroupResizePointerDown,
   onRenameGroup,
   readOnly,
   simple,
@@ -508,6 +564,7 @@ export function OpsCanvasGroupLayer({
               onDeleteEmptyGroup={onDeleteEmptyGroup}
               onDraftChange={setDraftLabel}
               onGroupPointerDown={onGroupPointerDown}
+              onGroupResizePointerDown={onGroupResizePointerDown}
               onStartEdit={handleStartEdit}
               readOnly={readOnly}
               safeLabel={safeLabel}
@@ -530,6 +587,7 @@ export function OpsCanvasGroupLayer({
             onCommitEdit={commitRename}
             onDraftChange={setDraftLabel}
             onGroupPointerDown={onGroupPointerDown}
+            onGroupResizePointerDown={onGroupResizePointerDown}
             onStartEdit={handleStartEdit}
             readOnly={readOnly}
             safeLabel={safeLabel}
@@ -540,4 +598,4 @@ export function OpsCanvasGroupLayer({
       })}
     </>
   );
-}
+});

@@ -8,6 +8,7 @@ import {
   PlusSignIcon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
+import { memo } from "react";
 import { Link, useLocation } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
@@ -19,10 +20,10 @@ import { opsCanvasEntryMessages as cm } from "./ops-canvas-entry.messages";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type { OpsCanvasLens } from "./ops-canvas-types";
 
-const GLASS_BAR =
-  "pointer-events-auto flex items-center gap-1 rounded-2xl border border-border bg-app-surface/95 p-1 text-app-ink shadow-md backdrop-blur-md";
+const SURFACE_BAR =
+  "pointer-events-auto flex items-center gap-0.5 rounded-2xl border border-border bg-app-surface/95 p-1 text-app-ink shadow-sm xl:gap-1";
 const PILL_BASE =
-  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring xl:px-3 xl:py-1.5";
 const PILL_IDLE = `${PILL_BASE} text-app-ink hover:bg-app-hover`;
 const PILL_ACTIVE = `${PILL_BASE} bg-primary text-primary-foreground`;
 
@@ -50,9 +51,11 @@ export interface OpsCanvasHudProps {
 /**
  * Floating top/bottom HUD for the 2D Ops Canvas: 2D/Canvas/3D switcher,
  * 3-lens toggle, Red-Light Flight pill (`N`), Auto-arrange, New Group,
- * Export `.canvas`, and tabular zoom controls.
+ * New Zone, Export `.canvas`, and tabular zoom controls.
+ * Designed to stay on one clean row at 768–1024px without backdrop-blur
+ * readback overhead or toast overlap.
  */
-export function OpsCanvasHud({
+export const OpsCanvasHud = memo(function OpsCanvasHud({
   isExporting,
   isRefreshing,
   lens,
@@ -78,11 +81,11 @@ export function OpsCanvasHud({
 
   return (
     <>
-      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-wrap items-start justify-between gap-2 p-3 sm:p-4">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-wrap items-center justify-between gap-1.5 px-3 py-2.5 sm:px-4 sm:py-3">
+        <div className="flex min-w-0 items-center gap-1.5 xl:gap-2">
           <nav
             aria-label={t(m.switchViewAria)}
-            className={GLASS_BAR}
+            className={SURFACE_BAR}
             data-testid="ops-canvas-view-switcher"
           >
             <Link className={PILL_IDLE} to={location.pathname}>
@@ -98,7 +101,7 @@ export function OpsCanvasHud({
 
           <div
             aria-label={t(m.lensGroupAria)}
-            className={GLASS_BAR}
+            className={SURFACE_BAR}
             data-testid="ops-canvas-lens-switcher"
             role="group"
           >
@@ -123,14 +126,14 @@ export function OpsCanvasHud({
             ))}
           </div>
 
-          <div className="pointer-events-auto hidden items-center rounded-2xl border border-border bg-app-surface/75 px-3 py-1.5 backdrop-blur-md lg:flex">
+          <div className="pointer-events-auto hidden items-center rounded-2xl border border-border bg-app-surface/90 px-3 py-1.5 shadow-sm xl:flex">
             <h1 className="text-xs font-semibold text-app-ink">
               {t(simple ? m.everydayTitle : m.engineeringTitle)}
             </h1>
           </div>
         </div>
 
-        <div className={GLASS_BAR}>
+        <div className={SURFACE_BAR}>
           <button
             aria-label={t(m.redLightJumpAria)}
             className={cn(
@@ -162,26 +165,30 @@ export function OpsCanvasHud({
           </button>
 
           <button
+            aria-label={t(m.autoArrange)}
             className={PILL_IDLE}
             data-testid="ops-canvas-auto-arrange"
             data-voice-readonly=""
             onClick={onAutoArrange}
+            title={t(m.autoArrange)}
             type="button"
           >
             <Icon icon={LayoutGridIcon} size={14} />
-            <span className="hidden lg:inline">{t(m.autoArrange)}</span>
+            <span className="hidden xl:inline">{t(m.autoArrange)}</span>
           </button>
 
           {!readOnly ? (
             <button
+              aria-label={t(m.newGroup)}
               className={PILL_IDLE}
               data-testid="ops-canvas-new-group"
               data-voice-risk="confirm"
               onClick={onCreateGroup}
+              title={t(m.newGroup)}
               type="button"
             >
               <Icon icon={FolderAddIcon} size={14} />
-              <span className="hidden lg:inline">{t(m.newGroup)}</span>
+              <span className="hidden xl:inline">{t(m.newGroup)}</span>
             </button>
           ) : null}
 
@@ -192,24 +199,27 @@ export function OpsCanvasHud({
               data-testid="ops-canvas-new-zone"
               data-voice-risk="confirm"
               onClick={onCreateZone}
+              title={t(m.newZone)}
               type="button"
             >
               <Icon icon={Layers01Icon} size={14} />
-              <span className="hidden lg:inline">{t(m.newZone)}</span>
+              <span className="hidden xl:inline">{t(m.newZone)}</span>
             </button>
           ) : null}
 
           {!readOnly ? (
             <button
+              aria-label={t(m.exportCanvas)}
               className={PILL_IDLE}
               data-testid="ops-canvas-export"
               data-voice-readonly=""
               disabled={isExporting}
               onClick={onExportCanvas}
+              title={t(m.exportCanvas)}
               type="button"
             >
               <Icon icon={Download04Icon} size={14} />
-              <span className="hidden xl:inline">
+              <span className="hidden 2xl:inline">
                 {isExporting ? t(m.exportingCanvas) : t(m.exportCanvas)}
               </span>
             </button>
@@ -222,6 +232,7 @@ export function OpsCanvasHud({
             data-voice-readonly=""
             disabled={isRefreshing}
             onClick={onRefresh}
+            title={t(m.refreshCanvas)}
             type="button"
           >
             <Icon icon={RefreshIcon} size={14} />
@@ -230,12 +241,12 @@ export function OpsCanvasHud({
       </div>
 
       <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex items-center justify-between gap-2 px-3 sm:px-4">
-        <div className="pointer-events-auto hidden rounded-full border border-border bg-app-surface/75 px-3 py-1.5 text-2xs text-app-muted shadow-sm backdrop-blur-md lg:block">
+        <div className="pointer-events-auto hidden rounded-full border border-border bg-app-surface/90 px-3 py-1.5 text-2xs text-app-muted shadow-sm lg:block">
           {t(m.keyboardHint)}
         </div>
 
         <div
-          className={cn(GLASS_BAR, "ml-auto")}
+          className={cn(SURFACE_BAR, "ml-auto")}
           data-testid="ops-canvas-zoom-controls"
         >
           <button
@@ -282,4 +293,4 @@ export function OpsCanvasHud({
       </div>
     </>
   );
-}
+});
