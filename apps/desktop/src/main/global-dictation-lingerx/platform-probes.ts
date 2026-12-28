@@ -402,8 +402,16 @@ export function parseWindowsFocusProbeOutput(
     };
   }
 
+  if (typeof parsed.editable !== "boolean") {
+    return {
+      status: "probe_error",
+      isSecureInput: true,
+      detail: "Ambiguous Windows UIA editable state.",
+    };
+  }
+
   if (!parsed.hasFocus) {
-    if (parsed.editable !== undefined && parsed.editable !== false) {
+    if (parsed.editable) {
       return {
         status: "probe_error",
         isSecureInput: true,
@@ -414,14 +422,6 @@ export function parseWindowsFocusProbeOutput(
       status: "no_focus",
       isSecureInput: false,
       detail: "No focused Windows control.",
-    };
-  }
-
-  if (typeof parsed.editable !== "boolean") {
-    return {
-      status: "probe_error",
-      isSecureInput: true,
-      detail: "Ambiguous Windows UIA editable state.",
     };
   }
 

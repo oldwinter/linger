@@ -1673,7 +1673,8 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
   });
 
   it("requires explicit boolean hasFocus and editable fields in Windows UIA payloads", async () => {
-    // Missing or non-boolean hasFocus must fail closed instead of returning editable.
+    // Missing, non-boolean, or contradictory hasFocus/editable fields must fail
+    // closed instead of returning editable or no_focus.
     for (const badPayload of [
       { reqId: "1", isPassword: false, editable: true },
       { hasFocus: "true", isPassword: false, editable: true },
@@ -1681,6 +1682,9 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       { hasFocus: null, isPassword: false, editable: true },
       { hasFocus: true, isPassword: false },
       { hasFocus: true, isPassword: false, editable: "yes" },
+      { hasFocus: false, isPassword: false },
+      { hasFocus: false, isPassword: false, editable: null },
+      { hasFocus: false, isPassword: false, editable: "false" },
       { hasFocus: false, isPassword: false, editable: true },
       { hasFocus: false },
     ]) {
@@ -1691,6 +1695,15 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
         isSecureInput: true,
       });
     }
+
+    // Both Windows PowerShell scripts always emit explicit `editable = $false`
+    // alongside `hasFocus = $false` so legitimate unfocused replies stay valid.
+    expect(WINDOWS_UIA_PROBE_PS).toContain(
+      "hasFocus = $false; isPassword = $false; editable = $false",
+    );
+    expect(WINDOWS_UIA_WORKER_PS).toContain(
+      "hasFocus = $false; isPassword = $false; editable = $false",
+    );
 
     // Valid non-editable and unfocused shapes remain intact, and isPassword=true
     // always fails closed as secure_field.
@@ -1708,13 +1721,16 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       parseWindowsFocusProbeOutput(JSON.stringify({ isPassword: true })),
     ).toMatchObject({ status: "secure_field", isSecureInput: true });
 
-    // Worker shape-fault mode: missing hasFocus fails closed, terminates worker,
-    // and recovers cleanly on the next probe.
+    // Worker shape-fault mode: missing hasFocus, missing editable with
+    // hasFocus=false, and contradictory hasFocus=false with editable=true must
+    // each fail closed and terminate/reset the worker rather than keeping it
+    // alive, whereas a valid no_focus payload keeps the warm worker alive.
     const workers: FakeWorkerChildHandle[] = [];
     const probe = createDefaultPlatformProbe({
       platform: "win32",
       spawnImpl: () => {
         const idx = workers.length;
+        let workerRequests = 0;
         const handle = createFakeWorkerChild({
           emitExitOnKill: false,
           autoExitOnExitCommand: false,
@@ -1722,12 +1738,49 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
             const match = /^probe:(.+)$/.exec(line);
             if (!match) return;
             const reqId = match[1]!;
+            workerRequests += 1;
             if (idx === 0) {
               h.emitStdoutRaw(
                 `${JSON.stringify({
                   reqId,
                   isPassword: false,
                   editable: true,
+                })}\n`,
+              );
+              return;
+            }
+            if (idx === 1) {
+              // Missing editable with hasFocus=false must fail closed and reset
+              // the worker instead of returning no_focus and staying alive.
+              h.emitStdoutRaw(
+                `${JSON.stringify({
+                  reqId,
+                  hasFocus: false,
+                  isPassword: false,
+                })}\n`,
+              );
+              return;
+            }
+            if (idx === 2) {
+              // Contradictory editable=true with hasFocus=false must fail closed
+              // and terminate/reset the worker.
+              h.emitStdoutRaw(
+                `${JSON.stringify({
+                  reqId,
+                  hasFocus: false,
+                  isPassword: false,
+                  editable: true,
+                })}\n`,
+              );
+              return;
+            }
+            if (workerRequests === 1) {
+              h.emitStdoutRaw(
+                `${JSON.stringify({
+                  reqId,
+                  hasFocus: false,
+                  isPassword: false,
+                  editable: false,
                 })}\n`,
               );
               return;
@@ -1749,6 +1802,7 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
     });
 
     try {
+      // Worker 0: missing hasFocus -> probe_error + worker killed.
       expect(await probe.probeFocusTarget()).toMatchObject({
         status: "probe_error",
         isSecureInput: true,
@@ -1756,11 +1810,40 @@ describe("Warm persistent single-flight Windows UIA worker", () => {
       expect(workers[0]!.child.killed).toBe(true);
       expect(workers[0]!.stdin.writable).toBe(false);
 
+      // Worker 1: missing editable with hasFocus=false -> probe_error + worker killed.
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+      expect(workers[1]!.child.killed).toBe(true);
+      expect(workers[1]!.stdin.writable).toBe(false);
+      expect(workers).toHaveLength(2);
+
+      // Worker 2: contradictory editable=true with hasFocus=false -> probe_error + worker killed.
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+      expect(workers[2]!.child.killed).toBe(true);
+      expect(workers[2]!.stdin.writable).toBe(false);
+      expect(workers).toHaveLength(3);
+
+      // Worker 3: valid no_focus stays warm and serves the subsequent editable probe.
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "no_focus",
+        isSecureInput: false,
+      });
+      expect(workers).toHaveLength(4);
+      expect(workers[3]!.child.killed).toBe(false);
+      expect(workers[3]!.stdin.writable).toBe(true);
+
       expect(await probe.probeFocusTarget()).toEqual({
         status: "editable",
         isSecureInput: false,
         appName: "ShapeRecovered",
       });
+      expect(workers).toHaveLength(4);
+      expect(workers[3]!.writtenLines).toEqual(["probe:4", "probe:5"]);
     } finally {
       await probe.dispose?.();
     }
