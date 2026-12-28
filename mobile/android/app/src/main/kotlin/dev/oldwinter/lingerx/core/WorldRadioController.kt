@@ -99,12 +99,14 @@ internal class WorldRadioPlaybackCoordinator(
 
     internal data class ConnectivitySampleResult(
         val online: Boolean,
+        val allowPlay: Boolean,
         val superseded: Boolean,
     )
 
     private val connectivityLock = Any()
     private var connectivityRevision: Long = 0L
     private var latestPublishedOnline: Boolean = stateFlow.value.isOnline
+    private var lastOfflinePublicationRevision: Long = 0L
 
     private var nextConnectionId: Long = 1L
     private var pendingConnection: PendingConnection? = null
@@ -197,7 +199,9 @@ internal class WorldRadioPlaybackCoordinator(
      * Pure play-time connectivity sample: queries current network online state strictly outside
      * [connectivityLock], then commits ONLY if no newer [applyNetworkOnlineState] callback advanced
      * [connectivityRevision] in the meantime (preventing stale samples from clobbering newer
-     * callbacks in either direction).
+     * callbacks in either direction). Separates permission to publish from permission to start
+     * playback so benign duplicate `online=true` callbacks do not cancel valid plays while any
+     * intervening offline publication (`lastOfflinePublicationRevision > revBefore`) still denies.
      */
     internal fun sampleConnectivityForPlay(): ConnectivitySampleResult {
         val revBefore = synchronized(connectivityLock) { connectivityRevision }
@@ -205,13 +209,20 @@ internal class WorldRadioPlaybackCoordinator(
         var wentOffline = false
         val result = synchronized(connectivityLock) {
             if (connectivityRevision != revBefore) {
+                val allowPlay = sampledOnline &&
+                    latestPublishedOnline &&
+                    lastOfflinePublicationRevision <= revBefore
                 ConnectivitySampleResult(
                     online = latestPublishedOnline,
+                    allowPlay = allowPlay,
                     superseded = true,
                 )
             } else {
                 connectivityRevision += 1L
                 latestPublishedOnline = sampledOnline
+                if (!sampledOnline) {
+                    lastOfflinePublicationRevision = connectivityRevision
+                }
                 if (stateFlow.value.isOnline != sampledOnline) {
                     stateFlow.updateAndGet { cur ->
                         wentOffline = cur.isOnline && !sampledOnline
@@ -220,6 +231,7 @@ internal class WorldRadioPlaybackCoordinator(
                 }
                 ConnectivitySampleResult(
                     online = sampledOnline,
+                    allowPlay = sampledOnline,
                     superseded = false,
                 )
             }
@@ -249,7 +261,7 @@ internal class WorldRadioPlaybackCoordinator(
         val sample = sampleConnectivityForPlay()
         val current = stateFlow.value
         WorldRadioPlaybackBus.setAirGapped(current.airGappedMode)
-        if (!sample.online || sample.superseded) {
+        if (!sample.allowPlay) {
             return denyStationPlayOffline(station)
         }
         val decision = WorldRadioPlaybackMachine.evaluatePlayRequest(
@@ -1131,6 +1143,9 @@ internal class WorldRadioPlaybackCoordinator(
         val committed = synchronized(connectivityLock) {
             connectivityRevision += 1L
             latestPublishedOnline = online
+            if (!online) {
+                lastOfflinePublicationRevision = connectivityRevision
+            }
             stateFlow.updateAndGet { st ->
                 wentOffline = st.isOnline && !online
                 WorldRadioPlaybackMachine.applyNetworkOnlineChange(

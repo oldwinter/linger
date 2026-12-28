@@ -6247,6 +6247,157 @@ class WorldRadioTransportSecurityTest {
         assertEquals("Idle filter change to D must not advance bus generation", genAfterStop, WorldRadioPlaybackBus.state.value.streamGeneration)
     }
 
+    @Test
+    fun `duplicateOnlineCallbackDuringManualSwitchSampleAllowsPlayback`() {
+        // [R18 P2] Start A -> request B -> sampler returns true -> another thread publishes
+        // duplicate applyNetworkOnlineState(true) before sample commits -> MUST allow playback:
+        // [A, B], BUFFERING, 0 stops, watchdog armed!
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3")
+        val stationB = testStation("st-b", "Station B", "https://origin.radio.test/b.mp3")
+
+        val h = CoordinatorTestHarness(listOf(stationA, stationB))
+        h.coordinator.requestPlayStation(stationA)
+        val genA = h.coordinator.activeStreamGeneration
+        val ctrlA = FakeMediaControllerHandle()
+        h.connections.single().completeSuccess(ctrlA)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_READY,
+            isPlaying = true,
+            playWhenReady = true,
+            expectedGeneration = genA,
+        )
+        h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PLAYING, h.state.value.playbackStatus)
+        assertEquals(0, ctrlA.stoppedCount)
+
+        val callbackError = AtomicReference<Throwable?>(null)
+        h.onAfterSampleConnectivity = {
+            val worker = Thread {
+                try {
+                    h.coordinator.applyNetworkOnlineState(true)
+                } catch (t: Throwable) {
+                    callbackError.set(t)
+                }
+            }
+            worker.start()
+            worker.join(5_000L)
+            assertFalse("Callback thread must complete before sample commits", worker.isAlive)
+        }
+        h.coordinator.requestPlayStation(stationB, resetRetries = true)
+
+        assertNull("Background online callback must not throw", callbackError.get())
+        assertTrue(h.state.value.isOnline)
+        assertEquals(stationB, h.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, h.state.value.playbackStatus)
+        assertEquals(WorldRadioPlaybackReason.NONE, h.state.value.playbackReason)
+        assertEquals(WorldRadioNetworkMode.STREAMING_HTTPS, h.state.value.networkMode)
+        assertEquals(listOf("st-a", "st-b"), ctrlA.playedCalls.map { it.first.stationUuid })
+        assertEquals(0, ctrlA.stoppedCount)
+        assertTrue("Watchdog must be armed for station B", h.watchdogActive)
+        assertNotEquals(genA, h.coordinator.activeStreamGeneration)
+        assertEquals(h.coordinator.activeStreamGeneration, h.armedWatchdogKey?.generation)
+    }
+
+    @Test
+    fun `duplicateOnlineCallbackDuringAutoSkipRecoverySampleAllowsRecovery`() {
+        // [R18 P2] Start A -> 4s startup timeout triggers auto-skip recovery to B -> sampler
+        // returns true -> duplicate applyNetworkOnlineState(true) published before sample commits ->
+        // MUST allow recovery: [A, B], retry=1, BUFFERING, watchdog armed!
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3")
+        val stationB = testStation("st-b", "Station B", "https://origin.radio.test/b.mp3")
+
+        val h = CoordinatorTestHarness(listOf(stationA, stationB))
+        h.coordinator.requestPlayStation(stationA)
+        val genA = h.coordinator.activeStreamGeneration
+        val ctrlA = FakeMediaControllerHandle()
+        h.connections.single().completeSuccess(ctrlA)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, h.state.value.playbackStatus)
+        assertTrue(h.watchdogActive)
+        assertEquals(0, ctrlA.stoppedCount)
+
+        val callbackError = AtomicReference<Throwable?>(null)
+        h.onAfterSampleConnectivity = {
+            val worker = Thread {
+                try {
+                    h.coordinator.applyNetworkOnlineState(true)
+                } catch (t: Throwable) {
+                    callbackError.set(t)
+                }
+            }
+            worker.start()
+            worker.join(5_000L)
+            assertFalse("Callback thread must complete before sample commits", worker.isAlive)
+        }
+        h.coordinator.onBufferingWatchdogTimeout(stationA, genA)
+
+        assertNull("Background online callback must not throw", callbackError.get())
+        assertTrue(h.state.value.isOnline)
+        assertEquals(stationB, h.state.value.currentStation)
+        assertEquals(1, h.state.value.retryAttempt)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, h.state.value.playbackStatus)
+        assertEquals(WorldRadioPlaybackReason.STREAM_RETRYING, h.state.value.playbackReason)
+        assertEquals(WorldRadioNetworkMode.STREAMING_HTTPS, h.state.value.networkMode)
+        assertEquals(listOf("st-a", "st-b"), ctrlA.playedCalls.map { it.first.stationUuid })
+        assertEquals(0, ctrlA.stoppedCount)
+        assertTrue("Watchdog must be armed for recovery station B", h.watchdogActive)
+        assertNotEquals(genA, h.coordinator.activeStreamGeneration)
+        assertEquals(h.coordinator.activeStreamGeneration, h.armedWatchdogKey?.generation)
+    }
+
+    @Test
+    fun `interveningOfflineThenOnlineDuringOnlineSampleStillDeniesCleanlyIntoOnlineIdle`() {
+        // [R18 P2] Start A -> request B -> sampler returns true -> applyNetworkOnlineState(false)
+        // followed by applyNetworkOnlineState(true) (true -> false -> true) before sample commits ->
+        // MUST still deny cleanly via denyStationPlayOffline: isOnline=true, B in IDLE/NONE,
+        // history=[A], 1 stop, inactive bus, 0 alarm!
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3")
+        val stationB = testStation("st-b", "Station B", "https://origin.radio.test/b.mp3")
+
+        val h = CoordinatorTestHarness(listOf(stationA, stationB))
+        h.coordinator.requestPlayStation(stationA)
+        val genA = h.coordinator.activeStreamGeneration
+        val ctrlA = FakeMediaControllerHandle()
+        h.connections.single().completeSuccess(ctrlA)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_READY,
+            isPlaying = true,
+            playWhenReady = true,
+            expectedGeneration = genA,
+        )
+        h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PLAYING, h.state.value.playbackStatus)
+        assertEquals(0, ctrlA.stoppedCount)
+
+        val callbackError = AtomicReference<Throwable?>(null)
+        h.onAfterSampleConnectivity = {
+            val worker = Thread {
+                try {
+                    h.coordinator.applyNetworkOnlineState(false)
+                    h.coordinator.applyNetworkOnlineState(true)
+                } catch (t: Throwable) {
+                    callbackError.set(t)
+                }
+            }
+            worker.start()
+            worker.join(5_000L)
+            assertFalse("Callback thread must complete before sample commits", worker.isAlive)
+        }
+        h.coordinator.requestPlayStation(stationB, resetRetries = true)
+
+        assertNull("Background offline->online callbacks must not throw", callbackError.get())
+        assertTrue("Online state after reconnect must be preserved", h.state.value.isOnline)
+        assertEquals(stationB, h.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+        assertEquals(WorldRadioPlaybackReason.NONE, h.state.value.playbackReason)
+        assertEquals(WorldRadioNetworkMode.IDLE, h.state.value.networkMode)
+        assertEquals(listOf("st-a"), ctrlA.playedCalls.map { it.first.stationUuid })
+        assertEquals(1, ctrlA.stoppedCount)
+        assertFalse("Bus stream must be inactive", WorldRadioPlaybackBus.state.value.streamActive)
+        assertFalse("No watchdog alarm may remain armed", h.watchdogActive)
+        assertEquals(0L, h.activeWatchdogAlarmId)
+        assertFalse(h.timersActive)
+    }
+
     private fun testStation(uuid: String, name: String, url: String): WorldRadioStation =
         WorldRadioStation(
             stationUuid = uuid,
