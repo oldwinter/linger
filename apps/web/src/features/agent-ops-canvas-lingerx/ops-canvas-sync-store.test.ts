@@ -1723,7 +1723,10 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     expect(f03Alpha?.title).toBe("Alpha Rev 3");
     expect(f03Alpha?.memberRoomIds).toEqual(["r1"]);
 
-    // [F07 part 1] Beta -> Alpha -> Beta with query eviction before POST resolves STILL issues compensating DELETE Alpha!
+    // [F07 part 1 & R6-04] Beta -> Alpha -> Beta with query eviction before POST
+    // resolves MUST suspend destructive DELETE Alpha while evicted, and converge
+    // cleanly once remount rehydrates a fresh live snapshot!
+    const putsBeforeEvictTest = putBodies.length;
     const f07Gen1 = store.bumpNodeGen("room:r2");
     store.runZoneMembershipDrop({
       client: runtime.client,
@@ -1760,6 +1763,18 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       zone: { ...f03Alpha!, memberRoomIds: ["r1", "r2"] },
     });
     await flushMicrotasks();
+    // Zero destructive DELETE or placement PUT while evicted!
+    expect(deleteHandlers.length).toBe(0);
+    expect(putBodies.length).toBe(putsBeforeEvictTest);
+    // Remount rehydrates fresh live snapshot showing r2 in Alpha and Beta -> NOW converges!
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, {
+      ...currentServerSnap,
+      revision: "rev-f07-rehydrate",
+      zones: (currentServerSnap.zones ?? []).map((z) =>
+        z.zoneId === "pzone_alpha" ? { ...z, memberRoomIds: ["r1", "r2"] } : z,
+      ),
+    });
+    await flushMicrotasks();
     expect(deleteHandlers.map((d) => d.zoneId)).toEqual(["pzone_alpha"]);
     deleteHandlers[0]!.resolve({
       mountedRefCount: 0,
@@ -1767,8 +1782,12 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       zone: { ...f03Alpha!, memberRoomIds: ["r1"] },
     });
     await flushMicrotasks();
-    expect(putBodies.length).toBe(8);
-    putResolvers[7]!({ ...putBodies[7]!, updatedAt: "2026-12-28T11:00:08Z" });
+    expect(putBodies.length).toBe(putsBeforeEvictTest + 1);
+    expect(putBodies[putBodies.length - 1]!.nodes["room:r2"]?.y).toBe(500);
+    putResolvers[putResolvers.length - 1]!({
+      ...putBodies[putBodies.length - 1]!,
+      updatedAt: "2026-12-28T11:00:08Z",
+    });
     await flushMicrotasks();
 
     // [F07 part 2] Beta -> Alpha where SSE deletes Alpha while POST is in flight -> NEVER calls DELETE Beta or PUT Y=220!
@@ -1849,5 +1868,479 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     const reconciledRemote =
       store.reconcileIncomingSnapshot(distinctRemoteZoom);
     expect(reconciledRemote.layout.viewport?.zoom).toBe(0.253955);
+  });
+
+  it("[R6-01, R6-02, R6-03, R6-04, R6-05, R6-08] preserves remote ABSENT transitions, creation-echo-then-remote-delete, failed resync safety, evicted one-way suspension, destination divergence guard, and pre-ACK viewport precision", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = "tenant_r7";
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+
+    const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+    const putResolvers: Array<
+      (layout: OpsCanvasSnapshotResponse["layout"]) => void
+    > = [];
+    const getHandlers: Array<{
+      resolve: (snap: OpsCanvasSnapshotResponse) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+    const postHandlers: Array<{
+      zoneId: string;
+      resolve: (res: unknown) => void;
+    }> = [];
+    const deleteHandlers: Array<{
+      zoneId: string;
+      resolve: (res: unknown) => void;
+    }> = [];
+
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const layout = body as OpsCanvasSnapshotResponse["layout"];
+        putBodies.push(layout);
+        return new Promise((resolve) => {
+          putResolvers.push(resolve);
+        });
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () =>
+        new Promise((resolve, reject) => {
+          getHandlers.push({ reject, resolve });
+        }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members",
+      ({ params }) =>
+        new Promise((resolve) => {
+          postHandlers.push({
+            resolve,
+            zoneId: String(params.zoneId),
+          });
+        }),
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members/{memberKind}/{memberId}",
+      ({ params }) =>
+        new Promise((resolve) => {
+          deleteHandlers.push({
+            resolve,
+            zoneId: String(params.zoneId),
+          });
+        }),
+    );
+
+    const baseSnap: OpsCanvasSnapshotResponse = {
+      ...makeBaseSnapshot(),
+      layout: {
+        groups: [
+          {
+            color: "#3b82f6",
+            height: 280,
+            id: "grp_plain",
+            label: "Plain Group",
+            nodeIds: ["room:r1"],
+            width: 440,
+            x: 40,
+            y: 40,
+          },
+        ],
+        nodes: {
+          "room:r1": { height: 144, width: 300, x: 40, y: 40 },
+          "room:r2": { height: 144, width: 300, x: 40, y: 500 },
+          "task:t1": { height: 144, width: 300, x: 800, y: 80 },
+        },
+        updatedAt: "2026-12-28T13:00:00Z",
+        version: 1,
+        viewMode: "topology",
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+      zones: [
+        {
+          archivedAt: undefined,
+          color: "#3b82f6",
+          createdAt: "2026-12-28T10:00:00Z",
+          memberAgentIds: [],
+          memberRoomIds: ["r1"],
+          mountedSlotCount: 1,
+          paused: false,
+          sharedWikiRefs: [],
+          title: "Alpha Zone",
+          updatedAt: "2026-12-28T10:00:00Z",
+          zoneId: "pzone_alpha",
+        },
+        {
+          archivedAt: undefined,
+          color: "#10b981",
+          createdAt: "2026-12-28T10:00:00Z",
+          memberAgentIds: [],
+          memberRoomIds: ["r2"],
+          mountedSlotCount: 1,
+          paused: false,
+          sharedWikiRefs: [],
+          title: "Beta Zone",
+          updatedAt: "2026-12-28T10:00:00Z",
+          zoneId: "pzone_beta",
+        },
+      ],
+    };
+
+    const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+    const unsub = store.subscribe(() => {});
+    const ctx = {
+      client: runtime.client,
+      fallbackLens: "topology" as const,
+      fallbackViewport: { x: 0, y: 0, zoom: 1 },
+      queryClient,
+      stageSize: STAGE_SIZE,
+    };
+
+    queryClient.setQueryData(key, baseSnap);
+    await flushMicrotasks();
+
+    // [R6-01] PUT 900 -> rev 2 echoes 900 -> rev 3 removes task:t1 saved geometry
+    // (ABSENT) while keeping live node -> queue group resize -> PUT 900 ACKs ->
+    // PUT #2 MUST preserve ABSENT (auto-placement, NOT restoring X=900)!
+    store.recordNodePos("task:t1", 900, 80);
+    store.scheduleLayoutPut(ctx);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(1);
+    expect(putBodies[0]!.nodes["task:t1"]?.x).toBe(900);
+
+    // Queue resize on grp_plain
+    store.recordGroupSize("grp_plain", 540, 280);
+    store.scheduleLayoutPut(ctx);
+
+    // rev 2 echoes task:t1 at 900
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, (curr) =>
+      curr
+        ? {
+            ...curr,
+            layout: {
+              ...curr.layout,
+              nodes: {
+                ...curr.layout.nodes,
+                "task:t1": { height: 144, width: 300, x: 900, y: 80 },
+              },
+            },
+            revision: "rev-r601-2",
+          }
+        : curr,
+    );
+    // rev 3 clears task:t1 saved geometry while keeping live task:t1 node
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, (curr) => {
+      if (!curr) return curr;
+      const nextNodes = { ...curr.layout.nodes };
+      delete nextNodes["task:t1"];
+      return {
+        ...curr,
+        layout: { ...curr.layout, nodes: nextNodes },
+        revision: "rev-r601-3",
+      };
+    });
+
+    // Resolve PUT #1 (carrying X=900)
+    putResolvers[0]!({ ...putBodies[0]!, updatedAt: "2026-12-28T13:00:01Z" });
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(2);
+    // Cache after PUT #1 ACK must keep task:t1 absent (NOT 900), and PUT #2 must
+    // use auto-placement (NOT 900) while applying grp_plain width=540!
+    expect(putBodies[1]!.nodes["task:t1"]?.x).not.toBe(900);
+    expect(putBodies[1]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      540,
+    );
+    putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-28T13:00:02Z" });
+    await flushMicrotasks();
+
+    // [R6-02] Create ordinary group -> queue another edit -> rev 2 echoes group ->
+    // rev 3 remotely deletes group -> late creation ACK MUST NOT reinsert group into PUT #2!
+    const createdGroup = {
+      color: "#6366f1",
+      height: 220,
+      id: "grp_created_r602",
+      label: "Temp Group",
+      nodeIds: [],
+      width: 360,
+      x: 420,
+      y: 360,
+    };
+    store.recordGroupCreate(createdGroup);
+    store.scheduleLayoutPut(ctx);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(3);
+    expect(putBodies[2]!.groups.some((g) => g.id === "grp_created_r602")).toBe(
+      true,
+    );
+
+    // Queue another edit while creation PUT is in flight
+    store.recordNodePos("task:t1", 920, 80);
+    store.scheduleLayoutPut(ctx);
+
+    // rev 2 echoes creation
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, (curr) =>
+      curr
+        ? {
+            ...curr,
+            layout: {
+              ...curr.layout,
+              groups: [...curr.layout.groups, createdGroup],
+            },
+            revision: "rev-r602-2",
+          }
+        : curr,
+    );
+    // rev 3 remotely deletes grp_created_r602
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, (curr) =>
+      curr
+        ? {
+            ...curr,
+            layout: {
+              ...curr.layout,
+              groups: curr.layout.groups.filter(
+                (g) => g.id !== "grp_created_r602",
+              ),
+            },
+            revision: "rev-r602-3",
+          }
+        : curr,
+    );
+    // Late creation PUT ACK resolves
+    putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-28T13:00:03Z" });
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(4);
+    expect(putBodies[3]!.groups.some((g) => g.id === "grp_created_r602")).toBe(
+      false,
+    );
+    expect(putBodies[3]!.nodes["task:t1"]?.x).toBe(920);
+    putResolvers[3]!({ ...putBodies[3]!, updatedAt: "2026-12-28T13:00:04Z" });
+    await flushMicrotasks();
+
+    // [R6-03] Failed stream.resync refresh MUST preserve queued edit (950) without
+    // sending stale PUT (950/540), then cleanly drain onto fresh snapshot (950/580)!
+    store.recordNodePos("task:t1", 930, 80);
+    store.scheduleLayoutPut(ctx);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(5);
+    store.markPendingResync();
+    store.recordNodePos("task:t1", 950, 80);
+    store.scheduleLayoutPut(ctx);
+    putResolvers[4]!({ ...putBodies[4]!, updatedAt: "2026-12-28T13:00:05Z" });
+    await flushMicrotasks();
+    expect(getHandlers.length).toBe(1);
+    expect(store.isQueueBusy()).toBe(true);
+    expect(putBodies.length).toBe(5);
+    // Reject resync GET -> MUST NOT fire stale PUT!
+    getHandlers[0]!.reject(new Error("resync failed"));
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(5);
+    expect(store.hasPendingPut()).toBe(true);
+    // Calling resumePendingPutIfNeeded while blocked by failed resync is a no-op
+    store.resumePendingPutIfNeeded(ctx);
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(5);
+    // Fresh snapshot with remote grp_plain width=580 arrives -> drains PUT (950/580)!
+    const curForR603 =
+      queryClient.getQueryData<OpsCanvasSnapshotResponse>(key)!;
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, {
+      ...curForR603,
+      layout: {
+        ...curForR603.layout,
+        groups: curForR603.layout.groups.map((g) =>
+          g.id === "grp_plain" ? { ...g, width: 580 } : g,
+        ),
+      },
+      revision: "rev-r603-fresh",
+    });
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(6);
+    expect(putBodies[5]!.nodes["task:t1"]?.x).toBe(950);
+    expect(putBodies[5]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      580,
+    );
+    putResolvers[5]!({ ...putBodies[5]!, updatedAt: "2026-12-28T13:00:06Z" });
+    await flushMicrotasks();
+
+    // [R6-04] One-way Beta -> Alpha under gcTime: 0 cache eviction MUST NOT fire
+    // DELETE Beta or PUT Y=220 while evicted; resumes cleanly on remount rehydration!
+    const snapBeforeR604 =
+      queryClient.getQueryData<OpsCanvasSnapshotResponse>(key)!;
+    const genR604 = store.bumpNodeGen("room:r2");
+    store.runZoneMembershipDrop({
+      client: runtime.client,
+      droppedPos: { x: 60, y: 220 },
+      enteredZoneIds: ["pzone_alpha"],
+      fallbackLens: "topology",
+      fallbackViewport: { x: 0, y: 0, zoom: 1 },
+      leftZoneIds: ["pzone_beta"],
+      member: { id: "r2", kind: "room" },
+      nodeGen: genR604,
+      nodeId: "room:r2",
+      queryClient,
+      stageSize: STAGE_SIZE,
+    });
+    await flushMicrotasks();
+    expect(postHandlers.length).toBe(1);
+    queryClient.removeQueries({ exact: true, queryKey: key });
+    postHandlers[0]!.resolve({
+      mountedRefCount: 1,
+      revokedRefCount: 0,
+      zone: { ...snapBeforeR604.zones![0]!, memberRoomIds: ["r1", "r2"] },
+    });
+    await flushMicrotasks();
+    expect(deleteHandlers.length).toBe(0);
+    expect(putBodies.length).toBe(6);
+    // Remount delivers fresh snapshot confirming r2 in Alpha & Beta -> NOW fires DELETE Beta & PUT Y=220!
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, {
+      ...snapBeforeR604,
+      revision: "rev-r604-rehydrate",
+      zones: (snapBeforeR604.zones ?? []).map((z) =>
+        z.zoneId === "pzone_alpha" ? { ...z, memberRoomIds: ["r1", "r2"] } : z,
+      ),
+    });
+    await flushMicrotasks();
+    expect(deleteHandlers.map((d) => d.zoneId)).toEqual(["pzone_beta"]);
+    deleteHandlers[0]!.resolve({
+      mountedRefCount: 0,
+      revokedRefCount: 1,
+      zone: { ...snapBeforeR604.zones![1]!, memberRoomIds: [] },
+    });
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(7);
+    expect(putBodies[6]!.nodes["room:r2"]?.y).toBe(220);
+    putResolvers[6]!({ ...putBodies[6]!, updatedAt: "2026-12-28T13:00:07Z" });
+    await flushMicrotasks();
+
+    // [R6-05] Destination membership divergence during Beta -> Alpha:
+    // rev 2 confirms r2 in Alpha, rev 3 remotely removes r2 from active Alpha ->
+    // late POST Alpha skips re-adding r2 AND MUST NOT send DELETE Beta!
+    queryClient.setQueryData(key, snapBeforeR604);
+    await flushMicrotasks();
+    const deletesBeforeR605 = deleteHandlers.length;
+    const putsBeforeR605 = putBodies.length;
+    const genR605 = store.bumpNodeGen("room:r2");
+    store.runZoneMembershipDrop({
+      client: runtime.client,
+      droppedPos: { x: 60, y: 220 },
+      enteredZoneIds: ["pzone_alpha"],
+      fallbackLens: "topology",
+      fallbackViewport: { x: 0, y: 0, zoom: 1 },
+      leftZoneIds: ["pzone_beta"],
+      member: { id: "r2", kind: "room" },
+      nodeGen: genR605,
+      nodeId: "room:r2",
+      queryClient,
+      stageSize: STAGE_SIZE,
+    });
+    await flushMicrotasks();
+    expect(postHandlers.length).toBe(2);
+    // rev 2 echoes r2 in Alpha
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, (curr) =>
+      curr
+        ? {
+            ...curr,
+            revision: "rev-r605-2",
+            zones: (curr.zones ?? []).map((z) =>
+              z.zoneId === "pzone_alpha"
+                ? { ...z, memberRoomIds: ["r1", "r2"] }
+                : z,
+            ),
+          }
+        : curr,
+    );
+    // rev 3 remotely removes r2 while Alpha stays active
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, (curr) =>
+      curr
+        ? {
+            ...curr,
+            revision: "rev-r605-3",
+            zones: (curr.zones ?? []).map((z) =>
+              z.zoneId === "pzone_alpha" ? { ...z, memberRoomIds: ["r1"] } : z,
+            ),
+          }
+        : curr,
+    );
+    postHandlers[1]!.resolve({
+      mountedRefCount: 1,
+      revokedRefCount: 0,
+      zone: { ...snapBeforeR604.zones![0]!, memberRoomIds: ["r1", "r2"] },
+    });
+    await flushMicrotasks();
+    expect(deleteHandlers.length).toBe(deletesBeforeR605);
+    expect(putBodies.length).toBe(putsBeforeR605);
+    const afterR605Zones =
+      queryClient.getQueryData<OpsCanvasSnapshotResponse>(key)!.zones ?? [];
+    expect(
+      afterR605Zones.find((z) => z.zoneId === "pzone_beta")?.memberRoomIds,
+    ).toEqual(["r2"]);
+
+    // [R6-08] Pre-ACK echo (0.254) followed by genuine remote precision (0.253955)
+    // BEFORE PUT ACK -> MUST adopt 0.253955 (never restoring 0.254032 on ACK)!
+    const curForR608 =
+      queryClient.getQueryData<OpsCanvasSnapshotResponse>(key)!;
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, {
+      ...curForR608,
+      layout: {
+        ...curForR608.layout,
+        viewport: { x: 395225, y: 0, zoom: 0.254032 },
+      },
+      revision: "rev-r608-init",
+    });
+    store.recordViewport(
+      { x: 395225, y: -40, zoom: 0.254032 },
+      { x: 395225, y: 0, zoom: 0.254032 },
+    );
+    store.scheduleLayoutPut({
+      ...ctx,
+      fallbackViewport: { x: 395225, y: -40, zoom: 0.254032 },
+    });
+    await flushMicrotasks();
+    const vpPutIdx = putBodies.length - 1;
+    expect(putBodies[vpPutIdx]!.viewport?.zoom).toBe(0.254);
+
+    // rev 2 echoes serialized 0.254 BEFORE ACK
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, (curr) =>
+      curr
+        ? {
+            ...curr,
+            layout: {
+              ...curr.layout,
+              viewport: { x: 395225, y: -40, zoom: 0.254 },
+            },
+            revision: "rev-r608-echo",
+          }
+        : curr,
+    );
+    // rev 3 delivers genuine remote 0.253955 BEFORE ACK
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, (curr) =>
+      curr
+        ? {
+            ...curr,
+            layout: {
+              ...curr.layout,
+              viewport: { x: 395225, y: -40, zoom: 0.253955 },
+            },
+            revision: "rev-r608-remote",
+          }
+        : curr,
+    );
+    // PUT ACK (0.254) arrives -> MUST keep 0.253955!
+    putResolvers[vpPutIdx]!({
+      ...putBodies[vpPutIdx]!,
+      updatedAt: "2026-12-28T13:00:08Z",
+    });
+    await flushMicrotasks();
+    expect(
+      queryClient.getQueryData<OpsCanvasSnapshotResponse>(key)!.layout.viewport
+        ?.zoom,
+    ).toBe(0.253955);
+
+    unsub();
   });
 });

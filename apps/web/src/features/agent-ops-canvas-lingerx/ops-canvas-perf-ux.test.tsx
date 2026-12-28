@@ -29,6 +29,7 @@ import {
   safeStringArray,
 } from "./ops-canvas-model";
 import { opsCanvasSnapshotQueryKey } from "./ops-canvas-queries";
+import { getOpsCanvasTenantSyncStore } from "./ops-canvas-sync-store";
 import type {
   OpsCanvasGroupGeometry,
   OpsCanvasNodeGeometry,
@@ -3676,6 +3677,349 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       putResolvers[putResolvers.length - 1]!({
         ...putBodies[putBodies.length - 1]!,
         updatedAt: "2026-12-28T12:00:05Z",
+      });
+    });
+  });
+
+  it("[R6-03, R6-06, R6-07] mounted view holds queue exclusively across stream.resync, advances held archive frame across intervening move PUT, and preserves entering POST placement across rejected optimistic archive", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const base = makePerfSnapshot();
+    const initialSnap: OpsCanvasSnapshotResponse = {
+      ...base,
+      layout: {
+        ...base.layout,
+        groups: [
+          {
+            color: "#3b82f6",
+            height: 260,
+            id: "pzone_alpha",
+            label: "Alpha Zone",
+            nodeIds: ["room:r1"],
+            width: 460,
+            x: 40,
+            y: 40,
+          },
+          {
+            color: "#6366f1",
+            height: 260,
+            id: "grp_plain",
+            label: "Plain Group",
+            nodeIds: ["room:r1"],
+            width: 440,
+            x: 560,
+            y: 40,
+          },
+        ],
+        nodes: {
+          "room:r1": { height: 144, width: 300, x: 80, y: 110 },
+          "room:r2": { height: 144, width: 300, x: 80, y: 560 },
+          "task:t1": { height: 144, width: 300, x: 800, y: 80 },
+        },
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+      nodes: [
+        base.nodes[0]!,
+        {
+          blockedBy: [],
+          id: "room:r2",
+          kind: "room",
+          roomId: "r2",
+          status: "working",
+          summary: "Room 2",
+          title: "Room 2",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+        {
+          blockedBy: [],
+          id: "task:t1",
+          kind: "task",
+          status: "waiting",
+          summary: "Task 1",
+          title: "Task 1",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+      ],
+      zones: [
+        {
+          archivedAt: undefined,
+          color: "#3b82f6",
+          createdAt: "2026-12-28T10:00:00Z",
+          memberAgentIds: [],
+          memberRoomIds: ["r1"],
+          mountedSlotCount: 1,
+          paused: false,
+          sharedWikiRefs: [],
+          title: "Alpha Zone",
+          updatedAt: "2026-12-28T10:00:00Z",
+          zoneId: "pzone_alpha",
+        },
+      ],
+    };
+
+    let getCount = 0;
+    const heldResyncGets: Array<(snap: OpsCanvasSnapshotResponse) => void> = [];
+    const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+    const putResolvers: Array<
+      (layout: OpsCanvasSnapshotResponse["layout"]) => void
+    > = [];
+    const postHandlers: Array<(res: unknown) => void> = [];
+    const archiveRejects: Array<(err: Error) => void> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => {
+        getCount += 1;
+        if (getCount === 1) return initialSnap;
+        return new Promise((resolve) => {
+          heldResyncGets.push(resolve);
+        });
+      },
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const layout = body as OpsCanvasSnapshotResponse["layout"];
+        putBodies.push(layout);
+        return new Promise((resolve) => {
+          putResolvers.push(resolve);
+        });
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members",
+      () =>
+        new Promise((resolve) => {
+          postHandlers.push(resolve);
+        }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/archive",
+      () =>
+        new Promise((_resolve, reject) => {
+          archiveRejects.push(reject);
+        }),
+    );
+
+    const { queryClient, tenantId } = renderPerfCanvas(runtime);
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+      bottom: 800,
+      height: 800,
+      left: 0,
+      right: 1200,
+      toJSON: () => ({}),
+      top: 0,
+      width: 1200,
+      x: 0,
+      y: 0,
+    });
+    const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+
+    // [R6-03] Mounted view MUST NOT bypass pending stream.resync refresh!
+    const task1 = await screen.findByTestId("ops-canvas-node-task:t1");
+    fireEvent.pointerDown(task1, {
+      button: 0,
+      clientX: 820,
+      clientY: 100,
+      pointerId: 401,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 920,
+      clientY: 100,
+      pointerId: 401,
+    });
+    fireEvent.pointerUp(stage, { clientX: 920, clientY: 100, pointerId: 401 });
+    await waitFor(() => expect(putBodies.length).toBe(1));
+    expect(putBodies[0]!.nodes["task:t1"]?.x).toBe(900);
+
+    // Mark stream.resync while PUT #1 is held, then queue task move to 950
+    store.markPendingResync();
+    fireEvent.pointerDown(task1, {
+      button: 0,
+      clientX: 920,
+      clientY: 100,
+      pointerId: 402,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 970,
+      clientY: 100,
+      pointerId: 402,
+    });
+    fireEvent.pointerUp(stage, { clientX: 970, clientY: 100, pointerId: 402 });
+
+    // ACK PUT #1 -> resync GET must start and PUT #2 MUST WAIT (no bypass!)
+    act(() => {
+      putResolvers[0]!({ ...putBodies[0]!, updatedAt: "2026-12-28T13:01:00Z" });
+    });
+    await waitFor(() => expect(heldResyncGets.length).toBe(1));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(putBodies.length).toBe(1);
+
+    // Resolve resync GET with remote grp_plain width=580 -> PUT #2 sends 950 & 580!
+    act(() => {
+      heldResyncGets[0]!({
+        ...initialSnap,
+        layout: {
+          ...initialSnap.layout,
+          groups: initialSnap.layout.groups.map((g) =>
+            g.id === "grp_plain" ? { ...g, width: 580 } : g,
+          ),
+          nodes: {
+            ...initialSnap.layout.nodes,
+            "task:t1": { height: 144, width: 300, x: 900, y: 80 },
+          },
+        },
+        revision: "rev-r603-mounted",
+      });
+    });
+    await waitFor(() => expect(putBodies.length).toBe(2));
+    expect(putBodies[1]!.nodes["task:t1"]?.x).toBe(950);
+    expect(putBodies[1]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      580,
+    );
+    act(() => {
+      putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-28T13:01:01Z" });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // [R6-06] Move Alpha 40->140 (hold PUT) -> start archive (captures old 40) ->
+    // ACK move 140 -> move task to 990 (PUT MUST send Alpha 140!) -> reject archive ->
+    // Alpha stays at 140 (NEVER reverts to 40)!
+    const alphaHeader = screen
+      .getByTestId("ops-canvas-zone-pzone_alpha")
+      .querySelector("header")!;
+    fireEvent.pointerDown(alphaHeader, {
+      button: 0,
+      clientX: 60,
+      clientY: 50,
+      pointerId: 403,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 160,
+      clientY: 50,
+      pointerId: 403,
+    });
+    fireEvent.pointerUp(stage, { clientX: 160, clientY: 50, pointerId: 403 });
+    await waitFor(() => expect(putBodies.length).toBe(3));
+    expect(putBodies[2]!.groups.find((g) => g.id === "pzone_alpha")?.x).toBe(
+      140,
+    );
+
+    // Start optimistic archive while move 140 PUT is still held
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-settings-pzone_alpha"));
+    await screen.findByTestId("ops-canvas-zone-inspector");
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-inspector-archive"));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Archive zone",
+      }),
+    );
+    await waitFor(() => expect(archiveRejects.length).toBe(1));
+
+    // ACK move 140 PUT -> held lifecycle frame advances from 40 to 140!
+    act(() => {
+      putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-28T13:01:02Z" });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Move task to 990 while archive is still in flight -> PUT MUST send Alpha 140!
+    fireEvent.pointerDown(task1, {
+      button: 0,
+      clientX: 970,
+      clientY: 100,
+      pointerId: 404,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 1010,
+      clientY: 100,
+      pointerId: 404,
+    });
+    fireEvent.pointerUp(stage, { clientX: 1010, clientY: 100, pointerId: 404 });
+    await waitFor(() => expect(putBodies.length).toBe(4));
+    expect(putBodies[3]!.groups.find((g) => g.id === "pzone_alpha")?.x).toBe(
+      140,
+    );
+    act(() => {
+      putResolvers[3]!({ ...putBodies[3]!, updatedAt: "2026-12-28T13:01:03Z" });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Reject archive -> Alpha restores at 140 (NOT 40)!
+    act(() => {
+      archiveRejects[0]!(new Error("archive failed"));
+    });
+    await waitFor(() =>
+      expect(
+        queryClient
+          .getQueryData<OpsCanvasSnapshotResponse>(
+            opsCanvasSnapshotQueryKey(tenantId),
+          )
+          ?.zones?.some((z) => z.zoneId === "pzone_alpha"),
+      ).toBe(true),
+    );
+    expect(
+      queryClient
+        .getQueryData<OpsCanvasSnapshotResponse>(
+          opsCanvasSnapshotQueryKey(tenantId),
+        )
+        ?.layout.groups.find((g) => g.id === "pzone_alpha")?.x,
+    ).toBe(140);
+
+    // [R6-07] Hold entering POST Alpha -> optimistically archive Alpha -> reject archive ->
+    // accept POST Alpha -> placement PUT MUST fire and move room:r2 inside Alpha!
+    const room2 = screen.getByTestId("ops-canvas-node-room:r2");
+    fireEvent.pointerDown(room2, {
+      button: 0,
+      clientX: 180,
+      clientY: 580,
+      pointerId: 405,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 280,
+      clientY: 180,
+      pointerId: 405,
+    });
+    fireEvent.pointerUp(stage, { clientX: 280, clientY: 180, pointerId: 405 });
+    await waitFor(() => expect(postHandlers.length).toBe(1));
+
+    // Optimistically archive Alpha while entering POST Alpha is held
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-settings-pzone_alpha"));
+    await screen.findByTestId("ops-canvas-zone-inspector");
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-inspector-archive"));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Archive zone",
+      }),
+    );
+    await waitFor(() => expect(archiveRejects.length).toBe(2));
+
+    // Reject archive, then accept POST Alpha -> placement PUT MUST emit!
+    act(() => {
+      archiveRejects[1]!(new Error("archive failed 2"));
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const putsBeforeR607Accept = putBodies.length;
+    act(() => {
+      postHandlers[0]!({
+        mountedRefCount: 1,
+        revokedRefCount: 0,
+        zone: { ...initialSnap.zones![0]!, memberRoomIds: ["r1", "r2"] },
+      });
+    });
+    await waitFor(() =>
+      expect(putBodies.length).toBe(putsBeforeR607Accept + 1),
+    );
+    expect(putBodies[putBodies.length - 1]!.nodes["room:r2"]?.y).toBe(160);
+    act(() => {
+      putResolvers[putResolvers.length - 1]!({
+        ...putBodies[putBodies.length - 1]!,
+        updatedAt: "2026-12-28T13:01:04Z",
       });
     });
   });

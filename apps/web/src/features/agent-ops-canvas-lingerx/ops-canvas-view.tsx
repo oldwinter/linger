@@ -1042,9 +1042,10 @@ function OpsCanvasWorkspace({
     const firstInit = !initializedLayoutRef.current;
     initializedLayoutRef.current = true;
     applyRemoteSnapshotLayout(firstInit);
-    // R4-06: If a queued PUT paused while the query cache was evicted across
-    // unmount/remount, immediately resume draining now that a fresh snapshot hydrated.
-    if (!readOnly && syncStore.hasPendingPut()) {
+    // R4-06 & R6-03: If a queued PUT paused while the query cache was evicted
+    // across unmount/remount, resume draining only when the queue is not busy
+    // (never bypassing an active PUT or pending stream.resync refresh).
+    if (!readOnly && syncStore.hasPendingPut() && !syncStore.isQueueBusy()) {
       const requestedTenantId = tenantId;
       syncStore.resumePendingPutIfNeeded({
         client: runtime.client,

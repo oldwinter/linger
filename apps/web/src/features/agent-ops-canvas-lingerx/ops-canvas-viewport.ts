@@ -197,20 +197,6 @@ export function isExactSerializedViewportEcho(
   );
 }
 
-export function isSerializedViewportEquivalent(
-  local: OpsCanvasViewport | null | undefined,
-  remote: OpsCanvasViewport | null | undefined,
-): boolean {
-  if (!local || !remote) return false;
-  const serializedLocal = clampViewportForApi(local);
-  const serializedRemote = clampViewportForApi(remote);
-  return (
-    Math.abs(serializedLocal.x - serializedRemote.x) < 1e-6 &&
-    Math.abs(serializedLocal.y - serializedRemote.y) < 1e-6 &&
-    Math.abs(serializedLocal.zoom - serializedRemote.zoom) < 1e-9
-  );
-}
-
 export function isCompactZoom(zoom: number): boolean {
   return zoom < OPS_CANVAS_SEMANTIC_ZOOM_THRESHOLD;
 }

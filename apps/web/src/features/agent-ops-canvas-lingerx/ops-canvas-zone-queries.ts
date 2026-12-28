@@ -749,23 +749,26 @@ export function useDeleteOpsCanvasZone(defaultTenantId: string) {
     onError: (_error, variables, context) => {
       const targetTenantId =
         context?.targetTenantId ?? variables.tenantId ?? defaultTenantId;
-      getOpsCanvasTenantSyncStore(
+      const held = getOpsCanvasTenantSyncStore(
         queryClient,
         targetTenantId,
-      ).releaseZoneFrameDuringLifecycle(variables.zoneId);
-      // R4-11 & F11: Re-insert ONLY the deleted zone and its confirmed frame
-      // onto the current live snapshot without reverting unrelated layout PUTs.
-      if (!context?.removedZone) return;
-      const { removedFrame, removedIndex, removedZone } = context;
+      ).endOptimisticZoneLifecycleHide(variables.zoneId, "reverted");
+      // R4-11, F11 & R6-06/R6-07: Re-insert ONLY the deleted zone and its
+      // latest confirmed frame onto the current live snapshot without reverting
+      // intervening layout PUTs or member confirmations.
+      const zoneToRestore = held?.zone ?? context?.removedZone;
+      if (!zoneToRestore) return;
+      const frameToRestore = held?.frame ?? context?.removedFrame;
+      const removedIndex = context?.removedIndex ?? -1;
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
           current
             ? restoreRemovedZoneInSnapshot(
                 current,
-                removedZone,
+                zoneToRestore,
                 removedIndex,
-                removedFrame,
+                frameToRestore,
               )
             : current,
       );
@@ -788,17 +791,19 @@ export function useDeleteOpsCanvasZone(defaultTenantId: string) {
           removedFrame = previousSnapshot.layout.groups.find(
             (g) => g && g.id === variables.zoneId,
           );
-          if (removedFrame) {
-            getOpsCanvasTenantSyncStore(
-              queryClient,
-              targetTenantId,
-            ).holdZoneFrameDuringLifecycle(variables.zoneId, removedFrame);
-          }
         }
-        queryClient.setQueryData<OpsCanvasSnapshotResponse>(
-          key,
-          removeZoneFromSnapshot(previousSnapshot, variables.zoneId),
-        );
+        if (removedZone) {
+          getOpsCanvasTenantSyncStore(
+            queryClient,
+            targetTenantId,
+          ).beginOptimisticZoneLifecycleHide(
+            queryClient,
+            variables.zoneId,
+            removedZone,
+            removedFrame,
+            (current) => removeZoneFromSnapshot(current, variables.zoneId),
+          );
+        }
       }
       return { removedFrame, removedIndex, removedZone, targetTenantId };
     },
@@ -813,7 +818,7 @@ export function useDeleteOpsCanvasZone(defaultTenantId: string) {
       getOpsCanvasTenantSyncStore(
         queryClient,
         targetTenantId,
-      ).releaseZoneFrameDuringLifecycle(variables.zoneId);
+      ).endOptimisticZoneLifecycleHide(variables.zoneId, "confirmed");
     },
   });
 }
@@ -1153,23 +1158,26 @@ export function useArchiveOpsCanvasZone(defaultTenantId: string) {
     onError: (_error, variables, context) => {
       const targetTenantId =
         context?.targetTenantId ?? variables.tenantId ?? defaultTenantId;
-      getOpsCanvasTenantSyncStore(
+      const held = getOpsCanvasTenantSyncStore(
         queryClient,
         targetTenantId,
-      ).releaseZoneFrameDuringLifecycle(variables.zoneId);
-      // R4-11 & F11: Re-insert ONLY the archived zone and its confirmed frame
-      // onto the current live snapshot without reverting unrelated layout PUTs.
-      if (!context?.removedZone) return;
-      const { removedFrame, removedIndex, removedZone } = context;
+      ).endOptimisticZoneLifecycleHide(variables.zoneId, "reverted");
+      // R4-11, F11 & R6-06/R6-07: Re-insert ONLY the archived zone and its
+      // latest confirmed frame onto the current live snapshot without reverting
+      // intervening layout PUTs or member confirmations.
+      const zoneToRestore = held?.zone ?? context?.removedZone;
+      if (!zoneToRestore) return;
+      const frameToRestore = held?.frame ?? context?.removedFrame;
+      const removedIndex = context?.removedIndex ?? -1;
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(targetTenantId),
         (current) =>
           current
             ? restoreRemovedZoneInSnapshot(
                 current,
-                removedZone,
+                zoneToRestore,
                 removedIndex,
-                removedFrame,
+                frameToRestore,
               )
             : current,
       );
@@ -1192,17 +1200,19 @@ export function useArchiveOpsCanvasZone(defaultTenantId: string) {
           removedFrame = previousSnapshot.layout.groups.find(
             (g) => g && g.id === variables.zoneId,
           );
-          if (removedFrame) {
-            getOpsCanvasTenantSyncStore(
-              queryClient,
-              targetTenantId,
-            ).holdZoneFrameDuringLifecycle(variables.zoneId, removedFrame);
-          }
         }
-        queryClient.setQueryData<OpsCanvasSnapshotResponse>(
-          key,
-          removeZoneFromSnapshot(previousSnapshot, variables.zoneId),
-        );
+        if (removedZone) {
+          getOpsCanvasTenantSyncStore(
+            queryClient,
+            targetTenantId,
+          ).beginOptimisticZoneLifecycleHide(
+            queryClient,
+            variables.zoneId,
+            removedZone,
+            removedFrame,
+            (current) => removeZoneFromSnapshot(current, variables.zoneId),
+          );
+        }
       }
       return { removedFrame, removedIndex, removedZone, targetTenantId };
     },
@@ -1217,7 +1227,7 @@ export function useArchiveOpsCanvasZone(defaultTenantId: string) {
       getOpsCanvasTenantSyncStore(
         queryClient,
         targetTenantId,
-      ).releaseZoneFrameDuringLifecycle(variables.zoneId);
+      ).endOptimisticZoneLifecycleHide(variables.zoneId, "confirmed");
     },
   });
 }

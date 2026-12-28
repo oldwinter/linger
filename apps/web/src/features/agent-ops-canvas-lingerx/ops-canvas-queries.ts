@@ -129,10 +129,7 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
             signal,
           }),
         );
-        if (
-          !store.isPutInFlight() &&
-          readStartEpoch === store.getWriteEpoch()
-        ) {
+        if (!store.isQueueBusy() && readStartEpoch === store.getWriteEpoch()) {
           store.clearPendingResync();
         }
         return store.reconcileIncomingSnapshot(raw, readStartEpoch);
@@ -183,9 +180,10 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
         debounceTimerRef.current = undefined;
         if (!visibleRef.current) return;
         const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
-        // R4-14: If a layout PUT is currently in flight, record pending resync
-        // so the SSE stream.resync refresh replays cleanly right after writes settle.
-        if (store.isPutInFlight()) {
+        // R4-14 & R6-03: If a layout PUT or resync refresh is currently in
+        // flight, record pending resync so the SSE refresh replays cleanly
+        // after the active queue step completes.
+        if (store.isQueueBusy()) {
           store.markPendingResync();
           return;
         }

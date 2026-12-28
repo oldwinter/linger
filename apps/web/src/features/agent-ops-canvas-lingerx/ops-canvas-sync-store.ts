@@ -29,7 +29,6 @@ import {
   clampViewportLive,
   computeFitViewport,
   isExactSerializedViewportEcho,
-  isSerializedViewportEquivalent,
 } from "./ops-canvas-viewport";
 import {
   type OpsCanvasZoneMemberRef,
@@ -298,6 +297,18 @@ interface InFlightFieldTracker<T> {
   readonly sent: T;
   echoSeen: boolean;
   remoteOverridden: boolean;
+  remoteClearedToAbsent?: boolean;
+}
+
+interface InFlightGroupCreateTracker {
+  echoSeen: boolean;
+  remoteDeleted: boolean;
+}
+
+interface OptimisticLifecycleHiddenZone {
+  zone: OpsCanvasProjectZone;
+  frame?: OpsCanvasGroupGeometry;
+  count: number;
 }
 
 interface GroupMemberOpDelta {
@@ -357,6 +368,9 @@ interface MemberTransitionState {
   requiredDestinationZoneIds: Set<string>;
   running: boolean;
   suspendedWaitingForSnapshot: boolean;
+  abortedDueToMissingDestination: boolean;
+  supersededByRemoteOverride: boolean;
+  accumulatedTotals: { mounted: number; revoked: number };
   latestOwnerGen: number;
   stagedPlacement: PendingPlacementTarget | null;
   lastEnteredPlacementsByZone: Map<string, PendingPlacementTarget>;
@@ -506,21 +520,29 @@ export class OpsCanvasTenantSyncStore {
   private viewportDelta: FieldDelta<OpsCanvasViewport> | null = null;
   private lensDelta: FieldDelta<OpsCanvasLens> | null = null;
 
-  // F11: Confirmed zone frames preserved across in-flight optimistic delete/archive
-  private preservedZoneFrames = new Map<string, OpsCanvasGroupGeometry>();
+  // F11 & R6-06/R6-07: Optimistically hidden zones (in-flight local delete/archive)
+  // tracked separately from authoritative server deletions, with held frames kept
+  // in sync across intervening geometry PUTs.
+  private optimisticLifecycleHiddenZones = new Map<
+    string,
+    OptimisticLifecycleHiddenZone
+  >();
 
   // Per-node monotonic generation counter (pruned on snapshot reconcile when idle)
   private nodeGen = new Map<string, number>();
 
   // Serialized layout PUT queue (max 1 in-flight + 1 coalesced pending per tenant)
   private putInFlight = false;
+  private resyncInFlight = false;
+  private resyncBlockedByFailure = false;
+  private pendingPutResumeOnFreshSnapshot = false;
   private inFlightOpId = 0;
   private pendingPut = false;
   private pendingResyncAfterWrite = false;
   private lastPutContext: PendingLayoutPutContext | null = null;
   private lastConfirmedSnapshot: OpsCanvasSnapshotResponse | null = null;
 
-  // F01 & F02: Per-field in-flight trackers for the active layout PUT
+  // F01, F02 & R6-02: Per-field in-flight trackers for the active layout PUT
   private inFlightNodeTrackers = new Map<
     string,
     InFlightFieldTracker<{ x: number; y: number }>
@@ -536,6 +558,10 @@ export class OpsCanvasTenantSyncStore {
   private inFlightGroupLabelTrackers = new Map<
     string,
     InFlightFieldTracker<string>
+  >();
+  private inFlightGroupCreateTrackers = new Map<
+    string,
+    InFlightGroupCreateTracker
   >();
   private inFlightGroupMemberTrackers = new Map<
     string,
@@ -582,6 +608,7 @@ export class OpsCanvasTenantSyncStore {
         if (!data || typeof data !== "object") return;
         this.reconcileWithRemoteSnapshot(data);
         this.resumeSuspendedMemberTransitions();
+        this.resumePendingPutAfterFreshSnapshot();
       });
   }
 
@@ -646,6 +673,10 @@ export class OpsCanvasTenantSyncStore {
     return this.putInFlight;
   }
 
+  isQueueBusy(): boolean {
+    return this.putInFlight || this.resyncInFlight;
+  }
+
   hasPendingPut(): boolean {
     return this.pendingPut;
   }
@@ -672,17 +703,78 @@ export class OpsCanvasTenantSyncStore {
     this.pendingResyncAfterWrite = false;
   }
 
-  holdZoneFrameDuringLifecycle(
+  /**
+   * F11 & R6-06/R6-07: Registers a local optimistic delete/archive hide and
+   * updates the query cache internally so the cache observer NEVER mistakes our
+   * own optimistic hide for an authoritative server deletion.
+   */
+  beginOptimisticZoneLifecycleHide(
+    queryClient: QueryClient,
     zoneId: string,
-    frame: OpsCanvasGroupGeometry,
+    removedZone: OpsCanvasProjectZone,
+    removedFrame: OpsCanvasGroupGeometry | undefined,
+    applyHide: (
+      current: OpsCanvasSnapshotResponse,
+    ) => OpsCanvasSnapshotResponse,
   ): void {
     this.cancelPendingEviction();
-    this.preservedZoneFrames.set(zoneId, frame);
+    const existing = this.optimisticLifecycleHiddenZones.get(zoneId);
+    if (existing) {
+      existing.count += 1;
+      existing.zone = removedZone;
+      if (removedFrame) {
+        existing.frame = removedFrame;
+      }
+    } else {
+      this.optimisticLifecycleHiddenZones.set(zoneId, {
+        count: 1,
+        frame: removedFrame,
+        zone: removedZone,
+      });
+    }
+    this.setCacheInternally(queryClient, (current) =>
+      current ? applyHide(current) : current,
+    );
   }
 
-  releaseZoneFrameDuringLifecycle(zoneId: string): void {
-    this.preservedZoneFrames.delete(zoneId);
+  /**
+   * F11 & R6-06/R6-07: Ends an optimistic zone lifecycle hide.
+   * - `"confirmed"`: marks active membership steps for this zone as deleted.
+   * - `"reverted"`: returns the latest held `{ zone, frame }` (reflecting any
+   *   intervening confirmed geometry PUTs or member confirmations).
+   */
+  endOptimisticZoneLifecycleHide(
+    zoneId: string,
+    outcome: "confirmed" | "reverted",
+  ):
+    | { zone: OpsCanvasProjectZone; frame?: OpsCanvasGroupGeometry }
+    | undefined {
+    const existing = this.optimisticLifecycleHiddenZones.get(zoneId);
+    if (!existing) {
+      if (outcome === "confirmed") {
+        for (const step of this.activeZoneSteps.values()) {
+          if (step.zoneId === zoneId) {
+            step.zoneDeleted = true;
+          }
+        }
+      }
+      this.scheduleIdleEvictionIfIdle();
+      return undefined;
+    }
+    const snapshot = { frame: existing.frame, zone: existing.zone };
+    existing.count -= 1;
+    if (existing.count <= 0) {
+      this.optimisticLifecycleHiddenZones.delete(zoneId);
+    }
+    if (outcome === "confirmed") {
+      for (const step of this.activeZoneSteps.values()) {
+        if (step.zoneId === zoneId) {
+          step.zoneDeleted = true;
+        }
+      }
+    }
     this.scheduleIdleEvictionIfIdle();
+    return snapshot;
   }
 
   private hasUnconfirmedLayoutDeltas(): boolean {
@@ -718,11 +810,12 @@ export class OpsCanvasTenantSyncStore {
       this.listeners.size === 0 &&
       this.activeReadCount === 0 &&
       !this.putInFlight &&
+      !this.resyncInFlight &&
       !this.pendingPut &&
       !this.pendingResyncAfterWrite &&
       !this.hasUnconfirmedLayoutDeltas() &&
       !this.hasAnyActiveMembershipTransition() &&
-      this.preservedZoneFrames.size === 0
+      this.optimisticLifecycleHiddenZones.size === 0
     );
   }
 
@@ -935,12 +1028,16 @@ export class OpsCanvasTenantSyncStore {
       ? normalizeLens(normalized.layout.viewMode)
       : null;
 
-    // F03: Observe external zone state for any active membership step so a late
-    // POST ACK never resurrects a member that rev 2 confirmed and rev 3 removed.
+    // F03 & R6-07: Observe authoritative external zone state for any active
+    // membership step so a late POST ACK never resurrects a remotely removed
+    // member, while never mistaking an in-flight local optimistic archive/delete
+    // for an authoritative server deletion.
     for (const step of this.activeZoneSteps.values()) {
       const liveZone = liveZoneById.get(step.zoneId);
       if (!liveZone) {
-        step.zoneDeleted = true;
+        if (!this.optimisticLifecycleHiddenZones.has(step.zoneId)) {
+          step.zoneDeleted = true;
+        }
         continue;
       }
       const actualPresent = isMemberInZone(liveZone, step.member);
@@ -952,10 +1049,32 @@ export class OpsCanvasTenantSyncStore {
       }
     }
 
+    // R6-06: Advance held optimistic lifecycle frames if an authoritative remote
+    // snapshot carries an updated frame for that zone.
+    if (this.optimisticLifecycleHiddenZones.size > 0) {
+      for (const [
+        zoneId,
+        held,
+      ] of this.optimisticLifecycleHiddenZones.entries()) {
+        const remoteGroup = remoteGroupById.get(zoneId);
+        const prevConfirmed = this.confirmedServerGroups.get(zoneId);
+        if (
+          remoteGroup &&
+          (!prevConfirmed ||
+            !samePos(remoteGroup, prevConfirmed) ||
+            !sameSize(remoteGroup, prevConfirmed) ||
+            remoteGroup.label !== prevConfirmed.label)
+        ) {
+          held.frame = remoteGroup;
+        }
+      }
+    }
+
     // F05 & F07: Keep lastConfirmedSnapshot updated whenever ANY write, delta,
     // or membership transition is active so gcTime: 0 eviction never loses it.
     if (
       this.putInFlight ||
+      this.resyncInFlight ||
       this.pendingPut ||
       this.hasUnconfirmedLayoutDeltas() ||
       this.hasAnyActiveMembershipTransition()
@@ -967,6 +1086,14 @@ export class OpsCanvasTenantSyncStore {
               layout: { ...normalized.layout, viewport: remoteVp },
             }
           : normalized;
+    }
+
+    const shouldResumeAfterResyncFailure =
+      this.resyncBlockedByFailure && !this.resyncInFlight;
+    if (shouldResumeAfterResyncFailure) {
+      this.resyncBlockedByFailure = false;
+      this.pendingResyncAfterWrite = false;
+      this.pendingPutResumeOnFreshSnapshot = true;
     }
 
     if (this.hasHydratedConfirmed) {
@@ -1010,6 +1137,21 @@ export class OpsCanvasTenantSyncStore {
     this.hasHydratedConfirmed = true;
   }
 
+  private resumePendingPutAfterFreshSnapshot(): void {
+    if (!this.pendingPutResumeOnFreshSnapshot) return;
+    this.pendingPutResumeOnFreshSnapshot = false;
+    if (
+      this.pendingPut &&
+      this.lastPutContext &&
+      !this.putInFlight &&
+      !this.resyncInFlight &&
+      !this.resyncBlockedByFailure
+    ) {
+      this.pendingPut = false;
+      void this.drainLayoutPutQueue();
+    }
+  }
+
   private reconcileNodeDeltas(
     liveNodeIds: ReadonlySet<string>,
     remoteNodes: Record<string, OpsCanvasNodeGeometry>,
@@ -1018,7 +1160,24 @@ export class OpsCanvasTenantSyncStore {
     if (this.putInFlight) {
       for (const [nodeId, tracker] of this.inFlightNodeTrackers.entries()) {
         const remote = remoteNodes[nodeId];
-        if (!remote) continue;
+        if (!remote) {
+          // R6-01: Track transitions back to ABSENT (e.g. rev=2 echoed 900,
+          // rev=3 cleared saved geometry while keeping the live node).
+          if (
+            liveNodeIds.has(nodeId) &&
+            (tracker.echoSeen || tracker.base.kind === "present")
+          ) {
+            tracker.remoteOverridden = true;
+            tracker.remoteClearedToAbsent = true;
+            const delta = this.nodePos.get(nodeId);
+            if (delta && delta.opId <= this.inFlightOpId) {
+              this.nodePos.delete(nodeId);
+            } else if (delta && delta.opId > this.inFlightOpId) {
+              delta.base = { kind: "absent" };
+            }
+          }
+          continue;
+        }
         const status = advanceFieldTracker(
           tracker,
           { x: remote.x, y: remote.y },
@@ -1043,7 +1202,15 @@ export class OpsCanvasTenantSyncStore {
         continue;
       }
       const remote = remoteNodes[nodeId];
-      if (!remote) continue;
+      if (!remote) {
+        if (
+          delta.base.kind === "present" &&
+          (!this.putInFlight || delta.opId <= this.inFlightOpId)
+        ) {
+          this.nodePos.delete(nodeId);
+        }
+        continue;
+      }
       if (samePos(remote, delta.value)) continue;
       const prevConfirmed = this.confirmedServerNodes.get(nodeId);
       const serverChanged =
@@ -1065,6 +1232,39 @@ export class OpsCanvasTenantSyncStore {
     liveZoneById: ReadonlyMap<string, OpsCanvasProjectZone>,
     remoteGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>,
   ): void {
+    // 0. R6-02: Track creation echo followed by remote deletion independently
+    // of local deletion tombstones so late creation ACKs never resurrect a
+    // remotely deleted ordinary group.
+    if (this.putInFlight) {
+      for (const [
+        groupId,
+        tracker,
+      ] of this.inFlightGroupCreateTrackers.entries()) {
+        if (remoteGroupById.has(groupId)) {
+          tracker.echoSeen = true;
+        } else if (tracker.echoSeen) {
+          tracker.remoteDeleted = true;
+          const created = this.groupCreated.get(groupId);
+          if (created && created.opId <= this.inFlightOpId) {
+            this.groupCreated.delete(groupId);
+          }
+          const pos = this.groupPos.get(groupId);
+          if (pos && pos.opId <= this.inFlightOpId) {
+            this.groupPos.delete(groupId);
+          }
+          const size = this.groupSize.get(groupId);
+          if (size && size.opId <= this.inFlightOpId) {
+            this.groupSize.delete(groupId);
+          }
+          const label = this.groupLabel.get(groupId);
+          if (label && label.opId <= this.inFlightOpId) {
+            this.groupLabel.delete(groupId);
+          }
+          this.groupMembers.delete(groupId);
+        }
+      }
+    }
+
     // 1. Group position
     if (this.putInFlight) {
       for (const [
@@ -1072,7 +1272,19 @@ export class OpsCanvasTenantSyncStore {
         tracker,
       ] of this.inFlightGroupPosTrackers.entries()) {
         const remote = remoteGroupById.get(groupId);
-        if (!remote) continue;
+        if (!remote) {
+          if (tracker.echoSeen || tracker.base.kind === "present") {
+            tracker.remoteOverridden = true;
+            tracker.remoteClearedToAbsent = true;
+            const delta = this.groupPos.get(groupId);
+            if (delta && delta.opId <= this.inFlightOpId) {
+              this.groupPos.delete(groupId);
+            } else if (delta && delta.opId > this.inFlightOpId) {
+              delta.base = { kind: "absent" };
+            }
+          }
+          continue;
+        }
         const status = advanceFieldTracker(
           tracker,
           { x: remote.x, y: remote.y },
@@ -1090,7 +1302,11 @@ export class OpsCanvasTenantSyncStore {
     for (const [groupId, delta] of this.groupPos.entries()) {
       const remote = remoteGroupById.get(groupId);
       if (!remote) {
-        if (!this.groupCreated.has(groupId) && !liveZoneById.has(groupId)) {
+        if (
+          !this.groupCreated.has(groupId) &&
+          !liveZoneById.has(groupId) &&
+          !this.optimisticLifecycleHiddenZones.has(groupId)
+        ) {
           this.groupPos.delete(groupId);
         }
         continue;
@@ -1120,7 +1336,19 @@ export class OpsCanvasTenantSyncStore {
         tracker,
       ] of this.inFlightGroupSizeTrackers.entries()) {
         const remote = remoteGroupById.get(groupId);
-        if (!remote) continue;
+        if (!remote) {
+          if (tracker.echoSeen || tracker.base.kind === "present") {
+            tracker.remoteOverridden = true;
+            tracker.remoteClearedToAbsent = true;
+            const delta = this.groupSize.get(groupId);
+            if (delta && delta.opId <= this.inFlightOpId) {
+              this.groupSize.delete(groupId);
+            } else if (delta && delta.opId > this.inFlightOpId) {
+              delta.base = { kind: "absent" };
+            }
+          }
+          continue;
+        }
         const status = advanceFieldTracker(
           tracker,
           { height: remote.height, width: remote.width },
@@ -1141,7 +1369,11 @@ export class OpsCanvasTenantSyncStore {
     for (const [groupId, delta] of this.groupSize.entries()) {
       const remote = remoteGroupById.get(groupId);
       if (!remote) {
-        if (!this.groupCreated.has(groupId) && !liveZoneById.has(groupId)) {
+        if (
+          !this.groupCreated.has(groupId) &&
+          !liveZoneById.has(groupId) &&
+          !this.optimisticLifecycleHiddenZones.has(groupId)
+        ) {
           this.groupSize.delete(groupId);
         }
         continue;
@@ -1171,7 +1403,19 @@ export class OpsCanvasTenantSyncStore {
         tracker,
       ] of this.inFlightGroupLabelTrackers.entries()) {
         const remote = remoteGroupById.get(groupId);
-        if (!remote) continue;
+        if (!remote) {
+          if (tracker.echoSeen || tracker.base.kind === "present") {
+            tracker.remoteOverridden = true;
+            tracker.remoteClearedToAbsent = true;
+            const delta = this.groupLabel.get(groupId);
+            if (delta && delta.opId <= this.inFlightOpId) {
+              this.groupLabel.delete(groupId);
+            } else if (delta && delta.opId > this.inFlightOpId) {
+              delta.base = { kind: "absent" };
+            }
+          }
+          continue;
+        }
         const status = advanceFieldTracker(
           tracker,
           remote.label,
@@ -1189,7 +1433,11 @@ export class OpsCanvasTenantSyncStore {
     for (const [groupId, delta] of this.groupLabel.entries()) {
       const remote = remoteGroupById.get(groupId);
       if (!remote) {
-        if (!this.groupCreated.has(groupId) && !liveZoneById.has(groupId)) {
+        if (
+          !this.groupCreated.has(groupId) &&
+          !liveZoneById.has(groupId) &&
+          !this.optimisticLifecycleHiddenZones.has(groupId)
+        ) {
           this.groupLabel.delete(groupId);
         }
         continue;
@@ -1263,11 +1511,26 @@ export class OpsCanvasTenantSyncStore {
   ): void {
     if (remoteVp) {
       if (this.putInFlight && this.inFlightViewportTracker) {
-        const status = advanceFieldTracker(
-          this.inFlightViewportTracker,
-          remoteVp,
-          isSerializedViewportEquivalent,
-        );
+        // R6-08: Use exact serialized-echo matching ONLY (never round both
+        // sides) so a genuine remote precision edit (e.g. 0.253955 after echo
+        // 0.254 from local 0.254032) is recognized as a remote override before ACK.
+        const tracker = this.inFlightViewportTracker;
+        const isEcho =
+          sameViewport(remoteVp, tracker.sent) ||
+          isExactSerializedViewportEcho(tracker.sent, remoteVp);
+        let status: "echo" | "overridden" | "unchanged" = "unchanged";
+        if (isEcho) {
+          tracker.echoSeen = true;
+          status = "echo";
+        } else {
+          const differsFromBase =
+            tracker.base.kind === "absent" ||
+            !sameViewport(remoteVp, tracker.base.value);
+          if (tracker.echoSeen || differsFromBase) {
+            tracker.remoteOverridden = true;
+            status = "overridden";
+          }
+        }
         if (
           status === "echo" &&
           this.viewportDelta &&
@@ -1662,14 +1925,23 @@ export class OpsCanvasTenantSyncStore {
       );
     }
 
-    // F11: While an optimistic zone delete/archive is in flight, preserve its
-    // saved frame in layout PUT payloads so unrelated layout saves never strip it
-    // before the server confirms deletion.
-    if (!options.includeSpeculative && this.preservedZoneFrames.size > 0) {
-      for (const [zoneId, savedFrame] of this.preservedZoneFrames.entries()) {
-        if (seenGroupIds.has(zoneId)) continue;
+    // F11 & R6-06: While an optimistic zone delete/archive is in flight,
+    // preserve its latest confirmed frame (plus any still-unconfirmed local
+    // frame deltas) in layout PUT payloads so unrelated saves never strip or
+    // downgrade it before the server confirms deletion.
+    if (
+      !options.includeSpeculative &&
+      this.optimisticLifecycleHiddenZones.size > 0
+    ) {
+      for (const [
+        zoneId,
+        held,
+      ] of this.optimisticLifecycleHiddenZones.entries()) {
+        if (seenGroupIds.has(zoneId) || !held.frame) continue;
         seenGroupIds.add(zoneId);
-        reconciledGroups.push(savedFrame);
+        reconciledGroups.push(
+          this.applyGroupDeltas(held.frame, liveNodeIds, targetZones),
+        );
       }
     }
 
@@ -1772,13 +2044,14 @@ export class OpsCanvasTenantSyncStore {
   scheduleLayoutPut(context: PendingLayoutPutContext): void {
     this.cancelPendingEviction();
     this.lastPutContext = context;
+    this.resyncBlockedByFailure = false;
     const cached = context.queryClient.getQueryData<OpsCanvasSnapshotResponse>(
       opsCanvasSnapshotQueryKey(this.tenantId),
     );
     if (cached) {
       this.lastConfirmedSnapshot = normalizeOpsCanvasSnapshot(cached);
     }
-    if (this.putInFlight) {
+    if (this.putInFlight || this.resyncInFlight) {
       this.pendingPut = true;
       return;
     }
@@ -1786,7 +2059,14 @@ export class OpsCanvasTenantSyncStore {
   }
 
   resumePendingPutIfNeeded(context: PendingLayoutPutContext): void {
-    if (!this.pendingPut || this.putInFlight) return;
+    if (
+      !this.pendingPut ||
+      this.putInFlight ||
+      this.resyncInFlight ||
+      this.resyncBlockedByFailure
+    ) {
+      return;
+    }
     this.scheduleLayoutPut(context);
   }
 
@@ -1795,6 +2075,7 @@ export class OpsCanvasTenantSyncStore {
     this.inFlightGroupPosTrackers.clear();
     this.inFlightGroupSizeTrackers.clear();
     this.inFlightGroupLabelTrackers.clear();
+    this.inFlightGroupCreateTrackers.clear();
     this.inFlightGroupMemberTrackers.clear();
     this.inFlightViewportTracker = null;
     this.inFlightLensTracker = null;
@@ -1802,7 +2083,7 @@ export class OpsCanvasTenantSyncStore {
 
   private async performEpochGuardedResync(
     ctx: PendingLayoutPutContext,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
     const readEpoch = this.beginSnapshotRead();
     try {
@@ -1817,17 +2098,39 @@ export class OpsCanvasTenantSyncStore {
         this.setCacheInternally(ctx.queryClient, () => reconciled);
       }
       this.notify();
+      return true;
     } catch {
-      // Non-fatal: fall back to lastConfirmedSnapshot / cache
+      // R6-03: Refresh failed — preserve pending edits without sending a stale
+      // PUT over unknown remote state.
+      return false;
     } finally {
       this.endSnapshotRead();
     }
   }
 
   private async drainLayoutPutQueue(): Promise<void> {
-    if (this.putInFlight || !this.lastPutContext) return;
+    if (this.putInFlight || this.resyncInFlight || !this.lastPutContext) return;
     const ctx = this.lastPutContext;
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
+
+    // R6-03: Exclusively hold the write queue across any pending stream.resync
+    // refresh BEFORE projecting PUT #2 so mounted view sync effects cannot
+    // bypass the refresh and failed refreshes never overwrite remote state.
+    if (this.pendingResyncAfterWrite) {
+      this.resyncInFlight = true;
+      this.pendingResyncAfterWrite = false;
+      this.resyncBlockedByFailure = false;
+      const resyncOk = await this.performEpochGuardedResync(ctx);
+      this.resyncInFlight = false;
+      if (!resyncOk) {
+        this.pendingPut = true;
+        this.pendingResyncAfterWrite = true;
+        this.resyncBlockedByFailure = true;
+        this.scheduleIdleEvictionIfIdle();
+        return;
+      }
+      if (this.putInFlight || !this.lastPutContext) return;
+    }
 
     const liveCacheRaw =
       ctx.queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
@@ -1961,7 +2264,13 @@ export class OpsCanvasTenantSyncStore {
 
     const sentCreatedGroupIds = new Set<string>();
     for (const [groupId, created] of this.groupCreated.entries()) {
-      if (created.opId <= flushedOpId) sentCreatedGroupIds.add(groupId);
+      if (created.opId <= flushedOpId) {
+        sentCreatedGroupIds.add(groupId);
+        this.inFlightGroupCreateTrackers.set(groupId, {
+          echoSeen: false,
+          remoteDeleted: false,
+        });
+      }
     }
     const sentDeletedGroupIds = new Set<string>();
     for (const [groupId, tomb] of this.groupDeleted.entries()) {
@@ -2034,6 +2343,17 @@ export class OpsCanvasTenantSyncStore {
       // R4-02: Unconditionally advance writeEpoch on EVERY successful PUT
       this.advanceWriteEpoch(reconciledLayout);
 
+      // R6-06: Advance held optimistic lifecycle frames whenever an intervening
+      // geometry PUT confirms a newer frame for that zone!
+      if (this.optimisticLifecycleHiddenZones.size > 0) {
+        for (const group of reconciledLayout.groups ?? []) {
+          const held = this.optimisticLifecycleHiddenZones.get(group.id);
+          if (held) {
+            held.frame = group;
+          }
+        }
+      }
+
       if (liveCacheRaw) {
         this.setCacheInternally(ctx.queryClient, (current) => {
           if (!current) return current;
@@ -2079,22 +2399,13 @@ export class OpsCanvasTenantSyncStore {
       this.inFlightOpId = 0;
       this.clearInFlightTrackers();
 
-      // F06: If SSE stream.resync arrived while PUT #1 was in flight AND PUT #2
-      // is queued, reconcile the resync GET BEFORE projecting PUT #2!
+      // F06 & R6-03: Synchronously invoke drainLayoutPutQueue (which sets
+      // resyncInFlight = true before its first await whenever
+      // pendingResyncAfterWrite is armed) so the queue stays exclusively owned
+      // across refresh completion with zero window for mounted view bypass!
       if (this.pendingPut && this.lastPutContext) {
-        const nextCtx = this.lastPutContext;
-        if (this.pendingResyncAfterWrite) {
-          this.pendingResyncAfterWrite = false;
-          void this.performEpochGuardedResync(nextCtx).then(() => {
-            if (this.pendingPut && !this.putInFlight && this.lastPutContext) {
-              this.pendingPut = false;
-              void this.drainLayoutPutQueue();
-            }
-          });
-        } else {
-          this.pendingPut = false;
-          void this.drainLayoutPutQueue();
-        }
+        this.pendingPut = false;
+        void this.drainLayoutPutQueue();
       } else {
         const shouldResync = this.pendingResyncAfterWrite;
         const savedQueryClient = this.lastPutContext?.queryClient;
@@ -2188,8 +2499,20 @@ export class OpsCanvasTenantSyncStore {
           x: serverN.x,
           y: serverN.y,
         };
+      } else if (tracker?.remoteClearedToAbsent) {
+        // R6-01: Server echoed our write and subsequently cleared saved
+        // geometry to ABSENT while keeping the live node — preserve ABSENT!
+        continue;
+      } else if (cachedN) {
+        nextNodes[id] = cachedN;
+      } else if (
+        cachedLayout !== null &&
+        (Boolean(baseLayout?.nodes?.[id]) || Boolean(tracker?.remoteOverridden))
+      ) {
+        // Remote snapshot cleared previously saved geometry to ABSENT.
+        continue;
       } else {
-        nextNodes[id] = cachedN ?? serverN;
+        nextNodes[id] = serverN;
       }
     }
 
@@ -2225,6 +2548,12 @@ export class OpsCanvasTenantSyncStore {
         continue;
       }
       if (!cachedG) {
+        const createTracker = this.inFlightGroupCreateTrackers.get(id);
+        if (createTracker?.remoteDeleted) {
+          // R6-02: Server echoed our group creation and then remotely deleted
+          // it before HTTP ACK — retire cleanly without resurrecting it!
+          continue;
+        }
         if (baseG && !sentCreatedGroupIds.has(id) && cachedLayout !== null) {
           continue;
         }
@@ -2295,17 +2624,9 @@ export class OpsCanvasTenantSyncStore {
     for (const g of reconciledLayout.groups ?? []) {
       confirmedGroupsById.set(g.id, g);
     }
-    const serverNodes = serverLayout.nodes ?? {};
-    const serverGroupsById = new Map<string, OpsCanvasGroupGeometry>();
-    for (const g of serverLayout.groups ?? []) {
-      serverGroupsById.set(g.id, g);
-    }
 
     const confirmedVp = reconciledLayout.viewport
       ? clampViewportLive(reconciledLayout.viewport)
-      : null;
-    const serverVp = serverLayout.viewport
-      ? clampViewportLive(serverLayout.viewport)
       : null;
     const confirmedLens = reconciledLayout.viewMode
       ? normalizeLens(reconciledLayout.viewMode)
@@ -2323,13 +2644,13 @@ export class OpsCanvasTenantSyncStore {
       if (delta.opId <= flushedOpId) {
         this.nodePos.delete(id);
       } else {
-        const confirmed = confirmedNodes[id] ?? serverNodes[id];
-        if (confirmed) {
-          delta.base = {
-            kind: "present",
-            value: { x: confirmed.x, y: confirmed.y },
-          };
-        }
+        const confirmed = confirmedNodes[id];
+        delta.base = confirmed
+          ? {
+              kind: "present",
+              value: { x: confirmed.x, y: confirmed.y },
+            }
+          : { kind: "absent" };
       }
     }
 
@@ -2337,14 +2658,13 @@ export class OpsCanvasTenantSyncStore {
       if (delta.opId <= flushedOpId) {
         this.groupPos.delete(id);
       } else {
-        const confirmed =
-          confirmedGroupsById.get(id) ?? serverGroupsById.get(id);
-        if (confirmed) {
-          delta.base = {
-            kind: "present",
-            value: { x: confirmed.x, y: confirmed.y },
-          };
-        }
+        const confirmed = confirmedGroupsById.get(id);
+        delta.base = confirmed
+          ? {
+              kind: "present",
+              value: { x: confirmed.x, y: confirmed.y },
+            }
+          : { kind: "absent" };
       }
     }
 
@@ -2352,14 +2672,13 @@ export class OpsCanvasTenantSyncStore {
       if (delta.opId <= flushedOpId) {
         this.groupSize.delete(id);
       } else {
-        const confirmed =
-          confirmedGroupsById.get(id) ?? serverGroupsById.get(id);
-        if (confirmed) {
-          delta.base = {
-            kind: "present",
-            value: { height: confirmed.height, width: confirmed.width },
-          };
-        }
+        const confirmed = confirmedGroupsById.get(id);
+        delta.base = confirmed
+          ? {
+              kind: "present",
+              value: { height: confirmed.height, width: confirmed.width },
+            }
+          : { kind: "absent" };
       }
     }
 
@@ -2367,11 +2686,10 @@ export class OpsCanvasTenantSyncStore {
       if (delta.opId <= flushedOpId) {
         this.groupLabel.delete(id);
       } else {
-        const confirmed =
-          confirmedGroupsById.get(id) ?? serverGroupsById.get(id);
-        if (confirmed) {
-          delta.base = { kind: "present", value: confirmed.label };
-        }
+        const confirmed = confirmedGroupsById.get(id);
+        delta.base = confirmed
+          ? { kind: "present", value: confirmed.label }
+          : { kind: "absent" };
       }
     }
 
@@ -2407,11 +2725,7 @@ export class OpsCanvasTenantSyncStore {
     if (this.viewportDelta) {
       if (this.viewportDelta.opId <= flushedOpId) {
         this.viewportDelta = null;
-      } else if (
-        confirmedVp &&
-        serverVp &&
-        isSerializedViewportEquivalent(confirmedVp, serverVp)
-      ) {
+      } else if (confirmedVp) {
         this.viewportDelta.base = { kind: "present", value: confirmedVp };
       }
     }
@@ -2446,6 +2760,8 @@ export class OpsCanvasTenantSyncStore {
     let state = this.memberTransitions.get(memberKey);
     if (!state) {
       state = {
+        abortedDueToMissingDestination: false,
+        accumulatedTotals: { mounted: 0, revoked: 0 },
         confirmedAddedZoneIds: new Set(),
         desiredByZone: new Map(),
         lastEnteredPlacementsByZone: new Map(),
@@ -2458,6 +2774,7 @@ export class OpsCanvasTenantSyncStore {
         requiredDestinationZoneIds: new Set(),
         running: false,
         stagedPlacement: null,
+        supersededByRemoteOverride: false,
         suspendedWaitingForSnapshot: false,
         waiters: [],
       };
@@ -2528,6 +2845,8 @@ export class OpsCanvasTenantSyncStore {
     let state = this.memberTransitions.get(memberKey);
     if (!state) {
       state = {
+        abortedDueToMissingDestination: false,
+        accumulatedTotals: { mounted: 0, revoked: 0 },
         confirmedAddedZoneIds: new Set(),
         desiredByZone: new Map(),
         lastEnteredPlacementsByZone: new Map(),
@@ -2541,6 +2860,7 @@ export class OpsCanvasTenantSyncStore {
         requiredDestinationZoneIds: new Set(),
         running: false,
         stagedPlacement: null,
+        supersededByRemoteOverride: false,
         suspendedWaitingForSnapshot: false,
         waiters: [],
       };
@@ -2653,19 +2973,16 @@ export class OpsCanvasTenantSyncStore {
     this.notify();
 
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
-    const totals = { mounted: 0, revoked: 0 };
-    let abortedDueToMissingDestination = false;
-    let supersededByRemoteOverride = false;
 
     const executeNextStep = async (): Promise<"done" | "suspended"> => {
       const client = state.latestClient;
       const queryClient = state.latestQueryClient;
+      // R6-04: Require a fresh live query-cache snapshot before issuing any
+      // next membership step or placement PUT. If `gcTime: 0` evicted the cache
+      // while unmounted, suspend cleanly until remount/rehydration delivers a
+      // live snapshot!
       const liveSnapshot =
-        queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey) ??
-        this.lastConfirmedSnapshot;
-
-      // F07: If snapshot cache was evicted and no fallback exists, suspend
-      // convergence instead of falsely treating missing cache as converged!
+        queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
       if (!liveSnapshot) {
         return "suspended";
       }
@@ -2673,12 +2990,22 @@ export class OpsCanvasTenantSyncStore {
       const liveZones = safeActiveZones(liveSnapshot.zones);
       const liveZoneById = new Map<string, OpsCanvasProjectZone>();
       for (const z of liveZones) liveZoneById.set(z.zoneId, z);
+      // R6-07: Zones hidden solely by an in-flight local optimistic archive or
+      // delete are still server-alive until the server confirms deletion.
+      for (const [
+        heldZoneId,
+        held,
+      ] of this.optimisticLifecycleHiddenZones.entries()) {
+        if (!liveZoneById.has(heldZoneId)) {
+          liveZoneById.set(heldZoneId, held.zone);
+        }
+      }
 
       // F07: If a cross-zone move's destination zone was deleted by SSE while
       // transitioning, abort BEFORE revoking the source zone!
       for (const reqDestId of state.requiredDestinationZoneIds) {
         if (!liveZoneById.has(reqDestId)) {
-          abortedDueToMissingDestination = true;
+          state.abortedDueToMissingDestination = true;
           return "done";
         }
       }
@@ -2696,12 +3023,27 @@ export class OpsCanvasTenantSyncStore {
         }
         const actualMember = isMemberInZone(liveZone, state.member);
         if (desired === "present" && !actualMember) {
+          if (state.confirmedAddedZoneIds.has(zoneId)) {
+            state.supersededByRemoteOverride = true;
+            state.desiredByZone.delete(zoneId);
+            continue;
+          }
           nextAction = { mode: "add", zoneId };
           break;
         }
       }
 
       if (!nextAction) {
+        // R6-05: Before revoking ANY source zone in a cross-zone transfer,
+        // verify that the member is ACTUALLY confirmed in every required
+        // destination zone in the live snapshot (not remotely removed!).
+        for (const reqDestId of state.requiredDestinationZoneIds) {
+          const destZone = liveZoneById.get(reqDestId);
+          if (!destZone || !isMemberInZone(destZone, state.member)) {
+            state.abortedDueToMissingDestination = true;
+            return "done";
+          }
+        }
         for (const [zoneId, desired] of state.desiredByZone.entries()) {
           const liveZone = liveZoneById.get(zoneId);
           if (!liveZone) {
@@ -2743,17 +3085,38 @@ export class OpsCanvasTenantSyncStore {
               },
             ),
           );
-          totals.mounted += res?.mountedRefCount ?? 0;
-          totals.revoked += res?.revokedRefCount ?? 0;
+          state.accumulatedTotals.mounted += res?.mountedRefCount ?? 0;
+          state.accumulatedTotals.revoked += res?.revokedRefCount ?? 0;
 
           // F03: If external SSE already echoed this addition and subsequently
           // removed the member (or deleted the zone) before HTTP resolved, do NOT
           // resurrect the member!
           if (stepObserver.remoteOverridden || stepObserver.zoneDeleted) {
-            supersededByRemoteOverride = true;
+            state.supersededByRemoteOverride = true;
             state.desiredByZone.delete(zoneId);
           } else {
             state.confirmedAddedZoneIds.add(zoneId);
+            const heldHidden = this.optimisticLifecycleHiddenZones.get(zoneId);
+            if (heldHidden) {
+              const patchedHeld = patchZoneMemberConfirmedInSnapshot(
+                {
+                  conflicts: [],
+                  edges: [],
+                  layout: { groups: [], nodes: {}, viewMode: "topology" },
+                  nodes: [],
+                  queueRules: [],
+                  zones: [heldHidden.zone],
+                } as unknown as OpsCanvasSnapshotResponse,
+                zoneId,
+                state.member,
+                "add",
+                res?.zone,
+              );
+              const updatedHeldZone = safeActiveZones(patchedHeld.zones)[0];
+              if (updatedHeldZone) {
+                heldHidden.zone = updatedHeldZone;
+              }
+            }
             if (queryClient.getQueryData(queryKey) !== undefined) {
               this.setCacheInternally(queryClient, (curr) =>
                 curr
@@ -2793,14 +3156,35 @@ export class OpsCanvasTenantSyncStore {
               },
             ),
           );
-          totals.mounted += res?.mountedRefCount ?? 0;
-          totals.revoked += res?.revokedRefCount ?? 0;
+          state.accumulatedTotals.mounted += res?.mountedRefCount ?? 0;
+          state.accumulatedTotals.revoked += res?.revokedRefCount ?? 0;
 
           if (stepObserver.remoteOverridden || stepObserver.zoneDeleted) {
-            supersededByRemoteOverride = true;
+            state.supersededByRemoteOverride = true;
             state.desiredByZone.delete(zoneId);
           } else {
             state.confirmedAddedZoneIds.delete(zoneId);
+            const heldHidden = this.optimisticLifecycleHiddenZones.get(zoneId);
+            if (heldHidden) {
+              const patchedHeld = patchZoneMemberConfirmedInSnapshot(
+                {
+                  conflicts: [],
+                  edges: [],
+                  layout: { groups: [], nodes: {}, viewMode: "topology" },
+                  nodes: [],
+                  queueRules: [],
+                  zones: [heldHidden.zone],
+                } as unknown as OpsCanvasSnapshotResponse,
+                zoneId,
+                state.member,
+                "remove",
+                res?.zone,
+              );
+              const updatedHeldZone = safeActiveZones(patchedHeld.zones)[0];
+              if (updatedHeldZone) {
+                heldHidden.zone = updatedHeldZone;
+              }
+            }
             if (queryClient.getQueryData(queryKey) !== undefined) {
               this.setCacheInternally(queryClient, (curr) =>
                 curr
@@ -2851,6 +3235,9 @@ export class OpsCanvasTenantSyncStore {
 
       const staged = state.stagedPlacement;
       const onInvalidate = state.latestOnInvalidate;
+      const totals = { ...state.accumulatedTotals };
+      const aborted = state.abortedDueToMissingDestination;
+      const superseded = state.supersededByRemoteOverride;
       state.desiredByZone.clear();
       state.requiredDestinationZoneIds.clear();
       state.confirmedAddedZoneIds.clear();
@@ -2864,11 +3251,7 @@ export class OpsCanvasTenantSyncStore {
         w.resolve({ mounted: totals.mounted, revoked: totals.revoked });
       }
 
-      if (
-        staged &&
-        !abortedDueToMissingDestination &&
-        !supersededByRemoteOverride
-      ) {
+      if (staged && !aborted && !superseded) {
         this.promotePlacement(state, staged, totals, true);
       }
 
