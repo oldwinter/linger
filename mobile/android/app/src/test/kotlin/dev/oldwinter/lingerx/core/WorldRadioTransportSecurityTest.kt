@@ -5273,6 +5273,340 @@ class WorldRadioTransportSecurityTest {
         assertEquals(1, h3.connections.size)
     }
 
+    @Test
+    fun `offlinePublishedMidReductionInCollectorOrTimeoutRetiresPendingRequest`() {
+        // [R14 P2] If background offline lands mid-CAS during Main's bus reduction or retry-restoration
+        // update (collector-first OR timeout-first), the committed OFFLINE_BLOCKED/offline state MUST
+        // immediately retire pendingPlayRequest and cancel pendingConnection so a later reconnect +
+        // late future completion 60s later NEVER dispatches a late play from IDLE.
+        val stations8 = (1..8).map { i ->
+            testStation("st-$i", "Station $i", "https://origin.radio.test/$i.mp3")
+        }
+
+        fun buildPendingAtCap(
+            useInterceptingFlow: Boolean,
+        ): Triple<CoordinatorTestHarness, FakeMediaControllerHandle, InterceptingMutableStateFlow<WorldRadioUiState>?> {
+            WorldRadioPlaybackBus.resetForTests()
+            val base = MutableStateFlow(
+                WorldRadioUiState(
+                    isOnline = true,
+                    allStations = stations8,
+                    filteredStations = stations8,
+                    currentStation = stations8.first(),
+                ),
+            )
+            val intercepting = if (useInterceptingFlow) InterceptingMutableStateFlow(base) else null
+            val h = CoordinatorTestHarness(stations8, customStateFlow = intercepting ?: base)
+            h.coordinator.requestPlayStation(stations8[0])
+            val ctrl1 = FakeMediaControllerHandle()
+            val conn1 = h.connections.single()
+            conn1.completeSuccess(ctrl1)
+            for (expectedRetry in 1..4) {
+                val curStation = h.state.value.currentStation!!
+                val (k, a) = h.scheduledWatchdogAlarms.last()
+                h.coordinator.onBufferingWatchdogTimeout(curStation, k, a)
+                assertEquals(expectedRetry, h.state.value.retryAttempt)
+            }
+            assertEquals(5, ctrl1.playedCalls.size)
+            conn1.onDisconnected(conn1.connectionId)
+            val (k5, a5) = h.scheduledWatchdogAlarms.last()
+            h.coordinator.onBufferingWatchdogTimeout(h.state.value.currentStation!!, k5, a5)
+            assertEquals(5, h.state.value.retryAttempt)
+            assertTrue(h.coordinator.hasPendingPlayIntentForTest())
+            assertTrue(h.coordinator.hasPendingConnectionForTest())
+            return Triple(h, ctrl1, intercepting)
+        }
+
+        // (1a) Deterministic collector-first mid-reduction CAS race (1st updateAndGet commits OFFLINE_BLOCKED).
+        run {
+            val (h, ctrl1, flow) = buildPendingAtCap(useInterceptingFlow = true)
+            val conn2 = h.connections[1]
+            flow!!.onBeforeCompareAndSet = { _, _ ->
+                h.networkOnline = false
+                h.coordinator.applyNetworkOnlineState(false)
+            }
+            h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+
+            assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, h.state.value.playbackStatus)
+            assertFalse(h.watchdogActive)
+            assertFalse(h.coordinator.hasPendingPlayIntentForTest())
+            assertFalse(h.coordinator.hasPendingConnectionForTest())
+            assertTrue(conn2.canceled)
+
+            // Reconnect + queued reconciliations -> UI IDLE; late future 60s later dispatches 0 new plays!
+            h.networkOnline = true
+            h.coordinator.applyNetworkOnlineState(true)
+            h.coordinator.reconcileConnectivityOnMain()
+            h.coordinator.reconcileConnectivityOnMain()
+            assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+            assertFalse(h.watchdogActive)
+
+            val ctrl2 = FakeMediaControllerHandle()
+            conn2.completeSuccess(ctrl2)
+            assertTrue(ctrl2.released)
+            assertTrue(ctrl2.playedCalls.isEmpty())
+            assertEquals(5, ctrl1.playedCalls.size)
+            assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+        }
+
+        // (1b) Deterministic collector-first mid-retry-restoration CAS race (2nd updateAndGet observes offline).
+        run {
+            val (h, ctrl1, flow) = buildPendingAtCap(useInterceptingFlow = true)
+            val conn2 = h.connections[1]
+            // Blip resets UI retryAttempt to 0 while keeping isOnline=true so the 2nd updateAndGet runs.
+            h.coordinator.applyNetworkOnlineState(false)
+            h.coordinator.applyNetworkOnlineState(true)
+            assertEquals(0, h.state.value.retryAttempt)
+            assertTrue(h.state.value.isOnline)
+
+            var casCalls = 0
+            flow!!.onBeforeCompareAndSet = { _, _ ->
+                casCalls++
+                if (casCalls == 2) {
+                    h.networkOnline = false
+                    h.coordinator.applyNetworkOnlineState(false)
+                }
+            }
+            flow.keepHookAcrossCalls = true
+            h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+            flow.keepHookAcrossCalls = false
+            flow.onBeforeCompareAndSet = null
+
+            assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, h.state.value.playbackStatus)
+            assertFalse(h.watchdogActive)
+            assertFalse(h.coordinator.hasPendingPlayIntentForTest())
+            assertFalse(h.coordinator.hasPendingConnectionForTest())
+            assertTrue(conn2.canceled)
+
+            h.networkOnline = true
+            h.coordinator.applyNetworkOnlineState(true)
+            h.coordinator.reconcileConnectivityOnMain()
+            h.coordinator.reconcileConnectivityOnMain()
+            assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+
+            val ctrl2 = FakeMediaControllerHandle()
+            conn2.completeSuccess(ctrl2)
+            assertTrue(ctrl2.released)
+            assertTrue(ctrl2.playedCalls.isEmpty())
+            assertEquals(5, ctrl1.playedCalls.size)
+        }
+
+        // (1c) Deterministic timeout-first mid-reduction CAS race.
+        run {
+            val (h, ctrl1, flow) = buildPendingAtCap(useInterceptingFlow = true)
+            val sixthStation = h.state.value.currentStation!!
+            val (k6, a6) = h.scheduledWatchdogAlarms.last()
+            val conn2 = h.connections[1]
+
+            flow!!.onBeforeCompareAndSet = { _, _ ->
+                h.networkOnline = false
+                h.coordinator.applyNetworkOnlineState(false)
+            }
+            h.coordinator.onBufferingWatchdogTimeout(sixthStation, k6, a6)
+
+            assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, h.state.value.playbackStatus)
+            assertFalse(h.watchdogActive)
+            assertFalse(h.coordinator.hasPendingPlayIntentForTest())
+            assertFalse(h.coordinator.hasPendingConnectionForTest())
+            assertTrue(conn2.canceled)
+
+            h.networkOnline = true
+            h.coordinator.applyNetworkOnlineState(true)
+            h.coordinator.reconcileConnectivityOnMain()
+            h.coordinator.reconcileConnectivityOnMain()
+            assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+
+            val ctrl2 = FakeMediaControllerHandle()
+            conn2.completeSuccess(ctrl2)
+            assertTrue(ctrl2.released)
+            assertTrue(ctrl2.playedCalls.isEmpty())
+            assertEquals(5, ctrl1.playedCalls.size)
+        }
+
+        // (2) Real multi-threaded plain MutableStateFlow race stress loop (120 runs):
+        //     whenever Main commits OFFLINE_BLOCKED during reduction, pending request & connection
+        //     are ALWAYS retired so reconnecting + completing the future NEVER dispatches play #6.
+        for (iter in 0 until 120) {
+            val (h, ctrl1, _) = buildPendingAtCap(useInterceptingFlow = false)
+            val sixthStation = h.state.value.currentStation!!
+            val (k6, a6) = h.scheduledWatchdogAlarms.last()
+            val conn2 = h.connections[1]
+            val ready = CountDownLatch(1)
+            val go = CountDownLatch(1)
+            val bg = Thread {
+                ready.countDown()
+                go.await()
+                h.coordinator.applyNetworkOnlineState(false)
+            }
+            bg.start()
+            assertTrue(ready.await(2, TimeUnit.SECONDS))
+            go.countDown()
+            if (iter % 2 == 0) {
+                h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+            } else {
+                h.coordinator.onBufferingWatchdogTimeout(sixthStation, k6, a6)
+            }
+            bg.join(2_000)
+            assertFalse("Background connectivity thread must finish", bg.isAlive)
+
+            if (h.state.value.playbackStatus == WorldRadioPlaybackStatus.OFFLINE_BLOCKED) {
+                assertFalse("OFFLINE_BLOCKED must retire pendingPlayRequest (iter=$iter)", h.coordinator.hasPendingPlayIntentForTest())
+                assertFalse("OFFLINE_BLOCKED must cancel pendingConnection (iter=$iter)", h.coordinator.hasPendingConnectionForTest())
+                assertTrue("pendingConnection handle must be canceled (iter=$iter)", conn2.canceled)
+                assertFalse("watchdog must be canceled (iter=$iter)", h.watchdogActive)
+
+                h.networkOnline = true
+                h.coordinator.applyNetworkOnlineState(true)
+                h.coordinator.reconcileConnectivityOnMain()
+                h.coordinator.reconcileConnectivityOnMain()
+                assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+
+                val ctrl2 = FakeMediaControllerHandle()
+                conn2.completeSuccess(ctrl2)
+                assertTrue(ctrl2.released)
+                assertTrue("Retired request must NEVER dispatch play #6 (iter=$iter)", ctrl2.playedCalls.isEmpty())
+                assertEquals(5, ctrl1.playedCalls.size)
+            }
+        }
+    }
+
+    @Test
+    fun `reconnectDuringPendingRetirementDoesNotLeaveOnlineUiBlocked`() {
+        // [R14 P3] If online connectivity returns during retireUnplayedRequestAsOffline (e.g. while
+        // canceling pendingConnection before retirement's updateAndGet commits), the pending request
+        // and connection stay retired (0 late plays) AND online UI commits IDLE/NONE instead of
+        // remaining stuck in OFFLINE_BLOCKED/OFFLINE_AIRGAPPED. Ambient control preserves AMBIENT_LOCAL.
+        val stations8 = (1..8).map { i ->
+            testStation("st-$i", "Station $i", "https://origin.radio.test/$i.mp3")
+        }
+
+        // (1) Collector-triggered offline retirement with concurrent reconnect during conn.cancel().
+        run {
+            WorldRadioPlaybackBus.resetForTests()
+            val h = CoordinatorTestHarness(stations8)
+            h.coordinator.requestPlayStation(stations8[0])
+            val ctrl1 = FakeMediaControllerHandle()
+            val conn1 = h.connections.single()
+            conn1.completeSuccess(ctrl1)
+            for (expectedRetry in 1..4) {
+                val curStation = h.state.value.currentStation!!
+                val (k, a) = h.scheduledWatchdogAlarms.last()
+                h.coordinator.onBufferingWatchdogTimeout(curStation, k, a)
+            }
+            conn1.onDisconnected(conn1.connectionId)
+            val (k5, a5) = h.scheduledWatchdogAlarms.last()
+            h.coordinator.onBufferingWatchdogTimeout(h.state.value.currentStation!!, k5, a5)
+            val conn2 = h.connections[1]
+
+            // Background offline before collector; reconnect flips online DURING conn2.cancel()!
+            h.networkOnline = false
+            h.coordinator.applyNetworkOnlineState(false)
+            conn2.onCancelHook = {
+                h.networkOnline = true
+                h.coordinator.applyNetworkOnlineState(true)
+            }
+
+            h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+
+            assertTrue(h.state.value.isOnline)
+            assertFalse(h.state.value.airGappedMode)
+            assertEquals("Online UI must commit IDLE, never stuck OFFLINE_BLOCKED", WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+            assertEquals(WorldRadioPlaybackReason.NONE, h.state.value.playbackReason)
+            assertEquals(WorldRadioNetworkMode.IDLE, h.state.value.networkMode)
+            assertEquals(0, h.state.value.retryAttempt)
+            assertFalse(h.watchdogActive)
+            assertFalse(h.coordinator.hasPendingPlayIntentForTest())
+            assertFalse(h.coordinator.hasPendingConnectionForTest())
+            assertTrue(conn2.canceled)
+
+            // Queued reconciliations + subsequent bus collections keep IDLE/NONE cleanly.
+            h.coordinator.reconcileConnectivityOnMain()
+            h.coordinator.reconcileConnectivityOnMain()
+            h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+            assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+            assertEquals(WorldRadioPlaybackReason.NONE, h.state.value.playbackReason)
+            assertEquals(WorldRadioNetworkMode.IDLE, h.state.value.networkMode)
+
+            // Late future completion 60s later is a strict no-op (0 new plays).
+            val ctrl2 = FakeMediaControllerHandle()
+            conn2.completeSuccess(ctrl2)
+            assertTrue(ctrl2.released)
+            assertTrue(ctrl2.playedCalls.isEmpty())
+            assertEquals(5, ctrl1.playedCalls.size)
+        }
+
+        // (2) Timeout-triggered offline retirement with concurrent reconnect during conn.cancel().
+        run {
+            WorldRadioPlaybackBus.resetForTests()
+            val h = CoordinatorTestHarness(stations8)
+            h.coordinator.requestPlayStation(stations8[0])
+            val ctrl1 = FakeMediaControllerHandle()
+            val conn1 = h.connections.single()
+            conn1.completeSuccess(ctrl1)
+            for (expectedRetry in 1..4) {
+                val curStation = h.state.value.currentStation!!
+                val (k, a) = h.scheduledWatchdogAlarms.last()
+                h.coordinator.onBufferingWatchdogTimeout(curStation, k, a)
+            }
+            conn1.onDisconnected(conn1.connectionId)
+            val (k5, a5) = h.scheduledWatchdogAlarms.last()
+            h.coordinator.onBufferingWatchdogTimeout(h.state.value.currentStation!!, k5, a5)
+            val sixthStation = h.state.value.currentStation!!
+            val (k6, a6) = h.scheduledWatchdogAlarms.last()
+            val conn2 = h.connections[1]
+
+            h.networkOnline = false
+            h.coordinator.applyNetworkOnlineState(false)
+            conn2.onCancelHook = {
+                h.networkOnline = true
+                h.coordinator.applyNetworkOnlineState(true)
+            }
+
+            h.coordinator.onBufferingWatchdogTimeout(sixthStation, k6, a6)
+
+            assertTrue(h.state.value.isOnline)
+            assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+            assertEquals(WorldRadioPlaybackReason.NONE, h.state.value.playbackReason)
+            assertEquals(WorldRadioNetworkMode.IDLE, h.state.value.networkMode)
+            assertFalse(h.watchdogActive)
+            assertFalse(h.coordinator.hasPendingPlayIntentForTest())
+            assertFalse(h.coordinator.hasPendingConnectionForTest())
+
+            val ctrl2 = FakeMediaControllerHandle()
+            conn2.completeSuccess(ctrl2)
+            assertTrue(ctrl2.released)
+            assertTrue(ctrl2.playedCalls.isEmpty())
+            assertEquals(5, ctrl1.playedCalls.size)
+        }
+
+        // (3) Ambient control: retiring a pending request while ambientPlaying == true preserves
+        //     AMBIENT_LOCAL / LOCAL_AMBIENT even if online flips during retirement.
+        run {
+            WorldRadioPlaybackBus.resetForTests()
+            val h = CoordinatorTestHarness(stations8.take(2))
+            h.coordinator.requestPlayStation(stations8[0])
+            val conn = h.connections.single()
+            h.state.value = h.state.value.copy(
+                ambientPlaying = true,
+                playbackStatus = WorldRadioPlaybackStatus.AMBIENT_LOCAL,
+                networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
+                airGappedMode = true,
+                isOnline = false,
+            )
+            conn.onCancelHook = {
+                h.networkOnline = true
+                h.coordinator.applyNetworkOnlineState(true)
+            }
+            h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+            assertTrue(h.state.value.ambientPlaying)
+            assertEquals(WorldRadioPlaybackStatus.AMBIENT_LOCAL, h.state.value.playbackStatus)
+            assertEquals(WorldRadioNetworkMode.LOCAL_AMBIENT, h.state.value.networkMode)
+            assertTrue(h.timersActive)
+            assertFalse(h.coordinator.hasPendingPlayIntentForTest())
+            assertFalse(h.coordinator.hasPendingConnectionForTest())
+        }
+    }
+
     private fun testStation(uuid: String, name: String, url: String): WorldRadioStation =
         WorldRadioStation(
             stationUuid = uuid,
@@ -5320,6 +5654,7 @@ class WorldRadioTransportSecurityTest {
         private var listener: ((Result<WorldRadioMediaControllerHandle>) -> Unit)? = null
         private var settledResult: Result<WorldRadioMediaControllerHandle>? = null
         var canceled: Boolean = false
+        var onCancelHook: (() -> Unit)? = null
 
         override val isDone: Boolean
             get() = settledResult != null || canceled
@@ -5331,6 +5666,11 @@ class WorldRadioTransportSecurityTest {
 
         override fun cancel() {
             canceled = true
+            val hook = onCancelHook
+            if (hook != null) {
+                onCancelHook = null
+                hook()
+            }
         }
 
         fun completeSuccess(handle: WorldRadioMediaControllerHandle) {
@@ -5355,10 +5695,36 @@ class WorldRadioTransportSecurityTest {
         }
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi::class)
+    private class InterceptingMutableStateFlow<T>(
+        private val delegate: MutableStateFlow<T>,
+    ) : MutableStateFlow<T> by delegate {
+        var onBeforeCompareAndSet: ((expect: T, update: T) -> Unit)? = null
+        var keepHookAcrossCalls: Boolean = false
+        private var insideHook: Boolean = false
+
+        override fun compareAndSet(expect: T, update: T): Boolean {
+            val hook = onBeforeCompareAndSet
+            if (hook != null && !insideHook) {
+                if (!keepHookAcrossCalls) {
+                    onBeforeCompareAndSet = null
+                }
+                insideHook = true
+                try {
+                    hook(expect, update)
+                } finally {
+                    insideHook = false
+                }
+            }
+            return delegate.compareAndSet(expect, update)
+        }
+    }
+
     private inner class CoordinatorTestHarness(
         stations: List<WorldRadioStation>,
+        customStateFlow: MutableStateFlow<WorldRadioUiState>? = null,
     ) {
-        val state = MutableStateFlow(
+        val state: MutableStateFlow<WorldRadioUiState> = customStateFlow ?: MutableStateFlow(
             WorldRadioUiState(
                 isOnline = true,
                 allStations = stations,

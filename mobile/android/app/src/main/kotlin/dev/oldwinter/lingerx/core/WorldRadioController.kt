@@ -221,7 +221,14 @@ internal class WorldRadioPlaybackCoordinator(
                 stopPlaybackOnly()
                 cancelWatchdogInternal()
                 val committed = stateFlow.updateAndGet { st ->
-                    WorldRadioPlaybackMachine.applyPlayRequestDenied(st, station, decision)
+                    if (decision.status == WorldRadioPlaybackStatus.OFFLINE_BLOCKED &&
+                        !st.isEffectivelyOffline &&
+                        !st.ambientPlaying
+                    ) {
+                        WorldRadioPlaybackMachine.applyStopAmbient(st).copy(currentStation = station)
+                    } else {
+                        WorldRadioPlaybackMachine.applyPlayRequestDenied(st, station, decision)
+                    }
                 }
                 if (decision.reason == WorldRadioPlaybackReason.NON_HTTPS_BLOCKED) {
                     onNonHttpsBlocked()
@@ -386,7 +393,7 @@ internal class WorldRadioPlaybackCoordinator(
         onSyncTimers(committed)
     }
 
-    private fun retireUnplayedRequestAsOffline(preserveAmbient: Boolean) {
+    private fun retireUnplayedRequestAsOffline() {
         cancelWatchdogInternal()
         pendingPlayRequest = null
         pendingConnection?.let { conn ->
@@ -396,7 +403,7 @@ internal class WorldRadioPlaybackCoordinator(
         clearPauseTracking()
         activeStreamGeneration = WorldRadioPlaybackBus.clearActiveStreamMetadata()
         val committed = stateFlow.updateAndGet { st ->
-            if (preserveAmbient && st.ambientPlaying) {
+            if (st.ambientPlaying) {
                 st.copy(
                     playbackStatus = WorldRadioPlaybackStatus.AMBIENT_LOCAL,
                     networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
@@ -404,13 +411,7 @@ internal class WorldRadioPlaybackCoordinator(
                     retryAttempt = 0,
                 )
             } else {
-                st.copy(
-                    playbackStatus = WorldRadioPlaybackStatus.OFFLINE_BLOCKED,
-                    playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
-                    icyTitle = "",
-                    retryAttempt = 0,
-                    networkMode = WorldRadioNetworkMode.OFFLINE_BLOCKED,
-                )
+                WorldRadioPlaybackMachine.applyStopAmbient(st)
             }
         }
         onSyncTimers(committed)
@@ -446,12 +447,13 @@ internal class WorldRadioPlaybackCoordinator(
         //     reconciliation so a later reconnect + late future can never start playback from IDLE.
         val currentBeforeBus = stateFlow.value
         val activePending = pendingPlayRequest
-        if ((!currentBeforeBus.isOnline || currentBeforeBus.airGappedMode) &&
+        if ((currentBeforeBus.isEffectivelyOffline ||
+                currentBeforeBus.playbackStatus == WorldRadioPlaybackStatus.OFFLINE_BLOCKED) &&
             activePending != null &&
             activePending.generation == expectedGen &&
             expectedGen > 0L
         ) {
-            retireUnplayedRequestAsOffline(preserveAmbient = currentBeforeBus.ambientPlaying)
+            retireUnplayedRequestAsOffline()
             return
         }
 
@@ -571,6 +573,9 @@ internal class WorldRadioPlaybackCoordinator(
 
         // 4. Apply bus snapshot atomically, passing unified effectivelyPaused so confirmed
         //    bridge/notification pauses also reduce STATE_IDLE/PLAYING to PAUSED cleanly.
+        //    If a concurrent background offline update lands during either atomic StateFlow
+        //    reduction while a matching unplayed pendingPlayRequest exists, retire it outside
+        //    the retryable lambda so a later reconnect + late future cannot start from IDLE.
         //    Cancel & clear the watchdog on EVERY non-BUFFERING state (including OFFLINE_BLOCKED).
         val reduced = stateFlow.updateAndGet { cur ->
             WorldRadioPlaybackMachine.applyBusSnapshot(
@@ -583,6 +588,13 @@ internal class WorldRadioPlaybackCoordinator(
                 dispatchedStartupRetryAttempt = dispatchedStartupRetryAttempt,
             )
         }
+        if ((reduced.isEffectivelyOffline || reduced.playbackStatus == WorldRadioPlaybackStatus.OFFLINE_BLOCKED) &&
+            expectedGen > 0L &&
+            pendingPlayRequest?.generation == expectedGen
+        ) {
+            retireUnplayedRequestAsOffline()
+            return
+        }
         val livePending = pendingPlayRequest?.takeIf { it.generation == expectedGen }
         val committed = if (livePending != null &&
             livePending.retryAttempt > reduced.retryAttempt &&
@@ -590,7 +602,8 @@ internal class WorldRadioPlaybackCoordinator(
             !effectivelyPaused
         ) {
             stateFlow.updateAndGet { cur ->
-                if (cur.playbackStatus != WorldRadioPlaybackStatus.BUFFERING ||
+                if (cur.isEffectivelyOffline ||
+                    cur.playbackStatus != WorldRadioPlaybackStatus.BUFFERING ||
                     cur.retryAttempt >= livePending.retryAttempt
                 ) {
                     cur
@@ -603,6 +616,13 @@ internal class WorldRadioPlaybackCoordinator(
             }
         } else {
             reduced
+        }
+        if ((committed.isEffectivelyOffline || committed.playbackStatus == WorldRadioPlaybackStatus.OFFLINE_BLOCKED) &&
+            expectedGen > 0L &&
+            pendingPlayRequest?.generation == expectedGen
+        ) {
+            retireUnplayedRequestAsOffline()
+            return
         }
         pausedByAudioSuppression = committed.playbackStatus == WorldRadioPlaybackStatus.PAUSED &&
             !effectivelyPaused &&
@@ -667,8 +687,10 @@ internal class WorldRadioPlaybackCoordinator(
         if (isEffectivelyPausedFor(expectedKey.generation, WorldRadioPlaybackBus.state.value)) return
         val st = stateFlow.value
         val matchingPending = pendingPlayRequest?.takeIf { it.generation == expectedKey.generation }
-        if ((!st.isOnline || st.airGappedMode) && matchingPending != null) {
-            retireUnplayedRequestAsOffline(preserveAmbient = st.ambientPlaying)
+        if ((st.isEffectivelyOffline || st.playbackStatus == WorldRadioPlaybackStatus.OFFLINE_BLOCKED) &&
+            matchingPending != null
+        ) {
+            retireUnplayedRequestAsOffline()
             return
         }
         if (st.playbackStatus != WorldRadioPlaybackStatus.BUFFERING ||
@@ -702,15 +724,22 @@ internal class WorldRadioPlaybackCoordinator(
         if (st.ambientPlaying) return
         val failed = st.currentStation ?: return
         if (st.isEffectivelyOffline) {
+            if (pendingPlayRequest?.generation == expectedGeneration) {
+                retireUnplayedRequestAsOffline()
+                return
+            }
             stopPlaybackOnly()
-            val committed = stateFlow.updateAndGet {
-                it.copy(
-                    playbackStatus = WorldRadioPlaybackStatus.OFFLINE_BLOCKED,
-                    playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
-                    icyTitle = "",
-                    retryAttempt = 0,
-                    networkMode = WorldRadioNetworkMode.OFFLINE_BLOCKED,
-                )
+            val committed = stateFlow.updateAndGet { cur ->
+                if (cur.ambientPlaying) {
+                    cur.copy(
+                        playbackStatus = WorldRadioPlaybackStatus.AMBIENT_LOCAL,
+                        networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
+                        icyTitle = "",
+                        retryAttempt = 0,
+                    )
+                } else {
+                    WorldRadioPlaybackMachine.applyStopAmbient(cur)
+                }
             }
             onSyncTimers(committed)
             return
@@ -797,7 +826,7 @@ internal class WorldRadioPlaybackCoordinator(
                 return
             }
             if (!currentState.isOnline || currentState.airGappedMode) {
-                retireUnplayedRequestAsOffline(preserveAmbient = false)
+                retireUnplayedRequestAsOffline()
                 return
             }
             handleActiveStreamFailure(
@@ -854,7 +883,7 @@ internal class WorldRadioPlaybackCoordinator(
                 return
             }
             if (pendingPlayRequest != null) {
-                retireUnplayedRequestAsOffline(preserveAmbient = currentState.ambientPlaying)
+                retireUnplayedRequestAsOffline()
                 return
             }
             cancelWatchdogInternal()
@@ -1019,10 +1048,14 @@ internal class WorldRadioPlaybackCoordinator(
                 !currentState.ambientPlaying &&
                 !currentState.airGappedMode
             ) {
-                handleActiveStreamFailure(
-                    expectedGeneration = pending.generation,
-                    retryAttemptHint = pending.retryAttempt,
-                )
+                if (!currentState.isOnline) {
+                    retireUnplayedRequestAsOffline()
+                } else {
+                    handleActiveStreamFailure(
+                        expectedGeneration = pending.generation,
+                        retryAttemptHint = pending.retryAttempt,
+                    )
+                }
             }
             return
         }
@@ -1035,13 +1068,13 @@ internal class WorldRadioPlaybackCoordinator(
         if (currentState.airGappedMode) {
             runCatching { handle.stopAndClear() }
             if (stillActiveIntent) {
-                retireUnplayedRequestAsOffline(preserveAmbient = currentState.ambientPlaying)
+                retireUnplayedRequestAsOffline()
             }
             return
         }
         if (stillActiveIntent && !currentState.ambientPlaying) {
             if (!currentState.isOnline) {
-                retireUnplayedRequestAsOffline(preserveAmbient = false)
+                retireUnplayedRequestAsOffline()
             } else {
                 val restored = stateFlow.updateAndGet { cur ->
                     if (!cur.isOnline || cur.airGappedMode || cur.ambientPlaying) {
@@ -1079,7 +1112,7 @@ internal class WorldRadioPlaybackCoordinator(
                     }
                 }
                 if (!restored.isOnline || restored.airGappedMode || restored.ambientPlaying) {
-                    retireUnplayedRequestAsOffline(preserveAmbient = restored.ambientPlaying)
+                    retireUnplayedRequestAsOffline()
                 } else {
                     dispatchedStartupGeneration = pending.generation
                     dispatchedStartupRetryAttempt = pending.retryAttempt
@@ -1258,21 +1291,19 @@ class WorldRadioController(
         val st = _state.value
         if (st.isEffectivelyOffline) {
             val committed = _state.updateAndGet {
-                it.copy(
-                    playbackStatus = if (it.ambientPlaying) {
-                        WorldRadioPlaybackStatus.AMBIENT_LOCAL
-                    } else {
-                        WorldRadioPlaybackStatus.OFFLINE_BLOCKED
-                    },
-                    playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
-                    icyTitle = "",
-                    retryAttempt = 0,
-                    networkMode = if (it.ambientPlaying) {
-                        WorldRadioNetworkMode.LOCAL_AMBIENT
-                    } else {
-                        WorldRadioNetworkMode.OFFLINE_BLOCKED
-                    },
-                )
+                if (!it.isEffectivelyOffline) {
+                    it
+                } else if (it.ambientPlaying) {
+                    it.copy(
+                        playbackStatus = WorldRadioPlaybackStatus.AMBIENT_LOCAL,
+                        playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
+                        icyTitle = "",
+                        retryAttempt = 0,
+                        networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
+                    )
+                } else {
+                    WorldRadioPlaybackMachine.applyStopAmbient(it)
+                }
             }
             syncTimersLoop(committed)
             return
