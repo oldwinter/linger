@@ -62,6 +62,11 @@ function makeFakePeBuffer(size = 8_192): Buffer {
   return buf;
 }
 
+function writeFakeSealedDll(dllPath: string): void {
+  writeFileSync(dllPath, makeFakePeBuffer());
+  writeFileSync(`${dllPath}.sig`, Buffer.alloc(64, 0xaa));
+}
+
 describe("windows-uia-helper", () => {
   it("computes deterministic content-addressed hashes and invalidates on C# source changes", () => {
     const h1 = computeWindowsUiaSourceHash(WINDOWS_UIA_CSHARP_SOURCE);
@@ -98,19 +103,17 @@ describe("windows-uia-helper", () => {
     });
 
     // Legacy arch-less DLL or x86-only DLL MUST NOT trigger 8s warm budget for x64.
-    writeFileSync(
+    writeFakeSealedDll(
       path.join(
         cacheDir,
         `linger-point-uia-${WINDOWS_UIA_SOURCE_HASH}-0123456789abcdef.dll`,
       ),
-      makeFakePeBuffer(),
     );
-    writeFileSync(
+    writeFakeSealedDll(
       path.join(
         cacheDir,
         `linger-point-uia-${WINDOWS_UIA_SOURCE_HASH}-x86-0123456789abcdef.dll`,
       ),
-      makeFakePeBuffer(),
     );
     expect(
       hasValidWindowsUiaCacheEntry(cacheDir, WINDOWS_UIA_SOURCE_HASH, "x64"),
@@ -143,12 +146,11 @@ describe("windows-uia-helper", () => {
     });
 
     // Wrong source hash with x64 arch -> still cold budget.
-    writeFileSync(
+    writeFakeSealedDll(
       path.join(
         cacheDir,
         "linger-point-uia-0000000000000000-x64-0123456789abcdef.dll",
       ),
-      makeFakePeBuffer(),
     );
     expect(
       resolveWindowsUiaReadyTimeoutMs({ cacheDir, expectedArch: "x64" }),
@@ -157,8 +159,14 @@ describe("windows-uia-helper", () => {
       budgetKind: "cold",
     });
 
-    // Exact matching x64 DLL with valid PE header -> warm budget.
+    // Valid PE header WITHOUT companion .sig -> still cold budget (requires DPAPI signature).
     writeFileSync(x64DllPath, makeFakePeBuffer());
+    expect(
+      hasValidWindowsUiaCacheEntry(cacheDir, WINDOWS_UIA_SOURCE_HASH, "x64"),
+    ).toBe(false);
+
+    // Exact matching x64 DLL with valid PE header AND companion .sig -> warm budget.
+    writeFakeSealedDll(x64DllPath);
     expect(
       hasValidWindowsUiaCacheEntry(cacheDir, WINDOWS_UIA_SOURCE_HASH, "x64"),
     ).toBe(true);

@@ -737,7 +737,6 @@ class JsonLinePointBridge implements PointNativeBridge {
     this.pending.delete(idKey);
     clearTimeout(entry.timer);
     this.consecutiveTimeouts = 0;
-    this.hasCompletedQueryOnChild = true;
 
     if (msg.ok === false) {
       if (msg.error === "unsupported_op") {
@@ -761,6 +760,7 @@ class JsonLinePointBridge implements PointNativeBridge {
       return;
     }
 
+    this.hasCompletedQueryOnChild = true;
     const payload =
       msg.result && typeof msg.result === "object"
         ? (msg.result as Record<string, unknown>)

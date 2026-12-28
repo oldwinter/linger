@@ -10,6 +10,7 @@ import type { PointNativeBridgeOptions } from "./native-ax-protocol.js";
 import {
   buildWindowsUiaChildEnv,
   cleanupWindowsUiaCacheArtifactsForPid,
+  isSafeWindowsCacheDir,
   resolveExpectedWindowsPowerShellArch,
   resolveWindowsUiaCacheDir,
   resolveWindowsUiaReadyTimeoutMs,
@@ -35,6 +36,8 @@ export interface HelperSpawnSpec {
 const DARWIN_READY_TIMEOUT_MS = 2_000;
 const TASKKILL_FALLBACK_TIMEOUT_MS = 2_500;
 const MAX_STDERR_RAW_LINE_CHARS = 16_384;
+const TRUNCATED_PEM_TAIL_WINDOW_CHARS = 96;
+const DEFAULT_WINDOWS_SYSTEM_ROOT = "C:\\Windows";
 const NODE_SCRIPT_EXTENSIONS = new Set([".mjs", ".cjs", ".js"]);
 const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/iu;
 const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/iu;
@@ -42,6 +45,53 @@ const LOOPBACK_URL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const URL_PORT_RE = /^\d{1,5}$/u;
 const INCOMPLETE_URL_USERINFO_RE =
   /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}:\/\/)(\[[^\s\]/@"'<>]+\]|[^\s/@"'<>:[]+):([^\s/@"'<>]+)(?!@)/giu;
+
+export function resolveWindowsSystemRoot(
+  env: Readonly<NodeJS.ProcessEnv> = process.env,
+): string {
+  let windir: string | undefined;
+  let systemRoot: string | undefined;
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    const lower = key.toLowerCase();
+    if (lower === "systemroot") {
+      systemRoot = trimmed;
+      break;
+    }
+    if (lower === "windir" && windir === undefined) {
+      windir = trimmed;
+    }
+  }
+  const candidate = systemRoot ?? windir;
+  if (candidate && isSafeWindowsCacheDir(candidate, "win32")) {
+    return path.win32.normalize(candidate);
+  }
+  return DEFAULT_WINDOWS_SYSTEM_ROOT;
+}
+
+export function resolveWindowsPowerShellPath(
+  env: Readonly<NodeJS.ProcessEnv> = process.env,
+): string {
+  return path.win32.join(
+    resolveWindowsSystemRoot(env),
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
+}
+
+export function resolveWindowsTaskkillPath(
+  env: Readonly<NodeJS.ProcessEnv> = process.env,
+): string {
+  return path.win32.join(
+    resolveWindowsSystemRoot(env),
+    "System32",
+    "taskkill.exe",
+  );
+}
 
 function isWaylandSession(env: NodeJS.ProcessEnv): boolean {
   const sessionType = env.XDG_SESSION_TYPE?.trim().toLowerCase();
@@ -110,7 +160,7 @@ export function resolveSpawnSpec(
     const expectedArch = resolveExpectedWindowsPowerShellArch();
     return {
       platform: options.platform,
-      command: "powershell.exe",
+      command: resolveWindowsPowerShellPath(process.env),
       args: [
         "-NoLogo",
         "-NoProfile",
@@ -177,20 +227,36 @@ function redactIncompleteUrlUserinfo(value: string): string {
 }
 
 /**
- * Redacts authorization/cookie headers, bearer/basic tokens, embedded URL
- * credentials (including incomplete/interrupted `scheme://user:pass` before
- * `@`), query/flag secrets, and home prefixes from helper stderr output.
+ * Redacts authorization/cookie/API-key headers, bearer/basic tokens, embedded
+ * URL credentials (including incomplete/interrupted `scheme://user:pass` before
+ * `@`), unclosed-quote env/CLI secrets, query secrets, and home prefixes.
  */
 export function sanitizeHelperStderr(raw: string): string {
   if (!raw) return "";
   return redactIncompleteUrlUserinfo(redactCommandText(raw))
     .replace(
-      /(\b(?:proxy-)?authorization[ \t]*[:=][ \t]*(?:(?:Bearer|Basic|Token)[ \t]+)?)[^\r\n]+/giu,
+      /(\b(?:proxy-)?authorization[ \t]*[:=][ \t]*(?:(?:Bearer|Basic|Token)(?:[ \t]+|%20|\+))?)[^\r\n]+/giu,
       "$1[REDACTED]",
     )
-    .replace(/(\b(?:set-)?cookie[ \t]*:[ \t]*)[^\r\n]+/giu, "$1[REDACTED]")
+    .replace(/(\b(?:set-)?cookie[ \t]*[:=][ \t]*)[^\r\n]+/giu, "$1[REDACTED]")
     .replace(
-      /(\bBasic[ \t]+)(?!\[REDACTED\])[^\s,;"'&<>)}\]]+/giu,
+      /([?&#](?:cookie|session(?:[_-]?id)?)=)(?!\[REDACTED\])[^&#\s"'<>)}\]]+/giu,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /(\b(?:x-api-key|api-key|x-auth-token|x-access-token)[ \t]*[:=][ \t]*["']?)(?!\[REDACTED\])[^\s,;"'&<>)}\]\r\n]+/giu,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /(\b(?:Bearer|Basic)(?:[ \t]+|%20|\+))(?!\[REDACTED\])[^\s,;"'&<>)}\]]+/giu,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /((?:^|[\s;|&,('"])(?:[A-Za-z][A-Za-z0-9_]{0,40}[_-])?(?:token|api[_-]?key|secret|password|passwd|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|signing[_-]?key|webhook[_-]?secret)(?:_(?:hex|b64))?[ \t]*=[ \t]*(["']))(?:\\.|(?!\2)[^\\\r\n])+/giu,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /((?:^|[\s;|&'"])--(?:token|api[_-]?key|password|passwd|secret|access[_-]?key(?:[_-]?id)?|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key)(?:[ \t]*=[ \t]*|[ \t]+)(["']))(?:\\.|(?!\2)[^\\\r\n])+/giu,
       "$1[REDACTED]",
     )
     .replace(/\[REDACTED\](?!@)[^\s,;"'&<>)}\]\r\n]+/gu, "[REDACTED]");
@@ -199,14 +265,14 @@ export function sanitizeHelperStderr(raw: string): string {
 /**
  * Line-buffered rolling stderr tail that sanitizes `currentLine` immediately
  * on every chunk append so unterminated lines never retain raw secret tokens
- * in memory, while still redacting secrets split across streamed `data` events
- * (mid-header, mid-scheme, mid-token, or across tail boundaries).
+ * in memory, while tracking PEM boundaries even across >16 KB truncated lines.
  */
 export class StderrTailBuffer {
   private readonly maxTailChars: number;
   private sanitizedLines = "";
   private currentLine = "";
   private currentLineTruncated = false;
+  private truncatedTailWindow = "";
   private inPemBlock = false;
 
   constructor(maxTailChars = 2_048) {
@@ -245,11 +311,29 @@ export class StderrTailBuffer {
     this.sanitizedLines = "";
     this.currentLine = "";
     this.currentLineTruncated = false;
+    this.truncatedTailWindow = "";
     this.inPemBlock = false;
   }
 
+  private trackTruncatedPemTransitions(segment: string): void {
+    const nextWindow = this.truncatedTailWindow + segment;
+    this.truncatedTailWindow =
+      nextWindow.length > TRUNCATED_PEM_TAIL_WINDOW_CHARS
+        ? nextWindow.slice(-TRUNCATED_PEM_TAIL_WINDOW_CHARS)
+        : nextWindow;
+    if (!this.inPemBlock && PEM_BEGIN_RE.test(this.truncatedTailWindow)) {
+      this.inPemBlock = true;
+    } else if (this.inPemBlock && PEM_END_RE.test(this.truncatedTailWindow)) {
+      this.inPemBlock = false;
+    }
+  }
+
   private appendPartialLine(segment: string): void {
-    if (!segment || this.currentLineTruncated) return;
+    if (!segment) return;
+    if (this.currentLineTruncated) {
+      this.trackTruncatedPemTransitions(segment);
+      return;
+    }
     if (this.inPemBlock) {
       if (PEM_END_RE.test(segment)) {
         this.inPemBlock = false;
@@ -260,6 +344,7 @@ export class StderrTailBuffer {
     const remaining = MAX_STDERR_RAW_LINE_CHARS - this.currentLine.length;
     if (remaining <= 0) {
       this.currentLineTruncated = true;
+      this.trackTruncatedPemTransitions(segment);
       return;
     }
     const combined =
@@ -268,6 +353,10 @@ export class StderrTailBuffer {
         : this.currentLine + segment.slice(0, remaining);
     if (segment.length > remaining) {
       this.currentLineTruncated = true;
+      this.truncatedTailWindow = combined.slice(
+        -TRUNCATED_PEM_TAIL_WINDOW_CHARS,
+      );
+      this.trackTruncatedPemTransitions(segment.slice(remaining));
     }
     if (PEM_BEGIN_RE.test(combined) && !PEM_END_RE.test(combined)) {
       this.inPemBlock = true;
@@ -281,6 +370,7 @@ export class StderrTailBuffer {
       : sanitizeHelperStderr(this.currentLine);
     this.currentLine = "";
     this.currentLineTruncated = false;
+    this.truncatedTailWindow = "";
 
     const next = `${this.sanitizedLines}${safeLine}\n`;
     this.sanitizedLines =
@@ -289,9 +379,9 @@ export class StderrTailBuffer {
 }
 
 /**
- * Terminates a helper process cleanly. On Windows, runs `taskkill /PID <pid> /T /F`
- * BEFORE falling back to `child.kill()` so the parent stays alive long enough
- * for `taskkill` to walk and terminate child compiler processes (`csc.exe`).
+ * Terminates a helper process cleanly. On Windows, runs absolute `taskkill.exe`
+ * with `shell: false` BEFORE falling back to `child.kill()` so the parent stays
+ * alive long enough for `taskkill.exe` to walk and terminate `csc.exe`.
  */
 export function terminateHelperProcess(
   child: ChildProcessWithoutNullStreams,
@@ -319,6 +409,7 @@ export function terminateHelperProcess(
     child.pid > 0
   ) {
     let settled = false;
+    let killer: ReturnType<typeof spawn> | undefined;
     const finalize = (killFallback: boolean): void => {
       if (settled) return;
       settled = true;
@@ -334,16 +425,22 @@ export function terminateHelperProcess(
     };
 
     const fallbackTimer = setTimeout(() => {
+      try {
+        killer?.kill();
+      } catch {
+        // Ignore already-exited taskkill.
+      }
       finalize(true);
     }, TASKKILL_FALLBACK_TIMEOUT_MS);
     fallbackTimer.unref();
 
     try {
-      const killer = spawn(
-        "taskkill",
+      killer = spawn(
+        resolveWindowsTaskkillPath(process.env),
         ["/PID", String(child.pid), "/T", "/F"],
         {
           stdio: "ignore",
+          shell: false,
           windowsHide: true,
         },
       );

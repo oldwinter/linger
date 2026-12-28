@@ -9,6 +9,9 @@ import {
 } from "node:fs";
 import path from "node:path";
 
+import { buildWindowsUiaPowerShellScript } from "./windows-uia-cache-script.js";
+
+export { buildWindowsUiaPowerShellScript };
 export type WindowsPowerShellArch = "x64" | "x86" | "arm64";
 
 export const WIN32_POWERSHELL_COLD_READY_TIMEOUT_MS = 40_000;
@@ -18,6 +21,8 @@ const WINDOWS_UIA_DLL_PREFIX = "linger-point-uia-";
 const WINDOWS_UIA_TMP_DIR_PREFIX = "tmp-";
 const MIN_CACHED_DLL_BYTES = 4_096;
 const MAX_CACHED_DLL_BYTES = 2 * 1024 * 1024;
+const MIN_CACHED_SIG_BYTES = 16;
+const MAX_CACHED_SIG_BYTES = 65_536;
 
 export const WINDOWS_UIA_CSHARP_SOURCE = String.raw`using System;
 using System.Collections.Generic;
@@ -346,310 +351,49 @@ export const WINDOWS_UIA_SOURCE_HASH = computeWindowsUiaSourceHash(
   WINDOWS_UIA_CSHARP_SOURCE,
 );
 
-export function buildWindowsUiaPowerShellScript(
-  csharpSource: string = WINDOWS_UIA_CSHARP_SOURCE,
-): string {
-  const safeSource = csharpSource.replace(/\r\n/g, "\n").trim();
-  return (
-    String.raw`& {
-[Console]::InputEncoding = [System.Text.Encoding]::UTF8
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-try {
-  [void][System.Reflection.Assembly]::Load('WindowsBase, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35')
-  [void][System.Reflection.Assembly]::Load('UIAutomationClient, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35')
-  [void][System.Reflection.Assembly]::Load('UIAutomationTypes, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35')
-} catch {
-  Add-Type -AssemblyName WindowsBase
-  Add-Type -AssemblyName UIAutomationClient
-  Add-Type -AssemblyName UIAutomationTypes
-}
-$src = @'
-` +
-    safeSource +
-    String.raw`
-'@
-function Test-SafePathNoReparse([string]$targetPath) {
-  if ([string]::IsNullOrWhiteSpace($targetPath)) { return $false }
-  if ($targetPath.IndexOf([char]0) -ge 0) { return $false }
-  if ($targetPath.StartsWith('\\') -or $targetPath.StartsWith('//')) { return $false }
-  if (-not [System.IO.Path]::IsPathRooted($targetPath)) { return $false }
-  $parts = $targetPath -split '[\\/]'
-  foreach ($part in $parts) {
-    if ($part -eq '..') { return $false }
-  }
-  $cur = $targetPath
-  while (-not [string]::IsNullOrEmpty($cur)) {
-    if ([System.IO.File]::Exists($cur) -or [System.IO.Directory]::Exists($cur)) {
-      try {
-        $attr = [System.IO.File]::GetAttributes($cur)
-        if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
-      } catch {
-        return $false
-      }
-    }
-    $parent = [System.IO.Path]::GetDirectoryName($cur)
-    if ($parent -eq $cur) { break }
-    $cur = $parent
-  }
-  return $true
-}
-function Test-LingerTypeLoaded([System.Reflection.Assembly]$asm) {
-  if ($null -eq $asm) { return $false }
-  $t = $asm.GetType('LingerPointUIA', $false)
-  if ($null -eq $t) { return $false }
-  foreach ($m in @('InitDpi', 'ElementAt', 'ListVisibleWindows', 'AdjustDepth', 'ExtractContext')) {
-    if ($null -eq $t.GetMethod($m)) { return $false }
-  }
-  return $true
-}
-function Test-PidAlive([int]$ownerPid) {
-  if ($ownerPid -le 0) { return $false }
-  try {
-    $null = [System.Diagnostics.Process]::GetProcessById($ownerPid)
-    return $true
-  } catch {
-    return $false
-  }
-}
-function Remove-StaleCacheArtifacts([string]$dirPath, [string]$currentSrcHash) {
-  try {
-    $staleCutoff = [System.DateTime]::UtcNow.AddMinutes(-2)
-    foreach ($subDir in [System.IO.Directory]::GetDirectories($dirPath, 'tmp-*')) {
-      if (-not (Test-SafePathNoReparse $subDir)) { continue }
-      $leaf = [System.IO.Path]::GetFileName($subDir)
-      $removeDir = $false
-      if ($leaf -match '^tmp-(\d+)-') {
-        $ownerPid = [int]$Matches[1]
-        if ($ownerPid -ne $PID -and (-not (Test-PidAlive $ownerPid) -or [System.IO.Directory]::GetLastWriteTimeUtc($subDir) -lt $staleCutoff)) {
-          $removeDir = $true
-        }
-      } elseif ([System.IO.Directory]::GetLastWriteTimeUtc($subDir) -lt $staleCutoff) {
-        $removeDir = $true
-      }
-      if ($removeDir) {
-        try { [System.IO.Directory]::Delete($subDir, $true) } catch {}
-      }
-    }
-    $currentPrefix = "linger-point-uia-$currentSrcHash-"
-    foreach ($entry in [System.IO.Directory]::GetFiles($dirPath, 'linger-point-uia-*')) {
-      if (-not (Test-SafePathNoReparse $entry)) { continue }
-      $leaf = [System.IO.Path]::GetFileName($entry)
-      if ($leaf.EndsWith('.tmp', [System.StringComparison]::OrdinalIgnoreCase)) {
-        $removeTmp = $false
-        if ($leaf -match '\.(\d+)\.[0-9a-f]+\.tmp$') {
-          $ownerPid = [int]$Matches[1]
-          if ($ownerPid -ne $PID -and (-not (Test-PidAlive $ownerPid) -or [System.IO.File]::GetLastWriteTimeUtc($entry) -lt $staleCutoff)) {
-            $removeTmp = $true
-          }
-        } elseif ([System.IO.File]::GetLastWriteTimeUtc($entry) -lt $staleCutoff) {
-          $removeTmp = $true
-        }
-        if ($removeTmp) {
-          try { [System.IO.File]::Delete($entry) } catch {}
-        }
-      } elseif ($leaf.EndsWith('.dll', [System.StringComparison]::OrdinalIgnoreCase) -and -not $leaf.StartsWith($currentPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-        try { [System.IO.File]::Delete($entry) } catch {}
-      }
-    }
-  } catch {}
-}
-$loaded = $false
-$cacheDir = $env:LINGER_POINT_CHAT_CACHE_DIR
-if (-not [string]::IsNullOrWhiteSpace($cacheDir) -and (Test-SafePathNoReparse $cacheDir)) {
-  try {
-    if (-not [System.IO.Directory]::Exists($cacheDir)) {
-      [void][System.IO.Directory]::CreateDirectory($cacheDir)
-    }
-    if ([System.IO.Directory]::Exists($cacheDir) -and (Test-SafePathNoReparse $cacheDir)) {
-      $sha = [System.Security.Cryptography.SHA256]::Create()
-      try {
-        $srcNorm = $src.Replace("` +
-    "`r`n" +
-    String.raw`", "` +
-    "`n" +
-    String.raw`").Trim()
-        $srcBytes = [System.Text.Encoding]::UTF8.GetBytes($srcNorm)
-        $srcHash = ([System.BitConverter]::ToString($sha.ComputeHash($srcBytes)).Replace('-', '').ToLowerInvariant()).Substring(0, 16)
-        $clrVer = [System.Environment]::Version.ToString()
-        $psVer = if ($null -ne $PSVersionTable -and $null -ne $PSVersionTable.PSVersion) { $PSVersionTable.PSVersion.ToString() } else { 'unknown' }
-        $procArch = try { [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant() } catch { '' }
-        if ($procArch -notin @('x64', 'x86', 'arm64')) {
-          $procArch = if ([IntPtr]::Size -eq 8) { 'x64' } else { 'x86' }
-        }
-        $ptrBits = [string]([IntPtr]::Size * 8)
-        $envBytes = [System.Text.Encoding]::UTF8.GetBytes("v2|$clrVer|$psVer|$procArch|$ptrBits|$srcNorm")
-        $envHash = ([System.BitConverter]::ToString($sha.ComputeHash($envBytes)).Replace('-', '').ToLowerInvariant()).Substring(0, 16)
-      } finally {
-        $sha.Dispose()
-      }
-      Remove-StaleCacheArtifacts $cacheDir $srcHash
-      $dllName = "linger-point-uia-$srcHash-$procArch-$envHash.dll"
-      $dllPath = [System.IO.Path]::Combine($cacheDir, $dllName)
-      $corruptTarget = $false
-      if ([System.IO.File]::Exists($dllPath) -and (Test-SafePathNoReparse $dllPath)) {
-        try {
-          $dllAttr = [System.IO.File]::GetAttributes($dllPath)
-          if (($dllAttr -band [System.IO.FileAttributes]::Directory) -eq 0) {
-            $raw = [System.IO.File]::ReadAllBytes($dllPath)
-            if ($raw.Length -ge 4096 -and $raw.Length -le 2097152 -and $raw[0] -eq 77 -and $raw[1] -eq 90) {
-              $asm = [System.Reflection.Assembly]::Load($raw)
-              if (Test-LingerTypeLoaded $asm) {
-                $loaded = $true
-              } else {
-                $corruptTarget = $true
-              }
-            } else {
-              $corruptTarget = $true
-            }
-          }
-        } catch {
-          $corruptTarget = $true
-        }
-      }
-      if ($corruptTarget -and [System.IO.File]::Exists($dllPath) -and (Test-SafePathNoReparse $dllPath)) {
-        try { [System.IO.File]::Delete($dllPath) } catch {}
-      }
-      if (-not $loaded) {
-        $compileTmpDir = [System.IO.Path]::Combine($cacheDir, "tmp-$PID-$([System.Guid]::NewGuid().ToString('N'))")
-        $tmpDll = [System.IO.Path]::Combine($compileTmpDir, "linger-point-uia-$srcHash-$procArch-$envHash.tmp")
-        $prevTemp = $env:TEMP
-        $prevTmp = $env:TMP
-        try {
-          [void][System.IO.Directory]::CreateDirectory($compileTmpDir)
-          if (Test-SafePathNoReparse $compileTmpDir) {
-            $env:TEMP = $compileTmpDir
-            $env:TMP = $compileTmpDir
-            $provider = New-Object Microsoft.CSharp.CSharpCodeProvider
-            try {
-              $cp = New-Object System.CodeDom.Compiler.CompilerParameters
-              $cp.GenerateExecutable = $false
-              $cp.GenerateInMemory = $false
-              $cp.IncludeDebugInformation = $false
-              $cp.CompilerOptions = '/optimize+'
-              $cp.OutputAssembly = $tmpDll
-              $cp.TempFiles = New-Object System.CodeDom.Compiler.TempFileCollection($compileTmpDir, $false)
-              [void]$cp.ReferencedAssemblies.Add([System.Diagnostics.Process].Assembly.Location)
-              [void]$cp.ReferencedAssemblies.Add([System.Collections.Generic.HashSet[int]].Assembly.Location)
-              [void]$cp.ReferencedAssemblies.Add([System.Windows.Rect].Assembly.Location)
-              [void]$cp.ReferencedAssemblies.Add([System.Windows.Automation.AutomationElement].Assembly.Location)
-              [void]$cp.ReferencedAssemblies.Add([System.Windows.Automation.ControlType].Assembly.Location)
-              $cr = $provider.CompileAssemblyFromSource($cp, $src)
-              if (-not $cr.Errors.HasErrors -and [System.IO.File]::Exists($tmpDll) -and (Test-SafePathNoReparse $tmpDll)) {
-                $compiledBytes = [System.IO.File]::ReadAllBytes($tmpDll)
-                if (Test-SafePathNoReparse $dllPath) {
-                  try {
-                    [System.IO.File]::Move($tmpDll, $dllPath)
-                  } catch {
-                    try { [System.IO.File]::Delete($tmpDll) } catch {}
-                  }
-                }
-                $asm = [System.Reflection.Assembly]::Load($compiledBytes)
-                if (Test-LingerTypeLoaded $asm) {
-                  $loaded = $true
-                }
-              }
-            } finally {
-              $provider.Dispose()
-            }
-          }
-        } catch {
-          # Fall back to in-memory compilation below.
-        } finally {
-          $env:TEMP = $prevTemp
-          $env:TMP = $prevTmp
-          if ([System.IO.File]::Exists($tmpDll)) {
-            try { [System.IO.File]::Delete($tmpDll) } catch {}
-          }
-          if ([System.IO.Directory]::Exists($compileTmpDir) -and (Test-SafePathNoReparse $compileTmpDir)) {
-            try { [System.IO.Directory]::Delete($compileTmpDir, $true) } catch {}
-          }
-        }
-      }
-    }
-  } catch {
-    # Fall back to in-memory compilation below.
-  }
-}
-if (-not $loaded) {
-  try {
-    Add-Type -TypeDefinition $src -ReferencedAssemblies WindowsBase,UIAutomationClient,UIAutomationTypes -ErrorAction Stop
-  } catch {
-    [Console]::Error.WriteLine("point-chat uia compile fallback failed: " + $_.Exception.Message)
-    exit 1
-  }
-}
-$uiaType = 'LingerPointUIA' -as [type]
-if ($null -eq $uiaType -or $null -eq $uiaType.GetMethod('InitDpi') -or $null -eq $uiaType.GetMethod('ElementAt')) {
-  [Console]::Error.WriteLine('point-chat uia helper type unavailable after load/compile')
-  exit 1
-}
-try {
-  [LingerPointUIA]::InitDpi()
-} catch {
-  [Console]::Error.WriteLine("point-chat uia InitDpi failed: " + $_.Exception.Message)
-  exit 1
-}
-[Console]::Out.WriteLine('{"ready":"linger-cg-query-v1"}')
-[Console]::Out.Flush()
-while ($null -ne ($line = [Console]::In.ReadLine())) {
-  if ([string]::IsNullOrWhiteSpace($line)) { continue }
-  $id = $null
-  try {
-    $req = $line | ConvertFrom-Json
-    $id = $req.id
-    $op = [string]$req.op
-    $ex = @()
-    if ($null -ne $req.exclude_pids) { $ex = [int[]]@($req.exclude_pids) }
-    if ($op -eq 'point_element_at') {
-      $res = [LingerPointUIA]::ElementAt($id, [double]$req.x, [double]$req.y, $ex)
-    } elseif ($op -eq 'point_list_windows') {
-      $bx = if ($null -ne $req.bounds) { [double]$req.bounds.x } else { 0.0 }
-      $by = if ($null -ne $req.bounds) { [double]$req.bounds.y } else { 0.0 }
-      $bw = if ($null -ne $req.bounds) { [double]$req.bounds.width } else { 0.0 }
-      $bh = if ($null -ne $req.bounds) { [double]$req.bounds.height } else { 0.0 }
-      $res = [LingerPointUIA]::ListVisibleWindows($id, $bx, $by, $bw, $bh, $ex)
-    } elseif ($op -eq 'point_adjust_depth') {
-      $res = [LingerPointUIA]::AdjustDepth($id, [string]$req.token, [int]$req.delta)
-    } elseif ($op -eq 'point_extract_context') {
-      $mc = if ($null -ne $req.max_chars) { [int]$req.max_chars } else { 3200 }
-      $ms = if ($null -ne $req.max_siblings) { [int]$req.max_siblings } else { 12 }
-      $tok = if ($null -ne $req.token) { [string]$req.token } else { '' }
-      $res = [LingerPointUIA]::ExtractContext($id, $tok, [double]$req.x, [double]$req.y, $ex, $mc, $ms)
-    } else {
-      $res = @{ id = $id; ok = $false; error = 'unsupported_op' }
-    }
-    [Console]::Out.WriteLine(($res | ConvertTo-Json -Compress -Depth 6))
-    [Console]::Out.Flush()
-  } catch {
-    [Console]::Out.WriteLine((@{ id = $id; ok = $true; found = $false } | ConvertTo-Json -Compress))
-    [Console]::Out.Flush()
-  }
-}
-}
-
-`
-  );
-}
-
 export const WINDOWS_UIA_PS_SCRIPT = buildWindowsUiaPowerShellScript(
   WINDOWS_UIA_CSHARP_SOURCE,
 );
 
-function isUncOrRelativePath(rawPath: string): boolean {
+const WIN_DRIVE_ROOTED_RE = /^[a-zA-Z]:[\\/]/;
+const WIN_NORMALIZED_ROOTED_RE = /^[a-zA-Z]:\\/;
+const DOUBLE_SLASH_PREFIX_RE = /^[\\/]{2}/;
+
+function isUncOrRelativePath(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   if (!rawPath || rawPath.includes("\0")) return true;
-  if (rawPath.startsWith("\\\\") || rawPath.startsWith("//")) return true;
+  if (DOUBLE_SLASH_PREFIX_RE.test(rawPath)) return true;
+  if (rawPath.indexOf(":", 2) !== -1) return true;
   if (rawPath.split(/[\\/]/).includes("..")) return true;
-  const isWinDrive = /^[a-zA-Z]:[\\/]/.test(rawPath);
-  const isPosixRoot = rawPath.startsWith("/");
-  return !isWinDrive && !isPosixRoot;
+  if (WIN_DRIVE_ROOTED_RE.test(rawPath)) return false;
+  if (platform === "win32") return true;
+  if (rawPath.startsWith("\\")) return true;
+  if (/^[a-zA-Z]:/.test(rawPath)) return true;
+  return !rawPath.startsWith("/");
 }
 
-export function isSafeWindowsCacheDir(cacheDir: string): boolean {
+export function isSafeWindowsCacheDir(
+  cacheDir: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   const trimmed = cacheDir.trim();
-  if (isUncOrRelativePath(trimmed)) return false;
+  if (isUncOrRelativePath(trimmed, platform)) return false;
 
-  const pathOps = /^[a-zA-Z]:[\\/]/.test(trimmed) ? path.win32 : path;
-  let current = pathOps.normalize(trimmed);
+  const isWinPath = WIN_DRIVE_ROOTED_RE.test(trimmed);
+  const pathOps = isWinPath ? path.win32 : path;
+  const normalized = pathOps.normalize(trimmed);
+  if (DOUBLE_SLASH_PREFIX_RE.test(normalized)) return false;
+  if (normalized.indexOf(":", 2) !== -1) return false;
+  if (
+    (isWinPath || platform === "win32") &&
+    !WIN_NORMALIZED_ROOTED_RE.test(normalized)
+  ) {
+    return false;
+  }
+
+  let current = normalized;
   for (;;) {
     try {
       const stat = lstatSync(current);
@@ -670,18 +414,34 @@ export function isSafeWindowsCacheDir(cacheDir: string): boolean {
 export function resolveWindowsUiaCacheDir(options: {
   readonly cacheDir?: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly platform?: NodeJS.Platform;
 }): string | undefined {
+  const platform = options.platform ?? process.platform;
   const explicit = options.cacheDir?.trim();
   if (explicit) {
-    return isSafeWindowsCacheDir(explicit) ? explicit : undefined;
+    return isSafeWindowsCacheDir(explicit, platform) ? explicit : undefined;
   }
   const env = options.env ?? process.env;
   const localAppData = env.LOCALAPPDATA?.trim();
-  if (!localAppData || isUncOrRelativePath(localAppData)) {
+  if (!localAppData || isUncOrRelativePath(localAppData, "win32")) {
     return undefined;
   }
   const candidate = path.win32.join(localAppData, "Linger", "point-chat-cache");
-  return isSafeWindowsCacheDir(candidate) ? candidate : undefined;
+  return isSafeWindowsCacheDir(candidate, "win32") ? candidate : undefined;
+}
+
+function isValidCachedSignatureFile(sigPath: string): boolean {
+  try {
+    const stat = lstatSync(sigPath);
+    return (
+      !stat.isSymbolicLink() &&
+      stat.isFile() &&
+      stat.size >= MIN_CACHED_SIG_BYTES &&
+      stat.size <= MAX_CACHED_SIG_BYTES
+    );
+  } catch {
+    return false;
+  }
 }
 
 function isValidCachedAssemblyFile(filePath: string): boolean {
@@ -695,7 +455,10 @@ function isValidCachedAssemblyFile(filePath: string): boolean {
     fd = openSync(filePath, "r");
     const header = Buffer.alloc(2);
     const read = readSync(fd, header, 0, 2, 0);
-    return read === 2 && header[0] === 0x4d && header[1] === 0x5a;
+    if (read !== 2 || header[0] !== 0x4d || header[1] !== 0x5a) {
+      return false;
+    }
+    return isValidCachedSignatureFile(`${filePath}.sig`);
   } catch {
     return false;
   } finally {
