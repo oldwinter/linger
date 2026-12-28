@@ -126,6 +126,7 @@ func TestPrecheckRejectsAbbreviatedAndChainedGitBeforeExecution(t *testing.T) {
 	}
 	runner := NewPrecheckRunner(PrecheckRunnerConfig{
 		Enabled: true,
+		WorkDir: dir,
 		BaseEnv: func() []string { return env },
 	})
 	control := "git grep -c TODO tracked.txt"
@@ -217,6 +218,7 @@ func TestPrecheckDisablesRepositoryGitDrivers(t *testing.T) {
 		}
 		runner := NewPrecheckRunner(PrecheckRunnerConfig{
 			Enabled: true,
+			WorkDir: dir,
 			BaseEnv: func() []string {
 				return []string{"HOME=" + dir, "PATH=" + filepath.Dir(git), "GIT_EXTERNAL_DIFF=./driver",
 					"GIT_CONFIG_GLOBAL=missing", "GIT_CONFIG_SYSTEM=missing"}
@@ -236,7 +238,7 @@ func TestPrecheckDisablesRepositoryGitDrivers(t *testing.T) {
 	setup("config", "filter.foo.clean", "./driver")
 	write(".gitattributes", "*.foo diff=foo filter=foo\n")
 	command := "git -C repo status"
-	res, err := runPrecheckCommand(t.Context(), command, 5*time.Second, []string{"HOME=" + home, "PATH=" + filepath.Dir(git)})
+	res, err := runPrecheckCommandWithWorkDir(t.Context(), command, 5*time.Second, []string{"HOME=" + home, "PATH=" + filepath.Dir(git)}, home)
 	if err != nil || !res.RejectedByPolicy {
 		t.Fatalf("repository filter check: %+v, %v", res, err)
 	}
@@ -322,13 +324,22 @@ func TestPrecheckRunnerHardensGitInvocationArgsAndEnv(t *testing.T) {
 		t.Fatalf("write fake git: %v", err)
 	}
 
+	workDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workDir, ".git"), 0o700); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write .git/HEAD: %v", err)
+	}
+
 	runner := NewPrecheckRunner(PrecheckRunnerConfig{
 		Enabled: true,
 		Timeout: 5 * time.Second,
+		WorkDir: workDir,
 		BaseEnv: func() []string {
 			return []string{
 				"PATH=" + binDir + ":/usr/bin:/bin",
-				"HOME=" + t.TempDir(),
+				"HOME=" + workDir,
 			}
 		},
 	})
