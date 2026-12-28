@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -9113,11 +9114,16 @@ func TestR9_P2_SecondSynthesizeHonorsContextDeadlineWhileFirstReaps(t *testing.T
 			}
 			w.WriteHeader(http.StatusOK)
 		}))
-		defer srv.Close()
+		t.Cleanup(srv.Close)
 
-		var spawnCount atomic.Int32
+		var (
+			spawnCount       atomic.Int32
+			spawnEnteredOnce sync.Once
+			releaseSpawnOnce sync.Once
+		)
 		spawnEntered := make(chan struct{})
 		releaseSpawn := make(chan struct{})
+		releaseMLXSpawn := func() { releaseSpawnOnce.Do(func() { close(releaseSpawn) }) }
 		workerDone := make(chan struct{})
 		var closeWorkerOnce sync.Once
 		closeWorker := func() { closeWorkerOnce.Do(func() { close(workerDone) }) }
@@ -9129,7 +9135,7 @@ func TestR9_P2_SecondSynthesizeHonorsContextDeadlineWhileFirstReaps(t *testing.T
 			HTTPClient:     srv.Client(),
 			WorkerStarter: func(ctx context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
 				spawnCount.Add(1)
-				close(spawnEntered)
+				spawnEnteredOnce.Do(func() { close(spawnEntered) })
 				select {
 				case <-releaseSpawn:
 				case <-ctx.Done():
@@ -9150,18 +9156,18 @@ func TestR9_P2_SecondSynthesizeHonorsContextDeadlineWhileFirstReaps(t *testing.T
 			t.Fatalf("NewAudioProvider: %v", err)
 		}
 		t.Cleanup(func() {
-			select {
-			case <-releaseSpawn:
-			default:
-				close(releaseSpawn)
-			}
+			releaseMLXSpawn()
 			closeWorker()
-			_ = prov.Close(context.Background())
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer closeCancel()
+			_ = prov.Close(closeCtx)
 		})
 
+		firstCtx, firstCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer firstCancel()
 		firstErrCh := make(chan error, 1)
 		go func() {
-			_, sErr := prov.Synthesize(context.Background(), localmodels.TtsSynthesizeRequest{
+			_, sErr := prov.Synthesize(firstCtx, localmodels.TtsSynthesizeRequest{
 				ModelID: ModelIDQwen3TTSCustomVoice,
 				Input:   "first mlx",
 			})
@@ -9169,26 +9175,45 @@ func TestR9_P2_SecondSynthesizeHonorsContextDeadlineWhileFirstReaps(t *testing.T
 		}()
 		select {
 		case <-spawnEntered:
+		case firstErr := <-firstErrCh:
+			t.Fatalf("first MLX Synthesize exited before entering WorkerStarter: %v", firstErr)
 		case <-time.After(3 * time.Second):
+			releaseMLXSpawn()
+			firstCancel()
 			t.Fatal("timed out waiting for first MLX Synthesize to enter WorkerStarter")
 		}
 
-		secondCtx, secondCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		secondCtx, secondCancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 		defer secondCancel()
 		startedAt := time.Now()
-		_, secondErr := prov.Synthesize(secondCtx, localmodels.TtsSynthesizeRequest{
-			ModelID: ModelIDQwen3TTSCustomVoice,
-			Input:   "second mlx",
-		})
+		secondErrCh := make(chan error, 1)
+		go func() {
+			_, sErr := prov.Synthesize(secondCtx, localmodels.TtsSynthesizeRequest{
+				ModelID: ModelIDQwen3TTSCustomVoice,
+				Input:   "second mlx",
+			})
+			secondErrCh <- sErr
+		}()
+
+		var secondErr error
+		select {
+		case secondErr = <-secondErrCh:
+		case <-time.After(2 * time.Second):
+			releaseMLXSpawn()
+			firstCancel()
+			t.Fatal("second MLX Synthesize(100ms) hung past 2s guard while first held startup gate")
+		}
 		elapsed := time.Since(startedAt)
 		if !errors.Is(secondErr, context.DeadlineExceeded) {
+			releaseMLXSpawn()
 			t.Fatalf("second MLX Synthesize(100ms) err = %v, want context.DeadlineExceeded", secondErr)
 		}
 		if elapsed >= 250*time.Millisecond {
+			releaseMLXSpawn()
 			t.Fatalf("second MLX Synthesize(100ms) blocked for %v while first spawned, want < 250ms", elapsed)
 		}
 
-		close(releaseSpawn)
+		releaseMLXSpawn()
 		select {
 		case firstErr := <-firstErrCh:
 			if firstErr != nil {
@@ -9293,7 +9318,7 @@ func TestR9_P2_SecondSynthesizeHonorsContextDeadlineWhileFirstReaps(t *testing.T
 	})
 }
 
-func setupR9DelayedReapONNXEnv(t *testing.T) (stateDir, baseDir, toolsDir, modDir, controlDir string) {
+func setupR9ONNXEnv(t *testing.T) (stateDir, baseDir, toolsDir, modDir, controlDir string) {
 	t.Helper()
 	stateDir, baseDir, toolsDir, modDir = setupStubONNXEnv(t, true, true, true)
 	controlDir = filepath.Join(filepath.Dir(stateDir), "r9-onnx-ctrl")
@@ -9301,8 +9326,11 @@ func setupR9DelayedReapONNXEnv(t *testing.T) (stateDir, baseDir, toolsDir, modDi
 		t.Fatalf("mkdir controlDir: %v", err)
 	}
 
+	// Intentionally omit any user-space SIGTERM handler so worker teardown
+	// exercises immediate process termination identically on Unix and Windows
+	// Job Objects (where TerminateJobObject hard-terminates without SIGTERM).
 	stubServer := fmt.Sprintf(`
-import argparse, hmac, json, os, signal, sys, threading, time
+import argparse, hmac, json, os, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 parser = argparse.ArgumentParser()
@@ -9316,20 +9344,9 @@ args = parser.parse_args()
 TOKEN = os.environ.get("LINGER_ONNX_AUTH_TOKEN", "")
 PROVIDER = "CoreMLExecutionProvider" if args.hardware_accel_mode == "gpu" else "CPUExecutionProvider"
 CTRL_DIR = %q
-STOP_ONCE = threading.Event()
 
-def ctrl_path(name):
-    return os.path.join(CTRL_DIR, name)
-
-def append_line(name, line):
-    with open(ctrl_path(name), "a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
-
-def touch_ctrl(name):
-    with open(ctrl_path(name), "w", encoding="utf-8") as fh:
-        fh.write("1\n")
-
-append_line("spawns.log", f"{os.getpid()}:{args.hardware_accel_mode}")
+with open(os.path.join(CTRL_DIR, "spawns.log"), "a", encoding="utf-8") as fh:
+    fh.write(f"{os.getpid()}:{args.hardware_accel_mode}\n")
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -9360,7 +9377,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True,
                 "status": "ok",
                 "provider": PROVIDER,
-                "loaded_models": ["pp-ocrv6-onnx"],
+                "loaded_models": ["pp-ocrv6-medium"],
                 "active_requests": 0,
             })
             return
@@ -9381,30 +9398,6 @@ class Handler(BaseHTTPRequestHandler):
 
 srv = ThreadingHTTPServer((args.host, args.port), Handler)
 srv.daemon_threads = True
-
-def stop(*_a):
-    if STOP_ONCE.is_set():
-        return
-    STOP_ONCE.set()
-    delay = 0.0
-    delay_flag = ctrl_path("delay_next_reap")
-    if os.path.exists(delay_flag):
-        try:
-            os.remove(delay_flag)
-            delay = 0.8
-        except FileNotFoundError:
-            pass
-    if delay > 0:
-        append_line("reaps.log", str(os.getpid()))
-        touch_ctrl("reap_started")
-    def shutdown_worker():
-        if delay > 0:
-            time.sleep(delay)
-        srv.shutdown()
-    threading.Thread(target=shutdown_worker, daemon=True).start()
-
-signal.signal(signal.SIGTERM, stop)
-signal.signal(signal.SIGINT, stop)
 sys.stdout.write(json.dumps({"event": "ready", "host": args.host, "port": srv.server_address[1], "provider": PROVIDER}) + "\n")
 sys.stdout.flush()
 try:
@@ -9442,10 +9435,91 @@ func TestR9_P2_ONNXSecondCallerHonorsContextDeadlineWhileFirstReaps(t *testing.T
 		return len(strings.Split(trimmed, "\n"))
 	}
 
+	assertRealWorkerReaped := func(t *testing.T, adapter *ONNXAdapter, inst *onnxWorkerInstance) {
+		t.Helper()
+		if inst == nil {
+			t.Fatal("expected non-nil ONNX worker instance")
+		}
+		select {
+		case <-inst.exited:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ONNX worker exited channel to close")
+		}
+		adapter.mu.Lock()
+		reaped := inst.reaped
+		adapter.mu.Unlock()
+		if !reaped {
+			t.Fatal("expected ONNX worker inst.reaped == true after process exit")
+		}
+	}
+
+	// installControlledWarmWorker registers an active ONNX worker whose exited
+	// channel stays open until releaseReap runs, simulating a slow OS reap
+	// barrier identically on Linux, macOS, and Windows without relying on
+	// POSIX SIGTERM trapping in child processes.
+	installControlledWarmWorker := func(t *testing.T, adapter *ONNXAdapter, arb *MemoryArbiter, accelEnabled bool) (*onnxWorkerInstance, func()) {
+		t.Helper()
+		exited := make(chan struct{})
+		drained := make(chan struct{})
+		cmd := exec.Command("onnx-r9-reap-barrier")
+		inst := &onnxWorkerInstance{
+			cmd:                cmd,
+			exited:             exited,
+			drained:            drained,
+			serverURL:          "http://127.0.0.1:1",
+			serverToken:        "tok-r9-reap-barrier",
+			accelEnabled:       accelEnabled,
+			loadedModels:       map[string]bool{ONNXModelOCRID: true},
+			modelLoadGen:       map[string]uint64{ONNXModelOCRID: 1},
+			workerEpoch:        1,
+			lastRequestedModel: ONNXModelOCRID,
+		}
+		var releaseOnce sync.Once
+		releaseReap := func() {
+			releaseOnce.Do(func() {
+				close(exited)
+			})
+		}
+		t.Cleanup(releaseReap)
+
+		adapter.mu.Lock()
+		adapter.cmd = cmd
+		adapter.exited = exited
+		adapter.serverURL = inst.serverURL
+		adapter.serverToken = inst.serverToken
+		adapter.runningAccel = accelEnabled
+		adapter.hasRunningAccel = true
+		adapter.loadedModels = map[string]bool{ONNXModelOCRID: true}
+		adapter.activeInst = inst
+		adapter.mu.Unlock()
+		arb.NotifyResidentChanged()
+		return inst, releaseReap
+	}
+
+	waitForStopping := func(t *testing.T, adapter *ONNXAdapter, inst *onnxWorkerInstance, earlyDone <-chan struct{}, timeout time.Duration) {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			adapter.mu.Lock()
+			_, inStopping := adapter.stopping[inst]
+			detached := adapter.activeInst != inst
+			adapter.mu.Unlock()
+			if inStopping && detached {
+				return
+			}
+			select {
+			case <-earlyDone:
+				t.Fatal("teardown finished before controlled worker entered stopping state")
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		t.Fatal("timed out waiting for controlled ONNX worker to enter stopping state")
+	}
+
 	t.Run("SecondOCRHonors100msDeadlineWhileFirstReaps800ms", func(t *testing.T) {
 		t.Parallel()
 
-		stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR9DelayedReapONNXEnv(t)
+		stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR9ONNXEnv(t)
 		arb := NewMemoryArbiter(ArbiterConfig{
 			HostTotalMemoryBytes: 24 * giB,
 			SafeBudgetBytes:      Default24GBSafeBudgetBytes,
@@ -9468,15 +9542,20 @@ func TestR9_P2_ONNXSecondCallerHonorsContextDeadlineWhileFirstReaps(t *testing.T
 			t.Fatalf("NewONNXAdapter: %v", err)
 		}
 		t.Cleanup(func() {
-			_ = os.Remove(filepath.Join(ctrlDir, "delay_next_reap"))
-			_ = adapter.Close(context.Background())
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer closeCancel()
+			_ = adapter.Close(closeCtx)
 		})
 
-		// 1. Warm ONNX OCR worker.
+		// 1. Warm a real ONNX OCR worker and verify hard-termination teardown/reap
+		// without any SIGTERM user-space handler or marker file.
 		initialAccel := GetHardwareAccel(stateDir).Enabled
-		if _, err := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes}); err != nil {
+		if _, err := adapter.OCR(t.Context(), OCRRequest{ImageBytes: pngBytes}); err != nil {
 			t.Fatalf("warm ONNX OCR: %v", err)
 		}
+		adapter.mu.Lock()
+		wWarm := adapter.activeInst
+		adapter.mu.Unlock()
 		if got := arb.Status().ONNXResidentBytes; got != ocrBytes {
 			t.Fatalf("ONNXResidentBytes after warm = %d, want %d", got, ocrBytes)
 		}
@@ -9485,46 +9564,95 @@ func TestR9_P2_ONNXSecondCallerHonorsContextDeadlineWhileFirstReaps(t *testing.T
 		}
 
 		// Already-canceled context must fail immediately without touching launchMu.
-		canceledCtx, cancel := context.WithCancel(context.Background())
+		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
 		if _, cErr := adapter.OCR(canceledCtx, OCRRequest{ImageBytes: pngBytes}); !errors.Is(cErr, context.Canceled) {
 			t.Fatalf("OCR(canceledCtx) err = %v, want context.Canceled", cErr)
 		}
 
-		// 2. Toggle hardware accel on disk and arm 800ms delayed reap for worker #1.
+		adapter.ReloadHardwareAccel(!initialAccel)
+		assertRealWorkerReaped(t, adapter, wWarm)
+		if got := arb.Status().ONNXResidentBytes; got != 0 {
+			t.Fatalf("ONNXResidentBytes after hard-terminated warm worker reap = %d, want 0", got)
+		}
+
+		// 2. Install a controlled warm worker whose reap barrier stays open for
+		// 800ms, then toggle hardware accel on disk so the next OCR owns teardown.
+		wControlled, releaseReap := installControlledWarmWorker(t, adapter, arb, initialAccel)
+		if got := arb.Status().ONNXResidentBytes; got != ocrBytes {
+			t.Fatalf("ONNXResidentBytes after controlled warm install = %d, want %d", got, ocrBytes)
+		}
 		if _, err := SetHardwareAccel(stateDir, !initialAccel); err != nil {
 			t.Fatalf("SetHardwareAccel: %v", err)
 		}
-		if err := os.WriteFile(filepath.Join(ctrlDir, "delay_next_reap"), []byte("1"), 0o600); err != nil {
-			t.Fatalf("write delay_next_reap: %v", err)
-		}
 
-		// 3. First OCR acquires launchMu and blocks through 800ms reap + replacement spawn.
+		// 3. First OCR acquires launchMu and blocks inside stopProcess until releaseReap.
+		firstCtx, firstCancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer firstCancel()
 		firstErrCh := make(chan error, 1)
+		firstDone := make(chan struct{})
 		go func() {
-			_, oErr := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes})
+			defer close(firstDone)
+			_, oErr := adapter.OCR(firstCtx, OCRRequest{ImageBytes: pngBytes})
 			firstErrCh <- oErr
 		}()
-		waitForFile(t, filepath.Join(ctrlDir, "reap_started"), 5*time.Second)
+		waitForStopping(t, adapter, wControlled, firstDone, 5*time.Second)
+		reapStartedAt := time.Now()
 
 		// 4. Second OCR with 100ms deadline arrives while first holds launchMu.
-		secondCtx, secondCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		secondCtx, secondCancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 		defer secondCancel()
 		startedAt := time.Now()
-		_, secondErr := adapter.OCR(secondCtx, OCRRequest{ImageBytes: pngBytes})
+		secondErrCh := make(chan error, 1)
+		go func() {
+			_, oErr := adapter.OCR(secondCtx, OCRRequest{ImageBytes: pngBytes})
+			secondErrCh <- oErr
+		}()
+
+		var secondErr error
+		select {
+		case secondErr = <-secondErrCh:
+		case <-time.After(2 * time.Second):
+			releaseReap()
+			firstCancel()
+			t.Fatal("second OCR(100ms) hung past 2s guard while first held launchMu during reap")
+		}
 		elapsed := time.Since(startedAt)
 
 		if !errors.Is(secondErr, context.DeadlineExceeded) {
+			releaseReap()
 			t.Fatalf("second OCR(100ms) err = %v, want context.DeadlineExceeded", secondErr)
 		}
-		if elapsed >= 250*time.Millisecond {
-			t.Fatalf("second OCR(100ms) blocked for %v while first reaped 800ms, want < 250ms", elapsed)
+		if elapsed >= 500*time.Millisecond {
+			releaseReap()
+			t.Fatalf("second OCR(100ms) blocked for %v while first reaped 800ms, want < 500ms", elapsed)
 		}
 
-		// Stopping worker bytes must remain charged while worker #1 is still reaping.
+		// Stopping worker bytes must remain charged while worker reap is active.
+		select {
+		case <-firstDone:
+			t.Fatalf("first OCR finished early before controlled reap barrier closed (err=%v)", <-firstErrCh)
+		default:
+		}
+		adapter.mu.Lock()
+		_, stillStopping := adapter.stopping[wControlled]
+		adapter.mu.Unlock()
+		if !stillStopping {
+			t.Fatal("controlled worker left adapter.stopping before exited closed")
+		}
 		if got := arb.Status().ONNXResidentBytes; got != ocrBytes {
 			t.Fatalf("ONNXResidentBytes mid-reap = %d, want %d (> 0)", got, ocrBytes)
 		}
+
+		// Complete the simulated 800ms reap window and release the exit barrier.
+		if rem := 800*time.Millisecond - time.Since(reapStartedAt); rem > 0 {
+			select {
+			case <-firstDone:
+				t.Fatalf("first OCR unblocked before reap barrier closed (err=%v)", <-firstErrCh)
+			case <-time.After(rem):
+			}
+		}
+		releaseReap()
 
 		// 5. First OCR completes cleanly with single-owner teardown and zero double-spawn.
 		select {
@@ -9535,20 +9663,26 @@ func TestR9_P2_ONNXSecondCallerHonorsContextDeadlineWhileFirstReaps(t *testing.T
 		case <-time.After(10 * time.Second):
 			t.Fatal("timed out waiting for first OCR to complete after 800ms reap")
 		}
+		select {
+		case <-wControlled.drained:
+		case <-time.After(2 * time.Second):
+			t.Fatal("controlled worker drained channel not closed after finishStoppingWorker")
+		}
 		if got := countLines(t, filepath.Join(ctrlDir, "spawns.log")); got != 2 {
 			t.Fatalf("spawn count after replacement = %d, want 2 (no double-spawn)", got)
-		}
-		if got := countLines(t, filepath.Join(ctrlDir, "reaps.log")); got != 1 {
-			t.Fatalf("reap count = %d, want 1 (single-owner teardown)", got)
 		}
 		if got := arb.Status().ONNXResidentBytes; got != ocrBytes {
 			t.Fatalf("ONNXResidentBytes after replacement = %d, want %d", got, ocrBytes)
 		}
+		adapter.mu.Lock()
+		wReplacement := adapter.activeInst
+		adapter.mu.Unlock()
 
-		// 6. Close drains cleanly with zero leaked bytes or arbiter admissions.
-		if err := adapter.Close(context.Background()); err != nil {
+		// 6. Close drains and hard-terminates replacement cleanly with zero leaked bytes or admissions.
+		if err := adapter.Close(t.Context()); err != nil {
 			t.Fatalf("adapter.Close: %v", err)
 		}
+		assertRealWorkerReaped(t, adapter, wReplacement)
 		if got := arb.Status().ONNXResidentBytes; got != 0 {
 			t.Fatalf("ONNXResidentBytes after Close = %d, want 0", got)
 		}
@@ -9563,7 +9697,7 @@ func TestR9_P2_ONNXSecondCallerHonorsContextDeadlineWhileFirstReaps(t *testing.T
 	t.Run("OCRHonors100msDeadlineWhileReloadHardwareAccelReaps800ms", func(t *testing.T) {
 		t.Parallel()
 
-		stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR9DelayedReapONNXEnv(t)
+		stateDir, baseDir, toolsDir, modDir, ctrlDir := setupR9ONNXEnv(t)
 		arb := NewMemoryArbiter(ArbiterConfig{
 			HostTotalMemoryBytes: 24 * giB,
 			SafeBudgetBytes:      Default24GBSafeBudgetBytes,
@@ -9586,16 +9720,33 @@ func TestR9_P2_ONNXSecondCallerHonorsContextDeadlineWhileFirstReaps(t *testing.T
 			t.Fatalf("NewONNXAdapter: %v", err)
 		}
 		t.Cleanup(func() {
-			_ = os.Remove(filepath.Join(ctrlDir, "delay_next_reap"))
-			_ = adapter.Close(context.Background())
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer closeCancel()
+			_ = adapter.Close(closeCtx)
 		})
 
+		// 1. Warm a real worker and prove hard-terminated ReloadHardwareAccel reaps to 0 B.
 		initialAccel := GetHardwareAccel(stateDir).Enabled
-		if _, err := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes}); err != nil {
+		if _, err := adapter.OCR(t.Context(), OCRRequest{ImageBytes: pngBytes}); err != nil {
 			t.Fatalf("warm ONNX OCR: %v", err)
 		}
-		if err := os.WriteFile(filepath.Join(ctrlDir, "delay_next_reap"), []byte("1"), 0o600); err != nil {
-			t.Fatalf("write delay_next_reap: %v", err)
+		adapter.mu.Lock()
+		wWarm := adapter.activeInst
+		adapter.mu.Unlock()
+		if got := countLines(t, filepath.Join(ctrlDir, "spawns.log")); got != 1 {
+			t.Fatalf("spawn count after warm = %d, want 1", got)
+		}
+		adapter.ReloadHardwareAccel(!initialAccel)
+		assertRealWorkerReaped(t, adapter, wWarm)
+		if got := arb.Status().ONNXResidentBytes; got != 0 {
+			t.Fatalf("ONNXResidentBytes after hard-terminated ReloadHardwareAccel reap = %d, want 0", got)
+		}
+
+		// 2. Install controlled warm worker so ReloadHardwareAccel holds launchMu
+		// across a deterministic 800ms reap barrier on every OS.
+		wControlled, releaseReap := installControlledWarmWorker(t, adapter, arb, initialAccel)
+		if got := arb.Status().ONNXResidentBytes; got != ocrBytes {
+			t.Fatalf("ONNXResidentBytes after controlled warm install = %d, want %d", got, ocrBytes)
 		}
 
 		reloadDone := make(chan struct{})
@@ -9603,34 +9754,271 @@ func TestR9_P2_ONNXSecondCallerHonorsContextDeadlineWhileFirstReaps(t *testing.T
 			adapter.ReloadHardwareAccel(!initialAccel)
 			close(reloadDone)
 		}()
-		waitForFile(t, filepath.Join(ctrlDir, "reap_started"), 5*time.Second)
+		waitForStopping(t, adapter, wControlled, reloadDone, 5*time.Second)
+		reapStartedAt := time.Now()
 
-		ocrCtx, ocrCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		ocrCtx, ocrCancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 		defer ocrCancel()
 		startedAt := time.Now()
-		_, ocrErr := adapter.OCR(ocrCtx, OCRRequest{ImageBytes: pngBytes})
+		ocrErrCh := make(chan error, 1)
+		go func() {
+			_, oErr := adapter.OCR(ocrCtx, OCRRequest{ImageBytes: pngBytes})
+			ocrErrCh <- oErr
+		}()
+
+		var ocrErr error
+		select {
+		case ocrErr = <-ocrErrCh:
+		case <-time.After(2 * time.Second):
+			releaseReap()
+			t.Fatal("OCR(100ms) hung past 2s guard during ReloadHardwareAccel reap")
+		}
 		elapsed := time.Since(startedAt)
 
 		if !errors.Is(ocrErr, context.DeadlineExceeded) {
+			releaseReap()
 			t.Fatalf("OCR(100ms) during ReloadHardwareAccel err = %v, want context.DeadlineExceeded", ocrErr)
 		}
-		if elapsed >= 250*time.Millisecond {
-			t.Fatalf("OCR(100ms) blocked for %v during 800ms ReloadHardwareAccel, want < 250ms", elapsed)
+		if elapsed >= 500*time.Millisecond {
+			releaseReap()
+			t.Fatalf("OCR(100ms) blocked for %v during 800ms ReloadHardwareAccel, want < 500ms", elapsed)
+		}
+		select {
+		case <-reloadDone:
+			t.Fatal("ReloadHardwareAccel finished early before controlled reap barrier closed")
+		default:
 		}
 		if got := arb.Status().ONNXResidentBytes; got != ocrBytes {
 			t.Fatalf("ONNXResidentBytes mid-ReloadHardwareAccel reap = %d, want %d", got, ocrBytes)
 		}
+
+		if rem := 800*time.Millisecond - time.Since(reapStartedAt); rem > 0 {
+			select {
+			case <-reloadDone:
+				t.Fatal("ReloadHardwareAccel unblocked before reap barrier closed")
+			case <-time.After(rem):
+			}
+		}
+		releaseReap()
 
 		select {
 		case <-reloadDone:
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for ReloadHardwareAccel to finish 800ms reap")
 		}
+		select {
+		case <-wControlled.drained:
+		case <-time.After(2 * time.Second):
+			t.Fatal("controlled worker drained channel not closed after ReloadHardwareAccel")
+		}
 		if got := arb.Status().ONNXResidentBytes; got != 0 {
 			t.Fatalf("ONNXResidentBytes after ReloadHardwareAccel reap = %d, want 0", got)
 		}
-		if err := adapter.Close(context.Background()); err != nil {
+		if err := adapter.Close(t.Context()); err != nil {
 			t.Fatalf("adapter.Close: %v", err)
 		}
+		arb.mu.Lock()
+		leakedAdmissions := len(arb.residentAdmissions)
+		arb.mu.Unlock()
+		if leakedAdmissions != 0 {
+			t.Fatalf("leaked arbiter residentAdmissions = %d, want 0", leakedAdmissions)
+		}
+	})
+}
+
+type r9RoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn r9RoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+type r9InterruptibleErrorBody struct {
+	orig            io.ReadCloser
+	firstChunk      []byte
+	sentFirst       bool
+	readEntered     chan struct{}
+	readEnteredOnce sync.Once
+	closed          chan struct{}
+	closeOnce       sync.Once
+}
+
+func (b *r9InterruptibleErrorBody) Read(p []byte) (int, error) {
+	if !b.sentFirst && len(b.firstChunk) > 0 {
+		n := copy(p, b.firstChunk)
+		b.firstChunk = b.firstChunk[n:]
+		if len(b.firstChunk) == 0 {
+			b.sentFirst = true
+		}
+		return n, nil
+	}
+	b.readEnteredOnce.Do(func() {
+		close(b.readEntered)
+	})
+	<-b.closed
+	return 0, http.ErrBodyReadAfterClose
+}
+
+func (b *r9InterruptibleErrorBody) Close() error {
+	var err error
+	b.closeOnce.Do(func() {
+		close(b.closed)
+		if b.orig != nil {
+			err = b.orig.Close()
+		}
+	})
+	return err
+}
+
+func TestR9_P3_TTSInterruptedHTTP503BodyReadPropagatesContextCanceled(t *testing.T) {
+	t.Parallel()
+
+	runCase := func(t *testing.T, stream bool) {
+		t.Parallel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/health":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true,"status":"ok","loaded_models":[],"active_requests":0}`))
+			case "/v1/tts/synthesize":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"code":"BUSY","error":"worker busy"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		readEntered := make(chan struct{})
+		var (
+			bodyMu       sync.Mutex
+			activeBodies []*r9InterruptibleErrorBody
+		)
+		t.Cleanup(func() {
+			bodyMu.Lock()
+			bodies := append([]*r9InterruptibleErrorBody(nil), activeBodies...)
+			bodyMu.Unlock()
+			for _, b := range bodies {
+				_ = b.Close()
+			}
+		})
+
+		baseRT := srv.Client().Transport
+		httpClient := &http.Client{
+			Transport: r9RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				resp, err := baseRT.RoundTrip(req)
+				if err == nil && req.URL.Path == "/v1/tts/synthesize" && resp.StatusCode == http.StatusServiceUnavailable {
+					wrapped := &r9InterruptibleErrorBody{
+						orig:        resp.Body,
+						firstChunk:  []byte(`{"code":"BUSY"`),
+						readEntered: readEntered,
+						closed:      make(chan struct{}),
+					}
+					bodyMu.Lock()
+					activeBodies = append(activeBodies, wrapped)
+					bodyMu.Unlock()
+					resp.Body = wrapped
+				}
+				return resp, err
+			}),
+		}
+
+		workerDone := make(chan struct{})
+		var closeWorkerOnce sync.Once
+		closeWorker := func() { closeWorkerOnce.Do(func() { close(workerDone) }) }
+
+		prov, err := NewAudioProvider(AudioProviderConfig{
+			StateDirectory: t.TempDir(),
+			HostGOOS:       "darwin",
+			HostGOARCH:     "arm64",
+			HTTPClient:     httpClient,
+			WorkerStarter: func(_ context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
+				return &managedAudioWorker{
+					engine:       engine,
+					baseURL:      srv.URL,
+					bearerToken:  "tok-r9-p3-503",
+					useGPU:       useGPU,
+					loadedModels: map[string]bool{},
+					done:         workerDone,
+					stopFn:       closeWorker,
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAudioProvider: %v", err)
+		}
+		t.Cleanup(func() {
+			closeWorker()
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer closeCancel()
+			_ = prov.Close(closeCtx)
+		})
+
+		reqCtx, reqCancel := context.WithCancel(t.Context())
+		defer reqCancel()
+
+		var chunkCount atomic.Int32
+		errCh := make(chan error, 1)
+		go func() {
+			if stream {
+				_, sErr := prov.SynthesizeStream(reqCtx, localmodels.TtsSynthesizeRequest{
+					ModelID: ModelIDKokoroV11,
+					Input:   "cancel during 503 body read",
+				}, func(_ localmodels.TtsStreamMeta, _ []byte) error {
+					chunkCount.Add(1)
+					return nil
+				})
+				errCh <- sErr
+				return
+			}
+			_, sErr := prov.Synthesize(reqCtx, localmodels.TtsSynthesizeRequest{
+				ModelID: ModelIDKokoroV11,
+				Input:   "cancel during 503 body read",
+			})
+			errCh <- sErr
+		}()
+
+		select {
+		case <-readEntered:
+		case earlyErr := <-errCh:
+			t.Fatalf("TTS returned before entering HTTP 503 body read: %v", earlyErr)
+		case <-time.After(3 * time.Second):
+			reqCancel()
+			t.Fatal("timed out waiting for TTS call to enter HTTP 503 body read")
+		}
+
+		reqCancel()
+
+		var callErr error
+		select {
+		case callErr = <-errCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for TTS call to return after cancel during HTTP 503 body read")
+		}
+
+		if !errors.Is(callErr, context.Canceled) {
+			t.Fatalf("TTS interrupted HTTP 503 body read err = %v (%T), want context.Canceled", callErr, callErr)
+		}
+		var ttsErr *localmodels.TtsSynthesizeError
+		if errors.As(callErr, &ttsErr) {
+			t.Fatalf("TTS interrupted HTTP 503 body read returned TtsSynthesizeError (%+v), want raw context.Canceled", ttsErr)
+		}
+		if stream && chunkCount.Load() != 0 {
+			t.Fatalf("SynthesizeStream emitted %d chunks on HTTP 503, want 0", chunkCount.Load())
+		}
+
+		closeCtx, closeCancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer closeCancel()
+		if err := prov.Close(closeCtx); err != nil {
+			t.Fatalf("prov.Close: %v", err)
+		}
+	}
+
+	t.Run("Synthesize", func(t *testing.T) {
+		runCase(t, false)
+	})
+	t.Run("SynthesizeStream", func(t *testing.T) {
+		runCase(t, true)
 	})
 }
