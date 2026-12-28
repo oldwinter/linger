@@ -385,9 +385,20 @@ export class Crew {
     const floorVisible = options?.floorVisible;
     const selectedPerson = selected ? this.people.get(selected) : undefined;
     const hoverPerson = hover ? this.people.get(hover) : undefined;
+    const activeSiblings = new Set<string>();
+    if (selectedPerson) {
+      for (const sibling of selectedPerson.slot.siblings)
+        activeSiblings.add(sibling);
+    }
+    if (hoverPerson) {
+      for (const sibling of hoverPerson.slot.siblings)
+        activeSiblings.add(sibling);
+    }
+    const maxFocusY = focus === null ? Infinity : elevation(focus) + 0.1;
 
     for (const p of this.people.values()) {
       const { group, slot: s } = p,
+        pos = group.position,
         desk = this.tower.desks.get(s.key);
       if (!desk) continue;
       const treat = target && target !== s.key ? null : perk;
@@ -410,7 +421,7 @@ export class Crew {
         this.passenger = p;
       }
       if (reduce && p.path) {
-        group.position.set(s.x, elevation(s.floor), s.z);
+        pos.set(s.x, elevation(s.floor), s.z);
         p.path = undefined;
         this.passenger = undefined;
         moving = true;
@@ -434,24 +445,20 @@ export class Crew {
             p.pause = 5.5;
           }
         } else if (p.pause <= 0) {
-          const distance = group.position.distanceTo(next),
-            vertical = Math.abs(group.position.y - next.y) > 0.001;
+          const distance = pos.distanceTo(next),
+            vertical = Math.abs(pos.y - next.y) > 0.001;
           const delta = Math.min(
             distance,
             (vertical ? 4.6 : treat === "boss" ? 4 : 1.64) * dt,
           );
           if (!vertical && distance > 0.01) {
-            group.rotation.y = Math.atan2(
-              next.x - group.position.x,
-              next.z - group.position.z,
-            );
+            group.rotation.y = Math.atan2(next.x - pos.x, next.z - pos.z);
             action = "walk";
             p.phase = (p.phase + delta / (p.body?.stride ?? 1)) % 1;
           } else action = "stand";
           if (delta > 0) moving = true;
-          group.position.lerp(next, distance ? delta / distance : 1);
-          if (group.position.x > this.plan.width / 2)
-            this.tower.lift.position.y = group.position.y;
+          pos.lerp(next, distance ? delta / distance : 1);
+          if (pos.x > this.plan.width / 2) this.tower.lift.position.y = pos.y;
           if (distance <= delta + 0.001) p.step += p.back ? -1 : 1;
         } else {
           action = p.back ? p.path.action : "stand";
@@ -480,10 +487,8 @@ export class Crew {
         !floorVisible || p.path !== undefined || floorVisible(s.floor);
       const allowedByDetail =
         onlyKey === undefined || onlyKey === null || s.key === onlyKey;
-      group.visible =
-        allowedByDetail &&
-        onVisibleFloor &&
-        (focus === null || group.position.y <= elevation(focus) + 0.1);
+      const posY = pos.y;
+      group.visible = allowedByDetail && onVisibleFloor && posY <= maxFocusY;
       if (!group.visible) {
         p.ring.visible = false;
         continue;
@@ -495,11 +500,8 @@ export class Crew {
       } else {
         const isSelected = s.key === selected;
         const isHovered = s.key === hover && !isSelected;
-        const isSiblingOfActive =
-          s.siblings.length > 1 &&
-          ((selectedPerson && selectedPerson.slot.siblings.includes(s.key)) ||
-            (hoverPerson && hoverPerson.slot.siblings.includes(s.key)));
         const hasSiblings = s.siblings.length > 1;
+        const isSiblingOfActive = hasSiblings && activeSiblings.has(s.key);
         if (isSelected) {
           p.ring.visible = true;
           p.ring.material.color.copy(RING_COLOR_SELECTED);
@@ -534,11 +536,7 @@ export class Crew {
 
       // Gate CPU bone skinning for agents outside the active camera frustum.
       if (frustum && !p.path) {
-        this.scratchSphere.center.set(
-          group.position.x,
-          group.position.y + 1.2,
-          group.position.z,
-        );
+        this.scratchSphere.center.set(pos.x, posY + 1.2, pos.z);
         if (!frustum.intersectsSphere(this.scratchSphere)) continue;
       }
 

@@ -258,12 +258,17 @@ function Headquarters({
   const open = (next: Focus) => {
     setPosition({ focus: next });
     setPanel(next.floor === 0 ? "energy" : null);
+    onSelectionChange?.({ actorId: null, roomId: next.room ?? null });
   };
   const select = (key: string | null, next = focus) => {
     const slot = key ? building.slots.find((s) => s.key === key) : undefined;
     if (visit && !slot) return;
     setPosition({ focus: next, desk: slot ? deskIdentity(slot) : undefined });
     setPanel(null);
+    onSelectionChange?.({
+      actorId: slot?.id ?? null,
+      roomId: slot?.room ?? next.room ?? null,
+    });
   };
   const jumpNextApproval = () => {
     if (!approvalSlots.length) return;
@@ -304,16 +309,6 @@ function Headquarters({
     initialSelection?.actorId,
     initialSelection?.roomId,
   ]);
-  const notifySelection = useEffectEvent((sel: StudioSelectionHandoff) => {
-    onSelectionChange?.(sel);
-  });
-  useEffect(() => {
-    if (!handoffApplied.current) return;
-    notifySelection({
-      actorId: actor?.id ?? null,
-      roomId: actor?.room ?? current.room ?? null,
-    });
-  }, [actor?.id, actor?.room, current.room]);
   function travel(target: Destination, guest?: string) {
     if (approveOpen) return;
     setPanel(null);
@@ -459,7 +454,7 @@ function Headquarters({
     else if (visit) leave();
     else if (selected) select(null);
     else if (zen) setZen(false);
-    else if (current.floor !== null) setPosition({ focus: overview });
+    else if (current.floor !== null) open(overview);
     else return false;
     return true;
   });

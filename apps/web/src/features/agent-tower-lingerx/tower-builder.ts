@@ -483,9 +483,10 @@ export function buildTower(
     let deskIndex = 0;
     const nextDesks = new Map<string, ReturnType<typeof desk>>();
     for (const [floor, state] of floorDeskLayers) {
-      const floorSlots = nextPlan.suites
-        .filter((s) => s.floor === floor)
-        .flatMap((s) => s.slots);
+      const floorSlots: Slot[] = [];
+      for (const s of nextPlan.suites) {
+        if (s.floor === floor) floorSlots.push(...s.slots);
+      }
       const sig = JSON.stringify(
         floorSlots.map((s) => [
           Math.round(s.x * 100),

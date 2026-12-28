@@ -1,5 +1,5 @@
 import { onlineManager, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import { useT } from "@/i18n/use-translation";
 import { useTeamHubRuntime } from "../teamhub/teamhub-runtime";
 import {
@@ -34,68 +34,30 @@ import { deskRefresh } from "./pocket/desk-refresh";
 const subscribe = (notify: () => void) => onlineManager.subscribe(notify);
 const connected = () => onlineManager.isOnline() && navigator.onLine !== false;
 
-function sameStringArray(a: readonly string[], b: readonly string[]) {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
+function serializeRunningTasks(tasks: readonly TenantRunningTask[]): string {
+  if (!tasks.length) return "[]";
+  return JSON.stringify(
+    tasks.map((task) => ({
+      task_id: task.task_id,
+      status: task.status,
+      work_item_id: task.work_item_id,
+      origin_room_id: task.origin_room_id,
+      assignee_room_id: task.assignee_room_id,
+      assignee_agent_id: task.assignee_agent_id,
+      assignee_name: task.assignee_name,
+    })),
+  );
 }
 
-function sameRunningTasks(
-  a: readonly TenantRunningTask[],
-  b: readonly TenantRunningTask[],
-) {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i]!,
-      y = b[i]!;
-    if (
-      x.task_id !== y.task_id ||
-      x.status !== y.status ||
-      x.work_item_id !== y.work_item_id ||
-      x.origin_room_id !== y.origin_room_id ||
-      x.assignee_room_id !== y.assignee_room_id ||
-      x.assignee_agent_id !== y.assignee_agent_id ||
-      x.assignee_name !== y.assignee_name
-    )
-      return false;
-  }
-  return true;
-}
-
-function sameFailedRooms(
-  a: readonly TenantFailedRoomRun[],
-  b: readonly TenantFailedRoomRun[],
-) {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i]!,
-      y = b[i]!;
-    if (
-      x.room_id !== y.room_id ||
-      x.agent_actor_id !== y.agent_actor_id ||
-      x.agent_display_name !== y.agent_display_name
-    )
-      return false;
-  }
-  return true;
-}
-
-function sameClothes(a: Clothes, b: Clothes) {
-  if (a === b) return true;
-  const keysA = Object.keys(a),
-    keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  for (const key of keysA) if (a[key] !== b[key]) return false;
-  return true;
-}
-
-function useStable<T>(value: T, equal: (a: T, b: T) => boolean): T {
-  const ref = useRef(value);
-  if (!equal(ref.current, value)) ref.current = value;
-  return ref.current;
+function serializeFailedRooms(rooms: readonly TenantFailedRoomRun[]): string {
+  if (!rooms.length) return "[]";
+  return JSON.stringify(
+    rooms.map((room) => ({
+      room_id: room.room_id,
+      agent_actor_id: room.agent_actor_id,
+      agent_display_name: room.agent_display_name,
+    })),
+  );
 }
 
 export function useTower(
@@ -133,11 +95,36 @@ export function useTower(
   );
   const { runningRoomIds, runningTasks, failedRooms, failedRoomIds } =
     useRoomActivity(tenantId, visible);
-  const stableRunningRoomIds = useStable(runningRoomIds, sameStringArray);
-  const stableRunningTasks = useStable(runningTasks, sameRunningTasks);
-  const stableFailedRooms = useStable(failedRooms, sameFailedRooms);
-  const stableFailedRoomIds = useStable(failedRoomIds, sameStringArray);
-  const stableClothes = useStable(clothes, sameClothes);
+
+  // Stabilize volatile array/record inputs via primitive serialization keys
+  // so identical polling snapshots keep `building` referentially stable.
+  const runningRoomIdsJson = JSON.stringify(runningRoomIds);
+  const runningTasksJson = serializeRunningTasks(runningTasks);
+  const failedRoomsJson = serializeFailedRooms(failedRooms);
+  const failedRoomIdsJson = JSON.stringify(failedRoomIds);
+  const clothesJson = JSON.stringify(clothes);
+
+  const stableRunningRoomIds = useMemo(
+    () => JSON.parse(runningRoomIdsJson) as string[],
+    [runningRoomIdsJson],
+  );
+  const stableRunningTasks = useMemo(
+    () => JSON.parse(runningTasksJson) as TenantRunningTask[],
+    [runningTasksJson],
+  );
+  const stableFailedRooms = useMemo(
+    () => JSON.parse(failedRoomsJson) as TenantFailedRoomRun[],
+    [failedRoomsJson],
+  );
+  const stableFailedRoomIds = useMemo(
+    () => JSON.parse(failedRoomIdsJson) as string[],
+    [failedRoomIdsJson],
+  );
+  const stableClothes = useMemo(
+    () => JSON.parse(clothesJson) as Clothes,
+    [clothesJson],
+  );
+
   const homeTitle = t(m.studio);
   const fallbackTitle = t(m.assistant);
   const untitledTitle = t(m.room);
