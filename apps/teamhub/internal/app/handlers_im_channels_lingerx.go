@@ -1,7 +1,11 @@
 package app
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"net/http"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/imchannel"
@@ -9,9 +13,28 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
+const imChannelConfigRequestMaxBytes = 1 << 20
+
+// decodeValidUTF8JSON enforces the same 1 MiB body cap and strict JSON decoding
+// as decodeJSON while rejecting raw invalid UTF-8 bytes before encoding/json
+// silently rewrites them to U+FFFD (preserving valid literal U+FFFD).
+func decodeValidUTF8JSON(c *gin.Context, target any) error {
+	if c.Request == nil || c.Request.Body == nil {
+		return io.EOF
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, imChannelConfigRequestMaxBytes))
+	if err != nil {
+		return err
+	}
+	if !utf8.Valid(data) {
+		return errors.New("request body must be valid UTF-8")
+	}
+	return decodeStrictJSON(bytes.NewReader(data), target, "request body must contain one JSON object")
+}
+
 func (a *App) testIMChannel(c *gin.Context) {
 	var request httpapi.IMChannelTestRequest
-	if err := decodeJSON(c, &request); err != nil {
+	if err := decodeValidUTF8JSON(c, &request); err != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "IM channel test request is invalid")
 		return
 	}
@@ -54,7 +77,7 @@ func (a *App) testIMChannel(c *gin.Context) {
 
 func (a *App) configureIMChannel(c *gin.Context) {
 	var request httpapi.IMChannelConfigureRequest
-	if err := decodeJSON(c, &request); err != nil {
+	if err := decodeValidUTF8JSON(c, &request); err != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "IM channel configuration request is invalid")
 		return
 	}
