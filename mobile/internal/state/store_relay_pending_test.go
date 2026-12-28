@@ -1549,3 +1549,172 @@ func TestMergeRelayWelcomeClearsStaleVPNEndpointsOnlyWhenExplicitlyEmpty(t *test
 		t.Fatalf("explicit empty welcome.VPN did not clear VPNNoiseURLs: %v", got.VPNNoiseURLs)
 	}
 }
+
+func TestMergeRelayWelcomeBatchConflictFailClosedAndConsistentRotation(t *testing.T) {
+	makeKey := func(seed byte) string {
+		b := make([]byte, 32)
+		for i := range b {
+			b[i] = seed + byte(i)
+		}
+		return relaytransport.EncodeKey(b)
+	}
+	origKey := makeKey(11)
+	keyA := makeKey(21)
+	keyB := makeKey(31)
+	rotatedKey := makeKey(41)
+	origPin := relaytransport.ComputeSPKIPin([]byte("state-welcome-orig-pin"))
+	pinA := relaytransport.ComputeSPKIPin([]byte("state-welcome-pin-A"))
+	pinB := relaytransport.ComputeSPKIPin([]byte("state-welcome-pin-B"))
+	rotatedPin := relaytransport.ComputeSPKIPin([]byte("state-welcome-rotated-pin"))
+	canonRelay := "wss://relay.example.com"
+
+	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	addedAt := time.Now().UTC().Truncate(time.Second)
+	host := config.HostProfile{
+		ID:                    "relay_conflict_guard",
+		Name:                  "Studio Mac",
+		Mode:                  config.HostModeRelay,
+		HostPublicKey:         makeKey(1),
+		RelayURL:              canonRelay,
+		RelayURLs:             []string{canonRelay},
+		RelayListKnown:        true,
+		RelaySPKIPins:         map[string][]string{canonRelay: {origPin}},
+		RelayStaticPublicKeys: map[string]string{canonRelay: origKey},
+		LANNoiseURLs:          []string{"ws://192.168.1.10:39081"},
+		VPNNoiseURLs:          []string{"ws://10.66.0.5:39081"},
+		PhoneID:               "phone_orig",
+		AddedAt:               addedAt,
+	}
+	if err := cfg.UpsertHost(host); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.SetActiveHost(host.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+	defer s.Close()
+	s.mu.Lock()
+	s.connGen = 7
+	s.phase = PhaseConnected
+	s.identityHostID = host.ID
+	s.profileAddedAt = addedAt
+	s.mu.Unlock()
+
+	assertUntouched := func(label string) {
+		t.Helper()
+		got, ok := cfg.Host(host.ID)
+		if !ok {
+			t.Fatalf("%s: host missing", label)
+		}
+		if len(got.RelaySPKIPins) != 1 || len(got.RelaySPKIPins[canonRelay]) != 1 || got.RelaySPKIPins[canonRelay][0] != origPin {
+			t.Fatalf("%s: RelaySPKIPins mutated = %v", label, got.RelaySPKIPins)
+		}
+		if len(got.RelayStaticPublicKeys) != 1 || got.RelayStaticPublicKeys[canonRelay] != origKey {
+			t.Fatalf("%s: RelayStaticPublicKeys mutated = %v", label, got.RelayStaticPublicKeys)
+		}
+		if len(got.LANNoiseURLs) != 1 || got.LANNoiseURLs[0] != "ws://192.168.1.10:39081" {
+			t.Fatalf("%s: LANNoiseURLs mutated = %v", label, got.LANNoiseURLs)
+		}
+		if len(got.VPNNoiseURLs) != 1 || got.VPNNoiseURLs[0] != "ws://10.66.0.5:39081" {
+			t.Fatalf("%s: VPNNoiseURLs mutated = %v", label, got.VPNNoiseURLs)
+		}
+		if got.PhoneID != "phone_orig" {
+			t.Fatalf("%s: PhoneID mutated = %q", label, got.PhoneID)
+		}
+	}
+
+	// Conflicting SPKI pin aliases in both orders must fail closed with zero partial mutation.
+	pinBatches := [][]relaytransport.RelayEndpoint{
+		{
+			{URL: canonRelay, SPKIPins: []string{pinA}, StaticPublicKey: keyA},
+			{URL: canonRelay + ":443", SPKIPins: []string{pinB}, StaticPublicKey: keyA},
+		},
+		{
+			{URL: canonRelay + ":443", SPKIPins: []string{pinB}, StaticPublicKey: keyA},
+			{URL: canonRelay, SPKIPins: []string{pinA}, StaticPublicKey: keyA},
+		},
+	}
+	for i, relays := range pinBatches {
+		err := s.mergeRelayWelcome(host.ID, 7, addedAt, relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_should_not_apply",
+			LAN:     []string{"ws://192.168.1.99:39081"},
+			VPN:     []string{"ws://10.66.0.99:39081"},
+			Relays:  relays,
+		})
+		if !errors.Is(err, relaytransport.ErrConflictingRelaySPKIPins) {
+			t.Fatalf("pin batch %d: err = %v, want ErrConflictingRelaySPKIPins", i, err)
+		}
+		if s.Snapshot().TransientError == "" {
+			t.Fatalf("pin batch %d: expected TransientError to be surfaced", i)
+		}
+		assertUntouched("pin conflict")
+	}
+
+	// Conflicting static key aliases in both orders must fail closed with zero partial mutation.
+	keyBatches := [][]relaytransport.RelayEndpoint{
+		{
+			{URL: canonRelay, SPKIPins: []string{pinA}, StaticPublicKey: keyA},
+			{URL: canonRelay + ".", SPKIPins: []string{pinA}, StaticPublicKey: keyB},
+		},
+		{
+			{URL: canonRelay + ".", SPKIPins: []string{pinA}, StaticPublicKey: keyB},
+			{URL: canonRelay, SPKIPins: []string{pinA}, StaticPublicKey: keyA},
+		},
+	}
+	for i, relays := range keyBatches {
+		err := s.mergeRelayWelcome(host.ID, 7, addedAt, relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_should_not_apply",
+			LAN:     []string{"ws://192.168.1.99:39081"},
+			VPN:     []string{"ws://10.66.0.99:39081"},
+			Relays:  relays,
+		})
+		if !errors.Is(err, relaytransport.ErrConflictingRelayStaticKey) {
+			t.Fatalf("key batch %d: err = %v, want ErrConflictingRelayStaticKey", i, err)
+		}
+		assertUntouched("static key conflict")
+	}
+
+	// Stale connGen with conflicting welcome must be ignored without setting TransientError.
+	s.SetTransientError("")
+	if err := s.mergeRelayWelcome(host.ID, 6, addedAt, relaytransport.WelcomePayload{
+		Type:   "welcome",
+		Relays: pinBatches[0],
+	}); err != nil {
+		t.Fatalf("stale connGen mergeRelayWelcome err = %v, want nil", err)
+	}
+	if got := s.Snapshot().TransientError; got != "" {
+		t.Fatalf("stale connGen polluted TransientError = %q", got)
+	}
+	assertUntouched("stale conflict")
+
+	// Consistent rotation batch cleanly rotates pins, static key, LAN, and VPN.
+	err := s.mergeRelayWelcome(host.ID, 7, addedAt, relaytransport.WelcomePayload{
+		Type:    "welcome",
+		PhoneID: "phone_rotated",
+		LAN:     []string{"ws://192.168.1.25:39081"},
+		VPN:     []string{"ws://10.66.0.25:39081"},
+		Relays: []relaytransport.RelayEndpoint{
+			{URL: canonRelay + ":443", SPKIPins: []string{rotatedPin}, StaticPublicKey: rotatedKey},
+			{URL: "https://RELAY.EXAMPLE.COM./", SPKIPins: []string{"sha256//" + rotatedPin}, StaticPublicKey: rotatedKey},
+		},
+	})
+	if err != nil {
+		t.Fatalf("consistent rotation mergeRelayWelcome err = %v", err)
+	}
+	got, _ := cfg.Host(host.ID)
+	if len(got.RelaySPKIPins) != 1 || len(got.RelaySPKIPins[canonRelay]) != 1 || got.RelaySPKIPins[canonRelay][0] != rotatedPin {
+		t.Fatalf("rotated RelaySPKIPins = %v, want [%s]", got.RelaySPKIPins, rotatedPin)
+	}
+	if len(got.RelayStaticPublicKeys) != 1 || got.RelayStaticPublicKeys[canonRelay] != rotatedKey {
+		t.Fatalf("rotated RelayStaticPublicKeys = %v, want %s", got.RelayStaticPublicKeys, rotatedKey)
+	}
+	if got.PhoneID != "phone_rotated" || len(got.LANNoiseURLs) != 1 || got.LANNoiseURLs[0] != "ws://192.168.1.25:39081" {
+		t.Fatalf("rotated discovery fields unexpected: %+v", got)
+	}
+	if len(got.VPNNoiseURLs) != 1 || got.VPNNoiseURLs[0] != "ws://10.66.0.25:39081" {
+		t.Fatalf("rotated VPNNoiseURLs = %v", got.VPNNoiseURLs)
+	}
+}

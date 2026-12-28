@@ -118,6 +118,115 @@ func canonicalSPKIPinSet(digests [][]byte) []string {
 	return out
 }
 
+func canonicalOrderedSPKIPins(digests [][]byte) []string {
+	seen := make(map[string]struct{}, len(digests))
+	out := make([]string, 0, len(digests))
+	for _, digest := range digests {
+		encoded := base64.RawURLEncoding.EncodeToString(digest)
+		if _, dup := seen[encoded]; dup {
+			continue
+		}
+		seen[encoded] = struct{}{}
+		out = append(out, encoded)
+	}
+	return out
+}
+
+func extractRelayStaticPublicKeysBatch(relays []RelayEndpoint) (map[string]string, error) {
+	if len(relays) == 0 {
+		return nil, nil
+	}
+	var out map[string]string
+	for _, r := range relays {
+		if strings.TrimSpace(r.URL) == "" {
+			continue
+		}
+		key := NormalizeRelayEndpointKey(r.URL)
+		rawPub := strings.TrimSpace(r.StaticPublicKey)
+		if key == "" || rawPub == "" {
+			continue
+		}
+		decoded, err := ParseKey(rawPub)
+		if err != nil {
+			return nil, fmt.Errorf("invalid relay static public key for %q: %w", r.URL, err)
+		}
+		canonical := EncodeKey(decoded)
+		if existing, exists := out[key]; exists {
+			if existing != canonical {
+				return nil, fmt.Errorf("%w: %s", ErrConflictingRelayStaticKey, key)
+			}
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[key] = canonical
+	}
+	return out, nil
+}
+
+// ExtractRelaySecurityBatch extracts validated per-endpoint SPKI pin lists and
+// canonical Ed25519 static public keys from a batch of RelayEndpoints.
+// Equivalent endpoint aliases with identical canonical pin sets or static keys are
+// deduplicated; any conflicting pin set or static key for the same canonical
+// endpoint fails the entire batch closed without returning partial maps.
+func ExtractRelaySecurityBatch(relays []RelayEndpoint) (spkiPins map[string][]string, staticKeys map[string]string, err error) {
+	if len(relays) == 0 {
+		return nil, nil, nil
+	}
+	var (
+		pinsOut     map[string][]string
+		pinCanonSet map[string][]string
+		keysOut     map[string]string
+	)
+	for _, r := range relays {
+		if strings.TrimSpace(r.URL) == "" {
+			continue
+		}
+		key := NormalizeRelayEndpointKey(r.URL)
+		if key == "" {
+			continue
+		}
+		if len(r.SPKIPins) > 0 {
+			parsed, pinErr := parseSPKIPins(r.SPKIPins)
+			if pinErr != nil {
+				return nil, nil, fmt.Errorf("invalid relay SPKI pin for %q: %w", r.URL, pinErr)
+			}
+			canonSet := canonicalSPKIPinSet(parsed)
+			if existingSet, exists := pinCanonSet[key]; exists {
+				if !slices.Equal(existingSet, canonSet) {
+					return nil, nil, fmt.Errorf("%w: %s", ErrConflictingRelaySPKIPins, key)
+				}
+			} else {
+				if pinsOut == nil {
+					pinsOut = map[string][]string{}
+					pinCanonSet = map[string][]string{}
+				}
+				pinCanonSet[key] = canonSet
+				pinsOut[key] = canonicalOrderedSPKIPins(parsed)
+			}
+		}
+		if rawPub := strings.TrimSpace(r.StaticPublicKey); rawPub != "" {
+			decoded, keyErr := ParseKey(rawPub)
+			if keyErr != nil {
+				return nil, nil, fmt.Errorf("invalid relay static public key for %q: %w", r.URL, keyErr)
+			}
+			canonical := EncodeKey(decoded)
+			if existing, exists := keysOut[key]; exists {
+				if existing != canonical {
+					return nil, nil, fmt.Errorf("%w: %s", ErrConflictingRelayStaticKey, key)
+				}
+			} else {
+				if keysOut == nil {
+					keysOut = map[string]string{}
+				}
+				keysOut[key] = canonical
+			}
+		}
+	}
+	return pinsOut, keysOut, nil
+}
+
 // NormalizeRelaySPKIPinsMap canonicalizes raw Relay endpoint -> SPKI pin entries
 // deterministically. Equivalent endpoint aliases with identical canonical pin sets
 // are deduplicated; conflicting pin sets fail closed with ErrConflictingRelaySPKIPins.

@@ -1222,4 +1222,54 @@ class DeepLinkSecurityControllerTest {
         assertTrue(PairConfirmEndpointDisplayPolicy.ENDPOINT_SOFT_WRAP)
         assertTrue(PairConfirmEndpointDisplayPolicy.ENDPOINT_OVERFLOW != TextOverflow.Ellipsis)
     }
+
+    @Test
+    fun `relay pair parser rejects null array elements while allowing field-level null optional arrays`() {
+        val validLan = "ws://192.168.1.55:48220"
+        val validVpn = "ws://10.66.0.5:48220"
+        val validRelay = "wss://relay.example.com"
+
+        val nullElementPayloads = listOf(
+            """{"v":1,"name":"Null LAN","host_key":"$sampleHostKey","invite":"inv_1","lan":[null],"vpn":["$validVpn"]}""",
+            """{"v":1,"name":"Mixed LAN","host_key":"$sampleHostKey","invite":"inv_2","lan":["$validLan",null],"vpn":["$validVpn"]}""",
+            """{"v":1,"name":"Null Relays","host_key":"$sampleHostKey","invite":"inv_3","relays":[null],"vpn":["$validVpn"]}""",
+            """{"v":1,"name":"Mixed Relays","host_key":"$sampleHostKey","invite":"inv_4","relays":[{"url":"$validRelay"},null],"vpn":["$validVpn"]}""",
+            """{"v":1,"name":"Null VPN","host_key":"$sampleHostKey","invite":"inv_5","lan":["$validLan"],"vpn":[null]}""",
+            """{"v":1,"name":"Mixed VPN","host_key":"$sampleHostKey","invite":"inv_6","lan":["$validLan"],"vpn":["$validVpn",null]}""",
+            """{"v":1,"name":"Null Pin","host_key":"$sampleHostKey","invite":"inv_7","relays":[{"url":"$validRelay","spki_pins":[null]}]}""",
+        )
+        for (payload in nullElementPayloads) {
+            val uri = encodeRelayPairPayload(payload)
+            assertNull("Expected null array element to fail closed: $payload", PairUriPreviewParser.parse(uri))
+            assertFalse("Expected isAcceptableDeepLink to reject null array element: $payload", PairUriPreviewParser.isAcceptableDeepLink(uri))
+        }
+
+        // Field-level null optional arrays remain accepted as omitted fields alongside another valid endpoint.
+        val lanFieldNull = PairUriPreviewParser.parse(
+            encodeRelayPairPayload(
+                """{"v":1,"name":"Field LAN Null","host_key":"$sampleHostKey","invite":"inv_ok_1","lan":null,"vpn":["$validVpn"]}""",
+            ),
+        )
+        assertNotNull(lanFieldNull)
+        assertEquals(PairConfirmationMode.VPN, lanFieldNull!!.mode)
+        assertEquals(listOf(validVpn), lanFieldNull.allDisplayedEndpoints())
+
+        val relaysFieldNull = PairUriPreviewParser.parse(
+            encodeRelayPairPayload(
+                """{"v":1,"name":"Field Relays Null","host_key":"$sampleHostKey","invite":"inv_ok_2","relays":null,"vpn":["$validVpn"]}""",
+            ),
+        )
+        assertNotNull(relaysFieldNull)
+        assertEquals(PairConfirmationMode.VPN, relaysFieldNull!!.mode)
+        assertEquals(listOf(validVpn), relaysFieldNull.allDisplayedEndpoints())
+
+        val vpnFieldNull = PairUriPreviewParser.parse(
+            encodeRelayPairPayload(
+                """{"v":1,"name":"Field VPN Null","host_key":"$sampleHostKey","invite":"inv_ok_3","lan":["$validLan"],"vpn":null}""",
+            ),
+        )
+        assertNotNull(vpnFieldNull)
+        assertEquals(PairConfirmationMode.LAN, vpnFieldNull!!.mode)
+        assertEquals(listOf(validLan), vpnFieldNull.allDisplayedEndpoints())
+    }
 }

@@ -774,11 +774,11 @@ func (t *Transport) tryLANUpgrade(ctx context.Context, canInstall func() bool, s
 		stopClose()
 		cancel()
 		if err == nil {
-			installed, ev, installSeq, cbs, oldRevokedErr := t.installSessionForCtx(ctx, sess, RouteLAN, ep, "try_lan_upgrade", false, true, suppressRouteCallbacks, canInstall)
+			installed, ev, installSeq, cbs, installErr := t.installSessionForCtx(ctx, sess, RouteLAN, ep, "try_lan_upgrade", false, true, suppressRouteCallbacks, canInstall)
 			if !installed {
-				if oldRevokedErr != nil {
+				if installErr != nil {
 					pendingCbs = cbs
-					return false, t.Diagnostics(), nil, 0, oldRevokedErr
+					return false, t.Diagnostics(), nil, 0, installErr
 				}
 				if cbs != nil && cbs.closeCandidate != nil {
 					rejectedCandidates = append(rejectedCandidates, cbs.closeCandidate)
@@ -1080,11 +1080,11 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 				dialFailedHigherTier = bestFailedTier
 				installReason = "auto_failover"
 			}
-			installed, _, installSeq, cbs, oldRevokedErr := t.installSessionForCtxWithFailedTier(nil, sess, cand.Tier, cand.URL, installReason, dialHadHigherFailure, dialFailedHigherTier, false, false, nil)
+			installed, _, installSeq, cbs, installErr := t.installSessionForCtxWithFailedTier(nil, sess, cand.Tier, cand.URL, installReason, dialHadHigherFailure, dialFailedHigherTier, false, false, nil)
 			if !installed {
-				if oldRevokedErr != nil {
+				if installErr != nil {
 					pendingCbs = cbs
-					return nil, 0, oldRevokedErr
+					return nil, 0, installErr
 				}
 				if cbs != nil && cbs.closeCandidate != nil {
 					rejectedCandidates = append(rejectedCandidates, cbs.closeCandidate)
@@ -1306,6 +1306,15 @@ func (t *Transport) installSessionForCtxWithFailedTier(
 		return false, nil, 0, nil, nil
 	}
 	welcome := sess.Welcome()
+	nodes := AdvertisedRelays(welcome.Relays, welcome.Relay)
+	welcomePins, welcomeStaticKeys, welcomeErr := ExtractRelaySecurityBatch(nodes)
+	if welcomeErr != nil {
+		var closeCbs *sessionInstallCallbacks
+		if sess.Err() == nil {
+			closeCbs = &sessionInstallCallbacks{closeCandidate: sess}
+		}
+		return false, nil, 0, closeCbs, welcomeErr
+	}
 	now := time.Now().UTC()
 	t.mu.Lock()
 	// Reject a dial that completed after close, route withdrawal, suspension,
@@ -1391,24 +1400,25 @@ func (t *Transport) installSessionForCtxWithFailedTier(
 			)
 		}
 	}
-	nodes := AdvertisedRelays(welcome.Relays, welcome.Relay)
 	if nodes != nil {
 		t.relayEndpoints = dedupeStrings(append([]string{t.manualRelayURL}, welcome.RelayURLs()...))
 	}
-	for _, r := range nodes {
-		if strings.TrimSpace(r.URL) != "" {
-			key := NormalizeRelayEndpointKey(r.URL)
-			if len(r.SPKIPins) > 0 {
-				if _, err := parseSPKIPins(r.SPKIPins); err == nil && key != "" {
-					if t.relaySPKIPins == nil {
-						t.relaySPKIPins = map[string][]string{}
-					}
-					t.relaySPKIPins[key] = append([]string(nil), r.SPKIPins...)
-				}
-			}
+	if len(welcomePins) > 0 {
+		if t.relaySPKIPins == nil {
+			t.relaySPKIPins = map[string][]string{}
+		}
+		for key, pins := range welcomePins {
+			t.relaySPKIPins[key] = append([]string(nil), pins...)
 		}
 	}
-	t.relayStaticPublicKeys = MergeRelayStaticPublicKeys(t.relayStaticPublicKeys, nodes)
+	if len(welcomeStaticKeys) > 0 {
+		if t.relayStaticPublicKeys == nil {
+			t.relayStaticPublicKeys = map[string]string{}
+		}
+		for key, staticKey := range welcomeStaticKeys {
+			t.relayStaticPublicKeys[key] = staticKey
+		}
+	}
 
 	strictFailedHigherTier := ""
 	if hadHigherTierFailure && isStrictlyHigherPriorityTier(failedHigherTier, tier) {
@@ -1733,21 +1743,23 @@ func isTailscaleEndpointURL(raw string) bool {
 
 // MergeRelayStaticPublicKeys parses and canonicalizes every valid non-empty
 // static_public_key from relays and merges them into dst keyed by normalized relay URL.
+// If relays contains conflicting or invalid static keys for the same canonical
+// endpoint, the entire batch fails closed and dst is returned unmodified.
 func MergeRelayStaticPublicKeys(dst map[string]string, relays []RelayEndpoint) map[string]string {
-	for _, ep := range relays {
-		key := NormalizeRelayEndpointKey(ep.URL)
-		rawPub := strings.TrimSpace(ep.StaticPublicKey)
-		if key == "" || rawPub == "" {
-			continue
+	batch, err := extractRelayStaticPublicKeysBatch(relays)
+	if err != nil || len(batch) == 0 {
+		return dst
+	}
+	if dst == nil {
+		dst = map[string]string{}
+	}
+	for key, canonical := range batch {
+		for existingKey := range dst {
+			if existingKey != key && NormalizeRelayEndpointKey(existingKey) == key {
+				delete(dst, existingKey)
+			}
 		}
-		decoded, err := ParseKey(rawPub)
-		if err != nil {
-			continue
-		}
-		if dst == nil {
-			dst = map[string]string{}
-		}
-		dst[key] = EncodeKey(decoded)
+		dst[key] = canonical
 	}
 	return dst
 }

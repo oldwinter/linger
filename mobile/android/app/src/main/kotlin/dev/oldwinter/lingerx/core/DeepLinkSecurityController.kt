@@ -342,7 +342,7 @@ object PairUriPreviewParser {
         val relayUrls = mutableListOf<String>()
         if (rawRelays is JsonArray) {
             for (item in rawRelays) {
-                if (item is JsonNull) continue
+                if (item is JsonNull) return null
                 val entry = item as? JsonObject ?: return null
                 val (idOk, idRaw) = readOptionalJsonString(entry, "id")
                 val (labelOk, _) = readOptionalJsonString(entry, "label")
@@ -385,7 +385,7 @@ object PairUriPreviewParser {
         if (rawLan != null && rawLan !is JsonNull && rawLan !is JsonArray) return null
         val lanUrls = mutableListOf<String>()
         (rawLan as? JsonArray)?.forEach { item ->
-            if (item is JsonNull) return@forEach
+            if (item is JsonNull) return null
             val prim = item as? JsonPrimitive ?: return null
             if (!prim.isString) return null
             val url = prim.content.trim().trimEnd('/')
@@ -399,7 +399,7 @@ object PairUriPreviewParser {
         if (rawVpn != null && rawVpn !is JsonNull && rawVpn !is JsonArray) return null
         val vpnUrls = mutableListOf<String>()
         (rawVpn as? JsonArray)?.forEach { item ->
-            if (item is JsonNull) return@forEach
+            if (item is JsonNull) return null
             val prim = item as? JsonPrimitive ?: return null
             if (!prim.isString) return null
             val url = prim.content.trim().trimEnd('/')

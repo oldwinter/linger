@@ -385,3 +385,93 @@ func TestTransportDeterministicAliasConflictRejectionAndDeduplication(t *testing
 		}
 	})
 }
+
+func TestExtractRelaySecurityBatchAndMergeStaticPublicKeys(t *testing.T) {
+	t.Parallel()
+
+	pinA := ComputeSPKIPin([]byte("batch-spki-A"))
+	pinB := ComputeSPKIPin([]byte("batch-spki-B"))
+	pubA, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubC, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyA := EncodeKey(pubA)
+	keyB := EncodeKey(pubB)
+	keyC := EncodeKey(pubC)
+
+	t.Run("identical_aliases_deduplicate_cleanly", func(t *testing.T) {
+		pins, keys, err := ExtractRelaySecurityBatch([]RelayEndpoint{
+			{URL: "wss://relay.example.com", SPKIPins: []string{pinA, pinB}, StaticPublicKey: keyA},
+			{URL: "https://RELAY.EXAMPLE.COM.:443/", SPKIPins: []string{"sha256//" + pinB, pinA}, StaticPublicKey: keyA},
+		})
+		if err != nil {
+			t.Fatalf("ExtractRelaySecurityBatch identical aliases: %v", err)
+		}
+		if len(pins) != 1 || !slices.Equal(pins["wss://relay.example.com"], []string{pinA, pinB}) {
+			t.Fatalf("pins = %v", pins)
+		}
+		if len(keys) != 1 || keys["wss://relay.example.com"] != keyA {
+			t.Fatalf("keys = %v", keys)
+		}
+	})
+
+	t.Run("conflicting_pins_and_keys_fail_closed_in_both_orders", func(t *testing.T) {
+		pinOrders := [][]RelayEndpoint{
+			{
+				{URL: "wss://relay.example.com", SPKIPins: []string{pinA}},
+				{URL: "wss://relay.example.com:443", SPKIPins: []string{pinB}},
+			},
+			{
+				{URL: "wss://relay.example.com:443", SPKIPins: []string{pinB}},
+				{URL: "wss://relay.example.com", SPKIPins: []string{pinA}},
+			},
+		}
+		for i, batch := range pinOrders {
+			pins, keys, err := ExtractRelaySecurityBatch(batch)
+			if !errors.Is(err, ErrConflictingRelaySPKIPins) || pins != nil || keys != nil {
+				t.Fatalf("pin order %d: got pins=%v keys=%v err=%v, want nil, nil, ErrConflictingRelaySPKIPins", i, pins, keys, err)
+			}
+		}
+
+		keyOrders := [][]RelayEndpoint{
+			{
+				{URL: "wss://relay.example.com", StaticPublicKey: keyA},
+				{URL: "wss://relay.example.com:443", StaticPublicKey: keyB},
+			},
+			{
+				{URL: "wss://relay.example.com:443", StaticPublicKey: keyB},
+				{URL: "wss://relay.example.com", StaticPublicKey: keyA},
+			},
+		}
+		for i, batch := range keyOrders {
+			pins, keys, err := ExtractRelaySecurityBatch(batch)
+			if !errors.Is(err, ErrConflictingRelayStaticKey) || pins != nil || keys != nil {
+				t.Fatalf("key order %d: got pins=%v keys=%v err=%v, want nil, nil, ErrConflictingRelayStaticKey", i, pins, keys, err)
+			}
+
+			existing := map[string]string{"wss://relay.example.com": keyC}
+			got := MergeRelayStaticPublicKeys(existing, batch)
+			if got["wss://relay.example.com"] != keyC || len(got) != 1 {
+				t.Fatalf("key order %d: MergeRelayStaticPublicKeys mutated dst on conflict: %v", i, got)
+			}
+		}
+	})
+
+	t.Run("merge_rotates_cleanly_on_consistent_batch_and_replaces_stale_alias", func(t *testing.T) {
+		dst := map[string]string{"wss://relay.example.com:443": keyA}
+		got := MergeRelayStaticPublicKeys(dst, []RelayEndpoint{
+			{URL: "https://relay.example.com./", StaticPublicKey: keyB},
+		})
+		if len(got) != 1 || got["wss://relay.example.com"] != keyB {
+			t.Fatalf("MergeRelayStaticPublicKeys rotation = %v, want single canonical key %q", got, keyB)
+		}
+	})
+}

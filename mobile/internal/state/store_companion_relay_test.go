@@ -25,7 +25,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/state"
 )
 
-func startFakeNoiseGateway(t *testing.T, hostKey relaytransport.KeyPair, useTLS bool, httpHandler http.Handler, welcomeLAN []string) *httptest.Server {
+func startFakeNoiseGatewayWithWelcomeRelays(t *testing.T, hostKey relaytransport.KeyPair, useTLS bool, httpHandler http.Handler, welcomeLAN []string, welcomeRelays []relaytransport.RelayEndpoint) *httptest.Server {
 	t.Helper()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	mux := http.NewServeMux()
@@ -77,6 +77,7 @@ func startFakeNoiseGateway(t *testing.T, hostKey relaytransport.KeyPair, useTLS 
 			PhoneID: "phone_companion_1",
 			Name:    "Companion Studio",
 			LAN:     welcomeLAN,
+			Relays:  welcomeRelays,
 		})
 		welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeBytes)
 		if err != nil {
@@ -366,5 +367,63 @@ func TestConfigureHostPushRejectsInvalidServiceURLWithoutSideEffects(t *testing.
 	saved, ok := cfgStore.Host(profile.ID)
 	if !ok || saved.PushServiceURL != "https://relay.heylinger.com" || saved.PushEnabled {
 		t.Fatalf("rejected ConfigureHostPush mutated host profile: %+v", saved)
+	}
+}
+
+func startFakeNoiseGateway(t *testing.T, hostKey relaytransport.KeyPair, useTLS bool, httpHandler http.Handler, welcomeLAN []string) *httptest.Server {
+	t.Helper()
+	return startFakeNoiseGatewayWithWelcomeRelays(t, hostKey, useTLS, httpHandler, welcomeLAN, nil)
+}
+
+func TestPairWithRelayURIRejectsConflictingWelcomeBatchFailClosed(t *testing.T) {
+	hostKey, err := relaytransport.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinA := relaytransport.ComputeSPKIPin([]byte("pair-welcome-conflict-A"))
+	pinB := relaytransport.ComputeSPKIPin([]byte("pair-welcome-conflict-B"))
+
+	apiMux := http.NewServeMux()
+	apiMux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	relaySrv := startFakeNoiseGatewayWithWelcomeRelays(t, hostKey, false, apiMux, nil, []relaytransport.RelayEndpoint{
+		{ID: "r1", URL: "wss://backup.example.com", SPKIPins: []string{pinA}},
+		{ID: "r2", URL: "wss://backup.example.com:443", SPKIPins: []string{pinB}},
+	})
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
+
+	pairURI, err := discovery.FormatRelayPairingURI(discovery.RelayPairingPayload{
+		Version: 1,
+		Name:    "Conflict Pairing Mac",
+		HostKey: relaytransport.EncodeKey(hostKey.Public),
+		Invite:  "inv_conflict_welcome",
+		LAN:     []string{relayWS},
+	})
+	if err != nil {
+		t.Fatalf("FormatRelayPairingURI: %v", err)
+	}
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer store.Disconnect()
+
+	_, err = store.PairWithRelayURI(context.Background(), pairURI)
+	if !errors.Is(err, relaytransport.ErrConflictingRelaySPKIPins) {
+		t.Fatalf("PairWithRelayURI err = %v, want ErrConflictingRelaySPKIPins", err)
+	}
+	if _, active := cfgStore.ActiveHost(); active {
+		t.Fatal("rejected conflicting Welcome unexpectedly saved and activated a host profile")
+	}
+	if len(cfgStore.Hosts()) != 0 {
+		t.Fatalf("rejected conflicting Welcome persisted hosts: %+v", cfgStore.Hosts())
+	}
+	if snap := store.Snapshot(); snap.Phase != state.PhaseDisconnected {
+		t.Fatalf("Phase = %q, want disconnected after conflicting Welcome", snap.Phase)
 	}
 }
