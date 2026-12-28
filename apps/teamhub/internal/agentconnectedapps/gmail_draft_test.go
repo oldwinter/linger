@@ -482,25 +482,43 @@ func TestBuildGmailDraftRawRejectsMalformedAndInjectedMediaTypesAndHeaders(t *te
 	}
 
 	rejectedImageMediaTypes := []struct {
-		name      string
-		mediaType string
+		name              string
+		mediaType         string
+		mustParseByStdlib bool
+		mustBeRawASCII    bool
 	}{
-		{"crlf injection", "image/png\r\nX-Injected: yes"},
-		{"lf injection", "image/png\nX-Injected: yes"},
-		{"cr injection", "image/png\rX-Injected: yes"},
-		{"nul byte", "image/png\x00"},
-		{"empty subtype", "image/"},
-		{"missing slash", "image"},
-		{"crlf in parameter name", "image/png; bad\r\n=1"},
-		{"rfc2231 crlf in parameter value", "image/png; charset*=utf-8''bin%0d%0aX-Injected:%20yes"},
-		{"rfc2231 nul in parameter value", "image/png; charset*=utf-8''bin%00"},
-		{"non-image media type", "text/plain"},
-		{"empty media type", ""},
-		{"format empty key continuation", "image/png; *0=abc"},
-		{"format empty key rfc2231", "image/png; *=utf-8''abc"},
+		{name: "crlf injection", mediaType: "image/png\r\nX-Injected: yes"},
+		{name: "lf injection", mediaType: "image/png\nX-Injected: yes"},
+		{name: "cr injection", mediaType: "image/png\rX-Injected: yes"},
+		{name: "nul byte", mediaType: "image/png\x00"},
+		{name: "soh control byte", mediaType: "image/png; charset=\"bin\x01\""},
+		{name: "esc control byte", mediaType: "image/png; charset=\"bin\x1b\""},
+		{name: "del control byte", mediaType: "image/png; charset=\"bin\x7f\""},
+		{name: "tab control byte", mediaType: "image/png;\tcharset=binary"},
+		{name: "empty subtype", mediaType: "image/"},
+		{name: "missing slash", mediaType: "image"},
+		{name: "crlf in parameter name", mediaType: "image/png; bad\r\n=1"},
+		{name: "rfc2231 crlf in parameter value", mediaType: "image/png; charset*=utf-8''bin%0d%0aX-Injected%3A%20yes", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "rfc2231 nul in parameter value", mediaType: "image/png; charset*=utf-8''bin%00", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "rfc2231 soh in parameter value", mediaType: "image/png; charset*=utf-8''bin%01", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "rfc2231 esc in parameter value", mediaType: "image/png; charset*=utf-8''bin%1b", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "rfc2231 del in parameter value", mediaType: "image/png; charset*=utf-8''bin%7f", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "rfc2231 tab in parameter value", mediaType: "image/png; charset*=utf-8''bin%09", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "non-image media type", mediaType: "text/plain"},
+		{name: "empty media type", mediaType: ""},
+		{name: "format empty key continuation", mediaType: "image/png; *0=abc", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "format empty key rfc2231", mediaType: "image/png; *=utf-8''abc", mustParseByStdlib: true, mustBeRawASCII: true},
 	}
 	for _, tc := range rejectedImageMediaTypes {
 		t.Run("image/"+tc.name, func(t *testing.T) {
+			if tc.mustBeRawASCII && containsASCIIControl(tc.mediaType) {
+				t.Fatalf("fixture %q unexpectedly contains raw ASCII control byte", tc.mediaType)
+			}
+			if tc.mustParseByStdlib {
+				if _, _, parseErr := mime.ParseMediaType(tc.mediaType); parseErr != nil {
+					t.Fatalf("expected stdlib mime.ParseMediaType(%q) to succeed, got err=%v", tc.mediaType, parseErr)
+				}
+			}
 			msg := base
 			msg.Images = []InlineImage{{
 				ContentID: "card.1@linger",
@@ -515,26 +533,44 @@ func TestBuildGmailDraftRawRejectsMalformedAndInjectedMediaTypesAndHeaders(t *te
 	}
 
 	rejectedAttachmentMediaTypes := []struct {
-		name      string
-		mediaType string
+		name              string
+		mediaType         string
+		mustParseByStdlib bool
+		mustBeRawASCII    bool
 	}{
-		{"crlf injection", "text/csv\r\nX-Injected: yes"},
-		{"lf injection", "text/csv\nX-Injected: yes"},
-		{"cr injection", "text/csv\rX-Injected: yes"},
-		{"nul byte", "text/csv\x00"},
-		{"missing subtype token", "not-a-type"},
-		{"empty subtype", "text/"},
-		{"empty media type", ""},
-		{"malformed parameter", "text/csv; bad"},
-		{"crlf in parameter", "text/csv; charset=utf-8\r\nX-Injected: yes"},
-		{"rfc2231 crlf in charset", "text/csv; charset*=utf-8''utf-8%0d%0aX-Injected:%20yes"},
-		{"rfc2231 crlf in name", "text/csv; name*=utf-8''evil%0d%0aX-Injected:%20yes"},
-		{"rfc2231 nul in charset", "text/csv; charset*=utf-8''utf-8%00"},
-		{"format empty key continuation", "text/csv; *0=abc"},
-		{"format empty key rfc2231", "text/csv; *=utf-8''abc"},
+		{name: "crlf injection", mediaType: "text/csv\r\nX-Injected: yes"},
+		{name: "lf injection", mediaType: "text/csv\nX-Injected: yes"},
+		{name: "cr injection", mediaType: "text/csv\rX-Injected: yes"},
+		{name: "nul byte", mediaType: "text/csv\x00"},
+		{name: "soh control byte", mediaType: "text/csv; charset=\"utf-8\x01\""},
+		{name: "esc control byte", mediaType: "text/csv; charset=\"utf-8\x1b\""},
+		{name: "del control byte", mediaType: "text/csv; charset=\"utf-8\x7f\""},
+		{name: "tab control byte", mediaType: "text/csv;\tcharset=utf-8"},
+		{name: "missing subtype token", mediaType: "not-a-type"},
+		{name: "empty subtype", mediaType: "text/"},
+		{name: "empty media type", mediaType: ""},
+		{name: "malformed parameter", mediaType: "text/csv; bad"},
+		{name: "crlf in parameter", mediaType: "text/csv; charset=utf-8\r\nX-Injected: yes"},
+		{name: "rfc2231 crlf in charset", mediaType: "text/csv; charset*=utf-8''utf-8%0d%0aX-Injected%3A%20yes", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "rfc2231 crlf in name", mediaType: "text/csv; name*=utf-8''evil%0d%0aX-Injected%3A%20yes", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "rfc2231 nul in charset", mediaType: "text/csv; charset*=utf-8''utf-8%00", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "rfc2231 soh in charset", mediaType: "text/csv; charset*=utf-8''utf-8%01", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "rfc2231 esc in charset", mediaType: "text/csv; charset*=utf-8''utf-8%1b", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "rfc2231 del in charset", mediaType: "text/csv; charset*=utf-8''utf-8%7f", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "rfc2231 tab in charset", mediaType: "text/csv; charset*=utf-8''utf-8%09", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "format empty key continuation", mediaType: "text/csv; *0=abc", mustParseByStdlib: true, mustBeRawASCII: true},
+		{name: "format empty key rfc2231", mediaType: "text/csv; *=utf-8''abc", mustParseByStdlib: true, mustBeRawASCII: true},
 	}
 	for _, tc := range rejectedAttachmentMediaTypes {
 		t.Run("attachment/"+tc.name, func(t *testing.T) {
+			if tc.mustBeRawASCII && containsASCIIControl(tc.mediaType) {
+				t.Fatalf("fixture %q unexpectedly contains raw ASCII control byte", tc.mediaType)
+			}
+			if tc.mustParseByStdlib {
+				if _, _, parseErr := mime.ParseMediaType(tc.mediaType); parseErr != nil {
+					t.Fatalf("expected stdlib mime.ParseMediaType(%q) to succeed, got err=%v", tc.mediaType, parseErr)
+				}
+			}
 			msg := base
 			msg.Attachments = []MailAttachment{{
 				Filename:  "report.csv",
@@ -560,17 +596,56 @@ func TestBuildGmailDraftRawRejectsMalformedAndInjectedMediaTypesAndHeaders(t *te
 		{"image filename nul", func(m *GmailDraftMessage) {
 			m.Images = []InlineImage{{ContentID: "card.1@linger", Filename: "card.png\x00", MediaType: "image/png", Bytes: []byte("img")}}
 		}},
+		{"image filename soh", func(m *GmailDraftMessage) {
+			m.Images = []InlineImage{{ContentID: "card.1@linger", Filename: "card\x01.png", MediaType: "image/png", Bytes: []byte("img")}}
+		}},
+		{"image filename esc", func(m *GmailDraftMessage) {
+			m.Images = []InlineImage{{ContentID: "card.1@linger", Filename: "card\x1b.png", MediaType: "image/png", Bytes: []byte("img")}}
+		}},
+		{"image filename del", func(m *GmailDraftMessage) {
+			m.Images = []InlineImage{{ContentID: "card.1@linger", Filename: "card\x7f.png", MediaType: "image/png", Bytes: []byte("img")}}
+		}},
+		{"image filename tab", func(m *GmailDraftMessage) {
+			m.Images = []InlineImage{{ContentID: "card.1@linger", Filename: "card\t.png", MediaType: "image/png", Bytes: []byte("img")}}
+		}},
 		{"image content id nul", func(m *GmailDraftMessage) {
 			m.Images = []InlineImage{{ContentID: "card.1\x00@linger", Filename: "card.png", MediaType: "image/png", Bytes: []byte("img")}}
 		}},
 		{"image content id tab", func(m *GmailDraftMessage) {
 			m.Images = []InlineImage{{ContentID: "card.1\t@linger", Filename: "card.png", MediaType: "image/png", Bytes: []byte("img")}}
 		}},
+		{"image content id soh", func(m *GmailDraftMessage) {
+			m.Images = []InlineImage{{ContentID: "card.1\x01@linger", Filename: "card.png", MediaType: "image/png", Bytes: []byte("img")}}
+		}},
+		{"image content id esc", func(m *GmailDraftMessage) {
+			m.Images = []InlineImage{{ContentID: "card.1\x1b@linger", Filename: "card.png", MediaType: "image/png", Bytes: []byte("img")}}
+		}},
+		{"image content id del", func(m *GmailDraftMessage) {
+			m.Images = []InlineImage{{ContentID: "card.1\x7f@linger", Filename: "card.png", MediaType: "image/png", Bytes: []byte("img")}}
+		}},
 		{"attachment filename nul", func(m *GmailDraftMessage) {
 			m.Attachments = []MailAttachment{{Filename: "report.csv\x00", MediaType: "text/csv", Bytes: []byte("a")}}
 		}},
+		{"attachment filename soh", func(m *GmailDraftMessage) {
+			m.Attachments = []MailAttachment{{Filename: "report\x01.csv", MediaType: "text/csv", Bytes: []byte("a")}}
+		}},
+		{"attachment filename esc", func(m *GmailDraftMessage) {
+			m.Attachments = []MailAttachment{{Filename: "report\x1b.csv", MediaType: "text/csv", Bytes: []byte("a")}}
+		}},
+		{"attachment filename del", func(m *GmailDraftMessage) {
+			m.Attachments = []MailAttachment{{Filename: "report\x7f.csv", MediaType: "text/csv", Bytes: []byte("a")}}
+		}},
+		{"attachment filename tab", func(m *GmailDraftMessage) {
+			m.Attachments = []MailAttachment{{Filename: "report\t.csv", MediaType: "text/csv", Bytes: []byte("a")}}
+		}},
 		{"subject nul", func(m *GmailDraftMessage) {
 			m.Subject = "Hi\x00"
+		}},
+		{"subject esc", func(m *GmailDraftMessage) {
+			m.Subject = "Hi\x1b"
+		}},
+		{"subject del", func(m *GmailDraftMessage) {
+			m.Subject = "Hi\x7f"
 		}},
 		{"subject trailing crlf", func(m *GmailDraftMessage) {
 			m.Subject = "Hi\r\n"
@@ -580,6 +655,9 @@ func TestBuildGmailDraftRawRejectsMalformedAndInjectedMediaTypesAndHeaders(t *te
 		}},
 		{"recipient nul", func(m *GmailDraftMessage) {
 			m.To = []string{"lisa@acme.example\x00"}
+		}},
+		{"recipient esc", func(m *GmailDraftMessage) {
+			m.To = []string{"lisa@acme.example\x1b"}
 		}},
 	}
 	for _, tc := range headerControlCases {

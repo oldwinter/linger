@@ -71,15 +71,20 @@ type preparedPart struct {
 	bytes              []byte
 }
 
-func containsHeaderControl(value string) bool {
-	return strings.ContainsAny(value, "\r\n\x00")
+func containsASCIIControl(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if value[i] < 0x20 || value[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // formatPartMediaType parses, validates, and re-formats a MIME part's media
 // type with the part's filename as the name parameter, failing closed if
 // formatting produces an empty or header-breaking value.
 func formatPartMediaType(raw, name string, requireImage bool) (string, error) {
-	if containsHeaderControl(raw) || containsHeaderControl(name) || strings.TrimSpace(name) == "" {
+	if containsASCIIControl(raw) || containsASCIIControl(name) || strings.TrimSpace(name) == "" {
 		return "", ErrInvalid
 	}
 	mediaType, params, err := mime.ParseMediaType(raw)
@@ -95,25 +100,25 @@ func formatPartMediaType(raw, name string, requireImage bool) (string, error) {
 	}
 	merged := make(map[string]string, len(params)+1)
 	for key, value := range params {
-		if containsHeaderControl(key) || containsHeaderControl(value) {
+		if containsASCIIControl(key) || containsASCIIControl(value) {
 			return "", ErrInvalid
 		}
 		merged[key] = value
 	}
 	merged["name"] = name
 	formatted := mime.FormatMediaType(mediaType, merged)
-	if formatted == "" || containsHeaderControl(formatted) {
+	if formatted == "" || containsASCIIControl(formatted) {
 		return "", ErrInvalid
 	}
 	return formatted, nil
 }
 
 func formatPartDisposition(disposition, filename string) (string, error) {
-	if containsHeaderControl(disposition) || containsHeaderControl(filename) || strings.TrimSpace(filename) == "" {
+	if containsASCIIControl(disposition) || containsASCIIControl(filename) || strings.TrimSpace(filename) == "" {
 		return "", ErrInvalid
 	}
 	formatted := mime.FormatMediaType(disposition, map[string]string{"filename": filename})
-	if formatted == "" || containsHeaderControl(formatted) {
+	if formatted == "" || containsASCIIControl(formatted) {
 		return "", ErrInvalid
 	}
 	return formatted, nil
@@ -124,11 +129,11 @@ func BuildGmailDraftRaw(message GmailDraftMessage) (string, error) {
 	addresses := func(values []string) (string, error) {
 		parsed := make([]string, 0, len(values))
 		for _, value := range values {
-			if containsHeaderControl(value) {
+			if containsASCIIControl(value) {
 				return "", ErrInvalid
 			}
 			address, err := mail.ParseAddress(strings.TrimSpace(value))
-			if err != nil || containsHeaderControl(address.Address) || containsHeaderControl(address.Name) {
+			if err != nil || containsASCIIControl(address.Address) || containsASCIIControl(address.Name) {
 				return "", ErrInvalid
 			}
 			parsed = append(parsed, address.String())
@@ -145,15 +150,15 @@ func BuildGmailDraftRaw(message GmailDraftMessage) (string, error) {
 		return "", ErrMailRecipients
 	}
 	subject := strings.TrimSpace(message.Subject)
-	if subject == "" || containsHeaderControl(message.Subject) || strings.TrimSpace(message.HTML) == "" {
+	if subject == "" || containsASCIIControl(message.Subject) || strings.TrimSpace(message.HTML) == "" {
 		return "", ErrInvalid
 	}
 	images := make([]preparedPart, 0, len(message.Images))
 	total := 0
 	for _, image := range message.Images {
 		total += len(image.Bytes)
-		if image.ContentID == "" || strings.ContainsAny(image.ContentID, "<>\r\n\x00\t \"") ||
-			containsHeaderControl(image.Filename) {
+		if image.ContentID == "" || strings.ContainsAny(image.ContentID, "<> \"") ||
+			containsASCIIControl(image.ContentID) || containsASCIIControl(image.Filename) {
 			return "", ErrInvalid
 		}
 		filename := image.Filename
@@ -182,7 +187,7 @@ func BuildGmailDraftRaw(message GmailDraftMessage) (string, error) {
 	attached := 0
 	for _, attachment := range message.Attachments {
 		attached += len(attachment.Bytes)
-		if strings.TrimSpace(attachment.Filename) == "" || containsHeaderControl(attachment.Filename) {
+		if strings.TrimSpace(attachment.Filename) == "" || containsASCIIControl(attachment.Filename) {
 			return "", ErrInvalid
 		}
 		contentType, err := formatPartMediaType(attachment.MediaType, attachment.Filename, false)
