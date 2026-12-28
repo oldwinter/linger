@@ -7,7 +7,10 @@ import type {
 } from "@linger/local-installation/release-descriptor";
 
 import type { UpdateActionKind, UpdateScope } from "../shared/api.js";
-import type { BundleStoreModule } from "./bundle-store.js";
+import {
+  evaluateReleaseCandidateEligibility,
+  type BundleStoreModule,
+} from "./bundle-store.js";
 import { isAutoInstallUpdatesWhenIdle } from "./config.js";
 import type { HealthProbe, HealthWatchdogModule } from "./health-watchdog.js";
 import type { Module, ModuleContext } from "./modules.js";
@@ -35,9 +38,17 @@ export interface LocalmodelsApplyOutcome {
   readonly version?: string;
   readonly previousVersion?: string;
   readonly noOp?: boolean;
+  readonly canceled?: boolean;
   readonly rolledBack?: boolean;
   readonly errorCode?: string;
   readonly error?: string;
+}
+
+export interface LocalmodelsApplyOptions {
+  /** Returns true when this apply is superseded or shutting down before RPC dispatch. */
+  readonly shouldCancel?: () => boolean;
+  /** Aborted when this apply is superseded or shutting down before RPC dispatch. */
+  readonly signal?: AbortSignal;
 }
 
 export interface RollbackNotice {
@@ -132,6 +143,7 @@ export interface ReleaseOrchestratorHooks {
   /** Delegates localmodels kit hot-swapping to the Go computer daemon. */
   readonly applyLocalmodels?: (
     release: LocalReleaseDescriptor,
+    options?: LocalmodelsApplyOptions,
   ) => Promise<LocalmodelsApplyOutcome>;
   readonly buildHealthProbes: (
     release: LocalReleaseDescriptor | undefined,
@@ -158,6 +170,16 @@ export interface ReleaseOrchestratorHooks {
     dbBackupFile?: string,
   ) => Promise<void> | void;
   readonly onAbort?: (version: string, reason: string) => Promise<void> | void;
+  /**
+   * Synchronously notified whenever the orchestrator discards a staged or
+   * deferred candidate (denylisted, `<= current`, missing descriptor, or
+   * suppressed) so `BundleUpdater` leaves `staged` cleanly instead of stranding
+   * unified update state on `checking`.
+   */
+  readonly onStagedCandidateDiscarded?: (
+    appVersion: string,
+    reason: string,
+  ) => void;
   readonly completePauseMs?: number;
   readonly rollbackPauseMs?: number;
   readonly healthGateTimeoutMs?: number;
@@ -334,16 +356,25 @@ export class ReleaseOrchestratorModule implements Module {
   #state: OrchestratorState = { kind: "idle" };
   #stagedVersion: string | undefined;
   #stagingSeq = 0;
-  #deferredStagedVersion: string | undefined;
+  #deferredStagedVersion:
+    | { readonly version: string; readonly sourceEpoch: number }
+    | undefined;
+  #deferredPromotePromise: Promise<void> | undefined;
   #stagingPromise: Promise<void> | undefined;
   #applyingPromise: Promise<boolean> | undefined;
+  #pureLocalmodelsApplyingPromise: Promise<void> | undefined;
+  #localmodelsPreRpcAbort: AbortController | undefined;
   #localmodelsPostCommitPromise: Promise<void> | undefined;
   #recoveryPromise: Promise<boolean> | undefined;
+  #recoveryCommitted = false;
   #activeRollback:
     | Promise<{ readonly manualRecoveryBlocked: boolean }>
     | undefined;
   #shuttingDown = false;
   #serverChangeSeq = 0;
+  #sourceEpoch = 0;
+  #waitApplyEpoch = 0;
+  #autoWaitApplyEpoch = 0;
   #shutdownController = new AbortController();
   #prepareShutdownPromise: Promise<void> | undefined;
   #rollbackNotice: RollbackNotice | undefined;
@@ -363,6 +394,10 @@ export class ReleaseOrchestratorModule implements Module {
 
   state(): OrchestratorState {
     return this.#state;
+  }
+
+  applyingVersion(): string | undefined {
+    return this.#state.kind === "applying" ? this.#state.version : undefined;
   }
 
   isTransitioning(): boolean {
@@ -395,8 +430,99 @@ export class ReleaseOrchestratorModule implements Module {
     this.#completedUpdate = undefined;
   }
 
-  waitForStaging(): Promise<void> {
-    return this.#stagingPromise?.catch(() => undefined) ?? Promise.resolve();
+  #isIrrevocableTransition(): boolean {
+    return Boolean(
+      this.#recoveryCommitted ||
+      this.#activeRollback ||
+      this.#state.kind === "applying",
+    );
+  }
+
+  #isApplying(): boolean {
+    return Boolean(this.#applyingPromise || this.#state.kind === "applying");
+  }
+
+  #hasInMemoryManualRecovery(): boolean {
+    return Boolean(this.#rollbackNotice?.manualRecoveryRequired);
+  }
+
+  async #hasUnresolvedManualRecovery(
+    store?: BundleStoreModule,
+  ): Promise<boolean> {
+    if (this.#hasInMemoryManualRecovery()) return true;
+    const resolvedStore =
+      store ?? this.#ctx?.get<BundleStoreModule>("BundleStore");
+    if (!resolvedStore) return false;
+    return resolvedStore.hasUnresolvedPendingRecovery();
+  }
+
+  /**
+   * Discards staged, ready, waiting, or queued updates from a previous update
+   * channel/source without disrupting an already-committed apply or rollback.
+   */
+  resetPendingUpdates(): void {
+    if (this.#shuttingDown) return;
+    this.#sourceEpoch += 1;
+    this.#waitApplyEpoch += 1;
+    this.#stagingSeq += 1;
+    this.#deferredStagedVersion = undefined;
+    this.#localmodelsPreRpcAbort?.abort();
+    if (this.#isIrrevocableTransition()) return;
+    this.#clearCooldownTimer();
+    this.#clearIdleDebounceTimer();
+    this.#releaseDrainFence();
+    this.#waitingSource = undefined;
+    this.#waitingUserInitiated = false;
+    this.#stagedVersion = undefined;
+    this.#autoApplyDismissedVersions.clear();
+    if (this.#state.kind === "ready" || this.#state.kind === "waiting") {
+      this.#setState({ kind: "idle" });
+    }
+  }
+
+  async waitForStaging(): Promise<void> {
+    while (this.#deferredPromotePromise || this.#stagingPromise) {
+      const pending = this.#deferredPromotePromise ?? this.#stagingPromise;
+      await pending?.catch(() => undefined);
+    }
+  }
+
+  /**
+   * Waits for an in-flight pure-`localmodels` apply to either cancel before
+   * RPC dispatch or finish committing `current.json` after a live hot-swap so
+   * subsequent update checks observe consistent on-disk state.
+   */
+  waitForPureLocalmodelsApply(): Promise<void> {
+    return (
+      this.#pureLocalmodelsApplyingPromise?.catch(() => undefined) ??
+      Promise.resolve()
+    );
+  }
+
+  #discardStagedCandidate(appVersion: string, reason: string): void {
+    this.#ctx?.log.info("release_orchestrator.staged_candidate_discarded", {
+      appVersion,
+      reason,
+    });
+    this.#hooks.onStagedCandidateDiscarded?.(appVersion, reason);
+    this.#ctx?.bus.emit("release.staged_discarded", appVersion, reason);
+  }
+
+  #clearCandidateState(version: string): void {
+    if (this.#stagedVersion === version) {
+      this.#stagedVersion = undefined;
+    }
+    if (
+      (this.#state.kind === "ready" || this.#state.kind === "waiting") &&
+      this.#state.version === version
+    ) {
+      this.#clearCooldownTimer();
+      this.#clearIdleDebounceTimer();
+      this.#releaseDrainFence();
+      this.#waitingSource = undefined;
+      this.#waitingUserInitiated = false;
+      this.#setState({ kind: "idle" });
+    }
   }
 
   waitForLocalmodelsPostCommit(): Promise<void> {
@@ -485,6 +611,7 @@ export class ReleaseOrchestratorModule implements Module {
       const store = ctx.get<BundleStoreModule>("BundleStore");
       const pending = await store.readPending().catch(() => undefined);
       if (!pending) return false;
+      this.#recoveryCommitted = true;
 
       const skipDenylist = pending.abortedByShutdown === true;
       ctx.log.warn("release_orchestrator.recovering_interrupted_pending", {
@@ -524,6 +651,7 @@ export class ReleaseOrchestratorModule implements Module {
       await store.ensureSeeded().catch(() => undefined);
       return true;
     })().finally(() => {
+      this.#recoveryCommitted = false;
       this.#recoveryPromise = undefined;
     });
     this.#recoveryPromise = task;
@@ -555,6 +683,7 @@ export class ReleaseOrchestratorModule implements Module {
       this.#ctx.get<HealthWatchdogModule>("HealthWatchdog").stopObservation();
     }
     this.#shutdownController.abort();
+    this.#localmodelsPreRpcAbort?.abort();
     const active: Promise<unknown>[] = [
       this.#applyingPromise,
       this.#recoveryPromise,
@@ -591,38 +720,180 @@ export class ReleaseOrchestratorModule implements Module {
     await this.prepareShutdown();
   }
 
-  async onBundleStaged(appVersion: string): Promise<void> {
-    if (!this.#ctx || this.#shuttingDown) return;
-    if (this.#hooks.isLocalMode && !(await this.#hooks.isLocalMode())) return;
-    if (!this.#ctx || this.#shuttingDown) return;
-    if (this.#applyingPromise || this.#state.kind === "applying") {
-      this.#deferredStagedVersion = appVersion;
+  async onBundleStaged(
+    appVersion: string,
+    expectedSourceEpoch?: number,
+  ): Promise<void> {
+    if (
+      !this.#ctx ||
+      this.#shuttingDown ||
+      (expectedSourceEpoch !== undefined &&
+        expectedSourceEpoch !== this.#sourceEpoch)
+    ) {
       return;
     }
-    if (this.#activeRollback) return;
-    if (this.#state.kind === "waiting" && this.#state.version === appVersion) {
-      return;
-    }
+    const sourceEpoch = this.#sourceEpoch;
     const seq = ++this.#stagingSeq;
     let shouldAutoApplySilent = false;
-    const task = (async () => {
-      const store = this.#ctx!.get<BundleStoreModule>("BundleStore");
-      const next = await store.readRelease(appVersion);
-      if (!next) return;
-      const current = await store.currentRelease();
-      const diff = diffReleaseModules(current, next);
-      if (
-        seq !== this.#stagingSeq ||
-        this.#shuttingDown ||
-        (this.#hooks.isLocalMode && !(await this.#hooks.isLocalMode()))
-      ) {
+    const task = this.#stageBundle(appVersion, sourceEpoch, seq, () => {
+      shouldAutoApplySilent = true;
+    });
+    const tracked = task.finally(() => {
+      if (this.#stagingPromise === tracked) this.#stagingPromise = undefined;
+    });
+    this.#stagingPromise = tracked;
+    await tracked;
+    if (
+      shouldAutoApplySilent &&
+      !this.#shuttingDown &&
+      sourceEpoch === this.#sourceEpoch &&
+      !this.#hasInMemoryManualRecovery()
+    ) {
+      void this.applyStaged().catch((err) => {
+        this.#ctx?.log.warn("release_orchestrator.silent_localmodels_failed", {
+          appVersion,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
+  }
+
+  async #stageBundle(
+    appVersion: string,
+    sourceEpoch: number,
+    seq: number,
+    markSilentAutoApply: () => void,
+  ): Promise<void> {
+    const isStale = (): boolean =>
+      !this.#ctx ||
+      this.#shuttingDown ||
+      seq !== this.#stagingSeq ||
+      sourceEpoch !== this.#sourceEpoch;
+    try {
+      if (this.#hasInMemoryManualRecovery()) {
+        this.#clearCandidateState(appVersion);
+        this.#discardStagedCandidate(appVersion, "manual_recovery_required");
         return;
       }
-      if (this.#applyingPromise || this.#state.kind === "applying") {
-        this.#deferredStagedVersion = appVersion;
+      if (this.#hooks.isLocalMode && !(await this.#hooks.isLocalMode())) {
+        if (!isStale()) {
+          this.#clearCandidateState(appVersion);
+          this.#discardStagedCandidate(appVersion, "not_local_mode");
+        }
+        return;
+      }
+      if (isStale()) return;
+      if (this.#hasInMemoryManualRecovery()) {
+        this.#clearCandidateState(appVersion);
+        this.#discardStagedCandidate(appVersion, "manual_recovery_required");
+        return;
+      }
+      const store = this.#ctx!.get<BundleStoreModule>("BundleStore");
+
+      if (this.#isApplying()) {
+        const eligibility = await evaluateReleaseCandidateEligibility(
+          store,
+          appVersion,
+        );
+        if (isStale()) return;
+        if (this.#hasInMemoryManualRecovery()) {
+          this.#clearCandidateState(appVersion);
+          this.#discardStagedCandidate(appVersion, "manual_recovery_required");
+          return;
+        }
+        if (!eligibility.eligible) {
+          this.#clearCandidateState(appVersion);
+          this.#discardStagedCandidate(
+            appVersion,
+            eligibility.reason ?? "ineligible",
+          );
+          return;
+        }
+        if (this.#isApplying()) {
+          const previousDeferred = this.#deferredStagedVersion;
+          this.#deferredStagedVersion = { version: appVersion, sourceEpoch };
+          if (previousDeferred && previousDeferred.version !== appVersion) {
+            this.#discardStagedCandidate(
+              previousDeferred.version,
+              "superseded",
+            );
+          }
+          return;
+        }
+        const manualRecovery = await this.#hasUnresolvedManualRecovery(store);
+        if (isStale()) return;
+        if (manualRecovery) {
+          this.#clearCandidateState(appVersion);
+          this.#discardStagedCandidate(appVersion, "manual_recovery_required");
+          return;
+        }
+      }
+
+      if (this.#activeRollback) {
+        this.#clearCandidateState(appVersion);
+        this.#discardStagedCandidate(appVersion, "rollback_in_progress");
+        return;
+      }
+
+      const [next, current, eligibility, manualRecoveryPending] =
+        await Promise.all([
+          store.readRelease(appVersion),
+          store.currentRelease(),
+          evaluateReleaseCandidateEligibility(store, appVersion),
+          this.#hasUnresolvedManualRecovery(store),
+        ]);
+      if (isStale()) return;
+      if (manualRecoveryPending || this.#hasInMemoryManualRecovery()) {
+        this.#clearCandidateState(appVersion);
+        this.#discardStagedCandidate(appVersion, "manual_recovery_required");
+        return;
+      }
+      if (!eligibility.eligible) {
+        this.#clearCandidateState(appVersion);
+        this.#discardStagedCandidate(
+          appVersion,
+          eligibility.reason ?? "ineligible",
+        );
+        return;
+      }
+      if (!next) {
+        this.#clearCandidateState(appVersion);
+        this.#discardStagedCandidate(appVersion, "missing_descriptor");
+        return;
+      }
+      const diff = diffReleaseModules(current, next);
+      if (this.#hooks.isLocalMode && !(await this.#hooks.isLocalMode())) {
+        if (!isStale()) {
+          this.#clearCandidateState(appVersion);
+          this.#discardStagedCandidate(appVersion, "not_local_mode");
+        }
+        return;
+      }
+      if (isStale()) return;
+      if (this.#hasInMemoryManualRecovery()) {
+        this.#clearCandidateState(appVersion);
+        this.#discardStagedCandidate(appVersion, "manual_recovery_required");
+        return;
+      }
+      if (this.#isApplying()) {
+        const previousDeferred = this.#deferredStagedVersion;
+        this.#deferredStagedVersion = { version: appVersion, sourceEpoch };
+        if (previousDeferred && previousDeferred.version !== appVersion) {
+          this.#discardStagedCandidate(previousDeferred.version, "superseded");
+        }
         return;
       }
       if (this.#activeRollback) {
+        this.#clearCandidateState(appVersion);
+        this.#discardStagedCandidate(appVersion, "rollback_in_progress");
+        return;
+      }
+      const postCheckManualRecovery =
+        await this.#hasUnresolvedManualRecovery(store);
+      if (isStale()) return;
+      if (postCheckManualRecovery) {
+        this.#clearCandidateState(appVersion);
+        this.#discardStagedCandidate(appVersion, "manual_recovery_required");
         return;
       }
       if (this.#state.kind === "waiting") {
@@ -644,7 +915,7 @@ export class ReleaseOrchestratorModule implements Module {
       this.#stagedVersion = appVersion;
       if (diff.scope === "localmodels" && this.#hooks.applyLocalmodels) {
         this.#setState({ kind: "ready", version: appVersion, diff });
-        shouldAutoApplySilent = true;
+        markSilentAutoApply();
         return;
       }
       if (
@@ -670,19 +941,15 @@ export class ReleaseOrchestratorModule implements Module {
         return;
       }
       this.#setState({ kind: "ready", version: appVersion, diff });
-    })();
-    const tracked = task.finally(() => {
-      if (this.#stagingPromise === tracked) this.#stagingPromise = undefined;
-    });
-    this.#stagingPromise = tracked;
-    await tracked;
-    if (shouldAutoApplySilent && !this.#shuttingDown) {
-      void this.applyStaged().catch((err) => {
-        this.#ctx?.log.warn("release_orchestrator.silent_localmodels_failed", {
-          appVersion,
-          error: err instanceof Error ? err.message : String(err),
-        });
+    } catch (error) {
+      this.#ctx?.log.warn("release_orchestrator.stage_failed", {
+        appVersion,
+        error: error instanceof Error ? error.message : String(error),
       });
+      if (!isStale()) {
+        this.#clearCandidateState(appVersion);
+        this.#discardStagedCandidate(appVersion, "stage_read_failed");
+      }
     }
   }
 
@@ -835,6 +1102,7 @@ export class ReleaseOrchestratorModule implements Module {
 
   async #tryFinishIdleApply(version: string): Promise<void> {
     if (!this.#isWaitingFor(version) || !this.#ctx) return;
+    const sourceEpoch = this.#sourceEpoch;
     if (this.#hooks.isRollbackInProgress?.()) {
       this.#ctx.log.warn(
         "release_orchestrator.idle_apply_blocked_by_rollback",
@@ -856,7 +1124,11 @@ export class ReleaseOrchestratorModule implements Module {
         const voiceIdle = await Promise.resolve(this.#hooks.isVoiceIdle())
           .then(Boolean)
           .catch(() => false);
-        if (!this.#isWaitingFor(version) || this.#state.kind !== "waiting") {
+        if (
+          sourceEpoch !== this.#sourceEpoch ||
+          !this.#isWaitingFor(version) ||
+          this.#state.kind !== "waiting"
+        ) {
           return;
         }
         if (this.#waitingSource === "auto" && !this.#isAutoApplyEnabled()) {
@@ -874,16 +1146,19 @@ export class ReleaseOrchestratorModule implements Module {
       }
       const fence = await confirmNaturalIdleDrain(
         this.#hooks,
-        () => this.#isWaitingFor(version),
+        () => sourceEpoch === this.#sourceEpoch && this.#isWaitingFor(version),
         () => this.#scheduleIdleApply(version),
       );
-      if (!fence.proceed) return;
+      if (!fence.proceed || sourceEpoch !== this.#sourceEpoch) return;
       if (fence.armedFence) this.#drainFenceArmed = true;
     }
     const userInitiated = this.#waitingUserInitiated;
     void this.applyStaged(
       userInitiated ? { userInitiated: true } : undefined,
     ).catch((err) => {
+      if (!this.#applyingPromise && this.#state.kind !== "applying") {
+        this.#releaseDrainFence();
+      }
       this.#ctx?.log.warn("release_orchestrator.apply_failed", {
         error: err instanceof Error ? err.message : String(err),
       });
@@ -893,6 +1168,7 @@ export class ReleaseOrchestratorModule implements Module {
   cancelWait(): void {
     this.#clearCooldownTimer();
     if (this.#shuttingDown || this.#state.kind !== "waiting") return;
+    this.#waitApplyEpoch += 1;
     this.#autoApplyDismissedVersions.add(this.#state.version);
     this.#revertAutoWaitToReady(this.#state);
   }
@@ -917,6 +1193,7 @@ export class ReleaseOrchestratorModule implements Module {
       }
       return;
     }
+    this.#autoWaitApplyEpoch += 1;
     if (this.#state.kind === "waiting" && this.#waitingSource === "auto") {
       this.#revertAutoWaitToReady(this.#state);
     }
@@ -926,8 +1203,27 @@ export class ReleaseOrchestratorModule implements Module {
     readonly force?: boolean;
     readonly userInitiated?: boolean;
   }): Promise<boolean> {
-    if (this.#shuttingDown || !this.#ctx) return Promise.resolve(false);
+    if (this.#shuttingDown || !this.#ctx) {
+      this.#releaseDrainFence();
+      return Promise.resolve(false);
+    }
+    if (this.#hasInMemoryManualRecovery()) {
+      this.#releaseDrainFence();
+      this.#ctx.log.warn(
+        "release_orchestrator.apply_blocked_by_manual_recovery",
+        {
+          state: this.#state.kind,
+        },
+      );
+      const staged = this.#stagedVersion;
+      if (staged) {
+        this.#clearCandidateState(staged);
+        this.#discardStagedCandidate(staged, "manual_recovery_required");
+      }
+      return Promise.resolve(false);
+    }
     if (this.#hooks.isRollbackInProgress?.()) {
+      this.#releaseDrainFence();
       this.#ctx.log.warn("release_orchestrator.apply_blocked_by_rollback", {
         state: this.#state.kind,
       });
@@ -936,52 +1232,242 @@ export class ReleaseOrchestratorModule implements Module {
     if (this.#applyingPromise) return this.#applyingPromise;
     const force = options?.force === true;
     const userInitiated = options?.userInitiated === true;
+    const waitApplyEpoch = this.#waitApplyEpoch;
+    const autoWaitApplyEpoch = this.#autoWaitApplyEpoch;
+    const startedInWait = !force && this.#state.kind === "waiting";
+    const startedInAutoWait =
+      startedInWait && !userInitiated && this.#waitingSource === "auto";
     let appliedVersion: string | undefined;
-    const run = this.#applyStagedInternal(force, userInitiated, (version) => {
-      appliedVersion = version;
-    }).finally(() => {
-      if (this.#applyingPromise === run) this.#applyingPromise = undefined;
-      const deferred = this.#deferredStagedVersion;
-      this.#deferredStagedVersion = undefined;
-      if (
-        deferred &&
-        !this.#shuttingDown &&
-        deferred !== appliedVersion &&
-        !this.#rollbackNotice?.manualRecoveryRequired
-      ) {
-        void this.onBundleStaged(deferred).catch((err) => {
-          this.#ctx?.log.warn("release_orchestrator.deferred_stage_failed", {
-            appVersion: deferred,
-            error: err instanceof Error ? err.message : String(err),
+    let applySucceeded = false;
+    const run = this.#applyStagedInternal(
+      {
+        force,
+        userInitiated,
+        waitApplyEpoch,
+        autoWaitApplyEpoch,
+        startedInWait,
+        startedInAutoWait,
+      },
+      (version) => {
+        appliedVersion = version;
+      },
+    )
+      .then((succeeded) => {
+        applySucceeded = succeeded;
+        return succeeded;
+      })
+      .finally(() => {
+        if (this.#applyingPromise === run) this.#applyingPromise = undefined;
+        const deferred = this.#deferredStagedVersion;
+        this.#deferredStagedVersion = undefined;
+        const suppressedSameApply =
+          applySucceeded &&
+          deferred !== undefined &&
+          deferred.version === appliedVersion;
+        if (!deferred || this.#shuttingDown) return;
+        if (suppressedSameApply) {
+          this.#discardStagedCandidate(deferred.version, "already_applied");
+          return;
+        }
+        if (this.#hasInMemoryManualRecovery()) {
+          this.#discardStagedCandidate(
+            deferred.version,
+            "manual_recovery_required",
+          );
+          return;
+        }
+        if (deferred.sourceEpoch !== this.#sourceEpoch) return;
+        const promote = this.#promoteDeferredStagedVersion(deferred)
+          .catch((err) => {
+            this.#ctx?.log.warn("release_orchestrator.deferred_stage_failed", {
+              appVersion: deferred.version,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          })
+          .finally(() => {
+            if (this.#deferredPromotePromise === promote) {
+              this.#deferredPromotePromise = undefined;
+            }
           });
-        });
-      }
-    });
+        this.#deferredPromotePromise = promote;
+      });
     this.#applyingPromise = run;
     return run;
   }
 
+  async #promoteDeferredStagedVersion(deferred: {
+    readonly version: string;
+    readonly sourceEpoch: number;
+  }): Promise<void> {
+    const ctx = this.#ctx;
+    const isStale = (): boolean =>
+      this.#shuttingDown || deferred.sourceEpoch !== this.#sourceEpoch;
+    if (!ctx || isStale()) {
+      return;
+    }
+    try {
+      const store = ctx.get<BundleStoreModule>("BundleStore");
+      const initialManualRecovery =
+        await this.#hasUnresolvedManualRecovery(store);
+      if (isStale()) return;
+      if (initialManualRecovery) {
+        this.#clearCandidateState(deferred.version);
+        this.#discardStagedCandidate(
+          deferred.version,
+          "manual_recovery_required",
+        );
+        return;
+      }
+      const eligibility = await evaluateReleaseCandidateEligibility(
+        store,
+        deferred.version,
+      );
+      if (isStale()) return;
+      const postEligibilityManualRecovery =
+        await this.#hasUnresolvedManualRecovery(store);
+      if (isStale()) return;
+      if (postEligibilityManualRecovery) {
+        this.#clearCandidateState(deferred.version);
+        this.#discardStagedCandidate(
+          deferred.version,
+          "manual_recovery_required",
+        );
+        return;
+      }
+      if (!eligibility.eligible) {
+        this.#clearCandidateState(deferred.version);
+        this.#discardStagedCandidate(
+          deferred.version,
+          eligibility.reason ?? "ineligible",
+        );
+        return;
+      }
+      if (isStale()) return;
+      await this.onBundleStaged(deferred.version, deferred.sourceEpoch);
+    } catch (error) {
+      ctx.log.warn("release_orchestrator.deferred_stage_failed", {
+        appVersion: deferred.version,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      if (!isStale()) {
+        this.#clearCandidateState(deferred.version);
+        this.#discardStagedCandidate(deferred.version, "stage_read_failed");
+      }
+    }
+  }
+
   async #applyStagedInternal(
-    force: boolean,
-    userInitiated: boolean,
+    context: {
+      readonly force: boolean;
+      readonly userInitiated: boolean;
+      readonly waitApplyEpoch: number;
+      readonly autoWaitApplyEpoch: number;
+      readonly startedInWait: boolean;
+      readonly startedInAutoWait: boolean;
+    },
     onVersionResolved?: (version: string) => void,
   ): Promise<boolean> {
-    if (this.#recoveryPromise) await this.#recoveryPromise;
-    if (this.#activeRollback) await this.#activeRollback;
-    if (this.#stagingPromise) await this.#stagingPromise;
-    if (this.#shuttingDown) return false;
-    if (this.#hooks.isLocalMode && !(await this.#hooks.isLocalMode())) {
-      this.#stagedVersion = undefined;
-      this.#deferredStagedVersion = undefined;
-      if (this.#state.kind === "ready" || this.#state.kind === "waiting") {
-        this.#setState({ kind: "idle" });
+    const sourceEpoch = this.#sourceEpoch;
+    let delegatedToApplyVersion = false;
+    try {
+      if (this.#recoveryPromise) await this.#recoveryPromise;
+      if (this.#activeRollback) await this.#activeRollback;
+      if (this.#stagingPromise) await this.#stagingPromise;
+      if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) {
+        return false;
       }
-      return false;
+      const store = this.#ctx!.get<BundleStoreModule>("BundleStore");
+      if (await this.#hasUnresolvedManualRecovery(store)) {
+        if (!this.#shuttingDown && sourceEpoch === this.#sourceEpoch) {
+          const staged = this.#stagedVersion;
+          if (staged) {
+            this.#clearCandidateState(staged);
+            this.#discardStagedCandidate(staged, "manual_recovery_required");
+          }
+        }
+        return false;
+      }
+      if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) {
+        return false;
+      }
+      if (this.#hooks.isLocalMode) {
+        const localMode = await this.#hooks.isLocalMode();
+        if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) {
+          return false;
+        }
+        if (!localMode) {
+          const discardedVersion = this.#stagedVersion;
+          this.#stagedVersion = undefined;
+          this.#deferredStagedVersion = undefined;
+          if (this.#state.kind === "ready" || this.#state.kind === "waiting") {
+            this.#setState({ kind: "idle" });
+          }
+          if (discardedVersion) {
+            this.#discardStagedCandidate(discardedVersion, "not_local_mode");
+          }
+          return false;
+        }
+      }
+      if (await this.#hasUnresolvedManualRecovery(store)) {
+        if (!this.#shuttingDown && sourceEpoch === this.#sourceEpoch) {
+          const staged = this.#stagedVersion;
+          if (staged) {
+            this.#clearCandidateState(staged);
+            this.#discardStagedCandidate(staged, "manual_recovery_required");
+          }
+        }
+        return false;
+      }
+      if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) {
+        return false;
+      }
+      const version = this.#stagedVersion;
+      if (!version) return false;
+      onVersionResolved?.(version);
+      delegatedToApplyVersion = true;
+      return await this.#applyVersion(version, {
+        ...context,
+        sourceEpoch,
+      });
+    } catch (error) {
+      if (!delegatedToApplyVersion) {
+        if (sourceEpoch === this.#sourceEpoch) {
+          this.#releaseDrainFence();
+        }
+        const reason = error instanceof Error ? error.message : String(error);
+        this.#ctx?.log.warn("release_orchestrator.pre_apply_failed", {
+          error: reason,
+        });
+        if (!this.#shuttingDown && sourceEpoch === this.#sourceEpoch) {
+          if (this.#state.kind === "waiting") {
+            if (this.#state.diff.scope === "localmodels") {
+              const version = this.#state.version;
+              this.#clearCandidateState(version);
+              this.#ctx?.bus.emit(
+                "release.localmodels_failed",
+                version,
+                reason,
+              );
+            } else {
+              this.#revertAutoWaitToReady(this.#state);
+            }
+          } else if (
+            this.#state.kind === "ready" &&
+            this.#state.diff.scope === "localmodels"
+          ) {
+            const version = this.#state.version;
+            this.#clearCandidateState(version);
+            this.#ctx?.bus.emit("release.localmodels_failed", version, reason);
+          }
+        }
+        return false;
+      }
+      throw error;
+    } finally {
+      if (!delegatedToApplyVersion && sourceEpoch === this.#sourceEpoch) {
+        this.#releaseDrainFence();
+      }
     }
-    const version = this.#stagedVersion;
-    if (!version) return false;
-    onVersionResolved?.(version);
-    return this.#applyVersion(version, force, userInitiated);
   }
 
   #cooldownMs(): number {
@@ -1011,11 +1497,13 @@ export class ReleaseOrchestratorModule implements Module {
     delayMs: number,
   ): void {
     this.#clearCooldownTimer();
+    const sourceEpoch = this.#sourceEpoch;
     this.#setState({ kind: "waiting", version, diff });
     this.#cooldownTimer = setTimeout(() => {
       this.#cooldownTimer = undefined;
       if (
         this.#shuttingDown ||
+        sourceEpoch !== this.#sourceEpoch ||
         this.#state.kind !== "waiting" ||
         this.#state.version !== version
       ) {
@@ -1046,103 +1534,383 @@ export class ReleaseOrchestratorModule implements Module {
 
   async #applyVersion(
     version: string,
-    force: boolean,
-    userInitiated: boolean,
+    context: {
+      readonly force: boolean;
+      readonly userInitiated: boolean;
+      readonly sourceEpoch: number;
+      readonly waitApplyEpoch: number;
+      readonly autoWaitApplyEpoch: number;
+      readonly startedInWait: boolean;
+      readonly startedInAutoWait: boolean;
+    },
   ): Promise<boolean> {
+    const {
+      force,
+      userInitiated,
+      sourceEpoch,
+      waitApplyEpoch,
+      autoWaitApplyEpoch,
+      startedInWait,
+      startedInAutoWait,
+    } = context;
     const ctx = this.#ctx!;
     const store = ctx.get<BundleStoreModule>("BundleStore");
     const watchdog = ctx.get<HealthWatchdogModule>("HealthWatchdog");
     this.#clearIdleDebounceTimer();
-    const next = await store.readRelease(version);
-    if (!next) return false;
-    const current = await store.currentRelease();
-    const diff = diffReleaseModules(current, next);
 
-    if (diff.scope === "localmodels") {
-      return await this.#applyPureLocalmodelsRelease(
-        store,
-        current,
-        next,
-        diff,
-      );
-    }
-
-    if (diff.requiresDrain) {
-      const remainingCooldownMs = this.#remainingCooldownMs();
-      if (remainingCooldownMs > 0) {
-        const last = ctx.config.get().lastUpdateInstall;
-        if (force && userInitiated) {
-          ctx.log.info("release_orchestrator.cooldown_bypassed_by_user", {
-            version,
-            ...(last ? { last_version: last.version } : {}),
-            remaining_ms: remainingCooldownMs,
-          });
-        } else if (force || !userInitiated) {
-          ctx.log.info("release_orchestrator.apply_deferred_cooldown", {
-            version,
-            ...(last ? { last_version: last.version } : {}),
-            remaining_ms: remainingCooldownMs,
-            cooldown_ms: this.#cooldownMs(),
-            forced: force,
-          });
-          this.#deferUntilCooldown(version, diff, remainingCooldownMs);
-          return false;
+    const isWaitingCancelledOrDisabled = (): boolean => {
+      if (startedInWait && waitApplyEpoch !== this.#waitApplyEpoch) {
+        return true;
+      }
+      if (startedInAutoWait) {
+        if (autoWaitApplyEpoch !== this.#autoWaitApplyEpoch) return true;
+        if (this.#autoApplyDismissedVersions.has(version)) return true;
+        if (!this.#isAutoApplyEnabled()) {
+          if (
+            this.#state.kind === "waiting" &&
+            this.#state.version === version
+          ) {
+            this.#revertAutoWaitToReady(this.#state);
+          }
+          return true;
+        }
+        if (this.#state.kind !== "waiting" || this.#state.version !== version) {
+          return true;
         }
       }
-      const voiceIdle = this.#hooks.isVoiceIdle
-        ? await Promise.resolve(this.#hooks.isVoiceIdle())
-            .then(Boolean)
-            .catch(() => false)
-        : true;
-      const activeOps = this.#hooks.activeOperations();
-      const busy = activeOps > 0 || !voiceIdle;
-      if (this.#shuttingDown) return false;
-      if (busy) {
-        if (!force) {
+      return false;
+    };
+
+    let current: LocalReleaseDescriptor | undefined;
+    let activeRelease: LocalReleaseDescriptor | undefined;
+    let activeDiff: ReleaseDiff | undefined;
+    let releaseApplying: (() => void) | undefined;
+    let enteredApplying = false;
+    let keepWaitingState = false;
+    let delegatedLocalmodels = false;
+
+    try {
+      if (this.#hasInMemoryManualRecovery()) {
+        if (!this.#shuttingDown && sourceEpoch === this.#sourceEpoch) {
+          this.#clearCandidateState(version);
+          this.#discardStagedCandidate(version, "manual_recovery_required");
+        }
+        return false;
+      }
+      if (
+        this.#shuttingDown ||
+        sourceEpoch !== this.#sourceEpoch ||
+        isWaitingCancelledOrDisabled()
+      ) {
+        return false;
+      }
+
+      const next = await store.readRelease(version);
+      if (
+        this.#shuttingDown ||
+        sourceEpoch !== this.#sourceEpoch ||
+        isWaitingCancelledOrDisabled()
+      ) {
+        return false;
+      }
+      if (!next) {
+        this.#clearCandidateState(version);
+        this.#discardStagedCandidate(version, "missing_descriptor");
+        return false;
+      }
+      const [currentDesc, initialEligibility, initialManualRecovery] =
+        await Promise.all([
+          store.currentRelease(),
+          evaluateReleaseCandidateEligibility(store, version),
+          this.#hasUnresolvedManualRecovery(store),
+        ]);
+      current = currentDesc;
+      if (
+        this.#shuttingDown ||
+        sourceEpoch !== this.#sourceEpoch ||
+        isWaitingCancelledOrDisabled()
+      ) {
+        return false;
+      }
+      if (initialManualRecovery) {
+        this.#clearCandidateState(version);
+        this.#discardStagedCandidate(version, "manual_recovery_required");
+        return false;
+      }
+      if (!initialEligibility.eligible) {
+        this.#clearCandidateState(version);
+        this.#discardStagedCandidate(
+          version,
+          initialEligibility.reason ?? "ineligible",
+        );
+        return false;
+      }
+      const diff = diffReleaseModules(current, next);
+
+      if (diff.scope === "localmodels") {
+        this.#releaseDrainFence();
+        return await this.#applyPureLocalmodelsRelease(
+          store,
+          next,
+          sourceEpoch,
+          () => {
+            delegatedLocalmodels = true;
+          },
+        );
+      }
+
+      if (diff.requiresDrain) {
+        const remainingCooldownMs = this.#remainingCooldownMs();
+        if (remainingCooldownMs > 0) {
+          const last = ctx.config.get().lastUpdateInstall;
+          if (force && userInitiated) {
+            ctx.log.info("release_orchestrator.cooldown_bypassed_by_user", {
+              version,
+              ...(last ? { last_version: last.version } : {}),
+              remaining_ms: remainingCooldownMs,
+            });
+          } else if (force || !userInitiated) {
+            if (
+              this.#shuttingDown ||
+              sourceEpoch !== this.#sourceEpoch ||
+              isWaitingCancelledOrDisabled()
+            ) {
+              return false;
+            }
+            ctx.log.info("release_orchestrator.apply_deferred_cooldown", {
+              version,
+              ...(last ? { last_version: last.version } : {}),
+              remaining_ms: remainingCooldownMs,
+              cooldown_ms: this.#cooldownMs(),
+              forced: force,
+            });
+            this.#releaseDrainFence();
+            this.#deferUntilCooldown(version, diff, remainingCooldownMs);
+            keepWaitingState = true;
+            return false;
+          }
+        }
+        const voiceIdle = this.#hooks.isVoiceIdle
+          ? await Promise.resolve(this.#hooks.isVoiceIdle())
+              .then(Boolean)
+              .catch(() => false)
+          : true;
+        const activeOps = this.#hooks.activeOperations();
+        const busy = activeOps > 0 || !voiceIdle;
+        if (
+          this.#shuttingDown ||
+          sourceEpoch !== this.#sourceEpoch ||
+          isWaitingCancelledOrDisabled()
+        ) {
+          return false;
+        }
+        if (busy) {
+          if (!force) {
+            this.#releaseDrainFence();
+            if (userInitiated) {
+              this.#waitingSource = "manual";
+              this.#waitingUserInitiated = true;
+            } else {
+              this.#waitingSource ??= "manual";
+            }
+            this.#setState({ kind: "waiting", version, diff });
+            this.#scheduleDrainFence(version);
+            if (activeOps === 0 && !voiceIdle) {
+              this.#scheduleIdleApply(
+                version,
+                Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
+              );
+            }
+            keepWaitingState = true;
+            return false;
+          }
+          if (this.#hooks.stopActiveOperations) {
+            ctx.log.info("release_orchestrator.stopping_operations_for_force", {
+              version,
+              reason: "update_install",
+            });
+            await this.#hooks.stopActiveOperations().catch((error) => {
+              ctx.log.warn("release_orchestrator.stop_operations_failed", {
+                error: String(error),
+              });
+            });
+            if (this.#shuttingDown || sourceEpoch !== this.#sourceEpoch) {
+              return false;
+            }
+          }
+        }
+      }
+      clearTimeout(this.#cooldownTimer);
+      this.#cooldownTimer = undefined;
+      if (
+        this.#shuttingDown ||
+        sourceEpoch !== this.#sourceEpoch ||
+        isWaitingCancelledOrDisabled()
+      ) {
+        return false;
+      }
+      if (this.#hooks.isRollbackInProgress?.()) {
+        ctx.log.warn("release_orchestrator.apply_blocked_by_rollback", {
+          version,
+        });
+        return false;
+      }
+      const [preApplyEligibility, manualRecoveryPending] = await Promise.all([
+        evaluateReleaseCandidateEligibility(store, version),
+        this.#hasUnresolvedManualRecovery(store),
+      ]);
+      if (
+        this.#shuttingDown ||
+        sourceEpoch !== this.#sourceEpoch ||
+        isWaitingCancelledOrDisabled()
+      ) {
+        return false;
+      }
+      if (manualRecoveryPending) {
+        this.#clearCandidateState(version);
+        this.#discardStagedCandidate(version, "manual_recovery_required");
+        return false;
+      }
+      if (!preApplyEligibility.eligible) {
+        this.#clearCandidateState(version);
+        this.#discardStagedCandidate(
+          version,
+          preApplyEligibility.reason ?? "ineligible",
+        );
+        return false;
+      }
+
+      const acquired = await store.acquireApplyingVersion(version);
+      releaseApplying = acquired.releaseApplying;
+      if (
+        this.#shuttingDown ||
+        sourceEpoch !== this.#sourceEpoch ||
+        isWaitingCancelledOrDisabled()
+      ) {
+        return false;
+      }
+      if (this.#hasInMemoryManualRecovery()) {
+        this.#clearCandidateState(version);
+        this.#discardStagedCandidate(version, "manual_recovery_required");
+        return false;
+      }
+      if (!acquired.release) {
+        this.#clearCandidateState(version);
+        this.#discardStagedCandidate(version, "missing_descriptor");
+        return false;
+      }
+
+      activeRelease = acquired.release;
+      activeDiff = diffReleaseModules(current, activeRelease);
+      if (activeDiff.scope === "localmodels") {
+        const handoff = {
+          release: activeRelease,
+          releaseApplying,
+        };
+        releaseApplying = undefined;
+        this.#releaseDrainFence();
+        return await this.#applyPureLocalmodelsRelease(
+          store,
+          activeRelease,
+          sourceEpoch,
+          () => {
+            delegatedLocalmodels = true;
+          },
+          handoff,
+        );
+      }
+
+      if (!force && activeDiff.requiresDrain) {
+        const finalVoiceIdle = this.#hooks.isVoiceIdle
+          ? await Promise.resolve(this.#hooks.isVoiceIdle())
+              .then(Boolean)
+              .catch(() => false)
+          : true;
+        if (
+          this.#shuttingDown ||
+          sourceEpoch !== this.#sourceEpoch ||
+          isWaitingCancelledOrDisabled()
+        ) {
+          return false;
+        }
+        if (this.#hasInMemoryManualRecovery()) {
+          this.#clearCandidateState(version);
+          this.#discardStagedCandidate(version, "manual_recovery_required");
+          return false;
+        }
+        const finalActiveOps = this.#hooks.activeOperations();
+        if (finalActiveOps > 0 || !finalVoiceIdle) {
+          this.#releaseDrainFence();
           if (userInitiated) {
             this.#waitingSource = "manual";
             this.#waitingUserInitiated = true;
           } else {
             this.#waitingSource ??= "manual";
           }
-          this.#setState({ kind: "waiting", version, diff });
+          this.#setState({ kind: "waiting", version, diff: activeDiff });
           this.#scheduleDrainFence(version);
-          if (activeOps === 0 && !voiceIdle) {
+          if (finalActiveOps === 0 && !finalVoiceIdle) {
             this.#scheduleIdleApply(
               version,
               Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
             );
           }
+          keepWaitingState = true;
           return false;
         }
-        if (this.#hooks.stopActiveOperations) {
-          ctx.log.info("release_orchestrator.stopping_operations_for_force", {
-            version,
-            reason: "update_install",
-          });
-          await this.#hooks.stopActiveOperations().catch((error) => {
-            ctx.log.warn("release_orchestrator.stop_operations_failed", {
-              error: String(error),
-            });
-          });
-          if (this.#shuttingDown) return false;
+      }
+
+      this.#waitingSource = undefined;
+      this.#waitingUserInitiated = false;
+      this.#autoApplyDismissedVersions.delete(version);
+      enteredApplying = true;
+      this.#setState({ kind: "applying", version, diff: activeDiff });
+    } catch (error) {
+      if (!enteredApplying && !delegatedLocalmodels) {
+        if (sourceEpoch === this.#sourceEpoch) {
+          this.#releaseDrainFence();
+        }
+        const reason = error instanceof Error ? error.message : String(error);
+        ctx.log.warn("release_orchestrator.pre_apply_failed", {
+          appVersion: version,
+          reason,
+        });
+        if (!this.#shuttingDown && sourceEpoch === this.#sourceEpoch) {
+          if (
+            this.#state.kind === "waiting" &&
+            this.#state.version === version
+          ) {
+            if (this.#state.diff.scope === "localmodels") {
+              this.#clearCandidateState(version);
+              ctx.bus.emit("release.localmodels_failed", version, reason);
+            } else {
+              this.#revertAutoWaitToReady(this.#state);
+            }
+          } else if (
+            this.#state.kind === "ready" &&
+            this.#state.version === version &&
+            this.#state.diff.scope === "localmodels"
+          ) {
+            this.#clearCandidateState(version);
+            ctx.bus.emit("release.localmodels_failed", version, reason);
+          }
+        }
+        return false;
+      }
+      throw error;
+    } finally {
+      if (!enteredApplying) {
+        releaseApplying?.();
+        if (
+          !keepWaitingState &&
+          !delegatedLocalmodels &&
+          sourceEpoch === this.#sourceEpoch
+        ) {
+          this.#releaseDrainFence();
         }
       }
     }
-    clearTimeout(this.#cooldownTimer);
-    this.#cooldownTimer = undefined;
-    if (this.#shuttingDown) return false;
-    if (this.#hooks.isRollbackInProgress?.()) {
-      ctx.log.warn("release_orchestrator.apply_blocked_by_rollback", {
-        version,
-      });
-      return false;
-    }
 
-    this.#waitingSource = undefined;
-    this.#waitingUserInitiated = false;
-    this.#autoApplyDismissedVersions.delete(version);
-    this.#setState({ kind: "applying", version, diff });
     // Cancel any active post-commit observation window from the prior release
     // before stopping or switching services, so its 15s probes cannot race this
     // transition and roll back a healthy previous release mid-switch.
@@ -1156,7 +1924,7 @@ export class ReleaseOrchestratorModule implements Module {
     });
 
     const requiresWriteFence =
-      !next.compat.rollbackSafe && diff.scope === "backend";
+      !activeRelease.compat.rollbackSafe && activeDiff.scope === "backend";
     let dbBackupFile: string | undefined;
     let switchStarted = false;
     let stoppedBeforeBackup = false;
@@ -1178,6 +1946,11 @@ export class ReleaseOrchestratorModule implements Module {
           reason: "Application shutting down before release switch",
         });
         return false;
+      }
+      if (await this.#hasUnresolvedManualRecovery(store)) {
+        throw new Error(
+          `Manual recovery required before switching to ${version}`,
+        );
       }
       if (requiresWriteFence) {
         this.#hooks.onProgress?.({
@@ -1236,13 +2009,13 @@ export class ReleaseOrchestratorModule implements Module {
         });
         return false;
       }
-      switchStarted = true;
       await store.beginPending({
         appVersion: version,
         releaseFile: `releases/${version}/release.json`,
         updatedAt: new Date().toISOString(),
         ...(dbBackupFile ? { dbBackupFile } : {}),
       });
+      switchStarted = true;
 
       if (!requiresWriteFence) {
         this.#hooks.onProgress?.({
@@ -1258,7 +2031,10 @@ export class ReleaseOrchestratorModule implements Module {
         tone: "normal",
         version,
       });
-      await this.#hooks.restartServices(next, diff.changedModules);
+      await this.#hooks.restartServices(
+        activeRelease,
+        activeDiff.changedModules,
+      );
       if (this.#shuttingDown) {
         await this.#handleShutdownAbort(store, {
           version,
@@ -1277,7 +2053,10 @@ export class ReleaseOrchestratorModule implements Module {
         tone: "normal",
         version,
       });
-      const probes = this.#hooks.buildHealthProbes(next, diff.changedModules);
+      const probes = this.#hooks.buildHealthProbes(
+        activeRelease,
+        activeDiff.changedModules,
+      );
       const health = await watchdog.waitForHealthy(probes, {
         timeoutMs: this.#hooks.healthGateTimeoutMs,
         intervalMs: this.#hooks.healthGateIntervalMs,
@@ -1297,7 +2076,7 @@ export class ReleaseOrchestratorModule implements Module {
       if (!health.ok) {
         failedServices = this.#resolveFailedServices(
           health.failedProbes,
-          diff.changedModules,
+          activeDiff.changedModules,
         );
         capturedServiceLogTails = await this.#captureServiceLogTails(
           version,
@@ -1316,7 +2095,7 @@ export class ReleaseOrchestratorModule implements Module {
       }
 
       await store.commitPending();
-      if (diff.requiresDrain) {
+      if (activeDiff.requiresDrain) {
         const installedAt = new Date(
           (this.#hooks.now ?? Date.now)(),
         ).toISOString();
@@ -1342,7 +2121,7 @@ export class ReleaseOrchestratorModule implements Module {
       this.#state = { kind: "idle" };
       ctx.log.info("release_orchestrator.committed", {
         appVersion: version,
-        changedModules: diff.changedModules,
+        changedModules: activeDiff.changedModules,
       });
       ctx.bus.emit("release.committed", version);
       ctx.bus.emit("update.changed", "idle");
@@ -1366,14 +2145,16 @@ export class ReleaseOrchestratorModule implements Module {
       if (this.#shuttingDown) {
         return true;
       }
-      await this.#hooks.onComplete?.(next);
+      await this.#hooks.onComplete?.(activeRelease);
 
       // Post-commit 2-minute crash observation window for backend restarts.
       if (
         !this.#shuttingDown &&
-        diff.requiresDrain &&
+        activeDiff.requiresDrain &&
         (current || this.#hooks.restoreBaselineServices)
       ) {
+        const observedRelease = activeRelease;
+        const observedDiff = activeDiff;
         watchdog.startObservation({
           appVersion: version,
           windowMs: this.#hooks.observationWindowMs,
@@ -1381,21 +2162,24 @@ export class ReleaseOrchestratorModule implements Module {
           ...(this.#hooks.observationPollIntervalMs !== undefined
             ? { pollIntervalMs: this.#hooks.observationPollIntervalMs }
             : {}),
-          probes: this.#hooks.buildHealthProbes(next, diff.changedModules),
+          probes: this.#hooks.buildHealthProbes(
+            observedRelease,
+            observedDiff.changedModules,
+          ),
           onRollback: async (reason, crashedServices) => {
             const services = this.#resolveFailedServices(
               crashedServices ?? [],
-              diff.changedModules,
+              observedDiff.changedModules,
             );
             const tails = await this.#captureServiceLogTails(version, services);
             await this.#performRollback(
               version,
               current,
-              diff.changedModules,
+              observedDiff.changedModules,
               "crash-watchdog",
               reason,
               dbBackupFile,
-              next.compat.rollbackSafe,
+              observedRelease.compat.rollbackSafe,
               services,
               tails,
               false,
@@ -1406,13 +2190,13 @@ export class ReleaseOrchestratorModule implements Module {
 
       if (
         !this.#shuttingDown &&
-        diff.localmodelsChanged &&
+        activeDiff.localmodelsChanged &&
         this.#hooks.applyLocalmodels
       ) {
         const postCommit = this.#applyLocalmodelsAfterAppCommit(
           store,
           current,
-          next,
+          activeRelease,
         ).finally(() => {
           if (this.#localmodelsPostCommitPromise === postCommit) {
             this.#localmodelsPostCommitPromise = undefined;
@@ -1481,128 +2265,364 @@ export class ReleaseOrchestratorModule implements Module {
               });
           }
         }
-        this.#autoApplyDismissedVersions.add(version);
-        this.#setState({ kind: "ready", version, diff });
+        if (sourceEpoch === this.#sourceEpoch) {
+          this.#autoApplyDismissedVersions.add(version);
+          this.#setState({ kind: "ready", version, diff: activeDiff });
+        } else {
+          if (this.#stagedVersion === version) {
+            this.#stagedVersion = undefined;
+          }
+          if (this.#state.kind !== "idle") {
+            this.#setState({ kind: "idle" });
+          }
+        }
         await this.#hooks.onAbort?.(version, reason);
         return false;
       }
       const services =
-        failedServices ?? this.#resolveFailedServices([], diff.changedModules);
+        failedServices ??
+        this.#resolveFailedServices([], activeDiff.changedModules);
       const tails =
         capturedServiceLogTails ??
         (await this.#captureServiceLogTails(version, services));
       await this.#performRollback(
         version,
         current,
-        diff.changedModules,
+        activeDiff.changedModules,
         "healthcheck",
         reason,
         dbBackupFile,
-        next.compat.rollbackSafe,
+        activeRelease.compat.rollbackSafe,
         services,
         tails,
         writeFenceEnabled,
       );
       return false;
     } finally {
+      releaseApplying?.();
       releaseRecoveryGuard?.();
     }
   }
 
-  async #applyPureLocalmodelsRelease(
+  async #clearLocalmodelsPendingIfSafe(
     store: BundleStoreModule,
-    current: LocalReleaseDescriptor | undefined,
+    version: string,
+  ): Promise<void> {
+    const pending = await store.readPending().catch(() => undefined);
+    if (
+      pending &&
+      pending.appVersion === version &&
+      !pending.dbBackupFile &&
+      !existsSync(store.upgradeWriteFencePath)
+    ) {
+      await store.clearPending().catch(() => undefined);
+    }
+  }
+
+  #applyPureLocalmodelsRelease(
+    store: BundleStoreModule,
     next: LocalReleaseDescriptor,
-    diff: ReleaseDiff,
+    sourceEpoch: number,
+    onEnteredApplying: () => void,
+    preAcquired?: {
+      readonly release: LocalReleaseDescriptor;
+      readonly releaseApplying: () => void;
+    },
+  ): Promise<boolean> {
+    const run = this.#applyPureLocalmodelsReleaseInner(
+      store,
+      next,
+      sourceEpoch,
+      onEnteredApplying,
+      preAcquired,
+    );
+    const tracked = run
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        if (this.#pureLocalmodelsApplyingPromise === tracked) {
+          this.#pureLocalmodelsApplyingPromise = undefined;
+        }
+      });
+    this.#pureLocalmodelsApplyingPromise = tracked;
+    return run;
+  }
+
+  async #applyPureLocalmodelsReleaseInner(
+    store: BundleStoreModule,
+    next: LocalReleaseDescriptor,
+    sourceEpoch: number,
+    onEnteredApplying: () => void,
+    preAcquired?: {
+      readonly release: LocalReleaseDescriptor;
+      readonly releaseApplying: () => void;
+    },
   ): Promise<boolean> {
     const ctx = this.#ctx!;
     const version = next.appVersion;
-    const lmEntry = next.modules.localmodels;
-    const lmVersion = lmEntry?.version ?? version;
-    const lmSha = lmEntry?.sha256 ?? "";
+    const isStale = (): boolean =>
+      this.#shuttingDown || sourceEpoch !== this.#sourceEpoch;
 
-    if (!this.#hooks.applyLocalmodels) {
-      ctx.log.warn("release_orchestrator.localmodels_hook_missing", {
-        appVersion: version,
-      });
-      this.#stagedVersion = undefined;
-      this.#setState({ kind: "idle" });
-      ctx.bus.emit(
-        "release.localmodels_failed",
-        version,
-        "localmodels_hook_missing",
-      );
-      return false;
-    }
+    let releaseApplying: (() => void) | undefined =
+      preAcquired?.releaseApplying;
+    let enteredApplying = false;
+    let preRpcAbort: AbortController | undefined;
 
-    this.#setState({ kind: "applying", version, diff });
-    let outcome: LocalmodelsApplyOutcome;
     try {
-      outcome = await this.#hooks.applyLocalmodels(next);
-    } catch (error) {
-      outcome = {
-        ok: false,
-        errorCode: "apply_exception",
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
+      if (isStale()) return false;
 
-    if (this.#shuttingDown) {
-      this.#setState({ kind: "idle" });
-      return false;
-    }
+      if (!this.#hooks.applyLocalmodels) {
+        onEnteredApplying();
+        enteredApplying = true;
+        ctx.log.warn("release_orchestrator.localmodels_hook_missing", {
+          appVersion: version,
+        });
+        this.#stagedVersion = undefined;
+        this.#setState({ kind: "idle" });
+        ctx.bus.emit(
+          "release.localmodels_failed",
+          version,
+          "localmodels_hook_missing",
+        );
+        return false;
+      }
 
-    if (!outcome.ok) {
-      const reason =
-        outcome.error ?? outcome.errorCode ?? "localmodels swap failed";
-      ctx.log.warn("release_orchestrator.localmodels_hot_swap_failed", {
-        appVersion: version,
-        localmodelsVersion: lmVersion,
-        errorCode: outcome.errorCode,
-        rolledBack: Boolean(outcome.rolledBack),
-        error: reason,
-      });
-      if (lmSha && !isNonPenalizedLocalmodelsError(outcome.errorCode)) {
+      const preRecovery = await this.#hasUnresolvedManualRecovery(store);
+      if (isStale()) return false;
+      if (preRecovery) {
+        this.#clearCandidateState(version);
+        this.#discardStagedCandidate(version, "manual_recovery_required");
+        return false;
+      }
+
+      let activeRelease = preAcquired?.release;
+      if (!activeRelease) {
+        const acquired = await store.acquireApplyingVersion(version);
+        releaseApplying = acquired.releaseApplying;
+        if (isStale()) return false;
+        if (!acquired.release) {
+          this.#clearCandidateState(version);
+          this.#discardStagedCandidate(version, "missing_descriptor");
+          return false;
+        }
+        activeRelease = acquired.release;
+      }
+
+      // Re-read current release and re-diff under the version lock so a
+      // same-version descriptor rewrite cannot bypass backend/web restarts.
+      const [latestCurrent, lockedManualRecovery] = await Promise.all([
+        store.currentRelease(),
+        this.#hasUnresolvedManualRecovery(store),
+      ]);
+      if (isStale()) return false;
+      if (lockedManualRecovery) {
+        this.#clearCandidateState(version);
+        this.#discardStagedCandidate(version, "manual_recovery_required");
+        return false;
+      }
+      const freshDiff = diffReleaseModules(latestCurrent, activeRelease);
+      const freshHasChanges =
+        freshDiff.changedModules.length > 0 ||
+        freshDiff.nodeDepsChanged ||
+        Boolean(freshDiff.localmodelsChanged);
+      if (
+        freshDiff.scope !== "localmodels" ||
+        !freshDiff.localmodelsChanged ||
+        !freshHasChanges
+      ) {
+        ctx.log.warn("release_orchestrator.localmodels_scope_changed", {
+          appVersion: version,
+          freshScope: freshDiff.scope,
+          freshHasChanges,
+        });
+        if (!freshHasChanges) {
+          this.#clearCandidateState(version);
+          this.#discardStagedCandidate(version, "no_changes");
+        } else if (this.#stagedVersion === version) {
+          if (this.#state.kind === "waiting") {
+            this.#revertAutoWaitToReady({ version, diff: freshDiff });
+          } else {
+            this.#setState({ kind: "ready", version, diff: freshDiff });
+          }
+        }
+        return false;
+      }
+
+      const lmEntry = activeRelease.modules.localmodels;
+      const lmVersion = lmEntry?.version ?? version;
+      const lmSha = lmEntry?.sha256 ?? "";
+
+      if (isStale()) return false;
+
+      onEnteredApplying();
+      enteredApplying = true;
+      this.#setState({ kind: "applying", version, diff: freshDiff });
+      preRpcAbort = new AbortController();
+      this.#localmodelsPreRpcAbort = preRpcAbort;
+      let outcome: LocalmodelsApplyOutcome;
+      let pendingWritten = false;
+      try {
+        outcome = await this.#hooks.applyLocalmodels(activeRelease, {
+          shouldCancel: isStale,
+          signal: preRpcAbort.signal,
+        });
+      } catch (error) {
+        outcome = {
+          ok: false,
+          errorCode: "apply_exception",
+          error: error instanceof Error ? error.message : String(error),
+        };
+      } finally {
+        if (this.#localmodelsPreRpcAbort === preRpcAbort) {
+          this.#localmodelsPreRpcAbort = undefined;
+        }
+      }
+
+      if (!outcome.ok) {
+        if (isStale()) {
+          return false;
+        }
+        const reason =
+          outcome.error ?? outcome.errorCode ?? "localmodels swap failed";
+        ctx.log.warn("release_orchestrator.localmodels_hot_swap_failed", {
+          appVersion: version,
+          localmodelsVersion: lmVersion,
+          errorCode: outcome.errorCode,
+          rolledBack: Boolean(outcome.rolledBack),
+          error: reason,
+        });
+        if (
+          lmSha &&
+          !outcome.canceled &&
+          !isNonPenalizedLocalmodelsError(outcome.errorCode)
+        ) {
+          await store
+            .recordLocalmodelsFailure({
+              version: lmVersion,
+              sha256: lmSha,
+              reason,
+              permanent: isPermanentLocalmodelsError(outcome.errorCode),
+            })
+            .catch(() => undefined);
+        }
+        if (isStale()) return false;
+        this.#stagedVersion = undefined;
+        this.#setState({ kind: "idle" });
+        ctx.bus.emit("release.localmodels_failed", version, reason);
+        return false;
+      }
+
+      // Once the daemon hot-swap RPC mutates the live runtime (`noOp !== true`),
+      // commit `current.json` even across a source switch so disk state stays
+      // aligned with the running kit while still honoring shutdown and manual
+      // recovery guards.
+      const liveMutated = outcome.noOp !== true;
+      const shouldAbortCommit = (): boolean =>
+        liveMutated ? this.#shuttingDown : isStale();
+
+      if (shouldAbortCommit()) {
+        return false;
+      }
+
+      if (lmSha) {
         await store
-          .recordLocalmodelsFailure({
-            version: lmVersion,
-            sha256: lmSha,
-            reason,
-            permanent: isPermanentLocalmodelsError(outcome.errorCode),
-          })
+          .clearLocalmodelsFailure(lmVersion, lmSha)
           .catch(() => undefined);
       }
-      this.#stagedVersion = undefined;
-      this.#setState({ kind: "idle" });
-      ctx.bus.emit("release.localmodels_failed", version, reason);
-      return false;
-    }
+      if (shouldAbortCommit()) return false;
 
-    if (lmSha) {
-      await store
-        .clearLocalmodelsFailure(lmVersion, lmSha)
-        .catch(() => undefined);
-    }
+      try {
+        const postApplyManualRecovery =
+          await this.#hasUnresolvedManualRecovery(store);
+        if (shouldAbortCommit()) return false;
+        if (postApplyManualRecovery) {
+          if (!isStale()) {
+            this.#clearCandidateState(version);
+            this.#discardStagedCandidate(version, "manual_recovery_required");
+          }
+          return false;
+        }
 
-    await store.beginPending({
-      appVersion: version,
-      releaseFile: `releases/${version}/release.json`,
-      updatedAt: new Date().toISOString(),
-    });
-    await store.commitPending();
-    this.#stagedVersion = undefined;
-    this.#rollbackNotice = undefined;
-    this.#state = { kind: "idle" };
-    ctx.log.info("release_orchestrator.localmodels_committed", {
-      appVersion: version,
-      localmodelsVersion: outcome.version ?? lmVersion,
-      previousAppVersion: current?.appVersion,
-      noOp: Boolean(outcome.noOp),
-    });
-    ctx.bus.emit("release.committed", version);
-    ctx.bus.emit("update.changed", "idle");
-    void store.gc().catch(() => undefined);
-    return true;
+        await store.beginPending({
+          appVersion: version,
+          releaseFile: `releases/${version}/release.json`,
+          updatedAt: new Date().toISOString(),
+        });
+        pendingWritten = true;
+        if (shouldAbortCommit()) {
+          await this.#clearLocalmodelsPendingIfSafe(store, version);
+          pendingWritten = false;
+          return false;
+        }
+        await store.commitPending();
+        pendingWritten = false;
+      } catch (commitError) {
+        const reason =
+          commitError instanceof Error
+            ? commitError.message
+            : String(commitError);
+        ctx.log.warn("release_orchestrator.localmodels_commit_failed", {
+          appVersion: version,
+          localmodelsVersion: outcome.version ?? lmVersion,
+          pendingWritten,
+          error: reason,
+        });
+        if (pendingWritten) {
+          await this.#clearLocalmodelsPendingIfSafe(store, version);
+        }
+        if (!isStale()) {
+          this.#stagedVersion = undefined;
+          this.#setState({ kind: "idle" });
+          ctx.bus.emit("release.localmodels_failed", version, reason);
+        }
+        return false;
+      }
+
+      const sourceSwitched = sourceEpoch !== this.#sourceEpoch;
+      if (this.#stagedVersion === version) {
+        this.#stagedVersion = undefined;
+      }
+      if (!sourceSwitched) {
+        this.#rollbackNotice = undefined;
+      }
+      if (this.#state.kind === "applying" && this.#state.version === version) {
+        this.#state = { kind: "idle" };
+      }
+      ctx.log.info("release_orchestrator.localmodels_committed", {
+        appVersion: version,
+        localmodelsVersion: outcome.version ?? lmVersion,
+        previousAppVersion: latestCurrent?.appVersion,
+        noOp: Boolean(outcome.noOp),
+        ...(sourceSwitched ? { reconciledAfterSourceSwitch: true } : {}),
+      });
+      ctx.bus.emit("release.committed", version);
+      if (!sourceSwitched) {
+        ctx.bus.emit("update.changed", "idle");
+      }
+      void store.gc().catch(() => undefined);
+      return true;
+    } finally {
+      if (preRpcAbort && this.#localmodelsPreRpcAbort === preRpcAbort) {
+        this.#localmodelsPreRpcAbort = undefined;
+      }
+      if (
+        enteredApplying &&
+        this.#state.kind === "applying" &&
+        this.#state.version === version
+      ) {
+        if (this.#stagedVersion === version) {
+          this.#stagedVersion = undefined;
+        }
+        if (sourceEpoch === this.#sourceEpoch) {
+          this.#setState({ kind: "idle" });
+        } else {
+          this.#state = { kind: "idle" };
+        }
+      }
+      releaseApplying?.();
+    }
   }
 
   async #applyLocalmodelsAfterAppCommit(
@@ -1619,7 +2639,10 @@ export class ReleaseOrchestratorModule implements Module {
 
     let outcome: LocalmodelsApplyOutcome;
     try {
-      outcome = await applyLocalmodels(committed);
+      outcome = await applyLocalmodels(committed, {
+        shouldCancel: () => this.#shuttingDown,
+        signal: this.#shutdownController.signal,
+      });
     } catch (error) {
       outcome = {
         ok: false,
@@ -1682,10 +2705,13 @@ export class ReleaseOrchestratorModule implements Module {
       } else {
         delete revertedModules["localmodels-python"];
       }
-      await store.writeReleaseDescriptor({
-        ...latest,
-        modules: revertedModules,
-      });
+      await store.writeReleaseDescriptor(
+        {
+          ...latest,
+          modules: revertedModules,
+        },
+        { allowOverwriteActive: true },
+      );
     } catch (patchErr) {
       ctx.log.warn(
         "release_orchestrator.localmodels_descriptor_revert_failed",

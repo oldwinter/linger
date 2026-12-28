@@ -1308,4 +1308,190 @@ describe("GlobalDictationController", () => {
 
     await host.stop("quit");
   });
+
+  it("gates partial capture sampling on livePreviewEnabled/in-flight ASR, zeroizes WAV copies, and recovers on premature recorder exit", async () => {
+    vi.useFakeTimers();
+
+    const spawnedChildren: Array<{
+      readonly stdout: PassThrough;
+      readonly emitExit: (
+        code?: number | null,
+        signal?: NodeJS.Signals | null,
+      ) => void;
+    }> = [];
+
+    const audioCapture = createDefaultAudioCapture({
+      platform: "darwin",
+      spawnImpl: () => {
+        const emitter = new EventEmitter();
+        const stdout = new PassThrough();
+        let exitCode: number | null = null;
+        let signalCode: NodeJS.Signals | null = null;
+        const emitExit = (
+          code: number | null = 0,
+          signal: NodeJS.Signals | null = null,
+        ): void => {
+          if (exitCode !== null || signalCode !== null) return;
+          exitCode = code;
+          signalCode = signal;
+          stdout.end();
+          emitter.emit("exit", code, signal);
+          emitter.emit("close", code, signal);
+        };
+        const child = Object.assign(emitter, {
+          pid: 8100 + spawnedChildren.length,
+          stdout,
+          get exitCode() {
+            return exitCode;
+          },
+          get signalCode() {
+            return signalCode;
+          },
+          killed: false,
+          kill: vi.fn((sig?: NodeJS.Signals | number) => {
+            const resolved: NodeJS.Signals =
+              typeof sig === "string" ? sig : "SIGTERM";
+            emitExit(null, resolved);
+            return true;
+          }),
+        }) as unknown as ChildProcess;
+        spawnedChildren.push({ stdout, emitExit });
+        queueMicrotask(() => emitter.emit("spawn"));
+        return child;
+      },
+      killProcessGroup: () => {
+        throw new Error("ESRCH");
+      },
+    });
+
+    const seenPartialWavs: Buffer[] = [];
+    const seenFinalWavs: Buffer[] = [];
+    let resolveInFlightPartial:
+      | ((value: {
+          text: string;
+          transcriptionDestination: "local";
+          providerLabel: string;
+        }) => void)
+      | undefined;
+
+    const transcribeSpy = vi.fn(
+      async ({ wav, partial }: { wav: Buffer; partial: boolean }) => {
+        if (partial) {
+          seenPartialWavs.push(wav);
+          if (seenPartialWavs.length === 1) {
+            return await new Promise<{
+              text: string;
+              transcriptionDestination: "local";
+              providerLabel: string;
+            }>((resolve) => {
+              resolveInFlightPartial = resolve;
+            });
+          }
+          return {
+            text: "second partial",
+            transcriptionDestination: "local" as const,
+            providerLabel: "Local ASR",
+          };
+        }
+        seenFinalWavs.push(wav);
+        return {
+          text: "final dictated text",
+          transcriptionDestination: "local" as const,
+          providerLabel: "Local ASR",
+        };
+      },
+    );
+
+    const controller = new GlobalDictationController({
+      platform: "darwin",
+      asrClient: {
+        resolveRoute: async () => ({
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR",
+        }),
+        transcribe: transcribeSpy,
+      },
+      platformProbe: {
+        platform: "darwin",
+        secureInputProbeSupported: true,
+        textInjectionSupported: true,
+        probeFocusTarget: async () => ({
+          status: "editable",
+          isSecureInput: false,
+          appName: "Notes",
+        }),
+      },
+      textInjector: {
+        injectText: async () => ({ ok: true, method: "paste_restore" }),
+      },
+      clipboard: { readText: () => "", writeText: () => undefined },
+      audioCapture,
+    });
+    const host = new ModuleHost([controller], {
+      config: new ConfigStore(path.join(tempDirectory(), "config.json")),
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      bus: new EventBus(),
+    });
+    await host.start();
+
+    // 1. livePreviewEnabled: false -> zero partial WAVs built/sent.
+    controller.updateSettings({
+      enabled: true,
+      mode: "hold_to_talk",
+      livePreviewEnabled: false,
+    });
+    await controller.handleShortcutPress();
+    spawnedChildren[0]!.stdout.write(Buffer.from([1, 2, 3, 4]));
+    await vi.advanceTimersByTimeAsync(4_500);
+    expect(seenPartialWavs).toHaveLength(0);
+    await controller.handleShortcutRelease();
+    expect(seenFinalWavs).toHaveLength(1);
+    expect(seenFinalWavs[0]!.every((b) => b === 0)).toBe(true);
+
+    // 2. livePreviewEnabled: true -> skips ticks while ASR partial is in flight,
+    //    and zeroizes partial WAV buffers in finally once ASR settles.
+    controller.updateSettings({ livePreviewEnabled: true });
+    await controller.handleShortcutPress();
+    spawnedChildren[1]!.stdout.write(Buffer.from([10, 20, 30, 40]));
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(seenPartialWavs).toHaveLength(1);
+    expect(seenPartialWavs[0]!.some((b) => b !== 0)).toBe(true);
+
+    // While partial #1 is still in flight, more bytes + ticks do not build another WAV.
+    spawnedChildren[1]!.stdout.write(Buffer.from([50, 60, 70, 80]));
+    await vi.advanceTimersByTimeAsync(4_500);
+    expect(seenPartialWavs).toHaveLength(1);
+
+    // Resolve partial #1 -> its WAV buffer is zeroized immediately.
+    resolveInFlightPartial!({
+      text: "first partial",
+      transcriptionDestination: "local",
+      providerLabel: "Local ASR",
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(seenPartialWavs[0]!.every((b) => b === 0)).toBe(true);
+    expect(controller.getState().previewText).toBe("first partial");
+
+    // Next tick picks up the buffered new bytes now that ASR is idle.
+    await vi.advanceTimersByTimeAsync(1_500);
+    await Promise.resolve();
+    expect(seenPartialWavs).toHaveLength(2);
+    expect(seenPartialWavs[1]!.every((b) => b === 0)).toBe(true);
+
+    // 3. Premature recorder exit transitions controller cleanly out of listening.
+    spawnedChildren[1]!.emitExit(1, null);
+    expect(controller.getState().state).toBe("blocked");
+    expect(controller.getState().blockedReason).toBe("asr_unavailable");
+    expect(controller.getState().noticeMessage).toBe(
+      "Microphone audio capture stopped unexpectedly.",
+    );
+
+    // Advancing past max duration emits no further partials or circuit-breaker finalize.
+    const callsAfterCrash = transcribeSpy.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(GLOBAL_DICTATION_MAX_DURATION_MS + 5_000);
+    expect(transcribeSpy.mock.calls.length).toBe(callsAfterCrash);
+
+    await host.stop("quit");
+  });
 });

@@ -101,6 +101,7 @@ export function wireGlobalDictation(
       options.here,
       "../preload/global-dictation-capsule-lingerx.cjs",
     ),
+    ...(options.log ? { log: options.log } : {}),
     callbacks: {
       onToggleExpand: () => {
         const currentController = controllerRef.current;

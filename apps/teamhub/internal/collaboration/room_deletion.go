@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -93,27 +94,26 @@ func (s *Service) PreflightDeleteRoom(ctx context.Context, accountID, tenantID, 
 		}
 		checkRoomIDs = append(checkRoomIDs, childSideChatIDs...)
 	}
-	for _, checkRoomID := range checkRoomIDs {
-		if managed, err := s.queries.HasWorkRoomLink(ctx, checkRoomID); err != nil {
-			return httpapi.Room{}, err
-		} else if managed {
-			return httpapi.Room{}, ErrRoomIsWorkRoom
-		}
-		roomMembers, err := s.queries.ListRoomMembersForDeletion(ctx, checkRoomID)
-		if err != nil {
-			return httpapi.Room{}, err
-		}
-		for _, candidate := range roomMembers {
-			hasPendingDecision, pendingErr := s.queries.HasPendingTypedCardDecisionForMember(ctx, store.HasPendingTypedCardDecisionForMemberParams{
-				RoomID: checkRoomID, ActorID: candidate.ActorID,
-			})
-			if pendingErr != nil {
-				return httpapi.Room{}, pendingErr
-			}
-			if hasPendingDecision {
-				return httpapi.Room{}, ErrPendingCardDecision
-			}
-		}
+	if managed, err := hasAnyWorkRoomLinkInBatches(ctx, s.queries, tenantID, checkRoomIDs); err != nil {
+		return httpapi.Room{}, err
+	} else if managed {
+		return httpapi.Room{}, ErrRoomIsWorkRoom
+	}
+	roomMembers, err := listRoomMembersForDeletionInBatches(ctx, s.queries, tenantID, checkRoomIDs)
+	if err != nil {
+		return httpapi.Room{}, err
+	}
+	memberPairs := make([]roomDeletionMemberPair, 0, len(roomMembers))
+	for _, candidate := range roomMembers {
+		memberPairs = append(memberPairs, roomDeletionMemberPair{
+			roomID:  candidate.RoomID,
+			actorID: candidate.ActorID,
+		})
+	}
+	if hasPendingDecision, pendingErr := hasAnyPendingTypedCardDecisionInBatches(ctx, s.queries, tenantID, memberPairs); pendingErr != nil {
+		return httpapi.Room{}, pendingErr
+	} else if hasPendingDecision {
+		return httpapi.Room{}, ErrPendingCardDecision
 	}
 	return s.GetRoom(ctx, accountID, roomID)
 }
@@ -217,23 +217,24 @@ func (s *Service) DeleteRoomInTx(ctx context.Context, tx pgx.Tx, accountID, room
 		}
 	}
 	deleteRoomIDs := append([]string{roomID}, childSideChatIDs...)
-	roomCandidates := make(map[string][]store.ListRoomMembersForDeletionRow, len(deleteRoomIDs))
+	if managed, err := hasAnyWorkRoomLinkInBatches(ctx, queries, room.TenantID, deleteRoomIDs); err != nil {
+		return err
+	} else if managed {
+		return ErrRoomIsWorkRoom
+	}
+	candidates, listErr := listRoomMembersForDeletionInBatches(ctx, queries, room.TenantID, deleteRoomIDs)
+	if listErr != nil {
+		return listErr
+	}
 	agentIDs := make([]string, 0)
-	for _, deleteRoomID := range deleteRoomIDs {
-		if managed, err := queries.HasWorkRoomLink(ctx, deleteRoomID); err != nil {
-			return err
-		} else if managed {
-			return ErrRoomIsWorkRoom
-		}
-		candidates, listErr := queries.ListRoomMembersForDeletion(ctx, deleteRoomID)
-		if listErr != nil {
-			return listErr
-		}
-		roomCandidates[deleteRoomID] = candidates
-		for _, candidate := range candidates {
-			if candidate.ActorKind == "agent" {
-				agentIDs = append(agentIDs, candidate.ActorID)
-			}
+	memberPairs := make([]roomDeletionMemberPair, 0, len(candidates))
+	for _, candidate := range candidates {
+		memberPairs = append(memberPairs, roomDeletionMemberPair{
+			roomID:  candidate.RoomID,
+			actorID: candidate.ActorID,
+		})
+		if candidate.ActorKind == "agent" {
+			agentIDs = append(agentIDs, candidate.ActorID)
 		}
 	}
 	// Take every Agent authority lock in canonical Actor order before any
@@ -243,31 +244,14 @@ func (s *Service) DeleteRoomInTx(ctx context.Context, tx pgx.Tx, accountID, room
 	if err := tenantmembership.LockAgents(ctx, queries, agentIDs...); err != nil {
 		return err
 	}
-	membersByRoom := make(map[string][]store.GetRoomMemberForUpdateRow, len(deleteRoomIDs))
-	memberIDs := make([]string, 0)
-	for _, deleteRoomID := range deleteRoomIDs {
-		candidates := roomCandidates[deleteRoomID]
-		members := make([]store.GetRoomMemberForUpdateRow, 0, len(candidates))
-		for _, candidate := range candidates {
-			member, lockErr := queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{
-				RoomID: deleteRoomID, ActorID: candidate.ActorID,
-			})
-			if lockErr != nil {
-				return lockErr
-			}
-			hasPendingDecision, pendingErr := queries.HasPendingTypedCardDecisionForMember(ctx, store.HasPendingTypedCardDecisionForMemberParams{
-				RoomID: deleteRoomID, ActorID: candidate.ActorID,
-			})
-			if pendingErr != nil {
-				return pendingErr
-			}
-			if hasPendingDecision {
-				return ErrPendingCardDecision
-			}
-			members = append(members, member)
-			memberIDs = append(memberIDs, member.ActorID)
-		}
-		membersByRoom[deleteRoomID] = members
+	membersByRoom, memberIDs, lockErr := lockRoomMembersForUpdateInBatches(ctx, queries, room.TenantID, memberPairs)
+	if lockErr != nil {
+		return lockErr
+	}
+	if hasPendingDecision, pendingErr := hasAnyPendingTypedCardDecisionInBatches(ctx, queries, room.TenantID, memberPairs); pendingErr != nil {
+		return pendingErr
+	} else if hasPendingDecision {
+		return ErrPendingCardDecision
 	}
 	// The members' meta Contexts that revocation terminates lock before
 	// BeginRoomDeletion updates the rooms row.
@@ -331,4 +315,146 @@ func revokeRoomMemberForDeletedRoom(
 		ctx, tx, queries, member, initiatedByActorID,
 		agentruntimestate.TerminateRoomContextsForRoomDeletion,
 	)
+}
+
+const roomDeletionBatchSize = 500
+
+type roomDeletionMemberPair struct {
+	roomID  string
+	actorID string
+}
+
+func uniqueNonEmptyRoomIDs(roomIDs []string) []string {
+	if len(roomIDs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(roomIDs))
+	out := make([]string, 0, len(roomIDs))
+	for _, id := range roomIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func canonicalRoomDeletionMemberPairs(pairs []roomDeletionMemberPair) []roomDeletionMemberPair {
+	if len(pairs) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(pairs)
+	slices.SortFunc(sorted, func(left, right roomDeletionMemberPair) int {
+		if cmp := strings.Compare(left.roomID, right.roomID); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(left.actorID, right.actorID)
+	})
+	return slices.Compact(sorted)
+}
+
+func hasAnyWorkRoomLinkInBatches(ctx context.Context, queries *store.Queries, tenantID string, roomIDs []string) (bool, error) {
+	unique := uniqueNonEmptyRoomIDs(roomIDs)
+	for start := 0; start < len(unique); start += roomDeletionBatchSize {
+		end := min(start+roomDeletionBatchSize, len(unique))
+		managed, err := queries.HasAnyWorkRoomLinkForRooms(ctx, store.HasAnyWorkRoomLinkForRoomsParams{
+			TenantID: tenantID,
+			RoomIds:  unique[start:end],
+		})
+		if err != nil {
+			return false, err
+		}
+		if managed {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func listRoomMembersForDeletionInBatches(ctx context.Context, queries *store.Queries, tenantID string, roomIDs []string) ([]store.ListRoomMembersForDeletionByRoomsRow, error) {
+	unique := uniqueNonEmptyRoomIDs(roomIDs)
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	var all []store.ListRoomMembersForDeletionByRoomsRow
+	for start := 0; start < len(unique); start += roomDeletionBatchSize {
+		end := min(start+roomDeletionBatchSize, len(unique))
+		rows, err := queries.ListRoomMembersForDeletionByRooms(ctx, store.ListRoomMembersForDeletionByRoomsParams{
+			TenantID: tenantID,
+			RoomIds:  unique[start:end],
+		})
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, rows...)
+	}
+	return all, nil
+}
+
+func hasAnyPendingTypedCardDecisionInBatches(ctx context.Context, queries *store.Queries, tenantID string, pairs []roomDeletionMemberPair) (bool, error) {
+	canonical := canonicalRoomDeletionMemberPairs(pairs)
+	for start := 0; start < len(canonical); start += roomDeletionBatchSize {
+		end := min(start+roomDeletionBatchSize, len(canonical))
+		chunk := canonical[start:end]
+		roomIDs := make([]string, len(chunk))
+		actorIDs := make([]string, len(chunk))
+		for i, pair := range chunk {
+			roomIDs[i] = pair.roomID
+			actorIDs[i] = pair.actorID
+		}
+		pending, err := queries.HasAnyPendingTypedCardDecisionForRoomMembers(ctx, store.HasAnyPendingTypedCardDecisionForRoomMembersParams{
+			RoomIds:  roomIDs,
+			ActorIds: actorIDs,
+			TenantID: tenantID,
+		})
+		if err != nil {
+			return false, err
+		}
+		if pending {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func lockRoomMembersForUpdateInBatches(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	pairs []roomDeletionMemberPair,
+) (map[string][]store.GetRoomMemberForUpdateRow, []string, error) {
+	canonical := canonicalRoomDeletionMemberPairs(pairs)
+	membersByRoom := make(map[string][]store.GetRoomMemberForUpdateRow)
+	memberIDs := make([]string, 0, len(canonical))
+	for start := 0; start < len(canonical); start += roomDeletionBatchSize {
+		end := min(start+roomDeletionBatchSize, len(canonical))
+		chunk := canonical[start:end]
+		roomIDs := make([]string, len(chunk))
+		actorIDs := make([]string, len(chunk))
+		for i, pair := range chunk {
+			roomIDs[i] = pair.roomID
+			actorIDs[i] = pair.actorID
+		}
+		rows, err := queries.ListRoomMembersForUpdateByPairs(ctx, store.ListRoomMembersForUpdateByPairsParams{
+			RoomIds:  roomIDs,
+			ActorIds: actorIDs,
+			TenantID: tenantID,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(rows) != len(chunk) {
+			return nil, nil, pgx.ErrNoRows
+		}
+		for _, row := range rows {
+			member := store.GetRoomMemberForUpdateRow(row)
+			membersByRoom[row.RoomID] = append(membersByRoom[row.RoomID], member)
+			memberIDs = append(memberIDs, row.ActorID)
+		}
+	}
+	return membersByRoom, memberIDs, nil
 }

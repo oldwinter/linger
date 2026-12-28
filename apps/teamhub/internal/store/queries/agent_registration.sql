@@ -589,6 +589,7 @@ SELECT COALESCE(registration.agent_management_id,'')::text AS agent_management_i
        COALESCE(registration.local_runtime_type,'')::text AS local_runtime_type,
        registration.runtime_model,
        registration.runtime_reasoning_effort,
+       registration.configuration_revision,
        registration.follows_another_me_runtime,
        registration.pending_runtime_type,
        registration.pending_runtime_model,

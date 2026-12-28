@@ -1,8 +1,11 @@
 import { EventEmitter } from "node:events";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import type { ChildProcess } from "node:child_process";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { tempDirectory } from "../test-support.js";
 import { isMeetingAppExcluded, matchMeetingApp } from "./catalog.js";
 import {
   CallProbeAbortedError,
@@ -676,5 +679,349 @@ describe("bounded command runner hygiene and zero-audio-capture privacy", () => 
     await disposePromise;
     expect(treeKillFinished).toBe(true);
     expect(disposeDone).toBe(true);
+  });
+
+  it("settles run() promptly on dispose() without an external AbortSignal and clears timeout timer", async () => {
+    vi.useFakeTimers();
+    const fake = createFakeChild(9191);
+    const runner = createBoundedCommandRunner({
+      platform: "linux",
+      timeoutMs: 10_000,
+      sigkillGraceMs: 40,
+      exitWaitMs: 40,
+      spawnImpl: () => fake.child,
+      killProcessGroup: (_pid, signal) => {
+        if (signal === "SIGTERM") {
+          setTimeout(() => fake.emitClose(null), 5);
+        }
+      },
+    });
+
+    const inFlight = runner.run("pactl", ["list", "source-outputs"]);
+    const rejection = expect(inFlight).rejects.toBeInstanceOf(
+      CallProbeAbortedError,
+    );
+
+    const disposePromise = runner.dispose();
+    // Advance only 10ms (nowhere near the 10_000ms timeout): run() MUST reject promptly.
+    await vi.advanceTimersByTimeAsync(10);
+    await Promise.all([disposePromise, rejection]);
+  });
+
+  it("settles isolated real sleeping Node child promptly on dispose() without external AbortSignal and reaps PID", async () => {
+    const dir = tempDirectory();
+    const isAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    type RunOutcome =
+      | { readonly ok: true }
+      | { readonly ok: false; readonly error: unknown };
+
+    const observeRun = (promise: Promise<unknown>): Promise<RunOutcome> =>
+      promise.then(
+        () => ({ ok: true as const }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+
+    // 1. Dispose path without external AbortSignal: use generous command timeout
+    // so Node child boot under busy CPU load never races PID readiness, attach
+    // rejection observer immediately, and measure strictly dispose() -> settle.
+    const pidFile = path.join(dir, "child.pid");
+    const runner = createBoundedCommandRunner({
+      timeoutMs: 10_000,
+      sigkillGraceMs: 100,
+      exitWaitMs: 250,
+    });
+    try {
+      const settledRun = observeRun(
+        runner.run(
+          process.execPath,
+          [
+            "-e",
+            "require('node:fs').writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 60000);",
+            pidFile,
+          ],
+          { timeoutMs: 10_000 },
+        ),
+      );
+
+      let childPid = 0;
+      await vi.waitFor(
+        () => {
+          expect(existsSync(pidFile)).toBe(true);
+          const parsed = Number.parseInt(
+            readFileSync(pidFile, "utf8").trim(),
+            10,
+          );
+          expect(Number.isInteger(parsed) && parsed > 0).toBe(true);
+          childPid = parsed;
+        },
+        { timeout: 5_000, interval: 10 },
+      );
+      expect(isAlive(childPid)).toBe(true);
+
+      const startedDisposeAt = performance.now();
+      const disposePromise = runner.dispose();
+      const outcome = await settledRun;
+      const settleMs = performance.now() - startedDisposeAt;
+      await disposePromise;
+
+      expect(outcome.ok).toBe(false);
+      if (!outcome.ok) {
+        expect(outcome.error).toBeInstanceOf(CallProbeAbortedError);
+      }
+      // Previously hung until timeout expired instead of settling on close.
+      expect(settleMs).toBeLessThan(500);
+      expect(isAlive(childPid)).toBe(false);
+    } finally {
+      await runner.dispose();
+    }
+
+    // 2. Control: external AbortSignal also settles promptly and reaps child.
+    const controlPidFile = path.join(dir, "control.pid");
+    const controlRunner = createBoundedCommandRunner({
+      timeoutMs: 10_000,
+      sigkillGraceMs: 100,
+      exitWaitMs: 250,
+    });
+    try {
+      const ac = new AbortController();
+      const settledControl = observeRun(
+        controlRunner.run(
+          process.execPath,
+          [
+            "-e",
+            "require('node:fs').writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 60000);",
+            controlPidFile,
+          ],
+          { timeoutMs: 10_000, signal: ac.signal },
+        ),
+      );
+
+      let controlPid = 0;
+      await vi.waitFor(
+        () => {
+          expect(existsSync(controlPidFile)).toBe(true);
+          const parsed = Number.parseInt(
+            readFileSync(controlPidFile, "utf8").trim(),
+            10,
+          );
+          expect(Number.isInteger(parsed) && parsed > 0).toBe(true);
+          controlPid = parsed;
+        },
+        { timeout: 5_000, interval: 10 },
+      );
+      expect(isAlive(controlPid)).toBe(true);
+
+      const startedAbortAt = performance.now();
+      ac.abort();
+      const controlOutcome = await settledControl;
+      expect(performance.now() - startedAbortAt).toBeLessThan(500);
+      expect(controlOutcome.ok).toBe(false);
+      if (!controlOutcome.ok) {
+        expect(controlOutcome.error).toBeInstanceOf(CallProbeAbortedError);
+      }
+      expect(isAlive(controlPid)).toBe(false);
+    } finally {
+      await controlRunner.dispose();
+    }
+  });
+
+  it("drains all parallel Linux and macOS probe children before rejecting on abort", async () => {
+    vi.useFakeTimers();
+
+    // 1. Linux parallel probe: gsettings exits in 2ms while pactl takes 35ms.
+    let pactlExited = false;
+    let gsettingsExited = false;
+    const linuxChildren = new Map<number, ReturnType<typeof createFakeChild>>();
+    let nextPid = 6000;
+
+    const linuxRunner = createBoundedCommandRunner({
+      platform: "linux",
+      timeoutMs: 10_000,
+      sigkillGraceMs: 50,
+      exitWaitMs: 100,
+      spawnImpl: (file, args) => {
+        const pid = (nextPid += 1);
+        const fake = createFakeChild(pid);
+        linuxChildren.set(pid, fake);
+        if (file === "pactl" && args[0] === "info") {
+          queueMicrotask(() => {
+            fake.emitStdout("Server Name: PulseAudio\n");
+            fake.emitClose(0);
+          });
+        }
+        return fake.child;
+      },
+      killProcessGroup: (pid, signal) => {
+        if (signal !== "SIGTERM") return;
+        const fake = linuxChildren.get(pid);
+        if (!fake) return;
+        // pid 6002 is pactl list (slow 35ms exit), pid 6003 is gsettings (fast 2ms exit).
+        const delayMs = pid === 6002 ? 35 : 2;
+        setTimeout(() => {
+          if (pid === 6002) pactlExited = true;
+          if (pid === 6003) gsettingsExited = true;
+          fake.emitClose(null);
+        }, delayMs);
+      },
+    });
+
+    const linuxProbe = createDefaultMeetingCallProbe({
+      platform: "linux",
+      runner: linuxRunner,
+    });
+    expect((await linuxProbe.getCapability()).supported).toBe(true);
+
+    const linuxAc = new AbortController();
+    let linuxProbeSettled = false;
+    const linuxOutcome = linuxProbe.probe(linuxAc.signal).then(
+      () => {
+        linuxProbeSettled = true;
+        return { ok: true as const };
+      },
+      (error: unknown) => {
+        linuxProbeSettled = true;
+        return { ok: false as const, error };
+      },
+    );
+
+    // Let detectLinuxBackend microtask finish and spawn both parallel commands.
+    await Promise.resolve();
+    await Promise.resolve();
+    linuxAc.abort();
+
+    // At 10ms, gsettings exited (2ms) but pactl is still exiting (35ms): probe MUST NOT settle early.
+    await vi.advanceTimersByTimeAsync(10);
+    expect(gsettingsExited).toBe(true);
+    expect(pactlExited).toBe(false);
+    expect(linuxProbeSettled).toBe(false);
+
+    // At 40ms, both sibling children have exited and probe rejects with CallProbeAbortedError.
+    await vi.advanceTimersByTimeAsync(30);
+    const linuxRes = await linuxOutcome;
+    expect(pactlExited).toBe(true);
+    expect(linuxProbeSettled).toBe(true);
+    expect(linuxRes.ok).toBe(false);
+    if (!linuxRes.ok) {
+      expect(linuxRes.error).toBeInstanceOf(CallProbeAbortedError);
+    }
+
+    // 2. macOS parallel probe: ioreg exits in 2ms while pmset takes 35ms.
+    let ioregExited = false;
+    let pmsetExited = false;
+    const macChildren = new Map<number, ReturnType<typeof createFakeChild>>();
+    let macPid = 7000;
+
+    const macRunner = createBoundedCommandRunner({
+      platform: "darwin",
+      timeoutMs: 10_000,
+      sigkillGraceMs: 50,
+      exitWaitMs: 100,
+      spawnImpl: () => {
+        const pid = (macPid += 1);
+        const fake = createFakeChild(pid);
+        macChildren.set(pid, fake);
+        return fake.child;
+      },
+      killProcessGroup: (pid, signal) => {
+        if (signal !== "SIGTERM") return;
+        const fake = macChildren.get(pid);
+        if (!fake) return;
+        const delayMs = pid === 7002 ? 35 : 2;
+        setTimeout(() => {
+          if (pid === 7001) ioregExited = true;
+          if (pid === 7002) pmsetExited = true;
+          fake.emitClose(null);
+        }, delayMs);
+      },
+    });
+    const macProbe = createDefaultMeetingCallProbe({
+      platform: "darwin",
+      runner: macRunner,
+      readDndFile: () => JSON.stringify({ data: [] }),
+    });
+
+    const macAc = new AbortController();
+    let macProbeSettled = false;
+    const macOutcome = macProbe.probe(macAc.signal).then(
+      () => {
+        macProbeSettled = true;
+        return { ok: true as const };
+      },
+      (error: unknown) => {
+        macProbeSettled = true;
+        return { ok: false as const, error };
+      },
+    );
+
+    macAc.abort();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(ioregExited).toBe(true);
+    expect(pmsetExited).toBe(false);
+    expect(macProbeSettled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(30);
+    const macRes = await macOutcome;
+    expect(pmsetExited).toBe(true);
+    expect(macProbeSettled).toBe(true);
+    expect(macRes.ok).toBe(false);
+    if (!macRes.ok) {
+      expect(macRes.error).toBeInstanceOf(CallProbeAbortedError);
+    }
+  });
+
+  it("invalidates cached Linux backend and fails closed after probe.dispose()", async () => {
+    const spawnSpy = vi.fn<ProbeSpawnFn>((file, args) => {
+      const fake = createFakeChild(4401);
+      queueMicrotask(() => {
+        if (file === "pactl" && args[0] === "info") {
+          fake.emitStdout("Server Name: PulseAudio\n");
+          fake.emitClose(0);
+          return;
+        }
+        if (file === "pactl" && args[0] === "list") {
+          fake.emitStdout(
+            'Source Output #1\nCorked: no\napplication.name = "Zoom"\n',
+          );
+          fake.emitClose(0);
+          return;
+        }
+        fake.emitClose(1);
+      });
+      return fake.child;
+    });
+
+    const runner = createBoundedCommandRunner({
+      platform: "linux",
+      spawnImpl: spawnSpy,
+    });
+    const probe = createDefaultMeetingCallProbe({
+      platform: "linux",
+      runner,
+    });
+
+    expect(await probe.getCapability()).toEqual({
+      supported: true,
+      platform: "linux",
+      mode: "linux_pipewire_pulse_probe",
+    });
+    const active = await probe.probe();
+    expect(active.micActive).toBe(true);
+    expect(active.activeApps[0]?.id).toBe("zoom");
+
+    await probe.dispose();
+
+    // Must never reuse stale cached Linux backend once disposed.
+    await expect(probe.getCapability()).rejects.toBeInstanceOf(
+      CallProbeAbortedError,
+    );
+    await expect(probe.probe()).rejects.toBeInstanceOf(CallProbeAbortedError);
   });
 });

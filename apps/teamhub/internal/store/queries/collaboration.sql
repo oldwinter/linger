@@ -305,10 +305,28 @@ JOIN actors actor
 WHERE membership.room_id=sqlc.arg(room_id)::text
 ORDER BY membership.actor_id;
 
+-- name: ListRoomMembersForDeletionByRooms :many
+SELECT membership.room_id, membership.actor_id, actor.kind AS actor_kind
+FROM active_room_members membership
+JOIN actors actor
+  ON actor.id=membership.actor_id
+ AND actor.tenant_id=membership.tenant_id
+WHERE membership.tenant_id = sqlc.arg(tenant_id)::text
+  AND membership.room_id = ANY(sqlc.arg(room_ids)::text[])
+ORDER BY membership.room_id, membership.actor_id;
+
 -- name: HasWorkRoomLink :one
 SELECT EXISTS(
     SELECT 1 FROM work_item_room_links
     WHERE room_id=sqlc.arg(room_id)::text AND link_type='work'
+);
+
+-- name: HasAnyWorkRoomLinkForRooms :one
+SELECT EXISTS(
+    SELECT 1 FROM work_item_room_links
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND room_id = ANY(sqlc.arg(room_ids)::text[])
+      AND link_type='work'
 );
 
 -- name: BeginRoomDeletion :one
@@ -373,6 +391,25 @@ FROM room_members membership
 JOIN actors member ON member.id=membership.actor_id AND member.tenant_id=membership.tenant_id
 JOIN actors adder ON adder.id=membership.added_by_actor_id AND adder.tenant_id=membership.tenant_id
 WHERE membership.room_id=$1 AND membership.actor_id=$2
+FOR UPDATE OF membership;
+
+-- name: ListRoomMembersForUpdateByPairs :many
+SELECT membership.room_id,membership.tenant_id,membership.actor_id,membership.role,
+       membership.added_by_actor_id,membership.joined_at,membership.updated_at,
+       membership.membership_epoch_id,
+       member.kind AS actor_kind,member.display_name AS actor_display_name,
+       adder.kind AS adder_kind,adder.display_name AS adder_display_name
+FROM (
+    SELECT unnest(sqlc.arg(room_ids)::text[]) AS room_id,
+           unnest(sqlc.arg(actor_ids)::text[]) AS actor_id
+) pair
+JOIN room_members membership
+  ON membership.tenant_id=sqlc.arg(tenant_id)::text
+ AND membership.room_id=pair.room_id
+ AND membership.actor_id=pair.actor_id
+JOIN actors member ON member.id=membership.actor_id AND member.tenant_id=membership.tenant_id
+JOIN actors adder ON adder.id=membership.added_by_actor_id AND adder.tenant_id=membership.tenant_id
+ORDER BY membership.room_id, membership.actor_id
 FOR UPDATE OF membership;
 
 -- name: GetRoomMemberForNoKeyUpdate :one

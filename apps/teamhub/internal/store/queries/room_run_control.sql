@@ -1050,3 +1050,306 @@ SELECT publish_teamhub_realtime_wake('agent-inbox:all', sqlc.arg(kind)::text, sq
 
 -- name: PublishRoomRunStatusInvalidation :exec
 SELECT publish_teamhub_realtime_wake('tenant:' || sqlc.arg(tenant_id)::text, 'invalidate.room-run-status', sqlc.arg(room_id)::text, 0, 0);
+
+-- name: ListRunningRoomOpenActivitiesForTenantAccount :many
+-- Currently open (started, not finished, and not superseded by a queued
+-- yield/reclaim, stopped, or waiting_background boundary without post-boundary
+-- progress) activity.started events for eligible running Meta Runs and visible
+-- running background Tasks whose parent Room is authorized for account_id and
+-- in room_ids. Enforces the exact same account membership, participation,
+-- active agent membership epoch, /btw ownership, live room/status_room, and
+-- active agent registration predicates as ListRunningRoomIDsForTenantAccount.
+-- Bounds per-run event scans via backward PK index scans (LIMIT 32 candidates,
+-- LIMIT 8 open rows per run) so busy runs never materialize unbounded history.
+WITH caller AS MATERIALIZED (
+  SELECT a.id, a.tenant_id
+  FROM actors a
+  WHERE a.account_id = sqlc.arg(account_id)::text
+    AND a.tenant_id = sqlc.arg(tenant_id)::text
+    AND a.kind = 'human'
+),
+caller_memberships AS MATERIALIZED (
+  SELECT m.room_id, m.tenant_id, m.membership_epoch_id
+  FROM caller
+  JOIN active_room_members m
+    ON m.actor_id = caller.id
+),
+allowed_room_ids AS MATERIALIZED (
+  SELECT coalesce(array_agg(m.room_id), '{}'::text[]) AS ids
+  FROM caller_memberships m
+  WHERE m.room_id = ANY(sqlc.arg(room_ids)::text[])
+),
+caller_left_rooms AS MATERIALIZED (
+  SELECT state.room_id
+  FROM caller
+  JOIN caller_memberships m ON true
+  JOIN room_member_states state
+    ON state.room_id = m.room_id
+   AND state.actor_id = caller.id
+   AND state.participation_epoch_id = m.membership_epoch_id
+  WHERE state.left_at IS NOT NULL
+),
+running_meta_runs AS MATERIALIZED (
+  SELECT run.run_id,
+         run.status_room_id,
+         context.room_id,
+         context.tenant_id,
+         context.agent_actor_id,
+         context.membership_epoch_id
+  FROM agent_local_runs run
+  CROSS JOIN allowed_room_ids
+  JOIN LATERAL (
+    SELECT c.room_id, c.tenant_id, c.agent_actor_id, c.membership_epoch_id
+    FROM agent_execution_contexts c
+    WHERE c.context_key = run.context_key
+      AND c.context_kind = 'meta'
+      AND c.tenant_id = sqlc.arg(tenant_id)::text
+    LIMIT 1
+  ) context ON true
+  WHERE run.status = 'running'
+    AND run.status_room_id IS NOT NULL
+    AND context.room_id = ANY(allowed_room_ids.ids)
+    AND NOT agent_local_run_replied(run.run_id)
+),
+eligible_meta_runs AS MATERIALIZED (
+  SELECT run.run_id,
+         room.id::text AS room_id
+  FROM running_meta_runs run
+  JOIN caller ON caller.tenant_id = run.tenant_id
+  JOIN active_room_members agent_member
+    ON agent_member.room_id = run.room_id
+   AND agent_member.actor_id = run.agent_actor_id
+   AND agent_member.membership_epoch_id = run.membership_epoch_id
+  JOIN LATERAL (
+    SELECT r.id, r.parent_room_id
+    FROM rooms r
+    WHERE r.id = run.room_id
+      AND r.tenant_id = run.tenant_id
+      AND r.deleted_at IS NULL
+      AND r.deletion_started_at IS NULL
+      AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
+    LIMIT 1
+  ) room ON true
+  JOIN LATERAL (
+    SELECT r.id, r.parent_room_id
+    FROM rooms r
+    WHERE r.id = run.status_room_id
+      AND r.tenant_id = run.tenant_id
+      AND r.deleted_at IS NULL
+      AND r.deletion_started_at IS NULL
+    LIMIT 1
+  ) status_room ON true
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM caller_left_rooms left_room
+    WHERE left_room.room_id = CASE
+      WHEN room.parent_room_id IS NOT NULL
+       AND EXISTS (
+         SELECT 1
+         FROM rooms parent_room
+         WHERE parent_room.id = room.parent_room_id
+           AND parent_room.deleted_at IS NULL
+       )
+      THEN room.parent_room_id
+      ELSE room.id
+    END
+  )
+  AND (
+    status_room.id = room.id
+    OR NOT EXISTS (
+      SELECT 1
+      FROM caller_left_rooms left_room
+      WHERE left_room.room_id = CASE
+        WHEN status_room.parent_room_id IS NOT NULL
+         AND EXISTS (
+           SELECT 1
+           FROM rooms parent_room
+           WHERE parent_room.id = status_room.parent_room_id
+             AND parent_room.deleted_at IS NULL
+         )
+        THEN status_room.parent_room_id
+        ELSE status_room.id
+      END
+    )
+  )
+),
+eligible_task_runs AS MATERIALIZED (
+  SELECT alter_ego_run.run_id,
+         room.id::text AS room_id
+  FROM work_items item
+  JOIN caller ON caller.tenant_id = item.tenant_id
+  CROSS JOIN allowed_room_ids
+  JOIN LATERAL (
+    SELECT g.result_agent_actor_id
+    FROM task_execution_generations g
+    WHERE g.task_id = item.id
+      AND g.tenant_id = item.tenant_id
+      AND g.generation = item.task_execution_generation
+    LIMIT 1
+  ) generation ON true
+  JOIN LATERAL (
+    SELECT reg.actor_id
+    FROM agent_registrations reg
+    WHERE reg.actor_id = generation.result_agent_actor_id
+      AND reg.tenant_id = item.tenant_id
+      AND reg.status = 'active'
+    LIMIT 1
+  ) registration ON true
+  JOIN LATERAL (
+    SELECT c.context_key
+    FROM agent_execution_contexts c
+    WHERE c.tenant_id = item.tenant_id
+      AND c.context_kind = 'alter_ego'
+      AND c.agent_actor_id = generation.result_agent_actor_id
+      AND c.task_id = item.id
+    LIMIT 1
+  ) alter_ego_context ON true
+  JOIN LATERAL (
+    SELECT r.run_id
+    FROM agent_local_runs r
+    WHERE r.context_key = alter_ego_context.context_key
+      AND r.status = 'running'
+    ORDER BY r.created_at DESC, r.run_id DESC
+    LIMIT 4
+  ) alter_ego_run ON true
+  CROSS JOIN LATERAL (
+    SELECT origin.room_id
+    FROM work_item_room_links origin
+    WHERE origin.work_item_id = item.id
+      AND origin.tenant_id = item.tenant_id
+      AND origin.link_type = 'origin'
+    UNION
+    SELECT live.home_room_id AS room_id
+    FROM voice_live_tasks live
+    WHERE live.work_item_id = item.id
+  ) task_link
+  JOIN LATERAL (
+    SELECT r.id, r.parent_room_id
+    FROM rooms r
+    WHERE r.id = task_link.room_id
+      AND r.tenant_id = item.tenant_id
+      AND r.deleted_at IS NULL
+      AND r.deletion_started_at IS NULL
+    LIMIT 1
+  ) task_room ON true
+  JOIN LATERAL (
+    SELECT r.id, r.parent_room_id
+    FROM rooms r
+    WHERE r.id = COALESCE(task_room.parent_room_id, task_room.id)
+      AND r.tenant_id = item.tenant_id
+      AND r.deleted_at IS NULL
+      AND r.deletion_started_at IS NULL
+      AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
+    LIMIT 1
+  ) room ON true
+  WHERE item.tenant_id = sqlc.arg(tenant_id)::text
+    AND item.kind = 'task'
+    AND item.archived_at IS NULL
+    AND NOT item.quiet
+    AND item.task_execution_generation IS NOT NULL
+    AND item.task_execution_status = 'running'
+    AND room.id = ANY(allowed_room_ids.ids)
+    AND NOT EXISTS (
+      SELECT 1
+      FROM caller_left_rooms left_room
+      WHERE left_room.room_id = CASE
+        WHEN task_room.parent_room_id IS NOT NULL
+         AND EXISTS (
+           SELECT 1
+           FROM rooms parent_room
+           WHERE parent_room.id = task_room.parent_room_id
+             AND parent_room.deleted_at IS NULL
+         )
+        THEN task_room.parent_room_id
+        ELSE task_room.id
+      END
+    )
+    AND NOT EXISTS (
+      SELECT 1
+      FROM caller_left_rooms left_room
+      WHERE left_room.room_id = CASE
+        WHEN room.parent_room_id IS NOT NULL
+         AND EXISTS (
+           SELECT 1
+           FROM rooms parent_room
+           WHERE parent_room.id = room.parent_room_id
+             AND parent_room.deleted_at IS NULL
+         )
+        THEN room.parent_room_id
+        ELSE room.id
+      END
+    )
+),
+active_runs AS (
+  SELECT DISTINCT run_id, room_id
+  FROM (
+    SELECT run_id, room_id FROM eligible_meta_runs
+    UNION ALL
+    SELECT run_id, room_id FROM eligible_task_runs
+  ) combined
+)
+SELECT run.room_id,
+       run.run_id,
+       started.event_ordinal,
+       started.created_at,
+       started.payload
+FROM active_runs run
+LEFT JOIN LATERAL (
+  SELECT e.event_ordinal, e.payload->>'status' AS status
+  FROM agent_runtime_status_events e
+  WHERE e.local_run_id = run.run_id
+    AND e.event_type = 'status.changed'
+  ORDER BY e.event_ordinal DESC
+  LIMIT 1
+) latest_status ON true
+CROSS JOIN LATERAL (
+  SELECT recent.event_ordinal,
+         recent.created_at,
+         recent.payload
+  FROM (
+    SELECT e.event_ordinal,
+           e.activity_id,
+           e.created_at,
+           e.payload
+    FROM agent_runtime_status_events e
+    WHERE e.local_run_id = run.run_id
+      AND e.event_type = 'activity.started'
+      AND e.activity_id IS NOT NULL
+    ORDER BY e.event_ordinal DESC
+    LIMIT 32
+  ) recent
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM agent_runtime_status_events finished
+    WHERE finished.local_run_id = run.run_id
+      AND finished.activity_id = recent.activity_id
+      AND finished.event_type = 'activity.finished'
+      AND finished.event_ordinal > recent.event_ordinal
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM agent_runtime_status_events boundary
+    WHERE boundary.local_run_id = run.run_id
+      AND boundary.event_ordinal > recent.event_ordinal
+      AND boundary.event_type = 'status.changed'
+      AND boundary.payload->>'status' IN ('queued', 'stopped')
+  )
+  AND (
+    coalesce(latest_status.status, '') <> 'waiting_background'
+    OR recent.event_ordinal > latest_status.event_ordinal
+  )
+  ORDER BY recent.event_ordinal DESC
+  LIMIT 8
+) started
+WHERE coalesce(latest_status.status, '') <> 'stopped'
+  AND NOT (
+    coalesce(latest_status.status, '') IN ('queued', 'waiting_background')
+    AND NOT EXISTS (
+      SELECT 1
+      FROM agent_runtime_status_events progress
+      WHERE progress.local_run_id = run.run_id
+        AND progress.event_ordinal > latest_status.event_ordinal
+        AND progress.event_type IN ('activity.started', 'plan.updated', 'presentation.output_created')
+    )
+  )
+ORDER BY run.room_id, started.created_at DESC, run.run_id DESC, started.event_ordinal DESC;

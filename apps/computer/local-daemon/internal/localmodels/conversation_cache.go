@@ -49,23 +49,32 @@ func (l *Library) LoadedPiModel(piModel string) *PiModelInstance {
 // HasConversationCache asks the Kit for live model-wide disk evidence. An
 // unavailable or invalid answer cannot establish that the cache is cold.
 func (l *Library) HasConversationCache(ctx context.Context, instance *PiModelInstance) (present, known bool) {
+	return l.hasConversationCache(ctx, instance, cacheClientTimeout, cacheProbeTimeout)
+}
+
+func (l *Library) hasConversationCache(ctx context.Context, instance *PiModelInstance, clientTimeout, probeTimeout time.Duration) (present, known bool) {
 	if l == nil || l.kitGate == nil || instance == nil || ctx.Err() != nil || !ValidModelID(instance.id) {
 		return false, false
 	}
 	model := instance.id
-	probe, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancel()
 	if l.LoadedPiModel(instance.piModel) != instance {
 		return false, false
 	}
 	tool, gen := l.toolHandle.Snapshot()
-	client, id, err := l.clientForLoad(probe, instance.piModel, model, tool, gen)
+	// Give supervised Kit startup/replacement its own budget instead of
+	// capping prepareKitProcess with the short HTTP probe timeout. When the
+	// Kit server is already running, clientForLoad returns immediately.
+	clientCtx, cancelClient := context.WithTimeout(ctx, clientTimeout)
+	defer cancelClient()
+	client, id, err := l.clientForLoad(clientCtx, instance.piModel, model, tool, gen)
 	if err != nil {
 		return false, false
 	}
 	if client == nil {
 		return false, false
 	}
+	probe, cancelProbe := context.WithTimeout(ctx, probeTimeout)
+	defer cancelProbe()
 	raw, err := client.readInstance(probe, model, id, "conversation-cache", cacheReplyLimit)
 	if err != nil {
 		return false, false
@@ -85,4 +94,8 @@ func (l *Library) HasConversationCache(ctx context.Context, instance *PiModelIns
 	return *answer.Present, true
 }
 
-const cacheReplyLimit = 4096
+const (
+	cacheReplyLimit    = 4096
+	cacheClientTimeout = 12 * time.Second
+	cacheProbeTimeout  = 1500 * time.Millisecond
+)

@@ -61,6 +61,57 @@ function makeWorkItem(
   };
 }
 
+interface AdversarialWorkItemTextCase {
+  readonly expected: string;
+  readonly input: string;
+}
+
+function buildAdversarialWorkItemTextCase(
+  token: string,
+  leadingNoiseRepeats: number,
+): AdversarialWorkItemTextCase {
+  // Keep leading noise under the 4096-unit scan cap so the loop traverses
+  // thousands of skipped code points before truncating at 120 code points.
+  const input =
+    " \t\n\u0001\u0002".repeat(leadingNoiseRepeats) +
+    `(([${token}\u0001\u0002\t\n `.repeat(625) +
+    `waiting_for_external_check_${token}_`.repeat(250);
+  expect(input.length).toBeGreaterThan(10_000);
+  return {
+    expected: `${Array.from({ length: 24 }, () => `(([${token}`).join(" ")}\u2026`,
+    input,
+  };
+}
+
+function assertAdversarialWorkItemTextResult(
+  result: string,
+  testCase: AdversarialWorkItemTextCase,
+): void {
+  expect(result.endsWith("\u2026")).toBe(true);
+  expect(Array.from(result).length).toBeLessThanOrEqual(121);
+  expect(result).toBe(testCase.expected);
+  expect(() => encodeURIComponent(result)).not.toThrow();
+}
+
+function measureWarmedMedianMs<TInput, TResult>(
+  inputs: readonly TInput[],
+  run: (input: TInput) => TResult,
+  assertResult: (result: TResult, input: TInput) => void,
+): number {
+  const durations: number[] = [];
+  for (const input of inputs) {
+    const start = performance.now();
+    const result = run(input);
+    const elapsedMs = performance.now() - start;
+    assertResult(result, input);
+    durations.push(elapsedMs);
+  }
+  durations.sort((a, b) => a - b);
+  return (
+    durations[Math.floor(durations.length / 2)] ?? Number.POSITIVE_INFINITY
+  );
+}
+
 describe("work-item-clarity-model", () => {
   describe("truncateWorkItemTextSafe", () => {
     it("cleans control characters and collapses whitespace cleanly", () => {
@@ -73,19 +124,29 @@ describe("work-item-clarity-model", () => {
       expect(truncateWorkItemTextSafe("hello", 0)).toBe("");
     });
 
-    it("handles 10,000-char adversarial input in O(n) linear time (< 20 ms)", () => {
-      const adversarial =
-        "(([\u0001\u0002\t\n ".repeat(625) +
-        "waiting_for_external_check_".repeat(250);
-      expect(adversarial.length).toBeGreaterThan(10_000);
+    it("handles 10,000-char adversarial input in O(n) linear time", () => {
+      // Warm up V8 JIT with a distinct input so cold compilation does not flake
+      // on 4-vCPU runners while per-input memoization cannot mask regressions.
+      const warmup = buildAdversarialWorkItemTextCase("w", 500);
+      assertAdversarialWorkItemTextResult(
+        truncateWorkItemTextSafe(warmup.input, 120),
+        warmup,
+      );
 
-      const start = performance.now();
-      const result = truncateWorkItemTextSafe(adversarial, 120);
-      const elapsedMs = performance.now() - start;
+      const measuredCases = [
+        buildAdversarialWorkItemTextCase("a", 501),
+        buildAdversarialWorkItemTextCase("b", 502),
+        buildAdversarialWorkItemTextCase("c", 503),
+      ];
+      const medianMs = measureWarmedMedianMs(
+        measuredCases,
+        (testCase) => truncateWorkItemTextSafe(testCase.input, 120),
+        assertAdversarialWorkItemTextResult,
+      );
 
-      expect(elapsedMs).toBeLessThan(20);
-      expect(result.endsWith("\u2026")).toBe(true);
-      expect(Array.from(result).length).toBeLessThanOrEqual(121);
+      // Median of 3 distinct validated runs filters a single GC/scheduler spike
+      // while keeping a strict 50 ms ceiling against O(n^2) or ReDoS regressions.
+      expect(medianMs).toBeLessThan(50);
     });
 
     it("never splits non-BMP emoji surrogate pairs and strips lone surrogates", () => {

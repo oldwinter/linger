@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -133,26 +132,9 @@ func (s *Service) renderRevisionMarkdown(
 	if err != nil {
 		return nil, "", ErrRevisionUnavailable
 	}
-	slices.SortFunc(manifest, func(left, right HistoryAsset) int {
-		return strings.Compare(left.AssetID, right.AssetID)
-	})
-	for _, item := range manifest {
-		var asset ExportAsset
-		err := s.pool.QueryRow(ctx, `SELECT id,filename,media_type,sha256,size_bytes
-			FROM document_assets WHERE id=$1 AND tenant_id=$2 AND document_id=$3
-			 AND sha256=$4 AND size_bytes=$5 AND status='available'`, item.AssetID,
-			plan.TenantID, plan.DocumentID, item.SHA256, item.SizeBytes).Scan(
-			&asset.ID, &asset.Filename, &asset.MediaType, &asset.SHA256, &asset.SizeBytes)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, "", ErrRevisionUnavailable
-		}
-		if err != nil {
-			return nil, "", err
-		}
-		plan.Assets = append(plan.Assets, asset)
-	}
-	if plan.Assets == nil {
-		plan.Assets = []ExportAsset{}
+	plan.Assets, err = loadRevisionExportAssets(ctx, s.pool, plan.TenantID, plan.DocumentID, manifest)
+	if err != nil {
+		return nil, "", err
 	}
 	if plan.ThreadIDs == nil {
 		plan.ThreadIDs = []string{}

@@ -68,7 +68,7 @@ export function useWikiVersionRollback({
       );
     },
     onSuccess: async (result) => {
-      if (result.status !== "restored") return;
+      if (!result || result.status !== "restored") return;
       await Promise.all([
         queryClient.invalidateQueries({
           queryKey: documentQueryKey(tenantId, documentId),

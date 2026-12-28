@@ -228,6 +228,45 @@ func validLocalSkillSlug(name string) bool {
 	return len(name) >= 1 && len(name) <= 64 && !strings.Contains(name, "--") && localSkillSlugPattern.MatchString(name)
 }
 
+type localSkillErrorMapping struct {
+	status  int
+	message string
+}
+
+// localSkillScanFailures allowlists Computer-reported local Skill scan codes
+// and pairs each with static copy so untrusted upstream prose never leaks into
+// public HTTP responses.
+var localSkillScanFailures = map[string]localSkillErrorMapping{
+	"LOCAL_SKILL_DIRECTORY_UNREADABLE": {http.StatusConflict, "Local Skill directory could not be read on the Local Computer"},
+	"LOCAL_SKILL_CONFIG_UNREADABLE":    {http.StatusConflict, "Local Skill configuration could not be read on the Local Computer"},
+	"LOCAL_SKILL_LIMIT_EXCEEDED":       {http.StatusConflict, "Local Skill directory scan exceeded safety limits on the Local Computer"},
+	"LOCAL_SKILL_COMMAND_EXPIRED":      {http.StatusServiceUnavailable, "Local Skill scan timed out on the Local Computer"},
+	"LOCAL_SKILL_COMMAND_INVALID":      {http.StatusBadRequest, "Local Skill scan request is invalid"},
+	"LOCAL_SKILL_OPERATION_FAILED":     {http.StatusConflict, "Local Skill scan failed on the Local Computer"},
+}
+
+// localSkillPackageFailures allowlists Computer-reported local Skill packaging
+// codes with static sanitized copy for public HTTP responses.
+var localSkillPackageFailures = map[string]localSkillErrorMapping{
+	"LOCAL_SKILL_BINARY_UNSUPPORTED":       {http.StatusConflict, "Local Skill contains a compiled binary executable and cannot be imported"},
+	"LOCAL_SKILL_SECRET_FILE_UNSUPPORTED":  {http.StatusConflict, "Local Skill contains a hidden or secret file that cannot be imported"},
+	"LOCAL_SKILL_SYMLINK_UNSUPPORTED":      {http.StatusConflict, "Local Skill contains a symbolic link and cannot be imported"},
+	"LOCAL_SKILL_UNSAFE_PATH":              {http.StatusConflict, "Local Skill source resolves outside an allowed Skill root"},
+	"LOCAL_SKILL_PATH_UNSAFE":              {http.StatusBadRequest, "Local Skill contains an unsafe path"},
+	"LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED": {http.StatusConflict, "Local Skill contains an unsupported file type"},
+	"LOCAL_SKILL_FILE_UNSUPPORTED":         {http.StatusConflict, "Local Skill contains a file outside supported package directories"},
+	"LOCAL_SKILL_OWNER_UNSAFE":             {http.StatusConflict, "Local Skill is not owned by the current user"},
+	"LOCAL_SKILL_PERMISSIONS_UNSAFE":       {http.StatusConflict, "Local Skill ownership or permissions are unsafe"},
+	"LOCAL_SKILL_MANIFEST_MISSING":         {http.StatusConflict, "Local Skill does not contain SKILL.md"},
+	"LOCAL_SKILL_MANIFEST_INVALID":         {http.StatusBadRequest, "Local Skill SKILL.md frontmatter is invalid"},
+	"LOCAL_SKILL_FRONTMATTER_UNSUPPORTED":  {http.StatusConflict, "Local Skill SKILL.md contains unsupported frontmatter fields"},
+	"LOCAL_SKILL_NAME_MISMATCH":            {http.StatusConflict, "Local Skill name does not match its directory"},
+	"LOCAL_SKILL_CHANGED":                  {http.StatusConflict, "Local Skill changed since it was scanned; rescan and try again"},
+	"LOCAL_SKILL_COMMAND_INVALID":          {http.StatusBadRequest, "Local Skill package request is invalid"},
+	"LOCAL_SKILL_COMMAND_EXPIRED":          {http.StatusServiceUnavailable, "Local Skill packaging timed out on the Local Computer"},
+	"LOCAL_SKILL_OPERATION_FAILED":         {http.StatusConflict, "Local Skill could not be packaged for import"},
+}
+
 func (a *App) writeLocalSkillPackageGatewayError(c *gin.Context, err error) {
 	var pkgErr *roomagent.LocalSkillPackageError
 	switch {
@@ -235,27 +274,42 @@ func (a *App) writeLocalSkillPackageGatewayError(c *gin.Context, err error) {
 		a.writeError(c, http.StatusNotFound, "LOCAL_SKILL_NOT_FOUND", "Local Skill was not found on the Local Computer")
 	case errors.Is(err, roomagent.ErrLocalSkillPackageTooLarge):
 		a.writeSkillPackageUploadError(c, agentregistry.ErrSkillPackageTooLarge)
+	case errors.Is(err, roomagent.ErrLocalSkillCapabilityUnavailable):
+		a.writeError(c, http.StatusConflict, "LOCAL_SKILL_CAPABILITY_UNAVAILABLE", "Upgrade the Local Computer before importing Skills")
+	case errors.Is(err, roomagent.ErrLocalRuntimeUnavailable):
+		a.writeError(c, http.StatusConflict, "LOCAL_RUNTIME_UNAVAILABLE", "The requested Runtime is currently unavailable on the Local Computer")
 	case errors.As(err, &pkgErr):
+		if mapping, ok := localSkillPackageFailures[pkgErr.Code]; ok {
+			a.writeError(c, mapping.status, pkgErr.Code, mapping.message)
+			return
+		}
+		a.logger.Error("package Local Skill", "code", pkgErr.Code, "status", pkgErr.Status)
 		status := pkgErr.Status
 		if status != http.StatusBadRequest && status != http.StatusConflict {
 			status = http.StatusConflict
 		}
-		msg := pkgErr.Message
-		if msg == "" {
-			msg = "Local Skill could not be packaged for import"
-		}
-		a.writeError(c, status, pkgErr.Code, msg)
+		a.writeError(c, status, "LOCAL_SKILL_PACKAGE_FAILED", "Local Skill could not be packaged for import")
 	default:
 		a.writeLocalSkillGatewayError(c, "package Local Skill", err)
 	}
 }
 
 func (a *App) writeLocalSkillGatewayError(c *gin.Context, action string, err error) {
+	var gatewayErr *roomagent.LocalSkillGatewayError
 	switch {
 	case errors.Is(err, roomagent.ErrLocalComputerNotFound):
 		a.writeError(c, http.StatusNotFound, "LOCAL_COMPUTER_NOT_FOUND", "Local Computer was not found or is offline")
+	case errors.Is(err, roomagent.ErrLocalRuntimeUnavailable):
+		a.writeError(c, http.StatusConflict, "LOCAL_RUNTIME_UNAVAILABLE", "The requested Runtime is currently unavailable on the Local Computer")
 	case errors.Is(err, roomagent.ErrLocalSkillCapabilityUnavailable):
 		a.writeError(c, http.StatusConflict, "LOCAL_SKILL_CAPABILITY_UNAVAILABLE", "Upgrade the Local Computer before scanning Skills")
+	case errors.As(err, &gatewayErr):
+		if mapping, ok := localSkillScanFailures[gatewayErr.Code]; ok {
+			a.writeError(c, mapping.status, gatewayErr.Code, mapping.message)
+			return
+		}
+		a.logger.Error(action, "error", err)
+		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_SKILL_SERVICE_UNAVAILABLE", "Local Skill service is unavailable")
 	default:
 		a.logger.Error(action, "error", err)
 		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_SKILL_SERVICE_UNAVAILABLE", "Local Skill service is unavailable")

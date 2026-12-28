@@ -62,6 +62,7 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   downloadingCachedHint: "{downloaded} of {total} cached locally",
 
   // Understated rollback / error footnote below the release notes plate
+  actionFailed: "Could not complete this update action. Please try again.",
   rollbackBanner:
     "Update verification did not finish. You can retry whenever you're ready.",
   checkFailedNetworkBanner:
@@ -149,6 +150,8 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   deferredDraining: "Draining tasks to switch background engine to {version}…",
   deferredSwitching: "Switching background engine to {version}…",
   deferredFailed: "Background engine switch failed",
+  deferredActionFailed:
+    "Could not switch the background engine right now. Please try again.",
   deferredDrainAction: "Switch after current tasks",
   deferredCancelDrainAction: "Allow new tasks",
   deferredForceAction: "Switch now",

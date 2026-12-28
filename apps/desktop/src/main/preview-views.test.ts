@@ -717,4 +717,103 @@ describe("PreviewViews", () => {
     expect(page.send).not.toHaveBeenCalled();
     expect(contents.reload).not.toHaveBeenCalled();
   });
+
+  it("cleans up popup tracking on closed without touching popup.webContents after BrowserWindow destruction", async () => {
+    const { call } = setup();
+    await call(IPC.previewOpen, "a", "https://github.com/");
+    const contents = state.views[0]!.webContents;
+
+    // Simulate real Electron BrowserWindow where accessing `.webContents` after
+    // `closed` throws `TypeError: Object has been destroyed`.
+    const createElectronLikePopup = () => {
+      const popup = new state.MockPopup();
+      const capturedContents = popup.webContents;
+      Object.defineProperty(popup, "webContents", {
+        configurable: true,
+        get() {
+          if (this.destroyed) {
+            throw new TypeError("Object has been destroyed");
+          }
+          return capturedContents;
+        },
+      });
+      return { popup, capturedContents };
+    };
+
+    const first = createElectronLikePopup();
+    const second = createElectronLikePopup();
+    contents.emit("did-create-window", first.popup);
+    contents.emit("did-create-window", second.popup);
+
+    // At MAX_POPUPS (2), a third popup is denied.
+    expect(
+      contents.openHandler!({
+        url: "https://accounts.google.com/o/oauth2",
+        disposition: "new-window",
+      }),
+    ).toEqual({ action: "deny" });
+
+    // Case 1: Both popup BrowserWindow and its WebContents are destroyed before `closed` fires.
+    first.popup.destroyed = true;
+    first.capturedContents.destroyed = true;
+    expect(() => first.popup.emit("closed")).not.toThrow();
+
+    // Popup slot was released so a new popup is allowed again.
+    expect(
+      contents.openHandler!({
+        url: "https://accounts.google.com/o/oauth2",
+        disposition: "new-window",
+      }),
+    ).toMatchObject({ action: "allow" });
+
+    // Case 2: Popup BrowserWindow is destroyed (`popup.webContents` throws), while
+    // captured WebContents is not yet flagged destroyed -> captured listeners still detach cleanly.
+    second.popup.destroyed = true;
+    expect(() => second.popup.emit("closed")).not.toThrow();
+    expect(second.capturedContents.listenerCount("did-navigate")).toBe(0);
+    expect(
+      second.capturedContents.listenerCount("did-redirect-navigation"),
+    ).toBe(0);
+    expect(second.capturedContents.listenerCount("will-navigate")).toBe(0);
+  });
+
+  it("P1-2: cleans up a self-closing preview on destroyed without re-reading view.webContents getter", async () => {
+    const { call, window, previews } = setup();
+    await call(IPC.previewOpen, "a", "https://github.com/");
+    const view = state.views[0]!;
+    const capturedContents = view.webContents;
+
+    // Attach a popup so we also verify popup teardown runs on the destroyed path.
+    const popup = new state.MockPopup();
+    capturedContents.emit("did-create-window", popup);
+
+    // Simulate Electron v44 invalidated WebContentsView.webContents getter after destruction.
+    let getterReadsAfterDestroy = 0;
+    Object.defineProperty(view, "webContents", {
+      configurable: true,
+      get() {
+        if (capturedContents.destroyed) {
+          getterReadsAfterDestroy += 1;
+          throw new TypeError("Object has been destroyed");
+        }
+        return capturedContents;
+      },
+    });
+
+    capturedContents.destroyed = true;
+    expect(() => capturedContents.emit("destroyed")).not.toThrow();
+
+    expect(getterReadsAfterDestroy).toBe(0);
+    expect(popup.close).toHaveBeenCalledOnce();
+    expect(window.contentView.removeChildView).toHaveBeenCalledTimes(1);
+    expect(window.contentView.removeChildView.mock.calls[0]?.[0]).toBe(view);
+    expect(previews.getWebContents("a")).toBeNull();
+
+    // Slot was freed cleanly and can be reopened without throwing.
+    await call(IPC.previewOpen, "a", "https://example.com/");
+    expect(state.views).toHaveLength(2);
+    expect(previews.getWebContents("a")?.webContents).toBe(
+      state.views[1]!.webContents,
+    );
+  });
 });

@@ -4,15 +4,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -28,7 +32,10 @@ const (
 	wikiRollbackMaxIdemKeyBytes = 128
 )
 
-var wikiRollbackInvocationPattern = regexp.MustCompile(`^wiki_rollback_v([1-9][0-9]*)$`)
+var (
+	wikiRollbackInvocationPattern     = regexp.MustCompile(`^wiki_rollback_v([1-9][0-9]*)$`)
+	wikiRollbackIdempotencyKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$`)
+)
 
 // ErrWikiRefreshInProgress reports that a Personal Wiki has a staging refresh
 // or queued follow-up running and cannot accept a concurrent page rollback.
@@ -133,19 +140,58 @@ func (s *Service) RollbackWikiDocumentVersion(
 }
 
 func validateRollbackWikiInput(input RollbackWikiDocumentVersionInput) error {
-	if strings.TrimSpace(input.AccountID) == "" ||
-		strings.TrimSpace(input.TenantID) == "" ||
-		strings.TrimSpace(input.DocumentID) == "" ||
-		strings.TrimSpace(input.TargetVersionID) == "" ||
-		strings.TrimSpace(input.ExpectedCurrentVersionID) == "" ||
-		len(input.IdempotencyKey) < wikiRollbackMinIdemKeyBytes ||
-		len(input.IdempotencyKey) > wikiRollbackMaxIdemKeyBytes {
+	if !isValidWikiRollbackIdentifier(input.AccountID) ||
+		!isValidWikiRollbackIdentifier(input.TenantID) ||
+		!isValidWikiRollbackIdentifier(input.DocumentID) ||
+		!isValidWikiRollbackIdentifier(input.TargetVersionID) ||
+		!isValidWikiRollbackIdentifier(input.ExpectedCurrentVersionID) ||
+		!isValidWikiRollbackIdempotencyKey(input.IdempotencyKey) {
 		return ErrInvalidInput
 	}
 	return nil
 }
 
+func isValidWikiRollbackIdempotencyKey(key string) bool {
+	if len(key) < wikiRollbackMinIdemKeyBytes || len(key) > wikiRollbackMaxIdemKeyBytes {
+		return false
+	}
+	return wikiRollbackIdempotencyKeyPattern.MatchString(key)
+}
+
+func isValidWikiRollbackIdentifier(value string) bool {
+	if value == "" || !utf8.ValidString(value) {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func wikiRollbackRequestHash(input RollbackWikiDocumentVersionInput) [sha256.Size]byte {
+	// Length-prefix every field so arbitrary bytes (including NUL) cannot shift
+	// boundaries across adjacent fields.
+	hasher := sha256.New()
+	writeWikiRollbackHashField(hasher, wikiRollbackOperation)
+	writeWikiRollbackHashField(hasher, input.TenantID)
+	writeWikiRollbackHashField(hasher, input.DocumentID)
+	writeWikiRollbackHashField(hasher, input.TargetVersionID)
+	writeWikiRollbackHashField(hasher, input.ExpectedCurrentVersionID)
+	var sum [sha256.Size]byte
+	hasher.Sum(sum[:0])
+	return sum
+}
+
+func writeWikiRollbackHashField(w io.Writer, value string) {
+	var length [8]byte
+	binary.BigEndian.PutUint64(length[:], uint64(len(value)))
+	_, _ = w.Write(length[:])
+	_, _ = io.WriteString(w, value)
+}
+
+func legacyWikiRollbackRequestHash(input RollbackWikiDocumentVersionInput) [sha256.Size]byte {
 	parts := []string{
 		input.TenantID,
 		input.DocumentID,
@@ -153,6 +199,24 @@ func wikiRollbackRequestHash(input RollbackWikiDocumentVersionInput) [sha256.Siz
 		input.ExpectedCurrentVersionID,
 	}
 	return sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+}
+
+func wikiRollbackRequestHashMatches(
+	storedHash []byte,
+	input RollbackWikiDocumentVersionInput,
+	canonicalHash [sha256.Size]byte,
+) bool {
+	if bytes.Equal(storedHash, canonicalHash[:]) {
+		return true
+	}
+	// Accept the legacy NUL-joined digest only for validated NUL-free inputs so
+	// rolling-upgrade retries replay cleanly without reintroducing delimiter
+	// collisions.
+	if validateRollbackWikiInput(input) != nil {
+		return false
+	}
+	legacyHash := legacyWikiRollbackRequestHash(input)
+	return bytes.Equal(storedHash, legacyHash[:])
 }
 
 type lockedWikiForRollback struct {
@@ -187,7 +251,7 @@ func (s *Service) rollbackWikiDocumentVersionOnce(
 	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
 		return RollbackWikiDocumentVersionResult{}, err
 	}
-	if replay, found, replayErr := lookupWikiRollbackReplayTx(ctx, tx, input, requestHash); replayErr != nil || found {
+	if replay, found, replayErr := lookupWikiRollbackReplayTx(ctx, tx, idemKey, input, requestHash); replayErr != nil || found {
 		if replayErr != nil {
 			return RollbackWikiDocumentVersionResult{}, replayErr
 		}
@@ -461,14 +525,16 @@ func commitWikiRollbackAppendTx(
 func lookupWikiRollbackReplayTx(
 	ctx context.Context,
 	tx pgx.Tx,
+	idemKey idempotency.Key,
 	input RollbackWikiDocumentVersionInput,
 	requestHash [sha256.Size]byte,
 ) (RollbackWikiDocumentVersionResult, bool, error) {
-	record, found, err := lookupCommandRecord(
-		ctx, tx, input.AccountID, wikiRollbackOperation, input.IdempotencyKey, requestHash[:],
-	)
+	record, storedHash, found, err := idempotency.Stored(ctx, tx, idemKey)
 	if err != nil || !found {
 		return RollbackWikiDocumentVersionResult{}, false, err
+	}
+	if !wikiRollbackRequestHashMatches(storedHash, input, requestHash) {
+		return RollbackWikiDocumentVersionResult{}, false, ErrIdempotencyConflict
 	}
 	// Verify caller still has an active human actor in the tenant without
 	// re-requiring the document or wiki binding to remain active, so retries

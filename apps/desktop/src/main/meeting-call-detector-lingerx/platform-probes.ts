@@ -261,11 +261,15 @@ export function createBoundedCommandRunner(
       const stderrChunks: Buffer[] = [];
       let stderrBytes = 0;
 
-      const cleanupTimers = (): void => {
+      const clearTimeoutTimer = (): void => {
         if (timeoutTimer) {
           clearTimeout(timeoutTimer);
           timeoutTimer = undefined;
         }
+      };
+
+      const cleanupTimers = (): void => {
+        clearTimeoutTimer();
         if (sigkillTimer) {
           clearTimeout(sigkillTimer);
           sigkillTimer = undefined;
@@ -358,14 +362,22 @@ export function createBoundedCommandRunner(
         return terminatePromise;
       };
 
+      const cancelForDispose = (): Promise<void> => {
+        clearTimeoutTimer();
+        return terminateChild().finally(() => {
+          finishReject(new CallProbeAbortedError());
+        });
+      };
+
       const onAbort = (): void => {
+        clearTimeoutTimer();
         void terminateChild().finally(() => {
           finishReject(new CallProbeAbortedError());
         });
       };
 
       const cleanupListeners = (): void => {
-        activeTerminators.delete(terminateChild);
+        activeTerminators.delete(cancelForDispose);
         signal?.removeEventListener("abort", onAbort);
         cleanupTimers();
       };
@@ -384,7 +396,7 @@ export function createBoundedCommandRunner(
         reject(error);
       };
 
-      activeTerminators.add(terminateChild);
+      activeTerminators.add(cancelForDispose);
       signal?.addEventListener("abort", onAbort, { once: true });
 
       child.stdout?.on("data", (chunk: Buffer) => {
@@ -423,6 +435,7 @@ export function createBoundedCommandRunner(
       });
 
       timeoutTimer = setTimeout(() => {
+        timeoutTimer = undefined;
         void terminateChild().finally(() => {
           finishReject(new CallProbeTimeoutError(file, timeoutMs));
         });
@@ -834,6 +847,25 @@ function readBoundedPrivateText(filePath: string): string | undefined {
   }
 }
 
+/**
+ * Awaits every promise in a fixed-arity tuple via `Promise.allSettled` before
+ * rethrowing the first rejection. Used by parallel OS probes so sibling child
+ * processes always finish terminating before an abort or failure propagates.
+ */
+async function awaitAllSettledTuple<
+  const T extends readonly Promise<unknown>[],
+>(promises: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  const results = await Promise.allSettled(promises);
+  for (const result of results) {
+    if (result.status === "rejected") {
+      throw result.reason;
+    }
+  }
+  return results.map((result) =>
+    result.status === "fulfilled" ? result.value : undefined,
+  ) as { -readonly [K in keyof T]: Awaited<T[K]> };
+}
+
 export interface DefaultPlatformProbeOptions {
   readonly platform?: NodeJS.Platform;
   readonly runner?: BoundedCommandRunner;
@@ -848,6 +880,7 @@ export function createDefaultMeetingCallProbe(
   const runner = options.runner ?? createBoundedCommandRunner({ platform });
   const homeDir = options.homeDir ?? os.homedir();
   const readDndFile = options.readDndFile ?? readBoundedPrivateText;
+  let disposed = false;
 
   if (platform === "darwin") {
     const capability: MeetingCallDetectorPlatformCapability = {
@@ -857,7 +890,7 @@ export function createDefaultMeetingCallProbe(
     };
 
     const readMacDnd = async (signal?: AbortSignal): Promise<boolean> => {
-      if (signal?.aborted) throw new CallProbeAbortedError();
+      if (disposed || signal?.aborted) throw new CallProbeAbortedError();
       const assertionsPath = path.join(
         homeDir,
         "Library",
@@ -890,14 +923,17 @@ export function createDefaultMeetingCallProbe(
 
     return {
       platform,
-      getCapability: async () => capability,
+      getCapability: async (signal?: AbortSignal) => {
+        if (disposed || signal?.aborted) throw new CallProbeAbortedError();
+        return capability;
+      },
       probe: async (signal?: AbortSignal): Promise<MeetingCallProbeResult> => {
-        if (signal?.aborted) throw new CallProbeAbortedError();
+        if (disposed || signal?.aborted) throw new CallProbeAbortedError();
         const swallowNonAbort = (error: unknown): BoundedCommandResult => {
           if (error instanceof CallProbeAbortedError) throw error;
           return { stdout: "", stderr: "", exitCode: 1 };
         };
-        const [ioregRes, pmsetRes, dndActive] = await Promise.all([
+        const [ioregRes, pmsetRes, dndActive] = await awaitAllSettledTuple([
           runner
             .run("ioreg", ["-r", "-w0", "-c", "IOAudioEngine"], {
               ...(signal ? { signal } : {}),
@@ -941,7 +977,10 @@ export function createDefaultMeetingCallProbe(
           rawClientCount: activeApps.length,
         };
       },
-      dispose: () => runner.dispose(),
+      dispose: () => {
+        disposed = true;
+        return runner.dispose();
+      },
     };
   }
 
@@ -954,9 +993,12 @@ export function createDefaultMeetingCallProbe(
 
     return {
       platform,
-      getCapability: async () => capability,
+      getCapability: async (signal?: AbortSignal) => {
+        if (disposed || signal?.aborted) throw new CallProbeAbortedError();
+        return capability;
+      },
       probe: async (signal?: AbortSignal): Promise<MeetingCallProbeResult> => {
-        if (signal?.aborted) throw new CallProbeAbortedError();
+        if (disposed || signal?.aborted) throw new CallProbeAbortedError();
         const res = await runner
           .run(
             "powershell.exe",
@@ -984,7 +1026,10 @@ export function createDefaultMeetingCallProbe(
         }
         return parseWindowsCallProbeOutput(res.stdout);
       },
-      dispose: () => runner.dispose(),
+      dispose: () => {
+        disposed = true;
+        return runner.dispose();
+      },
     };
   }
 
@@ -994,13 +1039,14 @@ export function createDefaultMeetingCallProbe(
     const detectLinuxBackend = async (
       signal?: AbortSignal,
     ): Promise<"pactl" | "wpctl" | "none"> => {
-      if (signal?.aborted) throw new CallProbeAbortedError();
+      if (disposed || signal?.aborted) throw new CallProbeAbortedError();
       if (cachedBackend !== undefined) return cachedBackend;
       try {
         const pactlRes = await runner.run("pactl", ["info"], {
           timeoutMs: 1_200,
           ...(signal ? { signal } : {}),
         });
+        if (disposed || signal?.aborted) throw new CallProbeAbortedError();
         if (pactlRes.exitCode === 0) {
           cachedBackend = "pactl";
           return cachedBackend;
@@ -1014,6 +1060,7 @@ export function createDefaultMeetingCallProbe(
           timeoutMs: 1_200,
           ...(signal ? { signal } : {}),
         });
+        if (disposed || signal?.aborted) throw new CallProbeAbortedError();
         if (wpctlRes.exitCode === 0) {
           cachedBackend = "wpctl";
           return cachedBackend;
@@ -1022,12 +1069,13 @@ export function createDefaultMeetingCallProbe(
         if (error instanceof CallProbeAbortedError) throw error;
         // Neither tool available.
       }
+      if (disposed || signal?.aborted) throw new CallProbeAbortedError();
       cachedBackend = "none";
       return cachedBackend;
     };
 
     const readLinuxDnd = async (signal?: AbortSignal): Promise<boolean> => {
-      if (signal?.aborted) throw new CallProbeAbortedError();
+      if (disposed || signal?.aborted) throw new CallProbeAbortedError();
       try {
         const res = await runner.run(
           "gsettings",
@@ -1063,7 +1111,7 @@ export function createDefaultMeetingCallProbe(
         };
       },
       probe: async (signal?: AbortSignal): Promise<MeetingCallProbeResult> => {
-        if (signal?.aborted) throw new CallProbeAbortedError();
+        if (disposed || signal?.aborted) throw new CallProbeAbortedError();
         const backend = await detectLinuxBackend(signal);
         if (backend === "none") {
           return {
@@ -1077,7 +1125,7 @@ export function createDefaultMeetingCallProbe(
           if (error instanceof CallProbeAbortedError) throw error;
           return { stdout: "", stderr: "", exitCode: 1 };
         };
-        const [rawClients, dndActive] = await Promise.all([
+        const [rawClients, dndActive] = await awaitAllSettledTuple([
           (async (): Promise<readonly RawActiveMicClient[]> => {
             if (backend === "pactl") {
               const res = await runner
@@ -1113,24 +1161,37 @@ export function createDefaultMeetingCallProbe(
           rawClientCount: rawClients.length,
         };
       },
-      dispose: () => runner.dispose(),
+      dispose: () => {
+        disposed = true;
+        cachedBackend = undefined;
+        return runner.dispose();
+      },
     };
   }
 
   return {
     platform,
-    getCapability: async () => ({
-      supported: false,
-      platform,
-      mode: "unsupported",
-      reason: `OS call auto-detection is not supported on platform "${platform}".`,
-    }),
-    probe: async () => ({
-      micActive: false,
-      activeApps: [],
-      dndActive: false,
-      rawClientCount: 0,
-    }),
-    dispose: () => runner.dispose(),
+    getCapability: async (signal?: AbortSignal) => {
+      if (disposed || signal?.aborted) throw new CallProbeAbortedError();
+      return {
+        supported: false,
+        platform,
+        mode: "unsupported",
+        reason: `OS call auto-detection is not supported on platform "${platform}".`,
+      };
+    },
+    probe: async (signal?: AbortSignal) => {
+      if (disposed || signal?.aborted) throw new CallProbeAbortedError();
+      return {
+        micActive: false,
+        activeApps: [],
+        dndActive: false,
+        rawClientCount: 0,
+      };
+    },
+    dispose: () => {
+      disposed = true;
+      return runner.dispose();
+    },
   };
 }

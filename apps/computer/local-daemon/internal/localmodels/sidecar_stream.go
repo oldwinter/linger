@@ -506,30 +506,34 @@ func legacyAudioStream(ctx context.Context, cmd *exec.Cmd, dir, schema string) (
 	if err != nil {
 		return nil, err
 	}
-	defer output.Close()
+	outputPath := output.Name()
 	diagnostics, err := os.CreateTemp(dir, "voice-*.err")
 	if err != nil {
-		_ = os.Remove(output.Name())
+		_ = output.Close()
+		_ = os.Remove(outputPath)
 		return nil, err
 	}
-	defer diagnostics.Close()
-	cleanup := func() { _ = os.Remove(output.Name()); _ = os.Remove(diagnostics.Name()) }
+	diagnosticsPath := diagnostics.Name()
 	process.Prepare(cmd)
 	cmd.Stdout, cmd.Stderr = output, diagnostics
-	if err := cmd.Start(); err != nil {
-		cleanup()
-		return nil, err
+	startErr := cmd.Start()
+	_ = output.Close()
+	_ = diagnostics.Close()
+	if startErr != nil {
+		_ = os.Remove(outputPath)
+		_ = os.Remove(diagnosticsPath)
+		return nil, startErr
 	}
-	exited := legacyExit(cmd)
+	exited, done := legacyExitWithDone(cmd)
 	return func(emit func(speechEventLine)) string {
-		defer cleanup()
-		code, err := followLegacy(ctx, output.Name(), exited, func(raw []byte) {
+		defer removeLegacyFiles(done, outputPath, diagnosticsPath)
+		code, err := followLegacy(ctx, outputPath, exited, func(raw []byte) {
 			if ev, ok := parseSidecarEvent(raw, schema); ok {
 				emit(ev)
 			}
 		})
 		if ctx.Err() == nil && (err != nil || code != 0) {
-			if b, _ := readBounded(diagnostics.Name(), 4096); len(b) > 0 {
+			if b, _ := readBounded(diagnosticsPath, 4096); len(b) > 0 {
 				return strings.TrimSpace(string(b))
 			}
 			return "Audio task failed."

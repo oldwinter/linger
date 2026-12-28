@@ -231,6 +231,7 @@ describe("DingTalk Stream provider", () => {
     });
     const sockets: DingTalkWebSocketLike[] = [];
     const delays: number[] = [];
+    let nowMs = 1_000;
     const abort = new AbortController();
     const client = new DingTalkStreamClient({
       bindingId: "binding_backoff",
@@ -239,6 +240,7 @@ describe("DingTalk Stream provider", () => {
       logger: { log: vi.fn() } as never,
       fetchImpl,
       randomImpl: () => 0.5,
+      nowMs: () => nowMs,
       sleepImpl: async (ms) => {
         delays.push(ms);
         if (delays.length >= 3) {
@@ -261,8 +263,9 @@ describe("DingTalk Stream provider", () => {
             // Pre-open failure: escalates backoff (failures = 1, then 2).
             socket.onclose?.({ code: 1006, reason: "network drop" });
           } else {
-            // Established connection disconnects later: resets backoff to base.
+            // Established connection disconnects after healthy dwell: resets backoff to base.
             socket.onopen?.({});
+            nowMs += 5_000;
             socket.onclose?.({ code: 1001, reason: "going away" });
           }
         });

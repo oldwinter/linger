@@ -26,28 +26,38 @@ var extraSensitiveDirNames = map[string]bool{
 }
 
 var windowsReservedDeviceNames = map[string]bool{
-	"con":  true,
-	"prn":  true,
-	"aux":  true,
-	"nul":  true,
-	"com1": true,
-	"com2": true,
-	"com3": true,
-	"com4": true,
-	"com5": true,
-	"com6": true,
-	"com7": true,
-	"com8": true,
-	"com9": true,
-	"lpt1": true,
-	"lpt2": true,
-	"lpt3": true,
-	"lpt4": true,
-	"lpt5": true,
-	"lpt6": true,
-	"lpt7": true,
-	"lpt8": true,
-	"lpt9": true,
+	"con":       true,
+	"prn":       true,
+	"aux":       true,
+	"nul":       true,
+	"conin$":    true,
+	"conout$":   true,
+	"com0":      true,
+	"com1":      true,
+	"com2":      true,
+	"com3":      true,
+	"com4":      true,
+	"com5":      true,
+	"com6":      true,
+	"com7":      true,
+	"com8":      true,
+	"com9":      true,
+	"com\u00b9": true,
+	"com\u00b2": true,
+	"com\u00b3": true,
+	"lpt0":      true,
+	"lpt1":      true,
+	"lpt2":      true,
+	"lpt3":      true,
+	"lpt4":      true,
+	"lpt5":      true,
+	"lpt6":      true,
+	"lpt7":      true,
+	"lpt8":      true,
+	"lpt9":      true,
+	"lpt\u00b9": true,
+	"lpt\u00b2": true,
+	"lpt\u00b3": true,
 }
 
 func isASCII(s string) bool {
@@ -201,7 +211,7 @@ func isSensitivePathHardened(relPath string) bool {
 		if normPart == ".." {
 			return true
 		}
-		if strings.Contains(normPart, "::$data") {
+		if strings.Contains(normPart, ":") {
 			return true
 		}
 		cleaned := stripNTFSStreamAndTrailingDots(normPart)
@@ -291,20 +301,32 @@ func pathWithinAnyRoot(roots []string, candidate string) (string, string, bool) 
 	return "", "", false
 }
 
-// inspectFailedAncestorSymlink walks parent components of cur under matchedRoot
-// to detect an ancestor symlink pointing outside root or into a sensitive path
-// when the leaf itself does not exist.
-func inspectFailedAncestorSymlink(roots []string, matchedRoot, rel string, visited map[string]bool) (nextPath string, classified error, resolved bool) {
+// inspectFailedAncestorSymlinkUsing walks parent components of cur under
+// matchedRoot to detect an ancestor symlink, directory junction
+// (os.ModeIrregular), or Windows reparse point pointing outside root or into a
+// sensitive path, even when the leaf itself exists through a junction.
+func inspectFailedAncestorSymlinkUsing(
+	roots []string,
+	matchedRoot, rel string,
+	visited map[string]bool,
+	lstat func(string) (os.FileInfo, error),
+) (nextPath string, classified error, resolved bool) {
 	parts := strings.Split(filepath.ToSlash(rel), "/")
 	if len(parts) < 2 {
 		return "", nil, false
 	}
+	if lstat == nil {
+		lstat = os.Lstat
+	}
 	prefix := matchedRoot
 	for i := range len(parts) - 1 {
 		prefix = filepath.Join(prefix, parts[i])
-		aInfo, aErr := os.Lstat(prefix)
+		aInfo, aErr := lstat(prefix)
 		if aErr != nil {
 			return "", nil, false //nolint:nilerr // missing ancestor stops scan so caller handles original error
+		}
+		if aInfo.Mode()&os.ModeIrregular != 0 || (aInfo.Mode()&os.ModeSymlink == 0 && isReparsePoint(prefix, aInfo)) {
+			return "", ErrSymlinkEscapeBlocked, true
 		}
 		if aInfo.Mode()&os.ModeSymlink == 0 {
 			continue
@@ -348,11 +370,23 @@ func inspectFailedAncestorSymlink(roots []string, matchedRoot, rel string, visit
 }
 
 // classifyFailedSymlinkRead inspects a failed symlink or path resolution under
-// rootDir/realRoot to classify escaping symlinks, symlink cycles, and dangling
-// symlinks to sensitive paths without leaking host filesystem paths.
+// rootDir/realRoot to classify escaping symlinks, Windows directory junctions,
+// symlink cycles, and dangling symlinks to sensitive paths without leaking host
+// filesystem paths.
 func classifyFailedSymlinkRead(rootDir, realRoot, targetPath string, cause error) error {
+	return classifyFailedSymlinkReadUsing(rootDir, realRoot, targetPath, cause, os.Lstat)
+}
+
+func classifyFailedSymlinkReadUsing(
+	rootDir, realRoot, targetPath string,
+	cause error,
+	lstat func(string) (os.FileInfo, error),
+) error {
 	if isSymlinkLoopErr(cause) || strings.Contains(strings.ToLower(cause.Error()), "too many links") {
 		return ErrSymlinkEscapeBlocked
+	}
+	if lstat == nil {
+		lstat = os.Lstat
 	}
 	roots := []string{filepath.Clean(realRoot)}
 	if cleanRoot := filepath.Clean(rootDir); cleanRoot != roots[0] {
@@ -362,9 +396,9 @@ func classifyFailedSymlinkRead(rootDir, realRoot, targetPath string, cause error
 	cur := filepath.Clean(targetPath)
 	visited := make(map[string]bool, 8)
 	for hops := 0; hops <= maxSymlinkResolutionHops; hops++ {
-		info, lerr := os.Lstat(cur)
+		matchedRoot, rel, inside := pathWithinAnyRoot(roots, cur)
+		info, lerr := lstat(cur)
 		if lerr != nil {
-			matchedRoot, rel, inside := pathWithinAnyRoot(roots, cur)
 			if !inside || rel == "." {
 				return ErrSymlinkEscapeBlocked
 			}
@@ -374,7 +408,7 @@ func classifyFailedSymlinkRead(rootDir, realRoot, targetPath string, cause error
 			if hops == maxSymlinkResolutionHops {
 				return sanitizeReadError(cause)
 			}
-			if next, classified, ok := inspectFailedAncestorSymlink(roots, matchedRoot, rel, visited); ok {
+			if next, classified, ok := inspectFailedAncestorSymlinkUsing(roots, matchedRoot, rel, visited, lstat); ok {
 				if classified != nil {
 					return classified
 				}
@@ -383,7 +417,27 @@ func classifyFailedSymlinkRead(rootDir, realRoot, targetPath string, cause error
 			}
 			return sanitizeReadError(cause)
 		}
+		// Inspect ancestor components even when Lstat(cur) succeeds: on Windows,
+		// os.Lstat follows directory junctions (os.ModeIrregular /
+		// FILE_ATTRIBUTE_REPARSE_POINT) in parent segments and reports the
+		// outside target as a regular file while filepath.EvalSymlinks fails
+		// with ERROR_PATH_NOT_FOUND.
+		if inside && rel != "." {
+			if next, classified, ok := inspectFailedAncestorSymlinkUsing(roots, matchedRoot, rel, visited, lstat); ok {
+				if classified != nil {
+					return classified
+				}
+				if hops == maxSymlinkResolutionHops {
+					return ErrSymlinkEscapeBlocked
+				}
+				cur = next
+				continue
+			}
+		}
 		if info.Mode()&os.ModeSymlink == 0 {
+			if info.Mode()&os.ModeIrregular != 0 || isReparsePoint(cur, info) {
+				return ErrSymlinkEscapeBlocked
+			}
 			if !info.Mode().IsRegular() {
 				return ErrSensitivePathBlocked
 			}
@@ -404,11 +458,11 @@ func classifyFailedSymlinkRead(rootDir, realRoot, targetPath string, cause error
 		} else {
 			next = filepath.Clean(filepath.Join(filepath.Dir(cur), linkTarget))
 		}
-		_, rel, inside := pathWithinAnyRoot(roots, next)
-		if !inside || rel == "." {
+		_, nextRel, nextInside := pathWithinAnyRoot(roots, next)
+		if !nextInside || nextRel == "." {
 			return ErrSymlinkEscapeBlocked
 		}
-		if IsSensitivePath(rel) || IsSensitivePath(filepath.Base(next)) {
+		if IsSensitivePath(nextRel) || IsSensitivePath(filepath.Base(next)) {
 			return ErrSensitivePathBlocked
 		}
 		cur = next
@@ -437,6 +491,9 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 		if seg == "" || seg == "." || seg == ".." {
 			return nil, nil, nil, ErrSymlinkEscapeBlocked
 		}
+		if strings.ContainsRune(seg, ':') {
+			return nil, nil, nil, ErrSensitivePathBlocked
+		}
 	}
 
 	curRoot, err := os.OpenRoot(realRoot)
@@ -450,7 +507,7 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 			_ = curRoot.Close()
 			return nil, nil, nil, sanitizeReadError(lerr)
 		}
-		if segInfo.Mode()&os.ModeSymlink != 0 {
+		if segInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || isReparsePoint("", segInfo) {
 			_ = curRoot.Close()
 			return nil, nil, nil, ErrSymlinkEscapeBlocked
 		}
@@ -486,7 +543,7 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 		_ = curRoot.Close()
 		return nil, nil, nil, sanitizeReadError(err)
 	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
+	if linfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || isReparsePoint("", linfo) {
 		_ = curRoot.Close()
 		return nil, nil, nil, ErrSymlinkEscapeBlocked
 	}
@@ -494,7 +551,7 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 		_ = curRoot.Close()
 		return nil, nil, nil, ErrSensitivePathBlocked
 	}
-	if hasMultipleHardLinks(linfo) {
+	if hasMultipleHardLinksPreOpen(linfo) {
 		_ = curRoot.Close()
 		return nil, nil, nil, ErrHardlinkBlocked
 	}
@@ -519,10 +576,10 @@ func openAndVerifyConfinedRegularFile(realRoot, realRel string, maxBytes int64) 
 		_ = curRoot.Close()
 		return nil, nil, nil, ErrSensitivePathBlocked
 	}
-	if hasMultipleHardLinks(info) {
+	if err := verifyOpenedFileHandle(file, info); err != nil {
 		_ = file.Close()
 		_ = curRoot.Close()
-		return nil, nil, nil, ErrHardlinkBlocked
+		return nil, nil, nil, err
 	}
 	if info.Size() > maxBytes {
 		_ = file.Close()

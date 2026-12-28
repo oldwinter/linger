@@ -108,11 +108,12 @@ func (tx *hardeningFakeTx) Exec(_ context.Context, sql string, args ...any) (pgc
 		docs := args[0].([]string)
 		tx.record("lock_docs:" + strings.Join(docs, ","))
 		return pgconn.NewCommandTag("SELECT 1"), nil
-	case strings.Contains(sql, "-- name: CreateRoomHistoryShareMessage "):
+	case strings.Contains(sql, "-- name: CreateRoomHistoryShareMessages "):
+		presentations := args[3].([]string)
 		tx.mu.Lock()
-		tx.storedHistMsgs = append(tx.storedHistMsgs, string(args[3].([]byte)))
+		tx.storedHistMsgs = append(tx.storedHistMsgs, presentations...)
 		tx.mu.Unlock()
-		return pgconn.NewCommandTag("INSERT 0 1"), nil
+		return pgconn.NewCommandTag(fmt.Sprintf("INSERT 0 %d", len(presentations))), nil
 	default:
 		return pgconn.CommandTag{}, fmt.Errorf("unexpected Exec SQL: %s", sql)
 	}
@@ -133,6 +134,11 @@ func (tx *hardeningFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 	case strings.Contains(sql, "-- name: GetThreadRoomByRoomID "):
 		return fakeRow{err: pgx.ErrNoRows}
 	case strings.Contains(sql, "-- name: HasWorkRoomLink "):
+		return fakeRow{values: []any{false}}
+	case strings.Contains(sql, "-- name: HasAnyWorkRoomLinkForRooms "):
+		if args[0].(string) != tx.roomTenantID {
+			return fakeRow{err: fmt.Errorf("HasAnyWorkRoomLinkForRooms tenant=%q want %q", args[0].(string), tx.roomTenantID)}
+		}
 		return fakeRow{values: []any{false}}
 	case strings.Contains(sql, "-- name: GetRoomForAccount "):
 		row := make([]any, 36)
@@ -206,6 +212,17 @@ func (tx *hardeningFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 	case strings.Contains(sql, "-- name: HasPendingTypedCardDecisionForMember "):
 		actorID := args[1].(string)
 		return fakeRow{values: []any{tx.pendingDecision[actorID]}}
+	case strings.Contains(sql, "-- name: HasAnyPendingTypedCardDecisionForRoomMembers "):
+		if args[2].(string) != tx.roomTenantID {
+			return fakeRow{err: fmt.Errorf("HasAnyPendingTypedCardDecisionForRoomMembers tenant=%q want %q", args[2].(string), tx.roomTenantID)}
+		}
+		actorIDs := args[1].([]string)
+		for _, actorID := range actorIDs {
+			if tx.pendingDecision[actorID] {
+				return fakeRow{values: []any{true}}
+			}
+		}
+		return fakeRow{values: []any{false}}
 	case strings.Contains(sql, "-- name: IsRoomMember "):
 		actorID := args[1].(string)
 		return fakeRow{values: []any{tx.mentionMembers[actorID]}}
@@ -243,6 +260,41 @@ func (tx *hardeningFakeTx) Query(_ context.Context, sql string, args ...any) (pg
 		rows := make([][]any, 0, len(tx.deletionMembers))
 		for _, m := range tx.deletionMembers {
 			rows = append(rows, []any{m.ActorID, m.ActorKind})
+		}
+		return &fakeRows{values: rows}, nil
+	case strings.Contains(sql, "-- name: ListRoomMembersForDeletionByRooms "):
+		if args[0].(string) != tx.roomTenantID {
+			return nil, fmt.Errorf("ListRoomMembersForDeletionByRooms tenant=%q want %q", args[0].(string), tx.roomTenantID)
+		}
+		roomIDs := args[1].([]string)
+		rows := make([][]any, 0, len(tx.deletionMembers)*len(roomIDs))
+		for _, roomID := range roomIDs {
+			for _, m := range tx.deletionMembers {
+				rows = append(rows, []any{roomID, m.ActorID, m.ActorKind})
+			}
+		}
+		return &fakeRows{values: rows}, nil
+	case strings.Contains(sql, "-- name: ListRoomMembersForUpdateByPairs "):
+		if args[2].(string) != tx.roomTenantID {
+			return nil, fmt.Errorf("ListRoomMembersForUpdateByPairs tenant=%q want %q", args[2].(string), tx.roomTenantID)
+		}
+		roomIDs := args[0].([]string)
+		actorIDs := args[1].([]string)
+		rows := make([][]any, 0, len(roomIDs))
+		for i := range roomIDs {
+			roomID, actorID := roomIDs[i], actorIDs[i]
+			tx.record("lock_member:" + roomID + ":" + actorID)
+			kind := "human"
+			for _, m := range tx.deletionMembers {
+				if m.ActorID == actorID {
+					kind = m.ActorKind
+				}
+			}
+			rows = append(rows, []any{
+				roomID, tx.roomTenantID, actorID, "member", "actor_owner",
+				pgtype.Timestamptz{}, pgtype.Timestamptz{}, "epoch_" + actorID,
+				kind, actorID, "human", "Owner",
+			})
 		}
 		return &fakeRows{values: rows}, nil
 	case strings.Contains(sql, "-- name: ListTenantMentionTargets "):
@@ -392,9 +444,9 @@ func TestDeleteRoomInTxLocksAllAgentsBeforeAnyMembershipRowLock(t *testing.T) {
 		"advisory:room-membership|room_1",
 		"advisory:agent-authority|actor_agent_2",
 		"advisory:agent-authority|actor_agent_3",
-		"lock_member:room_1:actor_human_1",
-		"lock_member:room_1:actor_agent_3",
 		"lock_member:room_1:actor_agent_2",
+		"lock_member:room_1:actor_agent_3",
+		"lock_member:room_1:actor_human_1",
 	}
 	if !slices.Equal(tx.events, want) {
 		t.Fatalf("delete lock sequence:\ngot:  %v\nwant: %v", tx.events, want)

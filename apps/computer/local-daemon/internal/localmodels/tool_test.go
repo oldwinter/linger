@@ -1,6 +1,10 @@
 package localmodels
 
 import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -60,5 +64,46 @@ func TestToolArgumentsIncludeForceOnlyWhenSetOnLoad(t *testing.T) {
 	want := []string{"-P", "-s", "-m", "localmodels", "library", "load", "qwen3-4b:Q4_K_M", "--unload", "other:Q4", "--force", "--base-dir", "/models", "--jsonl"}
 	if !slices.Equal(forced, want) {
 		t.Fatalf("forced load args = %v, want %v", forced, want)
+	}
+}
+
+func TestFakeToolInProcessMatchesRealSubprocessBufferedExecution(t *testing.T) {
+	t.Parallel()
+	runOnce := func(realExec bool) ([]byte, []byte, int, string) {
+		t.Helper()
+		fake := newFakeTool(t)
+		fake.write("status.json", status(model(testModel, "loaded")))
+		env := map[string]string{
+			"LOCALMODELS_FAKE_TOOL": "1",
+			"GORACE":                "atexit_sleep_ms=0",
+			"PATH":                  os.Getenv("PATH"),
+		}
+		if realExec {
+			env["LOCALMODELS_FAKE_TOOL_REAL_EXEC"] = "1"
+		}
+		out, errOut, code, err := fake.tool.runBuffered(
+			context.Background(),
+			env,
+			filepath.Join(t.TempDir(), "jobs"),
+			"parity",
+			maxStatusOutputBytes,
+			fake.tool.arguments(Action{Name: ActionRefresh}),
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("runBuffered(realExec=%v): %v", realExec, err)
+		}
+		call := strings.ReplaceAll(fake.calls()[0], fake.tool.BaseDirectory, "<BASE>")
+		call = strings.ReplaceAll(call, fake.tool.ModuleDirectory, "<MOD>")
+		return out, errOut, code, call
+	}
+
+	inProcOut, inProcErr, inProcCode, inProcCall := runOnce(false)
+	realOut, realErr, realCode, realCall := runOnce(true)
+	if inProcCode != realCode || !bytes.Equal(inProcOut, realOut) || !bytes.Equal(inProcErr, realErr) || inProcCall != realCall {
+		t.Fatalf(
+			"in-process vs real exec mismatch:\ncode: %d vs %d\nout:  %q vs %q\nerr:  %q vs %q\ncall: %q vs %q",
+			inProcCode, realCode, inProcOut, realOut, inProcErr, realErr, inProcCall, realCall,
+		)
 	}
 }
