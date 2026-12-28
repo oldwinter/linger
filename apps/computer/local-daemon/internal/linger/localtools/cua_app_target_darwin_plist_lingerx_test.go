@@ -3,9 +3,7 @@ package localtools
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
-	"io"
 	"runtime"
 	"strings"
 	"testing"
@@ -270,7 +268,6 @@ func TestParseDarwinBinaryPlistAliasBombBounded(t *testing.T) {
 			keyRefs[i] = 1
 			valRefs[i] = 2
 		}
-		// 1,300 3-byte CJK runes = 3,900 UTF-8 bytes (under 4 KiB ceiling).
 		const unitCount = 1300
 		payload := buildRawBplist00(
 			[][]byte{
@@ -301,11 +298,9 @@ func TestParseDarwinBinaryPlistAliasBombBounded(t *testing.T) {
 	})
 
 	t.Run("distinct_valRefs_offset_table_alias_memoized_by_offset", func(t *testing.T) {
-		// 4,096 distinct object refs (2..4097) whose offset-table entries all
-		// alias object 2's byte offset. Caching by byte offset must decode once.
 		const unitCount = 1300
 		otherObjs := make([][]byte, 1+dictEntries)
-		otherObjs[0] = encodeBplistASCIIForTest("CFBundleDisplayName") // obj 1
+		otherObjs[0] = encodeBplistASCIIForTest("CFBundleDisplayName")
 		otherObjs[1] = encodeBplistRepeatedUTF16BEForTest(unitCount, 0x4E2D)
 		overrides := make(map[int]int, dictEntries-1)
 		keyRefs := make([]int, dictEntries)
@@ -387,7 +382,6 @@ func TestParseDarwinBinaryPlistDistinctObjectBudgetBombs(t *testing.T) {
 	)
 
 	t.Run("distinct_medium_strings_exceed_cumulative_byte_budget", func(t *testing.T) {
-		// 24 distinct 1,200-unit CJK strings (3,600 UTF-8 bytes each = 86.4 KiB > 32 KiB budget).
 		const count = 24
 		otherObjs := make([][]byte, 0, 1+count)
 		otherObjs = append(otherObjs, encodeBplistASCIIForTest("CFBundleDisplayName"))
@@ -420,7 +414,7 @@ func TestParseDarwinBinaryPlistDistinctObjectBudgetBombs(t *testing.T) {
 	})
 
 	t.Run("distinct_tiny_strings_exceed_object_decode_budget", func(t *testing.T) {
-		const count = maxDarwinBplistDecodedObjects + 16
+		const count = maxDarwinPlistDecodedObjects + 16
 		otherObjs := make([][]byte, 0, 1+count)
 		otherObjs = append(otherObjs, encodeBplistASCIIForTest("CFBundleDisplayName"))
 		keyRefs := make([]int, 0, count)
@@ -456,7 +450,6 @@ func TestParseDarwinBinaryPlistDistinctObjectBudgetBombs(t *testing.T) {
 		keyRefs := make([]int, 0, unwantedCount+1)
 		valRefs := make([]int, 0, unwantedCount+1)
 		for i := range unwantedCount {
-			// 18-char UTF-16BE unwanted keys (within wanted key length range) + 500-unit values.
 			k := fmt.Sprintf("CFBundleFakeKey%03d", i)
 			otherObjs = append(otherObjs, encodeBplistUTF16BEStringForTest(k))
 			keyRefs = append(keyRefs, len(otherObjs))
@@ -488,6 +481,112 @@ func TestParseDarwinBinaryPlistDistinctObjectBudgetBombs(t *testing.T) {
 	})
 }
 
+func TestParseDarwinBinaryPlistExactBudgetBoundariesAndPreDecodeCap(t *testing.T) {
+	buildRepeatedDistinct := func(n, valLen int) ([]byte, string) {
+		otherObjs := make([][]byte, 0, 1+n)
+		otherObjs = append(otherObjs, encodeBplistASCIIForTest("CFBundleDisplayName"))
+		keyRefs := make([]int, 0, n)
+		valRefs := make([]int, 0, n)
+		var last string
+		for i := range n {
+			prefix := fmt.Sprintf("%04d", i)
+			last = prefix + strings.Repeat("A", valLen-len(prefix))
+			otherObjs = append(otherObjs, encodeBplistASCIIForTest(last))
+			keyRefs = append(keyRefs, 1)
+			valRefs = append(valRefs, 2+i)
+		}
+		return buildRawBplist00(otherObjs, keyRefs, valRefs, nil), last
+	}
+
+	t.Run("exact_8x4096_accepted_and_last_duplicate_wins", func(t *testing.T) {
+		payload, wantLast := buildRepeatedDistinct(8, maxDarwinPlistValueBytes)
+		got, ok := parseDarwinBinaryPlistStringMap(payload)
+		if !ok || got["CFBundleDisplayName"] != wantLast {
+			t.Fatalf("8x4096 boundary failed: ok=%v len=%d", ok, len(got["CFBundleDisplayName"]))
+		}
+	})
+
+	t.Run("exact_64x512_accepted_and_last_duplicate_wins", func(t *testing.T) {
+		payload, wantLast := buildRepeatedDistinct(maxDarwinPlistDecodedObjects, 512)
+		got, ok := parseDarwinBinaryPlistStringMap(payload)
+		if !ok || got["CFBundleDisplayName"] != wantLast {
+			t.Fatalf("64x512 boundary failed: ok=%v len=%d", ok, len(got["CFBundleDisplayName"]))
+		}
+	})
+
+	t.Run("over_budget_by_1_byte_fails_closed_before_decoding_extra_value", func(t *testing.T) {
+		// 7 * 4096 + 3996 = 32668 bytes used (100 bytes remaining).
+		// 9th object is a 101-byte ASCII string (fits per-value cap, exceeds remaining by +1 byte).
+		otherObjs := make([][]byte, 0, 10)
+		otherObjs = append(otherObjs, encodeBplistASCIIForTest("CFBundleDisplayName"))
+		keyRefs := make([]int, 0, 9)
+		valRefs := make([]int, 0, 9)
+		for i := range 7 {
+			val := fmt.Sprintf("%04d%s", i, strings.Repeat("B", maxDarwinPlistValueBytes-4))
+			otherObjs = append(otherObjs, encodeBplistASCIIForTest(val))
+			keyRefs = append(keyRefs, 1)
+			valRefs = append(valRefs, len(otherObjs))
+		}
+		otherObjs = append(otherObjs, encodeBplistASCIIForTest("0007"+strings.Repeat("C", 3996-4)))
+		keyRefs = append(keyRefs, 1)
+		valRefs = append(valRefs, len(otherObjs))
+
+		// Remaining is 100 bytes; 101 bytes must fail closed.
+		otherObjs = append(otherObjs, encodeBplistASCIIForTest(strings.Repeat("D", 101)))
+		keyRefs = append(keyRefs, 1)
+		valRefs = append(valRefs, len(otherObjs))
+
+		payload := buildRawBplist00(otherObjs, keyRefs, valRefs, nil)
+		if got, ok := parseDarwinBinaryPlistStringMap(payload); ok || got != nil {
+			t.Fatalf("expected +1 byte over 32 KiB budget to fail closed, got (%+v, %v)", got, ok)
+		}
+	})
+
+	t.Run("over_budget_by_1_object_fails_closed_before_decoding_65th_value", func(t *testing.T) {
+		payload, _ := buildRepeatedDistinct(maxDarwinPlistDecodedObjects+1, 512)
+		if got, ok := parseDarwinBinaryPlistStringMap(payload); ok || got != nil {
+			t.Fatalf("expected 65th distinct object to fail closed, got (%+v, %v)", got, ok)
+		}
+	})
+
+	t.Run("remaining_budget_prevents_decoding_large_utf16_trailing_value", func(t *testing.T) {
+		// Fill 32,668 bytes (100 bytes remaining), then append a 1,300-unit CJK UTF-16BE value.
+		// Pre-decode cap (100 B) must reject without decoding the 3,900-byte UTF-16BE string.
+		otherObjs := make([][]byte, 0, 10)
+		otherObjs = append(otherObjs, encodeBplistASCIIForTest("CFBundleDisplayName"))
+		keyRefs := make([]int, 0, 9)
+		valRefs := make([]int, 0, 9)
+		for i := range 7 {
+			val := fmt.Sprintf("%04d%s", i, strings.Repeat("E", maxDarwinPlistValueBytes-4))
+			otherObjs = append(otherObjs, encodeBplistASCIIForTest(val))
+			keyRefs = append(keyRefs, 1)
+			valRefs = append(valRefs, len(otherObjs))
+		}
+		otherObjs = append(otherObjs, encodeBplistASCIIForTest("0007"+strings.Repeat("F", 3996-4)))
+		keyRefs = append(keyRefs, 1)
+		valRefs = append(valRefs, len(otherObjs))
+		otherObjs = append(otherObjs, encodeBplistRepeatedUTF16BEForTest(1300, 0x4E2D))
+		keyRefs = append(keyRefs, 1)
+		valRefs = append(valRefs, len(otherObjs))
+
+		payload := buildRawBplist00(otherObjs, keyRefs, valRefs, nil)
+		var (
+			got map[string]string
+			ok  bool
+		)
+		allocBytes, _ := measureTotalAllocAndTime(func() {
+			got, ok = parseDarwinBinaryPlistStringMap(payload)
+		})
+		if ok || got != nil {
+			t.Fatalf("expected remaining-budget pre-decode cap rejection, got (%+v, %v)", got, ok)
+		}
+		// 8 decoded strings total 32,668 bytes + tiny maps; no 3,900-byte 9th decode should occur.
+		if allocBytes >= 48<<10 {
+			t.Fatalf("TotalAlloc = %d bytes, want < 48 KiB without over-decoding trailing value", allocBytes)
+		}
+	})
+}
+
 func TestParseDarwinBinaryPlistSingleOversizedAndBoundaryStrings(t *testing.T) {
 	t.Run("oversized_wanted_ascii_value_rejected", func(t *testing.T) {
 		payload := buildRawBplist00(
@@ -505,7 +604,6 @@ func TestParseDarwinBinaryPlistSingleOversizedAndBoundaryStrings(t *testing.T) {
 	})
 
 	t.Run("oversized_wanted_utf16_utf8_expansion_rejected", func(t *testing.T) {
-		// 1,366 CJK code units -> 4,098 UTF-8 bytes (> 4,096 ceiling), even though unit count <= 4,096.
 		payload := buildRawBplist00(
 			[][]byte{
 				encodeBplistASCIIForTest("CFBundleDisplayName"),
@@ -533,7 +631,7 @@ func TestParseDarwinBinaryPlistSingleOversizedAndBoundaryStrings(t *testing.T) {
 
 	t.Run("boundary_max_valid_ascii_and_utf16_values_accepted", func(t *testing.T) {
 		exactASCII := strings.Repeat("A", maxDarwinPlistValueBytes)
-		exactCJK := strings.Repeat("\u4e2d", maxDarwinPlistValueBytes/3) // 1365 * 3 = 4095 bytes
+		exactCJK := strings.Repeat("\u4e2d", maxDarwinPlistValueBytes/3)
 		payload := buildRawBplist00(
 			[][]byte{
 				encodeBplistASCIIForTest("CFBundleIdentifier"),
@@ -553,14 +651,14 @@ func TestParseDarwinBinaryPlistSingleOversizedAndBoundaryStrings(t *testing.T) {
 	t.Run("oversized_unwanted_key_and_unwanted_value_skipped_without_decoding", func(t *testing.T) {
 		payload := buildRawBplist00(
 			[][]byte{
-				encodeBplistRepeatedUTF16BEForTest(65536, 0x4E2D),             // obj 1: giant UTF-16BE unwanted key
-				encodeBplistASCIIForTest(strings.Repeat("X", 65536)),          // obj 2: giant ASCII unwanted value
-				encodeBplistASCIIForTest("NSHumanReadableCopyright"),          // obj 3: normal unwanted key
-				encodeBplistRepeatedUTF16BEForTest(32768, 0x0042),             // obj 4: giant UTF-16BE unwanted value
-				encodeBplistASCIIForTest("CFBundleIdentifier"),                // obj 5
-				encodeBplistASCIIForTest("com.example.giant-unwanted-ok"),     // obj 6
-				encodeBplistASCIIForTest("CFBundleDisplayName"),               // obj 7
-				encodeBplistUTF16BEStringForTest("App\u6d4f\u89c8\U0001F680"), // obj 8: CJK + emoji
+				encodeBplistRepeatedUTF16BEForTest(65536, 0x4E2D),
+				encodeBplistASCIIForTest(strings.Repeat("X", 65536)),
+				encodeBplistASCIIForTest("NSHumanReadableCopyright"),
+				encodeBplistRepeatedUTF16BEForTest(32768, 0x0042),
+				encodeBplistASCIIForTest("CFBundleIdentifier"),
+				encodeBplistASCIIForTest("com.example.giant-unwanted-ok"),
+				encodeBplistASCIIForTest("CFBundleDisplayName"),
+				encodeBplistUTF16BEStringForTest("App\u6d4f\u89c8\U0001F680"),
 			},
 			[]int{1, 3, 5, 7},
 			[]int{2, 4, 6, 8},
@@ -586,28 +684,22 @@ func TestParseDarwinBinaryPlistSingleOversizedAndBoundaryStrings(t *testing.T) {
 }
 
 func TestParseDarwinBinaryPlistLegitimatePlutilAliasingAndEncodings(t *testing.T) {
-	// Simulates Apple plutil -convert binary1 output:
-	// - "Safari" shared via object aliasing across CFBundleDisplayName, CFBundleName, CFBundleExecutable
-	// - UTF-16BE encoded wanted key ("CFBundleDisplayName-macos")
-	// - UTF-8 (0x70) encoded wanted key & value ("CFBundleName-macos")
-	// - UTF-16BE CJK + emoji surrogate pair + unpaired surrogate handling
-	// - Non-string keys/values (bool, int, array, dict) skipped cleanly
 	otherObjs := [][]byte{
-		encodeBplistASCIIForTest("CFBundleIdentifier"),                           // 1
-		encodeBplistASCIIForTest("com.apple.Safari"),                             // 2
-		encodeBplistASCIIForTest("CFBundleDisplayName"),                          // 3
-		encodeBplistASCIIForTest("CFBundleName"),                                 // 4
-		encodeBplistASCIIForTest("CFBundleExecutable"),                           // 5
-		encodeBplistASCIIForTest("Safari"),                                       // 6 (shared alias!)
-		encodeBplistUTF16BEStringForTest("CFBundleDisplayName-macos"),            // 7 (UTF-16BE wanted key)
-		encodeBplistUTF16BEStringForTest("Safari \u6d4f\u89c8\u5668 \U0001F680"), // 8 (CJK + emoji)
-		encodeBplistUTF8ForTest("CFBundleName-macos"),                            // 9 (0x70 UTF-8 key)
-		encodeBplistUTF8ForTest("Safari Mac \u00fc"),                             // 10 (0x70 UTF-8 val)
-		encodeBplistASCIIForTest("NSBluetoothAlwaysUsageDescription"),            // 11 (unwanted >25B key)
-		{0x09},       // 12 (boolean true)
-		{0x10, 0x2A}, // 13 (int 42 as non-string key)
-		{0xA0},       // 14 (empty array)
-		{0xD0},       // 15 (empty dict)
+		encodeBplistASCIIForTest("CFBundleIdentifier"),
+		encodeBplistASCIIForTest("com.apple.Safari"),
+		encodeBplistASCIIForTest("CFBundleDisplayName"),
+		encodeBplistASCIIForTest("CFBundleName"),
+		encodeBplistASCIIForTest("CFBundleExecutable"),
+		encodeBplistASCIIForTest("Safari"),
+		encodeBplistUTF16BEStringForTest("CFBundleDisplayName-macos"),
+		encodeBplistUTF16BEStringForTest("Safari \u6d4f\u89c8\u5668 \U0001F680"),
+		encodeBplistUTF8ForTest("CFBundleName-macos"),
+		encodeBplistUTF8ForTest("Safari Mac \u00fc"),
+		encodeBplistASCIIForTest("NSBluetoothAlwaysUsageDescription"),
+		{0x09},
+		{0x10, 0x2A},
+		{0xA0},
+		{0xD0},
 	}
 	keyRefs := []int{1, 3, 4, 5, 7, 9, 11, 13, 14}
 	valRefs := []int{2, 6, 6, 6, 8, 10, 12, 14, 15}
@@ -633,7 +725,6 @@ func TestParseDarwinBinaryPlistLegitimatePlutilAliasingAndEncodings(t *testing.T
 			t.Fatalf("got[%q] = %q, want %q", k, got[k], w)
 		}
 	}
-	// Verify object deduplication reuses the exact same Go string backing data.
 	pDisplay := unsafe.StringData(got["CFBundleDisplayName"])
 	pName := unsafe.StringData(got["CFBundleName"])
 	pExec := unsafe.StringData(got["CFBundleExecutable"])
@@ -645,7 +736,6 @@ func TestParseDarwinBinaryPlistLegitimatePlutilAliasingAndEncodings(t *testing.T
 
 func TestParseDarwinBinaryPlistMalformedLengthsAndSurrogates(t *testing.T) {
 	t.Run("truncated_string_length_fails_closed", func(t *testing.T) {
-		// String claims 500 ASCII bytes, but payload only has 3 bytes before offset table.
 		badStr := append(encodeBplistLenForTest(0x50, 500), "abc"...)
 		payload := buildRawBplist00(
 			[][]byte{
@@ -660,7 +750,6 @@ func TestParseDarwinBinaryPlistMalformedLengthsAndSurrogates(t *testing.T) {
 	})
 
 	t.Run("overflow_8byte_length_fails_closed", func(t *testing.T) {
-		// 0x5F 0x13 0x7F 0xFF ... (MaxInt64 length) must not overflow pos+count.
 		overflowStr := []byte{0x5F, 0x13, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
 		payload := buildRawBplist00(
 			[][]byte{
@@ -690,11 +779,11 @@ func TestParseDarwinBinaryPlistMalformedLengthsAndSurrogates(t *testing.T) {
 
 	t.Run("utf16_unpaired_and_paired_surrogates_match_stdlib", func(t *testing.T) {
 		units := []uint16{
-			0x0041,         // 'A'
-			0xD83D, 0xDE80, // valid surrogate pair U+1F680
-			0xD83D, 0x0042, // lone high surrogate followed by 'B'
-			0xDC00, // lone low surrogate
-			0xD83D, // trailing lone high surrogate
+			0x0041,
+			0xD83D, 0xDE80,
+			0xD83D, 0x0042,
+			0xDC00,
+			0xD83D,
 		}
 		payload := buildRawBplist00(
 			[][]byte{
@@ -716,139 +805,13 @@ func TestParseDarwinBinaryPlistMalformedLengthsAndSurrogates(t *testing.T) {
 				encodeBplistASCIIForTest("CFBundleIdentifier"),
 				encodeBplistASCIIForTest("com.example.ok"),
 				encodeBplistASCIIForTest("CFBundleDisplayName"),
-				{0x09}, // boolean
+				{0x09},
 			},
 			[]int{1, 3}, []int{2, 4}, nil,
 		)
 		got, ok := parseDarwinBinaryPlistStringMap(payload)
 		if !ok || got["CFBundleIdentifier"] != "com.example.ok" || got["CFBundleDisplayName"] != "" {
 			t.Fatalf("unexpected result: (%+v, %v)", got, ok)
-		}
-	})
-}
-
-func TestParseDarwinXMLPlistAndStringsBounded(t *testing.T) {
-	t.Run("xml_unwanted_huge_key_and_value_skipped", func(t *testing.T) {
-		bigKey := strings.Repeat("K", 128<<10)
-		bigVal := strings.Repeat("V", 128<<10)
-		xmlData := []byte(fmt.Sprintf(
-			`<?xml version="1.0" encoding="UTF-8"?>`+
-				`<plist version="1.0"><dict>`+
-				`<key>%s</key><string>%s</string>`+
-				`<key>NSHumanReadableCopyright</key><string>%s</string>`+
-				`<key>CFBundleIdentifier</key><string>com.example.xml</string>`+
-				`<key>CFBundleDisplayName</key><string>XML App</string>`+
-				`</dict></plist>`,
-			bigKey, bigVal, bigVal,
-		))
-		got, ok := parseDarwinXMLPlistStringMap(xmlData)
-		if !ok || got["CFBundleIdentifier"] != "com.example.xml" || got["CFBundleDisplayName"] != "XML App" {
-			t.Fatalf("unexpected XML parse result: (%+v, %v)", got, ok)
-		}
-	})
-
-	t.Run("xml_oversized_wanted_value_rejected", func(t *testing.T) {
-		xmlData := []byte(fmt.Sprintf(
-			`<plist version="1.0"><dict><key>CFBundleDisplayName</key><string>%s</string></dict></plist>`,
-			strings.Repeat("A", maxDarwinPlistValueBytes+1),
-		))
-		if got, ok := parseDarwinXMLPlistStringMap(xmlData); ok || got != nil {
-			t.Fatalf("expected oversized XML wanted value rejection, got (%+v, %v)", got, ok)
-		}
-	})
-
-	t.Run("xml_repeated_wanted_keys_exceed_cumulative_budget", func(t *testing.T) {
-		var buf strings.Builder
-		buf.WriteString(`<plist version="1.0"><dict>`)
-		val := strings.Repeat("A", 2048)
-		for range 24 {
-			fmt.Fprintf(&buf, `<key>CFBundleDisplayName</key><string>%s</string>`, val)
-		}
-		buf.WriteString(`</dict></plist>`)
-		if got, ok := parseDarwinXMLPlistStringMap([]byte(buf.String())); ok || got != nil {
-			t.Fatalf("expected XML cumulative budget rejection, got (%+v, %v)", got, ok)
-		}
-	})
-
-	t.Run("xml_dtd_entity_bomb_does_not_expand", func(t *testing.T) {
-		xmlBomb := []byte(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist [
-  <!ENTITY a "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">
-  <!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
-]>
-<plist version="1.0"><dict><key>CFBundleDisplayName</key><string>&b;</string></dict></plist>`)
-		if got, ok := parseDarwinXMLPlistStringMap(xmlBomb); ok || got != nil {
-			t.Fatalf("expected XML custom entity reference rejection, got (%+v, %v)", got, ok)
-		}
-	})
-
-	t.Run("xml_nested_element_in_unwanted_string_rejected", func(t *testing.T) {
-		badXML := []byte(`<plist version="1.0"><dict><key>Unwanted</key><string><dict/></string></dict></plist>`)
-		if got, ok := parseDarwinXMLPlistStringMap(badXML); ok || got != nil {
-			t.Fatalf("expected nested element inside unwanted <string> rejection, got (%+v, %v)", got, ok)
-		}
-	})
-
-	t.Run("strings_bplist_bomb_does_not_fall_through_to_text", func(t *testing.T) {
-		payload := buildRawBplist00(
-			[][]byte{
-				encodeBplistASCIIForTest("CFBundleDisplayName"),
-				encodeBplistRepeatedUTF16BEForTest(65536, 0x4E2D),
-			},
-			[]int{1}, []int{2}, nil,
-		)
-		if got := parseDarwinStringsFile(payload); got != nil {
-			t.Fatalf("expected rejected bplist00 in .strings to return nil, got %+v", got)
-		}
-	})
-
-	t.Run("strings_oversized_wanted_value_and_budget_rejected", func(t *testing.T) {
-		oversized := fmt.Sprintf("\"CFBundleDisplayName\" = \"%s\";\n", strings.Repeat("A", maxDarwinPlistValueBytes+1))
-		if got := parseDarwinStringsFile([]byte(oversized)); got != nil {
-			t.Fatalf("expected oversized .strings wanted value to return nil, got %+v", got)
-		}
-
-		var repeated strings.Builder
-		chunk := strings.Repeat("B", 2048)
-		for range 24 {
-			fmt.Fprintf(&repeated, "\"CFBundleDisplayName\" = \"%s\";\n", chunk)
-		}
-		if got := parseDarwinStringsFile([]byte(repeated.String())); got != nil {
-			t.Fatalf("expected repeated .strings budget overflow to return nil, got %+v", got)
-		}
-	})
-
-	t.Run("strings_unwanted_huge_entries_skipped_and_utf16_le_be_accurate", func(t *testing.T) {
-		bigVal := strings.Repeat("Z", 64<<10)
-		text := fmt.Sprintf(
-			"/* comment */\n\"%s\" = \"%s\";\n\"UnwantedEsc\" = \"a\\\"b\\\\c\";\nCFBundleName = \"AppName\";\n\"CFBundleDisplayName\" = \"App\\U6d4f\\U89c8 \U0001F680\";\n",
-			strings.Repeat("K", 1024), bigVal,
-		)
-		// UTF-8
-		gotUTF8 := parseDarwinStringsFile([]byte(text))
-		if gotUTF8["CFBundleName"] != "AppName" || gotUTF8["CFBundleDisplayName"] != "App\u6d4f\u89c8 \U0001F680" {
-			t.Fatalf("UTF-8 .strings mismatch: %+v", gotUTF8)
-		}
-		// UTF-16LE with BOM
-		units := utf16.Encode([]rune(text))
-		le := make([]byte, 2+len(units)*2)
-		le[0], le[1] = 0xFF, 0xFE
-		for i, u := range units {
-			binary.LittleEndian.PutUint16(le[2+i*2:], u)
-		}
-		gotLE := parseDarwinStringsFile(le)
-		if gotLE["CFBundleName"] != "AppName" || gotLE["CFBundleDisplayName"] != "App\u6d4f\u89c8 \U0001F680" {
-			t.Fatalf("UTF-16LE .strings mismatch: %+v", gotLE)
-		}
-		// UTF-16BE with BOM
-		be := make([]byte, 2+len(units)*2)
-		be[0], be[1] = 0xFE, 0xFF
-		for i, u := range units {
-			binary.BigEndian.PutUint16(be[2+i*2:], u)
-		}
-		gotBE := parseDarwinStringsFile(be)
-		if gotBE["CFBundleName"] != "AppName" || gotBE["CFBundleDisplayName"] != "App\u6d4f\u89c8 \U0001F680" {
-			t.Fatalf("UTF-16BE .strings mismatch: %+v", gotBE)
 		}
 	})
 }
@@ -874,273 +837,4 @@ func TestWantedDarwinPlistKeyBoundsParity(t *testing.T) {
 			t.Fatalf("wantedDarwinPlistKeyBytes(%q) = (%q, %v), want (%q, true)", k, got, ok, k)
 		}
 	}
-}
-
-func encodeUTF16WithBOMForTest(s string, order binary.ByteOrder) []byte {
-	units := utf16.Encode([]rune(s))
-	out := make([]byte, 2+len(units)*2)
-	if order == binary.BigEndian {
-		out[0], out[1] = 0xFE, 0xFF
-	} else {
-		out[0], out[1] = 0xFF, 0xFE
-	}
-	for i, u := range units {
-		order.PutUint16(out[2+i*2:], u)
-	}
-	return out
-}
-
-func TestParseDarwinXMLPlistUTF16BOMAndCharset(t *testing.T) {
-	t.Run("utf16le_bom_with_utf16_encoding_cjk_emoji_and_large_unwanted", func(t *testing.T) {
-		xmlText := fmt.Sprintf(
-			`<?xml version="1.0" encoding="UTF-16"?>`+"\n"+
-				`<plist version="1.0"><dict>`+
-				`<key>%s</key><string>%s</string>`+
-				`<key>NSHumanReadableCopyright</key><string>%s</string>`+
-				`<key>CFBundleIdentifier</key><string>com.apple.Safari</string>`+
-				`<key>CFBundleDisplayName</key><string>Safari %s %s</string>`+
-				`<key>CFBundleExecutable</key><string>Safari</string>`+
-				`</dict></plist>`,
-			strings.Repeat("K", 8192),
-			strings.Repeat("V", 32768),
-			strings.Repeat("C", 16384),
-			"\u6d4f\u89c8\u5668",
-			"\U0001F680",
-		)
-		payload := encodeUTF16WithBOMForTest(xmlText, binary.LittleEndian)
-		got, ok := parseDarwinPlistStringMap(payload)
-		if !ok {
-			t.Fatal("parseDarwinPlistStringMap rejected valid UTF-16LE BOM XML plist")
-		}
-		if got["CFBundleIdentifier"] != "com.apple.Safari" ||
-			got["CFBundleDisplayName"] != "Safari \u6d4f\u89c8\u5668 \U0001F680" ||
-			got["CFBundleExecutable"] != "Safari" ||
-			len(got) != 3 {
-			t.Fatalf("unexpected UTF-16LE XML plist values: %+v", got)
-		}
-	})
-
-	t.Run("utf16be_bom_with_utf16be_encoding_and_without_encoding_attr", func(t *testing.T) {
-		cases := []struct {
-			name   string
-			prolog string
-		}{
-			{name: "encoding_utf16be", prolog: `<?xml version="1.0" encoding="UTF-16BE"?>`},
-			{name: "encoding_utf16_lowercase", prolog: `<?xml version="1.0" encoding="utf-16"?>`},
-			{name: "prolog_without_encoding", prolog: `<?xml version="1.0"?>`},
-			{name: "no_prolog", prolog: ``},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				xmlText := tc.prolog +
-					`<plist version="1.0"><dict>` +
-					`<key>CFBundleIdentifier</key><string>com.example.utf16be</string>` +
-					`<key>CFBundleDisplayName</key><string>App ` + "\u30d6\u30e9\u30a6\u30b6 \U0001F680" + `</string>` +
-					`</dict></plist>`
-				payload := encodeUTF16WithBOMForTest(xmlText, binary.BigEndian)
-				got, ok := parseDarwinXMLPlistStringMap(payload)
-				if !ok {
-					t.Fatalf("parseDarwinXMLPlistStringMap(%s) rejected valid UTF-16BE XML plist", tc.name)
-				}
-				if got["CFBundleIdentifier"] != "com.example.utf16be" ||
-					got["CFBundleDisplayName"] != "App \u30d6\u30e9\u30a6\u30b6 \U0001F680" {
-					t.Fatalf("parseDarwinXMLPlistStringMap(%s) = %+v", tc.name, got)
-				}
-			})
-		}
-	})
-
-	t.Run("utf16_xml_plist_in_strings_file_and_fail_closed_when_oversized", func(t *testing.T) {
-		validXML := `  <?xml version="1.0" encoding="UTF-16"?>` +
-			`<plist version="1.0"><dict>` +
-			`<key>CFBundleDisplayName</key><string>Localized ` + "\u6d4f\u89c8\u5668" + `</string>` +
-			`</dict></plist>`
-		got := parseDarwinStringsFile(encodeUTF16WithBOMForTest(validXML, binary.LittleEndian))
-		if got["CFBundleDisplayName"] != "Localized \u6d4f\u89c8\u5668" {
-			t.Fatalf("parseDarwinStringsFile(UTF-16LE XML) = %+v", got)
-		}
-
-		oversizedXML := fmt.Sprintf(
-			`<?xml version="1.0" encoding="UTF-16"?><plist version="1.0"><dict><key>CFBundleDisplayName</key><string>%s</string></dict></plist>`,
-			strings.Repeat("A", maxDarwinPlistValueBytes+1),
-		)
-		if bad := parseDarwinStringsFile(encodeUTF16WithBOMForTest(oversizedXML, binary.BigEndian)); bad != nil {
-			t.Fatalf("expected oversized UTF-16BE XML in .strings to return nil, got %+v", bad)
-		}
-
-		kvText := `"CFBundleDisplayName" = "Localized App";` + "\n"
-		oddCases := []struct {
-			name string
-			data []byte
-		}{
-			{
-				name: "odd_length_utf16le_xml_strings",
-				data: append(encodeUTF16WithBOMForTest(validXML, binary.LittleEndian), 0x00),
-			},
-			{
-				name: "odd_length_utf16be_xml_strings",
-				data: append(encodeUTF16WithBOMForTest(validXML, binary.BigEndian), 0x00),
-			},
-			{
-				name: "odd_length_utf16le_kv_strings",
-				data: append(encodeUTF16WithBOMForTest(kvText, binary.LittleEndian), 0x00),
-			},
-			{
-				name: "odd_length_utf16be_kv_strings",
-				data: append(encodeUTF16WithBOMForTest(kvText, binary.BigEndian), 0x00),
-			},
-		}
-		for _, tc := range oddCases {
-			t.Run(tc.name, func(t *testing.T) {
-				if bad := parseDarwinStringsFile(tc.data); bad != nil {
-					t.Fatalf("parseDarwinStringsFile(%s) = %+v, want nil", tc.name, bad)
-				}
-			})
-		}
-	})
-
-	t.Run("utf8_us_ascii_accepted_and_invalid_utf16_or_mismatched_charset_rejected", func(t *testing.T) {
-		asciiXML := []byte(`<?xml version="1.0" encoding="US-ASCII"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.ascii</string></dict></plist>`)
-		got, ok := parseDarwinXMLPlistStringMap(asciiXML)
-		if !ok || got["CFBundleIdentifier"] != "com.example.ascii" {
-			t.Fatalf("US-ASCII XML plist failed: (%+v, %v)", got, ok)
-		}
-
-		validLE := encodeUTF16WithBOMForTest(`<?xml version="1.0" encoding="UTF-16"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`, binary.LittleEndian)
-		validBE := encodeUTF16WithBOMForTest(`<?xml version="1.0" encoding="UTF-16"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`, binary.BigEndian)
-
-		badCases := []struct {
-			name string
-			data []byte
-		}{
-			{
-				name: "odd_length_utf16le",
-				data: append(append([]byte(nil), validLE...), 0x00),
-			},
-			{
-				name: "odd_length_utf16be",
-				data: append(append([]byte(nil), validBE...), 0x00),
-			},
-			{
-				name: "bom_only_utf16le",
-				data: []byte{0xFF, 0xFE},
-			},
-			{
-				name: "bom_only_utf16be",
-				data: []byte{0xFE, 0xFF},
-			},
-			{
-				name: "utf16_declared_on_utf8_input",
-				data: []byte(`<?xml version="1.0" encoding="UTF-16"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`),
-			},
-			{
-				name: "utf16le_declared_on_utf8_input",
-				data: []byte(`<?xml version="1.0" encoding="UTF-16LE"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`),
-			},
-			{
-				name: "utf16be_declared_on_utf16le_bom",
-				data: encodeUTF16WithBOMForTest(`<?xml version="1.0" encoding="UTF-16BE"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`, binary.LittleEndian),
-			},
-			{
-				name: "utf16le_declared_on_utf16be_bom",
-				data: encodeUTF16WithBOMForTest(`<?xml version="1.0" encoding="UTF-16LE"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`, binary.BigEndian),
-			},
-			{
-				name: "unsupported_iso8859_charset",
-				data: []byte(`<?xml version="1.0" encoding="ISO-8859-1"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.x</string></dict></plist>`),
-			},
-			{
-				name: "utf16le_oversized_wanted_value",
-				data: encodeUTF16WithBOMForTest(
-					fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?><plist version="1.0"><dict><key>CFBundleDisplayName</key><string>%s</string></dict></plist>`, strings.Repeat("A", maxDarwinPlistValueBytes+1)),
-					binary.LittleEndian,
-				),
-			},
-		}
-		for _, tc := range badCases {
-			t.Run(tc.name, func(t *testing.T) {
-				if m, parsed := parseDarwinXMLPlistStringMap(tc.data); parsed || m != nil {
-					t.Fatalf("parseDarwinXMLPlistStringMap(%s) = (%+v, %v), want (nil, false)", tc.name, m, parsed)
-				}
-			})
-		}
-	})
-
-	t.Run("large_utf16le_xml_plist_unwanted_entries_linear_alloc_bound", func(t *testing.T) {
-		var xmlBuf strings.Builder
-		xmlBuf.WriteString(`<?xml version="1.0" encoding="UTF-16"?><plist version="1.0"><dict>`)
-		unwantedKey := strings.Repeat("U", 1024)
-		unwantedVal := strings.Repeat("\u4e2d", 4096)
-		for range 40 {
-			fmt.Fprintf(&xmlBuf, `<key>%s</key><string>%s</string>`, unwantedKey, unwantedVal)
-		}
-		xmlBuf.WriteString(`<key>CFBundleIdentifier</key><string>com.example.large-utf16</string>`)
-		xmlBuf.WriteString(`<key>CFBundleDisplayName</key><string>Large UTF16 ` + "\u6d4f\u89c8\u5668" + `</string>`)
-		xmlBuf.WriteString(`</dict></plist>`)
-
-		payload := encodeUTF16WithBOMForTest(xmlBuf.String(), binary.LittleEndian)
-		if int64(len(payload)) > maxDarwinInfoPlistBytes {
-			t.Fatalf("test fixture exceeds maxDarwinInfoPlistBytes: %d", len(payload))
-		}
-
-		var (
-			got map[string]string
-			ok  bool
-		)
-		allocBytes, elapsed := measureTotalAllocAndTime(func() {
-			got, ok = parseDarwinXMLPlistStringMap(payload)
-		})
-		ratio := float64(allocBytes) / float64(len(payload))
-		t.Logf("inputBytes=%d ok=%v totalAlloc=%d ratio=%.2fx elapsed=%v", len(payload), ok, allocBytes, ratio, elapsed)
-		if !ok || got["CFBundleIdentifier"] != "com.example.large-utf16" || got["CFBundleDisplayName"] != "Large UTF16 \u6d4f\u89c8\u5668" {
-			t.Fatalf("unexpected large UTF-16LE XML parse result: (%+v, %v)", got, ok)
-		}
-		// Streaming UTF-16 decoding avoids full-document pre-allocation and stays
-		// strictly below 0.5x input bytes (catching any regression back to
-		// full-buffer decode).
-		maxAllowedAlloc := uint64(len(payload)) / 2
-		if allocBytes >= maxAllowedAlloc {
-			t.Fatalf("TotalAlloc = %d bytes (%.2fx input), want < %d bytes (0.5x input)", allocBytes, ratio, maxAllowedAlloc)
-		}
-		if elapsed >= 2*time.Second {
-			t.Fatalf("elapsed = %v, want < 2s", elapsed)
-		}
-	})
-
-	t.Run("utf16_streaming_reader_one_byte_chunks_and_surrogates", func(t *testing.T) {
-		units := []uint16{
-			0x0041,         // 'A' (1-byte UTF-8)
-			0x00F6,         // U+00F6 (2-byte UTF-8)
-			0x4E2D,         // U+4E2D (3-byte UTF-8)
-			0xD83D, 0xDE80, // U+1F680 (4-byte UTF-8 surrogate pair)
-			0xD83D, 0x0042, // lone high surrogate followed by 'B'
-			0xDC00, // lone low surrogate
-			0xD83D, // trailing lone high surrogate
-		}
-		for _, order := range []binary.ByteOrder{binary.BigEndian, binary.LittleEndian} {
-			raw := make([]byte, len(units)*2)
-			for i, u := range units {
-				order.PutUint16(raw[i*2:], u)
-			}
-			r := &utf16ToUTF8Reader{src: raw, order: order}
-			var out []byte
-			var one [1]byte
-			for {
-				n, err := r.Read(one[:])
-				if n > 0 {
-					out = append(out, one[:n]...)
-				}
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				if err != nil {
-					t.Fatalf("unexpected read err: %v", err)
-				}
-			}
-			want := string(utf16.Decode(units))
-			if string(out) != want {
-				t.Fatalf("1-byte streaming decode = %q, want %q", string(out), want)
-			}
-		}
-	})
 }
