@@ -554,11 +554,8 @@ func (m *Manager) ClearAllOpenKitchenBrowserSessions(ctx context.Context) error 
 			errs = append(errs, rmErr)
 		}
 	}
-	if m.options.StateDirectory != "" {
-		jarRoot := filepath.Join(m.options.StateDirectory, "computer-tools", "browser-env-cookies")
-		if rmErr := os.RemoveAll(jarRoot); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			errs = append(errs, rmErr)
-		}
+	if rmErr := m.deleteAllBrowserEnvCookieJars(); rmErr != nil {
+		errs = append(errs, rmErr)
 	}
 	m.openKitchenSitesMu.Lock()
 	if m.options.StateDirectory != "" {
