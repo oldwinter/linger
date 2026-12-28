@@ -26,9 +26,11 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 		}
 	}
 	replaced := false
+	var warmupCancels []context.CancelFunc
 	l.mu.Lock()
 	defer func() {
 		l.mu.Unlock()
+		invokeCancelFuncs(warmupCancels)
 		if replaced {
 			l.notifyBeforeModelTeardown()
 		}
@@ -80,7 +82,8 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 	for id, old := range l.runtimeByModel {
 		if next := observed[id]; next.instanceID != old.instanceID {
 			replaced = true
-			l.cancelPrefixWarmupLocked(id)
+			_, cancels := l.cancelPrefixWarmupLocked(id)
+			warmupCancels = append(warmupCancels, cancels...)
 			// A replacement can reuse both the Pi selector and the endpoint.
 			delete(l.piInstances, id)
 			if next.instanceID != "" {
@@ -158,30 +161,6 @@ func (l *Library) runConcurrencyProbe(ctx context.Context, probe *activeProbe, m
 	l.mu.Unlock()
 	l.Refresh(l.ctx)
 	slog.Info("local_models.capacity_check_finished", "duration_ms", time.Since(started).Milliseconds())
-}
-
-func (l *Library) cancelProbe(modelID string) bool {
-	if modelID == "" {
-		return false
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.cancelProbeLocked(modelID)
-}
-
-func (l *Library) cancelProbeLocked(modelID string) bool {
-	if modelID == "" {
-		return false
-	}
-	delete(l.probeAttempts, modelID)
-	delete(l.runtimeByModel, modelID)
-	active, ok := l.probes[modelID]
-	if !ok {
-		return false
-	}
-	active.cancel()
-	delete(l.probes, modelID)
-	return true
 }
 
 func unifiedPoolTotalBytes(snapshot *wire.LocalModelsSnapshot, model *wire.LocalModel, hostTotalBytes uint64) (uint64, bool) {
