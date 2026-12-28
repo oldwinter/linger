@@ -26,6 +26,7 @@ func lifecycleKit(t *testing.T) (*Tool, map[string]string) {
 }
 
 func TestRestorePublishesHealthyLoadBeforeReturning(t *testing.T) {
+	t.Parallel()
 	fake := newFakeTool(t)
 	published := &recorder{}
 	lib := newLibrary(t, fake, published, time.Second)
@@ -43,6 +44,7 @@ func TestRestorePublishesHealthyLoadBeforeReturning(t *testing.T) {
 }
 
 func TestRestorePublishesTerminalStatusOnSkipOrFailure(t *testing.T) {
+	t.Parallel()
 	lib := New(Options{IdleUnloadTTL: -1})
 	defer lib.Close()
 	refreshes := 0
@@ -58,6 +60,7 @@ func TestRestorePublishesTerminalStatusOnSkipOrFailure(t *testing.T) {
 }
 
 func TestKitLifecycleManagedStandbyAndOfflineStop(t *testing.T) {
+	t.Parallel()
 	tool, env := lifecycleKit(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -103,6 +106,7 @@ func TestKitLifecycleManagedStandbyAndOfflineStop(t *testing.T) {
 }
 
 func TestKitLifecycleIndependentNeverStartsOrStopsLocalKit(t *testing.T) {
+	t.Parallel()
 	tool, env := lifecycleKit(t)
 	writeModelSourceJSON(t, tool.StateDirectory, map[string]any{"schema": modelSourceSchema, "mode": "local", "runtime": "pi", "runtime_model": remoteKitPrefix + "aa/model"})
 	if err := WriteResumeLocalModels(tool.StateDirectory, []string{"prior"}); err != nil {
@@ -134,6 +138,7 @@ func TestKitLifecycleIndependentNeverStartsOrStopsLocalKit(t *testing.T) {
 }
 
 func TestKitLifecycleFailureNeverRunsLegacyFallback(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	tool := &Tool{Python: kitfixture.Python(t), ModuleDirectory: home, StateDirectory: filepath.Join(home, "state"), BaseDirectory: home}
 	dir := filepath.Join(home, "localmodels")
@@ -161,6 +166,7 @@ func TestKitLifecycleFailureNeverRunsLegacyFallback(t *testing.T) {
 }
 
 func TestKitLifecycleReusesHealthyEngineWithoutDirectDaemonControl(t *testing.T) {
+	t.Parallel()
 	tool, env := lifecycleKit(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()

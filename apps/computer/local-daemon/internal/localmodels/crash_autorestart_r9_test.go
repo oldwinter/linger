@@ -97,6 +97,7 @@ func TestR9ChildExitsDuringAcceptedPoll(t *testing.T) {
 // P1-2 (retention gate): retention delayed behind l.mu across
 // Stop()+Start()+reload must not recapture the replacement generation.
 func TestR9ReplaceBeforeRetainedDrain(t *testing.T) {
+	t.Parallel()
 	backend := startFakeManagedOMLXBackendEnv(t, map[string]string{"LINGER_FAKE_OMLX_HOLD_LOAD": "2"})
 	clock := newTestClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	timers := newFakeCrashTimerFactory()

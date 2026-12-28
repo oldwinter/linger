@@ -71,7 +71,13 @@ export function createRunStatusTransport({
           if (disposed || current !== loads) return;
           const announced = runs;
           const items = Array.isArray(list?.items) ? list.items : [];
-          runs = new Map(items.map((run) => [run.id, run]));
+          runs = new Map<string, TeamHubRunStatus>();
+          for (const item of items) {
+            const normalized = normalizeSnapshotRunStatus(item);
+            if (normalized) {
+              runs.set(normalized.id, normalized);
+            }
+          }
           // An announcement that arrived during the read and is newer than
           // the snapshot survives it.
           for (const [id, run] of announced) {
@@ -168,6 +174,41 @@ export function createRunStatusTransport({
   };
 }
 
+function normalizeSnapshotRunStatus(value: unknown): TeamHubRunStatus | null {
+  if (!value || typeof value !== "object") return null;
+  const run = value as TeamHubRunStatus;
+  if (typeof run.id !== "string" || run.id.trim().length === 0) return null;
+  if (
+    run.agent == null ||
+    typeof run.agent !== "object" ||
+    typeof run.agent.id !== "string" ||
+    run.agent.id.trim().length === 0
+  ) {
+    return null;
+  }
+  const normalizedAgent =
+    typeof run.agent.display_name === "string"
+      ? run.agent
+      : { ...run.agent, display_name: "" };
+  if (run.goal_state === undefined) {
+    return normalizedAgent === run.agent
+      ? run
+      : { ...run, agent: normalizedAgent };
+  }
+  const goalState = parseGoalState(run.goal_state);
+  if (goalState === undefined) {
+    const { goal_state: _omitted, ...rest } = run;
+    return normalizedAgent === run.agent
+      ? rest
+      : { ...rest, agent: normalizedAgent };
+  }
+  return {
+    ...run,
+    agent: normalizedAgent,
+    goal_state: goalState,
+  };
+}
+
 function parseGoalState(
   value: unknown,
 ): TeamHubRunStatus["goal_state"] | undefined {
@@ -180,10 +221,15 @@ function parseGoalState(
   ) {
     return undefined;
   }
+  const hasObjective =
+    "objective" in candidate && candidate.objective !== undefined;
   return {
     status: candidate.status,
-    ...(typeof candidate.objective === "string"
-      ? { objective: candidate.objective }
+    ...(hasObjective
+      ? {
+          objective:
+            typeof candidate.objective === "string" ? candidate.objective : "",
+        }
       : {}),
     ...(typeof candidate.started_at === "string"
       ? { started_at: candidate.started_at }

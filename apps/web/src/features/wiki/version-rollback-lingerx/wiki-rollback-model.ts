@@ -36,8 +36,10 @@ export type WikiRollbackViewMode = "everyday" | "engineering";
 export function parseRollbackProvenance(
   sourceInvocationId: string | null | undefined,
 ): WikiRollbackProvenance | null {
-  if (!sourceInvocationId) return null;
-  const match = ROLLBACK_INVOCATION_PATTERN.exec(sourceInvocationId.trim());
+  if (typeof sourceInvocationId !== "string") return null;
+  const trimmed = sourceInvocationId.trim();
+  if (!trimmed) return null;
+  const match = ROLLBACK_INVOCATION_PATTERN.exec(trimmed);
   if (!match) return null;
   const restoredFromVersionNumber = Number.parseInt(match[1] ?? "", 10);
   if (
@@ -103,7 +105,24 @@ export function classifyWikiRollbackConflict(
   return null;
 }
 
+/** Returns a finite version number or the supplied fallback. */
+export function safeRollbackVersionNumber(
+  value: unknown,
+  fallback = 0,
+): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+/** Formats a version number safely for UI copy without rendering null/NaN. */
+export function formatRollbackVersionNumber(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? String(value)
+    : "\u2014";
+}
+
 /** Returns a short lowercase prefix of a content SHA-256 for Engineering view. */
-export function shortContentDigest(sha256: string): string {
-  return sha256.length > 12 ? sha256.slice(0, 12) : sha256;
+export function shortContentDigest(sha256: string | null | undefined): string {
+  if (typeof sha256 !== "string") return "";
+  const trimmed = sha256.trim();
+  return trimmed.length > 12 ? trimmed.slice(0, 12) : trimmed;
 }

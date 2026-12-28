@@ -3244,6 +3244,11 @@ export interface components {
       title: string;
       content?: components["schemas"]["AgentRuntimeActivityContentBlock"][];
       progress?: components["schemas"]["AgentRuntimeActivityProgress"];
+      /**
+       * @description Optional bounded tool execution category (shell or python) preserved across redacted delegated Task presentations without exposing raw command strings, arguments, or secrets.
+       * @enum {string}
+       */
+      tool_activity_kind?: "shell" | "python";
     };
     AgentRuntimeActivityUpdatedEvent: {
       /**

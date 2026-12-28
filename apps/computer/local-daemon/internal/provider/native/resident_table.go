@@ -1,6 +1,7 @@
 package native
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"strings"
@@ -179,10 +180,15 @@ type residency struct {
 	homeLeaseMu sync.Mutex
 	releaseHome func()
 
-	stopping  atomic.Bool
-	stopMu    sync.Mutex
-	confirmed bool
-	inFlight  *residentStopCall
+	stopping               atomic.Bool
+	urgentUnconfirmed      atomic.Bool
+	signaledWhileUnsettled atomic.Bool
+	unreapedExit           atomic.Bool
+	reapOnce               sync.Once
+	stopMu                 sync.Mutex
+	confirmed              bool
+	confirmedCh            chan struct{}
+	inFlight               *residentStopCall
 }
 
 type residentStopCall struct {
@@ -448,6 +454,13 @@ func (r *residency) bindEpoch(epoch uint64) {
 // stop runs tree at most once at a time. A confirmed stop is final; a stop
 // that overlaps a running one waits for it and reports its result.
 func (r *residency) stop(tree func() bool) bool {
+	return r.stopBounded(0, tree)
+}
+
+// stopBounded runs tree at most once at a time and caps waiting behind an
+// already-in-flight stop to maxWait when maxWait > 0 so urgent abort teardown
+// never blocks unboundedly behind a slow graceful stopTree call.
+func (r *residency) stopBounded(maxWait time.Duration, tree func() bool) bool {
 	r.stopMu.Lock()
 	if r.confirmed {
 		r.stopMu.Unlock()
@@ -455,6 +468,21 @@ func (r *residency) stop(tree func() bool) bool {
 	}
 	if call := r.inFlight; call != nil {
 		r.stopMu.Unlock()
+		if maxWait > 0 {
+			select {
+			case <-call.done:
+				return call.confirmed
+			default:
+			}
+			timer := time.NewTimer(maxWait)
+			defer timer.Stop()
+			select {
+			case <-call.done:
+				return call.confirmed
+			case <-timer.C:
+				return false
+			}
+		}
 		<-call.done
 		return call.confirmed
 	}
@@ -464,10 +492,46 @@ func (r *residency) stop(tree func() bool) bool {
 	r.stopMu.Unlock()
 
 	confirmed := tree()
+	r.finishStopCall(call, confirmed)
+	return confirmed
+}
 
+// finalizeConfirmed waits for any in-flight stop to finish and, whenever an
+// overlapping stop returns unconfirmed, retries serialized finalization with
+// tree so resource release and exit confirmation finish before returning true.
+func (r *residency) finalizeConfirmed(tree func() bool) bool {
+	for {
+		r.stopMu.Lock()
+		if r.confirmed {
+			r.stopMu.Unlock()
+			return true
+		}
+		if call := r.inFlight; call != nil {
+			r.stopMu.Unlock()
+			<-call.done
+			if call.confirmed {
+				return true
+			}
+			continue
+		}
+		call := &residentStopCall{done: make(chan struct{})}
+		r.inFlight = call
+		r.stopping.Store(true)
+		r.stopMu.Unlock()
+
+		confirmed := tree()
+		r.finishStopCall(call, confirmed)
+		return confirmed
+	}
+}
+
+func (r *residency) finishStopCall(call *residentStopCall, confirmed bool) {
 	r.stopMu.Lock()
 	call.confirmed = confirmed
 	r.confirmed = r.confirmed || confirmed
+	if r.confirmed {
+		r.closeConfirmedLocked()
+	}
 	r.inFlight = nil
 	r.stopMu.Unlock()
 	if confirmed {
@@ -475,7 +539,81 @@ func (r *residency) stop(tree func() bool) bool {
 		r.unregisterLineageOp()
 	}
 	close(call.done)
-	return confirmed
+}
+
+func waitStopCallWithContext(ctx context.Context, call *residentStopCall, maxWaitAfterCancel time.Duration) bool {
+	select {
+	case <-call.done:
+		return call.confirmed
+	case <-ctx.Done():
+		if maxWaitAfterCancel <= 0 {
+			<-call.done
+			return call.confirmed
+		}
+		select {
+		case <-call.done:
+			return call.confirmed
+		default:
+		}
+		timer := time.NewTimer(maxWaitAfterCancel)
+		defer timer.Stop()
+		select {
+		case <-call.done:
+			return call.confirmed
+		case <-timer.C:
+			return false
+		}
+	}
+}
+
+// stopWithContext runs tree at most once at a time like stop, while watching
+// ctx so a cancellation arriving mid-teardown bounds waiting to maxWaitAfterCancel.
+func (r *residency) stopWithContext(ctx context.Context, maxWaitAfterCancel time.Duration, tree func() bool) bool {
+	if ctx == nil {
+		return r.stop(tree)
+	}
+	r.stopMu.Lock()
+	if r.confirmed {
+		r.stopMu.Unlock()
+		return true
+	}
+	if call := r.inFlight; call != nil {
+		r.stopMu.Unlock()
+		return waitStopCallWithContext(ctx, call, maxWaitAfterCancel)
+	}
+	call := &residentStopCall{done: make(chan struct{})}
+	r.inFlight = call
+	r.stopping.Store(true)
+	r.stopMu.Unlock()
+
+	go func() {
+		r.finishStopCall(call, tree())
+	}()
+
+	return waitStopCallWithContext(ctx, call, maxWaitAfterCancel)
+}
+
+func (r *residency) confirmedChan() <-chan struct{} {
+	r.stopMu.Lock()
+	defer r.stopMu.Unlock()
+	if r.confirmedCh == nil {
+		r.confirmedCh = make(chan struct{})
+		if r.confirmed {
+			close(r.confirmedCh)
+		}
+	}
+	return r.confirmedCh
+}
+
+func (r *residency) closeConfirmedLocked() {
+	if r.confirmedCh == nil {
+		return
+	}
+	select {
+	case <-r.confirmedCh:
+	default:
+		close(r.confirmedCh)
+	}
 }
 
 func (r *residency) isStopping() bool { return r.stopping.Load() }
@@ -988,10 +1126,28 @@ func (t *residentTable[P]) capVictimsLocked(parked P) []P {
 	}
 }
 
+type urgentResidentStopper interface {
+	stopUrgentIfHeld() bool
+}
+
+type asyncResidentReaper interface {
+	startDetachedReaper()
+}
+
 // retire stops p while its entry stays in the table. A confirmed stop
 // removes the entry; an unconfirmed one holds p as retiring.
 func (t *residentTable[P]) retire(p P) bool {
-	if p.stop() {
+	var confirmed bool
+	if p.residency().urgentUnconfirmed.Load() {
+		if stopper, ok := any(p).(urgentResidentStopper); ok {
+			confirmed = stopper.stopUrgentIfHeld()
+		} else {
+			confirmed = p.stop()
+		}
+	} else {
+		confirmed = p.stop()
+	}
+	if confirmed {
 		t.forget(p)
 		return true
 	}
@@ -1021,9 +1177,22 @@ func (t *residentTable[P]) hold(p P) {
 	if key == "" {
 		return
 	}
+	if res.isConfirmedStopped() {
+		t.forget(p)
+		return
+	}
 	res.retainRuntimeHome()
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	if res.isConfirmedStopped() {
+		if entry := t.entries[key]; entry != nil && entry.proc == p {
+			entry.stopIdleTimerLocked()
+			delete(t.entries, key)
+		}
+		t.mu.Unlock()
+		res.releaseRuntimeHomeLease()
+		res.unregisterLineageOp()
+		return
+	}
 	switch entry := t.entries[key]; {
 	case entry == nil:
 		t.seq++
@@ -1031,6 +1200,10 @@ func (t *residentTable[P]) hold(p P) {
 	case entry.proc == p:
 		entry.stopIdleTimerLocked()
 		entry.retiring = true
+	}
+	t.mu.Unlock()
+	if reaper, ok := any(p).(asyncResidentReaper); ok {
+		reaper.startDetachedReaper()
 	}
 }
 

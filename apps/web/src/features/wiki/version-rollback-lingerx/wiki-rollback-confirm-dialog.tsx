@@ -4,7 +4,7 @@ import {
   RotateLeft01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -23,6 +23,8 @@ import {
 import { wikiRollbackMessages as m } from "./wiki-rollback.messages";
 import {
   classifyWikiRollbackConflict,
+  formatRollbackVersionNumber,
+  safeRollbackVersionNumber,
   shortContentDigest,
   type WikiRollbackSettledOutcome,
   type WikiRollbackViewMode,
@@ -62,6 +64,13 @@ export function WikiRollbackConfirmDialog({
     useState<WikiRollbackViewMode>(initialViewMode);
   const [refreshingConflict, setRefreshingConflict] = useState(false);
 
+  const contextKey = `${tenantId}:${documentId}:${currentVersion.id}:${targetVersion.id}`;
+  const isMountedRef = useRef(true);
+  const activeContextKeyRef = useRef(contextKey);
+  const confirmInFlightRef = useRef(false);
+  const refreshInFlightRef = useRef(false);
+  const confirmAttemptIdRef = useRef(0);
+
   const latestContentQuery = useQuery({
     enabled: Boolean(currentVersion.id),
     queryFn: async () =>
@@ -83,31 +92,107 @@ export function WikiRollbackConfirmDialog({
     tenantId,
     documentId,
   });
+  const { reset: resetRollback, resetAttemptKey } = rollback;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      confirmAttemptIdRef.current += 1;
+      confirmInFlightRef.current = false;
+      refreshInFlightRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeContextKeyRef.current !== contextKey) {
+      activeContextKeyRef.current = contextKey;
+      confirmAttemptIdRef.current += 1;
+      confirmInFlightRef.current = false;
+      resetRollback();
+      resetAttemptKey();
+    }
+  }, [contextKey, resetAttemptKey, resetRollback]);
 
   const conflict = classifyWikiRollbackConflict(rollback.error);
 
+  const loadingDiff =
+    latestContentQuery.isPending || targetContentQuery.isPending;
+  const hasDiffLoadError =
+    latestContentQuery.isError || targetContentQuery.isError;
+  const diffLoadError = latestContentQuery.error ?? targetContentQuery.error;
+
   async function handleConfirm() {
+    if (
+      confirmInFlightRef.current ||
+      rollback.isPending ||
+      loadingDiff ||
+      hasDiffLoadError ||
+      conflict !== null
+    ) {
+      return;
+    }
+    confirmInFlightRef.current = true;
+    const attemptId = confirmAttemptIdRef.current + 1;
+    confirmAttemptIdRef.current = attemptId;
+    const expectedContextKey = activeContextKeyRef.current;
+    const targetId = targetVersion.id;
+    const currentId = currentVersion.id;
+    const previousVersionNumber = safeRollbackVersionNumber(
+      currentVersion.version_number,
+    );
+    const targetVersionNumber = safeRollbackVersionNumber(
+      targetVersion.version_number,
+    );
+
     try {
       const result = await rollback.mutateAsync({
-        targetVersionId: targetVersion.id,
-        expectedCurrentVersionId: currentVersion.id,
+        targetVersionId: targetId,
+        expectedCurrentVersionId: currentId,
       });
+      if (
+        !isMountedRef.current ||
+        confirmAttemptIdRef.current !== attemptId ||
+        activeContextKeyRef.current !== expectedContextKey
+      ) {
+        return;
+      }
+      resetAttemptKey();
       onSettled({
         status: result.status,
-        previousVersionId: currentVersion.id,
-        previousVersionNumber: currentVersion.version_number,
-        restoredFromVersionId: result.restored_from_version_id,
-        restoredFromVersionNumber: result.restored_from_version_number,
-        newVersionId: result.version.id,
-        newVersionNumber: result.version.version_number,
-        wikiRevisionId: result.wiki_revision_id,
+        previousVersionId: currentId,
+        previousVersionNumber,
+        restoredFromVersionId:
+          typeof result.restored_from_version_id === "string" &&
+          result.restored_from_version_id.length > 0
+            ? result.restored_from_version_id
+            : targetId,
+        restoredFromVersionNumber: safeRollbackVersionNumber(
+          result.restored_from_version_number,
+          targetVersionNumber,
+        ),
+        newVersionId:
+          typeof result.version?.id === "string" ? result.version.id : "",
+        newVersionNumber: safeRollbackVersionNumber(
+          result.version?.version_number,
+        ),
+        wikiRevisionId:
+          typeof result.wiki_revision_id === "string"
+            ? result.wiki_revision_id
+            : "",
       });
     } catch {
       // Handled inline via rollback.error and conflict banner.
+    } finally {
+      if (confirmAttemptIdRef.current === attemptId) {
+        confirmInFlightRef.current = false;
+      }
     }
   }
 
   async function handleRefreshAndRecompare() {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
     setRefreshingConflict(true);
     try {
       await Promise.all([
@@ -121,18 +206,14 @@ export function WikiRollbackConfirmDialog({
         latestContentQuery.refetch(),
         targetContentQuery.refetch(),
       ]);
-      rollback.reset();
-      rollback.resetAttemptKey();
+      if (!isMountedRef.current) return;
+      resetRollback();
+      resetAttemptKey();
     } finally {
+      refreshInFlightRef.current = false;
       setRefreshingConflict(false);
     }
   }
-
-  const loadingDiff =
-    latestContentQuery.isPending || targetContentQuery.isPending;
-  const hasDiffLoadError =
-    latestContentQuery.isError || targetContentQuery.isError;
-  const diffLoadError = latestContentQuery.error ?? targetContentQuery.error;
 
   async function handleRetryDiffLoad() {
     const tasks: Array<Promise<unknown>> = [];
@@ -148,12 +229,25 @@ export function WikiRollbackConfirmDialog({
     await Promise.all(tasks);
   }
 
+  const targetVersionLabel = formatRollbackVersionNumber(
+    targetVersion.version_number,
+  );
+  const currentVersionLabel = formatRollbackVersionNumber(
+    currentVersion.version_number,
+  );
+  const targetDigest = shortContentDigest(targetVersion.sha256) || "\u2014";
+  const targetSourceInvocationId =
+    typeof targetVersion.source_invocation_id === "string" &&
+    targetVersion.source_invocation_id.trim().length > 0
+      ? targetVersion.source_invocation_id.trim()
+      : null;
+
   return (
     <ModalDialog
       description={
         viewMode === "engineering"
           ? t(m.confirmDescriptionEngineering, {
-              version: String(targetVersion.version_number),
+              version: targetVersionLabel,
               expectedVersionId: currentVersion.id,
             })
           : t(m.confirmDescriptionEveryday)
@@ -213,7 +307,7 @@ export function WikiRollbackConfirmDialog({
       onClose={onClose}
       size="xl"
       title={t(m.confirmTitle, {
-        version: String(targetVersion.version_number),
+        version: targetVersionLabel,
       })}
     >
       <div className="flex max-h-[65vh] flex-col gap-3 overflow-hidden px-5 pt-1 pb-2">
@@ -229,17 +323,15 @@ export function WikiRollbackConfirmDialog({
               <dt className="font-sans text-[10px] uppercase tracking-wide opacity-75">
                 {t(m.engineeringContentHash)}
               </dt>
-              <dd className="truncate text-app-ink">
-                {shortContentDigest(targetVersion.sha256)}
-              </dd>
+              <dd className="truncate text-app-ink">{targetDigest}</dd>
             </div>
-            {targetVersion.source_invocation_id ? (
+            {targetSourceInvocationId ? (
               <div className="min-w-0">
                 <dt className="font-sans text-[10px] uppercase tracking-wide opacity-75">
                   {t(m.engineeringSourceTag)}
                 </dt>
                 <dd className="truncate text-app-ink">
-                  {targetVersion.source_invocation_id}
+                  {targetSourceInvocationId}
                 </dd>
               </div>
             ) : null}
@@ -337,11 +429,11 @@ export function WikiRollbackConfirmDialog({
           <WikiMarkdownDiffView
             after={targetContentQuery.data ?? ""}
             baseLabel={t(m.diffBeforeLabel, {
-              version: String(currentVersion.version_number),
+              version: currentVersionLabel,
             })}
             before={latestContentQuery.data ?? ""}
             targetLabel={t(m.diffAfterLabel, {
-              version: String(targetVersion.version_number),
+              version: targetVersionLabel,
             })}
           />
         )}

@@ -196,10 +196,11 @@ function ZoneDialogWikiSection({
                 >
                   <span>{key}</span>
                   <button
-                    aria-label={t(m.zoneInspectorRemoveMemberAction)}
+                    aria-label={t(m.zoneInspectorRemoveWikiPageAria, { key })}
                     className="text-app-muted hover:text-app-ink"
-                    data-voice-risk="confirm"
+                    data-voice-risk="never"
                     onClick={() => onRemoveWikiPageKey(key)}
+                    title={t(m.zoneInspectorRemoveWikiPageAria, { key })}
                     type="button"
                   >
                     <Icon icon={Cancel01Icon} size={10} />

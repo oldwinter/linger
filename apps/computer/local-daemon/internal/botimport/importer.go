@@ -440,7 +440,7 @@ func listSafeSubdirectories(realHome, parent string) []string {
 		if strings.HasPrefix(name, ".") || IsSensitiveDirectoryName(name) {
 			continue
 		}
-		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+		if entry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 || !entry.IsDir() {
 			continue
 		}
 		full := filepath.Join(parent, name)

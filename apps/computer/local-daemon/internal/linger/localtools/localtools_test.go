@@ -139,6 +139,7 @@ func TestMain(m *testing.M) {
 	cleanupFakeLark := initSharedFakeLarkCLIScript()
 	code := m.Run()
 	cleanupFakeLark()
+	cleanupFakeCuaMCPBinaries()
 	os.Exit(code)
 }
 

@@ -824,15 +824,15 @@ describe("Room navigation working indicator", () => {
     const { rerender } = render(renderNavigation([group.id, direct.id]));
     for (const name of [group.name, "Codex"]) {
       expect(
-        within(screen.getByRole("link", { name })).getByRole("img", {
-          name: "Agent working",
+        within(screen.getByRole("link", { name })).getByRole("status", {
+          name: "Thinking\u2026",
         }),
       ).toBeVisible();
     }
     expect(
       within(screen.getByRole("link", { name: "room-idle" })).queryByRole(
-        "img",
-        { name: "Agent working" },
+        "status",
+        { name: "Thinking\u2026" },
       ),
     ).not.toBeInTheDocument();
     // Idle rows reserve no empty status slot or wrapper.
@@ -845,18 +845,20 @@ describe("Room navigation working indicator", () => {
     rerender(renderNavigation([direct.id]));
     expect(
       within(screen.getByRole("link", { name: group.name })).queryByRole(
-        "img",
-        { name: "Agent working" },
+        "status",
+        { name: "Thinking\u2026" },
       ),
     ).not.toBeInTheDocument();
     // An idle unread row keeps its unread pill without reserving a 16px status slot.
     expect(
       screen.getByRole("link", { name: group.name }).querySelector(".size-4"),
     ).toBeNull();
-    expect(screen.getByRole("img", { name: "Agent working" })).toBeVisible();
+    expect(
+      screen.getByRole("status", { name: "Thinking\u2026" }),
+    ).toBeVisible();
     rerender(renderNavigation([]));
     expect(
-      screen.queryByRole("img", { name: "Agent working" }),
+      screen.queryByRole("status", { name: "Thinking\u2026" }),
     ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("region", { name: "Working now" }),
@@ -1017,13 +1019,57 @@ describe("Room navigation working indicator", () => {
     ).not.toBeInTheDocument();
     rerender(renderNavigation([group.id], [group.id]));
     expect(
-      within(screen.getByRole("link", { name: group.name })).getByRole("img", {
-        name: "Agent working",
-      }),
+      within(screen.getByRole("link", { name: group.name })).getByRole(
+        "status",
+        {
+          name: "Thinking\u2026",
+        },
+      ),
     ).toBeVisible();
     expect(
       screen.queryByRole("img", { name: "Last run failed" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("renders dynamic shell and python activity loading rings for running sidebar rows", () => {
+    const thinkRoom = room("room-think", 0, 0);
+    const shellRoom = room("room-shell", 0, 0);
+    const pythonRoom = room("room-python", 0, 0);
+    render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          activeRoomId={thinkRoom.id}
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[thinkRoom, shellRoom, pythonRoom]}
+          runningRoomActivities={{
+            [shellRoom.id]: "shell",
+            [pythonRoom.id]: "python",
+          }}
+          runningRoomIds={[thinkRoom.id, shellRoom.id, pythonRoom.id]}
+          tenant={{
+            id: "tenant-a",
+            name: "Northstar",
+            created_at: "2026-07-24T09:00:00Z",
+          }}
+        />
+      </MemoryRouter>,
+    );
+    expect(
+      screen.getByTestId(`room-activity-ring-${thinkRoom.id}`),
+    ).toHaveAttribute("data-activity-ring-state", "thinking");
+    expect(
+      screen.getByTestId(`room-activity-ring-${shellRoom.id}`),
+    ).toHaveAttribute("data-activity-ring-state", "shell");
+    expect(
+      screen.getByTestId(`room-activity-ring-${shellRoom.id}`),
+    ).toHaveAttribute("aria-label", "Running command");
+    expect(
+      screen.getByTestId(`room-activity-ring-${pythonRoom.id}`),
+    ).toHaveAttribute("data-activity-ring-state", "python");
+    expect(
+      screen.getByTestId(`room-activity-ring-${pythonRoom.id}`),
+    ).toHaveAttribute("aria-label", "Running Python script");
   });
 });
 
@@ -1156,7 +1202,7 @@ describe("Another Me card", () => {
       /^#[0-9A-F]{6}$/,
     );
     expect(
-      within(card()).getByRole("img", { name: "Agent working" }),
+      within(card()).getByRole("status", { name: "Thinking\u2026" }),
     ).toBeVisible();
 
     rerender(renderCard({ active: true, failed: [anotherMe.id] }));
@@ -1236,12 +1282,14 @@ describe("Another Me card", () => {
           />
         </MemoryRouter>,
       );
-      expect(screen.getByRole("img", { name: "Agent working" })).toBeVisible();
+      expect(
+        screen.getByRole("status", { name: "Thinking\u2026" }),
+      ).toBeVisible();
       act(() => {
         vi.advanceTimersByTime(2 * 60_000);
       });
       expect(
-        screen.getByRole("img", { name: "Agent working for 2 minutes" }),
+        screen.getByRole("status", { name: "Agent working for 2 minutes" }),
       ).toBeVisible();
       expect(screen.getByText("2m")).toBeVisible();
     } finally {
@@ -4928,7 +4976,7 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
       .closest(".room-row-preview");
     expect(preview).toHaveTextContent("Latest reply from Design");
     expect(preview).toContainElement(
-      screen.getByRole("img", { name: "Agent working" }),
+      screen.getByRole("status", { name: "Thinking\u2026" }),
     );
   });
 
@@ -5020,7 +5068,7 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
       const link = screen.getByRole("link", { name: item.name });
       const unread = within(link).getByLabelText("3 unread messages");
       expect(unread.parentElement).toContainElement(
-        within(link).getByRole("img", { name: "Agent working" }),
+        within(link).getByRole("status", { name: "Thinking\u2026" }),
       );
       expect(unread.closest(".room-row-preview")).toBe(
         unread.parentElement?.parentElement,
@@ -5106,7 +5154,7 @@ describe("Sidebar Side Chat tree and relative activity timestamps", () => {
     expect(collapsedSignal).toHaveTextContent("4");
     expect(within(link).queryByLabelText("3 unread messages")).toBeNull();
     expect(
-      within(link).queryByRole("img", { name: "Agent working" }),
+      within(link).queryByRole("status", { name: "Thinking\u2026" }),
     ).toBeNull();
   });
 

@@ -37,6 +37,7 @@ type responseCacheEntry struct {
 	id               string
 	keyVersion       uint64
 	boundary         string
+	authenticated    bool
 	canonicalModelID string
 	messages         []map[string]any
 	hasImages        bool
@@ -53,10 +54,33 @@ type responseCacheSnapshot struct {
 	ID               string
 	KeyVersion       uint64
 	Boundary         string
+	Authenticated    bool
 	CanonicalModelID string
 	Messages         []map[string]any
 	HasImages        bool
 	Depth            int
+}
+
+type responseCacheEpoch struct {
+	global   uint64
+	boundary uint64
+}
+
+type responseCacheEpochs struct {
+	global uint64
+	local  uint64
+	lan    uint64
+}
+
+func (e responseCacheEpochs) forBoundary(boundary string) responseCacheEpoch {
+	switch strings.TrimSpace(boundary) {
+	case listenerBoundaryLocal:
+		return responseCacheEpoch{global: e.global, boundary: e.local}
+	case listenerBoundaryLAN:
+		return responseCacheEpoch{global: e.global, boundary: e.lan}
+	default:
+		return responseCacheEpoch{global: e.global}
+	}
 }
 
 // responsesStore is a pure in-memory, strictly bounded LRU + TTL cache for
@@ -64,12 +88,13 @@ type responseCacheSnapshot struct {
 //
 // Security and privacy invariants:
 //   - Never writes prompt, tool output, or reply content to disk, logs, or diagnostics.
-//   - Strictly isolates entries by (keyVersion, boundary, canonicalModelID).
-//   - Immediately purged on API key rotation, Service Stop/Close, or Airgap/LAN revocation.
+//   - Strictly isolates entries by (keyVersion, boundary, authenticated, canonicalModelID).
+//   - Immediately purged on API key rotation, auth-mode changes, Service Stop/Close, or Airgap/LAN revocation.
 //   - Enforces hard caps on entry count, per-entry bytes, total bytes, TTL, and chain depth.
 type responsesStore struct {
 	mu            sync.Mutex
 	gen           uint64
+	boundaryGen   map[string]uint64
 	maxEntries    int
 	maxEntryBytes int
 	maxTotalBytes int
@@ -101,6 +126,7 @@ func newResponsesStore(opts responsesStoreOptions) *responsesStore {
 		opts.maxMessages = defaultResponsesMaxMessages
 	}
 	return &responsesStore{
+		boundaryGen:   make(map[string]uint64),
 		maxEntries:    opts.maxEntries,
 		maxEntryBytes: opts.maxEntryBytes,
 		maxTotalBytes: opts.maxTotalBytes,
@@ -139,13 +165,14 @@ func cloneMessagesWithSize(messages []map[string]any) ([]map[string]any, int, er
 }
 
 // Lookup retrieves a cached conversation state ONLY when id exists, is unexpired,
-// and matches keyVersion, network boundary, and canonical model ID. Any mismatch
-// fails closed identically to a missing ID to prevent cross-boundary or
-// cross-model existence disclosure.
+// and matches keyVersion, network boundary, authentication state, and canonical
+// model ID. Any mismatch fails closed identically to a missing ID to prevent
+// cross-boundary, cross-auth, or cross-model existence disclosure.
 func (s *responsesStore) Lookup(
 	id string,
 	keyVersion uint64,
 	boundary string,
+	authenticated bool,
 	canonicalModelID string,
 	now time.Time,
 ) (responseCacheSnapshot, error) {
@@ -170,7 +197,10 @@ func (s *responsesStore) Lookup(
 	if !ok {
 		return responseCacheSnapshot{}, errInvalidPreviousResponseID
 	}
-	if entry.keyVersion != keyVersion || entry.boundary != normBoundary || entry.canonicalModelID != normModel {
+	if entry.keyVersion != keyVersion ||
+		entry.boundary != normBoundary ||
+		entry.authenticated != authenticated ||
+		entry.canonicalModelID != normModel {
 		return responseCacheSnapshot{}, errInvalidPreviousResponseID
 	}
 	if entry.depth >= s.maxChainDepth {
@@ -186,6 +216,7 @@ func (s *responsesStore) Lookup(
 		ID:               entry.id,
 		KeyVersion:       entry.keyVersion,
 		Boundary:         entry.boundary,
+		Authenticated:    entry.authenticated,
 		CanonicalModelID: entry.canonicalModelID,
 		Messages:         clonedMsgs,
 		HasImages:        entry.hasImages,
@@ -193,17 +224,20 @@ func (s *responsesStore) Lookup(
 	}, nil
 }
 
-// Generation returns the monotonic cache epoch incremented on every Clear().
-// Request handlers capture it at request entry and pass it to PutIfGen so an
-// in-flight response can never repopulate the cache after Airgap, Stop, Close,
-// or key rotation cleared it.
-func (s *responsesStore) Generation() uint64 {
+// Epochs returns the monotonic global and per-boundary cache epochs so request
+// handlers can capture them atomically at request entry and pass them to
+// PutIfEpoch to block stale in-flight writebacks after Clear or DeleteByBoundary.
+func (s *responsesStore) Epochs() responseCacheEpochs {
 	if s == nil {
-		return 0
+		return responseCacheEpochs{}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.gen
+	return responseCacheEpochs{
+		global: s.gen,
+		local:  s.boundaryGen[listenerBoundaryLocal],
+		lan:    s.boundaryGen[listenerBoundaryLAN],
+	}
 }
 
 // Put stores one completed conversation snapshot in bounded RAM. Entries that
@@ -213,37 +247,40 @@ func (s *responsesStore) Put(
 	id string,
 	keyVersion uint64,
 	boundary string,
+	authenticated bool,
 	canonicalModelID string,
 	messages []map[string]any,
 	hasImages bool,
 	depth int,
 	now time.Time,
 ) bool {
-	return s.putInternal(false, 0, id, keyVersion, boundary, canonicalModelID, messages, hasImages, depth, now)
+	return s.putInternal(false, responseCacheEpoch{}, id, keyVersion, boundary, authenticated, canonicalModelID, messages, hasImages, depth, now)
 }
 
-// PutIfGen stores one completed conversation snapshot ONLY if no Clear() has
-// occurred since expectedGen was observed.
-func (s *responsesStore) PutIfGen(
-	expectedGen uint64,
+// PutIfEpoch stores one completed conversation snapshot ONLY if neither Clear()
+// nor DeleteByBoundary(boundary) has occurred since expected was observed.
+func (s *responsesStore) PutIfEpoch(
+	expected responseCacheEpoch,
 	id string,
 	keyVersion uint64,
 	boundary string,
+	authenticated bool,
 	canonicalModelID string,
 	messages []map[string]any,
 	hasImages bool,
 	depth int,
 	now time.Time,
 ) bool {
-	return s.putInternal(true, expectedGen, id, keyVersion, boundary, canonicalModelID, messages, hasImages, depth, now)
+	return s.putInternal(true, expected, id, keyVersion, boundary, authenticated, canonicalModelID, messages, hasImages, depth, now)
 }
 
 func (s *responsesStore) putInternal(
-	checkGen bool,
-	expectedGen uint64,
+	checkEpoch bool,
+	expected responseCacheEpoch,
 	id string,
 	keyVersion uint64,
 	boundary string,
+	authenticated bool,
 	canonicalModelID string,
 	messages []map[string]any,
 	hasImages bool,
@@ -276,7 +313,7 @@ func (s *responsesStore) putInternal(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if checkGen && s.gen != expectedGen {
+	if checkEpoch && (s.gen != expected.global || s.boundaryGen[normBoundary] != expected.boundary) {
 		return false
 	}
 	s.evictExpiredLocked(now)
@@ -302,6 +339,7 @@ func (s *responsesStore) putInternal(
 		id:               trimmedID,
 		keyVersion:       keyVersion,
 		boundary:         normBoundary,
+		authenticated:    authenticated,
 		canonicalModelID: normModel,
 		messages:         clonedMsgs,
 		hasImages:        hasImages,
@@ -314,6 +352,30 @@ func (s *responsesStore) putInternal(
 	s.entries[trimmedID] = entry
 	s.totalBytes += sizeBytes
 	return true
+}
+
+// DeleteByBoundary immediately removes every cached response belonging to
+// boundary and advances that boundary's generation counter so concurrent
+// in-flight requests for the revoked boundary cannot repopulate the cache.
+func (s *responsesStore) DeleteByBoundary(boundary string) int {
+	if s == nil {
+		return 0
+	}
+	normBoundary := strings.TrimSpace(boundary)
+	if normBoundary == "" {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.boundaryGen[normBoundary]++
+	removed := 0
+	for _, entry := range s.entries {
+		if entry.boundary == normBoundary {
+			s.removeEntryLocked(entry)
+			removed++
+		}
+	}
+	return removed
 }
 
 // Clear immediately wipes every cached response from memory and advances the

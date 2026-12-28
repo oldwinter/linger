@@ -746,8 +746,13 @@ func formatEventBodyLines(event Event, accountLabel string, receivedAt time.Time
 	return strings.Join(lines, "\n")
 }
 
+func neutralizeEventInnerText(raw string) string {
+	cleaned := fence.NeutralizeTags(raw)
+	return followUpDelimiterTagPattern.ReplaceAllStringFunc(cleaned, angleBracketEscaper.Replace)
+}
+
 func formatEventInner(event Event, accountLabel string, receivedAt time.Time) string {
-	inner := fence.NeutralizeTags(formatEventBodyLines(event, accountLabel, receivedAt))
+	inner := neutralizeEventInnerText(formatEventBodyLines(event, accountLabel, receivedAt))
 	if len(event.FollowUps) == 0 {
 		return inner
 	}
@@ -757,7 +762,7 @@ func formatEventInner(event Event, accountLabel string, receivedAt time.Time) st
 		followUpBlock.WriteString("\n<follow_up_event index=\"")
 		followUpBlock.WriteString(strconv.Itoa(i + 1))
 		followUpBlock.WriteString("\">\n")
-		followUpBlock.WriteString(fence.NeutralizeTags(strings.TrimSpace(fu.Summary)))
+		followUpBlock.WriteString(neutralizeEventInnerText(strings.TrimSpace(fu.Summary)))
 		followUpBlock.WriteString("\n</follow_up_event>")
 	}
 	return followUpBlock.String()

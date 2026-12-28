@@ -26,8 +26,8 @@ var errProbeOutputLimit = errors.New("Runtime probe output exceeded one MiB")
 // probe runs.
 var authProbeCap = 15 * time.Second
 
-// antigravityAuthProbeCap bounds Antigravity ACP authentication and catalog
-// probes; tests lower it while no probe runs.
+// antigravityAuthProbeCap bounds Antigravity ACP protocol, authentication, and
+// catalog probes; tests lower it while no probe runs.
 var antigravityAuthProbeCap = 30 * time.Second
 
 type runtimeProbeFailureKind uint8
@@ -104,9 +104,10 @@ type probeOptions struct {
 	antigravityCustomWrapper      bool
 	attempt                       int
 	// defaultTimeout marks a probe whose caller left DiscoveryOptions.Timeout
-	// unset (<= 0), so the auth phase applies the runtime's own default cap
-	// (30s for Antigravity, 15s for other runtimes) instead of inheriting a
-	// shorter discovery stage budget (such as macOS 15s).
+	// unset (<= 0), so Antigravity's protocol and auth phases apply the
+	// runtime's own default cap (30s for Antigravity, 15s for other runtimes'
+	// auth probes) instead of inheriting a shorter discovery stage budget (such
+	// as macOS 15s).
 	defaultTimeout bool
 }
 
@@ -143,8 +144,9 @@ func probeRuntime(ctx context.Context, runtimeType, executable string, environme
 			return authentication
 		}
 	}
-	protoCtx, protoCancel := context.WithTimeout(ctx, timeout)
-	protoErr := probeRuntimeProtocol(protoCtx, runtimeType, executable, environment, timeout, options.tempBase)
+	protoTimeout := protocolProbeTimeout(runtimeType, timeout, options.defaultTimeout)
+	protoCtx, protoCancel := context.WithTimeout(ctx, protoTimeout)
+	protoErr := probeRuntimeProtocol(protoCtx, runtimeType, executable, environment, protoTimeout, options.tempBase)
 	protoTimedOut := errors.Is(protoErr, context.DeadlineExceeded) || errors.Is(protoCtx.Err(), context.DeadlineExceeded)
 	protoEnded := protoCtx.Err() != nil
 	protoCancel()
@@ -419,6 +421,13 @@ func boundedAuthTimeoutForRuntime(runtimeType string, timeout time.Duration) tim
 		return boundedAntigravityAuthTimeout(timeout)
 	}
 	return boundedAuthTimeout(timeout)
+}
+
+func protocolProbeTimeout(runtimeType string, timeout time.Duration, defaultTimeout bool) time.Duration {
+	if defaultTimeout && runtimeType == "antigravity" {
+		return boundedAntigravityAuthTimeout(0)
+	}
+	return timeout
 }
 
 func runBoundedProbe(ctx context.Context, executable string, args []string, environment map[string]string, stdin string, timeout time.Duration) (string, string, error) {

@@ -10,6 +10,7 @@ export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
   helperCollapsedPurposes: "linger:helper-collapsed-purposes:",
   helperSidebarGrouping: "linger:helper-sidebar-grouping:",
   handoffBrief: "lingerx:handoff-brief:",
+  htmlArtifactViewport: "lingerx.html-artifact-viewport.v1:",
   lastRoom: "last-room.v1:",
   meetingPlaybackSpeed: "meeting-playback-speed.v1:",
   meetingResume: "meeting-resume.v1:",
