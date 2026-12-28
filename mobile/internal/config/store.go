@@ -718,9 +718,6 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 	if profile.Name == "" {
 		profile.Name = profile.ID
 	}
-	if profile.AddedAt.IsZero() {
-		profile.AddedAt = time.Now().UTC()
-	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -743,6 +740,9 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 		}
 	}
 	if !updated {
+		if profile.AddedAt.IsZero() {
+			profile.AddedAt = time.Now().UTC()
+		}
 		hosts = append(hosts, cloneHostProfile(profile))
 	}
 	if err := s.persistHostsLocked(hosts, nextProofs, nextMigrated); err != nil {

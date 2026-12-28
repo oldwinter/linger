@@ -810,6 +810,82 @@ func TestUpsertHostBindingFieldChangeClearsProofAndBlocksLegacyFallback(t *testi
 	}
 }
 
+func TestUpsertHostPreservesZeroAddedAtAndProofOnMetadataRename(t *testing.T) {
+	keyBytes := make([]byte, 32)
+	for i := range keyBytes {
+		keyBytes[i] = byte(i + 35)
+	}
+	hostKey := relaytransport.EncodeKey(keyBytes)
+	binding := BindCredentials("tok_zero_added_at", []byte("noise_zero_added_at"))
+
+	for _, proofMode := range []string{"legacy", "embedded"} {
+		t.Run(proofMode, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "preferences.json")
+			filePrefs := NewFilePreferencesBackend(path)
+			secrets := NewMemorySecretsBackend()
+
+			orig := HostProfile{
+				ID:            "zero_added_at_" + proofMode,
+				Name:          "Old Name",
+				Mode:          HostModeRelay,
+				HostPublicKey: hostKey,
+				RelayURL:      "wss://relay.example.test",
+				PhoneID:       "phone_zero",
+				AccountID:     "acct_zero",
+				TenantID:      "ten_zero",
+			}
+			if !orig.AddedAt.IsZero() {
+				t.Fatal("precondition: expected zero AddedAt")
+			}
+
+			// Seed saved host record with zero AddedAt directly on disk, then attach legacy or embedded proof.
+			if err := filePrefs.Set(prefsHostsKey, []HostProfile{orig}); err != nil {
+				t.Fatalf("seed hosts: %v", err)
+			}
+			if proofMode == "legacy" {
+				if err := filePrefs.Set(workspaceProofKey(orig.ID), binding.proof(orig)); err != nil {
+					t.Fatalf("seed legacy proof: %v", err)
+				}
+			}
+			store := NewStore(filePrefs, secrets)
+			if proofMode == "embedded" {
+				if err := store.RememberWorkspace(orig, binding); err != nil {
+					t.Fatalf("RememberWorkspace: %v", err)
+				}
+			}
+			if !store.CanResumeWorkspace(orig, binding) {
+				t.Fatal("precondition: expected valid proof before rename")
+			}
+
+			// Read via Host(id), change ONLY Name (non-binding metadata), and call UpsertHost.
+			loaded, ok := store.Host(orig.ID)
+			if !ok || !loaded.AddedAt.IsZero() {
+				t.Fatalf("loaded host = %+v (ok=%v), want zero AddedAt", loaded, ok)
+			}
+			loaded.Name = "Renamed Studio Mac"
+			if err := store.UpsertHost(loaded); err != nil {
+				t.Fatalf("UpsertHost rename: %v", err)
+			}
+
+			updated, ok := store.Host(orig.ID)
+			if !ok || updated.Name != "Renamed Studio Mac" || !updated.AddedAt.IsZero() {
+				t.Fatalf("updated host = %+v (ok=%v), want renamed host with zero AddedAt", updated, ok)
+			}
+			reopened := NewStore(NewFilePreferencesBackend(path), secrets)
+			reloaded, ok := reopened.Host(orig.ID)
+			if !ok || reloaded.Name != "Renamed Studio Mac" || !reloaded.AddedAt.IsZero() {
+				t.Fatalf("reloaded host = %+v (ok=%v), want renamed host with zero AddedAt", reloaded, ok)
+			}
+			if !store.CanResumeWorkspace(updated, binding) || !store.CanResumeWorkspace(reloaded, binding) {
+				t.Fatal("live store lost workspace proof on zero-AddedAt metadata rename")
+			}
+			if !reopened.CanResumeWorkspace(updated, binding) || !reopened.CanResumeWorkspace(reloaded, binding) {
+				t.Fatal("reopened store lost workspace proof on zero-AddedAt metadata rename")
+			}
+		})
+	}
+}
+
 func TestRemoveHostChecksLegacyDeleteErrorAndSupportsRetry(t *testing.T) {
 	keyBytes := make([]byte, 32)
 	for i := range keyBytes {
