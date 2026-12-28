@@ -679,7 +679,7 @@ func ProbeOMLXEngineTelemetry(ctx context.Context, cfg OMLXConfig) (EngineOMLXRu
 	}
 	client := wrapEngineTelemetryClient(cfg.HTTPClient)
 	defer closeOwnedHTTPTransport(client)
-	return probeOMLXEndpointTelemetry(ctx, client, status, baseURL, apiKey, guard, cfg.StallTimeout)
+	return probeOMLXEndpointTelemetry(ctx, client, status, omlxPublishedOpenAIBaseURL(baseURL), apiKey, guard, cfg.StallTimeout)
 }
 
 func probeOMLXBackendTelemetry(ctx context.Context, backend *OMLXBackend, sharedClient *http.Client) (EngineOMLXRuntimeStatus, []EngineModelTelemetry) {
@@ -706,7 +706,7 @@ func probeOMLXBackendTelemetry(ctx context.Context, backend *OMLXBackend, shared
 		client = wrapEngineTelemetryClient(cfg.HTTPClient)
 		defer closeOwnedHTTPTransport(client)
 	}
-	return probeOMLXEndpointTelemetry(ctx, client, status, backend.BaseURL(), backend.apiKey, guard, cfg.StallTimeout)
+	return probeOMLXEndpointTelemetry(ctx, client, status, omlxPublishedOpenAIBaseURL(backend.BaseURL()), backend.apiKey, guard, cfg.StallTimeout)
 }
 
 func probeOMLXEndpointTelemetry(

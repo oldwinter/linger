@@ -1049,7 +1049,10 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 		hostBrandFn = func() string { return trimmedBrand }
 	}
 	telemetryClient, err := NewOMLXTelemetryClient(OMLXTelemetryOptions{
-		BaseURL:      baseURL,
+		// Pass the published OpenAI endpoint URL (root + "/v1") so
+		// NewOMLXTelemetryClient's single "/v1" trim preserves mounts whose
+		// own path ends in "/v1" (such as "/custom/v1").
+		BaseURL:      omlxPublishedOpenAIBaseURL(baseURL),
 		APIKey:       apiKey,
 		HTTPClient:   httpClient,
 		Timeout:      min(timeout, defaultOMLXTelemetryTimeout),
@@ -1448,8 +1451,19 @@ func (b *OMLXBackend) Name() string {
 	return EngineOMLX
 }
 
+// omlxPublishedOpenAIBaseURL appends the OpenAI "/v1" suffix to an already
+// normalized backend root URL (matching Snapshot's endpoint construction) so
+// helpers that strip a single trailing "/v1" preserve mount paths ending in "/v1".
+func omlxPublishedOpenAIBaseURL(rootBaseURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(rootBaseURL), "/")
+	if trimmed == "" {
+		return ""
+	}
+	return trimmed + "/v1"
+}
+
 func canonicalOMLXEndpoint(raw string) string {
-	return strings.TrimSuffix(normalizeEndpointURL(raw), "/v1")
+	return normalizeEndpointURL(raw)
 }
 
 func (b *OMLXBackend) canonicalEndpointLocked() string {
@@ -6115,7 +6129,9 @@ func (b *OMLXBackend) AbortRequest(ctx context.Context, modelID, requestID strin
 			served = resolved
 		}
 	}
-	return AbortOMLXRequest(ctx, b.client, b.currentBaseURL(), b.apiKey, served, requestID)
+	// Pass the published OpenAI endpoint URL (root + "/v1") so
+	// AbortOMLXRequest's single "/v1" trim preserves mounts ending in "/v1".
+	return AbortOMLXRequest(ctx, b.client, omlxPublishedOpenAIBaseURL(b.currentBaseURL()), b.apiKey, served, requestID)
 }
 
 // CanAdminAbort reports whether this backend is a manageable or authenticated

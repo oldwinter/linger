@@ -1574,21 +1574,32 @@ class _ONNXHTTPServer(ThreadingHTTPServer):
         if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
             raise ValueError(f"Port must be in range 0..65535, got {port!r}")
         self.address_family = family
+        self._bind_host = bind_host
         self.runtime = runtime
         self.auth_token = auth_token
         try:
             super().__init__((bind_host, port), _ONNXRequestHandler)
-        except socket.gaierror as exc:
-            if family == socket.AF_INET6:
-                raise ValueError(
-                    f"Cannot bind to IPv6 loopback host {bind_host!r}: {exc}"
-                ) from exc
-            raise
         except OSError as exc:
-            if family == socket.AF_INET6 and exc.errno in _IPV6_UNSUPPORTED_ERRNOS:
-                raise ValueError(
-                    f"Cannot bind to IPv6 loopback host {bind_host!r}: {exc}"
-                ) from exc
+            self._raise_if_ipv6_unsupported(exc, bind_host)
+            raise
+
+    def _raise_if_ipv6_unsupported(self, exc: OSError, bind_host: str) -> None:
+        if self.address_family != socket.AF_INET6:
+            return
+        winerror = getattr(exc, "winerror", None)
+        if isinstance(exc, socket.gaierror) or (
+            exc.errno in _IPV6_UNSUPPORTED_ERRNOS or winerror in _IPV6_UNSUPPORTED_ERRNOS
+        ):
+            raise ValueError(
+                f"Cannot bind to IPv6 loopback host {bind_host!r}: {exc}"
+            ) from exc
+
+    def server_bind(self) -> None:
+        try:
+            super().server_bind()
+        except OSError as exc:
+            bind_host = getattr(self, "_bind_host", str(self.server_address[0]))
+            self._raise_if_ipv6_unsupported(exc, bind_host)
             raise
 
 
@@ -1907,7 +1918,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     try:
         server = _create_onnx_http_server(bind_host, args.port, runtime, token)
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         sys.stderr.write(f"Failed to bind ONNX server: {exc}\n")
         return 2
     bound_host, bound_port = server.server_address[:2]

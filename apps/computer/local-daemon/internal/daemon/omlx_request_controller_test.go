@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -154,6 +155,26 @@ func TestOMLXRequestControllerMountedV1SuffixMatching(t *testing.T) {
 		nonMatching    []string
 	}{
 		{
+			name:           "lowercase_v1_mount_prefix",
+			mountPrefix:    "/custom/v1",
+			configBaseURL:  "/custom/v1/v1",
+			wantSnapshotV1: "/custom/v1/v1",
+			matching: []string{
+				"/custom/v1/v1",
+				"/custom/v1/V1",
+				"/custom/v1//v1",
+				"/custom/v1///V1/",
+				"/custom/v1",
+			},
+			nonMatching: []string{
+				"/custom",
+				"/custom/v2",
+				"/custom/v2/v1",
+				"/custom/v1/v1/v1",
+				"",
+			},
+		},
+		{
 			name:           "uppercase_V1_mount_prefix",
 			mountPrefix:    "/custom/V1",
 			configBaseURL:  "/custom/V1",
@@ -171,6 +192,24 @@ func TestOMLXRequestControllerMountedV1SuffixMatching(t *testing.T) {
 				"/custom/V2/v1",
 				"/custom/V1/v1/v1",
 				"",
+			},
+		},
+		{
+			name:           "root_mount_prefix",
+			mountPrefix:    "",
+			configBaseURL:  "",
+			wantSnapshotV1: "/v1",
+			matching: []string{
+				"/v1",
+				"/V1",
+				"//v1",
+				"///V1/",
+				"",
+			},
+			nonMatching: []string{
+				"/v1/v1",
+				"/v2/v1",
+				"/v10",
 			},
 		},
 		{
@@ -195,16 +234,27 @@ func TestOMLXRequestControllerMountedV1SuffixMatching(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			var healthHits atomic.Int32
+			var modelsStatusHits atomic.Int32
+			var statsHits atomic.Int32
 			var prefillHits atomic.Int32
 			var abortHits atomic.Int32
+			var unexpectedMu sync.Mutex
+			var unexpectedPaths []string
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == tc.mountPrefix+"/health":
+					healthHits.Add(1)
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = w.Write([]byte(`{"status":"ok"}`))
 				case r.Method == http.MethodGet && r.URL.Path == tc.mountPrefix+"/v1/models/status":
+					modelsStatusHits.Add(1)
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = w.Write([]byte(`{"models":[{"id":"Qwen3.5-9B","loaded":true}]}`))
+				case r.Method == http.MethodGet && r.URL.Path == tc.mountPrefix+"/admin/api/stats":
+					statsHits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"loaded_models":1,"native_kernel_status":{"enabled":true},"ane_prefill":{"patch_available":false,"enabled":false},"custom_kernels":{"paged_attn":{"available":true}}}`))
 				case r.Method == http.MethodGet && r.URL.Path == tc.mountPrefix+"/admin/api/activity":
 					prefillHits.Add(1)
 					w.Header().Set("Content-Type", "application/json")
@@ -214,10 +264,23 @@ func TestOMLXRequestControllerMountedV1SuffixMatching(t *testing.T) {
 					w.WriteHeader(http.StatusOK)
 					_, _ = w.Write([]byte(`{"aborted":true}`))
 				default:
+					unexpectedMu.Lock()
+					unexpectedPaths = append(unexpectedPaths, r.Method+" "+r.URL.Path)
+					unexpectedMu.Unlock()
 					http.NotFound(w, r)
 				}
 			}))
 			defer srv.Close()
+
+			assertNoUnexpectedPaths := func(phase string) {
+				t.Helper()
+				unexpectedMu.Lock()
+				got := append([]string(nil), unexpectedPaths...)
+				unexpectedMu.Unlock()
+				if len(got) > 0 {
+					t.Fatalf("%s sent requests to unexpected paths (mount %q): %v", phase, tc.mountPrefix, got)
+				}
+			}
 
 			backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
 				BaseURL: srv.URL + tc.configBaseURL,
@@ -227,6 +290,14 @@ func TestOMLXRequestControllerMountedV1SuffixMatching(t *testing.T) {
 				t.Fatalf("NewOMLXBackend: %v", err)
 			}
 			t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+			wantRoot := srv.URL + tc.mountPrefix
+			if got := backend.BaseURL(); got != wantRoot {
+				t.Fatalf("backend.BaseURL() = %q, want %q", got, wantRoot)
+			}
+			if got := backend.Telemetry().BaseURL(); got != wantRoot {
+				t.Fatalf("backend.Telemetry().BaseURL() = %q, want %q", got, wantRoot)
+			}
 
 			snap, specs, err := backend.Snapshot(context.Background(), time.Now())
 			if err != nil {
@@ -239,9 +310,26 @@ func TestOMLXRequestControllerMountedV1SuffixMatching(t *testing.T) {
 			if len(specs) != 1 || specs[0].BaseURL != wantPublished {
 				t.Fatalf("Snapshot DirectPiModelSpec BaseURL = %+v, want %q", specs, wantPublished)
 			}
+			if healthHits.Load() != 1 || modelsStatusHits.Load() != 1 || statsHits.Load() != 1 || prefillHits.Load() != 1 {
+				t.Fatalf("Snapshot hits = health:%d modelsStatus:%d stats:%d activity:%d, want 1/1/1/1",
+					healthHits.Load(), modelsStatusHits.Load(), statsHits.Load(), prefillHits.Load())
+			}
+			assertNoUnexpectedPaths("Snapshot")
 
-			// Snapshot's health check probes /admin/api/activity once; reset counters
-			// so assertions count only PollPrefill and AbortRequest hits below.
+			// Verify AssessHealth directly hits mounted /health and /admin/api/activity.
+			healthHits.Store(0)
+			prefillHits.Store(0)
+			abortHits.Store(0)
+			health := backend.AssessHealth(context.Background())
+			if !health.Healthy || !health.HealthEndpointOK || !health.ActivityChecked {
+				t.Fatalf("AssessHealth = %+v, want healthy with health+activity checked", health)
+			}
+			if healthHits.Load() != 1 || prefillHits.Load() != 1 {
+				t.Fatalf("AssessHealth hits = health:%d activity:%d, want 1/1", healthHits.Load(), prefillHits.Load())
+			}
+			assertNoUnexpectedPaths("AssessHealth")
+
+			// Reset counters so assertions count only PollPrefill and AbortRequest hits below.
 			prefillHits.Store(0)
 			abortHits.Store(0)
 
@@ -265,6 +353,7 @@ func TestOMLXRequestControllerMountedV1SuffixMatching(t *testing.T) {
 				if abortHits.Load() != wantHits {
 					t.Fatalf("after %q: abortHits = %d, want %d", variant, abortHits.Load(), wantHits)
 				}
+				assertNoUnexpectedPaths("matching variant " + variant)
 			}
 
 			wantTotal := int32(len(tc.matching))
@@ -280,6 +369,7 @@ func TestOMLXRequestControllerMountedV1SuffixMatching(t *testing.T) {
 			if prefillHits.Load() != wantTotal || abortHits.Load() != wantTotal {
 				t.Fatalf("non-matching URLs triggered mounted backend: prefillHits=%d abortHits=%d, want %d", prefillHits.Load(), abortHits.Load(), wantTotal)
 			}
+			assertNoUnexpectedPaths("non-matching variants")
 		})
 	}
 }
