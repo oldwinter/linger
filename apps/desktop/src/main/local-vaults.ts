@@ -488,6 +488,7 @@ export interface LocalVaultsBridgeOptions {
   readonly showItemInFolder: (filePath: string) => void;
   readonly resolveDaemonExecutable: () => string | Promise<string>;
   readonly nodeExecutable?: string;
+  readonly windowsCliFsOps?: Partial<WindowsCliFsOps>;
   readonly resolveTenantId?: () => string | undefined;
   readonly resolveOwnerActorId?: () => string | undefined;
   readonly resolveEnv?: () => NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
@@ -884,6 +885,9 @@ export class LocalVaultsBridge {
           ...(this.#options.nodeExecutable !== undefined
             ? { nodePath: this.#options.nodeExecutable }
             : {}),
+          ...(this.#options.windowsCliFsOps !== undefined
+            ? { fsOps: this.#options.windowsCliFsOps }
+            : {}),
         });
       } else {
         mkdirSync(status.targetDir, { recursive: true });
@@ -894,7 +898,7 @@ export class LocalVaultsBridge {
             lstatSync(linkPath);
             unlinkSync(linkPath);
           } catch (error) {
-            if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            if (getErrnoCode(error) !== "ENOENT") {
               throw error;
             }
           }
@@ -913,8 +917,14 @@ export class LocalVaultsBridge {
         ok: true,
       };
     } catch (error) {
+      let currentStatus: DesktopCliStatus;
+      try {
+        currentStatus = await this.getCliStatus();
+      } catch {
+        currentStatus = { ...status, installed: false };
+      }
       return {
-        ...status,
+        ...currentStatus,
         ok: false,
         code: "CLI_INSTALL_FAILED",
         message: error instanceof Error ? error.message : String(error),
@@ -925,15 +935,46 @@ export class LocalVaultsBridge {
 
 const WINDOWS_CLI_LAUNCHER_NAME = ".linger-cli-launch.cjs";
 const WINDOWS_CLI_LAUNCHER_HEADER = "// lingerx-cli-launcher:v1";
+const WINDOWS_CLI_WRAPPER_MARKER = ":: lingerx-cli-wrapper:v1";
 const WINDOWS_BUNDLED_NODE_REL = "..\\resources\\runtime\\bin\\node.exe";
-const WINDOWS_DAEMON_BASENAME_RE =
-  /(?:^|\\)linger-computer-daemon[^\\]*\.exe$/i;
-const WINDOWS_NODE_BASENAME_RE = /(?:^|\\)node\.exe$/i;
+const WINDOWS_STANDARD_DAEMON_BASENAME = "linger-computer-daemon.exe";
+const WINDOWS_LEGACY_DAEMON_BASENAME_RE =
+  /^linger-computer-daemon[^\\]*\.exe$/i;
 const PRINTABLE_ASCII_RE = /^[\x20-\x7e]+$/;
 
-function isExistingRegularFile(filePath: string): boolean {
+function getErrnoCode(error: unknown): string | undefined {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof error.code === "string"
+  ) {
+    return error.code;
+  }
+  return undefined;
+}
+
+function formatErrorWithCode(error: unknown): string {
+  if (error instanceof Error) {
+    const code = getErrnoCode(error);
+    if (code && !error.message.includes(code)) {
+      return `${code}: ${error.message}`;
+    }
+    return error.message;
+  }
+  return String(error);
+}
+
+function formatCleanupFailure(filePath: string, error: unknown): string {
+  return `unlink ${filePath}: ${formatErrorWithCode(error)}`;
+}
+
+function isRegularFile(
+  filePath: string,
+  fsOps: Pick<WindowsCliFsOps, "statSync"> = DEFAULT_WINDOWS_CLI_FS_OPS,
+): boolean {
   try {
-    return statSync(filePath).isFile();
+    return fsOps.statSync(filePath).isFile();
   } catch {
     return false;
   }
@@ -951,10 +992,7 @@ function isPosixCliEntryInstalled(
   }
   if (lstat.isSymbolicLink()) {
     try {
-      return (
-        readlinkSync(entryPath) === daemonPath &&
-        isExistingRegularFile(entryPath)
-      );
+      return readlinkSync(entryPath) === daemonPath && isRegularFile(entryPath);
     } catch {
       return false;
     }
@@ -971,9 +1009,7 @@ function isPosixCliEntryInstalled(
     );
     if (!execMatch?.[1]) return false;
     const unescapedTarget = execMatch[1].replaceAll('\\"', '"');
-    return (
-      unescapedTarget === daemonPath && isExistingRegularFile(unescapedTarget)
-    );
+    return unescapedTarget === daemonPath && isRegularFile(unescapedTarget);
   } catch {
     return false;
   }
@@ -1038,8 +1074,66 @@ function encodePureAsciiJsString(value: string): string {
   );
 }
 
-function formatDirectWindowsCmd(targetExpr: string): string {
-  return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${targetExpr}" cli %*\r\n`;
+function splitBatchDp0Expr(batchExpr: string): {
+  readonly isRelative: boolean;
+  readonly pathPart: string;
+} {
+  if (batchExpr.toLowerCase().startsWith("%~dp0")) {
+    return {
+      isRelative: true,
+      pathPart: unescapeBatchPercent(batchExpr.slice(5)),
+    };
+  }
+  return {
+    isRelative: false,
+    pathPart: unescapeBatchPercent(batchExpr),
+  };
+}
+
+function isValidBatchFilePathPart(pathPart: string): boolean {
+  if (pathPart.length === 0 || pathPart.endsWith("\\")) return false;
+  if (hasUnsafeBatchPathChar(pathPart)) return false;
+  const base = path.win32.basename(pathPart);
+  return base.length > 0 && base !== "." && base !== "..";
+}
+
+function resolveBatchExprToHostPath(
+  batchExpr: string,
+  targetDir: string,
+  fsDir: string,
+): string | undefined {
+  const { isRelative, pathPart } = splitBatchDp0Expr(batchExpr);
+  if (!isValidBatchFilePathPart(pathPart)) return undefined;
+  if (isRelative) {
+    const rel = pathPart.replace(/^\\+/, "");
+    const resolvedWin = path.win32.resolve(targetDir, rel);
+    if (fsDir === targetDir) {
+      return resolvedWin;
+    }
+    const relFromTarget = path.win32.relative(targetDir, resolvedWin);
+    if (
+      relFromTarget.length === 0 ||
+      path.win32.isAbsolute(relFromTarget) ||
+      relFromTarget.startsWith("\\\\")
+    ) {
+      return undefined;
+    }
+    return resolveWindowsRelativeToHost(fsDir, relFromTarget);
+  }
+  return fsDir === targetDir ? pathPart : undefined;
+}
+
+function formatDirectWindowsCmd(
+  targetExpr: string,
+  normalizedDaemonPath: string,
+): string {
+  const isStandardBasename =
+    path.win32.basename(normalizedDaemonPath).toLowerCase() ===
+    WINDOWS_STANDARD_DAEMON_BASENAME;
+  if (isStandardBasename) {
+    return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${targetExpr}" cli %*\r\n`;
+  }
+  return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n${WINDOWS_CLI_WRAPPER_MARKER}\r\n"${targetExpr}" cli %*\r\n`;
 }
 
 function buildWindowsLauncherContent(normalizedDaemonPath: string): string {
@@ -1061,7 +1155,11 @@ function buildWindowsLauncherContent(normalizedDaemonPath: string): string {
   ].join("\r\n");
 }
 
-function normalizeValidatedWindowsPath(rawPath: string, label: string): string {
+function normalizeValidatedWindowsPath(
+  rawPath: string,
+  label: string,
+  allowTrailingSeparator = false,
+): string {
   if (!rawPath.trim() || hasUnsafeBatchPathChar(rawPath)) {
     throw new Error(
       `Refusing to generate Windows CLI wrapper for invalid ${label}.`,
@@ -1076,6 +1174,11 @@ function normalizeValidatedWindowsPath(rawPath: string, label: string): string {
   if (!isAbsolutePlatformPath(normalized, "win32")) {
     throw new Error(
       `Refusing to generate Windows CLI wrapper for non-absolute ${label}.`,
+    );
+  }
+  if (!allowTrailingSeparator && normalized.endsWith("\\")) {
+    throw new Error(
+      `Refusing to generate Windows CLI wrapper for directory ${label}.`,
     );
   }
   return normalized;
@@ -1144,6 +1247,7 @@ export function planWindowsCliWrapper(
   const normalizedTargetDir = normalizeValidatedWindowsPath(
     options.targetDir,
     "target directory",
+    true,
   );
   const normalizedDaemonPath = normalizeValidatedWindowsPath(
     options.daemonPath,
@@ -1157,7 +1261,7 @@ export function planWindowsCliWrapper(
   if (directExpr !== undefined) {
     return {
       kind: "direct",
-      cmdContent: formatDirectWindowsCmd(directExpr),
+      cmdContent: formatDirectWindowsCmd(directExpr, normalizedDaemonPath),
     };
   }
 
@@ -1178,9 +1282,12 @@ export function planWindowsCliWrapper(
     }
   }
 
+  const bundledNodeExpr = `%~dp0${WINDOWS_BUNDLED_NODE_REL}`;
   // Select the Node executable into LINGER_NODE and invoke it as the single
   // final command at EOF (no parentheses around %*, no `call`, no `goto :eof`)
   // so cmd.exe propagates exact exit codes (0, 2, 6, 1) and never double-expands.
+  // The `if not exist "...\NUL"` guard prevents cmd.exe from treating a
+  // directory at the bundled node.exe path as an executable file.
   const cmdContent = nodeExpr
     ? [
         "@echo off",
@@ -1193,7 +1300,7 @@ export function planWindowsCliWrapper(
         "@echo off",
         "setlocal DisableDelayedExpansion",
         'set "LINGER_NODE=node.exe"',
-        `if exist "%~dp0${WINDOWS_BUNDLED_NODE_REL}" set "LINGER_NODE=%~dp0${WINDOWS_BUNDLED_NODE_REL}"`,
+        `if exist "${bundledNodeExpr}" if not exist "${bundledNodeExpr}\\NUL" set "LINGER_NODE=${bundledNodeExpr}"`,
         `"%LINGER_NODE%" "%~dp0${WINDOWS_CLI_LAUNCHER_NAME}" %*`,
         "",
       ].join("\r\n");
@@ -1217,6 +1324,7 @@ export type ParsedWindowsCliWrapper =
     }
   | {
       readonly kind: "node-launcher";
+      readonly version: "legacy" | "v1";
       readonly defaultNodeExpr: string;
       readonly bundledNodeExpr?: string;
     };
@@ -1241,10 +1349,11 @@ export function parseOwnedWindowsCliWrapper(
   // Legacy 2-line template: @echo off + "<daemon>" cli %*
   if (lines.length === 2) {
     const match = /^"([^"]+)" cli %\*$/.exec(lines[1] ?? "");
+    if (!match?.[1]) return null;
+    const { pathPart } = splitBatchDp0Expr(match[1]);
     if (
-      !match?.[1] ||
-      hasUnsafeBatchPathChar(match[1]) ||
-      !WINDOWS_DAEMON_BASENAME_RE.test(unescapeBatchPercent(match[1]))
+      !isValidBatchFilePathPart(pathPart) ||
+      !WINDOWS_LEGACY_DAEMON_BASENAME_RE.test(path.win32.basename(pathPart))
     ) {
       return null;
     }
@@ -1258,14 +1367,16 @@ export function parseOwnedWindowsCliWrapper(
     return null;
   }
 
-  // Tier 1 / Tier 2 3-line template:
-  // @echo off / setlocal DisableDelayedExpansion / "<daemon>" cli %*
+  // Standard Tier 1 / Tier 2 3-line template (109-byte NSIS/install.ps1 parity):
+  // @echo off / setlocal DisableDelayedExpansion / "<linger-computer-daemon.exe>" cli %*
   if (lines.length === 3) {
     const match = /^"([^"]+)" cli %\*$/.exec(lines[2] ?? "");
+    if (!match?.[1]) return null;
+    const { pathPart } = splitBatchDp0Expr(match[1]);
     if (
-      !match?.[1] ||
-      hasUnsafeBatchPathChar(match[1]) ||
-      !WINDOWS_DAEMON_BASENAME_RE.test(unescapeBatchPercent(match[1]))
+      !isValidBatchFilePathPart(pathPart) ||
+      path.win32.basename(pathPart).toLowerCase() !==
+        WINDOWS_STANDARD_DAEMON_BASENAME
     ) {
       return null;
     }
@@ -1274,39 +1385,67 @@ export function parseOwnedWindowsCliWrapper(
 
   const expectedLauncherExec = `"%LINGER_NODE%" "%~dp0${WINDOWS_CLI_LAUNCHER_NAME}" %*`;
 
-  // Tier 3 4-line explicit Node template:
+  // 4-line templates: either custom-basename Direct (exact ownership marker)
+  // OR Tier 3 explicit Node.
   if (lines.length === 4) {
+    if (lines[2] === WINDOWS_CLI_WRAPPER_MARKER) {
+      const match = /^"([^"]+)" cli %\*$/.exec(lines[3] ?? "");
+      if (!match?.[1]) return null;
+      const { pathPart } = splitBatchDp0Expr(match[1]);
+      if (!isValidBatchFilePathPart(pathPart)) {
+        return null;
+      }
+      return { kind: "direct", version: "v1", daemonExpr: match[1] };
+    }
+
     const nodeMatch = /^set "LINGER_NODE=([^"]+)"$/.exec(lines[2] ?? "");
-    if (
-      !nodeMatch?.[1] ||
-      hasUnsafeBatchPathChar(nodeMatch[1]) ||
-      !WINDOWS_NODE_BASENAME_RE.test(unescapeBatchPercent(nodeMatch[1])) ||
-      lines[3] !== expectedLauncherExec
-    ) {
+    if (!nodeMatch?.[1] || lines[3] !== expectedLauncherExec) {
+      return null;
+    }
+    const { pathPart } = splitBatchDp0Expr(nodeMatch[1]);
+    if (!isValidBatchFilePathPart(pathPart)) {
       return null;
     }
     return {
       kind: "node-launcher",
+      version: "v1",
       defaultNodeExpr: nodeMatch[1],
     };
   }
 
-  // Tier 3 5-line bundled+PATH Node template:
+  // Tier 3 5-line bundled+PATH Node template (v1 with \NUL directory guard,
+  // or legacy unguarded form recognized only for ownership upgrade):
   if (lines.length === 5) {
     const expectedBundled = `%~dp0${WINDOWS_BUNDLED_NODE_REL}`;
     if (
       lines[2] !== 'set "LINGER_NODE=node.exe"' ||
-      lines[3] !==
-        `if exist "${expectedBundled}" set "LINGER_NODE=${expectedBundled}"` ||
       lines[4] !== expectedLauncherExec
     ) {
       return null;
     }
-    return {
-      kind: "node-launcher",
-      defaultNodeExpr: "node.exe",
-      bundledNodeExpr: expectedBundled,
-    };
+    if (
+      lines[3] ===
+      `if exist "${expectedBundled}" if not exist "${expectedBundled}\\NUL" set "LINGER_NODE=${expectedBundled}"`
+    ) {
+      return {
+        kind: "node-launcher",
+        version: "v1",
+        defaultNodeExpr: "node.exe",
+        bundledNodeExpr: expectedBundled,
+      };
+    }
+    if (
+      lines[3] ===
+      `if exist "${expectedBundled}" set "LINGER_NODE=${expectedBundled}"`
+    ) {
+      return {
+        kind: "node-launcher",
+        version: "legacy",
+        defaultNodeExpr: "node.exe",
+        bundledNodeExpr: expectedBundled,
+      };
+    }
+    return null;
   }
 
   return null;
@@ -1353,7 +1492,7 @@ export interface WindowsCliFsOps {
   readonly unlinkSync: typeof unlinkSync;
   readonly lstatSync: typeof lstatSync;
   readonly statSync: typeof statSync;
-  readonly readFileSync: typeof readFileSync;
+  readonly readFileSync: (filePath: string, encoding: "utf8") => string;
   readonly mkdirSync: typeof mkdirSync;
 }
 
@@ -1377,7 +1516,7 @@ function inspectWrapperOwnership(
   try {
     stat = fsOps.lstatSync(wrapperPath);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+    if (getErrnoCode(error) === "ENOENT") {
       return "absent";
     }
     throw error;
@@ -1410,7 +1549,7 @@ function inspectLauncherOwnership(
   try {
     stat = fsOps.lstatSync(launcherPath);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+    if (getErrnoCode(error) === "ENOENT") {
       return "absent";
     }
     throw error;
@@ -1447,6 +1586,7 @@ function stageTempFileExclusive(
   dir: string,
   content: string,
   fsOps: WindowsCliFsOps,
+  cleanupFailures: string[],
 ): string {
   const tmpPath = path.join(
     dir,
@@ -1474,8 +1614,10 @@ function stageTempFileExclusive(
     }
     try {
       fsOps.unlinkSync(tmpPath);
-    } catch {
-      // Best-effort temp cleanup even when closeSync throws EIO.
+    } catch (unlinkErr) {
+      if (getErrnoCode(unlinkErr) !== "ENOENT") {
+        cleanupFailures.push(formatCleanupFailure(tmpPath, unlinkErr));
+      }
     }
     throw error;
   }
@@ -1489,12 +1631,8 @@ function findExecutableOnWindowsPath(
   for (const entry of rawPath.split(";")) {
     const trimmed = entry.trim().replace(/^"(.*)"$/, "$1");
     if (!trimmed) continue;
-    try {
-      if (fsOps.statSync(path.join(trimmed, executableName)).isFile()) {
-        return true;
-      }
-    } catch {
-      // Entry does not contain executableName.
+    if (isRegularFile(path.join(trimmed, executableName), fsOps)) {
+      return true;
     }
   }
   return false;
@@ -1510,8 +1648,8 @@ function resolveWindowsRelativeToHost(
 
 function verifyTier3NodeAvailable(
   plan: Extract<WindowsCliWrapperPlan, { readonly kind: "node-launcher" }>,
+  targetDir: string,
   fsDir: string,
-  sameHostFs: boolean,
   rawPath: string,
   fsOps: WindowsCliFsOps,
 ): void {
@@ -1522,22 +1660,14 @@ function verifyTier3NodeAvailable(
     );
   }
 
-  const checkFile = (candidate: string): boolean => {
-    try {
-      return fsOps.statSync(candidate).isFile();
-    } catch {
-      return false;
-    }
-  };
-
   if (parsed.bundledNodeExpr !== undefined) {
-    const bundledNode = parsed.bundledNodeExpr.toLowerCase().startsWith("%~dp0")
-      ? resolveWindowsRelativeToHost(
-          fsDir,
-          unescapeBatchPercent(parsed.bundledNodeExpr.slice(5)),
-        )
-      : unescapeBatchPercent(parsed.bundledNodeExpr);
-    const bundledOk = checkFile(bundledNode);
+    const bundledNode = resolveBatchExprToHostPath(
+      parsed.bundledNodeExpr,
+      targetDir,
+      fsDir,
+    );
+    const bundledOk =
+      bundledNode !== undefined && isRegularFile(bundledNode, fsOps);
     const pathOk = findExecutableOnWindowsPath(
       parsed.defaultNodeExpr,
       rawPath,
@@ -1551,30 +1681,30 @@ function verifyTier3NodeAvailable(
     return;
   }
 
-  // Explicit nodeExecutable branch: verify the referenced binary exists.
-  if (parsed.defaultNodeExpr.toLowerCase().startsWith("%~dp0")) {
-    const resolved = resolveWindowsRelativeToHost(
-      fsDir,
-      unescapeBatchPercent(parsed.defaultNodeExpr.slice(5)),
+  // Explicit nodeExecutable branch: verify the referenced binary is a regular file.
+  const resolvedNode = resolveBatchExprToHostPath(
+    parsed.defaultNodeExpr,
+    targetDir,
+    fsDir,
+  );
+  if (resolvedNode !== undefined && !isRegularFile(resolvedNode, fsOps)) {
+    throw new Error(
+      `Configured Windows CLI node executable was not found at ${resolvedNode}.`,
     );
-    if (!checkFile(resolved)) {
-      throw new Error(
-        `Configured Windows CLI node executable was not found at ${resolved}.`,
-      );
-    }
-  } else if (sameHostFs && plan.explicitNodePath !== undefined) {
-    if (!checkFile(plan.explicitNodePath)) {
-      throw new Error(
-        `Configured Windows CLI node executable was not found at ${plan.explicitNodePath}.`,
-      );
-    }
   }
 }
 
-function anyLiveWrapperReferencesLauncher(
+/**
+ * Checks whether EITHER live alias (`linger.cmd` or `lingerx.cmd`) still
+ * references `.linger-cli-launch.cjs`. Fails safe (`true`) if reading either
+ * alias fails with any non-`ENOENT` error (e.g. locked file / EACCES / EPERM)
+ * so `.linger-cli-launch.cjs` is never deleted while an unreadable alias may
+ * still depend on it.
+ */
+function isLauncherReferencedOnDisk(
   lingerPath: string,
   lingerxPath: string,
-  fsOps: WindowsCliFsOps,
+  fsOps: Pick<WindowsCliFsOps, "readFileSync">,
 ): boolean {
   for (const wrapperPath of [lingerPath, lingerxPath]) {
     try {
@@ -1582,14 +1712,9 @@ function anyLiveWrapperReferencesLauncher(
       if (raw.includes(WINDOWS_CLI_LAUNCHER_NAME)) return true;
       const parsed = parseOwnedWindowsCliWrapper(raw);
       if (parsed?.kind === "node-launcher") return true;
-    } catch {
-      // Missing/unreadable wrapper does not reference launcher; fail safe if
-      // read error is not ENOENT by assuming reference.
-      try {
-        fsOps.lstatSync(wrapperPath);
+    } catch (error) {
+      if (getErrnoCode(error) !== "ENOENT") {
         return true;
-      } catch {
-        // ENOENT: file absent.
       }
     }
   }
@@ -1612,12 +1737,13 @@ export interface InstallWindowsCliWrappersOptions {
  *   ownership on all existing entries, and verifies Tier 3 Node availability
  *   BEFORE touching disk.
  * - Phase 1 (pre-stage): stages ALL new temp files via `O_CREAT | O_EXCL` with
- *   leak-free `closeSync` cleanup before modifying any live file.
+ *   leak-free `closeSync` cleanup and tracked unlink errors before modifying
+ *   any live file.
  * - Phase 2 (zero-allocation rename commit & rollback): backs up live targets
  *   via `renameSync`, moves staged files into place, rolls back via `renameSync`
- *   on mid-commit failure (works even under ENOSPC), surfaces rollback failures
- *   explicitly, and deletes obsolete `.linger-cli-launch.cjs` only after both
- *   live wrappers commit and neither references it.
+ *   on mid-commit failure (works even under ENOSPC), guards every deletion of
+ *   `.linger-cli-launch.cjs` with `isLauncherReferencedOnDisk`, and surfaces
+ *   rollback and temp/backup cleanup failures explicitly.
  */
 export function installWindowsCliWrappers(
   options: InstallWindowsCliWrappersOptions,
@@ -1647,7 +1773,6 @@ export function installWindowsCliWrappers(
   }
 
   const fsDir = options.fsTargetDir ?? options.targetDir;
-  const sameHostFs = fsDir === options.targetDir;
   const lingerPath = path.join(fsDir, "linger.cmd");
   const lingerxPath = path.join(fsDir, "lingerx.cmd");
   const launcherPath = path.join(fsDir, WINDOWS_CLI_LAUNCHER_NAME);
@@ -1663,8 +1788,8 @@ export function installWindowsCliWrappers(
   if (plan.kind === "node-launcher") {
     verifyTier3NodeAvailable(
       plan,
+      options.targetDir,
       fsDir,
-      sameHostFs,
       options.rawPath ?? "",
       fsOps,
     );
@@ -1706,10 +1831,16 @@ export function installWindowsCliWrappers(
     stagedMovedToLive: boolean;
   }
 
+  const cleanupFailures: string[] = [];
   const commitItems: CommitItem[] = [];
   try {
     for (const spec of pendingSpec) {
-      const stagedTmpPath = stageTempFileExclusive(fsDir, spec.content, fsOps);
+      const stagedTmpPath = stageTempFileExclusive(
+        fsDir,
+        spec.content,
+        fsOps,
+        cleanupFailures,
+      );
       commitItems.push({
         livePath: spec.livePath,
         existed: spec.existed,
@@ -1722,9 +1853,19 @@ export function installWindowsCliWrappers(
     for (const staged of commitItems) {
       try {
         fsOps.unlinkSync(staged.stagedTmpPath);
-      } catch {
-        // Best-effort cleanup of already-staged temp files.
+      } catch (unlinkErr) {
+        if (getErrnoCode(unlinkErr) !== "ENOENT") {
+          cleanupFailures.push(
+            formatCleanupFailure(staged.stagedTmpPath, unlinkErr),
+          );
+        }
       }
+    }
+    if (cleanupFailures.length > 0) {
+      throw new Error(
+        `Failed to stage Windows CLI wrappers (${formatErrorWithCode(stageError)}); cleanup failed: ${cleanupFailures.join("; ")}`,
+        { cause: stageError },
+      );
     }
     throw stageError;
   }
@@ -1758,8 +1899,12 @@ export function installWindowsCliWrappers(
         } else {
           try {
             fsOps.unlinkSync(item.stagedTmpPath);
-          } catch {
-            // Best-effort cleanup of uncommitted temp file.
+          } catch (unlinkErr) {
+            if (getErrnoCode(unlinkErr) !== "ENOENT") {
+              cleanupFailures.push(
+                formatCleanupFailure(item.stagedTmpPath, unlinkErr),
+              );
+            }
           }
         }
         try {
@@ -1768,32 +1913,51 @@ export function installWindowsCliWrappers(
           item.stagedMovedToLive = false;
         } catch (err) {
           rollbackErrors.push(
-            `restore ${path.basename(item.livePath)}: ${err instanceof Error ? err.message : String(err)}`,
+            `restore ${path.basename(item.livePath)} (${item.backupPath}): ${formatErrorWithCode(err)}`,
           );
         }
       } else if (item.stagedMovedToLive) {
+        if (
+          item.livePath === launcherPath &&
+          isLauncherReferencedOnDisk(lingerPath, lingerxPath, fsOps)
+        ) {
+          // Preserve .linger-cli-launch.cjs whenever either live alias still
+          // references it or cannot be read after a partial rollback failure.
+          continue;
+        }
         try {
           fsOps.unlinkSync(item.livePath);
           item.stagedMovedToLive = false;
         } catch (err) {
-          rollbackErrors.push(
-            `remove staged ${path.basename(item.livePath)}: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          if (getErrnoCode(err) !== "ENOENT") {
+            rollbackErrors.push(
+              `remove staged ${item.livePath}: ${formatErrorWithCode(err)}`,
+            );
+          }
         }
       } else {
         try {
           fsOps.unlinkSync(item.stagedTmpPath);
-        } catch {
-          // Best-effort cleanup of uncommitted temp file.
+        } catch (unlinkErr) {
+          if (getErrnoCode(unlinkErr) !== "ENOENT") {
+            cleanupFailures.push(
+              formatCleanupFailure(item.stagedTmpPath, unlinkErr),
+            );
+          }
         }
       }
     }
 
-    const commitMsg =
-      commitError instanceof Error ? commitError.message : String(commitError);
+    const details: string[] = [];
     if (rollbackErrors.length > 0) {
+      details.push(`rollback failed: ${rollbackErrors.join("; ")}`);
+    }
+    if (cleanupFailures.length > 0) {
+      details.push(`cleanup failed: ${cleanupFailures.join("; ")}`);
+    }
+    if (details.length > 0) {
       throw new Error(
-        `Failed to install Windows CLI wrappers (${commitMsg}); rollback failed: ${rollbackErrors.join("; ")}`,
+        `Failed to install Windows CLI wrappers (${formatErrorWithCode(commitError)}); ${details.join("; ")}`,
         { cause: commitError },
       );
     }
@@ -1806,21 +1970,32 @@ export function installWindowsCliWrappers(
     if (item.backupPath !== undefined) {
       try {
         fsOps.unlinkSync(item.backupPath);
-      } catch {
-        // Non-fatal backup cleanup.
+      } catch (unlinkErr) {
+        if (getErrnoCode(unlinkErr) !== "ENOENT") {
+          cleanupFailures.push(
+            formatCleanupFailure(item.backupPath, unlinkErr),
+          );
+        }
       }
     }
   }
   if (
     plan.kind === "direct" &&
     prevLauncher === "owned-file" &&
-    !anyLiveWrapperReferencesLauncher(lingerPath, lingerxPath, fsOps)
+    !isLauncherReferencedOnDisk(lingerPath, lingerxPath, fsOps)
   ) {
     try {
       fsOps.unlinkSync(launcherPath);
-    } catch {
-      // Non-fatal obsolete launcher cleanup.
+    } catch (unlinkErr) {
+      if (getErrnoCode(unlinkErr) !== "ENOENT") {
+        cleanupFailures.push(formatCleanupFailure(launcherPath, unlinkErr));
+      }
     }
+  }
+  if (cleanupFailures.length > 0) {
+    throw new Error(
+      `Windows CLI wrappers were updated, but cleanup failed: ${cleanupFailures.join("; ")}`,
+    );
   }
 
   return plan;
@@ -1836,15 +2011,17 @@ export interface CheckWindowsCliInstalledOptions {
 
 /**
  * Verifies that BOTH `linger.cmd` and `lingerx.cmd` match exact owned Linger
- * wrapper templates (including trailing `cli %*` / `%*`) AND that every
- * referenced daemon binary, `.linger-cli-launch.cjs` launcher, and Node binary
- * exists.
+ * wrapper templates (including trailing `cli %*` / `%*`), agree with each
+ * other (no split-brain after partial rollback), AND that every referenced
+ * daemon binary, `.linger-cli-launch.cjs` launcher, and Node binary exists as
+ * a regular file.
  */
 export function isWindowsCliInstalled(
   options: CheckWindowsCliInstalledOptions,
 ): boolean {
   const fsDir = options.fsTargetDir ?? options.targetDir;
   const sameHostFs = fsDir === options.targetDir;
+  let firstRaw: string | undefined;
 
   for (const wrapperPath of [options.lingerPath, options.lingerxPath]) {
     let stat: ReturnType<typeof lstatSync>;
@@ -1860,23 +2037,27 @@ export function isWindowsCliInstalled(
     } catch {
       return false;
     }
+    if (firstRaw === undefined) {
+      firstRaw = raw;
+    } else if (raw !== firstRaw) {
+      return false;
+    }
     const parsed = parseOwnedWindowsCliWrapper(raw);
     if (parsed === null || !isPurePrintableAsciiCrlf(raw)) return false;
 
     if (parsed.kind === "direct") {
-      if (parsed.daemonExpr.toLowerCase().startsWith("%~dp0")) {
-        const resolved = resolveWindowsRelativeToHost(
-          fsDir,
-          unescapeBatchPercent(parsed.daemonExpr.slice(5)),
-        );
-        if (!isExistingRegularFile(resolved)) return false;
-      } else if (sameHostFs) {
-        if (!isExistingRegularFile(unescapeBatchPercent(parsed.daemonExpr))) {
-          return false;
-        }
+      const resolvedDaemon = resolveBatchExprToHostPath(
+        parsed.daemonExpr,
+        options.targetDir,
+        fsDir,
+      );
+      if (resolvedDaemon !== undefined && !isRegularFile(resolvedDaemon)) {
+        return false;
       }
       continue;
     }
+
+    if (parsed.version === "legacy") return false;
 
     // Tier 3: verify owned non-symlink .linger-cli-launch.cjs + target + Node.
     const launcherPath = path.join(fsDir, WINDOWS_CLI_LAUNCHER_NAME);
@@ -1895,21 +2076,18 @@ export function isWindowsCliInstalled(
     }
     const parsedLauncher = parseOwnedWindowsLauncher(launcherRaw);
     if (parsedLauncher === null) return false;
-    if (sameHostFs && !isExistingRegularFile(parsedLauncher.target)) {
+    if (sameHostFs && !isRegularFile(parsedLauncher.target)) {
       return false;
     }
 
     if (parsed.bundledNodeExpr !== undefined) {
-      const bundledNode = parsed.bundledNodeExpr
-        .toLowerCase()
-        .startsWith("%~dp0")
-        ? resolveWindowsRelativeToHost(
-            fsDir,
-            unescapeBatchPercent(parsed.bundledNodeExpr.slice(5)),
-          )
-        : unescapeBatchPercent(parsed.bundledNodeExpr);
+      const bundledNode = resolveBatchExprToHostPath(
+        parsed.bundledNodeExpr,
+        options.targetDir,
+        fsDir,
+      );
       if (
-        !isExistingRegularFile(bundledNode) &&
+        !(bundledNode !== undefined && isRegularFile(bundledNode)) &&
         !findExecutableOnWindowsPath(
           parsed.defaultNodeExpr,
           options.rawPath ?? "",
@@ -1917,20 +2095,17 @@ export function isWindowsCliInstalled(
       ) {
         return false;
       }
-    } else if (parsed.defaultNodeExpr.toLowerCase().startsWith("%~dp0")) {
-      const resolvedNode = resolveWindowsRelativeToHost(
-        fsDir,
-        unescapeBatchPercent(parsed.defaultNodeExpr.slice(5)),
-      );
-      if (!isExistingRegularFile(resolvedNode)) return false;
     } else if (parsed.defaultNodeExpr.toLowerCase() === "node.exe") {
       if (!findExecutableOnWindowsPath("node.exe", options.rawPath ?? "")) {
         return false;
       }
-    } else if (sameHostFs) {
-      if (
-        !isExistingRegularFile(unescapeBatchPercent(parsed.defaultNodeExpr))
-      ) {
+    } else {
+      const resolvedNode = resolveBatchExprToHostPath(
+        parsed.defaultNodeExpr,
+        options.targetDir,
+        fsDir,
+      );
+      if (resolvedNode !== undefined && !isRegularFile(resolvedNode)) {
         return false;
       }
     }
