@@ -68,6 +68,29 @@ import {
   validateAndNormalizeCurationDraft,
 } from "./personal-pulse-v2-model";
 
+function seedTestAuth(
+  queryClient: QueryClient,
+  runtime: ReturnType<typeof createTestTeamHubRuntime>,
+  accountId = runtime.seed.identity.account.id,
+  sessionId = `sess_${accountId}`,
+) {
+  const identity = {
+    ...runtime.seed.identity,
+    account: {
+      ...runtime.seed.identity.account,
+      id: accountId,
+    },
+  };
+  queryClient.setQueryData(teamHubSessionQueryKey, {
+    account_id: accountId,
+    created_at: "2026-12-27T00:00:00Z",
+    expires_at: "2027-01-27T00:00:00Z",
+    id: sessionId,
+    identity,
+  });
+  queryClient.setQueryData(teamHubIdentityQueryKey, identity);
+}
+
 function renderStrictRoute(
   runtime: ReturnType<typeof createTestTeamHubRuntime>,
   initialPath: string,
@@ -78,6 +101,7 @@ function renderStrictRoute(
       queries: { retry: false },
     },
   });
+  seedTestAuth(queryClient, runtime);
   return render(
     <StrictMode>
       <QueryClientProvider client={queryClient}>
@@ -1072,6 +1096,7 @@ describe("Personal Pulse v2 Codex pre-flight hardening (StrictMode)", () => {
           queries: { retry: false },
         },
       });
+      seedTestAuth(queryClient, runtime);
       const router = createMemoryRouter(
         [{ element: <GoalsPage />, path: "/t/:tenantId/goals" }],
         { initialEntries: ["/t/tenant-a/goals"] },
@@ -1880,6 +1905,7 @@ describe("Personal Pulse v2 R2 closure regressions (P1-P3 under StrictMode)", ()
         queries: { retry: false },
       },
     });
+    seedTestAuth(queryClient, runtime);
 
     // 1. Goals deferred refresh vs Goal delete
     const goalsView = render(
@@ -3051,6 +3077,7 @@ describe("Personal Pulse v2 R3 closure regressions (4 P1 + 7 P2 + 1 P3 under Str
         queries: { retry: false },
       },
     });
+    seedTestAuth(qcIdeas, runtime);
     const ideasFirst = render(
       <StrictMode>
         <QueryClientProvider client={qcIdeas}>
@@ -3140,6 +3167,7 @@ describe("Personal Pulse v2 R3 closure regressions (4 P1 + 7 P2 + 1 P3 under Str
         queries: { retry: false },
       },
     });
+    seedTestAuth(qcGoals, runtime);
     const goalsFirst = render(
       <StrictMode>
         <QueryClientProvider client={qcGoals}>
@@ -3366,6 +3394,7 @@ describe("Personal Pulse v2 R3 closure regressions (4 P1 + 7 P2 + 1 P3 under Str
         queries: { retry: false },
       },
     });
+    seedTestAuth(queryClient, runtime);
     const view = render(
       <StrictMode>
         <QueryClientProvider client={queryClient}>
@@ -3851,6 +3880,1038 @@ describe("Personal Pulse v2 R3 closure regressions (4 P1 + 7 P2 + 1 P3 under Str
     expect(
       await screen.findByRole("tab", { name: /Completed \(2\)/i }),
     ).toBeVisible();
+    view.unmount();
+  });
+});
+
+describe("Personal Pulse v2 R4 closure regressions (3 P1 + 6 P2 + 2 P3 under StrictMode)", () => {
+  it("R4 P1-1: rejects offline deletion, capture, and delegation attempted before auth hydrates after a mounted clear (0 cross-account writes under Account B)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let currentAccount: "acc-a" | "acc-b" = "acc-a";
+    const deletedIdeaCalls: Array<{ account: string; ideaId: string }> = [];
+    const createdIdeaCalls: Array<{ account: string; title: string }> = [];
+    const delegatedMessageCalls: Array<{
+      account: string;
+      roomId: string;
+      text: string;
+    }> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (): PersonalIdeaListResponse => ({
+        counts: { dismissed: 0, fresh: 1, incubating: 0, promoted: 0 },
+        items: [
+          makeIdea(tenantId, {
+            id: `idea_${currentAccount}`,
+            run_prompt: `Private prompt for ${currentAccount}`,
+            title: `Private Idea ${currentAccount}`,
+          }),
+        ],
+      }),
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
+      (req) => {
+        deletedIdeaCalls.push({
+          account: currentAccount,
+          ideaId: req.params.ideaId ?? "",
+        });
+        return new Response(null, { status: 204 });
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (req) => {
+        const body = req.body as { title?: string };
+        createdIdeaCalls.push({
+          account: currentAccount,
+          title: body.title ?? "",
+        });
+        return makeIdea(tenantId, {
+          id: "idea_new",
+          title: body.title ?? "",
+        });
+      },
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+      agent: { display_name: "Another Me", id: `agt_${currentAccount}` },
+      room_id: `room_${currentAccount}`,
+    }));
+    runtime.server.on("POST", "/v0/rooms/{roomId}/messages", (req) => {
+      const body = req.body as { segments?: Array<{ text?: string }> };
+      delegatedMessageCalls.push({
+        account: currentAccount,
+        roomId: req.params.roomId ?? "",
+        text: body.segments?.[0]?.text ?? "",
+      });
+      return {
+        created_at: "2026-12-28T00:00:00Z",
+        id: "msg_1",
+        room_id: req.params.roomId ?? "",
+      };
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    seedTestAuth(queryClient, runtime, "acc-a", "sess-a");
+
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/ideas`]}>
+              <Routes>
+                <Route element={<IdeasPage />} path="/t/:tenantId/ideas" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByText("Private Idea acc-a")).toBeVisible();
+
+    try {
+      // Case A: Clear mounted QueryClient WITHOUT hydrating auth yet (unresolved principal)
+      // Pre-auth reads and writes are both blocked until the next account hydrates.
+      act(() => {
+        queryClient.clear();
+      });
+      await waitFor(() => {
+        expect(screen.queryByText("Private Idea acc-a")).toBeNull();
+      });
+
+      // Go offline and attempt capture with unresolved post-clear ownership -> rejected
+      onlineManager.setOnline(false);
+      const captureInputPostClear = screen.getByPlaceholderText(
+        /Jot down a quick idea/i,
+      );
+      fireEvent.change(captureInputPostClear, {
+        target: { value: "A post-clear private note" },
+      });
+      fireEvent.submit(captureInputPostClear.closest("form")!);
+
+      // Hydrate Account B and resume online -> ZERO cross-account writes!
+      currentAccount = "acc-b";
+      act(() => {
+        seedTestAuth(queryClient, runtime, "acc-b", "sess-b");
+        onlineManager.setOnline(true);
+      });
+      await queryClient.resumePausedMutations();
+      expect(await screen.findByText("Private Idea acc-b")).toBeVisible();
+      expect(createdIdeaCalls).toEqual([]);
+
+      // Case B: Un-hydrated cold QueryClient where A's Ideas loaded BEFORE auth hydrated ->
+      // attempting offline capture, delegation, and deletion MUST all reject synchronously!
+      view.unmount();
+      currentAccount = "acc-a";
+      const coldQc = new QueryClient({
+        defaultOptions: {
+          mutations: { retry: false },
+          queries: { retry: false },
+        },
+      });
+      const coldView = render(
+        <StrictMode>
+          <QueryClientProvider client={coldQc}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter initialEntries={[`/t/${tenantId}/ideas`]}>
+                <Routes>
+                  <Route element={<IdeasPage />} path="/t/:tenantId/ideas" />
+                </Routes>
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      expect(await screen.findByText("Private Idea acc-a")).toBeVisible();
+
+      onlineManager.setOnline(false);
+      const captureInput = screen.getByPlaceholderText(
+        /Jot down a quick idea/i,
+      );
+      fireEvent.change(captureInput, { target: { value: "A private note" } });
+      fireEvent.submit(captureInput.closest("form")!);
+
+      const cardA = screen.getByTestId("idea-card-idea_acc-a");
+      fireEvent.click(within(cardA).getByTestId("idea-delegate-btn"));
+      fireEvent.click(
+        within(cardA).getByRole("button", {
+          name: /Delete.*Private Idea acc-a/i,
+        }),
+      );
+      const maybeDialog = screen.queryByRole("dialog");
+      if (maybeDialog) {
+        fireEvent.click(
+          within(maybeDialog).getByRole("button", { name: /^Delete$/i }),
+        );
+      }
+
+      // Now hydrate Account B and resume online -> ZERO cross-account writes!
+      currentAccount = "acc-b";
+      act(() => {
+        seedTestAuth(coldQc, runtime, "acc-b", "sess-b");
+        onlineManager.setOnline(true);
+      });
+      await coldQc.resumePausedMutations();
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(deletedIdeaCalls).toEqual([]);
+      expect(createdIdeaCalls).toEqual([]);
+      expect(delegatedMessageCalls).toEqual([]);
+      coldView.unmount();
+    } finally {
+      onlineManager.setOnline(true);
+      view.unmount();
+    }
+  });
+
+  it("R4 P1-2: rebinds passive observers to recreated Session/Identity queries across 300s, preserves mismatch guard until reconciliation, and cleans up on unmount", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let createPosts = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (): PersonalIdeaListResponse => ({
+        counts: { dismissed: 0, fresh: 1, incubating: 0, promoted: 0 },
+        items: [makeIdea(tenantId, { id: "idea_1", title: "Pinned Idea" })],
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      () => {
+        createPosts += 1;
+        return makeIdea(tenantId, { id: "idea_post", title: "Should Block" });
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { gcTime: 300_000, retry: false },
+      },
+    });
+    seedTestAuth(queryClient, runtime, "acc-a", "sess-a");
+
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/ideas`]}>
+              <Routes>
+                <Route element={<IdeasPage />} path="/t/:tenantId/ideas" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByText("Pinned Idea")).toBeVisible();
+
+    vi.useFakeTimers();
+    try {
+      // Remove and recreate BOTH auth queries with disagreeing accounts (session A, identity B)
+      act(() => {
+        queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
+        queryClient.removeQueries({ queryKey: teamHubIdentityQueryKey });
+        queryClient.setQueryData(teamHubSessionQueryKey, {
+          account_id: "acc-a",
+          created_at: "2026-12-27T00:00:00Z",
+          expires_at: "2027-01-27T00:00:00Z",
+          id: "sess-a",
+        });
+        queryClient.setQueryData(teamHubIdentityQueryKey, {
+          account: {
+            created_at: "2026-12-01T00:00:00Z",
+            display_name: "Account B",
+            email: "b@example.test",
+            id: "acc-b",
+            updated_at: "2026-12-01T00:00:00Z",
+          },
+          actors: [],
+        });
+      });
+
+      const sessionQuery = queryClient
+        .getQueryCache()
+        .find({ exact: true, queryKey: teamHubSessionQueryKey });
+      const identityQuery = queryClient
+        .getQueryCache()
+        .find({ exact: true, queryKey: teamHubIdentityQueryKey });
+      expect(sessionQuery?.getObserversCount()).toBe(1);
+      expect(identityQuery?.getObserversCount()).toBe(1);
+
+      // Advance past 300s GC window -> BOTH replacement queries remain pinned!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300_005);
+      });
+      expect(queryClient.getQueryData(teamHubSessionQueryKey)).toBeDefined();
+      expect(queryClient.getQueryData(teamHubIdentityQueryKey)).toBeDefined();
+
+      // Even if manually evicted, mismatch guard stays active and blocks writes
+      act(() => {
+        queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
+        queryClient.removeQueries({ queryKey: teamHubIdentityQueryKey });
+      });
+      const captureInput = screen.getByPlaceholderText(
+        /Jot down a quick idea/i,
+      );
+      fireEvent.change(captureInput, { target: { value: "Blocked write" } });
+      fireEvent.submit(captureInput.closest("form")!);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(createPosts).toBe(0);
+
+      // Unmount cleans up all passive observers
+      view.unmount();
+      const postUnmountSession = queryClient
+        .getQueryCache()
+        .find({ exact: true, queryKey: teamHubSessionQueryKey });
+      expect(postUnmountSession?.getObserversCount() ?? 0).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("R4 P2-1: late Spawn Work Item response never resurrects a deleted Goal or restores its inspector", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let deleted = false;
+    let resolveSpawn!: (res: {
+      goal: PersonalGoal;
+      work_item: { id: string; number: number; status: string; title: string };
+    }) => void;
+
+    const goal = makeGoal(tenantId, {
+      contract_locked: false,
+      id: "goal_spawn_del",
+      title: "Goal To Delete After Spawn",
+    });
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (): PersonalGoalListResponse => ({
+        items: deleted ? [] : [goal],
+        recommendations: [],
+        summary: {
+          achieved: 0,
+          active: deleted ? 0 : 1,
+          locked_contracts: 0,
+          total_checkpoints: 1,
+          verified_checkpoints: 0,
+        },
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item",
+      async () =>
+        await new Promise((resolve) => {
+          resolveSpawn = resolve;
+        }),
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      () => {
+        deleted = true;
+        return new Response(null, { status: 204 });
+      },
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/goals`);
+    const inspector = await screen.findByTestId("goal-coach-inspector");
+
+    // 1. Trigger deferred Spawn Work Item
+    fireEvent.click(
+      within(inspector).getByRole("button", {
+        name: /Let assistant move it forward/i,
+      }),
+    );
+    await waitFor(() => expect(resolveSpawn).toBeDefined());
+
+    // 2. Delete the Goal and let empty list refetch complete
+    fireEvent.click(
+      within(inspector).getByRole("button", { name: /Delete goal/i }),
+    );
+    const dlg = await screen.findByRole("dialog");
+    fireEvent.click(within(dlg).getByRole("button", { name: /Delete Goal/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("goal-coach-inspector")).toBeNull();
+    });
+
+    // 3. Resolve older Spawn response -> deleted Goal MUST stay absent & inspector closed!
+    await act(async () => {
+      resolveSpawn({
+        goal,
+        work_item: {
+          id: "wi_late",
+          number: 99,
+          status: "open",
+          title: "Late work item",
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId("goal-coach-inspector")).toBeNull();
+    expect(screen.queryByText("Goal To Delete After Spawn")).toBeNull();
+    view.unmount();
+  });
+
+  it("R4 P2-2: propagates own successful contract_revision into preserved newer Goal brief and boundaries drafts while still warning on external updates", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let currentRev = 1;
+    const sentRevisions: Array<number | undefined> = [];
+    let resolvePatch: ((goal: PersonalGoal) => void) | undefined;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (): PersonalGoalListResponse => ({
+        items: [
+          makeGoal(tenantId, {
+            contract_locked: false,
+            contract_revision: currentRev,
+            id: "goal_rev_prop",
+            title: `Goal Rev ${currentRev}`,
+          }),
+        ],
+        recommendations: [],
+        summary: {
+          achieved: 0,
+          active: 1,
+          locked_contracts: 0,
+          total_checkpoints: 1,
+          verified_checkpoints: 0,
+        },
+      }),
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      async (req) => {
+        const body = req.body as {
+          boundaries?: { write_policy?: string };
+          expected_contract_revision?: number;
+          title?: string;
+        };
+        sentRevisions.push(body.expected_contract_revision);
+        if (body.expected_contract_revision !== currentRev) {
+          return teamHubErrorResponse(
+            409,
+            "GOAL_CONTRACT_REVISION_CONFLICT",
+            "stale",
+          );
+        }
+        return await new Promise<PersonalGoal>((resolve) => {
+          resolvePatch = resolve;
+        });
+      },
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/goals`);
+    const inspector = await screen.findByTestId("goal-coach-inspector");
+
+    // (a) Goal brief: save V1 (rev 1), type V2 while pending, resolve V1 -> rev 2
+    fireEvent.click(
+      within(inspector).getByRole("button", { name: /Edit brief/i }),
+    );
+    const titleInput = within(inspector).getByDisplayValue("Goal Rev 1");
+    fireEvent.change(titleInput, { target: { value: "Brief V1" } });
+    fireEvent.click(within(inspector).getByRole("button", { name: /^Save$/i }));
+    await waitFor(() => expect(resolvePatch).toBeDefined());
+    const finishBriefV1 = resolvePatch!;
+    resolvePatch = undefined;
+    fireEvent.change(titleInput, { target: { value: "Brief V2" } });
+
+    currentRev = 2;
+    await act(async () => {
+      finishBriefV1(
+        makeGoal(tenantId, {
+          contract_locked: false,
+          contract_revision: 2,
+          id: "goal_rev_prop",
+          title: "Brief V1",
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    // V2 retained, ZERO false external-update warning, next save sends rev 2 and succeeds!
+    expect(titleInput).toHaveValue("Brief V2");
+    expect(within(inspector).queryByText(/updated elsewhere/i)).toBeNull();
+    const briefSave2 = within(inspector).getByRole("button", {
+      name: /^Save$/i,
+    });
+    await waitFor(() => expect(briefSave2).not.toBeDisabled());
+    fireEvent.click(briefSave2);
+    await waitFor(() => expect(resolvePatch).toBeDefined());
+    const finishBriefV2 = resolvePatch!;
+    resolvePatch = undefined;
+    currentRev = 3;
+    await act(async () => {
+      finishBriefV2(
+        makeGoal(tenantId, {
+          contract_locked: false,
+          contract_revision: 3,
+          id: "goal_rev_prop",
+          title: "Brief V2",
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(sentRevisions.slice(0, 2)).toEqual([1, 2]);
+
+    // (b) Goal boundaries: save V1 (rev 3), type V2 while pending, resolve V1 -> rev 4
+    fireEvent.click(screen.getByTestId("goal-advanced-constraints-toggle"));
+    fireEvent.click(screen.getByTestId("goal-boundaries-edit-btn"));
+    const policyInput = within(
+      screen.getByTestId("goal-advanced-constraints"),
+    ).getByLabelText(/Write policy guardrail/i);
+    fireEvent.change(policyInput, { target: { value: "Policy V1" } });
+    const bSave1 = within(
+      screen.getByTestId("goal-advanced-constraints"),
+    ).getByRole("button", { name: /^Save$/i });
+    await waitFor(() => expect(bSave1).not.toBeDisabled());
+    fireEvent.click(bSave1);
+    await waitFor(() => expect(resolvePatch).toBeDefined());
+    const finishBoundV1 = resolvePatch!;
+    resolvePatch = undefined;
+    fireEvent.change(policyInput, { target: { value: "Policy V2" } });
+
+    currentRev = 4;
+    await act(async () => {
+      finishBoundV1(
+        makeGoal(tenantId, {
+          boundaries: { write_policy: "Policy V1" },
+          contract_locked: false,
+          contract_revision: 4,
+          id: "goal_rev_prop",
+          title: "Brief V2",
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(policyInput).toHaveValue("Policy V2");
+    expect(
+      within(screen.getByTestId("goal-advanced-constraints")).queryByText(
+        /updated elsewhere/i,
+      ),
+    ).toBeNull();
+    const bSave2 = within(
+      screen.getByTestId("goal-advanced-constraints"),
+    ).getByRole("button", { name: /^Save$/i });
+    await waitFor(() => expect(bSave2).not.toBeDisabled());
+    fireEvent.click(bSave2);
+    await waitFor(() => expect(resolvePatch).toBeDefined());
+    const finishBoundV2 = resolvePatch!;
+    resolvePatch = undefined;
+    currentRev = 5;
+    await act(async () => {
+      finishBoundV2(
+        makeGoal(tenantId, {
+          boundaries: { write_policy: "Policy V2" },
+          contract_locked: false,
+          contract_revision: 5,
+          id: "goal_rev_prop",
+          title: "Brief V2",
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(sentRevisions).toEqual([1, 2, 3, 4]);
+    view.unmount();
+  });
+
+  it("R4 P2-3: failed background curation refetch preserves the open editable draft, shows an alert with Retry, and retries via Moments Refresh", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let shouldFailCuration = false;
+    let curationGets = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => makeEdition(tenantId),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      () => {
+        curationGets += 1;
+        if (shouldFailCuration) {
+          return teamHubErrorResponse(500, "INTERNAL", "curation bg failed");
+        }
+        return makeCuration({ focus_prompt: "Hydrated Focus" });
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    seedTestAuth(queryClient, runtime);
+
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/moments`]}>
+              <Routes>
+                <Route element={<MomentsPage />} path="/t/:tenantId/moments" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByText("Hydrated Focus")).toBeVisible();
+    fireEvent.click(screen.getByTestId("pulse-curation-toggle"));
+    const focusInput = screen.getByTestId("pulse-curation-focus-input");
+    fireEvent.change(focusInput, { target: { value: "Unsaved User Edit" } });
+
+    // Trigger a failing background refetch (as happens during feedback revalidation)
+    const getsBeforeFail = curationGets;
+    shouldFailCuration = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["personal-pulse", "curation", tenantId],
+      });
+    });
+    await waitFor(() => expect(curationGets).toBeGreaterThan(getsBeforeFail));
+
+    // Editor stays open with unsaved user draft intact AND shows error alert + Retry
+    expect(screen.getByTestId("pulse-curation-focus-input")).toHaveValue(
+      "Unsaved User Edit",
+    );
+    const curationBar = screen.getByTestId("pulse-curation-bar");
+    expect(await within(curationBar).findByRole("alert")).toBeVisible();
+    expect(screen.getByTestId("pulse-curation-retry")).toBeVisible();
+
+    // Moments Refresh ALSO retries failed background curation!
+    const getsBeforeRefresh = curationGets;
+    shouldFailCuration = false;
+    fireEvent.click(screen.getByTestId("moments-refresh-btn"));
+    await waitFor(() =>
+      expect(curationGets).toBeGreaterThan(getsBeforeRefresh),
+    );
+    await waitFor(() =>
+      expect(within(curationBar).queryByRole("alert")).toBeNull(),
+    );
+    expect(screen.getByTestId("pulse-curation-focus-input")).toHaveValue(
+      "Unsaved User Edit",
+    );
+    view.unmount();
+  });
+
+  it("R4 P2-4: preserves opaque 160-code-point topic_signature including leading and trailing whitespace without trimming", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const opaque160 = ` ${"\u{1f525}".repeat(158)} `;
+    expect(countCodePoints(opaque160)).toBe(160);
+    const feedbackBodies: Array<Record<string, unknown>> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () =>
+        makeEdition(tenantId, {
+          moments: [
+            {
+              category: "needs_you",
+              key: "moment:opaque_ws",
+              kind: "work_running",
+              source_label: "Meetings",
+              summary: "Opaque signature card",
+              timestamp: "2026-12-27T08:00:00Z",
+              title: "Opaque WS Signature",
+              topic_signature: opaque160,
+            },
+          ],
+          overflow_moments: [],
+        }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      () => makeCuration(),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/moments/feedback",
+      (req): PersonalMomentFeedbackResponse => {
+        feedbackBodies.push(req.body as Record<string, unknown>);
+        return {
+          action: "stay_silent",
+          moment_key: "moment:opaque_ws",
+          recorded_clue: true,
+          saved_to_pocket_note: false,
+          updated_at: "2026-12-27T09:00:00Z",
+        };
+      },
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/moments`);
+    expect(await screen.findByText("Opaque WS Signature")).toBeVisible();
+    fireEvent.click(screen.getByTestId("moment-less-like-this"));
+    await waitFor(() => expect(feedbackBodies).toHaveLength(1));
+    expect(feedbackBodies[0]?.topic_signature).toBe(opaque160);
+    expect(countCodePoints(String(feedbackBodies[0]?.topic_signature))).toBe(
+      160,
+    );
+    view.unmount();
+  });
+
+  it("R4 P2-5: out-of-order curation PUT response across Moments remount never overwrites newer saved preferences", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let persistedFocus = "Initial";
+    let resolveFirstPut!: (c: PersonalPulseCuration) => void;
+    let putCount = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => makeEdition(tenantId),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      () => makeCuration({ focus_prompt: persistedFocus }),
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      async (req) => {
+        putCount += 1;
+        const body = req.body as { focus_prompt?: string };
+        const nextFocus = body.focus_prompt ?? "";
+        if (putCount === 1) {
+          return await new Promise<PersonalPulseCuration>((resolve) => {
+            resolveFirstPut = resolve;
+          });
+        }
+        persistedFocus = nextFocus;
+        return makeCuration({ focus_prompt: nextFocus });
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    seedTestAuth(queryClient, runtime);
+
+    const mountMoments = () =>
+      render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter initialEntries={[`/t/${tenantId}/moments`]}>
+                <Routes>
+                  <Route
+                    element={<MomentsPage />}
+                    path="/t/:tenantId/moments"
+                  />
+                </Routes>
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+    // 1. Submit deferred PUT #1 ("First")
+    const view1 = mountMoments();
+    expect(await screen.findByText("Initial")).toBeVisible();
+    fireEvent.click(screen.getByTestId("pulse-curation-toggle"));
+    fireEvent.change(screen.getByTestId("pulse-curation-focus-input"), {
+      target: { value: "First" },
+    });
+    fireEvent.click(screen.getByTestId("pulse-curation-save"));
+    await waitFor(() => expect(resolveFirstPut).toBeDefined());
+    view1.unmount();
+
+    // 2. Remount Moments and save PUT #2 ("Second") immediately
+    const view2 = mountMoments();
+    expect(await screen.findByText("Initial")).toBeVisible();
+    fireEvent.click(screen.getByTestId("pulse-curation-toggle"));
+    fireEvent.change(screen.getByTestId("pulse-curation-focus-input"), {
+      target: { value: "Second" },
+    });
+    fireEvent.click(screen.getByTestId("pulse-curation-save"));
+    expect(await screen.findByText("Second")).toBeVisible();
+
+    // 3. Resolve older PUT #1 -> cache and reopened editor MUST remain "Second"!
+    await act(async () => {
+      resolveFirstPut(makeCuration({ focus_prompt: "First" }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Second")).toBeVisible();
+    fireEvent.click(screen.getByTestId("pulse-curation-toggle"));
+    expect(screen.getByTestId("pulse-curation-focus-input")).toHaveValue(
+      "Second",
+    );
+    view2.unmount();
+  });
+
+  it("R4 P2-6: Undo immediately closes and invalidates an open standing-rule draft so acknowledge+promote_to_rule can never be submitted", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const feedbackPayloads: Array<{
+      action?: string;
+      promote_to_rule?: boolean;
+    }> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => makeEdition(tenantId),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      () => makeCuration(),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/moments/feedback",
+      (req): PersonalMomentFeedbackResponse => {
+        const body = req.body as {
+          action?: PersonalMomentFeedbackResponse["action"];
+          promote_to_rule?: boolean;
+        };
+        feedbackPayloads.push(body);
+        return {
+          action: body.action ?? "acknowledge",
+          moment_key: "moment:alex_reply",
+          recorded_clue: true,
+          saved_to_pocket_note: false,
+          updated_at: "2026-12-27T09:00:00Z",
+        };
+      },
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/moments`);
+    expect(
+      await screen.findByText("Reply to Alex on migration window"),
+    ).toBeVisible();
+
+    // 1. Click Less like this -> open standing-rule draft -> edit rule text
+    fireEvent.click(screen.getByTestId("moment-less-like-this"));
+    const saveAsRuleBtn = await screen.findByRole("button", {
+      name: /Keep as standing rule/i,
+    });
+    fireEvent.click(saveAsRuleBtn);
+    const ruleInput = await screen.findByPlaceholderText(/Standing rule/i);
+    fireEvent.change(ruleInput, { target: { value: "Quiet migration noise" } });
+
+    // 2. Click Undo -> standing-rule draft MUST close immediately; no acknowledge+promote_to_rule!
+    fireEvent.click(screen.getByRole("button", { name: /^Undo$/i }));
+    await waitFor(() => {
+      expect(screen.queryByPlaceholderText(/Standing rule/i)).toBeNull();
+    });
+    expect(screen.queryByRole("button", { name: /Save rule/i })).toBeNull();
+    await waitFor(() => expect(feedbackPayloads).toHaveLength(2));
+    expect(feedbackPayloads[1]).toMatchObject({
+      action: "acknowledge",
+      promote_to_rule: false,
+    });
+    view.unmount();
+  });
+
+  it("R4 P3-1: disables Mark read header button and handler during same-day placeholder loading", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let seenPosts = 0;
+    let resolveNeedsYou!: (edition: PersonalMomentsEdition) => void;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      async (req) => {
+        if (req.query.get("category") === "needs_you") {
+          return await new Promise<PersonalMomentsEdition>((resolve) => {
+            resolveNeedsYou = resolve;
+          });
+        }
+        return makeEdition(tenantId, { new_count: 2 });
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      () => makeCuration(),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/moments/seen",
+      () => {
+        seenPosts += 1;
+        return { last_seen_at: "2026-12-27T09:00:00Z" };
+      },
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/moments`);
+    const markReadBtn = await screen.findByRole("button", {
+      name: /Mark read/i,
+    });
+    expect(markReadBtn).not.toBeDisabled();
+
+    // Switch to Needs you (deferred same-day placeholder load)
+    fireEvent.click(screen.getByRole("tab", { name: /Needs you/i }));
+    await waitFor(() => expect(resolveNeedsYou).toBeDefined());
+    expect(markReadBtn).toBeDisabled();
+    fireEvent.click(markReadBtn);
+    expect(seenPosts).toBe(0);
+
+    // Resolve with 0 new items -> button disappears, still 0 POSTs
+    await act(async () => {
+      resolveNeedsYou(makeEdition(tenantId, { new_count: 0 }));
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /Mark read/i })).toBeNull(),
+    );
+    expect(seenPosts).toBe(0);
+    view.unmount();
+  });
+
+  it("R4 P3-2: updates positive cached Goal summaries coherently so marking the last active Goal achieved immediately updates counts when switching to Paused", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let achieved = false;
+    let deferActiveRefetch = false;
+    const activeRefetchResolvers: Array<
+      (res: PersonalGoalListResponse) => void
+    > = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      async (req) => {
+        const status = req.query.get("status") ?? "all";
+        if (status === "active" && deferActiveRefetch) {
+          return await new Promise<PersonalGoalListResponse>((resolve) => {
+            activeRefetchResolvers.push(resolve);
+          });
+        }
+        if (status === "paused") {
+          return {
+            items: [],
+            recommendations: [],
+            summary: {
+              achieved: 0,
+              active: 0,
+              locked_contracts: 0,
+              total_checkpoints: 0,
+              verified_checkpoints: 0,
+            },
+          };
+        }
+        return {
+          items: achieved
+            ? []
+            : [
+                makeGoal(tenantId, {
+                  contract_locked: false,
+                  id: "goal_last_active",
+                  status: "active",
+                  title: "Last Active Goal",
+                }),
+              ],
+          recommendations: [],
+          summary: {
+            achieved: achieved ? 1 : 0,
+            active: achieved ? 0 : 1,
+            locked_contracts: 0,
+            total_checkpoints: 1,
+            verified_checkpoints: 0,
+          },
+        };
+      },
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      () => {
+        achieved = true;
+        return makeGoal(tenantId, {
+          contract_locked: false,
+          id: "goal_last_active",
+          status: "achieved",
+          title: "Last Active Goal",
+        });
+      },
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/goals`);
+    expect(
+      await screen.findByRole("tab", { name: /^In progress \(1\)$/i }),
+    ).toBeVisible();
+
+    // Defer the post-PATCH active refetch, mark achieved, then immediately switch to Paused
+    deferActiveRefetch = true;
+    fireEvent.click(
+      within(screen.getByTestId("goal-coach-inspector")).getByRole("button", {
+        name: /Mark achieved/i,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: /^In progress$/i })).toBeVisible(),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: /^Paused$/i }));
+
+    // Must NOT show stale "In progress (1)"; must show In progress (0) & Completed (1)
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("tab", { name: /^In progress \(1\)$/i }),
+      ).toBeNull();
+      expect(screen.getByRole("tab", { name: /^In progress$/i })).toBeVisible();
+      expect(
+        screen.getByRole("tab", { name: /^Completed \(1\)$/i }),
+      ).toBeVisible();
+    });
+
+    // Cleanly settle any deferred refetch
+    await act(async () => {
+      for (const resolve of activeRefetchResolvers) {
+        resolve({
+          items: [],
+          recommendations: [],
+          summary: {
+            achieved: 1,
+            active: 0,
+            locked_contracts: 0,
+            total_checkpoints: 1,
+            verified_checkpoints: 0,
+          },
+        });
+      }
+      await Promise.resolve();
+    });
     view.unmount();
   });
 });

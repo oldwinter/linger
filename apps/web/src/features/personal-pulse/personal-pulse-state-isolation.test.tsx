@@ -10,6 +10,10 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import { clearToasts } from "@/components/ui/toast-store";
+import {
+  teamHubIdentityQueryKey,
+  teamHubSessionQueryKey,
+} from "@/features/rooms/bootstrap-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -37,9 +41,28 @@ function deferred<T>() {
 }
 
 function createClient() {
-  return new QueryClient({
+  const client = new QueryClient({
     defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
   });
+  const identity = {
+    account: {
+      created_at: "2026-12-01T00:00:00Z",
+      display_name: "Isolation User",
+      email: "iso@example.test",
+      id: "acc_iso_default",
+      updated_at: "2026-12-01T00:00:00Z",
+    },
+    actors: [],
+  };
+  client.setQueryData(teamHubSessionQueryKey, {
+    account_id: "acc_iso_default",
+    created_at: "2026-12-27T00:00:00Z",
+    expires_at: "2027-01-27T00:00:00Z",
+    id: "sess_iso_default",
+    identity,
+  });
+  client.setQueryData(teamHubIdentityQueryKey, identity);
+  return client;
 }
 
 function makeEdition(tenantId: string): PersonalMomentsEdition {

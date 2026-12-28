@@ -668,7 +668,7 @@ function GoalBoundariesPanel({
 }: {
   readonly goal: PersonalGoal;
   readonly isMutating: boolean;
-  readonly onUpdate: (body: GoalUpdateBody) => Promise<boolean>;
+  readonly onUpdate: (body: GoalUpdateBody) => Promise<PersonalGoal | null>;
 }) {
   const { t } = useTranslation();
   const boundaries = goal.boundaries ?? {};
@@ -717,22 +717,30 @@ function GoalBoundariesPanel({
     saveInFlightRef.current = true;
     const reqGoalId = goal.id;
     const submittedGen = draftGenRef.current;
+    const submittedRevision = draft.contractRevision;
     try {
-      const ok = await onUpdate({
+      const savedGoal = await onUpdate({
         boundaries: {
           budget_cap: truncateCodePoints(draft.budgetCap, 120) || undefined,
           notes: truncateCodePoints(draft.notes, 400) || undefined,
           quiet_hours: truncateCodePoints(draft.quietHours, 80) || undefined,
           write_policy: truncateCodePoints(draft.writePolicy, 120) || undefined,
         },
-        expected_contract_revision: draft.contractRevision,
+        expected_contract_revision: submittedRevision,
       });
-      if (
-        ok &&
-        activeGoalIdRef.current === reqGoalId &&
-        draftGenRef.current === submittedGen
-      ) {
-        setDraft(null);
+      if (savedGoal && activeGoalIdRef.current === reqGoalId) {
+        if (draftGenRef.current === submittedGen) {
+          setDraft(null);
+        } else {
+          // Propagate our own committed contract_revision into a newer local
+          // draft whose baseline was submittedRevision, while keeping genuine
+          // external revision bumps visible as conflicts.
+          setDraft((cur) =>
+            cur && cur.contractRevision === submittedRevision
+              ? { ...cur, contractRevision: savedGoal.contract_revision }
+              : cur,
+          );
+        }
       }
     } finally {
       if (activeGoalIdRef.current === reqGoalId) {
@@ -742,7 +750,7 @@ function GoalBoundariesPanel({
   }
 
   const isStaleDraft =
-    draft !== null && draft.contractRevision !== goal.contract_revision;
+    draft !== null && goal.contract_revision > draft.contractRevision;
 
   return (
     <div className="rounded-xl border border-border bg-card p-3.5">
@@ -919,12 +927,12 @@ export function GoalAdvancedConstraints({
 }: {
   readonly goal: PersonalGoal;
   readonly isMutating: boolean;
-  readonly onUpdate: (body: GoalUpdateBody) => Promise<boolean>;
+  readonly onUpdate: (body: GoalUpdateBody) => Promise<PersonalGoal | null>;
   readonly onVerifyCheckpoint: (input: {
     readonly checkpointId: string;
     readonly evidenceNote?: string;
     readonly verified: boolean;
-  }) => Promise<boolean>;
+  }) => Promise<PersonalGoal | null>;
 }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);

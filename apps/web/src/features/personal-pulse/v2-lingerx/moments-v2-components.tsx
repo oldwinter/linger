@@ -41,9 +41,11 @@ import type {
 import { personalPulseV2Messages as v2m } from "./personal-pulse-v2.messages";
 import {
   CURATION_FOCUS_PROMPT_MAX_CODE_POINTS,
+  type PromotableMomentFeedbackAction,
   clampMorningHour,
   countCodePoints,
   formatMorningHour,
+  isPromotableMomentFeedbackAction,
   localizeHumanSourceMessage,
   normalizeCurationState,
   resolveBrowserTimeZone,
@@ -321,6 +323,49 @@ function CurationBarEditor({
   );
 }
 
+function CurationErrorBanner({
+  isRetrying,
+  onRetryLoad,
+  variant,
+}: {
+  readonly isRetrying: boolean;
+  readonly onRetryLoad?: () => void;
+  readonly variant: "inline" | "standalone";
+}) {
+  const { t } = useTranslation();
+  return (
+    <div
+      className={
+        variant === "inline"
+          ? "flex flex-wrap items-center justify-between gap-2 border-t border-destructive/20 bg-destructive/5 px-4 py-2"
+          : "flex flex-wrap items-center justify-between gap-2"
+      }
+    >
+      <span
+        className="inline-flex min-w-0 items-center gap-2 text-xs text-destructive [overflow-wrap:anywhere]"
+        role="alert"
+      >
+        <Icon className="shrink-0" icon={AlertCircleIcon} size={14} />
+        {t(v2m.curationLoadError)}
+      </span>
+      {onRetryLoad ? (
+        <Button
+          className="rounded-lg"
+          data-testid="pulse-curation-retry"
+          data-voice-risk="confirm"
+          loading={isRetrying}
+          onClick={onRetryLoad}
+          size="compact"
+          tone="secondary"
+          type="button"
+        >
+          {t(v2m.curationRetryButton)}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
 export function CurationBar({
   curation,
   curationError = false,
@@ -495,29 +540,11 @@ export function CurationBar({
         className="rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-2.5"
         data-testid="pulse-curation-bar"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span
-            className="inline-flex min-w-0 items-center gap-2 text-xs text-destructive [overflow-wrap:anywhere]"
-            role="alert"
-          >
-            <Icon className="shrink-0" icon={AlertCircleIcon} size={14} />
-            {t(v2m.curationLoadError)}
-          </span>
-          {onRetryLoad ? (
-            <Button
-              className="rounded-lg"
-              data-testid="pulse-curation-retry"
-              data-voice-risk="confirm"
-              loading={isRetrying}
-              onClick={onRetryLoad}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              {t(v2m.curationRetryButton)}
-            </Button>
-          ) : null}
-        </div>
+        <CurationErrorBanner
+          isRetrying={isRetrying}
+          onRetryLoad={onRetryLoad}
+          variant="standalone"
+        />
       </section>
     );
   }
@@ -598,6 +625,14 @@ export function CurationBar({
           </Button>
         </div>
       </div>
+
+      {curationReady && curationError ? (
+        <CurationErrorBanner
+          isRetrying={isRetrying}
+          onRetryLoad={onRetryLoad}
+          variant="inline"
+        />
+      ) : null}
 
       {curationReady && editorState.expanded ? (
         <CurationBarEditor
@@ -721,6 +756,7 @@ function MomentSourcesPanel({
 }
 
 export interface PromotingRuleState {
+  readonly action: PromotableMomentFeedbackAction;
   readonly day: string;
   readonly draft: string;
   readonly draftGen: number;
@@ -759,11 +795,12 @@ function MomentFeedbackFooter({
   readonly onPromoteRuleDraftChange: (value: string) => void;
   readonly onPromoteRuleSubmit: (
     item: PersonalMomentItem,
-    action: PersonalMomentFeedbackAction,
+    action: PromotableMomentFeedbackAction,
     rule: PromotingRuleState,
   ) => void;
   readonly onStartPromoteRule: (
     item: PersonalMomentItem,
+    action: PromotableMomentFeedbackAction,
     draft: string,
   ) => void;
   readonly promotingRule: PromotingRuleState | null;
@@ -776,7 +813,11 @@ function MomentFeedbackFooter({
     typeof item.topic_signature === "string" ? item.topic_signature : "";
   const isPromotingThisItem =
     !actionsDisabled &&
+    Boolean(feedbackNotice.canPromoteRule) &&
+    !feedbackNotice.isError &&
     promotingRule !== null &&
+    isPromotableMomentFeedbackAction(feedbackNotice.action) &&
+    promotingRule.action === feedbackNotice.action &&
     promotingRule.day === editionDay &&
     promotingRule.editionIdentity === editionIdentity &&
     promotingRule.key === item.key &&
@@ -818,20 +859,27 @@ function MomentFeedbackFooter({
             </button>
           ) : null}
 
-          {feedbackNotice.canPromoteRule && !isPromotingThisItem ? (
+          {feedbackNotice.canPromoteRule &&
+          isPromotableMomentFeedbackAction(feedbackNotice.action) &&
+          !isPromotingThisItem ? (
             <button
               className="rounded px-1.5 py-0.5 text-[11px] font-medium text-foreground underline underline-offset-2 hover:bg-muted disabled:opacity-50"
               data-voice-readonly=""
               disabled={actionsDisabled}
               onClick={() => {
+                const originatingAction = feedbackNotice.action;
+                if (!isPromotableMomentFeedbackAction(originatingAction)) {
+                  return;
+                }
                 const actionText =
-                  feedbackNotice.action === "tell_sooner"
+                  originatingAction === "tell_sooner"
                     ? t(v2m.momentActionTellSooner)
-                    : feedbackNotice.action === "stay_silent"
+                    : originatingAction === "stay_silent"
                       ? t(v2m.momentLessLikeThis)
                       : t(v2m.momentActionSnooze8h);
                 onStartPromoteRule(
                   item,
+                  originatingAction,
                   sourceLabel ? `${sourceLabel} → ${actionText}` : actionText,
                 );
               }}
@@ -843,7 +891,7 @@ function MomentFeedbackFooter({
         </div>
       </div>
 
-      {isPromotingThisItem && feedbackNotice.action ? (
+      {isPromotingThisItem && promotingRule ? (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-app-surface-soft p-2">
           <input
             className="min-w-0 flex-1 bg-transparent text-xs text-foreground placeholder:text-app-placeholder focus:outline-none"
@@ -869,7 +917,7 @@ function MomentFeedbackFooter({
             disabled={!promotingRule.draft.trim() || actionsDisabled}
             loading={isFeedbackPending}
             onClick={() =>
-              onPromoteRuleSubmit(item, feedbackNotice.action!, promotingRule)
+              onPromoteRuleSubmit(item, promotingRule.action, promotingRule)
             }
             size="compact"
             tone="primary"
@@ -907,11 +955,12 @@ interface MomentCardV2Props {
   readonly onPromoteRuleDraftChange: (value: string) => void;
   readonly onPromoteRuleSubmit: (
     item: PersonalMomentItem,
-    action: PersonalMomentFeedbackAction,
+    action: PromotableMomentFeedbackAction,
     rule: PromotingRuleState,
   ) => void;
   readonly onStartPromoteRule: (
     item: PersonalMomentItem,
+    action: PromotableMomentFeedbackAction,
     draft: string,
   ) => void;
   readonly promotingRule: PromotingRuleState | null;

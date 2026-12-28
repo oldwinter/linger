@@ -18,6 +18,10 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts } from "@/components/ui/toast-store";
+import {
+  teamHubIdentityQueryKey,
+  teamHubSessionQueryKey,
+} from "@/features/rooms/bootstrap-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import pulseV2Zh from "@/i18n/locales/lingerx/personal-pulse-v2.zh-CN.json";
@@ -40,6 +44,20 @@ import type {
   PromotePersonalIdeaResponse,
 } from "./queries";
 
+function seedPulseAuth(
+  queryClient: QueryClient,
+  runtime: ReturnType<typeof createTestTeamHubRuntime>,
+) {
+  queryClient.setQueryData(teamHubSessionQueryKey, {
+    account_id: runtime.seed.identity.account.id,
+    created_at: "2026-12-27T00:00:00Z",
+    expires_at: "2027-01-27T00:00:00Z",
+    id: "sess_test_default",
+    identity: runtime.seed.identity,
+  });
+  queryClient.setQueryData(teamHubIdentityQueryKey, runtime.seed.identity);
+}
+
 function renderPulseRoute(
   runtime: ReturnType<typeof createTestTeamHubRuntime>,
   initialPath: string,
@@ -50,6 +68,7 @@ function renderPulseRoute(
       queries: { retry: false },
     },
   });
+  seedPulseAuth(queryClient, runtime);
   return render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
@@ -1090,6 +1109,7 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
         queries: { retry: false },
       },
     });
+    seedPulseAuth(queryClient, runtime);
     const router = createMemoryRouter(
       [{ element: <GoalsPage />, path: "/t/:tenantId/goals" }],
       { initialEntries: ["/t/tenant-a/goals"] },

@@ -292,7 +292,13 @@ function useGoalsPageController(authEpoch: number, tenantId: string) {
   );
 
   function resolveBucketCount(bucket: "active" | "achieved"): number {
-    const serverVal = safeNonNegativeCount(goalsQuery.data?.summary?.[bucket]);
+    const currentState = queryClient.getQueryState<PersonalGoalListResponse>(
+      personalGoalsQueryKey(tenantId, statusFilter, language, authEpoch),
+    );
+    const serverVal =
+      !goalsQuery.isPlaceholderData && !currentState?.isInvalidated
+        ? safeNonNegativeCount(goalsQuery.data?.summary?.[bucket])
+        : 0;
     if (serverVal > 0) return serverVal;
     if (
       goalsQuery.data !== undefined &&
@@ -306,11 +312,23 @@ function useGoalsPageController(authEpoch: number, tenantId: string) {
     const allState = queryClient.getQueryState<PersonalGoalListResponse>(
       personalGoalsQueryKey(tenantId, "all", language, authEpoch),
     );
-    const countFromList = (data: PersonalGoalListResponse): number => {
-      const cachedSummary = safeNonNegativeCount(data.summary?.[bucket]);
-      return cachedSummary > 0
-        ? cachedSummary
-        : safeGoals(data.items).filter((g) => g.status === bucket).length;
+    const countFromState = (
+      state:
+        | {
+            readonly data?: PersonalGoalListResponse;
+            readonly isInvalidated?: boolean;
+          }
+        | undefined,
+    ): number => {
+      if (!state?.data) return 0;
+      if (!state.isInvalidated) {
+        const cachedSummary = safeNonNegativeCount(
+          state.data.summary?.[bucket],
+        );
+        if (cachedSummary > 0) return cachedSummary;
+      }
+      return safeGoals(state.data.items).filter((g) => g.status === bucket)
+        .length;
     };
     const bucketFresh = Boolean(
       bucketState?.data && !bucketState.isInvalidated,
@@ -319,17 +337,33 @@ function useGoalsPageController(authEpoch: number, tenantId: string) {
     const bucketAt = bucketState?.data ? bucketState.dataUpdatedAt : -1;
     const allAt = allState?.data ? allState.dataUpdatedAt : -1;
     if (bucketFresh && !allFresh && bucketState?.data) {
-      return countFromList(bucketState.data);
+      return countFromState(bucketState);
     }
     if (allFresh && !bucketFresh && allState?.data) {
-      return countFromList(allState.data);
+      return countFromState(allState);
     }
     if (bucketAt >= allAt && bucketState?.data) {
-      return countFromList(bucketState.data);
+      return countFromState(bucketState);
     }
     if (allState?.data) {
-      return countFromList(allState.data);
+      return countFromState(allState);
     }
+    const cachedEntries = queryClient.getQueriesData<PersonalGoalListResponse>({
+      queryKey: ["personal-pulse", "goals", tenantId, authEpoch],
+    });
+    let bestSummary = 0;
+    let bestUpdatedAt = -1;
+    for (const [key, data] of cachedEntries) {
+      if (!data?.summary) continue;
+      const st = queryClient.getQueryState<PersonalGoalListResponse>(key);
+      const updatedAt = st?.dataUpdatedAt ?? 0;
+      const val = safeNonNegativeCount(data.summary[bucket]);
+      if (updatedAt >= bestUpdatedAt && val > 0) {
+        bestUpdatedAt = updatedAt;
+        bestSummary = val;
+      }
+    }
+    if (bestSummary > 0) return bestSummary;
     return goals.filter((g) => g.status === bucket).length;
   }
 
@@ -666,7 +700,7 @@ function useGoalsPageController(authEpoch: number, tenantId: string) {
         goalTitle: targetGoal.title,
         title,
       });
-      if (!isCurrentScope(reqScope, scopeSeq)) return;
+      if (!isCurrentScope(reqScope, scopeSeq) || res.superseded) return;
       setBanner({
         linkLabel: t(m.checkpointOpenWorkItem),
         linkTo: `/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(res.workItem.id)}`,
@@ -757,7 +791,7 @@ function useGoalsPageController(authEpoch: number, tenantId: string) {
   async function handleUpdateSelectedGoal(
     targetGoal: PersonalGoal,
     body: GoalUpdatePayload,
-  ): Promise<boolean> {
+  ): Promise<PersonalGoal | null> {
     const reqScope = `${tenantId}\0${authEpoch}`;
     const scopeSeq = scopeSeqRef.current;
     const targetGoalId = targetGoal.id;
@@ -769,7 +803,7 @@ function useGoalsPageController(authEpoch: number, tenantId: string) {
         body,
         goalId: targetGoalId,
       });
-      if (!isCurrentScope(reqScope, scopeSeq)) return false;
+      if (!isCurrentScope(reqScope, scopeSeq)) return null;
       if (
         previousStatus === "active" &&
         updated.status === "achieved" &&
@@ -789,11 +823,11 @@ function useGoalsPageController(authEpoch: number, tenantId: string) {
       } else if (body.record_checkin) {
         setBanner({ text: t(m.goalCheckinRecorded) });
       }
-      return true;
+      return updated;
     } catch (err) {
-      if (!isCurrentScope(reqScope, scopeSeq)) return false;
+      if (!isCurrentScope(reqScope, scopeSeq)) return null;
       handleGoalMutationError(err, targetGoalId);
-      return false;
+      return null;
     }
   }
 
@@ -1394,7 +1428,7 @@ interface GoalInspectorHeaderProps {
   readonly busyState: GoalCoachBusyState;
   readonly goal: PersonalGoal;
   readonly onRequestDelete: () => void;
-  readonly onUpdate: (body: GoalUpdatePayload) => Promise<boolean>;
+  readonly onUpdate: (body: GoalUpdatePayload) => Promise<PersonalGoal | null>;
   readonly tenantId: string;
 }
 
@@ -1444,8 +1478,10 @@ function GoalInspectorHeader({
     setBriefDraft(null);
   }
 
-  async function runHeaderUpdate(body: GoalUpdatePayload) {
-    if (actionInFlightRef.current || isMutating) return false;
+  async function runHeaderUpdate(
+    body: GoalUpdatePayload,
+  ): Promise<PersonalGoal | null> {
+    if (actionInFlightRef.current || isMutating) return null;
     actionInFlightRef.current = true;
     const reqGoalId = goal.id;
     try {
@@ -1464,25 +1500,29 @@ function GoalInspectorHeader({
     if (!cleanedTitle || goal.contract_locked) return;
     const reqGoalId = goal.id;
     const submittedGen = briefDraftGenRef.current;
-    const saved = await runHeaderUpdate({
+    const submittedRevision = briefDraft.contractRevision;
+    const savedGoal = await runHeaderUpdate({
       cadence: briefDraft.cadence,
-      expected_contract_revision: briefDraft.contractRevision,
+      expected_contract_revision: submittedRevision,
       outcome: truncateCodePoints(briefDraft.outcome, 800),
       target_date: briefDraft.targetDate.trim(),
       title: cleanedTitle,
     });
-    if (
-      saved &&
-      activeGoalIdRef.current === reqGoalId &&
-      briefDraftGenRef.current === submittedGen
-    ) {
-      setBriefDraft(null);
+    if (savedGoal && activeGoalIdRef.current === reqGoalId) {
+      if (briefDraftGenRef.current === submittedGen) {
+        setBriefDraft(null);
+      } else {
+        setBriefDraft((cur) =>
+          cur && cur.contractRevision === submittedRevision
+            ? { ...cur, contractRevision: savedGoal.contract_revision }
+            : cur,
+        );
+      }
     }
   }
 
   const isStaleBriefDraft =
-    briefDraft !== null &&
-    briefDraft.contractRevision !== goal.contract_revision;
+    briefDraft !== null && goal.contract_revision > briefDraft.contractRevision;
 
   return (
     <>
@@ -1648,7 +1688,7 @@ function GoalMilestonesSection({
     readonly checkpointId: string;
     readonly evidenceNote?: string;
     readonly verified: boolean;
-  }) => Promise<boolean>;
+  }) => Promise<PersonalGoal | null>;
   readonly verifiedCount: number;
 }) {
   const { t } = useTranslation();
@@ -1819,7 +1859,7 @@ function GoalLinkedWorkSection({
     description: string,
     checkpointId?: string,
   ) => Promise<void>;
-  readonly onUpdate: (body: GoalUpdatePayload) => Promise<boolean>;
+  readonly onUpdate: (body: GoalUpdatePayload) => Promise<PersonalGoal | null>;
   readonly tenantId: string;
 }) {
   const { t } = useTranslation();
@@ -1986,7 +2026,7 @@ interface GoalCoachInspectorProps {
     checkpointId?: string,
   ) => Promise<void>;
   readonly onSteer: (directive: string) => Promise<boolean>;
-  readonly onUpdate: (body: GoalUpdatePayload) => Promise<boolean>;
+  readonly onUpdate: (body: GoalUpdatePayload) => Promise<PersonalGoal | null>;
   readonly tenantId: string;
 }
 
@@ -2164,9 +2204,9 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
     readonly checkpointId: string;
     readonly evidenceNote?: string;
     readonly verified: boolean;
-  }): Promise<boolean> {
+  }): Promise<PersonalGoal | null> {
     const ids = locksRef.current.checkpointIds;
-    if (isMutating || ids.has(input.checkpointId)) return false;
+    if (isMutating || ids.has(input.checkpointId)) return null;
     ids.add(input.checkpointId);
     const reqScope = goalScopeKey;
     try {

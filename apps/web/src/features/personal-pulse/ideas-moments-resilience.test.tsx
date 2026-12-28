@@ -16,6 +16,10 @@ import {
   resetExperimentalFeaturesSessionFallback,
   setExperimentalFeatureEnabled,
 } from "@/features/labs/experimental-features-store";
+import {
+  teamHubIdentityQueryKey,
+  teamHubSessionQueryKey,
+} from "@/features/rooms/bootstrap-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import pulseV2Zh from "@/i18n/locales/lingerx/personal-pulse-v2.zh-CN.json";
@@ -43,6 +47,14 @@ function renderRoute(
       queries: { retry: false },
     },
   });
+  queryClient.setQueryData(teamHubSessionQueryKey, {
+    account_id: runtime.seed.identity.account.id,
+    created_at: "2026-12-27T00:00:00Z",
+    expires_at: "2027-01-27T00:00:00Z",
+    id: "sess_resilience_default",
+    identity: runtime.seed.identity,
+  });
+  queryClient.setQueryData(teamHubIdentityQueryKey, runtime.seed.identity);
   const tree = (
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>

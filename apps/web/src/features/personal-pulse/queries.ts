@@ -56,6 +56,12 @@ function truncateQueryCodePoints(value: string, max: number): string {
   return chars.length <= max ? trimmed : chars.slice(0, max).join("").trim();
 }
 
+function truncateOpaqueQueryCodePoints(value: string, max: number): string {
+  if (!value || max <= 0) return "";
+  const chars = Array.from(value);
+  return chars.length <= max ? value : chars.slice(0, max).join("");
+}
+
 export type PersonalMomentsEdition =
   components["schemas"]["PersonalMomentsEditionResponse"];
 export type PersonalMomentItem = components["schemas"]["PersonalMomentItem"];
@@ -136,14 +142,18 @@ let nextSentinelTokenId = 0;
 
 export interface PulseAuthStatusSnapshot {
   readonly authEpoch: number;
+  readonly awaitingPostClearPrincipal: boolean;
   readonly isMismatched: boolean;
   readonly isSignedOut: boolean;
+  readonly resolvedAccountId: string | undefined;
 }
 
 const DEFAULT_AUTH_STATUS_SNAPSHOT: PulseAuthStatusSnapshot = {
   authEpoch: 1,
+  awaitingPostClearPrincipal: false,
   isMismatched: false,
   isSignedOut: false,
+  resolvedAccountId: undefined,
 };
 
 interface AuthSourceSnapshot {
@@ -156,7 +166,7 @@ interface AuthSourceSnapshot {
 }
 
 interface PulseAuthOwnership {
-  readonly accountId: string | undefined;
+  readonly accountId: string;
   readonly authEpoch: number;
   readonly client: TeamHubClient;
   readonly sentinelToken: number;
@@ -173,12 +183,16 @@ interface PulseClientCoordinator {
   authEpoch: number;
   authMismatched: boolean;
   authSignedOut: boolean;
+  awaitingPostClearPrincipal: boolean;
+  curationWriteSeqs: Map<string, number>;
+  deletedGoalIds: Map<string, Set<string>>;
   hasAuthenticatedSignal: boolean;
   lastClient: TeamHubClient | null;
   lastCommittedCuration: Map<
     string,
     { readonly data: PersonalPulseCuration; readonly mutationEpoch: number }
   >;
+  lastCommittedCurationWriteSeqs: Map<string, number>;
   lastKnownEffectiveAccountId: string | undefined;
   lastKnownIdentityAccountId: string | undefined;
   lastKnownSessionAccountId: string | undefined;
@@ -221,9 +235,13 @@ function getCoordinator(queryClient: QueryClient): PulseClientCoordinator {
       authEpoch: 1,
       authMismatched: false,
       authSignedOut: false,
+      awaitingPostClearPrincipal: false,
+      curationWriteSeqs: new Map(),
+      deletedGoalIds: new Map(),
       hasAuthenticatedSignal: false,
       lastClient: null,
       lastCommittedCuration: new Map(),
+      lastCommittedCurationWriteSeqs: new Map(),
       lastKnownEffectiveAccountId: undefined,
       lastKnownIdentityAccountId: undefined,
       lastKnownSessionAccountId: undefined,
@@ -308,9 +326,13 @@ function advanceEpoch(coord: PulseClientCoordinator, clearKnownAuth: boolean) {
   coord.mutationEpochs.clear();
   coord.refreshSeqs.clear();
   coord.lastCommittedCuration.clear();
+  coord.curationWriteSeqs.clear();
+  coord.lastCommittedCurationWriteSeqs.clear();
+  coord.deletedGoalIds.clear();
   coord.sentinelToken = null;
   if (clearKnownAuth) {
     coord.authMismatched = false;
+    coord.awaitingPostClearPrincipal = true;
     coord.hasAuthenticatedSignal = false;
     coord.lastKnownEffectiveAccountId = undefined;
     coord.lastKnownIdentityAccountId = undefined;
@@ -322,15 +344,26 @@ function advanceEpoch(coord: PulseClientCoordinator, clearKnownAuth: boolean) {
 function syncCoordinatorSnapshot(
   coord: PulseClientCoordinator,
 ): PulseAuthStatusSnapshot {
+  const resolvedAccountId =
+    coord.authMismatched ||
+    coord.authSignedOut ||
+    coord.awaitingPostClearPrincipal
+      ? undefined
+      : coord.lastKnownEffectiveAccountId;
   if (
     coord.snapshot.authEpoch !== coord.authEpoch ||
+    coord.snapshot.awaitingPostClearPrincipal !==
+      coord.awaitingPostClearPrincipal ||
     coord.snapshot.isMismatched !== coord.authMismatched ||
-    coord.snapshot.isSignedOut !== coord.authSignedOut
+    coord.snapshot.isSignedOut !== coord.authSignedOut ||
+    coord.snapshot.resolvedAccountId !== resolvedAccountId
   ) {
     coord.snapshot = {
       authEpoch: coord.authEpoch,
+      awaitingPostClearPrincipal: coord.awaitingPostClearPrincipal,
       isMismatched: coord.authMismatched,
       isSignedOut: coord.authSignedOut,
+      resolvedAccountId,
     };
   }
   return coord.snapshot;
@@ -365,8 +398,10 @@ function reconcileAuthStatus(
 ): PulseAuthStatusSnapshot {
   const coord = getCoordinator(queryClient);
   const prevEpoch = coord.authEpoch;
+  const prevAwaiting = coord.awaitingPostClearPrincipal;
   const prevMismatched = coord.authMismatched;
   const prevSignedOut = coord.authSignedOut;
+  const prevResolvedAccountId = coord.snapshot.resolvedAccountId;
 
   if (coord.seenSignOutGeneration !== globalSignOutGeneration) {
     coord.seenSignOutGeneration = globalSignOutGeneration;
@@ -415,14 +450,50 @@ function reconcileAuthStatus(
     if (mismatchChanged) {
       advanceEpoch(coord, false);
       coord.authMismatched = true;
+      coord.awaitingPostClearPrincipal = false;
       coord.hasAuthenticatedSignal = true;
       coord.lastKnownSessionId = snap.sessionId ?? undefined;
       coord.lastKnownSessionAccountId = snap.sessionAccountId ?? undefined;
       coord.lastKnownIdentityAccountId = snap.identityAccountId ?? undefined;
       coord.lastKnownEffectiveAccountId = undefined;
     }
+  } else if (coord.authMismatched) {
+    // Preserve unresolved session/identity disagreement across eviction/rerender
+    // until BOTH sources authoritatively reconcile to the same non-null account.
+    const reconciled =
+      typeof snap.sessionAccountId === "string" &&
+      snap.sessionAccountId.length > 0 &&
+      typeof snap.identityAccountId === "string" &&
+      snap.identityAccountId.length > 0 &&
+      snap.sessionAccountId === snap.identityAccountId;
+    if (reconciled) {
+      advanceEpoch(coord, false);
+      coord.authMismatched = false;
+      coord.awaitingPostClearPrincipal = false;
+      coord.lastKnownSessionId = snap.sessionId ?? undefined;
+      coord.lastKnownSessionAccountId = snap.sessionAccountId;
+      coord.lastKnownIdentityAccountId = snap.identityAccountId;
+      coord.lastKnownEffectiveAccountId = snap.sessionAccountId;
+      coord.hasAuthenticatedSignal = true;
+    }
+  } else if (coord.awaitingPostClearPrincipal) {
+    // After a cache clear or sign-out, wait until an authoritative non-empty
+    // principal resolves, then bump authEpoch so any unowned pre-hydration reads
+    // can never carry over to the newly authenticated account.
+    if (
+      typeof snap.effectiveAccountId === "string" &&
+      snap.effectiveAccountId.length > 0
+    ) {
+      advanceEpoch(coord, false);
+      coord.awaitingPostClearPrincipal = false;
+      coord.authMismatched = false;
+      coord.lastKnownSessionId = snap.sessionId ?? undefined;
+      coord.lastKnownSessionAccountId = snap.sessionAccountId ?? undefined;
+      coord.lastKnownIdentityAccountId = snap.identityAccountId ?? undefined;
+      coord.lastKnownEffectiveAccountId = snap.effectiveAccountId;
+      coord.hasAuthenticatedSignal = true;
+    }
   } else {
-    const wasMismatched = coord.authMismatched;
     const sessionIdChanged =
       coord.lastKnownSessionId !== undefined &&
       snap.sessionId !== undefined &&
@@ -441,7 +512,6 @@ function reconcileAuthStatus(
       snap.effectiveAccountId !== coord.lastKnownEffectiveAccountId;
 
     if (
-      wasMismatched ||
       sessionIdChanged ||
       sessionAccountChanged ||
       identityAccountChanged ||
@@ -482,8 +552,10 @@ function reconcileAuthStatus(
   if (
     options.notify &&
     (coord.authEpoch !== prevEpoch ||
+      coord.awaitingPostClearPrincipal !== prevAwaiting ||
       coord.authMismatched !== prevMismatched ||
-      coord.authSignedOut !== prevSignedOut)
+      coord.authSignedOut !== prevSignedOut ||
+      nextSnapshot.resolvedAccountId !== prevResolvedAccountId)
   ) {
     notifyListeners(coord);
   }
@@ -559,7 +631,11 @@ export function getPulseAuthEpoch(
   runtime: TeamHubRuntime | null,
 ): number {
   const status = reconcileAuthStatus(queryClient, runtime, { notify: false });
-  if (status.isMismatched || status.isSignedOut) {
+  if (
+    status.isMismatched ||
+    status.isSignedOut ||
+    status.awaitingPostClearPrincipal
+  ) {
     return -1;
   }
   const coord = getCoordinator(queryClient);
@@ -580,7 +656,13 @@ export function isPulseAuthValidForEpoch(
   expectedSentinel?: number,
 ): boolean {
   const status = reconcileAuthStatus(queryClient, runtime, { notify: false });
-  if (status.isMismatched || status.isSignedOut) return false;
+  if (
+    status.isMismatched ||
+    status.isSignedOut ||
+    status.awaitingPostClearPrincipal
+  ) {
+    return false;
+  }
   if (status.authEpoch !== expectedEpoch) return false;
   const coord = getCoordinator(queryClient);
   if (
@@ -599,6 +681,49 @@ export function isPulseAuthValidForEpoch(
   return true;
 }
 
+function tenantScopeKey(authEpoch: number, tenantId: string): string {
+  return `${authEpoch}\0${tenantId}`;
+}
+
+function markGoalDeletedInScope(
+  coord: PulseClientCoordinator,
+  authEpoch: number,
+  tenantId: string,
+  goalId: string,
+): void {
+  const key = tenantScopeKey(authEpoch, tenantId);
+  let set = coord.deletedGoalIds.get(key);
+  if (!set) {
+    set = new Set();
+    coord.deletedGoalIds.set(key, set);
+  }
+  set.add(goalId);
+}
+
+function isGoalDeletedInScope(
+  coord: PulseClientCoordinator,
+  authEpoch: number,
+  tenantId: string,
+  goalId: string,
+): boolean {
+  return (
+    coord.deletedGoalIds
+      .get(tenantScopeKey(authEpoch, tenantId))
+      ?.has(goalId) ?? false
+  );
+}
+
+function nextCurationWriteSeq(
+  coord: PulseClientCoordinator,
+  authEpoch: number,
+  tenantId: string,
+): number {
+  const key = tenantScopeKey(authEpoch, tenantId);
+  const next = (coord.curationWriteSeqs.get(key) ?? 0) + 1;
+  coord.curationWriteSeqs.set(key, next);
+  return next;
+}
+
 function captureAuthOwnership(
   queryClient: QueryClient,
   runtime: TeamHubRuntime | null,
@@ -607,7 +732,13 @@ function captureAuthOwnership(
 ): PulseAuthOwnership | null {
   if (!runtime || !tenantId) return null;
   const status = reconcileAuthStatus(queryClient, runtime, { notify: false });
-  if (status.isMismatched || status.isSignedOut) return null;
+  if (
+    status.isMismatched ||
+    status.isSignedOut ||
+    status.awaitingPostClearPrincipal
+  ) {
+    return null;
+  }
   if (status.authEpoch !== expectedAuthEpoch) return null;
   const coord = getCoordinator(queryClient);
   if (coord.lastClient !== null && coord.lastClient !== runtime.client) {
@@ -615,9 +746,16 @@ function captureAuthOwnership(
   }
   const snap = readAuthSnapshot(queryClient);
   if (snap.signedOut || snap.mismatched) return null;
+  const accountId =
+    snap.effectiveAccountId ?? coord.lastKnownEffectiveAccountId;
+  // Strictly require a verified, agreed-upon non-empty originating principal
+  // before accepting any account-specific mutation.
+  if (typeof accountId !== "string" || accountId.length === 0) {
+    return null;
+  }
   const sentinelToken = ensureSentinelInstalled(queryClient, coord);
   return {
-    accountId: snap.effectiveAccountId ?? coord.lastKnownEffectiveAccountId,
+    accountId,
     authEpoch: status.authEpoch,
     client: runtime.client,
     sentinelToken,
@@ -631,10 +769,16 @@ function isAuthOwnershipValid(
   runtime: TeamHubRuntime | null,
   ownership: PulseAuthOwnership | null,
 ): boolean {
-  if (!ownership || !runtime) return false;
+  if (!ownership || !runtime || !ownership.accountId) return false;
   if (runtime.client !== ownership.client) return false;
   const status = reconcileAuthStatus(queryClient, runtime, { notify: false });
-  if (status.isMismatched || status.isSignedOut) return false;
+  if (
+    status.isMismatched ||
+    status.isSignedOut ||
+    status.awaitingPostClearPrincipal
+  ) {
+    return false;
+  }
   if (status.authEpoch !== ownership.authEpoch) return false;
   const coord = getCoordinator(queryClient);
   if (coord.sentinelToken !== ownership.sentinelToken) return false;
@@ -643,19 +787,16 @@ function isAuthOwnershipValid(
   }
   const snap = readAuthSnapshot(queryClient);
   if (snap.signedOut || snap.mismatched) return false;
-  if (ownership.accountId !== undefined) {
-    if (
-      snap.effectiveAccountId !== undefined &&
-      snap.effectiveAccountId !== ownership.accountId
-    ) {
-      return false;
-    }
-    if (
-      coord.lastKnownEffectiveAccountId !== undefined &&
-      coord.lastKnownEffectiveAccountId !== ownership.accountId
-    ) {
-      return false;
-    }
+  const liveAccountId =
+    snap.effectiveAccountId ?? coord.lastKnownEffectiveAccountId;
+  if (!liveAccountId || liveAccountId !== ownership.accountId) {
+    return false;
+  }
+  if (
+    snap.effectiveAccountId !== undefined &&
+    snap.effectiveAccountId !== ownership.accountId
+  ) {
+    return false;
   }
   if (ownership.sessionId !== undefined) {
     if (
@@ -827,6 +968,26 @@ function patchCachedGoalLists(
   const entries = queryClient.getQueriesData<PersonalGoalListResponse>({
     queryKey: ["personal-pulse", "goals", tenantId, authEpoch],
   });
+  const targetId = change.kind === "delete" ? change.goalId : change.goal.id;
+
+  // Locate the goal's previous status from any cached list so positive
+  // summary counts stay coherent across filtered buckets immediately.
+  let previousStatus: PersonalGoalStatus | undefined;
+  for (const [, cached] of entries) {
+    if (!cached || !Array.isArray(cached.items)) continue;
+    const found = cached.items.find(
+      (item) =>
+        Boolean(item) && typeof item === "object" && item.id === targetId,
+    );
+    if (found) {
+      previousStatus = found.status;
+      break;
+    }
+  }
+
+  const nextStatus: PersonalGoalStatus | undefined =
+    change.kind === "upsert" ? change.goal.status : undefined;
+
   for (const [queryKey, cached] of entries) {
     if (!cached || !Array.isArray(cached.items)) continue;
     const meta = queryKey[4] as
@@ -859,9 +1020,43 @@ function patchCachedGoalLists(
         nextItems = prevItems.filter((item) => item.id !== target.id);
       }
     }
+
+    let nextSummary = cached.summary;
+    if (cached.summary) {
+      const hadPositiveSummary =
+        (cached.summary.active ?? 0) > 0 || (cached.summary.achieved ?? 0) > 0;
+      if (filterStatus === "all" && hadPositiveSummary) {
+        nextSummary = {
+          ...cached.summary,
+          achieved: nextItems.filter((item) => item.status === "achieved")
+            .length,
+          active: nextItems.filter((item) => item.status === "active").length,
+        };
+      } else if (hadPositiveSummary && previousStatus !== nextStatus) {
+        let activeCount = cached.summary.active ?? 0;
+        let achievedCount = cached.summary.achieved ?? 0;
+        if (previousStatus === "active") {
+          activeCount = Math.max(0, activeCount - 1);
+        } else if (previousStatus === "achieved") {
+          achievedCount = Math.max(0, achievedCount - 1);
+        }
+        if (nextStatus === "active") {
+          activeCount += 1;
+        } else if (nextStatus === "achieved") {
+          achievedCount += 1;
+        }
+        nextSummary = {
+          ...cached.summary,
+          achieved: achievedCount,
+          active: activeCount,
+        };
+      }
+    }
+
     queryClient.setQueryData<PersonalGoalListResponse>(queryKey, {
       ...cached,
       items: nextItems,
+      summary: nextSummary,
     });
   }
 }
@@ -876,22 +1071,112 @@ function retainPulseClientHooks(
 
   if (coord.mountedUsers === 1) {
     // Passive observers keep session & identity queries pinned against 300s GC
-    // while Personal Pulse views are mounted.
-    const sessionObserver = new QueryObserver<TeamHubSession | null>(
-      queryClient,
-      { enabled: false, queryKey: teamHubSessionQueryKey },
-    );
-    const identityObserver = new QueryObserver<TeamHubCurrentIdentity | null>(
-      queryClient,
-      { enabled: false, queryKey: teamHubIdentityQueryKey },
-    );
-    const unsubSession = sessionObserver.subscribe(() => {
-      reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
-    });
-    const unsubIdentity = identityObserver.subscribe(() => {
-      reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
-    });
+    // while Personal Pulse views are mounted, and automatically rebind when an
+    // auth query is removed and recreated in the QueryCache.
+    let rebinding = false;
+    let sessionObserver: QueryObserver<TeamHubSession | null> | null = null;
+    let unsubSession: (() => void) | null = null;
+    let boundSessionQuery: object | null = null;
+    let identityObserver: QueryObserver<TeamHubCurrentIdentity | null> | null =
+      null;
+    let unsubIdentity: (() => void) | null = null;
+    let boundIdentityQuery: object | null = null;
+
+    const detachSessionObserver = () => {
+      if (unsubSession) {
+        const unsub = unsubSession;
+        unsubSession = null;
+        unsub();
+      }
+      if (sessionObserver) {
+        sessionObserver.destroy();
+        sessionObserver = null;
+      }
+      boundSessionQuery = null;
+    };
+
+    const detachIdentityObserver = () => {
+      if (unsubIdentity) {
+        const unsub = unsubIdentity;
+        unsubIdentity = null;
+        unsub();
+      }
+      if (identityObserver) {
+        identityObserver.destroy();
+        identityObserver = null;
+      }
+      boundIdentityQuery = null;
+    };
+
+    const bindSessionObserver = () => {
+      if (rebinding) return;
+      const liveQuery =
+        queryClient
+          .getQueryCache()
+          .find({ exact: true, queryKey: teamHubSessionQueryKey }) ?? null;
+      if (
+        liveQuery !== null &&
+        sessionObserver !== null &&
+        boundSessionQuery === liveQuery
+      ) {
+        return;
+      }
+      rebinding = true;
+      try {
+        detachSessionObserver();
+        sessionObserver = new QueryObserver<TeamHubSession | null>(
+          queryClient,
+          { enabled: false, queryKey: teamHubSessionQueryKey },
+        );
+        unsubSession = sessionObserver.subscribe(() => {
+          reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
+        });
+        boundSessionQuery =
+          queryClient
+            .getQueryCache()
+            .find({ exact: true, queryKey: teamHubSessionQueryKey }) ?? null;
+      } finally {
+        rebinding = false;
+      }
+    };
+
+    const bindIdentityObserver = () => {
+      if (rebinding) return;
+      const liveQuery =
+        queryClient
+          .getQueryCache()
+          .find({ exact: true, queryKey: teamHubIdentityQueryKey }) ?? null;
+      if (
+        liveQuery !== null &&
+        identityObserver !== null &&
+        boundIdentityQuery === liveQuery
+      ) {
+        return;
+      }
+      rebinding = true;
+      try {
+        detachIdentityObserver();
+        identityObserver = new QueryObserver<TeamHubCurrentIdentity | null>(
+          queryClient,
+          { enabled: false, queryKey: teamHubIdentityQueryKey },
+        );
+        unsubIdentity = identityObserver.subscribe(() => {
+          reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
+        });
+        boundIdentityQuery =
+          queryClient
+            .getQueryCache()
+            .find({ exact: true, queryKey: teamHubIdentityQueryKey }) ?? null;
+      } finally {
+        rebinding = false;
+      }
+    };
+
+    bindSessionObserver();
+    bindIdentityObserver();
+
     const unsubCache = queryClient.getQueryCache().subscribe((event) => {
+      if (rebinding) return;
       const key = event.query.queryKey;
       if (
         event.type === "removed" &&
@@ -901,12 +1186,32 @@ function retainPulseClientHooks(
         ensureSentinelInstalled(queryClient, coord);
         return;
       }
-      if (
-        (event.type === "updated" || event.type === "added") &&
-        (queryKeyMatches(key, teamHubSessionQueryKey) ||
-          queryKeyMatches(key, teamHubIdentityQueryKey))
-      ) {
-        reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
+      if (queryKeyMatches(key, teamHubSessionQueryKey)) {
+        if (event.type === "removed") {
+          detachSessionObserver();
+          reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
+          return;
+        }
+        if (event.type === "added" || event.type === "updated") {
+          if (boundSessionQuery !== event.query) {
+            bindSessionObserver();
+          }
+          reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
+        }
+        return;
+      }
+      if (queryKeyMatches(key, teamHubIdentityQueryKey)) {
+        if (event.type === "removed") {
+          detachIdentityObserver();
+          reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
+          return;
+        }
+        if (event.type === "added" || event.type === "updated") {
+          if (boundIdentityQuery !== event.query) {
+            bindIdentityObserver();
+          }
+          reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
+        }
       }
     });
     const onSignOut = () => {
@@ -917,8 +1222,8 @@ function retainPulseClientHooks(
     coord.teardownActiveHooks = () => {
       activeSignOutNotifiers.delete(onSignOut);
       unsubCache();
-      unsubSession();
-      unsubIdentity();
+      detachSessionObserver();
+      detachIdentityObserver();
     };
   }
 
@@ -1432,7 +1737,7 @@ export function useRecordMomentFeedback(tenantId: string) {
     }
   >(tenantId, async (input, ownership, runtime) => {
     const topicSignature = input.topicSignature
-      ? truncateQueryCodePoints(
+      ? truncateOpaqueQueryCodePoints(
           input.topicSignature,
           MOMENT_TOPIC_SIGNATURE_MAX_CODE_POINTS,
         )
@@ -1577,49 +1882,79 @@ export function useUpdatePersonalPulseCuration(tenantId: string) {
   const queryClient = useQueryClient();
   return useAuthOwnedMutation<
     PersonalPulseCuration,
-    UpdatePersonalPulseCurationRequest
-  >(tenantId, async (body, ownership, runtime) => {
-    const data = await teamHubData(
-      runtime.client.api.PUT("/v0/tenants/{tenantId}/personal-pulse/curation", {
-        body,
-        params: { path: { tenantId } },
-      }),
-    );
-    if (isAuthOwnershipValid(queryClient, runtime, ownership)) {
-      const coord = getCoordinator(queryClient);
-      const curationEpoch = bumpMutationEpochValue(
-        coord,
-        ownership.authEpoch,
-        tenantId,
-        "curation",
-      );
-      coord.lastCommittedCuration.set(
-        domainScopeKey(ownership.authEpoch, tenantId, "curation"),
-        { data, mutationEpoch: curationEpoch },
-      );
-      await queryClient.cancelQueries({
-        queryKey: personalPulseCurationQueryKey(tenantId, ownership.authEpoch),
-      });
-      if (isAuthOwnershipValid(queryClient, runtime, ownership)) {
-        queryClient.setQueryData(
-          personalPulseCurationQueryKey(tenantId, ownership.authEpoch),
-          data,
-        );
-        await commitDomainMutation(
-          queryClient,
-          runtime,
-          ownership,
-          ["moments"],
+    UpdatePersonalPulseCurationRequest,
+    { readonly writeSeq: number }
+  >(
+    tenantId,
+    async (body, ownership, runtime, extra) => {
+      const data = await teamHubData(
+        runtime.client.api.PUT(
+          "/v0/tenants/{tenantId}/personal-pulse/curation",
           {
-            extraInvalidationKeys: [
-              dreamCurationStatusQueryKey(tenantId, ownership.authEpoch),
-            ],
+            body,
+            params: { path: { tenantId } },
           },
+        ),
+      );
+      if (isAuthOwnershipValid(queryClient, runtime, ownership)) {
+        const coord = getCoordinator(queryClient);
+        const scopeKey = tenantScopeKey(ownership.authEpoch, tenantId);
+        const lastCommittedWriteSeq =
+          coord.lastCommittedCurationWriteSeqs.get(scopeKey) ?? 0;
+        if (extra.writeSeq < lastCommittedWriteSeq) {
+          return data;
+        }
+        coord.lastCommittedCurationWriteSeqs.set(scopeKey, extra.writeSeq);
+        const curationEpoch = bumpMutationEpochValue(
+          coord,
+          ownership.authEpoch,
+          tenantId,
+          "curation",
         );
+        coord.lastCommittedCuration.set(
+          domainScopeKey(ownership.authEpoch, tenantId, "curation"),
+          { data, mutationEpoch: curationEpoch },
+        );
+        await queryClient.cancelQueries({
+          queryKey: personalPulseCurationQueryKey(
+            tenantId,
+            ownership.authEpoch,
+          ),
+        });
+        if (
+          isAuthOwnershipValid(queryClient, runtime, ownership) &&
+          extra.writeSeq >=
+            (coord.lastCommittedCurationWriteSeqs.get(scopeKey) ?? 0)
+        ) {
+          queryClient.setQueryData(
+            personalPulseCurationQueryKey(tenantId, ownership.authEpoch),
+            data,
+          );
+          await commitDomainMutation(
+            queryClient,
+            runtime,
+            ownership,
+            ["moments"],
+            {
+              extraInvalidationKeys: [
+                dreamCurationStatusQueryKey(tenantId, ownership.authEpoch),
+              ],
+            },
+          );
+        }
       }
-    }
-    return data;
-  });
+      return data;
+    },
+    {
+      captureExtra: (ownership, client) => ({
+        writeSeq: nextCurationWriteSeq(
+          getCoordinator(client),
+          ownership.authEpoch,
+          tenantId,
+        ),
+      }),
+    },
+  );
 }
 
 export function useDreamCurationStatus(
@@ -1629,11 +1964,13 @@ export function useDreamCurationStatus(
   const runtime = useOptionalTeamHubRuntime();
   const authStatus = usePulseAuthStatus();
   const authEpoch = authStatus.authEpoch;
+  const principalScope = authStatus.resolvedAccountId ?? "__unowned__";
   return useQuery({
     enabled:
       Boolean(runtime && tenantId) &&
       !authStatus.isMismatched &&
       !authStatus.isSignedOut &&
+      !authStatus.awaitingPostClearPrincipal &&
       (options?.enabled ?? true),
     placeholderData: undefined,
     queryFn: async ({ signal }) => {
@@ -1650,7 +1987,10 @@ export function useDreamCurationStatus(
         ),
       );
     },
-    queryKey: dreamCurationStatusQueryKey(tenantId, authEpoch),
+    queryKey: [
+      ...dreamCurationStatusQueryKey(tenantId, authEpoch),
+      principalScope,
+    ] as const,
     refetchOnWindowFocus: false,
     retry: false,
     staleTime: 60_000,
@@ -2041,10 +2381,20 @@ export function useUpdatePersonalGoal(tenantId: string) {
       ["goals", "moments"],
       {
         afterCancel: () => {
-          patchCachedGoalLists(queryClient, tenantId, ownership.authEpoch, {
-            goal: res,
-            kind: "upsert",
-          });
+          const coord = getCoordinator(queryClient);
+          if (
+            !isGoalDeletedInScope(
+              coord,
+              ownership.authEpoch,
+              tenantId,
+              input.goalId,
+            )
+          ) {
+            patchCachedGoalLists(queryClient, tenantId, ownership.authEpoch, {
+              goal: res,
+              kind: "upsert",
+            });
+          }
         },
       },
     );
@@ -2072,6 +2422,12 @@ export function useDeletePersonalGoal(tenantId: string) {
         ["goals", "moments"],
         {
           afterCancel: () => {
+            markGoalDeletedInScope(
+              getCoordinator(queryClient),
+              ownership.authEpoch,
+              tenantId,
+              goalId,
+            );
             patchCachedGoalLists(queryClient, tenantId, ownership.authEpoch, {
               goalId,
               kind: "delete",
@@ -2135,6 +2491,7 @@ export function useSpawnGoalWorkItem(tenantId: string) {
   return useAuthOwnedMutation<
     {
       readonly goal: SpawnPersonalGoalWorkItemResponse["goal"];
+      readonly superseded?: boolean;
       readonly workItem: SpawnPersonalGoalWorkItemResponse["work_item"];
     },
     {
@@ -2145,41 +2502,78 @@ export function useSpawnGoalWorkItem(tenantId: string) {
       checkpointId?: string;
       priority?: SpawnPersonalGoalWorkItemRequest["priority"];
       assignAnotherMe?: boolean;
-    }
-  >(tenantId, async (input, ownership, runtime) => {
-    const response = await teamHubData(
-      runtime.client.api.POST(
-        "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item",
-        {
-          body: {
-            assign_another_me: input.assignAnotherMe ?? true,
-            checkpoint_id: input.checkpointId,
-            description: input.description,
-            locale: getLanguage(),
-            priority: input.priority ?? "medium",
-            title: input.title,
+    },
+    { readonly goalMutationEpoch: number }
+  >(
+    tenantId,
+    async (input, ownership, runtime, extra) => {
+      const response = await teamHubData(
+        runtime.client.api.POST(
+          "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item",
+          {
+            body: {
+              assign_another_me: input.assignAnotherMe ?? true,
+              checkpoint_id: input.checkpointId,
+              description: input.description,
+              locale: getLanguage(),
+              priority: input.priority ?? "medium",
+              title: input.title,
+            },
+            params: { path: { goalId: input.goalId, tenantId } },
           },
-          params: { path: { goalId: input.goalId, tenantId } },
+        ),
+      );
+      const coord = getCoordinator(queryClient);
+      const superseded =
+        isGoalDeletedInScope(
+          coord,
+          ownership.authEpoch,
+          tenantId,
+          input.goalId,
+        ) ||
+        readMutationEpoch(coord, ownership.authEpoch, tenantId, "goals") !==
+          extra.goalMutationEpoch;
+      await commitDomainMutation(
+        queryClient,
+        runtime,
+        ownership,
+        ["goals", "moments"],
+        {
+          afterCancel: () => {
+            if (
+              !superseded &&
+              response?.goal &&
+              !isGoalDeletedInScope(
+                coord,
+                ownership.authEpoch,
+                tenantId,
+                input.goalId,
+              )
+            ) {
+              patchCachedGoalLists(queryClient, tenantId, ownership.authEpoch, {
+                goal: response.goal,
+                kind: "upsert",
+              });
+            }
+          },
+          extraInvalidationKeys: [["teamhub", tenantId, "work-items"]],
         },
-      ),
-    );
-    await commitDomainMutation(
-      queryClient,
-      runtime,
-      ownership,
-      ["goals", "moments"],
-      {
-        afterCancel: () => {
-          if (response?.goal) {
-            patchCachedGoalLists(queryClient, tenantId, ownership.authEpoch, {
-              goal: response.goal,
-              kind: "upsert",
-            });
-          }
-        },
-        extraInvalidationKeys: [["teamhub", tenantId, "work-items"]],
-      },
-    );
-    return { goal: response.goal, workItem: response.work_item };
-  });
+      );
+      return {
+        goal: response.goal,
+        superseded,
+        workItem: response.work_item,
+      };
+    },
+    {
+      captureExtra: (ownership, client) => ({
+        goalMutationEpoch: readMutationEpoch(
+          getCoordinator(client),
+          ownership.authEpoch,
+          tenantId,
+          "goals",
+        ),
+      }),
+    },
+  );
 }

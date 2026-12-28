@@ -1344,4 +1344,127 @@ describe("cross-tenant isolation, visual hierarchy, and voice-risk markers acros
     expect(wikiMomentsCalls).toBe(0);
     viewB.unmount();
   });
+
+  it("R4 P1-3: mounted cache clear with delayed authentication never retains Account A private snapshot note once Account B hydrates and keeps wikiMomentsCalls at 0", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let currentAccount: "acc-a" | "acc-b" = "acc-a";
+    let snapshotCalls = 0;
+    let wikiMomentsCalls = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => {
+        wikiMomentsCalls += 1;
+        return makeEdition();
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () =>
+        makeCurationStatus({
+          local_morning_hour: currentAccount === "acc-a" ? 7 : 11,
+        }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/recovery/snapshots",
+      () => {
+        snapshotCalls += 1;
+        return makeSnapshots({
+          items: [
+            {
+              asset_count: currentAccount === "acc-a" ? 4 : 9,
+              assets_summary: [],
+              composite_sha256: "b".repeat(64),
+              created_at: "2026-12-27T07:00:00.000Z",
+              id: `snap_${currentAccount}_${snapshotCalls}`,
+              note:
+                currentAccount === "acc-a"
+                  ? "Private note A"
+                  : "Fresh note for Account B",
+              pinned: false,
+              redaction_count: 0,
+              scope: "workspace",
+              total_bytes: 8000,
+              trigger: "nightly_dreaming",
+            },
+          ],
+        });
+      },
+    );
+
+    const queryClient = createQueryClient();
+    queryClient.setQueryData(teamHubSessionQueryKey, {
+      account_id: "acc-a",
+      created_at: "2026-12-27T00:00:00Z",
+      expires_at: "2027-01-27T00:00:00Z",
+      id: "sess-a",
+    });
+    queryClient.setQueryData(teamHubIdentityQueryKey, {
+      account: {
+        created_at: "2026-12-01T00:00:00Z",
+        display_name: "Account A",
+        email: "a@example.test",
+        id: "acc-a",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      actors: [],
+    });
+
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <InterfaceContext.Provider value={makeInterfaceContextValue(false)}>
+              <MemoryRouter initialEntries={[`/t/${tenantId}/library/wiki`]}>
+                <DreamCurationCard tenantId={tenantId} />
+              </MemoryRouter>
+            </InterfaceContext.Provider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByText("Private note A")).toBeVisible();
+    const callsBeforeClear = snapshotCalls;
+
+    // Mounted cache clear WITHOUT immediately hydrating Account B (delayed auth)
+    act(() => {
+      queryClient.clear();
+    });
+    // Account A's note must disappear and NOT reload pre-auth while awaiting principal
+    await waitFor(() => {
+      expect(screen.queryByText("Private note A")).toBeNull();
+    });
+
+    // Now Account B hydrates later on the SAME mounted card
+    currentAccount = "acc-b";
+    act(() => {
+      queryClient.setQueryData(teamHubSessionQueryKey, {
+        account_id: "acc-b",
+        created_at: "2026-12-27T00:00:00Z",
+        expires_at: "2027-01-27T00:00:00Z",
+        id: "sess-b",
+      });
+      queryClient.setQueryData(teamHubIdentityQueryKey, {
+        account: {
+          created_at: "2026-12-01T00:00:00Z",
+          display_name: "Account B",
+          email: "b@example.test",
+          id: "acc-b",
+          updated_at: "2026-12-01T00:00:00Z",
+        },
+        actors: [],
+      });
+    });
+
+    expect(await screen.findByText("Fresh note for Account B")).toBeVisible();
+    expect(screen.queryByText("Private note A")).toBeNull();
+    expect(snapshotCalls).toBeGreaterThan(callsBeforeClear);
+    expect(wikiMomentsCalls).toBe(0);
+    view.unmount();
+  });
 });

@@ -112,6 +112,16 @@ export function truncateCodePoints(
   return chars.slice(0, maxCodePoints).join("").trim();
 }
 
+export function truncateOpaqueCodePoints(
+  text: string,
+  maxCodePoints: number,
+): string {
+  if (!text || maxCodePoints <= 0) return "";
+  const chars = Array.from(text);
+  if (chars.length <= maxCodePoints) return text;
+  return chars.slice(0, maxCodePoints).join("");
+}
+
 export function normalizeIdeaTags(
   items: readonly unknown[] | null | undefined,
 ): string[] {
@@ -820,13 +830,28 @@ export function resolveMomentPrimaryAction(
   return null;
 }
 
+export type PromotableMomentFeedbackAction =
+  | "stay_silent"
+  | "follow_up_later"
+  | "tell_sooner";
+
+export function isPromotableMomentFeedbackAction(
+  action: string | undefined,
+): action is PromotableMomentFeedbackAction {
+  return (
+    action === "stay_silent" ||
+    action === "follow_up_later" ||
+    action === "tell_sooner"
+  );
+}
+
 export function extractMomentFeedbackScope(moment: PersonalMomentItem): {
   readonly topicSignature?: string;
   readonly entityAnchors?: readonly string[];
 } {
   const topicSignature =
     typeof moment.topic_signature === "string"
-      ? truncateCodePoints(
+      ? truncateOpaqueCodePoints(
           moment.topic_signature,
           MOMENT_TOPIC_SIGNATURE_MAX_CODE_POINTS,
         ) || undefined

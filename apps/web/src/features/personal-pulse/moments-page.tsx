@@ -74,6 +74,7 @@ import {
   MOMENT_PRIMARY_MAX,
   extractMomentFeedbackScope,
   isFallbackEdition,
+  isPromotableMomentFeedbackAction,
   safeMoments,
   safeOverflowMoments,
   safeScalarString,
@@ -181,6 +182,11 @@ type MomentsDayViewAction =
       readonly editionIdentity: string;
       readonly key: string;
       readonly type: "clear_promoting_if_match";
+    }
+  | {
+      readonly day: string;
+      readonly key: string;
+      readonly type: "clear_promoting_for_item";
     };
 
 function createInitialDayViewState(today: string): MomentsDayViewState {
@@ -238,6 +244,12 @@ function momentsDayViewReducer(
         state.promotingRule.editionIdentity === action.editionIdentity &&
         state.promotingRule.key === action.key &&
         state.promotingRule.draftGen === action.draftGen
+        ? { ...state, promotingRule: null }
+        : state;
+    case "clear_promoting_for_item":
+      return state.promotingRule &&
+        state.promotingRule.day === action.day &&
+        state.promotingRule.key === action.key
         ? { ...state, promotingRule: null }
         : state;
   }
@@ -497,6 +509,9 @@ function useMomentsPageController(authEpoch: number, tenantId: string) {
         typeof item.topic_signature === "string" ? item.topic_signature : "";
       if (
         !rule ||
+        !isPromotableMomentFeedbackAction(action) ||
+        !isPromotableMomentFeedbackAction(rule.action) ||
+        rule.action !== action ||
         reqDay !== activeDayRef.current ||
         !reqEditionIdentity ||
         reqEditionIdentity !== activeEditionIdentityRef.current ||
@@ -507,6 +522,14 @@ function useMomentsPageController(authEpoch: number, tenantId: string) {
         dispatchDayView({ rule: null, type: "set_promoting_rule" });
         return;
       }
+    } else {
+      // Any non-rule feedback action (including Undo / acknowledge or another
+      // preference choice) invalidates an open standing-rule draft for this item.
+      dispatchDayView({
+        day: reqDay,
+        key: item.key,
+        type: "clear_promoting_for_item",
+      });
     }
     const momentKey = item.key;
     const scopedKey = dayScopedMomentKey(reqDay, momentKey);
@@ -596,7 +619,7 @@ function useMomentsPageController(authEpoch: number, tenantId: string) {
   }
 
   async function handleMarkEditionRead() {
-    if (markReadInFlightRef.current) return;
+    if (editionActionsDisabled || markReadInFlightRef.current) return;
     markReadInFlightRef.current = true;
     const reqScope = scopeKey;
     const scopeSeq = scopeSeqRef.current;
@@ -628,7 +651,7 @@ function useMomentsPageController(authEpoch: number, tenantId: string) {
       !isCurrentScope(reqScope, scopeSeq) || refreshSeqRef.current !== reqSeq;
     dispatchDayView({ error: null, type: "set_refresh_error" });
     setPollGeneration((current) => current + 1);
-    if (curationQuery.isError && curationQuery.data === undefined) {
+    if (curationQuery.isError) {
       void curationQuery.refetch();
     }
     try {
@@ -780,6 +803,7 @@ function MomentsEditorialHeader({
     dispatchDayView,
     displayHeadline,
     edition,
+    editionActionsDisabled,
     editionHighlights,
     editionQuery,
     handleMarkEditionRead,
@@ -878,6 +902,7 @@ function MomentsEditorialHeader({
             <Button
               className="rounded-lg"
               data-voice-risk="confirm"
+              disabled={editionActionsDisabled}
               loading={markMomentsSeen.isPending}
               onClick={() => void handleMarkEditionRead()}
               size="compact"
@@ -1131,10 +1156,17 @@ function MomentsStreamSection({
             ruleText: rule.draft.trim(),
           })
         }
-        onStartPromoteRule={(target, draft) => {
-          if (editionActionsDisabled || !editionIdentity) return;
+        onStartPromoteRule={(target, originatingAction, draft) => {
+          if (
+            editionActionsDisabled ||
+            !editionIdentity ||
+            !isPromotableMomentFeedbackAction(originatingAction)
+          ) {
+            return;
+          }
           dispatchDayView({
             rule: {
+              action: originatingAction,
               day: selectedDay,
               draft,
               draftGen: 1,
@@ -1317,12 +1349,8 @@ function MomentsPageContent({
         {/* One-line Natural Language Curation Bar */}
         <CurationBar
           curation={curationQuery.data}
-          curationError={
-            curationQuery.isError && curationQuery.data === undefined
-          }
-          curationReady={
-            curationQuery.isSuccess && curationQuery.data !== undefined
-          }
+          curationError={curationQuery.isError}
+          curationReady={curationQuery.data !== undefined}
           isRetrying={curationQuery.isFetching}
           isSaving={updateCuration.isPending}
           onRetryLoad={() => void curationQuery.refetch()}

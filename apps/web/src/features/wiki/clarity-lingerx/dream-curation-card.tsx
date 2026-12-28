@@ -54,10 +54,12 @@ export function DreamCurationCard({ tenantId }: DreamCurationCardProps) {
   const locale = formatLocale(language);
 
   const authStatus = usePulseAuthStatus();
+  const principalScope = authStatus.resolvedAccountId ?? "__unowned__";
   const enabled =
     Boolean(runtime && tenantId) &&
     !authStatus.isMismatched &&
-    !authStatus.isSignedOut;
+    !authStatus.isSignedOut &&
+    !authStatus.awaitingPostClearPrincipal;
   const statusQuery = useDreamCurationStatus(tenantId, { enabled });
 
   const snapshotsQuery = useQuery({
@@ -85,6 +87,7 @@ export function DreamCurationCard({ tenantId }: DreamCurationCardProps) {
       "nightly-snapshots",
       tenantId,
       authStatus.authEpoch,
+      principalScope,
     ],
     refetchOnWindowFocus: false,
     retry: false,
