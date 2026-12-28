@@ -318,7 +318,7 @@ func TestPropertyValidateStdioServerAndSanitizeEnvc8126360c(t *testing.T) {
 				base := rapid.SampledFrom(allowedList).Draw(t, "allowed")
 				cmd = propMixCase(t, base, "cmd")
 				if rapid.Bool().Draw(t, "exe") {
-					cmd += ".exe"
+					cmd += propMixCase(t, ".exe", "exe_ext")
 				}
 				wantCmdOK = true
 			case 1:
@@ -334,7 +334,7 @@ func TestPropertyValidateStdioServerAndSanitizeEnvc8126360c(t *testing.T) {
 			default:
 				cmd = rapid.StringMatching(`[a-z0-9_/-]{1,24}`).Draw(t, "rand_cmd")
 				trimmed := strings.TrimSpace(cmd)
-				lower := strings.ToLower(strings.TrimSuffix(trimmed, ".exe"))
+				lower := strings.TrimSuffix(strings.ToLower(trimmed), ".exe")
 				wantCmdOK = trimmed != "" && !strings.ContainsAny(trimmed, `/\`) && AllowedStdioCommands[lower]
 			}
 
@@ -605,12 +605,16 @@ func TestPropertyValidateStdioServerAndSanitizeEnvc8126360c(t *testing.T) {
 				if upper == "OPENAI_API_KEY" || upper == "LD_PRELOAD" || k == "BAD-KEY!1" {
 					t.Fatalf("SanitizeStdioEnv leaked unsafe env %q=%q", k, v)
 				}
-				// Explicit PATH override must never overwrite baseEnv PATH.
+				// Explicit overrides of trusted base keys (PATH and HOME) must never
+				// overwrite their baseEnv values.
 				if upper == "PATH" && v != "/usr/bin:/bin" {
 					t.Fatalf("SanitizeStdioEnv allowed explicit PATH override: %q", v)
 				}
-				// Any non-PATH forbidden key must never appear at all.
-				if forbiddenStdioEnvKeys[upper] && upper != "PATH" {
+				if upper == "HOME" && v != "/home/tester" {
+					t.Fatalf("SanitizeStdioEnv allowed explicit HOME override: %q", v)
+				}
+				// Any forbidden key not inherited from baseEnv must never appear at all.
+				if forbiddenStdioEnvKeys[upper] && upper != "PATH" && upper != "HOME" {
 					t.Fatalf("SanitizeStdioEnv forwarded forbidden key %q=%q", k, v)
 				}
 			}
