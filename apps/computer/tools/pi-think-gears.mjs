@@ -58,6 +58,10 @@ const WIRE_OBJECT_KEYS = new Set([
   "chat_template_kwargs",
 ]);
 
+const CONTENT_HASH_KEYS = new Set(["input", "messages", "prompt", "system"]);
+const CONTENT_HASH_ORDER = ["input", "messages", "prompt", "system"];
+const MAX_CONTENT_HASH_DEPTH = 64;
+
 const INFERENCE_ENDPOINT_RE =
   /\/(?:chat\/completions|completions|messages|responses)$/iu;
 
@@ -273,13 +277,393 @@ function uiResultNeedsPlanningGear(event) {
   );
 }
 
-// Streaming depth-1 JSON top-level field extractor. Reads only top-level
-// control fields (model, negotiated budget field, max_tokens, thinking/format
-// controls) in O(1) memory while skipping nested arrays/objects (such as
-// messages or images) without allocating strings or being fooled by prompt text.
-function createTopLevelJsonScanner(budgetFields) {
+function finalizeContentHashes(perKeyDigests) {
+  let any = false;
+  const combined = createHash("sha256");
+  for (const k of CONTENT_HASH_ORDER) {
+    const digest = perKeyDigests[k];
+    if (digest) {
+      any = true;
+      combined.update(k);
+      combined.update("=");
+      combined.update(digest);
+      combined.update("\n");
+    }
+  }
+  return any ? combined.digest("hex") : "";
+}
+
+function hasUnsafeToJson(obj) {
+  let cur = obj;
+  for (let depth = 0; cur && depth < 16; depth += 1) {
+    if (cur === Object.prototype || cur === Array.prototype) return false;
+    const desc = Object.getOwnPropertyDescriptor(cur, "toJSON");
+    if (desc) return typeof desc.value === "function" || "get" in desc;
+    cur = Object.getPrototypeOf(cur);
+  }
+  return false;
+}
+
+function hashJsValue(value, hash, seen, depth) {
+  if (depth > MAX_CONTENT_HASH_DEPTH) return false;
+  if (value === null) {
+    hash.update("Z;");
+    return true;
+  }
+  const t = typeof value;
+  if (t === "string") {
+    hash.update("S");
+    hash.update(value, "utf8");
+    hash.update(`\0${Buffer.byteLength(value, "utf8")};`);
+    return true;
+  }
+  if (t === "number") {
+    if (!Number.isFinite(value)) hash.update("Z;");
+    else hash.update(`N${Object.is(value, -0) ? 0 : value};`);
+    return true;
+  }
+  if (t === "boolean") {
+    hash.update(value ? "T;" : "F;");
+    return true;
+  }
+  if (t !== "object") return false;
+  if (seen.has(value) || hasUnsafeToJson(value)) return false;
+  if (Array.isArray(value)) {
+    seen.add(value);
+    hash.update("[");
+    for (let i = 0; i < value.length; i += 1) {
+      if (!Object.hasOwn(value, i)) {
+        hash.update("Z;");
+        continue;
+      }
+      const desc = Object.getOwnPropertyDescriptor(value, i);
+      if (!desc || !("value" in desc)) {
+        seen.delete(value);
+        return false;
+      }
+      const elem = desc.value;
+      const et = typeof elem;
+      if (elem === undefined || et === "function" || et === "symbol") {
+        hash.update("Z;");
+      } else if (!hashJsValue(elem, hash, seen, depth + 1)) {
+        seen.delete(value);
+        return false;
+      }
+    }
+    hash.update("]");
+    seen.delete(value);
+    return true;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  seen.add(value);
+  hash.update("{");
+  for (const k of Object.keys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, k);
+    if (!desc || !("value" in desc)) {
+      seen.delete(value);
+      return false;
+    }
+    const v = desc.value;
+    const vt = typeof v;
+    if (v === undefined || vt === "function" || vt === "symbol") continue;
+    hash.update("K");
+    hash.update(k, "utf8");
+    hash.update(`\0${Buffer.byteLength(k, "utf8")};`);
+    if (!hashJsValue(v, hash, seen, depth + 1)) {
+      seen.delete(value);
+      return false;
+    }
+  }
+  hash.update("}");
+  seen.delete(value);
+  return true;
+}
+
+// Computes a zero-toJSON, zero-getter structural digest over prompt content
+// keys (messages, input, prompt, system) matching the streaming wire scanner.
+// Returns null if any traversed object has a toJSON hook, getter, cycle, or
+// non-plain prototype so stateful serializers are never invoked.
+function computePayloadContentHash(payload) {
+  if (!isPlainRecord(payload) || hasUnsafeToJson(payload)) return null;
+  const digests = {};
+  const seen = new Set([payload]);
+  for (const k of CONTENT_HASH_ORDER) {
+    if (!Object.hasOwn(payload, k)) continue;
+    const desc = Object.getOwnPropertyDescriptor(payload, k);
+    if (!desc || !("value" in desc)) return null;
+    const v = desc.value;
+    const vt = typeof v;
+    if (v === undefined || vt === "function" || vt === "symbol") continue;
+    const hash = createHash("sha256");
+    if (!hashJsValue(v, hash, seen, 0)) return null;
+    digests[k] = hash.digest("hex");
+  }
+  return finalizeContentHashes(digests);
+}
+
+// Streaming O(1)-memory canonical JSON value hasher paired with hashJsValue.
+function createJsonValueHasher() {
+  const hash = createHash("sha256");
+  const stack = [];
+  let state = "val";
+  let inKey = false;
+  let strByteLen = 0;
+  let pendingHigh = 0;
+  let uhex = "";
+  let primBuf = "";
+  let done = false;
+  let failed = false;
+
+  const flushPendingHigh = () => {
+    if (pendingHigh !== 0) {
+      const s = String.fromCharCode(pendingHigh);
+      hash.update(s, "utf8");
+      strByteLen += Buffer.byteLength(s, "utf8");
+      pendingHigh = 0;
+    }
+  };
+
+  const emitStrChunk = (s) => {
+    if (!s) return;
+    flushPendingHigh();
+    hash.update(s, "utf8");
+    strByteLen += Buffer.byteLength(s, "utf8");
+  };
+
+  const emitCodeUnit = (code) => {
+    if (pendingHigh !== 0) {
+      if (code >= 0xdc00 && code <= 0xdfff) {
+        const pair = String.fromCharCode(pendingHigh, code);
+        pendingHigh = 0;
+        hash.update(pair, "utf8");
+        strByteLen += Buffer.byteLength(pair, "utf8");
+        return;
+      }
+      flushPendingHigh();
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      pendingHigh = code;
+      return;
+    }
+    const s = String.fromCharCode(code);
+    hash.update(s, "utf8");
+    strByteLen += Buffer.byteLength(s, "utf8");
+  };
+
+  const finishValue = () => {
+    if (stack.length === 0) done = true;
+    else state = "after";
+  };
+
+  const finishPrim = () => {
+    if (primBuf === "true") hash.update("T;");
+    else if (primBuf === "false") hash.update("F;");
+    else if (primBuf === "null") hash.update("Z;");
+    else {
+      const n = Number(primBuf);
+      if (primBuf === "" || !Number.isFinite(n)) {
+        failed = true;
+        return;
+      }
+      hash.update(`N${Object.is(n, -0) ? 0 : n};`);
+    }
+    primBuf = "";
+  };
+
+  const beginVal = (ch) => {
+    if (ch === "{") {
+      if (stack.length >= MAX_CONTENT_HASH_DEPTH) {
+        failed = true;
+        return;
+      }
+      hash.update("{");
+      stack.push("{");
+      state = "objKeyOrEnd";
+    } else if (ch === "[") {
+      if (stack.length >= MAX_CONTENT_HASH_DEPTH) {
+        failed = true;
+        return;
+      }
+      hash.update("[");
+      stack.push("[");
+      state = "arrValOrEnd";
+    } else if (ch === '"') {
+      inKey = false;
+      strByteLen = 0;
+      pendingHigh = 0;
+      hash.update("S");
+      state = "str";
+    } else {
+      primBuf = ch;
+      state = "prim";
+    }
+  };
+
+  return {
+    feedAt(text, startIdx) {
+      let i = startIdx;
+      while (i < text.length && !done && !failed) {
+        const ch = text[i];
+        if (state === "str") {
+          const segStart = i;
+          const nextQuote = text.indexOf('"', i);
+          const nextSlash = text.indexOf("\\", i);
+          const nextStop =
+            nextQuote < 0
+              ? nextSlash
+              : nextSlash < 0
+                ? nextQuote
+                : Math.min(nextQuote, nextSlash);
+          i = nextStop < 0 ? text.length : nextStop;
+          if (i > segStart) emitStrChunk(text.slice(segStart, i));
+          if (i >= text.length) break;
+          const stop = text[i];
+          i += 1;
+          if (stop === "\\") {
+            state = "esc";
+          } else {
+            flushPendingHigh();
+            hash.update(`\0${strByteLen};`);
+            if (inKey) {
+              inKey = false;
+              state = "colon";
+            } else {
+              finishValue();
+            }
+          }
+          continue;
+        }
+        if (state === "esc") {
+          i += 1;
+          if (ch === '"') emitStrChunk('"');
+          else if (ch === "\\") emitStrChunk("\\");
+          else if (ch === "/") emitStrChunk("/");
+          else if (ch === "b") emitStrChunk("\b");
+          else if (ch === "f") emitStrChunk("\f");
+          else if (ch === "n") emitStrChunk("\n");
+          else if (ch === "r") emitStrChunk("\r");
+          else if (ch === "t") emitStrChunk("\t");
+          else if (ch === "u") {
+            uhex = "";
+            state = "uhex";
+            continue;
+          } else {
+            failed = true;
+            break;
+          }
+          state = "str";
+          continue;
+        }
+        if (state === "uhex") {
+          i += 1;
+          uhex += ch;
+          if (uhex.length === 4) {
+            if (!/^[0-9a-fA-F]{4}$/u.test(uhex)) {
+              failed = true;
+              break;
+            }
+            emitCodeUnit(Number.parseInt(uhex, 16));
+            state = "str";
+          }
+          continue;
+        }
+        if (state === "prim") {
+          if (ch === "," || ch === "}" || ch === "]" || isJsonSpace(ch)) {
+            finishPrim();
+            if (!failed) finishValue();
+            continue;
+          }
+          if (primBuf.length >= 64) {
+            failed = true;
+            break;
+          }
+          primBuf += ch;
+          i += 1;
+          continue;
+        }
+        if (isJsonSpace(ch)) {
+          i += 1;
+          continue;
+        }
+        if (state === "val") {
+          i += 1;
+          beginVal(ch);
+        } else if (state === "arrValOrEnd") {
+          i += 1;
+          if (ch === "]") {
+            stack.pop();
+            hash.update("]");
+            finishValue();
+          } else {
+            beginVal(ch);
+          }
+        } else if (state === "objKeyOrEnd") {
+          i += 1;
+          if (ch === "}") {
+            stack.pop();
+            hash.update("}");
+            finishValue();
+          } else if (ch === '"') {
+            inKey = true;
+            strByteLen = 0;
+            pendingHigh = 0;
+            hash.update("K");
+            state = "str";
+          } else {
+            failed = true;
+          }
+        } else if (state === "objKey") {
+          i += 1;
+          if (ch === '"') {
+            inKey = true;
+            strByteLen = 0;
+            pendingHigh = 0;
+            hash.update("K");
+            state = "str";
+          } else {
+            failed = true;
+          }
+        } else if (state === "colon") {
+          i += 1;
+          if (ch === ":") state = "val";
+          else failed = true;
+        } else if (state === "after") {
+          const top = stack[stack.length - 1];
+          i += 1;
+          if (ch === ",") {
+            state = top === "{" ? "objKey" : "val";
+          } else if (ch === "}" && top === "{") {
+            stack.pop();
+            hash.update("}");
+            finishValue();
+          } else if (ch === "]" && top === "[") {
+            stack.pop();
+            hash.update("]");
+            finishValue();
+          } else {
+            failed = true;
+          }
+        }
+      }
+      return i;
+    },
+    isDone: () => done,
+    isFailed: () => failed,
+    digest: () => (done && !failed ? hash.digest("hex") : ""),
+  };
+}
+
+// Streaming depth-1 JSON top-level field extractor. Reads top-level control
+// fields (model, negotiated budget field, max_tokens, thinking/format controls)
+// and streams a canonical content digest over prompt keys in O(1) memory
+// without allocating strings for nested messages or images.
+function createTopLevelJsonScanner(budgetFields, hashContent = true) {
   const decoder = new TextDecoder("utf-8");
   const fields = {};
+  const contentDigests = {};
+  let contentHashFailed = false;
+  let valHasher = null;
   let mode = "start";
   let buf = "";
   let tooLong = false;
@@ -300,6 +684,22 @@ function createTopLevelJsonScanner(budgetFields) {
   const feed = (text) => {
     for (let i = 0; i < text.length; i += 1) {
       if (mode === "done" || mode === "abort") return;
+      if (mode === "hashVal") {
+        const nextIdx = valHasher.feedAt(text, i);
+        i = nextIdx - 1;
+        if (valHasher.isFailed()) {
+          contentHashFailed = true;
+          valHasher = null;
+          mode = "abort";
+        } else if (valHasher.isDone()) {
+          const digest = valHasher.digest();
+          if (digest) contentDigests[key] = digest;
+          else contentHashFailed = true;
+          valHasher = null;
+          mode = "after";
+        }
+        continue;
+      }
       const ch = text[i];
       if (mode === "start") {
         if (!isJsonSpace(ch)) mode = ch === "{" ? "key" : "abort";
@@ -337,6 +737,12 @@ function createTopLevelJsonScanner(budgetFields) {
         if (!isJsonSpace(ch)) mode = ch === ":" ? "val" : "abort";
       } else if (mode === "val") {
         if (isJsonSpace(ch)) continue;
+        if (hashContent && CONTENT_HASH_KEYS.has(key)) {
+          valHasher = createJsonValueHasher();
+          mode = "hashVal";
+          i -= 1;
+          continue;
+        }
         const wantScalar = WIRE_SCALAR_KEYS.has(key) || budgetFields.has(key);
         const wantObject = WIRE_OBJECT_KEYS.has(key);
         tooLong = false;
@@ -432,7 +838,14 @@ function createTopLevelJsonScanner(budgetFields) {
         const tail = decoder.decode();
         if (tail) feed(tail);
       }
-      return fields;
+      const contentHash =
+        !hashContent ||
+        mode === "abort" ||
+        contentHashFailed ||
+        valHasher !== null
+          ? null
+          : finalizeContentHashes(contentDigests);
+      return { fields, contentHash };
     },
   };
 }
@@ -452,6 +865,21 @@ function isInjectedWirePayload(fields, target) {
     isThinkingDisabledInPayload(fields) ||
     isStructuredOutputPayload(fields)
   );
+}
+
+function matchesTier0WireShape(fields, decision) {
+  if (!fields) return false;
+  if (
+    decision.payloadModel &&
+    typeof fields.model === "string" &&
+    fields.model !== decision.payloadModel
+  ) {
+    return false;
+  }
+  if (decision.injected) {
+    return isInjectedWirePayload(fields, decision);
+  }
+  return true;
 }
 
 function matchesDecisionWireShape(fields, decision) {
@@ -485,8 +913,9 @@ const sharedActiveAsyncSeqs = new Set();
 const sharedUnsettledAsyncSeqs = new Set();
 const asyncParentById = new Map();
 const asyncTagById = new Map();
-const asyncPinnedById = new Set();
 const asyncHookMarkBySeq = new Map();
+const asyncParentSeqBySeq = new Map();
+const asyncExecAncestorsBySeq = new Map();
 const asyncPendingHookByExec = new Map();
 let sharedAsyncHookEnabled = false;
 let sharedLastAsyncId = 0;
@@ -517,11 +946,62 @@ function resolveInnermostActiveTag(id) {
   return 0;
 }
 
+function isDescendantDecision(candidateSeq, ancestorSeq) {
+  let cur = asyncParentSeqBySeq.get(candidateSeq) ?? 0;
+  for (let depth = 0; cur > 0 && depth < 64; depth += 1) {
+    if (cur === ancestorSeq) return true;
+    cur = asyncParentSeqBySeq.get(cur) ?? 0;
+  }
+  return false;
+}
+
+function collectScopedAncestors(exec, parentSeq) {
+  const set = new Set();
+  let cur = exec;
+  for (let depth = 0; cur !== undefined && cur > 0 && depth < 32; depth += 1) {
+    set.add(cur);
+    cur = asyncParentById.get(cur);
+    if (cur !== undefined && asyncTagById.get(cur) !== parentSeq) break;
+  }
+  return set;
+}
+
+// A promise or continuation with an established active request identity keeps
+// that identity across resolution by any sibling call. It adopts a different
+// tag only when untagged or when returning a nested child decision minted after
+// the promise existed within the child decision's own caller lineage.
+function canAdoptChildTag(
+  asyncId,
+  curActive,
+  candidateTag,
+  allowGrandparent = false,
+) {
+  if (candidateTag <= 0 || !sharedActiveAsyncSeqs.has(candidateTag)) {
+    return false;
+  }
+  if (curActive === 0) return true;
+  if (curActive === candidateTag) return false;
+  const hookMark = asyncHookMarkBySeq.get(candidateTag) ?? 0;
+  if (hookMark <= 0 || !isDescendantDecision(candidateTag, curActive)) {
+    return false;
+  }
+  const ancestors = asyncExecAncestorsBySeq.get(candidateTag);
+  if (!ancestors) return false;
+  const parent = asyncParentById.get(asyncId);
+  if (asyncId <= hookMark && parent !== undefined && ancestors.has(parent)) {
+    return true;
+  }
+  if (allowGrandparent && parent !== undefined && parent <= hookMark) {
+    const grand = asyncParentById.get(parent);
+    if (grand !== undefined && ancestors.has(grand)) return true;
+  }
+  return false;
+}
+
 const sharedAsyncHook = createHook({
   init(asyncId, type, triggerId) {
     if (asyncId > sharedLastAsyncId) sharedLastAsyncId = asyncId;
     if (!PROPAGATED_ASYNC_TYPES.has(type)) return;
-    setBoundedMap(asyncParentById, asyncId, triggerId);
     const exec = executionAsyncId();
     const pending = asyncPendingHookByExec.get(exec);
     if (pending) {
@@ -532,12 +1012,17 @@ const sharedAsyncHook = createHook({
         triggerId !== exec &&
         triggerId < pending.firstPostHookId
       ) {
+        setBoundedMap(asyncParentById, asyncId, exec);
         if (sharedActiveAsyncSeqs.has(pending.seq)) {
+          for (const id of pending.postHookIds) {
+            setBoundedMap(asyncTagById, id, pending.seq);
+          }
           setBoundedMap(asyncTagById, asyncId, pending.seq);
         }
         asyncPendingHookByExec.delete(exec);
         return;
       }
+      setBoundedMap(asyncParentById, asyncId, triggerId);
       if (!pending.ambiguous && pending.postHookIds.length < 16) {
         pending.postHookIds.push(asyncId);
       }
@@ -548,36 +1033,37 @@ const sharedAsyncHook = createHook({
         ? triggerTag
         : 0;
     const execTag = resolveInnermostActiveTag(exec);
-    if (execTag > 0 && execTag !== activeTriggerTag) {
-      setBoundedMap(asyncTagById, asyncId, execTag);
-      const hookMark = asyncHookMarkBySeq.get(execTag) ?? 0;
-      // Pin only when an active decision awaits a pre-existing external
-      // promise (e.g. a shared barrier resolved by another call), never when
-      // awaiting a child promise created after an older/outer decision.
-      if (hookMark > 0 && triggerId <= hookMark) {
-        if (asyncPinnedById.size >= MAX_ASYNC_TRACKED_IDS) {
-          asyncPinnedById.clear();
-        }
-        asyncPinnedById.add(asyncId);
-      }
-    } else if (activeTriggerTag > 0) {
+    const childTrigger =
+      activeTriggerTag > 0 &&
+      (execTag === 0 || isDescendantDecision(activeTriggerTag, execTag));
+    if (!pending) {
+      // Keep external shared promises off an established caller's parent chain,
+      // while preserving trigger lineage for newly resolved child decisions
+      // (such as awaiting an already-settled async onPayload promise).
+      setBoundedMap(
+        asyncParentById,
+        asyncId,
+        execTag > 0 && activeTriggerTag !== execTag && !childTrigger
+          ? exec
+          : triggerId,
+      );
+    }
+    if (childTrigger) {
       setBoundedMap(asyncTagById, asyncId, activeTriggerTag);
+    } else if (execTag > 0) {
+      setBoundedMap(asyncTagById, asyncId, execTag);
     }
   },
   before(asyncId) {
     const curTag = asyncTagById.get(asyncId);
     const curActive =
       curTag !== undefined && sharedActiveAsyncSeqs.has(curTag) ? curTag : 0;
-    if (curActive > 0 && asyncPinnedById.has(asyncId)) {
-      return;
-    }
     const parent = asyncParentById.get(asyncId) ?? triggerAsyncId();
     if (!parent) return;
     const parentTag = asyncTagById.get(parent);
     if (
       parentTag !== undefined &&
-      sharedActiveAsyncSeqs.has(parentTag) &&
-      (curActive === 0 || parentTag > curActive)
+      canAdoptChildTag(asyncId, curActive, parentTag, true)
     ) {
       setBoundedMap(asyncTagById, asyncId, parentTag);
     }
@@ -592,7 +1078,15 @@ const sharedAsyncHook = createHook({
       (pending.firstPostHookId === 0 || asyncId < pending.firstPostHookId)
     ) {
       if (sharedActiveAsyncSeqs.has(pending.seq)) {
-        setBoundedMap(asyncTagById, asyncId, pending.seq);
+        for (const id of pending.postHookIds) {
+          setBoundedMap(asyncTagById, id, pending.seq);
+        }
+        const prev = asyncTagById.get(asyncId);
+        const prevActive =
+          prev !== undefined && sharedActiveAsyncSeqs.has(prev) ? prev : 0;
+        if (canAdoptChildTag(asyncId, prevActive, pending.seq)) {
+          setBoundedMap(asyncTagById, asyncId, pending.seq);
+        }
       }
       asyncPendingHookByExec.delete(exec);
       return;
@@ -600,11 +1094,9 @@ const sharedAsyncHook = createHook({
     const tag = resolveInnermostActiveTag(exec);
     if (tag > 0) {
       const prev = asyncTagById.get(asyncId);
-      if (
-        prev === undefined ||
-        !sharedActiveAsyncSeqs.has(prev) ||
-        tag > prev
-      ) {
+      const prevActive =
+        prev !== undefined && sharedActiveAsyncSeqs.has(prev) ? prev : 0;
+      if (canAdoptChildTag(asyncId, prevActive, tag)) {
         setBoundedMap(asyncTagById, asyncId, tag);
       }
     }
@@ -625,7 +1117,6 @@ const sharedAsyncHook = createHook({
   destroy(asyncId) {
     asyncParentById.delete(asyncId);
     asyncTagById.delete(asyncId);
-    asyncPinnedById.delete(asyncId);
     asyncPendingHookByExec.delete(asyncId);
   },
 });
@@ -646,8 +1137,9 @@ function maybeDisableSharedAsyncHook() {
     sharedAsyncHookEnabled = false;
     asyncParentById.clear();
     asyncTagById.clear();
-    asyncPinnedById.clear();
     asyncHookMarkBySeq.clear();
+    asyncParentSeqBySeq.clear();
+    asyncExecAncestorsBySeq.clear();
     asyncPendingHookByExec.clear();
     sharedActiveAsyncSeqs.clear();
     sharedUnsettledAsyncSeqs.clear();
@@ -662,6 +1154,8 @@ const sharedAsyncHookRegistry =
           sharedActiveAsyncSeqs.delete(seq);
           sharedUnsettledAsyncSeqs.delete(seq);
           asyncHookMarkBySeq.delete(seq);
+          asyncParentSeqBySeq.delete(seq);
+          asyncExecAncestorsBySeq.delete(seq);
         }
         ownedSeqs.clear();
         maybeDisableSharedAsyncHook();
@@ -686,6 +1180,8 @@ function unregisterAsyncHookTracker(ref, ownedSeqs, unregisterToken) {
     sharedActiveAsyncSeqs.delete(seq);
     sharedUnsettledAsyncSeqs.delete(seq);
     asyncHookMarkBySeq.delete(seq);
+    asyncParentSeqBySeq.delete(seq);
+    asyncExecAncestorsBySeq.delete(seq);
   }
   ownedSeqs.clear();
   if (unregisterToken) sharedAsyncHookRegistry?.unregister(unregisterToken);
@@ -693,12 +1189,17 @@ function unregisterAsyncHookTracker(ref, ownedSeqs, unregisterToken) {
 }
 
 function markAsyncHookDecision(seq, ownedSeqs) {
+  ensureSharedAsyncHookEnabled();
+  const exec = executionAsyncId();
+  const parentSeq = resolveInnermostActiveTag(exec);
   sharedActiveAsyncSeqs.add(seq);
   sharedUnsettledAsyncSeqs.add(seq);
   ownedSeqs.add(seq);
-  ensureSharedAsyncHookEnabled();
-  const exec = executionAsyncId();
   asyncHookMarkBySeq.set(seq, Math.max(sharedLastAsyncId, exec));
+  if (parentSeq > 0) {
+    asyncParentSeqBySeq.set(seq, parentSeq);
+    asyncExecAncestorsBySeq.set(seq, collectScopedAncestors(exec, parentSeq));
+  }
   const prev = asyncPendingHookByExec.get(exec);
   if (prev) {
     prev.ambiguous = true;
@@ -761,6 +1262,8 @@ function retireAsyncDecisionSeq(seq, ownedSeqs) {
   sharedActiveAsyncSeqs.delete(seq);
   sharedUnsettledAsyncSeqs.delete(seq);
   asyncHookMarkBySeq.delete(seq);
+  asyncParentSeqBySeq.delete(seq);
+  asyncExecAncestorsBySeq.delete(seq);
   ownedSeqs?.delete(seq);
 }
 
@@ -815,16 +1318,20 @@ function bindUndiciState(state) {
   if (eligible.length === 0) return null;
 
   // Tier 0: Exact async causal dispatch ownership from before_provider_request
-  // (or toJSON when crossing a queue), verified against the wire payload shape.
+  // (or toJSON when crossing a queue). When an HTTP request carries an active
+  // async decision seq, bind only to that owning decision and never fall
+  // through to steal a sibling decision by FIFO.
   let chosen = null;
   if (state.asyncDecisionSeq > 0) {
     chosen =
       eligible.find(
         (d) =>
           d.seq === state.asyncDecisionSeq &&
-          ((!d.dispatched && d.inFlightAttempts === 0) || d.awaitingRetry) &&
-          matchesDecisionWireShape(state.fields, d),
+          ((!d.dispatched && d.inFlightAttempts === 0) ||
+            (d.awaitingRetry && d.inFlightAttempts === 0)) &&
+          matchesTier0WireShape(state.fields, d),
       ) ?? null;
+    if (!chosen) return null;
   }
 
   // Tier 1: Exact observed wire body digest on an awaiting-retry decision
@@ -845,15 +1352,19 @@ function bindUndiciState(state) {
   }
 
   // Tier 2: Strict creation-order FIFO among undispatched decisions matching
-  // the wire payload shape. Explicit and injected decisions compete on equal
-  // footing by seq so injected never jumps ahead of an earlier explicit call.
+  // both wire payload shape and prompt content digest (when available) so an
+  // unrelated unhooked POST with a different prompt cannot steal a pending
+  // injection solely by wire shape.
   if (!chosen) {
     chosen = pickEarliest(
       eligible.filter(
         (d) =>
           !d.dispatched &&
           d.inFlightAttempts === 0 &&
-          matchesDecisionWireShape(state.fields, d),
+          matchesDecisionWireShape(state.fields, d) &&
+          (d.contentHash === null ||
+            state.contentHash === null ||
+            d.contentHash === state.contentHash),
       ),
       (a, b) => a.seq - b.seq,
     );
@@ -901,20 +1412,6 @@ function finalizeUndiciState(state, isError) {
       (state.retryable || (isError && state.statusCode === undefined))
     ) {
       decision.awaitingRetry = true;
-    }
-    return;
-  }
-  if (
-    isError &&
-    state.statusCode === undefined &&
-    state.byteLen === 0 &&
-    state.asyncDecisionSeq === 0
-  ) {
-    const refs = sharedUndiciTrackersByOrigin.get(state.origin);
-    if (!refs) return;
-    for (const ref of [...refs]) {
-      const tracker = ref.deref();
-      if (tracker) tracker.notePreBodyError(state.origin, state.normPath);
     }
   }
 }
@@ -970,10 +1467,11 @@ function ensureSharedUndiciListeners() {
       origin,
       normPath,
       asyncDecisionSeq,
-      scanner: createTopLevelJsonScanner(budgetFields),
+      scanner: createTopLevelJsonScanner(budgetFields, asyncDecisionSeq === 0),
       hash: createHash("sha256"),
       byteLen: 0,
       fields: null,
+      contentHash: null,
       wireHash: "",
       bodyDone: false,
       statusCode: undefined,
@@ -1006,7 +1504,9 @@ function ensureSharedUndiciListeners() {
     const state = sharedUndiciTrackedRequests.get(request);
     if (!state || state.bodyDone) return;
     state.bodyDone = true;
-    state.fields = state.scanner.finish();
+    const scanned = state.scanner.finish();
+    state.fields = scanned.fields;
+    state.contentHash = scanned.contentHash;
     state.wireHash = state.hash.digest("hex");
     bindUndiciState(state);
     if (state.statusCode !== undefined) {
@@ -1036,7 +1536,9 @@ function ensureSharedUndiciListeners() {
     if (!state) return;
     if (!state.bodyDone) {
       state.bodyDone = true;
-      state.fields = state.scanner.finish();
+      const scanned = state.scanner.finish();
+      state.fields = scanned.fields;
+      state.contentHash = scanned.contentHash;
       state.wireHash = state.hash.digest("hex");
       bindUndiciState(state);
     }
@@ -1115,7 +1617,6 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   let asyncHookToken = null;
   const transportDecisions = [];
   const transportObservedOrigins = new Set();
-  let preBodyTransportErrors = 0;
 
   // Tier 2: Explicit hook identity correlation (requestId / request / payload).
   const identifiedById = new Map();
@@ -1199,7 +1700,6 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     },
     onDecisionClaimed(decision) {
       transportObservedOrigins.add(decision.origin);
-      preBodyTransportErrors = 0;
       if (decision.anonEntry) {
         if (activeAssistantEntry === decision.anonEntry) {
           activeAssistantEntry = null;
@@ -1207,25 +1707,20 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
         removeAnon(decision.anonEntry);
         decision.anonEntry = null;
       }
-      if (activeAssistantEntry?.modelKey === decision.modelKey) {
+      if (
+        decision.modelKey &&
+        activeAssistantEntry?.modelKey === decision.modelKey
+      ) {
         activeAssistantEntry = null;
       }
-      for (let i = pending.length - 1; i >= 0; i -= 1) {
-        if (pending[i].modelKey === decision.modelKey) pending.splice(i, 1);
+      if (decision.modelKey) {
+        for (let i = pending.length - 1; i >= 0; i -= 1) {
+          if (pending[i].modelKey === decision.modelKey) pending.splice(i, 1);
+        }
       }
     },
     markUnsupported(modelKey) {
       if (modelKey) unsupportedModels.add(modelKey);
-    },
-    notePreBodyError(origin, normPath) {
-      const hasUndispatched = transportDecisions.some(
-        (d) =>
-          !d.settled &&
-          !d.dispatched &&
-          d.origin === origin &&
-          matchesTargetPath(normPath, d.basePath),
-      );
-      if (hasUndispatched) preBodyTransportErrors += 1;
     },
   };
   const trackerRef = new WeakRef(tracker);
@@ -1250,23 +1745,22 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
 
   const registerTransportDecision = (
     model,
-    hint,
+    field,
+    modelKey,
     payloadModel,
     payloadOut,
     injected,
   ) => {
     const parsedUrl = parseTargetBaseUrl(model?.baseUrl ?? model?.baseURL);
-    if (!parsedUrl || !hint) return { origin: "", decision: null };
-    if (unsupportedModels.has(hint.model)) {
-      return { origin: parsedUrl.origin, decision: null };
-    }
+    if (!parsedUrl) return { origin: "", decision: null };
     const targetShape = {
-      field: hint.field,
+      field,
       value: reactionTokens,
       payloadModel,
     };
     const wireLooksInjected =
       injected || isInjectedWirePayload(payloadOut, targetShape);
+    const contentHash = computePayloadContentHash(payloadOut);
     ensureAsyncHookRegistered();
     ensureOriginRegistered(parsedUrl.origin);
     const decision = {
@@ -1274,12 +1768,13 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
       owner: tracker,
       origin: parsedUrl.origin,
       basePath: parsedUrl.basePath,
-      modelKey: hint.model,
+      modelKey,
       payloadModel,
-      field: hint.field,
+      field,
       value: reactionTokens,
       injected,
       wireLooksInjected,
+      contentHash,
       observedWireHash: "",
       observedWireLen: -1,
       dispatched: false,
@@ -1311,8 +1806,9 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     }
 
     const matchesModel = (d) => !modelKey || d.modelKey === modelKey;
-    // 1. Prefer an already-settled decision whose polarity matches this message
-    //    so another request's completion never cancels an active retry chain.
+    // 1. Without async lineage, consume only an already-settled decision whose
+    //    polarity matches this message. Never retire a live awaiting-retry or
+    //    undispatched decision from an uncorrelated error completion.
     const settledIdx = transportDecisions.findIndex(
       (d) =>
         d.settled &&
@@ -1322,36 +1818,6 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     );
     if (settledIdx >= 0) {
       retireTransportDecisionAt(settledIdx);
-      return;
-    }
-    if (!isError) return;
-    // 2. Fallback when async lineage is unavailable: retire the oldest
-    //    awaiting-retry decision on exhausted retries.
-    const retryIdx = transportDecisions.findIndex(
-      (d) =>
-        !d.settled &&
-        d.awaitingRetry &&
-        d.inFlightAttempts === 0 &&
-        matchesModel(d),
-    );
-    if (retryIdx >= 0) {
-      retireTransportDecisionAt(retryIdx);
-      return;
-    }
-    // 3. If a pre-body transport error occurred (e.g. ECONNREFUSED before any
-    //    body bytes were sent), retire the oldest undispatched decision.
-    if (preBodyTransportErrors > 0) {
-      const undispatchedIdx = transportDecisions.findIndex(
-        (d) =>
-          !d.settled &&
-          !d.dispatched &&
-          d.inFlightAttempts === 0 &&
-          matchesModel(d),
-      );
-      if (undispatchedIdx >= 0) {
-        retireTransportDecisionAt(undispatchedIdx);
-        preBodyTransportErrors = Math.max(0, preBodyTransportErrors - 1);
-      }
     }
   };
 
@@ -1441,7 +1907,6 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
         decision.anonEntry = null;
       }
       transportDecisions.length = 0;
-      preBodyTransportErrors = 0;
       for (const [origin, token] of transportOriginTokens.entries()) {
         unregisterOriginTracker(origin, trackerRef, token);
       }
@@ -1722,15 +2187,14 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
       modelKey = ctxModelKey,
       payloadOut = event.payload,
     ) => {
-      const { origin, decision } = hint
-        ? registerTransportDecision(
-            model,
-            hint,
-            payloadModel,
-            payloadOut,
-            injected,
-          )
-        : { origin: "", decision: null };
+      const { origin, decision } = registerTransportDecision(
+        model,
+        hint?.field ?? budget.field,
+        modelKey,
+        payloadModel,
+        payloadOut,
+        injected,
+      );
       if (requestId || requestObj) {
         const entry = {
           modelKey,

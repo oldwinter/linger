@@ -4197,3 +4197,532 @@ it("preserves concurrent identical-body dispatch order, isolates live retries fr
     }
   }
 }, 60_000);
+
+it("isolates shared-promise waiters, timer-joined retry completions, and disabled/sibling/unhooked providers in real Pi 1.5.2", async () => {
+  const { THINKING_GEAR_REACTION_TOKENS, registerThinkingBudgetGears } =
+    await loadPiMcp();
+  const piAgentDir = realpathSync(
+    path.resolve(
+      import.meta.dirname,
+      "../node_modules/@earendil-works/pi-coding-agent",
+    ),
+  );
+  const { stream } = (await import(
+    pathToFileURL(
+      path.resolve(piAgentDir, "../pi-ai/dist/api/openai-completions.js"),
+    ).href
+  )) as {
+    stream: (
+      model: Record<string, unknown>,
+      context: Record<string, unknown>,
+      options: Record<string, unknown>,
+    ) => { result: () => Promise<Record<string, unknown>> };
+  };
+
+  interface GearHandle {
+    h: Record<string, Handler>;
+    model: Record<string, unknown>;
+    next: () => unknown;
+  }
+  const makeGear = (model: Record<string, unknown>): GearHandle => {
+    const h: Record<string, Handler> = {};
+    expect(
+      registerThinkingBudgetGears(
+        {
+          on(name: string, fn: Handler) {
+            h[name] = fn;
+          },
+        },
+        {
+          enabled: true,
+          budget: {
+            field: "reasoning_budget",
+            model: `${String(model.provider)}/${String(model.id)}`,
+          },
+        },
+      ),
+    ).toBe(true);
+    const clean = () =>
+      h.tool_result?.({
+        toolName: "mcp__computer__ui_exec",
+        content: [{ type: "text", text: "ok" }],
+      });
+    clean();
+    return {
+      h,
+      model,
+      next() {
+        h.agent_end?.({});
+        h.agent_start?.({});
+        clean();
+        const out = h.before_provider_request?.(
+          { payload: { max_tokens: 4096 } },
+          { model },
+        ) as Record<string, unknown> | undefined;
+        h.session_shutdown?.({});
+        return out?.reasoning_budget ?? null;
+      },
+    };
+  };
+
+  const makeDeferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  };
+
+  const delayMs = (ms: number) =>
+    new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  // 1. Shared-promise ownership isolation: resolving a promise awaited by
+  // another concurrent request (whether created by the waiter, created before
+  // both calls, or resolved from inside an async onPayload after a shared
+  // readiness signal) must never transfer request identity between calls.
+  for (const mode of [
+    "explicit-first",
+    "injected-first",
+    "preexisting-gate",
+    "resolve-in-onpayload",
+  ] as const) {
+    for (const reject of ["A", "B"] as const) {
+      const firstId =
+        mode === "explicit-first" || mode === "resolve-in-onpayload"
+          ? "B"
+          : "A";
+      const bodies: string[] = [];
+      let gate = mode === "preexisting-gate" ? makeDeferred() : null;
+      const waiterReady = makeDeferred();
+      const server = createServer((req, res) => {
+        void (async () => {
+          let raw = "";
+          for await (const chunk of req) {
+            raw += String(chunk);
+          }
+          bodies.push(raw);
+          const id = String(req.headers["x-who"] ?? "");
+          const status = id === reject ? 422 : 200;
+          if (status === 200) {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end(
+              'data: {"id":"ok","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+            );
+          } else {
+            res.writeHead(422, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({ error: { message: "fixture", status: 422 } }),
+            );
+          }
+        })();
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      try {
+        const addr = server.address() as AddressInfo;
+        const a = makeGear({
+          provider: "localmodels-lib-a",
+          id: "qwen",
+          api: "openai-completions",
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 65536,
+          maxTokens: 8192,
+        });
+        const runCall = async (id: "A" | "B") => {
+          const msg = await stream(
+            a.model,
+            {
+              messages: [{ role: "user", content: "same", timestamp: 12345 }],
+            },
+            {
+              apiKey: "fixture",
+              headers: { "x-who": id },
+              maxTokens: 4096,
+              reasoningEffort: "high",
+              maxRetries: 0,
+              fetch: async (...args: Parameters<typeof fetch>) => {
+                if (id === firstId) {
+                  if (mode !== "preexisting-gate") {
+                    gate = makeDeferred();
+                    waiterReady.resolve();
+                  }
+                  await gate?.promise;
+                } else {
+                  await delayMs(5);
+                  if (mode !== "resolve-in-onpayload") {
+                    gate?.resolve();
+                  }
+                  await delayMs(30);
+                }
+                return fetch(...args);
+              },
+              onPayload: async (payload: Record<string, unknown>) => {
+                if (id === "B") {
+                  payload.reasoning_budget = THINKING_GEAR_REACTION_TOKENS;
+                }
+                const out =
+                  a.h.before_provider_request?.(
+                    { payload },
+                    { model: a.model },
+                  ) ?? payload;
+                if (mode === "resolve-in-onpayload" && id !== firstId) {
+                  await waiterReady.promise;
+                  gate?.resolve();
+                }
+                return out;
+              },
+              onResponse: (r: unknown) =>
+                a.h.after_provider_response?.(r, { model: a.model }),
+            },
+          ).result();
+          a.h.message_start?.({ message: msg }, { model: a.model });
+          a.h.message_end?.({ message: msg }, { model: a.model });
+        };
+
+        if (mode === "resolve-in-onpayload") {
+          const firstCall = runCall(firstId);
+          await waiterReady.promise;
+          await Promise.all([firstCall, runCall(firstId === "A" ? "B" : "A")]);
+        } else {
+          await Promise.all([
+            runCall(firstId),
+            runCall(firstId === "A" ? "B" : "A"),
+          ]);
+        }
+        expect(new Set(bodies).size, `${mode}/${reject} identical wire`).toBe(
+          1,
+        );
+        expect(a.next(), `${mode}/${reject}`).toBe(
+          reject === "A" ? null : THINKING_GEAR_REACTION_TOKENS,
+        );
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  }
+
+  // 2. Uncorrelated error completion (Promise.all timer join settling after
+  // result) must never retire another request's live retry backoff.
+  for (const firstStatus of [409, 429, 500, 403] as const) {
+    for (const aFinalStatus of [422, 200] as const) {
+      const seen = makeDeferred();
+      let aHits = 0;
+      const server = createServer((req, res) => {
+        void (async () => {
+          for await (const chunk of req) {
+            void chunk;
+          }
+          const id = String(req.headers["x-who"] ?? "");
+          let status: number;
+          if (id === "A") {
+            aHits += 1;
+            status = aHits === 1 ? firstStatus : aFinalStatus;
+          } else {
+            status = 500;
+          }
+          if (status === 200) {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end(
+              'data: {"id":"ok","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+            );
+          } else {
+            res.writeHead(status, {
+              "content-type": "application/json",
+              "retry-after-ms": "150",
+              ...(status === 403 ? { "x-should-retry": "true" } : {}),
+            });
+            res.end(JSON.stringify({ error: { message: "fixture", status } }));
+          }
+          if (id === "A" && aHits === 1) seen.resolve();
+        })();
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      try {
+        const addr = server.address() as AddressInfo;
+        const a = makeGear({
+          provider: "localmodels-lib-a",
+          id: "qwen",
+          api: "openai-completions",
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 65536,
+          maxTokens: 8192,
+        });
+        const runCall = async (id: "A" | "B") => {
+          const result = stream(
+            a.model,
+            { messages: [{ role: "user", content: id, timestamp: 12345 }] },
+            {
+              apiKey: "fixture",
+              headers: { "x-who": id },
+              maxTokens: 4096,
+              reasoningEffort: "high",
+              maxRetries: id === "A" ? 1 : 0,
+              maxRetryDelayMs: 500,
+              onPayload: (payload: Record<string, unknown>) => {
+                if (id === "B") {
+                  payload.reasoning_budget = THINKING_GEAR_REACTION_TOKENS;
+                }
+                return (
+                  a.h.before_provider_request?.(
+                    { payload },
+                    { model: a.model },
+                  ) ?? payload
+                );
+              },
+              onResponse: (r: unknown) =>
+                a.h.after_provider_response?.(r, { model: a.model }),
+            },
+          ).result();
+          const msg =
+            id === "B"
+              ? (await Promise.all([result, delayMs(50)]))[0]
+              : await result;
+          a.h.message_start?.({ message: msg }, { model: a.model });
+          a.h.message_end?.({ message: msg }, { model: a.model });
+        };
+
+        const callA = runCall("A");
+        await seen.promise;
+        await runCall("B");
+        await callA;
+        expect(aHits, `retry/${firstStatus}/${aFinalStatus} aHits`).toBe(2);
+        expect(a.next(), `retry/${firstStatus}/${aFinalStatus}`).toBe(
+          aFinalStatus === 422 ? null : THINKING_GEAR_REACTION_TOKENS,
+        );
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  }
+
+  // 3. Disabled providers, sibling providers outside the negotiated selector,
+  // and unhooked POSTs with distinct prompts (or disabled thinking) must never
+  // claim another provider's pending injection.
+  for (const mode of [
+    "disabled-distinct",
+    "disabled-same",
+    "sibling-distinct",
+    "sibling-same",
+    "unhooked-distinct",
+    "unhooked-thinking-off",
+  ] as const) {
+    for (const reject of ["A", "B"] as const) {
+      const server = createServer((req, res) => {
+        void (async () => {
+          for await (const chunk of req) {
+            void chunk;
+          }
+          const id = String(req.headers["x-who"] ?? "");
+          const status = id === reject || id === "C" ? 422 : 200;
+          if (status === 200) {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end(
+              'data: {"id":"ok","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+            );
+          } else {
+            res.writeHead(422, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({ error: { message: "fixture", status: 422 } }),
+            );
+          }
+        })();
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      try {
+        const addr = server.address() as AddressInfo;
+        const a = makeGear({
+          provider: "localmodels-lib-a",
+          id: "qwen",
+          api: "openai-completions",
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 65536,
+          maxTokens: 8192,
+        });
+        const modelB = { ...a.model, provider: "localmodels-lib-b" };
+        const isDisabled = mode.startsWith("disabled");
+        const isUnhooked = mode.startsWith("unhooked");
+        const samePrompt =
+          mode === "disabled-same" ||
+          mode === "sibling-same" ||
+          mode === "unhooked-thinking-off";
+        const b = isDisabled ? makeGear(modelB) : { h: a.h, model: modelB };
+
+        const runStream = async (id: "A" | "B" | "C") => {
+          const target = id === "A" ? a : b;
+          const content = id === "C" ? "C" : samePrompt ? "same" : id;
+          const msg = await stream(
+            target.model,
+            { messages: [{ role: "user", content, timestamp: 12345 }] },
+            {
+              apiKey: "fixture",
+              headers: { "x-who": id },
+              maxTokens: 4096,
+              reasoningEffort: "high",
+              maxRetries: 0,
+              fetch: async (...args: Parameters<typeof fetch>) => {
+                if (id === "A") await delayMs(60);
+                return fetch(...args);
+              },
+              onPayload: (payload: Record<string, unknown>) => {
+                if (id === "B") {
+                  payload.reasoning_budget = THINKING_GEAR_REACTION_TOKENS;
+                }
+                return (
+                  target.h.before_provider_request?.(
+                    { payload },
+                    { model: target.model },
+                  ) ?? payload
+                );
+              },
+              onResponse: (r: unknown) =>
+                target.h.after_provider_response?.(r, { model: target.model }),
+            },
+          ).result();
+          target.h.message_start?.({ message: msg }, { model: target.model });
+          target.h.message_end?.({ message: msg }, { model: target.model });
+        };
+
+        if (isDisabled) await runStream("C");
+        if (isUnhooked) {
+          const unhookedBody =
+            mode === "unhooked-thinking-off"
+              ? {
+                  model: "qwen",
+                  messages: [
+                    { role: "user", content: "same", timestamp: 12345 },
+                  ],
+                  reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+                  enable_thinking: false,
+                  max_tokens: 4096,
+                }
+              : {
+                  model: "qwen",
+                  messages: [{ role: "user", content: "B", timestamp: 12345 }],
+                  reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+                  max_tokens: 4096,
+                };
+          await Promise.all([
+            runStream("A"),
+            (async () => {
+              await delayMs(10);
+              const res = await fetch(
+                `${String(a.model.baseUrl)}/chat/completions`,
+                {
+                  method: "POST",
+                  headers: {
+                    "content-type": "application/json",
+                    "x-who": "B",
+                  },
+                  body: JSON.stringify(unhookedBody),
+                },
+              );
+              await res.text();
+            })(),
+          ]);
+        } else {
+          await Promise.all([runStream("A"), runStream("B")]);
+        }
+
+        const expected = reject === "A" ? null : THINKING_GEAR_REACTION_TOKENS;
+        expect(a.next(), `${mode}/${reject}`).toBe(expected);
+        if (isDisabled) b.h.session_shutdown?.({});
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  }
+
+  // 4. Prompt content hashing must never invoke nested toJSON or getters on
+  // message objects.
+  for (const kind of ["message-tojson", "message-getter"] as const) {
+    let calls = 0;
+    const server = createServer((req, res) => {
+      void (async () => {
+        for await (const chunk of req) {
+          void chunk;
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          'data: {"id":"ok","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        );
+      })();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    try {
+      const addr = server.address() as AddressInfo;
+      const g = makeGear({
+        provider: "localmodels-lib-a",
+        id: "qwen",
+        api: "openai-completions",
+        baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 65536,
+        maxTokens: 8192,
+      });
+      const msg = await stream(
+        g.model,
+        { messages: [{ role: "user", content: "hi", timestamp: 12345 }] },
+        {
+          apiKey: "fixture",
+          maxTokens: 4096,
+          reasoningEffort: "high",
+          maxRetries: 0,
+          onPayload: (payload: Record<string, unknown>) => {
+            const firstMsg = (
+              payload.messages as Array<Record<string, unknown>>
+            )[0];
+            if (!firstMsg) throw new Error("missing first message");
+            if (kind === "message-tojson") {
+              firstMsg.extra = {
+                toJSON() {
+                  calls += 1;
+                  return calls;
+                },
+              };
+            } else {
+              Object.defineProperty(firstMsg, "extra", {
+                enumerable: true,
+                get() {
+                  calls += 1;
+                  return calls;
+                },
+              });
+            }
+            const out = g.h.before_provider_request?.(
+              { payload },
+              { model: g.model },
+            );
+            expect(calls, `${kind} before serialization`).toBe(0);
+            return out ?? payload;
+          },
+          onResponse: (r: unknown) =>
+            g.h.after_provider_response?.(r, { model: g.model }),
+        },
+      ).result();
+      g.h.message_start?.({ message: msg }, { model: g.model });
+      g.h.message_end?.({ message: msg }, { model: g.model });
+      expect(calls, `${kind} total calls`).toBe(1);
+      expect(g.next(), `${kind} next`).toBe(THINKING_GEAR_REACTION_TOKENS);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+}, 60_000);
