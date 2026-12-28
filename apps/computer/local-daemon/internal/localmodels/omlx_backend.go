@@ -1835,7 +1835,11 @@ func (b *OMLXBackend) Close(ctx context.Context) error {
 		}
 	})
 	b.telemetry.ResetStallDetector()
-	return b.Stop(ctx)
+	err := b.Stop(ctx)
+	b.telemetry.CloseIdleConnections()
+	closeOwnedHTTPTransport(b.client)
+	closeOwnedHTTPTransport(b.loadClient)
+	return err
 }
 
 // Healthy checks both GET /health and secondary /admin/api/activity stall state.
@@ -6082,7 +6086,8 @@ func AbortOMLXRequest(ctx context.Context, client *http.Client, baseURL, apiKey,
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	ApplyOMLXCacheStoreOffHeader(req.Header)
-	httpClient := wrapDirectLoopbackHTTPClient(client, defaultOMLXAbortTimeout)
+	httpClient := wrapOneShotDirectLoopbackHTTPClient(client, defaultOMLXAbortTimeout)
+	defer closeOwnedHTTPTransport(httpClient)
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		slog.Debug("local_models.omlx_request_abort_degraded", "reason", "transport_error")

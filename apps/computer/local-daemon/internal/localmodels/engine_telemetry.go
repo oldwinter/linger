@@ -678,9 +678,7 @@ func ProbeOMLXEngineTelemetry(ctx context.Context, cfg OMLXConfig) (EngineOMLXRu
 		apiKey = readTelemetryAPIKey(cfg.APIKeyFile)
 	}
 	client := wrapEngineTelemetryClient(cfg.HTTPClient)
-	if cfg.HTTPClient == nil {
-		defer client.CloseIdleConnections()
-	}
+	defer closeOwnedHTTPTransport(client)
 	return probeOMLXEndpointTelemetry(ctx, client, status, baseURL, apiKey, guard, cfg.StallTimeout)
 }
 
@@ -706,6 +704,7 @@ func probeOMLXBackendTelemetry(ctx context.Context, backend *OMLXBackend, shared
 	client := sharedClient
 	if cfg.HTTPClient != nil {
 		client = wrapEngineTelemetryClient(cfg.HTTPClient)
+		defer closeOwnedHTTPTransport(client)
 	}
 	return probeOMLXEndpointTelemetry(ctx, client, status, backend.BaseURL(), backend.apiKey, guard, cfg.StallTimeout)
 }
@@ -1124,7 +1123,7 @@ func wrapEngineTelemetryClient(base *http.Client) *http.Client {
 	if base == nil {
 		return newEngineTelemetryClient()
 	}
-	return wrapDirectLoopbackHTTPClient(base, engineTelemetryScrapeTimeout)
+	return wrapOneShotDirectLoopbackHTTPClient(base, engineTelemetryScrapeTimeout)
 }
 
 func resolveEngineTelemetryTargets(stateDir string) []engineTelemetryTarget {
