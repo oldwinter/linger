@@ -1643,45 +1643,44 @@ describe("ConnectComputerPage", () => {
       }
       cleanup();
 
-      // Cold pre-mount fetching: mount while a refetch on stale cache is ALREADY in-flight.
+      // Cold pre-mount fetching (P3-1): start a deferred fetchQuery BEFORE calling render()
+      // and assert fetchStatus === "fetching" pre-mount so the tracker's initialQuery
+      // pre-mount fetching path is genuinely exercised (with zero restart on normal mount).
       const coldRuntime = createTestTeamHubRuntime();
+      let preMountGets = 0;
       let resolvePreMountRefetch: ((value: unknown) => void) | undefined;
-      coldRuntime.server.on(
-        "GET",
-        "/v0/session",
-        () =>
-          new Promise((resolve) => {
-            resolvePreMountRefetch = resolve;
-          }),
-      );
+      coldRuntime.server.on("GET", "/v0/session", () => {
+        preMountGets += 1;
+        return new Promise((resolve) => {
+          resolvePreMountRefetch = resolve;
+        });
+      });
       const coldClient = new QueryClient({
         defaultOptions: { queries: { retry: false } },
       });
-      coldClient.setQueryData(
-        teamHubSessionQueryKey,
-        {
+      void coldClient
+        .fetchQuery(teamHubSessionQueryOptions(coldRuntime.client))
+        .catch(() => undefined);
+      await waitFor(() => expect(resolvePreMountRefetch).toBeDefined());
+      expect(
+        coldClient.getQueryState(teamHubSessionQueryKey)?.fetchStatus,
+      ).toBe("fetching");
+
+      renderPage(coldRuntime, vi.fn(), validConnectPath(), false, coldClient);
+      expect(preMountGets).toBe(1);
+      act(() => {
+        coldClient.setQueryData(teamHubSessionQueryKey, {
           account_id: coldRuntime.seed.identity.account.id,
           created_at: "2026-10-15T00:00:00Z",
           expires_at: "2026-10-16T00:00:00Z",
           id: "s1",
           identity: coldRuntime.seed.identity,
-        },
-        { updatedAt: Date.now() - 120_000 },
-      );
-      renderStrictPage(
-        coldRuntime,
-        vi.fn(),
-        validConnectPath(),
-        false,
-        coldClient,
-      );
-      await waitFor(() => expect(resolvePreMountRefetch).toBeDefined());
-      act(() => {
-        coldClient.setQueryData(teamHubSessionQueryKey, (prev) => prev);
+        });
       });
       await act(async () => {
         await coldClient.cancelQueries({ queryKey: teamHubSessionQueryKey });
       });
+      expect(preMountGets).toBe(1);
       expect(
         screen.getByRole("button", { name: "Connect computer" }),
       ).toBeDisabled();
@@ -2256,6 +2255,288 @@ describe("ConnectComputerPage", () => {
     }
   });
 
+  it("recovers automatic verification across StrictMode simulated unmount, early unmount/remount, and authoritative eviction to a fresh query instance", async () => {
+    // R8 P2-1a: Fresh seeded cache under React 19 StrictMode aborts Mount 1's
+    // auto-verification fetch during simulated unmount, then restarts a real
+    // verification GET on remount (keeping Connect disabled until resolved).
+    {
+      const runtime = createTestTeamHubRuntime();
+      const pendingResolvers: ((value: unknown) => void)[] = [];
+      let abortedCount = 0;
+      runtime.server.on("GET", "/v0/session", ({ request }) => {
+        if (request.signal.aborted) {
+          abortedCount += 1;
+        } else {
+          request.signal.addEventListener("abort", () => {
+            abortedCount += 1;
+          });
+        }
+        return new Promise((resolve) => {
+          pendingResolvers.push(resolve);
+        });
+      });
+      const createEnrollment = serveEnrollment(runtime, () => ({
+        authorization_code: "m".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: "enrollment-strict-fresh-seed",
+        expires_at: "2026-07-30T12:00:00Z",
+      }));
+      const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      queryClient.setQueryData(teamHubSessionQueryKey, {
+        account_id: runtime.seed.identity.account.id,
+        created_at: "2026-10-15T00:00:00Z",
+        expires_at: "2026-10-16T00:00:00Z",
+        id: "s1",
+        identity: runtime.seed.identity,
+      });
+
+      renderStrictPage(
+        runtime,
+        navigateToCallback,
+        validConnectPath(),
+        false,
+        queryClient,
+      );
+
+      // StrictMode simulated unmount aborted Mount 1's auto-verify fetch, and
+      // Remount 2 restarted a second real verification GET.
+      await waitFor(() => expect(pendingResolvers).toHaveLength(2));
+      expect(abortedCount).toBe(1);
+
+      // Connect MUST stay strictly disabled until the real verification GET resolves (0 false allows).
+      const connectButton = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      expect(connectButton).toBeDisabled();
+      expect(screen.queryByRole("alert")).toBeNull();
+      fireEvent.click(connectButton);
+      expect(createEnrollment).not.toHaveBeenCalled();
+
+      // Resolve Remount 2's real verification GET -> Connect enables automatically with 0 manual retries.
+      act(() => {
+        pendingResolvers[1]!({
+          account_id: runtime.seed.identity.account.id,
+          created_at: "2026-10-15T00:00:00Z",
+          expires_at: "2026-10-16T00:00:00Z",
+          id: "s1",
+          identity: runtime.seed.identity,
+        });
+      });
+      await waitFor(() => expect(connectButton).toBeEnabled());
+      expect(screen.queryByRole("alert")).toBeNull();
+      fireEvent.click(connectButton);
+      await waitFor(() => expect(createEnrollment).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(navigateToCallback).toHaveBeenCalledOnce());
+      cleanup();
+    }
+
+    // R8 P2-1b: Fresh prefetched cache (prefetchQuery before mount) under StrictMode
+    // automatically verifies and enables Connect without manual Retry.
+    {
+      const runtime = createTestTeamHubRuntime();
+      let sessionGets = 0;
+      runtime.server.on("GET", "/v0/session", () => {
+        sessionGets += 1;
+        return {
+          account_id: runtime.seed.identity.account.id,
+          created_at: "2026-10-15T00:00:00Z",
+          expires_at: "2026-10-16T00:00:00Z",
+          id: "s1",
+          identity: runtime.seed.identity,
+        };
+      });
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      await queryClient.prefetchQuery(
+        teamHubSessionQueryOptions(runtime.client),
+      );
+      expect(sessionGets).toBe(1);
+
+      renderStrictPage(
+        runtime,
+        vi.fn(),
+        validConnectPath(),
+        false,
+        queryClient,
+      );
+      const connectButton = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() => expect(connectButton).toBeEnabled());
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(sessionGets).toBeGreaterThanOrEqual(2);
+      cleanup();
+    }
+
+    // R8 P2-1c: Real early unmount while auto-verification is in-flight restarts
+    // cleanly on remount, whereas mounted explicit cancelQueries() still quarantines.
+    {
+      const runtime = createTestTeamHubRuntime();
+      const pendingResolvers: ((value: unknown) => void)[] = [];
+      runtime.server.on(
+        "GET",
+        "/v0/session",
+        () =>
+          new Promise((resolve) => {
+            pendingResolvers.push(resolve);
+          }),
+      );
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      queryClient.setQueryData(teamHubSessionQueryKey, {
+        account_id: runtime.seed.identity.account.id,
+        created_at: "2026-10-15T00:00:00Z",
+        expires_at: "2026-10-16T00:00:00Z",
+        id: "s1",
+        identity: runtime.seed.identity,
+      });
+
+      const mount1 = renderPage(
+        runtime,
+        vi.fn(),
+        validConnectPath(),
+        false,
+        queryClient,
+      );
+      await waitFor(() => expect(pendingResolvers).toHaveLength(1));
+
+      // Real early unmount aborts GET #1 via observer teardown.
+      mount1.unmount();
+
+      // Remount restarts auto-verification GET #2 cleanly.
+      const mount2 = renderPage(
+        runtime,
+        vi.fn(),
+        validConnectPath(),
+        false,
+        queryClient,
+      );
+      await waitFor(() => expect(pendingResolvers).toHaveLength(2));
+      const connectButton = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      expect(connectButton).toBeDisabled();
+
+      // Explicit cancelQueries while mounted MUST quarantine with Try again and 0 auto-retry loops.
+      await act(async () => {
+        await queryClient.cancelQueries({ queryKey: teamHubSessionQueryKey });
+      });
+      expect(connectButton).toBeDisabled();
+      expect(screen.getByRole("alert")).toBeVisible();
+      const retryButton = screen.getByRole("button", { name: "Try again" });
+      expect(retryButton).toBeEnabled();
+      expect(pendingResolvers).toHaveLength(2);
+
+      // Clicking Try again starts GET #3 and enables Connect once resolved.
+      fireEvent.click(retryButton);
+      await waitFor(() => expect(pendingResolvers).toHaveLength(3));
+      act(() => {
+        pendingResolvers[2]!({
+          account_id: runtime.seed.identity.account.id,
+          created_at: "2026-10-15T00:00:00Z",
+          expires_at: "2026-10-16T00:00:00Z",
+          id: "s1",
+          identity: runtime.seed.identity,
+        });
+      });
+      await waitFor(() => expect(connectButton).toBeEnabled());
+      mount2.unmount();
+      cleanup();
+    }
+
+    // R8 P2-2: Confirmed s1 (Q1) -> unmount -> removeQueries -> seed fresh s1 (new Q2) -> remount:
+    // brand-new Q2 gets clean per-query verification eligibility, fires real verification GET, and enables Connect.
+    for (const mode of ["normal", "strict"] as const) {
+      const runtime = createTestTeamHubRuntime();
+      let sessionGets = 0;
+      runtime.server.on("GET", "/v0/session", () => {
+        sessionGets += 1;
+        return {
+          account_id: runtime.seed.identity.account.id,
+          created_at: "2026-10-15T00:00:00Z",
+          expires_at: "2026-10-16T00:00:00Z",
+          id: "s1",
+          identity: runtime.seed.identity,
+        };
+      });
+      const createEnrollment = serveEnrollment(runtime, () => ({
+        authorization_code: "n".repeat(43),
+        computer_id: "computer-1",
+        enrollment_id: `enrollment-evicted-reseed-${mode}`,
+        expires_at: "2026-07-30T12:00:00Z",
+      }));
+      const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+      });
+
+      const mount1 =
+        mode === "strict"
+          ? renderStrictPage(
+              runtime,
+              navigateToCallback,
+              validConnectPath(),
+              false,
+              queryClient,
+            )
+          : renderPage(
+              runtime,
+              navigateToCallback,
+              validConnectPath(),
+              false,
+              queryClient,
+            );
+      const connect1 = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() => expect(connect1).toBeEnabled());
+      const savedS1 = queryClient.getQueryData(teamHubSessionQueryKey);
+      const getsAfterFirstConfirm = sessionGets;
+
+      // Unmount -> authoritative removeQueries -> seed fresh s1 on brand-new Query Q2.
+      mount1.unmount();
+      queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
+      queryClient.setQueryData(teamHubSessionQueryKey, savedS1);
+
+      const mount2 =
+        mode === "strict"
+          ? renderStrictPage(
+              runtime,
+              navigateToCallback,
+              validConnectPath(),
+              false,
+              queryClient,
+            )
+          : renderPage(
+              runtime,
+              navigateToCallback,
+              validConnectPath(),
+              false,
+              queryClient,
+            );
+      const connect2 = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() => expect(connect2).toBeEnabled());
+      expect(screen.queryByRole("alert")).toBeNull();
+      if (mode === "normal") {
+        expect(sessionGets).toBe(getsAfterFirstConfirm + 1);
+      } else {
+        expect(sessionGets).toBeGreaterThanOrEqual(getsAfterFirstConfirm + 1);
+      }
+      fireEvent.click(connect2);
+      await waitFor(() => expect(createEnrollment).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(navigateToCallback).toHaveBeenCalledOnce());
+      mount2.unmount();
+      cleanup();
+    }
+  });
+
   it("clears replacement state on A -> B -> A return (P2-2), guards replacement callbacks, and recovers from malformed or failed session (P2-5)", async () => {
     // P2-2: A (INVALID_ENROLLMENT) -> B -> A must NOT resurrect replacement prompt; replacement callback blocks if session removed.
     {
@@ -2570,10 +2851,10 @@ const renderPage = (
   navigateToCallback: (url: string) => void,
   route: string,
   showLocation = false,
-) => {
-  const queryClient = new QueryClient({
+  queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
-  });
+  }),
+) =>
   render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
@@ -2584,7 +2865,6 @@ const renderPage = (
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
-};
 
 function LocationProbe() {
   const location = useLocation();

@@ -88,15 +88,21 @@ interface PositiveSessionVerification {
   readonly query: WeakRef<object>;
 }
 
-interface SessionVerificationTracker {
+interface SessionQueryState {
   activeFetchPending: boolean;
+  autoVerifyInFlight: boolean;
   completedFetchGen: number;
+  hadObserver: boolean;
   lastVerificationFailedOrCancelled: boolean;
+  startedFetchGen: number;
+}
+
+interface SessionVerificationTracker {
   readonly listeners: Set<() => void>;
   readonly queryRemovedListeners: Set<() => void>;
   readonly querySettledListeners: Set<() => void>;
+  readonly queryStates: WeakMap<object, SessionQueryState>;
   readonly sessionInvalidatedListeners: Set<(nextKey: string | null) => void>;
-  startedFetchGen: number;
   verified: PositiveSessionVerification | null;
 }
 
@@ -115,6 +121,29 @@ function matchesQueryKey(
   );
 }
 
+function getSessionQueryState(
+  tracker: SessionVerificationTracker,
+  query: {
+    readonly getObserversCount: () => number;
+    readonly state: { readonly fetchStatus: string };
+  },
+): SessionQueryState {
+  let queryState = tracker.queryStates.get(query);
+  if (!queryState) {
+    const fetching = query.state.fetchStatus === "fetching";
+    queryState = {
+      activeFetchPending: fetching,
+      autoVerifyInFlight: false,
+      completedFetchGen: 0,
+      hadObserver: query.getObserversCount() > 0,
+      lastVerificationFailedOrCancelled: false,
+      startedFetchGen: fetching ? 1 : 0,
+    };
+    tracker.queryStates.set(query, queryState);
+  }
+  return queryState;
+}
+
 function getSessionVerificationTracker(
   queryClient: QueryClient,
   targetKey: readonly unknown[],
@@ -123,27 +152,27 @@ function getSessionVerificationTracker(
   if (tracker) {
     return tracker;
   }
-  const initialQuery = queryClient
-    .getQueryCache()
-    .find({ queryKey: targetKey, exact: true });
-  const initialFetching = initialQuery?.state.fetchStatus === "fetching";
   tracker = {
-    activeFetchPending: initialFetching,
-    completedFetchGen: 0,
-    lastVerificationFailedOrCancelled: false,
     listeners: new Set(),
     queryRemovedListeners: new Set(),
     querySettledListeners: new Set(),
+    queryStates: new WeakMap(),
     sessionInvalidatedListeners: new Set(),
-    startedFetchGen: initialFetching ? 1 : 0,
     verified: null,
   };
+  const initialQuery = queryClient
+    .getQueryCache()
+    .find({ queryKey: targetKey, exact: true });
+  if (initialQuery) {
+    getSessionQueryState(tracker, initialQuery);
+  }
   sessionVerificationByClient.set(queryClient, tracker);
 
   // Single QueryClient-lifetime QueryCache subscriber: tracks every real
   // network settlement, manual overwrite, failure, cancellation, and removal
   // continuously (even while ConnectComputerPage is unmounted), holding only
-  // WeakRef<Query> so evicted queries and QueryClient GC cleanly.
+  // WeakRef/WeakMap references to Query instances so evicted queries and
+  // QueryClient GC cleanly.
   const activeTracker = tracker;
   const notifyRender = () => {
     for (const listener of activeTracker.listeners) listener();
@@ -169,7 +198,11 @@ function getSessionVerificationTracker(
         return;
       }
       activeTracker.verified = null;
-      activeTracker.activeFetchPending = false;
+      const removedState = activeTracker.queryStates.get(event.query);
+      if (removedState) {
+        removedState.activeFetchPending = false;
+        removedState.autoVerifyInFlight = false;
+      }
       notifyInvalidated(null);
       for (const listener of activeTracker.queryRemovedListeners) listener();
       notifyRender();
@@ -180,14 +213,25 @@ function getSessionVerificationTracker(
       return;
     }
 
+    const queryState = getSessionQueryState(activeTracker, event.query);
+
+    if (event.type === "observerAdded") {
+      queryState.hadObserver = true;
+      return;
+    }
+
+    if (event.type === "observerRemoved") {
+      if (event.query.getObserversCount() === 0) {
+        queryState.hadObserver = false;
+      }
+      return;
+    }
+
     if (event.type === "added") {
       const addedState = event.query.state;
       if (addedState.fetchStatus === "fetching") {
-        activeTracker.activeFetchPending = true;
-        activeTracker.startedFetchGen = Math.max(
-          activeTracker.startedFetchGen,
-          1,
-        );
+        queryState.activeFetchPending = true;
+        queryState.startedFetchGen = Math.max(queryState.startedFetchGen, 1);
       }
       if (addedState.status === "success" || addedState.status === "error") {
         for (const listener of activeTracker.querySettledListeners) listener();
@@ -204,19 +248,20 @@ function getSessionVerificationTracker(
     const action = event.action;
 
     if (action.type === "fetch") {
-      activeTracker.startedFetchGen += 1;
-      activeTracker.activeFetchPending = true;
+      queryState.startedFetchGen += 1;
+      queryState.activeFetchPending = true;
       notifyRender();
       return;
     }
 
     if (action.type === "success") {
       if (!action.manual) {
-        activeTracker.activeFetchPending = false;
+        queryState.activeFetchPending = false;
+        queryState.autoVerifyInFlight = false;
         const returned = extractVerifiedSession(action.data);
         if (returned === null) {
           activeTracker.verified = null;
-          activeTracker.lastVerificationFailedOrCancelled = true;
+          queryState.lastVerificationFailedOrCancelled = true;
           notifyInvalidated(null);
         } else {
           const nextKey = sessionIdentityKey(returned);
@@ -225,11 +270,11 @@ function getSessionVerificationTracker(
             identityKey: nextKey,
             query: new WeakRef(event.query),
           };
-          activeTracker.completedFetchGen = Math.max(
-            activeTracker.completedFetchGen + 1,
-            activeTracker.startedFetchGen,
+          queryState.completedFetchGen = Math.max(
+            queryState.completedFetchGen + 1,
+            queryState.startedFetchGen,
           );
-          activeTracker.lastVerificationFailedOrCancelled = false;
+          queryState.lastVerificationFailedOrCancelled = false;
           notifyInvalidated(nextKey);
         }
         for (const listener of activeTracker.querySettledListeners) listener();
@@ -247,11 +292,22 @@ function getSessionVerificationTracker(
 
     if (
       action.type === "error" ||
-      (state.fetchStatus === "idle" && activeTracker.activeFetchPending)
+      (state.fetchStatus === "idle" && queryState.activeFetchPending)
     ) {
-      activeTracker.activeFetchPending = false;
+      // Distinguish observer-teardown cancellation (React StrictMode simulated
+      // unmount or real early unmount detaching the last observer during an
+      // auto-verification fetch) from explicit cancellation or network error.
+      const isObserverTeardownCancel =
+        action.type !== "error" &&
+        queryState.autoVerifyInFlight &&
+        queryState.hadObserver &&
+        event.query.getObserversCount() === 0;
+      queryState.activeFetchPending = false;
+      queryState.autoVerifyInFlight = false;
       activeTracker.verified = null;
-      activeTracker.lastVerificationFailedOrCancelled = true;
+      if (!isObserverTeardownCancel) {
+        queryState.lastVerificationFailedOrCancelled = true;
+      }
       notifyInvalidated(null);
       if (action.type === "error") {
         for (const listener of activeTracker.querySettledListeners) listener();
@@ -270,7 +326,7 @@ function readPositivelyVerifiedSession(
 ): VerifiedSession | null {
   const tracker = getSessionVerificationTracker(queryClient, targetKey);
   const positive = tracker.verified;
-  if (!positive || (!allowInFlightRefetch && tracker.activeFetchPending)) {
+  if (!positive) {
     return null;
   }
   const liveQuery = queryClient
@@ -280,7 +336,9 @@ function readPositivelyVerifiedSession(
     !liveQuery ||
     liveQuery !== positive.query.deref() ||
     liveQuery.state.status !== "success" ||
-    (!allowInFlightRefetch && liveQuery.state.fetchStatus !== "idle") ||
+    (!allowInFlightRefetch &&
+      (liveQuery.state.fetchStatus !== "idle" ||
+        getSessionQueryState(tracker, liveQuery).activeFetchPending)) ||
     liveQuery.state.dataUpdatedAt !== positive.dataUpdatedAt
   ) {
     return null;
@@ -352,7 +410,10 @@ export function ConnectComputerPage({
   const [sessionRemoved, setSessionRemoved] = useState(false);
   const [, setSessionCacheEpoch] = useState(0);
   const sessionRemovedRef = useRef(false);
-  const autoVerifyDataUpdatedAtRef = useRef<number | null>(null);
+  const autoVerifyAttemptRef = useRef<{
+    readonly dataUpdatedAt: number;
+    readonly query: WeakRef<object>;
+  } | null>(null);
   const verificationTracker = getSessionVerificationTracker(
     queryClient,
     sessionQueryOptions.queryKey,
@@ -372,6 +433,14 @@ export function ConnectComputerPage({
     tenants.data?.items.find(({ id }) => id === requestedTenantId) ??
     tenants.data?.items[0];
 
+  const liveSessionQuery = !sessionRemoved
+    ? queryClient
+        .getQueryCache()
+        .find({ queryKey: sessionQueryOptions.queryKey, exact: true })
+    : undefined;
+  const liveQueryState = liveSessionQuery
+    ? getSessionQueryState(verificationTracker, liveSessionQuery)
+    : null;
   const livePositiveSession = !sessionRemoved
     ? readPositivelyVerifiedSession(
         queryClient,
@@ -392,9 +461,10 @@ export function ConnectComputerPage({
       : null;
   const shouldAutoVerifySeededCache =
     !sessionRemoved &&
-    !verificationTracker.lastVerificationFailedOrCancelled &&
-    verificationTracker.completedFetchGen === 0 &&
-    !verificationTracker.activeFetchPending &&
+    liveQueryState !== null &&
+    !liveQueryState.lastVerificationFailedOrCancelled &&
+    liveQueryState.completedFetchGen === 0 &&
+    !liveQueryState.activeFetchPending &&
     session.status === "success" &&
     session.fetchStatus === "idle" &&
     extractedSession !== null &&
@@ -458,6 +528,7 @@ export function ConnectComputerPage({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      autoVerifyAttemptRef.current = null;
       attemptSeqRef.current += 1;
       activeActionRef.current = null;
       activeEnrollAttemptRef.current = null;
@@ -515,12 +586,43 @@ export function ConnectComputerPage({
     if (!shouldAutoVerifySeededCache) {
       return;
     }
-    if (autoVerifyDataUpdatedAtRef.current === session.dataUpdatedAt) {
+    const liveQuery = queryClient
+      .getQueryCache()
+      .find({ queryKey: sessionQueryOptions.queryKey, exact: true });
+    if (!liveQuery) {
       return;
     }
-    autoVerifyDataUpdatedAtRef.current = session.dataUpdatedAt;
+    if (
+      autoVerifyAttemptRef.current?.query.deref() === liveQuery &&
+      autoVerifyAttemptRef.current.dataUpdatedAt === session.dataUpdatedAt
+    ) {
+      return;
+    }
+    const queryState = getSessionQueryState(verificationTracker, liveQuery);
+    if (
+      queryState.activeFetchPending ||
+      queryState.completedFetchGen > 0 ||
+      queryState.lastVerificationFailedOrCancelled
+    ) {
+      return;
+    }
+    autoVerifyAttemptRef.current = {
+      dataUpdatedAt: session.dataUpdatedAt,
+      query: new WeakRef(liveQuery),
+    };
+    queryState.autoVerifyInFlight = true;
     void sessionRefetch();
-  }, [session.dataUpdatedAt, sessionRefetch, shouldAutoVerifySeededCache]);
+    if (liveQuery.state.fetchStatus !== "fetching") {
+      queryState.autoVerifyInFlight = false;
+    }
+  }, [
+    queryClient,
+    session.dataUpdatedAt,
+    sessionQueryOptions.queryKey,
+    sessionRefetch,
+    shouldAutoVerifySeededCache,
+    verificationTracker,
+  ]);
 
   useLayoutEffect(() => {
     const prev = latestContextRef.current;
@@ -586,13 +688,14 @@ export function ConnectComputerPage({
         );
       }
       if (!query.promise) return false;
-      const completedBefore = tracker.completedFetchGen;
+      const queryState = getSessionQueryState(tracker, query);
+      const completedBefore = queryState.completedFetchGen;
       try {
         await query.promise;
         // Require a real non-manual fetch success that positively verified the
         // live query instance (never manual setQueryData + cancellation).
         verificationInconclusive =
-          tracker.completedFetchGen <= completedBefore ||
+          queryState.completedFetchGen <= completedBefore ||
           readLiveSettledSession() === null;
       } catch {
         verificationInconclusive = true;
@@ -724,8 +827,8 @@ export function ConnectComputerPage({
     }
     setEnrollmentErrorContext(null);
     const attemptId = ++attemptSeqRef.current;
-    // Preserve inconclusive verification state across attempts; never reset
-    // unverifiedSessionKeysRef or sessionRefetchTrackerRef here.
+    // Preserve positive verification state across attempts; never reset
+    // verificationTracker state here.
     activeEnrollAttemptRef.current = {
       accountId: liveSession.accountId,
       attemptId,
