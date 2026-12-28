@@ -344,17 +344,36 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 			RoomID: record.RoomID, FireStatus: outStatus,
 		}, false, tx.Commit(ctx)
 	}
-	advance, recordOutcome, err := advanceSchedule(nil)
-	if err != nil {
-		return ScheduleResult{}, false, err
-	}
-	nextRunAtTime := advance.NextRunAt
 	// Fail loud before waking the Agent when a structured bound source is known
 	// to be disconnected, expired, or disabled so stale context is never reused.
 	sourceIssue, checkErr := checkBoundSourceHealthTx(ctx, queries, record)
 	if checkErr != nil {
 		return ScheduleResult{}, false, checkErr
 	}
+	if goal, ok := parseTrackingGoal(record.TrackingPurpose.String); ok && record.TrackingItemID.Valid && sourceIssue == nil {
+		// The read ran outside the lock. Discard stale evidence after any edit.
+		if peek.Revision != record.Revision {
+			return ScheduleResult{}, false, ErrConflict
+		}
+		if !record.PrecheckCommand.Valid {
+			return ScheduleResult{}, false, ErrPrecheckInvalid
+		}
+		if precheckRan && precheckPassed && !precheckRejected && record.PrecheckCommand.String == precheckCmd {
+			if err := completeTrackingGoalTx(ctx, queries, record, goal, now); err != nil {
+				return ScheduleResult{}, false, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return ScheduleResult{}, false, err
+			}
+			s.notifyRoutineRunSettled(ctx, record.TenantID, record.ID, RunStatusSucceeded)
+			return ScheduleResult{ReminderID: record.ID, RoomID: record.RoomID, ScheduledFor: dueAt, FireStatus: "fired"}, false, nil
+		}
+	}
+	advance, recordOutcome, err := advanceSchedule(nil)
+	if err != nil {
+		return ScheduleResult{}, false, err
+	}
+	nextRunAtTime := advance.NextRunAt
 	if sourceIssue != nil {
 		alertMsgID, err := recordMissingSourceTx(ctx, queries, &record, sourceIssue, triggerKind, now)
 		if err != nil {
@@ -369,7 +388,7 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 		}, false, nil
 	}
 	if record.PrecheckCommand.Valid && strings.TrimSpace(record.PrecheckCommand.String) != "" {
-		if !precheckRan || record.PrecheckCommand.String != precheckCmd || !precheckPassed {
+		if !precheckRan || record.PrecheckCommand.String != precheckCmd || !precheckPassed || precheckRejected {
 			detail := formatFireDetail(precheckDetail)
 			if detail == "" {
 				detail = "precheck did not pass"

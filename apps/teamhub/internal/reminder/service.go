@@ -809,6 +809,11 @@ func (s *Service) applyUpdateTx(
 			}
 		}
 	}
+	if current.TrackingItemID.Valid {
+		if err := validateTrackingGoal(current.TrackingPurpose.String, value.PrecheckCommand, value.Cadence.Kind, value.ResultsToMode); err != nil {
+			return Result{}, err
+		}
+	}
 	if value.Enabled {
 		if err := requireTemplateAgentActive(ctx, queries, current); err != nil {
 			return Result{}, err
@@ -1018,6 +1023,10 @@ func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 		return Result{}, err
 	}
 	if record.TrackingItemID.Valid {
+		if _, ok := parseTrackingGoal(record.TrackingPurpose.String); ok {
+			// Manual firing bypasses prechecks. Resume the schedule instead.
+			return Result{}, ErrPrecheckInvalid
+		}
 		closed, err := queries.IsTrackingItemClosed(ctx, record.TrackingItemID.String)
 		if err != nil {
 			return Result{}, err
