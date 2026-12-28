@@ -24,7 +24,8 @@ import {
 } from "./native-ax-protocol.js";
 import {
   resolveSpawnSpec,
-  terminateWindowsProcessTree,
+  sanitizeHelperStderr,
+  terminateHelperProcess,
   type HelperSpawnSpec,
 } from "./native-ax-spawn.js";
 
@@ -524,11 +525,11 @@ class JsonLinePointBridge implements PointNativeBridge {
 
   private appendStderrTail(chunk: string): void {
     if (!chunk) return;
-    const combined = this.stderrTail + chunk;
+    const sanitized = sanitizeHelperStderr(this.stderrTail + chunk);
     this.stderrTail =
-      combined.length > MAX_STDERR_TAIL_CHARS
-        ? combined.slice(-MAX_STDERR_TAIL_CHARS)
-        : combined;
+      sanitized.length > MAX_STDERR_TAIL_CHARS
+        ? sanitized.slice(-MAX_STDERR_TAIL_CHARS)
+        : sanitized;
   }
 
   private spawnHelper(): Promise<boolean> {
@@ -576,7 +577,9 @@ class JsonLinePointBridge implements PointNativeBridge {
       } catch (err) {
         this.log?.warn("point-chat native helper spawn failed", {
           command: this.spec.command,
-          error: err instanceof Error ? err.message : String(err),
+          error: sanitizeHelperStderr(
+            err instanceof Error ? err.message : String(err),
+          ),
         });
         finish(false, this.spec.failPermanentlyOnSpawnError);
         return;
@@ -590,7 +593,7 @@ class JsonLinePointBridge implements PointNativeBridge {
       this.unsupportedOptionalOps.clear();
 
       const readyTimer = setTimeout(() => {
-        const stderr = this.stderrTail.trim();
+        const stderr = sanitizeHelperStderr(this.stderrTail.trim());
         this.log?.warn("point-chat native helper ready banner timed out", {
           command: this.spec.command,
           timeoutMs: readyBudget.timeoutMs,
@@ -627,7 +630,7 @@ class JsonLinePointBridge implements PointNativeBridge {
         this.log?.warn("point-chat native helper process error", {
           command: this.spec.command,
           code: err.code,
-          error: err.message,
+          error: sanitizeHelperStderr(err.message),
         });
         const permanent =
           this.spec.failPermanentlyOnSpawnError &&
@@ -641,7 +644,7 @@ class JsonLinePointBridge implements PointNativeBridge {
 
       child.on("exit", (code) => {
         if (!settled) {
-          const stderr = this.stderrTail.trim();
+          const stderr = sanitizeHelperStderr(this.stderrTail.trim());
           if (code !== null && code !== 0) {
             this.log?.warn("point-chat native helper exited before ready", {
               command: this.spec.command,
@@ -810,6 +813,9 @@ class JsonLinePointBridge implements PointNativeBridge {
   }
 
   private handleChildExit(exited: ChildProcessWithoutNullStreams): void {
+    if (typeof exited.pid === "number") {
+      this.spec.cleanupForPid?.(exited.pid);
+    }
     if (this.child !== exited) return;
     this.child = null;
     this.ready = false;
@@ -839,21 +845,18 @@ class JsonLinePointBridge implements PointNativeBridge {
     this.stderrTail = "";
     this.failAllPending();
     if (!child) return;
+    const pid = typeof child.pid === "number" ? child.pid : undefined;
+    const cleanup = pid ? () => this.spec.cleanupForPid?.(pid) : undefined;
+    if (forceKill) {
+      terminateHelperProcess(child, this.spec.platform, cleanup);
+      return;
+    }
     try {
       child.stdin.end();
     } catch {
       // Ignore already-closed stdin.
     }
-    if (forceKill && child.exitCode === null && !child.killed) {
-      if (this.spec.platform === "win32" && typeof child.pid === "number") {
-        terminateWindowsProcessTree(child.pid);
-      }
-      try {
-        child.kill();
-      } catch {
-        // Process already exited.
-      }
-    }
+    cleanup?.();
   }
 
   private clearIdleTimer(): void {

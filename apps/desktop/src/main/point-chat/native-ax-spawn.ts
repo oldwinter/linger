@@ -1,11 +1,16 @@
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
+
+import { redactCommandText } from "@linger/service-kit/command-redaction";
 
 import { LINUX_ATSPI_PYTHON_SCRIPT } from "./linux-atspi-helper.js";
 import type { PointNativeBridgeOptions } from "./native-ax-protocol.js";
 import {
   buildWindowsUiaChildEnv,
+  cleanupWindowsUiaCacheArtifactsForPid,
+  resolveExpectedWindowsPowerShellArch,
   resolveWindowsUiaCacheDir,
   resolveWindowsUiaReadyTimeoutMs,
   WINDOWS_UIA_PS_SCRIPT,
@@ -23,10 +28,12 @@ export interface HelperSpawnSpec {
   readonly bootstrapStdin?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly resolveReadyBudget: (forceCold: boolean) => ReadyBudget;
+  readonly cleanupForPid?: (pid: number) => void;
   readonly failPermanentlyOnSpawnError: boolean;
 }
 
 const DARWIN_READY_TIMEOUT_MS = 2_000;
+const TASKKILL_FALLBACK_TIMEOUT_MS = 2_500;
 const NODE_SCRIPT_EXTENSIONS = new Set([".mjs", ".cjs", ".js"]);
 
 function isWaylandSession(env: NodeJS.ProcessEnv): boolean {
@@ -93,6 +100,7 @@ export function resolveSpawnSpec(
       return spawnSpecForBinary(options.platform, helperPath, fixedTimeoutMs);
     }
     const cacheDir = resolveWindowsUiaCacheDir({ cacheDir: options.cacheDir });
+    const expectedArch = resolveExpectedWindowsPowerShellArch();
     return {
       platform: options.platform,
       command: "powershell.exe",
@@ -109,11 +117,18 @@ export function resolveSpawnSpec(
       resolveReadyBudget: (forceCold) =>
         resolveWindowsUiaReadyTimeoutMs({
           cacheDir,
+          expectedArch,
           forceCold,
           readyTimeoutMs: options.readyTimeoutMs,
           coldReadyTimeoutMs: options.coldReadyTimeoutMs,
           warmReadyTimeoutMs: options.warmReadyTimeoutMs,
         }),
+      ...(cacheDir
+        ? {
+            cleanupForPid: (pid: number) =>
+              cleanupWindowsUiaCacheArtifactsForPid(cacheDir, pid),
+          }
+        : {}),
       failPermanentlyOnSpawnError: true,
     };
   }
@@ -138,18 +153,102 @@ export function resolveSpawnSpec(
   return null;
 }
 
-export function terminateWindowsProcessTree(pid: number): void {
-  if (!Number.isInteger(pid) || pid <= 0) return;
-  try {
-    const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    killer.on("error", () => {
-      // Ignore taskkill errors when the process already exited or is unavailable.
-    });
-    killer.unref();
-  } catch {
-    // Ignore spawn errors; child.kill() is also invoked as fallback.
+/**
+ * Redacts authorization/cookie headers, bearer/basic tokens, embedded URL
+ * credentials, query/flag secrets, and home prefixes from helper stderr output.
+ */
+export function sanitizeHelperStderr(raw: string): string {
+  if (!raw) return "";
+  return redactCommandText(raw)
+    .replace(/(\b(?:set-)?cookie[ \t]*:[ \t]*)[^\r\n]+/giu, "$1[REDACTED]")
+    .replace(
+      /(\bBasic[ \t]+)(?!\[REDACTED\])[^\s,;"'&<>)}\]]+/giu,
+      "$1[REDACTED]",
+    );
+}
+
+/**
+ * Terminates a helper process cleanly. On Windows, runs `taskkill /PID <pid> /T /F`
+ * BEFORE falling back to `child.kill()` so the parent stays alive long enough
+ * for `taskkill` to walk and terminate child compiler processes (`csc.exe`).
+ */
+export function terminateHelperProcess(
+  child: ChildProcessWithoutNullStreams,
+  platform: NodeJS.Platform,
+  onFinished?: () => void,
+): void {
+  const closeStdinAndFinish = (): void => {
+    try {
+      child.stdin.end();
+    } catch {
+      // Ignore already-closed stdin.
+    }
+    onFinished?.();
+  };
+
+  if (child.exitCode !== null || child.killed) {
+    closeStdinAndFinish();
+    return;
   }
+
+  if (
+    platform === "win32" &&
+    typeof child.pid === "number" &&
+    Number.isInteger(child.pid) &&
+    child.pid > 0
+  ) {
+    let settled = false;
+    const finalize = (killFallback: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(fallbackTimer);
+      if (killFallback && child.exitCode === null && !child.killed) {
+        try {
+          child.kill();
+        } catch {
+          // Process already exited.
+        }
+      }
+      closeStdinAndFinish();
+    };
+
+    const fallbackTimer = setTimeout(() => {
+      finalize(true);
+    }, TASKKILL_FALLBACK_TIMEOUT_MS);
+    fallbackTimer.unref();
+
+    try {
+      const killer = spawn(
+        "taskkill",
+        ["/PID", String(child.pid), "/T", "/F"],
+        {
+          stdio: "ignore",
+          windowsHide: true,
+        },
+      );
+      killer.once("error", () => {
+        finalize(true);
+      });
+      killer.once("exit", (code) => {
+        finalize(code !== 0);
+      });
+      killer.unref();
+      return;
+    } catch {
+      finalize(true);
+      return;
+    }
+  }
+
+  try {
+    child.stdin.end();
+  } catch {
+    // Ignore already-closed stdin.
+  }
+  try {
+    child.kill();
+  } catch {
+    // Process already exited.
+  }
+  onFinished?.();
 }

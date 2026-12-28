@@ -1,11 +1,21 @@
 import { createHash } from "node:crypto";
-import { closeSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
+import {
+  closeSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+  rmSync,
+} from "node:fs";
 import path from "node:path";
+
+export type WindowsPowerShellArch = "x64" | "x86" | "arm64";
 
 export const WIN32_POWERSHELL_COLD_READY_TIMEOUT_MS = 40_000;
 export const WIN32_POWERSHELL_WARM_READY_TIMEOUT_MS = 8_000;
 export const WINDOWS_UIA_CACHE_DIR_ENV = "LINGER_POINT_CHAT_CACHE_DIR";
 const WINDOWS_UIA_DLL_PREFIX = "linger-point-uia-";
+const WINDOWS_UIA_TMP_DIR_PREFIX = "tmp-";
 const MIN_CACHED_DLL_BYTES = 4_096;
 const MAX_CACHED_DLL_BYTES = 2 * 1024 * 1024;
 
@@ -392,6 +402,57 @@ function Test-LingerTypeLoaded([System.Reflection.Assembly]$asm) {
   }
   return $true
 }
+function Test-PidAlive([int]$ownerPid) {
+  if ($ownerPid -le 0) { return $false }
+  try {
+    $null = [System.Diagnostics.Process]::GetProcessById($ownerPid)
+    return $true
+  } catch {
+    return $false
+  }
+}
+function Remove-StaleCacheArtifacts([string]$dirPath, [string]$currentSrcHash) {
+  try {
+    $staleCutoff = [System.DateTime]::UtcNow.AddMinutes(-2)
+    foreach ($subDir in [System.IO.Directory]::GetDirectories($dirPath, 'tmp-*')) {
+      if (-not (Test-SafePathNoReparse $subDir)) { continue }
+      $leaf = [System.IO.Path]::GetFileName($subDir)
+      $removeDir = $false
+      if ($leaf -match '^tmp-(\d+)-') {
+        $ownerPid = [int]$Matches[1]
+        if ($ownerPid -ne $PID -and (-not (Test-PidAlive $ownerPid) -or [System.IO.Directory]::GetLastWriteTimeUtc($subDir) -lt $staleCutoff)) {
+          $removeDir = $true
+        }
+      } elseif ([System.IO.Directory]::GetLastWriteTimeUtc($subDir) -lt $staleCutoff) {
+        $removeDir = $true
+      }
+      if ($removeDir) {
+        try { [System.IO.Directory]::Delete($subDir, $true) } catch {}
+      }
+    }
+    $currentPrefix = "linger-point-uia-$currentSrcHash-"
+    foreach ($entry in [System.IO.Directory]::GetFiles($dirPath, 'linger-point-uia-*')) {
+      if (-not (Test-SafePathNoReparse $entry)) { continue }
+      $leaf = [System.IO.Path]::GetFileName($entry)
+      if ($leaf.EndsWith('.tmp', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $removeTmp = $false
+        if ($leaf -match '\.(\d+)\.[0-9a-f]+\.tmp$') {
+          $ownerPid = [int]$Matches[1]
+          if ($ownerPid -ne $PID -and (-not (Test-PidAlive $ownerPid) -or [System.IO.File]::GetLastWriteTimeUtc($entry) -lt $staleCutoff)) {
+            $removeTmp = $true
+          }
+        } elseif ([System.IO.File]::GetLastWriteTimeUtc($entry) -lt $staleCutoff) {
+          $removeTmp = $true
+        }
+        if ($removeTmp) {
+          try { [System.IO.File]::Delete($entry) } catch {}
+        }
+      } elseif ($leaf.EndsWith('.dll', [System.StringComparison]::OrdinalIgnoreCase) -and -not $leaf.StartsWith($currentPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        try { [System.IO.File]::Delete($entry) } catch {}
+      }
+    }
+  } catch {}
+}
 $loaded = $false
 $cacheDir = $env:LINGER_POINT_CHAT_CACHE_DIR
 if (-not [string]::IsNullOrWhiteSpace($cacheDir) -and (Test-SafePathNoReparse $cacheDir)) {
@@ -411,14 +472,18 @@ if (-not [string]::IsNullOrWhiteSpace($cacheDir) -and (Test-SafePathNoReparse $c
         $srcHash = ([System.BitConverter]::ToString($sha.ComputeHash($srcBytes)).Replace('-', '').ToLowerInvariant()).Substring(0, 16)
         $clrVer = [System.Environment]::Version.ToString()
         $psVer = if ($null -ne $PSVersionTable -and $null -ne $PSVersionTable.PSVersion) { $PSVersionTable.PSVersion.ToString() } else { 'unknown' }
-        $procArch = try { [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString() } catch { if ([IntPtr]::Size -eq 8) { 'X64' } else { 'X86' } }
+        $procArch = try { [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant() } catch { '' }
+        if ($procArch -notin @('x64', 'x86', 'arm64')) {
+          $procArch = if ([IntPtr]::Size -eq 8) { 'x64' } else { 'x86' }
+        }
         $ptrBits = [string]([IntPtr]::Size * 8)
-        $envBytes = [System.Text.Encoding]::UTF8.GetBytes("v1|$clrVer|$psVer|$procArch|$ptrBits|$srcNorm")
+        $envBytes = [System.Text.Encoding]::UTF8.GetBytes("v2|$clrVer|$psVer|$procArch|$ptrBits|$srcNorm")
         $envHash = ([System.BitConverter]::ToString($sha.ComputeHash($envBytes)).Replace('-', '').ToLowerInvariant()).Substring(0, 16)
       } finally {
         $sha.Dispose()
       }
-      $dllName = "linger-point-uia-$srcHash-$envHash.dll"
+      Remove-StaleCacheArtifacts $cacheDir $srcHash
+      $dllName = "linger-point-uia-$srcHash-$procArch-$envHash.dll"
       $dllPath = [System.IO.Path]::Combine($cacheDir, $dllName)
       $corruptTarget = $false
       if ([System.IO.File]::Exists($dllPath) -and (Test-SafePathNoReparse $dllPath)) {
@@ -445,61 +510,60 @@ if (-not [string]::IsNullOrWhiteSpace($cacheDir) -and (Test-SafePathNoReparse $c
         try { [System.IO.File]::Delete($dllPath) } catch {}
       }
       if (-not $loaded) {
-        $tmpDll = [System.IO.Path]::Combine($cacheDir, "linger-point-uia-$srcHash-$envHash.$PID.$([System.Guid]::NewGuid().ToString('N')).tmp")
+        $compileTmpDir = [System.IO.Path]::Combine($cacheDir, "tmp-$PID-$([System.Guid]::NewGuid().ToString('N'))")
+        $tmpDll = [System.IO.Path]::Combine($compileTmpDir, "linger-point-uia-$srcHash-$procArch-$envHash.tmp")
+        $prevTemp = $env:TEMP
+        $prevTmp = $env:TMP
         try {
-          $provider = New-Object Microsoft.CSharp.CSharpCodeProvider
-          try {
-            $cp = New-Object System.CodeDom.Compiler.CompilerParameters
-            $cp.GenerateExecutable = $false
-            $cp.GenerateInMemory = $false
-            $cp.IncludeDebugInformation = $false
-            $cp.CompilerOptions = '/optimize+'
-            $cp.OutputAssembly = $tmpDll
-            [void]$cp.ReferencedAssemblies.Add([System.Diagnostics.Process].Assembly.Location)
-            [void]$cp.ReferencedAssemblies.Add([System.Collections.Generic.HashSet[int]].Assembly.Location)
-            [void]$cp.ReferencedAssemblies.Add([System.Windows.Rect].Assembly.Location)
-            [void]$cp.ReferencedAssemblies.Add([System.Windows.Automation.AutomationElement].Assembly.Location)
-            [void]$cp.ReferencedAssemblies.Add([System.Windows.Automation.ControlType].Assembly.Location)
-            $cr = $provider.CompileAssemblyFromSource($cp, $src)
-            if (-not $cr.Errors.HasErrors -and [System.IO.File]::Exists($tmpDll) -and (Test-SafePathNoReparse $tmpDll)) {
-              $compiledBytes = [System.IO.File]::ReadAllBytes($tmpDll)
-              if (Test-SafePathNoReparse $dllPath) {
-                try {
-                  [System.IO.File]::Move($tmpDll, $dllPath)
-                } catch {
-                  try { [System.IO.File]::Delete($tmpDll) } catch {}
+          [void][System.IO.Directory]::CreateDirectory($compileTmpDir)
+          if (Test-SafePathNoReparse $compileTmpDir) {
+            $env:TEMP = $compileTmpDir
+            $env:TMP = $compileTmpDir
+            $provider = New-Object Microsoft.CSharp.CSharpCodeProvider
+            try {
+              $cp = New-Object System.CodeDom.Compiler.CompilerParameters
+              $cp.GenerateExecutable = $false
+              $cp.GenerateInMemory = $false
+              $cp.IncludeDebugInformation = $false
+              $cp.CompilerOptions = '/optimize+'
+              $cp.OutputAssembly = $tmpDll
+              $cp.TempFiles = New-Object System.CodeDom.Compiler.TempFileCollection($compileTmpDir, $false)
+              [void]$cp.ReferencedAssemblies.Add([System.Diagnostics.Process].Assembly.Location)
+              [void]$cp.ReferencedAssemblies.Add([System.Collections.Generic.HashSet[int]].Assembly.Location)
+              [void]$cp.ReferencedAssemblies.Add([System.Windows.Rect].Assembly.Location)
+              [void]$cp.ReferencedAssemblies.Add([System.Windows.Automation.AutomationElement].Assembly.Location)
+              [void]$cp.ReferencedAssemblies.Add([System.Windows.Automation.ControlType].Assembly.Location)
+              $cr = $provider.CompileAssemblyFromSource($cp, $src)
+              if (-not $cr.Errors.HasErrors -and [System.IO.File]::Exists($tmpDll) -and (Test-SafePathNoReparse $tmpDll)) {
+                $compiledBytes = [System.IO.File]::ReadAllBytes($tmpDll)
+                if (Test-SafePathNoReparse $dllPath) {
+                  try {
+                    [System.IO.File]::Move($tmpDll, $dllPath)
+                  } catch {
+                    try { [System.IO.File]::Delete($tmpDll) } catch {}
+                  }
+                }
+                $asm = [System.Reflection.Assembly]::Load($compiledBytes)
+                if (Test-LingerTypeLoaded $asm) {
+                  $loaded = $true
                 }
               }
-              $asm = [System.Reflection.Assembly]::Load($compiledBytes)
-              if (Test-LingerTypeLoaded $asm) {
-                $loaded = $true
-              }
+            } finally {
+              $provider.Dispose()
             }
-          } finally {
-            $provider.Dispose()
           }
         } catch {
           # Fall back to in-memory compilation below.
         } finally {
+          $env:TEMP = $prevTemp
+          $env:TMP = $prevTmp
           if ([System.IO.File]::Exists($tmpDll)) {
             try { [System.IO.File]::Delete($tmpDll) } catch {}
           }
-        }
-        try {
-          $staleCutoff = [System.DateTime]::UtcNow.AddMinutes(-5)
-          $currentPrefix = "linger-point-uia-$srcHash-"
-          foreach ($entry in [System.IO.Directory]::GetFiles($cacheDir, 'linger-point-uia-*')) {
-            if (-not (Test-SafePathNoReparse $entry)) { continue }
-            $leaf = [System.IO.Path]::GetFileName($entry)
-            if ($leaf.EndsWith('.tmp', [System.StringComparison]::OrdinalIgnoreCase)) {
-              if ([System.IO.File]::GetLastWriteTimeUtc($entry) -lt $staleCutoff) {
-                try { [System.IO.File]::Delete($entry) } catch {}
-              }
-            } elseif ($leaf.EndsWith('.dll', [System.StringComparison]::OrdinalIgnoreCase) -and -not $leaf.StartsWith($currentPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-              try { [System.IO.File]::Delete($entry) } catch {}
-            }
+          if ([System.IO.Directory]::Exists($compileTmpDir) -and (Test-SafePathNoReparse $compileTmpDir)) {
+            try { [System.IO.Directory]::Delete($compileTmpDir, $true) } catch {}
           }
-        } catch {}
+        }
       }
     }
   } catch {
@@ -507,9 +571,24 @@ if (-not [string]::IsNullOrWhiteSpace($cacheDir) -and (Test-SafePathNoReparse $c
   }
 }
 if (-not $loaded) {
-  Add-Type -TypeDefinition $src -ReferencedAssemblies WindowsBase,UIAutomationClient,UIAutomationTypes
+  try {
+    Add-Type -TypeDefinition $src -ReferencedAssemblies WindowsBase,UIAutomationClient,UIAutomationTypes -ErrorAction Stop
+  } catch {
+    [Console]::Error.WriteLine("point-chat uia compile fallback failed: " + $_.Exception.Message)
+    exit 1
+  }
 }
-[LingerPointUIA]::InitDpi()
+$uiaType = 'LingerPointUIA' -as [type]
+if ($null -eq $uiaType -or $null -eq $uiaType.GetMethod('InitDpi') -or $null -eq $uiaType.GetMethod('ElementAt')) {
+  [Console]::Error.WriteLine('point-chat uia helper type unavailable after load/compile')
+  exit 1
+}
+try {
+  [LingerPointUIA]::InitDpi()
+} catch {
+  [Console]::Error.WriteLine("point-chat uia InitDpi failed: " + $_.Exception.Message)
+  exit 1
+}
 [Console]::Out.WriteLine('{"ready":"linger-cg-query-v1"}')
 [Console]::Out.Flush()
 while ($null -ne ($line = [Console]::In.ReadLine())) {
@@ -630,12 +709,22 @@ function isValidCachedAssemblyFile(filePath: string): boolean {
   }
 }
 
+export function resolveExpectedWindowsPowerShellArch(
+  processArch: string = process.arch,
+): WindowsPowerShellArch {
+  const normalized = processArch.trim().toLowerCase();
+  if (normalized === "ia32" || normalized === "x86") return "x86";
+  if (normalized === "arm64") return "arm64";
+  return "x64";
+}
+
 export function hasValidWindowsUiaCacheEntry(
   cacheDir: string | undefined,
   sourceHash: string = WINDOWS_UIA_SOURCE_HASH,
+  expectedArch: WindowsPowerShellArch = resolveExpectedWindowsPowerShellArch(),
 ): boolean {
   if (!cacheDir || !isSafeWindowsCacheDir(cacheDir)) return false;
-  const prefix = `${WINDOWS_UIA_DLL_PREFIX}${sourceHash}-`;
+  const prefix = `${WINDOWS_UIA_DLL_PREFIX}${sourceHash}-${expectedArch}-`;
   let entries: string[];
   try {
     entries = readdirSync(cacheDir);
@@ -653,9 +742,53 @@ export function hasValidWindowsUiaCacheEntry(
   return false;
 }
 
+export function cleanupWindowsUiaCacheArtifactsForPid(
+  cacheDir: string | undefined,
+  pid: number,
+): void {
+  if (
+    !cacheDir ||
+    !Number.isInteger(pid) ||
+    pid <= 0 ||
+    !isSafeWindowsCacheDir(cacheDir)
+  ) {
+    return;
+  }
+  let entries: string[];
+  try {
+    entries = readdirSync(cacheDir);
+  } catch {
+    return;
+  }
+  const tmpDirPrefix = `${WINDOWS_UIA_TMP_DIR_PREFIX}${pid}-`;
+  const tmpFileToken = `.${pid}.`;
+  for (const name of entries) {
+    const isOwnedTmpDir = name.startsWith(tmpDirPrefix);
+    const isOwnedTmpFile =
+      name.startsWith(WINDOWS_UIA_DLL_PREFIX) &&
+      name.includes(tmpFileToken) &&
+      name.endsWith(".tmp");
+    if (!isOwnedTmpDir && !isOwnedTmpFile) continue;
+    const fullPath = path.join(cacheDir, name);
+    try {
+      const stat = lstatSync(fullPath);
+      if (stat.isSymbolicLink()) continue;
+      rmSync(fullPath, {
+        recursive: stat.isDirectory(),
+        force: true,
+        maxRetries: 3,
+        retryDelay: 25,
+      });
+    } catch {
+      // Ignore concurrent cleanup or transient Windows lock errors.
+    }
+  }
+}
+
 export function resolveWindowsUiaReadyTimeoutMs(options: {
   readonly cacheDir?: string;
   readonly sourceHash?: string;
+  readonly expectedArch?: WindowsPowerShellArch;
   readonly forceCold?: boolean;
   readonly readyTimeoutMs?: number;
   readonly coldReadyTimeoutMs?: number;
@@ -682,7 +815,11 @@ export function resolveWindowsUiaReadyTimeoutMs(options: {
       : WIN32_POWERSHELL_WARM_READY_TIMEOUT_MS;
   const isWarm =
     options.forceCold !== true &&
-    hasValidWindowsUiaCacheEntry(options.cacheDir, options.sourceHash);
+    hasValidWindowsUiaCacheEntry(
+      options.cacheDir,
+      options.sourceHash,
+      options.expectedArch,
+    );
   return isWarm
     ? { timeoutMs: warmTimeoutMs, budgetKind: "warm" }
     : { timeoutMs: coldTimeoutMs, budgetKind: "cold" };

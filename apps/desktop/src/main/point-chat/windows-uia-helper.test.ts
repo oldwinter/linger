@@ -1,5 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -15,11 +16,14 @@ import {
   createPointNativeBridge,
   type PointNativeBridge,
 } from "./native-ax.js";
+import { sanitizeHelperStderr } from "./native-ax-spawn.js";
 import {
   buildWindowsUiaChildEnv,
+  cleanupWindowsUiaCacheArtifactsForPid,
   computeWindowsUiaSourceHash,
   hasValidWindowsUiaCacheEntry,
   isSafeWindowsCacheDir,
+  resolveExpectedWindowsPowerShellArch,
   resolveWindowsUiaCacheDir,
   resolveWindowsUiaReadyTimeoutMs,
   WIN32_POWERSHELL_COLD_READY_TIMEOUT_MS,
@@ -73,47 +77,104 @@ describe("windows-uia-helper", () => {
     expect(h3).not.toBe(h1);
   });
 
-  it("selects cold vs warm ready timeouts based on validated cached DLL presence", () => {
+  it("matches exact expected PowerShell architecture before selecting warm timeout budget", () => {
+    expect(resolveExpectedWindowsPowerShellArch("x64")).toBe("x64");
+    expect(resolveExpectedWindowsPowerShellArch("ia32")).toBe("x86");
+    expect(resolveExpectedWindowsPowerShellArch("x86")).toBe("x86");
+    expect(resolveExpectedWindowsPowerShellArch("arm64")).toBe("arm64");
+
     const cacheDir = tempDirectory();
 
     // Empty cache dir -> cold budget.
-    expect(hasValidWindowsUiaCacheEntry(cacheDir)).toBe(false);
-    expect(resolveWindowsUiaReadyTimeoutMs({ cacheDir })).toEqual({
+    expect(
+      hasValidWindowsUiaCacheEntry(cacheDir, WINDOWS_UIA_SOURCE_HASH, "x64"),
+    ).toBe(false);
+    expect(
+      resolveWindowsUiaReadyTimeoutMs({ cacheDir, expectedArch: "x64" }),
+    ).toEqual({
       timeoutMs: WIN32_POWERSHELL_COLD_READY_TIMEOUT_MS,
       budgetKind: "cold",
     });
 
-    // Truncated or non-PE corrupt DLL -> still cold budget.
-    const dllName = `linger-point-uia-${WINDOWS_UIA_SOURCE_HASH}-0123456789abcdef.dll`;
-    const dllPath = path.join(cacheDir, dllName);
-    writeFileSync(dllPath, "corrupt-data", "utf8");
-    expect(hasValidWindowsUiaCacheEntry(cacheDir)).toBe(false);
-    expect(resolveWindowsUiaReadyTimeoutMs({ cacheDir })).toEqual({
-      timeoutMs: WIN32_POWERSHELL_COLD_READY_TIMEOUT_MS,
-      budgetKind: "cold",
-    });
-
-    // Mismatched source hash with valid PE header -> still cold budget.
+    // Legacy arch-less DLL or x86-only DLL MUST NOT trigger 8s warm budget for x64.
     writeFileSync(
       path.join(
         cacheDir,
-        "linger-point-uia-0000000000000000-0123456789abcdef.dll",
+        `linger-point-uia-${WINDOWS_UIA_SOURCE_HASH}-0123456789abcdef.dll`,
       ),
       makeFakePeBuffer(),
     );
-    expect(hasValidWindowsUiaCacheEntry(cacheDir)).toBe(false);
+    writeFileSync(
+      path.join(
+        cacheDir,
+        `linger-point-uia-${WINDOWS_UIA_SOURCE_HASH}-x86-0123456789abcdef.dll`,
+      ),
+      makeFakePeBuffer(),
+    );
+    expect(
+      hasValidWindowsUiaCacheEntry(cacheDir, WINDOWS_UIA_SOURCE_HASH, "x64"),
+    ).toBe(false);
+    expect(
+      resolveWindowsUiaReadyTimeoutMs({ cacheDir, expectedArch: "x64" }),
+    ).toEqual({
+      timeoutMs: WIN32_POWERSHELL_COLD_READY_TIMEOUT_MS,
+      budgetKind: "cold",
+    });
+    // The same x86 DLL DOES match when spawning x86.
+    expect(
+      resolveWindowsUiaReadyTimeoutMs({ cacheDir, expectedArch: "x86" }),
+    ).toEqual({
+      timeoutMs: WIN32_POWERSHELL_WARM_READY_TIMEOUT_MS,
+      budgetKind: "warm",
+    });
 
-    // Matching source hash with valid PE header -> warm budget.
-    writeFileSync(dllPath, makeFakePeBuffer());
-    expect(hasValidWindowsUiaCacheEntry(cacheDir)).toBe(true);
-    expect(resolveWindowsUiaReadyTimeoutMs({ cacheDir })).toEqual({
+    // Truncated or non-PE corrupt x64 DLL -> still cold budget.
+    const x64DllPath = path.join(
+      cacheDir,
+      `linger-point-uia-${WINDOWS_UIA_SOURCE_HASH}-x64-0123456789abcdef.dll`,
+    );
+    writeFileSync(x64DllPath, "corrupt-data", "utf8");
+    expect(
+      resolveWindowsUiaReadyTimeoutMs({ cacheDir, expectedArch: "x64" }),
+    ).toEqual({
+      timeoutMs: WIN32_POWERSHELL_COLD_READY_TIMEOUT_MS,
+      budgetKind: "cold",
+    });
+
+    // Wrong source hash with x64 arch -> still cold budget.
+    writeFileSync(
+      path.join(
+        cacheDir,
+        "linger-point-uia-0000000000000000-x64-0123456789abcdef.dll",
+      ),
+      makeFakePeBuffer(),
+    );
+    expect(
+      resolveWindowsUiaReadyTimeoutMs({ cacheDir, expectedArch: "x64" }),
+    ).toEqual({
+      timeoutMs: WIN32_POWERSHELL_COLD_READY_TIMEOUT_MS,
+      budgetKind: "cold",
+    });
+
+    // Exact matching x64 DLL with valid PE header -> warm budget.
+    writeFileSync(x64DllPath, makeFakePeBuffer());
+    expect(
+      hasValidWindowsUiaCacheEntry(cacheDir, WINDOWS_UIA_SOURCE_HASH, "x64"),
+    ).toBe(true);
+    expect(
+      resolveWindowsUiaReadyTimeoutMs({ cacheDir, expectedArch: "x64" }),
+    ).toEqual({
       timeoutMs: WIN32_POWERSHELL_WARM_READY_TIMEOUT_MS,
       budgetKind: "warm",
     });
 
     // Forced cold override after prior warm timeout.
     expect(
-      resolveWindowsUiaReadyTimeoutMs({ cacheDir, forceCold: true }),
+      resolveWindowsUiaReadyTimeoutMs({
+        cacheDir,
+        expectedArch: "x64",
+        forceCold: true,
+      }),
     ).toEqual({
       timeoutMs: WIN32_POWERSHELL_COLD_READY_TIMEOUT_MS,
       budgetKind: "cold",
@@ -123,6 +184,7 @@ describe("windows-uia-helper", () => {
     expect(
       resolveWindowsUiaReadyTimeoutMs({
         cacheDir,
+        expectedArch: "x64",
         coldReadyTimeoutMs: 12_000,
         warmReadyTimeoutMs: 1_500,
       }),
@@ -133,6 +195,7 @@ describe("windows-uia-helper", () => {
     expect(
       resolveWindowsUiaReadyTimeoutMs({
         cacheDir,
+        expectedArch: "x64",
         readyTimeoutMs: 900,
       }),
     ).toEqual({
@@ -191,44 +254,129 @@ describe("windows-uia-helper", () => {
     ).toBeUndefined();
   });
 
-  it("captures stderr tail on startup ready timeout and cleans up the timed-out child", async () => {
-    const dir = tempDirectory();
-    const helperPath = path.join(dir, "slow-ready.mjs");
+  it("cleans up only owned PID temp compile directories and .tmp files without touching other PIDs or DLLs", () => {
+    const cacheDir = tempDirectory();
+    const ownedDir = path.join(cacheDir, "tmp-4242-abcdef123456");
+    const otherDir = path.join(cacheDir, "tmp-9999-abcdef123456");
+    mkdirSync(ownedDir, { recursive: true });
+    mkdirSync(otherDir, { recursive: true });
+    writeFileSync(path.join(ownedDir, "a.cs"), "class A {}", "utf8");
+    writeFileSync(path.join(ownedDir, "a.cmdline"), "/t:library", "utf8");
     writeFileSync(
-      helperPath,
+      path.join(cacheDir, "linger-point-uia-abc.4242.deadbeef.tmp"),
+      "tmp",
+      "utf8",
+    );
+    const validDll = path.join(
+      cacheDir,
+      `linger-point-uia-${WINDOWS_UIA_SOURCE_HASH}-x64-0123456789abcdef.dll`,
+    );
+    writeFileSync(validDll, makeFakePeBuffer());
+
+    cleanupWindowsUiaCacheArtifactsForPid(cacheDir, 4242);
+
+    expect(existsSync(ownedDir)).toBe(false);
+    expect(
+      existsSync(path.join(cacheDir, "linger-point-uia-abc.4242.deadbeef.tmp")),
+    ).toBe(false);
+    expect(existsSync(otherDir)).toBe(true);
+    expect(existsSync(validDll)).toBe(true);
+  });
+
+  it("redacts sensitive headers, cookies, tokens, and URL credentials from captured stderr before logging", async () => {
+    const direct = sanitizeHelperStderr(
+      [
+        "Authorization: Bearer synthetic-secret-xyz",
+        "Proxy-Authorization: Basic dXNlcjpwYXNz",
+        "Cookie: session=abc123; theme=dark",
+        "Set-Cookie: sid=tok999; HttpOnly",
+        "Basic basic-raw-secret",
+        "https://alice:pass123@example.com/hook?api_key=k_secret&token=t_secret&secret=s_secret",
+      ].join("\n"),
+    );
+    for (const secret of [
+      "synthetic-secret-xyz",
+      "dXNlcjpwYXNz",
+      "abc123",
+      "tok999",
+      "basic-raw-secret",
+      "pass123",
+      "k_secret",
+      "t_secret",
+      "s_secret",
+    ]) {
+      expect(direct).not.toContain(secret);
+    }
+    expect(direct).toContain("[REDACTED]");
+
+    const dir = tempDirectory();
+    const slowHelperPath = path.join(dir, "slow-secret-stderr.mjs");
+    writeFileSync(
+      slowHelperPath,
       `
-      process.stderr.write("diagnostic-startup-stall\\n");
+      process.stderr.write("diagnostic-startup-stall Authorization: Bearer ");
+      process.stderr.write("synthetic-secret-xyz\\nCookie: session=abc123\\n");
       setInterval(() => {}, 10_000);
       `,
       "utf8",
     );
 
     const log = createSilentLog();
-    const bridge = track(
+    const slowBridge = track(
       createPointNativeBridge({
         platform: "darwin",
-        helperBinaryPath: helperPath,
-        readyTimeoutMs: 120,
+        helperBinaryPath: slowHelperPath,
+        readyTimeoutMs: 600,
         log,
       }),
     );
 
-    await bridge.warmup();
-    expect(log.warn).toHaveBeenCalledWith(
-      "point-chat native helper ready banner timed out",
-      expect.objectContaining({
-        timeoutMs: 120,
-        stderr: expect.stringContaining("diagnostic-startup-stall"),
+    await slowBridge.warmup();
+    const timeoutCall = log.warn.mock.calls.find(
+      (args) => args[0] === "point-chat native helper ready banner timed out",
+    );
+    expect(timeoutCall).toBeDefined();
+    const loggedTimeoutText = JSON.stringify(timeoutCall);
+    expect(loggedTimeoutText).toContain("diagnostic-startup-stall");
+    expect(loggedTimeoutText).toContain("[REDACTED]");
+    expect(loggedTimeoutText).not.toContain("synthetic-secret-xyz");
+    expect(loggedTimeoutText).not.toContain("abc123");
+
+    const crashHelperPath = path.join(dir, "crash-secret-stderr.mjs");
+    writeFileSync(
+      crashHelperPath,
+      `
+      process.stderr.write("Authorization: Bearer synthetic-secret-xyz\\nCookie: session=abc123\\n");
+      process.exit(1);
+      `,
+      "utf8",
+    );
+    const crashBridge = track(
+      createPointNativeBridge({
+        platform: "darwin",
+        helperBinaryPath: crashHelperPath,
+        readyTimeoutMs: 1_000,
+        log,
       }),
     );
+    await crashBridge.warmup();
+    const exitCall = log.warn.mock.calls.find(
+      (args) => args[0] === "point-chat native helper exited before ready",
+    );
+    expect(exitCall).toBeDefined();
+    const loggedExitText = JSON.stringify(exitCall);
+    expect(loggedExitText).toContain("[REDACTED]");
+    expect(loggedExitText).not.toContain("synthetic-secret-xyz");
+    expect(loggedExitText).not.toContain("abc123");
   });
 
   const describeWin32 = process.platform === "win32" ? describe : describe.skip;
 
   describeWin32("real Windows PowerShell 5.1 UIA assembly cache", () => {
-    it("populates content-addressed cache on cold start, reuses it across idle respawn, probes UIA, recovers from corruption, handles concurrent cold starts, and rejects junctions", async () => {
+    it("populates arch-tagged cache on cold start, reuses it across idle respawn, probes UIA, recovers from corruption, handles 3-way concurrent cold race, rejects junctions, and never emits false ready when unwritable", async () => {
       const root = tempDirectory();
       const cacheDir = path.join(root, "private's $cache");
+      const expectedArch = resolveExpectedWindowsPowerShellArch();
       const log = createSilentLog();
 
       // 1. Cold start + idle respawn warm hit + real UIA query.
@@ -246,15 +394,23 @@ describe("windows-uia-helper", () => {
       await bridge.warmup();
       const filesAfterCold = readdirSync(cacheDir);
       const dllFiles = filesAfterCold.filter((name) => name.endsWith(".dll"));
-      const tmpFiles = filesAfterCold.filter((name) => name.endsWith(".tmp"));
+      const tmpFiles = filesAfterCold.filter(
+        (name) => name.endsWith(".tmp") || name.startsWith("tmp-"),
+      );
       expect(dllFiles).toHaveLength(1);
       expect(dllFiles[0]).toMatch(
         new RegExp(
-          `^linger-point-uia-${WINDOWS_UIA_SOURCE_HASH}-[0-9a-f]{16}\\.dll$`,
+          `^linger-point-uia-${WINDOWS_UIA_SOURCE_HASH}-${expectedArch}-[0-9a-f]{16}\\.dll$`,
         ),
       );
       expect(tmpFiles).toHaveLength(0);
-      expect(hasValidWindowsUiaCacheEntry(cacheDir)).toBe(true);
+      expect(
+        hasValidWindowsUiaCacheEntry(
+          cacheDir,
+          WINDOWS_UIA_SOURCE_HASH,
+          expectedArch,
+        ),
+      ).toBe(true);
 
       const dllFullPath = path.join(cacheDir, dllFiles[0]!);
       const firstMtimeMs = statSync(dllFullPath).mtimeMs;
@@ -279,7 +435,13 @@ describe("windows-uia-helper", () => {
 
       // 2. Corrupt DLL recovery (both garbage bytes and MZ-prefixed invalid PE).
       writeFileSync(dllFullPath, "not-a-valid-assembly", "utf8");
-      expect(hasValidWindowsUiaCacheEntry(cacheDir)).toBe(false);
+      expect(
+        hasValidWindowsUiaCacheEntry(
+          cacheDir,
+          WINDOWS_UIA_SOURCE_HASH,
+          expectedArch,
+        ),
+      ).toBe(false);
       const recoverBridge1 = track(
         createPointNativeBridge({
           platform: "win32",
@@ -290,7 +452,13 @@ describe("windows-uia-helper", () => {
         }),
       );
       await recoverBridge1.warmup();
-      expect(hasValidWindowsUiaCacheEntry(cacheDir)).toBe(true);
+      expect(
+        hasValidWindowsUiaCacheEntry(
+          cacheDir,
+          WINDOWS_UIA_SOURCE_HASH,
+          expectedArch,
+        ),
+      ).toBe(true);
       expect(readFileSync(dllFullPath).length).toBeGreaterThanOrEqual(4_096);
       recoverBridge1.dispose();
 
@@ -312,47 +480,44 @@ describe("windows-uia-helper", () => {
       });
       expect(recoveredHit).not.toBeNull();
       expect(
-        readdirSync(cacheDir).filter((name) => name.endsWith(".tmp")),
+        readdirSync(cacheDir).filter(
+          (name) => name.endsWith(".tmp") || name.startsWith("tmp-"),
+        ),
       ).toHaveLength(0);
       recoverBridge2.dispose();
 
-      // 3. Concurrent cold race against empty cache dir.
+      // 3. 3-way concurrent cold race against empty cache dir.
       const raceCacheDir = path.join(root, "race-cache");
-      const raceA = track(
-        createPointNativeBridge({
-          platform: "win32",
-          cacheDir: raceCacheDir,
-          coldReadyTimeoutMs: 45_000,
-          warmReadyTimeoutMs: 12_000,
-          log,
-        }),
+      const racers = [0, 1, 2].map(() =>
+        track(
+          createPointNativeBridge({
+            platform: "win32",
+            cacheDir: raceCacheDir,
+            coldReadyTimeoutMs: 45_000,
+            warmReadyTimeoutMs: 12_000,
+            log,
+          }),
+        ),
       );
-      const raceB = track(
-        createPointNativeBridge({
-          platform: "win32",
-          cacheDir: raceCacheDir,
-          coldReadyTimeoutMs: 45_000,
-          warmReadyTimeoutMs: 12_000,
-          log,
-        }),
+      const raceResults = await Promise.all(
+        racers.map((r) =>
+          r.listVisibleWindows
+            ? r.listVisibleWindows({
+                bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+                excludePids: [process.pid],
+              })
+            : Promise.resolve(null),
+        ),
       );
-      const [resA, resB] = await Promise.all([
-        raceA.listVisibleWindows?.({
-          bounds: { x: 0, y: 0, width: 1920, height: 1080 },
-          excludePids: [process.pid],
-        }),
-        raceB.listVisibleWindows?.({
-          bounds: { x: 0, y: 0, width: 1920, height: 1080 },
-          excludePids: [process.pid],
-        }),
-      ]);
-      expect(resA).not.toBeNull();
-      expect(resB).not.toBeNull();
+      for (const res of raceResults) {
+        expect(res).not.toBeNull();
+      }
       const raceEntries = readdirSync(raceCacheDir);
       expect(raceEntries.filter((n) => n.endsWith(".dll"))).toHaveLength(1);
-      expect(raceEntries.filter((n) => n.endsWith(".tmp"))).toHaveLength(0);
-      raceA.dispose();
-      raceB.dispose();
+      expect(
+        raceEntries.filter((n) => n.endsWith(".tmp") || n.startsWith("tmp-")),
+      ).toHaveLength(0);
+      for (const r of racers) r.dispose();
 
       // 4. NTFS junction cache dir is rejected safely without writing through it.
       const realTarget = path.join(root, "junction-target");
@@ -377,6 +542,48 @@ describe("windows-uia-helper", () => {
       expect(junctionListed).not.toBeNull();
       expect(readdirSync(realTarget)).toHaveLength(0);
       junctionBridge.dispose();
+
+      // 5. Unwritable cache dir AND unwritable TEMP/TMP fails non-zero with 0 false ready lines.
+      const blockerFile = path.join(root, "file-not-dir");
+      writeFileSync(blockerFile, "not-a-dir", "utf8");
+      const unwritableResult = await new Promise<{
+        code: number | null;
+        stdout: string;
+        stderr: string;
+      }>((resolve) => {
+        const child = spawn(
+          "powershell.exe",
+          ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-Command", "-"],
+          {
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+            env: {
+              ...process.env,
+              [WINDOWS_UIA_CACHE_DIR_ENV]: path.join(blockerFile, "cache"),
+              TEMP: path.join(blockerFile, "temp"),
+              TMP: path.join(blockerFile, "tmp"),
+            },
+          },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (d: string) => {
+          stdout += d;
+        });
+        child.stderr.on("data", (d: string) => {
+          stderr += d;
+        });
+        child.on("exit", (code) => {
+          resolve({ code, stdout, stderr });
+        });
+        child.stdin.write(WINDOWS_UIA_PS_SCRIPT);
+        child.stdin.end();
+      });
+      expect(unwritableResult.code).not.toBe(0);
+      expect(unwritableResult.stdout).not.toContain("linger-cg-query-v1");
+      expect(unwritableResult.stderr).toContain("point-chat uia");
     }, 120_000);
   });
 });
