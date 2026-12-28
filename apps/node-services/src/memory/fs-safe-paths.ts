@@ -4,10 +4,13 @@ import path from "node:path";
 import { isNodeError } from "@linger/service-kit";
 import {
   activeDirectoryLockScope,
+  assertNoAlternateDataStream,
+  assertNotHardlinkedRegularFile,
   canonicalRealDirectory,
   canonicalRealFile,
   comparablePath,
   hasFileIdentity,
+  hasUnsafeAlternateDataStream,
   UnsafeDirectoryError,
 } from "./filesystem-lock.js";
 
@@ -73,14 +76,30 @@ function splitRelativeParts(
   filePath: string,
 ): string[] | undefined {
   if (rootDir.trim() === "" || filePath.trim() === "") return undefined;
+  if (
+    hasUnsafeAlternateDataStream(rootDir) ||
+    hasUnsafeAlternateDataStream(filePath)
+  ) {
+    return undefined;
+  }
   const resolvedRoot = path.resolve(rootDir);
   const resolvedFile = path.resolve(filePath);
+  if (
+    hasUnsafeAlternateDataStream(resolvedRoot) ||
+    hasUnsafeAlternateDataStream(resolvedFile)
+  ) {
+    return undefined;
+  }
   const relative = path.relative(resolvedRoot, resolvedFile);
   if (!relative || relative === "." || path.isAbsolute(relative)) {
     return undefined;
   }
   const parts = relative.split(path.sep);
-  if (parts.some((part) => !part || part === "." || part === "..")) {
+  if (
+    parts.some(
+      (part) => !part || part === "." || part === ".." || part.includes(":"),
+    )
+  ) {
     return undefined;
   }
   return parts;
@@ -92,6 +111,12 @@ export async function ensureSubdirectories(
   createParents: boolean,
   message: string,
 ): Promise<string> {
+  assertNoAlternateDataStream(rootParent, message);
+  for (const part of segments) {
+    if (!part || part === "." || part === ".." || part.includes(":")) {
+      throw new UnsafeDirectoryError(message);
+    }
+  }
   let parent = rootParent;
   for (const part of segments) {
     const next = path.join(parent, part);
@@ -114,6 +139,11 @@ export async function resolveSafeParentWithinRoot(
   message: string,
   knownCanonicalRoot?: string,
 ): Promise<SafeParentResult> {
+  assertNoAlternateDataStream(rootDir, message);
+  assertNoAlternateDataStream(filePath, message);
+  if (knownCanonicalRoot !== undefined) {
+    assertNoAlternateDataStream(knownCanonicalRoot, message);
+  }
   let parts = splitRelativeParts(rootDir, filePath);
   if (!parts && knownCanonicalRoot) {
     parts = splitRelativeParts(knownCanonicalRoot, filePath);
@@ -126,6 +156,7 @@ export async function resolveSafeParentWithinRoot(
   }
   // The configured root may be an alias. No link is allowed below it.
   const rootParent = knownCanonicalRoot ?? (await fs.realpath(rootDir));
+  assertNoAlternateDataStream(rootParent, message);
   if (!knownCanonicalRoot) {
     const rootStat = await fs.lstat(rootParent, { bigint: true });
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
@@ -149,9 +180,16 @@ async function resolveSafeParentWithoutRoot(
   if (filePath.trim() === "") {
     throw new UnsafeDirectoryError(message);
   }
+  assertNoAlternateDataStream(filePath, message);
   const resolvedFile = path.resolve(filePath);
+  assertNoAlternateDataStream(resolvedFile, message);
   const leafName = path.basename(resolvedFile);
-  if (!leafName || leafName === "." || leafName === "..") {
+  if (
+    !leafName ||
+    leafName === "." ||
+    leafName === ".." ||
+    leafName.includes(":")
+  ) {
     throw new UnsafeDirectoryError(message);
   }
   const targetDir = path.dirname(resolvedFile);
@@ -233,7 +271,13 @@ export async function verifyLeafTargetForWrite(
   leafName: string,
   message: string,
 ): Promise<string> {
-  if (!leafName || leafName === "." || leafName === "..") {
+  assertNoAlternateDataStream(canonicalDir, message);
+  if (
+    !leafName ||
+    leafName === "." ||
+    leafName === ".." ||
+    leafName.includes(":")
+  ) {
     throw new UnsafeDirectoryError(message);
   }
   const leaf = path.join(canonicalDir, leafName);
@@ -255,6 +299,7 @@ export async function verifyLeafTargetForWrite(
   if (!linkStat.isFile()) {
     throw new UnsafeDirectoryError(`${message}: not a regular file`);
   }
+  assertNotHardlinkedRegularFile(linkStat, message);
   try {
     // Some Windows reparse points report isSymbolicLink=false.
     await fs.readlink(leaf);
@@ -278,6 +323,20 @@ export async function verifyLeafTargetForWrite(
     }
     throw error;
   }
+  assertNoAlternateDataStream(canonicalLeaf, message);
+  let canonicalStat: BigIntStats;
+  try {
+    canonicalStat = await fs.lstat(canonicalLeaf, { bigint: true });
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) {
+      return leaf;
+    }
+    throw error;
+  }
+  if (canonicalStat.isSymbolicLink() || !canonicalStat.isFile()) {
+    throw new UnsafeDirectoryError(message);
+  }
+  assertNotHardlinkedRegularFile(canonicalStat, message);
   if (
     comparablePath(path.resolve(path.dirname(canonicalLeaf))) !==
     comparablePath(path.resolve(canonicalDir))
@@ -343,7 +402,13 @@ async function isConcurrentRegularReplace(
   } catch {
     return false;
   }
-  if (currentStat.isSymbolicLink() || !currentStat.isFile()) {
+  if (
+    currentStat.isSymbolicLink() ||
+    !currentStat.isFile() ||
+    typeof currentStat.nlink !== "bigint" ||
+    currentStat.nlink < 0n ||
+    currentStat.nlink > 1n
+  ) {
     return false;
   }
   return (
@@ -368,7 +433,12 @@ export async function readSafeRegularFileBytes(
         message: UNSAFE_MEMORY_READ_MESSAGE,
       },
     );
-    if (!leafName || leafName === "." || leafName === "..") {
+    if (
+      !leafName ||
+      leafName === "." ||
+      leafName === ".." ||
+      leafName.includes(":")
+    ) {
       throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
     }
     const leaf = path.join(canonicalDir, leafName);
@@ -387,6 +457,7 @@ export async function readSafeRegularFileBytes(
         `${UNSAFE_MEMORY_READ_MESSAGE}: not a regular file`,
       );
     }
+    assertNotHardlinkedRegularFile(linkStat, UNSAFE_MEMORY_READ_MESSAGE);
 
     let canonical: { readonly path: string; readonly stat: BigIntStats };
     try {
@@ -437,7 +508,30 @@ export async function readSafeRegularFileBytes(
       if (!openStat.isFile()) {
         throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
       }
-      if (!sameFileIdentity(canonical.stat, openStat)) {
+      if (typeof openStat.nlink !== "bigint" || openStat.nlink < 0n) {
+        throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+      }
+      if (openStat.nlink > 1n) {
+        throw new UnsafeDirectoryError(
+          `${UNSAFE_MEMORY_READ_MESSAGE}: hardlinked file`,
+        );
+      }
+      if (openStat.nlink === 0n) {
+        // Opened regular file was unlinked (e.g. concurrent atomic rename);
+        // retry only when the path now holds a fresh single-link regular file.
+        if (
+          attempt < MAX_CONCURRENT_REPLACE_ATTEMPTS &&
+          (await isConcurrentRegularReplace(leaf, openStat))
+        ) {
+          retryAfterClose = true;
+        } else {
+          // Probe leaf so concurrent deletion surfaces ENOENT while
+          // symlink or hardlink swaps fail closed with UnsafeDirectoryError.
+          await fs.lstat(leaf, { bigint: true });
+          throw new UnsafeDirectoryError(UNSAFE_MEMORY_READ_MESSAGE);
+        }
+      }
+      if (!retryAfterClose && !sameFileIdentity(canonical.stat, openStat)) {
         // Distinguish a benign concurrent atomic rename from a symlink or
         // reparse hijack: accept or retry only when the path on disk moved to
         // a different non-symlink regular file.

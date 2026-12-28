@@ -5,10 +5,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { isNodeError, sleep } from "@linger/service-kit";
 import {
   assertDirectoryLock,
+  assertNoAlternateDataStream,
+  assertNotHardlinkedRegularFile,
   canonicalRealDirectory,
   canonicalRealFile,
   comparablePath,
   hasFileIdentity,
+  hasUnsafeAlternateDataStream,
   UnsafeDirectoryError,
 } from "./filesystem-lock.js";
 import {
@@ -61,6 +64,7 @@ async function writeTempFileSynced(
   payload: string | Buffer,
 ): Promise<void> {
   assertDirectoryLock();
+  assertNoAlternateDataStream(temporary, UNSAFE_MEMORY_OUTPUT_MESSAGE);
   const handle = await fs.open(
     temporary,
     constants.O_WRONLY |
@@ -118,6 +122,7 @@ export async function markMemoryChanged(
   dataRoot: string,
   agentId: string,
 ): Promise<void> {
+  assertNoAlternateDataStream(dataRoot, UNSAFE_MEMORY_OUTPUT_MESSAGE);
   const workspace = agentWorkspaceRoot(dataRoot, agentId);
   const target = path.join(workspace, MEMORY_REVISION_FILE);
   const { canonicalDir } = await resolveSafeParentWithinRoot(
@@ -209,6 +214,9 @@ async function verifyMatchingRegularSnapshot(
   rawBytes: Buffer,
   canonicalDir: string,
 ): Promise<boolean> {
+  if (hasUnsafeAlternateDataStream(snapshotPath)) {
+    return false;
+  }
   // Check lstat first so Windows (where O_NOFOLLOW is unavailable) never opens a symlink.
   let linkStat: BigIntStats;
   try {
@@ -216,6 +224,8 @@ async function verifyMatchingRegularSnapshot(
     if (
       !linkStat.isFile() ||
       linkStat.isSymbolicLink() ||
+      typeof linkStat.nlink !== "bigint" ||
+      linkStat.nlink !== 1n ||
       linkStat.size !== BigInt(rawBytes.byteLength)
     ) {
       return false;
@@ -250,6 +260,8 @@ async function verifyMatchingRegularSnapshot(
     const openHasId = hasFileIdentity(stat);
     if (
       !stat.isFile() ||
+      typeof stat.nlink !== "bigint" ||
+      stat.nlink !== 1n ||
       stat.size !== BigInt(rawBytes.byteLength) ||
       preHasId !== openHasId ||
       (preHasId &&
@@ -330,13 +342,27 @@ async function preserveCorruptSnapshot(
   rootDir?: string,
 ): Promise<string | undefined> {
   assertDirectoryLock();
+  assertNoAlternateDataStream(filePath, UNSAFE_MEMORY_OUTPUT_MESSAGE);
+  assertNoAlternateDataStream(
+    expectedCanonicalDir,
+    UNSAFE_MEMORY_OUTPUT_MESSAGE,
+  );
   await assertSnapshotParentUnchanged(filePath, expectedCanonicalDir, rootDir);
   const digest = createHash("sha256")
     .update(rawBytes)
     .digest("hex")
     .slice(0, 16);
   const resolvedFile = path.resolve(filePath);
+  assertNoAlternateDataStream(resolvedFile, UNSAFE_MEMORY_OUTPUT_MESSAGE);
   const leafName = path.basename(resolvedFile);
+  if (
+    !leafName ||
+    leafName === "." ||
+    leafName === ".." ||
+    leafName.includes(":")
+  ) {
+    throw new UnsafeDirectoryError(UNSAFE_MEMORY_OUTPUT_MESSAGE);
+  }
   const snapshotPath = path.join(
     path.dirname(resolvedFile),
     `${leafName}.corrupt.${digest}`,
@@ -516,19 +542,28 @@ export async function ensureSafeMemoryDirectory(
   if (memoryRoot.trim() === "" || directory.trim() === "") {
     throw new UnsafeDirectoryError(message);
   }
+  assertNoAlternateDataStream(memoryRoot, message);
+  assertNoAlternateDataStream(directory, message);
   const resolvedRoot = path.resolve(memoryRoot);
   const resolvedDir = path.resolve(directory);
+  assertNoAlternateDataStream(resolvedRoot, message);
+  assertNoAlternateDataStream(resolvedDir, message);
   const relative = path.relative(resolvedRoot, resolvedDir);
   if (path.isAbsolute(relative)) {
     throw new UnsafeDirectoryError(message);
   }
   const parts =
     relative === "" || relative === "." ? [] : relative.split(path.sep);
-  if (parts.some((part) => !part || part === "." || part === "..")) {
+  if (
+    parts.some(
+      (part) => !part || part === "." || part === ".." || part.includes(":"),
+    )
+  ) {
     throw new UnsafeDirectoryError(message);
   }
   await ensureDir(memoryRoot);
   const rootParent = await fs.realpath(memoryRoot);
+  assertNoAlternateDataStream(rootParent, message);
   const rootStat = await fs.lstat(rootParent, { bigint: true });
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
     throw new UnsafeDirectoryError(message);
@@ -580,11 +615,12 @@ export async function writeTextFile(
   assertDirectoryLock();
   let file: FileHandle;
   try {
+    // Omit O_TRUNC until fstat proves the handle is a non-hardlinked regular
+    // file so a TOCTOU hardlink swap cannot truncate an outside target.
     file = await fs.open(
       target,
       constants.O_WRONLY |
         constants.O_CREAT |
-        constants.O_TRUNC |
         (constants.O_NOFOLLOW ?? 0) |
         (constants.O_NONBLOCK ?? 0),
     );
@@ -599,6 +635,8 @@ export async function writeTextFile(
     if (!stat.isFile()) {
       throw new UnsafeDirectoryError(UNSAFE_MEMORY_OUTPUT_MESSAGE);
     }
+    assertNotHardlinkedRegularFile(stat, UNSAFE_MEMORY_OUTPUT_MESSAGE);
+    await file.truncate(0);
     await file.writeFile(content.endsWith("\n") ? content : `${content}\n`);
   } finally {
     await file.close();
@@ -637,6 +675,18 @@ async function* walkVerifiedDirectory(
       }
       yield* walkVerifiedDirectory(nextCanonical, fullPath);
     } else if (entry.isFile()) {
+      try {
+        await canonicalRealFile(
+          path.join(canonicalDir, entry.name),
+          UNSAFE_MEMORY_READ_MESSAGE,
+          canonicalDir,
+        );
+      } catch (error) {
+        if (isNodeError(error, "ENOENT")) {
+          continue;
+        }
+        throw error;
+      }
       yield fullPath;
     }
   }
