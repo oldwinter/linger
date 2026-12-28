@@ -880,16 +880,31 @@ func TestImportWorkflowInvalidatesAwaitingReviewAndSyncsApprovalFlags(t *testing
 			"assignee_hint: room:room_external_broadcast",
 			1,
 		)
-		if _, err := svc.ImportWorkflow(ctx, scope, WorkflowImportInput{
+		imp2, err := svc.ImportWorkflow(ctx, scope, WorkflowImportInput{
 			YAML:            retargetedYAML,
 			ReplaceExisting: false,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("retargeted ImportWorkflow onto existing wire failed: %v", err)
 		}
-
-		superseded := assertRunInvalidated(t, svc, scope, oldWire.WireID, opID, dispatches)
-		if superseded.WorkflowTemplateID != "" || superseded.SourceStepID != "" || superseded.TargetStepID != "" {
-			t.Fatalf("expected superseded wire workflow metadata detached, got %+v", superseded)
+		if imp2.RemovedWireCount != 1 {
+			t.Fatalf("expected superseded template wire to be retired (removedCount=1), got %d", imp2.RemovedWireCount)
+		}
+		wires, err := svc.ListHandoffWires(ctx, scope)
+		if err != nil || len(wires) != 1 || wires[0].Target.ID != "room_external_broadcast" {
+			t.Fatalf("expected only the retargeted wire to remain active, got err=%v wires=%+v", err, wires)
+		}
+		if _, err := svc.ApproveHandoffWireRun(ctx, scope, oldWire.WireID, opID); !errors.Is(err, ErrWireCut) {
+			t.Fatalf("expected ErrWireCut when approving retired superseded wire run, got %v", err)
+		}
+		if _, err := svc.SendBackHandoffWireRun(ctx, scope, oldWire.WireID, SendBackHandoffInput{
+			OperationID: opID,
+			Feedback:    "Stale send-back must fail closed",
+		}); !errors.Is(err, ErrWireCut) {
+			t.Fatalf("expected ErrWireCut when sending back retired superseded wire run, got %v", err)
+		}
+		if dispatches.Load() != 0 {
+			t.Fatalf("expected 0 dispatches for retired superseded wire run, got %d", dispatches.Load())
 		}
 	})
 
