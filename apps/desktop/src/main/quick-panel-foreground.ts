@@ -61,7 +61,9 @@ public static class Foreground {
         r.Right <= r.Left || r.Bottom <= r.Top) {
       if (!physicalRects || !GetWindowRect(hwnd, out r)) return "";
     }
-    return String.Join(",", r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
+    // Keep negative monitor offsets ASCII even with a localized minus sign.
+    return String.Format(System.Globalization.CultureInfo.InvariantCulture,
+      "{0},{1},{2},{3}", r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
   }
 }
 '@

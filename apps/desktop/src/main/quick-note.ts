@@ -192,6 +192,7 @@ export class QuickNoteModule implements Module {
   #stopping = false;
   #moduleSuspended = false;
   #lastShownAt = 0;
+  #showWhenReady = false;
   #focusedDisplayId: number | undefined;
   readonly #foreground: QuickPanelForeground;
   #focusRequest?: AbortController;
@@ -462,6 +463,18 @@ export class QuickNoteModule implements Module {
     this.#showWindow(mode);
   }
 
+  hide(): void {
+    // Point & Chat can take over before the probe or first paint finishes.
+    this.#cancelFocusRequest();
+    this.#showWhenReady = false;
+    this.#stopAskPolling();
+    this.#resetAutoClose();
+    const win = this.#liveWindow();
+    if (!win) return;
+    if (typeof win.hide === "function") win.hide();
+    else win.close();
+  }
+
   #syncForegroundProbe(): void {
     if (
       !this.#moduleSuspended &&
@@ -505,6 +518,7 @@ export class QuickNoteModule implements Module {
   #showWindow(mode: QuickPanelMode): void {
     if (!this.#ctx || this.#stopping || this.#moduleSuspended) return;
     const existing = this.#liveWindow();
+    this.#showWhenReady = !existing;
     this.#mode = mode;
     this.#resetAutoClose();
     this.#ctx.bus.emit("quick-panel.shown", mode);
@@ -564,7 +578,12 @@ export class QuickNoteModule implements Module {
       }
     });
     window.once("ready-to-show", () => {
-      if (this.#stopping || this.#window !== window || window.isDestroyed()) {
+      if (
+        !this.#showWhenReady ||
+        this.#stopping ||
+        this.#window !== window ||
+        window.isDestroyed()
+      ) {
         return;
       }
       this.#lastShownAt = this.#now();
@@ -576,7 +595,9 @@ export class QuickNoteModule implements Module {
       this.#handleBlur(window);
     });
     window.on("hide", () => {
-      if (this.#window === window) this.#cancelFocusRequest();
+      if (this.#window !== window) return;
+      this.#showWhenReady = false;
+      this.#cancelFocusRequest();
     });
     window.on("closed", () => {
       if (this.#window !== window) return;
@@ -656,15 +677,7 @@ export class QuickNoteModule implements Module {
   #handleBlur(win: BrowserWindow): void {
     if (this.#stopping || this.#window !== win || win.isDestroyed()) return;
     if (this.#now() - this.#lastShownAt < BLUR_DISMISS_GRACE_MS) return;
-    this.#stopAskPolling();
-    this.#resetAutoClose();
-    if (win.isDestroyed()) return;
-    this.#cancelFocusRequest();
-    if (typeof win.hide === "function") {
-      win.hide();
-    } else {
-      win.close();
-    }
+    this.hide();
   }
 
   #liveWindow(): BrowserWindow | undefined {

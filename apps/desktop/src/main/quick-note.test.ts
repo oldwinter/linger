@@ -470,6 +470,8 @@ describe("Quick Panel display placement", () => {
     f.window.events.get("ready-to-show")?.();
     inside(f.window, first.workArea);
     f.window.hide();
+    // Keep the cursor (last display in the mock) away from the focused window.
+    fake.displays.reverse();
     fake.FakeWindow.getFocusedWindow.mockReturnValue({
       getBounds: vi.fn(() => second.workArea),
       isDestroyed: vi.fn(() => false),
@@ -482,6 +484,36 @@ describe("Quick Panel display placement", () => {
     expect(fake.screenToDipRect).not.toHaveBeenCalled();
     await f.host.stop("quit");
     expect(fake.dispose).toHaveBeenCalledOnce();
+  });
+
+  it("lets Point & Chat hide a pending first show before a panel exists", async () => {
+    fake.displays.push(first, second);
+    let respond!: (bounds: typeof first.workArea) => void;
+    const late = new Promise<typeof first.workArea>((resolve) => {
+      respond = resolve;
+    });
+    fake.foreground.mockReturnValueOnce(late);
+    const f = await fixture({ platform: "win32", focused: true });
+    expect(fake.windows).toHaveLength(0);
+    const [signal] = fake.foreground.mock.calls[0]!;
+    f.module.hide();
+    expect(signal.aborted).toBe(true);
+    respond(first.workArea);
+    await late;
+    expect(fake.windows).toHaveLength(0);
+    expect(fake.screenToDipRect).not.toHaveBeenCalled();
+    await f.host.stop("quit");
+  });
+
+  it("keeps a hidden panel hidden when ready-to-show arrives late", async () => {
+    const f = await fixture();
+    f.module.hide();
+    f.window.events.get("ready-to-show")?.();
+    expect(f.window.isVisible()).toBe(false);
+    expect(f.window.focus).not.toHaveBeenCalled();
+    f.module.show();
+    expect(f.window.isVisible()).toBe(true);
+    await f.host.stop("quit");
   });
 
   it("uses the cursor when no Electron window is focused and the external probe throws or has no result", async () => {

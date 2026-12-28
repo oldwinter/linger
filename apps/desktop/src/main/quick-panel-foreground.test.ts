@@ -128,6 +128,7 @@ describe("Quick Panel native foreground bounds", () => {
     expect(script).toContain("DWMWA_EXTENDED_FRAME_BOUNDS = 9");
     expect(script).toContain("DwmGetWindowAttribute(hwnd,");
     expect(script).toContain("!physicalRects || !GetWindowRect(hwnd, out r)");
+    expect(script).toContain("CultureInfo.InvariantCulture");
     expect(script.indexOf("[Foreground]::InitDpi()")).toBeLessThan(
       script.indexOf("[Console]::ReadLine()"),
     );
