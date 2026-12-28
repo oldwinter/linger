@@ -48,6 +48,7 @@ object WorldRadioPlaybackBus {
         val isPlaying: Boolean = false,
         val playWhenReady: Boolean = false,
         val explicitPaused: Boolean = false,
+        val playWhenReadySequence: Long = 0L,
         val icyTitle: String = "",
         val stationName: String = "",
         val stationLocation: String = "",
@@ -121,6 +122,7 @@ object WorldRadioPlaybackBus {
                 isPlaying = false,
                 playWhenReady = false,
                 explicitPaused = false,
+                playWhenReadySequence = 0L,
                 stationName = name,
                 stationLocation = location,
                 icyTitle = "",
@@ -141,6 +143,7 @@ object WorldRadioPlaybackBus {
                 isPlaying = false,
                 playWhenReady = false,
                 explicitPaused = false,
+                playWhenReadySequence = 0L,
                 icyTitle = "",
                 stationName = "",
                 stationLocation = "",
@@ -172,11 +175,19 @@ object WorldRadioPlaybackBus {
                 explicitPlayWhenReadyChange && !playWhenReady -> true
                 else -> prev.explicitPaused
             }
+            val playWhenReadyTransitioned = prev.playWhenReady != playWhenReady ||
+                (prev.explicitPaused && (isPlaying || playWhenReady))
+            val nextPlayWhenReadySeq = if (explicitPlayWhenReadyChange || playWhenReadyTransitioned) {
+                prev.playWhenReadySequence + 1L
+            } else {
+                prev.playWhenReadySequence
+            }
             prev.copy(
                 playbackState = playbackState,
                 isPlaying = isPlaying,
                 playWhenReady = playWhenReady,
                 explicitPaused = nextExplicitPaused,
+                playWhenReadySequence = nextPlayWhenReadySeq,
             )
         }
     }

@@ -68,8 +68,10 @@ internal class WorldRadioPlaybackCoordinator(
     private val onScheduleWatchdog: (station: WorldRadioStation, expectedGeneration: Long) -> Unit,
     private val onCancelWatchdog: () -> Unit,
     private val onSyncTimers: (WorldRadioUiState) -> Unit,
+    private val sampleOnlineConnectivity: () -> Boolean = { stateFlow.value.isOnline },
+    private val onNonHttpsBlocked: () -> Unit = {},
     private val onStopAmbientForStream: () -> Unit = {},
-    private val onAutoSkipStation: (WorldRadioStation) -> Unit,
+    private val onAutoSkipStation: ((WorldRadioStation, Int) -> Unit)? = null,
 ) {
     private data class PendingConnection(
         val id: Long,
@@ -86,6 +88,9 @@ internal class WorldRadioPlaybackCoordinator(
     private var pendingPlayStation: WorldRadioStation? = null
     private var pendingPlayGeneration: Long? = null
     private var pausedGeneration: Long = 0L
+    private var pausedAtPlayWhenReadySeq: Long = 0L
+    private var bridgePausedGeneration: Long = 0L
+    private var bridgePausedAtPlayWhenReadySeq: Long = 0L
     private var lastObservedErrorSeq: Long = 0L
     private var released: Boolean = false
 
@@ -93,16 +98,90 @@ internal class WorldRadioPlaybackCoordinator(
     var activeStreamGeneration: Long = 0L
         private set
 
-    fun beginHttpsStationPlay(station: WorldRadioStation, resetRetries: Boolean = true): WorldRadioUiState {
+    private fun clearPauseTracking() {
+        pausedGeneration = 0L
+        pausedAtPlayWhenReadySeq = 0L
+        bridgePausedGeneration = 0L
+        bridgePausedAtPlayWhenReadySeq = 0L
+    }
+
+    /**
+     * Pure play-time connectivity sample: queries current network online state and updates ONLY
+     * `isOnline` (plus clearing stale bus ICY title if offline) WITHOUT reconciling the outgoing
+     * station's bus snapshot, so outgoing errors or `STATE_IDLE` cannot corrupt the incoming play's
+     * `retryAttempt` or trigger duplicate auto-skips.
+     */
+    fun sampleConnectivityForPlay(): Boolean {
+        val online = sampleOnlineConnectivity()
+        stateFlow.update { st ->
+            if (st.isOnline == online) st else st.copy(isOnline = online)
+        }
+        if (!online) {
+            WorldRadioPlaybackBus.clearIcyTitle()
+        }
+        return online
+    }
+
+    /**
+     * Unified play entry point used by BOTH explicit user station selection AND auto-skip recovery:
+     * samples fresh connectivity without reprocessing the outgoing generation, gates the request,
+     * and replaces the active generation atomically with the explicit retry attempt count.
+     */
+    fun requestPlayStation(
+        station: WorldRadioStation,
+        resetRetries: Boolean = true,
+        retryAttemptOverride: Int? = null,
+    ): WorldRadioUiState {
         if (resetRetries) {
             failedSessionUuids.clear()
         }
-        pausedGeneration = 0L
+        val online = sampleConnectivityForPlay()
+        val current = stateFlow.value
+        WorldRadioPlaybackBus.setAirGapped(current.airGappedMode)
+        val decision = WorldRadioPlaybackMachine.evaluatePlayRequest(
+            station = station,
+            isOnline = online,
+            airGappedMode = current.airGappedMode,
+        )
+        return when (decision) {
+            is WorldRadioPlaybackMachine.PlaybackGateDecision.Deny -> {
+                stopPlaybackOnly()
+                onCancelWatchdog()
+                val committed = stateFlow.updateAndGet { st ->
+                    WorldRadioPlaybackMachine.applyPlayRequestDenied(st, station, decision)
+                }
+                if (decision.reason == WorldRadioPlaybackReason.NON_HTTPS_BLOCKED) {
+                    onNonHttpsBlocked()
+                }
+                onSyncTimers(committed)
+                committed
+            }
+
+            is WorldRadioPlaybackMachine.PlaybackGateDecision.AllowHttps -> {
+                val explicitAttempt = retryAttemptOverride ?: if (resetRetries) 0 else current.retryAttempt
+                beginHttpsStationPlay(
+                    station = station,
+                    resetRetries = resetRetries,
+                    explicitRetryAttempt = explicitAttempt,
+                )
+            }
+        }
+    }
+
+    fun beginHttpsStationPlay(
+        station: WorldRadioStation,
+        resetRetries: Boolean = true,
+        explicitRetryAttempt: Int? = null,
+    ): WorldRadioUiState {
+        if (resetRetries) {
+            failedSessionUuids.clear()
+        }
+        clearPauseTracking()
         onStopAmbientForStream()
         recordRecentUuid(station.stationUuid)
         val committed = stateFlow.updateAndGet { st ->
             val nextAutoRoamSec = st.prefs.autoRoamMinutes * 60
-            val attempt = if (resetRetries) 0 else st.retryAttempt
+            val attempt = explicitRetryAttempt ?: if (resetRetries) 0 else st.retryAttempt
             st.copy(
                 currentStation = station,
                 ambientPlaying = false,
@@ -135,10 +214,17 @@ internal class WorldRadioPlaybackCoordinator(
         pendingPlayGeneration = null
         val mc = cachedController
         if (mc != null && mc.isConnected && activeStreamGeneration > 0L) {
+            val currentBus = WorldRadioPlaybackBus.state.value
+            val currentSeq = if (currentBus.streamActive && currentBus.streamGeneration == activeStreamGeneration) {
+                currentBus.playWhenReadySequence
+            } else {
+                0L
+            }
             pausedGeneration = activeStreamGeneration
+            pausedAtPlayWhenReadySeq = currentSeq
             runCatching { mc.pause() }
         } else {
-            pausedGeneration = 0L
+            clearPauseTracking()
             activeStreamGeneration = WorldRadioPlaybackBus.clearActiveStreamMetadata()
         }
         val committed = stateFlow.updateAndGet {
@@ -180,7 +266,7 @@ internal class WorldRadioPlaybackCoordinator(
     fun stopPlaybackOnly() {
         pendingPlayStation = null
         pendingPlayGeneration = null
-        pausedGeneration = 0L
+        clearPauseTracking()
         activeStreamGeneration = WorldRadioPlaybackBus.clearActiveStreamMetadata()
         cachedController?.let { mc ->
             runCatching { mc.stopAndClear() }
@@ -211,7 +297,7 @@ internal class WorldRadioPlaybackCoordinator(
         }
         if (!committed.ambientPlaying) {
             activeStreamGeneration = 0L
-            pausedGeneration = 0L
+            clearPauseTracking()
             onCancelWatchdog()
         }
         onSyncTimers(committed)
@@ -221,7 +307,7 @@ internal class WorldRadioPlaybackCoordinator(
         onCancelWatchdog()
         pendingPlayStation = null
         pendingPlayGeneration = null
-        pausedGeneration = 0L
+        clearPauseTracking()
         activeStreamGeneration = WorldRadioPlaybackBus.clearActiveStreamMetadata()
         val committed = stateFlow.updateAndGet { st ->
             if (preserveAmbient && st.ambientPlaying) {
@@ -270,29 +356,57 @@ internal class WorldRadioPlaybackCoordinator(
             }
         }
 
-        // 2. Evaluate unseen error sequence for the active, non-paused stream BEFORE any provisional
-        //    reconnect IDLE transition can hide it. Consume lastObservedErrorSeq strictly ONCE.
+        // 2. Resolve generation-bound pause/resume sequence BEFORE evaluating errors or UI status.
+        //    A strictly newer confirmed resume (e.g. lock-screen / notification Play) clears both
+        //    the app pause latch and any prior bridge pause; stale pre-pause snapshots keep latches intact.
+        val matchingActiveBus = bus.streamActive && expectedGen > 0L && bus.streamGeneration == expectedGen
+        val confirmedPauseOnBus = matchingActiveBus && bus.explicitPaused && !bus.playWhenReady
+        val confirmedResumeOnBus = matchingActiveBus && bus.playWhenReady && !bus.explicitPaused
+
+        if (pausedGeneration > 0L && pausedGeneration == expectedGen && matchingActiveBus) {
+            if (confirmedResumeOnBus && bus.playWhenReadySequence > pausedAtPlayWhenReadySeq) {
+                pausedGeneration = 0L
+                pausedAtPlayWhenReadySeq = 0L
+            } else if (confirmedPauseOnBus && bus.playWhenReadySequence > pausedAtPlayWhenReadySeq) {
+                pausedAtPlayWhenReadySeq = bus.playWhenReadySequence
+            }
+        }
+        if (bridgePausedGeneration > 0L && bridgePausedGeneration == expectedGen && matchingActiveBus) {
+            if (confirmedResumeOnBus && bus.playWhenReadySequence > bridgePausedAtPlayWhenReadySeq) {
+                bridgePausedGeneration = 0L
+                bridgePausedAtPlayWhenReadySeq = 0L
+            }
+        }
+        if (confirmedPauseOnBus) {
+            bridgePausedGeneration = expectedGen
+            bridgePausedAtPlayWhenReadySeq = bridgePausedAtPlayWhenReadySeq.coerceAtLeast(bus.playWhenReadySequence)
+        }
+
+        val appPauseLatchActive = pausedGeneration > 0L && pausedGeneration == expectedGen
+        val bridgePauseActive = bridgePausedGeneration > 0L && bridgePausedGeneration == expectedGen
+        val curState = stateFlow.value
+        val resumeSupersededUiPause = confirmedResumeOnBus && !appPauseLatchActive && !bridgePauseActive
+        val streamEffectivelyPaused = appPauseLatchActive ||
+            bridgePauseActive ||
+            bus.explicitPaused ||
+            (curState.playbackStatus == WorldRadioPlaybackStatus.PAUSED && !resumeSupersededUiPause)
+
+        // 3. Evaluate unseen error sequence for the active, non-paused stream BEFORE provisional
+        //    reconnect IDLE or stale UI PAUSED can hide a conflated resume + error.
         val hasNewError = bus.lastErrorSeq > lastObservedErrorSeq
         if (hasNewError) {
             lastObservedErrorSeq = bus.lastErrorSeq
         }
 
-        val curState = stateFlow.value
-        val isGenerationPaused = pausedGeneration > 0L && pausedGeneration == expectedGen
         val allowsFailureRecovery = !curState.ambientPlaying &&
-            !isGenerationPaused &&
-            !bus.explicitPaused &&
-            curState.playbackStatus != WorldRadioPlaybackStatus.PAUSED &&
+            !streamEffectivelyPaused &&
             curState.playbackStatus != WorldRadioPlaybackStatus.ERROR &&
-            (curState.playbackStatus != WorldRadioPlaybackStatus.IDLE ||
-                (expectedGen > 0L && bus.streamActive && bus.streamGeneration == expectedGen))
+            (curState.playbackStatus != WorldRadioPlaybackStatus.IDLE || matchingActiveBus)
 
         val errorAppliesToActiveStream = hasNewError &&
-            bus.streamActive &&
+            matchingActiveBus &&
             !bus.isPlaying &&
             !(bus.resetGeneration > 0L && bus.resetGeneration >= expectedGen) &&
-            expectedGen > 0L &&
-            bus.streamGeneration == expectedGen &&
             bus.lastErrorGeneration == expectedGen &&
             allowsFailureRecovery
 
@@ -301,7 +415,7 @@ internal class WorldRadioPlaybackCoordinator(
             return
         }
 
-        // 3. Apply bus snapshot atomically, honoring pausedGeneration and explicit player pause.
+        // 4. Apply bus snapshot atomically, honoring cleared/active pausedGeneration and explicit pause.
         var previousStatus = WorldRadioPlaybackStatus.IDLE
         val committed = stateFlow.updateAndGet { cur ->
             previousStatus = cur.playbackStatus
@@ -322,7 +436,7 @@ internal class WorldRadioPlaybackCoordinator(
             WorldRadioPlaybackStatus.BUFFERING -> {
                 if (previousStatus != WorldRadioPlaybackStatus.BUFFERING &&
                     expectedGen > 0L &&
-                    !isGenerationPaused &&
+                    !appPauseLatchActive &&
                     !bus.explicitPaused
                 ) {
                     committed.currentStation?.let { station ->
@@ -337,11 +451,23 @@ internal class WorldRadioPlaybackCoordinator(
     }
 
     fun onBufferingWatchdogTimeout(station: WorldRadioStation, expectedGeneration: Long) {
-        if (released) return
+        if (released || expectedGeneration <= 0L) return
+        if (activeStreamGeneration != expectedGeneration) return
+
+        // Reconcile the latest matching bus snapshot on Main FIRST so any queued pause, PLAYING,
+        // bus.reset(), or unseen active-generation error takes precedence over a stale timeout.
+        val latestBus = WorldRadioPlaybackBus.state.value
+        val shouldReconcileBus =
+            (!latestBus.streamActive && latestBus.resetGeneration >= expectedGeneration) ||
+                (latestBus.streamActive && latestBus.streamGeneration == expectedGeneration)
+        if (shouldReconcileBus) {
+            processBusSnapshotOnMain(latestBus)
+        }
+
+        if (released || activeStreamGeneration != expectedGeneration) return
         if (pausedGeneration > 0L && pausedGeneration == expectedGeneration) return
         val st = stateFlow.value
-        if (activeStreamGeneration == expectedGeneration &&
-            st.playbackStatus == WorldRadioPlaybackStatus.BUFFERING &&
+        if (st.playbackStatus == WorldRadioPlaybackStatus.BUFFERING &&
             st.currentStation?.stationUuid == station.stationUuid
         ) {
             handleActiveStreamFailure(expectedGeneration = expectedGeneration)
@@ -381,13 +507,16 @@ internal class WorldRadioPlaybackCoordinator(
         when (decision) {
             is WorldRadioPlaybackMachine.FailureRecoveryDecision.AutoSkipNext -> {
                 failedSessionUuids.addAll(decision.failedUuids)
-                stateFlow.update {
-                    it.copy(
-                        retryAttempt = decision.attempt,
-                        playbackReason = WorldRadioPlaybackReason.STREAM_RETRYING,
+                val skipCallback = onAutoSkipStation
+                if (skipCallback != null) {
+                    skipCallback(decision.nextStation, decision.attempt)
+                } else {
+                    requestPlayStation(
+                        station = decision.nextStation,
+                        resetRetries = false,
+                        retryAttemptOverride = decision.attempt,
                     )
                 }
-                onAutoSkipStation(decision.nextStation)
             }
 
             is WorldRadioPlaybackMachine.FailureRecoveryDecision.StopWithError -> {
@@ -716,13 +845,16 @@ class WorldRadioController(
         onSyncTimers = { committed ->
             syncTimersLoop(committed)
         },
+        sampleOnlineConnectivity = {
+            sampleConnectivityOnline()
+        },
+        onNonHttpsBlocked = {
+            showToast(strings(R.string.world_radio_err_non_https), true)
+        },
         onStopAmbientForStream = {
             if (ambientEngine.isPlaying) {
                 ambientEngine.stop()
             }
-        },
-        onAutoSkipStation = { nextStation ->
-            playStation(nextStation, resetRetries = false)
         },
     )
 
@@ -768,34 +900,7 @@ class WorldRadioController(
     }
 
     fun playStation(station: WorldRadioStation, resetRetries: Boolean = true) {
-        if (resetRetries) {
-            failedSessionUuids.clear()
-        }
-        refreshNetworkStatus()
-        val current = _state.value
-        WorldRadioPlaybackBus.setAirGapped(current.airGappedMode)
-        val decision = WorldRadioPlaybackMachine.evaluatePlayRequest(
-            station = station,
-            isOnline = current.isOnline,
-            airGappedMode = current.airGappedMode,
-        )
-        when (decision) {
-            is WorldRadioPlaybackMachine.PlaybackGateDecision.Deny -> {
-                coordinator.stopPlaybackOnly()
-                bufferWatchdogJob?.cancel()
-                val committed = _state.updateAndGet { st ->
-                    WorldRadioPlaybackMachine.applyPlayRequestDenied(st, station, decision)
-                }
-                if (decision.reason == WorldRadioPlaybackReason.NON_HTTPS_BLOCKED) {
-                    showToast(strings(R.string.world_radio_err_non_https), true)
-                }
-                syncTimersLoop(committed)
-            }
-
-            is WorldRadioPlaybackMachine.PlaybackGateDecision.AllowHttps -> {
-                coordinator.beginHttpsStationPlay(station, resetRetries = resetRetries)
-            }
-        }
+        coordinator.requestPlayStation(station = station, resetRetries = resetRetries)
     }
 
     fun togglePlayPause() {
@@ -1466,16 +1571,16 @@ class WorldRadioController(
         runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
     }
 
+    private fun sampleConnectivityOnline(): Boolean {
+        val cm = connectivityManager ?: return true
+        return runCatching {
+            val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        }.getOrDefault(true)
+    }
+
     private fun refreshNetworkStatus() {
-        val cm = connectivityManager
-        val online = if (cm == null) {
-            true
-        } else {
-            runCatching {
-                val caps = cm.getNetworkCapabilities(cm.activeNetwork)
-                caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-            }.getOrDefault(true)
-        }
+        val online = sampleConnectivityOnline()
         coordinator.applyNetworkOnlineState(online)
         if (Looper.myLooper() == Looper.getMainLooper()) {
             coordinator.reconcileConnectivityOnMain()
