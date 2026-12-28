@@ -266,10 +266,10 @@ func ValidateStdioServer(spec StdioServerSpec) error {
 		return fmt.Errorf("%w: stdio MCP servers require explicit owner approval", ErrStdioPolicyViolation)
 	}
 	command := strings.TrimSpace(spec.Command)
-	if command == "" || len(command) > 128 {
+	if command == "" || len(spec.Command) > 128 {
 		return fmt.Errorf("%w: command is required", ErrStdioPolicyViolation)
 	}
-	if strings.ContainsAny(command, `/\`) || filepath.Base(command) != command {
+	if command != spec.Command || strings.ContainsAny(command, `/\`) || filepath.Base(command) != command {
 		return fmt.Errorf("%w: command must be a bare allowlisted executable name", ErrStdioPolicyViolation)
 	}
 	lowerCmd := strings.TrimSuffix(strings.ToLower(command), ".exe")
