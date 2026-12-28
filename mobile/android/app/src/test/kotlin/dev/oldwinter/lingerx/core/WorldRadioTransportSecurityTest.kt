@@ -4676,7 +4676,9 @@ class WorldRadioTransportSecurityTest {
         h4.connections.single().completeSuccess(ctrl4)
         val (aKey, aAlarm) = h4.scheduledWatchdogAlarms.single()
         h4.coordinator.onBufferingWatchdogTimeout(stationA, aKey, aAlarm)
-        assertEquals(stationB, h4.state.value.currentStation)
+        val secondStation = h4.state.value.currentStation!!
+        assertTrue("First skip must advance to another candidate in pool", secondStation.stationUuid in setOf("st-b", "st-c"))
+        val thirdStation = if (secondStation.stationUuid == "st-b") stationC else stationB
         assertEquals(1, h4.state.value.retryAttempt)
         val gen4b = h4.coordinator.activeStreamGeneration
         val (bKey1, bAlarm1) = h4.scheduledWatchdogAlarms.last()
@@ -4692,7 +4694,7 @@ class WorldRadioTransportSecurityTest {
         // Background offline, then timeout reconciles OFFLINE_BLOCKED and clears watchdog.
         h4.networkOnline = false
         h4.coordinator.applyNetworkOnlineState(false)
-        h4.coordinator.onBufferingWatchdogTimeout(stationB, bKey1, bAlarm1)
+        h4.coordinator.onBufferingWatchdogTimeout(secondStation, bKey1, bAlarm1)
         assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, h4.state.value.playbackStatus)
         assertFalse(h4.watchdogActive)
         assertEquals(0L, h4.activeWatchdogAlarmId)
@@ -4706,12 +4708,15 @@ class WorldRadioTransportSecurityTest {
         assertTrue(h4.watchdogActive)
         val (bKey2, bAlarm2) = h4.scheduledWatchdogAlarms.last()
         assertTrue(bAlarm2 > bAlarm1)
-        h4.coordinator.onBufferingWatchdogTimeout(stationB, bKey1, bAlarm1)
-        assertEquals(stationB, h4.state.value.currentStation)
-        h4.coordinator.onBufferingWatchdogTimeout(stationB, bKey2, bAlarm2)
-        assertEquals(stationC, h4.state.value.currentStation)
+        h4.coordinator.onBufferingWatchdogTimeout(secondStation, bKey1, bAlarm1)
+        assertEquals(secondStation, h4.state.value.currentStation)
+        h4.coordinator.onBufferingWatchdogTimeout(secondStation, bKey2, bAlarm2)
+        assertEquals(thirdStation, h4.state.value.currentStation)
         assertEquals(2, h4.state.value.retryAttempt)
-        assertEquals(listOf("st-a", "st-b", "st-c"), ctrl4.playedCalls.map { it.first.stationUuid })
+        assertEquals(
+            listOf("st-a", secondStation.stationUuid, thirdStation.stationUuid),
+            ctrl4.playedCalls.map { it.first.stationUuid },
+        )
 
         // (4b) Controls: explicit app pause, explicit bridge pause, and retired unplayed future
         //      all clear dispatchedStartupGeneration so reconnect NEVER arms a watchdog!
@@ -4783,6 +4788,261 @@ class WorldRadioTransportSecurityTest {
         assertEquals(WorldRadioPlaybackStatus.IDLE, hUnplayed.state.value.playbackStatus)
         assertFalse("Retired unplayed request must NEVER arm startup watchdog on reconnect", hUnplayed.watchdogActive)
         assertTrue(ctrlUnplayed.playedCalls.isEmpty())
+    }
+
+    @Test
+    fun `queuedErrorAfterOfflineBlipPreservesRetryAttemptAndStopsAtCap`() {
+        // [R12 P2-1] Unseen error on reconnect must read saved dispatchedStartupRetryAttempt BEFORE clearing it:
+        // (1) B at retry=1 -> offline -> queued error + STATE_IDLE -> reconnect -> C starts strictly at retry=2.
+        // (2) 8 candidates at retry=5 -> offline -> queued error + STATE_IDLE -> reconnect -> ERROR/ALL_RETRIES_FAILED
+        //     after strictly 6 plays (never play #7).
+        val stations8 = (1..8).map { i ->
+            testStation("st-$i", "Station $i", "https://origin.radio.test/$i.mp3")
+        }
+
+        // (1) B at retry=1 -> offline -> queued error + STATE_IDLE -> reconnect -> C at retry=2!
+        val h1 = CoordinatorTestHarness(stations8.take(3))
+        h1.coordinator.requestPlayStation(stations8[0])
+        val ctrl1 = FakeMediaControllerHandle()
+        h1.connections.single().completeSuccess(ctrl1)
+        val (k1, a1) = h1.scheduledWatchdogAlarms.last()
+        h1.coordinator.onBufferingWatchdogTimeout(stations8[0], k1, a1)
+        val secondStation = h1.state.value.currentStation!!
+        assertTrue(secondStation.stationUuid in setOf("st-2", "st-3"))
+        val thirdStation = if (secondStation.stationUuid == "st-2") stations8[2] else stations8[1]
+        assertEquals(1, h1.state.value.retryAttempt)
+        val genB = h1.coordinator.activeStreamGeneration
+
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_BUFFERING,
+            isPlaying = false,
+            playWhenReady = false,
+            expectedGeneration = genB,
+        )
+        h1.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+
+        // Go offline (UI retryAttempt resets to 0), queue matching error + STATE_IDLE before collecting bus.
+        h1.networkOnline = false
+        h1.coordinator.onNetworkOnlineChanged(false)
+        assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, h1.state.value.playbackStatus)
+        assertEquals(0, h1.state.value.retryAttempt)
+
+        WorldRadioPlaybackBus.reportError("ERROR_CODE_IO_NETWORK_CONNECTION_FAILED", expectedGeneration = genB)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_IDLE,
+            isPlaying = false,
+            playWhenReady = false,
+            expectedGeneration = genB,
+        )
+
+        // Reconnect and collect: third station MUST start strictly at retry=2!
+        h1.networkOnline = true
+        h1.coordinator.onNetworkOnlineChanged(true)
+        h1.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(thirdStation, h1.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, h1.state.value.playbackStatus)
+        assertEquals(WorldRadioPlaybackReason.STREAM_RETRYING, h1.state.value.playbackReason)
+        assertEquals(2, h1.state.value.retryAttempt)
+        assertEquals(
+            listOf("st-1", secondStation.stationUuid, thirdStation.stationUuid),
+            ctrl1.playedCalls.map { it.first.stationUuid },
+        )
+
+        // (2) 8 candidates at retry=5 (6 plays dispatched) -> offline -> queued error + STATE_IDLE ->
+        //     reconnect -> MUST terminate strictly in ERROR / ALL_RETRIES_FAILED with exactly 6 plays!
+        WorldRadioPlaybackBus.resetForTests()
+        val h2 = CoordinatorTestHarness(stations8)
+        h2.coordinator.requestPlayStation(stations8[0])
+        val ctrl2 = FakeMediaControllerHandle()
+        h2.connections.single().completeSuccess(ctrl2)
+        for (expectedRetry in 1..5) {
+            val curStation = h2.state.value.currentStation!!
+            val (k, a) = h2.scheduledWatchdogAlarms.last()
+            h2.coordinator.onBufferingWatchdogTimeout(curStation, k, a)
+            assertEquals(expectedRetry, h2.state.value.retryAttempt)
+        }
+        assertEquals(6, ctrl2.playedCalls.size)
+        val genCap = h2.coordinator.activeStreamGeneration
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_BUFFERING,
+            isPlaying = false,
+            playWhenReady = false,
+            expectedGeneration = genCap,
+        )
+        h2.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+
+        h2.networkOnline = false
+        h2.coordinator.onNetworkOnlineChanged(false)
+        assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, h2.state.value.playbackStatus)
+        assertEquals(0, h2.state.value.retryAttempt)
+
+        WorldRadioPlaybackBus.reportError("ERROR_CODE_IO_NETWORK_CONNECTION_FAILED", expectedGeneration = genCap)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_IDLE,
+            isPlaying = false,
+            playWhenReady = false,
+            expectedGeneration = genCap,
+        )
+
+        h2.networkOnline = true
+        h2.coordinator.onNetworkOnlineChanged(true)
+        h2.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.ERROR, h2.state.value.playbackStatus)
+        assertEquals(WorldRadioPlaybackReason.ALL_RETRIES_FAILED, h2.state.value.playbackReason)
+        assertEquals("Must NEVER dispatch play #7 past MAX_AUTO_RETRIES cap", 6, ctrl2.playedCalls.size)
+        assertFalse(h2.watchdogActive)
+    }
+
+    @Test
+    fun `collectorBetweenBackgroundOnlineAndMainPreservesRetryCap`() {
+        // [R12 P2-1] collectorFirstAtCap: 8 candidates at retry=5 -> offline -> queued error + STATE_IDLE ->
+        // background online published -> collector runs BEFORE Main reconciliation -> ERROR/ALL_RETRIES_FAILED
+        // with strictly 6 plays!
+        val stations8 = (1..8).map { i ->
+            testStation("st-$i", "Station $i", "https://origin.radio.test/$i.mp3")
+        }
+        val h = CoordinatorTestHarness(stations8)
+        h.coordinator.requestPlayStation(stations8[0])
+        val ctrl = FakeMediaControllerHandle()
+        h.connections.single().completeSuccess(ctrl)
+        for (expectedRetry in 1..5) {
+            val curStation = h.state.value.currentStation!!
+            val (k, a) = h.scheduledWatchdogAlarms.last()
+            h.coordinator.onBufferingWatchdogTimeout(curStation, k, a)
+            assertEquals(expectedRetry, h.state.value.retryAttempt)
+        }
+        assertEquals(6, ctrl.playedCalls.size)
+        val genCap = h.coordinator.activeStreamGeneration
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_BUFFERING,
+            isPlaying = false,
+            playWhenReady = false,
+            expectedGeneration = genCap,
+        )
+        h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+
+        h.networkOnline = false
+        h.coordinator.onNetworkOnlineChanged(false)
+        assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, h.state.value.playbackStatus)
+        assertEquals(0, h.state.value.retryAttempt)
+
+        WorldRadioPlaybackBus.reportError("ERROR_CODE_IO_NETWORK_CONNECTION_FAILED", expectedGeneration = genCap)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_IDLE,
+            isPlaying = false,
+            playWhenReady = false,
+            expectedGeneration = genCap,
+        )
+
+        // Background online publishes isOnline=true (provisional IDLE, retryAttempt=0); collector runs BEFORE Main!
+        h.networkOnline = true
+        h.coordinator.applyNetworkOnlineState(true)
+        h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        h.coordinator.reconcileConnectivityOnMain()
+
+        assertEquals(WorldRadioPlaybackStatus.ERROR, h.state.value.playbackStatus)
+        assertEquals(WorldRadioPlaybackReason.ALL_RETRIES_FAILED, h.state.value.playbackReason)
+        assertEquals("Collector-first reconnect at cap must terminate after strictly 6 plays", 6, ctrl.playedCalls.size)
+        assertFalse(h.watchdogActive)
+    }
+
+    @Test
+    fun `pendingAutoSkipWithOfflineOnlineBlipBeforeMainPreservesRetryCap`() {
+        // [R12 P2-2] pendingWithBlipAtCap: 8 candidates -> 4 timeouts -> controller disconnects ->
+        // 5th timeout creates pending play request for station #6 at retry=5 -> background offline + online
+        // before Main -> run both queued Main reconciliations -> complete controller future online ->
+        // play #6 starts strictly at retry=5 (UI BUFFERING, retryAttempt=5) and times out into ERROR (6 plays total)!
+        val stations8 = (1..8).map { i ->
+            testStation("st-$i", "Station $i", "https://origin.radio.test/$i.mp3")
+        }
+
+        val h = CoordinatorTestHarness(stations8)
+        h.coordinator.requestPlayStation(stations8[0])
+        val ctrl1 = FakeMediaControllerHandle()
+        val firstConn = h.connections.single()
+        firstConn.completeSuccess(ctrl1)
+
+        // 4 timeouts -> 5 plays dispatched so far (stations 1..5, retry=4).
+        for (expectedRetry in 1..4) {
+            val curStation = h.state.value.currentStation!!
+            val (k, a) = h.scheduledWatchdogAlarms.last()
+            h.coordinator.onBufferingWatchdogTimeout(curStation, k, a)
+            assertEquals(expectedRetry, h.state.value.retryAttempt)
+        }
+        assertEquals(5, ctrl1.playedCalls.size)
+
+        // Disconnect controller before 5th timeout so station #6 (retry=5) becomes a PendingPlayRequest.
+        firstConn.onDisconnected(firstConn.connectionId)
+        assertFalse(h.coordinator.hasCachedControllerForTest())
+
+        val fifthStation = h.state.value.currentStation!!
+        val (k5, a5) = h.scheduledWatchdogAlarms.last()
+        h.coordinator.onBufferingWatchdogTimeout(fifthStation, k5, a5)
+        assertEquals(5, h.state.value.retryAttempt)
+        assertTrue(h.coordinator.hasPendingPlayIntentForTest())
+        assertEquals(2, h.connections.size)
+        assertEquals(5, ctrl1.playedCalls.size)
+        val sixthStation = h.state.value.currentStation!!
+
+        // Background offline + online blip BEFORE Main runs both queued reconciliations!
+        h.networkOnline = false
+        h.coordinator.applyNetworkOnlineState(false)
+        assertEquals(0, h.state.value.retryAttempt)
+        h.networkOnline = true
+        h.coordinator.applyNetworkOnlineState(true)
+
+        // Both queued Main reconciliations see latest isOnline=true; pending request stays live at retry=5!
+        h.coordinator.reconcileConnectivityOnMain()
+        h.coordinator.reconcileConnectivityOnMain()
+        assertTrue(h.coordinator.hasPendingPlayIntentForTest())
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, h.state.value.playbackStatus)
+        assertEquals(5, h.state.value.retryAttempt)
+        assertEquals(WorldRadioPlaybackReason.STREAM_RETRYING, h.state.value.playbackReason)
+
+        // Complete second controller future online: play #6 MUST start strictly at retry=5!
+        val ctrl2 = FakeMediaControllerHandle()
+        h.connections[1].completeSuccess(ctrl2)
+        assertEquals(1, ctrl2.playedCalls.size)
+        assertEquals(sixthStation.stationUuid, ctrl2.playedCalls.single().first.stationUuid)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, h.state.value.playbackStatus)
+        assertEquals(5, h.state.value.retryAttempt)
+        assertEquals(WorldRadioPlaybackReason.STREAM_RETRYING, h.state.value.playbackReason)
+        assertTrue(h.watchdogActive)
+
+        // Timeout on play #6 MUST terminate strictly in ERROR / ALL_RETRIES_FAILED with 6 plays total!
+        val (k6, a6) = h.scheduledWatchdogAlarms.last()
+        h.coordinator.onBufferingWatchdogTimeout(sixthStation, k6, a6)
+        assertEquals(WorldRadioPlaybackStatus.ERROR, h.state.value.playbackStatus)
+        assertEquals(WorldRadioPlaybackReason.ALL_RETRIES_FAILED, h.state.value.playbackReason)
+        assertEquals("Total plays across controllers must stay strictly 6", 6, ctrl1.playedCalls.size + ctrl2.playedCalls.size)
+        assertFalse(h.watchdogActive)
+
+        // (2) Pre-dispatch future failure after background offline + online blip at retry=5 also respects cap!
+        WorldRadioPlaybackBus.resetForTests()
+        val hFail = CoordinatorTestHarness(stations8)
+        hFail.coordinator.requestPlayStation(stations8[0])
+        val ctrlFail1 = FakeMediaControllerHandle()
+        val connFail1 = hFail.connections.single()
+        connFail1.completeSuccess(ctrlFail1)
+        for (expectedRetry in 1..4) {
+            val curStation = hFail.state.value.currentStation!!
+            val (k, a) = hFail.scheduledWatchdogAlarms.last()
+            hFail.coordinator.onBufferingWatchdogTimeout(curStation, k, a)
+        }
+        connFail1.onDisconnected(connFail1.connectionId)
+        val (kf5, af5) = hFail.scheduledWatchdogAlarms.last()
+        hFail.coordinator.onBufferingWatchdogTimeout(hFail.state.value.currentStation!!, kf5, af5)
+        assertEquals(5, hFail.state.value.retryAttempt)
+
+        hFail.networkOnline = false
+        hFail.coordinator.applyNetworkOnlineState(false)
+        hFail.networkOnline = true
+        hFail.coordinator.applyNetworkOnlineState(true)
+        hFail.connections[1].completeFailure(IllegalStateException("controller bind failed"))
+        assertEquals(WorldRadioPlaybackStatus.ERROR, hFail.state.value.playbackStatus)
+        assertEquals(WorldRadioPlaybackReason.ALL_RETRIES_FAILED, hFail.state.value.playbackReason)
+        assertEquals(5, ctrlFail1.playedCalls.size)
+        assertFalse(hFail.watchdogActive)
     }
 
     private fun testStation(uuid: String, name: String, url: String): WorldRadioStation =

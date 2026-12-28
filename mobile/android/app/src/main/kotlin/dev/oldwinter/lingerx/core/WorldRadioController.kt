@@ -91,14 +91,19 @@ internal class WorldRadioPlaybackCoordinator(
         val initiatedAtGeneration: Long,
     )
 
+    private data class PendingPlayRequest(
+        val station: WorldRadioStation,
+        val generation: Long,
+        val retryAttempt: Int,
+    )
+
     private var nextConnectionId: Long = 1L
     private var pendingConnection: PendingConnection? = null
     private var cachedController: WorldRadioMediaControllerHandle? = null
     private var cachedControllerId: Long = 0L
     private var cachedControllerGeneration: Long = 0L
 
-    private var pendingPlayStation: WorldRadioStation? = null
-    private var pendingPlayGeneration: Long? = null
+    private var pendingPlayRequest: PendingPlayRequest? = null
     private var pausedGeneration: Long = 0L
     private var pausedAtPlayWhenReadySeq: Long = 0L
     private var pausedAtPauseAckSeq: Long = 0L
@@ -274,15 +279,18 @@ internal class WorldRadioPlaybackCoordinator(
             station = station,
             key = WorldRadioWatchdogKey(generation = streamGen, pauseAckSeq = 0L, supersededErrorSeq = 0L),
         )
-        dispatchToMediaController(station, streamGeneration = streamGen)
+        dispatchToMediaController(
+            station = station,
+            streamGeneration = streamGen,
+            retryAttempt = committed.retryAttempt,
+        )
         onSyncTimers(committed)
         return committed
     }
 
     fun pauseActivePlayback(): WorldRadioUiState {
         cancelWatchdogInternal()
-        pendingPlayStation = null
-        pendingPlayGeneration = null
+        pendingPlayRequest = null
         dispatchedStartupGeneration = 0L
         dispatchedStartupRetryAttempt = 0
         val mc = cachedController
@@ -339,8 +347,7 @@ internal class WorldRadioPlaybackCoordinator(
 
     fun stopPlaybackOnly() {
         cancelWatchdogInternal()
-        pendingPlayStation = null
-        pendingPlayGeneration = null
+        pendingPlayRequest = null
         clearPauseTracking()
         activeStreamGeneration = WorldRadioPlaybackBus.clearActiveStreamMetadata()
         cachedController?.let { mc ->
@@ -359,10 +366,9 @@ internal class WorldRadioPlaybackCoordinator(
         dispatchedStartupGeneration = 0L
         dispatchedStartupRetryAttempt = 0
         invalidateControllerForReset(bus.resetGeneration)
-        val pendingGen = pendingPlayGeneration
-        if (pendingGen != null && pendingGen <= bus.resetGeneration) {
-            pendingPlayStation = null
-            pendingPlayGeneration = null
+        val pending = pendingPlayRequest
+        if (pending != null && pending.generation <= bus.resetGeneration) {
+            pendingPlayRequest = null
         }
         val committed = stateFlow.updateAndGet { cur ->
             WorldRadioPlaybackMachine.applyBusSnapshot(
@@ -382,8 +388,7 @@ internal class WorldRadioPlaybackCoordinator(
 
     private fun retireUnplayedRequestAsOffline(preserveAmbient: Boolean) {
         cancelWatchdogInternal()
-        pendingPlayStation = null
-        pendingPlayGeneration = null
+        pendingPlayRequest = null
         clearPauseTracking()
         activeStreamGeneration = WorldRadioPlaybackBus.clearActiveStreamMetadata()
         val committed = stateFlow.updateAndGet { st ->
@@ -426,10 +431,9 @@ internal class WorldRadioPlaybackCoordinator(
         }
         if (hasReset) {
             invalidateControllerForReset(bus.resetGeneration)
-            val pendingGen = pendingPlayGeneration
-            if (pendingGen != null && pendingGen <= bus.resetGeneration) {
-                pendingPlayStation = null
-                pendingPlayGeneration = null
+            val pending = pendingPlayRequest
+            if (pending != null && pending.generation <= bus.resetGeneration) {
+                pendingPlayRequest = null
             }
         }
 
@@ -476,6 +480,14 @@ internal class WorldRadioPlaybackCoordinator(
             (curState.playbackStatus == WorldRadioPlaybackStatus.PAUSED &&
                 !pausedByAudioSuppression &&
                 !resumeSupersededUiPause)
+
+        // Capture any active startup retry attempt BEFORE clearing dispatchedStartupGeneration
+        // on transient flags so conflated unpaused error recovery never drops the retry cap.
+        val savedStartupRetryAttemptForError = if (dispatchedStartupGeneration == expectedGen) {
+            dispatchedStartupRetryAttempt
+        } else {
+            0
+        }
 
         // Clear dispatched startup tracking on any pause, Air-Gap, generation mismatch, or once
         // the active stream reaches READY/PLAYING/ENDED; keep it intact across OFFLINE_BLOCKED
@@ -530,7 +542,10 @@ internal class WorldRadioPlaybackCoordinator(
 
                 else -> {
                     lastObservedErrorSeq = bus.lastErrorSeq
-                    handleActiveStreamFailure(expectedGeneration = expectedGen)
+                    handleActiveStreamFailure(
+                        expectedGeneration = expectedGen,
+                        retryAttemptHint = savedStartupRetryAttemptForError,
+                    )
                     return
                 }
             }
@@ -539,7 +554,7 @@ internal class WorldRadioPlaybackCoordinator(
         // 4. Apply bus snapshot atomically, passing unified effectivelyPaused so confirmed
         //    bridge/notification pauses also reduce STATE_IDLE/PLAYING to PAUSED cleanly.
         //    Cancel & clear the watchdog on EVERY non-BUFFERING state (including OFFLINE_BLOCKED).
-        val committed = stateFlow.updateAndGet { cur ->
+        val reduced = stateFlow.updateAndGet { cur ->
             WorldRadioPlaybackMachine.applyBusSnapshot(
                 state = cur,
                 bus = bus,
@@ -549,6 +564,27 @@ internal class WorldRadioPlaybackCoordinator(
                 dispatchedStartupGeneration = dispatchedStartupGeneration,
                 dispatchedStartupRetryAttempt = dispatchedStartupRetryAttempt,
             )
+        }
+        val livePending = pendingPlayRequest?.takeIf { it.generation == expectedGen }
+        val committed = if (livePending != null &&
+            livePending.retryAttempt > reduced.retryAttempt &&
+            reduced.playbackStatus == WorldRadioPlaybackStatus.BUFFERING &&
+            !effectivelyPaused
+        ) {
+            stateFlow.updateAndGet { cur ->
+                if (cur.playbackStatus != WorldRadioPlaybackStatus.BUFFERING ||
+                    cur.retryAttempt >= livePending.retryAttempt
+                ) {
+                    cur
+                } else {
+                    cur.copy(
+                        retryAttempt = livePending.retryAttempt,
+                        playbackReason = WorldRadioPlaybackReason.STREAM_RETRYING,
+                    )
+                }
+            }
+        } else {
+            reduced
         }
         pausedByAudioSuppression = committed.playbackStatus == WorldRadioPlaybackStatus.PAUSED &&
             !effectivelyPaused &&
@@ -621,9 +657,21 @@ internal class WorldRadioPlaybackCoordinator(
         handleActiveStreamFailure(expectedGeneration = expectedKey.generation)
     }
 
-    fun handleActiveStreamFailure(expectedGeneration: Long) {
+    fun handleActiveStreamFailure(
+        expectedGeneration: Long,
+        retryAttemptHint: Int = 0,
+    ) {
         if (released || expectedGeneration <= 0L || expectedGeneration != activeStreamGeneration) return
         if (isEffectivelyPausedFor(expectedGeneration, WorldRadioPlaybackBus.state.value)) return
+        val savedDispatchedAttempt = if (dispatchedStartupGeneration == expectedGeneration) {
+            dispatchedStartupRetryAttempt
+        } else {
+            0
+        }
+        val savedPendingAttempt = pendingPlayRequest
+            ?.takeIf { it.generation == expectedGeneration }
+            ?.retryAttempt
+            ?: 0
         cancelWatchdogInternal()
         dispatchedStartupGeneration = 0L
         dispatchedStartupRetryAttempt = 0
@@ -645,11 +693,17 @@ internal class WorldRadioPlaybackCoordinator(
             return
         }
 
+        val effectiveAttempt = maxOf(
+            st.retryAttempt,
+            savedDispatchedAttempt,
+            savedPendingAttempt,
+            retryAttemptHint,
+        )
         val pool = st.filteredStations.ifEmpty { st.allStations }
         val decision = WorldRadioPlaybackMachine.evaluateStreamFailure(
             failedStation = failed,
             candidates = pool,
-            currentAttempt = st.retryAttempt,
+            currentAttempt = effectiveAttempt,
             failedUuids = failedSessionUuids,
             recentUuids = recentStationUuids.toSet(),
         )
@@ -749,7 +803,7 @@ internal class WorldRadioPlaybackCoordinator(
                 applyMatchingReset(originalGeneration = expectedGen, bus = latestBus)
                 return
             }
-            if (pendingPlayStation != null && pendingPlayGeneration != null) {
+            if (pendingPlayRequest != null) {
                 retireUnplayedRequestAsOffline(preserveAmbient = currentState.ambientPlaying)
                 return
             }
@@ -812,7 +866,7 @@ internal class WorldRadioPlaybackCoordinator(
 
     internal fun hasCachedControllerForTest(): Boolean = cachedController != null
     internal fun hasPendingConnectionForTest(): Boolean = pendingConnection != null
-    internal fun hasPendingPlayIntentForTest(): Boolean = pendingPlayStation != null && pendingPlayGeneration != null
+    internal fun hasPendingPlayIntentForTest(): Boolean = pendingPlayRequest != null
 
     private fun invalidateControllerForReset(resetGeneration: Long) {
         if (resetGeneration <= 0L) return
@@ -830,7 +884,11 @@ internal class WorldRadioPlaybackCoordinator(
         }
     }
 
-    private fun dispatchToMediaController(station: WorldRadioStation, streamGeneration: Long) {
+    private fun dispatchToMediaController(
+        station: WorldRadioStation,
+        streamGeneration: Long,
+        retryAttempt: Int,
+    ) {
         if (released) return
         val latestResetGen = WorldRadioPlaybackBus.state.value.resetGeneration
 
@@ -838,10 +896,9 @@ internal class WorldRadioPlaybackCoordinator(
         if (existing != null) {
             if (existing.isConnected && !(latestResetGen > 0L && cachedControllerGeneration <= latestResetGen)) {
                 cachedControllerGeneration = cachedControllerGeneration.coerceAtLeast(streamGeneration)
-                pendingPlayStation = null
-                pendingPlayGeneration = null
+                pendingPlayRequest = null
                 dispatchedStartupGeneration = streamGeneration
-                dispatchedStartupRetryAttempt = stateFlow.value.retryAttempt
+                dispatchedStartupRetryAttempt = retryAttempt
                 existing.playStation(station, streamGeneration)
                 return
             }
@@ -851,8 +908,11 @@ internal class WorldRadioPlaybackCoordinator(
             runCatching { existing.release() }
         }
 
-        pendingPlayStation = station
-        pendingPlayGeneration = streamGeneration
+        pendingPlayRequest = PendingPlayRequest(
+            station = station,
+            generation = streamGeneration,
+            retryAttempt = retryAttempt,
+        )
 
         val inFlight = pendingConnection
         if (inFlight != null) {
@@ -891,16 +951,13 @@ internal class WorldRadioPlaybackCoordinator(
         }
         pendingConnection = null
 
-        val targetStation = pendingPlayStation
-        val targetGen = pendingPlayGeneration
-        pendingPlayStation = null
-        pendingPlayGeneration = null
+        val pending = pendingPlayRequest
+        pendingPlayRequest = null
 
         val latestResetGen = WorldRadioPlaybackBus.state.value.resetGeneration
         val predatesReset = latestResetGen > 0L && conn.initiatedAtGeneration <= latestResetGen
-        val stillActiveIntent = targetStation != null &&
-            targetGen != null &&
-            targetGen == activeStreamGeneration &&
+        val stillActiveIntent = pending != null &&
+            pending.generation == activeStreamGeneration &&
             !predatesReset
 
         if (handle == null || !handle.isConnected || predatesReset) {
@@ -912,7 +969,10 @@ internal class WorldRadioPlaybackCoordinator(
                 !currentState.ambientPlaying &&
                 !currentState.airGappedMode
             ) {
-                handleActiveStreamFailure(expectedGeneration = targetGen)
+                handleActiveStreamFailure(
+                    expectedGeneration = pending.generation,
+                    retryAttemptHint = pending.retryAttempt,
+                )
             }
             return
         }
@@ -933,13 +993,54 @@ internal class WorldRadioPlaybackCoordinator(
             if (!currentState.isOnline) {
                 retireUnplayedRequestAsOffline(preserveAmbient = false)
             } else {
-                dispatchedStartupGeneration = targetGen
-                dispatchedStartupRetryAttempt = currentState.retryAttempt
-                armWatchdogIfChanged(
-                    station = targetStation,
-                    key = WorldRadioWatchdogKey(generation = targetGen, pauseAckSeq = 0L, supersededErrorSeq = 0L),
-                )
-                handle.playStation(targetStation, targetGen)
+                val restored = stateFlow.updateAndGet { cur ->
+                    if (!cur.isOnline || cur.airGappedMode || cur.ambientPlaying) {
+                        cur
+                    } else {
+                        val restoredAttempt = maxOf(cur.retryAttempt, pending.retryAttempt)
+                        val nextStatus = if (cur.playbackStatus == WorldRadioPlaybackStatus.IDLE ||
+                            cur.playbackStatus == WorldRadioPlaybackStatus.OFFLINE_BLOCKED
+                        ) {
+                            WorldRadioPlaybackStatus.BUFFERING
+                        } else {
+                            cur.playbackStatus
+                        }
+                        val nextReason = if (nextStatus == WorldRadioPlaybackStatus.BUFFERING) {
+                            if (restoredAttempt > 0) {
+                                WorldRadioPlaybackReason.STREAM_RETRYING
+                            } else {
+                                WorldRadioPlaybackReason.NONE
+                            }
+                        } else {
+                            cur.playbackReason
+                        }
+                        val nextNetMode = if (nextStatus == WorldRadioPlaybackStatus.BUFFERING) {
+                            WorldRadioNetworkMode.STREAMING_HTTPS
+                        } else {
+                            cur.networkMode
+                        }
+                        cur.copy(
+                            currentStation = pending.station,
+                            playbackStatus = nextStatus,
+                            playbackReason = nextReason,
+                            retryAttempt = restoredAttempt,
+                            networkMode = nextNetMode,
+                        )
+                    }
+                }
+                if (!restored.isOnline || restored.airGappedMode || restored.ambientPlaying) {
+                    retireUnplayedRequestAsOffline(preserveAmbient = restored.ambientPlaying)
+                } else {
+                    dispatchedStartupGeneration = pending.generation
+                    dispatchedStartupRetryAttempt = pending.retryAttempt
+                    armWatchdogIfChanged(
+                        station = pending.station,
+                        key = WorldRadioWatchdogKey(generation = pending.generation, pauseAckSeq = 0L, supersededErrorSeq = 0L),
+                        forceRearm = currentState.playbackStatus != WorldRadioPlaybackStatus.BUFFERING,
+                    )
+                    handle.playStation(pending.station, pending.generation)
+                    onSyncTimers(restored)
+                }
             }
         }
     }
