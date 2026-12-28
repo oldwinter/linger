@@ -27,6 +27,7 @@ type windowsSealedState struct {
 	pendingRestore       bool
 	deferredByAncestor   bool
 	awaitingPeerAncestor bool
+	reconcilingReadOnly  bool
 	origSDDL             string
 	wasProtected         bool
 	readOnlySDDL         string
@@ -77,7 +78,7 @@ func (s *windowsSealedState) blocksDescendants() bool {
 	if !s.isDir {
 		return false
 	}
-	if s.effectiveReadOnlyRefs() > 0 || s.awaitingPeerAncestor {
+	if s.effectiveReadOnlyRefs() > 0 || s.awaitingPeerAncestor || s.reconcilingReadOnly {
 		return true
 	}
 	return (s.pendingRestore || s.deferredByAncestor) && s.effectiveAppliedMode() == windowsSealModeReadOnly

@@ -321,7 +321,7 @@ func downgradeJournalEntryOnWindowsLocked(entry windowsACLJournalEntry) (windows
 	windowsSealMu.Lock()
 	if state, ok := windowsSealState[key]; ok {
 		switch {
-		case state.effectiveReadOnlyRefs() > 0:
+		case state.effectiveReadOnlyRefs() > 0 || state.reconcilingReadOnly:
 			windowsSealMu.Unlock()
 			return windowsACLRecoverySkippedActive, nil
 		case state.parentPinRefs > 0:
@@ -563,6 +563,22 @@ func acquireWindowsACLJournalAndApply(
 		},
 	)
 	if err != nil {
+		if errors.Is(err, errWindowsJournalRollbackFailed) {
+			enqueuePendingJournalOp(windowsPendingJournalOp{
+				kind:          windowsPendingJournalOpRollbackAcquire,
+				key:           makeWindowsSealKey(cleanPath, fileID, hasFileID),
+				journalDir:    dir,
+				entryID:       entryID,
+				owner:         owner,
+				aliases:       append([]string(nil), entry.Aliases...),
+				canonicalPath: cleanPath,
+				origSDDL:      resolvedSnap.origSDDL,
+				origProtected: resolvedSnap.wasProtected,
+				fileID:        fileID,
+				hasFileID:     hasFileID,
+				isDir:         isDir,
+			})
+		}
 		return windowsACLJournalAcquireResult{}, err
 	}
 	return windowsACLJournalAcquireResult{

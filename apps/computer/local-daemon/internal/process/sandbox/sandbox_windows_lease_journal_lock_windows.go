@@ -23,6 +23,13 @@ const (
 	mutexAccessMask  uint32 = windows.SYNCHRONIZE | mutexModifyState
 )
 
+// Test seams for unit-testing Global\ -> Local\ fallback and OpenMutex error
+// propagation; never mutated in production.
+var (
+	createWindowsMutexFn = windows.CreateMutex
+	openWindowsMutexFn   = windows.OpenMutex
+)
+
 func windowsACLJournalMutexSuffix(journalDir, entryID string) string {
 	normDir := strings.ToLower(filepath.Clean(strings.TrimSpace(journalDir)))
 	sum := sha256.Sum256([]byte(normDir + "|" + strings.TrimSpace(entryID)))
@@ -50,31 +57,69 @@ func buildWindowsACLJournalMutexSA() (*windows.SecurityAttributes, *windows.SECU
 	return sa, sd, nil
 }
 
-func createOrOpenWindowsJournalMutex(sa *windows.SecurityAttributes, fullName string) (windows.Handle, error) {
+func createOrOpenWindowsJournalMutex(sa *windows.SecurityAttributes, fullName string) (handle windows.Handle, allowLocalFallback bool, err error) {
 	nameUTF16, err := windows.UTF16PtrFromString(fullName)
 	if err != nil {
-		return 0, fmt.Errorf("encode Windows ACL journal mutex name %s: %w", fullName, err)
+		return 0, false, fmt.Errorf("encode Windows ACL journal mutex name %s: %w", fullName, err)
 	}
-	handle, err := windows.CreateMutex(sa, false, nameUTF16)
+	handle, createErr := createWindowsMutexFn(sa, false, nameUTF16)
 	if handle != 0 {
-		return handle, nil
+		return handle, false, nil
 	}
 	// If the named mutex already exists with least-privilege SYNCHRONIZE |
 	// MUTEX_MODIFY_STATE DACL, CreateMutex fails with ERROR_ACCESS_DENIED;
 	// OpenMutex requesting exact SYNCHRONIZE | MUTEX_MODIFY_STATE succeeds.
-	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		if openHandle, openErr := windows.OpenMutex(mutexAccessMask, false, nameUTF16); openErr == nil && openHandle != 0 {
-			return openHandle, nil
+	if errors.Is(createErr, windows.ERROR_ACCESS_DENIED) {
+		openHandle, openErr := openWindowsMutexFn(mutexAccessMask, false, nameUTF16)
+		if openErr == nil && openHandle != 0 {
+			return openHandle, false, nil
 		}
+		if openErr == nil {
+			openErr = errors.New("OpenMutex returned zero handle")
+		}
+		// Fall back from Global\ to Local\ ONLY when Global\ cannot be
+		// created or opened due to access denial (either missing
+		// SeCreateGlobalPrivilege where CreateMutex returns ERROR_ACCESS_DENIED
+		// and OpenMutex returns ERROR_FILE_NOT_FOUND, or an inaccessible
+		// existing Global\ mutex where OpenMutex returns ERROR_ACCESS_DENIED).
+		// Any other OpenMutex error is preserved directly without fallback.
+		canFallback := errors.Is(openErr, windows.ERROR_FILE_NOT_FOUND) ||
+			errors.Is(openErr, windows.ERROR_ACCESS_DENIED)
+		return 0, canFallback, fmt.Errorf("create mutex %s (%w); open mutex %s (%w)", fullName, createErr, fullName, openErr)
 	}
-	return 0, err
+	if createErr == nil {
+		createErr = errors.New("CreateMutex returned zero handle")
+	}
+	return 0, false, fmt.Errorf("create mutex %s: %w", fullName, createErr)
+}
+
+func openWindowsACLJournalMutex(sa *windows.SecurityAttributes, suffix string) (windows.Handle, string, error) {
+	globalName := `Global\` + suffix
+	handle, canFallback, globalErr := createOrOpenWindowsJournalMutex(sa, globalName)
+	if globalErr == nil && handle != 0 {
+		return handle, globalName, nil
+	}
+	if !canFallback {
+		return 0, globalName, fmt.Errorf("acquire Windows ACL journal mutex %s: %w", globalName, globalErr)
+	}
+	localName := `Local\` + suffix
+	localHandle, _, localErr := createOrOpenWindowsJournalMutex(sa, localName)
+	if localErr == nil && localHandle != 0 {
+		return localHandle, localName, nil
+	}
+	return 0, localName, fmt.Errorf(
+		"acquire Windows ACL journal mutex %s after %s fallback: %w",
+		localName,
+		globalName,
+		errors.Join(globalErr, localErr),
+	)
 }
 
 // acquireWindowsACLJournalObjectLock acquires a file-free Windows kernel named
 // mutex scoped to (journalDir, entryID). It prefers Global\ with an explicit
 // SYSTEM + current-user SECURITY_ATTRIBUTES so Session 0 and Session 1
 // processes coordinate cleanly, falling back to Local\ only when
-// ERROR_ACCESS_DENIED indicates the caller lacks SeCreateGlobalPrivilege.
+// ERROR_ACCESS_DENIED prevents creating or opening Global\.
 // Because Windows mutex ownership is OS-thread-bound, runtime.LockOSThread is
 // held across WaitForSingleObject through ReleaseMutex and released exactly
 // once in the unlock closure (or on any error path).
@@ -85,15 +130,10 @@ func acquireWindowsACLJournalObjectLock(journalDir, entryID string) (func(), err
 	}
 	// Keep sd alive across CreateMutex calls via runtime.KeepAlive below.
 	suffix := windowsACLJournalMutexSuffix(journalDir, entryID)
-	mutexName := `Global\` + suffix
-	handle, err := createOrOpenWindowsJournalMutex(sa, mutexName)
-	if err != nil && errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		mutexName = `Local\` + suffix
-		handle, err = createOrOpenWindowsJournalMutex(sa, mutexName)
-	}
+	handle, mutexName, err := openWindowsACLJournalMutex(sa, suffix)
 	runtime.KeepAlive(sd)
 	if err != nil || handle == 0 {
-		return nil, fmt.Errorf("acquire Windows ACL journal mutex %s: %w", mutexName, err)
+		return nil, err
 	}
 
 	timeoutMs := uint32(windowsACLJournalLockTimeout / time.Millisecond)
