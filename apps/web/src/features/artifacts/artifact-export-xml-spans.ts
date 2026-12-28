@@ -25,38 +25,41 @@ const DATA_LINGER_ATTR_RE = /[\s/]data-linger-[a-z0-9_-]+(?=$|[\s/>=])/iu;
 const SVG_META_DECL_RE = /<(?:\?|!(?!--|\[CDATA\[))/u;
 const FAIL_CACHE_THRESHOLD = 64;
 
-const XML_PREDEFINED_ENTITIES: Readonly<Record<string, string>> = {
-  amp: "&",
-  apos: "'",
-  gt: ">",
-  lt: "<",
-  quot: '"',
-};
+export const PRESERVED_ENTITY_AMP = "\uFFFE";
 
-const HTML_CSS_NAMED_ENTITIES: Readonly<Record<string, string>> =
-  Object.fromEntries(
-    [
-      "amp:&|apos:'|bsol:\\|bull:\u2022|cent:\u00a2|colon::|copy:\u00a9",
-      "darr:\u2193|deg:\u00b0|divide:\u00f7|euro:\u20ac|frac12:\u00bd",
-      "frac14:\u00bc|frac34:\u00be|gt:>|hellip:\u2026|laquo:\u00ab",
-      "larr:\u2190|ldquo:\u201c|lpar:(|lsquo:\u2018|lt:<|mdash:\u2014",
-      "micro:\u00b5|middot:\u00b7|nbsp:\u00a0|ndash:\u2013|newline:\n",
-      'para:\u00b6|plusmn:\u00b1|pound:\u00a3|quot:"|raquo:\u00bb',
-      "rarr:\u2192|rdquo:\u201d|reg:\u00ae|rpar:)|rsquo:\u2019",
-      "sect:\u00a7|semi:;|sol:/|sup2:\u00b2|sup3:\u00b3|tab:\t",
-      "times:\u00d7|trade:\u2122|uarr:\u2191|yen:\u00a5",
-    ]
-      .join("|")
-      .split("|")
-      .map((entry) => {
-        const sep = entry.indexOf(":");
-        return [entry.slice(0, sep), entry.slice(sep + 1)] as const;
-      }),
-  );
+const XML_PREDEFINED_ENTITIES: ReadonlyMap<string, string> = new Map([
+  ["amp", "&"],
+  ["apos", "'"],
+  ["gt", ">"],
+  ["lt", "<"],
+  ["quot", '"'],
+]);
+
+const HTML_CSS_NAMED_ENTITIES: ReadonlyMap<string, string> = new Map(
+  [
+    "AMP:&|amp:&|apos:'|bsol:\\|bull:\u2022|cent:\u00a2|colon::|Colon:\u2237",
+    "copy:\u00a9|COPY:\u00a9|darr:\u2193|dArr:\u21d3|deg:\u00b0|divide:\u00f7",
+    "euro:\u20ac|frac12:\u00bd|frac14:\u00bc|frac34:\u00be|gt:>|GT:>",
+    "hellip:\u2026|laquo:\u00ab|larr:\u2190|lArr:\u21d0|ldquo:\u201c|lpar:(",
+    "lsquo:\u2018|lt:<|LT:<|mdash:\u2014|micro:\u00b5|middot:\u00b7|nbsp:\u00a0",
+    'ndash:\u2013|NewLine:\n|para:\u00b6|plusmn:\u00b1|pound:\u00a3|quot:"',
+    'QUOT:"|raquo:\u00bb|rarr:\u2192|rArr:\u21d2|rdquo:\u201d|reg:\u00ae',
+    "REG:\u00ae|rpar:)|rsquo:\u2019|sect:\u00a7|semi:;|sol:/|sup2:\u00b2",
+    "sup3:\u00b3|Tab:\t|times:\u00d7|trade:\u2122|TRADE:\u2122|uarr:\u2191",
+    "uArr:\u21d1|yen:\u00a5",
+  ]
+    .join("|")
+    .split("|")
+    .map((entry) => {
+      const sep = entry.indexOf(":");
+      return [entry.slice(0, sep), entry.slice(sep + 1)] as const;
+    }),
+);
 
 const XML_ENTITY_ONCE_RE =
-  /&(?:#x([0-9a-f]+);|#(\d+);|(amp|lt|gt|quot|apos);)/giu;
-const HTML_ENTITY_ONCE_RE = /&(?:#x([0-9a-f]+);?|#(\d+);?|([a-z]+);)/giu;
+  /&(?:#x([0-9a-fA-F]+);|#(\d+);|(amp|lt|gt|quot|apos);)/gu;
+const HTML_ENTITY_ONCE_RE =
+  /&(?:#[xX]([0-9a-fA-F]+);?|#(\d+);?|([A-Za-z][A-Za-z0-9]*);)/gu;
 
 export const isAsciiWhitespace = (ch: string): boolean =>
   ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
@@ -135,43 +138,50 @@ function decodeNumericCodePoint(raw: string, radix: 10 | 16): string {
 
 /**
  * Decodes XML 1.0 predefined and numeric character references in a single pass
- * (never double-decoding `&amp;amp;` or non-XML HTML named entities).
+ * (strictly case-sensitive; never double-decoding `&amp;amp;` or HTML entities).
  */
 export function decodeXmlEntitiesOnce(raw: string): string {
-  if (!raw.includes("&")) return stripInvalidXmlChars(raw);
-  return stripInvalidXmlChars(
-    raw.replace(
-      XML_ENTITY_ONCE_RE,
-      (full, hex?: string, dec?: string, name?: string) => {
-        if (hex !== undefined) return decodeNumericCodePoint(hex, 16);
-        if (dec !== undefined) return decodeNumericCodePoint(dec, 10);
-        if (name !== undefined) {
-          return XML_PREDEFINED_ENTITIES[name.toLowerCase()] ?? full;
-        }
-        return full;
-      },
-    ),
+  const clean = stripInvalidXmlChars(raw);
+  if (!clean.includes("&")) return clean;
+  return clean.replace(
+    XML_ENTITY_ONCE_RE,
+    (full, hex?: string, dec?: string, name?: string) => {
+      if (hex !== undefined) return decodeNumericCodePoint(hex, 16);
+      if (dec !== undefined) return decodeNumericCodePoint(dec, 10);
+      if (name !== undefined) {
+        return XML_PREDEFINED_ENTITIES.get(name) ?? full;
+      }
+      return full;
+    },
   );
 }
 
 /**
- * Decodes HTML attribute/text character references in a single pass (never
- * double-decoding `&amp;amp;` or `&amp;#x75;`, preserving readable literal text).
+ * Decodes HTML attribute/text character references in a single pass using
+ * case-sensitive named matching (supporting digits such as `frac12`/`sup2` and
+ * distinct arrow cases such as `lArr` vs `larr`). When `preserveUnknownRefs` is
+ * true, unknown `&name;` references are tagged with an XML-invalid sentinel
+ * stripped from `raw` beforehand so downstream escaping preserves them verbatim
+ * without double-decoding or double-escaping.
  */
-export function decodeHtmlEntitiesOnce(raw: string): string {
-  if (!raw.includes("&")) return stripInvalidXmlChars(raw);
-  return stripInvalidXmlChars(
-    raw.replace(
-      HTML_ENTITY_ONCE_RE,
-      (full, hex?: string, dec?: string, name?: string) => {
-        if (hex !== undefined) return decodeNumericCodePoint(hex, 16);
-        if (dec !== undefined) return decodeNumericCodePoint(dec, 10);
-        if (name !== undefined) {
-          return HTML_CSS_NAMED_ENTITIES[name.toLowerCase()] ?? full;
-        }
-        return full;
-      },
-    ),
+export function decodeHtmlEntitiesOnce(
+  raw: string,
+  preserveUnknownRefs = false,
+): string {
+  const clean = stripInvalidXmlChars(raw);
+  if (!clean.includes("&")) return clean;
+  return clean.replace(
+    HTML_ENTITY_ONCE_RE,
+    (full, hex?: string, dec?: string, name?: string) => {
+      if (hex !== undefined) return decodeNumericCodePoint(hex, 16);
+      if (dec !== undefined) return decodeNumericCodePoint(dec, 10);
+      if (name !== undefined) {
+        const mapped = HTML_CSS_NAMED_ENTITIES.get(name);
+        if (mapped !== undefined) return mapped;
+        return preserveUnknownRefs ? `${PRESERVED_ENTITY_AMP}${name};` : full;
+      }
+      return full;
+    },
   );
 }
 
@@ -475,12 +485,12 @@ export function findStyleCloseTag(
   mode: StyleCloseMode,
   codeSpans: readonly CodeSpan[] = [],
   endTagFailCache?: ScanTagFailCache,
+  spanCursor: SpanCursor = { index: 0 },
 ): StyleCloseTagMatch | null {
   const skipXmlNodes = mode !== "html-rawtext";
   const strictXml = mode === "xml";
   const target = strictXml ? tagName : tagName.toLowerCase();
   const targetLen = target.length;
-  const spanCursor: SpanCursor = { index: 0 };
   let pos = bodyStart;
 
   while (pos < html.length) {
@@ -575,7 +585,7 @@ export function findStyleCloseTag(
       if (!scan.closed) {
         return {
           closed: false,
-          end: scan.end,
+          end: html.length,
           normalized: `</${tagName}>`,
           start: lt,
         };
@@ -608,9 +618,12 @@ export function findStyleCloseTag(
 export function extractXmlStyleText(
   cssBody: string,
   entityFormat: "html" | "xml" = "xml",
+  preserveUnknownHtmlRefs = false,
 ): string {
-  const decode =
-    entityFormat === "xml" ? decodeXmlEntitiesOnce : decodeHtmlEntitiesOnce;
+  const decode = (chunk: string) =>
+    entityFormat === "xml"
+      ? decodeXmlEntitiesOnce(chunk)
+      : decodeHtmlEntitiesOnce(chunk, preserveUnknownHtmlRefs);
   if (!cssBody.includes("<")) return decode(cssBody);
   const parts: string[] = [];
   let textStart = 0;
@@ -622,11 +635,11 @@ export function extractXmlStyleText(
       if (lt > textStart) parts.push(decode(cssBody.slice(textStart, lt)));
       const end = cssBody.indexOf("]]>", lt + 9);
       if (end === -1) {
-        parts.push(cssBody.slice(lt + 9));
+        parts.push(stripInvalidXmlChars(cssBody.slice(lt + 9)));
         textStart = cssBody.length;
         break;
       }
-      parts.push(cssBody.slice(lt + 9, end));
+      parts.push(stripInvalidXmlChars(cssBody.slice(lt + 9, end)));
       i = end + 3;
       textStart = i;
       continue;

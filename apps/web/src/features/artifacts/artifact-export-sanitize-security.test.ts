@@ -3,8 +3,11 @@ import { describe, expect, it } from "vitest";
 
 import {
   type SpanCursor,
+  TAG_NAME_AT_RE,
   codeSpanEndAt,
   findInlineCodeSpans,
+  isAsciiWhitespace,
+  scanTagEnd,
   stripDangerousMarkdownLinks,
   stripUnclosedForbiddenTags,
 } from "./artifact-export-markdown-spans";
@@ -752,8 +755,11 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
     for (const prose of MD_PROSE_BOUNDARY_CASES) {
       expect(md(prose)).toBe(prose);
     }
-    const scaled = buildScaledRefImageDoc(200);
-    expect(md(scaled.input)).toBe(scaled.expected);
+    expect([
+      typeof TAG_NAME_AT_RE.exec,
+      isAsciiWhitespace(" "),
+      scanTagEnd("a>", 0, "tag").closed,
+    ]).toEqual(["function", true, true]);
     const refs = buildOfflineMarkdownString({
       content:
         '[foo\\]]:\n  javascript\\:void(0)\n  "title"\nKeep1\n\n[multi\nref]:\n  <javascript:void(0)>\nKeep2\n\n> [qref]:\n> javascript:void(0)\n> Keep3\n\n> [click\n> here](\n> javascript:void(0)\n> )',
@@ -795,6 +801,13 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
     // Legacy HTML5 DOM serialization expands foreign <style/>/<rect/> to explicit end tags.
     expect(ht("<div><svg><style/>a{color:red}<rect/></svg></div>")).toBe(
       "<div><svg><style></style>a{color:red}<rect></rect></svg></div>",
+    );
+    expect(
+      ht(
+        `<p style="content: &quot;&eacute; &Copy; &foo123;&quot;; background: url(${FIXTURE_EXT})">Keep</p>`,
+      ),
+    ).toBe(
+      '<p style="content: &quot;\u00e9 &amp;Copy; &amp;foo123;&quot;; background: none">Keep</p>',
     );
     expect(
       md('<style data-linger-preview="1">.a{color:red}</style/x><p>Keep</p>'),
@@ -886,6 +899,32 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
     const sIn = `<!DOCTYPE svg [${r("<?pi don't ]> ?>", 2000)}]>${FIXTURE_SVG_OPEN}${r('<?pi x="1"?>', 2000)}<rect width="1" height="1"/></svg>`;
     expect(sv(sIn)).toContain("<rect");
     expect(sv(sIn)).not.toContain("<?pi");
+    expect(
+      md(`${r("`x` ", 2000)}${r("<script>a</script>", 2000)}Keep`),
+    ).toContain("Keep");
+    expect(
+      md(`${r("`x` ", 2000)}${r("<template>a</template>", 2000)}Keep`),
+    ).toContain("Keep");
+    expect(
+      md(`${r("`x` ", 2000)}${r("<style>a</style>", 2000)}Keep`),
+    ).toContain("Keep");
+    expect(md(`${r("<style>a{color:red} `c` ", 2000)}Trailing`)).toContain(
+      "Trailing",
+    );
+    expect(
+      md(
+        `${Array.from({ length: 1000 }, (_, i) => `<a${i}:style> \`c\``).join(" ")} Keep`,
+      ),
+    ).toContain("Keep");
+    const scaled200 = buildScaledRefImageDoc(200);
+    const scaled800 = buildScaledRefImageDoc(800);
+    const tRefStart = performance.now();
+    expect(md(scaled200.input)).toBe(scaled200.expected);
+    const tRef200 = performance.now() - tRefStart;
+    const tRef800Start = performance.now();
+    expect(md(scaled800.input)).toBe(scaled800.expected);
+    const tRef800 = performance.now() - tRef800Start;
+    expect(tRef800).toBeLessThan(Math.max(tRef200 * 12, 250));
     expect(performance.now() - t0).toBeLessThan(2000);
   });
 });

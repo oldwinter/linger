@@ -5,6 +5,7 @@ import {
   stripUnsafeCssUrls,
 } from "./artifact-export-css-sanitize";
 import {
+  PRESERVED_ENTITY_AMP,
   decodeHtmlEntitiesOnce,
   decodeXmlEntitiesOnce,
   isAsciiWhitespace,
@@ -216,13 +217,19 @@ export function sanitizeStartTagAttributes(
       (lower === "style" ||
         (options.stripExternalUrls && CSS_URL_ATTRS.has(lower)))
     ) {
+      const preserveUnknown = !options.strictSvg;
       const decoded = options.strictSvg
         ? decodeXmlEntitiesOnce(rawValue)
-        : decodeHtmlEntitiesOnce(rawValue);
+        : decodeHtmlEntitiesOnce(rawValue, preserveUnknown);
       const cleanedCss = stripUnsafeCssUrls(decoded).trim();
       if (!cleanedCss) replacement = null;
-      else if (cleanedCss !== decoded)
-        replacement = `${name}="${escapeXmlStyleText(cleanedCss).replaceAll('"', "&quot;")}"`;
+      else if (cleanedCss !== decoded) {
+        const escaped = escapeXmlStyleText(cleanedCss).replaceAll(
+          '"',
+          "&quot;",
+        );
+        replacement = `${name}="${preserveUnknown ? escaped.replaceAll(PRESERVED_ENTITY_AMP, "&") : escaped}"`;
+      }
     }
     if (replacement === undefined) continue;
     out = appendUnmodifiedSpan(

@@ -14,18 +14,23 @@ import {
   AUTOLINK_AT_RE,
   type CodeSpan,
   type SpanCursor,
+  TAG_NAME_AT_RE,
   codeSpanEndAt,
   findInlineCodeSpans,
   isAsciiWhitespace,
   isBlankAt,
+  scanTagEnd,
   testAt,
 } from "./artifact-export-xml-spans";
 
 export {
   type CodeSpan,
   type SpanCursor,
+  TAG_NAME_AT_RE,
   codeSpanEndAt,
   findInlineCodeSpans,
+  isAsciiWhitespace,
+  scanTagEnd,
   stripUnclosedForbiddenTags,
 };
 

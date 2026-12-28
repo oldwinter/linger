@@ -122,6 +122,18 @@ export const MD_STRIP_EXACT_CASES: readonly (readonly [string, string])[] = [
     "x\n\n```<template>literal</template>```",
   ],
   [
+    `<style>a{color:red} \`code\` <img src="${FIXTURE_EXT}" onerror="void(0)"> Trailing`,
+    "<style>a{color:red} `code` <img> Trailing",
+  ],
+  [
+    `<style>body{background:url(${FIXTURE_EXT})} \`code\` Trailing prose`,
+    "<style>body{background:none} `code` Trailing prose",
+  ],
+  [
+    '<style data-linger-preview="1">`code` Trailing prose',
+    "`code` Trailing prose",
+  ],
+  [
     `Before\n\n<template id="x"\n  data-y="1">\n  <b>hidden</b>\n</template>\n\nSafe prose`,
     "Before\n\nSafe prose",
   ],
@@ -168,6 +180,7 @@ export const MD_LEGITIMATE_VERBATIM_CASES: readonly string[] = [
   '~~~html\n<style>a{color:red}</style/x><img src=x onerror="void(0)">\n~~~',
   "<!-- Review note: [doc](https://docs.example.invalid/ref) -->\n\nBody text.",
   `<style>a{color:red}\n\n\`\`\`<style>body{background:url(${FIXTURE_EXT})}</style>\`\`\``,
+  "<style>`code` Trailing prose",
 ];
 
 export const HTML_STRIP_VECTOR_CASES: readonly string[] = [
@@ -236,16 +249,28 @@ export const HTML_EXACT_PARITY_CASES: readonly (readonly [string, string])[] = [
     '<p style="content: &quot;\u00a9 2026&quot;; background: none">Keep</p>',
   ],
   [
+    `<p style="content: &quot;&frac12; &frac14; &frac34; &sup2; &sup3; &larr; &lArr;&quot;; background: url(${FIXTURE_EXT})">Keep</p>`,
+    '<p style="content: &quot;\u00bd \u00bc \u00be \u00b2 \u00b3 \u2190 \u21d0&quot;; background: none">Keep</p>',
+  ],
+  [
+    `<p style="content: &quot;&amp;eacute; &amp;lArr;&quot;; background: url(${FIXTURE_EXT})">Keep</p>`,
+    '<p style="content: &quot;&amp;eacute; &amp;lArr;&quot;; background: none">Keep</p>',
+  ],
+  [
     '<div><svg><style>.a::after { content: "A &amp; B &amp;amp; C"; }</style></svg></div>',
     '<div><svg><style>.a::after { content: "A &amp; B &amp;amp; C"; }</style></svg></div>',
   ],
   [
-    '<div><svg><style>.a::after { content: "&copy; 2026"; }</style></svg></div>',
-    '<div><svg><style>.a::after { content: "\u00a9 2026"; }</style></svg></div>',
+    '<div><svg><style>.a::after { content: "&copy; &COPY; &frac12; &sup2; &larr; &lArr; &rArr; &uArr; &dArr;"; }</style></svg></div>',
+    '<div><svg><style>.a::after { content: "\u00a9 \u00a9 \u00bd \u00b2 \u2190 \u21d0 \u21d2 \u21d1 \u21d3"; }</style></svg></div>',
   ],
   [
-    '<div><svg><style>.a::after { content: "&amp;copy; 2026"; }</style></svg></div>',
-    '<div><svg><style>.a::after { content: "&amp;copy; 2026"; }</style></svg></div>',
+    '<div><svg><style>.a::after { content: "&amp;copy; &amp;eacute; &amp;lArr;"; }</style></svg></div>',
+    '<div><svg><style>.a::after { content: "&amp;copy; &amp;eacute; &amp;lArr;"; }</style></svg></div>',
+  ],
+  [
+    '<div><svg><style><![CDATA[.a::after { content: "&eacute; &lArr;"; }]]></style></svg></div>',
+    '<div><svg><style>.a::after { content: "&amp;eacute; &amp;lArr;"; }</style></svg></div>',
   ],
   [
     `<div><svg><style>.a::after { content: "&copy; 2026"; background: url(${FIXTURE_EXT}); }</style></svg></div>`,

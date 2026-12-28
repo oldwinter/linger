@@ -17,6 +17,7 @@ import {
 import {
   type CodeSpan,
   LINGER_COMMENT_PREFIX_AT_RE,
+  PRESERVED_ENTITY_AMP,
   type ScanTagFailCache,
   type SpanCursor,
   type StyleCloseMode,
@@ -271,8 +272,8 @@ function findForbiddenCloseEnd(
   xmlMode: boolean,
   codeSpans: readonly CodeSpan[],
   endTagFailCache: ScanTagFailCache,
+  spanCursor: SpanCursor,
 ): number {
-  const spanCursor: SpanCursor = { index: 0 };
   let pos = bodyStart;
   while (pos < html.length) {
     const lt = xmlMode ? html.indexOf("<", pos) : html.indexOf("</", pos);
@@ -325,6 +326,7 @@ function scanNestingForbiddenElement(
   codeSpans: readonly CodeSpan[],
   rawTagFailCache: ScanTagFailCache,
   endTagFailCache: ScanTagFailCache,
+  spanCursor: SpanCursor,
 ): {
   readonly matchedEnd: number;
   readonly unpairedStarts: ReadonlySet<number>;
@@ -332,7 +334,6 @@ function scanNestingForbiddenElement(
 } {
   const openStack: number[] = [outerLt];
   const matchedRanges = new Map<number, number>();
-  const spanCursor: SpanCursor = { index: 0 };
   let pos = bodyStart;
 
   while (pos < html.length) {
@@ -417,6 +418,82 @@ function scanNestingForbiddenElement(
   };
 }
 
+function indexLastStyleCloseTags(
+  html: string,
+  mode: StyleCloseMode,
+  codeSpans: readonly CodeSpan[],
+): ReadonlyMap<string, number> {
+  const skipXmlNodes = mode !== "html-rawtext";
+  const strictXml = mode === "xml";
+  const spanCursor: SpanCursor = { index: 0 };
+  const lastByName = new Map<string, number>();
+  let pos = 0;
+
+  while (pos < html.length) {
+    const lt = skipXmlNodes ? html.indexOf("<", pos) : html.indexOf("</", pos);
+    if (lt === -1) break;
+    if (codeSpans.length > 0) {
+      const spanEnd = codeSpanEndAt(codeSpans, spanCursor, lt);
+      if (spanEnd !== -1) {
+        pos = spanEnd;
+        continue;
+      }
+    }
+    if (skipXmlNodes) {
+      if (html.startsWith("<![CDATA[", lt)) {
+        const end = html.indexOf("]]>", lt + 9);
+        if (end === -1) break;
+        pos = end + 3;
+        continue;
+      }
+      if (html.startsWith("<!--", lt)) {
+        const end = html.indexOf("-->", lt + 4);
+        if (end === -1) break;
+        pos = end + 3;
+        continue;
+      }
+      if (strictXml && html.startsWith("<?", lt)) {
+        const end = html.indexOf("?>", lt + 2);
+        if (end === -1) break;
+        pos = end + 2;
+        continue;
+      }
+      if (html[lt + 1] !== "/") {
+        pos = lt + 1;
+        continue;
+      }
+    }
+    TAG_NAME_AT_RE.lastIndex = lt + 2;
+    const m = TAG_NAME_AT_RE.exec(html);
+    if (!m) {
+      pos = lt + 2;
+      continue;
+    }
+    const raw = m[1]!;
+    const afterName = lt + 2 + raw.length;
+    const lower = raw.toLowerCase();
+    if (localNameOf(lower) === "style" && afterName < html.length) {
+      const boundary = html[afterName]!;
+      if (strictXml) {
+        let wsEnd = afterName;
+        while (wsEnd < html.length && isXmlWhitespace(html[wsEnd]!)) wsEnd += 1;
+        if (wsEnd < html.length && html[wsEnd] === ">") {
+          lastByName.set(raw, lt);
+          pos = wsEnd + 1;
+          continue;
+        }
+        pos = wsEnd;
+        continue;
+      }
+      if (boundary === ">" || isAsciiWhitespace(boundary) || boundary === "/") {
+        lastByName.set(lower, lt);
+      }
+    }
+    pos = afterName;
+  }
+  return lastByName;
+}
+
 function sanitizeStyleBody(
   cssBody: string,
   mode: StyleCloseMode,
@@ -426,13 +503,17 @@ function sanitizeStyleBody(
       ? null
       : stripUnsafeCssUrls(cssBody);
   }
+  const preserveUnknown = mode === "html-foreign";
   const extracted = extractXmlStyleText(
     cssBody,
     mode === "xml" ? "xml" : "html",
+    preserveUnknown,
   );
-  return LINGER_PREVIEW_CLASS_RE.test(extracted)
-    ? null
-    : escapeXmlStyleText(stripUnsafeCssUrls(extracted));
+  if (LINGER_PREVIEW_CLASS_RE.test(extracted)) return null;
+  const escaped = escapeXmlStyleText(stripUnsafeCssUrls(extracted));
+  return preserveUnknown
+    ? escaped.replaceAll(PRESERVED_ENTITY_AMP, "&")
+    : escaped;
 }
 
 /**
@@ -452,6 +533,11 @@ export function sanitizeMarkupLinear(
   const declFailCache: ScanTagFailCache = { mask: null };
   const endTagFailCache: ScanTagFailCache = { mask: null };
   const noCloseTags = new Set<string>();
+  const noCloseStyleKeys = new Set<string>();
+  const lastStyleCloseByMode = new Map<
+    StyleCloseMode,
+    ReadonlyMap<string, number>
+  >();
   const unpairedNestedStarts = new Set<number>();
   const matchedNestedRanges = new Map<number, number>();
   const strictSvg = Boolean(options.strictSvg);
@@ -646,16 +732,18 @@ export function sanitizeMarkupLinear(
         i = nextI;
         continue;
       }
+      const closeTagKey = `${allowXmlSelfClosing ? "x" : "h"}:${localTag}`;
       if (NESTING_FORBIDDEN_TAGS.has(localTag)) {
         const preMatchedEnd = matchedNestedRanges.get(lt);
         if (preMatchedEnd !== undefined) {
           i = preMatchedEnd;
           continue;
         }
-        if (unpairedNestedStarts.has(lt) || noCloseTags.has(localTag)) {
+        if (unpairedNestedStarts.has(lt) || noCloseTags.has(closeTagKey)) {
           i = nextI;
           continue;
         }
+        const localSpanCursor: SpanCursor = { index: spanCursor.index };
         const nested = scanNestingForbiddenElement(
           html,
           lt,
@@ -666,13 +754,15 @@ export function sanitizeMarkupLinear(
           mdSpans,
           rawTagFailCache,
           endTagFailCache,
+          localSpanCursor,
         );
         if (nested.matchedEnd !== -1) {
+          spanCursor.index = localSpanCursor.index;
           i = nested.matchedEnd;
           continue;
         }
         if (nested.matchedRanges.size === 0) {
-          noCloseTags.add(localTag);
+          noCloseTags.add(closeTagKey);
         } else {
           for (const pos of nested.unpairedStarts)
             unpairedNestedStarts.add(pos);
@@ -683,7 +773,8 @@ export function sanitizeMarkupLinear(
         i = nextI;
         continue;
       }
-      if (!noCloseTags.has(localTag)) {
+      if (!noCloseTags.has(closeTagKey)) {
+        const localSpanCursor: SpanCursor = { index: spanCursor.index };
         const closeEnd = findForbiddenCloseEnd(
           html,
           nextI,
@@ -691,12 +782,14 @@ export function sanitizeMarkupLinear(
           allowXmlSelfClosing,
           mdSpans,
           endTagFailCache,
+          localSpanCursor,
         );
         if (closeEnd !== -1) {
+          spanCursor.index = localSpanCursor.index;
           i = closeEnd;
           continue;
         }
-        noCloseTags.add(localTag);
+        noCloseTags.add(closeTagKey);
       }
       i = nextI;
       continue;
@@ -748,20 +841,46 @@ export function sanitizeMarkupLinear(
           ? "html-foreign"
           : "html-rawtext";
       const bodyStart = scan.end + 1;
-      const closeMatch = findStyleCloseTag(
-        html,
-        bodyStart,
-        tagName,
-        styleMode,
-        mdSpans,
-        endTagFailCache,
-      );
-      if (previewStyle) {
-        i = closeMatch ? closeMatch.end : tagLimit;
-        continue;
+      const styleTarget = styleMode === "xml" ? tagName : tagName.toLowerCase();
+      const styleCloseKey = `${styleMode}:${styleTarget}`;
+      const indexedModeMap = lastStyleCloseByMode.get(styleMode);
+      const indexedLast = indexedModeMap?.get(styleTarget);
+      const knownMissing =
+        noCloseStyleKeys.has(styleCloseKey) ||
+        (indexedModeMap !== undefined &&
+          (indexedLast === undefined || indexedLast < bodyStart));
+      const localSpanCursor: SpanCursor = { index: spanCursor.index };
+      const closeMatch = knownMissing
+        ? null
+        : findStyleCloseTag(
+            html,
+            bodyStart,
+            tagName,
+            styleMode,
+            mdSpans,
+            endTagFailCache,
+            localSpanCursor,
+          );
+      if (closeMatch !== null) {
+        spanCursor.index = localSpanCursor.index;
+      } else if (!knownMissing) {
+        noCloseStyleKeys.add(styleCloseKey);
+        if (
+          noCloseStyleKeys.size >= 2 &&
+          !lastStyleCloseByMode.has(styleMode)
+        ) {
+          lastStyleCloseByMode.set(
+            styleMode,
+            indexLastStyleCloseTags(html, styleMode, mdSpans),
+          );
+        }
       }
       const unclosedEnd =
-        mdMode && tagLimit > bodyStart ? tagLimit : html.length;
+        mdMode && tagLimit >= bodyStart ? tagLimit : html.length;
+      if (previewStyle) {
+        i = closeMatch ? closeMatch.end : unclosedEnd;
+        continue;
+      }
       const bodyEnd = closeMatch ? closeMatch.start : unclosedEnd;
       const body = html.slice(bodyStart, bodyEnd);
       const nextBody =

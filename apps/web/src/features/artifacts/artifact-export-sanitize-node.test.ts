@@ -3,8 +3,11 @@ import { describe, expect, it } from "vitest";
 
 import {
   type SpanCursor,
+  TAG_NAME_AT_RE,
   codeSpanEndAt,
   findInlineCodeSpans,
+  isAsciiWhitespace,
+  scanTagEnd,
   stripDangerousMarkdownLinks,
   stripUnclosedForbiddenTags,
 } from "./artifact-export-markdown-spans";
@@ -625,10 +628,11 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
     for (const prose of MD_PROSE_BOUNDARY_CASES) {
       expect(stripLingerPreviewScriptsFromMarkdown(prose)).toBe(prose);
     }
-    const scaled = buildScaledRefImageDoc(200);
-    expect(stripLingerPreviewScriptsFromMarkdown(scaled.input)).toBe(
-      scaled.expected,
-    );
+    expect([
+      typeof TAG_NAME_AT_RE.exec,
+      isAsciiWhitespace(" "),
+      scanTagEnd("a>", 0, "tag").closed,
+    ]).toEqual(["function", true, true]);
 
     const cleanRefs = buildOfflineMarkdownString({
       content: [
@@ -679,6 +683,21 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
         "<div><svg><style/>a{color:red}<rect/></svg></div>",
       ),
     ).toBe("<div><svg><style/>a{color:red}<rect/></svg></div>");
+    // Unknown named HTML references stay declared verbatim without double-decoding or double-escaping.
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        `<p style="content: &quot;&eacute; &Copy; &foo123;&quot;; background: url(${FIXTURE_EXT})">Keep</p>`,
+      ),
+    ).toBe(
+      '<p style="content: &quot;&eacute; &Copy; &foo123;&quot;; background: none">Keep</p>',
+    );
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        '<div><svg><style>.a::after { content: "&eacute; &Copy; &foo123;"; }</style></svg></div>',
+      ),
+    ).toBe(
+      '<div><svg><style>.a::after { content: "&eacute; &Copy; &foo123;"; }</style></svg></div>',
+    );
 
     const nonClose =
       "<style>/* </stylex> */ .ok{color:blue}</style><p>Safe</p>";
@@ -806,6 +825,44 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
         `<!DOCTYPE svg [${"<?pi don't ]> ?>".repeat(2000)}]>${FIXTURE_SVG_OPEN}${'<?pi x="1"?>'.repeat(2000)}<rect width="1" height="1"/></svg>`,
       ),
     ).toBe(`${FIXTURE_SVG_OPEN}<rect width="1" height="1"/></svg>`);
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        `${"`x` ".repeat(2000)}${"<script>a</script>".repeat(2000)}Keep`,
+      ),
+    ).toContain("Keep");
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        `${"`x` ".repeat(2000)}${"<template>a</template>".repeat(2000)}Keep`,
+      ),
+    ).toContain("Keep");
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        `${"`x` ".repeat(2000)}${"<style>a</style>".repeat(2000)}Keep`,
+      ),
+    ).toContain("Keep");
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        `${"<style>a{color:red} `c` ".repeat(2000)}Trailing`,
+      ),
+    ).toContain("Trailing");
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        `${Array.from({ length: 1000 }, (_, i) => `<a${i}:style> \`c\``).join(" ")} Keep`,
+      ),
+    ).toContain("Keep");
+    const scaled200 = buildScaledRefImageDoc(200);
+    const scaled800 = buildScaledRefImageDoc(800);
+    const tRefStart = performance.now();
+    expect(stripLingerPreviewScriptsFromMarkdown(scaled200.input)).toBe(
+      scaled200.expected,
+    );
+    const tRef200 = performance.now() - tRefStart;
+    const tRef800Start = performance.now();
+    expect(stripLingerPreviewScriptsFromMarkdown(scaled800.input)).toBe(
+      scaled800.expected,
+    );
+    const tRef800 = performance.now() - tRef800Start;
+    expect(tRef800).toBeLessThan(Math.max(tRef200 * 12, 250));
     expect(performance.now() - t0).toBeLessThan(2000);
   });
 });
