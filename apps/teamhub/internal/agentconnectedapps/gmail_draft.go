@@ -64,13 +64,71 @@ type gmailDraftProvider interface {
 	SaveGmailDraft(ctx context.Context, connectedAccountID, draftID, raw string) (composio.GmailDraft, error)
 }
 
+type preparedPart struct {
+	contentType        string
+	contentDisposition string
+	contentID          string
+	bytes              []byte
+}
+
+func containsHeaderControl(value string) bool {
+	return strings.ContainsAny(value, "\r\n\x00")
+}
+
+// formatPartMediaType parses, validates, and re-formats a MIME part's media
+// type with the part's filename as the name parameter, failing closed if
+// formatting produces an empty or header-breaking value.
+func formatPartMediaType(raw, name string, requireImage bool) (string, error) {
+	if containsHeaderControl(raw) || containsHeaderControl(name) || strings.TrimSpace(name) == "" {
+		return "", ErrInvalid
+	}
+	mediaType, params, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return "", ErrInvalid
+	}
+	major, sub, ok := strings.Cut(mediaType, "/")
+	if !ok || major == "" || sub == "" {
+		return "", ErrInvalid
+	}
+	if requireImage && major != "image" {
+		return "", ErrInvalid
+	}
+	merged := make(map[string]string, len(params)+1)
+	for key, value := range params {
+		if containsHeaderControl(key) || containsHeaderControl(value) {
+			return "", ErrInvalid
+		}
+		merged[key] = value
+	}
+	merged["name"] = name
+	formatted := mime.FormatMediaType(mediaType, merged)
+	if formatted == "" || containsHeaderControl(formatted) {
+		return "", ErrInvalid
+	}
+	return formatted, nil
+}
+
+func formatPartDisposition(disposition, filename string) (string, error) {
+	if containsHeaderControl(disposition) || containsHeaderControl(filename) || strings.TrimSpace(filename) == "" {
+		return "", ErrInvalid
+	}
+	formatted := mime.FormatMediaType(disposition, map[string]string{"filename": filename})
+	if formatted == "" || containsHeaderControl(formatted) {
+		return "", ErrInvalid
+	}
+	return formatted, nil
+}
+
 // BuildGmailDraftRaw returns the message in Gmail's raw form (base64url).
 func BuildGmailDraftRaw(message GmailDraftMessage) (string, error) {
 	addresses := func(values []string) (string, error) {
 		parsed := make([]string, 0, len(values))
 		for _, value := range values {
+			if containsHeaderControl(value) {
+				return "", ErrInvalid
+			}
 			address, err := mail.ParseAddress(strings.TrimSpace(value))
-			if err != nil {
+			if err != nil || containsHeaderControl(address.Address) || containsHeaderControl(address.Name) {
 				return "", ErrInvalid
 			}
 			parsed = append(parsed, address.String())
@@ -87,29 +145,59 @@ func BuildGmailDraftRaw(message GmailDraftMessage) (string, error) {
 		return "", ErrMailRecipients
 	}
 	subject := strings.TrimSpace(message.Subject)
-	if subject == "" || strings.ContainsAny(subject, "\r\n") || strings.TrimSpace(message.HTML) == "" {
+	if subject == "" || containsHeaderControl(message.Subject) || strings.TrimSpace(message.HTML) == "" {
 		return "", ErrInvalid
 	}
+	images := make([]preparedPart, 0, len(message.Images))
 	total := 0
 	for _, image := range message.Images {
 		total += len(image.Bytes)
-		if image.ContentID == "" || strings.ContainsAny(image.ContentID, "<>\r\n \"") ||
-			!strings.HasPrefix(image.MediaType, "image/") {
+		if image.ContentID == "" || strings.ContainsAny(image.ContentID, "<>\r\n\x00\t \"") ||
+			containsHeaderControl(image.Filename) {
 			return "", ErrInvalid
 		}
+		filename := image.Filename
+		if strings.TrimSpace(filename) == "" {
+			filename = image.ContentID
+		}
+		contentType, err := formatPartMediaType(image.MediaType, filename, true)
+		if err != nil {
+			return "", err
+		}
+		disposition, err := formatPartDisposition("inline", filename)
+		if err != nil {
+			return "", err
+		}
+		images = append(images, preparedPart{
+			contentType:        contentType,
+			contentDisposition: disposition,
+			contentID:          "<" + image.ContentID + ">",
+			bytes:              image.Bytes,
+		})
 	}
 	if total > MaxInlineImageBytes {
 		return "", ErrMailTooLarge
 	}
+	attachments := make([]preparedPart, 0, len(message.Attachments))
 	attached := 0
 	for _, attachment := range message.Attachments {
 		attached += len(attachment.Bytes)
-		if strings.TrimSpace(attachment.Filename) == "" || strings.ContainsAny(attachment.Filename, "\r\n") {
+		if strings.TrimSpace(attachment.Filename) == "" || containsHeaderControl(attachment.Filename) {
 			return "", ErrInvalid
 		}
-		if _, _, err := mime.ParseMediaType(attachment.MediaType); err != nil {
-			return "", ErrInvalid
+		contentType, err := formatPartMediaType(attachment.MediaType, attachment.Filename, false)
+		if err != nil {
+			return "", err
 		}
+		disposition, err := formatPartDisposition("attachment", attachment.Filename)
+		if err != nil {
+			return "", err
+		}
+		attachments = append(attachments, preparedPart{
+			contentType:        contentType,
+			contentDisposition: disposition,
+			bytes:              attachment.Bytes,
+		})
 	}
 	if attached > MaxMailAttachmentBytes {
 		return "", ErrMailTooLarge
@@ -127,21 +215,17 @@ func BuildGmailDraftRaw(message GmailDraftMessage) (string, error) {
 	if err := writeBase64Lines(html, []byte(message.HTML)); err != nil {
 		return "", err
 	}
-	for _, image := range message.Images {
-		filename := image.Filename
-		if filename == "" {
-			filename = image.ContentID
-		}
+	for _, image := range images {
 		part, err := parts.CreatePart(textproto.MIMEHeader{
-			"Content-Type":              {mime.FormatMediaType(image.MediaType, map[string]string{"name": filename})},
+			"Content-Type":              {image.contentType},
 			"Content-Transfer-Encoding": {"base64"},
-			"Content-ID":                {"<" + image.ContentID + ">"},
-			"Content-Disposition":       {mime.FormatMediaType("inline", map[string]string{"filename": filename})},
+			"Content-ID":                {image.contentID},
+			"Content-Disposition":       {image.contentDisposition},
 		})
 		if err != nil {
 			return "", err
 		}
-		if err := writeBase64Lines(part, image.Bytes); err != nil {
+		if err := writeBase64Lines(part, image.bytes); err != nil {
 			return "", err
 		}
 	}
@@ -157,7 +241,7 @@ func BuildGmailDraftRaw(message GmailDraftMessage) (string, error) {
 		fmt.Fprintf(&header, "Cc: %s\r\n", cc)
 	}
 	fmt.Fprintf(&header, "Subject: %s\r\nMIME-Version: 1.0\r\n", mime.BEncoding.Encode("UTF-8", subject))
-	if len(message.Attachments) == 0 {
+	if len(attachments) == 0 {
 		fmt.Fprintf(&header, "Content-Type: %s\r\n\r\n", relatedType)
 		return base64.URLEncoding.EncodeToString(append(header.Bytes(), related.Bytes()...)), nil
 	}
@@ -172,16 +256,16 @@ func BuildGmailDraftRaw(message GmailDraftMessage) (string, error) {
 	if _, err := part.Write(related.Bytes()); err != nil {
 		return "", err
 	}
-	for _, attachment := range message.Attachments {
+	for _, attachment := range attachments {
 		part, err := mixed.CreatePart(textproto.MIMEHeader{
-			"Content-Type":              {mime.FormatMediaType(attachment.MediaType, map[string]string{"name": attachment.Filename})},
+			"Content-Type":              {attachment.contentType},
 			"Content-Transfer-Encoding": {"base64"},
-			"Content-Disposition":       {mime.FormatMediaType("attachment", map[string]string{"filename": attachment.Filename})},
+			"Content-Disposition":       {attachment.contentDisposition},
 		})
 		if err != nil {
 			return "", err
 		}
-		if err := writeBase64Lines(part, attachment.Bytes); err != nil {
+		if err := writeBase64Lines(part, attachment.bytes); err != nil {
 			return "", err
 		}
 	}

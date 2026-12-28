@@ -228,3 +228,391 @@ func TestCanDirectlySaveMailDraftEnforcesExternalNonOwnerAndAlwaysAsk(t *testing
 		t.Fatalf("external non-owner must block direct canvas draft save even on always_allow, got %v", err)
 	}
 }
+
+func TestBuildGmailDraftRawPreservesParameterizedAttachmentMediaTypes(t *testing.T) {
+	cases := []struct {
+		name         string
+		filename     string
+		mediaType    string
+		wantType     string
+		wantCharset  string
+		wantFilename string
+	}{
+		{
+			name:         "csv with charset",
+			filename:     "report.csv",
+			mediaType:    "text/csv; charset=utf-8",
+			wantType:     "text/csv",
+			wantCharset:  "utf-8",
+			wantFilename: "report.csv",
+		},
+		{
+			name:         "json with uppercase charset",
+			filename:     "data.json",
+			mediaType:    "application/json; charset=UTF-8",
+			wantType:     "application/json",
+			wantCharset:  "UTF-8",
+			wantFilename: "data.json",
+		},
+		{
+			name:         "replaces existing name parameter while keeping charset",
+			filename:     "report.csv",
+			mediaType:    "text/csv; charset=utf-8; name=spoofed.exe",
+			wantType:     "text/csv",
+			wantCharset:  "utf-8",
+			wantFilename: "report.csv",
+		},
+		{
+			name:         "replaces uppercase NAME parameter while keeping charset",
+			filename:     "report.csv",
+			mediaType:    "text/csv; NAME=spoofed.exe; CHARSET=utf-8",
+			wantType:     "text/csv",
+			wantCharset:  "utf-8",
+			wantFilename: "report.csv",
+		},
+		{
+			name:         "non-ascii filename with parameterized media type",
+			filename:     "caf\u00e9 report.csv",
+			mediaType:    "text/csv; charset=utf-8",
+			wantType:     "text/csv",
+			wantCharset:  "utf-8",
+			wantFilename: "caf\u00e9 report.csv",
+		},
+	}
+
+	payload := []byte("a,b\n1,2\n")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := BuildGmailDraftRaw(GmailDraftMessage{
+				To:      []string{"lisa@acme.example"},
+				Subject: "Report",
+				HTML:    "<p>Attached</p>",
+				Attachments: []MailAttachment{{
+					Filename:  tc.filename,
+					MediaType: tc.mediaType,
+					Bytes:     payload,
+				}},
+			})
+			if err != nil {
+				t.Fatalf("BuildGmailDraftRaw(%q) failed: %v", tc.mediaType, err)
+			}
+			decoded, err := base64.URLEncoding.DecodeString(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(decoded, []byte("Content-Type: \r\n")) || bytes.Contains(decoded, []byte("Content-Disposition: \r\n")) {
+				t.Fatalf("raw message contains empty MIME header:\n%s", decoded)
+			}
+			message, err := mail.ReadMessage(bytes.NewReader(decoded))
+			if err != nil {
+				t.Fatal(err)
+			}
+			outerType, outerParams, err := mime.ParseMediaType(message.Header.Get("Content-Type"))
+			if err != nil || outerType != "multipart/mixed" {
+				t.Fatalf("outer Content-Type=%q err=%v", message.Header.Get("Content-Type"), err)
+			}
+			mixed := multipart.NewReader(message.Body, outerParams["boundary"])
+			if _, err := mixed.NextPart(); err != nil {
+				t.Fatalf("related part: %v", err)
+			}
+			attachmentPart, err := mixed.NextPart()
+			if err != nil {
+				t.Fatalf("attachment part: %v", err)
+			}
+			gotHeader := attachmentPart.Header.Get("Content-Type")
+			if gotHeader == "" {
+				t.Fatal("attachment Content-Type header is empty")
+			}
+			gotType, gotParams, err := mime.ParseMediaType(gotHeader)
+			if err != nil {
+				t.Fatalf("ParseMediaType(%q): %v", gotHeader, err)
+			}
+			if gotType != tc.wantType || gotParams["charset"] != tc.wantCharset || gotParams["name"] != tc.wantFilename {
+				t.Fatalf("attachment Content-Type=%q parsed=(%q, %v), want type=%q charset=%q name=%q",
+					gotHeader, gotType, gotParams, tc.wantType, tc.wantCharset, tc.wantFilename)
+			}
+			disp, dispParams, err := mime.ParseMediaType(attachmentPart.Header.Get("Content-Disposition"))
+			if err != nil || disp != "attachment" || dispParams["filename"] != tc.wantFilename {
+				t.Fatalf("Content-Disposition=%q parsed=(%q, %v) err=%v",
+					attachmentPart.Header.Get("Content-Disposition"), disp, dispParams, err)
+			}
+			body, err := io.ReadAll(base64.NewDecoder(base64.StdEncoding, stripLines(attachmentPart)))
+			if err != nil || !bytes.Equal(body, payload) {
+				t.Fatalf("attachment body=%q err=%v", body, err)
+			}
+			if _, err := mixed.NextPart(); !errors.Is(err, io.EOF) {
+				t.Fatalf("unexpected extra part: %v", err)
+			}
+		})
+	}
+}
+
+func TestBuildGmailDraftRawFormatsValidImageMediaTypes(t *testing.T) {
+	cases := []struct {
+		name        string
+		filename    string
+		contentID   string
+		mediaType   string
+		wantType    string
+		wantCharset string
+		wantName    string
+	}{
+		{
+			name:      "plain png",
+			filename:  "card.png",
+			contentID: "card.1@linger",
+			mediaType: "image/png",
+			wantType:  "image/png",
+			wantName:  "card.png",
+		},
+		{
+			name:      "plain png fallback filename to content id",
+			filename:  "",
+			contentID: "card.2@linger",
+			mediaType: "image/png",
+			wantType:  "image/png",
+			wantName:  "card.2@linger",
+		},
+		{
+			name:        "parameterized png",
+			filename:    "card.png",
+			contentID:   "card.3@linger",
+			mediaType:   "image/png; charset=binary",
+			wantType:    "image/png",
+			wantCharset: "binary",
+			wantName:    "card.png",
+		},
+		{
+			name:        "parameterized svg",
+			filename:    "diagram.svg",
+			contentID:   "card.4@linger",
+			mediaType:   "image/svg+xml; charset=utf-8",
+			wantType:    "image/svg+xml",
+			wantCharset: "utf-8",
+			wantName:    "diagram.svg",
+		},
+		{
+			name:        "replaces existing name parameter on image",
+			filename:    "card.png",
+			contentID:   "card.5@linger",
+			mediaType:   "image/png; charset=binary; name=other.png",
+			wantType:    "image/png",
+			wantCharset: "binary",
+			wantName:    "card.png",
+		},
+		{
+			name:      "uppercase media type normalized",
+			filename:  "card.png",
+			contentID: "card.6@linger",
+			mediaType: "IMAGE/PNG",
+			wantType:  "image/png",
+			wantName:  "card.png",
+		},
+	}
+
+	imgBytes := []byte("\x89PNG\r\n\x1a\nimage-bytes")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := BuildGmailDraftRaw(GmailDraftMessage{
+				To:      []string{"lisa@acme.example"},
+				Subject: "Inline image",
+				HTML:    `<p>Hi</p><img src="cid:` + tc.contentID + `">`,
+				Images: []InlineImage{{
+					ContentID: tc.contentID,
+					Filename:  tc.filename,
+					MediaType: tc.mediaType,
+					Bytes:     imgBytes,
+				}},
+			})
+			if err != nil {
+				t.Fatalf("BuildGmailDraftRaw(%q) failed: %v", tc.mediaType, err)
+			}
+			decoded, err := base64.URLEncoding.DecodeString(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(decoded, []byte("Content-Type: \r\n")) || bytes.Contains(decoded, []byte("Content-Disposition: \r\n")) {
+				t.Fatalf("raw message contains empty MIME header:\n%s", decoded)
+			}
+			message, err := mail.ReadMessage(bytes.NewReader(decoded))
+			if err != nil {
+				t.Fatal(err)
+			}
+			relatedType, relatedParams, err := mime.ParseMediaType(message.Header.Get("Content-Type"))
+			if err != nil || relatedType != "multipart/related" {
+				t.Fatalf("Content-Type=%q err=%v", message.Header.Get("Content-Type"), err)
+			}
+			related := multipart.NewReader(message.Body, relatedParams["boundary"])
+			if _, err := related.NextPart(); err != nil {
+				t.Fatalf("html part: %v", err)
+			}
+			imagePart, err := related.NextPart()
+			if err != nil {
+				t.Fatalf("image part: %v", err)
+			}
+			gotHeader := imagePart.Header.Get("Content-Type")
+			if gotHeader == "" {
+				t.Fatal("image Content-Type header is empty")
+			}
+			gotType, gotParams, err := mime.ParseMediaType(gotHeader)
+			if err != nil {
+				t.Fatalf("ParseMediaType(%q): %v", gotHeader, err)
+			}
+			if gotType != tc.wantType || gotParams["charset"] != tc.wantCharset || gotParams["name"] != tc.wantName {
+				t.Fatalf("image Content-Type=%q parsed=(%q, %v), want type=%q charset=%q name=%q",
+					gotHeader, gotType, gotParams, tc.wantType, tc.wantCharset, tc.wantName)
+			}
+			disp, dispParams, err := mime.ParseMediaType(imagePart.Header.Get("Content-Disposition"))
+			if err != nil || disp != "inline" || dispParams["filename"] != tc.wantName {
+				t.Fatalf("Content-Disposition=%q parsed=(%q, %v) err=%v",
+					imagePart.Header.Get("Content-Disposition"), disp, dispParams, err)
+			}
+			if imagePart.Header.Get("Content-ID") != "<"+tc.contentID+">" {
+				t.Fatalf("Content-ID=%q want <%s>", imagePart.Header.Get("Content-ID"), tc.contentID)
+			}
+		})
+	}
+}
+
+func TestBuildGmailDraftRawRejectsMalformedAndInjectedMediaTypesAndHeaders(t *testing.T) {
+	base := GmailDraftMessage{
+		To:      []string{"lisa@acme.example"},
+		Subject: "Hi",
+		HTML:    "<p>Hi</p>",
+	}
+
+	rejectedImageMediaTypes := []struct {
+		name      string
+		mediaType string
+	}{
+		{"crlf injection", "image/png\r\nX-Injected: yes"},
+		{"lf injection", "image/png\nX-Injected: yes"},
+		{"cr injection", "image/png\rX-Injected: yes"},
+		{"nul byte", "image/png\x00"},
+		{"empty subtype", "image/"},
+		{"missing slash", "image"},
+		{"crlf in parameter name", "image/png; bad\r\n=1"},
+		{"rfc2231 crlf in parameter value", "image/png; charset*=utf-8''bin%0d%0aX-Injected:%20yes"},
+		{"rfc2231 nul in parameter value", "image/png; charset*=utf-8''bin%00"},
+		{"non-image media type", "text/plain"},
+		{"empty media type", ""},
+		{"format empty key continuation", "image/png; *0=abc"},
+		{"format empty key rfc2231", "image/png; *=utf-8''abc"},
+	}
+	for _, tc := range rejectedImageMediaTypes {
+		t.Run("image/"+tc.name, func(t *testing.T) {
+			msg := base
+			msg.Images = []InlineImage{{
+				ContentID: "card.1@linger",
+				Filename:  "card.png",
+				MediaType: tc.mediaType,
+				Bytes:     []byte("img"),
+			}}
+			if _, err := BuildGmailDraftRaw(msg); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("image MediaType %q: got err=%v, want ErrInvalid", tc.mediaType, err)
+			}
+		})
+	}
+
+	rejectedAttachmentMediaTypes := []struct {
+		name      string
+		mediaType string
+	}{
+		{"crlf injection", "text/csv\r\nX-Injected: yes"},
+		{"lf injection", "text/csv\nX-Injected: yes"},
+		{"cr injection", "text/csv\rX-Injected: yes"},
+		{"nul byte", "text/csv\x00"},
+		{"missing subtype token", "not-a-type"},
+		{"empty subtype", "text/"},
+		{"empty media type", ""},
+		{"malformed parameter", "text/csv; bad"},
+		{"crlf in parameter", "text/csv; charset=utf-8\r\nX-Injected: yes"},
+		{"rfc2231 crlf in charset", "text/csv; charset*=utf-8''utf-8%0d%0aX-Injected:%20yes"},
+		{"rfc2231 crlf in name", "text/csv; name*=utf-8''evil%0d%0aX-Injected:%20yes"},
+		{"rfc2231 nul in charset", "text/csv; charset*=utf-8''utf-8%00"},
+		{"format empty key continuation", "text/csv; *0=abc"},
+		{"format empty key rfc2231", "text/csv; *=utf-8''abc"},
+	}
+	for _, tc := range rejectedAttachmentMediaTypes {
+		t.Run("attachment/"+tc.name, func(t *testing.T) {
+			msg := base
+			msg.Attachments = []MailAttachment{{
+				Filename:  "report.csv",
+				MediaType: tc.mediaType,
+				Bytes:     []byte("a,b\n"),
+			}}
+			if _, err := BuildGmailDraftRaw(msg); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("attachment MediaType %q: got err=%v, want ErrInvalid", tc.mediaType, err)
+			}
+		})
+	}
+
+	headerControlCases := []struct {
+		name   string
+		mutate func(*GmailDraftMessage)
+	}{
+		{"image filename crlf", func(m *GmailDraftMessage) {
+			m.Images = []InlineImage{{ContentID: "card.1@linger", Filename: "card.png\r\nX-Injected: yes", MediaType: "image/png", Bytes: []byte("img")}}
+		}},
+		{"image filename lf", func(m *GmailDraftMessage) {
+			m.Images = []InlineImage{{ContentID: "card.1@linger", Filename: "card.png\nX-Injected: yes", MediaType: "image/png", Bytes: []byte("img")}}
+		}},
+		{"image filename nul", func(m *GmailDraftMessage) {
+			m.Images = []InlineImage{{ContentID: "card.1@linger", Filename: "card.png\x00", MediaType: "image/png", Bytes: []byte("img")}}
+		}},
+		{"image content id nul", func(m *GmailDraftMessage) {
+			m.Images = []InlineImage{{ContentID: "card.1\x00@linger", Filename: "card.png", MediaType: "image/png", Bytes: []byte("img")}}
+		}},
+		{"image content id tab", func(m *GmailDraftMessage) {
+			m.Images = []InlineImage{{ContentID: "card.1\t@linger", Filename: "card.png", MediaType: "image/png", Bytes: []byte("img")}}
+		}},
+		{"attachment filename nul", func(m *GmailDraftMessage) {
+			m.Attachments = []MailAttachment{{Filename: "report.csv\x00", MediaType: "text/csv", Bytes: []byte("a")}}
+		}},
+		{"subject nul", func(m *GmailDraftMessage) {
+			m.Subject = "Hi\x00"
+		}},
+		{"subject trailing crlf", func(m *GmailDraftMessage) {
+			m.Subject = "Hi\r\n"
+		}},
+		{"recipient crlf", func(m *GmailDraftMessage) {
+			m.To = []string{"lisa@acme.example\r\nBcc: evil@acme.example"}
+		}},
+		{"recipient nul", func(m *GmailDraftMessage) {
+			m.To = []string{"lisa@acme.example\x00"}
+		}},
+	}
+	for _, tc := range headerControlCases {
+		t.Run("header/"+tc.name, func(t *testing.T) {
+			msg := base
+			tc.mutate(&msg)
+			if _, err := BuildGmailDraftRaw(msg); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("%s: got err=%v, want ErrInvalid", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestFormatPartHeadersFailClosedOnEmptyFormatMediaType(t *testing.T) {
+	// Prove that Go's mime.ParseMediaType accepts an empty continuation key
+	// whose formatting returns "", and that BuildGmailDraftRaw fails closed.
+	parsedType, parsedParams, err := mime.ParseMediaType("text/csv; *0=abc")
+	if err != nil {
+		t.Fatalf("expected stdlib ParseMediaType to accept continuation key fixture, got err=%v", err)
+	}
+	if got := mime.FormatMediaType(parsedType, parsedParams); got != "" {
+		t.Fatalf("expected stdlib FormatMediaType to return empty string for empty param key, got %q", got)
+	}
+	if _, err := formatPartMediaType("text/csv; *0=abc", "report.csv", false); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("formatPartMediaType attachment empty-format case: got err=%v, want ErrInvalid", err)
+	}
+	if _, err := formatPartMediaType("image/png; *0=abc", "card.png", true); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("formatPartMediaType image empty-format case: got err=%v, want ErrInvalid", err)
+	}
+	if _, err := formatPartDisposition("bad;disposition", "report.csv"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("formatPartDisposition invalid token: got err=%v, want ErrInvalid", err)
+	}
+	if _, err := formatPartDisposition("", "report.csv"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("formatPartDisposition empty disposition: got err=%v, want ErrInvalid", err)
+	}
+}
