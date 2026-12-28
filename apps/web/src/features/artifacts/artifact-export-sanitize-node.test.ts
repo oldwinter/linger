@@ -1,7 +1,10 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 
-import { buildOfflinePrintableHtml } from "./artifact-export-offline";
+import {
+  buildOfflineMarkdownString,
+  buildOfflinePrintableHtml,
+} from "./artifact-export-offline";
 import {
   isSafeOfflineImageUrl,
   sanitizeSvgForOfflineExport,
@@ -238,5 +241,136 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
     expect(cleanSvg).toContain("<text>Keep</text>");
     expect(cleanSvg).not.toMatch(/<(?:mpath|animate)\b/iu);
     expect(cleanSvg).not.toContain("evil.example");
+  });
+
+  it("preserves prose and paths when bare < precedes > or autolinks while still stripping genuine dangerous tags in node fallback", () => {
+    const cases = [
+      "a<b docs/archive/2026.md <https://example.com/guide>",
+      "a<b\n\nPlease archive this manifest\n\nc>d",
+      "a<b Please archive this manifest > c",
+      "a<b docs/attributionsrc/2026.md <https://example.com/guide>",
+      "a<b docs/attributionsrc/2026.md > c",
+      "a<b don't archive this <https://example.com/guide>",
+    ];
+    for (const input of cases) {
+      expect(stripLingerPreviewScriptsFromMarkdown(input)).toBe(input);
+      expect(
+        buildOfflineMarkdownString({ content: input, kind: "markdown" }),
+      ).toBe(input);
+      expect(stripLingerPreviewScriptsFromHtml(input)).toBe(input);
+    }
+
+    const withImg =
+      'a<b <img src="https://evil.example/x.png" onerror=alert(1)>';
+    for (const out of [
+      stripLingerPreviewScriptsFromMarkdown(withImg),
+      stripLingerPreviewScriptsFromHtml(withImg),
+    ]) {
+      expect(out).not.toContain("evil.example");
+      expect(out).not.toContain("onerror");
+    }
+
+    const withStyle =
+      "a<b <style>body{background:url(https://evil.example/x.png)}</style>";
+    for (const out of [
+      stripLingerPreviewScriptsFromMarkdown(withStyle),
+      stripLingerPreviewScriptsFromHtml(withStyle),
+    ]) {
+      expect(out).not.toContain("evil.example");
+    }
+
+    const mdUnclosedQuoteBeforeImg =
+      'a<b x="1\n\n<img src="https://evil.example/x.png" onerror=alert(1)>';
+    const cleanUnclosedQuote = stripLingerPreviewScriptsFromMarkdown(
+      mdUnclosedQuoteBeforeImg,
+    );
+    expect(cleanUnclosedQuote).not.toContain("evil.example");
+    expect(cleanUnclosedQuote).not.toContain("onerror");
+
+    const stealthTags = [
+      "<img < onerror=alert(1)>",
+      "<img <https://evil.example/ onerror=alert(1)>",
+      "<img <!--x onerror=alert(1)>",
+      "<img <!x onerror=alert(1)>",
+      "<img <?x onerror=alert(1)>",
+      "<img </a onerror=alert(1)>",
+      '<img\n\nsrc="https://evil.example/x.png"\n\nonerror=alert(1)>',
+    ];
+    for (const payload of stealthTags) {
+      expect(stripLingerPreviewScriptsFromHtml(payload)).not.toContain(
+        "onerror",
+      );
+    }
+
+    const slashBool = stripLingerPreviewScriptsFromHtml(
+      "<img/attributionsrc/browsingtopics>",
+    );
+    expect(slashBool).not.toMatch(/\b(?:attributionsrc|browsingtopics)\b/iu);
+
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        "<style <a >body{background:url(https://evil.example/x.png)}</style>",
+      ),
+    ).not.toContain("evil.example");
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        '<meta <a http-equiv="refresh" content="0;url=https://evil.example">',
+      ),
+    ).not.toContain("evil.example");
+
+    const booleanAttrs = `<img src="${SAFE_PNG_DATA_URI}" attributionsrc browsingtopics>`;
+    for (const out of [
+      stripLingerPreviewScriptsFromHtml(booleanAttrs),
+      stripLingerPreviewScriptsFromMarkdown(booleanAttrs),
+    ]) {
+      expect(out).toContain(SAFE_PNG_DATA_URI);
+      expect(out).not.toMatch(/\battributionsrc\b/iu);
+      expect(out).not.toMatch(/\bbrowsingtopics\b/iu);
+    }
+
+    const valuedAttrs =
+      '<div archive="https://evil.example/a" manifest="https://evil.example/m" ping="https://evil.example/p">Safe</div>';
+    for (const out of [
+      stripLingerPreviewScriptsFromHtml(valuedAttrs),
+      stripLingerPreviewScriptsFromMarkdown(valuedAttrs),
+    ]) {
+      expect(out).toContain("Safe");
+      expect(out).not.toContain("evil.example");
+      expect(out).not.toMatch(/\b(?:archive|manifest|ping)\s*=/iu);
+    }
+  });
+
+  it("strips case-insensitive incomplete forbidden tags at EOF in node fallback", () => {
+    const eofSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg"><text>ok</text><foreignObject width="10"';
+    const cleanEofSvg = sanitizeSvgForOfflineExport(eofSvg);
+    expect(cleanEofSvg).toContain("<text>ok</text>");
+    expect(cleanEofSvg).not.toMatch(/foreignObject/iu);
+
+    const eofPrefixed =
+      '<svg xmlns="http://www.w3.org/2000/svg"><text>ok</text><svg:foreignObject width="10"';
+    expect(sanitizeSvgForOfflineExport(eofPrefixed)).not.toMatch(
+      /foreignObject/iu,
+    );
+
+    const eofUnclosedQuote =
+      '<svg xmlns="http://www.w3.org/2000/svg"><text>ok</text><foreignObject width="10';
+    expect(sanitizeSvgForOfflineExport(eofUnclosedQuote)).not.toMatch(
+      /foreignObject/iu,
+    );
+
+    const eofAnimate =
+      '<svg xmlns="http://www.w3.org/2000/svg"><text>ok</text><AnimateTransform attributeName="x"';
+    expect(sanitizeSvgForOfflineExport(eofAnimate)).not.toMatch(
+      /AnimateTransform/iu,
+    );
+
+    const eofScript = '<p>ok</p><Script src="x"';
+    expect(stripLingerPreviewScriptsFromHtml(eofScript)).not.toMatch(
+      /<Script/iu,
+    );
+    expect(stripLingerPreviewScriptsFromMarkdown(eofScript)).not.toMatch(
+      /<Script/iu,
+    );
   });
 });
